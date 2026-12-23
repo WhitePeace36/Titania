@@ -128,6 +128,23 @@ try:
     got = sync()
     check("left behind outside", got == [], got)
 
+    # The same, all before the watcher looks. Bug: its watch ended with the change outside, although the return was among
+    # the next events; what happened after that was lost.
+    with Stopped():
+        os.rename(W + "/back", OUT + "/back")
+        touch(OUT + "/back/f"); os.mkdir(OUT + "/back/n")
+        os.rename(OUT + "/back", W + "/back")
+        touch(W + "/back/i"); touch(W + "/back/other/i")
+    got = sync()
+    check("changed outside and back", got == ["2 back", "1 back", "1 back\\i", "1 back\\other\\i"], got)
+    created_in("made outside", ["back/n/i"])
+    with Stopped():
+        os.rename(W + "/back", OUT + "/back")
+        os.rename(OUT + "/back/other", W + "/other")
+        touch(W + "/other/j"); touch(W + "/other/in/j")
+    got = sync()
+    check("a part comes back", got == ["2 back", "1 other", "1 other\\j", "1 other\\in\\j"], got)
+
     # 70 KB of records at once: a waiting request takes 32 KB, the buffer has 64 KB. Bug: the request got nothing until
     # the buffer was full, so the changes were lost.
     with Stopped():

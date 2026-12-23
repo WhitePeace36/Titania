@@ -344,6 +344,229 @@ static void test_recorded(void)
     }
 }
 
+/* How much a request gets, recorded on 10.0.26100 x64 and x86 (sweep119 q1440.dwburst.* and q1440.dwrename.*, "bytes/error:
+ * action=name,...records r;", "waits;": no answer): a request that waits gets one change, and both names of a rename are
+ * one; what is kept between requests has the size of the first one; a later request gets all of that, or 0 bytes. */
+static struct { HANDLE d; OVERLAPPED ov; DWORD buf[16384]; char log[1200]; const char *want; BOOL names; } rq;
+static void rq_path(WCHAR *out, const WCHAR *rel) { swprintf(out, 600, L"\\\\?\\%ls\\%ls", root, rel); }
+static void rq_make(const WCHAR *rel)
+{
+    WCHAR p[600]; rq_path(p, rel);
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && CloseHandle(h));
+}
+static void rq_ask(DWORD size)
+{
+    ResetEvent(rq.ov.hEvent);
+    CHECK(ReadDirectoryChangesW(rq.d, rq.buf, size, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &rq.ov, NULL));
+}
+static int rq_get(void)   /* the number of ADDED, -1: it waits */
+{
+    size_t u = strlen(rq.log);
+    BOOL quiet = !strncmp(rq.log, rq.want, u) && !strncmp(rq.want + u, "waits;", 6);
+    DWORD n = 0;
+    int records = 0, added = 0;
+    if (WaitForSingleObject(rq.ov.hEvent, quiet ? 20 : 2000) != WAIT_OBJECT_0) { strcat(rq.log, "waits;"); return -1; }
+    DWORD err = GetOverlappedResult(rq.d, &rq.ov, &n, FALSE) ? 0 : GetLastError();
+    u += sprintf(rq.log + u, "%lu/%lu:", n, err);
+    for (const BYTE *p = n ? (const BYTE *)rq.buf : NULL; p; records++) {
+        const FILE_NOTIFY_INFORMATION *r = (const void *)p;
+        added += r->Action == FILE_ACTION_ADDED;
+        if (rq.names && u < 1000) u += sprintf(rq.log + u, "%lu=%.*ls,", r->Action, (int)(r->FileNameLength / 2), r->FileName);
+        p = r->NextEntryOffset ? p + r->NextEntryOffset : NULL;
+    }
+    sprintf(rq.log + u, "%dr;", records);
+    return added;
+}
+static void rq_open(const char *want, BOOL names)
+{
+    memset(&rq, 0, sizeof rq);
+    rq.ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    rq.want = want; rq.names = names;
+    rq.d = open_dir(TRUE);
+}
+static void rq_close(int line, DWORD first, DWORD size)
+{
+    CancelIo(rq.d); CloseHandle(rq.d); CloseHandle(rq.ov.hEvent);
+    if (strcmp(rq.log, rq.want)) { printf("FAIL line %d: first %lu, then %lu bytes\n  got  %s\n  want %s\n", line, first, size, rq.log, rq.want); fails++; }
+}
+static void burst(int line, DWORD first, DWORD later, int files, DWORD wait, const char *want)
+{
+    WCHAR f[32], p[600];
+    rq_open(want, files < 10);
+    rq_ask(first);
+    for (int i = 0; i < files; i++) { swprintf(f, 32, L"item_%03d.txt", i); rq_make(f); }
+    Sleep(wait);
+    for (int r = 0, added = 0; r < 80 && added < files; r++) {
+        if (r) rq_ask(later);
+        int n = rq_get();
+        if (n < 0) break;
+        added += n;
+    }
+    DWORD n;
+    if (CancelIo(rq.d)) GetOverlappedResult(rq.d, &rq.ov, &n, TRUE);
+    strcat(rq.log, " | ");
+    rq_ask(4096);
+    rq_make(L"after");
+    rq.names = FALSE;
+    rq_get();
+    rq_close(line, first, later);
+    for (int i = 0; i < files; i++) { swprintf(f, 32, L"item_%03d.txt", i); rq_path(p, f); CHECK(DeleteFileW(p)); }
+    rq_path(p, L"after"); CHECK(DeleteFileW(p));
+}
+enum { RENAME, REPL, LONG20, AWAY, RECREATE };
+static void one_change(int line, BOOL after_4096, int op, const WCHAR *from, const WCHAR *to, DWORD size, const char *want)
+{
+    WCHAR a[600], b[600], p[600];
+    rq_path(a, from); rq_path(b, to);
+    rq_make(from);
+    if (op == REPL) rq_make(to);
+    rq_open(want, wcslen(from) <= 20);
+    if (after_4096) { rq_ask(4096); rq_make(L"z"); rq_get(); strcat(rq.log, " | "); }
+    rq_ask(size);
+    if (op == RECREATE) { CHECK(DeleteFileW(a)); rq_make(to); }
+    else CHECK(MoveFileExW(a, b, op == REPL ? MOVEFILE_REPLACE_EXISTING : 0));
+    for (int i = 0; i < 4 && rq_get() >= 0; i++) rq_ask(size);
+    rq_close(line, after_4096 ? 4096 : size, size);
+    CHECK(DeleteFileW(b));
+    if (after_4096) { rq_path(p, L"z"); CHECK(DeleteFileW(p)); }
+}
+static void test_request_sizes(void)
+{
+    static const struct { DWORD first, later; int files; DWORD wait; const char *want; } bursts[] = {
+        { 128, 128, 60, 0, "36/0:1r;0/0:0r;waits; | 22/0:1r;" },   /* wave_1392.first_128.later_128 (3 rounds) */
+        { 4096, 128, 60, 0, "36/0:1r;0/0:0r;waits; | 22/0:1r;" },   /* wave_1392.first_4096.later_128 (3 rounds) */
+        { 4096, 4096, 60, 0, "36/0:1r;2124/0:59r; | 22/0:1r;" },   /* first_4096.later_4096 */
+        { 128, 4096, 60, 0, "36/0:1r;0/0:0r;waits; | 22/0:1r;" },   /* first_128.later_4096 */
+        { 65536, 128, 60, 0, "36/0:1r;0/0:0r;waits; | 22/0:1r;" },   /* first_65536.later_128 */
+        { 128, 128, 60, 100, "36/0:1r;0/0:0r;waits; | 22/0:1r;" },   /* wave_1392.first_128.later_128.wait_100ms */
+        { 4096, 128, 60, 100, "36/0:1r;0/0:0r;waits; | 22/0:1r;" },   /* wave_1392.first_4096.later_128.wait_100ms */
+        { 128, 128, 4, 50, "36/0:1=item_000.txt,1r;108/0:1=item_001.txt,1=item_002.txt,1=item_003.txt,3r; | 22/0:1r;" },   /* 4_files.first_128.later_128 */
+        { 128, 128, 5, 50, "36/0:1=item_000.txt,1r;0/0:0r;waits; | 22/0:1r;" },   /* 5_files.first_128.later_128 */
+        { 4096, 128, 6, 50, "36/0:1=item_000.txt,1r;0/0:0r;waits; | 22/0:1r;" },   /* 6_files.first_4096.later_128 */
+        { 4096, 16, 6, 50, "36/0:1=item_000.txt,1r;0/0:0r;waits; | 22/0:1r;" },   /* kept_180.second_16 */
+        { 4096, 36, 6, 50, "36/0:1=item_000.txt,1r;0/0:0r;waits; | 22/0:1r;" },   /* kept_180.second_36 */
+        { 4096, 64, 6, 50, "36/0:1=item_000.txt,1r;0/0:0r;waits; | 22/0:1r;" },   /* kept_180.second_64 */
+        { 4096, 176, 6, 50, "36/0:1=item_000.txt,1r;0/0:0r;waits; | 22/0:1r;" },   /* kept_180.second_176 */
+        { 4096, 180, 6, 50, "36/0:1=item_000.txt,1r;180/0:1=item_001.txt,1=item_002.txt,1=item_003.txt,1=item_004.txt,1=item_005.txt,5r; | 22/0:1r;" },   /* kept_180.second_180 */
+        { 4096, 4096, 6, 50, "36/0:1=item_000.txt,1r;180/0:1=item_001.txt,1=item_002.txt,1=item_003.txt,1=item_004.txt,1=item_005.txt,5r; | 22/0:1r;" },   /* kept_180.second_4096 */
+    };
+    static const struct { BOOL after_4096; int op; DWORD size[10]; const char *want; } changes[] = {
+        { 0, RENAME, { 16, 36, 52, 64, 71 }, "0/0:0r;waits;" },
+        { 0, RENAME, { 72, 104, 128, 256, 4096 }, "72/0:4=item_000.txt,5=item_001.txt,2r;waits;" },
+        { 0, REPL, { 16 }, "0/0:0r;0/0:0r;waits;" },
+        { 0, REPL, { 36, 52, 64, 71 }, "36/0:2=item_001.txt,1r;0/0:0r;waits;" },
+        { 0, REPL, { 72, 104, 128, 256, 4096 }, "36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;" },
+        { 0, LONG20, { 16, 36, 52, 64, 71, 72 }, "0/0:0r;waits;" },
+        { 0, LONG20, { 104, 128, 256, 4096 }, "104/0:4=old_name_20_char.txt,5=new_name_20_char.txt,2r;waits;" },
+        { 0, AWAY, { 16 }, "0/0:0r;waits;" },
+        { 0, AWAY, { 36, 52, 64, 71, 72, 104, 128, 256, 4096 }, "36/0:2=item_000.txt,1r;waits;" },
+        { 0, RECREATE, { 16 }, "0/0:0r;0/0:0r;waits;" },
+        { 0, RECREATE, { 36, 52, 64, 71, 72, 104, 128, 256, 4096 }, "36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;" },
+        { 1, RENAME, { 36, 64 }, "14/0:1=z,1r; | 0/0:0r;waits;" },
+        { 1, RENAME, { 128 }, "14/0:1=z,1r; | 72/0:4=item_000.txt,5=item_001.txt,2r;waits;" },
+        { 1, REPL, { 36, 64 }, "14/0:1=z,1r; | 36/0:2=item_001.txt,1r;0/0:0r;waits;" },
+        { 1, REPL, { 128 }, "14/0:1=z,1r; | 36/0:2=item_001.txt,1r;72/0:4=item_000.txt,5=item_001.txt,2r;waits;" },
+        { 1, LONG20, { 36, 64 }, "14/0:1=z,1r; | 0/0:0r;waits;" },
+        { 1, LONG20, { 128 }, "14/0:1=z,1r; | 104/0:4=old_name_20_char.txt,5=new_name_20_char.txt,2r;waits;" },
+        { 1, AWAY, { 36, 64, 128 }, "14/0:1=z,1r; | 36/0:2=item_000.txt,1r;waits;" },
+        { 1, RECREATE, { 36, 64, 128 }, "14/0:1=z,1r; | 36/0:2=item_000.txt,1r;36/0:1=item_001.txt,1r;waits;" },
+    };
+    static const WCHAR *const names[][2] = { { L"item_000.txt", L"item_001.txt" }, { L"item_000.txt", L"item_001.txt" },
+        { L"old_name_20_char.txt", L"new_name_20_char.txt" }, { L"item_000.txt", L"dir\\item_000.txt" }, { L"item_000.txt", L"item_001.txt" } };
+    WCHAR p[600], a[256], b[256];
+    for (int i = 0; i < (int)(sizeof bursts / sizeof *bursts); i++)
+        burst(__LINE__, bursts[i].first, bursts[i].later, bursts[i].files, bursts[i].wait, bursts[i].want);
+    rq_path(p, L"dir"); CHECK(CreateDirectoryW(p, NULL));
+    for (int i = 0; i < (int)(sizeof changes / sizeof *changes); i++)
+        for (int k = 0; k < 10 && changes[i].size[k]; k++)
+            one_change(__LINE__, changes[i].after_4096, changes[i].op, names[changes[i].op][0], names[changes[i].op][1], changes[i].size[k], changes[i].want);
+    rq_path(p, L"dir"); CHECK(RemoveDirectoryW(p));
+    /* longer names, by the same rule. Bug: the records of a rename were taken together, and all of them were lost */
+    static const struct { int op, len; DWORD size; const char *want; } lengths[] = {
+        { RENAME, 130, 536, "0/0:0r;waits;" }, { RENAME, 130, 544, "544/0:2r;waits;" },
+        { REPL, 130, 536, "272/0:1r;0/0:0r;waits;" }, { REPL, 240, 1024, "492/0:1r;984/0:2r;waits;" } };
+    for (int i = 0; i < 4; i++) {
+        for (int k = 0; k < lengths[i].len; k++) { a[k] = L'a'; b[k] = L'b'; }
+        a[lengths[i].len] = b[lengths[i].len] = 0;
+        one_change(__LINE__, FALSE, lengths[i].op, a, b, lengths[i].size, lengths[i].want);
+    }
+}
+
+/* The last CloseHandle comes while ReadDirectoryChangesW is under way: the request ends. Bug: queued after that, a
+ * synchronous one waited for ever. first: the call that makes the watch; tree: that takes long */
+static struct { HANDLE d; OVERLAPPED ov; BOOL sync, tree, r; DWORD err; BYTE buf[1024] __attribute__((aligned(8))); } late;
+static volatile LONG late_go, late_in, late_done;
+static void spin_until(volatile LONG *v, LONG want)
+{
+    for (int n = 1; *v < want; n++) if (n % 256) YieldProcessor(); else SwitchToThread();
+}
+static DWORD WINAPI late_thread(void *rounds)
+{
+    for (LONG i = 1; ; i++) {
+        DWORD n;
+        spin_until(&late_go, i);
+        if (late_go > (LONG)(LONG_PTR)rounds) return 0;
+        InterlockedExchange(&late_in, i);
+        late.r = ReadDirectoryChangesW(late.d, late.buf, sizeof late.buf, late.tree, FILE_NOTIFY_CHANGE_FILE_NAME, &n, late.sync ? NULL : &late.ov, NULL);
+        late.err = late.r ? 0 : GetLastError();
+        InterlockedExchange(&late_done, i);
+    }
+}
+static void test_late(int want, BOOL sync, BOOL first, BOOL tree)   /* until the close came in time that often */
+{
+    const LONG rounds = 5000;
+    int pending = 0, ended = 0, waits = 0;
+    late_go = late_in = late_done = 0;
+    HANDLE t = CreateThread(NULL, 0, late_thread, (void *)(LONG_PTR)rounds, 0, NULL);
+    for (LONG i = 1; i <= rounds && ended < want; i++) {
+        OVERLAPPED ov = { 0 };
+        DWORD n;
+        late.d = open_dir(TRUE);
+        late.sync = sync;
+        late.tree = tree;
+        memset(&late.ov, 0, sizeof late.ov);
+        if (!first) {
+            CHECK(ReadDirectoryChangesW(late.d, late.buf, sizeof late.buf, tree, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL) && CancelIo(late.d));
+            CHECK(!GetOverlappedResult(late.d, &ov, &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+        }
+        InterlockedExchange(&late_go, i);
+        spin_until(&late_in, i);
+        if (tree) Sleep(1); else for (volatile int s = 0; s < i * 37 % 6000; s++) {}
+        CloseHandle(late.d);
+        ULONGLONG end = GetTickCount64() + 3000;
+        while (late_done < i && GetTickCount64() < end) SwitchToThread();
+        if (late_done < i) {   /* a change ends it */
+            WCHAR p[MAX_PATH];
+            waits++;
+            path(p, L"late"); CloseHandle(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL));
+            spin_until(&late_done, i);
+            break;
+        }
+        /* (a call that came too late altogether did not start) */
+        if (late.r) { ended++; pending += *(volatile ULONG_PTR *)&late.ov.Internal == 0x103; }
+        else if (sync && late.err == ERROR_OPERATION_ABORTED) ended++;
+        else CHECK(late.err == ERROR_INVALID_HANDLE);
+    }
+    if (pending || waits) printf("%d requests wait after CloseHandle, %d ended (sync %d, first %d, tree %d)\n", pending + waits, ended, sync, first, tree);
+    CHECK(!pending && !waits);
+    CHECK(ended == want || waits);
+    InterlockedExchange(&late_go, rounds + 1);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+}
+static void test_close_races(void)
+{
+    WCHAR p[MAX_PATH], rel[32];
+    for (int first = 0; first < 2; first++) { test_late(50, FALSE, first, FALSE); test_late(50, TRUE, first, FALSE); }
+    path(p, L"big"); CHECK(CreateDirectoryW(p, NULL));
+    for (int i = 0; i < 500; i++) { swprintf(rel, 32, L"big\\%d", i); path(p, rel); CHECK(CreateDirectoryW(p, NULL)); }
+    test_late(5, FALSE, TRUE, TRUE);
+    test_late(5, TRUE, TRUE, TRUE);
+    for (int i = 0; i < 500; i++) { swprintf(rel, 32, L"big\\%d", i); path(p, rel); CHECK(RemoveDirectoryW(p)); }
+    path(p, L"big"); CHECK(RemoveDirectoryW(p));
+}
+
 /* dirwatch.exe print DIR REQUEST (tests/dirwatch_ext.py): prints each name change in the tree ("action name"; "lost" for a
  * request that ends with 0 bytes) until a file "quit" appears. Whenever the file REQUEST appears: one directory
  * elsewhere created and removed, then "mkdir" */
@@ -523,6 +746,8 @@ int main(int argc, char **argv)
     test_renames(q);
     test_moves(q);
     test_recorded();
+    test_close_races();
+    test_request_sizes();
     CHECK(RemoveDirectoryW(q));
     path(p, L"sub"); RemoveDirectoryW(p);
     RemoveDirectoryW(root);

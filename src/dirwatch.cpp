@@ -82,6 +82,7 @@ struct tt_dirwatch {
     std::unordered_map<int, std::string> wds;   /* watch descriptor -> path relative to root ("" = root) */
     std::unordered_map<int, std::string> gone;   /* watches of directories that left the tree and may come back: "descriptor of the
                                                   * one that left" + "/path below it", nothing is reported for them */
+    std::unordered_set<int> touched;   /* of gone: something changed in it while it was outside */
     std::unordered_set<int> unlisted;   /* of wds: subdirectories may still be unwatched, a scan that passes goes in */
     std::vector<char> held;        /* events read but not handled: from an IN_MOVED_FROM on that may still get its IN_MOVED_TO */
     uint64_t held_pos = 0;         /* where held starts in the stream of all events read */
@@ -303,16 +304,9 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
                 w->queue.clear();
                 w->queued_bytes = 0;
             } else {
-                size_t i = 0;
-                for (; i < w->queue.size(); i++) {
-                    const auto &[act, name] = w->queue[i];
-                    (void)act;
-                    DWORD off = (used + 3u) & ~3u;
-                    DWORD raw_sz = (DWORD)(12 + name.size() * 2);
-                    if (off + raw_sz > r.len) break;
-                    used = off + raw_sz;
-                }
-                if (i == 0) {
+                const std::u16string &last = w->queue.back().second;
+                used = (DWORD)(w->queued_bytes - rec_size(last) + 12 + last.size() * 2);
+                if (used > r.len) {   /* Windows 10.0.26100: everything that is kept or nothing */
                     used = 0;
                     enum_dir = true;
                     w->queue.clear();
@@ -322,8 +316,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
                     BYTE *b = staged.data();
                     DWORD *prev_next = nullptr;
                     DWORD cur = 0;
-                    for (size_t k = 0; k < i; k++) {
-                        const auto &[act, name] = w->queue.front();
+                    for (const auto &[act, name] : w->queue) {
                         DWORD off = (cur + 3u) & ~3u;
                         DWORD raw_sz = (DWORD)(12 + name.size() * 2);
                         DWORD *rec = (DWORD *)(b + off);
@@ -332,10 +325,9 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
                         memcpy(rec + 3, name.data(), name.size() * 2);
                         prev_next = rec;
                         cur = off + raw_sz;
-                        DWORD rsz = rec_size(name);
-                        w->queued_bytes = w->queued_bytes > rsz ? w->queued_bytes - rsz : 0;
-                        w->queue.pop_front();
                     }
+                    w->queue.clear();
+                    w->queued_bytes = 0;
                 }
             }
         } else {
@@ -517,7 +509,7 @@ static void signal_locked(tt_dirwatch *w)
     tt_event_set(w->event);
 }
 
-static void push_locked(tt_dirwatch *w, DWORD act, DWORD need, const std::string &rel, const char *name)
+static void push_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, DWORD act, DWORD need, const std::string &rel, const char *name)
 {
     if (!(w->filter & need)) return;
     if (w->event) { signal_locked(w); return; }
@@ -525,14 +517,14 @@ static void push_locked(tt_dirwatch *w, DWORD act, DWORD need, const std::string
     tt::U16 u(p.c_str());
     std::u16string s((const char16_t *)u.c_str());
     for (auto &c : s) if (c == u'/') c = u'\\';
-    if (w->overflow) return;
-    DWORD sz = rec_size(s);
-    size_t cap = w->reqs.empty() ? w->cap : std::max(w->cap, (size_t)w->reqs.front().len);
-    if (w->queued_bytes + 12 + s.size() * 2 > cap) { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; return; }
     /* a file written in many small pieces: one MODIFIED is enough */
     if (act == ACT_MODIFIED && !w->queue.empty() && w->queue.back().first == ACT_MODIFIED && w->queue.back().second == s) return;
-    w->queue.emplace_back(act, std::move(s));
-    w->queued_bytes += sz;
+    const size_t cap = w->reqs.empty() ? w->cap : std::max(w->cap, (size_t)w->reqs.front().len);
+    if (w->overflow) {}
+    else if (w->queued_bytes + 12 + s.size() * 2 > cap) { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; }
+    else { w->queued_bytes += rec_size(s); w->queue.emplace_back(act, std::move(s)); }
+    /* a request that waits gets each change by itself; both names of a rename are one (recorded on 10.0.26100) */
+    if (act != ACT_RENAMED_OLD) deliver_locked(w, comps, true);
 }
 
 /* The kernel queues both events of a rename while it holds the parent directory's lock, which getdents takes too:
@@ -567,13 +559,13 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
      * on 10.0.26100); leave: reports the old name. shortcut: inotify does not say that a rename replaced a file, so that is
      * known for renames of this process only; another process would have to tell when an app needs it. */
     auto arrive = [&](const std::string &d, const char *name, DWORD act, DWORD bit, const char *case_of, auto leave) {
-        if (!d.empty()) push_locked(w, ACT_MODIFIED, NF_LAST_WRITE, "", d.c_str());
+        if (!d.empty()) push_locked(w, comps, ACT_MODIFIED, NF_LAST_WRITE, "", d.c_str());
         const std::string p = d.empty() ? std::string(name) : d + "/" + name;
         if (case_of || std::find(w->replacing.begin(), w->replacing.end(), p) != w->replacing.end())
-            push_locked(w, ACT_REMOVED, NF_FILE_NAME, d, case_of ? case_of : name);
+            push_locked(w, comps, ACT_REMOVED, NF_FILE_NAME, d, case_of ? case_of : name);
         leave();
-        push_locked(w, act, bit, d, name);
-        if (!d.empty()) push_locked(w, ACT_MODIFIED, NF_LAST_WRITE, "", d.c_str());
+        push_locked(w, comps, act, bit, d, name);
+        if (!d.empty()) push_locked(w, comps, ACT_MODIFIED, NF_LAST_WRITE, "", d.c_str());
     };
     while (off < n) {
         deliver_locked(w, comps, true);   /* a request that waits gets the first change */
@@ -598,17 +590,26 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
             continue;
         }
         if (it == w->wds.end() || !e->len) {
-            /* still in use elsewhere: no reason to wake up for all that; if it comes back, it is a new directory */
-            if (auto g = w->gone.find(e->wd); g != w->gone.end()) drop_gone(w, std::string(g->second));
+            if (auto g = w->gone.find(e->wd); g != w->gone.end()) {
+                w->touched.insert(e->wd);   /* (its return may be among the next events) */
+                if (e->len && (e->mask & IN_ISDIR) && (e->mask & IN_MOVED_FROM)) {   /* that one may return alone */
+                    const std::string was = g->second + "/" + e->name;
+                    auto top = std::find_if(w->gone.begin(), w->gone.end(), [&](const auto &kv) { return kv.second == was; });
+                    if (top == w->gone.end()) continue;
+                    w->touched.insert(top->first);
+                    const std::string now = std::to_string(top->first);
+                    for (auto &kv : w->gone) if (under(kv.second, was)) kv.second = now + kv.second.substr(was.size());
+                }
+            }
             continue;
         }
         const std::string rel = it->second;
         bool dir = e->mask & IN_ISDIR;
         DWORD name_bit = dir ? NF_DIR_NAME : NF_FILE_NAME;
         if (e->mask & IN_CREATE) {
-            push_locked(w, ACT_ADDED, name_bit, rel, e->name);
+            push_locked(w, comps, ACT_ADDED, name_bit, rel, e->name);
             if (dir && w->subtree) new_dirs->push_back({ rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1, -1 });
-        } else if (e->mask & IN_DELETE) push_locked(w, ACT_REMOVED, name_bit, rel, e->name);
+        } else if (e->mask & IN_DELETE) push_locked(w, comps, ACT_REMOVED, name_bit, rel, e->name);
         else if (e->mask & IN_MOVED_FROM) {
             /* paired with its IN_MOVED_TO when the target is in the tree */
             auto to_it = moved_to.find(e->cookie);
@@ -629,7 +630,7 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
                 /* a case change replaces the file itself */
                 const bool recased = here && !dir && strcmp(e->name, nx->name) && tt_name_eq(e->name, strlen(e->name), nx->name, strlen(nx->name));
                 arrive(w->wds[nx->wd], nx->name, here ? ACT_RENAMED_NEW : ACT_ADDED, name_bit, recased ? e->name : nullptr,
-                       [&] { push_locked(w, here ? ACT_RENAMED_OLD : ACT_REMOVED, name_bit, rel, e->name); });
+                       [&] { push_locked(w, comps, here ? ACT_RENAMED_OLD : ACT_REMOVED, name_bit, rel, e->name); });
                 if (dir && w->subtree) {   /* the watches stay, under the new path */
                     std::string to = w->wds[nx->wd].empty() ? std::string(nx->name) : w->wds[nx->wd] + "/" + nx->name;
                     for (auto &kv : w->wds)
@@ -638,7 +639,7 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
                 }
                 nx->mask = 0;   /* reported */
             } else {
-                push_locked(w, ACT_REMOVED, name_bit, rel, e->name);
+                push_locked(w, comps, ACT_REMOVED, name_bit, rel, e->name);
                 if (dir) {   /* no longer in the tree: its changes are not either */
                     std::string top;
                     for (const auto &kv : w->wds) if (kv.second == from) top = std::to_string(kv.first);
@@ -657,13 +658,17 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
                 new_dirs->push_back({ rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1, -1 });
                 come_back(w, new_dirs->back().rel);
             }
-        } else if (e->mask & IN_MODIFY) push_locked(w, ACT_MODIFIED, NF_SIZE | NF_LAST_WRITE, rel, e->name);
-        else if (e->mask & IN_ATTRIB) push_locked(w, ACT_MODIFIED, NF_ATTRIBUTES | NF_SECURITY | NF_LAST_WRITE, rel, e->name);
-        else if ((e->mask & IN_ACCESS) && !dir) push_locked(w, ACT_MODIFIED, NF_LAST_ACCESS, rel, e->name);
+        } else if (e->mask & IN_MODIFY) push_locked(w, comps, ACT_MODIFIED, NF_SIZE | NF_LAST_WRITE, rel, e->name);
+        else if (e->mask & IN_ATTRIB) push_locked(w, comps, ACT_MODIFIED, NF_ATTRIBUTES | NF_SECURITY | NF_LAST_WRITE, rel, e->name);
+        else if ((e->mask & IN_ACCESS) && !dir) push_locked(w, comps, ACT_MODIFIED, NF_LAST_ACCESS, rel, e->name);
     }
     w->held.erase(w->held.begin(), w->held.begin() + (ptrdiff_t)off);
     if (w->held.empty() && w->held.capacity() > 256 << 10) std::vector<char>().swap(w->held);   /* after a burst */
     w->held_pos += off;
+    if (w->held.empty()) {   /* still outside and in use there: no reason to wake up for all that; if it comes back, it is a new directory */
+        for (int wd : w->touched) if (auto g = w->gone.find(wd); g != w->gone.end()) drop_gone(w, std::string(g->second));
+        w->touched.clear();
+    }
     deliver_locked(w, comps, true);
     return lost;
 }
@@ -896,6 +901,13 @@ template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw
     }
     return hit;
 }
+/* The last CloseHandle may have come before this request was queued, or before o had a watch for it to cancel (it looks at
+ * u.file.watch without the lock, hence the fence): the request ends as if it had been queued just before. */
+static void cancel_if_closed_locked(tt_object *o, tt_dirwatch *w, std::vector<dw_completion> *comps)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) cancel_reqs_locked(w, comps, [](const dw_req &) { return true; });
+}
 /* iocp.cpp: CancelIo/CancelIoEx (ov NULL: all) and the last CloseHandle. A synchronous request too (bug: never
  * reached, its thread slept until the tree changed). shortcut: Windows' CloseHandle would block until a
  * synchronous request completes; ending it (995) is the choice that cannot hang. */
@@ -1019,6 +1031,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         if (cb && th) { r.cb = cb; r.thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
     }
     w->reqs.push_back(r);
+    cancel_if_closed_locked(o.get(), w, &comps);
     deliver_locked(w, &comps, false);
     if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
@@ -1117,13 +1130,14 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         }
     }
     w->reqs.push_back(r);
+    cancel_if_closed_locked(o.get(), w, &comps);
     deliver_locked(w, &comps, false);
     if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     if (discard) { close(discard->ino); delete discard; }
     complete_all_unlocked(comps);
     if (async) {
-        for (const auto &c : comps) if (c.nt_iosb == iosb) return c.status;
+        for (const auto &c : comps) if (c.nt_iosb == iosb && c.status != ST_CANCELLED) return c.status;
         return ST_PENDING_;
     }
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE))

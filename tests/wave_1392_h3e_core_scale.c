@@ -508,7 +508,12 @@ static void test_share_and_file_map(void)
 }
 
 /* ---- 5. Dirwatch deque + incremental queued_bytes ---- */
-static void test_dirwatch_scaling(void)
+/* Recorded on Windows 10.0.26100 x64 and x86 (sweep119):
+ *   q1440.dwburst.wave_1392.first_128.later_128.round0-2  added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits;
+ *   q1440.dwburst.wave_1392.first_4096.later_128.round0-2 added=1 of 60 requests=3 log=36/0:1r;0/0:0r;waits;
+ *   q1440.dwburst.first_4096.later_4096                   added=60 of 60 requests=2 log=36/0:1r;2124/0:59r;
+ * (what is kept between requests has the size of the first one, and a later request gets all of it or 0 bytes) */
+static void test_dirwatch_scaling(DWORD first, DWORD later, int want_added, const char *want)
 {
     WCHAR tmpdir[MAX_PATH], sub[MAX_PATH];
     GetTempPathW(MAX_PATH, tmpdir);
@@ -522,12 +527,9 @@ static void test_dirwatch_scaling(void)
     OVERLAPPED ov;
     memset(&ov, 0, sizeof ov);
     ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-    BYTE small_buf[128]; /* intentionally small so queue pops incrementally across many calls */
-    /* what is kept between requests has the size of the first one's buffer: with 64, 256 or 1024 bytes Windows 10.0.26100
-     * loses such a burst (sweep111 q1440.dirwatch.buffer.overflow.*), so the first is large enough for all 60 */
-    static DWORD first_buf[1024];
-    BYTE *buf = (BYTE *)first_buf;
-    CHECK(ReadDirectoryChangesW(dh, buf, sizeof first_buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL),
+    static DWORD buf[1024];
+    char log[256] = "";
+    CHECK(ReadDirectoryChangesW(dh, buf, first, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL),
           "arm initial ReadDirectoryChangesW");
 
     /* Burst 60 files */
@@ -542,21 +544,24 @@ static void test_dirwatch_scaling(void)
     for (int round = 0; round < 80 && got_added < 60; round++) {
         if (round > 0) {
             ResetEvent(ov.hEvent);
-            buf = small_buf;
-            if (!ReadDirectoryChangesW(dh, small_buf, sizeof small_buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL)) break;
+            if (!ReadDirectoryChangesW(dh, buf, later, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL)) break;
         }
-        if (WaitForSingleObject(ov.hEvent, 1500) != WAIT_OBJECT_0) break;
-        DWORD bytes = 0;
-        if (!GetOverlappedResult(dh, &ov, &bytes, FALSE) || bytes == 0) continue;
-        DWORD off = 0;
+        size_t u = strlen(log);
+        if (WaitForSingleObject(ov.hEvent, 1500) != WAIT_OBJECT_0) { snprintf(log + u, sizeof log - u, "waits;"); break; }
+        DWORD bytes = 0, off = 0;
+        int records = 0;
+        BOOL ok = GetOverlappedResult(dh, &ov, &bytes, FALSE);
+        if (!ok || bytes == 0) { snprintf(log + u, sizeof log - u, "%lu/%lu:0r;", bytes, ok ? 0 : GetLastError()); continue; }
         for (;;) {
-            FILE_NOTIFY_INFORMATION *fni = (FILE_NOTIFY_INFORMATION *)(buf + off);
+            FILE_NOTIFY_INFORMATION *fni = (FILE_NOTIFY_INFORMATION *)((BYTE *)buf + off);
+            records++;
             if (fni->Action == FILE_ACTION_ADDED) got_added++;
             if (!fni->NextEntryOffset) break;
             off += fni->NextEntryOffset;
         }
+        snprintf(log + u, sizeof log - u, "%lu/0:%dr;", bytes, records);
     }
-    CHECK(got_added == 60, "dirwatch deque drained all 60 ADDED events across small buffers (got=%d)", got_added);
+    CHECK(got_added == want_added && !strcmp(log, want), "dirwatch: 60 files, first %lu, later %lu bytes: got %d, %s", first, later, got_added, log);
 
     CloseHandle(ov.hEvent);
     CloseHandle(dh);
@@ -984,7 +989,9 @@ int main(void)
     test_ws2_scaling();
     test_pipe_scaling();
     test_share_and_file_map();
-    test_dirwatch_scaling();
+    test_dirwatch_scaling(128, 128, 1, "36/0:1r;0/0:0r;waits;");
+    test_dirwatch_scaling(4096, 128, 1, "36/0:1r;0/0:0r;waits;");
+    test_dirwatch_scaling(4096, 4096, 60, "36/0:1r;2124/0:59r;");
     test_dbghelp_scaling();
     test_profile_scaling();
     test_atom_scaling();
