@@ -2506,11 +2506,14 @@ void PresentationClock::poll_proc(void *arg)
         }
         pthread_mutex_lock(&c->lock_);
     }
+    /* the reference first: stop_poll waits for poll_running_, and after it the program's last Release has to be the end
+     * of the clock and of what it holds of the program (the time source can be on the program's stack) */
+    bool last = !__atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL);
     c->has_poll_tid_ = false;
     c->poll_running_ = false;
     pthread_cond_broadcast(&c->poll_cond_);
     pthread_mutex_unlock(&c->lock_);
-    c->unref();
+    if (last) delete c;
 }
 void PresentationClock::reschedule_timers()
 {

@@ -462,6 +462,7 @@ public:
     }
     ~Sink()
     {
+        { tt::ScopedLock l(lock_); }   /* the presenter is out of its unlock */
         std::deque<Item> dropped = std::move(items_);
         drop_items(dropped, S_OK);
         current_.reset();
@@ -607,10 +608,13 @@ public:
             }
             s->request_more();
         }
+        /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
+         * end of the sink and of what it holds of the program */
+        bool last = !__atomic_sub_fetch(&s->int_refs_, 1, __ATOMIC_ACQ_REL);
         s->thread_running_ = false;
         pthread_cond_broadcast(&s->cond_);
         pthread_mutex_unlock(&s->lock_);
-        s->unref();
+        if (last) delete s;
     }
     void wake() { pthread_cond_broadcast(&cond_); }
 

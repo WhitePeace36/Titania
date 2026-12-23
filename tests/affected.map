@@ -8908,6 +8908,7 @@ src/qedit.cpp                  ^wave_1440_media_lock_faults\b
 src/mfreader.cpp               ^wave_1440_media_lock_faults\b
 src/mfsource.cpp               ^wave_1440_media_lock_faults\b
 src/mfsinks.cpp                ^wave_1440_media_lock_faults\b
+src/mfsession.cpp              ^wave_1440_media_lock_faults\b
 src/rtworkq.cpp                ^wave_1440_media_lock_faults\b
 src/util/unwind_lock.h         ^wave_1440_media_lock_faults\b
 src/util/locked_copy.h         ^wave_1440_media_lock_faults\b

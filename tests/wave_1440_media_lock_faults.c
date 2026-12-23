@@ -1744,6 +1744,60 @@ static void part_file_sink_window(void)
     }
 }
 
+/* the last Release of a sink is its end: the program's media type is free when it returns, not a moment later */
+static void part_sink_last_release(void)
+{
+    int late = 0;
+    for (int i = 0; i < 3000; i++) {
+        IMFActivate *act = NULL;
+        IMFMediaSink *sink = NULL;
+        IMFMediaType *mt = NULL;
+        MFCreateMediaType(&mt);
+        IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        MFCreateSampleGrabberSinkActivate(mt, &g_grab.cb, &act);
+        if (act) IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink);
+        if (sink) { IMFMediaSink_Shutdown(sink); IMFMediaSink_Release(sink); }
+        else CHECK(FALSE, "no sink");
+        if (act) { IMFActivate_ShutdownObject(act); IMFActivate_Release(act); }
+        late += IMFMediaType_Release(mt) != 0;
+    }
+    CHECK(!late, "%d of 3000 sinks lived on after their last Release", late);
+}
+
+/* the same for a presentation clock with the program's time source */
+typedef struct { IMFPresentationTimeSource t; volatile LONG refs; } TimeSource;
+static HRESULT WINAPI ts_qi(IMFPresentationTimeSource *t, REFIID iid, void **out)
+{
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IMFClock) && !IsEqualGUID(iid, &IID_IMFPresentationTimeSource)) { *out = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&((TimeSource *)t)->refs);
+    *out = t;
+    return S_OK;
+}
+static ULONG WINAPI ts_addref(IMFPresentationTimeSource *t) { return InterlockedIncrement(&((TimeSource *)t)->refs); }
+static ULONG WINAPI ts_release(IMFPresentationTimeSource *t) { return InterlockedDecrement(&((TimeSource *)t)->refs); }
+static HRESULT WINAPI ts_caps(IMFPresentationTimeSource *t, DWORD *c) { (void)t; *c = MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ; return S_OK; }
+static HRESULT WINAPI ts_time(IMFPresentationTimeSource *t, DWORD r, LONGLONG *c, MFTIME *sys) { (void)t; (void)r; *c = *sys = 0; return S_OK; }
+static HRESULT WINAPI ts_key(IMFPresentationTimeSource *t, DWORD *k) { (void)t; *k = 0; return S_OK; }
+static HRESULT WINAPI ts_state(IMFPresentationTimeSource *t, DWORD r, MFCLOCK_STATE *s) { (void)t; (void)r; *s = MFCLOCK_STATE_RUNNING; return S_OK; }
+static HRESULT WINAPI ts_props(IMFPresentationTimeSource *t, MFCLOCK_PROPERTIES *p) { (void)t; memset(p, 0, sizeof *p); p->qwClockFrequency = 10000000; return S_OK; }
+static HRESULT WINAPI ts_under(IMFPresentationTimeSource *t, IMFClock **c) { (void)t; *c = NULL; return E_NOINTERFACE; }
+static IMFPresentationTimeSourceVtbl g_ts_vtbl = { ts_qi, ts_addref, ts_release, ts_caps, ts_time, ts_key, ts_state, ts_props, ts_under };
+static void part_clock_last_release(void)
+{
+    static TimeSource src = { { &g_ts_vtbl }, 0 };
+    int late = 0;
+    for (int i = 0; i < 3000; i++) {
+        IMFPresentationClock *c = NULL;
+        MFCreatePresentationClock(&c);
+        HRESULT hr = c ? IMFPresentationClock_SetTimeSource(c, &src.t) : E_FAIL;
+        if (hr == S_OK) hr = IMFPresentationClock_Start(c, 0);
+        if (hr != S_OK) CHECK(FALSE, "clock: %#lx", hr);
+        if (c) IMFPresentationClock_Release(c);
+        if (src.refs) { late++; Sleep(1); }
+    }
+    CHECK(!late, "%d of 3000 clocks lived on after their last Release", late);
+}
+
 /* ---- the audio renderer: its state and its clock change together ---- */
 typedef struct { IMFMediaSink *sink; IMFStreamSink *ss; IMFPresentationClock *clock; UINT32 rate, align; } Audio;
 /* a buffer of silence that reports Unlock (the presenter has rendered it) and runs `gone` at its last Release */
@@ -2193,7 +2247,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
-    P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises),
+    P(sink_last_release), P(clock_last_release), P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises),
 };
 
 int main(int argc, char **argv)
