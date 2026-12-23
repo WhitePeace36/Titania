@@ -11,7 +11,6 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
-#include "util/file_save.h"
 #include "util/pe_view.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -965,6 +964,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     (void)szCurDir;
     constexpr DWORD VIF_TEMPFILE_      = 0x00000001u;
     constexpr DWORD VIF_SRCOLD_        = 0x00000004u;
+    constexpr DWORD VIF_WRITEPROT_     = 0x00000040u;
     constexpr DWORD VIF_FILEINUSE_     = 0x00000080u;
     constexpr DWORD VIF_CANNOTCREATE_  = 0x00000800u;
     constexpr DWORD VIF_CANNOTRENAME_  = 0x00002000u;
@@ -1074,15 +1074,21 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         free(src_u); free(dst_u); free(tmp_u);
         return VIF_CANNOTRENAME_;
     }
-    if (tt_save_share_check(dst_u)) {
-        unlink(tmp_u);
-        free(src_u); free(dst_u); free(tmp_u);
-        return VIF_FILEINUSE_;
+    /* by kernel32's own rules, in one step: the old file is there until the new one is */
+    typedef DWORD (WINAPI *attr_t)(LPCWSTR);
+    typedef BOOL (WINAPI *move_t)(LPCWSTR, LPCWSTR, DWORD);
+    const tt::U16 dst_w(dst_win.c_str()), tmp_w(join_utf8(dst_dir_u8, tmp_name).c_str());
+    DWORD attr = ((attr_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(dst_w.c_str());
+    if (attr != ~0u && (attr & 1 /* FILE_ATTRIBUTE_READONLY */)) ret = VIF_WRITEPROT_;
+    else if (!((move_t)tt_builtin_lookup("kernel32", "MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+        DWORD e = tt_get_last_error();
+        /* (5: a loaded program file; the folder itself can be written) */
+        ret = e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */ ? VIF_FILEINUSE_ : VIF_CANNOTRENAME_;
     }
-    if (rename(tmp_u, dst_u) != 0) {
+    if (ret) {
         unlink(tmp_u);
         free(src_u); free(dst_u); free(tmp_u);
-        return VIF_CANNOTRENAME_;
+        return ret;
     }
     if (szTmpFile && puTmpFileLen) {
         UINT in_len = *puTmpFileLen;
