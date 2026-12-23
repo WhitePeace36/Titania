@@ -10,6 +10,8 @@
  *
  *  - file systems without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS): memory file systems
  *    read at once; elsewhere a range wholly in the page cache (cachestat) reads at once, else the ring
+ *  - reads of LONG_READ and more that are not in the page cache go to the kernel's own threads: preparing one takes
+ *    the thread that asks for it 0.1 ms (256 KB) to 2 ms (4 MB)
  *  - TITANIA_IO_URING=0 turns it off, =always skips the RWF_NOWAIT attempt (tests); =short with
  *    TITANIA_TEST_HOOKS=1 (tests only) also splits each transfer into 64 KiB ring requests and, after each
  *    short one, waits up to 5 s for a CancelIo before going on (a cancel between two parts, made exact)
@@ -198,7 +200,29 @@ ring *my_ring(void)
 #endif
 struct cs_range { uint64_t off, len; };
 struct cs_stat { uint64_t nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted; };
-bool no_cachestat;   /* the kernel has no cachestat (ENOSYS): memory file systems only */
+bool no_cachestat;   /* the kernel has no cachestat (ENOSYS) */
+
+/* Is [off, off + n), clipped at the end of the file, in the page cache? whole false: asks for its last page only (a range is
+ * read ahead from its start on). -1: cannot tell. off + n fits off_t, n is not 0. */
+[[gnu::noinline]] int in_page_cache(int fd, uint64_t off, uint64_t n, bool whole)
+{
+    if (__atomic_load_n(&no_cachestat, __ATOMIC_RELAXED)) return -1;
+    for (uint64_t end = off + n;;) {
+        uint64_t from = whole ? off : end - 1;
+        cs_range cr = { from, end - from }; cs_stat cs = {};
+        if (syscall(__NR_cachestat, fd, &cr, &cs, 0) < 0) {
+            if (errno == ENOSYS) __atomic_store_n(&no_cachestat, true, __ATOMIC_RELAXED);
+            return -1;
+        }
+        if (cs.nr_cache >= (end - 1) / page_size - from / page_size + 1) return 1;
+        if (whole && !cs.nr_cache) return 0;   /* (also behind the end of the file: the ring finds that out) */
+        struct stat st;
+        if (fstat(fd, &st) < 0) return -1;
+        if ((uint64_t)st.st_size >= end) return 0;
+        if ((uint64_t)st.st_size <= off) return 1;   /* nothing to read */
+        end = (uint64_t)st.st_size;
+    }
+}
 
 /* A file system without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS, ...): can [off, off + n)
  * be read without waiting for a disk? A memory file system always can; elsewhere cachestat says
@@ -229,6 +253,11 @@ bool readable_now(int fd, uint64_t off, DWORD n)
     return cs.nr_cache >= (end + pg - 1) / pg - off / pg;
 }
 
+/* From here on a read that is not in the page cache is left to the kernel's threads (IOSQE_ASYNC). Measured (NVMe, btrfs), the
+ * calling thread and the data: 256 KB 107 -> 4 us and 675 -> 768 us, 1 MB 364 -> 6 and 1129 -> 1129, 4 MB 2400 -> 7 and
+ * 4854 -> 4139. Eight reads of 64 KB at once took 1.9 ms instead of 1.0 that way, so shorter ones stay as they are. */
+constexpr DWORD LONG_READ = 256u << 10;
+
 enum submit_res { SUBMIT_OK = 0, SUBMIT_ERR = 1, SUBMIT_CANCELLED = 2 };
 /* R.sq_lock held on entry and exit (pending_lock NOT held): queue one SQE and submit it. Temporarily unlocks
  * sq_lock across EAGAIN/EBUSY backoff so tt_uring_reaper can drain CQEs without AB-BA deadlock; rolls back
@@ -255,6 +284,8 @@ submit_res submit_locked(ring &R, uint8_t opcode, int fd, uint64_t addr, unsigne
         memset(s, 0, sizeof *s);
         s->opcode = opcode; s->fd = fd; s->addr = addr; s->len = len; s->off = off; s->user_data = user;
         if (opcode == IORING_OP_POLL_ADD) s->poll32_events = poll_events;
+        /* bug: the kernel prepared it in the call below, under sq_lock */
+        if (opcode == IORING_OP_READ && len >= LONG_READ) s->flags = IOSQE_ASYNC;
         R.sq_array[idx] = idx;
         __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
         int r = (int)syscall(SYS_io_uring_enter, R.fd, 1, 0, 0, NULL, 0);
@@ -504,7 +535,10 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     errno = EAGAIN;
     bool nowait = !always;   /* r is a RWF_NOWAIT result (may be short before EOF) */
     if (((write && wfail_hook) || (!write && rshort_hook)) && n > 1) iov.iov_len = n / 2;
-    if (!always) {
+    auto fits = [&] { return n && off <= (uint64_t)INT64_MAX - n; };
+    /* (the RWF_NOWAIT read of a range that is not there would start reading it, in this thread) */
+    if (!always && !write && n >= LONG_READ && fits() && !in_page_cache(fd, off, n, false)) errno = EAGAIN;
+    else if (!always) {
         do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
         while (r < 0 && errno == EINTR);
         if (r < 0 && !write && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {

@@ -9584,3 +9584,8 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+# test_stream_reads_1440: overlapped file reads through io_uring: large uncached ones, tmpfs, CancelIoEx, refused requests, full disk
+src/uring.cpp                   ^test_stream_reads_1440\b
+src/iocp.cpp                    ^test_stream_reads_1440\b
+src/file.cpp                    ^test_stream_reads_1440\b
+tests/test_stream_reads_1440.c  ^test_stream_reads_1440\b
