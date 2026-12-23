@@ -21,6 +21,7 @@
 #include <link.h>
 #include <linux/futex.h>
 #include <linux/perf_event.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -88,6 +89,7 @@ pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 chain chains[CHAINS];
 __thread uint32_t my_tid;
 __thread bool presents;   /* this thread has presented a frame: its waits are looked at */
+__thread uint8_t nth_wait;   /* (in the padding: a thread has no more thread-local data for it) */
 /* each thread's last waits of LONG_WAIT or more, by thread ID (two IDs may share a slot). Four, because a thread that has handed
  * its work on may have waited again before the frame ends */
 struct alignas(64) waited { uint32_t tid, by; uint64_t from, to; const char *what; const void *at; };   /* by: who ended it; at: the program's call */
@@ -101,10 +103,10 @@ used at_end[THREADS];   /* the same at the end of the frame */
 /* Where a thread that computes in a late frame is: from then on the kernel notes its program counter after each ms on the CPU.
  * That runs nothing in the thread and sends it no signal. The watcher alone fills and empties the slots; a full ring takes no more */
 constexpr uint64_t SAMPLE_FOR = 1000 * MS;   /* of one frame: what the rings hold, and the end for a program that does not present any more */
-constexpr uint64_t LEAST = 3 * MS;   /* CPU time (samples) that a line is written about */
+constexpr uint64_t LEAST = 3 * MS, SOME = 50000;   /* the CPU time (samples) and the bytes read that a line is written about */
 constexpr size_t PAGE = 4096, RING = 4 * PAGE;
 struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to; } samples[48];   /* to: 0 while it goes on */
-int refused;   /* why the kernel does not let us (errno) */
+int refused = -1;   /* why the kernel does not let us (errno); -1: not known yet */
 pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;   /* late, at_end, samples */
 
 uint64_t now(void) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -423,8 +425,12 @@ struct late_part {
     uint64_t from, to, cpu;   /* when it was looked at, and how long it was on the CPU in there */
     std::vector<uintptr_t> pc;   /* one for each ms of that outside the kernel */
     uint64_t read[2];
+    late_part *next;
 };
-late_part *to_write;   /* by the watcher: finding the names takes ms, which are not the presenting thread's */
+/* Lines to write, oldest first (late_mu). A thread of its own does it: finding the names takes ms, in which the presenting thread
+ * goes on and the watcher does not miss the next late frame */
+late_part *to_write;
+sem_t written;   /* posted for each */
 void copy_samples(const sampled &s, late_part &b)
 {
     if (s.from >= b.end) return;   /* (found when it was over) */
@@ -464,7 +470,7 @@ __attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &
     size_t n = 0, groups = 0, others = 0;
     out[0] = 0;
     auto percent = [all](size_t part) { return (unsigned)((part * 100 + all / 2) / all); };
-    if (b.tid && !__atomic_load_n(&refused, __ATOMIC_RELAXED)) {
+    if (b.tid && __atomic_load_n(&refused, __ATOMIC_RELAXED) <= 0) {
         append(out, size, n, "%s", b.name);
         if (!b.in_chain) append(out, size, n, " (not in the chain above)");
         if (!b.sampled) append(out, size, n, " computed most, but there are too few samples of it");
@@ -522,29 +528,42 @@ __attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &
         if (percent(others)) append(out, size, n, "%sothers %u %%", sep, percent(others));
         append(out, size, n, "; SleepEx(0) %u x", b.zero_sleeps);
     }
-    if (b.read[0] + b.read[1] >= 50000) append(out, size, n, "%sthe process read %.1f MB, %.1f MB from the disk", n ? "; " : "", (double)b.read[0] / 1e6, (double)b.read[1] / 1e6);
+    if (b.read[0] + b.read[1] >= SOME) append(out, size, n, "%sthe process read %.1f MB, %.1f MB from the disk", n ? "; " : "", (double)b.read[0] / 1e6, (double)b.read[1] / 1e6);
 }
-/* next: leaves it to the watcher. NULL: writes what there is; when it returns, the watcher is not in the middle of it either */
-void write_late_part(late_part *next)
+/* all there are; when it returns, no other thread is in the middle of one either */
+void write_late_parts(void)
 {
     static pthread_mutex_t writing = PTHREAD_MUTEX_INITIALIZER;
-    late_part *b = next ? __atomic_exchange_n(&to_write, next, __ATOMIC_ACQ_REL) : nullptr;
-    if (next && !b) return;   /* (else it has not come to the one before) */
     tt::ScopedLock l(writing);
-    if (!b) b = __atomic_exchange_n(&to_write, nullptr, __ATOMIC_ACQ_REL);
-    if (!b) return;
-    char line[1000];
-    put_late_part(line, sizeof line, *b);
-    if (line[0]) tt_log("  %s\n", line);
-    delete b;
+    for (;;) {
+        late_part *b;
+        {
+            tt::ScopedLock k(late_mu);
+            if (!(b = to_write)) return;
+            to_write = b->next;
+        }
+        char line[1000];
+        if (testing("slow")) usleep(300000);
+        put_late_part(line, sizeof line, *b);
+        if (line[0]) tt_log("  %s\n", line);
+        delete b;
+    }
+}
+void *write_lines_later(void *)
+{
+    /* asks for the right to sample; not the watcher, because the first one of a system waits for all CPUs, several ms and more under
+     * load. It stays open, so that no other one does */
+    __atomic_store_n(&refused, open_samples(0, true) < 0 ? errno : 0, __ATOMIC_RELEASE);
+    for (;;) {
+        while (sem_wait(&written) && errno == EINTR) {}
+        write_late_parts();
+    }
+    return nullptr;
 }
 void *watch(void *)
 {
     uint64_t looked = 0, look_again = 0;
-    /* asks for the right to sample. It stays open: the first one of a system makes it wait for all CPUs, several ms */
-    if (open_samples(0, true) < 0) __atomic_store_n(&refused, errno, __ATOMIC_RELAXED);
     for (;;) {
-        write_late_part(nullptr);
         uint64_t t = now(), next = t + LATE_MIN, frame = 0;
         if (uint64_t p = __atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE)) {
             const uint32_t id = __atomic_load_n(&presenting.tid, __ATOMIC_RELAXED);
@@ -567,15 +586,17 @@ void *watch(void *)
         }
         if (frame) {
             forget_samples();
-            tt::ScopedLock l(late_mu);
-            late.n = read_clocks(late.t);
-            late.at = now();
+            uint64_t read[2];
+            n_seen = read_clocks(seen);
+            seen_at = now();
+            read_bytes(read);
+            look_again = __atomic_load_n(&refused, __ATOMIC_ACQUIRE) ? 0 : seen_at + MS;   /* (who is busy now, not who was in the frame so far) */
+            tt::ScopedLock l(late_mu);   /* (only now: the presenting thread may be waiting for it) */
+            memcpy(late.t, seen, n_seen * sizeof *seen);
+            memcpy(late.read, read, sizeof read);
+            late.n = n_seen;
+            late.at = seen_at;
             late.frame = frame;
-            read_bytes(late.read);
-            memcpy(seen, late.t, late.n * sizeof *seen);
-            n_seen = late.n;
-            seen_at = late.at;
-            look_again = refused ? 0 : late.at + MS;   /* (who is busy now, not who was in the frame so far) */
         } else {
             if (over) {
                 if (late.frame) forget_samples();
@@ -601,7 +622,9 @@ void start_watch(void)
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, 64 << 10);
+    sem_init(&written, 0, 0);
     pthread_create(&t, &a, watch, nullptr);   /* (without it the lines have no CPU times) */
+    pthread_create(&t, &a, write_lines_later, nullptr);
     pthread_attr_destroy(&a);
 }
 /* the longest one that ended in [from, to]. Only its part in there counts, and is what *out has: before that it held nobody up */
@@ -726,7 +749,7 @@ void say_refused(void)
 {
     static bool said;
     const int e = __atomic_load_n(&refused, __ATOMIC_RELAXED);
-    if (!e || __atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) return;
+    if (e <= 0 || __atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) return;
     int level = 0;
     if (FILE *f = fopen("/proc/sys/kernel/perf_event_paranoid", "re")) { if (fscanf(f, "%d", &level) != 1) level = 0; fclose(f); }
     char why[160];
@@ -840,7 +863,16 @@ void write_lines(uint64_t t, uint64_t present)
             tt_log("  in that frame: %s%s\n", threads, more);
             if (in[0]) tt_log("%s\n", in);
             say_refused();
-            write_late_part(busiest);
+            if (!busiest->tid && busiest->read[0] + busiest->read[1] < SOME) delete busiest;
+            else {
+                {
+                    tt::ScopedLock l(late_mu);
+                    late_part **last = &to_write;
+                    while (*last) last = &(*last)->next;
+                    *last = busiest;
+                }
+                sem_post(&written);
+            }
         }
         if (summary[0]) tt_log("%s\n", summary);
     }
@@ -850,7 +882,7 @@ void destroyed(uint64_t key)
 {
     char summary[1300];
     summary[0] = 0;
-    write_late_part(nullptr);   /* (the program may end now) */
+    write_late_parts();   /* (the program may end now) */
     {
         tt::ScopedLock l(mu);
         chain *c = key ? find(key) : nullptr;
@@ -888,8 +920,7 @@ __attribute__((noinline)) void note_wait(const void *word, const char *what, uin
     }
     uint64_t by = __atomic_load_n(&wakers[(uintptr_t)word / 4 % SLOTS], __ATOMIC_RELAXED);
     uint32_t id = tid();
-    static __thread unsigned nth;
-    waited &w = waits[id % SLOTS][nth++ % std::size(waits[0])];
+    waited &w = waits[id % SLOTS][nth_wait++ % std::size(waits[0])];
     __atomic_store_n(&w.tid, 0, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     w.by = woken && (uint32_t)(by >> 32) == (uint32_t)(uintptr_t)word ? (uint32_t)by : 0;
@@ -953,7 +984,8 @@ TIMED(vkWaitForPresentKHR, TT_FRAME_SHOWN, (VkDevice d, VkSwapchainKHR s, uint64
 TIMED(vkWaitForPresent2KHR, TT_FRAME_SHOWN, (VkDevice d, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi), (d, s, wi))
 TIMED(vkAllocateMemory, TT_FRAME_MEMORY, (VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out), (d, ai, a, out))
 
-/* TITANIA_FRAME_TEST (tests): "busy": a present computes for 10 ms before it waits; "own": it calls a host library that waits */
+/* TITANIA_FRAME_TEST (tests): "busy": a present computes for 10 ms before it waits; "own": it calls a host library that waits.
+ * "refuse": the kernel does not let us sample; "slow": writing a line takes 300 ms */
 void test_present(void)
 {
     if (testing("busy")) for (uint64_t t = now(); now() - t < 10 * MS;) {}

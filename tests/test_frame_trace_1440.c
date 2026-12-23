@@ -18,7 +18,7 @@
  *   idle      "IdleThread", which has waited since the start, is woken in one frame, sleeps for 60 ms and releases the presenting thread;
  *             in a later frame that one sleeps for 20 ms before it wakes "IdleThread", which computes for 100 ms; in the last one it wakes it
  *             at once: "IdleThread" has waited, but not in that frame
- *   where     three threads hold a frame up by computing for 100 ms each: "OwnCode" in this program, "InTitania" in CompareStringOrdinal (after
+ *   where     in three frames in a row a thread holds the frame up by computing for 100 ms: "OwnCode" in this program, "InTitania" in CompareStringOrdinal (after
  *             40 ms in which nobody computes, and reading 8 MB), "Spinner" in SleepEx(0). It prints the number of those calls
  *   port      GetQueuedCompletionStatus without a time limit: "PostThread" posts a packet after 100 ms
  *   own       own_wait.so (LD_PRELOAD; TITANIA_FRAME_TEST=own calls it in each present) waits for 100 ms in a system call of its own
@@ -223,12 +223,14 @@ static DWORD WINAPI feeder(void *unused)
     return 0;
 }
 static HANDLE wake_idler;
+static volatile double idler_woken;
 static DWORD WINAPI idler(void *unused)
 {
     (void)unused;
     named(L"IdleThread");
     for (int i = 0;; i++) {   /* (to the end of the process: a thread that has ended has no name) */
         WaitForSingleObject(wake_idler, INFINITE);
+        idler_woken = now_ms();
         if (i) compute(100); else Sleep(60);
         ReleaseSemaphore(fed, 1, NULL);
     }
@@ -470,10 +472,12 @@ static int frames_on_a_device(const char *mode, bool other)
         }
         else if (idle && (f == WARM || f == WARM + 3 || f == FRAMES - 1)) {
             if (f == WARM + 3) Sleep(20);
+            double waits = now_ms() - last_to;
             if (!SetEvent(wake_idler) || WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the idler");
+            if (f != WARM) printf("IDLER %.1f %.1f\n", waits, idler_woken - last_from);   /* its wait in this frame: at least, at most */
         }
-        else if (where && (f == WARM || f == WARM + 2 || f == WARM + 4)) {
-            if (!SetEvent(go[(f - WARM) / 2]) || WaitForSingleObject(fed, 60000) != WAIT_OBJECT_0) DIE("the worker");
+        else if (where && f >= WARM && f < WARM + 3) {
+            if (!SetEvent(go[f - WARM]) || WaitForSingleObject(fed, 60000) != WAIT_OBJECT_0) DIE("the worker");
         }
         else if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
         else if (fed && !idle && !where) {

@@ -3,7 +3,7 @@
 # FRAME_TRACE_WANT=none: nothing may be logged. Run in the tests' directory.
 mode=$1
 if [ "$mode" = log ] || [ "$mode" = two ]; then   # the log's reader stops for 400 ms at the empty lines that fill it
-    out=$({ { ../titania test_frame_trace_1440.exe $mode 2>&1 >&3; echo "exit code $?" >&3; } | { while IFS= read -r l && [ -n "$l" ]; do printf '%s\n' "$l"; done; sleep 0.4; cat; } | grep .; } 3>&1)
+    out=$({ { ../titania test_frame_trace_1440.exe $mode 2>&1 >&3; echo "exit code $?" >&3; } | { while IFS= read -r l && [ -n "$l" ]; do printf '%s\n' "$l"; done; sleep 0.4; cat; } | grep --line-buffered .; } 3>&1)   # (whole lines: the program's own go to the same pipe)
     case $out in *"exit code 0"*) rc=0 ;; *) rc=1 ;; esac
 elif [ "$mode" = own ]; then out=$(TITANIA_FRAME_TEST=own LD_PRELOAD="$PWD/own_wait.so" ../titania test_frame_trace_1440.exe own 2>&1); rc=$?
 else out=$(../titania test_frame_trace_1440.exe "$mode" 2>&1); rc=$?; fi
@@ -45,7 +45,7 @@ case $mode in
             in='" from [0-9.]* to [0-9.]* ms into the frame of [0-9.]* ms (\([2-9]\|1[0-9]\)[0-9]\.[0-9] ms on the CPU) was in: '
             printf '%s\n' "$lines" | grep -q "\"OwnCode${in}test_frame_trace_1440.exe \([6-9][0-9]\|100\) % (+0x[0-9a-f]* [1-9][0-9]* %.*; SleepEx(0) 0 x" || { echo "FAIL: not the program's own code"; exit 1; }
             printf '%s\n' "$lines" | grep -q "\"InTitania${in}Titania \([6-9][0-9]\|100\) % (tt_CompareStringOrdinal \([6-9][0-9]\|100\) %.*; SleepEx(0) 0 x; the process read [89]\.[0-9] MB, " || { echo "FAIL: not the function in Titania, or not what was read"; exit 1; }
-            zero=$(printf '%s\n' "$lines" | sed -n "s/.*\"Spinner${in}\(kernel\|Titania\) .*; SleepEx(0) \([0-9]*\) x.*/\3/p")
+            zero=$(printf '%s\n' "$lines" | sed -n "s/.*\"Spinner${in}\(kernel\|Titania\|libc.so.6\|linux-gate.so.1\) .*; SleepEx(0) \([0-9]*\) x.*/\3/p")
             [ "${zero:-0}" -ge 1000 ] && [ "$zero" -le "$(printf '%s\n' "$out" | sed -n 's/^SPUN //p')" ] || { echo "FAIL: ${zero:-no} sleeps of no time"; exit 1; }
         fi ;;
     port) printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for a wake at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"PostThread\", which waited $ms for time at " || { echo "FAIL: no line for the thread that posted"; exit 1; } ;;
@@ -68,7 +68,12 @@ case $mode in
         [ -z "$twice" ] || { echo "FAIL: a thread is listed twice:" $twice; exit 1; }
         printf '%s\n' "$out" | grep -q 'woken by [0-9]* "IdleThread", which waited [0-9.]* ms for an event at [^,]*, woken by \([0-9]*\) ' || { echo "FAIL: no way back to the presenting thread"; exit 1; }
         printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited $ms for a semaphore at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"IdleThread\", which waited \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for time at " || { echo "FAIL: the wait before the frame hides the one in it"; exit 1; }
-        printf '%s\n' "$out" | grep '\]   in that frame: ' | tail -1 | grep -q "waited $ms for a semaphore at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"IdleThread\" without a long wait; on the CPU in the last [0-9.]* ms: .*\"IdleThread\" \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms" || { echo "FAIL: a wait before the frame is shown as its reason"; exit 1; } ;;
+        printf '%s\n' "$out" | grep '\]   in that frame: ' | tail -1 | grep -q "waited $ms for a semaphore at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"IdleThread\"\( without a long wait\|, which waited [0-9.]* ms for an event at [^;]*\); on the CPU in the last [0-9.]* ms: .*\"IdleThread\" \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms" || { echo "FAIL: not the thread that computed"; exit 1; }
+        # the wait that is shown is the part inside the frame, which the program has measured (the last two frames; none is shown below 5 ms)
+        printf '%s\n' "$out" | awk '/^IDLER / { least[++p] = $2; most[p] = $3 }
+            /\]   in that frame: .*woken by [0-9]* "IdleThread"/ { shown[++l] = match($0, /"IdleThread", which waited [0-9.]* ms for an event at /) ? substr($0, RSTART + 27) + 0 : 0 }
+            END { for (i = 1; i <= 2; i++) { s = shown[l - 2 + i]; if (s ? s < least[i] - 0.1 || s > most[i] + 0.1 : least[i] > 5) bad = 1; print "IdleThread waited " least[i] " to " most[i] " ms, shown: " s }
+                  exit bad || p != 2 || l < 3 }' >&2 || { echo "FAIL: a wait before the frame is shown as its reason"; exit 1; } ;;
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
         printf '%s\n' "$hitches" | grep 'pipelines' && { echo "FAIL: pipelines"; exit 1; } ;;
     pipeline) printf '%s\n' "$hitches" | grep -q "pipelines \([89]\|[1-9][0-9]\)[0-9]\.[0-9] ms ([0-9]* x, longest $ms), " || { echo "FAIL: no line for the pipelines"; exit 1; } ;;

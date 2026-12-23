@@ -6,7 +6,7 @@ namespace tt {
 
 /* is there a call instruction right in front of ra? "call rel32", or one of the "call *r/m" forms (FF /2), whose length by
  * its ModRM byte must end exactly at ra. Reads ra[-7] to ra[-1]: where those may not be readable, pass the end of a copy. */
-inline bool call_before(const uint8_t *ra)
+[[maybe_unused]] static bool call_before(const uint8_t *ra)
 {
     if (ra[-5] == 0xE8) return true;
     for (int n = 2; n <= 7; n++) {
