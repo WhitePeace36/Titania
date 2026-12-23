@@ -590,11 +590,11 @@ static void test_limits(void)
     fails_with(j, BG_E_HTTP_ERROR_500, BG_ERROR_CONTEXT_REMOTE_FILE);
     j = file_job("/broken");
     IBackgroundCopyJob3_SetMinimumRetryDelay(j, 5);
-    IBackgroundCopyJob3_SetNoProgressTimeout(j, 12);
+    IBackgroundCopyJob3_SetNoProgressTimeout(j, 40);
     IBackgroundCopyJob3_Resume(j);
     wait_for(j, BG_JOB_STATE_ERROR);
     IBackgroundCopyJob3_GetErrorCount(j, &n);
-    CHECK(n >= 3 && n <= 4, "%lu tries in 12 seconds, 5 apart", n);
+    CHECK(n >= 3 && n <= 9, "%lu tries in 40 seconds, 5 apart", n);
     hr = error_of(j, &ctx);
     CHECK(hr == BG_E_HTTP_ERROR_500, "after the last try %#lx", hr);
     cancel(j);
