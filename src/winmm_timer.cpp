@@ -5,7 +5,9 @@
  * periodic timers keep their phase (each tick is due one period after the previous one was due).
  * Callbacks (or SetEvent/PulseEvent) run on that thread without any lock held, so a callback may
  * set or kill timers, its own included. TIME_KILL_SYNCHRONOUS: timeKillEvent returns only once no
- * callback of the timer runs any more (unless called from the timer thread itself). Timer IDs are
+ * callback of the timer runs any more (unless called from the timer thread itself). A program that ends
+ * the thread in a callback has no timers any more: timeSetEvent still gives an ID, nothing fires, and a
+ * synchronous kill of that timer hangs, of any other returns (recorded on Windows 11 26100, RUN16 part AY). Timer IDs are
  * not reused right away (Wine's timer tests: a killed or expired ID fails with TIMERR_NOCANDO);
  * they are 16-bit as Wine's (programs keep them in a WORD).
  *
@@ -46,7 +48,8 @@ struct MmTimer {
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t wake;
 pthread_once_t wake_once = PTHREAD_ONCE_INIT;
-pthread_mutex_t cb_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* held around TIME_KILL_SYNCHRONOUS callbacks (recursive: a callback may kill its timer) */
+UINT sync_id = 0;   /* the TIME_KILL_SYNCHRONOUS timer whose callback runs */
+pthread_cond_t sync_done = PTHREAD_COND_INITIALIZER;
 MmTimer timers[MAX_TIMERS];
 UINT created = 0;
 HANDLE thread = nullptr;
@@ -116,12 +119,12 @@ DWORD WINAPI timer_thread(void *)
          * Wine's timer.c test_timer_lifetime) */
         else if (t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE)) { next->id = 0; next->period = 0; }   /* gone before the event wakes anyone */
         else next->firing = true;
-        /* TIME_KILL_SYNCHRONOUS: cb_lock is taken before the timer lock goes, so a timeKillEvent that
-         * finds the timer still set waits for this callback (bug in the first version: taken after,
-         * a kill in between returned and the callback still ran) */
+        /* TIME_KILL_SYNCHRONOUS: marked before the timer lock goes, so a timeKillEvent that finds the timer
+         * still set waits for this callback. (bug: a lock held around the callback: once the program had ended
+         * the thread in one, the kill of every synchronous timer hung) */
         bool fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
-        bool hold_cb = fn && (t.flags & TIME_KILL_SYNCHRONOUS);
-        if (hold_cb) pthread_mutex_lock(&cb_lock);
+        bool sync = fn && (t.flags & TIME_KILL_SYNCHRONOUS);
+        if (sync) sync_id = t.id;
         pthread_mutex_unlock(&lock);
         bool bad_cb = false;
         if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
@@ -140,8 +143,8 @@ DWORD WINAPI timer_thread(void *)
             if (exec_ok) ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
             else bad_cb = true;
         }
-        if (hold_cb) pthread_mutex_unlock(&cb_lock);
         pthread_mutex_lock(&lock);
+        if (sync) { sync_id = 0; pthread_cond_broadcast(&sync_done); }
         if (bad_cb && next->id == t.id) {
             UINT p = next->period;
             next->id = 0; next->period = 0; next->firing = false;
@@ -214,12 +217,14 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
         pthread_mutex_unlock(&lock);
     }
     pthread_cond_signal(&wake);
-    /* during shutdown the timer thread is frozen, maybe inside a callback holding cb_lock: no wait
+    /* during shutdown the timer thread is frozen, maybe inside a callback: no wait
      * (bug: timeKillEvent from DLL_PROCESS_DETACH blocked until the exit watchdog, 5 s) */
     if (down) return TIMERR_NOERROR;
     period_ref(period, false);
-    /* wait for a running callback of it (the timer thread itself holds cb_lock already: recursive) */
-    if (flags & TIME_KILL_SYNCHRONOUS) { tt::ScopedLock c(cb_lock); }
+    if (flags & TIME_KILL_SYNCHRONOUS) {
+        tt::ScopedLock l(lock);
+        if ((DWORD)tt_ensure_thread()->tid != thread_id) while (sync_id == id) pthread_cond_wait(&sync_done, &lock);
+    }
     return TIMERR_NOERROR;
 }
 
