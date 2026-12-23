@@ -860,7 +860,14 @@ static void test_foreign(void)
     printf("%llu ms for 80 refused queries\n", t0);
     CHECK(t0 < 1500);
     CHECK(pResumeProcess(pi.hProcess) != 0);   /* (refused is not done, although it ends without an answer too) */
+    /* bug: a thread whose process refuses was "no such thread" (87), although Toolhelp lists it (PB-7) */
+    SetLastError(0);
+    HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, pi.dwThreadId);
+    CHECK(!t && GetLastError() == ERROR_ACCESS_DENIED);
+    if (t) CloseHandle(t);
     finish(&pi);
+    SetLastError(0);
+    CHECK(!OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, pi.dwThreadId) && GetLastError() == ERROR_INVALID_PARAMETER);   /* ended: gone */
 }
 static int linux_fds(DWORD pid)
 {

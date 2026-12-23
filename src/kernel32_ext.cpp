@@ -2049,7 +2049,12 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
             return NULL;
         }
         HANDLE h = tt_rthread_open((DWORD)owner, tid);
-        if (!h) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
+        if (!h) {
+            const DWORD e = tt_get_last_error();
+            tt_set_last_nt_error(e == ERROR_ACCESS_DENIED ? (NTSTATUS)0xC0000022 : e == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC0000017
+                                                                                 : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
+            return NULL;
+        }
         if (inherit) tt_handle_set_flags(h, 1, 1);
         if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
         tt_handle_set_access(h, rights);
