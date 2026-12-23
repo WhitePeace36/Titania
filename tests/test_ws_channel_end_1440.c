@@ -448,6 +448,8 @@ static void pairs_test(void)
     hr2 = WsWriteMessageStart(out, m[1], NULL, NULL);
     CHECK(hr == S_OK && hr2 == E_INVALID_OPERATION_, "WsWriteMessageStart twice: %08lx %08lx", hr, hr2);
     hr = WsWriteBody(m[0], &g_body, WS_WRITE_REQUIRED_VALUE, &v, sizeof v, NULL);
+    hr2 = WsWriteMessageEnd(in, m[0], NULL, NULL);
+    CHECK(hr2 == E_INVALID_OPERATION_, "WsWriteMessageEnd on another channel: %08lx", hr2);
     hr2 = WsWriteMessageEnd(out, m[0], NULL, NULL);
     CHECK(hr == S_OK && hr2 == S_OK, "the first message goes on: %08lx %08lx", hr, hr2);
     hr = send_value(out, 8);

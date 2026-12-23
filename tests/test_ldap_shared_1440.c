@@ -1,7 +1,7 @@
 /* Wave 1440: threads that share a wldap32 session. The session was locked while a call waited for the server's answer: every
  * other call on it, ldap_unbind included, waited for the slowest one, and a thread ended in that wait blocked the session for good.
  * Nor does one request's timeout, or a request that is still being sent, disturb the others.
- * usage: test_ldap_shared_1440.exe [TLSPORT | -1 | -2 | -3 (one of the later parts)]   (the TLS 1.3 port of tests/tls_duplex.py) */
+ * usage: test_ldap_shared_1440.exe [TLSPORT | -1 ... -6 (one of the later parts)]   (the TLS 1.3 port of tests/tls_duplex.py) */
 #include <winsock2.h>
 #include <windows.h>
 #include <winldap.h>
@@ -128,7 +128,7 @@ static int big_request(peer *p)
     static unsigned char b[65536];
     int have = 0, left = 1, id = 0;
     while (left > 0) {
-        int n = recv(p->s, (char *)b + (id ? 0 : have), id ? (int)sizeof b : (int)sizeof b - have, 0);
+        int n = recv(p->s, (char *)b + (id ? 0 : have), id ? min(left, (int)sizeof b) : (int)sizeof b - have, 0);
         if (n <= 0) return 0;
         have += n;
         if (id) { left -= n; continue; }
@@ -289,6 +289,124 @@ static void starttls_test(void)
     closesocket(p.s);
 }
 
+/* ldap_abandon waits for a request that is being sent, StartTLS comes meanwhile: nothing plain may go out beside it */
+static DWORD WINAPI abandoner(void *ld) { return ldap_abandon(ld, 99); }
+static void abandon_test(void)
+{
+    peer p;
+    call a, b, t;
+    DWORD ms = 4000;
+    LDAP *ld = session(&p, &a);
+    answer(&p, next_request(&p, 5000), 6);
+    ended(a.th, 1500, "the first request");
+    setsockopt(p.s, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms);
+    start_other(&b, ld, 1, big_comparer);
+    being_sent(&p);
+    HANDLE th = CreateThread(NULL, 0, abandoner, ld, 0, NULL);
+    Sleep(50);
+    start_other(&t, ld, 1, tls_starter);
+    Sleep(50);
+    int id = big_request(&p);
+    Sleep(100);
+    answer(&p, id, 6);
+    ended(b.th, 1500, "the large request");
+    id = next_request(&p, 1500);
+    CHECK(id && p.op == 0x77, "after the large request came %02x, not StartTLS", p.op);
+    CHECK(next_request(&p, 200) == 0, "%02x beside StartTLS", p.op);
+    unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x78, 7, 10, 1, 2, 4, 0, 4, 0 };
+    send(p.s, (char *)r, sizeof r, 0);
+    ended(t.th, 1500, "a refused ldap_start_tls_s");
+    CHECK(next_request(&p, 1500) && p.op == 0x50, "ldap_abandon after StartTLS: %02x", p.op);
+    ended(th, 1500, "ldap_abandon");
+    if (g_fail) return;
+    ldap_unbind_s(ld);
+    closesocket(p.s);
+}
+
+/* StartTLS that fails after the server's yes: the connection cannot go on, the next request gets a new one */
+static void broken_starttls_test(void)
+{
+    static const char behind[3][4] = { "", "abc", { 0x30, 5, 2 } };   /* no TLS behind the answer; plain bytes in one piece with it */
+    for (int extra = 0; extra < 3; extra++) {
+        peer p;
+        call a, t;
+        char buf[4096];
+        DWORD ms = 1500;
+        LDAP *ld = session(&p, &a);
+        answer(&p, next_request(&p, 5000), 6);
+        ended(a.th, 1500, "the first request");
+        setsockopt(p.s, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms);
+        start_other(&t, ld, 1, tls_starter);
+        int id = next_request(&p, 1500);
+        unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x78, 7, 10, 1, 0, 4, 0, 4, 0, 0, 0, 0 };
+        memcpy(r + sizeof r - 3, behind[extra], 3);
+        send(p.s, (char *)r, extra ? sizeof r : sizeof r - 3, 0);
+        int n = recv(p.s, buf, sizeof buf, 0);
+        if (extra) CHECK(n <= 0 && (n == 0 || WSAGetLastError() != WSAETIMEDOUT), "a handshake goes on behind plain bytes: %d", n);
+        else {
+            CHECK(n > 0 && buf[0] == 0x16, "no ClientHello: %d", n);
+            send(p.s, "no TLS here, sorry", 18, 0);
+            while ((n = recv(p.s, buf, sizeof buf, 0)) > 0) { }   /* (an alert) */
+            CHECK(n == 0 || WSAGetLastError() != WSAETIMEDOUT, "the connection stays open after a failed handshake");
+        }
+        ended(t.th, 1500, "a broken StartTLS");
+        CHECK(t.rc == LDAP_LOCAL_ERROR, "a broken StartTLS (%d): %lu", extra, t.rc);
+        if (g_fail) return;
+        closesocket(p.s);
+        start(&a, ld, 1);
+        p.s = accept(g_listen, NULL, NULL);
+        p.have = 0;
+        answer(&p, next_request(&p, 1500), 6);
+        ended(a.th, 1500, "a request after a broken StartTLS");
+        CHECK(a.rc == LDAP_COMPARE_TRUE, "a request after a broken StartTLS: %lu", a.rc);
+        ldap_unbind_s(ld);
+        closesocket(p.s);
+    }
+}
+
+/* a server that sends without a pause (faster than the search reads) does not keep the session from ldap_unbind */
+static DWORD WINAPI flooder(void *q)
+{
+    peer *p = q;
+    enum { ONE = 1000, N = 256 };
+    static unsigned char e[N * ONE];
+    for (int i = 0; i < N; i++) {
+        unsigned char *b = e + i * ONE;
+        int n = put(b, 0x30, ONE - 6);
+        memcpy(b + n, (unsigned char[]){ 2, 1, (unsigned char)p->op }, 3); n += 3;
+        n += put(b + n, 0x64, ONE - n - 6);
+        memcpy(b + n, "\4\0", 2); n += 2;
+        n += put(b + n, 0x30, ONE - n - 6);
+        n += put(b + n, 0x30, ONE - n - 6);
+        memcpy(b + n, "\4\2cn", 4); n += 4;
+        n += put(b + n, 0x31, ONE - n - 6);
+        while (ONE - n > 12) { memcpy(b + n, "\4\4abcd", 6); n += 6; }
+        n += put(b + n, 4, ONE - n - 6);
+    }
+    while (send_all(p->s, e, sizeof e)) { }
+    return 0;
+}
+static void flood_test(void)
+{
+    static peer p;
+    call a;
+    LDAP *ld = session(&p, &a);
+    answer(&p, next_request(&p, 5000), 6);
+    ended(a.th, 1500, "the first request");
+    start_other(&a, ld, 10000, searcher);
+    p.op = next_request(&p, 1500);
+    CreateThread(NULL, 0, flooder, &p, 0, NULL);
+    Sleep(20);
+    ULONGLONG t = GetTickCount64();
+    CHECK(WaitForSingleObject(a.th, 0) == WAIT_TIMEOUT, "the search is over: %lu", a.rc);
+    ldap_unbind_s(ld);
+    t = GetTickCount64() - t;
+    CHECK(t < 100, "ldap_unbind_s behind a server that sends without a pause: %lu ms", (ULONG)t);
+    ended(a.th, 1500, "a search during ldap_unbind_s");
+    CHECK(a.rc == LDAP_SERVER_DOWN, "a search during ldap_unbind_s: %lu", a.rc);
+    closesocket(p.s);
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wsa;
@@ -364,8 +482,8 @@ int main(int argc, char **argv)
     CHECK(b.rc == LDAP_SERVER_DOWN, "a request during ldap_unbind_s: %lu", b.rc);
     closesocket(p.s);
 
-    static void (*const part[])(void) = { timeout_test, large_test, starttls_test };
-    for (int i = 0; i < 3; i++) if (argc < 2 || atoi(argv[1]) == -i - 1) part[i]();
+    static void (*const part[])(void) = { timeout_test, large_test, starttls_test, abandon_test, broken_starttls_test, flood_test };
+    for (int i = 0; i < 6; i++) if (argc < 2 || atoi(argv[1]) == -i - 1) part[i]();
 
     if (argc > 1 && atoi(argv[1]) > 0) {   /* over TLS 1.3: the first bytes after the handshake are session tickets, not an answer */
         ld = ldap_sslinitA("127.0.0.1", (ULONG)atoi(argv[1]), 1);
@@ -377,6 +495,19 @@ int main(int argc, char **argv)
         ended(a.th, 3000, "the first thread over TLS");
         ended(b.th, 3000, "the second thread over TLS");
         CHECK(a.good == 10 && b.good == 10, "over TLS: %ld and %ld of 10 answers, last %lu %lu", a.good, b.good, a.rc, b.rc);
+        if (!g_fail) ldap_unbind_s(ld);
+
+        /* the client answers KeyUpdates while its own large request fills the socket */
+        memset(g_big, 'a', BIG);
+        ld = ldap_sslinitA("127.0.0.1", (ULONG)atoi(argv[1]), 1);
+        CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
+        start_other(&a, ld, 10000, searcher);
+        Sleep(200);
+        start_other(&b, ld, 1, big_comparer);
+        ended(a.th, 9000, "a large result behind KeyUpdates");
+        ended(b.th, 9000, "a large request beside KeyUpdates");
+        CHECK(a.rc == LDAP_SUCCESS && a.good == ENTRIES, "a large result behind KeyUpdates: %lu, %ld entries", a.rc, a.good);
+        CHECK(b.rc == LDAP_COMPARE_TRUE, "a large request beside KeyUpdates: %lu", b.rc);
         if (!g_fail) ldap_unbind_s(ld);
     }
 out:

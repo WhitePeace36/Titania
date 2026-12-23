@@ -7,6 +7,7 @@
 #include "webservices_internal.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
+#include "util/tls_out.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -105,7 +106,7 @@ struct WS_MESSAGE {
     std::vector<MappedHeaderEntry> mappedHeaders;
     std::unordered_set<void *> understoodHeaders;
     WS_SECURITY_CONTEXT *securityContext = nullptr;
-    WS_CHANNEL *startedOn = nullptr;       /* that channel's started[] has it */
+    WS_CHANNEL *startedOn = nullptr;       /* the channel of its last WsReadMessageStart, WsWriteMessageStart */
 
     ~WS_MESSAGE() {
         if (ownedReader) WsFreeReader(ownedReader);
@@ -1276,52 +1277,49 @@ struct WsTls {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     explicit WsTls(SSL *s) : ssl(s) {}
     ~WsTls() {
-        ERR_clear_error(); SSL_shutdown(ssl); SSL_free(ssl); ERR_clear_error();
+        ERR_clear_error(); SSL_shutdown(ssl); tt_tls_flush(ssl); SSL_free(ssl); ERR_clear_error();
         pthread_mutex_destroy(&lock);
     }
     WsTls(const WsTls &) = delete;
     WsTls &operator=(const WsTls &) = delete;
 };
 
-/* one SSL_read or SSL_write: its result, *err the SSL_get_error */
-template <class Call> static int ws_tls_io(WsTls *tls, int *err, Call call) {
-    tt::ScopedLock l(tls->lock);
-    int n;
-    do {
-        ERR_clear_error();
-        errno = 0;
-        n = call(tls->ssl);
-        int saved_errno = errno;
-        *err = n > 0 ? SSL_ERROR_NONE : SSL_get_error(tls->ssl, n);
-        errno = saved_errno;
-    } while (*err == SSL_ERROR_SYSCALL && n < 0 && errno == EINTR);
-    ERR_clear_error();
-    return n;
+static bool ws_tls_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int64_t deadline) {
+    for (size_t sent = 0;;) {
+        int out, err = SSL_ERROR_NONE;
+        {
+            tt::ScopedLock l(tls->lock);
+            out = tt_tls_flush(tls->ssl);
+            if (out > 0 && sent < len) {
+                ERR_clear_error();
+                int n = SSL_write(tls->ssl, data + sent, (int)std::min<size_t>(len - sent, 65536));
+                if (n > 0) sent += (size_t)n;
+                else err = SSL_get_error(tls->ssl, n);
+                ERR_clear_error();
+                out = tt_tls_flush(tls->ssl);
+            }
+        }
+        if (out < 0 || (err != SSL_ERROR_NONE && err != SSL_ERROR_WANT_READ)) return false;
+        int left = ws_remaining_ms(deadline);
+        if (out == 0) {
+            if (!sock_wait_io(fd, POLLOUT, left)) return false;
+        } else if (err == SSL_ERROR_WANT_READ) {
+            /* in slices: the reader may take the bytes this write waits for, and nothing more arrives */
+            if (!sock_wait_io(fd, POLLIN, left < 0 ? 50 : std::min(left, 50)) && ws_remaining_ms(deadline) == 0) return false;
+        } else if (sent == len) return true;
+    }
 }
 
 static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int timeoutMs) {
     int64_t deadline = ws_deadline_ns(timeoutMs);
+    if (tls) return ws_tls_write_all(fd, tls, data, len, deadline);
     size_t sent = 0;
     while (sent < len) {
         if (!sock_wait_io(fd, POLLOUT, ws_remaining_ms(deadline))) return false;
-        if (tls) {
-            int err = 0;
-            int n = ws_tls_io(tls, &err, [&](SSL *ssl) { return SSL_write(ssl, data + sent, (int)std::min<size_t>(len - sent, 65536)); });
-            if (n > 0) { sent += (size_t)n; continue; }
-            if (err == SSL_ERROR_WANT_READ) {
-                /* in slices: the reader may take the bytes this write waits for, and nothing more arrives */
-                int left = ws_remaining_ms(deadline);
-                if (!sock_wait_io(fd, POLLIN, left < 0 ? 50 : std::min(left, 50)) && ws_remaining_ms(deadline) == 0) return false;
-                continue;
-            }
-            if (err == SSL_ERROR_WANT_WRITE) continue;
-            return false;
-        } else {
-            ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-            if (n > 0) sent += (size_t)n;
-            else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;   /* (non-blocking: poll again) */
-            else return false;
-        }
+        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) sent += (size_t)n;
+        else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;   /* (non-blocking: poll again) */
+        else return false;
     }
     return true;
 }
@@ -1329,12 +1327,22 @@ static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int
 static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int timeoutMs) {
     int64_t deadline = ws_deadline_ns(timeoutMs);
     while (tls) {
-        int err = 0;
-        int n = ws_tls_io(tls, &err, [&](SSL *ssl) { return SSL_read(ssl, buf, (int)std::min<size_t>(maxLen, 65536)); });
+        int n, out, err = SSL_ERROR_NONE;
+        {
+            tt::ScopedLock l(tls->lock);
+            ERR_clear_error();
+            errno = 0;
+            n = SSL_read(tls->ssl, buf, (int)std::min<size_t>(maxLen, 65536));
+            int saved_errno = errno;
+            if (n <= 0) err = SSL_get_error(tls->ssl, n);
+            ERR_clear_error();
+            out = tt_tls_flush(tls->ssl);   /* the answer to a KeyUpdate, or what a writer has left there */
+            if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR) continue;
+        }
         if (n > 0) return n;
         if (err == SSL_ERROR_ZERO_RETURN) return 0;
-        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return -1;
-        if (!sock_wait_io(fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, ws_remaining_ms(deadline))) return -2; /* timeout */
+        if (err != SSL_ERROR_WANT_READ || out < 0) return -1;
+        if (!sock_wait_io(fd, (short)(out ? POLLIN : POLLIN | POLLOUT), ws_remaining_ms(deadline))) return -2; /* timeout */
     }
     if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2; /* timeout */
     while (true) {
@@ -2171,7 +2179,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
             }
         }
         SSL_set_fd(ssl, fd);
-        if (!ssl_connect_nb(fd, ssl, timeout)) {
+        if (!ssl_connect_nb(fd, ssl, timeout) || !tt_tls_out_init(ssl)) {
             cleanup_local();
             return WS_E_SECURITY_VERIFICATION_FAILURE;
         }
@@ -2366,7 +2374,6 @@ static HRESULT channel_check_started(WS_CHANNEL *ch, int dir) {
 static void channel_set_started(WS_CHANNEL *ch, int dir, WS_MESSAGE *m) {
     tt::ScopedLock l(ch->lock);
     ch->started[dir] = m;
-    m->startedOn = ch;
 }
 static void channel_message_over(WS_CHANNEL *ch, WS_MESSAGE *m) {
     tt::ScopedLock l(ch->lock);
@@ -2390,6 +2397,7 @@ static HRESULT write_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, con
     }
     hr = setup_writer_for_channel(channel, message->ownedWriter, error);
     if (SUCCEEDED(hr)) hr = WsWriteEnvelopeStart(message, message->ownedWriter, nullptr, nullptr, error);
+    if (SUCCEEDED(hr)) message->startedOn = channel;
     if (SUCCEEDED(hr) && !whole) channel_set_started(channel, ChannelIoScope::WRITE, message);
     return hr;
 }
@@ -2569,6 +2577,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     if (channel->isCustom && channel->customCbs.writeMessageEndCallback && channel->customInstance)
         return channel->customCbs.writeMessageEndCallback(channel->customInstance, message, asyncContext, error);
 
+    if (message->startedOn != channel) return WS_E_INVALID_OPERATION;   /* (inferred, Windows question 99) */
     channel_message_over(channel, message);
     if (!message->ownedWriter || message->bodyWriter != message->ownedWriter) return WS_E_INVALID_OPERATION;
     HRESULT hr = WsWriteEnvelopeEnd(message, error);
@@ -2779,6 +2788,7 @@ static HRESULT read_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, cons
         HRESULT hr = setup_reader_for_channel(channel, message->ownedReader, xmlData, xmlLen, error);
         if (FAILED(hr)) return hr;
         hr = WsReadEnvelopeStart(message, message->ownedReader, nullptr, nullptr, error);
+        if (SUCCEEDED(hr)) message->startedOn = channel;
         if (SUCCEEDED(hr) && !whole) channel_set_started(channel, ChannelIoScope::READ, message);
         return hr;
     }

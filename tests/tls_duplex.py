@@ -7,8 +7,11 @@ The path of a connection's first request says what the server does with it:
   /reneg/M/N   the same, with renegotiations instead (use the TLS 1.2 port)
   /noread/N    sends N responses and reads nothing more
   /nosend/M    reads M requests, then sends the one response with their number
+  /late/M/N    sends N responses, each behind a KeyUpdate that asks for one, and only then reads the M requests and sends
+               the one with their number: the client answers the KeyUpdates while its own requests fill the socket
   /silent      reads and sends nothing more
-A connection that speaks LDAP instead (tests/test_ldap_shared_1440.c) gets its answers two by two, the second request's first.
+A connection that speaks LDAP instead (tests/test_ldap_shared_1440.c) gets its answers two by two, the second request's first;
+if it begins with a search, it gets 24 entries of 1 MB, each behind a KeyUpdate, before anything else is read.
 usage: tls_duplex.py PORTFILE CERTFILE SECONDS   (PORTFILE: "<TLS 1.3 port> <TLS 1.2 port>")"""
 import ctypes
 import ctypes.util
@@ -98,6 +101,34 @@ class Conn:
                 self.good += 1
             self.requests += 1
 
+    def write(self, out):
+        while True:
+            r, e = self.call(S.SSL_write, out, len(out))
+            if r > 0:
+                return
+            if e not in (WANT_READ, WANT_WRITE):
+                raise EOFError
+            self.wait(e)
+
+    def ldap_late(self):
+        def tlv(tag, body):
+            return bytes([tag, 0x84]) + len(body).to_bytes(4, "big") + body
+        ident = bytes(self.inp[2:5])
+        del self.inp[:2 + self.inp[1]]
+        time.sleep(0.5)   # (a large compare fills the socket meanwhile)
+        value = tlv(0x30, tlv(0x30, b"\x04\x02cn" + tlv(0x31, tlv(4, b"b" * (1 << 20)))))
+        for _ in range(24):
+            S.SSL_key_update(self.ssl, 1)
+            self.write(tlv(0x30, ident + tlv(0x64, b"\x04\x04cn=a" + value)))
+        self.write(b"\x30\x0c" + ident + b"\x65\x07\x0a\x01\x00\x04\x00\x04\x00")
+        while len(self.inp) < 6 or len(self.inp) < 2 + (self.inp[1] & 127) + int.from_bytes(self.inp[2:2 + (self.inp[1] & 127)], "big"):
+            if not self.read():
+                self.wait(WANT_READ)
+        head = 2 + (self.inp[1] & 127)
+        ident = bytes(self.inp[head:head + 3])
+        del self.inp[:head + int.from_bytes(self.inp[2:head], "big")]
+        self.write(b"\x30\x0c" + ident + b"\x6f\x07\x0a\x01\x06\x04\x00\x04\x00")
+
     def serve(self):
         while True:
             n, e = self.call(S.SSL_accept)
@@ -111,6 +142,8 @@ class Conn:
                 self.wait(WANT_READ)
         what, *a = self.path.strip("/").split("/")
         a = [int(x) for x in a]
+        if what == "ldap" and len(self.inp) > 5 and self.inp[5] == 0x63:
+            self.ldap_late()
         if what == "ldap":
             ids = []
             while True:
@@ -127,12 +160,16 @@ class Conn:
         if what == "silent":
             time.sleep(6)
             return
-        reads = what != "noread"
-        m = {"duplex": a[0], "reneg": a[0], "nosend": a[0], "noread": 0}[what] if a else 0
-        n = {"duplex": a[-1], "reneg": a[-1], "nosend": 0, "noread": a[0]}[what] if a else 0
+        reads = what not in ("noread", "late")
+        if what == "late":
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            time.sleep(0.5)   # (its requests fill the socket meanwhile)
+        m = {"duplex": a[0], "late": a[0], "reneg": a[0], "nosend": a[0], "noread": 0}[what] if a else 0
+        n = {"duplex": a[-1], "late": a[-1], "reneg": a[-1], "nosend": 0, "noread": a[0]}[what] if a else 0
         sent, last, out, handshake = 0, False, None, False
         while True:
             busy = False
+            reads = reads or (what == "late" and sent >= n and out is None)
             if handshake:   # a TLS 1.2 renegotiation: no application data of ours until it is over
                 r, e = self.call(S.SSL_do_handshake)
                 if r != 1 and e not in (WANT_READ, WANT_WRITE):
@@ -142,7 +179,7 @@ class Conn:
                 busy = self.read()
             if out is None and not handshake:
                 if sent < n:
-                    if what == "duplex" and sent % 4 == 3:
+                    if what == "late" or (what == "duplex" and sent % 4 == 3):
                         S.SSL_key_update(self.ssl, 1)
                     if what == "reneg" and sent % 50 == 49:
                         S.SSL_renegotiate(self.ssl)

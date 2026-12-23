@@ -327,6 +327,7 @@ int main(int argc, char **argv)
         duplex(p12, "duplex", 150, 600, 0);
         duplex(p12, "reneg", 150, 600, 0);
         duplex(p13, "nosend", 50, 0, 0);
+        duplex(p13, "late", 300, 20, 40000);   /* (passed before too: only wldap32 wrote into a full socket again and again) */
         blocked(p13, 0);
         blocked(p13, 1);
         half_sent(p13);
