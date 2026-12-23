@@ -139,8 +139,9 @@ static void test_hnetcfg(void)
             BSTR sn = SysAllocString(L"TestSvc"), ap = SysAllocString(L"C:\\test.exe");
             VARIANT_BOOL restr = VARIANT_TRUE;
             CHECK(INetFwServiceRestriction_ServiceRestricted(sr, sn, ap, &restr) == S_OK && restr == VARIANT_FALSE);
-            CHECK(INetFwServiceRestriction_RestrictService(sr, sn, ap, VARIANT_TRUE, VARIANT_FALSE) == S_OK);
-            CHECK(INetFwServiceRestriction_ServiceRestricted(sr, sn, ap, &restr) == S_OK && restr == VARIANT_TRUE);
+            CHECK(INetFwServiceRestriction_RestrictService(sr, sn, ap, VARIANT_TRUE, VARIANT_FALSE) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
+            CHECK(INetFwServiceRestriction_ServiceRestricted(sr, sn, ap, &restr) == S_OK && restr == VARIANT_FALSE);
+            CHECK(INetFwServiceRestriction_RestrictService(sr, sn, ap, VARIANT_FALSE, VARIANT_FALSE) == S_OK);
             SysFreeString(sn); SysFreeString(ap);
             INetFwServiceRestriction_Release(sr);
         }
@@ -158,8 +159,8 @@ static void test_hnetcfg(void)
         CHECK(INetFwPolicy2_get_FirewallEnabled(p2, NET_FW_PROFILE2_PUBLIC, &en) == S_OK && en == VARIANT_TRUE);
 
         NET_FW_MODIFY_STATE ms = NET_FW_MODIFY_STATE_GP_OVERRIDE;
-        CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_PRIVATE, VARIANT_TRUE) == S_OK);
-        CHECK(INetFwPolicy2_get_LocalPolicyModifyState(p2, &ms) == S_OK && ms == NET_FW_MODIFY_STATE_INBOUND_BLOCKED);
+        CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_PRIVATE, VARIANT_TRUE) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
+        CHECK(INetFwPolicy2_get_LocalPolicyModifyState(p2, &ms) == S_OK && ms == NET_FW_MODIFY_STATE_OK);
         CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_PRIVATE, VARIANT_FALSE) == S_OK);
         CHECK(INetFwPolicy2_get_LocalPolicyModifyState(p2, &ms) == S_OK && ms == NET_FW_MODIFY_STATE_OK);
 
@@ -996,6 +997,13 @@ static void hnetcfg_seed_registry(void)
         L"v2.30|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Domain|Profile=Public|LPort=80|LPort=443|"
         L"LA4=10.0.0.1|LA6=fe80::1|IFType=Lan|IFType=Wireless|Name=Titania346Netsh|Desc=netsh rule|Edge=TRUE|";
     set_rule_value(L"!346c_netsh", netsh_rule, sizeof netsh_rule);
+    /* block rules as an earlier Titania stored them: one in force, one switched off that is in a group with an allow rule */
+    static const WCHAR stored[] = L"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=6|LPort=34603|Name=Titania1440Stored|";
+    static const WCHAR grouped[] = L"v2.30|Action=Block|Active=FALSE|Dir=In|Protocol=6|LPort=34604|Name=Titania1440Grouped|EmbedCtxt=Titania1440Group|";
+    static const WCHAR beside[] = L"v2.30|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=34605|Name=Titania1440Beside|EmbedCtxt=Titania1440Group|";
+    set_rule_value(L"!1440a", stored, sizeof stored);
+    set_rule_value(L"!1440b", grouped, sizeof grouped);
+    set_rule_value(L"!1440c", beside, sizeof beside);
 }
 
 /* A program's own INetFwRule (review 346 L3: its values are checked like FwRule's setters check them) */
@@ -1079,6 +1087,110 @@ static int variant_is_bstr_pair(const VARIANT *v, const WCHAR *a, const WCHAR *b
         SafeArrayUnaccessData(v->parray);
     }
     return ok;
+}
+
+/* Nothing blocks traffic (docs/UNSUPPORTED.md), so whatever would is refused and changes nothing; allow rules keep working, and
+ * the block rules that an earlier version stored can be read, renamed, switched off and removed */
+static void hnetcfg_blocks_nothing(INetFwPolicy2 *p2, INetFwRules *rules, INetFwMgr *mgr)
+{
+    const HRESULT refused = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), missing = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    BSTR name = SysAllocString(L"Titania1440Rule"), text = SysAllocString(L"a description"), group = SysAllocString(L"Titania1440Group");
+    BSTR stored = SysAllocString(L"Titania1440Grouped"), beside = SysAllocString(L"Titania1440Beside");
+    INetFwRule *r = NULL, *live = NULL;
+    NET_FW_ACTION act = NET_FW_ACTION_MAX;
+    VARIANT_BOOL on = VARIANT_TRUE;
+    LONG before = 0, after = 0;
+
+    /* a rule object of the program's own may say block, the list does not take it, whether it is switched on or not */
+    CHECK(CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&r) == S_OK && r);
+    CHECK(INetFwRule_put_Name(r, name) == S_OK && INetFwRule_put_Action(r, NET_FW_ACTION_BLOCK) == S_OK && INetFwRule_get_Action(r, &act) == S_OK && act == NET_FW_ACTION_BLOCK);
+    INetFwRules_get_Count(rules, &before);
+    for (int i = 0; i < 2; i++) {
+        CHECK(INetFwRule_put_Enabled(r, i ? VARIANT_TRUE : VARIANT_FALSE) == S_OK);
+        CHECK(INetFwRules_Add(rules, r) == refused);
+        CHECK(INetFwRules_Item(rules, name, &live) == missing && !live);
+    }
+    INetFwRules_get_Count(rules, &after);
+    CHECK(after == before);
+    /* as an allow rule it is taken, and then it cannot be turned into a block rule or be replaced by one */
+    CHECK(INetFwRule_put_Action(r, NET_FW_ACTION_ALLOW) == S_OK && INetFwRules_Add(rules, r) == S_OK);
+    CHECK(INetFwRules_Item(rules, name, &live) == S_OK && live);
+    if (live) {
+        CHECK(INetFwRule_put_Action(live, NET_FW_ACTION_BLOCK) == refused && INetFwRule_get_Action(live, &act) == S_OK && act == NET_FW_ACTION_ALLOW);
+        CHECK(INetFwRule_put_Action(live, NET_FW_ACTION_ALLOW) == S_OK && INetFwRule_put_Enabled(live, VARIANT_FALSE) == S_OK && INetFwRule_put_Enabled(live, VARIANT_TRUE) == S_OK);
+        CHECK(INetFwRule_put_Action(r, NET_FW_ACTION_BLOCK) == S_OK && INetFwRules_Add(rules, r) == refused);
+        CHECK(INetFwRule_get_Action(live, &act) == S_OK && act == NET_FW_ACTION_ALLOW && INetFwRule_get_Enabled(live, &on) == S_OK && on == VARIANT_TRUE);
+        INetFwRule_Release(live); live = NULL;
+    }
+    CHECK(INetFwRules_Remove(rules, name) == S_OK && INetFwRules_Item(rules, name, &live) == missing);
+    INetFwRule_Release(r);
+
+    /* the services' own rules */
+    INetFwServiceRestriction *sr = NULL;
+    INetFwRules *own = NULL;
+    CHECK(INetFwPolicy2_get_ServiceRestriction(p2, &sr) == S_OK && sr && INetFwServiceRestriction_get_Rules(sr, &own) == S_OK && own);
+    CHECK(CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&r) == S_OK && r);
+    CHECK(INetFwRule_put_Name(r, name) == S_OK && INetFwRule_put_Action(r, NET_FW_ACTION_BLOCK) == S_OK && INetFwRules_Add(own, r) == refused);
+    CHECK(INetFwRule_put_Action(r, NET_FW_ACTION_ALLOW) == S_OK && INetFwRules_Add(own, r) == S_OK && INetFwRules_Remove(own, name) == S_OK);
+    INetFwRule_Release(r);
+    INetFwRules_Release(own);
+    INetFwServiceRestriction_Release(sr);
+
+    /* a stored block rule that is switched off stays off, by itself and with its group; the rest of it can change */
+    CHECK(INetFwRules_Item(rules, stored, &live) == S_OK && live);
+    if (live) {
+        CHECK(INetFwRule_put_Enabled(live, VARIANT_TRUE) == refused && INetFwRule_get_Enabled(live, &on) == S_OK && on == VARIANT_FALSE);
+        CHECK(INetFwPolicy2_EnableRuleGroup(p2, NET_FW_PROFILE2_ALL, group, VARIANT_TRUE) == refused);
+        CHECK(INetFwRules_Item(rules, beside, &r) == S_OK && INetFwRule_get_Enabled(r, &on) == S_OK && on == VARIANT_FALSE);   /* none of the group changed */
+        CHECK(INetFwPolicy2_EnableRuleGroup(p2, NET_FW_PROFILE2_ALL, group, VARIANT_FALSE) == S_OK);
+        CHECK(INetFwRule_put_Description(live, text) == S_OK && INetFwRule_put_Action(live, NET_FW_ACTION_BLOCK) == S_OK);
+        CHECK(INetFwRules_Remove(rules, stored) == S_OK);
+        CHECK(INetFwPolicy2_EnableRuleGroup(p2, NET_FW_PROFILE2_ALL, group, VARIANT_TRUE) == S_OK && INetFwRule_get_Enabled(r, &on) == S_OK && on == VARIANT_TRUE);
+        INetFwRule_Release(r);
+        INetFwRule_Release(live); live = NULL;
+    }
+    CHECK(INetFwRules_Remove(rules, beside) == S_OK);
+
+    /* the profiles: what is in force can be set again, nothing can start to block; and the whole call is refused */
+    static const NET_FW_PROFILE_TYPE2 one[] = { NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC };
+    CHECK(INetFwPolicy2_RestoreLocalFirewallDefaults(p2) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_BLOCK) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PUBLIC, NET_FW_ACTION_ALLOW) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_BLOCK) == refused);
+    CHECK(INetFwPolicy2_get_DefaultInboundAction(p2, NET_FW_PROFILE2_PUBLIC, &act) == S_OK && act == NET_FW_ACTION_ALLOW);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_ALLOW) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultOutboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_ALLOW) == S_OK);
+    CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_ALL, VARIANT_FALSE) == S_OK);
+    for (int i = 0; i < 3; i++) {
+        CHECK(INetFwPolicy2_put_DefaultOutboundAction(p2, one[i], NET_FW_ACTION_BLOCK) == refused);
+        CHECK(INetFwPolicy2_get_DefaultOutboundAction(p2, one[i], &act) == S_OK && act == NET_FW_ACTION_ALLOW);
+        CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, one[i], VARIANT_TRUE) == refused);
+        CHECK(INetFwPolicy2_get_BlockAllInboundTraffic(p2, one[i], &on) == S_OK && on == VARIANT_FALSE);
+    }
+    CHECK(INetFwPolicy2_put_DefaultOutboundAction(p2, 0, NET_FW_ACTION_BLOCK) == E_INVALIDARG);   /* a wrong argument comes first */
+    CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, 0, VARIANT_TRUE) == E_INVALIDARG);
+    CHECK(INetFwPolicy2_RestoreLocalFirewallDefaults(p2) == S_OK);
+    CHECK(INetFwPolicy2_get_DefaultInboundAction(p2, NET_FW_PROFILE2_PUBLIC, &act) == S_OK && act == NET_FW_ACTION_BLOCK);
+
+    /* the oldest interface */
+    INetFwPolicy *policy = NULL;
+    INetFwProfile *profile = NULL;
+    CHECK(INetFwMgr_get_LocalPolicy(mgr, &policy) == S_OK && INetFwPolicy_get_CurrentProfile(policy, &profile) == S_OK && profile);
+    if (profile) {
+        CHECK(INetFwProfile_put_ExceptionsNotAllowed(profile, VARIANT_TRUE) == refused);
+        CHECK(INetFwProfile_get_ExceptionsNotAllowed(profile, &on) == S_OK && on == VARIANT_FALSE);
+        CHECK(INetFwProfile_put_ExceptionsNotAllowed(profile, VARIANT_FALSE) == S_OK);
+        INetFwOpenPorts *open = NULL;
+        INetFwOpenPort *port = NULL;
+        CHECK(CoCreateInstance(&CLSID_NetFwOpenPort, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwOpenPort, (void **)&port) == S_OK && port);
+        CHECK(INetFwOpenPort_put_Name(port, name) == S_OK && INetFwOpenPort_put_Port(port, 34606) == S_OK && INetFwOpenPort_put_Protocol(port, NET_FW_IP_PROTOCOL_TCP) == S_OK);
+        CHECK(INetFwProfile_get_GloballyOpenPorts(profile, &open) == S_OK && INetFwOpenPorts_Add(open, port) == S_OK && INetFwOpenPorts_Remove(open, 34606, NET_FW_IP_PROTOCOL_TCP) == S_OK);
+        INetFwOpenPort_Release(port);
+        INetFwOpenPorts_Release(open);
+        INetFwProfile_Release(profile);
+    }
+    if (policy) INetFwPolicy_Release(policy);
+    SysFreeString(name); SysFreeString(text); SysFreeString(group); SysFreeString(stored); SysFreeString(beside);
 }
 
 static void test_hnetcfg_review346(void)
@@ -1331,18 +1443,19 @@ static void test_hnetcfg_review346(void)
             SysFreeString(cn);
         }
 
-        /* L1: an explicit block rule wins over allow rules; with no rule the default inbound action decides */
+        /* L1: an explicit block rule (one stored earlier, nobody can add one) wins over allow rules; with no rule the default inbound action decides */
         INetFwMgr *mgr = NULL;
         CHECK(CoCreateInstance(&CLSID_NetFwMgr, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwMgr, (void **)&mgr) == S_OK && mgr);
         if (mgr) {
-            BSTR an = SysAllocString(L"Titania346Allow"), bn = SysAllocString(L"Titania346Block"), port = SysAllocString(L"34601");
+            BSTR an = SysAllocString(L"Titania346Allow"), bn = SysAllocString(L"Titania346Block"), port = SysAllocString(L"34601"), stored = SysAllocString(L"Titania1440Stored");
+            BSTR ports = SysAllocString(L"34601,34603");
             INetFwRule *ar = NULL, *br = NULL;
             CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&ar);
             CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&br);
             CHECK(ar && br);
             if (ar && br) {
                 INetFwRule_put_Name(ar, an); INetFwRule_put_Protocol(ar, NET_FW_IP_PROTOCOL_TCP);
-                INetFwRule_put_LocalPorts(ar, port); INetFwRule_put_Enabled(ar, VARIANT_TRUE);
+                INetFwRule_put_LocalPorts(ar, ports); INetFwRule_put_Enabled(ar, VARIANT_TRUE);
                 INetFwRule_put_Action(ar, NET_FW_ACTION_ALLOW);
                 INetFwRule_put_Name(br, bn); INetFwRule_put_Protocol(br, NET_FW_IP_PROTOCOL_TCP);
                 INetFwRule_put_LocalPorts(br, port); INetFwRule_put_Enabled(br, VARIANT_TRUE);
@@ -1352,9 +1465,14 @@ static void test_hnetcfg_review346(void)
                 CHECK(INetFwRules_Add(rules, ar) == S_OK);
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34601, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
                 CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
-                CHECK(INetFwRules_Add(rules, br) == S_OK);
+                CHECK(INetFwRules_Add(rules, br) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34601, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34603, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
                 CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_FALSE);
+                CHECK(INetFwRules_Remove(rules, stored) == S_OK);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34603, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
                 CHECK(INetFwRules_Remove(rules, an) == S_OK);
                 CHECK(INetFwRules_Remove(rules, bn) == S_OK);
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34602, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
@@ -1362,11 +1480,12 @@ static void test_hnetcfg_review346(void)
                 CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_ALLOW) == S_OK);
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34602, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
                 CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
-                CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_BLOCK) == S_OK);
+                CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_BLOCK) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
             }
             if (ar) INetFwRule_Release(ar);
             if (br) INetFwRule_Release(br);
-            SysFreeString(an); SysFreeString(bn); SysFreeString(port);
+            SysFreeString(an); SysFreeString(bn); SysFreeString(port); SysFreeString(stored); SysFreeString(ports);
+            hnetcfg_blocks_nothing(p2, rules, mgr);
             INetFwMgr_Release(mgr);
         }
     }

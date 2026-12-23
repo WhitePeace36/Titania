@@ -89,12 +89,40 @@ int main(void)
     CHECK(netsh("advfirewall firewall add rule name=x dir=in action=allow localport=80") == 1);   /* ports need tcp/udp */
     CHECK(rules_with("|Name=x|", NULL) == 0);
     /* ports, profiles, abbreviations */
-    CHECK(netsh("adv fire add rule name=\"Game Port\" dir=in action=block protocol=udp localport=27015 profile=private,public") == 0);
-    CHECK(rules_with("Action=Block|", "Protocol=17|Profile=Private|Profile=Public|LPort=27015|Name=Game Port|") == 1);
+    CHECK(netsh("adv fire add rule name=\"Game Port\" dir=in action=allow protocol=udp localport=27015 profile=private,public") == 0);
+    CHECK(rules_with("Action=Allow|", "Protocol=17|Profile=Private|Profile=Public|LPort=27015|Name=Game Port|") == 1);
     CHECK(netsh("advfirewall firewall show rule name=\"Game Port\"") == 0 && strstr(out, "LocalPort:                            27015") &&
           strstr(out, "Profiles:                             Private,Public"));
     CHECK(netsh("advfirewall firewall delete rule name=all protocol=udp localport=27015") == 0);
     CHECK(netsh("advfirewall firewall delete rule name=all") == 1);   /* name=all needs another filter */
+
+    /* nothing blocks traffic (docs/UNSUPPORTED.md): what would is refused and stored nowhere, also what a batch file already has */
+    #define REFUSED(args) CHECK(netsh(args) == 1 && strstr(out, "The request is not supported."))
+    REFUSED("advfirewall firewall add rule name=NoNet dir=out action=block program=C:\\Games\\x.exe");
+    REFUSED("advfirewall firewall add rule name=NoNet dir=in action=block enable=no");
+    CHECK(netsh("advfirewall firewall add rule name=NoNet dir=out action=block localport=80") == 1 && strstr(out, "A specified port value is not valid."));   /* netsh's own checks come first */
+    CHECK(rules_with("|Name=NoNet|", NULL) == 0 && rules_with("Action=Block|", NULL) == 0);
+    CHECK(netsh("advfirewall firewall add rule name=Two dir=in action=allow") == 0 && netsh("advfirewall firewall add rule name=Two dir=out action=allow enable=no") == 0);
+    REFUSED("advfirewall firewall set rule name=Two new action=block");
+    CHECK(rules_with("Action=Allow|", "|Name=Two|") == 2);
+    REFUSED("advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound");
+    REFUSED("advfirewall set publicprofile firewallpolicy blockinboundalways,allowoutbound");
+    CHECK(netsh("advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound") == 0);
+    REFUSED("firewall set opmode mode=ENABLE exceptions=DISABLE");
+    REFUSED("firewall set opmode ENABLE DISABLE");
+    CHECK(netsh("firewall set opmode mode=ENABLE exceptions=ENABLE") == 0);
+    /* a block rule that an earlier version stored is shown, changed, switched off and deleted, but not switched on */
+    HKEY fw;
+    static const char old_rule[] = "v2.30|Action=Block|Active=TRUE|Dir=Out|App=C:\\Games\\x.exe|Name=Stored|";
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules", 0, KEY_WRITE, &fw) &&
+          !RegSetValueExA(fw, "{1440}", 0, REG_SZ, (const BYTE *)old_rule, sizeof old_rule));
+    RegCloseKey(fw);
+    CHECK(netsh("advfirewall firewall show rule name=Stored") == 0 && strstr(out, "Block"));
+    CHECK(netsh("advfirewall firewall set rule name=Stored new description=old enable=no") == 0 && rules_with("Action=Block|Active=FALSE|", "|Desc=old|") == 1);
+    REFUSED("advfirewall firewall set rule name=Stored new enable=yes");
+    CHECK(rules_with("Action=Block|Active=FALSE|", "|Name=Stored|") == 1);
+    CHECK(netsh("advfirewall firewall set rule name=Stored new enable=yes action=allow") == 0 && rules_with("Action=Allow|Active=TRUE|", "|Name=Stored|") == 1);
+    CHECK(netsh("advfirewall firewall delete rule name=Stored") == 0 && netsh("advfirewall firewall delete rule name=Two") == 0);
 
     /* profiles */
     CHECK(netsh("advfirewall set allprofiles state off") == 0 && !strcmp(out, "Ok.\r\n\r\n"));
