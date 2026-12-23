@@ -466,7 +466,12 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     gdi_bitmap *db = dc->surface;
     HDC dst_h = dc->handle;
     bool dst_mono = db->bpp == 1 && !db->dib;
-    bool same = src && src->b == db;
+    /* own: the program gives the bits of this very DIB section as the source: the result is that of a copy of them, as for BitBlt in one
+     * bitmap (sweep144, overlap.*; bug: moved by one line up or down they smeared) */
+    bool own = src && src->b != db && src->b->kmt && !scaled &&
+               bitmap_overlaps(db, src->b->pitch < 0 ? src->b->top + (ptrdiff_t)(src->b->h - 1) * src->b->pitch : src->b->top,
+                               (size_t)(src->b->h - 1) * (size_t)std::abs(src->b->pitch) + (size_t)src->b->stride);
+    bool same = src && (src->b == db || own);
     gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
     bool can_unlock = (tt_gdi_lock_depth() == 1) && dc->kind == 0 && mem_bitmap_pinnable(db) &&
                       (!src || mem_bitmap_pinnable(src->b) || (!src->b->handle && src->b->kmt)) &&   /* kmt without a handle: the caller's view of a DIB */
@@ -549,7 +554,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         return TRUE;
     }
     /* 1:1 copies between 32 bpp bitmaps of the same format: as they are (with unusual masks the view has only 8 bits per channel) */
-    if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && db->bpp == 32 && src->b->bpp == 32
+    if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && (!same || (own && n == 1 && src->b->pitch == db->pitch)) && db->bpp == 32 && src->b->bpp == 32
         && ((db->bgra32() && src->b->bgra32()) || !memcmp(db->masks, src->b->masks, sizeof db->masks))) {
         bool guest = db->kmt || src->b->kmt;
         const uint8_t *sb_top = src->b->top; int sb_pitch = src->b->pitch;
@@ -559,11 +564,24 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             gdi_unlock_scope unlock(can_unlock);
             for (int i = 0; i < n; i++) {
                 int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
-                if (x0 < x1) for (int yy = y0; yy < y1; yy++) {
-                    uint8_t *to = db->top + (long)yy * db->pitch + (long)x0 * 4;
-                    const uint8_t *from = sb_top + (long)(syi + yy - oy) * sb_pitch + (long)(sxi + x0 - ox) * 4;
-                    if (guest) tt_copy_short(to, from, (size_t)(x1 - x0) * 4);
-                    else memcpy(to, from, (size_t)(x1 - x0) * 4);
+                if (x0 >= x1 || y0 >= y1) continue;
+                size_t len = (size_t)(x1 - x0) * 4;
+                uint8_t *to = db->top + (long)y0 * db->pitch + (long)x0 * 4;
+                const uint8_t *from = sb_top + (long)(syi + y0 - oy) * sb_pitch + (long)(sxi + x0 - ox) * 4;
+                ptrdiff_t to_step = db->pitch, from_step = sb_pitch, rows = y1 - y0;
+                bool guarded = guest;
+                if (own) {
+                    /* the bits of a DIB section stay readable and writable: no guard for lines inside them (memmove is faster) */
+                    const uint8_t *last = from + (rows - 1) * from_step, *bits = db->pitch < 0 ? db->top + (ptrdiff_t)(db->h - 1) * db->pitch : db->top;
+                    guarded = db->kmt || std::min(from, last) < bits || std::max(from, last) + len > bits + (size_t)db->h * (size_t)db->stride;
+                    if ((to > from) == (to_step > 0)) {   /* the last line first: it is not read after it was written */
+                        to += (rows - 1) * to_step; from += (rows - 1) * from_step;
+                        to_step = -to_step; from_step = -from_step;
+                    }
+                }
+                for (; rows > 0; rows--, to += to_step, from += from_step) {
+                    if (guarded) tt_copy_short(to, from, len);
+                    else memmove(to, from, len);
                 }
             }
         }

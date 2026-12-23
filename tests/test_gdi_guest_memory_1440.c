@@ -643,7 +643,8 @@ static void part_huge(void)
 }
 
 /* ---- a program scrolls its own DIB section: the source is the destination, some pixels or lines on (inferred: the result is that of
- * a copy made before). Lines that move against the order in which they are drawn overwrite each other and are not checked */
+ * a copy made before; recorded for the first two, sweep144, and another one for GetDIBits). SetDIBits and Get/SetBitmapBits: lines that move
+ * against the order in which they are drawn overwrite each other and are not checked */
 static void part_overlap(void)
 {
     static const int widths[] = { 64, 3000 }, shifts[] = { 1, 4, 16, -1, -4, -16 };   /* 3000 pixels: more than 8192 bytes a line */
@@ -686,7 +687,7 @@ static void part_overlap(void)
         }
         int wrong = 0;
         for (int i = 0; i < n + M; i++) wrong += px[i - M] != want[i];
-        BOOL smears = c < 2 && up ? r < 0 : r > 0;   /* as it always was; Windows' answer is not recorded */
+        BOOL smears = c >= 2 && c != 3 && r > 0;   /* as it always was; Windows' answer is not recorded. (The others: sweep144 and 147) */
         if (ret != expect || (wrong && !smears)) { printf("FAIL overlap call %d width %d up %d shift %d lines %d: %d, %d wrong\n", c, W, up, s, r, ret, wrong); fails++; }
     done:
         DeleteObject(bm); DeleteDC(dc); CloseHandle(sec); free(ref); free(want);
