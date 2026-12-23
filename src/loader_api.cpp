@@ -779,7 +779,11 @@ void tt_loader::forwarder_edge(const tt_module *owner, tt_module *t)
     if (owner->builtin || owner == tt_main_module) return;
     std::vector<tt_module *> seen{ t };
     for (size_t i = 0; i < seen.size(); i++) {
-        if (seen[i] == owner) { __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST); return; }
+        if (seen[i] == owner) {
+            __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST);
+            modlist_synchronize();   /* a FreeLibrary that saw it false is over before the cycle is one: nobody would look again */
+            return;
+        }
         std::vector<tt_module *> deps;
         module_refs(seen[i], deps);
         for (tt_module *d : deps)

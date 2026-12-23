@@ -3,6 +3,7 @@
  *            above 0 (Windows: LdrpFastpthReloadedDll, LdrpDecrementModuleLoadCountEx): another thread holds it meanwhile
  *            (also of a DLL that imports another one of the program's)
  *   refused  LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES) of an image that must be signed and is not: no handle to it, ever
+ *   cycle    two DLLs that import each other, held by five threads that give them back at the same moment: both go, each once
  *   last     FreeLibrary that ends a DLL, with others in the middle of it: no handle to it any more, and it has ended when
  *            FreeLibrary returns, also while a thread start holds references for a moment
  *   log      LoadLibrary of a DLL that needs a missing one fails with 126, five times (run_tests.sh counts the log's lines)
@@ -243,6 +244,67 @@ static int refused(void)
     return 0;
 }
 
+/* ---- cycle ---- */
+enum { WORKERS = 4, ROUNDS = 100 };
+static HANDLE round_begins, worker_done;
+static HMODULE cyc_a, cyc_b;
+static void *cyc_code[2];   /* in a, in b */
+static volatile LONG holding, wrong;
+static void free_together(HMODULE m)   /* once all five are here */
+{
+    InterlockedIncrement(&holding);
+    while (holding < WORKERS + 1) SwitchToThread();
+    if (!m || !FreeLibrary(m)) InterlockedIncrement(&wrong);
+}
+static DWORD WINAPI hold_cycle(void *p)
+{
+    const int way = (int)(INT_PTR)p, is_b = way == 1 || way == 2;
+    for (int r = 0; r < ROUNDS; r++) {
+        WaitForSingleObject(round_begins, INFINITE);
+        HMODULE m = NULL, want = is_b ? cyc_b : cyc_a;
+        if (way == 0) GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, cyc_code[0], &m);
+        if (way == 1) m = LoadLibraryA("unload_cyc_b.dll");
+        if (way == 2) GetModuleHandleExA(0, "unload_cyc_b.dll", &m);
+        if (way == 3) m = LoadLibraryA("unload_cyc_a.dll");
+        if (m != want) InterlockedIncrement(&wrong);
+        for (int i = 0; i < 25; i++) {
+            HMODULE again = NULL;
+            if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, cyc_code[is_b], &again) || again != want || !FreeLibrary(again)) InterlockedIncrement(&wrong);
+        }
+        free_together(m);
+        ReleaseSemaphore(worker_done, 1, NULL);
+    }
+    return 0;
+}
+static int cycle(void)
+{
+    HANDLE t[WORKERS];
+    round_begins = CreateSemaphoreA(NULL, 0, WORKERS, NULL);
+    worker_done = CreateSemaphoreA(NULL, 0, WORKERS, NULL);
+    for (int i = 0; i < WORKERS; i++) t[i] = CreateThread(NULL, 0, hold_cycle, (void *)(INT_PTR)i, 0, NULL);
+    for (int r = 0; r < ROUNDS && !fails; r++) {
+        char v[512] = "";
+        SetEnvironmentVariableA("TT_CYC_LOG", NULL);
+        cyc_a = LoadLibraryA("unload_cyc_a.dll");
+        cyc_b = GetModuleHandleA("unload_cyc_b.dll");
+        cyc_code[0] = (void *)GetProcAddress(cyc_a, "cyc_a");
+        cyc_code[1] = (void *)GetProcAddress(cyc_b, "cyc_b");
+        CHECK(cyc_a && cyc_b && cyc_code[0] && cyc_code[1], "round %d: %p, %p", r, (void *)cyc_a, (void *)cyc_b);
+        if (fails) break;
+        ReleaseSemaphore(round_begins, WORKERS, NULL);
+        free_together(cyc_a);
+        for (int i = 0; i < WORKERS; i++) CHECK(WaitForSingleObject(worker_done, 5000) == WAIT_OBJECT_0, "round %d: a thread does not come back", r);
+        GetEnvironmentVariableA("TT_CYC_LOG", v, sizeof v);
+        CHECK(!wrong, "round %d: %ld calls failed", r, wrong);
+        CHECK(!GetModuleHandleA("unload_cyc_a.dll") && !GetModuleHandleA("unload_cyc_b.dll"), "round %d: still loaded: %p, %p", r,
+              (void *)GetModuleHandleA("unload_cyc_a.dll"), (void *)GetModuleHandleA("unload_cyc_b.dll"));
+        CHECK(!strcmp(v, "b.dm1 a.dm1 a.dm0 b.dm0 "), "round %d: DllMain: '%s'", r, v);
+        holding = 0;
+    }
+    if (!fails) CHECK(WaitForMultipleObjects(WORKERS, t, TRUE, 5000) == WAIT_OBJECT_0, "the threads do not end");
+    return 0;
+}
+
 /* ---- log ---- */
 static int log_lines(void)
 {
@@ -291,6 +353,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(mode, "counts")) counts();
     else if (!strcmp(mode, "refused")) refused();
+    else if (!strcmp(mode, "cycle")) cycle();
     else if (!strcmp(mode, "last")) last();
     else if (!strcmp(mode, "log")) log_lines();
     else CHECK(0, "mode '%s'", mode);
