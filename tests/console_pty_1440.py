@@ -241,7 +241,11 @@ def jobs_case(name, arg):
             check(j.said(b"@ready") and j.said(b"shell"), "it did not start")
             check(j.mode() == j.before, "the terminal has " + differ(j.mode(), j.before))
             os.write(j.fd, b"yes\r")
-        check(j.said(b"<yes>", 4), "the script's read")
+        if arg == "d":                         # Ctrl+D in the wait is the end of input of the script
+            check(j.said(b"@ready"), "it did not start")
+            time.sleep(0.3)
+            os.write(j.fd, b"\x04")
+        check(j.said(b"<>" if arg == "d" else b"<yes>", 4), "the script's read")
         j.finish()
         j.kill()
     elif name == "orphan":                     # its child reads a line in the background when the user types one for the shell
@@ -358,7 +362,7 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
-CASES += [("left", "f"), ("orphan", ""), ("busy", ""), ("kill", "wait")]
+CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("kill", "wait")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 

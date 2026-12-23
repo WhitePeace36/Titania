@@ -670,7 +670,7 @@ static int jobs(const char *what, const char *arg)
         CHECK(ReadConsoleW(in, wb, 60, &n, &c) && n == 3 && !memcmp(wb, L"ab\4", 6));   /* at once, without Enter */
     } else if (!strcmp(what, "idle")) {        /* looks at the input or waits for it, and reads nothing */
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
-        const char *name = *arg == 's' ? "yes" : "ready";
+        const char *name = *arg == 's' && arg[1] != 'd' ? "yes" : "ready";
         say("go\n", "");                      /* (the first output asks the terminal for the cursor position, 200 ms without an answer) */
         if (arg[1] == 'l') { look(); ask(name); Sleep(*arg == 'c' ? 3000 : 300); }
         else { ask_later(name); WaitForSingleObject(in, *arg == 's' ? 5000 : *arg == 'c' ? 3000 : 500); Sleep(200); }
