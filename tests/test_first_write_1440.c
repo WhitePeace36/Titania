@@ -1,10 +1,12 @@
 /* The first write to fresh memory, by group (one run line each):
  *   cost     many first writes in a row to an image's pages take no signal each
  *   image    and VirtualQuery, VirtualProtect, QueryWorkingSetEx still tell a written page from one that is not
- *   full     the same when there is no room for one more mapping */
+ *   full     the same when there is no room for one more mapping
+ *   edge     a thread that waits for the memory manager's lock may need one more page of its stack meanwhile */
 #include <windows.h>
 #include <psapi.h>
 #include <stdio.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -140,6 +142,78 @@ static void cost(unsigned n)
     if (n) printf("%u cycles for each page\n", (unsigned)(t / n));
 }
 
+/* ---- edge: nobody may need the memory manager's lock for a page of the stack while it waits for that lock. Bug (FW-1): a
+ * waiter that held a second lock meanwhile needed one more page of stack for it, and the fault waited for that lock for ever */
+static volatile LONG hold, holding, ready, go;
+static char *big, *mine;
+static ULONG_PTR grown;
+static DWORD WINAPI holder(void *arg)   /* has the lock nearly always while hold is set */
+{
+    DWORD old;
+    (void)arg;
+    for (;;) {
+        if (!hold) { holding = 0; YieldProcessor(); continue; }
+        VirtualProtect(big, 16 * MB, PAGE_READONLY, &old);
+        holding = 1;
+        VirtualProtect(big, 16 * MB, PAGE_READWRITE, &old);
+    }
+}
+static __declspec(noinline) void sink(volatile char *p) { p[0] = 1; }
+static __declspec(noinline) void commit_down(void) { volatile char b[60000]; for (int i = 59999; i > 0; i -= 4000) sink(b + i); sink(b); }
+static ULONG_PTR stack_limit(void) { return (ULONG_PTR)((NT_TIB *)NtCurrentTeb())->StackLimit; }
+static __declspec(noinline) void call(unsigned api)
+{
+    MEMORY_BASIC_INFORMATION m;
+    if (api == 0) VirtualQuery(mine, &m, sizeof m);
+    else if (api == 1) VirtualAlloc(mine, PG, MEM_COMMIT, PAGE_READWRITE);
+    else VirtualFree(mine + PG, PG, MEM_DECOMMIT);
+}
+static DWORD WINAPI at_edge(void *arg)   /* calls api with the stack pointer distance bytes above the guard page */
+{
+    volatile char here;
+    const unsigned api = (unsigned)(ULONG_PTR)arg >> 16, distance = (unsigned)(ULONG_PTR)arg & 0xFFFF;
+    commit_down();
+    const ULONG_PTR limit = stack_limit();
+    sink(alloca((ULONG_PTR)&here - (limit + distance)));
+    ready = 1;
+    while (!go) YieldProcessor();
+    call(api);
+    grown = limit - stack_limit();
+    return 0;
+}
+static void edge(void)
+{
+    static const char *const name[] = { "VirtualQuery", "VirtualAlloc", "VirtualFree" };
+    DWORD old;
+    big = VirtualAlloc(NULL, 16 * MB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    mine = VirtualAlloc(NULL, 2 * PG, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(big && mine);
+    for (unsigned i = 0; i < 16 * MB; i += PG) big[i] = 1;
+    for (unsigned i = 0; i < 16 * MB; i += 2 * MB) VirtualProtect(big + i, PG, PAGE_READONLY, &old), VirtualProtect(big + i, PG, PAGE_READWRITE, &old);   /* (small pages: more work) */
+    CreateThread(NULL, 0, holder, NULL, 0, NULL);
+    for (unsigned api = 0; api < 3; api++) {
+        unsigned grew = 0, calls = 0;
+        for (unsigned d = PG; d >= 64; d -= 16, calls++) {
+            ready = go = 0;
+            HANDLE t = CreateThread(NULL, 0, at_edge, (void *)(ULONG_PTR)(api << 16 | d), 0, NULL);
+            while (!ready) SwitchToThread();
+            hold = 1;
+            while (!holding) YieldProcessor();
+            go = 1;
+            WaitForSingleObject(t, 1);
+            hold = 0;
+            if (WaitForSingleObject(t, 2000)) {
+                printf("FAIL: %s with %u bytes of stack left waits for ever, nobody holds the lock (%u calls before)\nFIRST WRITE FAILED\n", name[api], d, calls);
+                TerminateProcess(GetCurrentProcess(), 1);
+            }
+            CloseHandle(t);
+            grew += grown != 0;
+        }
+        printf("%s: %u calls, in %u of them the stack grew\n", name[api], calls, grew);
+        CHECK(grew);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "";
@@ -147,6 +221,7 @@ int main(int argc, char **argv)
     if (!strcmp(g, "image")) image();
     else if (!strcmp(g, "cost")) cost(argc > 2 ? strtoul(argv[2], NULL, 0) : 0);
     else if (!strcmp(g, "full")) full();
+    else if (!strcmp(g, "edge")) edge();
     else { printf("which group?\n"); return 2; }
     printf(fails ? "FIRST WRITE FAILED: %d\n" : "FIRST WRITE OK\n", fails);
     return fails != 0;
