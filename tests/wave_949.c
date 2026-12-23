@@ -265,6 +265,7 @@ static void test_nls_section_views(void)
     CHECK(pNtGetNlsSectionPtr != NULL, "NtGetNlsSectionPtr missing");
     if (!pNtGetNlsSectionPtr) return;
 
+    PVOID views[sizeof q / sizeof *q]; int nviews = 0;   /* the first one of each kind stays mapped to the end */
     for (int i = 0; i < (int)(sizeof q / sizeof *q); i++) {
         PVOID first = (PVOID)(ULONG_PTR)0x5555, second = NULL; SIZE_T s = 0x5555;
         NTSTATUS st = pNtGetNlsSectionPtr(q[i].type, q[i].id, NULL, &first, &s);
@@ -275,6 +276,9 @@ static void test_nls_section_views(void)
         }
         CHECK(st == 0 && s == q[i].size, "type %lu id %lu: st=0x%lx sz=0x%Ix", q[i].type, q[i].id, (unsigned long)st, (size_t)s);
         if (st) continue;
+        for (int k = 0; k < nviews; k++)
+            CHECK(first != views[k], "type %lu id %lu has the view of another one (%p)", q[i].type, q[i].id, first);
+        views[nviews++] = first;
         MEMORY_BASIC_INFORMATION m = { 0 };
         CHECK(VirtualQuery(first, &m, sizeof m) == sizeof m && m.RegionSize == q[i].size && m.Type == MEM_MAPPED && m.Protect == PAGE_READONLY,
               "type %lu id %lu: region 0x%Ix type 0x%lx protect 0x%lx", q[i].type, q[i].id, (size_t)m.RegionSize, m.Type, m.Protect);
@@ -289,8 +293,9 @@ static void test_nls_section_views(void)
                   q[i].type, q[i].id, k, m.State);
             if (!un) break;
         }
-        CHECK(UnmapViewOfFile(first), "UnmapViewOfFile err=%lu", (unsigned long)GetLastError());
     }
+    CHECK(nviews == 9, "%d of 9 sections", nviews);
+    while (nviews) CHECK(UnmapViewOfFile(views[--nviews]), "UnmapViewOfFile err=%lu", (unsigned long)GetLastError());
     SIZE_T s = 0x5555; PVOID p = NULL;
     CHECK(pNtGetNlsSectionPtr(11, 1252, NULL, NULL, &s) == (NTSTATUS)0xC000000D && s == 0x5555, "no pointer: sz=0x%Ix", (size_t)s);
     CHECK(pNtGetNlsSectionPtr(11, 1252, NULL, &p, NULL) == 0 && p && UnmapViewOfFile(p), "no size pointer: p=%p", p);

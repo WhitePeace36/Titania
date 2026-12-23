@@ -268,7 +268,8 @@ static void check_doors(const DWORD *E, int nE, DWORD child, const char *exe, DW
     MIB_TCPROW_OWNER_MODULE row; memset(&row, 0, sizeof row);
     BYTE info[4096]; DWORD size = sizeof info;
     row.dwOwningPid = none;
-    CHECK(GetOwnerModuleFromTcpEntry(&row, TCPIP_OWNER_MODULE_INFO_BASIC, info, &size) == ERROR_NOT_FOUND);
+    /* an id of no process: Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 209-211 (owner.*.pid_99999999.*): 87 */
+    CHECK(GetOwnerModuleFromTcpEntry(&row, TCPIP_OWNER_MODULE_INFO_BASIC, info, &size) == ERROR_INVALID_PARAMETER);
     row.dwOwningPid = child; size = sizeof info;
     CHECK(!GetOwnerModuleFromTcpEntry(&row, TCPIP_OWNER_MODULE_INFO_BASIC, info, &size));
 

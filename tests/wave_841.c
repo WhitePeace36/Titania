@@ -378,14 +378,14 @@ static void test_iphlpapi(void)
     }
     FreeMibTable(rt2);
 
-    /* GetOwnerModuleFromTcpEntry: unknown pid -> ERROR_NOT_FOUND, success preserves *size */
+    /* GetOwnerModuleFromTcpEntry: pid 0 -> ERROR_NOT_FOUND, no such process -> ERROR_INVALID_PARAMETER, success preserves *size */
     MIB_TCPROW_OWNER_MODULE tr = {0}; DWORD msz = 512; BYTE mbuf[512];
     tr.dwOwningPid = 0;
     CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == ERROR_NOT_FOUND);
     tr.dwOwningPid = 0xffff;   /* recorded on Win11 26100: Wine iphlpapi.c:2342-2344 */
     CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == ERROR_INVALID_PARAMETER);
-    tr.dwOwningPid = 99999999;
-    CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == ERROR_NOT_FOUND);
+    tr.dwOwningPid = 99999999;   /* Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 209-211 (owner.*.pid_99999999.*): 87 */
+    CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == ERROR_INVALID_PARAMETER);
     tr.dwOwningPid = GetCurrentProcessId(); msz = sizeof mbuf;
     CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == NO_ERROR && msz == sizeof mbuf);
 
