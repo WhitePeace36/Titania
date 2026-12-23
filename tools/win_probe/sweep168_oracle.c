@@ -18,8 +18,10 @@
 #include <comcat.h>
 #include <taskschd.h>
 #include <winhttp.h>
-#include <tapi.h>
-#include <appmodel.h>
+/* tapi.h does not compile here with MSVC (C1017 without its own version macros): the one structure, packed as there */
+#pragma pack(push, 1)
+typedef struct { DWORD dwTotalSize, dwNeededSize, dwUsedSize, dwOptions; HANDLE hEvent; DWORD dwCompletionKey; } LineParams;
+#pragma pack(pop)
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
@@ -413,7 +415,7 @@ static void grp_rpc2(int arg)
         case 10: { RPC_POLICY p; memset(&p, 0, sizeof p); p.Length = sizeof p; r = RpcServerUseProtseqExW(LRPC, 10, NULL, &p); break; } case 11: r = RpcServerUseAllProtseqs(10, NULL); break; case 12: r = RpcServerUseProtseqIfW(LRPC, 10, &sif, NULL); break;
         case 13: r = RpcServerListen(1, 4, TRUE); r = r * 10000 + RpcMgmtStopServerListening(NULL); break; case 14: r = RpcServerUseProtseqW(LRPC, 10, NULL); RpcServerRegisterIf(&sif, NULL, NULL); RpcServerUnregisterIf(&sif, NULL, FALSE); break;
         case 15: r = RpcServerRegisterAuthInfoW(NULL, RPC_C_AUTHN_WINNT, NULL, NULL); break; case 16: { RPC_BINDING_VECTOR *v = NULL; r = RpcServerInqBindings(&v); break; } case 17: { RPC_BINDING_HANDLE b = NULL; r = RpcBindingFromStringBindingW((RPC_WSTR)L"ncalrpc:[q1440x]", &b); break; } case 18: { RPC_WSTR s = NULL; r = RpcServerInqDefaultPrincNameW(RPC_C_AUTHN_WINNT, &s); break; } case 19: r = RpcServerUseProtseqW(LRPC, 0, NULL); break;
-        case 20: case 21: case 22: { PF(LONG, (WINAPI *li))(void *, HINSTANCE, void *, LPCWSTR, DWORD *, DWORD *, void *) = GET(LoadLibraryW(L"tapi32.dll"), i == 22 ? "phoneInitializeExW" : "lineInitializeExW"); PF(LONG, (WINAPI *ls))(DWORD) = GET(GetModuleHandleW(L"tapi32.dll"), "lineShutdown"); DWORD app = 0, dv = 0, ver = 0x00020000; LINEINITIALIZEEXPARAMS lp; memset(&lp, 0, sizeof lp); lp.dwTotalSize = sizeof lp; lp.dwOptions = LINEINITIALIZEEXOPTION_USEEVENT; r = li ? li(&app, GetModuleHandleW(NULL), NULL, L"q1440", &dv, &ver, &lp) : -1; if (i == 21 && !r) r = ls(app); (void)l_cb; break; }
+        case 20: case 21: case 22: { PF(LONG, (WINAPI *li))(void *, HINSTANCE, void *, LPCWSTR, DWORD *, DWORD *, void *) = GET(LoadLibraryW(L"tapi32.dll"), i == 22 ? "phoneInitializeExW" : "lineInitializeExW"); PF(LONG, (WINAPI *ls))(DWORD) = GET(GetModuleHandleW(L"tapi32.dll"), "lineShutdown"); DWORD app = 0, dv = 0, ver = 0x00020000; LineParams lp; memset(&lp, 0, sizeof lp); lp.dwTotalSize = sizeof lp; lp.dwOptions = 2; r = li ? li(&app, GetModuleHandleW(NULL), NULL, L"q1440", &dv, &ver, &lp) : -1; if (i == 21 && !r) r = ls(app); (void)l_cb; break; }
         case 23: { PF(DWORD, (WINAPI *q))(void *, DWORD *, DWORD *) = GET(LoadLibraryW(L"rasapi32.dll"), "RasEnumConnectionsW"); static DWORD b[3000]; DWORD cb = sizeof b, c = 0; b[0] = sizeof(void *) == 8 ? 0x5D4 : 0x5CC; r = q ? (LONG)q(b, &cb, &c) : -1; break; }
         case 24: { PF(DWORD, (WINAPI *q))(void *, DWORD *, DWORD *) = GET(LoadLibraryW(L"rasapi32.dll"), "RasEnumDevicesW"); DWORD cb = 0, c = 0; r = q ? (LONG)q(NULL, &cb, &c) : -1; break; }
         case 25: { PF(DWORD, (WINAPI *q))(void *, void *, void *, DWORD *, DWORD *) = GET(LoadLibraryW(L"rasapi32.dll"), "RasEnumEntriesW"); DWORD cb = 0, c = 0; r = q ? (LONG)q(NULL, NULL, NULL, &cb, &c) : -1; break; }
