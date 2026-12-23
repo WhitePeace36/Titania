@@ -170,8 +170,10 @@ static void test_env_peb(void)
         EXPECT(L"TT_OWN_A", L"1");
         EXPECT(L"TT_OWN_B", L"changed");
         EXPECT(L"TT_OWN_C", L"3");
-        EXPECT(L"TT_OWN_D", L"4");                     /* twice in the block: the first counts, a delete takes both (the delete: inferred, no Windows data yet, question 77) */
+        EXPECT(L"TT_OWN_D", L"4");                     /* twice in the block: the first counts, a delete takes only that one (Win11 26100: run6 sweep119 envdup) */
         CHECK(SetEnvironmentVariableW(L"TT_OWN_D", NULL), "delete a name that is there twice");
+        EXPECT(L"TT_OWN_D", L"5");
+        CHECK(SetEnvironmentVariableW(L"TT_OWN_D", NULL), "delete the second");
         EXPECT(L"TT_OWN_D", NULL);
         EXPECT(L"TT_ENV_PEB", NULL);
         *slot = old;
@@ -204,7 +206,8 @@ static void test_env_peb(void)
         EXPECT(L"TT_OWN_C", NULL);
         EXPECT(L"TT_ENV_PEB", NULL);
         /* not terminated: what is before the unreadable page is found; a miss does not fault, nor find the variable the
-         * block above had (inferred, no Windows data yet, question 77) */
+         * block above had (Win11 26100, x86: run6 sweep119 envprot.second_page_noaccess; its x64 does not look into a
+         * block installed through the pointer at all, and x86's error of the miss is 998: not checked here) */
         WCHAR w[32];
         b[total - 1] = 'Z';
         CHECK(GetEnvironmentVariableW(L"TT_OWN_A", w, 32) == 1 && w[0] == '1', "unterminated block, hit");
@@ -216,9 +219,26 @@ static void test_env_peb(void)
     CHECK(SetEnvironmentVariableW(L"TT_ENV_PEB", NULL), "delete");
 }
 
-/* A process block the program made unwritable or unreadable, then a set: a new block takes over (bug: the copy into the old
- * one faulted under the environment lock, which ended the process). Inferred, no Windows data yet, question 77. */
+/* A process block the program made unwritable or unreadable, then a set (bug: the copy into it faulted under the environment
+ * lock, which ended the process). Win11 26100, run6 sweep119 envprot: C0000005 in the program and the block as it was, except
+ * for the delete of a variable that is not there in a read-only block. */
 static WCHAR g_wide[5001];
+static void *g_set_jb[5];
+static DWORD g_set_tid;
+static LONG CALLBACK set_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || GetCurrentThreadId() != g_set_tid) return EXCEPTION_CONTINUE_SEARCH;
+    __builtin_longjmp(g_set_jb, 1);
+}
+static __attribute__((noinline)) int set_raises(const WCHAR *name, const WCHAR *value)
+{
+    volatile int r;
+    g_set_tid = GetCurrentThreadId();
+    if (__builtin_setjmp(g_set_jb) == 0) r = SetEnvironmentVariableW(name, value) ? 0 : 2;
+    else r = 1;
+    g_set_tid = 0;
+    return r;
+}
 static void test_env_protected(void)
 {
     static const DWORD prots[] = { PAGE_READONLY, PAGE_NOACCESS };
@@ -227,28 +247,42 @@ static void test_env_protected(void)
     DWORD prot;
     CHECK(w != NULL, "HeapAlloc");
     if (!w) return;
+    PVOID veh = AddVectoredExceptionHandler(1, set_veh);
     for (int k = 0; k < 4; k++) {
-        const BOOL inside = k < 2;   /* only the pages all of which are the block's, or every page it starts on or fills */
+        const BOOL inside = k < 2, ro = !(k & 1);   /* only a page that is all the block's, or the one it starts on */
         for (int i = 0; i < 5000; i++) g_wide[i] = (WCHAR)('a' + i % 26);
-        CHECK(SetEnvironmentVariableW(L"TT_PROT_BIG", g_wide), "set the big one");
+        CHECK(SetEnvironmentVariableW(L"TT_PROT_BIG", g_wide) && SetEnvironmentVariableW(L"TT_PROT_DEL", L"there"), "set the big one");
         BYTE *b = (BYTE *)*slot, *lo = (BYTE *)((ULONG_PTR)b & ~(ULONG_PTR)0xFFF);
         if (inside) lo += 0x1000;
         CHECK(VirtualProtect(lo, inside ? 0x1000 : 1, prots[k & 1], &prot), "protect %d", k);
-        g_wide[0] = 'Z';                                    /* a change of the same size: it would fit in place */
-        CHECK(SetEnvironmentVariableW(L"TT_PROT_BIG", g_wide), "set with a protected block, %d", k);
-        CHECK(GetEnvironmentVariableW(L"TT_PROT_BIG", w, 0x8000) == 5000 && !wcscmp(w, g_wide), "the new value, %d", k);
-        CHECK((BYTE *)*slot != b, "a new block, %d", k);
-        for (int i = 0; i < 20; i++) {                      /* more changes than old blocks are kept */
-            wsprintfW(name, L"TT_PROT_%d_%d", k, i);
-            CHECK(SetEnvironmentVariableW(name, L"more"), "set %d", i);
-        }
-        EXPECT(name, L"more");
+        g_wide[0] = 'Z';                                    /* a change of the same size */
+        CHECK(set_raises(L"TT_PROT_BIG", g_wide) == 1, "same size, %d", k);
+        CHECK(set_raises(L"TT_PROT_DEL", NULL) == 1, "delete, %d", k);
+        CHECK(set_raises(L"TT_PROT_MISSING", NULL) == !ro, "delete a missing one, %d", k);
+        if (!ro) CHECK(set_raises(L"TT_PROT_NEW", L"new") == 1, "a new one, %d", k);
+        CHECK((BYTE *)*slot == b, "still the same block, %d", k);
         CHECK(VirtualProtect(lo, inside ? 0x1000 : 1, prot, &prot), "unprotect %d", k);
-        for (int i = 0; i < 20; i++) {
-            wsprintfW(name, L"TT_PROT_%d_%d", k, i);
-            SetEnvironmentVariableW(name, NULL);
+        g_wide[0] = 'a';
+        CHECK(GetEnvironmentVariableW(L"TT_PROT_BIG", w, 0x8000) == 5000 && !wcscmp(w, g_wide), "the value before, %d", k);
+        EXPECT(L"TT_PROT_DEL", L"there");
+        EXPECT(L"TT_PROT_NEW", NULL);
+        if (ro) {   /* what needs a longer block gets one (inferred: Windows' probe had no heap block), also over more
+                     * changes than old blocks are kept */
+            CHECK(VirtualProtect(lo, inside ? 0x1000 : 1, PAGE_READONLY, &prot), "protect again %d", k);
+            for (int i = 0; i < 20; i++) {
+                wsprintfW(name, L"TT_PROT_%d_%d", k, i);
+                CHECK(set_raises(name, g_wide) == 0, "a longer block, %d.%d", k, i);
+            }
+            CHECK((BYTE *)*slot != b && GetEnvironmentVariableW(name, w, 0x8000) == 5000 && !wcscmp(w, g_wide), "in a new block, %d", k);
+            CHECK(VirtualProtect(lo, inside ? 0x1000 : 1, prot, &prot), "unprotect again %d", k);
         }
     }
+    for (int i = 0; i < 40; i++) {   /* (not above: the block keeps its size, and the next longer one would fit) */
+        wsprintfW(name, L"TT_PROT_%d_%d", i / 20 * 2, i % 20);
+        CHECK(SetEnvironmentVariableW(name, NULL), "delete %d", i);
+        EXPECT(name, NULL);
+    }
+    CHECK(SetEnvironmentVariableW(L"TT_PROT_DEL", NULL), "delete");
     CHECK(SetEnvironmentVariableW(L"TT_PROT_BIG", NULL), "delete");
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "the heap");
     HeapFree(GetProcessHeap(), 0, w);
@@ -257,13 +291,13 @@ static void test_env_protected(void)
     BYTE **pp = (BYTE **)((BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock + (sizeof(void *) == 8 ? 0x20 : 0x10));
     BYTE *old = *pp, *m = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(m != NULL, "VirtualAlloc");
-    if (!m) return;
+    if (!m) { RemoveVectoredExceptionHandler(veh); return; }
     CHECK(SetEnvironmentVariableW(L"TT_PROT_PP", L"before"), "set");
     memcpy(m, old, 0x440);
     for (int k = 0; k < 2; k++) {
         VirtualProtect(m, 0x2000, prots[k], &prot);
         *pp = m;
-        SetEnvironmentVariableW(L"TT_PROT_PP", L"a longer value than the one there was before");
+        set_raises(L"TT_PROT_PP", L"a longer value than the one there was before");
         FreeEnvironmentStringsW(GetEnvironmentStringsW());
         *pp = old;
     }
@@ -271,6 +305,7 @@ static void test_env_protected(void)
     EXPECT(L"TT_PROT_PP", L"after");
     CHECK(SetEnvironmentVariableW(L"TT_PROT_PP", NULL), "delete");
     VirtualFree(m, 0, MEM_RELEASE);
+    RemoveVectoredExceptionHandler(veh);
 }
 
 /* the program changes the name's '=' while others look the name up: found or not, never a copy past the entry's end

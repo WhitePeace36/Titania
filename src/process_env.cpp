@@ -5,6 +5,7 @@
 #include "nt_io.h"   /* tt_poke */
 #include "util/ascii.h"
 #include "util/flock_ns.h"
+#include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include <list>
@@ -2048,10 +2049,11 @@ static void peb_env_changed_locked(RTL_USER_PROCESS_PARAMETERS *pp)
 /* Refresh PEB->ProcessParameters->Environment and EnvironmentSize (caller holds tt_env_lock).
  * When the current process-heap block already fits the updated environment (e.g. removing or
  * shortening a variable), update it in place without shrinking (Win11 26100, ntdll:env:639-643).
- * Otherwise (also when the program made it unwritable) allocate an exact-sized process-heap block and retire
- * the previous one through a bounded ring; returns any evicted retired block for env_free_evict() AFTER
- * releasing tt_env_lock. */
-static void *peb_env_sync_locked(void)
+ * Otherwise allocate an exact-sized process-heap block and retire the previous one through a bounded ring;
+ * returns any evicted retired block for env_free_evict() AFTER releasing tt_env_lock.
+ * *fault: the update fits, but the program made the block unwritable: it stays as it is (Win11 26100, run6
+ * sweep119 envprot.readonly.Set: C0000005 in the program, for the caller to raise off the locks). */
+static void *peb_env_sync_locked(bool *fault = nullptr)
 {
     if (!peb_env_active) return NULL;
     RTL_USER_PROCESS_PARAMETERS *pp = peb_params_locked();
@@ -2063,6 +2065,11 @@ static void *peb_env_sync_locked(void)
     if (!b) return NULL;
     peb_env_written = b;
     SIZE_T old_sz = (SIZE_T)osz, bytes = chars * sizeof(WCHAR);
+    if (fault && old && old_sz >= bytes && !tt_mem_writable(old, bytes)) {
+        *fault = true;
+        peb_env_written_n = 0;   /* (the next set reads the block again) */
+        return NULL;
+    }
     if (old && old_sz >= bytes && tt_heap_size(old) == old_sz && tt_poke_copy(old, b, bytes)) {
         peb_env_changed_locked(pp);
         return NULL;
@@ -2208,21 +2215,23 @@ static bool peb_env_untouched_locked(void)
     return i != 0;
 }
 /* tt_env from the live PEB block, before a change: what the program wrote there itself stays (bug: SetEnvironmentVariable
- * rebuilt the block from tt_env and undid it). Unreadable block: tt_env as it is. */
-static void env_import_peb_wrlocked(void)
+ * rebuilt the block from tt_env and undid it). false: the block is unreadable, tt_env stays as it is. */
+static bool env_import_peb_wrlocked(void)
 {
     std::vector<WCHAR> snap;
-    if (!peb_env_active || peb_env_untouched_locked() || !peb_env_snapshot_locked(snap) || snap.size() >= 1u << 20 /* cut off */) return;
+    if (!peb_env_active || peb_env_untouched_locked()) return true;
+    if (!peb_env_snapshot_locked(snap)) return !peb_env_ptr_locked();
+    if (snap.size() >= 1u << 20 /* cut off */) return true;
     int n = 0, k = 0;
     for (const WCHAR *p = snap.data(); *p; p += tt_wcslen(p) + 1) n++;
     char **next = (char **)calloc((size_t)n + 1, sizeof *next);
-    if (!next) return;
+    if (!next) return true;
     for (const WCHAR *p = snap.data(); *p; p += tt_wcslen(p) + 1) {
         char *e = tt_w2u(p, -1);
         if (!e) {   /* (out of memory) */
             while (k) free(next[--k]);
             free(next);
-            return;
+            return true;
         }
         if (strchr(e + 1, '=')) next[k++] = e;
         else free(e);   /* (no variable) */
@@ -2231,14 +2240,18 @@ static void env_import_peb_wrlocked(void)
     free(tt_env);
     tt_env = next;
     tt_env_n = k;
+    return true;
 }
-static void *env_set_wrlocked(const char *name, size_t nl, const char *value)
+/* *fault: the program cannot write or read its block; nothing changed */
+static void *env_set_wrlocked(const char *name, size_t nl, const char *value, bool *fault)
 {
-    env_import_peb_wrlocked();
+    if (!env_import_peb_wrlocked()) { *fault = true; return NULL; }
     int i = tt_process::env_find(name, nl);
     if (!value) {
-        /* (every one: a block the program made may have the name twice) */
-        for (; i >= 0; i = tt_process::env_find(name, nl)) { free(tt_env[i]); tt_env[i] = tt_env[--tt_env_n]; }
+        if (i < 0) return NULL;
+        /* the first one only, the order stays: a block the program made may have the name twice (Win11 26100, run6 sweep119 envdup) */
+        free(tt_env[i]);
+        memmove(tt_env + i, tt_env + i + 1, (size_t)(--tt_env_n - i) * sizeof *tt_env);
     } else {
         char *e = (char *)malloc(nl + strlen(value) + 2);
         if (!e) return NULL;
@@ -2252,22 +2265,28 @@ static void *env_set_wrlocked(const char *name, size_t nl, const char *value)
             tt_env[tt_env_n] = NULL;
         }
     }
-    return peb_env_sync_locked();
+    void *evict = peb_env_sync_locked(fault);
+    if (*fault) env_import_peb_wrlocked();   /* tt_env back to what the block has */
+    return evict;
 }
-void tt_env_set(const char *name, const char *value)
+static bool env_set(const char *name, const char *value)
 {
     void *evict;
+    bool fault = false;
     {
         tt::ScopedLock ml(tt_env_lock);
         tt::ScopedWrLock wl(env_rwlock);
-        evict = env_set_wrlocked(name, strlen(name), value);
+        evict = env_set_wrlocked(name, strlen(name), value, &fault);
     }
     tt_process::env_free_evict(evict);
+    return !fault;
 }
+void tt_env_set(const char *name, const char *value) { env_set(name, value); }
 void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
 {
     tt::ScopedWrLock wl(env_rwlock);
-    return env_set_wrlocked(name, nl, value);
+    bool fault = false;
+    return env_set_wrlocked(name, nl, value, &fault);
 }
 
 static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out);
@@ -2766,7 +2785,7 @@ static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
 {
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
     if (!*n || (n[0] == '=' && !n[1]) || strchr(n + 1, '=')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_env_set(tt::AU(n), tt::AU(v));
+    if (!env_set(tt::AU(n), tt::AU(v))) tt_raise_av(true);
     return TRUE;
 }
 static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v)
@@ -2774,7 +2793,10 @@ static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v)
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
     if (!*n || (n[0] == '=' && !n[1])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (const WCHAR *p = n + 1; *p; p++) if (*p == '=') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b);
+    char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
+    const bool ok = env_set(a, b);
+    free(a); free(b);
+    if (!ok) tt_raise_av(true);
     return TRUE;
 }
 static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
