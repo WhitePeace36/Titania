@@ -2756,8 +2756,10 @@ static WINAPI TT_NOSP void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
     if (__builtin_expect(flags & (0xF00u | 0x60u) /* HEAP_ADD_USER_INFO | user flags | debug alloc flags */, 0)) return heap_alloc_user_info(h, flags, n);
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
     xheap *ph = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
+    xheap *x;
     void *p = __builtin_expect(ph && h == (HANDLE)ph, 1)
         ? (n <= LFH_MAX_SIZE ? lfh_alloc_process(ph, n, zero) : ms_xh_alloc(ph, n, zero))
+        : n <= LFH_MAX_SIZE && (x = xheap_lookup(h)) && __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE) ? lfh_alloc_private(x, n, zero)
         : heap_alloc_other(h, n, zero);
     if (__builtin_expect(!p, 0)) heap_no_memory(h, flags);
     return p;
