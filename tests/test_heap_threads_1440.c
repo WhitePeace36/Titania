@@ -20,6 +20,7 @@ static int g_fail;
 static LONGLONG (WINAPI *p_test)(HANDLE, int);
 static LONGLONG small_locks(HANDLE h) { return p_test ? p_test(h, 0) : -1; }
 static LONGLONG evictions(void) { return p_test ? p_test(GetProcessHeap(), 1) : -1; }   /* caches of private heaps given up for another heap's */
+static LONGLONG looks(void) { return p_test ? p_test(GetProcessHeap(), 2) : -1; }       /* times a thread looked whether the heaps of its caches are still there */
 
 /* runs fn(arg) on a thread of its own and waits for its end */
 static void on_thread(LPTHREAD_START_ROUTINE fn, void *arg)
@@ -266,6 +267,11 @@ static void test_many_live(void)
     CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap at the end");
 }
 
+static DWORD WINAPI destroy_4(void *a)
+{
+    for (int i = 0; i < 4; i++) CHECK(HeapDestroy(((HANDLE *)a)[i]), "HeapDestroy on another thread");
+    return 0;
+}
 /* the cache of a heap stays when another heap of the thread goes, and when it uses more heaps than it has caches for */
 static void test_many_heaps(void)
 {
@@ -290,9 +296,39 @@ static void test_many_heaps(void)
     HANDLE h[100];
     for (int i = 0; i < 100; i++) h[i] = slab_heap(64);
     before = evictions();
+    LONGLONG looked = looks();
     for (int r = 0; r < 50; r++) for (int i = 0; i < 100; i++) HeapFree(h[i], 0, HeapAlloc(h[i], 0, 64));
-    CHECK(before >= 0 && evictions() - before <= 20, "5000 pairs on 100 heaps in turn: %lld caches given up", evictions() - before);
+    CHECK(before >= 0 && evictions() - before <= 0, "5000 pairs on 100 heaps in turn: %lld caches given up", evictions() - before);
+    CHECK(looked >= 0 && looks() - looked <= 10000 / 25, "5000 pairs on 100 heaps in turn: %lld looks for heaps that are gone", looks() - looked);
+
+    /* one heap more than it has caches for: it gets one after 1024 calls, a pair is two */
+    for (int i = 0; i < 4; i++) HeapFree(h[i], 0, HeapAlloc(h[i], 0, 64));
+    for (int i = 0; i < 2000 && small_locks(h[3]) >= 0; i++) {   /* (until the four have theirs) */
+        before = small_locks(h[0]) + small_locks(h[1]) + small_locks(h[2]) + small_locks(h[3]);
+        for (int k = 0; k < 4; k++) HeapFree(h[k], 0, HeapAlloc(h[k], 0, 64));
+        if (small_locks(h[0]) + small_locks(h[1]) + small_locks(h[2]) + small_locks(h[3]) == before) break;
+        for (int k = 0; k < 4; k++) for (int n = 0; n < 600; n++) HeapFree(h[k], 0, HeapAlloc(h[k], 0, 64));
+    }
+    before = evictions();
+    for (int i = 0; i < 500; i++) HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
+    CHECK(evictions() == before, "a cache given up within 500 pairs");
+    for (int i = 0; i < 100; i++) HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
+    CHECK(evictions() == before + 1, "after 600 pairs on a fifth heap %lld caches given up, not 1", evictions() - before);
     for (int i = 0; i < 100; i++) CHECK(HeapDestroy(h[i]), "HeapDestroy %d", i);
+
+    /* the places of heaps that another thread destroyed are free */
+    for (int i = 0; i < 4; i++) h[i] = slab_heap(64);
+    for (int i = 0; i < 4; i++) HeapFree(h[i], 0, HeapAlloc(h[i], 0, 64));
+    on_thread(destroy_4, h);
+    before = evictions();
+    for (int i = 0; i < 4; i++) h[i] = slab_heap(64);
+    for (int k = 0; k < 4; k++) for (int n = 0; n < 100; n++) HeapFree(h[k], 0, HeapAlloc(h[k], 0, 64));
+    LONGLONG locks = 0;
+    for (int k = 0; k < 4; k++) locks -= small_locks(h[k]);
+    for (int n = 0; n < 10; n++) for (int k = 0; k < 4; k++) HeapFree(h[k], 0, HeapAlloc(h[k], 0, 64));
+    for (int k = 0; k < 4; k++) locks += small_locks(h[k]);
+    CHECK(!locks && evictions() == before, "four heaps after four that another thread destroyed: %lld locks, %lld caches given up", locks, evictions() - before);
+    for (int i = 0; i < 4; i++) CHECK(HeapDestroy(h[i]), "HeapDestroy %d", i);
 }
 
 /* freed in random order: the slabs go back all the same */
