@@ -584,6 +584,8 @@ static int child_keys(int me, const WCHAR *ini)
     }
     return bad;
 }
+static BOOL g_locked_ok;
+static DWORD WINAPI locked_writer(void *ini) { g_locked_ok = WritePrivateProfileStringW(L"s", L"new", L"1", ini); return 0; }
 static void test_ini(void)
 {
     WCHAR ini[MAX_PATH], a[MAX_PATH + 32], v[64];
@@ -616,10 +618,14 @@ static void test_ini(void)
     CHECK(put(ini, big, n), "a big .ini");
     HANDLE h = CreateFileW(ini, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(LockFile(h, 15000, 0, 100, 0), "LockFile");
-    BOOL ok = WritePrivateProfileStringW(L"s", L"new", L"1", ini);
+    /* it waits, then writes: win26100 sweep152 q1440.misc.WritePrivateProfileStringW.another_handle.* */
+    HANDLE t = CreateThread(NULL, 0, locked_writer, ini, 0, NULL);
+    CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT, "WritePrivateProfileString with a range of the file locked: no wait");
     UnlockFile(h, 15000, 0, 100, 0); CloseHandle(h);
-    CHECK(!ok, "WritePrivateProfileString with a range of the file locked: success");
-    CHECK(holds(ini, big, n), "WritePrivateProfileString with a range of the file locked: content lost");
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && g_locked_ok == TRUE, "WritePrivateProfileString once the range is free");
+    CloseHandle(t);
+    memcpy(big + n, "new=1\r\n", 7);
+    CHECK(holds(ini, big, n + 7), "WritePrivateProfileString with a range of the file locked: content lost");
     DeleteFileW(ini);
 
     CHECK(!WritePrivateProfileStringW(L"s", L"k", L"v", L"NUL") && GetLastError() == ERROR_INVALID_PARAMETER, "WritePrivateProfileString to NUL");
