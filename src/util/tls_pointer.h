@@ -6,29 +6,34 @@
  * nothing, registers of the program changed). So in front of such a function: tt_tls_pointer_check().
  * It belongs in a caller of it: the compiler takes the word for a constant. What a function further out has already made from the wrong one
  * stays wrong, so only where the function always uses its thread data: there the first fault would have put the pointer right as well.
- * errno needs none, __errno_location has it (process.cpp). Two loads and a compare, 0.5 ns. */
+ * errno needs none, __errno_location has it (process.cpp). Two loads and a compare. */
 #pragma once
 
 void tt_tls_pointer_back(void);   /* debugapi.cpp */
-[[gnu::always_inline]] static inline void tt_tls_pointer_check(void)
+/* the pointer, from libc's other copy of it. false: the two are not the same */
+[[gnu::always_inline]] static inline bool tt_tls_pointer_same(void **p)
 {
-    void *second;   /* libc's other copy of it */
     bool same;
 #ifdef __x86_64__
-    __asm__ volatile("movq %%fs:16, %1\n\tcmpq %%fs:0, %1" : "=@cce"(same), "=&r"(second) : : "memory");
+    __asm__ volatile("movq %%fs:16, %1\n\tcmpq %%fs:0, %1" : "=@cce"(same), "=&r"(*p) : : "memory");
 #else
-    __asm__ volatile("movl %%gs:8, %1\n\tcmpl %%gs:0, %1" : "=@cce"(same), "=&r"(second) : : "memory");
+    __asm__ volatile("movl %%gs:8, %1\n\tcmpl %%gs:0, %1" : "=@cce"(same), "=&r"(*p) : : "memory");
 #endif
-    if (__builtin_expect(!same, 0)) tt_tls_pointer_back();
+    return same;
 }
-/* ... and the pointer, after that */
+[[gnu::always_inline]] static inline void tt_tls_pointer_check(void)
+{
+    void *p;
+    if (__builtin_expect(!tt_tls_pointer_same(&p), 0)) tt_tls_pointer_back();
+}
+/* ... and the pointer after that, as libc takes it */
 [[gnu::always_inline]] static inline void *tt_tls_pointer(void)
 {
     void *p;
 #ifdef __x86_64__
-    __asm__ volatile("movq %%fs:16, %0" : "=r"(p));
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(p));
 #else
-    __asm__ volatile("movl %%gs:8, %0" : "=r"(p));
+    __asm__ volatile("movl %%gs:0, %0" : "=r"(p));
 #endif
     return p;
 }

@@ -1892,12 +1892,21 @@ static __attribute__((noinline, cold)) intptr_t errno_find(void)
     return at;
 }
 __attribute__((constructor)) static void errno_init(void) { errno_find(); }   /* (dlsym is nothing for a signal handler) */
-extern "C" __attribute__((visibility("default"))) int *__errno_location(void) noexcept
+static __attribute__((noinline, cold)) int *errno_slow(void)
 {
     tt_tls_pointer_check();
     intptr_t at = __atomic_load_n(&errno_at, __ATOMIC_RELAXED);
-    if (__builtin_expect(!at, 0)) at = errno_find();
+    if (!at) at = errno_find();
     return (int *)((char *)tt_tls_pointer() + at);
+}
+extern "C" __attribute__((visibility("default"))) int *__errno_location(void) noexcept
+{
+    void *p;
+    if (__builtin_expect(tt_tls_pointer_same(&p), 1)) {
+        const intptr_t at = __atomic_load_n(&errno_at, __ATOMIC_RELAXED);
+        if (__builtin_expect(at != 0, 1)) return (int *)((char *)p + at);
+    }
+    return errno_slow();
 }
 /* A program's stack grows by the fault of its guard page (tt_vm_fault). glibc blocks every signal while it starts a
  * thread or a process and while it signals a thread: with one of its frames the first below the guard, nobody could

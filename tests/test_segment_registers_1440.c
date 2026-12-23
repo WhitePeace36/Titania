@@ -954,6 +954,33 @@ __asm__(".text\n.globl kept\nkept:\npush %ebp\nmovl %esp, %ebp\npush %ebx\npush 
         "movl 24(%ebp), %ecx\nxorl %ecx, %ebx\nmovl %ebx, %eax\nxorl %ecx, %esi\norl %esi, %eax\nxorl %ecx, %edi\norl %edi, %eax\n"
         "leal -12(%ebp), %esp\npop %edi\npop %esi\npop %ebx\npop %ebp\nret\n");   /* (stdcall, cdecl) */
 #endif
+#ifdef _WIN64
+/* The FS base is an address of the program's own memory during a call that uses errno, or waits; its first and third word differ. A call may
+ * raise (it reads the program's words, docs/arch/process.md), the process lives. Bug: the host's base came back in the middle of a function
+ * whose stack check value was read through the other one: "stack smashing detected" */
+static ULONG_PTR __fastcall on_own_base(ULONG_PTR what)
+{
+    static ULONG_PTR block[0x4000];
+    static HANDLE ev;
+    long (__cdecl *to_long)(const char *, char **, int) = (long (__cdecl *)(const char *, char **, int))(void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "strtol");
+    codefn base = CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD1);
+    ULONG_PTR r;
+    if (!ev) ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    block[0x2000] = 0x100; block[0x2002] = 0x200;
+    base((ULONG_PTR)&block[0x2000]);
+    r = what ? WaitForSingleObject(ev, 5) : (ULONG_PTR)to_long("77", NULL, 10);
+    base(0);
+    CHECKX(r, what ? WAIT_TIMEOUT : 77);
+    return 0;
+}
+static DWORD WINAPI own_base_calls(void *p)
+{
+    ULONG_PTR i;
+    (void)p;
+    for (i = 0; i < 2; i++) { guarded(on_own_base, i); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES); }
+    return 7;
+}
+#endif
 /* A store at address 0 of the segment that nothing sees (x64: the program has all four debug registers) while a host function has the address of
  * its thread data in more than one place. Bug: only the first of them was put right: _wfopen of a missing file and a locale's name were an
  * access violation, and the end of a 32-bit thread took the process with it */
@@ -977,6 +1004,14 @@ static DWORD WINAPI unseen(void *p)
         over(1); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
         own_violation(copy_1); Sleep(1200); own_violation(copy_1);
         over(0x100); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES); own_violation(length_of);
+        {
+            static EXCEPTION_RECORD r = { .ExceptionCode = 0xE0001440 };
+            void (WINAPI *raise)(EXCEPTION_RECORD *) = (void (WINAPI *)(EXCEPTION_RECORD *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRaiseException");
+            veh_mode = 1; veh_calls = 0;   /* (it goes on) */
+            over(0x10010); raise(&r); CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, 0xE0001440);
+            over(0x10010); RaiseException(0xE0001440, 0, 0, NULL); CHECKX(veh_calls, 2); CHECKX(seen.ExceptionCode, 0xE0001440);
+            veh_mode = 0;
+        }
         over(0); OutputDebugStringA("q1440");   /* (bug, x86: a register with the offset of a variable was taken for its address) */
         over(0); CHECK(!_wfopen(L"C:\\q1440\\none\\x", L"r"));
         { FILE *f; over(0); f = tmpfile(); CHECK(f); if (f) fclose(f); }   /* (errno kept in a register while another function used it) */
@@ -1044,6 +1079,7 @@ int main(int argc, char **argv)
 #ifdef _WIN64
     own_base(0);
     own_base(1);
+    if (IsProcessorFeaturePresent(22)) { form = "fs.wrbase_own"; run("strtol, WaitForSingleObject", own_base_calls, NULL); }
     base_0();
     store_0();
     debug_registers();

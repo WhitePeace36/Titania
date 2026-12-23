@@ -16,6 +16,7 @@
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "util/sig_entry.h"
+#include "util/tls_pointer.h"
 #include "nt_hook_call.h"
 #include <fcntl.h>
 #include <unwind.h>
@@ -3050,7 +3051,7 @@ extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_ds
     ddepth = g->prev_ddepth;
     nt_continue_apc_ctx = g->prev_continue_ctx;
 }
-extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+static __attribute__((noinline)) WINAPI void raise_exception(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
@@ -3066,6 +3067,7 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
     dispatch_exception(&rec, ctx, false, false, resume);
 }
+extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception(code, flags, nargs, args, ctx); }
 
 /* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
  * returns if a handler returns EXCEPTION_CONTINUE_EXECUTION without redirecting Rip/Rsp so the
@@ -3082,7 +3084,7 @@ extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWO
     dispatch_exception(&rec, ctx, false, true);
 }
 
-extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static __attribute__((noinline)) WINAPI void rtl_raise(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
@@ -3097,6 +3099,7 @@ extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
     tt_xstate_raise(ctx, ymmh);
     dispatch_exception(rec, ctx, false, false, resume);
 }
+extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_tls_pointer_check(); rtl_raise(rec, ctx); }
 
 /* ------------------------------------------------------------------ phase 2 */
 

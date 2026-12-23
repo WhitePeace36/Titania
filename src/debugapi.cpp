@@ -2738,7 +2738,8 @@ void tt_fs_watch_end(tt_sig_top *top)
     fs_watch_shut(top);
 }
 #endif
-/* util/tls_pointer.h: what a signal handler does first, without a signal */
+/* util/tls_pointer.h: what a signal handler does first, without a signal. The register itself stays: the functions on the stack have read
+ * their stack check value through it (bug: with a base of the program's the process ended, "stack smashing detected") */
 __attribute__((noinline, cold)) void tt_tls_pointer_back(void)
 {
     ucontext_t uc = {};
@@ -2747,7 +2748,15 @@ __attribute__((noinline, cold)) void tt_tls_pointer_back(void)
 #else
     uc.uc_mcontext.gregs[REG_EIP] = (greg_t)__builtin_return_address(0);
 #endif
-    if (sigaltstack(NULL, &uc.uc_stack) == 0) tt_sig_segments(&uc);
+    tt_sig_top *const top = sigaltstack(NULL, &uc.uc_stack) == 0 ? tt_sig_top_of(&uc) : nullptr;
+#ifdef __x86_64__
+    const bool host = top && tt_fs_base() == top->base;
+#else
+    uint16_t gs;
+    __asm__ volatile("movw %%gs, %0" : "=rm"(gs));
+    const bool host = top && gs == tt_host_gs;
+#endif
+    if (host) tt_sig_tcb(top, &uc);
 }
 /* The word between the two pointers, libc's table of the thread-local storage of libraries: the program's store may have reached it, or
  * libc has made a longer one since a handler last looked. That one has its length in front. */
