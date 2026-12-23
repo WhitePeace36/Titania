@@ -1361,6 +1361,7 @@ static WINAPI DWORD tt_PowerDuplicateScheme(HANDLE root, const GUID *src, GUID *
             copy(x.custom_ac); copy(x.custom_dc); copy(x.text_meta);
         }
     }
+    if (err != ERROR_FILE_NOT_FOUND) tt_set_last_error(err ? ERROR_INVALID_PARAMETER : 0);   /* (Windows 26100, sweep156 runs.PowerDuplicateScheme) */
     if (err) { tt_LocalFree(made); return err; }
     if (made) *dst_out = made;
     return ERROR_SUCCESS;
