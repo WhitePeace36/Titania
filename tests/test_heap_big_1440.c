@@ -99,6 +99,22 @@ static void test_grow(enum how how, SIZE_T from, SIZE_T to, SIZE_T step)
     if (how == PRIVATE_HEAP) CHECK(HeapDestroy(h), "HeapDestroy");
 }
 
+/* blocks that grew in one large step leave the address space to the program (bug: half their size again was reserved for each) */
+static void test_room_left(void)
+{
+    BYTE *p[40];
+    int n = 0;
+    for (; n < 40; n++) {
+        BYTE *q = HeapAlloc(GetProcessHeap(), 0, MB);
+        if (!q || !(p[n] = HeapReAlloc(GetProcessHeap(), 0, q, 32 * MB))) break;
+    }
+    CHECK(n == 40, "only %d blocks of 32 MB", n);
+    void *v = VirtualAlloc(NULL, 256 * MB, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(v != NULL, "no room for 256 MB beside %d blocks of 32 MB (%lu)", n, GetLastError());
+    if (v) VirtualFree(v, 0, MEM_RELEASE);
+    while (n) CHECK(HeapFree(GetProcessHeap(), 0, p[--n]), "HeapFree");
+}
+
 /* ---- 2. */
 static void test_zero_untouched(HANDLE h, SIZE_T from)
 {
@@ -200,6 +216,7 @@ int main(void)
     test_grow(GLOBAL_HANDLE, MB, 4 * MB, 1000);
     test_grow(PRIVATE_HEAP, 100 << 10, MB, 1000);
     test_grow(PROCESS_HEAP, 100 << 10, MB, 1000);
+    test_room_left();
     HANDLE h = HeapCreate(0, 0, 0);
     test_zero_untouched(GetProcessHeap(), 2 * MB);
     test_zero_untouched(h, 2 * MB);

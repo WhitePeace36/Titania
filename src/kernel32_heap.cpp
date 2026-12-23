@@ -1102,8 +1102,14 @@ static inline bool xh_span_writable(void *p, size_t n)
     return tt_touch_write_byte(p) && tt_touch_write_byte((uint8_t *)p + n - 1);
 }
 /* the address space for a block that has to move to become larger: half its size again, so that one that grows in small steps
- * moves a few times and not at every page. A 32-bit program does not have much */
-static inline size_t xh_room(size_t old, size_t n) { return n <= old || xh_need(n) <= XFIXED_MAX ? 0 : TT_64 ? n / 2 : std::min(n / 2, (size_t)16 << 20); }
+ * moves a few times and not at every page. A program with less than 4 GB needs its address space itself: an eighth, and only
+ * for a block that does grow in small steps (bug: VirtualAlloc found no room beside some blocks that had grown once) */
+static size_t xh_room(size_t old, size_t n)
+{
+    if (n <= old || xh_need(n) <= XFIXED_MAX) return 0;
+    if (tt_max_app_address() > 0xFFFFFFFFu) return n / 2;
+    return n - old > n / 8 ? 0 : n / 8;
+}
 /* a big block gets pages of its segment that were only reserved, 64 KiB at least (lock held) */
 static bool xh_commit_more(xheap *h, xseg *s, xchunk *c, size_t need)
 {
