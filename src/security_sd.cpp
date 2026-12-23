@@ -1032,9 +1032,8 @@ stored_t tt_sec::stored_sd(int fd, const char *upath)
     r.sd = parse_wine_sd(b, (size_t)n, &r.dyn);
     return r;
 }
-/* writes a file's descriptor in Wine's layout; 0 or the error (a file system without such attributes, or a file that is not
- * the user's: 0, nothing kept, an older stored descriptor dropped). One with no room for it (ext4 about 4 KB, btrfs 16 KB):
- * ERROR_DISK_FULL, the older one stays (bug: success, and the file had neither) */
+/* writes a file's descriptor in Wine's layout; 0 or the error, then the older one stays. What cannot have one keeps none and it
+ * is 0: a file system without such attributes, a device (bug: also a file that is not the user's or on a read-only mount) */
 uint64_t tt_sec::sd_gen;   /* bumped by every descriptor this process stores (the directory DACL cache below) */
 DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 {
@@ -1042,30 +1041,27 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
     /* cached directory DACLs are stale once the descriptor changed, so on every way out (bug: counted before the
      * write, a reader in between kept the old DACL as the current one for a second) */
     struct after_write { ~after_write() { __atomic_add_fetch(&sd_gen, 1, __ATOMIC_ACQ_REL); } } bump;
-    auto put = [&]() { return fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0); };
-    int r = put();
-    if (r && errno == EACCES) {
-        /* user.* xattrs need write permission, which a read-only file (FILE_ATTRIBUTE_READONLY drops
-         * the w bits) lacks; on Windows READONLY does not stop WRITE_DAC. The owner lends itself u+w. */
-        struct stat st;
-        if (!(fd >= 0 ? fstat(fd, &st) : stat(upath, &st)) && st.st_uid == geteuid() && S_ISREG(st.st_mode) && !(st.st_mode & S_IWUSR)) {
+    auto put = [&]() { return (fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0)) ? errno : 0; };
+    int e = put();
+    struct stat st;
+    if ((e == EACCES || e == EPERM) && !(fd >= 0 ? fstat(fd, &st) : stat(upath, &st))) {
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+        /* user.* xattrs need write permission, which a read-only file (FILE_ATTRIBUTE_READONLY drops the w bits) or a directory
+         * made with a descriptor that lets nobody write lacks; on Windows neither stops WRITE_DAC. The owner lends itself u+w. */
+        if (e == EACCES && st.st_uid == geteuid() && !(st.st_mode & S_IWUSR)) {
             mode_t m = st.st_mode & 07777;
             if (!(fd >= 0 ? fchmod(fd, m | S_IWUSR) : chmod(upath, m | S_IWUSR))) {
-                r = put();
-                int e = errno;
+                e = put();
                 if (fd >= 0) fchmod(fd, m); else chmod(upath, m);
-                errno = e;
             }
         }
     }
-    if (!r) return 0;
-    int e = errno;
     switch (e) {
-    case ENOSPC: case E2BIG: case ERANGE: case EDQUOT: return 112 /* ERROR_DISK_FULL */;
-    case ENOTSUP: case EPERM: case EACCES: case EROFS: {
+    case E2BIG: case ERANGE: return 112 /* ERROR_DISK_FULL */;
+    case EROFS: return 19 /* ERROR_WRITE_PROTECT */;
+    case ENOTSUP: {
         static int warned;
         if (!warned++) tt_log("security: cannot keep a file's security descriptor (%s); it is not stored\n", strerror(e));
-        if (fd >= 0) fremovexattr(fd, SD_XATTR); else removexattr(upath, SD_XATTR);
         return 0;
     }
     }

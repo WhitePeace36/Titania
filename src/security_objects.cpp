@@ -1311,6 +1311,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
     case ERROR_ACCESS_DENIED: return (NTSTATUS_S)0xC0000022;
     case 233 /* ERROR_PIPE_NOT_CONNECTED */: return (NTSTATUS_S)0xC00000B0;   /* STATUS_PIPE_DISCONNECTED */
     case 112 /* ERROR_DISK_FULL */: return (NTSTATUS_S)0xC000007F;
+    case 19 /* ERROR_WRITE_PROTECT */: return (NTSTATUS_S)0xC00000A2;
     case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS_S)0xC000009A;
     default: return (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D);
     }

@@ -1,6 +1,7 @@
 /* Long access lists, and changes that cannot be kept or are cut short.
  * SEC-25: a new descriptor of a named object stands beside the old one until it is complete (bug: written over it, so a
  *         process killed on the way left a mixture of both for the others).
+ * SEC-22: no success when nothing was kept (a read-only mount, somebody else's file, a directory without the w bits).
  * TITANIA_TEST_RUNDIR: the host's directory with the shared files of named objects. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -41,7 +42,9 @@ static int entries_in(void *b)
     return GetSecurityDescriptorDacl(b, &present, &a, &def) && present && a ? a->AceCount : -1;
 }
 static BYTE buf[70000];
+static int entries(const WCHAR *name) { DWORD n; return GetFileSecurityW(name, DACL_SECURITY_INFORMATION, buf, sizeof buf, &n) ? entries_in(buf) : -2; }
 static int entries_h(HANDLE h) { DWORD n; return GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, buf, sizeof buf, &n) ? entries_in(buf) : -2; }
+static BOOL give(const WCHAR *name, int n, DWORD everybody) { return SetFileSecurityW(name, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, with(n, everybody)); }
 
 /* the file below dir whose name has `part` in it */
 static BOOL find(const char *dir, const char *part, int deep, char *out)
@@ -111,6 +114,34 @@ static void beside_the_old_one(void)
     }
 }
 
+static void nothing_kept(void)
+{
+    static const struct { const WCHAR *name; DWORD error; LONG status; } no[] = {
+        { L"Z:\\etc\\passwd", ERROR_WRITE_PROTECT, (LONG)0xC00000A2 },   /* the sandbox has / read-only */
+        { L"Z:\\proc\\version", ERROR_ACCESS_DENIED, (LONG)0xC0000022 } };   /* root's, on a mount that can be written */
+    typedef LONG (WINAPI *set_t)(HANDLE, DWORD, void *);
+    set_t set = (set_t)(void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtSetSecurityObject");
+    for (int i = 0; i < 2; i++) {
+        int before = entries(no[i].name);
+        SetLastError(0xdead);
+        BOOL ok = give(no[i].name, 3, FILE_ALL_ACCESS);
+        CHECK(!ok && GetLastError() == no[i].error, "%ls: SetFileSecurity gave %d", no[i].name, ok);
+        CHECK(entries(no[i].name) == before, "%ls: another list", no[i].name);
+        HANDLE h = CreateFileW(no[i].name, READ_CONTROL | WRITE_DAC, 7, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "%ls: open", no[i].name);
+        LONG st = set(h, DACL_SECURITY_INFORMATION, with(3, FILE_ALL_ACCESS));
+        CHECK(st == no[i].status, "%ls: NtSetSecurityObject gave %08lx, not %08lx", no[i].name, st, no[i].status);
+        CloseHandle(h);
+    }
+    /* a directory whose descriptor gives nobody the right to write */
+    SECURITY_ATTRIBUTES sa = { sizeof sa, with(2, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | DELETE | WRITE_DAC), FALSE };
+    ((ACE_HEADER *)((ACL *)acl + 1))->AceType = ACCESS_DENIED_ACE_TYPE;
+    ((ACE_HEADER *)((BYTE *)((ACL *)acl + 1) + 36))->AceType = ACCESS_DENIED_ACE_TYPE;
+    CHECK(CreateDirectoryW(L"closed", &sa) && entries(L"closed") == 3, "a closed directory");
+    CHECK(give(L"closed", 4, FILE_ALL_ACCESS) && entries(L"closed") == 5, "its new list: %d entries, not 5", entries(L"closed"));
+    CHECK(RemoveDirectoryW(L"closed"), "the closed directory goes");
+}
+
 int main(void)
 {
     WCHAR dir[MAX_PATH];
@@ -119,6 +150,7 @@ int main(void)
     CreateDirectoryW(dir, NULL);
     CHECK(SetCurrentDirectoryW(dir), "a directory of its own");
     beside_the_old_one();
+    nothing_kept();
     SetCurrentDirectoryW(L"\\");
     CHECK(RemoveDirectoryW(dir), "nothing is left");
     printf(fails ? "TEST_ACCESS_LISTS_1440 FAILED: %d\n" : "TEST_ACCESS_LISTS_1440 OK\n", fails);

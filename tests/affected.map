@@ -9762,5 +9762,7 @@ src/shobj.cpp                  ^handle_list_1440\b
 tests/handle_list_1440.c       ^handle_list_1440\b
 src/security.cpp               ^handle_list_1440\b
 src/process.cpp                ^handle_list_1440\b
+src/security_sd.cpp            ^test_access_lists_1440\b
+src/security_objects.cpp       ^test_access_lists_1440\b
 src/util/sd_tail.h             ^test_access_lists_1440\b
 tests/test_access_lists_1440.c ^test_access_lists_1440\b
