@@ -118,10 +118,10 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
 {
     const DWORD mode = __atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE);
     if (!(mode & PROCESSED_INPUT)) t->c_lflag &= ~(tcflag_t)ISIG;
-    if (what == TT_TTY_WATCH || what >= TT_TTY_KEYS) t->c_cc[VSUSP] = _POSIX_VDISABLE;   /* Ctrl+Z is a character, the end of input */
+    if (what && what != TT_TTY_ASK) t->c_cc[VSUSP] = _POSIX_VDISABLE;   /* Ctrl+Z is a character, the end of input */
     /* the terminal edits the line. Not what is typed ahead without echo: whether that is shown is decided by the read that
      * takes it (sweep158 echo.typed_ahead.echo_off_while_typing.*) */
-    if (what == TT_TTY_LINE || (what < TT_TTY_ASK && (mode & LINE_INPUT) && (mode & ECHO_INPUT))) {
+    if (what == TT_TTY_LINE || (what < TT_TTY_WATCH_KEYS && (mode & LINE_INPUT) && (mode & ECHO_INPUT))) {
         t->c_lflag |= ICANON | ECHO;
         t->c_iflag |= ICRNL;
         if (what == TT_TTY_LINE) t->c_cc[VEOF] = _POSIX_VDISABLE;        /* Ctrl+D is a character (sweep165 console.line_read.*) */
@@ -250,9 +250,11 @@ void tt_tty_bind(int fd)
     if (m == MAP_FAILED) return;
     view = (tt_console_shm *)m;
     uint32_t none = 0;
-    if (__atomic_compare_exchange_n(&view->tty.creator, &none, (uint32_t)self, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (__atomic_compare_exchange_n(&view->tty.creator, &none, (uint32_t)self, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || none == (uint32_t)self) {   /* (or it is back: FreeConsole, AttachConsole) */
+        uint32_t others = TT_TTY_ALONE;
         struct stat st;
-        for (int out : { 1, 2 }) if (!fstat(out, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) __atomic_store_n(&view->tty.others, TT_TTY_PIPE, __ATOMIC_RELEASE);
+        for (int out : { 1, 2 }) if (!fstat(out, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) others = TT_TTY_PIPE;
+        __atomic_store_n(&view->tty.others, others, __ATOMIC_RELEASE);
     }
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *ms = getenv("TITANIA_TEST_TTY_WAIT");
     test_wait_ms = hooks && *hooks == '1' && ms ? atoi(ms) : 0;
@@ -294,7 +296,7 @@ bool tt_tty_look(void)
     Lock l(s);
     __atomic_store_n(&t->looked, ms, __ATOMIC_RELAXED);
     struct termios now = {};
-    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
+    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || !tt_tty_fg() || tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
     struct termios m = now;
     m.c_lflag &= ~(tcflag_t)ICANON;                                      /* (a key typed now is shown as before) */
     const bool mine = !t->ours;
@@ -303,13 +305,13 @@ bool tt_tty_look(void)
     if (!tcsetattr(0, TCSANOW, &now) && mine) t->ours = 0;
     return n > 0;
 }
-/* a wait has to look again and again for a line that is not finished: the terminal is not raw */
-bool tt_tty_edits(void)
+/* a wait (keys: WATCH_KEYS) has to look again and again for a line that is not finished: the terminal is not raw */
+bool tt_tty_edits(bool keys)
 {
     tt_console_shm *s = console();
     if (!s) return false;
     if (__atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE)) return may_look(s);
-    return !(~__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & (LINE_INPUT | ECHO_INPUT));
+    return !keys && !(~__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & (LINE_INPUT | ECHO_INPUT));
 }
 /* does another process of the console read the terminal? What is typed is for that read */
 bool tt_tty_others(void) { tt_console_shm *s = console(); return s && claimed(&s->tty, (uint32_t)self) >= TT_TTY_ASK; }

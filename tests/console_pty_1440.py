@@ -271,11 +271,26 @@ def jobs_case(name, arg):
     elif name == "busy":                       # another program that starts meanwhile finds the terminal as it was
         j = Job(run + ["busy"])
         check(j.said(b"@ready"), "it did not start")
-        modes, end = [], time.monotonic() + 0.7
-        while time.monotonic() < end:
-            modes.append(j.mode() != j.before)
-        check(sum(modes) * 50 < len(modes), "another mode %d times of %d" % (sum(modes), len(modes)))
+        changes, other, start = 0, False, time.monotonic()
+        while time.monotonic() < start + 0.7:
+            was, other = other, j.mode() != j.before
+            changes += other and not was
+        most = (time.monotonic() - start) / 0.009 + 2   # one in 10 ms of a clock that counts whole ms
+        check(changes <= most, "%d changes to another mode, not %d" % (changes, most))
         check(j.finish(8) == 0, "it ended with %s" % j.code)
+    elif name == "keys":                       # typed in the wait of a program that reads keys: each one once, and no echo
+        j = Job(run + ["keys"])
+        check(j.said(b"go"), "it did not start")
+        want = b""
+        for key, shown in ((b"a", b"[41:61]"), (b"\x7f", b"[8:8]"), (b"b", b"[42:62]"), (b"\x04", b"[44:4]"), (b"\x15", b"[55:15]"),
+                           (b"\x17", b"[57:17]"), (b"\x13", b"[53:13]"), (b"\x1b[A", b"[26:0]"), (b"q", b"[51:71]")):
+            want += shown + b"\n"
+            if not check(j.until(lambda: j.mode()[4][termios.VSUSP] == b"\0" and not j.mode()[3] & (ECHO | ICANON), 3), "the terminal edits before %r" % key):
+                break
+            os.write(j.fd, key)
+            if not check(j.said(shown, 3), "no %r" % key):
+                break
+        check(j.finish(8) == 0 and j.text().replace(b"\r\n", b"\n").endswith(b"go\n" + want), "it ended with %s, or an echo" % j.code)
     elif name == "kill" and arg == "wait":     # SIGKILL in a wait: the user sees and edits what he types. (Ctrl+Z stays a character)
         j = Job(run + ["idle", "cw"])
         check(j.said(b"@ready"), "it did not start")
@@ -322,6 +337,9 @@ def jobs_case(name, arg):
     else:
         j = Job(run + [arg or name], leader=name == "leader")
         name = arg or name
+        if name == "reattach":                 # (the child's sign; "ab" stays an unfinished line)
+            check(j.said(b"@ready"), "it did not start")
+            os.write(j.fd, b"ab")
         if name == "handler":
             check(j.said(b"@ready") and j.until(lambda: not j.mode()[3] & ECHO, 3), "it did not start")
             time.sleep(0.05)
@@ -362,7 +380,7 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
-CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("kill", "wait")]
+CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("reattach", ""), ("kill", "wait")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 

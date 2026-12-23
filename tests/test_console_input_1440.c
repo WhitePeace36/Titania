@@ -682,6 +682,30 @@ static int jobs(const char *what, const char *arg)
         say("go\n", "");
         ask("ready");
         for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1000;) look();
+    } else if (!strcmp(what, "keys")) {        /* waits, then reads the key */
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        say("go\n", "");
+        CHECK(GetNumberOfConsoleInputEvents(in, &n) && !n);
+        for (WCHAR c = 0; c != 'q' && WaitForSingleObject(in, 5000) == WAIT_OBJECT_0 && ReadConsoleInputW(in, rec, 16, &n);)
+            for (DWORD i = 0; i < n; i++) {
+                const KEY_EVENT_RECORD *k = &rec[i].Event.KeyEvent;
+                if (rec[i].EventType != KEY_EVENT || !k->bKeyDown) continue;
+                c = k->uChar.UnicodeChar;
+                sprintf(b, "[%x:%x]", k->wVirtualKeyCode, c);
+                say("%s\n", b);
+            }
+    } else if (!strcmp(what, "reattach")) {    /* the first process leaves the console and comes back: it sees an unfinished line again */
+        HANDLE child = start("jobs idle cw");
+        DWORD pids[4];
+        const DWORD t0 = GetTickCount();
+        while (GetConsoleProcessList(pids, 4) < 2 && GetTickCount() - t0 < 5000) Sleep(10);
+        CHECK(FreeConsole());
+        while (!AttachConsole(GetProcessId(child)) && GetTickCount() - t0 < 5000) Sleep(10);
+        in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT));
+        CHECK(WaitForSingleObject(in, 2000) == WAIT_OBJECT_0);
+        FlushConsoleInputBuffer(in);
+        CHECK(TerminateProcess(child, 0) && WaitForSingleObject(child, 5000) == WAIT_OBJECT_0);
     } else if (!strcmp(what, "end")) {
         end(arg);
     } else if (!strcmp(what, "debug")) {       /* the debugger's end is that of the program */

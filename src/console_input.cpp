@@ -514,6 +514,7 @@ void window_event_if_resized()
 /* this process's one use of the terminal: a read, watch_main or console_output.cpp's query_cursor */
 bool fd0_busy = false;
 tt_thread *fd0_thread;                         /* the program's thread that reads it */
+bool reads_keys = false;                       /* the program asked for keys once: they must reach its waits unedited and unseen */
 bool fd0_watch = false;                        /* it is watch_main, which gives way to a program's read */
 /* A read that waits. What arrives goes to the oldest one that can use it, before the call that brought it returns, as conhost
  * does it inside WriteConsoleInput: a later read, or a look at the queue, never gets in first (sweep133/135 con.waiting_in_*). */
@@ -556,6 +557,7 @@ bool pump_locked(Read *r)
 {
     const int wake = get_wake_fd();
     ensure_winch();
+    if (!r || !r->text) reads_keys = true;
     /* the rest of a line whose beginning is here already: the terminal cannot edit that any more (bug: Backspace was lost) */
     const bool line = r && r->line && line_cur.empty();
     window_event_if_resized();
@@ -690,11 +692,11 @@ void *watch_main(void *)
                     look = true;
                     if (is_pcon()) pf[1].fd = tt_pcon_in_fd();
                     fd0_busy = fd0_watch = true;
-                    tt_tty_claim(TT_TTY_WATCH);
+                    tt_tty_claim(reads_keys ? TT_TTY_WATCH_KEYS : TT_TTY_WATCH);
                     /* the terminal tells of a line only when it is finished, but it keeps the user's mode, also after SIGKILL.
                      * 1000: another process may change the console's mode.
                      * shortcut: Backspace does not take back what was typed before a look; a mode of its own would, for the price of that */
-                    if (!is_pcon()) ms = tt_tty_edits() ? 50 : 1000;
+                    if (!is_pcon()) ms = tt_tty_edits(reads_keys) ? 50 : 1000;
                 }
             }
         }

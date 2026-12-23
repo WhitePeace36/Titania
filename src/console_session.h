@@ -31,9 +31,9 @@ struct tt_console_tty {
     uint32_t others;           /* atomic: TT_TTY_ALONE... */
     uint32_t looked;           /* atomic: CLOCK_MONOTONIC ms, the last look that changed the mode for a moment */
 };
-/* the strongest one sets the mode. WATCH waits for input and leaves it there; ASK waits for the terminal's own answer: none up
+/* the strongest one sets the mode. WATCH waits for input and leaves it there, WATCH_KEYS too, in a program that reads keys; ASK waits for the terminal's own answer: none up
  * to it reads a program's input */
-enum : uint32_t { TT_TTY_NONE, TT_TTY_WATCH, TT_TTY_ASK, TT_TTY_KEYS, TT_TTY_LINE };
+enum : uint32_t { TT_TTY_NONE, TT_TTY_WATCH, TT_TTY_WATCH_KEYS, TT_TTY_ASK, TT_TTY_KEYS, TT_TTY_LINE };
 /* do other programs use the terminal meanwhile: those that the output goes to (PROGRAM | less), or a script that goes on because
  * the console's first process left it. Then only a read changes its mode */
 enum : uint32_t { TT_TTY_ALONE, TT_TTY_PIPE, TT_TTY_LEFT };
@@ -83,7 +83,7 @@ void tt_tty_signals(void);
 bool tt_tty_claim(uint32_t what);
 bool tt_tty_others(void);
 bool tt_tty_look(void);
-bool tt_tty_edits(void);
+bool tt_tty_edits(bool keys);
 size_t tt_tty_took(const char *bytes, size_t n, bool line);
 void tt_tty_mode_changed(void);
 void tt_console_exit(void);
