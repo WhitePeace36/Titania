@@ -961,6 +961,8 @@ static bool same_entry(const char *src, const char *dst)
 }
 extern "C" bool tt_any_open_file_under(const char *dir_unix);
 extern "C" void tt_dirwatch_flush(void);
+std::string tt_dirwatch_replacing(const char *dst);
+void tt_dirwatch_replaced(const std::string &p);
 NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags)
 {
     struct stat ss, ds;
@@ -974,6 +976,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
     }
+    const std::string replaced = target && !one_file ? tt_dirwatch_replacing(dst) : std::string();   /* (takes no lock of ours) */
     /* two entries: always locked & guarded in canonical (dev, ino) order, so concurrent renames cannot deadlock */
     entry *es = NULL, *ed = NULL;
     if (target && !one_file) attach_pair(ss.st_dev, ss.st_ino, ds.st_dev, ds.st_ino, &es, &ed);
@@ -1055,6 +1058,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     if (ed) release_no_evict(ed);
     if (es) release_no_evict(es);
     trim_idle();
+    tt_dirwatch_replaced(replaced);
     if (!st && S_ISDIR(ss.st_mode)) tt_dirwatch_flush();   /* new in a watched tree: watched before the caller goes on */
     return st;
 }

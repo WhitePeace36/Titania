@@ -43,7 +43,7 @@ static DWORD WINAPI make_later(void *p) { Sleep(100); touch((const WCHAR *)p, "x
 static DWORD WINAPI cancel_io_thread(void *d) { return !CancelIo((HANDLE)d); }
 
 /* name changes in the whole tree, record by record */
-static struct { HANDLE d; OVERLAPPED ov; BOOL armed; const BYTE *next; BYTE buf[32768] __attribute__((aligned(8))); } rd;
+static struct { HANDLE d; OVERLAPPED ov; BOOL armed; const BYTE *next; BYTE buf[131072] __attribute__((aligned(8))); } rd;   /* its size is that of the buffer between requests, too */
 static void arm(void)
 {
     if (rd.armed) return;
@@ -192,6 +192,156 @@ static void test_moves(const WCHAR *out)
     CloseHandle(rd.ov.hEvent);
     CHECK(RemoveDirectoryW(a));
     path(a, L"m1"); CHECK(RemoveDirectoryW(a));
+}
+
+/* What Windows reports, recorded on 10.0.26100 x64 and x86 (sweep111 q1440.dirwatch.*): "ACTION:name;" for all changes before
+ * zz_end. In t1: a.txt b.txt s1\\c.txt s1\\d.txt s2\\d.txt; beside it: o\\o.txt */
+static void put(const WCHAR *rel, BOOL dir)
+{
+    WCHAR p[MAX_PATH]; path(p, rel);
+    if (dir) CHECK(CreateDirectoryW(p, NULL)); else touch(rel, "text");
+}
+enum { MOVE, REPLACE, INFO, POSIX, BACKUP, MKDIR };
+static BOOL change(int op, const WCHAR *from, const WCHAR *to)
+{
+    static union { FILE_RENAME_INFO ri; DWORD flags; BYTE b[sizeof(FILE_RENAME_INFO) + 2 * MAX_PATH]; } u;
+    WCHAR a[MAX_PATH], b[MAX_PATH], c[MAX_PATH];
+    path(a, from); path(b, to); path(c, L"t1\\bak.txt");
+    if (op == BACKUP) return ReplaceFileW(b, a, c, 0, NULL, NULL);
+    if (op == MKDIR) return CreateDirectoryW(a, NULL) && MoveFileExW(a, b, 0);
+    if (op < INFO) return MoveFileExW(a, b, op == REPLACE ? MOVEFILE_REPLACE_EXISTING : 0);
+    HANDLE h = CreateFileW(a, DELETE | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    memset(&u, 0, sizeof u);
+    if (op == POSIX) u.flags = 3; else u.ri.ReplaceIfExists = TRUE;
+    u.ri.FileNameLength = (DWORD)(wcslen(b) * 2);
+    memcpy(u.ri.FileName, b, u.ri.FileNameLength);
+    BOOL r = SetFileInformationByHandle(h, op == POSIX ? (FILE_INFO_BY_HANDLE_CLASS)22 : FileRenameInfo, &u, sizeof u);
+    CloseHandle(h);
+    return r;
+}
+static void sequence(int line, BOOL tree, DWORD filter, int op, const WCHAR *from, const WCHAR *to, const char *want)
+{
+    static const WCHAR *const all[] = { L"t1", L"t1\\s1", L"t1\\s2", L"o", L"t1\\a.txt", L"t1\\b.txt", L"t1\\s1\\c.txt", L"t1\\s1\\d.txt", L"t1\\s2\\d.txt", L"o\\o.txt" };
+    static const char *const act[] = { "?", "ADDED", "REMOVED", "MODIFIED", "OLD", "NEW" };
+    static DWORD buf[4096];
+    char got[1024] = "";
+    WCHAR p[MAX_PATH], base[MAX_PATH];
+    wcscpy(base, root); path(root, L"seq");
+    CHECK(CreateDirectoryW(root, NULL));
+    for (int i = 0; i < 10; i++) put(all[i], i < 4);
+    path(p, L"t1");
+    HANDLE d = CreateFileW(p, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, tree, filter, NULL, &ov, NULL));
+    CHECK(change(op, from, to));
+    put(L"t1\\zz_end", TRUE);
+    for (BOOL end = FALSE; !end;) {
+        DWORD n = 0;
+        if (WaitForSingleObject(ov.hEvent, 5000) != WAIT_OBJECT_0) { CancelIo(d); GetOverlappedResult(d, &ov, &n, TRUE); strcat(got, "NO END"); break; }
+        if (!GetOverlappedResult(d, &ov, &n, FALSE) || !n) { strcat(got, "LOST"); break; }
+        for (const BYTE *q = (const BYTE *)buf; q && !end;) {
+            const FILE_NOTIFY_INFORMATION *r = (const void *)q;
+            int len = (int)(r->FileNameLength / 2);
+            end = len == 6 && !memcmp(r->FileName, L"zz_end", 12);
+            if (!end && strlen(got) < 900) sprintf(got + strlen(got), "%s:%.*ls;", act[r->Action], len, r->FileName);
+            q = r->NextEntryOffset ? q + r->NextEntryOffset : NULL;
+        }
+        if (!end) CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, tree, filter, NULL, &ov, NULL));
+    }
+    CloseHandle(d); CloseHandle(ov.hEvent);
+    if (strcmp(got, want)) { printf("FAIL line %d: %ls -> %ls (tree %d, filter %lx)\n  got  %s\n  want %s\n", line, from, to, tree, filter, got, want); fails++; }
+    static const WCHAR *const left[] = { L"t1\\s2\\s1", L"t1\\n1", L"t1\\s1", L"t1\\s2", L"t1", L"o", L"." };   /* (one level each) */
+    for (int i = 0; i < 7; i++) {
+        WIN32_FIND_DATAW fd;
+        WCHAR dir[MAX_PATH], q[MAX_PATH];
+        path(dir, left[i]); swprintf(q, MAX_PATH, L"%ls\\*", dir);
+        HANDLE h = FindFirstFileW(q, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do { swprintf(q, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName); if (fd.cFileName[0] != '.' && !DeleteFileW(q)) RemoveDirectoryW(q); } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (i < 6) RemoveDirectoryW(dir);
+    }
+    CHECK(RemoveDirectoryW(root));
+    wcscpy(root, base);
+}
+static void test_recorded(void)
+{
+    enum { NAMES = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+           ALL = NAMES | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE };
+#define SEQ(...) sequence(__LINE__, __VA_ARGS__)
+    for (int i = 0; i < 4; i++) {   /* these are the same for the directory and the tree, for names and all changes */
+        BOOL t = i & 1; DWORD f = i & 2 ? ALL : NAMES;
+        SEQ(t, f, MOVE, L"t1\\a.txt", L"t1\\n.txt", "OLD:a.txt;NEW:n.txt;");
+        SEQ(t, f, REPLACE, L"t1\\a.txt", L"t1\\b.txt", "REMOVED:b.txt;OLD:a.txt;NEW:b.txt;");
+        SEQ(t, f, INFO, L"t1\\a.txt", L"t1\\b.txt", "REMOVED:b.txt;OLD:a.txt;NEW:b.txt;");
+        SEQ(t, f, POSIX, L"t1\\a.txt", L"t1\\b.txt", "REMOVED:b.txt;OLD:a.txt;NEW:b.txt;");
+        SEQ(t, f, BACKUP, L"t1\\a.txt", L"t1\\b.txt", "OLD:b.txt;NEW:bak.txt;OLD:a.txt;NEW:b.txt;");
+        SEQ(t, f, MOVE, L"t1\\a.txt", L"t1\\A.TXT", "REMOVED:a.txt;OLD:a.txt;NEW:A.TXT;");
+        SEQ(t, f, MOVE, L"t1\\a.txt", L"t1\\a.txt", "");
+        SEQ(t, f, MOVE, L"t1\\a.txt", L"o\\a.txt", "REMOVED:a.txt;");
+        SEQ(t, f, MOVE, L"o\\o.txt", L"t1\\o.txt", "ADDED:o.txt;");
+        SEQ(t, f, REPLACE, L"o\\o.txt", L"t1\\b.txt", "REMOVED:b.txt;ADDED:b.txt;");
+        SEQ(t, f, MKDIR, L"t1\\nd", L"t1\\nd2", "ADDED:nd;OLD:nd;NEW:nd2;");
+        SEQ(t, f, MOVE, L"t1\\s1\\c.txt", L"t1\\c.txt", t ? "REMOVED:s1\\c.txt;ADDED:c.txt;" : "ADDED:c.txt;");
+    }
+    SEQ(FALSE, NAMES, MOVE, L"t1\\s1", L"t1\\n1", "OLD:s1;NEW:n1;");
+    SEQ(TRUE, NAMES, MOVE, L"t1\\s1", L"t1\\n1", "OLD:s1;NEW:n1;");
+    SEQ(FALSE, NAMES, MOVE, L"t1\\s1", L"t1\\s2\\s1", "REMOVED:s1;");
+    SEQ(TRUE, NAMES, MOVE, L"t1\\s1", L"t1\\s2\\s1", "REMOVED:s1;ADDED:s2\\s1;");
+    SEQ(TRUE, NAMES, MOVE, L"t1\\s1\\c.txt", L"t1\\s2\\c.txt", "REMOVED:s1\\c.txt;ADDED:s2\\c.txt;");
+    SEQ(TRUE, NAMES, REPLACE, L"t1\\s1\\c.txt", L"t1\\s2\\d.txt", "REMOVED:s2\\d.txt;REMOVED:s1\\c.txt;ADDED:s2\\d.txt;");
+    SEQ(TRUE, NAMES, MOVE, L"t1\\a.txt", L"t1\\s1\\a.txt", "REMOVED:a.txt;ADDED:s1\\a.txt;");
+    SEQ(TRUE, NAMES, MOVE, L"t1\\s1\\c.txt", L"t1\\s1\\n.txt", "OLD:s1\\c.txt;NEW:s1\\n.txt;");
+    SEQ(TRUE, NAMES, REPLACE, L"t1\\s1\\c.txt", L"t1\\s1\\d.txt", "REMOVED:s1\\d.txt;OLD:s1\\c.txt;NEW:s1\\d.txt;");
+    SEQ(TRUE, NAMES, MKDIR, L"t1\\nd", L"t1\\s1\\nd", "ADDED:nd;REMOVED:nd;ADDED:s1\\nd;");
+    /* the folder that gets the name is MODIFIED before and after */
+    SEQ(TRUE, ALL, MOVE, L"t1\\s1\\c.txt", L"t1\\s2\\c.txt", "MODIFIED:s2;REMOVED:s1\\c.txt;ADDED:s2\\c.txt;MODIFIED:s2;");
+    SEQ(TRUE, ALL, REPLACE, L"t1\\s1\\c.txt", L"t1\\s2\\d.txt", "MODIFIED:s2;REMOVED:s2\\d.txt;REMOVED:s1\\c.txt;ADDED:s2\\d.txt;MODIFIED:s2;");
+    SEQ(TRUE, ALL, MOVE, L"t1\\a.txt", L"t1\\s1\\a.txt", "MODIFIED:s1;REMOVED:a.txt;ADDED:s1\\a.txt;MODIFIED:s1;");
+    SEQ(TRUE, ALL, MOVE, L"t1\\s1\\c.txt", L"t1\\s1\\n.txt", "MODIFIED:s1;OLD:s1\\c.txt;NEW:s1\\n.txt;MODIFIED:s1;");
+    SEQ(TRUE, ALL, REPLACE, L"t1\\s1\\c.txt", L"t1\\s1\\d.txt", "MODIFIED:s1;REMOVED:s1\\d.txt;OLD:s1\\c.txt;NEW:s1\\d.txt;MODIFIED:s1;");
+    SEQ(TRUE, ALL, MKDIR, L"t1\\nd", L"t1\\s1\\nd", "ADDED:nd;MODIFIED:s1;REMOVED:nd;ADDED:s1\\nd;MODIFIED:s1;");
+
+    /* the first request waits: it gets one change; the others are more than its size, which the buffer has from then on */
+    static const DWORD sizes[] = { 64, 256, 1024 };
+    static DWORD buf[1024];
+    WCHAR f[MAX_PATH], rel[32];
+    for (int k = 0; k < 3; k++) {
+        OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+        DWORD n[3] = { 9, 9, 9 };
+        HANDLE d = open_dir(TRUE);
+        CHECK(ReadDirectoryChangesW(d, buf, sizes[k], FALSE, NAMES, NULL, &ov, NULL));
+        for (int i = 0; i < 100; i++) { swprintf(rel, 32, L"many_%d_%03d", k, i); touch(rel, NULL); }
+        for (int i = 0; i < 3; i++) {
+            CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0 && GetOverlappedResult(d, &ov, &n[i], FALSE));
+            if (i < 2) CHECK(ReadDirectoryChangesW(d, buf, sizes[k], FALSE, NAMES, NULL, &ov, NULL));
+            if (i == 1) touch(L"after", NULL);
+        }
+        if (n[0] != 32 || n[1] != 0 || n[2] != 22) printf("%lu bytes: got %lu, %lu, %lu\n", sizes[k], n[0], n[1], n[2]);
+        CHECK(n[0] == 32 && n[1] == 0 && n[2] == 22);
+        CloseHandle(d);
+        path(f, L"after"); CHECK(DeleteFileW(f));
+        for (int i = 0; i < 100; i++) { swprintf(rel, 32, L"many_%d_%03d", k, i); path(f, rel); CHECK(DeleteFileW(f)); }
+
+        /* a misaligned buffer: an overlapped call succeeds, but nothing was started; a small first buffer does not limit
+         * what a request that waits gets */
+        d = open_dir(TRUE);
+        ResetEvent(ov.hEvent);
+        SetLastError(0xDEAD);
+        CHECK(ReadDirectoryChangesW(d, (BYTE *)buf + 1, sizes[k], FALSE, NAMES, NULL, &ov, NULL) && GetLastError() == 0xDEAD);
+        touch(L"after", NULL);
+        CHECK(WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT);
+        CloseHandle(d);
+        d = open_dir(TRUE);
+        CHECK(ReadDirectoryChangesW(d, buf, k ? 11 : 1, FALSE, NAMES, NULL, &ov, NULL));
+        path(f, L"after"); CHECK(DeleteFileW(f));
+        CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0 && GetOverlappedResult(d, &ov, &n[0], FALSE) && n[0] == 0);
+        CHECK(ReadDirectoryChangesW(d, buf, 1024, FALSE, NAMES, NULL, &ov, NULL));
+        touch(L"after", NULL);
+        CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0 && GetOverlappedResult(d, &ov, &n[0], FALSE) && n[0] == 22);
+        CloseHandle(d); CloseHandle(ov.hEvent);
+        CHECK(DeleteFileW(f));
+    }
 }
 
 /* dirwatch.exe print DIR REQUEST (tests/dirwatch_ext.py): prints each name change in the tree ("action name"; "lost" for a
@@ -372,6 +522,7 @@ int main(int argc, char **argv)
     CHECK(CreateDirectoryW(q, NULL));
     test_renames(q);
     test_moves(q);
+    test_recorded();
     CHECK(RemoveDirectoryW(q));
     path(p, L"sub"); RemoveDirectoryW(p);
     RemoveDirectoryW(root);

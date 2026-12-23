@@ -523,7 +523,11 @@ static void test_dirwatch_scaling(void)
     memset(&ov, 0, sizeof ov);
     ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
     BYTE small_buf[128]; /* intentionally small so queue pops incrementally across many calls */
-    CHECK(ReadDirectoryChangesW(dh, small_buf, sizeof small_buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL),
+    /* what is kept between requests has the size of the first one's buffer: with 64, 256 or 1024 bytes Windows 10.0.26100
+     * loses such a burst (sweep111 q1440.dirwatch.buffer.overflow.*), so the first is large enough for all 60 */
+    static DWORD first_buf[1024];
+    BYTE *buf = (BYTE *)first_buf;
+    CHECK(ReadDirectoryChangesW(dh, buf, sizeof first_buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL),
           "arm initial ReadDirectoryChangesW");
 
     /* Burst 60 files */
@@ -538,6 +542,7 @@ static void test_dirwatch_scaling(void)
     for (int round = 0; round < 80 && got_added < 60; round++) {
         if (round > 0) {
             ResetEvent(ov.hEvent);
+            buf = small_buf;
             if (!ReadDirectoryChangesW(dh, small_buf, sizeof small_buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL)) break;
         }
         if (WaitForSingleObject(ov.hEvent, 1500) != WAIT_OBJECT_0) break;
@@ -545,7 +550,7 @@ static void test_dirwatch_scaling(void)
         if (!GetOverlappedResult(dh, &ov, &bytes, FALSE) || bytes == 0) continue;
         DWORD off = 0;
         for (;;) {
-            FILE_NOTIFY_INFORMATION *fni = (FILE_NOTIFY_INFORMATION *)(small_buf + off);
+            FILE_NOTIFY_INFORMATION *fni = (FILE_NOTIFY_INFORMATION *)(buf + off);
             if (fni->Action == FILE_ACTION_ADDED) got_added++;
             if (!fni->NextEntryOffset) break;
             off += fni->NextEntryOffset;

@@ -5,19 +5,21 @@
  *    the same watch descriptor to two watches of one directory, and the mask of the second would
  *    replace the first). One native thread epolls all of them.
  *  - Events between requests are buffered, as the kernel buffer of a Windows directory handle
- *    does; too many of them, or a request buffer too small for even one, completes with 0 bytes
- *    ("enumerate the directory again"), as on Windows.
+ *    does (of the size of the first request's); too many of them, or a request buffer too small for
+ *    even one, completes with 0 bytes ("enumerate the directory again"), as on Windows. A request that
+ *    waits completes with the first change.
  *  - A pending request completes through the OVERLAPPED (event, completion port) or as an APC
  *    to the thread that issued it (completion routine). CancelIo ends it with STATUS_CANCELLED,
  *    closing the handle with STATUS_CANCELLED as well.
  *  - bWatchSubtree watches every subdirectory, also ones created or moved in later.
- *  - Renames inside the tree pair IN_MOVED_FROM/IN_MOVED_TO into RENAMED_OLD/RENAMED_NEW; a move
- *    out of or into the tree is a REMOVED or an ADDED. The two events are neither queued atomically nor
- *    always adjacent (inotify(7)): see rename_barrier.
+ *  - Renames inside one directory pair IN_MOVED_FROM/IN_MOVED_TO into RENAMED_OLD/RENAMED_NEW; a move
+ *    to another directory is a REMOVED and an ADDED, of which only those in the tree are seen. The two
+ *    events are neither queued atomically nor always adjacent (inotify(7)): see rename_barrier.
  *  - The watcher thread is native (no TEB): it only signals objects (tt_event_set), ports and APC queues.
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "nls.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -47,7 +49,6 @@ enum : DWORD {
 };
 static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_PENDING_ = 0x103, ST_NOTIFY_ENUM_DIR_ = 0x0000010C,
                       ST_DELETE_PENDING = (NTSTATUS)0xC0000056;
-static const size_t MAX_BUFFERED = 64 << 10;   /* bytes of records kept between requests */
 static const size_t MAX_SUBDIRS = 8192;
 static const size_t MAX_GONE = 512;            /* watches kept for directories that left the tree */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
@@ -87,6 +88,8 @@ struct tt_dirwatch {
     uint64_t settled = 0;          /* renames whose IN_MOVED_FROM lies before this position have ended */
     std::deque<std::pair<DWORD, std::u16string>> queue;
     size_t queued_bytes = 0;
+    size_t cap = 0;                /* bytes of records kept between requests: the first request's buffer size */
+    std::vector<std::string> replacing;   /* names (relative to root) that renames of this process are about to replace */
     bool overflow = false;
     bool deleted = false;           /* the watched directory itself was removed: requests fail STATUS_DELETE_PENDING */
     bool zero_buf = false;          /* latched when watch is created with a 0-length buffer */
@@ -524,7 +527,8 @@ static void push_locked(tt_dirwatch *w, DWORD act, DWORD need, const std::string
     for (auto &c : s) if (c == u'/') c = u'\\';
     if (w->overflow) return;
     DWORD sz = rec_size(s);
-    if (w->queued_bytes + sz > MAX_BUFFERED) { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; return; }
+    size_t cap = w->reqs.empty() ? w->cap : std::max(w->cap, (size_t)w->reqs.front().len);
+    if (w->queued_bytes + 12 + s.size() * 2 > cap) { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; return; }
     /* a file written in many small pieces: one MODIFIED is enough */
     if (act == ACT_MODIFIED && !w->queue.empty() && w->queue.back().first == ACT_MODIFIED && w->queue.back().second == s) return;
     w->queue.emplace_back(act, std::move(s));
@@ -559,8 +563,20 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
         o += sizeof *e + e->len;
         if (e->mask & IN_MOVED_TO) moved_to[e->cookie] = e;
     }
+    /* A name arrives in directory d: Windows reports d itself before and after, and first what the name replaced (recorded
+     * on 10.0.26100); leave: reports the old name. shortcut: inotify does not say that a rename replaced a file, so that is
+     * known for renames of this process only; another process would have to tell when an app needs it. */
+    auto arrive = [&](const std::string &d, const char *name, DWORD act, DWORD bit, const char *case_of, auto leave) {
+        if (!d.empty()) push_locked(w, ACT_MODIFIED, NF_LAST_WRITE, "", d.c_str());
+        const std::string p = d.empty() ? std::string(name) : d + "/" + name;
+        if (case_of || std::find(w->replacing.begin(), w->replacing.end(), p) != w->replacing.end())
+            push_locked(w, ACT_REMOVED, NF_FILE_NAME, d, case_of ? case_of : name);
+        leave();
+        push_locked(w, act, bit, d, name);
+        if (!d.empty()) push_locked(w, ACT_MODIFIED, NF_LAST_WRITE, "", d.c_str());
+    };
     while (off < n) {
-        if (w->queued_bytes > MAX_BUFFERED / 2) deliver_locked(w, comps, true);   /* a request that waits makes room */
+        deliver_locked(w, comps, true);   /* a request that waits gets the first change */
         const size_t start = off;
         auto *e = (inotify_event *)(buf + off);
         off += sizeof *e + e->len;
@@ -609,8 +625,11 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
             }
             std::string from = rel.empty() ? std::string(e->name) : rel + "/" + e->name;
             if (nx && w->wds.count(nx->wd) && nx->len) {
-                push_locked(w, ACT_RENAMED_OLD, name_bit, rel, e->name);
-                push_locked(w, ACT_RENAMED_NEW, name_bit, w->wds[nx->wd], nx->name);
+                const bool here = nx->wd == e->wd;
+                /* a case change replaces the file itself */
+                const bool recased = here && !dir && strcmp(e->name, nx->name) && tt_name_eq(e->name, strlen(e->name), nx->name, strlen(nx->name));
+                arrive(w->wds[nx->wd], nx->name, here ? ACT_RENAMED_NEW : ACT_ADDED, name_bit, recased ? e->name : nullptr,
+                       [&] { push_locked(w, here ? ACT_RENAMED_OLD : ACT_REMOVED, name_bit, rel, e->name); });
                 if (dir && w->subtree) {   /* the watches stay, under the new path */
                     std::string to = w->wds[nx->wd].empty() ? std::string(nx->name) : w->wds[nx->wd] + "/" + nx->name;
                     for (auto &kv : w->wds)
@@ -633,7 +652,7 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
                 }
             }
         } else if (e->mask & IN_MOVED_TO) {
-            push_locked(w, ACT_ADDED, name_bit, rel, e->name);
+            arrive(rel, e->name, ACT_ADDED, name_bit, nullptr, [] {});
             if (dir && w->subtree) {
                 new_dirs->push_back({ rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1, -1 });
                 come_back(w, new_dirs->back().rel);
@@ -734,6 +753,46 @@ extern "C" void tt_dirwatch_flush(void)
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
     alignas(inotify_event) char buf[4096];
     drain_all(buf, sizeof buf, true);
+}
+
+static std::string below_root(const tt_dirwatch *w, const std::string &p)   /* relative to root; "": not below it */
+{
+    return under(p, w->root) && p.size() > w->root.size() ? p.substr(w->root.size() + 1) : std::string();
+}
+/* share.cpp, around a rename that replaces dst: the watches that see it report dst as REMOVED first. Both flush, so that
+ * neither an earlier nor a later rename to dst is taken for this one. The result goes to tt_dirwatch_replaced. */
+std::string tt_dirwatch_replacing(const char *dst)
+{
+    if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return {};
+    const char *sl = strrchr(dst, '/');
+    tt::Malloc<char> dir(realpath(!sl ? "." : sl == dst ? "/" : std::string(dst, (size_t)(sl - dst)).c_str(), nullptr));
+    if (!dir) return {};
+    const std::string p = std::string(dir.get()) + "/" + (sl ? sl + 1 : dst);
+    tt_dirwatch_flush();
+    pthread_mutex_lock(&dw_lock);
+    for (auto &kv : live) if (std::string rel = below_root(kv.second, p); !rel.empty()) kv.second->replacing.push_back(rel);
+    pthread_mutex_unlock(&dw_lock);
+    return p;
+}
+void tt_dirwatch_replaced(const std::string &p)
+{
+    if (p.empty()) return;
+    tt_dirwatch_flush();
+    pthread_mutex_lock(&dw_lock);
+    for (auto &kv : live) {
+        auto &r = kv.second->replacing;
+        if (auto it = std::find(r.begin(), r.end(), below_root(kv.second, p)); it != r.end()) r.erase(it);
+    }
+    pthread_mutex_unlock(&dw_lock);
+}
+/* a new request: what has changed so far is reported before what changes later, or was too much for the buffer */
+static void catch_up(tt_object *o)
+{
+    pthread_mutex_lock(&dw_lock);
+    const uint64_t id = o->u.file.watch ? o->u.file.watch->id : 0;
+    pthread_mutex_unlock(&dw_lock);
+    alignas(inotify_event) char buf[4096];
+    if (id) drain_watch_by_id(id, buf, sizeof buf, true);
 }
 
 static void *watcher(void *)
@@ -900,10 +959,15 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
                                             OVERLAPPED_ *ov, dw_cb cb)
 {
     if (!filter || (filter & ~0x17Fu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* STATUS_DATATYPE_MISALIGNMENT from the buffer probe (Win11 26100) */
-    if (len && ((uintptr_t)buf & 3)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (len && (!buf || !tt_mem_writable(buf, len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    /* STATUS_DATATYPE_MISALIGNMENT from the buffer probe (Win11 26100) is a warning: an overlapped call succeeds, though
+     * nothing was started and it never completes */
+    if (len && ((uintptr_t)buf & 3)) {
+        if (ov) { __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING_, __ATOMIC_RELEASE); return TRUE; }
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (len && (!buf || !tt_mem_writable(buf, len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!ov && ret && !tt_mem_writable(ret, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -915,6 +979,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
+    catch_up(o.get());
     pthread_mutex_lock(&dw_lock);
     tt_dirwatch *w = o->u.file.watch;
     if (!w) {
@@ -927,6 +992,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         if (!w) {
             nw->owner = o.get();
             nw->zero_buf = (len == 0);
+            nw->cap = len;
             watch_register_locked(nw);
             o->u.file.watch = nw;
             w = nw;
@@ -1002,6 +1068,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
+    catch_up(o.get());
     pthread_mutex_lock(&dw_lock);
     tt_dirwatch *w = o->u.file.watch;
     if (!w) {
@@ -1014,6 +1081,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         if (!w) {
             nw->owner = o.get();
             nw->zero_buf = (len == 0);
+            nw->cap = len;
             watch_register_locked(nw);
             o->u.file.watch = nw;
             w = nw;
