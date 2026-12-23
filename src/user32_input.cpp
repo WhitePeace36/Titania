@@ -201,7 +201,7 @@ static WINAPI __attribute__((noinline)) SHORT get_key_state_slow(int vk)
     }
     if (had_queue) {
         uint64_t aseq = __atomic_load_n(&key_async_seq[vk], __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&q->sync_key_seq[vk], __ATOMIC_ACQUIRE) != aseq) {
+        if (__atomic_load_n(&q->sync_key_seq[vk], __ATOMIC_ACQUIRE) != aseq) {   /* (without a toggle bit but for the locks: recorded for a press only, 'J' 80) */
             q->sync_keys[vk] = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED);
             __atomic_store_n(&q->sync_key_seq[vk], aseq, __ATOMIC_RELEASE);
         }

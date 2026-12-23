@@ -1450,7 +1450,7 @@ void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
     int b = 0, cap = 0;
     if (child) {
         int pad = padded_border();
-        if (style & WS_THICKFRAME) b = 4 + pad;
+        if (style & WS_THICKFRAME) b = 4 + pad;   /* (below subsystem 6.0 not recorded: 4, though SM_CXFRAME is 8 there; Windows question 109b) */
         else if (pad && (style & WS_CAPTION) == WS_CAPTION) b = 4 + pad;
         else if ((exstyle & 0x1 /* WS_EX_DLGMODALFRAME */) || (style & WS_DLGFRAME)) b = 3;
         else if (style & WS_BORDER) b = 1;

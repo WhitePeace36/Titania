@@ -1297,7 +1297,7 @@ static __attribute__((noinline)) void sync_keys_from_input(MSG *m, uint16_t src,
                 if (down) {
                     bool was = (dq->sync_keys[k] & 0x80) != 0;
                     dq->sync_keys[k] |= 0x80;
-                    if (!was && !(m->lParam & 0x40000000)) dq->sync_keys[k] ^= 1;   /* any key toggles, not only the locks (Win11 26100) */
+                    if (!was && !(m->lParam & 0x40000000)) dq->sync_keys[k] ^= 1;   /* any key toggles, not only the locks (Win11 26100: 'J') */
                 } else {
                     dq->sync_keys[k] &= (uint8_t)~0x80;
                 }
@@ -1327,6 +1327,7 @@ static __attribute__((noinline)) void sync_keys_from_input(MSG *m, uint16_t src,
                     dq->sync_keys[other] = __atomic_load_n(&key_state[other], __ATOMIC_RELAXED);
                     __atomic_store_n(&dq->sync_key_seq[other], oseq, __ATOMIC_RELEASE);
                 }
+                /* bit 0 of the generic key and of the mouse buttons does not toggle: not recorded (Windows question 109c, only 'J' is) */
                 if ((dq->sync_keys[lvk] | dq->sync_keys[lvk + 1]) & 0x80) dq->sync_keys[vk] |= 0x80;
                 else dq->sync_keys[vk] &= (uint8_t)~0x80;
             } else {

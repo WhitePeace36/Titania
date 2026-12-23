@@ -1595,8 +1595,8 @@ static tt_window *next_active_zorder(tt_window *skip, bool allow_other_thread, b
 BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
 {
     HWND h = w->hwnd;
-    const bool messages = how != DESTROY_THREAD_END;
-    if (w->destroying && messages) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
+    const bool messages = how != DESTROY_THREAD_END && how != DESTROY_QUIET;
+    if (w->destroying && how != DESTROY_THREAD_END) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
     w->destroying = true;
     if (how == DESTROY_CALL && !w->destroy_sent /* else it goes with its parent */ && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     if (how == DESTROY_CALL && !w->destroy_sent && tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && w->parent && tt_window_get(w->parent)) {

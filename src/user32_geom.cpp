@@ -472,7 +472,7 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
     }
     int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left, pad = padded_border();
     if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), MulDiv_(4, d, 96));
-    else if (b >= 4) b += MulDiv_(1, d, 96) + (pad ? MulDiv_(pad, d, 96) : 0) - (1 + pad);   /* a child's sizing border (frame_insets) */
+    else if (b >= 4) b += MulDiv_(1, d, 96) + (pad ? MulDiv_(pad, d, 96) : 0) - (1 + pad);   /* a child's sizing border (frame_insets; below subsystem 6.0 not recorded) */
     int top = b + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
     if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }
     r->left -= b; r->top -= top + (menu ? MulDiv_(19, d, 96) + 1 : 0); r->right += b; r->bottom += b;

@@ -2,6 +2,7 @@
  * window metrics, SetWindowLong(GWL_EXSTYLE), hidden windows, menus; and the clipboard a thread leaves open. */
 #include <windows.h>
 #include <commctrl.h>
+#include <imm.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -202,6 +203,8 @@ static void test_thread_end(void)
     go = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE t = CreateThread(NULL, 0, parent_thread, NULL, 0, NULL);
     CHECK(WaitForSingleObject(made, 5000) == WAIT_OBJECT_0, "parent thread");
+    HWND top = make(WS_POPUP, 0, NULL, 50, 50), ime = ImmGetDefaultIMEWnd(top);
+    CHECK(ime != NULL, "default IME window");
     HWND c = make(WS_CHILD, 0, other_top, 50, 50);
     CHECK(c && GetParent(c) == other_top, "child of the other thread's window");
     trace[0] = 0;
@@ -209,6 +212,9 @@ static void test_thread_end(void)
     CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "parent thread's end");
     for (int i = 0; i < 100 && IsWindow(c); i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
     CHECK(!IsWindow(c) && !trace[0], "the child is %s, messages \"%s\"", IsWindow(c) ? "alive" : "gone", trace);
+    /* only the other thread ended: this one keeps its input method state */
+    CHECK(ImmGetDefaultIMEWnd(top) == ime && IsWindow(ime), "default IME window %p, was %p", ImmGetDefaultIMEWnd(top), ime);
+    DestroyWindow(top);
     CloseHandle(t); CloseHandle(made); CloseHandle(go);
 }
 static void test_keyboard(void)
