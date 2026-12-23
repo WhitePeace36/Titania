@@ -146,6 +146,12 @@ c_launch() {
     [ $fails = 0 ] || { kill -9 "$W"; P=; exit 1; }   # it would wait for ever
     exec 4>&-; say launch "" 2148007941   # (the server ends without a class)
     hush
+    # the lock comes free after 1.2 s: our own server, which registers after 400 ms, still has the whole 1.5 s
+    export TT_TEST_COM_LAUNCH_MS=1500
+    talk slow
+    exec 4>"$D/com/class-{5D1B7A10-1440-4C8E-9F61-0D2B3A4C5E13}.lock"; flock 4; sleep 1.2 & exec 4>&-   # (sleep has the lock now)
+    say launch "" 0
+    hush
 }
 c_export() { "$R" $EXE export 2>&1 | tr -d '\r' >"$T/out"; grep -q '^= export 0' "$T/out" || bad "$(cat "$T/out")"; }
 for _c in ${*:-$CASES}; do

@@ -58,7 +58,9 @@ static DWORD command(char *c, char *arg)
     }
     if (!strcmp(c, "launch")) {
         void *p = NULL;
-        return (DWORD)CoCreateInstance(&CLSID_None, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, &p);
+        DWORD hr = (DWORD)CoCreateInstance(&CLSID_None, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, &p);
+        if (p) IUnknown_Release((IUnknown *)p);
+        return hr;
     }
     return 0xFFFFFFFF;
 }
@@ -121,6 +123,29 @@ static HRESULT marshal(REFIID iid)
 static DWORD WINAPI exporter(void *a) { CoInitializeEx(NULL, COINIT_MULTITHREADED); stops = GetCurrentThreadId(); marshal(&IID_IDispatch); return 0; }
 static DWORD WINAPI watchdog(void *a) { Sleep(3000); printf("FAIL: CoUninitialize waits for a thread that was terminated\n"); fflush(stdout); ExitProcess(1); }
 
+/* ---- server slow: a LocalServer32 that registers its class after 400 ms and ends 2 s later */
+static HRESULT WINAPI cf_qi(IClassFactory *i, REFIID iid, void **out)
+{
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IClassFactory)) { *out = NULL; return E_NOINTERFACE; }
+    *out = i; return S_OK;
+}
+static ULONG WINAPI cf_addref(IClassFactory *i) { return 2; }
+static ULONG WINAPI cf_release(IClassFactory *i) { return 1; }
+static HRESULT WINAPI cf_create(IClassFactory *i, IUnknown *outer, REFIID iid, void **out) { return cf_qi(i, iid, out); }
+static HRESULT WINAPI cf_lock(IClassFactory *i, BOOL on) { return S_OK; }
+static IClassFactoryVtbl cf_vt = { cf_qi, cf_addref, cf_release, cf_create, cf_lock };
+static IClassFactory cf = { &cf_vt };
+static int slow_server(void)
+{
+    DWORD cookie;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    Sleep(400);
+    if (FAILED(CoRegisterClassObject(&CLSID_None, (IUnknown *)&cf, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &cookie))) return 1;
+    Sleep(2000);
+    CoRevokeClassObject(cookie); CoUninitialize();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *m = argc > 1 ? argv[1] : "";
@@ -162,11 +187,11 @@ int main(int argc, char **argv)
         printf("= export 0\n");
         return 0;
     }
-    if (!strcmp(m, "server")) return 0;   /* the LocalServer32: ends without registering a class */
-    char line[300], self[MAX_PATH + 20] = "\"", key[200]; WCHAR g[40]; HKEY k;
+    if (!strcmp(m, "server")) return argc > 2 && !strcmp(argv[2], "slow") ? slow_server() : 0;   /* the LocalServer32: ends without registering a class, or slow */
+    char line[300], self[MAX_PATH + 30] = "\"", key[200]; WCHAR g[40]; HKEY k;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (!strcmp(m, "class")) {
-        GetModuleFileNameA(NULL, self + 1, MAX_PATH); strcat(self, "\" server");
+    if (!strcmp(m, "class") || !strcmp(m, "slow")) {
+        GetModuleFileNameA(NULL, self + 1, MAX_PATH); strcat(self, *m == 's' ? "\" server slow" : "\" server");
         StringFromGUID2(&CLSID_None, g, 40); snprintf(key, sizeof key, "Software\\Classes\\CLSID\\%ls\\LocalServer32", g);
         for (int v = 0; v < 2; v++) if (!RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_ALL_ACCESS | (v ? KEY_WOW64_32KEY : KEY_WOW64_64KEY), NULL, &k, NULL)) {
             RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)self, (DWORD)strlen(self) + 1); RegCloseKey(k);

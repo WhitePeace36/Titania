@@ -2049,17 +2049,18 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         tt_utf8_to_utf16(e, -1, cmd, 64);
         explorer = true;
     }
-    /* Windows waits two minutes for CoRegisterClassObject: here from now on, for another client's launch and for ours.
+    /* Windows waits two minutes for CoRegisterClassObject: here for another client's launch, and then as long for a server of
+     * our own (bug: that one had only what the wait for the lock had left).
      * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_COM_LAUNCH_MS=ms) */
     static const unsigned COM_LAUNCH_MS = 120000;
     static const unsigned limit_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_COM_LAUNCH_MS"); return h && h[0] == '1' && n ? (unsigned)atoi(n) : COM_LAUNCH_MS; }();
-    const uint64_t end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
     /* one launch at a time per class (two clients must not start two servers) */
     std::string lp = cp + ".lock";
     tt::ScopedFlockFd lfk(open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
     const bool busy = lfk.fd() >= 0 && lfk.lock_for(LOCK_EX, limit_ms) && errno == EWOULDBLOCK;
     if (ask_running(clsid, iid, out, &hr)) return hr;   /* another client started it meanwhile */
     if (busy) { TT_TRACE("COM: another client still starts the server of {%08x-...}\n", clsid.d1); return CO_E_SERVER_EXEC_FAILURE_; }
+    const uint64_t end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
     size_t n = tt_wcslen(cmd);
     const char *arg = " -Embedding";
     for (int i = 0; arg[i]; i++) cmd[n++] = (WCHAR)arg[i];
