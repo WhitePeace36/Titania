@@ -4,10 +4,12 @@
  *   (safe whether or not caller already holds a region lock / outer tt_nosuspend).
  * - tt_flock_lock_ns() / tt_flock_unlock_ns() / tt_flock_close_ns(): holds tt_nosuspend across the
  *   flock critical section so SuspendThread never parks a thread holding a cross-process flock.
+ * - tt_flock_lock_ns_for(): tt_flock_lock_ns() that gives up after a time (a lock whose holder may be a stopped process).
  * - tt::ScopedFlockFd: RAII owning fd + flock + tt_nosuspend guard. */
 #include "titania.h"
 #include <errno.h>
 #include <sys/file.h>
+#include <time.h>
 #include <unistd.h>
 
 static inline int tt_flock_eintr_blocked(int fd, int op)
@@ -39,6 +41,20 @@ static inline int tt_flock_lock_ns(int fd, int op)
         errno = saved;
     }
     return r;
+}
+
+/* as tt_flock_lock_ns, for at most ms milliseconds: -1 with EWOULDBLOCK then. flock() has no timeout, so a held lock is
+ * asked for again after 1, 2, 4 ... 16 ms; the thread can be suspended between the tries. */
+static inline int tt_flock_lock_ns_for(int fd, int op, unsigned ms)
+{
+    uint64_t end = tt_monotonic_100ns() + (uint64_t)ms * 10000u;
+    for (long nap = 1;; nap = nap < 16 ? nap * 2 : nap) {
+        int r = tt_flock_lock_ns(fd, op | LOCK_NB);
+        if (r == 0 || errno != EWOULDBLOCK || tt_monotonic_100ns() >= end) return r;
+        struct timespec ts = { 0, nap * 1000000L };
+        nanosleep(&ts, nullptr);
+        errno = EWOULDBLOCK;
+    }
 }
 
 static inline void tt_flock_unlock_ns(int fd)
@@ -78,6 +94,13 @@ public:
         if (fd_ < 0) { errno = EBADF; return -1; }
         if (locked_) return tt_flock_eintr_blocked(fd_, op);
         int r = tt_flock_lock_ns(fd_, op);
+        if (r == 0) locked_ = true;
+        return r;
+    }
+    int lock_for(int op, unsigned ms)   /* (not held yet) */
+    {
+        if (fd_ < 0) { errno = EBADF; return -1; }
+        int r = tt_flock_lock_ns_for(fd_, op, ms);
         if (r == 0) locked_ = true;
         return r;
     }
