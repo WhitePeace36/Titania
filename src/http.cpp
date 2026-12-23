@@ -307,6 +307,7 @@ struct tt_http_share {
     CURL *jar = nullptr;   /* (jar_mu) never transfers: its cookie engine holds the cookies, copied per hop (jar_load, jar_store) */
     curl_slist *jar_cache = nullptr;   /* (jar_mu) its cookies as Netscape lines, if jar_cached: listing many costs more than a request */
     bool jar_cached = false;
+    std::atomic<unsigned> jar_gen{ 1 };   /* changes with every jar_put (under jar_mu); 0 is never a loaded state */
     uint32_t jar_setcookies = 0;   /* libcurl drops Set-Cookie lines after MAX_SET_COOKIE_AMOUNT (50) per easy handle */
     pthread_mutex_t sh_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_http_share_box *box = nullptr;
@@ -446,6 +447,7 @@ static bool jar_put(tt_http_share *s, const char *line)
     cu.easy_setopt(j, CURLOPT_COOKIELIST, line);
     cu.slist_free_all(s->jar_cache);
     s->jar_cache = nullptr; s->jar_cached = false;
+    if (!++s->jar_gen) ++s->jar_gen;
     return true;
 }
 /* (jar_mu) valid until the next jar_put */
@@ -835,16 +837,20 @@ struct xfer {
     bool full_in_mem = false, long_ck = false, manual_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true;
     std::string ck, app_ck_val, orig_host;
     curl_slist *ck_base = nullptr;   /* h's cookies before the next Set-Cookie line */
+    unsigned jar_gen = 0;   /* the session's cookies h has (tt_http_share::jar_gen); 0: none loaded */
     ~xfer() { cu.slist_free_all(ck_base); }
 };
 /* the expiry of a cookie jar_load copied (no server sets it): what lacks it later came from this transfer's answers */
 constexpr long long CK_LOADED = 0x7FFFFFFFFFF1;
 /* before a request goes out: the session's cookies into the transfer's own cookie engine, which picks the ones to send.
  * Loading costs libcurl O(n^2), so cookies of other domains stay out where the host is surely the one libcurl compares:
- * not with the program's own Host header or a name or address that libcurl normalizes first. */
-void jar_load(xfer *x, const char *url)
+ * not with the program's own Host header or a name or address that libcurl normalizes first; nor before 7.80, which
+ * has no on_prereq to load them again for a redirect's host. */
+void jar_load(xfer *x)
 {
-    std::string host = url_host(url, nullptr, nullptr);
+    char *eff = nullptr;
+    if (cu_version >= 0x075000) cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
+    std::string host = url_host(eff ? eff : "", nullptr, nullptr);
     size_t dot = host.rfind('.');
     in_addr v4;
     bool all = host.empty() || (!isalpha((unsigned char)host[dot == std::string::npos ? 0 : dot + 1]) && inet_pton(AF_INET, host.c_str(), &v4) != 1) ||
@@ -863,15 +869,14 @@ void jar_load(xfer *x, const char *url)
         c.expires = CK_LOADED;
         cu.easy_setopt(x->h, CURLOPT_COOKIELIST, jar_line(c).c_str());
     }
+    x->jar_gen = x->sh->jar_gen;
     pthread_mutex_unlock(&x->sh->jar_mu);
     cu.slist_free_all(x->ck_base);
     x->ck_base = nullptr;
     cu.easy_getinfo(x->h, CURLINFO_COOKIELIST, &x->ck_base);
 }
 /* on a Set-Cookie line, which libcurl has just applied to the transfer's own cookies: only what it changed goes to the
- * session's cookies, never a loaded copy, which may be out of date by now.
- * shortcut: a line deleting a cookie the session got only after this request went out is not seen (libcurl lists no
- * expired cookies); parse the line's attributes here if a program depends on it. */
+ * session's cookies, never a loaded copy, which may be out of date by now. */
 void jar_store(xfer *x)
 {
     curl_slist *list = nullptr;
@@ -883,6 +888,7 @@ void jar_store(xfer *x)
         return l != nullptr;
     };
     pthread_mutex_lock(&x->sh->jar_mu);
+    bool current = x->jar_gen == x->sh->jar_gen;
     for (curl_slist *b = x->ck_base; b; b = b->next) {   /* gone: deleted, unless it was this transfer's and ran out */
         if (in(list, b->data) || !parse_jar_line(b->data, c) || (c.expires != CK_LOADED && c.expires && c.expires <= now)) continue;
         bool there = false;
@@ -893,12 +899,18 @@ void jar_store(xfer *x)
         jar_put(x->sh, jar_line(c).c_str());
     }
     for (curl_slist *l = list; l; l = l->next)
-        if (!in(x->ck_base, l->data) && parse_jar_line(l->data, c) && c.expires != CK_LOADED && !in(jar_lines(x->sh), l->data))
-            jar_put(x->sh, l->data);
+        if (!in(x->ck_base, l->data) && !in(jar_lines(x->sh), l->data)) jar_put(x->sh, l->data);
+    if (current) x->jar_gen = x->sh->jar_gen;   /* else jar_refresh loads what others changed */
     x->sh->httponly_dirty.store(true, std::memory_order_release);
     pthread_mutex_unlock(&x->sh->jar_mu);
     cu.slist_free_all(x->ck_base);
     x->ck_base = list;
+}
+/* while an answer's headers come in: cookies the session got since jar_load, so that the next Set-Cookie line can delete
+ * them too (libcurl does not tell of a deletion that found nothing) */
+void jar_refresh(xfer *x)
+{
+    if (x->jar_gen && x->jar_gen != x->sh->jar_gen.load(std::memory_order_acquire)) jar_load(x);
 }
 
 size_t on_header(char *p, size_t sz, size_t n, void *u)
@@ -1022,9 +1034,11 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             if (((xfer *)u)->jar_enabled) jar_store((xfer *)u);
             else tt_http_set_cookie(((xfer *)u)->sh, eff ? eff : r->url.c_str(), sc_val.c_str(), true);
         }
+        jar_refresh((xfer *)u);
         return len;
     }
     pthread_mutex_unlock(&r->mu);
+    if (is_status) jar_refresh((xfer *)u);
     return len;
 }
 size_t on_body(char *p, size_t sz, size_t n, void *u)
@@ -1131,7 +1145,7 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
             return 1 /* CURL_PREREQFUNC_ABORT */;
         }
     }
-    if (x->jar_enabled && x->sh) jar_load(x, eff ? eff : r->url.c_str());
+    if (x->jar_enabled && x->sh) jar_load(x);
     if (x->long_ck) {   /* per hop, before libcurl builds the request: a redirect never carries them to another host or path */
         std::string lc = eff ? (x->manual_ck ? get_cookies_impl(x->sh, eff, true, nullptr, true) : long_cookies_for(x->sh, eff)) : std::string();
         std::string combined;
@@ -1551,7 +1565,7 @@ void transfer_one(tt_http_req *r)
     }
     if (x.jar_enabled) {
         cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
-        if (sh && cu_version < 0x075000) jar_load(&x, "");   /* no on_prereq: all cookies once, for every hop */
+        if (sh && cu_version < 0x075000) jar_load(&x);   /* no on_prereq: all cookies once, for every hop */
     }
     const std::string &m = r->method;
     std::string post_buf;

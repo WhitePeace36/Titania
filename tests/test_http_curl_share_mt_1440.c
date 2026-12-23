@@ -55,6 +55,7 @@ static DWORD WINAPI conn_proc(LPVOID p)
             if (strncmp(req, "GET /echo", 9))   /* '&' separates several cookies */
                 for (const char *q = strchr(req, '?'); *q != ' '; q += 1 + strcspn(q + 1, "& "))
                     sprintf(set + strlen(set), "Set-Cookie: %.*s\r\n", (int)strcspn(q + 1, "& "), q + 1);
+            for (char *q = set; (q = strchr(q, '+')); ) *q = ' ';   /* '+' is a space, for dates */
             if (hop) sprintf(to, "Location: http://127.0.0.1:%u/echo\r\n", ntohs(c.sv->peer));
             else if (rel) strcpy(to, "Location: /echo\r\n");
             have = 0;
@@ -292,6 +293,18 @@ static void stale_cookies(const client_t *c, server_t *sv)
         release(&h);
         CHECK(i_get_cookie("http://127.0.0.1/echo/d2/x", NULL, out, &n) && has_ck(out, "Sd=new2") && count_ck(out, "Sd=") == 1, "case d: the program's cookie: '%s'", out);
     }
+    /* deleted by an answer whose request went out before the session had the cookie */
+    static const char *const gone[] = { "max-age=0", "max-age=-1", "expires=Thu,+01+Jan+1970+00:00:01+GMT" };
+    for (int i = 0; i < 3; i++) {
+        char path[128];
+        sprintf(path, "/held?La=;path=/;%s", gone[i]);
+        hold(&h, c, ip, sv->port, path);
+        fetch(c, ip, sv->port, "/ck?La=new;path=/", out, sizeof out);
+        release(&h);
+        fetch(c, ip, sv->port, "/echo", out, sizeof out);
+        CHECK(!count_ck(out, "La="), "%s: a newer cookie outlives its deletion: '%s'", gone[i], out);
+        fetch(c, ip, sv->port, "/ck?La=;path=/;max-age=0", out, sizeof out);
+    }
     /* the same value again: the last answer wins over a deletion in between */
     fetch(c, ip, sv->port, "/ck?Se=1;path=/echo", out, sizeof out);
     hold(&h, c, ip, sv->port, "/held?Se=1;path=/echo");
@@ -333,6 +346,13 @@ static void cookie_domains(BOOL inet, server_t *sv)
     release(&h);
     fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
     CHECK(has_ck(out, "v=h2") && has_ck(out, "v=d2") && count_ck(out, "v=") == 2, "host-only and domain cookie: '%s'", out);
+    /* deleting a host-only cookie the held request did not know leaves the domain cookie of that name */
+    fetch(&c, "www.t1440.test", http, "/ck?u=dom;domain=t1440.test", out, sizeof out);
+    hold(&h, &c, "www.t1440.test", http, "/held?u=;max-age=0");
+    fetch(&c, "www.t1440.test", http, "/ck?u=host", out, sizeof out);
+    release(&h);
+    fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "u=dom") && count_ck(out, "u=") == 1, "host-only cookie deleted, domain cookie kept: '%s'", out);
     fetch(&c, "other.test", http, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "bad="), "cookie set for another domain '%s'", out);
     if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
