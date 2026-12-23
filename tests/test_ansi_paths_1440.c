@@ -947,6 +947,21 @@ static void t_rpc_client(void)
         RpcStringFreeA(&as); RpcStringFreeA(&aep); RpcStringFreeW(&back);
         RpcBindingFree(&h);
     }
+    /* the endpoint an interface names is in the ANSI code page too (RPCS-10) */
+    char iep[64];
+    swprintf(wep[0], 64, L"\\pipe\\ansi1440_if_%ls", name);
+    strcpy(iep, A(wep[0]));
+    RPC_PROTSEQ_ENDPOINT named = { (unsigned char *)"ncacn_np", (unsigned char *)iep };
+    ci.RpcProtseqEndpointCount = 1; ci.RpcProtseqEndpoint = &named;
+    CHECK(!RpcServerUseProtseqEpW((RPC_WSTR)L"ncacn_np", 10, (RPC_WSTR)wep[0], NULL), "RpcServerUseProtseqEpW");
+    CHECK(!RpcBindingFromStringBindingA((RPC_CSTR)"ncacn_np:", &h) && !RpcBindingSetAuthInfoA(h, NULL, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT, NULL, 0), "a binding without an endpoint");
+    memset(&msg, 0, sizeof msg);
+    msg.Handle = h; msg.RpcInterfaceInformation = &ci; msg.BufferLength = 4;
+    st = I_RpcGetBuffer(&msg);
+    if (!st) { memcpy(msg.Buffer, "ping", 4); st = I_RpcSendReceive(&msg); }
+    CHECK(!st && calls == 2, "the call to the interface's endpoint: %ld, %d calls", (long)st, calls);
+    if (!st) I_RpcFreeBuffer(&msg);
+    RpcBindingFree(&h);
     RpcMgmtStopServerListening(NULL);
     RpcServerUnregisterIf(&si, NULL, FALSE);
 }

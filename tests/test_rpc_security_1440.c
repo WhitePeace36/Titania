@@ -158,6 +158,72 @@ static int server(int form)
     return fails;
 }
 
+/* ---- a service: LocalSystem on Windows, here the user in session 0 (RPCS-6: it could not name SYSTEM as the owner, and an
+ * endpoint open to SYSTEM only refused it). What it finds wrong is its exit code */
+#define SYSTEM_ONLY "O:SYG:SYD:(A;;GA;;;SY)"
+#define SYS_EP "ncalrpc:[rpcsec_system]"
+static HANDLE restricted_token(void);
+static SERVICE_STATUS_HANDLE svc_h;
+static HANDLE svc_stop;
+static void svc_report(DWORD state, DWORD wrong)
+{
+    SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0, wrong ? ERROR_SERVICE_SPECIFIC_ERROR : 0, wrong, 0, 0 };
+    SetServiceStatus(svc_h, &s);
+}
+static void WINAPI svc_control(DWORD c) { if (c == SERVICE_CONTROL_STOP) SetEvent(svc_stop); }
+static void WINAPI svc_main(DWORD argc, WCHAR **argv)
+{
+    char self[MAX_PATH], cmd[MAX_PATH + 32];
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD wrong = 0, code = 0;
+    (void)argc; (void)argv;
+    svc_stop = CreateEventA(NULL, TRUE, FALSE, NULL);
+    svc_h = RegisterServiceCtrlHandlerW(L"rpcsec1440", svc_control);
+    void *sd = sd_of(SYSTEM_ONLY);
+    HANDLE token = restricted_token();
+    if (RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)"rpcsec_system", sd)) wrong |= 1;
+    if (RpcServerRegisterIf(&itf[IF_PLAIN], NULL, NULL) || RpcServerListen(1, 10, TRUE)) wrong |= 2;
+    if (call(SYS_EP, IF_PLAIN, 8, 0)) wrong |= 4;
+    /* a thread that impersonates is what its token says, and the service again afterwards */
+    ImpersonateLoggedOnUser(token);
+    if (call(SYS_EP, IF_PLAIN, 8, 0) != 5) wrong |= 8;
+    if (!RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)"rpcsec_system2", sd)) wrong |= 16;
+    RevertToSelf();
+    if (call(SYS_EP, IF_PLAIN, 8, 0)) wrong |= 32;
+    /* a child with a restricted token is not SYSTEM */
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" syscall", self);
+    if (!CreateProcessAsUserA(token, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) || WaitForSingleObject(pi.hProcess, 5000) || !GetExitCodeProcess(pi.hProcess, &code) || code != 5) wrong |= 64;
+    svc_report(SERVICE_RUNNING, 0);
+    WaitForSingleObject(svc_stop, 10000);
+    svc_report(SERVICE_STOPPED, wrong);
+}
+static DWORD svc_wait(SC_HANDLE s, DWORD state, SERVICE_STATUS *st)
+{
+    for (int i = 0; i < 1000 && QueryServiceStatus(s, st) && st->dwCurrentState != state && st->dwCurrentState != SERVICE_STOPPED; i++) Sleep(5);
+    return st->dwCurrentState;
+}
+static void test_service(void)
+{
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+    SERVICE_STATUS st = { 0 };
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" service", self);
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE s = CreateServiceW(m, L"rpcsec1440", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE, cmd, NULL, NULL, NULL, NULL, NULL);
+    CHECK(s && StartServiceW(s, 0, NULL), "the service does not start: error %lu", GetLastError());
+    CHECK(svc_wait(s, SERVICE_RUNNING, &st) == SERVICE_RUNNING, "the service is in state %lu", st.dwCurrentState);
+    IS(call(SYS_EP, IF_PLAIN, 8, 0), 5);   /* a program of the user is not SYSTEM */
+    ControlService(s, SERVICE_CONTROL_STOP, &st);
+    CHECK(svc_wait(s, SERVICE_STOPPED, &st) == SERVICE_STOPPED && !st.dwWin32ExitCode, "the service: wrong %#lx", st.dwServiceSpecificExitCode);
+    DeleteService(s);
+    CloseServiceHandle(s); CloseServiceHandle(m);
+    void *sd = sd_of(SYSTEM_ONLY);
+    CHECK(RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)"rpcsec_system", sd), "a program of the user can name SYSTEM as the owner");
+    LocalFree(sd);
+}
+
 /* ---- the endpoints' descriptors */
 static HANDLE restricted_token(void)
 {
@@ -193,6 +259,7 @@ static void test_endpoints(void)
         { "ncacn_np", "\\pipe\\rpcsec_exa", USERS, 2, 5 },
         { "ncalrpc", "rpcsec_exw", USERS, 3, 5 },
         { "ncacn_np", "\\pipe\\rpcsec_everyone", "D:(A;;GRGW;;;WD)", 0, 0 },
+        { "ncacn_np", "\\pipe\\rpcsec_common", "D:(A;;0x12019b;;;WD)", 0, 0 },   /* read and write without FILE_CREATE_PIPE_INSTANCE */
         { "ncacn_np", "\\pipe\\rpcsec_none", NULL, 0, 0 },            /* no descriptor: as always */
         { "ncalrpc", "rpcsec_none", NULL, 0, 0 },
         { "ncalrpc", "rpcsec_connect", "D:(A;;0x1;;;WD)", 0, 0 },     /* PORT_CONNECT is all a client needs */
@@ -274,8 +341,11 @@ static void test_interfaces(void)
     IS(call(TCP, IF_SECURE, 8, RPC_C_AUTHN_LEVEL_CONNECT), 0);
     IS(call(NP, IF_SECURE, 8, 0), RPC_S_ACCESS_DENIED);
     IS(call(NP, IF_SECURE, 8, RPC_C_AUTHN_LEVEL_CONNECT), 0);
-    IS(call(LRPC, IF_SIZE, 64, 0), 0);
-    IS(call(LRPC, IF_SIZE, 72, 0), RPC_S_ACCESS_DENIED);
+    IS(call(NP, IF_SIZE, 64, 0), 0);
+    IS(call(NP, IF_SIZE, 72, 0), RPC_S_ACCESS_DENIED);
+    IS(call(TCP, IF_SIZE, 64, 0), 0);
+    IS(call(TCP, IF_SIZE, 72, 0), RPC_S_ACCESS_DENIED);
+    IS(call(LRPC, IF_SIZE, 72, 0), 0);   /* documented: no effect over ncalrpc */
     IS(call(TCP, IF_PLAIN, 72, 0), 0);
 }
 
@@ -283,6 +353,7 @@ static void test_interfaces(void)
 static DWORD WINAPI call_slow(void *p) { (void)p; return (DWORD)call(LRPC, IF_SLOW, 8, 0); }
 static DWORD WINAPI unregister(void *p) { return (DWORD)RpcServerUnregisterIf(&itf[(INT_PTR)p], NULL, TRUE); }
 static DWORD WINAPI wait_listen(void *p) { (void)p; return (DWORD)RpcMgmtWaitServerListen(); }
+static DWORD WINAPI listen_wait(void *p) { (void)p; return (DWORD)RpcServerListen(1, 10, FALSE); }
 static DWORD ended(HANDLE t) { DWORD c = 0xFFFF; WaitForSingleObject(t, 5000); GetExitCodeThread(t, &c); CloseHandle(t); return c; }
 static void test_stop(void)
 {
@@ -308,6 +379,23 @@ static void test_stop(void)
     /* and listens again */
     IS(RpcServerListen(1, 10, TRUE), 0);
     IS(call(LRPC, IF_PLAIN, 8, 0), 0);
+    /* also when nobody waited for the end (RPCS-7) */
+    IS(RpcMgmtStopServerListening(NULL), 0);
+    IS(RpcServerListen(1, 10, TRUE), 0);
+    IS(call(LRPC, IF_PLAIN, 8, 0), 0);
+    /* but not while a thread still waits for it */
+    IS(RpcMgmtStopServerListening(NULL), 0);
+    IS(RpcMgmtWaitServerListen(), 0);
+    ResetEvent(slow_go);
+    IS(RpcServerRegisterIf(&itf[IF_SLOW], NULL, NULL), 0);
+    w = CreateThread(NULL, 0, listen_wait, NULL, 0, NULL);
+    for (int i = 0; i < 5000 && RpcMgmtIsServerListening(NULL); i++) Sleep(1);
+    c = CreateThread(NULL, 0, call_slow, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(slow_in, 5000) == WAIT_OBJECT_0, "the second slow call did not start");
+    IS(RpcMgmtStopServerListening(NULL), 0);
+    IS(RpcServerListen(1, 10, TRUE), RPC_S_ALREADY_LISTENING);
+    SetEvent(slow_go);
+    IS(ended(c), 0); IS(ended(w), 0);
 }
 
 int main(int argc, char **argv)
@@ -315,11 +403,17 @@ int main(int argc, char **argv)
     make_interfaces();
     if (argc > 2 && !strcmp(argv[1], "srv")) return server(atoi(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "client")) return client(!strcmp(argv[2], "restricted"));
+    if (argc > 1 && !strcmp(argv[1], "syscall")) return (int)call(SYS_EP, IF_PLAIN, 8, 0);
+    if (argc > 1 && !strcmp(argv[1], "service")) {
+        SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)L"rpcsec1440", svc_main }, { NULL, NULL } };
+        return !StartServiceCtrlDispatcherW(table);
+    }
     IS(RpcServerRegisterIf(&itf[IF_PLAIN], NULL, NULL), 0);
     void *sd = sd_of(USERS);
     IS(RpcServerUseProtseqA((RPC_CSTR)"bogus", 10, sd), RPC_S_PROTSEQ_NOT_SUPPORTED);
     LocalFree(sd);
     test_endpoints();
+    test_service();
     test_interfaces();
     test_stop();
     if (!fails) printf("TEST_RPC_SECURITY_1440 OK\n");
