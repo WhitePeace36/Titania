@@ -44,18 +44,30 @@ the first `VirtualAlloc` that fails for want of memory is in the log however man
 
 **Frame times** (`src/frame_trace.cpp`; with `TITANIA_DEBUG`, or alone with `TITANIA_FRAME_TRACE=1`). A frame lasts from
 the return of one present to the return of the next. `frame hitch: 290.4 ms, usually 12.1 ms (Vulkan, window 0x10004):
-pipelines 80.1 ms (128 x, longest 1.0 ms), the rest 210.3 ms; this thread: 139.4 ms on the CPU, 93 page faults + 0 from the
-disk, preempted 201 x` is written for a frame of at least 10 ms and more than 2.5 times the median of the 32 before it, once
-16 are known. The first time of a cause is the presenting thread's; `+ N ms on other threads` ran next to it (a pipeline
-compiled in the background does not have to be the reason). `other waits` are the presenting thread's sleeps and waits for
-other threads; `the rest` is its own code, the driver, and waiting for a CPU. Ten lines per swapchain and 10 s, a frame
-longer than all before it in those 10 s always; the summary (`frames: ... hitches: ...`) counts all of them. It also has the
-length that 5 % and 95 % of the frames stay below, and `changes`: frames more than 1.5 times longer or shorter than the one
-before them, by at least 1 ms. Many of those with few hitches (4 ms and 9 ms in turn) make a monitor with a variable refresh
-rate flicker. Last come the program's calls since the summary before that can stall a game (`calls: 59 VirtualAlloc, ...,
-9 failed opens, 3 threads started, 4 exceptions`; a kind without calls is left out). DXVK and
-VKD3D-Proton pass through the same Vulkan functions. The timed functions are chosen when a program looks them up, so
-without tracing they cost nothing.
+pipelines 80.1 ms (128 x, longest 1.0 ms), the rest 210.3 ms; this thread: 139.4 ms on the CPU, 93 page faults + 0 from
+the disk, preempted 201 x; all threads: 151.0 ms on the CPU, 210 page faults + 0 from the disk` is written for a frame
+of at least 10 ms and more than 2.5 times the median of the 32 before it, once 16 are known. The first time of a cause
+is the presenting thread's; `+ N ms on other threads` ran next to it (a pipeline compiled in the background does not
+have to be the reason). `present` includes `SwapBuffers` waiting for the compositor. `other waits` are the presenting
+thread's sleeps and waits for other threads, a vblank (`DwmFlush`) or I/O (`GetOverlappedResult`); `the rest` is its own
+code, the driver, waiting for a CPU, and blocking file, pipe and socket reads and `select`. `log` is the time these
+lines took to write (a slow terminal or disk).
+
+With Direct3D (`(Direct3D, window ...)`) DXVK and VKD3D-Proton present on a thread of their own, so the causes and `this
+thread` say nothing about the game's thread: `waited for the game's next frame` is what the line has for everything that
+happened there, and pipelines the game's thread creates are `on other threads`. `all threads` tells such frames apart:
+about as much CPU time as the frame is long is code that computes, thousands of page faults are memory used for the
+first time, little CPU time is a sleep, a wait or I/O.
+
+Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
+hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:
+frames more than 1.5 times longer or shorter than the one before them, by at least 1 ms. Many of those with few hitches
+(4 ms and 9 ms in turn) make a monitor with a variable refresh rate flicker. `changes: 0` alone does not mean even
+frames: 7 ms and 9 ms in turn, or a slow swing between 5 ms and 14 ms, show only as a distance between the 5 % and the
+95 % value. A program that goes from 200 to 30 frames per second has up to 16 hitches until the median has followed.
+Last come the program's calls since the summary before that can stall a game (`calls: 59 VirtualAlloc, ..., 9 failed
+opens, 3 threads started, 4 exceptions`; a kind without calls is left out). The timed functions are chosen when a
+program looks them up, so without tracing they cost nothing.
 
 ## Wine parity tools
 `gen/wine_gap.py WINE/dlls --summary` lists the Wine exports the builtins do not resolve (it asks

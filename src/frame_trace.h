@@ -3,8 +3,11 @@
 #pragma once
 
 enum tt_frame_cause {
-    TT_FRAME_ACQUIRE, TT_FRAME_PRESENT, TT_FRAME_PIPELINE, TT_FRAME_SUBMIT, TT_FRAME_FENCE, TT_FRAME_MEMORY,
-    TT_FRAME_WAIT,   /* the presenting thread's sleeps and waits for other threads */
+    TT_FRAME_ACQUIRE, TT_FRAME_PIPELINE, TT_FRAME_SUBMIT, TT_FRAME_FENCE, TT_FRAME_MEMORY,
+    /* counted for the presenting thread only */
+    TT_FRAME_PRESENT,
+    TT_FRAME_LOG,    /* writing these lines */
+    TT_FRAME_WAIT,   /* its sleeps and waits for other threads */
     TT_FRAME_CAUSES
 };
 
@@ -20,5 +23,6 @@ void *tt_frame_vk(const char *name, void *fn);
 void *tt_frame_gl(const char *name, void *fn);
 /* syscall(2) for a futex wait of a program's thread. A pointer: the timed version costs the plain one nothing */
 extern long (*tt_wait_syscall)(long nr, ...);
+extern long (*tt_present_wait_syscall)(long nr, ...);   /* the same for a present's wait for the compositor */
 /* tt_virtual_alloc for a program's call; counted while tracing, in the same way */
 extern void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err);

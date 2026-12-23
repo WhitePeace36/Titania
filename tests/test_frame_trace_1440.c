@@ -7,7 +7,13 @@
  *   thread    the same on another thread, which the presenting one waits for
  *   calls     as sleep, with calls that can stall a game: the summary counts them
  *   uneven    no long frame: 4 ms and 9 ms in turn
+ *   vblank    DwmFlush for at least 110 ms
+ *   io        GetOverlappedResult without an event for 60 ms, and alertable for 60 ms, on a pipe that is written to later
+ *   log       as sleep, with a reader of the log that is behind: the next frame is long too
  *   gl        Sleep(100) between two SwapBuffers
+ *   glwait    a SwapBuffers that waits for eight frames of the compositor
+ *   d3dbusy, d3dsleep, d3dfaults   Direct3D 11 (DXVK presents on a thread of its own): this thread computes for 100 ms,
+ *             sleeps for 100 ms, or touches new memory for 100 ms (16384 pages at least)
  * It prints how many frames were hitches, and how many differed a lot from the one before, by its own clock ("at least-at most": this clock and Titania's are not read at
  * the same moment), so a machine under load cannot change the verdict; frame_trace_check.sh compares that with the log.
  */
@@ -16,6 +22,10 @@
 #define VK_NO_PROTOTYPES
 #include <windows.h>
 #include <vulkan/vulkan.h>
+#define COBJMACROS
+#include <initguid.h>
+#include <d3d11.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,8 +146,67 @@ static void many_calls(void)
     for (int i = 0; i < 4; i++) RaiseException(0xE0001440, 0, 0, NULL);
     RemoveVectoredExceptionHandler(veh);
 }
+static double cpu_ms(void)
+{
+    FILETIME c, e, k, u;
+    GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+    return (((double)k.dwHighDateTime + (double)u.dwHighDateTime) * 4294967296.0 + k.dwLowDateTime + u.dwLowDateTime) / 1e4;
+}
+static HANDLE pipe_end;
+static DWORD WINAPI write_later(void *unused)
+{
+    DWORD n;
+    (void)unused;
+    for (int i = 0; i < 2; i++) { Sleep(60); if (!WriteFile(pipe_end, "x", 1, &n, NULL)) DIE("WriteFile"); }
+    return 0;
+}
+static void overlapped_reads(void)
+{
+    static const WCHAR name[] = L"\\\\.\\pipe\\test_frame_trace_1440";
+    HANDLE r = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, 0, 1, 64, 64, 0, NULL);
+    pipe_end = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (r == INVALID_HANDLE_VALUE || pipe_end == INVALID_HANDLE_VALUE) DIE("pipe");
+    HANDLE t = CreateThread(NULL, 0, write_later, NULL, 0, NULL);
+    for (int i = 0; i < 2; i++) {
+        OVERLAPPED ov = { 0 };
+        char c;
+        DWORD n = 0;
+        if (ReadFile(r, &c, 1, NULL, &ov) || GetLastError() != ERROR_IO_PENDING) DIE("ReadFile");
+        if (!(i ? GetOverlappedResultEx(r, &ov, &n, 20000, TRUE) : GetOverlappedResult(r, &ov, &n, TRUE)) || n != 1) DIE("GetOverlappedResult");
+    }
+    WaitForSingleObject(t, 20000);
+    CloseHandle(t); CloseHandle(pipe_end); CloseHandle(r);
+}
+/* the log is a pipe that frame_trace_check.sh does not read for 400 ms from the first empty line on: this fills it, whatever its size */
+static DWORD WINAPI fill_log(void *unused)
+{
+    static char lines[1 << 20];
+    DWORD n;
+    (void)unused;
+    memset(lines, '\n', sizeof lines);
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), lines, sizeof lines, &n, NULL);
+    return 0;
+}
 static void long_frame(const char *mode)
 {
+    if (!strcmp(mode, "log")) CloseHandle(CreateThread(NULL, 0, fill_log, NULL, 0, NULL));
+    if (!strcmp(mode, "io")) { overlapped_reads(); return; }
+    if (!strcmp(mode, "vblank")) {
+        HRESULT (WINAPI *flush)(void) = (void *)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmFlush");
+        for (double t = now_ms(); now_ms() - t < 110;) if (FAILED(flush())) DIE("DwmFlush");
+        return;
+    }
+    if (!strcmp(mode, "d3dbusy")) { for (double t = cpu_ms(); cpu_ms() - t < 100;) {} return; }
+    if (!strcmp(mode, "d3dfaults")) {
+        double t = now_ms();
+        for (int i = 0; i < 64 || now_ms() - t < 100; i++) {   /* (1 MB at a time: no huge page) */
+            volatile char *p = VirtualAlloc(NULL, 0x100000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!p) DIE("VirtualAlloc");
+            for (int k = 0; k < 0x100000; k += 0x1000) p[k] = 1;
+            VirtualFree((void *)p, 0, MEM_RELEASE);
+        }
+        return;
+    }
     if (!strcmp(mode, "calls")) many_calls();
     if (!strcmp(mode, "pipeline")) make_pipelines(NULL);
     else if (!strcmp(mode, "thread")) {
@@ -253,7 +322,7 @@ static int vulkan(const char *mode)
     return 1;
 }
 
-static int gl(void)
+static int gl(bool wait)
 {
     HWND hwnd = window();
     HDC dc = GetDC(hwnd);
@@ -268,10 +337,13 @@ static int gl(void)
     if (!rc || !current(dc, rc)) DIE("wglMakeCurrent");
     BOOL (WINAPI *interval)(int) = (void *)proc("wglSwapIntervalEXT");
     if (interval) interval(0);
+    if (wait && !interval) DIE("no wglSwapIntervalEXT");
     for (int f = 0; f < FRAMES; f++) {
         MSG m;
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
-        Sleep(f == WARM ? 100 : 12);
+        Sleep(f == WARM && !wait ? 100 : 12);
+        if (wait && f == WARM - 1) interval(8);   /* (the next SwapBuffers waits for this one's eight frames) */
+        if (wait && f == WARM + 1) interval(0);
         if (!SwapBuffers(dc)) DIE("SwapBuffers");
         presented();
     }
@@ -279,10 +351,44 @@ static int gl(void)
     return 1;
 }
 
+static int d3d(const char *mode)
+{
+    HMODULE m = LoadLibraryW(L"d3d11.dll");
+    PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN create = m ? (void *)GetProcAddress(m, "D3D11CreateDeviceAndSwapChain") : NULL;
+    DXGI_SWAP_CHAIN_DESC sd = { .BufferDesc = { .Width = 200, .Height = 200, .Format = DXGI_FORMAT_R8G8B8A8_UNORM }, .SampleDesc.Count = 1,
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .OutputWindow = window(), .Windowed = TRUE, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD };
+    IDXGISwapChain *sc;
+    ID3D11Device *dv;
+    ID3D11DeviceContext *ctx;
+    ID3D11Texture2D *bb;
+    ID3D11RenderTargetView *rtv;
+    if (!create || FAILED(create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &sd, &sc, &dv, NULL, &ctx))) {
+        printf("FRAME_TRACE SKIP (no Direct3D 11)\n");
+        return 0;
+    }
+    if (FAILED(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&bb)) ||
+        FAILED(ID3D11Device_CreateRenderTargetView(dv, (ID3D11Resource *)bb, NULL, &rtv))) DIE("back buffer");
+    for (int f = 0; f < FRAMES; f++) {
+        float col[4] = { (float)f / FRAMES, 0, 0, 1 };
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        if (f == WARM) long_frame(mode); else Sleep(12);
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, col);
+        if (FAILED(IDXGISwapChain_Present(sc, 0, 0))) DIE("Present");
+        presented();
+    }
+    ID3D11RenderTargetView_Release(rtv); ID3D11Texture2D_Release(bb); IDXGISwapChain_Release(sc); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dv);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "sleep";
-    if (!(!strcmp(mode, "gl") ? gl() : vulkan(mode))) return 0;
+    const bool d3d11 = !strncmp(mode, "d3d", 3);
+    if (!(d3d11 ? d3d(mode) : !strncmp(mode, "gl", 2) ? gl(!strcmp(mode, "glwait")) : vulkan(mode))) return 0;
+    /* the frame after the long one ends for this clock when its lines are written, and Direct3D presents on another thread */
+    if (d3d11 || !strcmp(mode, "log")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", d3d11 ? 1 : 2, FRAMES, FRAMES); return 0; }
     printf("FRAME_TRACE OK hitches=%d-%d changes=%d-%d\n", hitches(-5), hitches(5), changes(-1), changes(1));
     return 0;
 }

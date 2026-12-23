@@ -2612,7 +2612,7 @@ static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq
             ns = (long)diff;
         }
         struct timespec rel = { ns / 1000000000L, ns % 1000000000L };
-        tt_wait_syscall(SYS_futex, &s->frame_seq, FUTEX_WAIT_PRIVATE, prev_seq, &rel, NULL, 0);
+        tt_present_wait_syscall(SYS_futex, &s->frame_seq, FUTEX_WAIT_PRIVATE, prev_seq, &rel, NULL, 0);
     }
     return true;
 }

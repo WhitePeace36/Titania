@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "frame_trace.h"
 #include "nt_due.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"
@@ -2040,7 +2041,7 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
             { ST_PENDING, (uintptr_t)&ov->Internal, 2 | FUTEX_PRIVATE_FLAG, 0 } };
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
         __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
-        bool slept = syscall(SYS_futex_waitv, w, 2, 0, ms != 0xFFFFFFFF ? end_ts : NULL, CLOCK_MONOTONIC) >= 0
+        bool slept = tt_wait_syscall(SYS_futex_waitv, w, 2, 0, ms != 0xFFFFFFFF ? end_ts : NULL, CLOCK_MONOTONIC) >= 0
             || errno == EAGAIN || errno == EINTR || errno == ETIMEDOUT;
         __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
@@ -2090,7 +2091,7 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
                 tp = &ts;
             }
         }
-        syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, tp, NULL, 0);
+        tt_wait_syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, tp, NULL, 0);
     }
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
     if (timed_out && !((uintptr_t)h & 1)) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }

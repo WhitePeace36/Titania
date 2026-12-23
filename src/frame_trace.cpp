@@ -21,8 +21,9 @@
 
 int tt_frame_trace, tt_trace_gate;
 void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err) = tt_virtual_alloc;
-long (*tt_wait_syscall)(long nr, ...) = syscall;
+long (*tt_wait_syscall)(long nr, ...) = syscall, (*tt_present_wait_syscall)(long nr, ...) = syscall;
 HWND tt_vk_swapchain_window(VkSwapchainKHR s);   /* vulkan.cpp */
+void tt_code_name(const void *pc, char *out, size_t n);   /* loader.cpp */
 
 namespace {
 constexpr uint64_t MS = 1000000, PERIOD = 10000 * MS;
@@ -35,10 +36,11 @@ struct spent { uint64_t here, others, longest; uint32_t n, tid; };   /* here: on
 struct chain {
     uint64_t key;   /* the swapchain, or the EGL surface; 0: destroyed, a new one on its window goes on with the slot */
     const char *api;
+    bool d3d;   /* DXVK or VKD3D-Proton presents, on a thread of its own: the game's thread is another one */
     HWND hwnd;
     uint32_t tid;
     uint64_t last;   /* when its last present returned; 0: a free slot */
-    rusage ru;
+    rusage ru, all;   /* of that thread, of the process */
     spent frame[TT_FRAME_CAUSES];   /* since then */
     uint32_t usual[USUAL], frames;   /* microseconds */
     /* the current period */
@@ -72,13 +74,14 @@ void spend(int cause, uint64_t from)
     uint64_t to = now();
     uint32_t who = tid();
     tt::ScopedLock l(mu);
-    for (chain &c : chains) if (c.last && (cause != TT_FRAME_WAIT || c.tid == who)) add(c, cause, from, to, who);
+    for (chain &c : chains) if (c.last && (cause < TT_FRAME_PRESENT || c.tid == who)) add(c, cause, from, to, who);
 }
 /* where the `total` of one or more frames went: what took less than 0.05 ms is left out; the rest is the presenting
  * thread in the program's or the driver's code, or kept from running */
-void put_causes(char *out, size_t size, const spent *s, uint64_t total)
+void put_causes(char *out, size_t size, const spent *s, uint64_t total, bool d3d)
 {
-    static const char *const names[TT_FRAME_CAUSES] = { "acquire", "present", "pipelines", "submit", "fence waits", "video memory", "other waits" };
+    const char *const names[TT_FRAME_CAUSES] = { "acquire", "pipelines", "submit", "fence waits", "video memory", "present", "log",
+                                                 d3d ? "waited for the game's next frame" : "other waits" };
     size_t n = 0;
     uint64_t here = 0;
     for (int i = 0; i < TT_FRAME_CAUSES && n + 160 < size; i++) {
@@ -117,7 +120,7 @@ void put_summary(char *out, size_t size, chain &c, uint64_t t)
                      (double)c.longest / MS, c.changes, c.hitches);
     if (c.hitches) {
         n += snprintf(out + n, size - (size_t)n, ", %.1f ms: ", (double)c.hitch_ns / MS);
-        put_causes(out + n, size - (size_t)n, c.hitch, c.hitch_ns);
+        put_causes(out + n, size - (size_t)n, c.hitch, c.hitch_ns, c.d3d);
         n = (int)strlen(out);
     }
     static const char *const calls[TT_CALLS] = { "VirtualAlloc", "VirtualFree", "VirtualProtect", "files opened", "failed opens", "threads started", "exceptions" };
@@ -135,7 +138,7 @@ void put_summary(char *out, size_t size, chain &c, uint64_t t)
 }
 /* a new swapchain: the slot of the one destroyed on its window (its last frame ends with this present), a free one,
  * or the one unused for the longest time */
-chain &claim(uint64_t key, const char *api, HWND hwnd, uint64_t t)
+chain &claim(uint64_t key, const char *api, bool d3d, HWND hwnd, uint64_t t)
 {
     chain *best = &chains[0];
     for (chain &c : chains) {
@@ -143,29 +146,36 @@ chain &claim(uint64_t key, const char *api, HWND hwnd, uint64_t t)
         if (c.last < best->last) best = &c;
     }
     memset(best, 0, sizeof *best);
-    best->key = key; best->api = api; best->hwnd = hwnd; best->start = best->last = t;
+    best->key = key; best->api = api; best->d3d = d3d; best->hwnd = hwnd; best->start = best->last = t;
     for (int i = 0; i < TT_CALLS; i++) best->calls[i] = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
     return *best;
 }
 chain *find(uint64_t key) { for (chain &c : chains) if (c.key == key && c.last) return &c; return nullptr; }
 
-/* a present that began at `from` has returned */
-void presented(uint64_t key, const char *api, uint64_t from, bool vk)
+/* a present that began at `from` has returned; vk: the caller of the Vulkan one */
+void presented(uint64_t key, uint64_t from, const void *vk)
 {
     uint64_t t = now();
     uint32_t who = tid();
     presents = true;
-    rusage ru;
+    rusage ru, all;
     getrusage(RUSAGE_THREAD, &ru);
+    getrusage(RUSAGE_SELF, &all);
     bool known;
     { tt::ScopedLock l(mu); known = find(key) != nullptr; }
-    HWND hwnd = known || !vk ? NULL : tt_vk_swapchain_window((VkSwapchainKHR)key);   /* (takes vulkan.cpp's locks) */
+    HWND hwnd = NULL;
+    char caller[96] = "";
+    if (!known && vk) {   /* (both take locks of their own) */
+        hwnd = tt_vk_swapchain_window((VkSwapchainKHR)key);
+        tt_code_name(vk, caller, sizeof caller);
+    }
+    const bool d3d = !strncasecmp(caller, "d3d", 3);   /* d3d9.dll, d3d11.dll, d3d12core.dll, ... */
     char line[1300], summary[1300];
     line[0] = summary[0] = 0;
     {
         tt::ScopedLock l(mu);
         chain *found = find(key);
-        chain &c = found ? *found : claim(key, api, hwnd, t);
+        chain &c = found ? *found : claim(key, !vk ? "OpenGL" : d3d ? "Direct3D" : "Vulkan", d3d, hwnd, t);
         if (uint64_t len = t > c.last ? t - c.last : 0) {
             add(c, TT_FRAME_PRESENT, from, t, who);
             uint32_t sorted[USUAL];
@@ -187,15 +197,18 @@ void presented(uint64_t key, const char *api, uint64_t from, bool vk)
                 }
                 if (c.hitches <= LINES || len > c.hitch_longest) {
                     char causes[900], thread[160], where[48];
-                    put_causes(causes, sizeof causes, c.frame, len);
+                    put_causes(causes, sizeof causes, c.frame, len, c.d3d);
                     thread[0] = 0;
-                    auto ms = [](const timeval &a, const timeval &b) { return (double)(a.tv_sec - b.tv_sec) * 1000 + (double)(a.tv_usec - b.tv_usec) / 1000; };
+                    auto cpu = [](const rusage &a, const rusage &b) {
+                        auto ms = [](const timeval &x, const timeval &y) { return (double)(x.tv_sec - y.tv_sec) * 1000 + (double)(x.tv_usec - y.tv_usec) / 1000; };
+                        return ms(a.ru_utime, b.ru_utime) + ms(a.ru_stime, b.ru_stime);
+                    };
                     if (c.tid == who)
                         snprintf(thread, sizeof thread, "; this thread: %.1f ms on the CPU, %ld page faults + %ld from the disk, preempted %ld x",
-                                 ms(ru.ru_utime, c.ru.ru_utime) + ms(ru.ru_stime, c.ru.ru_stime),
-                                 ru.ru_minflt - c.ru.ru_minflt, ru.ru_majflt - c.ru.ru_majflt, ru.ru_nivcsw - c.ru.ru_nivcsw);
-                    snprintf(line, sizeof line, "frame hitch: %.1f ms, usually %.1f ms (%s): %s%s\n",
-                             (double)len / MS, (double)usual / MS, shown(c, where), causes, thread);
+                                 cpu(ru, c.ru), ru.ru_minflt - c.ru.ru_minflt, ru.ru_majflt - c.ru.ru_majflt, ru.ru_nivcsw - c.ru.ru_nivcsw);
+                    snprintf(line, sizeof line, "frame hitch: %.1f ms, usually %.1f ms (%s): %s%s; all threads: %.1f ms on the CPU, %ld page faults + %ld from the disk\n",
+                             (double)len / MS, (double)usual / MS, shown(c, where), causes, thread,
+                             cpu(all, c.all), all.ru_minflt - c.all.ru_minflt, all.ru_majflt - c.all.ru_majflt);
                 }
                 if (len > c.hitch_longest) c.hitch_longest = len;
             }
@@ -212,9 +225,12 @@ void presented(uint64_t key, const char *api, uint64_t from, bool vk)
         }
         c.tid = who;
         c.ru = ru;
+        c.all = all;
     }
+    if (!line[0] && !summary[0]) return;
     if (line[0]) tt_log("%s", line);
     if (summary[0]) tt_log("%s\n", summary);
+    spend(TT_FRAME_LOG, t);
 }
 void destroyed(uint64_t key)
 {
@@ -230,13 +246,13 @@ void destroyed(uint64_t key)
     if (summary[0]) tt_log("%s\n", summary);
 }
 
-long timed_wait(long nr, long a, long op, long v, long ts, long a2, long v3)
+template <int cause> long timed_wait(long nr, long a, long op, long v, long ts, long a2, long v3)
 {
     if (!presents) return syscall(nr, a, op, v, ts, a2, v3);
     uint64_t from = now();
     long r = syscall(nr, a, op, v, ts, a2, v3);
     int e = errno;
-    spend(TT_FRAME_WAIT, from);
+    spend(cause, from);
     errno = e;
     return r;
 }
@@ -284,7 +300,7 @@ WINAPI VkResult timed_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
     if (n && tt_probe_read_range(info.pSwapchains, n * sizeof *sc, &st)) memcpy(sc, info.pSwapchains, n * sizeof *sc);
     else n = 0;
     VkResult r = plain_vkQueuePresentKHR(q, pi);
-    if (r >= 0) for (uint32_t i = 0; i < n; i++) presented((uint64_t)sc[i], "Vulkan", from, true);
+    if (r >= 0) for (uint32_t i = 0; i < n; i++) presented((uint64_t)sc[i], from, __builtin_return_address(0));
     return r;
 }
 void (WINAPI *plain_vkDestroySwapchainKHR)(VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a);
@@ -303,7 +319,7 @@ unsigned timed_eglSwapBuffers(void *dpy, void *surf)
 {
     uint64_t from = now();
     unsigned ok = plain_eglSwapBuffers(dpy, surf);
-    if (ok) presented((uint64_t)(uintptr_t)surf, "OpenGL", from, false);
+    if (ok) presented((uint64_t)(uintptr_t)surf, from, nullptr);
     return ok;
 }
 
@@ -332,6 +348,7 @@ void tt_frame_trace_init(void)
     tt_frame_trace = e && *e ? strcmp(e, "0") != 0 : tt_debug > 0;
     tt_trace_gate = tt_debug || tt_frame_trace;
     if (!tt_frame_trace) return;
-    tt_wait_syscall = (long (*)(long, ...))timed_wait;
+    tt_wait_syscall = (long (*)(long, ...))timed_wait<TT_FRAME_WAIT>;
+    tt_present_wait_syscall = (long (*)(long, ...))timed_wait<TT_FRAME_PRESENT>;
     tt_virtual_alloc_call = counted_alloc;
 }

@@ -2,7 +2,10 @@
 # frame_trace_check.sh MODE: runs test_frame_trace_1440.exe MODE and compares its count of hitches with the log.
 # FRAME_TRACE_WANT=none: nothing may be logged. Run in the tests' directory.
 mode=$1
-out=$(../titania test_frame_trace_1440.exe "$mode" 2>&1); rc=$?
+if [ "$mode" = log ]; then   # the log's reader stops for 400 ms at the empty lines that fill it
+    out=$({ { ../titania test_frame_trace_1440.exe log 2>&1 >&3; echo "exit code $?" >&3; } | { while IFS= read -r l && [ -n "$l" ]; do printf '%s\n' "$l"; done; sleep 0.4; cat; } | grep .; } 3>&1)
+    case $out in *"exit code 0"*) rc=0 ;; *) rc=1 ;; esac
+else out=$(../titania test_frame_trace_1440.exe "$mode" 2>&1); rc=$?; fi
 out=$(printf '%s\n' "$out" | tr -d '\r'); printf '%s\n' "$out"
 [ $rc = 0 ] || { echo "FAIL: exit code $rc"; exit 1; }
 case $out in *"FRAME_TRACE SKIP"*) exit 0 ;; esac
@@ -18,15 +21,21 @@ fi
 [ "$n" -ge "${own%-*}" ] && [ "$n" -le "${own#*-}" ] && { [ "$n" -ge 1 ] || [ "$mode" = uneven ]; } || { echo "FAIL: $n hitch lines"; exit 1; }
 ms='[0-9]*\.[0-9] ms'
 case $mode in
+    d3d*) printf '%s\n' "$hitches" | sed -n "s/.*hitch: \([0-9]*\)\.[0-9] ms, .*(Direct3D, window 0x[0-9a-f]*): .*waited for the game's next frame [1-9][0-9]*\.[0-9] ms.*, the rest $ms; .*all threads: \([0-9]*\)\.[0-9] ms on the CPU, \([0-9]*\) page faults + [0-9]* from the disk\$/\1 \2 \3/p" |
+        awk -v mode="$mode" '$1 >= 80 { ok += mode == "d3dbusy" ? $2 >= 95 && $3 < 8000 : mode == "d3dsleep" ? $2 < 60 && $3 < 8000 : $3 >= 16000 } END { exit !ok }' ||
+        { echo "FAIL: no line for what the game's thread did"; exit 1; } ;;
+    log) printf '%s\n' "$hitches" | grep -q ": .*log [1-9][0-9][0-9]\.[0-9] ms, " || { echo "FAIL: no line for the slow log"; exit 1; } ;;
+    vblank|io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
+    glwait) printf '%s\n' "$hitches" | grep -q "present [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the compositor"; exit 1; } ;;
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
         printf '%s\n' "$hitches" | grep 'pipelines' && { echo "FAIL: pipelines"; exit 1; } ;;
     pipeline) printf '%s\n' "$hitches" | grep -q "pipelines \([89]\|[1-9][0-9]\)[0-9]\.[0-9] ms ([0-9]* x, longest $ms), " || { echo "FAIL: no line for the pipelines"; exit 1; } ;;
     thread) printf '%s\n' "$hitches" | grep -q "pipelines 0\.0 ms + \([89]\|[1-9][0-9]\)[0-9]\.[0-9] ms on other threads ([0-9]* x, longest $ms on thread [0-9]*), .*other waits " || { echo "FAIL: no line for the other thread's pipelines"; exit 1; } ;;
 esac
 # (an OpenGL surface has no summary at its end, only every 10 s)
-[ "$mode" = gl ] || printf '%s\n' "$out" | grep -q "\] frames: 29 in [0-9.]* s (.*, window 0x[0-9a-f]*), $ms on average, 5 % $ms, 95 % $ms, 1 % worst $ms, longest $ms; changes: [0-9]*; hitches: $n\(, $ms: .*\)*\(; calls: .*\)*$" ||
+[ "${mode#gl}" != "$mode" ] || printf '%s\n' "$out" | grep -q "\] frames: 29 in [0-9.]* s (.*, window 0x[0-9a-f]*), $ms on average, 5 % $ms, 95 % $ms, 1 % worst $ms, longest $ms; changes: [0-9]*; hitches: $n\(, $ms: .*\)*\(; calls: .*\)*$" ||
     { echo "FAIL: no summary"; exit 1; }
-if [ "$mode" != gl ]; then
+if [ "${mode#gl}" = "$mode" ]; then
     c=$(printf '%s\n' "$out" | sed -n 's/.*\] frames: .*; changes: \([0-9]*\); .*/\1/p')
     [ "$c" -ge "${changes%-*}" ] && [ "$c" -le "${changes#*-}" ] || { echo "FAIL: $c changes"; exit 1; }
     [ "$mode" != uneven ] || [ "$c" -ge 20 ] || { echo "FAIL: only $c changes"; exit 1; }

@@ -27,6 +27,7 @@
  * as the timer thread uses) or until new feedback or a mode change moves the grid; they never spin.
  */
 #include "user.h"
+#include "frame_trace.h"
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -320,7 +321,7 @@ void tt_vblank_wait(int mon, int64_t after_ns)
         if (v.count > count0) break;
         int64_t next = v.last_ns + v.period_ns;   /* later than now */
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
-        syscall(SYS_futex, &wake_word, FUTEX_WAIT_BITSET_PRIVATE, w, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
+        tt_wait_syscall(SYS_futex, &wake_word, FUTEX_WAIT_BITSET_PRIVATE, w, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     }
     __atomic_sub_fetch(&vblank_waiters, 1, __ATOMIC_RELEASE);
     if (slack > 1000) prctl(PR_SET_TIMERSLACK, (unsigned long)slack, 0, 0, 0);

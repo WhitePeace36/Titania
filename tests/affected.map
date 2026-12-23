@@ -9126,3 +9126,5 @@ src/file.cpp                   ^test_frame_trace_1440\b
 src/seh.cpp                    ^test_frame_trace_1440\b
 src/seh32.cpp                  ^test_frame_trace_1440\b
 tests/test_trace_budget_1440.c ^test_trace_budget_1440\b
+src/vblank.cpp                 ^test_frame_trace_1440\b
+src/iocp.cpp                   ^test_frame_trace_1440\b
