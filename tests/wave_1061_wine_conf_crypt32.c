@@ -41,7 +41,7 @@ static void test_decode_null(void)
           GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION, "NULL, 1 -> STATUS_ACCESS_VIOLATION");
     SetLastError(0xdeadbeef);
     CHECK(!CryptDecodeObject(X509_ASN_ENCODING, X509_CERT, NULL, 8, 0, NULL, &size) &&
-          GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION, "CryptDecodeObject NULL, 8 -> STATUS_ACCESS_VIOLATION");
+          GetLastError() == (DWORD)CRYPT_E_ASN1_EOD, "CryptDecodeObject X509_CERT NULL, 8 -> EOD");
     CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_CERT, fx_leaf_der, sizeof fx_leaf_der, CRYPT_DECODE_ALLOC_FLAG, NULL, &buf, &size) && buf,
           "a real certificate still decodes");
     LocalFree(buf);
