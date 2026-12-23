@@ -1,7 +1,8 @@
 /*
  * Wave 1209 (Black Ops 4 / Anti-Cheat Host-VMA & Internal-mmap Hiding):
- *   a) VirtualQuery right below NtCurrentTeb() returns MEM_FREE (THREAD_BLOCK syscall/altstack hidden),
+ *   a) x64: VirtualQuery right below NtCurrentTeb() returns MEM_FREE (THREAD_BLOCK syscall/altstack hidden),
  *      VirtualProtect on it fails, while VirtualQuery(NtCurrentTeb()) still returns MEM_COMMIT.
+ *      x86: Windows' layout: the TEB lies in one large region, committed from teb-4000h on, reserved below.
  *   b) Full user address-space VirtualQuery walk finds:
  *      - ZERO unexpected MEM_MAPPED host files (/etc/ld.so.cache, locale-archive, shader caches, etc.)
  *      - ZERO non-guest PAGE_EXECUTE* non-MEM_IMAGE regions (Mesa/LLVM/libffi JIT slabs, host exec VMAs)
@@ -48,19 +49,20 @@ static void check_teb_and_hidden_prefix(const char *who)
     CHECK(m.Type == MEM_PRIVATE);
     CHECK((uintptr_t)m.BaseAddress == teb);
 #ifndef _WIN64
-    /* Windows 11 26100 x86, sweep264 q1440.teb.*: all TEBs lie in one reserved region that starts far below them; teb-2000h (the
-     * 64-bit TEB) and teb-1000h are committed and can be protected, teb-10000h is reserved. (This expected a region that starts
+    /* Windows 11 26100 x86, sweep264 q1440.teb.*: all TEBs lie in one reserved region that starts far below them; teb-4000h
+     * to teb+2000h (the 64-bit TEB is at teb-2000h) is committed and can be protected, teb-10000h to teb-4000h is reserved. (This expected a region that starts
      * at the TEB with free memory below it.) */
     const void *region = m.AllocationBase;
     CHECK((uintptr_t)region < teb - 0x10000u && m.AllocationProtect == PAGE_READWRITE);
-    static const struct { uintptr_t off; DWORD state, protect; } below[] = {
-        { 0x1000u, MEM_COMMIT, PAGE_READWRITE }, { 0x2000u, MEM_COMMIT, PAGE_READWRITE }, { 0x10000u, MEM_RESERVE, 0 },
+    static const struct { uintptr_t off; DWORD state, protect; SIZE_T size; } below[] = {
+        { 0x1000u, MEM_COMMIT, PAGE_READWRITE, 0x3000u }, { 0x2000u, MEM_COMMIT, PAGE_READWRITE, 0x4000u },
+        { 0x3000u, MEM_COMMIT, PAGE_READWRITE, 0x5000u }, { 0x10000u, MEM_RESERVE, 0, 0xC000u },
     };
     for (size_t i = 0; i < sizeof(below) / sizeof(below[0]); i++) {
         memset(&m, 0, sizeof m);
         CHECK(VirtualQuery((const void *)(teb - below[i].off), &m, sizeof m) == sizeof m);
         if (m.State != below[i].state || m.Protect != below[i].protect || m.Type != MEM_PRIVATE || m.AllocationBase != region ||
-            (uintptr_t)m.BaseAddress != teb - below[i].off) {
+            (uintptr_t)m.BaseAddress != teb - below[i].off || m.RegionSize != below[i].size) {
             printf("FAIL %s: teb-%#zx st=%#lx prot=%#lx type=%#lx base=%p alloc=%p sz=%#zx\n", who, (size_t)below[i].off,
                    (unsigned long)m.State, (unsigned long)m.Protect, (unsigned long)m.Type, m.BaseAddress, m.AllocationBase, (size_t)m.RegionSize);
             fails++;

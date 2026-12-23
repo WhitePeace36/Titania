@@ -1441,7 +1441,6 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 return ST_OBJECT_NAME_EXISTS;
             }
         }
-        if (st == ST_OBJECT_PATH_NOT_FOUND) memset(out, 0, sizeof *out);   /* 64-bit too, for directories (wave_1217 on Windows) */
         return st;
     }
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
