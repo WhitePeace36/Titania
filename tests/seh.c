@@ -1573,13 +1573,14 @@ __asm__(
 
 static volatile int h5_var0, h5_var1, h5_var2;
 static volatile DWORD h5_seen_flags;
-static volatile DWORD64 h5_seen_dr0, h5_seen_dr1, h5_seen_dr7;
+static volatile DWORD64 h5_seen_dr0, h5_seen_dr1, h5_seen_dr6, h5_seen_dr7;
 static volatile int h5_mode;
 static BYTE *h5_ro_page;
 static LONG WINAPI h5_veh(EXCEPTION_POINTERS *ep)
 {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (h5_mode == 1 && code == EXCEPTION_ACCESS_VIOLATION) {
+        h5_seen_dr6 = ep->ContextRecord->Dr6;
         h5_seen_flags = ep->ContextRecord->ContextFlags;
         h5_seen_dr0 = ep->ContextRecord->Dr0;
         h5_seen_dr1 = ep->ContextRecord->Dr1;
@@ -1701,7 +1702,8 @@ static int seh_context_parity_364(void)
         h5_seen_flags = 0; h5_seen_dr0 = h5_seen_dr1 = h5_seen_dr7 = 0; h5_mode = 1;
         __try { poke((volatile int *)0x10, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { }
         if ((h5_seen_flags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS ||
-            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || h5_seen_dr7 != 0x5) {
+            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || 
+            h5_seen_dr7 != 0x405 || h5_seen_dr6 != 0xFFFF0FF0) {   /* recorded on 26100 for exactly this, p29_sweep282 (seh.c:1706): 405, not the 5 that stood here */
             printf("H5(a) AV FAIL: flags=%#lx dr0=%#llx dr1=%#llx dr7=%#llx\n",
                    h5_seen_flags, (unsigned long long)h5_seen_dr0, (unsigned long long)h5_seen_dr1, (unsigned long long)h5_seen_dr7);
             ok = 0;
@@ -1733,7 +1735,7 @@ static int seh_context_parity_364(void)
         memset(&got, 0, sizeof got);
         got.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         if (!GetThreadContext(GetCurrentThread(), &got) ||
-            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x405 /* bit 10, inferred: as debugapi.c test_hw_breakpoints */) {
+            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x405 /* recorded, p29_sweep282 (seh.c:1736) */) {
             printf("H5(d) continue FAIL: dr0=%#llx dr1=%#llx dr7=%#llx\n",
                    (unsigned long long)got.Dr0, (unsigned long long)got.Dr1, (unsigned long long)got.Dr7);
             ok = 0;

@@ -2818,14 +2818,14 @@ void tt_dr_sanitize(CONTEXT *c)
     c->Dr0 = dr[0]; c->Dr1 = dr[1]; c->Dr2 = dr[2]; c->Dr3 = dr[3]; c->Dr6 = dr6; c->Dr7 = dr7;
 }
 #endif
-/* Bit 10 of the CPU's Dr7 is always set. Windows' x64 GetThreadContext shows it once the thread has run with the value; before that
- * it says what was set (recorded for another process' 32-bit thread, for the own thread inferred). It is kept in tt_thread::dr7. */
-static constexpr uint32_t DR7_RAN = 0x400;
+/* Bit 10 of the CPU's Dr7 is always set. Windows' x64 contexts (GetThreadContext, an exception's) show it once the thread has run with the
+ * value, and both architectures Dr6 as FFFF0FF0; before that they say what was set (recorded). It is kept in tt_thread::dr7. */
+static constexpr uint32_t DR7_RAN = 0x400, DR6_NONE = 0xFFFF0FF0u;
 void tt_dr_ran(tt_thread *t)   /* t goes on */
 {
     if (__atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & 0x55u) __atomic_or_fetch(&t->dr7, DR7_RAN, __ATOMIC_ACQ_REL);
 }
-/* after tt_dr_get, for a 64-bit program's GetThreadContext. (Not recorded: the context of an exception) */
+/* after tt_dr_get in a 32-bit process, for a 64-bit program's GetThreadContext */
 void tt_dr_show_ran(const tt_thread *t, CONTEXT *c)
 {
     if ((c->ContextFlags & 0x10u) && (c->Dr7 & 0x55u)) c->Dr7 |= __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & DR7_RAN;
@@ -2875,8 +2875,8 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
     c->Dr2 = __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED);
     c->Dr3 = __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED);
     if (dr7 & 0x55u) {
-        c->Dr6 = __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
-        c->Dr7 = dr7 & ~DR7_RAN;
+        c->Dr6 = dr7 & DR7_RAN ? DR6_NONE : __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
+        c->Dr7 = TT_64 ? dr7 : dr7 & ~DR7_RAN;
     } else {
         c->Dr6 = 0; c->Dr7 = 0;
     }
@@ -2899,7 +2899,7 @@ void tt_dr_clear(tt_thread *t)
 void tt_dr_trap(CONTEXT *c, const void *siginfo)
 {
     const siginfo_t *si = (const siginfo_t *)siginfo;
-    uint32_t dr6 = 0xFFFF0FF0u;
+    uint32_t dr6 = DR6_NONE;
     if (si->si_code == 6 /* TRAP_PERF */) {
         uintptr_t data;   /* si_perf_data: right after si_addr */
         memcpy(&data, (const char *)&si->si_addr + sizeof(void *), sizeof data);
@@ -2907,8 +2907,8 @@ void tt_dr_trap(CONTEXT *c, const void *siginfo)
     } else dr6 |= 0x4000;   /* BS */
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     /* Windows' kernel hands the debug registers to a context only while one is armed (DebugActive): a trap-flag step
-     * of a thread without breakpoints reports Dr6 0, no BS (oracle) */
-    if (t) { t->dr6 = (t->dr7 & 0x55u) ? dr6 : 0; tt_dr_get(t, c); }
+     * of a thread without breakpoints reports Dr6 0, no BS (oracle). GetThreadContext does not show the hit (recorded, q1440.hit.*) */
+    if (t) { tt_dr_get(t, c); if (c->Dr7) c->Dr6 = dr6; }
     else {
         c->Dr6 = dr6;
 #ifdef __x86_64__
@@ -2931,16 +2931,11 @@ void tt_dr_restore(const CONTEXT *c)
     if (!tt_thread_has_teb()) return;   /* (the callers test CONTEXT_DEBUG_REGISTERS inline) */
     tt_thread *t = tt_current();
     uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
-    uint32_t want6 = (dr7 & 0x55u) ? ((uint32_t)c->Dr6 & 0xF00Fu) : 0u;
     if ((c->Dr7 & ~(decltype(c->Dr7))DR7_RAN) == (dr7 & ~DR7_RAN) &&
         c->Dr0 == __atomic_load_n(&t->dr[0], __ATOMIC_RELAXED) &&
         c->Dr1 == __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED) &&
         c->Dr2 == __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED) &&
-        c->Dr3 == __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED)) {
-        if (want6 != __atomic_load_n(&t->dr6, __ATOMIC_RELAXED))
-            __atomic_store_n(&t->dr6, want6, __ATOMIC_RELEASE);
-        return;
-    }
+        c->Dr3 == __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED)) return;
     tt_dr_set(t, c);
 }
 

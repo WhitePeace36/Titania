@@ -19,8 +19,10 @@ static volatile LONG var[4];
 static CONTEXT seen;
 static LONG CALLBACK dr_veh(EXCEPTION_POINTERS *ep)
 {
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != 0xE0001440) return EXCEPTION_CONTINUE_SEARCH;
     seen = *ep->ContextRecord;
+    if (code == 0xE0001440) return EXCEPTION_CONTINUE_EXECUTION;
     DWORD old;
     VirtualProtect((void *)ep->ExceptionRecord->ExceptionInformation[1], 1, PAGE_READWRITE, &old);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -51,7 +53,7 @@ static void test_dr(void)
 {
     const ULONG_PTR a = (ULONG_PTR)&var[0], b = (ULONG_PTR)&var[1];
     const DWORD armed = 1 | 4 | 0x00DD0000;     /* writes of 4 bytes to a and b */
-    const DWORD ran = X64 ? 0x400 : 0;          /* bit 10 (own-tests test_wave_ap_wow64_dbg_1439.c:585, debugapi.c:1309 fails on x64 only; for the own thread inferred) */
+    const DWORD ran = X64 ? 0x400 : 0;          /* bit 10 (p28_sweep277 q1440.own.*, .never.*) */
     const HANDLE me = GetCurrentThread();
     NTF(LONG, NtContinue, CONTEXT *, BOOLEAN);
     NTF(LONG, NtGetContextThread, HANDLE, CONTEXT *);
@@ -59,7 +61,7 @@ static void test_dr(void)
     cur = "own thread, armed";
     set_dr(me, a, b, 0, armed);
     CONTEXT c = get_dr(me);
-    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr6, 0xFFFF0FF0); CHECKX(c.Dr7, armed | ran);
     memset(&c, 0, sizeof c);
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     CHECKX(NtGetContextThread(me, &c), 0);
@@ -70,13 +72,18 @@ static void test_dr(void)
     c = get_dr(me);
     CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
 
-    /* (what the context of an exception and NtContinue do with bit 10 is not recorded: only that nothing gets lost) */
-    cur = "an exception, armed";
+    cur = "an exception, armed";   /* its context: p28_sweep277 q1440.own.set_by_itself.*, the same as GetThreadContext */
     PVOID veh = AddVectoredExceptionHandler(1, dr_veh);
     volatile BYTE *page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
     memset(&seen, 0xCC, sizeof seen);
     page[0] = 1;
-    CHECKX(seen.Dr0, a); CHECKX(seen.Dr1, b); CHECKX(seen.Dr7 & ~(ULONG64)0x400, armed);
+    CHECKX(seen.Dr0, a); CHECKX(seen.Dr1, b); CHECKX(seen.Dr6, 0xFFFF0FF0); CHECKX(seen.Dr7, armed | ran);
+    CHECKX(seen.ContextFlags & 0x3F, X64 ? 0x1F : 0x3F);
+    cur = "RaiseException, armed";   /* x64: 10004F, no debug registers; x86: 1007F with them (40h: XSTATE) */
+    memset(&seen, 0xCC, sizeof seen);
+    RaiseException(0xE0001440, 0, 0, NULL);
+    CHECKX(seen.ContextFlags & 0x3F, X64 ? 0x0F : 0x3F);
+    if (!X64) { CHECKX(seen.Dr0, a); CHECKX(seen.Dr1, b); CHECKX(seen.Dr6, 0xFFFF0FF0); CHECKX(seen.Dr7, armed); }
     c = get_dr(me);
     CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
 
@@ -126,7 +133,7 @@ static void test_dr(void)
     WaitForSingleObject(ready, INFINITE);
     SuspendThread(t);
     c = get_dr(t);
-    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr6, 0xFFFF0FF0); CHECKX(c.Dr7, armed | ran);
     cur = "set while it is stopped";
     set_dr(t, b, a, 0, armed);
     c = get_dr(t);
