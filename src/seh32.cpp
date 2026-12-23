@@ -21,6 +21,8 @@
 #ifndef __x86_64__
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/kernel_callback.h"
+#include "util/unwind_undo.h"
 #include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
@@ -484,10 +486,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp *
 extern __thread uintptr_t tt_heap_noser;   /* kernel32_heap.cpp */
 static void unwind_locks_drop(uintptr_t sp)
 {
-    while (tt_unwind_locks.n && sp > tt_unwind_locks.e[tt_unwind_locks.n - 1].frame && on_this_stack(tt_unwind_locks.e[tt_unwind_locks.n - 1].frame)) {
-        const tt_unwind_lock &l = tt_unwind_locks.e[--tt_unwind_locks.n];
-        l.drop(l.obj);
-    }
+    tt_unwind_entries_drop(tt_unwind_locks, sp, [](uintptr_t frame, uintptr_t to) { return to > frame && on_this_stack(frame); });
 }
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
 static bool frame_left32(uintptr_t f, uintptr_t sp) { return sp > f && on_this_stack(f); }
@@ -848,7 +847,7 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (loc.found) snprintf(out, n, ", raised by %s+%#lx", loc.name, (unsigned long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
 }
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp)
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, DWORD exit_code)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
@@ -924,7 +923,7 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     tt_seh_log_details(rec);
     if (tt_debug) tt_diag_dump_flight_recorder("unhandled_exception");
     if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(120); }
-    tt_exit_process((int)rec->ExceptionCode);
+    tt_exit_process((int)(exit_code ? exit_code : rec->ExceptionCode));
 }
 
 /* Like RtlpExecuteHandlerForException, every handler runs with a registration record of the
@@ -935,6 +934,17 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
  * the top frame, and the next exception loops forever. A nested exception raised inside a
  * handler meets the record and is told which frame was being handled (ExceptionNestedException). */
 #define EXCEPTION_NESTED_CALL 0x10
+/* tt::KernelCallback (util/kernel_callback.h): a registration record the dispatch knows by its handler */
+static EXCEPTION_DISPOSITION CDECL kernel_callback_handler(EXCEPTION_RECORD *, EXCEPTION_REGISTRATION_RECORD *, CONTEXT *, void *) { return ExceptionContinueSearch; }
+static_assert(sizeof(EXCEPTION_REGISTRATION_RECORD) <= sizeof(tt::KernelCallback));
+extern "C" void tt_kernel_callback_enter(void *p)
+{
+    EXCEPTION_REGISTRATION_RECORD *r = (EXCEPTION_REGISTRATION_RECORD *)p;
+    r->Next = chain_head(); r->Handler = kernel_callback_handler;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    chain_set(r);
+}
+extern "C" void tt_kernel_callback_leave(void *p) { chain_set(((EXCEPTION_REGISTRATION_RECORD *)p)->Next); }
 static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
 struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
 static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
@@ -1104,6 +1114,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    DWORD exit_code = 0;
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw) ||
@@ -1111,6 +1122,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             break;
         }
+        if (handler_raw == (void *)kernel_callback_handler) { exit_code = 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */; break; }
         /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;
          * validate f->Next monotonicity only when advancing past f. */
         void *dispatcher = nullptr;
@@ -1140,7 +1152,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
-    unhandled(rec, ctx, region.count, region.blocked, &orig_fp);
+    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, exit_code);
 }
 
 void tt_capture_fp_context32(CONTEXT *ctx)

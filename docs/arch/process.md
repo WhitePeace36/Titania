@@ -451,9 +451,24 @@ A complete x64 SEH implementation:
 - A handler's "continue execution" goes through ntdll's `NtContinue` stub (as `KiUserExceptionDispatcher`), so
   a program that rewrote the stub sees it.
 
-Limitation: an exception thrown from a WndProc called by `DispatchMessage` cannot unwind
-*through* `DispatchMessage` to a handler further up. Fixing it means teaching the unwinder
-to step host frames with their DWARF CFI (roadmap).
+### Exceptions that leave a callback of the program
+
+A host frame between the program's callback and the program's caller of the API is walked like any other (x64:
+`host_stop` in `src/seh.cpp` asks `tt_host_ctx_caller` for the next program frame, in both phases; i386: the frame
+chain passes it). So the program's handler around the API call is reached, `__finally` blocks and C++ destructors on the
+way run in order, and an uncaught exception ends the process with its own code. Nothing is done on a normal call: the
+cost (a CFI walk) is the exception's. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
+
+- **The handler is reached**: the default.
+- **C000041D**: a call Windows' kernel makes (`tt::KernelCallback`): messages the kernel sends (WM_CREATE, WM_DESTROY,
+  another thread's SendMessage, everything sent with `from` 0), hooks, WinEvents, EnumDisplayMonitors. The unhandled
+  filter runs, then the process ends, whatever handlers are further up.
+- **Swallowed**: `tt_seh_guard` around the callback: TimerProc, DllMain, TLS callbacks, EnumResourceTypes/Names/Languages.
+  On x64 it refuses once the walk came through another API (DllMain -> InitOnceExecuteOnce -> raise is unhandled): not
+  recorded on Windows yet, i386 swallows it.
+
+What a builtin holds across a callback must go back when an exception or a longjmp leaves the frame, where no destructor
+runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`.
 
 ## The Windows debugger API (`src/debugapi.cpp`)
 

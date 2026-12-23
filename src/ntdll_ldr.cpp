@@ -11,8 +11,10 @@
  * LdrAccessResource), LdrLockLoaderLock/LdrUnlockLoaderLock and the DLL notifications.
  */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
+#include "util/unwind_lock.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "nls.h"
@@ -87,14 +89,14 @@ extern uint8_t *tt_current_peb(void);
 static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI *cb)(LDR_DATA_TABLE_ENTRY *, void *, BOOLEAN *), void *ctx)
 {
     if (reserved || !cb) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(tt_loader_lock);
+    tt::UnwindLock l(tt_loader_lock);   /* (bug: an exception that left cb kept the lock, every other thread's next loader call hung) */
     uint8_t *peb = tt_current_peb();
     void *ldr_raw = nullptr;
     if (!peb || !tt_peek_ptr(peb + PEB_Ldr, &ldr_raw) || !ldr_raw) return ST_SUCCESS;
     PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)ldr_raw;
     /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
-    struct enum_item { LDR_DATA_TABLE_ENTRY *entry; tt_module *mod; };
-    std::vector<enum_item> all;
+    struct walk { std::vector<LDR_DATA_TABLE_ENTRY *> all; std::vector<tt_module *> pinned; unsigned rel0; } *w = new (std::nothrow) walk{ {}, {}, tt_loader::module_releases };
+    if (!w) return ST_NO_MEMORY;
     void *list_head = &ldr->InLoadOrderModuleList;
     void *cur = nullptr;
     if (tt_peek_ptr(&ldr->InLoadOrderModuleList.Flink, &cur)) {
@@ -103,19 +105,18 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
             void *next = nullptr, *dll_base = nullptr;
             if (!tt_peek_ptr(&((LIST_ENTRY *)cur)->Flink, &next) || !tt_peek_ptr(&d->DllBase, &dll_base)) break;
             tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : nullptr;
-            if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) m->refcount++;
-            else m = nullptr;
-            all.push_back({ d, m });
+            if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) { m->refcount++; w->pinned.push_back(m); }
+            w->all.push_back(d);
             cur = next;
         }
     }
     BOOLEAN stop = FALSE;
-    unsigned rel0 = tt_loader::module_releases;
-    for (const enum_item &it : all) { tt::AppCall app; cb(it.entry, ctx, &stop); if (stop) break; }
-    std::vector<tt_module *> snap;
-    snap.reserve(all.size());
-    for (const enum_item &it : all) if (it.mod) snap.push_back(it.mod);
-    tt_loader::release_snapshot(snap, rel0);
+    auto done = [](void *p) { walk *w = (walk *)p; tt_loader::release_snapshot(w->pinned, w->rel0); delete w; };
+    {
+        tt::UnwindUndo on_unwind(w, done);
+        for (LDR_DATA_TABLE_ENTRY *d : w->all) { tt::AppCall app; cb(d, ctx, &stop); if (stop) break; }
+    }
+    done(w);
     return ST_SUCCESS;
 }
 /* RTL_PROCESS_MODULES { NumberOfModules; RTL_PROCESS_MODULE_INFORMATION Modules[] } */

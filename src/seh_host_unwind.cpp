@@ -256,3 +256,11 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out)
     return tt_host_ctx_unwind_call(captured, out, host_ctx_walk);
 }
 #endif
+#include "titania.h"
+#include "util/unwind_undo.h"
+__thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_full(void)
+{
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) tt_log("more than 64 calls into the program inside each other: an exception out of a deeper one leaves the state of these calls behind\n");
+}

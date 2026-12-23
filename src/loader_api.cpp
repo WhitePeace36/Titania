@@ -2548,17 +2548,29 @@ static WCHAR *res_id(const res_ctx &c, const RES_ENTRY *e, WCHAR *buf, size_t n)
 }
 /* a callback that returns FALSE ends the enumeration: FALSE, ERROR_RESOURCE_ENUM_USER_STOP */
 static BOOL enum_user_stop() { tt_set_last_error(15106 /* ERROR_RESOURCE_ENUM_USER_STOP */); return FALSE; }
+/* An exception in the callback ends the enumeration, no handler of the program sees it (recorded, 26100): FALSE with its
+ * code as the last error, an access violation is ERROR_NOACCESS */
+template <class F> static BOOL enum_guarded(F run)
+{
+    struct call { F *run; BOOL r; } c = { &run, FALSE };
+    DWORD code = 0;
+    if (tt_seh_guard([](void *p) { call *c = (call *)p; c->r = (*c->run)(); }, &c, nullptr, nullptr, &code)) return c.r;
+    tt_set_last_error(tt_ntstatus_to_dos_error((NTSTATUS)code));
+    return FALSE;
+}
 static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
 {
     res_ctx c;
     int n = 0;
     if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
     RES_DIR *d = res_dir(c, 0, &n); RES_ENTRY *e = (RES_ENTRY *)(d + 1);   /* res_root checked it */
-    for (int i = 0; i < n; i++) {
-        WCHAR b[256], *id = res_id(c, &e[i], b, 256);
-        if (id && !fn(h, id, p)) return enum_user_stop();
-    }
-    return TRUE;
+    return enum_guarded([&]() -> BOOL {
+        for (int i = 0; i < n; i++) {
+            WCHAR b[256], *id = res_id(c, &e[i], b, 256);
+            if (id && !fn(h, id, p)) return enum_user_stop();
+        }
+        return TRUE;
+    });
 }
 static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w fn, LONG_PTR p)
 {
@@ -2572,11 +2584,13 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
     RES_DIR *d = t && (t->OffsetToData & 0x80000000) ? res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!d) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return FALSE; }
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
-    for (int i = 0; i < n; i++) {
-        WCHAR b[256], *id = res_id(c, &e[i], b, 256);
-        if (id && !fn(h, type, id, p)) return enum_user_stop();
-    }
-    return TRUE;
+    return enum_guarded([&]() -> BOOL {
+        for (int i = 0; i < n; i++) {
+            WCHAR b[256], *id = res_id(c, &e[i], b, 256);
+            if (id && !fn(h, type, id, p)) return enum_user_stop();
+        }
+        return TRUE;
+    });
 }
 static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p)
 {
@@ -2593,9 +2607,11 @@ static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR na
     RES_DIR *d = ne && (ne->OffsetToData & 0x80000000) ? res_dir(c, ne->OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!d) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
-    for (int i = 0; i < n; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) return enum_user_stop();
-    tt_set_last_error(0);   /* Windows 26100 clears LastError here (oracle p13.res.enum_langs), not in Types/Names */
-    return TRUE;
+    return enum_guarded([&]() -> BOOL {   /* (inferred: Types and Names are recorded) */
+        for (int i = 0; i < n; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) return enum_user_stop();
+        tt_set_last_error(0);   /* Windows 26100 clears LastError here (oracle p13.res.enum_langs), not in Types/Names */
+        return TRUE;
+    });
 }
 /* the ANSI variants pass UTF-8 strings */
 namespace { struct enum_a_ctx { void *fn; LONG_PTR p; }; }

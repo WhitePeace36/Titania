@@ -275,6 +275,8 @@ static __thread int wev_depth;
 static void wev_call(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
 {
     if (wev_depth >= 32) return;   /* a callback that makes the event again, without end */
+    tt::UnwindUndo on_unwind(&wev_depth, [](void *p) { --*(int *)p; });   /* a longjmp */
+    tt::KernelCallback kernel;
     wev_depth++;
     k->fn((HANDLE)k, ev, h, obj, child, tid, time);
     wev_depth--;
@@ -788,7 +790,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
      * adopted the orphans) and gives the handle back (bug: the slot stayed taken; 16384 refused creations
      * and CreateWindow failed for good). */
     /* the create structure's strings in the procedure's kind (bug: the creating API's) */
-    if (!call_wndproc_from(w, WM_NCCREATE, 0, (LPARAM)&cs, unicode, MAP_CALL)) {
+    auto create_msg = [&](UINT m) { tt::KernelCallback kernel; return call_wndproc_from(w, m, 0, (LPARAM)&cs, unicode, MAP_CALL); };
+    if (!create_msg(WM_NCCREATE)) {
         TT_TRACE("WM_NCCREATE returned FALSE\n");
         destroy_window(w, DESTROY_NCCREATE_FAILED);
         return NULL;
@@ -796,7 +799,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_imm_window_created(w);
     update_client(w, true);
     if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
-    if (call_wndproc_from(w, WM_CREATE, 0, (LPARAM)&cs, unicode, MAP_CALL) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
+    if (create_msg(WM_CREATE) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
     if (w->destroyed) return NULL;
     bool is_menu = !wcscmp_ci(cls->name, (const WCHAR *)u"#32768");

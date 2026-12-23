@@ -249,7 +249,12 @@ static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
     return ok;
 }
 static WINAPI LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 1); }
-LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, m, w, l); }
+/* a builtin control's SendMessage: untranslated, and from user mode, as in Windows' user32 and comctl32 */
+LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    tt_window *win = tt_window_get(h);
+    return win && win->thread == tt_ensure_thread() ? send_same_thread(win, m, w, l, 3) : send_message(h, m, w, l);
+}
 /* Windows' set of messages below WM_USER whose parameters point at memory (Wine: message_pointer_flags).
  * PostMessage and PostThreadMessage refuse them always, SendNotifyMessage and SendMessageCallback for other
  * threads and processes (ERROR_MESSAGE_SYNC_ONLY): the pointed-at data would be gone or in another process. Between processes,
@@ -1366,10 +1371,8 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         /* (src: input, not a message a program posted) */
         if (src) sync_keys_from_input(m, src, (flags & PM_REMOVE) != 0);
         if (__builtin_expect(hooks, 0) && src && !hw) {
-            uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
-            cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu;
-            bool eaten = input_hook_eats(m, flags & PM_REMOVE, extra, &seen, &queued);
-            cur_input_src_device = pd; cur_input_src_origin = po;
+            bool eaten;
+            { input_src_scope scope(src); eaten = input_hook_eats(m, flags & PM_REMOVE, extra, &seen, &queued); }
             if (eaten) { if (queued) drop_input(&seen); continue; }
         }
         if (queued && (flags & PM_REMOVE)) drop_input(&seen);
@@ -1385,10 +1388,8 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
                 tt_imm_filter_key_msg(m);
         }
         if (__builtin_expect(hooks, 0)) {
-            uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
-            cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu;
+            input_src_scope scope(src);
             call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
-            cur_input_src_device = pd; cur_input_src_origin = po;
         }
         if (__builtin_expect(!dst, 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* the message is gone all the same */
         *dst = msg;
@@ -1420,6 +1421,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
     }
     return peek_message_w_slow(m, h, a, b, flags);
 }
+static void msg_wait_left(void *msg_waiting) { __atomic_sub_fetch((uint32_t *)msg_waiting, 1, __ATOMIC_RELEASE); }
 static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
@@ -1427,6 +1429,7 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
     if (!msg_hwnd_valid(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
     if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    tt::UnwindUndo on_unwind(&me->msg_waiting, msg_wait_left);   /* a longjmp out of a sent message's procedure */
     static __thread unsigned getmsg_spin_misses, getmsg_spin_skips;
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
@@ -1563,6 +1566,11 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     mw_mask = mask & 0xFFFF & ~QS_INTERNAL_; mw_available = (flags & 4 /* MWMO_INPUTAVAILABLE */) != 0;
     bool all = flags & 1 /* MWMO_WAITALL */, alertable = flags & 2 /* MWMO_ALERTABLE */;
     if (mw_mask) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    /* an exception out of an APC: the thread counted as waiting for messages for good */
+    tt::UnwindUndo on_unwind((void *)(uintptr_t)(saved_mask | (saved_avail ? 0x10000u : 0)), [](void *p) {
+        if (mw_mask) msg_wait_left(&tt_current()->msg_waiting);
+        mw_mask = (uint32_t)(uintptr_t)p & 0xFFFFu; mw_available = ((uintptr_t)p >> 16) != 0;
+    });
     uint64_t deadline = (ms == INFINITE || ms == 0) ? 0 : now_100ns() + (uint64_t)ms * 10000ull;
     DWORD r;
     for (;;) {
@@ -1711,6 +1719,7 @@ static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const 
         UINT_PTR id;
         DWORD time;
     } tc = { (void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam, m->hwnd, m->message, m->wParam, msg_time() };
+    if (!m->hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);   /* recorded: a thread's own timer leaves it, 0 is the result */
     DWORD code = 0;
     tt_seh_guard([](void *a) {
         TimerCall *c = (TimerCall *)a;
@@ -1723,10 +1732,47 @@ static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_xlate_slow(tt_win
 {
     return call_wndproc_from_nohook(w, msg, wp, lp, unicode, MAP_DISPATCH);
 }
+static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_ctx_slow(tt_window *w, UINT msg, WPARAM wp, LPARAM lp) { return call_proc_in_ctx(w, w->proc, w->hwnd, msg, wp, lp); }
 static WINAPI __attribute__((noinline, cold)) void dispatch_paint_validate_slow(HWND hwnd)
 {
     tt_window *w = tt_window_get(hwnd);
     if (w && (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE))) erase_now(hwnd);   /* no BeginPaint: send pending NC/erase, keep client invalid */
+}
+static inline __attribute__((always_inline)) LRESULT dispatch_call(tt_window *w, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
+{
+    WNDPROC p = w->proc;
+    if (!p) return 0;
+    if (__builtin_expect(xlate_msg(msg), 0)) return dispatch_xlate_slow(w, msg, wp, lp, unicode);
+    uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
+    if (__builtin_expect((w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx) != saved, 0)) return dispatch_ctx_slow(w, msg, wp, lp);
+    LRESULT r = p(w->hwnd, msg, wp, lp);
+    thread_dpi_ctx = saved;
+    return r;
+}
+static WINAPI __attribute__((noinline)) LRESULT dispatch_input(tt_window *w, UINT msg, WPARAM wp, LPARAM lp, bool unicode, uint16_t src)
+{
+    input_src_scope scope(src);
+    return dispatch_call(w, msg, wp, lp, unicode);
+}
+/* the paint was handled, or an exception left the handler: the window asks for one again if it still needs it */
+static void dispatch_paint_done(void *hwnd)
+{
+    tt_window *w = tt_window_get((HWND)hwnd);
+    if (!w || !w->dispatching_paint || --w->dispatching_paint || !__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) || !w->thread) return;
+    if (struct tt_msgq *q = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE); q && q != &dead_queue) __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
+}
+static WINAPI __attribute__((noinline)) LRESULT dispatch_paint(tt_window *w, HWND hwnd, WPARAM wp, LPARAM lp)
+{
+    uint32_t seq = paint_seq;
+    LRESULT r = 0;
+    if (w->proc) {
+        w->dispatching_paint++;
+        tt::UnwindUndo on_unwind((void *)hwnd, dispatch_paint_done);
+        r = dispatch_call(w, WM_PAINT, wp, lp, true);
+        dispatch_paint_done((void *)hwnd);
+    }
+    if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);
+    return r;
 }
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
@@ -1750,43 +1796,10 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
         if (msg < 0x0400u && pointer_message_winapi(msg, wp, lp)) tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */);
         return 0;
     }
-    if (msg != WM_PAINT) {
-        uint16_t src = msg_src_take(m);
-        uint32_t prev_dev = cur_input_src_device, prev_org = cur_input_src_origin;
-        cur_input_src_device = src & 0xFFu;
-        cur_input_src_origin = (src >> 8) & 0xFFu;
-        LRESULT r = 0;
-        if (WNDPROC p = w->proc) {
-            if (__builtin_expect(xlate_msg(msg), 0)) {
-                r = dispatch_xlate_slow(w, msg, wp, lp, unicode);
-            } else {
-                uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
-                thread_dpi_ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
-                r = p(w->hwnd, msg, wp, lp);
-                thread_dpi_ctx = saved;
-            }
-        }
-        cur_input_src_device = prev_dev;
-        cur_input_src_origin = prev_org;
-        return r;
-    }
-    uint32_t seq = paint_seq;
-    LRESULT r = 0;
-    if (WNDPROC p = w->proc) {
-        uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
-        thread_dpi_ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
-        w->dispatching_paint++;
-        r = p(w->hwnd, msg, wp, lp);
-        if (tt_window *w2 = tt_window_get(hwnd); w2 && w2->dispatching_paint) {
-            if (--w2->dispatching_paint == 0 && __atomic_load_n(&w2->needs_paint, __ATOMIC_ACQUIRE) && w2->thread) {
-                if (struct tt_msgq *q = __atomic_load_n(&w2->thread->msgq, __ATOMIC_ACQUIRE); q && q != &dead_queue)
-                    __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
-            }
-        }
-        thread_dpi_ctx = saved;
-    }
-    if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);
-    return r;
+    if (msg == WM_PAINT) return dispatch_paint(w, hwnd, wp, lp);
+    uint16_t src = msg_src_take(m);
+    if (__builtin_expect(src | cur_input_src_device | cur_input_src_origin, 0)) return dispatch_input(w, msg, wp, lp, unicode, src);
+    return dispatch_call(w, msg, wp, lp, unicode);
 }
 WINAPI TT_NOSP LRESULT tt_user32::tt_DispatchMessageW(const MSG *m) { return dispatch_message(m, true); }
 static WINAPI TT_NOSP LRESULT tt_DispatchMessageA(const MSG *m) { return dispatch_message(m, false); }
