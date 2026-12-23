@@ -3437,12 +3437,9 @@ static WINAPI LONG tt_JetCreateIndexA(ULONG_PTR sesid, ULONG_PTR tableid, const 
     A2WOpt n(szIndexName);
     if (n.invalid) return JET_errInvalidParameter;
     if (cbKey && (!szKey || !tt_mem_readable(szKey, cbKey))) return JET_errInvalidParameter;
-    std::vector<WCHAR> wkey;
-    if (szKey && cbKey) {
-        wkey.resize(cbKey);
-        for (ULONG i = 0; i < cbKey; i++) wkey[i] = (WCHAR)(unsigned char)szKey[i];
-    }
-    return tt_JetCreateIndexW(sesid, tableid, n.get(), grbit, wkey.empty() ? nullptr : wkey.data(),
+    std::u16string wkey;
+    if (!tt_acp_to_u16(szKey, cbKey, wkey)) return JET_errInvalidParameter;
+    return tt_JetCreateIndexW(sesid, tableid, n.get(), grbit, wkey.empty() ? nullptr : (const WCHAR *)wkey.data(),
                               (ULONG)(wkey.size() * sizeof(WCHAR)), lDensity);
 }
 static WINAPI LONG tt_JetCreateIndex2W(ULONG_PTR sesid, ULONG_PTR tableid, void *pindexcreate, ULONG cIndexCreate)
