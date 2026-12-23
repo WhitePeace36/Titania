@@ -12,7 +12,7 @@
  * ones. The stream sink requests samples (MEStreamSinkRequestSample) to keep a few queued and
  * answers end-of-segment markers once everything before them was rendered.
  */
-#include "mf_attr.h"
+#include "mf_ext.h"
 #include "util/clock_sync.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -2527,8 +2527,6 @@ TT_GUID(MFAudioFormat_Dolby_DDPlus_s, 0xa7fb87af, 0x2d02, 0x42fb, 0xa4, 0xd4, 0x
 TT_GUID(MFAudioFormat_ADTS_s, 0x00001600, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 TT_GUID(MFVideoFormat_H263_s, 0x33363248, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 
-enum ArchiveKind { ARCHIVE_MPEG4, ARCHIVE_FMPEG4, ARCHIVE_3GP, ARCHIVE_MP3, ARCHIVE_AC3, ARCHIVE_ADTS, ARCHIVE_WAVE };
-
 UINT archive_u32(IMFAttributes_ *a, const GUID &k, UINT def)
 {
     UINT v = 0;
@@ -3985,13 +3983,15 @@ static bool mf_com_ready()
     return tt_mf_started() || tt_com_apartment() >= 0;
 }
 
-HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
+}   /* namespace */
+
+HRESULT tt_mfx_create_av_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, bool types_required, IMFMediaSink_ **out)
 {
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    /* Win11: every refusal leaves *out as it was */
     if (!bs) return E_POINTER;
-    if (!video && !audio) return E_INVALIDARG;   /* Win11: like the NULL stream, *out stays as it was */
-    *out = nullptr;
+    if (types_required && !video && !audio) return E_INVALIDARG;
     if (video && !archive_type_supported(kind, MFMediaType_Video, video)) return MF_E_INVALIDMEDIATYPE;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
@@ -4001,33 +4001,31 @@ HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaTyp
     return S_OK;
 }
 
-HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *audio, bool audio_required, IMFMediaSink_ **out)
+static HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *audio, bool audio_required, IMFMediaSink_ **out)
 {
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out) return E_POINTER;
-    if (!bs && kind == ARCHIVE_MP3) { tt_raise_av(); return E_INVALIDARG; }   /* Win11: the stream is used unchecked */
     *out = nullptr;
-    if (!bs) return kind == ARCHIVE_WAVE ? E_POINTER : E_INVALIDARG;
-    if (audio_required && !audio) return kind == ARCHIVE_WAVE ? E_POINTER : E_INVALIDARG;
+    if (!bs && kind == ARCHIVE_MP3) tt_raise_av();   /* Win11: the stream is used unchecked */
+    if (!bs || (audio_required && !audio)) return kind == ARCHIVE_ADTS ? E_INVALIDARG : E_POINTER;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
     sink->add_fixed_stream(MFMediaType_Audio, audio, kind == ARCHIVE_WAVE ? 1 : 0);
     *out = sink;
     return S_OK;
 }
-}   /* namespace */
 
 static WINAPI HRESULT tt_MFCreateMPEG4MediaSink(IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
 {
-    return create_av_archive_sink(ARCHIVE_MPEG4, bs, video, audio, out);
+    return tt_mfx_create_av_sink(ARCHIVE_MPEG4, bs, video, audio, true, out);
 }
 static WINAPI HRESULT tt_MFCreateFMPEG4MediaSink(IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
 {
-    return create_av_archive_sink(ARCHIVE_FMPEG4, bs, video, audio, out);
+    return tt_mfx_create_av_sink(ARCHIVE_FMPEG4, bs, video, audio, true, out);
 }
 static WINAPI HRESULT tt_MFCreate3GPMediaSink(IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
 {
-    return create_av_archive_sink(ARCHIVE_3GP, bs, video, audio, out);
+    return tt_mfx_create_av_sink(ARCHIVE_3GP, bs, video, audio, true, out);
 }
 static WINAPI HRESULT tt_MFCreateMP3MediaSink(IMFByteStream_ *bs, IMFMediaSink_ **out)
 {
