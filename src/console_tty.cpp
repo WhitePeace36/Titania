@@ -49,12 +49,12 @@ class Lock {
     tt_console_tty *const t;
     sigset_t mask;
 public:
+    const uint32_t me = (uint32_t)getpid();
     explicit Lock(tt_console_shm *s) : t(&s->tty)
     {
         sigset_t all;
         sigfillset(&all);
         pthread_sigmask(SIG_BLOCK, &all, &mask);
-        const uint32_t me = (uint32_t)getpid();
         for (int tries = 1;; tries++) {
             uint32_t v = 0;
             if (__atomic_compare_exchange_n(&t->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
@@ -66,30 +66,30 @@ public:
     }
     ~Lock()
     {
-        uint32_t v = (uint32_t)getpid();
+        uint32_t v = me;
         __atomic_compare_exchange_n(&t->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         pthread_sigmask(SIG_SETMASK, &mask, nullptr);
     }
     Lock(const Lock &) = delete;
     Lock &operator=(const Lock &) = delete;
 };
-/* the strongest claim, of the other processes alone (others) or of all */
-uint32_t claimed(tt_console_tty *t, bool others)
+/* the strongest claim of all processes but skip */
+uint32_t claimed(tt_console_tty *t, uint32_t skip)
 {
     uint32_t best = TT_TTY_NONE;
     for (uint64_t &c : t->claims) {
         uint64_t v = __atomic_load_n(&c, __ATOMIC_ACQUIRE);
         const uint32_t pid = (uint32_t)(v >> 32), what = (uint32_t)v;
-        if (what <= best || (others && pid == (uint32_t)getpid())) continue;
+        if (what <= best || pid == skip) continue;
         if (alive(pid)) best = what;
         else __atomic_compare_exchange_n(&c, &v, (uint64_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
     return best;
 }
 /* false: the slots are full */
-bool set_claim(tt_console_tty *t, uint32_t what)
+bool set_claim(tt_console_tty *t, uint32_t pid, uint32_t what)
 {
-    const uint64_t me = (uint64_t)(uint32_t)getpid() << 32;
+    const uint64_t me = (uint64_t)pid << 32;
     for (uint64_t &c : t->claims)
         if ((__atomic_load_n(&c, __ATOMIC_ACQUIRE) & ~0xFFFFFFFFull) == me) {
             __atomic_store_n(&c, what ? me | what : 0, __ATOMIC_RELEASE);
@@ -114,7 +114,9 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
     const DWORD mode = __atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE);
     if (!(mode & PROCESSED_INPUT)) t->c_lflag &= ~(tcflag_t)ISIG;
     if (what == TT_TTY_WATCH || what >= TT_TTY_KEYS) t->c_cc[VSUSP] = _POSIX_VDISABLE;   /* Ctrl+Z is a character, the end of input */
-    if (what == TT_TTY_LINE || (!what && (mode & LINE_INPUT))) {         /* the terminal edits the line */
+    /* the terminal edits the line. Not what is typed ahead without echo: whether that is shown is decided by the read that
+     * takes it (sweep158 echo.typed_ahead.echo_off_while_typing.*) */
+    if (what == TT_TTY_LINE || (!what && (mode & LINE_INPUT) && (mode & ECHO_INPUT))) {
         t->c_lflag |= ICANON | ECHO;
         t->c_iflag |= ICRNL;
         if (!(mode & LINE_INPUT) || !(mode & ECHO_INPUT)) t->c_lflag &= ~(tcflag_t)ECHO;
@@ -125,35 +127,46 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
     }
 }
 int held() { int n = 0; return ioctl(0, FIONREAD, &n) || n < 0 ? 0 : n; }   /* bytes; in canonical mode of whole lines */
-bool set_mode(tt_console_tty *t, const struct termios *m)
+bool raw(const struct termios &t) { return !(t.c_lflag & (ICANON | ECHO)); }
+int test_wait_ms;                              /* test hook: bytes come between the change of the mode and the count */
+uint32_t count(tt_console_tty *t, bool to_raw, uint32_t before)
 {
-    struct termios old;
-    if (tcgetattr(0, &old) || tcsetattr(0, TCSANOW, m)) return false;
-    /* what was typed in raw mode is neither shown nor edited yet: the reader of a line does that */
-    const bool was = !(old.c_lflag & (ICANON | ECHO)), is = !(m->c_lflag & (ICANON | ECHO));
-    if (!was && is) t->edited = (uint32_t)held();
-    if (was && !is) t->typed = (uint32_t)held();
+    if (test_wait_ms) { const struct timespec w = { test_wait_ms / 1000, test_wait_ms % 1000 * 1000000L }; nanosleep(&w, nullptr); }
+    const uint32_t n = (uint32_t)held();
+    if (!to_raw) { t->typed = before; t->late = n > before ? n - before : 0; }
+    else if (!n || n != t->typed + t->late) t->edited = n;   /* (the same: what was typed in raw mode the last time is still there) */
+    return n;
+}
+bool set_mode(tt_console_tty *t, const struct termios &now, const struct termios &m)
+{
+    if (!memcmp(&now, &m, sizeof m)) return true;
+    const uint32_t before = raw(now) && !raw(m) ? (uint32_t)held() : 0;
+    if (tcsetattr(0, TCSANOW, &m)) return false;
+    if (raw(now) != raw(m)) count(t, raw(m), before);
     return true;
 }
 /* the mode for what all processes claim now; Lock held. false: not our terminal, or not now */
 bool apply(tt_console_shm *s)
 {
     tt_console_tty *t = &s->tty;
-    const uint32_t what = claimed(t, false);
+    const uint32_t what = claimed(t, 0);
     const bool back = plain(s, what);
     if (back && !t->ours) return true;
-    if (!tt_tty_fg() || (!t->ours && tcgetattr(0, &t->user))) return false;
+    struct termios now = {};
+    if (!tt_tty_fg() || tcgetattr(0, &now)) return false;
+    if (!t->ours) t->user = now;
     struct termios m = t->user;
     if (!back) adapt(s, what, &m);
     t->ours = 1;
-    if (!set_mode(t, &m)) return false;
+    if (!set_mode(t, now, m)) return false;
     t->ours = !back;
     return true;
 }
 /* the user's mode, whatever is claimed; Lock held */
 void give_back(tt_console_shm *s)
 {
-    if (s->tty.ours && tt_tty_fg() && set_mode(&s->tty, &s->tty.user)) s->tty.ours = 0;
+    struct termios now = {};
+    if (s->tty.ours && tt_tty_fg() && !tcgetattr(0, &now) && set_mode(&s->tty, now, s->tty.user)) s->tty.ours = 0;
 }
 void raise_default(int sig)
 {
@@ -218,6 +231,8 @@ void tt_tty_bind(int fd)
     void *m = mmap(view, HEAD, PROT_READ | PROT_WRITE, MAP_SHARED | (view ? MAP_FIXED : 0), fd, 0);
     if (m == MAP_FAILED) return;
     view = (tt_console_shm *)m;
+    const char *hooks = getenv("TITANIA_TEST_HOOKS"), *ms = getenv("TITANIA_TEST_TTY_WAIT");
+    test_wait_ms = hooks && *hooks == '1' && ms ? atoi(ms) : 0;
     __atomic_store_n(&bound, true, __ATOMIC_RELEASE);
 }
 bool tt_tty_bound(void) { return __atomic_load_n(&bound, __ATOMIC_ACQUIRE); }
@@ -228,22 +243,49 @@ bool tt_tty_claim(uint32_t what)
     if (!s) return false;
     tt_tty_signals();
     Lock l(s);
-    if (!console() || !set_claim(&s->tty, what)) return false;           /* (the process ends) */
+    if (!console() || !set_claim(&s->tty, l.me, what)) return false;     /* (the process ends) */
     if (apply(s)) return true;
-    if (what) set_claim(&s->tty, TT_TTY_NONE);
+    if (what) set_claim(&s->tty, l.me, TT_TTY_NONE);
     return false;
 }
-/* does another process of the console read the terminal? What is typed is for that read */
-bool tt_tty_others(void) { tt_console_shm *s = console(); return s && claimed(&s->tty, true) >= TT_TTY_ASK; }
-/* n bytes were read (0: all are gone). How many of them, at the end, were typed in raw mode? */
-size_t tt_tty_took(size_t n)
+/* Is there something typed that no other process reads, also in a line that is not finished yet? Only raw mode shows that, and
+ * it stays until this process reads: who looks once looks again, and conhost shows what is typed when it is read, not before
+ * (sweep158 echo.typed_ahead.echo_on_while_typing.*) */
+bool tt_tty_look(void)
 {
     tt_console_shm *s = console();
-    if (!s || !(__atomic_load_n(&s->tty.typed, __ATOMIC_ACQUIRE) | __atomic_load_n(&s->tty.edited, __ATOMIC_ACQUIRE))) return 0;
+    if (!s) return false;
+    tt_tty_signals();
     Lock l(s);
-    const size_t edited = s->tty.edited, typed = s->tty.typed;
-    s->tty.edited = s->tty.typed = 0;
-    return typed > edited && n > edited ? n - edited : 0;
+    tt_console_tty *t = &s->tty;
+    struct termios now = {};
+    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || !tt_tty_fg() || tcgetattr(0, &now)) return false;
+    if (!raw(now)) {
+        if (!set_claim(t, l.me, TT_TTY_LOOK)) return false;
+        if (!apply(s)) { set_claim(t, l.me, TT_TTY_NONE); return false; }
+    }
+    return held() > 0;
+}
+/* does another process of the console read the terminal? What is typed is for that read */
+bool tt_tty_others(void) { tt_console_shm *s = console(); return s && claimed(&s->tty, (uint32_t)getpid()) >= TT_TTY_ASK; }
+/* n bytes were read (0: all are gone), in the mode for a line or in raw mode. How many of them, at the end, were typed in raw
+ * mode? The terminal ends an edited line with '\n', a key is '\r': that says it of what came while the mode changed.
+ * shortcut: other keys that came in the moment after a change to raw mode are not shown; the terminal cannot tell */
+size_t tt_tty_took(const char *b, size_t n, bool line)
+{
+    tt_console_shm *s = console();
+    tt_console_tty *t = s ? &s->tty : nullptr;
+    if (!t || !(__atomic_load_n(&t->typed, __ATOMIC_ACQUIRE) | __atomic_load_n(&t->edited, __ATOMIC_ACQUIRE) | __atomic_load_n(&t->late, __ATOMIC_ACQUIRE))) return line ? 0 : n;
+    Lock l(s);
+    size_t edited = t->edited < n ? t->edited : n;
+    const size_t typed = t->typed, late = t->late;
+    t->edited -= n && !line ? (uint32_t)edited : t->edited;
+    t->typed = t->late = 0;
+    if (const char *key = n ? (const char *)memchr(b, '\r', edited) : nullptr) {
+        const char *end = (const char *)memrchr(b, '\n', (size_t)(key - b));
+        edited = end ? (size_t)(end + 1 - b) : 0;
+    }
+    return !line || typed > edited || (late && n && b[n - 1] != '\n') ? n - edited : 0;
 }
 /* SetConsoleMode: what is typed from now on is shown or not (bug: only a read changed that) */
 void tt_tty_mode_changed(void)
@@ -269,7 +311,7 @@ void tt_console_exit(void)
             if (__atomic_compare_exchange_n(&p, &v, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) || !v) continue;
             if (s->tty.ours && last && alive(v)) last = false;
         }
-        set_claim(&s->tty, TT_TTY_NONE);
+        set_claim(&s->tty, l.me, TT_TTY_NONE);
         const pid_t job = getpgrp();
         if (last || (job == getpid() && getpgid(getppid()) != job)) give_back(s);
         else apply(s);

@@ -971,14 +971,14 @@ struct AnsiBuf {
     AnsiBuf &operator=(const AnsiBuf &) = delete;
 };
 /* non-throwing ANSI -> UTF-16 conversion; caps at MAX_ANSI_CONVERT so n == UINT32_MAX can never wrap or OOM */
-bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out)
+bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out, unsigned cp = tt_console_cp(true))
 {
     out->data = nullptr; out->len = 0;
     if (!n || !s) return true;
     if (n > MAX_ANSI_CONVERT) n = MAX_ANSI_CONVERT;
     WCHAR *w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
     if (!w) return false;
-    int k = tt_mb_to_utf16(tt_console_cp(true), s, (int)n, w, (int)(n + 1));
+    int k = tt_mb_to_utf16(cp, s, (int)n, w, (int)(n + 1));
     out->data = w;
     out->len = k > 0 ? (size_t)k : 0;
     return true;
@@ -991,7 +991,7 @@ template <class F> bool stream_text(F find, const char *s, size_t n, AnsiBuf *ou
     const bool rest = __atomic_load_n(&rests, __ATOMIC_RELAXED);
     if (!n || (!rest && (uint8_t)s[n - 1] < 0x80)) return from_ansi_safe(s, n, out);   /* (such a byte ends or is a character) */
     const unsigned cp = tt_console_cp(true);
-    if (!rest && !tt_mb_tail(cp, s, n)) return from_ansi_safe(s, n, out);
+    if (!rest && !tt_mb_tail(cp, s, n)) return from_ansi_safe(s, n, out, cp);
     std::string t(s, n);                       /* (the program's memory is not read under lock) */
     {
         tt::ScopedLock l(lock);
@@ -1007,7 +1007,7 @@ template <class F> bool stream_text(F find, const char *s, size_t n, AnsiBuf *ou
             t.resize(t.size() - cut);
         }
     }
-    return from_ansi_safe(t.data(), t.size(), out);
+    return from_ansi_safe(t.data(), t.size(), out, cp);
 }
 
 }   /* namespace */
@@ -1846,9 +1846,8 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 }
 static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
 {
-    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t len = 0;
-    if (!tt_safe_strnlen(t, 1, 65536, &len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!t || !tt_safe_strnlen(t, 1, 65536, &len)) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }   /* sweep148 con3.SetConsoleTitleA.* */
     AnsiBuf w;
     if (!from_ansi_safe(t, len, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     WCHAR copy[1024];
@@ -2014,14 +2013,18 @@ bool tt_console_cp_io(bool output, UINT *get, const UINT *set)
 void tt_console_echo(const WCHAR *s, size_t n)
 {
     if (!s || !n) return;
-    if (tt_pcon_out_fd() < 0) {
-        const int fd = isatty(1) ? 1 : isatty(2) ? 2 : 0;   /* (output redirected: the terminal of stdin) */
-        if (!isatty(fd)) return;
+    const bool pcon = tt_pcon_out_fd() >= 0;
+    const int fd = isatty(1) ? 1 : isatty(2) ? 2 : 0;   /* (output redirected: the terminal of stdin) */
+    if (!pcon && isatty(fd)) {
         extern __thread bool tt_console_raw;
         tt::U8 u(s, (int)n);
         const size_t len = u ? strlen(u) : 0;
-        for (size_t off = 0; off < len;) {
-            const ssize_t r = write(fd, u + off, len - off);
+        std::string t(u ? (const char *)u : "", len);
+        struct termios m;
+        if (!tcgetattr(fd, &m) && (m.c_oflag & OPOST) && (m.c_oflag & ONLCR))   /* the terminal writes the '\r', as for its own echo */
+            for (size_t i; (i = t.find("\r\n")) != std::string::npos;) t.erase(i, 1);
+        for (size_t off = 0; off < t.size();) {
+            const ssize_t r = write(fd, t.data() + off, t.size() - off);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return;
             off += (size_t)r;
@@ -2033,7 +2036,11 @@ void tt_console_echo(const WCHAR *s, size_t n)
     }
     tt::ScopedLock l(lock);
     Buffer *b = active ? active : primary(-1);
-    if (b) pcon_write_console(b, s, n);
+    if (!b) return;
+    if (pcon) { pcon_write_console(b, s, n); return; }
+    int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+    put_text(b, s, n, &x0, &y0, &x1, &y1);     /* no terminal at all (bug: the echo was in no buffer; sweep158 echo.*) */
+    shm_push(b);
 }
 void tt_console_sess_release(tt_console_sess *s)
 {

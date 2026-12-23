@@ -69,6 +69,8 @@ std::vector<WCHAR> line_cur;                   /* the line being typed: all line
 size_t line_init;                              /* its first characters are a reader's nInitialChars */
 std::string mb_rem;                            /* bytes of a character that did not fit a ReadFile/ReadConsoleA buffer */
 std::deque<INPUT_RECORD_> ansi_rem;            /* the same for the records of ReadConsoleInputA (a record holds one byte) */
+std::deque<INPUT_RECORD_> ansi_peek;           /* PeekConsoleInputA(1) twice on one character: 82, then A0 (sweep148
+                                                * con2.cp932.kana.PeekConsoleInputA_1). A read starts at its first byte */
 std::string pending;                           /* terminal bytes not yet complete as a key */
 volatile sig_atomic_t resized;
 void efd_signal(int fd) { uint64_t one = 1; ssize_t r; do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR); }
@@ -229,8 +231,6 @@ int parse_escape(const std::string &s, size_t i)
     return (int)(j - i + 1);                                              /* unknown sequence: consumed, no key */
 }
 }   /* namespace */
-/* console_output.cpp: terminal bytes read while asking for the cursor position belong to the input */
-void tt_console_input_unread(const char *bytes, size_t n) { QueueLock l; pending.append(bytes, n); }
 namespace {
 /* ConPTY VT100 input parser: emits Win10/11 KEY_EVENT records (including synthesized modifier key-downs/ups) */
 static void push_pcon_key(WCHAR ch, WORD vk, DWORD ctrl)
@@ -449,7 +449,35 @@ void take_pending_text(bool line)
     for (WCHAR c : w) queue.push_back(char_record(line && c == '\n' ? (WCHAR)'\r' : c, line ? SHOWN : 0));
     pending.erase(0, end);
 }
+bool vt_input() { return !is_pcon() && (tt_console_input_mode() & ENABLE_VIRTUAL_TERMINAL_INPUT); }
+void take_pending(bool line, bool flush)
+{
+    if (pending.empty()) return;
+    if (line || vt_input()) take_pending_text(line);
+    else parse_pending(flush);
+}
+/* a line, or its beginning, that was typed ahead and is read as keys: the terminal edited and echoed it (bug: shown twice) */
+void take_shown(const char *b, size_t n)
+{
+    if (!n) return;
+    const size_t at = queue.size();
+    pending.append(b, n);
+    if (vt_input()) take_pending_text(true);
+    else parse_pending(true);
+    for (size_t i = at; i < queue.size(); i++) queue[i].pad = SHOWN;
+}
 }   /* namespace */
+/* console_output.cpp: what was typed while it asked for the cursor position. It read that in raw mode: keys, which a line read
+ * edits and shows (bug: Backspace was a character of the line, and nothing was shown) */
+void tt_console_input_unread(const char *bytes, size_t n)
+{
+    QueueLock l;
+    const size_t shown = n - tt_tty_took(bytes, n, false);
+    take_shown(bytes, shown);
+    pending.append(bytes + shown, n - shown);
+    take_pending(false, false);
+    publish_locked();
+}
 void tt_console_input_signal(void)             /* async-signal-safe */
 {
     int saved = errno;
@@ -518,14 +546,9 @@ void pass_on()
     if (!readers.empty()) efd_signal(readers.front()->efd);
     else if (queue.empty() && any_waited()) watch_kick();
 }
-void take_pending(bool line, bool flush)
-{
-    if (pending.empty()) return;
-    const bool vt = !is_pcon() && (tt_console_input_mode() & ENABLE_VIRTUAL_TERMINAL_INPUT);
-    if (line || vt) take_pending_text(line);
-    else parse_pending(flush);
-}
-bool input_there(int fd) { short rev = 0; return tt_poll_fd_eintr(fd, POLLIN, 0, &rev) > 0 && (rev & POLLIN); }
+constexpr short GONE = POLLHUP | POLLERR | POLLNVAL;   /* the terminal was closed: the end of the input, which no wait may miss */
+short polled(int fd) { short rev = 0; return tt_poll_fd_eintr(fd, POLLIN, 0, &rev) > 0 ? rev : (short)0; }
+bool input_there(int fd) { return polled(fd) & POLLIN; }
 /* Moves what the terminal has to the queue. A read r waits for it, or for r->efd; without r it is only a look. Called and
  * returns with qlock held, not across the wait; only the one thread that claims fd0_busy reads fd 0. false:
  * CancelSynchronousIo or CancelIoEx ended the wait */
@@ -539,9 +562,10 @@ bool pump_locked(Read *r)
     if (r && !queue.empty()) return true;
     const bool pcon = is_pcon(), drive = !fd0_busy;
     const int rfd = pcon ? tt_pcon_in_fd() : 0;
+    if (!r && !pcon && !headless() && !(drive && tt_tty_look())) return true;   /* (most looks find nothing) */
     /* a background process leaves the keys to the shell; a read of text stops it (SIGTTIN), as any program's */
-    const bool fg = pcon || headless() || tt_tty_fg();
-    const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || (r && r->text)))) && (r || !tt_tty_others());
+    const bool fg = pcon || headless() || !r || tt_tty_fg();
+    const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || r->text)));
     if (!term && !r) return true;
     if (r && fd0_busy && fd0_watch) watch_kick();   /* (it passes the terminal on) */
     if (drive) { fd0_busy = true; fd0_watch = false; fd0_thread = r ? r->thread : nullptr; }
@@ -559,7 +583,7 @@ bool pump_locked(Read *r)
     const bool cancelled = pr < 0 && errno == ECANCELED;
     std::string chunk;
     bool ended = false;
-    size_t keys = 0;                           /* bytes typed in raw mode, although this is a line */
+    size_t shown = 0;                          /* bytes that the terminal edited and echoed; the others were typed in raw mode */
     if (term && pr > 0) {
         ssize_t n = -1;
         if (pf[0].revents & POLLIN) {
@@ -572,14 +596,15 @@ bool pump_locked(Read *r)
                 if ((!pcon && (!is_tty || line)) || !input_there(rfd)) break;
             }
         }
-        if (is_tty && !chunk.empty()) keys = tt_tty_took(chunk.size());
-        ended = chunk.empty() && ((n == 0 && (!is_tty || line)) || (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL)));
+        shown = is_tty && !chunk.empty() ? chunk.size() - tt_tty_took(chunk.data(), chunk.size(), line) : line ? chunk.size() : 0;
+        ended = chunk.empty() && ((n == 0 && (!is_tty || line)) || (pf[0].revents & GONE));
     }
 
     pthread_mutex_lock(&qlock);
     if (r) efd_drain(r->efd);
     if (r && drive && pr > 0 && (pf[nfds - 1].revents & POLLIN)) efd_drain(wake);
-    pending.append(chunk, 0, line ? chunk.size() - keys : std::string::npos);
+    if (line) pending.append(chunk, 0, shown);
+    else { take_shown(chunk.data(), shown); pending.append(chunk, shown); }
     if (term) __atomic_store_n(&ready, 0u, __ATOMIC_SEQ_CST);
     if (pcon) parse_pending(false);
     const bool need_esc_wait = !line && (pcon ? pcon_has_incomplete_esc(pending) : (pending.size() == 1 && pending[0] == 0x1B));
@@ -596,7 +621,7 @@ bool pump_locked(Read *r)
         if (n > 0) pending.append(buf, (size_t)n);
     }
     if (!cancelled) take_pending(line, true);
-    if (line && keys) { pending.append(chunk, chunk.size() - keys, std::string::npos); take_pending(false, true); }
+    if (line && shown < chunk.size()) { pending.append(chunk, shown); take_pending(false, true); }
     window_event_if_resized();
     if (is_tty) tt_tty_claim(TT_TTY_NONE);
     if (drive) { fd0_busy = fd0_watch = false; fd0_thread = nullptr; }
@@ -614,6 +639,7 @@ bool read_wait(Read &r, DWORD *err)
     tt_sio_on on(r.obj);
     r.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (r.efd < 0) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    /* on purpose: CloseHandle does not wait for this read (sweep148 con2.cancelled_line_read.CloseHandle.ReadConsoleW hangs) */
     readers.push_back(&r);
     while (!r.done && pump_locked(&r)) serve_readers();
     close(r.efd);
@@ -632,12 +658,9 @@ bool look_for_wait()
     take_pending(false, true);
     bool there = false;
     const bool pcon = is_pcon();
-    if (queue.empty() && (!fd0_busy || fd0_watch) && (pcon || (!headless() && tt_tty_fg())) && !tt_tty_others()) {
-        there = input_there(pcon ? tt_pcon_in_fd() : 0);
-        if (!there && !pcon && !fd0_busy && tt_tty_claim(TT_TTY_LOOK)) {   /* (a line being typed is seen in raw mode alone) */
-            there = input_there(0);
-            tt_tty_claim(TT_TTY_NONE);
-        }
+    if (queue.empty() && (!fd0_busy || fd0_watch) && !headless()) {
+        const short rev = polled(pcon ? tt_pcon_in_fd() : 0);
+        there = pcon ? rev & POLLIN : (rev & GONE) || tt_tty_look();   /* (a terminal that is gone has no foreground) */
     }
     __atomic_store_n(&ready, (uint32_t)there, __ATOMIC_SEQ_CST);
     return there || !queue.empty();
@@ -654,7 +677,7 @@ void *watch_main(void *)
             QueueLock l;
             if (any_waited() && readers.empty() && !fd0_busy) {
                 if (look_for_wait()) {         /* (or it came just before the wait began) */
-                    publish_locked();
+                    if (!queue.empty()) publish_locked();   /* (it kicks this thread for an empty one: no pause below) */
                     wake_due = true;
                     if (queue.empty()) ms = 100;   /* another process may take it while a wait for all objects goes on */
                 } else if (is_pcon() || (!headless() && tt_tty_fg())) {
@@ -669,17 +692,16 @@ void *watch_main(void *)
         bool theirs;
         {
             QueueLock l;
-            theirs = pf[1].revents && ((pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) || tt_tty_others());
-            if ((pf[1].revents & POLLIN) && !theirs) {
+            theirs = pf[1].revents && !(pf[1].revents & GONE) && tt_tty_others();
+            if (pf[1].revents && !theirs) {
                 __atomic_store_n(&ready, 1u, __ATOMIC_SEQ_CST);
                 wake_due = true;
             }
-            tt_tty_claim(TT_TTY_NONE);
+            tt_tty_claim(TT_TTY_LOOK);
             fd0_busy = fd0_watch = false;
             if (!readers.empty()) pass_on();
         }
-        /* another process reads what came; or the terminal is gone */
-        if (theirs) tt_poll_fd_eintr(watch_efd, POLLIN, pf[1].revents & POLLIN ? 20 : -1);
+        if (theirs) tt_poll_fd_eintr(watch_efd, POLLIN, 20);   /* another process reads what came */
     }
     return nullptr;
 }
@@ -727,17 +749,18 @@ void take_events(Records &out, DWORD n, bool remove, bool ansi)
 {
     size_t taken = 0;
     if (ansi) {
-        std::deque<INPUT_RECORD_> a = ansi_rem;
+        std::deque<INPUT_RECORD_> a = remove || ansi_peek.empty() ? ansi_rem : ansi_peek;
         for (; a.size() < n && taken < queue.size(); taken++) append_ansi(a, queue[taken]);
         out.n = a.size() < n ? a.size() : n;
         out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
-        if (remove) ansi_rem.assign(a.begin() + (ptrdiff_t)out.n, a.end());
+        if (remove || taken) (remove ? ansi_rem : ansi_peek).assign(a.begin() + (ptrdiff_t)out.n, a.end());
     } else {
         out.n = taken = queue.size() < n ? queue.size() : n;
         if (taken > sizeof out.few / sizeof *out.few) out.many.assign(queue.begin(), queue.begin() + (ptrdiff_t)taken);
         else std::copy_n(queue.begin(), taken, out.few);
     }
     for (INPUT_RECORD_ *p = out.many.empty() ? out.few : out.many.data(), *e = p + out.n; p < e; p++) p->pad = 0;
+    if (remove || !ansi) ansi_peek.clear();
     if (remove) queue.erase(queue.begin(), queue.begin() + (ptrdiff_t)taken);
     publish_locked();
 }
@@ -756,13 +779,17 @@ struct EventRead : Read {                      /* ReadConsoleInput */
 BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
 {
     tt_object *obj = nullptr;
-    if (!input_handle(h, remove, remove ? &obj : nullptr)) return tt_console_report(got, 0, FALSE);
+    const bool bad = n && ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf));
+    if (!input_handle(h, remove, remove ? &obj : nullptr)) {
+        if (!remove && !h && bad) tt_set_last_error(ERROR_NOACCESS);   /* (sweep148 con3.PeekConsoleInputW.null_handle.*; ReadConsoleInputW: 6) */
+        return tt_console_report(got, 0, FALSE);
+    }
     Records out;
     DWORD err = 0;
     {
         tt::Ref o(obj);                        /* (gone before a bad pointer raises) */
         if (!n) {}                             /* (success with a null buffer too: sweep118 296-302) */
-        else if ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf)) err = ERROR_NOACCESS;
+        else if (bad) err = ERROR_NOACCESS;
         else {
             QueueLock l;
             if (remove) {
@@ -801,7 +828,7 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 /* qlock held */
 static void forget_input()
 {
-    queue.clear(); line_rem.clear(); mb_rem.clear(); ansi_rem.clear(); pending.clear();
+    queue.clear(); line_rem.clear(); mb_rem.clear(); ansi_rem.clear(); ansi_peek.clear(); pending.clear();
     __atomic_store_n(&ready, 0u, __ATOMIC_SEQ_CST);
 }
 static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
@@ -809,7 +836,7 @@ static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
     if (!input_handle(h)) return FALSE;
     QueueLock l;
     forget_input();
-    if (!is_pcon() && !headless() && tt_tty_fg()) { tcflush(0, TCIFLUSH); tt_tty_took(0); }
+    if (!is_pcon() && !headless() && tt_tty_fg()) { tcflush(0, TCIFLUSH); tt_tty_took(nullptr, 0, false); }
     publish_locked();
     return TRUE;
 }
@@ -968,7 +995,9 @@ struct TextRead : Read {
     bool run(DWORD *err)
     {
         if (read_wait(*this, err)) return true;
-        if (mode & ENABLE_LINE_INPUT) {   /* what was typed stays for the next read */
+        /* what was typed stays for the next read. On purpose: conhost goes on with the cancelled read, which swallows the next
+         * line (sweep148 con2.cancelled_line_read.*) */
+        if (mode & ENABLE_LINE_INPUT) {
             for (size_t i = line_cur.size(); i > line_init; i--) queue.push_front(char_record(line_cur[i - 1], SHOWN));
             line_cur.clear(); line_init = 0;
             serve_readers();
@@ -992,7 +1021,7 @@ struct ByteRead : TextRead {
         out = mb_rem.substr(0, n);
         mb_rem.erase(0, out.size());
         const bool rest = !line_rem.empty();
-        size_t at = 0;
+        size_t at = 0, characters = 0;
         while (out.size() < n) {
             WCHAR w[2]; int wn = 1; bool shown; DWORD state;
             if (rest) {
@@ -1002,12 +1031,14 @@ struct ByteRead : TextRead {
             } else if ((mode & ENABLE_LINE_INPUT) || !pop_char(w, &shown, &state)) break;   /* (raw: each half of a pair for itself) */
             const std::string b = to_bytes(cp, w, wn);
             const size_t fits = b.size() < n - out.size() ? b.size() : n - out.size();
-            /* conhost goes on after the first half of a pair it cut: the second half follows as a character of its own */
-            at += fits < b.size() ? 1 : (size_t)wn;
+            at += (size_t)wn;
+            characters++;
             if (dbcs) out += b;
             else { out.append(b, 0, fits); mb_rem.assign(b, fits, std::string::npos); }
         }
-        if (rest) line_rem.erase(line_rem.begin(), line_rem.begin() + (ptrdiff_t)at);
+        /* conhost counts a pair as one when it could not give the whole line: the next read starts one too early for each, with
+         * its second half or the last character once more (sweep148 con2.utf8.emoji_abc.line.*) */
+        if (rest) line_rem.erase(line_rem.begin(), line_rem.begin() + (ptrdiff_t)(at == line_rem.size() && mb_rem.empty() ? at : characters));
         publish_locked();
         return true;
     }
@@ -1256,7 +1287,8 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
         r.run(&err);
         state = r.wake.state;
     }
-    if (err) { tt_set_last_error(err); return FALSE; }
+    /* a cancelled read succeeds without a character, in line and raw mode (sweep158 cancel.*.ReadConsoleW: 1/995/0) */
+    if (err) { tt_set_last_error(err); return err == 995 /* ERROR_OPERATION_ABORTED */; }
     if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
     if (ctl) ((CONSOLE_READCONSOLE_CONTROL_ *)ctl)->dwControlKeyState = state;
     if (nread) *nread = (DWORD)out.size();
@@ -1274,7 +1306,11 @@ static WINAPI BOOL tt_ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *nread, v
         *nread = 0;
     }
     const ssize_t r = tt_console_read_bytes(o.get(), buf, n, false);
-    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (r < 0) {
+        const DWORD err = tt_errno_to_win(errno);
+        tt_set_last_error(err);
+        return err == 995;                     /* (sweep158 cancel.*.ReadConsoleA: 1/995/0; ReadFile: 0/995) */
+    }
     if (nread) *nread = (DWORD)r;
     return TRUE;
 }

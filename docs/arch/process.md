@@ -304,8 +304,10 @@ because the input may be for another process of the console. What a read leaves 
 line, and the rest of the bytes of a character that did not fit (`mb_rem`).
 
 **The terminal's mode** (`src/console_tty.cpp`) belongs to all processes of the console. Each one notes in the console's shared
-memory what it does with the terminal (line read, key read, wait), and the mode follows from these notes and `SetConsoleMode`;
-no process restores what it found. The last process puts the user's mode back, and so does every end by a signal or a crash,
+memory what it does with the terminal (line read, key read, wait, or that it looked at the input), and the mode follows from these notes and `SetConsoleMode`;
+no process restores what it found. What is typed in raw mode is shown by the read that takes it, as conhost does; counters
+in the shared memory say which bytes the terminal showed already, and `TITANIA_TEST_TTY_WAIT` (with `TITANIA_TEST_HOOKS=1`)
+makes the moment between a change and the count longer. The last process puts the user's mode back, and so does every end by a signal or a crash,
 `SIGTSTP` before it stops, and the process a job control shell waits for. `SIGCONT` sets the console's mode again. Which
 descriptor a console handle has (0 input, 1 and 2 output) is its role; a child's inherited handle keeps it.
 

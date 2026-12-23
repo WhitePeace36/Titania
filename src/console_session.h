@@ -23,10 +23,13 @@ struct tt_console_tty {
     alignas(8) uint64_t claims[TT_CONSOLE_SHM_MAXPIDS];   /* atomic: pid << 32 | TT_TTY_* of a process that uses it */
     uint32_t lock;             /* atomic: pid of the process that changes the rest */
     uint32_t ours;             /* it has a mode of the console, not the user's */
-    uint32_t edited, typed;    /* atomic: bytes it held when it went to raw mode, and when it left that: the others are not shown yet */
+    /* atomic: bytes it held just after it went to raw mode, before it left that, and that came while it left: what was typed
+     * in raw mode is neither shown nor edited yet */
+    uint32_t edited, typed, late;
     struct termios user;       /* its mode before the first change */
 };
-/* the strongest one sets the mode. LOOK is a moment, ASK waits for the terminal's own answer: they read no program's input */
+/* the strongest one sets the mode. LOOK stays after a look at the input; ASK waits for the terminal's own answer: none up to it
+ * reads a program's input */
 enum : uint32_t { TT_TTY_NONE, TT_TTY_LOOK, TT_TTY_WATCH, TT_TTY_ASK, TT_TTY_KEYS, TT_TTY_LINE };
 
 struct tt_console_shm {
@@ -73,7 +76,8 @@ bool tt_tty_fg(void);
 void tt_tty_signals(void);
 bool tt_tty_claim(uint32_t what);
 bool tt_tty_others(void);
-size_t tt_tty_took(size_t n);
+bool tt_tty_look(void);
+size_t tt_tty_took(const char *bytes, size_t n, bool line);
 void tt_tty_mode_changed(void);
 void tt_console_exit(void);
 
