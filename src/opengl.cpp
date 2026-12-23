@@ -631,7 +631,8 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
         auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
         GLint max_db = 8;
         if (get_iv) get_iv(GL_MAX_DRAW_BUFFERS, &max_db);
-        if (n > max_db) { gl_set_pending_error(GL_INVALID_VALUE); return; }
+        GLenum mapped[32];   /* (OpenGL names 32 colour buffers) */
+        if (n > std::min(max_db, 32)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
         if (n == 0) {
             gl_sb_set_draw(GL_NONE);
             __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(0, bufs);
@@ -652,9 +653,8 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
         }
         if (front_cnt > 1) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
         gl_sb_set_draw(bufs[0] == GL_FRONT_LEFT ? GL_FRONT_LEFT : GL_NONE);
-        std::vector<GLenum> mapped((size_t)n);
-        for (GLsizei i = 0; i < n; i++) mapped[(size_t)i] = (bufs[i] == GL_FRONT_LEFT) ? GL_BACK_LEFT : bufs[i];
-        __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, mapped.data());
+        for (GLsizei i = 0; i < n; i++) mapped[i] = (bufs[i] == GL_FRONT_LEFT) ? GL_BACK_LEFT : bufs[i];
+        __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, mapped);
         return;
     }
     __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, bufs);
