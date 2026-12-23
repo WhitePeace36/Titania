@@ -710,10 +710,7 @@ enum { APT_STA = 0, APT_MTA = 1, APT_MAINSTA = 3 };
 static __thread int com_init;
 static __thread int com_apt = -1;
 static __thread tt::IUnknown *com_msg_filter;
-static __thread int com_rpc_call_depth;
 tt::IUnknown *tt_com_current_message_filter(void) { return com_msg_filter; }
-void tt_com_rpc_call_enter(void) { com_rpc_call_depth++; }
-void tt_com_rpc_call_leave(void) { if (com_rpc_call_depth > 0) com_rpc_call_depth--; }
 static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
 static int g_com_apt_count;     /* total threads with an active COM apartment (STA + MTA) */
 static bool main_sta_taken;
