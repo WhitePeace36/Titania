@@ -12,6 +12,8 @@ and its scratch directories are removed when it ends.
 
 An entry ends within LONG seconds; tests/long_entries.txt names the older ones that still take longer (it only gets shorter). Any
 other one is a FAIL. What counts is the time without the waiting for a processor (unloaded()), so a loaded computer changes little.
+Not measured: what does not come through this queue. That is everything with TITANIA_TEST_JOBS=1 (the default of run_tests.sh, also in
+GitHub's CI), and with more jobs the entries that run_tests.sh runs inline (par_serial_begin blocks, run_dxvk, remote_test).
 """
 import argparse
 import concurrent.futures
@@ -152,14 +154,17 @@ LONG = 5.0
 
 
 def queued(pid):
-    """{thread: (ns on a processor, ns waiting for one)} of the process and its descendants that live now."""
+    """{thread: (ns on a processor, ns waiting for one)} of the process and its descendants that live now. Not tt-kuser, the clock of
+    each Titania process: it wakes each ms and waits a little each time, more in all than the test, and nobody waits for it (bug: a test
+    that slept 8 s on a busy computer counted as 3 s)."""
     seen, todo = {}, [pid]
     while todo:
         p = todo.pop()
         try:
             for t in os.listdir(f'/proc/{p}/task'):
-                with open(f'/proc/{p}/task/{t}/schedstat') as f:
-                    seen[t] = [int(x) for x in f.read().split()[:2]]
+                with open(f'/proc/{p}/task/{t}/schedstat') as f, open(f'/proc/{p}/task/{t}/comm') as name:
+                    if name.read() != 'tt-kuser\n':
+                        seen[t] = [int(x) for x in f.read().split()[:2]]
                 with open(f'/proc/{p}/task/{t}/children') as f:
                     todo += f.read().split()
         except OSError:   # it has just ended
@@ -289,7 +294,7 @@ def main():
     stop_event = threading.Event()
     ctx_counter = [0]
     stats = {'pass': 0, 'fail': 0, 'nlog': args.nlog}
-    skipped, long_ones, known = [], [], long_entries()
+    skipped, long_ones, fast, known = [], [], [], long_entries()
 
     def next_ctx_id():
         with proc_lock:
@@ -361,7 +366,7 @@ def main():
                 while True:
                     left = max(0, start + args.timeout - time.monotonic())
                     try:
-                        out_bytes, _ = proc.communicate(timeout=min(left, 0.5 if threads else LONG))
+                        out_bytes, _ = proc.communicate(timeout=min(left, 0.5))
                         break
                     except subprocess.TimeoutExpired:
                         if not left:
@@ -405,7 +410,7 @@ def main():
         out_clean = out_bytes.replace(b'\x00', b'')
         why, skip_why = judge(rc, want, marker, skip_marker, out_clean, args.timeout, timed_out)
         report(name, why, rc, out_clean, skip_why)
-        if why or skip_why:
+        if skip_why:
             return
         if not wrap:
             cpu = children_cpu() - cpu
@@ -414,12 +419,20 @@ def main():
             if args.times:
                 with open(args.times, 'a', encoding='utf-8', errors='replace') as f:
                     f.write(f'{took:.2f}\t{wall:.2f}\t{cpu:.2f}\t{name}\n')
+            if why:
+                return
             if took > LONG:
                 long_ones.append((took, wall, cpu, name))
+            elif took < LONG * 0.8 and short_name(name) in known:
+                fast.append(f'{short_name(name)} ({took:.1f} s)')
 
     def report_long():
-        """The entries over LONG; one that is not a known one fails."""
-        if not long_ones or stop_event.is_set():
+        """The entries over LONG; one that is not a known one fails. And the known ones that are not long any more."""
+        if stop_event.is_set():
+            return
+        if fast:
+            print('== in tests/long_entries.txt but fast here (fast in both builds: take them out): ' + ', '.join(sorted(fast)), flush=True)
+        if not long_ones:
             return
         print(f'== over {LONG:g} s without the waiting for a processor (wall, CPU time):', flush=True)
         for took, wall, cpu, name in sorted(long_ones, reverse=True):

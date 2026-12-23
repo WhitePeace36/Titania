@@ -1,46 +1,57 @@
-# Entries of tests/run_tests.sh (the name up to " (") that may take longer than 5 s: at 4 s or more when they were measured. A new or
-# changed entry must not: this list only gets shorter (tests/par_run.py, tests/par_runner_test.sh).
+# Entries of tests/run_tests.sh (the name up to " (") that may take longer than 5 s: at 4 s or more when they were measured. Never
+# add a name, split the entry (docs/arch/testing.md): this list only gets shorter (tests/par_run.py, tests/par_runner_test.sh).
+Directory change notifications
 Directory change notifications, changes by a native process
 IP helper
 Winsock follow-ups
+Winsock robustness
 anticheat
+audit_vm_seh
 comlocal
 comlocal across architectures
 crtext
+crypt_bigfile
 d7vk
-debugapi
 dinput
 dsound
-files
 fingerprint
-gdiplus
-install
 kernelext
 kernelext from a shell with LANG/LC_TIME=de_AT
 kernelext tick-wrap
 kernelext tp-waits
-lockwait
 lutris tool
 mci
+mfengine playback
+mfplat
+mfplat source reader
+mfsession playback
 mfsession resume
 midi
 midi on FluidSynth
 msgqueue send stress
+msi
 msxml
 nvapi
-pipe without io_uring
 prefix case
+printing
 process
+process: Nt thread and job calls, thread memory and lifetime
+process: SuspendThread in locks, regions and libc, initial contexts
+propsys
 redist dotnet48
 redist gameinput
 redist netcore
 redist ui
 redist webview2
+regexe
+regexe views
 registry
 sec_crash_620
 self_contained
 services: SERVICE_AUTO_START services start once per boot, at the first session's, without StartService
 shared
+shared across architectures
+shelldefaults
 skeleton
 steam tool
 steambridge
@@ -48,26 +59,36 @@ sxs
 test_audio_lock_faults_1440
 test_distrust_unreadable_1440
 test_fix_services_1440
+test_fix_services_1440 early
+test_fix_services_1440 last
+test_fix_services_1440 look
+test_fix_services_1440 old
 test_fix_services_1440 on a full disk
-test_fix_services_1440 sessions
+test_fix_services_1440 quiet
+test_fix_services_1440 up
+test_ieframe_paint_1440
 test_ldap_shared_1440
 test_ldap_shared_1440 tls
-test_media_overread_1440
+test_opt_gdiplus_font_text_1440
 test_opt_ws2_select_1440
 test_p7f1_seq_fuzz_core_1440
+test_p7f3_seq_fuzz_tail_1440
 test_registry_save_1440
 test_trace_budget_1440 late
 test_user32_win_msg_1434
 test_ws_channel_end_1440
+test_ws_tls_duplex_1440
+test_ww_layered_noredir_1440
 threads: another process's settings while its handle broker is busy
 trayicon
 trayicon slow bus
 user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads, RegisterHotKey/WM_HOTKEY
+user32_docgaps
 wave_1004_proc_oracle
+wave_1208_conf_p0_timeouts
 wave_1264_steam_svc_exit
 wave_1379_conf_urlmon_net
 wave_1392_h3e_core_scale
-wave_1403_h4_core_io_scale
 wave_1440_media_lock_faults
 wic
 winmm

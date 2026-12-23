@@ -124,6 +124,13 @@ completion order. `run_dxvk` tests always run inline (GPU, presentation timing).
   shared prefix and environment.
 - `par_group NAME` (`""` ends it): tests sharing files in the test directory or a fixture run in order on one
   worker; `pfx:NAME` also shares one private prefix. `par_defer CMD`: a fixture's teardown, after the pool.
+- An entry ends within 5 s (aim: 1 to 2 s), not counting its waiting for a processor: `build/test-times.tsv` has the times (that
+  one, wall, CPU, name), an entry over 5 s fails the run unless `tests/long_entries.txt` names it, and that list only gets
+  shorter. Not measured: a run with `TITANIA_TEST_JOBS=1` (the default, also GitHub's CI) and what runs inline
+  (`par_serial_begin` blocks, `run_dxvk`, `remote_test`): look at those yourself.
+- To split a long test: a shell script with `CASES="a b"`, a function for each and `cases "$@"` (`tests/in_sandbox.sh`), a C
+  program with `PART(case)` and `part=a,b` / `part=rest` (`tests/parts.h`), and a run line for each. Nothing runs side by side
+  inside an entry: the runner alone decides how many tests run at once.
 - A queued test gets the environment exported when it was queued, its private dirs on top. An inherited
   relative `WAYLAND_DISPLAY` (the user's session) does not resolve in the private `XDG_RUNTIME_DIR`: such tests
   run headless under `-jN`.

@@ -5,7 +5,7 @@
 set -u
 unset TT_RUN_LOCKED TITANIA_TEST_QUIET TITANIA_TEST_BUILD   # of the runner that starts this
 cd "$(dirname "$0")/.." || exit 1
-CASES="pool groups limit limit1 verdicts end filter sandbox start refuse corpus_sh sockets makefile affected maps script_cases"
+CASES="pool groups limit limit1 limit_early verdicts end filter sandbox start refuse corpus_sh sockets makefile affected maps script_cases"
 _ns=${TITANIA_TEST_NO_SANDBOX-}; TITANIA_TEST_NO_SANDBOX=1; . tests/in_sandbox.sh; [ -n "$_ns" ] || unset TITANIA_TEST_NO_SANDBOX   # (it starts no Titania)
 T=$(mktemp -d) || exit 1
 fails=0
@@ -136,14 +136,16 @@ ck "a grandchild that is left would be seen" '[ -n "$(sleeps)" ]'; kill $p; wait
 
 # 3a. An entry ends within par_run.LONG (here 0.5 s): one that does not is listed, and fails unless long_entries.txt has it; the waiting
 # for a processor does not count (three that share one processor)
-limits() {
+limit_setup() {
 D=$T C=$T/counts
 Q=$D/ql; mkdir "$Q"; busy='import time
 while time.process_time() < 0.3: pass'
+long='import sys; sys.path.insert(0, "tests"); import par_run; par_run.LONG = 0.5; par_run.long_entries = lambda: {"known one"}; par_run.main()'
+}
+limits() { limit_setup
 printf '%s\0' "" "known one (it sleeps)" "OK" sh -c 'sleep 0.7; echo OK' >"$Q/1"
 printf '%s\0' "" "new one (it sleeps)" "OK" sh -c 'sleep 0.7; echo OK' >"$Q/2"
 printf '%s\0' "" "three on one (processor)" "OK" taskset -c "$(taskset -cp $$ | sed 's/.*: //; s/[-,].*//')" sh -c 'for i in 1 2 3; do python3 -I -c "$1" & done; wait; echo OK' sh "$busy" >"$Q/3"
-long='import sys; sys.path.insert(0, "tests"); import par_run; par_run.LONG = 0.5; par_run.long_entries = lambda: {"known one"}; par_run.main()'
 j=$1
 rm -f "$D/times"
 out=$(python3 -I -c "$long" --jobs $j --queue "$Q" --cwd "$D" --work "$D/wl" --counts "$C.l" --times "$D/times")
@@ -154,12 +156,125 @@ ck "--jobs $j: a line of times for each entry, with the processor time" '[ "$(cu
 }
 
 limit() { limits 3; }
+limit_early() { limit_setup
+# bug: the first look was after 5 s, so an entry that had computed on a busy processor before and waited then was too long
+printf '%s\0' "" "sleeps" "OK" sh -c 'sleep 1.2; echo OK' >"$Q/1"
+out=$(python3 -I -c 'import sys; sys.path.insert(0, "tests"); import par_run; look = par_run.queued
+par_run.queued = lambda pid: print("looked") or look(pid); par_run.main()' --jobs 1 --queue "$Q" --cwd "$D" --work "$D/wl" --counts "$C.l")
+ck "the waiting for a processor is looked at from the start, not from the limit on" '[ "$(printf "%s\n" "$out" | grep -c "^looked")" -ge 2 ]' || printf '%s\n' "$out"
+}
 limit1() {
 limits 1
 ck "the limit is 5 s; sleeping counts, waiting for a processor does not" 'python3 -I -c "import sys; sys.path.insert(0, \"tests\"); from par_run import *
 assert LONG == 5 and unloaded(10, 1, {}) == 10 and unloaded(6, 1, {1: (1, 2), 2: (1, 4)}) == 3 and unloaded(6, 12, {1: (1, 2)}) == 2"'
-ck "tests/long_entries.txt names entries of run_tests.sh, and it only gets shorter (this number too, never larger)" \
-    '[ "$(grep -vc "^#" tests/long_entries.txt)" -le 76 ] && ! grep -v "^#" tests/long_entries.txt | grep -vxF "$(grep -oE "(run|run_serial|run_dxvk) \"[^\"]*" tests/run_tests.sh | sed "s/^[^\"]*\"//; s/ (.*//")"'
+ck "the waiting of Titania's clock threads does not count" 'python3 -I -c "import sys; sys.path.insert(0, \"tests\"); from par_run import queued
+import os, threading; pid, name = os.getpid(), \"/proc/thread-self/comm\"; go, end = threading.Event(), threading.Event()
+def clock(): open(name, \"w\").write(\"tt-kuser\"); go.set(); end.wait()
+t = threading.Thread(target=clock); t.start(); go.wait(); seen = queued(pid); end.set(); assert list(seen) == [str(pid)], seen"'
+grep -v '^#' tests/long_entries.txt >"$D/long"
+ck "tests/long_entries.txt names entries of run_tests.sh" \
+    '! grep -vxF "$(grep -oE "(run|run_serial|run_dxvk) \"[^\"]*" tests/run_tests.sh | sed "s/^[^\"]*\"//; s/ (.*//")" "$D/long"'
+# the entries that took 4 s or more when the limit came: never add a name here, split the entry
+cat >"$D/first" <<'EOF'
+Directory change notifications
+Directory change notifications, changes by a native process
+IP helper
+Winsock follow-ups
+Winsock robustness
+anticheat
+audit_vm_seh
+comlocal
+comlocal across architectures
+crtext
+crypt_bigfile
+d7vk
+dinput
+dsound
+fingerprint
+kernelext
+kernelext from a shell with LANG/LC_TIME=de_AT
+kernelext tick-wrap
+kernelext tp-waits
+lutris tool
+mci
+mfengine playback
+mfplat
+mfplat source reader
+mfsession playback
+mfsession resume
+midi
+midi on FluidSynth
+msgqueue send stress
+msi
+msxml
+nvapi
+prefix case
+printing
+process
+process: Nt thread and job calls, thread memory and lifetime
+process: SuspendThread in locks, regions and libc, initial contexts
+propsys
+redist dotnet48
+redist gameinput
+redist netcore
+redist ui
+redist webview2
+regexe
+regexe views
+registry
+sec_crash_620
+self_contained
+services: SERVICE_AUTO_START services start once per boot, at the first session's, without StartService
+shared
+shared across architectures
+shelldefaults
+skeleton
+steam tool
+steambridge
+sxs
+test_audio_lock_faults_1440
+test_distrust_unreadable_1440
+test_fix_services_1440
+test_fix_services_1440 early
+test_fix_services_1440 last
+test_fix_services_1440 look
+test_fix_services_1440 old
+test_fix_services_1440 on a full disk
+test_fix_services_1440 quiet
+test_fix_services_1440 up
+test_ieframe_paint_1440
+test_ldap_shared_1440
+test_ldap_shared_1440 tls
+test_opt_gdiplus_font_text_1440
+test_opt_ws2_select_1440
+test_p7f1_seq_fuzz_core_1440
+test_p7f3_seq_fuzz_tail_1440
+test_registry_save_1440
+test_trace_budget_1440 late
+test_user32_win_msg_1434
+test_ws_channel_end_1440
+test_ws_tls_duplex_1440
+test_ww_layered_noredir_1440
+threads: another process's settings while its handle broker is busy
+trayicon
+trayicon slow bus
+user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads, RegisterHotKey/WM_HOTKEY
+user32_docgaps
+wave_1004_proc_oracle
+wave_1208_conf_p0_timeouts
+wave_1264_steam_svc_exit
+wave_1379_conf_urlmon_net
+wave_1392_h3e_core_scale
+wave_1440_media_lock_faults
+wic
+winmm
+wmvcore media
+xaudio2
+xaudio2 lifetime
+xaudio2 xWMA and XMA2
+xwindow
+EOF
+ck "tests/long_entries.txt has none but the names of its first day" '[ -s "$D/first" ] && ! grep -vxFf "$D/first" "$D/long"'
 }
 
 verdicts() {
@@ -571,6 +686,10 @@ good in good
 fails=4" ]' || printf '%s\n' "$out"
 for f in $(grep -l '^CASES="' tests/*.sh); do   # a case without a run line would never run
     ck "each case of $f has an entry in run_tests.sh" '[ "$(sed -n "s/^CASES=\"\(.*\)\"$/\1/p" "$f" | tr " " "\n" | sort)" = "$(grep -oE "sh ../../$f .*" tests/run_tests.sh | sed "s/.* //" | sort)" ]'
+done
+for f in $(grep -l '^#include "parts.h"' tests/*.c); do   # the same for the cases of a C program (tests/parts.h)
+    x=${f##*/}; x=${x%.c}.exe
+    ck "each PART of $f has an entry in run_tests.sh" '[ "$({ grep -oE "PART\([a-z_A-Z0-9]*" "$f" | sed "s/.*(//"; ! grep -q "if (!parts(" "$f" || echo rest; } | sort)" = "$(grep -oE "$x .*part=[^ ]*" tests/run_tests.sh | sed "s/.*part=//" | tr , "\n" | sort)" ]'
 done
 TITANIA_TEST_NO_SANDBOX=1 sh -c '. tests/in_sandbox.sh; alone "$1/a b"; flock -n "$1/a b/services/explorer.lock" true && echo free; exit 0' sh "$D" >"$D/alone"
 ck "alone: the start locks of a prefix's service hosts are taken until the shell ends" '[ ! -s "$D/alone" ] && flock -w 10 "$D/a b/services/explorer.lock" true'

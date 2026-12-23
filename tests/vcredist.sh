@@ -387,7 +387,7 @@ ctrlc() { trig
 # review 73b L6: Ctrl-C (SIGINT to the terminal's process group) ends the foreground install with the program
 P=$T/trig11; old_prefix "$P"
 VCFAKE_SLEEP=5001 setsid sh -c 'cd "$1/tests" && TITANIA_PREFIX=$2 "$3" redist_import.exe >/dev/null 2>"$4" &
-    i=0; while ! grep -q "x64: installing" "$4" && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; kill -INT -$$; wait' sh "$B" "$P" "$R" "$T/err"
+    i=0; while [ ! -s "$2/drive_c/vc2010fake_x64.txt" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; kill -INT -$$; wait' sh "$B" "$P" "$R" "$T/err"
 await '! grep -qs VCFAKE_SLEEP=5001 /proc/[0-9]*/environ'   # an installer that lives on is through with x64 in 5 s
 ck "Ctrl-C during the foreground install: the installer is ended too, nothing is installed" '! lstate "$P" vc2010 installed && [ ! -e "$P/drive_c/windows/system32/msvcp100.dll" ] && [ ! -e "$P/drive_c/windows/SysWOW64/msvcp100.dll" ]'
 ck "Ctrl-C during the foreground install: its private installer copy is removed (review 73a F8)" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\."'
