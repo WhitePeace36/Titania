@@ -1349,7 +1349,7 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!result) return E_INVALIDARG;
+    if (!result) return E_POINTER; /* (sweep157 regwait.MFPutWaitingWorkItem.*) */
     const ULONGLONG k = KEY_WAITING | alloc_timed_seq();
     if (key) *key = k;
     TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority };

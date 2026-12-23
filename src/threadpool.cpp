@@ -1596,9 +1596,10 @@ static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx
     return w;
 }
 /* h null: disarm. Returns whether it was armed, or WAIT_REFUSED (disarmed, too) for a handle that is closed, lacks
- * SYNCHRONIZE or is a registry key: the caller raises for it, as Windows does (sweep118 nosync.*, sweep157 regwait.*) */
+ * SYNCHRONIZE or is a registry key or a mutex: the caller raises for it, as Windows does (sweep118 nosync.*, sweep145
+ * waits.*, sweep157 regwait.*). mutexes: RtwqPutWaitingWorkItem still waits for one (not recorded) */
 constexpr int WAIT_REFUSED = -1;
-static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
+static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout, bool mutexes = false)
 {
     keep_last_error kle;
     if (!h) return wait_set(w, false);
@@ -1609,7 +1610,7 @@ static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
     uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
     if (tt::Ref o = dup ? tt::handle(dup) : tt::Ref()) {
         DWORD access = tt_handle_access(dup);   /* (the duplicate's: h can be closed meanwhile) */
-        if (o->type == TT_OBJ_KEY || (access && !(access & 0x100000 /* SYNCHRONIZE */))) {
+        if (o->type == TT_OBJ_KEY || (o->type == TT_OBJ_MUTEX && !mutexes) || (access && !(access & 0x100000 /* SYNCHRONIZE */))) {
             wait_set(w, false);
             static Handle_fn ch = k32<Handle_fn>("CloseHandle");
             ch(dup);
@@ -1637,9 +1638,11 @@ void tt_threadpool_wait_quiet(void *w, HANDLE h)
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return;
-    wait_arm((wait_state *)w, h, nullptr);
+    wait_arm((wait_state *)w, h, nullptr, true);
     owner_unref(o);
 }
+/* test hook (TITANIA_TEST_HOOKS=1, kernelext.exe tp-waits) */
+static WINAPI void tt_TitaniaTestWaitQuiet(wait_state *w, HANDLE h) { tt_threadpool_wait_quiet(w, h); }
 static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
 {
     (void)reserved;
@@ -2654,7 +2657,7 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
 }
 static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
-    if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread(): sweep145 waits.* */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };
     if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
@@ -2813,4 +2816,4 @@ TT_EXPORTS("kernel32", threadpool,
     TT_X(CreateTimerQueue), TT_X(CreateTimerQueueTimer), TT_X(ChangeTimerQueueTimer), TT_X(DeleteTimerQueueTimer),
     TT_X(DeleteTimerQueueEx), TT_X(DeleteTimerQueue), TT_X(RegisterWaitForSingleObject), TT_X(UnregisterWaitEx), TT_X(UnregisterWait),
     TT_X(CreateThreadpoolIo), TT_X(StartThreadpoolIo), TT_X(CancelThreadpoolIo), TT_X(WaitForThreadpoolIoCallbacks),
-    TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback), TT_X(TitaniaTestIoBindings))
+    TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback), TT_X(TitaniaTestIoBindings), TT_X(TitaniaTestWaitQuiet))

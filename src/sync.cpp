@@ -4591,13 +4591,13 @@ static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG per
     return tt_SetWaitableTimer(h, due, period, cb, arg, FALSE);
 }
 /* disarms it and takes back a due routine that has not run; the signaled state stays as it is. The state NtCancelTimer
- * reports: signaled, but not for a periodic timer that was running, whatever it had expired (sweep114
- * timer.NtSetTimer.periodic5_cancel_after100) */
+ * reports: signaled, but not for a running periodic timer with a routine, whatever it had expired (sweep114
+ * timer.NtSetTimer.periodic5_cancel_after100; without one sweep157 timer.NtCancelTimer.*.periodic.fired) */
 bool tt_timer_cancel(tt_object *o)
 {
     tt_obj_lock(o); tt_shobj_lock(o);
     tt_timer_state *s = tt_tms(o);
-    bool state = s->signaled && !(s->armed && s->period > 0);
+    bool state = s->signaled && !(s->armed && s->period > 0 && o->u.timer.apc);
     s->armed = false;
     s->gen++;
     timer_sched_locked(o);

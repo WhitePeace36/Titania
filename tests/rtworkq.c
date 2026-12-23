@@ -132,6 +132,7 @@ static DWORD WINAPI put_bad(void *p)
     RemoveVectoredExceptionHandler(v);
     return 0;
 }
+static DWORD WINAPI abandon(void *m) { return WaitForSingleObject(m, 0); }
 static DWORD WINAPI schedule_far(void *ar)
 {
     RTWQWORKITEM_KEY k = 0;
@@ -578,7 +579,8 @@ static void test_waiting_scheduled_periodic(void)
     /* Waiting work item: event signaled */
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     ResetEvent(cb.ev);
-    CHECK(pRtwqPutWaitingWorkItem(ev, 0, NULL, &key) == E_INVALIDARG);
+    key = 0x5555;
+    CHECK(pRtwqPutWaitingWorkItem(ev, 0, NULL, &key) == E_POINTER && key == 0x5555);   /* (Windows 26100, sweep157 regwait.MFPutWaitingWorkItem.*) */
     CHECK(pRtwqPutWaitingWorkItem(ev, 0, ar, &key) == S_OK && key != 0);
     CHECK(WaitForSingleObject(cb.ev, 80) == WAIT_TIMEOUT);
     SetEvent(ev);
@@ -591,6 +593,20 @@ static void test_waiting_scheduled_periodic(void)
     CHECK(pRtwqCancelWorkItem(key) == S_OK);
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == RTWQ_E_OPERATION_CANCELLED);
     CloseHandle(ev);
+
+    /* Waiting work item on a mutex (not recorded; SetThreadpoolWait raises for one, sweep145 waits.*): free, abandoned, owned
+     * and cancelled: one callback, and the mutex is there for the next owner */
+    for (int i = 0; i < 3; i++) {
+        HANDLE m = CreateMutexW(NULL, i == 2, NULL);
+        if (i == 1) { HANDLE t = CreateThread(NULL, 0, abandon, m, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+        ResetEvent(cb.ev);
+        IRtwqAsyncResult_SetStatus(ar, S_OK);
+        CHECK(pRtwqPutWaitingWorkItem(m, 0, ar, &key) == S_OK);
+        if (i == 2) { CHECK(pRtwqCancelWorkItem(key) == S_OK); ReleaseMutex(m); }
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == (i == 2 ? RTWQ_E_OPERATION_CANCELLED : S_OK));
+        CHECK(WaitForSingleObject(m, 2000) == WAIT_OBJECT_0 && ReleaseMutex(m) && !ReleaseMutex(m));
+        CloseHandle(m);
+    }
 
     /* Waiting work item on a handle SetThreadpoolWait raises for (no SYNCHRONIZE, closed): succeeds, never signals, and the
      * call leaves no lock behind (it raised with the lock of all timed items held) */

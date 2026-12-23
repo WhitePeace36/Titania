@@ -1560,7 +1560,8 @@ static void test_work_items(void)
     /* MFPutWaitingWorkItem: runs when the event is set; a cancelled one completes with MF_E_OPERATION_CANCELLED */
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     MFCreateAsyncResult(NULL, &callback, NULL, &r);
-    CHECK(MFPutWaitingWorkItem(ev, 0, NULL, &key) == E_INVALIDARG);
+    key = 0x5555;
+    CHECK(MFPutWaitingWorkItem(ev, 0, NULL, &key) == E_POINTER && key == 0x5555);   /* (Windows 26100, sweep157 regwait.MFPutWaitingWorkItem.*) */
     CHECK(MFPutWaitingWorkItem(ev, 0, r, &key) == S_OK);
     CHECK(WaitForSingleObject(invoked, 100) == WAIT_TIMEOUT);
     SetEvent(ev);

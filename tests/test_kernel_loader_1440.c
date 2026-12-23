@@ -236,6 +236,15 @@ static __attribute__((noinline)) void test_timers(void)
         SleepEx(0, TRUE);
         CHECK(g_calls == n, "%d %s: a routine after the cancel", nt, cn[c]);
     }
+    for (int manual = 0; manual < 2; manual++) {   /* a periodic timer without a routine: the state is reported (sweep157 timer.NtCancelTimer.*.periodic.fired) */
+        LARGE_INTEGER due = { .QuadPart = -10000 };
+        BOOLEAN state = 0x55;
+        HANDLE t = CreateWaitableTimerW(NULL, manual, NULL);
+        CHECK(!NtSetTimer(t, &due, NULL, NULL, FALSE, 5, NULL), "set");
+        DUE(t);
+        CHECK(!NtCancelTimer(t, &state) && state == 1 && WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "periodic, no routine, manual %d: state %d", manual, state);
+        CloseHandle(t);
+    }
 }
 /* the same from every side at once: a timer's routine runs on one thread while others set, cancel and close the timer */
 static HANDLE g_t[8];
@@ -647,7 +656,7 @@ static __attribute__((noinline)) void test_backslash(void)
         CHECK((h != INVALID_HANDLE_VALUE) == !want[i][f][s] && e == want[i][f][s], "%ls, flags %d: %lu, not %lu", p, f, e, want[i][f][s]);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
-    /* NtCreateFile, NtOpenFile (which writes the IO_STATUS_BLOCK only when it opens) and CreateFileW without a flag, BACKUP_SEMANTICS */
+    /* NtCreateFile, NtOpenFile (which write Information only when they open) and CreateFileW without a flag, BACKUP_SEMANTICS */
     CreateSymbolicLinkW(L"bs_ddir", L"no_such_dir", 3);
     for (int k = 0; k < 8; k++) {
         enum { OK1 = 1, OK2 = 2, NODIR = 0xC0000103, INVAL = 0xC000000D, ISDIR = 0xC00000BA, NONAME = 0xC0000034, NOPATH = 0xC000003A, BADNAME = 0xC0000033 };
@@ -675,7 +684,7 @@ static __attribute__((noinline)) void test_backslash(void)
             NTSTATUS st = c / 5 == 1 ? NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, 7, o) :
                           NtCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, NULL, 0x80, 7, c < 10 ? FILE_OPEN : disp[(c - 10) / 2], o, NULL, 0);
             if (want15 < 3) CHECK(!st && h && !io.Status && io.Information == want15, "%ls, %d: %lx, %d", p, c, st, (int)io.Information);
-            else CHECK(st == (NTSTATUS)want15 && !h && io.Status == 0x55 && io.Information == 99, "%ls, %d: %lx, not %lx; %lx %d", p, c, st, want15, io.Status, (int)io.Information);
+            else CHECK(st == (NTSTATUS)want15 && !h && io.Information == 99, "%ls, %d: %lx, not %lx; %lx %d", p, c, st, want15, io.Status, (int)io.Information);
             if (h) CloseHandle(h);
             RemoveDirectoryW(L"no_such_dir"); DeleteFileW(L"no_such_file"); DeleteFileW(L"bs_missing");
         }
@@ -686,6 +695,32 @@ static __attribute__((noinline)) void test_backslash(void)
         }
     }
     RemoveDirectoryW(L"bs_ddir");
+    /* recorded: creating "missing\" 267 (sweep145 mode.CreateFileW.trailing_backslash.*), FILE_DIRECTORY_FILE on a file (sweep116
+     * create.file.DIRECTORY.*). Not recorded, so the answers from before sweep157: no parent, the link itself, a link to itself */
+    CreateSymbolicLinkW(L"bs_loop", L"bs_loop", 3);
+    for (int i = 0; i < 9; i++) {
+        static const struct { const WCHAR *name; DWORD err; } r[9] = { { L"bs_missing\\", 267 }, { L"bs_no\\x\\", 123 }, { L"bs_file\\x\\", 123 } };
+        static const struct { const WCHAR *name; ULONG disp, opts; NTSTATUS st; } q[9] = {
+            { L"bs_file", FILE_CREATE, 0x21, 0xC0000035 }, { L"bs_file", FILE_OPEN, 0x21, 0xC0000103 }, { L"bs_file", FILE_OPEN_IF, 0x21, 0xC0000103 },
+            { L"bs_no\\x\\", FILE_CREATE, 0x20, 0xC0000033 }, { L"bs_no\\x\\", FILE_OPEN_IF, 0x20, 0xC0000033 },
+            { L"bs_dlink\\", FILE_OVERWRITE_IF, 0x200020, 0xC0000035 }, { L"bs_dlink\\", FILE_OVERWRITE_IF, 0x20, 0xC0000035 },
+            { L"bs_loop\\", FILE_OVERWRITE_IF, 0x20, 0xC0000035 }, { L"bs_loop\\", FILE_OVERWRITE_IF, 0x200020, 0xC0000035 } };
+        static const DWORD how[] = { CREATE_NEW, CREATE_ALWAYS, OPEN_ALWAYS };
+        NT(NTSTATUS, NtCreateFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG));
+        UNICODE_STRING us;
+        OBJECT_ATTRIBUTES oa = { .Length = sizeof oa, .ObjectName = &us, .Attributes = OBJ_CASE_INSENSITIVE };
+        IO_STATUS_BLOCK io = { .Information = 99 };
+        HANDLE h = NULL;
+        us.Length = (USHORT)(2 * swprintf(p, MAX_PATH + 40, L"\\??\\%ls\\%ls", cwd, q[i].name));
+        us.MaximumLength = us.Length; us.Buffer = p;
+        NTSTATUS st = NtCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, NULL, 0x80, 7, q[i].disp, q[i].opts, NULL, 0);
+        CHECK(st == q[i].st && !h && io.Information == 99, "%ls, %lu, %lx: %lx, not %lx", p, q[i].disp, q[i].opts, st, q[i].st);
+        if (i < 3) for (int d = 0; d < 3; d++) {
+            h = CreateFileW(r[i].name, GENERIC_WRITE, 7, NULL, how[d], 0, NULL);
+            CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == r[i].err, "%ls, %lu: %lu, not %lu", r[i].name, how[d], GetLastError(), r[i].err);
+        }
+    }
+    RemoveDirectoryW(L"bs_loop");
     /* DeleteVolumeMountPoint of what is no mounted volume; the last one is a junction to a folder that is not there */
     CHECK(junction(L"bs_mp", L"\\??\\", L"C:\\Windows"), "junction");
     for (int i = 0; i < 7; i++) {

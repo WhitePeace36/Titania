@@ -1006,7 +1006,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_set_last_error((!created_dir && disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
         return h;
     }
-    if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); set_file_win_err(267 /* ERROR_DIRECTORY (sweep157 slash.*) */); return INVALID_HANDLE_VALUE; }
+    if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) {
+        /* 267 ERROR_DIRECTORY (sweep145 mode.CreateFileW.trailing_backslash.*, sweep157 slash.*); without the parent not recorded */
+        DWORD e = tt_path_error(up, ENOENT) == ERROR_FILE_NOT_FOUND ? 267 : 123 /* ERROR_INVALID_NAME */;
+        free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+    }
     /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another
      * handle denies writing to must leave it as it is) */
     bool truncate = false;
