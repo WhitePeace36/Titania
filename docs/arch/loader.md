@@ -37,7 +37,7 @@ resolves imports, applies section protections, and handles:
   builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
   Microsoft's redistributables' DLLs have no builtin: a missing one is installed before the program
   starts ([crt.md](crt.md)).
-- **AMD driver libraries** (`src/amd_*.cpp`, decided for G8). A game's `amd_ags_x64.dll` /
+- **AMD driver libraries** (`src/amd_*.cpp`). A game's `amd_ags_x64.dll` /
   `amd_ags_x86.dll` never loads: AMD's AGS needs AMD's Windows driver and fails or crashes without
   it. The builtin stands in (as in Proton), keeps the game file's path as its module name
   (`GetModuleFileName`) and reads the file's version resource (else its exports) to pick the AGS
@@ -102,7 +102,7 @@ resolves imports, applies section protections, and handles:
   name's RVA is a 16-byte thunk (`jmp [rip+disp]`, then 10 x `int3`) in a `.text` section of the image that
   jumps through entry i of a function table (the image's last section, `.data`), so the code does not depend on
   where the image or the functions are. 16 bytes leave room for a hook's 14-byte absolute jump
-  (`FF 25 00000000` + address) at an export without touching the next one (review 216 M1). **Known limit (review 88 M3):** on x86-64 the directory and GetProcAddress/imports disagree
+  (`FF 25 00000000` + address) at an export without touching the next one. **Known limit:** on x86-64 the directory and GetProcAddress/imports disagree
   for every name (thunk vs. function; the thunk jumps to the same function). Integrity checks of the
   form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
   export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
@@ -124,10 +124,11 @@ resolves imports, applies section protections, and handles:
   frameless shape `mov r8,[rsp]; rex.W jmp [rip]` through a pointer at the start of `.data`, zeros on disk, so the leaf
   unwind rule is exact), and
   imports, GetProcAddress and the directory all give it: EOS Easy Anti-Cheat's module hooks it inline (14 bytes, Proton:
-  its only change to any image) and the EOS SDK reaches the hook through its import (257b, tests/rtl.c test_gpa_in_image).
+  its only change to any image) and the EOS SDK reaches the hook through its import (`tests/rtl.c` test_gpa_in_image).
   Exception: ntdll's `Nt`/`Zw` system calls, which resolve everywhere to Windows-style stubs in the image
   ([process.md](process.md#direct-system-calls-srcsyscallcpp)).
-  Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.
+  The public `wine_*`/`__wine_*` names (`is_public_wine_export`) are listed like every other export; `wglWine*` and other
+  internal names are resolved but not listed.
 - **System DLL files.** Every builtin-only DLL Windows 10/11 has in system32 exists there as a file
   (`tt_builtin_image_file`, written by `tt_builtin_images_install` after the system call setup; x86:
   SysWOW64): the image as memory has it, each section's data at its RVA, sparse. Headers (ImageBase apart),
@@ -139,12 +140,12 @@ resolves imports, applies section protections, and handles:
   under its own name (`tt_builtin_stub_file`: the module is the builtin). Any other mapping of it (a
   SEC_IMAGE view, a copy under another name loaded with LoadLibrary: "a clean ntdll") gets its thunks' table
   filled from its own directory (`tt_builtin_image_view_fill`: each name's builtin function); a file whose
-  directory names a function this runtime lacks is refused (ERROR_BAD_EXE_FORMAT), never code jumping to 0
-  (review 216 M2). Writing: never over a file another program put there (link/RENAME_NOREPLACE as the stubs'
+  directory names a function this runtime lacks is refused (ERROR_BAD_EXE_FORMAT), never code jumping to 0.
+  Writing: never over a file another program put there (link/RENAME_NOREPLACE as the stubs'
   data files), no fsync (a file a power loss left empty is written again); one of ours left empty, zeroed or cut short by a crash is written
-  again (review 216 L1; a native installer that has just created the file empty and not written it yet would
+  again (a native installer that has just created the file empty and not written it yet would
   lose it: one start per runtime update, accepted).
-  Header (`src/builtin_image.h`, Topic 578): every generated image and stub starts as a Windows system DLL does:
+  Header (`src/builtin_image.h`): every generated image and stub starts as a Windows system DLL does:
   the DOS header link writes, the MS-DOS stub program at 0x40, zeros where link has its Rich header (no tool ids
   to tell), NT headers at 0xF8 (`TT_BUILTIN_NT_OFF`). Programs use a system DLL's DOS stub
   as scratch space (Black Desert Online: a jump stub at ntdll+0x40). The loader's own code reaches a builtin's NT
@@ -153,16 +154,16 @@ resolves imports, applies section protections, and handles:
   that DOS part with `builtin_headers`' TimeDateStamp, or by the form of before (e_lfanew 0x40 after a DOS header
   of zeros; stubs: 0x80), which the next start rewrites in place; both with SizeOfHeaders 0x1000 at FileAlignment
   0x200 (no linker writes it; the constants are shared with the writer in `src/builtin_image.h`). The recognised
-  forms are append-only: one a released runtime wrote stays recognised. Downgrade: a runtime older than Topic 578
+  forms are append-only: one a released runtime wrote stays recognised. Downgrade: a runtime from before this header
   cannot use a prefix a newer runtime has touched - it does not know the 0xF8 form, leaves those files as foreign
   and maps the generated DLLs as native ones (crash in the first call into ucrtbase & co.). No late fix-up of a
   loaded builtin's header page: the .pdata/.reloc size written at load is the lazy build's own (measured by the
   same `lazy_dir_fill`); a build that fails for lack of memory leaves it over tables of zeros. Open: no base
   relocation (x86-64), debug or load config directory; ntdll's `NlsAnsiCodePage`, `NlsMbCodePageTag` and
   `NlsMbOemCodePageTag` data exports are not in the image's export directory.
-  Open (review 216): L4 the file has the writing process's ntdll layout (system call stubs on; a process
+  Open: the file has the writing process's ntdll layout (system call stubs on; a process
   with 0x7FFE1000 taken writes nothing, but its own memory layout then differs from the file); two
-  runtimes sharing a prefix rewrite the files at each alternating start. L5 a 32-bit file has an export
+  runtimes sharing a prefix rewrite the files at each alternating start; a 32-bit file has an export
   DataDirectory over an empty directory (`{0, 0}` and no `.rdata` would say "no exports" more cleanly).
   L6 a 64-bit process loading SysWOW64\ntdll.dll by path gets the 64-bit builtin (Windows:
   ERROR_BAD_EXE_FORMAT). Nits: `.data` is 0x40000040 (0x40000080 fits better), no DYNAMIC_BASE/NX_COMPAT,
@@ -188,7 +189,7 @@ resolves imports, applies section protections, and handles:
   `tt_load_library` asks `tt_sxs_find_dll` before its ordinary search, with the importing
   module's own manifest first, then the thread's active context, then the program's; only the
   `<file>` names of a resolved assembly's manifest are redirected, and without a manifest the
-  name is searched as always (`msvcr90` then is the builtin). `FindActCtxSectionString` answers
+  name is searched as always. `FindActCtxSectionString` answers
   for the DLL redirection section, which Microsoft's msvcr80/msvcr90 check when they initialise
   (R6034 otherwise). A process has one module per name: two versions of an assembly side by side
   are not supported. The assemblies come from `msi.dll`'s `MsiPublishAssemblies` ([registry.md](registry.md)) or from

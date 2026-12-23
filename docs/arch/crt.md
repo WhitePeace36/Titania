@@ -89,8 +89,7 @@ C:\windows\temp\vcredist_<arch>.log`, a WiX Burn bundle (32-bit, so the 32-bit r
 caches itself in `C:\ProgramData\Package Cache`, registers the bundle and runs its Windows Installer
 packages through Titania's `msi.dll`. Its checks are
 `HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{x64,x86}` with `Installed`=1 and the DLLs in
-`system32` and `SysWOW64`. Without it (offline, no curl, refused signature) programs keep using the
-builtins. A 32-bit installer writes its `Software` keys to the registry's 32-bit view (`WOW6432Node`,
+`system32` and `SysWOW64`. Without it (offline, no curl, refused signature) a program that needs it does not start. A 32-bit installer writes its `Software` keys to the registry's 32-bit view (`WOW6432Node`,
 as on Windows), so the registry checks look in both views.
 
 The older VC++ runtimes are entries of the same table, installed when a program asks for one of their
@@ -185,11 +184,9 @@ server (`src/msi_remote.cpp`). Status (real installer, sandboxed): the install t
 custom actions fail (`CO_E_OBJNOTCONNECTED`, the framework runs without native images, everything is
 jitted), `lodctr.exe` and `mofcomp.exe` are missing (performance counters, WMI: not needed to run). Hello
 world starts in about 110 ms (both architectures); console, globalization, `System.Security.Cryptography`
-(SHA-2, AES, CNG, RSA), sockets, file IO and WinForms (with Wine's PE `gdiplus.dll`, which the loader prefers to the builtin, docs/IMPORT_GAPS.md) run on x64 and x86.
-Open: `HttpListener` (needs the http.sys request queue: `HttpCreateServerSession` and the rest of
-`httpapi`), the 64-bit `csc.exe /platform:x86` (`CS1577`, the 32-bit `csc.exe` works), .NET 3.5 SP1
-(`dotnetfx35.exe`: its packages are RTM `.msi`s plus `.msp` patches, which Titania's `msiexec` cannot apply
-yet; on Windows 8 and later it is a Windows feature from Windows Update) is no entry.
+(SHA-2, AES, CNG, RSA), sockets, file IO and WinForms run on x64 and x86. Open: the 64-bit `csc.exe /platform:x86` (`CS1577`, the 32-bit `csc.exe` works);
+`HttpListener` was not tried since `httpapi` has its server functions (`src/httpapi.cpp`; `https` URLs are refused); .NET 3.5 SP1 is no entry (on Windows 8 and
+later it is a Windows feature from Windows Update; `dotnetfx35.exe` was not tried since `msiexec` applies `.msp` patches).
 
 ## .NET (Core)
 
@@ -298,8 +295,7 @@ assemblies into the GAC and runs DirectX setup from a custom action), so it wait
 WebView2's standalone installer (`MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install`, 32-bit) installs
 EdgeUpdate, whose `/handoff` installs the x64 runtime per machine (Chromium's setup, into
 `Program Files (x86)\Microsoft\EdgeWebView\Application\<version>`) and writes the keys WebView2Loader reads, in the
-32-bit view. EdgeUpdate's service and scheduled tasks are registered but do not run (no Task Scheduler COM, services
-that are not started): no automatic updates; `titania --install-redist webview2` after the weekly re-check brings a
+32-bit view. EdgeUpdate's service and scheduled tasks are registered; whether they update the runtime by themselves has not been checked: `titania --install-redist webview2` after the weekly re-check brings a
 newer runtime. Its link names no checksum: the cache keeps where the link led (`final=` in the `.meta` file) and a
 re-check that leads to the same URL keeps the cached file. `key_triggers` are registry keys whose absence starts the
 install as a trigger DLL does: `open_key` in `src/registry.cpp` calls `tt_redist_key_missing` (outside the registry

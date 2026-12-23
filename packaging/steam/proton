@@ -33,7 +33,7 @@
 #   TITANIA_SHORTCUTS=1            menu entries for the prefix's Windows shortcuts (default 0 here, as Proton)
 #   TITANIA_USERNAME               the Windows user (default steamuser; an older prefix keeps its $USER one)
 #   TITANIA_STEAM_WAIT=SECONDS     how long waitforexitandrun waits for earlier programs (default 120, 0 = forever)
-#   any TITANIA_* / PROTON_* variable the runtime reads (README.md, docs/STEAM.md)
+#   any TITANIA_* / PROTON_* variable the runtime reads (docs/OPTIONS.md, docs/STEAM.md)
 set -u
 
 tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

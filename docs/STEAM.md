@@ -112,7 +112,7 @@ Knobs (Steam launch options, e.g. `PROTON_LOG=1 TITANIA_DEBUG=1 %command%`):
 | `TITANIA_USERNAME` | the Windows user (default `steamuser`) |
 | `TITANIA_STEAM_WAIT` | seconds `waitforexitandrun` waits for earlier programs (default 120, 0 = no limit) |
 | `PROTON_DISABLE_LSTEAMCLIENT=1` | no Steam client bridge |
-| every other `TITANIA_*` / `PROTON_*` variable | as documented in README.md |
+| every other `TITANIA_*` / `PROTON_*` variable | [OPTIONS.md](OPTIONS.md) |
 
 ## umu-launcher
 
@@ -161,7 +161,7 @@ then pick it as the game's Wine version. What Lutris then does with it:
   name as a link to `SysWOW64` (Windows programs' directory listings do not show it). The Windows version verbs (`win10`, `win11`, ...) run `winecfg -v`, which does nothing
   (Titania's prefix reports Windows 11 24H2, `10.0.26100`); verbs that install DLLs or runtimes are not checked (Titania installs
   runtimes itself).
-- Lutris' `WINEDLLOVERRIDES` is not read (Titania's is `TITANIA_DLLOVERRIDES`).
+- Lutris' `WINEDLLOVERRIDES` is read; `TITANIA_DLLOVERRIDES` wins for the same DLL.
 
 `files/bin/wine` and its links run the tool's `proton` script (`proton wine NAME ARGS`). The prefix is
 `WINEPREFIX`, mapped as umu's (a Wine/Proton prefix there is left alone: `titania-pfx` inside it), else

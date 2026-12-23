@@ -5,7 +5,7 @@
 | `xdg-shell` | top-level windows, fullscreen, maximize, minimize | yes | — |
 | `wl_subcompositor` | zero-copy Vulkan client area | yes | — |
 | `wp_viewporter` | background buffer, mode emulation, DPI scaling | strongly recommended | full-size shm background; mode emulation degrades to no scaling |
-| `xdg-decoration-unstable-v1` | server-side decorations for `WS_CAPTION` windows | no | borderless windows (libdecor fallback on roadmap) |
+| `xdg-decoration-unstable-v1` | server-side decorations for `WS_CAPTION` windows | no | borderless windows |
 | `xdg-output-unstable-v1` | logical monitor geometry | no | `wl_output` mode size |
 | `relative-pointer-unstable-v1` | raw input, mouse-look | no | no `WM_INPUT` motion |
 | `pointer-constraints-unstable-v1` | pointer lock (mouse-look), `ClipCursor` | no | cursor can leave the window |
@@ -19,7 +19,7 @@
 | `xdg-toplevel-icon-v1` | the window icon (`WM_SETICON`, else the class icons) in task bars and window switchers: square premultiplied images at their own sizes and the sizes the compositor prefers, carried by every mapping | no | the compositor's default icon |
 | `xdg-dialog-v1` | owned top-level windows are children of the owner's toplevel (`xdg_toplevel.set_parent`, also without this global; re-applied whenever the owner is mapped, never a cycle); dialogs (`#32770`) and windows whose owner is disabled (DialogBox, modal loops) get an `xdg_dialog_v1`, modal while the owner is disabled | no | parent only: no dialog/modal treatment |
 | `ext-idle-notify-v1` | `GetLastInputInfo` sees input to native windows: the seat's resume after a second without input counts as input (v2's input notification ignores inhibitors) | no | only input to Titania windows, `SendInput` and process starts count |
-| `xdg-activation-v1` | bound for focus requests (token plumbing on roadmap) | no | — |
+| `xdg-activation-v1` | focus requests (`SetForegroundWindow`) and `FlashWindowEx` | no | — |
 | `linux-drm-syncobj-v1` | explicit sync for frames of other processes on the content subsurface (acquire and release points per commit); never while a Vulkan WSI or EGL of this process has that surface | no | implicit sync: the presenter waits for the GPU before handing a frame over |
 | `linux-dmabuf-v1` v4 | feedback (format table, tranches) for the same frames: formats best first, the scan-out tranche for fullscreen windows | no | v3 modifier events; without the protocol other processes' frames are not shown |
 | `presentation-time` | vblank timing per output (`src/vblank.cpp`): feedback on every commit Titania makes and chained on the content surface anchors a vblank grid that `DwmFlush`, `DwmGetCompositionTimingInfo`, `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` use; frames without a constant refresh rate (refresh 0: VRR) do not move it, it goes on at the mode's rate, the monitor's highest; swapchain pacing itself is Mesa's | no | grid of the `wl_output` mode's refresh on CLOCK_MONOTONIC (reported in QPC time, [sync.md](sync.md) "Clocks") |
@@ -28,9 +28,7 @@
 | `text-input-unstable-v3` | IME composition (imm32, `WM_IME_*`) | no | committed text only through the keyboard; no composition |
 | `kde_output_order_v1` | primary monitor (KDE only, see [window.md](window.md#kde-specific-code)) | no | first advertised output is primary |
 
-Verified in this repository against headless Weston 13 (the test suite). The compositor
-support matrix for KWin, Mutter and wlroots is part of the audit requested in
-`docs/ANALYSIS_PROMPT.md`, section E.
+The test suite runs on headless Weston. There is no recorded comparison of KWin, Mutter and wlroots yet.
 
 The monitors: the outputs' events are collected under `tt_wl_lock` and `mon_publish` (`src/wayland.cpp`) makes them the
 current list with one store. Readers (`tt_wl_monitor`, `tt_wl_monitor_count`) load it without a lock; an answer made of

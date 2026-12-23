@@ -42,6 +42,4 @@ compositor) and sums the reports up by source line. What the runs need, and why:
   built without ASan: its no-return hook fails on Windows stacks; frames left by an exception or a terminated
   thread then keep their poison (a stale `stack-buffer-overflow`, seen in ws2_32's `sref` in "Winsock
   robustness"). `HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY)` fails on ASan's allocator (kernelext).
-- Last runs (2026-12-03, headless, 225 tests): UBSan 216 passed, 0 reports; ASan 204 passed, failures all of
-  the kinds above (plus timeouts of slow tests: directory notifications, comlocal fuzz).
 - Cross-architecture tests need `build32-SAN` (not built by default): `msi caserver`, SysWOW64 netsh.

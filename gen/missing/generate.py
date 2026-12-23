@@ -2,9 +2,8 @@
 """Write docs/missing/: everything Titania still lacks for Windows parity, as checklists an agent can tick.
 
 usage: generate.py --tree TITANIA --cov COV_JSON --idx WINEIDX_JSON --iface IFACE_JSON --sdk SDKAPI_LIST
-                   --wine-sha SHA --out DIR [--prune]
-Ticks survive regeneration: an item ticked by hand stays ticked; an item the measurement now finds implemented is
-ticked and marked verified; --prune drops verified items.
+                   --wine-sha SHA --out DIR
+Ticks survive regeneration: an item ticked by hand stays ticked; an item the measurement now finds implemented is removed.
 """
 import argparse, collections, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -13,7 +12,6 @@ from missing_groups import FILES, GROUPS, SYSCALL, CORE  # noqa: E402
 ap = argparse.ArgumentParser()
 for a in ('tree', 'cov', 'idx', 'iface', 'sdk', 'wine-sha', 'out'):
     ap.add_argument('--' + a, required=True)
-ap.add_argument('--prune', action='store_true')
 A = ap.parse_args()
 
 cov = json.load(open(A.cov))
@@ -161,26 +159,24 @@ TASKS = {
         'In-image builtin WNDPROC thunk identity (tt_builtin_thunk_target across all builtin DLLs with compact lazy PE EATs) and User32 sync_backend/ShowWindow/SetWindowLong WM_SIZE state machine parity (FragPunk / codepage awmsg).',
         'Wayland buffer attach refcounting (gdi_buf::busy + wl_buffer.release), seat keyboard/pointer loss teardown, CLOCK_MONOTONIC pthread_cond_clockwait, and i386 inline-asm [[gnu::noinline, gnu::noipa]] enforced via tools/audit_guardrails.py.',
         'x64/i386 SEH/CONTEXT parity (EFlags restore/sanitize, Dr0-Dr7, CONTEXT_ARCH, XState) and per-DLL shared-export-table ordinal parity in src/ordinals.inc (Plutonium BO2 / xinput* / dwmapi / shcore / uxtheme).',
-        'i386: realign the stack to 16 bytes at every crossing from Windows code into host code (native anti-cheat modules, lsteamclient, unix-call thunks, Vulkan); CachyOS lib32-glibc fork() faulted on a 4-byte-aligned stack (BattleBit EAC launcher, topic 207e).',
+        'i386: realign the stack to 16 bytes at every crossing from Windows code into host code (native anti-cheat modules, lsteamclient, unix-call thunks, Vulkan); CachyOS lib32-glibc fork() faulted on a 4-byte-aligned stack (BattleBit EAC launcher).',
         'Untrusted binary parser & integer-overflow safety + libFuzzer regression coverage across GDI/GDI+/WIC/MSI/CAB/LZX/version/cursoricon/DNS/ASN.1/OLE/MF/DShow/XAudio2 under -fno-exceptions (GW2 / Wave C fuzzers).',
-        'Unresolved static imports: fail like Windows (STATUS_ENTRYPOINT_NOT_FOUND, error box) and log every missing name instead of a silent exit (AION 2, topic 216).',
-        'System DLLs exist as files in system32/SysWOW64 matching the loaded images (AION 2 opened system32\\ntdll.dll, topic 216).',
-        'The prefix looks like a fresh Windows 10: directories, files and registry keys programs probe (C:\\windows\\WinSxS missing broke Plutonium; topics 214b, 218).',
-        'Symlinks are reparse points (FILE_ATTRIBUTE_REPARSE_POINT): recursive deletes and copies must not follow them (topic 212 review H1).',
-        'No Wine or Linux details leak to ordinary programs (wine_* exports via GetProcAddress made GW2 report "Wine 0.0-unknown"; DECISIONS 46). Also check environment variables and registry.',
-        'System information is consistent across APIs: GetPerformanceInfo, GlobalMemoryStatusEx, processor identity, the host name\'s addresses (topic 215).',
+        'Unresolved static imports: fail like Windows (STATUS_ENTRYPOINT_NOT_FOUND, error box) and log every missing name instead of a silent exit (AION 2).',
+        'System DLLs exist as files in system32/SysWOW64 matching the loaded images (AION 2 opened system32\\ntdll.dll).',
+        'The prefix looks like a fresh Windows 10: directories, files and registry keys programs probe (C:\\windows\\WinSxS missing broke Plutonium).',
+        'Symlinks are reparse points (FILE_ATTRIBUTE_REPARSE_POINT): recursive deletes and copies must not follow them.',
+        'System information is consistent across APIs: GetPerformanceInfo, GlobalMemoryStatusEx, processor identity, the host name\'s addresses.',
         '32-bit D3DCompile needs a 32-bit vkd3d (Plutonium launcher draws nothing): ship it with Titania\'s deps.',
         'Behaviour audit of functions that look implemented but differ from Windows in edge cases (CommandLineToArgvW, WSAIoctl argument sizes, optional-NULL crypt32/cert store handles, versioned cbSize structs, UTF-16 vs UTF-8 sizing): compare with Wine\'s tests per DLL.'],
     'ac-syscalls': ['Complete remaining high-value Nt*/Zw* syscalls, probe all caller pointers via tt_probe_* (Class A), and enforce handle access rights & pseudo-handle STATUS_OBJECT_TYPE_MISMATCH parity (Classes B & C).'],
     'ac-steam': ['BattlEye on by default like Easy Anti-Cheat (src/anticheat.cpp ac_switches: be = all < 0 ? 1 : all; docs/ANTICHEAT.md, README.md, docs/arch/README.md).',
                  'One online session each in an Easy Anti-Cheat and a BattlEye title (needs the maintainer\'s account).',
-                 'Steam: ship lsteamclient so Steam games run without an installed Proton (review G1, docs/STEAM.md 80).',
-                 'Steam overlay (GameOverlayRenderer64.dll under DXVK) and Steam Input (review G3).'],
+                 'Steam: ship lsteamclient so Steam games run without an installed Proton (docs/STEAM.md).'],
     'ac-licensing': ['Kernel-driver services: StartService of a SERVICE_KERNEL_DRIVER fails with ERROR_SERVICE_NEVER_STARTED today (src/services.cpp ~631); check what Wine answers (winedevice.exe) with one Proton-working title that installs a driver, and match it.'],
-    'dotnet': ['.NET Framework 3.5 from Microsoft\'s offline installer (review N7).', 'XNA Framework 3.1 from Microsoft\'s redistributable (review N7).',
+    'dotnet': ['.NET Framework 3.5 from Microsoft\'s offline installer.', 'XNA Framework 3.1 from Microsoft\'s redistributable.',
                'The 112 missing mscoree hosting exports: forward to mscoreei.dll of the installed Framework.'],
-    'gfx-compiler': ['Decide whether Microsoft\'s d3dcompiler_47.dll can be installed instead of the builtin (license; review N5).'],
-    'gfx-legacy': ['A second source for the D3DX DLLs when Microsoft\'s DirectX June 2010 download is unreachable (review N2).'],
+    'gfx-compiler': ['Decide whether Microsoft\'s d3dcompiler_47.dll can be installed instead of the builtin (license).'],
+    'gfx-legacy': ['A second source for the D3DX DLLs when Microsoft\'s DirectX June 2010 download is unreachable.'],
     'ui-2d': ['DCompositionCreateSurfaceHandle returns E_NOTIMPL: cross-process composition surfaces for WebView2 visual hosting.'],
     'vid-mf': ['mlang still loads from an installed Wine or Proton if needed; rtworkq and gdiplus are now builtins. Complete remaining Media Foundation helpers (MFTEnum2, IMFMediaSourceExtension, standalone decoder DLL exports).'],
     'core-stubs': ['SetDeviceGammaRamp: apply gamma in the swapchain (as DXVK does for D3D gamma ramps); Wayland has no gamma API for ordinary clients.'],
@@ -190,7 +186,7 @@ TASKS = {
 # ------------------------------------------------------------------ tick state of an earlier run
 prev = {}
 for fn in os.listdir(OUT):
-    if fn.endswith('.md') and fn != 'DONE.md':   # DONE.md: kept as it is below
+    if fn.endswith('.md'):
         for line in open(os.path.join(OUT, fn), errors='replace'):
             m = (re.match(r'- \[([ xX])\] interface `([^`]+)` · (.+?) · \d+ methods', line) or
                  re.match(r'- \[([ xX])\] (?:class )?`([^`]+)` · ([^ ·]+)', line))
@@ -199,11 +195,6 @@ for fn in os.listdir(OUT):
             m = re.match(r'- \[([ xX])\] (.+)$', line)
             if m and line.startswith('- [') and '`' not in line[:12]:
                 prev[('task', m.group(2).strip())] = m.group(1).lower() == 'x'
-current = set()
-for k, lst in items.items():
-    for it in lst:
-        current.add((it['dll'], it['name']))
-verified = [k for k, ticked in prev.items() if k[0] != 'task' and k not in current]
 
 
 # ------------------------------------------------------------------ rendering
@@ -307,7 +298,7 @@ summary = []
 for fid, ftitle in FILES:
     lines = ['# %s' % ftitle, '',
              '> Generated by gen/missing/generate.py on Titania %s (Wine reference %s). Tick an item when it works and has a test; '
-             're-run `gen/missing/update.sh` to verify ticks (verified items get ✅). Constraints: Wayland only, native PipeWire only, '
+             're-run `gen/missing/update.sh` to verify ticks (verified items are removed). Constraints: Wayland only, native PipeWire only, '
              'no X11/XWayland/PulseAudio/ALSA paths, Microsoft\'s redistributables before builtins, every anti-cheat on by default.' % (commit, WSHA[:10]), '']
     total = collections.Counter()
     gl = [g for g in GROUPS if g['file'] == fid]
@@ -319,7 +310,7 @@ for fid, ftitle in FILES:
         c = counts(lst)
         total.update(c)
         total['task'] += len(tasks)
-        anchor = re.sub(r'[^a-z0-9 -]', '', g['title'].lower()).replace(' ', '-')
+        anchor = re.sub(r'[^a-z0-9_ -]', '', g['title'].lower()).replace(' ', '-')
         toc.append('- [%s](#%s): %d missing, %d stubs%s%s' % (g['title'], anchor, c['fn_missing'], c['fn_stub'],
                    ', %d interfaces' % c['iface'] if c['iface'] else '', ', %d classes' % c['class'] if c['class'] else ''))
         body += ['## %s' % g['title'], '',
@@ -354,19 +345,6 @@ for fid, ftitle in FILES:
     open(os.path.join(OUT, fid + '.md'), 'w').write('\n'.join(lines) + '\n')
     summary.append((fid, ftitle, total))
 
-# verified items (ticked before, now found implemented)
-if verified and not A.prune:
-    old = os.path.join(OUT, 'DONE.md')
-    keep = open(old).read().splitlines() if os.path.exists(old) else ['# Verified as implemented', '', 'Items that were ticked or listed earlier and that the measurement now finds implemented.', '']
-    keep += ['- [x] `%s` · %s · ✅ verified on %s' % (name, dll, commit) for dll, name in sorted(verified)]
-    seen, out = set(), []   # one line per function, its first verification
-    for ln in keep:
-        key = ln.split(' · ✅')[0]
-        if key == ln or key not in seen:
-            out.append(ln)
-        seen.add(key)
-    open(old, 'w').write('\n'.join(out) + '\n')
-
 # README
 rd = ['# What Titania still lacks for Windows parity', '',
       'Generated on Titania %s against Windows\' export lists (Wine\'s spec files, commented entries included), the COM/WinRT classes Wine registers, '
@@ -400,8 +378,7 @@ rd += ['', '## Reading an item', '',
        '- Items are grouped by tier inside each group: documented and in Wine first, internal and legacy last.', '',
        '## Updating', '',
        '`gen/missing/update.sh` fetches the references once (a sparse Wine checkout at the pinned commit and the file list of MicrosoftDocs/sdk-api) '
-       'into ~/.cache/titania-missing, measures the tree and rewrites these files. Ticks are kept; items now found implemented move to DONE.md with ✅. '
-       '`--prune` drops them.', '',
+       'into ~/.cache/titania-missing, measures the tree and rewrites these files. Ticks are kept; items now found implemented are removed.', '',
        '## Limits', '',
        '- Every function counts once; a list position says nothing about how many programs use it. The import census on real games '
        '(gen/import_gaps.py) is what tells you that, and should reorder work inside a tier.',

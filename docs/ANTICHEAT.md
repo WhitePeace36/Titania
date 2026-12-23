@@ -1,7 +1,6 @@
 # Anti-cheat: Easy Anti-Cheat and BattlEye through the Proton runtimes (experimental)
 
-**Status: on by default for Easy Anti-Cheat and BattlEye, experimental** (maintainer decision 33: every supported
-anti-cheat is on by default).
+**Status: on by default for Easy Anti-Cheat and BattlEye, experimental.**
 
 | Variable | Default | |
 |---|---|---|
@@ -75,8 +74,6 @@ Listed with `nm -D` / `objdump -p` from the Steam-installed files; nothing was e
 - EAC bridge Linux half (`v2/lib64/easyanticheat_x64.so`, `lib32/easyanticheat_x86.so`): needs a
   library named `ntdll.so` but imports no symbol from it (libc, libdl, libpthread only); exports
   `__wine_unix_call_funcs`.
-- (The names Proton's components look up, such as `__wine_unix_call` or `wine_get_unix_file_name`, are
-  resolved by `GetProcAddress` but are not listed in the builtin DLLs' export directories.)
 - EAC bridge DLL: `kernel32` (`GetModuleFileNameW`, `GetModuleHandleA`, `GetProcAddress`, heap, timers,
   `wine_get_unix_file_name`), `ntdll` (`NtQueryVirtualMemory`, `_vsnprintf`; by name `__wine_unix_call`
   and, optionally, the `__wine_dbg_*` helpers), `ucrtbase` string functions.
@@ -94,29 +91,24 @@ Newer EAC titles use the EOS variant: the game starts through "Easy Anti-Cheat B
 there is no `EasyAntiCheat_x64.dll` and no `.so` in the game directory, and the Proton runtime's
 bridge is not involved. The bootstrapper and the EOS SDK decide by themselves whether they run on Wine:
 both look for ntdll's `wine_get_version`. Without it the bootstrapper takes its Windows path, which needs
-the EAC Windows service and kernel driver, and that cannot work. So (maintainer decisions 19 and 33), with
-`TITANIA_EAC` on (the default) and only in the bootstrapper (detected by its file name `start_protected_game.exe`, or by
-its version resource when an `EasyAntiCheat` directory is beside it) and in the processes it starts (`EAC_LAUNCHERDIR` in
-their environment), `GetProcAddress(ntdll, "wine_get_version")` resolves to a function that returns `"10.0 (Titania)"`
-(and `wine_get_build_id` to `"wine-10.0 (Titania)"`, the form `wine --version` prints);
-neither is ever listed in an export directory and kernel32 does not resolve them. Every other program keeps "Titania is not
-Wine": ntdll returns NULL for those names.
+the EAC Windows service and kernel driver, and that cannot work. Titania's ntdll and kernel32 export the public Wine and Proton names
+(`wine_get_version`: `"10.0"`, `wine_get_build_id`, `__wine_unix_call`, `wine_get_unix_file_name`, ...: `is_public_wine_export` in
+`src/loader.cpp`) for every program, listed in their export directories, as Wine does; Proton's components need them too.
 
-The other Wine-named exports (`wine_*`, `__wine_*`: kernel32's `wine_get_unix_file_name`/`wine_get_dos_file_name`,
-ntdll's `__wine_unix_call`, `__wine_get_unix_env`, `wine_nt_to_unix_file_name`, ...) exist for Proton's components.
-GetProcAddress and LdrGetProcedureAddress resolve them only (decision 46, src/loader_api.cpp) for code of a module loaded from a
-Wine/Proton directory (Wine's `<arch>-windows` layout, `TITANIA_WINE_DLLS`), for the translation layers Titania ships
+Only opengl32's internal `wglWine*` helpers are kept from ordinary programs. GetProcAddress and LdrGetProcedureAddress resolve
+them (`src/loader_api.cpp`) for code of a module loaded from a Wine/Proton directory (Wine's `<arch>-windows` layout, `TITANIA_WINE_DLLS`), for the translation layers Titania ships
 (DXVK, VKD3D-Proton, dxvk-nvapi, d7vk, winevulkan: by module name, as before), for modules of the Steam client install
 (`STEAM_COMPAT_CLIENT_INSTALL_PATH`, outside `steamapps/`) in a process whose main executable is one too (Steam's helpers
 such as `legacycompat/iscriptevaluator.exe`, never the overlay DLL inside a game), for Titania's own code, and for every
-caller in an anti-cheat process (EOS Easy Anti-Cheat, BattlEye). Any other program gets NULL and
-`ERROR_PROC_NOT_FOUND`, as on Windows: a program that tests `kernel32!wine_get_unix_file_name` for Wine does not find
-it (Guild Wars 2 logged "OSVersion: Wine 0.0-unknown" before). Behind a GetProcAddress hook (Steam's overlay, ReShade,
+caller in an anti-cheat process (EOS Easy Anti-Cheat, BattlEye). Any other program gets NULL and `ERROR_PROC_NOT_FOUND`, as on Windows. Behind a GetProcAddress hook (Steam's overlay, ReShade,
 RTSS, Discord's overlay) the hook DLL is the caller: up to 8 frames above a caller DLL that is not allowed are walked, and a
 frame in an allowed module allows the lookup (never for a caller in the main executable). Delay-load imports
 (ResolveDelayLoadedAPI) are decided on the module whose descriptor it is. Static imports of these names still bind (a Windows
-program does not have them). The same scope holds for everything else in this section: the reserved page,
-the run as `wine64-preloader` / `wine-preloader`, the pid record.
+program does not have them).
+
+The rest of this section is only for the bootstrapper (detected by its file name `start_protected_game.exe`, or by its version resource
+when an `EasyAntiCheat` directory is beside it) and the processes it starts (`EAC_LAUNCHERDIR` in their environment), with
+`TITANIA_EAC` on: the reserved page, the run as `wine64-preloader` / `wine-preloader`, the pid record.
 
 
 What the bootstrapper's Linux module needs from the process (observed in a live run with Polygon, bootstrapper
@@ -171,10 +163,10 @@ Nothing of the anti-cheat is changed or bypassed: Titania only has the loader na
 under Proton. In the game itself, two Titania gaps blocked the menu and are fixed: `qwave.dll` (Discord's SDK) and
 overlapped `ReadFile` on io_uring returning only the cached part of a range (pak checksum errors).
 A child that exits in the bootstrapper (an EAC failure path) can hang in Mesa RADV's exit handler (a fork-child
-problem in Mesa), so such a failure shows no error; see `titania-patches/upstream/mesa-radv-atexit-fork.md`.
+problem in Mesa), so such a failure shows no error.
 The 32-bit bootstrapper's Windows code calls its Linux module straight, so the module calls libc with whatever
 stack the program has (4-byte aligned). A libc built for x86-64-v3 (CachyOS lib32-glibc) keeps SSE values on a
-16-byte aligned stack in some functions and crashed in `fork` (topic 270). The executable therefore exports the
+16-byte aligned stack in some functions and crashed in `fork`. The executable therefore exports the
 libc functions the module imports that do so and calls libc's on a realigned stack (`src/process.cpp`,
 `src/unixlib.dynlist`; i386 only, other functions and x86-64 untouched): `fork`, `getaddrinfo`, `gmtime`,
 `localtime_r`. Found with `tools/v3scan.py` on CachyOS lib32-glibc 2.44 (70 exports affected, 4 of them among the
@@ -215,8 +207,7 @@ any DLL or entry point of the program runs (Steam's DRM wrapper reads the key fr
 The DLLs then load through the existing redirect (`src/loader.cpp` `steam_redirect`: exports jump into
 Proton's `lsteamclient`, whose Linux half loads `~/.steam/sdk64/steamclient.so`; without an installed Proton
 that has one, Titania's own build from Proton's source, `packaging/deps.sh`). A DLL the Windows client
-imports that Titania lacks (`imagehlp.dll`) is stubbed, as its code never runs. The Steam package
-(topic 93) reuses the function. Test: `tests/steambridge.sh` (scratch Steam, stand-in `steam` process).
+imports that Titania lacks (`imagehlp.dll`) is stubbed, as its code never runs. Titania's Steam tool uses the same function. Test: `tests/steambridge.sh` (scratch Steam, stand-in `steam` process).
 Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` to "Launching main menu".
 
 ## Known limits
@@ -237,8 +228,8 @@ Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` t
   error, or be accepted locally and rejected remotely.
 - **Playing online with it is at your own risk.** A kick or an account sanction is the game
   operator's decision; Titania cannot appeal it. Do not test with an account you care about.
-- With `TITANIA_EAC` on (the default), and for EOS Easy Anti-Cheat's processes only, Titania presents itself the way Proton's Wine
-  does where EAC looks (maintainer decision 35): ntdll resolves `wine_get_version` ("10.0 (Titania)"), a game it starts is named after its program, the
+- With `TITANIA_EAC` on (the default), and for EOS Easy Anti-Cheat's processes only, Titania starts programs the way Proton's Wine
+  does: a game it starts is named after its program, the
   bootstrapper runs as `wine64-preloader` (32-bit: `wine-preloader`), and the runtime accepts Wine's preloader command line (above). It
   does not patch, hook or work around any anti-cheat code or check. If a check fails, that title is unsupported.
 - The runtimes are Valve's and change with Steam updates; expect breakage.
