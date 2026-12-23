@@ -3833,6 +3833,11 @@ run "test_held_files_1440 pending (an installer that meets files in use keeps th
     WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx" ../titania test_held_files_1440.exe pending $i || exit 1
   done
 '
+run "test_held_files_1440 stages (the commit of a transaction: every new content is synced before the first name changes, a disk that fails or a staged file that is gone fails it and the old files stay, a file deleted on close does not)" "HELD STAGES IN ORDER" sh -c '
+  o=$(WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/held_sync.so" ../titania test_held_files_1440.exe stages 2>&1); r=$?
+  printf "%s\n" "$o"; [ $r = 0 ] || exit 1
+  printf "%s\n" "$o" | awk "/STAGE synced .*\\/order\\// { s++; if (n) late = 1 } /STAGE renamed .*\\/order\\// { n++ } END { if (s != 3 || n != 3 || late) exit 1; print \"HELD STAGES IN ORDER\" }"
+'
 run "test_schannel_fault_1440 (Wave 1440: message and handshake buffers that go away during a TLS or NTLM call: an error, not the end of the process)" "test_schannel_fault_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_schannel_fault_1440.exe
 run "test_cryptdll_finish_1440 (Wave 1440: a cryptdll checksum context finished while another thread sums, a buffer that goes away)" "test_cryptdll_finish_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_cryptdll_finish_1440.exe
 run "test_ws_channel_end_1440 (Wave 1440: webservices receive timeout, abort during an accept, threads ended inside an I/O, UDP channels of one listener, two senders and two receivers on one channel, a frame given up half read)" "test_ws_channel_end_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ws_channel_end_1440.exe

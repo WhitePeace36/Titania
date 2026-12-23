@@ -37,7 +37,6 @@
 #include <fcntl.h>
 #include <new>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #ifndef RENAME_NOREPLACE
@@ -546,7 +545,7 @@ tt_object *reg_find_addref_locked(std::unordered_map<KtmGuidKey, tt_object *, Kt
 /* from gets the name to, which nothing else has: 0 or the errno */
 static int rename_new(const std::string &from, const std::string &to)
 {
-    if (!syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), (unsigned)RENAME_NOREPLACE)) return 0;
+    if (!renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE)) return 0;
     if (errno != EINVAL && errno != ENOSYS) return errno;
     if (link(from.c_str(), to.c_str())) return errno;   /* a file system without the flag */
     (void)unlink(from.c_str());
@@ -554,7 +553,16 @@ static int rename_new(const std::string &from, const std::string &to)
 }
 static int swap_names(const std::string &a, const std::string &b)
 {
-    return syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), (unsigned)RENAME_EXCHANGE) ? errno : 0;
+    return renameat2(AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), RENAME_EXCHANGE) ? errno : 0;
+}
+static int sync_file(const std::string &n)
+{
+    int fd, e = 0;
+    while ((fd = open(n.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0 && errno == EINTR) {}
+    if (fd < 0) return errno;
+    while (fsync(fd) && (e = errno) == EINTR) e = 0;
+    close(fd);
+    return e == EINVAL ? 0 : e;   /* (a file system without it) */
 }
 /* what a name stands for; st_ino 0: nothing */
 static struct stat named(const std::string &n)
@@ -572,6 +580,13 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
     struct Done { std::unordered_map<std::string, TxStagedFile>::iterator it; How how; ino_t ino; };
     std::vector<Done> done;
     int err = 0;
+    /* all new content is on the disk before the first name changes: after a power cut a file is the old or the new one */
+    for (auto it = staged.begin(); it != staged.end() && !err; ++it) {
+        const TxStagedFile &sf = it->second;
+        if (sf.deleted || sf.target_unix.empty()) continue;
+        err = sync_file(sf.stage_unix);
+        if (err == ENOENT && sf.delete_on_close) err = 0;
+    }
     for (auto it = staged.begin(); it != staged.end() && !err; ++it) {
         TxStagedFile &sf = it->second;
         const std::string &to = sf.target_unix;
@@ -587,12 +602,12 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             snprintf(name, sizeof name, ".tt_ktm_%016llx.tmp", (unsigned long long)r);
             std::string aside = to.substr(0, to.rfind('/') + 1) + name;
             how = REMOVED;
-            e = rename_new(to, aside);
+            e = rename(to.c_str(), aside.c_str()) ? errno : 0;
             if (e == ENOENT) continue;
             if (!e) sf.stage_unix = aside;
-        } else if (!ino) {   /* the program deleted it itself (FILE_FLAG_DELETE_ON_CLOSE), if its folder is still there */
-            e = named(to.substr(0, to.rfind('/') + 1)).st_ino ? 0 : ENOENT;
-            if (!e) continue;
+        } else if (!ino) {
+            if (sf.delete_on_close) continue;
+            e = ENOENT;
         } else for (;;) {
             e = sf.noreplace ? ENOENT : swap_names(sf.stage_unix, to);
             if (!e) {

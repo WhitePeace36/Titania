@@ -7,6 +7,7 @@
  * argv: (none)            all of it
  *       bench [N]         N times OpenColorProfile, WritePrivateProfileString, and a database with 100 queries
  *       pending 1|2|3|4   an installer over files in use, and what the next start of Windows does; one prefix, in this order
+ *       stages            what a commit of a transaction does with its staged files; with LD_PRELOAD=held_sync.so
  *       db FILE MODE      child process: has the database open until the event is set
  *       lock FILE         child process: has a byte of the file locked, then exits without unlocking
  *       commit DIR 0|1    child process: commits (0: MsiDatabaseCommit, 1: MsiSummaryInfoPersist) until it is killed
@@ -652,6 +653,54 @@ static void test_ktm(void)
         CHECK(!left, "%d files left in the folder", left);
     }
 }
+/* the staged files of a transaction. held_sync.so prints when one is synced and when one gets a name (run_tests.sh looks at the
+ * order in the folder "order"), and in the folder "nosync" the disk fails */
+static void test_stages(void)
+{
+    HANDLE (WINAPI *create)(void *, void *, DWORD, DWORD, DWORD, DWORD, LPWSTR) = proc("ktmw32", "CreateTransaction");
+    BOOL (WINAPI *commit)(HANDLE) = proc("ktmw32", "CommitTransaction"), (WINAPI *rollback)(HANDLE) = proc("ktmw32", "RollbackTransaction");
+    HANDLE (WINAPI *open)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE, HANDLE, void *, void *) = proc("kernel32", "CreateFileTransactedW");
+    BOOL (WINAPI *move)(LPCWSTR, LPCWSTR, void *, void *, DWORD, HANDLE) = proc("kernel32", "MoveFileTransactedW");
+    WCHAR top[MAX_PATH], f[4][MAX_PATH], x[MAX_PATH]; WIN32_FIND_DATAW fd; HANDLE h, t; DWORD w; int n;
+    wcscpy(top, g_dir);
+    for (int bad = 0; bad < 2; bad++) {
+        swprintf(g_dir, MAX_PATH, L"%ls\\%ls", top, bad ? L"nosync" : L"order");
+        CHECK(CreateDirectoryW(g_dir, NULL), "folder");
+        t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+        for (int k = 0; k < 3; k++) {
+            swprintf(x, MAX_PATH, L"s%d.dat", k);
+            CHECK(put(in_dir(f[k], x), "old", 3), "old file");
+            CHECK((h = open(f[k], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "staged file");
+        }
+        BOOL ok = commit(t);
+        for (int k = n = 0; k < 3; k++) n += holds(f[k], bad ? "old" : "NEW", 3);
+        CHECK(ok == !bad && n == 3, "commit%s: %d, %d of 3 files as they should be", bad ? " on a disk that fails" : "", ok, n);
+        CloseHandle(t);
+        for (int k = 0; k < 3; k++) DeleteFileW(f[k]);
+        CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
+    }
+    wcscpy(g_dir, top);
+    /* something else deleted the staged copy of a moved file */
+    in_dir(f[0], L"a.dat"); in_dir(f[1], L"b.dat");
+    t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(put(f[0], "the only copy", 13) && move(f[0], f[1], NULL, NULL, 0, t), "a moved file");
+    n = 0;
+    h = FindFirstFileW(in_dir(x, L".tt_ktm*"), &fd);
+    if (h != INVALID_HANDLE_VALUE) { do n += DeleteFileW(in_dir(x, fd.cFileName)); while (FindNextFileW(h, &fd)); FindClose(h); }
+    CHECK(n == 1, "%d staged files deleted", n);
+    CHECK(!commit(t) && holds(f[0], "the only copy", 13) && !there(f[1]), "a commit without the staged file: the source is there: %d", there(f[0]));
+    CHECK(rollback(t) && holds(f[0], "the only copy", 13), "RollbackTransaction");
+    CloseHandle(t); DeleteFileW(f[0]);
+    /* the program itself did (0: with the first open, 1: with the second one): the others are committed */
+    for (int i = 0; i < 2; i++) {
+        t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+        CHECK((h = open(f[0], GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, i ? 0 : FILE_FLAG_DELETE_ON_CLOSE, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "a file");
+        if (i) CHECK((h = open(f[0], GENERIC_WRITE | DELETE, 0, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "opened again");
+        CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "another file");
+        CHECK(commit(t) && !there(f[0]) && holds(f[1], "NEW", 3), "a file deleted on close, %d: there %d, the other one %d", i, there(f[0]), there(f[1]));
+        CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]);
+    }
+}
 /* exports and transforms over a file another program has open (each is a save) */
 static void test_msi_savers(void)
 {
@@ -1215,6 +1264,7 @@ int wmain(int argc, WCHAR **argv)
     swprintf(g_dir, MAX_PATH, L"C:\\heldfiles%lu", (unsigned long)GetCurrentProcessId());
     CHECK(CreateDirectoryW(g_dir, NULL), "folder");
     if (argc > 3 && !wcscmp(argv[1], L"bench")) bench(_wtoi(argv[2]), _wtoi(argv[3]));
+    else if (argc > 1 && !wcscmp(argv[1], L"stages")) test_stages();
     else {
         test_icm();
         test_ini();

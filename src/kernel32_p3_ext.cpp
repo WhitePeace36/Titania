@@ -1011,6 +1011,11 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
         if (!existing_stage_win.empty()) {
             HANDLE hf = pCF((const WCHAR *)existing_stage_win.c_str(), access, share, sa, disp, flags, templ);
             if (hf == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+            if (flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) {
+                tt::ScopedLock lk(tt_ktm::ktm_reg().mu);
+                auto it = t->staged_files.find(key);
+                if (it != t->staged_files.end() && it->second.stage_unix == existing_stage_unix) it->second.delete_on_close = true;
+            }
             if (is_creating_disp) {
                 bool tx_inactive = false, stale = false;
                 {
@@ -1106,7 +1111,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                         old_stage = std::move(it->second.stage_unix);
                     bool noreplace = (!was_deleted && disp == DISP_CREATE_NEW);
                     if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
-                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace };
+                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace, (flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) != 0 };
                 }
             }
         }

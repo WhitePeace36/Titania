@@ -570,7 +570,7 @@ $(BUILD)/tests/test_media_overread_1440.exe: tests/wave_1351_media_tls_p5_siblin
 $(BUILD)/tests/test_media_overread_1440.exe: TEST_LIBS += -lmsacm32 -lvfw32 -lcomctl32 -lole32 -loleaut32 -luuid -lstrmiids -lmf -lmfplat -lmfreadwrite -lmfuuid -lcrypt32 -lsecur32 -lws2_32 -lgdi32 -luser32 -lwindowscodecs -ldxguid
 $(BUILD)/tests/test_file_saves_1440.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lvfw32 -lcrypt32 -lwininet -lgdi32 -lshell32 -ladvapi32
 $(BUILD)/tests/test_held_files_1440.exe: private TEST_LIBS += -municode -lmscms -lmsi -ladvapi32
-$(BUILD)/tests/test_held_files_1440.exe: | $(BUILD)/tests/msi.exe   # msi_ca32.dll, msi_ca64.dll; private: msi.exe must not get -municode
+$(BUILD)/tests/test_held_files_1440.exe: | $(BUILD)/tests/held_sync.so $(BUILD)/tests/msi.exe   # msi_ca32.dll, msi_ca64.dll; private: msi.exe must not get -municode
 $(BUILD)/tests/test_perf_storm_ui_media_ole_1440.exe: TEST_LIBS += -lwindowscodecs -lmfplat -lmfuuid
 $(BUILD)/tests/test_perf_storm_wayland_wsi_1440.exe: TEST_LIBS += -ldwmapi
 $(BUILD)/tests/test_opt_gdiplus_font_text_1440.exe: TEST_LIBS += -lgdiplus -lole32
@@ -719,6 +719,8 @@ $(BUILD)/tests/regfault.so: tests/regfault_unix.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -Wall -Wextra -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/forkprobe.so: tests/forkprobe.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
+$(BUILD)/tests/held_sync.so: tests/held_sync.c | $(BUILD)/tests
+	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c tests/stackalign.h | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
