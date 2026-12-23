@@ -14,10 +14,17 @@
  * that a thread which only waits for the object ends at once, the locks of 12 nested documents, the rounds with three more
  * threads at work ("busy": on the same object; "own layouts": on theirs, of the same font), the program's own font objects.
  *
+ * Threads ended in BitBlt and SetPixel next to a thread that paints ("gdi"): it paints on. (Bug: one ended in BitBlt gave the
+ * reader's side of the GDI lock back twice, every later GDI call of the process waited for good.)
+ *
+ * The same twice given back use, elsewhere. "acm": a thread is ended in acmStreamSize or acmStreamConvert, then
+ * acmStreamClose answers (it hung). "xaudio2": threads are ended in GetVolume, then an effect's SetParameters still runs
+ * outside of the engine lock (another thread's GetVolume answers in it).
+ *
  * And a handler that feeds the very MAC hash whose call faulted, then lets the call go on: no overrun of its block buffer.
  *
  * No argument: everything, in processes of its own, four at a time. "term|exit|exitthread|suspended|unmap|handler NAME", "user NAME"
- * (all of these but exit), "reenter", "waiter|rounds NAME", "deep", "inline", "region": one case. "bench": us
+ * (all of these but exit), "reenter", "waiter|rounds NAME", "deep", "inline", "region", "gdi", "acm", "xaudio2": one case. "bench": us
  * from ExitProcess to DLL_PROCESS_DETACH, and of TerminateThread. "x NAME": the child of "exit". */
 #define COBJMACROS
 #include <initguid.h>
@@ -26,6 +33,10 @@
 #include <bcrypt.h>
 #include <dwrite_2.h>
 #include <msxml2.h>
+#include <mmreg.h>
+#include <msacm.h>
+#include <xapo.h>
+#include <xaudio2.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
@@ -837,12 +848,142 @@ static struct job *job(const char *part, const char *name)
     snprintf(j->a, sizeof j->a, name ? "%s \"%s\"" : "%s", part, name);
     return j;
 }
+/* ---- GDI: threads that draw are ended, one that paints goes on */
+static HDC gdi_dc(void)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 200, -200, 1, 32, BI_RGB } };
+    HDC d = CreateCompatibleDC(NULL);
+    SelectObject(d, CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &(void *){ NULL }, NULL, 0));
+    return d;
+}
+static volatile LONG g_fills;
+static DWORD WINAPI gdi_painter(void *p)
+{
+    (void)p;
+    HDC d = gdi_dc(); HBRUSH b = CreateSolidBrush(RGB(9, 8, 7));
+    for (;;) { FillRect(d, &(RECT){ 0, 0, 200, 200 }, b); InterlockedIncrement(&g_fills); }
+}
+static DWORD WINAPI gdi_drawer(void *p)
+{
+    HDC d = gdi_dc(), e = gdi_dc();
+    for (;;) if (p) SetPixel(d, 1, 1, RGB(1, 2, 3)); else BitBlt(d, 0, 0, 200, 200, e, 0, 0, SRCCOPY);
+}
+static void t_gdi(void)
+{
+    HANDLE pt = CreateThread(NULL, 0, gdi_painter, NULL, 0, NULL);
+    for (int r = 0; r < 150 && !g_fail; r++) {
+        HANDLE t[2];
+        for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, gdi_drawer, (void *)(INT_PTR)i, 0, NULL);
+        Sleep(1 + r % 3);
+        for (int i = 0; i < 2; i++) {
+            if (r % 4 == 3) SuspendThread(t[i]);
+            CHECK(TerminateThread(t[i], 7), "round %d", r);
+            LONG n = g_fills;
+            for (ULONGLONG t0 = GetTickCount64(); g_fills - n < 3 && GetTickCount64() - t0 < 5000; ) Sleep(0);
+            CHECK(g_fills - n >= 3, "round %d: a thread was ended in %s, %d fills in 5 s", r, i ? "SetPixel" : "BitBlt", (int)(g_fills - n));
+            CHECK(WaitForSingleObject(t[i], 5000) == WAIT_OBJECT_0, "round %d", r);
+            CloseHandle(t[i]);
+        }
+    }
+    TerminateThread(pt, 0); CloseHandle(pt);
+    if (g_fail) TerminateProcess(GetCurrentProcess(), 1);   /* (nothing here can use GDI any more) */
+}
+/* ---- a thread that uses an object in a loop: ended once it is well at work */
+static void end_at_work(DWORD (WINAPI *f)(void *), void *arg, int r)
+{
+    LONG n = g_prog;
+    HANDLE t = CreateThread(NULL, 0, f, arg, 0, NULL);
+    for (ULONGLONG t0 = GetTickCount64(); g_prog - n < 50 && GetTickCount64() - t0 < 5000; ) Sleep(0);
+    CHECK(g_prog - n >= 50, "round %d: %d calls in 5 s", r, (int)(g_prog - n));
+    CHECK(TerminateThread(t, 1) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "round %d", r);
+    CloseHandle(t);
+}
+/* ---- msacm32 */
+static HACMSTREAM g_acm; static ACMSTREAMHEADER g_ahd;
+static DWORD WINAPI acm_user(void *conv)
+{
+    for (DWORD o;; InterlockedIncrement(&g_prog)) if (conv) acmStreamConvert(g_acm, &g_ahd, 0); else acmStreamSize(g_acm, 4096, &o, ACM_STREAMSIZEF_SOURCE);
+}
+static DWORD WINAPI acm_closer(void *p) { (void)p; return acmStreamClose(g_acm, 0); }
+static void t_acm(void)
+{
+    WAVEFORMATEX a = { WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0 }, b = { WAVE_FORMAT_PCM, 1, 22050, 44100, 2, 16, 0 };
+    static BYTE in[64], out[128];
+    for (int r = 0; r < 120 && !g_fail; r++) {
+        const char *what = r & 1 ? "acmStreamConvert" : "acmStreamSize";
+        g_ahd = (ACMSTREAMHEADER){ .cbStruct = sizeof g_ahd, .pbSrc = in, .cbSrcLength = sizeof in, .pbDst = out, .cbDstLength = sizeof out };
+        CHECK(!acmStreamOpen(&g_acm, NULL, &a, &b, NULL, 0, 0, 0) && !acmStreamPrepareHeader(g_acm, &g_ahd, 0), "round %d", r);
+        end_at_work(acm_user, (void *)(INT_PTR)(r & 1), r);
+        HANDLE q = CreateThread(NULL, 0, acm_closer, NULL, 0, NULL); DWORD c = 99;
+        CHECK(WaitForSingleObject(q, 5000) == WAIT_OBJECT_0, "round %d: a thread was ended in %s, acmStreamClose hangs", r, what);
+        GetExitCodeThread(q, &c);
+        CHECK(!c, "round %d: a thread was ended in %s, acmStreamClose: %u", r, what, (unsigned)c);
+        CloseHandle(q);
+    }
+    if (g_fail) TerminateProcess(GetCurrentProcess(), 1);
+}
+/* ---- XAudio2: an effect that asks in SetParameters whether the engine lock is free */
+static IXAudio2SubmixVoice *g_sub; static volatile LONG g_held;
+static IXAPO xa_fx; static IXAPOParameters xa_fp;
+static DWORD WINAPI xa_once(void *p) { float f; (void)p; IXAudio2SubmixVoice_GetVolume(g_sub, &f); return 0; }
+static DWORD WINAPI xa_user(void *p) { for (;; InterlockedIncrement(&g_prog)) xa_once(p); }
+static HRESULT WINAPI xa_qi(IXAPO *t, REFIID i, void **o)
+{
+    (void)t;
+    *o = IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IXAPO) ? (void *)&xa_fx : IsEqualIID(i, &IID_IXAPOParameters) ? (void *)&xa_fp : NULL;
+    return *o ? S_OK : E_NOINTERFACE;
+}
+static ULONG WINAPI xa_ref(IXAPO *t) { (void)t; return 1; }
+static HRESULT WINAPI xa_props(IXAPO *t, XAPO_REGISTRATION_PROPERTIES **p)
+{
+    (void)t;
+    if (!(*p = CoTaskMemAlloc(sizeof **p))) return E_OUTOFMEMORY;
+    memset(*p, 0, sizeof **p);
+    (*p)->Flags = XAPO_FLAG_INPLACE_REQUIRED | XAPO_FLAG_CHANNELS_MUST_MATCH;
+    (*p)->MinInputBufferCount = (*p)->MaxInputBufferCount = (*p)->MinOutputBufferCount = (*p)->MaxOutputBufferCount = 1;
+    return S_OK;
+}
+static HRESULT WINAPI xa_fmt(IXAPO *t, const WAVEFORMATEX *a, const WAVEFORMATEX *b, WAVEFORMATEX **c) { (void)t; (void)a; (void)b; if (c) *c = NULL; return S_OK; }
+static HRESULT WINAPI xa_init(IXAPO *t, const void *d, UINT32 n) { (void)t; (void)d; (void)n; return S_OK; }
+static void WINAPI xa_nop(IXAPO *t) { (void)t; }
+static HRESULT WINAPI xa_lock(IXAPO *t, UINT32 a, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *b, UINT32 c, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *d) { (void)t; (void)a; (void)b; (void)c; (void)d; return S_OK; }
+static void WINAPI xa_process(IXAPO *t, UINT32 a, const XAPO_PROCESS_BUFFER_PARAMETERS *b, UINT32 c, XAPO_PROCESS_BUFFER_PARAMETERS *d, BOOL e) { (void)t; (void)a; (void)b; (void)c; (void)d; (void)e; }
+static UINT32 WINAPI xa_calc(IXAPO *t, UINT32 n) { (void)t; return n; }
+static IXAPOVtbl xa_vtbl = { xa_qi, xa_ref, xa_ref, xa_props, xa_fmt, xa_fmt, xa_init, xa_nop, xa_lock, xa_nop, xa_process, xa_calc, xa_calc };
+static HRESULT WINAPI xa_pqi(IXAPOParameters *t, REFIID i, void **o) { (void)t; return xa_qi(&xa_fx, i, o); }
+static ULONG WINAPI xa_pref(IXAPOParameters *t) { (void)t; return 1; }
+static void WINAPI xa_set(IXAPOParameters *t, const void *d, UINT32 n)
+{
+    (void)t; (void)d; (void)n;
+    HANDLE h = CreateThread(NULL, 0, xa_once, NULL, 0, NULL);
+    g_held = WaitForSingleObject(h, 5000) != WAIT_OBJECT_0;
+    CloseHandle(h);
+}
+static void WINAPI xa_get(IXAPOParameters *t, void *d, UINT32 n) { (void)t; (void)d; (void)n; }
+static IXAPOParametersVtbl xa_pvtbl = { xa_pqi, xa_pref, xa_pref, xa_set, xa_get };
+static IXAPO xa_fx = { &xa_vtbl }; static IXAPOParameters xa_fp = { &xa_pvtbl };
+static void t_xaudio2(void)
+{
+    IXAudio2 *a; IXAudio2MasteringVoice *m; int v = 1;
+    XAUDIO2_EFFECT_DESCRIPTOR ed = { (IUnknown *)&xa_fx, TRUE, 2 }; XAUDIO2_EFFECT_CHAIN ch = { 1, &ed };
+    HRESULT (WINAPI *create)(IXAudio2 **, UINT32, XAUDIO2_PROCESSOR) = (void *)GetProcAddress(LoadLibraryA("xaudio2_9.dll"), "XAudio2Create");
+    CoInitializeEx(NULL, 0);
+    CHECK(create && !create(&a, 0, 1) && !IXAudio2_CreateMasteringVoice(a, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects)
+          && !IXAudio2_CreateSubmixVoice(a, &g_sub, 2, 48000, 0, 0, NULL, &ch), "no engine");
+    for (int r = 0; r < 40 && !g_fail; r++) {
+        if (r) end_at_work(xa_user, NULL, r);
+        g_held = -1;
+        CHECK(!IXAudio2SubmixVoice_SetEffectParameters(g_sub, 0, &v, sizeof v, 5) && !IXAudio2_CommitChanges(a, 5), "round %d", r);
+        CHECK(!g_held, "after %d ended threads: %s", r, g_held < 0 ? "no SetParameters" : "SetParameters runs under the engine lock");
+    }
+    TerminateProcess(GetCurrentProcess(), g_fail != 0);   /* (the engine is not taken down: not what is tested) */
+}
 static void all(void)
 {
     HANDLE h[4]; struct job *at[4]; int n = 0, next = 0;
     for (int i = 0; i < N(rounds); i++) job("rounds", rounds[i].name);
     for (int i = 0; i < N(users); i++) { job("user", users[i].name); job("x", users[i].name)->exits = &users[i]; if (i < 6) job("waiter", users[i].name); }
-    job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL);
+    job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL); job("gdi", NULL); job("acm", NULL); job("xaudio2", NULL);
     while (n || next < g_njobs) {
         while (n < N(h) && next < g_njobs) {
             struct job *j = &g_jobs[next++];
@@ -887,8 +1028,11 @@ int main(int argc, char **argv)
     if (!strcmp(part, "deep")) t_deep();
     if (!strcmp(part, "inline")) t_inline();
     if (!strcmp(part, "region")) t_region();
+    if (!strcmp(part, "gdi")) t_gdi();
+    if (!strcmp(part, "acm")) t_acm();
+    if (!strcmp(part, "xaudio2")) t_xaudio2();
     if (!strcmp(part, "reenter")) { capi_open(); t_reenter(); }
-    if (strchr("wrdi", part[0])) goto done;
+    if (strchr("wrdiga", part[0])) goto done;
     bool user = !strcmp(part, "user");
     for (int i = 0; i < N(users); i++) {
         const struct user *u = &users[i];

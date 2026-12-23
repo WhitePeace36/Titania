@@ -175,6 +175,15 @@ recurring across new code:
  40. curl-thread-share:
        Flags `CURL_LOCK_DATA_COOKIE`/`CONNECT`/`HSTS`: libcurl does not support
        sharing these between concurrent threads, whatever the lock callbacks do.
+ 41. unwind-entry-outlives-undo:
+       Flags a class with a `tt_unwind_entry`/`tt::CallEntry` member that gives
+       back in the body of its own destructor: the entry is still listed there, and
+       a thread that was ended stops in the unlock and gives back a second time.
+       Give back in the destructor of a base or an earlier member, or drop the
+       entry (`pop()`, `unlock()`) under the lock.
+       Not seen: an entry declared before the member that holds the lock, a pop()
+       after the unlock, a std::optional entry, an entry in a base class, entries
+       pushed to tt_unwind_locks by hand.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -1522,12 +1531,54 @@ def check_curl_thread_share(files: Sequence[Tuple[str, str]], cache: "CodeCache"
     return findings
 
 
+_UNWIND_MEMBER_RE = re.compile(r"\b(?:tt_unwind_entry|(?:tt::)?CallEntry)\s+(\w+)\s*[\[,;{=]")
+# giving back twice is harmless there
+_UNWIND_TWICE_OK = {
+    ("src/d2d1_effect.cpp", "EffectCycleGuard"),   # cuts a stack back to a fixed depth
+    ("src/util/call_refs.h", "CallRefs"),          # its entry does nothing on an ended thread
+}
+
+
+def check_unwind_entry_outlives_undo(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    """An ended thread runs what is listed in tt_unwind_locks when it leaves its no-suspend region."""
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if "tt_unwind_entry" not in cache.raw(rel) and "CallEntry" not in cache.raw(rel):
+            continue
+        code = cache.stripped_no_strings(rel)
+        for cm in _ANON_CLASS_RE.finditer(code):
+            name, body = cm.group(1), code[cm.end() - 1:_extract_balanced_braces(code, cm.end() - 1)]
+            members = _UNWIND_MEMBER_RE.findall(_flatten_class_top_level(body))
+            if not members or (rel, name) in _UNWIND_TWICE_OK:
+                continue
+            dtor = re.compile(r"~" + name + r"\s*\(\s*\)\s*(?:noexcept\s*)?\{")
+            text, base = body, cm.end() - 1
+            dm = dtor.search(text)
+            if not dm:   # defined outside of the class
+                text, base = code, 0
+                dm = re.compile(name + r"\s*::\s*" + dtor.pattern).search(text)
+            if not dm:
+                continue
+            what = text[dm.end():_extract_balanced_braces(text, dm.end() - 1) - 1].strip()
+            if what and not any(re.search(r"\b" + m + r"\s*\.\s*(?:pop|unlock)\s*\(", what) for m in members):
+                findings.append(Finding(
+                    check="unwind-entry-outlives-undo",
+                    path=rel,
+                    line=_line_no(code, base + dm.start()),
+                    key=name,
+                    message=f"`~{name}` gives back while `{members[0]}` is still listed: an ended thread gives back twice",
+                ))
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Check 10: Anonymous-namespace COM / WinRT interfaces (GCC IPA devirt hazard)
 # ---------------------------------------------------------------------------
 
 _ANON_NS_RE = re.compile(r"\bnamespace\s*\{")
-_ANON_CLASS_RE = re.compile(r"\b(?:struct|class)\s+([A-Za-z_]\w*)(?:\s+final)?\s*(?::\s*([^{;]*))?\{")
+_ANON_CLASS_RE = re.compile(
+    r"\b(?:struct|class)\s+(?:(?:(?:alignas|__attribute__)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|\[\[[^\]]*\]\])\s*)*"
+    r"([A-Za-z_]\w*)(?:\s+final)?\s*(?::\s*([^{;]*))?\{")
 _VIRT_DECL_RE = re.compile(r"\bvirtual\b")
 _WINAPI_CALLCONV_RE = re.compile(r"\b(?:WINAPI|__stdcall|STDMETHODCALLTYPE)\b")
 _OVERRIDE_KW_RE = re.compile(r"\boverride\b")
@@ -4542,6 +4593,7 @@ def run_audit(
     all_findings.extend(check_exports_and_loader(files, cache))
     all_findings.extend(check_no_win_linux_sched(files, cache))
     all_findings.extend(check_curl_thread_share(files, cache))
+    all_findings.extend(check_unwind_entry_outlives_undo(files, cache))
     all_findings.extend(check_anon_ns_com_interface(files, cache))
     all_findings.extend(check_refguid_null_ub(files, cache))
     all_findings.extend(check_fake_ok_null_out(files, cache))
@@ -5043,6 +5095,21 @@ def run_self_test() -> int:
                '    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);\n'
                '    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);\n'
                '}\n')
+        # Check 41 violations (Pops, Held/Base and First take the entry off first)
+        _write(bad_root, "src/bad_unwind_entry.cpp",
+               'struct Body { int s; tt_unwind_entry on_unwind; ~Body() { leave(s); } };\n'
+               'class Outside { tt_unwind_entry e_; public: ~Outside(); };\n'
+               'Outside::~Outside() { leave(1); }\n'
+               'struct Call { tt::CallEntry entry; ~Call() { tt::ScopedLock l(m); n--; } };\n'
+               'struct Pops { tt::CallEntry entry; ~Pops() { tt::ScopedLock l(m); n--; entry.pop(); } };\n'
+               'struct Held { int s; ~Held() { leave(s); } };\n'
+               'struct Base : Held { tt_unwind_entry on_unwind; Base() : on_unwind(nullptr, drop) {} };\n'
+               'struct First { struct Hold { ~Hold() { leave(1); } } hold; tt_unwind_entry on_unwind; };\n'
+               'struct Two { tt::CallEntry a, b; ~Two() { leave(1); } };\n'
+               'struct Array { tt_unwind_entry e[2]; ~Array() { leave(1); } };\n'
+               'struct alignas(16) Aligned { tt_unwind_entry e; ~Aligned() { leave(1); } };\n'
+               'class __attribute__((aligned(16))) Attr final { tt_unwind_entry e; ~Attr() { leave(1); } };\n'
+               'struct [[gnu::packed]] Bracket { tt_unwind_entry e; ~Bracket() { leave(1); } };\n')
         # Check 9 violations (Linux scheduling mutations in process_thread.cpp / avrt.cpp)
         _write(bad_root, "src/process_thread.cpp",
                'static void bad_prio(int tid) {\n'
@@ -5456,6 +5523,12 @@ def run_self_test() -> int:
         expect(
             [f.line for f in c40] == [2, 3],
             f"check 40 catches cookies and connections shared through CURLSH, not DNS (got {[f.message for f in c40]})",
+        )
+        c41 = by_check.get("unwind-entry-outlives-undo", [])
+        expect(
+            [(f.key, f.line) for f in c41] == [
+                ("Body", 1), ("Outside", 3), ("Call", 4), ("Two", 9), ("Array", 10), ("Aligned", 11), ("Attr", 12), ("Bracket", 13)],
+            f"check 41 catches a destructor that gives back while its unwind entry is listed (got {[(f.key, f.line) for f in c41]})",
         )
         c10 = by_check.get("anon-ns-com-interface", [])
         expect(

@@ -617,6 +617,7 @@ $(BUILD)/tests/wave_1187_d2d1_complete_100.exe: TEST_LIBS += -ld2d1 -ldxguid
 $(BUILD)/tests/gameinput.exe: TEST_LIBS += -lruntimeobject
 $(BUILD)/tests/mmdevapi.exe: TEST_LIBS += -lmmdevapi -lruntimeobject
 $(BUILD)/tests/test_p5d_pipewire_audio_1440.exe: TEST_LIBS += -lole32 -lwinmm -luuid -lmmdevapi
+$(BUILD)/tests/test_term_locks_1440.exe: TEST_LIBS += -lmsacm32
 $(BUILD)/tests/test_audio_lock_faults_1440.exe: TEST_LIBS += -lmmdevapi -lruntimeobject -ldsound -lmsacm32 -ldmoguids
 $(BUILD)/tests/propsys.exe: TEST_LIBS += -lpropsys -lole32 -loleaut32 -luuid
 $(BUILD)/tests/wave_1189_shell_com_100.exe: TEST_LIBS += -lpropsys -lshell32 -lole32 -loleaut32 -luuid -lcomdlg32

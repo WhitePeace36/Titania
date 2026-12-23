@@ -9186,6 +9186,12 @@ src/crypto_ssl.inc             ^test_crypto_threads_1440\b
 src/dssenh.cpp                 ^test_crypto_threads_1440\b
 src/util/unwind_lock.h         ^test_crypto_threads_1440\b
 tests/test_crypto_threads_1440.c ^test_crypto_threads_1440\b
+src/gdi_internal.h             ^test_term_locks_1440\b
+src/gdi.cpp                    ^test_term_locks_1440\b
+src/gdi_blit.cpp               ^test_term_locks_1440\b
+src/gdi_dc.cpp                 ^test_term_locks_1440\b
+src/msacm.cpp                  ^test_term_locks_1440\b
+src/xaudio2_internal.h         ^test_term_locks_1440\b
 src/process_suspend.cpp        ^test_term_locks_1440\b
 src/process_thread.cpp         ^test_term_locks_1440\b
 src/sync.cpp                   ^test_term_locks_1440\b
