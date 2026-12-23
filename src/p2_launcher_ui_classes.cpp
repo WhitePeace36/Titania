@@ -12825,16 +12825,70 @@ public:
         if (bs && !tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         return sl_ ? sl_->SetIconLocation((const WCHAR *)s.c_str(), iIcon) : E_FAIL;
     }
-    HRESULT WINAPI Save(VARIANT) override { return S_OK; }
+    HRESULT WINAPI Save(VARIANT where) override
+    {
+        const VARIANT *v = unwrap_var(&where);
+        std::u16string to;   /* empty: the file the link came from */
+        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, to)) return E_INVALIDARG;
+        IPersistFile_p2 *pf = nullptr;
+        if (!sl_ || sl_->QueryInterface(IID_IPersistFile_p2, (void **)&pf) != S_OK || !pf) return E_FAIL;
+        HRESULT hr = pf->Save(to.empty() ? nullptr : (const WCHAR *)to.c_str(), TRUE);
+        pf->Release();
+        return hr;
+    }
     HRESULT WINAPI get_Target(FolderItem_p2 **ppfi) override;
 };
 
+/* ShellExecuteW, and why it failed */
+static HRESULT shell_run(const std::u16string &file, const std::u16string &args, const std::u16string &verb)
+{
+    auto exec = lookup_api<HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int)>("shell32", "ShellExecuteW");
+    auto gle = lookup_api<DWORD (WINAPI *)()>("kernel32", "GetLastError");
+    if (!exec || !gle) return E_FAIL;
+    auto opt = [](const std::u16string &t) { return t.empty() ? nullptr : (const WCHAR *)t.c_str(); };
+    if ((uintptr_t)exec(nullptr, opt(verb), (const WCHAR *)file.c_str(), opt(args), nullptr, 1 /* SW_SHOWNORMAL */) > 32) return S_OK;
+    const DWORD e = gle();
+    return e ? (HRESULT)(0x80070000u | (e & 0xFFFF)) : E_FAIL;
+}
+/* A verb of a file or folder. The context menu knows those that Explorer itself carries out (a deleted file goes to the recycle
+ * bin), ShellExecute the registered ones, open and runas. */
+static HRESULT shell_item_verb(const std::u16string &path, const std::u16string &verb, const std::u16string &args)
+{
+    const char *cmd = nullptr;
+    for (const char *m : { "delete", "cut", "copy", "paste", "properties" }) if (tt_u16_ascii_ieq(verb, m)) cmd = m;
+    if (!cmd) return shell_run(path, args, verb);
+    auto parse = lookup_api<HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *)>("shell32", "SHParseDisplayName");
+    auto bind = lookup_api<HRESULT (WINAPI *)(const void *, const GUID *, void **, const void **)>("shell32", "SHBindToParent");
+    if (!parse || !bind) return E_FAIL;
+    void *pidl = nullptr;
+    const void *child = nullptr;
+    IShellFolder_p2 *sf = nullptr;
+    IContextMenu_p2 *cm = nullptr;
+    HRESULT hr = parse((const WCHAR *)path.c_str(), nullptr, &pidl, 0, nullptr);
+    if (hr >= 0) hr = bind(pidl, &IID_IShellFolder_p2, (void **)&sf, &child);
+    if (hr >= 0) hr = sf->GetUIObjectOf(nullptr, 1, &child, IID_IContextMenu_p2, nullptr, (void **)&cm);
+    if (hr >= 0) {
+        struct { DWORD size, mask; HWND hwnd; const char *verb, *args, *dir; int show; DWORD hotkey; HANDLE icon; } ci = {};
+        ci.size = sizeof ci;
+        ci.verb = cmd;
+        ci.show = 1 /* SW_SHOWNORMAL */;
+        hr = cm->InvokeCommand(&ci);
+    }
+    if (cm) cm->Release();
+    if (sf) sf->Release();
+    if (pidl) tt_CoTaskMemFree(pidl);
+    return hr;
+}
+
+/* text: as a menu shows it; verb: what it does with path */
+struct ShellVerb { std::u16string text, verb, path; };
+
 class ShellVerbImpl final : public FolderItemVerb_p2 {
     LONG refs_ = 1;
-    std::u16string name_;
+    ShellVerb v_;
     ~ShellVerbImpl() = default;
 public:
-    explicit ShellVerbImpl(std::u16string name) : name_(std::move(name)) {}
+    explicit ShellVerbImpl(ShellVerb v) : v_(std::move(v)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -12854,18 +12908,31 @@ public:
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        *pbs = tt_SysAllocStringLen((const WCHAR *)name_.data(), (UINT)name_.size());
+        *pbs = tt_SysAllocStringLen((const WCHAR *)v_.text.data(), (UINT)v_.text.size());
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI DoIt() override { return S_OK; }
+    /* the empty verb that ends the list does nothing */
+    HRESULT WINAPI DoIt() override { return v_.verb.empty() ? S_OK : shell_item_verb(v_.path, v_.verb, {}); }
 };
 
 class ShellVerbsImpl final : public FolderItemVerbs_p2 {
     LONG refs_ = 1;
-    std::vector<std::u16string> verbs_;
+    std::vector<ShellVerb> verbs_;
     ~ShellVerbsImpl() = default;
 public:
-    ShellVerbsImpl() { verbs_.push_back(u"&Open"); }
+    ShellVerbsImpl(const std::u16string &path, bool is_dir)
+    {
+        verbs_.push_back({ u"&Open", u"open", path });
+        if (path.empty() || path[0] == u':') return;   /* a virtual folder */
+        const size_t dot = path.rfind(u'.');
+        if (!is_dir && dot != path.npos)
+            for (const char *e : { ".exe", ".bat", ".cmd", ".msi" })
+                if (tt_u16_ascii_ieq(path.substr(dot), e)) verbs_.push_back({ u"Run as &administrator", u"runas", path });
+        verbs_.push_back({ u"Cu&t", u"cut", path });
+        verbs_.push_back({ u"&Copy", u"copy", path });
+        verbs_.push_back({ u"&Delete", u"delete", path });
+        verbs_.push_back({ u"P&roperties", u"properties", path });
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -12893,15 +12960,15 @@ public:
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         LONG idx = -1;
         if (!var_to_long(&index, &idx) || idx < 0 || idx > (LONG)verbs_.size()) return S_OK; /* *ppid = nullptr */
-        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(u"");
+        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(ShellVerb());
         else *ppid = new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx]);
         return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     struct VerbEnumImpl final : tt::IUnknown {
         LONG refs_ = 1;
-        std::vector<std::u16string> verbs_;
+        std::vector<ShellVerb> verbs_;
         size_t pos_ = 0;
-        explicit VerbEnumImpl(std::vector<std::u16string> v, size_t p = 0) : verbs_(std::move(v)), pos_(p) {}
+        explicit VerbEnumImpl(std::vector<ShellVerb> v, size_t p = 0) : verbs_(std::move(v)), pos_(p) {}
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -13069,11 +13136,18 @@ public:
     HRESULT WINAPI Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!tt_probe_out_ptr((void **)ppfic)) return E_POINTER;
-        *ppfic = new (std::nothrow) ShellVerbsImpl();
+        *ppfic = new (std::nothrow) ShellVerbsImpl(path_, is_dir_);
         return *ppfic ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI InvokeVerb(VARIANT) override { return S_OK; }
-    HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI InvokeVerb(VARIANT verb) override { return InvokeVerbEx(verb, VARIANT{}); }
+    HRESULT WINAPI InvokeVerbEx(VARIANT verb, VARIANT args) override
+    {
+        std::u16string sverb, sargs;   /* no verb: the default one */
+        const VARIANT *v = unwrap_var(&verb), *a = unwrap_var(&args);
+        if (v && v->vt == VT_BSTR && v->bstrVal && !tt_read_guest_wstr(v->bstrVal, sverb)) return E_INVALIDARG;
+        if (a && a->vt == VT_BSTR && a->bstrVal && !tt_read_guest_wstr(a->bstrVal, sargs)) return E_INVALIDARG;
+        return shell_item_verb(path_, sverb, sargs);
+    }
     HRESULT WINAPI ExtendedProperty(BSTR, VARIANT *ret) override
     {
         if (!tt_probe_write_obj(ret)) return E_POINTER;
@@ -13282,7 +13356,7 @@ public:
         *ppunk = new (std::nothrow) EnumImpl(this);
         return *ppunk ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return E_NOTIMPL; }   /* not on every item while Filter does nothing */
     HRESULT WINAPI Filter(LONG, BSTR) override { return S_OK; }
     HRESULT WINAPI get_Verbs(FolderItemVerbs_p2 **ppfic) override
     {
@@ -13531,6 +13605,37 @@ struct IShellDispatch2_ : IShellDispatch_ {
     virtual HRESULT WINAPI ShowBrowserBar(BSTR clsid, VARIANT show, VARIANT *ret) = 0;
 };
 
+static constexpr tt::DispMember kIShellDispatch[] = {
+    TT_DISP_GET(IShellDispatch_, Application, 0x60020000), TT_DISP_GET(IShellDispatch_, Parent, 0x60020001),
+    TT_DISP_METHOD(IShellDispatch_, NameSpace, " vDir", 0x60020002),
+    TT_DISP_METHOD(IShellDispatch_, BrowseForFolder, " Hwnd Title Options RootFolder?", 0x60020003),
+    TT_DISP_METHOD(IShellDispatch_, Windows, "", 0x60020004), TT_DISP_METHOD(IShellDispatch_, Open, " vDir", 0x60020005),
+    TT_DISP_METHOD(IShellDispatch_, Explore, " vDir", 0x60020006), TT_DISP_METHOD(IShellDispatch_, MinimizeAll, "", 0x60020007),
+    TT_DISP_METHOD(IShellDispatch_, UndoMinimizeALL, "", 0x60020008), TT_DISP_METHOD(IShellDispatch_, FileRun, "", 0x60020009),
+    TT_DISP_METHOD(IShellDispatch_, CascadeWindows, "", 0x6002000a),
+    TT_DISP_METHOD(IShellDispatch_, TileVertically, "", 0x6002000b),
+    TT_DISP_METHOD(IShellDispatch_, TileHorizontally, "", 0x6002000c),
+    TT_DISP_METHOD(IShellDispatch_, ShutdownWindows, "", 0x6002000d), TT_DISP_METHOD(IShellDispatch_, Suspend, "", 0x6002000e),
+    TT_DISP_METHOD(IShellDispatch_, EjectPC, "", 0x6002000f), TT_DISP_METHOD(IShellDispatch_, SetTime, "", 0x60020010),
+    TT_DISP_METHOD(IShellDispatch_, TrayProperties, "", 0x60020011), TT_DISP_METHOD(IShellDispatch_, Help, "", 0x60020012),
+    TT_DISP_METHOD(IShellDispatch_, FindFiles, "", 0x60020013), TT_DISP_METHOD(IShellDispatch_, FindComputer, "", 0x60020014),
+    TT_DISP_METHOD(IShellDispatch_, RefreshMenu, "", 0x60020015),
+    TT_DISP_METHOD(IShellDispatch_, ControlPanelItem, " bstrDir", 0x60020016),
+};
+static constexpr tt::DispTable kIShellDispatchT = { kIShellDispatch, std::size(kIShellDispatch) };
+static constexpr tt::DispMember kIShellDispatch2[] = {
+    TT_DISP_METHOD(IShellDispatch2_, IsRestricted, " group restriction", 0x60030000),
+    TT_DISP_METHOD(IShellDispatch2_, ShellExecute, " File vArgs? vDir? vOperation? vShow?", 0x60030001),
+    TT_DISP_METHOD(IShellDispatch2_, FindPrinter, " name= location= model=", 0x60030002),
+    TT_DISP_METHOD(IShellDispatch2_, GetSystemInformation, " name", 0x60030003),
+    TT_DISP_METHOD(IShellDispatch2_, ServiceStart, " service persistent", 0x60030004),
+    TT_DISP_METHOD(IShellDispatch2_, ServiceStop, " service persistent", 0x60030005),
+    TT_DISP_METHOD(IShellDispatch2_, IsServiceRunning, " service", 0x60030006),
+    TT_DISP_METHOD(IShellDispatch2_, CanStartStopService, " service", 0x60030007),
+    TT_DISP_METHOD(IShellDispatch2_, ShowBrowserBar, " clsid show", 0x60030008),
+};
+static constexpr tt::DispTable kIShellDispatch2T = { kIShellDispatch2, std::size(kIShellDispatch2), &kIShellDispatchT };
+
 class ShellDispatchImpl final : public IShellDispatch2_ {
     LONG refs_ = 1;
     ~ShellDispatchImpl() = default;
@@ -13638,18 +13743,39 @@ public:
     }
     HRESULT WINAPI BrowseForFolder(LONG, BSTR, LONG, VARIANT, IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI Windows(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI Open(VARIANT) override { return S_OK; }
-    HRESULT WINAPI Explore(VARIANT) override { return S_OK; }
+    /* a path, or the number of a special folder */
+    HRESULT WINAPI Open(VARIANT where) override
+    {
+        const VARIANT *v = unwrap_var(&where);
+        std::u16string path;
+        if (v && v->vt == VT_BSTR) {
+            if (!v->bstrVal || !tt_read_guest_wstr(v->bstrVal, path)) return E_INVALIDARG;
+            return path.empty() ? E_INVALIDARG : shell_run(path, {}, {});
+        }
+        IDispatch *folder = nullptr;
+        HRESULT hr = NameSpace(where, &folder);
+        if (hr != S_OK || !folder) return hr < 0 ? hr : E_INVALIDARG;
+        FolderItem_p2 *self = nullptr;
+        BSTR p = nullptr;
+        hr = static_cast<Folder3_p2 *>(folder)->get_Self(&self);
+        if (hr >= 0 && self) hr = self->get_Path(&p);
+        if (hr >= 0 && p) hr = shell_run((const char16_t *)p, {}, {});
+        tt_SysFreeString(p);
+        if (self) self->Release();
+        folder->Release();
+        return hr;
+    }
+    HRESULT WINAPI Explore(VARIANT where) override { return Open(where); }
     HRESULT WINAPI MinimizeAll() override { return S_OK; }
     HRESULT WINAPI UndoMinimizeALL() override { return S_OK; }
     HRESULT WINAPI FileRun() override { return S_OK; }
     HRESULT WINAPI CascadeWindows() override { return S_OK; }
     HRESULT WINAPI TileVertically() override { return S_OK; }
     HRESULT WINAPI TileHorizontally() override { return S_OK; }
-    HRESULT WINAPI ShutdownWindows() override { return S_OK; }
-    HRESULT WINAPI Suspend() override { return S_OK; }
-    HRESULT WINAPI EjectPC() override { return S_OK; }
-    HRESULT WINAPI SetTime() override { return S_OK; }
+    HRESULT WINAPI ShutdownWindows() override { return E_NOTIMPL; }
+    HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
+    HRESULT WINAPI EjectPC() override { return E_NOTIMPL; }
+    HRESULT WINAPI SetTime() override { return E_NOTIMPL; }
     HRESULT WINAPI TrayProperties() override { return S_OK; }
     HRESULT WINAPI Help() override { return S_OK; }
     HRESULT WINAPI FindFiles() override { return S_OK; }
