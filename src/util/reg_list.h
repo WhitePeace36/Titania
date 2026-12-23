@@ -11,3 +11,5 @@
 struct tt_reg_item { std::u16string name; DWORD type; std::vector<uint8_t> data; };
 LONG tt_reg_list_keys(HANDLE key, std::vector<std::u16string> &names);
 LONG tt_reg_list_values(HANDLE key, std::vector<tt_reg_item> &items);
+/* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */
+inline bool tt_reg_gone(LONG err) { return err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 1018 /* ERROR_KEY_DELETED */; }

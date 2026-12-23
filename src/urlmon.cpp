@@ -30,6 +30,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/reg_list.h"
 #include <deque>
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 #include <map>
@@ -940,11 +941,10 @@ bool is_ascii_hex(char16_t c) { return tt_hex_val(c) >= 0; }
 
 std::string ascii_lower(const WCHAR *s, size_t n)
 {
-    std::string out;
-    out.reserve(n);
+    std::string out(n, '?');
     for (size_t i = 0; i < n; i++) {
         uint32_t c = tt_ascii_tolower((uint16_t)s[i]);
-        out.push_back(c < 128u ? (char)c : '?');
+        if (c < 128u) out[i] = (char)c;
     }
     return out;
 }
@@ -3761,10 +3761,10 @@ static bool is_known_zonemap_scheme(const std::string &scheme)
            scheme == "file" || scheme == "gopher" || scheme == "*";
 }
 
-using pRegEnumKeyExW_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-using pRegEnumValueW_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-
+/* A key of the zone map that is there but cannot be read may name a restricted site: until it can be read, whatever it
+ * could map is Restricted (Windows' own answer is not recorded). */
 struct ZoneMapDomainEntry {
+    bool unreadable = false;
     std::unordered_map<std::string, DWORD> schemes;
     std::unordered_map<std::string, std::unordered_map<std::string, DWORD>> subs;
 };
@@ -3773,60 +3773,62 @@ static pthread_mutex_t g_zonemap_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool g_zonemap_loaded = false;
 static uint64_t g_ns_generation = 0;
 static auto &g_zonemap_cache = *new std::array<std::unordered_map<std::string, ZoneMapDomainEntry>, 2>();
+static bool g_zonemap_unreadable[2];
 
-static void load_zonemap_values(pRegEnumValueW_t fn_enum_val, HANDLE hk, std::unordered_map<std::string, DWORD> &dst)
+/* false: the key cannot be read */
+static bool load_zonemap_values(HANDLE hk, std::unordered_map<std::string, DWORD> &dst)
 {
-    for (DWORD i = 0; ; i++) {
-        WCHAR vname[256];
-        DWORD vlen = 256, ty = 0, val = 0, cb = sizeof(DWORD);
-        LONG r = fn_enum_val(hk, i, vname, &vlen, nullptr, &ty, (BYTE *)&val, &cb);
-        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
-        if (r == 0 && ty == 4 /* REG_DWORD */ && cb == sizeof(DWORD) && vlen > 0)
-            dst[ascii_lower(vname, vlen)] = val;
+    std::vector<tt_reg_item> items;
+    LONG err = tt_reg_list_values(hk, items);
+    for (const auto &it : items) {
+        DWORD val;
+        if (it.type != 4 /* REG_DWORD */ || it.data.size() != sizeof val || it.name.empty()) continue;
+        memcpy(&val, it.data.data(), sizeof val);
+        dst[ascii_lower((const WCHAR *)it.name.c_str(), it.name.size())] = val;
     }
+    return !err || tt_reg_gone(err);
 }
 
 static void ensure_zonemap_cache_loaded_locked()
 {
     if (g_zonemap_loaded) return;
     g_zonemap_loaded = true;
-    g_zonemap_cache[0].clear();
-    g_zonemap_cache[1].clear();
     auto fn_open     = (pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto fn_enum_key = (pRegEnumKeyExW_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    auto fn_enum_val = (pRegEnumValueW_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto fn_close    = (pRegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!fn_open || !fn_enum_key || !fn_enum_val || !fn_close) return;
+    /* what cannot be read now is tried again by the next look-up */
+    auto unreadable = [](LONG err) { if (!err || tt_reg_gone(err)) return false; g_zonemap_loaded = false; return true; };
 
     const HANDLE roots[2] = { HKEY_CU_UM, HKEY_LM_UM };
     const char16_t *kDomPath = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains";
     for (int ri = 0; ri < 2; ri++) {
+        g_zonemap_cache[ri].clear();
         HANDLE hdoms = nullptr;
-        if (fn_open(roots[ri], (const WCHAR *)kDomPath, 0, KEY_READ_UM, &hdoms) != 0 || !hdoms) continue;
-        for (DWORD di = 0; ; di++) {
-            WCHAR dname[256];
-            DWORD dlen = 256;
-            if (fn_enum_key(hdoms, di, dname, &dlen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-            if (dlen == 0) continue;
+        std::vector<std::u16string> domains, subs;
+        LONG err = fn_open(roots[ri], (const WCHAR *)kDomPath, 0, KEY_READ_UM, &hdoms);
+        if (!err) err = tt_reg_list_keys(hdoms, domains);
+        g_zonemap_unreadable[ri] = unreadable(err);
+        for (const auto &dname : domains) {
             HANDLE hd = nullptr;
-            if (fn_open(hdoms, dname, 0, KEY_READ_UM, &hd) != 0 || !hd) continue;
+            err = fn_open(hdoms, (const WCHAR *)dname.c_str(), 0, KEY_READ_UM, &hd);
+            if (tt_reg_gone(err)) continue;
             ZoneMapDomainEntry entry;
-            load_zonemap_values(fn_enum_val, hd, entry.schemes);
-            for (DWORD si = 0; ; si++) {
-                WCHAR sname[256];
-                DWORD slen = 256;
-                if (fn_enum_key(hd, si, sname, &slen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-                if (slen == 0) continue;
+            if (!err) err = tt_reg_list_keys(hd, subs);
+            if (!err && !load_zonemap_values(hd, entry.schemes)) err = 5 /* ERROR_ACCESS_DENIED */;
+            if (unreadable(err)) entry = { true, { { "*", (DWORD)URLZONE_UNTRUSTED_ } }, {} };
+            if (err) subs.clear();
+            for (const auto &sname : subs) {
                 HANDLE hs = nullptr;
-                if (fn_open(hd, sname, 0, KEY_READ_UM, &hs) != 0 || !hs) continue;
-                auto &smap = entry.subs[ascii_lower(sname, slen)];
-                load_zonemap_values(fn_enum_val, hs, smap);
-                fn_close(hs);
+                err = fn_open(hd, (const WCHAR *)sname.c_str(), 0, KEY_READ_UM, &hs);
+                if (tt_reg_gone(err)) continue;
+                auto &smap = entry.subs[ascii_lower((const WCHAR *)sname.c_str(), sname.size())];
+                if (!err && !load_zonemap_values(hs, smap)) err = 5;
+                if (unreadable(err)) smap = { { "*", (DWORD)URLZONE_UNTRUSTED_ } };
+                if (hs) fn_close(hs);
             }
-            fn_close(hd);
-            g_zonemap_cache[ri][ascii_lower(dname, dlen)] = std::move(entry);
+            if (hd) fn_close(hd);
+            g_zonemap_cache[ri][ascii_lower((const WCHAR *)dname.c_str(), dname.size())] = std::move(entry);
         }
-        fn_close(hdoms);
+        if (hdoms) fn_close(hdoms);
     }
 }
 
@@ -3856,7 +3858,12 @@ static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::stri
     ensure_zonemap_cache_loaded_locked();
     for (int ri = 0; ri < 2; ri++) {
         const auto &doms = g_zonemap_cache[ri];
-        if (doms.empty()) continue;
+        if (doms.empty()) {
+            if (!g_zonemap_unreadable[ri]) continue;
+            *out_zone = URLZONE_UNTRUSTED_;
+            pthread_mutex_unlock(&g_zonemap_mu);
+            return true;
+        }
 
         /* 1. Exact domain key match */
         auto it_exact = doms.find(host);
@@ -3867,15 +3874,21 @@ static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::stri
 
         /* 2. Split host = sub + "." + dom */
         for (size_t pos = host.find('.'); pos != std::string::npos; pos = host.find('.', pos + 1)) {
-            std::string sub = host.substr(0, pos);
             std::string dom = host.substr(pos + 1);
             if (dom.empty()) continue;
             auto it_dom = doms.find(dom);
             if (it_dom == doms.end()) continue;
             const ZoneMapDomainEntry &entry = it_dom->second;
+            if (entry.unreadable) {
+                *out_zone = URLZONE_UNTRUSTED_;
+                pthread_mutex_unlock(&g_zonemap_mu);
+                return true;
+            }
 
             /* 2a. Exact subdomain subkey */
-            auto it_sub = entry.subs.find(sub);
+            std::string sub;
+            if (!entry.subs.empty()) sub.assign(host, 0, pos);
+            auto it_sub = sub.empty() ? entry.subs.end() : entry.subs.find(sub);
             if (it_sub != entry.subs.end() && lookup_scheme_in_map(it_sub->second, scheme, out_zone)) {
                 pthread_mutex_unlock(&g_zonemap_mu);
                 return true;
