@@ -1035,7 +1035,8 @@ struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra, orig_slot; uint32_t st
 enum { PE_RECS = 16 };
 static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
 /* The thread armed a record since it last looked. A raise, an unwind and a longjmp leave the call without a return to its slot:
- * seh.cpp looks before each step into the program, and in tt_seh_leaving's instructions, where no thread is stopped. (Bug: a
+ * seh.cpp looks before its steps into the program, and in tt_seh_leaving's instructions no thread is stopped. Without a look: the
+ * catch blocks and destructors that cxx_eh64.cpp starts (tt_cxx_call_funclet). (Bug: a
  * context set while the thread was inside a raise was never applied, or the search for a handler read the trampoline as a return
  * address and the program ended.) */
 __thread uint8_t tt_pe_new;
@@ -1417,6 +1418,8 @@ extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm)
     if (i < 0) return 0;
     pe_rec *r = &pe_recs[i];
     uint32_t v = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+    /* (the view stands for a thread inside the call: with its program counter left as shown, the call goes on. Bug: it ended there) */
+    if (CTX_PC(&r->set.c) == CTX_PC(&r->shown.c)) return 0;
     if (!pe_rec_take(r, v, 1)) return 0;
     memcpy(c, &r->set.c, sizeof *c);
     if ((*ymm = r->ymm)) memcpy(ymmh, r->ymmh, 256);

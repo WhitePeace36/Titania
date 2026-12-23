@@ -1,5 +1,6 @@
 /* SuspendThread, SetThreadContext and ResumeThread on threads that are where a stop is difficult (batch SUSPEND). One group per run:
- *   raise     a context set while the thread is inside a raise is applied, and the raise is over (SC-1)
+ *   raise     a context set while the thread is inside a raise is applied, and the raise is over (SC-1); one that
+ *             leaves the program counter where it was shown does not end the raise or longjmp (SUS-6)
  *   overflow  a thread whose call has used up the stack shows the program's code that made the call (SE-3)
  *   many      many threads are stopped, looked at and resumed; none runs after SuspendThread returned (SCALE-4, HOT-8; Windows 11: 0
  *             of 300 suspensions, two reads of the counter at once and after 1 ms)
@@ -33,7 +34,7 @@ static void spin_us(int us)
 /* ---------------------------------------------------------------- raise */
 #define CODE 0xE0001442u
 enum { SEARCH, UNWIND, FRAMES = 30000 };
-static volatile LONG in_phase, phase, late_handlers, has_landed, in_target, moved;   /* moved: the context is set */
+static volatile LONG in_phase, phase, late_handlers, handled, went, has_landed, in_target, moved;   /* moved: the context is set */
 static volatile ULONG_PTR safe_sp;
 static __declspec(noreturn) void landed(void) { has_landed = 1; ExitThread(2); }
 static LONG CALLBACK see(EXCEPTION_POINTERS *ep)
@@ -45,6 +46,7 @@ static LONG CALLBACK see(EXCEPTION_POINTERS *ep)
 /* the search has found its handler: before the context was set, it waits for that */
 static void at_handler(void)
 {
+    handled = 1;
     if (moved) late_handlers = 1;
     in_phase = 1;
     while (phase == SEARCH && !moved) YieldProcessor();
@@ -85,9 +87,10 @@ static __attribute__((noinline)) int try_deep(void)
     struct reg *chain = alloca(FRAMES * sizeof *chain);
     chain[FRAMES - 1] = (struct reg){ (struct reg *)&first, pass };
     for (int i = FRAMES - 2; i >= 0; i--) chain[i] = (struct reg){ &chain[i + 1], pass };
-    if (!setjmp(deep_jb)) { __writefsdword(0, (DWORD)chain); RaiseException(CODE, 0, 0, NULL); }
+    volatile int went_on = 1;
+    if (!setjmp(deep_jb)) { __writefsdword(0, (DWORD)chain); RaiseException(CODE, 0, 0, NULL); went_on = 0; }
     __writefsdword(0, (DWORD)first.prev);
-    return 1;
+    return went_on;
 }
 #endif
 static DWORD WINAPI raiser(void *p)
@@ -95,16 +98,17 @@ static DWORD WINAPI raiser(void *p)
     char room[0x4000];
     (void)p;
     safe_sp = (ULONG_PTR)room + 0x2000;
-    try_deep();
+    went = try_deep();
     while (!moved) YieldProcessor();
     in_target = 1;
     return 1;
 }
 static __thread jmp_buf jmp;
-static volatile LONG quit, loops;
+static volatile LONG quit, loops, came_back;
+static void (*volatile jump)(jmp_buf, int) = (void *)longjmp;
 static LONG CALLBACK jump_out(EXCEPTION_POINTERS *ep)
 {
-    if (ep->ExceptionRecord->ExceptionCode == CODE + 1) longjmp(jmp, 1);
+    if (ep->ExceptionRecord->ExceptionCode == CODE + 1) { jump(jmp, 1); came_back |= 2; }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static DWORD WINAPI looper(void *p)
@@ -113,10 +117,21 @@ static DWORD WINAPI looper(void *p)
     (void)p;
     safe_sp = (ULONG_PTR)room + 0x2000;
     while (!quit) {
-        if (!setjmp(jmp)) RaiseException(CODE + 1, 0, 0, NULL);
+        if (!setjmp(jmp)) { RaiseException(CODE + 1, 0, 0, NULL); came_back |= 1; }
+        if (!setjmp(jmp)) { jump(jmp, 1); came_back |= 4; }
         InterlockedIncrement(&loops);
     }
     return 1;
+}
+/* th: stopped, its context set with one flag changed that means nothing (ID), the program counter as shown, resumed */
+static void touch(HANDLE th)
+{
+    CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
+    CHECK(SuspendThread(th) == 0 && GetThreadContext(th, &c), "SuspendThread, GetThreadContext: %lu", GetLastError());
+    c.EFlags ^= 0x200000;
+    CHECK(SetThreadContext(th, &c), "SetThreadContext: %lu", GetLastError());
+    moved = 1;
+    CHECK(ResumeThread(th) == 1, "ResumeThread");
 }
 /* th: stopped, sent to landed(), resumed */
 static void move(HANDLE th)
@@ -152,6 +167,18 @@ static void group_raise(void)
             CHECK(!late_handlers, "SetThreadContext in %s, round %d: a handler ran after it", phases[phase], i);
             CloseHandle(th);
         }
+    for (int ph = SEARCH; ph <= UNWIND; ph++)
+        for (int i = 0; i < 4; i++) {
+            phase = ph;
+            moved = in_phase = handled = went = has_landed = in_target = 0;
+            HANDLE th = CreateThread(NULL, 8 << 20, raiser, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            while (!in_phase) YieldProcessor();
+            spin_us(20 + i * 20);
+            touch(th);
+            if (WaitForSingleObject(th, 10000) != WAIT_OBJECT_0) { printf("FAIL line %d: the thread hangs\n", __LINE__); TerminateProcess(GetCurrentProcess(), 1); }
+            CHECK(handled && went == 1 && in_target, "a flag set in %s, round %d: its handler ran %ld, the raise went on to its target %ld", phases[ph], i, handled, went);
+            CloseHandle(th);
+        }
     AddVectoredExceptionHandler(1, jump_out);
     int lost = 0, rounds = 0;
     for (DWORD t0 = GetTickCount(); rounds < 150 && GetTickCount() - t0 < 1000; rounds++) {
@@ -167,6 +194,14 @@ static void group_raise(void)
         CloseHandle(th);
     }
     CHECK(!lost, "a thread that raises all the time: %d of %d contexts were never applied", lost, rounds);
+    quit = loops = 0;
+    HANDLE th = CreateThread(NULL, 0, looper, NULL, 0, NULL);
+    while (!loops) SwitchToThread();
+    rounds = 0;
+    for (DWORD t0 = GetTickCount(); !came_back && rounds < 4000 && GetTickCount() - t0 < 400; rounds++) touch(th);
+    quit = 1;
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0, "the thread hangs");
+    CHECK(!came_back, "a flag set in a thread that raises and jumps, after %d times: RaiseException returned %ld, longjmp out of a handler %ld, longjmp %ld", rounds, came_back & 1, came_back >> 1 & 1, came_back >> 2);
 }
 
 /* ---------------------------------------------------------------- overflow */
