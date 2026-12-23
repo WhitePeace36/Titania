@@ -9467,3 +9467,9 @@ src/mshtml_dom.cpp             ^test_mshtml_https_1440\b
 src/http.cpp                   ^test_mshtml_https_1440\b
 tests/http_server.py           ^test_mshtml_https_1440\b
 tests/test_mshtml_https_1440.c ^test_mshtml_https_1440\b
+src/process.cpp                ^(test_main_stack_1440|unixcall)\b
+src/loader.cpp                 ^test_main_stack_1440\b
+src/seh.cpp                    ^test_main_stack_1440\b
+src/seh32.cpp                  ^test_main_stack_1440\b
+tests/test_main_stack_1440.c   ^test_main_stack_1440\b
+tests/stack_wipe.h             ^(test_main_stack_1440|unixcall)\b
