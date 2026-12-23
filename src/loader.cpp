@@ -34,6 +34,8 @@ static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
 tt_module *tt_modules, *tt_main_module;
 tt_modlist_ro_line tt_modlist_ro;
 tt_modlist_stripe tt_modlist_readers[2][TT_MODLIST_STRIPES];
+unsigned tt_modlist_stripe_rr;
+__attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uint8_t tt_modlist_stripe_tls;
 static_assert(sizeof(tt_modlist_ro_line) == 64, "tt_modlist_ro_line cache line");
 static_assert(sizeof(tt_modlist_stripe) == 64, "tt_modlist_stripe cache line");
 static bool modtab_off;   /* a table could not be allocated: lookups walk the list for good */
@@ -858,6 +860,14 @@ void *tt_loader::module_base_by_addr(const void *addr)
     if (addr_in_titania(addr))
         return builtin_base_by_addr(addr);
     return NULL;
+}
+/* GetModuleHandleEx(FROM_ADDRESS | UNCHANGED_REFCOUNT) fast path: one read section (the slow path's lookup and recheck
+ * in one); NULL: take the full lookup (module_handle_ex_slow) */
+WINAPI void *tt_loader::module_base_by_addr_unchanged(const void *addr)
+{
+    return tt::with_module_by_addr(addr, [](tt_module *m) -> void * {
+        return m && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) ? m->base : NULL;
+    });
 }
 
 /* The export directory of the builtin ntdll, kernel32 and kernelbase: the names GetProcAddress
@@ -7277,6 +7287,35 @@ void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t statu
     e.msg[p] = '\0';
     __atomic_store_n(&r->seq, seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&r->writing, 0, __ATOMIC_RELEASE);
+}
+/* Deduplicated flight-recorder entry for repeated cached GetProcAddress misses under TITANIA_DEBUG=1:
+ * skips re-recording the exact same (caller, tag) while it is still present in the 32-slot ring,
+ * preventing tight polling loops from flooding out earlier failures or slowing down GetProcAddress. */
+WINAPI __attribute__((noinline, cold))
+void tt_diag_note_gpa_miss_slow(const char *mod_name, const char *sym_name, uint16_t ord, const void *tag, uint32_t err, const void *caller)
+{
+    if (__builtin_expect(!tt_debug, 1) || tt_code_is_titania(caller)) return;
+    diag_fail_ring *r = diag_fail_claim();
+    if (!r) return;
+    struct GpaDedup { const void *caller, *tag; uint32_t seq; };
+    static __thread GpaDedup dedup[4];
+    static __thread uint8_t dedup_next;
+    uint32_t cur_seq = r->seq;
+    for (int i = 0; i < 4; i++) {
+        if (dedup[i].caller == caller && dedup[i].tag == tag && (uint32_t)(cur_seq - dedup[i].seq) < 32u)
+            return;
+    }
+    char detail[96];
+    size_t p = relay_append_str(detail, sizeof detail, 0, mod_name ? mod_name : "");
+    p = relay_append_str(detail, sizeof detail, p, "!");
+    if (sym_name) p = relay_append_str(detail, sizeof detail, p, sym_name);
+    else {
+        p = relay_append_str(detail, sizeof detail, p, "#");
+        p = relay_append_u64(detail, sizeof detail, p, ord);
+    }
+    detail[p] = '\0';
+    tt_diag_note_fail_slow("sym", detail, err, caller);
+    dedup[dedup_next++ & 3u] = { caller, tag, r->seq };
 }
 static size_t diag_append_hex(char *buf, size_t cap, size_t pos, uint64_t v)
 {

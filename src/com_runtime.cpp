@@ -39,6 +39,7 @@
 long tt_com_apartment(void);                                                       /* misc.cpp */
 bool tt_trace_budget(unsigned *n, const char *what);                               /* process.cpp */
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+HRESULT tt_com_builtin_create_instance(const GUID &clsid, tt::IUnknown *outer, const GUID &iid, void **out);
 
 #define CO_E_NOTINITIALIZED       ((HRESULT)0x800401F0)
 #define CO_E_ERRORINDLL           ((HRESULT)0x800401F9)
@@ -84,6 +85,7 @@ struct reg_class { GUID clsid; tt::IUnknown *obj; DWORD ctx, flags, cookie; long
 pthread_rwlock_t classes_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<DWORD, reg_class> classes;
 std::unordered_map<GUID, std::vector<DWORD>, GuidHash> classes_by_clsid;
+int classes_live_count;                                     /* atomic mirror of classes.size() for lock-free empty fast path */
 DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */
 
@@ -99,6 +101,7 @@ void classes_erase_locked(std::unordered_map<DWORD, reg_class>::iterator it)
         if (v.empty()) classes_by_clsid.erase(git);
     }
     classes.erase(it);
+    __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
 }
 
 static bool com_av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
@@ -202,6 +205,7 @@ bool local_registered_locked(const GUID &clsid)
 /* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
 tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_apt_out = nullptr)
 {
+    if (__builtin_expect(__atomic_load_n(&classes_live_count, __ATOMIC_ACQUIRE) == 0, 1)) return nullptr;
     tt::IUnknown *obj = nullptr;
     DWORD cookie = 0;
     long found_apt = apt;
@@ -353,6 +357,7 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
         do { k = ++next_cookie; } while (!k || classes.count(k));
         classes.emplace(k, reg_class{ *clsid, obj, ctx, flags, k, apt, false, 0, false });
         classes_by_clsid[*clsid].push_back(k);
+        __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
         publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
     }
     if (ctx & CLSCTX_LOCAL_SERVER) orpc::prepare_apartment();   /* activations from other processes run in this apartment */
@@ -646,10 +651,10 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
         /* a class of a Microsoft redistributable (src/redist.cpp: XAudio2 2.0-2.7, MSXML 4.0; Titania has no builtin of
          * them): its installed server; not registered: the redistributable is installed while the caller waits, then
          * the registry has it */
-        char lname[40];
-        snprintf(lname, sizeof lname, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", clsid_in.d1, clsid_in.d2, clsid_in.d3,
-                 clsid_in.d4[0], clsid_in.d4[1], clsid_in.d4[2], clsid_in.d4[3], clsid_in.d4[4], clsid_in.d4[5], clsid_in.d4[6], clsid_in.d4[7]);
-        if (tt_redist_class(lname, REDIST_CLASS_QUERY)) {
+        if (__builtin_expect(tt_redist_has_clsid(&clsid_in), 0)) {
+            char lname[40];
+            snprintf(lname, sizeof lname, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", clsid_in.d1, clsid_in.d2, clsid_in.d3,
+                     clsid_in.d4[0], clsid_in.d4[1], clsid_in.d4[2], clsid_in.d4[3], clsid_in.d4[4], clsid_in.d4[5], clsid_in.d4[6], clsid_in.d4[7]);
             HRESULT hr = inproc_from_registry(clsid_in, ctx, iid, out);
             if (hr >= 0) return hr;
             *out = nullptr;
@@ -944,6 +949,7 @@ static bool is_sta_only_class(const GUID &clsid)
 
 static bool is_registered_in_mta(const GUID &clsid, DWORD ctx)
 {
+    if (__builtin_expect(__atomic_load_n(&classes_live_count, __ATOMIC_ACQUIRE) == 0, 1)) return false;
     tt::ScopedRdLock l(classes_lock);
     auto git = classes_by_clsid.find(clsid);
     if (git == classes_by_clsid.end()) return false;
@@ -967,6 +973,18 @@ static bool is_sta_proxy_iid(const GUID &iid)
 
 static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx, const GUID &iid, void **out)
 {
+    /* Fast path for builtin inproc classes when no SxS/registered/redist/urlmon override applies:
+     * instantiates directly without allocating a transient ClassFactory. */
+    if (__builtin_expect((ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) && !(ctx & 0x400000u) &&
+                         __atomic_load_n(&classes_live_count, __ATOMIC_ACQUIRE) == 0 &&
+                         !is_urlmon_builtin_clsid(clsid) && !tt_redist_has_clsid(&clsid), 1)) {
+        tt_sxs_class sxs_tmp;
+        bool has_sxs = (ctx & CLSCTX_INPROC_SERVER) && !(clsid == CLSID_InProcFreeMarshaler) && tt_sxs_com_class(clsid, &sxs_tmp);
+        if (__builtin_expect(!has_sxs, 1)) {
+            HRESULT hr = tt_com_builtin_create_instance(clsid, outer, iid, out);
+            if (hr != REGDB_E_CLASSNOTREG) return hr;
+        }
+    }
     IClassFactory *cf = nullptr;
     HRESULT hr = tt_co_get_class_object(clsid, ctx, IID_IClassFactory, (void **)&cf);
     if (hr < 0 || !cf) return hr < 0 ? hr : E_NOINTERFACE;

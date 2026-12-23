@@ -511,6 +511,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     int d;
     bool pump_sent_msg = !(flags & SMTO_BLOCK_);
     if (pump_sent_msg) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    static __thread unsigned send_spin_misses, send_spin_skips;
     /* shortcut: a started pointer message is waited for past the timeout, until it is marshaled like xproc_send */
     /* late: past the timeout, where Windows would already have returned, so SMTO_BLOCK pumps too (a handler
      * that sends back to us must not deadlock) */
@@ -526,6 +527,30 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
         struct tt_msgq *mq = pump_sent_msg ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;   /* made by whoever sends to us first */
         if (mq && mq != &dead_queue && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); continue; }
         if ((d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) && d != 5) break;
+        /* Adaptive short spin before futex sleep: cross-thread SendMessage ping-pong avoids both
+         * sender futex_wait and receiver futex_wake syscalls; long waits back off after 2 misses. */
+        if (timeout != 0) {
+            int spin = 0;
+            if (send_spin_misses < 2 || (++send_spin_skips & 31u) == 0) spin = tt_wait_spin_budget();
+            if (spin > 0) {
+                bool woke = false;
+                for (int sp = 0; sp < spin; sp++) {
+                    d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
+                    if (d && d != 5) { woke = true; break; }
+                    if (pump_sent_msg) {
+                        mq = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
+                        if (mq && mq != &dead_queue && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { woke = true; break; }
+                    }
+                    __builtin_ia32_pause();
+                }
+                if (woke) {
+                    send_spin_misses = 0;
+                    if (d && d != 5) break;
+                    continue;
+                }
+                if (send_spin_misses < 2) send_spin_misses++;
+            }
+        }
         long wait_ns = 5000000;
         if (timeout != XM_NO_TIMEOUT && !late) {
             uint64_t el = tt_tick_ms() - start;

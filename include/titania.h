@@ -1175,6 +1175,8 @@ struct alignas(64) tt_modlist_ro_line {
 struct alignas(64) tt_modlist_stripe { uint32_t n; };
 extern tt_modlist_ro_line tt_modlist_ro;
 extern tt_modlist_stripe tt_modlist_readers[2][TT_MODLIST_STRIPES];
+extern unsigned tt_modlist_stripe_rr;
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uint8_t tt_modlist_stripe_tls;
 #define tt_modlist_epoch (tt_modlist_ro.epoch)
 #define tt_modtab_cur    (tt_modlist_ro.tab_cur)
 #define tt_modtab_seq    (tt_modlist_ro.tab_seq)
@@ -1187,11 +1189,12 @@ static inline __attribute__((always_inline)) void tt_nosuspend_enter(void) { tt_
 static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
 static inline __attribute__((always_inline)) unsigned tt_modlist_stripe_idx(void)
 {
-    /* Hash the thread's static TLS page address (glibc stacks step by 0x801000, so bits [9:6] are constant across threads). */
-    uintptr_t p = (uintptr_t)&tt_nosuspend;
-    uint32_t v = (uint32_t)(p >> 12);
-    v = (v ^ (v >> 11)) * 0x9E3779B1u;
-    return (v >> 28) & (TT_MODLIST_STRIPES - 1u);
+    unsigned s = tt_modlist_stripe_tls;
+    if (__builtin_expect(!s, 0)) {
+        s = (__atomic_fetch_add(&tt_modlist_stripe_rr, 1u, __ATOMIC_RELAXED) & (TT_MODLIST_STRIPES - 1u)) + 1u;
+        tt_modlist_stripe_tls = (uint8_t)s;
+    }
+    return s - 1u;
 }
 static inline unsigned tt_modlist_read_begin(void)
 {
@@ -1337,6 +1340,7 @@ struct tt_diag_sc_rec { uint32_t seq, num; uintptr_t a0, a1, a2, ret, caller; };
 const tt_diag_sc_rec *tt_diag_syscall_ring_peek(uint32_t *start, uint32_t *count);
 const char *tt_syscall_name_by_num(uint32_t num);
 WINAPI void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t status, const void *caller) __attribute__((cold));
+WINAPI void tt_diag_note_gpa_miss_slow(const char *mod_name, const char *sym_name, uint16_t ord, const void *tag, uint32_t err, const void *caller) __attribute__((cold));
 static inline void tt_diag_note_fail(const char *kind, const char *detail, uint32_t status, const void *caller)
 {
     if (__builtin_expect(!tt_debug, 1)) return;
@@ -1346,6 +1350,7 @@ void tt_diag_dump_flight_recorder(const char *reason);
 /* src/redist.cpp: COM classes of Microsoft redistributables (MSXML 4.0, XAudio2 2.0-2.7), see tt_redist_class there */
 enum { REDIST_CLASS_QUERY = 0, REDIST_CLASS_MISSING = 1 };
 int tt_redist_class(const char *lname, int op);
+bool tt_redist_has_clsid(const void *guid16);
 void tt_redist_key_missing(const char *path);   /* a registry key a program opened is not there (src/redist.cpp) */
 extern bool tt_list_imports;   /* --imports: report unresolved imports and exit before running */
 tt_thread *tt_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */

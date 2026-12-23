@@ -50,6 +50,7 @@
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
+#include "util/guid.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -2541,6 +2542,31 @@ int tt_redist_class(const char *lname, int op)
     if (!e) return 0;
     if (op == REDIST_CLASS_QUERY) return for_this_arch(*e);
     return entry_missing(e, std::string("the COM class ") + lname, 0) ? 2 : 1;
+}
+
+/* whether a CLSID (16 bytes) is an entry's for this architecture, without formatting it (COM activation's every call:
+ * the "{clsid}" tokens are parsed once) */
+bool tt_redist_has_clsid(const void *guid16)
+{
+    struct G16 { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; };
+    static const std::vector<G16> clsids = [] {
+        std::vector<G16> out;
+        for (const Entry &c : ENTRIES) {
+            if (!for_this_arch(c)) continue;
+            for (const char *p = c.classes; p && *p;) {
+                const char *sp = strchr(p, ' ');
+                size_t n = sp ? (size_t)(sp - p) : strlen(p);
+                G16 g;
+                if (tt_guid_parse_a(p, n, &g, TT_GUID_BRACED_ONLY)) out.push_back(g);
+                p = sp ? sp + 1 : nullptr;
+            }
+        }
+        return out;
+    }();
+    G16 q;
+    memcpy(&q, guid16, sizeof q);
+    for (const G16 &g : clsids) if (tt_guid_eq(g, q)) return true;
+    return false;
 }
 
 /* The registry (src/registry.cpp) did not find a key a program opened: `path` is the subkey as given (UTF-8, below

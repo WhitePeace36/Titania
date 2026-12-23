@@ -179,6 +179,7 @@ extern __thread NTSTATUS image_status;   /* map_pe's NtCreateSection status when
 bool pe_image_ok(const uint8_t *file, size_t fsize);
 void modlist_synchronize(void);
 void *module_base_by_addr(const void *addr);
+WINAPI void *module_base_by_addr_unchanged(const void *addr);
 void *module_base_by_name(const char *name, bool *redirected, bool sys_only = false);   /* *redirected: a match was skipped as LDRP_REDIRECTED */
 tt_module *module_by_file(const char *real);
 void module_unlink(tt_module *m);

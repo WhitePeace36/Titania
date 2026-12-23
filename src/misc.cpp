@@ -1241,8 +1241,58 @@ bool tt_ole_dragdrop_ready(void) { return ole_dd_init; }
 /* builtin COM classes register themselves with TT_COM_CLASS (com.h) */
 static tt_com_class *com_classes;
 void tt_com_register(tt_com_class *c) { c->next = com_classes; com_classes = c; }
+struct com_hash_tab {
+    tt_com_class *head;
+    uint32_t mask;
+    tt_com_class *slots[];
+};
+static com_hash_tab *com_class_ht;
+static pthread_mutex_t com_class_ht_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline uint32_t com_guid_hash(const GUID &g)
+{
+    uint64_t a, b;
+    memcpy(&a, &g, 8);
+    memcpy(&b, (const char *)&g + 8, 8);
+    uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ull);
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+    return (uint32_t)h;
+}
+static const com_hash_tab *com_class_ht_get(void)
+{
+    tt_com_class *head = __atomic_load_n(&com_classes, __ATOMIC_ACQUIRE);
+    com_hash_tab *ht = __atomic_load_n(&com_class_ht, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(ht && ht->head == head, 1)) return ht;
+    tt::ScopedLock l(com_class_ht_lock);
+    head = __atomic_load_n(&com_classes, __ATOMIC_ACQUIRE);
+    ht = __atomic_load_n(&com_class_ht, __ATOMIC_RELAXED);
+    if (ht && ht->head == head) return ht;
+    uint32_t n = 0;
+    for (tt_com_class *c = head; c; c = c->next) n++;
+    uint32_t cap = 64;
+    while (cap < n * 2u + 16u) cap <<= 1;
+    com_hash_tab *nht = (com_hash_tab *)calloc(1, sizeof(com_hash_tab) + cap * sizeof(tt_com_class *));
+    if (!nht) return ht;
+    nht->head = head;
+    nht->mask = cap - 1u;
+    for (tt_com_class *c = head; c; c = c->next) {
+        uint32_t i = com_guid_hash(*c->clsid) & nht->mask;
+        while (nht->slots[i]) i = (i + 1u) & nht->mask;
+        nht->slots[i] = c;
+    }
+    __atomic_store_n(&com_class_ht, nht, __ATOMIC_RELEASE);
+    return nht;
+}
 static tt_com_class *com_find(const GUID &clsid)
 {
+    if (const com_hash_tab *ht = com_class_ht_get()) {
+        uint32_t i = com_guid_hash(clsid) & ht->mask;
+        for (;;) {
+            tt_com_class *c = ht->slots[i];
+            if (!c) return nullptr;
+            if (c->clsid->d1 == clsid.d1 && *c->clsid == clsid) return c;
+            i = (i + 1u) & ht->mask;
+        }
+    }
     for (tt_com_class *c = com_classes; c; c = c->next) if (*c->clsid == clsid) return c;
     return nullptr;
 }
@@ -1339,6 +1389,30 @@ HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **o
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
+}
+/* Direct builtin instantiation for CoCreateInstance: avoids heap-allocating a transient
+ * ClassFactory on every call, with the same aggregation semantics. */
+HRESULT tt_com_builtin_create_instance(const GUID &clsid, tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    for (custom_class_obj_entry *e = custom_class_objs; e; e = e->next)
+        if (*e->clsid == clsid) return REGDB_E_CLASSNOTREG;   /* its own class object: the caller takes that path */
+    tt_com_class *cls = com_find(clsid);
+    if (!cls) { *out = nullptr; return REGDB_E_CLASSNOTREG; }
+    if (is_ole_std_guid(clsid) && clsid.d1 == 0x00000320 /* CLSID_PSFactoryBuffer */)
+        return REGDB_E_CLASSNOTREG;   /* (no IClassFactory: the caller takes the class-object path) */
+    HRESULT hr;
+    if (cls->create_agg) {
+        *out = nullptr;
+        if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
+        hr = cls->create_agg(outer, iid, out);
+    } else {
+        *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        hr = cls->create(iid, out);
+    }
+    if (hr >= 0 && *out) return S_OK;
+    *out = nullptr;
+    return hr < 0 ? hr : E_NOINTERFACE;
 }
 namespace tt_misc_com {
 struct IMallocSpy_ : tt::IUnknown {

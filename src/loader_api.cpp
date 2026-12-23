@@ -1053,6 +1053,10 @@ static inline __attribute__((always_inline)) BOOL module_handle_ex_fast(DWORD fl
                 *out = (HMODULE)tm->base;
                 return TRUE;
             }
+            if (void *b = module_base_by_addr_unchanged(name)) {
+                *out = (HMODULE)b;
+                return TRUE;
+            }
         }
     }
     return module_handle_ex_slow(flags, name, wide, out, ra);
@@ -1669,6 +1673,23 @@ extern "C" WINAPI __attribute__((no_stack_protector)) FARPROC tt_gpa_builtin_cac
     }
     return NULL;
 }
+/* TITANIA_DEBUG: a memoized miss. It looks the entry up again, so that tt_GetProcAddress keeps no register for it. */
+static WINAPI __attribute__((noinline, cold)) void gpa_note_miss(const tt_module *m, const builtin_exports *x, LPCSTR name, const void *caller)
+{
+    uintptr_t v = (uintptr_t)name;
+    if (!(v >> 16)) {
+        tt_diag_note_gpa_miss_slow(m->name, NULL, (uint16_t)v, (const void *)(v ^ (uintptr_t)m->base), tt_get_last_error(), caller);
+        return;
+    }
+    uint32_t hh = 0;
+    if (!gpa_hash_peek(name, &hh)) return;
+    for (unsigned i = hh;; i++) {
+        const gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+        bool eq = false;
+        if (!e || (e->h == hh && !gpa_streq_peek(e->name, name, &eq))) return;
+        if (eq) { tt_diag_note_gpa_miss_slow(m->name, e->name, 0, e, tt_get_last_error(), caller); return; }
+    }
+}
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
     tt_module *m = gpa_last;
@@ -1697,8 +1718,10 @@ extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
             }
             if (!faulted && p == GPA_NOTFOUND) {
                 gpa_set_not_found(name);
-                if (__builtin_expect(tt_trace_syscalls || tt_debug, 0))
+                if (__builtin_expect(tt_trace_syscalls, 0))
                     trace_gpa_guest(h, name, NULL, __builtin_return_address(0));
+                else if (__builtin_expect(tt_debug, 0))
+                    gpa_note_miss(m, x, name, __builtin_return_address(0));
                 return NULL;
             }
             if (!faulted && p) {

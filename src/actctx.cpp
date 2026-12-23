@@ -1877,6 +1877,7 @@ static std::string dir_of(const char *unix_path)
 /* the sets of the program (its manifest: resource 1, else <exe>.manifest) and of DLLs with a manifest
  * of their own (resource 2); under sxs_lock */
 static sxs_set process_set;
+static int sxs_proc_has_classes = -1;   /* -1 unresolved, 0 resolved & empty, 1 resolved & non-empty (atomic fast-path for CoCreateInstance) */
 struct module_set { std::string path; sxs_set set; };
 static std::map<const void *, module_set> &module_sets() { static auto *m = new std::map<const void *, module_set>; return *m; }
 static unsigned sxs_generation;   /* tt_sxs_flush: created contexts resolve again */
@@ -1901,6 +1902,7 @@ static const sxs_set &process_sxs()
         }
         resolve_set(process_set, xml, len, tt_main_module ? dir_of(tt_main_module->unix_path) : "", mwin);
         process_set.generation = sxs_generation;
+        __atomic_store_n(&sxs_proc_has_classes, process_set.classes.empty() ? 0 : 1, __ATOMIC_RELEASE);
     }
     return process_set;
 }
@@ -2035,6 +2037,7 @@ extern "C" void tt_sxs_flush(void)
     process_set.resolved = false;
     module_sets().clear();
     sxs_generation++;
+    __atomic_store_n(&sxs_proc_has_classes, -1, __ATOMIC_RELEASE);
 }
 
 /* the first match in the calling thread's context, then in the program's manifest (read-first under sxs_lock). owner: the context */
@@ -2068,6 +2071,8 @@ static const sxs_typelib *find_typelib(const sxs_set &set, const GUID &tlbid)
 }
 bool tt_sxs_com_class(const GUID &clsid, tt_sxs_class *out)
 {
+    if (!act_depth && __atomic_load_n(&sxs_proc_has_classes, __ATOMIC_ACQUIRE) == 0)
+        return false;
     return sxs_search_locked([&](const sxs_set &set) { const sxs_class *c = find_class(set, clsid); if (c) *out = c->info; return c != nullptr; });
 }
 bool tt_sxs_com_progid(const char *progid, GUID *clsid)
@@ -2191,6 +2196,8 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
             actctx *expected = nullptr;
             if (!__atomic_compare_exchange_n(&process_default_ctx, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 proc_default_clash = true;
+            else
+                __atomic_store_n(&sxs_proc_has_classes, res.classes.empty() ? 0 : 1, __ATOMIC_RELEASE);
         }
     }
     if (dep_failed) {

@@ -8740,3 +8740,14 @@ src/user32_ext.cpp             ^test_perf_storm_wayland_wsi_1440\b
 src/gdi_blit.cpp               ^test_perf_storm_wayland_wsi_1440\b
 src/combobox.cpp               ^test_perf_storm_wayland_wsi_1440\b
 tests/test_perf_storm_wayland_wsi_1440.c ^test_perf_storm_wayland_wsi_1440\b
+src/user32_msg.cpp             ^test_opt_u32_com_ldr_1440\b
+src/user32_xlate.cpp           ^test_opt_u32_com_ldr_1440\b
+src/shlwapi.cpp                ^test_opt_u32_com_ldr_1440\b
+src/com_runtime.cpp            ^test_opt_u32_com_ldr_1440\b
+src/misc.cpp                   ^test_opt_u32_com_ldr_1440\b
+src/actctx.cpp                 ^test_opt_u32_com_ldr_1440\b
+src/redist.cpp                 ^test_opt_u32_com_ldr_1440\b
+src/loader.cpp                 ^test_opt_u32_com_ldr_1440\b
+src/loader_api.cpp             ^test_opt_u32_com_ldr_1440\b
+include/titania.h              ^test_opt_u32_com_ldr_1440\b
+tests/test_opt_u32_com_ldr_1440.c ^test_opt_u32_com_ldr_1440\b

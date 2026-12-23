@@ -1427,6 +1427,7 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
     if (!msg_hwnd_valid(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
     if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    static __thread unsigned getmsg_spin_misses, getmsg_spin_skips;
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (!msg_hwnd_valid(h)) {
@@ -1439,6 +1440,22 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
             return m->message != WM_QUIT;
         }
         int64_t t = next_timer_ms(h, a, b);
+        if (t != 0) {
+            int spin = 0;
+            if (getmsg_spin_misses < 2 || (++getmsg_spin_skips & 31u) == 0) spin = tt_wait_spin_budget();
+            if (spin > 0) {
+                bool woke = false;
+                for (int sp = 0; sp < spin; sp++) {
+                    if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) != seq) { woke = true; break; }
+                    __builtin_ia32_pause();
+                }
+                if (woke) {
+                    getmsg_spin_misses = 0;
+                    continue;
+                }
+                if (getmsg_spin_misses < 2) getmsg_spin_misses++;
+            }
+        }
         struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
