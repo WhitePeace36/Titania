@@ -3845,11 +3845,11 @@ static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
     { tt::AppCall app; old->Release(); }
     return S_OK;
 }
-tt::IUnknown *tt_ole32_pin_malloc_spy(bool is_alloc)
+tt::IUnknown *tt_ole32_pin_malloc_spy(void)
 {
     if (!__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE)) return nullptr;
     tt::ScopedLock l(g_com_ext_lock);
-    if (!g_malloc_spy || (is_alloc && g_malloc_spy_revoke_pending)) return nullptr;
+    if (!g_malloc_spy) return nullptr;   /* one whose revoke waits for its blocks still sees new ones (Windows 11) */
     g_malloc_spy_in_use++;
     return g_malloc_spy;
 }
@@ -3864,13 +3864,6 @@ void tt_ole32_malloc_spy_track_alloc(void *p)
     if (!p) return;
     tt::ScopedLock l(g_com_ext_lock);
     if (g_malloc_spy) g_malloc_spy_ptrs.insert(p);
-}
-void tt_ole32_malloc_spy_track_realloc(void *old_p, void *new_p, bool was_spied)
-{
-    if (!was_spied) return;
-    tt::ScopedLock l(g_com_ext_lock);
-    if (old_p) g_malloc_spy_ptrs.erase(old_p);
-    if (new_p) g_malloc_spy_ptrs.insert(new_p);
 }
 void tt_ole32_malloc_spy_track_free(void *p)
 {

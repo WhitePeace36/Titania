@@ -190,12 +190,12 @@ static void test_com(void)
     /* Free block allocated before spy registration -> fSpyed == FALSE */
     CoTaskMemFree(pre_spy_blk);
     CHECK(spy.last_free_spyed == 0);
-    /* Reallocating a pre-spy block must NOT falsely mark it spied */
+    /* A pre-spy block that is reallocated is spied from there on (Windows 11, wave_853:198) */
     pre_spy_re = CoTaskMemRealloc(pre_spy_re, 128);
     CHECK(pre_spy_re != NULL);
     spy.last_free_spyed = -1;
     CoTaskMemFree(pre_spy_re);
-    CHECK(spy.last_free_spyed == 0);
+    CHECK(spy.last_free_spyed == 1);
     /* Normal alloc/realloc/realloc(0) */
     void *sp = CoTaskMemAlloc(32);
     CHECK(sp != NULL);
@@ -213,19 +213,23 @@ static void test_com(void)
         spy.force_realloc_fail = 0;
         CHECK(memcmp(keep, "w853-keep", 10) == 0);
     }
-    /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live; new alloc bypasses spy; freeing `keep` finalizes revoke */
+    /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live; a new block is spied too, so
+     * freeing `keep` does not finalize the revoke, freeing the last one does (Windows 11, wave_853:220/223) */
     CHECK(CoRevokeMallocSpy() == E_ACCESSDENIED);
     LONG pa_before = spy.pre_alloc, post_before = spy.post_alloc;
     void *during_pend = CoTaskMemAlloc(32);
-    CHECK(during_pend != NULL && spy.pre_alloc == pa_before && spy.post_alloc == post_before);
+    CHECK(during_pend != NULL && spy.pre_alloc == pa_before + 1 && spy.post_alloc == post_before + 1);
     CoTaskMemFree(keep);
     CHECK(spy.last_free_spyed == 1);
-    CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
+    CHECK(CoRevokeMallocSpy() == E_ACCESSDENIED);
     CoTaskMemFree(during_pend);
+    CHECK(spy.last_free_spyed == 1);
+    CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
     /* Re-register and clean immediate revoke with no live spied blocks */
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == S_OK);
     CHECK(spy.pre_alloc >= 2 && spy.post_alloc >= 2);
-    CHECK(spy.pre_realloc >= 4 && spy.post_realloc >= 4);
+    /* CoTaskMemRealloc(sp2, 0) is a Free for the spy (Windows 11, wave_853:228: three) */
+    CHECK(spy.pre_realloc == 3 && spy.post_realloc == 3);
     CHECK(spy.pre_free >= 3 && spy.post_free >= 3);
     CHECK(CoRevokeMallocSpy() == S_OK);
     CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);

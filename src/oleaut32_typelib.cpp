@@ -2653,7 +2653,7 @@ public:
 /* *out: the object's own (inner) IUnknown; its IDispatch calls ptinfo->Invoke on pvThis */
 static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITypeInfo *ti, tt::IUnknown **out)
 {
-    if (!self || !ti || !out) { if (out) *out = nullptr; return E_INVALIDARG; }
+    if (!self || !ti || !out) return E_INVALIDARG;   /* *out is left alone */
     StdDispatch *d = new (std::nothrow) StdDispatch(outer, self, ti);
     if (!d) { *out = nullptr; return E_OUTOFMEMORY; }
     /* Win11 always returns the separate inner IUnknown (distinct from IDispatch), even when outer == NULL. */

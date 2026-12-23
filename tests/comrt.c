@@ -434,7 +434,7 @@ static void test_server_helpers(void)
 {
     IUnknown *ctx = (IUnknown *)1;
     CHECK_HR(CoGetCallContext(&IID_IUnknown, (void **)&ctx), RPC_E_CALL_COMPLETE);
-    CHECK(ctx == NULL);
+    CHECK(ctx == (IUnknown *)1);   /* left alone (Windows 11, comrt:424) */
     CHECK_HR(CoGetCallContext(&IID_IUnknown, NULL), E_INVALIDARG);
     CHECK_HR(CoImpersonateClient(), RPC_E_CALL_COMPLETE);
     CHECK_HR(CoRevertToSelf(), RPC_E_CALL_COMPLETE);
@@ -449,13 +449,13 @@ static void test_server_helpers(void)
         CLSID got;
         LARGE_INTEGER zero = { 0 };
         CHECK_HR(WriteClassStm(s, &CLSID_Mine), S_OK);
-        CHECK_HR(OleSaveToStream(NULL, s), S_OK);   /* no object: CLSID_NULL */
+        CHECK_HR(OleSaveToStream(NULL, s), E_INVALIDARG);   /* and nothing is written (Windows 11, comrt:439/443) */
         IStream_Seek(s, zero, STREAM_SEEK_SET, NULL);
         CHECK_HR(ReadClassStm(s, &got), S_OK);
         CHECK(IsEqualGUID(&got, &CLSID_Mine));
-        CHECK_HR(ReadClassStm(s, &got), S_OK);
-        CHECK(IsEqualGUID(&got, &CLSID_NULL));
         CHECK_HR(ReadClassStm(s, &got), STG_E_READFAULT);   /* the end of the stream */
+        CHECK(IsEqualGUID(&got, &CLSID_NULL));
+        CHECK_HR(ReadClassStm(s, &got), STG_E_READFAULT);
         CHECK_HR(WriteClassStm(NULL, &CLSID_Mine), E_INVALIDARG);
         CHECK_HR(OleSaveToStream(NULL, NULL), E_INVALIDARG);
         IStream_Release(s);
@@ -477,7 +477,7 @@ static void test_server_helpers(void)
     /* winmgmts: now parses through CLSID_WinMGMTS (wbemdisp) and rejects an invalid namespace */
     CHECK_HR(CoGetObject(L"winmgmts:\\\\.\\root\\nothing", NULL, &IID_IUnknown, (void **)&made), (HRESULT)0x8004100E);
     CHECK_HR(CoGetObject(L"nosuchmoniker:foo", NULL, &IID_IUnknown, (void **)&made), MK_E_SYNTAX);
-    CHECK_HR(CoGetObject(L"new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, NULL), E_POINTER);
+    CHECK_HR(CoGetObject(L"new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, NULL), E_INVALIDARG);   /* Windows 11, comrt:467 */
 
     /* CoGetObject M2 regressions: Elevation: stripped for non-new: monikers + BIND_OPTS validated */
     made = NULL;

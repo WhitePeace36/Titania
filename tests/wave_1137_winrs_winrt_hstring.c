@@ -165,12 +165,12 @@ static void test_ro_error(void)
     UINT32 orig_flags = 0x4;
     CHECK(pRoGetErrorReportingFlags(&orig_flags) == S_OK, "RoGetErrorReportingFlags");
     CHECK(pRoSetErrorReportingFlags(0x8 /* SUPPRESSSETERRORINFO */) == S_OK, "RoSetErrorReportingFlags(SUPPRESS)");
-    void *msg = mk_hs(L"suppressed");
-    CHECK(pRoOriginateError(E_FAIL, msg) == FALSE, "RoOriginateError suppressed with SUPPRESSSETERRORINFO");
+    void *msg = mk_hs(L"suppressed");   /* TRUE, but nothing is stored (Windows 11, wave_1137:169/173) */
+    CHECK(pRoOriginateError(E_FAIL, msg) == TRUE, "RoOriginateError suppressed with SUPPRESSSETERRORINFO");
     CHECK(pGetRestrictedErrorInfo(&rei) == S_FALSE && rei == NULL, "No REI stored when suppressed");
 
     CHECK(pRoSetErrorReportingFlags(0x0 /* NONE */) == S_OK, "RoSetErrorReportingFlags(NONE)");
-    CHECK(pRoOriginateError(E_FAIL, msg) == FALSE, "RoOriginateError suppressed with NONE");
+    CHECK(pRoOriginateError(E_FAIL, msg) == TRUE, "RoOriginateError suppressed with NONE");
     CHECK(pGetRestrictedErrorInfo(&rei) == S_FALSE && rei == NULL, "No REI stored with NONE");
 
     CHECK(pRoSetErrorReportingFlags(orig_flags) == S_OK, "restore RoSetErrorReportingFlags");

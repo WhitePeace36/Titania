@@ -115,10 +115,11 @@ static void test_ole32(void *unmapped)
     fn_CoReleaseServerProcess pRel = (fn_CoReleaseServerProcess)GetProcAddress(ole, "CoReleaseServerProcess");
     fn_CoAddRefServerProcess pAdd = (fn_CoAddRefServerProcess)GetProcAddress(ole, "CoAddRefServerProcess");
     if (pRel && pAdd) {
+        /* no apartment yet: a release counts nothing, an addref does (Windows 11, wave_875:119/121) */
         ULONG r = pRel();
-        CHK(r == 0xFFFFFFFFu, "CoReleaseServerProcess below 0 = 0x%lx", (unsigned long)r);
+        CHK(r == 0u, "CoReleaseServerProcess without COM = 0x%lx", (unsigned long)r);
         ULONG a = pAdd();
-        CHK(a == 0u, "CoAddRefServerProcess restore = 0x%lx", (unsigned long)a);
+        CHK(a == 1u, "CoAddRefServerProcess without COM = 0x%lx", (unsigned long)a);
     }
 
     fn_CreateClassMoniker pClsMon = (fn_CreateClassMoniker)GetProcAddress(ole, "CreateClassMoniker");

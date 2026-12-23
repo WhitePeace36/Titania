@@ -1431,20 +1431,19 @@ struct IMallocSpy_ : tt::IUnknown {
     virtual void WINAPI PostHeapMinimize() = 0;
 };
 } // namespace tt_misc_com
-tt::IUnknown *tt_ole32_pin_malloc_spy(bool is_alloc);
+tt::IUnknown *tt_ole32_pin_malloc_spy(void);
 void tt_ole32_unpin_malloc_spy(tt::IUnknown *);
 bool tt_ole32_malloc_spy_is_spied(void *);
 void tt_ole32_malloc_spy_track_alloc(void *);
-void tt_ole32_malloc_spy_track_realloc(void *, void *, bool);
 void tt_ole32_malloc_spy_track_free(void *);
 static thread_local bool t_in_malloc_spy = false;
 struct MallocSpyGuard {
     tt::IUnknown *raw = nullptr;
     tt_misc_com::IMallocSpy_ *spy = nullptr;
-    explicit MallocSpyGuard(bool is_alloc = false)
+    MallocSpyGuard()
     {
         if (!t_in_malloc_spy) {
-            raw = tt_ole32_pin_malloc_spy(is_alloc);
+            raw = tt_ole32_pin_malloc_spy();
             if (raw) {
                 spy = static_cast<tt_misc_com::IMallocSpy_ *>(raw);
                 t_in_malloc_spy = true;
@@ -1470,7 +1469,7 @@ static WINAPI __attribute__((noinline, cold)) void co_set_oom_slow(void)
 }
 static WINAPI __attribute__((noinline, cold)) void *co_task_mem_alloc_slow(SIZE_T n)
 {
-    MallocSpyGuard g(true);
+    MallocSpyGuard g;
     if (!g.spy) {
         void *p = tt_heap_alloc(n ? n : 1, false);
         if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1483,11 +1482,21 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_alloc_slow(SIZE_
     tt_ole32_malloc_spy_track_alloc(p);
     return p;
 }
-static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(void *p, SIZE_T n)
+static WINAPI __attribute__((noinline, cold)) void co_task_mem_free_slow(void *p)
 {
     MallocSpyGuard g;
+    if (!g.spy) { tt_heap_free(p); return; }
+    BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
+    void *actual = g.spy->PreFree(p, sp);
+    tt_ole32_malloc_spy_track_free(p);   /* first: once freed, another thread may get this address */
+    tt_heap_free(actual);
+    g.spy->PostFree(sp);
+}
+static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(void *p, SIZE_T n)
+{
+    if (n == 0) { co_task_mem_free_slow(p); return nullptr; }   /* the spy sees a Free (Windows 11) */
+    MallocSpyGuard g;
     if (!g.spy) {
-        if (n == 0) { tt_heap_free(p); return nullptr; }
         void *res = tt_heap_realloc(p, n, false);
         if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return res;
@@ -1495,30 +1504,15 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(voi
     void *actual = p;
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
     SIZE_T req = g.spy->PreRealloc(p, n, &actual, sp);
-    void *res = nullptr;
-    bool freed_old = false;
-    if (actual && n == 0) {
-        tt_heap_free(actual);
-        freed_old = true;
-    } else if (n && !req) {
-        res = nullptr;
-    } else {
-        res = tt_heap_realloc(actual, req ? req : 1, false);
-    }
-    if (!freed_old && !res && n) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-    res = g.spy->PostRealloc(res, sp);
-    if (freed_old || res) tt_ole32_malloc_spy_track_realloc(p, res, sp != FALSE);
-    return res;
-}
-static WINAPI __attribute__((noinline, cold)) void co_task_mem_free_slow(void *p)
-{
-    MallocSpyGuard g;
-    if (!g.spy) { tt_heap_free(p); return; }
-    BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
-    void *actual = g.spy->PreFree(p, sp);
-    tt_heap_free(actual);
     tt_ole32_malloc_spy_track_free(p);
-    g.spy->PostFree(sp);
+    void *res = req ? tt_heap_realloc(actual, req, false) : nullptr;
+    if (!res) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        if (sp) tt_ole32_malloc_spy_track_alloc(p);   /* still there */
+    }
+    res = g.spy->PostRealloc(res, sp);
+    tt_ole32_malloc_spy_track_alloc(res);   /* a block from before the spy is spied from here on */
+    return res;
 }
 extern "C" WINAPI __attribute__((no_stack_protector)) void *tt_CoTaskMemAlloc(SIZE_T n)
 {
@@ -1748,10 +1742,10 @@ tt::IUnknown *tt_com_switch_call_context(tt::IUnknown *new_obj)
 static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
+    if (iid && !t_switched_call_ctx && !tt_com_call_client) return RPC_E_CALL_COMPLETE_;   /* *out is left alone */
     *out = NULL;
     if (!iid) return E_INVALIDARG;
     if (t_switched_call_ctx) return t_switched_call_ctx->QueryInterface(*iid, out);
-    if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_;
     CallContext *c = new (std::nothrow) CallContext(tt_com_call_client);
     if (!c) return E_OUTOFMEMORY;
     HRESULT hr = c->QueryInterface(*iid, out);
@@ -1765,6 +1759,7 @@ static volatile LONG server_refs;
 static WINAPI ULONG tt_CoAddRefServerProcess(void) { return (ULONG)__atomic_add_fetch(&server_refs, 1, __ATOMIC_ACQ_REL); }
 static WINAPI ULONG tt_CoReleaseServerProcess(void)
 {
+    if (tt_com_apartment() < 0) return 0;   /* and nothing is counted, while CoAddRefServerProcess counts without COM */
     /* Win11: plain InterlockedDecrement without clamping at 0; suspends class objects when reaching 0 */
     LONG n = __atomic_sub_fetch(&server_refs, 1, __ATOMIC_ACQ_REL);
     if (n == 0) ((LONG (WINAPI *)(void))tt_builtin_lookup("ole32", "CoSuspendClassObjects"))();
@@ -1797,9 +1792,7 @@ static WINAPI LONG tt_ReadClassStm(IStream_ *s, GUID *clsid)
 }
 static WINAPI LONG tt_OleSaveToStream(IPersistStream_ *obj, IStream_ *s)
 {
-    static const GUID null_clsid = {};
-    if (!s) return E_INVALIDARG;
-    if (!obj) return tt_WriteClassStm(s, &null_clsid);
+    if (!s || !obj) return E_INVALIDARG;
     GUID clsid;
     LONG hr = obj->GetClassID(&clsid);
     if (hr >= 0) hr = tt_WriteClassStm(s, &clsid);
@@ -1830,8 +1823,8 @@ static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g);
 static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID *iid, void **out)
 {
     if (out && tt_mem_writable(out, sizeof(void *))) *out = NULL;
-    if (!name || !iid) return E_INVALIDARG;
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    if (!name || !iid || !out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     std::u16string n((const char16_t *)name);
     auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (tt_upcase16_hot(n[i]) != tt_upcase16_hot(p[i])) return false; return true; };
     if (starts(u"Elevation:")) {
