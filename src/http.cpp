@@ -60,6 +60,7 @@ struct curl_api {
     CURLMcode (*multi_wakeup)(CURLM *);
     CURLMsg *(*multi_info_read)(CURLM *, int *);
     CURLMcode (*multi_cleanup)(CURLM *);
+    CURLMcode (*multi_setopt)(CURLM *, CURLMoption, ...);   /* may be missing */
     /* optional (libcurl 7.62+): the host as libcurl compares it with cookies */
     CURLU *(*url)(void);
     CURLUcode (*url_set)(CURLU *, CURLUPart, const char *, unsigned);
@@ -93,6 +94,7 @@ void cu_load(void)
     O(multi_init, "curl_multi_init") O(multi_add_handle, "curl_multi_add_handle") O(multi_remove_handle, "curl_multi_remove_handle")
     O(multi_perform, "curl_multi_perform") O(multi_poll, "curl_multi_poll") O(multi_wakeup, "curl_multi_wakeup")
     O(multi_info_read, "curl_multi_info_read") O(multi_cleanup, "curl_multi_cleanup")
+    *(void **)&cu.multi_setopt = dlsym(h, "curl_multi_setopt");
     if (!all) cu.multi_init = nullptr;   /* older libcurl: curl_easy_perform, a cancel waits for its 1 s idle poll */
     all = true;
     O(url_set, "curl_url_set") O(url_get, "curl_url_get") O(url_cleanup, "curl_url_cleanup") O(free, "curl_free") O(url, "curl_url")
@@ -375,33 +377,23 @@ static tt_http_share_box *box_ref(tt_http_share_box *b)
     if (b) b->refs.fetch_add(1, std::memory_order_relaxed);
     return b;
 }
-/* a detached host thread */
-static bool host_thread(void *(*f)(void *), void *arg)
+static void box_unref(tt_http_share_box *b)
 {
-    pthread_t th;
-    pthread_attr_t a; pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, 1 << 20);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    int e = pthread_create(&th, &a, f, arg);
-    pthread_attr_destroy(&a);
-    return !e;
-}
-static void *box_free(void *p)
-{
-    tt_http_share_box *b = (tt_http_share_box *)p;
+    if (!b) return;
+    if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     for (auto &i : b->idle) cu.multi_cleanup(i.second);
     if (b->sh) cu.share_cleanup(b->sh);
     for (auto &s : b->locks) pthread_mutex_destroy(&s.m);
     pthread_mutex_destroy(&b->idle_mu);
     delete b;
-    return nullptr;
 }
-/* curl_multi_cleanup waits for libcurl's lookup threads, and a name server that is silent holds them for 10 s and more (also after a good
- * request, when only the AAAA record stays away): it never runs where a program waits */
-static void box_unref(tt_http_share_box *b)
+/* A name server that is silent holds a lookup for 10 s and more: no cleanup waits for it. The multi handle has the lookup threads from
+ * libcurl 8.20 on, the easy handle before (CURLOPT_QUICK_EXIT) */
+static CURLM *multi_new(void)
 {
-    if (!b || b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    if (b->idle.empty() || !host_thread(box_free, b)) box_free(b);
+    CURLM *m = cu.multi_init();
+    if (m && cu.multi_setopt && cu_version >= 0x081400) cu.multi_setopt(m, (CURLMoption)21 /* CURLMOPT_QUICK_EXIT */, 1L);
+    return m;
 }
 static CURLM *box_take_multi(tt_http_share_box *b, const std::string &origin)
 {
@@ -410,10 +402,9 @@ static CURLM *box_take_multi(tt_http_share_box *b, const std::string &origin)
     for (size_t i = b->idle.size(); i-- > 0;)
         if (b->idle[i].first == origin) { m = b->idle[i].second; b->idle.erase(b->idle.begin() + (ptrdiff_t)i); break; }
     pthread_mutex_unlock(&b->idle_mu);
-    return m ? m : cu.multi_init();
+    return m ? m : multi_new();
 }
-/* returns the one that has to go for it, or null: the caller cleans it up, see box_unref */
-static CURLM *box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
+static void box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
 {
     constexpr size_t MAX_IDLE = 16;
     CURLM *drop = nullptr;
@@ -421,7 +412,7 @@ static CURLM *box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
     if (b->idle.size() >= MAX_IDLE) { drop = b->idle.front().second; b->idle.erase(b->idle.begin()); }
     b->idle.emplace_back(std::move(origin), m);
     pthread_mutex_unlock(&b->idle_mu);
-    return drop;
+    if (drop) cu.multi_cleanup(drop);   /* closes its connections */
 }
 /* Return a refcounted CURLSH box matching `trust_gen`; when Windows' Root/Disallowed stores
  * actually changed, rotate to a fresh CURLSH so stale keep-alive sockets
@@ -1429,16 +1420,15 @@ unsigned ossl_sync_trust()
 
 /* the transfer on its own multi handle, which tt_http_cancel wakes (curl_multi_wakeup); with b, one of the box's idle
  * multis, given back before the request is marked done if it kept the connection. A WebSocket upgrade keeps
- * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. *drop: a multi for
- * curl_multi_cleanup once nobody waits for the request any more, see box_unref */
+ * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. */
 /* shortcut: a cancel during a WebSocket upgrade handshake waits for curl_easy_perform's progress poll (up to 1 s);
  * keep the multi handle alive past the transfer if that delay matters. */
-CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, CURLM **drop)
+CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
 {
     size_t sch = r->url.find("://");
     std::string origin = r->url.substr(0, sch == std::string::npos ? sch : r->url.find_first_of("/?#", sch + 3));
     CURLM *m = nullptr;
-    if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : cu.multi_init();
+    if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : multi_new();
     if (m && cu.multi_add_handle(m, h) != CURLM_OK) { cu.multi_cleanup(m); m = nullptr; }
     if (!m) return cu.easy_perform(h);
     pthread_mutex_lock(&r->mu);
@@ -1465,7 +1455,8 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, CURLM **drop)
     curl_socket_t s = CURL_SOCKET_BAD;   /* stays bad when the connection was closed: nothing to keep */
     bool kept = b && c == CURLE_OK && cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD;
     cu.multi_remove_handle(m, h);
-    *drop = kept ? box_put_multi(b, std::move(origin), m) : m;
+    if (kept) box_put_multi(b, std::move(origin), m);
+    else cu.multi_cleanup(m);
     return c;
 }
 /* WINHTTP_AUTH_SCHEME_* -> CURLAUTH_*: only the scheme the app chose, never a downgrade to Basic; 0: any (WinINet) */
@@ -1610,7 +1601,7 @@ void transfer_one(tt_http_req *r)
     if (!req_target.empty()) cu.easy_setopt(h, CURLOPT_REQUEST_TARGET, req_target.c_str());
     cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
-    if (cu_version >= 0x075700) cu.easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);   /* before 8.20 the easy handle has the lookup thread: not waited for */
+    if (cu_version >= 0x075700) cu.easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);   /* see multi_new */
     cu.easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.easy_setopt(h, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
@@ -1696,8 +1687,7 @@ void transfer_one(tt_http_req *r)
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
-    CURLM *drop = nullptr;
-    CURLcode c = perform(r, h, strict_shared ? box : nullptr, &drop);
+    CURLcode c = perform(r, h, strict_shared ? box : nullptr);
     if (x.hop_hl) cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.slist_free_all(x.hop_hl);
     char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
@@ -1723,23 +1713,20 @@ void transfer_one(tt_http_req *r)
         return;
     }
     pthread_mutex_unlock(&r->mu);
-    CURL *ws = r->websocket ? h : nullptr;   /* its multi handle is inside */
-    if (ws) cu.easy_setopt(ws, CURLOPT_NOPROGRESS, 1L);   /* no more on_progress: the request may be gone */
-    else {
+    if (r->websocket) {
+        ws_curl_cleanup(h);
+    } else {
         unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
         bool reusable = (c == CURLE_OK) && poolable && (!cur_eff || trust_gen == cur_eff);
         easy_pool().put(h, reusable);
     }
+    cu.slist_free_all(hl);
+    box_unref(box);
+    share_unref(sh);
     pthread_mutex_lock(&r->mu);
     r->joined = true;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
-    /* the program goes on: from here on nothing of the request */
-    if (drop) cu.multi_cleanup(drop);
-    if (ws) ws_curl_cleanup(ws);
-    cu.slist_free_all(hl);
-    box_unref(box);
-    share_unref(sh);
 }
 
 /* Host transfer thread pool: avoids spawning/joining a 1 MiB pthread per HTTP request. */
@@ -1795,7 +1782,13 @@ bool xfer_submit(tt_http_req *r)
     p.total++;
     pthread_mutex_unlock(&p.mu);
 
-    if (host_thread(xfer_worker, nullptr)) return true;
+    pthread_t th;
+    pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 1 << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int e = pthread_create(&th, &a, xfer_worker, nullptr);
+    pthread_attr_destroy(&a);
+    if (!e) return true;
 
     pthread_mutex_lock(&p.mu);
     p.total--;
@@ -1944,9 +1937,11 @@ void tt_ws_cancel(tt_ws_conn *c)
     c->cancelled = true;
     if (c->wake >= 0) { uint64_t one = 1; ssize_t w = write(c->wake, &one, sizeof one); (void)w; }
 }
-static void *ws_free(void *p)
+void tt_ws_free(tt_ws_conn *c)
 {
-    tt_ws_conn *c = (tt_ws_conn *)p;
+    if (!c) return;
+    cu.easy_setopt(c->h, CURLOPT_FORBID_REUSE, 1L);
+    shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket */
     cu.easy_cleanup(c->h);
     cu.slist_free_all(c->hl);
     box_unref(c->box);
@@ -1954,14 +1949,6 @@ static void *ws_free(void *p)
     if (c->wake >= 0) close(c->wake);
     pthread_mutex_destroy(&c->io);
     delete c;
-    return nullptr;
-}
-void tt_ws_free(tt_ws_conn *c)
-{
-    if (!c) return;
-    cu.easy_setopt(c->h, CURLOPT_FORBID_REUSE, 1L);
-    shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket */
-    if (!host_thread(ws_free, c)) ws_free(c);   /* see box_unref */
 }
 
 bool tt_http_start(tt_http_req *r)
