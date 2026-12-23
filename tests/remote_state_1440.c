@@ -13,6 +13,8 @@
  *          the child was stopped from Linux for 350 ms is not done afterwards
  *   gen:   its STOPME/CONTME lines obeyed: a failed read is not remembered longer than it is true
  *   keep:  with TITANIA_TEST_HB_ACCEPT_DELAY=40: queries do not connect to the child each time
+ *   closed: with TITANIA_TEST_HB_SENT_DELAY=30: what DuplicateHandle took out of a process or put into it is not held there after
+ *          the call
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -127,6 +129,11 @@ static int child(const char *what)
         sh->pad = VirtualAlloc(a, 0x10000, MEM_COMMIT, PAGE_NOACCESS) && VirtualProtect(a, 0x10000, PAGE_READWRITE, &old);
         sh->wait_tid = 1;
         while (!sh->quit) Sleep(1);
+        return 7;
+    }
+    if (!strcmp(what, "close")) {   /* closes the handle that page names */
+        sh->ready = 1;
+        while (!sh->quit) if (sh->page) { sh->pad = CloseHandle((HANDLE)(ULONG_PTR)sh->page); sh->page = 0; } else Sleep(0);
         return 7;
     }
     if (!strcmp(what, "ask")) {   /* many calls into the test process */
@@ -618,6 +625,46 @@ static void test_late(void)
     CloseHandle(w);
     finish(&pi);
 }
+/* bug: DuplicateHandle returned while the other process still held what it had given or got, so a file that was closed since
+ * could not be opened alone, and a named object was still there */
+static void test_closed(void)
+{
+    char dir[MAX_PATH], file[MAX_PATH]; PROCESS_INFORMATION pi; HANDLE me = GetCurrentProcess(), h, d;
+    GetTempPathA(MAX_PATH, dir); GetTempFileNameA(dir, "rs", 0, file);
+    if (!start(self, "close", 0, &pi)) return;
+    CHECK(wait_for(&sh->ready));
+    for (int i = 0; i < 6; i++) {
+        /* its last handle comes to us and is closed here */
+        h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        d = NULL; CHECK(DuplicateHandle(me, h, pi.hProcess, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CloseHandle(h); h = NULL;
+        CHECK(DuplicateHandle(pi.hProcess, d, me, &h, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
+        CloseHandle(h);
+        h = CreateFileA(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = CreateEventA(NULL, FALSE, FALSE, "Local\\remote_state_closed");
+        d = NULL; CHECK(DuplicateHandle(me, h, pi.hProcess, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        CloseHandle(h); h = NULL;
+        CHECK(DuplicateHandle(pi.hProcess, d, me, &h, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE));
+        CloseHandle(h);
+        h = OpenEventA(SYNCHRONIZE, FALSE, "Local\\remote_state_closed"); CHECK(!h && GetLastError() == ERROR_FILE_NOT_FOUND);
+        if (h) CloseHandle(h);
+        /* it goes there and is closed there; a copy comes here while it stays, then both are closed */
+        for (int back = 0; back < 2; back++) {
+            h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            d = NULL; CHECK(DuplicateHandle(me, h, pi.hProcess, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+            CloseHandle(h); h = NULL;
+            if (back) { CHECK(DuplicateHandle(pi.hProcess, d, me, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)); CloseHandle(h); }
+            sh->page = (uint64_t)(ULONG_PTR)d;
+            while (sh->page) Sleep(0);
+            CHECK(sh->pad);
+            h = CreateFileA(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+    }
+    finish(&pi);
+    DeleteFileA(file);
+}
 static int linux_fds(DWORD pid)
 {
     char path[64]; snprintf(path, sizeof path, "Z:\\proc\\%lu\\fd\\*", (unsigned long)pid);
@@ -730,6 +777,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "late")) test_late();
     else if (!strcmp(mode, "keep")) test_keep();
     else if (!strcmp(mode, "askers")) test_askers();
+    else if (!strcmp(mode, "closed")) test_closed();
     else {
         test_creation_class(prog);
         test_created_suspended(prog, !cross);

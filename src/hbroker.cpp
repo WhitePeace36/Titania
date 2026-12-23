@@ -384,6 +384,8 @@ int test_delay(const char *var)
 }
 /* test hook: between the work and its answer, where a stop from Linux can come too (not for what only asks) */
 void work_delay() { static const int ms = test_delay("TITANIA_TEST_HB_WORK_DELAY"); if (ms) usleep((useconds_t)ms * 1000); }
+/* test hook: between the answer to HB_PUT and HB_GET and the last close here */
+void sent_delay() { static const int ms = test_delay("TITANIA_TEST_HB_SENT_DELAY"); if (ms) usleep((useconds_t)ms * 1000); }
 /* the one that sent the request on c no longer waits for the answer: it was told that the call failed */
 bool gave_up(int c)
 {
@@ -991,7 +993,8 @@ int serve(int c, bool need_pidfd)
     if (m.op == HB_PUT || m.op == HB_GET || (m.op == HB_VM && (m.handle == TT_VM_ALLOC || m.handle == TT_VM_CREATE_THREAD))) work_delay();
     bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
     if (!sent && (m.op == HB_GET || m.op == HB_KMT) && r.path[0]) tt_object_sd_discard(r.path);
-    if (out_fd >= 0) close(out_fd);
+    if (sent && (m.op == HB_PUT || m.op == HB_GET)) sent_delay();
+    if (out_fd >= 0) close(out_fd);   /* (what is still held here ends with the connection: the caller waits for that, wait_end) */
     if (!sent && !r.status) undo(m, r, made, moved, moved_access);
     if (moved) tt_object_handle_unpin(moved.get());
     return sent && keep ? SV_KEEP : SV_CLOSE;
@@ -1084,6 +1087,18 @@ bool recv_answer(int s, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *ext
         const bool ok = recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got);
         errno = EAGAIN;
         return ok;
+    }
+}
+/* After the answer: the other side still holds what it handed over, until it closes the connection. For those calls whose
+ * caller may rely on the last close (limits as in recv_answer). Bug: a file taken out of a process with
+ * DUPLICATE_CLOSE_SOURCE and closed could not be opened with share mode 0 for a moment. */
+void wait_end(int s, pid_t pid, uint64_t start)
+{
+    char b;
+    for (int ms = 0; ms < WAIT_MAX_MS; ms += WAIT_STEP_MS) {
+        ssize_t k;
+        do k = recv(s, &b, 1, 0); while (k < 0 && errno == EINTR);
+        if (k >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK) || !peer_runs(pid, start)) return;
     }
 }
 /* Connections to processes that were just asked something (HB_KEEP), for the next question: a crash reporter or a debugger
@@ -1198,6 +1213,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     bool ok = send_msg(s, m, fd, req, req_len) && (win ? recv_msg(s, reply, reply_fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got)
                                          : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got));
     int io_err = ok ? 0 : errno;
+    if (ok && (m.op == HB_PUT || m.op == HB_GET || m.op == HB_KMT || m.op == HB_DEBUG)) wait_end(s, pid, start);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; }
     else if (ask && ok) idle_put(pid, start, s);
     else close(s);
