@@ -8723,6 +8723,8 @@ src/wmi.cpp                    ^test_perf_storm_proc_net_wmi_1440\b
 tests/test_perf_storm_proc_net_wmi_1440.c ^test_perf_storm_proc_net_wmi_1440\b
 src/kernel32_heap.cpp          ^(test_heap_4k_tcache_1440|test_perf_storm_loader_io_1440)\b
 tests/test_heap_4k_tcache_1440.c ^test_heap_4k_tcache_1440\b
+src/kernel32_heap.cpp          ^test_heap_threads_1440\b
+tests/test_heap_threads_1440.c ^test_heap_threads_1440\b
 src/registry.cpp               ^test_opt_reg_rwlock_1440\b
 tests/test_opt_reg_rwlock_1440.c ^test_opt_reg_rwlock_1440\b
 src/sync.cpp                   ^test_opt_sync_dup_ntq_1440\b
