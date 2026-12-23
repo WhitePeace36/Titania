@@ -3898,6 +3898,13 @@ run "test_dwrite_reads_1440 (Wave 1440: DirectWrite reads each count, index, nam
 run "test_dwrite_reads_1440 length (a format of the program with a name of two billion characters: a layout or an error, not the end of the process)" "^length: ok" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dwrite_reads_1440.exe length
 run "test_sec_read_twice_1440 (SID, ACL and descriptor lengths that change while a security function runs)" "TEST_SEC_READ_TWICE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_sec_read_twice_1440.exe
 run "test_sd_refused_1440 (security descriptors that cannot be set, are invalid or cannot be read)" "TEST_SD_REFUSED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_sd_refused_1440.exe
+run "test_reg_lists_1440 (registry lists while another process adds and deletes keys and values, I: urlmon's zone map, TreeSetNamedSecurityInfo, certificate stores and key identifiers, SIPs, DMOs, MFTs, DirectShow filters, component categories, type libraries, StdRegProv, event logs, account rights, firewall rules, packages: no entry skipped, none twice, a key that cannot be read is an error)" "TEST_REG_LISTS_1440 OK" sh -c 'd=$(mktemp -d); env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_reg_lists_1440.exe zonemap treeset crypt media com wmi eventlog rights firewall packages; rc=$?; rm -rf "$d"; exit $rc'
+run "test_reg_lists_1440 (II: reg.exe and regedit export, copy, query, delete /va; the Windows Installer's rollback and FindRelatedProducts; order, types, data over 64 KB, WOW64 views)" "TEST_REG_LISTS_1440 OK" sh -c 'd=$(mktemp -d); env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_reg_lists_1440.exe regexe msi; rc=$?; rm -rf "$d"; exit $rc'
+run "test_reg_lists_1440 (III: the user's environment, read at the start of a program while another one changes it)" "ENVIRONMENT TEST OK" sh -c 'd=$(mktemp -d); export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d/pfx"
+  ../titania test_reg_lists_1440.exe envstorm "Z:$d" & p=$!
+  for i in $(seq 500); do [ -e "$d/ready" ] && break; sleep 0.01; done
+  rc=0; for i in 1 2 3; do ../titania test_reg_lists_1440.exe envcheck || rc=1; done
+  touch "$d/stop"; wait $p || rc=1; rm -rf "$d"; [ $rc = 0 ] && echo "ENVIRONMENT TEST OK"; exit $rc'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
