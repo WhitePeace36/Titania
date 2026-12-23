@@ -77,10 +77,12 @@ none, and has `(ended)` for its CPU time. The first thread after a
 wake that Titania or the kernel made (a timer, the end of I/O) can be a helper of Titania.
 
 If the present itself took 5 ms or more, the lines of a hitch have one more: what it waited in, looked at
-after 5 ms: `5.1 ms into the present: drm_syncobj_array_wait (system call 16) from libdrm.so.2+0x9d3f, perhaps
-libvulkan_radeon.so+0x1c2d3e, titania`: the kernel's function, then the libraries that called, innermost first, each once, up
-to Titania (`...`: there were more). They are the return addresses found on the stack: the first is the one that waits, the others
-(`perhaps`) can be left from calls that are over. A `libVkLayer_...` or overlay library before the driver means a layer.
+after 5 ms: `5.1 ms into the present: drm_syncobj_array_wait (system call 16) from libc.so.6+0x11a9ed, perhaps
+libdrm.so.2+0x9d3f, perhaps libvulkan_radeon.so+0x1c2d3e, titania`: the kernel's function (system call -1: a page fault), then the
+library whose code waits there. That one is sure (`?`: it is in none); most wait through `libc.so`. The others are the return
+addresses found on the stack, innermost first, each library once, up to Titania (`...`: there were more): `perhaps`, because what
+calls that are over have left there looks the same. The one that is waited for is most often the first `perhaps`, but believe it
+only when several hitches name it. A `libVkLayer_...` or overlay library before the driver means a layer.
 
 Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:

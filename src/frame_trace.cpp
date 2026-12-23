@@ -211,9 +211,10 @@ unsigned read_clocks(used (&out)[THREADS])
     return n;
 }
 /* The present that runs (one at a time: a second thread's is not watched), and what one that takes LONG_WAIT or more waits for:
- * the kernel's function and the libraries that called, from the return addresses on its stack: each once, at its innermost
- * place, up to the present itself ("perhaps": it may have returned long ago). A layer, the driver and the kernel are told
- * apart that way. */
+ * the kernel's function, the library that called it (the program counter: that is sure), and the libraries that called, from the
+ * return addresses on its stack: each once, at its innermost place, up to the present itself. Those are "perhaps": what a call
+ * that is over left there looks the same, also right above the stack pointer. A layer, the driver and the kernel are told apart
+ * that way. */
 struct { uint32_t tid; uintptr_t frame; uint64_t from; } presenting;
 struct { uint64_t from; char text[1152]; } stuck;   /* late_mu */
 bool begin_present(uint64_t from, const void *frame)
@@ -256,6 +257,7 @@ bool look(uint32_t id, uintptr_t frame, uint64_t from)   /* false: it did not sl
         *pc = 0;
         const char *sp = strrchr(regs, ' ');
         const uintptr_t top = sp ? (uintptr_t)strtoull(sp, NULL, 16) : 0;
+        uintptr_t ip = (uintptr_t)strtoull(pc + 1, NULL, 16);
         size_t words = frame > top ? (frame - top) / sizeof *stack : 0;
         bool whole = words && words <= std::size(stack);   /* the list reaches the present */
         words = std::min(words, std::size(stack));
@@ -263,19 +265,29 @@ bool look(uint32_t id, uintptr_t frame, uint64_t from)   /* false: it did not sl
         int n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, in, atoi(regs));
         const link_map *named[12];   /* (at most 80 bytes each) */
         unsigned have = 0;
+        dl_find_object lib;
+        auto library = [&](uintptr_t a) -> const char * {
+            if (tt_code_is_titania((void *)a) || _dl_find_object((void *)a, &lib)) return nullptr;
+            const char *file = lib.dlfo_link_map->l_name, *slash = strrchr(file, '/');
+            return slash ? slash + 1 : file;
+        };
+        auto calls = [&](uintptr_t a) { uint8_t b[7]; return tt_seh_safe_read(a - 7, b, 7) && tt::call_before(b + 7); };
+        auto put = [&](const char *before, const char *name, uintptr_t a) {
+            n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", before, name, (unsigned long)(a - (uintptr_t)lib.dlfo_map_start));
+            named[have++] = lib.dlfo_link_map;
+        };
+        const char *name = library(ip);
+        /* i386: every system call is made in the vDSO, which has pushed three registers. Its caller is meant */
+        if (sizeof ip == 4 && name && !strncmp(name, "linux-", 6) && words > 3 && calls(stack[3])) name = library(ip = stack[3]);
+        if (name) put(" from ", name, ip);
+        else n += snprintf(text + n, sizeof text - (size_t)n, " from %s", tt_code_is_titania((void *)ip) ? "titania" : "?");
         for (size_t i = 0; i < words; i++) {
-            dl_find_object at_ip;
-            uint8_t b[7];
-            if (tt_code_is_titania((void *)stack[i]) || _dl_find_object((void *)stack[i], &at_ip)) continue;
-            const char *file = at_ip.dlfo_link_map->l_name, *slash = strrchr(file, '/'), *name = slash ? slash + 1 : file;
-            if (!strncmp(name, "libc.so", 7) || !strncmp(name, "linux-", 6)) continue;   /* (waits for others; the vDSO calls nothing) */
-            if (std::find(named, named + have, at_ip.dlfo_link_map) != named + have) continue;
-            if (!tt_seh_safe_read(stack[i] - 7, b, 7) || !tt::call_before(b + 7)) continue;
+            if (!(name = library(stack[i])) || !strncmp(name, "libc.so", 7) || !strncmp(name, "linux-", 6)) continue;   /* (libc waits for others; the vDSO calls nothing) */
+            if (std::find(named, named + have, lib.dlfo_link_map) != named + have || !calls(stack[i])) continue;
             if (have == std::size(named)) { whole = false; break; }
-            n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", have ? ", perhaps " : " from ", name, (unsigned long)(stack[i] - (uintptr_t)at_ip.dlfo_map_start));
-            named[have++] = at_ip.dlfo_link_map;
+            put(", perhaps ", name, stack[i]);
         }
-        snprintf(text + n, sizeof text - (size_t)n, "%s%s", have ? ", " : " from ", whole ? "titania" : "...");
+        snprintf(text + n, sizeof text - (size_t)n, ", %s", whole ? "titania" : "...");
     }
     if (__atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE) == from) {   /* (else it is over: this was something else) */
         tt::ScopedLock l(late_mu);

@@ -39,7 +39,8 @@ case $mode in
     driver|neighbour|killed) long="present \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; "
         printf '%s\n' "$hitches" | grep -q "$long" || { echo "FAIL: no line for the present"; exit 1; }
         list=$(printf '%s\n' "$out" | grep -A2 "\] frame hitch: .*$long" | sed -n "s/.*\]   $ms into the present: [a-z_0-9.]* (system call [0-9]*) from //p")
-        case $list in libvulkan_lvp.so+0x*) ;; *) echo "FAIL: the driver is not the first: $list"; exit 1 ;; esac
+        # (it waits in libc: that is sure; from there on it is the stack, where the driver has to come first)
+        printf '%s\n' "$list" | grep -q '^libc\.so\.[0-9]*+0x[0-9a-f]*, perhaps libvulkan_lvp\.so+0x' || { echo "FAIL: not the library that waits, then the driver: $list"; exit 1; }
         guess='\(, perhaps [^,]*+0x[0-9a-f]*\)'   # (what was found further up on the stack may have returned long ago)
         printf '%s\n' "$list" | grep -q "^[^,]*$guess*, titania\$" || { echo "FAIL: a guess is printed as a fact: $list"; exit 1; }
         twice=$(printf '%s\n' "$list" | tr ',' '\n' | sed 's/^ *//; s/^perhaps //; s/+0x.*//' | sort | uniq -d)
