@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "codepage.h"
@@ -1657,6 +1658,11 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     if (res_path_invalid(wpath)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     if (!u.c_str() || !*u.c_str()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    /* a folder, a read-only and a hidden file, before the share modes (win26100 sweep191 q1440.begin.BeginUpdateResource*.*) */
+    static void *s_attr;
+    DWORD at = k32_fn<DWORD (WINAPI *)(const WCHAR *)>(&s_attr, "GetFileAttributesW")((const WCHAR *)wpath.c_str());
+    if (at == 0xFFFFFFFFu) return nullptr;
+    if (at & 0x13 /* READONLY | HIDDEN | DIRECTORY */) { tt_set_last_error(19 /* ERROR_WRITE_PROTECT */); return nullptr; }
     char *unix_path = tt_win_to_unix(u.c_str());
     if (!unix_path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     std::string path(unix_path);
@@ -1671,6 +1677,9 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
         tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
     }
+    /* not beside someone who writes or shares no reading (the same rows) */
+    DWORD busy = tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 5 /* FILE_SHARE_READ | FILE_SHARE_DELETE */);
+    if (busy) { close(fd); tt_set_last_error(busy); return nullptr; }
     auto *ctx = new (std::nothrow) ResUpdateCtx();
     if (!ctx) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     ctx->unix_path = path;
@@ -2027,6 +2036,16 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         wr32(&pe[(size_t)L.opt_off + 56], (uint32_t)new_img_sz);
     }
 
+    /* no other handle may have the file open, whatever it shares; a running image and a read-only file are left alone (win26100
+     * sweep175 q1440.res.EndUpdateResourceW.*). shortcut: checked, not kept, use CreateFileW where the race matters */
+    struct stat now{};
+    DWORD e = stat(ctx->unix_path.c_str(), &now) || tt_share_check(now.st_dev, now.st_ino, 1 /* FILE_READ_DATA */, 0) ? 110u /* ERROR_OPEN_FAILED */
+            : !(now.st_mode & S_IWUSR) || tt_share_check(now.st_dev, now.st_ino, 2 /* FILE_WRITE_DATA */, 7) ? (DWORD)ERROR_ACCESS_DENIED : 0;
+    if (e) {
+        delete ctx;
+        tt_set_last_error(e);
+        return FALSE;
+    }
     /* Atomic write via temp sibling file + EINTR-retrying write + rename (C2). */
     std::string tmp_path = ctx->unix_path + ".rsrc_tmp." + std::to_string((unsigned long)getpid()) + "." +
                            std::to_string((uintptr_t)ctx);

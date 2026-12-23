@@ -275,7 +275,7 @@ static void test_endupdateresource_and_ktm_noreplace(void)
         swprintf(f_rep_dst, MAX_PATH, L"%ls\\hunt6_tx_rdst_%lu.txt", tmpdir, (unsigned long)pid);
         DeleteFileW(f_new); DeleteFileW(f_src); DeleteFileW(f_dst); DeleteFileW(f_rep_src); DeleteFileW(f_rep_dst);
 
-        /* CREATE_NEW staged, then a concurrent non-tx file appears before commit -> must NOT clobber */
+        /* CREATE_NEW staged: nobody else can make the file before the commit (Windows 11 26100 own-tests, this file :288, :292) */
         HANDLE tx1 = pCreateTx(NULL, NULL, 0, 0, 0, 0, NULL);
         CHECK(tx1 != INVALID_HANDLE_VALUE && tx1 != NULL, "CreateTransaction #1");
         HANDLE hf = pCreateFileTx(f_new, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL, tx1, NULL, NULL);
@@ -285,24 +285,27 @@ static void test_endupdateresource_and_ktm_noreplace(void)
             WriteFile(hf, "STAGED_NEW", 10, &wr, NULL);
             CloseHandle(hf);
         }
-        CHECK(write_text_file(f_new, "RACER_KEEP"), "racer created target before commit");
+        SetLastError(0);
+        CHECK(!write_text_file(f_new, "RACER_KEEP") && GetLastError() == 6800 /* ERROR_TRANSACTIONAL_CONFLICT */, "racer cannot create target before commit");
         CHECK(pCommitTx(tx1), "CommitTransaction #1");
         CloseHandle(tx1);
         char got[64] = {0};
-        CHECK(read_text_file(f_new, got, sizeof(got)) && strcmp(got, "RACER_KEEP") == 0,
-              "CreateFileTransactedW(CREATE_NEW) commit used RENAME_NOREPLACE and did not clobber racer");
+        CHECK(read_text_file(f_new, got, sizeof(got)) && strcmp(got, "STAGED_NEW") == 0,
+              "CreateFileTransactedW(CREATE_NEW) commit made the file");
 
-        /* MoveFileTransactedW without MOVEFILE_REPLACE_EXISTING, racer creates dst before commit -> must NOT clobber */
+        /* MoveFileTransactedW without MOVEFILE_REPLACE_EXISTING: nor its new name (own-tests, this file :300, :304). What happens
+         * when another process takes the name: test_held_files_1440 */
         CHECK(write_text_file(f_src, "MOVE_SRC"), "created move source");
         HANDLE tx2 = pCreateTx(NULL, NULL, 0, 0, 0, 0, NULL);
         CHECK(tx2 != INVALID_HANDLE_VALUE && tx2 != NULL, "CreateTransaction #2");
         CHECK(pMoveFileTx(f_src, f_dst, NULL, NULL, 0, tx2), "MoveFileTransactedW non-replace staged");
-        CHECK(write_text_file(f_dst, "DST_PROTECTED"), "racer created move destination before commit");
+        SetLastError(0);
+        CHECK(!write_text_file(f_dst, "DST_PROTECTED") && GetLastError() == 6800, "racer cannot create move destination before commit");
         CHECK(pCommitTx(tx2), "CommitTransaction #2");
         CloseHandle(tx2);
         memset(got, 0, sizeof(got));
-        CHECK(read_text_file(f_dst, got, sizeof(got)) && strcmp(got, "DST_PROTECTED") == 0,
-              "MoveFileTransactedW(0) commit used RENAME_NOREPLACE and preserved existing dst");
+        CHECK(read_text_file(f_dst, got, sizeof(got)) && strcmp(got, "MOVE_SRC") == 0,
+              "MoveFileTransactedW(0) commit moved the file");
 
         /* MoveFileTransactedW WITH MOVEFILE_REPLACE_EXISTING DOES replace dst on commit */
         CHECK(write_text_file(f_rep_src, "NEW_CONTENT"), "created replace source");

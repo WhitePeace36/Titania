@@ -94,6 +94,40 @@ process and its children always see each other.
   to the check before its start routine, so `DLL_THREAD_ATTACH`/TLS callbacks already under way finish
   *after* `TerminateThread` returned (the alternative, parking it inside the loader lock, blocked every
   later thread start). A callback that blocks for good there still holds the loader lock.
+  *Locks that are no region* (recursive mutexes, GDI+, DirectWrite: held while program memory is read or
+  the program is called; each has a `tt_unwind_entry`) go with a thread that ends in the call. `ExitThread` and
+  `ExitProcess` drop the caller's own entries first. A thread that `TerminateThread` or `ExitProcess` stopped with
+  entries (`susp_in` 5) is woken to drop them itself (`term_release`, `term_deferred_entry`: outside the signal
+  handler, on a stack of its own; only the owner can unlock) and stops again; no object of the program is called
+  (`tt_unwind_ending`). If its innermost entry is a held `tt::CallEntry` (`tt::CallLock`, `Lock` of storage, GDI+, DirectWrite, `obj_lock`;
+  bit 0 of `frame`), it runs to the end of the call first, as in a region: it may hold a lock inside OpenSSL, or its object is half changed;
+  a fault meanwhile reaches no handler. It ends earlier where it would call the program (`tt::CallOut`: `tt::AppCall`, and bit 1 of `frame`) or wait for another such lock.
+  A storage document left that way fails its next user with `STG_E_REVERTED`, a text layout is analysed again. A thread
+  that still waits for its lock ends at once. The caller waits at most 250 ms for all of it. A CRT stream stays locked for good, as on Windows (recorded).
+
+- **Calls into another process** (`src/hbroker.cpp`, `src/spawn.cpp`): memory, thread and context calls are done by the
+  target's handle broker, a native thread that no suspension stops. `NtSuspendProcess`/`NtResumeProcess` therefore
+  suspend and resume every thread by its suspend count (`tt_suspend_process_threads`), never the process with a signal.
+  The caller waits for the answer as long as the target lives and is not stopped from Linux (`recv_answer`; 30 s are
+  only a net under a broker that hangs): no time limit decides whether a call works.
+  A caller gives up on a process that is stopped as a whole (from Linux) and closes its connection for good first; the
+  broker, which then cannot send its answer, undoes what it did (suspend counts, new handles, a source closed by
+  `DUPLICATE_CLOSE_SOURCE`, new memory, views and threads): a call that failed is not done afterwards. Nothing is queued.
+  Only a new thread's start (`TTX_RUN`) is carried out also when the caller gave up: `CreateRemoteThread` worked, the thread runs
+  when the process goes on. Not when the caller's process has ended by then: its request is refused, the thread stays suspended.
+  A process that ends before it answers, but after it took a thread call, has carried it out for the caller (`ended_by_it`): the
+  call may be what ended it. A handle's or section's last close there may be what the caller waits for: `DuplicateHandle` and the like return
+  when the broker has closed the connection, which it does last (`wait_end`).
+  Queries (`HB_KEEP`: VirtualQueryEx and the like) keep their connection, one per process asked: the asking side holds
+  up to 8 (`idle`), the broker closes one after 1 s of silence or when its 64 places are taken; each request's sender is
+  checked as before.
+  A state another process publishes is read again once that process was found dead (it may have published it and ended
+  after the first look). APCs for another process's thread are queued by its broker, for a primary thread that has not
+  started they wait in the shared page. A request whose caller gave up is dropped, not carried out late.
+  The settings another process may set and read (priority class and base priority, boost, page and I/O priority,
+  throttling, working-set limits) need no answer: they are kept only in the one page each process shares
+  (`src/proc_page.h`), read and written there by both sides. The monitor thread, which sees every child end, never waits
+  for another process: a thread's exit code is asked for on a thread of its own (`rthread_code_worker`).
 
 ## Address space
 
@@ -129,6 +163,12 @@ process and its children always see each other.
     the window. Where it does not (the kernel's bottom-up layout: `setarch -L`, `vm.legacy_va_layout=1`;
     valgrind, qemu-user: their address space ends below the window) every reservation is given back and
     the process runs in the legacy layout, with one log line;
+  - Freeing 4 MB or more (`VirtualFree`, `UnmapViewOfFile`, `DiscardVirtualMemory`; `vm_away`): under the memory lock the pages are
+    only moved out of the range (`mremap` with `MREMAP_DONTUNMAP`, microseconds), the kernel frees them after it. Other
+    threads' `VirtualAlloc` & co. do not wait for that (64 MB: 0.1 ms instead of 2 to 9 ms). The place the pages are moved to is
+    hidden from `VirtualQuery`. Not for ranges the kernel cannot move, and on i386 not where 256 MB would not stay free beside it,
+    nor before Linux 6.11, where the kernel cannot tell.
+    An i386 allocation that finds no room waits for the moves that are running and tries again, up to 8 times.
   - a released range is mapped afresh (`MAP_FIXED`), which is what makes "a free range is untouched
     `PROT_NONE`" true (an allocation there only changes the protection). If the kernel refuses
     (`vm.max_map_count`), anonymous memory is dropped and closed in place instead; a range for which that
@@ -138,6 +178,12 @@ process and its children always see each other.
     Only the initial thread and threads sharing arena 0 are affected; `malloc_trim` (`HeapCompact`) still
     returns the pages.
   32-bit processes have no pools (the kernel places top-down below the limit above).
+- **The system DLLs lie at the same addresses in every process**, as on Windows: injectors start `LoadLibraryW` in
+  another process by their own address of it, sandboxes patch another process's ntdll stubs. x64: below `VM_CORE_TOP`
+  (256 MiB, 64 MiB free above), which is under everything the kernel places near the top (the initial stack, 16 GiB) and
+  above most of what it places from `mmap_base` (1 TiB of random bits); about one start in 3000 finds the runtime or a
+  host library there, and `tt_address_space_init` starts the runtime again (at most 3 times, `TITANIA_VA_LAYOUT` counts).
+  i386: the slots of `core_slots_32`. Never choose such an address from what happens to be free in this process.
 
 ## Guard pages and the end of a stack
 
@@ -164,6 +210,17 @@ process and its children always see each other.
   (glibc reuses the stack). A stack the program reserved itself (its guard page walks down, `stack_grow_locked`)
   keeps its lowest quarter, 28 KiB at most, as that room (`stack_room`), a fiber's `TT_FIBER_GUARD`; host
   code that reaches it leaves the same pending overflow (`tt_stack_end_host`).
+- **Signals blocked on a program's stack**: the fault that grows the stack must be handled, and the kernel ends the process
+  when SIGSEGV is blocked at that moment. glibc blocks every signal inside `pthread_create`, `pthread_cancel`,
+  `posix_spawn(p)`, `fork`, `popen`, `system` and in a thread's first `getrandom`; graphics drivers and the runtime do so
+  around their thread starts. The executable therefore stands in front of these functions, for host libraries too
+  (process.cpp `touch_stack`, `src/unixlib.dynlist`): it touches the next page before the call, takes SIGSEGV out of the
+  masks of `pthread_sigmask`/`sigprocmask`, and `thread_bind` makes a thread's random state on the host's stack. The SIGSYS
+  handler, which builds the exception for `int 0x80`, leaves SIGSEGV open for the same reason. A new function of glibc
+  that blocks signals belongs into the list, but not one of which libc has two versions with different answers: `pthread_kill` is
+  hidden, the runtime's only (Steam's libraries ask the old one whether a thread has ended). The kernel's own writes to a local buffer are safe (the
+  `call` of the system call's wrapper pushes its return address below the buffer first, which grows the stack), except in
+  the glibc functions with the system call in their own frame, which got EFAULT: `isatty`, `tcgetattr`, `tcsetattr`.
 - **Segment registers the program writes** (`src/util/sig_entry.h`): the host's thread data are behind `%fs` (x64)
   or `%gs` (i386), which mean nothing to a Windows program, so it may write them (`push fs; pop fs`, `mov fs, 0`,
   `wrfsbase`). Nothing checks that on an API call. The host's next access through the register faults, every handler

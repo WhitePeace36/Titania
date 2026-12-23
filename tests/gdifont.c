@@ -334,6 +334,35 @@ static void test_mem_resources(void)
     TEXTMETRICW tm; CHECK(GetTextMetricsW(dc, &tm) && same_tm(&tm, &tm_before));
     SelectObject(dc, old); DeleteObject(before); DeleteDC(dc);
 }
+/* A Windows cmap subtable at the end of 4 GB is no subtable: the metrics are those of a font without one
+ * (bug: on i386 the check of its bounds wrapped round and the process ended) */
+static void test_cmap_offsets(void)
+{
+    TEXTMETRICW tm[4]; WCHAR fam[32], got[64], style[64];
+    memset(tm, 0, sizeof tm);
+    for (DWORD i = 0; i < 4; i++) {
+        DWORD size, n = 0, off = 0xFFFFFFFC + i;
+        BYTE *data = renamed_font(FW_NORMAL, &size, fam), *cmap = NULL;
+        if (!data) { printf("SKIP cmap offsets: no renameable TrueType face for Arial\n"); return; }
+        for (int j = 0; j < be16(data + 4); j++) if (!memcmp(data + 12 + 16 * j, "cmap", 4)) cmap = data + be32(data + 12 + 16 * j + 8);
+        for (int j = 0; j < be16(cmap + 2); j++) {
+            BYTE *r = cmap + 4 + 8 * j;
+            if (be16(r) != 3) continue;
+            r[4] = r[5] = r[6] = 0xFF; r[7] = (BYTE)off; n++;
+        }
+        CHECK(n > 0);
+        HANDLE h = AddFontMemResourceEx(data, size, NULL, &n);
+        CHECK(h != NULL && n == 1);
+        realized(fam, FW_NORMAL, got, style);
+        CHECK(!lstrcmpW(got, fam));
+        HDC dc = CreateCompatibleDC(NULL);
+        HFONT f = font(-16, FW_NORMAL, FALSE, fam), old = SelectObject(dc, f);
+        CHECK(GetTextMetricsW(dc, &tm[i]) && tm[i].tmHeight > 0 && same_tm(&tm[i], &tm[0]));
+        SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+        CHECK(RemoveFontMemResourceEx(h));
+        free(data);
+    }
+}
 static void test_file_resources(void)
 {
     WCHAR fam[32], got[64], style[64], path[MAX_PATH], tmp[MAX_PATH], fonts_copy[MAX_PATH];
@@ -1168,6 +1197,7 @@ int main(int argc, char **argv)
     test_glyph_metrics();
     test_glyph_transform();
     test_mem_resources();
+    test_cmap_offsets();
     test_file_resources();
     test_enum();
     test_kerning();

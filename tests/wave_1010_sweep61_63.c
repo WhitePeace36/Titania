@@ -432,6 +432,13 @@ static void test_msi(void)
     CHECK(rows(db, "SELECT `K` FROM `T` WHERE `K` = 3") == 1, "the DIRECT row persisted");
     CHECK(rows(db, "SELECT `K` FROM `T`") == 1, "the TEMPORARY row did not");
     MsiCloseHandle(db);
+    /* a deletion too (win26100 sweep63 fuzz.msi_db.073-075, 096: DELETE in DIRECT, no commit, reopened, its key is free again) */
+    CHECK(MsiOpenDatabaseA(p, MSIDBOPEN_DIRECT, &db) == 0, "direct 2");
+    CHECK(sql(db, "DELETE FROM `T` WHERE `K` = 3") == 0, "DELETE direct");
+    MsiCloseHandle(db);
+    CHECK(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db) == 0, "reopen after DELETE");
+    CHECK(rows(db, "SELECT `K` FROM `T`") == 0, "the DIRECT deletion persisted");
+    MsiCloseHandle(db);
     /* TRANSACT: nothing without a commit */
     CHECK(MsiOpenDatabaseA(p, MSIDBOPEN_TRANSACT, &db) == 0, "transact");
     CHECK(sql(db, "INSERT INTO `T` (`K`) VALUES (4)") == 0, "INSERT transact");

@@ -167,7 +167,11 @@ a handle opened through HKCR has bit 1 set (`(h & 3) == 2`).
 `msi.dll` reads and writes installer databases itself: OLE compound files (v3/v4 read, v3
 written), the string pool, column-major table streams, `_Tables`/`_Columns`/`_Streams`, summary
 information, and an SQL engine (joins with hash indexes, `DISTINCT`, `ORDER BY`, parameters,
-`INSERT`/`UPDATE`/`DELETE`/`CREATE`/`ALTER`/`DROP`, temporary rows and tables). Packages get
+`INSERT`/`UPDATE`/`DELETE`/`CREATE`/`ALTER`/`DROP`, temporary rows and tables). On purpose unlike
+Windows 11: a database opened with `MSIDBOPEN_DIRECT` or `MSIDBOPEN_CREATEDIRECT` and closed without a commit
+keeps every change and still opens; Windows loses the new tables and texts, or leaves a file nobody can open
+(win26100 sweep175 `q1440.direct.DIRECT.*.MsiCloseHandle` and `q1440.fresh.CREATEDIRECT.*.MsiCloseHandle`, sweep152
+`q1440.msi.existing_file.{DIRECT.table,CREATEDIRECT.nothing_done,CREATEDIRECT.table}.MsiCloseHandle`). Packages get
 the Property table, system properties (Windows 10 values: `VersionNT` 603, 64-bit folders) and
 the command line; the condition language and formatted strings follow Windows (Wine's tests as
 reference). `InstallExecuteSequence` runs with the standard actions real packages use (AppSearch,

@@ -123,7 +123,7 @@ static WINAPI UINT tt_MsiOpenDatabaseW(const WCHAR *path, const WCHAR *persist, 
 {
     if (!path) return ERROR_INVALID_PARAMETER;
     UINT r = open_database(wz(path), persist, ph);
-    if (r == ERROR_SUCCESS || r == E_OPEN_FAILED) tt_set_last_error(0);
+    if (r == ERROR_SUCCESS || r == E_OPEN_FAILED || r == E_CREATE_FAILED) tt_set_last_error(0);
     return r;
 }
 static WINAPI UINT tt_MsiOpenDatabaseA(const char *path, const char *persist, DWORD *ph)
@@ -132,7 +132,7 @@ static WINAPI UINT tt_MsiOpenDatabaseA(const char *path, const char *persist, DW
     UINT r;
     if ((uintptr_t)persist < 0x10000) r = open_database(ansi_to_u16(path), (const WCHAR *)persist, ph);
     else { ustr p = ansi_to_u16(persist); r = open_database(ansi_to_u16(path), wc(p), ph); }
-    if (r == ERROR_SUCCESS || r == E_OPEN_FAILED) tt_set_last_error(0);
+    if (r == ERROR_SUCCESS || r == E_OPEN_FAILED || r == E_CREATE_FAILED) tt_set_last_error(0);
     return r;
 }
 static WINAPI UINT tt_MsiDatabaseCommit(DWORD h)
@@ -744,7 +744,8 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         tt::ScopedLock l(db->lock);
         if (db->suminfo_unreadable) return E_INSTALL_PACKAGE_INVALID;
         if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
-        s->db = db;
+        if (updates && !db->read_only) s->db = db;   /* (else it does not hold the file: win26100 sweep175 q1440.left.*.summary_*) */
+        s->of_package = db->pkg_props_cb != nullptr;
         s->si = updates ? make_tracked_suminfo(*db->suminfo) : db->suminfo;
         if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
     } else {
@@ -754,7 +755,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         if (r == E_INSTALL_PACKAGE_INVALID) {
             /* MsiGetSummaryInformation(0, path, ...) also works on raw CFB files (.mst/.msp) without _StringPool */
             std::string up = unix_path(path);
-            if (!up.empty() && db->stg.open(up.c_str())) {
+            if (!up.empty() && !db->hold(path, updates != 0) && db->stg.open(up.c_str())) {
                 db->unix_path = up;
                 db->read_only = (updates == 0);
                 memcpy(db->clsid, db->stg.root_clsid(), 16);
@@ -773,7 +774,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
             }
         }
         if (r) return r;
-        s->db = db;
+        if (updates) s->db = db;   /* (else its file is free again: everything is read) */
         s->si = make_tracked_suminfo(*db->suminfo);
         if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
         s->path = db->unix_path;
@@ -791,7 +792,7 @@ static WINAPI UINT tt_MsiSummaryInfoGetPropertyCount(DWORD h, UINT *count)
     }
     Ptr<SumInfoObj> s = get<SumInfoObj>(h, O_SUMINFO);
     if (!s) return ERROR_INVALID_HANDLE;
-    if (!count) return (in_custom_action() && s->db && s->db->pkg_props_cb) ? 1780 : ERROR_SUCCESS;
+    if (!count) return (in_custom_action() && s->of_package) ? 1780 : ERROR_SUCCESS;
     *count = (UINT)s->si->props.size();
     return ERROR_SUCCESS;
 }
@@ -807,7 +808,7 @@ static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, u
     }
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
-    bool ca = in_custom_action() && si->db && si->db->pkg_props_cb;
+    bool ca = in_custom_action() && si->of_package;
     if (is_ca_out) *is_ca_out = ca;
     if (ca && !type) return 1780 /* RPC_X_NULL_REF_POINTER */;
     if (pid > 19 /* PID_SECURITY */) return E_UNKNOWN_PROPERTY;
@@ -843,7 +844,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (remote_of(h, O_SUMINFO)) return E_FUNCTION_FAILED;
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
-    if (in_custom_action() && si->db && si->db->pkg_props_cb) return E_FUNCTION_FAILED;
+    if (in_custom_action() && si->of_package) return E_FUNCTION_FAILED;
     if (!si->updates) return E_FUNCTION_FAILED;
     if (pid == 0) return E_DATATYPE_MISMATCH;
     if (type == 0 /* VT_EMPTY */) return E_FUNCTION_FAILED;   /* Win11 26100 (not a type mismatch) */
@@ -893,10 +894,9 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_persist(rh);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
-    if (!si->updates) return E_FUNCTION_FAILED;
     Database *db = si->db.get();
+    if (!db) return E_FUNCTION_FAILED;   /* opened to read, or the database is */
     tt::ScopedLock l(db->lock);
-    if (db->read_only) return E_FUNCTION_FAILED;
     *db->suminfo = *si->si;
     db->suminfo_unreadable = si->si->props.empty();
     db->dirty = true;
@@ -923,9 +923,8 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
         std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
         for (auto &o : out) list.push_back({ o.first, &o.second });
         const uint8_t *clsid = db->stg.dir.empty() ? db->clsid : db->stg.root_clsid();
-        if (!storage_write(si->path.c_str(), list, clsid, subs.empty() ? nullptr : &subs)) return E_FUNCTION_FAILED;
-        db->dirty = false;
-        return ERROR_SUCCESS;
+        cfb::VecBacking img;
+        return storage_image(img, list, clsid, subs.empty() ? nullptr : &subs) && db->save(img) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
     }
     if (db->mode == 2 || db->mode == 4) return db->commit();   /* DIRECT/CREATEDIRECT: write now */
     return ERROR_SUCCESS;

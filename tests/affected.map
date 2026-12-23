@@ -59,7 +59,8 @@ src/crypt_cmsg*         ^fuzz-regress
 src/wic*.cpp            ^(wic|wic_conf_603|wave_899|gdiplus|fuzz-regress)
 src/wic*.h              ^(wic|wic_conf_603|wave_899|gdiplus|fuzz-regress)
 tests/wave_899.c        ^wave_899\b
-tests/own_prefix.h      ^regexe\b
+tests/own_prefix.h      ^regexe\b|^msi names
+src/util/reg_name.h     ^msi names
 src/metafile.cpp        ^fuzz-regress
 src/registry.cpp        ^fuzz-regress
 src/redist.cpp          ^fuzz-regress
@@ -9132,6 +9133,9 @@ src/seh.cpp                    ^test_frame_trace_1440\b
 src/seh32.cpp                  ^test_frame_trace_1440\b
 tests/test_trace_budget_1440.c ^test_trace_budget_1440\b
 src/vblank.cpp                 ^test_frame_trace_1440\b
+tests/test_vm_free_unlocked_1440.c ^test_vm_free_unlocked_1440\b
+src/kernel32_vm.cpp            ^test_vm_free_unlocked_1440\b
+src/ntdll_vm.cpp               ^test_vm_free_unlocked_1440\b
 src/iocp.cpp                   ^test_frame_trace_1440\b
 src/ntdll_obj.cpp              ^test_frame_trace_1440\b
 src/process.cpp                ^test_frame_trace_1440\b
@@ -9201,3 +9205,121 @@ src/urlmon.cpp                 ^test_data_loss_1440 copies\b
 src/shlwapi.cpp                ^test_data_loss_1440 copies\b
 src/shlwapi_stream.cpp         ^test_data_loss_1440 copies\b
 src/util/stream_copy.h         ^test_data_loss_1440 copies\b
+src/crypto.cpp                 ^test_crypto_threads_1440\b
+src/crypto_cng.inc             ^test_crypto_threads_1440\b
+src/crypto_cng_sym.inc         ^test_crypto_threads_1440\b
+src/crypto_cng_asym.inc        ^test_crypto_threads_1440\b
+src/crypto_cng_props.inc       ^test_crypto_threads_1440\b
+src/crypto_capi_rsa.inc        ^test_crypto_threads_1440\b
+src/crypto_ncrypt.inc          ^test_crypto_threads_1440\b
+src/crypto_ssl.inc             ^test_crypto_threads_1440\b
+src/dssenh.cpp                 ^test_crypto_threads_1440\b
+src/util/unwind_lock.h         ^test_crypto_threads_1440\b
+tests/test_crypto_threads_1440.c ^test_crypto_threads_1440\b
+src/gdi_internal.h             ^test_term_locks_1440\b
+src/gdi.cpp                    ^test_term_locks_1440\b
+src/gdi_blit.cpp               ^test_term_locks_1440\b
+src/gdi_dc.cpp                 ^test_term_locks_1440\b
+src/msacm.cpp                  ^test_term_locks_1440\b
+src/xaudio2_internal.h         ^test_term_locks_1440\b
+src/process_suspend.cpp        ^test_term_locks_1440\b
+src/process_thread.cpp         ^test_term_locks_1440\b
+src/sync.cpp                   ^test_term_locks_1440\b
+src/seh.cpp                    ^test_term_locks_1440\b
+src/seh32.cpp                  ^test_term_locks_1440\b
+src/util/unwind_lock.h         ^test_term_locks_1440\b
+src/crypto.cpp                 ^test_term_locks_1440\b
+src/crypto_cng.inc             ^test_term_locks_1440\b
+src/dssenh.cpp                 ^test_term_locks_1440\b
+src/msxml.cpp                  ^test_term_locks_1440\b
+src/msvcrt_io.cpp              ^test_term_locks_1440\b
+src/dwrite_layout.cpp          ^test_term_locks_1440\b
+src/dwrite.cpp                 ^test_term_locks_1440\b
+src/dwrite_text.cpp            ^test_term_locks_1440\b
+src/mf_attr.h                  ^test_term_locks_1440\b
+src/ole32_propset.cpp          ^test_term_locks_1440\b
+src/ole32_ole1.cpp             ^test_term_locks_1440\b
+src/gdiplus_draw.cpp           ^test_term_locks_1440\b
+src/gdiplus_metafile.cpp       ^test_term_locks_1440\b
+src/gdiplus_draw.h             ^test_term_locks_1440\b
+src/ole32_storage.cpp          ^test_term_locks_1440\b
+tests/test_term_locks_1440.c   ^test_term_locks_1440\b
+src/cli_sys_exe.cpp            ^test_fix_services_1440\b
+src/security_access.cpp        ^test_fix_services_1440\b
+src/hbroker.cpp                ^test_fix_services_1440\b
+src/proton.cpp                 ^test_fix_services_1440\b
+src/advapi32_etw_elf_reg.cpp   ^test_fix_services_1440\b
+src/wmi.cpp                    ^test_fix_services_1440\b
+src/hbroker.cpp                ^(remote_state_1440|threads)\b
+src/proc_page.h                ^(remote_state_1440|threads|timers|winmm)\b
+src/kernel32_ext.cpp           ^remote_state_1440\b
+src/process_thread.cpp         ^remote_state_1440\b
+src/spawn.cpp                  ^remote_state_1440\b
+src/loader.cpp                 ^remote_state_1440\b
+src/process_suspend.cpp        ^remote_state_1440\b
+src/kernel32_vm.cpp            ^remote_state_1440\b
+src/debugapi.cpp               ^remote_state_1440\b
+src/ntdll_thread.cpp           ^remote_state_1440\b
+tests/remote_state_1440.c      ^remote_state_1440\b
+src/dwrite.cpp                 ^test_dwrite_reads_1440\b
+src/dwrite_layout.cpp          ^test_dwrite_reads_1440\b
+src/dwrite_tables.cpp          ^test_dwrite_reads_1440\b
+src/dwrite_analysis.cpp        ^test_dwrite_reads_1440\b
+src/dwrite_fontset.cpp         ^test_dwrite_reads_1440\b
+src/dwrite_fallback.cpp        ^test_dwrite_reads_1440\b
+src/dwrite.h                   ^test_dwrite_reads_1440\b
+src/util/read_once.h           ^test_dwrite_reads_1440\b
+src/util/unwind_lock.h         ^test_dwrite_reads_1440\b
+tests/test_dwrite_reads_1440.c ^test_dwrite_reads_1440\b
+# test_held_files_1440: files that stay as they are or are locked as on Windows (colour profiles, .ini, installer databases, siblings)
+src/util/file_save.h           ^test_held_files_1440\b
+src/profile.cpp                ^test_held_files_1440\b
+src/mscms.cpp                  ^test_held_files_1440\b
+src/msi.h                      ^test_held_files_1440\b
+src/msi_db.cpp                 ^test_held_files_1440\b
+src/msi_api.cpp                ^test_held_files_1440\b
+src/msi_ext.cpp                ^test_held_files_1440\b
+src/msi_package.cpp            ^test_held_files_1440\b
+src/msi_product.cpp            ^test_held_files_1440\b
+src/cabinet.cpp                ^test_held_files_1440\b
+src/loadperf.cpp               ^test_held_files_1440\b
+src/mfsource.cpp               ^test_held_files_1440\b
+src/mmio.cpp                   ^test_held_files_1440\b
+src/odbc32.cpp                 ^test_held_files_1440\b
+src/p2_inst_ext.cpp            ^test_held_files_1440\b
+src/rasapi32_pbk.cpp           ^test_held_files_1440\b
+src/setupapi_inf.cpp           ^test_held_files_1440\b
+src/version.cpp                ^test_held_files_1440\b
+src/wpcap.cpp                  ^test_held_files_1440\b
+src/kernelbase_p3_ext.cpp      ^test_held_files_1440\b
+src/file_lock.cpp              ^test_held_files_1440\b
+src/share.cpp                  ^test_held_files_1440\b
+tests/test_held_files_1440.c   ^test_held_files_1440\b
+tests/msi_ca.c                 ^test_held_files_1440\b
+tests/held_sync.c              ^test_held_files_1440 stages
+src/msi_db.cpp                 ^(test_file_saves_1440|wave_1331_msi_closure_conformance|test_p7_win11_fuzz_parity_1440)\b
+src/p2_inst_ext.cpp            ^wave_1341_media_patch_closure\b
+src/msi_rollback.cpp           ^test_held_files_1440\b
+src/util/xattr_copy.h          ^test_held_files_1440\b
+src/msi_patch.cpp              ^test_held_files_1440\b
+src/ktm.cpp                    ^test_held_files_1440\b
+src/ktm_internal.h             ^test_held_files_1440\b
+src/ntdll_ktm_syscalls.cpp     ^test_held_files_1440\b
+src/process_env.cpp            ^test_held_files_1440 pending
+src/kernel32_p3_ext.cpp        ^test_held_files_1440\b
+src/kernel32_more.cpp          ^test_held_files_1440 stages
+src/ntdll.cpp                  ^test_held_files_1440 stages
+src/file.cpp                   ^test_held_files_1440 stages
+src/file.cpp                   ^test_hunt6_sibs_batch3_1438\b
+src/ntdll_ktm_syscalls.cpp     ^test_hunt6_sibs_batch3_1438\b
+src/process.cpp                ^test_stack_growth_1440\b
+src/process_suspend.cpp        ^test_stack_growth_1440\b
+src/unixlib.dynlist            ^test_stack_growth_1440\b
+src/kernel32_vm.cpp            ^test_stack_growth_1440\b
+tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/process.cpp                ^(test_main_stack_1440|unixcall)\b
+src/loader.cpp                 ^test_main_stack_1440\b
+src/seh.cpp                    ^test_main_stack_1440\b
+src/seh32.cpp                  ^test_main_stack_1440\b
+tests/test_main_stack_1440.c   ^test_main_stack_1440\b
+tests/stack_wipe.h             ^(test_main_stack_1440|unixcall)\b

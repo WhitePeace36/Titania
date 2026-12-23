@@ -10,6 +10,7 @@
 #pragma once
 #include "titania.h"
 #include "cfb.h"
+#include "util/reg_name.h"
 #include <atomic>
 #include <functional>
 #include <map>
@@ -166,13 +167,16 @@ struct Storage : cfb::File {
     ~Storage();
     bool open(const char *unix_path);
     bool open_mem(const uint8_t *data, size_t size);   /* a compound file in memory; the caller keeps it alive */
+    bool detach();   /* the mapping keeps its bytes when the file changes; false: no memory */
     /* the streams directly below the root: decoded name -> directory index */
     std::vector<uint32_t> root_children() const { return children(0); }
 };
-/* write a compound file with these root streams (raw, already encoded names) and root CLSID */
 struct SubStorageSpec { ustr name; const Storage *src; uint32_t root_idx; };
-bool storage_write(const char *unix_path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
+/* the bytes of a compound file with these root streams (raw, already encoded names) and root CLSID */
+bool storage_image(cfb::VecBacking &img, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
                    const std::vector<SubStorageSpec> *substorages = nullptr);
+/* ... saved as the file win_path */
+bool storage_write(const ustr &win_path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16]);
 ustr stream_decode(const ustr &enc);
 /* a database's or transform's _StringPool and _StringData: id -> string (id 0 is "") */
 bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint8_t> &data, std::vector<ustr> &out, bool &long_refs, UINT &codepage);
@@ -222,7 +226,12 @@ struct Database : Obj {
     std::string lock_in_key, lock_out_key;
     bool lock_in_write = false;
     int mode = 0;               /* MSIDBOPEN_* */
-    bool read_only = true, dirty = false, committed = false, created_new = false;
+    /* the files as Windows holds them open: nobody else may write, rename or delete them; read them while they can be
+     * written here only with FILE_SHARE_WRITE */
+    HANDLE file = nullptr, out_file = nullptr;
+    bool read_only = true, committed = false, created_new = false;   /* created_new: deleted at the end without a commit */
+    bool dirty = false;         /* there are changes that stay without a commit in DIRECT mode (close_files) */
+    bool pkg_attached = false;  /* opened as a package (#hdb): closing does not commit */
     Storage stg;
     UINT codepage = 0;
     bool long_refs = false;
@@ -249,7 +258,6 @@ struct Database : Obj {
      * on the database: ERROR_INSTALL_PACKAGE_INVALID, Win11 26100) */
     bool suminfo_unreadable = false;
     bool memory_only = false;   /* synthetic database from MsiOpenPackage("") */
-    bool pkg_attached = false;  /* opened as a package (#hdb): closing does not auto-commit MSIDBOPEN_DIRECT edits */
     const Package *pkg_props_owner = nullptr;
     std::function<void(std::vector<std::pair<ustr, ustr>> &)> pkg_props_cb;
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */
@@ -260,7 +268,9 @@ struct Database : Obj {
 
     uint32_t intern(const ustr &s);
     UINT open(const ustr &path, int mode, const ustr &out);
-    void release_locks();
+    UINT hold(const ustr &win, bool write);   /* opens file */
+    bool save(cfb::VecBacking &img);   /* the database's file (its output file, if it has one) holds img */
+    void close_files();   /* others may have the files again (DIRECT changes are saved, what was never committed is deleted) */
     Table *table(const ustr &name);          /* loads on first use; null when it does not exist */
     /* table() builds these anew on each call (freeing the last build); system tables never enter table_order,
        a stored _Property is shadowed (and not committed) while a package is attached */
@@ -295,7 +305,8 @@ struct SummaryInfo {
     int integer(UINT pid, int def = 0) const;
 };
 struct SumInfoObj : Obj {
-    Ptr<Database> db;
+    Ptr<Database> db;          /* to write it back: null when it is only read, the database's file is not held for that */
+    bool of_package = false;
     std::shared_ptr<SummaryInfo> si;
     UINT updates = 0;
     bool standalone_dirty = false;

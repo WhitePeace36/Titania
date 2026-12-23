@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/file_save.h"
 #include "util/guest_copy.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1059,6 +1060,8 @@ static UINT rename_u8(const char *from, const char *to, const MMIOINFO_ *info, D
     if (!from || !to) return MMIOERR_FILENOTFOUND;
     char *a = tt_win_to_unix(from), *b = tt_win_to_unix(to);
     int r = -1;
+    struct stat held;
+    if (a && !stat(a, &held) && tt_share_check(held.st_dev, held.st_ino, 0x10000 /* DELETE */, 7)) { free(a); a = nullptr; }   /* as MoveFile */
     if (a && b) {
         r = renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_NOREPLACE);
         if (r != 0 && (errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP)) {

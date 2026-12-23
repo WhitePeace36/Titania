@@ -917,19 +917,45 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
 bool token_restricted(token *t) { tt::ScopedLock l(t->lock); return t->filtered || t->il >= 0; }
 } // namespace
 
+int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj = nullptr);
 static __thread token *spawn_token;   /* CreateProcessAsUser's primary token, around its CreateProcessW */
+/* what stands in for our token without one: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's ("Attributes inherited from the specified
+ * process include ... the process token", UpdateProcThreadAttribute page) */
+static __thread token *spawn_parent;
+__thread bool tt_spawn_session1;   /* the next child is a task's of the user's session (taskschd_engine.cpp) */
 bool tt_spawn_token_is_impersonation(void) { return spawn_token && token_type_imp(spawn_token); }
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap)
 {
     if (spawn_token) return token_blob(spawn_token, buf, cap);
     if (tt_spawn_elevate || tt_spawn_deelevate) return 0;   /* runas, Explorer: the default token of that elevation */
-    token *t = process_token();
+    token *t = spawn_parent ? spawn_parent : process_token();
     return token_restricted(t) ? token_blob(t, buf, cap) : 0;
 }
+/* the elevation of a child that gets no blob */
+bool tt_spawn_elevated(void) { return tt_spawn_elevate || (!tt_spawn_deelevate && (spawn_parent ? spawn_parent->elevated : tt_elevated)); }
+/* CreateProcess with process pid as the parent, no token given: its token until tt_spawn_parent_leave (Win11 26100, question
+ * 133: a service's child with explorer.exe as the parent is the user's, in session 0 all the same). One that has ended or does
+ * not answer gives none: ours, as without the attribute */
+void tt_spawn_parent_enter(DWORD pid)
+{
+    extern tt_object *tt_hbroker_process_token(pid_t pid);
+    if (spawn_token) return;
+    if (tt_object *o = tt_hbroker_process_token((pid_t)pid)) {
+        spawn_parent = (token *)o->u.custom.data;
+        token_ref(spawn_parent);
+        tt_object_release(o);
+    }
+}
+void tt_spawn_parent_leave(void)
+{
+    token_unref(spawn_parent);
+    spawn_parent = nullptr;
+}
+int tt_process_token_fd(void) { uint32_t n; return tt_token_export_fd(process_token(), &n); }   /* our token for such a caller (hbroker.cpp) */
 /* a child in session 0: a session-0 parent's, unless CreateProcessAsUser's token is the console session's (review 277 M1) */
 bool tt_spawn_session0(void)
 {
-    if (!tt_session0) return false;
+    if (!tt_session0 || tt_spawn_session1) return false;
     if (!spawn_token) return true;
     tt::ScopedLock l(spawn_token->lock);
     return !spawn_token->other_session;
@@ -967,6 +993,7 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
         if (!token_unblob(t, blob, size)) { TT_TRACE("spawn: the creator's token blob is not valid: the default token\n"); return; }
         tt::ScopedLock l(t->lock);
         t->kind = KIND_PRIMARY;
+        t->other_session = false;   /* the process is in its session (tt_spawn_session0; bug: a CreateProcessAsUser child's token said 0) */
         /* the process's elevation is its token's (review 145 F2: an elevated service's CreateProcessAsUser with the
          * user's filtered token gave a child whose token said "not elevated" while IsUserAnAdmin, CreateService and
          * its own children went by the creator's elevation) */
@@ -985,7 +1012,7 @@ void tt_token_release(void *t) { token_unref((token *)t); }
 /* cross-process token handle export/import (spawn.cpp tt_object_export / tt_object_import):
  * serializes the token blob + optional object SD into an anonymous memfd so both hbroker
  * (DuplicateHandle) and CreateProcess handle inheritance carry the full token state cleanly */
-int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj = nullptr)
+int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj)
 {
     if (!tok_ptr || !size_out) return -1;
     token *t = (token *)tok_ptr;

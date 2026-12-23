@@ -736,7 +736,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
         if (!pv && cb) return STG_E_INVALIDPOINTER_;
         ULONG put = 0;
         {
-            tt::UnwindLock serial(append_lock);
+            tt::CallLock serial(&append_lock);
             uint64_t off, end;
             {
                 tt::ScopedLock l(lock);
@@ -745,7 +745,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
             }
             if (__builtin_add_overflow(off, (uint64_t)cb, &end)) return STG_E_MEDIUMFULL_;
             HRESULT hr = S_OK;
-            if (cb) { tt::AppCall app; hr = lb->WriteAt(off, pv, cb, &put); }
+            if (cb) { tt::CallOut app; hr = lb->WriteAt(off, pv, cb, &put); }
             if (hr < 0) return hr;
             if (put > cb) put = cb;   /* a foreign array's count is not trusted */
             {

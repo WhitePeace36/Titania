@@ -271,7 +271,8 @@ char_range font_char_range(ft_file *file)
         cmap.resize(len);
         if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &len)) cmap.clear();
     }
-    auto be16 = [&](size_t o) -> unsigned { return o + 2 <= cmap.size() ? (unsigned)cmap[o] << 8 | cmap[o + 1] : 0; };
+    /* (o: up to 2^32 - 1 from the file, more than o + 2 can hold on i386) */
+    auto be16 = [&](size_t o) -> unsigned { return o < cmap.size() && cmap.size() - o >= 2 ? (unsigned)cmap[o] << 8 | cmap[o + 1] : 0; };
     auto be32 = [&](size_t o) -> size_t { return o + 4 <= cmap.size() ? (size_t)be16(o) << 16 | be16(o + 2) : 0; };
     size_t uni = 0, sym = 0;
     for (unsigned i = 0, n = be16(2); !cmap.empty() && i < n; i++) {

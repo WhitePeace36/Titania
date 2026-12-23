@@ -27,6 +27,7 @@
  */
 #include "ktm_internal.h"
 #include "nt_internal.h"
+#include "util/random.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -35,7 +36,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
-#include <sys/syscall.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #ifndef RENAME_NOREPLACE
@@ -541,22 +542,109 @@ tt_object *reg_find_addref_locked(std::unordered_map<KtmGuidKey, tt_object *, Kt
     return refs > 0 ? o : nullptr;
 }
 
-void tx_apply_staged_commit(std::unordered_map<std::string, TxStagedFile> &staged)
+/* from gets the name to, which nothing else has: 0 or the errno */
+static int rename_new(const std::string &from, const std::string &to)
 {
-    for (auto &kv : staged) {
-        const TxStagedFile &sf = kv.second;
-        if (sf.deleted) {
-            if (!sf.target_unix.empty()) (void)unlink(sf.target_unix.c_str());
-            if (!sf.stage_unix.empty()) (void)unlink(sf.stage_unix.c_str());
-        } else if (!sf.stage_unix.empty() && !sf.target_unix.empty()) {
-            int rr = sf.noreplace
-                ? (int)syscall(SYS_renameat2, AT_FDCWD, sf.stage_unix.c_str(), AT_FDCWD, sf.target_unix.c_str(), (unsigned)RENAME_NOREPLACE)
-                : rename(sf.stage_unix.c_str(), sf.target_unix.c_str());
-            if (rr != 0)
-                (void)unlink(sf.stage_unix.c_str());
-        }
+    if (!renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE)) return 0;
+    if (errno != EINVAL && errno != ENOSYS) return errno;
+    if (link(from.c_str(), to.c_str())) return errno;   /* a file system without the flag */
+    (void)unlink(from.c_str());
+    return 0;
+}
+static int swap_names(const std::string &a, const std::string &b)
+{
+    return renameat2(AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), RENAME_EXCHANGE) ? errno : 0;
+}
+static int sync_file(const std::string &n)
+{
+    int fd, e = 0;
+    while ((fd = open(n.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0 && errno == EINTR) {}
+    if (fd < 0) return errno;
+    while (fsync(fd) && (e = errno) == EINTR) e = 0;
+    close(fd);
+    return e == EINVAL ? 0 : e;   /* (a file system without it) */
+}
+/* what a name stands for; st_ino 0: nothing */
+static struct stat named(const std::string &n)
+{
+    struct stat st{};
+    (void)lstat(n.c_str(), &st);
+    return st;
+}
+
+int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged)
+{
+    /* what a file replaces and what is deleted waits under the stage name until everything has its place.
+     * shortcut: without RENAME_EXCHANGE a file is replaced at once and stays so if a later one fails; a link() first there */
+    enum How { PLACED, SWAPPED, REPLACED, REMOVED };
+    struct Done { std::unordered_map<std::string, TxStagedFile>::iterator it; How how; ino_t ino; };
+    std::vector<Done> done;
+    int err = 0;
+    /* all new content is on the disk before the first name changes: after a power cut a file is the old or the new one */
+    for (auto it = staged.begin(); it != staged.end() && !err; ++it) {
+        const TxStagedFile &sf = it->second;
+        if (sf.deleted || sf.target_unix.empty()) continue;
+        err = sync_file(sf.stage_unix);
+        if (err == ENOENT && sf.own_delete) err = 0;
     }
+    for (auto it = staged.begin(); it != staged.end() && !err; ++it) {
+        TxStagedFile &sf = it->second;
+        const std::string &to = sf.target_unix;
+        if (to.empty()) continue;
+        How how = PLACED;
+        ino_t ino = named(sf.deleted ? to : sf.stage_unix).st_ino;
+        int e;
+        if (sf.deleted) {
+            uint64_t r;
+            char name[40];
+            if (S_ISDIR(named(to).st_mode)) continue;   /* the file is gone already */
+            if (!tt_getrandom_full(&r, sizeof r)) { err = EIO; break; }
+            snprintf(name, sizeof name, ".tt_ktm_%016llx.tmp", (unsigned long long)r);
+            std::string aside = to.substr(0, to.rfind('/') + 1) + name;
+            how = REMOVED;
+            e = rename(to.c_str(), aside.c_str()) ? errno : 0;
+            if (e == ENOENT) continue;
+            if (!e) sf.stage_unix = aside;
+        } else if (!ino) {
+            if (sf.own_delete) continue;
+            e = ENOENT;
+        } else for (;;) {
+            e = sf.noreplace ? ENOENT : swap_names(sf.stage_unix, to);
+            if (!e) {
+                how = SWAPPED;
+                if (S_ISDIR(named(sf.stage_unix).st_mode) && !swap_names(sf.stage_unix, to)) e = EISDIR;
+            } else if (e == EINVAL || e == ENOSYS) {
+                how = REPLACED;
+                e = rename(sf.stage_unix.c_str(), to.c_str()) ? errno : 0;
+            } else if (e == ENOENT) {
+                e = rename_new(sf.stage_unix, to);
+                if (e == EEXIST && !sf.noreplace) continue;   /* made just now */
+            }
+            break;
+        }
+        if (e) err = e;
+        else done.push_back({ it, how, ino });
+    }
+    if (err) {
+        for (; !done.empty(); done.pop_back()) {
+            const Done &d = done.back();
+            TxStagedFile &sf = d.it->second;
+            /* only what this commit put there is taken back; what cannot go back stays, under either name */
+            bool back = d.how == REMOVED ? !rename_new(sf.stage_unix, sf.target_unix)
+                      : d.how != REPLACED && named(sf.target_unix).st_ino == d.ino &&
+                        !(d.how == SWAPPED ? swap_names(sf.stage_unix, sf.target_unix) : rename_new(sf.target_unix, sf.stage_unix));
+            if (!back) staged.erase(d.it);
+            else if (d.how == REMOVED) sf.stage_unix.clear();
+        }
+        tt::ScopedLock lk(ktm_reg().mu);
+        t->staged_files = std::move(staged);
+        t->state = 0;
+        return err;
+    }
+    for (const Done &d : done)
+        if (d.how == SWAPPED || d.how == REMOVED) (void)unlink(d.it->second.stage_unix.c_str());
     staged.clear();
+    return 0;
 }
 
 void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged)
@@ -838,7 +926,7 @@ NTSTATUS nt_commit_transaction(HANDLE h, BOOLEAN wait)
         vc = advance_tm_vclock_locked(t->tm_id, t->has_tm, false, 0);
         staged = std::move(t->staged_files);
     }
-    tx_apply_staged_commit(staged);
+    if (tx_apply_staged_commit(t.ptr, staged)) return ST_ACCESS_DENIED;   /* (inferred) */
     tx_notify_enlistments(tx_id, NOTIFY_COMMIT, vc);
     return ST_OK;
 }
@@ -2132,6 +2220,8 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
     bool notify_sup_only = false;
     std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
     int staged_action = 0; /* 1 commit, 2 discard */
+    tt_object *txo = nullptr;   /* of a commit: held */
+    uint32_t old_phase = 0;
 
     {
         auto &reg = tt_ktm::ktm_reg();
@@ -2160,13 +2250,14 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
                 auto *tx = (tt_ktm::tx_state *)it->second->u.custom.data;
                 if (tx) {
                     if (tx->state == 2u) return ST_TRANSACTION_ALREADY_ABORTED;
-                    if (tx->state == 0u) {
+                    if (tx->state == 0u && (txo = tt_ktm::reg_find_addref_locked(reg.txs, e->tx_id))) {
                         tx->state = 1u;
                         staged = std::move(tx->staged_files);
                         staged_action = 1;
                     }
                 }
             }
+            old_phase = e->phase;
             e->phase = 3u;
             notify_bit = tt_ktm::NOTIFY_COMMIT;
             break;
@@ -2224,8 +2315,15 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
         out_vc = advance_tm_vclock_locked(e->tm_id, !tt_ktm::guid_is_zero(e->tm_id), has_vc, vc_in);
     }
 
-    if (staged_action == 1) tt_ktm::tx_apply_staged_commit(staged);
-    else if (staged_action == 2) tt_ktm::tx_discard_staged(staged);
+    if (staged_action == 1) {
+        int err = tt_ktm::tx_apply_staged_commit((tt_ktm::tx_state *)txo->u.custom.data, staged);
+        tt_object_release(txo);
+        if (err) {   /* not committed (the error is inferred) */
+            tt::ScopedLock lk(tt_ktm::ktm_reg().mu);
+            e->phase = old_phase;
+            return ST_ACCESS_DENIED;
+        }
+    } else if (staged_action == 2) tt_ktm::tx_discard_staged(staged);
     if (notify_bit)
         tt_ktm::tx_notify_enlistments(tx_id, notify_bit, out_vc, notify_sup_only);
     return ST_OK;

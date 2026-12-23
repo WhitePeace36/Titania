@@ -560,7 +560,7 @@ EVP_PKEY *capi_key_pkey(ULONG_PTR h, bool *exportable)
 {
     auto k = as_ckey(h);
     if (!k) return nullptr;
-    tt::ScopedLock l(k->lock);
+    tt::CallLock l(&k->lock);
     if (!k->pk) return nullptr;
     EVP_PKEY_up_ref(k->pk);
     if (exportable) *exportable = k->flags & CRYPT_EXPORTABLE_;
@@ -1099,7 +1099,7 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         if (pub && !x) return fail(ERROR_INVALID_PARAMETER);
         EVP_PKEY *kx = nullptr;
         if (x) {
-            tt::ScopedLock xl(x->lock);
+            tt::CallLock xl(&x->lock);
             kx = x->pk;
             if (kx) EVP_PKEY_up_ref(kx);
         } else {
@@ -1182,6 +1182,7 @@ static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWOR
         auto x = as_ckey(e);
         capi_pk_pin xpk(x.get());
         if (!x || !xpk) return fail(NTE_BAD_KEY);
+        obj_lock kl(k.get());   /* after x is pinned: never two keys at once */
         if (!sym_alg(k->algid)) return fail(NTE_BAD_KEY);
         DWORD ml = (rsa_bits(xpk) + 7) / 8, need = 12 + ml;
         if (!d) { *l = need; return TRUE; }
@@ -1233,7 +1234,7 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
 {
     auto k = as_ckey(kk);
     capi_pk_pin pk(k.get());
-    if (!k || !pk) return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl);
+    if (!k || !pk) { k = capi_ref<capi_key>(); return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl); }   /* (its own reference: an access violation would leak this one) */
     if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     if (k->algid != CALG_RSA_KEYX_) return fail(NTE_BAD_KEY);
@@ -1241,19 +1242,21 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     DWORD ml = (rsa_bits(pk) + 7) / 8;
     bool oaep = (f & 0x40) != 0;
     DWORD pad = oaep ? 42u : 11u;
-    if (ml <= pad || *l > ml - pad) return fail(NTE_BAD_LEN_);
+    const DWORD n = *(volatile DWORD *)l;
+    if (ml <= pad || n > ml - pad) return fail(NTE_BAD_LEN_);
     if (!d) { *l = ml; return TRUE; }
     if (bl < ml) { *l = ml; return fail(ERROR_MORE_DATA); }
     if (ml && !tt_mem_writable(d, ml)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
+    obj_lock hl(h.get());
     if (hh) {
         if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
         if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
-        if (!capi_hash_update(h.get(), d, *l)) return fail(NTE_BAD_HASH);
+        if (!capi_hash_update(h.get(), d, n)) return fail(NTE_BAD_HASH);
     }
     std::vector<BYTE> out;
-    if (!rsa_op(pk, true, oaep, d, *l, out)) return fail(NTE_BAD_DATA_);
+    if (!rsa_op(pk, true, oaep, d, n, out)) return fail(NTE_BAD_DATA_);
     std::vector<BYTE> r = rev(out.data(), out.size());
     memcpy(d, r.data(), r.size()); *l = (DWORD)r.size();
     return TRUE;
@@ -1262,26 +1265,28 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
 {
     auto k = as_ckey(kk);
     capi_pk_pin pk(k.get());
-    if (!k || !pk) return sym_CryptDecrypt(kk, hh, fin, f, d, l);
+    if (!k || !pk) { k = capi_ref<capi_key>(); return sym_CryptDecrypt(kk, hh, fin, f, d, l); }   /* (its own reference: an access violation would leak this one) */
     if (!l || !tt_mem_writable(l, sizeof *l) || !d) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
+    obj_lock hl(h.get());
     if (hh) {
         if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
         if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
     }
     if (k->algid != CALG_RSA_KEYX_ || !has_private(pk)) return fail(NTE_BAD_KEY);
     if (!fin) return fail(NTE_BAD_DATA_);
-    if (*l != (rsa_bits(pk) + 7) / 8) return fail(NTE_BAD_DATA_);
-    if (*l && !tt_mem_writable(d, *l)) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<BYTE> in = rev(d, *l), out;
+    const DWORD n = (rsa_bits(pk) + 7) / 8;
+    if (*l != n) return fail(NTE_BAD_DATA_);
+    if (n && !tt_mem_writable(d, n)) return fail(ERROR_INVALID_PARAMETER);
+    std::vector<BYTE> in = rev(d, n), out;
     if (!rsa_op(pk, false, f & 0x40, in.data(), in.size(), out)) {
         if (f & 0x40) { *l = 0; return fail(31 /* ERROR_GEN_FAILURE */); }
         return fail(NTE_BAD_DATA_);
     }
     memcpy(d, out.data(), out.size()); *l = (DWORD)out.size();
-    if (hh && (!capi_start(h.get()) || !capi_hash_update(h.get(), d, *l))) return fail(NTE_BAD_HASH);
+    if (hh && (!capi_start(h.get()) || !capi_hash_update(h.get(), d, out.size()))) return fail(NTE_BAD_HASH);
     return TRUE;
 }
 
@@ -1297,6 +1302,7 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
     EVP_PKEY *k = nullptr;
     if (p) { tt::ScopedLock lk(p->lock); k = p->keys[spec]; if (k) EVP_PKEY_up_ref(k); }
     if (!k) return fail(NTE_NO_KEY__);
+    obj_lock hl(h.get());
     if (EVP_PKEY_base_id(k) == EVP_PKEY_DSA) {
         constexpr DWORD dss_len = 40;
         if (!sig) { EVP_PKEY_free(k); *l = dss_len; return TRUE; }
@@ -1353,6 +1359,7 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
     if (!pk) return fail(NTE_BAD_KEY);
     if (!sig) return fail(ERROR_INVALID_PARAMETER);
     if (flags & ~(0x1 | 0x8)) return fail(NTE_BAD_FLAGS);
+    obj_lock hl(h.get());
     if (EVP_PKEY_base_id(pk) == EVP_PKEY_DSA) {
         if (n != 40) return fail(NTE_BAD_SIGNATURE__);
         if (!tt_mem_readable(sig, 40)) return fail(ERROR_INVALID_PARAMETER);

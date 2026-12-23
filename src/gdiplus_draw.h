@@ -11,6 +11,7 @@
  */
 #pragma once
 #include "gdiplus.h"
+#include "util/unwind_lock.h"
 #include <math.h>
 #include <limits.h>
 #include <algorithm>
@@ -239,7 +240,7 @@ struct GraphicsLock {
     bool ok = false, dc = false;
     GpStatus err = Ok;
     GpGraphics *g;
-    tt_unwind_entry on_unwind;
+    tt::CallEntry entry;   /* (a thread that is ended finishes the call: the clip, the saved states half changed) */
     static GpGraphics *acquire(GpGraphics *gr, bool &ok, GpStatus &err)
     {
         if (!gr) { ok = true; return nullptr; }   /* an optional Graphics argument that was not passed */
@@ -264,17 +265,18 @@ struct GraphicsLock {
         __atomic_compare_exchange_n(&gr->lockw, &self, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
     __attribute__((always_inline)) explicit GraphicsLock(GpGraphics *gr)
-        : g(acquire(gr, ok, err)), on_unwind(g, unwind_drop) {}
+        : g(nullptr), entry(unwind_drop) { tt::NoStop s; if ((g = acquire(gr, ok, err))) { entry.held(g); entry.mark(); } }
     /* takes over a lock this thread has just won by CAS (GdipReleaseDC) */
     struct Adopt {};
     __attribute__((always_inline)) GraphicsLock(GpGraphics *gr, Adopt)
-        : ok(true), g(gr), on_unwind((gr ? (gr->lock_depth = 1, gr) : nullptr), unwind_drop) {}
+        : ok(true), g(gr), entry(unwind_drop) { gr->lock_depth = 1; entry.held(gr); entry.mark(); }
     /* the call ends with the HDC handed out: the lock stays held until GdipReleaseDC. Published only as the very last
      * action of the destructor: once self|1 is visible another thread's GdipReleaseDC may take the lock over, and
      * nothing here may touch lock_depth after that. */
     void hold_dc() { dc = true; }
     void forget() { ok = false; }   /* g is being deleted */
-    ~GraphicsLock()
+    ~GraphicsLock() { tt::NoStop s; release(); entry.pop(); }
+    void release()
     {
         if (!ok || !g) return;
         if (dc) { g->lock_depth = 0; __atomic_store_n(&g->lockw, (uintptr_t)&lock_tag | 1, __ATOMIC_RELEASE); return; }

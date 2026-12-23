@@ -118,12 +118,8 @@
 ---
 
 ## Permanently Excluded (Hard Architectural Boundaries)
-- **No Ring-0 `.sys` / `ntoskrnl` emulator, no Linux kernel module (LKM), and never patch, bypass, or fake anti-cheat.**
-- **No Steam Overlay and nothing X11-related** (pure Wayland + PipeWire).
-- **No Thread Priority / MMCSS → Linux `rtkit` / `nice` / `gamemoded`** (permanently excluded — never implement).
-- **No Wayland Virtual Desktop mode** (skipped).
-- **No declarative per-game config system** and **no crash-report tool**.
-- **No builtins for proprietary Microsoft redistributables** (`vcredist`, `msvcp*`/`msvcr*`, `d3dx*`, `msxml4`, `xaudio2_7`, `.NET`, `WebView2` — real installers run instead).
+
+**NEVER implement** anything listed in [UNSUPPORTED.md](UNSUPPORTED.md), the only list of what Titania does not support.
 
 ---
 

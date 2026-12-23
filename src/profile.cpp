@@ -16,10 +16,11 @@
  *   - a NULL section fails (ERROR_FILE_NOT_FOUND; all NULL is the cache flush, FALSE);
  *   - Struct values are hex bytes followed by a checksum byte (the sum of the bytes).
  *   - a write keeps the file exclusively from its read to its end (Windows locks the .ini file too), so that
- *     two processes writing different keys both keep theirs; a write that fails leaves the file as it was.
+ *     two processes writing different keys both keep theirs; a write that fails leaves the file as it was;
+ *   - a write waits without limit while another handle has locked any part of the file (LockFile).
  * Parsed files are cached per path and revalidated by size and change time.
  */
-#include "titania.h"
+#include "file_internal.h"
 #include "nls.h"
 #include "codepage.h"
 #include "util/file_save.h"
@@ -175,7 +176,7 @@ namespace {
 typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
 typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef BOOL (WINAPI *h_t)(HANDLE);
-enum { GENERIC_READ_ = 0x80000000u, GENERIC_WRITE_ = 0x40000000u, FILE_SHARE_RW_ = 3, OPEN_ALWAYS_ = 4, FILE_ATTRIBUTE_NORMAL_ = 0x80 };
+enum { FILE_SHARE_RW_ = 3 };
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 struct ini_handle {   /* a file open for writing, with its lock */
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -260,14 +261,23 @@ static void parse_bytes(ini_file &f, const char *d, size_t n)
         i = e + eol.size();
     }
 }
-/* open the file for reading and writing, created if missing; false with the error set */
+/* open the file for reading and writing, created if missing, and wait until no other handle has a range of it locked, also
+ * one beyond its end (win26100 sweep152 misc.WritePrivateProfileStringW.another_handle.*): the caller holds no lock of
+ * Titania. A file that was locked stays locked for others until fh closes it. false with the error set */
 static bool open_ini(const ws &full, ini_handle &fh)
 {
     /* an empty name is the Windows directory itself: no file to open */
     if (full.size() == 11 && ieq(full, u"C:\\windows\\")) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
-    fh.h = k32<cf_t>("CreateFileW")((LPCWSTR)full.c_str(), GENERIC_READ_ | GENERIC_WRITE_, FILE_SHARE_RW_, nullptr, OPEN_ALWAYS_,
-                                    FILE_ATTRIBUTE_NORMAL_, nullptr);
-    return fh.h != INVALID_HANDLE_VALUE;
+    fh.h = k32<cf_t>("CreateFileW")((LPCWSTR)full.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_RW_, nullptr, OPEN_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh.h == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED all = {};
+    {
+        tt::Ref o = tt::handle(fh.h, TT_OBJ_FILE);
+        if (!o || !io_lock_conflict(o.get(), o->u.file.fd, &all, true, ~0u, true, 0)) return true;
+    }
+    typedef BOOL (WINAPI *lf_t)(HANDLE, DWORD, DWORD, DWORD, DWORD, OVERLAPPED *);
+    return k32<lf_t>("LockFileEx")(fh.h, 2 /* LOCKFILE_EXCLUSIVE_LOCK */, 0, ~0u, 0, &all);
 }
 static void ensure_index(ini_file &f);
 
@@ -508,12 +518,11 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     }
     return nf;
 }
-/* opens the file for writing under entry->io_mu, locks it and reads it: its bytes in old, parsed in work. false (error
- * set): not opened, or not readable (a range another handle locked); it is never taken for empty then */
-static bool load_write_work(const ws &full, ini_handle &fh, ini_file &work, std::string &old)
+/* keeps the open file from other writers and reads it: its bytes in old, parsed in work. false (error set): not readable; it
+ * is never taken for empty then */
+static bool load_write_work(ini_handle &fh, ini_file &work, std::string &old)
 {
     struct stat st;
-    if (!open_ini(full, fh)) return false;
     if (DWORD e = fh.lk.lock(fh.h)) { tt_set_last_error(e); return false; }
     if (fstat(fh.lk.fd(), &st)) { tt_set_last_error(tt_errno_to_win(errno)); return false; }
     old.assign(st.st_size > 0 ? (size_t)st.st_size : 0, '\0');
@@ -523,15 +532,34 @@ static bool load_write_work(const ws &full, ini_handle &fh, ini_file &work, std:
     parse_file_data(work, old, st);
     return true;
 }
-static bool save_and_invalidate(HANDLE h, ini_file &f, const std::string &old, const std::shared_ptr<IniEntry> &entry)
+/* edit (false: nothing to write) on the parsed file, which exists from here on, as on Windows, even if nothing changes */
+template <class F> static BOOL edit_ini(const ws &file, F edit)
 {
-    bool ok = save(h, f, old);
-    if (entry) {
-        tt::ScopedWrLock wr(ini_rwlock);
-        entry->snap.reset();
-        entry->flush_gen++;
+    ws full = win_path(file);
+    std::string ck = cache_key(full);
+    const DWORD kept = tt_get_last_error();   /* a write that succeeds leaves the last error (win26100 sweep152, as above) */
+    for (;;) {
+        ini_handle fh;
+        if (!open_ini(full, fh)) return FALSE;
+        auto entry = ck.empty() ? nullptr : get_or_create_entry(ck);
+        static pthread_mutex_t fallback_io_mu = PTHREAD_MUTEX_INITIALIZER;
+        tt::ScopedLock io(entry ? entry->io_mu : fallback_io_mu);
+        ini_file f;
+        std::string old;
+        bool ok = load_write_work(fh, f, old);
+        if (ok && edit(f)) {
+            ok = save(fh.h, f, old);
+            if (entry) {
+                tt::ScopedWrLock wr(ini_rwlock);
+                entry->snap.reset();
+                entry->flush_gen++;
+            }
+        }
+        DWORD e = ok ? 0 : tt_get_last_error();
+        fh.lk.unlock();
+        if (ok) tt_set_last_error(kept);
+        if (e != ERROR_LOCK_VIOLATION) return ok;   /* else a range was locked after the wait: wait for that one too */
     }
-    return ok;
 }
 
 /* the lists (NUL-separated, double NUL at the end) with Windows' truncation: a list that does not fit,
@@ -888,51 +916,44 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
             }
         }
     }
-    ws full = win_path(file);
-    std::string ck = cache_key(full);
-    auto entry = ck.empty() ? nullptr : get_or_create_entry(ck);
-    static pthread_mutex_t fallback_io_mu = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock io(entry ? entry->io_mu : fallback_io_mu);
-    ini_handle fh;
-    ini_file f;
-    std::string old;
-    if (!load_write_work(full, fh, f, old)) return FALSE;   /* the file exists from here on, as on Windows, even if nothing changes */
-    const ini_sec_index *si = find_section(f, *sec);
-    if (!key) {   /* delete the section */
-        if (!si) return TRUE;
-        int b = si->begin, e = si->end;
-        f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
-        return save_and_invalidate(fh.h, f, old, entry);
-    }
-    if (si) {
-        auto kit = si->first_key.find(upcase_ws(*key));
-        if (kit != si->first_key.end()) {
-            int i = kit->second;
-            ini_line &ln = f.lines[i];
-            if (!val) f.lines.erase(f.lines.begin() + i);
-            else {
-                /* only the value changes: the key as written, the blanks around '=' and the line end stay */
-                size_t eq = ln.raw.find(u'=');
-                if (eq == ws::npos) ln.raw = ln.raw + u"=" + *val;
-                else {
-                    size_t v = eq + 1;
-                    while (v < ln.raw.size() && (ln.raw[v] == u' ' || ln.raw[v] == u'\t')) v++;
-                    ln.raw = ln.raw.substr(0, v) + *val;
-                }
-                ln.value = *val;
-                ln.has_eq = true;
-            }
-            return save_and_invalidate(fh.h, f, old, entry);
+    return edit_ini(file, [&](ini_file &f) {
+        const ini_sec_index *si = find_section(f, *sec);
+        if (!key) {   /* delete the section */
+            if (!si) return false;
+            int b = si->begin, e = si->end;
+            f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
+            return true;
         }
-        if (!val) return TRUE;
-        int at = si->last_key_end;   /* after the section's last key (a comment or blank line before the next section stays there) */
-        insert_lines(f, at, { ini_line{ *key + u"=" + *val, 2, *key, *val } });
-        return save_and_invalidate(fh.h, f, old, entry);
-    }
-    if (!val) return TRUE;
-    /* a new section goes at the end, directly after the last line (Windows adds no blank line) */
-    insert_lines(f, (int)f.lines.size(), { ini_line{ u"[" + *sec + u"]", 1, *sec, {} }, ini_line{ *key + u"=" + *val, 2, *key, *val } });
-    return save_and_invalidate(fh.h, f, old, entry);
+        if (si) {
+            auto kit = si->first_key.find(upcase_ws(*key));
+            if (kit != si->first_key.end()) {
+                int i = kit->second;
+                ini_line &ln = f.lines[i];
+                if (!val) f.lines.erase(f.lines.begin() + i);
+                else {
+                    /* only the value changes: the key as written, the blanks around '=' and the line end stay */
+                    size_t eq = ln.raw.find(u'=');
+                    if (eq == ws::npos) ln.raw = ln.raw + u"=" + *val;
+                    else {
+                        size_t v = eq + 1;
+                        while (v < ln.raw.size() && (ln.raw[v] == u' ' || ln.raw[v] == u'\t')) v++;
+                        ln.raw = ln.raw.substr(0, v) + *val;
+                    }
+                    ln.value = *val;
+                    ln.has_eq = true;
+                }
+                return true;
+            }
+            if (!val) return false;
+            int at = si->last_key_end;   /* after the section's last key (a comment or blank line before the next section stays there) */
+            insert_lines(f, at, { ini_line{ *key + u"=" + *val, 2, *key, *val } });
+            return true;
+        }
+        if (!val) return false;
+        /* a new section goes at the end, directly after the last line (Windows adds no blank line) */
+        insert_lines(f, (int)f.lines.size(), { ini_line{ u"[" + *sec + u"]", 1, *sec, {} }, ini_line{ *key + u"=" + *val, 2, *key, *val } });
+        return true;
+    });
 }
 /* the section's lines as "name=value" ("name" for a line without '='); ERROR_SUCCESS when the section
  * exists, ERROR_FILE_NOT_FOUND when not */
@@ -993,29 +1014,22 @@ static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
             return TRUE;
         }
     }
-    ws full = win_path(file);
-    std::string ck = cache_key(full);
-    auto entry = ck.empty() ? nullptr : get_or_create_entry(ck);
-    static pthread_mutex_t fallback_io_mu = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock io(entry ? entry->io_mu : fallback_io_mu);
-    ini_handle fh;
-    ini_file f;
-    std::string old;
-    if (!load_write_work(full, fh, f, old)) return FALSE;
-    int b, e; section_range(f, sec, &b, &e);
-    if (b >= 0) f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
-    if (!list) return b >= 0 ? save_and_invalidate(fh.h, f, old, entry) : TRUE;
-    int at = b >= 0 ? b - 1 : (int)f.lines.size();   /* in place, or at the end without a blank line */
-    std::vector<ini_line> add{ ini_line{ u"[" + sec + u"]", 1, sec, {} } };
-    for (const WCHAR *p = list; *p; p += tt_wcslen(p) + 1) {
-        ws t = trim(from_w(p));
-        size_t eq = t.find(u'=');
-        ini_line ln{ t, 2, trim(eq == ws::npos ? t : t.substr(0, eq)), eq == ws::npos ? ws() : trim(t.substr(eq + 1)) };
-        ln.has_eq = eq != ws::npos;
-        add.push_back(ln);
-    }
-    insert_lines(f, at, add);
-    return save_and_invalidate(fh.h, f, old, entry);
+    return edit_ini(file, [&](ini_file &f) {
+        int b, e; section_range(f, sec, &b, &e);
+        if (b >= 0) f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
+        if (!list) return b >= 0;
+        int at = b >= 0 ? b - 1 : (int)f.lines.size();   /* in place, or at the end without a blank line */
+        std::vector<ini_line> add{ ini_line{ u"[" + sec + u"]", 1, sec, {} } };
+        for (const WCHAR *p = list; *p; p += tt_wcslen(p) + 1) {
+            ws t = trim(from_w(p));
+            size_t eq = t.find(u'=');
+            ini_line ln{ t, 2, trim(eq == ws::npos ? t : t.substr(0, eq)), eq == ws::npos ? ws() : trim(t.substr(eq + 1)) };
+            ln.has_eq = eq != ws::npos;
+            add.push_back(ln);
+        }
+        insert_lines(f, at, add);
+        return true;
+    });
 }
 static UINT to_int(const ws &v, int def, bool found)
 {

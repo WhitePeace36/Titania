@@ -170,6 +170,7 @@ struct TxStagedFile {
     std::u16string stage_win;
     bool deleted = false;
     bool noreplace = false;
+    uint8_t own_delete = 0;   /* the program itself takes the stage away, it may be gone at the commit: 1 a handle with DELETE_ON_CLOSE or a rename, 2 a disposition */
 };
 
 struct tx_state {
@@ -300,8 +301,10 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n);
 /* Fan out a transaction notification to all enlisted RMs for tx_id (takes & releases reg.mu internally). */
 void tx_notify_enlistments(const KtmGuid &tx_id, ULONG notif_bit, int64_t vclock, bool superior_only = false);
 
-/* Apply or discard staged TxF files stolen from tx_state outside reg.mu. */
-void tx_apply_staged_commit(std::unordered_map<std::string, TxStagedFile> &staged);
+/* Apply or discard staged TxF files stolen from tx_state outside reg.mu.
+ * Apply: 0, or the errno of a file that cannot take or leave its place. Then every file is again what it was before, and t
+ * is active with all of staged: the program can commit again or roll back. */
+int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged);
 void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged);
 
 /* Direct NT implementations for the 3 existing TX syscalls (called from src/ntdll_syscalls_ext.cpp) */

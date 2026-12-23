@@ -893,6 +893,7 @@ HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n) { if (n) *n = 0; r
 /* the peer raised in the middle of the connection: the pin is not connected */
 static void connect_unwound(void *self)
 {
+    if (tt_unwind_ending) return;   /* (Release is the program's) */
     BasePin *p = (BasePin *)self;
     DShowRef drop;
     IMemInputPin_ *input = nullptr;

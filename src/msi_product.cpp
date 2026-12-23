@@ -12,6 +12,7 @@
 #include "msi.h"
 #include "fingerprint.h"
 #include "lnk.h"
+#include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
@@ -100,16 +101,17 @@ bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view)
     close_key(h);
     return true;
 }
-/* the key in that view: its contents through a handle of the view, then the key (RegDeleteTree has no view) */
+/* the key in that view (RegDeleteTree has none: a handle of the root has it), by name in one call: what refuses to go, the user's
+ * own hive below HKEY_USERS, is not emptied (bug) */
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
+    if (!tt_reg_names_a_key(key) || key.back() == u'\\') return;   /* ("CLSID\\" and an empty name) */
     rb_reg_tree(root, key, view);
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, nullptr);
+    if (api<create_t>("advapi32", "RegCreateKeyExW")(root, (const WCHAR *)u"", 0, nullptr, 0, 0x20019 /* KEY_READ */ | view, nullptr, &h, nullptr)) return;
+    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, wc(key));
     close_key(h);
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD)>("advapi32", "RegDeleteKeyExW")(root, wc(key), view, 0);
 }
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {
@@ -688,7 +690,8 @@ void register_product(Package *p)
     /* the cached package, for maintenance and removal */
     ustr local = product_local_package(pc);
     if (!p->package_path.empty() && (local.empty() || !ieq(local, p->package_path))) {
-        if (!local.empty() && package_of_product(local, pc, registered_package_code(pc), false) && (rb_file(local, true), true))
+        /* (its old copy goes away first: a program or this run may hold it open) */
+        if (!local.empty() && package_of_product(local, pc, registered_package_code(pc), false) && (rb_file(local) || !unlink(unix_path(local).c_str())))
             api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(p->package_path), wc(local), FALSE);
         else local = cache_package(p->package_path);
     }
@@ -1051,7 +1054,7 @@ void unregister_patches(const ustr &product, bool m, const std::vector<ustr> &on
         ustr local;
         reg_get_str(hklm, userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
         /* only a package of the Installer's cache (the value is registry data) */
-        if (cached_patch_path(local) && !rb_file(local)) api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
+        if (cached_patch_path(local) && !rb_file(local)) unlink(unix_path(local).c_str());   /* (DeleteFile fails: this run has it open) */
         reg_delete_tree(hklm, userdata(m) + u"Patches\\" + sp);
         reg_delete_tree(root, patches_key(m) + sp);
     }
@@ -1089,7 +1092,7 @@ void unregister_product(Package *p)
     }
     /* only the product's own cached package (review 122 F2: a shared one from before unique names is another's) */
     if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false) && !rb_file(local))
-        api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
+        unlink(unix_path(local).c_str());   /* (DeleteFile fails: this run has it open) */
     /* remove published Icon cache directory for this ProductCode */
     {
         auto add_bs = [](ustr s) { if (!s.empty() && s.back() != u'\\' && s.back() != u'/') s += u'\\'; return s; };
@@ -1355,8 +1358,8 @@ static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path
     }
     /* Open off-lock with O_NONBLOCK|O_NOFOLLOW + S_ISREG so a FIFO cannot deadlock ui_lock */
     int flags = O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | ((attrs & 1) ? O_APPEND : O_TRUNC);
-    int fd;
-    do { fd = open(u.c_str(), flags, 0644); } while (fd < 0 && errno == EINTR);
+    int fd = -1;
+    if (!tt_save_share_check(u.c_str())) do { fd = open(u.c_str(), flags, 0644); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
@@ -4696,8 +4699,7 @@ static UINT advertise_product_impl(const ustr &pkg_path, uintptr_t script_arg, c
                 "\nPackagePath=" + sanitize_single_line(pkg_path) +
                 "\nTransforms=" + sanitize_single_line(transforms) +
                 "\nLanguage=" + std::to_string((unsigned)lang) + "\n";
-        return tt_write_file_atomic(upath.c_str(), body.data(), body.size(), 0644, true)
-               ? ERROR_SUCCESS : E_FUNCTION_FAILED;
+        return tt_save_replace(upath.c_str(), body.data(), body.size()) ? E_FUNCTION_FAILED : ERROR_SUCCESS;
     }
 
     if (script_arg > 1) return ERROR_INVALID_PARAMETER;

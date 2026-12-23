@@ -29,8 +29,11 @@
  * Not yet: trimming delimiters, IDWriteTextFormat3/IDWriteTextLayout4 (font axes).
  */
 #include "dwrite.h"
+#include "util/unwind_lock.h"
+#include "util/read_once.h"
 #include <math.h>
 #include <map>
+#include <optional>
 #include <string>
 #include <algorithm>
 #include <unicode/ubrk.h>
@@ -42,12 +45,27 @@ TT_GUID(IID_IDWriteInlineObject, 0x8339fde3, 0x106f, 0x47ab, 0x83, 0x73, 0x1c, 0
 namespace tt_dwrite_layout {
 
 typedef std::u16string ws;
-ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
+ws W(const WCHAR *s)
+{
+    ws r = s ? ws((const char16_t *)s) : ws();
+    r.resize(std::char_traits<char16_t>::length(r.c_str()));   /* the program may have changed it between the count and the copy */
+    return r;
+}
 ws lower_locale(const WCHAR *s)
 {
     ws r = W(s);
     for (char16_t &c : r) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     return r;
+}
+/* the same for a name of the program, each character read once; false: 31 characters or more, which Windows 11 refuses in
+ * SetLocaleName and CreateTextFormat (q1440.names.*; 2 to 30 are not recorded) */
+bool read_locale(const WCHAR *s, ws &out)
+{
+    for (WCHAR c; tt_read_once(c, s), c; s++) {
+        if (out.size() == 30) return false;
+        out.push_back(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+    }
+    return true;
 }
 HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
@@ -55,7 +73,26 @@ HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
     memcpy(buf, s.c_str(), (s.size() + 1) * 2);
     return S_OK;
 }
-template <class T> tt::ComPtr<T> ref(T *p) { if (p) p->AddRef(); return tt::ComPtr<T>(p); }
+template <class T> T *addref(T *p) { if (p) { tt::CallOut app; p->AddRef(); } return p; }
+template <class T> void release(T *p) { tt::CallOut app; p->Release(); }
+/* owning pointer to an object of the program: its AddRef and Release run under the layout's lock (copies of the formatting)
+ * and may change the layout, and not any more in a thread that was ended (tt::CallOut). A move calls neither. */
+template <class T> class AppPtr {
+    T *p_ = nullptr;
+public:
+    AppPtr() = default;
+    explicit AppPtr(T *p) : p_(p) {}   /* adopts the reference */
+    AppPtr(const AppPtr &o) : p_(addref(o.p_)) {}
+    AppPtr(AppPtr &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    AppPtr &operator=(AppPtr o) noexcept { swap(o); return *this; }
+    void swap(AppPtr &o) noexcept { std::swap(p_, o.p_); }
+    ~AppPtr() { if (T *p = p_) { p_ = nullptr; release(p); } }
+    T *operator->() const { return p_; }
+    T *get() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+};
+template <class T> AppPtr<T> ref(T *p) { return AppPtr<T>(addref(p)); }
+UINT16 glyph_of(IDWriteFontFace *f, UINT32 cp) { UINT16 g = 0; tt::CallOut app; return f->GetGlyphIndices(&cp, 1, &g) ? 0 : g; }
 
 bool valid_weight(int w) { return w >= 1 && w <= 999; }
 bool valid_style(int s) { return s >= 0 && s <= 2; }
@@ -64,19 +101,19 @@ bool valid_stretch(int s) { return s >= 1 && s <= 9; }
 /* ================================================================== format */
 
 struct FormatData {
-    tt::ComPtr<IDWriteFontCollection> coll;   /* null: the system collection */
+    AppPtr<IDWriteFontCollection> coll;   /* null: the system collection */
     ws family, locale;
     int weight = 400, style = 0, stretch = 5;
     FLOAT size = 12;
     int align = 0, palign = 0, wrap = 0, reading = 0, flow = 0;
     FLOAT tab = 48;
     DWRITE_TRIMMING_ trim = { 0, 0, 0 };
-    tt::ComPtr<IDWriteInlineObject> sign;
+    AppPtr<IDWriteInlineObject> sign;
     int spacing_method = 0; FLOAT spacing = 0, baseline = 0;
     FLOAT leading_before = 0; int gap_usage = 0;   /* IDWriteTextFormat2: DWRITE_LINE_SPACING */
     /* IDWriteTextFormat1 */
     int vorient = 0, optical = 0; BOOL last_wrap = TRUE;
-    tt::ComPtr<IDWriteFontFallback> fallback;   /* null: the system's */
+    AppPtr<IDWriteFontFallback> fallback;   /* null: the system's */
     /* IDWriteTextFormat3 */
     std::vector<DWRITE_FONT_AXIS_VALUE_> axes;
     DWRITE_AUTOMATIC_FONT_AXES_ auto_axes = DWRITE_AUTOMATIC_FONT_AXES_NONE_;
@@ -86,56 +123,26 @@ struct FormatData {
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 /* a format's or layout's lock (review 139 L5): recursive, since the analysis calls the program (inline
- * objects, the trimming sign) and that may call the layout again; not a pthread mutex, so an uncontended
- * lock is one compare-and-swap and the getters cost what they did */
-__thread char lock_token;   /* its address names the thread */
-struct LayoutLock;
-static void WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l, uint32_t c);
-static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l);
-struct LayoutLock {
-    std::atomic<uint32_t> state{0};   /* 0 free, 1 held, 2 held with waiters (futex word) */
-    std::atomic<uintptr_t> owner{0};
-    unsigned depth = 0;
-    __attribute__((always_inline)) void lock()
-    {
-        uintptr_t self = (uintptr_t)&lock_token;
-        if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return; }
-        uint32_t c = 0;
-        if (__builtin_expect(!state.compare_exchange_strong(c, 1, std::memory_order_acquire), 0))
-            layout_lock_slow(this, c);
-        owner.store(self, std::memory_order_relaxed);
-        depth = 1;
-    }
-    __attribute__((always_inline)) void unlock()
-    {
-        if (__builtin_expect(--depth != 0, 0)) return;
-        owner.store(0, std::memory_order_relaxed);
-        if (__builtin_expect(state.exchange(0, std::memory_order_release) == 2, 0))
-            layout_unlock_slow(this);
-    }
+ * objects, the trimming sign) and that may call the layout again */
+struct LayoutLock : tt::CallMutex {
+    /* the depth of the call that analyses (0: none): one that a program's object asks for from inside it is refused. If
+     * that object ends the thread or leaves by an exception or longjmp, drop clears it */
+    unsigned analyzing = 0;
+    bool aborted = false;             /* an analysis was left half way */
 };
-static void WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l, uint32_t c)
-{
-    if (c != 2) c = l->state.exchange(2, std::memory_order_acquire);
-    while (c) {
-        tt_futex_wait((uint32_t *)&l->state, 2, NULL);
-        c = l->state.exchange(2, std::memory_order_acquire);
-    }
-}
-static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l)
-{
-    tt_futex_wake((uint32_t *)&l->state, 1);
-}
-struct LayoutHold {
-    LayoutLock &l;
-    __attribute__((always_inline)) explicit LayoutHold(LayoutLock &x) : l(x) { l.lock(); }
-    __attribute__((always_inline)) ~LayoutHold() { l.unlock(); }
-};
+/* (a thread that is ended finishes the call, or ends where it would call the program: tt::CallEntry) */
 struct LockGuard {
-    LayoutHold hold;
-    tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) explicit LockGuard(LayoutLock &x)
-        : hold(x), on_unwind(&x, [](void *p) { ((LayoutLock *)p)->unlock(); }) {}
+    LayoutLock &l;
+    tt::CallEntry entry;
+    static void drop(void *p)
+    {
+        LayoutLock *x = (LayoutLock *)p;
+        if (!x) return;
+        if (x->analyzing == x->depth) { x->analyzing = 0; x->aborted = true; }
+        x->unlock();
+    }
+    __attribute__((always_inline)) explicit LockGuard(LayoutLock &x) : l(x), entry(drop) { entry.lock(&x, &x); }
+    __attribute__((always_inline)) ~LockGuard() { entry.unlock(&l); }
     LockGuard(const LockGuard &) = delete;
     LockGuard &operator=(const LockGuard &) = delete;
 };
@@ -157,8 +164,8 @@ template <class I> struct FormatImpl : I {
         if (!t) return E_INVALIDARG;
         DWRITE_TRIMMING_ tv = *t;
         if (tv.granularity < 0 || tv.granularity > 2) return E_INVALIDARG;
-        tt::ComPtr<IDWriteInlineObject> s = ref(sign);
-        tt::ComPtr<IDWriteInlineObject> old;
+        AppPtr<IDWriteInlineObject> s = ref(sign);
+        AppPtr<IDWriteInlineObject> old;
         {
             LockGuard g(mu);
             fd.trim = tv; old = std::move(fd.sign); fd.sign = std::move(s); relayout = true;
@@ -181,7 +188,7 @@ template <class I> struct FormatImpl : I {
     {
         if (!t || !sign) return E_INVALIDARG;
         DWRITE_TRIMMING_ tv;
-        tt::ComPtr<IDWriteInlineObject> s;
+        AppPtr<IDWriteInlineObject> s;
         {
             LockGuard g(mu);
             tv = fd.trim; s = fd.sign;
@@ -229,7 +236,7 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
     {
         if (!c) return E_INVALIDARG;
-        tt::ComPtr<IDWriteFontCollection> fc;
+        AppPtr<IDWriteFontCollection> fc;
         {
             LockGuard g(mu);
             fc = fd.coll ? fd.coll : ref(dwrite_system_collection());
@@ -256,16 +263,15 @@ template <class I> struct FormatImpl : I {
     int WINAPI TT_NOSP GetOpticalAlignment() override { LockGuard g(mu); return fd.optical; }
     HRESULT WINAPI SetFontFallback(IDWriteFontFallback *f) override
     {
-        tt::ComPtr<IDWriteFontFallback> old;   /* released after the lock */
+        AppPtr<IDWriteFontFallback> fb = ref(f);   /* AddRef before the lock, the old one's Release after it */
         LockGuard g(mu);
-        old = std::move(fd.fallback); fd.fallback = ref(f); dirty = true;
+        std::swap(fd.fallback, fb); dirty = true;
         return S_OK;
     }
     HRESULT WINAPI GetFontFallback(IDWriteFontFallback **f) override
     { LockGuard g(mu);
         if (!f) return E_INVALIDARG;
-        *f = fd.fallback.get();
-        if (*f) (*f)->AddRef();
+        *f = addref(fd.fallback.get());
         return S_OK;
     }
     /* IDWriteTextFormat3 */
@@ -317,31 +323,52 @@ struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat3>> {
     }
 };
 
-/* the format of any IDWriteTextFormat (ours, or a layout used as a format) */
-bool read_format(IDWriteTextFormat *f, FormatData &d)
+const void *format_vtable;   /* a TextFormat's, set before the first one is handed out */
+void publish(TextFormat *f) { __atomic_store_n(&format_vtable, *(const void *const *)static_cast<IDWriteTextFormat *>(f), __ATOMIC_RELAXED); }
+/* a name of a format of the program, which may say a length no memory is enough for, or give a name without its end */
+template <class F> HRESULT read_name(UINT32 n, ws &out, F get)
 {
+    if (n == UINT32_MAX) return E_INVALIDARG;   /* the size with the end does not fit get's argument */
+    auto *name = (WCHAR *)calloc((size_t)n + 1, sizeof(WCHAR));
+    if (!name) return E_OUTOFMEMORY;
+    HRESULT hr = get(name, n + 1) ? E_INVALIDARG : S_OK;
+    name[n] = 0;
+    if (!hr && !dwrite_copy_text(out, name, std::char_traits<char16_t>::length((const char16_t *)name))) hr = E_OUTOFMEMORY;
+    free(name);
+    return hr;
+}
+/* the format of any IDWriteTextFormat (ours, or a layout used as a format) */
+HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
+{
+    const void *vt = *(const void *const *)f;
+    if (vt && vt == __atomic_load_n(&format_vtable, __ATOMIC_RELAXED)) {   /* one lock, not one for each of twenty getters */
+        auto *own = static_cast<TextFormat *>(static_cast<IDWriteTextFormat3 *>(f));
+        {
+            LockGuard g(own->mu);
+            d = own->fd;
+        }
+        if (!d.coll) d.coll = ref(dwrite_system_collection());
+        return d.coll ? S_OK : E_INVALIDARG;
+    }
     IDWriteFontCollection *c = NULL;
-    if (f->GetFontCollection(&c) || !c) return false;
-    d.coll = tt::ComPtr<IDWriteFontCollection>(c);
-    std::vector<WCHAR> buf(f->GetFontFamilyNameLength() + 1);
-    if (f->GetFontFamilyName(buf.data(), (UINT32)buf.size())) return false;
-    d.family = W(buf.data());
-    buf.assign(f->GetLocaleNameLength() + 1, 0);
-    if (f->GetLocaleName(buf.data(), (UINT32)buf.size())) return false;
-    d.locale = W(buf.data());
+    if (f->GetFontCollection(&c) || !c) return E_INVALIDARG;
+    d.coll = AppPtr<IDWriteFontCollection>(c);
+    HRESULT hr = read_name(f->GetFontFamilyNameLength(), d.family, [f](WCHAR *name, UINT32 size) { return f->GetFontFamilyName(name, size); });
+    if (!hr) hr = read_name(f->GetLocaleNameLength(), d.locale, [f](WCHAR *name, UINT32 size) { return f->GetLocaleName(name, size); });
+    if (hr) return hr;
     d.weight = f->GetFontWeight(); d.style = f->GetFontStyle(); d.stretch = f->GetFontStretch(); d.size = f->GetFontSize();
     d.align = f->GetTextAlignment(); d.palign = f->GetParagraphAlignment(); d.wrap = f->GetWordWrapping();
     d.reading = f->GetReadingDirection(); d.flow = f->GetFlowDirection(); d.tab = f->GetIncrementalTabStop();
     IDWriteInlineObject *sign = NULL;
     f->GetTrimming(&d.trim, &sign);
-    d.sign = tt::ComPtr<IDWriteInlineObject>(sign);
+    d.sign = AppPtr<IDWriteInlineObject>(sign);
     f->GetLineSpacing(&d.spacing_method, &d.spacing, &d.baseline);
     void *p = NULL;
     if (f->QueryInterface(IID_IDWriteTextFormat1, &p) == S_OK && p) {
         tt::ComPtr<IDWriteTextFormat1> f1(static_cast<IDWriteTextFormat1 *>(p));
         d.vorient = f1->GetVerticalGlyphOrientation(); d.last_wrap = f1->GetLastLineWrapping(); d.optical = f1->GetOpticalAlignment();
         IDWriteFontFallback *fb = NULL;
-        if (f1->GetFontFallback(&fb) == S_OK) d.fallback = tt::ComPtr<IDWriteFontFallback>(fb);
+        if (f1->GetFontFallback(&fb) == S_OK) d.fallback = AppPtr<IDWriteFontFallback>(fb);
     }
     p = NULL;
     if (f->QueryInterface(IID_IDWriteTextFormat2, &p) == S_OK && p) {
@@ -359,18 +386,19 @@ bool read_format(IDWriteTextFormat *f, FormatData &d)
         }
         d.auto_axes = f3->GetAutomaticFontAxes();
     }
-    return true;
+    return S_OK;
 }
 
 /* the first font of a family in a collection matching weight/style/stretch */
 IDWriteFont *find_font(IDWriteFontCollection *c, const ws &family, int weight, int style, int stretch)
 {
     UINT32 i = 0; BOOL ex = FALSE;
-    if (!c || c->FindFamilyName((const WCHAR *)family.c_str(), &i, &ex) || !ex) return NULL;
+    if (!c) return NULL;
+    { tt::CallOut app; if (c->FindFamilyName((const WCHAR *)family.c_str(), &i, &ex) || !ex) return NULL; }
     IDWriteFontFamily *fam = NULL; IDWriteFont *font = NULL;
-    if (c->GetFontFamily(i, &fam) || !fam) return NULL;
-    fam->GetFirstMatchingFont(weight, stretch, style, &font);
-    fam->Release();
+    { tt::CallOut app; if (c->GetFontFamily(i, &fam) || !fam) return NULL; }
+    { tt::CallOut app; fam->GetFirstMatchingFont(weight, stretch, style, &font); }
+    release(fam);
     return font;
 }
 /* a face that shows cp in the requested family, else fontconfig's fallback for it */
@@ -378,20 +406,23 @@ IDWriteFontFace *face_for(IDWriteFontCollection *c, const ws &family, int weight
 {
     IDWriteFont *font = find_font(c, family, weight, style, stretch);
     BOOL has = FALSE;
-    if (font && cp && (font->HasCharacter(cp, &has) || !has)) { font->Release(); font = NULL; }
+    if (font && cp) {
+        { tt::CallOut app; if (font->HasCharacter(cp, &has)) has = FALSE; }
+        if (!has) { release(font); font = NULL; }
+    }
     if (!font && dwrite_fallback_font((const WCHAR *)family.c_str(), (const WCHAR *)locale.c_str(), cp ? cp : 'a', weight, style, stretch, &font)) font = NULL;
     if (!font) font = find_font(c, family, weight, style, stretch);
     if (!font) return NULL;
     IDWriteFontFace *face = NULL;
-    font->CreateFontFace(&face);
-    font->Release();
+    { tt::CallOut app; font->CreateFontFace(&face); }
+    release(font);
     return face;
 }
 
 /* ================================================================== ellipsis trimming sign */
 
 struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
-    tt::ComPtr<IDWriteFontFace> face; FLOAT size = 12; UINT16 glyph = 0; FLOAT advance = 0, ascent = 0, descent = 0; int reading = 0;
+    AppPtr<IDWriteFontFace> face; FLOAT size = 12; UINT16 glyph = 0; FLOAT advance = 0, ascent = 0, descent = 0; int reading = 0;
     ws locale;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteInlineObject }); }
     HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
@@ -404,7 +435,7 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
         static const WCHAR ell[] = { 0x2026, 0 };
         UINT16 cluster = 0;
         DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)locale.c_str(), ell, 1, &cluster, 0 };
-        { tt::AppCall app; return r->DrawGlyphRun(ctx, rtl ? x + advance : x, y, 0 /* NATURAL */, &run, &desc, NULL); }
+        { tt::CallOut app; return r->DrawGlyphRun(ctx, rtl ? x + advance : x, y, 0 /* NATURAL */, &run, &desc, NULL); }
     }
     HRESULT WINAPI GetMetrics(DWRITE_INLINE_OBJECT_METRICS_ *m) override
     {
@@ -423,24 +454,30 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
 
 /* ================================================================== layout */
 
-struct Props {
-    tt::ComPtr<IDWriteFontCollection> coll;
+struct RangeObjects {
+    AppPtr<IDWriteFontCollection> coll;
+    AppPtr<tt::IUnknown> effect;
+    AppPtr<IDWriteInlineObject> inl;
+    AppPtr<IDWriteTypography> typo;
+};
+struct RangeValues {
     ws family, locale;
     int weight, style, stretch;
     FLOAT size;
     BOOL underline = FALSE, strike = FALSE;
-    tt::ComPtr<tt::IUnknown> effect;
-    tt::ComPtr<IDWriteInlineObject> inl;
-    tt::ComPtr<IDWriteTypography> typo;
     BOOL kern = FALSE;                         /* IDWriteTextLayout1 */
     FLOAT lead = 0, trail = 0, min_adv = 0;
     std::vector<DWRITE_FONT_AXIS_VALUE_> axes; /* IDWriteTextLayout4 */
+};
+struct Props : RangeObjects, RangeValues {
+    __attribute__((always_inline)) static bool same_name(const ws &a, const ws &b) { return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * 2); }
     bool same_font(const Props &o) const
     {
-        if (!(coll.get() == o.coll.get() && family == o.family && locale == o.locale && weight == o.weight && style == o.style &&
-              stretch == o.stretch && size == o.size && underline == o.underline && strike == o.strike && effect.get() == o.effect.get() &&
-              inl.get() == o.inl.get() && typo.get() == o.typo.get() && kern == o.kern && lead == o.lead && trail == o.trail && min_adv == o.min_adv &&
-              axes.size() == o.axes.size()))
+        /* the names last: neighbours differ in something cheaper as a rule */
+        if (!(effect.get() == o.effect.get() && size == o.size && weight == o.weight && style == o.style && stretch == o.stretch &&
+              underline == o.underline && strike == o.strike && coll.get() == o.coll.get() && inl.get() == o.inl.get() && typo.get() == o.typo.get() &&
+              kern == o.kern && lead == o.lead && trail == o.trail && min_adv == o.min_adv && axes.size() == o.axes.size() &&
+              same_name(family, o.family) && same_name(locale, o.locale)))
             return false;
         for (size_t i = 0; i < axes.size(); i++)
             if (axes[i].axisTag != o.axes[i].axisTag || axes[i].value != o.axes[i].value) return false;
@@ -453,7 +490,7 @@ struct Span { UINT32 start; Props p; };   /* formatting from start to the next s
 struct Run {
     UINT32 start, len;
     int props;                                /* index into the spans */
-    tt::ComPtr<IDWriteFontFace> face;
+    AppPtr<IDWriteFontFace> face;
     DWRITE_SCRIPT_ANALYSIS_ sa;
     UINT8 level;                              /* for reordering (upright runs of vertical text: even) */
     bool rtl = false;                         /* shaped right to left */
@@ -558,7 +595,7 @@ struct LaidData {
     FLOAT top = 0, height = 0;
     UINT32 max_level = 0;
     int reading = 0, flow = 0;         /* the format's, when the lines were made */
-    tt::ComPtr<IDWriteInlineObject> sign;
+    AppPtr<IDWriteInlineObject> sign;
     DWRITE_TEXT_METRICS_ tm = {};
     FLOAT height_ws = 0;               /* DWRITE_TEXT_METRICS1 */
 };
@@ -589,8 +626,33 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     int mode = 0; FLOAT ppd = 1; DWRITE_MATRIX_ xform = { 1, 0, 0, 1, 0, 0 }; bool has_xform = false;
     std::map<UINT32, Props> spans;
     LaidRef L;                         /* the analysis (under mu) */
-    bool analyzing = false;
 
+    ~TextLayout()
+    {
+        settle();
+        /* the last Release of a program's object may still ask the layout (q1440.effect.layout_Release.Release.GetMetrics), or
+         * take and give back a reference to it: all of them go while it is whole, those too that such a call has set or that
+         * its analysis has taken */
+        AddRef();
+        unsigned c;
+        do {
+            c = changes;
+            dirty = true;
+            {
+                LaidData laid = std::move(*L.get());   /* nobody else has it: Draw holds the layout */
+                auto coll = std::move(fd.coll); auto sign = std::move(fd.sign); auto fallback = std::move(fd.fallback);
+                for (auto it = spans.begin(); it != spans.end(); ) {
+                    UINT32 at = it->first;
+                    { RangeObjects o = std::move(static_cast<RangeObjects &>(it->second)); }
+                    it = spans.upper_bound(at);
+                }
+            }
+            settle();
+        } while (c != changes || !L->spans.empty() || fd.sign || fd.fallback);
+    }
+    /* an analysis that was left half way may have left L as anything: it stays behind */
+    void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
+    __attribute__((noinline, cold)) void WINAPI renew() { mu.aborted = false; dirty = true; new (&L) LaidRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         const GUID *piid = tt_refiid_ptr(iid);
@@ -620,35 +682,86 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         auto it = spans.upper_bound(pos);
         return it == spans.begin() ? spans.begin() : std::prev(it);
     }
-    std::map<UINT32, Props>::iterator split(UINT32 pos)
+    unsigned changes = 0;   /* counts the walks of set_range */
+    /* References to a range's objects, for a copy of it. The program's AddRef (and Release: the copy may have held others)
+     * may change the ranges, as on Windows: so each is taken while the object is in its place, and never during a walk.
+     * false: they have changed, `of` may be gone; what `o` holds by then is not asked for again.
+     * twice: the analysis takes one more for a moment (q1440.effect.GetMetrics.Release) */
+    bool hold(RangeObjects &o, const RangeObjects &of, bool twice = false)
     {
-        if (pos == UINT32_MAX) return spans.end();
-        auto it = span_at(pos);
-        if (it->first == pos) return it;
-        return spans.emplace_hint(std::next(it), pos, it->second);
+        const unsigned c = changes;
+        auto one = [&](auto &p, const auto &q) {
+            if (p.get() != q.get()) { p = ref(q.get()); if (twice) auto again = p; }
+            return c == changes;
+        };
+        return one(o.coll, of.coll) && one(o.effect, of.effect) && one(o.inl, of.inl) && one(o.typo, of.typo);
+    }
+    /* it, a span that begins before pos and goes on after it, ends at pos; nxt: the one after it, o: from hold. The rest of it */
+    std::map<UINT32, Props>::iterator cut(std::map<UINT32, Props>::iterator it, std::map<UINT32, Props>::iterator nxt, UINT32 pos, RangeObjects &o)
+    {
+        return spans.emplace_hint(nxt, std::piecewise_construct, std::forward_as_tuple(pos),
+            std::forward_as_tuple(std::move(o), static_cast<const RangeValues &>(it->second)));
     }
     /* the spans cover [0, ~0u): formatting set past the end of the text is kept (the getters return it),
-     * the rest of that is the format's */
-    template <class F> HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply)
+     * the rest of that is the format's.
+     * What a program's AddRef changes meanwhile comes first, then this call (q1440.effect.SetDrawingEffect.AddRef and
+     * SetFontSize_part_of_the_range.AddRef): `ready` and the cuts take their references until none of them changed the
+     * ranges, then the walk calls nobody. The Releases come after the lock. (always_inline: each has one caller) */
+    template <class F, class R> __attribute__((always_inline)) HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply, R ready)
     {
+        std::optional<RangeObjects> o0, o1;                        /* for the cuts */
+        std::map<UINT32, Props>::node_type gone[2];                /* the spans that go away; more than two are rare */
+        std::optional<std::vector<std::map<UINT32, Props>::node_type>> more;
+        size_t ngone = 0;
         LockGuard g(mu);
         if (r.length > UINT32_MAX - r.startPosition) return E_INVALIDARG;
         if (!r.length) return S_OK;
-        UINT32 end = r.startPosition + r.length;
-        auto i0 = split(r.startPosition);
-        auto i1 = split(end);
-        for (auto it = i0; it != i1; ++it) apply(it->second);
+        const UINT32 start = r.startPosition, end = start + r.length;
+        std::map<UINT32, Props>::iterator i0, i0n, i1;   /* the span that holds start, the next one, the span that holds end */
+        bool one = true;                                  /* the range is in one span */
+        for (unsigned c = changes - 1; c != changes; ) {
+            c = changes;
+            i0 = span_at(start);
+            i0n = std::next(i0);
+            one = i0n == spans.end() || i0n->first >= end;
+            if (!one) i1 = end == UINT32_MAX ? spans.end() : span_at(end);
+            else i1 = (i0n == spans.end() ? end == UINT32_MAX : i0n->first == end) ? i0n : i0;
+            if (i0->first != start && !hold(o0 ? *o0 : o0.emplace(), i0->second)) continue;
+            if (i1 != spans.end() && i1->first != end && !hold(o1 ? *o1 : o1.emplace(), i1->second)) continue;
+            ready(i0, one ? i0 : i1, end);
+        }
+        changes++;
+        if (start < len() || (len() == 0 && start == 0)) dirty = true;
+        if (i0->first != start) { bool both = i0 == i1; i0 = cut(i0, i0n, start, *o0); if (both) i1 = i0; }
+        if (i1 != spans.end() && i1->first != end) i1 = cut(i1, one ? i0n : std::next(i1), end, *o1);
+        if (one) apply(i0->second);
+        else for (auto it = i0; it != i1; ++it) apply(it->second);
         /* coalesce adjacent identical spans across the modified range and its boundaries */
         auto cur = (i0 != spans.begin()) ? std::prev(i0) : i0;
-        auto lim = (i1 != spans.end()) ? std::next(i1) : spans.end();
-        while (cur != lim) {
+        for (bool last = false; !last;) {   /* i1 is the last one looked at */
             auto nxt = std::next(cur);
-            if (nxt == lim) break;
-            if (nxt->second.same_font(cur->second)) spans.erase(nxt);
-            else cur = nxt;
+            if (nxt == spans.end()) break;
+            last = nxt == i1;
+            if (nxt->second.same_font(cur->second)) {
+                if (ngone < 2) gone[ngone++] = spans.extract(nxt);
+                else (more ? *more : more.emplace()).push_back(spans.extract(nxt));
+            } else cur = nxt;
         }
-        if (r.startPosition < len() || (len() == 0 && r.startPosition == 0)) dirty = true;
         return S_OK;
+    }
+    template <class F> __attribute__((always_inline)) HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply) { return set_range(r, apply, [](auto, auto, UINT32) {}); }
+    /* an object for the range */
+    template <class T> __attribute__((always_inline)) HRESULT set_object(DWRITE_TEXT_RANGE_ r, AppPtr<T> RangeObjects::*m, T *o)
+    {
+        AppPtr<T> one;   /* a reference for each span, then what the span had; more than one is rare: no memory for it */
+        std::optional<std::vector<AppPtr<T>>> more;
+        size_t have = 0, used = 0;
+        return set_range(r, [&](Props &p) { (p.*m).swap(used ? (*more)[used - 1] : one); used++; }, [&](auto i0, auto i1, UINT32 end) __attribute__((always_inline)) {
+            const unsigned c = changes;
+            size_t n = 1;
+            if (i0 != i1) for (auto it = std::next(i0); it != spans.end() && it->first < end; ++it) n++;
+            for (; have < n && c == changes; have++) { if (!have) one = ref(o); else (more ? *more : more.emplace()).push_back(ref(o)); }
+        });
     }
     /* the value at pos and the unified formatting run containing it (to ~0u when it runs to the end, as on Windows) */
     const Props &get_range(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
@@ -662,21 +775,22 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* ---------------- IDWriteTextLayout: formatting */
     HRESULT WINAPI TT_NOSP SetMaxWidth(FLOAT w) override { LockGuard g(mu); if (!(w >= 0)) return E_INVALIDARG; maxw = w; relayout = true; return S_OK; }
     HRESULT WINAPI TT_NOSP SetMaxHeight(FLOAT h) override { LockGuard g(mu); if (!(h >= 0)) return E_INVALIDARG; maxh = h; relayout = true; return S_OK; }
-    HRESULT WINAPI SetFontCollection(IDWriteFontCollection *c, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.coll = ref(c); }); }
-    HRESULT WINAPI SetFontFamilyName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override { if (!name) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.family = W(name); }); }
+    HRESULT WINAPI SetFontCollection(IDWriteFontCollection *c, DWRITE_TEXT_RANGE_ r) override { return set_object(r, &Props::coll, c); }
+    HRESULT WINAPI SetFontFamilyName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override { if (!name) return E_INVALIDARG; ws n = W(name); return set_range(r, [&](Props &p) { p.family = n; }); }
     HRESULT WINAPI SetFontWeight(int w, DWRITE_TEXT_RANGE_ r) override { if (!valid_weight(w)) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.weight = w; }); }
     HRESULT WINAPI SetFontStyle(int s, DWRITE_TEXT_RANGE_ r) override { if (!valid_style(s)) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.style = s; }); }
     HRESULT WINAPI SetFontStretch(int s, DWRITE_TEXT_RANGE_ r) override { if (!valid_stretch(s)) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.stretch = s; }); }
     HRESULT WINAPI SetFontSize(FLOAT s, DWRITE_TEXT_RANGE_ r) override { if (!(s > 0)) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.size = s; }); }
     HRESULT WINAPI SetUnderline(BOOL u, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.underline = u != 0; }); }
     HRESULT WINAPI SetStrikethrough(BOOL s, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.strike = s != 0; }); }
-    HRESULT WINAPI SetDrawingEffect(tt::IUnknown *e, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.effect = ref(e); }); }
-    HRESULT WINAPI SetInlineObject(IDWriteInlineObject *o, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.inl = ref(o); }); }
-    HRESULT WINAPI SetTypography(IDWriteTypography *t, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.typo = ref(t); }); }
+    HRESULT WINAPI SetDrawingEffect(tt::IUnknown *e, DWRITE_TEXT_RANGE_ r) override { return set_object(r, &Props::effect, e); }
+    HRESULT WINAPI SetInlineObject(IDWriteInlineObject *o, DWRITE_TEXT_RANGE_ r) override { return set_object(r, &Props::inl, o); }
+    HRESULT WINAPI SetTypography(IDWriteTypography *t, DWRITE_TEXT_RANGE_ r) override { return set_object(r, &Props::typo, t); }
     HRESULT WINAPI SetLocaleName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override
     {
-        if (!name || tt_wcslen(name) >= 85 /* LOCALE_NAME_MAX_LENGTH */) return E_INVALIDARG;
-        return set_range(r, [&](Props &p) { p.locale = lower_locale(name); });
+        ws l;
+        if (!name || !read_locale(name, l)) return E_INVALIDARG;
+        return set_range(r, [&](Props &p) { p.locale = l; });
     }
     FLOAT WINAPI TT_NOSP GetMaxWidth() override { LockGuard g(mu); return maxw; }
     FLOAT WINAPI TT_NOSP GetMaxHeight() override { LockGuard g(mu); return maxh; }
@@ -684,8 +798,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { LockGuard g(mu);
         if (!c) return E_INVALIDARG;
         const Props &p = get_range(pos, r);
-        *c = p.coll ? p.coll.get() : dwrite_system_collection();
-        (*c)->AddRef();
+        *c = addref(p.coll ? p.coll.get() : dwrite_system_collection());
         return S_OK;
     }
     HRESULT WINAPI GetFontFamilyNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
@@ -711,22 +824,19 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     HRESULT WINAPI GetDrawingEffect(UINT32 pos, tt::IUnknown **e, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!e) return E_INVALIDARG;
-        *e = get_range(pos, r).effect.get();
-        if (*e) (*e)->AddRef();
+        *e = addref(get_range(pos, r).effect.get());
         return S_OK;
     }
     HRESULT WINAPI GetInlineObject(UINT32 pos, IDWriteInlineObject **o, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!o) return E_INVALIDARG;
-        *o = get_range(pos, r).inl.get();
-        if (*o) (*o)->AddRef();
+        *o = addref(get_range(pos, r).inl.get());
         return S_OK;
     }
     HRESULT WINAPI GetTypography(UINT32 pos, IDWriteTypography **t, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!t) return E_INVALIDARG;
-        *t = get_range(pos, r).typo.get();
-        if (*t) (*t)->AddRef();
+        *t = addref(get_range(pos, r).typo.get());
         return S_OK;
     }
     HRESULT WINAPI GetLocaleNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
@@ -739,14 +849,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { LockGuard g(mu); if (!name) return E_INVALIDARG; return copy_out(get_range(pos, r).locale, name, size); }
 
     /* ---------------- analysis */
-    bool rtl_para() const { return fd.reading == 1; }
+    /* (the direction L is made for: the program's objects may set another meanwhile) */
+    bool rtl_para() const { return L->reading == 1; }
     /* vertical text is laid out as horizontal lines (u along a line, v across the lines) and turned onto the page */
-    bool vert() const { return fd.reading >= 2; }
+    bool vert() const { return L->reading >= 2; }
     FLOAT line_max() const { return vert() ? maxh : maxw; }   /* the box along the lines */
     FLOAT para_max() const { return vert() ? maxw : maxh; }   /* and across them */
     void font_metrics(Run &r, FLOAT size)
     {
-        DWRITE_FONT_METRICS_ m; { tt::AppCall app; r.face->GetMetrics(&m); }
+        DWRITE_FONT_METRICS_ m; { tt::CallOut app; r.face->GetMetrics(&m); }
         FLOAT s = size / (m.designUnitsPerEm ? m.designUnitsPerEm : 2048);
         r.ascent = m.ascent * s; r.descent = m.descent * s; r.gap = m.lineGap * s; r.cap_height = m.capHeight * s;
         r.ul_pos = -m.underlinePosition * s; r.ul_thick = m.underlineThickness * s;
@@ -758,7 +869,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (p.inl) {
             DWRITE_INLINE_OBJECT_METRICS_ m = {};
             HRESULT ihr;
-            { tt::AppCall app; ihr = p.inl->GetMetrics(&m); }
+            { tt::CallOut app; ihr = p.inl->GetMetrics(&m); }
             if (FAILED(ihr)) m = {};
             r.inline_obj = true; r.obj_width = m.width; r.obj_baseline = m.baseline;
             r.ascent = m.baseline; r.descent = m.height - m.baseline;
@@ -775,7 +886,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         DWRITE_TYPOGRAPHIC_FEATURES_ tf = { NULL, 0 }; const DWRITE_TYPOGRAPHIC_FEATURES_ *tfp = &tf; UINT32 tlen = r.len;
         if (p.kern) feats.push_back({ 0x6e72656b /* 'kern' */, 1 });   /* first: the range's typography may turn it off again */
         if (p.typo)
-            for (UINT32 i = 0, n = p.typo->GetFontFeatureCount(); i < n; i++) { DWRITE_FONT_FEATURE_ f; if (!p.typo->GetFontFeature(i, &f)) feats.push_back(f); }
+        {
+            UINT32 n;
+            { tt::CallOut app; n = p.typo->GetFontFeatureCount(); }
+            for (UINT32 i = 0; i < n; i++) {
+                DWRITE_FONT_FEATURE_ f = {}; HRESULT fhr;
+                { tt::CallOut app; fhr = p.typo->GetFontFeature(i, &f); }
+                if (!fhr) feats.push_back(f);
+            }
+        }
         tf = { feats.data(), (UINT32)feats.size() };
         UINT32 nf = feats.empty() ? 0 : 1;
         UINT32 max = r.len * 3 / 2 + 16, count = 0;
@@ -828,7 +947,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     void relayout_lines()
     {
         if (L.shared()) L.reset(new Laid(static_cast<const LaidData &>(*L.get())));   /* being drawn: lay out a copy */
-        L->reading = fd.reading; L->flow = fd.flow; L->sign = fd.sign;
+        L->sign = fd.sign;
         L->lines.clear();
         for (Cluster &c : L->cl) c.width = c.natural;   /* tabs and justification change widths in place */
         break_lines();
@@ -838,29 +957,59 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
      * spacing only the lines (runs and clusters are kept) */
     /* under mu. A call from the program while the analysis runs (an inline object's or the trimming
      * sign's GetMetrics asking the layout) fails rather than read a half-made analysis; changes made
-     * meanwhile mark it out of date again. */
+     * meanwhile mark it out of date again. The AddRef and Release for the ranges come before that: they may ask the layout
+     * (q1440.effect.GetMetrics.AddRef.GetMetrics). */
     HRESULT analyze()
     {
-        if (analyzing) return E_NOT_VALID_STATE_;
-        if ((fd.reading >= 2) == (fd.flow < 2)) return DWRITE_E_FLOWDIRECTIONCONFLICTS;   /* lines must cross the flow */
-        if (!dirty && !relayout) return S_OK;
-        bool all = dirty;
+        if (mu.analyzing) return E_NOT_VALID_STATE_;
+        settle();
+        if (conflict()) return DWRITE_E_FLOWDIRECTIONCONFLICTS;
+        return !dirty && !relayout ? S_OK : analyze_changed();
+    }
+    bool conflict() const { return (fd.reading >= 2) == (fd.flow < 2); }   /* lines must cross the flow */
+    /* WINAPI: else the callers save XMM6 to 15, also when nothing has changed */
+    __attribute__((noinline)) HRESULT WINAPI analyze_changed()
+    {
+        const bool all = dirty;
+        std::vector<Span> now;
+        if (all) {   /* the program may do anything in here, an analysis of its own too */
+            if (!L.shared()) now.swap(L->spans);
+            now.clear();
+            copy_ranges(now);
+            settle();
+            if (conflict()) { dirty = true; return DWRITE_E_FLOWDIRECTIONCONFLICTS; }
+        }
         dirty = relayout = false;
-        analyzing = true;
+        mu.analyzing = mu.depth;
         HRESULT hr = S_OK;
-        if (all) hr = analyze_all();
+        if (all) hr = analyze_all(now);
         else relayout_lines();
-        analyzing = false;
+        mu.analyzing = 0;
         if (hr) dirty = true;
         return hr;
     }
-    HRESULT analyze_all()
+    /* The ranges with references to their objects, one after the other, each with the values it has before its AddRef: a
+     * change that an AddRef or Release makes meanwhile counts from the next range on, and is taken as seen, as on Windows
+     * (q1440.effect.GetMetrics.AddRef and .Release, SetFontSize_40 and SetFontFamilyName) */
+    void copy_ranges(std::vector<Span> &now)
+    {
+        now.reserve(spans.size());
+        for (UINT32 at = 0, next; ; at = next) {
+            auto it = span_at(at), after = std::next(it);
+            next = after == spans.end() ? 0 : after->first;
+            Span &s = now.emplace_back();
+            s.start = at; static_cast<RangeValues &>(s.p) = it->second;
+            while (!hold(s.p, it->second, true)) it = span_at(at);
+            if (!next) break;
+        }
+    }
+    HRESULT analyze_all(std::vector<Span> &now)
     {
         if (L.shared()) L.reset(new Laid());   /* being drawn: analyse into a new one */
+        L->reading = fd.reading; L->flow = fd.flow;
+        AppPtr<IDWriteFontFallback> own_fallback = fd.fallback;   /* the program's code it calls may take it from the format */
         L->runs.clear(); L->cl.clear(); L->lines.clear(); L->max_level = 0;
-        L->spans.clear();
-        L->spans.reserve(spans.size());
-        for (const auto &kv : spans) L->spans.push_back({ kv.first, kv.second });
+        L->spans = std::move(now);
         UINT32 n = len();
         Analysis a; AnalysisSink sink; sink.a = &a;
         /* the analyzer's bidi takes BOTTOM_TO_TOP as RTL; a layout's bottom-to-top lines are LTR text turned (rtl_para) */
@@ -876,7 +1025,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }
         a.rtl.resize(n); a.side.assign(n, 0); a.angle.assign(n, 0);
         for (UINT32 i = 0; i < n; i++) a.rtl[i] = a.level[i] & 1;
-        if (n && fd.reading == 3) a.angle.assign(n, 3);   /* bottom to top: everything turns a quarter left, as on a book's spine */
+        if (n && L->reading == 3) a.angle.assign(n, 3);   /* bottom to top: everything turns a quarter left, as on a book's spine */
         else if (n && vert()) {   /* upright and turned runs, their reordering levels (the analyzer is ours: TextAnalyzer) */
             a.vorient = fd.vorient;
             HRESULT hr = static_cast<DWriteTextAnalyzer2 *>(an)->AnalyzeVerticalGlyphOrientation(&a, 0, n, &sink);
@@ -884,7 +1033,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }
         for (UINT32 l : a.level) L->max_level = std::max<UINT32>(L->max_level, l);
         /* runs: script, level, formatting and font changes */
-        struct Pick { const Props *p; tt::ComPtr<IDWriteFontFace> face; };
+        struct Pick { const Props *p; AppPtr<IDWriteFontFace> face; };
         std::vector<Pick> prim, mru;   /* primary faces per request; fallback faces used last, most recent first */
         std::vector<UINT32> missing;   /* characters no font has */
         auto same_req = [](const Props &x, const Props &y) {
@@ -920,53 +1069,52 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             }
             if (s0 >= s1) continue;
             IDWriteFontCollection *coll = p.coll ? p.coll.get() : dwrite_system_collection();
-            tt::ComPtr<IDWriteFontFace> primary;
+            AppPtr<IDWriteFontFace> primary;
             for (const Pick &k : prim) if (same_req(*k.p, p)) { primary = k.face; break; }
-            if (!primary) { primary = tt::ComPtr<IDWriteFontFace>(face_for(coll, p.family, p.weight, p.style, p.stretch, 0)); prim.push_back({ &p, primary }); }
-            tt::ComPtr<IDWriteFontFace> fb_face;   /* the format fallback's last answer, good up to fb_end */
+            if (!primary) { primary = AppPtr<IDWriteFontFace>(face_for(coll, p.family, p.weight, p.style, p.stretch, 0)); prim.push_back({ &p, primary }); }
+            AppPtr<IDWriteFontFace> fb_face;   /* the format fallback's last answer, good up to fb_end */
             FLOAT fb_em = 0; UINT32 fb_end = s0;
             for (UINT32 i = s0; i < s1;) {
                 /* the face for the character at i (marks and joiners stay with their base) */
                 UINT32 cp = cp_at(text, i);
-                tt::ComPtr<IDWriteFontFace> face = primary;
+                IDWriteFontFace *face = primary.get();
                 FLOAT em = p.size;
-                UINT16 g = 0;
-                if (primary) primary->GetGlyphIndices(&cp, 1, &g);
+                UINT16 g = face ? glyph_of(face, cp) : 0;
                 bool control = cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x2028 || cp == 0x2029;
                 bool fallback = !g && !control && !(cp >= 0x200B && cp <= 0x200F) && !(cp >= 0xFE00 && cp <= 0xFE0F);
-                if (fallback && fd.fallback) {   /* the format's fallback replaces the system's */
+                if (fallback && own_fallback) {   /* the format's fallback replaces the system's */
                     fallback = false;
                     if (i >= fb_end) {   /* each CreateFontFace makes a new face, and runs join only on the same face */
                         UINT32 mapped = 0; IDWriteFont *font = NULL; FLOAT scale = 1;
-                        fd.fallback->MapCharacters(&a, i, s1 - i, coll, (const WCHAR *)p.family.c_str(), p.weight, p.style, p.stretch, &mapped, &font, &scale);
-                        fb_face = tt::ComPtr<IDWriteFontFace>(); fb_em = p.size; fb_end = i + std::min(mapped, s1 - i);
+                        { tt::CallOut app; own_fallback->MapCharacters(&a, i, s1 - i, coll, (const WCHAR *)p.family.c_str(), p.weight, p.style, p.stretch, &mapped, &font, &scale); }
+                        fb_face = AppPtr<IDWriteFontFace>(); fb_em = p.size; fb_end = i + std::min(mapped, s1 - i);
                         if (font) {
                             IDWriteFontFace *ff = NULL;
-                            if (!font->CreateFontFace(&ff) && ff) { fb_face = tt::ComPtr<IDWriteFontFace>(ff); if (scale > 0 && isfinite(scale)) fb_em = p.size * scale; }
-                            font->Release();
+                            HRESULT fhr;
+                            { tt::CallOut app; fhr = font->CreateFontFace(&ff); }
+                            if (!fhr && ff) { fb_face = AppPtr<IDWriteFontFace>(ff); if (scale > 0 && isfinite(scale)) fb_em = p.size * scale; }
+                            release(font);
                         }
                     }
-                    if (fb_face) { face = fb_face; em = fb_em; }
+                    if (fb_face) { face = fb_face.get(); em = fb_em; }
                 }
                 if (fallback && std::find(missing.begin(), missing.end(), cp) == missing.end()) {
-                    face = tt::ComPtr<IDWriteFontFace>();
+                    face = NULL;
                     for (size_t k = 0; k < mru.size(); k++) {   /* a fallback face this layout already uses */
-                        UINT16 g2 = 0;
-                        if (!same_req(*mru[k].p, p) || mru[k].face->GetGlyphIndices(&cp, 1, &g2) || !g2) continue;
-                        face = mru[k].face;
+                        if (!same_req(*mru[k].p, p) || !glyph_of(mru[k].face.get(), cp)) continue;
+                        face = mru[k].face.get();
                         std::rotate(mru.begin(), mru.begin() + (long)k, mru.begin() + (long)k + 1);
                         break;
                     }
                     if (!face) {
-                        tt::ComPtr<IDWriteFontFace> f(face_for(coll, p.family, p.weight, p.style, p.stretch, cp, p.locale));
-                        UINT16 g2 = 0;
-                        if (f && !f->GetGlyphIndices(&cp, 1, &g2) && g2) {
-                            face = f;
+                        AppPtr<IDWriteFontFace> f(face_for(coll, p.family, p.weight, p.style, p.stretch, cp, p.locale));
+                        if (f && glyph_of(f.get(), cp)) {
+                            face = f.get();   /* mru keeps it */
                             mru.insert(mru.begin(), { &p, f });
                             if (mru.size() > 8) mru.pop_back();
                         } else if (missing.size() < 64) missing.push_back(cp);
                     }
-                    if (!face) face = primary;
+                    if (!face) face = primary.get();
                 }
                 /* a range that splits a surrogate pair takes its halves apart */
                 UINT32 step = cp > 0xFFFF && i + 2 <= s1 ? 2 : 1;
@@ -974,13 +1122,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 bool same = last && last->start + last->len == i && last->props == (int)si && last->sa.script == a.script[i].script &&
                             last->sa.shapes == a.script[i].shapes && last->level == a.level[i] && last->rtl == (a.rtl[i] != 0) &&
                             last->side == (a.side[i] != 0) && last->angle == a.angle[i];
-                bool joins = same && ((last->face.get() == face.get() && last->em == em) || (control && last->face));
+                bool joins = same && ((last->face.get() == face && last->em == em) || (control && last->face));
                 /* combining marks and joiners keep their base's face */
                 if (!joins && same && (cp == 0x200D || cp == 0x200C || (cp >= 0x300 && cp < 0x370) || (cp >= 0xFE00 && cp <= 0xFE0F)))
                     joins = true;
                 if (joins) last->len += step;
                 else {
-                    Run r; r.start = i; r.len = step; r.props = (int)si; r.face = face; r.sa = a.script[i]; r.level = a.level[i];
+                    Run r; r.start = i; r.len = step; r.props = (int)si; r.face = ref(face); r.sa = a.script[i]; r.level = a.level[i];
                     r.rtl = a.rtl[i]; r.side = a.side[i]; r.angle = a.angle[i]; r.em = em;
                     L->runs.push_back(std::move(r));
                 }
@@ -998,7 +1146,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             Run &r = L->runs[ri];
             if (r.inline_obj) {
                 int before = DWRITE_BREAK_MAY_NOT, after = DWRITE_BREAK_MAY_NOT;
-                if (FAILED(L->spans[r.props].p.inl->GetBreakConditions(&before, &after)))
+                HRESULT bhr;
+                { tt::CallOut app; bhr = L->spans[r.props].p.inl->GetBreakConditions(&before, &after); }
+                if (FAILED(bhr))
                     before = after = DWRITE_BREAK_MAY_NOT;
                 if (!L->cl.empty()) L->cl.back().can_wrap = combine(L->cl.back().can_wrap ? DWRITE_BREAK_CAN : DWRITE_BREAK_MAY_NOT, before) != DWRITE_BREAK_MAY_NOT;
                 bool all_ws = r.len > 0;
@@ -1049,11 +1199,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     void empty_line_metrics(FLOAT *asc, FLOAT *desc, FLOAT *gap)
     {
         *asc = *desc = *gap = 0;
-        const Props &p = span_at(len() ? len() - 1 : 0)->second;
+        const Props &p = L->spans.front().p;   /* (there is no text) */
         IDWriteFontCollection *coll = p.coll ? p.coll.get() : dwrite_system_collection();
         IDWriteFontFace *f = face_for(coll, p.family, p.weight, p.style, p.stretch, 0);
         if (!f) return;
-        Run r; r.face = tt::ComPtr<IDWriteFontFace>(f);
+        Run r; r.face = AppPtr<IDWriteFontFace>(f);
         font_metrics(r, p.size);
         *asc = r.ascent; *desc = r.descent; *gap = r.gap;
         if (vert()) *asc = *desc = (r.ascent + r.descent) / 2;   /* centred, as shape_run's runs */
@@ -1147,8 +1297,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         auto bearing = [&](UINT32 k, UINT32 g, bool left_side) -> FLOAT {
             const Run &r = runs[cl[k].run];
             DWRITE_GLYPH_METRICS_ gm; DWRITE_FONT_METRICS_ fm;
-            if (r.face->GetDesignGlyphMetrics(&r.glyphs[g], 1, &gm, r.side)) return 0;
-            r.face->GetMetrics(&fm);
+            { tt::CallOut app; if (r.face->GetDesignGlyphMetrics(&r.glyphs[g], 1, &gm, r.side)) return 0; }
+            { tt::CallOut app; r.face->GetMetrics(&fm); }
             INT32 b = r.side ? (left_side ? gm.topSideBearing : gm.bottomSideBearing) : (left_side ? gm.leftSideBearing : gm.rightSideBearing);
             return b * r.em / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
         };
@@ -1255,13 +1405,32 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         to_page(d, nullptr, m.left + m.width, m.top + m.height, &x1, &y1);
         m.left = std::min(x0, x1); m.top = std::min(y0, y1); m.width = fabsf(x1 - x0); m.height = fabsf(y1 - y0);
     }
+    /* While an inline object or the trimming sign is asked, it may change the layout and ask it again: outside an analysis
+     * that makes a new L. The caller still reads this one, so it comes back, and the next call sees to the change. */
+    struct KeepLaid {
+        TextLayout &t; Laid *p;
+        explicit KeepLaid(TextLayout &l) : t(l), p(l.L.get()) { p->refs.fetch_add(1, std::memory_order_relaxed); }
+        ~KeepLaid()
+        {
+            if (__builtin_expect(t.mu.aborted || t.L.get() != p, 0)) bring_back();
+            p->refs.fetch_sub(1, std::memory_order_relaxed);   /* never the last: the layout has one */
+        }
+        /* with this reference still on p: the last Release of an object that only the new L holds may change the layout and
+         * ask it once more, and that must not analyse in p */
+        __attribute__((noinline, cold)) void bring_back()
+        {
+            t.settle();
+            while (t.L.get() != p) { t.dirty = true; p->refs.fetch_add(1, std::memory_order_relaxed); t.L.reset(p); }
+        }
+        KeepLaid(const KeepLaid &) = delete;
+        KeepLaid &operator=(const KeepLaid &) = delete;
+    };
     /* the trimming sign's width */
     FLOAT sign_width()
     {
-        tt::ComPtr<IDWriteInlineObject> s = fd.sign;   /* its GetMetrics may call SetTrimming and drop fd.sign */
-        if (!s) return 0;
+        if (!L->sign) return 0;
         DWRITE_INLINE_OBJECT_METRICS_ m = {};
-        s->GetMetrics(&m);
+        { KeepLaid keep(*this); tt::CallOut app; L->sign->GetMetrics(&m); }
         return m.width;
     }
     void trim_line(Line &l, bool more)
@@ -1284,7 +1453,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             while (end > l.c0 + 1 && cl[end - 1].ws) end--;
         }
         l.visible_end = end; l.trimmed = true;
-        l.sign = (end < orig_end || more) && (bool)fd.sign;
+        l.sign = (end < orig_end || more) && (bool)L->sign;
     }
     void trim()
     {
@@ -1397,6 +1566,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT ox, FLOAT oy) override
     {
         if (!r) return E_INVALIDARG;
+        AddRef();   /* the renderer may release the program's last reference */
+        tt::ComPtr<TextLayout> self(this);
         HRESULT hr;
         Laid *held;
         {
@@ -1413,9 +1584,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         FLOAT &top = L->top;
         auto &spans = L->spans;
         BOOL nosnap = FALSE;
-        { tt::AppCall app; r->IsPixelSnappingDisabled(ctx, &nosnap); }
+        { tt::CallOut app; r->IsPixelSnappingDisabled(ctx, &nosnap); }
         DWRITE_MATRIX_ m = { 1, 0, 0, 1, 0, 0 }; FLOAT dpp = 1;
-        if (!nosnap) { tt::AppCall app; r->GetCurrentTransform(ctx, &m); r->GetPixelsPerDip(ctx, &dpp); }
+        if (!nosnap) { tt::CallOut app; r->GetCurrentTransform(ctx, &m); r->GetPixelsPerDip(ctx, &dpp); }
         /* whole device pixels for baselines (diagonal or anti-diagonal transforms, matching Windows) */
         auto snap = [&](FLOAT y) -> FLOAT {
             if (nosnap || !(dpp > 0.0f)) return y;
@@ -1442,7 +1613,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         bool vertical = reading >= 2;
         int base_angle = reading == 3 ? 3 /* 270 */ : 1 /* 90: the lines' direction on the page */;
         tt::ComPtr<IDWriteTextRenderer1> r1;
-        if (vertical) { void *p1 = NULL; HRESULT qhr; { tt::AppCall app; qhr = r->QueryInterface(IID_IDWriteTextRenderer1, &p1); } if (qhr == S_OK && p1) r1 = tt::ComPtr<IDWriteTextRenderer1>(static_cast<IDWriteTextRenderer1 *>(p1)); }
+        if (vertical) { void *p1 = NULL; HRESULT qhr; { tt::CallOut app; qhr = r->QueryInterface(IID_IDWriteTextRenderer1, &p1); } if (qhr == S_OK && p1) r1 = tt::ComPtr<IDWriteTextRenderer1>(static_cast<IDWriteTextRenderer1 *>(p1)); }
         const Line *cur = nullptr;
         auto page = [&](FLOAT u, FLOAT v, FLOAT *x, FLOAT *y) { to_page(*L.get(), cur, u, v, x, y); *x += ox; *y += oy; };
         /* a box's top left corner on the page */
@@ -1451,9 +1622,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             *x = std::min(*x, x1); *y = std::min(*y, y1);
         };
         auto inline_obj = [&](FLOAT u, FLOAT v, FLOAT w, FLOAT h, IDWriteInlineObject *o, BOOL rtl, tt::IUnknown *e) -> HRESULT {
-            if (!vertical) { tt::AppCall app; return r->DrawInlineObject(ctx, ox + u, v, o, FALSE, rtl, e); }
+            if (!vertical) { tt::CallOut app; return r->DrawInlineObject(ctx, ox + u, v, o, FALSE, rtl, e); }
             FLOAT x, y; page_box(u, v, w, h, &x, &y);
-            tt::AppCall app;
+            tt::CallOut app;
             return r1 ? r1->DrawInlineObject(ctx, x, y, base_angle, o, FALSE, rtl, e) : r->DrawInlineObject(ctx, x, y, o, FALSE, rtl, e);
         };
         for (const Line &l : lines) {
@@ -1502,11 +1673,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                         run.side, (UINT32)(grtl ? s.level | 1 : s.level)
                     };
                     DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)lloc.c_str(), (const WCHAR *)text.data() + t0, t1 - t0, cmap.data(), t0 };
-                    if (!vertical) { tt::AppCall app; hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get()); }
+                    if (!vertical) { tt::CallOut app; hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get()); }
                     else {
                         FLOAT x, y;
                         page(grtl != against ? s.x + s.width : s.x, vb + (against ? -run.shift : run.shift), &x, &y);
-                        tt::AppCall app;
+                        tt::CallOut app;
                         hr = r1 ? r1->DrawGlyphRun(ctx, x, y, run.angle, mode, &gr, &desc, p.effect.get()) : r->DrawGlyphRun(ctx, x, y, mode, &gr, &desc, p.effect.get());
                     }
                     if (FAILED(hr)) return hr;
@@ -1540,11 +1711,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     sj++;
                 }
                 DWRITE_UNDERLINE_ u = { w, run.ul_thick, run.ul_pos, run.cap_height, vertical ? reading : rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
-                if (!vertical) { tt::AppCall app; hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, &u, p.effect.get()); }
+                if (!vertical) { tt::CallOut app; hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, &u, p.effect.get()); }
                 else {   /* along the line from its start on the page */
                     FLOAT x, y;
                     page(s.x, vb + run.shift, &x, &y);
-                    tt::AppCall app;
+                    tt::CallOut app;
                     hr = r1 ? r1->DrawUnderline(ctx, x, y, base_angle, &u, p.effect.get()) : r->DrawUnderline(ctx, x, y, &u, p.effect.get());
                 }
                 if (FAILED(hr)) return hr;
@@ -1569,11 +1740,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     sj++;
                 }
                 DWRITE_STRIKETHROUGH_ st = { w, run.st_thick, run.st_pos, vertical ? reading : rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
-                if (!vertical) { tt::AppCall app; hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, &st, p.effect.get()); }
+                if (!vertical) { tt::CallOut app; hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, &st, p.effect.get()); }
                 else {
                     FLOAT x, y;
                     page(s.x, vb + run.shift, &x, &y);
-                    tt::AppCall app;
+                    tt::CallOut app;
                     hr = r1 ? r1->DrawStrikethrough(ctx, x, y, base_angle, &st, p.effect.get()) : r->DrawStrikethrough(ctx, x, y, &st, p.effect.get());
                 }
                 if (FAILED(hr)) return hr;
@@ -1581,7 +1752,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             }
             if (l.sign && L->sign) {
                 DWRITE_INLINE_OBJECT_METRICS_ sm = {};
-                { tt::AppCall app; L->sign->GetMetrics(&sm); }
+                { tt::CallOut app; L->sign->GetMetrics(&sm); }
                 hr = inline_obj(l.sign_x, vertical ? vb - sm.baseline : by - sm.baseline, sm.width, sm.height, L->sign.get(), reading == 1, NULL);
                 if (FAILED(hr)) return hr;
             }
@@ -1693,9 +1864,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) override
     { LockGuard g(mu);
         if (!m) return E_INVALIDARG;
-        DWRITE_TEXT_METRICS_ tm;
-        HRESULT hr = GetMetrics(&tm);
+        HRESULT hr = analyze();
         if (hr) return hr;
+        const DWRITE_TEXT_METRICS_ &tm = L->tm;
         auto &runs = L->runs;
         auto &lines = L->lines;
         auto &spans = L->spans;
@@ -1714,7 +1885,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (run.inline_obj) {
                     DWRITE_OVERHANG_METRICS_ iom = {};
                     /* Win11 26100 ignores GetOverhangMetrics' HRESULT (layout.c:1199); iom stays zeroed if untouched */
-                    if (spans[run.props].p.inl) (void)spans[run.props].p.inl->GetOverhangMetrics(&iom);
+                    if (spans[run.props].p.inl) { KeepLaid keep(*this); tt::CallOut app; (void)spans[run.props].p.inl->GetOverhangMetrics(&iom); }
                     FLOAT iy = ly + l.baseline - run.obj_baseline;
                     FLOAT ih = run.ascent + run.descent;
                     add_box(s.x - iom.left, iy - iom.top, s.x + run.obj_width + iom.right, iy + ih + iom.bottom);
@@ -1723,11 +1894,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 }
             }
         }
-        if (have_ink && !vert()) {
-            *m = { -ink_l, -ink_t, ink_r - maxw, ink_b - maxh };
+        if (have_ink && L->reading < 2) {   /* the box and direction these lines were made for: the objects may have set others */
+            *m = { -ink_l, -ink_t, ink_r - tm.layoutWidth, ink_b - tm.layoutHeight };
             return S_OK;
         }
-        *m = { -tm.left, -tm.top, tm.left + tm.width - maxw, tm.top + tm.height - maxh };
+        *m = { -tm.left, -tm.top, tm.left + tm.width - tm.layoutWidth, tm.top + tm.height - tm.layoutHeight };
         return S_OK;
     }
     HRESULT WINAPI GetClusterMetrics(DWRITE_CLUSTER_METRICS_ *m, UINT32 max, UINT32 *count) override
@@ -1971,10 +2142,13 @@ HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c,
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!family || !locale || !(size > 0) || !valid_weight(weight) || !valid_style(style) || !valid_stretch(stretch)) return E_INVALIDARG;
+    ws loc;
+    if (!read_locale(locale, loc)) return E_INVALIDARG;
     auto *f = new (std::nothrow) TextFormat();
     if (!f) return E_OUTOFMEMORY;
-    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
+    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = std::move(loc);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
+    publish(f);
     *out = static_cast<IDWriteTextFormat *>(f);
     return S_OK;
 }
@@ -1999,6 +2173,7 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
     f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     f->fd.axes = std::move(copy);
+    publish(f);
     *out = static_cast<IDWriteTextFormat3 *>(f);
     return S_OK;
 }
@@ -2011,7 +2186,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
     if (!format || !s || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
     auto *l = new (std::nothrow) TextLayout();
     if (!l) return E_OUTOFMEMORY;
-    if (!read_format((IDWriteTextFormat *)format, l->fd)) { l->Release(); return E_INVALIDARG; }
+    if (HRESULT hr = read_format((IDWriteTextFormat *)format, l->fd)) { l->Release(); return hr; }
     if (len && !dwrite_copy_text(l->text, s, len)) { l->Release(); return E_OUTOFMEMORY; }
     l->maxw = w; l->maxh = h; l->mode = mode; l->ppd = ppd > 0 ? ppd : 1;
     if (t) { l->xform = *t; l->has_xform = true; }
@@ -2031,15 +2206,14 @@ HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
     *out = NULL;
     if (!format) return E_INVALIDARG;
     FormatData d;
-    if (!read_format((IDWriteTextFormat *)format, d)) return E_INVALIDARG;
+    if (HRESULT hr = read_format((IDWriteTextFormat *)format, d)) return hr;
     if ((d.reading >= 2) == (d.flow < 2)) return DWRITE_E_FLOWDIRECTIONCONFLICTS;
     auto *e = new (std::nothrow) EllipsisSign();
     if (!e) return E_OUTOFMEMORY;
     e->size = d.size; e->reading = d.reading; e->locale = d.locale;
-    e->face = tt::ComPtr<IDWriteFontFace>(face_for(d.coll.get(), d.family, d.weight, d.style, d.stretch, 0x2026, d.locale));
+    e->face = AppPtr<IDWriteFontFace>(face_for(d.coll.get(), d.family, d.weight, d.style, d.stretch, 0x2026, d.locale));
     if (e->face) {
-        UINT32 cp = 0x2026;
-        e->face->GetGlyphIndices(&cp, 1, &e->glyph);
+        e->glyph = glyph_of(e->face.get(), 0x2026);
         DWRITE_FONT_METRICS_ fm; e->face->GetMetrics(&fm);
         DWRITE_GLYPH_METRICS_ gm = {};
         e->face->GetDesignGlyphMetrics(&e->glyph, 1, &gm, FALSE);

@@ -23,7 +23,9 @@
 #include "dwrite.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/read_once.h"
 #include "util/rwlock.h"
+#include "util/unwind_lock.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -582,7 +584,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
                 return S_OK;
             }
         }
-        std::string path = key_to_unix(key, size);
+        std::string path = key_to_unix(ckey.data(), (UINT32)ckey.size());
         int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return DWRITE_E_FILENOTFOUND;
         struct stat st{};
@@ -619,16 +621,24 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         *stream = s;
         return S_OK;
     }
+    /* the characters of a key's path: a key of the program may have no NUL */
+    static UINT32 path_length(const void *key, UINT32 size)
+    {
+        const WCHAR *p = (const WCHAR *)((const uint8_t *)key + 8);
+        UINT32 n = 0;
+        while (n < (size - 8) / 2 && p[n]) n++;
+        return n;
+    }
     HRESULT WINAPI GetFilePathLengthFromKey(const void *key, UINT32 size, UINT32 *len) override
     {
         if (!key || size < 10 || !len) return E_INVALIDARG;
-        *len = (UINT32)tt_wcslen((const WCHAR *)((const uint8_t *)key + 8));
+        *len = path_length(key, size);
         return S_OK;
     }
     HRESULT WINAPI GetFilePathFromKey(const void *key, UINT32 size, WCHAR *path, UINT32 len) override
     {
         if (!key || size < 10) return E_INVALIDARG;
-        return copy_out(W((const WCHAR *)((const uint8_t *)key + 8)), path, len);
+        return copy_out(ws((const char16_t *)((const uint8_t *)key + 8), path_length(key, size)), path, len);
     }
     HRESULT WINAPI GetLastWriteTimeFromKey(const void *key, UINT32 size, int64_t *t) override
     {
@@ -745,19 +755,23 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
         }
     }
     IDWriteFontFileStream *s = NULL;
-    HRESULT hr = ldr->CreateStreamFromKey(key, key_size, &s);
+    HRESULT hr;   /* (the program's loader and stream, reached from a text layout under its lock too: a tt::CallOut for each call) */
+    { tt::CallOut app; hr = ldr->CreateStreamFromKey(key, key_size, &s); }
     if (FAILED(hr) || !s) {
-        if (s) s->Release();
+        if (s) { tt::CallOut app; s->Release(); }
         if (out_hr) *out_hr = FAILED(hr) ? hr : DWRITE_E_FILENOTFOUND;
         return nullptr;
     }
     UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
     std::shared_ptr<FaceData> d;
-    if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
+    { tt::CallOut app; if (s->GetFileSize(&size)) size = 0; }
+    if (size && size <= (UINT64)INT32_MAX) { tt::CallOut app; if (s->ReadFileFragment(&p, 0, size, &ctx)) p = NULL; }
+    if (p) {
         d = open_face_memory(p, (size_t)size, index, out_hr);
+        tt::CallOut app;
         s->ReleaseFileFragment(ctx);
     }
-    s->Release();
+    { tt::CallOut app; s->Release(); }
     if (d) {
         tt::ScopedLock l(custom_stream_face_lock);
         auto &m = custom_stream_faces();
@@ -2426,10 +2440,14 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
         return S_OK;
     }
 };
-HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
+HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
 {
     *out = NULL;
-    if (!run || !run->fontFace || (run->glyphCount && !run->glyphIndices) ||
+    if (!app_run) return E_INVALIDARG;
+    DWRITE_GLYPH_RUN_ own;
+    tt_read_once(own, app_run);
+    const DWRITE_GLYPH_RUN_ *run = &own;
+    if (!run->fontFace || (run->glyphCount && !run->glyphIndices) ||
         mode < 1 || mode > 5 /* DEFAULT and OUTLINE are not rasterized */ || measuring < 0 || measuring > 2 ||
         !isfinite(run->fontEmSize) || !isfinite(ppd) || !(run->fontEmSize >= 0) || !(ppd > 0))
         return E_INVALIDARG;
@@ -3146,7 +3164,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         size_t plen = 0;
         if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_INVALIDARG;
         if (t && !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
-        char *u = tt_w2u(path, (int)plen), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
+        ws norm((const char16_t *)path, plen);   /* the file and the key are the same name */
+        char *u = tt_w2u((const WCHAR *)norm.c_str(), (int)plen), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
         std::string up = x ? x : ""; free(x);
         if (!t) {
             *f = up.empty() ? NULL : local_file(up);
@@ -3158,12 +3177,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!ff) return E_OUTOFMEMORY;
         struct stat st;
         if (!up.empty() && stat(up.c_str(), &st) == 0) ff->unix_path = up;
-        ws norm(plen, 0);
-        for (size_t i = 0; i < plen; i++) {
-            WCHAR c = path[i];
-            if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + ('a' - 'A'));
-            norm[i] = c;
-        }
+        for (char16_t &c : norm) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
         ff->key.resize(8 + (norm.size() + 1) * 2);
         memcpy(ff->key.data(), t, 8);
         memcpy(ff->key.data() + 8, norm.c_str(), (norm.size() + 1) * 2);
@@ -3197,13 +3211,16 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     {
         if (!face || !tt_mem_writable(face, sizeof(void *))) return E_INVALIDARG;
         *face = NULL;
-        if (!n || !files || !tt_mem_readable(files, sizeof(void *)) || !files[0]) return E_INVALIDARG;
+        if (!n || !files || !tt_mem_readable(files, sizeof(void *))) return E_INVALIDARG;
+        IDWriteFontFile *file;
+        tt_read_once(file, files);
+        if (!file) return E_INVALIDARG;
         if ((sims & ~3) != 0) return E_INVALIDARG;
         if (type == 7 /* RAW_CFF */) return DWRITE_E_UNSUPPORTEDOPERATION;
         if (type < 0 || type > 7 || type == 3 || type == 4 || type == 5) return E_INVALIDARG;
-        auto ff = as_font_file(files[0]);
+        auto ff = as_font_file(file);
         IDWriteFontFace *created = NULL;
-        HRESULT hr = make_face(files[0], ff ? ff->unix_path : std::string(), index, sims, &created);
+        HRESULT hr = make_face(file, ff ? ff->unix_path : std::string(), index, sims, &created);
         if (FAILED(hr)) return hr;
         if (type != 6 /* UNKNOWN */ && created->GetType() != type) {
             created->Release();
@@ -3425,9 +3442,13 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         (void)desc;
         return dwrite_translate_color_run1(origin.x, origin.y, run, desired_formats, DWRITE_PAINT_FEATURE_LEVEL_NONE_, measuring, t, palette, layers);
     }
-    static HRESULT compute_origins(const DWRITE_GLYPH_RUN_ *run, int measuring, POINT2F origin, const DWRITE_MATRIX_ *t, POINT2F *origins)
+    static HRESULT compute_origins(const DWRITE_GLYPH_RUN_ *app_run, int measuring, POINT2F origin, const DWRITE_MATRIX_ *t, POINT2F *origins)
     {
-        if (!run || !origins || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
+        if (!app_run) return E_INVALIDARG;
+        DWRITE_GLYPH_RUN_ own;
+        tt_read_once(own, app_run);
+        const DWRITE_GLYPH_RUN_ *run = &own;
+        if (!origins || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
         if (!run->glyphCount) return S_OK;
         if (!run->fontFace && !run->glyphAdvances) return E_INVALIDARG;
         if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
@@ -3453,14 +3474,16 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
             FLOAT a0 = (FLOAT)(side ? gms[0].advanceHeight : gms[0].advanceWidth);
             base.x -= run->fontEmSize * a0 / fm.designUnitsPerEm;
         }
-        for (UINT32 i = 0; i < run->glyphCount; i++) {
+        const UINT32 n = run->glyphCount;
+        const DWRITE_GLYPH_OFFSET_ *offs = run->glyphOffsets;
+        for (UINT32 i = 0; i < n; i++) {
             origins[i] = base;
             if (side && !gms.empty() && fm.designUnitsPerEm && run->fontEmSize > 0.0f) {
                 origins[i].x += run->fontEmSize * (FLOAT)gms[i].verticalOriginY / fm.designUnitsPerEm;
                 origins[i].y += (FLOAT)fm.designUnitsPerEm / (4.0f * run->fontEmSize);
             }
-            FLOAT ao = run->glyphOffsets ? run->glyphOffsets[i].advanceOffset : 0.0f;
-            FLOAT yo = run->glyphOffsets ? run->glyphOffsets[i].ascenderOffset : 0.0f;
+            FLOAT ao = offs ? offs[i].advanceOffset : 0.0f;
+            FLOAT yo = offs ? offs[i].ascenderOffset : 0.0f;
             origins[i].x += rtl ? -ao : ao;
             origins[i].y -= yo;
             base.x += rtl ? -adv[i] : adv[i];
@@ -4130,16 +4153,19 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
     auto wr32 = [](uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; };
     if (container_type == DWRITE_CONTAINER_TYPE_WOFF_) {
         if (data_size < 44 || memcmp(b, "wOFF", 4) != 0) return DWRITE_E_FILEFORMAT;
-        uint32_t flavor = be32(b + 4);
-        uint32_t woff_len = be32(b + 8);
-        uint16_t num_tables = be16(b + 12);
-        uint32_t total_sfnt = be32(b + 16);
+        uint8_t hdr[44];
+        tt_read_once(hdr, b);
+        uint32_t flavor = be32(hdr + 4);
+        uint32_t woff_len = be32(hdr + 8);
+        uint16_t num_tables = be16(hdr + 12);
+        uint32_t total_sfnt = be32(hdr + 16);
         if (!num_tables || num_tables >= 4096 || woff_len > data_size || 44u + (uint64_t)num_tables * 20u > data_size || total_sfnt > (128u << 20))
             return DWRITE_E_FILEFORMAT;
+        std::vector<uint8_t> dir(b + 44, b + 44 + (size_t)num_tables * 20u);   /* what is checked is what is used */
         uint32_t sfnt_off = 12u + (uint32_t)num_tables * 16u;
         uint64_t need = sfnt_off;
         for (uint16_t i = 0; i < num_tables; i++) {
-            const uint8_t *e = b + 44u + (size_t)i * 20u;
+            const uint8_t *e = dir.data() + (size_t)i * 20u;
             uint32_t off = be32(e + 4), clen = be32(e + 8), olen = be32(e + 12);
             if (clen > olen || (uint64_t)off + clen > data_size) return DWRITE_E_FILEFORMAT;
             need += ((uint64_t)olen + 3u) & ~3ull;
@@ -4155,7 +4181,7 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
         wr32(dst + 0, flavor); wr16(dst + 4, num_tables); wr16(dst + 6, sr); wr16(dst + 8, es); wr16(dst + 10, rs);
         uint32_t cur = sfnt_off;
         for (uint16_t i = 0; i < num_tables; i++) {
-            const uint8_t *e = b + 44u + (size_t)i * 20u;
+            const uint8_t *e = dir.data() + (size_t)i * 20u;
             uint32_t tag = be32(e + 0), off = be32(e + 4), clen = be32(e + 8), olen = be32(e + 12), csum = be32(e + 16);
             uint8_t *rec = dst + 12u + (size_t)i * 16u;
             wr32(rec + 0, tag); wr32(rec + 4, csum); wr32(rec + 8, cur); wr32(rec + 12, olen);

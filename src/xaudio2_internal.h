@@ -480,12 +480,11 @@ struct EngineLock {
     }
 };
 class EngineHold {
-    EngineLock &l_;
-    tt_unwind_entry on_unwind_;
+    struct Hold { EngineLock &l; ~Hold() { l.release(); } } hold_;
+    tt_unwind_entry on_unwind_;   /* gone before the release: a thread that was ended stops in there and runs what is listed */
 public:
     __attribute__((always_inline)) explicit EngineHold(EngineLock &l)
-        : l_(l), on_unwind_((l_.acquire(), &l_), [](void *p) { static_cast<EngineLock *>(p)->release(); }) {}
-    ~EngineHold() { l_.release(); }
+        : hold_{ (l.acquire(), l) }, on_unwind_(&l, [](void *p) { auto *e = static_cast<EngineLock *>(p); e->depth--; tt_mutex_unlock_unwind(&e->m); }) {}
     EngineHold(const EngineHold &) = delete;
     EngineHold &operator=(const EngineHold &) = delete;
 };
