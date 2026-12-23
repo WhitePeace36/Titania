@@ -800,6 +800,29 @@ void tt_cwd_set(const char *win, const char *host)
     }
     free(ow); free(oh);
 }
+/* Folders whose name ends in a dot or a space by their short name: every path built from "Z:\\R.E.M." names "Z:\\R.E.M" (bug: a
+ * program started in such a folder read and wrote there, or got error 3). win: malloc'd, what host is to Windows.
+ * shortcut: a parent folder that may not be listed has no short names, there the name stays as it is. */
+static char *cwd_short_parts(char *win, const char *host)
+{
+    size_t wl = win ? strlen(win) : 0, hl = strlen(host);
+    std::string out;
+    for (size_t s = 3, e; s < wl; s = e + 1) {
+        const char *n = strchr(win + s, '\\');
+        e = n ? (size_t)(n - win) : wl;
+        if (e == s || (win[e - 1] != '.' && win[e - 1] != ' ')) continue;
+        const size_t back = wl - s, cl = e - s;   /* the end of both paths is the same */
+        char sh[16], found[NAME_MAX + 1];
+        if (back >= hl || host[hl - back - 1] != '/' || memcmp(host + hl - back, win + s, cl)) continue;
+        const std::string dir(host, hl - back), name(win + s, cl);
+        if (!tt_dir_short_name(dir.c_str(), name.c_str(), sh) || !tt_resolve_comp_in_dir(dir.c_str(), sh, strlen(sh), found) || name != found) continue;
+        if (out.empty()) out = win;
+        out.replace(out.size() - back, cl, sh);
+    }
+    if (out.empty()) return win;
+    free(win);
+    return strdup(out.c_str());
+}
 static char *cwd_get_host(void)
 {
     char cwd[PATH_MAX];
@@ -809,7 +832,7 @@ static char *cwd_get_host(void)
         tt::ScopedRdLock l(cwd_lock);
         if (cwd_host && !strcmp(cwd, cwd_host)) r = strdup(cwd_win);
     }
-    char *w = r ? r : tt_unix_to_win(cwd);
+    char *w = cwd_short_parts(r ? r : tt_unix_to_win(cwd), cwd);
     if (w && tt_no_z_drive() && (w[0] == 'Z' || w[0] == 'z') && w[1] == ':') {
         free(w);
         return strdup("C:\\");
