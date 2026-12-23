@@ -19,6 +19,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 #include <dlfcn.h>
 #include <unordered_map>
 #include <poll.h>
+#include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -891,6 +892,7 @@ namespace {
 struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
     bool full_in_mem = false, prereq_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
+    uint64_t acked = 0;   /* see quiet_ms */
     std::string ck, app_ck_val, ck_url;   /* ck_url: cookie_url of this hop */
     curl_slist *hl = nullptr, *hop_hl = nullptr;   /* the request's headers; for a hop to another origin */
 };
@@ -1149,6 +1151,20 @@ int on_seek(void *u, curl_off_t offset, int origin)
     pthread_mutex_unlock(&r->mu);
     return CURL_SEEKFUNC_OK;
 }
+/* How long the connection has been without progress; ~0: unknown. Asked only when the receive limit seems up, which starts again with every
+ * piece of the answer, also in the middle of a header line (run14/sweep149 q1440.drip.*.head; libcurl hands out whole lines only), and does
+ * not run while the server still takes in the request. */
+uint64_t quiet_ms(xfer *x)
+{
+    curl_socket_t s = CURL_SOCKET_BAD;
+    tcp_info ti{};
+    socklen_t n = sizeof ti;
+    if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &s) != CURLE_OK || s == CURL_SOCKET_BAD || getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &n) ||
+        n < offsetof(tcp_info, tcpi_notsent_bytes) + sizeof ti.tcpi_notsent_bytes) return ~0ull;
+    if (ti.tcpi_bytes_acked == x->acked) return ti.tcpi_last_data_recv;   /* (last_ack_recv will not do: a server that takes nothing more still answers probes) */
+    x->acked = ti.tcpi_bytes_acked;
+    return ti.tcpi_unacked || ti.tcpi_notsent_bytes ? 0 : std::min(ti.tcpi_last_data_recv, ti.tcpi_last_ack_recv);
+}
 int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
@@ -1156,6 +1172,8 @@ int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
     bool cancel = r->cancel, resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
     if (resume) { r->paused = false; r->last_data_ms = now_ms(); }
     bool stalled = r->recv_ms > 0 && r->sent && !r->paused && r->last_data_ms && now_ms() - r->last_data_ms > (uint64_t)r->recv_ms;
+    if (stalled)
+        if (uint64_t q = quiet_ms(x); q <= (uint64_t)r->recv_ms) { r->last_data_ms = now_ms() - q; stalled = false; }
     if (stalled) r->timed_out = true;
     pthread_mutex_unlock(&r->mu);
     if (resume) cu.easy_pause(x->h, CURLPAUSE_CONT);
