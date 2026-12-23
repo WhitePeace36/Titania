@@ -65,14 +65,51 @@ The second line follows the frame back to the thread that held it up: `in that f
 99.4 ms for a condition variable at d3d11.dll+0x1519f7, woken by 85 "dxvk-cs", which waited 100.1 ms for a condition
 variable at d3d11.dll+0xaa77f, woken by 5 "Render thread", which waited 100.0 ms for time at game.exe+0x5a58; on the CPU
 in the last 82.0 ms: ...; all threads: 2.7 ms, usually 2.1 ms per frame; calls: 3 VirtualFree`. It starts with the
-presenting thread; each thread is shown with its last wait of 5 ms or more in this frame (what for, and where the
-program made the call) and who ended it. The last one decides: with a wait it waited for that (`time`: `Sleep`, or a
-wait that ran into its time limit); `without a long wait` and with about all of the CPU time it computed; without either
+presenting thread; each thread is shown with the wait of 5 ms or more that took the most of this frame (what for, and where the
+program made the call) and who ended it; what of a wait lies before the frame does not count. A thread of the chain with most of
+the CPU time held the frame up: it computed. If there is none, the last one decides: with a wait it waited for that (`time`:
+`Sleep`, or a wait that ran into its time limit; `a wake`: another thread ended a wait of which nothing more is known, on a
+completion port for example); `without a long wait`
 it was in a call the trace does not see as a wait (reading a file, a pipe or a socket, `select`, the driver: see `fence
 waits` and `present waits`), or was kept from running. The CPU times begin when the frame became late (1.5 times the
 usual length, 5 ms at least), for the threads of the chain and the three busiest others; a busy thread outside the chain
-is not what the frame waited for. A name is the one the program gave (`SetThreadDescription`), or Linux's. The first thread after a
+is not what the frame waited for. A name is the one the program gave (`SetThreadDescription`), or Linux's; a thread that is gone can have
+none, and has `(ended)` for its CPU time. The first thread after a
 wake that Titania or the kernel made (a timer, the end of I/O) can be a helper of Titania.
+
+A line of its own, some ms after the others, says in whose code that thread computed: `82968 "Logic" from 14.1 to 60.1
+ms into the frame of 60.1 ms (44.8 ms on the CPU) was in: game.exe 71 % (+0x3e0e600 40 %, +0x299800 12 %), kernel 12 %,
+d3d12core.dll 9 %, Titania 8 % (tt_HeapAlloc 6 %); SleepEx(0) 0 x; the process read 12.3 MB, 8.1 MB from the disk` (an
+example). It is the thread of the chain with the most CPU time, or the busiest of all when none of the chain had a
+quarter of the late part: then `(not in the chain above)`, and it may have nothing to do with the frame. The kernel
+notes where it is after every ms on the CPU (`perf_event_open`; nothing runs in the thread and no signal is sent to it),
+from the moment it was found to be busy, which is at least 1 ms after the frame became late, for at most 1 s; the line
+says which part of the frame that was, and the shares are of the time on the CPU in it. Less than 3 ms on the CPU make
+no line. So a frame of 30 ms has about 15 samples: believe only what several hitches show.
+- The program and its DLLs, and `d3d12core.dll`, `d3d11.dll`: with the three places it was in most, each a block of 512 bytes.
+  Mostly there: the same work on Windows, or the translation of the graphics.
+- `Titania`: with the functions. Much there is ours to repair. A small one that is called often shows up as itself; a
+  call that Titania repeats for a driver is `tt_sud_host_entry`. A stripped `titania` has addresses instead of names.
+  `Titania's kernel32.dll`: the stubs in the images of its own DLLs.
+- `lib...so`: the driver or another library of the host. `code in no module`: made at run time, by the program (a protector, a
+  script engine) or by Titania.
+- `kernel`: in system calls and page faults: what is left when the samples outside the kernel are taken off (`kernel, or not
+  sampled`: the kernel has left some out).
+- `SleepEx(0)`: how often it called `Sleep(0)` or `SleepEx(0)`: thousands mean that it waited for something by asking again and
+  again (`SwitchToThread` and `NtDelayExecution` are not counted; they show as Titania's functions and `kernel`).
+- What the process read since the frame became late (left out below 0.05 MB): with read calls, and from the disk, where a mapped
+  file counts too.
+`where a busy thread was is not known: the kernel refuses perf_event_open` is written once if it does: with
+`kernel.perf_event_paranoid` at 3 or more (some distributions) it says how to allow it; a container's filter can refuse it too.
+
+If the present itself took 5 ms or more, the lines of a hitch have one more: what it waited in, looked at
+after 5 ms: `5.1 ms into the present: drm_syncobj_array_wait (system call 16) from libc.so.6+0x11a9ed, perhaps
+libdrm.so.2+0x9d3f, perhaps libvulkan_radeon.so+0x1c2d3e, titania`: the kernel's function (system call -1: a page fault), then the
+library whose code waits there. That one is sure (`?`: it is in none), also when it makes the system call itself; most
+wait through `libc.so`. The others are the return addresses found on the stack, innermost first, each library once, up
+to Titania (`...`: there were more): `perhaps`, because what calls that are over have left there looks the same. The one
+that is waited for is most often the first `perhaps`, but believe it only when several hitches name it. A
+`libVkLayer_...` or overlay library before the driver means a layer.
 
 Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:

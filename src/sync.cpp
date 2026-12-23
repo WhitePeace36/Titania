@@ -3159,6 +3159,8 @@ static __attribute__((cold)) tt_sleep_ring *sleep_ring_get_or_alloc(void)
 
 static WINAPI __attribute__((noinline, cold)) void trace_sleep_caller(const void *ra, DWORD ms)
 {
+    if (!ms && tt_frame_trace) tt_frame_zero_sleep();
+    if (tt_debug < 1) return;
     const void *pc = tt_sud_unwrap_caller(ra);
     if (!pc || tt_code_is_titania(pc)) return;
     tt_sleep_ring *r = sleep_ring_get_or_alloc();
@@ -3223,13 +3225,13 @@ static __attribute__((always_inline)) inline DWORD sleep_ex_body(DWORD ms, BOOL 
 }
 static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
-    if (__builtin_expect(tt_debug >= 1, 0))
+    if (__builtin_expect(tt_trace_gate, 0))
         trace_sleep_caller(__builtin_return_address(0), ms);
     return sleep_ex_body(ms, alertable);
 }
 static WINAPI TT_NOSP void tt_Sleep(DWORD ms)
 {
-    if (__builtin_expect(tt_debug >= 1, 0))
+    if (__builtin_expect(tt_trace_gate, 0))
         trace_sleep_caller(__builtin_return_address(0), ms);
     sleep_ex_body(ms, FALSE);
 }
@@ -5604,8 +5606,8 @@ struct alignas(64) addr_bucket {
 };
 static addr_bucket addr_buckets[1024];
 static addr_bucket cv_buckets[1024];
-/* what the calling thread sleeps for on `word`, for the frame trace (the wait block is linked until the wait is over); NULL: no
- * wait of this file */
+/* what the calling thread sleeps for on `word`, for the frame trace (the wait block is linked until the wait is over); "": time, or a
+ * wake that has no block (Sleep, a completion port, a keyed event); NULL: no wait of this kind */
 __attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
@@ -5617,7 +5619,7 @@ __attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
     }
     const tt_wait_q *q = (const tt_wait_q *)block;
     if (__atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED)) return "a message";
-    if (!q || !q->count) return "time";
+    if (!q || !q->count) return "";
     if (q->count > 1) return "one of several objects";
     switch (q->objs[0]->type) {
     case TT_OBJ_EVENT: return "an event";

@@ -612,7 +612,7 @@ static void part_leftover(void)
 static void part_pipe(void)
 {
     ACL *acl = trap_acl();
-    put_ace((BYTE *)(acl + 1), 0, 0, 20, FILE_GENERIC_READ | DELETE, everyone, 12);
+    put_ace((BYTE *)(acl + 1), 0, 0, 20, FILE_ALL_ACCESS, everyone, 12);
     SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
     SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
     start(&acl->AceCount, 1, 2);
