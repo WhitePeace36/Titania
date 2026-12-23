@@ -19,6 +19,7 @@
  *    descriptions and palettes complete the API.
  */
 #include "gdi.h"
+#include "util/unwind_undo.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_array.h"
@@ -2299,12 +2300,16 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     }
     dc_playing(h, 1);
     BOOL ok = TRUE;
-    for (size_t off = 0; d.size() - off >= 8; ) {
-        DWORD sz = get32(&d[off + 4]);
-        if (sz < 8 || sz > d.size() - off) break;
-        if (!fn(h, table.data(), &d[off], (int)nobjs, lp)) { ok = FALSE; break; }
-        if (get32(&d[off]) == 14) break;
-        off += sz;
+    {
+        /* an exception out of the program's procedure */
+        tt::UnwindUndo playing_unwind(h, [](void *dc) { dc_playing((HDC)dc, -1); }), cur_unwind(pushed ? st.prev : emf_cur, [](void *p) { emf_cur = (emf_play_state *)p; });
+        for (size_t off = 0; d.size() - off >= 8; ) {
+            DWORD sz = get32(&d[off + 4]);
+            if (sz < 8 || sz > d.size() - off) break;
+            if (!fn(h, table.data(), &d[off], (int)nobjs, lp)) { ok = FALSE; break; }
+            if (get32(&d[off]) == 14) break;
+            off += sz;
+        }
     }
     dc_playing(h, -1);
     if (pushed) emf_cur = st.prev;

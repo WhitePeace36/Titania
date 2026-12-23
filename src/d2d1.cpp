@@ -25,6 +25,7 @@
  * (their ID2D1DeviceContext2..6 methods say E_NOTIMPL).
  */
 #include "d2d1_effect.h"
+#include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include <unordered_map>
 namespace d2d {
@@ -658,7 +659,11 @@ bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, L
     t_qi_top = &scope;
     void *raw = nullptr;
     HRESULT qhr;
-    { tt::AppCall ac; qhr = u->QueryInterface(public_iid, &raw); }
+    {
+        tt::UnwindUndo on_unwind(scope.prev, [](void *p) { t_qi_top = (QiScope *)p; });
+        tt::AppCall ac;
+        qhr = u->QueryInterface(public_iid, &raw);
+    }
     t_qi_top = scope.prev;
     if (FAILED(qhr) || !raw) return false;
     if (raw == scope.token) {

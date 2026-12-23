@@ -8,6 +8,7 @@
  * TraceQueryInformation/TraceSetInformation, OpenTrace/ProcessTrace/CloseTrace real-time delivery, and
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "util/filetime.h"
 #include "com.h"
 #include "etw_int.h"
@@ -623,6 +624,15 @@ static inline bool reg_valid_fast(ULONGLONG h, uint32_t *out_idx = nullptr, uint
     return true;
 }
 
+/* a callback returned, or an exception left it: EventUnregister waits for this */
+static void callback_done(void *slot_idx)
+{
+    uint32_t idx = (uint32_t)(uintptr_t)slot_idx;
+    tt::ScopedLock lock(etw_lock);
+    providers[idx].cb_active--;
+    providers_release_hint_locked(idx);
+    pthread_cond_broadcast(&etw_cb_done);
+}
 static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
 {
     for (const PendingCallback &c : cbs) {
@@ -640,7 +650,9 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             p.cb_active++;
         }
 
+        tt::UnwindUndo slot_unwind((void *)(uintptr_t)c.slot_idx, callback_done);
         ActiveCbFrame cb_frame{ c.slot_idx, c.slot_tag, tls_active_cb_head };
+        tt::UnwindUndo frame_unwind(cb_frame.prev, [](void *p) { tls_active_cb_head = (ActiveCbFrame *)p; });
         tls_active_cb_head = &cb_frame;
 
         if (!classic) {
@@ -649,6 +661,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
                                   c.has_filter ? &f : nullptr, ctx);
         } else {
             ActiveClassicCb prev_classic = tls_classic_cb;
+            tt::UnwindUndo classic_unwind(nullptr, [](void *) { tls_classic_cb.active = false; });
             tls_classic_cb.active = true;
             tls_classic_cb.session_handle = c.session_handle;
             tls_classic_cb.flags = c.classic_flags;
@@ -669,13 +682,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
         }
 
         tls_active_cb_head = cb_frame.prev;
-
-        {
-            tt::ScopedLock lock(etw_lock);
-            providers[c.slot_idx].cb_active--;
-            providers_release_hint_locked(c.slot_idx);
-            pthread_cond_broadcast(&etw_cb_done);
-        }
+        callback_done((void *)(uintptr_t)c.slot_idx);
     }
 }
 

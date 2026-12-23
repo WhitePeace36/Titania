@@ -15,6 +15,7 @@
  * winmm's wave mapper decodes with the same code (winmm_wave.cpp).
  */
 #include "acm.h"
+#include "util/unwind_undo.h"
 #include "util/mpeg_audio.h"
 #include "util/unwind_lock.h"
 #include <cmath>
@@ -767,16 +768,22 @@ std::set<FuncDrv *> func_drvs;   /* acmDriverAdd(ACM_DRIVERADDF_FUNCTION), under
 class FuncDrvUse {
     FuncDrv *fd_ = nullptr;
 public:
-    explicit FuncDrvUse(HANDLE h)
+    tt::UnwindUndo on_unwind;   /* an exception out of the program's driver: acmDriverRemove waits for users */
+    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : fd_(use(h)), on_unwind(fd_, unuse) {}
+    ~FuncDrvUse() { unuse(fd_); }
+    static FuncDrv *use(HANDLE h)
     {
         tt::ScopedLock l(lock);
-        if (func_drvs.count((FuncDrv *)h) && !((FuncDrv *)h)->removing) { fd_ = (FuncDrv *)h; fd_->users++; }
+        if (!func_drvs.count((FuncDrv *)h) || ((FuncDrv *)h)->removing) return nullptr;
+        ((FuncDrv *)h)->users++;
+        return (FuncDrv *)h;
     }
-    ~FuncDrvUse()
+    static void unuse(void *p)
     {
-        if (!fd_) return;
+        FuncDrv *fd = (FuncDrv *)p;
+        if (!fd) return;
         tt::ScopedLock l(lock);
-        if (!--fd_->users && fd_->removing) pthread_cond_broadcast(&idle);
+        if (!--fd->users && fd->removing) pthread_cond_broadcast(&idle);
     }
     FuncDrvUse(const FuncDrvUse &) = delete;
     FuncDrvUse &operator=(const FuncDrvUse &) = delete;

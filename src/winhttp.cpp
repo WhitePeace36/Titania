@@ -14,6 +14,7 @@
  * masking, fragments, ping/pong, the close handshake) is done here, as Windows' winhttp does it.
  */
 #include "http.h"
+#include "util/unwind_undo.h"
 #include "crypt_int.h"
 #include "nt_io.h"
 #include "util/base64.h"
@@ -1455,7 +1456,8 @@ static thread_local int winhttp_cb_depth = 0;
 constexpr int WINHTTP_MAX_INLINE_DEPTH = 5;
 struct WinHttpDepthGuard {
     int &d;
-    WinHttpDepthGuard(int &x) : d(x) { d++; }
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) WinHttpDepthGuard(int &x) : d(x), on_unwind(&x, [](void *p) { --*(int *)p; }) { d++; }
     ~WinHttpDepthGuard() { d--; }
 };
 struct WinHttpInlineStrand {
@@ -1484,11 +1486,15 @@ struct WinHttpInlineStrand {
     }
     ~WinHttpInlineStrand() { release(); }
 };
-static BOOL finish_async_inline(whandle *hp, int max_depth, std::function<void()> fn)
+static BOOL finish_async_inline(whandle *hp, WinHttpInlineStrand &strand, int max_depth, std::function<void()> fn)
 {
     if (winhttp_cb_depth < max_depth) {
         tt_set_last_error(0);
-        { WinHttpDepthGuard dg(winhttp_cb_depth); fn(); }
+        {
+            tt::UnwindUndo strand_unwind(strand.claimed, [](void *w) { if (w) ((tt_http_worker *)w)->leave_inline(); });   /* an exception out of the status callback */
+            WinHttpDepthGuard dg(winhttp_cb_depth);
+            fn();
+        }
         tt_set_last_error(0);
         return TRUE;
     }
@@ -1524,11 +1530,11 @@ static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
             if (tt_http_try_avail(hp->req, &k, &e)) {
                 if (!k && e != TT_HTTP_OK) {
                     DWORD err = map_err(e);
-                    return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, err] { fail_async(hp, 2 /* API_QUERY_DATA_AVAILABLE */, err); });
+                    return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, err] { fail_async(hp, 2 /* API_QUERY_DATA_AVAILABLE */, err); });
                 }
                 DWORD dn = (DWORD)k;
                 if (avail) *avail = dn;
-                return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, dn] {
+                return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, dn] {
                     DWORD v = dn;
                     if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x40000 /* DATA_AVAILABLE */, &v, sizeof v);
                 });
@@ -1579,11 +1585,11 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
                 if (k < 0) {
                     DWORD err = map_err(tt_http_get_err(hp->req));
                     if (!err) err = ERROR_INVALID_PARAMETER;
-                    return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH, [hp, err] { fail_async(hp, 3 /* API_READ_DATA */, err); });
+                    return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH, [hp, err] { fail_async(hp, 3 /* API_READ_DATA */, err); });
                 }
                 DWORD dn = (DWORD)k;
                 if (got) *got = dn;
-                return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH, [hp, buf, dn] {
+                return finish_async_inline(hp, strand, WINHTTP_MAX_INLINE_DEPTH, [hp, buf, dn] {
                     if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x80000 /* READ_COMPLETE */, buf, dn);
                 });
             }

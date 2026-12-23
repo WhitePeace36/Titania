@@ -11,6 +11,7 @@
  * Also: PlaySoundA, sndPlaySoundA/W (on top of PlaySoundW) and the GetClassLong(Ptr)A/W family.
  */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
@@ -286,20 +287,31 @@ static thread_local MmioUse *tls_mmio_use = nullptr;
 struct MmioUse {
     mmio *m = nullptr;
     MmioUse *prev = nullptr;
-    explicit MmioUse(HANDLE h)
+    tt::UnwindUndo use_unwind, top_unwind;   /* an exception out of the program's MMIOPROC: mmioClose waits for users */
+    __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), prev(tls_mmio_use), use_unwind(m, unuse), top_unwind(prev, [](void *p) { tls_mmio_use = (MmioUse *)p; })
     {
-        if (!h) return;
+        if (m) tls_mmio_use = this;
+    }
+    static mmio *use(HANDLE h)
+    {
+        if (!h) return nullptr;
         tt::ScopedLock l(files_lock);
         for (mmio *x = open_files; x; x = x->next_open)
-            if ((HANDLE)x == h && !x->closing) { m = x; m->users++; break; }
-        if (m) { prev = tls_mmio_use; tls_mmio_use = this; }
+            if ((HANDLE)x == h && !x->closing) { x->users++; return x; }
+        return nullptr;
+    }
+    static void unuse(void *p)
+    {
+        mmio *m = (mmio *)p;
+        if (!m) return;
+        tt::ScopedLock l(files_lock);
+        if (!--m->users && m->closing) pthread_cond_broadcast(&files_idle);
     }
     ~MmioUse()
     {
         if (!m) return;
         tls_mmio_use = prev;
-        tt::ScopedLock l(files_lock);
-        if (!--m->users && m->closing) pthread_cond_broadcast(&files_idle);
+        unuse(m);
     }
     MmioUse(const MmioUse &) = delete;
     MmioUse &operator=(const MmioUse &) = delete;

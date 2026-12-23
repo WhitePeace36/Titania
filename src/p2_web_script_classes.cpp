@@ -19,6 +19,7 @@
  * IUnknown identity, and strict guest pointer probing.
  */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
@@ -7331,9 +7332,11 @@ static inline bool double_fits_i4(double v)
     return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
 }
 static thread_local int g_script_call_depth = 0;
+static void script_count_unwound(void *p) { if (p) --*(int *)p; }
 struct ScriptDepthGuard {
     bool ok;
-    ScriptDepthGuard() : ok(g_script_call_depth < 256) { if (ok) g_script_call_depth++; }
+    tt::UnwindUndo on_unwind;   /* an exception out of the program's object */
+    __attribute__((always_inline)) ScriptDepthGuard() : ok(g_script_call_depth < 256), on_unwind(ok ? &g_script_call_depth : nullptr, script_count_unwound) { if (ok) g_script_call_depth++; }
     ~ScriptDepthGuard() { if (ok) g_script_call_depth--; }
 };
 static thread_local int g_script_enter_depth = 0;
@@ -7341,14 +7344,15 @@ struct ScriptEnterGuard {
     IActiveScriptSite_ *site;
     bool fired = false;
     bool tracked = false;
-    explicit ScriptEnterGuard(IActiveScriptSite_ *s, bool track_nesting = true) : site(s), tracked(track_nesting) {
-        if (site && probe_com_vtable(site, 11)) {
-            if (!tracked || g_script_enter_depth == 0) { fired = true; tt::AppCall app; site->OnEnterScript(); }
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) explicit ScriptEnterGuard(IActiveScriptSite_ *s, bool track_nesting = true)
+        : site(s && probe_com_vtable(s, 11) ? enter(s, !track_nesting || g_script_enter_depth == 0) : nullptr), fired(site && (!track_nesting || g_script_enter_depth == 0)),
+          tracked(track_nesting), on_unwind(site && track_nesting ? &g_script_enter_depth : nullptr, script_count_unwound) {
+        if (site) {
             if (tracked) g_script_enter_depth++;
-        } else {
-            site = nullptr;
         }
     }
+    static IActiveScriptSite_ *enter(IActiveScriptSite_ *s, bool fire) { if (fire) { tt::AppCall app; s->OnEnterScript(); } return s; }
     ~ScriptEnterGuard() {
         if (site) {
             if (tracked) g_script_enter_depth--;
@@ -7358,7 +7362,8 @@ struct ScriptEnterGuard {
 };
 struct ScriptEnterSuppress {
     bool active;
-    explicit ScriptEnterSuppress(bool on) : active(on) { if (active) g_script_enter_depth++; }
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) explicit ScriptEnterSuppress(bool on) : active(on), on_unwind(on ? &g_script_enter_depth : nullptr, script_count_unwound) { if (active) g_script_enter_depth++; }
     ~ScriptEnterSuppress() { if (active) g_script_enter_depth--; }
 };
 
@@ -8117,8 +8122,10 @@ struct ScriptCallerGuard {
     bool prev_has;
     IServiceProvider_ *prev_sp;
     IServiceProvider_ *held_sp = nullptr;
-    ScriptCallerGuard(bool has, IServiceProvider_ *sp)
-        : prev_has(g_script_has_caller), prev_sp(g_script_ext_caller)
+    tt::UnwindUndo has_unwind, sp_unwind;
+    __attribute__((always_inline)) ScriptCallerGuard(bool has, IServiceProvider_ *sp)
+        : prev_has(g_script_has_caller), prev_sp(g_script_ext_caller),
+          has_unwind((void *)(uintptr_t)prev_has, [](void *p) { g_script_has_caller = p != nullptr; }), sp_unwind(prev_sp, [](void *p) { g_script_ext_caller = (IServiceProvider_ *)p; })
     {
         if (sp && probe_com_ptr(sp)) {
             sp->AddRef();

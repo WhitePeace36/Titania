@@ -11,6 +11,7 @@
  * monitor that runs on a Windows thread, so it can call the applications' callbacks.
  */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "nt_io.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -1201,14 +1202,19 @@ void sub_call(mib_sub *s, void *row, int type)
         if (s->cancelled) return;
         s->running++;
     }
+    auto done = [](void *p) {
+        tt::ScopedLock l(note_lock);
+        ((mib_sub *)p)->running--;
+        pthread_cond_broadcast(&note_cond);
+    };
     mib_sub *outer = in_callback;
+    /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
+    tt::UnwindUndo running_unwind(s, done), outer_unwind(outer, [](void *p) { in_callback = (mib_sub *)p; });
     in_callback = s;
     if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
     else ((mib_cb)s->cb)(s->ctx, row, type);
     in_callback = outer;
-    tt::ScopedLock l(note_lock);
-    s->running--;
-    pthread_cond_broadcast(&note_cond);
+    done(s);
 }
 /* one subscription kind's callbacks: the changed interface (and address) in the row's identifying fields */
 void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = nullptr)
@@ -1556,9 +1562,10 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     *out = (HANDLE)s;
     if (initial) {
         /* Windows delivers MibInitialNotification synchronously on the calling thread before returning. */
+        auto unref = [](void *p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); };
+        tt::UnwindUndo on_unwind(s, unref);
         sub_call(s, nullptr, 3 /* MibInitialNotification */);
-        tt::ScopedLock l(note_lock);
-        sub_unref_locked(s);
+        unref(s);
     }
     tt_set_last_error(0);
     return NO_ERROR_;

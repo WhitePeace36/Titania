@@ -5,6 +5,7 @@
  * ConnectionPoint event sinks, and capture -> target -> bubble dispatch.
  */
 #include "mshtml_internal.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
 
@@ -1857,7 +1858,10 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
     struct DispatchGuard {
         std::shared_ptr<EventData> ev;
         int prev_depth;
-        DispatchGuard(std::shared_ptr<EventData> e, int d) : ev(std::move(e)), prev_depth(d) {
+        tt::UnwindUndo event_unwind, depth_unwind;   /* an exception out of a listener */
+        __attribute__((always_inline)) DispatchGuard(std::shared_ptr<EventData> e, int d) : ev(std::move(e)), prev_depth(d),
+            event_unwind(ev.get(), [](void *p) { EventData *e = (EventData *)p; pthread_mutex_lock(&e->mu_); e->dispatching = false; pthread_mutex_unlock(&e->mu_); }),
+            depth_unwind((void *)(intptr_t)d, [](void *p) { set_ev_dispatch_depth((int)(intptr_t)p); }) {
             set_ev_dispatch_depth(d + 1);
         }
         ~DispatchGuard() {
