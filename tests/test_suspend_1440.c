@@ -4,6 +4,7 @@
  *   many      many threads are stopped, looked at and resumed; none runs after SuspendThread returned (SCALE-4, HOT-8; Windows 11: 0
  *             of 300 suspensions, two reads of the counter at once and after 1 ms)
  *   rights    GetProcessId needs a query right (LOGIC-8)
+ *   gap       a thread moved from the end of its wait, before the slow clock runs again, reads the right time (IW-9)
  * A thread that is stopped in the dispatcher or an unwinder is in user mode on Windows: the new context counts from the resume on,
  * no handler runs any more. */
 #define _WIN32_WINNT 0x0A00
@@ -291,6 +292,35 @@ static void group_rights(void)
     }
 }
 
+/* ---------------------------------------------------------------- gap */
+static LONGLONG (WINAPI *hook)(int, DWORD);
+static volatile LONG clock_runs = -1;
+static void after_gap(void) { clock_runs = (LONG)hook(58, 1); ExitThread(3); }
+static void group_gap(void)
+{
+    static __attribute__((aligned(16))) char stack[0x8000];
+    hook = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    int runs = 0, tried = 0;
+    for (int i = 0; i < 3; i++) {
+        CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
+        clock_runs = -1;
+        /* (no frame of the program's: the context is applied where the thread stands, not at the return of its call) */
+        HANDLE th = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)hook, (void *)57, 0, NULL);
+        LONGLONG slow = hook(58, 0);
+        CHECK(SuspendThread(th) == 0 && GetThreadContext(th, &c), "SuspendThread, GetThreadContext: %lu", GetLastError());
+        SP(c) = (ULONG_PTR)stack + sizeof stack - 0x100 - sizeof(void *);
+        PC(c) = (ULONG_PTR)after_gap;
+        CHECK(SetThreadContext(th, &c) && ResumeThread(th) == 1, "SetThreadContext, ResumeThread: %lu", GetLastError());
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 3, "the thread ends with %lx", code);
+        CloseHandle(th);
+        tried += slow != 0;
+        runs += clock_runs != 0;
+    }
+    CHECK(tried, "the clock never was slow: nothing was tested");
+    CHECK(runs == 3, "%d of 3 times the clock did not run for a thread moved from the end of its wait (slow before: %d)", 3 - runs, tried);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -299,6 +329,7 @@ int main(int argc, char **argv)
     else if (!strcmp(g, "overflow")) group_overflow();
     else if (!strcmp(g, "many")) group_many();
     else if (!strcmp(g, "rights")) group_rights();
+    else if (!strcmp(g, "gap")) group_gap();
     else { printf("unknown group %s\n", g); return 2; }
     if (!fails) printf("SUSPEND %s OK\n", g);
     return fails != 0;

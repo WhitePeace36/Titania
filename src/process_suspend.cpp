@@ -2984,6 +2984,7 @@ static WINAPI DWORD tt_GetProcessId(HANDLE h)
     extern DWORD tt_spawn_pid(HANDLE h);
     if (h == (HANDLE)(LONG_PTR)-1) return tt_cached_pid();
     DWORD pid = tt_spawn_pid(h);
+    if (pid && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_INFORMATION, _LIMITED_ */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
     return pid;
 }
