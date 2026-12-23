@@ -82,7 +82,7 @@ static void test_selector_entry(void)
 #else
     CONTEXT ctx;
     memset(&ctx, 0, sizeof ctx);
-    ctx.ContextFlags = CONTEXT_SEGMENTS;
+    ctx.ContextFlags = CONTEXT_SEGMENTS | CONTEXT_CONTROL;   /* (SegCs belongs to CONTROL: thread.c:1367) */
     ok(GetThreadContext(GetCurrentThread(), &ctx), "GetThreadContext %lu", GetLastError());
     /* the null selector, with or without RPL (thread.c:1382/1384) */
     ok(GetThreadSelectorEntry(GetCurrentThread(), 0, &e), "0: %lu", GetLastError());
@@ -102,6 +102,8 @@ static void test_selector_entry(void)
     HANDLE lim = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
     ULONG rl = 0;
     ok(pNtQueryInformationThread(lim, 6, &tdi, sizeof tdi, &rl) == 0 && tdi.e.LimitLow == 0xFFFF, "class 6");
+    memset(&tdi, 0, sizeof tdi);   /* the null selector: success, an empty entry (own-tests wave_1043:104, x86) */
+    ok(pNtQueryInformationThread(lim, 6, &tdi, sizeof tdi, &rl) == 0 && tdi.e.LimitLow == 0, "class 6, selector 0");
     CloseHandle(lim);
 #endif
 }

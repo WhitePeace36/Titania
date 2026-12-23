@@ -1353,8 +1353,8 @@ tt_capture_context_self:
     ret $4
 
 /* void WINAPI RtlCaptureContext(CONTEXT *): Windows' i386 one reports the caller's caller through the caller's EBP
- * frame (Ebp [ebp], Eip [ebp+4], Esp ebp+8; Win11 WOW64), stores 16-bit live segment selectors (preserving upper
- * 16 bits of each Seg* field), and leaves EFLAGS alone. */
+ * frame (Ebp [ebp], Eip [ebp+4], Esp ebp+8; Win11 WOW64), stores 16-bit segment selectors (preserving upper 16 bits
+ * of each Seg* field; bug: FS and GS were the host's 0x6b and 0x63), and leaves EFLAGS alone. */
     .globl tt_RtlCaptureContext
     .type tt_RtlCaptureContext, @function
 tt_RtlCaptureContext:
@@ -1375,8 +1375,8 @@ tt_RtlCaptureContext:
     movw %ss, 0xc8(%eax)
     movw %ds, 0x98(%eax)
     movw %es, 0x94(%eax)
-    movw %fs, 0x90(%eax)
-    movw %gs, 0x8c(%eax)
+    movw $0x53, 0x90(%eax)             /* Windows' TEB and data selectors, as SAVE32's */
+    movw $0x2b, 0x8c(%eax)
     movl 0(%ebp), %ecx;  movl %ecx, 0xb4(%eax)
     movl 4(%ebp), %ecx;  movl %ecx, 0xb8(%eax)
     leal 8(%ebp), %ecx;  movl %ecx, 0xc4(%eax)
