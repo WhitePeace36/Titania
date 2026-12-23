@@ -20,6 +20,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
+#include "util/disp_result.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -208,7 +209,7 @@ public:
         if (pdp && !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_POINTER;
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
         if (pei && !tt_mem_writable(pei, sizeof(EXCEPINFO))) return E_POINTER;
-        if (pvarRes) tt_VariantInit(pvarRes);
+        tt::DispResult result(pvarRes);
         if (pei) memset(pei, 0, sizeof(*pei));
 
         DISPPARAMS local_dp = {};

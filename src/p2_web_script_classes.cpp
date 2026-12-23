@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
+#include "util/disp_result.h"
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -1005,14 +1006,7 @@ static void disp_snapshot(DISPPARAMS *&p, DISPPARAMS &copy)
 {
     if (p && tt_mem_readable(p, sizeof copy)) { copy = *p; p = &copy; }
 }
-/* A result until the call returns: it can be one of the arguments (bug: it was cleared before that one was read) */
-struct DispResult {
-    VARIANT v, *out;
-    explicit DispResult(VARIANT *&res) : out(res) { tt_VariantInit(&v); if (out) res = &v; }
-    ~DispResult() { if (out) *out = v; }
-    DispResult(const DispResult &) = delete;
-    DispResult &operator=(const DispResult &) = delete;
-};
+using tt::DispResult;
 /* Shared IDispatch::Invoke argument validation & result helpers */
 static HRESULT disp_validate_params(const GUID &riid, DISPPARAMS *&p, DISPPARAMS &copy, UINT min_args, VARIANT *res)
 {
@@ -9783,10 +9777,8 @@ public:
     {
         DISPPARAMS one;
         disp_snapshot(pdp, one);
-        if (pvarRes) {
-            if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(pvarRes);
-        }
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (is_closed() && !(wFlags == DISPATCH_PROPERTYGET_ && id != 0 && !is_vbs())) return E_UNEXPECTED_;
         if (!is_vbs() && (wFlags & 0x4000u /* DISPATCH_CONSTRUCT */) && (wFlags & ~0x4000u)) return E_INVALIDARG;
 

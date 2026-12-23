@@ -6,6 +6,7 @@
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
+#include "util/disp_result.h"
 
 #include <cstring>
 #include <ctime>
@@ -3346,7 +3347,7 @@ public:
     HRESULT WINAPI item(VARIANT *pvarIndex, VARIANT *pvarResult) override
     {
         if (!pvarResult || !tt_mem_writable(pvarResult, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(pvarResult);
+        tt::DispResult result(pvarResult);
         auto *h = lock_host();
         if (!h) return E_INVALIDARG;
         HRESULT hr = h->host_frame_item(pvarIndex, pvarResult);

@@ -634,10 +634,33 @@ static IDispatch *create(const WCHAR *progid)
     CHECK(CLSIDFromProgID(progid, &c) == S_OK && CoCreateInstance(&c, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&d) == S_OK && d);
     return d;
 }
+static void jscript(void)
+{
+    static const GUID js = { 0xf414c260, 0x6ac0, 0x11cf, { 0xb6, 0xd1, 0x00, 0xaa, 0x00, 0xbb, 0xbb, 0x58 } };
+    IActiveScript *as = NULL; IActiveScriptParse *parse = NULL; VARIANT f, v; VariantInit(&f);
+    CHECK(CoCreateInstance(&js, NULL, CLSCTX_INPROC_SERVER, &IID_IActiveScript, (void **)&as) == S_OK && as);
+    if (!as) return;
+    CHECK(IActiveScript_QueryInterface(as, &IID_IActiveScriptParse, (void **)&parse) == S_OK && parse);
+    if (!parse) return;
+    CHECK(IActiveScript_SetScriptSite(as, &site) == S_OK && parse->lpVtbl->InitNew(parse) == S_OK);
+    CHECK(parse->lpVtbl->ParseScriptText(parse, L"function f(x) { return x + 1; }", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK);
+    CHECK(IActiveScript_SetScriptState(as, SCRIPTSTATE_CONNECTED) == S_OK);
+    CHECK(parse->lpVtbl->ParseScriptText(parse, L"f", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &f, NULL) == S_OK && V_VT(&f) == VT_DISPATCH);
+    if (V_VT(&f) == VT_DISPATCH) {
+        DISPPARAMS p = { &v, NULL, 1, 0 };
+        V_VT(&v) = VT_I4; V_I4(&v) = 5;
+        CHECK(IDispatch_Invoke(V_DISPATCH(&f), DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &p, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) == 6);
+    }
+    VariantClear(&f);
+    parse->lpVtbl->Release(parse);
+    CHECK(IActiveScript_Close(as) == S_OK);
+    IActiveScript_Release(as);
+}
 static void key(void)
 {
     VARIANT a[2], v, w; DISPID id; WCHAR *n = L"Add"; DISPPARAMS p = { a, NULL, 2, 0 };
     CoInitialize(NULL);
+    jscript();
     IDispatch *d = create(L"Scripting.Dictionary");
     if (d) {
         V_VT(&a[1]) = VT_I4; V_I4(&a[1]) = 77; V_VT(&a[0]) = VT_I4; V_I4(&a[0]) = 1234;
