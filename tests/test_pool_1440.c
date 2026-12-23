@@ -64,6 +64,8 @@ static void CALLBACK queue_cb(void *c, BOOLEAN f) { (void)c; (void)f; one_by_one
 static HANDLE other_timer;
 static volatile LONG other_calls, calls_at_delete = -1;
 static void CALLBACK other_cb(void *c, BOOLEAN f) { (void)c; (void)f; InterlockedIncrement(&other_calls); }
+static void CALLBACK blocks_first(void *c, BOOLEAN f) { (void)c; (void)f; if (InterlockedIncrement(&other_calls) == 1) { SetEvent(entered); WaitForSingleObject(go, LONG_WAIT); } }
+static void CALLBACK fires(void *c, BOOLEAN f) { (void)f; SetEvent(c); }
 /* on the timer thread: deletes another timer of that thread whose callback is queued behind this one */
 static void CALLBACK deletes_other(void *c, BOOLEAN f)
 {
@@ -110,11 +112,21 @@ static void test_timers(void)
     CHECK(DeleteTimerQueueEx(q[0], INVALID_HANDLE_VALUE) && DeleteTimerQueueEx(q[1], INVALID_HANDLE_VALUE), "%lu", GetLastError());
     LONG n = calls;
     CHECK(!overlaps && tids == 1, "WT_EXECUTEINTIMERTHREAD: %ld of %ld calls overlapped, %ld threads", overlaps, n, tids);
-    CHECK(n <= 44, "%ld calls: the missed periods are not made up for", n);
     Sleep(20);
     CHECK(calls == n, "%ld calls after the queues' end", calls - n);
 
-    q[0] = CreateTimerQueue();
+    /* 100 ms in the first call, then no period comes any more: at most the one queued meanwhile is called (nothing here depends on
+     * how fast the threads get to run). last: queued behind all of them */
+    q[0] = CreateTimerQueue(); other_calls = 0;
+    CHECK(CreateTimerQueueTimer(&t[0], q[0], blocks_first, NULL, 0, 5, WT_EXECUTEINTIMERTHREAD) && WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0, "%lu", GetLastError());
+    Sleep(100);
+    CHECK(ChangeTimerQueueTimer(q[0], t[0], 3600000, 0) && CreateTimerQueueTimer(&t[1], q[0], fires, entered, 0, 0, WT_EXECUTEINTIMERTHREAD), "%lu", GetLastError());
+    Sleep(20);
+    SetEvent(go);
+    CHECK(WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0 && DeleteTimerQueueEx(q[0], INVALID_HANDLE_VALUE), "%lu", GetLastError());
+    CHECK(other_calls <= 2, "%ld calls: the missed periods are not made up for", other_calls);
+
+    q[0] = CreateTimerQueue(); other_calls = 0;
     CHECK(CreateTimerQueueTimer(&t[0], q[0], deletes_other, q[0], 0, 0, WT_EXECUTEINTIMERTHREAD) && WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0 &&
           CreateTimerQueueTimer(&other_timer, q[0], other_cb, NULL, 0, 5, WT_EXECUTEINTIMERTHREAD), "%lu", GetLastError());
     Sleep(20);
@@ -143,9 +155,11 @@ static void test_group(void)
 {
     enum { WORK, WAIT, TIMER, IO, SIMPLE }; enum { NEVER, RAN, WAITING, QUEUED };
     static const char *const kn[] = { "work", "wait", "timer", "io", "simple" }, *const sn[] = { "never used", "ran", "waiting", "queued" };
+    printf("SKIPPED: io, started and not completed, cancel 1: Windows runs its callback once it completes, Titania drops it (POOL-8)\n");
     for (int k = 0; k < 5; k++) for (int s = 0; s < 4; s++) for (int cancel = 0; cancel < 2; cancel++) {
         if ((k == SIMPLE && (s == NEVER || s == WAITING)) || ((k == WORK || k == IO) && s == WAITING)) continue;
         TP_CALLBACK_ENVIRON env, own;
+        PTP_TIMER timer = NULL;
         PTP_POOL pool = one_thread(&env);
         PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL), rd = NULL, wr = NULL;
@@ -158,7 +172,7 @@ static void test_group(void)
         if (s == QUEUED) CHECK(TrySubmitThreadpoolCallback(g_block, NULL, &own) && WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0, "the blocker");
         if (k == WORK) { PTP_WORK o = CreateThreadpoolWork(g_work, &its_ctx, &env); if (s) SubmitThreadpoolWork(o); }
         if (k == WAIT) { PTP_WAIT o = CreateThreadpoolWait(g_wait, &its_ctx, &env); if (s) SetThreadpoolWait(o, ev, NULL); if (s == RAN || s == QUEUED) SetEvent(ev); }
-        if (k == TIMER) { PTP_TIMER o = CreateThreadpoolTimer(g_timer, &its_ctx, &env); if (s) SetThreadpoolTimer(o, in_ms(&ft, s == WAITING ? 60000 : 0), 0, 0); }
+        if (k == TIMER) { timer = CreateThreadpoolTimer(g_timer, &its_ctx, &env); if (s) SetThreadpoolTimer(timer, in_ms(&ft, s == WAITING ? 60000 : 0), 0, 0); }
         if (k == IO) {
             WCHAR pn[80];
             swprintf(pn, 80, L"\\\\.\\pipe\\test_pool_1440_%lu_%d_%d", GetCurrentProcessId(), s, cancel);
@@ -170,7 +184,13 @@ static void test_group(void)
         }
         if (k == SIMPLE) TrySubmitThreadpoolCallback(g_simple, &its_ctx, &env);
         if (s == RAN) for (int w = 0; w < 5000 && !ran; w++) Sleep(1);
-        if (s == QUEUED && k != WORK && k != SIMPLE) Sleep(20);   /* its thread queues it */
+        /* its thread has queued it: the timer is not set any more; the wait thread runs a callback of its own afterwards. (I/O:
+         * the close waits for a started one, or drops it) */
+        if (s == QUEUED && k == TIMER) for (int w = 0; w < 5000 && IsThreadpoolTimerSet(timer); w++) Sleep(1);
+        if (s == QUEUED && k == WAIT) {
+            HANDLE r;
+            CHECK(RegisterWaitForSingleObject(&r, ev, fires, entered, INFINITE, WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE) && WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0 && UnregisterWaitEx(r, INVALID_HANDLE_VALUE), "%lu", GetLastError());
+        }
         LONG before = ran;
         HANDLE t = s == QUEUED ? CreateThread(NULL, 0, lets_go, NULL, 0, NULL) : NULL;
         CloseThreadpoolCleanupGroupMembers(g, cancel, (void *)0x77);
@@ -187,7 +207,8 @@ static void test_group(void)
 /* ---- waits ---- */
 static void CALLBACK w_none(PTP_CALLBACK_INSTANCE i, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)c; (void)w; (void)r; InterlockedIncrement(&ran); }
 static void CALLBACK w_reg(void *c, BOOLEAN f) { (void)c; (void)f; InterlockedIncrement(&ran); }
-static void test_waits(void)
+static void run_child(const char *exe, const char *what, DWORD want);
+static void test_waits(const char *exe)
 {
     NTPROC(LONG, NtQueryEvent, (HANDLE, int, void *, ULONG, ULONG *));
     static const char *const how[] = { "SetThreadpoolWait(NULL)", "SetThreadpoolWait(another object)", "CloseThreadpoolWait", "UnregisterWait" };
@@ -213,6 +234,9 @@ static void test_waits(void)
         }
         CHECK(!taken && !ran, "%s: the signal was taken %ld times of 400, %ld callbacks", how[h], taken, ran);
     }
+    /* cancelled while the wait thread cannot answer: ended by ExitProcess, suspended in its wait */
+    run_child(exe, "cancel_at_exit", 7);
+    run_child(exe, "cancel_suspended", 7);
 }
 
 /* ---- ends, left: children ---- */
@@ -246,20 +270,47 @@ static DWORD WINAPI l_item(void *c) { leave_it((int)(INT_PTR)c); return 0; }
 static const char *const ends[] = { "itself", "from_outside", "idle", "wait_thread", "timer_thread" };
 static const char *const left[] = { "background", "languages", "transaction", "loader_lock" };
 static const DWORD left_code[] = { 0xC0000720, 0xC000071F, 0xC000071D, 0xC000071E };
+static PTP_WAIT held[3];
+static HANDLE its_ev[3];
+static void arm_held(void) { for (int i = 0; i < 3; i++) { its_ev[i] = CreateEventW(NULL, FALSE, FALSE, NULL); held[i] = CreateThreadpoolWait(w_none, NULL, NULL); SetThreadpoolWait(held[i], its_ev[i], NULL); } }
+static int cancel_held(void)   /* -> 7: the signals are still there */
+{
+    SetThreadpoolWait(held[0], NULL, NULL); SetThreadpoolWait(held[1], NULL, NULL); CloseThreadpoolWait(held[2]);
+    for (int i = 0; i < 3; i++) { SetEvent(its_ev[i]); if (WaitForSingleObject(its_ev[i], 0) != WAIT_OBJECT_0) return 6; }
+    return 7;
+}
+static void WINAPI at_exit(void *p) { (void)p; TerminateProcess(GetCurrentProcess(), cancel_held()); }   /* (every other thread has ended) */
+static DWORD WINAPI e_null(void *c) { SetLastError(0); *(LONG *)c = !TerminateThread(NULL, 7) && GetLastError() == ERROR_INVALID_HANDLE; SetEvent(entered); return 0; }
 static int child(const char *what)
 {
     HANDLE r;
+    if (!strcmp(what, "cancel_at_exit")) {
+        FlsSetValue(FlsAlloc(at_exit), (void *)1);
+        arm_held(); Sleep(50);   /* (asleep in its wait) */
+        ExitProcess(1);
+    }
+    if (!strcmp(what, "cancel_suspended")) {
+        HANDLE ev = CreateEventW(NULL, FALSE, TRUE, NULL);
+        RegisterWaitForSingleObject(&r, ev, e_tells, NULL, INFINITE, WT_EXECUTEINWAITTHREAD);
+        if (WaitForSingleObject(entered, LONG_WAIT) != WAIT_OBJECT_0) return 2;
+        arm_held(); Sleep(200);   /* (asleep: one suspended on its way there holds the cancel up, POOL-9) */
+        if (SuspendThread(worker) != 0) return 3;
+        int is = cancel_held();
+        ResumeThread(worker);
+        return is;
+    }
+    if (!strcmp(what, "null")) { LONG ok = 0; QueueUserWorkItem(e_null, &ok, 0); return WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0 && ok ? 7 : 1; }
     if (!strcmp(what, "nothing")) return 0;
     AddVectoredExceptionHandler(1, sees);
     for (int i = 0; i < 4; i++) if (!strcmp(what, left[i])) {
         want_code = left_code[i];
-        if (i & 1) { QueueUserWorkItem(l_item, (void *)(INT_PTR)i, i == 3 ? WT_EXECUTEINPERSISTENTTHREAD : 0); Sleep(300); return 1; }
+        if (i & 1) { QueueUserWorkItem(l_item, (void *)(INT_PTR)i, i == 3 ? WT_EXECUTEINPERSISTENTTHREAD : 0); Sleep(5000); return 1; }
         PTP_WORK w = CreateThreadpoolWork(l_work, (void *)(INT_PTR)i, NULL);
         SubmitThreadpoolWork(w); WaitForThreadpoolWorkCallbacks(w, FALSE);
         return 1;
     }
     want_code = 0xC000071C;
-    if (!strcmp(what, "itself")) { QueueUserWorkItem(e_itself, NULL, 0); Sleep(300); return 1; }
+    if (!strcmp(what, "itself")) { QueueUserWorkItem(e_itself, NULL, 0); Sleep(5000); return 1; }
     if (!strcmp(what, "from_outside")) QueueUserWorkItem(e_item, (void *)1, 0);
     if (!strcmp(what, "idle")) QueueUserWorkItem(e_item, NULL, 0);
     if (!strcmp(what, "wait_thread")) { HANDLE ev = CreateEventW(NULL, FALSE, TRUE, NULL); RegisterWaitForSingleObject(&r, ev, e_tells, NULL, INFINITE, WT_EXECUTEINWAITTHREAD); }
@@ -283,6 +334,7 @@ static void run_child(const char *exe, const char *what, DWORD want)
 static void test_ends(const char *exe)
 {
     for (int i = 0; i < 5; i++) run_child(exe, ends[i], 0xC000071C);
+    run_child(exe, "null", 7);   /* no handle: FALSE, error 6 */
     /* a thread of the program's own ends as before, also through the pool's check */
     NTPROC(void, TpCheckTerminateWorker, (HANDLE));
     HANDLE t = CreateThread(NULL, 0, e_item, (void *)1, 0, NULL); DWORD code = 0;
@@ -347,7 +399,6 @@ static void test_left(const char *exe)
 
 /* ---- limit ---- */
 static DWORD WINAPI l_blocks(void *c) { WaitForSingleObject(c, INFINITE); return 0; }
-static void CALLBACK l_fired(void *c, BOOLEAN f) { (void)f; SetEvent(c); }
 static HANDLE l_child(const char *exe)
 {
     char cmd[MAX_PATH + 40]; STARTUPINFOA si; PROCESS_INFORMATION pi;
@@ -364,7 +415,7 @@ static void test_starved(void)
 {
     HANDLE all = CreateEventW(NULL, TRUE, FALSE, NULL), fired = CreateEventW(NULL, FALSE, FALSE, NULL), qt = NULL;
     int n = 0;
-    CHECK(CreateTimerQueueTimer(&qt, NULL, l_fired, fired, 60000, 0, 0), "%lu", GetLastError());
+    CHECK(CreateTimerQueueTimer(&qt, NULL, fires, fired, 60000, 0, 0), "%lu", GetLastError());
     while (n < MOST && (t[n] = CreateThread(NULL, 0x10000, l_blocks, all, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL))) n++;
     CHECK(n < MOST, "no limit of threads: prlimit --nproc is missing");
     CHECK(ChangeTimerQueueTimer(NULL, qt, 1, 10), "%lu", GetLastError());
@@ -384,7 +435,7 @@ static void test_limit(const char *exe)
     while (n < MOST && (t[n] = CreateThread(NULL, 0x10000, l_blocks, n ? all : one, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL))) n++;
     CHECK(n < MOST, "no limit of threads: prlimit --nproc is missing");
     /* started while no thread can be made */
-    BOOL made = CreateTimerQueueTimer(&qt, NULL, l_fired, fired, 1, 0, 0);
+    BOOL made = CreateTimerQueueTimer(&qt, NULL, fires, fired, 1, 0, 0);
     CHECK(!made && GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "CreateTimerQueueTimer without its thread: %d, %lu", made, GetLastError());
     SetWaitableTimer(wt, &due, 0, NULL, NULL, FALSE);
     HANDLE dw = FindFirstChangeNotificationA(dir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
@@ -395,7 +446,7 @@ static void test_limit(const char *exe)
     for (int i = 0; i < n; i++) { WaitForSingleObject(t[i], LONG_WAIT); CloseHandle(t[i]); }
     for (int i = 0; i < 200; i++) { HANDLE p = CreateThread(NULL, 0, l_blocks, all, 0, NULL); if (p) { WaitForSingleObject(p, LONG_WAIT); CloseHandle(p); if (i > 3) break; } else Sleep(5); }   /* (the kernel's count follows) */
     /* the same again */
-    CHECK(CreateTimerQueueTimer(&qt, NULL, l_fired, fired, 1, 0, 0) && WaitForSingleObject(fired, 2000) == WAIT_OBJECT_0, "timer queue: never fires");
+    CHECK(CreateTimerQueueTimer(&qt, NULL, fires, fired, 1, 0, 0) && WaitForSingleObject(fired, 2000) == WAIT_OBJECT_0, "timer queue: never fires");
     CHECK(SetWaitableTimer(wt, &due, 0, NULL, NULL, FALSE) && WaitForSingleObject(wt, 2000) == WAIT_OBJECT_0, "waitable timer: never signals");
     dw = FindFirstChangeNotificationA(dir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
     snprintf(f, sizeof f, "%s\\new", dir);
@@ -415,7 +466,7 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(what, "child")) { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); return child(argv[2]); }
     if (!strcmp(what, "timers")) test_timers();
     else if (!strcmp(what, "group")) test_group();
-    else if (!strcmp(what, "waits")) test_waits();
+    else if (!strcmp(what, "waits")) test_waits(argv[0]);
     else if (!strcmp(what, "ends")) test_ends(argv[0]);
     else if (!strcmp(what, "left")) test_left(argv[0]);
     else if (!strcmp(what, "limit")) test_limit(argv[0]);

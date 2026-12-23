@@ -1440,7 +1440,7 @@ void tt_tp_check_terminate(HANDLE h)
 }
 static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
 {
-    tt_tp_check_terminate(h);
+    if (h) tt_tp_check_terminate(h);   /* (NULL is no thread: FALSE, error 6) */
     return tt_thread_terminate(h, code);
 }
 extern void tt_xusb_thread_gone(uint64_t);
