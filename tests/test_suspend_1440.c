@@ -1,5 +1,9 @@
 /* SuspendThread, SetThreadContext and ResumeThread on threads that are where a stop is difficult (batch SUSPEND). One group per run:
  *   raise     a context set while the thread is inside a raise is applied, and the raise is over (SC-1)
+ *   overflow  a thread whose call has used up the stack shows the program's code that made the call (SE-3)
+ *   many      many threads are stopped, looked at and resumed; none runs after SuspendThread returned (SCALE-4, HOT-8; Windows 11: 0
+ *             of 300 suspensions, two reads of the counter at once and after 1 ms)
+ *   rights    GetProcessId needs a query right (LOGIC-8)
  * A thread that is stopped in the dispatcher or an unwinder is in user mode on Windows: the new context counts from the resume on,
  * no handler runs any more. */
 #define _WIN32_WINNT 0x0A00
@@ -164,11 +168,137 @@ static void group_raise(void)
     CHECK(!lost, "a thread that raises all the time: %d of %d contexts were never applied", lost, rounds);
 }
 
+/* ---------------------------------------------------------------- overflow */
+enum { DEEP = 48 };
+#define OVERFLOWED 0xFD
+static HANDLE let_go;
+static struct at_end { SIZE_T room; volatile LONG there; } ends[DEEP];
+static LONG CALLBACK on_overflow(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_STACK_OVERFLOW) ExitThread(OVERFLOWED);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static __attribute__((noinline)) DWORD hold(struct at_end *e) { e->there = 1; return WaitForSingleObject(let_go, INFINITE) + 1; }
+static __attribute__((noinline)) DWORD WINAPI near_end(void *p)
+{
+    struct at_end *e = p;
+    char here;
+    /* the lowest address the program can use (tests/test_stack_growth_1440.c) */
+    SIZE_T end = *(SIZE_T *)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1478 : 0xE0C)) + 0x8000;
+    volatile char *room = _alloca((SIZE_T)&here - end - e->room);
+    DWORD r = hold(e);
+    room[0] = 1;
+    return r;
+}
+static void group_overflow(void)
+{
+    HANDLE th[DEEP];
+    int wrong = 0, moved_pc = 0, overflows = 0;
+    let_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    AddVectoredExceptionHandler(1, on_overflow);
+    for (int i = 0; i < DEEP; i++) {
+        ends[i].room = 256 + i * 64;
+        th[i] = CreateThread(NULL, 0x20000, near_end, &ends[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    }
+    for (int i = 0; i < DEEP; i++) {
+        CONTEXT c = { .ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER }, d = c;
+        while (!ends[i].there && WaitForSingleObject(th[i], 0) == WAIT_TIMEOUT) SwitchToThread();
+        spin_us(50);
+        /* (a stop in hold() before the call shows its code too) */
+        if (SuspendThread(th[i]) || !GetThreadContext(th[i], &c)) { CHECK(0, "thread %d: %lu", i, GetLastError()); continue; }
+        ULONG_PTR pc = PC(c) - (ULONG_PTR)hold;
+        if (pc - 1 > 200) { if (!wrong++) printf("  %u bytes above the end: pc %p, hold %p, near_end %p\n", (unsigned)ends[i].room, (void *)PC(c), (void *)hold, (void *)near_end); }
+        CHECK(SetThreadContext(th[i], &c) && GetThreadContext(th[i], &d), "SetThreadContext: %lu", GetLastError());
+        moved_pc += PC(d) != PC(c) || SP(d) != SP(c);
+        ResumeThread(th[i]);
+    }
+    CHECK(!wrong && !moved_pc, "%d of %d threads near the end of their stack do not show the call they are in, %d show another one after the same context was set", wrong, DEEP, moved_pc);
+    SetEvent(let_go);
+    for (int i = 0; i < DEEP; i++) {
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(th[i], 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th[i], &code), "a thread does not end");
+        CHECK(code == 1 || code == OVERFLOWED, "a thread near the end of its stack ends with %lx", code);
+        overflows += code == OVERFLOWED;
+        CloseHandle(th[i]);
+    }
+    printf("  %d of %d calls used up the stack\n", overflows, DEEP);
+    CHECK(overflows, "no call used up the stack: nothing was tested");
+}
+
+/* ---------------------------------------------------------------- many */
+enum { PARKED = 48, BUSY = 4 };
+static volatile LONG at_wait;
+static volatile LONG64 counters[BUSY * 16];
+static __attribute__((noinline)) DWORD WINAPI parked(void *p) { (void)p; InterlockedIncrement(&at_wait); DWORD r = WaitForSingleObject(let_go, INFINITE); at_wait--; return r; }
+static DWORD WINAPI busy(void *p) { volatile LONG *c = p; while (!quit) (*c)++; return 0; }
+static void group_many(void)
+{
+    HANDLE th[PARKED + BUSY];
+    LARGE_INTEGER f, t[4];
+    int bad = 0, ran = 0;
+    double best[3] = { 1e9, 1e9, 1e9 };
+    let_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    QueryPerformanceFrequency(&f);
+    for (int i = 0; i < PARKED; i++) th[i] = CreateThread(NULL, 0x10000, parked, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    while (at_wait < PARKED) SwitchToThread();
+    Sleep(5);
+    for (int round = 0; round < 15; round++) {
+        CONTEXT c;
+        QueryPerformanceCounter(&t[0]);
+        for (int i = 0; i < PARKED; i++) bad += SuspendThread(th[i]) != 0;
+        QueryPerformanceCounter(&t[1]);
+        for (int i = 0; i < PARKED; i++) {
+            c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            bad += !GetThreadContext(th[i], &c) || PC(c) - (ULONG_PTR)parked - 1 > 200;
+        }
+        QueryPerformanceCounter(&t[2]);
+        for (int i = 0; i < PARKED; i++) bad += ResumeThread(th[i]) != 1;
+        QueryPerformanceCounter(&t[3]);
+        for (int k = 0; k < 3; k++) {
+            double us = (double)(t[k + 1].QuadPart - t[k].QuadPart) * 1e6 / f.QuadPart;
+            if (us < best[k]) best[k] = us;
+        }
+    }
+    printf("  %d parked threads, best of 15: suspend %.0f us, contexts %.0f us, resume %.0f us\n", PARKED, best[0], best[1], best[2]);
+    for (int i = 0; i < BUSY; i++) th[PARKED + i] = CreateThread(NULL, 0x10000, busy, (void *)&counters[i * 16], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    for (int k = 0; k < 300; k++) {
+        const int i = k % BUSY;
+        volatile LONG *n = (volatile LONG *)&counters[i * 16];
+        bad += SuspendThread(th[PARKED + i]) != 0;
+        LONG a = *n;
+        spin_us(100);
+        ran += a != *n;
+        bad += ResumeThread(th[PARKED + i]) != 1;
+    }
+    CHECK(!bad, "%d calls failed or showed a wrong place", bad);
+    CHECK(!ran, "%d of 300 times the thread ran after SuspendThread returned", ran);
+    quit = 1;
+    SetEvent(let_go);
+    for (int i = 0; i < PARKED + BUSY; i++) { CHECK(WaitForSingleObject(th[i], 10000) == WAIT_OBJECT_0, "thread %d does not go on", i); CloseHandle(th[i]); }
+}
+
+/* ---------------------------------------------------------------- rights */
+static void group_rights(void)
+{
+    static const struct { DWORD access; BOOL ok; } want[] = { { SYNCHRONIZE, FALSE }, { PROCESS_VM_READ, FALSE }, { PROCESS_QUERY_INFORMATION, TRUE }, { PROCESS_QUERY_LIMITED_INFORMATION, TRUE } };
+    for (int i = 0; i < 4; i++) {
+        HANDLE p = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &p, want[i].access, FALSE, 0), "DuplicateHandle: %lu", GetLastError());
+        SetLastError(0xDEAD);
+        DWORD pid = GetProcessId(p), e = GetLastError();
+        CHECK(want[i].ok ? pid == GetCurrentProcessId() : !pid && e == ERROR_ACCESS_DENIED, "GetProcessId with access %lx: %lu, error %lu", want[i].access, pid, e);
+        CloseHandle(p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *g = argc > 1 ? argv[1] : "";
     if (!strcmp(g, "raise")) group_raise();
+    else if (!strcmp(g, "overflow")) group_overflow();
+    else if (!strcmp(g, "many")) group_many();
+    else if (!strcmp(g, "rights")) group_rights();
     else { printf("unknown group %s\n", g); return 2; }
     if (!fails) printf("SUSPEND %s OK\n", g);
     return fails != 0;

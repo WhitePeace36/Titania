@@ -696,6 +696,7 @@ static void stop_signal(pid_t tid, bool force, bool self)
  * thread really is, the return address, not that page. (A sampling profiler or a garbage collector that looks
  * the program counter up would find no module there.) true: the saved context was changed. */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 #ifdef __x86_64__
 #define UC_PC_LV(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RIP])
 #define CTX_PC(c) ((c)->Rip)
@@ -1137,6 +1138,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 #endif
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
+    ip = tt_real_return(ip, (uintptr_t)slot);   /* (bug: with an overflow pending there the program's frame was not found) */
     if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
     if (!tt_pe_code_addr(ip)) {
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
@@ -1173,8 +1175,9 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
         _Unwind_Backtrace(pe_frame, w);
         uintptr_t s = (uintptr_t)w->slot;
         if (s && s >= sp && s - sp <= (64u << 20) && !(s & (sizeof(void *) - 1))) {
-            if (w->pend) ok = *w->slot == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
-            else ok = *w->slot == w->ra && w->ra > 16 && tt::call_before((const uint8_t *)w->ra);
+            const uintptr_t held = tt_real_return(*w->slot, s);
+            if (w->pend) ok = held == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
+            else ok = held == w->ra && w->ra > 16 && tt::call_before((const uint8_t *)w->ra);
 #ifndef __x86_64__
             if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
 #endif
@@ -1382,12 +1385,14 @@ static void pe_arm(tt_thread *t, void *uc)
         susp_fatal_log(msg, sizeof msg - 1);
         return;
     }
-    r->slot = slot; r->ra = t->susp_pe_ra; r->orig_slot = *slot;
+    r->slot = slot; r->ra = t->susp_pe_ra; r->orig_slot = tt_real_return(*slot, (uintptr_t)slot);
     memcpy(&r->shown.c, sshown, sizeof r->shown.c);
     memcpy(&r->set.c, sctx, sizeof r->set.c);
     r->ymm = t->susp_ymm & 2 ? 1 : 0;
     if (r->ymm) memcpy(r->ymmh, t->susp_ymmh, 256);
-    *slot = (uintptr_t)tt_pe_ret_tramp;
+    /* (behind a pending overflow: the return raises that one with the new context, seh.cpp) */
+    if (*slot == tt_stack_overflow_magic() && t->so_slot == (void **)slot) t->so_ret = (void *)tt_pe_ret_tramp;
+    else *slot = (uintptr_t)tt_pe_ret_tramp;
     __atomic_store_n(&r->state, (gen & ~3u) | 2, __ATOMIC_RELEASE);
     tt_pe_new = 1;
 }
