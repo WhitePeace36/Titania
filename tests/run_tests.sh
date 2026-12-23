@@ -1484,7 +1484,7 @@ wayland_tests() {  # compositor-label
             rm -rf "$sd"
         fi
         # what shows through it (the round corners of a launcher were black): exact pixels of the compositor's picture
-        for dm in own layered remote nested popup d3d12 gl; do
+        for dm in own layered remote nested again popup d3d12 gl; do
             dn="test_dcomp_alpha_1440 $dm (transparent pixels of DirectComposition content show what is below, on screen)"
             [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "$dn" || continue
             sd=$(mktemp -d); mkdir "$sd/p"

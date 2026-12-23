@@ -621,6 +621,7 @@ struct gdi_surface_entry {
     bool has_pending;
     uint64_t since;
     uint64_t seq;                       /* monotonic snapshot/resize sequence for cross-thread present ordering */
+    bool drawn;                         /* something was drawn on it, it is not just the white of a new one */
 };   /* damage not presented yet, since when */
 namespace tt_gdi {
 std::unordered_map<HWND, gdi_surface_entry> surfaces;
@@ -654,6 +655,8 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
     if (auto it = surfaces.find(top->hwnd); it != surfaces.end()) {
         gdi_surface_entry &e = it->second;
         gdi_bitmap *b = e.bmp;
+        /* a minimized window keeps the picture UpdateLayeredWindow gave it (the program need not draw it again) */
+        if (top->minimized && tt_window_is_ulw(top)) { cw = std::max(cw, b->w); ch = std::max(ch, b->h); }
         if (b->w != cw || b->h != ch) {   /* resized: keep what overlaps */
             int stride; size_t n;
             uint8_t *m = bitmap_size(cw, ch, 32, &stride, &n) ? (uint8_t *)calloc(1, n) : nullptr;
@@ -673,7 +676,7 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
     std::shared_ptr<uint8_t> bk(b->mem, free);
     uint32_t *px = (uint32_t *)b->top;
     for (long i = 0; i < (long)b->w * b->h; i++) px[i] = 0xFFFFFF;   /* a new window is white until painted (the 1x1 fallback too: review 87 R1) */
-    auto [it, ins] = surfaces.emplace(top->hwnd, gdi_surface_entry{ top->hwnd, b, std::move(bk), {}, false, 0, 0 });
+    auto [it, ins] = surfaces.emplace(top->hwnd, gdi_surface_entry{ top->hwnd, b, std::move(bk), {}, false, 0, 0, false });
     b->surface_entry = &it->second;
     return b;
 }
@@ -737,7 +740,8 @@ void gdi_window_destroyed(tt_window *w)
  * (DCX_CLIPSIBLINGS) */
 extern "C" bool tt_is_window_update_locked(HWND h);
 enum { DCX_WINDOW_ = 0x1, DCX_CLIPCHILDREN_ = 0x8, DCX_CLIPSIBLINGS_ = 0x10, DCX_EXCLUDERGN_ = 0x40, DCX_INTERSECTRGN_ = 0x80,
-       DCX_INTERSECTUPDATE_ = 0x200, DCX_LOCKWINDOWUPDATE_ = 0x400, DCX_USESTYLE_ = 0x10000 };
+       DCX_INTERSECTUPDATE_ = 0x200, DCX_LOCKWINDOWUPDATE_ = 0x400, DCX_USESTYLE_ = 0x10000,
+       DCX_ULW_ = 0x40000000 /* ours: tt_gdi_ulw_dc */ };
 extern bool tt_window_draws_nowhere(tt_window *w), tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
 extern void tt_layered_compose(tt_window *w);
 static bool place_window_dc(gdi_dc *dc, DWORD flags)
@@ -787,7 +791,8 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
     /* a window UpdateLayeredWindow shows has no surface to paint on: drawing into it (WM_PAINT, GetDC) does
      * not show, as on Windows (bug, topic 99: a WM_PAINT painted over the picture it had been handed) */
-    if ((tt_window_is_ulw(top) && !top->ulw_drawing) || tt_window_draws_nowhere(w)) pixman_region32_clear(dc->visrgn);
+    bool ulw = dc->dcex_flags & DCX_ULW_;
+    if ((tt_window_is_ulw(top) && !(ulw && w == top)) || (!ulw && tt_window_draws_nowhere(w))) pixman_region32_clear(dc->visrgn);
     if (!(flags & DCX_LOCKWINDOWUPDATE_) && tt_is_window_update_locked(w->hwnd)) pixman_region32_clear(dc->visrgn);
     if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */
         pixman_region32_t u; pixman_region32_init(&u);
@@ -870,6 +875,7 @@ static void collect_present_locked(gdi_dc *dc, std::vector<pending_present> &out
     dc->has_dirty = false;
     gdi_surface_entry *e = dc->surface->surface_entry;
     if (!e) return;
+    e->drawn = true;
     if (!e->has_pending) { e->pending = dc->dirty; e->has_pending = true; e->since = mono_ms(); }
     else {
         e->pending.left = std::min(e->pending.left, dc->dirty.left); e->pending.top = std::min(e->pending.top, dc->dirty.top);
@@ -878,14 +884,16 @@ static void collect_present_locked(gdi_dc *dc, std::vector<pending_present> &out
     if (defer_depth > 0 && mono_ms() - e->since < 16) return;
     collect_surface_locked(*e, out);
 }
-/* xembed.cpp (a native thread): a buffer came back to an embedded child with frames still pending */
+/* xembed.cpp (a native thread): a buffer came back to an embedded child with frames still pending, or it is visible
+ * again. One that never drew has nothing to show (bug: a browser's window became a white sheet below the round corners
+ * of its page when the launcher was hidden and shown) */
 void tt_gdi_embed_reflush(HWND e)
 {
     pending_present job = {};
     bool found = false;
     {
         gdi_guard g;
-        if (auto it = surfaces.find(e); it != surfaces.end()) {
+        if (auto it = surfaces.find(e); it != surfaces.end() && it->second.drawn) {
             gdi_surface_entry &x = it->second;
             gdi_bitmap *b = x.bmp;
             job = { e, NULL, x.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, {}, false };
@@ -978,6 +986,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
     dc->hwnd = hwnd; dc->whole_window = whole;
     dc->owner_thread = pthread_self();
     dc->owner_kind = is_own ? 1 : is_cls ? 2 : 0;
+    dc->dcex_flags = flags & DCX_ULW_;
     if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
     place_window_dc(dc, flags);
     HDC h = (HDC)gdi_add(dc);
@@ -1013,8 +1022,12 @@ extern "C" void tt_gdi_lock_update_changed(HWND hwnd)
 }
 static WINAPI TT_NOSP HDC tt_GetDC(HWND h) { return window_dc(h, false, DCX_USESTYLE_); }
 static WINAPI TT_NOSP HDC tt_GetWindowDC(HWND h) { return window_dc(h, true, DCX_USESTYLE_); }
+/* user32_ext.cpp: the DC UpdateLayeredWindow draws the picture with, the only one that draws on such a window. A mark on
+ * the DC (bug: one on the window let other threads' DCs draw over the picture, and a resize meanwhile lost it) */
+HDC tt_gdi_ulw_dc(HWND h) { return window_dc(h, true, DCX_USESTYLE_ | DCX_ULW_); }
 static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 {
+    flags &= ~DCX_ULW_;
     HDC h_dc = window_dc(h, (flags & DCX_WINDOW_) != 0, flags);
     if (h_dc && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_ | DCX_LOCKWINDOWUPDATE_))) {
         gdi_guard g;
