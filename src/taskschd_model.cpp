@@ -10,6 +10,7 @@
 #include "taskschd.h"
 #include "util/ascii.h"
 #include "util/flock_ns.h"
+#include "util/time64.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -19,7 +20,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
-#include <limits>
 
 namespace ts {
 
@@ -368,7 +368,20 @@ int days_in_month(int y, int m)
     return m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0) ? 29 : d[m - 1];
 }
 /* M6: digits only (%4d took a sign or a space), the day within its month (2026-02-31 was March 3), zone offsets in range */
-bool parse_time(const std::string &s, time_t *t)
+/* a wall clock time -> seconds: checked by the caller, so there always is one */
+static int64_t wall_time(int Y, int M, int D, int h, int m, int sec)
+{
+    struct tm tm = {};
+    tm.tm_year = Y - 1900; tm.tm_mon = M - 1; tm.tm_mday = D; tm.tm_hour = h; tm.tm_min = m; tm.tm_sec = sec; tm.tm_isdst = -1;
+    return tt_mktime64(&tm);
+}
+bool parse_systime(const WORD st[8], int64_t *t)
+{
+    if (st[0] < 1601 || st[0] > 30827 || st[3] < 1 || st[3] > days_in_month(st[0], st[1]) || st[4] > 23 || st[5] > 59 || st[6] > 59 || st[7] > 999) return false;
+    *t = wall_time(st[0], st[1], st[3], st[4], st[5], st[6]);
+    return true;
+}
+bool parse_time(const std::string &s, int64_t *t)
 {
     if (!digits(s, 0, 4) || s.size() < 10 || s[4] != '-' || !digits(s, 5, 2) || s[7] != '-' || !digits(s, 8, 2)) return false;
     int Y = num(s, 0, 4), M = num(s, 5, 2), D = num(s, 8, 2), h = 0, m = 0, sec = 0;
@@ -380,9 +393,7 @@ bool parse_time(const std::string &s, time_t *t)
         if (i < s.size() && s[i] == '.') { i++; size_t f = i; while (i < s.size() && isdigit((unsigned char)s[i])) i++; if (i == f) return false; }
     }
     if (M < 1 || M > 12 || D < 1 || D > days_in_month(Y, M) || h > 23 || m > 59 || sec > 59) return false;
-    struct tm tm = {};
-    tm.tm_year = Y - 1900; tm.tm_mon = M - 1; tm.tm_mday = D; tm.tm_hour = h; tm.tm_min = m; tm.tm_sec = sec; tm.tm_isdst = -1;
-    if (i == s.size()) { *t = mktime(&tm); return true; }
+    if (i == s.size()) { *t = wall_time(Y, M, D, h, m, sec); return true; }
     int off = 0;
     if (s[i] == 'Z' && i + 1 == s.size()) off = 0;
     else if ((s[i] == '+' || s[i] == '-') && s.size() - i == 6 && digits(s, i + 1, 2) && s[i + 3] == ':' && digits(s, i + 4, 2)) {
@@ -391,22 +402,23 @@ bool parse_time(const std::string &s, time_t *t)
         off = (oh * 60 + om) * 60;
         if (s[i] == '-') off = -off;
     } else return false;
-    *t = timegm(&tm) - off;
+    *t = tt_days_from_civil(Y, M, D) * 86400 + h * 3600 + m * 60 + sec - off;
     return true;
 }
-std::string format_time(time_t t)
+std::string format_time(int64_t t)
 {
     struct tm tm;
-    if (!localtime_r(&t, &tm)) return "";
+    if (!tt_localtime64(t, &tm)) return "";
     char b[32];
     snprintf(b, sizeof b, "%04d-%02d-%02dT%02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     return b;
 }
-double to_date(time_t t)
+static int64_t day_of(const struct tm &tm) { return tt_days_from_civil(tm.tm_year + 1900LL, tm.tm_mon + 1, tm.tm_mday); }
+double to_date(int64_t t)
 {
     struct tm tm;
-    if (!localtime_r(&t, &tm)) return 0.0;
-    return (double)timegm(&tm) / 86400.0 + 25569.0;   /* the local wall clock in days from 1899-12-30 */
+    if (!tt_localtime64(t, &tm)) return 0.0;
+    return (double)(day_of(tm) * 86400 + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) / 86400.0 + 25569.0;   /* the local wall clock in days from 1899-12-30 */
 }
 
 /* ------------------------------------------------------------------ the schema check */
@@ -434,10 +446,10 @@ const char *const trigger_names[] = { "BootTrigger", "RegistrationTrigger", "Idl
 const char *const action_names[] = { "Exec", "ComHandler", "SendEmail", "ShowMessage", nullptr };
 bool in(const char *const *list, const std::string &n) { for (int i = 0; list[i]; i++) if (n == list[i]) return true; return false; }
 
-HRESULT check_leaves(const Node *n, bool in_data)
+HRESULT check_leaves(Node *n, bool in_data)
 {
     if (in_data) return S_OK;
-    for (const Node *k : n->kids) {
+    for (Node *k : n->kids) {
         if (k->name == "Data" && n->name == "ComHandler") continue;   /* free-form */
         if (k->name == "ValueQueries" || k->name == "Subscription") continue;
         if (k->kids.empty()) {
@@ -449,7 +461,7 @@ HRESULT check_leaves(const Node *n, bool in_data)
                 while (!v.empty() && isspace((unsigned char)v.back())) v.pop_back();
                 size_t b = 0; while (b < v.size() && isspace((unsigned char)v[b])) b++;
                 v = v.substr(b);
-                bool ok = true, bv; int64_t d; time_t t;
+                bool ok = true, bv; int64_t d, t;
                 if (l.kind == K_BOOL) ok = parse_bool(v, &bv);
                 else if (l.kind == K_DUR) ok = parse_duration(v, &d);
                 else if (l.kind == K_TIME) ok = parse_time(v, &t);
@@ -459,6 +471,7 @@ HRESULT check_leaves(const Node *n, bool in_data)
                     ok = !v.empty() && !*e && x >= lo && x <= hi;
                 } else ok = strstr(l.values, ("|" + v + "|").c_str()) != nullptr;
                 if (!ok) return SCHED_E_INVALIDVALUE;
+                k->text = v;   /* bug: read with its blanks later, where it was no value: a disabled task ran, a StartBoundary never came */
                 break;
             }
         } else if (HRESULT hr = check_leaves(k, false)) return hr;
@@ -530,34 +543,26 @@ int trigger_type(const Node *t)
     return TT_CUSTOM;
 }
 
-static int64_t day_number(time_t t)
+static int64_t day_number(int64_t t)
 {
     struct tm tm;
-    if (!localtime_r(&t, &tm)) return 0;
-    return (int64_t)(timegm(&tm) / 86400);
+    return tt_localtime64(t, &tm) ? day_of(tm) : 0;
 }
 /* the local wall-clock time `hms` (seconds of the day) on day number d */
-static time_t at_day(int64_t d, int hms)
+static int64_t at_day(int64_t d, int hms)
 {
-    int64_t sec = 0;
-    if (__builtin_mul_overflow(d, (int64_t)86400, &sec) ||
-        sec < (int64_t)std::numeric_limits<time_t>::min() || sec > (int64_t)std::numeric_limits<time_t>::max())
-        return (time_t)-1;
-    time_t u = (time_t)sec;
-    struct tm tm;
-    if (!gmtime_r(&u, &tm)) return (time_t)-1;
-    tm.tm_hour = hms / 3600; tm.tm_min = hms / 60 % 60; tm.tm_sec = hms % 60; tm.tm_isdst = -1;
-    return mktime(&tm);
+    int64_t y; int m, day;
+    tt_civil_from_days(d, &y, &m, &day);
+    return wall_time((int)y, m, day, hms / 3600, hms / 60 % 60, hms % 60);
 }
 
-time_t next_fire(Node *t, time_t after, bool starts_only)
+int64_t next_fire(Node *t, int64_t after, bool starts_only)
 {
     bool on = true;
     if (Node *e = find(t, "Enabled")) parse_bool(e->text, &on);
-    time_t start;
-    if (!on || !parse_time(text(t, "StartBoundary"), &start)) return 0;
-    time_t end = 0;
-    if (has(t, "EndBoundary") && !parse_time(text(t, "EndBoundary"), &end)) end = 0;
+    int64_t start, end = TS_NEVER;
+    if (!on || !parse_time(text(t, "StartBoundary"), &start)) return TS_NEVER;
+    if (has(t, "EndBoundary") && !parse_time(text(t, "EndBoundary"), &end)) end = TS_NEVER;
     int64_t iv = 0, dur = 0;
     if (Node *r = find(t, "Repetition")) {
         if (!parse_duration(text(r, "Interval"), &iv) || iv < 60) iv = 0;
@@ -565,26 +570,25 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
     }
     if (starts_only) iv = 0;
     /* the first time of one start's series after `after` */
-    auto series = [&](time_t a) -> time_t {
+    auto series = [&](int64_t a) -> int64_t {
         if (a > after) return a;
-        if (!iv) return 0;
+        if (!iv) return TS_NEVER;
         int64_t diff = 0, step = 0, x = 0;
-        if (__builtin_sub_overflow((int64_t)after, (int64_t)a, &diff)) return 0;
+        if (__builtin_sub_overflow(after, a, &diff)) return TS_NEVER;
         int64_t k = diff / iv + 1;
-        if (__builtin_mul_overflow(k, iv, &step) || __builtin_add_overflow((int64_t)a, step, &x)) return 0;
+        if (__builtin_mul_overflow(k, iv, &step) || __builtin_add_overflow(a, step, &x)) return TS_NEVER;
         if (dur) {
             int64_t lim = 0;
-            if (!__builtin_add_overflow((int64_t)a, dur, &lim) && x >= lim) return 0;
+            if (!__builtin_add_overflow(a, dur, &lim) && x >= lim) return TS_NEVER;
         }
-        if (x < (int64_t)std::numeric_limits<time_t>::min() || x > (int64_t)std::numeric_limits<time_t>::max()) return 0;
-        return (time_t)x;
+        return x;
     };
     int type = trigger_type(t);
-    time_t best = 0;
+    int64_t best = TS_NEVER;
     if (type == TT_TIME) best = series(start);
     else if (type == TT_DAILY || type == TT_WEEKLY) {
         struct tm st;
-        if (!localtime_r(&start, &st)) return 0;
+        if (!tt_localtime64(start, &st)) return TS_NEVER;
         int hms = st.tm_hour * 3600 + st.tm_min * 60 + st.tm_sec;
         int64_t d0 = day_number(start), da = day_number(after);
         int64_t every = 1;
@@ -602,17 +606,16 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
         int64_t step_days = type == TT_DAILY ? every : 7 * every;
         int64_t back = (dur ? std::min<int64_t>(dur / 86400 + 2, kMaxBack) : step_days) + 1;
         int64_t first = std::max(d0, da - back), sunday0 = d0 - st.tm_wday;
-        for (int64_t d = first; d <= da + 7 * every + 1 && d <= d0 + 366 * 50; d++) {
+        for (int64_t d = first; d <= std::max(da, d0) + 7 * every + 1; d++) {
             if (type == TT_DAILY) { if ((d - d0) % every) continue; }
             else {
                 int wd = (int)(((d - sunday0) % 7 + 7) % 7);
                 if (!(mask & (1 << wd)) || ((d - sunday0) / 7) % every) continue;
             }
-            time_t a = at_day(d, hms);
-            if (a == (time_t)-1 || a < start) continue;
-            time_t x = series(a);
-            if (x && (!best || x < best)) best = x;
-            if (best && a > after) break;   /* later starts only come later */
+            int64_t a = at_day(d, hms);
+            if (a < start) continue;
+            best = std::min(best, series(a));
+            if (best != TS_NEVER && a > after) break;   /* later starts only come later */
         }
     }
     else if (type == TT_MONTHLY || type == TT_MONTHLYDOW) {   /* M5 */
@@ -620,7 +623,7 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
                                               "October", "November", "December" };
         static const char *const names[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
         struct tm st;
-        if (!localtime_r(&start, &st)) return 0;
+        if (!tt_localtime64(start, &st)) return TS_NEVER;
         int hms = st.tm_hour * 3600 + st.tm_min * 60 + st.tm_sec;
         std::string by = type == TT_MONTHLY ? "ScheduleByMonth/" : "ScheduleByMonthDayOfWeek/";
         int mmask = 0, wmask = 0, dow = 0;
@@ -651,33 +654,26 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
         int64_t d0 = day_number(start), da = day_number(after);
         int64_t back = (dur ? std::min<int64_t>(dur / 86400 + 2, kMaxBack) : 0) + 1;
         /* a day that exists only every 4 years (29 February) is within 8 */
-        for (int64_t d = std::max(d0, da - back); d <= da + 366 * 8 + 1; d++) {
-            int64_t sec = 0;
-            if (__builtin_mul_overflow(d, (int64_t)86400, &sec) ||
-                sec < (int64_t)std::numeric_limits<time_t>::min() || sec > (int64_t)std::numeric_limits<time_t>::max())
-                break;
-            time_t u = (time_t)sec;
-            struct tm g;
-            if (!gmtime_r(&u, &g)) continue;
-            int dim = days_in_month(g.tm_year + 1900, g.tm_mon + 1);
-            if (dim <= 0) continue;
-            if (!(mmask & (1 << g.tm_mon))) { d += dim - g.tm_mday; continue; }   /* (the rest of the month) */
+        for (int64_t d = std::max(d0, da - back); d <= std::max(da, d0) + 366 * 8 + 1; d++) {
+            int64_t year; int mon, mday, wday = (int)(((d + 4) % 7 + 7) % 7);   /* (day 0 was a Thursday) */
+            tt_civil_from_days(d, &year, &mon, &mday);
+            int dim = tt_days_in_month(year, mon);
+            if (!(mmask & (1 << (mon - 1)))) { d += dim - mday; continue; }   /* (the rest of the month) */
             bool hit;
             /* a day the month does not have (31 in a 30-day month) is skipped, as on Windows; Last is the month's last */
-            if (type == TT_MONTHLY) hit = (dmask & (1u << g.tm_mday)) || (last && g.tm_mday == dim);
+            if (type == TT_MONTHLY) hit = (dmask & (1u << mday)) || (last && mday == dim);
             else {
-                int wk = (g.tm_mday - 1) / 7 + 1;
-                hit = (dow & (1 << g.tm_wday)) && ((wk <= 4 && (wmask & (1 << wk))) || (last && g.tm_mday + 7 > dim));
+                int wk = (mday - 1) / 7 + 1;
+                hit = (dow & (1 << wday)) && ((wk <= 4 && (wmask & (1 << wk))) || (last && mday + 7 > dim));
             }
             if (!hit) continue;
-            time_t a = at_day(d, hms);
-            if (a == (time_t)-1 || a < start) continue;
-            time_t x = series(a);
-            if (x && (!best || x < best)) best = x;
-            if (best && a > after) break;
+            int64_t a = at_day(d, hms);
+            if (a < start) continue;
+            best = std::min(best, series(a));
+            if (best != TS_NEVER && a > after) break;
         }
     }
-    if (best && end && best > end) return 0;
+    if (best > end) return TS_NEVER;
     return best;
 }
 
@@ -903,12 +899,12 @@ TaskState load_state(const std::string &path)
     while ((n = getline(&line, &cap, f)) >= 0) {
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
         std::string l(line, (size_t)n);
-        if (!l.compare(0, 8, "lastrun=")) s.last_run = (time_t)strtoll(l.c_str() + 8, nullptr, 10);
+        if (!l.compare(0, 8, "lastrun=")) s.last_run = strtoll(l.c_str() + 8, nullptr, 10);
         else if (!l.compare(0, 7, "result=")) s.result = (HRESULT)strtoul(l.c_str() + 7, nullptr, 16);
         else if (!l.compare(0, 7, "missed=")) s.missed = atol(l.c_str() + 7);
         else if (!l.compare(0, 3, "sd=")) s.sd = l.substr(3);
         else if (!l.compare(0, 9, "elevated=")) s.elevated = l[9] == '1';
-        else if (!l.compare(0, 11, "registered=")) s.registered = (time_t)strtoll(l.c_str() + 11, nullptr, 10);
+        else if (!l.compare(0, 11, "registered=")) s.registered = strtoll(l.c_str() + 11, nullptr, 10);
         else if (!l.compare(0, 5, "hash=")) s.hash = l.substr(5);
         else if (!l.compare(0, 9, "hashprev=")) s.hash_prev = l.substr(9);
     }
@@ -967,7 +963,7 @@ std::vector<Instance> instances(const std::string &path)
             std::string l(line, (size_t)n);
             if (!l.compare(0, 5, "path=")) in.path = l.substr(5);
             else if (!l.compare(0, 4, "pid=")) in.pid = (DWORD)strtoul(l.c_str() + 4, nullptr, 10);
-            else if (!l.compare(0, 6, "start=")) in.start = (time_t)strtoll(l.c_str() + 6, nullptr, 10);
+            else if (!l.compare(0, 6, "start=")) in.start = strtoll(l.c_str() + 6, nullptr, 10);
             else if (!l.compare(0, 7, "action=")) in.action = l.substr(7);
         }
         fclose(f);

@@ -69,17 +69,20 @@ std::string utf16_file_to_utf8(const std::vector<uint8_t> &b);   /* BOM / encodi
 /* values */
 bool parse_bool(const std::string &s, bool *v);
 bool parse_duration(const std::string &s, int64_t *secs);   /* ISO 8601 PnYnMnDTnHnMnS */
-bool parse_time(const std::string &s, time_t *t);           /* xs:dateTime, local without a zone */
-std::string format_time(time_t t);                          /* local, "YYYY-MM-DDTHH:MM:SS" */
+bool parse_time(const std::string &s, int64_t *t);          /* xs:dateTime, local without a zone */
+bool parse_systime(const WORD st[8], int64_t *t);           /* a SYSTEMTIME, local; false: not a date Windows has */
+std::string format_time(int64_t t);                         /* local, "YYYY-MM-DDTHH:MM:SS" */
 int days_in_month(int year, int month);                     /* month 1-12 */
-double to_date(time_t t);                                   /* OLE DATE, local */
+double to_date(int64_t t);                                  /* OLE DATE, local */
 
 /* trigger kinds (TASK_TRIGGER_TYPE2) of an element of <Triggers> */
 enum { TT_EVENT = 0, TT_TIME = 1, TT_DAILY = 2, TT_WEEKLY = 3, TT_MONTHLY = 4, TT_MONTHLYDOW = 5, TT_IDLE = 6,
        TT_REGISTRATION = 7, TT_BOOT = 8, TT_LOGON = 9, TT_SESSION = 11, TT_CUSTOM = 12 };
 int trigger_type(const Node *t);
-/* the first time the trigger fires after `after` (time and calendar triggers), 0 when never */
-time_t next_fire(Node *trigger, time_t after, bool starts_only = false);   /* starts_only: without the repetitions */
+/* the first time the trigger fires after `after` (time and calendar triggers); TS_NEVER is later than every time (bug: 0
+ * and -1 stood for "never" and "no such time", and both are times) */
+constexpr int64_t TS_NEVER = INT64_MAX;
+int64_t next_fire(Node *trigger, int64_t after, bool starts_only = false);   /* starts_only: without the repetitions */
 
 /* ---- the store: <prefix>/drive_c/windows/system32/Tasks, state in <prefix>/tasksched ---- */
 std::string tasks_dir(void);
@@ -96,7 +99,7 @@ void list_dir(const std::string &host, std::vector<std::string> *dirs, std::vect
 /* elevated: registered by a full administrator (H2), the only kind of task that may run with the elevated token;
  * registered: when (StartWhenAvailable makes up a run missed since then); hash: of the task's file as the scheduler
  * wrote it (empty: a task registered before hashes were kept, taken as it is) */
-struct TaskState { time_t last_run = 0; HRESULT result = SCHED_S_TASK_HAS_NOT_RUN; LONG missed = 0; std::string sd; bool elevated = false; time_t registered = 0; std::string hash, hash_prev; };
+struct TaskState { int64_t last_run = 0; HRESULT result = SCHED_S_TASK_HAS_NOT_RUN; LONG missed = 0; std::string sd; bool elevated = false; int64_t registered = 0; std::string hash, hash_prev; };
 /* held around every read-modify-write of a task's state (the service, the API and the engine: one lock file, flock,
  * across processes and threads; never nested): no lost update (review 168 L4) */
 struct StateLock { int fd; StateLock(); ~StateLock(); StateLock(const StateLock &) = delete; StateLock &operator=(const StateLock &) = delete; };
@@ -106,7 +109,7 @@ void drop_state(const std::string &task_path);
 std::string folder_sd(const std::string &folder_path);
 bool set_folder_sd(const std::string &folder_path, const std::string &sddl);
 
-struct Instance { std::string guid, path, action; DWORD pid = 0; time_t start = 0; };
+struct Instance { std::string guid, path, action; DWORD pid = 0; int64_t start = 0; };
 std::vector<Instance> instances(const std::string &path_or_all);   /* running, from the scheduler's records */
 
 /* every task (path, tree) below the root; the caller unrefs the trees */

@@ -19,6 +19,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/time64.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1725,11 +1726,11 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_LastTaskResult(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).result; return S_OK; }
     HRESULT WINAPI get_NumberOfMissedRuns(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).missed; return S_OK; }
-    time_t next(Node *t, time_t after)
+    int64_t next(Node *t, int64_t after)
     {
-        time_t best = 0;
+        int64_t best = TS_NEVER;
         if (Node *tr = find(t, "Triggers"))
-            for (Node *k : tr->kids) { time_t x = next_fire(k, after); if (x && (!best || x < best)) best = x; }
+            for (Node *k : tr->kids) best = std::min(best, next_fire(k, after));
         return best;
     }
     HRESULT WINAPI get_NextRunTime(DATE *v) override
@@ -1737,10 +1738,10 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         if (!v) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        time_t x = enabled(t) ? next(t, time(nullptr)) : 0;
+        int64_t x = enabled(t) ? next(t, time(nullptr)) : TS_NEVER;
         node_unref(t);
-        *v = x ? to_date(x) : 0;
-        return x ? S_OK : SCHED_S_TASK_NO_MORE_RUNS;
+        *v = x != TS_NEVER ? to_date(x) : 0;
+        return x != TS_NEVER ? S_OK : SCHED_S_TASK_NO_MORE_RUNS;
     }
     HRESULT WINAPI get_Definition(ITaskDefinition_ **out) override
     {
@@ -1789,24 +1790,21 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         node_unref(t);
         return stop_task(path());
     }
-    static time_t from_st(const SYSTEMTIME_ *st)
-    {
-        struct tm tm = {};
-        tm.tm_year = st->y - 1900; tm.tm_mon = st->m - 1; tm.tm_mday = st->d; tm.tm_hour = st->h; tm.tm_min = st->mi; tm.tm_sec = st->s; tm.tm_isdst = -1;
-        return mktime(&tm);
-    }
     HRESULT WINAPI GetRunTimes(const SYSTEMTIME_ *start, const SYSTEMTIME_ *end, DWORD *count, SYSTEMTIME_ **times) override
     {
         if (!start || !count || !times) return E_POINTER;
         *times = nullptr;
+        /* bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one, and a 13th month rolled over */
+        int64_t a, b = TS_NEVER;
+        if (!parse_systime(&start->y, &a) || (end && !parse_systime(&end->y, &b))) return E_INVALIDARG;
+        a--;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        time_t a = from_st(start) - 1, b = end ? from_st(end) : (time_t)0x7FFFFFFF;
         DWORD want = *count ? *count : 0xFFFFFFFF;
-        std::vector<time_t> got;
+        std::vector<int64_t> got;
         while (got.size() < want && got.size() < 100000) {
-            time_t x = next(t, a);
-            if (!x || x > b) break;
+            int64_t x = next(t, a);
+            if (x == TS_NEVER || x > b) break;
             got.push_back(x); a = x;
         }
         node_unref(t);
@@ -1817,7 +1815,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         if (!*times) { *count = 0; return E_OUTOFMEMORY; }
         memset(*times, 0, nb);
         for (size_t i = 0; i < got.size(); i++) {
-            struct tm tm; localtime_r(&got[i], &tm);
+            struct tm tm = {}; tt_localtime64(got[i], &tm);
             (*times)[i] = SYSTEMTIME_{ (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour, (WORD)tm.tm_min, (WORD)tm.tm_sec, 0 };
         }
         return got.size() < want && want != 0xFFFFFFFF ? S_FALSE : S_OK;
