@@ -104,7 +104,8 @@ static HRESULT WINAPI ob_qi(IUnknown *i, REFIID iid, void **out) {
 }
 static ULONG WINAPI ob_addref(IUnknown *i)
 {
-    if (GetCurrentThreadId() == stops) { SetEvent(in_addref); Sleep(INFINITE); }
+    static LONG nth;   /* the first one is the marshaller's own (src/marshal.cpp), the second the export's (src/orpc.cpp) */
+    if (GetCurrentThreadId() == stops && InterlockedIncrement(&nth) == 2) { SetEvent(in_addref); Sleep(INFINITE); }
     return InterlockedIncrement(&refs);
 }
 static ULONG WINAPI ob_release(IUnknown *i) { return InterlockedDecrement(&refs); }
