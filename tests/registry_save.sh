@@ -1,27 +1,29 @@
 #!/bin/sh
 # sh tests/sandbox.sh -w "$PWD/build" sh tests/registry_save.sh <runtime> <test exe> [case...]: registry changes on a full disk and after a
-# writer's death, hives several processes have loaded (tests/test_registry_save_1440.c). Cases (none: all): full records access faults
-# hives locks flock compaction held-u held-m
-# "full" needs a small tmpfs of its own: unprivileged user namespaces. Failing file operations: regfault.so beside the test
+# writer's death, hives several processes have loaded (tests/test_registry_save_1440.c). Cases: none is all.
+# The first four need a small tmpfs of their own: unprivileged user namespaces. Failing file operations: regfault.so beside the test
 # (tests/regfault_unix.c).
+CASES="full ro-with ro-without full-hive records access faults hives locks flock compaction held-u held-m"
 . "$(dirname "$0")/in_sandbox.sh"
 R=$(realpath "$1") EXE=$(realpath "$2"); SELF=$(realpath "$0")
 fail=0
 . "$(dirname "$0")/registry_steps.sh"
-if [ "$3" = on-full ]; then   # inside the namespace: $4 the mount point
+if [ "$3" = on-full ]; then   # inside the namespace: $4 the mount point, $5 the case
     T=$(mktemp -d) || exit 1
     mount -t tmpfs -o size=128m tt "$4" || exit 1
     export TITANIA_PREFIX="$4/pfx"; mkdir -p "$TITANIA_PREFIX" "$4/f"; fast_looks
     W="Z:$4/f"
-    step prep "$W"; quiet
-    # one process stays, so that the services do, and none starts or ends and gives space back; until nothing changes any more
-    what=full; serve 9; was=; now=x
-    for i in $(seq 60); do [ "$was" != "$now" ] || break; was=$now; sleep 1; now=$(find "$4" -printf '%p %s %C@\n' | cksum); done
-    M=$4
     fill() { dd if=/dev/zero bs=4k >>"$M/fill" 2>/dev/null; }
     # space somebody gave back would let the changes succeed that must fail
     still_full() { ! dd if=/dev/zero of="$M/probe" bs=4k count=1 2>/dev/null || { fail=1; echo "$1: the disk was not full"; }; rm -f "$M/probe"; }
-    app=$(cksum <"$4/f/app.dat") load=$(cksum <"$4/f/load.dat")
+    M=$4
+    step prep "$W"; quiet
+    case $5 in
+    full)
+    # one process stays, so that the services do, and none starts or ends and gives space back; until nothing changes any more
+    what=full; serve 9; was=; now=x
+    for i in $(seq 60); do [ "$was" != "$now" ] || break; was=$now; sleep 1; now=$(find "$4" -printf '%p %s %C@\n' | cksum); done
+    app=$(cksum <"$4/f/app.dat")
     fill
     step full "$W"; still_full full
     step base; fill
@@ -36,11 +38,10 @@ if [ "$3" = on-full ]; then   # inside the namespace: $4 the mount point
     rm "$4/fill" "$4/f/new.dat" "$4/f/nt.dat"
     step free
     step small-check "${n:-x}"
-    quit 9; quiet
+    quit 9; quiet ;;
     # a prefix on a read-only mount: the same with its lock files and without (13: ERROR_WRITE_PROTECT), and nothing stays wrong
-    fulldir=$TITANIA_PREFIX
-    for l in with without; do
-        what="read-only $l lock files"; export TITANIA_PREFIX="$T/ro$l"; cp -a "$fulldir" "$TITANIA_PREFIX"
+    ro-*)
+        l=${5#ro-} what="read-only $l lock files"
         [ $l = with ] || rm "$TITANIA_PREFIX"/*.reg.lock
         mount --bind "$TITANIA_PREFIX" "$TITANIA_PREFIX" && mount -o remount,ro,bind "$TITANIA_PREFIX" || { fail=1; echo "$what: mount"; }
         serve 9; ask 9 "su New" 13; ask 9 "gu Old" 1; ask 9 "gu New" e0000002; ask 9 "sm New" 13; ask 9 "gm Old" 1
@@ -55,26 +56,30 @@ if [ "$3" = on-full ]; then   # inside the namespace: $4 the mount point
         serve 8; ask 8 "gm Later" 1; ask 9 "su Newer" 0; ask 8 "gu Newer" 1
         ask 9 Wu 0; tell 9 wu; sleep 0.5; ask 8 "su Other" 0; expect 9 wu 0; quit 8; quit 9
         step base; ! grep 'cannot \(lock\|read\)' "$T/err" || fail=1
-        quiet; umount "$TITANIA_PREFIX"; rm -rf "$TITANIA_PREFIX"
-    done
+        quiet ;;
     # a loaded hive whose file is on the full disk, the prefix is not
-    export TITANIA_PREFIX="$T/pfx"; mkdir "$T/pfx"
-    fill
+    full-hive)
+    export TITANIA_PREFIX="$T/pfx"; mkdir "$T/pfx"; fast_looks
+    load=$(cksum <"$4/f/load.dat"); fill
     step mount-full "$W"; still_full mount-full
     [ "$load" = "$(cksum <"$4/f/load.dat")" ] || { fail=1; echo "a failed save changed the loaded hive"; }
-    quiet; rm -rf "$T"
+    quiet ;;
+    esac
+    rm -rf "$T"
     [ $fail = 0 ]; exit
 fi
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 shift 2; cases=$*
 sel() { case " $cases " in "  "|*" $1 "*) ;; *) return 1;; esac; }
-if sel full; then
-    mkdir "$T/mnt"
-    if unshare -rm sh -c "mount -t tmpfs tt '$T/mnt'" 2>/dev/null; then unshare -rm sh "$SELF" "$R" "$EXE" on-full "$T/mnt" || fail=1
-    else echo "SKIPPED: the full disk (no unprivileged user namespaces)"; fi
-    [ "$cases" != full ] || { [ $fail = 0 ] && echo "REGISTRY SAVE OK"; exit; }
-fi
+for c in $cases; do case " $CASES " in *" $c "*) ;; *) echo "FAIL: there is no case $c"; exit 1;; esac; done
+for c in full ro-with ro-without full-hive; do
+    sel $c || continue
+    mkdir -p "$T/mnt"
+    if unshare -rm sh -c "mount -t tmpfs tt '$T/mnt'" 2>/dev/null; then unshare -rm sh "$SELF" "$R" "$EXE" on-full "$T/mnt" $c || fail=1
+    else echo "SKIPPED: $c (no unprivileged user namespaces)"; fi
+    [ "$cases" != $c ] || { [ $fail = 0 ] && echo "REGISTRY SAVE OK"; exit; }
+done
 export TITANIA_PREFIX="$T/pfx"; mkdir "$T/pfx" "$T/f"; fast_looks
 step prep "Z:$T/f"; quiet
 faults="LD_PRELOAD=$(dirname "$EXE")/regfault.so REGFAULT_ON=$T/on"
