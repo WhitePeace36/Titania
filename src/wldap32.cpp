@@ -797,11 +797,15 @@ struct LdapSession {
     LDAP_ pub;
     std::atomic<int> refs{1};
     pthread_mutex_t lock;
-    /* Requests share the connection: one of the waiting threads reads, without the lock while nothing has come, and hands
-     * the others their replies. (Bug: the lock was held while waiting, so every call on the session waited for the slowest.) */
+    /* Requests share the connection, whose socket never blocks: one of the waiting threads reads and hands the others their
+     * replies, one at a time sends, and nobody holds the lock while it waits for the server. (Bug: the lock was held while
+     * waiting, so every call on the session waited for the slowest.) */
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
     std::unordered_map<ULONG, LdapWaiter> waiting;
     pid_t reader = 0;
+    pid_t writer = 0;
+    std::vector<uint8_t> in;   /* received, from in_pos on not handed out yet: whoever reads next goes on from here */
+    size_t in_pos = 0;
     pid_t exclusive = 0;   /* StartTLS: no other request may be on the connection */
     std::string host;
     std::string connected_host;
@@ -856,10 +860,12 @@ static void session_close_transport_locked(LdapSession *s)
         s->ssl_ctx = nullptr;
     }
     if (s->sock >= 0) {
-        shutdown(s->sock, SHUT_RDWR);   /* wakes the reader, which polls a duplicate */
+        shutdown(s->sock, SHUT_RDWR);   /* wakes the reader and the writer, which poll duplicates */
         close(s->sock);
         s->sock = -1;
         s->sock_gen++;
+        s->in.clear();
+        s->in_pos = 0;
         pthread_cond_broadcast(&s->cond);
     }
     s->pub.ld_sb.sb_sd = (UINT_PTR)-1;
@@ -1021,17 +1027,6 @@ static int64_t now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void set_sock_timeout(int fd, int optname, int ms)
-{
-    if (fd < 0) return;
-    if (ms < 1) ms = 1;
-    if (ms > 300000) ms = 300000;
-    struct timeval tv;
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
-}
-
 /* shortcut: an "asynchronous" operation (ldap_search, ldap_modify_ext, ...) runs synchronously under the session
  * lock and its reply is parked for ldap_result, so it blocks its caller; without a caller's timeout it waits at most
  * this long (it was up to the search time limit, 300 s). Upgrade to a reader per session (requests on the wire,
@@ -1148,8 +1143,6 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
     *out_ctx = nullptr;
     *out_ssl = nullptr;
     pthread_once(&g_ldap_ssl_ex_once, init_ldap_ssl_ex);
-    set_sock_timeout(fd, SO_RCVTIMEO, timeout_ms);
-    set_sock_timeout(fd, SO_SNDTIMEO, timeout_ms);
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return LDAP_LOCAL_ERROR;
     if (X509_STORE *store = (X509_STORE *)tt_tls_get_x509_store(nullptr))
@@ -1225,7 +1218,6 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     ULONG version = s->pub.ld_version;
     bool use_ssl = s->use_ssl;
     bool use_udp = s->use_udp;
-    ULONG send_timeout = s->send_timeout;
     void *server_cert_cb = s->server_cert_cb;
 
     std::vector<std::string> tokens;
@@ -1273,14 +1265,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                 if (pr > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0)
                     rc = 0;
             }
-            if (rc == 0) {
-                int fl = fcntl(fd, F_GETFL, 0);
-                if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-                int send_ms = (int)(send_timeout ? std::min<ULONG>(send_timeout, 300) * 1000 : 30000);
-                set_sock_timeout(fd, SO_RCVTIMEO, ms);
-                set_sock_timeout(fd, SO_SNDTIMEO, send_ms);
-                break;
-            }
+            if (rc == 0) break;
             close(fd);
             fd = -1;
         }
@@ -1337,176 +1322,95 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     return LDAP_SERVER_DOWN;
 }
 
-static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t len)
+/* Waits for the other threads of the session (s->lock held, once). false: the deadline has passed (negative: none) */
+static bool session_wait_others_locked(LdapSession *s, int64_t deadline)
 {
-    int send_ms = (int)(s->send_timeout ? std::min<ULONG>(s->send_timeout, 300) * 1000 : 30000);
-    set_sock_timeout(s->sock, SO_SNDTIMEO, send_ms);
-    if (s->use_udp) {
-        ssize_t n;
-        do { n = send(s->sock, buf, len, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
-        if (n < 0 || (size_t)n != len) {
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return LDAP_TIMEOUT;
-            session_close_transport_locked(s);
-            return LDAP_SERVER_DOWN;
-        }
-        return LDAP_SUCCESS;
+    if (!tt_cond_wait_look(&s->cond, &s->lock, deadline < 0 ? -1 : deadline * 1000000)) return false;
+    /* what TerminateThread ended gives nothing back */
+    if (s->reader && tt_thread_tid_stopped(s->reader, false)) s->reader = 0;
+    if (s->writer && tt_thread_tid_stopped(s->writer, false)) {   /* perhaps half a request went out */
+        s->writer = 0;
+        session_close_transport_locked(s);
     }
-    int64_t send_deadline = now_ms() + send_ms;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n;
-        if (s->ssl) {
-            ERR_clear_error();
-            n = SSL_write(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
-        } else {
-            n = send(s->sock, buf + off, len - off, MSG_NOSIGNAL);
-        }
-        if (n <= 0) {
-            if (s->ssl) {
-                int saved = errno;
-                int se = SSL_get_error(s->ssl, (int)n);
-                if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
-                    if ((saved == EAGAIN || saved == EWOULDBLOCK) && now_ms() >= send_deadline) {
-                        session_close_transport_locked(s);
-                        return LDAP_TIMEOUT;
-                    }
-                    int pr = poll_deadline(s->sock, se == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, send_deadline);
-                    if (pr > 0) continue;
-                    if (pr == 0) {
-                        session_close_transport_locked(s);
-                        return LDAP_TIMEOUT;
-                    }
-                } else if (se == SSL_ERROR_SYSCALL) {
-                    if (saved == EINTR) continue;
-                    if (saved == EAGAIN || saved == EWOULDBLOCK) {
-                        session_close_transport_locked(s);
-                        return LDAP_TIMEOUT;
-                    }
-                }
-            } else {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    if (off) session_close_transport_locked(s);   /* half a request sent: the stream is out of step */
-                    return LDAP_TIMEOUT;
-                }
-            }
-            session_close_transport_locked(s);
-            return LDAP_SERVER_DOWN;
-        }
-        off += (size_t)n;
+    if (s->exclusive && tt_thread_tid_stopped(s->exclusive, false)) s->exclusive = 0;
+    for (auto it = s->waiting.begin(); it != s->waiting.end();) {
+        if (tt_thread_tid_stopped(it->second.tid, false)) it = s->waiting.erase(it);
+        else ++it;
     }
-    return LDAP_SUCCESS;
+    return true;
 }
 
-static ULONG session_recv_exact_deadline_locked(LdapSession *s, uint8_t *buf, size_t len, int64_t deadline)
-{
-    size_t off = 0;
-    while (off < len) {
-        int64_t rem = deadline - now_ms();
-        if (rem <= 0) return LDAP_TIMEOUT;
-        if (!s->ssl || SSL_pending(s->ssl) == 0) {
-            int pr = poll_deadline(s->sock, POLLIN, deadline);
-            if (pr == 0) return LDAP_TIMEOUT;
-            if (pr < 0) {
-                session_close_transport_locked(s);
-                return LDAP_SERVER_DOWN;
-            }
-            rem = deadline - now_ms();
-            if (rem <= 0) return LDAP_TIMEOUT;
-        }
-        set_sock_timeout(s->sock, SO_RCVTIMEO, (int)std::min<int64_t>(rem, 300000));
-        ssize_t n;
-        if (s->ssl) {
-            ERR_clear_error();
-            n = SSL_read(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
-        } else {
-            n = recv(s->sock, buf + off, len - off, 0);
-        }
-        if (n <= 0) {
-            if (s->ssl) {
-                int saved = errno;
-                int se = SSL_get_error(s->ssl, (int)n);
-                if (se == SSL_ERROR_WANT_READ) {
-                    if ((saved == EAGAIN || saved == EWOULDBLOCK) && now_ms() >= deadline) return LDAP_TIMEOUT;
-                    continue;
-                }
-                if (se == SSL_ERROR_WANT_WRITE) {
-                    int pr = poll_deadline(s->sock, POLLOUT, deadline);
-                    if (pr > 0) continue;
-                    if (pr == 0) return LDAP_TIMEOUT;
-                } else if (se == SSL_ERROR_SYSCALL) {
-                    if (saved == EINTR) continue;
-                    if (saved == EAGAIN || saved == EWOULDBLOCK) return LDAP_TIMEOUT;
-                }
-            } else {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return LDAP_TIMEOUT;
-            }
-            session_close_transport_locked(s);
-            return LDAP_SERVER_DOWN;
-        }
-        off += (size_t)n;
-    }
-    return LDAP_SUCCESS;
-}
+static bool session_gone_locked(const LdapSession *s, uint64_t gen) { return s->sock < 0 || s->sock_gen != gen; }
 
-static ULONG session_recv_ber_deadline_locked(LdapSession *s, int64_t deadline, std::vector<uint8_t> &out)
+/* waits without s->lock until the socket is ready or the deadline has passed; the caller looks at session_gone_locked */
+static void session_poll_unlocked(LdapSession *s, short events, int64_t deadline)
 {
-    out.clear();
-    if (s->use_udp) {
-        /* CLDAP over UDP: read full datagram in a single recv() */
-        int pr = poll_deadline(s->sock, POLLIN, deadline);
-        if (pr == 0) return LDAP_TIMEOUT;
-        if (pr < 0) { session_close_transport_locked(s); return LDAP_SERVER_DOWN; }
-        std::vector<uint8_t> dgram(65535);
-        ssize_t n;
-        do { n = recv(s->sock, dgram.data(), dgram.size(), 0); } while (n < 0 && errno == EINTR);
-        if (n <= 0) {
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return LDAP_TIMEOUT;
-            session_close_transport_locked(s);
-            return LDAP_SERVER_DOWN;
-        }
-        ULONG tag = 0; size_t blen = 0, vpos = 0;
-        if (!ber_read_tag_len(dgram.data(), (size_t)n, 0, &tag, &blen, &vpos) || tag != 0x30)
-            return LDAP_DECODING_ERROR;
-        out.assign(dgram.data(), dgram.data() + vpos + blen);
-        return LDAP_SUCCESS;
-    }
-
-    /* the first byte alone: a timeout before it leaves the stream in step. Once it is read the message is partly
-     * consumed, so any failure drops the connection and the next call reconnects (bug: the rest of a timed-out reply
-     * was read as the next reply's header, garbage for good) */
-    uint8_t hdr[2];
-    ULONG rc = session_recv_exact_deadline_locked(s, hdr, 1, deadline);
-    if (rc != LDAP_SUCCESS) return rc;
-    auto broken = [&](ULONG e) { session_close_transport_locked(s); return e; };
-    if (hdr[0] != 0x30) return broken(LDAP_DECODING_ERROR);
-    rc = session_recv_exact_deadline_locked(s, hdr + 1, 1, deadline);
-    if (rc != LDAP_SUCCESS) return broken(rc);
-    out.push_back(hdr[0]);
-    out.push_back(hdr[1]);
-    size_t body_len = 0;
-    if (!(hdr[1] & 0x80u)) {
-        body_len = hdr[1];
+    int fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);   /* the session's own may be closed and its number reused */
+    pthread_mutex_unlock(&s->lock);
+    if (fd >= 0) {
+        poll_deadline(fd, events, deadline);
+        close(fd);
     } else {
-        unsigned nbytes = hdr[1] & 0x7Fu;
-        if (nbytes == 0 || nbytes > 4) return broken(LDAP_DECODING_ERROR);
-        uint8_t lbuf[4];
-        rc = session_recv_exact_deadline_locked(s, lbuf, nbytes, deadline);
-        if (rc != LDAP_SUCCESS) return broken(rc);
-        for (unsigned i = 0; i < nbytes; i++) {
-            out.push_back(lbuf[i]);
-            body_len = (body_len << 8) | lbuf[i];
-        }
+        struct timespec nap = { 0, 10000000 };   /* no descriptor left: look again */
+        nanosleep(&nap, nullptr);
     }
-    if (body_len > BER_MAX_BYTES) return broken(LDAP_RESULTS_TOO_LARGE);
-    size_t old_sz = out.size();
-    size_t total_sz = 0;
-    if (!tt::checked_add(old_sz, body_len, &total_sz)) return broken(LDAP_DECODING_ERROR);
-    out.resize(total_sz);
-    if (body_len > 0) {
-        rc = session_recv_exact_deadline_locked(s, out.data() + old_sz, body_len, deadline);
-        if (rc != LDAP_SUCCESS) return broken(rc);
+    pthread_mutex_lock(&s->lock);
+}
+
+/* the length of the message at p as far as the bytes there tell it */
+static ULONG ldap_message_need(const uint8_t *p, size_t have, size_t *need)
+{
+    *need = 2;
+    if (have && p[0] != 0x30) return LDAP_DECODING_ERROR;
+    if (have < 2) return LDAP_SUCCESS;
+    size_t body = p[1];
+    if (body & 0x80u) {
+        unsigned nbytes = p[1] & 0x7Fu;
+        if (nbytes == 0 || nbytes > 4) return LDAP_DECODING_ERROR;
+        *need = 2 + nbytes;
+        if (have < *need) return LDAP_SUCCESS;
+        body = 0;
+        for (unsigned i = 0; i < nbytes; i++) body = (body << 8) | p[2 + i];
+        if (body > BER_MAX_BYTES) return LDAP_RESULTS_TOO_LARGE;
+    }
+    *need += body;
+    return LDAP_SUCCESS;
+}
+
+/* Reads once into s->in. LDAP_TIMEOUT: nothing there now, *events is what to wait for */
+static ULONG session_fill_locked(LdapSession *s, short *events)
+{
+    if (s->in_pos) { s->in.erase(s->in.begin(), s->in.begin() + (ptrdiff_t)s->in_pos); s->in_pos = 0; }
+    size_t old = s->in.size(), need = 0, want = s->use_udp ? 65535 : 16384;
+    if (!s->use_udp && !s->ssl && ldap_message_need(s->in.data(), old, &need) == LDAP_SUCCESS && need > old + want)
+        want = std::min<size_t>(need - old, 262144);
+    s->in.resize(old + want);
+    ssize_t n;
+    for (;;) {
+        *events = POLLIN;
+        bool again;
+        if (s->ssl) {
+            ERR_clear_error();
+            n = SSL_read(s->ssl, s->in.data() + old, (int)want);
+            int saved = errno, se = n > 0 ? SSL_ERROR_NONE : SSL_get_error(s->ssl, (int)n);
+            if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
+            again = se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE;
+            if (se == SSL_ERROR_WANT_WRITE) *events = POLLOUT;
+        } else {
+            n = recv(s->sock, s->in.data() + old, want, 0);
+            if (n < 0 && errno == EINTR) continue;
+            again = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        }
+        if (n > 0) break;
+        s->in.resize(old);
+        if (again) return LDAP_TIMEOUT;
+        session_close_transport_locked(s);
+        return LDAP_SERVER_DOWN;
+    }
+    s->in.resize(old + (size_t)n);
+    if (s->use_udp && (ldap_message_need(s->in.data(), (size_t)n, &need) != LDAP_SUCCESS || need > (size_t)n)) {
+        s->in.clear();   /* CLDAP: a datagram is one message or nothing */
+        return LDAP_DECODING_ERROR;
     }
     return LDAP_SUCCESS;
 }
@@ -1854,47 +1758,108 @@ static bool extract_controls_w(LDAPControlW_ **ctrls, std::vector<ParsedControl>
     return false;
 }
 
-/* Waits for the other threads of the session (s->lock held, once). false: the deadline has passed (negative: none) */
-static bool session_wait_others_locked(LdapSession *s, int64_t deadline)
+/* Hands the complete messages in s->in to the requests they answer; one without an id goes to msgid (0: none reads) */
+static ULONG session_dispatch_locked(LdapSession *s, ULONG msgid)
 {
-    if (!tt_cond_wait_look(&s->cond, &s->lock, deadline < 0 ? -1 : deadline * 1000000)) return false;
-    /* what TerminateThread ended gives nothing back */
-    if (s->reader && tt_thread_tid_stopped(s->reader, false)) s->reader = 0;
-    if (s->exclusive && tt_thread_tid_stopped(s->exclusive, false)) s->exclusive = 0;
-    for (auto it = s->waiting.begin(); it != s->waiting.end();) {
-        if (tt_thread_tid_stopped(it->second.tid, false)) it = s->waiting.erase(it);
-        else ++it;
+    std::vector<uint8_t> raw;
+    bool others = false;
+    ULONG rc;
+    for (;;) {
+        size_t have = s->in.size() - s->in_pos, need = 0;
+        rc = ldap_message_need(s->in.data() + s->in_pos, have, &need);
+        if (rc != LDAP_SUCCESS) { session_close_transport_locked(s); break; }   /* the next one cannot be found */
+        if (have < need) break;
+        if (have == need && !s->in_pos) {
+            raw.swap(s->in);
+            s->in.clear();
+        } else {
+            raw.assign(s->in.begin() + (ptrdiff_t)s->in_pos, s->in.begin() + (ptrdiff_t)(s->in_pos + need));
+            s->in_pos += need;
+            if (s->use_udp) { s->in.clear(); s->in_pos = 0; }
+        }
+        MsgData *md = new (std::nothrow) MsgData();
+        if (!md) { rc = LDAP_NO_MEMORY; break; }
+        if (!parse_ldap_ber_message(raw, *md)) { delete md; rc = LDAP_DECODING_ERROR; break; }
+        auto to = s->waiting.find(md->msgid ? md->msgid : msgid);
+        if (to != s->waiting.end() && to->second.got.size() < MAX_TRANSACT_MSGS) {
+            others |= to->first != msgid;
+            to->second.got.push_back(md);
+        } else {
+            delete md;   /* a request that was given up */
+        }
     }
-    return true;
+    if (others) pthread_cond_broadcast(&s->cond);
+    return rc;
 }
 
-/* Waits for the first byte of a message without s->lock: other calls on the session go on meanwhile.
- * LDAP_SUCCESS: there is something to read, or an error that reading will report */
-static ULONG session_wait_data_locked(LdapSession *s, uint64_t gen, int64_t deadline)
+/* Sends one message; others take their turn after it. start_deadline: until when its first byte must go out, the session's
+ * send timeout is for all of it. */
+static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t len, int64_t start_deadline)
 {
-    for (;;) {
-        if (s->ssl) {
-            /* (the socket may have a record without data for us, a session ticket: a blocking read would wait for the next) */
-            int fl = fcntl(s->sock, F_GETFL, 0);
-            fcntl(s->sock, F_SETFL, fl | O_NONBLOCK);
-            char b;
-            ERR_clear_error();
-            int n = SSL_peek(s->ssl, &b, 1);
-            int se = n > 0 ? SSL_ERROR_NONE : SSL_get_error(s->ssl, n);
-            fcntl(s->sock, F_SETFL, fl);
-            if (se != SSL_ERROR_WANT_READ) return LDAP_SUCCESS;
-        } else if (tt_poll_fd_eintr(s->sock, POLLIN, 0) != 0) {
-            return LDAP_SUCCESS;
-        }
-        if (now_ms() >= deadline) return LDAP_TIMEOUT;
-        int fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);   /* the session's own may be closed and its number reused */
-        if (fd < 0) return LDAP_LOCAL_ERROR;
-        pthread_mutex_unlock(&s->lock);
-        poll_deadline(fd, POLLIN, deadline);
-        close(fd);
-        pthread_mutex_lock(&s->lock);
-        if (s->sock < 0 || s->sock_gen != gen) return LDAP_SERVER_DOWN;
+    const uint64_t gen = s->sock_gen;
+    const pid_t self = tt_current()->tid;
+    int64_t send_deadline = now_ms() + (s->send_timeout ? std::min<ULONG>(s->send_timeout, 300) * 1000 : 30000);
+    start_deadline = std::min(start_deadline, send_deadline);
+    while (s->writer) {
+        if (!session_wait_others_locked(s, start_deadline)) return LDAP_TIMEOUT;
+        if (session_gone_locked(s, gen)) return LDAP_SERVER_DOWN;
     }
+    s->writer = self;
+    ULONG rc = LDAP_SUCCESS;
+    size_t off = 0;
+    bool begun = false;
+    while (off < len) {
+        ssize_t n;
+        bool again;
+        short events = POLLOUT;
+        if (s->ssl) {
+            ERR_clear_error();
+            n = SSL_write(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
+            int saved = errno, se = n > 0 ? SSL_ERROR_NONE : SSL_get_error(s->ssl, (int)n);
+            if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
+            again = se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE;
+            if (se == SSL_ERROR_WANT_READ) events = POLLIN;
+            begun = true;   /* also when nothing was accepted: a part of the record may be out */
+        } else {
+            n = send(s->sock, buf + off, len - off, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            again = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        }
+        if (n > 0 && !(s->use_udp && (size_t)n != len)) {
+            off += (size_t)n;
+            begun = true;
+            continue;
+        }
+        if (!again) {
+            session_close_transport_locked(s);
+            rc = LDAP_SERVER_DOWN;
+            break;
+        }
+        int64_t now = now_ms(), deadline = begun ? send_deadline : start_deadline;
+        if (now >= deadline) {
+            if (begun) session_close_transport_locked(s);   /* half a request sent: the stream is out of step */
+            rc = LDAP_TIMEOUT;
+            break;
+        }
+        /* a server that sends before it reads on waits for a reader: without another one, this thread is it */
+        bool reads = !s->reader && !s->use_udp;
+        if (reads) {
+            short unused;
+            s->reader = self;
+            ULONG got = session_fill_locked(s, &unused);
+            if (got == LDAP_SUCCESS) session_dispatch_locked(s, 0);
+            else if (got == LDAP_TIMEOUT) session_poll_unlocked(s, events | POLLIN, deadline);
+            s->reader = 0;
+            pthread_cond_broadcast(&s->cond);
+        } else {
+            /* (in slices: the reader may leave, or take the bytes that TLS waits for) */
+            session_poll_unlocked(s, events, std::min(deadline, now + 50));
+        }
+        if (session_gone_locked(s, gen)) { rc = LDAP_SERVER_DOWN; break; }
+    }
+    if (s->writer == self) s->writer = 0;
+    pthread_cond_broadcast(&s->cond);
+    return rc;
 }
 
 /* the next reply to the request msgid (w: its entry in s->waiting) */
@@ -1906,25 +1871,32 @@ static ULONG session_next_reply_locked(LdapSession *s, ULONG msgid, LdapWaiter &
             w.got.pop_front();
             return LDAP_SUCCESS;
         }
-        if (s->sock < 0 || s->sock_gen != gen) return LDAP_SERVER_DOWN;
+        if (session_gone_locked(s, gen)) return LDAP_SERVER_DOWN;
+        if (now_ms() >= deadline) {
+            /* half a reply stays for the other requests; without any, the next one starts on a new connection */
+            if (s->in_pos < s->in.size() && s->waiting.size() == 1 && !s->writer) session_close_transport_locked(s);
+            return LDAP_TIMEOUT;
+        }
         if (s->reader) {
-            if (!session_wait_others_locked(s, deadline)) return LDAP_TIMEOUT;
+            session_wait_others_locked(s, deadline);
             continue;
         }
         s->reader = w.tid;
-        std::vector<uint8_t> resp;
-        ULONG rc = session_wait_data_locked(s, gen, deadline);
-        if (rc == LDAP_SUCCESS) rc = session_recv_ber_deadline_locked(s, deadline, resp);
+        ULONG rc = session_dispatch_locked(s, msgid);
+        while (rc == LDAP_SUCCESS && w.got.empty() && now_ms() < deadline) {
+            short events;
+            rc = session_fill_locked(s, &events);
+            if (rc == LDAP_SUCCESS) {
+                rc = session_dispatch_locked(s, msgid);
+            } else if (rc == LDAP_TIMEOUT) {
+                rc = LDAP_SUCCESS;
+                session_poll_unlocked(s, events, deadline);
+                if (session_gone_locked(s, gen)) break;
+            }
+        }
         s->reader = 0;
         pthread_cond_broadcast(&s->cond);   /* the next one reads, or finds its reply */
         if (rc != LDAP_SUCCESS) return rc;
-        MsgData *md = new (std::nothrow) MsgData();
-        if (!md) return LDAP_NO_MEMORY;
-        if (!parse_ldap_ber_message(resp, *md)) { delete md; return LDAP_DECODING_ERROR; }
-        if (md->msgid == msgid || md->msgid == 0) { *out = md; return LDAP_SUCCESS; }
-        auto other = s->waiting.find(md->msgid);
-        if (other != s->waiting.end() && other->second.got.size() < MAX_TRANSACT_MSGS) other->second.got.push_back(md);
-        else delete md;   /* a request that was given up */
     }
 }
 
@@ -1941,9 +1913,9 @@ static ULONG session_transact_locked(LdapSession *s, ULONG msgid, const std::vec
     for (;;) {
         rc = session_connect_locked(s, nullptr);
         if (rc != LDAP_SUCCESS) return rc;
-        if (!s->exclusive || s->exclusive == self) break;
-        if (!session_wait_others_locked(s, -1)) return LDAP_TIMEOUT;
-        deadline = now_ms() + timeout_ms;
+        /* (whoever loses the connection while it waits for its turn has sent nothing yet, and gets a new one) */
+        if (!s->writer && (!s->exclusive || s->exclusive == self)) break;
+        if (!session_wait_others_locked(s, deadline)) { set_ldap_err(&s->pub, LDAP_TIMEOUT); return LDAP_TIMEOUT; }
     }
     const uint64_t gen = s->sock_gen;
     struct Request {
@@ -1953,7 +1925,7 @@ static ULONG session_transact_locked(LdapSession *s, ULONG msgid, const std::vec
     } request{ s, msgid };
     LdapWaiter &waiter = s->waiting[msgid];
     waiter.tid = self;
-    rc = session_send_all_locked(s, wire.data(), wire.size());
+    rc = session_send_all_locked(s, wire.data(), wire.size(), deadline);
     if (rc != LDAP_SUCCESS) { set_ldap_err(&s->pub, rc); return rc; }
 
     LDAPMessage_ *head = nullptr, *tail = nullptr;
@@ -1964,11 +1936,6 @@ static ULONG session_transact_locked(LdapSession *s, ULONG msgid, const std::vec
             free_ldap_msg_chain_untracked(head);
             set_ldap_err(&s->pub, LDAP_RESULTS_TOO_LARGE);
             return LDAP_RESULTS_TOO_LARGE;
-        }
-        if (now_ms() >= deadline) {
-            free_ldap_msg_chain_untracked(head);
-            set_ldap_err(&s->pub, LDAP_TIMEOUT);
-            return LDAP_TIMEOUT;
         }
         MsgData *md = nullptr;
         rc = session_next_reply_locked(s, msgid, waiter, gen, deadline, &md);
@@ -3494,11 +3461,11 @@ static CDECL ULONG tt_ldap_unbind(LDAP_ *ld)
     {
         tt::ScopedLock l(owned->lock);
         owned->unbound = true;
-        if (owned->connected && owned->sock >= 0) {
+        if (owned->connected && owned->sock >= 0 && !owned->exclusive) {
             ULONG msgid = owned->next_msgid++;
             std::vector<uint8_t> empty, wire;
             if (wrap_ldap_message(msgid, 0x42, empty, {}, wire, true))
-                session_send_all_locked(owned.get(), wire.data(), wire.size());
+                session_send_all_locked(owned.get(), wire.data(), wire.size(), now_ms());   /* (waits for nobody) */
         }
         session_close_transport_locked(owned.get());
     }
@@ -4158,7 +4125,9 @@ static CDECL ULONG tt_ldap_abandon(LDAP_ *ld, ULONG msgid)
         free_ldap_msg_chain_untracked(it->second);
         s->pending.erase(it);
     }
-    if (s->connected && s->sock >= 0) {
+    const int64_t deadline = now_ms() + 5000;
+    while (s->exclusive && s->exclusive != tt_current()->tid && session_wait_others_locked(s.get(), deadline)) { }
+    if (s->connected && s->sock >= 0 && !s->exclusive) {
         ULONG aid = s->next_msgid++;
         std::vector<uint8_t> op, body, wire;
         ber_encode_int_bytes(op, (int64_t)msgid);
@@ -4166,7 +4135,7 @@ static CDECL ULONG tt_ldap_abandon(LDAP_ *ld, ULONG msgid)
             body.push_back(0x50);
             body.insert(body.end(), op.begin(), op.end());
             if (ber_wrap_constructed(wire, 0x30, body))
-                session_send_all_locked(s.get(), wire.data(), wire.size());
+                session_send_all_locked(s.get(), wire.data(), wire.size(), deadline);
         }
     }
     set_ldap_err(&s->pub, LDAP_SUCCESS);
@@ -4223,6 +4192,26 @@ static CDECL ULONG tt_ldap_extended_operation_sW(LDAP_ *ld, WCHAR *oid, BERVAL_ 
     return rc;
 }
 
+/* The connection for one thread alone (StartTLS, StopTLS): what is on its way ends first, what comes later waits. */
+struct SessionExclusive {
+    LdapSession *s = nullptr;
+    void claim_locked(LdapSession *session)
+    {
+        while (!session->unbound && session->exclusive) session_wait_others_locked(session, -1);
+        if (session->unbound) return;
+        s = session;
+        s->exclusive = tt_current()->tid;   /* before the wait for the others, or new requests could keep it waiting */
+        while (!s->unbound && (s->writer || !s->waiting.empty())) session_wait_others_locked(s, -1);
+    }
+    ~SessionExclusive()
+    {
+        if (!s) return;
+        tt::ScopedLock l(s->lock);
+        s->exclusive = 0;
+        pthread_cond_broadcast(&s->cond);
+    }
+};
+
 static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, const std::vector<ParsedControl> &ctrls)
 {
     if (srv_ret) {
@@ -4235,22 +4224,12 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     }
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    struct Exclusive {
-        LdapSession *s = nullptr;
-        ~Exclusive()
-        {
-            if (!s) return;
-            tt::ScopedLock l(s->lock);
-            s->exclusive = 0;
-            pthread_cond_broadcast(&s->cond);
-        }
-    } exclusive;
+    SessionExclusive exclusive;
     {
         tt::ScopedLock l(s->lock);
-        while (!s->unbound && !s->ssl && (s->exclusive || !s->waiting.empty())) session_wait_others_locked(s.get(), -1);
-        if (s->unbound || s->ssl) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
-        s->exclusive = tt_current()->tid;
-        exclusive.s = s.get();
+        const bool nested = s->exclusive == tt_current()->tid;   /* called by its own certificate callback */
+        if (!nested) exclusive.claim_locked(s.get());
+        if (nested || s->unbound || s->ssl) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
     }
     LDAPMessage_ *msg = nullptr;
     ULONG rc = do_extended_op(ld, OID_START_TLS, nullptr, ctrls, true, nullptr, nullptr, nullptr, result ? &msg : nullptr);
@@ -4266,6 +4245,11 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     {
         tt::ScopedLock l(s->lock);
         if (s->unbound || s->ssl || s->sock < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
+        if (s->in_pos < s->in.size()) {   /* plain bytes behind the answer: they must not pass for TLS data */
+            session_close_transport_locked(s.get());
+            set_ldap_err(&s->pub, LDAP_LOCAL_ERROR);
+            return LDAP_LOCAL_ERROR;
+        }
         sni = s->connected_host.empty() ? s->host : s->connected_host;
         cert_cb = s->server_cert_cb;
         orig_gen = s->sock_gen;
@@ -4284,6 +4268,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     } else {
         if (new_ssl) SSL_free(new_ssl);
         if (new_ctx) SSL_CTX_free(new_ctx);
+        if (!session_gone_locked(s.get(), orig_gen)) session_close_transport_locked(s.get());   /* half a handshake went out */
         rc = LDAP_LOCAL_ERROR;
     }
     close(dup_fd);
@@ -4311,13 +4296,18 @@ static CDECL BOOLEAN tt_ldap_stop_tls_s(LDAP_ *ld)
 {
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return FALSE; }
+    SessionExclusive exclusive;
     tt::ScopedLock l(s->lock);
+    if (!s->ssl) return TRUE;
+    exclusive.claim_locked(s.get());
     if (!s->ssl) return TRUE;
     SSL_shutdown(s->ssl);
     SSL_free(s->ssl);
     s->ssl = nullptr;
     if (s->ssl_ctx) { SSL_CTX_free(s->ssl_ctx); s->ssl_ctx = nullptr; }
     s->use_ssl = false;
+    s->in.clear();
+    s->in_pos = 0;
     return TRUE;
 }
 

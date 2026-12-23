@@ -1,6 +1,7 @@
 /* Wave 1440: threads that share a wldap32 session. The session was locked while a call waited for the server's answer: every
  * other call on it, ldap_unbind included, waited for the slowest one, and a thread ended in that wait blocked the session for good.
- * usage: test_ldap_shared_1440.exe [TLSPORT]   (the TLS 1.3 port of tests/tls_duplex.py) */
+ * Nor does one request's timeout, or a request that is still being sent, disturb the others.
+ * usage: test_ldap_shared_1440.exe [TLSPORT | -1 | -2 | -3 (one of the later parts)]   (the TLS 1.3 port of tests/tls_duplex.py) */
 #include <winsock2.h>
 #include <windows.h>
 #include <winldap.h>
@@ -11,7 +12,7 @@
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
 
-typedef struct { SOCKET s; unsigned char buf[4096]; int have; } peer;
+typedef struct { SOCKET s; unsigned char buf[4096]; int have, op; } peer;   /* op: the tag of the last request */
 
 /* the id of the next request, 0 after ms without one */
 static int next_request(peer *p, int ms)
@@ -20,6 +21,7 @@ static int next_request(peer *p, int ms)
         int len = p->have >= 2 ? 2 + p->buf[1] : 0;   /* (short messages, ids below 128) */
         if (len && p->have >= len) {
             int id = p->buf[4];
+            p->op = p->buf[5];
             memmove(p->buf, p->buf + len, p->have -= len);
             return id;
         }
@@ -77,6 +79,214 @@ static LDAP *session(peer *p, call *c)
     start(c, ld, 1);
     p->s = accept(g_listen, NULL, NULL);
     return ld;
+}
+
+enum { BIG = 14 << 20, ENTRY = 1 << 20, ENTRIES = 24 };
+static char g_big[BIG];
+static DWORD WINAPI big_comparer(void *p)
+{
+    call *c = p;
+    struct berval v = { BIG, g_big };
+    c->rc = ldap_compare_ext_sA(c->ld, "cn=a", "cn", NULL, &v, NULL, NULL);
+    return 0;
+}
+static DWORD WINAPI searcher(void *p)   /* n: the timeout in ms; good: the entries */
+{
+    call *c = p;
+    struct l_timeval tv = { c->n / 1000, c->n % 1000 * 1000 };
+    LDAPMessage *res = NULL;
+    c->rc = ldap_search_ext_sA(c->ld, "cn=a", LDAP_SCOPE_SUBTREE, "(cn=*)", NULL, 0, NULL, NULL, &tv, 0, &res);
+    if (res) { c->good = ldap_count_entries(c->ld, res); ldap_msgfree(res); }
+    return 0;
+}
+static DWORD WINAPI tls_starter(void *p)
+{
+    call *c = p;
+    ULONG server = 0;
+    c->rc = ldap_start_tls_sA(c->ld, &server, NULL, NULL, NULL);
+    return 0;
+}
+static void start_other(call *c, LDAP *ld, int n, LPTHREAD_START_ROUTINE f)
+{
+    *c = (call){ ld, n, 0xFFFF, 0, NULL };
+    c->th = CreateThread(NULL, 0, f, c, 0, NULL);
+}
+static BOOL send_all(SOCKET s, const unsigned char *b, int n)
+{
+    for (int k; n; b += k, n -= k) if ((k = send(s, (const char *)b, n, 0)) <= 0) return FALSE;
+    return TRUE;
+}
+static int put(unsigned char *b, int tag, int len)
+{
+    b[0] = (unsigned char)tag; b[1] = 0x84;
+    for (int i = 0; i < 4; i++) b[2 + i] = (unsigned char)(len >> (24 - 8 * i));
+    return 6;
+}
+/* reads the big request to its end, returns its id */
+static int big_request(peer *p)
+{
+    static unsigned char b[65536];
+    int have = 0, left = 1, id = 0;
+    while (left > 0) {
+        int n = recv(p->s, (char *)b + (id ? 0 : have), id ? (int)sizeof b : (int)sizeof b - have, 0);
+        if (n <= 0) return 0;
+        have += n;
+        if (id) { left -= n; continue; }
+        if (have < 16) continue;
+        int k = b[1] & 0x7f, len = 0;
+        for (int i = 0; i < k; i++) len = len << 8 | b[2 + i];
+        id = b[2 + k + 2];
+        left = 2 + k + len - have;
+    }
+    return id;
+}
+
+/* the large request has begun, and soon fills the socket's buffers */
+static void being_sent(peer *p)
+{
+    fd_set f;
+    struct timeval tv = { 3, 0 };
+    FD_ZERO(&f);
+    FD_SET(p->s, &f);
+    CHECK(select(0, &f, NULL, NULL, &tv) == 1, "the large request does not come");
+    Sleep(200);
+}
+
+/* one request's timeout ends inside the reply to another one, which comes whole all the same */
+static void timeout_test(void)
+{
+    peer p;
+    call a, b;
+    LDAP *ld = session(&p, &a);
+    answer(&p, next_request(&p, 5000), 6);
+    ended(a.th, 1500, "the first request");
+    start_other(&a, ld, 300, searcher);
+    int id1 = next_request(&p, 1500);
+    start(&b, ld, 1);
+    int id2 = next_request(&p, 200);
+    CHECK(id1 && id2, "requests %d %d", id1, id2);
+    unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id2, 0x6f, 7, 10, 1, 6, 4, 0, 4, 0 };
+    send(p.s, (char *)r, 6, 0);
+    ended(a.th, 1500, "the search with a timeout");
+    CHECK(a.rc == LDAP_TIMEOUT, "the search with a timeout: %lu", a.rc);
+    Sleep(100);
+    send(p.s, (char *)r + 6, sizeof r - 6, 0);
+    ended(b.th, 1500, "the request whose reply came in two pieces");
+    CHECK(b.rc == LDAP_COMPARE_TRUE, "the request whose reply came in two pieces: %lu", b.rc);
+    if (g_fail) return;
+    start(&b, ld, 1);
+    answer(&p, next_request(&p, 1500), 6);
+    ended(b.th, 1500, "the next request");
+    CHECK(b.rc == LDAP_COMPARE_TRUE, "the next request: %lu", b.rc);
+    ldap_unbind_s(ld);
+    closesocket(p.s);
+}
+
+/* a server that sends a large result before it reads on, while another thread sends a large request */
+static void large_test(void)
+{
+    peer p;
+    call a, b;
+    DWORD ms = 4000;
+    static unsigned char e[ENTRY + 128];
+    memset(g_big, 'a', BIG);
+    LDAP *ld = session(&p, &a);
+    answer(&p, next_request(&p, 5000), 6);
+    ended(a.th, 1500, "the first request");
+    setsockopt(p.s, SOL_SOCKET, SO_SNDTIMEO, (char *)&ms, sizeof ms);
+    setsockopt(p.s, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms);
+    start_other(&a, ld, 10000, searcher);
+    int id = next_request(&p, 1500);
+    start_other(&b, ld, 1, big_comparer);
+    being_sent(&p);   /* it fills the socket's buffers */
+    int n = put(e, 0x30, ENTRY + 3 + 6 + 6 + 6 + 6 + 4 + 6 + 6);
+    memcpy(e + n, (unsigned char[]){ 2, 1, (unsigned char)id }, 3); n += 3;
+    n += put(e + n, 0x64, ENTRY + 6 + 6 + 6 + 4 + 6 + 6);
+    memcpy(e + n, "\4\4cn=a", 6); n += 6;
+    n += put(e + n, 0x30, ENTRY + 6 + 4 + 6 + 6);
+    n += put(e + n, 0x30, ENTRY + 4 + 6 + 6);
+    memcpy(e + n, "\4\2cn", 4); n += 4;
+    n += put(e + n, 0x31, ENTRY + 6);
+    n += put(e + n, 4, ENTRY);
+    memset(e + n, 'b', ENTRY); n += ENTRY;
+    BOOL ok = TRUE;
+    for (int i = 0; i < ENTRIES && ok; i++) ok = send_all(p.s, e, n);
+    CHECK(ok, "nobody reads the result while a request is sent");
+    unsigned char done[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x65, 7, 10, 1, 0, 4, 0, 4, 0 };
+    send_all(p.s, done, sizeof done);
+    answer(&p, big_request(&p), 6);
+    ended(a.th, 5000, "the large result");
+    ended(b.th, 5000, "the large request");
+    CHECK(a.rc == LDAP_SUCCESS && a.good == ENTRIES, "the large result: %lu, %ld entries", a.rc, a.good);
+    CHECK(b.rc == LDAP_COMPARE_TRUE, "the large request: %lu", b.rc);
+    if (g_fail) return;
+
+    /* a server that does not read: the sending thread is ended, the next request gets a new connection */
+    start_other(&b, ld, 1, big_comparer);
+    being_sent(&p);
+    TerminateThread(b.th, 1);
+    SOCKET old = p.s;
+    start(&a, ld, 1);
+    fd_set f;
+    struct timeval tv = { 2, 0 };
+    FD_ZERO(&f);
+    FD_SET(g_listen, &f);
+    CHECK(select(0, &f, NULL, NULL, &tv) == 1, "no new connection after the sending thread was ended");
+    if (g_fail) return;
+    p.s = accept(g_listen, NULL, NULL);
+    answer(&p, next_request(&p, 1500), 6);
+    ended(a.th, 1500, "a request after the sending thread was ended");
+    CHECK(a.rc == LDAP_COMPARE_TRUE, "a request after the sending thread was ended: %lu", a.rc);
+    closesocket(old);
+
+    /* ldap_unbind ends a request that is being sent */
+    start_other(&b, ld, 1, big_comparer);
+    being_sent(&p);
+    HANDLE th = CreateThread(NULL, 0, unbinder, ld, 0, NULL);
+    ended(th, 1500, "ldap_unbind_s while a request is sent");
+    ended(b.th, 1500, "a request being sent during ldap_unbind_s");
+    CHECK(b.rc == LDAP_SERVER_DOWN, "a request being sent during ldap_unbind_s: %lu", b.rc);
+    closesocket(p.s);
+}
+
+/* StartTLS waits for the requests on their way, not for those that keep coming after it */
+static void starttls_test(void)
+{
+    peer p;
+    call a, c[3], t;
+    int ids[8], n = 0, answered = 0;
+    LDAP *ld = session(&p, &a);
+    answer(&p, next_request(&p, 5000), 6);
+    ended(a.th, 1500, "the first request");
+    for (int i = 0; i < 3; i++) start(&c[i], ld, 25);
+    while (answered < 75) {
+        int id = n < 3 ? next_request(&p, n < 2 ? 1000 : 50) : 0;
+        if (id && p.op == 0x77) {   /* StartTLS; refused, so the connection goes on */
+            CHECK(answered < 60, "StartTLS was sent after %d requests", answered);
+            CHECK(n == 0, "StartTLS was sent with %d requests on their way", n);
+            unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x78, 7, 10, 1, 2, 4, 0, 4, 0 };
+            send(p.s, (char *)r, sizeof r, 0);
+            ended(t.th, 1500, "ldap_start_tls_s");
+            CHECK(t.rc == LDAP_PROTOCOL_ERROR, "a refused ldap_start_tls_s: %lu", t.rc);
+            t.th = NULL;
+            continue;
+        }
+        if (id) ids[n++] = id;
+        if (!n) break;
+        if (n < 2 && id) continue;   /* (always one on its way, as long as others come) */
+        answer(&p, ids[0], 6);
+        memmove(ids, ids + 1, --n * sizeof *ids);
+        if (++answered == 10) start_other(&t, ld, 1, tls_starter);
+        Sleep(2);
+    }
+    CHECK(answered == 75 && !t.th, "%d requests, StartTLS %s", answered, t.th ? "never came" : "came");
+    for (int i = 0; i < 3; i++) {
+        ended(c[i].th, 1500, "a thread beside StartTLS");
+        CHECK(c[i].good == 25, "a thread beside StartTLS: %ld of 25 answers", c[i].good);
+    }
+    if (g_fail) return;
+    ldap_unbind_s(ld);
+    closesocket(p.s);
 }
 
 int main(int argc, char **argv)
@@ -154,7 +364,10 @@ int main(int argc, char **argv)
     CHECK(b.rc == LDAP_SERVER_DOWN, "a request during ldap_unbind_s: %lu", b.rc);
     closesocket(p.s);
 
-    if (argc > 1) {   /* over TLS 1.3: the first bytes after the handshake are session tickets, not an answer */
+    static void (*const part[])(void) = { timeout_test, large_test, starttls_test };
+    for (int i = 0; i < 3; i++) if (argc < 2 || atoi(argv[1]) == -i - 1) part[i]();
+
+    if (argc > 1 && atoi(argv[1]) > 0) {   /* over TLS 1.3: the first bytes after the handshake are session tickets, not an answer */
         ld = ldap_sslinitA("127.0.0.1", (ULONG)atoi(argv[1]), 1);
         CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
         CHECK(ldap_connect(ld, NULL) == LDAP_SUCCESS, "TLS connection: %lu", LdapGetLastError());
