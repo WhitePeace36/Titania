@@ -36,6 +36,8 @@ static volatile LONG fails;
 static char data[2][SIZE];                  /* the file /f, and its second version */
 static USHORT port, port2;                  /* the same server under two ports: two origins */
 static volatile LONG asked_cut, asked_flaky, asked_auth, leaked, hop_auth, auth_first, proxied, ranged_from = -1;
+static const struct { const char *text, *header; } in_address[] = { { "x:y", "Basic eDp5" }, { "x", "Basic eDo=" }, { ":y", "Basic Onk=" } };
+static char looked[64];   /* what the server at such an address got */
 static HANDLE slow_waits, slow_go;
 
 static void put(SOCKET s, const char *p, int n) { for (int k; n > 0 && (k = send(s, p, n, 0)) > 0; n -= k) p += k; }
@@ -105,6 +107,13 @@ static void answer(SOCKET s, const char *req)
         if (auth) hop_auth = 1;
         sprintf(h, "Location: http://127.0.0.1:%d/auth\r\n", port2);
         reply(s, "302 Found", h, "", 0, 0);
+    } else if (!strncmp(path, "/lead", 5)) {     /* asks, then leads to an address with a name and password of its own */
+        if (!auth) { reply(s, "401 Unauthorized", "WWW-Authenticate: Basic realm=\"x\"\r\n", "", 0, 0); return; }
+        sprintf(h, "Location: http://%s@127.0.0.1:%d/look\r\n", in_address[path[5] - '0'].text, port2);
+        reply(s, "302 Found", h, "", 0, 0);
+    } else if (!strncmp(path, "/look ", 6)) {
+        sprintf(looked, "%.*s", auth ? (int)min(strcspn(auth + 17, "\r\n"), sizeof looked - 1) : 0, auth ? auth + 17 : "");
+        serve_file(s, req, 0);
     } else if (!strncmp(path, "/leak ", 6)) { if (auth) leaked = 1; serve_file(s, req, 0); }
     else reply(s, "400 Bad Request", "", "", 0, 0);
 }
@@ -658,6 +667,20 @@ static void test_credentials(void)
     set_creds(j, 1, 1, L"u", L"p");
     fails_with(j, BG_E_HTTP_ERROR_401, BG_ERROR_CONTEXT_REMOTE_FILE);
     CHECK(!hop_auth, "the credentials went to a server that did not ask");
+
+    /* the job's u:p is not for the server at an address with a name of its own, not one half of it either */
+    for (int i = 0; i < 3; i++) {
+        char lead[8];
+        sprintf(lead, "/lead%d", i);
+        strcpy(looked, "not reached");
+        j = file_job(lead);
+        set_creds(j, 1, 1, L"u", L"p");
+        IBackgroundCopyJob3_Resume(j);
+        wait_for(j, BG_JOB_STATE_TRANSFERRED);
+        printf("%s@: the other server got \"%s\"\n", in_address[i].text, looked);
+        CHECK(!looked[0] || !strcmp(looked, in_address[i].header), "%s@: the other server got \"%s\"", in_address[i].text, looked);
+        complete(j, 0);
+    }
 
     swprintf(proxy, 64, L"127.0.0.1:%d", port);
     for (int ok = 0; ok < 2; ok++) {
