@@ -72,6 +72,7 @@ Which host clock serves which Windows clock (`include/titania.h`, `src/kuser.cpp
 | `KUSER_SHARED_DATA` InterruptTimeBias | CLOCK_BOOTTIME - CLOCK_MONOTONIC | it *is* the suspended time |
 | QueryPerformanceCounter, Nt/RtlQueryPerformanceCounter (10 MHz), and every QPC value an API hands out: `DWM_TIMING_INFO` qpcVBlank/qpcCompose, `VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR` timestamps, IAudioClock/IAudioCaptureClient QPC positions, MFGetSystemTime and the presentation clock's system time, Windows.Gaming.Input reading time stamps | CLOCK_BOOTTIME (vDSO), 100 ns | yes, as on Windows |
 | relative waits, `Sleep`, relative waitable timers, `timeSetEvent` periods | CLOCK_MONOTONIC | no, as Windows 8+ timeouts |
+| user32's `SetTimer`, `SendMessageTimeout`, `MsgWaitForMultipleObjects`, low-level hook time limit, `IsHungAppWindow` (`tt_awake_fast_100ns`: QPC's TSC reading with CLOCK_MONOTONIC's anchor) | CLOCK_MONOTONIC | no |
 | GetSystemTime*, absolute waitable timers | CLOCK_REALTIME | wall clock |
 
 After a suspend of N seconds GetTickCount, the interrupt time and QPC have all advanced by N s

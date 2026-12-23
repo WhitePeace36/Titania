@@ -170,22 +170,8 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
                 msgq_lock(q);
                 int idx = q->coalesce_mm_idx;
                 if (idx >= 0 && idx < QMAX && !q->coalesce_mm_peeked && q->head != q->tail && q->ring[idx].message == WM_MOUSEMOVE) {
-                    int w = q->head;
-                    bool has_mm = false;
-                    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
-                        if (r == idx) continue;
-                        if (q->qs[r] & QS_MOUSEMOVE_) has_mm = true;
-                        if (w != r) {
-                            q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
-                            q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
-                            q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
-                        }
-                        w = (w + 1) % QMAX;
-                    }
-                    q->coalesce_mm_idx = -1;
-                    q->coalesce_mm_peeked = false;
-                    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
-                    if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
+                    msgq_drop_if(q, [&](int r) { return r == idx; });
+                    if (!msgq_n(q, QS_MOUSEMOVE_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
                 }
                 msgq_unlock(q);
             }
@@ -318,7 +304,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }
     NTSTATUS probe_st = 0;
     UINT max = *size, room = max & ~7u, total = 0, next = 0, count = 0;
-    if (room > QMAX * big) room = QMAX * big;                /* more than a full queue never comes */
+    if (room > QINPUT_MAX * big) room = QINPUT_MAX * big;    /* more than a full queue never comes */
     if (data && !tt_probe_write_range(data, room ? room : 1, &probe_st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     if (data && room > rib_cap) {
         UINT cap = room < 4096 ? 4096 : room;
@@ -330,9 +316,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     bool found = false;
     msgq_lock(q);
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
-    int w = q->head;
-    int new_mm_idx = -1;
-    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+    msgq_drop_if(q, [&](int r) {
         bool keep = true;
         if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
             int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
@@ -357,15 +341,9 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                 }
             }
         }
-        if (keep) {
-            if (r == q->coalesce_mm_idx) new_mm_idx = w;
-            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r]; }
-            w = (w + 1) % QMAX;
-        }
-    }
-    q->coalesce_mm_idx = new_mm_idx;
+        return !keep;
+    });
     pthread_mutex_unlock(&raw_lock);
-    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
     if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
     msgq_unlock(q);
     if (!data) { *size = found ? next : 0; return 0; }
@@ -425,7 +403,7 @@ static void free_queue(struct tt_msgq *q)
         x = n;
     }
     if (q->xwait_fd1 > 0) close(q->xwait_fd1 - 1);
-    free(q);
+    munmap(q, sizeof *q);
     __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
 }
 static void reap_retired(void)

@@ -652,8 +652,8 @@ static void test_coalesce(void)
 
     unreg(2);
 
-    /* 6. Queue-overflow hardware WM_MOUSEMOVE eviction: fill the 4095-slot ring with 1 hardware
-     *    WM_MOUSEMOVE + 4094 posted messages, then post WM_USER+77 and verify it is NOT dropped */
+    /* 6. Posted messages take no place of the input (Windows 11 26100, question 220: 10000 posted ones fit, and a key still
+     *    arrives beside them): 1 hardware WM_MOUSEMOVE + 4094 posted messages, then WM_USER+77: nothing is dropped */
     reset();
     SetCursorPos(origin.x + 20, origin.y + 40);
     pump(); reset();
@@ -663,7 +663,16 @@ static void test_coalesce(void)
     CHECK(posted == 4094);
     CHECK(PostMessageW(win, WM_USER + 77, 0x1234, 0));
     pump();
-    CHECK(n_user77 == 1 && n_move == 0);
+    CHECK(n_user77 == 1 && n_move == 1);
+    /* 7. Overflow of the input's own 4095 places: the hardware WM_MOUSEMOVE goes, no key does, nor a message posted then */
+    reset();
+    move(1, 0, 0);
+    for (int i = 0; i < 4095; i++) keybd_event('A', 0, 0, 0);
+    CHECK(PostMessageW(win, WM_USER + 77, 0x1234, 0));
+    pump();
+    CHECK(n_key == 4095 && n_user77 == 1 && n_move == 0);
+    keybd_event('A', 0, KEYEVENTF_KEYUP, 0);
+    pump();
 }
 
 /* Topic 360 H1: zero-syscall tt_probe_write_range in GetRawInputBuffer — bad/RO/guard pointers

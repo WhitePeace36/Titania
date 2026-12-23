@@ -69,6 +69,8 @@ static uint64_t bias_100ns, it_last; /* under update_lock */
 static uint32_t default_us = 1000;              /* the period while nobody asks for a finer one */
 static uint32_t period_wake;                    /* futex: the period changed */
 tt_qpc_tsc tt_qpc_tsc_state;                    /* seqlock for leaf ms_abi invariant-TSC QPC */
+extern uint64_t tt_qpc_tsc_mono0_ns;
+uint64_t tt_qpc_tsc_mono0_ns;                   /* CLOCK_MONOTONIC (ns) at its tsc0, under the same seqlock (tt_awake_fast_100ns, kernel32.cpp) */
 
 #ifdef __x86_64__
 static bool tsc_enabled;                        /* invariant TSC + Linux clocksource "tsc" + no test overrides */
@@ -209,6 +211,8 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
             }
         }
     }
+    static int64_t asleep_ns;   /* constant from one resume to the next; a resume just found here clears `ready` until the next tick */
+    if (!continuous) asleep_ns = tt_suspend_bias_ns();
     uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -232,6 +236,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
     tsc_prev_frac = new_frac;
     __atomic_store_n(&tt_qpc_tsc_state.tsc0, tsc_now, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.boot0_ns, new_boot0_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&tt_qpc_tsc_mono0_ns, new_boot0_ns - (uint64_t)asleep_ns, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.mul_ns, cur_mul_ns, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.max_dtsc, tsc_max_dtsc, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.seq, s + 2, __ATOMIC_RELEASE);

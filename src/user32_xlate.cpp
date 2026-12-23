@@ -389,7 +389,7 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) { if (s->kind != SENT_WAIT) sent_free_unwaited(s); return false; }   /* the thread ended (a waiting sender sees it finished and stops) */
     s->next = NULL;
-    s->queued_ms = tt_tick_ms();
+    s->queued_ms = awake_ms();
     tt_sent *drop = NULL;
     msgq_lock(q);
     if (s->kind == SENT_WINEVENT) {
@@ -439,7 +439,7 @@ bool tt_user32::thread_hung(tt_thread *t)
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return false;
     msgq_lock(q);
-    bool hung = q->sent && tt_tick_ms() - q->sent->queued_ms >= 5000;
+    bool hung = q->sent && awake_ms() - q->sent->queued_ms >= 5000;
     msgq_unlock(q);
     return hung;
 }
@@ -505,7 +505,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT; s->from = from;
     if (!queue_sent(w->thread, s)) { free(s); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-    uint64_t start = timeout != XM_NO_TIMEOUT ? tt_tick_ms() : 0;
+    uint64_t start = timeout != XM_NO_TIMEOUT ? awake_ms() : 0;
     int gave_up = 0;   /* abandoned (the receiver frees s): 1 timeout, 2 the receiver went away */
     int late = 0;      /* the same, but the receiver runs a pointer message already (done 5): wait for it, then fail */
     int d;
@@ -553,7 +553,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
         }
         long wait_ns = 5000000;
         if (timeout != XM_NO_TIMEOUT && !late) {
-            uint64_t el = tt_tick_ms() - start;
+            uint64_t el = awake_ms() - start;
             if (el >= timeout && !((flags & SMTO_NOTIMEOUTIFNOTHUNG_) && !thread_hung(w->thread))) {
                 give_up(1);
                 if (gave_up) break;
@@ -681,7 +681,7 @@ WINAPI BOOL tt_user_reply_message(LRESULT r)
 
 void tt_user32::process_sent(struct tt_msgq *q)
 {
-    __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
+    __atomic_store_n(&q->last_pump_100ns, tt_awake_fast_100ns(), __ATOMIC_RELEASE);
     if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
     for (;;) {
         msgq_lock(q);

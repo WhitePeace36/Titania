@@ -826,7 +826,7 @@ void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, 
 {
     WPARAM wp = ((WPARAM)(width & 0xFFFF)) | ((WPARAM)(height & 0xFFFF) << 16);
     ULONG_PTR lp = (fullscreen ? 1 : 0) | (maximized ? 2 : 0) | (sized ? 4 : 0) | ((ULONG_PTR)(settled & 0x0FFFFFFF) << 4);
-    queue_post(w->thread, w->hwnd, TT_WM_CONFIGURE, wp, (LPARAM)lp);
+    queue_post(w->thread, w->hwnd, TT_WM_CONFIGURE, wp, (LPARAM)lp, false, QS_INTERNAL_);
     (void)activated;
 }
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -834,7 +834,7 @@ bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     tt_window *w = tt_window_get(h);
     return w && w->thread && queue_post(w->thread, h, msg, wp, lp);
 }
-bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg) { return t && queue_post(t, NULL, TT_WM_CALL, (WPARAM)fn, (LPARAM)arg); }
+bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg) { return t && queue_post(t, NULL, TT_WM_CALL, (WPARAM)fn, (LPARAM)arg, false, QS_INTERNAL_); }
 /* the same, but in the order of input: it runs after the keys queued before it (the input method) */
 bool tt_post_thread_call_input(tt_thread *t, void (*fn)(void *), void *arg) { return t && queue_post(t, NULL, TT_WM_CALL, (WPARAM)fn, (LPARAM)arg, false, QS_INTERNAL_ | QS_KEY_); }
 /* a key the input method presses (Backspace, Delete): key-down, its character, key-up, all posted in
@@ -851,15 +851,14 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
      * first, the call is then the first input-ordered entry and stays behind the keys */
     unsigned n = nback * 3 + ndel * 2 + 1;
     msgq_lock(q);
-    unsigned used = (unsigned)((q->tail - q->head + QMAX) % QMAX);
-    if (used + n >= QMAX) { msgq_unlock(q); return false; }   /* no room: the caller runs the rest now */
+    if ((unsigned)msgq_used(q) + n >= QMAX || msgq_full(q, QS_INTERNAL_)) { msgq_unlock(q); return false; }   /* no room: the caller runs the rest now */
     int start = (q->head - (int)n + QMAX) % QMAX;
     int i = start;
     DWORD t = msg_time();
     auto put = [&](UINT m, WPARAM wp, LPARAM lp, uint16_t qs, uint64_t xc) {
         q->ring[i] = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos_get() };
         q->hw[i] = false; q->qs[i] = qs; q->xc[i] = xc; q->pointer_frame_id[i] = 0; q->extra[i] = 0; q->input_src[i] = 0;
-        if (qs & QS_INTERNAL_) __atomic_add_fetch(&q->internal_pending, 1, __ATOMIC_RELEASE);
+        msgq_count(q, qs, 1);
         i = (i + 1) % QMAX;
     };
     uint64_t none = key_chars_pack(nullptr, 0, false, false);   /* TranslateMessage adds nothing */
@@ -1226,11 +1225,9 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     const LPARAM ext = in_send_input ? (LPARAM)injected_extra : (remote_injected ? remote_extra : 0);
     const uint16_t raw_src = input_src_pack(ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, inj ? IMO_INJECTED_ : IMO_HARDWARE_);
     msgq_lock(q);
-    int used = (q->tail - q->head + QMAX) % QMAX;
-    int next = (q->tail + 1) % QMAX;
-    /* Coalesce consecutive matching relative-mouse WM_INPUT once depth reaches QMAX - 256 so high-polling
-     * mouse bursts leave headroom for WM_KEYDOWN/WM_KEYUP/buttons/PostMessage instead of starving them. */
-    if (used >= QMAX - 256 && ri->dwType == 0 && !(ri->d.mouse.usFlags & 1 /* MOUSE_MOVE_ABSOLUTE */) && !ri->d.mouse.usButtonFlags) {
+    /* Coalesce consecutive matching relative-mouse WM_INPUT once 256 of the input's places are left so high-polling
+     * mouse bursts leave headroom for WM_KEYDOWN/WM_KEYUP/buttons instead of starving them. */
+    if (msgq_n(q, QS_RAWINPUT_) && msgq_used(q) - msgq_n(q, QS_POSTMESSAGE_) >= QINPUT_MAX - 256 && ri->dwType == 0 && !(ri->d.mouse.usFlags & 1 /* MOUSE_MOVE_ABSOLUTE */) && !ri->d.mouse.usButtonFlags) {
         bool merged = false;
         for (int r = q->tail; r != q->head; ) {
             r = (r + QMAX - 1) % QMAX;
@@ -1258,7 +1255,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
             return true;
         }
     }
-    if (next == q->head) {
+    if (msgq_full(q, qs)) {
         msgq_unlock(q);
         TT_FIXME("message queue overflow: raw input dropped\n");
         return false;
@@ -1273,7 +1270,8 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     q->pointer_frame_id[q->tail] = 0;
     q->extra[q->tail] = ext;
     q->input_src[q->tail] = raw_src;
-    __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
+    msgq_count(q, qs, 1);
+    __atomic_store_n(&q->tail, (q->tail + 1) % QMAX, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     msgq_unlock(q);
     wake_raw_target(t);

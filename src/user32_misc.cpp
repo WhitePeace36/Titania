@@ -1152,7 +1152,7 @@ static WINAPI BOOL tt_IsHungAppWindow(HWND h)
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return FALSE;
     uint64_t last = __atomic_load_n(&q->last_pump_100ns, __ATOMIC_ACQUIRE);
-    uint64_t now = tt_qpc_fast_100ns();
+    uint64_t now = tt_awake_fast_100ns();
     return last && now > last && (now - last) >= 50000000ull;   /* Windows' 5-second hung-app threshold */
 }
 static WINAPI UINT tt_GetCurrentMonitorTopologyId(void)

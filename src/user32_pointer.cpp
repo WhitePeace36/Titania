@@ -19,6 +19,7 @@
 #include "user32_internal.h"
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <stddef.h>
 #include <string.h>
 
@@ -96,7 +97,7 @@ constexpr UINT32 MAX_TOUCHPAD_COUNT_       = 5;
 constexpr size_t MAX_POINTER_DEVICES       = 64;
 constexpr size_t MAX_POINTER_FRAMES        = 64;
 constexpr size_t MAX_HISTORY_PER_POINTER   = 32;
-constexpr size_t MAX_TOUCH_HANDLES         = 64;
+constexpr size_t MAX_TOUCH_HANDLES         = 4 * QINPUT_MAX;   /* more than queues hold: a waiting WM_TOUCH keeps its data */
 constexpr size_t MAX_NOTIFY_WINDOWS        = 256;
 constexpr int HIMETRIC_PER_INCH            = 2540;
 constexpr uint8_t TOUCH_REGISTERED         = 0x80;   /* tt_window.touch: registered, plus TWF_* flags */
@@ -262,10 +263,6 @@ struct PointerFrame {
     std::vector<FrameContact> contacts;
 };
 
-struct TouchHandleEntry {
-    HANDLE handle;
-    std::vector<TOUCHINPUT_> inputs;
-};
 
 struct DevNotifyEntry {
     HWND hwnd;
@@ -312,7 +309,7 @@ PointerDevice touch_inj_dev = {};
 bool touch_inj_ready = false;
 
 std::deque<PointerFrame> frame_ring;     /* chronological order, capped at MAX_POINTER_FRAMES */
-std::vector<TouchHandleEntry> touch_handles;   /* capped at MAX_TOUCH_HANDLES */
+std::map<HANDLE, std::vector<TOUCHINPUT_>> touch_handles;   /* in the order made; capped at MAX_TOUCH_HANDLES (programs that close none) */
 std::vector<DevNotifyEntry> dev_notify_windows;
 std::vector<WndGesture> gesture_cfgs;
 std::vector<GestureHandleEntry> gesture_handles;
@@ -524,12 +521,6 @@ static HANDLE alloc_device_handle_locked()
     }
 }
 
-static bool touch_handle_live_locked(HANDLE h)
-{
-    for (const auto &e : touch_handles) if (e.handle == h) return true;
-    return false;
-}
-
 static HANDLE alloc_touch_handle_locked(std::vector<TOUCHINPUT_> &&inputs)
 {
     if (touch_handles.size() >= MAX_TOUCH_HANDLES)
@@ -539,9 +530,9 @@ static HANDLE alloc_touch_handle_locked(std::vector<TOUCHINPUT_> &&inputs)
         uint32_t seq = next_touch_seq++ & 0xFFFFFu;
         if (!seq) continue;
         h = (HANDLE)(uintptr_t)(0x54490000u | seq);
-        if (!touch_handle_live_locked(h)) break;
+        if (!touch_handles.count(h)) break;
     }
-    touch_handles.push_back({ h, std::move(inputs) });
+    touch_handles.emplace(h, std::move(inputs));
     return h;
 }
 
@@ -1025,14 +1016,8 @@ void tt_user32::pointer_window_destroyed(HWND h)
 void tt_user32::pointer_defwndproc_touch(LPARAM lp)
 {
     if (!lp) return;
-    HANDLE h = (HANDLE)(uintptr_t)lp;
     pthread_mutex_lock(&pointer_lock);
-    for (size_t i = 0; i < touch_handles.size(); i++) {
-        if (touch_handles[i].handle == h) {
-            touch_handles.erase(touch_handles.begin() + (ptrdiff_t)i);
-            break;
-        }
-    }
+    touch_handles.erase((HANDLE)(uintptr_t)lp);
     pthread_mutex_unlock(&pointer_lock);
 }
 
@@ -1877,30 +1862,12 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
     /* Remove only unretrieved WM_POINTER* messages tagged with this exact frameId from the calling thread's queue. */
     struct tt_msgq *q = queue_of(tt_ensure_thread());
     msgq_lock(q);
-    int w = q->head;
-    int new_mm_idx = -1;
-    bool any_ptr = false;
-    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
-        bool keep = true;
-        if ((q->qs[r] & QS_POINTER_) && q->pointer_frame_id[r] == target_fid &&
-            q->ring[r].message >= WM_NCPOINTERUPDATE_ && q->ring[r].message <= WM_POINTERHWHEEL_) {
-            keep = false;
-        }
-        if (keep) {
-            if (q->qs[r] & QS_POINTER_) any_ptr = true;
-            if (r == q->coalesce_mm_idx) new_mm_idx = w;
-            if (w != r) {
-                q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
-                q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
-                q->extra[w] = q->extra[r];
-                q->input_src[w] = q->input_src[r];
-            }
-            w = (w + 1) % QMAX;
-        }
-    }
-    q->coalesce_mm_idx = new_mm_idx;
-    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
-    if (!any_ptr) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_POINTER_, __ATOMIC_ACQ_REL);
+    if (msgq_n(q, QS_POINTER_))
+        msgq_drop_if(q, [&](int r) {
+            return (q->qs[r] & QS_POINTER_) && q->pointer_frame_id[r] == target_fid &&
+                   q->ring[r].message >= WM_NCPOINTERUPDATE_ && q->ring[r].message <= WM_POINTERHWHEEL_;
+        });
+    if (!msgq_n(q, QS_POINTER_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_POINTER_, __ATOMIC_ACQ_REL);
     msgq_unlock(q);
     return TRUE;
 }
@@ -2119,14 +2086,12 @@ static WINAPI BOOL tt_GetTouchInputInfo(HANDLE hTouchInput, UINT cInputs, void *
 {
     if (cbSize != (int)sizeof(TOUCHINPUT_) || !cInputs || !pInputs) return no_pointer();
     pthread_mutex_lock(&pointer_lock);
-    for (const auto &e : touch_handles) {
-        if (e.handle == hTouchInput) {
-            const auto inputs = e.inputs;
-            pthread_mutex_unlock(&pointer_lock);
-            UINT n = cInputs < (UINT)inputs.size() ? cInputs : (UINT)inputs.size();
-            if (n) memcpy(pInputs, inputs.data(), n * sizeof(TOUCHINPUT_));
-            return TRUE;
-        }
+    if (auto e = touch_handles.find(hTouchInput); e != touch_handles.end()) {
+        const auto inputs = e->second;
+        pthread_mutex_unlock(&pointer_lock);
+        UINT n = cInputs < (UINT)inputs.size() ? cInputs : (UINT)inputs.size();
+        if (n) memcpy(pInputs, inputs.data(), n * sizeof(TOUCHINPUT_));
+        return TRUE;
     }
     pthread_mutex_unlock(&pointer_lock);
     return no_touch_handle();
@@ -2136,15 +2101,9 @@ static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE hTouchInput)
 {
     if (!hTouchInput) return FALSE;
     pthread_mutex_lock(&pointer_lock);
-    for (size_t i = 0; i < touch_handles.size(); i++) {
-        if (touch_handles[i].handle == hTouchInput) {
-            touch_handles.erase(touch_handles.begin() + (ptrdiff_t)i);
-            pthread_mutex_unlock(&pointer_lock);
-            return TRUE;
-        }
-    }
+    bool closed = touch_handles.erase(hTouchInput) != 0;
     pthread_mutex_unlock(&pointer_lock);
-    return no_touch_handle();
+    return closed ? TRUE : no_touch_handle();
 }
 
 /* ---- Contact feedback and input redirection ---- */

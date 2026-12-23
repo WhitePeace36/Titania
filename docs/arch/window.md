@@ -64,6 +64,12 @@
   driven by relative motion. `GetCursorPos`/`SetCursorPos` stay consistent.
   `ClipCursor` with a visible cursor uses `zwp_confined_pointer`. Mouse-move coalescing
   matches Windows.
+- **Message queue** (`struct tt_msgq`, `user32_internal.h`). A program can have 10000 posted messages waiting per thread
+  (`QPOST_MAX`, recorded on Windows 11: then 0 with `ERROR_NOT_ENOUGH_QUOTA`); input has 4095 places of its own (`QINPUT_MAX`), so
+  neither pushes the other out. `n_of` counts the entries per `QS_*` bit: no call walks the ring to learn that nothing of a
+  class is there. The queue is mapped, and an emptied one starts again at the first slot: a thread that keeps up with its messages
+  touches one page per array. Titania's own messages are known by their entry's `QS_INTERNAL_`, never by the number: 7F01 and 7F02
+  belong to programs. A `SetTimer`'s next tick is a period after the last one was due (recorded: the due times stay on a grid).
 - **Monitors.** `wl_output` + `xdg_output` (logical position/size). The primary monitor is
   normalized to virtual-desktop origin (0,0), as Windows guarantees.
 

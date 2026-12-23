@@ -1162,6 +1162,16 @@ static void test_touch_pointer(void)
             TOUCHINPUT ti_check;
             memset(&ti_check, 0, sizeof ti_check);
             CHECK(GetTouchInputInfo(ht_live, 1, &ti_check, sizeof ti_check) && ti_check.dwID == 45);
+            /* Posted messages take no place of the input: fill that part, too. Every WM_TOUCH that waits keeps its handle (bug: all
+             * but the last 64 were closed), and the posts that fail (more than handles are kept) push none out */
+            int refused = 0, waiting = 0, dead = 0;
+            for (int i = 0; i < 20000; i++) if (!pInjectTouch(1, &tl)) refused++;
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_TOUCH) { waiting++; if (!CloseTouchInputHandle((HTOUCHINPUT)m.lParam)) dead++; }
+            }
+            CHECK(refused == 0 && waiting > 1000 && waiting < 4096 && dead == 0);
+            memset(&ti_check, 0, sizeof ti_check);
+            CHECK(GetTouchInputInfo(ht_live, 1, &ti_check, sizeof ti_check) && ti_check.dwID == 45);
             CHECK(CloseTouchInputHandle(ht_live));
 
             /* Injecting toward a destroyed touch window also does not leak or crash */
