@@ -298,6 +298,12 @@ static void test_all_suspended(const char *program, BOOL same_arch)
     /* bug: the whole process was stopped (SIGSTOP): nothing in it answered, each of these calls waited and failed */
     CHECK(pSuspendProcess(pi.hProcess) == 0);
     CHECK(!counting(100));
+    /* bug: 10 s, then ERROR_INVALID_PARAMETER: a crash reporter opens every thread of the process it has stopped */
+    ULONGLONG t0 = GetTickCount64();
+    HANDLE w2 = OpenThread(THREAD_ALL_ACCESS, FALSE, (DWORD)sh->wait_tid);
+    CHECK(w2 && GetTickCount64() - t0 < 3000);
+    CHECK(w2 && pSuspendThread(w2, &c) == 0 && c == 1 && pResumeThread(w2, &c) == 0 && c == 2);
+    CloseHandle(w2);
     memory_calls(pi.hProcess, TRUE);
     CHECK(pSuspendThread(pi.hThread, &c) == 0 && c == 1);
     CHECK(pResumeThread(pi.hThread, &c) == 0 && c == 2);
