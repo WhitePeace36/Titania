@@ -5,7 +5,7 @@
 #    (nothing writes to the prefix for it later), else the host does, right before it starts them (bug: when the host died
 #    first, they waited for the next boot); tasksched/test-late-host (TITANIA_TEST_HOOKS) delays its first look by a second.
 # 2. Every svchost.exe ends before services.exe, its parent.
-#    Hosts started again change nothing in the prefix but their lock files.
+#    Hosts started again change nothing in the prefix but the ids in their .pid files.
 # 3. A process stopped while it holds the lock of the D3DKMT records does not hold up the others,
 #    and their records go all the same.
 # Run from the tests directory: small_batch2.sh <titania> boot|kmt (1 and 2, or 3). Prints SMALL BATCH2 SH OK.
@@ -64,6 +64,7 @@ rm -f "$S/test-late-host"
 hosts_end
 [ -e "$D" ] || fail "the host died before it started the boot's services: the next program does not start them"
 rm -f "$D"
+echo "1 1" >"$P/svc.tmp"; mv -f "$P/svc.tmp" "$P/services/services.pid"   # as an older version writes it: a new file, no fixed width
 kept() { find "$P/services" -name 'svchost*.lock' -o -printf '%p %y %T@ %l\n' | sort; }
 kept >"$P/k1.txt"   # (tt_proc_start: the start time + 2)
 "$T" $E short || fail "short program: exit code $?"
@@ -73,7 +74,8 @@ done
 hosts_end
 [ -e "$D" ] && fail "the boot's services started a second time"
 kept >"$P/k2.txt"
-diff "$P/k1.txt" "$P/k2.txt" || fail "new hosts change the prefix (their .pid files are links to the .lock files, which hold the ids)"
+[ -z "$(find "$P/services" -type l)" ] || fail "a link in services/ (older versions refuse to write there: they do not list their hosts)"
+diff "$P/k1.txt" "$P/k2.txt" || fail "new hosts change the prefix (their .pid files are written in place, their times stay)"
 
 rm -f "$M"
 TITANIA_SERVICE=Sb2 "$T" $E query >"$P/q.txt" 2>&1 || { fail "a service's status query: exit code $?"; cat "$P/q.txt"; }

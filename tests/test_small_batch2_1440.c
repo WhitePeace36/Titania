@@ -266,25 +266,29 @@ static void part_sched(void)
     };
     IRegisteredTask *wt = sched_reg(L"\\SB2W", DAILY(L"2026-01-01T12:00:00", L""));
     for (int i = 0; wt && i < (int)ARRAYSIZE(win); i++) {
-        SYSTEMTIME *times = NULL, a = win[i].from, e = win[i].to, now, late;
+        SYSTEMTIME *times = NULL, a = win[i].from, e = win[i].to;
         DWORD c = win[i].want;
-        FILETIME f, g;
-        ULONGLONG t0, t1;
-        GetLocalTime(&now);
         hr = IRegisteredTask_GetRunTimes(wt, win[i].null_start ? NULL : &a, win[i].no_end ? NULL : &e, &c, &times);
         CHECK(hr == win[i].hr && c == win[i].n && !times == !win[i].n, "%s: %#lx, %lu runs, array %p", win[i].name, (unsigned long)hr, c, (void *)times);
         if (hr >= 0 && times && c == win[i].n) {
-            if (win[i].day) CHECK(times[0].wYear == 2030 && times[0].wMonth == 3 && times[0].wDay == win[i].day && times[0].wHour == 12, "%s: the first is %u-%u-%u %u", win[i].name, times[0].wYear, times[0].wMonth, times[0].wDay, times[0].wHour);
-            else {   /* from now on: the first within a day (and an hour, as the clocks go back) */
-                late = times[0];
-                SystemTimeToFileTime(&now, &f); SystemTimeToFileTime(&late, &g);
-                t0 = f.dwLowDateTime | (ULONGLONG)f.dwHighDateTime << 32; t1 = g.dwLowDateTime | (ULONGLONG)g.dwHighDateTime << 32;
-                CHECK(late.wHour == 12 && t1 + 10000000 > t0 && t1 - t0 <= 25 * 36000000000ull, "%s: the first is %u-%u-%u %u", win[i].name, late.wYear, late.wMonth, late.wDay, late.wHour);
-            }
+            /* (null_start, zero_start: the date is INFERRED, the task's first run; the probe did not record it) */
+            const WORD y = win[i].day ? 2030 : 2026, m = win[i].day ? 3 : 1, d = win[i].day ? win[i].day : 1;
+            CHECK(times[0].wYear == y && times[0].wMonth == m && times[0].wDay == d && times[0].wHour == 12, "%s: the first is %u-%u-%u %u", win[i].name, times[0].wYear, times[0].wMonth, times[0].wDay, times[0].wHour);
             CoTaskMemFree(times);
         }
     }
     sched_del(wt, L"\\SB2W");
+    /* INFERRED, not recorded: 4062 at most with an end too, an end of zeros, no time trigger (MS-TSCH 3.2.5.4.16), only disabled ones */
+    n = sched_runs(DAILY(L"2026-01-01T12:00:00", L""), DAY(2030, 3, 1), (to = DAY(2050, 1, 1), &to), 0, &r, &hr);
+    CHECK(n == 4062 && hr == S_FALSE && r.wDay == 1, "20 years: %d runs, %#lx", n, (unsigned long)hr);
+    n = sched_runs(DAILY(L"2026-01-01T12:00:00", L""), DAY(2030, 3, 1), (memset(&to, 0, sizeof to), &to), 0, &r, &hr);
+    CHECK(n == -1 && hr == E_INVALIDARG, "an end of zeros: %d runs, %#lx", n, (unsigned long)hr);
+    n = sched_runs(L"<LogonTrigger/>", DAY(2030, 3, 1), NULL, 0, &r, &hr);
+    CHECK(n == 0 && (ULONG)hr == 0x41305, "no time trigger: %d runs, %#lx", n, (unsigned long)hr);
+    n = sched_runs(L"", DAY(2030, 3, 1), NULL, 0, &r, &hr);
+    CHECK(n == 0 && (ULONG)hr == 0x41305, "no trigger: %d runs, %#lx", n, (unsigned long)hr);
+    n = sched_runs(DAILY(L"2026-01-01T12:00:00", L"<Enabled>false</Enabled>"), DAY(2030, 3, 1), NULL, 0, &r, &hr);
+    CHECK(n == 0 && hr == NO_MORE_RUNS, "a disabled trigger: %d runs, %#lx", n, (unsigned long)hr);
     /* the other impossible ones (not recorded one by one: month and day 0, a year before 1601, 600 minutes) */
     static const SYSTEMTIME bad[] = { DAY(2027, 13, 1), DAY(2027, 0, 1), DAY(2027, 2, 30), DAY(2027, 1, 0), DAY(1600, 1, 1), { 2027, 1, 0, 1, 24, 0, 0, 0 }, { 2027, 1, 0, 1, 0, 600, 0, 0 } };
     for (int i = 0; i < 7; i++) {
@@ -308,7 +312,7 @@ static void part_sched(void)
         L"<CalendarTrigger><StartBoundary>2027-01-02T10:00:00</StartBoundary><ScheduleByWeek><DaysOfWeek><Monday/><Friday/></DaysOfWeek></ScheduleByWeek></CalendarTrigger>" };
     for (int i = 0; i < 3; i++) {
         IRegisteredTask *t = sched_reg(L"\\SB2A", all[i]);
-        SYSTEMTIME *times = NULL, from = DAY(2027, 1, 1);
+        SYSTEMTIME *times = NULL, from = i == 1 ? DAY(2037, 9, 1) : DAY(2027, 1, 1);   /* (hourly: over the autumn change and January 2038) */
         DWORD cnt = 0, t0 = GetTickCount();
         hr = t ? IRegisteredTask_GetRunTimes(t, &from, NULL, &cnt, &times) : E_FAIL;
         uint32_t sum = 2166136261u;
@@ -498,6 +502,12 @@ static int kmt_held(void)
     o.hSharedHandle = s.Info.SharedHandle;
     st = kmt("D3DKMTOpenSynchronizationObject")(&o);
     CHECK((ULONG)st == 0xC000000D, "the destroyed object is opened: %#lx", (unsigned long)st);
+    /* a dead process's record: without the lock it stays, a new one may take its name right now */
+    kmt_write(path, 1);
+    st = kmt("D3DKMTOpenSynchronizationObject")(&o);
+    CHECK((ULONG)st == 0xC000000D, "a dead process's object is opened: %#lx", (unsigned long)st);
+    CHECK(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "removed a record of another process without the lock");
+    DeleteFileW(path);
     printf("held %lu ms\n", GetTickCount() - t0);
     return fails != 0;
 }
