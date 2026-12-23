@@ -268,7 +268,26 @@ static volatile LONG g_tls_seh_ok = 0;
 static volatile LONG g_teardown_armed = 0;
 static volatile LONG g_proc_detach_check = 0;
 
-/* ExitThread in a function whose local a TLS and an FLS value point to: the callbacks read it as the function left it */
+/* ExitThread in a function whose local a TLS and an FLS value point to: the callbacks read it as the function left it. Also from
+ * a stack that the thread switched to by hand, without (1) and with (2, 3, 4) that stack in the TEB (bug: the callbacks ran on
+ * top of the frames that wait on the thread's own stack). 3: a stack that grows, 16 KiB of it committed. 4: 8 KiB, too little
+ * for the runtime's own code: the memory below stays as it is */
+enum { EXIT_OWN_STACK, EXIT_BY_HAND, EXIT_BY_HAND_TEB, EXIT_BY_HAND_GROW, EXIT_BY_HAND_SMALL, EXIT_KINDS };
+static int g_exit_kind;
+static struct { unsigned char *low, *limit, *top; } g_exit_stack;
+static volatile LONG g_exit_teb_ok = 0;
+static void call_on_custom_stack(void (*fn)(void *), void *arg, uintptr_t top_sp);
+static void exit_by_hand(void *unused)
+{
+    (void)unused;
+    if (g_exit_kind != EXIT_BY_HAND) {
+        BYTE *teb = (BYTE *)NtCurrentTeb();
+        ((NT_TIB *)teb)->StackBase = g_exit_stack.top;
+        ((NT_TIB *)teb)->StackLimit = g_exit_stack.limit;
+        *(void **)(teb + (sizeof(void *) == 8 ? 0x1478 : 0xE0C)) = g_exit_stack.low;   /* DeallocationStack */
+    }
+    ExitThread(0x45);
+}
 static DWORD g_locals_tls = TLS_OUT_OF_INDEXES;
 static volatile LONG g_locals_ok = 0;
 static void check_locals(const BYTE *p)
@@ -277,13 +296,19 @@ static void check_locals(const BYTE *p)
     for (int i = 0; i < 0x4000; i++) bad += p[i] != 0xA5;
     if (bad) printf("%d bytes of the locals overwritten\n", bad); else InterlockedIncrement(&g_locals_ok);
 }
-static void WINAPI w1345_locals_fls_cb(void *val) { check_locals((const BYTE *)val); }
+static void WINAPI w1345_locals_fls_cb(void *val)
+{
+    check_locals((const BYTE *)val);
+    /* with the stack in the TEB the callback finds itself on it, and its handlers count */
+    if (g_exit_kind != EXIT_BY_HAND && sp_in_teb_stack(cur_sp_approx()) && trigger_seh_pair()) InterlockedIncrement(&g_exit_teb_ok);
+}
 static DWORD WINAPI w1345_locals_worker(void *p)
 {
     BYTE locals[0x4000];
     memset(locals, 0xA5, sizeof locals);
     FlsSetValue((DWORD)(uintptr_t)p, locals);
     TlsSetValue(g_locals_tls, locals);
+    if (g_exit_kind != EXIT_OWN_STACK) call_on_custom_stack(exit_by_hand, NULL, (uintptr_t)(g_exit_stack.top - 64));
     ExitThread(0x45);
 }
 
@@ -517,16 +542,39 @@ static void test_fix1_arc_raiders(void)
 
     fls_idx = FlsAlloc(w1345_locals_fls_cb);
     g_locals_tls = TlsAlloc();
-    HANDLE t5 = CreateThread(NULL, 0, w1345_locals_worker, (void *)(uintptr_t)fls_idx, 0, NULL);
-    CHECK(fls_idx != FLS_OUT_OF_INDEXES && g_locals_tls != TLS_OUT_OF_INDEXES && t5 != NULL, "CreateThread locals worker");
-    if (t5) {
-        DWORD ec = 0;
-        CHECK(WaitForSingleObject(t5, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t5, &ec) && ec == 0x45, "locals worker exit code %#lx want 0x45", (unsigned long)ec);
-        CloseHandle(t5);
+    for (g_exit_kind = EXIT_OWN_STACK; g_exit_kind < EXIT_KINDS; g_exit_kind++) {
+        const DWORD committed = g_exit_kind == EXIT_BY_HAND_GROW ? 0x4000 : 0x10000;
+        unsigned char *mem = (unsigned char *)VirtualAlloc(NULL, 0x40000, MEM_RESERVE, PAGE_READWRITE), *top = mem + 0x40000;
+        CHECK(mem && VirtualAlloc(top - committed, committed, MEM_COMMIT, PAGE_READWRITE), "VirtualAlloc exit stack");
+        if (!mem) break;
+        g_exit_stack.top = top;
+        g_exit_stack.low = g_exit_stack.limit = top - committed;
+        if (g_exit_kind == EXIT_BY_HAND_GROW) {
+            CHECK(VirtualAlloc(top - committed - 0x1000, 0x1000, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD), "VirtualAlloc guard page");
+            g_exit_stack.low = mem;
+        } else if (g_exit_kind == EXIT_BY_HAND_SMALL) {
+            memset(top - committed, 0xA5, committed - 0x2000);
+            g_exit_stack.low = g_exit_stack.limit = top - 0x2000;
+        }
+        g_locals_ok = 0;
+        HANDLE t5 = CreateThread(NULL, 0, w1345_locals_worker, (void *)(uintptr_t)fls_idx, 0, NULL);
+        CHECK(fls_idx != FLS_OUT_OF_INDEXES && g_locals_tls != TLS_OUT_OF_INDEXES && t5 != NULL, "CreateThread locals worker");
+        if (t5) {
+            DWORD ec = 0;
+            CHECK(WaitForSingleObject(t5, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t5, &ec) && ec == 0x45, "locals worker %d exit code %#lx want 0x45", g_exit_kind, (unsigned long)ec);
+            CloseHandle(t5);
+        }
+        if (g_exit_kind == EXIT_BY_HAND_SMALL) {
+            int bad = 0;
+            for (unsigned char *p = top - committed; p < top - 0x2000; p++) bad += *p != 0xA5;
+            CHECK(!bad, "%d bytes below the 8 KiB stack overwritten", bad);
+        } else
+            CHECK(g_locals_ok == 2, "FLS callback and DLL_THREAD_DETACH after ExitThread see the thread's locals: kind %d ok=%ld want 2", g_exit_kind, (long)g_locals_ok);
+        VirtualFree(mem, 0, MEM_RELEASE);
     }
+    CHECK(g_exit_teb_ok == 4, "FLS callback after ExitThread: stack in the TEB and handlers ok=%ld want 4", (long)g_exit_teb_ok);
     TlsFree(g_locals_tls); g_locals_tls = TLS_OUT_OF_INDEXES;
     FlsFree(fls_idx);
-    CHECK(g_locals_ok == 2, "FLS callback and DLL_THREAD_DETACH after ExitThread see the thread's locals: ok=%ld want 2", (long)g_locals_ok);
 
     /* 1d. Fix 1b: UnhandledExceptionFilter recursion guard on off-TEB custom stack */
     unsigned char *cstack = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

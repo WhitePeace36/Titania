@@ -1968,15 +1968,13 @@ static void win_stack_free(tt_thread *t)
 /* The program's code that runs while a thread ends (FLS callbacks, DllMain, COM): on the stack the TEB describes, so
  * that its exception handlers count. i386: below thread_trampoline's frame, which lies above TEB.StackBase (bug: the
  * calls ran there, seh32's frame_ok refused every handler and an exception in such a callback ended the process).
- * Below the frames that ExitThread left, as on Windows: a TLS or FLS value may point to one of their variables (bug: the
- * calls ran from init_sp and wrote over them) */
-static void win_stack_call(tt_thread *t, void (*fn)(void *))
+ * sp: init_sp, or below the frames that ExitThread left, as on Windows: a TLS or FLS value may point to one of their
+ * variables (bug: the calls ran from init_sp and wrote over them). own: false on another stack than the thread's */
+static void win_stack_call(tt_thread *t, void (*fn)(void *), uintptr_t sp, [[maybe_unused]] bool own = true)
 {
 #ifdef __x86_64__
-    if (t->win_stack) win_stack_restore_teb(t);
+    if (own && t->win_stack) win_stack_restore_teb(t);
 #endif
-    uintptr_t sp = t->init_sp;
-    if (tt_exit_sp > *(uintptr_t *)(t->teb + TEB_DeallocationStack) && tt_exit_sp < sp) sp = tt_exit_sp;   /* (not a fiber's stack) */
     tt_call_at_sp(fn, t, (sp - 0x80u) & ~(uintptr_t)15u);
 }
 
@@ -2006,9 +2004,22 @@ static void *thread_trampoline(void *p)
     reset_win_fpu();
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;
-#ifndef __x86_64__
     void *const orig_dealloc = *(void **)(t->teb + TEB_DeallocationStack);
+    /* the TEB describes the thread's own stack again */
+    auto own_teb = [&] {
+#ifdef __x86_64__
+        if (t->win_stack) win_stack_restore_teb(t);
+#else
+        *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
+        *(void **)(t->teb + TEB_StackBase) = orig_stack_base;
+        *(void **)(t->teb + TEB_StackLimit) = orig_stack_limit;
+        *(void **)(t->teb + TEB_DeallocationStack) = orig_dealloc;
+        __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
 #endif
+    };
+    uintptr_t end_sp = t->init_sp;   /* where the program's code runs at the thread's end (win_stack_call) */
+    bool end_own = true;
     uint32_t st;
     while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
     if (st != START_KILLED) { freeze_gate(t); st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE); }   /* a debugger's freeze */
@@ -2122,7 +2133,7 @@ static void *thread_trampoline(void *p)
                 }
 #endif
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
-                win_stack_call(t, [](void *p) { tt_crt_thread_module_release((tt_thread *)p); });
+                win_stack_call(t, [](void *p) { tt_crt_thread_module_release((tt_thread *)p); }, end_sp);
             }
             t->exit_jmp = nullptr;
         } else if (jret == 2) {
@@ -2158,16 +2169,24 @@ static void *thread_trampoline(void *p)
 #ifdef __x86_64__
             extern void tt_instr_ldr_clear(void);
             tt_instr_ldr_clear();
-#else
-            /* ExitThread left the frames of the handler chain, and on a fiber whose thread's own was deleted the TEB still
-             * describes the fiber's stack (x64: win_stack_restore_teb) */
-            *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
-            *(void **)(t->teb + TEB_StackBase) = orig_stack_base;
-            *(void **)(t->teb + TEB_StackLimit) = orig_stack_limit;
-            *(void **)(t->teb + TEB_DeallocationStack) = orig_dealloc;
-            __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
-            __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
 #endif
+            /* ExitThread on another stack (a coroutine's, a fiber's whose thread's own was deleted): the frames that wait on the
+             * thread's own stack are the program's too, nobody knows how far down they reach. So the rest runs on that stack
+             * below ExitThread, with the TEB as it is, as on Windows (bug: always at init_sp).
+             * shortcut: at init_sp when less than 32 KiB are left there, the need of the runtime's own code; a stack for that
+             * code alone when a program with smaller stacks keeps such values */
+            const uintptr_t lo = (uintptr_t)orig_dealloc;
+            const bool on_own = tt_exit_sp - lo < (uintptr_t)orig_stack_base - lo;
+            auto room = [&] {
+                const uintptr_t teb_lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
+                if (tt_exit_sp < *(uintptr_t *)(t->teb + TEB_StackBase) && tt_exit_sp - teb_lo < 0x8000u) return false;
+                /* downwards: a stack that is committed as it grows (guard page) grows */
+                for (uintptr_t p = tt_exit_sp; p > tt_exit_sp - 0x8000u; p -= 0x1000u) if (!tt_touch_write_byte((void *)p)) return false;
+                return true;
+            };
+            end_own = on_own || !room();
+            if (!end_own || (on_own && tt_exit_sp < end_sp)) end_sp = tt_exit_sp;
+            if (end_own) own_teb();   /* (i386: ExitThread left the frames of the handler chain) */
             st = START_GO;
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             code = t->exit_code;
@@ -2217,12 +2236,13 @@ static void *thread_trampoline(void *p)
                 drop_live(th, th->exit_code);
                 { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
                 { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(th); }
-            });
+            }, end_sp, end_own);
             if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
             /* user32: message queue, raw input scratch */
-            win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); });
+            win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); }, end_sp, end_own);
         }
         tt_teardown_exit_jmp = nullptr;
+        if (!end_own) own_teb();
     }
     tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
