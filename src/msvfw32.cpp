@@ -446,12 +446,30 @@ static size_t dib_header_bytes(const BITMAPINFOHEADER_ *bi)
     return (size_t)bi->biSize + extra;
 }
 
-static const RGBQUAD_ *dib_colors(const BITMAPINFOHEADER_ *bi)
+/* One reading of a DIB header with its colours or masks. The program can change its own while a frame is converted, and each
+ * dib_* helper reads the header again: a conversion works on this. */
+struct DibSnap {
+    BITMAPINFOHEADER_ h;   /* (biSize: this struct's part, not the program's) */
+    RGBQUAD_ pal[256];
+    DWORD masks[3];
+    uint32_t ncolors;      /* 0 without a readable colour table */
+};
+static bool dib_snapshot(const BITMAPINFOHEADER_ *bi, DibSnap &s)
 {
-    if (!bi || bi->biSize < sizeof(BITMAPINFOHEADER_)) return nullptr;
-    const RGBQUAD_ *q = (const RGBQUAD_ *)((const uint8_t *)bi + bi->biSize);
-    uint32_t n = dib_color_count(bi);
-    return n && tt_mem_readable(q, (size_t)n * sizeof(RGBQUAD_)) ? q : nullptr;
+    if (!bi || !tt_mem_readable(bi, sizeof s.h)) return false;
+    memcpy(&s.h, bi, sizeof s.h);
+    const DWORD size = s.h.biSize;
+    if (size < sizeof s.h || size > 65536u || (size > sizeof s.h && !tt_mem_readable(bi, size)) || !dib_bitfields_ok(&s.h)) return false;
+    if (s.h.biCompression == BI_BITFIELDS_) {
+        if (!tt_mem_readable(bi + 1, sizeof s.masks)) return false;
+        memcpy(s.masks, bi + 1, sizeof s.masks);
+    }
+    s.ncolors = s.h.biBitCount <= 8 ? dib_color_count(&s.h) : 0;
+    const uint8_t *q = (const uint8_t *)bi + size;
+    if (s.ncolors && tt_mem_readable(q, s.ncolors * sizeof(RGBQUAD_))) memcpy(s.pal, q, s.ncolors * sizeof(RGBQUAD_));
+    else s.ncolors = 0;
+    s.h.biSize = sizeof s.h;
+    return true;
 }
 
 static uint32_t mask_extract_8(uint32_t val, uint32_t mask)
@@ -465,10 +483,10 @@ static uint32_t mask_extract_8(uint32_t val, uint32_t mask)
     return (uint32_t)(((uint64_t)bits * 255ull + (uint64_t)m / 2ull) / (uint64_t)m);
 }
 
-static bool convert_uncompressed_dib(const BITMAPINFOHEADER_ *biSrc, const void *lpSrc,
-                                     const BITMAPINFOHEADER_ *biDst, void *lpDst)
+static bool convert_uncompressed_dib(const DibSnap &src, const void *lpSrc, const DibSnap &dst, void *lpDst)
 {
-    if (!biSrc || !lpSrc || !biDst || !lpDst) return false;
+    const BITMAPINFOHEADER_ *biSrc = &src.h, *biDst = &dst.h;
+    if (!lpSrc || !lpDst) return false;
     if (biSrc->biCompression != BI_RGB_ && biSrc->biCompression != BI_BITFIELDS_) return false;
     if (!dib_bitfields_ok(biSrc)) return false;
     if (biDst->biCompression != BI_RGB_) return false;
@@ -503,15 +521,13 @@ static bool convert_uncompressed_dib(const BITMAPINFOHEADER_ *biSrc, const void 
 
     uint32_t rmask = 0x7C00u, gmask = 0x03E0u, bmask = 0x001Fu;
     if (biSrc->biCompression == BI_BITFIELDS_) {
-        const DWORD *masks = (const DWORD *)((const uint8_t *)biSrc + sizeof(BITMAPINFOHEADER_));
-        if (!tt_mem_readable(masks, 3u * sizeof(DWORD))) return false;
-        rmask = masks[0]; gmask = masks[1]; bmask = masks[2];
+        rmask = src.masks[0]; gmask = src.masks[1]; bmask = src.masks[2];
     } else if (biSrc->biBitCount == 32) {
         rmask = 0x00FF0000u; gmask = 0x0000FF00u; bmask = 0x000000FFu;
     }
 
-    const RGBQUAD_ *pal = (biSrc->biBitCount <= 8) ? dib_colors(biSrc) : nullptr;
-    uint32_t ncolors = (biSrc->biBitCount <= 8) ? dib_color_count(biSrc) : 0;
+    const RGBQUAD_ *pal = src.pal;
+    const uint32_t ncolors = src.ncolors;
 
     const uint8_t *sbase = (const uint8_t *)lpSrc;
     uint8_t *dbase = (uint8_t *)lpDst;
@@ -527,17 +543,17 @@ static bool convert_uncompressed_dib(const BITMAPINFOHEADER_ *biSrc, const void 
             switch (biSrc->biBitCount) {
             case 1: {
                 uint32_t idx = (srow[x >> 3] >> (7u - (x & 7u))) & 1u;
-                if (pal && idx < ncolors) { r = pal[idx].rgbRed; g = pal[idx].rgbGreen; b = pal[idx].rgbBlue; }
+                if (idx < ncolors) { r = pal[idx].rgbRed; g = pal[idx].rgbGreen; b = pal[idx].rgbBlue; }
                 break;
             }
             case 4: {
                 uint32_t idx = (x & 1u) ? (srow[x >> 1] & 0x0Fu) : (srow[x >> 1] >> 4);
-                if (pal && idx < ncolors) { r = pal[idx].rgbRed; g = pal[idx].rgbGreen; b = pal[idx].rgbBlue; }
+                if (idx < ncolors) { r = pal[idx].rgbRed; g = pal[idx].rgbGreen; b = pal[idx].rgbBlue; }
                 break;
             }
             case 8: {
                 uint32_t idx = srow[x];
-                if (pal && idx < ncolors) { r = pal[idx].rgbRed; g = pal[idx].rgbGreen; b = pal[idx].rgbBlue; }
+                if (idx < ncolors) { r = pal[idx].rgbRed; g = pal[idx].rgbGreen; b = pal[idx].rgbBlue; }
                 break;
             }
             case 16: {
@@ -686,9 +702,10 @@ static bool decode_rle4(const uint8_t *src, size_t src_len, uint32_t w, uint32_t
 }
 
 static bool write_indexed_to_dib(const uint8_t *idx_buf, uint32_t w, uint32_t h,
-                                 const RGBQUAD_ *pal, uint32_t ncolors,
-                                 const BITMAPINFOHEADER_ *biDst, void *lpDst)
+                                 const DibSnap &src, const BITMAPINFOHEADER_ *biDst, void *lpDst)
 {
+    const RGBQUAD_ *pal = src.pal;
+    const uint32_t ncolors = src.ncolors;
     size_t dst_stride = 0, dst_bytes = 0;
     if (!dib_image_bytes(biDst, &dst_bytes, &dst_stride)) return false;
     bool dst_td = biDst->biHeight < 0;
@@ -713,7 +730,7 @@ static bool write_indexed_to_dib(const uint8_t *idx_buf, uint32_t w, uint32_t h,
         } else if (biDst->biBitCount == 24) {
             for (uint32_t x = 0; x < w; x++) {
                 uint32_t idx = srow[x];
-                if (pal && idx < ncolors) {
+                if (idx < ncolors) {
                     drow[(size_t)x * 3u + 0] = pal[idx].rgbBlue;
                     drow[(size_t)x * 3u + 1] = pal[idx].rgbGreen;
                     drow[(size_t)x * 3u + 2] = pal[idx].rgbRed;
@@ -726,7 +743,7 @@ static bool write_indexed_to_dib(const uint8_t *idx_buf, uint32_t w, uint32_t h,
         } else if (biDst->biBitCount == 32) {
             for (uint32_t x = 0; x < w; x++) {
                 uint32_t idx = srow[x];
-                if (pal && idx < ncolors) {
+                if (idx < ncolors) {
                     drow[(size_t)x * 4u + 0] = pal[idx].rgbBlue;
                     drow[(size_t)x * 4u + 1] = pal[idx].rgbGreen;
                     drow[(size_t)x * 4u + 2] = pal[idx].rgbRed;
@@ -789,6 +806,16 @@ static size_t encode_rle8(const uint8_t *src, uint32_t w, uint32_t h, size_t src
 struct MrleState {
     DWORD quality = 8500;
 };
+
+/* ICM_COMPRESS and ICM_DECOMPRESS: ic (the driver's copy of the program's structure) points to snapshots of both headers after this */
+template <class IC> static LRESULT ic_snapshot(IC &ic, DibSnap &in, DibSnap &out)
+{
+    if (!ic.lpbiInput || !ic.lpInput || !ic.lpbiOutput || !ic.lpOutput) return ICERR_BADPARAM_;
+    if (!dib_snapshot(ic.lpbiInput, in) || !dib_snapshot(ic.lpbiOutput, out)) return ICERR_BADFORMAT_;
+    ic.lpbiInput = &in.h;
+    ic.lpbiOutput = &out.h;
+    return ICERR_OK_;
+}
 
 static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1, LPARAM lp2)
 {
@@ -903,17 +930,20 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
     case ICM_DECOMPRESS_END_:
         return ICERR_OK_;
     case ICM_DECOMPRESS_: {
-        auto *icd = (const ICDECOMPRESS_ *)lp1;
-        if (!icd || !icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
-            return ICERR_BADPARAM_;
+        if (!lp1) return ICERR_BADPARAM_;
+        ICDECOMPRESS_ ic = *(const ICDECOMPRESS_ *)lp1;
+        DibSnap in, out;
+        BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
+        if (LRESULT sr = ic_snapshot(ic, in, out)) return sr;
+        const ICDECOMPRESS_ *icd = &ic;
         if (mrle_driver_proc(id, nullptr, ICM_DECOMPRESS_QUERY_, (LPARAM)icd->lpbiInput, (LPARAM)icd->lpbiOutput) != ICERR_OK_)
             return ICERR_BADFORMAT_;
         if (icd->lpbiInput->biCompression == BI_RGB_) {
             size_t dst_bytes = 0;
             if (!dib_image_bytes(icd->lpbiOutput, &dst_bytes)) return ICERR_BADFORMAT_;
-            if (!convert_uncompressed_dib(icd->lpbiInput, icd->lpInput, icd->lpbiOutput, icd->lpOutput))
+            if (!convert_uncompressed_dib(in, icd->lpInput, out, icd->lpOutput))
                 return ICERR_BADFORMAT_;
-            icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+            biOut->biSizeImage = (DWORD)dst_bytes;
             return ICERR_OK_;
         }
         uint32_t iw = 0, ih = 0;
@@ -925,13 +955,11 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
                       ? decode_rle8((const uint8_t *)icd->lpInput, src_len, iw, ih, idx)
                       : decode_rle4((const uint8_t *)icd->lpInput, src_len, iw, ih, idx);
         if (!ok) return ICERR_ERROR_;
-        const RGBQUAD_ *pal = dib_colors(icd->lpbiInput);
-        uint32_t ncolors = dib_color_count(icd->lpbiInput);
-        if (!write_indexed_to_dib(idx.data(), iw, ih, pal, ncolors, icd->lpbiOutput, icd->lpOutput))
+        if (!write_indexed_to_dib(idx.data(), iw, ih, in, icd->lpbiOutput, icd->lpOutput))
             return ICERR_BADFORMAT_;
         size_t dst_bytes = 0;
         if (dib_image_bytes(icd->lpbiOutput, &dst_bytes))
-            icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+            biOut->biSizeImage = (DWORD)dst_bytes;
         return ICERR_OK_;
     }
     case ICM_COMPRESS_QUERY_: {
@@ -977,9 +1005,12 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
     case ICM_COMPRESS_END_:
         return ICERR_OK_;
     case ICM_COMPRESS_: {
-        auto *icc = (const ICCOMPRESS_ *)lp1;
-        if (!icc || !icc->lpbiInput || !icc->lpInput || !icc->lpbiOutput || !icc->lpOutput)
-            return ICERR_BADPARAM_;
+        if (!lp1) return ICERR_BADPARAM_;
+        ICCOMPRESS_ ic = *(const ICCOMPRESS_ *)lp1;
+        DibSnap in, out;
+        BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
+        if (LRESULT sr = ic_snapshot(ic, in, out)) return sr;
+        const ICCOMPRESS_ *icc = &ic;
         if (mrle_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, (LPARAM)icc->lpbiInput, (LPARAM)icc->lpbiOutput) != ICERR_OK_)
             return ICERR_BADFORMAT_;
         size_t in_bytes = 0, in_stride = 0;
@@ -987,7 +1018,7 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (!dib_image_bytes(icc->lpbiInput, &in_bytes, &in_stride, &iw, &ih)) return ICERR_BADFORMAT_;
         bool in_td = icc->lpbiInput->biHeight < 0;
         size_t written = encode_rle8((const uint8_t *)icc->lpInput, iw, ih, in_stride, in_td, (uint8_t *)icc->lpOutput);
-        icc->lpbiOutput->biSizeImage = (DWORD)written;
+        biOut->biSizeImage = (DWORD)written;
         if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_ | 0x00000002u /* AVIIF_TWOCC */;
         if (icc->lpckid) *icc->lpckid = mk_fourcc('0', '0', 'd', 'c');
         return ICERR_OK_;
@@ -1085,25 +1116,31 @@ static WINAPI LRESULT dib_driver_proc(DWORD_PTR, HANDLE, UINT msg, LPARAM lp1, L
     case ICM_COMPRESS_END_:
         return ICERR_OK_;
     case ICM_DECOMPRESS_: {
-        auto *icd = (const ICDECOMPRESS_ *)lp1;
-        if (!icd || !icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
-            return ICERR_BADPARAM_;
-        if (!convert_uncompressed_dib(icd->lpbiInput, icd->lpInput, icd->lpbiOutput, icd->lpOutput))
+        if (!lp1) return ICERR_BADPARAM_;
+        ICDECOMPRESS_ ic = *(const ICDECOMPRESS_ *)lp1;
+        DibSnap in, out;
+        BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
+        if (LRESULT sr = ic_snapshot(ic, in, out)) return sr;
+        const ICDECOMPRESS_ *icd = &ic;
+        if (!convert_uncompressed_dib(in, icd->lpInput, out, icd->lpOutput))
             return ICERR_BADFORMAT_;
         size_t dst_bytes = 0;
         if (dib_image_bytes(icd->lpbiOutput, &dst_bytes))
-            icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+            biOut->biSizeImage = (DWORD)dst_bytes;
         return ICERR_OK_;
     }
     case ICM_COMPRESS_: {
-        auto *icc = (const ICCOMPRESS_ *)lp1;
-        if (!icc || !icc->lpbiInput || !icc->lpInput || !icc->lpbiOutput || !icc->lpOutput)
-            return ICERR_BADPARAM_;
-        if (!convert_uncompressed_dib(icc->lpbiInput, icc->lpInput, icc->lpbiOutput, icc->lpOutput))
+        if (!lp1) return ICERR_BADPARAM_;
+        ICCOMPRESS_ ic = *(const ICCOMPRESS_ *)lp1;
+        DibSnap in, out;
+        BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
+        if (LRESULT sr = ic_snapshot(ic, in, out)) return sr;
+        const ICCOMPRESS_ *icc = &ic;
+        if (!convert_uncompressed_dib(in, icc->lpInput, out, icc->lpOutput))
             return ICERR_BADFORMAT_;
         size_t dst_bytes = 0;
         if (dib_image_bytes(icc->lpbiOutput, &dst_bytes))
-            icc->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+            biOut->biSizeImage = (DWORD)dst_bytes;
         if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_ | 0x00000002u /* AVIIF_TWOCC */;
         if (icc->lpckid) *icc->lpckid = mk_fourcc('0', '0', 'd', 'b');
         return ICERR_OK_;
@@ -1225,9 +1262,12 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
     case ICM_DECOMPRESS_END_:
         return ICERR_OK_;
     case ICM_DECOMPRESS_: {
-        auto *icd = (const ICDECOMPRESS_ *)lp1;
-        if (!icd || !icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
-            return ICERR_BADPARAM_;
+        if (!lp1) return ICERR_BADPARAM_;
+        ICDECOMPRESS_ ic = *(const ICDECOMPRESS_ *)lp1;
+        DibSnap in, out;
+        BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
+        if (LRESULT sr = ic_snapshot(ic, in, out)) return sr;
+        const ICDECOMPRESS_ *icd = &ic;
         if (yuv_driver_proc(id, nullptr, ICM_DECOMPRESS_QUERY_, (LPARAM)icd->lpbiInput, (LPARAM)icd->lpbiOutput) != ICERR_OK_)
             return ICERR_BADFORMAT_;
         WORD out_bpp = icd->lpbiOutput->biBitCount;
@@ -1248,14 +1288,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         uint8_t *dst = (uint8_t *)icd->lpOutput;
         const uint8_t *pal = nullptr;
         uint32_t pal_n = 0;
-        if (out_bpp == 8 && icd->lpbiOutput->biSize >= sizeof(BITMAPINFOHEADER_) &&
-            icd->lpbiOutput->biClrUsed > 0 && icd->lpbiOutput->biClrUsed <= 256) {
-            const uint8_t *cand = (const uint8_t *)icd->lpbiOutput + icd->lpbiOutput->biSize;
-            if (tt_mem_readable(cand, (size_t)icd->lpbiOutput->biClrUsed * 4u)) {
-                pal = cand;
-                pal_n = icd->lpbiOutput->biClrUsed;
-            }
-        }
+        if (out_bpp == 8 && out.h.biClrUsed > 0 && out.h.biClrUsed <= 256) { pal = (const uint8_t *)out.pal; pal_n = out.ncolors; }
         auto write_px = [&](uint8_t *drow, uint32_t x, uint8_t yv, uint8_t b, uint8_t g, uint8_t r) {
             if (out_bpp == 32) {
                 drow[(size_t)x * 4u + 0] = b;
@@ -1322,7 +1355,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
                 }
             }
         }
-        icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+        biOut->biSizeImage = (DWORD)dst_bytes;
         return ICERR_OK_;
     }
     case ICM_COMPRESS_QUERY_: {
@@ -1374,11 +1407,14 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
     case ICM_COMPRESS_END_:
         return ICERR_OK_;
     case ICM_COMPRESS_: {
-        auto *icc = (const ICCOMPRESS_ *)lp1;
-        if (!icc || !tt_mem_readable(icc, sizeof(*icc)) || !icc->lpbiInput || !icc->lpInput || !icc->lpbiOutput || !icc->lpOutput)
+        if (!lp1 || !tt_mem_readable((const void *)lp1, sizeof(ICCOMPRESS_))) return ICERR_BADPARAM_;
+        ICCOMPRESS_ ic = *(const ICCOMPRESS_ *)lp1;
+        DibSnap in, out;
+        BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
+        if (ic.lpbiInput && biOut && (!tt_mem_readable(ic.lpbiInput, sizeof(BITMAPINFOHEADER_)) || !tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))))
             return ICERR_BADPARAM_;
-        if (!tt_mem_readable(icc->lpbiInput, sizeof(BITMAPINFOHEADER_)) || !tt_mem_writable(icc->lpbiOutput, sizeof(BITMAPINFOHEADER_)))
-            return ICERR_BADPARAM_;
+        if (LRESULT sr = ic_snapshot(ic, in, out)) return sr;
+        const ICCOMPRESS_ *icc = &ic;
         if (icc->lpdwFlags && !tt_mem_writable(icc->lpdwFlags, sizeof(DWORD))) return ICERR_BADPARAM_;
         if (yuv_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, (LPARAM)icc->lpbiInput, (LPARAM)icc->lpbiOutput) != ICERR_OK_)
             return ICERR_BADFORMAT_;
@@ -1426,7 +1462,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
             }
         }
         if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_;
-        icc->lpbiOutput->biSizeImage = (DWORD)out_bytes;
+        biOut->biSizeImage = (DWORD)out_bytes;
         return ICERR_OK_;
     }
     default:
@@ -1537,8 +1573,8 @@ static LRESULT ffmpeg_begin_locked(FfmpegState *st, const BITMAPINFOHEADER_ *biI
     st->ctx->width = (int)iw;
     st->ctx->height = (int)ih;
     st->ctx->bits_per_coded_sample = biIn->biBitCount;
-    if (biIn->biSize > sizeof(BITMAPINFOHEADER_) && biIn->biSize <= 65536u) {
-        size_t extra = biIn->biSize - sizeof(BITMAPINFOHEADER_);
+    if (const DWORD bi_size = *(const volatile DWORD *)&biIn->biSize; bi_size > sizeof(BITMAPINFOHEADER_) && bi_size <= 65536u) {
+        size_t extra = bi_size - sizeof(BITMAPINFOHEADER_);
         st->ctx->extradata = (uint8_t *)av.av_mallocz(extra + AV_INPUT_BUFFER_PADDING_SIZE);
         if (!st->ctx->extradata) { st->reset_decoder(); return ICERR_MEMORY_; }
         memcpy(st->ctx->extradata, (const uint8_t *)biIn + sizeof(BITMAPINFOHEADER_), extra);
@@ -1637,9 +1673,15 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         return ICERR_OK_;
     case ICM_DECOMPRESS_: {
         if (!st || !st->desc) return ICERR_BADHANDLE_;
-        auto *icd = (const ICDECOMPRESS_ *)lp1;
-        if (!icd || !icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
+        if (!lp1) return ICERR_BADPARAM_;
+        ICDECOMPRESS_ ic = *(const ICDECOMPRESS_ *)lp1;
+        const ICDECOMPRESS_ *icd = &ic;
+        if (!icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
             return ICERR_BADPARAM_;
+        DibSnap out;   /* (the input's biSize and extra data are the decoder's: ffmpeg_begin_locked reads them) */
+        BITMAPINFOHEADER_ *biOut = ic.lpbiOutput;
+        if (!dib_snapshot(biOut, out)) return ICERR_BADFORMAT_;
+        ic.lpbiOutput = &out.h;
         tt::ScopedLock l(st->mtx);
         /* Always validate input and output formats (even when ctx already exists) */
         LRESULT qr = ffmpeg_query_ok(st, icd->lpbiInput, icd->lpbiOutput);
@@ -1649,7 +1691,7 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
             if (br != ICERR_OK_) return br;
         }
         DWORD src_len = icd->lpbiInput->biSizeImage;
-        if (src_len == 0 || src_len > MAX_DIB_BYTES) return ICERR_BADPARAM_;
+        if (src_len == 0 || src_len > MAX_DIB_BYTES || !tt_mem_readable(icd->lpInput, src_len)) return ICERR_BADPARAM_;   /* a fault under st->mtx would end the process */
         size_t dst_stride = 0, dst_bytes = 0;
         uint32_t dw = 0, dh = 0;
         if (!dib_image_bytes(icd->lpbiOutput, &dst_bytes, &dst_stride, &dw, &dh)) return ICERR_BADFORMAT_;
@@ -1678,7 +1720,7 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
                     memcpy(dst_row, src_row, dw);
                     if (dst_stride > dw) memset(dst_row + dw, 0, dst_stride - dw);
                 }
-                icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+                biOut->biSizeImage = (DWORD)dst_bytes;
                 return ICERR_OK_;
             }
             if (!st->sws || st->sws_w != st->frame->width || st->sws_h != st->frame->height ||
@@ -1702,7 +1744,7 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
                 dst_lines[0] = -(int)dst_stride;
             }
             av.sws_scale(st->sws, st->frame->data, st->frame->linesize, 0, st->frame->height, dst_ptrs, dst_lines);
-            icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+            biOut->biSizeImage = (DWORD)dst_bytes;
             return ICERR_OK_;
         }
 
@@ -1732,7 +1774,7 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
             dst_lines[0] = -(int)dst_stride;
         }
         av.sws_scale(st->sws, st->frame->data, st->frame->linesize, 0, st->frame->height, dst_ptrs, dst_lines);
-        icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+        biOut->biSizeImage = (DWORD)dst_bytes;
         return ICERR_OK_;
     }
     default:
@@ -2085,11 +2127,10 @@ struct DdRef {
 
 static HANDLE create_palette_from_dib(const BITMAPINFOHEADER_ *bi)
 {
-    if (!bi || bi->biBitCount > 8) return nullptr;
-    uint32_t n = dib_color_count(bi);
-    if (n == 0) return nullptr;
-    const RGBQUAD_ *q = dib_colors(bi);
-    if (!q) return nullptr;
+    DibSnap s;
+    if (!dib_snapshot(bi, s) || !s.ncolors) return nullptr;
+    const uint32_t n = s.ncolors;
+    const RGBQUAD_ *q = s.pal;
     std::vector<uint8_t> buf(sizeof(LOGPALETTE_) + (size_t)(n - 1u) * sizeof(PALETTEENTRY_));
     auto *lp = (LOGPALETTE_ *)buf.data();
     lp->palVersion = 0x0300;
@@ -2846,9 +2887,9 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
     std::vector<uint8_t> out_hdr_buf;
     if (lpbiOut) {
         size_t sz = dib_header_bytes(&lpbiOut->bmiHeader);
-        if (!sz) { if (opened_here) tt_ICClose(hic); return nullptr; }
         out_hdr_buf.resize(sz);
         memcpy(out_hdr_buf.data(), lpbiOut, sz);
+        if (!sz || dib_header_bytes((const BITMAPINFOHEADER_ *)out_hdr_buf.data()) != sz) { if (opened_here) tt_ICClose(hic); return nullptr; }
     } else {
         LRESULT sz = tt_ICSendMessage(hic, ICM_DECOMPRESS_GET_FORMAT_, (DWORD_PTR)&lpbiIn->bmiHeader, 0);
         if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) {
@@ -2916,9 +2957,9 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
     std::vector<uint8_t> out_hdr_buf;
     if (lpbiOut) {
         size_t sz = dib_header_bytes(&lpbiOut->bmiHeader);
-        if (!sz) return nullptr;
         out_hdr_buf.resize(sz);
         memcpy(out_hdr_buf.data(), lpbiOut, sz);
+        if (!sz || dib_header_bytes((const BITMAPINFOHEADER_ *)out_hdr_buf.data()) != sz) return nullptr;
     } else {
         LRESULT sz = tt_ICSendMessage(hic, ICM_COMPRESS_GET_FORMAT_, (DWORD_PTR)&lpbiIn->bmiHeader, 0);
         if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) return nullptr;
@@ -2987,6 +3028,7 @@ static WINAPI BOOL tt_ICSeqCompressFrameStart(COMPVARS_ *pc, BITMAPINFO_ *lpbiIn
     auto *bi_in = (BITMAPINFO_ *)tt_GlobalAlloc(GPTR_, in_hdr_sz);
     if (!bi_in) return FALSE;
     memcpy(bi_in, lpbiIn, in_hdr_sz);
+    if (dib_header_bytes(&bi_in->bmiHeader) != in_hdr_sz) { tt_GlobalFree(bi_in); return FALSE; }   /* changed since */
 
     BITMAPINFO_ *bi_out = pc->lpbiOut;
     bool alloc_out = false;
@@ -3588,7 +3630,10 @@ static WINAPI void tt_StretchDIB(BITMAPINFOHEADER_ *biDst, void *lpDst, int DstX
                                  BITMAPINFOHEADER_ *biSrc, void *lpSrc, int SrcX, int SrcY, int SrcXE, int SrcYE)
 {
     if (!biDst || !lpDst || !biSrc || !lpSrc) return;
-    if (!tt_mem_readable(biDst, sizeof(*biDst)) || !tt_mem_readable(biSrc, sizeof(*biSrc))) return;
+    DibSnap src_h, dst_h;
+    if (!dib_snapshot(biDst, dst_h) || !dib_snapshot(biSrc, src_h)) return;
+    biDst = &dst_h.h;
+    biSrc = &src_h.h;
     if (biDst->biCompression != BI_RGB_ || biSrc->biCompression != BI_RGB_) return;
     if (biDst->biBitCount != biSrc->biBitCount) return;
     if (biDst->biBitCount != 8 && biDst->biBitCount != 16 && biDst->biBitCount != 24 && biDst->biBitCount != 32) return;
