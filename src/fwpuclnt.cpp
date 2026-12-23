@@ -4,6 +4,7 @@
  * enumerators, FwpmGetAppIdFromFileName0, and FwpmFreeMemory0.
  *
  * All WFP state is maintained strictly in-process (never touches Linux host firewall / netfilter).
+ * Titania refuses block filters with an error, because it does not block: docs/UNSUPPORTED.md.
  * Every structure returned to callers is packed into a single flat arena allocation so one
  * FwpmFreeMemory0() releases the entire deep graph cleanly and safely.
  */
@@ -4086,6 +4087,8 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         }
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         for (const auto &f : db.filters) if (f.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+        /* never a promise that is not kept (see the top); what a filter's callout would answer cannot be told */
+        if (rec.action_type == FWP_ACTION_BLOCK_) return ERROR_NOT_SUPPORTED;
         rec.filter_id = eng.next_filter_id++;
         assigned = rec.filter_id;
         PendingChange ch = make_filter_change(FWPM_CHANGE_ADD_, rec);

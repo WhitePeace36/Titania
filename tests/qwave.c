@@ -856,7 +856,7 @@ static void test_fwpuclnt(void)
     FWPM_FILTER0 tfilt = { 0 };
     tfilt.displayData.name = (wchar_t *)L"TxnFilter";
     tfilt.layerKey = kLayerConnectV4;
-    tfilt.action.type = FWP_ACTION_BLOCK;
+    tfilt.action.type = FWP_ACTION_PERMIT;
     UINT64 tfid = 0;
     CHECK(p_FwpmFilterAdd0(eng, &tfilt, NULL, &tfid) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
     CHECK(p_FwpmTransactionCommit0(eng) == ERROR_SUCCESS);
@@ -1636,6 +1636,93 @@ static void test_fwpuclnt_review346(void)
     FreeLibrary(mod);
 }
 
+/* CLR-17: a deliberate difference from Windows, which answers 0 and blocks. Titania does not block, so it refuses the filter
+ * once all of Windows' own checks have passed, and keeps nothing of it. */
+static void test_fwpuclnt_block_1440(void)
+{
+    HMODULE mod = LoadLibraryA("fwpuclnt.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+#define LOAD_FWP(fn) __typeof__(fn) *p_##fn = (__typeof__(fn) *)GetProcAddress(mod, #fn); CHECK(p_##fn != NULL)
+    LOAD_FWP(FwpmEngineOpen0);
+    LOAD_FWP(FwpmEngineClose0);
+    LOAD_FWP(FwpmFreeMemory0);
+    LOAD_FWP(FwpmTransactionBegin0);
+    LOAD_FWP(FwpmTransactionCommit0);
+    LOAD_FWP(FwpmTransactionAbort0);
+    LOAD_FWP(FwpmFilterAdd0);
+    LOAD_FWP(FwpmFilterGetByKey0);
+    LOAD_FWP(FwpmFilterDeleteByKey0);
+    LOAD_FWP(FwpmFilterCreateEnumHandle0);
+    LOAD_FWP(FwpmFilterEnum0);
+    LOAD_FWP(FwpmFilterDestroyEnumHandle0);
+#undef LOAD_FWP
+    static const GUID kLayer = { 0xc38d57d1, 0x05a7, 0x4c33, { 0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82 } };
+    static const GUID kBlock = { 0x14400001, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 1 } }, kPermit = { 0x14400002, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 2 } };
+    static const GUID kNone = { 0x14400003, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 3 } };
+    HANDLE e = NULL, en = NULL;
+    FWPM_FILTER0 f = { 0 }, *out = NULL, **list = NULL;
+    UINT64 id = 0x1234;
+    UINT32 before = 0, n = 0;
+#define FILTERS(count) do { count = 0; CHECK(p_FwpmFilterCreateEnumHandle0(e, NULL, &en) == ERROR_SUCCESS && \
+        p_FwpmFilterEnum0(e, en, 1000, &list, &count) == ERROR_SUCCESS); p_FwpmFreeMemory0((void **)&list); \
+        CHECK(p_FwpmFilterDestroyEnumHandle0(e, en) == ERROR_SUCCESS); } while (0)
+#define REFUSED() do { id = 0x1234; CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == ERROR_NOT_SUPPORTED && id == 0x1234); \
+        CHECK(p_FwpmFilterGetByKey0(e, &kBlock, &out) == (DWORD)FWP_E_FILTER_NOT_FOUND && !out); } while (0)
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &e) == ERROR_SUCCESS && e);
+    FILTERS(before);
+    f.filterKey = kBlock;
+    f.displayData.name = (wchar_t *)L"Block1440";
+    f.layerKey = kLayer;
+    f.action.type = FWP_ACTION_BLOCK;
+    REFUSED();
+    f.flags = 1 /* FWPM_FILTER_FLAG_PERSISTENT */;
+    REFUSED();
+    f.flags = 2 /* FWPM_FILTER_FLAG_BOOTTIME */;
+    REFUSED();
+    f.flags = 0;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, NULL) == ERROR_NOT_SUPPORTED);
+
+    /* Windows' own answers come first */
+    CHECK(p_FwpmFilterAdd0(NULL, &f, NULL, &id) != ERROR_NOT_SUPPORTED);
+    f.displayData.name = NULL;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_NULL_DISPLAY_NAME);
+    f.displayData.name = (wchar_t *)L"Block1440";
+    f.weight.type = FWP_UINT8; f.weight.uint8 = 16;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_INVALID_WEIGHT);
+    f.weight.uint8 = 15;
+    REFUSED();
+    f.subLayerKey = kNone;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_SUBLAYER_NOT_FOUND);
+    memset(&f.subLayerKey, 0, sizeof f.subLayerKey);
+    CHECK(p_FwpmTransactionBegin0(e, 1 /* FWPM_TXN_READ_ONLY */) == ERROR_SUCCESS);
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
+    CHECK(p_FwpmTransactionAbort0(e) == ERROR_SUCCESS);
+
+    /* the kill switch of a VPN program: permit what the tunnel needs, block the rest; the refusal lets it undo everything */
+    for (int commit = 0; commit < 2; commit++) {
+        CHECK(p_FwpmTransactionBegin0(e, 0) == ERROR_SUCCESS);
+        f.filterKey = kPermit;
+        f.action.type = FWP_ACTION_PERMIT;
+        CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == ERROR_SUCCESS && id != 0x1234);
+        f.action.type = FWP_ACTION_BLOCK;
+        CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_ALREADY_EXISTS);
+        f.filterKey = kBlock;
+        REFUSED();
+        CHECK((commit ? p_FwpmTransactionCommit0(e) : p_FwpmTransactionAbort0(e)) == ERROR_SUCCESS);
+        CHECK(p_FwpmFilterGetByKey0(e, &kPermit, &out) == (commit ? ERROR_SUCCESS : (DWORD)FWP_E_FILTER_NOT_FOUND));
+        p_FwpmFreeMemory0((void **)&out);
+        CHECK(p_FwpmFilterGetByKey0(e, &kBlock, &out) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+        FILTERS(n);
+        CHECK(n == before + commit);
+    }
+    CHECK(p_FwpmFilterDeleteByKey0(e, &kPermit) == ERROR_SUCCESS);
+    CHECK(p_FwpmEngineClose0(e) == ERROR_SUCCESS);
+#undef FILTERS
+#undef REFUSED
+    FreeLibrary(mod);
+}
+
 int main(void)
 {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
@@ -1812,6 +1899,7 @@ int main(void)
     test_fwpuclnt();
     test_hnetcfg_review346();
     test_fwpuclnt_review346();
+    test_fwpuclnt_block_1440();
 
     if (!fails) printf("QWAVE OK\n");
     return fails;
