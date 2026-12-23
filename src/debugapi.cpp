@@ -2478,7 +2478,6 @@ static WINAPI BOOL tt_DebugBreakProcess(HANDLE h)
     if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (pid == (DWORD)getpid()) { if (DWORD e = breakin()) { tt_set_last_error(e); return FALSE; } return TRUE; }
     if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    if (!tt_process_access_ok(h, 0x0002 /* PROCESS_CREATE_THREAD */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t out;
     DWORD err = tt_hbroker_debug((pid_t)pid, HD_BREAK, 0, -1, &out);
     if (err) { tt_set_last_error(err); return FALSE; }
