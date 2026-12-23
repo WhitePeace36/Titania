@@ -329,6 +329,10 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   go first, then the lock is open to all for eight times as long as that took.
 - The bits of a live DIB section keep read and write access: `CreateDIBSection` marks their region (`tt_memory_mark_secured`),
   and `VirtualProtect`, `VirtualFree`, `UnmapViewOfFile` & co. refuse to take that away, as Windows 11 does. So drawing never meets a page the program protected.
+- `EnumFontFamiliesEx`'s list and what it tells of each font (`face_record` in `gdi_text.cpp`) are made without the GDI lock and
+  appear finished. A font file is opened once: the records of the host's fonts stay in `<prefix>/.titania-cache/fonts`
+  (`src/util/cache_file.h`) and count as long as size, times and inode of the file are the same. DirectWrite's collection opens
+  no font file.
 - GDI+'s installed font list is made once from fontconfig's names, without opening the font files, and never changes.
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a

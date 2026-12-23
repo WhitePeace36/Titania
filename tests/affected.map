@@ -9570,3 +9570,12 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+# test_font_lists_1440: installed fonts and their cache file, East Asian names and line breaks, pointers of text calls
+src/gdi_text.cpp               ^test_font_lists_1440\b
+src/dwrite.cpp                 ^test_font_lists_1440\b
+src/dwrite_fontset.cpp         ^test_font_lists_1440\b
+src/util/cache_file.h          ^test_font_lists_1440\b
+src/util/east_asian_fonts.h    ^test_font_lists_1440\b
+src/util/cjk_break.h           ^test_font_lists_1440\b
+tests/test_font_lists_1440.c   ^test_font_lists_1440\b
+src/util/cjk_break.h           ^test_ieframe_paint_1440\b
