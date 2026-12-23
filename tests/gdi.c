@@ -175,8 +175,8 @@ static void test_metafiles(void)
     PatBlt(dc, 0, 0, 64, 64, WHITENESS);
     CHECK(PlayMetaFile(dc, w4) && mf_px(30, 30) == 0xFF0000);
     mf_records = 0; mf_stop_after = 0; mf_playing = 0;
-    CHECK(EnumMetaFile(dc, w4, count_wmf, 0) && mf_records >= 8 && mf_playing == mf_records);   /* played into, during the play only: */
-    { BOOL (WINAPI *play)(HDC) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiIsPlayMetafileDC"); CHECK(play && !play(dc)); }
+    CHECK(EnumMetaFile(dc, w4, count_wmf, 0) && mf_records >= 8 && mf_playing == mf_records);   /* played into, and for good (recorded on Windows 11, sweep143 q1440.cb2_state.EnumMetaFile.no_exception, x64 = x86): */
+    { BOOL (WINAPI *play)(HDC) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiIsPlayMetafileDC"); CHECK(play && play(dc) == 1 && SaveDC(dc) == 1); }
     mf_records = 0; mf_stop_after = 2;
     CHECK(!EnumMetaFile(dc, w4, count_wmf, 0) && mf_records == 2);     /* the callback stops it */
     DeleteFileW(file);

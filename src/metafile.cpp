@@ -1641,6 +1641,7 @@ struct gdi_fns {
     F(StretchBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD));
     F(StretchDIBits, int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD));
     F(SelectObject, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ)); F(DeleteObject, BOOL (WINAPI *)(HGDIOBJ)); F(GetStockObject, HGDIOBJ (WINAPI *)(int));
+    F(GetCurrentObject, HGDIOBJ (WINAPI *)(HDC, UINT));
     F(CreatePen, HGDIOBJ (WINAPI *)(int, int, COLORREF)); F(CreateBrushIndirect, HGDIOBJ (WINAPI *)(const void *));
     F(CreateFontIndirectW, HGDIOBJ (WINAPI *)(const LOGFONTW_ *)); F(CreatePalette, HGDIOBJ (WINAPI *)(const void *));
     F(SelectPalette, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ, BOOL)); F(RealizePalette, UINT (WINAPI *)(HDC));
@@ -1916,6 +1917,7 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
  * the program's procedure (recorded on Windows 11) */
 static void dc_playing(HDC h, int d) { gdi_guard g; if (gdi_dc *dc = h ? gdi_get_dc(h) : nullptr) dc->playing += d; }
 typedef int (WINAPI *mfenumproc_t)(HDC, HGDIOBJ *, const BYTE *, int, LPARAM);
+static WINAPI int play_wmf_proc(HDC h, HGDIOBJ *t, const BYTE *rec, int n, LPARAM);
 static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_dc = true)
 {
     bytes d;
@@ -1923,9 +1925,13 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_d
     UINT nobjs = get16(&d[10]);
     std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
     const gdi_fns &g = fns();
+    /* EnumMetaFile (recorded on Windows 11): no SaveDC, and the DC counts as played into from then on, however it ends */
+    const bool play = fn == play_wmf_proc;
     bool target_is_wmf = false;
     if (h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); target_is_wmf = (dc && dc->type == G_METADC); }
-    int saved = (h && save_dc && !target_is_wmf) ? g.SaveDC(h) : 0;
+    int saved = (h && play && save_dc && !target_is_wmf) ? g.SaveDC(h) : 0;
+    HGDIOBJ before[3] = {};   /* pen, brush, font: the records' own are deleted below */
+    if (h && !play) for (int i = 0; i < 3; i++) before[i] = g.GetCurrentObject(h, i < 2 ? i + 1 : 6 /* OBJ_FONT */);
     dc_playing(h, 1);
     size_t n; const uint8_t *r = wmf_records(d, &n);
     BOOL ok = TRUE;
@@ -1937,8 +1943,9 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_d
         if (get16(r + off + 4) == 0) break;
         off += sz;
     }
-    dc_playing(h, -1);
-    if (h && !target_is_wmf) { g.RestoreDC(h, saved); }
+    if (play) dc_playing(h, -1);
+    if (saved) g.RestoreDC(h, saved);
+    for (HGDIOBJ o : before) if (o) g.SelectObject(h, o);
     for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
     return ok;
 }
@@ -1958,6 +1965,7 @@ static WINAPI BOOL tt_PlayMetaFile(HDC h, HGDIOBJ hmf)
 static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *recp, UINT nobjs)
 {
     if (!recp || !tt_mem_readable(recp, 8)) return FALSE;
+    tt_undo_left();   /* emf_cur of a play that a jump left */
     const gdi_fns &g = fns();
     const uint8_t *rec = (const uint8_t *)recp;
     DWORD type = get32(rec), size = get32(rec + 4);
