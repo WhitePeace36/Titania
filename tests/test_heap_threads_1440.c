@@ -18,6 +18,7 @@ static int g_fail;
 
 static LONGLONG (WINAPI *p_test)(HANDLE, int);
 static LONGLONG small_locks(HANDLE h) { return p_test ? p_test(h, 0) : -1; }
+static LONGLONG evictions(void) { return p_test ? p_test(GetProcessHeap(), 1) : -1; }   /* caches of private heaps given up for another heap's */
 
 /* runs fn(arg) on a thread of its own and waits for its end */
 static void on_thread(LPTHREAD_START_ROUTINE fn, void *arg)
@@ -84,6 +85,7 @@ static int regions(HANDLE h)
     PROCESS_HEAP_ENTRY e = { 0 };
     int n = 0;
     while (HeapWalk(h, &e)) n += (e.wFlags & PROCESS_HEAP_REGION) != 0;
+    CHECK(GetLastError() == ERROR_NO_MORE_ITEMS, "HeapWalk ended after %d regions with error %lu", n, GetLastError());
     return n;
 }
 static void test_private(void)
@@ -197,6 +199,7 @@ static int busy(HANDLE h)
     PROCESS_HEAP_ENTRY e = { 0 };
     int n = 0;
     while (HeapWalk(h, &e)) n += (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) != 0;
+    CHECK(GetLastError() == ERROR_NO_MORE_ITEMS, "HeapWalk ended after %d busy blocks with error %lu", n, GetLastError());
     return n;
 }
 static void test_many_live(void)
@@ -254,6 +257,35 @@ static void test_many_live(void)
     CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap at the end");
 }
 
+/* the cache of a heap stays when another heap of the thread goes, and when it uses more heaps than it has caches for */
+static void test_many_heaps(void)
+{
+    HANDLE a = slab_heap(64), b = slab_heap(64), c = slab_heap(64);
+    LONGLONG before = small_locks(a) + small_locks(c);
+    CHECK(HeapDestroy(b), "HeapDestroy");
+    for (int i = 0; i < 10; i++) {
+        HeapFree(a, 0, HeapAlloc(a, 0, 64));
+        HeapFree(c, 0, HeapAlloc(c, 0, 64));
+    }
+    CHECK(small_locks(a) + small_locks(c) == before, "a heap destroyed, and the caches of two others took %lld locks", small_locks(a) + small_locks(c) - before);
+    struct blocks x = { a, 16000, 9 };
+    alloc_n(&x); free_n(&x);
+    b = slab_heap(64);
+    HeapFree(c, 0, HeapAlloc(c, 0, 64));
+    HeapDestroy(b);
+    HeapFree(a, 0, HeapAlloc(a, 0, 64));
+    HeapCompact(a, 0);
+    CHECK(regions(a) <= 3, "%d regions after HeapCompact: a cache nobody finds", regions(a));
+    HeapDestroy(a); HeapDestroy(c);
+
+    HANDLE h[100];
+    for (int i = 0; i < 100; i++) h[i] = slab_heap(64);
+    before = evictions();
+    for (int r = 0; r < 50; r++) for (int i = 0; i < 100; i++) HeapFree(h[i], 0, HeapAlloc(h[i], 0, 64));
+    CHECK(before >= 0 && evictions() - before <= 20, "5000 pairs on 100 heaps in turn: %lld caches given up", evictions() - before);
+    for (int i = 0; i < 100; i++) CHECK(HeapDestroy(h[i]), "HeapDestroy %d", i);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
@@ -261,6 +293,7 @@ int main(void)
     CHECK(p_test != NULL, "no TitaniaHeapTest (TITANIA_TEST_HOOKS=1 is not set?)");
     test_private();
     test_many_live();
+    test_many_heaps();
     if (g_fail) { printf("TEST_HEAP_THREADS_1440 FAILED (%d)\n", g_fail); return 1; }
     printf("TEST_HEAP_THREADS_1440 OK\n");
     return 0;
