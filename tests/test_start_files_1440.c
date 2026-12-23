@@ -27,6 +27,10 @@ int main(int argc, char **argv)
         for (int i = 0; i < atoi(argv[2]); i++) if (!image || !image("C:\\small.dll", "utildll")) { printf("FAIL: image %d\n", i); return 1; }
         return 0;
     }
+    if (argc == 4 && !strcmp(argv[3], "hold")) {   /* remote_state_1440 early: lives until the event argv[2] */
+        HANDLE e = OpenEventA(SYNCHRONIZE, FALSE, argv[2]);
+        return e && WaitForSingleObject(e, 10000) == WAIT_OBJECT_0 ? 0 : 1;
+    }
     static const char *const dll[] = { "ntdll", "kernelbase", "kernel32", "win32u", "user32", "gdi32" };
     char *r;
     if (!slurp("Z:\\proc\\self\\io") || !(r = strstr(text, "rchar: "))) { printf("FAIL: /proc/self/io\n"); return 1; }

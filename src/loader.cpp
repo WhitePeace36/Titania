@@ -2617,14 +2617,28 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
  * needs both. Only until the program runs: it sees the same memory as without them. */
 static builtin_eat_plan lazy_dir_plans[LAZY_DIR_MAX];
 static bool lazy_dir_plans_on = true;
+/* test hook TITANIA_TEST_DIR_RACE=<a base DLL>, in a process that CreateProcess started: the directory is built by another
+ * thread than the one that loaded the DLL (the broker, for another process), which has the plan when tt_lazy_dir_plans_end
+ * comes. Copied before the other constructors: no getenv in a fault handler */
+static char dir_race[16];
+static int dir_race_tid, dir_race_step;   /* step: 1 a builder has the plan, 2 tt_lazy_dir_plans_end is through */
+__attribute__((constructor(101))) static void dir_race_read(void)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_SPAWN_FD") ? getenv("TITANIA_TEST_DIR_RACE") : nullptr;
+    if (e) snprintf(dir_race, sizeof dir_race, "%s", e);
+}
+static void dir_race_wait(int step, int ms) { while (__atomic_load_n(&dir_race_step, __ATOMIC_ACQUIRE) < step && ms-- > 0) usleep(1000); }
 void tt_lazy_dir_plans_end(void)   /* the main thread, its program loaded and nothing of it run yet */
 {
     lazy_dir_plans_on = false;
+    if (__builtin_expect(dir_race[0], 0))
+        for (int i = 0; i < lazy_dir_count; i++)
+            if (!strcmp(lazy_dirs[i].lname, dir_race) && __atomic_load_n(&lazy_dirs[i].state, __ATOMIC_ACQUIRE) != 2) dir_race_wait(1, 3000);
     for (int i = 0; i < lazy_dir_count; i++) {
         builtin_eat_plan &p = lazy_dir_plans[i];
-        if (p.mem) munmap(p.mem, p.scratch);
-        p.mem = nullptr;
+        if (uint8_t *mem = __atomic_exchange_n(&p.mem, nullptr, __ATOMIC_ACQ_REL)) munmap(mem, p.scratch);   /* else its builder's */
     }
+    if (__builtin_expect(dir_race[0], 0)) __atomic_store_n(&dir_race_step, 2, __ATOMIC_RELEASE);
 }
 /* `titania --check-exports`: GetProcAddress finds nothing at all in this builtin */
 bool tt_builtin_exports_nothing(const char *lname)
@@ -2757,7 +2771,14 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     if (reloc_used) *reloc_used = 0;
     if (disk_sum) *disk_sum = 0;
     builtin_eat_plan plan;
-    if (kept) plan = *kept;
+    if (kept) {
+        plan = *kept;
+        if (__builtin_expect(dir_race[0], 0) && !strcmp(lname, dir_race) && (int)gettid() != dir_race_tid) {
+            int none = 0;
+            __atomic_compare_exchange_n(&dir_race_step, &none, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            dir_race_wait(2, 1000);
+        }
+    }
     else if (!collect_builtin_exports(lname, plan)) return false;
     const tt_export **ex = plan.ex;
     const size_t n = plan.n_names;
@@ -3459,7 +3480,9 @@ static void user32_unforward(lazy_dir &d, uint8_t *dir, bool relay)
 static void lazy_dir_build(lazy_dir &d, bool relay = false)
 {
     const builtin_layout &L = d.layout;
-    builtin_eat_plan &kept = lazy_dir_plans[&d - lazy_dirs];
+    /* the plan is its taker's alone: tt_lazy_dir_plans_end may come meanwhile. Without one lazy_dir_fill collects anew */
+    builtin_eat_plan &slot = lazy_dir_plans[&d - lazy_dirs], kept = slot;
+    kept.mem = __atomic_exchange_n(&slot.mem, nullptr, __ATOMIC_ACQ_REL);
     size_t span = L.dir_end - L.dir_rva, tspan = L.thunk_end - L.thunk_rva;
     uint8_t *dir = scratch_map(span), *thunks = scratch_map(tspan), *table = scratch_map(L.table_span);
     uint8_t *pdata = L.pdata_span != 0 ? scratch_map(L.pdata_span) : NULL;
@@ -3492,7 +3515,6 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #endif
                             false, nullptr, kept.mem ? &kept : nullptr);
     if (kept.mem) munmap(kept.mem, kept.scratch);
-    kept.mem = nullptr;
 #ifndef __x86_64__
     if (ok && !strcmp(d.lname, "user32")) user32_unforward(d, dir, relay);
 #endif
@@ -5287,6 +5309,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
         const bool keep = lazy_dir_plans_on && is_base_dll(d.lname);
         if (keep) collect_builtin_exports(d.lname, kept);
+        if (__builtin_expect(dir_race[0], 0) && !strcmp(d.lname, dir_race)) dir_race_tid = (int)gettid();
         if (!lazy_dir_fill(d.lname, L, L.stubs, nullptr, nullptr, nullptr, &pdata_bytes, nullptr, false,
                            (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum, kept.mem ? &kept : nullptr)) {
             pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;

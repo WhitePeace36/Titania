@@ -9,6 +9,7 @@
  *   look:  with TITANIA_TEST_LOOK_DELAY set: the child gets on and ends while we look at it
  *   slow:  with TITANIA_TEST_HB_BUSY set: the child's broker serves its first request late
  *   dlls:  with TITANIA_TEST_SLOW_DLL=<a DLL>: what another process reads of a DLL while and after the child loads it
+ *   early: with TITANIA_TEST_DIR_RACE=win32u: a process's broker still builds an export directory for another one when its program begins
  *   late:  with TITANIA_TEST_HB_WORK_DELAY=200, its STOPME/CONTME lines obeyed (tests/run_tests.sh): a call that failed because
  *          the child was stopped from Linux for 350 ms is not done afterwards
  *   gen:   its STOPME/CONTME lines obeyed: a failed read is not remembered longer than it is true
@@ -101,6 +102,31 @@ static void check_settings(HANDLE p, const struct settings *v)
     QUICK(GetProcessWorkingSetSizeEx(p, &mn, &mx, &f) && mn == v->mn && mx == v->mx && f == v->ws_flags);
 }
 static DWORD WINAPI child_77(void *arg) { (void)arg; while (!sh->count) Sleep(1); return 77; }
+static int images(HANDLE p, ULONG_PTR *out, int max);
+/* win32u's export directory of the process sh->pad, read while that process starts: the same bytes as ours */
+static int read_early(void)
+{
+    static unsigned char d[1 << 20];
+    static ULONG_PTR img[1000];
+    SIZE_T n; HANDLE p; int got = 0;
+    LoadLibraryA("user32.dll");
+    const unsigned char *w = (const unsigned char *)GetModuleHandleA("win32u.dll");
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(w + ((const IMAGE_DOS_HEADER *)w)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (dir.Size < 10000 || dir.Size > sizeof d) return 8;
+    sh->ready = 1;
+    while (!sh->pad) if (sh->quit) return 8; else Sleep(1);
+    if (!(p = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, (DWORD)sh->pad))) return 9;
+    while (!got && WaitForSingleObject(p, 1) == WAIT_TIMEOUT)
+        for (int i = images(p, img, 1000); i-- && !got; ) {
+            IMAGE_NT_HEADERS h;   /* win32u may stand elsewhere there: known by its size and directory */
+            got = ReadProcessMemory(p, (void *)(img[i] + ((const IMAGE_DOS_HEADER *)w)->e_lfanew), &h, sizeof h, &n) && h.Signature == IMAGE_NT_SIGNATURE &&
+                  h.OptionalHeader.SizeOfImage == nt->OptionalHeader.SizeOfImage && !memcmp(&h.OptionalHeader.DataDirectory[0], &dir, sizeof dir) &&
+                  ReadProcessMemory(p, (void *)(img[i] + dir.VirtualAddress), d, dir.Size, &n) && n == dir.Size;
+        }
+    CloseHandle(p);
+    return !got ? 10 : memcmp(d, w + dir.VirtualAddress, dir.Size) ? 11 : 7;
+}
 /* the main thread counts, another one waits alertably */
 static int child(const char *what)
 {
@@ -150,6 +176,7 @@ static int child(const char *what)
         CloseHandle(p);
         return bad ? 8 : 7;
     }
+    if (!strcmp(what, "early")) return read_early();
     if (!strcmp(what, "settings")) {
         check_settings(GetCurrentProcess(), &by_parent);
         set_settings(GetCurrentProcess(), &by_child);
@@ -548,6 +575,29 @@ static DWORD WINAPI read_dir(void *p)
     IMAGE_EXPORT_DIRECTORY e; SIZE_T n;
     WaitForSingleObject(read_go, INFINITE);
     return ReadProcessMemory(p, (void *)read_at, &e, sizeof e, &n) && n == sizeof e && e.NumberOfFunctions;
+}
+/* bug: the main thread of a starting process freed what its broker built win32u's export directory from, for a process other
+ * than the one that started it (that one waits for the start): it crashed (32 bits; a 64-bit one has built it before that).
+ * The starting process is a program that has user32, so win32u too */
+static void test_early(void)
+{
+    static struct shared none;
+    PROCESS_INFORMATION r, pi; DWORD code = 1; char go[64];
+    snprintf(go, sizeof go, "remote_state_1440_go_%lu", GetCurrentProcessId());
+    HANDLE e = CreateEventA(NULL, TRUE, FALSE, go);
+    if (!start(self, "early", 0, &r)) return;
+    CHECK(wait_for(&sh->ready));
+    snprintf(prog, sizeof prog, "%s", self);
+    snprintf(strrchr(prog, '\\') + 1, 40, "test_start_files_1440.exe");
+    if (start_on(&none, go, prog, "hold", 0, &pi)) {
+        sh->pad = (LONG)pi.dwProcessId;
+        CHECK(WaitForSingleObject(r.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(r.hProcess, &code) && code == 7);
+        SetEvent(e);
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    sh->quit = 1;
+    CloseHandle(r.hThread); CloseHandle(r.hProcess); CloseHandle(e);
 }
 static void test_dlls(void)
 {
@@ -971,6 +1021,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "quick")) test_quick(prog);
     else if (!strcmp(mode, "monitor")) test_monitor();
     else if (!strcmp(mode, "dlls")) test_dlls();
+    else if (!strcmp(mode, "early")) test_early();
     else if (!strcmp(mode, "gen")) test_gen();
     else if (!strcmp(mode, "late")) test_late();
     else if (!strcmp(mode, "keep")) test_keep();
