@@ -1365,87 +1365,22 @@ static WINAPI void tt_RtlSetSecurityDescriptorRMControl(SD_ *sd, const BYTE *rm_
     sd->Sbz1 = val;
 }
 
+/* recorded on Windows 11 26100 (CONST-59): these have a status, every other value comes back as it is */
 static WINAPI NTSTATUS tt_RtlMapSecurityErrorToNtStatus(LONG sec_err)
 {
+    static constexpr DWORD from_80090300[] = {
+        0xC000009A, 0xC0000008, 0xC00000BB, 0xC00000BE, 0xC00000E5, 0xC00000FE, 0xC0000061, 0xC00000FE,
+        0xC000000D, 0xC000000D, 0xC00000BB, 0xC000010D, 0xC000006D, 0xC000005F, 0xC000005F, 0xC0000022,
+        0xC0000022, 0xC000005E,
+    };
+    const DWORD i = (DWORD)sec_err - 0x80090300u;
+    if (i < sizeof from_80090300 / sizeof *from_80090300) return (NTSTATUS)from_80090300[i];
     switch ((DWORD)sec_err) {
-    case 0x00000000u: return ST_SUCCESS;                               /* SEC_E_OK */
-    case 0x00090312u: return (NTSTATUS)0x00000000;                     /* SEC_I_CONTINUE_NEEDED */
-    case 0x00090313u: return (NTSTATUS)0x00000000;                     /* SEC_I_COMPLETE_NEEDED */
-    case 0x00090314u: return (NTSTATUS)0x00000000;                     /* SEC_I_COMPLETE_AND_CONTINUE */
-    case 0x00090315u: return (NTSTATUS)0x00000000;                     /* SEC_I_LOCAL_LOGON */
-    case 0x00090317u: return (NTSTATUS)0x8000001Au;                    /* SEC_I_CONTEXT_EXPIRED */
-    case 0x00090320u: return (NTSTATUS)0x00000000;                     /* SEC_I_INCOMPLETE_CREDENTIALS */
-    case 0x00090321u: return (NTSTATUS)0x00000000;                     /* SEC_I_RENEGOTIATE */
-    case 0x80090300u: return (NTSTATUS)0xC000009Au;                    /* SEC_E_INSUFFICIENT_MEMORY -> STATUS_INSUFFICIENT_RESOURCES */
-    case 0x80090301u: return ST_INVALID_HANDLE;                        /* SEC_E_INVALID_HANDLE */
-    case 0x80090302u: return (NTSTATUS)0xC00000BBu;                    /* SEC_E_UNSUPPORTED_FUNCTION -> STATUS_NOT_SUPPORTED */
-    case 0x80090303u: return (NTSTATUS)0xC00000CBu;                    /* SEC_E_TARGET_UNKNOWN -> STATUS_BAD_NETWORK_NAME */
-    case 0x80090304u: return (NTSTATUS)0xC00000E5u;                    /* SEC_E_INTERNAL_ERROR -> STATUS_INTERNAL_ERROR */
-    case 0x80090305u: return (NTSTATUS)0xC00000FEu;                    /* SEC_E_SECPKG_NOT_FOUND -> STATUS_NO_SUCH_PACKAGE */
-    case 0x80090306u: return (NTSTATUS)0xC000005Au;                    /* SEC_E_NOT_OWNER */
-    case 0x80090307u: return (NTSTATUS)0xC00000BBu;                    /* SEC_E_CANNOT_INSTALL */
-    case 0x80090308u: return ST_INVALID_PARAMETER;                     /* SEC_E_INVALID_TOKEN */
-    case 0x80090309u: return (NTSTATUS)0xC00000BBu;                    /* SEC_E_CANNOT_PACK */
-    case 0x8009030Au: return (NTSTATUS)0xC00000BBu;                    /* SEC_E_QOP_NOT_SUPPORTED */
-    case 0x8009030Bu: return (NTSTATUS)0xC00000A5u;                    /* SEC_E_NO_IMPERSONATION */
-    case 0x8009030Cu: return (NTSTATUS)0xC000006Du;                    /* SEC_E_LOGON_DENIED -> STATUS_LOGON_FAILURE */
-    case 0x8009030Du: return (NTSTATUS)0xC000005Fu;                    /* SEC_E_UNKNOWN_CREDENTIALS -> STATUS_NO_SUCH_LOGON_SESSION */
-    case 0x8009030Eu: return (NTSTATUS)0xC000005Fu;                    /* SEC_E_NO_CREDENTIALS */
-    case 0x8009030Fu: return (NTSTATUS)0xC000003Eu;                    /* SEC_E_MESSAGE_ALTERED -> STATUS_DATA_ERROR */
-    case 0x80090310u: return ST_INVALID_PARAMETER;                     /* SEC_E_OUT_OF_SEQUENCE */
-    case 0x80090311u: return (NTSTATUS)0xC000005Eu;                    /* SEC_E_NO_AUTHENTICATING_AUTHORITY -> STATUS_NO_LOGON_SERVERS */
-    case 0x80090316u: return (NTSTATUS)0xC0000001u;                    /* SEC_E_BAD_PKGID */
-    case 0x80090317u: return (NTSTATUS)0xC0000232u;                    /* SEC_E_CONTEXT_EXPIRED */
-    case 0x80090318u: return (NTSTATUS)0xC0000004u;                    /* SEC_E_INCOMPLETE_MESSAGE -> STATUS_INFO_LENGTH_MISMATCH */
-    case 0x80090320u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_INCOMPLETE_CREDENTIALS */
-    case 0x80090321u: return ST_BUFFER_TOO_SMALL;                      /* SEC_E_BUFFER_TOO_SMALL */
-    case 0x80090322u: return (NTSTATUS)0xC00002B8u;                    /* SEC_E_WRONG_PRINCIPAL */
-    case 0x80090324u: return (NTSTATUS)0xC0000133u;                    /* SEC_E_TIME_SKEW -> STATUS_TIME_DIFFERENCE_AT_DC */
-    case 0x80090325u: return (NTSTATUS)0xC000019Cu;                    /* SEC_E_UNTRUSTED_ROOT */
-    case 0x80090326u: return (NTSTATUS)0xC000000Du;                    /* SEC_E_ILLEGAL_MESSAGE */
-    case 0x80090327u: return (NTSTATUS)0xC00002EEu;                    /* SEC_E_CERT_UNKNOWN */
-    case 0x80090328u: return (NTSTATUS)0xC00002ECu;                    /* SEC_E_CERT_EXPIRED */
-    case 0x80090329u: return (NTSTATUS)0xC000028Au;                    /* SEC_E_ENCRYPT_FAILURE */
-    case 0x80090330u: return (NTSTATUS)0xC000028Bu;                    /* SEC_E_DECRYPT_FAILURE */
-    case 0x80090331u: return (NTSTATUS)0xC00002F0u;                    /* SEC_E_ALGORITHM_MISMATCH */
-    case 0x80090332u: return (NTSTATUS)0xC000018Bu;                    /* SEC_E_SECURITY_QOS_FAILED */
-    case 0x80090333u: return (NTSTATUS)0xC0000001u;                    /* SEC_E_UNFINISHED_CONTEXT_DELETED */
-    case 0x80090334u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_NO_TGT_REPLY */
-    case 0x80090335u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_NO_IP_ADDRESSES */
-    case 0x80090336u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_WRONG_CREDENTIAL_HANDLE */
-    case 0x80090337u: return (NTSTATUS)0xC00000E5u;                    /* SEC_E_CRYPTO_SYSTEM_INVALID */
-    case 0x80090338u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_MAX_REFERRALS_EXCEEDED */
-    case 0x80090339u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_MUST_BE_KDC */
-    case 0x8009033Au: return (NTSTATUS)0xC000006Du;                    /* SEC_E_STRONG_CRYPTO_NOT_SUPPORTED */
-    case 0x8009033Bu: return (NTSTATUS)0xC000006Du;                    /* SEC_E_TOO_MANY_PRINCIPALS */
-    case 0x8009033Cu: return (NTSTATUS)0xC000006Du;                    /* SEC_E_NO_PA_DATA */
-    case 0x8009033Du: return (NTSTATUS)0xC000006Du;                    /* SEC_E_PKINIT_NAME_MISMATCH */
-    case 0x8009033Eu: return (NTSTATUS)0xC000006Du;                    /* SEC_E_SMARTCARD_LOGON_REQUIRED */
-    case 0x8009033Fu: return (NTSTATUS)0xC000006Du;                    /* SEC_E_SHUTDOWN_IN_PROGRESS */
-    case 0x80090342u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_KDC_INVALID_REQUEST */
-    case 0x80090343u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_KDC_UNABLE_TO_REFER */
-    case 0x80090344u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_KDC_UNKNOWN_ETYPE */
-    case 0x80090345u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_UNSUPPORTED_PREAUTH */
-    case 0x80090346u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_DELEGATION_REQUIRED */
-    case 0x80090347u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_BAD_BINDINGS */
-    case 0x80090348u: return ST_ACCESS_DENIED;                         /* SEC_E_MULTIPLE_ACCOUNTS */
-    case 0x80090349u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_NO_KERB_KEY */
-    case 0x80090350u: return (NTSTATUS)0xC0000022u;                    /* SEC_E_DOWNGRADE_DETECTED */
-    case 0x80090351u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_SMARTCARD_CERT_REVOKED */
-    case 0x80090352u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_ISSUING_CA_UNTRUSTED */
-    case 0x80090353u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_REVOCATION_OFFLINE_C */
-    case 0x80090354u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_PKINIT_CLIENT_FAILURE */
-    case 0x80090355u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_SMARTCARD_CERT_EXPIRED */
-    case 0x80090356u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_NO_S4U_PROT_SUPPORT */
-    case 0x80090357u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_CROSSREALM_DELEGATION_FAILURE */
-    case 0x80090358u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_REVOCATION_OFFLINE_KDC */
-    case 0x80090359u: return (NTSTATUS)0xC000006Du;                    /* SEC_E_ISSUING_CA_UNTRUSTED_KDC */
-    case 0x8009035Au: return (NTSTATUS)0xC000006Du;                    /* SEC_E_KDC_CERT_EXPIRED */
-    case 0x8009035Bu: return (NTSTATUS)0xC000006Du;                    /* SEC_E_KDC_CERT_REVOKED */
-    case 0x80070005u: return ST_ACCESS_DENIED;                         /* E_ACCESSDENIED */
-    case 0x8007000Eu: return ST_NO_MEMORY;                             /* E_OUTOFMEMORY */
-    case 0x80070057u: return ST_INVALID_PARAMETER;                     /* E_INVALIDARG */
-    default:          return sec_err < 0 ? ST_UNSUCCESSFUL : (NTSTATUS)sec_err;
+    case 0x80090316u: return (NTSTATUS)0xC00000FE;   /* SEC_E_BAD_PKGID */
+    case 0x80090324u: return (NTSTATUS)0xC0000133;   /* SEC_E_TIME_SKEW */
+    case 0x80090331u: return (NTSTATUS)0xC00000BB;   /* SEC_E_ALGORITHM_MISMATCH */
+    case 0x8009035Du: return (NTSTATUS)0xC000000D;   /* SEC_E_INVALID_PARAMETER */
+    default:          return (NTSTATUS)sec_err;
     }
 }
 

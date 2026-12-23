@@ -993,7 +993,6 @@ static WINAPI BOOL tt_WTSUnRegisterSessionNotification(HWND h)
 /* Server handle table for WTSOpenServer{,Ex}{A,W} / WTSCloseServer */
 namespace {
 constexpr DWORD ERR_CTX_WINSTATION_NOT_FOUND_ = 7022;
-constexpr DWORD ERR_CTX_NOT_CONSOLE_          = 7024;
 constexpr DWORD ERR_RPC_SERVER_UNAVAILABLE_   = 1722;
 
 pthread_mutex_t wts_srv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2129,7 +2128,7 @@ static WINAPI BOOL tt_WTSSetUserConfigW(const WCHAR *srv, const WCHAR *user, DWO
 static WINAPI BOOL tt_WTSSetUserConfigA(const char *srv, const char *user, DWORD cls, const char *buf, DWORD len) { return wts_set_user_config_impl<char>(srv, user, cls, buf, len); }
 
 /* Virtual channels: handle table + I/O queues. Local console sessions have no RDP transport, so
- * WTSVirtualChannelOpen/OpenEx return ERROR_CTX_NOT_CONSOLE as on Windows; Close/Read/Write/Purge/Query
+ * WTSVirtualChannelOpen/OpenEx fail with ERROR_INVALID_FUNCTION as on Windows (recorded, CONST-47); Close/Read/Write/Purge/Query
  * validate against the channel table and operate on registered channel buffers. */
 namespace {
 struct WtsVChan {
@@ -2148,8 +2147,7 @@ static WINAPI HANDLE tt_WTSVirtualChannelOpen(HANDLE srv, DWORD session, const c
     size_t n = 0;
     if (!name || !tt_safe_strnlen(name, 1, 16, &n) || n == 0 || n > 7) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return nullptr; }
-    tt_set_last_error(ERR_CTX_NOT_CONSOLE_);
+    tt_set_last_error(wts_is_valid_session(session) ? ERROR_INVALID_FUNCTION : ERROR_FILE_NOT_FOUND);
     return nullptr;
 }
 static WINAPI HANDLE tt_WTSVirtualChannelOpenEx(DWORD session, const char *name, DWORD flags)
@@ -2158,7 +2156,7 @@ static WINAPI HANDLE tt_WTSVirtualChannelOpenEx(DWORD session, const char *name,
     size_t n = 0;
     if (!name || !tt_safe_strnlen(name, 1, 256, &n) || n == 0 || n >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return nullptr; }
-    tt_set_last_error(ERR_CTX_NOT_CONSOLE_);
+    tt_set_last_error(ERROR_INVALID_FUNCTION);
     return nullptr;
 }
 static WINAPI BOOL tt_WTSVirtualChannelClose(HANDLE ch)

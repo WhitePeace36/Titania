@@ -2715,7 +2715,7 @@ static NTSTATUS etw_win32_to_ntstatus(ULONG e)
     case ERROR_MORE_DATA:             return 0x80000005u; /* STATUS_BUFFER_OVERFLOW */
     case ERROR_ALREADY_EXISTS:        return 0xC0000035u;
     case ERROR_NOACCESS:              return 0xC0000005u;
-    case ERROR_WMI_INSTANCE_NOT_FOUND:return 0xC0000295u;
+    case ERROR_WMI_INSTANCE_NOT_FOUND:return 0xC0000296u;
     case ERROR_NO_SYSTEM_RESOURCES:   return 0xC000009Au;
     default:                          return 0xC000000Du;
     }
@@ -2963,7 +2963,7 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
             if (st != 0) s.active = false;
         } else {
             TraceSession *s = find_session_nt_locked(wnode.HistoricalContext, name_u8, wnode.Guid);
-            if (!s) return 0xC0000295u; /* STATUS_WMI_INSTANCE_NOT_FOUND */
+            if (!s) return 0xC0000296u; /* STATUS_WMI_INSTANCE_NOT_FOUND */
             if (s->system && code != 3) return 0xC0000022u; /* STATUS_ACCESS_DENIED */
             switch (code) {
             case 2: { /* EtwStopLoggerCode */

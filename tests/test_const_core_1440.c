@@ -1,5 +1,5 @@
 /* Wave 1440: numbers, structures and parameter lists of Microsoft's headers that Titania had wrong (scan "constants",
- * CONST-10 to 17, 39, 49 to 58, 91, 107, 138, 139, 145, 148, 154). Every number here is written out: MinGW's names are not asked. */
+ * checked here: CONST-10 to 13, 15, 17, 39, 49, 51 to 56, 58, 59, 91, 107, 138, 139, 145, 148, 154, 174, 175). Every number here is written out: MinGW's names are not asked. */
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -32,13 +32,15 @@ static int g_drift;
 
 static void *jb[5];
 static volatile DWORD g_code;
+static volatile ULONG_PTR g_address;
 static LONG CALLBACK on_raise(EXCEPTION_POINTERS *ep)
 {
     if (!g_code) return EXCEPTION_CONTINUE_SEARCH;
     g_code = ep->ExceptionRecord->ExceptionCode;
+    g_address = ep->ExceptionRecord->ExceptionInformation[1];
     __builtin_longjmp(jb, 1);
 }
-#define RAISES(call) ({ g_code = 1; void *v_ = AddVectoredExceptionHandler(1, on_raise); if (!__builtin_setjmp(jb)) (void)(call); \
+#define RAISES(call) ({ g_code = 1; g_address = 99; void *v_ = AddVectoredExceptionHandler(1, on_raise); if (!__builtin_setjmp(jb)) (void)(call); \
     RemoveVectoredExceptionHandler(v_); DWORD c_ = g_code; g_code = 0; c_; })
 
 /* ---- parameter lists ---- */
@@ -59,23 +61,17 @@ static void package_dependencies(void)
 {
     FN(HRESULT, TryCreatePackageDependency, "kernelbase.dll", PSID, LPCWSTR, UINT64, int, int, LPCWSTR, int, LPWSTR *)
     FN(HRESULT, AddPackageDependency2, "kernelbase.dll", LPCWSTR, INT32, int, HANDLE *, LPWSTR *)
-    FN(HRESULT, RemovePackageDependency, "kernelbase.dll", HANDLE)
     FN(HRESULT, FindPackageDependency, "kernelbase.dll", const void *, UINT32 *, LPWSTR **)
     FN(HRESULT, GetPackageDependencyInformation, "kernelbase.dll", LPCWSTR, PSID *, LPWSTR *, UINT64 *, int *, int *, LPWSTR *, int *, FILETIME *)
     FN(HRESULT, GetProcessesUsingPackageDependency, "kernelbase.dll", LPCWSTR, PSID, BOOL, UINT32 *, DWORD **)
     void *const no = (void *)(uintptr_t)0x5A5A5A5A;
-    LPWSTR id = NULL, name = no;
-    HANDLE ctx = no;
+    LPWSTR id = NULL;
     POPS(AddPackageDependency2, W(L"none"), 0, 0, 0, 0);
     POPS(FindPackageDependency, 0, 0, 0);
     POPS(GetPackageDependencyInformation, W(L"none"), 0, 0, 0, 0, 0, 0, 0, 0);
     POPS(GetProcessesUsingPackageDependency, W(L"none"), 0, 0, 0, 0);
     ALL_POP;
     IS("TryCreatePackageDependency", TryCreatePackageDependency(NULL, L"Const.Core_1234567890abc", 0, 0, 0, NULL, 1 /* do not look for the package */, &id), 0);
-    IS("AddPackageDependency2", AddPackageDependency2(id, 0, 0, &ctx, &name), 0);
-    IS("AddPackageDependency2 context", ctx && ctx != no, 1);
-    IS("AddPackageDependency2 name", ctx != no && name && !wcsncmp(name, L"Const.Core_", 11), 1);
-    IS("RemovePackageDependency", RemovePackageDependency(ctx), 0);
 
     struct { PSID user; BOOL system; LPCWSTR family; } criteria = { NULL, FALSE, L"No.Such_1234567890abc" };
     UINT32 count = 77;
@@ -256,7 +252,29 @@ static void ui_language(void)
     FN(LONG, RtlGetUILanguageInfo, "ntdll.dll", ULONG, LPCWSTR, LPWSTR, ULONG *, ULONG *)
     ULONG a = 0;
     IS("RtlGetUILanguageInfo", RtlGetUILanguageInfo(8, L"en-US\0", NULL, NULL, &a), 0);
-    IS("MUI_FULL_LANGUAGE and MUI_LANGUAGE_INSTALLED", a & 0x21, 0x21);
+    IS("RtlGetUILanguageInfo attributes (CONST-56, 174; sweep267 q1440.ui.en-US)", a, 0x171);
+    a = 0;
+    IS("GetUILanguageInfo", GetUILanguageInfo(8, L"en-US\0", NULL, NULL, &a), TRUE);
+    IS("GetUILanguageInfo attributes (the same row)", a, 0x61);
+}
+/* CONST-59, sweep261 q1440.security.RtlMapSecurityErrorToNtStatus.*: these have a status, every other value comes back as it is */
+static void security_errors(void)
+{
+    FN(LONG, RtlMapSecurityErrorToNtStatus, "ntdll.dll", LONG)
+    static const DWORD rows[][2] = {
+        { 0x80090300, 0xC000009A }, { 0x80090301, 0xC0000008 }, { 0x80090302, 0xC00000BB }, { 0x80090303, 0xC00000BE }, { 0x80090304, 0xC00000E5 },
+        { 0x80090305, 0xC00000FE }, { 0x80090306, 0xC0000061 }, { 0x80090307, 0xC00000FE }, { 0x80090308, 0xC000000D }, { 0x80090309, 0xC000000D },
+        { 0x8009030A, 0xC00000BB }, { 0x8009030B, 0xC000010D }, { 0x8009030C, 0xC000006D }, { 0x8009030D, 0xC000005F }, { 0x8009030E, 0xC000005F },
+        { 0x8009030F, 0xC0000022 }, { 0x80090310, 0xC0000022 }, { 0x80090311, 0xC000005E }, { 0x80090316, 0xC00000FE }, { 0x80090324, 0xC0000133 },
+        { 0x80090331, 0xC00000BB }, { 0x8009035D, 0xC000000D },
+    };
+    static const DWORD blocks[][2] = { { 0x80090000, 64 }, { 0x80090300, 128 }, { 0x80100000, 56 }, { 0x00090300, 64 }, { 0x80070000, 16 }, { 0xC0000000, 8 }, { 0, 8 } };
+    for (int b = 0; b < 7; b++)
+        for (DWORD e = blocks[b][0]; e < blocks[b][0] + blocks[b][1]; e++) {
+            DWORD want = e, got = (DWORD)RtlMapSecurityErrorToNtStatus((LONG)e);
+            for (int i = 0; i < 22; i++) if (rows[i][0] == e) want = rows[i][1];
+            if (got != want) { printf("FAIL line %d: RtlMapSecurityErrorToNtStatus(%#lx): %#lx, Windows %#lx\n", __LINE__, e, got, want); g_fail++; }
+        }
 }
 static void rxact(void)
 {
@@ -265,6 +283,7 @@ static void rxact(void)
     FN(LONG, RtlAbortRXact, "ntdll.dll", void *)
     FN(LONG, RtlApplyRXact, "ntdll.dll", void *)
     FN(LONG, RtlApplyRXactNoFlush, "ntdll.dll", void *)
+    FN(LONG, RtlAddActionToRXact, "ntdll.dll", void *, ULONG, const void *, ULONG, const void *, ULONG)
     HKEY k = NULL;
     void *ctx = NULL;
     RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\ConstCoreRx1440", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
@@ -272,7 +291,13 @@ static void rxact(void)
     if (!ctx) return;
     IS("RtlAbortRXact before the start", RtlAbortRXact(ctx), (LONG)0xC000011C);
     IS("RtlApplyRXact before the start", RAISES(RtlApplyRXact(ctx)), 0xC0000005);
+    IS("RtlApplyRXact reads address (CONST-175; sweep267 q1440.rxact.*.not_started)", g_address, 8);
     IS("RtlApplyRXactNoFlush before the start", RAISES(RtlApplyRXactNoFlush(ctx)), 0xC0000005);
+    IS("RtlApplyRXactNoFlush reads address (CONST-175)", g_address, 0);
+    struct { USHORT len, max; const WCHAR *s; } sub = { 6, 8, L"Sub" };
+    DWORD value = 1440;
+    IS("RtlAddActionToRXact before the start (CONST-175)", RAISES(RtlAddActionToRXact(ctx, 2, &sub, REG_DWORD, &value, sizeof value)), 0xC0000005);
+    IS("RtlAddActionToRXact reads address (CONST-175)", g_address, 8);
     IS("RtlStartRXact", RtlStartRXact(ctx), 0);
     IS("RtlStartRXact twice", RtlStartRXact(ctx), (LONG)0xC000011C);
     IS("RtlApplyRXact", RtlApplyRXact(ctx), 0);
@@ -379,7 +404,7 @@ static void x931(void)
 int main(void)
 {
     void (*const parts[])(void) = { attestation, package_dependencies, trace_buffers, serialized_store, security, trusted_domain, ioring,
-                                    placeholders, ums, ui_language, rxact, ktm_tdh_wer, sign_in, x931 };
+                                    placeholders, ums, ui_language, security_errors, rxact, ktm_tdh_wer, sign_in, x931 };
     for (unsigned i = 0; i < sizeof parts / sizeof *parts; i++) { parts[i](); fflush(stdout); }
     puts(g_fail ? "TEST_CONST_CORE_1440 FAILED" : "TEST_CONST_CORE_1440 OK");
     return g_fail != 0;

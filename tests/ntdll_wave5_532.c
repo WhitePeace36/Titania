@@ -367,7 +367,7 @@ static void test_security(void)
     /* 9. RtlMapSecurityErrorToNtStatus */
     CHECK(p_RtlMapSecurityErrorToNtStatus(0) == ST_SUCCESS, "MapSecErr OK");
     CHECK(p_RtlMapSecurityErrorToNtStatus((LONG)0x8009030Cu) == (NTSTATUS)0xC000006Du, "MapSecErr LOGON_DENIED");
-    CHECK(p_RtlMapSecurityErrorToNtStatus((LONG)0x80090321u) == ST_BUFFER_TOO_SMALL, "MapSecErr BUFFER_TOO_SMALL");
+    CHECK(p_RtlMapSecurityErrorToNtStatus((LONG)0x80090321u) == (NTSTATUS)0x80090321u, "MapSecErr BUFFER_TOO_SMALL");   /* CONST-59: own-tests, this line; sweep261 */
     CHECK(p_RtlMapSecurityErrorToNtStatus((LONG)0x80090301u) == ST_INVALID_HANDLE, "MapSecErr INVALID_HANDLE");
 
     /* 10. Pointer-probe safety */

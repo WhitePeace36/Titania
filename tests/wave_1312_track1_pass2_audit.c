@@ -195,7 +195,7 @@ static void test_etw_and_nt_trace_control(void)
 
     /* Stop + subsequent query -> STATUS_WMI_INSTANCE_NOT_FOUND */
     CHECK(pNTC(2 /* Stop */, &qbuf, sizeof qbuf, &qbuf, sizeof qbuf, &rl) == 0);
-    CHECK(pNTC(3, &qbuf, sizeof qbuf, &qbuf, sizeof qbuf, &rl) == (NTSTATUS)0xC0000295u);
+    CHECK(pNTC(3, &qbuf, sizeof qbuf, &qbuf, sizeof qbuf, &rl) == (NTSTATUS)0xC0000296u);   /* CONST-14: sweep261, q1440.nt.NtTraceControl.query.logger_* */
 
     /* Query EventLog-System succeeds, Stop EventLog-System -> STATUS_ACCESS_DENIED */
     memset(&qbuf, 0, sizeof qbuf);

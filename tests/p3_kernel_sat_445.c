@@ -1111,7 +1111,7 @@ static void test_satellites(void)
         CHECK(fReg(NULL, (HWND)(uintptr_t)0x1234, 0) && fUnreg(NULL, (HWND)(uintptr_t)0x1234), "WinStation console notify");
         SetLastError(0);
         HANDLE vc = fVOpen(NULL, (DWORD)-1, "TESTVC");
-        CHECK(vc == NULL && GetLastError() == 7024 /* ERROR_CTX_NOT_CONSOLE */, "WinStationVirtualOpen err=%lu", GetLastError());
+        CHECK(vc == NULL && GetLastError() == 1 /* CONST-47: own-tests, this line */, "WinStationVirtualOpen err=%lu", GetLastError());
 
         /* WinStationTerminateProcess / WinStationSendMessage are WTSTerminateProcess / WTSSendMessage's back-ends: same
          * results (bug: terminate always ERROR_ACCESS_DENIED; send said TRUE/IDTIMEOUT with no box and no checks) */

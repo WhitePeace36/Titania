@@ -9584,6 +9584,7 @@ src/kernelbase_win10_sec.cpp   ^test_const_core_1440\b
 src/ktm.cpp                    ^test_const_core_1440\b
 src/ntdll_nls_ext.cpp          ^test_const_core_1440\b
 src/ntdll_proc_rtl.cpp         ^test_const_core_1440\b
+src/ntdll_sec_ext.cpp          ^test_const_core_1440\b
 src/ntdll_propset.cpp          ^test_const_core_1440\b
 src/schannel.cpp               ^test_const_core_1440\b
 src/session.cpp                ^test_const_core_1440\b

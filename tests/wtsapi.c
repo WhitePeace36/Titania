@@ -454,11 +454,13 @@ static void test_wts_expanded(void)
 
     /* Virtual channel APIs on non-RDP local console session */
     SetLastError(0);
-    CHECK(pVcOpen(hLocal, WTS_CURRENT_SESSION, "TESTCH") == NULL && GetLastError() == 7024 /* ERROR_CTX_NOT_CONSOLE */);
+    CHECK(pVcOpen(hLocal, WTS_CURRENT_SESSION, "TESTCH") == NULL && GetLastError() == 1);   /* CONST-47: sweep261, q1440.console.WTSVirtualChannelOpen* */
+    SetLastError(0);
+    CHECK(pVcOpen(NULL, 9999, "TESTCH") == NULL && GetLastError() == 2);   /* CONST-47: ...session_9999 */
     SetLastError(0);
     CHECK(pVcOpen(hLocal, WTS_CURRENT_SESSION, "TOOLONGNAME") == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
-    CHECK(pVcOpenEx(WTS_CURRENT_SESSION, "TESTCH", 0) == NULL && GetLastError() == 7024);
+    CHECK(pVcOpenEx(WTS_CURRENT_SESSION, "TESTCH", 0) == NULL && GetLastError() == 1);   /* CONST-47 */
     ULONG ioN = 99; char vcBuf[8] = { 0 }; void *vcQ = NULL; DWORD vcQB = 99;
     SetLastError(0); CHECK(!pVcClose((HANDLE)(ULONG_PTR)0x1234) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0); CHECK(!pVcRead((HANDLE)(ULONG_PTR)0x1234, 0, vcBuf, sizeof vcBuf, &ioN) && GetLastError() == ERROR_INVALID_HANDLE && ioN == 0);
