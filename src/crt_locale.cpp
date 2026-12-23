@@ -754,15 +754,14 @@ const unsigned char *crt_case_of(void *locale, bool upper) { crt_locinfo *li = c
 namespace {
 constexpr int NLSCMPERROR = INT_MAX;
 constexpr DWORD STRINGSORT = 0x1000, IGNORECASE = 1;
-/* narrow text is UTF-8 whatever code page the locale names (Titania's multibyte text is UTF-8) */
+/* narrow text in the code page of LC_COLLATE; ASCII, which is the same in all of them, without a conversion */
 struct widened {
-    WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = sbuf; int n = 0;
-    widened(const char *s, size_t len) {
-        int need = tt_utf8_to_utf16(s, (int)len, nullptr, 0);
-        if (need < 0) need = 0;
-        if (need > 256) { heap.resize((size_t)need); p = heap.data(); }
-        n = len ? tt_utf8_to_utf16(s, (int)len, p, need) : 0;
-        if (n < 0) n = 0;
+    WCHAR sbuf[256]; std::u16string wide; const WCHAR *p = sbuf; int n = 0;
+    widened(unsigned cp, const char *s, size_t len) {
+        size_t i = 0;
+        while (i < len && i < 256 && (unsigned char)s[i] < 0x80) { sbuf[i] = (WCHAR)s[i]; i++; }
+        if (i < len) { wide = crt_to_wide(cp, s, len); p = (const WCHAR *)wide.data(); i = wide.size(); }
+        n = (int)i;
     }
 };
 int ascii_icmp(const char *a, const char *b, size_t n)
@@ -792,7 +791,7 @@ int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
     crt_locinfo *li = crt_locinfo_of(loc);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     if (!l) return ci ? ascii_icmp(a, b, n) : strncmp(a, b, n);
-    widened wa(a, strnlen(a, n)), wb(b, strnlen(b, n));
+    widened wa(li->lc_collate_cp, a, strnlen(a, n)), wb(li->lc_collate_cp, b, strnlen(b, n));
     int r = tt_nls_compare(l, STRINGSORT | (ci ? IGNORECASE : 0), wa.p, wa.n, wb.p, wb.n);
     if (!r) { errno = EINVAL; return NLSCMPERROR; }
     return r - 2;
@@ -856,7 +855,7 @@ static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
         if (n) memcpy(d, s, len < n ? len + 1 : n);
         return len;
     }
-    widened w(s, len);
+    widened w(li->lc_collate_cp, s, len);
     return xfrm(d, n, w.p, w.n, l, false);
 }
 static CDECL size_t tt_strxfrm(char *d, const char *s, size_t n) { return tt__strxfrm_l(d, s, n, nullptr); }
@@ -953,7 +952,7 @@ template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std:
     errno = 0;
     T r;
     {
-        X87RoundingOfSse mode;
+        X87ReadRounding mode(0);
         if constexpr (sizeof(T) == 4) r = strtof(t.c_str(), nullptr);
         else if constexpr (sizeof(T) == 8) r = strtod(t.c_str(), nullptr);
         else r = strtold(t.c_str(), nullptr);
@@ -1012,8 +1011,8 @@ template <class T, bool keep_errno = false, class C> T c99_strto(const C *s, std
     std::string big;
     size_t at = SIZE_MAX, dl = 0;
     while (dp[dl]) dl++;
-    unsigned rounding = X87RoundingOfSse::now();
-    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.' && !rounding) text = (const char *)s;
+    unsigned rounding = X87ReadRounding::ucrt();
+    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.' && rounding == X87ReadRounding::word()) text = (const char *)s;
     else {
         size_t n = c99_span(s, dp, dl, at);
         if (n >= sizeof small) { big.resize(n); text = t = big.data(); }
@@ -1023,7 +1022,7 @@ template <class T, bool keep_errno = false, class C> T c99_strto(const C *s, std
     int saved = errno;
     errno = 0;
     T r;
-    { X87RoundingOfSse mode(rounding); r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te); }
+    { X87ReadRounding mode(rounding); r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te); }
     if (keep_errno) errno = saved; else range_errno(r, saved);
     size_t used = (size_t)(te - text);
     if (end) *end = (C *)s + (used > at ? used + dl - 1 : used);
@@ -1041,16 +1040,16 @@ static CDECL double tt__strtod_l(const char *s, char **e, void *l) { return ms_s
 static CDECL float tt_strtof(const char *s, char **e) { return ms_strto<float>(s, e, nullptr); }
 static CDECL float tt__strtof_l(const char *s, char **e, void *l) { return ms_strto<float>(s, e, l); }
 static CDECL double tt__strtold_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }    /* long double is double */
-/* atof leaves errno alone (Win11 26100, both DLLs: atof("1e400")); _wtof and the _l forms are documented to set it, and not recorded */
+/* atof, _wtof and their _l forms leave errno alone (Win11 26100, both DLLs: "1e400", "1e-400"; sweep241 errno.*) */
 static CDECL double tt_atof(const char *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
-static CDECL double tt__atof_l(const char *s, void *l) { return ms_strto<double>(s, nullptr, l); }
+static CDECL double tt__atof_l(const char *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
 static CDECL double tt_wcstod(const WCHAR *s, WCHAR **e) { return ms_strto<double>(s, e, nullptr); }
 static CDECL double tt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
 static CDECL float tt_wcstof(const WCHAR *s, WCHAR **e) { return ms_strto<float>(s, e, nullptr); }
 static CDECL float tt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<float>(s, e, l); }
 static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
-static CDECL double tt__wtof(const WCHAR *s) { return ms_strto<double>(s, nullptr, nullptr); }
-static CDECL double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double>(s, nullptr, l); }
+static CDECL double tt__wtof(const WCHAR *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
+static CDECL double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
 /* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals */
 static CDECL int tt__atodbl_l(double *v, char *s, void *l)
 {
@@ -1129,13 +1128,13 @@ static CDECL double ucrt__strtod_l(const char *s, char **e, void *l) { return c9
 static CDECL float ucrt_strtof(const char *s, char **e) { return c99_strto<float>(s, e, nullptr); }
 static CDECL float ucrt__strtof_l(const char *s, char **e, void *l) { return c99_strto<float>(s, e, l); }
 static CDECL double ucrt_atof(const char *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
-static CDECL double ucrt__atof_l(const char *s, void *l) { return c99_strto<double>(s, nullptr, l); }
+static CDECL double ucrt__atof_l(const char *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
 static CDECL double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_strto<double>(s, e, nullptr); }
 static CDECL double ucrt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<double>(s, e, l); }
 static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_strto<float>(s, e, nullptr); }
 static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<float>(s, e, l); }
-static CDECL double ucrt__wtof(const WCHAR *s) { return c99_strto<double>(s, nullptr, nullptr); }
-static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_strto<double>(s, nullptr, l); }
+static CDECL double ucrt__wtof(const WCHAR *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
+static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
 TT_EXPORTS("ucrtbase", ucrt_locale,
     { "setlocale", (void *)ucrt_setlocale }, { "_wsetlocale", (void *)ucrt__wsetlocale },
     { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale })

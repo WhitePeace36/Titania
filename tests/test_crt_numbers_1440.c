@@ -688,8 +688,15 @@ typedef float (__cdecl *fnf_t)(float);
 #define CALLF(ret, f, x) ((ret (__cdecl *)(uint32_t))(void *)(f))(x)
 #endif
 static void __cdecl on_invalid(const WCHAR *e, const WCHAR *f, const WCHAR *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; }
-/* strtod and scanf round as the program has set it, and leave its control words alone. 32-bit programs always had that; the
- * host's strtod looks at the x87 word, of which a 64-bit program knows nothing. (Not recorded on Windows: question 300, addition) */
+/* what strtod and scanf make of the rounding mode a program has set (sweep250 round.*); they leave its control words alone.
+ * ucrtbase.dll's readers follow it: in 64-bit programs MXCSR alone counts, in 32-bit ones two words that disagree mean "cut".
+ * msvcrt.dll's always give the nearest value */
+static void set_words(int x87, int sse)                  /* 0 to 3: nearest, down, up, cut; -1: as it is */
+{
+    unsigned short w; unsigned m;
+    __asm__ volatile("fnstcw %0" : "=m"(w)); if (x87 >= 0) { w = (unsigned short)((w & ~0xC00) | x87 << 10); __asm__ volatile("fldcw %0" : : "m"(w)); }
+    __asm__ volatile("stmxcsr %0" : "=m"(m)); if (sse >= 0) { m = (m & ~0x6000u) | (unsigned)sse << 13; __asm__ volatile("ldmxcsr %0" : : "m"(m)); }
+}
 static unsigned x87_word(void) { unsigned short w; __asm__ volatile("fnstcw %0" : "=m"(w)); return w; }
 static void check_read_modes(void)
 {
@@ -698,22 +705,37 @@ static void check_read_modes(void)
         { "0.1", { 0x3FB999999999999Aull, 0x3FB9999999999999ull, 0x3FB999999999999Aull, 0x3FB9999999999999ull }, { 0x3DCCCCCD, 0x3DCCCCCC, 0x3DCCCCCD, 0x3DCCCCCC } },
         { "0.3", { 0x3FD3333333333333ull, 0x3FD3333333333333ull, 0x3FD3333333333334ull, 0x3FD3333333333333ull }, { 0x3E99999A, 0x3E999999, 0x3E99999A, 0x3E999999 } },
         { "-0.1", { 0xBFB999999999999Aull, 0xBFB999999999999Aull, 0xBFB9999999999999ull, 0xBFB9999999999999ull }, { 0xBDCCCCCD, 0xBDCCCCCD, 0xBDCCCCCC, 0xBDCCCCCC } } };
-    for (int d = 0; d < 2; d++) for (int i = 0; i < 3; i++) for (int m = 0; m < 4; m++) {
+    for (int d = 0; d < 2; d++) for (int i = 0; i < 3; i++) for (int m = 0; m < 4; m++) for (int how = 0; how < 3; how++) {     /* both, the x87 word alone, MXCSR alone */
         unsigned (__cdecl *control)(unsigned, unsigned) = SYM(d, "_controlfp");
         double (__cdecl *to)(const char *, char **) = SYM(d, "strtod"), (__cdecl *wto)(const WCHAR *, WCHAR **) = SYM(d, "wcstod"), (__cdecl *ato)(const char *) = SYM(d, "atof"), (__cdecl *wato)(const WCHAR *) = SYM(d, "_wtof");
         float (__cdecl *tof)(const char *, char **) = SYM(0, "strtof"), (__cdecl *wtof_)(const WCHAR *, WCHAR **) = SYM(0, "wcstof");
         const char *t = num[i].text; WCHAR w[8]; volatile double v[6] = { 0 }; volatile float f[4] = { 0 };
         for (int k = 0; !k || t[k - 1]; k++) w[k] = (BYTE)t[k];
-        control(mode[m], _MCW_RC);
+        int in_ucrt = !how ? m : sizeof(void *) == 4 ? (m ? 3 : 0) : how == 2 ? m : 0, in = d ? 0 : in_ucrt;
+        if (how) set_words(how == 1 ? m : -1, how == 2 ? m : -1); else control(mode[m], _MCW_RC);
         unsigned before = control(0, 0), x87 = x87_word();
         v[0] = to(t, NULL); v[1] = wto(w, NULL); v[2] = ato(t); v[3] = wato(w);
         f[0] = tof(t, NULL); f[1] = wtof_(w, NULL);
         scan_l(d, NULL, t, "%lf", (void *)&v[4], NULL); scan_lw(d, NULL, w, L"%lf", (void *)&v[5], NULL); scan_l(d, NULL, t, "%f", (void *)&f[2], NULL); scan_lw(d, NULL, w, L"%f", (void *)&f[3], NULL);
         unsigned after = control(0, 0), x87_after = x87_word();
-        control(_RC_NEAR, _MCW_RC);
+        if (how) set_words(0, 0); else control(_RC_NEAR, _MCW_RC);
         CHECK(before == after && x87 == x87_after, "%s, rounding mode %d: control word %x, then %x, x87 %x, then %x", dll_name[d], m, before, after, x87, x87_after);
-        for (int k = 0; k < 6; k++) CHECK(bits(v[k]) == num[i].v[m], "%s, rounding mode %d: reader %d of %s: %016llx, expected %016llx", dll_name[d], m, k, t, (unsigned long long)bits(v[k]), (unsigned long long)num[i].v[m]);
-        for (int k = 0; k < 4; k++) CHECK(bitsf(f[k]) == num[i].f[m], "%s, rounding mode %d: float reader %d of %s: %08x, expected %08x", dll_name[d], m, k, t, bitsf(f[k]), num[i].f[m]);
+        for (int k = 0; k < 6; k++) CHECK(bits(v[k]) == num[i].v[in], "%s, rounding mode %d (%d): reader %d of %s: %016llx, expected %016llx", dll_name[d], m, how, k, t, (unsigned long long)bits(v[k]), (unsigned long long)num[i].v[in]);
+        for (int k = 0; k < 4; k++) { int w4 = k < 2 ? in_ucrt : in; CHECK(bitsf(f[k]) == num[i].f[w4], "%s, rounding mode %d (%d): float reader %d of %s: %08x, expected %08x", dll_name[d], m, how, k, t, bitsf(f[k]), num[i].f[w4]); }   /* (strtof is ucrtbase's) */
+    }
+    /* _gcvt, _ecvt and _fcvt never follow it, and a tie goes away from zero (the same rows) */
+    static const struct { double v; int digits; const char *gcvt, *ecvt, *fcvt; int point_e, point_f; } tie[] = {
+        { 0.25, 1, "0.3", "3", "3", 0, 0 }, { 0.35, 1, "0.3", "3", "3", 0, 0 }, { 0.125, 2, "0.13", "13", "13", 0, 0 }, { -0.25, 1, "-0.3", "3", "3", 0, 0 }, { 2.5, 1, "3", "3", "25", 1, 1 } };
+    for (int d = 0; d < 2; d++) for (int i = 0; i < 5; i++) for (int m = 0; m < 4; m++) {
+        char *(__cdecl *g)(double, int, char *) = SYM(d, "_gcvt"), *(__cdecl *e)(double, int, int *, int *) = SYM(d, "_ecvt"), *(__cdecl *f)(double, int, int *, int *) = SYM(d, "_fcvt");
+        char a[40], b[40] = "", c[40] = ""; const char *r; int point[2] = { -9, -9 }, minus[2] = { -9, -9 };
+        set_words(m, m);
+        g(tie[i].v, tie[i].digits, a);
+        if ((r = e(tie[i].v, tie[i].digits, &point[0], &minus[0]))) strcpy(b, r);
+        if ((r = f(tie[i].v, tie[i].digits, &point[1], &minus[1]))) strcpy(c, r);
+        set_words(0, 0);
+        CHECK(!strcmp(a, tie[i].gcvt) && !strcmp(b, tie[i].ecvt) && !strcmp(c, tie[i].fcvt) && point[0] == tie[i].point_e && point[1] == tie[i].point_f && minus[0] == (i == 3) && minus[1] == (i == 3),
+              "%s, rounding mode %d: _gcvt(%g, %d) is %s, _ecvt %s (%d,%d), _fcvt %s (%d,%d)", dll_name[d], m, tie[i].v, tie[i].digits, a, b, point[0], minus[0], c, point[1], minus[1]);
     }
 }
 static void test_control(void)
@@ -937,6 +959,12 @@ static void check_small(void)
         uint32_t want = d ? num[i].f_ms : num[i].f;
         CHECK(bitsf(f[0]) == want && bitsf(f[1]) == want, "%s!sscanf(%%f) of %s is %08x, swscanf's %08x, on Windows %08x", dll_name[d], t, bitsf(f[0]), bitsf(f[1]), want);
         for (int m = 0; m < 5; m++) CHECK(bits(v[m]) == num[i].value, "%s: reader %d of %s: %016llx, on Windows %016llx", dll_name[d], m, t, (unsigned long long)bits(v[m]), (unsigned long long)num[i].value);
+        /* _wtof and the _l forms as atof (sweep241 errno.*) */
+        double (__cdecl *wato)(const WCHAR *) = SYM(d, "_wtof"), (__cdecl *atol_)(const char *, void *) = SYM(d, "_atof_l"), (__cdecl *watol)(const WCHAR *, void *) = SYM(d, "_wtof_l");
+        void *l = locale_of(d, "C"); double o[3]; int eo[3];
+        *errno_() = 77; o[0] = wato(w); eo[0] = *errno_(); *errno_() = 77; o[1] = atol_(t, l); eo[1] = *errno_(); *errno_() = 77; o[2] = watol(w, l); eo[2] = *errno_();
+        locale_free(d, l);
+        for (int m = 0; m < 3; m++) CHECK(bits(o[m]) == num[i].value && eo[m] == 77, "%s!%s(%s): %016llx, errno %d", dll_name[d], m == 0 ? "_wtof" : m == 1 ? "_atof_l" : "_wtof_l", t, (unsigned long long)bits(o[m]), eo[m]);
         if (d || !tof) continue;                                        /* Windows' msvcrt.dll has no strtof */
         *errno_() = 77; f[2] = tof(t, NULL);
         CHECK(bitsf(f[2]) == num[i].f && *errno_() == (num[i].rangef ? num[i].rangef : 77), "ucrtbase!strtof(%s) is %08x, errno %d", t, bitsf(f[2]), *errno_());
@@ -995,6 +1023,34 @@ static void check_gcvt_and_streams(void)
         CHECK(v[0] == 1 && v[1] == (i ? 1 : 1.5) && !strcmp(b, text[!i]), "msvcirt, %s: reads %g and %g, writes %s", i ? "German" : "C", v[0], v[1], b);
     }
 }
+/* strcoll and its kin take narrow text in the code page of LC_COLLATE, as wcscoll sees it converted */
+static void check_collation(void)
+{
+    static const struct { const char *a, *b; const WCHAR *wa, *wb; } text[] = { { "\xe4", "\xf6", L"\xe4", L"\xf6" }, { "\xf6", "\xe4", L"\xf6", L"\xe4" }, { "\xe4", "a", L"\xe4", L"a" }, { "\xe4", "b", L"\xe4", L"b" },
+        { "M\xfcller", "Muller", L"M\xfcller", L"Muller" }, { "\xc4pfel", "\xe4pfel", L"\xc4pfel", L"\xe4pfel" }, { "stra\xdf" "e", "strasse", L"stra\xdf" L"e", L"strasse" }, { "\x80", "e", L"\x20ac", L"e" }, { "abc", "abd", L"abc", L"abd" } };
+    static const char *const pairs[4][2] = { { "strcoll", "wcscoll" }, { "_stricoll", "_wcsicoll" }, { "_strcoll_l", "_wcscoll_l" }, { "_stricoll_l", "_wcsicoll_l" } };
+    for (int d = 0; d < 2; d++) {
+        const char *german = d ? "German_Germany.1252" : "de-DE";
+        char *(__cdecl *set)(int, const char *) = SYM(d, "setlocale");
+        size_t (__cdecl *xfrm)(char *, const char *, size_t) = SYM(d, "strxfrm");
+        int (__cdecl *ncoll)(const char *, const char *, size_t) = SYM(d, "_strncoll"), (__cdecl *wncoll)(const WCHAR *, const WCHAR *, size_t) = SYM(d, "_wcsncoll");
+        void *l = locale_of(d, german);
+        CHECK(l && set(0, german), "%s: %s", dll_name[d], german);
+        for (int i = 0; i < 9; i++) {
+            for (int k = 0; k < 4; k++) {
+                int (__cdecl *f)(const char *, const char *, void *) = SYM(d, pairs[k][0]), (__cdecl *w)(const WCHAR *, const WCHAR *, void *) = SYM(d, pairs[k][1]);
+                int r = f(text[i].a, text[i].b, l), want = w(text[i].wa, text[i].wb, l);
+                CHECK(sign(r) == sign(want), "%s!%s, row %d: %d, %s %d", dll_name[d], pairs[k][0], i, r, pairs[k][1], want);
+            }
+            CHECK(sign(ncoll(text[i].a, text[i].b, 1)) == sign(wncoll(text[i].wa, text[i].wb, 1)), "%s!_strncoll, row %d", dll_name[d], i);
+            char ka[200], kb[200]; int want = ((int (__cdecl *)(const WCHAR *, const WCHAR *))SYM(d, "wcscoll"))(text[i].wa, text[i].wb);
+            if (i != 6 && i != 7) CHECK(xfrm(ka, text[i].a, 200) < 200 && xfrm(kb, text[i].b, 200) < 200 && sign(strcmp(ka, kb)) == sign(want), "%s!strxfrm, row %d", dll_name[d], i);
+        }
+        int (__cdecl *coll)(const char *, const char *) = SYM(d, "strcoll");
+        CHECK(coll("\xe4", "\xf6") < 0 && coll("\xe4", "a") > 0 && coll("\xe4", "b") < 0, "%s!strcoll of umlauts: %d %d %d", dll_name[d], coll("\xe4", "\xf6"), coll("\xe4", "a"), coll("\xe4", "b"));
+        set(0, "C"); locale_free(d, l);
+    }
+}
 /* a thread's own locale (_configthreadlocale) is the one its numbers follow, and the other threads keep the global one. Last:
  * the runtime's short way to the global locale is closed from here on */
 static double (__cdecl *to_number)(const char *, char **);
@@ -1020,6 +1076,7 @@ static void test_recorded(void)
     check_chars();
     check_small();
     check_gcvt_and_streams();
+    check_collation();
     check_thread_locale();
 }
 

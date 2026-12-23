@@ -282,14 +282,15 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             if (dl) { num[at] = '.'; if (dl > 1) memmove(num + at + 1, num + at + dl, len + 1 - at - dl); }
             void *dst = ap.ptr();
             int *err = &errno, saved = *err;
+            unsigned rounding = opt & SCANF_MSVCRT ? 0 : X87ReadRounding::ucrt();
             if (size == 3 || size == 6) {
                 double v;
-                { X87RoundingOfSse mode; v = strtod(num, nullptr); }
+                { X87ReadRounding mode(rounding); v = strtod(num, nullptr); }
                 *(double *)dst = v;
             } else {   /* rounded once (bug: through double), which msvcrt.dll does with the first 25 digits */
                 size_t seen = 0; float v;
                 if ((opt & SCANF_MSVCRT) && len > 25) for (char *d = num; *d && *d != 'e' && *d != 'E'; d++) if (*d >= '0' && *d <= '9' && (seen || *d != '0') && ++seen > 25) *d = '0';
-                { X87RoundingOfSse mode; v = strtof(num, nullptr); }
+                { X87ReadRounding mode(rounding); v = strtof(num, nullptr); }
                 *(float *)dst = v;
             }
             *err = saved;
