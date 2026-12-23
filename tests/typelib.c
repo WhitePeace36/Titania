@@ -1244,7 +1244,7 @@ static void test_hash(void)
         { SYS_WIN32, 0x409, "caf\xe9", 0x00107366 }, { SYS_WIN32, 0x409, "CAFE", 0x00107366 },   /* diacritics fold */
         { SYS_MAC, 0x409, "caf\x8e", 0x00117366 },    /* Mac Roman e-acute */
         { SYS_WIN32, 0x411, "GetKey", 0x00400804 },   /* Japanese (Wine's table is shifted by 13 entries) */
-        { SYS_WIN32, 0x419, "GetKey", 0x00e00808 }, { SYS_WIN32, 0x408, "Name", 0x0080f2f0 },
+        { SYS_WIN32, 0x419, "GetKey", 0x00300808 }, { SYS_WIN32, 0x408, "Name", 0x0080f2f0 },
         { SYS_WIN32, 0x814, "Name", 0x00b0f2f0 }, { SYS_WIN32, 0x414, "Name", 0x0010f2f0 },   /* Nynorsk, Bokmal */
     };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
@@ -1257,8 +1257,9 @@ static void test_hash(void)
     CHECK(LHashValOfNameSysA(SYS_WIN32, 0x409, NULL) == 0);
     CHECK(LHashValOfNameSys(SYS_WIN32, 0x409, NULL) == 0);
     CHECK(LHashValOfNameSysA(SYS_WIN32, 0x409, "") == 0x00100000 + (0x0deadbee % 65599));
-    /* the wide form converts through the LCID's code page: Cyrillic through 1251 */
-    CHECK(LHashValOfNameSys(SYS_WIN32, 0x419, L"\x0418\x043c\x044f") == 0x00e05d2c);
+    /* the wide form converts through the system's ANSI code page, whatever the LCID (win-26100-q1440 run16): "???" in 1252 */
+    CHECK(LHashValOfNameSys(SYS_WIN32, 0x419, L"\x0418\x043c\x044f") == 0x00306787);
+    CHECK(LHashValOfNameSysA(SYS_WIN32, 0x419, "???") == 0x00306787);
     CHECK(LHashValOfNameSys(SYS_WIN32, LOCALE_NEUTRAL, L"Ping") == LHashValOfNameSys(SYS_WIN32, GetUserDefaultLCID(), L"Ping"));
     CHECK(LHashValOfName(0x409, L"IElevator") == 0x00106b95);
 }

@@ -4,7 +4,7 @@
  * Type libraries store a 16-bit hash with every name, and ITypeComp::Bind, ITypeLib::IsName and
  * FindName take the caller's hash (the LHashValOfName macro is LHashValOfNameSys(SYS_WIN32, ...)).
  * The value must be Windows' exactly: the low word is 37 * h + fold(c) over the name's bytes in the
- * LCID's ANSI code page (start 0x0deadbee), mod 65599; the high word is the folding table's number
+ * system's ANSI code page (start 0x0deadbee), mod 65599; the high word is the folding table's number
  * (by the LCID's primary language) | 1 for SYS_MAC. The tables fold case and diacritics, with
  * Windows' quirks ('/' hashes as 0, W as V, Y as U in the Western table). The table data are the
  * values observed on Windows as recorded by Wine's hash.c; Wine's Japanese table is missing its
@@ -210,6 +210,7 @@ static const uint8_t sets[][3] = {
     { 176, 12, 13 },
     { 208, 14, 15 },
     { 224, 16, 17 },
+    { 96, 7, 7 },
 };
 
 /* the table of a locale (Windows: by primary language; Norwegian Nynorsk has its own) */
@@ -218,16 +219,16 @@ int table_of(LCID lcid)
     WORD lang = (WORD)lcid & 0x3FF, sub = (WORD)((lcid & 0xFFFF) >> 10);
     switch (lang) {
     case 0x05: case 0x0E: case 0x15: case 0x1B: case 0x0A: return 1;   /* Czech, Hungarian, Polish, Slovak, Spanish */
-    case 0x0D: return 2;                                               /* Hebrew */
+    case 0x0D: return 11;                                              /* Hebrew */
     case 0x11: return 3;                                               /* Japanese */
     case 0x12: return 4;                                               /* Korean */
-    case 0x04: return 5;                                               /* Chinese */
+    case 0x04: return sub == 2 || sub == 4 ? 12 : 5;                   /* Chinese: simplified (PRC, Singapore), traditional */
     case 0x08: return 6;                                               /* Greek */
     case 0x0F: return 7;                                               /* Icelandic */
     case 0x1F: return 8;                                               /* Turkish */
     case 0x14: return sub == 2 ? 9 : 0;                                /* Norwegian: Nynorsk, Bokmal */
     case 0x01: case 0x29: return 10;                                   /* Arabic, Farsi */
-    case 0x19: return 11;                                              /* Russian */
+    case 0x19: return 2;                                               /* Russian */
     }
     return 0;
 }
@@ -248,18 +249,26 @@ extern "C" WINAPI ULONG tt_LHashValOfNameSysA(int syskind, LCID lcid, const char
     uint32_t h = 0x0deadbee;
     for (const uint8_t *p = (const uint8_t *)s; *p; p++) {
         uint8_t c = *p, f;
-        if (c >= 0x80) f = hi[c - 0x80];
-        else {   /* the 7-bit half: case folded, with the table's quirks */
+        if (c >= 0x80) {
+            f = hi[c - 0x80];
+            /* a lead byte: the pair folds as two Western letters, half a pair ends the name (80, A0, FD.. are none in Japanese) */
+            if (!f && set[0] >= 64 && set[0] <= 112 && (set[0] != 64 || (c != 0x80 && c != 0xA0 && c < 0xFD))) {
+                if (!p[1]) break;
+                h = 37 * h + high[0][c - 0x80];
+                c = *++p;
+                f = c >= 0x80 ? high[0][c - 0x80] : c >= 'a' && c <= 'z' ? (uint8_t)(c - 0x20) : c;
+            }
+        } else {   /* the 7-bit half: case folded, with the table's quirks */
             unsigned off = set[0];
             f = c >= 'a' && c <= 'z' ? (uint8_t)(c - 0x20) : c;
-            if ((off == 16 || off == 64 || off == 80 || off == 112) && (f == 'W' || f == 'Y')) f = f == 'W' ? 'V' : 'U';
+            if ((off == 16 || off == 64 || off == 80 || off == 96 || off == 112) && (f == 'W' || f == 'Y')) f = f == 'W' ? 'V' : 'U';
             if ((off <= 112 && c == '/') || (off >= 128 && off <= 176 && c == 0x7F)) f = 0;
         }
         h = 37 * h + f;
     }
     return (ULONG)((set[0] | (mac ? 1u : 0u)) << 16) | ((h % 65599) & 0xFFFF);
 }
-/* the wide form: the name in the LCID's code page (ANSI; the Mac code page for SYS_MAC where it converts) */
+/* the wide form: the name in the system's ANSI code page (for SYS_MAC in the LCID's Mac code page where it converts) */
 extern "C" WINAPI ULONG tt_LHashValOfNameSys(int syskind, LCID lcid, const WCHAR *s)
 {
     if (!s) return 0;
@@ -273,13 +282,11 @@ extern "C" WINAPI ULONG tt_LHashValOfNameSys(int syskind, LCID lcid, const WCHAR
         for (WCHAR *p = b; *p >= '0' && *p <= '9'; p++) v = v * 10 + (UINT)(*p - '0');
         return v;
     };
-    UINT cp = syskind == 2 ? cp_of(0x1011 /* LOCALE_IDEFAULTMACCODEPAGE */) : 0;
+    UINT cp = syskind == 2 ? cp_of(0x1011 /* LOCALE_IDEFAULTMACCODEPAGE */) : 0 /* CP_ACP */;
     char small[256];
     std::string big;
     char *a = small;
-    for (int pass = 0; pass < 3; pass++) {   /* Mac code page, the ANSI code page, CP_ACP */
-        UINT c = pass == 0 ? cp : pass == 1 ? cp_of(0x1004 /* LOCALE_IDEFAULTANSICODEPAGE */) : 0;
-        if (pass < 2 && !c) continue;
+    for (UINT c : { cp, 0u }) {
         int n = w2a(c, 0, s, -1, nullptr, 0, nullptr, nullptr);
         if (n <= 0) continue;
         if (n > (int)sizeof small) { big.assign((size_t)n, '\0'); a = &big[0]; } else a = small;
