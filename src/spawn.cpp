@@ -1335,6 +1335,23 @@ static void rthread_unlist(tt_object *t)
     tt::ScopedLock l(rthreads_lock);
     for (tt_object *&x : rthreads_live) if (x == t) { x = rthreads_live.back(); rthreads_live.pop_back(); break; }
 }
+/* asks a live process for the exit code of its thread t, which has ended, then signals t (its reference is ours). On a
+ * thread of its own: the monitor serves every child and never waits for another process (bug: one process that was slow
+ * to answer kept the ends of all children back) */
+static void *rthread_code_worker(void *arg)
+{
+    tt_object *t = (tt_object *)arg, *p = t->u.thread.proc;
+    DWORD code = t->u.thread.exit_code, out = 0;
+    tt_rthread_info info = {};
+    if (!tt_hbroker_tthread(p->u.process.pid, t->u.thread.tid, TT_MT_INFO, 1, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended) code = info.exit_code;
+    else {   /* it may have ended meanwhile, its threads with it */
+        tt_spawn_sync_obj(p);
+        if (__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) code = p->u.process.status;
+    }
+    rthread_signal(t, code);
+    tt_object_release(t);
+    return NULL;
+}
 /* the monitor: the end pipe is readable or closed. Takes over the monitor's reference. */
 static void rthread_end_seen(tt_object *t)
 {
@@ -1342,20 +1359,17 @@ static void rthread_end_seen(tt_object *t)
     epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, t->u.thread.end_fd, NULL);
     close(t->u.thread.end_fd);
     t->u.thread.end_fd = -1;
-    if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): query its exit code briefly if peer is alive */
-        DWORD code = t->u.thread.exit_code;
+    if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): that process knows the exit code, if it lives */
         tt_object *p = t->u.thread.proc;
         if (p) tt_spawn_sync_obj(p);   /* sync exited/status if [t, p] arrived in that epoll order */
-        if (p && __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) {
-            code = p->u.process.status;
-        } else if (p && t->u.thread.tid &&
-                   (p->u.process.pidfd < 0 || !pidfd_readable(p->u.process.pidfd, 0)) &&
-                   !tt_proc_stopped(p->u.process.pid)) {
-            tt_rthread_info info = {}; DWORD out = 0;
-            if (!tt_hbroker_tthread(p->u.process.pid, t->u.thread.tid, TT_MT_INFO, 1, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended)
-                code = info.exit_code;
+        if (p && t->u.thread.tid && !__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) && !tt_proc_stopped(p->u.process.pid)) {
+            pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            pthread_attr_setstacksize(&a, 128 << 10);
+            bool ok = !pthread_create(&th, &a, rthread_code_worker, t);
+            pthread_attr_destroy(&a);
+            if (ok) return;
         }
-        rthread_signal(t, code);
+        rthread_signal(t, p && __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) ? p->u.process.status : t->u.thread.exit_code);
         tt_object_release(t);
         return;
     }
