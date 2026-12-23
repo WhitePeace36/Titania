@@ -17,6 +17,7 @@
 #include "util/tls_pointer.h"
 #include "util/known_wait.h"
 #include "util/fd_io.h"
+#include "util/host_stat.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
@@ -1901,6 +1902,25 @@ TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
     return real_localtime_r(t, out);
 }
 #undef TT_LIBC_REALIGN
+/* stat, lstat, fstat and fstatat: libc's fail with EOVERFLOW where a time of the file does not fit into the 32-bit time_t (bug: a
+ * program could not start, load, map, copy or read a file dated after January 2038). The same system call, saturated times. */
+static int stat_at(int dir, const char *path, struct stat *st, int flags)
+{
+    struct statx x;
+    if (!statx(dir, path, flags | AT_NO_AUTOMOUNT, STATX_BASIC_STATS, &x)) { tt_stat_from_statx(x, st); return 0; }
+    if (errno != ENOSYS && errno != EPERM) return -1;   /* EPERM: old seccomp profiles (Docker < 18.04) deny statx */
+    static int (*real)(int, const char *, struct stat *, int);
+    if (!__atomic_load_n(&real, __ATOMIC_RELAXED)) tt_libc_resolve(real, "fstatat64");
+    return real(dir, path, st, flags);
+}
+extern "C" int stat64(const char *path, struct stat64 *st) noexcept { return stat_at(AT_FDCWD, path, (struct stat *)st, 0); }
+extern "C" int lstat64(const char *path, struct stat64 *st) noexcept { return stat_at(AT_FDCWD, path, (struct stat *)st, AT_SYMLINK_NOFOLLOW); }
+extern "C" int fstatat64(int dir, const char *path, struct stat64 *st, int flags) noexcept { return stat_at(dir, path, (struct stat *)st, flags); }
+extern "C" int fstat64(int fd, struct stat64 *st) noexcept
+{
+    if (fd < 0) { errno = EBADF; return -1; }   /* (AT_FDCWD is no descriptor) */
+    return stat_at(fd, "", (struct stat *)st, AT_EMPTY_PATH);
+}
 #endif
 /* errno's address, for us and the host's libraries. libc's own makes it from the word that the program can overwrite (util/tls_pointer.h), and 1790
  * functions here keep it, in a register or on the stack (bug: SetThreadContext, _wfopen, tmpfile and CreateWindowEx after such a store

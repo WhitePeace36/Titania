@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/host_move.h"
+#include "util/host_stat.h"
 #include "util/mb_tail.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
@@ -3085,13 +3086,7 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struc
         if (birth) *birth = st->st_mtim.tv_sec < st->st_ctim.tv_sec || (st->st_mtim.tv_sec == st->st_ctim.tv_sec && st->st_mtim.tv_nsec < st->st_ctim.tv_nsec) ? st->st_mtim : st->st_ctim;
         return 0;
     }
-    memset(st, 0, sizeof *st);
-    st->st_dev = makedev(x.stx_dev_major, x.stx_dev_minor); st->st_rdev = makedev(x.stx_rdev_major, x.stx_rdev_minor);
-    st->st_ino = x.stx_ino; st->st_mode = x.stx_mode; st->st_nlink = x.stx_nlink; st->st_uid = x.stx_uid; st->st_gid = x.stx_gid;
-    st->st_size = (off_t)x.stx_size; st->st_blksize = x.stx_blksize; st->st_blocks = (blkcnt_t)x.stx_blocks;
-    st->st_atim.tv_sec = tt_time_sat(x.stx_atime.tv_sec); st->st_atim.tv_nsec = x.stx_atime.tv_nsec;
-    st->st_mtim.tv_sec = tt_time_sat(x.stx_mtime.tv_sec); st->st_mtim.tv_nsec = x.stx_mtime.tv_nsec;
-    st->st_ctim.tv_sec = tt_time_sat(x.stx_ctime.tv_sec); st->st_ctim.tv_nsec = x.stx_ctime.tv_nsec;
+    tt_stat_from_statx(x, st);
     if (!birth) return 0;
     if ((x.stx_mask & STATX_BTIME) && (x.stx_btime.tv_sec || x.stx_btime.tv_nsec)) { birth->tv_sec = tt_time_sat(x.stx_btime.tv_sec); birth->tv_nsec = x.stx_btime.tv_nsec; }
     else *birth = st->st_mtim.tv_sec < st->st_ctim.tv_sec || (st->st_mtim.tv_sec == st->st_ctim.tv_sec && st->st_mtim.tv_nsec < st->st_ctim.tv_nsec) ? st->st_mtim : st->st_ctim;
