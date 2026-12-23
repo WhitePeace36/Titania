@@ -1924,14 +1924,14 @@ static void list_host(int fd, const std::string &name, pid_t child)
     const int n = snprintf(e, sizeof e, "%-10u %-20llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
     struct stat st;
     const bool timed = !fstat(fd, &st);
-    if (pwrite(fd, e, (size_t)n, 0) != n) return;   /* (a file never blocks a signal's way: no EINTR) */
+    if (!tt_pwrite_all(fd, e, (size_t)n, 0)) return;
     const timespec ts[2] = { { 0, UTIME_OMIT }, st.st_mtim };
     if (timed) (void)futimens(fd, ts);   /* the lock's time stays its own */
     char to[64];
     const ssize_t l = readlink(pid.c_str(), to, sizeof to);
     if (l == (ssize_t)lock.size() && !memcmp(to, lock.data(), lock.size())) return;
     unlink(pid.c_str());
-    (void)!symlink(lock.c_str(), pid.c_str());
+    if (symlink(lock.c_str(), pid.c_str())) write_atomic(pid, e);   /* (a file system without links) */
 }
 static void start_explorer_host(void)
 {
