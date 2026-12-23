@@ -504,11 +504,11 @@ static void test_bad_pointers(void)
             CHECK((fit != -1) == (k == TAIL));
             ANSWER(0, KEPT, GetFontUnicodeRanges(dc, k == NUL ? ro : P(8)));
             if (k != NUL) ANSWER(0, KEPT, GetKerningPairsW(dc, 500, P(8)));
-            if (count == 16 && !tt) {   /* recorded with the default font */
-                ANSWER(k == READONLY_, KEPT, GetTextExtentPointI(dc, P(4), 4, &sz));
-                if (k != TAIL && k != READONLY_) ANSWER(0, KEPT, GetTextExtentPointI(dc, (WORD *)s, 4, P(8)));
-                ANSWER(0, KEPT, GetTextExtentPointI(dc, (WORD *)s, -1, &sz));
+            for (int glyphs = 4; glyphs <= n; glyphs += n - 4) {   /* recorded with the default font and 4 */
+                ANSWER(k == READONLY_, KEPT, GetTextExtentPointI(dc, P(4), glyphs, &sz));
+                if (k != TAIL && k != READONLY_) ANSWER(0, KEPT, GetTextExtentPointI(dc, (WORD *)s, glyphs, P(8)));
             }
+            ANSWER(0, KEPT, GetTextExtentPointI(dc, (WORD *)s, -1, &sz));
             /* GDI goes on */
             CHECK(ExtTextOutW(dc, 1, 1, 0, NULL, s, n, sp) && GetTextExtentPoint32W(dc, s, n, &sz) && sz.cx > 0);
             CHECK(!want.cx || (sz.cx == want.cx && sz.cy == want.cy));
@@ -616,6 +616,60 @@ static void test_partly_protected(void)
     for (int y = 0; y < PH; y++) CHECK(VirtualProtect(px + (2 * y + 1) * PW, 4096, PAGE_READWRITE, &o));
     SelectObject(dc, oldf);
     CHECK(DeleteObject(f)); kmt_free(&m); CHECK(VirtualFree(px, 0, MEM_RELEASE));
+}
+/* Spacings whose sum leaves 32 bits (bug: what the call checks and converts was summed in 64 bits and the glyphs' places in
+ * 32: one landed beside it, on a protected page under the GDI lock, or was lost at some depths only). Where Windows puts
+ * that glyph is not recorded: the same picture at every depth, and GDI goes on. */
+static void test_wrapped_spacing(void)
+{
+    enum { SW = 2 * PW, SH = 256 };
+    static DWORD pic[3][SW * SH];
+    HFONT f = new_font(-100, L"Arial");
+    for (int pdy = 0; pdy < 2; pdy++) {
+        int x = SW - 20, lit = 0, dx[3] = { 0x7FFFFFFF, (int)(0x80000001u - (UINT)x), 10 }, dxy[6] = { dx[0], 0, dx[1], -1, dx[2], 0 };
+        for (int k = 0; k < 3; k++) {   /* a 32 and a 24 bpp DIB, and the program's memory with each row's left page protected */
+            BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), SW, -SH, 1, k == 1 ? 24 : 32, BI_RGB } };
+            BYTE *px = k == 2 ? VirtualAlloc(NULL, SW * SH * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+            KmtDc m = { 0 };
+            if (k == 2) m = kmt_new(px, SW, SH, 32);
+            HDC dc = k == 2 ? m.dc : CreateCompatibleDC(NULL);
+            HBITMAP bmp = k == 2 ? NULL : CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+            HGDIOBJ oldb = bmp ? SelectObject(dc, bmp) : NULL, oldf = SelectObject(dc, f);
+            DWORD o;
+            SetTextColor(dc, RGB(255, 255, 255)); SetBkMode(dc, TRANSPARENT);
+            for (int y = 0; k == 2 && y < SH; y++) CHECK(VirtualProtect(px + y * SW * 4, 4096, PAGE_READONLY, &o));
+            CHECK(ExtTextOutW(dc, x, 0, pdy ? ETO_PDY : 0, NULL, L"..M", 3, pdy ? dxy : dx));
+            for (int y = 0; k == 2 && y < SH; y++) CHECK(VirtualProtect(px + y * SW * 4, 4096, PAGE_READWRITE, &o) && o == PAGE_READONLY);
+            for (int i = 0; i < SW * SH; i++) { memset(&pic[k][i], 0, 4); memcpy(&pic[k][i], px + i * (k == 1 ? 3 : 4), 3); lit += pic[k][i] != 0; }
+            CHECK(!memcmp(pic[k], pic[0], sizeof pic[0]));
+            memset(px, 0, SW * SH * 3);
+            CHECK(TextOutW(dc, 0, 0, L"M", 1) && GetPixel(dc, 15, 50) != 0);
+            SelectObject(dc, oldf);
+            if (k == 2) { kmt_free(&m); CHECK(VirtualFree(px, 0, MEM_RELEASE)); }
+            else { SelectObject(dc, oldb); CHECK(DeleteObject(bmp) && DeleteDC(dc)); }
+        }
+        CHECK(lit > 0);   /* the first dot */
+    }
+    CHECK(DeleteObject(f));
+}
+/* GetCharacterPlacement's count of places (bug: with 0 the A form's buffer held one character and all of them were written;
+ * the W form took a count from 2^31 on as negative and placed nothing) */
+static void test_placement_count(void)
+{
+    static WCHAR w[4000], out[4000];
+    static char a[4000];
+    Dib d = dib_new(32, TRUE);
+    for (int i = 0; i < 4000; i++) { w[i] = L'a'; a[i] = 'a'; }
+    GCP_RESULTSW rw = { sizeof rw };
+    rw.lpOutString = out; rw.nGlyphs = 0xFFFFFFFF;
+    CHECK(GetCharacterPlacementW(d.dc, w, 4000, 0, &rw, 0) && rw.nGlyphs == 4000 && !memcmp(out, w, sizeof w));
+    for (int i = 0; i < 20; i++) {
+        char small[16];
+        GCP_RESULTSA ra = { sizeof ra };
+        ra.lpOutString = small;
+        CHECK(GetCharacterPlacementA(d.dc, a, 4000, 0, &ra, 0));
+    }
+    dib_free(&d);
 }
 /* A glyph reaching more than an em from the pen (bug: a bitmap that is not 32 bpp lost what lay beyond): the same picture */
 static void test_far_glyphs(void)
@@ -1186,6 +1240,8 @@ int main(int argc, char **argv)
     test_pixels();
     test_protected();
     test_partly_protected();
+    test_wrapped_spacing();
+    test_placement_count();
     test_far_glyphs();
     test_text_bounds();
     test_bad_pointers();

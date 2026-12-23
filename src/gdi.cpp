@@ -56,11 +56,12 @@ static uint32_t gdi_us(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint32_t)t.tv_sec * 1000000u + (uint32_t)t.tv_nsec / 1000u;
 }
+static uint32_t gdi_wait_start(void) { return (gdi_us() - 1u) | 1u; }   /* never 0, never in the future */
 static bool gdi_is_late(uint32_t since)
 {
-    uint32_t now = gdi_us();
+    uint32_t end = __atomic_load_n(&g_gdi_late_end, __ATOMIC_ACQUIRE), now = gdi_us();   /* the clock last: a later end would wrap */
     return now - since >= late_us && (__atomic_load_n(&g_gdi_late, __ATOMIC_RELAXED) != 0u ||
-           now - __atomic_load_n(&g_gdi_late_end, __ATOMIC_RELAXED) >= open_factor * __atomic_load_n(&g_gdi_late_len, __ATOMIC_RELAXED));
+           now - end >= open_factor * __atomic_load_n(&g_gdi_late_len, __ATOMIC_RELAXED));
 }
 /* The caller is in a no-suspend region of its own (depth 2 here): SuspendThread does not wait for this thread, which goes
  * on and stops after its GDI call, so a stopped or terminated thread never stays counted. */
@@ -74,8 +75,8 @@ static void gdi_late_leave(void)
 {
     if (__atomic_fetch_sub(&g_gdi_late, 1u, __ATOMIC_SEQ_CST) == 1u) {
         uint32_t now = gdi_us();
-        __atomic_store_n(&g_gdi_late_len, std::min(now - __atomic_load_n(&g_gdi_late_from, __ATOMIC_RELAXED), 10000u), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_gdi_late_end, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_gdi_late_len, (uint32_t)std::clamp((int32_t)(now - __atomic_load_n(&g_gdi_late_from, __ATOMIC_RELAXED)), 0, 10000), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_gdi_late_end, now, __ATOMIC_RELEASE);
         tt_futex_wake(&g_gdi_late, INT_MAX);
     }
     tt_ns_blocked--;
@@ -108,7 +109,7 @@ static __attribute__((noinline)) void gdi_lock_slow(void)
     uint32_t since = 0;
     bool late = false;
     while (__atomic_exchange_n(&g_gdi_mu, 2u, __ATOMIC_ACQUIRE) != 0u) {
-        if (!since) since = gdi_us() | 1u;
+        if (!since) since = gdi_wait_start();
         else if (!late && gdi_is_late(since)) { gdi_late_enter(); late = true; }
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -198,7 +199,7 @@ int tt_gdi::gdi_shared_try_enter(void)
     for (;;) {
         while (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) != 0u, 0)) {
             if (++spins < 256u) { __builtin_ia32_pause(); continue; }
-            if (!since) since = gdi_us() | 1u;
+            if (!since) since = gdi_wait_start();
             else if (!late && gdi_is_late(since)) { tt_nosuspend_enter(); gdi_late_enter(); late = true; spins = 0; continue; }
             gdi_wait_writer();
         }

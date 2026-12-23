@@ -3284,6 +3284,8 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     const pixman_box32_t *ce = pixman_region32_extents(&clip);
     need.left = std::max<LONG>(need.left, ce->x1); need.top = std::max<LONG>(need.top, ce->y1);
     need.right = std::min<LONG>(need.right, ce->x2); need.bottom = std::min<LONG>(need.bottom, ce->y2);
+    /* nothing below draws beside what is checked and converted, whatever its coordinates wrap to */
+    pixman_region32_intersect_rect(&clip, &clip, need.left, need.top, (unsigned)std::max<LONG>(0, need.right - need.left), (unsigned)std::max<LONG>(0, need.bottom - need.top));
     gdi_view v;
     bool writable = dib_writable(dc->surface, need);
     if (!writable || !gdi_begin(dc, &v, &need)) { pixman_region32_fini(&clip); return writable; }
@@ -3299,12 +3301,12 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
         touched.right = std::max<LONG>(touched.right, px + width + sx0); touched.bottom = std::max<LONG>(touched.bottom, baseline + below + sy0);
     }
     uint32_t color = gdi_dc_pixel(dc, dc->s.text, true);
-    int pen_x = px, pen_y = 0;
+    gx = (int64_t)px + sx0; gy = (int64_t)baseline + sy0;
     for (int i = 0; i < n; ) {
         int at = i;
         const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);   /* cached by text_advances in shared mode */
-        blend_glyph(v, clip, gl, pen_x + sx0, baseline + pen_y + sy0, color, touched);
-        for (int k = at; k < i; k++) { pen_x += adv[k]; if (advy) pen_y += advy[k]; }
+        if (std::abs(gx) < 1 << 30 && std::abs(gy) < 1 << 30) blend_glyph(v, clip, gl, (int)gx, (int)gy, color, touched);
+        for (int k = at; k < i; k++) { gx += adv[k]; if (advy) gy += advy[k]; }
     }
     if (lines) {
         gdi_paint line; line.color = color; line.rop2 = 13;
@@ -3385,7 +3387,7 @@ static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, 
     SIZE sz; std::vector<int> part((size_t)n); int fit = n;
     if (!extent(h, s, n, false, max, max || maxext ? &fit : nullptr, part.data(), &sz)) return 0;
     if (r) {
-        int cnt = std::min<int>(n, (int)r->nGlyphs ? (int)r->nGlyphs : n);
+        int cnt = r->nGlyphs ? (int)std::min<UINT>((UINT)n, r->nGlyphs) : n;
         if (maxext) cnt = std::min(cnt, fit);
         for (int i = 0; i < cnt; i++) {
             if (r->lpDx) r->lpDx[i] = part[i] - (i ? part[i - 1] : 0);
@@ -4848,7 +4850,7 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
      * wrapped to an empty buffer the W call wrote through) */
     rw.nGlyphs = std::min<UINT>(r->nGlyphs, (UINT)w.size());
     std::vector<WCHAR> outw;
-    if (r->lpOutString) { outw.resize((size_t)rw.nGlyphs + 1); rw.lpOutString = outw.data(); }
+    if (r->lpOutString) { outw.resize(w.size() + 1); /* nGlyphs 0: the W call writes them all */ rw.lpOutString = outw.data(); }
     DWORD ret = tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, &rw, flags);
     if (ret) {
         if (r->lpOutString) {
