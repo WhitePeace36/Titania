@@ -4569,6 +4569,7 @@ run "test_zones_1440 set (a zone that a program sets counts at once for every ca
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_zones_1440 follow (the PC's zone changes while a program runs: every call follows, all together)" "TEST_ZONES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/zones_1440.sh ../titania follow
 else skip "test_zones_1440 follow" "bwrap is missing or cannot make a namespace here"; fi
+run "test_setup_wmi_1440 (Wave 1440: INF files do what they say: Ini2Reg, BitReg, CopyINF, shortcuts of ProfileItems; SetupVerifyInfFile; the 32- and 64-bit registry in INF files and StdRegProv; Win32_Bus; CPAcquireContext of dssenh.dll)" "TEST_SETUP_WMI_1440 OK" sh -c 'd=$(mktemp -d) || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_setup_wmi_1440.exe; rc=$?; ../titania --kill-prefix "$d" >/dev/null; rm -rf "$d"; exit $rc'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

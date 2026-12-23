@@ -10306,3 +10306,7 @@ tests/dir_reads.c              ^test_folders_1440\b
 tests/folder_faults.c          ^test_folders_1440\b
 src/share.cpp                  ^test_folders_1440\b
 src/dirwatch.cpp               ^test_folders_1440\b
+src/setupapi_inf.cpp           ^test_setup_wmi_1440\b
+src/wmi.cpp                    ^test_setup_wmi_1440\b
+src/dssenh.cpp                 ^test_setup_wmi_1440\b
+tests/test_setup_wmi_1440.c    ^test_setup_wmi_1440\b

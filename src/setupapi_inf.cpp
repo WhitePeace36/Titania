@@ -26,6 +26,7 @@
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "msi.h"
+#include "lnk.h"
 #include "cab.h"
 #include "com_server.h"
 #include "util/file_save.h"
@@ -518,7 +519,7 @@ ustr decode_text(const std::string &d)
         for (size_t i = 1; i < sample; i += 2) zeros += !p[i];
         if (zeros * 2 >= sample / 2 + 1 && zeros >= 2) return ustr((const char16_t *)p, n / 2);
     }
-    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) return msi::u16(d.c_str() + 3);
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) return tt_utf8_to_u16(d.substr(3));
     return msi::cp_decode(d, 0);
 }
 bool read_file(const ustr &win, std::string &out, DWORD &err)
@@ -2287,6 +2288,8 @@ constexpr INT FLG_ADDREG_BINVALUETYPE = 1, FLG_ADDREG_NOCLOBBER = 2, FLG_ADDREG_
               FLG_ADDREG_KEYONLY = 0x10, FLG_ADDREG_OVERWRITEONLY = 0x20, FLG_ADDREG_TYPE_MULTI_SZ = 0x10000,
               FLG_ADDREG_TYPE_EXPAND_SZ = 0x20000, FLG_ADDREG_TYPE_DWORD = 0x10001, FLG_ADDREG_TYPE_NONE = 0x20001,
               FLG_ADDREG_TYPE_MASK = (INT)0xFFFF0001, FLG_DELREG_KEYONLY_COMMON = 0x2000;
+/* the half of the registry the flags of an AddReg, DelReg or BitReg line name (FLG_*_32BITKEY, FLG_*_64BITKEY); 0: the program's */
+DWORD flg_view(INT flags) { return flags & 0x4000 ? 0x200 /* KEY_WOW64_32KEY */ : flags & 0x1000 ? 0x100 /* KEY_WOW64_64KEY */ : 0; }
 /* one AddReg/DelReg line: root, subkey, value name, flags, data */
 BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
 {
@@ -2306,14 +2309,14 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
     if (tt_SetupGetStringFieldW(c, 3, b, MAX_STRING_LEN, nullptr)) { value = wz(b); have_value = true; }
     INT flags = 0;
     if (!tt_SetupGetIntField(c, 4, &flags)) flags = 0;
-    const DWORD KEY_ALL = 0xF003F;
+    const DWORD KEY_ALL = 0xF003F | flg_view(flags);
     if (del) {
         /* no subkey: the key would be the root itself (HKCU, HKLM, or the caller's HKR key). Windows'
          * setupapi deletes the opened key (NtDeleteKey), which fails on a predefined root; Titania
          * deletes no key at all here, so one malformed line ("HKCU", "HKLM,,") cannot empty a hive.
          * A value named on such a line is deleted from the root, as on Windows. */
         if (sub.empty() && (!have_value || value.empty() || (flags & FLG_DELREG_KEYONLY_COMMON))) return TRUE;
-        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub); return TRUE; }
+        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub, flg_view(flags)); return TRUE; }
         HKEY k;
         if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
         adv<delv_t>("RegDeleteValueW")(k, wc(value));
@@ -2440,6 +2443,171 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
     } while (tt_SetupFindNextLine(&c, &c));
     return TRUE;
 }
+} // namespace
+void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
+namespace {
+WINAPI BOOL tt_SetupCopyOEMInfW(const WCHAR *src, const WCHAR *loc, DWORD media_type, DWORD style, WCHAR *dest, DWORD size, DWORD *req, WCHAR **comp);
+
+/* ---- Ini2Reg, BitReg, CopyINF, ProfileItems as Microsoft documents them. FALSE with the error: a line
+ * could not be carried out */
+
+ustr inf_field(INFCONTEXT *c, DWORD i)
+{
+    WCHAR b[MAX_STRING_LEN + 1];
+    return tt_SetupGetStringFieldW(c, i, b, MAX_STRING_LEN, nullptr) ? wz(b) : ustr();
+}
+BOOL refuse(DWORD e) { set_error(e ? e : ERR_ACCESS_DENIED); return FALSE; }
+/* fn(line) for each line of a section */
+template <class F> void each_line(Inf *h, const ustr &section, F fn)
+{
+    INFCONTEXT c;
+    if (!find_first(h, section, nullptr, &c)) return;
+    do fn(&c); while (tt_SetupFindNextLine(&c, &c));
+}
+/* a path below a directory: no drive and no way up */
+bool stays_below(const ustr &r)
+{
+    if (r.find(u':') != ustr::npos) return false;
+    for (size_t a = 0; a <= r.size();) {
+        size_t e = std::min(r.find_first_of(u"\\/", a), r.size());
+        ustr part = r.substr(a, e - a);
+        if (part.find_first_not_of(u". ") == ustr::npos && part.find(u"..") != ustr::npos) return false;
+        a = e + 1;
+    }
+    return true;
+}
+
+typedef BOOL (WINAPI *wpps_t)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *);
+/* the file a line names: a name alone is in the Windows directory, as for the profile functions; it is
+ * changed only inside drive_c */
+bool ini_file(ustr &f, bool change)
+{
+    f = f.find_first_of(u"\\/:") == ustr::npos ? join(windows_dir(), f) : full_path(f);
+    return !change || in_drive_c(f) || refuse(ERR_ACCESS_DENIED);
+}
+ustr ini_trim(const ustr &s)
+{
+    size_t a = s.find_first_not_of(u" \t"), e = s.find_last_not_of(u" \t");
+    return a == ustr::npos ? ustr() : s.substr(a, e - a + 1);
+}
+ustr ini_key(const ustr &line) { return ini_trim(line.substr(0, line.find(u'='))); }
+ustr ini_value(const ustr &line) { size_t e = line.find(u'='); return e == ustr::npos ? ustr() : ini_trim(line.substr(e + 1)); }
+bool ini_lines(const ustr &file, const ustr &sec, std::vector<ustr> &r)
+{
+    std::vector<WCHAR> b;
+    DWORD n, size = 4096;
+    do {
+        b.assign(size *= 4, 0);
+        n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("GetPrivateProfileSectionW")(wc(sec), b.data(), size, wc(file));
+    } while (n + 2 >= size && size < (64u << 20));
+    if (n + 2 >= size) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+    for (const WCHAR *p = b.data(); *p; p += tt_wcslen(p) + 1) r.push_back(wz(p));
+    return true;
+}
+/* file, section, [key], root, subkey, [flags: 1 delete it from the file, 2 also into a key that is there]. made: the keys of this section */
+BOOL ini2reg_line(INFCONTEXT *c, HKEY def_root, std::set<ustr> &made)
+{
+    ustr file = inf_field(c, 1), sec = inf_field(c, 2), key = inf_field(c, 3), root_name = inf_field(c, 4), sub = inf_field(c, 5);
+    INT flags = 0;
+    if (!tt_SetupGetIntField(c, 6, &flags)) flags = 0;
+    HKEY root = root_key(root_name, def_root), k;
+    if (file.empty() || sec.empty() || !root) return refuse(ERR_INVALID_DATA);
+    std::vector<ustr> lines;
+    if (!ini_file(file, flags & 1) || !ini_lines(file, sec, lines)) return FALSE;
+    if (!key.empty()) std::erase_if(lines, [&](const ustr &l) { return !ieq(ini_key(l), key); });
+    if (lines.empty()) return TRUE;
+    DWORD disp = 0;
+    if (LONG e = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *)>("RegCreateKeyExW")(
+            root, wc(sub), 0, nullptr, 0, 0x20006 /* KEY_WRITE */ | flg_view(flags), nullptr, &k, &disp)) return refuse((DWORD)e);
+    const ustr id = fold(root_name + u"\\" + sub) + (char16_t)flg_view(flags);
+    if (disp == 1 /* REG_CREATED_NEW_KEY */) made.insert(id);
+    LONG e = 0;
+    const bool take = (flags & 2) || made.count(id);
+    for (size_t i = 0; take && !e && i < lines.size(); i++) {
+        ustr v = ini_value(lines[i]);
+        if (v.size() > 1 && (v[0] == u'"' || v[0] == u'\'') && v.back() == v[0]) v = v.substr(1, v.size() - 2);
+        e = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("RegSetValueExW")(k, wc(ini_key(lines[i])), 0, 1, (const BYTE *)v.c_str(), (DWORD)(v.size() + 1) * 2);
+    }
+    adv<LONG (WINAPI *)(HKEY)>("RegCloseKey")(k);
+    if (e) return refuse((DWORD)e);
+    if (take && (flags & 1) && !k32<wpps_t>("WritePrivateProfileStringW")(wc(sec), key.empty() ? nullptr : wc(key), nullptr, wc(file))) return refuse(last_error());
+    return TRUE;
+}
+/* root, [subkey], value, [flags: 1 set the bits, else clear them], mask, index of the byte. The value must be there */
+BOOL bitreg_line(INFCONTEXT *c, HKEY def_root)
+{
+    INT flags = 0, mask = 0, at = -1;
+    if (!tt_SetupGetIntField(c, 4, &flags)) flags = 0;
+    HKEY root = root_key(inf_field(c, 1), def_root), k;
+    if (!root || !tt_SetupGetIntField(c, 5, &mask) || !tt_SetupGetIntField(c, 6, &at) || mask < 0 || mask > 0xFF || at < 0) return refuse(ERR_INVALID_DATA);
+    if (LONG e = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *)>("RegOpenKeyExW")(root, wc(inf_field(c, 2)), 0, 3 /* KEY_QUERY_VALUE | KEY_SET_VALUE */ | flg_view(flags), &k))
+        return refuse((DWORD)e);
+    const ustr name = inf_field(c, 3);
+    std::vector<uint8_t> d;
+    DWORD type = 0;
+    LONG e = tt_reg_nt_query_value(k, name, &type, &d, nullptr);
+    if (!e && (type != 3 /* REG_BINARY */ || (size_t)at >= d.size())) e = ERR_INVALID_DATA;
+    if (!e) {
+        d[(size_t)at] = (uint8_t)(flags & 1 ? d[(size_t)at] | mask : d[(size_t)at] & ~mask);
+        e = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("RegSetValueExW")(k, wc(name), 0, type, d.data(), (DWORD)d.size());
+    }
+    adv<LONG (WINAPI *)(HKEY)>("RegCloseKey")(k);
+    return !e || refuse((DWORD)e);
+}
+/* an entry or a group of the start menu */
+BOOL profile_item(Inf *h, const ustr &sec)
+{
+    INFCONTEXT c;
+    auto line = [&](const char16_t *key) { ustr k = key; return find_first(h, sec, &k, &c); };
+    auto path = [&](const char16_t *key, ustr &out) {   /* dirid, [subdirectory], [file] */
+        INT id = 0;
+        ustr dir;
+        if (!line(key) || !tt_SetupGetIntField(&c, 1, &id) || !dirid_path(h, id, dir)) return false;
+        out = join(join(dir, inf_field(&c, 2)), inf_field(&c, 3));
+        return true;
+    };
+    auto number = [&](const char16_t *key) { INT v = 0; return line(key) && tt_SetupGetIntField(&c, 1, &v) ? v : 0; };
+    if (!line(u"Name")) return TRUE;
+    ustr name = inf_field(&c, 1), sub;
+    INT flags = 0;
+    if (!tt_SetupGetIntField(&c, 2, &flags)) flags = 0;
+    if (name.empty()) return TRUE;
+    INFCONTEXT named = c;
+    const bool group = flags & 4 /* FLG_PROFITEM_GROUP */, del = flags & 2 /* FLG_PROFITEM_DELETE */;
+    if (!group && line(u"SubDir")) sub = inf_field(&c, 1);
+    if (!stays_below(name) || !stays_below(sub)) return refuse(123 /* ERROR_INVALID_NAME */);
+    INT csidl = flags & 1 /* FLG_PROFITEM_CURRENTUSER */ ? 0x02 /* CSIDL_PROGRAMS */ : 0x17 /* CSIDL_COMMON_PROGRAMS */;
+    INT given = 0;
+    if ((flags & 8 /* FLG_PROFITEM_CSIDL */) && tt_SetupGetFieldCount(&named) >= 3 && tt_SetupGetIntField(&named, 3, &given)) csidl = given;
+    ustr base = csidl_dir(csidl);
+    if (base.empty()) return refuse(ERR_PATH_NOT_FOUND);
+    base = join(base, sub);
+    const ustr item = join(base, group ? name : name + u".lnk");
+    if (!in_drive_c(item)) return refuse(ERR_ACCESS_DENIED);
+    if (del) {
+        if (group) k32<BOOL (WINAPI *)(const WCHAR *)>("RemoveDirectoryW")(wc(item));   /* (one that is not empty stays) */
+        else if (exists(item) && !guarded_delete(item)) return FALSE;
+        return TRUE;
+    }
+    if (!make_dirs(group ? item : dir_of(item))) return refuse(last_error());
+    if (!group) {
+        ustr target, dir, icon;
+        if (!path(u"CmdLine", target)) return refuse(E_LINE_NOT_FOUND);
+        if (!path(u"WorkingDir", dir)) dir = dir_of(target);
+        const INT index = number(u"IconIndex");
+        if (!path(u"IconPath", icon) && index) icon = target;
+        tt_lnk l;
+        l.path = wc(target); l.workdir = wc(dir); l.icon = wc(icon); l.icon_index = index; l.hotkey = (WORD)number(u"HotKey");
+        if (line(u"InfoTip")) l.desc = wc(inf_field(&c, 1));
+        const std::vector<uint8_t> img = tt_lnk_build(l);
+        if (DWORD e = tt_save_file(wc(item), img.data(), img.size())) return refuse(e);
+        tt_shortcuts_changed(wc(item));
+    }
+    INT id = 0;
+    if (line(u"DisplayResource") && tt_SetupGetIntField(&c, 2, &id))
+        api<LONG (WINAPI *)(const WCHAR *, const WCHAR *, int)>("shell32", "SHSetLocalizedName")(wc(item), wc(inf_field(&c, 1)), id);
+    return TRUE;
+}
 BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, HKEY key_root, const ustr &src_root, UINT copy_flags,
                      file_cb cb, void *ctx)
 {
@@ -2462,63 +2630,39 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
         tt_SetupCloseFileQueue(q);
         if (!ok) { set_error(e); return FALSE; }
     }
+    /* one of these lines that fails does not keep the rest of the section from being done; the first error is the answer */
+    DWORD first = 0;
+    auto note = [&](BOOL ok) { if (!ok && !first) first = last_error() ?: ERR_ACCESS_DENIED; };
+    auto lines = [&](const char16_t *key, auto fn) {
+        each_value(h, section, key, [&](const ustr &v) { each_line(h, v, [&](INFCONTEXT *c) { note(fn(c)); }); return TRUE; });
+    };
+    std::set<ustr> made;
+    if (flags & SPINST_INI2REG) lines(u"Ini2Reg", [&](INFCONTEXT *c) { return ini2reg_line(c, key_root, made); });
     if (flags & SPINST_REGISTRY) {
         if (!each_value(h, section, u"DelReg", [&](const ustr &v) { return registry_section(h, v, key_root, true); })) return FALSE;
         if (!each_value(h, section, u"AddReg", [&](const ustr &v) { return registry_section(h, v, key_root, false); })) return FALSE;
     }
+    if (flags & SPINST_BITREG) lines(u"BitReg", [&](INFCONTEXT *c) { return bitreg_line(c, key_root); });
     file_cb rcb = (flags & SPINST_REGISTERCALLBACKAWARE) ? cb : nullptr;
     if (flags & SPINST_UNREGSVR)
         if (!each_value(h, section, u"UnregisterDlls", [&](const ustr &v) { return register_section(h, v, true, rcb, ctx); })) return FALSE;
     if (flags & SPINST_REGSVR)
         if (!each_value(h, section, u"RegisterDlls", [&](const ustr &v) { return register_section(h, v, false, rcb, ctx); })) return FALSE;
-    if (flags & SPINST_PROFILEITEMS) {
-        each_value(h, section, u"ProfileItems", [&](const ustr &v) -> BOOL {
-            INFCONTEXT pc;
-            ustr nm, subdir;
-            INT pflags = 0;
-            ustr k = u"Name";
-            if (!find_first(h, v, &k, &pc)) return TRUE;
-            WCHAR b[MAX_PATH_] = {};
-            if (!tt_SetupGetStringFieldW(&pc, 1, b, MAX_PATH_, nullptr) || !*b) return TRUE;
-            nm = wz(b);
-            tt_SetupGetIntField(&pc, 2, &pflags);
-            k = u"SubDir";
-            if (find_first(h, v, &k, &pc) && tt_SetupGetStringFieldW(&pc, 1, b, MAX_PATH_, nullptr)) subdir = wz(b);
-            ustr base = csidl_dir((pflags & 1) ? 0x02 /* CSIDL_PROGRAMS */ : 0x17 /* CSIDL_COMMON_PROGRAMS */);
-            if (!subdir.empty()) base = join(base, subdir);
-            if (pflags & 4 /* FLG_PROFITEM_GROUP */) {
-                ustr grp = join(base, nm);
-                if (in_drive_c(grp)) {
-                    if (pflags & 2 /* FLG_PROFITEM_DELETE */)
-                        k32<BOOL (WINAPI *)(const WCHAR *)>("RemoveDirectoryW")(wc(grp));
-                    else
-                        make_dirs(grp);
-                }
-            } else {
-                ustr lnk = join(base, nm + u".lnk");
-                if (in_drive_c(lnk)) {
-                    if (pflags & 2 /* FLG_PROFITEM_DELETE */) {
-                        guarded_delete(lnk);
-                    } else {
-                        make_dirs(base);
-                        HANDLE fh = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(
-                            wc(lnk), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-                        if (fh != INVALID_HANDLE_VALUE) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(fh);
-                    }
-                }
-            }
+    if (flags & SPINST_PROFILEITEMS) each_value(h, section, u"ProfileItems", [&](const ustr &v) { note(profile_item(h, v)); return TRUE; });
+    if (flags & SPINST_COPYINF) each_value(h, section, u"CopyINF", [&](const ustr &v) {   /* from the INF's directory or one below it */
+            const ustr dir = dir_of(h->path);
+            note(stays_below(v) ? tt_SetupCopyOEMInfW(wc(join(dir, v)), wc(dir), SPOST_PATH, 0, nullptr, 0, nullptr, nullptr) : refuse(ERR_INVALID_PARAMETER));
             return TRUE;
         });
-    }
     if (flags & (SPINST_INIFILES | SPINST_INI2REG | SPINST_LOGCONFIG | SPINST_BITREG | SPINST_COPYINF)) {
-        static const char16_t *const keys[] = { u"UpdateInis", u"UpdateIniFields", u"Ini2Reg", u"LogConf", u"BitReg", u"CopyINF" };
+        static const char16_t *const keys[] = { u"UpdateInis", u"UpdateIniFields", u"LogConf" };
         for (const char16_t *k : keys) {
             INFCONTEXT c; ustr key = k;
             if (find_first(h, section, &key, &c)) TT_FIXME("setupapi: %s directives are not carried out\n", u8(key).c_str());
         }
     }
-    set_error(0);
-    return TRUE;
+    set_error(first);
+    return !first;
 }
 WINAPI BOOL tt_SetupInstallFromInfSectionW(HANDLE owner, void *hinf, const WCHAR *section, UINT flags, HKEY key_root, const WCHAR *src_root,
                                            UINT copy_flags, file_cb cb, void *ctx, HANDLE devinfo, void *devinfo_data)
@@ -4502,7 +4646,7 @@ enum : UINT { FILE_COMPRESSION_NONE = 0, FILE_COMPRESSION_WINLZA = 1, FILE_COMPR
 enum : UINT { SRCINFO_PATH = 1, SRCINFO_TAGFILE = 2, SRCINFO_DESCRIPTION = 3, SRCINFO_FLAGS = 4, SRCINFO_TAGFILE2 = 5 };
 enum : UINT { DPROMPT_SUCCESS = 0, DPROMPT_CANCEL = 1, DPROMPT_SKIPFILE = 2, DPROMPT_BUFFERTOOSMALL = 3, DPROMPT_OUTOFMEMORY = 4 };
 enum : DWORD { IDF_NOSKIP = 0x00000002 };
-enum : DWORD { SPQ_FLAG_VALID = 0x00000007 };
+enum : DWORD { SPQ_FLAG_VALID = 0x0000000F };
 
 #ifdef __x86_64__
 #pragma pack(push, 8)
@@ -5302,7 +5446,8 @@ void install_hinf_section_impl(HANDLE hwnd, const ustr &cmdline)
     bool has_ext = false;
     resolve_actual_section(h, section, nullptr, actual_sec, ext_pos, has_ext);
     ustr src_root = dir_of(full_path(inf_path));
-    UINT flags = SPINST_FILES | SPINST_REGISTRY | SPINST_REGSVR | SPINST_UNREGSVR | SPINST_PROFILEITEMS;
+    UINT flags = SPINST_FILES | SPINST_REGISTRY | SPINST_REGSVR | SPINST_UNREGSVR | SPINST_PROFILEITEMS |
+                 SPINST_INI2REG | SPINST_BITREG | SPINST_COPYINF;
     install_section(hwnd, h, actual_sec, flags, nullptr, src_root, SP_COPY_NEWER_OR_SAME,
                     tt_SetupDefaultQueueCallbackW, ctx);
     auto hisp = inf_of(h);
@@ -8687,21 +8832,37 @@ static WINAPI BOOL tt_SetupUninstallNewlyCopiedInfs(void *q, DWORD flags, void *
     set_error(0);
     return TRUE;
 }
+/* Recorded (win26100 sweep117): a missing file 2, a directory E0000003, no INF E0000100, one without a catalog 87.
+ * shortcut: the catalog an INF names is not looked at, when the store of SetupCopyOEMInf's catalogs is searched (SWR-8) */
+static BOOL verify_inf(const ustr &name)
+{
+    if (name.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    void *h = open_inf(name, INF_STYLE_WIN4, nullptr);
+    if (h == (void *)-1) {
+        const DWORD e = last_error(), a = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW")(wc(name));
+        set_error(a != 0xFFFFFFFFu && (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) ? 0xE0000003u /* ERROR_GENERAL_SYNTAX */ :
+                  e == E_BAD_SECTION_NAME_LINE ? E_WRONG_INF_STYLE /* recorded: a file of "[Vers" */ : e);
+        return FALSE;
+    }
+    bool catalog = false;   /* CatalogFile, or for one system: CatalogFile.NTamd64 */
+    each_line(inf_of(h).get(), u"Version", [&](INFCONTEXT *c) { ustr k = inf_field(c, 0); catalog |= ieq(k.substr(0, k.find(u'.')), u"CatalogFile"); });
+    tt_SetupCloseInfFile(h);
+    set_error(catalog ? 0 : ERR_INVALID_PARAMETER);
+    return catalog;
+}
 static WINAPI BOOL tt_SetupVerifyInfFileW(const WCHAR *inf, void *alt, void *signer_out)
 {
     (void)alt; (void)signer_out;
     ustr s;
-    if (!inf || !probe_wstr_in(inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    set_error(0);
-    return TRUE;
+    if (!inf || !probe_wstr_in(inf, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return verify_inf(s);
 }
 static WINAPI BOOL tt_SetupVerifyInfFileA(const char *inf, void *alt, void *signer_out)
 {
     (void)alt; (void)signer_out;
     ustr s;
-    if (!inf || !probe_astr_in(inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    set_error(0);
-    return TRUE;
+    if (!inf || !probe_astr_in(inf, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return verify_inf(s);
 }
 
 /* PnP driver-protection helpers (5 exports; Win11 26100 DRP semantics) */

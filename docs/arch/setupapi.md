@@ -34,8 +34,9 @@
 - **`SetupInstallFromInfSection`**: `CopyFiles` (sections and `@file`), `DelFiles`, `RenFiles` into
   `[DestinationDirs]`, `DelReg` then `AddReg` (the `FLG_ADDREG_*` types and flags, `HKR` = the
   caller's key), `RegisterDlls`/`UnregisterDlls` (`DllRegisterServer`, `DllInstall`; reported to a
-  `SPINST_REGISTERCALLBACKAWARE` callback). `UpdateInis`, `BitReg`, `ProfileItems` and the like are
-  logged and skipped.
+  `SPINST_REGISTERCALLBACKAWARE` callback). `Ini2Reg`, `BitReg`,
+  `ProfileItems` and `CopyINF`: a line that fails does not stop the rest, the first error is the answer.
+  `UpdateInis`, `UpdateIniFields` and `LogConf` are logged and skipped.
 - `SetupIterateCabinet` (src/cab.cpp, Windows' order of errors), `SetupCopyOEMInf` (`%windir%\inf\oem<n>
   .inf`, an identical file reused, the catalog into `catroot`), `SetupRegisterOsComponent` and its query
   and removal (the exception-package registry under `HKLM\SYSTEM\...\Setup\Exception Components`),

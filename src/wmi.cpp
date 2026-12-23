@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <new>
+#include <set>
 #include <cpuid.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -280,7 +281,7 @@ static const char *primary_key_prop(const std::string &cls)
         ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
         ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
         ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity") ||
-        ieq(cls, "Win32_Printer"))
+        ieq(cls, "Win32_Printer") || ieq(cls, "Win32_Bus"))
         return "DeviceID";
     if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_PhysicalMemory") ||
         ieq(cls, "Win32_PhysicalMemoryArray") || ieq(cls, "Win32_SystemEnclosure"))
@@ -308,7 +309,7 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
         ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
         ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
         ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity") ||
-        ieq(cls, "Win32_Printer"))
+        ieq(cls, "Win32_Printer") || ieq(cls, "Win32_Bus"))
         return ieq(name, "DeviceID");
     if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_PhysicalMemoryArray") ||
         ieq(cls, "Win32_SystemEnclosure"))
@@ -343,6 +344,7 @@ static const struct { const char *cls, *chain; } kWmiDerivation[] = {
     { "Win32_OperatingSystem", "CIM_OperatingSystem CIM_LogicalElement CIM_ManagedSystemElement" },
     { "Win32_Processor", "CIM_Processor CIM_LogicalDevice CIM_LogicalElement CIM_ManagedSystemElement" },
     { "Win32_ComputerSystem", "CIM_UnitaryComputerSystem CIM_ComputerSystem CIM_System CIM_LogicalElement CIM_ManagedSystemElement" },
+    { "Win32_Bus", "CIM_LogicalDevice CIM_LogicalElement CIM_ManagedSystemElement" },
     { "Win32_Process", "CIM_Process CIM_LogicalElement CIM_ManagedSystemElement" },
     { "Win32_LogicalDisk", "CIM_LogicalDisk CIM_StorageExtent CIM_LogicalDevice CIM_LogicalElement CIM_ManagedSystemElement" },
 };
@@ -1578,6 +1580,41 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
         add_s(o, "SystemName", comp);
         out.push_back(std::move(o));
+    } else if (ieq(cls, "Win32_Bus")) {   /* (win26100 RUN16 C: the ACPI bus, then each PCI bus as segment << 8 | bus) */
+        std::set<unsigned> pci;
+        if (DIR *d = opendir(tt_fp::host_path("/sys/bus/pci/devices").c_str())) {
+            unsigned seg, bus;
+            while (dirent *e = readdir(d)) if (sscanf(e->d_name, "%x:%x:", &seg, &bus) == 2) pci.insert(seg << 8 | bus);
+            closedir(d);
+        }
+        const std::string comp = hostname_upper();
+        auto emit = [&](const char *id, unsigned num, int type) {
+            object o; o.cls = "Win32_Bus";
+            add_null(o, "Availability", CIM_UINT16);
+            add_i(o, "BusNum", num);
+            add_i(o, "BusType", type);
+            add_s(o, "Caption", "Bus");
+            add_null(o, "ConfigManagerErrorCode", CIM_UINT32);
+            add_null(o, "ConfigManagerUserConfig", CIM_BOOLEAN);
+            add_s(o, "CreationClassName", "Win32_Bus");
+            add_s(o, "Description", "Bus");
+            add_s(o, "DeviceID", id + std::to_string(num));
+            add_null(o, "ErrorCleared", CIM_BOOLEAN);
+            add_null(o, "ErrorDescription");
+            add_null(o, "InstallDate", CIM_DATETIME);
+            add_null(o, "LastErrorCode", CIM_UINT32);
+            add_s(o, "Name", "Bus");
+            add_null(o, "PNPDeviceID");
+            add_null(o, "PowerManagementCapabilities", CIM_UINT16 | CIM_FLAG_ARRAY);
+            add_null(o, "PowerManagementSupported", CIM_BOOLEAN);
+            add_null(o, "Status");
+            add_null(o, "StatusInfo", CIM_UINT16);
+            add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+            add_s(o, "SystemName", comp);
+            out.push_back(std::move(o));
+        };
+        emit("ACPIBus_BUS_", 0, 17);
+        for (unsigned num : pci) emit("PCI_BUS_", num, 5);
     } else if (ieq(cls, "Win32_TimeZone")) {
         struct WMI_TZI {
             LONG Bias; WCHAR StandardName[32]; WORD StandardDate[8]; LONG StandardBias;
@@ -4797,7 +4834,7 @@ public:
         DWORD pid = process_id_of(target);
         return !pid || tt_system_process(pid);
     }
-    HRESULT exec_method_impl(BSTR path, BSTR method, IWbemClassObject *in_params, ClassObject **out_co)
+    HRESULT exec_method_impl(BSTR path, BSTR method, IWbemContext *ctx, IWbemClassObject *in_params, ClassObject **out_co)
     {
         *out_co = nullptr;
         if (in_params && !tt_probe_com_iface(in_params, 5, true)) return WBEM_E_INVALID_PARAMETER;
@@ -4940,35 +4977,44 @@ public:
                     valname.assign((const char16_t *)v.bstrVal);
                 tt_VariantClear(&v);
             }
+            DWORD view = 0;   /* the half of the registry the caller asked for (__ProviderArchitecture); else the program's */
+            if (ctx && tt_probe_com_iface(ctx, 10, true)) {
+                VARIANT v;
+                HRESULT ghr;
+                tt_VariantInit(&v);
+                { tt::AppCall app; ghr = ctx->GetValue((const WCHAR *)u"__ProviderArchitecture", 0, &v); }
+                if (SUCCEEDED(ghr) && (v.vt == VT_I4 || v.vt == VT_UI4)) view = v.ulVal == 32 ? 0x200 /* KEY_WOW64_32KEY */ : v.ulVal == 64 ? 0x100 /* KEY_WOW64_64KEY */ : 0;
+                tt_VariantClear(&v);
+            }
             bool valid_hdef = (hdef >= 0x80000000u && hdef <= 0x80000005u);
             HANDLE root = valid_hdef ? (HANDLE)(intptr_t)(int32_t)hdef : nullptr;
             using rck_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-            using rdk_t = LONG (WINAPI *)(HANDLE, const WCHAR *);
+            using rdk_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD);
             using rok_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
             using rqv_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
             using rcls_t = LONG (WINAPI *)(HANDLE);
             auto pRck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-            auto pRdk = (rdk_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+            auto pRdk = (rdk_t)tt_builtin_lookup("advapi32", "RegDeleteKeyExW");
             auto pRok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
             auto pRqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
             auto pRcls = (rcls_t)tt_builtin_lookup("advapi32", "RegCloseKey");
             if (ieq(m, "CreateKey")) {
                 HANDLE hk = nullptr;
-                LONG rc = !valid_hdef ? 6 : (pRck ? pRck(root, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20019u /* KEY_READ */ | 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) : 1);
+                LONG rc = !valid_hdef ? 6 : (pRck ? pRck(root, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20019u /* KEY_READ */ | 0x20006u /* KEY_WRITE */ | view, nullptr, &hk, nullptr) : 1);
                 if (rc == 0 && hk && pRcls) pRcls(hk);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
                 *out_co = new (std::nothrow) ClassObject(std::move(out));
                 return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
             if (ieq(m, "DeleteKey")) {
-                LONG rc = !valid_hdef ? 6 : (pRdk ? pRdk(root, (const WCHAR *)subkey.c_str()) : 1);
+                LONG rc = !valid_hdef ? 6 : (pRdk ? pRdk(root, (const WCHAR *)subkey.c_str(), view, 0) : 1);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
                 *out_co = new (std::nothrow) ClassObject(std::move(out));
                 return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
             if (ieq(m, "EnumKey")) {
                 HANDLE hk = nullptr;
-                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */ | view, &hk) : 1);
                 std::vector<std::string> names;
                 if (rc == 0 && hk) {
                     std::vector<std::u16string> subs;
@@ -4984,7 +5030,7 @@ public:
             }
             if (ieq(m, "EnumValues")) {
                 HANDLE hk = nullptr;
-                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */ | view, &hk) : 1);
                 std::vector<std::string> names;
                 std::vector<int32_t> types;
                 if (rc == 0 && hk) {
@@ -5011,7 +5057,7 @@ public:
                 ieq(m, "GetDWORDValue") || ieq(m, "GetQWORDValue") ||
                 ieq(m, "GetBinaryValue") || ieq(m, "GetMultiStringValue")) {
                 HANDLE hk = nullptr;
-                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */ | view, &hk) : 1);
                 DWORD vtype = 0, cb = 0;
                 std::vector<BYTE> data;
                 if (rc == 0 && hk && pRqv) {
@@ -5312,7 +5358,7 @@ public:
         target->Release();
         return WBEM_E_METHOD_NOT_IMPLEMENTED;
     }
-    HRESULT WINAPI ExecMethod(BSTR path, BSTR method, LONG flags, IWbemContext *, IWbemClassObject *in_params, IWbemClassObject **out, IWbemCallResult **res) override
+    HRESULT WINAPI ExecMethod(BSTR path, BSTR method, LONG flags, IWbemContext *ctx, IWbemClassObject *in_params, IWbemClassObject **out, IWbemCallResult **res) override
     {
         if (out) *out = nullptr;
         if (res) *res = nullptr;
@@ -5320,7 +5366,7 @@ public:
         if (!path || !method || !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
             return WBEM_E_INVALID_PARAMETER;
         ClassObject *co = nullptr;
-        HRESULT hr = exec_method_impl(path, method, in_params, &co);
+        HRESULT hr = exec_method_impl(path, method, ctx, in_params, &co);
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
         if (semisync) {
             *res = new (std::nothrow) CallResult(hr, co, nullptr);
@@ -5331,7 +5377,7 @@ public:
         else if (co) co->Release();
         return hr;
     }
-    HRESULT WINAPI ExecMethodAsync(BSTR path, BSTR method, LONG, IWbemContext *, IWbemClassObject *in_params, IWbemObjectSink *sink) override
+    HRESULT WINAPI ExecMethodAsync(BSTR path, BSTR method, LONG, IWbemContext *ctx, IWbemClassObject *in_params, IWbemObjectSink *sink) override
     {
         size_t plen = 0, mlen = 0;
         if (!sink || !tt_probe_com_iface(sink, 5, true) || !path || !method ||
@@ -5339,7 +5385,7 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         if (in_params && !tt_probe_com_iface(in_params, 5, true)) return WBEM_E_INVALID_PARAMETER;
         ClassObject *co = nullptr;
-        HRESULT hr = exec_method_impl(path, method, in_params, &co);
+        HRESULT hr = exec_method_impl(path, method, ctx, in_params, &co);
         { tt::AppCall app; sink->AddRef(); }
         if (SUCCEEDED(hr) && co) {
             IWbemClassObject *obj = co;
