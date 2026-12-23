@@ -32,9 +32,9 @@ static int talk(const WCHAR *pkg, const Way *w, CtxtHandle *c, CtxtHandle *s)
     CALL(AcquireCredentialsHandleW(NULL, (WCHAR *)pkg, SECPKG_CRED_OUTBOUND, NULL, self_ ? NULL : &id, NULL, NULL, &cc, &ts)); if (g_ret) { SAY("client_credentials=%08lX ", (DWORD)g_ret); return 0; } CALL(AcquireCredentialsHandleW(NULL, (WCHAR *)pkg, SECPKG_CRED_INBOUND, NULL, NULL, NULL, NULL, &sc, &ts)); if (g_ret) { SAY("server_credentials=%08lX ", (DWORD)g_ret); return 0; }
     for (i = 0; i < 6; i++) {
         SecBuffer in = { n[1], SECBUFFER_TOKEN, t[1] }, out = { sizeof t[0], SECBUFFER_TOKEN, t[0] }; SecBufferDesc di = { SECBUFFER_VERSION, 1, &in }, d = { SECBUFFER_VERSION, 1, &out }; char k[30];
-        if (r) { at = 0; CALL(InitializeSecurityContextW(&cc, fc ? NULL : c, (WCHAR *)target_, w->isc, 0, SECURITY_NATIVE_DREP, fc ? NULL : &di, 0, fc ? c : NULL, &d, &at, &ts)); r = (LONG)g_ret; fc = FALSE; n[0] = out.cbBuffer; SAY("Initialize=%08lX/%lX ", (DWORD)r, at); if (r < 0) return 0; sprintf(k, "client"); if (n[0]) flags_in(k, t[0], n[0]); }
+        if (r) { at = 0; CALL(InitializeSecurityContextW(&cc, fc ? NULL : c, (WCHAR *)target_, w->isc, 0, SECURITY_NATIVE_DREP, fc ? NULL : &di, 0, c /* always: without it Windows writes to 0 */, &d, &at, &ts)); r = (LONG)g_ret; fc = FALSE; n[0] = out.cbBuffer; SAY("Initialize=%08lX/%lX ", (DWORD)r, at); if (r < 0) return 0; sprintf(k, "client"); if (n[0]) flags_in(k, t[0], n[0]); }
         if (!q && !n[0]) break;
-        if (q) { SecBuffer in2 = { n[0], SECBUFFER_TOKEN, t[0] }, out2 = { sizeof t[1], SECBUFFER_TOKEN, t[1] }; SecBufferDesc di2 = { SECBUFFER_VERSION, 1, &in2 }, d2 = { SECBUFFER_VERSION, 1, &out2 }; at = 0; CALL(AcceptSecurityContext(&sc, fs ? NULL : s, &di2, w->asc, SECURITY_NATIVE_DREP, fs ? s : NULL, &d2, &at, &ts)); q = (LONG)g_ret; fs = FALSE; n[1] = out2.cbBuffer; SAY("Accept=%08lX/%lX ", (DWORD)q, at); if (q < 0) return 0; if (n[1]) flags_in("server", t[1], n[1]); }
+        if (q) { SecBuffer in2 = { n[0], SECBUFFER_TOKEN, t[0] }, out2 = { sizeof t[1], SECBUFFER_TOKEN, t[1] }; SecBufferDesc di2 = { SECBUFFER_VERSION, 1, &in2 }, d2 = { SECBUFFER_VERSION, 1, &out2 }; at = 0; CALL(AcceptSecurityContext(&sc, fs ? NULL : s, &di2, w->asc, SECURITY_NATIVE_DREP, s, &d2, &at, &ts)); q = (LONG)g_ret; fs = FALSE; n[1] = out2.cbBuffer; SAY("Accept=%08lX/%lX ", (DWORD)q, at); if (q < 0) return 0; if (n[1]) flags_in("server", t[1], n[1]); }
         if (!r && !q) break;
     }
     return !r && !q;
@@ -63,5 +63,5 @@ static void grp_logon(int arg)
     static const DWORD ty[] = { 2, 3, 8 }; DWORD mn = MAX_COMPUTERNAME_LENGTH + 1; int d, t; (void)arg; if (!throwaway()) { if (CASE("all")) SKIPROW("not_on_a_throw_away_machine"); return; } GetComputerNameW(machine_, &mn);
     for (d = 0; d < 3; d++) for (t = 0; t < 3; t++) if (CASE("domain_%s.type_%lu", d == 0 ? "dot" : d == 1 ? "machine" : "none", ty[t])) { HANDLE h = NULL; o_[0] = 0; account(1); CALL(LogonUserW(user_, d == 0 ? L"." : d == 1 ? machine_ : NULL, pass_, ty[t], 0, &h)); { ULONG_PTR ret = (ULONG_PTR)g_ret; DWORD err = g_err; if (h) CloseHandle(h); account(0); g_ret = (LONG_PTR)ret; g_err = err; } ROW("%s", o_); }
 }
-static const Group groups[] = { { "ntlm", grp_ntlm, 0, 0, 40000 }, { "self", grp_ntlm, 1, 0, 40000 } };
+static const Group groups[] = { /* "ntlm" (grp_ntlm, 0) was asked by push 21 */ { "self", grp_ntlm, 1, 0, 60000 } };
 int main(int argc, char **argv) { (void)guarded; (void)grp_logon; (void)grp_env; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440ntlm"); }

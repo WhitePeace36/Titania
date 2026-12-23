@@ -21,6 +21,9 @@ static volatile LONG r_n; static volatile DWORD r_flags; static CONTEXT *r_ctx; 
 static LONG CALLBACK r_veh(EXCEPTION_POINTERS *e) { DWORD c = e->ExceptionRecord->ExceptionCode; if (c != 0xE0001440 && c != 0xC0000005) return EXCEPTION_CONTINUE_SEARCH; if (!r_n++) { r_flags = e->ContextRecord->ContextFlags; r_same = e->ContextRecord == r_ctx; } return c == 0xC0000005 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_CONTINUE_EXECUTION; }
 static void r_end(void) { SAY(" handler_calls=%ld ContextFlags_in_the_handler=%lX%s the_handler_got_the_same_CONTEXT=%d", r_n, r_flags, r_flags & 0x40 ? "(40h_set)" : "", r_same); put_row(); NEXT_PROCESS(); }
 static NOINL void WINAPI landing(void) { SAY("went_on_where_the_context_says"); r_end(); }
+#if defined _MSC_VER && defined _M_IX86
+#pragma optimize("y", off)     /* RtlCaptureContext reads the caller's frame through ebp */
+#endif
 static NOINL void r_go(int how)
 {
     static BYTE raw[16384 + 64]; BYTE other[65536] /* on the real stack: the code that writes the row probes against StackLimit */; BYTE *buf = (BYTE *)(((ULONG_PTR)raw + 63) & ~(ULONG_PTR)63); EXCEPTION_RECORD rec; LONG st; DWORD want, n = 16384; BYTE *top = (BYTE *)(((ULONG_PTR)other + sizeof other - 4096) & ~(ULONG_PTR)63); CONTEXT *c = (CONTEXT *)buf;
@@ -39,6 +42,9 @@ static NOINL void r_go(int how)
 #endif
     memset(&rec, 0, sizeof rec); rec.ExceptionCode = 0xE0001440; st = raise(&rec, c, TRUE); SAY("the_call_came_back_with=%08lX", st); r_end();
 }
+#if defined _MSC_VER && defined _M_IX86
+#pragma optimize("", on)
+#endif
 static void grp_raise(int arg)
 {
     static const char *const nm[] = { "NtRaiseException.flags_as_captured", "NtRaiseException.with_40h.CC_behind_the_CONTEXT", "NtRaiseException.with_40h.zeros_behind_the_CONTEXT", "NtRaiseException.with_40h.made_by_InitializeContext", "RaiseException", "access_violation" }; int i; (void)arg; AddVectoredExceptionHandler(1, r_veh);
@@ -89,5 +95,7 @@ static void grp_phys(int arg)
     typedef LONG(WINAPI *ax_t)(HANDLE, void **, SIZE_T *, ULONG, ULONG, void *, ULONG); ax_t f = (ax_t)GET(g_nt, "NtAllocateVirtualMemoryEx"); (void)arg;
     for (i = 0; i < 6; i++) if (CASE("NtAllocateVirtualMemoryEx.%s", c[i].n)) { void *p = NULL, *q; SIZE_T z = 0x20000; LONG st; MEMORY_BASIC_INFORMATION m; o_[0] = 0; memset(&m, 0, sizeof m); if (c[i].over) { st = f(GetCurrentProcess(), &p, &z, 0x2000 | 0x40000, PAGE_NOACCESS, NULL, 0); SAY("placeholder=%08lX ", st); } q = p; z = 0x20000; st = f(GetCurrentProcess(), &q, &z, c[i].type, PAGE_READWRITE, NULL, 0); SAY("status=%08lX address=%s size=%llX", st, q == p ? "kept" : q ? "set" : "zero", (unsigned long long)z); if (q) { VirtualQuery(q, &m, sizeof m); SAY(" | VirtualQuery: State=%lX Protect=%lX AllocationProtect=%lX Type=%lX RegionSize=%llX", m.State, m.Protect, m.AllocationProtect, m.Type, (unsigned long long)m.RegionSize); } g_ret = st; g_exc = 0; ROWST("%s", o_); NEXT_PROCESS(); }
 }
+#ifndef Q264_PART     /* sweep272_oracle.c takes make() and the group raise */
 static const Group groups[] = { { "teb", grp_teb, 0, 0, 10000 }, { "out", grp_out, 0, 0, 25000 }, { "phys", grp_phys, 0, 0, 10000 }, { "raise", grp_raise, 0, 0, 15000 } };
 int main(int argc, char **argv) { (void)guarded; (void)grp_env; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440core4"); }
+#endif

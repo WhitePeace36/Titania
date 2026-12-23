@@ -12,6 +12,7 @@ static volatile LONG z_bye;       /* close_notify: 0 no answer, 1 answered, conn
 static volatile LONG z_refuse;    /* binds from this one on get 49; 0 never */
 static volatile LONG z_notice;    /* StartTLS: 1 a notice of disconnection, 2 the notice and the end */
 static volatile LONG z_slow;      /* a bind: 1 answered after a second, 2 the end after a second */
+static volatile LONG z_drop;      /* so many of the next compares get the end of the connection in place of an answer */
 static int z_port2;        /* not 0: B is this port of 127.0.0.1 */
 static volatile LONG z_binds; static LONG z_conns[2];
 typedef struct { Srv *v; SOCKET s; int b; } ZStart;
@@ -34,7 +35,7 @@ again:
         idn = m[1]; op = m[2 + idn]; q = m + 2;
         switch (op) {
         case 0x60: { LONG n = InterlockedIncrement(&z_binds); int no_ = z_refuse && n >= z_refuse; ynote(v, " %s:bind_%s%s%s", no, has_text(m, len, "secret") ? "PASSWORD" : has_text(m, len, "first") && !has_text(m, len, "SPNEGO") ? "first" : has_text(m, len, "EXTERNAL") ? "EXTERNAL" : has_text(m, len, "SPNEGO") ? "SPNEGO" : has_text(m, len, "NTLM") ? "NTLM" : "anonymous", how, no_ ? "_refused_with_49" : ""); if (z_slow) Sleep(1000); if (z_slow == 2) { ynote(v, " %s:the_server_closes", no); free(m); e = 0; goto out; } answer(&c, q, idn, 0x61, (BYTE)(no_ ? 49 : 0), 0); break; }
-        case 0x42: ynote(v, " %s:unbind%s", no, how); break; case 0x63: ynote(v, " %s:search%s", no, how); if (!v->hold) answer(&c, q, idn, 0x65, 0, 0); break; case 0x6E: ynote(v, " %s:compare%s", no, how); answer(&c, q, idn, 0x6F, 6, 0); break; case 0x50: ynote(v, " %s:abandon%s", no, how); break;
+        case 0x42: ynote(v, " %s:unbind%s", no, how); break; case 0x63: ynote(v, " %s:search%s", no, how); if (!v->hold) answer(&c, q, idn, 0x65, 0, 0); break; case 0x6E: ynote(v, " %s:compare%s", no, how); if (z_drop > 0) { InterlockedDecrement(&z_drop); ynote(v, " %s:the_server_closes", no); free(m); e = 0; goto out; } answer(&c, q, idn, 0x6F, 6, 0); break; case 0x50: ynote(v, " %s:abandon%s", no, how); break;
         case 0x77: ynote(v, " %s:%s%s", no, has_text(m, len, oid) ? "StartTLS" : "extended", how); if (v->mode == X_SILENT) break;
             if (z_notice) { static const BYTE nt[] = { 0x30, 0x24, 2, 1, 0, 0x78, 0x1F, 10, 1, 52, 4, 0, 4, 0, 0x8A, 0x16, '1', '.', '3', '.', '6', '.', '1', '.', '4', '.', '1', '.', '1', '4', '6', '6', '.', '2', '0', '0', '3', '6' }; wr(&c, nt, sizeof nt); ynote(v, " %s:notice_of_disconnection_sent", no); if (z_notice == 2) { free(m); e = 0; goto out; } break; }
             answer(&c, q, idn, 0x78, v->mode == X_REFUSE ? 2 : 0, 0); if (v->mode == X_REFUSE) break; { char f = 0; int r = recv(c.s, &f, 1, MSG_PEEK); if (r <= 0) { free(m); e = 0; goto out; } if (f != 0x16) { ynote(v, " %s:no_hello_but_byte_%02X", no, (BYTE)f); break; } } e = tls_on(&c); ynote(v, " %s:%s", no, e == 1 ? "tls" : "no_tls_hello"); if (!e) { free(m); goto out; } break;

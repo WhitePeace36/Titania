@@ -24,12 +24,35 @@ static void z_failed(Case_ *c)
     WCHAR *n = (WCHAR *)L"127.0.0.1"; c->ld = ldap_initW((WCHAR *)L"127.0.0.3", (ULONG)c->v.port); y_options(c); if (c->a == 1) STEP("StartTLS", y_tls(c)); else if (c->a == 2) STEP("ldap_connect", ldap_connect(c->ld, NULL)); else STEP("bind", y_bind(c, L"first"));
     STEP("set_LDAP_OPT_HOST_NAME", ldap_set_optionW(c->ld, LDAP_OPT_HOST_NAME, &n)); say(c, " LdapGetLastError=%lu", LdapGetLastError()); y_name_now(c); y_after(c, c->b); y_name_now(c);
 }
+/* 327 a: a session without a bind is lost twice. a: how it begins (y_any), b: 0 compare, 1 search */
+static ULONG y_find(Case_ *c) { LDAPMessage *res = NULL; return ldap_search_sW(c->ld, (PWCHAR)L"o=q", LDAP_SCOPE_BASE, (PWCHAR)L"(objectClass=*)", NULL, 0, &res); }
+static void z_second(Case_ *c)
+{
+    const char *n = c->b ? "search" : "compare";
+#define OP() STEP(n, c->b ? y_find(c) : y_cmp(c))
+    y_open(c, 0); STEP(hn[c->a], y_any(c, c->a)); z_lose(c); OP(); z_lose(c); OP(); OP(); STEP("bind", y_bind(c, L"first")); OP();
+}
+/* 327 b: a second loss behind a bind of the program */
+static void z_bound_again(Case_ *c)
+{
+    y_open(c, 0); y_auto(c, c->a); STEP("bind", y_bind(c, L"secret")); z_lose(c); STEP("bind", y_bind(c, L"secret")); STEP("bind", y_bind(c, L"secret")); z_lose(c);
+    STEP("compare", y_cmp(c)); STEP("compare", y_cmp(c)); STEP("bind", y_bind(c, L"first")); STEP("compare", y_cmp(c));
+}
+/* 327 c: a call hears the loss. b & 1: a waiting ldap_result, else a compare that gets no answer; b & 2: it is the second loss */
+static DWORD WINAPI z_lose_soon(void *p) { Sleep(500); lose(p); return 0; }
+static void z_heard(Case_ *c)
+{
+    y_open(c, 0); y_auto(c, c->a); STEP("bind", y_bind(c, L"secret")); if (c->b & 2) { z_lose(c); STEP("compare", y_cmp(c)); }
+    if (c->b & 1) { ULONG id; LDAPMessage *res = NULL; struct l_timeval t = { 3, 0 }; HANDLE h; c->v.hold = 1; id = y_search(c); h = CreateThread(NULL, 0, z_lose_soon, c, 0, NULL); STEP("ldap_result", ldap_result(c->ld, id, LDAP_MSG_ALL, &t, &res)); say(c, " LdapGetLastError=%lu", LdapGetLastError()); WaitForSingleObject(h, 5000); c->v.hold = 0; }
+    else { z_drop = 1; STEP("compare_without_an_answer", y_cmp(c)); }
+    STEP("compare", y_cmp(c)); STEP("compare", y_cmp(c)); STEP("bind", y_bind(c, L"first")); STEP("compare", y_cmp(c));
+}
 #define F2(n, a) { "set_name.after_a_failed_" n ".bind", z_failed, a, 1 }, { "set_name.after_a_failed_" n ".compare", z_failed, a, 0 }
 #define N3(n, b) { "set_name." n ".bind.AUTO_RECONNECT_default", z_set_name, 0, b * 10 + 1 }, { "set_name." n ".compare.AUTO_RECONNECT_default", z_set_name, 0, b * 10 }, { "set_name." n ".bind.AUTO_RECONNECT_off", z_set_name, 2, b * 10 + 1 }
 #define L4(n, b) { "list.two_addresses." n, z_list, 0, b }, { "list.two_ports." n, z_list, 1, b }
-static Case_ zcases[] = {      /* (push 23 had set_name.* and list.*, here in the comments; push 25 the rest) */
-    /* N3("never_connected", 0), N3("ldap_connect_then_lost", 1), N3("bound_then_lost", 2), N3("StartTLS_bound_then_lost", 3), N3("bound_lost_and_a_bind_that_fails", 4), N3("bound_lost_compared_lost_again", 5),
-     * L4("bind", 0), L4("StartTLS_bind", 1), L4("StartTLS_bind_stop", 3), L4("A_first.bind", 4), L4("A_first.StartTLS_bind_stop", 7), */
-    N3("bound_then_lost", 2), L4("bind", 0), L4("B_listens_before_the_loss.bind", 8), L4("B_listens_before_the_loss.StartTLS_bind", 9), L4("B_listens_before_the_loss.StartTLS_bind_stop", 11), L4("B_listens_before_the_loss.A_first.bind", 12),
-    F2("bind", 0), F2("StartTLS", 1), F2("ldap_connect", 2),
+#define A3(n, f, b) { n ".AUTO_RECONNECT_default", f, 0, b }, { n ".AUTO_RECONNECT_on", f, 1, b }, { n ".AUTO_RECONNECT_off", f, 2, b }
+static Case_ zcases[] = {      /* (set_name.*, list.* and set_name.after_a_failed_*: pushes 23 and 25) */
+    { "second_loss.not_bound.compare", z_second, 4, 0 }, { "second_loss.not_bound.search", z_second, 4, 1 }, { "second_loss.bound_anonymously.compare", z_second, 3, 0 }, { "second_loss.bound_anonymously.search", z_second, 3, 1 }, { "second_loss.bound_EXTERNAL.compare", z_second, 1, 0 }, { "second_loss.bound_EXTERNAL.search", z_second, 1, 1 },
+    A3("second_loss.behind_a_new_bind", z_bound_again, 0), A3("heard.compare.first_loss", z_heard, 0), A3("heard.compare.second_loss", z_heard, 2), A3("heard.ldap_result.first_loss", z_heard, 1), A3("heard.ldap_result.second_loss", z_heard, 3),
+    L4("B_listens_before_the_loss.StartTLS_bind", 25 /* 9, but 9 tells z_case that nobody listens at A */), F2("bind", 0),
 };

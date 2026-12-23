@@ -264,8 +264,10 @@ static void grp_tool(int arg)
     }
 }
 
+#ifndef Q173_PART     /* sweep273_oracle.c takes the controls */
 static const Group groups[] = {
     { "wrap", grp_wrap, 0, 0, 20000 }, { "wrap", grp_wrap, 1, 0, 20000 }, { "list", grp_list, 0, 0, 15000 }, { "list", grp_list, 1, 0, 15000 },
     { "text", grp_text, 0, 0, 15000 }, { "tool", grp_tool, 0, 0, 15000 }, { "tool", grp_tool, 1, 0, 15000 },
 };
 int main(int argc, char **argv) { return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440ctl"); }
+#endif

@@ -59,5 +59,7 @@ static void grp_ended(int arg)
         static Copy c; HANDLE t; char o[1500] = ""; if (!p_up(&c, k, pl, tr)) { SAY("copy=%08lX", (unsigned long)c.copy); SKIPROW("the_copy_does_not_come_to_the_object"); NEXT_PROCESS(); } TerminateThread(c.t, 7); WaitForSingleObject(c.t, 2000); t = CreateThread(NULL, 0, p_op, &c, 0, NULL); if (WaitForSingleObject(t, 700)) SAY("never_ends"); else { SAY("result=%08lX", (unsigned long)c.op); name_class(c.a, "source", o, sizeof o); SAY(" source{"); tree(c.a, o, sizeof o, 0); SAY("}"); } g_ret = c.op; g_exc = 0; ROWST("%s", o); NEXT_PROCESS();
     }
 }
+#ifndef Q256_PART     /* sweep271_oracle.c takes the copies */
 static const Group groups[] = { { "inside", grp_inside, 0, 0, 20000 }, { "during", grp_during, 0, 0, 35000 }, { "ended", grp_ended, 0, 0, 30000 } };
 int main(int argc, char **argv) { (void)guarded; (void)grp_env; (void)grp_storage; (void)grp_half; (void)grp_stream; (void)grp_full; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440copies2"); }
+#endif
