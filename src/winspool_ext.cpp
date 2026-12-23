@@ -3419,6 +3419,17 @@ static WINAPI BOOL spl_GetFormW(HANDLE h, LPWSTR name, DWORD lvl, LPBYTE buf, DW
     auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD)>("GetFormW");
     return fn ? fn(h, name, lvl, buf, cb, need) : FALSE;
 }
+/* Windows' spoolss hands the server's name to RPC unread: an unreadable one raises (own-tests wave_869:398, x64;
+ * 32-bit Windows has no spoolss.dll) */
+static WINAPI BOOL spl_GetPrinterDriverDirectoryW(LPWSTR srv, LPWSTR env, DWORD lv, BYTE *buf, DWORD cb, DWORD *need)
+{
+    if (srv && !tt_mem_readable(srv, sizeof *srv)) {
+        if (TT_64) tt_raise_av(false, srv);
+        else tt_set_last_error(ERR_INVALID_PRN_NAME_);
+        return FALSE;
+    }
+    return tt_GetPrinterDriverDirectoryW(srv, env, lv, buf, cb, need);
+}
 static WINAPI BOOL spl_GetPrinterW(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
 {
     auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD)>("GetPrinterW");
@@ -5316,7 +5327,7 @@ TT_EXPORTS("spoolss", spoolss_mod,
     { "GetPrintProcessorDirectoryW", (void *)tt_GetPrintProcessorDirectoryW },
     { "GetPrinterDataExW", (void *)tt_GetPrinterDataExW },
     { "GetPrinterDataW", (void *)tt_GetPrinterDataW },
-    { "GetPrinterDriverDirectoryW", (void *)tt_GetPrinterDriverDirectoryW },
+    { "GetPrinterDriverDirectoryW", (void *)spl_GetPrinterDriverDirectoryW },
     { "GetPrinterDriverExW", (void *)spl_GetPrinterDriverExW },
     { "GetPrinterDriverW", (void *)spl_GetPrinterDriverW },
     { "GetPrinterW", (void *)spl_GetPrinterW },
