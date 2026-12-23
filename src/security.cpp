@@ -9,6 +9,7 @@
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "security_internal.h"
+#include "util/as_process.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/sid.h"
@@ -51,6 +52,7 @@ bool tt_elevated = !uac_on();
 bool tt_sec_limited;   /* see tt_access_limited (titania.h) */
 __thread bool tt_spawn_elevate;
 __thread bool tt_spawn_deelevate;
+__thread unsigned tt_as_process;
 
 /* the requestedExecutionLevel of a manifest: -1 none, 0 asInvoker, 1 highestAvailable, 2 requireAdministrator */
 int tt_manifest_run_level(const char *m, size_t len)
@@ -321,6 +323,7 @@ pthread_mutex_t imp_lock = PTHREAD_MUTEX_INITIALIZER;
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */
 {
     if (!t || !__atomic_load_n(&t->imp_token, __ATOMIC_ACQUIRE)) return nullptr;
+    if (tt_as_process && t == tt_current()) return nullptr;   /* util/as_process.h */
     tt::ScopedLock l(imp_lock);
     token *k = (token *)t->imp_token;
     if (k) token_ref(k);
@@ -507,22 +510,6 @@ void *put_sid(out_buf &o, const sid_buf &s)
 } // namespace
 
 /* ------------------------------------------------------------------ tokens */
-
-/* util/as_process.h: the token (with its reference) that t impersonates with is set aside, and comes back unless t
- * got another one meanwhile */
-void *tt_impersonation_suspend(tt_thread *t)
-{
-    tt::ScopedLock l(imp_lock);
-    return __atomic_exchange_n(&t->imp_token, (void *)nullptr, __ATOMIC_ACQ_REL);
-}
-void tt_impersonation_resume(tt_thread *t, void *k)
-{
-    {
-        tt::ScopedLock l(imp_lock);
-        if (!t->imp_token) { __atomic_store_n(&t->imp_token, k, __ATOMIC_RELEASE); return; }
-    }
-    token_unref((token *)k);
-}
 
 /* a thread ends: its impersonation token goes (sync.cpp tt_thread_finished) */
 void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_token(t, nullptr); }

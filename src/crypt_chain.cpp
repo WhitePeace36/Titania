@@ -103,7 +103,7 @@ void engine_release(engine *e)
 /* a root's restrictions and the distrusted certificates must be known, or nothing can be called trusted */
 DWORD engine_load_error(const engine *e)
 {
-    store_load_error(e->world); store_load_error(e->peers);   /* (read again if need be; without them a chain is only less trusted) */
+    store_load_error(e->world, false); store_load_error(e->peers, false);   /* (without them a chain is only less trusted) */
     DWORD err = store_load_error(e->disallowed);
     return err ? err : store_load_error(e->roots);
 }

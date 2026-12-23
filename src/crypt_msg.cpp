@@ -1595,20 +1595,19 @@ void verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned ch
     EVP_DigestFinal_ex(c, key, &l);
     EVP_MD_CTX_free(c);
 }
-bool verdict_cached(const unsigned char key[32], uint64_t *ts_out = nullptr)
+/* g: the trust generation from before the verdict was looked for */
+bool verdict_cached(const unsigned char key[32], unsigned g, uint64_t *ts_out)
 {
-    unsigned g = trust_generation();
     tt::ScopedLock l(verdict_lock);
     uint64_t now = verdict_now_ms();
     if (verdicts) for (auto &v : *verdicts) if (!memcmp(v.key, key, 32) && v.gen == g && now - v.at < 30000) {
-        if (ts_out) *ts_out = v.ts;
+        *ts_out = v.ts;
         return true;   /* 30 s at most */
     }
     return false;
 }
-void verdict_remember(const unsigned char key[32], uint64_t ts)
+void verdict_remember(const unsigned char key[32], unsigned g, uint64_t ts)
 {
-    unsigned g = trust_generation();
     tt::ScopedLock l(verdict_lock);
     if (!verdicts) verdicts = new std::vector<verdict_entry>();
     uint64_t now = verdict_now_ms();
@@ -1691,14 +1690,15 @@ LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::st
         unsigned char key[32];
         verdict_key(sig, chain_flags | (lifetime_signing ? 0x800u : 0u), key);
         uint64_t ts = 0;
-        if (verdict_cached(key, &ts)) {
+        unsigned gen = trust_generation();
+        if (verdict_cached(key, gen, &ts)) {
             if (verified_ts) *verified_ts = ts;
         } else {
             ts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m->p7, chain_flags);
             if (verified_ts) *verified_ts = ts;
             r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
                               ts, chain_flags, lifetime_signing);
-            if (!r) verdict_remember(key, ts);
+            if (!r) verdict_remember(key, gen, ts);
         }
     }
     if (!r && signer && __builtin_expect(tt_debug, 0)) {

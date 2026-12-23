@@ -294,6 +294,55 @@ static void test_half_providers(void)
     CHECK(WintrustRemoveActionID(&one));
     CryptSIPRemoveProvider(&one);
 }
+/* what another writes into the keys of a registration that then fails stays (bug: a key made for the registration went with it) */
+#define INIT_KEY TRUST_KEYS L"Initialization"
+#define THREE L"\\{14400000-0000-0000-0000-000000000003}"
+static volatile LONG round_no, round_end, round_done, theirs;
+static DWORD WINAPI writer(void *arg)
+{
+    (void)arg;
+    for (LONG n = 1; n <= 400; n++) {
+        while (round_no != n) YieldProcessor();
+        HKEY k, m; BOOL set = FALSE, met = FALSE;
+        while (!set && round_end != n) {   /* once both values of the registration are there */
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, INIT_KEY THREE, 0, KEY_ALL_ACCESS, &k)) continue;
+            set = !RegQueryValueExW(k, L"$Function", NULL, NULL, NULL, NULL) && !RegSetValueExW(k, L"$DLL", 0, REG_SZ, (const BYTE *)L"rival", 12) &&
+                  !RegSetValueExW(k, L"more", 0, REG_SZ, (const BYTE *)L"rival", 12);
+            RegCloseKey(k);
+        }
+        /* the key after it is made later: seen now, the value was there before the registration failed */
+        while (set && !met && round_end != n)
+            if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Message" THREE, 0, KEY_READ, &m)) { met = round_end != n; RegCloseKey(m); }
+        theirs = met;
+        while (round_end != n) YieldProcessor();
+        round_done = n;
+    }
+    return 0;
+}
+static void test_rival_value(void)
+{
+    GUID three = { 0x14400000, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 3 } };
+    int met = 0, lost = 0, ours = 0;
+    CHECK(make_volatile(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Signature"));
+    HANDLE th = CreateThread(NULL, 0, writer, NULL, 0, NULL);
+    for (LONG n = 1; n <= 400; n++) {
+        if (n & 1) RegDeleteTreeW(HKEY_LOCAL_MACHINE, INIT_KEY);   /* then that is made for the registration too */
+        round_no = n;
+        FAILS(add_action(&three, L"new.dll"), ERROR_CHILD_MUST_BE_VOLATILE);
+        round_end = n;
+        while (round_done != n) YieldProcessor();
+        if (theirs) {
+            met++;
+            lost += !value_is(HKEY_LOCAL_MACHINE, INIT_KEY THREE, L"$DLL", L"rival") || !value_is(HKEY_LOCAL_MACHINE, INIT_KEY THREE, L"more", L"rival");
+            ours += !value_is(HKEY_LOCAL_MACHINE, INIT_KEY THREE, L"$Function", NULL);
+        }
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, INIT_KEY THREE);
+    }
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    if (lost || ours || !met) { printf("FAIL: of %d values of another thread %d are lost, %d times ours stayed\n", met, lost, ours); fails++; }
+    CHECK(!RegDeleteTreeW(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Signature"));
+}
 #define PHYSICAL_KEYS SYSTEM_KEYS L"TTPhys\\PhysicalStores\\"
 static BOOL add_physical(const WCHAR *name, DWORD flags, const void *par, DWORD len)
 {
@@ -451,7 +500,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(mode, "full")) test_full();
     else if (!strcmp(mode, "links")) test_links();
-    else { test_registry_store(); test_file_store(); test_add_race(); test_half_providers(); test_rival(); test_registrations(); }
+    else { test_registry_store(); test_file_store(); test_add_race(); test_half_providers(); test_rival(); test_rival_value(); test_registrations(); }
     if (fails) { printf("%s: %d failed\n", mode, fails); return 1; }
     printf("%s OK\n", mode);
     return 0;

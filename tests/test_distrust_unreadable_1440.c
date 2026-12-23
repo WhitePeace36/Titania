@@ -4,7 +4,8 @@
  * schannel and WinHTTP refuse every certificate. Also: CertControlStore(RESYNC) did nothing on a system store, so a running
  * program never saw what others distrust (and it must not replace the contexts that programs hold); a read error stayed for the
  * life of the process; first use while impersonating at identification level read nothing; WintrustGetRegPolicyFlags wrote the
- * defaults over flags it could not read; I_CertChainEngineIsDisallowedCertificate never said TRUE.
+ * defaults over flags it could not read; I_CertChainEngineIsDisallowedCertificate never said TRUE. And: reading a store while
+ * another process changed it skipped certificates or gave them twice; TLS went on with the roots of an unreadable Root store.
  *   (no argument)                       makes the certificate and the server, starts the processes that verify
  *   check PORT EXPECTED [KEY EXPECTED]  one of those; EXPECTED: the user's engine, the machine's, TLS, each T trusted,
  *                                       D distrusted, U unreadable, - not looked at; KEY gets its access back in between */
@@ -34,6 +35,13 @@ static BOOL put(DWORD loc, const char *name, PCCERT_CONTEXT c)
 {
     HCERTSTORE s = open_store(loc, name);
     BOOL ok = CertAddCertificateContextToStore(s, c, CERT_STORE_ADD_REPLACE_EXISTING, NULL);
+    CertCloseStore(s, 0);
+    return ok;
+}
+static BOOL remove_cert(DWORD loc, const char *name, PCCERT_CONTEXT c)
+{
+    HCERTSTORE s = open_store(loc, name);
+    BOOL ok = CertDeleteCertificateFromStore(CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, c, NULL));
     CertCloseStore(s, 0);
     return ok;
 }
@@ -412,6 +420,351 @@ static void test_passing_error_open(void)
     CHECK(chain_state(within) == 'D' && chain_state(NULL) == 'D');
     CertFreeCertificateChainEngine(within);
 }
+/* ---- lists that another process changes while they are read. By index an entry was skipped (a distrusted certificate was
+ * trusted) or read twice (a removed root stayed). The other process deletes and adds the first key of the list */
+#define MOVER "00000000-"
+static HANDLE start(const char *args)
+{
+    char self[MAX_PATH], cmd[700]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    GetModuleFileNameA(NULL, self, sizeof self);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, args);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static void finish(HANDLE p)
+{
+    DWORD code = 99;
+    CHECK(WaitForSingleObject(p, 60000) == WAIT_OBJECT_0 && GetExitCodeProcess(p, &code) && !code);
+    CloseHandle(p);
+}
+static BOOL running(HANDLE p) { return WaitForSingleObject(p, 0) == WAIT_TIMEOUT; }
+static HKEY store_key(const char *key)   /* "CU\..." or "LM\...", its Certificates */
+{
+    char path[300]; HKEY k = NULL;
+    snprintf(path, sizeof path, STORES "%s\\Certificates", key + 3);
+    LONG e = RegCreateKeyExA(key[0] == 'C' ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+    CHECK(!e);
+    return k;
+}
+static void neighbour(const char *key, DWORD ms)   /* the other process */
+{
+    HKEY list = store_key(key), k;
+    int n = 0;
+    for (DWORD end = GetTickCount() + ms; (int)(GetTickCount() - end) < 0; n++) {
+        CHECK(!RegCreateKeyExA(list, MOVER, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) && !RegCloseKey(k));
+        CHECK(!RegDeleteKeyA(list, MOVER));
+    }
+    CHECK(n > 10);
+    RegCloseKey(list);
+}
+static void fillers(const char *key, BOOL make)   /* keys without a certificate: the way to the certificate is longer */
+{
+    HKEY list = store_key(key), k; char n[32];
+    for (int i = 0; i < 60; i++) {
+        sprintf(n, MOVER "%02d", i);
+        if (!make) CHECK(!RegDeleteKeyA(list, n));
+        else CHECK(!RegCreateKeyExA(list, n, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) && !RegCloseKey(k));
+    }
+    RegCloseKey(list);
+}
+static int copies(HCERTSTORE s)   /* of the certificate */
+{
+    int n = 0;
+    for (PCCERT_CONTEXT c = NULL; (c = CertEnumCertificatesInStore(s, c));) n += CertCompareCertificate(X509_ASN_ENCODING, c->pCertInfo, subject->pCertInfo);
+    return n;
+}
+static int copies_read(const char *key)   /* by a store that reads the key now */
+{
+    HKEY k; char path[300];
+    snprintf(path, sizeof path, STORES "%s", key + 3);
+    CHECK(!RegOpenKeyExA(key[0] == 'C' ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS, &k));
+    HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k);
+    int n = copies(s);
+    CertCloseStore(s, 0); RegCloseKey(k);
+    return n;
+}
+static void test_neighbours(void)
+{
+    int n = 0, trusted = 0, lost = 0, twice = 0;
+    HCERTSTORE dis = open_store(CU, "Disallowed"), rt = open_store(LM, "Root");
+    CHECK(find_subject() && chain_state(NULL) == 'D');
+    fillers("CU\\Disallowed", TRUE);
+    HANDLE p = start("neighbour CU\\Disallowed");
+    for (; running(p); n++) {
+        CHECK(resync(dis));
+        trusted += chain_state(NULL) != 'D';
+        int c = copies_read("CU\\Disallowed");
+        lost += c < 1; twice += c > 1;
+    }
+    finish(p);
+    if (trusted || lost || twice || !n) { printf("FAIL: Disallowed, %d reads: trusted %d, not read %d, twice %d\n", n, trusted, lost, twice); fails++; }
+    fillers("CU\\Disallowed", FALSE);
+    CHECK(remove_cert(CU, "Disallowed", subject) && chain_state(NULL) == 'T');
+
+    n = lost = twice = 0;
+    fillers("LM\\Root", TRUE);
+    p = start("neighbour LM\\Root");
+    for (; running(p); n++) {
+        CHECK(resync(rt));
+        int a = copies(rt), b = copies_read("LM\\Root");
+        lost += a < 1 || b < 1; twice += a > 1 || b > 1;
+    }
+    finish(p);
+    if (lost || twice || !n) { printf("FAIL: Root, %d reads: not read %d, twice %d\n", n, lost, twice); fails++; }
+    CHECK(remove_cert(LM, "Root", subject) && chain_state(NULL) == '?');
+    fillers("LM\\Root", FALSE);
+    CHECK(put(LM, "Root", subject) && put(CU, "Disallowed", subject));
+    CertCloseStore(dis, 0); CertCloseStore(rt, 0);
+}
+
+/* ---- stores on a key (CERT_STORE_PROV_REG): what RESYNC does to the contexts */
+static void test_reg_store(void)
+{
+    HKEY k;
+    CHECK(find_subject() && !RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TT1440", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k), other = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k);
+    HCERTSTORE mem = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    PCCERT_CONTEXT v[4], one, two, orig;
+    for (int i = 0; i < 4; i++) v[i] = variant(i);
+    CHECK(CertAddCertificateContextToStore(s, v[1], CERT_STORE_ADD_ALWAYS, &one));
+    CHECK(CertAddCertificateContextToStore(other, v[2], CERT_STORE_ADD_ALWAYS, NULL));
+    /* a context that RESYNC brings belongs to the store (bug: hCertStore was a freed one) */
+    CHECK(resync(s) && (two = find(s, 2)) != NULL);
+    CHECK(two->hCertStore == one->hCertStore && count(two->hCertStore) == 2);
+    /* the properties of a linked context are those of the original (bug: RESYNC gave it what was saved with the link) */
+    CHECK(CertAddCertificateContextToStore(mem, v[3], CERT_STORE_ADD_ALWAYS, &orig) && set_name(orig, CERT_FRIENDLY_NAME_PROP_ID, 0, L"first"));
+    CHECK(CertAddCertificateLinkToStore(s, orig, CERT_STORE_ADD_ALWAYS, NULL));
+    CHECK(set_name(orig, CERT_FRIENDLY_NAME_PROP_ID, 0, L"second") && set_name(orig, CERT_DESCRIPTION_PROP_ID, 0, L"later"));
+    CHECK(resync(s) && count(s) == 3);
+    CHECK(name_is(orig, CERT_FRIENDLY_NAME_PROP_ID, L"second") && name_is(orig, CERT_DESCRIPTION_PROP_ID, L"later"));
+    CHECK(name_is(find(s, 3), CERT_DESCRIPTION_PROP_ID, L"later"));
+    /* set on a context alone, then saved with a copy: the copy's is a saved one, which goes when another store deletes it */
+    HKEY k2;
+    CHECK(set_name(one, CERT_DESCRIPTION_PROP_ID, CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG, L"alone"));
+    CHECK(!RegCreateKeyExA(k, "copies", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k2, NULL));
+    HCERTSTORE s2 = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k2), other2;
+    CHECK(CertAddCertificateContextToStore(s2, one, CERT_STORE_ADD_ALWAYS, NULL));
+    other2 = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k2);
+    CHECK(name_is(find(other2, 1), CERT_DESCRIPTION_PROP_ID, L"alone"));
+    CHECK(CertSetCertificateContextProperty(find(other2, 1), CERT_DESCRIPTION_PROP_ID, 0, NULL));
+    CHECK(resync(s2) && !name_is(find(s2, 1), CERT_DESCRIPTION_PROP_ID, L"alone"));
+    CertCloseStore(s2, 0); CertCloseStore(other2, 0); CertCloseStore(mem, 0); CertCloseStore(other, 0); CertCloseStore(s, 0);
+    RegCloseKey(k2); RegCloseKey(k);
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TT1440");
+}
+
+/* ---- the roots of TLS: none from a store that cannot be read, and read again at the next use */
+static void tls(int line, BOOL trusted)
+{
+    SECURITY_STATUS st = schannel_client();
+    DWORD plain = winhttp_client(0);
+    ULONG ldap = ldap_client();
+    HRESULT ws = webservices_client();
+    if (trusted ? st || plain || ldap || ws : st != SEC_E_UNTRUSTED_ROOT || plain != ERROR_WINHTTP_SECURE_FAILURE || !ldap || ws != (HRESULT)0x803D000A) {
+        printf("FAIL line %d: TLS, %strusted expected: schannel %#lx, WinHTTP %lu, ldap %#lx, webservices %#lx\n", line, trusted ? "" : "not ", st, plain, ldap, ws);
+        fails++;
+    }
+}
+#define TLS(trusted) tls(__LINE__, trusted)
+#define ROOTS "LM\\Root\\Certificates"
+static void test_root_removed(void)   /* while it cannot be read: by another process, which then denies access */
+{
+    HCERTSTORE rt = open_store(LM, "Root");
+    CHECK(find_subject());
+    TLS(TRUE);
+    CHECK(run("unroot") == 0);
+    CHECK(!resync(rt) && GetLastError() == ERROR_ACCESS_DENIED);
+    TLS(FALSE);
+    CHECK(chain_state(NULL) == 'U');
+    CHECK(set_access(ROOTS, ALLOWED));
+    TLS(FALSE);
+    CHECK(chain_state(NULL) == '?');
+    CHECK(put(LM, "Root", subject));
+    TLS(TRUE);
+    CertCloseStore(rt, 0);
+}
+static void test_root_later(const char *key)   /* denied at the first use, by TLS alone */
+{
+    CHECK(find_subject());
+    TLS(FALSE);
+    CHECK(set_access(key, ALLOWED));
+    TLS(TRUE);
+}
+
+/* ---- a CA store that cannot be read makes a chain less trusted, not every chain slow */
+static PCCERT_CONTEXT make_cert(const char *name);
+static PCCERT_CONTEXT make_leaf(PCCERT_CONTEXT issuer)
+{
+    HCRYPTPROV p; CERT_INFO ci = { CERT_V3 }; BYTE name[64], serial = 7, der[2048]; DWORD nl = sizeof name, n = sizeof der, kl = 0;
+    CRYPT_ALGORITHM_IDENTIFIER alg = { (char *)szOID_RSA_SHA256RSA };
+    CHECK(CryptAcquireContextW(&p, L"tt1440", MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, 0));
+    CHECK(CertStrToNameA(X509_ASN_ENCODING, "CN=tt1440 leaf", CERT_X500_NAME_STR, NULL, name, &nl, NULL));
+    CHECK(CryptExportPublicKeyInfo(p, AT_KEYEXCHANGE, X509_ASN_ENCODING, NULL, &kl));
+    CERT_PUBLIC_KEY_INFO *key = malloc(kl);
+    CHECK(CryptExportPublicKeyInfo(p, AT_KEYEXCHANGE, X509_ASN_ENCODING, key, &kl));
+    ci.SerialNumber.cbData = 1; ci.SerialNumber.pbData = &serial;
+    ci.SignatureAlgorithm = alg; ci.Issuer = issuer->pCertInfo->Subject; ci.Subject.cbData = nl; ci.Subject.pbData = name;
+    ci.NotBefore = issuer->pCertInfo->NotBefore; ci.NotAfter = issuer->pCertInfo->NotAfter; ci.SubjectPublicKeyInfo = *key;
+    CHECK(CryptSignAndEncodeCertificate(p, AT_KEYEXCHANGE, X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &ci, &alg, NULL, der, &n));
+    free(key); CryptReleaseContext(p, 0);
+    return CertCreateCertificateContext(X509_ASN_ENCODING, der, n);
+}
+static void key_of(PCCERT_CONTEXT c, char *key)   /* its key is appended */
+{
+    BYTE sha[20]; DWORD n = sizeof sha;
+    CHECK(CertGetCertificateContextProperty(c, CERT_SHA1_HASH_PROP_ID, sha, &n));
+    for (int i = 0; i < 20; i++) sprintf(key + strlen(key), "%02X", sha[i]);
+}
+static DWORD leaf_errors(PCCERT_CONTEXT leaf)
+{
+    CERT_CHAIN_PARA para = { sizeof para }; PCCERT_CHAIN_CONTEXT ch;
+    CHECK(CertGetCertificateChain(NULL, leaf, NULL, NULL, &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL, &ch));
+    DWORD e = ch->TrustStatus.dwErrorStatus;
+    CertFreeCertificateChain(ch);
+    return e;
+}
+static double fastest_chain(void)   /* of 60, in microseconds */
+{
+    LARGE_INTEGER f, a, b; double best = 1e9;
+    QueryPerformanceFrequency(&f);
+    for (int i = 0; i < 60; i++) {
+        QueryPerformanceCounter(&a);
+        CHECK(chain_state(NULL) == 'T');
+        QueryPerformanceCounter(&b);
+        double us = (double)(b.QuadPart - a.QuadPart) * 1e6 / (double)f.QuadPart;
+        if (us < best) best = us;
+    }
+    return best;
+}
+static void test_ca_unreadable(void)
+{
+    char key[100] = "CU\\CA\\Certificates\\";
+    CHECK(find_subject());
+    PCCERT_CONTEXT ca = make_cert("CN=tt1440 CA"), leaf = make_leaf(ca);
+    key_of(ca, key);
+    CHECK(put(CU, "CA", ca));
+    put_variants("CA", 1, 40);
+    CHECK(leaf_errors(leaf) == CERT_TRUST_IS_UNTRUSTED_ROOT);
+    double whole = fastest_chain();
+    CHECK(set_access(key, DENIED));
+    HCERTSTORE s = open_store(CU, "CA");
+    CHECK(!resync(s) && GetLastError() == ERROR_ACCESS_DENIED);
+    double denied = fastest_chain();
+    if (denied > 8 * whole) { printf("FAIL: a chain takes %.0f us, %.0f with an unreadable CA entry\n", whole, denied); fails++; }
+    CHECK(set_access(key, ALLOWED));
+    CHECK(leaf_errors(leaf) == CERT_TRUST_IS_UNTRUSTED_ROOT);
+    CertCloseStore(s, 0);
+    /* the same when it could not be read from the start */
+    CHECK(set_access(key, DENIED) && run("leaf") == 0 && set_access(key, ALLOWED));
+    CertFreeCertificateContext(ca); CertFreeCertificateContext(leaf);
+    RegDeleteTreeA(HKEY_CURRENT_USER, STORES "CA");
+}
+static void test_leaf(void)
+{
+    char key[100] = "CU\\CA\\Certificates\\";
+    HCERTSTORE s = open_store(CU, "CA");
+    PCCERT_CONTEXT ca = CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "tt1440 CA", NULL);
+    CHECK(find_subject() && !ca);
+    HKEY k; char name[64];
+    /* the denied key is the one that cannot be opened */
+    HKEY list = store_key("CU\\CA");
+    for (DWORD i = 0; !RegEnumKeyA(list, i, name, sizeof name); i++)
+        if (!RegOpenKeyExA(list, name, 0, KEY_READ, &k)) RegCloseKey(k); else strcat(key, name);
+    RegCloseKey(list);
+    CHECK(chain_state(NULL) == 'T' && set_access(key, ALLOWED));
+    CHECK(chain_state(NULL) == 'T' && (ca = CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "tt1440 CA", NULL)));
+    CHECK(set_access(key, DENIED));
+    CertCloseStore(s, 0);
+}
+
+/* ---- another thread gives and takes the token of a thread that is in a call of crypt32 (bug: the token taken came back, the
+ * token given was not seen) */
+static volatile LONG chains;
+static DWORD WINAPI chain_loop(void *arg)
+{
+    (void)arg;
+    while (!stop) { if (chain_state(NULL) != 'T') InterlockedIncrement(&chains); }
+    return 0;
+}
+static void test_token(void)
+{
+    HANDLE self, imp, t, th; int back = 0, unseen = 0;
+    CHECK(find_subject() && chain_state(NULL) == 'T');
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &self));
+    CHECK(DuplicateTokenEx(self, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenImpersonation, &imp));
+    CHECK((th = CreateThread(NULL, 0, chain_loop, NULL, 0, NULL)) != NULL);
+    for (DWORD end = GetTickCount() + 400; (int)(GetTickCount() - end) < 0;) {
+        CHECK(SetThreadToken(&th, imp));
+        for (int i = 0; i < 40; i++) if (OpenThreadToken(th, TOKEN_QUERY, TRUE, &t)) CloseHandle(t); else unseen++;
+        CHECK(SetThreadToken(&th, NULL));
+        for (int i = 0; i < 40; i++) if (OpenThreadToken(th, TOKEN_QUERY, TRUE, &t)) { CloseHandle(t); back++; }
+    }
+    InterlockedExchange(&stop, 1);
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    if (back || unseen || chains) { printf("FAIL: a token taken came back %d times, one given was not seen %d times, chains wrong %ld\n", back, unseen, chains); fails++; }
+    CloseHandle(th); CloseHandle(imp); CloseHandle(self);
+}
+
+/* ---- a verdict about a file that is under way while its signer becomes distrusted is not kept for later */
+static WCHAR signed_exe[MAX_PATH];
+static BOOL sign(void)
+{
+#pragma pack(push, 8)
+    struct { DWORD cb; LPCWSTR name; HANDLE h; } fi = { sizeof fi, signed_exe, NULL };
+    DWORD index = 0;
+    struct { DWORD cb; DWORD *index; DWORD choice; void *file; } si = { sizeof si, &index, 1 /* SIGNER_SUBJECT_FILE */, &fi };
+    struct { DWORD cb; PCCERT_CONTEXT cert; DWORD policy; HCERTSTORE store; } cs = { sizeof cs, subject, 1 /* SIGNER_CERT_POLICY_STORE */, NULL };
+    struct { DWORD cb, choice; void *store; HWND wnd; } sc = { sizeof sc, 2 /* SIGNER_CERT_STORE */, &cs, NULL };
+    struct { DWORD cb; ALG_ID hash; DWORD attr; void *code; PCRYPT_ATTRIBUTES a, u; } sg = { sizeof sg, CALG_SHA_256, 0, NULL, NULL, NULL };
+#pragma pack(pop)
+    WCHAR self[MAX_PATH], tmp[MAX_PATH];
+    HRESULT (WINAPI *f)(void *, void *, void *, void *, LPCWSTR, PCRYPT_ATTRIBUTES, void *) = (void *)GetProcAddress(LoadLibraryA("mssign32.dll"), "SignerSign");
+    GetModuleFileNameW(NULL, self, MAX_PATH); GetTempPathW(MAX_PATH, tmp);
+    wsprintfW(signed_exe, L"%stt1440_%lu.exe", tmp, GetCurrentProcessId());
+    return CopyFileW(self, signed_exe, FALSE) && f(&si, &sc, &sg, NULL, NULL, NULL, NULL) == S_OK;
+}
+static LONG verify_file(void)
+{
+    GUID act = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_FILE_INFO fi = { sizeof fi, signed_exe };
+    WINTRUST_DATA wd = { sizeof wd };
+    wd.dwUIChoice = WTD_UI_NONE; wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi;
+    return WinVerifyTrust(NULL, &act, &wd);
+}
+static volatile LONG verified;
+static DWORD WINAPI verifier(void *arg)
+{
+    (void)arg;
+    while (!stop) { verify_file(); InterlockedIncrement(&verified); }
+    return 0;
+}
+static void test_verdict(void)
+{
+    int kept = 0;
+    LARGE_INTEGER a, b, now;
+    CHECK(find_subject() && sign());
+    HCERTSTORE dis = open_store(CU, "Disallowed");
+    CHECK(verify_file() == 0 && CertAddCertificateContextToStore(dis, subject, CERT_STORE_ADD_ALWAYS, NULL) && verify_file());
+    CHECK(remove_cert(CU, "Disallowed", subject));
+    QueryPerformanceCounter(&a); CHECK(verify_file() == 0); QueryPerformanceCounter(&b);   /* the time that one takes */
+    HANDLE th = CreateThread(NULL, 0, verifier, NULL, 0, NULL);
+    for (int i = 0; i < 300; i++) {
+        CHECK(CertAddCertificateContextToStore(dis, subject, CERT_STORE_ADD_ALWAYS, NULL));
+        kept += !verify_file();
+        LONG at = verified;
+        while (verified - at < 2) Sleep(0);   /* the one under way has ended */
+        kept += !verify_file();
+        CHECK(remove_cert(CU, "Disallowed", subject));
+        LONGLONG until;   /* the next is made while the thread looks at the file again */
+        QueryPerformanceCounter(&now);
+        for (until = now.QuadPart + (b.QuadPart - a.QuadPart) * (i % 100) / 100; now.QuadPart < until;) QueryPerformanceCounter(&now);
+    }
+    InterlockedExchange(&stop, 1);
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    if (kept) { printf("FAIL: a file of a distrusted signer was trusted %d times\n", kept); fails++; }
+    CloseHandle(th); CertCloseStore(dis, 0); DeleteFileW(signed_exe);
+}
 /* ---- the lists are the process's: the first use is by a thread whose token may read nothing. Its token stays */
 static void test_impersonating(SECURITY_IMPERSONATION_LEVEL level, const char *want)
 {
@@ -424,19 +777,20 @@ static void test_impersonating(SECURITY_IMPERSONATION_LEVEL level, const char *w
     CHECK(RevertToSelf());
 }
 
-static PCCERT_CONTEXT make_cert(void)
+static PCCERT_CONTEXT make_cert(const char *cn)
 {
     BYTE name[64], san[128], ip[4] = { 127, 0, 0, 1 }; DWORD nl = sizeof name, sl = sizeof san;
     CERT_ALT_NAME_ENTRY alt[2]; memset(alt, 0, sizeof alt);
     alt[0].dwAltNameChoice = CERT_ALT_NAME_IP_ADDRESS; alt[0].IPAddress.cbData = 4; alt[0].IPAddress.pbData = ip;
     alt[1].dwAltNameChoice = CERT_ALT_NAME_DNS_NAME; alt[1].pwszDNSName = (LPWSTR)L"localhost";
     CERT_ALT_NAME_INFO ai = { 2, alt };
-    CHECK(CertStrToNameA(X509_ASN_ENCODING, "CN=tt1440", CERT_X500_NAME_STR, NULL, name, &nl, NULL));
+    CHECK(CertStrToNameA(X509_ASN_ENCODING, cn, CERT_X500_NAME_STR, NULL, name, &nl, NULL));
     CHECK(CryptEncodeObject(X509_ASN_ENCODING, X509_ALTERNATE_NAME, &ai, san, &sl));
     CERT_EXTENSION x = { (char *)szOID_SUBJECT_ALT_NAME2, FALSE, { sl, san } };
     CERT_EXTENSIONS xs = { 1, &x };
     HCRYPTPROV p; HCRYPTKEY k;
-    CHECK(CryptAcquireContextW(&p, L"tt1440", MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET) && CryptGenKey(p, AT_KEYEXCHANGE, 2048u << 16, &k));
+    if (CryptAcquireContextW(&p, L"tt1440", MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, 0)) CHECK(CryptGetUserKey(p, AT_KEYEXCHANGE, &k));   /* (one key for all) */
+    else CHECK(CryptAcquireContextW(&p, L"tt1440", MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET) && CryptGenKey(p, AT_KEYEXCHANGE, 2048u << 16, &k));
     CRYPT_KEY_PROV_INFO kpi = { (LPWSTR)L"tt1440", (LPWSTR)MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, 0, 0, NULL, AT_KEYEXCHANGE };
     CERT_NAME_BLOB subj = { nl, name };
     PCCERT_CONTEXT c = CertCreateSelfSignCertificate(p, &subj, 0, &kpi, NULL, NULL, NULL, &xs);
@@ -460,12 +814,26 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "resync")) { test_resync(); return fails; }
     if (argc > 1 && !strcmp(argv[1], "merge")) { test_merge(); return fails; }
     if (argc > 1 && !strcmp(argv[1], "changes")) { CHECK(find_subject()); other_changes(); return fails; }
+    if (argc > 2 && !strcmp(argv[1], "neighbour")) { neighbour(argv[2], 600); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "unroot")) {
+        CHECK(find_subject() && remove_cert(LM, "Root", subject));
+        CHECK(set_access(ROOTS, DENIED));
+        return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "leaf")) { test_leaf(); return fails; }
     if (argc > 2) port = (WORD)atoi(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "neighbours")) { test_neighbours(); return fails; }
+    if (argc > 2 && !strcmp(argv[1], "reg-store")) { test_reg_store(); return fails; }
+    if (argc > 2 && !strcmp(argv[1], "root-removed")) { test_root_removed(); return fails; }
+    if (argc > 3 && !strcmp(argv[1], "root-later")) { test_root_later(argv[3]); return fails; }
+    if (argc > 2 && !strcmp(argv[1], "ca")) { test_ca_unreadable(); return fails; }
+    if (argc > 2 && !strcmp(argv[1], "token")) { test_token(); return fails; }
+    if (argc > 2 && !strcmp(argv[1], "verdict")) { test_verdict(); return fails; }
     if (argc > 2 && !strcmp(argv[1], "passing")) { test_passing_error(); return fails; }
     if (argc > 2 && !strcmp(argv[1], "passing-open")) { test_passing_error_open(); return fails; }
     if (argc > 4 && !strcmp(argv[1], "impersonating")) { test_impersonating((SECURITY_IMPERSONATION_LEVEL)atoi(argv[3]), argv[4]); return fails; }
 
-    PCCERT_CONTEXT c = make_cert();
+    PCCERT_CONTEXT c = make_cert("CN=tt1440");
     struct sockaddr_in a = { AF_INET }; int al = sizeof a;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -483,10 +851,23 @@ int main(int argc, char **argv)
     VERIFY("no Disallowed store", "TTT");
     PART("impersonating", "1 TTT");   /* SecurityIdentification */
     PART("impersonating", "0 TTT");   /* SecurityAnonymous */
+    PART("reg-store", "");
+    PART("ca", "");
+    PART("token", "");
+    PART("verdict", "");
+    PART("root-removed", "");
+    CHECK(set_access(ROOTS, DENIED));
+    PART("root-later", ROOTS);
+    CHECK(set_access("LM\\Root", DENIED));
+    PART("root-later", "LM\\Root");
+    CHECK(remove_cert(LM, "Root", c) && put(LM, "AuthRoot", c) && set_access("LM\\AuthRoot\\Certificates", DENIED));
+    PART("root-later", "LM\\AuthRoot\\Certificates");
+    CHECK(remove_cert(LM, "AuthRoot", c) && put(LM, "Root", c));
     PART("merge", "");
     PART("resync", "");
     VERIFY("distrusted by the user", "DTD");
     PART("impersonating", "1 DTD");
+    PART("neighbours", "");
     PART("passing", "");
     PART("passing-open", "");
     CHECK(set_access("CU\\Disallowed", DENIED));

@@ -22,6 +22,7 @@
 #include "ms_roots.h"
 #include "util/as_process.h"
 #include "util/ascii.h"
+#include "util/reg_list.h"
 #include "util/rwlock.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
@@ -41,6 +42,7 @@
 #include <errno.h>
 #include <dirent.h>
 
+uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
 using namespace cr;
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -134,6 +136,7 @@ struct store {
     bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
     DWORD load_err = 0;                    /* why something in it could not be read (store_load_error) */
+    uint64_t tried_gen = 0, tried_ms = 0;  /* the last try: the registry's generation before it, when */
     std::string sys_name; DWORD sys_loc = 0;   /* a system store: what its collection was opened as */
     std::vector<prop> props;               /* CertSetStoreProperty */
     store()
@@ -422,7 +425,7 @@ bool add_missing(std::vector<prop> &to, const std::vector<prop> &from)
     for (auto &p : from) {
         bool have = false;
         for (auto &q : to) if (q.id == p.id) have = true;
-        if (!have) to.push_back(p);
+        if (!have) to.push_back({ p.id, p.v });   /* (saved with the element, whatever it was there) */
     }
     return to.size() != n;
 }
@@ -656,10 +659,9 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
                     stale = !existing->in_store;
                     std::vector<prop> list = props_of(existing->p);
                     if (!stale) grew = add_missing(list, props_of(src_props));   /* nothing new: nothing to save */
-                    if (grew && !(err = reg_replace(owner, existing->d, list, {}))) copy_missing_props(existing->p, src_props);
+                    if (grew && !(err = reg_replace(owner, existing->d, list, {}))) { copy_missing_props(existing->p, src_props); store_changed(owner); }
                 }
                 if (stale || err) { ctx_release(existing); store_release(owner); return stale ? -1 : fail(err); }
-                if (grew) store_changed(owner);
             }
             if (out) *out = (s0->kind == SK_COLLECTION) ? coll_wrap(s0, existing) : existing;
             else ctx_release(existing);
@@ -685,7 +687,7 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
     if (link_to) { c->link = ctx_addref(link_to); c->p = link_to->p; __atomic_add_fetch(&c->p->refs, 1, __ATOMIC_ACQ_REL); }
     else {
         c->p = new cprops();
-        if (src_props) { tt::ScopedLock l(src_props->lock); c->p->list = src_props->list; }
+        if (src_props) for (const prop &x : props_of(src_props)) c->p->list.push_back({ x.id, x.v });
         if (existing && (disp == ADD_REPLACE_INHERIT || disp == ADD_NEWER_INHERIT)) copy_missing_props(c->p, existing->p);
     }
     memset(&c->pub, 0, sizeof c->pub);
@@ -736,14 +738,12 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
             cert_idx_insert_locked(s, c);
             ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c */
         }
+        if (!stale && !err && !loading) store_changed(s);
     }
     for (context *x : olds) ctx_release(x);
     if (existing) ctx_release(existing);
     if (stale || err) { ctx_free(c); return stale ? -1 : fail(err); }
-    if (!loading) {
-        if (link_to && s->kind == SK_REG) cert_idx_reindex_props(c->p);
-        store_changed(s);
-    }
+    if (!loading && link_to && s->kind == SK_REG) cert_idx_reindex_props(c->p);
     if (out) *out = c; else ctx_release(c);
     return TRUE;
 }
@@ -777,8 +777,8 @@ BOOL store_remove(context *c)
         if (it != s->items.end() && *it == c) s->items.erase(it);
         cert_idx_erase_locked(s, c);
         c->in_store = false;
+        store_changed(s);
     }
-    store_changed(s);
     return TRUE;
 }
 
@@ -1036,10 +1036,10 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
         DWORD e;
         HANDLE sub = reg_child(s->hkey, reg_sub(t), false, &e);
         if (failed(e)) continue;
-        for (DWORD i = 0;; i++) {
-            WCHAR name[256]; DWORD nl = 256;
-            e = (DWORD)api<reg_enum_t>("advapi32", "RegEnumKeyExW")(sub, i, name, &nl, nullptr, nullptr, nullptr, nullptr);
-            if (e == 259 /* ERROR_NO_MORE_ITEMS */ || failed(e)) break;
+        std::vector<std::u16string> names;
+        failed((DWORD)tt_reg_list_keys(sub, names));
+        for (auto &n : names) {
+            const WCHAR *name = (const WCHAR *)n.c_str();
             if (t == CT_CERT && !from_files.empty()) {
                 std::string u = w2u(name);
                 for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
@@ -1086,6 +1086,8 @@ DWORD reg_refresh(store *s)
     std::vector<context *> to_free, reindex;
     bool changed;
     DWORD err;
+    __atomic_store_n(&s->tried_gen, tt_reg_generation(), __ATOMIC_RELAXED);
+    __atomic_store_n(&s->tried_ms, tt_tick_ms(), __ATOMIC_RELAXED);
     {
         change_guard g(s);
         reg_load(now);
@@ -1101,12 +1103,14 @@ DWORD reg_refresh(store *s)
             auto it = std::find_if(twins.begin(), twins.end(), [&](context *o) { return o->d->type == n->d->type && o->d->der == n->d->der; });
             if (it == twins.end()) {
                 n->st = s; n->seq = s->next_seq++;
+                fill_pub(n);   /* (its hCertStore) */
                 s->items.push_back(n);
                 cert_idx_insert_locked(s, n);
                 changed = true;
                 continue;
             }
-            if (take_props((*it)->p, n->p->list)) { reindex.push_back(ctx_addref(*it)); changed = true; }
+            /* a link's properties are those of a context elsewhere: not what was saved when it was added */
+            if (!(*it)->link && take_props((*it)->p, n->p->list)) { reindex.push_back(ctx_addref(*it)); changed = true; }
             twins.erase(it);
             to_free.push_back(n);
         }
@@ -1121,12 +1125,12 @@ DWORD reg_refresh(store *s)
             std::erase_if(s->items, [](context *c) { return !c->in_store; });
         }
         __atomic_store_n(&s->load_err, err, __ATOMIC_RELEASE);
+        if (changed) store_changed(s);
     }
     now->hkey = nullptr;
     store_release(now);
     for (context *c : to_free) ctx_free(c);
     for (context *c : reindex) { cert_idx_reindex_props(c->p); ctx_release(c); }
-    if (changed) store_changed(s);
     return err;
 }
 store *reg_store(HANDLE key, DWORD flags, DWORD *err, const std::string &cert_dir = std::string())
@@ -2497,9 +2501,9 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         for (auto &x : p->list) if (saved) x.local = false; else if (x.id == id) x.local = t->st && t->st->kind == SK_REG;
         if (saved) { prop_set(p->list, 3, data_sha1(t->d), 20); rehash = true; }   /* as reg_write saved it */
         if (id == 6 && data && p->has_key_ctx) p->key_spec = spec;
+        if (s) store_changed(s);
     }
     if (rehash) cert_idx_reindex_props(p);
-    if (s) store_changed(s);
     return TRUE;
 }
 DWORD enum_props(context *c, DWORD prev)
@@ -2642,16 +2646,22 @@ void *store_new_memory() { return store_grant_handle(new store()); }
 bool store_add_der(void *s, const BYTE *der, size_t n) { return tt_CertAddEncodedCertificateToStore(s, 1, der, (DWORD)n, ADD_USE_EXISTING, nullptr); }
 void *system_store_open(const char *name) { tt::AsProcess self; DWORD e; return store_grant_handle(system_store(LOC_CU, name, OPEN_READONLY, &e)); }
 void *system_store_open_loc(const char *name, bool machine) { tt::AsProcess self; DWORD e; return store_grant_handle(system_store(machine ? LOC_LM : LOC_CU, name, OPEN_READONLY, &e)); }
-/* what failed is tried again: a passing error must not decide until the process ends */
-DWORD store_load_error(void *h)
+/* what failed is tried again: a passing error must not decide until the process ends. An error that does not decide
+ * (!decides) must not make every call read the store again (milliseconds) either: only when the registry changed since,
+ * and once a second (the files of CurrentUser\My) */
+DWORD store_load_error(void *h, bool decides)
 {
     store_ref s = as_store(h);
     if (!s) return 0;
     DWORD err = __atomic_load_n(&s->load_err, __ATOMIC_ACQUIRE);
+    bool again = err && (decides || __atomic_load_n(&s->tried_gen, __ATOMIC_RELAXED) != tt_reg_generation() ||
+                         tt_tick_ms() - __atomic_load_n(&s->tried_ms, __ATOMIC_RELAXED) >= 1000);
     tt::AsProcess self;
-    if (s->kind != SK_COLLECTION) return err ? reg_refresh(s.get()) : 0;
-    if (err) {   /* a physical store could not be opened */
+    if (s->kind != SK_COLLECTION) return again ? reg_refresh(s.get()) : err;
+    if (again) {   /* a physical store could not be opened */
         DWORD e;
+        __atomic_store_n(&s->tried_gen, tt_reg_generation(), __ATOMIC_RELAXED);
+        __atomic_store_n(&s->tried_ms, tt_tick_ms(), __ATOMIC_RELAXED);
         if (store *now = system_store(s->sys_loc, s->sys_name, s->flags, &e)) {
             for (auto &sb : now->sibs) coll_add(s.get(), sb.s, sb.flags, sb.prio);
             err = now->load_err;
@@ -2662,7 +2672,7 @@ DWORD store_load_error(void *h)
     std::vector<store *> subs;
     { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
     for (store *sub : subs) {
-        DWORD e = store_load_error(sub);
+        DWORD e = store_load_error(sub, decides);
         if (!err) err = e;
         store_release(sub);
     }
@@ -2775,7 +2785,7 @@ tls_trust_cache &tls_cache() { static tls_trust_cache *c = new tls_trust_cache()
 std::atomic<bool> tls_disallowed_nonempty{ false };
 /* among the disallowed certificates: a Disallowed store could not be read, so every certificate may be in it */
 const std::string TLS_DISTRUST_UNREADABLE;
-std::atomic<bool> tls_distrust_unreadable{ false };
+std::atomic<bool> tls_unreadable{ false };   /* that, or a Root or AuthRoot store (no roots from it): read again at the next use */
 
 const std::vector<std::string> &ms_windows_root_ders()
 {
@@ -2818,16 +2828,23 @@ void tls_trust_ensure()
     unsigned cur = tls_raw_generation();
     {
         tt::ScopedLock l(tc.lock);
-        if (tc.scan_gen == cur && !tls_distrust_unreadable.load(std::memory_order_acquire)) return;
+        if (tc.scan_gen == cur && !tls_unreadable.load(std::memory_order_acquire)) return;
     }
     tt::AsProcess self;   /* the lists are the process's, whomever the thread impersonates */
     unsigned target = tls_raw_generation();
     std::unordered_set<std::string> dis_set;
     std::vector<std::string> dis_ders;
+    bool unreadable = false;
+    auto error_of = [&](store *p, DWORD e) {
+        if (p) e = __atomic_load_n(&p->load_err, __ATOMIC_ACQUIRE);
+        else if (e == ERROR_FILE_NOT_FOUND) e = 0;
+        if (e) unreadable = true;
+        return e;
+    };
     for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP }) {
         DWORD e = 0;
         store *p = physical_shared(loc, "Disallowed", OPEN_EXISTING, &e);
-        if ((p ? p->load_err : e == ERROR_FILE_NOT_FOUND ? 0 : e) && dis_set.insert(TLS_DISTRUST_UNREADABLE).second)
+        if (error_of(p, e) && dis_set.insert(TLS_DISTRUST_UNREADABLE).second)
             dis_ders.push_back(TLS_DISTRUST_UNREADABLE);
         if (!p) continue;
         std::vector<std::string> tmp;
@@ -2844,34 +2861,27 @@ void tls_trust_ensure()
         if (seen_roots.insert(der).second) roots.push_back(der);
     };
     for (const std::string &der : ms_windows_root_ders()) add_root_der(der);
-    for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP, LOC_LM_ENT }) {
+    auto add_roots_of = [&](DWORD loc, const char *name) {
         DWORD e = 0;
-        store *p = physical_shared(loc, "Root", OPEN_EXISTING, &e);
-        if (!p) continue;
+        store *p = physical_shared(loc, name, OPEN_EXISTING, &e);
         std::vector<std::string> tmp;
-        collect_store_cert_ders(p, tmp);
+        /* (what an unreadable store still holds may have been removed, or got a restriction) */
+        if (!error_of(p, e) && p) collect_store_cert_ders(p, tmp);
         store_release(p);
         for (const std::string &der : tmp) add_root_der(der);
-    }
-    {
-        DWORD e = 0;
-        store *p = physical_shared(LOC_LM, "AuthRoot", OPEN_EXISTING, &e);
-        if (p) {
-            std::vector<std::string> tmp;
-            collect_store_cert_ders(p, tmp);
-            store_release(p);
-            for (const std::string &der : tmp) add_root_der(der);
-        }
-    }
+    };
+    for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP, LOC_LM_ENT }) add_roots_of(loc, "Root");
+    add_roots_of(LOC_LM, "AuthRoot");
     std::sort(roots.begin(), roots.end());
     std::sort(dis_ders.begin(), dis_ders.end());
 
     X509_STORE *old_st = nullptr;
     {
         tt::ScopedLock l(tc.lock);
-        if (!tc.scan_gen || (int32_t)(target - tc.scan_gen) > 0 || (target == tc.scan_gen && tls_distrust_unreadable.load(std::memory_order_relaxed))) {
+        if (!tc.scan_gen || (int32_t)(target - tc.scan_gen) > 0 || (target == tc.scan_gen && tls_unreadable.load(std::memory_order_relaxed))) {
             bool changed = !tc.effective_gen || roots != tc.extra_root_ders || dis_ders != tc.disallowed_ders;
             tc.scan_gen = target;
+            tls_unreadable.store(unreadable, std::memory_order_release);
             if (changed) {
                 tc.extra_root_ders = std::move(roots);
                 tc.disallowed_ders = std::move(dis_ders);
@@ -2881,7 +2891,6 @@ void tls_trust_ensure()
                 tc.ossl_store_gen = 0;
                 if (++tc.effective_gen == 0) tc.effective_gen = 1;
                 tls_disallowed_nonempty.store(!tc.disallowed_set.empty(), std::memory_order_release);
-                tls_distrust_unreadable.store(tc.disallowed_set.count(TLS_DISTRUST_UNREADABLE) != 0, std::memory_order_release);
             }
         }
     }
@@ -2891,7 +2900,7 @@ void tls_trust_ensure()
 
 unsigned tt_tls_trust_generation(void)
 {
-    if (tls_distrust_unreadable.load(std::memory_order_acquire)) tls_trust_changed();   /* nothing is kept: the next use tries to read it again */
+    if (tls_unreadable.load(std::memory_order_acquire)) tls_trust_changed();   /* nothing is kept: the next use tries to read it again */
     return tls_raw_generation();
 }
 

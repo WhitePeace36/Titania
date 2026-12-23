@@ -229,7 +229,9 @@ void *store_dup(void *h);
 void *store_collection();
 void store_coll_add(void *coll, void *s);
 void *system_store_open_loc(const char *name, bool machine);
-DWORD store_load_error(void *store);   /* why a store lacks something that is there (a key that could not be read), 0 when it is whole */
+/* why a store lacks something that is there (a key that could not be read), 0 when it is whole; decides: nothing may be
+ * called trusted without it (else it is not read again at every call) */
+DWORD store_load_error(void *store, bool decides = true);
 
 /* ---- keys ---- */
 /* the RSA/EC private key behind a CSP container or a CNG key (EVP_PKEY_up_ref'd), nullptr when none */

@@ -6198,6 +6198,36 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
     if (!c) return ERROR_NO_MORE_ITEMS;
     return (*out = new_handle(*c, view)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
+#include "util/reg_list.h"
+/* (what is allocated under the lock is a copy of what the key holds in memory anyway) */
+LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
+{
+    names.clear();
+    TT_REG_CALL;
+    if (is_performance(h)) return performance_key(h, ERROR_SUCCESS);
+    RegRdLock l;
+    Cr cr;
+    Key *k = key_of_ro(l, h, nullptr, &cr, true, KEY_ENUM);
+    if (!k) return no_key();
+    if (is_predefined(h)) if (LONG e = need(h, k, KEY_ENUM)) return e;
+    const TrackedMap<Key *> *mach = cr.on && cr.mach ? &cr.mach->children : nullptr;
+    for (size_t i = 0; Key *const *c = merged_at(k->children, mach, i); i++) names.push_back((*c)->name);
+    return ERROR_SUCCESS;
+}
+LONG tt_reg_list_values(HANDLE h, std::vector<tt_reg_item> &items)
+{
+    items.clear();
+    TT_REG_CALL;
+    if (is_performance(h)) return performance_key(h, 50 /* ERROR_NOT_SUPPORTED */);
+    RegRdLock l;
+    Cr cr;
+    Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
+    if (!k) return no_key();
+    if (is_predefined(h)) if (LONG e = need(h, k, KEY_QUERY)) return e;
+    const TrackedMap<Value> *mach = cr.on && cr.mach ? &cr.mach->values : nullptr;
+    for (size_t i = 0; const Value *v = merged_at(k->values, mach, i); i++) items.push_back({ v->name, v->type, v->data });
+    return ERROR_SUCCESS;
+}
 /* a counted name as the calls here take it (NAME_NUL) */
 void tt_reg_counted_name(u16 *n) { *n = path_of(*n); }
 /* NtQueryValueKey: one-lock lookup preserving the value's stored name case */
