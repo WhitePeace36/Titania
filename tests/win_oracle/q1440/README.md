@@ -1,0 +1,5 @@
+# Open questions of wave 1440, answered by real Windows (10.0.26100)
+- `RUN1-ANSWERS.md` to `RUN5-ANSWERS.md`: the answers; `TESTS-PROVEN-WRONG.md`: existing test lines that Windows contradicts; `HOWTO.md`: how to ask more.
+- `raw.tar.zst` (`tar --zstd -xf raw.tar.zst`): `run1/` to `run5/` with the Windows tables, the tables of the same binaries on Titania 9bdeee4b9, flaky lists, summaries, build logs, SHA-256 of the programs and `RESULTS_COMMIT` (the commit of `win-probe-results`). Source: `win-probe.yml` on `windows-latest`, Windows Server 2025 Datacenter 10.0.26100.34034, 2026-12-23, programs `tools/win_probe/sweep111_oracle.c` to `sweep118_oracle.c`.
+- In the same archive `exports_win26100_2026-12-10_*` and `apisetschema_win26100_2026-12-10.json.gz`: exports of 125 DLLs per architecture and the API set schema, recorded on 2026-12-10 on Windows Server 2025, 10.0.26100 (results commit 64a48f465). The newer export tables are `run1/q1440_exports_<arch>.tsv`.
+- `cmp.py WINDOWS.tsv TITANIA.tsv REGEX [FLAKY.txt]`: the differences, equal ones grouped.

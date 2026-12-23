@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep51, sweep52]
+        suite: ["sweep118"]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -38,6 +38,27 @@ jobs:
             $vc = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter $vcName -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
           }
           $sum = "out\summary_${suite}_${arch}.txt"
+
+          # One oracle run with a 90 s cap; returns the summary line.
+          function Invoke-Oracle($exe, $tsv, $err, $tag) {
+            $t = Get-Date
+            $p = Start-Process -FilePath $exe -RedirectStandardOutput $tsv -RedirectStandardError $err -NoNewWindow -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(90000)) {
+              try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
+              try { $p.WaitForExit(10000) | Out-Null } catch {}
+              return "$tag TIMEOUT_90S elapsed=$([int]((Get-Date) - $t).TotalSeconds)s"
+            }
+            $p.WaitForExit()
+            return "$tag rc=$($p.ExitCode) elapsed=$([int]((Get-Date) - $t).TotalSeconds)s"
+          }
+          # key (first TSV column, case-sensitive) -> whole row
+          function Read-Rows($path) {
+            $m = [Collections.Hashtable]::new([StringComparer]::Ordinal)
+            if (Test-Path $path) { foreach ($l in [IO.File]::ReadAllLines((Resolve-Path $path).Path)) { $m[$l.Split("`t")[0]] = $l } }
+            return $m
+          }
+
           if (-not $vc) {
             "vcvars_${suite}_${arch} MISSING" | Out-File -Append $sum
             exit 0
@@ -86,28 +107,64 @@ jobs:
               "matrix_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
-          elseif ($suite -in @("sweep", "sweep2", "sweep3", "sweep4", "sweep5", "sweep6", "sweep7", "sweep8", "sweep9", "sweep10", "sweep11", "sweep12", "sweep13", "sweep14", "sweep15", "sweep16", "sweep17", "sweep18", "sweep19", "sweep20", "sweep21", "sweep22", "sweep23", "sweep24", "sweep25", "sweep26", "sweep27", "sweep28", "sweep29", "sweep30", "sweep31", "sweep32", "sweep33", "sweep34", "sweep35", "sweep36", "sweep37", "sweep38", "sweep39", "sweep40", "sweep41", "sweep42", "sweep43", "sweep44", "sweep45", "sweep46", "sweep47", "sweep48", "sweep49", "sweep50", "sweep51", "sweep52")) {
-            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\${suite}_$arch.exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
-            if (Test-Path "out\${suite}_$arch.exe") {
-              $p = Start-Process -FilePath ".\out\${suite}_$arch.exe" -RedirectStandardOutput "out\${suite}_win26100_$arch.tsv" -RedirectStandardError "out\${suite}_win26100_${arch}_err.log" -NoNewWindow -PassThru
-              $null = $p.Handle
-              if (-not $p.WaitForExit(90000)) {
-                try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
-                $dt = [int]((Get-Date) - $t0).TotalSeconds
-                "${suite}_$arch TIMEOUT_90S elapsed=${dt}s" | Out-File -Append $sum
-              } else {
-                $p.WaitForExit()
-                $rc = $p.ExitCode
-                $dt = [int]((Get-Date) - $t0).TotalSeconds
-                "${suite}_$arch rc=$rc elapsed=${dt}s" | Out-File -Append $sum
+          # Hash all executables/DLLs in $bin, run twice for flaky detection, and log summary.
+          function Run-And-Hash($suite, $arch, $bin, $exe) {
+            if (Test-Path $exe) {
+              $binFull = (Resolve-Path $bin).Path
+              $hashes = Get-ChildItem $binFull -Recurse -File | Where-Object { $_.Extension -in '.exe','.dll','.manifest' } | Sort-Object FullName | ForEach-Object {
+                $rel = $_.FullName.Substring($binFull.Length + 1).Replace('\', '/')
+                "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $rel"
               }
+              $hashes | Out-File -Encoding ascii "$bin\SHA256SUMS"
+              $exeFull = (Resolve-Path $exe).Path
+              $tsv  = "out\${suite}_win26100_$arch.tsv"
+              $tsv2 = "out\${suite}_win26100_${arch}_run2.tsv"
+              $err2 = "out\${suite}_win26100_${arch}_run2_err.log"
+              Invoke-Oracle $exeFull $tsv "out\${suite}_win26100_${arch}_err.log" "${suite}_$arch" | Out-File -Append $sum
+              Invoke-Oracle $exeFull $tsv2 $err2 "${suite}_${arch}_run2" | Out-File -Append $sum
+              $r1 = Read-Rows $tsv
+              $r2 = Read-Rows $tsv2
+              [string[]]$flaky = @(@($r1.Keys) + @($r2.Keys) | Sort-Object -Unique -CaseSensitive | Where-Object { $r1[$_] -cne $r2[$_] })
+              [IO.File]::WriteAllLines((Join-Path $PWD "out\flaky-${suite}-${arch}.txt"), $flaky)
+              "${suite}_$arch flaky=$($flaky.Count)" | Out-File -Append $sum
+              Remove-Item -Force -ErrorAction SilentlyContinue $tsv2, $err2
             } else {
               "${suite}_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
+
+          if ($suite -like 'sweep*' -or $suite -eq 'proc' -or $suite -eq 'state') {
+            $bin = "out\bin\$suite\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\${suite}_oracle.exe"
+            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:$exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
+            Run-And-Hash $suite $arch $bin $exe
+          }
+          elseif ($suite -eq 'abi') {
+            $bin = "out\bin\abi\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\abi_oracle.exe"
+            cmd /c "`"$vc`" && call tools\win_probe\abi\build_msvc.cmd $arch $bin" > "out\build_abi_$arch.log" 2>&1
+            Run-And-Hash $suite $arch $bin $exe
+          }
+          elseif ($suite -eq 'loader') {
+            $bin = "out\bin\loader\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\loader_oracle.exe"
+            cmd /c "`"$vc`" && call tools\win_probe\loader\scen\build_msvc.cmd $bin $arch mt" > "out\build_loader_$arch.log" 2>&1
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$bin\obj"
+            Run-And-Hash $suite $arch $bin $exe
+          }
+          elseif ($suite -eq 'trap') {
+            $bin = "out\bin\trap\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\trap_$arch.exe"
+            cmd /c "`"$vc`" && call tools\win_probe\trap\build_msvc.cmd $arch md $bin" > "out\build_trap_$arch.log" 2>&1
+            Run-And-Hash $suite $arch $bin $exe
+          }
           exit 0
 
-      - name: Cleanup binaries before upload
+      - name: Cleanup build intermediates before upload
         if: always()
         shell: pwsh
         run: |
@@ -117,7 +174,9 @@ jobs:
           if (-not (Test-Path $sum)) {
             "${suite}_${arch} STEP_TIMED_OUT_OR_ABORTED" | Out-File -Append $sum
           }
-          Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
+          # Keep out/bin/**/*.exe|*.dll; drop only compiler/linker intermediates.
+          Remove-Item -Force -ErrorAction SilentlyContinue *.obj
+          Get-ChildItem out -Recurse -File -Include *.obj, *.exp, *.lib, *.pdb -ErrorAction SilentlyContinue | Remove-Item -Force
 
       - name: Upload suite artifact
         if: always()
@@ -132,7 +191,7 @@ jobs:
     needs: [probe]
     if: always()
     timeout-minutes: 10
-    # win-conformance.yml's publish writes the same branch
+    # Serialize publishers: each one merges into the branch tip the previous one pushed.
     concurrency:
       group: win-probe-publish
       cancel-in-progress: false
@@ -144,31 +203,55 @@ jobs:
           pattern: win-oracle-*
           merge-multiple: true
 
-      - name: Publish combined results to win-probe-results branch
+      - name: Merge into win-probe-results (every other file and subdirectory kept, one orphan commit)
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set +e
+          set -euo pipefail
+          OUT="$PWD/out"
+          if [ -z "$(ls -A "$OUT" 2>/dev/null)" ]; then echo "no artifacts, nothing to publish"; exit 0; fi
           rm -rf /tmp/probe-repo
-          mkdir -p /tmp/probe-repo
-          cp -r out/* /tmp/probe-repo/
+          git init -q /tmp/probe-repo
           cd /tmp/probe-repo
-          cat summary_*.txt > summary_oracle.txt 2>/dev/null || true
-          git init -b win-probe-results
-          git config --global --add safe.directory '*'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          # keep win-conformance.yml's conformance/ (the rest of the branch is this run's)
-          # (set +e: a failed fetch must stop here, or the force-push below would drop conformance/)
-          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
-          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
-          if [ "$rc" = 0 ]; then
-              git fetch -q --depth=1 origin win-probe-results || { echo "::error::git fetch failed"; exit 1; }
-              git checkout FETCH_HEAD -- conformance 2>/dev/null
-          fi
-          git add .
-          git commit -m "win-oracle results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
-          git push --force origin HEAD:refs/heads/win-probe-results 2>&1
-          exit 0
+          TREE=/tmp/probe-tree
+          # Other workflows (abseil/, cares/, cpython/, ...) publish into the same branch: every attempt starts from the
+          # tip it fetched, replaces only this run's suite/arch files, and pushes with a lease on that tip. A lost race
+          # fetches the new tip and overlays again; nothing is ever pushed over a tip this job has not seen.
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$TREE"; mkdir -p "$TREE"
+            base=
+            rc=0; git ls-remote --exit-code --heads origin win-probe-results >/dev/null || rc=$?
+            if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$TREE"
+            elif [ "$rc" != 2 ]; then
+              echo "::error::git ls-remote failed (rc=$rc): not publishing"; exit 1
+            fi
+            # Drop the previous files of every suite/arch this run re-ran, so a failed build cannot leave a stale TSV.
+            for s in "$OUT"/summary_*_*.txt; do
+              [ -e "$s" ] || continue
+              b=$(basename "$s" .txt); b=${b#summary_}; suite=${b%_*}; arch=${b##*_}
+              rm -rf "$TREE/${suite}_win26100_${arch}.tsv" "$TREE/${suite}_win26100_${arch}_err.log" "$TREE/build_${suite}_${arch}.log" \
+                     "$TREE/flaky-${suite}-${arch}.txt" "$TREE/bin/${suite}/${arch}"
+            done
+            cp -r "$OUT"/. "$TREE"/
+            rm -f "$TREE/summary_oracle.txt"
+            cat "$TREE"/summary_*.txt > /tmp/summary_oracle.txt
+            mv /tmp/summary_oracle.txt "$TREE/summary_oracle.txt"
+            rm -f /tmp/probe.index
+            (cd "$TREE" && GIT_INDEX_FILE=/tmp/probe.index git --git-dir=/tmp/probe-repo/.git --work-tree=. add -A .)
+            new=$(GIT_INDEX_FILE=/tmp/probe.index git write-tree)
+            if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+            commit=$(git commit-tree "$new" -m "win-oracle results (latest: ${GITHUB_SHA} on ${GITHUB_REF_NAME})")
+            if git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"; then
+              exit 0
+            fi
+            echo "push lost a race (attempt $attempt): refetching"
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not publish after 5 attempts"; exit 1
