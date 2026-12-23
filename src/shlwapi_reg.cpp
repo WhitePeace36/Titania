@@ -9,7 +9,7 @@
 #include "shlwapi_int.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
-#include "util/reg_list.h"
+#include "util/reg_walk.h"
 #include <vector>
 
 using namespace shl;
@@ -161,22 +161,17 @@ LONG delete_empty_key(HANDLE k, const WCHAR *sub, bool orphan)
 }
 LONG copy_key(HANDLE src, HANDLE dst)
 {
-    DWORD subs = 0, maxsub = 0, vals = 0, maxname = 0, maxdata = 0;
-    LONG r = reg_info(src, &subs, &maxsub, &vals, &maxname, &maxdata);
+    std::vector<tt_reg_item> vals;
+    std::vector<std::u16string> subs;
+    LONG r = tt_reg_list_values(src, vals);
+    if (!r) r = tt_reg_list_keys(src, subs);
     if (r) return r;
-    std::vector<WCHAR> name((size_t)(maxname > maxsub ? maxname : maxsub) + 2);
-    std::vector<BYTE> data((size_t)maxdata + 2);
-    for (DWORD i = 0; i < vals; i++) {
-        DWORD nl = (DWORD)name.size(), dl = (DWORD)data.size(), t;
-        if ((r = reg_enum_value(src, i, name.data(), &nl, &t, data.data(), &dl))) return r;
-        if ((r = reg_set(dst, name.data(), t, data.data(), dl))) return r;
-    }
-    for (DWORD i = 0; i < subs; i++) {
-        DWORD nl = (DWORD)name.size();
-        if ((r = reg_enum_key(src, i, name.data(), &nl))) return r;
+    for (const tt_reg_item &v : vals) if ((r = reg_set(dst, (const WCHAR *)v.name.c_str(), v.type, v.data.data(), (DWORD)v.data.size()))) return r;
+    for (const std::u16string &name : subs) {
+        const std::u16string sub = tt_reg_walk_name(name);
         Key s, d;
-        if ((r = reg_open(src, name.data(), KEY_READ_, &s.h))) return r;
-        if ((r = reg_create(dst, name.data(), &d.h))) return r;
+        if ((r = reg_create(dst, (const WCHAR *)sub.c_str(), &d.h))) return r;   /* before the source is opened (Win11 26100, q1440.nul.SHCopyKeyW.NUL_in_the_middle) */
+        if ((r = reg_open(src, (const WCHAR *)sub.c_str(), KEY_READ_, &s.h))) return r;
         if ((r = copy_key(s.h, d.h))) return r;
     }
     return ERROR_SUCCESS;
@@ -293,9 +288,8 @@ static WINAPI LONG tt_SHEnumValueA(HANDLE k, DWORD i, char *name, DWORD *nlen, D
     std::vector<WCHAR> w(16384); DWORD n = 16384, type = 0, dn = 0;
     LONG r = reg_enum_value(k, i, w.data(), &n, &type, nullptr, &dn);
     if (r) return r;
-    std::vector<BYTE> data((size_t)dn + 2, 0);
-    n = 16384;
-    if ((r = reg_enum_value(k, i, w.data(), &n, &type, data.data(), &dn))) return r;
+    std::vector<BYTE> data;
+    if ((r = tt_sized_read(dn, ERROR_MORE_DATA_, [&](DWORD &size) { data.assign((size_t)size + 2, 0); n = 16384; return reg_enum_value(k, i, w.data(), &n, &type, data.data(), &size); }))) return r;
     if (name || nlen) {
         std::string a = to_a(w.data());
         if (!name || !nlen) return ERROR_INVALID_PARAMETER_;
