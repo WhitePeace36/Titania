@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "rpc_server_flag.h"
 #include "util/completing.h"
+#include "util/flock_ns.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -51,6 +52,7 @@ constexpr LONG JET_errInvalidSesid        = -1104;
 constexpr LONG JET_errDatabaseDuplicate   = -1201;
 constexpr LONG JET_errDatabaseNotFound    = -1203;
 constexpr LONG JET_errDatabaseCorrupted   = -1206;
+constexpr LONG JET_errDatabaseSharingViolation = -1216;
 constexpr LONG JET_errInvalidDatabaseId   = -1010;
 constexpr LONG JET_errTableDuplicate      = -1303;
 constexpr LONG JET_errObjectNotFound      = -1305;
@@ -128,6 +130,7 @@ constexpr ULONG JET_bitSetAppendLV_       = 0x00000001u;
 constexpr ULONG JET_bitSetOverwriteLV_    = 0x00000004u;
 constexpr ULONG JET_bitSetZeroLength_     = 0x00000020u;
 constexpr ULONG JET_bitTableReadOnly_     = 0x00000004u;
+constexpr ULONG JET_bitDbReadOnly_        = 0x00000001u;
 constexpr ULONG JET_bitColumnFixed_       = 0x00000001u;
 constexpr ULONG JET_bitColumnTagged_      = 0x00000002u;
 constexpr ULONG JET_bitColumnNotNULL_     = 0x00000004u;
@@ -322,6 +325,10 @@ struct DbIoState {
     uint64_t save_gen = 0;
     uint64_t flushed_gen = 0;
     tt_completing saving;   /* queue_db_save .. flush_db_saves */
+    /* under io_lock: the file while an instance of this process has it attached (else -1), its flock, and that instance */
+    int held = -1;
+    bool shared = false;
+    ULONG_PTR owner = 0;
     ~DbIoState() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&state_mu); pthread_mutex_destroy(&io_lock); }
 };
 
@@ -330,6 +337,7 @@ struct DatabaseData {
     std::string unix_path;  /* host path for persistence */
     bool dirty = false;
     bool attached = true;
+    bool read_only = false; /* JET_bitDbReadOnly: others may read the file too, nobody writes */
     ULONG max_pages = 0;
     std::map<std::string, TableData> tables; /* keyed by lowercase table name */
     std::shared_ptr<DbIoState> io;
@@ -472,6 +480,16 @@ std::string wstr_to_utf8(const WCHAR *w)
     return std::string(u.c_str());
 }
 
+/* One key for every spelling of a database's path: two attached copies of one file would overwrite each other */
+std::string db_key_for(const std::string &wpath, std::string *unix_path = nullptr)
+{
+    char *up = wpath.empty() ? nullptr : tt_win_to_unix(wpath.c_str());
+    std::string u = up ? up : "";
+    free(up);
+    if (unix_path) *unix_path = u;
+    return to_lower_ascii(u.empty() ? wpath : u);
+}
+
 void write_u32(std::vector<BYTE> &buf, uint32_t v)
 {
     BYTE b[4]; memcpy(b, &v, 4);
@@ -523,15 +541,60 @@ static LONG jet_err_from_errno(int e)
     return JET_errDiskIO;
 }
 
+static LONG keep_err(LONG a, LONG b) { return a < 0 ? a : b; }
+
+/* A database belongs to one process at a time (its rows are kept in memory, a save writes the whole file): an flock on
+ * the file itself, which goes with the process. LOCK_SH: attached for reading only. JET_errFileAccessDenied: another
+ * instance has it, here or in another process. A file system without flock: fd is open, nothing is locked. */
+[[nodiscard]] static LONG db_file_lock(const std::string &path, int op, int &fd)
+{
+    for (int tries = 0;; tries++) {
+        do fd = open(path.c_str(), (op == LOCK_SH ? O_RDONLY : O_RDWR) | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        while (fd < 0 && errno == EINTR);
+        if (fd < 0 && errno != ENOENT && op != LOCK_SH)   /* (a write-protected file can be locked too) */
+            fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        if (fd < 0) return errno == ENOENT ? JET_errFileNotFound : jet_err_from_errno(errno);
+        if (tt_flock_eintr_blocked(fd, op | LOCK_NB) && errno == EWOULDBLOCK) {
+            close(fd);
+            fd = -1;
+            return JET_errFileAccessDenied;
+        }
+        struct stat a, b;
+        if (!fstat(fd, &a) && !stat(path.c_str(), &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino) return JET_errSuccess;
+        if (tries == 100) return JET_errSuccess;   /* a file system whose inode numbers change */
+        close(fd);   /* a save put a new file there meanwhile */
+    }
+}
+static void db_file_unlock(int &fd)
+{
+    if (fd < 0) return;
+    flock(fd, LOCK_UN);   /* also for a child that is between fork and exec */
+    close(fd);
+    fd = -1;
+}
+/* what an instance held after its last save */
+static void db_io_release(const std::shared_ptr<DbIoState> &io)
+{
+    if (!io) return;
+    tt::ScopedLock io_lk(io->io_lock);
+    db_file_unlock(io->held);
+}
+
 /* Crash-safe replace: write a unique temp file next to the database, flush it, then rename() over the old
  * file, so a crash, kill or full disk leaves either the old or the new database, never a truncated one.
- * excl=true uses RENAME_NOREPLACE (without it a hard link) so !overwrite never clobbers an existing file. */
-static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &data, bool excl = false)
+ * excl=true uses RENAME_NOREPLACE (without it a hard link) so !overwrite never clobbers an existing file.
+ * held: the lock of an attached database, which moves to the new file; nullptr: refused while an instance has the file. */
+[[nodiscard]] static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &data, bool excl = false, int *held = nullptr)
 {
     static std::atomic<unsigned> seq{ 0 };
     if (excl) {
         struct stat st;
         if (stat(path.c_str(), &st) == 0) return JET_errDatabaseDuplicate;
+    }
+    struct Lock { int fd = -1; ~Lock() { db_file_unlock(fd); } } old;
+    if (!excl && !held) {
+        LONG e = db_file_lock(path, LOCK_EX, old.fd);
+        if (e < 0 && e != JET_errFileNotFound) return e;
     }
     std::string tmp;
     int fd = -1;
@@ -549,7 +612,8 @@ static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &
         else err = n < 0 ? errno : EIO;
     }
     if (!err && fdatasync(fd) != 0) err = errno;
-    if (close(fd) != 0 && !err) err = errno;
+    if (held) flock(fd, LOCK_EX | LOCK_NB);   /* before others can see it by its name */
+    else if (close(fd) != 0 && !err) err = errno;
     if (!err) {
         if (excl) {
             if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) != 0) {
@@ -564,6 +628,10 @@ static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &
         } else if (rename(tmp.c_str(), path.c_str()) != 0) {
             err = errno;
         }
+    }
+    if (held) {
+        if (!err) std::swap(fd, *held);
+        db_file_unlock(fd);
     }
     if (err) {
         unlink(tmp.c_str());
@@ -630,7 +698,7 @@ struct PendingDbSave {
 
 /* Snapshot db into saves under g_ese_lock; actual write+fdatasync+rename runs off g_ese_lock under per-path io_lock.
  * What was queued must be flushed: until then the thread cannot be stopped (util/completing.h). */
-LONG queue_db_save(const std::shared_ptr<DatabaseData> &db, std::vector<PendingDbSave> &saves)
+[[nodiscard]] LONG queue_db_save(const std::shared_ptr<DatabaseData> &db, std::vector<PendingDbSave> &saves)
 {
     if (!db || db->unix_path.empty()) return JET_errSuccess;
     if (!db->io) db->io = db_io_for(db->unix_path);
@@ -651,7 +719,7 @@ LONG queue_db_save(const std::shared_ptr<DatabaseData> &db, std::vector<PendingD
 }
 
 /* Under g_ese_lock: queue dirty save and record per-path io barrier whenever any save is inflight/unflushed. */
-LONG collect_db_barrier(const std::shared_ptr<DatabaseData> &db,
+[[nodiscard]] LONG collect_db_barrier(const std::shared_ptr<DatabaseData> &db,
                         std::vector<PendingDbSave> &saves,
                         std::vector<std::shared_ptr<DbIoState>> &waits)
 {
@@ -669,7 +737,7 @@ LONG collect_db_barrier(const std::shared_ptr<DatabaseData> &db,
 }
 
 /* Perform durable disk I/O off g_ese_lock under per-unix_path io_lock (never nests with g_ese_lock). */
-LONG flush_db_saves(const std::vector<PendingDbSave> &saves)
+[[nodiscard]] LONG flush_db_saves(const std::vector<PendingDbSave> &saves)
 {
     LONG first_err = JET_errSuccess;
     for (const auto &s : saves) {
@@ -683,7 +751,7 @@ LONG flush_db_saves(const std::vector<PendingDbSave> &saves)
                 skip = (s.gen <= s.io->flushed_gen);
             }
             if (!skip) {
-                err = write_file_atomic(s.path, s.data);
+                err = write_file_atomic(s.path, s.data, false, &s.io->held);
                 if (err == JET_errSuccess) {
                     tt::ScopedLock sl(s.io->state_mu);
                     if (s.gen > s.io->flushed_gen) s.io->flushed_gen = s.gen;
@@ -705,7 +773,7 @@ LONG flush_db_saves(const std::vector<PendingDbSave> &saves)
     return first_err;
 }
 
-LONG flush_and_wait_db_barriers(const std::vector<PendingDbSave> &saves,
+[[nodiscard]] LONG flush_and_wait_db_barriers(const std::vector<PendingDbSave> &saves,
                                 const std::vector<std::shared_ptr<DbIoState>> &waits)
 {
     LONG err = flush_db_saves(saves);
@@ -714,13 +782,13 @@ LONG flush_and_wait_db_barriers(const std::vector<PendingDbSave> &saves,
 }
 
 /* Used only by off-lock stack-local DatabaseData helpers (JetCompact / JetUpgradeDatabase). */
-LONG save_database_to_disk(DatabaseData &db)
+[[nodiscard]] LONG save_database_to_disk(DatabaseData &db, int *held)
 {
     if (db.unix_path.empty()) return JET_errSuccess;
     std::vector<BYTE> out;
     LONG err = serialize_database(db, out);
     if (err < 0) return err;
-    err = write_file_atomic(db.unix_path, out);
+    err = write_file_atomic(db.unix_path, out, false, held);
     if (err == JET_errSuccess) db.dirty = false;
     return err;
 }
@@ -1386,13 +1454,17 @@ static WINAPI LONG tt_JetTerm2(ULONG_PTR instance, ULONG grbit)
     (void)grbit;
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
+    std::vector<std::shared_ptr<DbIoState>> ios;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = find_instance(instance);
         if (!inst) return JET_errInvalidInstance;
         /* Persist any dirty databases & wait for any in-flight flushes */
-        for (auto &kv : inst->databases)
-            collect_db_barrier(kv.second, saves, waits);
+        for (auto &kv : inst->databases) {
+            err = keep_err(err, collect_db_barrier(kv.second, saves, waits));
+            ios.push_back(kv.second->io);
+        }
         /* Close all sessions and cursors belonging to this instance */
         for (auto it = g_sessions.begin(); it != g_sessions.end(); ) {
             if (it->second->inst_handle == instance) {
@@ -1408,8 +1480,9 @@ static WINAPI LONG tt_JetTerm2(ULONG_PTR instance, ULONG grbit)
         }
         g_instances.erase(instance);
     }
-    flush_and_wait_db_barriers(saves, waits);
-    return JET_errSuccess;
+    err = keep_err(err, flush_and_wait_db_barriers(saves, waits));
+    for (const auto &io : ios) db_io_release(io);
+    return err;
 }
 
 static WINAPI LONG tt_JetTerm(ULONG_PTR instance)
@@ -1464,12 +1537,11 @@ static WINAPI LONG tt_JetCreateDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
         return JET_errInvalidParameter;
     std::string wpath = wstr_to_utf8(szFilename);
     if (wpath.empty()) return JET_errInvalidParameter;
-    std::string key = to_lower_ascii(wpath);
-    char *up = tt_win_to_unix(wpath.c_str());
-    std::string unix_path = up ? std::string(up) : std::string();
-    free(up);
+    std::string unix_path;
+    std::string key = db_key_for(wpath, &unix_path);
 
     bool overwrite = (grbit & 0x00000200u) != 0; /* JET_bitDbOverwriteExisting */
+    ULONG_PTR inst_h = 0;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
@@ -1477,6 +1549,7 @@ static WINAPI LONG tt_JetCreateDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
         if (!ses) return JET_errInvalidSesid;
         if (!overwrite && inst->databases.count(key))
             return JET_errDatabaseDuplicate;
+        inst_h = ses->inst_handle;
     }
     auto io = db_io_for(unix_path);
     wait_db_io_idle(io);
@@ -1486,30 +1559,49 @@ static WINAPI LONG tt_JetCreateDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
     db->attached = true;
     db->dirty = false;
     db->io = io;
+    bool mine = false;   /* attached to this instance already */
     if (!unix_path.empty()) {
         tt::ScopedLock io_lk(io->io_lock);
         std::vector<BYTE> out;
         if (serialize_database(*db, out) < 0)
             return JET_errFileAccessDenied;
-        LONG werr = write_file_atomic(unix_path, out, !overwrite);
-        if (werr == JET_errDatabaseDuplicate) return JET_errDatabaseDuplicate;
-        if (werr < 0) return JET_errFileAccessDenied;
+        mine = io->held >= 0;
+        if (mine && (io->owner != inst_h || io->shared)) return overwrite ? JET_errDatabaseSharingViolation : JET_errDatabaseDuplicate;
+        LONG werr;
+        for (int tries = 0;; tries++) {
+            if (overwrite && io->held < 0) {
+                werr = db_file_lock(unix_path, LOCK_EX, io->held);
+                if (werr < 0 && werr != JET_errFileNotFound) return werr;
+            }
+            /* no file yet: another process that makes it at the same moment is not overwritten either */
+            werr = write_file_atomic(unix_path, out, !overwrite || (io->held < 0 && tries < 4), &io->held);
+            if (werr != JET_errDatabaseDuplicate || !overwrite) break;
+        }
+        if (werr < 0) {
+            if (!mine) db_file_unlock(io->held);
+            return werr == JET_errDatabaseDuplicate || werr == JET_errDiskFull ? werr : JET_errFileAccessDenied;
+        }
+        io->owner = inst_h;
+        io->shared = false;
         {
             tt::ScopedLock sl(io->state_mu);
             io->flushed_gen = ++io->save_gen;
         }
     }
-    tt::ScopedLock lk(g_ese_lock);
-    EseInstance *inst = nullptr;
-    EseSession *ses = find_session(sesid, &inst);
-    if (!ses) return JET_errInvalidSesid;
-    if (!overwrite && inst->databases.count(key))
-        return JET_errDatabaseDuplicate;
-    inst->databases[key] = db;
-    ULONG id = ses->next_dbid++;
-    ses->open_dbs[id] = key;
-    *pdbid = id;
-    return JET_errSuccess;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        EseInstance *inst = nullptr;
+        EseSession *ses = find_session(sesid, &inst);
+        if (ses) {
+            inst->databases[key] = db;
+            ULONG id = ses->next_dbid++;
+            ses->open_dbs[id] = key;
+            *pdbid = id;
+            return JET_errSuccess;
+        }
+    }
+    if (!mine) db_io_release(io);   /* the session ended meanwhile */
+    return JET_errInvalidSesid;
 }
 
 static WINAPI LONG tt_JetCreateDatabaseW(ULONG_PTR sesid, const WCHAR *szFilename, const WCHAR *szConnect, ULONG *pdbid, ULONG grbit)
@@ -1520,15 +1612,14 @@ static WINAPI LONG tt_JetCreateDatabaseW(ULONG_PTR sesid, const WCHAR *szFilenam
 
 static WINAPI LONG tt_JetAttachDatabase2W(ULONG_PTR sesid, const WCHAR *szFilename, ULONG cpgDatabaseSizeMax, ULONG grbit)
 {
-    (void)cpgDatabaseSizeMax; (void)grbit;
+    (void)cpgDatabaseSizeMax;
     if (!szFilename) return JET_errInvalidParameter;
     std::string wpath = wstr_to_utf8(szFilename);
     if (wpath.empty()) return JET_errInvalidParameter;
-    std::string key = to_lower_ascii(wpath);
-    char *up = tt_win_to_unix(wpath.c_str());
-    std::string unix_path = up ? std::string(up) : std::string();
-    free(up);
+    std::string unix_path;
+    std::string key = db_key_for(wpath, &unix_path);
 
+    ULONG_PTR inst_h = 0;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
@@ -1537,6 +1628,7 @@ static WINAPI LONG tt_JetAttachDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
         auto it = inst->databases.find(key);
         if (it != inst->databases.end() && it->second->attached)
             return JET_wrnDatabaseAttached;
+        inst_h = ses->inst_handle;
     }
 
     if (unix_path.empty()) return JET_errFileNotFound;
@@ -1546,23 +1638,36 @@ static WINAPI LONG tt_JetAttachDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
     db->path_key = key;
     db->unix_path = unix_path;
     db->attached = true;
+    db->read_only = (grbit & JET_bitDbReadOnly_) != 0;
     db->io = io;
     LONG err = JET_errSuccess;
     {
         tt::ScopedLock io_lk(io->io_lock);
-        err = load_database_from_disk(unix_path, *db);
+        if (io->held >= 0) {
+            err = JET_errDatabaseSharingViolation;   /* attached in this process */
+        } else {
+            err = db_file_lock(unix_path, db->read_only ? LOCK_SH : LOCK_EX, io->held);
+            if (err == JET_errSuccess) err = load_database_from_disk(unix_path, *db);
+            if (err != JET_errSuccess) db_file_unlock(io->held);
+            io->owner = inst_h;
+            io->shared = db->read_only;
+        }
     }
-    if (err != JET_errSuccess) return err;
+    if (err != JET_errSuccess && err != JET_errDatabaseSharingViolation) return err;
 
-    tt::ScopedLock lk(g_ese_lock);
-    EseInstance *inst = nullptr;
-    EseSession *ses = find_session(sesid, &inst);
-    if (!ses) return JET_errInvalidSesid;
-    auto it = inst->databases.find(key);
-    if (it != inst->databases.end() && it->second->attached)
-        return JET_wrnDatabaseAttached;
-    inst->databases[key] = db;
-    return JET_errSuccess;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        EseInstance *inst = nullptr;
+        EseSession *ses = find_session(sesid, &inst);
+        if (err != JET_errSuccess)   /* by this instance: another thread was faster */
+            return ses && inst->databases.count(key) ? JET_wrnDatabaseAttached : err;
+        if (ses) {
+            inst->databases[key] = db;
+            return JET_errSuccess;
+        }
+    }
+    db_io_release(io);   /* the session ended meanwhile */
+    return JET_errInvalidSesid;
 }
 
 static WINAPI LONG tt_JetAttachDatabaseW(ULONG_PTR sesid, const WCHAR *szFilename, ULONG grbit)
@@ -1577,28 +1682,36 @@ static WINAPI LONG tt_JetDetachDatabaseW(ULONG_PTR sesid, const WCHAR *szFilenam
         std::u16string fname_w;
         if (!tt_read_guest_wstr(szFilename, fname_w))
             return JET_errInvalidParameter;
-        key = to_lower_ascii(tt_u16_to_utf8(fname_w));
+        key = db_key_for(tt_u16_to_utf8(fname_w));
     }
-    std::vector<PendingDbSave> saves;
-    std::vector<std::shared_ptr<DbIoState>> waits;
-    {
-        tt::ScopedLock lk(g_ese_lock);
-        EseInstance *inst = nullptr;
-        EseSession *ses = find_session(sesid, &inst);
-        if (!ses) return JET_errInvalidSesid;
-        if (!szFilename) {
-            for (auto &kv : inst->databases)
-                collect_db_barrier(kv.second, saves, waits);
-            inst->databases.clear();
-        } else {
-            auto it = inst->databases.find(key);
-            if (it == inst->databases.end()) return JET_errDatabaseNotFound;
-            collect_db_barrier(it->second, saves, waits);
-            inst->databases.erase(it);
+    /* it stays attached until everything is saved, and when that fails */
+    for (;;) {
+        std::vector<PendingDbSave> saves;
+        std::vector<std::shared_ptr<DbIoState>> waits, ios;
+        LONG err = JET_errSuccess;
+        {
+            tt::ScopedLock lk(g_ese_lock);
+            EseInstance *inst = nullptr;
+            EseSession *ses = find_session(sesid, &inst);
+            if (!ses) return JET_errInvalidSesid;
+            if (szFilename && !inst->databases.count(key)) return JET_errDatabaseNotFound;
+            for (auto &kv : inst->databases) {
+                if (szFilename && kv.first != key) continue;
+                err = keep_err(err, collect_db_barrier(kv.second, saves, waits));
+                ios.push_back(kv.second->io);
+            }
+            if (saves.empty() && waits.empty() && err >= 0) {
+                if (szFilename) inst->databases.erase(key);
+                else inst->databases.clear();
+            }
         }
+        if (saves.empty() && waits.empty()) {
+            if (err >= 0) for (const auto &io : ios) db_io_release(io);
+            return err;
+        }
+        err = keep_err(err, flush_and_wait_db_barriers(saves, waits));
+        if (err < 0) return err;
     }
-    flush_and_wait_db_barriers(saves, waits);
-    return JET_errSuccess;
 }
 
 static WINAPI LONG tt_JetOpenDatabaseW(ULONG_PTR sesid, const WCHAR *szFilename, const WCHAR *szConnect, ULONG *pdbid, ULONG grbit)
@@ -1606,7 +1719,7 @@ static WINAPI LONG tt_JetOpenDatabaseW(ULONG_PTR sesid, const WCHAR *szFilename,
     (void)szConnect; (void)grbit;
     if (!szFilename || !pdbid || !tt_mem_writable(pdbid, sizeof(*pdbid)))
         return JET_errInvalidParameter;
-    std::string key = to_lower_ascii(wstr_to_utf8(szFilename));
+    std::string key = db_key_for(wstr_to_utf8(szFilename));
     if (key.empty()) return JET_errInvalidParameter;
 
     tt::ScopedLock lk(g_ese_lock);
@@ -1627,6 +1740,7 @@ static WINAPI LONG tt_JetCloseDatabase(ULONG_PTR sesid, ULONG dbid, ULONG grbit)
     (void)grbit;
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
@@ -1636,11 +1750,10 @@ static WINAPI LONG tt_JetCloseDatabase(ULONG_PTR sesid, ULONG dbid, ULONG grbit)
         if (it == ses->open_dbs.end()) return JET_errInvalidDatabaseId;
         auto dit = inst->databases.find(it->second);
         if (dit != inst->databases.end())
-            collect_db_barrier(dit->second, saves, waits);
+            err = collect_db_barrier(dit->second, saves, waits);
         ses->open_dbs.erase(it);
     }
-    flush_and_wait_db_barriers(saves, waits);
-    return JET_errSuccess;
+    return keep_err(err, flush_and_wait_db_barriers(saves, waits));
 }
 
 static WINAPI LONG tt_JetCreateTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTableName, ULONG lPages, ULONG lDensity, ULONG_PTR *ptableid)
@@ -1655,6 +1768,7 @@ static WINAPI LONG tt_JetCreateTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
 
     std::vector<PendingDbSave> saves;
     ULONG_PTR h = 0;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
@@ -1665,6 +1779,7 @@ static WINAPI LONG tt_JetCreateTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
         auto dit = inst->databases.find(oit->second);
         if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
         DatabaseData &db = *dit->second;
+        if (db.read_only) return JET_errPermissionDenied;
         if (db.tables.count(tkey)) return JET_errTableDuplicate;
         TableData td;
         td.name = tname;
@@ -1677,7 +1792,7 @@ static WINAPI LONG tt_JetCreateTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
             ses->tx_undo.push_back(std::move(u));
         }
         db.dirty = true;
-        if (ses->tx_marks.empty()) queue_db_save(dit->second, saves);
+        if (ses->tx_marks.empty()) err = queue_db_save(dit->second, saves);
 
         auto cur = std::make_unique<EseCursor>();
         cur->handle = g_next_tbl++;
@@ -1689,7 +1804,12 @@ static WINAPI LONG tt_JetCreateTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
         h = cur->handle;
         g_cursors[h] = std::move(cur);
     }
-    flush_db_saves(saves);
+    err = keep_err(err, flush_db_saves(saves));
+    if (err < 0) {   /* as a commit that fails: the table stays in memory for the next save; nobody knows the cursor */
+        tt::ScopedLock lk(g_ese_lock);
+        g_cursors.erase(h);
+        return err;
+    }
     *ptableid = h;
     return JET_errSuccess;
 }
@@ -1710,6 +1830,7 @@ static WINAPI LONG tt_JetDeleteTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
         if (oit == ses->open_dbs.end()) return JET_errInvalidDatabaseId;
         auto dit = inst->databases.find(oit->second);
         if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
+        if (dit->second->read_only) return JET_errPermissionDenied;
         auto tit = dit->second->tables.find(tkey);
         if (tit == dit->second->tables.end()) return JET_errObjectNotFound;
         if (!ses->tx_marks.empty()) {
@@ -1747,6 +1868,7 @@ static WINAPI LONG tt_JetAddColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WC
 
     std::vector<PendingDbSave> saves;
     ULONG cid = 0;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
@@ -1789,10 +1911,11 @@ static WINAPI LONG tt_JetAddColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WC
                 ses->tx_undo.push_back(std::move(u));
             }
             db->dirty = true;
-            if (ses->tx_marks.empty()) queue_db_save(db_sp, saves);
+            if (ses->tx_marks.empty()) err = queue_db_save(db_sp, saves);
         }
     }
-    flush_db_saves(saves);
+    err = keep_err(err, flush_db_saves(saves));
+    if (err < 0) return err;
     if (pcolumnid) *pcolumnid = cid;
     return JET_errSuccess;
 }
@@ -1824,7 +1947,7 @@ static WINAPI LONG tt_JetOpenTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *sz
     cur->dbid = dbid;
     cur->db_key = oit->second;
     cur->table_key = tkey;
-    cur->read_only = (grbit & JET_bitTableReadOnly_) != 0;
+    cur->read_only = (grbit & JET_bitTableReadOnly_) || dit->second->read_only;
     const auto &order = get_index_order(tit->second, active_index(tit->second, cur.get())).order;
     cur->row_index = order.empty() ? -1 : (int64_t)order[0];
     ULONG_PTR h = cur->handle;
@@ -2217,6 +2340,7 @@ static WINAPI LONG tt_JetUpdate(ULONG_PTR sesid, ULONG_PTR tableid, void *pvBook
 
     std::vector<PendingDbSave> saves;
     std::vector<BYTE> bm;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
@@ -2290,10 +2414,11 @@ static WINAPI LONG tt_JetUpdate(ULONG_PTR sesid, ULONG_PTR tableid, void *pvBook
         cur->update_buf = {};
         if (db) {
             db->dirty = true;
-            if (ses->tx_marks.empty()) queue_db_save(db_sp, saves);
+            if (ses->tx_marks.empty()) err = queue_db_save(db_sp, saves);
         }
     }
-    flush_db_saves(saves);
+    err = keep_err(err, flush_db_saves(saves));
+    if (err < 0) return err;
     if (pcbActual) *pcbActual = (ULONG)bm.size();
     if (pvBookmark) {
         if (cbBookmark < bm.size()) return JET_errBufferTooSmall;
@@ -3190,6 +3315,7 @@ static WINAPI LONG tt_JetRenameTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
     if (it == s->open_dbs.end()) return JET_errInvalidDatabaseId;
     auto dit = inst->databases.find(it->second);
     if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
+    if (dit->second->read_only) return JET_errPermissionDenied;
     auto tit = dit->second->tables.find(old_k);
     if (tit == dit->second->tables.end()) return JET_errObjectNotFound;
     if (old_k != new_k && dit->second->tables.count(new_k)) return JET_errTableDuplicate;
@@ -3228,6 +3354,7 @@ static WINAPI LONG tt_JetDeleteColumn2W(ULONG_PTR sesid, ULONG_PTR tableid, cons
     if (!ses || !inst) return JET_errInvalidSesid;
     auto cit = g_cursors.find(tableid);
     if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
+    if (cit->second->read_only) return JET_errPermissionDenied;
     DatabaseData *db = nullptr;
     TableData *t = resolve_cursor_table(cit->second.get(), inst, &db);
     if (!t) return JET_errInvalidTableId;
@@ -3280,6 +3407,7 @@ static WINAPI LONG tt_JetRenameColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const
     if (!ses || !inst) return JET_errInvalidSesid;
     auto cit = g_cursors.find(tableid);
     if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
+    if (cit->second->read_only) return JET_errPermissionDenied;
     DatabaseData *db = nullptr;
     TableData *t = resolve_cursor_table(cit->second.get(), inst, &db);
     if (!t) return JET_errInvalidTableId;
@@ -3326,6 +3454,7 @@ static WINAPI LONG tt_JetSetColumnDefaultValueW(ULONG_PTR sesid, ULONG dbid, con
     if (it == s->open_dbs.end()) return JET_errInvalidDatabaseId;
     auto dit = inst->databases.find(it->second);
     if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
+    if (dit->second->read_only) return JET_errPermissionDenied;
     auto tit = dit->second->tables.find(tk);
     if (tit == dit->second->tables.end()) return JET_errObjectNotFound;
     for (size_t ci = 0; ci < tit->second.columns.size(); ci++) {
@@ -4627,16 +4756,16 @@ static WINAPI LONG tt_JetStopServiceInstance(ULONG_PTR instance)
 {
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = resolve_inst_or_default(instance, instance == 0);
         if (!inst) return instance ? JET_errInvalidInstance : JET_errNotInitialized;
         for (auto &kv : inst->databases)
-            collect_db_barrier(kv.second, saves, waits);
+            err = keep_err(err, collect_db_barrier(kv.second, saves, waits));
         inst->service_stopped = true;
     }
-    flush_and_wait_db_barriers(saves, waits);
-    return JET_errSuccess;
+    return keep_err(err, flush_and_wait_db_barriers(saves, waits));
 }
 static WINAPI LONG tt_JetStopService(void) { return tt_JetStopServiceInstance(0); }
 static WINAPI LONG tt_JetStopBackupInstance(ULONG_PTR instance)
@@ -4653,17 +4782,17 @@ static WINAPI LONG tt_JetTruncateLogInstance(ULONG_PTR instance)
 {
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = resolve_inst_or_default(instance, instance == 0);
         if (!inst) return instance ? JET_errInvalidInstance : JET_errNotInitialized;
         if (!inst->initialized) return JET_errNotInitialized;
         for (auto &kv : inst->databases)
-            collect_db_barrier(kv.second, saves, waits);
+            err = keep_err(err, collect_db_barrier(kv.second, saves, waits));
         inst->log_gen_truncated++;
     }
-    flush_and_wait_db_barriers(saves, waits);
-    return JET_errSuccess;
+    return keep_err(err, flush_and_wait_db_barriers(saves, waits));
 }
 static WINAPI LONG tt_JetTruncateLog(void) { return tt_JetTruncateLogInstance(0); }
 
@@ -4765,18 +4894,23 @@ static WINAPI LONG tt_JetBeginExternalBackupInstance(ULONG_PTR inst_h, ULONG grb
 {
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = resolve_inst_or_default(inst_h, inst_h == 0);
         if (!inst) return inst_h ? JET_errInvalidInstance : JET_errNotInitialized;
         if (inst->backup_active) return JET_errBackupInProgress;
         for (auto &kv : inst->databases)
-            collect_db_barrier(kv.second, saves, waits);
+            err = keep_err(err, collect_db_barrier(kv.second, saves, waits));
         inst->backup_active = true;
         inst->backup_grbit = grbit;
     }
-    flush_and_wait_db_barriers(saves, waits);
-    return JET_errSuccess;
+    err = keep_err(err, flush_and_wait_db_barriers(saves, waits));
+    if (err < 0) {
+        tt::ScopedLock lk(g_ese_lock);
+        if (EseInstance *inst = resolve_inst_or_default(inst_h, inst_h == 0)) inst->backup_active = false;
+    }
+    return err;
 }
 static WINAPI LONG tt_JetBeginExternalBackup(ULONG grbit)
 {
@@ -5150,6 +5284,7 @@ static WINAPI LONG tt_JetOSSnapshotFreezeW(ULONG_PTR snapId, ULONG *pcInstanceIn
     if (paInstanceInfo && !tt_mem_writable(paInstanceInfo, sizeof(void *))) return JET_errInvalidParameter;
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         auto sit = g_snapshots.find(snapId);
@@ -5157,10 +5292,16 @@ static WINAPI LONG tt_JetOSSnapshotFreezeW(ULONG_PTR snapId, ULONG *pcInstanceIn
         if (sit->second.state != EseSnapshot::PREPARED) return JET_errOSSnapshotInvalidSequence;
         for (auto &kv : g_instances)
             for (auto &dbkv : kv.second->databases)
-                collect_db_barrier(dbkv.second, saves, waits);
+                err = keep_err(err, collect_db_barrier(dbkv.second, saves, waits));
         sit->second.state = EseSnapshot::FROZEN;
     }
-    flush_and_wait_db_barriers(saves, waits);
+    err = keep_err(err, flush_and_wait_db_barriers(saves, waits));
+    if (err < 0) {
+        tt::ScopedLock lk(g_ese_lock);
+        auto sit = g_snapshots.find(snapId);
+        if (sit != g_snapshots.end()) sit->second.state = EseSnapshot::PREPARED;
+        return err;
+    }
     if (pcInstanceInfo) *pcInstanceInfo = 0;
     if (paInstanceInfo) *paInstanceInfo = nullptr;
     return JET_errSuccess;
@@ -5249,18 +5390,23 @@ static WINAPI LONG tt_JetSnapshotStartW(ULONG_PTR inst_h, const WCHAR *szSnap, U
     if (!szSnap || !read_guest_wstr_ese(szSnap, sname) || sname.empty()) return JET_errInvalidParameter;
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = find_instance(inst_h);
         if (!inst) return JET_errInvalidInstance;
         if (inst->snapshot_active) return JET_errOSSnapshotInvalidSequence;
         for (auto &kv : inst->databases)
-            collect_db_barrier(kv.second, saves, waits);
+            err = keep_err(err, collect_db_barrier(kv.second, saves, waits));
         inst->snapshot_active = true;
         inst->snapshot_name = std::move(sname);
     }
-    flush_and_wait_db_barriers(saves, waits);
-    return JET_errSuccess;
+    err = keep_err(err, flush_and_wait_db_barriers(saves, waits));
+    if (err < 0) {
+        tt::ScopedLock lk(g_ese_lock);
+        if (EseInstance *inst = find_instance(inst_h)) inst->snapshot_active = false;
+    }
+    return err;
 }
 static WINAPI LONG tt_JetSnapshotStartA(ULONG_PTR inst_h, const char *szSnap, ULONG grbit)
 {
@@ -5307,7 +5453,7 @@ static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCH
     db.unix_path = dst_u;
     auto dst_io = db_io_for(dst_u);
     wait_db_io_idle(dst_io);
-    { tt::ScopedLock io_lk(dst_io->io_lock); err = save_database_to_disk(db); }
+    { tt::ScopedLock io_lk(dst_io->io_lock); err = save_database_to_disk(db, dst_io->held >= 0 ? &dst_io->held : nullptr); }
     if (err < 0) return err;
     if (pfn) {
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
@@ -5331,6 +5477,7 @@ static WINAPI LONG tt_JetDefragment3W(ULONG_PTR sesid, ULONG dbid, const WCHAR *
     if (pcSec && !tt_mem_writable(pcSec, sizeof(ULONG))) return JET_errInvalidParameter;
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG err = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
@@ -5342,9 +5489,10 @@ static WINAPI LONG tt_JetDefragment3W(ULONG_PTR sesid, ULONG dbid, const WCHAR *
         if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
         if (!tbl_s.empty() && !dit->second->tables.count(to_lower_ascii(tbl_s)))
             return JET_errObjectNotFound;
-        collect_db_barrier(dit->second, saves, waits);
+        err = collect_db_barrier(dit->second, saves, waits);
     }
-    flush_and_wait_db_barriers(saves, waits);
+    err = keep_err(err, flush_and_wait_db_barriers(saves, waits));
+    if (err < 0) return err;
     if (pcPasses) *pcPasses = 1;
     if (pcSec) *pcSec = 0;
     if (pfn) {
@@ -5411,7 +5559,7 @@ static WINAPI LONG tt_JetUpgradeDatabaseW(ULONG_PTR sesid, const WCHAR *szFile, 
     LONG err = load_database_from_disk(upath, db);
     if (err < 0) return err;
     db.unix_path = upath;
-    return save_database_to_disk(db);
+    return save_database_to_disk(db, io->held >= 0 ? &io->held : nullptr);
 }
 static WINAPI LONG tt_JetUpgradeDatabaseA(ULONG_PTR sesid, const char *szFile, const char *szSLV, ULONG grbit)
 {
