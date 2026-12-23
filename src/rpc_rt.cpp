@@ -69,10 +69,12 @@ const GUID nil_uuid = {};
 /* ------------------------------------------------------------------ strings */
 
 std::string lower(std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); return s; }
-char *dup_a(const std::string &s)
+char *dup_a(const std::string &s)   /* UTF-8 -> the ANSI code page */
 {
-    char *p = (char *)tt_heap_alloc(s.size() + 1, false);
-    if (p) memcpy(p, s.c_str(), s.size() + 1);
+    tt::UA a(s.c_str());
+    size_t n = a ? strlen(a) + 1 : 0;
+    char *p = n ? (char *)tt_heap_alloc(n, false) : nullptr;
+    if (p) memcpy(p, a, n);
     return p;
 }
 WCHAR *dup_w(const std::string &s)
@@ -808,7 +810,7 @@ DWORD resolve_binding(Binding *b, const RPC_INTERFACE_ *itf)
         for (unsigned i = 0; i < itf->RpcProtseqEndpointCount && itf->RpcProtseqEndpoint; i++) {
             const RPC_PROTSEQ_ENDPOINT_ &pe = itf->RpcProtseqEndpoint[i];
             if (pe.RpcProtocolSequence && pe.Endpoint && lower((const char *)pe.RpcProtocolSequence) == lower(b->protseq)) {
-                b->endpoint = (const char *)pe.Endpoint;
+                b->endpoint = from_a((const char *)pe.Endpoint);
                 return 0;
             }
         }
@@ -1140,7 +1142,7 @@ static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, 
         !rpc_probe_a(obj) || !rpc_probe_a(ps) || !rpc_probe_a(addr) || !rpc_probe_a(ep) || !rpc_probe_a(opt))
         return RPC_S_INVALID_ARG;
     std::string s;
-    DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
+    DWORD st = compose_common(from_a(obj), from_a(ps), from_a(addr), from_a(ep), from_a(opt), &s);
     if (st || !out) return (LONG)st;
     *out = dup_a(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
@@ -1174,7 +1176,7 @@ static WINAPI LONG tt_RpcStringBindingParseA(const char *sb, char **obj, char **
 {
     if (!sb) return RPC_S_INVALID_STRING_BINDING;
     if (!rpc_probe_a(sb)) return RPC_S_INVALID_ARG;
-    return parse_out<char>(sb, obj, ps, addr, ep, opt, dup_a);
+    return parse_out<char>(from_a(sb), obj, ps, addr, ep, opt, dup_a);
 }
 static WINAPI LONG tt_RpcStringBindingParseW(const WCHAR *sb, WCHAR **obj, WCHAR **ps, WCHAR **addr, WCHAR **ep, WCHAR **opt)
 {
@@ -1202,7 +1204,7 @@ static LONG from_string(const std::string &sb, void **out)
     *out = binding_publish(b);
     return 0;
 }
-static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(sb, out); }
+static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(from_a(sb), out); }
 static WINAPI LONG tt_RpcBindingFromStringBindingW(const WCHAR *sb, void **out)
 {
     /* Win11 26100 reads the string unchecked: NULL faults */
@@ -1362,7 +1364,7 @@ static WINAPI LONG tt_RpcServerUseProtseqEpA(const char *ps, unsigned max, const
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
     if (sd) check_sd_gle(sd);
-    DWORD st = ep ? ([&]() { std::string e = ep; return use_protseq(ps, &e, sd); })() : use_protseq(ps, nullptr, sd);
+    DWORD st = ep ? ([&]() { std::string e = from_a(ep); return use_protseq(ps, &e, sd); })() : use_protseq(ps, nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
     return (LONG)st;
 }
@@ -1719,7 +1721,7 @@ static WINAPI LONG tt_RpcBindingInqAuthClientA(void *h, void **privs, char **pri
     if (princ && !tt_mem_writable(princ, sizeof(*princ))) return RPC_S_INVALID_ARG;
     WCHAR *w = nullptr;
     LONG st = tt_RpcBindingInqAuthClientW(h, privs, princ ? &w : nullptr, level, svc, authz);
-    if (!st && princ) { tt::A8 a(w); *princ = a ? dup_a(a.c_str()) : nullptr; tt_heap_free(w); }
+    if (!st && princ) { *princ = w ? dup_a(from_w(w)) : nullptr; tt_heap_free(w); }
     return st;
 }
 /* RpcExceptionFilter: as I_RpcExceptionFilter (src/rpcrt4.cpp) */
