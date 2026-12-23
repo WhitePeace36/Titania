@@ -675,7 +675,11 @@ static void part_overlap(void)
             DWORD *bits = px + first * W + (c == 2 || c == 4 ? -sh : sh);   /* where the program's side is */
             if (bits + lines * W > px + n || (c >= 4 && up && r)) goto done;   /* no memory there: the other orientation has this shift; or lines not in this order */
             DWORD *src = c == 2 || c == 4 ? bits : px + first * W, *dst = c == 2 || c == 4 ? px + first * W : bits;
-            memmove(want + M + (dst - px), ref + M + (src - px), lines * W * 4);
+            if (c == 3) {   /* recorded (sweep147, dibits.*): the target is cleared, then the lines are copied from the top of the picture down */
+                DWORD *wd = want + M + (dst - px), *ws = want + M + (src - px);
+                memset(wd, 0, lines * W * 4);
+                for (int y = 0; y < lines; y++) { int l = up ? lines - 1 - y : y; memmove(wd + l * W, ws + l * W, W * 4); }
+            } else memmove(want + M + (dst - px), ref + M + (src - px), lines * W * 4);
             if (c == 2) ret = SetDIBits(dc, bm, 0, lines, bits, &b, DIB_RGB_COLORS);
             else if (c == 3) ret = GetDIBits(dc, bm, 0, lines, bits, &b, DIB_RGB_COLORS);
             else { expect = lines * W * 4; ret = c == 4 ? SetBitmapBits(bm, expect, bits) : GetBitmapBits(bm, expect, bits); }

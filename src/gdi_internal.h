@@ -244,6 +244,13 @@ struct blit_pin {
     }
     ~blit_pin() { unpin(); }
 };
+/* do these bytes overlap b's pixels? */
+static inline bool bitmap_overlaps(const gdi_bitmap *b, const void *p, size_t n)
+{
+    uintptr_t lo = (uintptr_t)b->top, span = (size_t)(b->h - 1) * (size_t)std::abs(b->pitch);
+    if (b->pitch < 0) lo -= span;
+    return (uintptr_t)p < lo + span + (size_t)b->stride && lo < (uintptr_t)p + n;
+}
 static inline void snapshot_bitmap(const gdi_bitmap *b, gdi_bitmap *out)
 {
     out->w = b->w; out->h = b->h; out->bpp = b->bpp; out->stride = b->stride;

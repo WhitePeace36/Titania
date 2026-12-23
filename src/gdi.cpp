@@ -1674,7 +1674,11 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         std::vector<uint8_t> line((size_t)stride);
         int cw = (int)std::min<long long>(b_snap.w, w);
         out.top = line.data(); out.pitch = stride;
-        for (long long j = 0; j < lines; j++) {
+        /* into its own bits: Windows clears the target first and copies then, from the top of the picture down (sweep147, dibits.*) */
+        bool own = lines > 0 && bitmap_overlaps(&b_snap, bits, (size_t)lines * (size_t)stride);
+        if (own) for (long long j = 0; j < lines; j++) tt_copy_short((uint8_t *)bits + j * (long long)stride, line.data(), (size_t)stride);
+        for (long long k = 0; k < lines; k++) {
+            long long j = own && h > 0 ? lines - 1 - k : k;
             long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
             uint8_t *dst = (uint8_t *)bits + j * (long long)stride;
             bool have = src_y >= 0 && src_y < b_snap.h, same = have && bpp == 32 && b_snap.bgra32() && out.bgra32();
