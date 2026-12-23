@@ -1788,6 +1788,17 @@ public:
         if (!eos_seen_ && clock_rate_ == 1.0f && t > rendered_end_) t = rendered_end_;
         return t;
     }
+    /* there is audio (or a known gap) up to `end`: a clock that stood at the old limit goes on from there */
+    void extend_locked(LONGLONG end)
+    {
+        if (end <= rendered_end_) return;
+        LONGLONG mono = mono_100ns();
+        if (ts_state_ == MFCLOCK_STATE_RUNNING && clock_rate_ == 1.0f && !eos_seen_ && ts_start_off_ + (mono - ts_start_mono_) > rendered_end_) {
+            ts_start_off_ = rendered_end_;
+            ts_start_mono_ = mono;
+        }
+        rendered_end_ = end;
+    }
     AudioRenderer() { for (auto &c : chan_) c = 1.0f; }
     ~AudioRenderer()
     {
@@ -1911,7 +1922,7 @@ public:
         if (clock_rate_ == 0.0f) { *wait = 5; return WAIT; }
         if (clock_rate_ != 1.0f) return t <= now ? DROP : (*wait = 5, WAIT);   /* other rates play muted */
         /* no audio up to t (a gap, or a device that took nothing): silence, and the clock goes on */
-        if (t > rendered_end_) rendered_end_ = t;
+        extend_locked(t);
         UINT32 pad = 0;
         client_->GetCurrentPadding(&pad);
         LONGLONG lead = (LONGLONG)pad * 10000000 / rate_;   /* what is queued plays before this sample */
@@ -1965,7 +1976,7 @@ public:
                     if (!playing_) { client_->Start(); playing_ = true; }
                     done += n;
                     end_ = t + (LONGLONG)done * 10000000 / rate_;
-                    if (end_ > rendered_end_) rendered_end_ = end_;
+                    extend_locked(end_);
                 }
                 if (done >= frames) break;
             }
@@ -2050,6 +2061,7 @@ public:
         tt::ScopedLock l(lock_);
         ts_start_mono_ = mono_100ns();
         ts_start_off_ = ts_paused_;
+        rendered_end_ = std::max(rendered_end_, ts_start_off_);   /* another rate runs past the audio */
         ts_state_ = MFCLOCK_STATE_RUNNING;
         pthread_cond_broadcast(&cond_);
         if (!shut_down_ && client_ && !playing_) {
@@ -2063,6 +2075,7 @@ public:
         if (ts_state_ == MFCLOCK_STATE_RUNNING) {
             ts_start_off_ = compute_time_locked(mono);
             ts_start_mono_ = mono;
+            rendered_end_ = std::max(rendered_end_, ts_start_off_);   /* another rate runs past the audio */
         }
         clock_rate_ = r;
     }
