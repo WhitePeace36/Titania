@@ -990,6 +990,7 @@ struct embed {
      * gone with the first GDI frame after the last one */
     struct tt_wl_embed *over = NULL;
     struct tt_wl_embed *front() const { return over ? over : surf; }
+    uint64_t turn = 0;           /* of relayout_one's reading that was written last */
     /* windows of this embed's process under its child that host nested children: XE_SUBCLIENT as it came */
     std::vector<tt_xp_msg> subs;
 };
@@ -1085,7 +1086,9 @@ bool nested_geometry(embed *e, HWND *top, RECT *pos, RECT *vis, POINT *origin, b
 void reapply_cursor(void);
 void relayout_one(embed *e, int level = 0)
 {
+    static uint64_t turns;
     tt_wl_lock();
+    uint64_t turn = ++turns;
     bool dead = e->dead; HWND parent = e->parent; RECT rel = e->rel; bool visible = e->visible; bool nested = e->outer != NULL;
     tt_wl_unlock();
     if (dead) return;
@@ -1098,7 +1101,8 @@ void relayout_one(embed *e, int level = 0)
     bool need_reapply = false;
     if (int d = __atomic_load_n(&tt_xembed_test_place, __ATOMIC_RELAXED); __builtin_expect(d > 0, 0) && __atomic_compare_exchange_n(&tt_xembed_test_place, &d, -1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) usleep((useconds_t)d * 1000);
     tt_wl_lock();
-    if (!e->dead) {
+    if (!e->dead && e->turn < turn) {   /* else another thread read the place after us and has written it (bug: the older one came last) */
+        e->turn = turn;
         if (nested) rel = e->rel;
         struct tt_wl_embed *above = nested && e->outer && !e->outer->dead ? e->outer->front() : NULL;   /* stacked above the outer child */
         /* nothing moved: no commits (this runs after every SetWindowPos of the process); a toplevel surface
