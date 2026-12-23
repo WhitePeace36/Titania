@@ -87,8 +87,8 @@ struct button {
     BYTE state = 0, style = 0;
     DWORD_PTR data = 0;
     INT_PTR str = -1;              /* string index, or -1 */
-    std::u16string text;           /* iString was a pointer: the button's own text */
-    bool has_text = false;
+    std::unique_ptr<std::u16string> text;   /* iString was a pointer: the button's own text. TB_GETBUTTON gives its address
+                                             * out: no part of the element, which moves when the vector grows */
     int cx = 0;                    /* TBIF_SIZE */
     RECT rect = {};
     bool dd_pressed = false;
@@ -131,7 +131,7 @@ int index_of(toolbar *t, int id, bool by_index)
 }
 const std::u16string *text_of(toolbar *t, const button &b)
 {
-    if (b.has_text) return &b.text;
+    if (b.text) return b.text.get();
     if (b.str >= 0 && b.str < (INT_PTR)t->strings.size()) return &t->strings[(size_t)b.str];
     return nullptr;
 }
@@ -219,6 +219,8 @@ int autosize_width(toolbar *t, const button &b)
     return w;
 }
 
+/* The tooltip is a window the program may subclass: what it is sent can add and delete buttons. The tooltip functions
+ * use b only before they send; their callers go by index and look again after each call. */
 void tooltip_rect(toolbar *t, const button &b)
 {
     if (!t->tips || is_sep(b)) return;
@@ -237,16 +239,33 @@ void tooltip_del(toolbar *t, const button &b)
     TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = t->hwnd; ti.uId = (UINT_PTR)b.id;
     send(t->tips, 0x0400 + 51 /* TTM_DELTOOLW */, 0, (LPARAM)&ti);
 }
+void for_each_button(toolbar *t, void (*f)(toolbar *, const button &))
+{
+    if (!t->tips) return;
+    for (size_t i = 0, n = t->buttons.size(); i < n && !t->dead && i < t->buttons.size(); i++) f(t, t->buttons[i]);
+}
+/* a button's id, and its tool with it. False: the button or the toolbar is gone */
+bool set_id(toolbar *t, int i, int id)
+{
+    auto there = [&] { return !t->dead && i < (int)t->buttons.size(); };
+    tooltip_del(t, t->buttons[(size_t)i]);
+    if (!there()) return false;
+    t->buttons[(size_t)i].id = id;
+    tooltip_add(t, t->buttons[(size_t)i]);
+    return there();
+}
 void create_tooltips(toolbar *t)
 {
     if (t->tips || !(tb_style(t) & TBSTYLE_TOOLTIPS)) return;
     UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
-    t->tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000,
-                               (int)0x80000000, t->hwnd, nullptr, nullptr, nullptr);
-    if (!t->tips) return;
+    HWND tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000,
+                                 (int)0x80000000, t->hwnd, nullptr, nullptr, nullptr);
+    if (!tips) return;
+    if (t->dead) { UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND)); DestroyWindow_(tips); return; }
+    t->tips = tips;
     struct { NMHDR_ hdr; HWND tips; } nm = {}; nm.tips = t->tips;
     tb_notify(t, &nm.hdr, NM_TOOLTIPSCREATED);
-    for (const button &b : t->buttons) tooltip_add(t, b);
+    for_each_button(t, tooltip_add);
 }
 
 /* wrap the rows at the client width (TBSTYLE_WRAPABLE) */
@@ -305,7 +324,7 @@ void layout(toolbar *t)
     t->bound = { x, y, x, y + t->btn_h };
     for (size_t i = 0; i < t->buttons.size(); i++) {
         button &b = t->buttons[i];
-        if (b.state & TBSTATE_HIDDEN) { b.rect = {}; tooltip_rect(t, b); continue; }
+        if (b.state & TBSTATE_HIDDEN) { b.rect = {}; continue; }
         int cx, cy = t->btn_h;
         if (is_sep(b)) {
             int sw = b.cx > 0 ? b.cx : (b.image > 0 ? b.image : SEPARATOR_WIDTH);
@@ -317,7 +336,6 @@ void layout(toolbar *t)
                     b.rect = { t->indent, sy, t->indent + bar_w, sy + sw };
                     if (t->bound.right < b.rect.right) t->bound.right = b.rect.right;
                     if (t->bound.bottom < b.rect.bottom) t->bound.bottom = b.rect.bottom;
-                    tooltip_rect(t, b);
                     y = sy + sw;
                     x = t->indent;
                     seprows++;
@@ -329,7 +347,6 @@ void layout(toolbar *t)
                     b.rect = { t->indent, y, t->indent + sw, ny };
                     if (t->bound.right < b.rect.right) t->bound.right = b.rect.right;
                     if (t->bound.bottom < ny) t->bound.bottom = ny;
-                    tooltip_rect(t, b);
                     y = ny;
                     x = t->indent;
                     seprows++;
@@ -345,7 +362,6 @@ void layout(toolbar *t)
         b.rect = { x, y, x + cx, y + cy };
         if (t->bound.right < x + cx) t->bound.right = x + cx;
         if (t->bound.bottom < y + cy) t->bound.bottom = y + cy;
-        tooltip_rect(t, b);
         if (b.state & TBSTATE_WRAP) {
             y += cy;
             x = t->indent;
@@ -360,15 +376,14 @@ void layout(toolbar *t)
         }
         if (max_row_w > 0) {
             for (button &b : t->buttons) {
-                if (!(b.state & TBSTATE_HIDDEN) && is_sep(b) && (b.state & TBSTATE_WRAP)) {
+                if (!(b.state & TBSTATE_HIDDEN) && is_sep(b) && (b.state & TBSTATE_WRAP))
                     b.rect.right = t->indent + max_row_w;
-                    tooltip_rect(t, b);
-                }
             }
             if (t->bound.right > max_row_w) t->bound.right = max_row_w;
         }
     }
     t->rows = rows + seprows + 1;
+    for_each_button(t, tooltip_rect);
 }
 void calc(toolbar *t, bool preserve_user_w = false)
 {
@@ -539,12 +554,13 @@ bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
         if (is_sep(b)) {   /* Win11 26100: a separator keeps no string; a <= 0 width becomes the default */
             if (b.image <= 0) b.image = SEPARATOR_WIDTH;
             b.str = -1;
-        } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) { b.text = text_in((const void *)tb.iString, ansi); b.has_text = true; need_recalc = true; }
+        } else if (tb.iString != -1 && (ULONG_PTR)tb.iString >= 0x10000) { b.text = std::make_unique<std::u16string>(text_in((const void *)tb.iString, ansi)); need_recalc = true; }
         else { b.str = tb.iString; }
-        t->buttons.insert(t->buttons.begin() + at + k, b);
-        tooltip_add(t, t->buttons[(size_t)(at + k)]);
+        t->buttons.insert(t->buttons.begin() + at + k, std::move(b));
     }
     if (t->hot >= at) t->hot += n;
+    if (t->tips) for (int k = 0; k < n && !t->dead && (size_t)(at + k) < t->buttons.size(); k++) tooltip_add(t, t->buttons[(size_t)(at + k)]);
+    if (t->dead) return true;
     if (need_recalc) refresh(t); else relayout(t);
     return true;
 }
@@ -552,7 +568,7 @@ void fill_tbbutton(toolbar *t, const button &b, TBBUTTON_ *out)
 {
     memset(out, 0, sizeof *out);
     out->iBitmap = b.image; out->idCommand = b.id; out->fsState = b.state; out->fsStyle = b.style; out->dwData = b.data;
-    out->iString = b.has_text ? (INT_PTR)b.text.c_str() : b.str;
+    out->iString = b.text ? (INT_PTR)b.text->c_str() : b.str;
 }
 void delete_button(toolbar *t, int i)
 {
@@ -762,7 +778,7 @@ LRESULT get_button_info(toolbar *t, WPARAM id, TBBUTTONINFO_ *bi, bool ansi)
     if (bi->dwMask & TBIF_STATE) bi->fsState = b.state;
     if (bi->dwMask & TBIF_STYLE) bi->fsStyle = b.style;
     if ((bi->dwMask & TBIF_TEXT) && bi->pszText) {   /* only the button's own text, not the string list */
-        if (b.has_text) text_out(b.text, bi->pszText, bi->cchText, ansi);
+        if (b.text) text_out(*b.text, bi->pszText, bi->cchText, ansi);
         else if (bi->cchText > 0) { if (ansi) *(char *)bi->pszText = 0; else *(WCHAR *)bi->pszText = 0; }
     }
     return i;
@@ -772,17 +788,17 @@ LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ans
     if (!bi || bi->cbSize != sizeof(TBBUTTONINFO_)) return FALSE;
     int i = index_of(t, (int)id, bi->dwMask & TBIF_BYINDEX);
     if (i < 0) return FALSE;
+    if ((bi->dwMask & TBIF_COMMAND) && !set_id(t, i, bi->idCommand)) return TRUE;
     button &b = t->buttons[(size_t)i];
     bool relayout_needed = false;
-    if (bi->dwMask & TBIF_COMMAND) { tooltip_del(t, b); b.id = bi->idCommand; tooltip_add(t, b); }
     if (bi->dwMask & TBIF_IMAGE) b.image = bi->iImage;
     if (bi->dwMask & TBIF_LPARAM) b.data = bi->lParam;
     if (bi->dwMask & TBIF_SIZE) { b.cx = bi->cx; relayout_needed = true; }
     if (bi->dwMask & TBIF_STATE) { if ((b.state ^ bi->fsState) & TBSTATE_HIDDEN) relayout_needed = true; b.state = bi->fsState; }
     if (bi->dwMask & TBIF_STYLE) { b.style = bi->fsStyle; relayout_needed = true; }
     if (bi->dwMask & TBIF_TEXT) {
-        if (bi->pszText == LPSTR_TEXTCALLBACK_ || !bi->pszText) { b.has_text = false; b.str = -1; b.text.clear(); }
-        else { b.text = text_in(bi->pszText, ansi); b.has_text = true; }
+        if (bi->pszText == LPSTR_TEXTCALLBACK_ || !bi->pszText) { b.text.reset(); b.str = -1; }
+        else b.text = std::make_unique<std::u16string>(text_in(bi->pszText, ansi));
         relayout_needed = true;
     }
     if (relayout_needed) relayout(t); else invalidate_button(t, i);
@@ -807,7 +823,11 @@ LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
         tb_notify(t, &g.hdr, TBN_GETINFOTIPA);
         if (g.pszText && *(char *)g.pszText) s = text_in(g.pszText, true);
     }
-    if (s.empty() && (t->ex & TBSTYLE_EX_MIXEDBUTTONS) && !(b.style & BTNS_SHOWTEXT)) { const std::u16string *bt = text_of(t, b); if (bt) s = *bt; }
+    if (t->dead) return 0;
+    if (s.empty() && (t->ex & TBSTYLE_EX_MIXEDBUTTONS) && (i = index_of(t, (int)nm->idFrom, false)) >= 0 && !(t->buttons[(size_t)i].style & BTNS_SHOWTEXT)) {
+        const std::u16string *bt = text_of(t, t->buttons[(size_t)i]);
+        if (bt) s = *bt;
+    }
     static thread_local std::u16string keep;   /* longer than the 80-character buffer */
     if (!s.empty()) {
         if (ansi_tip) { NMTTDISPINFOA_ *di = (NMTTDISPINFOA_ *)nm; text_out(s, di->szText, 80, true); di->lpszText = di->szText; }
@@ -1045,10 +1065,10 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         nr.cbBytesPerRecord = sizeof(DWORD);
         if (tb_notify(t, &nr.hdr, TBN_RESTORE) || t->dead) { HeapFree_(heap, 0, buf); return FALSE; }
         int count = nr.cButtons;
-        for (const button &ob : t->buttons) tooltip_del(t, ob);
+        for_each_button(t, tooltip_del);
         t->buttons.clear();
         t->hot = t->down = -1;
-        for (int i = 0; i < count; i++) {
+        for (int i = 0; i < count && !t->dead; i++) {
             if (!in_bounds(nr.pData, nr.cbData, nr.pCurrent) || !tt_mem_readable(nr.pCurrent, sizeof(DWORD))) break;
             DWORD id = *nr.pCurrent++;
             nr.iItem = i;
@@ -1069,10 +1089,11 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             b.state = nr.tbButton.fsState; b.style = nr.tbButton.fsStyle;
             b.data = nr.tbButton.dwData;
             b.str = (nr.tbButton.iString >= 0 && (ULONG_PTR)nr.tbButton.iString < 0x10000) ? nr.tbButton.iString : 0;
-            t->buttons.push_back(b);
+            t->buttons.push_back(std::move(b));
             tooltip_add(t, t->buttons.back());
         }
         HeapFree_(heap, 0, buf);
+        if (t->dead) return FALSE;
         NMHDR_ adj = {};
         tb_notify(t, &adj, TBN_BEGINADJUST);
         if (t->dead) return FALSE;
@@ -1086,7 +1107,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             for (button &b : t->buttons) {
                 if (b.id == gi.tbButton.idCommand) {
                     b.image = gi.tbButton.iBitmap; b.state = gi.tbButton.fsState; b.style = gi.tbButton.fsStyle;
-                    b.data = gi.tbButton.dwData; b.has_text = false;
+                    b.data = gi.tbButton.dwData; b.text.reset();
                     /* Win11 26100 (toolbar.c:2648): preserve caller's iString verbatim for TB_GETBUTTON; never dereferenced here */
                     b.str = gi.tbButton.iString;
                     break;
@@ -1357,8 +1378,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 41: return 0;         /* TB_GETBITMAPFLAGS: no large-bitmap preference */
     case 0x0400 + 42: {   /* TB_SETCMDID */
         if ((int)wp < 0 || wp >= t->buttons.size()) return FALSE;
-        button &b = t->buttons[wp];
-        tooltip_del(t, b); b.id = (int)lp; tooltip_add(t, b);
+        set_id(t, (int)wp, (int)lp);
         return TRUE;
     }
     case 0x0400 + 43: {   /* TB_CHANGEBITMAP */
@@ -1498,9 +1518,9 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int from = (int)wp, to = (int)lp, n = (int)t->buttons.size();
         if (from < 0 || from >= n || to < 0) return FALSE;
         if (to >= n) to = n - 1;
-        button b = t->buttons[(size_t)from];
+        button b = std::move(t->buttons[(size_t)from]);
         t->buttons.erase(t->buttons.begin() + from);
-        t->buttons.insert(t->buttons.begin() + to, b);
+        t->buttons.insert(t->buttons.begin() + to, std::move(b));
         relayout(t);
         return TRUE;
     }
