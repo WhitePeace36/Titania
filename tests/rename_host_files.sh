@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # test_rename_handle_1440 with files that Linux programs made outside of the prefix: names with a colon, and the empty stream
 # that a program killed while it renamed its file to ":x" left behind. Usage: rename_host_files.sh <build directory>
+. "$(dirname "$0")/in_sandbox.sh"
 B=$(cd "${1:-build}" && pwd) || exit 1
 T=$(mktemp -d "${TMPDIR:-/tmp}/titania-hostfiles.XXXXXX"); trap 'rm -rf "$T"' EXIT
 cd "$T" || exit 1
