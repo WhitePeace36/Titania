@@ -25,7 +25,7 @@
  *                         writes EdgeUpdate\Clients\{F3017226-...} (pv 150.0.1234.56) and ClientState\{...} (EBWebView) in the
  *                         32-bit registry view, as the runtime's setup does. WV2FAKE_NOKEYS=1: exit 0 without them.
  * VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does, unless VCFAKE_NOLOG=1). VCFAKE_SLEEP=<ms>: take
- * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
+ * that long first, or until the file VCFAKE_UNTIL is there (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
  * (C:\<id>fake_<arch>.txt for the others).
  * `vcredist_fake.exe /open URL` instead: ShellExecute(URL) and exit (tests/detach.sh: the desktop handler it starts
  * must not keep the program's pipes). */
@@ -274,7 +274,12 @@ int main(int argc, char **argv)
     FILE *f = fopen(logp, "a");
     if (f) { fprintf(f, "%s\n", cl); fclose(f); }
     char ev[16];
-    if (GetEnvironmentVariableA("VCFAKE_SLEEP", ev, sizeof ev)) Sleep((DWORD)atoi(ev));
+    if (GetEnvironmentVariableA("VCFAKE_SLEEP", ev, sizeof ev)) {
+        DWORD ms = (DWORD)atoi(ev), t0 = GetTickCount();
+        char until[MAX_PATH] = "";
+        if (!GetEnvironmentVariableA("VCFAKE_UNTIL", until, sizeof until)) Sleep(ms);
+        else while (GetTickCount() - t0 < ms && GetFileAttributesA(until) == INVALID_FILE_ATTRIBUTES) Sleep(20);
+    }
     if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) {
         /* Burn's log line with the whole exit code (a Linux exit status keeps 8 bits); VCFAKE_NOLOG=1: none, as a
          * Burn that fails before it opens its log */
