@@ -9853,3 +9853,10 @@ src/webservices_channel.cpp                  ^test_tls_revocation_1440\b
 src/fwpuclnt.cpp                             ^test_socket_security_1440\b
 tests/test_socket_security_1440.c            ^test_socket_security_1440\b
 src/iphlpapi.cpp                             ^nsi_dns\b
+src/file_path.cpp              ^test_folders_1440\b
+src/file.cpp                   ^test_folders_1440\b
+src/util/dir_sort.h            ^test_folders_1440\b
+src/ntdll.cpp                  ^test_folders_1440\b
+tests/test_folders_1440.c      ^test_folders_1440\b
+tests/folders.sh               ^test_folders_1440\b
+tests/one_dirent.c             ^test_folders_1440\b
