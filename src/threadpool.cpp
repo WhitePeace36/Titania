@@ -28,8 +28,7 @@ void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner 
 void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread in-image thunk */
 void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread in-image thunk */
 void tt_token_thread_exit(tt_thread *t);   /* security.cpp: takes its impersonation token off */
-HANDLE tt_thread_transaction(void);   /* ntdll_rtl_ext.cpp: RtlGetCurrentTransaction */
-bool tt_thread_has_ui_languages(void);   /* kernel32_ext.cpp: SetThreadPreferredUILanguages set some */
+extern __thread int tt_thread_nlangs;   /* kernel32_ext.cpp: SetThreadPreferredUILanguages */
 
 namespace {
 
@@ -383,9 +382,10 @@ static void group_disassoc_done(struct cleanup_group *g);
 
 /* what a callback left on its thread (sweep199, 200 state.*). Other state (priority, affinity, MXCSR, TLS, locks) stays for the
  * next callback on Windows, too */
+inline bool in_transaction(void) { return TEB_FIELD(HANDLE volatile, TT_64 ? 0x17B8 : 0x0FAC) != nullptr; }   /* RtlGetCurrentTransaction */
 inline bool leaves_state(const tt_thread *t)
 {
-    return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_lock.__data.__owner == t->tid || tt_thread_transaction() || tt_thread_has_ui_languages();
+    return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_lock.__data.__owner == t->tid || in_transaction() || tt_thread_nlangs;
 }
 void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
 
@@ -1477,8 +1477,8 @@ void left_behind(item_owner *o, tt_thread *t)
     if (tp_in_waiter || (!ours && o != &legacy_owner)) return;
     /* nobody handles these: the process ends, as on Windows */
     if (t->background) raise_status((NTSTATUS)0xC0000720 /* STATUS_CALLBACK_RETURNED_PRI_BACK */);
-    if (tt_thread_has_ui_languages()) raise_status((NTSTATUS)0xC000071F /* STATUS_CALLBACK_RETURNED_LANG */);
-    if (tt_thread_transaction()) raise_status((NTSTATUS)0xC000071D /* STATUS_CALLBACK_RETURNED_TRANSACTION */);
+    if (tt_thread_nlangs) raise_status((NTSTATUS)0xC000071F /* STATUS_CALLBACK_RETURNED_LANG */);
+    if (in_transaction()) raise_status((NTSTATUS)0xC000071D /* STATUS_CALLBACK_RETURNED_TRANSACTION */);
     if (tt_loader_lock.__data.__owner == t->tid) raise_status((NTSTATUS)0xC000071E /* STATUS_CALLBACK_RETURNED_LDR_LOCK */);
 }
 } // namespace
