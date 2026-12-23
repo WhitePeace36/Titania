@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
 #include "util/sized_read.h"
+#include "util/stream_copy.h"
 #include <wctype.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -819,6 +820,9 @@ struct Stream final : IStream_ {
             }
         }
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
+        /* one of ours on the same memory: this stream or a clone */
+        if (*(void **)dst == *(void **)static_cast<IStream_ *>(this) && static_cast<Stream *>(dst)->mb == mb)
+            return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
         uint64_t total = 0, written = 0; std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
         while (total < n) {

@@ -70,6 +70,7 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/dump_union.h` | A kernel list dumped twice with its cuts at other places (sock_diag), the rows united by their cookie | `tt_dump_united` |
 | `src/util/ldr_walk.h` | The loader's module list of another process while it loads and frees DLLs: an entry counts only while its neighbour points back to it and all links are the same afterwards, otherwise the list is read again | `tt_ldr_walk`, `tt_ldr_mod`, `tt_ldr_part` |
 | `src/util/task_children.h` | This process's child processes by thread; false when a thread or child ended meanwhile (the kernel then hides living ones) | `tt_task_children` |
+| `src/util/stream_copy.h` | `IStream::CopyTo` where source and target are the same bytes (the stream itself or a clone): as if everything were read before anything is written | `tt_copy_in_stream` |
 | `src/util/sized_read.h` | "Ask for the size, then for the data" of something another thread or process may enlarge in between: the data call again, with the new size | `tt_sized_read` |
 
 ## Adding New Helpers

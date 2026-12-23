@@ -20,10 +20,12 @@
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/stream_copy.h"
 #include "util/unwind_lock.h"
 #include <pthread.h>
 #include <string.h>
 #include <algorithm>
+#include <list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -295,6 +297,8 @@ struct ElemRef {
     bool valid() const { return (!in || in->ok()) && tree->alive(node, gen); }
 };
 
+class Storage;
+struct Copied { ElemRef src; Storage *by; };   /* by is held */
 struct Doc {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -304,6 +308,7 @@ struct Doc {
     bool del_on_release = false, simple = false, closed = false;
     bool broken = false;                /* a failed commit could not read the file back: all is reverted */
     std::vector<ElemRef *> open;        /* opened elements (not roots) */
+    std::list<Copied> copying;          /* through a program's IStorage, which may lead back into this file */
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void unref()
     {
@@ -504,6 +509,10 @@ public:
         uint64_t dpos;   /* Win11 asks the destination for its position first: a reverted one fails the copy */
         if (HRESULT dh = dst->Seek(0, 1 /* STREAM_SEEK_CUR */, &dpos); dh < 0) return dh;
         struct Pin { Stream *s; explicit Pin(Stream *x) : s(x) { s->AddRef(); } ~Pin() { s->Release(); } } pin(this);
+        if (*(void **)dst == *(void **)static_cast<IStream *>(this)) {   /* one of ours: this stream or a clone? */
+            const Stream *to = static_cast<Stream *>(dst);
+            if (to->doc == doc && to->e.tree == e.tree && to->e.node == e.node) return tt_copy_in_stream<IStream>(this, dst, n, rd, wr);
+        }
         std::vector<uint8_t> buf(65536);
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
@@ -732,6 +741,13 @@ public:
     }
     ElemRef child(uint32_t n) { ElemRef r; r.in = me; r.tree = vt; r.node = n; r.gen = vt->gen(n); return r; }
 
+    /* an element of this storage is destroyed or replaced: not one that holds what is just being copied */
+    HRESULT destroy_elem(uint32_t n)
+    {
+        for (const Copied &c : doc->copying)
+            if (c.src.valid() && reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) return cfb::STG_E_ACCESSDENIED;
+        return vt->destroy(n);
+    }
     /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
      * succeeds, RenameElement(x, L"") of a missing x is FILENOTFOUND); CreateStream(L"") stays INVALIDNAME */
     static bool elem_name_ok(const ustr &n) { return n.empty() || cfb::name_valid(n); }
@@ -750,7 +766,7 @@ public:
                 return (ro && type != cfb::T_STORAGE) ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_FILEALREADYEXISTS;
             }
             if (ro) return type == cfb::T_STORAGE ? cfb::STG_E_FILEALREADYEXISTS : cfb::STG_E_ACCESSDENIED;
-            if ((hr = vt->destroy(n)) < 0) return hr;
+            if ((hr = destroy_elem(n)) < 0) return hr;
         } else if (ro) return cfb::STG_E_ACCESSDENIED;
         return vt->create(vn, nm, type, out);
     }
@@ -845,7 +861,21 @@ public:
             else { std::vector<uint32_t> k; vt->kids(n, k); for (uint32_t c : k) vt->destroy(c); }
         }
     }
-    struct Pin { Storage *s; explicit Pin(Storage *x) : s(x) { s->hold(); } ~Pin() { s->unhold(); } };
+    /* element src is copied through another implementation of IStorage, without Doc::lock, until copied(c). The
+     * implementation is the program's and may leave the copy with an exception (tt_unwind_entry) */
+    Copied *copying(const ElemRef &src)
+    {
+        Lock l(doc);
+        hold();
+        return &doc->copying.emplace_back(Copied{ src, this });
+    }
+    static void copied(void *c)
+    {
+        Storage *s = static_cast<Copied *>(c)->by;
+        { Lock l(s->doc); s->doc->copying.remove_if([c](const Copied &x) { return &x == c; }); }
+        s->unhold();
+    }
+    enum class Over { no, replace, merge };   /* what a copy does to a storage of the same name; a stream is replaced by both */
     HRESULT copy_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t from, uint32_t from_gen,
                          IStorage *dst, bool no_stg, bool no_stm, const std::vector<ustr> &skip_names, int depth = 0)
     {
@@ -878,10 +908,29 @@ public:
         if ((hr = dst->SetClass(c)) < 0) return hr;
         dst->SetStateBits(state, ~0u);
         for (const ChildSnap &ch : children) {
-            if ((hr = copy_one_foreign(sc, t, ch.node, ch.gen, ch.info, dst, (const WCHAR *)ch.info.name.c_str(), depth, true, no_stg, no_stm)) < 0)
+            if ((hr = copy_one_foreign(sc, t, ch.node, ch.gen, ch.info, dst, (const WCHAR *)ch.info.name.c_str(), Over::merge, depth, no_stg, no_stm)) < 0)
                 return hr;
         }
         return S_OK;
+    }
+    /* a copy of this storage into d. 1: d lies around it and the copy writes into the source or a storage that holds it;
+     * -1: a stream would take the place of that storage, and nothing be left of the source; 0: neither */
+    int meets_source(Storage *d, const std::vector<ustr> &skip, bool no_stg, bool no_stm)
+    {
+        if (d->doc != doc || !reaches(me.get(), vt, vn, d->vt, d->vn)) return 0;
+        int met = 0;
+        for (uint32_t from = vn, to = d->vn;; met = 1) {
+            std::vector<uint32_t> k;
+            cfb::Info in;
+            uint32_t x = 0;
+            if (vt->kids(from, k) < 0) return met;
+            auto at = std::find_if(k.begin(), k.end(), [&](uint32_t c) {
+                return vt->info(c, in) >= 0 && d->vt->find(to, in.name, &x) >= 0 && reaches(me.get(), vt, vn, d->vt, x); });
+            if (at == k.end() || (in.type == cfb::T_STORAGE ? no_stg : no_stm)) return met;
+            if (!met) for (const ustr &n : skip) if (!cfb::name_cmp(n, in.name)) return 0;
+            if (in.type != cfb::T_STORAGE) return -1;
+            from = *at; to = x;
+        }
     }
     HRESULT WINAPI CopyTo(DWORD niid, const GUID *iids, SNB exclude, IStorage *dst) override
     {
@@ -898,21 +947,29 @@ public:
             void *own = __atomic_load_n(&storage_vtbl, __ATOMIC_ACQUIRE);
             if (!tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
                 return cfb::STG_E_INVALIDPOINTER;
-            Pin pin(this);
-            std::shared_ptr<Scope> sc;
-            cfb::Tree *t = nullptr;
-            uint32_t root_n = 0, root_gen = 0;
+            ElemRef src;
             {
                 Lock l(doc);
                 if (!valid()) return cfb::STG_E_REVERTED;
-                sc = me; t = vt; root_n = vn; root_gen = vt->gen(vn);
+                src = child(vn);
             }
-            return copy_foreign(sc, t, root_n, root_gen, dst, no_stg, no_stm, skip);
+            Copied *c = copying(src);
+            HRESULT hr;
+            { tt_unwind_entry u(c, copied); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); }
+            copied(c);
+            return hr;
         }
         Lock2 l(doc, d->doc);
         if (!valid() || !d->valid()) return cfb::STG_E_REVERTED;
         if (!can_write(d->mode)) return cfb::STG_E_ACCESSDENIED;
         if (!no_stg && d->doc == doc && reaches(d->me.get(), d->vt, d->vn, vt, vn)) return cfb::STG_E_ACCESSDENIED;
+        int met = meets_source(d.get(), skip, no_stg, no_stm);
+        if (met < 0) return cfb::STG_E_ACCESSDENIED;   /* (Windows' answer is not recorded; nothing may be lost) */
+        if (met) {   /* the whole source first: the copy changes it */
+            cfb::Overlay all(vt, vn);
+            HRESULT hr = all.detach();
+            return hr < 0 ? hr : cfb::copy_element(&all, 0, d->vt, d->vn, &skip, no_stg, no_stm);
+        }
         return cfb::copy_element(vt, vn, d->vt, d->vn, &skip, no_stg, no_stm);
     }
     HRESULT WINAPI MoveElementTo(const WCHAR *name, IStorage *dst, const WCHAR *newname, DWORD flags) override
@@ -929,24 +986,25 @@ public:
             if (!tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
                 return cfb::STG_E_INVALIDPOINTER;
             /* another implementation: copy through its interface without holding Doc::lock */
-            Pin pin(this);
-            std::shared_ptr<Scope> sc;
-            cfb::Tree *t = nullptr;
-            uint32_t n = 0, n_gen = 0;
+            ElemRef src;
+            uint32_t n = 0;
             cfb::Info in;
             {
                 Lock l(doc);
                 if (!valid()) return cfb::STG_E_REVERTED;
                 if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0) return cfb::STG_E_FILENOTFOUND;
-                if (flags == 0 && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
-                sc = me; t = vt; n_gen = vt->gen(n);
+                /* (an open one may hold the target, and the copy would be destroyed with it) */
+                if (flags == 0 && (!can_write(mode) || doc->is_open(vt, n))) return cfb::STG_E_ACCESSDENIED;
+                src = child(n);
             }
-            HRESULT hr = copy_one_foreign(sc, t, n, n_gen, in, dst, (const WCHAR *)nn.c_str(), 0, flags == 1);
+            Copied *c = copying(src);
+            HRESULT hr;
+            { tt_unwind_entry u(c, copied); hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no); }
             if (hr >= 0 && flags == 0) {
                 Lock l(doc);
-                if (!valid() || !sc->ok() || !t->alive(n, n_gen)) return cfb::STG_E_REVERTED;
-                hr = t->destroy(n);
+                hr = valid() && src.valid() ? src.tree->destroy(n) : cfb::STG_E_REVERTED;
             }
+            copied(c);
             return hr;
         }
         Lock2 l(doc, d->doc);
@@ -963,6 +1021,7 @@ public:
         if (d->vt->find(d->vn, nn, &x) >= 0) {
             if (d->vt == vt && x == n) return cfb::STG_E_ACCESSDENIED;
             if (flags == 0) return cfb::STG_E_FILEALREADYEXISTS;
+            if (d->doc == doc && reaches(me.get(), vt, n, d->vt, x)) return cfb::STG_E_ACCESSDENIED;   /* x holds the source */
             if ((hr = d->vt->destroy(x)) < 0) return hr;
         }
         if ((hr = d->vt->create(d->vn, nn, in.type, &x)) < 0) return hr;
@@ -971,14 +1030,14 @@ public:
         return flags == 0 ? vt->destroy(n) : S_OK;
     }
     HRESULT copy_one_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t n, uint32_t n_gen,
-                             const cfb::Info &in, IStorage *dst, const WCHAR *as,
-                             int depth = 0, bool overwrite = true, bool no_stg = false, bool no_stm = false)
+                             const cfb::Info &in, IStorage *dst, const WCHAR *as, Over over,
+                             int depth = 0, bool no_stg = false, bool no_stm = false)
     {
         HRESULT hr;
-        DWORD cmode = (overwrite ? STGM_CREATE : 0u) | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+        constexpr DWORD RW_EX = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         if (in.type == cfb::T_STREAM) {
             IStream *s = nullptr;
-            if ((hr = dst->CreateStream(as, cmode, 0, 0, &s)) < 0) return hr;
+            if ((hr = dst->CreateStream(as, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s)) < 0) return hr;
             if (!s) return cfb::STG_E_INVALIDPOINTER;
             std::vector<uint8_t> buf(65536);
             for (uint64_t off = 0;;) {
@@ -997,7 +1056,13 @@ public:
             return hr < 0 ? hr : S_OK;
         }
         IStorage *sub = nullptr;
-        if ((hr = dst->CreateStorage(as, cmode, 0, 0, &sub)) < 0) return hr;
+        hr = dst->CreateStorage(as, (over == Over::replace ? STGM_CREATE : 0u) | RW_EX, 0, 0, &sub);
+        if (over == Over::merge && hr == cfb::STG_E_FILEALREADYEXISTS) {
+            /* documented: a storage that is there is not removed, it keeps what the source does not have */
+            hr = dst->OpenStorage(as, nullptr, RW_EX, nullptr, 0, &sub);
+            if (hr == cfb::STG_E_FILENOTFOUND) hr = dst->CreateStorage(as, STGM_CREATE | RW_EX, 0, 0, &sub);   /* a stream */
+        }
+        if (hr < 0) return hr;
         if (!sub) return cfb::STG_E_INVALIDPOINTER;
         static const std::vector<ustr> no_skip;
         hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip, depth + 1);
@@ -1011,20 +1076,23 @@ public:
         if (!valid()) return cfb::STG_E_REVERTED;
         HRESULT hr = S_OK;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;   /* direct mode too (Win11 26100) */
-        if (root && (mode & STGM_TRANSACTED)) return commit_root(flags);
+        if ((mode & STGM_TRANSACTED) && (root || e.tree == &doc->file)) return commit_to_file(flags);
         if ((mode & STGM_TRANSACTED) && (hr = me->ov->commit()) < 0) return hr;
         /* the file's metadata once a change reaches it (the root, or anything in direct mode below a direct root) */
         if (doc->file.writable) hr = doc->file.flush();
         return hr;
     }
-    /* a transacted root's commit is all or nothing: the file's new version goes to sectors the old one
-     * does not use and the header switches to it last; on any error the file is read again */
-    HRESULT commit_root(DWORD flags)
+    /* a commit into the file (a transacted root, or a transacted storage below storages in direct mode) is all or
+     * nothing: the file's new version goes to sectors the old one does not use and the header switches to it last; on
+     * any error the file is read again */
+    HRESULT commit_to_file(DWORD flags)
     {
         cfb::File &f = doc->file;
         cfb::Overlay *ov = me->ov.get();
         HRESULT hr;
-        bool check_disk = doc->bk && doc->bk->supports_locking();
+        /* below a direct root: what was changed in direct mode is in the file first, for reading it again would lose it */
+        if (!root && (hr = f.flush()) < 0) return hr;
+        bool check_disk = root && doc->bk && doc->bk->supports_locking();
         if (check_disk) {
             static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
             uint8_t sig[8] = {};
@@ -1091,7 +1159,7 @@ public:
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         uint32_t n;
         if (vt->find(vn, wstr(name), &n) < 0) return cfb::STG_E_FILENOTFOUND;
-        return vt->destroy(n);
+        return destroy_elem(n);
     }
     HRESULT WINAPI RenameElement(const WCHAR *from, const WCHAR *to) override
     {
