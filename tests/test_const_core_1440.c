@@ -65,13 +65,18 @@ static void package_dependencies(void)
     FN(HRESULT, GetPackageDependencyInformation, "kernelbase.dll", LPCWSTR, PSID *, LPWSTR *, UINT64 *, int *, int *, LPWSTR *, int *, FILETIME *)
     FN(HRESULT, GetProcessesUsingPackageDependency, "kernelbase.dll", LPCWSTR, PSID, BOOL, UINT32 *, DWORD **)
     void *const no = (void *)(uintptr_t)0x5A5A5A5A;
-    LPWSTR id = NULL;
+    LPWSTR id = NULL, name = no;
+    HANDLE ctx = no;
     POPS(AddPackageDependency2, W(L"none"), 0, 0, 0, 0);
     POPS(FindPackageDependency, 0, 0, 0);
     POPS(GetPackageDependencyInformation, W(L"none"), 0, 0, 0, 0, 0, 0, 0, 0);
     POPS(GetProcessesUsingPackageDependency, W(L"none"), 0, 0, 0, 0);
     ALL_POP;
     IS("TryCreatePackageDependency", TryCreatePackageDependency(NULL, L"Const.Core_1234567890abc", 0, 0, 0, NULL, 1 /* do not look for the package */, &id), 0);
+    /* CONST-11: recorded for AddPackageDependency (sweep117, q1440.install.AddPackageDependency.unknown_id), inferred for the 2 */
+    IS("AddPackageDependency2, unknown id", AddPackageDependency2(L"none", 0, 0, &ctx, &name), (HRESULT)0x80070490);
+    IS("AddPackageDependency2, unknown id, context", (uintptr_t)ctx, 0);
+    IS("AddPackageDependency2, unknown id, name", (uintptr_t)name, 0);
 
     struct { PSID user; BOOL system; LPCWSTR family; } criteria = { NULL, FALSE, L"No.Such_1234567890abc" };
     UINT32 count = 77;

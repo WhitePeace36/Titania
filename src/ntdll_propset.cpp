@@ -1471,19 +1471,6 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     /* Windows/ReactOS callers pass INVALID_HANDLE_VALUE (-1) to indicate no pre-opened handle. */
     if (KeyHandle == (HANDLE)(LONG_PTR)-1) KeyHandle = nullptr;
 
-    RTL_RXACT_CONTEXT_ snap = {};
-    if (!tt_probe_read_range(Context, sizeof(snap), &pst)) return pst;
-    memcpy(&snap, Context, sizeof(snap));
-    bool started;
-    {
-        tt::ScopedLock l(g_rxact_lock);
-        started = g_rxacts.count(Context);
-    }
-    if (!started && snap.HandlesValid && snap.RXactKey) {   /* as rxact_apply_impl (CONST-175); before the strings, which it would leak */
-        tt_raise_av(false, (const void *)offsetof(RTL_RXACT_LOG_, LogSizeInUse));
-        return ST_ACCESS_VIOLATION;
-    }
-
     std::u16string subkey;
     if (SubKeyName) {
         if (!tt_probe_unicode_string(SubKeyName, subkey, &pst)) return pst;
@@ -1505,6 +1492,10 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
             memcpy(data.data(), NewKeyValue, NewKeyValueLength);
         }
     }
+
+    RTL_RXACT_CONTEXT_ snap = {};
+    if (!tt_probe_read_range(Context, sizeof(snap), &pst)) return pst;
+    memcpy(&snap, Context, sizeof(snap));
 
     tt::ScopedLock l(g_rxact_lock);
     auto it = g_rxacts.find(Context);
@@ -1539,6 +1530,20 @@ static WINAPI NTSTATUS tt_RtlAddActionToRXact(RTL_RXACT_CONTEXT_ *Context, ULONG
 {
     if (Operation != RXACT_OP_DELETE && Operation != RXACT_OP_SET_VALUE)
         return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!Context) return ST_INVALID_PARAMETER;
+    RTL_RXACT_CONTEXT_ snap = {};
+    if (!tt_probe_read_range(Context, sizeof(snap), &pst)) return pst;
+    memcpy(&snap, Context, sizeof(snap));
+    bool started;
+    {
+        tt::ScopedLock l(g_rxact_lock);
+        started = g_rxacts.count(Context);
+    }
+    if (!started && snap.HandlesValid && snap.RXactKey) {   /* as rxact_apply_impl (CONST-175) */
+        tt_raise_av(false, (const void *)offsetof(RTL_RXACT_LOG_, LogSizeInUse));
+        return ST_ACCESS_VIOLATION;
+    }
     return rxact_add_common(Context, Operation, SubKeyName, nullptr, nullptr, NewKeyType, NewKeyValue, NewKeyValueLength);
 }
 

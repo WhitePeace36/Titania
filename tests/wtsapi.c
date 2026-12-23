@@ -454,7 +454,9 @@ static void test_wts_expanded(void)
 
     /* Virtual channel APIs on non-RDP local console session */
     SetLastError(0);
-    CHECK(pVcOpen(hLocal, WTS_CURRENT_SESSION, "TESTCH") == NULL && GetLastError() == 1);   /* CONST-47: sweep261, q1440.console.WTSVirtualChannelOpen* */
+    CHECK(pVcOpen(hLocal, WTS_CURRENT_SESSION, "TESTCH") == NULL && GetLastError() == 1);   /* CONST-47: recorded with NULL, the next line */
+    SetLastError(0);
+    CHECK(pVcOpen(NULL, WTS_CURRENT_SESSION, "TESTCH") == NULL && GetLastError() == 1);   /* CONST-47: sweep261, q1440.console.WTSVirtualChannelOpen */
     SetLastError(0);
     CHECK(pVcOpen(NULL, 9999, "TESTCH") == NULL && GetLastError() == 2);   /* CONST-47: ...session_9999 */
     SetLastError(0);
