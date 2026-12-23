@@ -110,6 +110,11 @@ void drop_ref(const ObjRef &ref);           /* CoReleaseMarshalData of an export
 HRESULT call_sta(long apt, void (*f)(void *), void *arg);
 bool sta_ready(void);
 bool is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid);
+/* private: answered only by the proxies between two apartments of one process (src/marshal.cpp) and by objects that are in
+ * another process on Windows but in this one here */
+TT_GUID(IID_TitaniaInprocProxy, 0x7469746e, 0x6961, 0x5058, 0x49, 0x4e, 0x50, 0x52, 0x4f, 0x43, 0x00, 0x01);
+/* private: ApplicationActivationManager as CLSCTX_LOCAL_SERVER makes it */
+TT_GUID(CLSID_TitaniaServerAam, 0x7469746e, 0x6961, 0x5058, 0x49, 0x4e, 0x50, 0x52, 0x4f, 0x43, 0x00, 0x02);
 
 /* activation (com_runtime.cpp calls these) */
 HRESULT local_class_object(const GUID &clsid, const GUID &iid, void **out);

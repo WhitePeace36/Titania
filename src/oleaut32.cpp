@@ -1288,7 +1288,9 @@ static WINAPI HRESULT tt_SafeArrayGetUBound(SAFEARRAY *psa, UINT dim, LONG *out)
     if (!sa_fast_probe_desc(psa, &dims) || !out || !sa_fast_write_ok(out, sizeof(*out))) return E_INVALIDARG;
     if (!dim || dim > dims) return DISP_E_BADINDEX;
     const SAFEARRAYBOUND &b = psa->rgsabound[dims - dim];
-    *out = (LONG)((ULONG)b.lLbound + b.cElements - 1);   /* wraps as Windows' LONG + ULONG (was signed overflow) */
+    int64_t ub = (int64_t)b.lLbound + b.cElements - 1;
+    if (__builtin_expect(ub != (LONG)ub, 0)) return DISP_E_OVERFLOW;
+    *out = (LONG)ub;
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayGetLBound(SAFEARRAY *psa, UINT dim, LONG *out)
@@ -1598,6 +1600,7 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     ULONG64 per = 1;
     for (USHORT i = 1; i < psa->cDims; i++) per *= psa->rgsabound[i].cElements;
     ULONG old = psa->rgsabound[0].cElements;
+    if (!psa->pvData && old) return E_INVALIDARG;   /* a descriptor whose data was never allocated */
     size_t bytes;
     if (!sa_bytes(psa, nb->cElements, &bytes)) return E_OUTOFMEMORY;   /* nothing changed */
     if (psa->pvData && nb->cElements < old) {   /* clear the cells that go away */
@@ -1676,16 +1679,12 @@ struct ICreateErrorInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI SetHelpFile(const WCHAR *szHelpFile) = 0;
     virtual HRESULT WINAPI SetHelpContext(DWORD dwHelpContext) = 0;
 };
-struct ISupportErrorInfo_ : tt::IUnknown {
-    virtual HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID *riid) = 0;
-};
 } // namespace tt_oleaut32_com
 
 namespace {
 using namespace tt_oleaut32_com;
 TT_GUID(IID_IErrorInfo_, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
 TT_GUID(IID_ICreateErrorInfo_, 0x22F03340, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
-TT_GUID(IID_ISupportErrorInfo_, 0xDF0B3D60, 0x548F, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
 
 struct ErrorInfoImpl;
 struct CreateErrorInfoTearOff final : ICreateErrorInfo_ {
@@ -1699,14 +1698,6 @@ struct CreateErrorInfoTearOff final : ICreateErrorInfo_ {
     HRESULT WINAPI SetHelpFile(const WCHAR *szHelpFile) override;
     HRESULT WINAPI SetHelpContext(DWORD dwHelpContext) override;
 };
-struct SupportErrorInfoTearOff final : ISupportErrorInfo_ {
-    ErrorInfoImpl *outer;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
-    HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID *riid) override;
-};
-
 struct ErrorInfoImpl final : IErrorInfo {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1716,12 +1707,10 @@ struct ErrorInfoImpl final : IErrorInfo {
     BSTR help_file = NULL;
     DWORD help_ctx = 0;
     CreateErrorInfoTearOff create_tear;
-    SupportErrorInfoTearOff support_tear;
 
     ErrorInfoImpl()
     {
         create_tear.outer = this;
-        support_tear.outer = this;
     }
     ~ErrorInfoImpl()
     {
@@ -1744,11 +1733,6 @@ struct ErrorInfoImpl final : IErrorInfo {
         if (*piid == IID_ICreateErrorInfo_) {
             AddRef();
             *out = static_cast<ICreateErrorInfo_ *>(&create_tear);
-            return S_OK;
-        }
-        if (*piid == IID_ISupportErrorInfo_) {
-            AddRef();
-            *out = static_cast<ISupportErrorInfo_ *>(&support_tear);
             return S_OK;
         }
         *out = NULL;
@@ -1834,15 +1818,6 @@ HRESULT WINAPI CreateErrorInfoTearOff::SetHelpContext(DWORD ctx)
     tt::ScopedLock l(outer->lock);
     outer->help_ctx = ctx;
     return S_OK;
-}
-
-HRESULT WINAPI SupportErrorInfoTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
-ULONG WINAPI SupportErrorInfoTearOff::AddRef() { return outer->AddRef(); }
-ULONG WINAPI SupportErrorInfoTearOff::Release() { return outer->Release(); }
-HRESULT WINAPI SupportErrorInfoTearOff::InterfaceSupportsErrorInfo(const GUID *riid)
-{
-    if (!riid) return E_INVALIDARG;
-    return (*riid == IID_IErrorInfo_ || *riid == IID_ICreateErrorInfo_) ? S_OK : S_FALSE;
 }
 
 static thread_local IUnknown *thread_error_info;

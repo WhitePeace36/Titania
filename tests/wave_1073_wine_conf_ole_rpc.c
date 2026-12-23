@@ -176,13 +176,13 @@ static void test_suspended_local_server(void)
     cf = (IClassFactory *)1;
     hr = CoGetClassObject(&CLSID_Local, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, NULL, &IID_IClassFactory, (void **)&cf);
     CHECK((hr == REGDB_E_CLASSNOTREG || hr == CO_E_SERVER_STOPPING) && !cf, "after CoReleaseServerProcess hr %#lx", hr);
-    CHECK(CoResumeClassObjects() == S_OK, "CoResumeClassObjects");
+    CHECK(CoResumeClassObjects() == (HRESULT)0x800706c6, "CoResumeClassObjects without a suspended LOCAL_SERVER class");   /* Windows 11, wave_1073:179/185 */
     hr = CoGetClassObject(&CLSID_Local, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf);
     CHECK(hr == S_OK && cf == &g_cf, "after CoResumeClassObjects hr %#lx", hr);
     CHECK(CoSuspendClassObjects() == S_OK, "CoSuspendClassObjects");
     hr = CoGetClassObject(&CLSID_Local, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf);
     CHECK(hr == REGDB_E_CLASSNOTREG, "after CoSuspendClassObjects hr %#lx", hr);
-    CHECK(CoResumeClassObjects() == S_OK, "CoResumeClassObjects");
+    CHECK(CoResumeClassObjects() == (HRESULT)0x800706c6, "CoResumeClassObjects without a suspended LOCAL_SERVER class");   /* Windows 11, wave_1073:179/185 */
     CHECK(CoRevokeClassObject(cookie) == S_OK, "CoRevokeClassObject");
 }
 

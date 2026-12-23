@@ -727,17 +727,26 @@ static void test_ole32_forged_filllockbytes(void)
           "forged IFillLockBytes rejected cleanly without E_PENDING/downcast (hr=%#lx stg=%p)", (unsigned long)hr, (void *)stg);
     CHECK(forged.refs == 1, "forged IFillLockBytes refcount balanced (%ld)", forged.refs);
 
-    /* 2) Real FillLockBytes wrapping guest ILockBytes returns E_PENDING while filling, and releases cleanly */
+    /* 2) Real FillLockBytes (on a file) returns E_PENDING while filling, and releases cleanly */
     IUnknown *real_flb = NULL;
     hr = pGetFlb((ILockBytes *)&forged, &real_flb);
-    CHECK(hr == S_OK && real_flb != NULL, "StgGetIFillLockBytesOnILockBytes succeeded (%#lx)", (unsigned long)hr);
+    CHECK(hr == (HRESULT)0x800300FEu && real_flb == NULL, "StgGetIFillLockBytesOnILockBytes is not implemented (%#lx)", (unsigned long)hr);   /* Windows 11, test_hunt6_wave_n:733 */
+    CHECK(forged.refs == 1, "and keeps no reference (%ld)", forged.refs);
+    typedef HRESULT (WINAPI *on_file_t)(const WCHAR *, IUnknown **);
+    on_file_t pOnFile = (on_file_t)(void *)GetProcAddress(ole32, "StgGetIFillLockBytesOnFile");
+    WCHAR fill[MAX_PATH];
+    GetTempPathW(MAX_PATH - 40, fill);
+    lstrcatW(fill, L"hunt6_n_fill.bin");
+    DeleteFileW(fill);
+    hr = pOnFile ? pOnFile(fill, &real_flb) : E_FAIL;
+    CHECK(hr == S_OK && real_flb != NULL, "StgGetIFillLockBytesOnFile succeeded (%#lx)", (unsigned long)hr);
     if (real_flb) {
-        CHECK(forged.refs == 2, "FillLockBytes AddRef'd backing ILockBytes (%ld)", forged.refs);
         stg = NULL;
         hr = pOpenAsync(real_flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg);
         CHECK(hr == E_PENDING && stg == NULL, "real FillLockBytes while filling returns E_PENDING (hr=%#lx)", (unsigned long)hr);
         ULONG r = IUnknown_Release(real_flb);
-        CHECK(r == 0 && forged.refs == 1, "FillLockBytes Release freed cleanly and released backing lb (r=%lu refs=%ld)", r, forged.refs);
+        CHECK(r == 0 && forged.refs == 1, "FillLockBytes Release freed cleanly (r=%lu refs=%ld)", r, forged.refs);
+        CHECK(DeleteFileW(fill), "and closed its file (%lu)", GetLastError());
     }
 }
 

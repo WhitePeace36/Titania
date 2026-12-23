@@ -92,9 +92,11 @@ static void test_fileop_long_source(void)
     /* one too long source alone: nothing is made */
     CHECK(copy_a(from + 8, "two.txt\0") == 0x7C);
     CHECK(GetFileAttributesA("two.txt") == INVALID_FILE_ATTRIBUTES);
-    /* a missing short source still fails before anything happens */
+    /* a missing short source: the folder is made as well (Windows 11, wave_1106:97/98) */
     CHECK(copy_a("one.txt\0nothere.txt\0", "three.txt\0") == ERROR_FILE_NOT_FOUND);
-    CHECK(GetFileAttributesA("three.txt") == INVALID_FILE_ATTRIBUTES);
+    CHECK(GetFileAttributesA("three.txt") == FILE_ATTRIBUTE_DIRECTORY);
+    CHECK(GetFileAttributesA("three.txt\\one.txt") == INVALID_FILE_ATTRIBUTES);
+    CHECK(RemoveDirectoryA("three.txt"));
     /* and a good copy of several files still works */
     CHECK(copy_a("one.txt\0", "four\\x.txt\0") == 0);
     CHECK(DeleteFileA("four\\x.txt") && RemoveDirectoryA("four"));

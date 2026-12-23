@@ -67,7 +67,8 @@ static void test_varcmp(void)
     CHECK(cmp(VT_BSTR, word, 0, VT_BSTR | VT_RESERVED, word, 0) == VARCMP_EQ);
     CHECK(cmp(VT_I4, NULL, 3, VT_I4, NULL, 4) == VARCMP_LT);
     CHECK(cmp(VT_NULL, NULL, 0, VT_BSTR, (BSTR)100, 0) == VARCMP_NULL);
-    CHECK(cmp(VT_ERROR, NULL, 1, VT_ERROR, NULL, 2) == VARCMP_EQ);
+    CHECK(cmp(VT_ERROR, NULL, 1, VT_ERROR, NULL, 2) == VARCMP_LT);   /* Windows 11, com_conformance_586:70 */
+    CHECK(cmp(VT_ERROR, NULL, 2, VT_ERROR, NULL, 2) == VARCMP_EQ);
     /* refused by type */
     CHECK(cmp(VT_ERROR, NULL, 1, VT_I4, NULL, 1) == DISP_E_TYPEMISMATCH);
     CHECK(cmp(VT_I4, NULL, 1, VT_UI4, NULL, 1) == DISP_E_BADVARTYPE);
@@ -86,7 +87,7 @@ static void test_variant_review(void)
     LONG n = 7;
     VariantInit(&d); memset(&v, 0, sizeof v);
     V_VT(&v) = VT_BYREF | VT_I4; V_I4REF(&v) = &n;
-    CHECK(VarNot(&v, &d) == DISP_E_TYPEMISMATCH);
+    CHECK(VarNot(&v, &d) == S_OK && V_VT(&d) == VT_I4 && V_I4(&d) == -8);   /* Windows 11, com_conformance_586:89 */
     V_VT(&v) = VT_ARRAY | VT_EMPTY; V_BYREF(&v) = NULL;
     CHECK(VarNot(&v, &d) == DISP_E_BADVARTYPE);
     V_VT(&v) = VT_ARRAY | VT_CLSID;

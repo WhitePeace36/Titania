@@ -50,13 +50,18 @@ template <class C> BOOL WINAPI intl_equal(bool cs, const C *a, const C *b, int n
     tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
     return FALSE;
 }
-/* code-unit comparison ("C" collation), optionally ASCII/Unicode upper-cased */
+/* code-unit comparison ("C" collation); ci: ASCII letters compare as lower case ('_' < 'a') and the result is the
+ * difference of the characters, as on Windows 11 */
 template <class C> int WINAPI ordinal_cmp(const C *a, const C *b, int n, bool ci)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
     for (int i = 0; n < 0 || i < n; i++, a++, b++) {
         unsigned x = (std::make_unsigned_t<C>)(ci ? upc(*a) : *a), y = (std::make_unsigned_t<C>)(ci ? upc(*b) : *b);
-        if (x != y) return x < y ? -1 : 1;
+        if (x != y) {
+            if (!ci) return x < y ? -1 : 1;
+            auto low = [](unsigned c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; };
+            return (int)low(x) - (int)low(y);
+        }
         if (!x) break;
     }
     return 0;

@@ -445,7 +445,7 @@ static void test_variant_ops_and_parse(void)
         u.vt = VT_UI8;
         CHECK(VarOr(&u, &i4, &r) == DISP_E_OVERFLOW, "VarOr(UI8 beyond I4)");
         i4.vt = VT_INT; u.vt = VT_I8;
-        CHECK(VarAnd(&u, &i4, &r) == DISP_E_BADVARTYPE, "VarAnd(I8, INT)");
+        CHECK(VarAnd(&u, &i4, &r) == DISP_E_TYPEMISMATCH, "VarAnd(I8, INT)");   /* Windows 11, p3_com_oleaut_451:448 */
         u.vt = VT_VARIANT; i4.vt = VT_I4;
         CHECK(VarMod(&u, &i4, &r) == DISP_E_TYPEMISMATCH, "VarMod(VT_VARIANT)");
     }
@@ -1106,10 +1106,10 @@ static void test_round2_regressions(void)
         memset(&np, 0, sizeof(np));
         np.cDig = 2;
         np.nBaseShift = 99;
-        CHECK(VarNumFromParseNum(&np, digs, VTBIT_I4, &r) == E_INVALIDARG, "H6 invalid nBaseShift=99");
+        CHECK(VarNumFromParseNum(&np, digs, VTBIT_I4, &r) == DISP_E_OVERFLOW, "H6 invalid nBaseShift=99");   /* Windows 11, p3_com_oleaut_451:1109/1112 */
         np.nBaseShift = 0;
         digs[0] = 15;
-        CHECK(VarNumFromParseNum(&np, digs, VTBIT_I4, &r) == E_INVALIDARG, "H6 invalid decimal digit 15");
+        CHECK(VarNumFromParseNum(&np, digs, VTBIT_I4, &r) == S_OK && r.vt == VT_I4 && r.lVal == 150, "H6 decimal digit 15");
         np.nBaseShift = 4;
         np.dwOutFlags = NUMPRS_NEG | NUMPRS_HEX_OCT;
         digs[0] = 1; digs[1] = 0;

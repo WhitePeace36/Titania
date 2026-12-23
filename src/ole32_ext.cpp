@@ -512,7 +512,9 @@ public:
     }
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
-        return BindToObject(bc, left, iid, out);
+        if (!out) return E_INVALIDARG;
+        HRESULT hr = BindToObject(bc, left, iid, out);
+        return left && hr == MK_E_NOTBINDABLE_ ? E_NOTIMPL : hr;
     }
     HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {
@@ -2864,7 +2866,6 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
         {
             if (!size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
-            if (!owner_->IsRunning()) return CO_E_OBJNOTCONNECTED_;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags, &m);
             if (hr < 0) return hr;
@@ -3504,20 +3505,20 @@ static WINAPI HRESULT tt_CoCopyProxy(tt::IUnknown *proxy, tt::IUnknown **out)
 
 static WINAPI HRESULT tt_CoCreateInstanceFromApp(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, void *reserved, DWORD count, MULTI_QI_ *results)
 {
-    if (reserved != nullptr || !clsid || !count || !results || count > SIZE_MAX / sizeof(MULTI_QI_) ||
-        !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(results, (size_t)count * sizeof(MULTI_QI_)) ||
-        (ctx & ~0x87FFFFFFu) != 0) {
+    if (reserved != nullptr || !clsid || !count || !results || !tt_mem_readable(clsid, sizeof(GUID))) {
         tt_set_last_error(0);
         return E_INVALIDARG;
     }
-    for (DWORD i = 0; i < count; i++) {
+    bool fits = count <= SIZE_MAX / sizeof(MULTI_QI_) && tt_mem_writable(results, (size_t)count * sizeof(MULTI_QI_));
+    for (DWORD i = 0; fits && i < count; i++) {
         if (!results[i].pIID) { tt_set_last_error(0); return E_INVALIDARG; }
     }
     if (tt_com_apartment() < 0) {
         tt_set_last_error(0);
         if (outer != nullptr) return E_INVALIDARG;
-        return (HRESULT)0x800401F0;
+        return (HRESULT)0x800401F0;   /* before the context's bits and the array's size */
     }
+    if (!fits || (ctx & ~0x87FFFFFFu)) { tt_set_last_error(0); return E_INVALIDARG; }
     return api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, MULTI_QI_ *)>("ole32", "CoCreateInstanceEx")(
         clsid, outer, ctx | 0x400000u /* CLSCTX_APPCONTAINER */, nullptr, count, results);
 }
@@ -3844,11 +3845,11 @@ static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
     { tt::AppCall app; old->Release(); }
     return S_OK;
 }
-tt::IUnknown *tt_ole32_pin_malloc_spy(bool is_alloc)
+tt::IUnknown *tt_ole32_pin_malloc_spy(void)
 {
     if (!__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE)) return nullptr;
     tt::ScopedLock l(g_com_ext_lock);
-    if (!g_malloc_spy || (is_alloc && g_malloc_spy_revoke_pending)) return nullptr;
+    if (!g_malloc_spy) return nullptr;   /* one whose revoke waits for its blocks still sees new ones (Windows 11) */
     g_malloc_spy_in_use++;
     return g_malloc_spy;
 }
@@ -3863,13 +3864,6 @@ void tt_ole32_malloc_spy_track_alloc(void *p)
     if (!p) return;
     tt::ScopedLock l(g_com_ext_lock);
     if (g_malloc_spy) g_malloc_spy_ptrs.insert(p);
-}
-void tt_ole32_malloc_spy_track_realloc(void *old_p, void *new_p, bool was_spied)
-{
-    if (!was_spied) return;
-    tt::ScopedLock l(g_com_ext_lock);
-    if (old_p) g_malloc_spy_ptrs.erase(old_p);
-    if (new_p) g_malloc_spy_ptrs.insert(new_p);
 }
 void tt_ole32_malloc_spy_track_free(void *p)
 {
@@ -6477,12 +6471,8 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx2(OLESTREAM_ *lpolestrea
     DWORD opt, void *pvCallbackContext, void *pQueryConvertOLELinkCallback)
 {
     (void)opt; (void)pvCallbackContext; (void)pQueryConvertOLELinkCallback;
-    if (pcfFormat && tt_mem_writable(pcfFormat, sizeof *pcfFormat)) *pcfFormat = 0;
-    if (plWidth && tt_mem_writable(plWidth, sizeof *plWidth)) *plWidth = 0;
-    if (plHeight && tt_mem_writable(plHeight, sizeof *plHeight)) *plHeight = 0;
-    if (pdwSize && tt_mem_writable(pdwSize, sizeof *pdwSize)) *pdwSize = 0;
-    if (pmedium && tt_mem_writable(pmedium, sizeof *pmedium)) memset(pmedium, 0, sizeof *pmedium);
-    return tt_OleConvertOLESTREAMToIStorage(lpolestream, pstg, nullptr);
+    return api<HRESULT (WINAPI *)(OLESTREAM_ *, IStorage *, WORD *, LONG *, LONG *, DWORD *, STGMEDIUM_ *)>("ole32", "OleConvertOLESTREAMToIStorageEx")(
+        lpolestream, pstg, pcfFormat, plWidth, plHeight, pdwSize, pmedium);
 }
 static WINAPI HRESULT tt_MonikerLoadTypeLib(const WCHAR *szFile, void **ppTypeLib)
 {

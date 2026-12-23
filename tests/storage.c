@@ -165,10 +165,9 @@ static void test_open_modes(void)
     /* readers that deny writing share the file */
     CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_DENY_WRITE | STGM_READ, NULL, 0, &stg2), S_OK);
     if (stg2) IStorage_Release(stg2);
-    /* Win11 (storage32.c:3418): direct STGM_READ | STGM_SHARE_DENY_WRITE holds no byte-range locks (FILE_SHARE_READ only),
-     * so STGM_READ | STGM_SHARE_EXCLUSIVE succeeds while RW_EX (GENERIC_WRITE) fails with STG_E_SHAREVIOLATION. */
-    CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), S_OK);
-    if (stg2) { IStorage_Release(stg2); stg2 = NULL; }
+    /* an exclusive reader wants the file for itself, however the others share it (Windows 11, storage:170) */
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
+    CHECK(stg2 == NULL);
     CHECK_HR(StgOpenStorage(f, NULL, RW_EX, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
     CHECK(IStorage_Release(stg) == 0);
 
@@ -259,7 +258,9 @@ static void test_streams(void)
     CHECK_HR(IStorage_CreateStream(stg, longname, RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
     CHECK_HR(IStorage_CreateStream(stg, L"a/b", RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
     CHECK_HR(IStorage_CreateStream(stg, L"a!b", RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
-    CHECK_HR(IStorage_CreateStream(stg, L"", RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
+    CHECK_HR(IStorage_CreateStream(stg, L"", RW_EX, 0, 0, &stm), S_OK);                 /* Windows 11, storage:262 */
+    CHECK(stm != NULL);
+    if (stm) { IStream_Release(stm); stm = NULL; }
     CHECK_HR(IStorage_CreateStream(stg, L"s", STGM_READWRITE, 0, 0, &stm), STG_E_INVALIDFLAG);
     CHECK_HR(IStorage_CreateStream(stg, L"s", STGM_SHARE_DENY_NONE | STGM_READWRITE, 0, 0, &stm), STG_E_INVALIDFLAG);
     CHECK_HR(IStorage_CreateStream(stg, L"s", RW_EX | STGM_TRANSACTED, 0, 0, &stm), STG_E_INVALIDFUNCTION);
@@ -340,6 +341,89 @@ static void test_streams(void)
     CHECK_HR(IStream_SetSize(stm, sz), STG_E_ACCESSDENIED);
     IStream_Release(stm);
     CHECK(IStorage_Release(stg) == 0);
+}
+
+/* what CreateStream, RenameElement and CreateStorage take must be there again after a reopen (data loss: a file with a
+ * stream named L"" was refused as corrupt, and a transacted root kept changes that its Commit then refused) */
+static void test_written_is_readable(void)
+{
+    static const BYTE d1[] = "the unnamed stream", d2[] = "the other stream";
+    for (int tx = 0; tx < 2; tx++) {
+        IStorage *stg = NULL;
+        WCHAR *f = path(tx ? L"unnamed_t.stg" : L"unnamed.stg");
+        CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX | (tx ? STGM_TRANSACTED : 0), 0, &stg), S_OK);
+        if (!stg) return;
+        CHECK_HR(put_stream(stg, L"s", d2, sizeof d2), S_OK);
+        /* L"" is a name like another one (Windows 11, sweep166 storage.*.empty; there in direct mode only) */
+        CHECK_HR(IStorage_RenameElement(stg, L"s", L""), S_OK);
+        CHECK_HR(IStorage_RenameElement(stg, L"", L"s"), S_OK);
+        CHECK_HR(put_stream(stg, L"", d1, sizeof d1), S_OK);
+        CHECK_HR(IStorage_RenameElement(stg, L"", L"old"), S_OK);
+        CHECK_HR(IStorage_RenameElement(stg, L"old", L""), S_OK);
+        IStorage *to = NULL;
+        CHECK_HR(IStorage_CreateStorage(stg, L"to", RW_EX, 0, 0, &to), S_OK);
+        if (to) {
+            CHECK_HR(IStorage_MoveElementTo(stg, L"s", to, L"", STGMOVE_COPY), S_OK);
+            CHECK(stream_is(to, L"", d2, sizeof d2));
+            IStorage_Release(to);
+        }
+        CHECK_HR(IStorage_Commit(stg, STGC_DEFAULT), S_OK);
+        CHECK(IStorage_Release(stg) == 0);
+        stg = NULL;
+        CHECK_HR(StgOpenStorage(f, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK);
+        if (!stg) continue;
+        CHECK(stream_is(stg, L"", d1, sizeof d1));
+        CHECK(stream_is(stg, L"s", d2, sizeof d2));
+        CHECK_HR(IStorage_OpenStorage(stg, L"to", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &to), S_OK);
+        if (to) { CHECK(stream_is(to, L"", d2, sizeof d2)); IStorage_Release(to); }
+        IStorage_Release(stg);
+    }
+    /* storages nested 250 deep, committed by a transacted root */
+    enum { N = 250 };
+    static IStorage *at[N + 1];
+    WCHAR *f = path(L"nested_t.stg");
+    int n = 0;
+    CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX | STGM_TRANSACTED, 0, &at[0]), S_OK);
+    if (!at[0]) return;
+    while (n < N && IStorage_CreateStorage(at[n], L"n", RW_EX, 0, 0, &at[n + 1]) == S_OK) n++;
+    CHECK(n == N);
+    CHECK_HR(put_stream(at[n], L"s", d2, sizeof d2), S_OK);
+    CHECK_HR(IStorage_Commit(at[0], STGC_DEFAULT), S_OK);
+    for (; n >= 0; n--) { IStorage_Release(at[n]); at[n] = NULL; }
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &at[0]), S_OK);
+    if (!at[0]) return;
+    for (n = 0; n < N && IStorage_OpenStorage(at[n], L"n", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &at[n + 1]) == S_OK;) n++;
+    CHECK(n == N);
+    CHECK(stream_is(at[n], L"s", d2, sizeof d2));
+    for (; n >= 0; n--) { IStorage_Release(at[n]); at[n] = NULL; }
+}
+
+/* CopyTo has no limit at 200 levels (Windows 11, sweep169 com.IStorage_CopyTo.4000_levels.direct / transacted) */
+static void test_copy_deep(void)
+{
+    static const BYTE d[] = "at the end";
+    enum { N = 4000 };
+    static IStorage *at[N + 1];
+    int n = 0;
+    CHECK_HR(StgCreateDocfile(NULL, STGM_CREATE | RW_EX, 0, &at[0]), S_OK);
+    if (!at[0]) return;
+    while (n < N && IStorage_CreateStorage(at[n], L"n", RW_EX, 0, 0, &at[n + 1]) == S_OK) n++;
+    CHECK(n == N);
+    CHECK_HR(put_stream(at[n], L"s", d, sizeof d), S_OK);
+    for (; n > 0; n--) IStorage_Release(at[n]);
+    for (int tx = 0; tx < 2; tx++) {
+        IStorage *x = NULL, *y;
+        CHECK_HR(StgCreateDocfile(NULL, STGM_CREATE | RW_EX | (tx ? STGM_TRANSACTED : 0), 0, &x), S_OK);
+        if (!x) continue;
+        CHECK_HR(IStorage_CopyTo(at[0], 0, NULL, NULL, x), S_OK);
+        CHECK_HR(IStorage_Commit(x, STGC_DEFAULT), S_OK);
+        for (n = 0; IStorage_OpenStorage(x, L"n", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &y) == S_OK; n++) at[n + 1] = x, x = y;
+        CHECK(n == N);
+        CHECK(stream_is(x, L"s", d, sizeof d));
+        IStorage_Release(x);
+        for (; n > 0; n--) IStorage_Release(at[n]);
+    }
+    IStorage_Release(at[0]);
 }
 
 /* data across the mini stream cutoff, in both directions, and big streams in v3 and v4 */
@@ -467,7 +551,7 @@ static void test_enum(void)
     IEnumSTATSTG_Release(e2);
     IEnumSTATSTG_Release(e);
     /* RenameElement */
-    CHECK_HR(IStorage_RenameElement(stg, L"A", L"bb"), STG_E_FILEALREADYEXISTS);
+    CHECK_HR(IStorage_RenameElement(stg, L"A", L"bb"), STG_E_ACCESSDENIED);   /* Windows 11, storage:470 */
     CHECK_HR(IStorage_RenameElement(stg, L"zz", L"q"), STG_E_FILENOTFOUND);
     CHECK_HR(IStorage_RenameElement(stg, L"A", L"a:b"), STG_E_INVALIDNAME);
     CHECK_HR(IStorage_RenameElement(stg, L"A", L"zzzz"), S_OK);
@@ -1102,7 +1186,9 @@ static void test_propsets(void)
 
     CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX, 0, &stg), S_OK);
     if (!stg) return;
-    CHECK_HR(StgCreatePropSetStg(stg, 1, &pss), STG_E_INVALIDPARAMETER);
+    CHECK_HR(StgCreatePropSetStg(stg, 1, &pss), S_OK);                                  /* Windows 11, storage:1105 */
+    CHECK(pss != NULL);
+    if (pss) { IPropertySetStorage_Release(pss); pss = NULL; }
     CHECK_HR(StgCreatePropSetStg(stg, 0, &pss), S_OK);
     if (!pss) { IStorage_Release(stg); return; }
     /* the tear-off answers for the storage */
@@ -1573,8 +1659,8 @@ static void test_ole_persist(void)
     }
     /* a storage without a class: nothing to make */
     CHECK_HR(IStorage_CreateStorage(stg, L"empty", RW_EX, 0, 0, &sub), S_OK);
-    if (sub) { CHECK_HR(OleLoad(sub, &IID_IPersistStorage, NULL, (void **)&ps), S_OK);   /* the default handler stands in for an unknown class */
-        CHECK(ps != NULL);
+    if (sub) { CHECK_HR(OleLoad(sub, &IID_IPersistStorage, NULL, (void **)&ps), REGDB_E_CLASSNOTREG);   /* Windows 11, storage:1576/1577 */
+        CHECK(ps == NULL);
         if (ps) { IPersistStorage_Release(ps); ps = NULL; } IStorage_Release(sub); }
     IStorage_Release(stg);
 
@@ -2724,6 +2810,8 @@ int main(int argc, char **argv)
     test_create_modes();
     test_open_modes();
     test_streams();
+    test_written_is_readable();
+    test_copy_deep();
     round_trip(0);
     round_trip(1);
     test_enum();

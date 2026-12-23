@@ -434,6 +434,9 @@ static void test_propsys_safearray_strings(void)
 
         PWSTR *vec = NULL;
         ULONG nvec = 0;
+        /* it reads from index 0 (Windows 11, sys_net_misc_617:437) */
+        CHECK(pToVec(&pv, &vec, &nvec) == DISP_E_BADINDEX && nvec == 0 && !vec, "PropVariantToStringVectorAlloc lbound=1");
+        pv.parray->rgsabound[0].lLbound = 0;
         CHECK(pToVec(&pv, &vec, &nvec) == S_OK && nvec == 2 && vec &&
               !wcscmp(vec[0], L"test") && !wcscmp(vec[1], L"abc"),
               "PropVariantToStringVectorAlloc VT_ARRAY");

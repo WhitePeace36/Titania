@@ -118,8 +118,8 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     *obj_out = nullptr;
     tt::IUnknown *obj = nullptr;
     HRESULT hr = create(clsid, IID_IUnknown, (void **)&obj);
-    /* a stored object whose class is not here: the default handler shows its cached picture */
-    if (hr < 0 && load) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &IID_IUnknown, (void **)&obj);
+    /* a stored object whose class is not here: the default handler shows its cached picture; without any class: an error */
+    if (hr < 0 && load && !(clsid == GUID{})) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &IID_IUnknown, (void **)&obj);
     if (hr < 0) return hr;
     if (!load) { tt::AppCall app; stg->SetClass(clsid); }   /* what OleLoad goes by */
     IOleObject *ole = nullptr;

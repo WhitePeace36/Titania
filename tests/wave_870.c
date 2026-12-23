@@ -46,7 +46,8 @@ static void test_psfactory_marshal_release(void)
         if (im) IMarshal_Release(im);
 
         ULONG sz = 0xdeadbeefu;
-        CHECK_EQ(CoGetMarshalSizeMax(&sz, &IID_IUnknown, obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL), CO_E_OBJNOTCONNECTED);
+        CHECK_EQ(CoGetMarshalSizeMax(&sz, &IID_IUnknown, obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL), S_OK);   /* not running does not matter for the size (Windows 11, wave_870:49) */
+        CHECK(sz != 0 && sz != 0xdeadbeefu);
 
         IStream *stm = NULL;
         CHECK_EQ(CreateStreamOnHGlobal(NULL, TRUE, &stm), S_OK);

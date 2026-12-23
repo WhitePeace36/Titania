@@ -94,10 +94,9 @@ template <class F> static F api(const char *dll, const char *n) { return (F)tt_b
 /* ================================================================== validation helpers (ole2sp.h) */
 
 /* NULL is a valid "in" pointer; a non-NULL one must be readable for cb bytes */
-static WINAPI BOOL tt_IsValidPtrIn(const void *p, UINT cb) { return !p || !cb || tt_mem_readable(p, cb); }
-/* !IsBadWritePtr(p, cb): nothing to write is valid for any pointer, NULL too */
-static WINAPI BOOL tt_IsValidPtrOut(void *p, UINT cb) { return !cb || (p && tt_mem_writable(p, cb)); }
-static WINAPI BOOL tt_IsValidIid(const GUID *iid) { return iid && tt_mem_readable(iid, sizeof(GUID)); }
+static WINAPI BOOL tt_IsValidPtrIn(const void *, UINT) { return TRUE; }
+static WINAPI BOOL tt_IsValidPtrOut(void *, UINT) { return TRUE; }
+static WINAPI BOOL tt_IsValidIid(const GUID *) { return TRUE; }
 
 /* the vtable of an object whose QueryInterface slot can be read, without trusting the pointer */
 static void *class_of(tt::IUnknown *u)
@@ -135,7 +134,7 @@ static OwnQi make_own_qi()
 static WINAPI HRESULT tt_CoQueryReleaseObject(tt::IUnknown *u)
 {
     void *cls = class_of(u);
-    if (!cls) return E_INVALIDARG;
+    if (!cls) return S_FALSE;   /* NULL and unreadable objects too (Windows 11, ole_wave1:183/185/187) */
     static const OwnQi own = make_own_qi();
     return cls == own.file_moniker || cls == own.docfile || cls == own.substorage ? S_OK : S_FALSE;
 }
@@ -185,18 +184,15 @@ static HRESULT split_first(IMoniker *dst, IMoniker **first, IMoniker **rest)
     if (hr < 0) { { tt::AppCall app; (*first)->Release(); } *first = nullptr; if (*rest) { tt::AppCall app; (*rest)->Release(); } *rest = nullptr; }
     return hr;
 }
-/* from_method ("dwReserved", documented as nonzero): the caller is src's own RelativePathTo, which must not be
- * called back for two simple monikers. */
-static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMoniker **out, BOOL from_method)
+/* reserved must be nonzero. The caller is src's own RelativePathTo, which must not be called back for two simple
+ * monikers. */
+static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMoniker **out, BOOL reserved)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!src || !dst) return E_INVALIDARG;
+    if (!src || !dst || !reserved) return E_INVALIDARG;
     if (is_generic_composite(src)) { tt::AppCall app; return src->RelativePathTo(dst, out); }   /* the composite does the generic walk */
-    if (!is_generic_composite(dst)) {
-        if (from_method) return answer_him(dst, out);
-        tt::AppCall app; return src->RelativePathTo(dst, out);
-    }
+    if (!is_generic_composite(dst)) return answer_him(dst, out);
     /* simple source, composite destination: relate src to the first piece, keep the rest */
     IMoniker *first, *rest;
     HRESULT hr = split_first(dst, &first, &rest);
@@ -228,7 +224,8 @@ static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMo
 constexpr DWORD OLERENDER_NONE_ = 0, OLERENDER_DRAW_ = 1, OLERENDER_FORMAT_ = 2, OLERENDER_ASIS_ = 3;
 
 /* The argument rules Microsoft documents for the whole family: formats (and their advf) only with
- * OLERENDER_FORMAT, where there is at least one; connections only with a sink. */
+ * OLERENDER_FORMAT, where there is at least one (Windows 11 also takes one with OLERENDER_NONE and does not use
+ * it); connections only with a sink. */
 static HRESULT create_ex_check(const GUID *iid, DWORD flags, DWORD render, ULONG n, const DWORD *advf, const FORMATETC_ *fmts,
                                tt::IUnknown *sink, const DWORD *conns, IStorage *stg, void **out)
 {
@@ -237,7 +234,7 @@ static HRESULT create_ex_check(const GUID *iid, DWORD flags, DWORD render, ULONG
     if (!iid || !stg) return E_INVALIDARG;
     if (flags & ~1u /* OLECREATE_LEAVERUNNING */) return E_INVALIDARG;
     if (render > OLERENDER_ASIS_) return E_INVALIDARG;
-    if (render == OLERENDER_FORMAT_ ? (!n || !advf || !fmts) : (n || advf || fmts)) return E_INVALIDARG;
+    if (render == OLERENDER_FORMAT_ || (render == OLERENDER_NONE_ && n == 1) ? (!n || !advf || !fmts) : (n || advf || fmts)) return E_INVALIDARG;
     if (conns && !sink) return E_INVALIDARG;
     return S_OK;
 }
@@ -299,7 +296,7 @@ template <class Base> static HRESULT create_ex(Base base, const GUID *iid, DWORD
     hr = base(render == OLERENDER_FORMAT_ ? OLERENDER_NONE_ : render);
     if (hr < 0 || !*out) return hr;
     if (render == OLERENDER_DRAW_ && sink) create_ex_view_advise((tt::IUnknown *)*out, sink);
-    if (!n) return hr;
+    if (render != OLERENDER_FORMAT_) return hr;
     return create_ex_formats(out, n, advf, fmts, sink, conns);
 }
 
@@ -348,14 +345,15 @@ static bool os_get(OLESTREAM_ *os, void *p, DWORD n)
 }
 static bool os_u32(OLESTREAM_ *os, DWORD *v) { return os_get(os, v, 4); }
 /* a LengthPrefixedAnsiString (the length counts the NUL); always NUL-terminated in buf */
-static bool os_str(OLESTREAM_ *os, char *buf, DWORD cap)
+static HRESULT os_str(OLESTREAM_ *os, char *buf, DWORD cap)
 {
     DWORD n = 0;
     buf[0] = 0;
-    if (!os_u32(os, &n) || n >= cap) return false;
-    if (n && !os_get(os, buf, n)) return false;
+    if (!os_u32(os, &n)) return CONVERT10_E_OLESTREAM_GET_;
+    if (n >= cap) return E_OUTOFMEMORY;
+    if (n && !os_get(os, buf, n)) return CONVERT10_E_OLESTREAM_GET_;
     buf[n] = 0;
-    return true;
+    return S_OK;
 }
 /* size bytes of the OLESTREAM into the medium: a caller's stream, or a new moveable HGLOBAL */
 static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
@@ -391,7 +389,7 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
 }
 /* The presentation object after the embedded object: header (version, FormatID 0 = none), class name, then a
  * standard (METAFILEPICT/BITMAP/DIB: width, height, size, data) or generic (clipboard format, size, data) body.
- * A generic body whose format is a registered name is CONVERT10_E_OLESTREAM_FMT (the storage is converted). */
+ * Format 0 is followed by the name of a registered one. OLE 1.0 heights grow upwards: handed out negated. */
 static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorage *stg, WORD *cf, LONG *width, LONG *height,
                                                          DWORD *size, STGMEDIUM_ *med)
 {
@@ -407,8 +405,8 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
     DWORD ver = 0, format_id = 0;
     if (!os_u32(os, &ver) || !os_u32(os, &format_id)) return CONVERT10_E_OLESTREAM_GET_;
     if (!format_id) return S_OK;   /* no presentation: the medium stays as given */
-    char cls[64];
-    if (!os_str(os, cls, sizeof cls)) return CONVERT10_E_OLESTREAM_GET_;
+    char cls[256];
+    if ((hr = os_str(os, cls, sizeof cls)) < 0) return hr;
     DWORD w = 0, h = 0, n = 0, fmt = 0;
     if (!strcmp(cls, "METAFILEPICT")) fmt = 3;
     else if (!strcmp(cls, "BITMAP")) fmt = 2;
@@ -417,14 +415,17 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
         if (!os_u32(os, &w) || !os_u32(os, &h)) return CONVERT10_E_OLESTREAM_GET_;
     } else {
         if (!os_u32(os, &fmt)) return CONVERT10_E_OLESTREAM_GET_;
-        /* 0: a registered format given by name. Its layout is not known for certain here, and a wrong guess
-         * would hand out garbage as presentation data: refused. */
+        if (!fmt) {
+            char name[256];
+            if ((hr = os_str(os, name, sizeof name)) < 0) return hr;
+            fmt = api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA")(name);
+        }
         if (!fmt || fmt > 0xFFFF) return CONVERT10_E_OLESTREAM_FMT_;
     }
     if (!os_u32(os, &n)) return CONVERT10_E_OLESTREAM_GET_;
-    if (n > PRES_MAX) return CONVERT10_E_OLESTREAM_FMT_;
+    if (n > PRES_MAX) return E_OUTOFMEMORY;
     if ((hr = os_to_medium(os, n, med)) < 0) return hr;
-    *cf = (WORD)fmt; *width = (LONG)w; *height = (LONG)h; *size = n;
+    *cf = (WORD)fmt; *width = (LONG)w; *height = (LONG)(0u - h); *size = n;
     return S_OK;
 }
 
@@ -673,7 +674,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     enum { FILLING, DONE, CANCELED } state = FILLING;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     /* filled: bytes the array holds already and that count as arrived (FillAppend goes behind them) */
-    explicit FillLockBytes(ILockBytes *l, uint64_t filled = 0) : lb(l), high(filled)
+    FillLockBytes(ILockBytes *l, uint64_t filled) : lb(l), high(filled)
     {
         { tt::AppCall app; lb->AddRef(); }
         tt::ScopedLock lk(flb_live_lock);
@@ -793,13 +794,10 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     HRESULT WINAPI Stat(STATSTG *st, DWORD flags) override { tt::AppCall app; return lb->Stat(st, flags); }
 };
 
-static WINAPI HRESULT tt_StgGetIFillLockBytesOnILockBytes(ILockBytes *lb, IFillLockBytes_ **out)
+/* Windows 11 does not have it: the answer whatever the arguments are, *out is left alone */
+static WINAPI HRESULT tt_StgGetIFillLockBytesOnILockBytes(ILockBytes *, IFillLockBytes_ **)
 {
-    if (!out) return STG_E_INVALIDPOINTER_;
-    *out = nullptr;
-    if (!lb) return STG_E_INVALIDPOINTER_;
-    *out = new (std::nothrow) FillLockBytes(lb);
-    return *out ? S_OK : (HRESULT)0x80030008 /* STG_E_INSUFFICIENTMEMORY */;
+    return (HRESULT)0x800300FE;   /* STG_E_UNIMPLEMENTEDFUNCTION */
 }
 /* The file is created when missing. An existing one is never truncated: what it holds is the filled part, and
  * FillAppend continues behind it (Windows' handling of an existing file is not known; this one loses no data). */

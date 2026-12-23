@@ -242,12 +242,13 @@ int main(void)
     {
         void *unmapped = (void *)(uintptr_t)0x12340000u;
         DWORD cookie = 0;
+        /* the apartment comes first (Windows 11, wave_904:246/248/250) */
         HRESULT hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, 0xFFFF0000u, 0, &cookie);
-        CHK(hr == E_INVALIDARG, "CoRegisterClassObject bad ctx -> 0x%08lx", (unsigned long)hr);
+        CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject bad ctx -> 0x%08lx", (unsigned long)hr);
         hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, CLSCTX_INPROC_SERVER, 0xFFFF0000u, &cookie);
-        CHK(hr == E_INVALIDARG, "CoRegisterClassObject bad flags -> 0x%08lx", (unsigned long)hr);
+        CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject bad flags -> 0x%08lx", (unsigned long)hr);
         hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, CLSCTX_INPROC_SERVER, 3u, &cookie);
-        CHK(hr == E_INVALIDARG, "CoRegisterClassObject flags==3 -> 0x%08lx", (unsigned long)hr);
+        CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject flags==3 -> 0x%08lx", (unsigned long)hr);
 
         hr = pCoCreateInstanceEx(&k_clsid_fake, NULL, 0xFFFF0000u, NULL, 1, (MULTI_QI *)unmapped);
         CHK(hr == CO_E_NOTINITIALIZED, "CoCreateInstanceEx uninit -> 0x%08lx", (unsigned long)hr);
@@ -385,10 +386,18 @@ int main(void)
             IRunningObjectTable *rot = NULL;
             DWORD ck = 0;
             if (pGetROT(0, &rot) == S_OK && rot) {
-                CHK(IRunningObjectTable_Register(rot, ROTFLAGS_REGISTRATIONKEEPSALIVE | ROTFLAGS_ALLOWANYCLIENT, (IUnknown *)pm, pm, &ck) == CO_E_WRONG_SERVER_IDENTITY,
-                    "ROT::Register(ALLOWANYCLIENT) expected CO_E_WRONG_SERVER_IDENTITY");
-                CHK(IRunningObjectTable_Register(rot, ROTFLAGS_REGISTRATIONKEEPSALIVE, (IUnknown *)pm, pm, &ck) == E_NOTIMPL,
-                    "ROT::Register(PointerMoniker) expected E_NOTIMPL");
+                /* the moniker is looked at before the flag (Windows 11, wave_904:388/390) */
+                CHK(IRunningObjectTable_Register(rot, ROTFLAGS_REGISTRATIONKEEPSALIVE | ROTFLAGS_ALLOWANYCLIENT, (IUnknown *)pm, pm, &ck) == E_INVALIDARG,
+                    "ROT::Register(PointerMoniker(NULL), ALLOWANYCLIENT) expected E_INVALIDARG");
+                CHK(IRunningObjectTable_Register(rot, ROTFLAGS_REGISTRATIONKEEPSALIVE, (IUnknown *)pm, pm, &ck) == E_INVALIDARG,
+                    "ROT::Register(PointerMoniker(NULL)) expected E_INVALIDARG");
+                IMoniker *item = NULL;
+                CHK(pCreateItemMoniker(L"!", L"wave904", &item) == S_OK && item, "CreateItemMoniker failed");
+                if (item) {
+                    CHK(IRunningObjectTable_Register(rot, ROTFLAGS_REGISTRATIONKEEPSALIVE | ROTFLAGS_ALLOWANYCLIENT, (IUnknown *)pm, item, &ck) == CO_E_WRONG_SERVER_IDENTITY,
+                        "ROT::Register(ALLOWANYCLIENT) expected CO_E_WRONG_SERVER_IDENTITY");
+                    IMoniker_Release(item);
+                }
                 IRunningObjectTable_Release(rot);
             }
             if (bc) IBindCtx_Release(bc);

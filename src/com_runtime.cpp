@@ -24,6 +24,7 @@
 #include <new>
 #include "com.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -43,7 +44,8 @@ HRESULT tt_com_builtin_create_instance(const GUID &clsid, tt::IUnknown *outer, c
 
 #define CO_E_NOTINITIALIZED       ((HRESULT)0x800401F0)
 #define CO_E_ERRORINDLL           ((HRESULT)0x800401F9)
-#define CO_E_OBJISREG             ((HRESULT)0x800401FC)
+#define CO_E_OBJNOTREG            ((HRESULT)0x800401FB)
+#define RPC_X_INVALID_BOUND_HR    ((HRESULT)0x800706C6)
 #define CO_E_SERVER_EXEC_FAILURE  ((HRESULT)0x80080005)
 #define RPC_E_WRONG_THREAD        ((HRESULT)0x8001010E)
 #define MK_E_UNAVAILABLE          ((HRESULT)0x800401E3)
@@ -202,6 +204,24 @@ bool local_registered_locked(const GUID &clsid)
     }
     return false;
 }
+/* the registration an activation from apartment `apt` gets: the newest one that serves `ctx`. While that one is
+ * suspended the class counts as not registered, older registrations do not step in (recorded on Windows 11);
+ * classes_lock held */
+reg_class *pick_locked(const GUID &clsid, DWORD ctx, long apt)
+{
+    auto git = classes_by_clsid.find(clsid);
+    if (git == classes_by_clsid.end()) return nullptr;
+    for (auto ck = git->second.rbegin(); ck != git->second.rend(); ++ck) {
+        auto it = classes.find(*ck);
+        if (it == classes.end()) continue;
+        reg_class &c = it->second;
+        if (c.revoked || c.used || !(c.ctx & ctx)) continue;
+        if (c.apt != apt && !(c.ctx & ctx & CLSCTX_LOCAL_SERVER)) continue;   /* in-process activation stays in the apartment */
+        return active_locked(c) ? &c : nullptr;
+    }
+    return nullptr;
+}
+bool single_use(const reg_class &c) { return (c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE; }
 /* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
 tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_apt_out = nullptr)
 {
@@ -213,48 +233,27 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     bool need_wr = false;
     {
         tt::ScopedRdLock l(classes_lock);
-        auto git = classes_by_clsid.find(clsid);
-        if (git != classes_by_clsid.end()) {
-            for (DWORD ck : git->second) {
-                auto it = classes.find(ck);
-                if (it == classes.end()) continue;
-                reg_class &c = it->second;
-                if (!active_locked(c) || !(c.ctx & ctx)) continue;
-                bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) != 0;
-                if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
-                if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) {
-                    need_wr = true;
-                    break;
-                }
-                __atomic_add_fetch(&c.in_use, 1, __ATOMIC_ACQ_REL);
-                obj = c.obj;
-                cookie = c.cookie;
-                found_apt = c.apt;
-                break;
+        if (reg_class *c = pick_locked(clsid, ctx, apt)) {
+            if (single_use(*c)) need_wr = true;
+            else {
+                __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+                obj = c->obj;
+                cookie = c->cookie;
+                found_apt = c->apt;
             }
         }
     }
     if (need_wr) {
         tt::ScopedWrLock l(classes_lock);
-        auto git = classes_by_clsid.find(clsid);
-        if (git != classes_by_clsid.end()) {
-            for (DWORD ck : git->second) {
-                auto it = classes.find(ck);
-                if (it == classes.end()) continue;
-                reg_class &c = it->second;
-                if (!active_locked(c) || !(c.ctx & ctx)) continue;
-                bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) != 0;
-                if (c.apt != apt && !local) continue;
-                if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) {
-                    c.used = true;
-                    if ((c.ctx & CLSCTX_LOCAL_SERVER) && !local_registered_locked(clsid)) unpublish = true;
-                }
-                __atomic_add_fetch(&c.in_use, 1, __ATOMIC_ACQ_REL);
-                obj = c.obj;
-                cookie = c.cookie;
-                found_apt = c.apt;
-                break;
+        if (reg_class *c = pick_locked(clsid, ctx, apt)) {
+            if (single_use(*c)) {
+                c->used = true;
+                if ((c->ctx & CLSCTX_LOCAL_SERVER) && !local_registered_locked(clsid)) unpublish = true;
             }
+            __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+            obj = c->obj;
+            cookie = c->cookie;
+            found_apt = c->apt;
         }
     }
     if (unpublish) orpc::publish_class(clsid, false);
@@ -276,19 +275,11 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
     bool unpublish = false;
     {
         tt::ScopedWrLock l(classes_lock);
-        auto git = classes_by_clsid.find(clsid);
-        if (git != classes_by_clsid.end()) {
-            for (DWORD ck : git->second) {
-                auto it = classes.find(ck);
-                if (it == classes.end()) continue;
-                reg_class &c = it->second;
-                if (!active_locked(c) || !(c.ctx & CLSCTX_LOCAL_SERVER)) continue;
-                if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) c.used = true;
-                __atomic_add_fetch(&c.in_use, 1, __ATOMIC_ACQ_REL);
-                obj = c.obj; cookie = c.cookie; *apt = c.apt;
-                unpublish = !local_registered_locked(clsid);
-                break;
-            }
+        if (reg_class *c = pick_locked(clsid, CLSCTX_LOCAL_SERVER, -1)) {
+            if (single_use(*c)) c->used = true;
+            __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
+            obj = c->obj; cookie = c->cookie; *apt = c->apt;
+            unpublish = !local_registered_locked(clsid);
         }
     }
     if (obj) {
@@ -331,11 +322,11 @@ void tt_com_revoke_apartment(long apt)
 
 static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *obj, DWORD ctx, DWORD flags, DWORD *cookie)
 {
+    long apt = tt_com_apartment();
+    if (apt < 0) return CO_E_NOTINITIALIZED;   /* before the arguments */
     if (!(ctx & 0x7u) || (ctx & ~0x3Fu) || (flags & ~0x1Fu) || ((flags & 3u) == 3u)) return E_INVALIDARG;
     if (!cookie || !obj || !clsid) return E_INVALIDARG;
     if (!tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(cookie, sizeof(DWORD))) return E_INVALIDARG;
-    long apt = tt_com_apartment();
-    if (apt < 0) return CO_E_NOTINITIALIZED;
     *cookie = 0;
     if (flags & REGCLS_MULTIPLEUSE) ctx |= CLSCTX_INPROC_SERVER;   /* MULTIPLEUSE implies in-process use */
     obj->AddRef();
@@ -343,39 +334,34 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     bool publish = false;
     {
         tt::ScopedWrLock l(classes_lock);
-        auto git = classes_by_clsid.find(*clsid);
-        if (git != classes_by_clsid.end()) {
-            for (DWORD ck : git->second) {
-                auto it = classes.find(ck);
-                if (it != classes.end() && !it->second.revoked && it->second.apt == apt && (it->second.ctx & ctx)) {
-                    l.unlock();
-                    obj->Release();
-                    return CO_E_OBJISREG;
-                }
-            }
-        }
         do { k = ++next_cookie; } while (!k || classes.count(k));
         classes.emplace(k, reg_class{ *clsid, obj, ctx, flags, k, apt, false, 0, false });
         classes_by_clsid[*clsid].push_back(k);
         __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
         publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
     }
-    if (ctx & CLSCTX_LOCAL_SERVER) orpc::prepare_apartment();   /* activations from other processes run in this apartment */
+    if (ctx & CLSCTX_LOCAL_SERVER) {
+        orpc::prepare_apartment();   /* activations from other processes run in this apartment */
+        tt_rpc_server_start();
+    }
     if (publish) orpc::publish_class(*clsid, true);
     *cookie = k;
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 {
-    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
+    long apt = tt_com_apartment();
+    if (apt < 0) return CO_E_NOTINITIALIZED;
     tt::IUnknown *o = nullptr;
     GUID g = {};
     bool unpublish = false;
     {
         tt::ScopedWrLock l(classes_lock);
         auto it = classes.find(cookie);
-        if (it == classes.end() || it->second.revoked) return S_OK;
-        /* any apartment may revoke since Win8 (Wine's compobj.c expects XP's RPC_E_WRONG_THREAD) */
+        /* revoked before: S_OK again; a cookie that was never given out: an error */
+        if (it == classes.end()) return cookie && cookie <= next_cookie ? S_OK : CO_E_OBJNOTREG;
+        /* another apartment gets S_OK too (XP: RPC_E_WRONG_THREAD), but the class object stays registered */
+        if (it->second.revoked || it->second.apt != apt) return S_OK;
         it->second.revoked = true;
         g = it->second.clsid;
         bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
@@ -392,18 +378,23 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 static WINAPI HRESULT tt_CoResumeClassObjects(void)
 {
     std::vector<GUID> pub;
+    bool pending = false;
     {
         tt::ScopedWrLock l(classes_lock);
+        /* no local server registered as suspended: Windows' request to the service control manager is empty and fails;
+         * in-process registrations stay suspended, what CoSuspendClassObjects hid is back all the same */
+        for (auto &kv : classes)
+            if (!kv.second.revoked && (kv.second.ctx & CLSCTX_LOCAL_SERVER) && (kv.second.flags & REGCLS_SUSPENDED)) pending = true;
         for (auto &kv : classes) {
             reg_class &c = kv.second;
             if (c.revoked) continue;
-            c.flags &= ~REGCLS_SUSPENDED;
+            if (pending) c.flags &= ~REGCLS_SUSPENDED;
             if ((c.ctx & CLSCTX_LOCAL_SERVER) && !c.used) pub.push_back(c.clsid);
         }
         local_suspended = false;
     }
     for (const GUID &g : pub) orpc::publish_class(g, true);
-    return S_OK;
+    return pending ? S_OK : RPC_X_INVALID_BOUND_HR;
 }
 /* also what CoReleaseServerProcess does when the count reaches zero: new activations start a new server */
 static WINAPI HRESULT tt_CoSuspendClassObjects(void)
@@ -727,6 +718,10 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
             for (const GUID &bg : kBitsClsids) {
                 if (clsid == bg) return tt_com_builtin_class_object(clsid, iid, out);
             }
+            /* INFERRED (not recorded): Windows makes it in Explorer then, and launchers go on only if
+             * CoAllowSetForegroundWindow takes the proxy; in process it is not one (sweep166) */
+            static const GUID aam = { 0x45ba127d, 0x10a8, 0x46ea, { 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c } };
+            if (clsid == aam) return tt_com_builtin_class_object(orpc::CLSID_TitaniaServerAam, iid, out);
         }
         return hr;
     }
@@ -1600,13 +1595,14 @@ public:
         if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
         *cookie = 0;
         if (!tt_probe_com_iface(obj, 3, true) || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
-        if (flags & 2u /* ROTFLAGS_ALLOWANYCLIENT */) return (HRESULT)0x80004015; /* CO_E_WRONG_SERVER_IDENTITY */
         IMoniker *reduced = nullptr;
         FILETIME ft = {};
         std::vector<BYTE> comp;
         HRESULT hr = rot_prepare_moniker(name, true, &reduced, &ft, &comp);
         if (hr < 0) return hr;
-        hr = rot_register(flags, obj, reduced, std::move(comp), &ft, cookie);
+        /* Windows looks at the moniker first, then at the caller's right to let any client in. */
+        hr = flags & 2u /* ROTFLAGS_ALLOWANYCLIENT */ ? (HRESULT)0x80004015 /* CO_E_WRONG_SERVER_IDENTITY */
+                                                      : rot_register(flags, obj, reduced, std::move(comp), &ft, cookie);
         if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
         return hr;
     }
@@ -1715,7 +1711,7 @@ static WINAPI HRESULT tt_GetRunningObjectTable(DWORD reserved, IRunningObjectTab
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (reserved) return E_UNEXPECTED;
+    if (reserved > 1) return E_UNEXPECTED;   /* 1 is taken */
     *out = &the_rot;
     return S_OK;
 }

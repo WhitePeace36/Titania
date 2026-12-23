@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "orpc.h"
 #include "istream.h"
 #include "mshtml_text.h"
 #include "ui.h"
@@ -4223,7 +4224,8 @@ public:
 
         void *iface = nullptr;
         if ((!outer_ && g == IID_IUnknown) || g == IID_IDispatch_ie ||
-            g == IID_IWebBrowser_ie || g == IID_IWebBrowserApp_ie || g == IID_IWebBrowser2_ie) {
+            g == IID_IWebBrowser_ie || g == IID_IWebBrowserApp_ie || g == IID_IWebBrowser2_ie ||
+            (is_ie_ && g == orpc::IID_TitaniaInprocProxy)) {   /* iexplore.exe on Windows */
             iface = static_cast<IWebBrowser2_ie *>(this);
         } else if (g == IID_IHlinkFrame_ie) {
             iface = static_cast<IHlinkFrame_ie *>(&hlink_frame_);

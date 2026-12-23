@@ -153,7 +153,7 @@ static void test_path(void)
     CHECK(IShellLinkW_SetPath(sl, NULL) == E_INVALIDARG);
     CHECK(IShellLinkA_SetPath(sa, NULL) == E_INVALIDARG);
     CHECK(IShellLinkW_SetPath(sl, L"c:\\foo\"bar") == E_INVALIDARG);   /* quotes inside */
-    CHECK(IShellLinkW_SetIDList(sl, NULL) == E_INVALIDARG);
+    CHECK(IShellLinkW_SetIDList(sl, NULL) == S_OK);   /* Windows 11, shelllink:156 */
     CHECK(IShellLinkW_GetIDList(sl, NULL) == E_INVALIDARG);
 
     CHECK(IShellLinkW_SetPath(sl, L"") == S_OK);
@@ -229,7 +229,8 @@ static void test_persist_file(void)
     CHECK(IPersistFile_GetClassID(pf, &clsid) == S_OK && IsEqualCLSID(&clsid, &CLSID_ShellLink));
     CHECK(IPersistFile_IsDirty(pf) == S_FALSE);   /* a new link is clean */
     CHECK(IPersistFile_GetCurFile(pf, &cur) == S_FALSE && cur == NULL);
-    CHECK(IPersistFile_Save(pf, NULL, TRUE) == E_INVALIDARG);   /* no file yet */
+    CHECK(IPersistFile_Save(pf, NULL, TRUE) == S_OK);   /* no file yet: nothing to do (Windows 11, shelllink:232) */
+    CHECK(IPersistFile_IsDirty(pf) == S_FALSE && IPersistFile_GetCurFile(pf, &cur) == S_FALSE && cur == NULL);
     CHECK(IPersistFile_GetCurFile(pf, NULL) == E_POINTER);
 
     IShellLinkW_SetPath(sl, self);

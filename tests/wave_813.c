@@ -103,7 +103,8 @@ static void test_com(void)
     CHECK(pCoGetMalloc(1, &m) == S_OK && m && pCoGetMalloc(1, NULL) == E_INVALIDARG);
     pCoUninitialize();
     PROC("ole32.dll", CoInitialize);
-    CHECK(pCoInitialize((void *)1) == S_OK);   /* the reserved pointer (an IMalloc once) is ignored */
+    CHECK(pCoInitialize((void *)1) == E_INVALIDARG);   /* the reserved pointer (an IMalloc once) has to be NULL (Windows 11, wave_813:106) */
+    CHECK(pCoInitialize(NULL) == S_OK);                /* and no apartment was entered */
     pCoUninitialize();
 }
 

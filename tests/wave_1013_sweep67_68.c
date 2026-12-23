@@ -271,8 +271,9 @@ static void test_shelllink(void)
     CHECK(IShellLinkW_GetPath(l, w, 64, NULL, 0) == S_OK && !_wcsicmp(w, L"C:\\tt67\\app.exe"), "GetPathW");
     IShellLinkA *la = NULL;
     if (SUCCEEDED(IShellLinkW_QueryInterface(l, &kIID_IShellLinkA, (void **)&la))) {
-        CHECK(IShellLinkA_GetPath(la, s, 0, NULL, 0) == E_INVALIDARG, "GetPathA(cch 0)");
-        CHECK(IShellLinkA_GetPath(la, s, 5, NULL, 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER), "GetPathA(cch 5)");
+        s[0] = 'z';   /* the A form does not report a short buffer (Windows 11, wave_1013:274/275) */
+        CHECK(IShellLinkA_GetPath(la, s, 0, NULL, 0) == S_OK && s[0] == 'z', "GetPathA(cch 0)");
+        CHECK(IShellLinkA_GetPath(la, s, 5, NULL, 0) == S_OK && strlen(s) < 5, "GetPathA(cch 5)");
         CHECK(IShellLinkA_GetPath(la, s, 64, NULL, 0) == S_OK && !_stricmp(s, "C:\\tt67\\app.exe"), "GetPathA");
         IShellLinkA_Release(la);
     } else CHECK(0, "IShellLinkA");

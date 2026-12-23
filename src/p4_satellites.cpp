@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
+#include "orpc.h"
 #include "com_moniker.h"
 #include "oleauto.h"
 #include "util/com_alloc.h"
@@ -4099,7 +4100,7 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr_) {
+        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr_ || *piid == orpc::IID_TitaniaInprocProxy /* a service on Windows */) {
             AddRef(); *ppv = static_cast<IWiaDevMgr_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -4171,7 +4172,7 @@ struct WiaDevMgr2Impl final : IWiaDevMgr2_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr2_) {
+        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr2_ || *piid == orpc::IID_TitaniaInprocProxy) {
             AddRef(); *ppv = static_cast<IWiaDevMgr2_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;

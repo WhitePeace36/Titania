@@ -15,6 +15,7 @@
 #include "istream.h"
 #include "oleauto.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include "ndr.h"
 #include "com_server.h"
 #include "util/guest_probe.h"
@@ -122,7 +123,7 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IDBProperties_m) {
+        if (*p == IID_IUnknown || *p == IID_IDBProperties_m || *p == orpc::IID_TitaniaInprocProxy) {
             AddRef();
             *out = static_cast<IDBProperties_m *>(this);
             return S_OK;
@@ -173,7 +174,7 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IDispatch_m || *p == IID_IDispatchEx_m) {
+        if (*p == IID_IUnknown || *p == IID_IDispatch_m || *p == IID_IDispatchEx_m || *p == orpc::IID_TitaniaInprocProxy) {
             AddRef();
             *out = static_cast<IDispatchEx_m *>(this);
             return S_OK;
@@ -321,7 +322,7 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IDataObject_m) {
+        if (*p == IID_IUnknown || *p == IID_IDataObject_m || *p == orpc::IID_TitaniaInprocProxy) {
             AddRef();
             *out = static_cast<IDataObject_m *>(this);
             return S_OK;
@@ -983,7 +984,12 @@ public:
         if (o) o->AddRef();
     }
     ~StdMarshal() { if (object_) object_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMarshal_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IMarshal_ });
+        /* what CoAllowSetForegroundWindow gives for it (Windows 11, sweep169 marshaler_of_the_standard) */
+        return hr == E_NOINTERFACE && *tt_refiid_ptr(iid) == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : hr;
+    }
     HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
     {
         if (!clsid) return E_POINTER;
@@ -1730,7 +1736,7 @@ struct InprocProxyManager {
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         GUID local_iid = *p;
-        if (local_iid == IID_IUnknown) { *out = &unk; addref(); return S_OK; }
+        if (local_iid == IID_IUnknown || local_iid == orpc::IID_TitaniaInprocProxy) { *out = &unk; addref(); return S_OK; }
         long cur = tt_com_apartment();
         if (dst_apt >= 0 && cur != dst_apt) return RPC_E_WRONG_THREAD_M;
         if (local_iid == IID_IRemUnknown_m || local_iid == IID_IRemUnknown2_m) return E_NOINTERFACE;
@@ -3012,6 +3018,7 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::I
     }
     m->Release();
     probe->Release();
+    if (hr >= 0) tt_rpc_server_start();
     return hr;
 }
 static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, void **out)

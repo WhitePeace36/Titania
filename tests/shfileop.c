@@ -252,9 +252,9 @@ static void test_copy(void)
     CHECK(file_exists("w2\\test1.txt")); CHECK(!exists("w2\\test4.txt"));
     OP(FO_COPY, FOF_NO_UI | FOF_MULTIDESTFILES, "test?.txt\0", "w3\\a\0w3\\b\0", 0);
     CHECK(file_exists("w3\\a\\test2.txt")); CHECK(!exists("w3\\b"));
-    /* a missing source: nothing copied, no folder made */
+    /* a missing source: nothing copied, but the folder is made (Windows 11, shfileop:257) */
     OP(FO_COPY, FOF_NO_UI, "test1.txt\0test10.txt\0test2.txt\0", "m1\0", ERROR_FILE_NOT_FOUND);
-    CHECK(!exists("m1"));
+    CHECK(exists("m1")); CHECK(!exists("m1\\test1.txt")); CHECK(!exists("m1\\test2.txt"));
     /* several sources onto an existing file */
     OP(FO_COPY, FOF_NO_UI, "test1.txt\0test2.txt\0", "test3.txt\0", DE_INVALIDFILES);
     CHECK(file_exists("test3.txt"));

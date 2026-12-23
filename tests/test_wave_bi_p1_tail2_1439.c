@@ -88,12 +88,12 @@ int main(void)
 
     TargetObj target = { &g_target_vtbl, 0 };
 
-    /* 1. Invalid args */
+    /* 1. Invalid args; *out is left alone (Windows 11, test_wave_bi_p1_tail2:94/96) */
     IUnknown *unk = (IUnknown *)(ULONG_PTR)0xdead;
     CHECK(CreateStdDispatch(NULL, NULL, NULL, NULL) == E_INVALIDARG, "all-NULL");
-    CHECK(CreateStdDispatch(NULL, &target, NULL, &unk) == E_INVALIDARG && unk == NULL, "NULL ti");
+    CHECK(CreateStdDispatch(NULL, &target, NULL, &unk) == E_INVALIDARG && unk == (IUnknown *)(ULONG_PTR)0xdead, "NULL ti");
     unk = (IUnknown *)(ULONG_PTR)0xdead;
-    CHECK(CreateStdDispatch(NULL, NULL, ti, &unk) == E_INVALIDARG && unk == NULL, "NULL self");
+    CHECK(CreateStdDispatch(NULL, NULL, ti, &unk) == E_INVALIDARG && unk == (IUnknown *)(ULONG_PTR)0xdead, "NULL self");
 
     /* 2. Non-aggregated: separate inner IUnknown, distinct from IDispatch, COM identity intact */
     hr = CreateStdDispatch(NULL, &target, ti, &unk);

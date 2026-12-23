@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "orpc.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
@@ -1190,7 +1191,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        return qi(*p, out, { &IID_IBackgroundCopyManager_ });
+        return qi(*p, out, { &IID_IBackgroundCopyManager_, &orpc::IID_TitaniaInprocProxy });   /* a service on Windows */
     }
     HRESULT WINAPI CreateJob(LPCWSTR DisplayName, DWORD Type, GUID *pJobId, IBackgroundCopyJob_ **ppJob) override
     {

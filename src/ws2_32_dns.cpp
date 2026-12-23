@@ -1,6 +1,7 @@
 /* ws2_32_dns.cpp: name resolution, protocols, WSAAsyncGetXByY, GetAddrInfoExW, address strings (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "iphlpapi_shared.h"
+#include "rpc_server_flag.h"
 #include "util/idn.h"
 #include "util/rwlock.h"
 #include <array>
@@ -354,6 +355,7 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
     if (!out) return WSAEFAULT;
     *out = nullptr;
     if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
+    tt_rpc_server_start();   /* recorded for GetAddrInfoW */
     /* Windows does not check the hints' socket type against the protocol and expands nothing: one entry per
      * address carrying the type and protocol asked for (0 when not given). The host resolver would reject odd
      * pairs and answer once per socket type, so it gets one plain type and the result gets the caller's values. */

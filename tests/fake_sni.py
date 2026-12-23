@@ -10,10 +10,10 @@ NewStatus prints "STATUS <status>"; an item whose name leaves the bus prints "GO
 Notifications: Notify prints "NOTIFY icon=<app_icon> summary=<s> body=<b> image=<w>x<h|none> replaces=<id>" and
 answers with a new id; body "click" is followed by ActionInvoked(id, "default"), body "timeout" by
 NotificationClosed(id, 1). CloseNotification prints "CLOSE" and emits NotificationClosed(id, 3).
-Argument "late": the watcher name is taken only after 1.5 s (Explorer starting after the program).
+Arguments "late FILE": the watcher name is taken only once FILE exists (Explorer starting after the program).
 Prints "FAKE SNI READY" once the bus names are in place (for "late": once the notification server is).
 """
-import sys
+import os, sys
 import dbus, dbus.service, dbus.mainloop.glib
 from gi.repository import GLib
 
@@ -130,9 +130,12 @@ watcher = Watcher(bus, "/StatusNotifierWatcher")
 def take_watcher():
     names.append(dbus.service.BusName("org.kde.StatusNotifierWatcher", bus))
     out("WATCHER UP")
+def poll_go(path):
+    if not os.path.exists(path): return True
+    take_watcher()
     return False
 if late:
-    GLib.timeout_add(1500, take_watcher)
+    GLib.timeout_add(20, poll_go, sys.argv[sys.argv.index("late") + 1])
 else:
     take_watcher()
 out("FAKE SNI READY")

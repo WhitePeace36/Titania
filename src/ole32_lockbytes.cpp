@@ -30,7 +30,6 @@ namespace {
 struct HGlobalLockBytes;
 pthread_mutex_t live_lb_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const void *, HGlobalLockBytes *> live_lb_map;
-void *own_vtable;   /* negative guard: never invoke virtual methods on a non-live forged vtable */
 
 struct HGlobalLockBytes final : ILockBytes_ {
     LONG refs = 1;
@@ -38,10 +37,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     bool del;
     uint64_t size;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n)
-    {
-        __atomic_store_n(&own_vtable, *(void **)static_cast<ILockBytes_ *>(this), __ATOMIC_RELEASE);
-    }
+    HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n) {}
     void publish()
     {
         tt::ScopedLock l(live_lb_lock);
@@ -101,7 +97,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     HRESULT WINAPI ReadAt(uint64_t off, void *buf, ULONG n, ULONG *got) override
     {
         if (got) *got = 0;
-        if (!buf) return STG_E_INVALIDPOINTER_;
+        if (!buf) return E_INVALIDARG;
         BYTE *tmp = nullptr;
         ULONG r = 0;
         {
@@ -180,7 +176,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI Stat(STATSTG_LB *st, DWORD flags) override
     {
-        if (!st) return STG_E_INVALIDPOINTER_;
+        if (!st) return E_INVALIDARG;
         if (flags > 2) return STG_E_INVALIDFLAG_;   /* STATFLAG_DEFAULT 0, NONAME 1, NOOPEN 2 */
         memset(st, 0, sizeof *st);
         st->type = 3;   /* STGTY_LOCKBYTES; no name */
@@ -236,33 +232,7 @@ static WINAPI HRESULT tt_GetHGlobalFromILockBytes(ILockBytes_ *lb, void **out)
         *out = hg;
         return S_OK;
     }
-    if (!tt_probe_com_iface(lb, 3, true)) return E_INVALIDARG;
-    void *vt = NULL;
-    void *own = __atomic_load_n(&own_vtable, __ATOMIC_ACQUIRE);
-    if (!tt_peek_ptr(lb, &vt) || (own && vt == own)) return E_INVALIDARG;
-    ILockBytes_ *q = NULL;
-    HRESULT qhr = E_FAIL;
-    { tt::AppCall app; qhr = lb->QueryInterface(IID_ILockBytes_, (void **)&q); }
-    if (qhr < 0 || !q) return E_INVALIDARG;
-    HRESULT hr = E_INVALIDARG;
-    if (auto h = acquire_live_lb(q)) {
-        void *hg = NULL;
-        {
-            tt::ScopedLock l(h->lock);
-            hg = h->hg;
-        }
-        *out = hg;
-        hr = S_OK;
-        h = tt::ComPtr<HGlobalLockBytes>();
-        q->Release();
-        return hr;
-    }
-    void *qvt = NULL;
-    if (tt_probe_com_iface(q, 3, true) && tt_peek_ptr(q, &qvt) && (!own || qvt != own)) {
-        tt::AppCall app;
-        q->Release();
-    }
-    return hr;
+    return E_INVALIDARG;   /* not one of ours: a program's object is not asked for the real one (Windows 11) */
 }
 
 TT_EXPORTS("ole32", ole32_lockbytes, TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes))

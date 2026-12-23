@@ -32,7 +32,7 @@ static void test_us_keys(void)
     v = 2; CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, SHREGSET_FORCE_HKLM) == 0);   /* creates the HKLM key */
     v = 3; CHECK(SHRegWriteUSValueW(h, L"MachineOnly", REG_DWORD, &v, 4, SHREGSET_FORCE_HKLM) == 0);
     v = 9; CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, SHREGSET_HKCU) == 0);   /* not forced: kept */
-    CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, 0) == ERROR_INVALID_PARAMETER);
+    CHECK(SHRegWriteUSValueW(h, L"Both", REG_DWORD, &v, 4, 0) == 0);   /* no flag: nothing written (Windows 11, shlwapi:35) */
     CHECK(SHRegCloseUSKey(h) == 0);
     CHECK(SHRegCloseUSKey(NULL) == ERROR_INVALID_PARAMETER);
     /* reads prefer HKCU unless told otherwise; then HKLM; then the default */
@@ -167,7 +167,8 @@ static void test_path_strings(void)
     strcpy(a, "rel\\dir"); CHECK(!PathStripToRootA(a) && AEQ(a, ""));
     wcscpy(w, L"\\\\srv\\sh\\a\\b"); CHECK(PathStripToRootW(w) && WEQ(w, L"\\\\srv\\sh") && !PathStripToRootW(NULL));
     pa = "c:\\dir"; CHECK(PathSkipRootA(pa) == pa + 3 && PathSkipRootA("dir") == NULL && PathSkipRootA("") == NULL);
-    pa = "\\\\s\\sh\\x"; CHECK(PathSkipRootA(pa) == pa + 7 && PathSkipRootA("\\\\s\\sh") == NULL && PathSkipRootW(NULL) == NULL);
+    pa = "\\\\s\\sh\\x"; CHECK(PathSkipRootA(pa) == pa + 7 && PathSkipRootA("\\\\s") == NULL && PathSkipRootW(NULL) == NULL);
+    pa = "\\\\s\\sh"; CHECK(PathSkipRootA(pa) == pa + 6);   /* the share alone: its end (Windows 11, shlwapi:170) */
 
     /* PathAddBackslash / PathRemoveBackslash */
     strcpy(a, "dir"); CHECK(PathAddBackslashA(a) == a + 4 && AEQ(a, "dir\\"));
@@ -489,7 +490,7 @@ static void test_str_family(void)
     CHECK(StrCmpNA("abcX", "abcY", 3) == 0 && StrCmpNA("abcX", "abcY", 4) < 0 && StrCmpNW(L"ab", L"abc", 5) < 0 && StrCmpNW(L"a", L"b", 0) == 0);
     CHECK(StrCmpNIA("ABCx", "abcY", 3) == 0 && StrCmpNIW(L"ABCx", L"abcY", 4) < 0 && StrCmpNIW(L"q", L"r", -1) < 0);
     CHECK(StrCmpCA("a", "B") > 0 && StrCmpCW(L"B", L"a") < 0 && StrCmpCA("same", "same") == 0);    /* 'a' (0x61) > 'B' */
-    CHECK(StrCmpICA("abc", "ABC") == 0 && StrCmpICW(L"_", L"a") > 0 && StrCmpNCA("abX", "abY", 2) == 0 && StrCmpNCW(L"abX", L"abY", 3) < 0);
+    CHECK(StrCmpICA("abc", "ABC") == 0 && StrCmpICW(L"_", L"a") == -2 /* lower case, the difference (Windows 11, shlwapi:492) */ && StrCmpNCA("abX", "abY", 2) == 0 && StrCmpNCW(L"abX", L"abY", 3) < 0);
     CHECK(StrCmpNICA("ABx", "aby", 2) == 0 && StrCmpNICW(L"ABx", L"aby", 3) < 0 && StrCmpNICA("a", "b", 0) == 0);
     CHECK(StrCmpW(NULL, L"a") == -2 && StrCmpW(L"a", NULL) == -2 && StrCmpCW(NULL, NULL) == 0);
     CHECK(StrIsIntlEqualA(FALSE, "ABCD", "abcx", 3) && !StrIsIntlEqualA(TRUE, "ABCD", "abcx", 3) && StrIsIntlEqualW(TRUE, L"ab", L"ab", -1));
@@ -784,7 +785,8 @@ static void test_url_family(void)
     /* PathIsURL / UrlIs */
     CHECK(PathIsURLA("bogusscheme:") && PathIsURLW(L"http:partial") && !PathIsURLA("www.winehq.org") && !PathIsURLA("") && !PathIsURLA(NULL));
     CHECK(UrlIsA("about:blank", URLIS_OPAQUE) && !UrlIsA("http://x", URLIS_OPAQUE) && UrlIsW(L"mailto://x/y", URLIS_OPAQUE) && !UrlIsW(L"news:", URLIS_OPAQUE));
-    CHECK(UrlIsA("File:partial", URLIS_FILEURL) && !UrlIsA("http://x", URLIS_FILEURL) && UrlIsA("http://x/", URLIS_DIRECTORY) && !UrlIsA("http://x", URLIS_DIRECTORY));
+    CHECK(UrlIsA("File:partial", URLIS_FILEURL) && !UrlIsA("http://x", URLIS_FILEURL) && UrlIsA("http://x/", URLIS_DIRECTORY) && UrlIsA("http://x", URLIS_DIRECTORY) /* Windows 11, shlwapi:787 */);
+    CHECK(!UrlIsA("http://x/y", URLIS_DIRECTORY) && !UrlIsA("http:x", URLIS_DIRECTORY));
     CHECK(UrlIsA("http://x?q", URLIS_HASQUERY) && !UrlIsW(L"http://x", URLIS_HASQUERY) && UrlIsA("http://x", URLIS_URL) && !UrlIsA("x", URLIS_URL));
     CHECK(UrlIsA("javascript:x", URLIS_NOHISTORY) && !UrlIsA("http://x", URLIS_NOHISTORY) && !UrlIsA("www.x.org", URLIS_APPLIABLE) && !UrlIsW(NULL, URLIS_URL));
     CHECK(UrlIsOpaqueA("vbscript:x") && !UrlIsOpaqueW(L"ftp://x") && UrlIsNoHistoryW(L"about:blank") && !UrlIsNoHistoryA(NULL));
@@ -1062,8 +1064,8 @@ static void test_url_canon(void)
     n = 512; CHECK(UrlEscapeW(L"Ma\xdf \xd841\xdf0e", w, &n, URL_ESCAPE_AS_UTF8) == S_OK && WEQ(w, L"Ma%C3%9F%20%F0%A0%9C%8E"));
     n = 512; CHECK(UrlEscapeW(L"\xd85eQ\xdc00", w, &n, URL_ESCAPE_AS_UTF8) == S_OK && WEQ(w, L"%EF%BF%BDQ%EF%BF%BD"));
     n = 512; CHECK(UrlEscapeW(L"&/?#", w, &n, URL_ESCAPE_AS_UTF8) == S_OK && WEQ(w, L"%26/?#"));
-    /* A: byte-exact, each byte one escape */
-    n = sizeof a; CHECK(UrlEscapeA("/\xc3\xa4 \x80", a, &n, 0) == S_OK && !strcmp(a, "/%C3%A4%20%80") && n == 13);
+    /* A: through the ANSI code page, 0x80 is U+20AC and stays (Windows 11, shlwapi:1066) */
+    n = sizeof a; CHECK(UrlEscapeA("/\xc3\xa4 \x80", a, &n, 0) == S_OK && !strcmp(a, "/%C3%A4%20\x80") && n == 11);
     /* errors: NULL/zero-sized buffers; too small gives the size with the NUL and leaves the buffer alone */
     n = 0; CHECK(UrlEscapeA("/a b", a, &n, URL_ESCAPE_SPACES_ONLY) == E_INVALIDARG && n == 0);
     n = 1; CHECK(UrlEscapeA("/a b", NULL, &n, URL_ESCAPE_SPACES_ONLY) == E_INVALIDARG && n == 1);

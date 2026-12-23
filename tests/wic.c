@@ -1931,7 +1931,7 @@ static void test_parser_and_arith_safety(void)
         li.QuadPart = 4;
         CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_SET, &pos), S_OK);
         CHECK(pos.QuadPart == 4);
-        CHECKHR(IWICStream_Write(s, buf, 0xFFFFFFFFu, &done), STG_E_MEDIUMFULL);
+        CHECKHR(IWICStream_Write(s, buf, 0xFFFFFFFFu, &done), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));   /* Windows 11, wic:1934 */
         li.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
         CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
         li.QuadPart = (-0x7FFFFFFFFFFFFFFFLL - 1LL);

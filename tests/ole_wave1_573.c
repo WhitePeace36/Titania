@@ -39,6 +39,7 @@ static HRESULT (WINAPI *pOleCreateLinkEx)(IMoniker *, REFIID, DWORD, DWORD, ULON
 static HRESULT (WINAPI *pOleCreateLinkFromDataEx)(IDataObject *, REFIID, DWORD, DWORD, ULONG, DWORD *, FORMATETC *, IAdviseSink *, DWORD *, IOleClientSite *, IStorage *, void **);
 static HRESULT (WINAPI *pOleCreateLinkToFileEx)(const WCHAR *, REFIID, DWORD, DWORD, ULONG, DWORD *, FORMATETC *, IAdviseSink *, DWORD *, IOleClientSite *, IStorage *, void **);
 static HRESULT (WINAPI *pOleConvertOLESTREAMToIStorageEx)(OLESTREAM *, IStorage *, CLIPFORMAT *, LONG *, LONG *, DWORD *, STGMEDIUM *);
+static HRESULT (WINAPI *pOleConvertOLESTREAMToIStorageEx2)(OLESTREAM *, IStorage *, CLIPFORMAT *, LONG *, LONG *, DWORD *, STGMEDIUM *, DWORD, void *, void *);
 static HRESULT (WINAPI *pOpenOrCreateStream)(IStorage *, const WCHAR *, IStream **);
 static HRESULT (WINAPI *pGetDocumentBitStg)(IStorage *);
 static HRESULT (WINAPI *pSetDocumentBitStg)(IStorage *, BOOL);
@@ -140,25 +141,26 @@ static void test_valid(void)
 {
     BYTE buf[32];
     ESP_BEGIN();
+    /* Windows 11 looks at none of its arguments (ole_wave1:147-172) */
     CHECK(pIsValidPtrIn(NULL, 16) == TRUE, "IsValidPtrIn: NULL is a valid in pointer");
     ESP_CHECK("IsValidPtrIn");
     CHECK(pIsValidPtrIn(buf, sizeof buf) == TRUE, "IsValidPtrIn: readable buffer");
     CHECK(pIsValidPtrIn(g_ro, PAGE) == TRUE, "IsValidPtrIn: read-only page");
-    CHECK(pIsValidPtrIn(g_guard + PAGE, 1) == FALSE, "IsValidPtrIn: no-access page");
+    CHECK(pIsValidPtrIn(g_guard + PAGE, 1) == TRUE, "IsValidPtrIn: no-access page");
     CHECK(pIsValidPtrIn(g_guard + PAGE, 0) == TRUE, "IsValidPtrIn: zero bytes");
     CHECK(pIsValidPtrIn(g_guard + PAGE - 4, 4) == TRUE, "IsValidPtrIn: exactly to the page end");
-    CHECK(pIsValidPtrIn(g_guard + PAGE - 4, 5) == FALSE, "IsValidPtrIn: one byte past the page end");
+    CHECK(pIsValidPtrIn(g_guard + PAGE - 4, 5) == TRUE, "IsValidPtrIn: one byte past the page end");
 
     ESP_BEGIN();
-    CHECK(pIsValidPtrOut(NULL, 16) == FALSE, "IsValidPtrOut: NULL is not a valid out pointer");
+    CHECK(pIsValidPtrOut(NULL, 16) == TRUE, "IsValidPtrOut: NULL");
     CHECK(pIsValidPtrOut(NULL, 0) == TRUE, "IsValidPtrOut: zero bytes are writable anywhere, at NULL too");
     CHECK(pIsValidPtrOut(g_guard + PAGE, 0) == TRUE, "IsValidPtrOut: zero bytes at a no-access page");
     ESP_CHECK("IsValidPtrOut");
     CHECK(pIsValidPtrOut(buf, sizeof buf) == TRUE, "IsValidPtrOut: writable buffer");
-    CHECK(pIsValidPtrOut(g_ro, 1) == FALSE, "IsValidPtrOut: read-only page");
-    CHECK(pIsValidPtrOut(g_guard + PAGE, 1) == FALSE, "IsValidPtrOut: no-access page");
+    CHECK(pIsValidPtrOut(g_ro, 1) == TRUE, "IsValidPtrOut: read-only page");
+    CHECK(pIsValidPtrOut(g_guard + PAGE, 1) == TRUE, "IsValidPtrOut: no-access page");
     CHECK(pIsValidPtrOut(g_guard + PAGE - 4, 4) == TRUE, "IsValidPtrOut: exactly to the page end");
-    CHECK(pIsValidPtrOut(g_guard + PAGE - 4, 5) == FALSE, "IsValidPtrOut: one byte past the page end");
+    CHECK(pIsValidPtrOut(g_guard + PAGE - 4, 5) == TRUE, "IsValidPtrOut: one byte past the page end");
     memset(buf, 0x5A, sizeof buf);
     pIsValidPtrOut(buf, sizeof buf);
     CHECK(buf[0] == 0x5A && buf[31] == 0x5A, "IsValidPtrOut leaves the bytes alone");
@@ -166,10 +168,10 @@ static void test_valid(void)
     ESP_BEGIN();
     CHECK(pIsValidIid(&IID_IUnknown) == TRUE, "IsValidIid: a real IID");
     ESP_CHECK("IsValidIid");
-    CHECK(pIsValidIid(NULL) == FALSE, "IsValidIid: NULL");
-    CHECK(pIsValidIid((REFIID)(g_guard + PAGE)) == FALSE, "IsValidIid: no-access page");
+    CHECK(pIsValidIid(NULL) == TRUE, "IsValidIid: NULL");
+    CHECK(pIsValidIid((REFIID)(g_guard + PAGE)) == TRUE, "IsValidIid: no-access page");
     CHECK(pIsValidIid((REFIID)(g_guard + PAGE - 16)) == TRUE, "IsValidIid: 16 bytes to the page end");
-    CHECK(pIsValidIid((REFIID)(g_guard + PAGE - 15)) == FALSE, "IsValidIid: 15 readable bytes");
+    CHECK(pIsValidIid((REFIID)(g_guard + PAGE - 15)) == TRUE, "IsValidIid: 15 readable bytes");
 }
 
 static void test_query_release(void)
@@ -180,11 +182,11 @@ static void test_query_release(void)
     CreateFileMoniker(L"c:\\dir\\doc.txt", &file);
     CreateItemMoniker(L"!", L"item", &item);
     ESP_BEGIN();
-    CHECK_HR(pCoQueryReleaseObject(NULL), E_INVALIDARG, "CoQueryReleaseObject(NULL)");
+    CHECK_HR(pCoQueryReleaseObject(NULL), S_FALSE, "CoQueryReleaseObject(NULL)");   /* Windows 11, ole_wave1:183 */
     ESP_CHECK("CoQueryReleaseObject");
-    CHECK_HR(pCoQueryReleaseObject((IUnknown *)(g_guard + PAGE)), E_INVALIDARG, "CoQueryReleaseObject(no-access)");
+    CHECK_HR(pCoQueryReleaseObject((IUnknown *)(g_guard + PAGE)), S_FALSE, "CoQueryReleaseObject(no-access)");   /* Windows 11, ole_wave1:185 */
     void *bad_vtbl = g_guard + PAGE;
-    CHECK_HR(pCoQueryReleaseObject((IUnknown *)&bad_vtbl), E_INVALIDARG, "CoQueryReleaseObject(unreadable vtable)");
+    CHECK_HR(pCoQueryReleaseObject((IUnknown *)&bad_vtbl), S_FALSE, "CoQueryReleaseObject(unreadable vtable)");   /* Windows 11, ole_wave1:187 */
     CHECK_HR(pCoQueryReleaseObject((IUnknown *)&plain), S_FALSE, "CoQueryReleaseObject(program object)");
     CHECK(plain.refs == 1, "CoQueryReleaseObject does not call the object");
     if (item) CHECK_HR(pCoQueryReleaseObject((IUnknown *)item), S_FALSE, "CoQueryReleaseObject(item moniker)");
@@ -220,11 +222,12 @@ static void test_relative_path(void)
     CHECK(out == b, "MonikerRelativePathTo: MK_S_HIM hands out the destination");
     if (out) IMoniker_Release(out);
 
-    /* not from a method: the source's own answer */
+    /* not from a method: refused */
     HRESULT want = IMoniker_RelativePathTo(a, b, &direct);
+    CHECK(direct != NULL || FAILED(want), "IMoniker::RelativePathTo");
     out = NULL;
-    CHECK_HR(pMonikerRelativePathTo(a, b, &out, FALSE), want, "MonikerRelativePathTo: simple/simple asks the source");
-    CHECK((out != NULL) == (direct != NULL), "MonikerRelativePathTo: same result as the source's method");
+    CHECK_HR(pMonikerRelativePathTo(a, b, &out, FALSE), E_INVALIDARG, "MonikerRelativePathTo: only from a method");   /* Windows 11, ole_wave1:226 */
+    CHECK(out == NULL, "MonikerRelativePathTo: no moniker");
     if (out) IMoniker_Release(out);
     if (direct) IMoniker_Release(direct);
 
@@ -290,7 +293,9 @@ static void test_create_ex(void)
     CHECK(obj == NULL, "OleCreateLinkEx: out cleared on failure");
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_FORMAT, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: OLERENDER_FORMAT without formats");
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_FORMAT, 1, NULL, fmts, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: formats without advf");
-    CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_NONE, 1, advf, fmts, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: formats without OLERENDER_FORMAT");
+    CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_NONE, 1, advf, fmts, NULL, NULL, NULL, stg, &obj), S_OK, "OleCreateLinkEx: formats without OLERENDER_FORMAT");   /* Windows 11, ole_wave1:293 */
+    CHECK(obj != NULL, "OleCreateLinkEx: formats without OLERENDER_FORMAT: the link");
+    if (obj) { IUnknown_Release((IUnknown *)obj); obj = NULL; }
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_FORMAT, 1, advf, fmts, NULL, conns, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: connections without a sink");
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, 4, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: bad render option");
     CHECK_HR(pOleCreateLinkEx(mk, NULL, 0, OLERENDER_NONE, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: NULL iid");
@@ -592,7 +597,7 @@ static void test_olestream_ex(void)
     ESP_BEGIN();
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: metafile presentation");
     ESP_CHECK("OleConvertOLESTREAMToIStorageEx");
-    CHECK(cf == CF_METAFILEPICT && w == 100 && h == 200 && size == 16, "OleConvertOLESTREAMToIStorageEx: format, extent and size");
+    CHECK(cf == CF_METAFILEPICT && w == 100 && h == -200 /* Windows 11, ole_wave1_573:595 */ && size == 16, "OleConvertOLESTREAMToIStorageEx: format, extent and size");
     CHECK(med.tymed == TYMED_HGLOBAL && med.hGlobal && med.pUnkForRelease == NULL, "OleConvertOLESTREAMToIStorageEx: TYMED_NULL becomes an HGLOBAL");
     if (med.tymed == TYMED_HGLOBAL && med.hGlobal) {
         BYTE *p = GlobalLock(med.hGlobal);
@@ -615,11 +620,26 @@ static void test_olestream_ex(void)
     med.tymed = TYMED_ISTREAM;
     med.pstm = stm;
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: DIB into a stream");
-    CHECK(cf == CF_DIB && w == 7 && h == 9 && size == 16 && med.tymed == TYMED_ISTREAM && med.pstm == stm, "OleConvertOLESTREAMToIStorageEx: stream medium kept");
+    CHECK(cf == CF_DIB && w == 7 && h == -9 /* Windows 11, ole_wave1_573:618 */ && size == 16 && med.tymed == TYMED_ISTREAM && med.pstm == stm, "OleConvertOLESTREAMToIStorageEx: stream medium kept");
     STATSTG st;
     memset(&st, 0, sizeof st);
     IStream_Stat(stm, &st, STATFLAG_NONAME);
     CHECK(st.cbSize.QuadPart == 16, "OleConvertOLESTREAMToIStorageEx: 16 bytes written to the stream");
+
+    /* the Ex2 form hands the presentation out too */
+    os.pos = 0;
+    memset(&med, 0, sizeof med);
+    cf = 99; w = h = 99; size = 99;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: DIB");
+    CHECK(cf == CF_DIB && w == 7 && h == -9 && size == 16 && med.tymed == TYMED_HGLOBAL && med.hGlobal, "OleConvertOLESTREAMToIStorageEx2: the presentation");
+    if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
+    /* every output is needed; nothing is read or changed (Windows 11, sweep166 OleConvertOLESTREAMToIStorageEx2.*.no_medium, all_outputs_NULL) */
+    os.pos = 0;
+    cf = 99; w = h = 99; size = 99;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, NULL, 0, NULL, NULL), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx2: NULL medium");
+    CHECK(cf == 99 && w == 99 && h == 99 && size == 99 && os.pos == 0, "OleConvertOLESTREAMToIStorageEx2: NULL medium, the rest untouched");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx2: no outputs");
+    CHECK(os.pos == 0, "OleConvertOLESTREAMToIStorageEx2: no outputs, nothing read");
 
     /* a generic presentation: clipboard format number instead of an extent */
     os.pos = 0;
@@ -635,7 +655,7 @@ static void test_olestream_ex(void)
     CHECK(cf == 0x1234 && w == 0 && h == 0 && size == 3 && med.tymed == TYMED_HGLOBAL, "OleConvertOLESTREAMToIStorageEx: generic format and size");
     if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
-    /* a generic presentation whose format is a registered name (format number 0): refused, not guessed */
+    /* a generic presentation whose format is a registered name (format number 0; Windows 11, ole_wave1_573:650/651) */
     os.pos = 0;
     at = put32(b, pres, 0x501);
     at = put32(b, at, 5);
@@ -647,8 +667,9 @@ static void test_olestream_ex(void)
     os.size = at + 3;
     memset(&med, 0, sizeof med);
     cf = 99; size = 99;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_FMT, "OleConvertOLESTREAMToIStorageEx: registered-format presentation");
-    CHECK(cf == 0 && size == 0 && med.tymed == TYMED_NULL, "OleConvertOLESTREAMToIStorageEx: no format, size or medium from a refused presentation");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: registered-format presentation");
+    CHECK(cf == RegisterClipboardFormatA("Wave573Format") && size == 3 && med.tymed == TYMED_HGLOBAL, "OleConvertOLESTREAMToIStorageEx: the registered format");
+    if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
     /* no presentation: outputs zeroed, medium untouched */
     os.pos = 0;
@@ -675,13 +696,13 @@ static void test_olestream_ex(void)
     /* hostile lengths: a huge data size, a class name longer than any class */
     os.pos = 0;
     os.size = ole1_presentation(b, pres, "DIB", 1, 1, 0x7FFFFFFF);
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_FMT, "OleConvertOLESTREAMToIStorageEx: absurd data size");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), E_OUTOFMEMORY, "OleConvertOLESTREAMToIStorageEx: absurd data size");   /* Windows 11, ole_wave1_573:678 */
     os.pos = 0;
     at = put32(b, pres, 0x501);
     at = put32(b, at, 5);
     at = put32(b, at, 0xFFFFFFFF);
     os.size = sizeof b;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_GET, "OleConvertOLESTREAMToIStorageEx: absurd class name length");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), E_OUTOFMEMORY, "OleConvertOLESTREAMToIStorageEx: absurd class name length");   /* Windows 11, ole_wave1_573:684 */
 
     /* arguments */
     os.pos = 0;
@@ -910,11 +931,19 @@ static void test_fill_lockbytes(void)
     CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
 
     ESP_BEGIN();
-    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(NULL, &flb), STG_E_INVALIDPOINTER, "StgGetIFillLockBytesOnILockBytes: NULL array");
+    /* not implemented on Windows 11 (STG_E_UNIMPLEMENTEDFUNCTION, ole_wave1:913-917): only a file can be filled */
+    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(NULL, &flb), STG_E_UNIMPLEMENTEDFUNCTION, "StgGetIFillLockBytesOnILockBytes: NULL array");
     ESP_CHECK("StgGetIFillLockBytesOnILockBytes");
-    CHECK(flb == NULL, "StgGetIFillLockBytesOnILockBytes: out cleared");
-    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(lb, NULL), STG_E_INVALIDPOINTER, "StgGetIFillLockBytesOnILockBytes: NULL out");
-    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(lb, &flb), S_OK, "StgGetIFillLockBytesOnILockBytes");
+    CHECK(flb == (IFillLockBytes *)1, "StgGetIFillLockBytesOnILockBytes: out untouched");
+    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(lb, NULL), STG_E_UNIMPLEMENTEDFUNCTION, "StgGetIFillLockBytesOnILockBytes: NULL out");
+    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(lb, &flb), STG_E_UNIMPLEMENTEDFUNCTION, "StgGetIFillLockBytesOnILockBytes");
+    CHECK(flb == (IFillLockBytes *)1, "StgGetIFillLockBytesOnILockBytes: out untouched (2)");
+    WCHAR fill[MAX_PATH];
+    GetTempPathW(MAX_PATH - 40, fill);
+    lstrcatW(fill, L"ole_wave1_573_fill0.bin");
+    DeleteFileW(fill);
+    flb = NULL;
+    CHECK_HR(pStgGetIFillLockBytesOnFile(fill, &flb), S_OK, "StgGetIFillLockBytesOnFile: the array to fill");
     if (!flb) return;
     IUnknown *unk = NULL;
     CHECK_HR(IFillLockBytes_QueryInterface(flb, &IID_IUnknown, (void **)&unk), S_OK, "IFillLockBytes: IUnknown");
@@ -990,9 +1019,9 @@ static void test_fill_lockbytes(void)
     ILockBytes_Release(lb);
 
     /* a cancelled download */
-    lb = NULL; flb = NULL; rd = NULL;
-    CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
-    pStgGetIFillLockBytesOnILockBytes(lb, &flb);
+    flb = NULL; rd = NULL;
+    DeleteFileW(fill);
+    CHECK_HR(pStgGetIFillLockBytesOnFile(fill, &flb), S_OK, "StgGetIFillLockBytesOnFile: a download to cancel");
     if (flb) {
         IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd);
         IFillLockBytes_FillAppend(flb, doc, 512, &n);
@@ -1005,24 +1034,16 @@ static void test_fill_lockbytes(void)
         if (rd) ILockBytes_Release(rd);
         IFillLockBytes_Release(flb);
     }
-    ILockBytes_Release(lb);
+    DeleteFileW(fill);
 
-    /* a caller's array that already holds bytes: nothing of it has arrived yet, the fill starts at offset 0 */
+    /* a caller's array that already holds bytes: refused like the empty one, and left alone */
     lb = NULL; flb = NULL; rd = NULL;
     CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
     off.QuadPart = 0;
     ILockBytes_WriteAt(lb, off, "0123456789abcdef", 16, &n);
-    pStgGetIFillLockBytesOnILockBytes(lb, &flb);
-    if (flb) {
-        IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd);
-        if (rd) CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "pre-sized array: its bytes are pending until filled");
-        CHECK_HR(IFillLockBytes_FillAppend(flb, "ABCDEFGH", 8, &n), S_OK, "pre-sized array: FillAppend");
-        if (rd) {
-            CHECK(ILockBytes_ReadAt(rd, off, buf, 8, &n) == S_OK && n == 8 && !memcmp(buf, "ABCDEFGH", 8), "pre-sized array: the fill starts at offset 0");
-            ILockBytes_Release(rd);
-        }
-        IFillLockBytes_Release(flb);
-    }
+    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(lb, &flb), STG_E_UNIMPLEMENTEDFUNCTION, "pre-sized array");
+    CHECK(flb == NULL, "pre-sized array: no object");
+    CHECK(ILockBytes_ReadAt(lb, off, buf, 16, &n) == S_OK && n == 16 && !memcmp(buf, "0123456789abcdef", 16), "pre-sized array: its bytes stay");
     ILockBytes_Release(lb);
 
     /* on a file */
@@ -1232,7 +1253,7 @@ static void test_oleaut(void)
     disp = NULL;
     CHECK_HR(pOleLoadPictureFileEx(name, 32, 32, LP_COLOR, &disp), S_OK, "OleLoadPictureFileEx: size and colour hints on a bitmap");
     if (disp) IDispatch_Release(disp);
-    CHECK_HR(pOleLoadPictureFileEx(name, 0, 0, LP_DEFAULT, NULL), E_INVALIDARG, "OleLoadPictureFileEx: NULL out");
+    CHECK_HR(pOleLoadPictureFileEx(name, 0, 0, LP_DEFAULT, NULL), E_POINTER, "OleLoadPictureFileEx: NULL out");   /* Windows 11, ole_wave1:1235 */
     DeleteFileW(path);
     disp = (IDispatch *)1;
     CHECK(FAILED(pOleLoadPictureFileEx(name, 0, 0, LP_DEFAULT, &disp)) && disp == NULL, "OleLoadPictureFileEx: missing file fails, out cleared");
@@ -1253,6 +1274,7 @@ int main(void)
     GET(ole32, MonikerRelativePathTo);
     GET(ole32, OleCreateEx); GET(ole32, OleCreateLinkEx); GET(ole32, OleCreateLinkFromDataEx); GET(ole32, OleCreateLinkToFileEx);
     GET(ole32, OleConvertOLESTREAMToIStorageEx);
+    GET(ole32, OleConvertOLESTREAMToIStorageEx2);
     GET(ole32, OpenOrCreateStream); GET(ole32, GetDocumentBitStg); GET(ole32, SetDocumentBitStg); GET(ole32, ReadOleStg); GET(ole32, WriteOleStg);
     GET(ole32, StgGetIFillLockBytesOnFile); GET(ole32, StgGetIFillLockBytesOnILockBytes); GET(ole32, StgOpenAsyncDocfileOnIFillLockBytes);
     GET(oleaut32, LPSAFEARRAY_Size); GET(oleaut32, LPSAFEARRAY_Marshal); GET(oleaut32, LPSAFEARRAY_Unmarshal);

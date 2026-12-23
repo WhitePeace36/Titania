@@ -4,6 +4,7 @@
  * (RpcBinding* fail with RPC_S_PROTSEQ_NOT_SUPPORTED-style errors through the stub path).
  */
 #include "titania.h"
+#include "rpc_server_flag.h"
 #include "util/random.h"
 #include <vector>
 #include "com.h"
@@ -180,12 +181,15 @@ static ULONG g_rpc_server_stack_size = 256u << 10;
 ULONG tt_rpc_get_server_stack_size(void)
 {
     ULONG n = __atomic_load_n(&g_rpc_server_stack_size, __ATOMIC_ACQUIRE);
-    return n < (64u << 10) ? (64u << 10) : n;
+    return n > (16u << 20) ? (16u << 20) : n;
 }
+bool tt_rpc_server_started;
 static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n)
 {
-    (void)n;
-    return 1764;   /* RPC_S_CANNOT_SUPPORT (Win8+ / Win11 26100) */
+    /* any value is taken until the process is a server, then none (Windows 11, sweep165 and sweep169 rpc2.*) */
+    if (__atomic_load_n(&tt_rpc_server_started, __ATOMIC_RELAXED)) return 1764;   /* RPC_S_CANNOT_SUPPORT */
+    __atomic_store_n(&g_rpc_server_stack_size, n ? n : 256u << 10, __ATOMIC_RELEASE);
+    return 0;
 }
 
 TT_EXPORTS("rpcrt4", rpcrt4,
