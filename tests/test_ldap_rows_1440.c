@@ -1199,25 +1199,35 @@ static void nobody_rows(void)
         end_session();
     }
 
-    /* not recorded: of a list of servers only the one that has got the bind inside TLS gets it in clear text */
-    char list[120], other[60], *q = list;
-    SOCKET l = late_server("127.0.0.2", other);
-    sprintf(list, "%s 127.0.0.1:%d", other, g_port);
-    new_session(0);
-    CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &q) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
-    g_mode = RELAY;
-    ULONG rc = start_tls(), b = ldap_simple_bind_sA(g_ld, "cn=bye0", "first"), s = ldap_stop_tls_s(g_ld);
-    CHECK(!listen(l, 5), "listen");
-    ULONG c = compare();
-    fd_set f;
-    struct timeval none = { 0, 0 };
-    FD_ZERO(&f);
-    FD_SET(l, &f);
-    CHECK(!rc && !b && !s && c == LDAP_COMPARE_TRUE, "a list of servers: StartTLS %lu, bind %lu, ldap_stop_tls_s %lu, compare %lu", rc, b, s, c);
-    CHECK(select(0, &f, NULL, NULL, &none) == 0, "a list of servers: a connection to the other one");
-    check_log("a list of servers", " c1:extended c1:tls c2:bind_first c2:compare");
-    closesocket(l);
-    end_session();
+    /* not recorded: of a list of servers only the one that has got the bind inside TLS gets it in clear text, also behind a second loss
+     * and when the other one differs by its port only. (Bugs: both) */
+    static const char *const ip[] = { "127.0.0.2", "127.0.0.1" };
+    for (int i = 0; i < 2; i++) {
+        char list[120], other[60], *q = list;
+        SOCKET l = late_server(ip[i], other);
+        sprintf(list, "%s 127.0.0.1:%d", other, g_port);
+        new_session(0);
+        CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &q) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
+        g_mode = RELAY;
+        ULONG rc = start_tls(), b = ldap_simple_bind_sA(g_ld, "cn=bye0", "first"), s = ldap_stop_tls_s(g_ld);
+        CHECK(!listen(l, 5), "listen");
+        ULONG c = compare();
+        fd_set f;
+        struct timeval none = { 0, 0 };
+        FD_ZERO(&f);
+        FD_SET(l, &f);
+        CHECK(!rc && !b && !s && c == LDAP_COMPARE_TRUE, "a list of servers: StartTLS %lu, bind %lu, ldap_stop_tls_s %lu, compare %lu", rc, b, s, c);
+        CHECK(select(0, &f, NULL, NULL, &none) == 0, "a list of servers: a connection to the other one");
+        check_log("a list of servers", " c1:extended c1:tls c2:bind_first c2:compare");
+        lose();
+        c = compare();
+        FD_SET(l, &f);
+        CHECK(c == LDAP_COMPARE_TRUE, "a list of servers, %s, a second loss: compare %lu", other, c);
+        CHECK(select(0, &f, NULL, NULL, &none) == 0, "a list of servers, %s, a second loss: a connection to the other one", other);
+        check_log("a list of servers, a second loss", " c1:extended c1:tls c2:bind_first c2:compare c3:bind_first c3:compare");
+        closesocket(l);
+        end_session();
+    }
 }
 /* INFERRED: the server neither answers nor closes. Windows waits (recorded for 20 s, q1440.ldap.ldap_stop_tls_s.*); behind our limit the session
  * is over and nothing goes out in clear text */

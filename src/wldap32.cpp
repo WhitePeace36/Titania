@@ -801,15 +801,19 @@ struct LdapSession;
 class StoredBind {
     std::vector<uint8_t> wire;
     std::string hosts;         /* conn_hosts of that connection */
+    std::string tls_server;    /* its conn_server, if the bind was made inside TLS */
 public:
     StoredBind() = default;
     StoredBind(const std::vector<uint8_t> &message, const LdapSession *s);
     StoredBind(const StoredBind &) = default;
-    StoredBind &operator=(StoredBind o) { wire.swap(o.wire); hosts.swap(o.hosts); return *this; }
+    StoredBind &operator=(StoredBind o) { wire.swap(o.wire); hosts.swap(o.hosts); tls_server.swap(o.tls_server); return *this; }
     ~StoredBind() { tt_wipe(wire); }
     void forget() { *this = StoredBind(); }
     bool is_for(const std::string &host_list) const { return !wire.empty() && hosts == host_list; }
     const std::vector<uint8_t> *bytes_for(const LdapSession *s) const;  /* null: the connection of s is not the one it is for */
+    /* INFERRED (question 304; recorded for one server: q1440.ldap_a.stop.*): what was sent inside TLS goes in clear text to that server, not to
+     * another one of a list, however often the connection is lost. Empty: to any of them */
+    const std::string &clear_only_at() const { return tls_server; }
 };
 
 /* a request on its way: the replies that arrived for it */
@@ -853,6 +857,7 @@ struct LdapSession {
     std::string host;
     std::string connected_host;
     std::string conn_hosts;    /* host as it was when the last connection was made */
+    std::string conn_server;   /* which one of them it was made to: host:port */
     char *cached_host_a = nullptr;
     WCHAR *cached_host_w = nullptr;
     ULONG port = LDAP_PORT_DEFAULT;
@@ -903,8 +908,11 @@ struct LdapSession {
     std::string dns_domain;
 };
 
-StoredBind::StoredBind(const std::vector<uint8_t> &message, const LdapSession *s) : wire(message), hosts(s->conn_hosts) {}
-const std::vector<uint8_t> *StoredBind::bytes_for(const LdapSession *s) const { return is_for(s->conn_hosts) ? &wire : nullptr; }
+StoredBind::StoredBind(const std::vector<uint8_t> &message, const LdapSession *s) : wire(message), hosts(s->conn_hosts), tls_server(s->ssl ? s->conn_server : std::string()) {}
+const std::vector<uint8_t> *StoredBind::bytes_for(const LdapSession *s) const
+{
+    return is_for(s->conn_hosts) && (s->ssl || tls_server.empty() || tls_server == s->conn_server) ? &wire : nullptr;
+}
 
 static pthread_mutex_t g_sessions_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<LdapSession *> g_sessions;
@@ -1333,8 +1341,9 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     bool use_ssl = s->use_ssl || s->need_tls;
     bool use_udp = s->use_udp;
     void *server_cert_cb = s->server_cert_cb;
-    /* behind ldap_stop_tls_s a bind that was made inside TLS goes out in clear text: to the same server, no other of the list */
-    const std::string only_host = s->tls_ended && s->lost_bind ? s->connected_host : std::string();
+    /* (a bind of the program itself is for all of the list) */
+    const bool is_bind = op == Op::Bind || op == Op::BindSimple || op == Op::BindSasl;
+    const std::string only_server = !use_ssl && s->lost_bind && !is_bind ? s->stored_bind.clear_only_at() : std::string();
 
     std::vector<std::string> tokens;
     size_t i = 0;
@@ -1350,7 +1359,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     pthread_mutex_unlock(&s->lock);
 
     int conn_fd = -1;
-    std::string conn_host;
+    std::string conn_host, conn_server;
     SSL_CTX *conn_ctx = nullptr;
     SSL *conn_ssl = nullptr;
 
@@ -1358,7 +1367,9 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         if (now_ms() >= overall_deadline) break;
         std::string h;
         ULONG p = port;
-        if (!parse_host_port(tok, port, h, p) || (!only_host.empty() && h != only_host)) continue;
+        if (!parse_host_port(tok, port, h, p)) continue;
+        const std::string server = h + ':' + std::to_string(p);
+        if (!only_server.empty() && server != only_server) continue;
         char port_str[16];
         snprintf(port_str, sizeof(port_str), "%u", (unsigned)p);
         struct addrinfo hints = {}, *res = nullptr;
@@ -1402,6 +1413,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
             }
             conn_fd = fd;
             conn_host = h;
+            conn_server = server;
             break;
         }
     }
@@ -1432,6 +1444,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         s->pub.ld_sb.sb_sd = (UINT_PTR)conn_fd;
         s->connected_host = conn_host;
         s->conn_hosts = std::move(host_str);
+        s->conn_server = std::move(conn_server);
         s->ssl_ctx = conn_ctx;
         s->ssl = conn_ssl;
         if (conn_ssl) s->use_ssl = s->need_tls = true;
