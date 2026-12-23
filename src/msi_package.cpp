@@ -11,6 +11,7 @@
  * custom actions the script reached.
  */
 #include "msi.h"
+#include "util/file_save.h"
 #include "util/pe_view.h"
 #include "util/oleaut_decl.h"
 #include "cab.h"
@@ -134,7 +135,7 @@ static int open_reg_ro_nb(const std::string &path, struct stat *st_out = nullptr
 }
 static int open_log_fd_safe(const std::string &path)
 {
-    if (path.empty()) return -1;
+    if (path.empty() || tt_save_share_check(path.c_str())) return -1;
     int fd;
     do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
@@ -5501,6 +5502,8 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     bool ui_owned = true;
     struct TermGuard { bool &owned; ~TermGuard() { if (owned) send_ui_terminate(); } } term_guard{ ui_owned };
     Ptr<Database> db(new Database());
+    /* the run's end gives the package file free, also when a custom action left a handle of the database open */
+    struct FileGuard { Ptr<Database> &db; ~FileGuard() { db->close_files(); } } file_guard{ db };
     ustr full = full_path(path);
     UINT r = db->open(full, 0, ustr());
     if (r) {

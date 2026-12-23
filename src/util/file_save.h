@@ -103,6 +103,13 @@ static inline DWORD tt_save_share_check(const char *unix_path)
     struct stat st;
     return stat(unix_path, &st) ? 0 : tt_share_check(st.st_dev, st.st_ino, 2 /* FILE_WRITE_DATA */, 7);
 }
+/* the file at a host path becomes a new one with data (0 or the Win32 error): a killed program leaves the whole old or the
+ * whole new one, which has none of the old one's links and attributes. Not over one that another handle keeps from writers */
+static inline DWORD tt_save_replace(const char *unix_path, const void *data, size_t len)
+{
+    if (DWORD e = tt_save_share_check(unix_path)) return e;
+    return tt_write_file_atomic(unix_path, data, len, 0644, true) ? 0 : tt_errno_to_win(errno);
+}
 /* the file of h (open for writing; readable: for reading too, not FILE_FLAG_OVERLAPPED) holds data; 0 or the Win32 error */
 static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, size_t len)
 {

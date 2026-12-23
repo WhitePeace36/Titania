@@ -11,6 +11,7 @@
  */
 #include "msi.h"
 #include "com.h"
+#include "util/file_save.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -224,13 +225,9 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
 
     tt::ScopedLock lock(db->lock);
     if (table_name == u"_ForceCodepage") {
-        std::string file_unix = unix_path(join_win_path(folder, filename));
-        if (file_unix.empty()) return E_FUNCTION_FAILED;
         char buf[64];
         int n = snprintf(buf, sizeof buf, "\r\n\r\n%u\t_ForceCodepage\r\n", (unsigned)db->codepage);
-        if (n <= 0 || !tt_write_file_atomic(file_unix.c_str(), buf, (size_t)n, 0644, true))
-            return E_FUNCTION_FAILED;
-        return ERROR_SUCCESS;
+        return n > 0 && !tt_save_replace(unix_path(join_win_path(folder, filename)).c_str(), buf, (size_t)n) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
     }
     if (!is_safe_table_name(table_name)) return E_FUNCTION_FAILED;
     Table *t = db->table(table_name);
@@ -272,11 +269,6 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
     }
     out += "\r\n";
 
-    std::string folder_unix = unix_path(folder);
-    if (folder_unix.empty()) return E_FUNCTION_FAILED;
-    std::string file_unix = unix_path(join_win_path(folder, filename));
-    if (file_unix.empty()) return E_FUNCTION_FAILED;
-
     /* Line 4+: rows */
     t->ensure_sorted(db.get());
     for (const auto &r : t->rows) {
@@ -304,8 +296,7 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
                         return E_FUNCTION_FAILED;
                     std::string sub_unix = unix_path(join_win_path(folder, table_name));
                     if (!ensure_dir_unix(sub_unix)) return E_FUNCTION_FAILED;
-                    std::string ibd_unix = unix_path(join_win_path(join_win_path(folder, table_name), ibd_name));
-                    if (ibd_unix.empty() || !tt_write_file_atomic(ibd_unix.c_str(), blob->data.data(), blob->data.size(), 0644, false))
+                    if (tt_save_replace(unix_path(join_win_path(join_win_path(folder, table_name), ibd_name)).c_str(), blob->data.data(), blob->data.size()))
                         return E_FUNCTION_FAILED;
                     out += idt_escape(cp_encode(ibd_name, db->codepage));
                 }
@@ -320,9 +311,7 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
         out += "\r\n";
     }
 
-    if (!tt_write_file_atomic(file_unix.c_str(), out.data(), out.size(), 0644, true))
-        return E_FUNCTION_FAILED;
-    return ERROR_SUCCESS;
+    return tt_save_replace(unix_path(join_win_path(folder, filename)).c_str(), out.data(), out.size()) ? E_FUNCTION_FAILED : ERROR_SUCCESS;
 }
 
 UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
@@ -852,8 +841,7 @@ UINT db_generate_transform_impl(DWORD hmod, DWORD href, const ustr *xform_path, 
     if (!xform_path) return ERROR_SUCCESS;
     if (xform_path->empty()) return ERROR_INVALID_PARAMETER;
 
-    std::string upath = unix_path(*xform_path);
-    if (upath.empty()) return E_OPEN_FAILED;
+    if (unix_path(*xform_path).empty()) return E_OPEN_FAILED;
 
     /* Build transform string pool */
     UINT cp = mod->codepage ? mod->codepage : ref->codepage;
@@ -958,7 +946,7 @@ UINT db_generate_transform_impl(DWORD hmod, DWORD href, const ustr *xform_path, 
 
     std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
     for (const auto &s : out_streams) list.push_back({ s.first, &s.second });
-    return storage_write(upath.c_str(), list, CLSID_MSI_TRANSFORM) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
+    return storage_write(*xform_path, list, CLSID_MSI_TRANSFORM) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
 }
 
 UINT create_transform_suminfo_impl(DWORD hmod, DWORD href, const ustr &xform_path, int err_conds, int validation)
@@ -1020,7 +1008,7 @@ UINT create_transform_suminfo_impl(DWORD hmod, DWORD href, const ustr &xform_pat
 
     std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
     for (const auto &s : streams) list.push_back({ s.first, &s.second });
-    return storage_write(upath.c_str(), list, CLSID_MSI_TRANSFORM) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
+    return storage_write(xform_path, list, CLSID_MSI_TRANSFORM) ? ERROR_SUCCESS : E_FUNCTION_FAILED;
 }
 
 /* ------------------------------------------------------------------ UI Preview */

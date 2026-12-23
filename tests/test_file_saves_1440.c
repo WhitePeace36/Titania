@@ -771,7 +771,8 @@ static void test_avi_msi(void)
     h = CreateFileW(p, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     UINT r3 = mopen(p, (LPCWSTR)3 /* MSIDBOPEN_CREATE */, &db);
     CloseHandle(h);
-    CHECK(r3 == ERROR_OPEN_FAILED && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file held without sharing: %u", r3);
+    /* 1631: win26100 sweep152 q1440.msi.MsiOpenDatabaseW.CREATE.held_share_0 */
+    CHECK(r3 == ERROR_CREATE_FAILED && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file held without sharing: %u", r3);
     CHECK(mopen(p, (LPCWSTR)3, &db) == 0 && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file");
     mclose(db);
     CHECK(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "MSIDBOPEN_CREATE without a commit: the old file stayed");
