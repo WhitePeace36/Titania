@@ -282,6 +282,7 @@ std::string tt_net::guid_str(const IP_GUID &g)
              g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
     return b;
 }
+bool tt_net::is_foreign_if(const std::string &n) { return !if_nametoindex(n.c_str()) && tt_fp::host_path("").empty(); }   /* (a fake host has only files) */
 bool tt_net::up(const ifc &i) { return (i.flags & IFF_UP) && ((i.flags & IFF_RUNNING) || i.iftype == 24); }
 namespace {
 int win_addr_len(const sockaddr_storage &a) { return a.ss_family == AF_INET6 ? 28 : 16; }

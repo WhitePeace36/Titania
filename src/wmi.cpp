@@ -978,8 +978,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             std::string mac = tt_fp::read_line(base + "/address");
             if (mac.empty() || mac == "00:00:00:00:00:00") continue;
             unsigned ifi = if_nametoindex(n.c_str());
-            /* the host's /sys in a sandbox with a network of its own (bug: adapters GetAdaptersAddresses does not have) */
-            if (!ifi && tt_fp::host_path("").empty()) continue;
+            if (!ifi && tt_net::is_foreign_if(n)) continue;
             pos++;
             int idx = ifi ? (int)ifi : pos;   /* (a fake host's adapters: their place) */
             bool physical = ni.physical;
