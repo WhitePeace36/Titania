@@ -1976,7 +1976,6 @@ static inline void reset_win_fpu(void)
 }
 
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
-#ifdef __x86_64__
 static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallback)
 {
     extern SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
