@@ -30,6 +30,7 @@
 #endif
 #define DRAWDIB_INCLUDE_STRETCHDIB
 #include <vfw.h>
+#include "parts.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -1699,25 +1700,18 @@ static void test_avi_text_stream(void)
     CHECK(DeleteFileW(L"dshow_txts.avi"));
 }
 
-static void test_media(void)
+static void test_files(void)
 {
     test_raw_avis();
     test_avi_text_stream();
-    test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.0);
     test_renderfile(L"dshow.wav", FALSE, TRUE, 0.5);
     test_paused_eos(L"dshow.wav", 0.5);
     test_audio_splitter_restart();
-    test_grabber(&MEDIASUBTYPE_RGB24, 24);
-    test_grabber(&MEDIASUBTYPE_RGB32, 32);
-    test_grabber(&MEDIASUBTYPE_I420, 12);
-    test_video_window();
-    test_vmr9_windowless();
     static const GUID *const planar[] = { &MEDIASUBTYPE_YV12, &MEDIASUBTYPE_I420, &MEDIASUBTYPE_NV12 };
     for (int i = 0; i < 3; i++) {
         test_odd_size(L"dshow_odd1.avi", 640, 481, planar[i]);
         test_odd_size(L"dshow_odd2.avi", 853, 481, planar[i]);
     }
-    test_oneshot_not_renderer();
     test_stale_pins();
     /* not a media file: the File Source loads it, nothing reads it */
     IGraphBuilder *g = new_graph();
@@ -1725,6 +1719,14 @@ static void test_media(void)
     CHECK(count_filters(g) == 0);
     CHECK(IGraphBuilder_Release(g) == 0);
 }
+
+static void test_render_mp4(void) { test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.0); }
+static void test_grabber_24(void) { test_grabber(&MEDIASUBTYPE_RGB24, 24); }
+static void test_grabber_32(void) { test_grabber(&MEDIASUBTYPE_RGB32, 32); }
+static void test_grabber_12(void) { test_grabber(&MEDIASUBTYPE_I420, 12); }
+/* playback in real time, 25 s in a row */
+static void (*const media_cases[])(void) = { test_files, test_render_mp4, test_grabber_24, test_grabber_32, test_grabber_12,
+                                             test_video_window, test_vmr9_windowless, test_oneshot_not_renderer };
 
 /* ------------------------------------------------------------------ VMR-9 renderless with Direct3D 9 */
 typedef struct {
@@ -3271,8 +3273,7 @@ int main(int argc, char **argv)
         test_no_decoder();
         if (!fails) printf("DSHOW NODECODER OK\n");
     } else if (!strcmp(mode, "media")) {
-        test_media();
-        if (!fails) printf("DSHOW MEDIA OK\n");
+        if (parts(argc, argv, media_cases, 8, &fails)) printf("DSHOW MEDIA OK\n");
     } else if (!strcmp(mode, "vmr9")) {
         test_video_window();
         test_vmr9_windowless();
