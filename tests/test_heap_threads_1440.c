@@ -9,6 +9,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -608,6 +609,55 @@ static void test_join_then_walk(void)
     }
     CHECK(HeapDestroy(h), "HeapDestroy");
 }
+/* the same megabytes freed and allocated in turn, as a game does it every frame: they do not go back to the system each time.
+ * They do when that is over */
+static SIZE_T committed_mb(void)
+{
+    MEMORY_BASIC_INFORMATION m;
+    SIZE_T n = 0;
+    for (BYTE *a = NULL; VirtualQuery(a, &m, sizeof m); a = (BYTE *)m.BaseAddress + m.RegionSize) {
+        if (m.State == MEM_COMMIT && m.Type == MEM_PRIVATE) n += m.RegionSize;
+        if ((BYTE *)m.BaseAddress + m.RegionSize < a) break;
+    }
+    return n >> 20;
+}
+static DWORD faults(void)
+{
+    PROCESS_MEMORY_COUNTERS c = { sizeof c };
+    CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c), "GetProcessMemoryInfo");
+    return c.PageFaultCount;
+}
+static void test_every_frame(void)
+{
+    enum { COUNT = 8192 };
+    HANDLE h = slab_heap(48);
+    SIZE_T before = committed_mb(), after;
+    DWORD f = 0;
+    for (int r = 0; r < 12; r++) {
+        if (r == 4) f = faults();
+        for (int i = 0; i < COUNT; i++) { g_block[i] = HeapAlloc(h, 0, 1024 + i * 37 % 1024); g_block[i][0] = 1; }
+        for (int i = 0; i < COUNT; i++) HeapFree(h, 0, g_block[i * 5003 % COUNT]);
+    }
+    f = faults() - f;
+    CHECK(f <= 8 * COUNT / 50, "8 rounds with 8192 blocks of 1 to 2 KB took %lu page faults", f);
+    for (int k = 0; k < 2; k++) {   /* (in the first second it still served) */
+        Sleep(1100);
+        for (int i = 0; i < 64; i++) g_block[i] = HeapAlloc(h, 0, 16000);
+        for (int i = 0; i < 64; i++) HeapFree(h, 0, g_block[i]);
+    }
+    after = committed_mb();
+    CHECK(after <= before + 5, "%d MB kept 2 seconds after 12 MB were freed", (int)(after - before));
+    for (int r = 0; r < 3; r++) {
+        for (int i = 0; i < COUNT; i++) g_block[i] = HeapAlloc(h, 0, 1024 + i * 37 % 1024);
+        for (int i = 0; i < COUNT; i++) HeapFree(h, 0, g_block[i]);
+    }
+    CHECK(committed_mb() > before + 8, "it learns again");
+    HeapCompact(h, 0);
+    after = committed_mb();
+    CHECK(after <= before + 3, "%d MB kept after HeapCompact", (int)(after - before));
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+}
+
 /* ---- run as "free" with TITANIA_VM_TEST=pause: VirtualFree waits 200 ms before it frees the pages of a large range, beside its
  * lock. The heap must not hold one of its own meanwhile */
 static struct { HANDLE heap; void *p; int how; } g_large;
@@ -678,6 +728,7 @@ int main(int argc, char **argv)
     test_stray_write(1);
     test_idle_threads();
     test_thinned_out();
+    test_every_frame();
     test_join_then_walk();
     test_many_threads();
     test_walk_beside(0);
