@@ -4708,8 +4708,7 @@ LONG locked_sub(Key *p, Cr &cr, int view, const char16_t *sub, std::optional<Txn
         Key *k = look();
         if (!k) return ERROR_FILE_NOT_FOUND;
         int hive = k->hive;
-        t.reset();
-        t.emplace(hive);
+        t.emplace(hive);   /* (gives back the one before first) */
         if (cr.on) {
             cr_recheck(cr, hive);
             if (!cr.user && !cr.mach) return ERROR_KEY_DELETED;
@@ -5234,7 +5233,15 @@ LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill = nullptr);
  * q1440.regdel.*.link_*); here the link goes and its target stays, as no program can depend on the loss. Only a
  * named key that is a link is followed, as there */
 const DWORD WALK_ = DELETE_ | KEY_ENUM | KEY_QUERY;
-bool stays(Key *k) { return closed_child(k->parent, k) || is_builtin_user_hive(k) || need_key(k, k->link ? DELETE_ : WALK_); }
+/* the root key of a loaded hive goes only with RegUnLoadKey (Win11 26100, q1440.root.*) */
+bool hive_root(Key *k)
+{
+    if (k->parent && k->parent != &reg.machine && k->parent != &reg.users) return false;
+    const Mount *m = mount_of(k);
+    return m && m->root == k;
+}
+bool guarded(Key *k) { return closed_child(k->parent, k) || is_builtin_user_hive(k) || hive_root(k); }
+bool stays(Key *k) { return guarded(k) || need_key(k, k->link ? DELETE_ : WALK_); }
 /* nothing below k (neither HKLM nor HKEY_USERS) refuses */
 bool free_below(Key *k)
 {
@@ -5250,7 +5257,8 @@ bool free_below(Key *k)
 }
 /* deletes the subkeys of k and, for a key of HKEY_CLASSES_ROOT in both parts (k is the user's), of mach, in the order of the
  * merged view. A key that refuses stays, with the keys above it and their values. again (RegDeleteTree): lists anew after every
- * delete, so a subkey in both parts goes in both, and ends at the first that refuses; else every name is deleted once: the
+ * delete, so a subkey in both parts goes in both, and ends at the first that refuses (which loses its own subkeys when only its
+ * delete is refused: import.RegDeleteTreeW.child_denies_DELETE); else every name is deleted once: the
  * user's key, and the machine's under it is only emptied. some: a key was deleted (Win11 26100, q1440.hkcr.*, *.refused_subkey).
  * round: the named key was a link to this one. Where the walk comes to a link that leads here again, Windows goes round until its
  * stack or memory ends: what comes after it stays (*_of_the_link.link_to_the_parent, .link_to_the_tree_itself) */
@@ -5265,7 +5273,10 @@ LONG delete_below(Key *k, Key *mach, bool again, bool *some, Key *round = nullpt
         for (;;) {
             Key *u = get(k, n), *m = get(mach, n), *c = u ? u : m;
             LONG e = 0;
-            if (stays(c)) err = ERROR_ACCESS_DENIED;
+            if (stays(c)) {
+                if (again && !guarded(c) && !c->link && !need_key(c, KEY_ENUM | KEY_QUERY)) e = delete_below(c, u && m && !m->link ? m : nullptr, again, some, round);
+                err = e ? e : ERROR_ACCESS_DENIED;
+            }
             else if (round && c->link && sub_key(c, 64, u"") == round) err = ERROR_NOT_ENOUGH_MEMORY;
             else if (!c->link && ((u && m) || round || !free_below(c)) && (e = delete_below(c, u && m && !m->link ? m : nullptr, again, some, round))) err = e;
             else {
@@ -5281,14 +5292,14 @@ LONG delete_below(Key *k, Key *mach, bool again, bool *some, Key *round = nullpt
     for (int i = 0; i < 2; i++) if (gone[i]) { touch(i ? mach : k); notify(i ? mach : k, NOTIFY_NAME); }
     return err;
 }
-bool named_link(Key *p, const Cr &cr, int view, const char16_t *sub)   /* the key sub names is itself a link */
+Key *named_link(Key *p, const Cr &cr, int view, const char16_t *sub)   /* the link that sub names (nullptr: another key) */
 {
-    if (!sub || !*sub || !__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return false;
+    if (!sub || !*sub || !__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return nullptr;
     for (Key *from : { cr.on ? cr.user : p, cr.on ? cr.mach : nullptr }) {
         Key *k = nullptr; bool made;
-        if (from && !find_key(from, sub, view, false, REG_OPTION_OPEN_LINK, &k, &made) && k->link) return true;
+        if (from && !find_key(from, sub, view, false, REG_OPTION_OPEN_LINK, &k, &made) && k->link) return k;
     }
-    return false;
+    return nullptr;
 }
 /* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide; some and keep:
  * tt_reg_delete_listable; one: tt_reg_delete_tree */
@@ -5302,6 +5313,8 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
     Key *p = key_of(h, &view, &cr, false, del_want);
     if (!p) return no_key();
     if (sub && *sub == u'\\' && predefined(h) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
+    /* HKEY_CLASSES_ROOT itself (Win11 26100, q1440.names.*.empty, .--; NULL as "", which the other root keys do not tell apart) */
+    if (cr.on && is_predefined(h) && !(sub && tt_reg_names_a_key(sub))) return tree ? ERROR_NOT_ENOUGH_MEMORY : ERROR_ACCESS_DENIED;
     /* HKCR: the user's key if there is one, else the machine's */
     std::optional<Txn> tm, t;
     if (tree && cr.on) { tm.emplace(0); cr_recheck(cr, 0); }   /* both parts change */
@@ -5309,10 +5322,17 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
     if (LONG r = locked_sub(p, cr, open_view(sam, view), sub, t, &k)) return r;
     /* the key deleted needs DELETE (RegDeleteTree: and enumerating it); RegDeleteTree(h, NULL) empties h */
     DWORD right = tree ? (sub && *sub ? DELETE_ | KEY_ENUM | KEY_QUERY : KEY_ENUM | KEY_SET) : DELETE_;
-    /* RegDeleteKey opens the key for DELETE, so its descriptor decides */
-    if (LONG e = sub && (!tree || *sub) ? need_key(k, right) : need(h, k, right)) return e;
-    if (!tree && !k->children.empty()) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
     const bool named = sub && *sub && !keep;
+    /* HKEY_USERS\<SID>_Classes is a hive on Windows, here a link: who names it does not mean HKCU\Software\Classes */
+    const bool root = hive_root(k) || (k == classes_of(1) && named_link(p, cr, open_view(sam, view), sub) == reg.user_classes_link);
+    bool own = tree && named && root;   /* the named key refuses to go: its subkeys go, it stays with its values */
+    /* RegDeleteKey opens the key for DELETE, so its descriptor decides */
+    if (LONG e = sub && (!tree || *sub) ? need_key(k, right) : need(h, k, right)) {
+        if (!tree || !named || some || need_key(k, KEY_ENUM | KEY_QUERY)) return e;
+        own = true;   /* (import.RegDeleteTreeW.key_denies_DELETE; reg.exe deletes nothing then) */
+    }
+    if (one && root) return ERROR_ACCESS_DENIED;   /* (nothing of it: the installer's rollback has not kept a hive) */
+    if (!tree && (root || !k->children.empty())) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
     if (named && (!k->parent || is_builtin_user_hive(k))) return ERROR_ACCESS_DENIED;
     if (tm && t->hive == 0) t.reset();   /* the class is only the machine's: tm saves it (a nested Txn saves nothing) */
     Txn &w = t ? *t : *tm;
@@ -5323,7 +5343,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
         if (m && (m->link || m != (!cr.mach || !sub || !*sub ? cr.mach : sub_key(cr.mach, open_view(sam, view), sub)))) m = nullptr;
         bool any = false;
         Key *round = named_link(p, cr, open_view(sam, view), sub) ? k : nullptr;
-        if (m || round || (some && !named) || !free_below(k)) {
+        if (m || round || own || (some && !named) || !free_below(k)) {
             /* the walk is saved before anything else changes: what is undone after it knows only its own keys */
             if (LONG e = refused(k)) return e;
             if (m) if (LONG e = refused(m)) return e;
@@ -5332,6 +5352,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
             if (m) if (LONG f = tm->commit()) { undo_from_files(m); if (!e) e = f; }
             if (e) { if (some) *some = false; return e; }   /* (k and m may be other keys now) */
             if (r) return r;
+            if (own) { if (some) *some = false; return ERROR_ACCESS_DENIED; }   /* (reg.exe says "Access is denied.", not "partially completed") */
         }
         if (some && !named) return ERROR_SUCCESS;
         if (m && !named && !m->values.empty()) { if (LONG r = need_key(m, KEY_SET)) return r; if (LONG r = clear_key(m, *tm)) return r; }
@@ -5440,7 +5461,7 @@ LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
     if (LONG e = refused(k)) return e;
     if (k == &reg.users || (k == &reg.machine && !test_hooks())) {
         for (auto it = k->children.begin(); it != k->children.end();)
-            if (closed_child(k, it->second) || is_builtin_user_hive(it->second)) ++it;
+            if (guarded(it->second)) ++it;
             else { record(OP_DELKEY, it->second); free_tree(it->second); it = k->children.erase(it); }
         for (auto &v : k->values) record(OP_DELVAL, k, &v.second);
         k->values.clear(); touch(k);
