@@ -929,6 +929,24 @@ static void t_rpc_client(void)
     CHECK(!st && calls == 1, "the call: %ld, %d calls", (long)st, calls);
     if (!st) I_RpcFreeBuffer(&msg);
     RpcBindingFree(&h);
+    /* an endpoint registered with A is the one W connects to, and the other way round */
+    WCHAR wep[2][64], wsb[128];
+    for (int i = 0; i < 2; i++) {
+        RPC_CSTR as = NULL, aep = NULL;
+        RPC_WSTR back = NULL;
+        swprintf(wep[i], 64, L"ansi1440_%d_%ls", i, name);
+        CHECK(!(i ? RpcServerUseProtseqEpW((RPC_WSTR)L"ncalrpc", 10, (RPC_WSTR)wep[i], NULL) : RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)A(wep[i]), NULL)), "RpcServerUseProtseqEp %d", i);
+        swprintf(wsb, 128, L"ncalrpc:[%ls]", wep[i]);
+        CHECK(!RpcStringBindingComposeA(NULL, (RPC_CSTR)"ncalrpc", NULL, (RPC_CSTR)A(wep[i]), NULL, &as) && !strcmp((char *)as, A(wsb)), "RpcStringBindingComposeA: %s", hex((char *)as));
+        CHECK(!RpcStringBindingParseA(as, NULL, NULL, NULL, &aep, NULL) && !strcmp((char *)aep, A(wep[i])), "RpcStringBindingParseA: %s", hex((char *)aep));
+        CHECK(!(i ? RpcBindingFromStringBindingA(as, &h) : RpcBindingFromStringBindingW((RPC_WSTR)wsb, &h)), "RpcBindingFromStringBinding %d", i);
+        RpcStringFreeA(&as);
+        CHECK(!RpcMgmtIsServerListening(h), "endpoint %d is not found", i);
+        CHECK(!RpcBindingToStringBindingA(h, &as) && !strcmp((char *)as, A(wsb)), "RpcBindingToStringBindingA: %s", hex((char *)as));
+        CHECK(!RpcBindingToStringBindingW(h, &back) && !wcscmp((WCHAR *)back, wsb), "RpcBindingToStringBindingW %d", i);
+        RpcStringFreeA(&as); RpcStringFreeA(&aep); RpcStringFreeW(&back);
+        RpcBindingFree(&h);
+    }
     RpcMgmtStopServerListening(NULL);
     RpcServerUnregisterIf(&si, NULL, FALSE);
 }
