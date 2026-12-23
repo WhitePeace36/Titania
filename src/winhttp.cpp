@@ -20,6 +20,7 @@
 #include "util/base64.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/proxy_list.h"
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/url_pct.h"
@@ -324,18 +325,7 @@ std::string proxy_for(whandle *s, bool secure, std::string *noproxy_out = nullpt
     pthread_mutex_unlock(&s->mu);
     if (access == 1 /* NO_PROXY */) return "-";
     if (access != 3 /* NAMED_PROXY */ || list.empty()) return "";
-    std::string pick;
-    size_t a = 0;
-    while (a <= list.size()) {   /* "host:port" or "http=host:port;https=host:port" */
-        size_t e = list.find_first_of("; ", a); if (e == std::string::npos) e = list.size();
-        std::string item = list.substr(a, e - a);
-        size_t eq = item.find('=');
-        if (!item.empty()) {
-            if (eq == std::string::npos) { if (pick.empty()) pick = item; }
-            else if (item.compare(0, eq, secure ? "https" : "http") == 0) pick = item.substr(eq + 1);
-        }
-        a = e + 1;
-    }
+    std::string pick = tt_proxy_pick(list, secure);
     if (pick.empty()) return "";
     return pick.find("://") == std::string::npos ? "http://" + pick : pick;
 }
@@ -595,21 +585,7 @@ bool host_matches_bypass(const std::string &host, const std::string &bypass_list
 
 bool parse_proxy_spec(const std::string &list, bool secure, std::string &out_host, WORD &out_port, int &out_scheme)
 {
-    if (list.empty()) return false;
-    std::string pick;
-    size_t a = 0;
-    while (a <= list.size()) {
-        size_t e = list.find_first_of("; ", a);
-        if (e == std::string::npos) e = list.size();
-        std::string item = list.substr(a, e - a);
-        if (!item.empty()) {
-            size_t eq = item.find('=');
-            if (eq == std::string::npos) { if (pick.empty()) pick = item; }
-            else if (item.compare(0, eq, secure ? "https" : "http") == 0) pick = item.substr(eq + 1);
-        }
-        if (e == list.size()) break;
-        a = e + 1;
-    }
+    std::string pick = tt_proxy_pick(list, secure);
     if (pick.empty()) return false;
     out_scheme = 1; /* INTERNET_SCHEME_HTTP */
     size_t sp = pick.find("://");

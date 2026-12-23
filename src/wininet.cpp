@@ -20,6 +20,7 @@
 #include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
+#include "util/proxy_list.h"
 #include "util/rwlock.h"
 #include "util/url_pct.h"
 #include <algorithm>
@@ -523,6 +524,36 @@ void created(inet *h)
 }
 inet *session_of(inet *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
 
+struct PerConnFileTime_ { DWORD dwLowDateTime, dwHighDateTime; };
+/* the per-connection options of the process (a NULL handle) */
+struct GlobalPerConn_ {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool set = false;   /* the program chose flags: they come before the host's proxy settings */
+    DWORD flags = 1 /* PROXY_TYPE_DIRECT */;
+    DWORD autodiscovery_flags = 0, reload_mins = 0;
+    std::string proxy, bypass, autoconfig_url, secondary_url, last_detect_url;
+    PerConnFileTime_ last_detect_time = { 0, 0 };
+};
+static GlobalPerConn_ g_per_conn;
+
+/* the proxy of a session for a transfer: r->proxy "": the host's settings, "-": none
+ * shortcut: the script of PROXY_TYPE_AUTO_PROXY_URL is only given back (WNET-1), such a session stays as it was opened */
+void pick_proxy(inet *s, tt_http_req *r, bool secure)
+{
+    pthread_mutex_lock(&s->mu);
+    DWORD acc = s->access;
+    if (acc == 3 /* PROXY */) { r->proxy = s->proxy; r->noproxy = s->bypass; }
+    pthread_mutex_unlock(&s->mu);
+    if (acc != 1 && acc != 3 && __atomic_load_n(&g_per_conn.set, __ATOMIC_ACQUIRE)) {   /* PRECONFIG */
+        tt::ScopedLock l(g_per_conn.mu);
+        if ((g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) && !g_per_conn.proxy.empty()) { acc = 3; r->proxy = g_per_conn.proxy; r->noproxy = g_per_conn.bypass; }
+        else if (g_per_conn.flags == 1 /* PROXY_TYPE_DIRECT */) acc = 1;
+    }
+    if (acc != 3 || r->proxy.empty()) { r->proxy = acc == 1 /* DIRECT */ ? "-" : ""; r->noproxy.clear(); return; }
+    r->proxy = tt_proxy_pick(r->proxy, secure);
+    if (r->proxy.empty()) r->proxy = "-";   /* a list without this scheme */
+    for (char &c : r->noproxy) if (c == ';' || c == ' ') c = ',';
+}
 /* the request's transfer from its settings; false with the error set */
 bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total)
 {
@@ -557,10 +588,8 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     if (s) {
         pthread_mutex_lock(&s->mu);
         r->agent = s->agent;
-        DWORD acc = s->access;
-        r->proxy = acc == 1 /* DIRECT */ ? "-" : acc == 3 /* PROXY */ ? s->proxy : "";
-        r->noproxy = acc == 3 ? s->bypass : "";
         pthread_mutex_unlock(&s->mu);
+        pick_proxy(s, r, h->secure);
     } else {
         r->agent.clear();
         r->proxy.clear();
@@ -2014,7 +2043,6 @@ static WINAPI BOOL tt_HttpQueryInfoW(HANDLE r, DWORD level, void *buf, DWORD *le
 static WINAPI BOOL tt_HttpQueryInfoA(HANDLE r, DWORD level, void *buf, DWORD *len, DWORD *index) { return query_info<char>(r, level, buf, len, index); }
 
 /* ---- options ---- */
-struct PerConnFileTime_ { DWORD dwLowDateTime, dwHighDateTime; };
 struct PerConnOption_ {
     DWORD dwOption;
     union {
@@ -2038,15 +2066,6 @@ static_assert(sizeof(PerConnOption_) == 12 && offsetof(PerConnOption_, Value) ==
 static_assert(sizeof(PerConnOptionList_) == 20 && offsetof(PerConnOptionList_, pOptions) == 16);
 #endif
 
-struct GlobalPerConn_ {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    DWORD flags = 1 /* PROXY_TYPE_DIRECT */;
-    DWORD autodiscovery_flags = 0, reload_mins = 0;
-    std::string proxy, bypass, autoconfig_url, secondary_url, last_detect_url;
-    PerConnFileTime_ last_detect_time = { 0, 0 };
-};
-static GlobalPerConn_ g_per_conn;
-
 template <class C> static void *alloc_per_conn_str(const std::string &s)
 {
     if (s.empty()) return nullptr;
@@ -2069,7 +2088,7 @@ template <class C> static void *alloc_per_conn_str(const std::string &s)
 
 static bool valid_per_conn_option(DWORD opt)
 {
-    return (opt >= 1 && opt <= 5) || (opt >= 7 && opt <= 11);
+    return opt >= 1 && opt <= 10;
 }
 
 template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *len)
@@ -2143,7 +2162,7 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         bool ok = true;
         switch (o.dwOption) {
         case 1: /* INTERNET_PER_CONN_FLAGS */
-        case 11: /* INTERNET_PER_CONN_FLAGS_UI */
+        case 10: /* INTERNET_PER_CONN_FLAGS_UI */
             o.Value.dwValue = flags; break;
         case 2: /* INTERNET_PER_CONN_PROXY_SERVER */
             ok = put_str(o, proxy); break;
@@ -2153,13 +2172,13 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
             ok = put_str(o, auto_url); break;
         case 5: /* INTERNET_PER_CONN_AUTODISCOVERY_FLAGS */
             o.Value.dwValue = autodisc; break;
-        case 7: /* INTERNET_PER_CONN_AUTOCONFIG_SECONDARY_URL */
+        case 6: /* INTERNET_PER_CONN_AUTOCONFIG_SECONDARY_URL */
             ok = put_str(o, sec_url); break;
-        case 8: /* INTERNET_PER_CONN_AUTOCONFIG_RELOAD_DELAY_MINS */
+        case 7: /* INTERNET_PER_CONN_AUTOCONFIG_RELOAD_DELAY_MINS */
             o.Value.dwValue = reload; break;
-        case 9: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_TIME */
+        case 8: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_TIME */
             o.Value.ftValue = detect_ft; break;
-        case 10: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_URL */
+        case 9: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_URL */
             ok = put_str(o, detect_url); break;
         default:
             ok = false; break;
@@ -2210,7 +2229,7 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (opt == 2 || opt == 3 || opt == 4 || opt == 7 || opt == 10) {
+        if (opt == 2 || opt == 3 || opt == 4 || opt == 6 || opt == 9) {
             const void *p = parsed[i].o.Value.pszValue;
             bool ok = (sizeof(C) == 1)
                 ? safe_a8((const char *)p, parsed[i].str)
@@ -2230,12 +2249,13 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
         const PerConnOption_ &o = parsed[i].o;
         switch (o.dwOption) {
-        case 1: case 11:
+        case 1: case 10:
             if (s) {
                 has_flags = true;
                 req_flags = o.Value.dwValue;
             } else {
                 g_per_conn.flags = o.Value.dwValue;
+                __atomic_store_n(&g_per_conn.set, true, __ATOMIC_RELEASE);
             }
             break;
         case 2:
@@ -2250,17 +2270,17 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
         case 5:
             if (s) s->autodiscovery_flags = o.Value.dwValue; else g_per_conn.autodiscovery_flags = o.Value.dwValue;
             break;
-        case 7:
+        case 6:
             if (s) s->autoconfig_secondary_url = std::move(parsed[i].str); else g_per_conn.secondary_url = std::move(parsed[i].str);
             break;
-        case 8:
+        case 7:
             if (s) s->autoconfig_reload_mins = o.Value.dwValue; else g_per_conn.reload_mins = o.Value.dwValue;
             break;
-        case 9:
+        case 8:
             if (s) s->autoconfig_last_detect_time = { o.Value.ftValue.dwLowDateTime, o.Value.ftValue.dwHighDateTime };
             else g_per_conn.last_detect_time = o.Value.ftValue;
             break;
-        case 10:
+        case 9:
             if (s) s->autoconfig_last_detect_url = std::move(parsed[i].str); else g_per_conn.last_detect_url = std::move(parsed[i].str);
             break;
         default:
@@ -2277,16 +2297,41 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             s->per_conn_flags = req_flags;
         }
     }
+    if (s && (s->per_conn_flags & 2u) && !s->proxy.empty()) s->access = 3 /* PROXY */;
+    else if (has_flags && s->per_conn_flags == 1u) s->access = 1 /* DIRECT */;
     pthread_mutex_unlock(mu);
     list.dwOptionError = 0;
     memcpy(buf, &list, sizeof list);
     return TRUE;
 }
 
+template <class C> struct INTERNET_PROXY_INFO_ { DWORD access; const C *proxy, *bypass; };
+/* INTERNET_OPTION_PROXY for a session or (NULL) the process; false: not usable, nothing changed */
+template <class C> static bool set_proxy_info(inet *s, const void *buf, DWORD len)
+{
+    INTERNET_PROXY_INFO_<C> pi;
+    std::string px, bp;
+    if (!buf || len < sizeof pi || !tt_mem_readable(buf, sizeof pi)) return false;
+    memcpy(&pi, buf, sizeof pi);
+    if (pi.access == 3 /* PROXY */) {
+        if (sizeof(C) == 1 ? !safe_a8((const char *)pi.proxy, px) || !safe_a8((const char *)pi.bypass, bp)
+                           : !safe_u8((const WCHAR *)pi.proxy, px) || !safe_u8((const WCHAR *)pi.bypass, bp)) return false;
+        if (px.empty()) return false;
+    } else if (pi.access != 0 && pi.access != 1 && pi.access != 4) return false;
+    DWORD flags = pi.access == 3 ? 2u /* PROXY_TYPE_PROXY */ : 1u /* PROXY_TYPE_DIRECT */;
+    tt::ScopedLock l(s ? s->mu : g_per_conn.mu);
+    if (s) { s->access = pi.access; s->proxy.swap(px); s->bypass.swap(bp); s->per_conn_flags = flags; }
+    else {
+        g_per_conn.proxy.swap(px); g_per_conn.bypass.swap(bp); g_per_conn.flags = flags;
+        __atomic_store_n(&g_per_conn.set, pi.access == 1 || pi.access == 3, __ATOMIC_RELEASE);   /* PRECONFIG: the host's settings again */
+    }
+    return true;
+}
+
 /* INTERNET_OPTION_PROXY: INTERNET_PROXY_INFO with its strings right after it in the caller's buffer */
 template <class C> static BOOL query_proxy_info(inet *s, void *buf, DWORD *len)
 {
-    struct ProxyInfo { DWORD access; const C *proxy, *bypass; };
+    using ProxyInfo = INTERNET_PROXY_INFO_<C>;
     std::string px, bp;
     if (s) { pthread_mutex_lock(&s->mu); px = s->proxy; bp = s->bypass; pthread_mutex_unlock(&s->mu); }
     else {
@@ -2665,6 +2710,11 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         memcpy(&v, buf, sizeof v);
         if (h) *tmo_slot(h.get(), ti) = v;
         else { pthread_mutex_lock(&g_opt_mu); g_tmo[ti] = v; pthread_mutex_unlock(&g_opt_mu); }
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    if (opt == 38 /* PROXY */) {
+        if (!set_proxy_info<C>(h ? session_of(h.get()) : nullptr, buf, len)) TT_TRACE("InternetSetOption(%p, PROXY): not usable, no effect\n", hh);
         tt_set_last_error(0);
         return TRUE;
     }
