@@ -2216,11 +2216,14 @@ static void *thread_trampoline(void *p)
             extern void tt_instr_ldr_clear(void);
             tt_instr_ldr_clear();
 #endif
-            /* 32 KiB: more than the runtime's own code needs there */
+            /* 32 KiB: more than the runtime's own code needs there. Above the end of the stack: orig_stack_limit, or the page
+             * and the room that stack_grow_locked (kernel32_vm.cpp) keeps for an overflow (bug: it came in a callback) */
+            uintptr_t low = (uintptr_t)orig_stack_limit + 0x8000u;
 #ifdef __x86_64__
-            const uintptr_t low = (uintptr_t)(t->win_stack ? t->win_stack : orig_stack_limit) + 0x8000u;
-#else
-            const uintptr_t low = (uintptr_t)orig_stack_limit + 0x8000u;
+            if (t->win_stack) {
+                const uint32_t want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
+                low = (uintptr_t)t->win_stack + 0x1000u + (want > 0x7000u ? want : 0x7000u) + 0x8000u;
+            }
 #endif
             if (tt_exit_sp < low || tt_exit_sp >= (uintptr_t)orig_stack_base) end_sp = 0;
             else if (tt_exit_sp < end_sp) end_sp = tt_exit_sp;
