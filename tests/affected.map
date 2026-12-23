@@ -9153,3 +9153,8 @@ src/process_thread.cpp         ^test_segment_registers_1440\b
 src/process.cpp                ^test_segment_registers_1440\b
 tests/test_segment_registers_1440.c ^test_segment_registers_1440\b
 src/util/sig_entry.h           ^hostfault\b
+src/loader.cpp                 ^test_segment_registers_1440\b
+src/seh.cpp                    ^test_segment_registers_1440\b
+src/seh32.cpp                  ^test_segment_registers_1440\b
+src/seh_diag.h                 ^test_segment_registers_1440\b
+src/kernel32_more.cpp          ^test_segment_registers_1440\b

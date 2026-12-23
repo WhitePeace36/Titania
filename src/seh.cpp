@@ -5174,19 +5174,43 @@ void tt_dump_thread_stacks(void)
         if (!t->finished) syscall(SYS_tgkill, getpid(), t->tid, SIG_STACKDUMP);
 }
 
+extern bool tt_relay_code(uintptr_t pc);   /* loader.cpp */
+/* TITANIA_DEBUG: the FS base was not the host's (the program changed it), or is about to be made 0; the thread's first four times */
+static __attribute__((noinline, cold)) void log_fs(DWORD64 pc, const char *what, uintptr_t was)
+{
+    static __thread uint8_t lines;
+    if (lines >= 4) return;
+    lines++;
+    const int e = errno;   /* (the host code that goes on may be about to read it) */
+    char buf[512]; size_t p = 0;
+    p = crash_append_str(buf, sizeof buf, p, "FS base");
+    p = crash_append_str(buf, sizeof buf, p, what);
+    p = crash_append_hex(buf, sizeof buf, p, was);
+    p = crash_append_str(buf, sizeof buf, p, ", at");
+    p = append_host_addr(buf, sizeof buf, p, pc);
+    if (lines == 4) p = crash_append_str(buf, sizeof buf, p, " (the thread's last line about it)");
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    errno = e;
+}
 /* the way in from the kernel (util/sig_entry.h) */
 [[gnu::no_stack_protector]] static void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
 {
     const uintptr_t pc = (uintptr_t)((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP];
+    const uintptr_t was = __builtin_expect(tt_debug, 0) ? tt_fs_base() : 0;
     bool lost = tt_sig_segments(ucv);
     if (__builtin_expect(tt_sig_stack_low(ucv), 0)) { tt_sig_last_words(sig, pc, (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached()); return; }
+    if (__builtin_expect(lost, 0) && tt_debug) log_fs(pc, " put back for the host, it was 0x", was);
     /* the host's own access through the FS base that the program had changed: again (a fault for another reason comes back) */
-    if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && host_exec_code(pc)) return;
+    if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && (host_exec_code(pc) || tt_relay_code(pc))) return;
     if (((ucontext_t *)ucv)->uc_mcontext.gregs[REG_TRAPNO] == 14) tt_sig_teb(ucv);   /* (a page fault only: recorded q1440.gs.wrbase_own.memory) */
     /* fs:[x] of the program is the memory at x, FS having the base 0 on Windows: again with that (a fault that comes back finds the
      * base changed and is the program's; the host finds its own again as after any write of FS) */
     if (sig == SIGSEGV && !lost && !(((ucontext_t *)ucv)->uc_mcontext.gregs[REG_ERR] & 0x10) && insn_has_prefix(pc, 0x64) &&
-        !host_exec_code(pc) && tt_sig_top_of(ucv)) { tt_fs_base_set(0); return; }
+        !host_exec_code(pc) && tt_sig_top_of(ucv)) {
+        if (__builtin_expect(tt_debug, 0)) log_fs(pc, " made 0 for the program's fs:[address], it was 0x", was);
+        tt_fs_base_set(0);
+        return;
+    }
     fault_handler(sig, si, ucv);
 }
 

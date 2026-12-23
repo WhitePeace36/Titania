@@ -6660,6 +6660,10 @@ static bool in_relay_pool(const void *a, uintptr_t *off)
         if ((uintptr_t)a - relay_pools[i].at < relay_pools[i].n) { *off = (uintptr_t)a - relay_pools[i].at; return true; }
     return false;
 }
+/* pc is in a trampoline: host code to the fault handlers, it reads the host's thread data. Right in a signal handler, also one that
+ * stops relay_pool_note: a pool is in the table before a trampoline in it is handed out, its entry is written before the count
+ * that shows it and never again, and no pool in the table is ever unmapped. */
+bool tt_relay_code(uintptr_t pc) { uintptr_t off; return in_relay_pool((const void *)pc, &off); }
 static void relay_cache_add(relay_entry e)
 {
     if (relay_cache.empty() || (uintptr_t)relay_cache.back().tramp < (uintptr_t)e.tramp) {
