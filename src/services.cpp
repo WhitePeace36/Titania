@@ -1961,6 +1961,7 @@ static DWORD host_listed(int g)
     if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
     return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }
+static bool autostart_installed(void);
 /* starts host g with its lock fd (held); 0: not started (*failed: no program to run) */
 static DWORD start_host(int g, int fd, bool *failed)
 {
@@ -1974,10 +1975,9 @@ static DWORD start_host(int g, int fd, bool *failed)
     pid_t child; char *exe = nullptr;
     /* the boot's first program asks the netsvcs host for the auto-start services (taskschd_engine.cpp). Decided here, before
      * the program's code: the host comes up later, maybe after a short program's end, when nothing writes to the prefix */
-    extern bool tt_boot_services_due(void);
-    bool boot = g >= 0 && !tt_service_name && !tt_session0 && host_name(g) == "netsvcs" && tt_boot_services_due();
+    extern bool tt_boot_services_due(bool any);
+    bool boot = g >= 0 && !tt_service_name && !tt_session0 && host_name(g) == "netsvcs" && tt_boot_services_due(autostart_installed());
     int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe, boot);
-    if (r && boot) unlink((std::string(tt_prefix) + "/tasksched/autostart-booted").c_str());
     close(all);   /* (the host's descriptor keeps it) */
     if (r) { tt_log("cannot start the service host %s (%s)\n", hc, strerror(r)); *failed = true; return 0; }
     tt::U16 cmd(hc);
@@ -2673,6 +2673,11 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
     }
     m = ok ? AS_RUNNING : AS_FAILED;
     return ok;
+}
+static bool autostart_installed(void)
+{
+    for (const std::string &n : installed()) if (config c; load_config(n, c) && c.start == 2 && !c.delayed) return true;
+    return false;
 }
 /* the auto-start services (delayed: the DelayedAutoStart ones); called by the session's shared svchost.exe */
 void tt_services_autostart(bool delayed)

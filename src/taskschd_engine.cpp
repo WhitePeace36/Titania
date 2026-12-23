@@ -1853,7 +1853,12 @@ bool autostart_off(void)
 } // namespace
 
 /* the auto-start services of this host boot are still to be started; from now on they are not */
-bool tt_boot_services_due(void) { return !autostart_off() && first_since("autostart-booted", boot_id()); }
+bool tt_boot_services_due(bool any)
+{
+    if (autostart_off()) return false;
+    if (!any) first_since("autostart-booted", boot_id());
+    return any;
+}
 
 /* svchost.exe (builtin program): the service host of the standard services Titania runs as processes, started by
  * tt_service_demand_start (services.cpp): a top-level runtime process, its start lock at TITANIA_SERVICE_LOCKFD */
@@ -1883,7 +1888,7 @@ int tt_svchost_main(void)
         if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/test-late-host").c_str(), F_OK)) sleep(1);
         for (int idle = 0, up = 0;; up++) {
             bool alive = session_alive();
-            if (!booted && (asked || program_runs())) { booted = true; if (asked || first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
+            if (!booted && (asked || program_runs())) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
             if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
             idle = alive ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over (no further second holding the locks) */
