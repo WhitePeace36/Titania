@@ -876,8 +876,8 @@ static DWORD WINAPI w1345_aoe3_worker(void *arg)
 
     /* Verify regions[] / VirtualQuery consistency across the grown stack:
      *  - [sl1, sb1): MEM_COMMIT, PAGE_READWRITE (no stale PAGE_GUARD!)
-     *  - [sl1 - 0x1000, sl1): MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD
-     *  - [sl1 - 0x2000, sl1 - 0x1000): MEM_RESERVE (if >= da1)
+     *  - [sl1 - 0x3000, sl1): MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD (Windows 11 26100: three pages on x64)
+     *  - [sl1 - 0x4000, sl1 - 0x3000): MEM_RESERVE (if >= da1)
      */
     for (uintptr_t p = sl1; p < sb1; p += 0x1000u) {
         MEMORY_BASIC_INFORMATION mbi;
@@ -888,21 +888,21 @@ static DWORD WINAPI w1345_aoe3_worker(void *arg)
               (void *)p, (unsigned long)mbi.State, (unsigned long)mbi.Protect);
         if (q != sizeof mbi || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE) break;
     }
-    if (sl1 >= da1 + 0x1000u) {
+    for (uintptr_t below = 0x1000u; below <= 0x3000u && sl1 >= da1 + below; below += 0x1000u) {
         MEMORY_BASIC_INFORMATION gmbi;
         memset(&gmbi, 0, sizeof gmbi);
-        SIZE_T q = VirtualQuery((void *)(sl1 - 0x1000u), &gmbi, sizeof gmbi);
+        SIZE_T q = VirtualQuery((void *)(sl1 - below), &gmbi, sizeof gmbi);
         CHECK(q == sizeof gmbi && gmbi.State == MEM_COMMIT && gmbi.Protect == (PAGE_READWRITE | PAGE_GUARD),
               "guard page %p: state=%#lx prot=%#lx want COMMIT/RW|GUARD",
-              (void *)(sl1 - 0x1000u), (unsigned long)gmbi.State, (unsigned long)gmbi.Protect);
+              (void *)(sl1 - below), (unsigned long)gmbi.State, (unsigned long)gmbi.Protect);
     }
-    if (sl1 >= da1 + 0x2000u) {
+    if (sl1 >= da1 + 0x4000u) {
         MEMORY_BASIC_INFORMATION rmbi;
         memset(&rmbi, 0, sizeof rmbi);
-        SIZE_T q = VirtualQuery((void *)(sl1 - 0x2000u), &rmbi, sizeof rmbi);
+        SIZE_T q = VirtualQuery((void *)(sl1 - 0x4000u), &rmbi, sizeof rmbi);
         CHECK(q == sizeof rmbi && rmbi.State == MEM_RESERVE,
               "reserved page %p below guard: state=%#lx want RESERVE",
-              (void *)(sl1 - 0x2000u), (unsigned long)rmbi.State);
+              (void *)(sl1 - 0x4000u), (unsigned long)rmbi.State);
     }
 #endif
 
@@ -1012,22 +1012,22 @@ static DWORD WINAPI w1345_full_commit_worker(void *arg)
     uintptr_t da = 0, sl = 0, sb = 0;
     get_teb_stack(&da, &sl, &sb);
     CHECK(da && sl && sb && da < sl && sl < sb, "full-commit TEB bounds invalid");
-#ifdef _WIN64
-    CHECK(sl >= da + 0x2000u, "full-commit x64 stack missing 2 pages below StackLimit (da=%p sl=%p)", (void *)da, (void *)sl);
-    if (sl >= da + 0x2000u) {
+    const uintptr_t guard = sizeof(void *) == 8 ? 0x3000u : 0x2000u;   /* (Windows 11 26100: three pages on x64, two on x86) */
+    CHECK(sl >= da + guard + 0x1000u, "full-commit stack missing the pages below StackLimit (da=%p sl=%p)", (void *)da, (void *)sl);
+    if (sl >= da + guard + 0x1000u) {
         MEMORY_BASIC_INFORMATION gmbi, rmbi;
         memset(&gmbi, 0, sizeof gmbi);
         memset(&rmbi, 0, sizeof rmbi);
-        CHECK(VirtualQuery((void *)(sl - 0x1000u), &gmbi, sizeof gmbi) == sizeof gmbi &&
-              gmbi.State == MEM_COMMIT && (gmbi.Protect & PAGE_GUARD) != 0,
-              "full-commit x64 stack missing PAGE_GUARD at %p (state=%#lx prot=%#lx)",
-              (void *)(sl - 0x1000u), (unsigned long)gmbi.State, (unsigned long)gmbi.Protect);
-        CHECK(VirtualQuery((void *)(sl - 0x2000u), &rmbi, sizeof rmbi) == sizeof rmbi &&
+        for (uintptr_t below = 0x1000u; below <= guard; below += 0x1000u)
+            CHECK(VirtualQuery((void *)(sl - below), &gmbi, sizeof gmbi) == sizeof gmbi &&
+                  gmbi.State == MEM_COMMIT && (gmbi.Protect & PAGE_GUARD) != 0,
+                  "full-commit stack missing PAGE_GUARD at %p (state=%#lx prot=%#lx)",
+                  (void *)(sl - below), (unsigned long)gmbi.State, (unsigned long)gmbi.Protect);
+        CHECK(VirtualQuery((void *)(sl - guard - 0x1000u), &rmbi, sizeof rmbi) == sizeof rmbi &&
               rmbi.State == MEM_RESERVE,
-              "full-commit x64 stack missing bottom MEM_RESERVE at %p (state=%#lx)",
-              (void *)(sl - 0x2000u), (unsigned long)rmbi.State);
+              "full-commit stack missing bottom MEM_RESERVE at %p (state=%#lx)",
+              (void *)(sl - guard - 0x1000u), (unsigned long)rmbi.State);
     }
-#endif
     return 0;
 }
 

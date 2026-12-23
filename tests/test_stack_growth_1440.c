@@ -6,7 +6,7 @@
  * with one of those frames the first below the guard, nobody handled the fault and the kernel ended the process, without
  * an exception and without a word (found as one of ten runs of a test that writes to a pipe).
  *  - WriteFile on a pipe that waits behind another process' write starts a thread as its deepest call: from each of 64
- *    positions in a page (x64), or at the end of the stack (x86, where only the last 64 KB are without access);
+ *    positions in a page, from the top of the stack and at its end;
  *  - each host function with such a moment, called by a test hook, from every position in a page of a new stack; also
  *    those that give the kernel a buffer in their own frame: there the guard page was EFAULT, a console was none;
  *  - int 0x80 (x64), whose access violation the runtime builds on the program's stack in a handler with every signal
@@ -41,11 +41,9 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e)
 /* the lowest address a thread can use without an overflow */
 static SIZE_T stack_end(void)
 {
-#ifdef _WIN64
-    return *(SIZE_T *)((BYTE *)NtCurrentTeb() + 0x1478) + 0x8000;   /* DeallocationStack, and what the runtime keeps for the handlers */
-#else
-    return (SIZE_T)((NT_TIB *)NtCurrentTeb())->StackLimit;
-#endif
+    /* DeallocationStack, and what the runtime keeps for the handlers (x86, too: StackLimit is only the committed part there as
+     * well, recorded on Windows 11 26100: q1440.place.*) */
+    return *(SIZE_T *)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1478 : 0xE0C)) + 0x8000;
 }
 /* what(arg) with the stack pointer `depth` bytes lower than now, or as many above the end of the stack */
 struct place { DWORD (*what)(int); int arg; SIZE_T depth; BOOL from_end; };
@@ -58,7 +56,7 @@ static DWORD WINAPI at_depth(void *p)
     room[0] = 1;
     return r;
 }
-/* a new thread has two pages: from here on the next one is always the guard */
+/* a new thread has two pages (x86: one): from here on the next one is always the guard */
 #define FROM_TOP 4096
 static DWORD call_at(DWORD (*what)(int), int arg, SIZE_T depth, BOOL from_end)
 {
@@ -72,12 +70,7 @@ static DWORD call_at(DWORD (*what)(int), int arg, SIZE_T depth, BOOL from_end)
 
 /* ---- WriteFile. The parent's large writes wait in the pipes, so those of the "writer", which has the same handles,
  * wait behind them: a thread that starts for each pipe */
-#define PIPES 64
-#ifdef _WIN64
-#define FROM FROM_TOP
-#else
-#define FROM 8192   /* above the end: WriteFile's own frames */
-#endif
+#define PIPES 128   /* the first half from the top of the stack, the other at its end */
 static HANDLE pipes[PIPES];
 static OVERLAPPED ov[PIPES];
 static char data[8192];
@@ -97,8 +90,10 @@ static int writer(char **handles)
 {
     for (int i = 0; i < PIPES; i++) pipes[i] = (HANDLE)(SIZE_T)strtoul(handles[i], NULL, 0);
     for (int i = 0; i < PIPES; i++) {
-        DWORD r = call_at(write_pipe, i, FROM + i * 64, FROM != FROM_TOP);
-        CHECK(!r || r == OVERFLOWED, "WriteFile at %d: %lu", i * 64, r);
+        const BOOL end = i >= PIPES / 2;
+        const int at = i % (PIPES / 2) * 64;
+        DWORD r = call_at(write_pipe, i, (end ? 8192 /* WriteFile's own frames */ : FROM_TOP) + at, end);
+        CHECK(!r || r == OVERFLOWED, "WriteFile at %d%s: %lu", at, end ? " above the end" : "", r);
     }
     TerminateProcess(GetCurrentProcess(), fails);   /* (its writes wait) */
     return 0;

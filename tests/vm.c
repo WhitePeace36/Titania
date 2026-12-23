@@ -566,10 +566,18 @@ static DWORD WINAPI overflow_thread(void *arg)
 #else
     recover_ctx.Esp = (recover_ctx.Esp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Esp -= 4;
 #endif
-    /* Arbitrary data read of the bottom stack guard zone while SP is high must raise STATUS_ACCESS_VIOLATION
-     * (not STATUS_STACK_OVERFLOW) and leave the stack overflow guard armed for recurse_fn below. */
+    /* Arbitrary data read of the stack's reserved part, below its guard pages, while SP is high must raise
+     * STATUS_ACCESS_VIOLATION (not STATUS_STACK_OVERFLOW) and leave the stack overflow guard armed for recurse_fn below.
+     * The guard: three pages on x64, two on x86 (Windows 11 26100: q1440.place.*.thread_CreateThread). */
     ULONG_PTR limit = ((ULONG_PTR *)NtCurrentTeb())[2];
-    volatile BYTE *probe = (volatile BYTE *)(limit - 0x2000);
+    const SIZE_T guard = sizeof(void *) == 8 ? 0x3000 : 0x2000;
+    MEMORY_BASIC_INFORMATION mbi = { 0 };
+    if (!VirtualQuery((void *)(limit - guard), &mbi, sizeof mbi) || (ULONG_PTR)mbi.BaseAddress != limit - guard || mbi.RegionSize != guard ||
+        mbi.State != MEM_COMMIT || mbi.Protect != (PAGE_READWRITE | PAGE_GUARD)) {
+        printf("FAIL: guard pages: base %p size %#lx state %#lx protect %#lx, StackLimit %#lx\n", mbi.BaseAddress, (ULONG)mbi.RegionSize, mbi.State, mbi.Protect, (ULONG)limit);
+        ExitProcess(10);
+    }
+    volatile BYTE *probe = (volatile BYTE *)(limit - guard - 0x1000);
     (void)*probe;
     printf("FAIL: reading stack_guard at %p did not fault\n", (const void *)probe);
     ExitProcess(9);

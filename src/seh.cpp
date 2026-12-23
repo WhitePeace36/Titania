@@ -3710,6 +3710,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* ke
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
+extern "C" bool tt_stack_end_quiet(tt_thread *t, uintptr_t sp);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
@@ -3730,7 +3731,7 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
     ret_walk *w = (ret_walk *)arg;
     DWORD64 ip = (DWORD64)_Unwind_GetIP(uc);
-    if (!ip || ++w->frames > 128) return _URC_END_OF_STACK;
+    if (!ip || ++w->frames > 8192) return _URC_END_OF_STACK;   /* (128 were too few for a compiler in a graphics driver) */
     /* ip: the return address into this frame; the CFA here is still the callee's, right above that address */
     /* (tt_pe_ret_tramp: a return into the program that applies a pending SetThreadContext first, process.cpp) */
     if (program_code_addr(ip) || ip == (DWORD64)(uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
@@ -4727,6 +4728,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             uc->uc_mcontext.gregs[REG_RIP] = (greg_t)pc;
             /* on to a SetThreadContext pending at that return (process.cpp): it applies first */
             if (ret == (void *)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
+            if (tt_stack_end_quiet(tt_current(), (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) return;
             vm = 2; overflow_return = true;
         }
     }
