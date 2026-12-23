@@ -31,6 +31,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "proclist.h"
+#include "util/task_children.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
@@ -384,23 +385,15 @@ void append_win_arg(std::string &out, const char *arg)
  * is never "only hosts". */
 static bool only_service_hosts_left(void)
 {
-    DIR *d = opendir("/proc/self/task");
-    if (!d) return false;
+    std::string kids;   /* (bug: a child was overlooked when a thread of ours ended meanwhile, the launcher could end while the game ran) */
+    if (!tt_task_children(kids)) return false;
     bool any = false, other = false;
-    char path[64], buf[2048];
-    while (struct dirent *e = readdir(d)) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        snprintf(path, sizeof path, "/proc/self/task/%.20s/children", e->d_name);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        ssize_t n;
-        do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
-        close(fd);
-        if (n < 0 || n == (ssize_t)(sizeof buf - 1)) { other = true; break; }   /* (unread, or more than fits: not just a few hosts) */
-        buf[n > 0 ? n : 0] = 0;
-        for (char *p = buf, *end; ; p = end) {
+    for (size_t at = 0; (at = kids.find(':', at)) != std::string::npos; ) {
+        const char *p = kids.c_str() + ++at;
+        for (char *end; *p != '\n'; p = end) {
             long c = strtol(p, &end, 10);
             if (end == p) break;
+            while (*end == ' ') end++;
             any = true;
             if (getsid((pid_t)c) != (pid_t)c) {
                 tt_procinfo pi;
@@ -408,7 +401,6 @@ static bool only_service_hosts_left(void)
             }
         }
     }
-    closedir(d);
     return any && !other;
 }
 
