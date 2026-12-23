@@ -2319,6 +2319,7 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
 void tt_user32::erase_now(HWND h) { update_now(tt_window_get(h), RDW_ERASENOW_ | RDW_NOCHILDREN_); }
 static void update_now_batched(tt_window *w, UINT f)
 {
+    tt::UnwindUndo on_unwind(nullptr, [](void *) { tt_gdi_defer(false); });   /* a jump out of WM_PAINT: nothing the thread drew later appeared */
     tt_gdi_defer(true);
     update_now(w, f);
     tt_gdi_defer(false);
