@@ -9290,3 +9290,8 @@ src/process_suspend.cpp        ^test_stack_growth_1440\b
 src/unixlib.dynlist            ^test_stack_growth_1440\b
 src/kernel32_vm.cpp            ^test_stack_growth_1440\b
 tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/mshtml_xhr.cpp             ^test_mshtml_https_1440\b
+src/mshtml_dom.cpp             ^test_mshtml_https_1440\b
+src/http.cpp                   ^test_mshtml_https_1440\b
+tests/http_server.py           ^test_mshtml_https_1440\b
+tests/test_mshtml_https_1440.c ^test_mshtml_https_1440\b
