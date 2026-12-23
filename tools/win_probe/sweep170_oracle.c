@@ -444,7 +444,13 @@ static HRESULT WINAPI f_vend(IBaseFilter *i, LPWSTR *s) { HERE; (void)i; (void)s
 static IBaseFilterVtbl f_vt = { f_qi, f_ref, f_ref, f_id, f_stop, f_pause, f_run, f_state, f_setc, f_getc, f_enum, f_find, f_info, f_join, f_vend };
 static HRESULT WINAPI pn_qi(IPin *i, REFIID r, void **o) { HERE; *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &T_IPin)) return E_NOINTERFACE; *o = i; return S_OK; }
 static ULONG WINAPI pn_ref(IPin *i) { HERE; (void)i; return 2; }
-static HRESULT WINAPI pn_conn(IPin *i, IPin *to, const AM_MEDIA_TYPE *mt) { HERE; HRESULT hr; (void)mt; f1.to = to; hr = IPin_ReceiveConnection(to, i, &f1.mt); if (FAILED(hr)) f1.to = NULL; else IPin_AddRef(to); return hr; }
+static void f_alloc(IPin *to)       /* every output pin settles the allocator; without one amstream's pin ends in an access violation at RUN */
+{
+    static const GUID mip = { 0x56a8689d, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } }; void *m = NULL, *a = NULL; LONG want[4] = { 4, 8820, 1, 0 }, got[4];
+    if (SUCCEEDED(IPin_QueryInterface(to, &mip, &m)) && SUCCEEDED(VT(m, 3, void **)(m, &a)) && a) { VT(a, 3, LONG *, LONG *)(a, want, got); VT(m, 4, void *, BOOL)(m, a, FALSE); }
+    REL(a); REL(m);
+}
+static HRESULT WINAPI pn_conn(IPin *i, IPin *to, const AM_MEDIA_TYPE *mt) { HERE; HRESULT hr; (void)mt; f1.to = to; hr = IPin_ReceiveConnection(to, i, &f1.mt); if (FAILED(hr)) f1.to = NULL; else { IPin_AddRef(to); f_alloc(to); } return hr; }
 static HRESULT WINAPI pn_recv(IPin *i, IPin *from, const AM_MEDIA_TYPE *mt) { HERE; (void)i; (void)from; (void)mt; return E_NOTIMPL; }
 static HRESULT WINAPI pn_disc(IPin *i) { HERE; (void)i; f1.to = NULL; return S_OK; }
 static HRESULT WINAPI pn_to(IPin *i, IPin **o) { HERE; (void)i; *o = f1.to; if (f1.to) IPin_AddRef(f1.to); return f1.to ? S_OK : VFW_E_NOT_CONNECTED; }
@@ -595,17 +601,17 @@ static const Group groups[] = { { "wait", grp_wm, 0, 0, 40000 }, { "wait", grp_s
 /* ==== MFPlay and media engine: Shutdown and the last Release while a callback of the program is busy ====
  * callback=creator|other thread; message: what a callback that sends one to the creating thread got (answered, not in 3 s);
  * during, after: a further callback began while the call ran, or within 0.7 s after it; let_go: the callback object has only our
- * reference left when the call returns, and 0.7 s later */
+ * reference left when the call returns, 0.7 s later, and at the end (3 s more after a last Release of the engine) */
 static int e_free, e_cls; static void *volatile e_p; static volatile LONG e_mode, e_in, e_type, e_own, e_other, e_msg, e_after, e_late, e_during, e_ref = 1; static HANDLE e_done;
 enum { M_COUNT, M_SLOW, M_SEND, M_CALL };
 static LONGLONG e_op(int release) { void *p = e_p; if (release) return ((ULONG (WINAPI *)(void *))(*(void ***)p)[2])(p); return e_cls ? VT(p, 42)(p) : VT(p, 38)(p); }
 static volatile LONG e_release;
 static void e_event(int type)
-{
+{   /* the engine sends its first event (1001) inside SetSource: only an event on a thread of its own is the busy one */
     int own = GetCurrentThreadId() == q_main; DWORD_PTR r;
     if (own) e_own = 1; else e_other = 1;
     if (e_after) e_late = 1; else if (q_in) e_during = 1;
-    if (e_mode == M_COUNT || InterlockedCompareExchange(&e_in, 1, 0)) return;
+    if (e_mode == M_COUNT || (e_cls && own) || InterlockedCompareExchange(&e_in, 1, 0)) return;
     e_type = type; ran();
     if (e_mode == M_SLOW) Sleep(SLOW);
     else if (e_mode == M_SEND) { Sleep(300); e_msg = SendMessageTimeoutW(q_w, WM_USER + 5, 0, 0, SMTO_NORMAL, 3000, &r) ? 1 : 2; }
@@ -642,10 +648,11 @@ static DWORD WINAPI e_thread(void *p) { (void)p; CoInitializeEx(NULL, COINIT_MUL
 static void grp_busy(int arg)
 {
     static const char *const n[] = { "slow_callback", "callback_sends_a_message", "idle", "from_the_callback", "from_another_thread_during_a_slow_callback", "events_not_fetched" };
+    static const char *const m[] = { "slow_callback_on_its_thread", "callback_on_its_thread_sends_a_message", "", "from_the_callback_on_its_thread", "from_another_thread_during_a_slow_callback_on_its_thread" };
     int k, sta, rel; e_cls = arg == 2; e_free = arg == 1;
-    for (k = 0; k < 6; k++) for (rel = 0; rel < 2; rel++) for (sta = 1; sta >= 0; sta--) {
-        HRESULT hr; void *p = NULL; DWORD t; int ok = 1, left; LONG ref;
-        if (!CASE("%s.%s.%s.%s", e_cls ? "IMFMediaEngine" : arg ? "IMFPMediaPlayer.FREE_THREADED_CALLBACK" : "IMFPMediaPlayer.no_flag", rel ? "last_Release" : "Shutdown", n[k], sta ? "STA" : "MTA")) continue;
+    for (k = 0; k < 6 - e_cls; k++) for (rel = 0; rel < 2; rel++) for (sta = 1; sta >= 0; sta--) {
+        HRESULT hr; void *p = NULL; DWORD t; int ok = 1, left, later; LONG ref; LONGLONG rest = 0;
+        if (!CASE("%s.%s.%s.%s", e_cls ? "IMFMediaEngine" : arg ? "IMFPMediaPlayer.FREE_THREADED_CALLBACK" : "IMFPMediaPlayer.no_flag", rel ? "last_Release" : "Shutdown", e_cls && k != 2 ? m[k] : n[k], sta ? "STA" : "MTA")) continue;
         begin(sta); hr = mfs(); e_release = rel; e_done = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (SUCCEEDED(hr)) hr = e_make(&p);
         e_p = p; e_mode = k == 0 || k == 4 ? M_SLOW : k == 1 ? M_SEND : k == 3 ? M_CALL : M_COUNT;
@@ -658,8 +665,9 @@ static void grp_busy(int arg)
         if (ok && k != 3 && k != 4) { TIMED(e_op(rel)); e_after = 1; } else if (ok) { for (t = GetTickCount(); WaitForSingleObject(e_done, 0) && GetTickCount() - t < 6000;) drain(5); while (k == 4 && !e_after && GetTickCount() - t < 6000) drain(5); if (!e_after) ok = 0; }
         ref = e_ref; left = e_mode == M_SEND && e_msg == 0;
         if (!ok) { g_ret = 0; g_exc = 0; g_err = SEED; ROW("NOT_REACHED callback=%s", e_in ? "the call did not come back in 6 s" : "none"); NEXT_PROCESS(); }
-        drain(left ? 3400 : 700);
-        ROWST("callback=%s event=%ld waited=%s sent=%ld com=%ld posted=%ld message=%s during=%ld after=%ld let_go=%d,%d", e_own && e_other ? "both" : e_own ? "creator" : e_other ? "other" : "none", (long)e_type, q_t >= (e_mode == M_SEND ? 200u : 400u) ? "yes" : "no", (long)q_sent, (long)q_com, (long)q_posted, e_msg == 0 ? "-" : e_msg == 1 ? "answered" : "not_in_3_s", (long)e_during, (long)e_late, ref == 1, e_ref == 1);
+        drain(left ? 3400 : 700); later = e_ref == 1;
+        if (e_cls && rel) drain(3000); else if (e_cls) rest = e_op(1);
+        ROWST("callback=%s event=%ld waited=%s sent=%ld com=%ld posted=%ld message=%s during=%ld after=%ld let_go=%d,%d,%d the Release after Shutdown=%ld", e_own && e_other ? "both" : e_own ? "creator" : e_other ? "other" : "none", (long)e_type, q_t >= (e_mode == M_SEND ? 200u : 400u) ? "yes" : "no", (long)q_sent, (long)q_com, (long)q_posted, e_msg == 0 ? "-" : e_msg == 1 ? "answered" : "not_in_3_s", (long)e_during, (long)e_late, ref == 1, later, e_ref == 1, (long)rest);
         NEXT_PROCESS();
     }
 }
@@ -667,7 +675,7 @@ static void grp_busy(int arg)
 static const Group groups[] = { { "busy", grp_busy, 0, 0, 44000 }, { "busy", grp_busy, 1, 0, 44000 } };
 #define SUITE "q1440player"
 #else
-static const Group groups[] = { { "busy", grp_busy, 2, 0, 60000 } };
+static const Group groups[] = { { "busy", grp_busy, 2, 0, 75000 } };
 #define SUITE "q1440engine"
 #endif
 #endif
