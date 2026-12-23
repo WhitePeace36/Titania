@@ -6490,37 +6490,6 @@ void **tt_fls_swap(void **values)
     fls_cur_set((TEB_FLS_DATA_ *)values);
     return (void **)old;
 }
-struct fls_cb_item { fls_cb_t cb; void *val; };
-static size_t fls_snapshot_locked(TEB_FLS_DATA_ *d, fls_cb_item *sbuf, size_t scap, fls_cb_item **heap)
-{
-    size_t n = 0, cap = scap;
-    fls_cb_item *arr = sbuf;
-    *heap = NULL;
-    for (unsigned c = 0; c < FLS_CHUNKS; c++) {
-        void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
-        if (!dc) continue;
-        FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
-        unsigned sz = fls_chunk_size(c);
-        unsigned start = (c == 0) ? 1u : 0u;
-        for (unsigned j = start; j < sz; j++) {
-            void *v = dc[j + 1];
-            if (!v) continue;
-            dc[j + 1] = NULL;
-            void *raw_cb = ch ? ch->callbacks[j].callback : NULL;
-            if (!raw_cb || raw_cb == (void *)~(ULONG_PTR)0 || raw_cb == (void *)FLS_CB_FREEING_) continue;
-            if (n == cap) {
-                size_t ncap = cap * 2;
-                fls_cb_item *na = (fls_cb_item *)(*heap ? realloc(*heap, ncap * sizeof *na) : malloc(ncap * sizeof *na));
-                if (!na) break;
-                if (!*heap) memcpy(na, sbuf, n * sizeof *na);
-                *heap = arr = na;
-                cap = ncap;
-            }
-            arr[n++] = { (fls_cb_t)raw_cb, v };
-        }
-    }
-    return n;
-}
 static void fls_unlink_locked(TEB_FLS_DATA_ *d)
 {
     for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
@@ -6532,24 +6501,36 @@ static void fls_unlink_locked(TEB_FLS_DATA_ *d)
         }
     }
 }
-/* RtlProcessFlsData(teb_fls_data, flags): bit 0 = unlink from global list (preserving entry Flink/Blink)
- * and run FLS callbacks; bit 1 = unlink (if still linked) and free data chunks and TEB_FLS_DATA. */
+/* RtlProcessFlsData(teb_fls_data, flags): bit 0 = run FLS callbacks and unlink from global list
+ * (preserving entry Flink/Blink); bit 1 = unlink (if still linked) and free data chunks and TEB_FLS_DATA. */
 static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
 {
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)teb_fls_data;
     if (!d) return;
     if (flags & 1) {
-        fls_cb_item sbuf[64], *heap = NULL;
-        size_t n = 0;
         pthread_mutex_lock(&tls_lock);
+        /* one pass upwards, each slot read at its turn: a value a callback sets in a higher slot gets its callback too, one in
+         * a lower slot does not (26100: q1440.fls.callback_sets_other_slot.*). Unlinked only after it: an FlsFree meanwhile
+         * must find the values that are still to come, or the slot's next owner gets them (wave_847) */
+        for (unsigned c = 0; c < FLS_CHUNKS; c++) {
+            void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
+            if (!dc) continue;
+            FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
+            for (unsigned j = c == 0, sz = fls_chunk_size(c); j < sz; j++) {
+                void *v = dc[j + 1];
+                if (!v) continue;
+                dc[j + 1] = NULL;
+                void *cb = ch ? ch->callbacks[j].callback : NULL;
+                if (!cb || cb == (void *)~(ULONG_PTR)0 || cb == (void *)FLS_CB_FREEING_) continue;
+                pthread_mutex_unlock(&tls_lock);
+                ((fls_cb_t)cb)(v);
+                pthread_mutex_lock(&tls_lock);
+            }
+        }
         pthread_mutex_lock(&fls_list_lock);
         fls_unlink_locked(d);
-        n = fls_snapshot_locked(d, sbuf, 64, &heap);
         pthread_mutex_unlock(&fls_list_lock);
         pthread_mutex_unlock(&tls_lock);
-        fls_cb_item *items = heap ? heap : sbuf;
-        for (size_t k = 0; k < n; k++) items[k].cb(items[k].val);
-        free(heap);
     }
     if (flags & 2) {
         pthread_mutex_lock(&fls_list_lock);
