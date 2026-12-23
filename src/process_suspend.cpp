@@ -395,6 +395,9 @@ static bool at_syscall(void *uc, uintptr_t *caller)
 #endif
     return true;
 }
+#ifdef __x86_64__
+extern "C" bool tt_seh_leaving(uintptr_t pc);   /* seh.cpp */
+#endif
 /* true: do not stop here, the suspender asks again */
 static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 45 (x86-64) */
 static unsigned susp_host_entry_stops __attribute__((unused));       /* test hook op 42 arg 1 (x86-64) */
@@ -402,6 +405,9 @@ static bool pc_no_stop(void *uc)
 {
     const nostop_tab *ns = nostop_snapshot();
     uintptr_t pc = UC_PC(uc), caller;
+#ifdef __x86_64__
+    if (tt_seh_leaving(pc)) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
+#endif
     /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
      * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
      * modules; stopped there, the thread kept that lock and the suspender's next dlopen waited for good).
@@ -1027,6 +1033,11 @@ struct alignas(16) pe_ctx16 { CONTEXT c; };
 struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra, orig_slot; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
 enum { PE_RECS = 16 };
 static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
+/* The thread armed a record since it last looked. A raise, an unwind and a longjmp leave the call without a return to its slot:
+ * seh.cpp looks before each step into the program, and in tt_seh_leaving's instructions, where no thread is stopped. (Bug: a
+ * context set while the thread was inside a raise was never applied, or the search for a handler read the trampoline as a return
+ * address and the program ended.) */
+__thread uint8_t tt_pe_new;
 static bool pe_rec_take(pe_rec *r, uint32_t v, uint32_t to) { return __atomic_compare_exchange_n(&r->state, &v, (v & ~3u) | to, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
 /* the record pending at slot (which holds tt_pe_ret_tramp), or -1 */
 static int pe_rec_at(const uintptr_t *slot)
@@ -1358,6 +1369,7 @@ static void pe_arm(tt_thread *t, void *uc)
             memcpy(&r->set.c, sctx, sizeof r->set.c);
             if (t->susp_ymm & 2) { memcpy(r->ymmh, t->susp_ymmh, 256); r->ymm = 1; }
             __atomic_store_n(&r->state, (v & ~3u) | 2, __ATOMIC_RELEASE);
+            tt_pe_new = 1;
         }
         return;
     }
@@ -1377,7 +1389,37 @@ static void pe_arm(tt_thread *t, void *uc)
     if (r->ymm) memcpy(r->ymmh, t->susp_ymmh, 256);
     *slot = (uintptr_t)tt_pe_ret_tramp;
     __atomic_store_n(&r->state, (gen & ~3u) | 2, __ATOMIC_RELEASE);
+    tt_pe_new = 1;
 }
+#ifdef __x86_64__
+/* what tt_pe_ret_tramp, read at slot, stands for */
+extern "C" uintptr_t tt_pe_real_return(uintptr_t slot)
+{
+    int i = pe_rec_at((const uintptr_t *)slot);
+    return i < 0 ? (uintptr_t)tt_pe_ret_tramp : pe_recs[i].ra;
+}
+/* The context pending at the return of the call this thread is in, which will not come: into *c (ymmh: *ymm). The slot; 0: none */
+extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm)
+{
+    tt_pe_new = 0;
+    pe_walk w = {};
+    w.started = true;
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    if (sigsetjmp(jb, 0) == 0) { tt_unwind_guard = &jb; _Unwind_Backtrace(pe_frame, &w); }   /* (the mask: seh.cpp host_raise_caller) */
+    tt_unwind_guard = outer;
+    int i = w.pend ? pe_rec_at(w.slot) : -1;
+    if (i < 0) return 0;
+    pe_rec *r = &pe_recs[i];
+    uint32_t v = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+    if (!pe_rec_take(r, v, 1)) return 0;
+    memcpy(c, &r->set.c, sizeof *c);
+    if ((*ymm = r->ymm)) memcpy(ymmh, r->ymmh, 256);
+    *w.slot = r->orig_slot;   /* (the program may go on below it) */
+    __atomic_store_n(&r->state, v & ~3u, __ATOMIC_RELEASE);
+    return (uintptr_t)w.slot;
+}
+#endif
 /* From the fault handlers (seh.cpp, seh32.cpp): the ud2 of tt_pe_ret_tramp, reached by the return to the program.
  * The pending context goes into the signal frame. false: none is pending for this return. */
 extern "C" bool tt_pe_ret_apply(void *uc)

@@ -175,13 +175,15 @@ tt_restore_context_asm:
     popfq
     ret
 
-/* void tt_restore_context_iret(CONTEXT *ctx, bool step_at_rip) (SysV: rdi, esi) -- never returns. As
+/* void tt_restore_context_iret(CONTEXT *ctx, bool step_at_rip) (SysV: rdi, esi) -- returns only when a SetThreadContext came first. As
  * tt_restore_context_asm, with the flags: iretq loads TF and RF, so a single step traps after the first instruction
  * at Rip and a hardware execute breakpoint lets that instruction run once. step_at_rip (the caller: only with TF in
  * the context): a popfq of the new flags right before the iretq, whose trap then comes after the iretq, at Rip. */
     .globl tt_restore_context_iret
     .type tt_restore_context_iret, @function
 tt_restore_context_iret:
+    cmpb $0, %fs:tt_pe_new@tpoff       /* (seh.cpp pe_look) */
+    jne 7f
     movq %rdi, %rcx
     movzbl %sil, %r8d                  /* step_at_rip: kept until r8 is loaded */
     testb $15, %cl
@@ -254,6 +256,9 @@ tt_restore_context_iret:
     pushq 16(%rsp)
     popfq
 6:  iretq
+7:  ret
+    .globl tt_restore_context_iret_end
+tt_restore_context_iret_end:
 
 /* Nt{Get,Set}ContextThread and kernel32's Get/SetThreadContext: impl(h, ctx, tt_self_context *self) with the caller's
  * frame in self (titania.h): the non-volatile registers as the call found them, Rsp = the slot of the return address
@@ -1051,17 +1056,8 @@ tt__setjmp:
     .globl tt_longjmp_raw
     .type tt_longjmp_raw, @function
 tt_longjmp_raw:                        /* (seh.cpp tt_longjmp: Winsock records first) */
-    pushq %rbp
-    movq %rsp, %rbp
-    pushq %rcx
-    pushq %rdx
-    andq $-16, %rsp                    /* 16-byte aligned for the SysV call */
-    movq 0x10(%rcx), %rdi
-    call tt_seh_frames_left            /* src/seh.cpp: a running top-level filter call is left */
-    movq -16(%rbp), %rdx
-    movq -8(%rbp), %rcx
-    movq %rbp, %rsp
-    popq %rbp
+    cmpb $0, %fs:tt_pe_new@tpoff       /* (seh.cpp pe_look) */
+    jne 2f
     movl %edx, %eax
     testl %eax, %eax
     jnz 1f
@@ -1088,6 +1084,9 @@ tt_longjmp_raw:                        /* (seh.cpp tt_longjmp: Winsock records f
     movdqu 0xf0(%rcx), %xmm15
     movq 0x10(%rcx), %rsp
     jmp *0x50(%rcx)
+2:  ret
+    .globl tt_longjmp_raw_end
+tt_longjmp_raw_end:
 
 
 
