@@ -310,6 +310,11 @@ static void test_many_heaps(void)
         if (small_locks(h[0]) + small_locks(h[1]) + small_locks(h[2]) + small_locks(h[3]) == before) break;
         for (int k = 0; k < 4; k++) for (int n = 0; n < 600; n++) HeapFree(h[k], 0, HeapAlloc(h[k], 0, 64));
     }
+    looked = looks();
+    for (int r = 0; r < 1000; r++) {   /* (and not at each call of the fifth because two that have one take turns) */
+        HeapFree(h[0], 0, HeapAlloc(h[0], 0, 64)); HeapFree(h[1], 0, HeapAlloc(h[1], 0, 64)); HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
+    }
+    CHECK(looks() - looked <= 2000 / 25, "1000 pairs on a fifth heap between those of two others: %lld looks for heaps that are gone", looks() - looked);
     before = evictions();
     for (int i = 0; i < 500; i++) HeapFree(h[9], 0, HeapAlloc(h[9], 0, 64));
     CHECK(evictions() == before, "a cache given up within 500 pairs");
@@ -417,7 +422,7 @@ static void test_thinned_out(void)
 
 /* the program clears part of a slab's list of free blocks (a stray write): some are lost, none is made up. The list is found
  * by its contents after every second block was freed; another layout has nothing to clear */
-static void test_stray_write(int set)   /* set: it writes ones there, and live blocks look free */
+static void test_stray_write(int set)   /* set: 1 it writes ones there, and live blocks look free; 2 it clears all of the list */
 {
     static struct blocks b, more;
     static BYTE *live[4096];
@@ -425,6 +430,9 @@ static void test_stray_write(int set)   /* set: it writes ones there, and live b
     HANDLE h = slab_heap(48);
     b.heap = more.heap = h; b.size = more.size = 48; b.n = 4096; more.n = 700;
     alloc_n(&b);
+    unsigned first = 0xFFFF, last = 0;   /* where in a slab its blocks start */
+    for (int i = 0; i < b.n; i++) { unsigned at = LOWORD(b.p[i]); if (at < first) first = at; if (at > last) last = at; }
+    if (set == 2) for (int i = 0; i < 2000 && LOWORD(HeapAlloc(h, 0, 48)) != last; i++) {}   /* no other slab has room */
     BYTE *slab = (BYTE *)((ULONG_PTR)b.p[2000] & ~(ULONG_PTR)0xFFFF);
     for (int i = 0; i < b.n; i++) {
         memset(b.p[i], 0xFF, 48);
@@ -433,12 +441,21 @@ static void test_stray_write(int set)   /* set: it writes ones there, and live b
     }
     HeapCompact(h, 0);
     for (int i = 0; i + 16 <= 384 && !lost; i += 4)
-        if (is_all(slab + i, 0, 16, 0x55) || is_all(slab + i, 0, 16, 0xAA)) { memset(slab + i + 4, set ? 0xFF : 0, 8); lost = 1; }
+        if (is_all(slab + i, 0, 16, 0x55) || is_all(slab + i, 0, 16, 0xAA)) {
+            if (set < 2) memset(slab + i + 4, set ? 0xFF : 0, 8);
+            else memset(slab + i, 0, (last - first) / 64 / 8 + 1);
+            lost = 1;
+        }
     alloc_n(&more);
-    for (int i = 0; i < more.n; i++) if (more.p[i]) memset(more.p[i], 0x22, 48);
     int bad = 0;
+    for (int i = 0; i < more.n; i++) {
+        if (!more.p[i] || LOWORD(more.p[i]) < first || LOWORD(more.p[i]) > last) bad++;
+        else memset(more.p[i], 0x22, 48);
+    }
+    CHECK(!bad, "%d new blocks are not in a slab after a stray write", bad);
+    bad = 0;
     for (int i = 0; i < n; i++) bad += !is_all(live[i], 0, 48, 0xFF);
-    CHECK(!bad, "%d live blocks overwritten by new ones after a stray write of %s", bad, set ? "ones" : "zeros");
+    CHECK(!bad, "%d live blocks overwritten by new ones after a stray write of %s", bad, set == 1 ? "ones" : "zeros");
     HeapDestroy(h);
 }
 
@@ -557,6 +574,32 @@ static void test_locked_and_terminated(void)
     CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
 }
 
+/* the word before a block that the program overwrites while HeapFree waits for a HeapLock: the block is none any more */
+static DWORD WINAPI free_waiting(void *p)
+{
+    SetEvent(g_step[0]);
+    WaitForSingleObject(g_step[1], INFINITE);
+    SetLastError(0);
+    return HeapFree(GetProcessHeap(), 0, p) ? 0 : GetLastError();
+}
+static void test_overwritten_while_waiting(void)
+{
+    HANDLE h = GetProcessHeap();
+    SIZE_T *p = HeapAlloc(h, 0, 48), word = p[-1];
+    DWORD err = 1;
+    HANDLE t = CreateThread(NULL, 0, free_waiting, p, 0, NULL);
+    WaitForSingleObject(g_step[0], INFINITE);
+    HeapLock(h);
+    SetEvent(g_step[1]);
+    CHECK(WaitForSingleObject(t, 50) == WAIT_TIMEOUT, "HeapFree does not wait for HeapLock");
+    p[-1] = 0x5A5A;
+    HeapUnlock(h);
+    WaitForSingleObject(t, INFINITE); GetExitCodeThread(t, &err); CloseHandle(t);
+    CHECK(err == ERROR_INVALID_PARAMETER && p[-1] == 0x5A5A, "HeapFree of an overwritten block: %lu, the word is %#llx now", err, (unsigned long long)p[-1]);
+    p[-1] = word;
+    CHECK(HeapFree(h, 0, p) == (err != 0), "HeapFree of the repaired block");
+}
+
 /* HeapUnlock does not touch the heap once another thread can have the lock: that one destroys it. Slabs that emptied
  * during the HeapLock gave it much to do afterwards */
 static HANDLE g_doomed;
@@ -609,9 +652,9 @@ static void test_join_then_walk(void)
     }
     CHECK(HeapDestroy(h), "HeapDestroy");
 }
-/* the same megabytes freed and allocated in turn, as a game does it every frame: they do not go back to the system each time.
- * They do when that is over */
-static SIZE_T committed_mb(void)
+/* what a game allocates and frees every frame: a megabyte of it does not go back to the system each time. However much it was,
+ * no call has much to give back, and next to nothing stays */
+static SIZE_T committed_kb(void)
 {
     MEMORY_BASIC_INFORMATION m;
     SIZE_T n = 0;
@@ -619,7 +662,7 @@ static SIZE_T committed_mb(void)
         if (m.State == MEM_COMMIT && m.Type == MEM_PRIVATE) n += m.RegionSize;
         if ((BYTE *)m.BaseAddress + m.RegionSize < a) break;
     }
-    return n >> 20;
+    return n >> 10;
 }
 static DWORD faults(void)
 {
@@ -627,35 +670,76 @@ static DWORD faults(void)
     CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c), "GetProcessMemoryInfo");
     return c.PageFaultCount;
 }
+static void frames(HANDLE h, int size, int count, int rounds)   /* size 0: 1 to 2 KB */
+{
+    for (int r = 0; r < rounds; r++) {
+        for (int i = 0; i < count; i++) { g_block[i] = HeapAlloc(h, 0, size ? size : 1024 + i * 37 % 1024); memset(g_block[i], 1, 1024); }
+        for (int i = 0; i < count; i++) HeapFree(h, 0, g_block[i * 5003 % count]);
+    }
+}
+static SIZE_T memory(void)   /* pages in use */
+{
+    PROCESS_MEMORY_COUNTERS c = { sizeof c };
+    CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c), "GetProcessMemoryInfo");
+    return c.PagefileUsage;
+}
+/* (after each call) the most that went back to the system at once */
+static SIZE_T g_had, g_most;
+static void look_back(void) { SIZE_T n = memory(); if (n < g_had && g_had - n > g_most) g_most = g_had - n; g_had = n; }
+static int free_kb(void) { MEMORYSTATUSEX m = { sizeof m }; GlobalMemoryStatusEx(&m); return (int)(m.ullAvailVirtual >> 10); }
 static void test_every_frame(void)
 {
     enum { COUNT = 8192 };
     HANDLE h = slab_heap(48);
-    SIZE_T before = committed_mb(), after;
-    DWORD f = 0;
-    for (int r = 0; r < 12; r++) {
-        if (r == 4) f = faults();
-        for (int i = 0; i < COUNT; i++) { g_block[i] = HeapAlloc(h, 0, 1024 + i * 37 % 1024); g_block[i][0] = 1; }
-        for (int i = 0; i < COUNT; i++) HeapFree(h, 0, g_block[i * 5003 % COUNT]);
-    }
+    SIZE_T before = committed_kb();
+    int room = free_kb();
+    frames(h, 0, 512, 4);
+    DWORD f = faults();
+    frames(h, 0, 512, 8);
     f = faults() - f;
-    CHECK(f <= 8 * COUNT / 50, "8 rounds with 8192 blocks of 1 to 2 KB took %lu page faults", f);
-    for (int k = 0; k < 2; k++) {   /* (in the first second it still served) */
+    CHECK(f <= 8 * 512 / 50, "8 rounds with 512 blocks of 1 to 2 KB took %lu page faults", f);
+    frames(h, 2048, COUNT, 3);
+    int one = (int)(committed_kb() - before);
+    frames(h, 0, COUNT, 11);
+    int ten = (int)(committed_kb() - before);
+    for (int i = 0; i < COUNT; i++) memset(g_block[i] = HeapAlloc(h, 0, 1024 + i * 37 % 1024), 1, 1024);
+    g_had = memory();
+    for (int i = 0; i < COUNT; i++) { HeapFree(h, 0, g_block[i * 5003 % COUNT]); if (i % 8 == 7 || i >= COUNT - 1024) look_back(); }   /* (each call where the slabs empty, eight before that) */
+    for (int k = 0; k < 2; k++) {   /* and later, when it does something else (bug: one call gave back all that was not used for a second) */
         Sleep(1100);
-        for (int i = 0; i < 64; i++) g_block[i] = HeapAlloc(h, 0, 16000);
-        for (int i = 0; i < 64; i++) HeapFree(h, 0, g_block[i]);
+        for (int i = 0; i < 64; i++) { g_block[i] = HeapAlloc(h, 0, 16000); look_back(); }
+        for (int i = 0; i < 64; i++) { HeapFree(h, 0, g_block[i]); look_back(); }
     }
-    after = committed_mb();
-    CHECK(after <= before + 5, "%d MB kept 2 seconds after 12 MB were freed", (int)(after - before));
-    for (int r = 0; r < 3; r++) {
-        for (int i = 0; i < COUNT; i++) g_block[i] = HeapAlloc(h, 0, 1024 + i * 37 % 1024);
-        for (int i = 0; i < COUNT; i++) HeapFree(h, 0, g_block[i]);
-    }
-    CHECK(committed_mb() > before + 8, "it learns again");
+    int kept = (int)(committed_kb() - before);
+    room -= free_kb();
+    /* (2624 KB when each heap had a reserve of 2 MB and threads kept less) */
+    CHECK(one <= 2624 + 2048, "%d KB of memory are kept when all blocks of one size are freed", one);
+    CHECK(ten <= 2624 + 3072 && kept <= 2624 + 3072, "%d KB of memory are kept when all blocks of ten sizes are freed, and later %d", ten, kept);
+    CHECK(room <= 6144, "%d KB of address space are kept", room);
+    CHECK(g_most <= 1 << 20, "one call gave %d KB back to the system", (int)(g_most >> 10));
     HeapCompact(h, 0);
-    after = committed_mb();
-    CHECK(after <= before + 3, "%d MB kept after HeapCompact", (int)(after - before));
-    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+    int after = (int)(committed_kb() - before);
+    CHECK(after <= 3072, "%d KB kept after HeapCompact", after);
+    CHECK(HeapValidate(h, 0, NULL), "the heap");
+    frames(h, 2048, COUNT, 1);
+    if (sizeof(void *) == 4) {   /* the address space is full: what is kept goes before an allocation fails */
+        static void *hold[8192];
+        int n = 0, got = 0;
+        for (SIZE_T size = 512 << 20; size >= 65536; size /= 2)
+            while (n < 8192 && (hold[n] = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS))) n++;
+        while (got < 200 && (g_block[got] = HeapAlloc(h, 0, 60000))) got++;
+        for (int i = 0; i < got; i++) HeapFree(h, 0, g_block[i]);
+        while (n) VirtualFree(hold[--n], 0, MEM_RELEASE);
+        CHECK(got >= 24, "%d blocks of 60000 bytes when 2 MB are kept and nothing else is free", got);
+    }
+    frames(h, 2048, COUNT, 1);
+    /* what is kept of one heap's memory is no other one's before it is zero again: nobody has had a new heap's blocks */
+    HANDLE other = slab_heap(48);
+    for (int i = 0; i < 512; i++) {
+        BYTE *p = HeapAlloc(other, 0, 2000);
+        CHECK(p && is_all(p, 0, 2000, 0), "block %d of a new heap is not zero", i);
+    }
+    CHECK(HeapDestroy(other) && HeapDestroy(h), "HeapDestroy");
 }
 
 /* ---- run as "free" with TITANIA_VM_TEST=pause: VirtualFree waits 200 ms before it frees the pages of a large range, beside its
@@ -720,20 +804,26 @@ int main(int argc, char **argv)
         printf(g_fail ? "TEST_HEAP_THREADS_1440 FREE FAILED (%d)\n" : "TEST_HEAP_THREADS_1440 FREE OK\n", g_fail);
         return g_fail != 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "frames")) {
+        test_every_frame();
+        printf(g_fail ? "TEST_HEAP_THREADS_1440 FRAMES FAILED (%d)\n" : "TEST_HEAP_THREADS_1440 FRAMES OK\n", g_fail);
+        return g_fail != 0;
+    }
     test_private();
     test_many_live();
     test_many_heaps();
     test_free_in_disorder();
     test_stray_write(0);
     test_stray_write(1);
+    test_stray_write(2);
     test_idle_threads();
     test_thinned_out();
-    test_every_frame();
     test_join_then_walk();
     test_many_threads();
     test_walk_beside(0);
     test_walk_beside(1);
     test_locked_and_terminated();
+    test_overwritten_while_waiting();
     test_unlock_then_destroy();   /* (last: its failure is a crash) */
     if (g_fail) { printf("TEST_HEAP_THREADS_1440 FAILED (%d)\n", g_fail); return 1; }
     printf("TEST_HEAP_THREADS_1440 OK\n");

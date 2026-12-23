@@ -531,8 +531,8 @@ static inline xh_held xh_enter(xheap *h)
     pthread_mutex_lock(&h->lock);
     return XH_LOCK;
 }
-static __attribute__((noinline, cold)) lfh_slab *lfh_pool_slabs(lfh_state *lfh, lfh_slab *dead);
-static void lfh_unmap_slabs(lfh_slab *dead);
+static __attribute__((noinline, cold)) void lfh_free_slabs(lfh_slab *dead);
+static void *xh_map(size_t size, DWORD type, DWORD prot);
 static __attribute__((noinline, cold)) void xh_free_dead(xseg *s)
 {
     while (s) {
@@ -546,10 +546,10 @@ static __attribute__((noinline, cold)) void xh_leave_dead(xheap *h)
     xseg *dead = h->dead_segs;
     lfh_slab *dead_lfh = h->dead_lfh_slabs;
     h->dead_segs = NULL;
-    if (dead_lfh) { h->dead_lfh_slabs = NULL; dead_lfh = lfh_pool_slabs(h->lfh, dead_lfh); }
+    h->dead_lfh_slabs = NULL;
     pthread_mutex_unlock(&h->lock);   /* (nothing of the heap is touched after it: tt_HeapUnlock) */
     xh_free_dead(dead);
-    lfh_unmap_slabs(dead_lfh);
+    lfh_free_slabs(dead_lfh);
 }
 static inline void xh_leave(xheap *h, xh_held taken)
 {
@@ -736,16 +736,16 @@ static xchunk *xh_grow(xheap *h, size_t need)
     xseg *s = NULL;
     size_t commit_sz = sz;
     if (h->is_process) {
-        s = (xseg *)tt_virtual_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags), &err);
+        s = (xseg *)xh_map(sz, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags));
         if (!s && sz > min_sz) {
             sz = min_sz; commit_sz = sz;
-            s = (xseg *)tt_virtual_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags), &err);
+            s = (xseg *)xh_map(sz, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags));
         }
     } else {
-        s = (xseg *)tt_virtual_alloc(NULL, sz, MEM_RESERVE, xh_prot(h->flags), &err);
+        s = (xseg *)xh_map(sz, MEM_RESERVE, xh_prot(h->flags));
         if (!s && sz > min_sz) {
             sz = min_sz;
-            s = (xseg *)tt_virtual_alloc(NULL, sz, MEM_RESERVE, xh_prot(h->flags), &err);
+            s = (xseg *)xh_map(sz, MEM_RESERVE, xh_prot(h->flags));
         }
         if (s) {
             commit_sz = 0x1000 + ((need + 0xFFFu) & ~(size_t)0xFFFu);
@@ -1218,6 +1218,7 @@ struct lfh_slab {
     uint32_t cap;          /* payload capacity per slot (16..16384) */
     uint32_t stride;       /* LFH_SLOT_HDR + cap (multiple of 16) */
     uint32_t capacity;     /* total slots in this 64 KiB slab */
+    unsigned gen;          /* the heap's number */
     /* Lock-mutated state on a separate cache line so slow-path ops do not false-share with lfh_free/HeapReAlloc. */
     alignas(64) lfh_slab *next_avail;  /* doubly-linked avail list (under cls->lock) or dead list */
     lfh_slab *prev_avail;
@@ -1226,7 +1227,8 @@ struct lfh_slab {
     uint32_t bump;         /* next never-used OS-zeroed slot index (0..capacity) */
     uint32_t used;         /* slots handed out (live + in a thread's cache or a magazine) */
     bool in_avail;
-    bool dirty;            /* reused from the empty-slab pool: never-used slots are not zero */
+    bool dirty;            /* it was in the heap before: never-used slots are not zero */
+    bool exec;             /* HEAP_CREATE_ENABLE_EXECUTE: not for the reserve */
     size_t free_map[LFH_SLAB_SIZE / 32 / (8 * sizeof(size_t))];   /* the free slots below bump: bump - used of them */
 };
 static const uint32_t LFH_MAP_BITS = 8 * sizeof(size_t), LFH_MAP_WORDS = LFH_SLAB_SIZE / 32 / LFH_MAP_BITS;
@@ -1254,10 +1256,6 @@ struct lfh_state {
     pthread_mutex_t slabs_lock;
     lfh_slab *slabs_head;
     lfh_slab *slabs_tail;
-    lfh_slab *pool;        /* empty slabs kept for reuse (slabs_lock), linked by next_avail */
-    uint32_t npool, pool_max;   /* how many it holds, and may hold (lfh_pool_slabs) */
-    uint32_t pool_low, pool_gone;   /* since pool_at: the fewest it held, and how many had no room in it */
-    uint64_t pool_at;      /* 100 ns */
     lfh_slab **slab_set;   /* host-side open-addressed active-slab table (slabs_lock, unforgeable O(1) lookup) */
     uint32_t slab_set_cap; /* power of 2 */
     uint32_t slab_set_len;
@@ -1266,8 +1264,7 @@ struct lfh_state {
     bool kept_empty;       /* there are slabs that emptied during a HeapLock (slabs_lock) */
     lfh_class cls[LFH_NCLASSES];
 };
-static const uint32_t LFH_POOL_MIN = 32, LFH_POOL_MAX = TT_64 ? 8192 : 512;   /* slabs: 2 MiB, and 512 or (i386) 32 */
-static const uint64_t LFH_POOL_TIME = 10000000;   /* 1 s */
+static const uint32_t LFH_RESERVE = 32;   /* 2 MiB */
 static const uint32_t LFH_DEPOT_CLASS = 64, LFH_DEPOT_ALL = 128;   /* slabs that the magazines of a class's depot, and of all of the heap's, may keep: 8 MiB */
 
 static inline uint32_t lfh_slab_hash(const lfh_slab *s, uint32_t mask)
@@ -1480,7 +1477,9 @@ static __thread lfh_tcache *lfh_tc_p;                   /* the process heap's */
 struct lfh_tc_ref { unsigned gen; lfh_tcache *tc; };    /* gen: the number of the heap it is for, 0: none */
 static __thread lfh_tc_ref lfh_tc_priv[LFH_TC_PRIV];    /* the private heaps', last used first */
 static __thread unsigned lfh_tc_misses;                 /* calls in a row for a heap without one */
-static unsigned lfh_tc_evictions, lfh_tc_looks;         /* TitaniaHeapTest */
+static __thread unsigned lfh_tc_turn;                   /* such calls, in a row or not, since a place was given or got free */
+static bool lfh_tc_counts;                              /* TitaniaHeapTest asked for the two */
+static unsigned lfh_tc_evictions, lfh_tc_looks;
 static __thread uint32_t lfh_tc_grown;                  /* bytes the magazines of all of them may hold above their first size */
 static pthread_key_t lfh_tc_key;
 static pthread_once_t lfh_tc_once = PTHREAD_ONCE_INIT;
@@ -1521,21 +1520,22 @@ static lfh_tcache *lfh_tc_have(const xheap *h)
     for (const lfh_tc_ref &r : lfh_tc_priv) if (r.gen == h->gen) return r.tc;
     return NULL;
 }
-static void lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool heap_locked, bool compact);
+static lfh_slab *lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool heap_locked, bool compact);
 /* a private heap's cache back to it, if it is still there (heaps_lock keeps HeapDestroy out; never the heap's lock: xtc_flush) */
 static void lfh_tc_give_private(lfh_tc_ref r)
 {
     pthread_mutex_lock(&heaps_lock);
     xheap *h = xheap_lookup((HANDLE)r.tc->heap);
-    if (h && h->gen == r.gen) lfh_tc_flush(h, r.tc, true, false, false);
+    lfh_slab *dead = h && h->gen == r.gen ? lfh_tc_flush(h, r.tc, true, false, false) : NULL;
     pthread_mutex_unlock(&heaps_lock);
+    lfh_free_slabs(dead);
     lfh_tc_clear(r.tc);
 }
 static void lfh_tc_thread_end(void *)
 {
     if (lfh_tcache *tc = lfh_tc_p) {
         lfh_tc_p = NULL;
-        lfh_tc_flush(g_process_heap, tc, true, false, false);
+        lfh_free_slabs(lfh_tc_flush(g_process_heap, tc, true, false, false));
         lfh_tc_clear(tc);
         free(tc);
     }
@@ -1579,18 +1579,18 @@ static WINAPI __attribute__((noinline, cold)) lfh_tcache *lfh_tc_make(xheap *h)
 {
     if (lfh_tc_over) return NULL;
     unsigned i;
-    __atomic_fetch_add(&lfh_tc_looks, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(lfh_tc_counts, 0)) __atomic_fetch_add(&lfh_tc_looks, 1, __ATOMIC_RELAXED);
     for (i = 0; i < LFH_TC_PRIV; i++) if (!lfh_tc_priv[i].gen || lfh_tc_orphan(lfh_tc_priv[i])) break;
     if (i == LFH_TC_PRIV) {
         if (lfh_tc_misses < 1024) return NULL;
-        __atomic_fetch_add(&lfh_tc_evictions, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(lfh_tc_counts, 0)) __atomic_fetch_add(&lfh_tc_evictions, 1, __ATOMIC_RELAXED);
         i--;
     }
     lfh_tc_ref r = lfh_tc_priv[i];
     if (r.gen) lfh_tc_give_private(r);
     if (!r.tc && !(r.tc = lfh_tc_new())) return NULL;
     r.gen = h->gen; r.tc->heap = h;
-    lfh_tc_misses = 0;
+    lfh_tc_misses = lfh_tc_turn = 0;
     if (xh_tcache *t = xtc_p) xtc_flush(t);   /* chunks of a heap without slabs: the thread has moved on (this one's are slots from now on) */
     memmove(&lfh_tc_priv[1], &lfh_tc_priv[0], i * sizeof lfh_tc_priv[0]);
     lfh_tc_priv[0] = r;
@@ -1608,7 +1608,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) lfh_tcache *lfh_tc_switch(xheap 
             return r.tc;
         }
     }
-    lfh_tc_misses++;
+    lfh_tc_misses++; lfh_tc_turn++;
     return lfh_tc_make(h);
 }
 /* NULL: it has none. A thread with many heaps comes here with every call: whether the other heaps are still there and a new
@@ -1618,52 +1618,56 @@ static TT_AI lfh_tcache *lfh_tc_private(xheap *h)
     unsigned g = h->gen;
     if (__builtin_expect(lfh_tc_priv[0].gen == g, 1)) return lfh_tc_priv[0].tc;
     static_assert(LFH_TC_PRIV == 4);
-    if (lfh_tc_priv[1].gen != g && lfh_tc_priv[2].gen != g && lfh_tc_priv[3].gen != g && (lfh_tc_misses & 63)) { lfh_tc_misses++; return NULL; }
+    if (lfh_tc_priv[1].gen != g && lfh_tc_priv[2].gen != g && lfh_tc_priv[3].gen != g && (lfh_tc_turn & 63)) { lfh_tc_misses++; lfh_tc_turn++; return NULL; }
     return lfh_tc_switch(h);
 }
 
-/* Empty slabs go to a pool instead of VirtualFree, as they are: a program that frees and allocates the same blocks every frame
- * maps, unmaps and faults in nothing. It holds 32 at first, so what a program frees once goes back at once. It may hold one more
- * for each slab that had to be mapped soon after one had no room in it (bug: 8192 blocks of 1 to 2 KB freed and allocated in
- * turn cost 2000 to 3000 cycles each, in the kernel), and those that nobody took for a second go back.
- * Returns the ones without room, to be freed when no lock is held. */
-static lfh_slab *lfh_pool_take_locked(lfh_state *lfh)
+/* The reserve: the last few slabs that emptied, of all heaps, as they are. A program that frees and allocates the same blocks every
+ * frame maps, unmaps and faults in nothing for them. What has no room in it goes back to the system at once, so no later call has
+ * much to do and next to nothing stays */
+static pthread_mutex_t lfh_reserve_lock = PTHREAD_MUTEX_INITIALIZER;   /* (nothing else is locked under it) */
+static lfh_slab *lfh_reserve;   /* linked by next_avail */
+static uint32_t lfh_nreserve;
+static lfh_slab *lfh_reserve_take(void)
 {
-    lfh_slab *s = lfh->pool;
-    if (!s) return NULL;
-    __atomic_store_n(&lfh->pool, s->next_avail, __ATOMIC_RELAXED);
-    __atomic_store_n(&lfh->npool, lfh->npool - 1, __ATOMIC_RELAXED);
-    lfh->pool_low = std::min(lfh->pool_low, lfh->npool);
+    if (!__atomic_load_n(&lfh_reserve, __ATOMIC_RELAXED)) return NULL;
+    pthread_mutex_lock(&lfh_reserve_lock);
+    lfh_slab *s = lfh_reserve;
+    if (s) { __atomic_store_n(&lfh_reserve, s->next_avail, __ATOMIC_RELAXED); lfh_nreserve--; }
+    pthread_mutex_unlock(&lfh_reserve_lock);
     return s;
 }
-static __attribute__((noinline, cold)) lfh_slab *lfh_pool_slabs(lfh_state *lfh, lfh_slab *dead)
+/* slabs that no heap has any more, when no lock is held: into the reserve or back to the system */
+static __attribute__((noinline, cold)) void lfh_free_slabs(lfh_slab *dead)
 {
     lfh_slab *out = NULL;
-    const uint64_t now = tt_monotonic_100ns();
-    pthread_mutex_lock(&lfh->slabs_lock);
-    const bool over = now - lfh->pool_at > LFH_POOL_TIME;
-    if (over) {
-        lfh->pool_max = std::max(lfh->pool_max - std::min(lfh->pool_low, lfh->pool_max), LFH_POOL_MIN);
-        lfh->pool_gone = 0;
-        lfh->pool_at = now;
-    }
+    if (!dead) return;
+    pthread_mutex_lock(&lfh_reserve_lock);
     for (lfh_slab *next; dead; dead = next) {
         next = dead->next_avail;
-        if (lfh->npool < lfh->pool_max) {
-            dead->next_avail = lfh->pool;
-            __atomic_store_n(&lfh->pool, dead, __ATOMIC_RELAXED);
-            __atomic_store_n(&lfh->npool, lfh->npool + 1, __ATOMIC_RELAXED);
+        if (lfh_nreserve < LFH_RESERVE && !dead->exec) {
             __atomic_store_n(&dead->sig, ~lfh_slab_sig(dead), __ATOMIC_RELEASE);   /* no block of its: a stale pointer is bad, never a glibc chunk */
-        } else { dead->next_avail = out; out = dead; lfh->pool_gone++; }
+            dead->next_avail = lfh_reserve;
+            __atomic_store_n(&lfh_reserve, dead, __ATOMIC_RELAXED);
+            lfh_nreserve++;
+        } else { dead->next_avail = out; out = dead; }
     }
-    while (lfh->npool > lfh->pool_max) { lfh_slab *s = lfh_pool_take_locked(lfh); s->next_avail = out; out = s; }
-    if (over) lfh->pool_low = lfh->npool;
-    pthread_mutex_unlock(&lfh->slabs_lock);
-    return out;
+    pthread_mutex_unlock(&lfh_reserve_lock);
+    for (lfh_slab *next; out; out = next) { next = out->next_avail; tt_virtual_free(out, 0, MEM_RELEASE); }
 }
-static void lfh_unmap_slabs(lfh_slab *dead)
+/* the reserve back to the system: whether there was one */
+static __attribute__((noinline, cold)) bool lfh_reserve_drop(void)
 {
-    for (lfh_slab *next; dead; dead = next) { next = dead->next_avail; tt_virtual_free(dead, 0, MEM_RELEASE); }
+    bool any = false;
+    for (; lfh_slab *s = lfh_reserve_take(); any = true) tt_virtual_free(s, 0, MEM_RELEASE);
+    return any;
+}
+/* memory for a heap; when there is no room the reserve goes first */
+static void *xh_map(size_t size, DWORD type, DWORD prot)
+{
+    DWORD err = 0;
+    void *p = tt_virtual_alloc(NULL, size, type, prot, &err);
+    return p || !lfh_reserve_drop() ? p : tt_virtual_alloc(NULL, size, type, prot, &err);
 }
 static inline void lfh_queue_dead_locked(xheap *h, lfh_slab *dead)
 {
@@ -1673,12 +1677,12 @@ static inline void lfh_queue_dead_locked(xheap *h, lfh_slab *dead)
     tail->next_avail = h->dead_lfh_slabs;
     h->dead_lfh_slabs = dead;
 }
-/* Take empty slabs out of the heap (strict lock order: h->lock -> slabs_lock), deferring VirtualFree
- * whenever h->lock is currently held (transiently via xh_enter or via user HeapLock).
+/* Take empty slabs out of the heap (strict lock order: h->lock -> slabs_lock). Returns them for lfh_free_slabs when the caller
+ * holds no lock; NULL whenever h->lock is currently held (transiently via xh_enter or via user HeapLock): they are queued.
  * While a thread holds HeapLock they stay in the list, for the next blocks of their size or until HeapUnlock: it may be
  * walking the heap, and another thread's HeapFree or end (HeapLock holds up neither on a private heap) took the slab from
  * under it: HeapWalk failed. compact: for HeapCompact and the start of a walk, which want them gone. */
-static __attribute__((noinline, cold)) void lfh_retire_slabs_ctx(xheap *h, lfh_slab *dead, bool heap_locked, bool compact)
+static __attribute__((noinline, cold)) lfh_slab *lfh_retire_slabs_ctx(xheap *h, lfh_slab *dead, bool heap_locked, bool compact)
 {
     lfh_state *lfh = h->lfh;
     pthread_mutex_lock(&lfh->slabs_lock);   /* (tt_HeapLock takes it once: a holder that does not see us here is seen; tt_HeapUnlock lets go under it) */
@@ -1692,7 +1696,7 @@ static __attribute__((noinline, cold)) void lfh_retire_slabs_ctx(xheap *h, lfh_s
         }
         lfh->kept_empty = true;
         pthread_mutex_unlock(&lfh->slabs_lock);
-        return;
+        return NULL;
     }
     for (lfh_slab *s = dead; s; s = s->next_avail) {
         lfh_slab_set_remove(lfh, s);
@@ -1704,6 +1708,7 @@ static __attribute__((noinline, cold)) void lfh_retire_slabs_ctx(xheap *h, lfh_s
     pthread_mutex_unlock(&lfh->slabs_lock);
     if (heap_locked) {
         lfh_queue_dead_locked(h, dead);
+        dead = NULL;
     } else if (__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) != 0) {
         pthread_mutex_lock(&h->inner);
         if (__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) != 0) {
@@ -1711,10 +1716,8 @@ static __attribute__((noinline, cold)) void lfh_retire_slabs_ctx(xheap *h, lfh_s
             dead = NULL;
         }
         pthread_mutex_unlock(&h->inner);
-        if (dead) lfh_unmap_slabs(lfh_pool_slabs(lfh, dead));
-    } else {
-        lfh_unmap_slabs(lfh_pool_slabs(lfh, dead));
     }
+    return dead;
 }
 
 /* k slots of the slab are free again (c->lock held); appends a slab that is empty now onto *dead_out. */
@@ -1794,7 +1797,7 @@ static inline uint32_t lfh_drop_live(void **slot, uint32_t n)
 }
 /* What the cache holds back to its slabs: all of it, or (slots false) only the runs nobody has used. heap_locked: h->lock
  * is held; compact: lfh_retire_slabs_ctx */
-static void lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool heap_locked, bool compact)
+static lfh_slab *lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool heap_locked, bool compact)
 {
     lfh_slab *dead = NULL;
     for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) {
@@ -1813,7 +1816,7 @@ static void lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool heap_locked,
             lfh_return_mag(c, tc->spare[ci], &dead);
         }
     }
-    if (dead) lfh_retire_slabs_ctx(h, dead, heap_locked, compact);
+    return dead ? lfh_retire_slabs_ctx(h, dead, heap_locked, compact) : NULL;
 }
 /* a magazine out of a class's depot (c->lock held); NULL: none */
 static inline lfh_mag *lfh_depot_pop_locked(lfh_state *lfh, lfh_class *c)
@@ -1853,7 +1856,6 @@ static bool lfh_depot_push(lfh_state *lfh, lfh_class *c, lfh_mag *m)
 static void lfh_trim(xheap *h, lfh_tcache *tc, unsigned but)
 {
     unsigned ci = tc->trim_at++ % LFH_NCLASSES;
-    if (!ci && __atomic_load_n(&h->lfh->npool, __ATOMIC_RELAXED) > LFH_POOL_MIN) lfh_unmap_slabs(lfh_pool_slabs(h->lfh, NULL));   /* (when no slab empties any more) */
     if (ci == but) return;
     lfh_class *c = &h->lfh->cls[ci];
     lfh_mag *m = lfh_tc_mag(tc, ci), *sp = tc->spare[ci];
@@ -1868,7 +1870,7 @@ static void lfh_trim(xheap *h, lfh_tcache *tc, unsigned but)
     if (__atomic_load_n(&c->depot, __ATOMIC_RELAXED) && __atomic_load_n(&c->nlocks, __ATOMIC_RELAXED) == __atomic_load_n(&c->trim_mark, __ATOMIC_RELAXED))
         if (lfh_mag *d = lfh_depot_pop(h->lfh, c)) { lfh_return_mag(c, d, &dead); lfh_mag_free(d); }
     __atomic_store_n(&c->trim_mark, __atomic_load_n(&c->nlocks, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-    if (dead) lfh_retire_slabs_ctx(h, dead, false, false);
+    if (dead) lfh_free_slabs(lfh_retire_slabs_ctx(h, dead, false, false));
 }
 static void lfh_depot_drop(lfh_state *lfh, lfh_class *c, lfh_slab **dead_out)
 {
@@ -1966,7 +1968,7 @@ retry:
     }
     void *p = NULL;
     bool clean = false;    /* still as the kernel gave it: zero */
-    if (lfh_slab *s = got ? NULL : c->avail_head) {   /* nothing free, so it has never-used ones: they are handed out untouched (XIGNCODE3 reads new blocks) */
+    if (lfh_slab *s = got ? NULL : c->avail_head; s && s->bump < s->capacity) {   /* nothing free, so it has never-used ones (none: the program wrote to its list): they are handed out untouched (XIGNCODE3 reads new blocks) */
         run = s->capacity - s->bump < want ? s->capacity - s->bump : want;
         p = lfh_slot_user(s, s->bump);
         s->bump += run; s->used += run;
@@ -1983,25 +1985,19 @@ retry:
         return lfh_hand_out(p, n, zero && !clean);
     }
 
-    /* An empty slab from the pool, else a fresh 64 KiB OS-zeroed one (outside slabs_lock and cls->lock). */
-    lfh_slab *ns = NULL;
-    if (__atomic_load_n(&lfh->pool, __ATOMIC_RELAXED) || __atomic_load_n(&lfh->pool_gone, __ATOMIC_RELAXED)) {
-        const uint64_t now = tt_monotonic_100ns();
-        pthread_mutex_lock(&lfh->slabs_lock);
-        if (!(ns = lfh_pool_take_locked(lfh)) && lfh->pool_gone && now - lfh->pool_at < 2 * LFH_POOL_TIME) {
-            lfh->pool_gone--;
-            if (lfh->pool_max < LFH_POOL_MAX) lfh->pool_max++;
-        }
-        pthread_mutex_unlock(&lfh->slabs_lock);
-    }
-    bool dirty = ns != NULL;
-    DWORD err = 0;
-    if (!ns) ns = (lfh_slab *)tt_virtual_alloc(NULL, LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags), &err);
+    /* An empty slab from the reserve, else a fresh 64 KiB OS-zeroed one (outside slabs_lock and cls->lock). */
+    const DWORD prot = xh_prot(h->flags);
+    const bool exec = prot != xh_prot(0);
+    lfh_slab *ns = exec ? NULL : lfh_reserve_take();
+    const bool dirty = ns && ns->gen == h->gen;
+    if (ns && !dirty) memset(ns, 0, LFH_SLAB_SIZE);   /* another heap's: as from the system (bug: a new heap's first blocks were not zero) */
+    if (!ns) ns = (lfh_slab *)xh_map(LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, prot);
     if (!ns) {
         if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         return NULL;
     }
     ns->heap = h;
+    ns->gen = h->gen;
     ns->cls = ci;
     ns->cap = c->cap;
     ns->stride = c->stride;
@@ -2009,6 +2005,7 @@ retry:
     ns->bump = ns->used = run = c->capacity < want ? c->capacity : want;
     ns->in_avail = false;
     ns->dirty = dirty;
+    ns->exec = exec;
     if (dirty) memset(ns->free_map, 0, sizeof ns->free_map);
     p = lfh_slot_user(ns, 0);
     lfh_hand_out(p, n, zero && dirty);   /* brand-new slot; populate header before publishing slab */
@@ -2069,8 +2066,12 @@ static WINAPI TT_NOSP __attribute__((noinline)) void *lfh_alloc_slow(lfh_tcache 
     return lfh_alloc_refill(tc, h, ci, n, zero);
 }
 
-/* the block's magic word (the caller has seen it there) goes: of two frees of it only one gets here */
-static TT_AI bool lfh_claim(void *p) { return __builtin_expect(__atomic_exchange_n(&((size_t *)p)[-1], (size_t)0, __ATOMIC_ACQ_REL) != 0, 1); }
+/* the block's magic word goes: one of two frees of it gets that. What the program wrote over it since the caller saw it stays */
+static TT_AI bool lfh_claim(void *p)
+{
+    size_t w = heap_magic(p);
+    return __builtin_expect(__atomic_compare_exchange_n(&((size_t *)p)[-1], &w, (size_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED), 1);
+}
 /* a slot from the magazine in use (NULL: it is empty), and a freed block into it (false: it is full, or the block is no live one) */
 static TT_AI void *lfh_tc_pop(lfh_tcache *tc, unsigned ci)
 {
@@ -2141,7 +2142,7 @@ static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xhea
         if (m->room) { m->slot[m->n++] = p; p = NULL; }
         lfh_tc_use(tc, ci, m);
         lfh_trim(h, tc, ci);
-        if (dead) lfh_retire_slabs_ctx(h, dead, false, false);
+        if (dead) lfh_free_slabs(lfh_retire_slabs_ctx(h, dead, false, false));
         if (!p) return 0;
         dead = NULL;
     }
@@ -2161,7 +2162,7 @@ retry:
     }
     lfh_return_slot_locked(c, p, &dead);
     pthread_mutex_unlock(&c->lock);
-    if (__builtin_expect(dead != NULL, 0)) lfh_retire_slabs_ctx(h, dead, heap_locked, false);
+    if (__builtin_expect(dead != NULL, 0)) lfh_free_slabs(lfh_retire_slabs_ctx(h, dead, heap_locked, false));
     if (heap_locked) xh_leave(h, (xh_held)heap_locked);
     if (!h->is_process) {
         if (xh_tcache *t = xtc_p; t && t->total && ++t->misses >= 64) xtc_flush(t);
@@ -2330,9 +2331,9 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
         h = (xheap *)ext_base;
         memset(h, 0, XHEAP_HDR);
     } else if (init_commit == sz) {
-        h = (xheap *)tt_virtual_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, xh_prot(flags), &err);
+        h = (xheap *)xh_map(sz, MEM_RESERVE | MEM_COMMIT, xh_prot(flags));
     } else {
-        h = (xheap *)tt_virtual_alloc(NULL, sz, MEM_RESERVE, xh_prot(flags), &err);
+        h = (xheap *)xh_map(sz, MEM_RESERVE, xh_prot(flags));
         if (h && !tt_virtual_alloc(h, init_commit, MEM_COMMIT, xh_prot(flags), &err)) {
             tt_virtual_free(h, 0, MEM_RELEASE);
             h = NULL;
@@ -2467,7 +2468,6 @@ static bool xheap_destroy(HANDLE hh)
     for (xseg *s = h->dead_segs, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
     if (h->lfh) {
         for (lfh_slab *s = h->lfh->slabs_head, *n; s; s = n) { n = s->next_all; tt_virtual_free(s, 0, MEM_RELEASE); }
-        for (lfh_slab *s = h->lfh->pool, *n; s; s = n) { n = s->next_avail; tt_virtual_free(s, 0, MEM_RELEASE); }
         for (lfh_slab *s = h->dead_lfh_slabs, *n; s; s = n) { n = s->next_avail; tt_virtual_free(s, 0, MEM_RELEASE); }
         if (h->lfh->slab_set) {
             size_t ss_sz = (size_t)h->lfh->slab_set_cap * sizeof(lfh_slab *);
@@ -2487,7 +2487,7 @@ static bool xheap_destroy(HANDLE hh)
     if (!h->external_base) tt_virtual_free(h, 0, MEM_RELEASE);   /* caller owns external_base */
     for (void *p : tag_ptrs_to_free) tt_heap_free(p);
     for (lfh_tc_ref &r : lfh_tc_priv)   /* (other threads' caches of it are dropped when they are looked at) */
-        if (r.tc && r.tc->heap == h) { lfh_tc_clear(r.tc); r.gen = 0; r.tc->heap = NULL; }
+        if (r.tc && r.tc->heap == h) { lfh_tc_clear(r.tc); r.gen = 0; r.tc->heap = NULL; lfh_tc_turn = 0; }
     if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; }
     return true;
 }
@@ -2574,7 +2574,7 @@ __attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
     /* Never misclassify an interior or freed pointer inside an LFH slab as a host glibc malloc chunk. */
     if (lfh_slab *s = lfh_slab_of(p)) {
         size_t sw = 0;
-        if (peek_inline(&s->sig, &sw) && (sw == lfh_slab_sig(s) || sw == ~lfh_slab_sig(s))) return HEAP_BAD;   /* (~: a pooled slab) */
+        if (peek_inline(&s->sig, &sw) && (sw == lfh_slab_sig(s) || sw == ~lfh_slab_sig(s))) return HEAP_BAD;   /* (~: one of the reserve) */
     }
     /* A thread's own stack is never a glibc malloc chunk (prevents stack-adjacent values like MEM_PRIVATE
      * 0x20000 from false-matching an adjacent mapping 128 KiB past the stack top). */
@@ -3054,7 +3054,6 @@ static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f)
     xheap *x = xheap_lookup(h);
     if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     size_t best = 0;
-    lfh_slab *pool = NULL;
     lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE);
     xh_held taken = xh_enter(x);
     if (lfh) {
@@ -3063,16 +3062,12 @@ static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f)
         for (lfh_class &c : lfh->cls)
             lfh_depot_drop(lfh, &c, &dead);
         if (dead) lfh_retire_slabs_ctx(x, dead, true, true);
-        pthread_mutex_lock(&lfh->slabs_lock);
-        lfh->pool_max = LFH_POOL_MIN;
-        while (lfh_slab *s = lfh_pool_take_locked(lfh)) { s->next_avail = pool; pool = s; }
-        pthread_mutex_unlock(&lfh->slabs_lock);
     }
     xh_consolidate(x);
     for (int b = xh_next_bin(x, 0); b >= 0; b = xh_next_bin(x, (unsigned)b + 1))
         for (xchunk *c = x->bins[b]; c; c = xh_nextf(c)) if (xh_csize(c) > best) best = xh_csize(c);
     xh_leave(x, taken);
-    lfh_unmap_slabs(pool);
+    lfh_reserve_drop();
     return best > XHDR ? best - XHDR : 0;
 }
 void tt_heap_compact_process(void) { tt_HeapCompact((HANDLE)process_heap(), 0); }
@@ -3220,11 +3215,11 @@ static WINAPI BOOL tt_HeapUnlock(HANDLE h)
     xseg *dead_segs = x->dead_segs;
     if (dead_segs) x->dead_segs = NULL;
     lfh_slab *dead_lfh = x->dead_lfh_slabs;
-    if (dead_lfh) { x->dead_lfh_slabs = NULL; dead_lfh = lfh_pool_slabs(x->lfh, dead_lfh); }
+    if (dead_lfh) x->dead_lfh_slabs = NULL;
     pthread_mutex_unlock(&x->inner);
     tt_mutex_unlock_plain(&x->lock);   /* from here on another thread may have the lock and destroy the heap: nothing of it is touched */
     if (__builtin_expect(dead_segs != NULL, 0)) xh_free_dead(dead_segs);
-    if (__builtin_expect(dead_lfh != NULL, 0)) lfh_unmap_slabs(dead_lfh);
+    if (__builtin_expect(dead_lfh != NULL, 0)) lfh_free_slabs(dead_lfh);
     return TRUE;
 }
 /* HeapWalk: a heap's backend segments (PROCESS_HEAP_REGION + busy/free blocks) and LFH slabs
@@ -4645,11 +4640,12 @@ bool tt_global_owned_size(const void *p, size_t *n)
 
 /* test hook (TITANIA_TEST_HOOKS=1, test_heap_threads_1440.exe). 0: how often calls took a lock on the heap's small blocks
  * since it was made, 1: how often a thread gave up its cache of a private heap for another heap, 2: how often one looked
- * whether the heaps of its caches are still there */
+ * whether the heaps of its caches are still there (both from the first question on) */
 static WINAPI LONGLONG tt_TitaniaHeapTest(HANDLE h, int op)
 {
     xheap *x = xheap_lookup(h);
     LONGLONG n = 0;
+    if (op == 1 || op == 2) lfh_tc_counts = true;
     if (op == 1 || op == 2) return __atomic_load_n(op == 1 ? &lfh_tc_evictions : &lfh_tc_looks, __ATOMIC_RELAXED);
     if (!x || op) return -1;
     if (lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE))
