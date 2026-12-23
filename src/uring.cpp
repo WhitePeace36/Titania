@@ -224,33 +224,16 @@ bool no_cachestat;   /* the kernel has no cachestat (ENOSYS) */
     }
 }
 
-/* A file system without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS, ...): can [off, off + n)
- * be read without waiting for a disk? A memory file system always can; elsewhere cachestat says
- * whether every page of the range (clipped at the end of the file) is in the page cache. Bug: the
- * read went to the ring whatever the answer, so on tmpfs an overlapped ReadFile of data just
- * written returned ERROR_IO_PENDING where btrfs/ext4 (and Windows, from its cache) complete at once. */
-#ifndef PROC_SUPER_MAGIC
-#define PROC_SUPER_MAGIC 0x9fa0
-#endif
-bool readable_now(int fd, uint64_t off, DWORD n)
+/* tt_object::u.file.waits: SyncIo::NO_NOWAIT, a file system without RWF_NOWAIT for reads (tmpfs, FUSE, NFS, ...), found out by
+ * the first read, and FILE_IN_MEMORY, one that never waits for a disk (iocp.cpp has another use for the bit, for pipes and
+ * devices only). Bug: every read asked for both again (3 to 5 system calls instead of 1 or 2). */
+constexpr uint8_t FILE_IN_MEMORY = 0x80;
+[[gnu::noinline, gnu::cold]] uint8_t learn_no_nowait(tt_object *o, int fd)
 {
     struct statfs sf;
-    if (!fstatfs(fd, &sf)) {
-        if ((uint32_t)sf.f_type == PROC_SUPER_MAGIC) return false;
-        if ((uint32_t)sf.f_type == TMPFS_MAGIC || (uint32_t)sf.f_type == RAMFS_MAGIC) return true;   /* f_type: int on i386 */
-    }
-    struct stat st;
-    if (fstat(fd, &st) < 0) return false;
-    if (!n || off >= (uint64_t)st.st_size) return true;   /* nothing to read: the end of the file at once */
-    uint64_t end = off + n < (uint64_t)st.st_size ? off + n : (uint64_t)st.st_size;
-    if (__atomic_load_n(&no_cachestat, __ATOMIC_RELAXED)) return false;
-    cs_range cr = { off, end - off }; cs_stat cs = {};
-    if (syscall(__NR_cachestat, fd, &cr, &cs, 0) < 0) {
-        if (errno == ENOSYS) __atomic_store_n(&no_cachestat, true, __ATOMIC_RELAXED);
-        return false;
-    }
-    static const uint64_t pg = [] { long v = sysconf(_SC_PAGESIZE); return v > 0 ? (uint64_t)v : 4096ull; }();
-    return cs.nr_cache >= (end + pg - 1) / pg - off / pg;
+    uint8_t k = tt::SyncIo::NO_NOWAIT;
+    if (!fstatfs(fd, &sf) && ((uint32_t)sf.f_type == TMPFS_MAGIC || (uint32_t)sf.f_type == RAMFS_MAGIC)) k |= FILE_IN_MEMORY;   /* f_type: int on i386 */
+    return __atomic_or_fetch(&o->u.file.waits, k, __ATOMIC_RELAXED);
 }
 
 /* From here on a read that is not in the page cache is left to the kernel's threads (IOSQE_ASYNC). Measured (NVMe, btrfs), the
@@ -535,9 +518,11 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     errno = EAGAIN;
     bool nowait = !always;   /* r is a RWF_NOWAIT result (may be short before EOF) */
     if (((write && wfail_hook) || (!write && rshort_hook)) && n > 1) iov.iov_len = n / 2;
+    uint8_t waits = __atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED);
     auto fits = [&] { return n && off <= (uint64_t)INT64_MAX - n; };
+    if (!always && (waits & tt::SyncIo::NO_NOWAIT)) errno = EOPNOTSUPP;
     /* (the RWF_NOWAIT read of a range that is not there would start reading it, in this thread) */
-    if (!always && !write && n >= LONG_READ && fits() && !in_page_cache(fd, off, n, false)) errno = EAGAIN;
+    else if (!always && !write && n >= LONG_READ && fits() && !in_page_cache(fd, off, n, false)) errno = EAGAIN;
     else if (!always) {
         do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
         while (r < 0 && errno == EINTR);
@@ -563,7 +548,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     }
     if (r < 0 && !write && !always && errno == EOPNOTSUPP) {   /* no RWF_NOWAIT for reads on this file system */
         nowait = false;
-        if (readable_now(fd, off, n)) {
+        if (!(waits & tt::SyncIo::NO_NOWAIT)) waits = learn_no_nowait(o, fd);
+        if ((waits & FILE_IN_MEMORY) || !fits() || in_page_cache(fd, off, n, true) > 0) {
             do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
                 do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
