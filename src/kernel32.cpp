@@ -1151,13 +1151,12 @@ DWORD tt_console_input_mode(void)
 static WINAPI BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)
 {
     int k = console_kind(h);
-    if (!k || !m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!tt_mem_writable(m, sizeof *m)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
-    if (k == 'o' && tt_console_buffer_mode(h, m, nullptr)) return TRUE;
-    if (k == 'i' && tt_console_input_mode_io(m, nullptr)) return TRUE;
-    *m = k == 'i' ? console_input_mode : console_output_mode;
-    return TRUE;
+    DWORD v = 0;
+    if (!(k == 'o' ? tt_console_buffer_mode(h, &v, nullptr) : tt_console_input_mode_io(&v, nullptr)))
+        v = k == 'i' ? console_input_mode : console_output_mode;
+    return tt_console_report(m, v, TRUE);   /* (sweep119: GetConsoleMode.null raises) */
 }
 static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
 {
@@ -1167,7 +1166,7 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
      * output ENABLE_PROCESSED_OUTPUT..ENABLE_LVB_GRID_WORLDWIDE */
     if (m & (k == 'i' ? ~0x3FFu : ~0x1Fu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
-    if (k == 'i') { console_input_mode = m; tt_console_input_mode_io(nullptr, &m); }
+    if (k == 'i') { console_input_mode = m; tt_console_input_mode_io(nullptr, &m); tt_tty_mode_changed(); }
     else { console_output_mode = m; tt_console_buffer_mode(h, nullptr, &m); }
     return TRUE;
 }

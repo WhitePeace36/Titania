@@ -18,6 +18,7 @@
  * $ORIGIN) comes first; the host's library of the same soname only when there is none.
  */
 #include "titania.h"
+#include "console_session.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
@@ -44,6 +45,7 @@ void *handles[8];   /* per library, once loaded (gen_hostlibs.py: a handful) */
     int n = snprintf(msg, sizeof msg, "titania: cannot load %s (%s), needed for %s\n", what, why ? why : "?", sym);
     if (n > 0) { ssize_t r = write(2, msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1); (void)r; }
     tt_log("%s", msg);
+    tt_console_exit();   /* the terminal's mode */
     _exit(127);
 }
 

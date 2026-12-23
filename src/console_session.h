@@ -1,6 +1,8 @@
 #pragma once
 #include "titania.h"
 #include <stdint.h>
+#include <termios.h>
+#include <string>
 
 /* Shared-memory console session + ConDrv custom object kinds.
  * Shared via memfd across inherited CUI children, AttachConsole(pid), and DuplicateHandle. */
@@ -17,6 +19,28 @@ static constexpr size_t TT_CONSOLE_SHM_MAXPIDS = 64u;
 struct tt_console_cell { WCHAR ch; WORD attr; };
 static_assert(sizeof(tt_console_cell) == 4, "console cell");
 
+/* the terminal on stdin, which the console's processes share (console_tty.cpp) */
+struct tt_console_tty {
+    alignas(8) uint64_t claims[TT_CONSOLE_SHM_MAXPIDS];   /* atomic: pid << 32 | TT_TTY_* of a process that uses it */
+    uint32_t lock;             /* atomic: pid of the process that changes the rest */
+    uint32_t ours;             /* it has a mode of the console, not the user's */
+    /* atomic: bytes it held just after it went to raw mode, before it left that, and that came while it left: what was typed
+     * in raw mode is neither shown nor edited yet */
+    uint32_t edited, typed, late;
+    struct termios user;       /* its mode before the first change */
+    uint32_t creator;          /* pid: the console's first process, which the shell waits for */
+    uint32_t others;           /* atomic: TT_TTY_ALONE... */
+    uint32_t over;             /* the creator was the shell's job and ended: the terminal is the shell's. 2: never, it writes into a pipe */
+    uint32_t looked;           /* atomic: CLOCK_MONOTONIC ms, the last look that changed the mode for a moment */
+    uint32_t owed, asked;      /* atomic: answers to ESC[6n that did not come yet, and the time of the last question */
+};
+/* the strongest one sets the mode. WATCH waits for input and leaves it there, WATCH_KEYS too, in a program that
+ * asked for keys; ASK waits for the terminal's own answer: none up to it reads a program's input */
+enum : uint32_t { TT_TTY_NONE, TT_TTY_WATCH, TT_TTY_WATCH_KEYS, TT_TTY_ASK, TT_TTY_KEYS, TT_TTY_LINE };
+/* do other programs use the terminal meanwhile? PIPE: those that the output goes to (PROGRAM | less); then a read changes its mode,
+ * and a wait of a program that asked for keys. LEFT: a script that goes on because the console's first process left it; only a read */
+enum : uint32_t { TT_TTY_ALONE, TT_TTY_PIPE, TT_TTY_LEFT };
+
 struct tt_console_shm {
     uint32_t magic;
     uint32_t orphaned;         /* atomic: 1 once owner allocates a new console (old handles signaled) */
@@ -31,7 +55,8 @@ struct tt_console_shm {
     uint32_t in_cp, out_cp;
     uint32_t colors[16];
     uint32_t pids[TT_CONSOLE_SHM_MAXPIDS];
-    tt_console_cell cells[TT_CONSOLE_SHM_CELLS];
+    tt_console_tty tty;
+    tt_console_cell cells[TT_CONSOLE_SHM_CELLS];   /* (last: console_tty.cpp maps what is before them) */
 };
 
 struct tt_console_sess {
@@ -53,16 +78,38 @@ bool tt_console_sess_has_window(void);
 bool tt_console_input_mode_io(DWORD *get, const DWORD *set);
 bool tt_console_cp_io(bool output, UINT *get, const UINT *set);
 
+/* console_tty.cpp */
+void tt_tty_bind(int fd);
+bool tt_tty_bound(void);
+bool tt_tty_fg(void);
+void tt_tty_signals(void);
+bool tt_tty_claim(uint32_t what);
+bool tt_tty_others(void);
+bool tt_tty_look(void);
+void tt_tty_asked(void);
+bool tt_tty_owes(void);
+size_t tt_tty_answer(std::string &s, int *x, int *y);
+bool tt_tty_edits(bool keys);
+size_t tt_tty_took(const char *bytes, size_t n, bool line);
+void tt_tty_mode_changed(void);
+void tt_console_exit(void);
+
 /* ConDrv + cross-process handle export/import (implemented in console_output.cpp) */
 HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access);
 int tt_console_obj_export_fd(const tt_object *o);         /* dup'd shm fd or -1 */
 tt_object *tt_console_obj_import(uint32_t kind, int fd);  /* takes ownership of fd */
 int tt_console_raw_kind(HANDLE h);                        /* 'i'/'o' even when detached (GetFileType) */
 bool tt_console_is_any_handle(HANDLE h);                  /* true for CIB/CSB/CONDRV_* or tty */
+/* the number a console call reports: its work is done when a bad pointer raises (sweep119 concount); a call that failed
+ * only clears it. No lock held. Returns ok */
+BOOL tt_console_report(DWORD *count, DWORD v, BOOL ok);
 extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o);
+bool tt_console_input_ready(void);                        /* the terminal holds input that nobody reads */
+bool tt_console_is_object(const tt_object *o);            /* an input or screen buffer without a terminal */
 
 /* Helpers in console_input.cpp / kernel32.cpp / kernel32_more.cpp / hbroker.cpp / spawn.cpp */
 void tt_console_input_clear(void);
+bool tt_console_tty_claim(bool take);                     /* the one reader of the terminal on stdin; false: another one is */
 void tt_ctrl_handlers_reset(void);
 int tt_hbroker_console_fd(pid_t pid, DWORD *err_out);
 bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h);
@@ -70,7 +117,7 @@ bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows);
 bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_fd_out, int *out_fd_out);
 int tt_pcon_in_fd(void);
 int tt_pcon_out_fd(void);
-void tt_console_pcon_echo(const WCHAR *s, size_t n);
+void tt_console_echo(const WCHAR *s, size_t n);           /* the console shows what a line read collects */
 
 /* tt_spawn_console_info flags */
 static constexpr uint32_t TT_SCON_NO_WINDOW      = 1u;

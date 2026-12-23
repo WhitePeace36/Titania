@@ -1823,6 +1823,13 @@ static bool addr_waiter_linked(void *w);
  * no lock round trip for those entries, and sees everything done for it. */
 enum { Q_PENDING = -1, Q_ABANDONED = 0x80, Q_TIMEOUT = 0x100, Q_ALERTED, Q_USER_ALERTED, Q_EXTRA, Q_CLAIMING = 0x200 };
 
+extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts);   /* console_input.cpp, as the two below */
+extern "C" WINAPI bool tt_console_file_signaled(const tt_object *o);
+extern "C" WINAPI bool tt_console_look(const tt_object *o);
+static TT_AI bool maybe_console(const tt_object *o)   /* stdin, or a custom object */
+{
+    return __builtin_expect((o->type == TT_OBJ_FILE && !o->u.file.fd) || o->type == TT_OBJ_CUSTOM, 0);
+}
 static TT_AI void entry_link(tt_object *o, tt_wait_entry *e)
 {
     e->linked = true;
@@ -1832,12 +1839,14 @@ static TT_AI void entry_link(tt_object *o, tt_wait_entry *e)
         (void)__atomic_exchange_n(&o->wait_head, e, __ATOMIC_SEQ_CST);   /* Dekker pair with iocp.cpp port_unlock */
     else __atomic_store_n(&o->wait_head, e, __ATOMIC_RELEASE);
     o->wait_tail = e;
+    if (maybe_console(o)) tt_console_wait_changed(o, true);
 }
 static TT_AI void entry_unlink(tt_object *o, tt_wait_entry *e)
 {
     if (e->prev) e->prev->next = e->next; else __atomic_store_n(&o->wait_head, e->next, __ATOMIC_RELEASE);
     if (e->next) e->next->prev = e->prev; else o->wait_tail = e->prev;
     e->linked = false;
+    if (maybe_console(o)) tt_console_wait_changed(o, false);
 }
 /* o locked by the caller, who claimed q */
 static TT_AI void q_unlink_held(tt_wait_q *q, tt_object *o, DWORD i)
@@ -1900,6 +1909,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_FILE: {
         uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE);
         if (pf & 2u) return false;
+        if (__builtin_expect(!o->u.file.fd, 0) && !tt_console_file_signaled(o)) return false;
         return (pf & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o)));
     }
     case TT_OBJ_CUSTOM: return o->u.custom.kind == 'J' ? tt_job_signaled(o->u.custom.data) : obj_custom_signaled(o);
@@ -1933,9 +1943,10 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_FILE: {
         uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_RELAXED);
         if (pf & 2u) return false;
+        if (__builtin_expect(!o->u.file.fd, 0) && !tt_console_look(o)) return false;
         return (pf & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_RELAXED) && (!o->u.file.pipe || !tt_pipe_busy(o)));
     }
-    case TT_OBJ_CUSTOM: return obj_custom_signaled(o);
+    case TT_OBJ_CUSTOM: return obj_custom_signaled(o) || tt_console_look(o);
     default: return true;
     }
 }

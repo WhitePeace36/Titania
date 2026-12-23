@@ -542,10 +542,16 @@ par_group ""
 run "console (no terminal: console input calls fail)" "CONSOLE OK" env TITANIA_STRICT=1 ../titania console.exe </dev/null
 if command -v script >/dev/null 2>&1; then
     run "console on a pseudo-terminal (key events from terminal bytes, WriteConsoleInput, ReadConsoleW)" "CONSOLE OK" \
-        sh -c '(sleep 1; printf "aB\033[A\033[15~\r"; sleep 20) | script -qefc "env TITANIA_STRICT=1 ../titania console.exe tty" /dev/null'
+        sh -c 'L=$(mktemp); (while ! grep -aq "CONSOLE READY" "$L" && [ -e "$L" ]; do sleep 0.05; done; printf "aB\033[A\033[15~\r"; sleep 20) | { script -qefc "env TITANIA_STRICT=1 ../titania console.exe tty" "$L"; R=$?; rm -f "$L"; exit $R; }'
     run "console split UTF-8 (a cancelled line read on a non-canonical terminal keeps a cut-off character's bytes)" "CONSOLE SPLIT OK" \
-        sh -c '(sleep 1; printf "x\303"; sleep 5; printf "\251y\r"; sleep 20) | script -qefc "stty -icanon; env TITANIA_STRICT=1 ../titania console.exe ttysplit" /dev/null'
+        sh -c 'L=$(mktemp); (while ! grep -aq "CONSOLE READY" "$L" && [ -e "$L" ]; do sleep 0.05; done; printf "x\303"; sleep 5; printf "\251y\r"; sleep 20) | { script -qefc "stty -icanon; env TITANIA_STRICT=1 ../titania console.exe ttysplit" "$L"; R=$?; rm -f "$L"; exit $R; }'
 else skip "console on a pseudo-terminal" "script(1) not installed"; fi
+run "test_console_input_1440 calls (ReadFile/ReadConsole with small buffers, Ctrl+Z, the rest of a line, waits ended by WriteConsoleInput, bad pointers: as recorded)" "TEST_CONSOLE_INPUT_1440 OK" env TITANIA_STRICT=1 ../titania test_console_input_1440.exe calls </dev/null
+run "test_console_input_1440 reads (ReadFile/ReadConsole with small buffers, Ctrl+Z, the rest of a line, waits ended by WriteConsoleInput, bad pointers: as recorded)" "TEST_CONSOLE_INPUT_1440 OK" env TITANIA_STRICT=1 ../titania test_console_input_1440.exe reads </dev/null
+run "test_console_input_1440 tty (the same on a pseudo terminal, typed keys: none lost, none twice)" "TEST_CONSOLE_INPUT_1440 TTY OK" env TITANIA_STRICT=1 python3 -I ../../tests/console_pty_1440.py ../titania test_console_input_1440.exe tty
+for part in 1/4 2/4 3/4 4/4; do
+    run "test_console_input_1440 jobs $part (the terminal's mode after signals, stopped jobs, a parent and its child on one terminal, CancelIoEx, typed ahead without echo)" "CONSOLE JOBS OK" env TITANIA_STRICT=1 python3 -I ../../tests/console_pty_1440.py --jobs $part ../titania test_console_input_1440.exe
+done
 if have_dbus; then
     run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c ": >../fake-portal.log; python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE PORTAL READY' ../fake-portal.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"
 else skip "filedlg" "dbus-run-session or python3-dbus/gi missing"; fi

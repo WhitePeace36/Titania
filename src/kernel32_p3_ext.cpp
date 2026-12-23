@@ -18,6 +18,7 @@
  *   - sechost device notification registration (I_ScRegisterDeviceNotification, I_ScUnregisterDeviceNotification)
  */
 #include "titania.h"
+#include "console_session.h"
 #include "nt_io.h"
 #include "nt_due.h"
 extern void tt_ov_wake_if_needed(void *ovp);
@@ -3948,6 +3949,7 @@ static WINAPI void tt_FatalExit(int exit_code)
 {
     fprintf(stderr, "FatalExit(%d)\n", exit_code);
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_code);
+    tt_console_exit();   /* the terminal's mode */
     _exit(exit_code);
 }
 

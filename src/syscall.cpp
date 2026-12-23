@@ -57,6 +57,7 @@
  * with the same table (their numbers are the 64-bit kernel's). 32-bit ntdll keeps plain exports.
  */
 #include "titania.h"
+#include "console_session.h"
 #include "util/sig_entry.h"
 #include <dlfcn.h>
 #include <elf.h>
@@ -1686,6 +1687,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
         memset(&d, 0, sizeof d);
         d.sa_handler = SIG_DFL;
         real_sigaction(SIGSYS, &d, NULL);
+        tt_console_exit();   /* the terminal's mode */
         raise(SIGSYS);
         return;
     }

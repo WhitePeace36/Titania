@@ -438,6 +438,7 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         if (o->u.file.posix_delete) e->flags |= (1u << 21);
         extern DWORD tt_file_mode_extra(tt_object *o);   /* file.cpp: FILE_WRITE_THROUGH 2 .. FILE_SYNCHRONOUS_IO_ALERT 0x10 in bits 27-30 */
         e->flags |= (tt_file_mode_extra(o) & 0x1Eu) << 26;
+        if (src >= 0 && src <= 2 && !o->u.file.path && isatty(src)) e->flags |= (uint32_t)(src + 1) << 25;   /* a console's std handle */
         { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) *path = fp.get(); }
         if (path->empty() && src >= 0) {
             struct stat fst;
@@ -701,6 +702,12 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         }
         o = tt_object_new(TT_OBJ_FILE);
         if (!o) break;   /* (the fd closes below) */
+        /* A console's input or output stays that here: the descriptors 0 to 2 say which it is, and a terminal is open for
+         * both (bug: ReadConsole and GetConsoleMode took an inherited standard input for output) */
+        if (const int s = (int)((e->flags >> 25) & 3) - 1; s >= 0) {
+            struct stat a, b;
+            if (isatty(s) && !fstat(s, &a) && !fstat(fd, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino) { close(fd); fd = s; }
+        }
         o->u.file.fd = fd;
         o->u.file.access = e->pad ? (e->pad & ~0x00800000u) : (DWORD)e->a;
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;

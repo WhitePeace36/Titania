@@ -29,6 +29,7 @@
 #include "nt_due.h"
 #include "nt_io.h"
 #include "util/count_lock.h"
+#include "console_session.h"
 #include "nt_hook_call.h"
 #include "hid.h"
 #include "util/sig_entry.h"
@@ -1568,6 +1569,9 @@ static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool dra
     }
 }
 static bool sio_cancel_on(tt_object *o);
+static void sio_on_thread_gone(tt_thread *t);
+/* what Windows has a file object for (a console's buffers too) */
+static bool cancelable(const tt_object *o) { return o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET || tt_http_queue_is(o) || tt_console_is_object(o); }
 static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
     bool any = cancel_matching(o, ov, only);
@@ -1640,6 +1644,7 @@ void tt_io_thread_exit(tt_thread *t)
     extern void tt_comm_thread_gone(tt_thread *);
     extern void tt_mailslot_thread_gone(tt_thread *);
     extern void tt_flocks_thread_gone(tt_thread *);
+    sio_on_thread_gone(t);
     tt_pipe_thread_gone(t);   /* before async_io_inflight check so any op migrated onto tt_async_io is seen */
     if (__atomic_load_n(&t->async_io_inflight, __ATOMIC_SEQ_CST) != 0) {
         bool any = cancel_matching(nullptr, nullptr, t, ST_CANCELLED);
@@ -1669,7 +1674,7 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
     static void *s_ntcioex;
     if (void *fn = tt_ntdll_hooked(&s_ntcioex, "NtCancelIoFileEx")) return cancel_io_via_nt(fn, h, ov, true);
     tt::Ref o = tt::handle(h, 0);
-    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || !cancelable(o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     bool any = false;
     if (ov) {
         tt_nt_req *pins[32];
@@ -1695,7 +1700,7 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
     static void *s_ntcio;
     if (void *fn = tt_ntdll_hooked(&s_ntcio, "NtCancelIoFile")) return cancel_io_via_nt(fn, h, nullptr, false);
     tt::Ref o = tt::handle(h, 0);
-    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || !cancelable(o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     cancel_all_kinds(o.get(), NULL, tt_current());
     return TRUE;
 }
@@ -1910,6 +1915,17 @@ tt_sio_on::~tt_sio_on()
     tt::ScopedLock l(sio_on_lock);
     if (prev) prev->next = next; else sio_on_head = next;
     if (next) next->prev = prev;
+}
+/* a terminated thread's transfer: its stack goes, and with it the entry (bug: CancelIoEx said that it ended the read) */
+static void sio_on_thread_gone(tt_thread *t)
+{
+    if (!__atomic_load_n(&sio_on_head, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(sio_on_lock);
+    for (tt_sio_on *w = sio_on_head; w; w = w->next) {
+        if (w->t != t) continue;
+        if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
+        if (w->next) w->next->prev = w->prev;
+    }
 }
 /* under the lock the waiter is still inside its transfer (its tt::SyncIo, if marked, is this one) */
 static bool sio_cancel_on(tt_object *o)
@@ -2190,7 +2206,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
-    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (!cancelable(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     cancel_all_kinds(o.get(), NULL, tt_current());
@@ -2204,7 +2220,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
-    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (!cancelable(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     bool any = false;

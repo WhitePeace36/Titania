@@ -1,6 +1,7 @@
 /* process_thread.cpp: priorities and affinity, thread descriptions, ExitProcess/TerminateProcess/TerminateThread,
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
+#include "console_session.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
@@ -915,6 +916,7 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 int tt_exit_signal;   /* the console control default handler: end by this signal after the cleanup */
 static void exit_by_signal(void)   /* async-signal-safe (the shutdown watchdog) */
 {
+    tt_console_exit();   /* the terminal's mode */
     int sig = __atomic_load_n(&tt_exit_signal, __ATOMIC_ACQUIRE);
     struct sigaction old;
     /* a signal the parent made us ignore (nohup) was never replaced: keep it, the caller's _exit follows */
@@ -1008,6 +1010,7 @@ static void exit_teardown(int code)
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
+    tt_console_exit();   /* the terminal's mode (console_input.cpp) */
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
@@ -1280,6 +1283,7 @@ void tt_process::freeze_gate(tt_thread *t)
 extern void tt_io_thread_exit(tt_thread *);
 extern void tt_reg_thread_exit(tt_thread *t);     /* registry.cpp */
 extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp */
+extern void tt_console_thread_gone(tt_thread *t); /* console_input.cpp */
 /* what tt_thread_finished does for a thread that ends itself, for one stopped for good (off suspend_lock) */
 static void rundown_owned(tt_thread *t)
 {
@@ -1292,6 +1296,7 @@ void tt_process::rundown_terminated(tt_thread *t)
 {
     ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
     thread_teardown_subsys(t);
+    ::tt_console_thread_gone(t);
     ::tt_io_thread_exit(t);
     rundown_owned(t);
 }
@@ -1483,6 +1488,7 @@ static DWORD terminate_for_peer(tt_thread *t, DWORD code)
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
     terminate_thread(t, code);
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
+        tt_console_exit();   /* the terminal's mode */
         if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) kill(getpid(), SIGKILL);
         for (;;) pause();
     }

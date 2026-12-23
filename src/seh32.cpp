@@ -20,6 +20,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#include "console_session.h"
 #include "frame_trace.h"
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
@@ -1746,6 +1747,7 @@ static volatile sig_atomic_t fatal_crash_sig32;
 static int crash32_phase2_busy;
 static void crash32_timeout_handler(int, siginfo_t *, void *)
 {
+    tt_console_exit();   /* the terminal's mode */
     static const char msg[] = "titania: timed out during host crash backtrace (loader lock), aborting\n";
     int fd = tt_process::tt_log_fd_cached();
     if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
@@ -1793,6 +1795,7 @@ static void reraise_sigabrt32(bool force_dfl)
     if (has_prev) {
         sigaction(SIGABRT, &prev, NULL);
     } else {
+        tt_console_exit();   /* the terminal's mode */
         struct sigaction dfl = {};
         dfl.sa_handler = SIG_DFL;
         sigemptyset(&dfl.sa_mask);
@@ -2009,6 +2012,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         int fd = tt_process::tt_log_fd_cached();
         if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
         if (write(2, msg, sizeof msg - 1) < 0) {}
+        tt_console_exit();   /* the terminal's mode */
         _exit(128 + sig);
     }
     /* the return to the program of a call that was stopped and given a new context (process.cpp, the program's last frame) */
@@ -2159,6 +2163,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         tt_relay_dump(120);
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)0xC0000409);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
+        tt_console_exit();   /* the terminal's mode */
         _exit((int)0xC0000409);
     }
     unsigned len, popped, reg;
@@ -2242,6 +2247,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)code);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, code);
+        tt_console_exit();   /* the terminal's mode */
         _exit((int)code);
     }
     memset(&ff->rec, 0, sizeof ff->rec);

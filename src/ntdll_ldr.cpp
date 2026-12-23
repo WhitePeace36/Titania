@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "util/acp_cut.h"
 #include "util/unwind_undo.h"
+#include "console_session.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
 #include "util/unwind_lock.h"
@@ -1941,6 +1942,7 @@ static WINAPI BOOLEAN tt_LdrControlFlowGuardEnforced(void) { return FALSE; }
 static WINAPI void tt_LdrFastFailInLoaderCallout(void)
 {
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
+    tt_console_exit();   /* the terminal's mode */
     _exit((int)0xC0000409);
 }
 

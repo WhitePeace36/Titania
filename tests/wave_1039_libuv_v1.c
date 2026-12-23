@@ -231,13 +231,16 @@ static void test_line_rest(void)
 {
     DWORD n = 0;
     CHECK(SetConsoleMode(conin, LINE_MODE));
-    type(L"\x00E9\x00E9\r");   /* a raw read takes the whole rest and gives a part back: that part ends a line (bug: the last read hung) */
-    CHECK(reads(3, "\xC3\xA9"));
+    /* Windows 11, sweep120 conread.utf8.2_letters.line3.raw3.line16: 3:C3A9C3 3:A90D0A waits, 3:7A0D0A (a read is full,
+     * also with a part of a character, and the raw read takes its other part and the end of the line) */
+    type(L"\x00E9\x00E9\r");
+    CHECK(reads(3, "\xC3\xA9\xC3"));
     CHECK(SetConsoleMode(conin, 0));
-    CHECK(reads(3, "\xC3\xA9\r"));
+    CHECK(reads(3, "\xA9\r\n"));
     CHECK(GetNumberOfConsoleInputEvents(conin, &n) && n == 0);   /* text, not keys */
     CHECK(SetConsoleMode(conin, LINE_MODE));
-    CHECK(reads(16, "\n"));
+    type(L"z\r");
+    CHECK(reads(16, "z\r\n"));
     CHECK(FlushConsoleInputBuffer(conin));
 
     type(L"\x00E9\x00E9\x00E9\r");   /* (bug: two events, and a '\n' in front of the next line) */
