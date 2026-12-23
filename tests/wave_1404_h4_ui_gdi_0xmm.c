@@ -18,6 +18,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <setjmp.h>
+#include "cc6_ctx.h"
 
 static jmp_buf g_seh_jb;
 static volatile LONG g_seh_arm = 0;
@@ -483,9 +484,31 @@ static void test_listbox_and_listview(void)
     SendMessageW(lb, LB_GETTEXT, 199, (LPARAM)s199);
     CHECK(wcscmp(s0, L"item_000") == 0 && wcscmp(s199, L"item_199") == 0, "LISTBOX LBS_SORT order");
 
-    /* ListView LVS_SORTASCENDING + groups */
+    LVGROUP modg;
+    /* version 5.82 has no groups: the values of this test on Windows 11 26100 (x64, x86) before it asked for version 6 */
     HWND lv = CreateWindowExW(0, L"SysListView32", L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SORTASCENDING,
                               160, 0, 220, 200, parent, NULL, NULL, NULL);
+    ZeroMemory(&modg, sizeof(modg));
+    modg.cbSize = sizeof(modg);
+    modg.mask = LVGF_HEADER | LVGF_GROUPID;
+    modg.pszHeader = (WCHAR *)L"G";
+    for (int g = 0; g < 3; g++) {
+        modg.iGroupId = 100 + g;
+        CHECK(SendMessageW(lv, LVM_INSERTGROUP, (WPARAM)-1, (LPARAM)&modg) == 0, "v5 LVM_INSERTGROUP");
+    }
+    CHECK(SendMessageW(lv, LVM_HASGROUP, 100, 0) == FALSE, "v5 LVM_HASGROUP");
+    modg.mask = LVGF_GROUPID;
+    modg.iGroupId = 500;
+    CHECK(SendMessageW(lv, LVM_SETGROUPINFO, 100, (LPARAM)&modg) == 0, "v5 LVM_SETGROUPINFO");
+    CHECK(SendMessageW(lv, LVM_HASGROUP, 500, 0) == FALSE, "v5 LVM_HASGROUP of the new id");
+    CHECK(SendMessageW(lv, LVM_SORTGROUPS, (WPARAM)grp_cmp_desc, 0) == FALSE, "v5 LVM_SORTGROUPS");
+    DestroyWindow(lv);
+
+    /* ListView LVS_SORTASCENDING + groups */
+    CHECK(cc6_begin(), "common controls 6");
+    lv = CreateWindowExW(0, L"SysListView32", L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SORTASCENDING,
+                         160, 0, 220, 200, parent, NULL, NULL, NULL);
+    cc6_end();
     CHECK(lv != NULL, "create SysListView32");
     SendMessageW(lv, LVM_ENABLEGROUPVIEW, TRUE, 0);
     for (int g = 0; g < 150; g++) {
@@ -526,7 +549,6 @@ static void test_listbox_and_listview(void)
     CHECK(wcscmp(qbuf, L"lv_149") == 0, "ListView LVS_SORTASCENDING last");
 
     /* Rename group id 100 -> 500, remove group 101, sort groups descending */
-    LVGROUP modg;
     ZeroMemory(&modg, sizeof(modg));
     modg.cbSize = sizeof(modg);
     modg.mask = LVGF_GROUPID;

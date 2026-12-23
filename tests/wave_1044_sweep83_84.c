@@ -479,6 +479,44 @@ static void test_listview(void)
     DestroyWindow(lv);
 }
 
+/* The same in a program without a manifest, version 5.82: there are no groups. Each value: this test on Windows 11 26100
+ * (x64 and x86) before it asked for version 6 */
+static void test_listview_v5(void)
+{
+    HWND lv = CreateWindowW(WC_LISTVIEWW, L"", WS_POPUP | LVS_REPORT, 0, 0, 240, 160, NULL, NULL, NULL, NULL);
+    CHECK(lv != NULL, "listview");
+    if (!lv) return;
+    LVCOLUMNW col;
+    memset(&col, 0, sizeof col);
+    col.mask = LVCF_TEXT | LVCF_WIDTH; col.cx = 100; col.pszText = (WCHAR *)L"Name";
+    SendMessageW(lv, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
+    LVGROUPMETRICS gm;
+    memset(&gm, 0, sizeof gm);
+    gm.cbSize = sizeof gm; gm.mask = LVGMF_BORDERSIZE | LVGMF_BORDERCOLOR | LVGMF_TEXTCOLOR;
+    SendMessageW(lv, LVM_GETGROUPMETRICS, 0, (LPARAM)&gm);
+    CHECK(gm.Left == 0 && gm.Top == 0 && gm.crLeft == 0, "v5 metrics %u %u %lx", gm.Left, gm.Top, (unsigned long)gm.crLeft);
+    CHECK(SendMessageW(lv, LVM_SORTGROUPS, (WPARAM)grp_cmp, 0) == 0, "v5 sort without a group list");
+    CHECK(lv_insgrp(lv, 2, -1) == 0 && lv_insgrp(lv, 2, -1) == 0, "v5 insert group");
+    CHECK(lv_insgrp(lv, I_GROUPIDNONE, -1) == 0, "v5 reserved id");
+    CHECK(SendMessageW(lv, LVM_SORTGROUPS, (WPARAM)grp_cmp, 0) == 0, "v5 sort");
+    LVITEMW it;
+    memset(&it, 0, sizeof it);
+    it.mask = LVIF_TEXT | LVIF_GROUPID; it.pszText = (WCHAR *)L"x"; it.iGroupId = 7;
+    CHECK(SendMessageW(lv, LVM_INSERTITEMW, 0, (LPARAM)&it) == 0, "v5 insert into a missing group");
+    it.iGroupId = I_GROUPIDNONE;
+    CHECK(SendMessageW(lv, LVM_INSERTITEMW, 0, (LPARAM)&it) == 0, "v5 insert ungrouped");
+    it.mask = LVIF_GROUPID; it.iItem = 0; it.iGroupId = 9;
+    CHECK(SendMessageW(lv, LVM_SETITEMW, 0, (LPARAM)&it) && lv_item_group(lv, 0) == -77, "v5 SETITEM to a missing group");
+    it.iGroupId = 2;
+    CHECK(SendMessageW(lv, LVM_SETITEMW, 0, (LPARAM)&it) && lv_item_group(lv, 0) == -77, "v5 SETITEM to a group");
+    LVHITTESTINFO ht;
+    memset(&ht, 0, sizeof ht);
+    ht.pt.x = -50; ht.pt.y = -50;
+    CHECK(SendMessageW(lv, LVM_HITTEST, (WPARAM)-1, (LPARAM)&ht) == -1 && ht.flags == 0x48 /* LVHT_ABOVE | LVHT_TOLEFT */, "v5 hit flags %x", ht.flags);
+    CHECK(SendMessageW(lv, LVM_REMOVEALLGROUPS, 0, 0) == 0, "v5 remove all");
+    DestroyWindow(lv);
+}
+
 /* ------------------------------------------------------------------ GDI+ (flat API) */
 typedef struct { UINT32 ver; void *cb; BOOL nothread, nocodecs; } GPIN;
 typedef struct { float X, Y; } GPF;
@@ -641,7 +679,10 @@ int main(void)
     test_storage();
     test_bars();
     test_tooltips();
+    CHECK(cc6_begin(), "common controls 6");   /* groups exist only there: Windows 11 26100, test_listview_v5 */
     test_listview();
+    cc6_end();
+    test_listview_v5();
     test_gdiplus();
     test_dwrite();
     CoUninitialize();

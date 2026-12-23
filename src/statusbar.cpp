@@ -396,7 +396,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 18: case 0x0400 + 19: {   /* SB_GETTIPTEXTA/W: LOWORD part, HIWORD buffer size */
         if (!lp) return 0;
         int n = UI_HIWORD(wp);
-        WCHAR buf[1024]; buf[0] = 0;
+        WCHAR buf[1025]; buf[0] = buf[1024] = 0;   /* one more than asked for: the tooltip can be subclassed */
         if (s->tips) {
             TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = h; ti.uId = UI_LOWORD(wp); ti.lpszText = buf;
             send(s->tips, 0x0400 + 56 /* TTM_GETTEXTW */, 1024, (LPARAM)&ti);

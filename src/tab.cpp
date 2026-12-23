@@ -420,7 +420,7 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
     redraw(t);
     tab_winevent(t->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
     if (t->dead) return at;
-    if (t->focus == -1) t->focus = at;
+    if (t->focus == -1 && at < (int)t->items.size()) t->focus = at;
     return at;
 }
 

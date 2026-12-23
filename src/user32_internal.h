@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <algorithm>
 #include <vector>
+#include "util/sent_text.h"
 
 void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, minimized or empty window wait for this */
 
@@ -1032,41 +1033,45 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     case 0x000E: case 0x0149: case 0x018A: {   /* the lengths: an ANSI sender gets the length in bytes */
         LRESULT r = call(m, wp, lp);
         if (!to_uni || r <= 0 || (m != 0x000E && !lb_strings(w, m)) || (tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) return r;
+        /* an ANSI procedure of the program in front of a combo box is told the bytes of the Unicode text (Windows 11, sweep173
+         * text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_true.writes_30_characters: 4 characters are 8) */
+        if (m == 0x0149 && w && !w->proc_unicode && !runtime_proc((const void *)w->proc)) return r * 2;
         UINT gm = m == 0x000E ? 0x000D : m == 0x0149 ? 0x0148 : 0x0189;
-        WCHAR *t = (WCHAR *)calloc((size_t)r + 2, 2);
+        tt::ItemText b(r);
+        WCHAR *t = (WCHAR *)b.data;
         if (!t) return r;
         LRESULT k = call(gm, m == 0x000E ? (WPARAM)r + 1 : wp, (LPARAM)t);
         if (k > 0) { if (k > r) k = r; t[k] = 0; char *a = tt_w2acp(t, (int)k); if (a) { r = (LRESULT)strlen(a); free(a); } }
-        free(t);
         return r;
     }
     case 0x0148: case 0x0189: {   /* CB_GETLBTEXT, LB_GETTEXT: the buffer is as long as the item's text */
         if (!lp || !lb_strings(w, m)) return call(m, wp, lp);
-        LRESULT len = call(m == 0x0148 ? 0x0149 : 0x018A, wp, 0);
-        if (len < 0) return len;
-        void *t = calloc((size_t)len * 2 + 2, 1);
+        tt::ItemText b(call, m, wp, to_uni, INTPTR_MAX, true);
+        void *const t = b.data;
         if (!t) return -1;
-        LRESULT r = call(m, wp, (LPARAM)t);
+        LRESULT r = b.r;
+        const int k = (int)std::min<size_t>(r < 0 ? 0 : (size_t)r, std::min<size_t>(b.room, INT_MAX));
+        /* the bytes the caller gets, without a NUL when the text fills them (Windows 11, sweep173 text.*) */
+        const size_t cap = std::max<size_t>(8, (size_t)b.len * 2 + (to_uni ? 1 : 2));
         if (r >= 0 && !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) {
             if (to_uni) {
-                char *a = tt_w2acp((const WCHAR *)t, (int)(r < len ? r : len));
+                char *a = tt_w2acp((const WCHAR *)t, k);
                 if (a) {
-                    size_t n = strlen(a);
-                    if (tt_mem_writable((void *)lp, n + 1)) { memcpy((void *)lp, a, n + 1); r = (LRESULT)n; }
+                    size_t n = std::min(strlen(a), cap), bytes = std::min(n + 1, cap);
+                    if (tt_mem_writable((void *)lp, bytes)) { memcpy((void *)lp, a, bytes); r = (LRESULT)n; }
                     else r = -1;
                     free(a);
                 }
             } else {
-                WCHAR *u = tt_acp2w((const char *)t, (int)(r < len ? r : len));
+                WCHAR *u = tt_acp2w((const char *)t, k);
                 if (u) {
-                    size_t n = tt_wcslen(u);
-                    if (tt_mem_writable((void *)lp, (n + 1) * 2)) { memcpy((void *)lp, u, (n + 1) * 2); r = (LRESULT)n; }
+                    size_t n = std::min(tt_wcslen(u), cap / 2), bytes = std::min((n + 1) * 2, cap);
+                    if (tt_mem_writable((void *)lp, bytes)) { memcpy((void *)lp, u, bytes); r = (LRESULT)n; }
                     else r = -1;
                     free(u);
                 }
             }
         }
-        free(t);
         return r;
     }
     case 0x00C4: {   /* EM_GETLINE: the first WORD of the buffer is its size in the sender's units */

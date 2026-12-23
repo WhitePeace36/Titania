@@ -9043,7 +9043,7 @@ src/user32_display.cpp       ^test_user32_controls_1440\b
 src/menu.cpp                 ^test_user32_controls_1440\b
 tests/test_user32_controls_1440.c ^test_user32_controls_1440\b
 src/clipboard.cpp            ^(user32_585|test_user32_controls_1440)\b
-tests/cc6_ctx.h              ^(wave_958|wave_1044_sweep83_84|wave_1384_p4_gfx_ole_ui2)\b
+tests/cc6_ctx.h              ^(wave_958|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui|wave_1130_msvc_struct_layout_parity|wave_1244_conf_comctl_mid|wave_1384_p4_gfx_ole_ui2|wave_1404_h4_ui_gdi_0xmm)\b
 src/ws2_32_sock.cpp            ^test_perf_storm_net_fs_ldr_1440\b
 src/ws2_32_dns.cpp             ^test_perf_storm_net_fs_ldr_1440\b
 src/iocp.cpp                   ^test_perf_storm_net_fs_ldr_1440\b
@@ -9882,3 +9882,27 @@ src/util/east_asian_fonts.h    ^test_font_lists_1440\b
 src/util/cjk_break.h           ^test_font_lists_1440\b
 tests/test_font_lists_1440.c   ^test_font_lists_1440\b
 src/util/cjk_break.h           ^test_ieframe_paint_1440\b
+# program code that runs in the middle of a control's work (procedures, subclasses, notifications, tooltips, streams)
+src/util/sent_text.h           ^wave_1440_control_callbacks\b
+src/user32_internal.h          ^wave_1440_control_callbacks\b
+src/ui.h                       ^wave_1440_control_callbacks\b
+src/controls_ref.h             ^wave_1440_control_callbacks\b
+src/win32u_ext.cpp             ^wave_1440_control_callbacks\b
+src/user32_hooks.cpp           ^wave_1440_control_callbacks\b
+src/user32_xproc.cpp           ^wave_1440_control_callbacks\b
+src/user32_ui_ext.cpp          ^wave_1440_control_callbacks\b
+src/combobox.cpp               ^wave_1440_control_callbacks\b
+src/toolbar.cpp                ^wave_1440_control_callbacks\b
+src/listview.cpp               ^wave_1440_control_callbacks\b
+src/treeview.cpp               ^wave_1440_control_callbacks\b
+src/tab.cpp                    ^wave_1440_control_callbacks\b
+src/statusbar.cpp              ^wave_1440_control_callbacks\b
+src/comctl32.cpp               ^wave_1440_control_callbacks\b
+src/uiautomation.cpp           ^wave_1440_control_callbacks\b
+tests/wave_1440_control_callbacks.c ^wave_1440_control_callbacks\b
+src/scrollbar.cpp              ^test_list_bars_1440\b
+src/nonclient.cpp              ^test_list_bars_1440\b
+src/controls.cpp               ^test_list_bars_1440\b
+src/listview.cpp               ^test_list_bars_1440\b
+src/treeview.cpp               ^test_list_bars_1440\b
+tests/test_list_bars_1440.c    ^test_list_bars_1440\b

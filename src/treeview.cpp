@@ -281,7 +281,8 @@ void dispinfo(treeview *t, node *n, UINT mask, std::u16string *text, int *image,
 {
     NMTVDISPINFO_ di = {};
     di.item.mask = mask; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
-    WCHAR wbuf[1024]; char abuf[1024]; wbuf[0] = 0; abuf[0] = 0;
+    WCHAR wbuf[1025]; char abuf[1025];   /* one more than cchTextMax: a parent may fill all 1024 without a NUL */
+    wbuf[0] = wbuf[1024] = 0; abuf[0] = abuf[1024] = 0;
     di.item.pszText = t->unicode_notify ? (void *)wbuf : (void *)abuf;
     di.item.cchTextMax = 1024;
     tv_notify(t, &di.hdr, (int)code(t, TVN_GETDISPINFO));
@@ -1124,7 +1125,7 @@ void end_edit(treeview *t, bool cancel)
     NMTVDISPINFO_ di = {};
     di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | (cancel ? 0u : (UINT)TVIF_TEXT);
     di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
-    WCHAR wbuf[260] = {}; char abuf[260] = {};
+    WCHAR wbuf[261] = {}; char abuf[261] = {};   /* one more than cchTextMax: read again after the parent wrote to it */
     if (!cancel) {
         if (t->unicode_notify) { text_out(s, wbuf, 260, false); di.item.pszText = wbuf; di.item.cchTextMax = 260; }
         else { text_out(s, abuf, 260, true); di.item.pszText = abuf; di.item.cchTextMax = 260; }

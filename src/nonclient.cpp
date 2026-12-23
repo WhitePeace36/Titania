@@ -18,7 +18,7 @@
 
 using namespace tt_ui;
 
-void tt_scroll_paint_nc(HWND h, HDC dc);                 /* scrollbar.cpp */
+void tt_scroll_paint_nc(HWND h, HDC dc, bool whole);                 /* scrollbar.cpp */
 void tt_scroll_track_nc(HWND h, int bar, POINT screen);
 void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r);   /* menu.cpp */
 void tt_menu_track_bar(HWND h, POINT screen);
@@ -143,7 +143,7 @@ void tt_nc_paint(HWND h, WPARAM wp)
             }
         }
     }
-    tt_scroll_paint_nc(h, d.dc);
+    tt_scroll_paint_nc(h, d.dc, !clip || unclip_scroll);
     if (unclip_scroll) {
         UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));
         if (SelectClipRgn_) SelectClipRgn_(d.dc, clip);

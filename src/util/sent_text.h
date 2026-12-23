@@ -1,0 +1,76 @@
+/* Text asked from a window by messages: first its length, then the text. The window may be the program's own or
+ * subclassed, so neither answer is a size to rely on; only what was allocated here is. */
+#pragma once
+#include "titania.h"
+#include <limits.h>
+#include <stdint.h>
+#include <string>
+
+namespace tt {
+
+/* The text of a list or combo box item. LB_GETTEXT and CB_GETLBTEXT carry no buffer size: a procedure can write more
+ * than the length it gave. The block is therefore in the program's heap, as on Windows, never in the host's or on the
+ * stack, has at least 2048 bytes, and is read only up to `room` characters. */
+struct SpareBlock { void *p = nullptr; ~SpareBlock() { tt_heap_free(p); } };
+inline thread_local SpareBlock t_item_block;   /* the last small block of this thread: no heap call per message */
+struct ItemText {
+    static constexpr size_t SMALL = 2048;
+    void *data = nullptr;   /* room + 1 characters of either kind, zeroed; null: len < 0, or no memory */
+    const LRESULT len;      /* the length message's answer */
+    const size_t room;      /* the same, or more: the text ends there at the latest */
+    LRESULT r = -1;         /* the text message's answer */
+
+    /* the block alone, for a caller that sends the text message itself */
+    explicit ItemText(LRESULT n, bool more = false) : len(n), room(n < 0 ? 0 : more ? more_room((size_t)n) : (size_t)n)
+    {
+        if (n < 0 || room >= SIZE_MAX / 2 - 1) return;
+        size_t need = (room + 1) * 2;
+        if (need > SMALL) { data = tt_heap_alloc(need, true); return; }
+        data = t_item_block.p;
+        t_item_block.p = nullptr;   /* a procedure that asks for a text itself gets another block */
+        if (data || (data = tt_heap_alloc(SMALL, false))) memset(data, 0, need);   /* the rest is never read */
+    }
+    /* send(message, wParam, lParam); text_msg: 0x0189 LB_GETTEXT or 0x0148 CB_GETLBTEXT. A length above max_len is taken
+     * as -1. The text message is not sent when data is null. more: more_room() characters instead of the length */
+    template <class Send>
+    ItemText(Send &&send, UINT text_msg, WPARAM item, bool wide, LRESULT max_len = INTPTR_MAX, bool more = false)
+        : ItemText(checked_len((LRESULT)send(text_msg == 0x0148 ? 0x0149u : 0x018Au, item, (LPARAM)0), max_len), more)
+    {
+        if (!data) return;
+        r = (LRESULT)send(text_msg, item, (LPARAM)data);
+        end(wide);
+    }
+    ~ItemText()
+    {
+        if (data && (room + 1) * 2 <= SMALL && !t_item_block.p) t_item_block.p = data;
+        else tt_heap_free(data);
+    }
+    ItemText(const ItemText &) = delete;
+    ItemText &operator=(const ItemText &) = delete;
+
+    void end(bool wide) { if (wide) ((WCHAR *)data)[room] = 0; else ((char *)data)[room] = 0; }
+    /* What SendMessage hands between ANSI and Unicode for an item with this length: a window that said too little loses
+     * nothing of a short text (Windows 11, sweep173 text.*) */
+    static size_t more_room(size_t n) { return n >= SIZE_MAX / 8 ? n : n < 4 ? 8 : 2 * n + 1; }
+
+private:
+    static LRESULT checked_len(LRESULT n, LRESULT max_len) { return n > max_len ? -1 : n; }
+};
+
+/* a window's text (GetWindowTextLengthW, GetWindowTextW); empty when the length is no size one can allocate */
+static inline std::u16string window_text(HWND h)
+{
+    static void *len_slot, *text_slot;
+    auto get_len = (int (WINAPI *)(HWND))tt_cached_builtin(&len_slot, "user32", "GetWindowTextLengthW");
+    auto get_text = (int (WINAPI *)(HWND, WCHAR *, int))tt_cached_builtin(&text_slot, "user32", "GetWindowTextW");
+    int n = get_len(h);
+    if (n <= 0) return {};
+    WCHAR *b = (WCHAR *)calloc((size_t)n + 2, sizeof(WCHAR));   /* calloc: the size cannot wrap; one more: it always ends */
+    if (!b) return {};
+    get_text(h, b, n < INT_MAX ? n + 1 : n);
+    std::u16string s((const char16_t *)b);
+    free(b);
+    return s;
+}
+
+}

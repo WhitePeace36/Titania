@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cc6_ctx.h"
 
 static int g_pass, g_fail;
 
@@ -722,6 +723,40 @@ static LRESULT CALLBACK lv_parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcA(h, m, wp, lp);
 }
 
+/* the messages that came with version 6 */
+static void listview_v6(HWND par)
+{
+    CHECK(cc6_begin(), "common controls 6");
+    HWND lv = CreateWindowA(WC_LISTVIEWA, "", WS_CHILD | WS_VISIBLE | LVS_REPORT, 0, 0, 300, 200, par, (HMENU)4, NULL, NULL);
+    HWND lvo = CreateWindowA(WC_LISTVIEWA, "", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA, 0, 0, 200, 200, par, (HMENU)5, NULL, NULL);
+    cc6_end();
+    LVCOLUMNA col = {0};
+    col.mask = LVCF_WIDTH | LVCF_TEXT; col.cx = 50; col.pszText = (char *)"C0";
+    SendMessageA(lv, LVM_INSERTCOLUMNA, 0, (LPARAM)&col);
+    LVITEMA it = {0};
+    it.mask = LVIF_TEXT; it.pszText = (char *)"foo";
+    for (it.iItem = 0; it.iItem < 3; it.iItem++) SendMessageA(lv, LVM_INSERTITEMA, 0, (LPARAM)&it);
+    CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 0, 0) == 0 && SendMessageA(lv, LVM_MAPINDEXTOID, 1, 0) == 1,
+          "LVM_MAPINDEXTOID initial");
+    CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 99, 0) == (LRESULT)-1, "LVM_MAPINDEXTOID OOB");
+    SendMessageA(lv, LVM_DELETEITEM, 1, 0);
+    CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 1, 0) == 2 && SendMessageA(lv, LVM_MAPIDTOINDEX, 2, 0) == 1 &&
+          SendMessageA(lv, LVM_MAPIDTOINDEX, 1, 0) == (LRESULT)-1, "MapIndexToID/MapIDToIndex after delete");
+    LVITEMINDEX idx = { -1, 0 };
+    CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, 0, LVNI_ALL) == FALSE, "GetNextItemIndex NULL");
+    CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, (WPARAM)&idx, LVNI_ALL) == TRUE && idx.iItem == 0, "GetNextItemIndex #0");
+    CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, (WPARAM)&idx, LVNI_ALL) == TRUE && idx.iItem == 1, "GetNextItemIndex #1");
+    CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, (WPARAM)&idx, LVNI_ALL) == FALSE && idx.iItem == -1, "GetNextItemIndex end");
+    CHECK(SendMessageA(lv, LVM_CANCELEDITLABEL, 0, 0) == TRUE, "CancelEditLabel returns TRUE");
+    g_lv_begin_scroll = g_lv_end_scroll = 0;
+    SendMessageA(lv, LVM_SCROLL, 1, 0);
+    CHECK(g_lv_begin_scroll == 1 && g_lv_end_scroll == 1, "LVM_SCROLL notifications");
+    SendMessageA(lvo, LVM_SETITEMCOUNT, 10, 0);
+    CHECK(SendMessageA(lvo, LVM_MAPINDEXTOID, 0, 0) == (LRESULT)-1, "LVS_OWNERDATA MapIndexToID -> -1");
+    DestroyWindow(lvo);
+    DestroyWindow(lv);
+}
+
 static void test_listview(void)
 {
     WNDCLASSA wc = {0};
@@ -752,24 +787,24 @@ static void test_listview(void)
         it.pszText = (char *)"baz";
         it.iItem = 2; SendMessageA(lv, LVM_INSERTITEMA, 0, (LPARAM)&it);
 
-        CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 0, 0) == 0 && SendMessageA(lv, LVM_MAPINDEXTOID, 1, 0) == 1,
-              "LVM_MAPINDEXTOID initial");
-        CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 99, 0) == (LRESULT)-1, "LVM_MAPINDEXTOID OOB");
+        /* version 5.82 knows none of these: the values of this test on Windows 11 26100 (x64, x86); version 6: listview_v6 */
+        CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 0, 0) == 0 && SendMessageA(lv, LVM_MAPINDEXTOID, 1, 0) == 0,
+              "v5 LVM_MAPINDEXTOID initial");
+        CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 99, 0) == 0, "v5 LVM_MAPINDEXTOID OOB");
 
         /* Focus item 1, delete item 1 -> focus moves to new item 1 ("baz", id 2) */
         LVITEMA st = {0}; st.stateMask = LVIS_FOCUSED; st.state = LVIS_FOCUSED;
         SendMessageA(lv, LVM_SETITEMSTATE, 1, (LPARAM)&st);
         SendMessageA(lv, LVM_DELETEITEM, 1, 0);
         CHECK(SendMessageA(lv, LVM_GETITEMSTATE, 1, LVIS_FOCUSED) == LVIS_FOCUSED, "DeleteItem focus transfer");
-        CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 1, 0) == 2 && SendMessageA(lv, LVM_MAPIDTOINDEX, 2, 0) == 1 &&
-              SendMessageA(lv, LVM_MAPIDTOINDEX, 1, 0) == (LRESULT)-1, "MapIndexToID/MapIDToIndex after delete");
+        CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 1, 0) == 0, "v5 MapIndexToID after delete");
+        CHECK(SendMessageA(lv, LVM_MAPIDTOINDEX, 2, 0) == 1 && SendMessageA(lv, LVM_MAPIDTOINDEX, 1, 0) == (LRESULT)-1,
+              "MapIDToIndex after delete");   /* not recorded in version 5.82 */
 
         /* LVM_GETNEXTITEMINDEX */
         LVITEMINDEX idx = { -1, 0 };
         CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, 0, LVNI_ALL) == FALSE, "GetNextItemIndex NULL");
-        CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, (WPARAM)&idx, LVNI_ALL) == TRUE && idx.iItem == 0, "GetNextItemIndex #0");
-        CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, (WPARAM)&idx, LVNI_ALL) == TRUE && idx.iItem == 1, "GetNextItemIndex #1");
-        CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, (WPARAM)&idx, LVNI_ALL) == FALSE && idx.iItem == -1, "GetNextItemIndex end");
+        CHECK(SendMessageA(lv, LVM_GETNEXTITEMINDEX, (WPARAM)&idx, LVNI_ALL) == FALSE && idx.iItem == -1, "v5 GetNextItemIndex");
 
         /* LVM_FINDITEM LVFI_SUBSTRING prefix (case-insensitive) */
         LVFINDINFOA fi = {0};
@@ -840,7 +875,7 @@ static void test_listview(void)
             SendMessageA(ed, WM_KEYDOWN, VK_ESCAPE, 0);
             CHECK(g_lv_end_edit_cnt == 1 && !g_lv_end_edit_had_text && !IsWindow(ed), "EditLabel ESC cancels synchronously");
         }
-        CHECK(SendMessageA(lv, LVM_CANCELEDITLABEL, 0, 0) == TRUE, "CancelEditLabel returns TRUE");
+        CHECK(SendMessageA(lv, LVM_CANCELEDITLABEL, 0, 0) == FALSE, "v5 CancelEditLabel");
 
         /* LVM_REDRAWITEMS, HoverTime, CreateDragImage, Scroll notifications, CLR_NONE WM_ERASEBKGND */
         CHECK(SendMessageA(lv, LVM_REDRAWITEMS, 1, 0) == TRUE, "LVM_REDRAWITEMS inverted returns TRUE");
@@ -853,7 +888,7 @@ static void test_listview(void)
 
         g_lv_begin_scroll = g_lv_end_scroll = 0;
         SendMessageA(lv, LVM_SCROLL, 1, 0);
-        CHECK(g_lv_begin_scroll == 1 && g_lv_end_scroll == 1, "LVM_SCROLL notifications");
+        CHECK(g_lv_begin_scroll == 0 && g_lv_end_scroll == 0, "v5 LVM_SCROLL notifications");
 
         SendMessageA(lv, LVM_SETBKCOLOR, 0, CLR_NONE);
         g_lv_erase_fwd = 0;
@@ -878,6 +913,8 @@ static void test_listview(void)
         ImageList_Destroy(himl);
         DestroyWindow(lv);
     }
+
+    listview_v6(par);
 
     /* 11b. LVS_ICON spacing + ApproximateViewRect + GetOrigin */
     HWND lvi = CreateWindowA(WC_LISTVIEWA, "", WS_CHILD | WS_VISIBLE | LVS_ICON,
@@ -906,7 +943,7 @@ static void test_listview(void)
                              0, 0, 200, 200, par, (HMENU)3, wc.hInstance, NULL);
     if (lvo) {
         SendMessageA(lvo, LVM_SETITEMCOUNT, 10, 0);
-        CHECK(SendMessageA(lvo, LVM_MAPINDEXTOID, 0, 0) == (LRESULT)-1, "LVS_OWNERDATA MapIndexToID -> -1");
+        CHECK(SendMessageA(lvo, LVM_MAPINDEXTOID, 0, 0) == 0, "v5 LVS_OWNERDATA MapIndexToID");
         g_lv_odfind = 0;
         LVFINDINFOA fi = {0}; fi.flags = LVFI_STRING; fi.psz = "needle";
         LRESULT idx = SendMessageA(lvo, LVM_FINDITEMA, (WPARAM)-1, (LPARAM)&fi);

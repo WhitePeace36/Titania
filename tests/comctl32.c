@@ -434,9 +434,40 @@ static int group_at(HWND lv, int index) { LVGROUP g; memset(&g, 0, sizeof g); g.
 static int item_group(HWND lv, int i) { LVITEMW it = { LVIF_GROUPID }; it.iItem = i; it.iGroupId = -77; return ListView_GetItem(lv, &it) ? it.iGroupId : -77; }
 static void click_at(HWND lv, int x, int y) { SendMessageW(lv, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)); SendMessageW(lv, WM_LBUTTONUP, 0, MAKELPARAM(x, y)); }
 /* list view groups: LVM_*GROUP*, LVIF_GROUPID, the grouped report layout, painting and hit-testing */
-static void test_listview_groups(void)
+/* Version 5.82, messages without a Windows recording (LISTS-11): the answers of version 6, but no item moves (recorded) */
+static void test_listview_groups_v5(void)
 {
-    HWND lv = make_lv(LVS_REPORT | LVS_SHOWSELALWAYS);
+    HWND lv = make_lv(LVS_REPORT | LVS_SHOWSELALWAYS), od = make_lv(LVS_REPORT | LVS_OWNERDATA);
+    LVCOLUMNW col = { LVCF_WIDTH }; col.cx = 150;
+    ListView_InsertColumn(lv, 0, &col);
+    for (int i = 0; i < 50; i++) insert(lv, i, L"item", i);
+    ListView_EnsureVisible(lv, 40, FALSE);
+    RECT was = { LVIR_BOUNDS }, now = { LVIR_BOUNDS };
+    CHECK(SendMessageW(lv, LVM_GETITEMRECT, 40, (LPARAM)&was) && ListView_GetTopIndex(lv) > 0);
+    CHECK(!ListView_IsGroupViewEnabled(lv));
+    CHECK(ListView_EnableGroupView(lv, TRUE) == 1 && ListView_EnableGroupView(lv, TRUE) == 0 && ListView_IsGroupViewEnabled(lv));
+    CHECK(SendMessageW(lv, LVM_GETITEMRECT, 40, (LPARAM)&now) && EqualRect(&was, &now));
+    WCHAR hb[16]; LVGROUP q; memset(&q, 0, sizeof q);
+    q.cbSize = sizeof q; q.mask = LVGF_HEADER | LVGF_GROUPID; q.pszHeader = hb; q.cchHeader = 16;
+    CHECK(ListView_GetGroupInfo(lv, 99, &q) == -1);
+    LVINSERTGROUPSORTED is; memset(&is, 0, sizeof is);
+    is.pfnGroupCompare = group_asc; is.lvGroup.cbSize = sizeof(LVGROUP); is.lvGroup.mask = LVGF_GROUPID | LVGF_HEADER; is.lvGroup.pszHeader = L"Twenty"; is.lvGroup.iGroupId = 20;
+    CHECK(ListView_InsertGroupSorted(lv, &is) == 0);
+    is.lvGroup.iGroupId = 10;
+    CHECK(ListView_InsertGroupSorted(lv, &is) == 0 && ListView_InsertGroupSorted(lv, NULL) == -1);
+    CHECK(ListView_GetGroupInfo(lv, 20, &q) == 20 && !wcscmp(hb, L"Twenty") && ListView_GetGroupInfo(lv, 20, NULL) == -1);
+    LVGROUPMETRICS gm; memset(&gm, 0, sizeof gm);
+    gm.cbSize = sizeof gm; gm.mask = LVGMF_BORDERSIZE; gm.Top = 30;
+    CHECK(SendMessageW(lv, LVM_SETGROUPMETRICS, 0, (LPARAM)&gm) == 0);
+    memset(&now, 0, sizeof now); now.left = LVIR_BOUNDS;
+    CHECK(SendMessageW(lv, LVM_GETITEMRECT, 40, (LPARAM)&now) && EqualRect(&was, &now));
+    CHECK(ListView_EnableGroupView(lv, FALSE) == 1 && ListView_EnableGroupView(lv, FALSE) == 0 && !ListView_IsGroupViewEnabled(lv));
+    CHECK(ListView_EnableGroupView(od, TRUE) == -1 && !ListView_IsGroupViewEnabled(od));
+    DestroyWindow(od); DestroyWindow(lv);
+}
+static void test_listview_groups(void)   /* groups came with version 6: test_listview_v5 in wave_1044_sweep83_84.c */
+{
+    HWND lv = make_lv_v6(LVS_REPORT | LVS_SHOWSELALWAYS);
     CHECK(lv != NULL);
     MoveWindow(lv, 0, 0, 300, 260, FALSE);
     LVCOLUMNW col = { LVCF_TEXT | LVCF_WIDTH }; col.pszText = L"Name"; col.cx = 150;
@@ -445,7 +476,7 @@ static void test_listview_groups(void)
     CHECK(!ListView_IsGroupViewEnabled(lv));
     CHECK(ListView_EnableGroupView(lv, TRUE) == 1 && ListView_EnableGroupView(lv, TRUE) == 0 && ListView_IsGroupViewEnabled(lv));
     CHECK(ListView_EnableGroupView(lv, FALSE) == 1 && ListView_EnableGroupView(lv, FALSE) == 0 && !ListView_IsGroupViewEnabled(lv));
-    HWND od = make_lv(LVS_REPORT | LVS_OWNERDATA);
+    HWND od = make_lv_v6(LVS_REPORT | LVS_OWNERDATA);
     CHECK(ListView_EnableGroupView(od, TRUE) == -1 && !ListView_IsGroupViewEnabled(od));
     DestroyWindow(od);
 
@@ -662,11 +693,11 @@ static void test_listview_groups_more(void)
 {
     RECT r, a, b;
     /* a comparator that destroys the list view: FALSE / -1 and no crash */
-    HWND lv = make_lv(LVS_REPORT);
+    HWND lv = make_lv_v6(LVS_REPORT);
     add_group(lv, 1); add_group(lv, 2); add_group(lv, 3);
     reent_lv = lv;
     CHECK(!ListView_SortGroups(lv, group_destroy, NULL) && !IsWindow(lv));
-    lv = make_lv(LVS_REPORT);
+    lv = make_lv_v6(LVS_REPORT);
     add_group(lv, 1);
     reent_lv = lv;
     LVINSERTGROUPSORTED is; memset(&is, 0, sizeof is);
@@ -674,7 +705,7 @@ static void test_listview_groups_more(void)
     CHECK(ListView_InsertGroupSorted(lv, &is) == -1 && !IsWindow(lv));
 
     /* inconsistent comparators: LVM_SORTGROUPS, LVM_SORTITEMS and DPA_Sort keep every element */
-    lv = make_lv(LVS_REPORT);
+    lv = make_lv_v6(LVS_REPORT);
     for (int k = 0; k < 64; k++) { add_group(lv, k); insert(lv, k, L"x", k); }
     flaky = 0;
     CHECK(ListView_SortGroups(lv, group_flaky, NULL) && ListView_GetGroupCount(lv) == 64);
@@ -711,7 +742,7 @@ static void test_listview_groups_more(void)
     DestroyWindow(lv);
 
     /* scrolling a grouped report view by pixels: lines, the wheel, the ends; a fill defers its scroll bars */
-    lv = make_lv(LVS_REPORT);
+    lv = make_lv_v6(LVS_REPORT);
     LVCOLUMNW col = { LVCF_WIDTH }; col.cx = 150;
     ListView_InsertColumn(lv, 0, &col);
     add_group(lv, 1); add_group(lv, 2);
@@ -737,7 +768,7 @@ static void test_listview_groups_more(void)
     DestroyWindow(lv);
 
     /* keys move over the shown items in display order, across groups: 0 2 4 | 1 3 5 */
-    lv = make_lv(LVS_REPORT);
+    lv = make_lv_v6(LVS_REPORT);
     ListView_InsertColumn(lv, 0, &col);
     add_group(lv, 10); add_group(lv, 20);
     CHECK(ListView_EnableGroupView(lv, TRUE) == 1);
@@ -783,7 +814,17 @@ static void test_listview_more(void)
     ListView_InsertColumn(lv, 0, &col);
     for (int k = 0; k < 100; k++) { WCHAR t[16]; swprintf(t, 16, L"row %d", k); insert(lv, k, t, k); }
     CHECK(ListView_GetTopIndex(lv) == 0 && (GetWindowLongW(lv, GWL_STYLE) & WS_VSCROLL));
-    CHECK(ListView_EnsureVisible(lv, 50, FALSE) && ListView_IsItemVisible(lv, 50) && !ListView_IsItemVisible(lv, 0));
+    CHECK(ListView_EnsureVisible(lv, 50, FALSE));
+    RECT at = { LVIR_BOUNDS }, cl;
+    GetClientRect(lv, &cl);
+    CHECK(SendMessageW(lv, LVM_GETITEMRECT, 50, (LPARAM)&at) && at.top >= 0 && at.bottom <= cl.bottom);
+    /* version 5.82 has no LVM_ISITEMVISIBLE: Windows 11 26100, sweep173 list.v5.wParam_high_bits.LVM_ISITEMVISIBLE.plain */
+    CHECK(!ListView_IsItemVisible(lv, 50) && !ListView_IsItemVisible(lv, 0));
+    HWND lv6 = make_lv_v6(LVS_REPORT | LVS_NOCOLUMNHEADER);
+    ListView_InsertColumn(lv6, 0, &col);
+    for (int k = 0; k < 100; k++) insert(lv6, k, L"row", k);
+    CHECK(ListView_EnsureVisible(lv6, 50, FALSE) && ListView_IsItemVisible(lv6, 50) && !ListView_IsItemVisible(lv6, 0));
+    DestroyWindow(lv6);
     int top = ListView_GetTopIndex(lv);
     CHECK(top > 0 && GetScrollPos(lv, SB_VERT) == top);
     SendMessageW(lv, WM_VSCROLL, SB_LINEDOWN, 0);
@@ -1921,7 +1962,7 @@ static void test_toolbar(void)
     /* with the arrows the button grows by the arrow, and only the arrow drops down */
     CHECK(SendMessageW(tb, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DRAWDDARROWS) == 0 && SendMessageW(tb, TB_GETEXTENDEDSTYLE, 0, 0) == TBSTYLE_EX_DRAWDDARROWS);
     SendMessageW(tb, TB_GETITEMRECT, 3, (LPARAM)&r3);
-    CHECK(r3.right - r3.left == LOWORD(SendMessageW(tb, TB_GETBUTTONSIZE, 0, 0)) + 11);
+    CHECK(r3.right - r3.left == LOWORD(SendMessageW(tb, TB_GETBUTTONSIZE, 0, 0)) + 15);   /* Windows 11 26100, sweep173 wrap.v5|v6.*.DROPDOWN.DRAWDDARROWS.3_buttons: 38 for a 23 wide button */
     nccn = 0;
     SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r3.left + 3, r3.top + 3));
     SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r3.left + 3, r3.top + 3));
@@ -3201,6 +3242,7 @@ int main(void)
     test_listview_report();
     test_listview_more();
     test_listview_groups();
+    test_listview_groups_v5();
     test_listview_groups_more();
     /* Audit 1.13 (Vista+ LVN_GETDISPINFOW stack safety) + Audit 2.3 (WM_SETREDRAW(FALSE) bulk insert in LVS_SMALLICON) */
     {

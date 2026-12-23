@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include "cc6_ctx.h"
 
 static int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -29,11 +30,13 @@ static FARPROC gp(const char *dll, const char *fn)
 }
 
 /* ------------------------------------------------------------------ list view: ungrouped item in group view */
-static void test_listview(void)
+static void test_listview(BOOL v6)   /* without version 6 there are no groups: item 1 has its place */
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES };
     InitCommonControlsEx(&icc);
+    if (v6) CHECK(cc6_begin(), "common controls 6");
     HWND lv = CreateWindowW(WC_LISTVIEWW, L"", WS_POPUP | LVS_REPORT, 0, 0, 240, 160, NULL, NULL, NULL, NULL);
+    if (v6) cc6_end();
     CHECK(lv != NULL, "listview");
     if (!lv) return;
     LVCOLUMNW col;
@@ -54,9 +57,11 @@ static void test_listview(void)
     RECT r = { LVIR_BOUNDS };
     CHECK(SendMessageW(lv, LVM_GETITEMRECT, 0, (LPARAM)&r) && r.bottom > r.top, "grouped item rect");
     r.left = LVIR_BOUNDS;
-    CHECK(!SendMessageW(lv, LVM_GETITEMRECT, 1, (LPARAM)&r), "item no group shows has no rect");
+    if (v6) CHECK(!SendMessageW(lv, LVM_GETITEMRECT, 1, (LPARAM)&r), "item no group shows has no rect");
+    else CHECK(SendMessageW(lv, LVM_GETITEMRECT, 1, (LPARAM)&r) == 1, "v5: no groups");   /* this line on Windows 11 26100, x64 and x86 */
     r.left = LVIR_LABEL;
-    CHECK(!SendMessageW(lv, LVM_GETITEMRECT, 1, (LPARAM)&r), "no label rect either");
+    if (v6) CHECK(!SendMessageW(lv, LVM_GETITEMRECT, 1, (LPARAM)&r), "no label rect either");
+    else CHECK(SendMessageW(lv, LVM_GETITEMRECT, 1, (LPARAM)&r) == 1, "v5: label");   /* as before */
     /* misuse */
     CHECK(!SendMessageW(lv, LVM_GETITEMRECT, 0, 0), "NULL rect");
     r.left = LVIR_BOUNDS;
@@ -338,7 +343,8 @@ static void test_icons(void)
 
 int main(void)
 {
-    test_listview();
+    test_listview(TRUE);
+    test_listview(FALSE);
     test_toolbar();
     test_gdiplus();
     test_gdi();

@@ -75,7 +75,16 @@ extern "C" bool tt_xproc_scroll_query(HWND h, uint32_t kind, uint32_t bar_or_obj
 extern "C" bool tt_xproc_scroll_call(HWND h, uint32_t op, uint32_t wp, uint32_t lp, uint64_t a0, uint64_t a1, LRESULT *res);
 namespace {
 struct sb_info { int min = 0, max = 100, pos = 0; UINT page = 0, flags = 0; };
-struct sb_win { sb_info bar[3]; bool std = false, ctl = false; };
+/* What a window's bar looks like. at: the window on the screen, so that a bar whose window went elsewhere without a repaint is
+ * drawn there. All zero: not known */
+struct look {
+    int rect[4], at[2], arrow, thumb, thumb_len;
+    UINT up, down;   /* DFCS_INACTIVE, DFCS_PUSHED of the arrows */
+    bool dark1, dark2;
+    bool operator==(const look &) const = default;
+};
+/* on_screen: what draw() left there; two draws at once (busy, draws) leave it unknown */
+struct sb_win { sb_info bar[3]; bool std = false, ctl = false; look on_screen[2] = {}; int busy[2] = {}; uint32_t draws[2] = {}; };
 struct flat_sb {
     int cyvscroll = 0, cxhscroll = 0, cyhscroll = 0, cxvscroll = 0;
     int cxhthumb = 0, cyvthumb = 0;
@@ -188,32 +197,41 @@ bool bar_rect(HWND h, int bar, RECT *r, bool *vert)
 }
 bool bar_enabled(HWND h, int bar) { return bar != SB_CTL || enabled(h); }
 
-void draw(HWND h, HDC dc, int bar)
+/* what the bar has to look like now; false: it has no place */
+bool look_of(HWND h, int bar, sb_info *s, geom *g, look *k)
 {
     RECT r; bool vert;
-    if (!bar_rect(h, bar, &r, &vert) || rect_empty(r)) return;
-    sb_info s; bool tracked;
+    if (!bar_rect(h, bar, &r, &vert) || rect_empty(r)) return false;
+    RECT wr = {};
+    if (bar != SB_CTL) window_rect(h, &wr);
+    bool en = bar_enabled(h, bar);
+    tracking t;
     {
         tt::ScopedLock l(sb_lock);
         sb_info *i = info_of(h, bar, false);
-        s = i ? *i : sb_info();
-        if (!i) { s.max = bar == SB_CTL ? 0 : 100; }
-        tracked = track.hwnd == h && track.bar == bar;
+        *s = i ? *i : sb_info();
+        if (!i) { s->max = bar == SB_CTL ? 0 : 100; }
+        if (track.hwnd == h && track.bar == bar) t = track;
     }
-    bool en = bar_enabled(h, bar);
+    *g = layout(*s, r, vert, en);
+    int tp = g->thumb_pos;
+    if (g->thumb_len && t.hit == HIT_THUMB) {   /* the thumb follows the drag */
+        int64_t range = (int64_t)max_pos(*s) - (int64_t)s->min;
+        int room = g->len - 2 * g->arrow - g->thumb_len;
+        tp = g->arrow + (range > 0 ? (int)muldiv64(room, (int64_t)t.val - (int64_t)s->min, range) : 0);
+    }
+    *k = { { (int)r.left, (int)r.top, (int)r.right, (int)r.bottom }, { (int)wr.left, (int)wr.top }, g->arrow, tp, g->thumb_len,
+           (!en || (s->flags & ESB_DISABLE_LTUP) ? 0x100u /* DFCS_INACTIVE */ : 0) | (t.pressed && t.hit == HIT_TOP_ARROW ? 0x200u | 0x4000u /* DFCS_PUSHED | DFCS_FLAT */ : 0),
+           (!en || (s->flags & ESB_DISABLE_RTDN) ? 0x100u : 0) | (t.pressed && t.hit == HIT_BOTTOM_ARROW ? 0x200u | 0x4000u : 0),
+           t.pressed && t.hit == HIT_TOP_RECT, t.pressed && t.hit == HIT_BOTTOM_RECT };
+    return true;
+}
+void draw_parts(HWND h, HDC dc, int bar, const geom &ge, const look &k)
+{
     gdi g(dc);
-    tt_window *w = tt_window_get(h);
-    if (bar == SB_CTL && w && (w->style & (SBS_SIZEBOX | SBS_SIZEGRIP))) {   /* a size box: face color, grip */
-        g.fill(r, sysbrush(COLOR_BTNFACE));
-        if (w->style & SBS_SIZEGRIP) g.fctl(r, 3 /* DFC_SCROLL */, 8 /* DFCS_SCROLLSIZEGRIP */);
-        return;
-    }
-    geom ge = layout(s, r, vert, en);
-    UINT dis1 = !en || (s.flags & ESB_DISABLE_LTUP) ? 0x100 /* DFCS_INACTIVE */ : 0, dis2 = !en || (s.flags & ESB_DISABLE_RTDN) ? 0x100 : 0;
-    UINT push1 = tracked && track.pressed && track.hit == HIT_TOP_ARROW ? 0x200 | 0x4000 /* DFCS_PUSHED | DFCS_FLAT */ : 0;
-    UINT push2 = tracked && track.pressed && track.hit == HIT_BOTTOM_ARROW ? 0x200 | 0x4000 : 0;
-    g.fctl(part_rect(ge, 0, ge.arrow), 3 /* DFC_SCROLL */, (vert ? 0 /* DFCS_SCROLLUP */ : 2 /* DFCS_SCROLLLEFT */) | dis1 | push1);
-    g.fctl(part_rect(ge, ge.len - ge.arrow, ge.len), 3, (vert ? 1 /* DFCS_SCROLLDOWN */ : 3 /* DFCS_SCROLLRIGHT */) | dis2 | push2);
+    bool vert = ge.vert;
+    g.fctl(part_rect(ge, 0, ge.arrow), 3 /* DFC_SCROLL */, (vert ? 0 /* DFCS_SCROLLUP */ : 2 /* DFCS_SCROLLLEFT */) | k.up);
+    g.fctl(part_rect(ge, ge.len - ge.arrow, ge.len), 3, (vert ? 1 /* DFCS_SCROLLDOWN */ : 3 /* DFCS_SCROLLRIGHT */) | k.down);
     int a = ge.arrow, b = ge.len - ge.arrow;
     if (b <= a) return;
     HANDLE shaft = nullptr;
@@ -223,16 +241,51 @@ void draw(HWND h, HDC dc, int bar)
     }
     if (!shaft) shaft = sysbrush(COLOR_SCROLLBAR);
     if (!ge.thumb_len) { g.fill(part_rect(ge, a, b), shaft); return; }
-    int tp = ge.thumb_pos;
-    if (tracked && track.hit == HIT_THUMB) {   /* the thumb follows the drag */
-        int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
-        int room = (b - a) - ge.thumb_len;
-        tp = a + (range > 0 ? (int)muldiv64(room, (int64_t)track.val - (int64_t)s.min, range) : 0);
-    }
     HANDLE dark = sysbrush(COLOR_3DDKSHADOW);
-    g.fill(part_rect(ge, a, tp), tracked && track.pressed && track.hit == HIT_TOP_RECT ? dark : shaft);
-    g.fill(part_rect(ge, tp + ge.thumb_len, b), tracked && track.pressed && track.hit == HIT_BOTTOM_RECT ? dark : shaft);
-    g.edge(part_rect(ge, tp, tp + ge.thumb_len), 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);
+    g.fill(part_rect(ge, a, k.thumb), k.dark1 ? dark : shaft);
+    g.fill(part_rect(ge, k.thumb + ge.thumb_len, b), k.dark2 ? dark : shaft);
+    g.edge(part_rect(ge, k.thumb, k.thumb + ge.thumb_len), 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);
+}
+/* whole: dc is not clipped to a part of the bar */
+void draw(HWND h, HDC dc, int bar, bool whole = true)
+{
+    sb_info s; geom ge; look k;
+    if (!look_of(h, bar, &s, &ge, &k)) return;
+    if (bar == SB_CTL) {
+        tt_window *w = tt_window_get(h);
+        if (w && (w->style & (SBS_SIZEBOX | SBS_SIZEGRIP))) {   /* a size box: face color, grip */
+            gdi g(dc);
+            g.fill(ge.r, sysbrush(COLOR_BTNFACE));
+            if (w->style & SBS_SIZEGRIP) g.fctl(ge.r, 3 /* DFC_SCROLL */, 8 /* DFCS_SCROLLSIZEGRIP */);
+            return;
+        }
+        draw_parts(h, dc, bar, ge, k);
+        return;
+    }
+    look before = {}; uint32_t mine = 0; bool alone = false;
+    {
+        tt::ScopedLock l(sb_lock);
+        if (auto it = sb_map.find(h); it != sb_map.end()) {
+            sb_win &w = it->second;
+            before = w.on_screen[bar]; w.on_screen[bar] = {};
+            alone = !w.busy[bar]++; mine = ++w.draws[bar];
+        }
+    }
+    draw_parts(h, dc, bar, ge, k);
+    if (!mine) return;
+    tt::ScopedLock l(sb_lock);
+    auto it = sb_map.find(h);
+    if (it == sb_map.end() || !it->second.busy[bar]) return;   /* another window with this handle */
+    sb_win &w = it->second;
+    if (!--w.busy[bar] && alone && w.draws[bar] == mine && (whole || before == k)) w.on_screen[bar] = k;
+}
+bool shows_already(HWND h, int bar)
+{
+    sb_info s; geom ge; look k;
+    if (bar == SB_CTL || !look_of(h, bar, &s, &ge, &k)) return false;
+    tt::ScopedLock l(sb_lock);
+    auto it = sb_map.find(h);
+    return it != sb_map.end() && it->second.on_screen[bar] == k;
 }
 void redraw(HWND h, int bar)
 {
@@ -306,7 +359,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
     }
     if (action & 2) show_bar(h, bar, false);
     else if ((action & 4) && show_bar(h, bar, true)) {}
-    else if (redraw_now || (action & 1)) redraw(h, bar);
+    else if ((redraw_now || (action & 1)) && !shows_already(h, bar)) redraw(h, bar);   /* a list adds an item: mostly the same thumb */
     if (redraw_now && bar != SB_CTL) {
         if (tt_window *w2 = tt_window_get(h); w2 && !w2->destroyed &&
             (w2->style & (bar == SB_HORZ ? WS_HSCROLL_ : WS_VSCROLL_))) {
@@ -428,7 +481,7 @@ void tt_scroll_created(HWND h, DWORD style)
     flat_map.erase(h);
     if (style & (WS_HSCROLL_ | WS_VSCROLL_)) info_of(h, SB_VERT, true);
 }
-void tt_scroll_paint_nc(HWND h, HDC dc) { draw(h, dc, SB_HORZ); draw(h, dc, SB_VERT); }
+void tt_scroll_paint_nc(HWND h, HDC dc, bool whole) { draw(h, dc, SB_HORZ, whole); draw(h, dc, SB_VERT, whole); }
 void tt_scroll_track_nc(HWND h, int bar, POINT screen)
 {
     tt_window *w = tt_window_get(h);

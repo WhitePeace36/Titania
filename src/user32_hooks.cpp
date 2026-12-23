@@ -15,6 +15,7 @@
 #include "util/rwlock.h"
 #include "proclist.h"
 #include <deque>
+#include <optional>
 
 typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
 struct KBDLLHOOKSTRUCT_ { DWORD vkCode, scanCode, flags, time; ULONG_PTR dwExtraInfo; };
@@ -524,8 +525,10 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
 
     HWND h = w->hwnd;
     bool was_gone = w->destroyed;
-    alignas(16) uint8_t buf[CWP_BUF_SZ];
+    alignas(16) uint8_t stack_buf[CWP_BUF_SZ];
     alignas(16) uint8_t clean[CWP_BUF_SZ];
+    uint8_t *buf = stack_buf;
+    std::optional<tt::ItemText> item;   /* LB_GETTEXT, CB_GETLBTEXT: a procedure that writes more than it said must not hit this frame */
     WPARAM eff_wp = wp;
     LPARAM eff_lp = lp;
     DWORD wp_tmp = 0, lp_tmp = 0;
@@ -544,7 +547,7 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         if (!tt_mem_readable((const void *)lp, sizeof(COPYDATASTRUCT_))) { *out_res = 0; return true; }
         COPYDATASTRUCT_ cds{}; memcpy(&cds, (const void *)lp, sizeof cds);
         size_t extra = (cds.lpData && cds.cbData) ? (size_t)cds.cbData : 1u;
-        if (extra > sizeof(buf) - sizeof(COPYDATASTRUCT_)) return false;
+        if (extra > sizeof(stack_buf) - sizeof(COPYDATASTRUCT_)) return false;
         if (cds.lpData && cds.cbData && !tt_mem_readable(cds.lpData, cds.cbData)) { *out_res = 0; return true; }
         sz = sizeof(COPYDATASTRUCT_) + extra;
         memset(buf, 0, sz);
@@ -571,7 +574,10 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
             lb_max_chars = (size_t)len + 1u;
             sz = lb_max_chars * text_csz;
             if (sz < 2048u) sz = 2048u;
-            memset(buf, 0, sz); memset(clean, 0, sz);
+            item.emplace((LRESULT)(sz / 2 - 1));
+            if (!item->data) return false;
+            buf = (uint8_t *)item->data;
+            memset(clean, 0, sz);
             eff_lp = (LPARAM)buf;
         }
     } else {

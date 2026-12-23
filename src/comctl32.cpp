@@ -231,11 +231,11 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         WCHAR *orig_w = (WCHAR *)rd_ptr(ptxt_raw);
         std::vector<char> abuf;
         bool replaced = false;
+        const int cap = rd_cap(pmax_raw);   /* the size of the control's buffer, whatever the parent writes over it */
 
         if (!has_mask) {
             if (d.flags & PNF_NULL_NO_MASK) wr_ptr(ptxt_raw, nullptr);
         } else if (orig_w || (d.flags & PNF_EMPTY_IF_NULL)) {
-            int cap = rd_cap(pmax_raw);
             if (d.flags & PNF_ZERO_SEND) {
                 abuf.assign((size_t)std::max(cap, 1), 0);
                 wr_ptr(ptxt_raw, abuf.data());
@@ -247,11 +247,11 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
                 wr_ptr(ptxt_raw, abuf.data());
                 replaced = true;
             } else if (d.flags & PNF_CONV_RECV) {
-                abuf.assign((size_t)std::max(cap, 1), 0);
+                abuf.assign((size_t)std::max(cap, 1) + 1, 0);   /* the last byte stays 0: a parent may fill all of cap */
                 if (orig_w) {
                     size_t wn = 0;
                     if (tt_safe_wcsnlen(orig_w, (size_t)std::max(cap, 256), &wn)) {
-                        size_t nb = std::min((wn + 1) * sizeof(WCHAR), abuf.size());
+                        size_t nb = std::min((wn + 1) * sizeof(WCHAR), abuf.size() - 1);
                         memcpy(abuf.data(), orig_w, nb);
                     }
                 }
@@ -277,10 +277,10 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         if (replaced) {
             const char *ret_a = (const char *)rd_ptr(ptxt_raw);
             if ((d.flags & PNF_CONV_RECV) && orig_w) {
-                int cap = rd_cap(pmax_raw);
-                if (ret_a && cap > 0) {
+                int room = std::min(cap, rd_cap(pmax_raw));
+                if (ret_a && room > 0) {
                     auto wv = pager_a2w(ret_a);
-                    pager_copy_w_trunc(orig_w, cap, wv);
+                    pager_copy_w_trunc(orig_w, room, wv);
                 }
             }
             wr_ptr(ptxt_raw, orig_w);
@@ -2015,7 +2015,7 @@ static void comboex_send_endedit(comboex_state *s, int sel, int why)
     else if (s->edit) {
         WCHAR buf[260] = {};
         int n = (int)pSm(s->edit, 0x000D /* WM_GETTEXT */, 260, (LPARAM)buf);
-        if (n > 0) txt.assign((const char16_t *)buf, (size_t)n);
+        if (n > 0) txt.assign((const char16_t *)buf, (size_t)std::min(n, 259));   /* the edit can be subclassed: any answer */
     }
     UINT_PTR id = pId ? (UINT_PTR)pId(s->hwnd) : 0;
     if (s->unicode) {
@@ -2251,7 +2251,7 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             nm.ceItem.iSelectedImage = it->sel_image;
             nm.ceItem.iOverlay = it->overlay;
             nm.ceItem.iIndent = (it->indent == -1) ? 0 : it->indent;
-            WCHAR tbufW[260] = {}; char tbufA[260] = {};
+            WCHAR tbufW[261] = {}; char tbufA[261] = {};   /* one more than cchTextMax: a parent may fill all of it */
             if (cb_mask & CBEIF_TEXT_) {
                 nm.ceItem.pszText = s->unicode ? (void *)tbufW : (void *)tbufA;
                 nm.ceItem.cchTextMax = std::clamp(ci.cchTextMax, 0, 260);
@@ -5776,6 +5776,7 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
     hdr.flags = (uint16_t)(p->flags & 0xFFFFu);
     for (int i = 0; i < 4; i++) hdr.overlay[i] = (int16_t)p->overlay[i + 1];
 
+    com_IImageList *keep = iml_retain_handle(h);   /* the stream is the program's: its Write can destroy the list */
     HRESULT hr = stm_write_all_hr(stm, &hdr, sizeof(hdr));
     if (hr >= 0) {
         uint16_t out_bpp = (uint16_t)il_effective_bpp(p->flags);
@@ -5790,6 +5791,7 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
         for (int i = 0; i < 11; i++) ext.overlay[i] = (int16_t)p->overlay[i + 5];
         hr = stm_write_all_hr(stm, &ext, sizeof(ext));
     }
+    if (keep) iml_Release(keep);
 
     if (mask_dib) pDo(mask_dib);
     pDo(color_dib);
