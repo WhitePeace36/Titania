@@ -9958,3 +9958,7 @@ src/tdh.cpp                    ^test_const_core_1440\b
 src/wer.cpp                    ^test_const_core_1440\b
 src/winscard.cpp               ^test_const_core_1440\b
 tests/test_const_core_1440.c   ^test_const_core_1440\b
+src/profile.cpp                ^test_ini_version_1440\b
+src/display.cpp                ^test_ini_version_1440\b
+src/version.cpp                ^test_ini_version_1440\b
+tests/test_ini_version_1440.c  ^test_ini_version_1440\b

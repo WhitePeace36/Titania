@@ -11,8 +11,8 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
-#include "util/file_save.h"
 #include "util/pe_view.h"
+#include "util/str_conv.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <wctype.h>
@@ -735,60 +735,36 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
 
 /* ------------------------------------------------------------------ VerLanguageName / VerFindFile / VerInstallFile */
 
-static const char *ver_lang_lookup(DWORD lang)
+static std::u16string ver_lang_lookup(DWORD lang)
 {
-    WORD id = (WORD)(lang & 0xFFFFu);
-    static const struct { WORD id; const char *name; } exact[] = {
-        { 0x0000, "Language Neutral" },
-        { 0x0401, "Arabic (Saudi Arabia)" },     { 0x0402, "Bulgarian (Bulgaria)" },
-        { 0x0403, "Catalan (Catalan)" },         { 0x0404, "Chinese (Traditional, Taiwan)" },
-        { 0x0405, "Czech (Czech Republic)" },    { 0x0406, "Danish (Denmark)" },
-        { 0x0407, "German (Germany)" },          { 0x0408, "Greek (Greece)" },
-        { 0x0409, "English (United States)" },   { 0x040A, "Spanish (Spain)" },
-        { 0x040B, "Finnish (Finland)" },         { 0x040C, "French (France)" },
-        { 0x040D, "Hebrew (Israel)" },           { 0x040E, "Hungarian (Hungary)" },
-        { 0x040F, "Icelandic (Iceland)" },       { 0x0410, "Italian (Italy)" },
-        { 0x0411, "Japanese (Japan)" },          { 0x0412, "Korean (Korea)" },
-        { 0x0413, "Dutch (Netherlands)" },       { 0x0414, "Norwegian, Bokmal (Norway)" },
-        { 0x0415, "Polish (Poland)" },           { 0x0416, "Portuguese (Brazil)" },
-        { 0x0418, "Romanian (Romania)" },        { 0x0419, "Russian (Russia)" },
-        { 0x041A, "Croatian (Croatia)" },        { 0x041B, "Slovak (Slovakia)" },
-        { 0x041D, "Swedish (Sweden)" },          { 0x041E, "Thai (Thailand)" },
-        { 0x041F, "Turkish (Turkey)" },          { 0x0422, "Ukrainian (Ukraine)" },
-        { 0x042A, "Vietnamese (Vietnam)" },      { 0x0804, "Chinese (Simplified, PRC)" },
-        { 0x0807, "German (Switzerland)" },      { 0x0809, "English (United Kingdom)" },
-        { 0x080A, "Spanish (Mexico)" },          { 0x080C, "French (Belgium)" },
-        { 0x0810, "Italian (Switzerland)" },     { 0x0813, "Dutch (Belgium)" },
-        { 0x0816, "Portuguese (Portugal)" },     { 0x0C07, "German (Austria)" },
-        { 0x0C09, "English (Australia)" },       { 0x0C0A, "Spanish (International Sort)" },
-        { 0x0C0C, "French (Canada)" },           { 0x1009, "English (Canada)" },
-        { 0x100C, "French (Switzerland)" },      { 0x1409, "English (New Zealand)" },
+    const WORD id = (WORD)lang;
+    /* names that are not those of the locale data: the first five as recorded (win26100 sweep212 q1440.lang.*), the others not recorded yet */
+    static const struct { WORD id; const char16_t *name; } exact[] = {
+        { 0x0400, u"Process Default Language" }, { 0x040A, u"Spanish (Spain, Traditional Sort)" }, { 0x0C0A, u"Spanish (Spain, International Sort)" },
+        { 0x081A, u"Serbian (Latin, Serbia and Montenegro (Former))" }, { 0x0C1A, u"Serbian (Cyrillic, Serbia and Montenegro (Former))" },
+        { 0x0403, u"Catalan (Catalan)" }, { 0x0405, u"Czech (Czech Republic)" }, { 0x0412, u"Korean (Korea)" }, { 0x0414, u"Norwegian, Bokmal (Norway)" },
+        { 0x041F, u"Turkish (Turkey)" }, { 0x0804, u"Chinese (Simplified, PRC)" },
     };
+    if (id == 0x0400) tt_set_last_error(0);
     for (const auto &e : exact) if (e.id == id) return e.name;
-    static const struct { WORD pri; const char *name; } primary[] = {
-        { 0x01, "Arabic" },     { 0x02, "Bulgarian" }, { 0x03, "Catalan" },   { 0x04, "Chinese" },
-        { 0x05, "Czech" },      { 0x06, "Danish" },    { 0x07, "German" },    { 0x08, "Greek" },
-        { 0x09, "English" },    { 0x0A, "Spanish" },   { 0x0B, "Finnish" },   { 0x0C, "French" },
-        { 0x0D, "Hebrew" },     { 0x0E, "Hungarian" }, { 0x0F, "Icelandic" }, { 0x10, "Italian" },
-        { 0x11, "Japanese" },   { 0x12, "Korean" },    { 0x13, "Dutch" },     { 0x14, "Norwegian" },
-        { 0x15, "Polish" },     { 0x16, "Portuguese" },{ 0x18, "Romanian" },  { 0x19, "Russian" },
-        { 0x1A, "Croatian" },   { 0x1B, "Slovak" },    { 0x1D, "Swedish" },   { 0x1E, "Thai" },
-        { 0x1F, "Turkish" },    { 0x22, "Ukrainian" }, { 0x2A, "Vietnamese" },
-    };
-    WORD pri = id & 0x03FFu;
-    for (const auto &p : primary) if (p.pri == pri) return p.name;
-    return "Language Neutral";
+    const DWORD sub = id >> 10, type = sub == 0 || sub == 0x1F ? 0x1001 /* LOCALE_SENGLISHLANGUAGENAME */ : 2 /* LOCALE_SLANGUAGE */;
+    typedef int (WINAPI *gli_t)(DWORD, DWORD, LPWSTR, int);
+    static gli_t gli = (gli_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    const DWORD kept = tt_get_last_error();
+    WCHAR b[128];
+    int n = id & 0x3FF || id == 0x0800 || id == 0x0C00 /* the user's */ ? gli(id, type, b, 128) : 0;
+    tt_set_last_error(kept);
+    return n > 1 ? std::u16string((const char16_t *)b, (size_t)n - 1) : u"Language Neutral";
 }
 
 static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLang)
 {
     if (!szLang || cchLang <= 1) return 0;
-    const char *name = ver_lang_lookup(wLang);
-    size_t len = strlen(name);
-    size_t copy = std::min<size_t>(len, cchLang - 1);
+    const std::u16string name = ver_lang_lookup(wLang);
+    size_t copy = std::min<size_t>(name.size(), cchLang - 1);
     if (!tt_mem_writable(szLang, (copy + 1) * sizeof(WCHAR)))
         return 0;
-    for (size_t i = 0; i < copy; i++) szLang[i] = (WCHAR)(unsigned char)name[i];
+    memcpy(szLang, name.c_str(), copy * sizeof(WCHAR));
     szLang[copy] = 0;
     return (DWORD)copy;
 }
@@ -796,10 +772,9 @@ static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLan
 static WINAPI DWORD tt_VerLanguageNameA(DWORD wLang, LPSTR szLang, DWORD cchLang)
 {
     if (!szLang || !cchLang || !tt_mem_writable(szLang, cchLang)) return 0;
-    const char *name = ver_lang_lookup(wLang);
-    size_t len = strlen(name);
-    size_t copy = std::min<size_t>(len, cchLang - 1);
-    memcpy(szLang, name, copy);
+    const std::string name = tt_u16_to_acp(ver_lang_lookup(wLang));
+    size_t copy = std::min<size_t>(name.size(), cchLang - 1);
+    memcpy(szLang, name.data(), copy);
     szLang[copy] = 0;
     return (DWORD)copy;
 }
@@ -964,7 +939,9 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
 {
     (void)szCurDir;
     constexpr DWORD VIF_TEMPFILE_      = 0x00000001u;
+    constexpr DWORD VIF_MISMATCH_      = 0x00000002u;
     constexpr DWORD VIF_SRCOLD_        = 0x00000004u;
+    constexpr DWORD VIF_WRITEPROT_     = 0x00000040u;
     constexpr DWORD VIF_FILEINUSE_     = 0x00000080u;
     constexpr DWORD VIF_CANNOTCREATE_  = 0x00000800u;
     constexpr DWORD VIF_CANNOTRENAME_  = 0x00002000u;
@@ -1002,6 +979,21 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
 
     int sfd = tt_open_regular_ro(src_u);
     if (sfd < 0) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
+
+    const DWORD kept = tt_get_last_error();   /* from here on it stays as it was (win26100 sweep208 q1440.verinst.*, as all below) */
+    /* no temporary file is left: an empty name */
+    auto no_temp = [&](DWORD r) {
+        if (szTmpFile && puTmpFileLen && *puTmpFileLen > 0 && tt_mem_writable(szTmpFile, sizeof(WCHAR))) {
+            szTmpFile[0] = 0;
+            *puTmpFileLen = 1;
+        }
+        return r;
+    };
+    typedef DWORD (WINAPI *attr_t)(LPCWSTR);
+    const tt::U16 dst_w(dst_win.c_str());
+    DWORD attr = ((attr_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(dst_w.c_str());
+    tt_set_last_error(kept);
+    if (attr != ~0u && (attr & 0x11 /* a file, FILE_ATTRIBUTE_READONLY */) == 1) { close(sfd); free(src_u); free(dst_u); return no_temp(VIF_WRITEPROT_); }
 
     static uint32_t ver_tmp_seq = 0;
     std::string tmp_name;
@@ -1042,57 +1034,55 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     DWORD ret = 0;
     struct stat st;
     if (!(uFlags & VIFF_FORCEINSTALL_) && stat(dst_u, &st) == 0) {
+        typedef HANDLE (WINAPI *create_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        typedef BOOL (WINAPI *close_t)(HANDLE);
+        auto opens = [&](DWORD access, DWORD share) {
+            HANDLE h = ((create_t)tt_builtin_lookup("kernel32", "CreateFileW"))(dst_w.c_str(), access, share, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+            return h != INVALID_HANDLE_VALUE && ((close_t)tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+        };
         uint32_t sms = 0, sls = 0, dms = 0, dls = 0;
-        if (tt_pe_file_version(tmp_u, &sms, &sls) && tt_pe_file_version(dst_u, &dms, &dls)) {
+        /* (the version of a file held without sharing cannot be read) */
+        if (tt_pe_file_version(tmp_u, &sms, &sls) && opens(0x80000000u /* GENERIC_READ */, 7) && tt_pe_file_version(dst_u, &dms, &dls)) {
             uint64_t sv = ((uint64_t)sms << 32) | sls;
             uint64_t dv = ((uint64_t)dms << 32) | dls;
-            if (sv < dv) ret |= VIF_SRCOLD_;
-        }
-    }
-
-    if (ret != 0) {
-        ret |= VIF_TEMPFILE_;
-        if (puTmpFileLen) {
-            UINT in_len = *puTmpFileLen;
-            WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
-            UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
-            if (!szTmpFile || in_len < need || !tt_mem_writable(szTmpFile, need * sizeof(WCHAR))) {
-                ret |= VIF_BUFFTOOSMALL_;
-            } else if (wt) {
-                memcpy(szTmpFile, wt, need * sizeof(WCHAR));
+            if (sv < dv) {
+                ret |= VIF_SRCOLD_ | VIF_MISMATCH_;
+                if (!opens(0xC0000000u /* GENERIC_READ|GENERIC_WRITE */, 0) && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) ret |= VIF_FILEINUSE_;
             }
-            *puTmpFileLen = need;
-            free(wt);
         }
-        free(src_u); free(dst_u); free(tmp_u);
-        return ret;
+        tt_set_last_error(kept);
     }
 
-    struct stat dst_lst;
-    if (lstat(dst_u, &dst_lst) == 0 && !S_ISREG(dst_lst.st_mode)) {
-        unlink(tmp_u);
-        free(src_u); free(dst_u); free(tmp_u);
-        return VIF_CANNOTRENAME_;
-    }
-    if (tt_save_share_check(dst_u)) {
-        unlink(tmp_u);
-        free(src_u); free(dst_u); free(tmp_u);
-        return VIF_FILEINUSE_;
-    }
-    if (rename(tmp_u, dst_u) != 0) {
-        unlink(tmp_u);
-        free(src_u); free(dst_u); free(tmp_u);
-        return VIF_CANNOTRENAME_;
-    }
-    if (szTmpFile && puTmpFileLen) {
-        UINT in_len = *puTmpFileLen;
-        if (in_len > 0 && tt_mem_writable(szTmpFile, sizeof(WCHAR))) {
-            szTmpFile[0] = 0;
-            *puTmpFileLen = 1;
+    if (!ret) {
+        bool other = lstat(dst_u, &st) == 0 && !S_ISREG(st.st_mode);
+        /* by kernel32's own rules, in one step: the old file is there until the new one is */
+        typedef BOOL (WINAPI *move_t)(LPCWSTR, LPCWSTR, DWORD);
+        const tt::U16 tmp_w(join_utf8(dst_dir_u8, tmp_name).c_str());
+        if (other || !((move_t)tt_builtin_lookup("kernel32", "MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+            DWORD e = other ? 0 : tt_get_last_error();
+            /* (5: a loaded program file; the folder itself can be written) */
+            if (e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */) ret = VIF_FILEINUSE_;
+            else { unlink(tmp_u); ret = VIF_CANNOTRENAME_; }
         }
+        tt_set_last_error(kept);
+        if (!ret || ret == VIF_CANNOTRENAME_) { free(src_u); free(dst_u); free(tmp_u); return no_temp(ret); }
+    }
+    /* the new file stays under a temporary name, so that an installer can put it in place at the next start of Windows */
+    ret |= VIF_TEMPFILE_;
+    if (puTmpFileLen) {
+        UINT in_len = *puTmpFileLen;
+        WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
+        UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
+        if (!szTmpFile || in_len < need || !tt_mem_writable(szTmpFile, need * sizeof(WCHAR))) {
+            ret |= VIF_BUFFTOOSMALL_;
+        } else if (wt) {
+            memcpy(szTmpFile, wt, need * sizeof(WCHAR));
+        }
+        *puTmpFileLen = need;
+        free(wt);
     }
     free(src_u); free(dst_u); free(tmp_u);
-    return 0;
+    return ret;
 }
 
 static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCSTR szDestFileName,

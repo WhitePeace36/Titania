@@ -18,6 +18,7 @@
 #include <drm/drm_mode.h>
 #include <drm/amdgpu_drm.h>
 #include <math.h>
+#include <atomic>
 #include <vector>
 #include <algorithm>
 
@@ -337,7 +338,9 @@ static bool drm_connector_vrr(const std::string &conn)
     return capable;
 }
 
-void tt_display_monitor(int i, tt_display_mon *m)
+/* last: what was read before, null after a change of the monitors. The variable refresh rate is asked again only with another
+ * EDID: closing /dev/dri/cardN can take 13 to 17 ms, a lost frame */
+static void read_monitor(int i, tt_display_mon *m, const tt_display_mon *last)
 {
     memset(m, 0, sizeof *m);
     tt_monitor *wm = tt_wl_monitor(i);
@@ -346,7 +349,8 @@ void tt_display_monitor(int i, tt_display_mon *m)
     if (!conn.empty()) {
         m->edid_len = (int)read_file(std::string(drm_root()) + "/" + conn + "/edid", m->edid, sizeof m->edid);
         parse_edid(m);
-        m->vrr_capable = drm_connector_vrr(conn);
+        bool same = last && !strcmp(last->connector, m->connector) && !memcmp(last->edid, m->edid, sizeof m->edid);
+        m->vrr_capable = same ? last->vrr_capable : drm_connector_vrr(conn);
         const char *type = strchr(conn.c_str(), '-') + 1;
         std::string t = type;
         size_t dash = t.rfind('-');
@@ -356,6 +360,32 @@ void tt_display_monitor(int i, tt_display_mon *m)
     if (!m->edid_ok) { m->edid_len = 0; snprintf(m->hwid, sizeof m->hwid, "Default_Monitor"); }
     std::string mkey = conn.empty() ? std::string("output:") + (wm ? wm->name : "") : conn;
     m->hash = tt_display_sysfs_hash(mkey.c_str());
+}
+
+/* A monitor is read from sysfs again when the monitors change, and once a second: a display that switches to
+ * another EDID in its own menu stays the same Wayland output. */
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+void tt_display_monitor(int i, tt_display_mon *m)
+{
+    struct known { std::atomic<uint64_t> at; std::atomic<uint32_t> topo; tt_display_mon mon; };
+    static std::atomic<known *> list[16];
+    if (i < 0 || i >= 16) { read_monitor(i, m, nullptr); return; }
+    const uint32_t topo = tt_user_monitor_topology();   /* before the monitor is looked at: a change meanwhile makes this outdated */
+    const uint64_t now = tt_qpc_fast_100ns();
+    known *k = list[i].load(std::memory_order_acquire);
+    const bool same = k && k->topo.load(std::memory_order_acquire) == topo;
+    if (same && now - k->at.load(std::memory_order_relaxed) < 10000000) { *m = k->mon; return; }
+    read_monitor(i, m, same ? &k->mon : nullptr);
+    if (!k || memcmp(&k->mon, m, sizeof *m)) {   /* the old one stays (someone may be copying it): 1 KB per change of a monitor */
+        k = new known();
+        memcpy(&k->mon, m, sizeof *m);
+        k->at.store(now, std::memory_order_relaxed);
+        k->topo.store(topo, std::memory_order_relaxed);
+        list[i].store(k, std::memory_order_release);
+        return;
+    }
+    k->at.store(now, std::memory_order_relaxed);
+    k->topo.store(topo, std::memory_order_release);
 }
 
 /* Per-monitor HDR/WCG override set via DisplayConfigSetDeviceInfo (-1 = auto, 0 = SDR, 1 = WCG, 2 = HDR) */
@@ -538,7 +568,6 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     snprintf(dname, dn, "%s", entry.dev);
 }
 
-extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
 {
     if (!a.pci || !a.sysfs_dev[0]) return 0;
