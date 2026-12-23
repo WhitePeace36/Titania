@@ -1,0 +1,423 @@
+/* Programs that write a segment register. The host keeps its thread data behind %fs (x64) or %gs (i386), which the program may
+ * write: on Windows FS means nothing in 64-bit code, GS nothing in 32-bit code, and the program goes on.
+ * Bugs: "push fs; pop fs", "mov fs, 0" or wrfsbase (x64) and "mov gs, 0" (i386) ended the process at its next API call, exception
+ * or suspension, without a word in the log (the fault handler faulted in its own first instruction until its stack was used up);
+ * "mov fs, 0x53", the value FS has on Windows, raised an access violation (Linux has no such segment).
+ * Expectations: rows q1440.<register>.<form>.<step> recorded on Windows 10.0.26100 (sweep160, x64 and x86); names as there.
+ *
+ *   test_segment_registers_1440.exe              everything below, "TEST_SEGMENT_REGISTERS_1440 OK", exit code 0
+ *   test_segment_registers_1440.exe <row>        one form and step where Windows ends the process with C0000005 */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <setjmp.h>
+
+static int fails;
+static const char *form = "-", *step = "-";
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d (%s.%s): %s\n", __LINE__, form, step, #c); fails++; } } while (0)
+#define CHECKX(v, want) do { ULONG_PTR v_ = (ULONG_PTR)(v), w_ = (ULONG_PTR)(want); if (v_ != w_) { printf("FAIL line %d (%s.%s): %s = %#llx, want %#llx\n", __LINE__, form, step, #v, (unsigned long long)v_, (unsigned long long)w_); fails++; } } while (0)
+
+typedef ULONG_PTR (__fastcall *codefn)(ULONG_PTR);
+static BYTE *code;
+static size_t code_n;
+static codefn emit(const void *b, size_t n)
+{
+    BYTE *p = code + code_n;
+    memcpy(p, b, n);
+    p[n] = 0xC3;
+    code_n += (n + 16) & ~(size_t)15;
+    return (codefn)(void *)p;
+}
+#define CODE(...) ({ static const BYTE b_[] = { __VA_ARGS__ }; emit(b_, sizeof b_); })
+
+static ULONG_PTR own[512];
+static WORD sel53[8] = { 0x53, 0, 0x53, 0, 0x53, 0, 0x53, 0 };
+struct form { const char *name; codefn f; ULONG_PTR arg; };
+static struct form forms[40];
+static int nforms, nharmless;   /* the first ones: every step works; then: those that raise at the write */
+static void add(const char *n, codefn f, ULONG_PTR arg) { forms[nforms].name = n; forms[nforms].f = f; forms[nforms++].arg = arg; }
+static codefn load_null;        /* mov eax, [xcx]: 2 bytes */
+
+static void make_forms(void)
+{
+    codefn mov_fs = CODE(0x8E, 0xE1), mov_gs = CODE(0x8E, 0xE9);
+    load_null = CODE(0x8B, 0x01);
+#ifdef _WIN64
+    add("fs.push_pop", CODE(0x0F, 0xA0, 0x0F, 0xA1), 0);
+    add("fs.mov_0", mov_fs, 0);
+    add("fs.mov_3", mov_fs, 3);
+    add("fs.mov_2b", mov_fs, 0x2b);
+    add("fs.mov_33", mov_fs, 0x33);
+    add("fs.mov_23", mov_fs, 0x23);
+    if (IsProcessorFeaturePresent(22 /* PF_RDWRFSGSBASE_AVAILABLE */)) add("fs.wrbase_0", CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD1), 0);
+#else
+    add("gs.push_pop", CODE(0x0F, 0xA8, 0x0F, 0xA9), 0);
+    add("gs.mov_0", mov_gs, 0);
+    add("gs.mov_3", mov_gs, 3);
+    add("gs.mov_2b", mov_gs, 0x2b);
+    add("gs.mov_23", mov_gs, 0x23);
+    add("fs.push_pop", CODE(0x0F, 0xA0, 0x0F, 0xA1), 0);
+#endif
+    /* 53h, every way to write it: the instruction is skipped, so its length and the stack must be right */
+    add("fs.mov_53", mov_fs, 0x53);
+    add("fs.mov_53 (operand size prefix)", CODE(0x66, 0x8E, 0xE1), 0x53);
+    add("fs.mov_53 ([cx])", CODE(0x8E, 0x21), (ULONG_PTR)sel53);
+    add("fs.mov_53 ([cx+4])", CODE(0x8E, 0x61, 0x04), (ULONG_PTR)sel53);
+    add("fs.mov_53 ([cx-256])", CODE(0x8E, 0xA1, 0x00, 0xFF, 0xFF, 0xFF), (ULONG_PTR)sel53 + 256);
+#ifdef _WIN64
+    add("fs.mov_53 ([rcx+rdx*4+4])", CODE(0x33, 0xD2, 0x8E, 0x64, 0x91, 0x04), (ULONG_PTR)sel53);
+    add("fs.mov_53 (mov r9d, ecx; mov fs, r9w)", CODE(0x44, 0x8B, 0xC9, 0x41, 0x8E, 0xE1), 0x53);
+    add("fs.mov_53 ([rsp])", CODE(0x51, 0x8E, 0x24, 0x24, 0x59), 0x53);
+    add("fs.mov_53 ([rsp+0])", CODE(0x51, 0x8E, 0x64, 0x24, 0x00, 0x59), 0x53);
+    { static const BYTE rip[] = { 0x8E, 0x25, 0x01, 0, 0, 0, 0xC3, 0x53, 0x00 }; add("fs.mov_53 ([rip+1])", emit(rip, sizeof rip), 0); }
+    add("fs.pop_53", CODE(0x51, 0x0F, 0xA1), 0x53);
+    add("fs.pop_53 (two bytes)", CODE(0x66, 0x51, 0x66, 0x0F, 0xA1), 0x53);
+    add("gs.mov_53", mov_gs, 0x53);
+    add("gs.pop_53", CODE(0x51, 0x0F, 0xA9), 0x53);
+    add("ds.mov_53", CODE(0x8E, 0xD9), 0x53);
+    add("es.mov_53", CODE(0x8E, 0xC1), 0x53);
+    add("gs.mov_0", mov_gs, 0);
+    add("gs.mov_2b", mov_gs, 0x2b);
+#else
+    add("fs.mov_53 ([ecx*4+disp32])", CODE(0x33, 0xD2, 0x8E, 0x24, 0x95, 0, 0, 0, 0), 0);
+    { BYTE *p = (BYTE *)(void *)forms[nforms - 1].f + 5; DWORD a = (DWORD)(ULONG_PTR)sel53; memcpy(p, &a, 4); }
+    add("fs.mov_53 ([esp])", CODE(0x51, 0x8E, 0x24, 0x24, 0x59), 0x53);
+    add("fs.pop_53", CODE(0x51, 0x0F, 0xA1), 0x53);
+    add("fs.pop_53 (two bytes)", CODE(0x66, 0x51, 0x66, 0x0F, 0xA1), 0x53);
+#endif
+    nharmless = nforms;
+    add("fs.mov_1234", mov_fs, 0x1234);
+    add("gs.mov_1234", mov_gs, 0x1234);
+#ifdef _WIN64
+    if (IsProcessorFeaturePresent(22)) add("fs.wrbase_noncanonical", CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD1), (ULONG_PTR)0x8000000000000000ull);
+#endif
+}
+
+/* ---- handlers ---- */
+#ifdef _WIN64
+#define IP(c) ((c)->Rip)
+#define SEG_CS 0x33
+#else
+#define IP(c) ((c)->Eip)
+#define SEG_CS 0x23
+#endif
+static volatile LONG veh_mode, veh_calls;       /* 1: note and step over a two-byte access; 2: note only */
+static EXCEPTION_RECORD seen;
+static CONTEXT seen_ctx;
+static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
+{
+    if (!veh_mode) return EXCEPTION_CONTINUE_SEARCH;
+    veh_calls++;
+    seen = *ep->ExceptionRecord;
+    seen_ctx = *ep->ContextRecord;
+    if (veh_mode == 2) return EXCEPTION_CONTINUE_SEARCH;
+    if (seen.ExceptionCode == EXCEPTION_ACCESS_VIOLATION) IP(ep->ContextRecord) += 2;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void check_segs(const CONTEXT *c)        /* CONTEXT always shows these, whatever the registers hold */
+{
+    CHECKX(c->SegFs, 0x53); CHECKX(c->SegGs, 0x2b); CHECKX(c->SegDs, 0x2b); CHECKX(c->SegEs, 0x2b); CHECKX(c->SegCs, SEG_CS); CHECKX(c->SegSs, 0x2b);
+}
+/* call f(arg); 1: it raised an exception that a frame's handler caught */
+#ifdef _WIN64
+int guarded(codefn f, ULONG_PTR arg);
+__asm__(".text\n.globl guarded\n.def guarded; .scl 2; .type 32; .endef\n.seh_proc guarded\nguarded:\n"
+        "subq $40, %rsp\n.seh_stackalloc 40\n.seh_endprologue\n"
+        "movq %rcx, %rax\nmovq %rdx, %rcx\n.Lsr_begin:\ncall *%rax\nnop\n.Lsr_end:\nxorl %eax, %eax\njmp .Lsr_out\n"
+        ".Lsr_except:\nmovl $1, %eax\n.Lsr_out:\naddq $40, %rsp\nret\n"
+        ".seh_handler __C_specific_handler, @except\n.seh_handlerdata\n.long 1\n.rva .Lsr_begin, .Lsr_end\n.long 1\n.rva .Lsr_except\n"
+        ".text\n.seh_endproc\n");
+#else
+static jmp_buf jb;
+struct frame { struct frame *prev; void *handler; };
+static EXCEPTION_DISPOSITION __cdecl frame_handler(EXCEPTION_RECORD *rec, struct frame *f, CONTEXT *ctx, void *disp)
+{
+    (void)f; (void)ctx; (void)disp;
+    if (rec->ExceptionFlags & 6) return ExceptionContinueSearch;
+    longjmp(jb, 1);
+}
+static __attribute__((noinline)) int guarded(codefn f, ULONG_PTR arg)
+{
+    volatile int caught = 0;
+    struct frame fr = { (struct frame *)__readfsdword(0), frame_handler };
+    __writefsdword(0, (DWORD)&fr);
+    if (!setjmp(jb)) f(arg); else caught = 1;
+    __writefsdword(0, (DWORD)fr.prev);
+    return caught;
+}
+#endif
+
+/* ---- steps ---- */
+static const struct form *F;
+static void put(void) { F->f(F->arg); }
+
+static void api(void)
+{
+    char b[40];
+    void *p;
+    put();
+    SetLastError(1234);
+    CHECKX(GetLastError(), 1234);
+    p = HeapAlloc(GetProcessHeap(), 0, 5000); CHECK(p); CHECK(HeapFree(GetProcessHeap(), 0, p));
+    CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+    CHECKX(GetLastError(), ERROR_PATH_NOT_FOUND);
+    snprintf(b, sizeof b, "%d %.2f", 17, 2.5); CHECK(!strcmp(b, "17 2.50"));
+    put();
+    Sleep(1);
+}
+static void faults(void)
+{
+    veh_mode = 2; veh_calls = 0;
+    put();
+    CHECKX(guarded(load_null, 0), 1);
+    veh_mode = 0;
+    CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, EXCEPTION_ACCESS_VIOLATION); CHECKX(seen.ExceptionInformation[0], 0); CHECKX(seen.ExceptionInformation[1], 0);
+    veh_mode = 1; veh_calls = 0;
+    put();
+    load_null(0);
+    veh_mode = 0;
+    CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, EXCEPTION_ACCESS_VIOLATION); CHECKX((ULONG_PTR)seen.ExceptionAddress, (ULONG_PTR)(void *)load_null);
+    check_segs(&seen_ctx);
+}
+static void raised(void)
+{
+    veh_mode = 1; veh_calls = 0;
+    put();
+    RaiseException(0xE0001440, 0, 0, NULL);
+    veh_mode = 0;
+    CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, 0xE0001440);
+}
+static void syscalls(void)
+{
+    static LONG (WINAPI *ntclose)(HANDLE);
+    LONG st = 0;
+    if (!ntclose) ntclose = (LONG (WINAPI *)(HANDLE))(void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtClose");
+    put();
+#ifdef _WIN64
+    { static LONG (WINAPI *raw)(HANDLE); if (!raw) raw = (LONG (WINAPI *)(HANDLE))(void *)CODE(0x4C, 0x8B, 0xD1, 0xB8, 0x0F, 0, 0, 0, 0x0F, 0x05); st = raw((HANDLE)(ULONG_PTR)0x7654320); }
+#else
+    __asm__ volatile("pushl $0x7654320\n\tpushl $0\n\tmovl $0x0F, %%eax\n\tcall *%%fs:0xC0\n\taddl $8, %%esp" : "=a"(st) : : "ecx", "edx", "memory", "cc");
+#endif
+    CHECKX((DWORD)st, 0xC0000008);
+    put();
+    CHECKX((DWORD)ntclose((HANDLE)(ULONG_PTR)0x7654320), 0xC0000008);
+}
+static volatile LONG go, stop;
+static DWORD WINAPI spinner(void *p) { (void)p; put(); go = 1; while (!stop) YieldProcessor(); return 7; }
+static DWORD WINAPI waiter(void *p) { put(); go = 1; WaitForSingleObject(p, 5000); put(); return 7; }
+static DWORD WINAPI brief(void *p) { (void)p; put(); return 7; }   /* the thread's end with it */
+static DWORD WINAPI brief2(void *p) { (void)p; put(); ExitThread(7); return 0; }
+static void threads(void)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD (WINAPI *const fn[4])(void *) = { spinner, waiter, brief, brief2 };
+    int i, k;
+    for (i = 0; i < 4; i++) {
+        HANDLE t;
+        DWORD x = 0;
+        go = stop = 0;
+        put();
+        ResetEvent(ev);
+        t = CreateThread(NULL, 0, fn[i], ev, 0, NULL);
+        CHECK(t);
+        if (i < 2) {
+            CONTEXT c;
+            while (!go) Sleep(0);
+            for (k = 0; k < 2; k++) {
+                CHECKX(SuspendThread(t), 0);
+                memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+                CHECK(GetThreadContext(t, &c));
+                check_segs(&c);
+                CHECKX(ResumeThread(t), 1);
+            }
+            stop = 1; SetEvent(ev);
+        }
+        CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(t, &x)); CHECKX(x, 7);
+        CloseHandle(t);
+    }
+    CloseHandle(ev);
+}
+static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) { if (m == WM_APP) { put(); return (LRESULT)(wp + lp); } put(); return DefWindowProcW(w, m, wp, lp); }
+static void messages(void)
+{
+    WNDCLASSW wc = { .lpfnWndProc = wndproc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"seg1440" };
+    MSG m;
+    HWND w;
+    RegisterClassW(&wc);
+    w = CreateWindowW(L"seg1440", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    CHECK(w);
+    put();
+    CHECKX(SendMessageW(w, WM_APP, 40, 2), 42);
+    put();
+    CHECK(PostMessageW(w, WM_APP, 1, 2));
+    put();
+    CHECK(PeekMessageW(&m, w, WM_APP, WM_APP, PM_REMOVE));
+    CHECKX(DispatchMessageW(&m), 3);
+    CHECK(DestroyWindow(w));
+}
+static void *main_fiber;
+static volatile LONG apcs;
+static void CALLBACK fiber(void *p) { for (;;) { ++*(volatile LONG *)p; put(); SwitchToFiber(main_fiber); } }
+static void CALLBACK apc(ULONG_PTR p) { put(); apcs += (LONG)p; }
+static void fibers_apcs(void)
+{
+    volatile LONG n = 0;
+    void *f = CreateFiber(0, fiber, (void *)&n);
+    CHECK(f);
+    put(); SwitchToFiber(f); put(); SwitchToFiber(f);
+    CHECKX(n, 2);
+    put();
+    DeleteFiber(f);
+    apcs = 0;
+    CHECK(QueueUserAPC(apc, GetCurrentThread(), 5));
+    put();
+    CHECKX(SleepEx(10, TRUE), WAIT_IO_COMPLETION);
+    CHECKX(apcs, 5);
+}
+static const struct { const char *name; void (*f)(void); } steps[] = {
+    { "api", api }, { "try_av, veh", faults }, { "RaiseException", raised }, { "syscall", syscalls }, { "threads", threads }, { "messages", messages }, { "fibers_apcs", fibers_apcs },
+};
+static void run_forms(int from, int to)
+{
+    int i;
+    size_t s;
+    for (i = from; i < to; i++)
+        for (s = 0; s < sizeof steps / sizeof *steps; s++) {
+            F = &forms[i]; form = F->name; step = steps[s].name;
+            steps[s].f();
+        }
+    form = step = "-";
+}
+
+/* the write itself raises: C0000005 (0, -1), a frame's handler gets it, everything goes on */
+static void raising(void)
+{
+    int i;
+    step = "try_write";
+    for (i = nharmless; i < nforms; i++) {
+        F = &forms[i]; form = F->name;
+        veh_mode = 2; veh_calls = 0;
+        CHECKX(guarded(F->f, F->arg), 1);
+        veh_mode = 0;
+        CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, EXCEPTION_ACCESS_VIOLATION); CHECKX(seen.NumberParameters, 2);
+        CHECKX(seen.ExceptionInformation[0], 0); CHECKX(seen.ExceptionInformation[1], ~(ULONG_PTR)0);
+        CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+    }
+}
+
+#ifdef _WIN64
+/* wrfsbase with an address of the program's: it can be read, so nothing faults (fs.wrbase_own.*) */
+static void own_base(void)
+{
+    static struct form f = { "fs.wrbase_own", NULL, (ULONG_PTR)&own[256] };
+    int k;
+    if (!IsProcessorFeaturePresent(22)) return;
+    f.f = CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD1);
+    F = &f; form = f.name;
+    step = "try_av, veh"; faults();
+    step = "GetThreadContext.running";
+    for (k = 0; k < 2; k++) {
+        CONTEXT c;
+        HANDLE t;
+        go = stop = 0;
+        t = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
+        while (!go) Sleep(0);
+        CHECKX(SuspendThread(t), 0);
+        memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        CHECK(GetThreadContext(t, &c));
+        check_segs(&c);
+        CHECKX(ResumeThread(t), 1);
+        stop = 1;
+        CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0);
+        CloseHandle(t);
+    }
+}
+#else
+/* FS in 32-bit code is the TEB: these end the process (or not), as the rows say */
+static int die(const char *row)
+{
+    WORD v = !strncmp(row, "fs.mov_0.", 9) ? 0 : !strncmp(row, "fs.mov_3.", 9) ? 3 : !strncmp(row, "fs.mov_33.", 10) ? 0x33 : 0x2b;
+    const char *what = strrchr(row, '.') + 1;
+    codefn mov_fs = CODE(0x8E, 0xE1);
+    AddVectoredExceptionHandler(1, veh);
+    veh_mode = strcmp(what, "api") ? 1 : 0;
+    mov_fs(v);
+    if (veh_mode) load_null(0); else { SetLastError(1); Sleep(50); }
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 1;
+}
+static void rows(void)
+{
+    static const struct { const char *row; DWORD x; } r[] = {
+        { "fs.mov_0.veh", 0xC0000005 }, { "fs.mov_3.veh", 0xC0000005 }, { "fs.mov_33.veh", 0xC0000005 }, { "fs.mov_2b.veh", 0 },
+        { "fs.mov_0.api", 0xC0000005 }, { "fs.mov_33.api", 0xC0000005 }, { "fs.mov_2b.api", 0xC0000005 },
+    };
+    size_t i;
+    step = "exit code";
+    for (i = 0; i < sizeof r / sizeof *r; i++) {
+        char self[MAX_PATH], cmd[MAX_PATH + 40];
+        STARTUPINFOA si = { .cb = sizeof si };
+        PROCESS_INFORMATION pi;
+        DWORD x = 0xdead;
+        form = r[i].row;
+        GetModuleFileNameA(NULL, self, sizeof self);
+        snprintf(cmd, sizeof cmd, "\"%s\" %s", self, form);
+        CHECK(CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        CHECKX(WaitForSingleObject(pi.hProcess, 20000), WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(pi.hProcess, &x)); CHECKX(x, r[i].x);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    /* a suspension puts the TEB back into FS, like every thread switch: fs.mov_*.GetThreadContext.running */
+    {
+        static const struct form f[] = { { "fs.mov_0", NULL, 0 }, { "fs.mov_3", NULL, 3 }, { "fs.mov_33", NULL, 0x33 }, { "fs.mov_2b", NULL, 0x2b }, { "fs.mov_23", NULL, 0x23 } };
+        codefn mov_fs = CODE(0x8E, 0xE1);
+        step = "GetThreadContext.running";
+        for (i = 0; i < sizeof f / sizeof *f; i++) {
+            struct form g = f[i];
+            HANDLE t;
+            CONTEXT c;
+            g.f = mov_fs; F = &g; form = g.name;
+            go = stop = 0;
+            t = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
+            while (!go) Sleep(0);
+            CHECKX(SuspendThread(t), 0);
+            memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+            CHECK(GetThreadContext(t, &c));
+            check_segs(&c);
+            CHECKX(ResumeThread(t), 1);
+            stop = 1;
+            CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0);
+            CloseHandle(t);
+        }
+    }
+}
+#endif
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+    code = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    own[0] = own[256] = 0x51AB51AB;
+    make_forms();
+#ifndef _WIN64
+    if (argc > 1) return die(argv[1]);
+#else
+    (void)argc; (void)argv;
+#endif
+    AddVectoredExceptionHandler(1, veh);
+    main_fiber = ConvertThreadToFiber(NULL);
+    CHECK(main_fiber);
+    run_forms(0, nharmless);
+    raising();
+#ifdef _WIN64
+    own_base();
+#else
+    rows();
+#endif
+    if (fails) printf("%d failures\n", fails);
+    else printf("TEST_SEGMENT_REGISTERS_1440 OK\n");
+    return fails != 0;
+}

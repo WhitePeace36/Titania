@@ -9144,3 +9144,11 @@ src/spawn.cpp                  ^remote_threads_1440\b
 src/ntdll.cpp                  ^remote_threads_1440\b
 src/dbghelp.cpp                ^remote_threads_1440\b
 tests/remote_threads_1440.c    ^remote_threads_1440\b
+src/util/sig_entry.h           ^test_segment_registers_1440\b
+src/syscall.cpp                ^test_segment_registers_1440\b
+src/process_suspend.cpp        ^test_segment_registers_1440\b
+src/iocp.cpp                   ^test_segment_registers_1440\b
+src/console_input.cpp          ^test_segment_registers_1440\b
+src/process_thread.cpp         ^test_segment_registers_1440\b
+src/process.cpp                ^test_segment_registers_1440\b
+tests/test_segment_registers_1440.c ^test_segment_registers_1440\b

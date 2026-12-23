@@ -57,6 +57,7 @@
  * with the same table (their numbers are the 64-bit kernel's). 32-bit ntdll keeps plain exports.
  */
 #include "titania.h"
+#include "util/sig_entry.h"
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
@@ -1289,7 +1290,7 @@ static bool forced_sig(int sig, const siginfo_t *si)
 {
     return si->si_code > 0 && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS);
 }
-static void host_sig_entry(int sig, siginfo_t *si, void *ucv)
+static void host_sig_in(int sig, siginfo_t *si, void *ucv)
 {
     void *h = __atomic_load_n((void **)&hact[sig].sa_sigaction, __ATOMIC_ACQUIRE);
     if (is_fn(h)) { host_sig_call(sig, si, ucv, h); return; }
@@ -1304,6 +1305,7 @@ static void host_sig_entry(int sig, siginfo_t *si, void *ucv)
     /* a fault the instruction makes again ends there; anything else is sent again (blocked here unless SA_NODEFER) */
     if (!forced_sig(sig, si) || sig == SIGTRAP || sig == SIGSYS) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), sig);
 }
+static constexpr sa_fn host_sig_entry = tt_sig_entry<host_sig_in>;
 /* Titania's handler of an owned signal hands it on (where it went to the previous action): true when a host
  * library's handler took it */
 bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv)
@@ -1786,7 +1788,7 @@ static void sud_init(const char *exe)
     if (exe && tt_anticheat_main_launcher() == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = sigsys_handler;
+    sa.sa_sigaction = tt_sig_entry<sigsys_handler>;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* SA_ONSTACK: the program's stack may be at its end */
     sigfillset(&sa.sa_mask);                 /* nothing nests into the few instructions of the handler */
     if (real_sigaction(SIGSYS, &sa, &prev_sigsys)) return;   /* (libc's: Titania's own) */

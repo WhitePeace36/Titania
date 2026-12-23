@@ -1,0 +1,77 @@
+/* sig_entry.h: how a signal handler of Titania's starts.
+ *
+ * The host's thread data hang on a segment register, %fs on x64 and %gs on i386, that the program may write: "push fs; pop fs",
+ * "mov fs, 0" or wrfsbase on x64 (FS means nothing there on Windows), "mov gs, ds" on i386. Titania's next access through it
+ * then faults, a compiled function's first instructions (stack protector) included, the fault handler's own too (bug: it
+ * faulted in itself until its stack was used up, and the process died without a word). So every handler that a thread of the
+ * program can run is installed as tt_sig_entry<handler>: it puts the register right before anything reads it. The fault handler
+ * then lets the host's instruction run again; a call of an API needs no check and pays nothing.
+ * shortcut: a base written with wrfsbase that points at readable memory (i386: a selector whose segment has some at the
+ * offsets of the host's data) does not fault: the call reads the program's bytes as thread data until the next signal. Only a
+ * check on every API call would find it; add one if a program is seen that does this. */
+#pragma once
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#ifdef __x86_64__
+#include <asm/prctl.h>
+/* The thread's FS base, right above the signal stack that thread_bind registers: the kernel names that stack in every signal
+ * frame. A signal stack of this size with the mark above it is ours. */
+struct tt_sig_top { uintptr_t fs_base; uint64_t mark; };
+static constexpr uint64_t TT_SIG_TOP_MARK = 0x6B63615453676953ull;
+static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
+extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.cpp */
+[[gnu::always_inline]] static inline uintptr_t tt_fs_base(void)
+{
+    uintptr_t v = 0;
+    if (__builtin_expect(tt_has_fsgsbase, 1)) __asm__ volatile("rdfsbase %0" : "=r"(v));
+    else syscall(SYS_arch_prctl, ARCH_GET_FS, &v);   /* (libc's syscall reads %fs only when the call fails) */
+    return v;
+}
+#else
+extern "C" __attribute__((visibility("hidden"))) uint16_t tt_host_gs, tt_host_ds, tt_host_es;   /* seh32.cpp */
+extern "C" __attribute__((visibility("hidden"))) uint16_t tt_teb_fs;                            /* process.cpp: the TEB's selector */
+bool tt_thread_has_teb(void);
+#endif
+
+/* The registers as the host needs them. true: the one with the thread data was wrong */
+[[gnu::always_inline]] static inline bool tt_sig_segments(const void *ucv)
+{
+#ifdef __x86_64__
+    const stack_t *ss = &((const ucontext_t *)ucv)->uc_stack;
+    if (ss->ss_size != TT_SIG_STACK_SIZE) return false;   /* not a thread of the program's */
+    const tt_sig_top *top = (const tt_sig_top *)((const char *)ss->ss_sp + ss->ss_size);
+    if (top->mark != TT_SIG_TOP_MARK || __builtin_expect(tt_fs_base() == top->fs_base, 1)) return false;
+    if (tt_has_fsgsbase) __asm__ volatile("wrfsbase %0" : : "r"(top->fs_base) : "memory");   /* (the program still reads its selector) */
+    else syscall(SYS_arch_prctl, ARCH_SET_FS, top->fs_base);
+    return true;
+#else
+    (void)ucv;
+    uint16_t gs, ds, es, fs;
+    bool bad = false;
+    __asm__ volatile("movw %%gs, %0; movw %%ds, %1; movw %%es, %2; movw %%fs, %3" : "=rm"(gs), "=rm"(ds), "=rm"(es), "=rm"(fs));
+    if (__builtin_expect(tt_host_gs && gs != tt_host_gs, 0)) { __asm__ volatile("movw %0, %%gs" : : "rm"(tt_host_gs) : "memory"); bad = true; }
+    if (__builtin_expect(tt_host_ds && ds != tt_host_ds, 0)) __asm__ volatile("movw %0, %%ds" : : "rm"(tt_host_ds) : "memory");
+    if (__builtin_expect(tt_host_es && es != tt_host_es, 0)) __asm__ volatile("movw %0, %%es" : : "rm"(tt_host_es) : "memory");
+    if (__builtin_expect(tt_teb_fs && fs != tt_teb_fs, 0) && tt_thread_has_teb()) __asm__ volatile("movw %0, %%fs" : : "rm"(tt_teb_fs) : "memory");
+    return bad;
+#endif
+}
+
+template <void (*Handler)(int, siginfo_t *, void *)>
+[[gnu::no_stack_protector]] void tt_sig_entry(int sig, siginfo_t *si, void *ucv)
+{
+    tt_sig_segments(ucv);
+#ifdef __i386__
+    /* the TEB again, for the program too: a thread switch does that on Windows (recorded: q1440.fs.mov_0.GetThreadContext.running, x86) */
+    greg_t &fs = ((ucontext_t *)ucv)->uc_mcontext.gregs[REG_FS];
+    if (__builtin_expect(tt_teb_fs && (fs & 0xffff) != tt_teb_fs, 0) && tt_thread_has_teb()) fs = tt_teb_fs;
+#endif
+    auto h = Handler;
+    __asm__("" : "+r"(h));   /* never inlined: nothing of it may read the thread data before the line above */
+    h(sig, si, ucv);
+}

@@ -164,6 +164,16 @@ process and its children always see each other.
   (glibc reuses the stack). A stack the program reserved itself (its guard page walks down, `stack_grow_locked`)
   keeps its lowest quarter, 28 KiB at most, as that room (`stack_room`), a fiber's `TT_FIBER_GUARD`; host
   code that reaches it leaves the same pending overflow (`tt_stack_end_host`).
+- **Segment registers the program writes** (`src/util/sig_entry.h`): the host's thread data are behind `%fs` (x64)
+  or `%gs` (i386), which mean nothing to a Windows program, so it may write them (`push fs; pop fs`, `mov fs, 0`,
+  `wrfsbase`). Nothing checks that on an API call. The host's next access through the register faults, every handler
+  starts in `tt_sig_entry`, which puts the register right before it reads thread data, and the fault handler lets
+  the host's instruction run again: one signal for each write that an API call follows. The base to restore lies above the
+  signal stack, whose address is in the signal frame. Install a handler that can run on a thread of the program as
+  `tt_sig_entry<handler>`, never directly. Selector 53h, which Linux cannot load, is stepped over
+  (`tt_selector_53_insn`). Not covered: a base written with `wrfsbase` that points at readable memory, because nothing
+  faults then (a check costs 0.9 ns on every API call, +20 %); a signal or exception repairs it.
+  32-bit code: a wrong FS (the TEB) is the program's own fault as on Windows, an API call ends in an access violation.
 
 ## Direct system calls (`src/syscall.cpp`)
 

@@ -29,6 +29,7 @@
 #include "nt_io.h"
 #include "nt_hook_call.h"
 #include "hid.h"
+#include "util/sig_entry.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1700,7 +1701,7 @@ static int iowake_ready;
 void tt_iowake_prepare(void)
 {
     if (__atomic_load_n(&iowake_ready, __ATOMIC_ACQUIRE)) return;   /* idempotent: a racing second sigaction installs the same */
-    struct sigaction sa = {}; sa.sa_sigaction = iowake_handler; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* no SA_RESTART */
+    struct sigaction sa = {}; sa.sa_sigaction = tt_sig_entry<iowake_handler>; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* no SA_RESTART */
     sigaction(SIG_IOWAKE, &sa, nullptr);
     __atomic_store_n(&iowake_ready, 1, __ATOMIC_RELEASE);
 }

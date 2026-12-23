@@ -3,6 +3,7 @@
 #include "process_internal.h"
 #include "util/unwind_lock.h"
 #include "thread_times.h"
+#include "util/sig_entry.h"
 
 /* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
  * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
@@ -1769,7 +1770,7 @@ void tt_suspend_init(void)
      * own stack, and a thread within a signal frame (1-4 KiB) of the end of its stack (the zone without access
      * below StackLimit, kernel32.cpp) could not take it: the kernel killed the delivery with a SIGSEGV that looked
      * like an access violation of the program, and SuspendThread never got its answer. */
-    sa.sa_sigaction = suspend_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sa.sa_sigaction = tt_sig_entry<suspend_handler>; sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIG_SUSPEND, &sa, NULL);
 }

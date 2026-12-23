@@ -26,6 +26,7 @@
 #include "module_lookup.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
+#include "util/sig_entry.h"
 #include <sys/uio.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -1621,7 +1622,7 @@ static void crash32_write_log(const char *buf, size_t n)
 static __thread volatile sig_atomic_t in_fatal_crash;
 static volatile sig_atomic_t fatal_crash_sig32;
 static int crash32_phase2_busy;
-static void crash32_timeout_handler(int)
+static void crash32_timeout_handler(int, siginfo_t *, void *)
 {
     static const char msg[] = "titania: timed out during host crash backtrace (loader lock), aborting\n";
     int fd = tt_process::tt_log_fd_cached();
@@ -1721,8 +1722,8 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
     fatal_crash_sig32 = sig;
     /* Phase 2 (best-effort symbol & host backtrace): serialized process-wide under 2s SIGALRM failsafe */
     struct sigaction alrm_sa = {}, prev_alrm = {};
-    alrm_sa.sa_handler = crash32_timeout_handler;
-    alrm_sa.sa_flags = SA_ONSTACK;
+    alrm_sa.sa_sigaction = tt_sig_entry<crash32_timeout_handler>;
+    alrm_sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&alrm_sa.sa_mask);
     sigaction(SIGALRM, &alrm_sa, &prev_alrm);
     sigset_t alrm_set; sigemptyset(&alrm_set); sigaddset(&alrm_set, SIGALRM);
@@ -1850,8 +1851,16 @@ static bool de_is_overflow32(const CONTEXT *c)
     return val != 0;
 }
 
-static uint16_t host_gs32 = 0, host_ds32 = 0, host_es32 = 0;
+uint16_t tt_host_gs, tt_host_ds, tt_host_es;   /* util/sig_entry.h */
 
+/* host code goes on there: with the registers it needs. (FS, the TEB: not here. Windows does not repair it for an API either,
+ * the process ends with the access violation; recorded: q1440.fs.mov_*.api, x86.) */
+static void host_segments(greg_t *g)
+{
+    if (tt_host_gs) g[REG_GS] = tt_host_gs;
+    if (tt_host_ds) g[REG_DS] = tt_host_ds;
+    if (tt_host_es) g[REG_ES] = tt_host_es;
+}
 static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -1897,7 +1906,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         FaultHandlerGuard() { tt_in_fault_handler++; }
         ~FaultHandlerGuard() { tt_in_fault_handler--; }
     } fh_guard;
-    bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
+    /* Windows threads run with the TEB selector in %fs. With 0 or 33h there Windows cannot deliver an exception, the process ends
+     * (recorded: q1440.fs.mov_0.veh, mov_33.veh, x86); with a flat one (2Bh, 23h) it can, and FS is the TEB again after it */
+    const unsigned fs_sel = g[REG_FS] & 0xfffc;
+    bool pe_thread = fs_sel != 0 && fs_sel != 0x30;
     if (sig == SIGABRT) {
         /* Strictly async-signal-safe Phase 1 only: SIGABRT frequently originates inside glibc
          * malloc/loader locks where dladdr/_Unwind_Backtrace would deadlock. */
@@ -2004,9 +2016,8 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
                 ff->rec_arg = &ff->rec;
                 ff->ctx_arg = &ff->ctx;
                 g[REG_EFL] &= ~(greg_t)0x40500;
-                if (host_gs32 && (g[REG_GS] & 0xFFFF) != host_gs32) g[REG_GS] = host_gs32;
-                if (host_ds32 && (g[REG_DS] & 0xFFFF) != host_ds32) g[REG_DS] = host_ds32;
-                if (host_es32 && (g[REG_ES] & 0xFFFF) != host_es32) g[REG_ES] = host_es32;
+                host_segments(g);
+                if (tt_teb_fs) g[REG_FS] = tt_teb_fs;
                 g[REG_ESP] = (greg_t)(uintptr_t)ff;
                 g[REG_EIP] = (greg_t)(uintptr_t)tt_fastfail_trampoline32;
                 return;
@@ -2023,6 +2034,14 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)0xC0000409);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
         _exit((int)0xC0000409);
+    }
+    unsigned len, popped, reg;
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL && g[REG_TRAPNO] == 13 && g[REG_ERR] == 0x50
+        && (len = tt_selector_53_insn((const uint8_t *)pc, (g[REG_CS] & 0xFFFF) == 0x33, &popped, &reg))) {
+        if (reg == 4) g[REG_FS] = tt_teb_fs;
+        g[REG_EIP] += (greg_t)len;
+        g[REG_ESP] += (greg_t)popped;
+        return;
     }
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP])) {
         vm = 2; overflow_return = true;
@@ -2230,24 +2249,19 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
     tt_xstate_fault(&ff->ctx, ff->xs, tt_uc_ymmh(uc, false));   /* with AVX: CONTEXT_XSTATE, the YMM upper halves */
     g[REG_EFL] &= ~(greg_t)0x40500;
-    if (host_gs32 && (g[REG_GS] & 0xFFFF) != host_gs32) g[REG_GS] = host_gs32;
-    if (host_ds32 && (g[REG_DS] & 0xFFFF) != host_ds32) g[REG_DS] = host_ds32;
-    if (host_es32 && (g[REG_ES] & 0xFFFF) != host_es32) g[REG_ES] = host_es32;
+    host_segments(g);
+    if (tt_teb_fs) g[REG_FS] = tt_teb_fs;
     g[REG_ESP] = (greg_t)(uintptr_t)ff;
     g[REG_EIP] = (greg_t)(uintptr_t)kued;
 }
 
-static __attribute__((no_stack_protector)) void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
+/* the way in from the kernel (util/sig_entry.h) */
+[[gnu::no_stack_protector]] static void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
 {
-    uint16_t cur_gs = 0, cur_ds = 0, cur_es = 0;
-    __asm__ volatile("movw %%gs, %0; movw %%ds, %1; movw %%es, %2"
-                     : "=rm"(cur_gs), "=rm"(cur_ds), "=rm"(cur_es));
-    if (__builtin_expect(host_gs32 && cur_gs != host_gs32, 0))
-        __asm__ volatile("movw %0, %%gs" : : "rm"(host_gs32) : "memory");
-    if (__builtin_expect(host_ds32 && cur_ds != host_ds32, 0))
-        __asm__ volatile("movw %0, %%ds" : : "rm"(host_ds32) : "memory");
-    if (__builtin_expect(host_es32 && cur_es != host_es32, 0))
-        __asm__ volatile("movw %0, %%es" : : "rm"(host_es32) : "memory");
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    bool lost = tt_sig_segments(ucv);
+    /* the host's own access through the GS that the program had changed: again (a fault for another reason comes back) */
+    if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && in_host_code((uintptr_t)g[REG_EIP])) { host_segments(g); return; }
     fault_handler(sig, si, ucv);
 }
 
@@ -2268,7 +2282,7 @@ void tt_seh_init(void)
     (void)tt_xstate_flags();   /* known before any fault (signal handlers read it) */
     (void)tt_process::tt_log_fd();
     __asm__ volatile("movw %%gs, %0; movw %%ds, %1; movw %%es, %2"
-                     : "=rm"(host_gs32), "=rm"(host_ds32), "=rm"(host_es32));
+                     : "=rm"(tt_host_gs), "=rm"(tt_host_ds), "=rm"(tt_host_es));
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault_handler_entry;

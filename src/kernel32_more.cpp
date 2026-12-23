@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/wow64_mirror.h"
+#include "util/sig_entry.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
@@ -1116,7 +1117,7 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
 __attribute__((constructor)) void ctrl_signals_init(void)
 {
     struct sigaction sa = {};
-    sa.sa_sigaction = ctrl_signal;
+    sa.sa_sigaction = tt_sig_entry<ctrl_signal>;
     sa.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     struct sigaction old;

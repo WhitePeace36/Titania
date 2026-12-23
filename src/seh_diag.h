@@ -539,6 +539,33 @@ static inline bool tt_soft_int_decode(unsigned long err, uint64_t ax, bool code6
         }
     return false;
 }
+/* "mov fs, r/m16", "pop fs" with selector 53h, what Windows has in FS and any program may load (recorded:
+ * q1440.fs.mov_53.*; GS too, and DS and ES in 64-bit code). Linux cannot: #GP, error code 50h (bug: an access violation). The
+ * length of that instruction, and what it pops; 0: another one. The registers stay as they are, which is what Windows makes of
+ * them (FS: base 0 in 64-bit code, where the program's next API call would lose the host's thread data for it; the TEB in
+ * 32-bit code). Fault-safe. */
+static inline unsigned tt_selector_53_insn(const uint8_t *pc, bool code64, unsigned *popped, unsigned *reg)
+{
+    uint8_t b = 0, m = 0, sib = 0;
+    unsigned n = 0;
+    bool op16 = false;
+    for (;; n++) {
+        if (n >= 14 || !tt_peek_u8(pc + n, &b)) return 0;
+        op16 |= b == 0x66;
+        if (b != 0x66 && (b != 0x67 || !code64) && b != 0x2E && b != 0x36 && b != 0x3E && b != 0x26 && b != 0x64 && b != 0x65 &&
+            b != 0xF2 && b != 0xF3 && !(code64 && (b & 0xF0) == 0x40)) break;
+    }
+    if (!tt_peek_u8(pc + n + 1, &m)) return 0;
+    *reg = (m >> 3) & 7;
+    *popped = 0;
+    n += 2;
+    if (b == 0x0F && (m == 0xA1 || m == 0xA9)) { *popped = op16 ? 2 : code64 ? 8 : 4; return n; }   /* (their bits 3-5 are 4 and 5 too) */
+    if (b != 0x8E || (*reg != 4 && *reg != 5 && (!code64 || (*reg != 0 && *reg != 3)))) return 0;
+    unsigned mod = m >> 6, rm = m & 7;
+    if (mod == 3) return n;
+    if (rm == 4 && !tt_peek_u8(pc + n++, &sib)) return 0;
+    return n + (mod == 1 ? 1 : mod == 2 || rm == 5 || (rm == 4 && (sib & 7) == 5) ? 4 : 0);
+}
 /* #OF and #BR, SIGSEGV with the trap number on Linux: Windows' code, or 0 when the instruction is not there (the
  * stale trap number of a forced signal, above). pc: after "into" / "int 4" (a trap), at "bound" (a fault; 32-bit
  * code only: in 64-bit code 62 is the EVEX prefix and nothing raises #BR). */

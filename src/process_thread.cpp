@@ -2,6 +2,7 @@
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
 #include "util/rwlock.h"
+#include "util/sig_entry.h"
 #include "util/str_conv.h"
 #include "util/wow64_mirror.h"
 #include "proclist.h"
@@ -1008,9 +1009,8 @@ static void exit_teardown(int code)
 static UINT shutdown_code;
 volatile int tt_process::shutdown_in_progress;   /* RtlDllShutdownInProgress */
 static bool shutdown_in_detach;
-static void shutdown_watchdog(int sig)
+static void shutdown_watchdog(int, siginfo_t *, void *)
 {
-    (void)sig;
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, shutdown_code);
     /* the message must not block the exit: TITANIA_LOG (a file) or stderr when it is a file, else a
      * non-blocking reopen of stderr (a pipe nobody reads, a stopped terminal: the line is dropped) */
@@ -1034,8 +1034,8 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     shutdown_code = code;
     shutdown_in_detach = detach;
     struct sigaction sa; memset(&sa, 0, sizeof sa);
-    sa.sa_handler = shutdown_watchdog;
-    sa.sa_flags = SA_ONSTACK;
+    sa.sa_sigaction = tt_sig_entry<shutdown_watchdog>;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGALRM, &sa, NULL);
     sigset_t alrm; sigemptyset(&alrm); sigaddset(&alrm, SIGALRM);

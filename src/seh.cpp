@@ -15,6 +15,7 @@
 #include "module_lookup.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
+#include "util/sig_entry.h"
 #include "nt_hook_call.h"
 #include <fcntl.h>
 #include <unwind.h>
@@ -4357,18 +4358,18 @@ static bool de_is_overflow(const CONTEXT *c)
     return val != 0;
 }
 
-static bool has_fsgsbase;
+bool tt_has_fsgsbase;   /* util/sig_entry.h */
 static inline unsigned long read_gs_base(void)
 {
     unsigned long gs = 0;
-    if (__builtin_expect(has_fsgsbase, 1))
+    if (__builtin_expect(tt_has_fsgsbase, 1))
         __asm__ volatile("rdgsbase %0" : "=r"(gs));
     else
         syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
     return gs;
 }
 
-static void fault_handler(int sig, siginfo_t *si, void *ucv)
+static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
@@ -4600,6 +4601,13 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         && tt_soft_int_decode((unsigned long)uc->uc_mcontext.gregs[REG_ERR], (uint64_t)uc->uc_mcontext.gregs[REG_RAX],
                               (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) != 0x23u, (const uint8_t *)pc, &soft);
     if (soft_int && soft.skip) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(pc + (DWORD64)soft.ip_off); return; }
+    unsigned len, popped, reg;
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13 && uc->uc_mcontext.gregs[REG_ERR] == 0x50
+        && (len = tt_selector_53_insn((const uint8_t *)pc, (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) != 0x23u, &popped, &reg))) {
+        uc->uc_mcontext.gregs[REG_RIP] += len;
+        uc->uc_mcontext.gregs[REG_RSP] += popped;
+        return;
+    }
     /* Topic 525: a hand-mapped copy of an x64 builtin's system32 file jumped through a sentinel slot in .data
      * (#GP with error code 0): fill the copy's table on the host syscall stack outside the signal handler. */
     if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13
@@ -5002,7 +5010,7 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
 }
 static volatile sig_atomic_t fatal_crash_sig;
 static int crash_phase2_busy;
-static void crash_timeout_handler(int)
+static void crash_timeout_handler(int, siginfo_t *, void *)
 {
     static const char msg[] = "titania: host crash backtrace timed out, aborting\n";
     int fd = tt_process::tt_log_fd_cached();
@@ -5114,8 +5122,8 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     fatal_crash_sig = sig;
     /* Phase 2 (best-effort symbol/backtrace): serialized process-wide and guarded with a 2s SIGALRM failsafe. */
     struct sigaction alrm_sa = {}, prev_alrm = {};
-    alrm_sa.sa_handler = crash_timeout_handler;
-    alrm_sa.sa_flags = SA_ONSTACK;
+    alrm_sa.sa_sigaction = tt_sig_entry<crash_timeout_handler>;
+    alrm_sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&alrm_sa.sa_mask);
     sigaction(SIGALRM, &alrm_sa, &prev_alrm);
     sigset_t alrm_set; sigemptyset(&alrm_set); sigaddset(&alrm_set, SIGALRM);
@@ -5160,6 +5168,16 @@ void tt_dump_thread_stacks(void)
         if (!t->finished) syscall(SYS_tgkill, getpid(), t->tid, SIG_STACKDUMP);
 }
 
+/* the way in from the kernel (util/sig_entry.h) */
+[[gnu::no_stack_protector]] static void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
+{
+    const uintptr_t pc = (uintptr_t)((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP];
+    bool lost = tt_sig_segments(ucv);
+    /* the host's own access through the FS base that the program had changed: again (a fault for another reason comes back) */
+    if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && host_exec_code(pc)) return;
+    fault_handler(sig, si, ucv);
+}
+
 void tt_seh_init(void)
 {
     static bool done;
@@ -5173,20 +5191,20 @@ void tt_seh_init(void)
         __asm__ volatile("fxsave %0" : "=m"(fx));
         uint32_t m = 0; memcpy(&m, fx + 28, 4);
         if (m) host_mxcsr_mask = m;
-        has_fsgsbase = (getauxval(AT_HWCAP2) & 2ul /* HWCAP2_FSGSBASE */) != 0;
+        tt_has_fsgsbase = (getauxval(AT_HWCAP2) & 2ul /* HWCAP2_FSGSBASE */) != 0;
     }
     (void)tt_xstate_flags();   /* known before any context call (seh_asm.S reads it) */
     (void)tt_process::tt_log_fd();
     {
         struct sigaction sd; memset(&sd, 0, sizeof sd);
-        sd.sa_sigaction = stackdump_handler; sd.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* not on a stack that may be at its end */
+        sd.sa_sigaction = tt_sig_entry<stackdump_handler>; sd.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* not on a stack that may be at its end */
         sigemptyset(&sd.sa_mask);
         sigaddset(&sd.sa_mask, SIG_SUSPEND);
         sigaction(SIG_STACKDUMP, &sd, NULL);
     }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = fault_handler;
+    sa.sa_sigaction = fault_handler_entry;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   /* alt stack: the fault frame is built on the thread stack */
     sigemptyset(&sa.sa_mask);
     sigaddset(&sa.sa_mask, SIG_SUSPEND);

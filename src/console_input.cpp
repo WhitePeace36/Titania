@@ -14,6 +14,7 @@
 #include "console_session.h"
 #include "kbdlayout.h"
 #include "util/poll_eintr.h"
+#include "util/sig_entry.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -372,7 +373,7 @@ void parse_pending(bool flush_escape)
     }
     pending.erase(0, i);
 }
-void on_winch(int)
+void on_winch(int, siginfo_t *, void *)
 {
     int saved = errno;
     resized = 1;
@@ -390,8 +391,8 @@ void ensure_winch()
     static bool done;
     if (__atomic_exchange_n(&done, true, __ATOMIC_RELAXED)) return;
     struct sigaction sa = {};
-    sa.sa_handler = on_winch;
-    sa.sa_flags = SA_RESTART | SA_ONSTACK;
+    sa.sa_sigaction = tt_sig_entry<on_winch>;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigaction(SIGWINCH, &sa, nullptr);
 }
 void window_event_if_resized()

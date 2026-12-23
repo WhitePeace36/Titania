@@ -11,6 +11,7 @@
 #include "nt_io.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
+#include "util/sig_entry.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
@@ -333,6 +334,7 @@ static void set_gs(void *teb)
 /* 32-bit: the TEB is reached through %fs (glibc uses %gs). Each thread gets its own copy of a
  * GDT TLS entry (set_thread_area) whose base is its TEB; the selector goes into %fs. */
 static int teb_gdt_entry = -1;
+uint16_t tt_teb_fs;   /* the selector (util/sig_entry.h) */
 static void set_gs(void *teb)
 {
     struct user_desc d;
@@ -345,6 +347,7 @@ static void set_gs(void *teb)
     if (syscall(SYS_set_thread_area, &d) != 0) { perror("set_thread_area"); abort(); }
     __atomic_store_n(&teb_gdt_entry, (int)d.entry_number, __ATOMIC_RELEASE);
     unsigned short sel = (unsigned short)((d.entry_number << 3) | 3);
+    __atomic_store_n(&tt_teb_fs, sel, __ATOMIC_RELAXED);
     __asm__ volatile("movw %0, %%fs" : : "r"(sel));
 }
 #endif
@@ -1268,6 +1271,11 @@ static void thread_bind(tt_thread *t)
     bound_thread = t;
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
     stack_t ss = {}; ss.ss_sp = t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
+#ifdef __x86_64__
+    static_assert(TT_SIG_STACK_SIZE + sizeof(tt_sig_top) == ALTSTACK_SIZE);
+    ss.ss_size = TT_SIG_STACK_SIZE;
+    *(tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size) = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK };   /* (the thread pointer: where %fs:0 is) */
+#endif
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     /* dedicated per-thread host syscall stack (guard-bounded, below alt stack): keeps direct
@@ -2702,7 +2710,7 @@ static void sigterm_debug_init(void)
         struct sigaction prev_term = {};
         if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
             struct sigaction sa = {};
-            sa.sa_handler = [](int) {
+            sa.sa_sigaction = tt_sig_entry<[](int, siginfo_t *, void *) {
                 if (!tt_debug_signal_dump(SIGTERM)) {
                     struct sigaction dfl = {};
                     dfl.sa_handler = SIG_DFL;
@@ -2712,8 +2720,8 @@ static void sigterm_debug_init(void)
                     pthread_sigmask(SIG_UNBLOCK, &unb, NULL);
                     raise(SIGTERM);
                 }
-            };
-            sa.sa_flags = SA_RESTART | SA_ONSTACK;
+            }>;
+            sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
             sigemptyset(&sa.sa_mask);
             sigaction(SIGTERM, &sa, NULL);
         }
