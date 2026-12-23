@@ -21,6 +21,8 @@ typedef LONG NTSTATUS_;
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define ST_INVALID_CID   ((NTSTATUS_)0xC000000BL)
+#define REFUSED_IN       ((HANDLE)(ULONG_PTR)0x5A5A5A58)   /* in the handle's variable before a refused open, and after it */
+#define REFUSED_OUT      (sizeof(void *) == 8 ? REFUSED_IN : NULL)
 #define ST_ACCESS_DENIED ((NTSTATUS_)0xC0000022L)
 #define MAXP 256
 #define MAXT 4096
@@ -661,13 +663,15 @@ int main(int argc, char **argv)
         OA_ oa = { sizeof oa, 0, 0, 0, 0, 0 }; CID_ cid = { (HANDLE)(ULONG_PTR)self, (HANDLE)(ULONG_PTR)GetCurrentThreadId() };
         CHECK(pNtOpenProcess(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == 0 && nh && GetProcessId(nh) == self);
         if (nh) CloseHandle(nh);
-        cid.UniqueThread = (HANDLE)(ULONG_PTR)0x7FFFFFFC;
-        CHECK(pNtOpenProcess(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && !nh);
+        /* refused: x64 leaves the variable alone, x86 zeroes it (q1440.openid.NtOpenProcess.own_pid_wrong_tid,
+         * q1440.cidexact.670, .672 and .751) */
+        cid.UniqueThread = (HANDLE)(ULONG_PTR)0x7FFFFFFC; nh = REFUSED_IN;
+        CHECK(pNtOpenProcess(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && nh == REFUSED_OUT);
 #ifdef _WIN64
-        cid.UniqueThread = 0; cid.UniqueProcess = (HANDLE)(self | 1ull << 32);
-        CHECK(pNtOpenProcess(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && !nh);
-        cid.UniqueThread = (HANDLE)(GetCurrentThreadId() | 1ull << 32); cid.UniqueProcess = (HANDLE)(ULONG_PTR)self;
-        CHECK(pNtOpenProcess(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && !nh);
+        cid.UniqueThread = 0; cid.UniqueProcess = (HANDLE)(self | 1ull << 32); nh = REFUSED_IN;
+        CHECK(pNtOpenProcess(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && nh == REFUSED_OUT);
+        cid.UniqueThread = (HANDLE)(GetCurrentThreadId() | 1ull << 32); cid.UniqueProcess = (HANDLE)(ULONG_PTR)self; nh = REFUSED_IN;
+        CHECK(pNtOpenProcess(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && nh == REFUSED_OUT);
 #endif
     }
 
@@ -744,8 +748,8 @@ int main(int argc, char **argv)
         NTSTATUS_ pst = pNtOpenProcess(&ph, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid);
         CHECK((pst == 0 && ph) || pst == ST_ACCESS_DENIED);
         if (ph) CloseHandle(ph);
-        cid.UniqueProcess = (HANDLE)(ULONG_PTR)(owner1[i] == self ? pi.dwProcessId : self);
-        CHECK(pNtOpenProcess(&ph, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && !ph);
+        cid.UniqueProcess = (HANDLE)(ULONG_PTR)(owner1[i] == self ? pi.dwProcessId : self); ph = REFUSED_IN;
+        CHECK(pNtOpenProcess(&ph, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && ph == REFUSED_OUT);
         CHECK(pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID);
     }
     int tprobed = 0;

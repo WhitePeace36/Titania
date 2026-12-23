@@ -31,6 +31,7 @@ static const GUID kCLSID_XMLSchemaCache  = { 0x373984c9, 0xb845, 0x449b, { 0x91,
 static const GUID kCLSID_XMLDocument     = { 0xcfc399af, 0xd876, 0x11d0, { 0x9c,0x10,0x00,0xc0,0x4f,0xc9,0x9c,0x8e } };
 static const GUID kCLSID_MXXMLWriter     = { 0xfc220ad8, 0xa72a, 0x4ee8, { 0x92,0x6e,0x0b,0x7a,0xd1,0x52,0xa0,0x20 } };
 static const GUID kCLSID_SAXAttributes   = { 0x4dd441ad, 0x526d, 0x4a77, { 0x9f,0x1b,0x98,0x41,0xed,0x80,0x2f,0xb0 } };
+static const GUID kCLSID_SAXXMLReader30  = { 0x3124c396, 0xfb13, 0x4836, { 0xa6,0xad,0x13,0x17,0xf1,0x71,0x36,0x88 } };
 static const GUID kCLSID_SAXXMLReader60  = { 0x88d96a0c, 0xf192, 0x11d4, { 0xa6,0x5f,0x00,0x40,0x96,0x32,0x51,0xe5 } };
 static const GUID kCLSID_ManualResetEvent= { 0x0000032c, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kCLSID_JScript         = { 0xf414c260, 0x6ac0, 0x11cf, { 0xb6,0xd1,0x00,0xaa,0x00,0xbb,0xbb,0x58 } };
@@ -304,6 +305,7 @@ struct MiniContentHandler {
     int start_calls;
     IUnknown *first_attr;
     int same_attr;
+    int disp;
     int no_disp;
     int no_mxattr;
 };
@@ -328,8 +330,10 @@ static HRESULT WINAPI mch_se(MiniContentHandler *s, const WCHAR *u, int nu, cons
     if (s->first_attr == attr) s->same_attr++;
     if (attr) {
         void *p = NULL;
-        if (IUnknown_QueryInterface(attr, &IID_IDispatch, &p) == E_NOINTERFACE) s->no_disp++;
-        else if (p) IUnknown_Release((IUnknown *)p);
+        HRESULT hr = IUnknown_QueryInterface(attr, &IID_IDispatch, &p);
+        if (hr == E_NOINTERFACE) s->no_disp++;
+        else if (hr == S_OK && p) s->disp++;
+        if (p) IUnknown_Release((IUnknown *)p);
         p = NULL;
         if (IUnknown_QueryInterface(attr, &kIID_IMXAttributes, &p) == E_NOINTERFACE) s->no_mxattr++;
         else if (p) IUnknown_Release((IUnknown *)p);
@@ -370,12 +374,14 @@ static void test_msxml_sax(void)
         IUnknown_Release(sa);
     }
 
-    /* 3b. SAXXMLReader60 startElement attributes must not expose IDispatch/IMXAttributes (msxml6:saxreader) */
+    /* 3b. startElement's attributes: MSXML 6's expose the reader's IDispatch, not IMXAttributes (Wine's msxml6
+     * saxreader.c:4283/4287, all of which passes on Windows 26100, and own-tests crash_sweep_633:388), MSXML 3's neither (msxml3
+     * saxreader.c:1224/1227) */
     MiniSAXReader *rd = NULL;
     hr = CoCreateInstance(&kCLSID_SAXXMLReader60, NULL, CLSCTX_INPROC_SERVER, &kIID_ISAXXMLReader, (void **)&rd);
     CHECK(hr == S_OK && rd != NULL, "CoCreateInstance(SAXXMLReader60)");
     if (rd) {
-        MiniContentHandler ch = { &k_mch_vtbl, 0, NULL, 0, 0, 0 };
+        MiniContentHandler ch = { &k_mch_vtbl, 0, NULL, 0, 0, 0, 0 };
         rd->lpVtbl->putContentHandler(rd, (IUnknown *)&ch);
         VARIANT v;
         VariantInit(&v);
@@ -385,7 +391,23 @@ static void test_msxml_sax(void)
         VariantClear(&v);
         CHECK(hr == S_OK && ch.start_calls == 2, "SAXXMLReader60 parse 2 elements");
         CHECK(ch.same_attr == 2, "SAXXMLReader60 reuses single ISAXAttributes pointer");
-        CHECK(ch.no_disp == 2 && ch.no_mxattr == 2, "Reader ISAXAttributes does not expose IDispatch/IMXAttributes");
+        CHECK(ch.disp == 2 && ch.no_disp == 0 && ch.no_mxattr == 2, "MSXML 6 reader's ISAXAttributes expose IDispatch, not IMXAttributes");
+        rd->lpVtbl->Release(rd);
+    }
+    rd = NULL;
+    hr = CoCreateInstance(&kCLSID_SAXXMLReader30, NULL, CLSCTX_INPROC_SERVER, &kIID_ISAXXMLReader, (void **)&rd);
+    CHECK(hr == S_OK && rd != NULL, "CoCreateInstance(SAXXMLReader30)");
+    if (rd) {
+        MiniContentHandler ch = { &k_mch_vtbl, 0, NULL, 0, 0, 0, 0 };
+        rd->lpVtbl->putContentHandler(rd, (IUnknown *)&ch);
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_BSTR;
+        v.bstrVal = SysAllocString(L"<a k='1'><b/></a>");
+        hr = rd->lpVtbl->parse(rd, v);
+        VariantClear(&v);
+        CHECK(hr == S_OK && ch.start_calls == 2, "SAXXMLReader30 parse 2 elements");
+        CHECK(ch.disp == 0 && ch.no_disp == 2 && ch.no_mxattr == 2, "MSXML 3 reader's ISAXAttributes expose neither IDispatch nor IMXAttributes");
         rd->lpVtbl->Release(rd);
     }
 }

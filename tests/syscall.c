@@ -902,11 +902,8 @@ static void test_win32u(void)
     CHECK(GetModuleHandleA("WIN32U.DLL") == w && w == w0);
     char path[MAX_PATH] = "", want[MAX_PATH];
     GetModuleFileNameA(w, path, MAX_PATH);
-#ifdef _WIN64
+    /* a 32-bit process's system DLLs report system32 too (q1440.exports.*.file, x86) */
     UINT l = GetSystemDirectoryA(want, MAX_PATH);
-#else
-    UINT l = GetSystemWow64DirectoryA(want, MAX_PATH);   /* a 32-bit process's system DLLs: SysWOW64 */
-#endif
     snprintf(want + l, sizeof want - l, "\\win32u.dll");
     if (_stricmp(path, want)) { printf("FAIL: win32u's file %s, want %s\n", path, want); fails++; }
     typedef SHORT (WINAPI *ks_t)(int);
