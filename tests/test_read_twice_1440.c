@@ -410,6 +410,18 @@ static void lookup(void)
         }
     }
     RemoveVectoredExceptionHandler(h);
+    /* an array that cannot be resized keeps its cells */
+    static const USHORT fixed[] = { FADF_STATIC, FADF_EMBEDDED, FADF_AUTO };
+    for (int i = 0; i < 3; i++) {
+        static IUnknown *cells[4]; SAFEARRAYBOUND one = { 1, 0 };
+        CHECK(SafeArrayAllocDescriptor(1, &arr) == S_OK);
+        for (int k = 0; k < 4; k++) { cells[k] = (IUnknown *)&ob[k]; ob[k].refs = 2; }
+        arr->fFeatures = FADF_UNKNOWN | fixed[i]; arr->cbElements = sizeof *cells; arr->pvData = cells; arr->rgsabound[0].cElements = 4; arr->rgsabound[0].lLbound = 0;
+        CHECK(SafeArrayRedim(arr, &one) == E_OUTOFMEMORY && arr->pvData == cells && arr->rgsabound[0].cElements == 4);
+        for (int k = 0; k < 4; k++) CHECK(cells[k] == (IUnknown *)&ob[k] && ob[k].refs == 2);
+        CHECK(SafeArrayDestroyData(arr) == S_OK && SafeArrayDestroyDescriptor(arr) == S_OK);
+        for (int k = 0; k < 4; k++) CHECK(!cells[k] && ob[k].refs == 1);
+    }
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 
@@ -875,13 +887,14 @@ static void image(void)
 static BYTE *vid; static BITMAPINFOHEADER *vin, *vout; static DWORD prot;
 static HANDLE (WINAPI *ic_open)(DWORD, DWORD, UINT); static DWORD (WINAPIV *ic_dec)(HANDLE, DWORD, BITMAPINFOHEADER *, void *, BITMAPINFOHEADER *, void *);
 static LRESULT (WINAPI *ic_send)(HANDLE, UINT, DWORD_PTR, DWORD_PTR), (WINAPI *ic_close)(HANDLE);
+static int no_codec;
 static HANDLE codec_open(BYTE **out)
 {
     depth8();
     ic_open = (void *)GetProcAddress(vfw, "ICOpen"); ic_dec = (void *)GetProcAddress(vfw, "ICDecompress");
     ic_send = (void *)GetProcAddress(vfw, "ICSendMessage"); ic_close = (void *)GetProcAddress(vfw, "ICClose");
     HANDLE ic = ic_open(mmioFOURCC('v', 'i', 'd', 'c'), mmioFOURCC('C', 'R', 'A', 'M'), 2);
-    if (!ic) { printf("no codec for CRAM: FFmpeg's libraries are not there\n"); return NULL; }
+    if (!ic) { no_codec = 1; return NULL; }
     vid = guarded(4096); vin = (BITMAPINFOHEADER *)guarded(sizeof *vin); vout = (BITMAPINFOHEADER *)guarded(sizeof *vout); *out = guarded(64 * 64 * 4);
     for (int i = 0; i < 4096; i += 2) { vid[i] = 0x1F; vid[i + 1] = 0x80; }   /* blue */
     BITMAPINFOHEADER i = { sizeof i, 64, 64, 1, 16, mmioFOURCC('C', 'R', 'A', 'M'), 512 }, o = { sizeof o, 64, 64, 1, 32, BI_RGB, 1 };
@@ -946,6 +959,7 @@ int main(int argc, char **argv)
         for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) if (!a || !strcmp(argv[a], parts[i].name)) { parts[i].f(); ran++; }
     if (ran < argc - 1 || !ran) { printf("unknown part\n"); return 2; }
     if (fails) { printf("%d failures\n", fails); return 1; }
+    if (no_codec) { printf("no codec for CRAM: FFmpeg's libraries are not there\n"); return 0; }   /* (not OK: run_tests.sh skips it, or fails when there is one) */
     printf("TEST_READ_TWICE_1440 OK\n");
     return 0;
 }

@@ -1748,9 +1748,11 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     size_t bytes, old_bytes = 0;
     if (!sa_bytes(psa, b.cElements, &bytes)) return E_OUTOFMEMORY;   /* nothing changed */
     if (!c.bytes(&old_bytes)) old_bytes = 0;
+    /* a block that is not ours to resize: before any cell goes (bug: they were released, then the call failed) */
+    if ((c.feat & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO)) && c.pv && tt_heap_size(c.pv) == (size_t)-1) return E_OUTOFMEMORY;
     SaCells gone = c;   /* the cells that go away */
     const ULONG64 keep = b.cElements < old ? (dims == 1 ? 1 : c.n / old) * b.cElements : c.n;
-    gone.n = c.pv && keep < c.n && c.n != UINT64_MAX ? c.n - keep : 0;
+    gone.n = (c.feat & (FADF_CALLS_ | FADF_BSTR)) && c.pv && keep < c.n && c.n != UINT64_MAX ? c.n - keep : 0;
     if (gone.n) {
         gone.pv = (uint8_t *)c.pv + keep * c.cb;
         if (!sa_cells_ok(gone)) gone.n = 0;
