@@ -9762,3 +9762,8 @@ src/shobj.cpp                  ^handle_list_1440\b
 tests/handle_list_1440.c       ^handle_list_1440\b
 src/security.cpp               ^handle_list_1440\b
 src/process.cpp                ^handle_list_1440\b
+# test_devices_1440: the disk list is kept between device events; driver numbers, setupapi flags
+src/fingerprint.cpp            ^test_devices_1440\b
+src/diskdev.cpp                ^test_devices_1440\b
+src/devenum.cpp                ^test_devices_1440\b
+tests/test_devices_1440.c      ^test_devices_1440\b
