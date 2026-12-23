@@ -20,6 +20,7 @@
 #include "com.h"
 #include "nt_io.h"
 #include "util/completing.h"
+#include "util/io_closed.h"
 #include "util/steam_input_filter.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -1753,7 +1754,13 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
     uint8_t stack_buf[512];
     std::vector<uint8_t> heap_buf;
     uint8_t *tmp = L <= sizeof stack_buf ? stack_buf : (heap_buf.resize(L), heap_buf.data());
+    tt_test_io_pause(2);
     pthread_mutex_lock(&h->m);
+    if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
+        pthread_mutex_unlock(&h->m);
+        tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+        return FALSE;
+    }
     if (!h->count && !h->dead && ov && o->u.file.overlapped) {
         if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
             pthread_mutex_unlock(&h->m);

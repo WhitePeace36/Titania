@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "util/completing.h"
+#include "util/io_closed.h"
 #include "util/guest_probe.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
@@ -462,7 +463,14 @@ void set_lines(tt_comm *c, int set, int clear)
 BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
 {
     tt_object *o = c->obj;
+    tt_test_io_pause(2);
     pthread_mutex_lock(&c->m);
+    if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
+        pthread_mutex_unlock(&c->m);
+        delete op;
+        tt_set_last_error(ERROR_OPERATION_ABORTED_);
+        return FALSE;
+    }
     if (op->kind == OP_WAIT && (!c->mask || c->wait)) {   /* re-checked under the lock: two threads waiting at once */
         pthread_mutex_unlock(&c->m);
         delete op;
