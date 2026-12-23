@@ -3032,9 +3032,10 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
                 return FALSE;
             }
         }
-        /* bug: TRUE for data that is not on the disk (delayed allocation, a quota and a network share refuse it only now) */
-        if (int e = tt_fd_sync(fd, true)) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     }
+    /* bug: TRUE for data that is not on the disk (delayed allocation, a quota and a network share refuse it only now), also of
+     * a redirected standard handle */
+    if (int e = tt_fd_sync(fd, true)) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     return TRUE;
 }
 static __attribute__((noinline)) WINAPI BOOL set_eof_via_nt(HANDLE h)

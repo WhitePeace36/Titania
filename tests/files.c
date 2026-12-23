@@ -3438,6 +3438,12 @@ static int test_sync_fail(void)
         if (c[i].err) RCHECK(e == c[i].err && st == c[i].st);
         CloseHandle(h);
     }
+    /* stderr is tt_syncfail_full.err (run_tests.sh): a redirected standard handle is a file as any other */
+    HANDLE redirected = GetStdHandle(STD_ERROR_HANDLE);
+    ULONG_PTR io[2] = { 0 };
+    SetLastError(0);
+    RCHECK(!FlushFileBuffers(redirected) && GetLastError() == ERROR_DISK_FULL);
+    RCHECK((ULONG)nt_flush(redirected, io) == 0xC000007F);
     return rfails != f0;
 }
 int main(int argc, char **argv) {
