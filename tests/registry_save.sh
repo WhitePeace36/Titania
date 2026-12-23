@@ -30,10 +30,10 @@ serve() {
 }
 tell() { printf '%s\n' "$2" >&$1; }
 expect() {
-    for i in $(seq 400); do
+    for i in $(seq 1500); do   # 20 s
         got=$(tail -n 1 "$T/out$1" | tr -d '\r')
         case "$got " in "$2 "*) break;; esac
-        sleep 0.05
+        sleep 0.01
     done
     [ "$got" = "$2${3:+ $3}" ] || { fail=1; echo "$what: expected '$2 $3', got '$got'"; }
 }
