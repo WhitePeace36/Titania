@@ -5044,27 +5044,27 @@ static void crash_timeout_handler(int, siginfo_t *, void *)
 /* Leaves the address space reservations (PROT_NONE, 1 GiB and more) out of the core dump. The kernel walks a mapping
  * that ever held a page 4 KiB at a time, and freed ranges of the VM pool merge into its reservations (up to 128 TB;
  * bug: the process sat in the dump for hours and ignored SIGTERM). Async-signal-safe. */
-static void core_skip_reservations(void)
+[[gnu::no_stack_protector]] static void core_skip_reservations(void)   /* (also when the thread data is out of reach: libc's syscall() needs them only for an error) */
 {
-    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    int fd = (int)syscall(SYS_open, "/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     char buf[1024];
     uintptr_t lo = 0, v = 0;
     enum { START, END, PERM, REST } at = START;   /* "<start>-<end> <perm> ...\n" */
-    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR);)
+    for (ssize_t n; (n = syscall(SYS_read, fd, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR);)
         for (ssize_t i = 0; i < n; i++) {
             char c = buf[i];
             if (c == '\n') { at = START; v = 0; }
             else if (at == START && c == '-') { lo = v; v = 0; at = END; }
             else if (at == END && c == ' ') at = PERM;
             else if (at == PERM) {
-                if (c == '-' && v - lo >= ((uintptr_t)1 << 30)) madvise((void *)lo, v - lo, MADV_DONTDUMP);
+                if (c == '-' && v - lo >= ((uintptr_t)1 << 30)) syscall(SYS_madvise, lo, v - lo, MADV_DONTDUMP);
                 at = REST;
             } else if (at != REST) v = v * 16 + (uintptr_t)(c <= '9' ? c - '0' : c - 'a' + 10);
         }
-    close(fd);
+    syscall(SYS_close, fd);
 }
-static bool crash_stop_test;   /* TitaniaSehGuardTest 0x7E570003: stop before the end, for a look at /proc/<pid>/smaps */
+static bool crash_stop_test;   /* TitaniaSehGuardTest 0x7E570003, 0x7E570005: stop before the end, for a look at /proc/<pid>/smaps */
 static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread, bool phase2)
 {
     in_fatal_crash = 1;
@@ -5204,7 +5204,12 @@ static __attribute__((noinline, cold)) void log_fs(DWORD64 pc, const char *what,
     const uintptr_t pc = (uintptr_t)((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP];
     const uintptr_t was = __builtin_expect(tt_debug, 0) ? tt_fs_base() : 0;
     bool lost = tt_sig_segments(ucv);
-    if (__builtin_expect(tt_sig_stack_low(ucv), 0)) { tt_sig_last_words(sig, pc, (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached()); return; }
+    if (__builtin_expect(tt_sig_stack_low(ucv), 0)) {
+        tt_sig_last_words(sig, pc, (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached());
+        core_skip_reservations();   /* (the signal is at its default action now: a fault from here on only ends the process, as the return does) */
+        if (crash_stop_test) syscall(SYS_kill, getpid(), SIGSTOP);
+        return;
+    }
     if (__builtin_expect(lost, 0) && tt_debug) log_fs(pc, " put back for the host, it was 0x", was);
     /* the host's own access through the FS base that the program had changed: again (a fault for another reason comes back) */
     if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && (host_exec_code(pc) || tt_relay_code(pc))) return;
@@ -5443,12 +5448,12 @@ static void test_raise(DWORD code) { tt_RaiseException(code, 0, 0, NULL); }
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
-    if (t.held || (only >= 0x7E570002 && only <= 0x7E570004) || only == 0x7E570006) {
+    if (t.held || (only >= 0x7E570002 && only <= 0x7E570006)) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
         if (only == 0x7E570006) { tt_test_wrong_table(test_raise, (DWORD)(uintptr_t)arg); return 0; }
-        crash_stop_test = only == 0x7E570003;
-        if (only == 0x7E570004) tt_test_lose_thread_data();
+        crash_stop_test = only == 0x7E570003 || only == 0x7E570005;
+        if (only >= 0x7E570004) tt_test_lose_thread_data();
         if (!t.held) tt_test_fault_on_signal_stack(arg);   /* tests/hostfault.c: fatal, never the program's */
         only = 0;
     }

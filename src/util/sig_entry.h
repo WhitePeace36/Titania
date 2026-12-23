@@ -122,6 +122,7 @@ extern "C" char __ehdr_start[], etext[];
 #endif
     };
     sys(SYS_rt_sigaction, (uintptr_t)sig, (uintptr_t)dfl, 0, 8);
+    sys(SYS_rt_sigaction, SIGSEGV, (uintptr_t)dfl, 0, 8);
     char *p = msg + sizeof "titania: the fault handler faulted in itself: signal " - 1;
     p[0] = (char)('0' + sig / 10 % 10); p[1] = (char)('0' + sig % 10);
     hex(p + sizeof "00 at 0x0000000000000000" - 1, pc, 16);
