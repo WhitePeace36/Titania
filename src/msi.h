@@ -407,8 +407,10 @@ struct JournalScope {
 };
 typedef void *HKEY_;
 void rb_reg_key(HKEY_ root, const ustr &key, DWORD view);                     /* before a key is created */
-void rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view); /* before a value is set or deleted */
-void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view);                    /* before a key tree is deleted */
+/* before a value is set or deleted, a key tree is deleted. False: what is there cannot be read, so it could not be
+ * restored: leave it alone */
+bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view);
+bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view);
 /* before a file is written or deleted: saved (keep: copied, else moved away; true when it was moved), or noted as new */
 bool rb_file(const ustr &win, bool keep = false);
 void rb_dir_created(const ustr &win);
@@ -546,7 +548,9 @@ bool installer_policy_on(const ustr &name);       /* 1 in the machine or the use
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view = REG_VIEW64);
 void reg_delete_key(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);   /* the key only (not recorded) */
-std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+/* the names as they are at one moment. *err: why the key cannot be read (0 when it is not there) */
+std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64, LONG *err = nullptr);
+bool reg_key_empty(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);   /* there, readable, no values and no subkeys */
 /* the writes above run as the system's own (tt_reg_system) only while a per-machine package's action runs:
  * Windows does those in the installer service after consent; a per-user package's HKLM rows are the
  * caller's own writes and fail unelevated (1406) */

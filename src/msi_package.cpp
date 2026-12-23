@@ -2509,7 +2509,12 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
     } else {
         /* the service's key goes with it (Parameters, Environment...: review 189 M1); the undo of this tree runs
          * after the service's, over the key the recreated service has */
-        rb_reg_tree(reg_root(2), u"SYSTEM\\CurrentControlSet\\Services\\" + name, 0);
+        if (!rb_reg_tree(reg_root(2), u"SYSTEM\\CurrentControlSet\\Services\\" + name, 0)) {
+            if (p) { p->log("DeleteServices: %s: its key cannot be read", u8(name).c_str()); r = fail(p, u"Service " + name + u" could not be deleted."); }
+            svc_close(svc);
+            svc_close(scm);
+            return r;
+        }
         SvcConfig old;
         if (svc_config(svc, old)) rb_service_config(name, old);
         adv<BOOL (WINAPI *)(HANDLE)>("DeleteService")(svc);
@@ -2764,7 +2769,7 @@ static UINT act_write_registry(Package *p)
 static void delete_key_if_empty(HKEY_ root, ustr key, DWORD view)
 {
     for (int i = 0; i < 32 && std::count(key.begin(), key.end(), u'\\') >= 1; i++) {
-        if (!reg_key_exists(root, key, view) || !reg_subkeys(root, key, view).empty() || !reg_values(root, key, view).empty()) return;
+        if (!reg_key_empty(root, key, view)) return;
         reg_delete_tree(root, key, view);
         size_t s = key.find_last_of(u'\\');
         if (s == ustr::npos) return;
@@ -4375,7 +4380,7 @@ static UINT act_publish_components(Package *p, bool remove)
             if (!really_remove(p, c->second)) continue;
             schedule(p, [root, key, qual]() {
                 reg_delete_value(root, key, qual);
-                if (reg_values(root, key).empty() && reg_subkeys(root, key).empty()) reg_delete_tree(root, key);
+                if (reg_key_empty(root, key)) reg_delete_tree(root, key);
                 return (UINT)ERROR_SUCCESS;
             });
             continue;

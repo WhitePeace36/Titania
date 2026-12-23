@@ -16,6 +16,7 @@
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/reg_list.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -55,7 +56,8 @@ bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const vo
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
-    if (size == (DWORD)-1) rb_reg_key(root, key, view); else rb_reg_value(root, key, name, view);   /* rollback (msi_rollback.cpp) */
+    if (size == (DWORD)-1) rb_reg_key(root, key, view);   /* rollback (msi_rollback.cpp) */
+    else if (!rb_reg_value(root, key, name, view)) return false;
     if (api<create_t>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 0, 0xF003F | view, nullptr, &h, nullptr)) return false;
     LONG e = 0;
     if (size != (DWORD)-1)
@@ -108,7 +110,7 @@ void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
     SysWrite sys_;
     HKEY_ h = nullptr;
     if (!tt_reg_names_a_key(key) || key.back() == u'\\') return;   /* ("CLSID\\" and an empty name) */
-    rb_reg_tree(root, key, view);
+    if (!rb_reg_tree(root, key, view)) return;
     if (api<create_t>("advapi32", "RegCreateKeyExW")(root, (const WCHAR *)u"", 0, nullptr, 0, 0x20019 /* KEY_READ */ | view, nullptr, &h, nullptr)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, wc(key));
     close_key(h);
@@ -117,7 +119,7 @@ void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
-    rb_reg_value(root, key, name, view);
+    if (!rb_reg_value(root, key, name, view)) return;
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteValueW")(h, name.empty() ? nullptr : wc(name));
     close_key(h);
@@ -127,33 +129,35 @@ void reg_delete_key(HKEY_ root, const ustr &key, DWORD view)
     SysWrite sys_;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD)>("advapi32", "RegDeleteKeyExW")(root, wc(key), view, 0);
 }
-std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view)
+std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view, LONG *err)
 {
     std::vector<ustr> out;
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
-    typedef LONG (WINAPI *ek_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-    for (DWORD i = 0;; i++) {
-        WCHAR b[512]; DWORD n = 512;
-        if (api<ek_t>("advapi32", "RegEnumKeyExW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        out.push_back(ustr((const char16_t *)b, n));
-    }
-    close_key(h);
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    if (!e) { e = tt_reg_list_keys(h, out); close_key(h); }
+    if (err) *err = tt_reg_gone(e) ? 0 : e;
     return out;
 }
 std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view)
 {
     std::vector<ustr> out;
+    std::vector<tt_reg_item> items;
     HKEY_ h = nullptr;
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
-    typedef LONG (WINAPI *ev_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-    for (DWORD i = 0;; i++) {
-        WCHAR b[512]; DWORD n = 512;
-        if (api<ev_t>("advapi32", "RegEnumValueW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        out.push_back(ustr((const char16_t *)b, n));
-    }
+    tt_reg_list_values(h, items);
     close_key(h);
+    for (auto &i : items) out.push_back(std::move(i.name));
     return out;
+}
+bool reg_key_empty(HKEY_ root, const ustr &key, DWORD view)
+{
+    std::vector<ustr> keys;
+    std::vector<tt_reg_item> items;
+    HKEY_ h = nullptr;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return false;
+    bool read = !tt_reg_list_keys(h, keys) && !tt_reg_list_values(h, items);
+    close_key(h);
+    return read && keys.empty() && items.empty();
 }
 
 /* ------------------------------------------------------------------ GUIDs */
@@ -590,7 +594,7 @@ void register_component(Package *p, const Comp &c, const ustr &keypath, bool add
     if (add) reg_set_str(userdata_root(), key, sp, keypath);
     else {
         reg_delete_value(userdata_root(), key, sp);
-        if (reg_values(userdata_root(), key).empty()) reg_delete_tree(userdata_root(), key);
+        if (reg_key_empty(userdata_root(), key)) reg_delete_tree(userdata_root(), key);
     }
 }
 static int query_feature_in_ctx(const ustr &sq, const ustr &sid, int ctx, const ustr &feature, bool *found_out = nullptr)
@@ -1047,8 +1051,10 @@ void unregister_patches(const ustr &product, bool m, const std::vector<ustr> &on
         if (!go) { keep.push_back(sp); continue; }
         reg_delete_value(root, pk, sp);
         reg_delete_tree(hklm, ud + u"\\" + sp);
-        bool used = false;
-        for (auto &k : reg_subkeys(hklm, userdata(m) + u"Products"))
+        LONG unreadable;
+        std::vector<ustr> others = reg_subkeys(hklm, userdata(m) + u"Products", REG_VIEW64, &unreadable);
+        bool used = unreadable != 0;
+        for (auto &k : others)
             if (!ieq(k, sq) && reg_key_exists(hklm, userdata(m) + u"Products\\" + k + u"\\Patches\\" + sp)) used = true;
         if (used) continue;
         ustr local;
@@ -1086,9 +1092,9 @@ void unregister_product(Package *p)
     ustr uc = squash_guid(p->prop(u"UpgradeCode"));
     if (!uc.empty()) {
         reg_delete_value(root, upgrade_key(m) + uc, sq);
-        if (reg_values(root, upgrade_key(m) + uc).empty()) reg_delete_tree(root, upgrade_key(m) + uc);
+        if (reg_key_empty(root, upgrade_key(m) + uc)) reg_delete_tree(root, upgrade_key(m) + uc);
         reg_delete_value(hklm, INSTALLER_UPGRADE + uc, sq);
-        if (reg_values(hklm, INSTALLER_UPGRADE + uc).empty()) reg_delete_tree(hklm, INSTALLER_UPGRADE + uc);
+        if (reg_key_empty(hklm, INSTALLER_UPGRADE + uc)) reg_delete_tree(hklm, INSTALLER_UPGRADE + uc);
     }
     /* only the product's own cached package (review 122 F2: a shared one from before unique names is another's) */
     if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false) && !rb_file(local))
