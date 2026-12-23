@@ -1005,6 +1005,14 @@ static void disp_snapshot(DISPPARAMS *&p, DISPPARAMS &copy)
 {
     if (p && tt_mem_readable(p, sizeof copy)) { copy = *p; p = &copy; }
 }
+/* A result until the call returns: it can be one of the arguments (bug: it was cleared before that one was read) */
+struct DispResult {
+    VARIANT v, *out;
+    explicit DispResult(VARIANT *&res) : out(res) { tt_VariantInit(&v); if (out) res = &v; }
+    ~DispResult() { if (out) *out = v; }
+    DispResult(const DispResult &) = delete;
+    DispResult &operator=(const DispResult &) = delete;
+};
 /* Shared IDispatch::Invoke argument validation & result helpers */
 static HRESULT disp_validate_params(const GUID &riid, DISPPARAMS *&p, DISPPARAMS &copy, UINT min_args, VARIANT *res)
 {
@@ -1772,7 +1780,7 @@ public:
     HRESULT WINAPI get_Item(VARIANT *Key, VARIANT *pRetItem) override
     {
         if (!pRetItem || !tt_mem_writable(pRetItem, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(pRetItem);
+        DispResult result(pRetItem);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) return hr;
@@ -1973,7 +1981,7 @@ public:
     HRESULT WINAPI get_HashVal(VARIANT *Key, VARIANT *HashVal) override
     {
         if (!HashVal || !tt_mem_writable(HashVal, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(HashVal);
+        DispResult result(HashVal);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) {
@@ -6457,7 +6465,8 @@ public:
     {
         DISPPARAMS one;
         disp_snapshot(pdp, one);
-        if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (id == 0 /* Item */) {
             if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
@@ -6559,7 +6568,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, UINT *puArgErr) override
     {
-        if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (id == 0 /* Value */) {
             BSTR b = nullptr; HRESULT hr = get_Value(&b);
             if (hr >= 0 && pvarRes) { pvarRes->vt = VT_BSTR; pvarRes->bstrVal = b; }
@@ -6657,7 +6667,8 @@ public:
     {
         DISPPARAMS one;
         disp_snapshot(pdp, one);
-        if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (id == 0 /* Item */) {
             if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
@@ -25141,7 +25152,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 {
                     DISPPARAMS one;
                     disp_snapshot(pdp, one);
-                    if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+                    if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+                    DispResult result(pvarRes);
                     if (!st_) return E_UNEXPECTED_;
                     bool is_put = (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) != 0;
                     auto get_arg = [&](UINT idx, VARIANT *dst) -> bool {
