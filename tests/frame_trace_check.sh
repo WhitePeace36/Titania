@@ -33,7 +33,8 @@ case $mode in
         printf '%s\n' "$threads" | grep -q "\"FeederThread\" without a long wait$cpu\"FeederThread\" \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*; all threads: $ms, usually $ms per frame" || { echo "FAIL: no line for the thread that computed"; exit 1; }
         printf '%s\n' "$threads" | grep -q "\"FeederThread\", which waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for time at test_frame_trace_1440.exe+0x[0-9a-f]*$cpu\"FeederThread\" [0-9]\.[0-9] ms, .*\"Cruncher\" " || { echo "FAIL: no line for the thread that slept"; exit 1; } ;;
     shown) printf '%s\n' "$hitches" | grep -q "present waits \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the present wait"; exit 1; } ;;
-    vblank|io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
+    vblank) printf '%s\n' "$hitches" | grep -q "other waits \(1[4-9][0-9]\|[2-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
+    io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
     glwait) printf '%s\n' "$hitches" | grep -q "present [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the compositor"; exit 1; } ;;
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
         printf '%s\n' "$hitches" | grep 'pipelines' && { echo "FAIL: pipelines"; exit 1; } ;;
