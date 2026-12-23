@@ -5028,15 +5028,13 @@ static void test_tp_waits(void)
     CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT);
     CHECK(tpw_set_raises(pw, (HANDLE)(ULONG_PTR)0x7ffc, &ft) == 0xC000070A);
     CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT && tpw_count == before + 1);
-    /* a handle that cannot be waited for (a registry key) */
+    /* a handle that cannot be waited for (a registry key) is refused the same way (Windows 26100, sweep157 regwait.*) */
     HKEY key; CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_READ, &key));
     before = tpw_count;
-    SetThreadpoolWait(pw, (HANDLE)key, &ft);
+    CHECK(tpw_set_raises(pw, (HANDLE)key, &ft) == 0xC000070A);
     SetThreadpoolWait(pw2, ev, NULL); SetEvent(ev);
-    t0 = GetTickCount();
-    while (tpw_count < before + 2 && GetTickCount() - t0 < 2000) Sleep(5);
-    CHECK(tpw_count == before + 2);
-    Sleep(20); ResetEvent(done);   /* both callbacks set it */
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_count == before + 1 && tpw_last_result == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT && tpw_count == before + 1);
     RegCloseKey(key);
     CloseThreadpoolWait(pw2);
 

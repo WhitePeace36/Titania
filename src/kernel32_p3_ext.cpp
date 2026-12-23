@@ -56,6 +56,7 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include <unordered_set>
 #include <vector>
 DWORD tt_file_get_attrs_w(const WCHAR *p);   /* file_path.cpp */
+ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 
 extern int tt_console_kind(HANDLE h);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
@@ -505,8 +506,13 @@ static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
         auto it = g_vol_mounts.find(to_lower_ascii(ms));
         if (it == g_vol_mounts.end()) {
             lk.unlock();
-            DWORD a = tt_file_get_attrs_w((const WCHAR *)mp_w.c_str());   /* a link's own (sweep130 mount.*: a plain folder) */
-            tt_set_last_error(a != 0xFFFFFFFF && (a & 0x410) == 0x10 ? 4390 /* ERROR_NOT_A_REPARSE_POINT */ : ERROR_FILE_NOT_FOUND);
+            /* sweep157 links.*: what is there says why it is no mounted volume; a directory link fails without an error */
+            std::u16string at = mp_w;
+            if (at.size() > 3) at.pop_back();
+            DWORD a = tt_file_get_attrs_w((const WCHAR *)at.c_str());   /* a link's own */
+            tt::Malloc<char> u(a != 0xFFFFFFFF && (a & 0x410) == 0x410 ? tt_win_to_unix(tt_u16_to_utf8(at).c_str()) : nullptr);
+            tt_set_last_error(a == 0xFFFFFFFF ? ERROR_FILE_NOT_FOUND : !(a & 0x10) ? 267 /* ERROR_DIRECTORY */ : !(a & 0x400) ? 4390 /* ERROR_NOT_A_REPARSE_POINT */ :
+                              u && tt_link_mark_get(u.get(), nullptr, nullptr) == 0xA0000003u /* a junction */ ? ERROR_INVALID_PARAMETER : 0);
             return FALSE;
         }
         g_vol_mounts.erase(it);

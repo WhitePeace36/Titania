@@ -2,10 +2,9 @@
  * SYNCHRONIZE, the locks of the object layer after TerminateThread, the flags of every kind of open, names with a
  * trailing backslash, and interlocked lists whose entries another thread frees. The expectations are recorded rows of
  * Windows 10.0.26100 (x64 and x86 alike): sweep114 timer.*, sweep118 nosync.*, sweep130 fls.*, mount.*, pipedir.*,
- * reparse.*. Parts without a recording: the module lists ask what GetModuleHandle says, the open flags ask what CreateFile
- * of a plain file shows, the lock parts look at Titania's own counters (TITANIA_TEST_HOOKS=1), the standard handles do
- * what WaitForSingleObject does, NtCreateFile's statuses for a name with a backslash and DeleteVolumeMountPoint on a
- * junction are what Titania said before sweep130. No check depends on how long something takes. */
+ * reparse.*, sweep157 regwait.*, slist.*, slash.*, links.DeleteVolumeMountPointW.*. Parts without a recording: the module
+ * lists ask what GetModuleHandle says, the open flags ask what CreateFile of a plain file shows, the lock parts look at
+ * Titania's own counters (TITANIA_TEST_HOOKS=1). No check depends on how long something takes. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
@@ -296,10 +295,12 @@ static VOID CALLBACK wait_cb(PTP_CALLBACK_INSTANCE i, PVOID c, PTP_WAIT w, TP_WA
 static VOID CALLBACK reg_cb(PVOID c, BOOLEAN timeout) { g_wait_result = timeout; InterlockedIncrement(&g_wait_calls); SetEvent(c); }
 static __attribute__((noinline)) void test_nosync(void)
 {
-    static const char *const hn[] = { "modify only", "process, query only", "file, write only", "closed", "null", "pseudo", "all" };
+    static const char *const hn[] = { "modify only", "process, query only", "file, write only", "closed", "registry key", "null", "pseudo", "all" };
+    HKEY key = NULL;
     HANDLE self = GetCurrentProcess(), ev = CreateEventW(NULL, TRUE, TRUE, NULL), done = CreateEventW(NULL, FALSE, FALSE, NULL);
     BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, PVOID) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadpoolWaitEx");
-    for (int h = 0; h < 7; h++) {
+    RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &key);
+    for (int h = 0; h < 8; h++) {
         HANDLE x = NULL, f = NULL, reg = NULL;
         FILETIME soon = { (DWORD)-10000, 0xFFFFFFFF };
         if (h == 0) DuplicateHandle(self, ev, self, &x, EVENT_MODIFY_STATE, FALSE, 0);
@@ -309,29 +310,41 @@ static __attribute__((noinline)) void test_nosync(void)
             DuplicateHandle(self, f, self, &x, FILE_WRITE_DATA, FALSE, 0);
         }
         if (h == 3) x = (HANDLE)(ULONG_PTR)0x7ffc;
-        if (h == 5) x = self;
-        if (h == 6) x = ev;
-        CHECK(x || h == 4, "%s", hn[h]);
+        if (h == 4) x = key;
+        if (h == 6) x = self;
+        if (h == 7) x = ev;
+        CHECK(x || h == 5, "%s", hn[h]);
         for (int in = 0; in < 2; in++) {
             BOOL ok = 5;
             g_wait_calls = 0;
             SetLastError(SEED);
             DWORD exc = RAISES(ok = RegisterWaitForSingleObject(&reg, x, reg_cb, done, 10, WT_EXECUTEONLYONCE | (in ? WT_EXECUTEINWAITTHREAD : 0)));
             DWORD e = GetLastError();
-            if (h < 4) CHECK(exc == 0xC000070A, "%s: %lx", hn[h], exc);
-            else if (h < 6) CHECK(!exc && ok == FALSE && e == 87, "%s: %lx %d %lu", hn[h], exc, ok, e);
+            if (h < 5) CHECK(exc == 0xC000070A && reg, "%s: %lx", hn[h], exc);
+            else if (h < 7) CHECK(!exc && ok == FALSE && e == 87, "%s: %lx %d %lu", hn[h], exc, ok, e);
             else { CHECK(!exc && ok == TRUE && WaitForSingleObject(done, INFINITE) == 0 && g_wait_result == FALSE, "%s: %lx %d", hn[h], exc, ok); UnregisterWaitEx(reg, INVALID_HANDLE_VALUE); }
             PTP_WAIT w = CreateThreadpoolWait(wait_cb, done, NULL);
             exc = RAISES(in ? (void)(ok = set_ex(w, x, &soon, NULL)) : SetThreadpoolWait(w, x, &soon));
-            if (h < 4) { CHECK(exc == 0xC000070A, "%s: %lx", hn[h], exc); continue; }   /* (Windows blocks in WaitForThreadpoolWaitCallbacks then) */
+            if (h < 5) { CHECK(exc == 0xC000070A, "%s: %lx", hn[h], exc); continue; }   /* (Windows blocks in WaitForThreadpoolWaitCallbacks then) */
             CHECK(!exc && (!in || !ok), "%s: %lx", hn[h], exc);
-            if (h > 4) CHECK(WaitForSingleObject(done, INFINITE) == 0 && (h != 5 || g_wait_result == WAIT_TIMEOUT), "%s: %lx", hn[h], g_wait_result);
+            if (h > 5) CHECK(WaitForSingleObject(done, INFINITE) == 0 && (h != 6 || g_wait_result == WAIT_TIMEOUT), "%s: %lx", hn[h], g_wait_result);
             WaitForThreadpoolWaitCallbacks(w, FALSE);
             CloseThreadpoolWait(w);
         }
         CHECK(WaitForSingleObject(done, 0) == WAIT_TIMEOUT, "%s: a callback more", hn[h]);
         if (h < 3) CloseHandle(x);
         if (f) CloseHandle(f);
+    }
+    /* a refused handle ends the wait that was set before it */
+    for (int i = 0; i < 2; i++) {
+        HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL);
+        PTP_WAIT w = CreateThreadpoolWait(wait_cb, done, NULL);
+        g_wait_calls = 0;
+        SetThreadpoolWait(w, e, NULL);
+        DWORD exc = RAISES(SetThreadpoolWait(w, i ? (HANDLE)key : (HANDLE)(ULONG_PTR)0x7ffc, NULL));
+        SetEvent(e);
+        CHECK(exc == 0xC000070A && WaitForSingleObject(done, 60) == WAIT_TIMEOUT && !g_wait_calls, "%d: %lx, %ld calls", i, exc, g_wait_calls);
+        CloseHandle(e);
     }
     /* RegisterWaitForSingleObject translates the standard handles, as WaitForSingleObject does */
     static const DWORD std[] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
@@ -345,6 +358,16 @@ static __attribute__((noinline)) void test_nosync(void)
         CHECK(!exc && ok, "standard handle %d, %d: %lx %d", i, wide, exc, ok);
         if (!exc && ok) { CHECK(WaitForSingleObject(done, INFINITE) == 0 && g_wait_result == FALSE, "%d", i); UnregisterWaitEx(reg, INVALID_HANDLE_VALUE); }
     }
+    for (int i = 0; i < 9; i++) {   /* a standard handle that is NULL, closed, a registry key */
+        HANDLE was = GetStdHandle(std[i % 3]), reg = NULL;
+        BOOL ok = 5;
+        SetStdHandle(std[i % 3], i < 3 ? NULL : i < 6 ? (HANDLE)(ULONG_PTR)0x7ffc : (HANDLE)key);
+        SetLastError(SEED);
+        DWORD exc = RAISES(ok = RegisterWaitForSingleObject(&reg, (HANDLE)(LONG_PTR)(LONG)std[i % 3], reg_cb, done, 10, WT_EXECUTEONLYONCE)), e = GetLastError();
+        SetStdHandle(std[i % 3], was);
+        CHECK(i < 3 ? !exc && ok == FALSE && e == 87 && !reg : exc == 0xC000070A && reg, "standard handle, case %d: %lx %d %lu %p", i, exc, ok, e, reg);
+    }
+    RegCloseKey(key);
     CloseHandle(ev);
     CloseHandle(done);
 }
@@ -378,6 +401,24 @@ static __attribute__((noinline)) void test_slist_pop(void)
     int swapped = 0;
     g_list = _aligned_malloc(sizeof *g_list, 16);
     InitializeSListHead(g_list);
+    /* an entry that cannot be read: nothing is popped; a guard page is an access violation on x64 and keeps its guard. The
+     * second entry is not read */
+    for (int i = 0; i < 4; i++) {
+        static const DWORD prot[] = { PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS, 0, PAGE_READWRITE | PAGE_GUARD };
+        BYTE *p = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        PSLIST_ENTRY bad = (PSLIST_ENTRY)p, good = (PSLIST_ENTRY)(p + 4096), pop = NULL;
+        MEMORY_BASIC_INFORMATION mi = { 0 };
+        InterlockedPushEntrySList(g_list, i == 3 ? bad : good);
+        InterlockedPushEntrySList(g_list, i == 3 ? good : bad);
+        if (prot[i]) VirtualProtect(p, 4096, prot[i], &old); else VirtualFree(p, 0, MEM_RELEASE);
+        DWORD exc = RAISES(pop = InterlockedPopEntrySList(g_list)), guard_exc = sizeof(void *) == 8 ? 0xC0000005 : 0x80000001;
+        VirtualQuery(p, &mi, sizeof mi);
+        CHECK(exc == (i == 0 ? guard_exc : i == 3 ? 0 : 0xC0000005), "%d: %lx", i, exc);
+        CHECK(pop == (i == 3 ? good : NULL) && QueryDepthSList(g_list) == (i == 3 ? 1 : 2), "%d: %p, %d left", i, pop, QueryDepthSList(g_list));
+        if (i != 2) CHECK(mi.Protect == (i == 0 && sizeof(void *) == 4 ? PAGE_READWRITE : prot[i]), "%d: %lx", i, mi.Protect);
+        InitializeSListHead(g_list);
+        if (i != 2) VirtualFree(p, 0, MEM_RELEASE);
+    }
     void *v = AddVectoredExceptionHandler(1, slist_veh);
     /* the program's own fault is still one, and the pop goes on when the handler repairs it */
     InterlockedPushEntrySList(g_list, e[0]);
@@ -606,27 +647,55 @@ static __attribute__((noinline)) void test_backslash(void)
         CHECK((h != INVALID_HANDLE_VALUE) == !want[i][f][s] && e == want[i][f][s], "%ls, flags %d: %lu, not %lu", p, f, e, want[i][f][s]);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
-    /* NtCreateFile and NtOpenFile with FILE_NON_DIRECTORY_FILE keep their own statuses for a name with a backslash */
-    for (int i = 0; i < 2; i++) for (int open = 0; open < 2; open++) {
+    /* NtCreateFile, NtOpenFile (which writes the IO_STATUS_BLOCK only when it opens) and CreateFileW without a flag, BACKUP_SEMANTICS */
+    CreateSymbolicLinkW(L"bs_ddir", L"no_such_dir", 3);
+    for (int k = 0; k < 8; k++) {
+        enum { OK1 = 1, OK2 = 2, NODIR = 0xC0000103, INVAL = 0xC000000D, ISDIR = 0xC00000BA, NONAME = 0xC0000034, NOPATH = 0xC000003A, BADNAME = 0xC0000033 };
+        static const struct { const WCHAR *name; DWORD open[5], create[3][2], err[2]; } r[8] = {
+            { L"bs_file", { NODIR, NODIR, NODIR, INVAL, NODIR }, { { NODIR, NODIR }, { NODIR, NODIR }, { NODIR, NODIR } }, { 267, 267 } },
+            { L"bs_dir", { OK1, OK1, ISDIR, INVAL, ISDIR }, { { 0 } }, { 3, 0 } },
+            { L"bs_missing", { NONAME, NONAME, NONAME, INVAL, NONAME }, { { NODIR, NODIR }, { NODIR, NODIR }, { NODIR, NODIR } }, { 2, 2 } },
+            { L"bs_file\\x", { NOPATH, NOPATH, NOPATH, INVAL, NOPATH }, { { 0 } }, { 3, 3 } },
+            { L"bs_flink", { NODIR, NODIR, NODIR, INVAL, NODIR }, { { 0 } }, { 267, 267 } },
+            { L"bs_dlink", { OK1, OK1, ISDIR, INVAL, ISDIR }, { { 0 } }, { 3, 0 } },
+            { L"bs_dangling", { NODIR, NODIR, NODIR, INVAL, NODIR }, { { NODIR, NODIR }, { NODIR, NODIR }, { NODIR, NODIR } }, { 267, 267 } },
+            { L"bs_ddir", { NONAME, NONAME, ISDIR, INVAL, ISDIR }, { { OK2, ISDIR }, { OK2, ISDIR }, { BADNAME, ISDIR } }, { 3, 2 } } };
+        static const ULONG opt[] = { 0x20, 0x21, 0x60, 0x61, 0x200060 }, disp[] = { FILE_CREATE, FILE_OPEN_IF, FILE_OVERWRITE_IF };
         NT(NTSTATUS, NtCreateFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG));
         NT(NTSTATUS, NtOpenFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG));
         UNICODE_STRING us;
         OBJECT_ATTRIBUTES oa = { .Length = sizeof oa, .ObjectName = &us, .Attributes = OBJ_CASE_INSENSITIVE };
-        IO_STATUS_BLOCK io;
-        HANDLE h = NULL;
-        us.Length = (USHORT)(2 * swprintf(p, MAX_PATH + 40, L"\\??\\%ls\\%ls\\", cwd, i ? n[0] : n[4]));
+        us.Length = (USHORT)(2 * swprintf(p, MAX_PATH + 40, L"\\??\\%ls\\%ls\\", cwd, r[k].name));
         us.MaximumLength = us.Length; us.Buffer = p;
-        NTSTATUS st = open ? NtOpenFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, 7, 0x60) : NtCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, 7, 1, 0x60, NULL, 0);
-        CHECK(st == (NTSTATUS)(i ? 0xC000003A : 0xC0000033), "%ls: %lx", p, st);
+        for (int c = 0; c < 16; c++) {   /* 5 NtCreateFile FILE_OPEN, 5 NtOpenFile, 3 x 2 that create */
+            DWORD want15 = c < 10 ? r[k].open[c % 5] : r[k].create[(c - 10) / 2][c & 1], o = c < 10 ? opt[c % 5] : c & 1 ? 0x60 : 0x20;
+            if (!want15) continue;   /* (not recorded) */
+            IO_STATUS_BLOCK io = { .Status = 0x55, .Information = 99 };
+            HANDLE h = NULL;
+            NTSTATUS st = c / 5 == 1 ? NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, 7, o) :
+                          NtCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, NULL, 0x80, 7, c < 10 ? FILE_OPEN : disp[(c - 10) / 2], o, NULL, 0);
+            if (want15 < 3) CHECK(!st && h && !io.Status && io.Information == want15, "%ls, %d: %lx, %d", p, c, st, (int)io.Information);
+            else CHECK(st == (NTSTATUS)want15 && !h && io.Status == 0x55 && io.Information == 99, "%ls, %d: %lx, not %lx; %lx %d", p, c, st, want15, io.Status, (int)io.Information);
+            if (h) CloseHandle(h);
+            RemoveDirectoryW(L"no_such_dir"); DeleteFileW(L"no_such_file"); DeleteFileW(L"bs_missing");
+        }
+        for (int b = 0; b < 2; b++) {
+            HANDLE h = CreateFileW(p + 4, FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, b ? FILE_FLAG_BACKUP_SEMANTICS : 0, NULL);
+            CHECK((h != INVALID_HANDLE_VALUE) == !r[k].err[b] && GetLastError() == r[k].err[b], "%ls, %d: not %lu", p + 4, b, r[k].err[b]);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
     }
-    /* DeleteVolumeMountPoint: a plain folder is no reparse point, a junction is one (its target there or not) */
-    for (int i = 0; i < 3; i++) {
-        if (i == 1) CHECK(junction(L"bs_mp", L"\\??\\", L"C:\\Windows"), "junction");
+    RemoveDirectoryW(L"bs_ddir");
+    /* DeleteVolumeMountPoint of what is no mounted volume; the last one is a junction to a folder that is not there */
+    CHECK(junction(L"bs_mp", L"\\??\\", L"C:\\Windows"), "junction");
+    for (int i = 0; i < 7; i++) {
+        static const struct { const WCHAR *name; DWORD err; } r[7] = { { L"bs_mp", 123 }, { L"bs_mp\\", 87 }, { L"bs_dlink\\", 0 }, { L"bs_dir\\", 4390 }, { L"bs_missing\\", 2 }, { L"bs_file\\", 267 }, { L"bs_junc\\", 87 } };
+        DWORD before = GetFileAttributesW(r[i].name);
         SetLastError(SEED);
-        BOOL ok = DeleteVolumeMountPointW(i == 0 ? L"bs_dir\\" : i == 1 ? L"bs_mp\\" : L"bs_junc\\");
-        CHECK(!ok && GetLastError() == (i ? 2 : 4390), "%d: %d", i, ok);
-        if (i == 1) RemoveDirectoryW(L"bs_mp");
+        BOOL ok = DeleteVolumeMountPointW(r[i].name);
+        CHECK(!ok && GetLastError() == r[i].err && GetFileAttributesW(r[i].name) == before, "%ls: %d, not %lu", r[i].name, ok, r[i].err);
     }
+    RemoveDirectoryW(L"bs_mp");
     reparse_length_changes();
     for (int i = 0; i < 5; i++) for (int s = 0; s < 2; s++) {
         WIN32_FIND_DATAW fd;

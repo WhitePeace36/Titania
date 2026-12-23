@@ -487,11 +487,11 @@ int main(void)
             ulen = sizeof ubuf;
             CHECK(pNt2u(&oagr_bad, ubuf, &ulen, 1) != ST_SUCCESS);
             CHECK(GetFileAttributesW(L"\\\\?\\GLOBALROOT\\unix\\proc\\self\\maps") == INVALID_FILE_ATTRIBUTES);
-            /* Trailing backslash on file returns ERROR_INVALID_NAME, and existing Linux colon dirs work under \\?\unix\ */
+            /* Trailing backslash on file returns ERROR_DIRECTORY (Windows 26100, sweep157 slash.*), and existing Linux colon dirs work under \\?\unix\ */
             SetLastError(0);
             CHECK(CreateFileW(L"\\\\?\\unix\\proc\\self\\maps\\", GENERIC_READ,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE &&
-                  GetLastError() == ERROR_INVALID_NAME);
+                  GetLastError() == ERROR_DIRECTORY);
             if (GetFileAttributesW(L"Z:\\sys\\bus\\pci\\devices\\0000:00:00.0\\vendor") != INVALID_FILE_ATTRIBUTES) {
                 CHECK(GetFileAttributesW(L"\\\\?\\unix\\sys\\bus\\pci\\devices\\0000:00:00.0\\vendor") != INVALID_FILE_ATTRIBUTES);
             }

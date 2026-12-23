@@ -1595,9 +1595,8 @@ static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx
     apply_env(&w->owner, env);
     return w;
 }
-/* h null: disarm. Returns whether it was armed, or WAIT_REFUSED (nothing changed) for a handle that is closed or lacks
- * SYNCHRONIZE: the caller raises for it, as Windows does (sweep118 nosync.*). A registry key stays a wait that never
- * signals (no recording). */
+/* h null: disarm. Returns whether it was armed, or WAIT_REFUSED (disarmed, too) for a handle that is closed, lacks
+ * SYNCHRONIZE or is a registry key: the caller raises for it, as Windows does (sweep118 nosync.*, sweep157 regwait.*) */
 constexpr int WAIT_REFUSED = -1;
 static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
 {
@@ -1606,11 +1605,12 @@ static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
     int64_t deadline = timeout ? due_from_filetime(timeout) : INT64_MAX;
     HANDLE self = (HANDLE)(LONG_PTR)-1, dup = nullptr;
     if (!tt_duplicate_handle_internal(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
-    if (!dup && !tt::handle(h)) return WAIT_REFUSED;
+    if (!dup && !tt::handle(h)) { wait_set(w, false); return WAIT_REFUSED; }
     uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
     if (tt::Ref o = dup ? tt::handle(dup) : tt::Ref()) {
         DWORD access = tt_handle_access(dup);   /* (the duplicate's: h can be closed meanwhile) */
-        if (access && !(access & 0x100000 /* SYNCHRONIZE */) && o->type != TT_OBJ_KEY) {
+        if (o->type == TT_OBJ_KEY || (access && !(access & 0x100000 /* SYNCHRONIZE */))) {
+            wait_set(w, false);
             static Handle_fn ch = k32<Handle_fn>("CloseHandle");
             ch(dup);
             return WAIT_REFUSED;
