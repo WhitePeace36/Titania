@@ -3,11 +3,13 @@
  * much memory was touched, never by a clock.
  * 1. a block that grows in small steps moves a few times, not at every page (PERF-1); its size, what is in it and what
  *    HEAP_REALLOC_IN_PLACE_ONLY, HeapWalk and HeapValidate say stay right, and what it gives up goes back to the system
+ * 2. HEAP_ZERO_MEMORY and GMEM_ZEROINIT do not touch pages that are zero already (R12), and all that is new is zero
  * 3. no other block comes to lie behind a big one: making that smaller took its memory away
  * 4. a program may write-protect the page on which its block starts (HF-1). (Last: its failure is a crash)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -21,6 +23,12 @@ static DWORD state_of(const void *p)
 {
     MEMORY_BASIC_INFORMATION mbi = { 0 };
     return VirtualQuery(p, &mbi, sizeof mbi) ? mbi.State : 0;
+}
+static SIZE_T working_set(void)
+{
+    PROCESS_MEMORY_COUNTERS pmc = { sizeof pmc };
+    CHECK(GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc), "GetProcessMemoryInfo");
+    return pmc.WorkingSetSize;
 }
 static int is_all(const BYTE *p, SIZE_T from, SIZE_T to, BYTE v)
 {
@@ -91,6 +99,57 @@ static void test_grow(enum how how, SIZE_T from, SIZE_T to, SIZE_T step)
     if (how == PRIVATE_HEAP) CHECK(HeapDestroy(h), "HeapDestroy");
 }
 
+/* ---- 2. */
+static void test_zero_untouched(HANDLE h, SIZE_T from)
+{
+    BYTE *p = HeapAlloc(h, 0, from);
+    CHECK(p != NULL, "HeapAlloc");
+    memset(p, 0xAA, from);
+    SIZE_T before = working_set();
+    p = HeapReAlloc(h, HEAP_ZERO_MEMORY, p, 64 * MB);
+    SIZE_T after = working_set();
+    CHECK(p != NULL, "HeapReAlloc to 64 MB");
+    if (!p) return;
+    CHECK(after < before + 8 * MB, "HeapReAlloc(HEAP_ZERO_MEMORY) from %u KB to 64 MB touched %u MB", (unsigned)(from >> 10), (unsigned)((after - before) >> 20));
+    CHECK(is_all(p, 0, from, 0xAA) && is_all(p, from, 64 * MB, 0), "what was there stays and the rest is zero");
+    CHECK(HeapFree(h, 0, p), "HeapFree");
+}
+static void test_zero_global(void)
+{
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 2 * MB);
+    BYTE *p = GlobalLock(g);
+    CHECK(p != NULL, "GlobalAlloc");
+    memset(p, 0xAA, 2 * MB);
+    GlobalUnlock(g);
+    SIZE_T before = working_set();
+    HGLOBAL g2 = GlobalReAlloc(g, 64 * MB, GMEM_MOVEABLE | GMEM_ZEROINIT);
+    SIZE_T after = working_set();
+    CHECK(g2 == g, "GlobalReAlloc");
+    CHECK(after < before + 8 * MB, "GlobalReAlloc(GMEM_ZEROINIT) from 2 to 64 MB touched %u MB", (unsigned)((after - before) >> 20));
+    p = GlobalLock(g);
+    CHECK(p && is_all(p, 0, 2 * MB, 0xAA) && is_all(p, 2 * MB, 64 * MB, 0), "what was there stays and the rest is zero");
+    GlobalUnlock(g);
+    CHECK(!GlobalFree(g), "GlobalFree");
+}
+/* made smaller to all places around the end of a page and larger again: nothing of what the program wrote there comes back */
+static void test_zero_exact(HANDLE h)
+{
+    const SIZE_T full = 2 * MB;
+    BYTE *p = HeapAlloc(h, 0, full);
+    int dirty = 0;
+    CHECK(p != NULL, "HeapAlloc");
+    for (SIZE_T cut = 0; p && cut < 0x1400; cut += cut % 0x1000 < 0x140 ? 4 : 0x140) {
+        const SIZE_T small = MB + 0x4000 - ((ULONG_PTR)p & 0xFFF) - cut;
+        const SIZE_T fill = HeapSize(h, 0, p), next = cut & 4 ? full : small + 0x1800;   /* also inside the pages it has */
+        memset(p, 0xAA, fill);
+        if (!(p = HeapReAlloc(h, 0, p, small))) break;
+        if (!(p = HeapReAlloc(h, HEAP_ZERO_MEMORY, p, next))) break;
+        dirty += !is_all(p, small - 64, small, 0xAA) || !is_all(p, small, next, 0);
+    }
+    CHECK(p && !dirty, "%d blocks were not zero where they had grown", dirty);
+    CHECK(HeapFree(h, 0, p), "HeapFree");
+}
+
 /* ---- 3. */
 static void test_nothing_behind(void)
 {
@@ -141,6 +200,14 @@ int main(void)
     test_grow(GLOBAL_HANDLE, MB, 4 * MB, 1000);
     test_grow(PRIVATE_HEAP, 100 << 10, MB, 1000);
     test_grow(PROCESS_HEAP, 100 << 10, MB, 1000);
+    HANDLE h = HeapCreate(0, 0, 0);
+    test_zero_untouched(GetProcessHeap(), 2 * MB);
+    test_zero_untouched(h, 2 * MB);
+    test_zero_untouched(h, 100 << 10);
+    test_zero_global();
+    test_zero_exact(GetProcessHeap());
+    test_zero_exact(h);
+    CHECK(HeapDestroy(h), "HeapDestroy");
     test_nothing_behind();
     test_protected(PAGE_READONLY);
     test_protected(PAGE_NOACCESS);

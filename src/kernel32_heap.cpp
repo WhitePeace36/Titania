@@ -914,9 +914,10 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
         if (!(c = xh_take(h, need, n, &fresh, room))) return NULL;
         p = (uint8_t *)c + XHDR;
     }
-    if (zero) {
+    if (zero || fresh) {
         if (fresh) {
-            /* xh_grow's anonymous pages are kernel-zeroed; only xh_link wrote nextf/prevf and the chunk end footer */
+            /* xh_grow's anonymous pages are kernel-zeroed; only xh_link wrote nextf/prevf and the chunk end footer (a big block
+             * may grow over that: heap_zero_grown) */
             ((size_t *)p)[0] = 0;
 #ifdef __x86_64__
             ((size_t *)p)[1] = 0;
@@ -2755,6 +2756,16 @@ static bool heap_resize_in_place(void *p, size_t n, bool commit)
     return false;
 }
 bool tt_heap_resize_in_place(void *p, size_t n) { return heap_resize_in_place(p, n, false); }
+/* a block had `old` bytes and has n: where the ones end that anything was ever written to. The pages a big block gets when it
+ * grows are zero, as it gives back those behind its end when it is made smaller (+ 64: what heap_alloc_user_info has behind the
+ * block). Bug: HEAP_ZERO_MEMORY and GMEM_ZEROINIT wrote to all of them, 64 MB for a block that was to be filled later */
+static inline size_t heap_written_end(const void *p, size_t old, size_t n)
+{
+    if (n <= LFH_MAX_SIZE || !(xh_chunk(p)->size & XH_VBLK)) return n;
+    size_t end = (((uintptr_t)p + old + 64 + 0xFFF) & ~(uintptr_t)0xFFF) - (uintptr_t)p;
+    return end < n ? end : n;
+}
+static inline void heap_zero_grown(void *p, size_t old, size_t n) { if (n > old) heap_zero((uint8_t *)p + old, heap_written_end(p, old, n) - old); }
 /* NULL with *err set for a pointer that is no block (the block stays as it was) */
 static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
 {
@@ -2769,7 +2780,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         if (q) {
             size_t cp = old < n ? old : n;
             if (cp) memcpy(q, p, cp);
-            if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+            if (z) heap_zero_grown(q, old, n);
             heap_user_info_moved(p, q);
             free(p);
         }
@@ -2780,13 +2791,13 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         if (!h) { *err = ERROR_INVALID_PARAMETER; return NULL; }
         size_t old = xh_user_size(p);
         heap_user_info_detach_inline(p);
-        if (xh_resize_in_place(p, n, true)) { if (z && n > old) heap_zero((uint8_t *)p + old, n - old); return p; }
+        if (xh_resize_in_place(p, n, true)) { if (z) heap_zero_grown(p, old, n); return p; }
         if (__atomic_load_n(&h->lfh, __ATOMIC_ACQUIRE) && n <= LFH_MAX_SIZE) {   /* large block shrinking into LFH */
             void *q = lfh_alloc_raw(h, n, false);
             if (q) {
                 size_t cp = old < n ? old : n;
                 if (cp) memcpy(q, p, cp);
-                if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+                if (z) heap_zero_grown(q, old, n);
                 heap_user_info_moved(p, q);
                 xh_free(p);
             }
@@ -2796,7 +2807,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         if (q) {
             size_t cp = old < n ? old : n;
             if (cp) memcpy(q, p, cp);
-            if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+            if (z) heap_zero_grown(q, old, n);
             heap_user_info_moved(p, q);
             xh_free(p);
         }
@@ -2816,7 +2827,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
     if (!q) return NULL;
     size_t cp = old < n ? old : n;
     if (cp) memcpy(q, p, cp);
-    if (z && n > old) heap_zero((uint8_t *)q + old, n - old);
+    if (z) heap_zero_grown(q, old, n);
     heap_user_info_moved(p, q);
     lfh_free(p, s);
     return q;
@@ -2988,7 +2999,7 @@ static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE 
         heap_kind k = heap_classify(p);
         if (k == HEAP_BAD || k == HEAP_NOACCESS) { tt_set_last_error(heap_kind_error(k)); return NULL; }
         size_t old = k == HEAP_OURS ? ((const size_t *)p)[-2] : (k == HEAP_PRIVATE ? xh_user_size(p) : 0);
-        if (tt_heap_resize_in_place(p, n)) { if (zero && n > old) heap_zero((uint8_t *)p + old, n - old); return p; }
+        if (tt_heap_resize_in_place(p, n)) { if (zero) heap_zero_grown(p, old, n); return p; }
         heap_no_memory(h, flags); return NULL;
     }
     DWORD e;
@@ -4289,7 +4300,7 @@ static void *mem_block_realloc(void *p, size_t n, bool zero, bool in_place)
     heap_kind k = heap_classify(p);
     size_t old = k == HEAP_OURS ? ((const size_t *)p)[-2] : (k == HEAP_PRIVATE ? xh_user_size(p) : 0);
     if (!tt_heap_resize_in_place(p, n)) return NULL;
-    if (z && n > old) heap_zero((uint8_t *)p + old, n - old);
+    if (z) heap_zero_grown(p, old, n);
     return p;
 }
 extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
@@ -4353,7 +4364,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                             } else {
                                 heap_user_info_detach_inline(old);
                                 ((size_t *)old)[-2] = n;
-                                if (z && n > old_sz) heap_zero((uint8_t *)old + old_sz, n - old_sz);
+                                if (z) heap_zero_grown(old, old_sz, n);
                                 resized_in_place = true;
                             }
                         } else if (in_place) {
@@ -4378,11 +4389,11 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         if (!hdr_ok) {
                             fault_write = true;
                         } else if (heap_resize_in_place(old, n, !in_place)) {
-                            if (z && n > old_sz && !mem_probe_fault((const uint8_t *)old + old_sz, n - old_sz, true, &fault_st, &fault_addr)) {
+                            if (z && n > old_sz && !mem_probe_fault((const uint8_t *)old + old_sz, heap_written_end(old, old_sz, n) - old_sz, true, &fault_st, &fault_addr)) {
                                 fault_write = true;
                                 tt_heap_resize_in_place(old, old_sz);
                             } else {
-                                if (z && n > old_sz) heap_zero((uint8_t *)old + old_sz, n - old_sz);
+                                if (z) heap_zero_grown(old, old_sz, n);
                                 resized_in_place = true;
                             }
                         } else if (in_place) {
@@ -4408,7 +4419,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         err = ERROR_NOT_ENOUGH_MEMORY;
                     } else if (old) {
                         if (cp) memcpy(np, old, cp);
-                        if (z && n > old_sz) heap_zero((uint8_t *)np + old_sz, n - old_sz);
+                        if (z) heap_zero_grown(np, old_sz, n);
                     }
                 }
             }
@@ -4457,7 +4468,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             else {
                 size_t cp = old_sz < n ? old_sz : n;
                 if (cp) memcpy(np, h, cp);
-                if ((zero || tt_proton_heap_zero) && n > old_sz) heap_zero((uint8_t *)np + old_sz, n - old_sz);
+                if (zero || tt_proton_heap_zero) heap_zero_grown(np, old_sz, n);
                 heap_user_info_moved(h, np);
                 tt_heap_free(h);
                 ret = np;
