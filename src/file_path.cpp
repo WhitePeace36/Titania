@@ -702,6 +702,7 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
  * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
  * file systems. No new name: DeleteFile. */
 extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
+extern bool tt_same_entry(const char *src, const char *dst);
 static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
 /* both names resolve to the same entry (case-insensitively): a case change ("a.txt" -> "A.TXT") gives the entry the
  * new name as written, Windows keeps that case (bug: the host rename onto itself left "a.txt"); the same name is a
@@ -717,34 +718,62 @@ static char *case_change_target(char *ub, const char *b)
     memcpy(name, c, n);
     return ub;
 }
-/* ua and ub: one directory, leaves that differ in case only */
-static bool case_variant(const char *ua, const char *ub)
-{
-    const char *sa = strrchr(ua, '/'), *sb = strrchr(ub, '/');
-    size_t da = sa ? (size_t)(sa - ua) + 1 : 0, db = sb ? (size_t)(sb - ub) + 1 : 0;
-    return da == db && !memcmp(ua, ub, da) && strcmp(ua + da, ub + db) && tt_name_eq(ua + da, strlen(ua + da), ub + db, strlen(ub + db));
-}
-/* the case change of ua to ub (case_variant). On a case-sensitive host directory ub does not exist yet: one atomic
- * rename(2). A case-insensitive one (vfat, exFAT, ext4/f2fs/tmpfs casefold) finds ub as the same entry, and rename(2)
- * onto itself does nothing there (review 221 L3), so the entry goes through a unique temporary name in the same
- * directory: never unlinked, RENAME_NOREPLACE both ways, and a failed second step renames it back (worst case after
- * a crash between the steps: the file under the temporary name). */
-static NTSTATUS case_rename(const char *ua, const char *ub, ULONG flags)
+/* the case change of ua to ub (one entry; o: the handle it is renamed through, or NULL). On a case-sensitive host
+ * directory ub does not exist yet: one atomic rename(2). A case-insensitive one (vfat, exFAT, ext4/f2fs/tmpfs
+ * casefold) finds ub as the same entry, and rename(2) onto itself does nothing there (review 221 L3), so the entry
+ * goes through a unique temporary name in the same directory: never unlinked, RENAME_NOREPLACE both ways, and a
+ * failed second step renames it back (worst case after a crash between the steps: the file under the temporary name). */
+static NTSTATUS case_rename(const char *ua, tt_object *o, const char *ub, ULONG flags)
 {
     struct stat sa, sb;
-    if (lstat(ub, &sb) || lstat(ua, &sa) || sa.st_dev != sb.st_dev || sa.st_ino != sb.st_ino) return tt_share_rename(ua, NULL, ub, flags);
+    if (lstat(ub, &sb) || lstat(ua, &sa) || sa.st_dev != sb.st_dev || sa.st_ino != sb.st_ino) return tt_share_rename(ua, o, ub, flags);
     static unsigned seq;
     const char *sl = strrchr(ua, '/');
     std::string t(ua, sl ? (size_t)(sl - ua) + 1 : 0);
     char leaf[64];
     snprintf(leaf, sizeof leaf, "~tt-case-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
     t += leaf;
-    NTSTATUS r = tt_share_rename(ua, NULL, t.c_str(), 0);   /* the share checks of the source */
+    NTSTATUS r = tt_share_rename(ua, o, t.c_str(), 0);   /* the share checks of the source */
     if (r) return r;
     if (!renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ub, RENAME_NOREPLACE)) { tt_ci_cache_invalidate_dir(ub); tt_shortcuts_changed_unix(ub); return 0; }
     int e = errno;
     if (renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ua, RENAME_NOREPLACE)) tt_log("MoveFile: %s left as %s (%s)\n", ua, t.c_str(), strerror(errno));
     return e == EEXIST ? (NTSTATUS)0xC0000035 /* OBJECT_NAME_COLLISION */ : (NTSTATUS)0xC0000022 /* ACCESS_DENIED */;
+}
+/* p with the leaf its directory has for it, or p: where the host ignores case, a rename or link onto another file keeps the case
+ * of that file's name. shortcut: not for a name without an ASCII letter, the whole folder would have to be read each time. */
+static std::string entry_as_stored(const std::string &p)
+{
+    struct stat a, b;
+    const size_t leaf = p.rfind('/') + 1;
+    std::string other = p, r = p;
+    for (size_t i = leaf; i < p.size() && other == p; i++) if (isalpha((unsigned char)p[i])) other[i] ^= 0x20;
+    if (other == p || lstat(other.c_str(), &a) || lstat(p.c_str(), &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) return p;
+    DIR *d = opendir(p.substr(0, leaf).c_str());
+    if (!d) return p;
+    while (struct dirent *e = readdir(d)) {
+        if (!strcmp(e->d_name, p.c_str() + leaf)) { r = p; break; }   /* (two links that differ in case, on a host that knows case) */
+        if (tt_name_eq(e->d_name, strlen(e->d_name), p.c_str() + leaf, p.size() - leaf)) r = p.substr(0, leaf) + e->d_name;
+    }
+    closedir(d);
+    return r;
+}
+/* the entry a rename or link (flags: 1, it may have replaced a file) went to as there gets the name ub */
+NTSTATUS tt_recase(const char *there, tt_object *o, const char *ub, ULONG flags)
+{
+    const std::string now = flags & 1 ? entry_as_stored(there) : there;
+    return now == ub ? 0 : case_rename(now.c_str(), o, ub, 0);
+}
+/* tt_share_rename to ub, which gets the name as written in b, also when only its case is new or a file of that name is replaced */
+NTSTATUS tt_rename_as_written(const char *ua, tt_object *o, char *ub, const char *b, ULONG flags)
+{
+    const std::string there = ub;   /* resolved: a file that is there has its own case */
+    case_change_target(ub, b);
+    const char *la = strrchr(ua, '/'), *lb = strrchr(ub, '/');
+    if (tt_same_entry(ua, ub)) return strcmp(la ? la + 1 : ua, lb ? lb + 1 : ub) ? case_rename(ua, o, ub, flags) : tt_share_rename(ua, o, ub, flags);
+    NTSTATUS st = tt_share_rename(ua, o, there.c_str(), flags);
+    if (!st && tt_recase(there.c_str(), o, ub, flags)) strcpy(ub, there.c_str());
+    return st;
 }
 static std::string full_path_str(const char *in);
 static std::string pfr_make_nt_path(const char *p)
@@ -791,20 +820,7 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     if (ua && has_trailing_sep(a)) {
         if (DWORD terr = check_trailing_dir(a, ua, true)) { free(ua); free(ub); tt_set_last_error(name_error(a, terr)); return FALSE; }
     }
-    if (ua && ub && !strcmp(ua, ub)) ub = case_change_target(ub, b);
-    char *ub_case = nullptr;
-    if (ua && ub && (flags & 1 /* MOVEFILE_REPLACE_EXISTING */) && !case_variant(ua, ub)) {
-        char *dup = strdup(ub);
-        if (dup) {
-            case_change_target(dup, b);
-            if (strcmp(dup, ub) != 0) ub_case = dup;
-            else free(dup);
-        }
-    }
-    NTSTATUS st = ua && ub && case_variant(ua, ub) ? case_rename(ua, ub, flags & 1 /* REPLACE_EXISTING */)
-                : tt_share_rename(ua, NULL, ub, flags & 1);
-    if (!st && ub_case) (void)case_rename(ub, ub_case, 0);
-    free(ub_case);
+    NTSTATUS st = tt_rename_as_written(ua, NULL, ub, b, flags & 1 /* REPLACE_EXISTING */);
     /* another file system: MOVEFILE_COPY_ALLOWED copies a file, never a directory (ERROR_NOT_SAME_DEVICE, which the
      * CRT reports as EXDEV; review 221 L2: CopyFile's error for a directory) */
     struct stat sd;

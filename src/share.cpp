@@ -27,6 +27,7 @@
  * at once, open handles keep working and report DeletePending.
  */
 #include "titania.h"
+#include "nls.h"
 #include "util/rwlock.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -950,10 +951,11 @@ static NTSTATUS delete_open_status(entry *e)
 /* src and dst name one directory entry: the same file (dev, ino), the same directory (by its dev/ino, whatever path
  * leads there) and the same leaf but for case. Another hard link of the file is another name (review 221 L4: it
  * counted as the same, rename(2) then did nothing and reported success). */
-static bool same_entry(const char *src, const char *dst)
+bool tt_same_entry(const char *src, const char *dst)
 {
-    const char *a = strrchr(src, '/'), *b = strrchr(dst, '/');
-    if (strcasecmp(a ? a + 1 : src, b ? b + 1 : dst)) return false;
+    const char *a = strrchr(src, '/'), *b = strrchr(dst, '/'), *la = a ? a + 1 : src, *lb = b ? b + 1 : dst;
+    /* bug: strcasecmp folds ASCII only, on a case-insensitive host a replacing rename of any other name to its other case unlinked the file */
+    if (!tt_name_eq(la, strlen(la), lb, strlen(lb))) return false;
     std::string da = a ? std::string(src, a == src ? 1 : (size_t)(a - src)) : ".", db = b ? std::string(dst, b == dst ? 1 : (size_t)(b - dst)) : ".";
     if (da == db) return true;
     struct stat x, y;
@@ -971,7 +973,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     if (S_ISDIR(ss.st_mode) && tt_any_open_file_under(src)) return ST_ACCESS_DENIED;
     bool target = !lstat(dst, &ds);
     bool one_file = target && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
-    bool same = one_file && same_entry(src, dst);   /* a case change of one name */
+    bool same = one_file && tt_same_entry(src, dst);   /* a case change of one name */
     if (target && !same) {
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;

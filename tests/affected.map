@@ -9181,8 +9181,10 @@ src/file.cpp                   ^test_rename_handle_1440\b
 src/ntdll.cpp                  ^test_rename_handle_1440\b
 src/rtl_path.cpp               ^test_rename_handle_1440\b
 src/file_path.cpp              ^test_rename_handle_1440\b
+src/share.cpp                  ^test_rename_handle_1440\b
 src/kernel32_ext.cpp           ^test_rename_handle_1440\b
 tests/test_rename_handle_1440.c ^test_rename_handle_1440\b
+tests/rename_casefold.sh       ^test_rename_handle_1440\b
 src/debugapi.cpp               ^test_segment_registers_1440\b
 src/crypto.cpp                 ^test_crypto_threads_1440\b
 src/crypto_cng.inc             ^test_crypto_threads_1440\b

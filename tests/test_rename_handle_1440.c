@@ -5,7 +5,7 @@
  * in the counted name is an error (bug: "there<NUL>ev" replaced the file "there").
  * Recorded on Windows 11 26100, x64 = x86: sweep205 rename.* (names: part BN of RUN16-ANSWERS.md), sweep194 rename.* (nul_places and
  * counted: part BG; its bare names ran with the current directory on another drive, 0/17, that they succeed on one drive follows from sweep205),
- * sweep116 devnames.*.FileRenameInfo (devices). Not recorded: edge, our own promise for a name without an end, and streams.
+ * sweep116 devnames.*.FileRenameInfo (devices). Not recorded: edge, our own promise for a name without an end, and streams, letter_case.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -249,12 +249,47 @@ static void streams(int cls)
         }
     }
 }
-int main(void)
+/* A new name that differs in its case only is a new name (bug: success, and the file kept its old one), and one that replaces a file is
+ * there as it was written; both as MoveFileEx, which is the same call on Windows. */
+static void letter_case(int cls)
+{
+    static const struct { const WCHAR *to; DWORD access; const char *in_d, *text; } c[] = { { L"OLD", DELETE, " OLD there", "there text" }, { L"oLd", DELETE, " oLd there", "there text" },
+        { L"old", DELETE, " old there", "there text" }, { L"OLD", GENERIC_READ, " old there", "there text" }, { L"THERE", DELETE, " THERE", "old text" } };
+    for (int full = 0; full < 2; full++) for (int i = 0; i < 5; i++) {
+        struct { DWORD n; WCHAR s[MAX_PATH]; } now = { 0 };
+        const char *api; DWORD err; WCHAR t[MAX_PATH + 8] = L""; HANDLE h = fresh(c[i].access | FILE_READ_ATTRIBUTES);
+        put(in(D, L"there"), "there text");
+        if (full) _snwprintf(t, MAX_PATH, cls == 10 || cls == 65 ? L"\\??\\%ls\\" : L"%ls\\", D);
+        wcscat(t, c[i].to);
+        BOOL r = change(h, cls, t, &api, &err);
+        CHECK(GetFileInformationByHandleEx(h, FileNameInfo, &now, sizeof now - 2), "%lu", GetLastError());
+        CloseHandle(h);
+        const char *d = list(D, FALSE);
+        CHECK(r == (c[i].access == DELETE) && !strcmp(d, c[i].in_d) && !*list(E, FALSE), "%s, class %d, %s\"%ls\": success %d (%lX), \"%s\"", api, cls, full ? "full path, " : "", c[i].to, r, err, d);
+        CHECK(now.n && !wcscmp(wcsrchr(now.s, '\\') + 1, r ? c[i].to : L"old"), "%s, class %d, \"%ls\": the handle's name is %ls", api, cls, c[i].to, now.s);
+        CHECK(holds(in(D, L"there"), c[i].text) && (i == 4 || holds(in(D, L"old"), "old text")), "%s, class %d, \"%ls\"", api, cls, c[i].to);
+    }
+}
+/* the same for a letter that is not ASCII; the classes 11 and 72 replace a file by a link (bug: it kept the case of the old name) */
+static void other_letters(int cls)
+{
+    BOOL link = cls == 11 || cls == 72; const char *api; DWORD err; WIN32_FIND_DATAW fd = { 0 }; WCHAR t[MAX_PATH + 8];
+    CloseHandle(fresh(GENERIC_READ));
+    put(in(D, L"\u00e4a"), "there text");
+    HANDLE h = CreateFileW(in(D, link ? L"old" : L"\u00e4a"), DELETE | GENERIC_READ | FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    _snwprintf(t, MAX_PATH, cls == 3 || cls == 22 ? L"%ls\\\u00c4a" : L"\\??\\%ls\\\u00c4a", D);
+    BOOL r = change(h, cls, t, &api, &err);
+    CloseHandle(h);
+    FindClose(FindFirstFileW(in(D, L"\u00c4a"), &fd));
+    CHECK(r && fd.cFileName[0] == 0xC4 && holds(in(D, L"\u00c4a"), link ? "old text" : "there text"), "%s, class %d: success %d (%lX), the name is %04X", api, cls, r, err, fd.cFileName[0]);
+}
+
+int main(int argc, char **argv)   /* argument: the folder to work in instead of the temporary one (rename_casefold.sh) */
 {
     WCHAR tmp[MAX_PATH], base[MAX_PATH], cwd[MAX_PATH];
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     pNtSet = (void *)GetProcAddress(nt, "NtSetInformationFile"); pLong = (void *)GetProcAddress(nt, "RtlAreLongPathsEnabled");
-    GetTempPathW(MAX_PATH, tmp);
+    if (argc < 2 || !MultiByteToWideChar(CP_UTF8, 0, argv[1], -1, tmp, MAX_PATH)) GetTempPathW(MAX_PATH, tmp);
     _snwprintf(base, MAX_PATH, L"%lsrh1440_%lu", tmp, GetCurrentProcessId());
     _snwprintf(D, MAX_PATH, L"%ls\\d", base); _snwprintf(E, MAX_PATH, L"%ls\\e", base);
     if (!CreateDirectoryW(base, NULL) || !CreateDirectoryW(D, NULL) || !CreateDirectoryW(E, NULL)) { printf("FAIL: no folder %ls (%lu)\n", base, GetLastError()); return 1; }
@@ -265,6 +300,9 @@ int main(void)
     devices();
     static const int all[] = { 3, 22, 10, 65, 11, 72, -1, -2, -3 };
     for (int i = 0; i < 9; i++) streams(all[i]);
+    CHECK(SetCurrentDirectoryW(D));   /* a bare name means the same folder for both calls */
+    for (int i = 0; i < 4; i++) letter_case(all[i]);
+    for (int i = 0; i < 6; i++) other_letters(all[i]);
     SetCurrentDirectoryW(cwd);
     list(D, TRUE); list(E, TRUE);
     CHECK(RemoveDirectoryW(D) && RemoveDirectoryW(E) && RemoveDirectoryW(base), "%lu", GetLastError());

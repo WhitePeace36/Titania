@@ -2290,14 +2290,16 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             size_t bsl = n.find_last_of(u"\\/");
             std::string req_leaf = utf8(bsl == std::u16string::npos ? n : n.substr(bsl + 1));
             const char *usl = strrchr(ux, '/');
-            if (!req_leaf.empty() && usl && !strcasecmp(req_leaf.c_str(), usl + 1) && strcmp(req_leaf.c_str(), usl + 1) != 0)
+            if (!req_leaf.empty() && usl && tt_name_eq(req_leaf.data(), req_leaf.size(), usl + 1, strlen(usl + 1)) && strcmp(req_leaf.c_str(), usl + 1) != 0)
                 cased = std::string(ux, (size_t)(usl - ux + 1)) + req_leaf;
+            extern NTSTATUS tt_recase(const char *there, tt_object *o, const char *ub, ULONG flags);   /* file_path.cpp */
             NTSTATUS_ s = tt_share_link(o.get(), ux, flags, cased.empty() ? nullptr : cased.c_str());
+            if (const char *now = cased.empty() ? ux : cased.c_str(); !s) tt_recase(now, nullptr, now, flags);
             free(ux);
             return io->Status = s;
         }
-        extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
-        NTSTATUS_ s = tt_share_rename(src.c_str(), o.get(), ux, flags);
+        extern NTSTATUS tt_rename_as_written(const char *ua, tt_object *o, char *ub, const char *b, ULONG flags);   /* file_path.cpp */
+        NTSTATUS_ s = tt_rename_as_written(src.c_str(), o.get(), ux, written.c_str(), flags);
         if (s) { free(ux); return io->Status = s; }
         tt_tx_stage_gone(nullptr, src.c_str(), 1, true);
         tt_file_path_set(o.get(), ux);
