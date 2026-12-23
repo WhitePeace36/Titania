@@ -41,6 +41,21 @@ inline char upc(char c) { return c >= 'a' && c <= 'z' ? (char)(c - 32) : c; }
 static inline WINAPI __attribute__((noinline, cold)) WCHAR lwc_slow(WCHAR c) { WCHAR b[2] = { c, 0 }; SHL_API("user32", CharLowerW, WCHAR *, WCHAR *)(b); return b[0]; }
 inline WCHAR lwc(WCHAR c) { return c < 0x80 ? (WCHAR)(c >= 'A' && c <= 'Z' ? c + 32 : c) : lwc_slow(c); }
 inline char lwc(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+/* the character at p and its length: a DBCS character is one, lead | trail << 8 (see StrChrA in shlwapi_str.cpp) */
+inline unsigned ch_at(const WCHAR *p, int *n) { *n = 1; return *p; }
+inline unsigned ch_at(const char *p, int *n)
+{
+    unsigned char b = (unsigned char)*p;
+    if (acp_lead_fast(b) && p[1]) { *n = 2; return b | (unsigned)(unsigned char)p[1] << 8; }
+    *n = 1; return b;
+}
+/* without case: single-byte characters by the ANSI code page's pairs, double-byte ones compare exactly */
+template <class C> inline unsigned fold(unsigned c, bool ci)
+{
+    if (!ci) return c;
+    if constexpr (sizeof(C) == 2) return upc((WCHAR)c);
+    else return c < 0x100 ? acp_upper_fast((unsigned char)c) : c;
+}
 template <class C> inline int sicmp(const C *a, const C *b)
 {
     for (;; a++, b++) { C x = upc(*a), y = upc(*b); if (x != y || !x) return (int)(std::make_unsigned_t<C>)x - (int)(std::make_unsigned_t<C>)y; }

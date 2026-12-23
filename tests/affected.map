@@ -10008,3 +10008,13 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+# test_path_strings_1440: ANSI paths in the code page, formats of wsprintf
+src/shlwapi_int.h              ^test_path_strings_1440\b
+src/shlwapi_path.cpp           ^test_path_strings_1440 (932|1252)\b
+src/shlwapi_url.cpp            ^test_path_strings_1440 932\b
+src/codepage.cpp               ^test_path_strings_1440 (932|1252)\b
+src/shlwapi.cpp                ^test_path_strings_1440 format\b
+src/msvcrt_printf.cpp          ^test_path_strings_1440 format\b
+tests/test_path_strings_1440.c ^test_path_strings_1440\b
+src/windows_storage.cpp        ^test_data_loss_1440 copies\b
+src/shlwapi_int.h              ^test_data_loss_1440 copies\b

@@ -20,6 +20,17 @@ DWORD file_attr(const WCHAR *p) { return SHL_API("kernel32", GetFileAttributesW,
 BOOL set_file_attr(const WCHAR *p, DWORD a) { return SHL_API("kernel32", SetFileAttributesW, BOOL, const WCHAR *, DWORD)(p, a); }
 
 template <class C> bool is_unc(const C *p) { return p && p[0] == '\\' && p[1] == '\\' && p[2] != '?'; }
+/* p is where a character of s starts, not the trail byte of one */
+template <class C> bool at_char(const C *s, const C *p) { while (s < p) s = nx(s); return s == p; }
+/* the helpers of util/win_path.h go byte by byte: for them trail bytes become 'x' (same length; W and other code pages: as it is) */
+const WCHAR *no_trails(const WCHAR *p, std::string &) { return p; }
+const char *no_trails(const char *p, std::string &tmp)
+{
+    if (!p || !tt_acp_dbcs()) return p;
+    tmp = p;
+    for (char *c = tmp.data(); *c; ) { char *n = nx(c); if (n - c == 2) c[1] = 'x'; c = n; }
+    return tmp.c_str();
+}
 template <class C> std::basic_string<C> L(const char *s) { std::basic_string<C> r; for (; *s; s++) r += (C)*s; return r; }
 } // namespace
 
@@ -70,7 +81,8 @@ template <class C> static void WINAPI remove_args(C *p)
 }
 template <class C> static BOOL WINAPI is_root(const C *p)
 {
-    return tt_win_path_is_root<C, (sizeof(C) > 1)>(p) ? TRUE : FALSE;
+    std::string tmp;
+    return tt_win_path_is_root<C, (sizeof(C) > 1)>(no_trails(p, tmp)) ? TRUE : FALSE;
 }
 template <class C> static BOOL WINAPI is_relative(const C *p)
 {
@@ -141,7 +153,8 @@ template <class C> static BOOL WINAPI remove_file_spec(C *p)
 template <class C> static BOOL WINAPI strip_to_root(C *p)
 {
     if (!p) return FALSE;
-    ptrdiff_t r = tt_win_path_strip_root_len<C, (sizeof(C) > 1)>(p);
+    std::string tmp;
+    ptrdiff_t r = tt_win_path_strip_root_len<C, (sizeof(C) > 1)>(no_trails(p, tmp));
     if (r < 0) { p[0] = 0; return FALSE; }
     p[r] = 0;
     return TRUE;
@@ -279,9 +292,10 @@ template <class C> static int WINAPI common_prefix(const C *a, const C *b, C *ou
     if (is_unc(a)) { if (!is_unc(b)) return 0; x += 2; y += 2; }
     else if (is_unc(b)) return 0;
     int len = 0;
-    for (;; x++, y++) {
-        if ((!*x || *x == '\\') && (!*y || *y == '\\')) len = (int)(x - a);   /* a component boundary in both */
-        if (!*x || upc(*x) != upc(*y)) break;
+    for (int i, j;; x += i, y += j) {
+        unsigned c = ch_at(x, &i), d = ch_at(y, &j);
+        if ((!c || c == '\\') && (!d || d == '\\')) len = (int)(x - a);   /* a component boundary in both */
+        if (!c || fold<C>(c, true) != fold<C>(d, true)) break;
     }
     if (len == 2) len = 3;   /* any two-character prefix counts with the next character, "C:" with its '\' (Windows; Wine) */
     if (len && out) put(out, a, (size_t)len, (size_t)len + 1);
@@ -367,9 +381,9 @@ template <class C> static C *WINAPI combine(C *dest, const C *dir, const C *file
         }
     } else { tmp = dir; append = true; }
     if (append) {
-        if (!tmp.empty() && tmp.back() != '\\') tmp += (C)'\\';
+        if (!tmp.empty() && *lastc(tmp.data(), tmp.size()) != '\\') tmp += (C)'\\';
         const C *f = file;
-        if (*f == '\\' && !tmp.empty() && tmp.back() == '\\') f++;
+        if (*f == '\\' && !tmp.empty()) f++;
         tmp += f;
     }
     if (tmp.size() >= MAXP) { *dest = 0; return nullptr; }
@@ -391,7 +405,7 @@ template <class C> static BOOL WINAPI make_pretty(C *p)
 {
     if (!p) return FALSE;
     for (C *c = p; *c; c = nx(c)) if (lwc(*c) == *c && upc(*c) != *c) return FALSE;   /* has a lower-case letter */
-    if (*p) for (C *c = nx(p); *c; c = nx(c)) *c = lwc(*c);
+    if (*p) for (C *c = nx(p); *c; c = nx(c)) { if constexpr (sizeof(C) == 1) *c = (C)tt_acp_lower((unsigned char)*c); else *c = lwc(*c); }
     return TRUE;
 }
 /* PathRelativePathTo: "..\" per component of 'from' below the common prefix, then the rest of 'to' */
@@ -500,9 +514,17 @@ template <class C> static void WINAPI undecorate(C *p)
     if (ext - name < 3 || ext[-1] != ']') return;
     C *b = ext - 2;
     while (b > name && *b >= '0' && *b <= '9') b--;
-    if (*b != '[' || b == name) return;
+    if (*b != '[' || b == name || !at_char(name, b)) return;
     size_t n = slen(ext);
     for (size_t i = 0; i <= n; i++) b[i] = ext[i];
+}
+template <class C> static bool same_text(const C *a, const C *b)
+{
+    for (int i, j;; a += i, b += j) {
+        unsigned c = ch_at(a, &i);
+        if (fold<C>(c, true) != fold<C>(ch_at(b, &j), true)) return false;
+        if (!c) return true;
+    }
 }
 template <class C> static C *WINAPI find_suffix_array(const C *path, const C **suffixes, int count)
 {
@@ -511,7 +533,7 @@ template <class C> static C *WINAPI find_suffix_array(const C *path, const C **s
     for (int i = 0; i < count; i++) {
         if (!suffixes[i]) continue;
         size_t k = slen(suffixes[i]);
-        if (k <= n && !sicmp(path + n - k, suffixes[i])) return (C *)suffixes[i];
+        if (k <= n && at_char(path, path + n - k) && same_text(path + n - k, suffixes[i])) return (C *)suffixes[i];
     }
     return nullptr;
 }
@@ -867,9 +889,13 @@ static WINAPI BOOL tt_PathMakePrettyA(char *p) { return make_pretty(p); }
 static WINAPI BOOL tt_PathMakePrettyW(WCHAR *p) { return make_pretty(p); }
 static WINAPI BOOL tt_PathRelativePathToA(char *o, const char *f, DWORD fa, const char *t, DWORD ta) { return relative_path_to(o, f, fa, t, ta); }
 static WINAPI BOOL tt_PathRelativePathToW(WCHAR *o, const WCHAR *f, DWORD fa, const WCHAR *t, DWORD ta) { return relative_path_to(o, f, fa, t, ta); }
-static WINAPI BOOL tt_PathMatchSpecA(const char *n, const char *s) { return match_spec(n, s); }
+static HRESULT match_spec_a(const char *n, const char *s, DWORD f)   /* '?' is one character: ASCII as it is, all other text as UTF-16 */
+{
+    return !n || !s || (tt_str_ascii(n) && tt_str_ascii(s)) ? match_spec_ex(n, s, f) : match_spec_ex(to_w(n).c_str(), to_w(s).c_str(), f);
+}
+static WINAPI BOOL tt_PathMatchSpecA(const char *n, const char *s) { return n && s && match_spec_a(n, s, PMSF_MULTIPLE) == S_OK; }
 static WINAPI BOOL tt_PathMatchSpecW(const WCHAR *n, const WCHAR *s) { return match_spec(n, s); }
-static WINAPI HRESULT tt_PathMatchSpecExA(const char *n, const char *s, DWORD f) { return match_spec_ex(n, s, f); }
+static WINAPI HRESULT tt_PathMatchSpecExA(const char *n, const char *s, DWORD f) { return match_spec_a(n, s, f); }
 static WINAPI HRESULT tt_PathMatchSpecExW(const WCHAR *n, const WCHAR *s, DWORD f) { return match_spec_ex(n, s, f); }
 static WINAPI void tt_PathUndecorateA(char *p) { undecorate(p); }
 static WINAPI void tt_PathUndecorateW(WCHAR *p) { undecorate(p); }
