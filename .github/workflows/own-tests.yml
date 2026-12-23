@@ -21,6 +21,7 @@ jobs:
         arch: [x64, x86]
     steps:
       - run: pacman -Syu --noconfirm --needed --noprogressbar git make python zstd mingw-w64-gcc wine >/dev/null
+      - run: printf '#!/bin/sh\ncase "$*" in *harfbuzz) echo -I/none/harfbuzz;; esac\n' >/usr/local/bin/pkg-config && chmod +x /usr/local/bin/pkg-config   # the Makefile only starts with the runtime's libraries; no runtime is built here
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -45,12 +46,14 @@ jobs:
           if [ ${{ matrix.arch }} = x86 ]; then t=i686-w64-mingw32; a=ARCH=i386; b=build32; else t=x86_64-w64-mingw32; a=; b=build; fi
           mkdir -p pack
           $t-gcc -Os -Wall -Wextra -Werror -c -o own.o "$own/own.c"
+          printf '#!/bin/sh\ncase " $* " in *" -shared "*|*" -nostdlib "*|*" -nodefaultlibs "*|*" -c "*) exec %s-gcc -g1 "$@";; esac\nexec %s-gcc -g1 %s "$@"\n' $t $t "$PWD/own.o" >mgcc
+          chmod +x mgcc
           cd src
           mkdir -p $b/tests
           # what the cache restored is newer than the checkout's sources: nothing is built twice
           find $b/tests -type f -exec touch {} +
           python3 -I "$own/pick.py" targets . ${{ matrix.arch }} "${{ steps.cfg.outputs.names }}" >../targets
-          nice make -k -j"$(nproc)" $a MINGW="$t-gcc -g1 $PWD/../own.o" $(cat ../targets) >../build.log 2>&1 || grep -E ' error |error:|\*\*\*|undefined reference' ../build.log | head -100 || true
+          nice make -k -j"$(nproc)" $a CC=true CXX=true MINGW="$PWD/../mgcc" $(cat ../targets) >../build.log 2>&1 || grep -E ' error |error:|\*\*\*|undefined reference' ../build.log | head -100 || true
           python3 -I "$own/pick.py" jobs . ${{ matrix.arch }} "${{ steps.cfg.outputs.names }}" ../pack/jobs.json
           python3 -I - "$b" <<'EOF'
           import json, os, shutil, sys
@@ -58,6 +61,7 @@ jobs:
           for f in sorted({x for j in json.load(open("../pack/jobs.json")) if not j.get("missing") for x in j["files"] + [j["exe"] + ".exe"]}):
               os.makedirs(os.path.dirname("../pack/tests/" + f), exist_ok=True); shutil.copy(root + "/" + f, "../pack/tests/" + f)
           EOF
+          ls ../pack/tests/*.exe >/dev/null
           cp tests/http_server.py tests/tls_echo.py "$own/run.py" ../pack/
           cp ../build.log ../pack/
           cd ../pack && tar --zstd -cf ../pack.tar.zst . && ls -l ../pack.tar.zst
@@ -70,7 +74,6 @@ jobs:
 
   run:
     needs: build
-    if: always()
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
