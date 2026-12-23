@@ -23,6 +23,7 @@
 #include "dwrite.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/read_once.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include <fontconfig/fontconfig.h>
@@ -2431,10 +2432,14 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
         return S_OK;
     }
 };
-HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
+HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
 {
     *out = NULL;
-    if (!run || !run->fontFace || (run->glyphCount && !run->glyphIndices) ||
+    if (!app_run) return E_INVALIDARG;
+    DWRITE_GLYPH_RUN_ own;
+    tt_read_once(own, app_run);
+    const DWRITE_GLYPH_RUN_ *run = &own;
+    if (!run->fontFace || (run->glyphCount && !run->glyphIndices) ||
         mode < 1 || mode > 5 /* DEFAULT and OUTLINE are not rasterized */ || measuring < 0 || measuring > 2 ||
         !isfinite(run->fontEmSize) || !isfinite(ppd) || !(run->fontEmSize >= 0) || !(ppd > 0))
         return E_INVALIDARG;
@@ -3430,9 +3435,13 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         (void)desc;
         return dwrite_translate_color_run1(origin.x, origin.y, run, desired_formats, DWRITE_PAINT_FEATURE_LEVEL_NONE_, measuring, t, palette, layers);
     }
-    static HRESULT compute_origins(const DWRITE_GLYPH_RUN_ *run, int measuring, POINT2F origin, const DWRITE_MATRIX_ *t, POINT2F *origins)
+    static HRESULT compute_origins(const DWRITE_GLYPH_RUN_ *app_run, int measuring, POINT2F origin, const DWRITE_MATRIX_ *t, POINT2F *origins)
     {
-        if (!run || !origins || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
+        if (!app_run) return E_INVALIDARG;
+        DWRITE_GLYPH_RUN_ own;
+        tt_read_once(own, app_run);
+        const DWRITE_GLYPH_RUN_ *run = &own;
+        if (!origins || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
         if (!run->glyphCount) return S_OK;
         if (!run->fontFace && !run->glyphAdvances) return E_INVALIDARG;
         if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
@@ -3458,14 +3467,16 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
             FLOAT a0 = (FLOAT)(side ? gms[0].advanceHeight : gms[0].advanceWidth);
             base.x -= run->fontEmSize * a0 / fm.designUnitsPerEm;
         }
-        for (UINT32 i = 0; i < run->glyphCount; i++) {
+        const UINT32 n = run->glyphCount;
+        const DWRITE_GLYPH_OFFSET_ *offs = run->glyphOffsets;
+        for (UINT32 i = 0; i < n; i++) {
             origins[i] = base;
             if (side && !gms.empty() && fm.designUnitsPerEm && run->fontEmSize > 0.0f) {
                 origins[i].x += run->fontEmSize * (FLOAT)gms[i].verticalOriginY / fm.designUnitsPerEm;
                 origins[i].y += (FLOAT)fm.designUnitsPerEm / (4.0f * run->fontEmSize);
             }
-            FLOAT ao = run->glyphOffsets ? run->glyphOffsets[i].advanceOffset : 0.0f;
-            FLOAT yo = run->glyphOffsets ? run->glyphOffsets[i].ascenderOffset : 0.0f;
+            FLOAT ao = offs ? offs[i].advanceOffset : 0.0f;
+            FLOAT yo = offs ? offs[i].ascenderOffset : 0.0f;
             origins[i].x += rtl ? -ao : ao;
             origins[i].y -= yo;
             base.x += rtl ? -adv[i] : adv[i];
