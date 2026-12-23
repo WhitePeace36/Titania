@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <mmsystem.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +19,15 @@ static int g_fail = 0;
         g_fail++;                                                               \
     }                                                                           \
 } while (0)
+
+/* ---- an access violation, caught ---- */
+static volatile LONG t_armed;
+static jmp_buf t_jmp;
+static LONG CALLBACK on_fault(PEXCEPTION_POINTERS ep)
+{
+    if (t_armed && ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) { t_armed = 0; longjmp(t_jmp, 1); }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 /* ---- Generic COM helper ---- */
 typedef struct ComObj { void **vtbl; } ComObj;
@@ -451,7 +461,13 @@ static void test_mfbuffer_plat_source(void)
                 typedef HRESULT (WINAPI *gcmt_t)(void *, DWORD, void **);
                 typedef HRESULT (WINAPI *scp_t)(void *, const GUID *, const PROPVARIANT *);
                 static const GUID zguid = { 0 };
-                CHECK(((gss_t)sro->vtbl[3])(sr, 0, (BOOL *)g_noaccess) == E_POINTER, "SourceReader::GetStreamSelection bad ptr");
+                /* Windows 10.0.26100 raises (run7 sweep123 reader.L773) */
+                PVOID veh = AddVectoredExceptionHandler(1, on_fault);
+                t_armed = 1;
+                if (!setjmp(t_jmp)) ((gss_t)sro->vtbl[3])(sr, 0, (BOOL *)g_noaccess);
+                CHECK(!t_armed, "SourceReader::GetStreamSelection bad ptr: no exception");
+                t_armed = 0;
+                RemoveVectoredExceptionHandler(veh);
                 CHECK(((gnmt_t)sro->vtbl[5])(sr, 0, 0, (void **)g_noaccess) == E_POINTER, "SourceReader::GetNativeMediaType bad ptr");
                 CHECK(((gcmt_t)sro->vtbl[6])(sr, 0, (void **)g_noaccess) == E_POINTER, "SourceReader::GetCurrentMediaType bad ptr");
                 CHECK(((scp_t)sro->vtbl[8])(sr, &zguid, (const PROPVARIANT *)g_noaccess) == E_POINTER, "SourceReader::SetCurrentPosition bad pos");

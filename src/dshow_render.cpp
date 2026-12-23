@@ -1737,6 +1737,7 @@ public:
         uint64_t total64 = stride64 * (uint64_t)(uint32_t)rows;
         LONG actual = s->GetActualDataLength();
         if (actual < 0 || (uint64_t)actual < total64) return;
+        if (kind_ == KIND_VR && !tt_mem_readable(p, (size_t)total64)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
         size_t stride = (size_t)stride64;
         LONG fw, fh;
         uint64_t dst_bytes;
@@ -3480,8 +3481,9 @@ HRESULT FilterConfig::GetNumberOfStreams(DWORD *n)
 {
     if (!n) return E_POINTER;
     const DWORD c = tt::locked_copy(r->lock_, r->streams_);
+    if (!c) return VFW_E_VMR_NOT_IN_MIXER_MODE;   /* without a write: a bad pointer does not raise (Win11 26100) */
     *n = c;
-    return c ? S_OK : VFW_E_VMR_NOT_IN_MIXER_MODE;
+    return S_OK;
 }
 HRESULT FilterConfig::SetRenderingPrefs(DWORD p) { tt::ScopedLock l(r->lock_); r->prefs_ = p; return S_OK; }
 HRESULT FilterConfig::GetRenderingPrefs(DWORD *p) { if (!p) return E_POINTER; *p = tt::locked_copy(r->lock_, r->prefs_); return S_OK; }
@@ -3866,6 +3868,7 @@ HRESULT EvrDisplay::GetIdealVideoSize(SIZE *mn, SIZE *mx)
 HRESULT EvrDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
+    if (dst && !tt_mem_readable(dst, sizeof *dst)) return E_POINTER;   /* does not raise (Win11 26100) */
     MFVideoNormalizedRect_ s;
     RECT d;
     if (src) { s = *src; src = &s; }   /* read before the lock: a bad pointer raises in the caller */

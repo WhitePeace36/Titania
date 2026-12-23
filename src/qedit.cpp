@@ -396,8 +396,9 @@ HRESULT GrabberImpl::SetOneShot(BOOL one) { tt::ScopedLock l(g->lock_); g->one_s
 HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
 {
     if (!mt) return E_POINTER;
+    const AM_MEDIA_TYPE in = *mt;   /* a bad pointer raises (Win11 26100) */
     AM_MEDIA_TYPE nt = {};
-    HRESULT hr = mt_copy(&nt, mt);
+    HRESULT hr = mt_copy(&nt, &in);
     {
         tt::ScopedLock l(g->lock_);
         std::swap(nt, g->want_);

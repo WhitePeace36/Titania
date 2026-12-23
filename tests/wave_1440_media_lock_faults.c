@@ -120,6 +120,12 @@ static BOOL answered(HRESULT (*op)(void *), void *oparg, HRESULT (*wait)(void *)
 }
 #define ANSWERED(op, oarg, wait, warg) do { HRESULT hr_; answered(op, oarg, wait, warg, #wait, &hr_); } while (0)
 
+/* No lock stays behind after an exception. STRICTER is Titania's own promise, not a recorded answer: Windows
+ * 10.0.26100 (run7 sweep122, sweep123) keeps its lock in these calls and the second thread hangs. The same holds for
+ * Read and Write in stream_raises (L715, L719) and Shutdown in grabber_sink_raises (L934). "L..." = row of these runs.
+ * Not recorded: audio_samples, reader, source_raises, grabber after its first call, and the parts from render_window
+ * on; of those, sweep122 "graph" has recorded what run_state_window checks. */
+#define STRICTER(fn, arg) THROUGH(fn, arg)
 #define THROUGH(fn, arg) do { HRESULT hr_; CHECK(other_thread(fn, arg, &hr_), "%s: another thread hangs", #fn); } while (0)
 
 /* ---- the program's objects ---- */
@@ -277,13 +283,14 @@ static void part_vmr_config(void)
 {
     IVMRFilterConfig9 *cfg = NULL;
     IVMRWindowlessControl9 *wl = NULL;
+    HRESULT hr;
     IBaseFilter *f = windowless(&cfg, &wl);
-    RAISES(IVMRFilterConfig9_GetNumberOfStreams(cfg, BAD(DWORD)));
+    CHECK((hr = IVMRFilterConfig9_GetNumberOfStreams(cfg, BAD(DWORD))) == VFW_E_VMR_NOT_IN_MIXER_MODE, "GetNumberOfStreams before the pointer: %#lx", hr);   /* L218 */
     THROUGH(vmr_streams, cfg);
     RAISES(IVMRFilterConfig9_GetRenderingPrefs(cfg, BAD(DWORD)));
-    THROUGH(vmr_streams, cfg);
+    STRICTER(vmr_streams, cfg);
     RAISES(IVMRFilterConfig9_GetRenderingMode(cfg, BAD(DWORD)));
-    THROUGH(vmr_streams, cfg);
+    STRICTER(vmr_streams, cfg);
     IVMRWindowlessControl9_Release(wl);
     IVMRFilterConfig9_Release(cfg);
     IBaseFilter_Release(f);
@@ -296,11 +303,11 @@ static void part_vmr_size(void)
     LONG a;
     RECT rc;
     RAISES(IVMRWindowlessControl9_GetNativeVideoSize(wl, &a, BAD(LONG), NULL, NULL));
-    THROUGH(vmr_size, wl);
+    STRICTER(vmr_size, wl);
     RAISES(IVMRWindowlessControl9_GetMinIdealVideoSize(wl, BAD(LONG), &a));
     RAISES(IVMRWindowlessControl9_GetAspectRatioMode(wl, BAD(DWORD)));
     RAISES(IVMRWindowlessControl9_GetVideoPosition(wl, &rc, BAD(RECT)));
-    THROUGH(vmr_size, wl);
+    STRICTER(vmr_size, wl);
     IVMRWindowlessControl9_Release(wl);
     IVMRFilterConfig9_Release(cfg);
     IBaseFilter_Release(f);
@@ -313,7 +320,7 @@ static void part_vmr_position(void)
     RECT src = { 1, 2, 3, 4 }, dst = { 5, 6, 70, 80 }, rs = { 0 }, rd = { 0 };
     CHECK(IVMRWindowlessControl9_SetVideoPosition(wl, &src, &dst) == S_OK, "SetVideoPosition");
     RAISES(IVMRWindowlessControl9_SetVideoPosition(wl, &dst, BAD(RECT)));
-    THROUGH(vmr_size, wl);
+    STRICTER(vmr_size, wl);
     CHECK(IVMRWindowlessControl9_GetVideoPosition(wl, &rs, &rd) == S_OK && !memcmp(&rs, &src, sizeof rs) && !memcmp(&rd, &dst, sizeof rd),
           "a call that raised changed the position");
     IVMRWindowlessControl9_Release(wl);
@@ -329,15 +336,16 @@ static void part_evr(void)
     IMFGetService *gs = NULL;
     IMFVideoDisplayControl *d = NULL;
     MFVideoNormalizedRect n;
+    HRESULT hr;
     IBaseFilter_QueryInterface(f, &IID_IMFGetService, (void **)&gs);
     if (gs) IMFGetService_GetService(gs, &render_service, &IID_IMFVideoDisplayControl, (void **)&d);
     CHECK(d != NULL, "no IMFVideoDisplayControl");
     if (!d) return;
     RAISES(IMFVideoDisplayControl_GetNativeVideoSize(d, BAD(SIZE), NULL));
-    THROUGH(evr_size, d);
+    STRICTER(evr_size, d);
     RAISES(IMFVideoDisplayControl_GetVideoPosition(d, &n, BAD(RECT)));
-    RAISES(IMFVideoDisplayControl_SetVideoPosition(d, NULL, BAD(RECT)));
-    THROUGH(evr_size, d);
+    CHECK((hr = IMFVideoDisplayControl_SetVideoPosition(d, NULL, BAD(RECT))) == E_POINTER, "SetVideoPosition with a bad pointer: %#lx", hr);   /* L276 */
+    STRICTER(evr_size, d);
     IMFVideoDisplayControl_Release(d);
     IMFGetService_Release(gs);
     IBaseFilter_Release(f);
@@ -364,19 +372,19 @@ static void part_video_samples(void)
     CHECK(mem && bv, "interfaces");
     RAISES(IBasicVideo_GetSourcePosition(bv, &a, &b, &c, BAD(LONG)));
     RAISES(IBasicVideo_GetDestinationPosition(bv, &a, &b, &c, BAD(LONG)));
-    THROUGH(dest_pos, bv);
+    STRICTER(dest_pos, bv);
     IBaseFilter_Run(f, 0);
     CHECK((hr = IMemInputPin_Receive(mem, &good.s)) == S_OK, "Receive %#lx", hr);
-    RAISES(IMemInputPin_Receive(mem, &bad.s));
-    THROUGH(video_size, bv);
-    THROUGH(dest_pos, bv);
+    CHECK((hr = IMemInputPin_Receive(mem, &bad.s)) == S_OK, "Receive of a sample without readable data: %#lx", hr);   /* L307 */
+    STRICTER(video_size, bv);
+    STRICTER(dest_pos, bv);
     CHECK((hr = IMemInputPin_Receive(mem, &good.s)) == S_OK, "Receive after the bad sample %#lx", hr);
-    THROUGH(stop_filter, f);
+    STRICTER(stop_filter, f);
     IBaseFilter_Run(f, 0);
     CHECK((hr = IMemInputPin_Receive(mem, &good.s)) == S_OK, "Receive after Stop %#lx", hr);
     IBaseFilter_Pause(f);
     CHECK(IBasicVideo_GetCurrentImage(bv, &size, BAD(LONG)) == E_POINTER, "a bad pointer");
-    THROUGH(dest_pos, bv);
+    STRICTER(dest_pos, bv);
     size = sizeof g_image;
     hr = IBasicVideo_GetCurrentImage(bv, &size, (LONG *)g_image);
     CHECK(hr == S_OK && !memcmp(g_image + 10, good.data, W * H * 4), "GetCurrentImage %#lx: the picture differs", hr);
@@ -514,7 +522,7 @@ static void part_grabber(void)
     HRESULT hr;
     IBaseFilter_QueryInterface(f, &IID_ISampleGrabber, (void **)&g);
     CHECK(g != NULL, "no ISampleGrabber");
-    CHECK(FAILED(ISampleGrabber_SetMediaType(g, BAD(AM_MEDIA_TYPE))), "SetMediaType");
+    RAISES(ISampleGrabber_SetMediaType(g, BAD(AM_MEDIA_TYPE)));   /* L370 */
     THROUGH(grabber_size, g);
     ISampleGrabber_SetBufferSamples(g, TRUE);
     hr = connect_video(in);
@@ -577,7 +585,7 @@ static void part_graph_names(void)
     CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&g);
     CHECK(IGraphBuilder_AddFilter(g, f, L"r") == S_OK, "AddFilter");
     RAISES(IGraphBuilder_FindFilterByName(g, BAD(WCHAR), &found));
-    THROUGH(graph_find, g);
+    STRICTER(graph_find, g);
     IGraphBuilder_Release(g);
     IBaseFilter_Release(f);
 }
@@ -856,8 +864,9 @@ static void part_run_stop_inside(void)
     run_test_open(&t);
     t.f[0].stop_in_run = t.f[1].stop_in_run = t.mc;
     CHECK(start_from_worker(&t), "the worker did not run the filters");
-    both_in(&t, State_Stopped, "Stop from a filter's Run");
-    CHECK(t.f[0].runs + t.f[1].runs == 1, "filters started after the Stop: %ld and %ld runs", t.f[0].runs, t.f[1].runs);
+    /* L529, L571: that Stop does not end the start it comes from */
+    both_in(&t, State_Running, "Stop from a filter's Run");
+    CHECK(t.f[0].runs == 1 && t.f[1].runs == 1, "Stop from a filter's Run: %ld and %ld runs", t.f[0].runs, t.f[1].runs);
     THROUGH(run_and_stop, t.mc);
     t.f[0].stop_in_run = t.f[1].stop_in_run = NULL;
     run_test_close(&t);
@@ -932,6 +941,8 @@ static void part_run_state_window(void)
 {
     state_window(INFINITE, NULL, State_Running, "INFINITE");
     state_window(2000, NULL, State_Running, "2000 ms");
+    state_window(100, NULL, State_Running, "100 ms");
+    state_window(0, NULL, State_Running, "0 ms");
 }
 static void part_run_state_reenter(void)
 {
@@ -1020,21 +1031,21 @@ static HRESULT queue_ok(void *p) { DWORD q; (void)p; HRESULT hr = MFAllocateWork
 static void part_queue_alloc(void)
 {
     RAISES(MFAllocateWorkQueue(BAD(DWORD)));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
 }
 static void part_queue_serial(void)
 {
     RAISES(MFAllocateSerialWorkQueue(MFASYNC_CALLBACK_QUEUE_STANDARD, BAD(DWORD)));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
 }
 static void part_queue_shared(void)
 {
     DWORD q = 0, q2 = 0, task = 0, task2 = 0;
     RAISES(MFLockSharedWorkQueue(BAD(WCHAR), 0, &task, &q));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
     RAISES(MFLockSharedWorkQueue(L"Games", 0, BAD(DWORD), &q));
     RAISES(MFLockSharedWorkQueue(L"Games", 0, &task, BAD(DWORD)));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
     task = 0;
     CHECK(MFLockSharedWorkQueue(L"Games", 0, &task, &q) == S_OK && q && task, "shared queue %lx task %lu", q, task);
     CHECK(MFLockSharedWorkQueue(L"gameS", 0, &task2, &q2) == S_OK && q2 == q && task2 == task, "the second lock: queue %lx task %lu", q2, task2);
@@ -1046,14 +1057,14 @@ static void part_queue_mmcss(void)
     DWORD q = 0, task = 0;
     MFAllocateWorkQueue(&q);
     RAISES(MFGetWorkQueueMMCSSPriority(q, BAD(LONG)));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
     RAISES(MFBeginRegisterWorkQueueWithMMCSS(q, BAD(WCHAR), 0, &g_cb.cb, NULL));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
     RAISES(MFRegisterPlatformWithMMCSS(BAD(WCHAR), &task, 0));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
     CHECK(MFRegisterPlatformWithMMCSS(L"Games", &task, 0) == S_OK && task, "MFRegisterPlatformWithMMCSS");
     RAISES(MFGetWorkQueueMMCSSTaskId(MFASYNC_CALLBACK_QUEUE_STANDARD, BAD(DWORD)));
-    THROUGH(queue_ok, NULL);
+    STRICTER(queue_ok, NULL);
     MFUnregisterPlatformFromMMCSS();
     MFUnlockWorkQueue(q);
 }
@@ -1088,7 +1099,7 @@ static void part_queue_periodic(void)
     RAISES(MFAddPeriodicCallback((MFPERIODICCALLBACK)(void *)periodic, NULL, BAD(DWORD)));
     THROUGH(timer_ok, NULL);
     Sleep(30);
-    CHECK(!g_cb.calls, "a periodic callback whose call raised runs");
+    CHECK(g_cb.calls, "a periodic callback whose call raised does not run");   /* L700 */
 }
 
 /* a call that raises keeps nothing: the item, its result, the context of a periodic callback */
@@ -1117,7 +1128,9 @@ static void part_queue_leaks(void)
     RAISES(MFPutWaitingWorkItem(ev, 0, r, BAD(MFWORKITEM_KEY)));
     CHECK((n = IMFAsyncResult_Release(r)) == 0, "MFPutWaitingWorkItem keeps %lu references", n);
     RAISES(MFAddPeriodicCallback((MFPERIODICCALLBACK)(void *)periodic, &ctx.u, BAD(DWORD)));
+    CHECK(MFShutdown() == S_OK, "MFShutdown");   /* that callback runs (queue_periodic); its context goes with the platform */
     CHECK(ctx.refs == 1, "MFAddPeriodicCallback keeps %ld references", ctx.refs - 1);
+    CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK, "MFStartup");
     CloseHandle(ev);
 }
 /* MFShutdown waits for the callbacks that are running: a work item, a periodic callback */
@@ -1213,7 +1226,7 @@ static void part_reader(void)
     hr = MFCreateSourceReaderFromByteStream(bs, NULL, &r);
     CHECK(hr == S_OK && r, "MFCreateSourceReaderFromByteStream %#lx", hr);
     if (!r) return;
-    CHECK(IMFSourceReader_GetStreamSelection(r, 0, BAD(BOOL)) == E_POINTER, "a bad pointer");
+    RAISES(IMFSourceReader_GetStreamSelection(r, 0, BAD(BOOL)));   /* L773, L851 */
     THROUGH(reader_type, r);
     CHECK(IMFSourceReader_GetNativeMediaType(r, 0, 0, BAD(IMFMediaType *)) == E_POINTER, "a bad pointer");
     CHECK(IMFSourceReader_GetCurrentMediaType(r, 0, BAD(IMFMediaType *)) == E_POINTER, "a bad pointer");
@@ -1363,7 +1376,7 @@ static void part_source_raises(void)
     hr = MFCreateSourceReaderFromMediaSource(&src.s, NULL, &r);
     CHECK(hr == S_OK && r, "MFCreateSourceReaderFromMediaSource %#lx", hr);
     if (!r) return;
-    CHECK(IMFSourceReader_GetStreamSelection(r, 0, BAD(BOOL)) == E_POINTER, "a bad pointer");
+    RAISES(IMFSourceReader_GetStreamSelection(r, 0, BAD(BOOL)));   /* L773, L851 */
     THROUGH(reader_type, r);
     RAISES(read_one(r));
     src.raise = 0;
@@ -1651,7 +1664,7 @@ static void part_file_sink_raises(void)
     CHECK(hr == S_OK, "SetCurrentMediaType %#lx", hr);
     CHECK(IMFClockStateSink_OnClockStart(clk, 0, 0) == S_OK, "OnClockStart");
     st.raise = TRUE;
-    RAISES(IMFStreamSink_ProcessSample(ss, s));
+    RAISES(IMFStreamSink_ProcessSample(ss, s));   /* (L1005: Windows returns S_OK, it does not write in this call; Titania does, open) */
     st.raise = FALSE;
     CHECK(other_thread(sink_shutdown, sink, &hr) && hr == S_OK, "Shutdown after a raising byte stream: %#lx", hr);
     IMFMediaType_Release(t);

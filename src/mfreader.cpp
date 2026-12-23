@@ -412,7 +412,7 @@ public:
     }
     HRESULT WINAPI GetStreamSelection(DWORD index, BOOL *selected) override
     {
-        if (!selected || !tt_mem_writable(selected, sizeof(*selected))) return E_POINTER;
+        if (!selected) return E_POINTER;   /* another bad pointer raises (Win11 26100) */
         UnwindLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
@@ -957,7 +957,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSourceReader }); }
     HRESULT WINAPI GetStreamSelection(DWORD idx, BOOL *sel) override
     {
-        if (!sel || !tt_mem_writable(sel, sizeof(*sel))) return E_POINTER;
+        if (!sel) return E_POINTER;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         *sel = tt::locked_copy(lock_, selected_) ? TRUE : FALSE;
         return S_OK;
@@ -1553,7 +1553,7 @@ public:
     }
     HRESULT WINAPI GetStreamSelection(DWORD index, BOOL *selected) override
     {
-        if (!selected || !tt_mem_writable(selected, sizeof(*selected))) return E_POINTER;
+        if (!selected) return E_POINTER;   /* another bad pointer raises (Win11 26100) */
         BOOL sel;
         {
             tt::ScopedLock l(lock_);

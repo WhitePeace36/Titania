@@ -1917,7 +1917,8 @@ public:
         run_pending_ = false;
         return ++run_gen_;
     }
-    /* Pause or Stop: ends a run that is still cueing or in the middle of its start. True: the filters ran. */
+    /* Pause or Stop: ends a run that is still cueing or in the middle of its start, but not the start that this call
+     * comes from (a filter's Run calls Stop): that one goes on with the other filters (Windows). True: the filters ran. */
     bool cancel_run(FILTER_STATE want)
     {
         tt::ScopedLock l(lock_);
@@ -1925,7 +1926,7 @@ public:
         const bool ran = state_ == State_Running && !run_pending_;
         want_ = want;
         run_pending_ = false;
-        run_gen_++;
+        if (!starting_here_locked()) run_gen_++;
         pthread_cond_broadcast(&async_cond_);   /* get_state waits for the pending run to end */
         return ran;
     }
@@ -1943,12 +1944,14 @@ public:
             if (cancel) { want_ = want; run_pending_ = false; run_gen_++; }
         }
     }
-    /* another thread is in the middle of a start (async_lock_ held) */
-    bool starting_elsewhere_locked()
+    /* called from a filter's Run (async_lock_ held) */
+    bool starting_here_locked()
     {
-        for (pthread_t t : starters_) if (pthread_equal(t, pthread_self())) return false;   /* called from a filter's Run */
-        return !starters_.empty();
+        for (pthread_t t : starters_) if (pthread_equal(t, pthread_self())) return true;
+        return false;
     }
+    /* another thread is in the middle of a start (async_lock_ held) */
+    bool starting_elsewhere_locked() { return !starters_.empty() && !starting_here_locked(); }
     static void start_over(void *self)
     {
         Graph *g = static_cast<Graph *>(self);
@@ -2183,15 +2186,19 @@ public:
         if (!st) return E_POINTER;
         Pin pin(this);
         REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
-        /* a run still cueing: wait on non-recursive async_lock_ outside lock_ so async_run_main can finish */
-        if (ms) {
+        /* A run still cueing: until `ms` is over. A start in progress: whatever `ms` is (Windows waits for the graph's
+         * lock there), but like wait_starts() not longer than a second for a filter that waits for this thread. Outside
+         * lock_, so async_run_main can finish. */
+        {
+            const REFERENCE_TIME start_deadline = std::max(deadline, now_100ns() + 10000000);
             tt::ScopedLock al(async_lock_);
             bool on_async = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
             const bool in_sent = in_sent_message();   /* that can be from the filter's Run, which waits for this very handler */
-            while (!on_async && (run_pending_ || (!in_sent && starting_elsewhere_locked()))) {
-                REFERENCE_TIME n = now_100ns();
-                if (ms != 0xFFFFFFFF && n >= deadline) break;
-                tt::cond_wait_answering(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));
+            while (!on_async) {
+                const REFERENCE_TIME end = run_pending_ ? deadline : !in_sent && starting_elsewhere_locked() ? start_deadline : 0;
+                const REFERENCE_TIME n = now_100ns();
+                if (!end || (ms != 0xFFFFFFFF && n >= end)) break;
+                tt::cond_wait_answering(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<REFERENCE_TIME>((end - n) / 10000 + 1, 10));
             }
         }
         FILTER_STATE cur_state;

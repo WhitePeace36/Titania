@@ -1382,7 +1382,6 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
     if (!cb) return E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     DWORD seq = alloc_timed_seq();
-    if (key) *key = seq;
     TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
     if (ctx) ctx->AddRef();
     it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
@@ -1399,6 +1398,7 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
         timed_items.push_back(it);
         tp().set_timer(it->tp, &due, 10, 0);
     }
+    if (key) *key = seq;   /* a bad pointer raises, and the callback runs all the same (Win11 26100) */
     return S_OK;
 }
 
