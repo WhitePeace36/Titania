@@ -1476,7 +1476,8 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_alloc_slow(SIZE_
         return p;
     }
     SIZE_T req = g.spy->PreAlloc(n);
-    void *p = (n && !req) ? nullptr : tt_heap_alloc(req ? req : 1, false);
+    if (n && !req) return nullptr;   /* refused: no PostAlloc, the last error stays (Windows 11, sweep166 spy.CoTaskMemAlloc.PreAlloc_gives_0) */
+    void *p = tt_heap_alloc(req ? req : 1, false);
     if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     p = g.spy->PostAlloc(p);
     tt_ole32_malloc_spy_track_alloc(p);
@@ -1504,8 +1505,9 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(voi
     void *actual = p;
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
     SIZE_T req = g.spy->PreRealloc(p, n, &actual, sp);
+    if (!req) return nullptr;   /* refused: the block stays as it is, no PostRealloc (sweep166 spy.CoTaskMemRealloc.*.PreRealloc_gives_0) */
     tt_ole32_malloc_spy_track_free(p);
-    void *res = req ? tt_heap_realloc(actual, req, false) : nullptr;
+    void *res = tt_heap_realloc(actual, req, false);
     if (!res) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         if (sp) tt_ole32_malloc_spy_track_alloc(p);   /* still there */

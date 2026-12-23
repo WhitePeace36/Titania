@@ -108,7 +108,7 @@ static HRESULT WINAPI spy_qi(void *s, const GUID *r, void **ppv)
 }
 static ULONG  WINAPI spy_ar(void *s) { return (ULONG)InterlockedIncrement(&((TestSpy *)s)->refs); }
 static ULONG  WINAPI spy_rl(void *s) { return (ULONG)InterlockedDecrement(&((TestSpy *)s)->refs); }
-static SIZE_T WINAPI spy_pre_alloc(void *s, SIZE_T cb) { InterlockedIncrement(&((TestSpy *)s)->pre_alloc); return cb; }
+static SIZE_T WINAPI spy_pre_alloc(void *s, SIZE_T cb) { InterlockedIncrement(&((TestSpy *)s)->pre_alloc); return cb == 853 ? 0 : cb; }   /* refuses 853 bytes */
 static void  *WINAPI spy_post_alloc(void *s, void *p) { InterlockedIncrement(&((TestSpy *)s)->post_alloc); return p; }
 static void  *WINAPI spy_pre_free(void *s, void *p, BOOL sp)
 {
@@ -209,8 +209,13 @@ static void test_com(void)
     if (keep) {
         memcpy(keep, "w853-keep", 10);
         spy.force_realloc_fail = 1;
+        SetLastError(0xdead);
         CHECK(CoTaskMemRealloc(keep, 64) == NULL);
+        CHECK(GetLastError() == 0xdead);   /* kept (the same row) */
         spy.force_realloc_fail = 0;
+        /* a refused CoTaskMemAlloc has no PostAlloc either (sweep166 CoTaskMemAlloc.PreAlloc_gives_0) */
+        LONG posts = spy.post_alloc;
+        CHECK(CoTaskMemAlloc(853) == NULL && GetLastError() == 0xdead && spy.post_alloc == posts);
         CHECK(memcmp(keep, "w853-keep", 10) == 0);
     }
     /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live; a new block is spied too, so
@@ -230,7 +235,7 @@ static void test_com(void)
     CHECK(spy.pre_alloc >= 2 && spy.post_alloc >= 2);
     /* CoTaskMemRealloc(sp2, 0) is a Free for the spy (Windows 11, wave_853:228: three) */
     CHECK(spy.pre_realloc == 3);
-    CHECK(spy.post_realloc == 3);   /* not recorded: Titania's PostRealloc follows every PreRealloc */
+    CHECK(spy.post_realloc == 2);   /* none for the one that was refused (Windows 11, sweep166 CoTaskMemRealloc.spied_block.PreRealloc_gives_0) */
     CHECK(spy.pre_free >= 3 && spy.post_free >= 3);
     CHECK(CoRevokeMallocSpy() == S_OK);
     CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
