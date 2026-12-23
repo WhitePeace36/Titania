@@ -2,7 +2,7 @@
  *   test_devices_1440.exe disks R      R: a fake host (TITANIA_FP_ROOT, made empty by the run line, TITANIA_TEST_HOOKS=1).
  *                                      The disks are listed again only when /sys/kernel/uevent_seqnum changes, and what can
  *                                      change without an event is still seen at once.
- *   test_devices_1440.exe setup        setupapi: a device's number in its class. */
+ *   test_devices_1440.exe setup        setupapi: a device's number in its class, the flags and codes Microsoft's have. */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -187,11 +187,74 @@ static void numbers(void)
     SetupDiDestroyDeviceInfoList(s);
 }
 
+/* recorded on Windows 11 26100: win-26100-q1440/run18 p24_sweep261 q1440.console.SetupDiGetClassDevs (x64 = x86) */
+static void class_flags(void)
+{
+    static const struct { DWORD flags, error; } r[] = {
+        { 0, ERROR_INVALID_PARAMETER }, { 1, ERROR_INVALID_PARAMETER }, { 2, ERROR_INVALID_PARAMETER }, { 4, 0 }, { 6, 0 },
+        { 0x10, ERROR_INVALID_PARAMETER }, { 0x14, 0 }, { 0x20, ERROR_INVALID_PARAMETER }, { 0x24, 0 }, { 0x40, ERROR_INVALID_PARAMETER },
+        { 0x44, 0 }, { 0x100, ERROR_INVALID_PARAMETER }, { 0x104, 0 }, { 0x1000, ERROR_INVALID_PARAMETER }, { 0x10004, 0 },
+        { 0x80000004, 0 }, { 0xFFFFFFFF, 0xE000021A /* ERROR_NO_DEFAULT_DEVICE_INTERFACE */ } };
+    for (int i = 0; i < (int)(sizeof r / sizeof *r); i++) {
+        SetLastError(0xdeadbeef);
+        HDEVINFO h = SetupDiGetClassDevsW(NULL, NULL, NULL, r[i].flags);
+        DWORD e = GetLastError();
+        CHECK((h != INVALID_HANDLE_VALUE) == !r[i].error && e == r[i].error, "flags %lx: %p, error %lx", r[i].flags, h, e);
+        if (h != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(h);
+    }
+}
+
+/* a co-installer (an export of this program) asks to be called again after the class installer */
+static int co_calls;
+static char co_log[80];
+__declspec(dllexport) DWORD CALLBACK CoInst(DI_FUNCTION f, HDEVINFO s, SP_DEVINFO_DATA *d, COINSTALLER_CONTEXT_DATA *c)
+{
+    (void)s; (void)d;
+    if (f != DIF_PROPERTYCHANGE) return NO_ERROR;
+    sprintf(co_log + strlen(co_log), "%d:%p ", c->PostProcessing, c->PrivateData);
+    if (co_calls++) return c->InstallResult;
+    c->PrivateData = (void *)0x1440;
+    return ERROR_DI_POSTPROCESSING_REQUIRED;
+}
+static void installers(void)
+{
+    /* SetupDiInstallClass takes DI_NOVCP, DI_NOBROWSE, DI_FORCECOPY, DI_QUIETINSTALL, DI_NOFILECOPY (setupapi.h) */
+    static const DWORD good[] = { DI_NOBROWSE, DI_FORCECOPY, DI_QUIETINSTALL, DI_NOFILECOPY, DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY };
+    static const DWORD bad[] = { 0x40, 0x80 };
+    for (int i = 0; i < 5; i++) {
+        SetLastError(0);
+        BOOL a = SetupDiInstallClassA(NULL, "C:\\no-such-1440.inf", good[i], NULL); DWORD ea = GetLastError();
+        BOOL w = SetupDiInstallClassW(NULL, L"C:\\no-such-1440.inf", good[i], NULL); DWORD ew = GetLastError();
+        CHECK(!a && !w && ea == ERROR_FILE_NOT_FOUND && ew == ERROR_FILE_NOT_FOUND, "flags %lx: %lx, %lx", good[i], ea, ew);
+    }
+    for (int i = 0; i < 2; i++) {
+        BOOL a = SetupDiInstallClassA(NULL, "C:\\no-such-1440.inf", bad[i], NULL); DWORD ea = GetLastError();
+        BOOL w = SetupDiInstallClassW(NULL, L"C:\\no-such-1440.inf", bad[i], NULL); DWORD ew = GetLastError();
+        CHECK(!a && !w && ea == ERROR_INVALID_FLAGS && ew == ERROR_INVALID_FLAGS, "flags %lx: %lx, %lx", bad[i], ea, ew);
+    }
+
+    char v[MAX_PATH + 16] = "";
+    GetModuleFileNameA(NULL, v, MAX_PATH); strcat(v, sizeof(void *) == 8 ? ",CoInst" : ",CoInst@16"); v[strlen(v) + 1] = 0;
+    HKEY k;
+    CHECK(!RegCreateKeyA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\CoDeviceInstallers", &k), "CoDeviceInstallers");
+    CHECK(!RegSetValueExA(k, "{7ee1a440-1440-4d5c-9a11-545444455601}", 0, REG_MULTI_SZ, (BYTE *)v, (DWORD)strlen(v) + 2), "the value");
+    HDEVINFO s = SetupDiCreateDeviceInfoList(&CLS_T, NULL);
+    SP_DEVINFO_DATA d = { sizeof d };
+    BOOL ok = SetupDiCreateDeviceInfoW(s, L"TTCOINST", &CLS_T, NULL, NULL, DICD_GENERATE_ID, &d);
+    CHECK(ok, "SetupDiCreateDeviceInfo %lx", GetLastError());
+    ok = SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, s, &d);
+    CHECK(ok && !strcmp(co_log, sizeof(void *) == 8 ? "0:0000000000000000 1:0000000000001440 " : "0:00000000 1:00001440 "),
+          "%d, error %lx, calls %s", ok, GetLastError(), co_log);
+    RegDeleteValueA(k, "{7ee1a440-1440-4d5c-9a11-545444455601}");
+    RegCloseKey(k);
+    SetupDiDestroyDeviceInfoList(s);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 2 && !strcmp(argv[1], "disks")) { root = argv[2]; disks(); }
-    else if (argc > 1 && !strcmp(argv[1], "setup")) { numbers(); }
+    else if (argc > 1 && !strcmp(argv[1], "setup")) { class_flags(); installers(); numbers(); }
     else { printf("usage: disks ROOT | setup\n"); return 2; }
     printf(fails ? "%d checks failed\n" : "TEST_DEVICES_1440 OK\n", fails);
     return fails != 0;

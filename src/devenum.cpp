@@ -2844,7 +2844,8 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
     if (!g && !(flags & DIGCF_ALLCLASSES)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if ((flags & 1u /* DIGCF_DEFAULT */) && !(flags & DIGCF_DEVICEINTERFACE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return INVALID_HANDLE_VALUE; }
-    if (flags & ~0x1Fu) { tt_set_last_error(0xE000021Au /* ERROR_INVALID_FILTER_DRIVER / invalid flags */); return INVALID_HANDLE_VALUE; }
+    /* unknown bits are ignored; every bit set and no class: no default interface (Windows 11: run18 sweep261) */
+    if (!g && (flags & 0x1Fu) == 0x1Fu) { tt_set_last_error(0xE000021Au /* ERROR_NO_DEFAULT_DEVICE_INTERFACE */); return INVALID_HANDLE_VALUE; }
     if (g && !tt_mem_readable(g, sizeof(GUID))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (has_enum) {
         if (flags & DIGCF_DEVICEINTERFACE) {
@@ -4396,9 +4397,10 @@ static WINAPI BOOL tt_SetupDiGetINFClassA(const char *inf, GUID *g, char *n, DWO
     free(wi);
     return ok;
 }
+constexpr DWORD DI_INSTALLCLASS_FLAGS = 0x03800208;   /* DI_NOVCP | DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY */
 static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD flags, HANDLE queue)
 {
-    if (flags & ~0x018000C8u /* DI_NOVCP | DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY */) {
+    if (flags & ~DI_INSTALLCLASS_FLAGS) {
         tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
     }
@@ -4463,7 +4465,7 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
 }
 static WINAPI BOOL tt_SetupDiInstallClassA(HWND hwnd, const char *inf, DWORD flags, HANDLE queue)
 {
-    if (flags & ~0x018000C8u) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (flags & ~DI_INSTALLCLASS_FLAGS) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     if (!inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!*inf) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     WCHAR *wi = tt_acp2w(inf, -1);
@@ -5660,7 +5662,7 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
         if (!load_installer_entry(cs, "CoDeviceInstall", m, fn)) continue;
         COINSTALLER_CTX_ ctx = { FALSE, 0, nullptr };
         DWORD rc = ((coinst_fn)fn)(dif, h, dev, &ctx);
-        if (rc == 0xE000022Eu /* ERROR_DI_POSTPROCESSING_REQUIRED */) {
+        if (rc == 0xE0000226u /* ERROR_DI_POSTPROCESSING_REQUIRED */) {
             cos.push_back({ m, (coinst_fn)fn, ctx, true });
         } else if (rc == 0) {
             if (fl) fl(m);
