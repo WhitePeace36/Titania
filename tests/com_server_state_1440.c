@@ -1,6 +1,6 @@
 /* com_server_state_1440: what makes a process an RPC server for RpcMgmtSetServerStackSize (one fresh process per state),
  * which objects CoAllowSetForegroundWindow takes, COWAIT_DISPATCH_WINDOW_MESSAGES.
- * Windows 11 10.0.26100: run16/p5_sweep169 rpc2.* and com.*, run17/p16_sweep206 rpc755.*, run16/p4_sweep166 small.CoAllowSetForegroundWindow.*;
+ * Windows 11 10.0.26100: run16/p5_sweep169 rpc2.* and com.*, run17/p16_sweep206 rpc755.*, run18/p19_sweep229 rpc2.*, run16/p4_sweep166 small.CoAllowSetForegroundWindow.*;
  * INFERRED marks what is not recorded there. */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
@@ -75,6 +75,22 @@ static LONG run_state(int n)
         if (!r) r = PROC(LONG (WINAPI *)(ULONG_PTR), "esent.dll", "JetTerm")(in);
         return r; }
     case 17: return !PROC(BOOL (WINAPI *)(HANDLE, const char *, BOOL), "dbghelp.dll", "SymInitialize")(GetCurrentProcess(), NULL, FALSE);
+    /* sweep229 rpc2.*: one call each */
+    case 18: { char b[256]; return PROC(DWORD (WINAPI *)(DWORD, char *, DWORD), "pdh.dll", "PdhVbGetCounterPathFromList")(1, b, 256); }
+    case 19: { char b[5][65];
+        memset(b, 0, sizeof b);
+        PROC(LONG (WINAPI *)(const char *, char *, char *, char *, char *, char *, DWORD), "pdh.dll", "PdhVbGetCounterPathElements")("\\Processor(_Total)\\% Processor Time", b[0], b[1], b[2], b[3], b[4], 64);
+        return 0; }
+    case 20: case 21: { HANDLE q = NULL, k; LONG r = PROC(LONG (WINAPI *)(const WCHAR *, DWORD_PTR, HANDLE *), "pdh.dll", "PdhOpenQueryW")(NULL, 0, &q);
+        if (n == 21 && !r) r = PROC(LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD_PTR, HANDLE *), "pdh.dll", "PdhAddEnglishCounterW")(q, L"\\Processor(_Total)\\% Processor Time", 0, &k);
+        if (n == 21 && !r) r = PROC(LONG (WINAPI *)(HANDLE), "pdh.dll", "PdhCollectQueryData")(q);
+        return r; }
+    case 22: return PROC(LONG (WINAPI *)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *, DWORD, BOOL), "pdh.dll", "PdhEnumObjectsW")(NULL, NULL, NULL, &c, 400 /* PERF_DETAIL_WIZARD */, FALSE);
+    case 23: { WCHAR p[4000]; struct { DWORD flags; HWND owner; WCHAR *source, *path; DWORD cch; void *back; DWORD_PTR arg; LONG status; DWORD detail; WCHAR *title; } d;
+        memset(&d, 0, sizeof d); d.flags = 2 /* bSingleCounterPerDialog */; d.path = p; d.cch = 4000; d.detail = 400;
+        return PROC(LONG (WINAPI *)(void *), "pdh.dll", "PdhBrowseCountersW")(&d); }
+    case 24: { ULONG_PTR in = 0; return PROC(LONG (WINAPI *)(ULONG_PTR *, const WCHAR *), "esent.dll", "JetCreateInstanceW")(&in, L"inst293"); }
+    case 25: { ULONG_PTR in = 0; return PROC(LONG (WINAPI *)(ULONG_PTR *), "esent.dll", "JetInit")(&in); }
     }
     return -1;
 }
@@ -84,6 +100,9 @@ static const struct { const char *row; LONG call, size; } states[] = {
     { "phoneInitializeExW", 0, 1764 }, { "RasEnumDevicesW", 603, 1764 }, { "CoInitialize_MTA", 0, 0 }, { "CoMarshalInterface_MTA", 0, 1764 },
     { "CoMarshalInterThreadInterfaceInStream_STA", 0, 1764 }, { "CoRegisterClassObject_LOCAL_SERVER", 0, 1764 }, { "WSAStartup", 0, 0 }, { "GetAddrInfoW", 0, 1764 },
     { "its_pdh_calls", 0, 1764 }, { "its_esent_calls", 0, 1764 }, { "its_dbghelp_calls", 0, 0 },
+    { "PdhVbGetCounterPathFromList", 0, 0 }, { "PdhVbGetCounterPathElements", 0, 0 }, { "PdhOpenQueryW", 0, 0 }, { "PdhOpenQueryW_AddEnglishCounterW_CollectQueryData", 0, 1764 },
+    { "PdhEnumObjectsW", (LONG)0x800007D2, 1764 }, { "PdhBrowseCountersW", (LONG)0x800007D9, 1764 }, { "JetCreateInstanceW", 0, 0 /* 1764 in 1 of 6 rounds there */ },
+    { "JetInit.instance_0", 0, 1764 },
 };
 static int child(int n)
 {

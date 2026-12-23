@@ -1242,7 +1242,6 @@ static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szIn
         g_instances[h] = std::move(inst);
     }
     *pinstance = h;
-    tt_rpc_server_start();   /* sweep206 rpc755 its_esent_calls: which call of JetCreateInstance, JetInit ... is not recorded */
     return JET_errSuccess;
 }
 
@@ -1325,7 +1324,7 @@ static WINAPI LONG tt_JetGetSystemParameterW(ULONG_PTR instance, ULONG_PTR sesid
 static WINAPI LONG tt_JetInit2(ULONG_PTR *pinstance, ULONG grbit)
 {
     (void)grbit;
-    tt_rpc_server_start();   /* as JetCreateInstance; it is not needed before JetInit */
+    tt_rpc_server_start();   /* sweep229 rpc2.*.JetInit.*; JetCreateInstanceW does not */
     ULONG_PTR in_inst = 0;
     if (pinstance) {
         if (!tt_mem_writable(pinstance, sizeof(*pinstance)))

@@ -2466,6 +2466,7 @@ static WINAPI PDH_STATUS tt_PdhEnumObjectsW(const WCHAR *src, const WCHAR *machi
     if (hs && s.empty()) return PDH_INVALID_ARGUMENT_;
     if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    tt_rpc_server_start();
     std::vector<std::string> objs;
     for (const auto &o : kObjects) objs.emplace_back(o.name);
     return copy_multistr_out_w(objs, list, pcch);
@@ -2642,6 +2643,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
     tt::ScopedLock l(pdh_lock);
     query *q = as_query_locked(hq);
     if (!q) return PDH_INVALID_HANDLE_;
+    if (!q->counters.empty()) tt_rpc_server_start();
     return collect_query_locked(q, nullptr);
 }
 
@@ -3853,7 +3855,7 @@ static WINAPI PDH_STATUS tt_PdhBrowseCountersA(void *cfg)
     if (!cfg || !tt_mem_readable(cfg, sizeof(DWORD) * 4)) return PDH_INVALID_ARGUMENT_;
     return PDH_DIALOG_CANCELLED_;
 }
-static WINAPI PDH_STATUS tt_PdhBrowseCountersW(void *cfg)  { return tt_PdhBrowseCountersA(cfg); }
+static WINAPI PDH_STATUS tt_PdhBrowseCountersW(void *cfg)  { tt_rpc_server_start(); return tt_PdhBrowseCountersA(cfg); }
 static WINAPI PDH_STATUS tt_PdhBrowseCountersHA(void *cfg) { return tt_PdhBrowseCountersA(cfg); }
 static WINAPI PDH_STATUS tt_PdhBrowseCountersHW(void *cfg) { return tt_PdhBrowseCountersA(cfg); }
 
@@ -3910,8 +3912,7 @@ static std::vector<std::string> g_vb_counter_paths;
 static WINAPI DWORD tt_PdhVbCreateCounterPathList(DWORD detail, DWORD flags)
 {
     (void)flags;
-    tt_rpc_server_start();   /* sweep206 rpc755 its_pdh_calls: this, PdhVbGetCounterPathFromList(1) and
-                              * PdhVbGetCounterPathElements in a row; which of them does it is not recorded */
+    tt_rpc_server_start();   /* sweep229 rpc2.*: this, PdhBrowseCountersW, PdhEnumObjectsW and collecting a counter; not PdhOpenQueryW */
     static const char *const kDefaultPaths[] = {
         "\\Processor(_Total)\\% Processor Time",
         "\\Processor(_Total)\\% Idle Time",
@@ -3949,7 +3950,6 @@ static PDH_STATUS copy_vb_elem(const std::string &src, char *dst, DWORD buf_len)
 static WINAPI PDH_STATUS tt_PdhVbGetCounterPathElements(const char *path, char *machine, char *obj,
                                                          char *inst, char *parent, char *counter, DWORD buf_len)
 {
-    tt_rpc_server_start();   /* as PdhVbCreateCounterPathList */
     if (!vb_elem_buf_valid(machine, buf_len) ||
         !vb_elem_buf_valid(obj, buf_len) ||
         !vb_elem_buf_valid(inst, buf_len) ||
@@ -3972,7 +3972,6 @@ static WINAPI PDH_STATUS tt_PdhVbGetCounterPathElements(const char *path, char *
 
 static WINAPI DWORD tt_PdhVbGetCounterPathFromList(DWORD idx, char *buf, DWORD buf_len)
 {
-    tt_rpc_server_start();   /* as PdhVbCreateCounterPathList */
     if (!buf || !buf_len || !tt_mem_writable(buf, buf_len)) return 0;
     buf[0] = '\0';
     std::string path;
