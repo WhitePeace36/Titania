@@ -4695,6 +4695,7 @@ src/kernel32_ext.cpp      ^wave_1256_misc_tail_fixes\b
 tests/wave_1257_unify_probe_utf.c ^wave_1257_unify_probe_utf\b
 src/util/guest_probe.h    ^wave_1257_unify_probe_utf\b
 src/util/str_conv.h       ^wave_1257_unify_probe_utf\b
+src/util/traced.h         ^(ntdll|dotted_dll_wmi_515|wave_1236_kb_ntinfo_hook)\b|^sync: TITANIA_DEBUG traces
 src/wldap32.cpp           ^wave_1257_unify_probe_utf\b
 src/netapi32.cpp          ^wave_1257_unify_probe_utf\b
 src/odbc32.cpp            ^wave_1257_unify_probe_utf\b
