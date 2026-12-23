@@ -677,7 +677,7 @@ $(BUILD)/tests/test_wave_bo_wmvcore_tail_1439.exe: TEST_LIBS += -lole32 -luuid
 $(BUILD)/tests/test_wave_bp_http_com_1439.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lwinhttp -lwininet -lurlmon -lws2_32
 $(BUILD)/tests/test_wave_bq_sec_ldap_1439.exe: TEST_LIBS += -luser32 -lole32 -luuid -lwldap32 -lws2_32
 $(BUILD)/tests/test_distrust_unreadable_1440.exe: TEST_LIBS += -lwldap32
-$(BUILD)/tests/test_reg_lists_1440.exe: TEST_LIBS += -lmsi -lurlmon -lmsdmo -lmfplat -lstrmiids -lwbemuuid -luuid
+$(BUILD)/tests/test_reg_lists_1440.exe: TEST_LIBS += -lmsi -lshlwapi -lurlmon -lmsdmo -lmfplat -lstrmiids -lwbemuuid -luuid
 # i386: large-address-aware, as Rust links its programs (memory below 2 GiB first, as on Windows)
 $(BUILD)/tests/wave_1080_tokio_x86_namedpipe.exe: TEST_LIBS += $(if $(filter i386,$(ARCH)),-Xlinker --large-address-aware)
 $(BUILD)/tests/test_p7f1_seq_fuzz_core_1440.exe: tests/seq_fuzz/seq_fuzz_core.c tests/seq_fuzz/seq_fuzz_common.h | $(BUILD)/tests

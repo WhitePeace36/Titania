@@ -9436,4 +9436,5 @@ src/urlmon.cpp                ^test_reg_lists_1440\b
 src/util/reg_list.h           ^test_reg_lists_1440\b
 src/wmi.cpp                   ^test_reg_lists_1440\b
 src/registry.cpp              ^test_reg_lists_1440\b
+src/shlwapi_reg.cpp           ^test_reg_lists_1440\b
 tests/test_reg_lists_1440.c   ^test_reg_lists_1440\b

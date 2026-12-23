@@ -26,6 +26,7 @@
 #include <msiquery.h>
 #include <netfw.h>
 #include <ntsecapi.h>
+#include <shlwapi.h>
 #include <urlmon.h>
 #include <wbemcli.h>
 #include <wincrypt.h>
@@ -99,7 +100,7 @@ static void calm(void) { give(CALM, NULL, NULL, NULL, 0, 0); }
 /* runs the block until the others have made n changes (at most 1.5 s) or a run was wrong (it sets bad) */
 #define RUNS_N(place, n) { int runs = 0; int bad = 0; const char *pl = place; order->changes = 0; for (ULONGLONG stop = GetTickCount64() + 1500; !bad && (!runs || (order->changes < (n) && GetTickCount64() < stop)); runs++) {
 #define RUNS(place) RUNS_N(place, 800)
-#define END } calm(); if (bad) { printf("FAIL %s: wrong in run %d\n", pl, runs); fails++; } }
+#define END } calm(); if (!order->changes) { printf("FAIL %s: nothing changed meanwhile\n", pl); fails++; } if (bad) { printf("FAIL %s: wrong in run %d\n", pl, runs); fails++; } }
 
 static HKEY make(HKEY root, const WCHAR *path)
 {
@@ -138,21 +139,27 @@ static LONG set_access(HKEY root, const WCHAR *path, const WCHAR *sddl)
 }
 /* nobody may read a key for a while (the descriptor of Windows sweep156, "denied") */
 struct denied { HKEY k; BYTE old[2000]; };
-static void deny(struct denied *d, const WCHAR *path)
+static void deny_as(struct denied *d, const WCHAR *path, const WCHAR *sddl)
 {
     DWORD n = sizeof d->old; PSECURITY_DESCRIPTOR sd;
     CHECK(!RegOpenKeyExW(CU, path, 0, READ_CONTROL | WRITE_DAC, &d->k)); CHECK(!RegGetKeySecurity(d->k, DACL_SECURITY_INFORMATION, d->old, &n));
-    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(D;;0x19;;;WD)(A;;KA;;;WD)", SDDL_REVISION_1, &sd, NULL);
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL);
     CHECK(!RegSetKeySecurity(d->k, DACL_SECURITY_INFORMATION, sd)); LocalFree(sd);
 }
+static void deny(struct denied *d, const WCHAR *path) { deny_as(d, path, L"D:P(D;;0x19;;;WD)(A;;KA;;;WD)"); }
 static void allow(struct denied *d) { CHECK(!RegSetKeySecurity(d->k, DACL_SECURITY_INFORMATION, d->old)); RegCloseKey(d->k); }
-/* the tokens of that sweep's rows */
-enum { NORMAL, ANONYMOUS, RESTRICTED, IDENTIFICATION };
+/* the tokens of that sweep's rows, and one of Low integrity */
+enum { NORMAL, ANONYMOUS, RESTRICTED, IDENTIFICATION, LOW };
 static void become(int who)
 {
     HANDLE t, l; BYTE code[SECURITY_MAX_SID_SIZE]; SID_AND_ATTRIBUTES only = { code, 0 }; DWORD n = sizeof code;
     if (who == ANONYMOUS) CHECK(ImpersonateAnonymousToken(GetCurrentThread()));
     if (who == IDENTIFICATION) CHECK(ImpersonateSelf(SecurityIdentification));
+    if (who == LOW) {
+        SID low = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_LOW_RID } }; TOKEN_MANDATORY_LABEL label = { { &low, SE_GROUP_INTEGRITY } };
+        CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_ALL_ACCESS, TRUE, &t));
+        CHECK(SetTokenInformation(t, TokenIntegrityLevel, &label, sizeof label)); CloseHandle(t);
+    }
     if (who != RESTRICTED) return;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t));
     /* (the sweep's token had no restricting SID; Titania takes WRITE_RESTRICTED for nothing yet. RESTRICTED CODE may read the
@@ -242,19 +249,20 @@ static void zonemap(void)
     CHECK(!set_access(CU, DOM, ALLOWED));
     CHECK(ZONE(L"http://free.invalid/") == 3); CHECK(ZONE(L"http://den.invalid/") == 2);
     IInternetSecurityManager_Release(sm);
-    /* Win11 26100, sweep156 zone.MapUrlToZone.*: a mapped host, another one, localhost, a file. The first look-up of the map is made
+    /* Win11 26100, q1440.zone.MapUrlToZone.*: a mapped host, another one, localhost, a file. The first look-up of the map is made
      * with the row's rights, and it is the map of the process: the mapped host is known as such to every token */
     static const struct { const char *row; const WCHAR *key; int who; DWORD z[4]; } rows[] = {
         { "normal", NULL, NORMAL, { 2, 3, 1, 0 } }, { "domain_key_denied", IE L"\\ZoneMap\\Domains\\zone1440b.example", NORMAL, { 3, 3, 1, 0 } },
         { "Domains_denied", IE L"\\ZoneMap\\Domains", NORMAL, { 3, 3, 1, 0 } }, { "ZoneMap_denied", IE L"\\ZoneMap", NORMAL, { 3, 3, 3, 0 } },
         { "anonymous", NULL, ANONYMOUS, { ~0u, ~0u, ~0u, 0 } }, { "restricted_token", NULL, RESTRICTED, { 3, 3, 3, 0 } },
         { "identification_level", NULL, IDENTIFICATION, { ~0u, ~0u, ~0u, 0 } }, { "Zones_denied", IE L"\\Zones", NORMAL, { ~0u, 3, 1, 0 } },
-        { "normal again", NULL, NORMAL, { 2, 3, 1, 0 } } };
+        { "normal again", NULL, NORMAL, { 2, 3, 1, 0 } },
+        { "ZoneMap_write_denied", IE L"\\ZoneMap", NORMAL, { 3, 3, 3, 0 } }, { "low_integrity", NULL, LOW, { 3, 3, 3, 0 } } };
     static const WCHAR *const url[] = { L"http://zone1440b.example/", L"http://other1440.example/", L"http://localhost/", L"file:///C:/x.htm" };
     put_dword(CU, IE L"\\ZoneMap\\Domains\\zone1440b.example", L"http", 2);
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 11; i++) {
         struct denied d;
-        if (rows[i].key) deny(&d, rows[i].key);
+        if (rows[i].key) deny_as(&d, rows[i].key, i == 9 ? L"D:P(D;;0x6;;;WD)(A;;KA;;;WD)" : L"D:P(D;;0x19;;;WD)(A;;KA;;;WD)");
         CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK); RELOAD(); IInternetSecurityManager_Release(sm);
         become(rows[i].who);
         CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK);
@@ -263,9 +271,34 @@ static void zonemap(void)
             if (hr != want || z != rows[i].z[j]) { printf("FAIL zone.MapUrlToZone.%s: %ls gives %#lx, zone %ld\n", rows[i].row, url[j], hr, z); fails++; }
         }
         RevertToSelf();
+        /* q1440.zone.GetSecurityId.*, .ProcessUrlAction_1400.*, .MapUrlToZoneEx2.*: the policies and the zone of a mapped host need Zones;
+         * without the Internet Settings nothing has a security id */
+        RELOAD(); ZONE(L"http://load.invalid/"); become(rows[i].who);
+        for (int j = 0; j < 4; j++) {
+            BYTE id[200]; DWORD n = sizeof id, pol = 99, z2 = 99, ie = 99, fl = 99; WCHAR *mapped = (WCHAR *)L""; IInternetSecurityManagerEx2 *sm2 = NULL; IUri *uri = NULL;
+            HRESULT h1 = IInternetSecurityManager_GetSecurityId(sm, url[j], id, &n, 0), h2 = IInternetSecurityManager_ProcessUrlAction(sm, url[j], URLACTION_SCRIPT_RUN, (BYTE *)&pol, 4, NULL, 0, PUAF_NOUI, 0);
+            CHECK(CreateUri(url[j], 0, 0, &uri) == S_OK); CHECK(IInternetSecurityManager_QueryInterface(sm, &IID_IInternetSecurityManagerEx2, (void **)&sm2) == S_OK);
+            HRESULT h3 = IInternetSecurityManagerEx2_MapUrlToZoneEx2(sm2, uri, &z2, 0, &mapped, &fl);
+            IInternetSecurityManagerEx2_Release(sm2); IUri_Release(uri);
+            if (!h1) memcpy(&ie, id + n - 4, 4);
+            const DWORD want = rows[i].z[j]; const BOOL none = rows[i].who == ANONYMOUS || rows[i].who == IDENTIFICATION, no = none || i == 7;
+            const HRESULT w1 = none ? j == 3 ? E_UNEXPECTED : E_INVALIDARG : no && !j ? E_UNEXPECTED : S_OK, w2 = no ? j ? E_INVALIDARG : E_UNEXPECTED : S_OK, w3 = no && !j ? E_UNEXPECTED : S_OK;
+            if (h1 != w1 || ie != (w1 ? 99 : want) || (w1 && n != sizeof id) || h2 != w2 || pol != (no ? URLPOLICY_DISALLOW : 0) || h3 != w3 || z2 != want || mapped || fl != (want == ~0u ? 0 : 0x80000000)) {
+                printf("FAIL %s: %ls: GetSecurityId %#lx, zone %ld; ProcessUrlAction %#lx, %ld; MapUrlToZoneEx2 %#lx, zone %ld, %p, %#lx\n", rows[i].row, url[j], h1, ie, h2, pol, h3, z2, (void *)mapped, fl); fails++;
+            }
+        }
+        RevertToSelf();
         IInternetSecurityManager_Release(sm);
         if (rows[i].key) allow(&d);
     }
+    /* a thread that impersonates sees another token and a changed right at once */
+    struct denied d;
+    CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK); RELOAD();
+    CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(ZONE(url[0]) == 2 && ZONE(url[0]) == 2);
+    become(IDENTIFICATION); CHECK(ZONE(url[0]) == ~0u && ZONE(url[0]) == ~0u);
+    CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(ZONE(url[0]) == 2);
+    deny(&d, IE L"\\ZoneMap"); CHECK(ZONE(url[0]) == 3 && ZONE(url[2]) == 3); allow(&d); CHECK(ZONE(url[0]) == 2 && ZONE(url[2]) == 1);
+    RevertToSelf(); IInternetSecurityManager_Release(sm);
 }
 
 /* TreeSetNamedSecurityInfo: which subkeys it came to; "gonf" is deleted before its turn */
@@ -390,6 +423,140 @@ static void reg_rows(void)
     }
 }
 
+/* what is there: <values>v{ name=...}, a link not entered */
+static void tree(HKEY r, const WCHAR *p, char *o)
+{
+    HKEY k; DWORD n, v = 0, t = 0; WCHAR name[80];
+    if (RegOpenKeyExW(r, p, REG_OPTION_OPEN_LINK, KEY_READ, &k)) { strcat(o, "GONE"); return; }
+    if (!RegQueryValueExW(k, L"SymbolicLinkValue", NULL, &t, NULL, NULL) && t == REG_LINK) { strcat(o, "LINK"); RegCloseKey(k); return; }
+    RegQueryInfoKeyW(k, NULL, NULL, NULL, NULL, NULL, NULL, &v, NULL, NULL, NULL, NULL); sprintf(o + strlen(o), "%luv{", v);
+    for (DWORD i = 0; n = 80, !RegEnumKeyExW(k, i, name, &n, NULL, NULL, NULL, NULL); i++) { sprintf(o + strlen(o), " %ls=", name); tree(k, name, o); }
+    strcat(o, "}"); RegCloseKey(k);
+}
+/* the ways to delete a key; the answer */
+enum { REG, REG_VA, REG_M0, TREE, TREE_HANDLE, SHELL, KEY_, VALUE_M0, REG_TWICE, TREE_TWICE };
+static DWORD delete_by(int how, HKEY root, const char *root_name, const WCHAR *path)
+{
+    WCHAR line[300]; HKEY k; DWORD r = 99;
+    switch (how) {
+    case TREE: return RegDeleteTreeW(root, path);
+    case TREE_TWICE: RegDeleteTreeW(root, path); return RegDeleteTreeW(root, path);
+    case SHELL: return SHDeleteKeyW(root, path);
+    case KEY_: return RegDeleteKeyW(root, path);
+    case TREE_HANDLE: case VALUE_M0:
+        if (!RegOpenKeyExW(root, path, 0, KEY_ALL_ACCESS, &k)) { r = how == VALUE_M0 ? RegDeleteValueW(k, L"m0") : RegDeleteTreeW(k, NULL); RegCloseKey(k); }
+        return r;
+    }
+    swprintf(line, 300, L"reg.exe delete \"%hs\\%ls\" /f%ls", root_name, path, how == REG_VA ? L" /va" : how == REG_M0 ? L" /v m0" : L"");
+    if (how == REG_TWICE) end(start(line));
+    return end(start(line));
+}
+
+/* Win11 26100, q1440.hkcr.*: every single delete takes the user's key or value if there is one, else the machine's */
+#define CLS L"Software\\Classes\\w1440cls"
+static void classes_rows(void)
+{
+#define PART "ERROR: Delete request is partially completed."
+#define U0 "2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}}"
+#define M0 "2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}"
+    static const struct { const char *row; int how; const WCHAR *sub; int in; DWORD ret; const char *user, *machine; } rows[] = {   /* in: 1 the user's, 2 the machine's, 4 its uonly refuses, 8 its monly refuses */
+        { "reg_delete.both", REG, L"", 3, 0, "GONE", "2v{ both=0v{}}" }, { "reg_delete.both.both", REG, L"\\both", 3, 0, "2v{ uonly=0v{ u=1v{}}}", "2v{ both=0v{} monly=0v{ m=1v{}}}" },
+        { "reg_delete.monly.both", REG, L"\\monly", 3, 0, U0, "2v{ both=0v{ mb=1v{}}}" }, { "reg_delete.uonly.both", REG, L"\\uonly", 3, 0, "2v{ both=0v{ ub=1v{}}}", M0 },
+        { "reg_delete_va.both", REG_VA, L"", 3, 0, "0v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}}", "1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}" }, { "reg_delete_v_m0.both", REG_M0, L"", 3, 0, U0, "1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}" },
+        { "RegDeleteTreeW_by_name.both", TREE, L"", 3, 0, "GONE", "2v{}" }, { "RegDeleteTreeW_of_the_handle.both", TREE_HANDLE, L"", 3, 0, "0v{}", "0v{}" },
+        { "SHDeleteKeyW.both", SHELL, L"", 3, 0, "GONE", "2v{ both=0v{}}" }, { "RegDeleteKeyW.both.both", KEY_, L"\\both", 3, 5, U0, M0 }, { "RegDeleteKeyW.monly.both", KEY_, L"\\monly", 3, 5, U0, M0 },
+        { "RegDeleteValueW.m0.both", VALUE_M0, L"", 3, 0, U0, "1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}" }, { "reg_delete_twice.both", REG_TWICE, L"", 3, 0, "GONE", "GONE" }, { "RegDeleteTreeW_twice.both", TREE_TWICE, L"", 3, 0, "GONE", "GONE" },
+        { "reg_delete.both.HKCU_subkey_refused", REG, L"", 7, 1, "2v{ uonly=0v{ u=1v{}}}", "2v{ both=0v{}}" }, { "RegDeleteTreeW_by_name.both.HKCU_subkey_refused", TREE, L"", 7, 5, "2v{ uonly=0v{ u=1v{}}}", "2v{}" },
+        { "RegDeleteTreeW_of_the_handle.both.HKCU_subkey_refused", TREE_HANDLE, L"", 7, 5, "2v{ uonly=0v{ u=1v{}}}", "2v{}" }, { "SHDeleteKeyW.both.HKCU_subkey_refused", SHELL, L"", 7, 5, "2v{ uonly=0v{ u=1v{}}}", "2v{ both=0v{}}" },
+        { "reg_delete.both.HKLM_subkey_refused", REG, L"", 11, 1, "2v{}", "2v{ both=0v{} monly=0v{ m=1v{}}}" }, { "RegDeleteTreeW_by_name.both.HKLM_subkey_refused", TREE, L"", 11, 5, "2v{ uonly=0v{ u=1v{}}}", "2v{ monly=0v{ m=1v{}}}" },
+        { "RegDeleteTreeW_of_the_handle.both.HKLM_subkey_refused", TREE_HANDLE, L"", 11, 5, "2v{ uonly=0v{ u=1v{}}}", "2v{ monly=0v{ m=1v{}}}" }, { "SHDeleteKeyW.both.HKLM_subkey_refused", SHELL, L"", 11, 0, "GONE", "2v{ both=0v{} monly=0v{ m=1v{}}}" },
+        { "reg_delete.HKCU_only", REG, L"", 1, 0, "GONE", "GONE" }, { "RegDeleteTreeW_of_the_handle.HKCU_only", TREE_HANDLE, L"", 1, 0, "0v{}", "GONE" }, { "reg_delete.uonly.HKLM_only", REG, L"\\uonly", 2, 1, "GONE", M0 },
+        { "reg_delete.HKLM_only", REG, L"", 2, 0, "GONE", "GONE" }, { "SHDeleteKeyW.HKLM_only", SHELL, L"", 2, 0, "GONE", "GONE" }, { "RegDeleteValueW.m0.HKLM_only", VALUE_M0, L"", 2, 0, "GONE", "1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}" } };
+    for (int i = 0; i < (int)(sizeof rows / sizeof *rows); i++) {
+        const int in = rows[i].in; char user[600] = "", machine[600] = ""; WCHAR path[100];
+        if (in & 1) { put_text(CU, CLS, L"v0", L"x"); put_text(CU, CLS, L"u0", L"u"); put_text(CU, CLS L"\\both\\ub", L"v0", L"x"); put_text(CU, CLS L"\\uonly\\u", L"v0", L"x"); }
+        if (in & 2) { put_text(LM, CLS, L"v0", L"x"); put_text(LM, CLS, L"m0", L"m"); put_text(LM, CLS L"\\both\\mb", L"v0", L"x"); put_text(LM, CLS L"\\monly\\m", L"v0", L"x"); }
+        if (in & 4) CHECK(!set_access(CU, CLS L"\\uonly", DENIED));
+        if (in & 8) CHECK(!set_access(LM, CLS L"\\monly", DENIED));
+        swprintf(path, 100, L"w1440cls%ls", rows[i].sub);
+        DWORD r = delete_by(rows[i].how, HKEY_CLASSES_ROOT, "HKCR", path);
+        if (rows[i].how <= REG_M0) CHECK(!(in & 12) == !strstr(out, PART));
+        if (in & 4) CHECK(!set_access(CU, CLS L"\\uonly", ALLOWED));
+        if (in & 8) CHECK(!set_access(LM, CLS L"\\monly", ALLOWED));
+        tree(CU, CLS, user); tree(LM, CLS, machine);
+        if (r != rows[i].ret || strcmp(user, rows[i].user) || strcmp(machine, rows[i].machine)) { printf("FAIL hkcr.%s: %lu, HKCU=%s HKLM=%s\n", rows[i].row, r, user, machine); fails++; }
+        RegDeleteTreeW(CU, CLS); RegDeleteTreeW(LM, CLS);
+    }
+}
+
+/* A link in the tree goes and what it leads to stays, on purpose not as on Windows, which destroys it or never ends (q1440.regdel.*.link_*);
+ * without a link as recorded (*.refused_subkey, *.no_link) */
+#define DEL L"SYSTEM\\W1440del"
+static void put_link(const WCHAR *path, const WCHAR *to)
+{
+    HKEY k = NULL;
+    CHECK(!RegCreateKeyExW(LM, path, 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL));
+    CHECK(!RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)to, (DWORD)wcslen(to) * 2)); RegCloseKey(k);
+}
+static void link_rows(void)
+{
+#define OUT_ " out=0v{ s1=0v{ deep=1v{}} s2=1v{}}"
+    static const struct { const char *name; int how; } by[] = { { "reg_delete", REG }, { "RegDeleteTreeW_by_name", TREE }, { "RegDeleteTreeW_of_the_handle", TREE_HANDLE }, { "SHDeleteKeyW", SHELL }, { "RegDeleteKeyW", KEY_ } };
+    static const struct { const char *row; const WCHAR *link, *to; int refused; } in[] = { { "no_link", NULL, NULL, 0 }, { "link_to_a_key_outside", L"\\t\\m", L"\\out", 0 }, { "link_to_the_tree_itself", L"\\t\\m", L"\\t", 0 }, { "link_to_the_parent", L"\\t\\m", L"", 0 },
+        { "link_to_nothing", L"\\t\\m", L"\\none", 0 }, { "link_two_levels_down", L"\\t\\a\\m", L"\\out", 0 }, { "refused_subkey", NULL, NULL, 1 }, { "link_and_a_refused_subkey", L"\\t\\m", L"\\out", 1 } };
+    for (int i = 0; i < 40; i++) {
+        const int how = by[i % 5].how, c = i / 5, refused = in[c].refused; char is[600] = "", want[600]; WCHAR a[100], b[200];
+        put_text(LM, DEL L"\\out\\s1\\deep", L"v", L"x"); put_text(LM, DEL L"\\out\\s2", L"v", L"x");
+        put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x");
+        if (in[c].link) { swprintf(a, 100, DEL L"%ls", in[c].link); swprintf(b, 200, L"\\Registry\\Machine\\" DEL L"%ls", in[c].to); put_link(a, b); }
+        if (refused) { put_text(LM, DEL L"\\t\\n\\in", L"v", L"x"); CHECK(!set_access(LM, DEL L"\\t\\n", DENIED)); }
+        DWORD r = delete_by(how, LM, "HKLM", DEL L"\\t"), ret = how == KEY_ || (refused && how != REG) ? 5 : refused;
+        if (refused) CHECK(!set_access(LM, DEL L"\\t\\n", ALLOWED));
+        tree(LM, DEL, is);
+        if (how == KEY_) sprintf(want, "0v{" OUT_ " t=1v{ a=0v{%s x=1v{}}%s%s z=1v{}}}", c == 5 ? " m=LINK" : "", in[c].link && c != 5 ? " m=LINK" : "", refused ? " n=0v{ in=1v{}}" : "");
+        else sprintf(want, "0v{" OUT_ "%s}", !refused ? how == TREE_HANDLE ? " t=0v{}" : "" : how == TREE || how == TREE_HANDLE ? " t=1v{ n=0v{ in=1v{}} z=1v{}}" : " t=1v{ n=0v{ in=1v{}}}");
+        if (r != ret || strcmp(is, want)) { printf("FAIL regdel.%s.%s: %lu, %s\n", by[i % 5].name, in[c].row, r, is); fails++; }
+        RegDeleteTreeW(LM, DEL);
+    }
+    /* the refused key two levels down: the keys above it stay */
+    for (int i = 0; i < 4; i++) {
+        char is[600] = "";
+        put_text(LM, DEL L"\\t\\n\\in", L"v", L"x"); put_text(LM, DEL L"\\t\\n\\jn\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x"); CHECK(!set_access(LM, DEL L"\\t\\n\\in", DENIED));
+        CHECK(delete_by(by[i].how, LM, "HKLM", DEL L"\\t") == (i ? 5 : 1)); CHECK(!set_access(LM, DEL L"\\t\\n\\in", ALLOWED));
+        tree(LM, DEL, is); CHECK(!strcmp(is, i == 1 || i == 2 ? "0v{ t=0v{ n=0v{ in=1v{} jn=0v{ x=1v{}}} z=1v{}}}" : "0v{ t=0v{ n=0v{ in=1v{}}}}"));
+        RegDeleteTreeW(LM, DEL);
+    }
+    /* the named key itself may be a link: it stays, and what it leads to goes (*_of_the_link, as on Windows) */
+    for (int i = 0; i < 2; i++) {
+        char is[600] = "";
+        put_text(LM, DEL L"\\out\\s1\\deep", L"v", L"x"); RegCloseKey(make(LM, DEL L"\\t")); put_link(DEL L"\\t\\m", L"\\Registry\\Machine\\" DEL L"\\out");
+        CHECK(!delete_by(i ? TREE : REG, LM, "HKLM", DEL L"\\t\\m")); tree(LM, DEL, is); CHECK(!strcmp(is, "0v{ t=0v{ m=LINK}}"));
+        RegDeleteTreeW(LM, DEL);
+    }
+    /* reg copy /s: a link's keys are copied, one that leads to nothing ends the copy (reg_copy.link_*) */
+    for (int i = 0; i < 2; i++) {
+        char is[600] = "";
+        put_text(LM, DEL L"\\out\\s1", L"v", L"x"); put_text(LM, DEL L"\\t\\a", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x"); put_link(DEL L"\\t\\m", i ? L"\\Registry\\Machine\\" DEL L"\\none" : L"\\Registry\\Machine\\" DEL L"\\out");
+        CHECK(end(start(L"reg copy HKLM\\" DEL L"\\t HKLM\\" DEL L"\\c /s /f")) == (DWORD)i); CHECK(!i == !strstr(out, "ERROR: The system was unable to find the specified registry key or value."));
+        tree(LM, DEL L"\\c", is); CHECK(!strcmp(is, i ? "0v{ a=1v{}}" : "0v{ a=1v{} m=0v{ s1=1v{}} z=1v{}}"));
+        RegDeleteTreeW(LM, DEL);
+    }
+    /* RegCopyTreeW ends at a link and at a key that refuses (RegCopyTreeW.link_to_a_key_outside, .link_to_nothing, .link_two_levels_down, .refused_subkey) */
+    for (int i = 0; i < 4; i++) {
+        static const char *const want[] = { "1v{ a=0v{ x=1v{}}}", "1v{ a=0v{ x=1v{}}}", "1v{ a=0v{}}", "1v{ a=0v{ x=1v{}}}" };
+        HKEY from = NULL, to = make(LM, DEL L"\\c"); char is[600] = "";
+        put_text(LM, DEL L"\\out\\s1", L"v", L"x"); put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x");
+        if (i < 3) put_link(i == 2 ? DEL L"\\t\\a\\m" : DEL L"\\t\\m", i == 1 ? L"\\Registry\\Machine\\" DEL L"\\none" : L"\\Registry\\Machine\\" DEL L"\\out");
+        else { put_text(LM, DEL L"\\t\\n\\in", L"v", L"x"); CHECK(!set_access(LM, DEL L"\\t\\n", DENIED)); }
+        CHECK(!RegOpenKeyExW(LM, DEL L"\\t", 0, KEY_READ, &from)); CHECK(RegCopyTreeW(from, NULL, to) == (i < 3 ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED));
+        RegCloseKey(from); RegCloseKey(to); if (i == 3) CHECK(!set_access(LM, DEL L"\\t\\n", ALLOWED));
+        tree(LM, DEL L"\\c", is); if (strcmp(is, want[i])) { printf("FAIL RegCopyTreeW %d: %s\n", i, is); fails++; }
+        RegDeleteTreeW(LM, DEL);
+    }
+    HKEY k;   /* the closing backslash changes nothing */
+    CHECK(!RegOpenKeyExW(LM, L"SAM\\", 0, KEY_READ, &k)); RegCloseKey(k); CHECK(RegOpenKeyExW(LM, L"SAM\\SAM\\", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
+}
+
 static void delete_va(void) { CHECK(!RegDeleteKeyW(CU, BASE L"\\va")); }
 #define KEY "HKCU\\Software\\W1440\\"
 #define T(s) L"C:\\windows\\temp\\w1440" s
@@ -485,6 +652,7 @@ static void regexe(void)
     CHECK(end(start(L"reg query HKCR")) == 1);
     CHECK(!set_access(HKEY_CLASSES_ROOT, NULL, ALLOWED));
     reg_rows();
+    classes_rows(); link_rows();
 }
 
 /* ---- Windows Installer */
@@ -497,7 +665,7 @@ static void sql(MSIHANDLE db, const char *q)
     MsiCloseHandle(v);
 }
 #define OLD "{11111440-0000-0000-0000-0000000000AA}"   /* the upgrade code */
-enum { ROLLBACK, SERVICE, APPEND };   /* deletes HKCU\Software\W1440\msi and fails; deletes a service; adds to a list and a variable */
+enum { ROLLBACK, SERVICE, APPEND, APPEND_OFTEN };   /* deletes HKCU\Software\W1440\msi and fails; deletes a service; adds to a list and a variable */
 static void build_package(const char *file, int kind)
 {
     MSIHANDLE db, si;
@@ -528,11 +696,14 @@ static void build_package(const char *file, int kind)
         sql(db, "INSERT INTO `ServiceControl` (`ServiceControl`, `Name`, `Event`, `Wait`, `Component_`) VALUES ('s', 'W1440svc', 8, 1, 'C')");
         sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('DeleteServices', 2000)");
     }
-    if (kind == APPEND) {
+    if (kind >= APPEND) {
         sql(db, "CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL LOCALIZABLE, `Name` CHAR(255) LOCALIZABLE, `Value` CHAR(0) LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)");
         sql(db, "CREATE TABLE `Environment` (`Environment` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL LOCALIZABLE, `Value` CHAR(255) LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Environment`)");
-        sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('a', 1, 'Software\\W1440\\add', 'list', '[~]new', 'C')");
-        sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('e', '=-W1440VAR', '[~];new', 'C')");
+        for (int i = 0; i < (kind == APPEND ? 1 : 2000); i++) {
+            char q[300];
+            snprintf(q, 300, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('a%d', 1, 'Software\\W1440\\%s', 'list', '[~]new', 'C')", i, kind == APPEND ? "add" : "grow"); sql(db, q);
+            snprintf(q, 300, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('e%d', '=-%s', '[~];new%.0d', 'C')", i, kind == APPEND ? "W1440VAR" : "W1440GROW", i); sql(db, q);
+        }
         sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('WriteEnvironmentStrings', 5200)");
         sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('WriteRegistryValues', 5300)");
     }
@@ -550,10 +721,29 @@ static BOOL is_value(HKEY root, const WCHAR *path, const WCHAR *name, const WCHA
     WCHAR b[100]; DWORD n = sizeof b;
     return !RegGetValueW(root, path, name, RRF_RT_ANY, NULL, b, &n) && n == chars * 2 && !memcmp(b, v, n);
 }
+/* a value that the installer only adds to: short, then at once long, and still the old one with something added? */
+struct grow { const WCHAR *path, *name; DWORD type; volatile LONG stop, changes, lost; };
+static DWORD WINAPI grow(void *arg)
+{
+    struct grow *g = arg; WCHAR b[300], back[4000]; LARGE_INTEGER f, t, u; HKEY k = make(CU, g->path);
+    for (int i = 0; i < 300; i++) b[i] = 'x';
+    memcpy(b, L"old", 8);
+    if (g->type == REG_SZ) b[3] = ';';
+    QueryPerformanceFrequency(&f);
+    while (!g->stop) {
+        DWORD n = sizeof back;
+        if (!RegQueryValueExW(k, g->name, NULL, NULL, (BYTE *)back, &n) && memcmp(back, L"old", 6)) g->lost++;
+        RegSetValueExW(k, g->name, 0, g->type, (const BYTE *)b, 200); RegSetValueExW(k, g->name, 0, g->type, (const BYTE *)b, 600);
+        g->changes++;
+        QueryPerformanceCounter(&t); do QueryPerformanceCounter(&u); while (u.QuadPart - t.QuadPart < f.QuadPart / 50000);
+    }
+    RegCloseKey(k);
+    return 0;
+}
 static void msi_unreadable(void)
 {
     static const char SVC[] = "C:\\windows\\temp\\w1440s.msi", ADD[] = "C:\\windows\\temp\\w1440t.msi";
-    HKEY k; SC_HANDLE scm, s;
+    HKEY k; SC_HANDLE scm, s; UINT r;
     /* a service is deleted, also when a key below it is the system's alone */
 #define SVCKEY L"SYSTEM\\CurrentControlSet\\Services\\W1440svc"
     build_package(SVC, SERVICE);
@@ -578,11 +768,20 @@ static void msi_unreadable(void)
     CHECK(MsiInstallProductA(ADD, NULL) == ERROR_SUCCESS);
     CHECK(is_value(CU, BASE L"\\add", L"list", L"old\0new\0", 9)); CHECK(is_value(CU, L"Environment", L"W1440VAR", L"old;new", 8));
 
+    /* ... also while they grow (their size is asked for, then they are read) */
+    build_package(ADD, APPEND_OFTEN);
+    k = make(CU, BASE L"\\grow"); CHECK(!RegSetValueExW(k, L"list", 0, REG_MULTI_SZ, (const BYTE *)L"old\0", 10)); RegCloseKey(k); put_text(CU, L"Environment", L"W1440GROW", L"old");
+    static struct grow g[2] = { { BASE L"\\grow", L"list", REG_MULTI_SZ }, { L"Environment", L"W1440GROW", REG_SZ } };
+    HANDLE t[2] = { CreateThread(NULL, 0, grow, &g[0], 0, NULL), CreateThread(NULL, 0, grow, &g[1], 0, NULL) };
+    CHECK(MsiInstallProductA(ADD, NULL) == ERROR_SUCCESS);
+    g[0].stop = g[1].stop = 1; WaitForMultipleObjects(2, t, TRUE, INFINITE);
+    CHECK(g[0].changes > 100 && !g[0].lost); CHECK(g[1].changes > 100 && !g[1].lost);
+
     /* the list of sources */
 #define SOURCES L"Software\\Classes\\Installer\\Products\\04411111000000000000000000BB0000\\SourceList"
     put_text(LM, SOURCES L"\\Net", L"1", L"\\\\old\\one\\");
     CHECK(!set_access(LM, SOURCES L"\\Net", UNREADABLE));
-    UINT r = MsiSourceListAddSourceExW(L"{11111440-0000-0000-0000-000000BB0000}", NULL, MSIINSTALLCONTEXT_MACHINE, MSISOURCETYPE_NETWORK, L"\\\\new\\one\\", 0);
+    r = MsiSourceListAddSourceExW(L"{11111440-0000-0000-0000-000000BB0000}", NULL, MSIINSTALLCONTEXT_MACHINE, MSISOURCETYPE_NETWORK, L"\\\\new\\one\\", 0);
     CHECK(!set_access(LM, SOURCES L"\\Net", ALLOWED));
     CHECK(is_value(LM, SOURCES L"\\Net", L"1", L"\\\\old\\one\\", 11));
     CHECK(r == ERROR_SUCCESS ? is_value(LM, SOURCES L"\\Net", L"2", L"\\\\new\\one\\", 11) : r == ERROR_ACCESS_DENIED);
@@ -643,8 +842,9 @@ static BOOL WINAPI store_cb(const void *name, DWORD flags, PCERT_SYSTEM_STORE_IN
 }
 static BOOL WINAPI physical_cb(const void *sys, DWORD flags, LPCWSTR name, PCERT_PHYSICAL_STORE_INFO info, void *res, void *arg)
 {
-    (void)sys; (void)flags; (void)info; (void)res; (void)arg;
+    (void)sys; (void)flags; (void)res; (void)arg;
     if (name[0] == 'p') see(_wtoi(name + 1));
+    if (name[0] == 'o') { const char *p = info->pszOpenStoreProvider; seen[_wtoi(name + 1)] = HIWORD(p) && strspn(p, "o") == strlen(p) ? (BYTE)strlen(p) : 99; }
     return TRUE;
 }
 static int keyid_wrong; static WORD keyid_run;
@@ -683,6 +883,13 @@ static void crypt(void)
     memset(seen, 0, 60);
     CHECK(CertEnumPhysicalStore(L"Phys1440", CERT_SYSTEM_STORE_CURRENT_USER, NULL, physical_cb)); CHECK(missing(60) == 60);
     CHECK(!set_access(CU, CERTS L"\\Phys1440\\PhysicalStores", ALLOWED));
+
+    /* texts of an odd number of bytes: read to their end and no further */
+    static const DWORD odd[] = { 3, 23, 27, 39 }; static BYTE provider[40];
+    for (int i = 0; i < 40; i++) provider[i] = i % 2 ? 0 : 'o';
+    for (int i = 0; i < 4; i++) { swprintf(b, 400, CERTS L"\\Odd1440\\PhysicalStores\\o%d", i); HKEY k = make(CU, b); CHECK(!RegSetValueExW(k, L"OpenStoreProvider", 0, REG_SZ, provider, odd[i])); RegCloseKey(k); }
+    memset(seen, 0, 60); CHECK(CertEnumPhysicalStore(L"Odd1440", CERT_SYSTEM_STORE_CURRENT_USER, NULL, physical_cb));
+    for (int i = 0; i < 4; i++) if (seen[i] != (odd[i] + 1) / 2) { printf("FAIL OpenStoreProvider of %lu bytes gives %d characters\n", odd[i], seen[i]); fails++; }
 
     /* key identifiers: read once each, so every run makes new ones */
     storm(CU, CERTS L"\\Keys", L"0A0%d");
