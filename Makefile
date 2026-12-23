@@ -213,8 +213,9 @@ $(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS) $(HOSTLIB_FILES)
 	python3 gen/gen_hostlibs.py $@ $(ARCH) nm $(HOSTLIB_FILES) -- $(OBJS)
 $(BUILD)/hostlibs_stubs.o: $(BUILD)/hostlibs_stubs.S
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
-$(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL) $(DEPS_XKB)
+$(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL) $(DEPS_XKB) gen/sort_peek_table.py
 	$(CXX) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+	python3 -I gen/sort_peek_table.py $@.tmp
 	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks
 	@# (spawn.cpp's exit monitor, kuser, iocp) fail to start once it grows too far (a 16 KiB
 	@# thread_local table, the GIF decoder's LZW codes, made every wait on a child process hang)
