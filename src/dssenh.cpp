@@ -833,7 +833,7 @@ static std::string dss_acp_to_u8(const char *s, size_t len)
 static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContainer, DWORD dwFlags, const cp_vtable_a *pVTable)
 {
     bool del = (dwFlags & CRYPT_DELETEKEYSET_) != 0;
-    if ((!del || phProv) && (!phProv || !tt_mem_writable(phProv, sizeof(ULONG_PTR))))
+    if (!phProv || !tt_mem_writable(phProv, sizeof(ULONG_PTR)))   /* (recorded: also with CRYPT_DELETEKEYSET) */
         return fail(ERROR_INVALID_PARAMETER);
 
     if (dwFlags & ~(CRYPT_VERIFYCONTEXT_ | CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_ | CRYPT_MACHINE_KEYSET_ | CRYPT_SILENT_))

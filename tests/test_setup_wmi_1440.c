@@ -99,6 +99,38 @@ static void update_inis(void)
     CHECK(!RegGetValueA(HKEY_CURRENT_USER, KEY "\\hinf", "v", RRF_RT_REG_BINARY, NULL, v, &n) && n == 2 && v[0] == 0 && v[1] == 2);
 }
 
+static const char *reg(HKEY root, const char *key, const char *name, DWORD view);
+/* a line that fails does not keep the rest of the section from being done; the first error is the answer */
+static void after_a_failure(void)
+{
+    HKEY k; BYTE v[4]; DWORD n = sizeof v;
+    text(T "\\a.ini", "[S]\r\nk=1\r\n");
+    CHECK(!install(HEAD "[I]\nUpdateInis=U\nIni2Reg=R\nAddReg=A\nBitReg=B\n[U]\nZ:\\tmp\\w1440.ini,S,,\"a=1\"\n%24%\\w1440setup\\a.ini,S,,\"after=1\"\n"
+        "[R]\n%24%\\w1440setup\\a.ini,S,k,HKNO," KEY "\\after\n%24%\\w1440setup\\a.ini,S,k,HKCU," KEY "\\after2\n"
+        "[A]\nHKCU," KEY "\\after,v,,yes\nHKCU," KEY "\\after,b,1,00\n[B]\nHKCU," KEY "\\after,b,1,1,9\nHKCU," KEY "\\after,b,1,4,0\n",
+        SPINST_INIFILES | SPINST_INI2REG | SPINST_REGISTRY | SPINST_BITREG) && GetLastError() == ERROR_ACCESS_DENIED);
+    INI("S", "after", "1");
+    CHECK(!strcmp(reg(HKEY_CURRENT_USER, KEY "\\after2", "k", 0), "1") && !strcmp(reg(HKEY_CURRENT_USER, KEY "\\after", "v", 0), "yes"));
+    CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, KEY "\\after", 0, KEY_READ, &k) && !RegQueryValueExA(k, "b", NULL, NULL, v, &n) && v[0] == 4); RegCloseKey(k);
+}
+/* what a line does not name stays: other lines of a key with several, remarks, blank lines */
+static void nothing_lost(void)
+{
+    static const char rem[] = "[Rem]\r\n; first\r\n\r\ndevice=a\r\ndevice=b\r\n; mid\r\nk=2\r\n";
+    char b[1000]; DWORD n; HANDLE h;
+    text(T "\\a.ini", "[E]\r\ndevice=a.386\r\ndevice=b.386\r\ndevice=c.386\r\n[E2]\r\ndevice=a.386\r\ndevice=b.386\r\ndevice=c.386\r\n"
+                      "[Rem]\r\n; first\r\n\r\ndevice=a\r\ndevice=b\r\n; mid\r\nk=1\r\n");
+    CHECK(install(HEAD "[I]\nUpdateInis=U\n[U]\n%24%\\w1440setup\\a.ini,E,\"device=a.386\",\"device=n.386\"\n"
+        "%24%\\w1440setup\\a.ini,E2,\"device=a.386\"\n%24%\\w1440setup\\a.ini,Rem,\"k=1\",\"k=2\"\n", SPINST_INIFILES));
+    n = GetPrivateProfileSectionA("E", b, sizeof b, T "\\a.ini");
+    CHECK(n == 39 && !memcmp(b, "device=n.386\0device=b.386\0device=c.386\0", 40));
+    n = GetPrivateProfileSectionA("E2", b, sizeof b, T "\\a.ini");
+    CHECK(n == 26 && !memcmp(b, "device=b.386\0device=c.386\0", 27));
+    h = CreateFileA(T "\\a.ini", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(ReadFile(h, b, sizeof b - 1, &n, NULL)); CloseHandle(h); b[n] = 0;
+    CHECK(strstr(b, rem));
+}
+
 static const char *reg(HKEY root, const char *key, const char *name, DWORD view)
 {
     static char b[200]; DWORD n = sizeof b, t = 0; HKEY k;
@@ -124,6 +156,13 @@ static void ini2reg(void)
     INI("R", "name", "quoted value"); INI("R", "n", "-"); INI("Whole", "a", "-"); INI("Whole", "b", "-");
     INI("Old", "v", "new");   /* what was not moved is not deleted */
     INI("Over", "v", "new");
+    /* a file outside drive_c is read, but nothing is deleted from it */
+    text("Z:\\tmp\\w1440r.ini", "[R]\r\nv=out\r\n");
+    CHECK(install(HEAD "[I]\nIni2Reg=R\n[R]\nZ:\\tmp\\w1440r.ini,R,v,HKCU," KEY "\\out\n", SPINST_INI2REG));
+    CHECK(!strcmp(reg(HKEY_CURRENT_USER, KEY "\\out", "v", 0), "out"));
+    CHECK(!install(HEAD "[I]\nIni2Reg=R\n[R]\nZ:\\tmp\\w1440r.ini,R,v,HKCU," KEY "\\out2,1\n", SPINST_INI2REG) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(GetPrivateProfileIntA("R", "v", 7, "Z:\\tmp\\w1440r.ini") == 0);   /* ("out": still there) */
+    DeleteFileA("Z:\\tmp\\w1440r.ini");
 }
 
 static void bitreg(void)
@@ -203,6 +242,10 @@ static void profile_items(void)
     CHECK(IPersistFile_Load(pf, w, STGM_READ) == S_OK);
     b[0] = 0; CHECK(IShellLinkW_GetWorkingDirectory(sl, b, MAX_PATH) == S_OK && !_wcsicmp(b, L"" T));
     CHECK(install(HEAD "[I]\nProfileItems=P\n[P]\nName=W1440 all,2\n", SPINST_PROFILEITEMS) && GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES);
+    /* FLG_PROFITEM_CSIDL: below the folder of the third field */
+    CHECK(install(HEAD "[I]\nProfileItems=P\n[P]\nName=W1440 menu,8,0x0b\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
+    SHGetFolderPathW(NULL, CSIDL_STARTMENU, NULL, 0, w); wcscat(w, L"\\W1440 menu.lnk");
+    CHECK(GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES);
     /* a name never leads out of the start menu */
     CHECK(!install(HEAD "[I]\nProfileItems=P\n[P]\nName=\"..\\w1440evil\",1\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
     CHECK(!install(HEAD "[I]\nProfileItems=P\n[P]\nName=w1440evil,1\nSubDir=\"..\\..\"\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
@@ -223,10 +266,15 @@ static void verify_inf(void)
     V(L"" T "\\none.inf", ERROR_FILE_NOT_FOUND); V(L"q1440none.inf", ERROR_FILE_NOT_FOUND); V(NULL, ERROR_INVALID_PARAMETER);
     V(L"" T "\\t.txt", 0xE0000100); V(L"" T "\\u.inf", ERROR_INVALID_PARAMETER); V(L"" T, 0xE0000003);
     CHECK(!SetupVerifyInfFileA(T "\\none.inf", NULL, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
-    /* a catalog that is none */
-    text(T "\\c.inf", "[Version]\r\nSignature=\"$Windows NT$\"\r\nCatalogFile=c.cat\r\n");
+    /* an INF that names a catalog, before and after SetupCopyOEMInf, as an installer asks (row SWR-8: the catalog itself is not looked at) */
+    char oem[MAX_PATH];
     text(T "\\c.cat", "no catalog");
-    CHECK(!SetupVerifyInfFileW(L"" T "\\c.inf", NULL, &si));
+    for (int i = 0; i < 2; i++) {
+        text(T "\\c.inf", i ? HEAD "CatalogFile.NTamd64=c.cat\n; two\n" : HEAD "CatalogFile=c.cat\n");
+        CHECK(SetupVerifyInfFileA(T "\\c.inf", NULL, NULL));
+        CHECK(SetupCopyOEMInfA(T "\\c.inf", NULL, SPOST_NONE, 0, oem, sizeof oem, NULL, NULL));
+        CHECK(SetupVerifyInfFileA(oem, NULL, NULL));
+    }
 }
 
 static void queue_flags(void)
@@ -259,6 +307,9 @@ static void views(void)
     CHECK(!strcmp(reg(LM, KEY, "v", KEY_WOW64_32KEY), "32")); CHECK(!strcmp(reg(LM, KEY, "v", KEY_WOW64_64KEY), "64"));
     CHECK(install(HEAD "[I]\nBitReg=B\n[B]\nHKLM," KEY ",bits,0x4001,0x10,0\n", SPINST_BITREG));
     CHECK(!RegOpenKeyExA(LM, KEY, 0, KEY_READ | KEY_WOW64_32KEY, &k) && !RegQueryValueExA(k, "bits", NULL, NULL, v, &n) && v[0] == 0x10); RegCloseKey(k);
+    text(T "\\a.ini", "[S]\r\nv=32\r\n[S2]\r\nv=64\r\n");
+    CHECK(install(HEAD "[I]\nIni2Reg=R\n[R]\n%24%\\w1440setup\\a.ini,S,v,HKLM," KEY "\\i2r,0x4000\n%24%\\w1440setup\\a.ini,S2,v,HKLM," KEY "\\i2r,0x1000\n", SPINST_INI2REG));
+    CHECK(!strcmp(reg(LM, KEY "\\i2r", "v", KEY_WOW64_32KEY), "32")); CHECK(!strcmp(reg(LM, KEY "\\i2r", "v", KEY_WOW64_64KEY), "64"));
     CHECK(install(HEAD "[I]\nDelReg=D\n[D]\nHKLM," KEY ",v,0x4000\nHKLM," KEY "\\tree,,0x6000\n", SPINST_REGISTRY));
     CHECK(!strcmp(reg(LM, KEY, "v", KEY_WOW64_32KEY), "-")); CHECK(!strcmp(reg(LM, KEY, "v", KEY_WOW64_64KEY), "64"));
     CHECK(RegOpenKeyExA(LM, KEY "\\tree", 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_FILE_NOT_FOUND);
@@ -384,7 +435,7 @@ int main(void)
     need_own_prefix();
     CoInitialize(NULL);
     CreateDirectoryA(T, NULL);
-    update_inis(); ini2reg(); bitreg(); copyinf(); profile_items(); verify_inf(); queue_flags(); nul_in_inf();
+    update_inis(); after_a_failure(); nothing_lost(); ini2reg(); bitreg(); copyinf(); profile_items(); verify_inf(); queue_flags(); nul_in_inf();
     views(); wmi_views(); win32_bus();
     dss();
     if (!fails) printf("TEST_SETUP_WMI_1440 OK\n");

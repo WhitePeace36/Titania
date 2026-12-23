@@ -65,6 +65,8 @@ typedef struct {
     const char *pszProvName;
 } VTABLE_A_466;
 
+static BOOL WINAPI dss_no_image(LPCSTR a, BYTE *b) { (void)a; (void)b; return TRUE; }
+static void WINAPI dss_no_window(HWND *w) { *w = NULL; }
 static int g_failures = 0;
 
 #define CHECK(cond, fmt, ...) do { \
@@ -719,6 +721,9 @@ static void test_crypt_acquire_context(void)
         CHECK(pAcqA && pRel && pGet && !GetProcAddress(hdss, "CPAcquireContextW"), "CR-2: dssenh exports (CPAcquireContextW=%p)", (void *)GetProcAddress(hdss, "CPAcquireContextW"));
         if (pAcqA && pRel && pGet) {
             VTABLE_A_466 vta; memset(&vta, 0, sizeof vta); vta.Version = 3; vta.dwProvType = 13;
+            /* as advapi32 calls it: Windows needs the functions as soon as a container or VERIFYCONTEXT is asked for */
+            VTABLE_A_466 full = vta; full.FuncVerifyImage = (void *)dss_no_image; full.FuncReturnhWnd = (void *)dss_no_window;
+            full.pszProvName = "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider";
             HCRYPTPROV dp = 0;
             /* Unknown flags & conflicting flags -> NTE_BAD_FLAGS */
             SetLastError(0);
@@ -731,7 +736,10 @@ static void test_crypt_acquire_context(void)
             CHECK(!pAcqA(&dp, "nonempty", CRYPT_VERIFYCONTEXT, &vta) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
                   "CR-2: dssenh VERIFY+cont err=0x%08lx", (unsigned long)GetLastError());
             /* Clean default container without optional -> NTE_BAD_KEYSET; with optional -> NTE_BAD_FLAGS; without a container PP_CONTAINER gives NTE_BAD_KEYSET */
-            pAcqA(NULL, NULL, CRYPT_DELETEKEYSET, &vta);
+            pAcqA(&dp, NULL, CRYPT_DELETEKEYSET, &vta);
+            SetLastError(0);
+            CHECK(!pAcqA(NULL, NULL, CRYPT_DELETEKEYSET, &vta) && GetLastError() == ERROR_INVALID_PARAMETER,   /* recorded */
+                  "CR-2: dssenh DELETEKEYSET without output err=0x%08lx", (unsigned long)GetLastError());
             SetLastError(0);
             CHECK(!pAcqA(&dp, NULL, 0, &vta) && GetLastError() == (DWORD)NTE_BAD_KEYSET,
                   "CR-2: dssenh missing default err=0x%08lx", (unsigned long)GetLastError());
@@ -739,7 +747,7 @@ static void test_crypt_acquire_context(void)
             CHECK(!pAcqA(&dp, NULL, CRYPT_DEFAULT_CONTAINER_OPTIONAL, &vta) && GetLastError() == (DWORD)NTE_BAD_FLAGS && dp == 0x55,
                   "CR-2: dssenh DEFAULT_CONTAINER_OPTIONAL err=0x%08lx dp=%#lx", (unsigned long)GetLastError(), (unsigned long)dp);
             dp = 0;
-            CHECK(pAcqA(&dp, NULL, CRYPT_VERIFYCONTEXT, &vta) && dp != 0, "CR-2: dssenh VERIFYCONTEXT err=0x%08lx", (unsigned long)GetLastError());
+            CHECK(pAcqA(&dp, NULL, CRYPT_VERIFYCONTEXT, &full) && dp != 0, "CR-2: dssenh VERIFYCONTEXT err=0x%08lx", (unsigned long)GetLastError());
             if (dp) {
                 char cb[64]; DWORD cl = sizeof cb;
                 SetLastError(0);
@@ -749,7 +757,7 @@ static void test_crypt_acquire_context(void)
             }
             /* a named container, made, asked for its name and deleted */
             dp = 0;
-            CHECK(pAcqA(&dp, "dss-wide-466", CRYPT_NEWKEYSET, &vta) && dp != 0,
+            CHECK(pAcqA(&dp, "dss-wide-466", CRYPT_NEWKEYSET, &full) && dp != 0,
                   "CR-2: dssenh NEWKEYSET err=0x%08lx", (unsigned long)GetLastError());
             if (dp) {
                 char cb[64] = { 0 }; DWORD cl = sizeof cb;
@@ -757,7 +765,9 @@ static void test_crypt_acquire_context(void)
                       "CR-2: dssenh PP_CONTAINER=%s", cb);
                 pRel(dp, 0);
             }
-            CHECK(pAcqA(NULL, "dss-wide-466", CRYPT_DELETEKEYSET, &vta), "CR-2: dssenh DELETEKEYSET");
+            CHECK(pAcqA(&dp, "dss-wide-466", CRYPT_DELETEKEYSET, &full), "CR-2: dssenh DELETEKEYSET");
+            SetLastError(0);
+            CHECK(!pAcqA(&dp, "dss-wide-466", 0, &full) && GetLastError() == (DWORD)NTE_BAD_KEYSET, "CR-2: dssenh deleted container err=0x%08lx", (unsigned long)GetLastError());
         }
         FreeLibrary(hdss);
     }
