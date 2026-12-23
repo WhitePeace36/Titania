@@ -1972,26 +1972,31 @@ public:
      * saw the state from before or in between, did nothing, and the graph ran on after it). */
     struct Changing {
         Graph *g;
-        tt_unwind_entry on_unwind;
+        tt::CallEntry entry;   /* listed and taken off under the lock: an ended thread stops where that is unlocked */
         __attribute__((always_inline)) explicit Changing(Graph *graph, bool on = true)
-            : g(on ? (graph->change_begin(), graph) : nullptr), on_unwind(g, change_over) {}
-        ~Changing() { change_over(g); }
+            : g(on ? graph : nullptr), entry(change_over) { if (g) g->change_begin(entry); }
+        ~Changing() { if (!g) return; tt::ScopedLock al(g->async_lock_); g->change_over_locked(); entry.pop(); }
     };
-    void change_begin()
+    void change_begin(tt::CallEntry &entry)
     {
         const REFERENCE_TIME deadline = now_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
         while (changing_elsewhere_locked() && now_100ns() < deadline) tt::cond_wait_answering(&async_cond_, &async_lock_);
         changers_.push_back({ pthread_self(), false });
+        entry.held(this);
+    }
+    void change_over_locked()
+    {
+        for (size_t i = changers_.size(); i--;)
+            if (pthread_equal(changers_[i].thread, pthread_self())) { changers_.erase(changers_.begin() + (long)i); break; }
+        pthread_cond_broadcast(&async_cond_);
     }
     static void change_over(void *self)
     {
         Graph *g = static_cast<Graph *>(self);
         if (!g) return;
         tt::ScopedLock al(g->async_lock_);
-        for (size_t i = g->changers_.size(); i--;)
-            if (pthread_equal(g->changers_[i].thread, pthread_self())) { g->changers_.erase(g->changers_.begin() + (long)i); break; }
-        pthread_cond_broadcast(&g->async_cond_);
+        g->change_over_locked();
     }
     /* cancelled while `f` was told to run: it follows the call that cancelled the start. False: not cancelled. */
     bool start_cancelled(unsigned gen, IBaseFilter_ *f)
@@ -2010,6 +2015,7 @@ public:
      * new_run(): a Pause or Stop after it wins */
     HRESULT start_filters(REFERENCE_TIME start, unsigned gen)
     {
+        tt::CallEntry entry(change_over);   /* as Changing's */
         {
             tt::ScopedLock l(lock_);
             tt::ScopedLock al(async_lock_);
@@ -2017,10 +2023,12 @@ public:
             run_pending_ = false;
             start_ = start;
             changers_.push_back({ pthread_self(), true });
+            entry.held(this);
         }
-        HRESULT hr;
-        { tt_unwind_entry u(this, change_over); hr = run_filters(start, gen); }
-        change_over(this);
+        HRESULT hr = run_filters(start, gen);
+        tt::ScopedLock al(async_lock_);
+        change_over_locked();
+        entry.pop();
         return hr;
     }
     HRESULT run_filters(REFERENCE_TIME start, unsigned gen)
