@@ -106,9 +106,10 @@ static DWORD overflow_rounds(void *arg)
         }
     return ok;
 }
+static char *stack_at;   /* NULL: anywhere */
 static void program_stack(size_t size)
 {
-    char *stack = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE), *top = stack + size;
+    char *stack = VirtualAlloc(stack_at, size, MEM_RESERVE, PAGE_READWRITE), *top = stack + size;
     NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
     char *old_dealloc = DEALLOC(tib); void *old_base = tib->StackBase, *old_limit = tib->StackLimit;
     char name[64];
@@ -244,6 +245,22 @@ static DWORD WINAPI guard_above_zone(void *arg)
     CHECK(!guarded(touch_limit_page) && !seen_code && *(volatile char *)limit_page == 1);
     return 0;
 }
+/* a program's stack below the thread's own, whose overflow was not followed by _resetstkoflw (bug on x86: the zone at the
+ * thread's end, open and without a guard, counted as the next guard of every stack below it: this one did not grow) */
+static DWORD WINAPI after_own_overflow(void *arg)
+{
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    void *free_at = NULL;
+    (void)arg;
+    recurse_fn = recurse_small; seen_code = 0;
+    CHECK(guarded(run_recursion) && seen_code == 0xC00000FD);
+    for (stack_at = (char *)((ULONG_PTR)DEALLOC(tib) & ~(ULONG_PTR)0xFFFF) - 0x40000; !free_at && (ULONG_PTR)stack_at > 0x100000; )
+        if (!(free_at = VirtualAlloc(stack_at, 0x40000, MEM_RESERVE, PAGE_READWRITE))) stack_at -= 0x10000;
+    CHECK(free_at && free_at == stack_at && VirtualFree(free_at, 0, MEM_RELEASE));
+    program_stack(0x40000);
+    stack_at = NULL;
+    return 0;
+}
 static void in_thread(DWORD (WINAPI *fn)(void *))
 {
     HANDLE th = CreateThread(NULL, 0, fn, NULL, 0, NULL);
@@ -265,7 +282,7 @@ static void stack_ends(void)
     in_thread(stacks);
     in_thread(plain_thread); in_thread(fiber_thread);
     in_thread(switching_thread); in_thread(converted_thread); in_thread(guarantee_thread);
-    in_thread(guard_above_zone);
+    in_thread(guard_above_zone); in_thread(after_own_overflow);
     /* TEB.GuaranteedStackBytes, in pages */
     ULONG n = 0;
     CHECK(SetThreadStackGuarantee(&n) && n == 0);
