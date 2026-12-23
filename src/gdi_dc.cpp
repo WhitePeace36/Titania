@@ -668,7 +668,7 @@ static WINAPI BOOL tt_RestoreDC(HDC h, int level)
     if (dc->type == G_METADC) { if (dc->mf) tt_mf_int(dc, MF_RESTOREDC, level); return TRUE; }
     int n = (int)dc->saved.size();
     int target = level < 0 ? n + level : level - 1;   /* index of the state to restore */
-    if (target < 0 || target >= n) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (WOW64 leaves the error alone) */
+    if (target < 0 || target >= n) { if (TT_64 && dc->type != G_ENHMETADC) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (WOW64 and a DC that records leave the error alone: sweep187, mark.*) */
     if (dc->mf) tt_mf_int(dc, MF_RESTOREDC, target - n);   /* EMF EMR_RESTOREDC always stores negative relative offset */
     gdi_dcstate s = dc->saved[target];
     for (int i = n - 1; i > target; i--) state_release(dc->saved[i]);
