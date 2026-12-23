@@ -6,6 +6,7 @@
 #define _UNICODE
 #include <windows.h>
 #include <objbase.h>
+#include <setjmp.h>
 #include <gdiplus.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -368,34 +369,92 @@ static void test_protected(void)
     }
 }
 
-/* Pointers the program may not touch (bug: a fault under the GDI lock ended the process): the call fails, for a string the
- * shared path takes and for a longer one, and GDI goes on */
+/* Pointers the program may not touch (bug: a fault under the GDI lock ended the process), answered as Windows 10.0.26100 does:
+ * sweep112_win26100_x64.tsv and _x86.tsv, rows q1440.gdiptr.[truetype.]<call>.<argument>.<kind> and
+ * q1440.text.GetTextExtentPointI.*. AV: the access violation comes back to the caller. KEPT: the last error is untouched. */
+#define SEED 0x5A5A
+enum { AV = -2, KEPT = SEED };
+static jmp_buf bad_jb;
+static volatile LONG bad_armed;
+static LONG CALLBACK bad_veh(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || InterlockedExchange(&bad_armed, 0) != (LONG)GetCurrentThreadId()) return EXCEPTION_CONTINUE_SEARCH;
+    longjmp(bad_jb, 1);
+}
+#define ANSWER(want_ret, want_err, call) do { \
+        volatile LONG r_ = AV; volatile DWORD e_ = 0; \
+        if (!setjmp(bad_jb)) { bad_armed = (LONG)GetCurrentThreadId(); SetLastError(SEED); r_ = (LONG)(call); e_ = GetLastError(); } \
+        bad_armed = 0; \
+        if (r_ != (want_ret) || (r_ != AV && e_ != (want_err))) { InterlockedIncrement(&fails); \
+            printf("FAIL line %d: %s: %s, %d of %d characters, kind %d: %ld/%ld, Windows %ld/%ld\n", __LINE__, #call, tt ? "Arial" : "default font", count, n, k, (long)r_, (long)e_, (long)(want_ret), (long)(want_err)); } \
+    } while (0)
 static void test_bad_pointers(void)
 {
     static WCHAR s[600];
-    static int dx[600];
-    void *bad = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
-    HDC dc = CreateCompatibleDC(NULL);
-    HFONT f = new_font(-18, L"Arial"), old = SelectObject(dc, f);
-    SIZE sz, want;
-    int fit;
-    for (int i = 0; i < 600; i++) s[i] = L'a';
-#define FAILS(c) do { SetLastError(0); CHECK(!(c) && GetLastError() == ERROR_NOACCESS); } while (0)
-    for (int n = 3; n <= 600; n += 597) {
-        CHECK(GetTextExtentPoint32W(dc, s, n, &want) && want.cx > 0);
-        for (int k = 0; k < 2; k++) {
-            FAILS(GetTextExtentPoint32W(dc, bad, n, &sz));
-            FAILS(GetTextExtentPoint32W(dc, s, n, bad));
-            FAILS(GetTextExtentPointI(dc, bad, n, &sz));
-            FAILS(GetTextExtentExPointW(dc, s, n, 1000, &fit, bad, &sz));
-            FAILS(GetTextExtentExPointW(dc, s, n, 1000, bad, dx, &sz));
+    static INT dx[600], sp[600];
+    enum { NUL, NOACCESS_, TAIL, READONLY_ };
+    BYTE *pages = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), *na = pages + 0x1000;
+    BYTE *ro = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD o;
+    void *veh = AddVectoredExceptionHandler(1, bad_veh);
+    CHECK(pages && ro && veh);
+    CHECK(VirtualProtect(na, 0x2000, PAGE_NOACCESS, &o) && VirtualProtect(ro, 0x3000, PAGE_READONLY, &o));
+    for (int i = 0; i < 600; i++) { s[i] = L'a'; sp[i] = 5; }
+    for (int tt = 0; tt < 2; tt++) for (int count = 16; count <= 600; count += 584) {   /* one the shared path takes and a longer one */
+        Dib d = dib_new(32, TRUE);
+        HDC dc = d.dc;
+        HFONT f = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, 0, 0, 0, L"Arial");
+        HGDIOBJ old = tt ? SelectObject(dc, f) : NULL;
+        SIZE sz, want = { 0 };
+        INT fit;
+        int n = count, k = -1;
+        BOOL user_mode = tt && sizeof(void *) == 8;   /* 64-bit Windows measures a TrueType font without a system call */
+        for (int round = 0; round < 2; round++) for (k = NUL; k <= READONLY_; k++) {
+#define P(half) (k == NUL ? NULL : k == NOACCESS_ ? (void *)na : k == TAIL ? (void *)(na - (half)) : (void *)ro)
+            int unreadable = k == NOACCESS_ || k == TAIL;
+            memset(pages, 0, 0x1000);
+            /* strings */
+            ANSWER(k == NUL ? 0 : unreadable ? AV : 1, k == NUL ? ERROR_INVALID_PARAMETER : 0, TextOutW(dc, 1, 1, P(8), n));
+            ANSWER(k == NUL ? 0 : unreadable ? AV : 1, k == NUL ? ERROR_INVALID_PARAMETER : 0, TextOutA(dc, 1, 1, P(8), n));
+            ANSWER(k == NUL ? 0 : unreadable ? AV : 1, k == NUL ? KEPT : 0, ExtTextOutW(dc, 1, 1, 0, NULL, P(8), n, NULL));
+            ANSWER(k == READONLY_ ? 1 : AV, user_mode ? KEPT : 0, GetTextExtentPoint32W(dc, P(8), n, &sz));
+            ANSWER(k == READONLY_ ? 1 : AV, user_mode ? KEPT : 0, GetTextExtentPointW(dc, P(8), n, &sz));
+            sz.cx = -1; fit = -1;
+            ANSWER(unreadable ? AV : 1, k == NUL ? KEPT : 0, GetTextExtentExPointW(dc, P(8), n, 100, &fit, dx, &sz));
+            CHECK(unreadable ? sz.cx == -1 && fit == -1 : sz.cx != -1 && fit != -1);   /* size_set, fit_set */
+            /* spacing (a spacing array that ends early is an access violation that kills the process there) and rectangle */
+            ANSWER(k == NOACCESS_ ? 0 : k == TAIL ? AV : 1, 0, ExtTextOutW(dc, 1, 1, 0, NULL, s, n, P(4)));
+            ANSWER(!unreadable, 0, ExtTextOutW(dc, 1, 1, ETO_OPAQUE | ETO_CLIPPED, P(8), s, n, NULL));
+            /* outputs */
+            if (user_mode) ANSWER(k == TAIL ? 1 : AV, KEPT, GetTextExtentPoint32W(dc, s, n, P(8)));
+            else ANSWER(k == TAIL, k == NUL ? KEPT : 0, GetTextExtentPoint32W(dc, s, n, P(8)));
+            sz.cx = -1; fit = -1;
+            ANSWER(k == NUL || k == TAIL, 0, GetTextExtentExPointW(dc, s, n, 100, P(4), dx, &sz));
+            CHECK(sz.cx != -1);
+            sz.cx = -1;
+            ANSWER(k == NUL, 0, GetTextExtentExPointW(dc, s, n, 100, &fit, P(4), &sz));
+            CHECK(sz.cx != -1 && fit != -1);
+            fit = -1;
+            ANSWER(k == TAIL, k == NUL ? KEPT : 0, GetTextExtentExPointW(dc, s, n, 100, &fit, dx, P(8)));
+            CHECK((fit != -1) == (k == TAIL));
+            ANSWER(0, KEPT, GetFontUnicodeRanges(dc, k == NUL ? ro : P(8)));
+            if (k != NUL) ANSWER(0, KEPT, GetKerningPairsW(dc, 500, P(8)));
+            if (count == 16 && !tt) {   /* recorded with the default font */
+                ANSWER(k == READONLY_, KEPT, GetTextExtentPointI(dc, P(4), 4, &sz));
+                if (k != TAIL && k != READONLY_) ANSWER(0, KEPT, GetTextExtentPointI(dc, (WORD *)s, 4, P(8)));
+                ANSWER(0, KEPT, GetTextExtentPointI(dc, (WORD *)s, -1, &sz));
+            }
+            /* GDI goes on */
+            CHECK(ExtTextOutW(dc, 1, 1, 0, NULL, s, n, sp) && GetTextExtentPoint32W(dc, s, n, &sz) && sz.cx > 0);
+            CHECK(!want.cx || (sz.cx == want.cx && sz.cy == want.cy));
+            want = sz;
         }
-        CHECK(GetTextExtentPoint32W(dc, s, n, &sz) && sz.cx == want.cx && sz.cy == want.cy);
+        if (tt) SelectObject(dc, old);
+        CHECK(DeleteObject(f));
+        dib_free(&d);
     }
-    FAILS(GetFontUnicodeRanges(dc, bad));
-    if (GetKerningPairsW(dc, 0, NULL)) FAILS(GetKerningPairsW(dc, 4, bad));
-    SelectObject(dc, old); CHECK(DeleteObject(f)); CHECK(DeleteDC(dc));
-    CHECK(VirtualFree(bad, 0, MEM_RELEASE));
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(VirtualFree(pages, 0, MEM_RELEASE) && VirtualFree(ro, 0, MEM_RELEASE));
 }
 
 /* A DIB protected in part (bug: a whole em around the text had to be writable): text that stays off those pages is drawn,
@@ -504,26 +563,50 @@ static void test_far_glyphs(void)
     CHECK(!memcmp(rgb[0], rgb[1], sizeof rgb[0]));
 }
 
-/* What SetBoundsRect collects is the text's box at any depth, not just the pixels a 16/24 bpp bitmap converts; text
- * without a pixel (bug: it counted as the whole bitmap) adds nothing like that */
+/* What SetBoundsRect collects is the text's cells at any depth, for transparent text and blanks too (bug: only the glyphs'
+ * boxes, and a blank counted as the whole bitmap). sweep112_win26100_x64.tsv and _x86.tsv, rows
+ * q1440.text.GetBoundsRect.{16,24,32}.{default_font,truetype}.{transparent,opaque}.{empty,space,A,A_space,Wave}:
+ * empty 1 0,0,0,0; default font 10,20 to 10+extent; Arial a pixel wider on both sides, and an A up to two (8..23 for an
+ * extent of 11; its glyph there is wider than the cell, ours need not be). */
 static void test_text_bounds(void)
 {
-    for (int line = 0; line < 3; line++) for (int t = 0; t < 3; t++) {
-        static const WCHAR *const what[] = { L"a.x", L" ", L"" };
+    static const WCHAR *const what[] = { L"", L" ", L"A", L"A ", L"Wave" };
+    for (int bpp = 16; bpp <= 32; bpp += 8) for (int tt = 0; tt < 2; tt++) for (int mode = TRANSPARENT; mode <= OPAQUE; mode++) for (int t = 0; t < 5; t++) {
+        Dib d = dib_new(bpp, TRUE);
+        HFONT f = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, 0, 0, 0, L"Arial");
+        HGDIOBJ old = tt ? SelectObject(d.dc, f) : NULL;
+        RECT b = { -7, -7, -7, -7 };
+        SIZE sz;
+        int n = lstrlenW(what[t]);
+        SetBkMode(d.dc, mode);
+        SetBoundsRect(d.dc, NULL, DCB_ENABLE | DCB_RESET);
+        CHECK(TextOutW(d.dc, 10, 20, what[t], n) == 1 && GetTextExtentPoint32W(d.dc, what[t], n, &sz));
+        CHECK(GetBoundsRect(d.dc, NULL, 0) == 0);
+        SetLastError(SEED);
+        CHECK(GetBoundsRect(d.dc, &b, 0) == (t ? DCB_SET : DCB_RESET) && GetLastError() == SEED);
+        if (!t) CHECK(!b.left && !b.top && !b.right && !b.bottom);
+        else {
+            CHECK(b.top == 20 && b.bottom == 20 + sz.cy);
+            CHECK(b.left == 10 - tt || (tt && what[t][0] == L'A' && b.left == 8));
+            CHECK(b.right == 10 + sz.cx + tt || (tt && t == 2 && b.right == 10 + sz.cx + 2));
+        }
+        if (tt) SelectObject(d.dc, old);
+        CHECK(DeleteObject(f));
+        dib_free(&d);
+    }
+    for (int line = 0; line < 3; line++) for (int t = 0; t < 3; t++) {   /* underlined and struck out: the same at every depth */
+        static const WCHAR *const text[] = { L"a.x", L" ", L"" };
         RECT b[3];
-        UINT set[3];
         for (int k = 0; k < 3; k++) {
             Dib d = dib_new(32 - 8 * k, TRUE);
             HFONT f = CreateFontW(-18, 0, 0, 0, FW_NORMAL, FALSE, line == 1, line == 2, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial");
             HGDIOBJ old = SelectObject(d.dc, f);
             SetBkMode(d.dc, TRANSPARENT);
             SetBoundsRect(d.dc, NULL, DCB_ENABLE | DCB_RESET);
-            CHECK(ExtTextOutW(d.dc, 40, 20, 0, NULL, what[t], (UINT)lstrlenW(what[t]), NULL));
+            CHECK(ExtTextOutW(d.dc, 40, 20, 0, NULL, text[t], (UINT)lstrlenW(text[t]), NULL));
             memset(&b[k], 0, sizeof b[k]);
-            set[k] = GetBoundsRect(d.dc, &b[k], 0) & DCB_SET;
-            CHECK(set[k] == set[0] && !memcmp(&b[k], &b[0], sizeof b[k]));
+            CHECK(GetBoundsRect(d.dc, &b[k], 0) == (t < 2 ? DCB_SET : DCB_RESET) && !memcmp(&b[k], &b[0], sizeof b[k]));
             CHECK(b[k].right - b[k].left < 60 && b[k].bottom - b[k].top < 40);
-            CHECK(t || set[k] == DCB_SET);
             SelectObject(d.dc, old); CHECK(DeleteObject(f));
             dib_free(&d);
         }

@@ -13,6 +13,7 @@
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
 #include "gdi_internal.h"
+#include "util/guest_probe.h"
 #include "util/endian.h"
 #include "util/filetime.h"
 #include <fcntl.h>
@@ -479,7 +480,7 @@ typedef struct {
     BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
 } TEXTMETRICW_;
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
-struct font_cache { double sy, sx; bool mono; gdi_face *face; bool have_tm = false; TEXTMETRICW_ tm = {}; };
+struct font_cache { double sy, sx; bool mono; gdi_face *face; bool have_tm = false; TEXTMETRICW_ tm = {}; int raster_cell = -1; };
 std::unordered_map<gdi_font *, std::vector<font_cache>> sized;   /* per font: the faces it was realized at */
 std::map<face_key, gdi_face *> faces;
 
@@ -1641,6 +1642,18 @@ static bool raster_font(const gdi_font *font, bool *fixed = nullptr)
 {
     return font->lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && is_raster_bitmap_face(font->lf.lfFaceName, fixed);
 }
+/* the height of a raster font's strike in device pixels, 0: it has none. Kept with the realized font: the search costs
+ * microseconds. Exclusive lock (raster fonts never take the shared path). */
+static int raster_cell(const gdi_dc *dc, gdi_font *font)
+{
+    font_cache *c = realized_at(font, dc);
+    if (c && c->raster_cell >= 0) return c->raster_cell;
+    int scale = 1;
+    const raster_strike *rs = find_raster_strike(font->lf.lfFaceName, font->lf.lfHeight, font->lf.lfWidth, gdi_scale_y(dc), gdi_scale_x(dc), nullptr, &scale);
+    int h = rs ? rs->height * scale : 0;
+    if (c) c->raster_cell = h;
+    return h;
+}
 static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *tm)
 {
     memset(tm, 0, sizeof *tm);
@@ -1847,7 +1860,7 @@ static bool gdi_has_dc(HDC h, bool set_inv_handle)
     return false;
 }
 /* false: a glyph is not cached, in shared mode only */
-static bool measure(gdi_dc *dc, gdi_font *font, gdi_face *f, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz, const text_mode &mode)
+static bool measure(gdi_dc *dc, gdi_font *font, gdi_face *f, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz, bool *raster, const text_mode &mode)
 {
     double sx = gdi_scale_x(dc), sy = gdi_scale_y(dc);
     auto d2lx = [&](double v) { return (int)lround(sx ? v / sx : v); };
@@ -1857,11 +1870,7 @@ static bool measure(gdi_dc *dc, gdi_font *font, gdi_face *f, const WCHAR *s, int
     int charextra = dc->s.charextra;
     int break_count = dc->s.break_count, break_extra = dc->s.break_extra;
     int cell_h = f->main.ascent + f->main.descent;
-    if (is_raster) {
-        int rsy = 1;
-        if (const raster_strike *rs = find_raster_strike(font->lf.lfFaceName, font->lf.lfHeight, font->lf.lfWidth, sy, sx, nullptr, &rsy))
-            cell_h = rs->height * rsy;
-    }
+    if (is_raster) if (int h = raster_cell(dc, font)) cell_h = h;
     face_pin pin(mode.shared ? nullptr : f);
     /* SetTextCharacterExtra and SetTextJustification are in logical units; single pass with zero heap allocations */
     bool has_justify = break_count > 0 && break_extra != 0;
@@ -1891,39 +1900,57 @@ static bool measure(gdi_dc *dc, gdi_font *font, gdi_face *f, const WCHAR *s, int
         }
     }
     if (fit) *fit = fitted;
+    *raster = is_raster;
     sz->cx = d2lx(total_dev) + total_log_extra;
     sz->cy = n ? d2ly(cell_h) : 0;
     return true;
 }
-static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz)
+/* user: a program's call as Windows 11 answers it (sweep112, gdiptr.GetTextExtent*): an unreadable string is its access
+ * violation, outputs are written in the order size, fit, dx up to the first one that cannot be, with last error 0.
+ * raster: for a call that decides about the last error itself */
+static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz, bool user = false, bool *raster = nullptr)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!gdi_get_shared(h, G_DC)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (n < 0 || (n && !s) || n > 16 * 1024 * 1024) return FALSE;
-    /* a fault under the GDI lock ends the process */
-    if (!tt_mem_readable(s, (size_t)n * sizeof *s) || (dx && !tt_mem_writable(dx, (size_t)n * sizeof *dx)) ||
-        (fit && !tt_mem_writable(fit, sizeof *fit)) || !tt_mem_writable(sz, sizeof *sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
+    /* a fault under the GDI lock ends the process, and one after str would leak it */
+    if (!tt_mem_readable(s, (size_t)n * sizeof *s)) { if (user) tt_raise_av(false, s); return FALSE; }
     text_buf<WCHAR> str((size_t)n); text_buf<int> ldx(dx ? (size_t)n : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n) memcpy(str.p, s, (size_t)n * sizeof *s);
     int lfit = 0; SIZE lsz;
-    bool done = false;
+    bool done = false, is_raster = false;
     if (n && n <= max_shared_text) {
         text_shared t(h);
-        if (t.dc && !(gi && t.dc->s.break_extra)) done = measure(t.dc, t.font, t.fc->face, str.p, n, gi, max_extent, &lfit, dx ? ldx.p : nullptr, &lsz, { true, nullptr });
+        if (t.dc && !(gi && t.dc->s.break_extra)) done = measure(t.dc, t.font, t.fc->face, str.p, n, gi, max_extent, &lfit, dx ? ldx.p : nullptr, &lsz, &is_raster, { true, nullptr });
     }
     if (!done) {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (!dc_font(h, &dc, &font, &f)) return FALSE;
         bool unlocked = false;
-        measure(dc, font, f, str.p, n, gi, max_extent, &lfit, dx ? ldx.p : nullptr, &lsz, { false, &unlocked });
+        measure(dc, font, f, str.p, n, gi, max_extent, &lfit, dx ? ldx.p : nullptr, &lsz, &is_raster, { false, &unlocked });
     }
-    if (dx && n) memcpy(dx, ldx.p, (size_t)n * sizeof *dx);
-    if (fit) *fit = lfit;
+    if (raster) *raster = is_raster;
+    else if (user) tt_set_last_error(0);
+    if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
     *sz = lsz;
+    if (fit) { if (!tt_mem_writable(fit, sizeof *fit)) return FALSE; *fit = lfit; }
+    if (dx && n) { if (!tt_mem_writable(dx, (size_t)n * sizeof *dx)) return FALSE; memcpy(dx, ldx.p, (size_t)n * sizeof *dx); }
     return TRUE;
 }
-static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz) { return sz && extent(h, s, n, false, -1, nullptr, nullptr, sz); }
+/* 64-bit Windows measures a TrueType font without a system call: a bad size is the program's fault and the last error stays */
+static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz)
+{
+    SIZE got; bool raster;
+    if (!extent(h, s, n, false, -1, nullptr, nullptr, &got, true, &raster)) return FALSE;
+    if (sizeof(void *) != 8 || raster) {
+        if (!sz) return FALSE;
+        tt_set_last_error(0);
+        if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
+    } else if (!tt_mem_writable(sz, sizeof *sz)) { tt_raise_av(true, sz); return FALSE; }
+    *sz = got;
+    return TRUE;
+}
 static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
 {
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1931,12 +1958,12 @@ static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string a(s ? s : "", s ? (size_t)n : 0);
     tt::A16 w(a.c_str());
-    return extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, -1, nullptr, nullptr, sz);
+    return tt_GetTextExtentPoint32W(h, w.c_str(), (int)tt_wcslen(w.c_str()), sz);
 }
 /* Win11: no string measures as an empty one whatever the count; no DC fails without an error code */
 static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
 {
-    return h && sz && extent(h, s, s ? n : 0, false, fit ? max : -1, fit, dx, sz);
+    return h && sz && extent(h, s, s ? n : 0, false, fit ? max : -1, fit, dx, sz, s != nullptr);
 }
 /* the A form counts in bytes: *fit is the bytes of the characters that fit, dx has an entry per byte
  * (both bytes of a double-byte character get its extent), as Windows (bug: they were in UTF-16
@@ -1951,10 +1978,10 @@ static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int
     tt::A16 w(a.c_str());
     int wl = (int)tt_wcslen(w.c_str()), al = (int)strlen(a.c_str());
     if (wl == al || (!fit && !dx))   /* one unit per byte: the counts are the same */
-        return extent(h, w.c_str(), wl, false, fit ? max : -1, fit, dx, sz);
+        return extent(h, w.c_str(), wl, false, fit ? max : -1, fit, dx, sz, true);
     std::vector<int> wdx(dx ? (size_t)wl : 0);
     int wfit = 0;
-    if (!extent(h, w.c_str(), wl, false, fit ? max : -1, fit ? &wfit : nullptr, dx ? wdx.data() : nullptr, sz)) return FALSE;
+    if (!extent(h, w.c_str(), wl, false, fit ? max : -1, fit ? &wfit : nullptr, dx ? wdx.data() : nullptr, sz, true)) return FALSE;
     int chars = fit ? wfit : wl, i = 0, j = 0;   /* i: UTF-16 units, j: bytes */
     while (i < chars && j < al) {
         const char *p = a.c_str() + j, *q = tt_cp_next_char(tt_acp, p);
@@ -2504,7 +2531,7 @@ static WINAPI DWORD tt_GetKerningPairsW(HDC h, DWORD n, void *pairs)
     kerning_pairs(f->main, all);
     if (!pairs) return (DWORD)all.size();
     DWORD c = std::min<DWORD>(n, (DWORD)all.size());
-    if (!tt_mem_writable(pairs, (size_t)c * 8)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!tt_mem_writable(pairs, (size_t)c * 8)) return 0;   /* Win11: the last error stays */
     for (DWORD i = 0; i < c; i++) { all[i].iKernAmount = dev_to_log_x(dc, all[i].iKernAmount); memcpy((uint8_t *)pairs + i * 8, &all[i], 8); }
     return c;
 }
@@ -2566,7 +2593,7 @@ static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
     }
     DWORD size = (DWORD)(16 + ranges.size() * 4);
     if (!gs) return size;
-    if (!tt_mem_writable(gs, size)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!tt_mem_writable(gs, size)) return 0;   /* Win11: the last error stays */
     uint8_t *o = (uint8_t *)gs;
     DWORD v[4] = { size, 0, total, (DWORD)ranges.size() }; memcpy(o, v, 16);
     for (size_t i = 0; i < ranges.size(); i++) { WORD r[2] = { (WORD)ranges[i].first, (WORD)ranges[i].second }; memcpy(o + 16 + i * 4, r, 4); }
@@ -3037,20 +3064,22 @@ static int text_out_shared(HDC h, int x, int y, UINT opts, const RECT *rc, const
     if (!text_advances(dc, t.fc->face, s, n, gi, 0, dx, pdy, adv, advy, shared)) return -1;
     return text_draw(dc, t.font, t.fc->face, x, y, opts, rc, s, n, 0, adv, pdy ? advy : nullptr, shared);
 }
+/* the pointers of a text call as Windows 11 takes them (sweep112, gdiptr.*TextOut*): an unreadable string is the program's
+ * access violation, an unreadable rectangle or first spacing fails with last error 0, a spacing array that ends early
+ * faults again. Before any buffer of ours, which an exception would leak. */
+static bool text_args(const RECT *rc, const void *s, size_t bytes, const int *dx, size_t ndx)
+{
+    if (!tt_mem_readable(s, bytes)) { tt_raise_av(false, s); return false; }
+    if ((rc && !tt_mem_readable(rc, sizeof *rc)) || (dx && ndx && !tt_mem_readable(dx, sizeof *dx))) { tt_set_last_error(0); return false; }
+    if (dx && ndx && !tt_mem_readable(dx, ndx * sizeof *dx)) { tt_raise_av(false, dx); return false; }
+    return true;
+}
 static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
     if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
     if (pdy && !dx && n > 0) return FALSE;
-    if (rc && !tt_mem_readable(rc, sizeof *rc)) return FALSE;
-    if (n > 0) {
-        size_t sb = 0;
-        if (!s || !tt::checked_mul((size_t)n, sizeof *s, &sb) || !tt_mem_readable(s, sb)) return FALSE;
-        if (dx) {
-            size_t dxb = 0;
-            if (!tt::checked_mul((size_t)n, pdy ? 2u * sizeof *dx : sizeof *dx, &dxb) || !tt_mem_readable(dx, dxb)) return FALSE;
-        }
-    }
+    if (!text_args(rc, s, (size_t)n * sizeof *s, dx, (size_t)n * (pdy ? 2 : 1))) return FALSE;
     text_buf<WCHAR> str((size_t)n); text_buf<int, 2 * max_shared_text> ldx(dx ? (size_t)n * (pdy ? 2 : 1) : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     RECT lrc = {};
@@ -3223,22 +3252,34 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     }
     /* the pixels that change: an 8/16/24 bpp bitmap converts only those, and a DIB's must be writable */
     RECT need = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
-    auto reach = [&](int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    auto reach = [](RECT &r, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
         if (x0 >= x1 || y0 >= y1) return;
         auto c30 = [](int64_t q) { return (LONG)std::clamp<int64_t>(q, -(1 << 30), 1 << 30); };
-        need.left = std::min(need.left, c30(x0)); need.top = std::min(need.top, c30(y0));
-        need.right = std::max(need.right, c30(x1)); need.bottom = std::max(need.bottom, c30(y1));
+        r.left = std::min(r.left, c30(x0)); r.top = std::min(r.top, c30(y0));
+        r.right = std::max(r.right, c30(x1)); r.bottom = std::max(r.bottom, c30(y1));
     };
     int64_t gx = (int64_t)px + sx0, gy = (int64_t)baseline + sy0;
-    if (rc && (opts & 2 /* ETO_OPAQUE */)) reach((int64_t)drc.left + sx0, (int64_t)drc.top + sy0, (int64_t)drc.right + sx0, (int64_t)drc.bottom + sy0);
-    if (dc->s.bkmode == 2 /* OPAQUE */ && n) reach(gx, gy - m.ascent, gx + width, gy + m.descent);
-    if (font->lf.lfUnderline) reach(gx, gy + under, gx + width, gy + under + thick);
-    if (font->lf.lfStrikeOut) reach(gx, gy - m.ascent / 3, gx + width, gy - m.ascent / 3 + thick);
+    bool raster = raster_font(font);
+    int below = m.descent;   /* the cell under the baseline: a raster font's is as high as the strike that measure() reports */
+    if (raster) below = std::max(below, raster_cell(dc, font) - m.ascent);
+    if (rc && (opts & 2 /* ETO_OPAQUE */)) reach(need, (int64_t)drc.left + sx0, (int64_t)drc.top + sy0, (int64_t)drc.right + sx0, (int64_t)drc.bottom + sy0);
+    if (dc->s.bkmode == 2 /* OPAQUE */ && n) reach(need, gx, gy - m.ascent, gx + width, gy + below);
+    if (font->lf.lfUnderline) reach(need, gx, gy + under, gx + width, gy + under + thick);
+    if (font->lf.lfStrikeOut) reach(need, gx, gy - m.ascent / 3, gx + width, gy - m.ascent / 3 + thick);
+    /* SetBoundsRect collects the text's cells and glyphs, blanks and transparent text too; Windows makes smoothed text a
+     * pixel wider on both sides (sweep112, text.GetBoundsRect) */
+    RECT cell = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
+    bool bounds = dc->track_bounds;
+    int smooth = font->lf.lfQuality != 3 /* NONANTIALIASED_QUALITY */ && !raster;
     for (int i = 0; i < n; ) {
         int at = i;
         const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);
-        reach(gx + gl.left, gy - gl.top, gx + gl.left + gl.w, gy - gl.top + gl.h);
-        for (int k = at; k < i; k++) { gx += adv[k]; if (advy) gy += advy[k]; }
+        reach(need, gx + gl.left, gy - gl.top, gx + gl.left + gl.w, gy - gl.top + gl.h);
+        if (bounds && gl.w) reach(cell, gx + gl.left - smooth, gy - gl.top, gx + gl.left + gl.w + smooth, gy - gl.top + gl.h);
+        for (int k = at; k < i; k++) {
+            if (bounds) reach(cell, std::min(gx, gx + adv[k]) - smooth, gy - m.ascent, std::max(gx, gx + adv[k]) + smooth, gy + below);
+            gx += adv[k]; if (advy) gy += advy[k];
+        }
     }
     const pixman_box32_t *ce = pixman_region32_extents(&clip);
     need.left = std::max<LONG>(need.left, ce->x1); need.top = std::max<LONG>(need.top, ce->y1);
@@ -3253,9 +3294,9 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
         touched = { drc.left + sx0, drc.top + sy0, drc.right + sx0, drc.bottom + sy0 };
     }
     if (dc->s.bkmode == 2 /* OPAQUE */ && n) {
-        gdi_paint_box(&v, &clip, &bg, px + sx0, baseline - m.ascent + sy0, px + width + sx0, baseline + m.descent + sy0);
+        gdi_paint_box(&v, &clip, &bg, px + sx0, baseline - m.ascent + sy0, px + width + sx0, baseline + below + sy0);
         touched.left = std::min<LONG>(touched.left, px + sx0); touched.top = std::min<LONG>(touched.top, baseline - m.ascent + sy0);
-        touched.right = std::max<LONG>(touched.right, px + width + sx0); touched.bottom = std::max<LONG>(touched.bottom, baseline + m.descent + sy0);
+        touched.right = std::max<LONG>(touched.right, px + width + sx0); touched.bottom = std::max<LONG>(touched.bottom, baseline + below + sy0);
     }
     uint32_t color = gdi_dc_pixel(dc, dc->s.text, true);
     int pen_x = px, pen_y = 0;
@@ -3273,26 +3314,23 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
         touched.top = std::min<LONG>(touched.top, baseline - m.ascent + sy0); touched.bottom = std::max<LONG>(touched.bottom, baseline + m.descent + sy0 + thick);
     }
     pixman_region32_fini(&clip);
-    if (touched.right > touched.left) {   /* else nothing changed (a blank): without a box the whole surface would count */
-        gdi_end(dc, &touched);
-        if (!dc->surface->argb()) gdi_touched(dc, &touched);   /* gdi_end stops at the converted pixels; the bounds take the text's whole box, as at 32 bpp */
+    if (touched.right > touched.left) gdi_end(dc, &touched);   /* else nothing changed (a blank): without a box the whole surface would count */
+    if (bounds) {   /* also what gdi_end cut off at the converted pixels */
+        if (touched.right > touched.left) reach(cell, touched.left, touched.top, touched.right, touched.bottom);
+        if (cell.right > cell.left) gdi_touched(dc, &cell);
     }
     return TRUE;
 }
-static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return text_out(h, x, y, opts, rc, s ? s : (LPCWSTR)u"", s ? (int)n : 0, dx); }
+/* drawn text sets the last error to 0 */
+static BOOL text_done(BOOL ok, UINT n) { if (ok && n) tt_set_last_error(0); return ok; }
+static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return (s || !n) && text_done(text_out(h, x, y, opts, rc, s, (int)n, dx), n); }
 static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
 {
     if (!gdi_has_dc(h, true)) return FALSE;
     if (n > 16u * 1024u * 1024u) return FALSE;
-    if (opts & 0x10 /* ETO_GLYPH_INDEX */) {
-        if (s && n && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return FALSE;
-        if (rc && !tt_mem_readable(rc, sizeof *rc)) return FALSE;
-        if (dx && n && !tt_mem_readable(dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u) * sizeof(INT))) return FALSE;
-        return text_out(h, x, y, opts, rc, s ? (const WCHAR *)s : (LPCWSTR)u"", s ? (int)n : 0, dx);
-    }
-    if (s && n && !tt_mem_readable(s, n)) return FALSE;
-    if (rc && !tt_mem_readable(rc, sizeof *rc)) return FALSE;
-    if (dx && n && !tt_mem_readable(dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u) * sizeof(INT))) return FALSE;
+    if (!s && n) return FALSE;
+    if (opts & 0x10 /* ETO_GLYPH_INDEX */) return text_done(text_out(h, x, y, opts, rc, (const WCHAR *)s, (int)n, dx), n);
+    if (!text_args(rc, s, n, dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u))) return FALSE;
     std::string a(s ? s : "", s ? n : 0);
     tt::A16 w(a.c_str());
     int len = (int)tt_wcslen(w.c_str());
@@ -3319,14 +3357,23 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
         }
         dx = wdx.data();
     }
-    return text_out(h, x, y, opts, rc, w.c_str(), len, dx);
+    return text_done(text_out(h, x, y, opts, rc, w.c_str(), len, dx), n);
 }
-static WINAPI BOOL tt_TextOutW(HDC h, int x, int y, LPCWSTR s, int n) { return text_out(h, x, y, 0, nullptr, s ? s : (LPCWSTR)u"", s ? n : 0, nullptr); }
-static WINAPI BOOL tt_TextOutA(HDC h, int x, int y, LPCSTR s, int n) { return tt_ExtTextOutA(h, x, y, 0, nullptr, s, s ? (UINT)n : 0, nullptr); }
+static WINAPI BOOL tt_TextOutW(HDC h, int x, int y, LPCWSTR s, int n)
+{
+    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_ExtTextOutW(h, x, y, 0, nullptr, s, (UINT)n, nullptr);
+}
+static WINAPI BOOL tt_TextOutA(HDC h, int x, int y, LPCSTR s, int n)
+{
+    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_ExtTextOutA(h, x, y, 0, nullptr, s, (UINT)n, nullptr);
+}
 typedef struct { int x, y; UINT n; LPCWSTR lpstr; UINT uiFlags; RECT rcl; int *pdx; } POLYTEXTW_;
 static WINAPI BOOL tt_PolyTextOutW(HDC h, const POLYTEXTW_ *t, int n)
 {
-    for (int i = 0; i < n; i++) if (!tt_ExtTextOutW(h, t[i].x, t[i].y, t[i].uiFlags, &t[i].rcl, t[i].lpstr, t[i].n, t[i].pdx)) return FALSE;
+    /* (Win11 leaves the last error alone here) */
+    for (int i = 0; i < n; i++) if (!text_out(h, t[i].x, t[i].y, t[i].uiFlags, &t[i].rcl, t[i].lpstr, t[i].lpstr ? (int)t[i].n : 0, t[i].pdx)) return FALSE;
     return TRUE;
 }
 typedef struct { DWORD lStructSize; LPWSTR lpOutString; UINT *lpOrder; int *lpDx; int *lpCaretPos; LPSTR lpClass; LPWSTR lpGlyphs; UINT nGlyphs; int nMaxFit; } GCP_RESULTSW_;

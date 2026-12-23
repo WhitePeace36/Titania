@@ -11,6 +11,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <ole2.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -336,6 +337,13 @@ static DWORD WINAPI gdi_liveness_thread(void *arg)
     return 0;
 }
 
+static jmp_buf av_jb;
+static volatile LONG av_armed;
+static LONG CALLBACK av_veh(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || InterlockedExchange(&av_armed, 0) != (LONG)GetCurrentThreadId()) return EXCEPTION_CONTINUE_SEARCH;
+    longjmp(av_jb, 1);
+}
 static void test_gdi_bad_ptrs_no_deadlock(void)
 {
     /* Reserve 2 pages: first RW, second PAGE_NOACCESS (for partial-tail probe checks like SetDIBColorTable n*4) */
@@ -377,7 +385,15 @@ static void test_gdi_bad_ptrs_no_deadlock(void)
     CHECK(GetGlyphOutlineW(hdc, 'A', GGO_METRICS, (LPGLYPHMETRICS)bad, 0, NULL, &mat) == GDI_ERROR);
     CHECK(GetGlyphOutlineW(hdc, 'A', GGO_METRICS, &gm, 0, NULL, (const MAT2 *)bad) == GDI_ERROR);
     CHECK(!ExtTextOutW(hdc, 0, 0, 0, (const RECT *)bad, L"hi", 2, NULL));
-    CHECK(!ExtTextOutW(hdc, 0, 0, 0, NULL, (LPCWSTR)bad, 2, NULL));
+    /* Windows 10.0.26100: an access violation in the caller (sweep112_win26100_x64.tsv and _x86.tsv,
+     * q1440.gdiptr.ExtTextOutW.string.noaccess: EXC:C0000005) */
+    void *veh = AddVectoredExceptionHandler(1, av_veh);
+    volatile int av = 0;
+    if (!setjmp(av_jb)) { av_armed = (LONG)GetCurrentThreadId(); ExtTextOutW(hdc, 0, 0, 0, NULL, (LPCWSTR)bad, 2, NULL); }
+    else av = 1;
+    av_armed = 0;
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(av);
     CHECK(!ExtTextOutW(hdc, 0, 0, 0, NULL, L"hi", 2, (const INT *)bad));
 
     /* gdi.cpp bad pointers */
