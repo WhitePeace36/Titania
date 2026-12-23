@@ -329,7 +329,10 @@
   swapchain on E (vulkan.cpp, 64-bit) uses the presenter channel to P's process with E's HWND, and
   its dmabufs (explicit sync included) go to the same subsurface; GDI frames wait while one presents.
   When E is visible again all of its GDI surface is sent anew (`XE_EXPOSE`), but only if something was ever drawn
-  on it.
+  on it. `XE_ORIGIN` also says whether what is drawn into P is lost (P is in an `UpdateLayeredWindow` window or in a
+  layered one that is not set up): then a plain E's GDI output does not show, and what it drew meanwhile does not come
+  back after `SetLayeredWindowAttributes` either, only what it draws from then on (as recorded, sweep234 `q1440.kids`);
+  E and what is under it get a WM_PAINT for that, as the children in P's own process do.
   Placement follows `SetWindowPos`/`ShowWindow` of any window in P's process (nothing is committed
   when nothing moved); a hidden or clipped-away child is unmapped and asked for a whole frame again
   (`XE_EXPOSE`) when it shows, while a swapchain's frame stays attached (only the subsurface role

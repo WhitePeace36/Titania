@@ -8941,6 +8941,8 @@ tests/wss_keys.py              ^test_winhttpws_keys_1440\b
 src/wayland_surface.cpp        ^test_ww_layered_noredir_1440\b
 src/xembed.cpp                 ^test_ww_layered_noredir_1440\b
 src/xwindow.cpp                ^test_ww_layered_noredir_1440\b
+src/user32_misc.cpp            ^test_ww_layered_noredir_1440\b
+src/user32_msg.cpp             ^test_ww_layered_noredir_1440\b
 src/user32_ext.cpp             ^test_ww_layered_noredir_1440\b
 src/user32_geom.cpp            ^test_ww_layered_noredir_1440\b
 src/user32_window.cpp          ^test_ww_layered_noredir_1440\b

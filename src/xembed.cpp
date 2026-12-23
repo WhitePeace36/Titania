@@ -28,6 +28,7 @@
 #include <vector>
 #include <deque>
 
+int tt_xembed_test_delay;   /* test hook (TitaniaXembedTest -8): ms our side waits before it reads an XE_ORIGIN */
 extern int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent);
 extern bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
 
@@ -44,6 +45,10 @@ struct client {
     POINT origin; bool has_origin;
     bool closed;
     bool parent_none;            /* the parent has no bitmap (WS_EX_NOREDIRECTIONBITMAP) */
+    bool bitmap_there;           /* the window whose bitmap a plain E draws into belongs to the parent's process, which says ... */
+    bool lost, regained;         /* ... that nothing drawn there shows; it does again, but E has not drawn since */
+    uint64_t drew;               /* when E drew last (tt_monotonic_100ns) */
+    bool sent;                   /* a frame with something in it is on screen */
     bool layers_on; pixman_region32_t layers;   /* E itself does not show, only these parts (ARGB buffers) */
     tt_xp_msg geom; bool geom_sent;
     int cursor;                  /* the shape sent last (-1: none since the pointer came) */
@@ -184,6 +189,20 @@ void *reader(void *arg)
             if (again) tt_gdi_embed_reflush(c->e);
             break;
         }
+        case XE_ORIGIN: {
+            if (int d = __atomic_load_n(&tt_xembed_test_delay, __ATOMIC_RELAXED)) usleep((useconds_t)d * 1000);
+            pthread_mutex_lock(&c->lock);
+            bool first = !c->has_origin, was = c->lost, lost = m.id && c->bitmap_there;
+            c->origin = { (int32_t)m.offset, (int32_t)m.stride }; c->has_origin = true;
+            bool regained = was && !lost && c->drew <= m.stamp, ask = regained && !c->regained;   /* (E can draw before this message is read) */
+            c->regained = regained;
+            c->lost = lost || c->regained;
+            bool same = !first && c->lost == was;
+            pthread_mutex_unlock(&c->lock);
+            if (ask) tt_user_xembed_parent_shown(c->e);   /* what E drew is gone: it paints again */
+            if (same) break;
+        }
+        [[fallthrough]];
         case XE_EXPOSE: {   /* everything again */
             pthread_mutex_lock(&c->lock);
             for (sbuf &b : c->bufs) if (b.live) { b.pend = { 0, 0, b.w, b.h }; b.pend_on = true; }
@@ -193,11 +212,6 @@ void *reader(void *arg)
             tt_gdi_embed_reflush(c->e);
             break;
         }
-        case XE_ORIGIN:
-            pthread_mutex_lock(&c->lock);
-            c->origin = { (int32_t)m.offset, (int32_t)m.stride }; c->has_origin = true;
-            pthread_mutex_unlock(&c->lock);
-            break;
         case XE_MOUSE: case XE_KEY:
             if (m.op == XE_MOUSE) { tt::ScopedLock l(clients_lock); pointer_in = c; }
             tt_user_xembed_input(c->e, &m);
@@ -230,16 +244,17 @@ void *reader(void *arg)
 struct asking { HWND e, parent; };
 pthread_mutex_t asking_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<asking> askings;
-/* the window whose bitmap a child of parent uses has none (user32_ext.cpp shows()) */
-bool has_no_bitmap(HWND parent)
+/* the window whose bitmap a child of parent uses; none: it has no bitmap (user32_ext.cpp shows()) */
+HWND bitmap_window(HWND parent, bool *none)
 {
+    *none = false;
     for (int d = 0; parent && d < 64; d++) {
         tt_xwin_info i;
-        if (!tt_xwin_local_info(parent, &i) && !tt_xwin_query(parent, &i)) return false;
-        if (!(i.style & 0x40000000u /* WS_CHILD */) || (i.exstyle & 0x80000u /* WS_EX_LAYERED */)) return (i.exstyle & 0x00200000u) != 0;
+        if (!tt_xwin_local_info(parent, &i) && !tt_xwin_query(parent, &i)) return NULL;
+        if (!(i.style & 0x40000000u /* WS_CHILD */) || (i.exstyle & 0x80000u /* WS_EX_LAYERED */)) { *none = (i.exstyle & 0x00200000u) != 0; return parent; }
         parent = (HWND)(uintptr_t)i.parent;
     }
-    return false;
+    return NULL;
 }
 client *open_client(HWND e, HWND parent)
 {
@@ -260,7 +275,8 @@ client *open_client(HWND e, HWND parent)
     if (cr.pid != pid) TT_TRACE("window %p: composed by process %d (the parent's process %d is embedded there)\n", e, (int)cr.pid, (int)pid);
     pid = cr.pid;
     client *c = new client();
-    c->parent_none = has_no_bitmap(parent);   /* shortcut: not asked again when a window above parent gets another parent */
+    /* shortcut: not asked again when a window above parent gets another parent */
+    c->bitmap_there = tt_xwin_owner(bitmap_window(parent, &c->parent_none), NULL) == pid;
     pixman_region32_init(&c->layers);
     c->e = e; c->parent = parent; c->pid = pid; c->sock = s; c->next_id = 1; c->cursor = -1;
     tt_xwin_info pi;
@@ -305,11 +321,22 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
     if (w <= 0 || h <= 0) return true;
     /* (bug: the white class brush of a browser's child covered its content); swapchains on E have channels of their own */
     tt_window *win = tt_window_get(e);
+    pthread_mutex_lock(&c->lock);
+    if (damage) { c->drew = tt_monotonic_100ns(); if (c->regained) c->lost = c->regained = false; }
+    bool lost = c->lost;
+    pthread_mutex_unlock(&c->lock);
+    bool own = win && (win->exstyle & 0x80000u /* WS_EX_LAYERED */) && __atomic_load_n(&win->lw_state, __ATOMIC_ACQUIRE);   /* E has a bitmap of its own */
     pixman_region32_t layers;
-    bool hidden = win && tt_window_hidden_layer(win, c->parent_none, &layers);
+    bool hidden = win && tt_window_hidden_layer(win, c->parent_none || (lost && !own), &layers);
     tt::ScopedLock l(c->lock);
     if (c->closed) { if (hidden) pixman_region32_fini(&layers); return true; }
-    bool nothing = hidden && !c->layers_on && !pixman_region32_not_empty(&layers);   /* nor did anything show before */
+    if (c->lost != lost) {   /* changed meanwhile */
+        l.unlock();
+        if (hidden) pixman_region32_fini(&layers);
+        return tt_xembed_present(e, px, w, h, pitch, damage);
+    }
+    /* nothing to show, nor did anything show before; or it is not known yet (the first XE_ORIGIN brings all of it) */
+    bool nothing = !c->has_origin || (hidden && !c->sent && !pixman_region32_not_empty(&layers));
     if (!nothing && (hidden != c->layers_on || (hidden && !pixman_region32_equal(&layers, &c->layers)))) {   /* other parts show: all again */
         for (sbuf &b : c->bufs) if (b.live) { b.pend = { 0, 0, b.w, b.h }; b.pend_on = true; }
         c->unsent = { 0, 0, w, h }; c->unsent_on = true;
@@ -353,7 +380,7 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
     u.left = std::max(0L, (long)u.left); u.top = std::max(0L, (long)u.top); u.right = std::min((long)w, (long)u.right); u.bottom = std::min((long)h, (long)u.bottom);
     tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pick->id;
     m.offset = (uint32_t)u.left; m.stride = (uint32_t)u.top; m.w = (uint32_t)std::max(0L, (long)(u.right - u.left)); m.h = (uint32_t)std::max(0L, (long)(u.bottom - u.top));
-    if (send_locked(c, m)) { pick->busy = true; c->unsent_on = false; c->dirty = false; }
+    if (send_locked(c, m)) { pick->busy = true; c->unsent_on = false; c->dirty = false; c->sent = !hidden || pixman_region32_not_empty(&c->layers); }
     else c->dirty = true;   /* not sent (the socket is full): the damage stays unsent, again with the next flush */
     return true;
 }

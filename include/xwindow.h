@@ -186,7 +186,7 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
  *     none: refused); XP_PRESENT (id; offset/stride/w/h: the damage); XP_FREE; XE_CURSOR
  *     (id: the IDC_ shape, 0 hidden); XE_FOCUS (id 1: a window under E has the keyboard focus, 0: not);
  *     XE_CAPTURE (id 1/0: a window under E captured the mouse).
- *   P's process -> E's: XP_RELEASE; XE_ORIGIN (offset/stride: P's client origin on the screen);
+ *   P's process -> E's: XP_RELEASE; XE_ORIGIN (offset/stride: P's client origin on the screen; id: what is drawn into P is lost, stamp: since when, or no longer);
  *     XE_MOUSE (id: the message, flags: its wParam, offset/stride: the point relative to E's window
  *     origin; WM_MOUSEWHEEL/HWHEEL: the screen point); XE_LEAVE (the pointer left E);
  *     XE_KEY (id: the message, modifier: wParam, point: lParam, stamp: the characters a key-down makes);

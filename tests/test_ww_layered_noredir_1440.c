@@ -9,12 +9,14 @@
  *  4. hidden while the game started and shown again, its round corners were white: the never drawn (white) surface of the
  *     web view's child window, embedded in the UpdateLayeredWindow window, was put on screen when it became visible again.
  * Found with that: another thread could draw over the picture during an UpdateLayeredWindow, or make it draw nothing by
- * resizing; the picture was lost when something asked for a DC while the window was minimized.
+ * resizing; the picture was lost when something asked for a DC while the window was minimized; what a plain child of
+ * another process draws in an UpdateLayeredWindow window showed; it stayed empty when that window got attributes.
  * Rows named q1440.* are recorded on Windows 11 26100, files sweep121_win26100_{x64,x86}.tsv (the same on both). Those of
  * children come from a program with a Windows 10 manifest: without one Windows creates no layered child, Titania does.
  * INFERRED: combinations of those rows that are not recorded themselves; also, this program having no manifest, the plain
  * and style children of another process below a parent with the style (the recording ran out of time there).
  * The surface checks need a compositor and TITANIA_TEST_HOOKS=1; the window state is checked without them too.
+ * tests/run_tests.sh starts the parts (PART) one by one, without an argument all of them run.
  * "diag": tests/run_tests.sh sends the signals (SIGNALME lines) and checks the TITANIA_DEBUG=1 log.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +28,9 @@
 
 #define EX_NOREDIR 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */
 #define NO_FRAME   0xDEADBEEFu /* TitaniaWlTestCompose: no GDI frame was ever presented */
+
+#define FIRST  RGB(0x11, 0x22, 0x33)
+#define SECOND RGB(0x44, 0x55, 0x66)
 
 static int g_fails;
 #define CHECK(cond, fmt, ...) do { \
@@ -109,6 +114,24 @@ static LRESULT CALLBACK blank_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_ERASEBKGND) return 1;
     if (m == WM_PAINT) { ValidateRect(h, NULL); return 0; }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static COLORREF g_paint = FIRST;
+static int g_paints;
+/* draws only when it is asked to, as a web view does */
+static LRESULT CALLBACK paint_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HBRUSH b = CreateSolidBrush(g_paint);
+        FillRect(BeginPaint(h, &ps), &ps.rcPaint, b);
+        EndPaint(h, &ps);
+        DeleteObject(b);
+        g_paints++;
+        return 0;
+    }
     return DefWindowProcW(h, m, wp, lp);
 }
 
@@ -250,8 +273,6 @@ static BOOL ulw(HWND h, COLORREF c, int cx, int cy, int dirty)
     SetLastError(e);
     return r;
 }
-#define FIRST  RGB(0x11, 0x22, 0x33)
-#define SECOND RGB(0x44, 0x55, 0x66)
 #define P_FIRST  0xFF112233u
 #define P_SECOND 0xFF445566u
 static DWORD shown_at(HWND h, int x, int y)   /* what the screen shows there: opaque colour, 0 for what is behind */
@@ -582,11 +603,11 @@ static BOOL start(const char *args, DWORD flags, PROCESS_INFORMATION *pi)
 /* children of another process's window, one after the other. After those of kids[] two of the style with a layered child of
  * their own, which shows where they do not (INFERRED) */
 #define N_EMBED (N_KIDS + 2)
-static int kid(HWND plain, HWND noredir)
+static int kid(HWND plain, HWND noredir, int first, int end)
 {
     HANDLE ready = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-ready"), go = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-go");
     if (!ready || !go) return 2;
-    for (int i = 0; i < 2 * N_EMBED; i++) {
+    for (int i = first; i < end; i++) {
         int n = i / 2, k = n < N_KIDS ? n : n == N_KIDS ? 1 : 3;
         HWND e = make_kid(i & 1 ? noredir : plain, k, 10, 10);
         if (!e) return 3;
@@ -602,8 +623,9 @@ static int kid(HWND plain, HWND noredir)
     }
     return g_fails ? 5 : 0;
 }
-static void test_embedded(BOOL wl)
+static void test_embedded(BOOL wl, int quarter)
 {
+    int first = quarter * 2 * N_EMBED / 4, end = (quarter + 1) * 2 * N_EMBED / 4;
     HWND host[2];
     HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "ww1440-ready"), go = CreateEventA(NULL, FALSE, FALSE, "ww1440-go");
     for (int i = 0; i < 2; i++) {
@@ -613,11 +635,11 @@ static void test_embedded(BOOL wl)
     }
     char args[64];
     PROCESS_INFORMATION pi;
-    sprintf(args, "kid %lu %lu", (unsigned long)(ULONG_PTR)host[0], (unsigned long)(ULONG_PTR)host[1]);
+    sprintf(args, "kid %lu %lu %d %d", (unsigned long)(ULONG_PTR)host[0], (unsigned long)(ULONG_PTR)host[1], first, end);
     BOOL ok = start(args, 0, &pi);
     CHECK(ok, "CreateProcess kid");
     if (!ok) return;
-    for (int i = 0; i < 2 * N_EMBED; i++) {
+    for (int i = first; i < end; i++) {
         int n = i / 2;
         HWND h = host[i & 1];
         const char *name = n < N_KIDS ? kids[n].name : n == N_KIDS ? "style, with a layered child" : "layered_and_style.attributes, with a layered child";
@@ -646,11 +668,19 @@ static void test_embedded(BOOL wl)
 
 /* Children of another process's windows that are hidden and shown again: rows q1440.kids.aware.plain_top.
  * child_of_another_process.plain_child.{GetDC_only,FillRect} and .UpdateLayeredWindow_top.child_of_another_process.
- * layered_child.SetLayeredWindowAttributes (sweep234, x64 and x86 the same) */
-static const struct { int host, rounds; const char *what; long long want; } again_steps[] = {   /* want: pixel, -1: no GDI frame at all */
+ * plain_child.{FillRect,FillRect.attributes_of_the_top,FillRect.attributes_then_style_off_and_on},
+ * .layered_child.SetLayeredWindowAttributes (sweep234, x64 and x86 the same); INFERRED: the two that draw a part */
+static const struct { int host, rounds; const char *what; long long want; } again_steps[] = {   /* want: pixel, -1: no GDI frame at all, 0: a transparent one */
     { 0, 2, "a child that asked for a DC and drew nothing", -1 },
     { 0, 1, "... that has drawn", 0x112233 },
     { 0, 1, "... that draws again after its parent was hidden and shown", 0x445566 },
+    { 1, 2, "a plain child of an UpdateLayeredWindow window that has drawn", -1 },
+    { 1, 1, "... after SetLayeredWindowAttributes on that window", -1 },
+    { 1, 2, "... that draws again", 0x445566 },
+    { 1, 1, "... after the style went off and on", 0x445566 },
+    { 1, 2, "... that draws after UpdateLayeredWindow", 0 },
+    { 1, 1, "... that draws a part before its process heard of SetLayeredWindowAttributes", 0x445566 },
+    { 1, 1, "... that is a layered one of its own after UpdateLayeredWindow and draws a part", 0x112233 },
     { 1, 2, "a layered child of an UpdateLayeredWindow window, set up", 0x112233 },
 };
 #define N_AGAIN (int)(sizeof again_steps / sizeof *again_steps)
@@ -661,14 +691,29 @@ static int kid_again(HWND plain, HWND layered)
     if (!ready || !go) return 2;
     for (int i = 0; i < N_AGAIN; i++) {
         if (i == 0) e = CreateWindowExW(0, L"ww1440blank", L"child", WS_CHILD | WS_VISIBLE, 10, 10, 60, 50, plain, NULL, NULL, NULL);
-        if (i == 3) e = make_kid(layered, 2, 10, 10);
+        if (i == 3) e = CreateWindowExW(0, L"ww1440blank", L"child", WS_CHILD | WS_VISIBLE, 10, 10, 60, 50, layered, NULL, NULL, NULL);
+        if (i == 10) { DestroyWindow(e); e = make_kid(layered, 2, 10, 10); }
         if (!e) return 3;
         if (i == 0) ReleaseDC(e, GetDC(e));
-        if (i == 1 || i == 2) fill(e, i == 1 ? FIRST : SECOND);
+        if (i == 1 || i == 3 || i == 7) fill(e, FIRST);
+        if (i == 2 || i == 5) fill(e, SECOND);
+        if (i == 7 || i == 9) { xembed_t x = (xembed_t)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest"); if (x) x(NULL, -8, i == 7 ? 200 : 0, NULL); }   /* for step 8 */
+        if (i == 8) fill_to(e, SECOND, 20);
+        if (i == 9) {
+            SetWindowLongPtrW(e, GWL_EXSTYLE, GetWindowLongPtrW(e, GWL_EXSTYLE) | WS_EX_LAYERED);
+            CHECK(SetLayeredWindowAttributes(e, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes in the child");
+            fill_to(e, FIRST, 20);
+        }
         SetEvent(ready);
         if (!wait_pumping(go, 60000)) return 4;
     }
     return g_fails ? 5 : 0;
+}
+static void style_off_and_on(HWND h)
+{
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_LAYERED);
+    SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED);
 }
 static void test_embedded_again(BOOL wl)
 {
@@ -696,13 +741,111 @@ static void test_embedded_again(BOOL wl)
             CHECK(out[0] == 1, "%s: %llu embedded children, want 1", again_steps[i].what, out[0]);
             CHECK(want < 0 ? out[1] == 0 : c == want, "%s%s: %llu GDI frames, pixel %06llx, want %06llx", again_steps[i].what, round ? ", shown again" : "", out[1], c & 0xFFFFFF, want & 0xFFFFFF);
         }
+        if (wl && p_xembed && i >= 7 && i <= 9) {
+            long long d = p_xembed(h, -7, 0, out);
+            if (i > 7) CHECK(d == (60 << 16 | 50), "%s: damage %llx, want the whole child", again_steps[i].what, d);
+        }
         if (i == 1) again(h);
+        if (i == 3 || i == 7) CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes");
+        if (i == 5 || i == 6 || i == 8) style_off_and_on(h);
+        if (i == 6 || i == 8) CHECK(ulw(h, RGB(0x80, 0x80, 0x80), 200, 120, 0), "UpdateLayeredWindow");
+        if (i == 8 && wl && p_xembed) {   /* the picture covers it first */
+            for (DWORD start = GetTickCount(); (c = p_xembed(h, 20, 20, out)) != 0 && GetTickCount() - start < 10000; ) pump_for(10);
+            CHECK(c == 0, "still pixel %06llx after UpdateLayeredWindow", c & 0xFFFFFF);
+            p_xembed(h, -7, 0, out);
+        }
         SetEvent(go);
     }
     DWORD code = 99;
     CHECK(wait_pumping(pi.hProcess, 30000) && GetExitCodeProcess(pi.hProcess, &code) && code == 0, "again: exit code %lu", code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
     DestroyWindow(host[0]); DestroyWindow(host[1]);
+}
+
+/* A child that draws only in WM_PAINT: what it drew into an UpdateLayeredWindow window, or a layered one not set up yet, is
+ * lost, so SetLayeredWindowAttributes asks it to paint, as it does the children of its own process (INFERRED: sweep234's
+ * child answers no WM_PAINT) */
+static int kid_paint(HWND hidden, HWND shown, HWND picture)
+{
+    HANDLE ready = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-ready"), go = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-go");
+    HWND host[3] = { hidden, shown, picture }, e[3];
+    if (!ready || !go) return 2;
+    for (int i = 0; i < 3; i++) {
+        e[i] = CreateWindowExW(0, L"ww1440paint", L"child", WS_CHILD | WS_VISIBLE, 10, 10, 60, 50, host[i], NULL, NULL, NULL);
+        if (!e[i]) return 3;
+        InvalidateRect(e[i], NULL, FALSE);
+    }
+    for (DWORD start = GetTickCount(); g_paints < 2 || GetTickCount() - start < 50; pump_for(10)) if (GetTickCount() - start > 10000) return 4;   /* (2: the one in the hidden window may wait) */
+    SetEvent(ready);
+    if (!wait_pumping(go, 60000)) return 5;
+    g_paint = SECOND;
+    InvalidateRect(e[0], NULL, FALSE);
+    SetEvent(ready);
+    if (!wait_pumping(go, 60000)) return 6;
+    return g_fails ? 7 : 0;
+}
+/* places the embedded children while the other thread changes what they need to know: 300 ms between looking and telling */
+static DWORD WINAPI placer(void *ev)
+{
+    HWND w = CreateWindowExW(0, L"ww1440blank", L"placer", WS_POPUP, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    p_xembed(NULL, -9, 300, NULL);
+    SetWindowPos(w, NULL, 10, 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetEvent(((HANDLE *)ev)[0]);
+    WaitForSingleObject(((HANDLE *)ev)[1], 60000);   /* the end of its window places them again */
+    return 0;
+}
+static void test_embedded_paint(BOOL wl)
+{
+    static const char *const what[3] = { "a hidden window, then shown", "a window not set up yet", "a window after UpdateLayeredWindow" };
+    HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "ww1440-ready"), go = CreateEventA(NULL, FALSE, FALSE, "ww1440-go");
+    HWND host[3] = { top_window(WS_EX_LAYERED, FALSE), top_window(WS_EX_LAYERED, TRUE), top_window(WS_EX_LAYERED, TRUE) };
+    CHECK(ulw(host[2], RGB(0x80, 0x80, 0x80), 200, 120, 0), "UpdateLayeredWindow");
+    char args[64];
+    PROCESS_INFORMATION pi;
+    unsigned long long out[4];
+    sprintf(args, "paint %lu %lu %lu", (unsigned long)(ULONG_PTR)host[0], (unsigned long)(ULONG_PTR)host[1], (unsigned long)(ULONG_PTR)host[2]);
+    BOOL ok = start(args, 0, &pi);
+    CHECK(ok, "CreateProcess paint");
+    if (!ok) return;
+    CHECK(wait_pumping(ready, 30000), "paint: not ready");
+    for (int i = 0; i < 3; i++) CHECK(SetLayeredWindowAttributes(host[i], 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes on %s", what[i]);
+    ShowWindow(host[0], SW_SHOWNA);
+    if (wl && p_xembed) {
+        DWORD start = GetTickCount();
+        for (int i = 0; i < 3; i++) {
+            long long c;
+            while ((c = p_xembed(host[i], 20, 20, out)) != 0x112233 && GetTickCount() - start < 10000) pump_for(10);
+            CHECK(c == 0x112233, "%s: %llu GDI frames of a child that draws in WM_PAINT, pixel %06llx", what[i], out[1], c & 0xFFFFFF);
+        }
+        /* SetLayeredWindowAttributes while another thread places the children: what that one read before may not count */
+        HWND h = host[0];
+        HANDLE ev[2] = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL) }, t;
+        long long c;
+        style_off_and_on(h);
+        CHECK(ulw(h, RGB(0x80, 0x80, 0x80), 200, 120, 0), "UpdateLayeredWindow again");
+        for (start = GetTickCount(); (c = p_xembed(h, 20, 20, out)) != 0 && GetTickCount() - start < 10000; ) pump_for(10);
+        CHECK(c == 0, "still pixel %06llx after UpdateLayeredWindow", c & 0xFFFFFF);
+        t = CreateThread(NULL, 0, placer, ev, 0, NULL);
+        for (start = GetTickCount(); (c = p_xembed(NULL, -9, 0, NULL)) != -1 && GetTickCount() - start < 10000; ) Sleep(1);
+        CHECK(c == -1, "the other thread did not place the children");
+        CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes again");
+        CHECK(WaitForSingleObject(ev[0], 10000) == WAIT_OBJECT_0, "the other thread's SetWindowPos");
+        SetEvent(go);
+        CHECK(wait_pumping(ready, 30000), "paint: no second colour");
+        for (start = GetTickCount(); (c = p_xembed(h, 20, 20, out)) != 0x445566 && GetTickCount() - start < 10000; ) Sleep(5);   /* (messages could place them again) */
+        CHECK(c == 0x445566, "pixel %06llx of a child that was placed meanwhile, want 445566", c & 0xFFFFFF);
+        SetEvent(ev[1]);
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0, "the other thread");
+        CloseHandle(t); CloseHandle(ev[0]); CloseHandle(ev[1]);
+    } else {
+        SetEvent(go);
+        CHECK(wait_pumping(ready, 30000), "paint: no second colour");
+    }
+    SetEvent(go);
+    DWORD code = 99;
+    CHECK(wait_pumping(pi.hProcess, 30000) && GetExitCodeProcess(pi.hProcess, &code) && code == 0, "paint: exit code %lu", code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
+    for (int i = 0; i < 3; i++) DestroyWindow(host[i]);
 }
 
 static void test_create_process_errors(void)
@@ -748,6 +891,18 @@ static int diag(void)
     return g_fails != 0;
 }
 
+/* PART: the program's argument, none: every part */
+static const char *g_part;
+static int g_parts;
+static BOOL part(const char *name)
+{
+    BOOL run = !g_part || !strcmp(g_part, name);
+    g_parts += run;
+    return run;
+}
+
+static HWND arg_window(const char *a) { return (HWND)(ULONG_PTR)strtoul(a, NULL, 10); }
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "sleep")) { Sleep(60000); return 0; }
@@ -763,8 +918,14 @@ int main(int argc, char **argv)
     wc.lpszClassName = L"ww1440white";
     wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
     CHECK(RegisterClassW(&wc), "RegisterClass white");
-    if (argc > 3 && !strcmp(argv[1], "again")) return kid_again((HWND)(ULONG_PTR)strtoul(argv[2], NULL, 10), (HWND)(ULONG_PTR)strtoul(argv[3], NULL, 10));
-    if (argc > 3 && !strcmp(argv[1], "kid")) return kid((HWND)(ULONG_PTR)strtoul(argv[2], NULL, 10), (HWND)(ULONG_PTR)strtoul(argv[3], NULL, 10));
+    wc.lpfnWndProc = paint_proc;
+    wc.lpszClassName = L"ww1440paint";
+    wc.hbrBackground = NULL;
+    CHECK(RegisterClassW(&wc), "RegisterClass paint");
+    if (argc > 3 && !strcmp(argv[1], "again")) return kid_again(arg_window(argv[2]), arg_window(argv[3]));
+    if (argc > 5 && !strcmp(argv[1], "kid")) return kid(arg_window(argv[2]), arg_window(argv[3]), atoi(argv[4]), atoi(argv[5]));
+    if (argc > 4 && !strcmp(argv[1], "paint")) return kid_paint(arg_window(argv[2]), arg_window(argv[3]), arg_window(argv[4]));
+    if (argc > 1) g_part = argv[1];
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     p_compose = (compose_t)(void *)GetProcAddress(u32, "TitaniaWlTestCompose");
@@ -776,16 +937,17 @@ int main(int argc, char **argv)
     DestroyWindow(probe);
     if (getenv("WW1440_NEED_WAYLAND")) CHECK(wl, "no compositor or no TITANIA_TEST_HOOKS=1");
 
-    test_layered(wl);
-    test_noredir(wl);
-    test_top_rows(wl);
-    test_picture_kept(wl);
-    test_update_threads(wl);
-    test_child_rows(wl);
-    test_fullscreen_bars(wl);
-    test_embedded(wl);
-    test_embedded_again(wl);
-    test_create_process_errors();
+    if (part("windows")) { test_layered(wl); test_noredir(wl); test_fullscreen_bars(wl); test_create_process_errors(); }
+    if (part("toplevels")) test_top_rows(wl);
+    if (part("pictures")) { test_picture_kept(wl); test_update_threads(wl); }
+    if (part("children")) test_child_rows(wl);
+    if (part("embedded1")) test_embedded(wl, 0);
+    if (part("embedded2")) test_embedded(wl, 1);
+    if (part("embedded3")) test_embedded(wl, 2);
+    if (part("embedded4")) test_embedded(wl, 3);
+    if (part("embedded-again")) test_embedded_again(wl);
+    if (part("embedded-paint")) test_embedded_paint(wl);
+    CHECK(g_parts, "no part %s", g_part);
     if (g_fails) { printf("TEST_WW_LAYERED_NOREDIR_1440 FAILED (%d failures, wayland=%d)\n", g_fails, (int)wl); return 1; }
     printf("TEST_WW_LAYERED_NOREDIR_1440 OK (wayland=%d)\n", (int)wl);
     return 0;
