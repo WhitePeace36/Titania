@@ -53,10 +53,20 @@ static volatile LONGLONG g_ret;
 static volatile DWORD g_err, g_exc;
 static HMODULE g_nt, g_k32;
 
+static volatile DWORD g_xn;             /* the parameters of the last caught exception */
+static volatile ULONG_PTR g_xp[3];
+static __inline int xnote(const EXCEPTION_RECORD *r)
+{
+    int i;
+    g_xn = r->NumberParameters;
+    for (i = 0; i < 3; i++) g_xp[i] = (DWORD)i < r->NumberParameters ? r->ExceptionInformation[i] : 0;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 /* ---- structured exceptions: __try, and with MinGW a vectored handler that jumps out ---- */
 #ifdef _MSC_VER
 #define TRY __try {
-#define CATCH } __except (EXCEPTION_EXECUTE_HANDLER) { g_exc = GetExceptionCode(); }
+#define CATCH } __except (xnote(GetExceptionInformation()->ExceptionRecord)) { g_exc = GetExceptionCode(); }
 static void seh_init(void) {}
 #else
 #pragma GCC diagnostic ignored "-Wclobbered"     /* a local may be stale after a caught exception; the real runs use __try */
@@ -69,6 +79,7 @@ static LONG CALLBACK seh_veh(EXCEPTION_POINTERS *ep)
     if (!g_armed || GetCurrentThreadId() != g_armed_tid || (c >> 30) < 2) return EXCEPTION_CONTINUE_SEARCH;
     g_armed = 0;
     g_exc = c;
+    xnote(ep->ExceptionRecord);
     longjmp(g_jb, 1);
 }
 #define TRY if (!setjmp(g_jb)) { g_armed_tid = GetCurrentThreadId(); g_armed = 1;
@@ -204,7 +215,7 @@ static void reg_string(const WCHAR *sub, const WCHAR *name, WCHAR *out, DWORD n)
 }
 
 /* the machine: rows of kind INFO, which no comparison looks at */
-static void grp_env(int arg)
+static __inline void grp_env(int arg)
 {
     static const WCHAR cv[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     OSVERSIONINFOEXW v;
@@ -303,7 +314,7 @@ static void run_group(const Group *g, int gi, HANDLE map, DWORD end)
         while (WaitForSingleObject(pi.hProcess, 20) == WAIT_TIMEOUT) {
             now = GetTickCount();
             if (g_sh->cur != last) { last = g_sh->cur; tc = now; }
-            if (now - tc > 15000 || now - t0 > (DWORD)g->ms || (LONG)(now - end) > 0) {
+            if (now - tc > (g->ms > 45000 ? 25000u : 15000u) || now - t0 > (DWORD)g->ms || (LONG)(now - end) > 0) {
                 hung = 1;
                 TerminateProcess(pi.hProcess, 0xDEAD);
                 WaitForSingleObject(pi.hProcess, 5000);
