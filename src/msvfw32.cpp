@@ -24,6 +24,7 @@
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -447,6 +448,14 @@ static size_t dib_header_bytes(const BITMAPINFOHEADER_ *bi)
     return (size_t)bi->biSize + extra;
 }
 
+static uint32_t dib_colors(const BITMAPINFOHEADER_ &h, const void *table, RGBQUAD_ *pal)   /* 0 without a readable colour table */
+{
+    const uint32_t n = h.biBitCount <= 8 ? dib_color_count(&h) : 0;
+    if (!n || !tt_mem_readable(table, n * sizeof(RGBQUAD_))) return 0;
+    memcpy(pal, table, n * sizeof(RGBQUAD_));
+    return n;
+}
+
 /* One reading of a DIB header with its colours or masks. The program can change its own while a frame is converted, and each
  * dib_* helper reads the header again: a conversion works on this. */
 struct DibSnap {
@@ -465,10 +474,7 @@ static bool dib_snapshot(const BITMAPINFOHEADER_ *bi, DibSnap &s)
         if (!tt_mem_readable(bi + 1, sizeof s.masks)) return false;
         memcpy(s.masks, bi + 1, sizeof s.masks);
     }
-    s.ncolors = s.h.biBitCount <= 8 ? dib_color_count(&s.h) : 0;
-    const uint8_t *q = (const uint8_t *)bi + size;
-    if (s.ncolors && tt_mem_readable(q, s.ncolors * sizeof(RGBQUAD_))) memcpy(s.pal, q, s.ncolors * sizeof(RGBQUAD_));
-    else s.ncolors = 0;
+    s.ncolors = dib_colors(s.h, (const uint8_t *)bi + size, s.pal);
     s.h.biSize = sizeof s.h;
     return true;
 }
@@ -1536,6 +1542,8 @@ struct FfmpegIn {
     BITMAPINFOHEADER_ h;   /* (biSize: this struct's part, not the program's) */
     uint8_t *extra = nullptr;
     uint32_t extra_n = 0;
+    RGBQUAD_ pal[256];
+    uint32_t ncolors = 0;
     LRESULT read(const BITMAPINFOHEADER_ *bi, tt::CallRefs &refs)
     {
         if (!bi || !tt_mem_readable(bi, sizeof h)) return ICERR_BADFORMAT_;
@@ -1543,6 +1551,7 @@ struct FfmpegIn {
         const DWORD size = h.biSize;
         if (size < sizeof h || size > 65536u) return ICERR_BADFORMAT_;
         h.biSize = sizeof h;
+        ncolors = dib_colors(h, (const uint8_t *)bi + size, pal);
         if (size == sizeof h) return ICERR_OK_;
         if (!tt_mem_readable(bi, size)) return ICERR_BADFORMAT_;
         extra_n = size - (uint32_t)sizeof h;
@@ -1626,6 +1635,7 @@ static LRESULT ffmpeg_decompress(FfmpegState *st, const ICDECOMPRESS_ &ic)
     refs.hold(pkt, [](void *p) { AVPacket *k = (AVPacket *)p; av.av_packet_free(&k); });
     if (av.av_new_packet(pkt, (int)src_len) < 0) return ICERR_MEMORY_;
     memcpy(pkt->data, ic.lpInput, src_len);
+    if (in.ncolors && !tt_av_packet_palette(av, pkt, in.pal, in.ncolors)) return ICERR_MEMORY_;
 
     FfmpegPic *pic;
     {
@@ -1714,7 +1724,9 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         return ffmpeg_query_ok(st, (const BITMAPINFOHEADER_ *)lp1, (const BITMAPINFOHEADER_ *)lp2);
     case ICM_DECOMPRESS_GET_FORMAT_: {
         if (!st || !st->desc) return ICERR_BADHANDLE_;
-        auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
+        DibSnap in;
+        if (!dib_snapshot((const BITMAPINFOHEADER_ *)lp1, in)) return ICERR_BADFORMAT_;
+        const auto *biIn = &in.h;
         auto *biOut = (BITMAPINFOHEADER_ *)lp2;
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
@@ -1729,7 +1741,8 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
             obpp = biIn->biBitCount;
         }
         if (!biOut) return (LRESULT)(sizeof(BITMAPINFOHEADER_) + (obpp == 8 ? 256u * 4u : 0u));
-        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
+        const size_t pal_size = obpp == 8 ? in.ncolors * sizeof(RGBQUAD_) : 0;
+        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_) + pal_size)) return ICERR_BADPARAM_;
         size_t stride = 0;
         uint64_t img_sz = 0;
         if (!dib_stride((int32_t)ow, obpp, &stride) || !tt_dib_bytes(stride, oh, &img_sz, MAX_DIB_BYTES) || img_sz == 0)
@@ -1742,6 +1755,17 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         biOut->biBitCount = obpp;
         biOut->biCompression = BI_RGB_;
         biOut->biSizeImage = (DWORD)img_sz;
+        if (pal_size && in.ncolors < 256) biOut->biClrUsed = in.ncolors;
+        memcpy(biOut + 1, in.pal, pal_size);
+        return ICERR_OK_;
+    }
+    case ICM_DECOMPRESS_GET_PALETTE_: {   /* the colours of an 8-bit output are those of the input */
+        DibSnap in;
+        if (!dib_snapshot((const BITMAPINFOHEADER_ *)lp1, in) || !in.ncolors) return ICERR_UNSUPPORTED_;
+        if (!lp2) return (LRESULT)(sizeof(BITMAPINFOHEADER_) + sizeof in.pal);
+        const size_t n = in.ncolors * sizeof(RGBQUAD_);
+        if (!tt_mem_writable((void *)lp2, sizeof(BITMAPINFOHEADER_) + n)) return ICERR_BADPARAM_;
+        memcpy((BITMAPINFOHEADER_ *)lp2 + 1, in.pal, n);
         return ICERR_OK_;
     }
     case ICM_DECOMPRESS_BEGIN_: {
@@ -3227,17 +3251,20 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
         new_bi_out = new_bi_in;
         if (lpbi->biBitCount <= 8) new_pal = create_palette_from_dib(lpbi);
     } else {
-        BITMAPINFOHEADER_ out_bi{};
-        new_hic = tt_ICGetDisplayFormat(nullptr, lpbi, &out_bi, 32, 0, 0);
+        /* a codec whose only output has 8 bits writes its colours too (bug: behind a bare header on our stack) */
+        new_bi_out.resize(sizeof(BITMAPINFOHEADER_) + 256 * sizeof(RGBQUAD_));
+        auto *out_bi = (BITMAPINFOHEADER_ *)new_bi_out.data();
+        { tt::CallOut app; new_hic = tt_ICGetDisplayFormat(nullptr, lpbi, out_bi, 32, 0, 0); }
         if (!new_hic) return FALSE;
-        out_bi.biSize = sizeof(BITMAPINFOHEADER_);
-        if (tt_ICSendMessage(new_hic, ICM_DECOMPRESS_BEGIN_, (DWORD_PTR)lpbi, (DWORD_PTR)&out_bi) != ICERR_OK_) {
+        out_bi->biSize = sizeof(BITMAPINFOHEADER_);
+        LRESULT begun;
+        { tt::CallOut app; begun = tt_ICSendMessage(new_hic, ICM_DECOMPRESS_BEGIN_, (DWORD_PTR)lpbi, (DWORD_PTR)out_bi); }
+        if (begun != ICERR_OK_) {
             tt_ICClose(new_hic);
             return FALSE;
         }
         new_hic_begun = true;
-        new_bi_out.resize(sizeof(BITMAPINFOHEADER_));
-        memcpy(new_bi_out.data(), &out_bi, sizeof(BITMAPINFOHEADER_));
+        if (const size_t n = dib_header_bytes(out_bi)) new_bi_out.resize(n);
     }
 
     *out_old_hic = dd->hic;
@@ -3279,7 +3306,7 @@ static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BI
     HANDLE old_pal = nullptr;
     BOOL ok = FALSE;
     {
-        tt::ScopedLock op(ref.ptr->op_mtx);
+        tt::UnwindLock op(ref.ptr->op_mtx);   /* (a codec of the program can fail in it) */
         ok = drawdib_begin_locked(ref.ptr, hdc, dxDst, dyDst, bi_snap, dxSrc, dySrc, wFlags,
                                   &old_hic, &old_hic_begun, &old_pal);
     }
@@ -3318,7 +3345,7 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
     BOOL result = FALSE;
 
     {
-        tt::ScopedLock op(ref.ptr->op_mtx);
+        tt::UnwindLock op(ref.ptr->op_mtx);   /* (a codec of the program can fail in it, or at the program's picture) */
         DrawDibState *dd = ref.ptr;
 
         auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
@@ -3358,10 +3385,12 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
         if (!hdc && (wFlags & DDF_SAME_HDC_)) hdc = dd->hdc;
 
         bool need_begin = false;
+        std::vector<uint8_t> in_hdr, out_hdr;   /* copies: the codec can call DrawDibBegin or DrawDibEnd with the same handle */
         BITMAPINFOHEADER_ *eff_bi = !bi_snap.empty() ? (BITMAPINFOHEADER_ *)bi_snap.data() : nullptr;
         if (!eff_bi) {
             if (!dd->begun || dd->bi_in_buf.size() < sizeof(BITMAPINFOHEADER_)) return FALSE;
-            eff_bi = (BITMAPINFOHEADER_ *)dd->bi_in_buf.data();
+            in_hdr = dd->bi_in_buf;
+            eff_bi = (BITMAPINFOHEADER_ *)in_hdr.data();
         } else if (!dd->begun || !(wFlags & DDF_SAME_DRAW_) || dib_headers_differ(dd->bi_in_buf, eff_bi)) {
             need_begin = true;
         }
@@ -3398,20 +3427,25 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             dd->dxSrc = dxSrc; dd->dySrc = dySrc;
             if (hdc) dd->hdc = hdc;
 
-            auto *out_bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
+            out_hdr = dd->bi_out_buf;
+            auto *out_bi = (BITMAPINFOHEADER_ *)out_hdr.data();
             size_t out_img_bytes = 0;
             if (!dib_image_bytes(out_bi, &out_img_bytes)) break;
 
             std::vector<uint8_t> frame(out_img_bytes);
             int64_t t_decomp = 0;
             if (dd->hic) {
-                size_t in_probe = eff_bi->biSizeImage ? (size_t)eff_bi->biSizeImage : 1u;
-                if (!tt_mem_readable(lpBits, in_probe)) break;
+                /* the codec works on a copy; without a size (0) on the program's picture itself */
+                const size_t in_size = eff_bi->biSizeImage;
+                if (in_size > MAX_DIB_BYTES || !tt_mem_readable(lpBits, in_size ? in_size : 1u)) break;
+                std::vector<uint8_t> data(in_size);
+                if (!tt_peek_copy(data.data(), lpBits, in_size)) break;
                 int64_t td0 = monotonic_ms();
                 DWORD ic_flags = 0;
                 if (wFlags & DDF_HURRYUP_) ic_flags |= ICDECOMPRESS_HURRYUP_;
                 if (wFlags & DDF_NOTKEYFRAME_) ic_flags |= ICDECOMPRESS_NOTKEYFRAME_;
-                DWORD dr = tt_ICDecompress(dd->hic, ic_flags, eff_bi, lpBits, out_bi, frame.data());
+                DWORD dr;
+                { tt::CallOut app; dr = tt_ICDecompress(dd->hic, ic_flags, eff_bi, in_size ? data.data() : lpBits, out_bi, frame.data()); }
                 t_decomp = monotonic_ms() - td0;
                 if (dr == (DWORD)ICERR_DONTDRAW_) {
                     dd->timing.timeCount++;
@@ -3422,11 +3456,11 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
                 }
                 if (dr != ICERR_OK_) break;
             } else {
-                if (!tt_mem_readable(lpBits, out_img_bytes)) break;
-                memcpy(frame.data(), lpBits, out_img_bytes);
+                if (!tt_peek_copy(frame.data(), lpBits, out_img_bytes)) break;
             }
 
             dd->frame_buf = std::move(frame);
+            dd->bi_out_buf = out_hdr;
             dd->has_frame = true;
 
             if (wFlags & DDF_DONTDRAW_) {

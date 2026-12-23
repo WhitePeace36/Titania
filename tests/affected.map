@@ -10209,3 +10209,9 @@ src/util/flock_ns.h            ^test_named_objects_1440 (launch)\b
 tests/count_instructions.py    ^test_named_objects_1440 (start|first|locales)\b
 tests/test_named_objects_1440.c ^test_named_objects_1440\b
 tests/named_objects_1440.sh    ^test_named_objects_1440\b
+src/util/av_palette.h          ^test_video_codecs_1440 colours\b
+src/msvfw32.cpp                ^test_video_codecs_1440 (colours|lifetime)\b
+src/avifil32.cpp               ^test_video_codecs_1440 colours\b
+src/vfw_codecs.cpp             ^test_video_codecs_1440 (colours|lifetime)\b
+src/dshow_source.cpp           ^test_video_codecs_1440 (colours|lifetime)\b
+tests/test_video_codecs_1440.c ^test_video_codecs_1440\b

@@ -10,6 +10,8 @@
  */
 #include "titania.h"
 #include "util/dib.h"
+#include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "com.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -831,7 +833,6 @@ struct AvVfwInst {
     pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 #ifdef TT_HAVE_FFMPEG
     AVCodecContext *ctx = nullptr;
-    AVPacket       *pkt = nullptr;
     AVFrame        *frm = nullptr;
     SwsContext     *sws = nullptr;
     int sws_w = 0, sws_h = 0, sws_dw = 0, sws_dh = 0, sws_sf = -1, sws_df = -1;
@@ -840,7 +841,6 @@ struct AvVfwInst {
         if (sws) { av.sws_freeContext(sws); sws = nullptr; }
         sws_w = sws_h = sws_dw = sws_dh = 0; sws_sf = sws_df = -1;
         if (frm) { av.av_frame_free(&frm); frm = nullptr; }
-        if (pkt) { av.av_packet_free(&pkt); pkt = nullptr; }
         if (ctx) { av.avcodec_free_context(&ctx); ctx = nullptr; }
     }
 #endif
@@ -874,9 +874,8 @@ static LRESULT av_vfw_begin_locked(AvVfwInst *inst, const AvVfwMeta &meta, const
     const AVCodec *codec = av.avcodec_find_decoder(meta.codec_id);
     if (!codec) return ICERR_UNSUPPORTED_;
     inst->ctx = av.avcodec_alloc_context3(codec);
-    inst->pkt = av.av_packet_alloc();
     inst->frm = av.av_frame_alloc();
-    if (!inst->ctx || !inst->pkt || !inst->frm) { inst->reset(); return ICERR_MEMORY_; }
+    if (!inst->ctx || !inst->frm) { inst->reset(); return ICERR_MEMORY_; }
     inst->ctx->width = (int)iw;
     inst->ctx->height = (int)ih;
     inst->ctx->bits_per_coded_sample = in.biBitCount;
@@ -991,44 +990,65 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         BITMAPINFOHEADER_ in = {}, out = {};
         if (!read_bih(icd.lpbiInput, &in) || !read_bih(icd.lpbiOutput, &out)) return ICERR_BADFORMAT_;
         if (av_vfw_decompress_ok(kind, in, &out) != ICERR_OK_) return ICERR_BADFORMAT_;
-        auto inst = av_vfw_lookup(id);
-        if (!inst) return ICERR_BADHANDLE_;
+        if (!av_vfw_lookup(id)) return ICERR_BADHANDLE_;
         if (in.biSizeImage == 0 || in.biSizeImage > MAX_DIB_BYTES_) return ICERR_BADPARAM_;
         size_t dst_bytes = 0, dst_stride = 0;
         uint32_t dw = 0, dh = 0;
         if (!dib_image_bytes(out, &dst_bytes, &dst_stride, &dw, &dh)) return ICERR_BADFORMAT_;
         if (!tt_mem_readable(icd.lpInput, in.biSizeImage) || !tt_mem_writable(icd.lpOutput, dst_bytes))
             return ICERR_BADPARAM_;
+        if (!tt_av_load()) return ICERR_UNSUPPORTED_;
 
-        tt::ScopedLock il(inst->mtx);
-        if (!inst->ctx) {
-            LRESULT br = av_vfw_begin_locked(inst.get(), meta, in);
-            if (br != ICERR_OK_) return br;
+        /* The program's memory is read before inst->mtx is taken and written after it is given back (bug: an access violation under
+         * the lock ended the process). refs: freed also when one ends the call */
+        tt::CallRefs refs;
+        AVPacket *pkt = av.av_packet_alloc();
+        if (!pkt) return ICERR_MEMORY_;
+        refs.hold(pkt, [](void *p) { AVPacket *k = (AVPacket *)p; av.av_packet_free(&k); });
+        if (av.av_new_packet(pkt, (int)in.biSizeImage) < 0) return ICERR_MEMORY_;
+        memcpy(pkt->data, icd.lpInput, in.biSizeImage);
+        if (in.biBitCount && in.biBitCount <= 8) {
+            DWORD colors[256];
+            const DWORD all = 1u << in.biBitCount, n = in.biClrUsed && in.biClrUsed < all ? in.biClrUsed : all;
+            const uint8_t *table = (const uint8_t *)icd.lpbiInput + in.biSize;
+            if (tt_mem_readable(table, n * 4u)) {
+                memcpy(colors, table, n * 4u);
+                if (!tt_av_packet_palette(av, pkt, colors, n)) return ICERR_MEMORY_;
+            }
         }
-        av.av_packet_unref(inst->pkt);
-        if (av.av_new_packet(inst->pkt, (int)in.biSizeImage) < 0) return ICERR_MEMORY_;
-        memcpy(inst->pkt->data, icd.lpInput, in.biSizeImage);
-        if (av.avcodec_send_packet(inst->ctx, inst->pkt) < 0) { av.av_packet_unref(inst->pkt); return ICERR_ERROR_; }
-        av.av_packet_unref(inst->pkt);
-        av.av_frame_unref(inst->frm);
-        if (av.avcodec_receive_frame(inst->ctx, inst->frm) < 0 || inst->frm->width <= 0 || inst->frm->height <= 0)
-            return ICERR_DONTDRAW_;
+        uint8_t *pic = (uint8_t *)calloc(1, dst_bytes + TT_OVERREAD);   /* (the scaler can write whole vectors) */
+        if (!pic) return ICERR_MEMORY_;
+        refs.hold(pic, free);
+        {
+            auto inst = av_vfw_lookup(id);
+            if (!inst) return ICERR_BADHANDLE_;
+            tt::ScopedLock il(inst->mtx);
+            if (!inst->ctx) {
+                LRESULT br = av_vfw_begin_locked(inst.get(), meta, in);
+                if (br != ICERR_OK_) return br;
+            }
+            if (av.avcodec_send_packet(inst->ctx, pkt) < 0) return ICERR_ERROR_;
+            av.av_frame_unref(inst->frm);
+            if (av.avcodec_receive_frame(inst->ctx, inst->frm) < 0 || inst->frm->width <= 0 || inst->frm->height <= 0)
+                return ICERR_DONTDRAW_;
 
-        AVPixelFormat df = (out.biBitCount == 32) ? AV_PIX_FMT_BGRA : (out.biBitCount == 24 ? AV_PIX_FMT_BGR24 : AV_PIX_FMT_RGB555LE);
-        if (!inst->sws || inst->sws_w != inst->frm->width || inst->sws_h != inst->frm->height ||
-            inst->sws_dw != (int)dw || inst->sws_dh != (int)dh || inst->sws_sf != inst->frm->format || inst->sws_df != (int)df) {
-            if (inst->sws) av.sws_freeContext(inst->sws);
-            inst->sws = av.sws_getContext(inst->frm->width, inst->frm->height, (AVPixelFormat)inst->frm->format,
-                                          (int)dw, (int)dh, df, SWS_BILINEAR, nullptr, nullptr, nullptr);
-            if (!inst->sws) return ICERR_ERROR_;
-            inst->sws_w = inst->frm->width; inst->sws_h = inst->frm->height;
-            inst->sws_dw = (int)dw; inst->sws_dh = (int)dh;
-            inst->sws_sf = inst->frm->format; inst->sws_df = (int)df;
+            AVPixelFormat df = (out.biBitCount == 32) ? AV_PIX_FMT_BGRA : (out.biBitCount == 24 ? AV_PIX_FMT_BGR24 : AV_PIX_FMT_RGB555LE);
+            if (!inst->sws || inst->sws_w != inst->frm->width || inst->sws_h != inst->frm->height ||
+                inst->sws_dw != (int)dw || inst->sws_dh != (int)dh || inst->sws_sf != inst->frm->format || inst->sws_df != (int)df) {
+                if (inst->sws) av.sws_freeContext(inst->sws);
+                inst->sws = av.sws_getContext(inst->frm->width, inst->frm->height, (AVPixelFormat)inst->frm->format,
+                                              (int)dw, (int)dh, df, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                if (!inst->sws) return ICERR_ERROR_;
+                inst->sws_w = inst->frm->width; inst->sws_h = inst->frm->height;
+                inst->sws_dw = (int)dw; inst->sws_dh = (int)dh;
+                inst->sws_sf = inst->frm->format; inst->sws_df = (int)df;
+            }
+            bool td = out.biHeight < 0;
+            uint8_t *dp[4] = { td ? pic : pic + (size_t)(dh - 1u) * dst_stride, nullptr, nullptr, nullptr };
+            int dl[4] = { td ? (int)dst_stride : -(int)dst_stride, 0, 0, 0 };
+            av.sws_scale(inst->sws, inst->frm->data, inst->frm->linesize, 0, inst->frm->height, dp, dl);
         }
-        bool td = out.biHeight < 0;
-        uint8_t *dp[4] = { td ? (uint8_t *)icd.lpOutput : (uint8_t *)icd.lpOutput + (size_t)(dh - 1u) * dst_stride, nullptr, nullptr, nullptr };
-        int dl[4] = { td ? (int)dst_stride : -(int)dst_stride, 0, 0, 0 };
-        av.sws_scale(inst->sws, inst->frm->data, inst->frm->linesize, 0, inst->frm->height, dp, dl);
+        memcpy(icd.lpOutput, pic, dst_bytes);
         if (tt_mem_writable(icd.lpbiOutput, sizeof(BITMAPINFOHEADER_))) {
             DWORD img_sz = (DWORD)dst_bytes;
             memcpy((BYTE *)icd.lpbiOutput + offsetof(BITMAPINFOHEADER_, biSizeImage), &img_sz, sizeof(DWORD));
@@ -1224,8 +1244,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         case MCI_STATUS_LENGTH_:        p.dwReturn = 0; break;
         default:                        return MCIERR_UNSUPPORTED_FUNCTION_;
         }
-        memcpy((void *)lp2, &p, sizeof(p));
-        return 0;
+        return tt_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PLAY_: {
         tt::ScopedLock l(g_mci_vid_mtx);
@@ -1259,11 +1278,8 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        if (lp2 && tt_mem_readable((void *)lp2, sizeof(MCI_SEEK_P_))) {
-            MCI_SEEK_P_ p = {};
-            memcpy(&p, (const void *)lp2, sizeof(p));
-            it->second.position = p.dwTo;
-        }
+        MCI_SEEK_P_ p;
+        if (lp2 && tt_peek_copy(&p, (const void *)lp2, sizeof(p))) it->second.position = p.dwTo;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
@@ -1271,11 +1287,8 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        if (lp2 && tt_mem_readable((void *)lp2, sizeof(MCI_SET_P_))) {
-            MCI_SET_P_ p = {};
-            memcpy(&p, (const void *)lp2, sizeof(p));
-            if ((DWORD)lp1 & 0x00000400u) it->second.time_format = p.dwTimeFormat;
-        }
+        MCI_SET_P_ p;
+        if (lp2 && tt_peek_copy(&p, (const void *)lp2, sizeof(p)) && ((DWORD)lp1 & 0x00000400u)) it->second.time_format = p.dwTimeFormat;
         return 0;
     }
     case MCI_WHERE_: {
@@ -1283,20 +1296,18 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        MCI_RECT_P_ p = {};
-        memcpy(&p, (const void *)lp2, sizeof(p));
+        MCI_RECT_P_ p;
+        if (!tt_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
         p.left = it->second.rc[0]; p.top = it->second.rc[1];
         p.right = it->second.rc[2]; p.bottom = it->second.rc[3];
-        memcpy((void *)lp2, &p, sizeof(p));
-        return 0;
+        return tt_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PUT_: {
-        if (lp2 && tt_mem_readable((void *)lp2, sizeof(MCI_RECT_P_))) {
+        MCI_RECT_P_ p;
+        if (lp2 && tt_peek_copy(&p, (const void *)lp2, sizeof(p))) {
             tt::ScopedLock l(g_mci_vid_mtx);
             auto it = g_mci_vid_insts.find(id);
             if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-            MCI_RECT_P_ p = {};
-            memcpy(&p, (const void *)lp2, sizeof(p));
             it->second.rc[0] = p.left; it->second.rc[1] = p.top;
             it->second.rc[2] = p.right; it->second.rc[3] = p.bottom;
         }

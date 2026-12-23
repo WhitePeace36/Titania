@@ -631,6 +631,7 @@ public:
     bool video_;
     AVCodecContext *dec_ = nullptr;
     bool raw_ = false;                               /* uncompressed: frames over the packets, no decoder */
+    bool palette_due_ = false;                       /* the next packet takes the colours of an 8-bit video along */
     AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
     std::deque<AVPacket *> q_;
     bool eof_ = false;
@@ -662,6 +663,7 @@ public:
     HRESULT query_extra(const GUID &iid, void **out) override;
     HRESULT on_connect(IPin_ *peer) override;
     bool open_decoder();
+    void add_palette(AVPacket *pkt);
     static void thread(void *p);
     int process(AVFrame *f);   /* 0 ok, 1 delivery stopped, 2 past the stop position */
     int deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur);
@@ -775,8 +777,8 @@ public:
     void remove_outputs()
     {
         for (auto *o : outs_) {
-            IPin_ *peer = o->peer_;
-            if (peer) { peer->AddRef(); peer->Disconnect(); o->Disconnect(); peer->Release(); }
+            IPin_ *peer = nullptr;
+            if (o->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); o->Disconnect(); peer->Release(); }
             o->reset();
             dead_.push_back(o);   /* the application may still hold the pin */
         }
@@ -839,6 +841,7 @@ public:
             if (!o->dec_ && !o->raw_ && !o->open_decoder()) { dead.push_back(o); continue; }
             streams_.push_back(o);
             if (o->dec_) av.avcodec_flush_buffers(o->dec_);
+            o->palette_due_ = true;
             if (o->swr_) av.swr_free(&o->swr_);
             o->next_audio_ = -1;
             o->eof_ = false;
@@ -1009,6 +1012,16 @@ bool SplitOut::open_decoder()
     dec_->pkt_timebase = st_->time_base;
     if (av.avcodec_open2(dec_, c, nullptr) < 0) { av.avcodec_free_context(&dec_); return false; }
     return true;
+}
+/* FFmpeg's AVI reader gives the colours with the first packet of the file only, and the seek before each run drops that one */
+void SplitOut::add_palette(AVPacket *pkt)
+{
+    palette_due_ = false;
+    const AVCodecParameters *cp = st_->codecpar;
+    if (!video_ || cp->bits_per_coded_sample < 1 || cp->bits_per_coded_sample > 8 || cp->extradata_size < 4 || strcmp(s_->fmt_->iformat->name, "avi")) return;
+    for (int i = 0; i < pkt->side_data_elems; i++) if (pkt->side_data[i].type == AV_PKT_DATA_PALETTE) return;
+    const size_t have = (size_t)cp->extradata_size / 4, all = 1u << cp->bits_per_coded_sample, n = have < all ? have : all;
+    tt_av_packet_palette(av, pkt, cp->extradata + cp->extradata_size - n * 4, n);   /* (the end of the stream's format) */
 }
 int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
 {
@@ -1202,6 +1215,7 @@ void SplitOut::thread(void *p)
             if (pkt && tt_av_raw_frame(o->st_->codecpar, pkt, f)) res = o->process(f);   /* a short packet is dropped */
             av.av_frame_unref(f);
         } else {
+            if (pkt && o->palette_due_) o->add_palette(pkt);
             av.avcodec_send_packet(o->dec_, pkt);   /* nullptr: drain */
             while (res == 0 && av.avcodec_receive_frame(o->dec_, f) >= 0) {
                 res = o->process(f);
