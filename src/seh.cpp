@@ -2691,8 +2691,12 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
     if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, g->sp);   /* Winsock calls below the guard end */
     longjmp(g->jb, 1);
 }
-struct seh_fiber_state {
+/* What an exception, a callback or an unwind in progress on a fiber's stack needs, while another fiber runs. The lists of what runs
+ * on that stack too (bug: thread-wide, one fiber's return cut another's entries off, and an exception on one stopped at the other's) */
+struct seh_fiber_slot {
+    bool used;   /* false: nothing in progress, every count is 0 */
     CONTEXT *dstack[MAX_NEST];
+    uintptr_t dstack_low[MAX_NEST];
     int ddepth;
     CONTEXT *nt_continue_apc_ctx;
     CONTEXT *host_fault_ctx, *host_fault_resume;
@@ -2701,62 +2705,42 @@ struct seh_fiber_state {
     veh_fn top_filter_fn;
     int top_filter_depth;
     bool top_filter_unhandled;
+    guard_list guards;
+    tt_undo_list undos;
 };
-/* and the lists of what runs on the fiber's own stack (bug: thread-wide, one fiber's return cut another's entries off, and an
- * exception on one stopped at the other's) */
-struct seh_fiber_slot : seh_fiber_state { uintptr_t dstack_low[MAX_NEST]; guard_list guards; tt_undo_list undos; };
 static __thread bool fiber_no_memory;   /* for the next switch: tests/callback_exceptions_1440.c */
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
-extern "C" void *tt_seh_fiber_swap(void *to_raw)
+static __attribute__((noinline)) seh_fiber_slot *fiber_swap_used(seh_fiber_slot *slot, bool used)
 {
-    seh_fiber_state cur = {};
-    cur.ddepth = ddepth;
-    if (ddepth > 0) memcpy(cur.dstack, dstack, (size_t)ddepth * sizeof(CONTEXT *));
-    cur.nt_continue_apc_ctx = nt_continue_apc_ctx;
-    cur.host_fault_ctx = host_fault_ctx;
-    cur.host_fault_resume = host_fault_resume;
-    cur.veh_calls = veh_calls;
-    cur.top_filter_frame = top_filter_frame;
-    cur.top_filter_fn = top_filter_fn;
-    cur.top_filter_depth = top_filter_depth;
-    cur.top_filter_unhandled = top_filter_unhandled;
-    auto *slot = (seh_fiber_slot *)to_raw;
-    if (slot) {
-        for (int i = 0, n = std::max(ddepth, slot->ddepth); i < n; i++) std::swap(dstack_low[i], slot->dstack_low[i]);
-        std::swap(guards, slot->guards);
-        tt_undo_swap(slot->undos);
-        ddepth = slot->ddepth;
-        if (ddepth > 0) memcpy(dstack, slot->dstack, (size_t)ddepth * sizeof(CONTEXT *));
-        nt_continue_apc_ctx = slot->nt_continue_apc_ctx;
-        host_fault_ctx = slot->host_fault_ctx;
-        host_fault_resume = slot->host_fault_resume;
-        veh_calls = slot->veh_calls;
-        top_filter_frame = slot->top_filter_frame;
-        top_filter_fn = slot->top_filter_fn;
-        top_filter_depth = slot->top_filter_depth;
-        top_filter_unhandled = slot->top_filter_unhandled;
-        static_cast<seh_fiber_state &>(*slot) = cur;
-        return slot;
-    }
-    slot = __builtin_expect(fiber_no_memory, false) ? NULL : (seh_fiber_slot *)calloc(1, sizeof *slot);
+    if (!slot && !__builtin_expect(fiber_no_memory, false)) slot = (seh_fiber_slot *)calloc(1, sizeof *slot);
     fiber_no_memory = false;
-    if (slot) {
-        static_cast<seh_fiber_state &>(*slot) = cur;
-        memcpy(slot->dstack_low, dstack_low, (size_t)ddepth * sizeof *dstack_low);
-        tt_undo_swap(slot->undos);
-        std::swap(guards, slot->guards);
-    }
-    guards.n = 0;
-    tt_undos.top = tt_undos.e;
-    tt_undo_ready();   /* no memory: they are lost with it (bug: they stayed, in the other fiber's list) */
-    ddepth = 0;
-    nt_continue_apc_ctx = nullptr;
-    host_fault_ctx = host_fault_resume = nullptr;
-    veh_calls = {};
-    top_filter_frame = 0;
-    top_filter_fn = nullptr;
-    top_filter_depth = 0;
-    top_filter_unhandled = false;
+    auto swap = [](seh_fiber_slot *s) __attribute__((always_inline)) {
+        for (int i = std::max(ddepth, s->ddepth); i-- > 0;) { std::swap(s->dstack[i], dstack[i]); std::swap(s->dstack_low[i], dstack_low[i]); }
+        std::swap(s->ddepth, ddepth);
+        std::swap(s->nt_continue_apc_ctx, nt_continue_apc_ctx);
+        std::swap(s->host_fault_ctx, host_fault_ctx);
+        std::swap(s->host_fault_resume, host_fault_resume);
+        for (size_t i = std::max(veh_calls.n, s->veh_calls.n); i--;) std::swap(s->veh_calls.items[i], veh_calls.items[i]);
+        std::swap(s->veh_calls.n, veh_calls.n);
+        std::swap(s->top_filter_frame, top_filter_frame);
+        std::swap(s->top_filter_fn, top_filter_fn);
+        std::swap(s->top_filter_depth, top_filter_depth);
+        std::swap(s->top_filter_unhandled, top_filter_unhandled);
+        std::swap(s->guards, guards);
+        tt_undo_swap(s->undos);
+    };
+    if (slot) { swap(slot); slot->used = used; }
+    else { seh_fiber_slot lost = {}; swap(&lost); lost.undos.drop(); free(lost.guards.e); }   /* no memory (bug: they stayed, in the other fiber's list) */
+    return slot;
+}
+/* to: what the fiber switched to left here, or NULL; returns the same for the one switched away from. Nearly always neither has anything
+ * in progress, and the lists' memory stays with the thread (bug: 1.2 KB copied three times at every switch) */
+extern "C" void *tt_seh_fiber_swap(void *to)
+{
+    auto *slot = (seh_fiber_slot *)to;
+    const bool used = ddepth > 0 || guards.n || veh_calls.n || nt_continue_apc_ctx || host_fault_ctx || top_filter_frame || tt_undos.top != tt_undos.e;
+    if (__builtin_expect(used || (slot && slot->used), 0)) slot = fiber_swap_used(slot, used);
+    if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();   /* calls in progress may have lost their entries: no memory */
     return slot;
 }
 extern "C" void tt_seh_fiber_free(void *raw) { ((seh_fiber_slot *)raw)->undos.drop(); free(((seh_fiber_slot *)raw)->guards.e); free(raw); }

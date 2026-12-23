@@ -10008,3 +10008,11 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+# FSW-1, RRH-7: what a fiber switch costs, the end of a thread that is a fiber
+tests/test_fiber_switch_1440.c ^test_fiber_switch_1440\b
+tests/step_count.py            ^test_fiber_switch_1440 \(
+src/fiber.cpp                  ^test_fiber_switch_1440\b
+src/seh.cpp                    ^test_fiber_switch_1440\b
+src/seh32.cpp                  ^test_fiber_switch_1440\b
+src/cxx_eh64.cpp               ^test_fiber_switch_1440\b
+src/actctx.cpp                 ^test_fiber_switch_1440 \(

@@ -968,6 +968,7 @@ static CDECL BOOL tt__IsExceptionObjectToBeDestroyed(const void *obj)
 struct frame_info_ { void *object; frame_info_ *next; };
 static __thread frame_info_ *frame_chain;
 struct cxx_eh_fiber_state {
+    bool used;   /* false: no catch block, unwind or translator of the fiber's in progress or set; cstack may be there, empty */
     catch_entry *cstack;
     int cdepth;
     CrtEhTls64 eh_tls;
@@ -976,38 +977,28 @@ struct cxx_eh_fiber_state {
     unsigned umark_n;
     frame_info_ *frame_chain;
 };
-extern "C" void *tt_cxx_eh_fiber_swap(void *to_raw)
+static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fiber_state *slot, bool used)
 {
-    cxx_eh_fiber_state cur = {};
-    cur.cstack = cstack;
-    cur.cdepth = cdepth;
-    cur.eh_tls = eh_tls;
-    cur.tmark = tmark;
-    memcpy(cur.umarks, umarks, sizeof umarks);
-    cur.umark_n = umark_n;
-    cur.frame_chain = frame_chain;
-    if (auto *slot = (cxx_eh_fiber_state *)to_raw) {
-        cstack = slot->cstack;
-        cdepth = slot->cdepth;
-        eh_tls = slot->eh_tls;
-        tmark = slot->tmark;
-        memcpy(umarks, slot->umarks, sizeof umarks);
-        umark_n = slot->umark_n;
-        frame_chain = slot->frame_chain;
-        *slot = cur;
-        pthread_setspecific(cstack_key, cstack);
-        return slot;
-    }
-    auto *slot = (cxx_eh_fiber_state *)calloc(1, sizeof(cxx_eh_fiber_state));
-    if (slot) *slot = cur;
-    cstack = nullptr;
-    cdepth = 0;
-    memset(&eh_tls, 0, sizeof eh_tls);
-    tmark = {};
-    memset(umarks, 0, sizeof umarks);
-    umark_n = 0;
-    frame_chain = nullptr;
+    if (!slot) slot = (cxx_eh_fiber_state *)calloc(1, sizeof *slot);
+    auto swap = [](cxx_eh_fiber_state *s) __attribute__((always_inline)) {
+        std::swap(s->cstack, cstack);
+        std::swap(s->cdepth, cdepth);
+        std::swap(s->eh_tls, eh_tls);
+        std::swap(s->tmark, tmark);
+        for (unsigned i = std::max(umark_n, s->umark_n); i--;) std::swap(s->umarks[i], umarks[i]);
+        std::swap(s->umark_n, umark_n);
+        std::swap(s->frame_chain, frame_chain);
+    };
+    if (slot) { swap(slot); slot->used = used; }
+    else { cxx_eh_fiber_state lost = {}; swap(&lost); }   /* no memory */
     pthread_setspecific(cstack_key, cstack);
+    return slot;
+}
+extern "C" void *tt_cxx_eh_fiber_swap(void *to)   /* as tt_seh_fiber_swap (seh.cpp) */
+{
+    auto *slot = (cxx_eh_fiber_state *)to;
+    const bool used = cdepth || umark_n || tmark.hi || frame_chain || eh_tls.processing_throw || eh_tls.se_translator || eh_tls.cur_rec || eh_tls.cur_ctx;
+    if (__builtin_expect(used || (slot && slot->used), 0)) slot = cxx_eh_swap_used(slot, used);
     return slot;
 }
 extern "C" void tt_cxx_eh_fiber_free(void *raw)
