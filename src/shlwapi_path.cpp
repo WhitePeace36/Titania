@@ -152,8 +152,8 @@ template <class C> static C *WINAPI skip_root(const C *p)
     if (p[0] == '\\' && p[1] == '\\') {              /* skip "\\server\share\" */
         const C *a = schr(p + 2, '\\');
         if (!a) return nullptr;
-        const C *b = schr(a + 1, '\\');
-        return b ? (C *)b + 1 : nullptr;
+        if (const C *b = schr(a + 1, '\\')) return (C *)b + 1;
+        return a[1] ? (C *)a + slen(a) : nullptr;   /* the share alone: its end */
     }
     if (p[0] && p[1] == ':' && p[2] == '\\') return (C *)p + 3;
     return nullptr;

@@ -608,16 +608,11 @@ template <class I> ULONG WINAPI TearOff<I>::Release() { return o->Release(); }
 /* ---- IShellLinkA: the W methods with ANSI code page strings ---- */
 HRESULT WINAPI LinkA::GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags)
 {
-    if (!file || cch <= 0) return E_INVALIDARG;
+    if (!file || cch < 0) return E_INVALIDARG;
     WCHAR w[1024];
     FIND_DATAW fw;
     HRESULT hr = o->GetPath(w, 1024, fd ? &fw : nullptr, flags);
-    to_a(file, cch, w);
-    if (hr == S_OK) {   /* truncated in the code page: as the W method */
-        char full[2048];
-        to_a(full, sizeof full, w);
-        if (strlen(full) > strlen(file)) hr = (HRESULT)0x8007007A;
-    }
+    to_a(file, cch, w);   /* cut short without an error, unlike the W method */
     if (fd) {
         memset(fd, 0, sizeof *fd);
         fd->attrs = fw.attrs; fd->ct = fw.ct; fd->at = fw.at; fd->wt = fw.wt; fd->size_hi = fw.size_hi; fd->size_lo = fw.size_lo;
@@ -701,7 +696,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
         target = name ? full_path(name) : o->cur_full;
         if (name && target.empty()) target = name;
     }
-    if (target.empty()) return E_INVALIDARG;
+    if (target.empty()) return name ? E_INVALIDARG : S_OK;   /* a link without a file has nowhere to go: S_OK (Windows 7+) */
     std::vector<uint8_t> img = o->image();
     auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
     auto write = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");

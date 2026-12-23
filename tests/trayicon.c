@@ -52,11 +52,13 @@ static HWND make_window(void)
 }
 
 /* the failures that need no notification area */
-static void test_bad_calls(HWND h)
+static void test_bad_calls(HWND h, BOOL tray)
 {
     NOTIFYICONDATAW d = nid(h, 1, NIF_MESSAGE);
     CHECK(!Shell_NotifyIconW(NIM_ADD, NULL));
-    d.cbSize = 0; CHECK(!Shell_NotifyIconW(NIM_ADD, &d));                     /* no size */
+    /* no size is taken where there is a tray (Windows 11, trayicon:59) */
+    d.cbSize = 0; CHECK(Shell_NotifyIconW(NIM_ADD, &d) == tray);
+    d.cbSize = sizeof d; CHECK(Shell_NotifyIconW(NIM_DELETE, &d) == tray);
     d.cbSize = NOTIFYICONDATAW_V1_SIZE - 1; CHECK(!Shell_NotifyIconW(NIM_ADD, &d));
     d.cbSize = sizeof d;
     CHECK(!Shell_NotifyIconW(7, &d));                                         /* no such message */
@@ -71,7 +73,7 @@ static void test_bad_calls(HWND h)
 static void test_tray(void)
 {
     HWND h = make_window();
-    test_bad_calls(h);
+    test_bad_calls(h, TRUE);
     HICON icon = red_icon();
     CHECK(icon != NULL);
     NOTIFYICONDATAW d = nid(h, 7, NIF_MESSAGE | NIF_ICON | NIF_TIP);
@@ -169,7 +171,7 @@ static void test_tray(void)
 static void test_nobus(void)
 {
     HWND h = make_window();
-    test_bad_calls(h);
+    test_bad_calls(h, FALSE);
     NOTIFYICONDATAW d = nid(h, 1, NIF_MESSAGE | NIF_TIP); lstrcpyW(d.szTip, L"x");
     CHECK(!Shell_NotifyIconW(NIM_ADD, &d));                                   /* no notification area */
     CHECK(!Shell_NotifyIconW(NIM_MODIFY, &d));

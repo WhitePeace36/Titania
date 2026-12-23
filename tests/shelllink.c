@@ -229,7 +229,8 @@ static void test_persist_file(void)
     CHECK(IPersistFile_GetClassID(pf, &clsid) == S_OK && IsEqualCLSID(&clsid, &CLSID_ShellLink));
     CHECK(IPersistFile_IsDirty(pf) == S_FALSE);   /* a new link is clean */
     CHECK(IPersistFile_GetCurFile(pf, &cur) == S_FALSE && cur == NULL);
-    CHECK(IPersistFile_Save(pf, NULL, TRUE) == E_INVALIDARG);   /* no file yet */
+    CHECK(IPersistFile_Save(pf, NULL, TRUE) == S_OK);   /* no file yet: nothing to do (Windows 11, shelllink:232) */
+    CHECK(IPersistFile_IsDirty(pf) == S_FALSE && IPersistFile_GetCurFile(pf, &cur) == S_FALSE && cur == NULL);
     CHECK(IPersistFile_GetCurFile(pf, NULL) == E_POINTER);
 
     IShellLinkW_SetPath(sl, self);
