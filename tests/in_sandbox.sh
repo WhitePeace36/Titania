@@ -13,3 +13,12 @@ if [ "$TITANIA_TEST_NO_SANDBOX" != 1 ]; then
   sh tests/sandbox.sh -w \"\$PWD/build\" [env VAR=VALUE...]" >&2; exit 2; }
     export TITANIA_TEST_NO_SANDBOX=1   # asked once: a script started from here may have a session bus of the test
 fi
+# rm_prefixes RUNTIME DIR..., for the EXIT trap of a script with prefixes in DIR: their svchost writes for some more seconds, and rm
+# failed ("Directory not empty")
+rm_prefixes() {
+    _r=$1; shift
+    find "$@" -path '*/services/svchost.lock' 2>/dev/null | while IFS= read -r _f; do
+        flock -n "$_f" true || "$_r" --kill-prefix "${_f%/services/svchost.lock}"
+    done >/dev/null 2>&1
+    rm -rf -- "$@"
+}

@@ -5,7 +5,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 B=$1
 T=$(mktemp -d) || exit 1
-trap 'rm -rf "$T" 2>/dev/null || { sleep 1; rm -rf "$T"; }' EXIT   # (a Titania that is just ending may still write to the prefix)
+trap 'rm_prefixes "$B/titania" "$T" 2>/dev/null || { sleep 1; rm -rf "$T"; }' EXIT   # (a Titania that is just ending may still write to the prefix)
 trap 'exit 1' HUP INT TERM   # (without it a test that is stopped leaves the directory)
 mkdir -p "$T/bin" "$T/work"
 for p in xdg-open curl; do

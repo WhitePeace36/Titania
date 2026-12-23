@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.." || exit 1
 B=$(cd "${1:-build}" && pwd) || exit 1
 T=$(mktemp -d "$B/procscope-test.XXXXXX") || exit 1
 P=
-trap '[ -n "$P" ] && kill $P 2>/dev/null; wait; rm -rf "$T"' EXIT
+trap '[ -n "$P" ] && kill $P 2>/dev/null; wait; rm_prefixes "$B/titania" "$T"' EXIT
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 WAYLAND_DISPLAY=titania-none-$$
 mkdir "$T/a" "$T/b"
 cd "$B/tests" || exit 1

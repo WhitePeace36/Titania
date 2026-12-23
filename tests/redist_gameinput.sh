@@ -12,7 +12,7 @@ R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
 command -v wixl >/dev/null || { echo "SKIP: msitools (wixl) not installed"; exit 0; }
 T=$(mktemp -d "$(cd "$B" && pwd)/redist-gameinput-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 sha() { sha256sum "$1" | cut -d" " -f1; }

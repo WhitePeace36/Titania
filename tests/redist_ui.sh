@@ -14,7 +14,7 @@ R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "REDIST UI SKIP: no openssl command"; exit 0; }
 [ -f "$B/tests/redist_vc140/redist_vc140.exe" ] || { echo "FAIL: no redist_vc140.exe (make test-bins)"; exit 1; }
 T=$(mktemp -d "$(cd "$B" && pwd)/redist-ui-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 S=$T/srv; mkdir -p "$S"
