@@ -30254,8 +30254,9 @@ class ScriptControlObj final : public IScriptControl_ {
             memcpy(pQaControl, &ctrl, sizeof ctrl);
             return S_OK;
         }
-        HRESULT WINAPI SetContentExtent(const void *sz) override { return sz ? S_OK : E_POINTER; }
-        HRESULT WINAPI GetContentExtent(void *sz) override { return compute_default_extent(1, sz); }
+        /* NULL raises C0000005, as on Windows 11 (RUN17, push 16) */
+        HRESULT WINAPI SetContentExtent(const void *sz) override { (void)*(const volatile LONG *)sz; return S_OK; }
+        HRESULT WINAPI GetContentExtent(void *sz) override { *(volatile LONG *)sz = 0; return compute_default_extent(1, sz); }
     };
 
     class ViewObjTearOff final : public IViewObjectEx_SC_ {
@@ -36109,7 +36110,7 @@ public:
         if (!ppmkComposite || !tt_mem_writable(ppmkComposite, sizeof(void *))) return E_POINTER;
         *ppmkComposite = nullptr;
         if (!pmkRight) return E_INVALIDARG;
-        if (fOnlyIfNotGeneric) return (HRESULT)0x800401E4u /* MK_E_NEEDGENERIC */;
+        if (fOnlyIfNotGeneric) return (HRESULT)0x800401E2u /* MK_E_NEEDGENERIC */;
         auto fn = lookup_fn<HRESULT (WINAPI *)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **)>("ole32", "CreateGenericComposite");
         return fn ? fn(this, pmkRight, ppmkComposite) : E_FAIL;
     }
@@ -37293,7 +37294,7 @@ public:
             if (m.has_get || !m.has_put) props |= 0x00000001u /* fdexPropCanGet */;
             if (m.has_put || !m.has_get) props |= 0x00000004u /* fdexPropCanPut */;
         } else {
-            props |= 0x00000200u /* fdexPropCanCall */;
+            props |= 0x00000100u /* fdexPropCanCall */;
         }
         *p = props & grfdexFetch;
         return S_OK;
