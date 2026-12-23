@@ -14,6 +14,7 @@
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
+#include "util/known_wait.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
@@ -954,6 +955,7 @@ static size_t live_teb_hwm;
 void tt_thread_list_add(tt_thread *t)
 {
     uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+    struct Woke { ~Woke() { tt_kuser_woke(); } } woke;   /* the page's clock runs for it (after the lock) */
     tt::ScopedWrLock wlk(tt_threads_lock);
     t->next = tt_threads; tt_threads = t;
     if (teb) {

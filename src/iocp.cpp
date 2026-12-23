@@ -33,6 +33,7 @@
 #include "nt_hook_call.h"
 #include "hid.h"
 #include "util/sig_entry.h"
+#include "util/known_wait.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -121,7 +122,7 @@ void tt_ov_wait_sync(void *ovp)
     uint32_t *slot = ov_wait_slot(ov);
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING)
-        syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, NULL, NULL, 0);
+        tt_wait_syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, NULL, NULL, 0);
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
 }
 /* WSAGetOverlappedResult told to wait: Windows waits for the OVERLAPPED's event when it has one, not for the status,
@@ -1771,7 +1772,7 @@ int tt::SyncIo::poll(struct pollfd *p, unsigned long n, int ms)
     if (!begin()) {
         if (ms <= 0) {
             int r;
-            do { r = ::poll(p, n, ms); } while (r < 0 && errno == EINTR);
+            do { tt_known_wait known; r = ::poll(p, n, ms); } while (r < 0 && errno == EINTR);
             return r;
         }
         timespec end;
@@ -1785,7 +1786,8 @@ int tt::SyncIo::poll(struct pollfd *p, unsigned long n, int ms)
             clock_gettime(CLOCK_MONOTONIC, &now);
             int64_t left_ms = ((int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec) + 999999LL) / 1000000LL;
             if (left_ms < 0) left_ms = 0;
-            int r = ::poll(p, n, left_ms > INT_MAX ? INT_MAX : (int)left_ms);
+            int r;
+            { tt_known_wait known; r = ::poll(p, n, left_ms > INT_MAX ? INT_MAX : (int)left_ms); }
             if (r >= 0 || errno != EINTR) return r;
             if (left_ms == 0) return 0;
         }
@@ -1812,7 +1814,8 @@ int tt::SyncIo::poll(struct pollfd *p, unsigned long n, int ms)
                 tp = &ts;
             }
         }
-        int r = ppoll(p, n, tp, &open_);
+        int r;
+        { tt_known_wait known; r = ppoll(p, n, tp, &open_); }
         if (r >= 0 || errno != EINTR) return r;   /* (EINTR: the kick, a suspension, a stale kick: look again) */
     }
 }

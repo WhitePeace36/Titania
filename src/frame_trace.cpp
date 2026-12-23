@@ -39,7 +39,9 @@
 
 int tt_frame_trace, tt_trace_gate;
 void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err) = tt_virtual_alloc;
-long (*tt_wait_syscall)(long nr, ...) = syscall, (*tt_present_wait_syscall)(long nr, ...) = syscall, (*tt_wake_syscall)(long nr, ...) = syscall;
+extern long tt_kuser_wait(long nr, long a, long b, long c, long d, long e, long f);   /* kuser.cpp: and the page's clock goes on */
+long (*tt_wait_syscall)(long nr, ...) = (long (*)(long, ...))tt_kuser_wait, (*tt_present_wait_syscall)(long nr, ...) = (long (*)(long, ...))tt_kuser_wait,
+    (*tt_wake_syscall)(long nr, ...) = syscall;
 HWND tt_vk_swapchain_window(VkSwapchainKHR s);   /* vulkan.cpp */
 void tt_code_name(const void *pc, char *out, size_t n);   /* loader.cpp */
 bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);   /* process_thread.cpp: terminated (it stays parked) or gone */
@@ -930,7 +932,7 @@ __attribute__((noinline)) void note_wait(const void *word, const char *what, uin
 template <int cause> long timed_wait(long nr, long a, long op, long v, long ts, long a2, long v3)
 {
     uint64_t from = now();
-    long r = syscall(nr, a, op, v, ts, a2, v3);
+    long r = tt_kuser_wait(nr, a, op, v, ts, a2, v3);
     int e = errno;
     uint64_t to = now();
     if (presents) spend(cause, from);

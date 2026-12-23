@@ -1248,6 +1248,7 @@ int tt_explorer_main(void)
             unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
             fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
             extern bool tt_services_session_alive(void);   /* services.cpp */
+            extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: no program here, no clock to keep */
             for (int idle = 0; idle < 3; idle = tt_services_session_alive() ? 0 : idle + 1) sleep(1);
             return 0;
         }

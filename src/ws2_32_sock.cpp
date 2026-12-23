@@ -1,6 +1,7 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "util/poll_eintr.h"
+#include "util/known_wait.h"
 #include <linux/icmp.h>
 #include <netinet/icmp6.h>
 #include <sys/un.h>
@@ -2143,7 +2144,7 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
         for (;;) {
             if (!me) {
                 timespec ts;
-                r = ppoll(p, n, rem_ts(ts), nullptr);
+                { tt_known_wait known; r = ppoll(p, n, rem_ts(ts), nullptr); }
                 if (r < 0 && errno == EINTR) {
                     if (timeout_ns > 0) { int64_t now = mono_ns(); if (now >= end) { r = 0; break; } timeout_ns = end - now; }
                     continue;
@@ -2157,7 +2158,7 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
             timespec *tp = rem_ts(ts);
             __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(p, n, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
-            else r = ppoll(p, n, tp, open);
+            else { tt_known_wait known; r = ppoll(p, n, tp, open); }
             int e = errno;
             __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
             unregister(n);   /* before APCs run: they may close a socket or end the thread */

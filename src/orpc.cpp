@@ -47,6 +47,7 @@
 #include <deque>
 #include <vector>
 #include "util/fnv1a.h"
+#include "util/known_wait.h"
 
 using namespace orpc;
 extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid);
@@ -733,7 +734,9 @@ DWORD WINAPI listener_thread(void *)
             tt::ScopedLock l(server_lock);
             for (Watch &w : watches) { pf.push_back({ w.fd, POLLIN, 0 }); pids.push_back(w.pid); }
         }
-        if (poll(pf.data(), pf.size(), -1) < 0) { if (errno == EINTR) continue; return 0; }
+        int r;
+        { tt_known_wait known; r = poll(pf.data(), pf.size(), -1); }
+        if (r < 0) { if (errno == EINTR) continue; return 0; }
         if (pf[1].revents) { uint64_t v; (void)!read(wake_fd, &v, sizeof v); }
         for (size_t i = 2; i < pf.size(); i++) {
             if (!pf[i].revents) continue;

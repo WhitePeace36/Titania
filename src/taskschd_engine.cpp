@@ -1903,6 +1903,7 @@ int tt_svchost_main(void)
      * session does */
     if (svc.empty() && tt_service_name && start_lock >= 0) {
         fcntl(4, F_SETFD, FD_CLOEXEC);
+        extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: no program here, no clock to keep */
         int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
         if (nul > 2) close(nul);

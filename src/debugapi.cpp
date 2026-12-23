@@ -48,6 +48,7 @@
 #include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
+#include "util/known_wait.h"
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <dirent.h>
@@ -1665,7 +1666,8 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 timeout = rem_ms > 60000 ? 60000 : (int)rem_ms;
             }
         }
-        int n = tt_poll_eintr(pf.data(), pf.size(), timeout);
+        int n;
+        { tt_known_wait known; n = tt_poll_eintr(pf.data(), pf.size(), timeout); }
         if (n <= 0) {
             if (has_timeout && tt_monotonic_100ns() >= end_100ns) return DBG_ST_TIMEOUT;
             continue;

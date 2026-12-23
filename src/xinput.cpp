@@ -637,7 +637,7 @@ void *input_thread(void *)
         for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
         /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
-        int wait_ms = 250;
+        int wait_ms = xi.pads.empty() ? -1 : 250;   /* only pads have anything due; a new one comes through inotify */
         RumbleJobs rjobs;
         /* the Steam overlay opened or closed (seen within one wait): motors off, or the game's vibration again */
         uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);

@@ -10,15 +10,25 @@
  *    the updater, so a stray write faults as on Windows.
  *  - A native updater thread refreshes the clocks at the timer resolution, as the Windows
  *    clock interrupt does. The default is 1 ms, deliberately finer than Windows: there the page's
- *    TickCount (and so GetTickCount) steps by ~15.6 ms even under timeBeginPeriod(1), which only
- *    makes InterruptTime and timeGetTime 1 ms; Wine's wineserver refreshes TickCount on a 16 ms
+ *    TickCount (and so GetTickCount) steps by ~15.6 ms at every timer resolution, InterruptTime and
+ *    SystemTime by 0.3 to 2 ms, by 1 ms under timeBeginPeriod(1) (recorded on 26100); Wine's wineserver refreshes TickCount on a 16 ms
  *    timeout and at every server wake-up. A game that moves objects by tick deltas then pans in
  *    64 Hz steps at 200 fps. No program can depend on the tick being coarse (Windows only bounds
  *    the resolution from above), so the finer tick is harmless and smoother.
- *    TITANIA_TICK_MS=15.625 (1..15.625) sets the period Windows has;
+ *    TITANIA_TICK_MS=15.625 (1..15.625) sets the period of Windows' TickCount;
  *    timeBeginPeriod/NtSetTimerResolution can only make it finer than the default. Cost at 1 ms:
  *    ~4 us of CPU per wake-up, 0.4% of one core per process. The thread sleeps until absolute
  *    deadlines on the period grid (no drift from wake-up latency) with 1 us timer slack.
+ *  - A program that pauses does not need that. While every one of its threads is in a wait that the clock knows
+ *    (util/known_wait.h), and they used less than 0.1 ms of CPU in 15.6 ms, the clock is slow: it ticks at the timer
+ *    resolution NtQueryTimerResolution names, 15.625 ms or what it asked for with timeBeginPeriod (bug: every idle
+ *    process woke 1000 times a second, ten of them in a session with one program). It never stands still, and the
+ *    program does not see the pause: a known wait that ends, a new thread and the first call that reads the page bring
+ *    it up to date and make the clock run again (tt_kuser_woke). One thread in any other wait keeps the clock at its
+ *    pace, so a wait that is missing there costs wake-ups and never gives a late time (bug: the clock looked at the CPU
+ *    time only, and the page was up to 15 ms old after each wait that did not call tt_kuser_woke). The flag for all of
+ *    them is tt_kuser_mapped, which the calls that read the page test anyway. A service host runs none of the
+ *    program's code: it has no clock (tt_kuser_stop).
  *  - The page serves code that reads 0x7FFE0000 itself, and QueryInterruptTime and
  *    QueryUnbiasedInterruptTime. GetTickCount(64) and timeGetTime do not depend on the updater
  *    being scheduled: they read CLOCK_BOOTTIME through the vDSO (tt_tick_ms), the clock the
@@ -48,6 +58,8 @@
 #include "util/clock_sync.h"
 #include "util/random.h"
 #include "fingerprint.h"
+#include "util/known_wait.h"
+#include <linux/membarrier.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -59,8 +71,12 @@
 
 static const uintptr_t KUSER = 0x7FFE0000;
 static uint8_t *rw;                              /* writable alias of the page */
-bool tt_kuser_mapped;                            /* the page is at 0x7FFE0000 and kept current */
-static volatile uint32_t period_us = 15625;     /* timer resolution */
+enum clock_state { CLOCK_NONE, CLOCK_RUNS, CLOCK_SLOW };
+static clock_state state;                       /* under update_lock */
+bool tt_kuser_mapped;                            /* CLOCK_RUNS: the page is at 0x7FFE0000 and current */
+static const uint32_t TICK_US = 15625;          /* the timer resolution while nobody asks for a finer one, and the step of Windows' TickCount */
+static volatile uint32_t period_us = TICK_US;   /* timer resolution */
+static volatile uint32_t slow_us = TICK_US;     /* the same while the program pauses */
 /* TITANIA_TICK_START_MS (tests only): what the tick count is at process start, to reach the 2^32 ms
  * wrap-around without 49.7 days of uptime. Shifts GetTickCount(64), timeGetTime, message times and
  * the page's TickCount and InterruptTime together; QueryPerformanceCounter is not shifted. */
@@ -263,18 +279,16 @@ static void ks_store(volatile uint32_t *k, uint64_t v)
 }
 static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw + off), v); }
 static uint64_t filetime_now(void) { return tt_now_ft100(); }
-WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void) { return tt_interrupt_time_precise_100ns(); }
-WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void) { return filetime_now(); }
-WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 /* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
  * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
 static pthread_mutex_t update_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t tt_kuser_bias_seq;                     /* odd: the page's bias and InterruptTime do not belong together (under update_lock) */
 uint64_t tt_kuser_resume_unbiased;
 static uint64_t tz_updated;                     /* InterruptTime of the last TimeZoneBias refresh */
-static void update_clocks(void)
+/* by_program: a thread of the program whose wait ended: the updater, woken next, looks at the time zone (glibc asks
+ * the file system for it) */
+static void update_clocks_locked(bool by_program)
 {
-    tt::ScopedLock l(update_lock);
     /* the bias of this tick's InterruptTime. The tick's two reads give it - ub, the suspended time give or take
      * the time between them: a normal tick reads no other clock. Only when that moved by more than 100 us (a
      * resume, or a preemption between the reads) is the bias asked for, from the cache every QPC conversion
@@ -314,7 +328,7 @@ static void update_clocks(void)
     }
     if (it < it_last) it = it_last;
     it_last = it;
-    bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
+    bool tz = !by_program && (!tz_updated || it - tz_updated >= 10000000);   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
     if (tt_kuser_bias_seq & 1) __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_RELEASE);
     ks_write(0x014, filetime_now());                /* SystemTime */
@@ -331,6 +345,46 @@ static void update_clocks(void)
     }
 }
 
+static void update_clocks(void) { tt::ScopedLock l(update_lock); update_clocks_locked(false); }
+static void set_state_locked(clock_state s) { __atomic_store_n(&state, s, __ATOMIC_RELEASE); __atomic_store_n(&tt_kuser_mapped, s == CLOCK_RUNS, __ATOMIC_RELEASE); }
+static void kick(void)   /* the updater looks at the state and the periods again */
+{
+    __atomic_add_fetch(&period_wake, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &period_wake, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+/* The program runs (again): a slow clock's page is brought up to date first. false: nobody keeps the page's clocks */
+static __attribute__((noinline, cold)) bool resume_clock(void)
+{
+    const int e = errno;
+    bool was_slow, kept;
+    {
+        tt::ScopedLock l(update_lock);
+        was_slow = state == CLOCK_SLOW;
+        kept = state != CLOCK_NONE;
+        if (was_slow) { update_clocks_locked(true); set_state_locked(CLOCK_RUNS); }
+    }
+    if (was_slow) kick();
+    errno = e;
+    return kept;
+}
+/* never a reading of the clock itself while the page is kept: the next one, from the page, could be earlier */
+WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void) { return resume_clock() ? tt_kuser_interrupt_time() : tt_interrupt_time_precise_100ns(); }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void) { return resume_clock() ? tt_kuser_system_time() : filetime_now(); }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void) { return resume_clock() ? tt_kuser_unbiased_time() : tt_unbiased_interrupt_time_precise_100ns(); }
+void tt_kuser_woke(void) { if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == CLOCK_SLOW) resume_clock(); }
+/* syscall(2) for a futex wait of a program's thread (frame_trace.h tt_wait_syscall) */
+long tt_kuser_wait(long nr, long a, long b, long c, long d, long e, long f)
+{
+    tt_known_wait known;
+    return syscall(nr, a, b, c, d, e, f);
+}
+/* a service host (services.exe, svchost.exe, the session's explorer.exe): no code of the program's reads the page */
+void tt_kuser_stop(void)
+{
+    { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
+    kick();
+}
+
 /* ---- the updater's scheduling. It is a plain SCHED_OTHER thread that runs for microseconds per tick.
  * It asks for the shortest EEVDF slice (sched_setattr's sched_runtime, Linux 6.12+) without privilege so
  * waking ticks get an early virtual deadline; host nice values are left untouched. */
@@ -345,34 +399,74 @@ static void updater_set_slice(void)
     syscall(SYS_sched_setattr, tid, &a, 0);
 }
 
+/* each thread of the program is in a wait that calls tt_kuser_woke when it ends, or has ended (one that TerminateThread
+ * stopped stays in the list, unmarked. Bug: the clock never slowed down again) */
+static bool all_wait(void)
+{
+    if (pthread_rwlock_tryrdlock(&tt_threads_lock)) return false;   /* (who holds it may wait for update_lock) */
+    bool all = true;
+    for (tt_thread *t = tt_threads; t && all; t = t->next) all = __atomic_load_n(tt_wait_mark(t), __ATOMIC_ACQUIRE) || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+    pthread_rwlock_unlock(&tt_threads_lock);
+    return all;
+}
+/* A thread whose wait ends clears its mark, then looks at tt_kuser_mapped, without a barrier in between; here the flag
+ * is written, then the marks are read. The barrier for both sides is membarrier: either the thread sees the flag, or its
+ * cleared mark is seen here. A new thread is in the list, unmarked, before it looks (tt_thread_list_add). */
+static void slow_down(void)
+{
+    if (!all_wait()) return;
+    tt::ScopedLock l(update_lock);
+    if (state != CLOCK_RUNS || slow_us <= period_us) return;
+    set_state_locked(CLOCK_SLOW);
+    if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) || !all_wait()) set_state_locked(CLOCK_RUNS);
+}
+static int64_t cpu_ns(clockid_t id) { struct timespec ts = {}; clock_gettime(id, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
 static void *updater(void *)
 {
     pthread_setname_np(pthread_self(), "tt-kuser");
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
     updater_set_slice();
+    syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);   /* (refused: the clock never slows down) */
+    const uint64_t LOOK = (uint64_t)TICK_US * 1000;
+    uint64_t look = tt_monotonic_100ns() * 100 + LOOK;   /* when to ask next whether the program pauses */
+    int64_t used = 0;                                    /* the CPU time of its threads at the last look */
     for (;;) {
         uint32_t seen = __atomic_load_n(&period_wake, __ATOMIC_ACQUIRE);
+        clock_state st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+        if (st == CLOCK_NONE) return nullptr;
         /* the next point on the period grid of CLOCK_MONOTONIC: late wake-ups do not accumulate */
-        uint64_t per = (uint64_t)period_us * 1000, now = tt_monotonic_100ns() * 100;
+        uint64_t per = (uint64_t)(st == CLOCK_SLOW ? slow_us : period_us) * 1000, now = tt_monotonic_100ns() * 100;
         uint64_t next = (now / per + 1) * per;
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
         syscall(SYS_futex, &period_wake, FUTEX_WAIT_BITSET_PRIVATE, seen, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
         update_clocks();
+        if (__atomic_load_n(&period_wake, __ATOMIC_ACQUIRE) != seen) { look = tt_monotonic_100ns() * 100 + LOOK; continue; }   /* the program runs */
+        if (st == CLOCK_RUNS && next < look) continue;
+        look = next + LOOK;
+        /* a thread that wakes once uses some 10 us, an interrupt between the two readings adds up to 30 us. (The kernel
+         * counts a running thread's time at its own ticks, 10 ms apart at worst: no shorter windows) */
+        int64_t cpu = cpu_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu_ns(CLOCK_THREAD_CPUTIME_ID);
+        bool pauses = cpu - used < 100000;
+        used = cpu;
+        if (st == CLOCK_RUNS) { if (pauses) slow_down(); }
+        else if (!pauses || !all_wait()) resume_clock();   /* (a thread that left its wait in no regular way) */
     }
-    return nullptr;
 }
 
 /* winmm timeBeginPeriod/timeEndPeriod: the clocks in the page tick at the finest period asked for
  * (0: none), never coarser than the default */
 void tt_kuser_set_period(UINT ms)
 {
-    uint32_t us = ms ? (ms >= 15 ? 15625 : ms * 1000) : 15625;
-    if (us > default_us) us = default_us;
-    if (us == period_us) return;
-    period_us = us;
-    if (rw) update_clocks();   /* a finer period starts now, not at the next coarse tick */
-    __atomic_add_fetch(&period_wake, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &period_wake, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    uint32_t slow = ms && ms < 15 ? ms * 1000 : TICK_US, us = slow > default_us ? default_us : slow;
+    bool changed;
+    {
+        tt::ScopedLock l(update_lock);
+        changed = us != period_us;
+        period_us = us; slow_us = slow;
+        if (changed && rw) update_clocks_locked(true);   /* a finer period starts now, not at the next coarse tick */
+    }
+    if (changed) kick();
+    if (!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE)) resume_clock();
 }
 
 extern BOOL tt_processor_feature(DWORD f);
@@ -467,7 +561,7 @@ void tt_kuser_init(void)
     }
     if (const char *e = getenv("TITANIA_TICK_MS")) {   /* the default period in ms, 1..15.625 */
         char *end; double v = strtod(e, &end);
-        if (end != e && v >= 1 && v <= 1000) default_us = v >= 15 ? 15625 : (uint32_t)(v * 1000 + 0.5);
+        if (end != e && v >= 1 && v <= 1000) default_us = v >= 15 ? TICK_US : (uint32_t)(v * 1000 + 0.5);
     }
     period_us = default_us;   /* no timeBeginPeriod can have run yet */
     { int64_t bias = tt_suspend_bias_ns(); bias_100ns = bias > 0 ? (uint64_t)bias / 100 : 0; }   /* a suspend before the start */
@@ -516,8 +610,9 @@ void tt_kuser_init(void)
             tsc_enabled = true;
         }
 #endif
-        if (!pthread_create(&t, &a, updater, nullptr)) __atomic_store_n(&tt_kuser_mapped, true, __ATOMIC_RELEASE);
-        else {
+        { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_RUNS); }
+        if (pthread_create(&t, &a, updater, nullptr)) {
+            { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
 #ifdef __x86_64__
             tsc_enabled = false;
 #endif

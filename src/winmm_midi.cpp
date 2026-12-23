@@ -36,6 +36,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/known_wait.h"
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
@@ -1464,7 +1465,8 @@ DWORD WINAPI alsa_in_thread(void *arg)
         if (npfd > 0) alsa.p_snd_seq_poll_descriptors(m->alsa_seq, &pfds[1], (unsigned)npfd, POLLIN);
         int pr;
         do {
-            pr = poll(pfds.data(), (nfds_t)pfds.size(), 100);
+            tt_known_wait known;
+            pr = poll(pfds.data(), (nfds_t)pfds.size(), -1);   /* (midiInClose writes to wake_pipe) */
         } while (pr < 0 && errno == EINTR && !m->quit.load(std::memory_order_acquire));
         if (pr <= 0) continue;
         if (pfds[0].revents & POLLIN) break;

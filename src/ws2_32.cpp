@@ -15,6 +15,7 @@
 #include "ws2_32_internal.h"
 #include "util/poll_eintr.h"
 #include "nt_io.h"
+#include "util/known_wait.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
@@ -3401,7 +3402,7 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
         }
         if (me) __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
         if (me && __atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(&p, 1, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
-        else r = ppoll(&p, 1, tp, open);
+        else { tt_known_wait known; r = ppoll(&p, 1, tp, open); }
         int e = errno;
         if (me) __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
         waiter_remove(s, &w);

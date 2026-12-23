@@ -62,14 +62,14 @@ Design choices that matter more than microbenchmarks:
 - **A 1 ms tick count**: GetTickCount(64) and timeGetTime read CLOCK_BOOTTIME through the vDSO
   (QueryPerformanceCounter's clock, [sync.md](sync.md) "Clocks"; ~25 ns), so a frame loop
   that moves things by tick deltas gets a new value every millisecond however busy the process is. On Windows GetTickCount
-  steps by ~15.6 ms even under `timeBeginPeriod(1)` (only timeGetTime and InterruptTime get
-  1 ms), and Wine's wineserver refreshes the tick count on a 16 ms timeout and at every server
+  steps by ~15.6 ms even under `timeBeginPeriod(1)` (only timeGetTime and InterruptTime are
+  finer), and Wine's wineserver refreshes the tick count on a 16 ms timeout and at every server
   wake-up; the finer tick is deliberate and harmless to programs, which can only rely on an
   upper bound. Code that reads `KUSER_SHARED_DATA` itself (and QueryInterruptTime) sees the same
   clock as of the last tick of an updater thread: every 1 ms by default (`TITANIA_TICK_MS=15.625`:
-  Windows' period), ~4 us of CPU per tick, never ahead of the functions. The updater runs with
-  the shortest EEVDF slice and follows the most favourable nice a thread of the process is given,
-  so busy game threads do not delay it.
+  as Windows' TickCount), ~4 us of CPU per tick, never ahead of the functions; while all its threads wait, at
+  its timer resolution, 15.6 ms by default ([sync.md](sync.md) "Clocks"). The updater runs with the shortest EEVDF slice, so busy
+  game threads do not delay it.
 - **io_uring for overlapped file reads** (`uring.cpp`): a read that would block on the disk is
   queued on io_uring and pends instead of stalling the caller, so many reads in flight run in
   parallel (3-4x the throughput of a blocking read on a cold file at queue depth 32); cached
