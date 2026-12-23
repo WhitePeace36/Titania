@@ -86,14 +86,27 @@ uint32_t bitmap_repr(const gdi_bitmap *b, uint32_t px);
 /* false: a row of the program's own memory (b->kmt) could not be read; 'out' has the rows that could, and must be memory already written once */
 bool bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch);
 extern gdi_bitmap *default_bitmap;
-void deselect(gdi_obj *o);
-void destroy(gdi_obj *o);
+/* The memory of a bitmap that a call destroys, given back after gdi_lock() (bug: unmapping 32 MB held up every other thread's
+ * GDI calls for up to 5 ms). Stands in front of the guard; the thread is not stopped or ended while it still has the memory */
+struct gdi_late_bits {
+    bool taken = false;
+    void *map, *view;   /* (set by take) */
+    uint8_t *mem;
+    gdi_late_bits() {}
+    void take(const gdi_bitmap *b);
+    void give_back();
+    ~gdi_late_bits() { if (__builtin_expect(taken, 0)) give_back(); }
+    gdi_late_bits(const gdi_late_bits &) = delete;
+    gdi_late_bits &operator=(const gdi_late_bits &) = delete;
+};
+void deselect(gdi_obj *o, gdi_late_bits *late = nullptr);
+void destroy(gdi_obj *o, gdi_late_bits *late = nullptr);
 void ensure_stock();
 gdi_bitmap *new_bitmap(int w, int h, int bpp);
 void select_ref(HGDIOBJ h);
 extern HGDIOBJ stock[22];
 bool bitmap_size(long long w, long long h, int bpp, int *stride, size_t *size);
-void dc_free(gdi_dc *dc);
+void dc_free(gdi_dc *dc, gdi_late_bits *late = nullptr);
 void print_set_vis(gdi_dc *dc);
 gdi_dc *new_dc(int kind);
 gdi_region *region_copy(const gdi_region *r);
@@ -131,7 +144,7 @@ extern uint32_t display_bmp_handle;
 bool display_bitmap_stale_invalidate_locked();
 void dc_fast_publish(const gdi_dc *dc);
 HGDIOBJ gdi_add_locked(gdi_obj *o);
-void destroy_unlink_locked(gdi_obj *o);
+void destroy_unlink_locked(gdi_obj *o, gdi_late_bits *late = nullptr);
 /* 64-stripe asymmetric reader-writer lock: gdi_lock() is exclusive writer, gdi_shared_try_enter()
  * is a zero-contention parallel reader (used by fast BitBlt, CreateCompatibleDC, SelectObject, DeleteDC). */
 int  gdi_shared_try_enter(void);
@@ -231,6 +244,13 @@ struct blit_pin {
     }
     ~blit_pin() { unpin(); }
 };
+/* do these bytes overlap b's pixels? */
+static inline bool bitmap_overlaps(const gdi_bitmap *b, const void *p, size_t n)
+{
+    uintptr_t lo = (uintptr_t)b->top, span = (size_t)(b->h - 1) * (size_t)std::abs(b->pitch);
+    if (b->pitch < 0) lo -= span;
+    return (uintptr_t)p < lo + span + (size_t)b->stride && lo < (uintptr_t)p + n;
+}
 static inline void snapshot_bitmap(const gdi_bitmap *b, gdi_bitmap *out)
 {
     out->w = b->w; out->h = b->h; out->bpp = b->bpp; out->stride = b->stride;

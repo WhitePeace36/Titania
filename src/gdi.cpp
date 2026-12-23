@@ -119,12 +119,17 @@ static __attribute__((noinline)) void gdi_lock_slow(void)
     }
     if (late) gdi_late_leave();
 }
+/* Both words are free before anybody is woken. Bug: the readers were woken first and took this thread's CPU while it still had
+ * g_gdi_mu: next to 60 threads that measure text four that draw got 70 calls through in 0.35 s, one waited for 120 ms */
+static __attribute__((noinline, cold)) void gdi_wake(uint32_t readers, uint32_t writers)
+{
+    if (writers == 2u) tt_futex_wake(&g_gdi_mu, 1);
+    if (readers == 2u) tt_futex_wake(&g_gdi_excl, INT_MAX);
+}
 static inline __attribute__((always_inline)) void gdi_release(void)
 {
-    if (__builtin_expect(__atomic_exchange_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE) == 2u, 0))
-        tt_futex_wake(&g_gdi_excl, INT_MAX);
-    if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
-        tt_futex_wake(&g_gdi_mu, 1);
+    uint32_t readers = __atomic_exchange_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE), writers = __atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE);
+    if (__builtin_expect((readers | writers) > 1u, 0)) gdi_wake(readers, writers);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
 void gdi_lock(void)
@@ -481,7 +486,21 @@ void tt_gdi::gdi_remove_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
     tt_gl_dc_erase(hdc);
     __atomic_fetch_sub(&g_gdi_stripes[stripe].live_delta, 1, __ATOMIC_RELAXED);
 }
-void tt_gdi::destroy_unlink_locked(gdi_obj *o)
+void gdi_late_bits::take(const gdi_bitmap *b)
+{
+    tt_nosuspend_enter();
+    taken = true;
+    map = b->map; view = b->view;
+    mem = b->owned ? b->mem : nullptr;
+}
+void gdi_late_bits::give_back()
+{
+    if (map) tt_memory_free_secured(map);
+    else if (view) tt_unmap_view_local(view, true);
+    else free(mem);
+    tt_nosuspend_leave();
+}
+void tt_gdi::destroy_unlink_locked(gdi_obj *o, gdi_late_bits *late)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
     if (i > 0u && i < GDI_MAX_HANDLES && gdi_slots[i].obj == o) {
@@ -514,15 +533,13 @@ void tt_gdi::destroy_unlink_locked(gdi_obj *o)
     if (o->type == G_FONT) gdi_font_destroy(static_cast<gdi_font *>(o));
     if (o->type == G_BITMAP) {
         tt_gdi_opm_obj_erase(o->handle);
-        gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
-        if (b->map) tt_memory_free_secured(b->map);
-        else if (b->view) tt_unmap_view_local(b->view, true);
-        else if (b->owned) free(b->mem);
+        gdi_late_bits now;   /* a caller that cannot wait, or its second bitmap: given back here */
+        (late && !late->taken ? late : &now)->take(static_cast<gdi_bitmap *>(o));
     }
 }
-void tt_gdi::destroy(gdi_obj *o)
+void tt_gdi::destroy(gdi_obj *o, gdi_late_bits *late)
 {
-    destroy_unlink_locked(o);
+    destroy_unlink_locked(o, late);
     delete o;
 }
 
@@ -859,7 +876,8 @@ static WINAPI BOOL tt_ResizePalette(HGDIOBJ h, UINT n)
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
     if (!p || p->stock) return FALSE;
-    if (!n || n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n) return FALSE;   /* the last error stays (own test gdi.c:344 on Windows) */
+    if (n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     p->entries.resize(n, 0);
     return TRUE;
 }
@@ -1169,6 +1187,8 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
     if (!w || !h) return stock[21];
     if (w < 0 || h < 0 || planes != 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     int b = bpp <= 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 : bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
+    int stride; size_t size;
+    if (w <= 0x7FFFFFF && !bitmap_size(w, h, b, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:861 on Windows) */
     gdi_bitmap *bm = new_bitmap(w, h, b);
     if (!bm) return nullptr;
     if (bits && bpp) {
@@ -1198,7 +1218,7 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     if (dc->kind == 0 && dc->surface && dc->surface->dib) {
         gdi_bitmap *src = dc->surface;
         uint64_t st = 0, n64 = 0;
-        if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)src->bpp, &st, &n64, INT32_MAX) || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)src->bpp, &st, &n64, INT32_MAX) || !st) return nullptr;   /* the last error stays (own test wave_1394:743 on Windows) */
         gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
         if (!b) return nullptr;
         b->type = G_BITMAP; b->dib = true;
@@ -1218,10 +1238,14 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     }
     /* a memory DC with its default bitmap is monochrome; everything else is the 32 bpp display */
     bool mono = dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
+    int stride; size_t size;
+    if (!bitmap_size(w, h, mono ? 1 : 32, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:859 on Windows) */
     gdi_bitmap *b = new_bitmap(w, h, mono ? 1 : 32);
     return b ? gdi_add(b) : nullptr;
 }
 static WINAPI HGDIOBJ tt_CreateDiscardableBitmap(HDC dc, int w, int h) { return tt_CreateCompatibleBitmap(dc, w, h); }
+/* Get/SetBitmapBits copy more than this without gdi_lock(), as SetDIBits does (bug: 32 MB held up the other threads for 4 ms) */
+static constexpr DWORD bits_under_lock = 65536;
 static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
 {
     gdi_guard g;
@@ -1232,9 +1256,14 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
     if (!out) return total;
     DWORD want = std::min<DWORD>((DWORD)n, (DWORD)total);
     DWORD done = 0;
-    for (int y = 0; y < b->h && done < want; y++) {
+    const uint8_t *top = b->top; const int bh = b->h, pitch = b->pitch;
+    bool can_unlock = want > bits_under_lock && tt_gdi_lock_depth() == 1 && mem_bitmap_pinnable(b);
+    blit_pin pin;
+    if (can_unlock) pin.pin(b, nullptr, nullptr);
+    gdi_unlock_scope unlock(can_unlock);
+    for (int y = 0; y < bh && done < want; y++) {
         DWORD c = std::min<DWORD>((DWORD)ws, want - done);
-        if (!tt_copy_short((uint8_t *)out + done, b->top + (long)y * b->pitch, (size_t)c)) return 0;   /* the last error stays (sweep112) */
+        if (!tt_copy_short((uint8_t *)out + done, top + (long)y * pitch, (size_t)c)) return 0;   /* the last error stays (sweep112) */
         done += c;
     }
     return (LONG)done;
@@ -1248,10 +1277,15 @@ static WINAPI LONG tt_SetBitmapBits(HGDIOBJ h, DWORD n, const void *in)
     long ws = (long)(((long long)b->w * b->bpp + 15) / 16) * 2;
     uint64_t total = (uint64_t)ws * (uint64_t)b->h;
     DWORD want = (DWORD)std::min<uint64_t>(n, total);
+    uint8_t *top = b->top; const int pitch = b->pitch;
+    bool can_unlock = want > bits_under_lock && tt_gdi_lock_depth() == 1 && mem_bitmap_pinnable(b);
+    blit_pin pin;
+    if (can_unlock) pin.pin(b, nullptr, nullptr);
+    gdi_unlock_scope unlock(can_unlock);
     /* bits that cannot be read count as set all the same (sweep112, gdiptr.SetBitmapBits.bits) */
     for (DWORD y = 0, done = 0, c; done < want; y++, done += c) {
         c = std::min((DWORD)ws, want - done);
-        if (!tt_copy_short(b->top + (long)y * b->pitch, (const uint8_t *)in + done, c)) break;
+        if (!tt_copy_short(top + (long)y * pitch, (const uint8_t *)in + done, c)) break;
     }
     return (LONG)want;
 }
@@ -1650,7 +1684,13 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         std::vector<uint8_t> line((size_t)stride);
         int cw = (int)std::min<long long>(b_snap.w, w);
         out.top = line.data(); out.pitch = stride;
-        for (long long j = 0; j < lines; j++) {
+        /* into its own bits: Windows clears the target first and copies then, from the top of the picture down. Recorded for 32 bpp with a
+         * shift only (sweep147, dibits.*): to where the lines already are the picture stays */
+        bool own = lines > 0 && bpp == 32 && b_snap.bgra32() && out.bgra32() &&
+                   bits != b_snap.top + (h > 0 ? H - 1 - start : off) * b_snap.pitch && bitmap_overlaps(&b_snap, bits, (size_t)lines * (size_t)stride);
+        if (own) for (long long j = 0; j < lines; j++) tt_copy_short((uint8_t *)bits + j * (long long)stride, line.data(), (size_t)stride);
+        for (long long k = 0; k < lines; k++) {
+            long long j = own && h > 0 ? lines - 1 - k : k;
             long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
             uint8_t *dst = (uint8_t *)bits + j * (long long)stride;
             bool have = src_y >= 0 && src_y < b_snap.h, same = have && bpp == 32 && b_snap.bgra32() && out.bgra32();
@@ -1906,8 +1946,9 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
             tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    /* what cannot be written: 0, with ERROR_NOACCESS for a 32-bit program only (sweep112, gdiptr.GetObjectW.out) */
-    auto put = [out, ansi](const void *from, size_t len) { bool ok = tt_poke_copy(out, from, len); if (!ok && (ansi || !TT_64)) tt_set_last_error(ERROR_NOACCESS); return ok; };
+    /* what cannot be written: 0, with ERROR_NOACCESS for a 32-bit program only (sweep112, gdiptr.GetObjectW.out; own test gdi.c:678 on
+     * Windows) and for a font that GetObjectA converts */
+    auto put = [out, ansi, o](const void *from, size_t len) { bool ok = tt_poke_copy(out, from, len); if (!ok && (!TT_64 || (ansi && o->type == G_FONT))) tt_set_last_error(ERROR_NOACCESS); return ok; };
     switch (o->type) {
     case G_PEN: {
         gdi_pen *p = static_cast<gdi_pen *>(o);
@@ -1975,7 +2016,7 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
     }
     case G_FONT: {
         /* Win11 returns ENUMLOGFONTEXDVW (no design axes): W up to its 356 bytes, A the whole
-         * ENUMLOGFONTEXDVA when it fits, else up to EXTLOGFONTA's 192 */
+         * ENUMLOGFONTEXDVA, up to 260 (256 of 256 bytes: own test wave_946.c:380 on Windows) */
         gdi_font *f = static_cast<gdi_font *>(o);
         if (!out) return ansi ? 60 : (int)sizeof(LOGFONTW_);
         if (n <= 0) return 0;
@@ -1994,7 +2035,7 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
                 memcpy(ext + 28 + offs[i], tmp, (size_t)caps[i]);
                 if (i) ext[28 + offs[i] + caps[i] - 1] = 0;
             }
-            full = n >= 260 ? 260 : 192;
+            full = 260;
         } else {
             memcpy(ext, &f->lf, sizeof(LOGFONTW_));
             memcpy(ext + offsetof(LOGFONTW_, lfFaceName) + 31 * sizeof(WCHAR), &f->face_last, sizeof(WCHAR));   /* a 32-char face, unterminated */
@@ -2055,6 +2096,7 @@ static WINAPI TT_NOSP DWORD tt_GetObjectType(HGDIOBJ h)
 WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 {
     HANDLE fh = (HANDLE)(intptr_t)-1;
+    gdi_late_bits late;
     {
         gdi_guard g;
         gdi_obj *o = gdi_get(h);
@@ -2066,21 +2108,21 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
         if (o->type == G_DC || o->type == G_METADC || o->type == G_METAFILE || o->type == G_ENHMETAFILE) return FALSE;
         if (o->type == G_MEMDC || o->type == G_ENHMETADC) {   /* DeleteDC: recorder, selections, side maps */
             fh = tt_mf_detach_fh(o);
-            dc_free(static_cast<gdi_dc *>(o));
+            dc_free(static_cast<gdi_dc *>(o), &late);
         } else {
             tt_mf_object_deleted(o->handle);
             if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
             fh = tt_mf_detach_fh(o);
-            destroy(o);
+            destroy(o, &late);
         }
     }
     tt_mf_close_fh(fh);
     return TRUE;
 }
-void tt_gdi::deselect(gdi_obj *o)
+void tt_gdi::deselect(gdi_obj *o, gdi_late_bits *late)
 {
     if (!o || o->stock) return;
-    if (--o->selected <= 0) { o->selected = 0; if (o->doomed) destroy(o); }
+    if (--o->selected <= 0) { o->selected = 0; if (o->doomed) destroy(o, late); }
 }
 void gdi_unpin_obj(gdi_obj *o) { deselect(o); }
 void tt_gdi::select_ref(HGDIOBJ h)

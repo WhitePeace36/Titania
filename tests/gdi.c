@@ -360,7 +360,7 @@ static void test_linedda_palette(void)
     CHECK(GetPaletteEntries(pal, 0, 4, e) == 4 && e[1].peRed == 4 && e[3].peRed == 0);
     CHECK(ResizePalette(pal, 1) && GetPaletteEntries(pal, 0, 0, NULL) == 1);
     SetLastError(0xdeadbeef);
-    CHECK(!ResizePalette(pal, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ResizePalette(pal, 0) && GetLastError() == 0xdeadbeef);   /* recorded: the last error stays */
     CHECK(!ResizePalette(GetStockObject(DEFAULT_PALETTE), 8));
     DeleteObject(pal);
 }
@@ -692,9 +692,9 @@ static void test_palette_objects(void)
     memset(e, 0x55, sizeof e);
     CHECK(GetSystemPaletteEntries(dc, 246, 10, e) == 0 && e[0].peRed == 0xff && e[0].peGreen == 0xfb && e[9].peRed == 0xff && e[10].peRed == 0x55);
     ReleaseDC(NULL, dc);
-    /* GetObject into a pointer in the never-mapped first 64 KB: ERROR_NOACCESS (it crashed) */
+    /* GetObject into a pointer in the never-mapped first 64 KB: ERROR_NOACCESS in a 32-bit program, on x64 the last error stays (recorded; it crashed) */
     SetLastError(0);
-    CHECK(GetObjectA(GetStockObject(BLACK_PEN), 1000, (void *)64) == 0 && GetLastError() == ERROR_NOACCESS);
+    CHECK(GetObjectA(GetStockObject(BLACK_PEN), 1000, (void *)64) == 0 && GetLastError() == (sizeof(void *) == 8 ? 0 : ERROR_NOACCESS));
 }
 
 /* ---- GradientFill (msimg32 and gdi32; it was missing: installers' banners came out empty) ---- */
@@ -875,9 +875,9 @@ static void test_robust_r2(void)
     SetLastError(0xdeadbeef);
     CHECK(!CreateBitmap(0x7ffffff + 1, 1, 1, 1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* Wine's test, as Windows */
     SetLastError(0xdeadbeef);
-    CHECK(!CreateCompatibleBitmap(dc, 100000, 100000) && GetLastError() == ERROR_INVALID_PARAMETER);   /* 40 GB */
+    CHECK(!CreateCompatibleBitmap(dc, 100000, 100000) && GetLastError() == 0xdeadbeef);   /* 40 GB; recorded: the last error stays */
     SetLastError(0xdeadbeef);
-    CHECK(!CreateBitmap(0x40000, 0x10000, 1, 1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* 2 GB: over 31 bits */
+    CHECK(!CreateBitmap(0x40000, 0x10000, 1, 1, NULL) && GetLastError() == 0xdeadbeef);   /* 2 GB: over 31 bits; recorded: the last error stays */
     HBITMAP wide = CreateBitmap(0x4000000, 1, 1, 32, NULL);   /* w * bpp = 2^31: the stride must not wrap */
     CHECK(wide && GetObjectA(wide, sizeof info, &info) == sizeof info && info.bmWidthBytes == 0x10000000);
     if (wide) {
