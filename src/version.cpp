@@ -233,10 +233,10 @@ std::vector<uint8_t> synth(const std::string &file)
     const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = ((uint32_t)TT_WIN_BUILD << 16) | TT_WIN_UBR;
     std::string lfile;
     for (char c : file) lfile += (char)tolower((unsigned char)c);
-    bool exe = lfile.size() > 4 && lfile.compare(lfile.size() - 4, 4, ".exe") == 0;
+    const std::string ext = lfile.size() > 4 ? lfile.substr(lfile.size() - 4) : "";
     node root; root.key = u"VS_VERSION_INFO"; root.text = false;
     uint32_t fixed[13] = { 0xFEEF04BD, 0x10000, ms, ls, ms, ls, 0x3F, 0, 0x40004 /* VOS_NT_WINDOWS32 */,
-                           exe ? 1u /* VFT_APP */ : 2u /* VFT_DLL */, 0, 0, 0 };
+                           ext == ".exe" ? 1u /* VFT_APP */ : ext == ".sys" ? 3u /* VFT_DRV */ : 2u /* VFT_DLL */, 0, 0, 0 };
     root.value.assign((uint8_t *)fixed, (uint8_t *)fixed + sizeof fixed);
     node sfi; sfi.key = u"StringFileInfo"; sfi.text = true;
     node table; table.key = u"040904B0"; table.text = true;

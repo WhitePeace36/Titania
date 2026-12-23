@@ -4860,6 +4860,8 @@ src/sync.cpp              ^wave_1279_ws2_conformance\b
 tests/wave_1281_stub_pe_text.c ^wave_1281_stub_pe_text\b
 src/builtin_programs.cpp  ^wave_1281_stub_pe_text\b
 src/ntdll_sysinfo.cpp     ^wave_1281_stub_pe_text\b
+src/version.cpp           ^wave_1281_stub_pe_text\b
+src/builtin_image.h       ^wave_1281_stub_pe_text\b
 gen/skeleton.txt          ^(registry|skeleton|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video|wave_1289_reg_win11_trees)\b
 src/registry.cpp          ^(registry|skeleton|fingerprint|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video|wave_1289_reg_win11_trees|wave_1292_reg_hku_regf)\b
 # wave_1282_reg_tpm_consistency: SecureBoot/DeviceGuard/Services registry parity + tbs.dll vs WMI Win32_Tpm consistency
