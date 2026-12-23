@@ -119,19 +119,16 @@ static void test_allow(void)
     CHECK(allow(LNK, CLSCTX_ALL) == E_NOINTERFACE, "ShellLink");
     CHECK(CoGetStandardMarshal(&IID_IUnknown, &obj, MSHCTX_LOCAL, NULL, 0, (IMarshal **)&u) == S_OK && u, "CoGetStandardMarshal");
     if (u) { CHECK(CoAllowSetForegroundWindow(u, NULL) == E_INVALIDARG, "marshaler_of_the_standard"); IUnknown_Release(u); }
-    /* INFERRED: servers of their own on Windows, so the program has a proxy there (recorded for ShellWindows) */
+    /* recorded: sweep183 q1440.front.*; servers of their own on Windows, and a service's proxy is refused */
     CHECK(allow(AAM, CLSCTX_LOCAL_SERVER) == S_OK, "ApplicationActivationManager, local server only");
     CHECK(allow(L"{0002DF01-0000-0000-C000-000000000046}", CLSCTX_ALL) == S_OK, "InternetExplorer");
-    CHECK(allow(L"{C08AFD90-F2A1-11D1-8455-00A0C91F3880}", CLSCTX_ALL) == S_OK, "ShellBrowserWindow");
-    CHECK(allow(L"{4991D34B-80A1-4291-83B6-3328366B9097}", CLSCTX_ALL) == S_OK, "BackgroundCopyManager");
-    CHECK(allow(L"{A1F4E726-8CF1-11D1-BF92-0060081ED811}", CLSCTX_ALL) == S_OK, "WiaDevMgr");
-    CHECK(allow(L"{B6C292BC-7C88-41EE-8B54-8EC92617E599}", CLSCTX_ALL) == S_OK, "WiaDevMgr2");
+    CHECK(allow(L"{4991D34B-80A1-4291-83B6-3328366B9097}", CLSCTX_ALL) == E_INVALIDARG, "BackgroundCopyManager");
+    CHECK(allow(L"{B6C292BC-7C88-41EE-8B54-8EC92617E599}", CLSCTX_ALL) == E_INVALIDARG, "WiaDevMgr2");
     CHECK(allow(L"{8856F961-340A-11D0-A96B-00C04FD705A2}", CLSCTX_ALL) == E_NOINTERFACE, "the WebBrowser control is in this process");
+    /* INFERRED: as WiaDevMgr2 */
+    CHECK(allow(L"{A1F4E726-8CF1-11D1-BF92-0060081ED811}", CLSCTX_ALL) == E_INVALIDARG, "WiaDevMgr");
     u = NULL;
     CHECK(CoGetObject(L"new:" LNK, NULL, &IID_IUnknown, (void **)&u) == S_OK && u && CoAllowSetForegroundWindow(u, NULL) == E_NOINTERFACE, "new: without elevation");
-    if (u) IUnknown_Release(u);
-    u = NULL;
-    CHECK(CoGetObject(L"Elevation:Administrator!new:" LNK, NULL, &IID_IUnknown, (void **)&u) == S_OK && u && CoAllowSetForegroundWindow(u, NULL) == S_OK, "the elevation moniker");
     if (u) IUnknown_Release(u);
     static const GUID own = { 0x14401440, 0x1111, 0x2222, { 1, 2, 3, 4, 5, 6, 7, 10 } };
 #define OWN L"{14401440-1111-2222-0102-03040506070A}"

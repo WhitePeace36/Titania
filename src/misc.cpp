@@ -19,6 +19,7 @@
 #include "istream.h"
 #include "nls.h"
 #include "util/com_alloc.h"
+#include "util/com_identity.h"
 #include "util/random.h"
 #include "util/service_profile.h"
 #include <initializer_list>
@@ -1829,17 +1830,10 @@ static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g);
  * only gives it S_OK in CoAllowSetForegroundWindow; a real server process would end this */
 static void *elevated_objects[8];
 static unsigned elevated_next;
-static void *com_identity(tt::IUnknown *unk)
-{
-    tt::IUnknown *id = nullptr;
-    if (unk->QueryInterface(IID_IUnknown, (void **)&id) < 0 || !id) return nullptr;
-    id->Release();
-    return id;
-}
 bool tt_com_was_elevated(tt::IUnknown *unk)
 {
     if (!__atomic_load_n(&elevated_next, __ATOMIC_RELAXED)) return false;
-    void *id = com_identity(unk);
+    void *id = tt::com_identity(unk);
     for (void *&e : elevated_objects) if (id && __atomic_load_n(&e, __ATOMIC_RELAXED) == id) return true;
     return false;
 }
@@ -1867,7 +1861,7 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
         if (!cci) return (LONG)0x800401E4;
         LONG hr = cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, *iid, out);
         if (elevation && hr >= 0 && *out)
-            __atomic_store_n(&elevated_objects[__atomic_fetch_add(&elevated_next, 1, __ATOMIC_RELAXED) % 8], com_identity((tt::IUnknown *)*out), __ATOMIC_RELAXED);
+            __atomic_store_n(&elevated_objects[__atomic_fetch_add(&elevated_next, 1, __ATOMIC_RELAXED) % 8], (void *)tt::com_identity((tt::IUnknown *)*out), __ATOMIC_RELAXED);
         return hr;
     }
     typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);

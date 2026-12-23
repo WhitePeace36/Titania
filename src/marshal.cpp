@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
+#include "util/com_identity.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -411,14 +412,6 @@ struct RemoteData { DWORD magic; orpc::ObjRef ref; };
 #pragma pack(pop)
 constexpr size_t kRemoteWireBytes = (sizeof(RemoteData) + 1) & ~size_t(1);
 bool cross_process(DWORD ctx) { return ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX; }
-
-tt::IUnknown *identity_of(tt::IUnknown *u)
-{
-    tt::IUnknown *id = nullptr;
-    if (u->QueryInterface(IID_IUnknown, (void **)&id) < 0) return nullptr;
-    id->Release();   /* only compared */
-    return id;
-}
 
 bool av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
 void release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
@@ -867,7 +860,7 @@ HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_
     if (!obj || !valid_com_iface_ptr(obj)) return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;
-    tt::IUnknown *id = identity_of(obj);
+    tt::IUnknown *id = tt::com_identity(obj);
     if (!id) return E_INVALIDARG;
     if (lock) {
         StubMgr *sm = stub_get_or_create(id, apt);
@@ -1038,7 +1031,7 @@ public:
         tt::IUnknown *itf = nullptr;
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;
-        tt::IUnknown *id = identity_of(itf);
+        tt::IUnknown *id = tt::com_identity(itf);
         /* Check IStdMarshalInfo for OBJREF_HANDLER */
         GUID handler_clsid{};
         bool has_handler = false;
@@ -2016,7 +2009,7 @@ void tt_marshal_revoke_apartment(long apt)
 namespace {
 HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
 {
-    if (object_) if (tt::IUnknown *id = identity_of(object_)) disconnect(id);
+    if (object_) if (tt::IUnknown *id = tt::com_identity(object_)) disconnect(id);
     return S_OK;
 }
 
@@ -3096,7 +3089,7 @@ static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
     if (!valid_com_iface_ptr(unk)) return E_INVALIDARG;
     IMarshal_ *m = nullptr;
     if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) { HRESULT hr = m->DisconnectObject(0); m->Release(); return hr; }
-    if (tt::IUnknown *id = identity_of(unk)) disconnect(id);
+    if (tt::IUnknown *id = tt::com_identity(unk)) disconnect(id);
     return S_OK;
 }
 static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID *iid, tt::IUnknown *unk, IStream_ **out)

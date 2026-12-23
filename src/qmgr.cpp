@@ -1191,7 +1191,8 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        return qi(*p, out, { &IID_IBackgroundCopyManager_, &orpc::IID_TitaniaInprocProxy });   /* a service on Windows */
+        if (*p == orpc::IID_TitaniaInprocProxy) { *out = nullptr; return E_INVALIDARG; }   /* a service's proxy refuses CoAllowSetForegroundWindow (sweep183 q1440.front.*) */
+        return qi(*p, out, { &IID_IBackgroundCopyManager_ });
     }
     HRESULT WINAPI CreateJob(LPCWSTR DisplayName, DWORD Type, GUID *pJobId, IBackgroundCopyJob_ **ppJob) override
     {

@@ -2355,7 +2355,7 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
     if (tt_peek_ptr(unk, &vtbl) && tt_peek_ptr(vtbl, &qi) && tt_code_is_titania(qi)) {   /* of a program only the owner of an aggregate is asked */
         HRESULT ph = unk->QueryInterface(orpc::IID_TitaniaInprocProxy, (void **)&proxy);
         if (ph >= 0 && proxy) { proxy->Release(); return 0; }
-        if (ph == E_INVALIDARG_) return ph;   /* the standard marshaler */
+        if (ph == E_INVALIDARG_) return ph;   /* the standard marshaler, BITS, WIA */
     }
     return hr < 0 ? hr : E_INVALIDARG_;
 }

@@ -26,6 +26,7 @@
 #include "joystick.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/com_identity.h"
 #include <dirent.h>
 #include <limits.h>
 #include <string>
@@ -1251,16 +1252,6 @@ Handlers added[K_COUNT], removed[K_COUNT];
 pthread_once_t init_once = PTHREAD_ONCE_INIT;
 tt_object *wake_obj;
 
-void *com_identity(tt::IUnknown *p)
-{
-    if (!p) return nullptr;
-    tt::IUnknown *u = nullptr;
-    if (p->QueryInterface(IID_IUnknown, (void **)&u) == S_OK && u) {
-        u->Release();
-        return u;
-    }
-    return p;
-}
 bool matches_reg(const FactoryReg &r, const Dev *d)
 {
     switch (r.kind) {
@@ -1329,7 +1320,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     }
     IGameControllerInputSink *sink = nullptr;
     if (raw_obj->QueryInterface(IID_IGameControllerInputSink, (void **)&sink) != S_OK) sink = nullptr;
-    void *gc_id = com_identity(gc);
+    void *gc_id = tt::com_identity(gc) ?: gc;
     raw_obj->Release();
     factory->AddRef();
     dev->addref();
@@ -1369,7 +1360,7 @@ HRESULT register_custom_factory(FactoryRegKind kind, ICustomGameControllerFactor
                                 UINT16 vid, UINT16 pid, XusbDeviceType xtype, XusbDeviceSubtype xsub)
 {
     if (!factory) return E_INVALIDARG;
-    void *fid = com_identity(factory);
+    void *fid = tt::com_identity(factory) ?: factory;
     FactoryReg reg = { kind, factory, fid, gip_id, vid, pid, xtype, xsub };
     factory->AddRef();
     std::vector<Dev *> matched;
@@ -1528,7 +1519,7 @@ View *list_view(int k)
 /* resolves the underlying Dev for either a builtin or custom factory IGameController via COM identity */
 Dev *dev_from_controller(IGameController *gc)
 {
-    void *id = com_identity(gc);
+    void *id = tt::com_identity(gc) ?: gc;
     tt::ScopedLock l(g_lock);
     for (auto &c : ctls) {
         for (int k = 0; k < K_COUNT; k++)
@@ -1572,7 +1563,7 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
     if (!factory || !gc) return E_INVALIDARG;
     Dev *d = dev_from_controller(gc);
     if (!d) return S_OK;
-    void *fid = com_identity(factory);
+    void *fid = tt::com_identity(factory) ?: factory;
     CustomCtl *hit = nullptr;
     {
         tt::ScopedLock l(g_lock);
