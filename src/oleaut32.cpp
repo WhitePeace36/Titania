@@ -1178,8 +1178,8 @@ static bool sa_cells_ok(const SaCells &c)
     size_t bytes = 0;
     return c.pv && c.n && c.cb && c.bytes(&bytes) && tt_mem_writable(c.pv, bytes);
 }
-/* m: the caller's mark; the cells are another call's when it is lost */
-static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr)
+/* m: the caller's mark; the cells are another call's when it is lost. empty: no cell keeps a released object (the block stays the array's) */
+static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool empty = false)
 {
     if (!sa_cells_ok(c)) return;
     if (c.feat & FADF_RECORD) {
@@ -1198,6 +1198,7 @@ static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr)
             IUnknown *u = ((IUnknown **)c.pv)[i];
             if (!u) continue;
             if (m && m->t) m->t->done = i + 1;   /* first: Release may not come back */
+            if (empty) ((IUnknown **)c.pv)[i] = nullptr;
             variant_unk_release_ms(u);
             if (m && !m->own()) return;
         }
@@ -1703,10 +1704,7 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
     constexpr USHORT ifaces = FADF_UNKNOWN | FADF_DISPATCH;
     const bool swap = !fresh && !src.ri && !(src.feat & (FADF_VARIANT | FADF_BSTR)) && (src.feat & ifaces) && (dst.feat & ifaces) && !(dst.feat & (FADF_RECORD | FADF_BSTR));
     if (src.pv == dst.pv && !src.ri && !swap) return S_OK;   /* onto itself: clearing the target would take the source away */
-    if (!fresh && !swap && !(src.ri && (dst.feat & FADF_RECORD))) {
-        sa_clear_cells(dst);
-        if (dst.feat & ifaces) memset(dst.pv, 0, bytes);   /* its pointers stay there: a copy that fails leaves empty cells */
-    }
+    if (!fresh && !swap && !(src.ri && (dst.feat & FADF_RECORD))) sa_clear_cells(dst, nullptr, true);
     if (!n) return S_OK;
     if (src.ri) {
         if (!tt_probe_com_iface(src.ri, 6, true)) return E_INVALIDARG;

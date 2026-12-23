@@ -405,6 +405,7 @@ static void look_up(const char *w)
         ob[i].refs--;
     }
 }
+static void leave_third(const char *w) { if (asked == 2) leave(w); else asked++; }
 static DWORD WINAPI destroys(void *all) { if (all) SafeArrayDestroy(arr); else SafeArrayDestroyData(arr); return 1; }
 static void lookup(void)
 {
@@ -432,6 +433,17 @@ static void lookup(void)
             for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
             if (fails != before) printf("  variants %d, Destroy %d, left by %d\n", in_variants, all, leave_how);
         }
+    }
+    /* CopyData of cells without an interface flag releases the old objects first; the third Release does not come back */
+    for (leave_how = 0; leave_how < 2; leave_how++) {
+        static void *plain[4]; SAFEARRAY *from = NULL;
+        op(9, 1); CHECK(SafeArrayAllocDescriptor(1, &from) == S_OK); if (!arr || !from) return;
+        from->fFeatures = FADF_STATIC; from->cbElements = sizeof *plain; from->pvData = plain; from->rgsabound[0] = arr->rgsabound[0];
+        leave_at = "Release"; asked = 0; on_call = leave_third;
+        CHECK(LEFT(SafeArrayCopyData(from, arr)) && asked == 3);
+        on_call = NULL;
+        CHECK(SafeArrayUnlock(from) == S_OK && SafeArrayDestroyDescriptor(from) == S_OK && SafeArrayUnlock(arr) == S_OK && SafeArrayDestroy(arr) == S_OK);
+        for (int i = 0; i < 4; i++) { if (ob[i].refs != 1) printf("  object %d: %ld references\n", i, ob[i].refs); CHECK(ob[i].refs == 1); }
     }
     RemoveVectoredExceptionHandler(h);
     /* an array that cannot be resized keeps its cells */
