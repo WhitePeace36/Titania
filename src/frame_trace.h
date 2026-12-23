@@ -8,10 +8,17 @@ enum tt_frame_cause {
     TT_FRAME_CAUSES
 };
 
+/* calls that can stall a game, counted for the summary */
+enum tt_frame_call { TT_CALL_ALLOC, TT_CALL_FREE, TT_CALL_PROTECT, TT_CALL_OPEN, TT_CALL_OPEN_FAILED, TT_CALL_THREAD, TT_CALL_EXCEPTION, TT_CALLS };
+
 extern int tt_frame_trace;       /* TITANIA_DEBUG, or TITANIA_FRAME_TRACE=1 alone; set before the first thread */
+extern int tt_trace_gate;        /* tt_debug or tt_frame_trace: one test where a path both logs and counts */
 void tt_frame_trace_init(void);  /* after tt_debug is set */
+void tt_frame_count(tt_frame_call what);   /* only with tt_frame_trace set, or behind tt_trace_gate */
 /* the timed version of a Vulkan command's thunk (WINAPI), of a host GL function, of eglSwapBuffers; or `fn` itself */
 void *tt_frame_vk(const char *name, void *fn);
 void *tt_frame_gl(const char *name, void *fn);
 /* syscall(2) for a futex wait of a program's thread. A pointer: the timed version costs the plain one nothing */
 extern long (*tt_wait_syscall)(long nr, ...);
+/* tt_virtual_alloc for a program's call; counted while tracing, in the same way */
+extern void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err);

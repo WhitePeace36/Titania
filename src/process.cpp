@@ -2542,6 +2542,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         r = fail_ms ? EAGAIN : pthread_create(&cth, &a, thread_trampoline, t);   /* joinable: reap_threads (thread_bind sets t->pthread) */
     }
     pthread_attr_destroy(&a);
+    if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(TT_CALL_THREAD);
     if (r) {   /* no memory for the stack, or the system's thread limit. Bug: the TEB and the thread object leaked here */
         TT_TRACE("CreateThread: thread start failed r=%d ss=%#zx (fail_ms=%d)\n", r, ss, fail_ms);
         if (fail_ms > 0) {   /* the test hook: between the failed start and the cleanup */

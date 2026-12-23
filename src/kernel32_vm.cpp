@@ -1,5 +1,6 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "frame_trace.h"
 #include "seh_diag.h"
 #include "util/pe_view.h"
 #include "util/endian.h"
@@ -3564,7 +3565,7 @@ WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD 
         return NULL;
     }
     DWORD e;
-    void *r = tt_virtual_alloc(addr, size, type, prot, &e);
+    void *r = tt_virtual_alloc_call(addr, size, type, prot, &e);
     if (!r) {
         if (__builtin_expect(tt_debug >= 1, 0))
             trace_valloc_fail(addr, size, type, prot, e, __builtin_return_address(0));
@@ -3762,8 +3763,9 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
             if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
-            if (__builtin_expect(tt_debug > 1, 0)) {
-                vf_tr_kind = 1; vf_tr_ab = ab; vf_tr_total = total;
+            if (__builtin_expect(tt_trace_gate, 0)) {
+                tt_frame_count(TT_CALL_FREE);
+                vf_tr_kind = tt_debug > 1; vf_tr_ab = ab; vf_tr_total = total;
                 vf_tr_rbase = n->r.base; vf_tr_rsize = n->r.size; vf_tr_rtype = n->r.type;
             }
             if (n->r.flags & REG_F_WRITE_WATCH) {
@@ -3847,8 +3849,9 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
             tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         }
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
-        if (__builtin_expect(tt_debug >= 2, 0)) {
-            vf_tr_kind = 2; vf_tr_ab = a; vf_tr_total = (size_t)size; vf_tr_req = (size_t)req_size;
+        if (__builtin_expect(tt_trace_gate, 0)) {
+            tt_frame_count(TT_CALL_FREE);
+            vf_tr_kind = tt_debug > 1 ? 2 : 0; vf_tr_ab = a; vf_tr_total = (size_t)size; vf_tr_req = (size_t)req_size;
         }
         wb_base = a; wb_size = size;
     }
@@ -5015,9 +5018,10 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             trace_vp_exec(addr, size, cur, np, caller, true, caller_fp);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
-        if (__builtin_expect(tt_debug, 0)) {
+        if (__builtin_expect(tt_trace_gate, 0)) {
             static unsigned vp_host_n;
-            if (tt_trace_budget(&vp_host_n, "VirtualProtect(host)"))
+            tt_frame_count(TT_CALL_PROTECT);
+            if (tt_debug && tt_trace_budget(&vp_host_n, "VirtualProtect(host)"))
                 TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         }
         return 0;
@@ -5045,9 +5049,9 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
     bool want_vp_trace = false;
     uint8_t *vp_tr_base = nullptr; size_t vp_tr_size = 0; DWORD vp_tr_state = 0;
-    if (__builtin_expect(tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08 &&
-                         __atomic_load_n(&vp_reg_n, __ATOMIC_RELAXED) <= 200u, 0)) {
-        want_vp_trace = true;
+    if (__builtin_expect(tt_trace_gate, 0)) {
+        tt_frame_count(TT_CALL_PROTECT);
+        want_vp_trace = tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08;
         vp_tr_base = n->r.base; vp_tr_size = n->r.size; vp_tr_state = n->r.state;
     }
     /* under the lock: apply per sub-region so spanning COW-dirty + clean pages uses each slice's own flags */

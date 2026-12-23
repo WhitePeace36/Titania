@@ -20,6 +20,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#include "frame_trace.h"
 #include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
@@ -1068,6 +1069,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     tt_nosuspend = tt_ns_blocked = 0;
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     /* (not OutputDebugString's own: debug_string logs the text; W+A calls in turn defeated the repeat suppression) */
+    if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(TT_CALL_EXCEPTION);
     if (tt_debug && rec->ExceptionCode != 0x40010006 && rec->ExceptionCode != 0x4001000A && tt_exc_log_this(rec)) {
         tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
         char where[224] = "";

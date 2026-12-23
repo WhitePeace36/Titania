@@ -13,6 +13,7 @@
  * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
+#include "frame_trace.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "nls.h"
@@ -491,13 +492,13 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
             uintptr_t at = tries || top_down ? 0 : gap_hint(lo, hi, n, align);
             if (!at) at = find_gap(lo, hi, n, align, top_down);
             if (!at) return ST_NO_MEMORY;
-            r = tt_virtual_alloc((void *)at, n, type | MEM_RESERVE_, prot, &va_err);
+            r = tt_virtual_alloc_call((void *)at, n, type | MEM_RESERVE_, prot, &va_err);
             if (r == (void *)at && !top_down) gap_used(lo, hi, at + n);
             if (r && r != (void *)at) {   /* never outside the requirements */
                 tt_virtual_free(r, 0, 0x8000 /* MEM_RELEASE */); r = NULL;
             } else if (!r && va_err != ERROR_INVALID_ADDRESS) break;   /* not a lost race */
         }
-    } else r = tt_virtual_alloc(want ? (void *)start : NULL, n, type, prot, &va_err);
+    } else r = tt_virtual_alloc_call(want ? (void *)start : NULL, n, type, prot, &va_err);
     /* a given address that cannot be had: taken (also when only its 64 KiB unit is), or not reserved for a commit.
      * Bug: every failure at an address read as that conflict, a commit the system has no memory for too. */
     if (!r) {

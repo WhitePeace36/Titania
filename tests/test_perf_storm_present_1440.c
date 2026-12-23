@@ -6,6 +6,7 @@
  * lavapipe (VK_DRIVER_FILES, set by run_tests.sh) the Vulkan device, and without a compositor
  * vkCreateWin32SurfaceKHR makes a VK_EXT_headless_surface, whose swapchains acquire and present for
  * real (no vblank to wait for). The Vulkan storms print SKIPPED when the host has no driver.
+ * "present": only part 3 (run_tests.sh runs it with TITANIA_FRAME_TRACE=1: what the frame lines cost).
  */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
@@ -525,24 +526,27 @@ static void fn_vk_present(StormCtx *ctx, int tid, double *samples, int *nsamples
     CHECK(DestroyWindow(hwnd), "DestroyWindow");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     LARGE_INTEGER freq;
     CHECK(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0, "QueryPerformanceFrequency");
     g_qpc_ns_per_tick = 1e9 / (double)freq.QuadPart;
 
     int64_t suite_t0 = qpc_now();
+    int only_present = argc > 1 && !strcmp(argv[1], "present");
 
     /* 1. GetCurrentPadding + GetBuffer + ReleaseBuffer(0), one started stream per thread */
-    run_storm("wasapi_render", 1, 400000, 16, 0, fn_wasapi_render);
-    run_storm("wasapi_render", 8, 400000, 16, 0, fn_wasapi_render);
+    if (!only_present) {
+        run_storm("wasapi_render", 1, 400000, 16, 0, fn_wasapi_render);
+        run_storm("wasapi_render", 8, 400000, 16, 0, fn_wasapi_render);
+    }
 
     int surfaces;
     const char *why = vk_setup(&surfaces);
 
     /* 2. Fence entry points through the thunk layer */
     if (why) printf("STORM vk_dispatch SKIPPED (%s)\n", why);
-    else if ((g_dev = make_device(0))) {
+    else if (!only_present && (g_dev = make_device(0))) {
         run_storm("vk_fence_status", 1, 2000000, 64, VKD_FENCE_STATUS, fn_vk_dispatch);
         run_storm("vk_fence_status", 8, 2000000, 64, VKD_FENCE_STATUS, fn_vk_dispatch);
         run_storm("vk_reset_fences", 1, 1000000, 64, VKD_RESET_FENCES, fn_vk_dispatch);

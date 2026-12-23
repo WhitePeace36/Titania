@@ -5,6 +5,7 @@
  *   sleep     Sleep(100) between two presents
  *   pipeline  90 ms of vkCreateComputePipelines on the presenting thread
  *   thread    the same on another thread, which the presenting one waits for
+ *   calls     as sleep, with calls that can stall a game: the summary counts them
  *   uneven    no long frame: 4 ms and 9 ms in turn
  *   gl        Sleep(100) between two SwapBuffers
  * It prints how many frames were hitches, and how many differed a lot from the one before, by its own clock ("at least-at most": this clock and Titania's are not read at
@@ -89,7 +90,8 @@ static DWORD WINAPI make_pipelines(void *unused)
     VkComputePipelineCreateInfo many[BATCH];
     VkPipeline p[BATCH];
     for (int i = 0; i < BATCH; i++) many[i] = ci;
-    for (double spent = 0; spent < 90;) {
+    double spent = 0;
+    for (int calls = 0; spent < 90 || calls < 2; calls++) {   /* (two: the line then says how many) */
         double t = now_ms();
         VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, BATCH, many, NULL, p));
         spent += now_ms() - t;
@@ -107,8 +109,36 @@ static HWND window(void)
     return h;
 }
 
+static LONG CALLBACK go_on(EXCEPTION_POINTERS *e) { return e->ExceptionRecord->ExceptionCode == 0xE0001440 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
+static DWORD WINAPI nothing(void *arg) { (void)arg; return 0; }
+/* 50 VirtualAlloc (and what starting a thread takes), 40 VirtualProtect, 50 VirtualFree, 6 files opened, 9 failed opens, 3 threads, 4 exceptions */
+static void many_calls(void)
+{
+    char *p[50];
+    WCHAR me[MAX_PATH];
+    DWORD old;
+    GetModuleFileNameW(NULL, me, MAX_PATH);
+    for (int i = 0; i < 50; i++) if (!(p[i] = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) DIE("VirtualAlloc");
+    for (int i = 0; i < 40; i++) if (!VirtualProtect(p[i], 0x1000, PAGE_READONLY, &old)) DIE("VirtualProtect");
+    for (int i = 0; i < 50; i++) if (!VirtualFree(p[i], 0, MEM_RELEASE)) DIE("VirtualFree");
+    for (int i = 0; i < 6; i++) {
+        HANDLE f = CreateFileW(me, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) DIE("CreateFileW");
+        CloseHandle(f);
+    }
+    for (int i = 0; i < 9; i++) if (CreateFileW(L"C:\\no such file", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) != INVALID_HANDLE_VALUE) DIE("no such file");
+    for (int i = 0; i < 3; i++) {
+        HANDLE t = CreateThread(NULL, 0, nothing, NULL, 0, NULL);
+        if (!t || WaitForSingleObject(t, 20000) != WAIT_OBJECT_0) DIE("thread");
+        CloseHandle(t);
+    }
+    void *veh = AddVectoredExceptionHandler(1, go_on);
+    for (int i = 0; i < 4; i++) RaiseException(0xE0001440, 0, 0, NULL);
+    RemoveVectoredExceptionHandler(veh);
+}
 static void long_frame(const char *mode)
 {
+    if (!strcmp(mode, "calls")) many_calls();
     if (!strcmp(mode, "pipeline")) make_pipelines(NULL);
     else if (!strcmp(mode, "thread")) {
         HANDLE t = CreateThread(NULL, 0, make_pipelines, NULL, 0, NULL);

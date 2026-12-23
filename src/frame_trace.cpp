@@ -19,7 +19,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-int tt_frame_trace;
+int tt_frame_trace, tt_trace_gate;
+void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err) = tt_virtual_alloc;
 long (*tt_wait_syscall)(long nr, ...) = syscall;
 HWND tt_vk_swapchain_window(VkSwapchainKHR s);   /* vulkan.cpp */
 
@@ -44,7 +45,10 @@ struct chain {
     uint64_t start, longest, hitch_ns, hitch_longest;
     uint32_t n, hitches, changes, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
     spent hitch[TT_FRAME_CAUSES];
+    uint32_t calls[TT_CALLS];   /* the counters at its start */
 };
+struct alignas(64) call_count { uint32_t n; };   /* (a cache line each) */
+call_count call_counts[TT_CALLS];
 pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 chain chains[CHAINS];
 __thread uint32_t my_tid;
@@ -114,6 +118,14 @@ void put_summary(char *out, size_t size, chain &c, uint64_t t)
     if (c.hitches) {
         n += snprintf(out + n, size - (size_t)n, ", %.1f ms: ", (double)c.hitch_ns / MS);
         put_causes(out + n, size - (size_t)n, c.hitch, c.hitch_ns);
+        n = (int)strlen(out);
+    }
+    static const char *const calls[TT_CALLS] = { "VirtualAlloc", "VirtualFree", "VirtualProtect", "files opened", "failed opens", "threads started", "exceptions" };
+    const char *sep = "; calls: ";
+    for (int i = 0; i < TT_CALLS && (size_t)n + 40 < size; i++) {
+        uint32_t k = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
+        if (k != c.calls[i]) { n += snprintf(out + n, size - (size_t)n, "%s%u %s", sep, k - c.calls[i], calls[i]); sep = ", "; }
+        c.calls[i] = k;
     }
     c.start = t;
     c.longest = c.hitch_ns = c.hitch_longest = 0;
@@ -132,6 +144,7 @@ chain &claim(uint64_t key, const char *api, HWND hwnd, uint64_t t)
     }
     memset(best, 0, sizeof *best);
     best->key = key; best->api = api; best->hwnd = hwnd; best->start = best->last = t;
+    for (int i = 0; i < TT_CALLS; i++) best->calls[i] = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
     return *best;
 }
 chain *find(uint64_t key) { for (chain &c : chains) if (c.key == key && c.last) return &c; return nullptr; }
@@ -228,6 +241,12 @@ long timed_wait(long nr, long a, long op, long v, long ts, long a2, long v3)
     return r;
 }
 
+void *counted_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
+{
+    tt_frame_count(TT_CALL_ALLOC);
+    return tt_virtual_alloc(addr, size, type, prot, err);
+}
+
 /* Vulkan: each command's thunk, called with the time taken around it */
 #define TIMED(name, cause, params, args) \
     VkResult (WINAPI *plain_##name) params; \
@@ -304,11 +323,15 @@ template <size_t N> void *swapped(const swap (&swaps)[N], const char *name, void
 }
 }
 
+__attribute__((noinline, cold)) void tt_frame_count(tt_frame_call what) { __atomic_fetch_add(&call_counts[what].n, 1, __ATOMIC_RELAXED); }
 void *tt_frame_vk(const char *name, void *fn) { return swapped(vk_swaps, name, fn); }
 void *tt_frame_gl(const char *name, void *fn) { return swapped(gl_swaps, name, fn); }
 void tt_frame_trace_init(void)
 {
     const char *e = getenv("TITANIA_FRAME_TRACE");
     tt_frame_trace = e && *e ? strcmp(e, "0") != 0 : tt_debug > 0;
-    if (tt_frame_trace) tt_wait_syscall = (long (*)(long, ...))timed_wait;
+    tt_trace_gate = tt_debug || tt_frame_trace;
+    if (!tt_frame_trace) return;
+    tt_wait_syscall = (long (*)(long, ...))timed_wait;
+    tt_virtual_alloc_call = counted_alloc;
 }

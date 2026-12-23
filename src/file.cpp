@@ -7,6 +7,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "nt_io.h"
+#include "frame_trace.h"
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
@@ -1187,6 +1188,7 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
         if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     }
     HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow);
+    if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
     if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
