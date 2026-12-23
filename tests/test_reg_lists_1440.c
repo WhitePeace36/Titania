@@ -699,6 +699,19 @@ static void link_rows(void)
         tree(LM, DEL L"\\c", is); CHECK(!strcmp(is, i ? "0v{ a=1v{}}" : "0v{ a=1v{} m=0v{ s1=1v{}} z=1v{}}"));
         RegDeleteTreeW(LM, DEL);
     }
+    /* a key that refuses behind the link ends only what is behind it; reg query /s names a link that leads to nothing (reg_copy.refused_key_outside_behind_the_link,
+     * reg_query_s.link_to_nothing) */
+    {
+        char is[600] = ""; int n = 0;
+        put_text(LM, DEL L"\\out", L"v", L"x"); put_text(LM, DEL L"\\out\\s1\\deep", L"v", L"x"); put_text(LM, DEL L"\\out\\s2", L"v", L"x"); put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x");
+        put_link(LM, DEL L"\\t\\m", L"\\Registry\\Machine\\" DEL L"\\out"); CHECK(!set_access(LM, DEL L"\\out\\s1", DENIED));
+        CHECK(end(start(L"reg copy HKLM\\" DEL L"\\t HKLM\\" DEL L"\\c /s /f")) == 0); CHECK(!set_access(LM, DEL L"\\out\\s1", ALLOWED));
+        tree(LM, DEL L"\\c", is); if (strcmp(is, "1v{ a=0v{ x=1v{}} m=1v{} z=1v{}}")) { printf("FAIL reg_copy.refused_key_outside_behind_the_link: %s\n", is); fails++; }
+        CHECK(drop_link(LM, DEL L"\\t\\m")); put_link(LM, DEL L"\\t\\m", L"\\Registry\\Machine\\" DEL L"\\none");
+        CHECK(end(start(L"reg query HKLM\\" DEL L"\\t /s")) == 0); for (const char *p = out; (p = strstr(p, "HKEY_LOCAL_MACHINE")); p++) n++;
+        if (n != 5 || !strstr(out, "\\W1440del\\t\\m")) { printf("FAIL reg_query_s.link_to_nothing: %d keys\n", n); fails++; }
+        RegDeleteTreeW(LM, DEL);
+    }
     /* RegCopyTreeW ends at a link and at a key that refuses (RegCopyTreeW.link_to_a_key_outside, .link_to_nothing, .link_two_levels_down, .refused_subkey) */
     for (int i = 0; i < 4; i++) {
         static const char *const want[] = { "1v{ a=0v{ x=1v{}}}", "1v{ a=0v{ x=1v{}}}", "1v{ a=0v{}}", "1v{ a=0v{ x=1v{}}}" };

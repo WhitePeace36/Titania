@@ -138,7 +138,15 @@ bool get_value(HANDLE k, const ws *name, DWORD &type, std::vector<BYTE> &d)
 
 /* ---------------------------------------------------------------- query */
 
-/* 0 or why k cannot be read; a key below it that may not be opened: its name only (Win11 26100) */
+bool is_link(HANDLE k, const ws &s, DWORD sam)
+{
+    HANDLE c; DWORD t; std::vector<BYTE> d; const ws name = u"SymbolicLinkValue";
+    if (RegOpenKeyExW_()(k, W(s), 8 /* REG_OPTION_OPEN_LINK */, K_READ | sam, &c)) return false;
+    const bool link = get_value(c, &name, t, d) && t == 6 /* REG_LINK */;
+    RegCloseKey_()(c);
+    return link;
+}
+/* 0 or why k cannot be read; a key below it that may not be opened, or a link that leads nowhere: its name only (Win11 26100) */
 LONG query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam)
 {
     std::vector<tt_reg_item> vs;
@@ -153,7 +161,7 @@ LONG query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam)
         if (!recurse) { out(path + u"\\" + s + u"\n"); continue; }
         HANDLE c;
         if ((r = RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c))) {
-            if (!tt_reg_gone(r)) out(path + u"\\" + s + u"\n\n");
+            if (!tt_reg_gone(r) || is_link(k, s, sam)) out(path + u"\\" + s + u"\n\n");
             continue;
         }
         query_all(c, path + u"\\" + s, true, true, sam);
@@ -398,7 +406,7 @@ int reg_delete(const std::vector<ws> &a)
 
 /* ---------------------------------------------------------------- copy, import, export */
 
-/* false: why says which error */
+/* false: something is missing; why: the error that ended the copy, 0: a key or value could not be written */
 bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any, LONG &why)
 {
     std::vector<tt_reg_item> vs;
@@ -414,15 +422,16 @@ bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool 
     for (const ws &s : subs) {
         HANDLE c, dst;
         if (LONG r = RegOpenKeyExW_()(from, W(s), 0, K_READ | sam, &c)) {
-            /* deleted just now; or a link that leads to no key */
-            if (tt_reg_gone(r)) { if (RegOpenKeyExW_()(from, W(s), 8 /* REG_OPTION_OPEN_LINK */, K_READ | sam, &c)) continue; RegCloseKey_()(c); }
-            why = r;
+            if (tt_reg_gone(r) && !is_link(from, s, sam)) continue;   /* deleted just now */
+            why = ok ? r : 0;
             return false;   /* the copy ends here (Win11 26100, q1440.regdel.reg_copy.*) */
         }
         if (RegCreateKeyExW_()(to, W(s), 0, nullptr, 0, K_ALL | sam, nullptr, &dst, nullptr)) { ok = false; RegCloseKey_()(c); continue; }
         bool all = copy_key(c, dst, true, force, sam, canceled_any, why);
         RegCloseKey_()(dst); RegCloseKey_()(c);
-        if (!all) return false;
+        /* ... but behind a link only what is there (refused_key_outside_behind_the_link) */
+        if (!all && !(why && is_link(from, s, sam))) return false;
+        why = 0;
     }
     return ok;
 }
@@ -450,10 +459,10 @@ int reg_copy(const std::vector<ws> &a)
     if (LONG r = RegOpenKeyExW_()(src.root, W(src.rest), 0, K_READ | sam, &from)) return not_opened(r);
     if (RegCreateKeyExW_()(dst.root, W(dst.rest), 0, nullptr, 0, K_ALL | sam, nullptr, &to, nullptr)) { RegCloseKey_()(from); err(u"ERROR: Access is denied.\n"); return 1; }
     bool cancel = false;
-    LONG why = 5;
+    LONG why = 0;
     bool ok = copy_key(from, to, recurse, force, sam, cancel, why);
     RegCloseKey_()(to); RegCloseKey_()(from);
-    return ok ? done() : not_opened(why);
+    return ok ? done() : not_opened(why ? why : 5);
 }
 
 int reg_import_cmd(const std::vector<ws> &a)
