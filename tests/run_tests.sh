@@ -26,7 +26,8 @@ if [ "$TITANIA_TEST_NO_SANDBOX" != 1 ]; then
     eval "_h=~$(id -un)"; _w=
     awk '$5 == "/" { ro = $6 ~ /^ro(,|$)/ } END { exit !ro }' /proc/self/mountinfo || _w="/ is not mounted read-only"
     [ ! -w "$_h" ] || _w="$_h is writable"
-    [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] || _w="the user's session bus can be reached"
+    _b=${DBUS_SESSION_BUS_ADDRESS#unix:path=}
+    [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] && [ ! -S "${_b%%[,;]*}" ] || _w="the user's session bus can be reached"
     [ -z "$_w" ] || { echo "run_tests.sh: not in a sandbox ($_w), nothing started. Use
   sh tests/sandbox.sh -w \"\$PWD/build\" [env VAR=VALUE...] sh tests/run_tests.sh" >&2; exit 2; }
 fi

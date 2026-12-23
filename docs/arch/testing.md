@@ -110,7 +110,7 @@ system Wine's i386-windows); skipped without Wine i386 DLLs or when they are str
 
 ## Parallel test runner
 `make check -jN` (also `check32`, `check-affected`, `check32-affected`; `TEST_JOBS=N` or `TITANIA_TEST_JOBS=N`
-win, `TEST_JOBS=1` builds in parallel and tests serially) runs N tests at a time; a plain `make check` stays serial.
+win, `TEST_JOBS=1` builds in parallel and tests serially), inside `tests/sandbox.sh`, runs N tests at a time; a plain `make check` stays serial.
 `run` queues the test; `tests/par_run.py` runs the queue at the end, each test with its own `TITANIA_PREFIX` (a
 copy of one made at the start), `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_DATA/CONFIG/STATE_HOME` and PID namespace
 (`bwrap --unshare-pid`: the HWND/atom/WNF/WinEvent tables in /dev/shm are per PID namespace, so tests never see
@@ -132,7 +132,13 @@ completion order. `run_dxvk` tests always run inline (GPU, presentation timing).
   or make it `run_serial`. A `MAKEFLAGS=-jN` exported in the shell makes a plain `make check` parallel too.
 
 ## Full run on a machine with a GPU
-`TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`
+`tests/sandbox.sh` hides the GPU, so (after `make runtime test-bins`):
+```sh
+bwrap --ro-bind / / --dev /dev --dev-bind /dev/dri /dev/dri --proc /proc --tmpfs /tmp --tmpfs /dev/shm --tmpfs "/run/user/$(id -u)" \
+    --bind "$PWD/build" "$PWD/build" --unshare-net --unshare-pid --die-with-parent --unsetenv WAYLAND_DISPLAY \
+    --setenv PIPEWIRE_REMOTE titania-no-such-server --setenv TITANIA_TEST_WESTON 1 \
+    --setenv TITANIA_DLL_PATH /path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] sh tests/run_tests.sh
+```
 - DXVK 3.2 has a submission-timeout race (fixed upstream in 736e80b): use `make deps`' DXVK.
 - The runner prefers Weston's GL renderer: hardware Vulkan drivers need `linux-dmabuf` to present,
   which pixman Weston lacks (`TITANIA_WESTON_RENDERER=pixman` forces it).

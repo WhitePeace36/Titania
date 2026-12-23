@@ -247,7 +247,6 @@ titania [OPTIONS] [--] program.exe [args...]
 # the tests write and delete as you do (Z: is /), so tests/run_tests.sh runs only in a sandbox (needs bubblewrap)
 make runtime test-bins && sh tests/sandbox.sh -w "$PWD/build" sh tests/run_tests.sh   # all 64-bit tests
 make ARCH=i386 runtime test-bins && sh tests/sandbox.sh -w "$PWD/build32" env TITANIA_TEST_BUILD=build32 sh tests/run_tests.sh   # all 32-bit tests
-TITANIA_TEST_NO_SANDBOX=1 make check   # (check32) without a sandbox: only on a computer made for it
 tests/ci_smoke.sh                      # runs the fast headless CI smoke subset
 ```
 
