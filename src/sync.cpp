@@ -1652,6 +1652,9 @@ static WINAPI __attribute__((noinline, cold)) int ms_futex_wait_abs(uint32_t *a,
 }
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
 static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno; }
+/* An error path that calls, instead of storing in line: a WINAPI function without any call realigns its stack at entry on
+ * x86-64 (GCC, -mincoming-stack-boundary=3); with the call the frame moves into the cold block and the hot path has none. */
+static WINAPI __attribute__((noinline, cold)) void ms_bad_param(void) { tt_set_last_error(ERROR_INVALID_PARAMETER); }
 static WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
 static WINAPI __attribute__((noinline)) void ms_now(struct timespec *ts) { clock_gettime(CLOCK_MONOTONIC, ts); }
 static uint64_t filetime_now(void) { return tt_now_ft100(); }
@@ -4982,15 +4985,20 @@ static inline void teb_owned_cs_delta(LONG delta)
     if (__builtin_expect(teb != NULL, 1))
         *(ULONG *)(teb + (TT_64 ? 0x6C : 0x38)) += (ULONG)delta;
 }
+/* the futex word is taken: this thread is the owner */
+static TT_AI void cs_take(CRITICAL_SECTION *cs, DWORD tid)
+{
+    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = -2;
+    teb_owned_cs_delta(1);
+}
 static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
 {
-    if (__builtin_expect(!cs, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!cs, 0)) { ms_bad_param(); return FALSE; }
     DWORD tid = cur_tid();
     if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return TRUE; }
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return FALSE;
-    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = -2;
-    teb_owned_cs_delta(1);
+    cs_take(cs, tid);
     return TRUE;
 }
 
@@ -5048,9 +5056,12 @@ static WINAPI NTSTATUS tt_EnterCriticalSection(CRITICAL_SECTION *cs)
     DWORD tid = cur_tid();
     if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return 0; }
     uint32_t c = 0;
-    if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) TT_COLD_CALL(cs_enter_slow, cs, 0);
-    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = -2;
-    teb_owned_cs_delta(1);
+    if (__builtin_expect(!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) {
+        TT_COLD_CALL(cs_enter_slow, cs, 0);
+        cs_take(cs, tid);   /* here and below, not behind the if: the uncontended path needs no stack frame */
+        return 0;
+    }
+    cs_take(cs, tid);
     return 0;
 }
 
@@ -6184,7 +6195,7 @@ static WINAPI BOOL tt_TlsFree(DWORD i)
     if (!ok) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return ok;
 }
-static WINAPI void *tt_TlsGetValue(DWORD i)
+static WINAPI TT_NOSP void *tt_TlsGetValue(DWORD i)
 {
     tt_set_last_error(0);
     uint8_t *teb = tt_teb();
@@ -6193,7 +6204,7 @@ static WINAPI void *tt_TlsGetValue(DWORD i)
         void **exp = *(void ***)(teb + TEB_TlsExpansionSlots);
         return exp ? exp[i - TLS_MINIMUM_AVAILABLE] : NULL;
     }
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    ms_bad_param();
     return NULL;
 }
 TT_COLD_FN static TT_NOSP uintptr_t tls_alloc_expansion_slow(uintptr_t teb_p, uintptr_t)
@@ -6401,7 +6412,7 @@ static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
     TEB_FLS_DATA_ *d = fls_cur_get();
     DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!i || i > hi || !d, 0)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        ms_bad_param();
         return NULL;
     }
     unsigned in_c = 0;
