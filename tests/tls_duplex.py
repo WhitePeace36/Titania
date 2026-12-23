@@ -13,6 +13,7 @@ The path of a connection's first request says what the server does with it:
   /silent      reads and sends nothing more
 A connection that speaks LDAP instead (tests/test_ldap_shared_1440.c) gets its answers two by two, the second request's first;
 if it begins with a search, it gets 24 entries of 1 MB, each behind a KeyUpdate, before anything else is read.
+A connection that begins with a bind gets a yes to it and to every later one, and its other answers one by one.
 A search below "keys" or "never" is answered like /keys/1 or /keys/0, after one below "stop" nothing is read or sent any more.
 A connection that begins with plain LDAP gets a yes to its first request, which has to be StartTLS. When its client ends the TLS
 (close_notify), it gets one more answer that nobody waits for and the server's close_notify; then plain LDAP goes on, one by one.
@@ -132,7 +133,6 @@ class Conn:
             self.wait(e)
 
     def keys(self, reads):
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
         end, n = time.time() + 12, 0
         while time.time() < end:
             S.SSL_key_update(self.ssl, 1)
@@ -195,23 +195,24 @@ class Conn:
         a = [int(x) for x in a]
         if what == "ldap" and len(self.inp) > 5 and self.inp[5] == 0x63:
             if b"stop" in self.inp:
-                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
                 time.sleep(6)
                 return
             if b"keys" in self.inp or b"never" in self.inp:
                 return self.keys(b"keys" in self.inp)
             self.ldap_late()
         if what == "ldap":
-            ids = []
+            ids, bound = [], len(self.inp) > 5 and self.inp[5] == 0x60
             while True:
                 while len(self.inp) >= 2 and len(self.inp) >= 2 + self.inp[1]:   # (short messages, ids below 128)
-                    if self.inp[5] not in (0x50, 0x42):   # (an abandon and an unbind have no answer)
+                    if self.inp[5] == 0x60:
+                        self.write(bytes([0x30, 12, 2, 1, self.inp[4], 0x61, 7, 10, 1, 0, 4, 0, 4, 0]))
+                    elif self.inp[5] not in (0x50, 0x42):   # (an abandon and an unbind have no answer)
                         ids.append(self.inp[4])
                     del self.inp[:2 + self.inp[1]]
                 while self.plain and ids:
                     self.sock.sendall(bytes([0x30, 12, 2, 1, ids.pop(0), 0x6f, 7, 10, 1, 6, 4, 0, 4, 0]))
-                while len(ids) >= 2:
-                    for i in (ids[1], ids[0]):   # compareTrue
+                while len(ids) >= (1 if bound else 2):
+                    for i in ids[1::-1]:   # compareTrue
                         out = bytes([0x30, 12, 2, 1, i, 0x6f, 7, 10, 1, 6, 4, 0, 4, 0])
                         self.call(S.SSL_write, out, len(out))
                     del ids[:2]
@@ -224,7 +225,6 @@ class Conn:
             return
         reads = what not in ("noread", "late")
         if what == "late":
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
             time.sleep(0.5)   # (its requests fill the socket meanwhile)
         m = {"duplex": a[0], "late": a[0], "reneg": a[0], "nosend": a[0], "noread": 0}[what] if a else 0
         n = {"duplex": a[-1], "late": a[-1], "reneg": a[-1], "nosend": 0, "noread": a[0]}[what] if a else 0
@@ -276,6 +276,8 @@ class Conn:
 def listener(ctx, life):
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # (before the connections: a receive window that shrinks can stop both directions of a full connection for good)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
     srv.bind(("127.0.0.1", 0))
     srv.listen(16)
     srv.settimeout(life)
