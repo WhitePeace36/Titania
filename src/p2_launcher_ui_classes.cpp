@@ -11558,6 +11558,8 @@ static const KnownFolderDesc kKnownFolders[] = {
     { { 0x0762D272, 0xC50A, 0x4BB0, { 0xA3, 0x82, 0x69, 0x7D, 0xCD, 0x72, 0x9B, 0x80 } }, -1,   2, u"UserProfiles", nullptr, nullptr, 0x1, kKF_Null },
     { { 0x5CD7AEE2, 0x2219, 0x4A67, { 0xB8, 0x5D, 0x6C, 0x9C, 0xE1, 0x56, 0x60, 0xCB } }, -1,   4, u"UserProgramFiles", u"Programs", nullptr, 0x0, kKF_LocalAppData },
     { { 0xBCBD3057, 0xCA5C, 0x4622, { 0xB4, 0x2D, 0xBC, 0x56, 0xDB, 0x0A, 0xE5, 0x16 } }, -1,   4, u"UserProgramFilesCommon", u"Common", nullptr, 0x0, kKF_UserProgramFiles },
+    { { 0xC5ABBF53, 0xE17F, 0x4121, { 0x89, 0x00, 0x86, 0x62, 0x6F, 0xC2, 0xC9, 0x73 } }, 0x13, 4, u"NetHood", u"Microsoft\\Windows\\Network Shortcuts", nullptr, 0x0, kKF_RoamingAppData },
+    { { 0x9274BD8D, 0xCFD1, 0x41C3, { 0xB3, 0x5E, 0xB1, 0x3F, 0x55, 0xA7, 0x58, 0xF4 } }, 0x1B, 4, u"PrintHood", u"Microsoft\\Windows\\Printer Shortcuts", nullptr, 0x0, kKF_RoamingAppData },
 };
 
 struct CustomKnownFolderEntry {
@@ -11779,25 +11781,60 @@ extern "C" bool tt_custom_kf_get_path(const GUID *id, DWORD flags, WCHAR **out, 
     return true;
 }
 
-extern "C" bool tt_custom_kf_set_path(const GUID *id, DWORD, const WCHAR *pszPath, HRESULT *out_hr)
+/* a folder Windows knows: its value in "User Shell Folders" (read by SHGetFolderPath and SHGetKnownFolderPath) and the resolved
+ * copy in "Shell Folders". Only a folder that has such a value can move; Windows, System and Program Files cannot. */
+static HRESULT kf_set_builtin_path(const KnownFolderDesc &kf, HANDLE tok, const std::u16string &path)
 {
-    if (!id || !out_hr) return false;
-    GUID gid = *id;
+    static constexpr char16_t usf[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+    static constexpr char16_t sf[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
+    char profile[260 * 4];
+    if (kf.category == 1 || kf.category == 2 || tok == (HANDLE)(LONG_PTR)-1 /* the Default User */ ||
+        tt_service_profile_root_u8(tok ? tok : (HANDLE)(LONG_PTR)-6, profile, sizeof profile))   /* its folders are not in the registry */
+        return (HRESULT)0x80070005u;   /* E_ACCESSDENIED */
+    auto get = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    auto set = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)>("advapi32", "RegSetKeyValueW");
+    auto expand = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+    if (!get || !set || !expand) return E_FAIL;
+    WCHAR full[260];
+    const DWORD n = expand((const WCHAR *)path.c_str(), full, 260);
+    if (!n || n > 260) return (HRESULT)0x800700CEu;   /* ERROR_FILENAME_EXCED_RANGE: SHGetFolderPath could not return it */
+    const std::u16string name = kf.csidl >= 0 ? kf.name : tt_guid_format_w(kf.id);
+    HANDLE root = (HANDLE)(ULONG_PTR)(kf.category == 3 ? 0x80000002u : 0x80000001u);
+    tt_reg_system reg_sys_;   /* the shell's own keys, as its lookup reads them */
+    if (get(root, (const WCHAR *)usf, (const WCHAR *)name.c_str(), 0xFFFF, nullptr, nullptr, nullptr)) return (HRESULT)0x80070005u;
+    LONG e = set(root, (const WCHAR *)usf, (const WCHAR *)name.c_str(), 2 /* REG_EXPAND_SZ */, path.c_str(), (DWORD)((path.size() + 1) * sizeof(WCHAR)));
+    if (e) return (HRESULT)(0x80070000u | ((DWORD)e & 0xFFFF));
+    set(root, (const WCHAR *)sf, (const WCHAR *)name.c_str(), 1 /* REG_SZ */, full, n * (DWORD)sizeof(WCHAR));
+    return S_OK;
+}
+/* the one setter of SHSetKnownFolderPath, SHSetFolderPath (id nullptr: csidl), IKnownFolder::SetPath and IKnownFolderManager::Redirect */
+extern "C" HRESULT tt_kf_set_path(const GUID *id, int csidl, HANDLE tok, const WCHAR *pszPath)
+{
     std::u16string s;
-    if (!tt_read_guest_wstr(pszPath, s) || s.empty()) { *out_hr = E_INVALIDARG; return true; }
+    if (!tt_read_guest_wstr(pszPath, s) || s.empty()) return E_INVALIDARG;
+    if (csidl == 0x10 /* CSIDL_DESKTOPDIRECTORY */) csidl = 0;
+    GUID gid = id ? *id : GUID{};
+    for (const auto &kf : kKnownFolders)
+        if (id ? kf.id == gid : kf.csidl == csidl) {
+            HRESULT hr = kf_set_builtin_path(kf, tok, s);
+            pthread_mutex_lock(&g_kf_mu);
+            if (hr >= 0) kf_invalidate_children_locked(kf.id);
+            pthread_mutex_unlock(&g_kf_mu);
+            return hr;
+        }
+    HRESULT hr = (HRESULT)0x80070005u;   /* E_ACCESSDENIED */
     pthread_mutex_lock(&g_kf_mu);
-    auto it = g_custom_kfs.find(GuidKey{ gid });
-    if (it == g_custom_kfs.end()) { pthread_mutex_unlock(&g_kf_mu); return false; }
-    if (it->second.category == 1 || it->second.category == 2) {
-        pthread_mutex_unlock(&g_kf_mu);
-        *out_hr = E_INVALIDARG;
-        return true;
+    auto it = id ? g_custom_kfs.find(GuidKey{ gid }) : g_custom_kfs.end();
+    if (it != g_custom_kfs.end()) {
+        if (it->second.category == 1 || it->second.category == 2) hr = E_INVALIDARG;
+        else {
+            it->second.current_path = std::move(s);
+            kf_invalidate_children_locked(gid);
+            hr = S_OK;
+        }
     }
-    it->second.current_path = std::move(s);
-    kf_invalidate_children_locked(gid);
     pthread_mutex_unlock(&g_kf_mu);
-    *out_hr = S_OK;
-    return true;
+    return hr;
 }
 
 class KnownFolderImpl final : public IKnownFolder_ {
@@ -11855,17 +11892,12 @@ public:
         if (!fn) return E_FAIL;
         return fn(&id_, dwFlags, nullptr, ppszPath);
     }
-    HRESULT WINAPI SetPath(DWORD dwFlags, const WCHAR *pszPath) override
+    HRESULT WINAPI SetPath(DWORD, const WCHAR *pszPath) override
     {
         if (category_ == 1 || category_ == 2) return E_INVALIDARG;
         std::u16string s;
         if (!tt_read_guest_wstr(pszPath, s) || s.empty()) return E_INVALIDARG;
-        if (is_custom_) {
-            HRESULT hr = E_FAIL;
-            tt_custom_kf_set_path(&id_, dwFlags, pszPath, &hr);
-            return hr;
-        }
-        return S_OK;
+        return tt_kf_set_path(&id_, 0, nullptr, pszPath);
     }
     HRESULT WINAPI GetShellItem(DWORD dwFlags, const GUID &riid, void **ppv) override
     {
@@ -12191,33 +12223,25 @@ public:
 
         pthread_mutex_lock(&g_kf_mu);
         auto it = g_custom_kfs.find(GuidKey{ id });
-        if (it == g_custom_kfs.end()) {
+        int32_t category = it != g_custom_kfs.end() ? it->second.category : 0;
+        for (const auto &kf : kKnownFolders) if (kf.id == id) category = kf.category;
+        if (!category || category == 1 || category == 2) {
             pthread_mutex_unlock(&g_kf_mu);
-            return HRESULT_ERROR_FILE_NOT_FOUND_;
-        }
-        if (it->second.category == 1 || it->second.category == 2) {
-            pthread_mutex_unlock(&g_kf_mu);
-            return E_INVALIDARG;
+            return category ? E_INVALIDARG : HRESULT_ERROR_FILE_NOT_FOUND_;
         }
         std::u16string old_path;
         kf_resolve_path_locked(id, 0x4000u /* KF_FLAG_DONT_VERIFY */, old_path);
         pthread_mutex_unlock(&g_kf_mu);
 
+        bool copied = false;
         if ((flags & 0x200u /* KF_REDIRECT_COPY_CONTENTS */) && !old_path.empty() &&
-            normalize_kf_path(old_path) != normalize_kf_path(target)) {
-            if (kf_dir_exists(old_path)) {
-                if (kf_copy_tree(old_path, target) && (flags & 0x400u /* KF_REDIRECT_DEL_SOURCE_CONTENTS */))
-                    kf_delete_tree(old_path);
-            }
+            normalize_kf_path(old_path) != normalize_kf_path(target) && kf_dir_exists(old_path)) {
+            copied = kf_copy_tree(old_path, target);
+            if (!copied) return E_FAIL;   /* the folder stays where its files are */
         }
-        pthread_mutex_lock(&g_kf_mu);
-        it = g_custom_kfs.find(GuidKey{ id });
-        if (it != g_custom_kfs.end()) {
-            it->second.current_path = target;
-            kf_invalidate_children_locked(id);
-        }
-        pthread_mutex_unlock(&g_kf_mu);
-        return S_OK;
+        HRESULT hr = tt_kf_set_path(&id, 0, nullptr, (const WCHAR *)target.c_str());
+        if (hr >= 0 && copied && (flags & 0x400u /* KF_REDIRECT_DEL_SOURCE_CONTENTS */)) kf_delete_tree(old_path);
+        return hr;
     }
 };
 
