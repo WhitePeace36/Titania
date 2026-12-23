@@ -542,6 +542,58 @@ static inline bool tt_soft_int_decode(unsigned long err, uint64_t ax, bool code6
         }
     return false;
 }
+#ifdef __x86_64__
+static constexpr uint8_t tt_insn_reg[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
+#else
+static constexpr uint8_t tt_insn_reg[8] = { REG_EAX, REG_ECX, REG_EDX, REG_EBX, REG_ESP, REG_EBP, REG_ESI, REG_EDI };
+#endif
+/* the memory operand of an instruction whose ModRM byte is at p: its address without a segment (after: of the next instruction),
+ * the register it starts from (in gregs; -1: none) and how long its displacement is; p goes to that. false: a register */
+static inline bool tt_insn_mem(const uint8_t *&p, uint8_t rex, const greg_t *g, uintptr_t after, uintptr_t *ea, int *base, unsigned *disp)
+{
+    const uint8_t m = *p++, mod = m >> 6, rm = m & 7;
+    if (mod == 3) return false;
+    *disp = mod == 1 ? 1 : mod == 2 ? 4 : 0;
+    *base = tt_insn_reg[rm | ((rex & 1) << 3)];
+    *ea = 0;
+    if (rm == 4) {
+        const uint8_t sib = *p++, x = ((sib >> 3) & 7) | ((rex & 2) << 2);
+        if (x != 4) *ea = (uintptr_t)g[tt_insn_reg[x]] << (sib >> 6);
+        *base = tt_insn_reg[(sib & 7) | ((rex & 1) << 3)];
+        if (mod == 0 && (sib & 7) == 5) { *disp = 4; *base = -1; }
+    } else if (mod == 0 && rm == 5) { *disp = 4; *base = -1; *ea = TT_64 ? after : 0; }
+    if (*base >= 0) *ea += (uintptr_t)g[*base];
+    int32_t d = 0;
+    if (*disp == 1) d = (int8_t)*p; else if (*disp == 4) memcpy(&d, p, 4);
+    *ea += (uintptr_t)(intptr_t)d;
+    return true;
+}
+/* The host's instruction at pc faulted at an address computed from what the program had stored over the two copies of the thread
+ * pointer (now; util/sig_entry.h): its register with the right one instead, and once more. From the first copy come the addresses
+ * of thread-local variables, below it; the second is libc's own record of the thread, that and above. tp in now: not overwritten.
+ * shortcut: this instruction's register only, at the first signal after the store, and a stored value that points at readable memory
+ * does not fault. The watchpoint (x64) sees every store before host code runs; without one add a check if a program needs it. */
+static inline bool tt_tls_address_back(const uint8_t *pc, greg_t *g, const uintptr_t now[2], uintptr_t tp)
+{
+    const uint8_t *p = pc;
+    uint8_t rex = 0;
+    while (*p == 0x66 || *p == 0x67 || *p == 0xF0 || *p == 0xF2 || *p == 0xF3 || *p == 0x3E || *p == 0x2E) p++;
+    if (*p == 0x64 || *p == 0x65) return false;
+    if (*p == 0xC5) { rex = (p[1] & 0x80) ? 0 : 4; p += 3; }
+    else if (*p == 0xC4) { rex = (uint8_t)~p[1] >> 5; p += 4; }
+    else {
+        if (TT_64 && (*p & 0xF0) == 0x40) rex = *p++;
+        if (*p++ == 0x0F && (*p++ & 0xFD) == 0x38) p++;
+    }
+    uintptr_t ea;
+    int base;
+    unsigned disp;
+    if (!tt_insn_mem(p, rex, g, 0, &ea, &base, &disp) || base < 0) return false;
+    const uintptr_t from = (uintptr_t)g[base];
+    if (now[0] != tp && now[0] - ea - 1 < 0x10000 && now[0] - from < 0x10000) { g[base] += (greg_t)(tp - now[0]); return true; }
+    if (now[1] != tp && ea - now[1] < 0x1000 && from - now[1] < 0x1000) { g[base] += (greg_t)(tp - now[1]); return true; }
+    return false;
+}
 /* "mov fs, r/m16", "pop fs" with selector 53h, what Windows has in FS and any program may load (recorded:
  * q1440.fs.mov_53.*; GS too, and DS and ES in 64-bit code). Linux cannot: #GP, error code 50h (bug: an access violation). The
  * length of that instruction, and what it pops; 0: another one. The registers stay as they are, which is what Windows makes of

@@ -785,6 +785,13 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     }
     std::string src;
     int r = proton_resolve_source(fname, src, /*allow_vk_probe=*/true, /*log_lsteam_skip=*/true);
+    /* a program with the services' environment (tt_proton_process_init) puts nothing into system32 and takes nothing away: it
+     * loads what is there, else our copy (bug: d3d11.dll put back into a session with PROTON_NO_D3D11) */
+    if (getenv("TITANIA_SERVICES_ENV")) {
+        char there[PATH_MAX];
+        if (r != 1) return r;
+        if (!exists_ci(proton_sys_dir(), fname, there, sizeof there)) { snprintf(out, n, "%s", src.c_str()); return 1; }
+    }
     if (r == -1) {
         proton_stage_one(fname, NULL, NULL, 0, NULL);
         return -1;
@@ -957,7 +964,12 @@ void tt_proton_process_init(void)
             setdefault("DXVK_NVAPI_DRIVER_VERSION", "99999");
         }
     }
-    if (tt_session_id()) { nvngx_init(); proton_stage_sync(); }   /* session 0 (services) must not alter the user session's staged DLLs */
+    if (tt_session_id()) {   /* session 0 (services) must not alter the user session's staged DLLs, */
+        nvngx_init();
+        /* nor may what runs in the user's session with the services' environment (services.cpp spawn_service_host): explorer.exe, a
+         * task's or a service's program and all that these start. It has no PROTON_* switches */
+        if (!getenv("TITANIA_SERVICES_ENV")) proton_stage_sync();
+    }
     if (env_on("PROTON_HIDE_NVIDIA_GPU") && !force_nv) cfg += "dxgi.hideNvidiaGpu = True;";
     if (env_on("PROTON_HIDE_AMD_GPU")) cfg += "dxgi.hideAmdGpu = True;";
     if (env_on("PROTON_HIDE_INTEL_GPU")) cfg += "dxgi.hideIntelGpu = True;";

@@ -271,7 +271,7 @@ NTSTATUS_ key_property(cng_key *k, const WCHAR *prop, BYTE *out, ULONG cb, ULONG
     if (is(prop, "ProviderHandle")) { void *p = k->alg; return put_bytes(&p, sizeof p, out, cb, res); }
     if (k->d->cls == CLS_KDF) {
         int hkdf_hash = 0;
-        { key_lock l(k); hkdf_hash = k->hkdf_hash; }
+        { obj_lock l(k); hkdf_hash = k->hkdf_hash; }
         if (is(prop, "HkdfHashAlgorithm") && k->d->kdf == K_HKDF) { if (!hkdf_hash) return ST_NOT_SUPPORTED; return put_wstr(hdesc(hkdf_hash)->name, out, cb, res); }
         return ST_NOT_SUPPORTED;
     }
@@ -279,7 +279,7 @@ NTSTATUS_ key_property(cng_key *k, const WCHAR *prop, BYTE *out, ULONG cb, ULONG
     ULONG msg_block = 0, eff_bits = 0;
     unsigned char vec[16] = {};
     {
-        key_lock l(k);   /* mode, message block length and vector change under it */
+        obj_lock l(k);   /* mode, message block length and vector change under it */
         mode = k->mode; msg_block = k->msg_block; eff_bits = k->eff_bits;
         memcpy(vec, k->vec, sizeof vec);
     }
@@ -298,7 +298,7 @@ NTSTATUS_ hash_property(cng_hash *h, const WCHAR *prop, BYTE *out, ULONG cb, ULO
     if (is(prop, "HashBlockLength")) return put_dword(d->hash_block, out, cb, res);
     if (is(prop, "ObjectLength")) return put_dword(d->object_len, out, cb, res);
     if (is(prop, "HashOIDList")) return put_oid_list(d->name, out, cb, res);
-    if (is(prop, "IsKeyedHash")) return put_dword(h->hmac || h->mac || d->hash == H_AES_GMAC, out, cb, res);
+    if (is(prop, "IsKeyedHash")) return put_dword(h->hmac || d->hash == H_AES_CMAC || d->hash == H_AES_GMAC, out, cb, res);
     if (is(prop, "IsReusableHash")) return put_dword(h->reusable, out, cb, res);
     return ST_NOT_SUPPORTED;
 }
@@ -373,7 +373,7 @@ NTSTATUS_ set_ffc_params(cng_akey *k, const BYTE *in, ULONG cb)
 }
 NTSTATUS_ set_key_property(cng_key *k, const WCHAR *prop, const BYTE *in, ULONG cb)
 {
-    key_lock l(k);
+    obj_lock l(k);
     if (k->d->cls == CLS_KDF) {
         if (k->d->kdf != K_HKDF) return ST_NOT_SUPPORTED;
         if (is(prop, "HkdfHashAlgorithm")) {
@@ -535,6 +535,7 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG 
     if (ref<cng_hash> x{ hash_get(h) }) {
         if (x->d->hash == H_AES_GMAC && is(pname, "IV")) {   /* AES-GMAC's nonce, before any data */
             if (!in_ptr || in_cb != 12) return ST_INVALID_PARAMETER;
+            obj_lock l(x.get());
             memcpy(x->iv, in_ptr, in_cb); x->ivlen = in_cb;
             return x->start() ? ST_OK : ST_INTERNAL_ERROR;
         }

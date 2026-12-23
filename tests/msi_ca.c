@@ -184,6 +184,9 @@ UINT __stdcall CaDeferred(MSIHANDLE h)
     return ERROR_SUCCESS;
 }
 
+/* never closes the handle of the package's database (test_held_files_1440.c) */
+UINT __stdcall CaLeakDatabase(MSIHANDLE h) { return MsiGetActiveDatabase(h) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE; }
+
 /* failure: the action's error fails the install */
 UINT __stdcall CaFail(MSIHANDLE h) { (void)h; return ERROR_INSTALL_FAILURE; }
 /* suspend: the installation stops as far as it got, nothing is rolled back (tests/msi.c test_suspend) */

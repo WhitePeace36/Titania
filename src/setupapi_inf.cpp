@@ -4080,6 +4080,7 @@ WINAPI BOOL tt_SetupOpenLog(BOOL erase)
     make_dirs(windows_dir());
     char *u = tt_win_to_unix(u8(logp).c_str());
     if (!u) { set_error(ERR_PATH_NOT_FOUND); return FALSE; }
+    if (DWORD e = tt_save_share_check(u)) { free(u); set_error(e); return FALSE; }
     int oflags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (erase ? O_TRUNC : O_APPEND);
     int fd;
     do { fd = open(u, oflags, 0644); } while (fd < 0 && errno == EINTR);

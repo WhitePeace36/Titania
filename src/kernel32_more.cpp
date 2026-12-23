@@ -693,6 +693,8 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     n->u.file.append = append;
     HANDLE nh = tt_handle_alloc_access(n, rights | 0x00800000u);
     if (!nh) { n->u.file.delete_on_close = false; tt_object_release(n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }   /* handle table full (the file stays) */
+    extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);
+    if (del) tt_tx_stage_gone(o.get(), nullptr, 1, true);
     tt_set_last_error(0);
     return nh;
 }

@@ -16,6 +16,7 @@ static inline tt_thread_end *tt_thread_end_of(tt_thread *t) { return (tt_thread_
  * thread. No lock, no allocation. */
 void tt_thread_end_stamp(tt_thread *t, const struct rusage *cpu);
 void tt_thread_end_self(tt_thread *t);   /* t: the calling thread */
+uint64_t tt_thread_cycles(tt_thread *t);   /* its CPU time as QueryThreadCycleTime reports it, also after its end (ntdll.cpp) */
 /* our primary thread t ends with this code (stamped before): what its creator's handle says of it. The creator's waits
  * end at tt_spawn_main_ended (spawn.cpp). */
 void tt_spawn_main_ending(tt_thread *t, DWORD code);

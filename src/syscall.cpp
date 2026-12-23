@@ -1790,7 +1790,8 @@ static void sud_init(const char *exe)
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = tt_sig_entry<sigsys_handler>;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* SA_ONSTACK: the program's stack may be at its end */
-    sigfillset(&sa.sa_mask);                 /* nothing nests into the few instructions of the handler */
+    sigfillset(&sa.sa_mask);                 /* nothing nests into the few instructions of the handler, */
+    sigdelset(&sa.sa_mask, SIGSEGV);         /* but tt_fault_gp's exception frame may be the first on a page of the program's stack */
     if (real_sigaction(SIGSYS, &sa, &prev_sigsys)) return;   /* (libc's: Titania's own) */
     /* The range: the code of the library that holds the signal return trampoline (libc's __restore_rt: a
      * sigreturn from outside the range would be dispatched itself) and the system call wrappers. */

@@ -19,6 +19,7 @@
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "module_lookup.h"
+#include "proc_page.h"
 #include "fingerprint.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -3034,6 +3035,7 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
  * and PROCESS_VM_OPERATION; review 145 F3), 0 for ours; *pidfd: its pidfd (-1: none), to know the pid is still its */
 static bool still_there(int pidfd) { pollfd x = { pidfd, POLLIN, 0 }; return pidfd < 0 || poll(&x, 1, 0) == 0; }   /* (readable: it ended, its pid may be another's) */
 extern NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
+static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n);
 static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
     if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
@@ -3100,7 +3102,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         if (self) {
             if (tt_lazy_export_dir((const char *)addr + off, rem)) retry = true;
             if (tt_vm_ws_materialize((const char *)addr + off, rem)) retry = true;
-        }
+        } else if (saved_errno != ESRCH && remote_touch(p, pid, (uintptr_t)addr + off, rem)) retry = true;
         if (tt_vm_ws_materialize((char *)buf + off, rem)) retry = true;
         if (tt_vm_cow_materialize((char *)buf + off, rem)) retry = true;
         if (retry) {
@@ -3161,11 +3163,13 @@ static size_t remote_writable(pid_t pid, uintptr_t a, size_t n, bool *noanswer, 
 struct tt_wpm_cache {
     pthread_mutex_t lock;
     int memfd;                 /* -1: not open */
-    const uint64_t *gen;       /* the target's generation page, NULL: none (an older runtime: no ranges kept) */
-    bool gen_asked;
+    const uint64_t *gen;       /* the target's shared page (proc_page.h, the generation first), NULL: not known (no ranges kept) */
+    DWORD gen_il;              /* our integrity level when we got it */
     uint64_t at_gen;
     struct { uintptr_t lo, hi; } r[8];
     int nr, next;
+    uintptr_t none_lo, none_hi;   /* nothing to read there at generation none_gen: reads fail without asking (remote_touch) */
+    uint64_t none_gen;
 };
 void tt_wpm_cache_free(tt_wpm_cache *c)
 {
@@ -3185,6 +3189,53 @@ static tt_wpm_cache *wpm_cache(tt_object *o)
     tt_wpm_cache *none = NULL;
     if (!__atomic_compare_exchange_n(&o->u.process.wpm, &none, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_wpm_cache_free(c); return none; }
     return c;
+}
+static void wpm_cache_gen(tt_wpm_cache *c, pid_t pid)   /* (c->lock) */
+{
+    if (c->gen || tt_proc_stopped(pid)) return;
+    c->gen = tt_hbroker_vm_gen(pid);
+    if (c->gen) { c->at_gen = __atomic_load_n(c->gen, __ATOMIC_ACQUIRE); c->gen_il = tt_process_il(); }
+}
+tt_proc_page *tt_proc_page_of(tt_object *o, int pid)
+{
+    tt_wpm_cache *c = wpm_cache(o);
+    if (!c) return NULL;
+    tt::ScopedLock l(c->lock);
+    wpm_cache_gen(c, pid);
+    if (c->gen && tt_process_il() < c->gen_il) return NULL;   /* (we lowered ourselves since: its broker decides) */
+    tt_proc_page *p = (tt_proc_page *)(uintptr_t)c->gen;
+    return p && p->version == TT_PROC_PAGE_VERSION ? p : NULL;
+}
+/* A read of [a, a + n) in process pid failed at a: memory that Titania only fills or opens when the process touches it (a
+ * builtin DLL's export directory, a page that was PAGE_NOACCESS) is there on Windows. true: it is now, read again. */
+static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n)
+{
+    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+    tt_wpm_cache *c = o ? wpm_cache(o.get()) : NULL;
+    if (!c) return false;
+    uint64_t g = 0;
+    {
+        tt::ScopedLock l(c->lock);
+        wpm_cache_gen(c, pid);
+        g = c->gen ? __atomic_load_n(c->gen, __ATOMIC_ACQUIRE) : 0;
+        if (c->gen && g == c->none_gen && a >= c->none_lo && a < c->none_hi) return false;
+    }
+    tt_vm_mbi v; uint64_t touched = 0;
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, a, n, 0, 0, 0, NULL, &v, NULL, &touched)) {
+        if (e != ERROR_INVALID_PARAMETER || !((uint64_t)a >> 32)) return false;
+        v = {}; v.base = 1ull << 32; v.size = 0 - v.base;   /* a 32-bit process: nothing there, ever */
+    }
+    if (touched) return true;
+    /* committed memory that may be read: another thread's question filled it meanwhile (bug: "not by me" was taken for "not
+     * there"), or a DLL is just being set up: it is there in a moment, and nothing says so (bug: it was remembered, and a
+     * debugger waiting for the DLL did not see it). The caller reads once more */
+    const bool commit = v.state == 0x1000 /* MEM_COMMIT */;
+    if (commit && !(v.protect & 0x100 /* PAGE_GUARD */) && (v.protect & 0xFF) != 0x01 /* PAGE_NOACCESS */) return true;
+    tt::ScopedLock l(c->lock);
+    /* committed, but not to be read: the pages asked for; else the whole region */
+    if (commit) { v.base = a & ~(uintptr_t)0xFFF; v.size = (((uint64_t)a + n + 0xFFF) & ~0xFFFull) - v.base; }
+    c->none_lo = (uintptr_t)v.base; c->none_hi = v.base + v.size > UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)(v.base + v.size); c->none_gen = g;
+    return false;
 }
 extern bool tt_vm_guard_consume(const void *addr);   /* kernel32.cpp */
 /* the region of process pid (0: ours) at a: its state, protection, type and end; false: none (beyond user space). Ours
@@ -3273,7 +3324,7 @@ static DWORD mem_write(int memfd, uintptr_t a, const void *buf, size_t ok, size_
     if (done) *done = (SIZE_T)w;
     return (size_t)w == n ? 0 : ERROR_PARTIAL_COPY;
 }
-/* process pid is stopped as a whole (NtSuspendProcess: SIGSTOP): its broker cannot answer until it continues */
+/* process pid is stopped as a whole (from Linux: SIGSTOP): its broker cannot answer until it continues */
 bool tt_proc_stopped(pid_t pid)
 {
     char p[48]; snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
@@ -3287,7 +3338,7 @@ bool tt_proc_stopped(pid_t pid)
     const char *e = strrchr(b, ')');
     return e && e[1] == ' ' && (e[2] == 'T' || e[2] == 't');
 }
-/* a process whose broker does not answer (stopped by NtSuspendProcess, or not Titania): the Windows protection of a's page
+/* a process whose broker does not answer (stopped from Linux, or not Titania): the Windows protection of a's page
  * from the Linux one the runtime gave it (win_to_prot: writable only for RW, WC, ERW, EWC; executable and not writable for
  * EXECUTE(_READ); guard pages and uncommitted memory have none) in /proc/<pid>/maps. 1: writable, *wr: how much of
  * [a, a + n) lies in writable mappings; 2: EXECUTE(_READ), *wr: how much lies in its mapping; 0: anything else */
@@ -3343,7 +3394,7 @@ static DWORD remote_write(tt_wpm_cache *c, pid_t pid, int pidfd, uintptr_t a, co
         if (!still_there(pidfd)) { close(fd); pthread_mutex_unlock(&c->lock); return ERROR_ACCESS_DENIED; }
         c->memfd = fd;
     }
-    if (!c->gen_asked) { c->gen_asked = true; c->gen = tt_hbroker_vm_gen(pid); if (c->gen) c->at_gen = __atomic_load_n(c->gen, __ATOMIC_ACQUIRE); }
+    wpm_cache_gen(c, pid);
     uint64_t g = c->gen ? __atomic_load_n(c->gen, __ATOMIC_ACQUIRE) : 0;   /* (read before the query: a change during it shows) */
     if (c->gen && g != c->at_gen) { c->nr = 0; c->at_gen = g; }
     bool cached = false;

@@ -40,7 +40,8 @@ failures) never have one, so a parser must accept both (`^([0-9]{8}\.[0-9]{3} )?
 
 Lines a program can cause in a loop have a budget (`tt_trace_budget`, `src/process.cpp`): 200 of a kind, then `<what>:
 further lines are not logged for up to 10 s`, then 20 more, and so on. Failing calls have a budget for each error code, so
-the first `VirtualAlloc` that fails for want of memory is in the log however many others fail. A new trace of a failing call passes `&n[err % 64]`.
+the first `VirtualAlloc` that fails for want of memory is in the log however many others fail; a thread's first failed
+`VirtualAlloc` with each error always is. A new trace of a failing call passes `&n[err % 64]`.
 
 **Frame times** (`src/frame_trace.cpp`; with `TITANIA_DEBUG`, or alone with `TITANIA_FRAME_TRACE=1`). A frame lasts from
 the return of one present to the return of the next. `frame hitch: 290.4 ms, usually 12.1 ms (Vulkan, window 0x10004):
@@ -55,10 +56,23 @@ lines took to write (a slow terminal or disk).
 
 With Direct3D (`(Direct3D, window ...)`) DXVK and VKD3D-Proton present on a thread of their own, so the causes and `this
 thread` say nothing about the game's thread: `waited for the game's next frame` is what the line has for everything that
-happened there, and pipelines the game's thread creates are `on other threads`. What `all threads` can say: little CPU
-time proves a sleep, a wait or I/O, thousands of page faults are memory used for the first time. Much CPU time says
-something only against the game's usual load: with several busy threads it does not tell a thread that computes from one
-that waits (the game's thread slept 100 ms while three workers computed: 294 ms on the CPU).
+happened there, and pipelines the game's thread creates are `on other threads`. `present waits` is the time in
+`vkWaitForPresentKHR`, with which VKD3D-Proton holds a game back until the compositor has shown an earlier frame: about
+as long as the frame, it means that the compositor answered late. Thousands of page faults under `all
+threads` are memory used for the first time.
+
+The second line follows the frame back to the thread that held it up: `in that frame: thread 82 "dxvk-submit" waited
+99.4 ms for a condition variable at d3d11.dll+0x1519f7, woken by 85 "dxvk-cs", which waited 100.1 ms for a condition
+variable at d3d11.dll+0xaa77f, woken by 5 "Render thread", which waited 100.0 ms for time at game.exe+0x5a58; on the CPU
+in the last 82.0 ms: ...; all threads: 2.7 ms, usually 2.1 ms per frame; calls: 3 VirtualFree`. It starts with the
+presenting thread; each thread is shown with its last wait of 5 ms or more in this frame (what for, and where the
+program made the call) and who ended it. The last one decides: with a wait it waited for that (`time`: `Sleep`, or a
+wait that ran into its time limit); `without a long wait` and with about all of the CPU time it computed; without either
+it was in a call the trace does not see as a wait (reading a file, a pipe or a socket, `select`, the driver: see `fence
+waits` and `present waits`), or was kept from running. The CPU times begin when the frame became late (1.5 times the
+usual length, 5 ms at least), for the threads of the chain and the three busiest others; a busy thread outside the chain
+is not what the frame waited for. A name is the one the program gave (`SetThreadDescription`), or Linux's. The first thread after a
+wake that Titania or the kernel made (a timer, the end of I/O) can be a helper of Titania.
 
 Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:

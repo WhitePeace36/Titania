@@ -314,11 +314,12 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
             }
         }
     }
-    tt_ktm::tx_apply_staged_commit(staged);
+    int err = tt_ktm::tx_apply_staged_commit(t.ptr, staged);
     for (auto &pn : pending_notifs) {
-        tt_ktm::rm_deliver_notification(pn.first, pn.second);
+        if (!err) tt_ktm::rm_deliver_notification(pn.first, pn.second);
         tt_object_release(pn.first);
     }
+    if (err) { tt_set_last_error(tt_errno_to_win(err)); return FALSE; }
     return TRUE;
 }
 

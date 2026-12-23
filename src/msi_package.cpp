@@ -11,6 +11,7 @@
  * custom actions the script reached.
  */
 #include "msi.h"
+#include "util/file_save.h"
 #include "util/pe_view.h"
 #include "util/oleaut_decl.h"
 #include "cab.h"
@@ -33,6 +34,7 @@
 #include "util/sized_read.h"
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
+extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);   /* process_env.cpp */
 
 namespace msi {
 
@@ -134,7 +136,7 @@ static int open_reg_ro_nb(const std::string &path, struct stat *st_out = nullptr
 }
 static int open_log_fd_safe(const std::string &path)
 {
-    if (path.empty()) return -1;
+    if (path.empty() || tt_save_share_check(path.c_str())) return -1;
     int fd;
     do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
@@ -643,6 +645,8 @@ struct Formatter {
     int valid_keys = 0;
     int empty_keys = 0;
     int bad_keys = 0;
+    int blank_keys = 0;     /* values that are empty, also inside a name, outside of dropped groups */
+    bool dropped = false;   /* a {group} or {{comment}} was left out */
 
     static bool is_field_idx(const ustr &k, int &n)
     {
@@ -718,11 +722,12 @@ struct Formatter {
                 if (!inner.empty() && inner.find(u'[') != ustr::npos) {
                     Formatter sub{ p, rec, pkg_pass, has_pkg };
                     inner = sub.run(inner, true, depth + 1);
+                    blank_keys += sub.blank_keys;
                 }
                 ustr v;
                 if (eval_key(inner, v)) {
                     valid_keys++;
-                    if (v.empty()) empty_keys++;
+                    if (v.empty()) empty_keys++, blank_keys++;
                     out += v;
                 } else {
                     bad_keys++;
@@ -733,17 +738,20 @@ struct Formatter {
                 size_t j = s.find(u"}}", i + 2);
                 if (j != ustr::npos) {
                     i = j + 1;
+                    dropped = true;
                 } else {
                     raw_braces = true;
                     out += u"{{";
                     i++;
                 }
             } else if (!raw_braces && c == u'{') {
-                if (i + 1 < s.size() && s[i + 1] == u'}') { i++; continue; }
+                if (i + 1 < s.size() && s[i + 1] == u'}') { i++; dropped = true; continue; }
                 size_t j = s.find(u'}', i + 1);
                 if (j == ustr::npos) { out += c; continue; }
                 Formatter sub{ p, rec, pkg_pass, has_pkg };
                 ustr inner = sub.run(s.substr(i + 1, j - i - 1), true, depth + 1);
+                dropped |= sub.dropped || sub.empty_keys > 0;
+                if (sub.empty_keys == 0) blank_keys += sub.blank_keys;
                 if (has_pkg && sub.empty_keys > 0) {
                     /* with a package, any empty evaluated field/property inside {...} drops the group */
                 } else if (sub.valid_keys == 0 || sub.bad_keys > 0) out += u"{" + inner + u"}";
@@ -1401,20 +1409,25 @@ static bool target_in_use(const ustr &path)
     return e == 32 /* ERROR_SHARING_VIOLATION */ || e == 33 /* ERROR_LOCK_VIOLATION */;
 }
 
-static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const ustr &name, DWORD view);
-static void schedule_pending_rename(Package *p, const ustr &src_tmp, const ustr &dst_target)
+/* the next start puts src_tmp in the place of dst_target. The list is other programs' too: a rollback leaves it alone, and
+ * takes src_tmp back (the caller's rb_file). False: not recorded, src_tmp is gone */
+static bool schedule_pending_rename(Package *p, const ustr &src_tmp, const ustr &dst_target)
 {
-    ustr key = u"System\\CurrentControlSet\\Control\\Session Manager";
-    ustr val = u"PendingFileRenameOperations";
-    std::vector<ustr> cur = reg_read_multi_sz(reg_root(2), key, val, REG_VIEW64);
-    cur.push_back(u"\\??\\" + src_tmp);
-    cur.push_back(u"!\\??\\" + dst_target);
-    ustr buf;
-    for (const auto &s : cur) { buf += s; buf.push_back(u'\0'); }
-    buf.push_back(u'\0');
-    MachineWrites mw(true);
-    reg_set(reg_root(2), key, val, 7 /* REG_MULTI_SZ */, buf.data(), (DWORD)(buf.size() * 2), REG_VIEW64);
+    if (!tt_pfr_record_rename(u8(u"\\??\\" + src_tmp).c_str(), u8(u"!\\??\\" + dst_target).c_str())) {
+        unlink(unix_path(src_tmp).c_str());
+        return false;
+    }
     if (!p->reboot) p->reboot = 1;
+    return true;
+}
+
+/* The file that waits to replace target at the next start. It goes when target is written or deleted now: it would bring a
+ * removed file back, or an older one. (Its entry in the list then finds nothing.) */
+static ustr staged_name(const ustr &target) { return target + u".tt-new"; }
+static void drop_staged(const ustr &target)
+{
+    ustr t = staged_name(target);
+    if (file_exists(t) && !rb_file(t)) unlink(unix_path(t).c_str());
 }
 
 static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
@@ -1501,13 +1514,15 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         if (!file_exists(src)) return fail(p, u"The installation source for this product is not available: " + src);
         make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
         if (target_in_use(f.target)) {
-            ustr tmp = f.target + u".tt-new";
-            if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(tmp), FALSE))
+            ustr tmp = staged_name(f.target);
+            rb_file(tmp);
+            if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(tmp), FALSE) ||
+                !schedule_pending_rename(p, tmp, f.target))
                 return fail(p, u"Could not write the file " + tmp);
-            schedule_pending_rename(p, tmp, f.target);
             p->log("File: %s in use, scheduled pending rename from %s", u8(f.target).c_str(), u8(tmp).c_str());
             continue;
         }
+        drop_staged(f.target);
         rb_file(f.target);
         if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(f.target), FALSE))
             return fail(p, u"Could not write the file " + f.target);
@@ -1690,14 +1705,16 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         const File &f0 = p->files[targets[idx][0]];
         std::string copy_src = ao.dst;
         if (target_in_use(f0.target)) {
-            ustr tmp_w = f0.target + u".tt-new";
+            ustr tmp_w = staged_name(f0.target);
             std::string tmp_u = unix_path(tmp_w);
+            rb_file(tmp_w);
             if (tmp_u.empty() || rename(ao.tmp.c_str(), tmp_u.c_str())) { p->log("cannot write %s: %s", tmp_u.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
             copy_src = tmp_u;
-            schedule_pending_rename(p, tmp_w, f0.target);
+            if (!schedule_pending_rename(p, tmp_w, f0.target)) { p->log("cannot replace %s at the next start", u8(f0.target).c_str()); return false; }
             p->log("File: %s in use, scheduled pending rename from %s", u8(f0.target).c_str(), u8(tmp_w).c_str());
         } else {
+            drop_staged(f0.target);
             rb_file(f0.target);
             if (rename(ao.tmp.c_str(), ao.dst.c_str())) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
@@ -1707,6 +1724,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             const File &f = p->files[targets[idx][ti]];
             make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
             std::string u = unix_path(f.target);
+            drop_staged(f.target);
             rb_file(f.target);
             if (u.empty() || !copy_file_atomic(copy_src, u)) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
             p->log("File: %s installed (%llu bytes)", u8(f.target).c_str(), (unsigned long long)ao.written);
@@ -1796,6 +1814,7 @@ static void delete_file(Package *p, const ustr &path)
 {
     std::string u = unix_path(path);
     if (u.empty()) return;
+    drop_staged(path);
     if (rb_file(path) || !unlink(u.c_str())) p->log("File: %s removed", u8(path).c_str());
 }
 
@@ -2633,17 +2652,51 @@ static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const us
     return out;
 }
 
+static bool skip_row(Package *p, const char *table, const ustr &row, int root, const ustr &key, const char *why)
+{
+    p->log("%s row %s, root %d, key %s: skipped, %s", table, u8(row).c_str(), root, u8(key).c_str(), why);
+    return true;
+}
+/* a NUL ([~]) ends a key's name (Win11 26100, q1440.msi.*.Software-Other-NUL-zz) */
+static ustr row_key(Package *p, const ustr &raw) { ustr k = p->format(raw); return k.substr(0, k.find(u'\0')); }
+/* a value's name with a NUL would be another value than the row means */
+static bool cut_name(Package *p, const char *table, const ustr &row, int root, const ustr &key, const ustr &name)
+{
+    return name.find(u'\0') != ustr::npos && skip_row(p, table, row, root, key, "a NUL in its name");
+}
+/* the key of a row that deletes a tree; false: such a row deletes nothing. However it is spelled, a key that comes to nothing, to a
+ * user's hive or to Software itself is refused (Win11 26100, q1440.msi.RemoveRegistry.NOPROP, .Software-NOPROP: error 1404, nothing is
+ * deleted; bug: all of HKCU was). shortcut: the row is left out, the installation does not fail with 1603 as there (MK-4).
+ * Not recorded: a property without a value elsewhere in it. That makes it another key, mostly one above or beside, and is refused too;
+ * in a group, {\[X]}, it is meant to go */
+static bool tree_key(Package *p, const char *table, const ustr &row, int root, const ustr &raw, ustr &key)
+{
+    auto gap = [](const ustr &s) { return s.front() == u'\\' || s.back() == u'\\' || s.find(u"\\\\") != ustr::npos; };
+    Formatter f{ p, nullptr, true, true };
+    key = f.run(raw.substr(0, raw.find_last_not_of(u'\\') + 1));
+    key = key.substr(0, key.find(u'\0'));
+    ustr below = key.substr(0, key.find_last_not_of(u'\\') + 1);
+    auto down = [&](size_t from) { from = below.find_first_not_of(u'\\', from); below = from == ustr::npos ? ustr() : below.substr(from); };
+    down(0);
+    if (root == 3 /* HKEY_USERS */) down(below.find(u'\\'));
+    if (below.empty() || (root && ieq(below, u"Software")) || f.blank_keys || (f.dropped && gap(key)))
+        return !skip_row(p, table, row, root, key, "it does not name a tree that may be deleted");
+    key.resize(key.find_last_not_of(u'\\') + 1);
+    return true;
+}
+
 static UINT act_write_registry(Package *p)
 {
     if (!has_table(p, "Registry")) return ERROR_SUCCESS;
     std::vector<Ptr<Record>> rows;
-    query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`", rows);
+    query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_`, `Registry` FROM `Registry`", rows);
     for (auto &r : rows) {
         auto c = p->comps.find(r->str(5));
         if (c == p->comps.end() || (c->second.action != IS_LOCAL && c->second.action != IS_SOURCE)) continue;
         HKEY_ root = registry_root(p, r->integer(1));
         DWORD view = comp_view(c->second);
-        ustr key = p->format(r->str(2)), name = p->format(r->str(3));
+        ustr key = row_key(p, r->str(2)), name = p->format(r->str(3));
+        if (cut_name(p, "Registry", r->str(6), r->integer(1), key, name)) continue;
         bool has_value = !r->null(4);
         ustr value = p->format(r->str(4));
         if (!has_value && (name == u"+" || name == u"-" || name == u"*" || name.empty())) {
@@ -2723,15 +2776,15 @@ static UINT act_remove_registry(Package *p)
 {
     std::vector<Ptr<Record>> rows;
     if (has_table(p, "Registry")) {
-        query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`", rows);
+        query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_`, `Registry` FROM `Registry`", rows);
         for (auto &r : rows) {
             auto c = p->comps.find(r->str(5));
             if (c == p->comps.end() || !really_remove(p, c->second)) continue;
             HKEY_ root = registry_root(p, r->integer(1));
             DWORD view = comp_view(c->second);
-            ustr key = p->format(r->str(2)), name = p->format(r->str(3));
-            if (r->null(4) && (name == u"-" || name == u"*")) { schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
-            if (r->null(4) && name == u"+") continue;
+            ustr key = row_key(p, r->str(2)), name = p->format(r->str(3));
+            if (r->null(4) && (name == u"-" || name == u"*")) { if (tree_key(p, "Registry", r->str(6), r->integer(1), r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
+            if ((r->null(4) && name == u"+") || cut_name(p, "Registry", r->str(6), r->integer(1), key, name)) continue;
             if (r->null(4) && name.empty()) { schedule(p, [root, key, view]() { delete_key_if_empty(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
             ustr val = p->format(r->str(4));
             if (val.find(u'\0') != ustr::npos && (val.empty() || val[0] != u'#')) {
@@ -2769,15 +2822,15 @@ static UINT act_remove_registry(Package *p)
     }
     /* RemoveRegistry: deleted when the component is installed */
     if (has_table(p, "RemoveRegistry")) {
-        query(p, "SELECT `Root`, `Key`, `Name`, `Component_` FROM `RemoveRegistry`", rows);
+        query(p, "SELECT `Root`, `Key`, `Name`, `Component_`, `RemoveRegistry` FROM `RemoveRegistry`", rows);
         for (auto &r : rows) {
             auto c = p->comps.find(r->str(4));
             if (c == p->comps.end() || c->second.action != IS_LOCAL) continue;
             HKEY_ root = registry_root(p, r->integer(1));
             DWORD view = comp_view(c->second);
-            ustr key = p->format(r->str(2)), name = p->format(r->str(3));
-            if (name == u"-") schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; });
-            else schedule(p, [root, key, name, view]() { reg_delete_value(root, key, name, view); return (UINT)ERROR_SUCCESS; });
+            ustr key = row_key(p, r->str(2)), name = p->format(r->str(3));
+            if (name == u"-") { if (tree_key(p, "RemoveRegistry", r->str(5), r->integer(1), r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); }
+            else if (!cut_name(p, "RemoveRegistry", r->str(5), r->integer(1), key, name)) schedule(p, [root, key, name, view]() { reg_delete_value(root, key, name, view); return (UINT)ERROR_SUCCESS; });
         }
     }
     return ERROR_SUCCESS;
@@ -5467,6 +5520,8 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     bool ui_owned = true;
     struct TermGuard { bool &owned; ~TermGuard() { if (owned) send_ui_terminate(); } } term_guard{ ui_owned };
     Ptr<Database> db(new Database());
+    /* the run's end gives the package file free, also when a custom action left a handle of the database open */
+    struct FileGuard { Ptr<Database> &db; ~FileGuard() { db->close_files(); } } file_guard{ db };
     ustr full = full_path(path);
     UINT r = db->open(full, 0, ustr());
     if (r) {

@@ -1444,17 +1444,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
         HANDLE scm = (pOscm && pEsex && pCsh) ? pOscm(nullptr, nullptr, 0x0005u /* SC_MANAGER_CONNECT | ENUMERATE_SERVICE */) : nullptr;
         if (scm) {
             std::vector<BYTE> buf(32768);
-            DWORD need = 0, count = 0, resume = 0;
-            BOOL ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, svc_type, 3u /* SERVICE_STATE_ALL */,
-                            buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
-            if (!ok && tt_get_last_error() == 234u /* ERROR_MORE_DATA */ && need > 0 && need <= 4u * 1024u * 1024u) {
-                /* EnumServicesStatusExW reports only the remaining uncopied bytes in `need`. */
-                size_t total_need = buf.size() + (size_t)need + 4096u;
-                if (total_need > 4u * 1024u * 1024u) total_need = 4u * 1024u * 1024u;
-                buf.resize(total_need);
-                resume = 0; count = 0;
-                ok = pEsex(scm, 0, svc_type, 3u, buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
-            }
+            DWORD need = 0, count = 0;
+            BOOL ok;
+            /* again with more room as long as it does not fit (bug: once: no services when the list grew in between) */
+            while (!(ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, svc_type, 3u /* SERVICE_STATE_ALL */, buf.data(), (DWORD)buf.size(), &need, &count, nullptr, nullptr)) &&
+                   tt_get_last_error() == 234u /* ERROR_MORE_DATA */ && buf.size() <= (64u << 20))
+                buf.resize(buf.size() * 2 + need);
             if (ok && count > 0) {
                 const size_t P = sizeof(void *);
                 const size_t stride = ((2 * P + 36) + P - 1) & ~(P - 1);

@@ -723,6 +723,7 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     std::vector<const Edge *> active;
     size_t next = 0;
     for (INT y = y0; y < y1; y++) {
+        tt::may_end();   /* (only pixels change in these loops) */
         std::fill(cov.begin(), cov.end(), 0.f);
         bool any = false;
         for (int k = 0; k < nsub; k++) {
@@ -833,6 +834,7 @@ GpStatus fill_bands(GpGraphics *g, const Bands &rb, const GpBrush *brush)
     Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp, 0.5f - centre_shift(g));
     std::vector<uint32_t> src((size_t)(x1 - x0));
     for (INT y = y0; y < y1; y++) {
+        tt::may_end();
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
         rc.row(y, x0, x1, [&](INT a, INT b) {
             cc.row(y, a, b, [&](INT ra, INT rb2) {
@@ -2112,6 +2114,7 @@ static WINAPI GpStatus tt_GdipGraphicsClear(GpGraphics *g, ARGB c)
     if (st != Ok) return st;
     uint32_t p = premul(c);
     for (INT y = 0; y < s.h; y++) {
+        tt::may_end();
         uint32_t *r = (uint32_t *)(s.p + (size_t)y * s.stride);
         cc.row(y + y0, x0, x1, [&](INT ra, INT rb) { for (INT x = ra - x0; x < rb - x0; x++) r[x] = p; });
     }
@@ -2380,6 +2383,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
         u0 == floorf(u0) && v0 == floorf(v0) && u1 == floorf(u1) && v1 == floorf(v1)) {
         INT tx = (INT)m.m[4], ty = (INT)m.m[5];
         for (INT y = std::max(y0, (INT)v0 + ty); y < std::min(y1, (INT)v1 + ty); y++) {
+            tt::may_end();
             BYTE *row = s.p + (size_t)(y - y0) * s.stride;
             const uint32_t *sr = (const uint32_t *)(src + (intptr_t)(y - ty) * ss);
             cc.row(y, std::max(x0, (INT)u0 + tx), std::min(x1, (INT)u1 + tx), [&](INT ra, INT rb) {
@@ -2400,6 +2404,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     INT lo_x = (INT)u0, hi_x = std::min((INT)ceilf(u1) - 1, iw - 1);
     INT lo_y = (INT)v0, hi_y = std::min((INT)ceilf(v1) - 1, ih - 1);
     for (INT y = y0; y < y1; y++) {
+        tt::may_end();
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
         REAL cx = ra + off, cy = y + off;

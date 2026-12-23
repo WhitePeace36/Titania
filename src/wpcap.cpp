@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/file_save.h"
 #include "util/file_url.h"
 #include <arpa/inet.h>
 #include <atomic>
@@ -1740,7 +1741,8 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
     } else {
         char *upath = tt_win_to_unix(fcopy.c_str());
         if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
-        int fd = ::open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0666);
+        /* (a CRT fopen in the original: a file another program keeps to itself is EACCES) */
+        int fd = tt_save_share_check(upath) ? (errno = EACCES, -1) : ::open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0666);
         e = fd < 0 ? errno : 0;
         free(upath);
         if (fd >= 0) {

@@ -28,6 +28,12 @@ catch() {
       i=0; until [ -e "$D/go.log" ] || [ $i -gt 400 ]; do sleep 0.05; i=$((i+1)); done
       kill -CONT "${n%% *}" ) &
 }
+# no_dxvk <part>: in a session with PROTON_NO_D3D11=1. What a service or a task starts in it has the services' environment,
+# without that: it must not put DXVK back (a 64-bit program's directory, a 32-bit one's)
+no_dxvk() {
+    TITANIA_BUNDLED=1 PROTON_NO_D3D11=1 t "$1"
+    for d in system32 SysWOW64; do [ ! -e "$P/drive_c/windows/$d/d3d11.dll" ] || { echo "FAIL: $1: DXVK is staged in $d"; ok=0; }; done
+}
 hosts() { cat "$P"/services/services.pid "$P"/services/explorer.pid "$P"/services/svchost-*.pid; }
 case $1 in
 disk)   # <prefix>/services on a file system of 256 KB
@@ -43,7 +49,7 @@ disk-in)
     [ $ok = 1 ]; exit ;;
 *)
     shift
-    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck quiet old early last look up}; do
+    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck list parent tasks stays quiet old early last look up}; do
         case $part in
         held-control)   # the lock file beside the service's socket, named as before wave 1440
             mkdir -p -m 700 "$XDG_RUNTIME_DIR/titania"
@@ -53,16 +59,39 @@ for b in b"tfsheld": h = (h ^ b) * 0x100000001b3 % 2**64
 print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG_RUNTIME_DIR/titania" "$P")" $part ;;
         held-db) hold "$P/services/scm.lock" $part ;;
         held-sched) hold "$P/services/schedule.lock" $part ;;
+        list) t list; ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t list; ended; unset TITANIA_TEST_SCM_LOOK ;;
+        stays)  # a program that a task with InteractiveToken started (here: started and ended, like a launcher) is one of the user's
+            # Not elevated, too: a task whose program still runs, and one whose program has started another one and ended
+            no_dxvk stays; h=$(hosts)
+            mkdir "$P/user"
+            for m in failsleep launch; do
+                for a in "/create /f /sc once /st 23:59 /tr" /run; do
+                    [ "$a" = /run ] && set -- || set -- "\"Z:$PWD/test_fix_services_1440.exe\" $m Z:$P/user"
+                    $T "$P/drive_c/windows/system32/schtasks.exe" $a "$@" /tn TfsUser-$m > "$P/user/out" 2>&1 || { cat "$P/user/out"; echo "FAIL: schtasks $a"; ok=0; }
+                done
+            done
+            i=0; until [ -s "$P/user/sleep.log" ] && [ -s "$P/user/sleep-launch.log" ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
+            for f in "$D/sleep-launch" "$P/user/sleep-launch" "$P/user/sleep"; do   # each alone keeps the session at last
+                g=$(tr -d '\r' < "$f.log"); sleep 6
+                grep -q '^State:.[^ZX]' "/proc/$g/status" || { echo "FAIL: the task's program ${f#$P/} was ended"; ok=0; }
+                t stayed   # (a program starts the hosts that ended again)
+                [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a task's program ran"; ok=0; }
+                kill -KILL "$g"
+            done
+            ended
+            flock -w 20 "$P/tasksched/engine.lock" true || { echo "FAIL: the Schedule service still runs"; ok=0; } ;;
+        parent) no_dxvk parent; ended ;;
         quiet) t quiet; ended; t quiet2 ;;
         old) t old; ended; touch -d '+1 hour' "$P/services/tfsoldahead.state"; t old2 ;;
         look) ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t look; ended; unset TITANIA_TEST_SCM_LOOK ;;
         early) ended; catch services; catch explorer; t early; wait ;;
         last)   # the session is over at most a second after its last program, the actions and a failure command with it.
-            # What a task, a failure command or a service started runs on (a game started elevated by a task, a setup)
+            # What a task of the system, a failure command or a service started runs on (a setup). A task of the user keeps the
+            # session: stays
             [ -e "$P/drive_c/windows/system32/schtasks.exe" ] || t config
             mkdir "$P/task"
             for m in failsleep launch; do   # a task that still runs; one that has started a program and ended
-                for a in "/create /f /sc once /st 23:59 /tr" /run; do
+                for a in "/create /f /ru SYSTEM /sc once /st 23:59 /tr" /run; do
                     [ "$a" = /run ] && set -- || set -- "\"Z:$PWD/test_fix_services_1440.exe\" $m Z:$P/task"
                     $T "$P/drive_c/windows/system32/schtasks.exe" $a "$@" /tn TfsTask-$m > "$P/task/out" 2>&1 || { cat "$P/task/out"; echo "FAIL: schtasks $a"; ok=0; }
                 done

@@ -14122,7 +14122,7 @@ public:
             typedef std::shared_ptr<IMediaObject_> Ref;
             Ref *keep = new Ref(std::move(cur));
             HRESULT hr;
-            { tt_unwind_entry u(keep, [](void *k) { delete static_cast<Ref *>(k); }); hr = fn(keep->get()); }
+            { tt_unwind_entry u(keep, [](void *k) { if (!tt_unwind_ending) delete static_cast<Ref *>(k); }); hr = fn(keep->get()); }
             delete keep;
             return hr;
         }
@@ -14130,7 +14130,7 @@ public:
             IMediaObject_ *mo = nullptr;
             HRESULT hr = iu->QueryInterface(IID_IMediaObject_, (void **)&mo);
             if (hr < 0 || !mo) return hr < 0 ? hr : E_UNEXPECTED;
-            { tt_unwind_entry u(mo, [](void *m) { static_cast<IMediaObject_ *>(m)->Release(); }); hr = fn(mo); }
+            { tt_unwind_entry u(mo, [](void *m) { if (!tt_unwind_ending) static_cast<IMediaObject_ *>(m)->Release(); }); hr = fn(mo); }
             mo->Release();
             return hr;
         }

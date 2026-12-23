@@ -168,13 +168,16 @@ struct alignas(64) dc_blt_slot {
     uint32_t bmp_handle;
 };
 extern dc_blt_slot g_dc_blt[DC_FAST_SLOTS];
-struct gdi_shared_guard {
-    int stripe;
+struct gdi_shared_hold {
+    int stripe = gdi_shared_try_enter();
+    __attribute__((always_inline)) gdi_shared_hold() {}
+    __attribute__((always_inline)) ~gdi_shared_hold() { if (stripe >= 0) gdi_shared_leave(stripe); }
+};
+/* the entry goes first: a thread that was ended stops in gdi_shared_leave and runs the entries that are left (bug: the
+ * stripe was given back twice, the next gdi_lock() waited for ever) */
+struct gdi_shared_guard : gdi_shared_hold {
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) gdi_shared_guard()
-        : stripe(gdi_shared_try_enter()),
-          on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind) {}
-    __attribute__((always_inline)) ~gdi_shared_guard() { if (stripe >= 0) gdi_shared_leave(stripe); }
+    __attribute__((always_inline)) gdi_shared_guard() : on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind) {}
     explicit operator bool() const { return stripe >= 0; }
     gdi_shared_guard(const gdi_shared_guard &) = delete;
     gdi_shared_guard &operator=(const gdi_shared_guard &) = delete;

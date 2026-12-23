@@ -24,6 +24,7 @@
 #include "module_lookup.h"
 #include "proclist.h"
 #include "remote_thread.h"
+#include "proc_page.h"
 #include "nt_io.h"
 #include "thread_times.h"
 #include "nt_internal.h"
@@ -1481,6 +1482,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     tt_NtClose(h);
     return st;
 }
+extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);   /* kernel32_p3_ext.cpp */
 static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
 {
     NTSTATUS pst = 0;
@@ -1556,6 +1558,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
     }
     extern DWORD tt_share_delete_path(const char *path, bool dir);
     DWORD err = tt_share_delete_path(del_path, is_dir);
+    if (!err && oac.name.empty()) tt_tx_stage_gone(nullptr, del_path, 1, true);   /* the file of the handle in RootDirectory */
     free(up);
     if (!err) return ST_SUCCESS;
     if (is_dir && err == 145 /* ERROR_DIR_NOT_EMPTY */) return ST_SUCCESS;   /* Win11 NtDeleteFile opens DELETE_ON_CLOSE and closes */
@@ -2117,6 +2120,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags);
         NTSTATUS_ s = tt_file_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;
+        tt_tx_stage_gone(o.get(), nullptr, dflags & 8u ? 1 : 2, dflags & 1u);   /* ON_CLOSE is the handle's DELETE_ON_CLOSE */
         break;
     }
     case 16: {                                                                                                                 /* FileModeInformation */
@@ -2288,6 +2292,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
         NTSTATUS_ s = tt_share_rename(src.c_str(), o.get(), ux, flags);
         if (s) { free(ux); return io->Status = s; }
+        tt_tx_stage_gone(nullptr, src.c_str(), 1, true);
         tt_file_path_set(o.get(), ux);
         break;
     }
@@ -3725,44 +3730,30 @@ static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     int r = tt_spawn_query(h, pid, ppid, status);
     return r == 0 ? ST_SUCCESS : r == 2 ? (NTSTATUS_)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : ST_INVALID_HANDLE;
 }
-static ULONG proc_break_on_term, proc_page_priority = 5, proc_leap_flags, proc_ws_watch_enabled;   /* (atomics: another process sets them, below) */
-static ULONG proc_throttle[2];                                     /* PROCESS_POWER_THROTTLING_STATE ControlMask, StateMask */
-static pthread_mutex_t proc_throttle_lock = PTHREAD_MUTEX_INITIALIZER;   /* (the two together) */
+static ULONG proc_break_on_term, proc_leap_flags, proc_ws_watch_enabled;   /* (atomics) */
 static bool self_process(HANDLE h);
 /* Process settings another process sets or reads (NtSet/NtQueryInformationProcess, SetPriorityClass & co. on its handle)
- * run in that process, through its handle broker (hbroker.cpp TT_VM_PINFO): the value is kept where the process itself
- * reads it, as on Windows (bug: another process's hints were accepted and dropped, a query read the default; its affinity,
- * priority boost, I/O priority and working-set limits were ACCESS_DENIED). The caller checks its handle's rights, its
- * privileges and the value; this side checks the value again (any process of the user can send one) and runs on the
- * broker's thread, which has no TEB: no last error, no token. d (24 bytes, one layout for both runtimes): 39 ULONG;
+ * are kept where the process itself reads them, as on Windows (bug: another process's hints were accepted and dropped, a
+ * query read the default; its affinity, priority boost, I/O priority and working-set limits were ACCESS_DENIED): most on
+ * the page it shares (proc_page.h), read and set there without its help. The affinity mask and the instrumentation
+ * callback change its threads: they, and all of them for a process whose page is not to be had, run here in that process,
+ * through its handle broker (hbroker.cpp TT_VM_PINFO). The caller checks its handle's rights, its privileges and the
+ * value; this side checks the value again (any process of the user can send one) and runs on the broker's thread, which
+ * has no TEB: no last error, no token. d (24 bytes, one layout for both runtimes): 39 ULONG;
  * 77 ULONG ControlMask, StateMask; 97 ULONG Flags; 18 DWORD priority class (Win32 value); 21 uint64 process mask (a
- * query: also the system mask); 22 ULONG disabled; 33 ULONG IO_PRIORITY_HINT; 1 uint64 minimum, maximum, uint32 flags
+ * query: also the system mask); 5 LONG base priority; 22 ULONG disabled; 33 ULONG IO_PRIORITY_HINT; 1 uint64 minimum, maximum, uint32 flags
  * (the working-set limits) */
 LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
 {
-    extern LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il);
-    extern LONG tt_ws_serve(bool set, uint8_t *d);
+    extern LONG tt_process_affinity_serve(bool set, uint8_t *d);
     ULONG v[2]; memcpy(v, d, 8);
     switch (cls) {
-    case 39:
-        if (!set) { v[0] = __atomic_load_n(&proc_page_priority, __ATOMIC_RELAXED); memcpy(d, v, 4); return ST_SUCCESS; }
-        if (v[0] > 5) return ST_INVALID_PARAMETER;
-        __atomic_store_n(&proc_page_priority, v[0], __ATOMIC_RELAXED);
-        return ST_SUCCESS;
-    case 77:
-        if (set && ((v[0] & ~5u) || (v[1] & ~v[0]))) return ST_INVALID_PARAMETER;
-        pthread_mutex_lock(&proc_throttle_lock);
-        if (set) { proc_throttle[0] = v[0]; proc_throttle[1] = v[1]; } else { v[0] = proc_throttle[0]; v[1] = proc_throttle[1]; }
-        pthread_mutex_unlock(&proc_throttle_lock);
-        memcpy(d, v, 8);
-        return ST_SUCCESS;
     case 97:
         if (!set) { v[0] = __atomic_load_n(&proc_leap_flags, __ATOMIC_RELAXED); memcpy(d, v, 4); return ST_SUCCESS; }
         if (v[0] & ~1u) return ST_INVALID_PARAMETER;
         __atomic_store_n(&proc_leap_flags, v[0], __ATOMIC_RELAXED);
         return ST_SUCCESS;
-    case 18: case 21: case 22: case 33: return tt_process_sched_serve(set, cls, d, il);
-    case 1: return tt_ws_serve(set, d);
+    case 21: return tt_process_affinity_serve(set, d);
     case 40: {   /* ProcessInstrumentationCallback: uint64 the callback (an address in this process), 0 none; set only */
         extern LONG tt_instr_set(void *cb);
         if (!set) return ST_INVALID_INFO_CLASS;
@@ -3771,7 +3762,7 @@ LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
         return tt_instr_set((void *)(uintptr_t)cb);
     }
     }
-    return ST_INVALID_INFO_CLASS;
+    return tt_proc_page_info(tt_proc_page_self(), set, cls, d, il);
 }
 /* the caller's side: h names another process (its rights checked); *reached false: it did not answer (not a Titania
  * process, stopped, of a higher integrity level). A set on a process that has ended succeeds and changes nothing (review
@@ -3789,6 +3780,12 @@ LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *re
         if (!set || e == ERROR_INVALID_HANDLE || !tt_spawn_ended(h)) return ST_ACCESS_DENIED;   /* (closed meanwhile) */
         *reached = true;
         return ended;
+    }
+    if (cls != 21 && cls != 40) {
+        tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);   /* (it keeps the page mapped) */
+        tt_proc_page *p = o ? tt_proc_page_of(o.get(), pid) : NULL;
+        if (tt_spawn_ended(h)) { *reached = set; return set ? ended : ST_ACCESS_DENIED; }   /* (meanwhile: perhaps another process's page) */
+        if (p) { *reached = true; return tt_proc_page_info(p, set, cls, d, tt_process_il()); }
     }
     LONG st = tt_hbroker_pinfo(pid, set, cls, d, reached);
     if (!*reached && set && tt_spawn_ended(h)) { *reached = true; return ended; }   /* (it ended meanwhile) */
@@ -3878,7 +3875,28 @@ static uint64_t ts_cycles(struct timespec ts)
 static uint64_t cpu_cycles(clockid_t c)
 {
     struct timespec ts;
+#if TT_64
+    /* the vDSO cannot read a CPU clock, and a system call it makes itself comes back as SIGSYS (syscall.cpp): 2 us more */
+    return syscall(SYS_clock_gettime, c, &ts) ? 0 : ts_cycles(ts);
+#else
     return clock_gettime(c, &ts) ? 0 : ts_cycles(ts);
+#endif
+}
+/* t's CPU time in cycles of the reported clock: ours, or another thread's through Linux's per-thread CPU clock of its tid
+ * (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)); bug: another thread got the TSC, a 3 GHz guess ours */
+uint64_t tt_thread_cycles(tt_thread *t)
+{
+    if (t == tt_current()) return cpu_cycles(CLOCK_THREAD_CPUTIME_ID);
+    const tt_thread_end *end = tt_thread_end_of(t);
+    auto ended = [&] { return __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && end->cpu; };
+    if (!ended()) {
+        const pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+        const uint64_t c = tid > 0 ? cpu_cycles((clockid_t)((~(unsigned)tid << 3) | 6u)) : 0;
+        if (c || !ended()) return c;   /* (0 and ended: it went between the two) */
+    }
+    /* an ended thread keeps its time (bug: 0); both parts were cut to microseconds: never below an earlier answer */
+    const uint64_t v = end->kernel + end->user + 20u;
+    return ts_cycles({ (time_t)(v / 10000000u), (long)(v % 10000000u) * 100 });
 }
 static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
@@ -4155,6 +4173,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                 if (peb >= 0x1000u && tt_process_is_32bit(h) > 0) peb -= 0x1000u;
 #endif
                 o.UniqueProcessId = pid; o.InheritedFromUniqueProcessId = ppid; o.PebBaseAddress = (void *)(uintptr_t)peb;
+                uint8_t d[24] = {}; bool reached; o.BasePriority = 8;   /* (bug: ours) */
+                if (!tt_process_info_remote(h, false, 5, d, &reached) && reached) memcpy(&o.BasePriority, d, 4);
             }
         }
         if (len == (TT_64 ? 64u : 32u)) {
@@ -4377,6 +4397,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
         ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;
         if (!exact(n)) return ST_INFO_LENGTH_MISMATCH;
+        if (cls == 97 && !self_process(h)) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
         uint8_t d[24] = {};
         if (cls == 39) d[0] = 5;
         bool reached = true;
@@ -4932,9 +4953,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 5: {   /* ProcessBasePriority: 1..31; realtime band (>= 16) requires SeIncreaseBasePriorityPrivilege */
         LONG bp = 0; memcpy(&bp, buf, 4);
         if (bp >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-        extern void tt_process_set_base_priority(LONG bp);
-        if (self_process(h)) tt_process_set_base_priority(bp);
-        return ST_SUCCESS;
+        return set_hint(h, 5, &bp, 4);   /* (bug: another process's was dropped) */
     }
     case 9: {   /* ProcessAccessToken: PROCESS_ACCESS_TOKEN { HANDLE Token; HANDLE Thread; } */
         HANDLE tok = NULL; memcpy(&tok, buf, sizeof tok);
@@ -5041,7 +5060,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 97: {   /* ProcessLeapSecondInformation: PROCESS_LEAP_SECOND_INFO {Flags, Reserved}; Flags: SIXTY_SECOND (1) */
         if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
         ULONG ls[2]; memcpy(ls, buf, 8);
-        if ((ls[0] & ~1u) || ls[1]) return ST_INVALID_PARAMETER;
+        if ((ls[0] & ~1u) || ls[1] || !self_process(h)) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
         return set_hint(h, cls, &ls[0], 4);
     }
     default:
@@ -5473,19 +5492,9 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         struct TCTI { uint64_t AccumulatedCycles, CurrentCycleCount; };
         static_assert(sizeof(TCTI) == 16, "THREAD_CYCLE_TIME_INFORMATION");
         if (!exact(sizeof(TCTI))) return ST_INFO_LENGTH_MISMATCH;
-        /* its CPU time in cycles of the reported clock: ours, or another thread's through Linux's per-thread CPU clock of
-         * its tid (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)); bug: another thread got the TSC, a 3 GHz guess ours */
-        uint64_t tsc = __builtin_ia32_rdtsc();
-        pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+        const uint64_t tsc = __builtin_ia32_rdtsc();
         const bool finished = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
-        const tt_thread_end *end = tt_thread_end_of(t);
-        uint64_t acc = 0;
-        if (t == tt_current()) acc = cpu_cycles(CLOCK_THREAD_CPUTIME_ID);
-        else if (finished && end->cpu) {   /* an ended thread keeps its time (bug: 0); both parts were cut to microseconds: never below an earlier answer */
-            uint64_t v = end->kernel + end->user + 20u;
-            acc = ts_cycles({ (time_t)(v / 10000000u), (long)(v % 10000000u) * 100 });
-        } else if (tid > 0) acc = cpu_cycles((clockid_t)((~(unsigned)tid << 3) | 6u));
-        TCTI info = { acc, finished ? 0ull : tsc };
+        TCTI info = { tt_thread_cycles(t), finished ? 0ull : tsc };
         memcpy(b, &info, sizeof info);
         return ST_SUCCESS;
     }
@@ -8546,9 +8555,11 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     return ST_SUCCESS;
 }
 
-/* NtSuspendProcess/NtResumeProcess: another process stops and continues as a whole (SIGSTOP and
- * SIGCONT through its pidfd); suspending our own process is not supported */
-static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
+/* NtSuspendProcess/NtResumeProcess on another process: its handle broker suspends or resumes every thread, by the count
+ * SuspendThread uses. (Bug: SIGSTOP stopped the process as a whole, its broker too: VirtualAllocEx, VirtualProtectEx,
+ * VirtualQueryEx, CreateRemoteThread, GetThreadContext and DuplicateHandle on it waited for seconds and failed.) Our own
+ * process: not supported. */
+static WINAPI NTSTATUS_ suspend_process(HANDLE h, bool resume)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return ST_NOT_SUPPORTED;
     tt::Ref o;
@@ -8556,25 +8567,17 @@ static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
     if (!tt_process_access_ok(h, 0x0800 /* PROCESS_SUSPEND_RESUME */) || o->u.process.host) return ST_ACCESS_DENIED;
     pid_t pid = o->u.process.pid;
     if (pid == (pid_t)tt_self_pid()) return ST_NOT_SUPPORTED;
-    /* the object's own pidfd (bug: one opened by the pid, which is another process's once this one has ended) */
-    int fd = o->u.process.pidfd;
     extern bool tt_spawn_ended(HANDLE h);
+    extern DWORD tt_hbroker_suspend_process(pid_t pid, bool resume);
+    tt_spawn_wait_setup(h);   /* a child that was just created */
     if (tt_spawn_ended(h)) return (NTSTATUS_)0xC000010A;   /* STATUS_PROCESS_IS_TERMINATING */
-    int r = (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0);
-    /* suspended when it returns, as on Windows (a stop is delivered asynchronously: a WriteProcessMemory right after it
-     * took the broker's path and waited for its timeout, review 179); at most 100 ms */
-    if (!r && sig == SIGSTOP)
-        for (int i = 0; i < 200 && !tt_proc_stopped(pid); i++) {
-            pollfd x = { fd, POLLIN, 0 };
-            if (poll(&x, 1, 0) > 0) break;   /* (ended) */
-            usleep(500);
-        }
-    return r ? ST_ACCESS_DENIED : ST_SUCCESS;
+    if (tt_hbroker_suspend_process(pid, resume)) return tt_spawn_ended(h) ? (NTSTATUS_)0xC000010A : ST_ACCESS_DENIED;
+    return ST_SUCCESS;
 }
-static WINAPI NTSTATUS_ tt_NtSuspendProcess(HANDLE h) { return process_signal(h, SIGSTOP); }
+static WINAPI NTSTATUS_ tt_NtSuspendProcess(HANDLE h) { return suspend_process(h, false); }
 static WINAPI NTSTATUS_ tt_NtResumeProcess(HANDLE h)
 {
-    NTSTATUS_ st = process_signal(h, SIGCONT);
+    NTSTATUS_ st = suspend_process(h, true);
     if (!st) { extern void tt_spawn_resume_process(HANDLE h); tt_spawn_resume_process(h); }
     return st;
 }

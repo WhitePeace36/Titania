@@ -479,9 +479,12 @@ static void test_full(void)
     h = open_profile(p, OPEN_EXISTING);
     CHECK(h && setsize(h, 0x54657374, 60000), "SetColorProfileElementSize");
     fill_disk();
-    BOOL ok = gle(close_profile(h));
+    SetLastError(0xDEADBEEF);
+    BOOL ok = close_profile(h);
+    DWORD ge = GetLastError();
     free_disk();
-    CHECK(!ok && g_err == ERROR_DISK_FULL, "CloseColorProfile on a full disk: %d, error %lu", ok, (unsigned long)g_err);
+    /* TRUE, the last error kept: win26100 sweep152 q1440.misc.CloseColorProfile.full_volume */
+    CHECK(ok == TRUE && ge == 0xDEADBEEF, "CloseColorProfile on a full disk: %d, error %lu", ok, (unsigned long)ge);
     CHECK(b && n && holds(p, b, n), "CloseColorProfile on a full disk: the old profile is lost");
     free(b); DeleteFileW(p);
 
@@ -581,6 +584,8 @@ static int child_keys(int me, const WCHAR *ini)
     }
     return bad;
 }
+static BOOL g_locked_ok;
+static DWORD WINAPI locked_writer(void *ini) { g_locked_ok = WritePrivateProfileStringW(L"s", L"new", L"1", ini); return 0; }
 static void test_ini(void)
 {
     WCHAR ini[MAX_PATH], a[MAX_PATH + 32], v[64];
@@ -613,10 +618,14 @@ static void test_ini(void)
     CHECK(put(ini, big, n), "a big .ini");
     HANDLE h = CreateFileW(ini, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(LockFile(h, 15000, 0, 100, 0), "LockFile");
-    BOOL ok = WritePrivateProfileStringW(L"s", L"new", L"1", ini);
+    /* it waits, then writes: win26100 sweep152 q1440.misc.WritePrivateProfileStringW.another_handle.* */
+    HANDLE t = CreateThread(NULL, 0, locked_writer, ini, 0, NULL);
+    CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT, "WritePrivateProfileString with a range of the file locked: no wait");
     UnlockFile(h, 15000, 0, 100, 0); CloseHandle(h);
-    CHECK(!ok, "WritePrivateProfileString with a range of the file locked: success");
-    CHECK(holds(ini, big, n), "WritePrivateProfileString with a range of the file locked: content lost");
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && g_locked_ok == TRUE, "WritePrivateProfileString once the range is free");
+    CloseHandle(t);
+    memcpy(big + n, "new=1\r\n", 7);
+    CHECK(holds(ini, big, n + 7), "WritePrivateProfileString with a range of the file locked: content lost");
     DeleteFileW(ini);
 
     CHECK(!WritePrivateProfileStringW(L"s", L"k", L"v", L"NUL") && GetLastError() == ERROR_INVALID_PARAMETER, "WritePrivateProfileString to NUL");
@@ -768,7 +777,8 @@ static void test_avi_msi(void)
     h = CreateFileW(p, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     UINT r3 = mopen(p, (LPCWSTR)3 /* MSIDBOPEN_CREATE */, &db);
     CloseHandle(h);
-    CHECK(r3 == ERROR_OPEN_FAILED && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file held without sharing: %u", r3);
+    /* 1631: win26100 sweep152 q1440.msi.MsiOpenDatabaseW.CREATE.held_share_0 */
+    CHECK(r3 == ERROR_CREATE_FAILED && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file held without sharing: %u", r3);
     CHECK(mopen(p, (LPCWSTR)3, &db) == 0 && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file");
     mclose(db);
     CHECK(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "MSIDBOPEN_CREATE without a commit: the old file stayed");

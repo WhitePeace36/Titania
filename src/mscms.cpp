@@ -24,6 +24,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -255,11 +256,17 @@ struct ProfileObj {
     DWORD magic = PROFILE_MAGIC;
     DWORD access = PROFILE_READ_;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::string unix_path;
-    std::u16string win_path;
+    HANDLE file = nullptr;   /* open with the caller's share mode until CloseColorProfile */
     bool dirty = false;
     std::vector<BYTE> data;
-    ~ProfileObj() { tt::kill_magic(magic); pthread_mutex_destroy(&mu); }
+    static void close_file(HANDLE f)   /* the last error stays */
+    {
+        static void *s_close;
+        DWORD kept = tt_get_last_error();
+        if (f) ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle"))(f);
+        tt_set_last_error(kept);
+    }
+    ~ProfileObj() { tt::kill_magic(magic); pthread_mutex_destroy(&mu); close_file(file); }
 };
 
 struct ColorSpaceModel {
@@ -1348,7 +1355,6 @@ std::vector<std::string> collect_matching_profiles(const ENUMTYPEW_ &et)
 
 static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWORD share, DWORD create)
 {
-    (void)share;
     if (!pr || !tt_mem_readable(pr, sizeof(*pr))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
@@ -1389,37 +1395,36 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
             name = u"" COLOR_DIR "\\" + name;
         tt::U8 u((const WCHAR *)name.c_str());
         if (strstr(u.c_str(), SRGB_NAME)) free(srgb_path());
-        char *path = tt_win_to_unix(u.c_str());
-        bool ok = false;
-        DWORD werr = 0;
-        if (path) {
-            struct stat est;
-            p->unix_path = path;
-            p->win_path = name;
-            ok = read_file_raw(path, p->data);
-            /* only CREATE_ALWAYS replaces a file that is there (and no profile) */
-            if (!ok && (create == 2 /* CREATE_ALWAYS */ || ((create == 1 /* CREATE_NEW */ || create == 4 /* OPEN_ALWAYS */) && stat(path, &est)))) {
-                p->data = build_srgb_icc_profile();
-                p->dirty = true;
-                werr = tt_save_file((const WCHAR *)name.c_str(), p->data.data(), p->data.size());
-                ok = !werr;
-            }
-            free(path);
+        static void *s_open, *s_size, *s_read;
+        auto fopen_as = [&](bool write, DWORD disp) {
+            return ((HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_open, "kernel32", "CreateFileW"))(
+                (const WCHAR *)name.c_str(), 0x80000000u | (write ? 0x40000000u : 0), share & 7, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        };
+        const DWORD kept = tt_get_last_error();
+        /* a file that is there is only cut by the modes that say so (win26100 sweep152 misc.OpenColorProfileW.*) */
+        bool fresh = create != 3 /* OPEN_EXISTING */ && create != 4 /* OPEN_ALWAYS */;
+        HANDLE f = fopen_as((access & PROFILE_READWRITE_) || create <= 2 /* CREATE_ALWAYS */, create == 4 ? 3 : create);
+        if (f == INVALID_HANDLE_VALUE && create == 4 && tt_get_last_error() == ERROR_FILE_NOT_FOUND) {
+            f = fopen_as(true, 4);
+            fresh = tt_get_last_error() != ERROR_ALREADY_EXISTS;
         }
-        if (!ok) {
-            DWORD err = ERROR_FILE_NOT_FOUND;
-            if (p->unix_path.empty()) {
-                err = ERROR_PATH_NOT_FOUND;
-            } else {
-                size_t sl = p->unix_path.find_last_of('/');
-                std::string parent = (sl == 0) ? "/" : (sl == std::string::npos ? std::string() : p->unix_path.substr(0, sl));
-                struct stat st;
-                if (parent.empty() || stat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
-                    err = ERROR_PATH_NOT_FOUND;
-                else if (werr) err = werr;   /* (inferred) */
-            }
-            tt_set_last_error(err);
-            return nullptr;
+        if (f == INVALID_HANDLE_VALUE) return nullptr;
+        p->file = f;
+        if (fresh) {   /* a header and no tags. shortcut: which of its fields Windows fills in is not recorded */
+            p->data.assign(132, 0);
+            write_be32(p->data.data(), 132);
+            DWORD e = tt_save_handle(f, true, p->data.data(), p->data.size());
+            tt_set_last_error(e ? e : 2012 /* ERROR_TAG_NOT_FOUND, with a valid handle */);
+            if (e) return nullptr;
+        } else {
+            LONGLONG n = 0;
+            DWORD got = 0;
+            if (!((BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx"))(f, &n)) return nullptr;
+            if (n <= 128 || n > 64 * 1024 * 1024) { tt_set_last_error(2011 /* ERROR_INVALID_PROFILE */); return nullptr; }
+            p->data.resize((size_t)n);
+            if (!((BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile"))(f, p->data.data(), (DWORD)n, &got, nullptr)) return nullptr;
+            p->data.resize(got);
+            tt_set_last_error(kept);
         }
     } else {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1459,18 +1464,19 @@ static WINAPI BOOL tt_CloseColorProfile(HANDLE h)
         g_live_profiles.erase(it);
     }
     std::vector<BYTE> flush_data;
-    std::u16string flush_path;
+    HANDLE f;
     {
         tt::ScopedLock plk(p->mu);
-        if (p->dirty && !p->unix_path.empty() && (p->access & PROFILE_READWRITE_)) {
-            flush_data = p->data;
-            flush_path = p->win_path;
-            p->dirty = false;
-        }
+        f = std::exchange(p->file, nullptr);
+        if (f && p->dirty && (p->access & PROFILE_READWRITE_)) flush_data = p->data;
+        p->dirty = false;
     }
-    DWORD e = flush_path.empty() ? 0 : tt_save_file((const WCHAR *)flush_path.c_str(), flush_data.data(), flush_data.size());
-    if (e) tt_set_last_error(e);   /* (inferred) */
-    return !e;
+    const DWORD kept = tt_get_last_error();
+    /* on a full disk TRUE as well, and no error (win26100 sweep152 misc.CloseColorProfile.full_volume); the old file stays */
+    if (!flush_data.empty()) (void)tt_save_handle(f, true, flush_data.data(), flush_data.size());
+    tt_set_last_error(kept);
+    ProfileObj::close_file(f);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_GetColorProfileFromHandle(HANDLE h, BYTE *buf, DWORD *size)

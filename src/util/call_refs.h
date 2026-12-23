@@ -1,13 +1,15 @@
 /* What a call into the program's objects has to undo: references, buffer locks. */
 #pragma once
 #include "titania.h"
+#include "unwind_lock.h"
 #include <vector>
 
 namespace tt {
 
 /* Undone last first when the scope ends, and also when an exception the program raised (in its own method, or for its
  * memory) unwinds the call: then no destructor runs, and a reference held in a local would leak. Declare it before the
- * lock of the call, so that the lock is free when the program's Release runs. */
+ * lock of the call, so that the lock is free when the program's Release runs. A thread that ends in the call leaves it all:
+ * it runs no code of the program any more. */
 class CallRefs {
     struct Ref { void *obj; void (*undo)(void *obj); };
     typedef std::vector<Ref> Refs;
@@ -15,6 +17,7 @@ class CallRefs {
     tt_unwind_entry on_unwind_;
     static void undo_all(void *p)
     {
+        if (tt_unwind_ending) return;
         Refs *r = (Refs *)p;
         while (!r->empty()) { Ref x = r->back(); r->pop_back(); x.undo(x.obj); }
         delete r;

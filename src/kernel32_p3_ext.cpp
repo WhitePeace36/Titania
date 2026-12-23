@@ -203,6 +203,8 @@ static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_
     return true;
 }
 
+static std::atomic<bool> s_tx_new_names{false};   /* tt_tx_name_taken */
+
 static uint64_t tx_stage_nonce()
 {
     static std::atomic<uint64_t> nonce{0};
@@ -221,11 +223,8 @@ static uint64_t tx_stage_nonce()
     return zero;
 }
 
-static uint64_t tx_next_stage_seq()
-{
-    static std::atomic<uint64_t> seq{1};
-    return seq.fetch_add(1, std::memory_order_relaxed);
-}
+static std::atomic<uint64_t> s_tx_stage_seq{1};
+static uint64_t tx_next_stage_seq() { return s_tx_stage_seq.fetch_add(1, std::memory_order_relaxed); }
 
 static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = nullptr)
 {
@@ -670,6 +669,43 @@ static WINAPI BOOL tt_FindVolumeMountPointClose(HANDLE h)
 
 } // namespace
 
+/* A name that MoveFileTransacted without MOVEFILE_REPLACE_EXISTING or CREATE_NEW gives a file is taken from then on: CreateFile
+ * outside of the transaction cannot make one there (win26100 own-tests test_hunt6_sibs_batch3_1438:288, 300).
+ * shortcut: only the transactions of this process; where another program makes the file the commit fails */
+bool tt_tx_name_taken(const char *unix_path)
+{
+    if (!s_tx_new_names.load(std::memory_order_acquire)) return false;
+    std::string key = to_lower_ascii(tx_normalize_abs_unix(unix_path));
+    auto &reg = tt_ktm::ktm_reg();
+    tt::ScopedLock lk(reg.mu);
+    for (auto &kv : reg.txs) {
+        auto *t = (tt_ktm::tx_state *)kv.second->u.custom.data;
+        auto it = t->staged_files.find(key);
+        if (t->state == 0 && it != t->staged_files.end() && it->second.noreplace && !it->second.deleted) return true;
+    }
+    return false;
+}
+/* The program deletes a file through its handle or gives it another name (path; NULL: the handle's): if that is a staged file, it
+ * may be gone at the commit (bug: ERROR_FILE_NOT_FOUND and none of the other files). how: TxStagedFile::own_delete; gone false:
+ * the file stays after all.
+ * shortcut: only in this process; where a child deletes the file through an inherited handle the commit fails */
+void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone)
+{
+    if (s_tx_stage_seq.load(std::memory_order_relaxed) == 1) return;   /* no staged files here */
+    tt::Malloc<char> own(path ? nullptr : tt_file_path_dup(o));
+    const char *p = path ? path : own.get(), *name = p ? strrchr(p, '/') : nullptr;
+    if (!name || strncmp(name, "/.tt_ktm_", 9)) return;
+    auto &reg = tt_ktm::ktm_reg();
+    tt::ScopedLock lk(reg.mu);
+    for (auto &kv : reg.txs)
+        for (auto &f : ((tt_ktm::tx_state *)kv.second->u.custom.data)->staged_files) {
+            const std::string &stage = f.second.stage_unix;
+            size_t at = stage.rfind('/');   /* the names are unique, the folder may be reached another way */
+            if (at != std::string::npos && !stage.compare(at, std::string::npos, name))
+                f.second.own_delete = (uint8_t)(gone ? f.second.own_delete | how : f.second.own_delete & ~how);
+        }
+}
+
 DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, void *ctx), void *ctx)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
@@ -992,6 +1028,13 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
         if (!existing_stage_win.empty()) {
             HANDLE hf = pCF((const WCHAR *)existing_stage_win.c_str(), access, share, sa, disp, flags, templ);
             if (hf == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+            bool doc = flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */, made = disp == DISP_CREATE_NEW || (is_creating_disp && !tt_get_last_error());
+            if (doc || made) {
+                tt::ScopedLock lk(tt_ktm::ktm_reg().mu);
+                auto it = t->staged_files.find(key);
+                if (it != t->staged_files.end() && it->second.stage_unix == existing_stage_unix)
+                    it->second.own_delete = (uint8_t)((made ? 0 : it->second.own_delete) | doc);   /* made anew: an older delete is over */
+            }
             if (is_creating_disp) {
                 bool tx_inactive = false, stale = false;
                 {
@@ -1086,7 +1129,8 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                     if (it != t->staged_files.end())
                         old_stage = std::move(it->second.stage_unix);
                     bool noreplace = (!was_deleted && disp == DISP_CREATE_NEW);
-                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace };
+                    if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
+                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace, (uint8_t)((flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) != 0) };
                 }
             }
         }
@@ -1397,6 +1441,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                         sent.stage_win.clear();
                         sent.deleted = true;
                         bool noreplace = (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
+                        if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
                         t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace };
                     }
                 }

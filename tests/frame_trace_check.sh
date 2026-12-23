@@ -3,8 +3,8 @@
 # FRAME_TRACE_WANT=none: nothing may be logged. Run in the tests' directory.
 . "$(dirname "$0")/in_sandbox.sh"
 mode=$1
-if [ "$mode" = log ]; then   # the log's reader stops for 400 ms at the empty lines that fill it
-    out=$({ { ../titania test_frame_trace_1440.exe log 2>&1 >&3; echo "exit code $?" >&3; } | { while IFS= read -r l && [ -n "$l" ]; do printf '%s\n' "$l"; done; sleep 0.4; cat; } | grep .; } 3>&1)
+if [ "$mode" = log ] || [ "$mode" = two ]; then   # the log's reader stops for 400 ms at the empty lines that fill it
+    out=$({ { ../titania test_frame_trace_1440.exe $mode 2>&1 >&3; echo "exit code $?" >&3; } | { while IFS= read -r l && [ -n "$l" ]; do printf '%s\n' "$l"; done; sleep 0.4; cat; } | grep .; } 3>&1)
     case $out in *"exit code 0"*) rc=0 ;; *) rc=1 ;; esac
 else out=$(../titania test_frame_trace_1440.exe "$mode" 2>&1); rc=$?; fi
 out=$(printf '%s\n' "$out" | tr -d '\r'); printf '%s\n' "$out"
@@ -26,7 +26,16 @@ case $mode in
         awk -v mode="$mode" '$1 >= 80 { ok += mode == "d3dbusy" ? $2 >= 95 && $3 < 8000 : mode == "d3dsleep" ? $2 < 60 && $3 < 8000 : $3 >= 16000 } END { exit !ok }' ||
         { echo "FAIL: no line for what the game's thread did"; exit 1; } ;;
     log) printf '%s\n' "$hitches" | grep -q ": .*log [1-9][0-9][0-9]\.[0-9] ms, " || { echo "FAIL: no line for the slow log"; exit 1; } ;;
-    vblank|io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
+    two) printf '%s\n' "$hitches" | grep -q "log [1-9][0-9][0-9]\.[0-9] ms" || { echo "FAIL: no line for the slow log"; exit 1; }
+        printf '%s\n' "$hitches" | grep 'present [2-9][0-9][0-9]\.' && { echo "FAIL: the time of the log lines counts as present too"; exit 1; }
+        echo "FRAME TRACE CHECKED"; exit 0 ;;   # (a summary for each swapchain)
+    feed) threads=$(printf '%s\n' "$out" | grep '\]   in that frame: thread [0-9]* "[^"]*" waited [0-9]*\.[0-9] ms for a semaphore at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* "FeederThread"')
+        cpu='; on the CPU in the last [0-9.]* ms: .*'
+        printf '%s\n' "$threads" | grep -q "\"FeederThread\" without a long wait$cpu\"FeederThread\" \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*; all threads: $ms, usually $ms per frame" || { echo "FAIL: no line for the thread that computed"; exit 1; }
+        printf '%s\n' "$threads" | grep -q "\"FeederThread\", which waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for time at test_frame_trace_1440.exe+0x[0-9a-f]*$cpu\"FeederThread\" [0-9]\.[0-9] ms, .*\"Cruncher\" " || { echo "FAIL: no line for the thread that slept"; exit 1; } ;;
+    shown) printf '%s\n' "$hitches" | grep -q "present waits \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the present wait"; exit 1; } ;;
+    vblank) printf '%s\n' "$hitches" | grep -q "other waits \(1[4-9][0-9]\|[2-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
+    io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
     glwait) printf '%s\n' "$hitches" | grep -q "present [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the compositor"; exit 1; } ;;
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
         printf '%s\n' "$hitches" | grep 'pipelines' && { echo "FAIL: pipelines"; exit 1; } ;;

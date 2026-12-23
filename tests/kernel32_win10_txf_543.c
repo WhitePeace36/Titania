@@ -429,6 +429,28 @@ static void test_txf_14(void)
     FreeLibrary(hKtm);
 }
 
+#define HW_UNTOUCHED 0xCCCCCCCCCCCCCCCCull
+
+/* Did the call raise an access violation? (Recorded on Windows 11 26100 for the lines that use it.) */
+static void *g_av_jb[5];
+static LONG CALLBACK on_av(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) __builtin_longjmp(g_av_jb, 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#define RAISES_AV(call) ({ volatile int r_ = 0; void *v_ = AddVectoredExceptionHandler(1, on_av); \
+    if (!__builtin_setjmp(g_av_jb)) (void)(call); else r_ = 1; RemoveVectoredExceptionHandler(v_); r_; })
+
+/* In a thread of its own: the call raises after profiling was turned on, and nobody has the handle to turn it off */
+static DWORD WINAPI enable_null_out(void *p)
+{
+    PFN_EnableProf pEn = (PFN_EnableProf)p;
+    HANDLE h = NULL;
+    CHECK(RAISES_AV(pEn(GetCurrentThread(), 0, 0, NULL)), "Enable NULL out");
+    CHECK(pEn(GetCurrentThread(), 0, 0, &h) == 4206 /* ERROR_WMI_ALREADY_ENABLED */ && h == NULL, "Enable after Enable NULL out");
+    return 0;
+}
+
 static void test_thread_profiling(void)
 {
     printf("5. Thread Profiling (Enable/Disable/Query/Read + LastError preservation)\n");
@@ -450,12 +472,14 @@ static void test_thread_profiling(void)
     HANDLE hProf = NULL;
     CHECK(pEn(GetCurrentThread(), 0x2, 0, &hProf) == ERROR_INVALID_PARAMETER, "Enable bad flags");
     CHECK(pEn(GetCurrentThread(), 0, (UINT64)1 << 20, &hProf) == ERROR_INVALID_PARAMETER, "Enable bad hw mask");
-    CHECK(pEn(GetCurrentThread(), 0, 0, NULL) == ERROR_INVALID_PARAMETER, "Enable NULL out");
+    HANDLE hNullOut = CreateThread(NULL, 0, enable_null_out, (void *)pEn, 0, NULL);
+    CHECK(hNullOut && WaitForSingleObject(hNullOut, 20000) == WAIT_OBJECT_0, "Enable NULL out thread");
+    CloseHandle(hNullOut);
     CHECK(pEn(GetCurrentThread(), 0, 0, (HANDLE *)0x1234) == ERROR_NOACCESS, "Enable bad out ptr");
     CHECK(pEn(GetCurrentProcess(), 0, 0, &hProf) == ERROR_INVALID_HANDLE, "Enable process handle");
-    CHECK(pQry(GetCurrentThread(), NULL) == ERROR_INVALID_PARAMETER, "Query NULL");
+    CHECK(pQry(GetCurrentThread(), NULL) == ERROR_NOACCESS, "Query NULL");
     CHECK(pQry(GetCurrentThread(), (BOOLEAN *)0x1234) == ERROR_NOACCESS, "Query bad ptr");
-    CHECK(pDis(NULL) == ERROR_INVALID_HANDLE, "Disable NULL");
+    CHECK(pDis(NULL) == ERROR_NOACCESS, "Disable NULL");
     CHECK(GetLastError() == LAST_ERR_SENTINEL, "invalid calls preserved LastError");
 
     /* M2: read-only thread handles MUST NOT be allowed to enable profiling */
@@ -474,7 +498,7 @@ static void test_thread_profiling(void)
         CloseHandle(hRoLim);
     }
 
-    /* Minor 1: EnableThreadProfiling(Flags=0, hw=0x1) does not populate dispatch CycleTime */
+    /* Minor 1: EnableThreadProfiling(Flags=0, hw=0x1) counts no context switches; CycleTime counts always */
     HANDLE hNoDisp = NULL;
     CHECK(pEn(GetCurrentThread(), 0, 0x1, &hNoDisp) == ERROR_SUCCESS && hNoDisp != NULL,
           "EnableThreadProfiling(Flags=0, hw=1)");
@@ -483,9 +507,10 @@ static void test_thread_profiling(void)
         memset(&pd0, 0, sizeof(pd0));
         pd0.Size = sizeof(pd0);
         pd0.Version = 1;
-        CHECK(pRd(hNoDisp, 3, &pd0) == ERROR_SUCCESS && pd0.CycleTime == 0 &&
-              pd0.ContextSwitchCount == 0 && pd0.HwCountersCount == 1,
-              "Flags=0 suppresses dispatch metrics while keeping HW counters");
+        pd0.HwCountersCount = 0xCC;
+        CHECK(pRd(hNoDisp, 3, &pd0) == ERROR_SUCCESS && pd0.CycleTime > 0 &&
+              pd0.ContextSwitchCount == 0 && pd0.HwCountersCount == 0,
+              "Flags=0 suppresses dispatch metrics, no HW counters without a driver");
         CHECK(pDis(hNoDisp) == ERROR_SUCCESS, "Disable Flags=0 handle");
     }
 
@@ -494,9 +519,9 @@ static void test_thread_profiling(void)
           "EnableThreadProfiling");
     CHECK(GetLastError() == LAST_ERR_SENTINEL, "Enable preserved LastError");
 
-    /* Duplicate enable fails with ERROR_ALREADY_EXISTS */
+    /* Duplicate enable fails with ERROR_WMI_ALREADY_ENABLED */
     HANDLE hDup = NULL;
-    CHECK(pEn(GetCurrentThread(), 0, 0, &hDup) == ERROR_ALREADY_EXISTS, "duplicate Enable");
+    CHECK(pEn(GetCurrentThread(), 0, 0, &hDup) == 4206 && hDup == NULL, "duplicate Enable");
 
     /* Query via both GetCurrentThread() and OpenThread() */
     CHECK(pQry(GetCurrentThread(), &enabled) == ERROR_SUCCESS && enabled == TRUE, "Query enabled");
@@ -515,15 +540,17 @@ static void test_thread_profiling(void)
     CHECK(pRd(hProf, 1, &pd) == ERROR_INVALID_PARAMETER, "Read bad version");
     pd.Version = 1;
     pd.Size = 16; /* too small */
-    CHECK(pRd(hProf, 1, &pd) == ERROR_BAD_LENGTH, "Read small size");
+    CHECK(pRd(hProf, 1, &pd) == ERROR_INVALID_USER_BUFFER, "Read small size");
     pd.Size = sizeof(pd);
+    pd.HwCountersCount = 0xCC;
+    pd.HwCounters[0].Value = pd.HwCounters[1].Value = HW_UNTOUCHED;
     CHECK(pRd(hProf, 0x8, &pd) == ERROR_INVALID_PARAMETER, "Read bad flags");
-    CHECK(pRd(hProf, 3, (PERF_DATA_T *)0x1234) == ERROR_NOACCESS, "Read bad ptr");
+    CHECK(RAISES_AV(pRd(hProf, 3, (PERF_DATA_T *)0x1234)), "Read bad ptr");
 
     CHECK(pRd(hProf, 3 /* DISPATCHING | HARDWARE_COUNTERS */, &pd) == ERROR_SUCCESS, "ReadThreadProfilingData #1");
     CHECK(pd.Size == sizeof(pd) && pd.Version == 1, "Read header");
     CHECK(pd.CycleTime > 0, "CycleTime > 0");
-    CHECK(pd.HwCountersCount == 2 && pd.HwCounters[0].Value > 0 && pd.HwCounters[1].Value > 0,
+    CHECK(pd.HwCountersCount == 0 && pd.HwCounters[0].Value == HW_UNTOUCHED && pd.HwCounters[1].Value == HW_UNTOUCHED,
           "HwCountersCount=%u", (unsigned)pd.HwCountersCount);
     UINT64 c1 = pd.CycleTime;
 
@@ -543,7 +570,7 @@ static void test_thread_profiling(void)
     }
     SetLastError(LAST_ERR_SENTINEL);
     CHECK(pDis(hProf) == ERROR_SUCCESS, "DisableThreadProfiling");
-    CHECK(pDis(hProf) == ERROR_INVALID_HANDLE, "Disable twice");
+    CHECK(pDis(hProf) == 4212 /* ERROR_WMI_ALREADY_DISABLED */, "Disable twice");
     CHECK(pQry(GetCurrentThread(), &enabled) == ERROR_SUCCESS && enabled == FALSE, "Query after Disable");
     CHECK(GetLastError() == LAST_ERR_SENTINEL, "Full profiling lifecycle preserved LastError");
 }

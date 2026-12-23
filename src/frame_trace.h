@@ -3,7 +3,9 @@
 #pragma once
 
 enum tt_frame_cause {
-    TT_FRAME_ACQUIRE, TT_FRAME_PIPELINE, TT_FRAME_SUBMIT, TT_FRAME_FENCE, TT_FRAME_MEMORY,
+    TT_FRAME_ACQUIRE, TT_FRAME_PIPELINE, TT_FRAME_SUBMIT, TT_FRAME_FENCE,
+    TT_FRAME_SHOWN,   /* vkWaitForPresent: until the compositor has shown a frame (VKD3D-Proton holds the game back with it) */
+    TT_FRAME_MEMORY,
     /* counted for the presenting thread only */
     TT_FRAME_PRESENT,
     TT_FRAME_LOG,    /* writing these lines */
@@ -24,5 +26,7 @@ void *tt_frame_gl(const char *name, void *fn);
 /* syscall(2) for a futex wait of a program's thread. A pointer: the timed version costs the plain one nothing */
 extern long (*tt_wait_syscall)(long nr, ...);
 extern long (*tt_present_wait_syscall)(long nr, ...);   /* the same for a present's wait for the compositor */
+extern long (*tt_wake_syscall)(long nr, ...);           /* and for a futex wake: who woke whom */
+const char *tt_waited_for(const void *word);   /* sync.cpp: what the calling thread waits for on this futex word, or NULL */
 /* tt_virtual_alloc for a program's call; counted while tracing, in the same way */
 extern void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err);

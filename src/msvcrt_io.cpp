@@ -16,6 +16,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "crt_locale.h"
+#include "util/unwind_lock.h"
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -232,11 +233,13 @@ ioinfo *get_ioinfo(int fd)
     return i;
 }
 void release_ioinfo(ioinfo *i) { if (i != &badioinfo && (i->exflag & EF_CRIT_INIT)) LeaveCriticalSection_p()(&i->crit); }
-/* the locks below: lock, then the entry for a jump out of the call; the members go the other way round */
+/* the locks below: lock, then the entry for a jump out of the call; the members go the other way round. A stream or file
+ * whose thread ended in the call stays locked, as on Windows (its next user hangs, ExitProcess ends the process there:
+ * recorded, 26100): a half-written buffer must not be written on. */
 struct IoHold { ioinfo *i; ~IoHold() { release_ioinfo(i); } };
 struct IoLock : IoHold {
     tt_unwind_entry unwind;
-    __attribute__((always_inline)) explicit IoLock(int fd) : IoHold{get_ioinfo(fd)}, unwind(i, [](void *p) { release_ioinfo((ioinfo *)p); }) {}
+    __attribute__((always_inline)) explicit IoLock(int fd) : IoHold{get_ioinfo(fd)}, unwind(i, [](void *p) { if (!tt_unwind_ending) release_ioinfo((ioinfo *)p); }) {}
 };
 
 bool alloc_block(int fd)
@@ -1269,7 +1272,7 @@ namespace {
 struct FHold { void *f; explicit FHold(void *p) : f(p) { ensure_init(); tt__lock_file(f); } ~FHold() { tt__unlock_file(f); } };
 struct FLock : FHold {
     tt_unwind_entry unwind;
-    __attribute__((always_inline)) explicit FLock(void *p) : FHold(p), unwind(f, [](void *s) { tt__unlock_file(s); }) {}
+    __attribute__((always_inline)) explicit FLock(void *p) : FHold(p), unwind(f, [](void *s) { if (!tt_unwind_ending) tt__unlock_file(s); }) {}
 };
 /* The stream table's lock: a mutex of its own and a no-suspend region, as it is held across the open of the
  * file. (Bug: it was the CRT's _lock(1), no region: a thread suspended inside fopen kept it, and the first

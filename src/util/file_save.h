@@ -103,13 +103,39 @@ static inline DWORD tt_save_share_check(const char *unix_path)
     struct stat st;
     return stat(unix_path, &st) ? 0 : tt_share_check(st.st_dev, st.st_ino, 2 /* FILE_WRITE_DATA */, 7);
 }
+/* the file at a host path becomes a new one with data (0 or the Win32 error): a killed program leaves the whole old or the
+ * whole new one, which has none of the old one's links and attributes. Not over one that another handle keeps from writers */
+static inline DWORD tt_save_replace(const char *unix_path, const void *data, size_t len)
+{
+    if (DWORD e = tt_save_share_check(unix_path)) return e;
+    return tt_write_file_atomic(unix_path, data, len, 0644, true) ? 0 : tt_errno_to_win(errno);
+}
+/* the file of h (open for writing; readable: for reading too, not FILE_FLAG_OVERLAPPED) holds data; 0 or the Win32 error */
+static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, size_t len)
+{
+    static void *s_size, *s_read;
+    auto size = (BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx");
+    auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile");
+    LONGLONG old_len = 0;
+    tt_save_lock lk;
+    DWORD e = lk.lock(h);
+    if (!e && !size(h, &old_len)) e = tt_get_last_error();
+    if (!e) e = tt_save_tail(h, nullptr, 0, 0);   /* (seeks) */
+    std::string old;
+    if (!e && readable) old.resize((size_t)std::min<uint64_t>((uint64_t)old_len, len));
+    for (size_t got = 0; !e && got < old.size();) {
+        DWORD n = 0;
+        if (!read(h, &old[got], (DWORD)std::min<size_t>(old.size() - got, 1u << 30), &n, nullptr)) e = tt_get_last_error();
+        else if (!n) { old.resize(got); old_len = (LONGLONG)got; }   /* cut by someone else meanwhile */
+        got += n;
+    }
+    return e ? e : tt_save_over(h, readable ? old.data() : nullptr, (uint64_t)old_len, (const char *)data, len);
+}
 /* the file path (created if missing) holds data; 0 or the Win32 error */
 static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len)
 {
-    static void *s_open, *s_size, *s_read, *s_close;
+    static void *s_open, *s_close;
     auto open = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
-    auto size = (BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx");
-    auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile");
     auto close = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
     auto open_with = [&](DWORD access) {
         return open(path, access, 7 /* denies others nothing */, nullptr, 4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -121,20 +147,7 @@ static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len
         h = open_with(0x40000000u /* GENERIC_WRITE */);
     }
     if (h == INVALID_HANDLE_VALUE) return tt_get_last_error();
-    LONGLONG old_len = 0;
-    tt_save_lock lk;
-    DWORD e = lk.lock(h);
-    if (!e && !size(h, &old_len)) e = tt_get_last_error();
-    std::string old;
-    if (!e && readable) old.resize((size_t)std::min<uint64_t>((uint64_t)old_len, len));
-    for (size_t got = 0; !e && got < old.size();) {
-        DWORD n = 0;
-        if (!read(h, &old[got], (DWORD)std::min<size_t>(old.size() - got, 1u << 30), &n, nullptr)) e = tt_get_last_error();
-        else if (!n) { old.resize(got); old_len = (LONGLONG)got; }   /* cut by someone else meanwhile */
-        got += n;
-    }
-    if (!e) e = tt_save_over(h, readable ? old.data() : nullptr, (uint64_t)old_len, (const char *)data, len);
-    lk.unlock();
+    DWORD e = tt_save_handle(h, readable, data, len);
     close(h);
     return e;
 }

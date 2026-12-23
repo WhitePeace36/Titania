@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/file_save.h"
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -4849,6 +4850,11 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
     std::vector<std::string> lines;
     {
         std::ifstream ifs(unix_path.get());
+        if (!ifs && !access(unix_path.get(), F_OK)) {   /* there but not readable: not taken for empty */
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to read file DSN");
+            return FALSE;
+        }
         std::string ln;
         while (std::getline(ifs, ln)) {
             if (!ln.empty() && ln.back() == '\r') ln.pop_back();
@@ -4902,7 +4908,7 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
 
     std::string blob;
     for (const auto &ln : out) { blob += ln; blob += "\r\n"; }
-    if (!tt_write_file_atomic(unix_path.get(), blob.data(), blob.size(), 0644, false)) {
+    if (tt_save_replace(unix_path.get(), blob.data(), blob.size())) {
         tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
         inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to write file DSN");
         return FALSE;

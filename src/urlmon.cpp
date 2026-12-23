@@ -17,6 +17,7 @@
  * Only the first 256 bytes are scanned (as Windows) and no check reads past cbSize.
  */
 #include "titania.h"
+#include "util/unwind_lock.h"
 #include "com.h"
 #include "com_server.h"
 #include "oleauto.h"
@@ -5075,7 +5076,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         }
         pthread_cond_broadcast(&self_obj->cont_cv_);
         pthread_mutex_unlock(&self_obj->mu_);
-        self_obj->Release();
+        if (!tt_unwind_ending) self_obj->Release();   /* (the last one releases objects of the program) */
     }
 
     HRESULT continue_inner(PROTOCOLDATA_um *pd)

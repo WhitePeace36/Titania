@@ -2142,15 +2142,17 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
                     DWORD ed = tt_rd32_le(&bits[o + 12 + eo + 8]);
                     if (es < 12 || es > cb_sz - eo || ed > es - 12) break;
                     gdi_active = (et == EmfPlusGetDC);
-                    cont = cb((INT)et, ef, ed, ed ? &bits[o + 12 + eo + 12] : nullptr, user) != FALSE;
+                    { tt::CallOut app; cont = cb((INT)et, ef, ed, ed ? &bits[o + 12 + eo + 12] : nullptr, user) != FALSE; }
                     eo += es;
                 }
                 o += rs;
                 continue;
             }
         }
-        if (rt == 1 || rt == 14 || gdi_active)
+        if (rt == 1 || rt == 14 || gdi_active) {
+            tt::CallOut app;
             cont = cb((INT)rt, 0, rs - 8, rs > 8 ? &bits[o + 8] : nullptr, user) != FALSE;
+        }
         o += rs;
         if (rt == 14) break;
     }

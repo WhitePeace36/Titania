@@ -123,6 +123,8 @@ static void file_cleanup(tt_object *o)
     if (check_reparse_del) {
         tt::Malloc<char> dp(tt_file_path_dup(o));
         if (dp) del_path = dp.get();
+        extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);
+        if (dp) tt_tx_stage_gone(nullptr, dp, 2, true);   /* however this handle was opened; from here on it is a disposition of the file */
     }
     tt_share_close(o);
     o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the name may be a new file's from now on */
@@ -892,6 +894,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     if (!existed && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) {
+        extern bool tt_tx_name_taken(const char *unix_path);   /* kernel32_p3_ext.cpp */
+        if (tt_tx_name_taken(up)) {
+            free(up);
+            set_file_err(6800 /* ERROR_TRANSACTIONAL_CONFLICT */, (NTSTATUS)0xC0190001);
+            return INVALID_HANDLE_VALUE;
+        }
         size_t ulen = strlen(up);
         while (ulen > 1 && up[ulen - 1] == '/') ulen--;
         std::string trimmed(up, ulen);
