@@ -9,16 +9,23 @@ share one private TITANIA_PREFIX across the group). Each isolated context gets i
 own TITANIA_PREFIX, TMPDIR, XDG_RUNTIME_DIR, XDG_DATA/CONFIG/STATE_HOME and PID namespace (PIDNS;
 XDG_CACHE_HOME stays shared, as in serial mode: the image cache),
 and its scratch directories are removed when it ends.
+
+An entry ends within LONG seconds; tests/long_entries.txt names the older ones that still take longer (it only gets shorter). Any
+other one is a FAIL. What counts is the time without the waiting for a processor (unloaded()), so a loaded computer changes little.
 """
 import argparse
 import concurrent.futures
+import ctypes
+import json
 import os
 import re
+import resource
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 
 REGEX_META = set('.*^$\\[')
@@ -37,12 +44,12 @@ def rmtree_force(path):
 # /dev/shm session tables (HWNDs, atoms, WNF, WinEvents: xwindow.cpp tt_session_shm_name) per PID namespace,
 # so concurrent tests never see each other's windows while a test's own processes still share them. Tables
 # of namespaces that are gone are swept by the next Titania process in the first namespace (the serial tail).
-PIDNS = ['bwrap', '--dev-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--die-with-parent', '--']
+PIDNS = ['bwrap', '--dev-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--die-with-parent']
 
 
 def pidns_works():
     try:
-        return subprocess.run(PIDNS + ['true'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        return subprocess.run(PIDNS + ['--', 'true'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=10).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -141,6 +148,47 @@ def options(argv):
     return argv[i:], want, skip_marker
 
 
+LONG = 5.0
+
+
+def queued(pid):
+    """{thread: (ns on a processor, ns waiting for one)} of the process and its descendants that live now."""
+    seen, todo = {}, [pid]
+    while todo:
+        p = todo.pop()
+        try:
+            for t in os.listdir(f'/proc/{p}/task'):
+                with open(f'/proc/{p}/task/{t}/schedstat') as f:
+                    seen[t] = [int(x) for x in f.read().split()[:2]]
+                with open(f'/proc/{p}/task/{t}/children') as f:
+                    todo += f.read().split()
+        except OSError:   # it has just ended
+            pass
+    return seen
+
+
+def unloaded(wall, cpu, threads):
+    """How long an entry of WALL and CPU seconds takes when its threads (queued()) never wait for a processor: without their waiting.
+    Threads side by side wait at the same time, so it is not less than if it had computed all the while."""
+    run, wait = (sum(t[i] for t in threads.values()) for i in (0, 1))
+    slower = 1 + wait / run if run else 1
+    return max(wall / slower, wall - cpu * (slower - 1))
+
+
+def children_cpu():
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return ru.ru_utime + ru.ru_stime
+
+
+def long_entries():
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'long_entries.txt'), encoding='utf-8') as f:
+        return {ln.rstrip('\n') for ln in f if ln.strip() and ln[0] != '#'}
+
+
+def short_name(name):
+    return name.split(' (', 1)[0]
+
+
 def nul_fields(path):
     with open(path, 'rb') as f:
         parts = f.read().split(b'\0')
@@ -202,6 +250,7 @@ def main():
     ap.add_argument('--counts', required=True)
     ap.add_argument('--timeout', type=int, default=120)
     ap.add_argument('--template', default='')
+    ap.add_argument('--times', default='')   # a line per entry is added: unloaded, wall and CPU seconds, name
     ap.add_argument('--rt', default='')   # a short dir for the runtime/temp dirs, the caller's (removed by it)
     args = ap.parse_args()
 
@@ -227,6 +276,7 @@ def main():
     if args.jobs > 1:
         if pidns_works():
             wrap = PIDNS
+            ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)   # PR_SET_CHILD_SUBREAPER: run_one gets each namespace's first process
         else:
             print('  NOTE: no PID namespace (bwrap --unshare-pid failed): running serially', flush=True)
             args.jobs = 1
@@ -239,7 +289,7 @@ def main():
     stop_event = threading.Event()
     ctx_counter = [0]
     stats = {'pass': 0, 'fail': 0, 'nlog': args.nlog}
-    skipped = []
+    skipped, long_ones, known = [], [], long_entries()
 
     def next_ctx_id():
         with proc_lock:
@@ -278,9 +328,14 @@ def main():
         proc = None
         rc = 1
         out_bytes = b''
+        threads, init = {}, 0
+        info = os.pipe() if wrap else ()
+        cpu = 0 if wrap else children_cpu()
+        start = time.monotonic()
         try:
             proc = subprocess.Popen(
-                wrap + argv,
+                wrap + (['--info-fd', str(info[1]), '--'] if wrap else []) + argv,
+                pass_fds=info[1:],
                 cwd=args.cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -289,6 +344,9 @@ def main():
                 start_new_session=True,
                 preexec_fn=reset_child_signals,
             )
+            if wrap:
+                os.close(info[1])
+                info = info[:1]
             with proc_lock:
                 active_pgids.add(proc.pid)
                 if stop_event.is_set():
@@ -296,8 +354,19 @@ def main():
                         os.killpg(proc.pid, signal.SIGKILL)
                     except OSError:
                         pass
+            if wrap:
+                with open(info[0], closefd=False) as f:
+                    init = json.loads(f.read() or '{}').get('child-pid', 0)
             try:
-                out_bytes, _ = proc.communicate(timeout=args.timeout)
+                while True:
+                    left = max(0, start + args.timeout - time.monotonic())
+                    try:
+                        out_bytes, _ = proc.communicate(timeout=min(left, 0.5 if threads else LONG))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not left:
+                            raise
+                        threads.update(queued(init or proc.pid))
                 rc = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode   # a signal, as sh reports it
             except subprocess.TimeoutExpired:
                 try:
@@ -310,6 +379,10 @@ def main():
                     out_bytes = b''
                 rc = 124
                 timed_out = True
+            wall = time.monotonic() - start
+            if init and not timed_out:   # the namespace's first process: all of it has ended, and its CPU time
+                ru = os.wait4(init, 0)[2]
+                cpu = ru.ru_utime + ru.ru_stime
             if not wrap:   # no namespace to end with it: its leftovers would outlive the prefix destroy_ctx removes
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -319,6 +392,8 @@ def main():
             out_bytes = f'{argv[0]}: {e}\n'.encode('utf-8', errors='replace')
             rc = 127
         finally:
+            for fd in info:
+                os.close(fd)
             if proc is not None:
                 with proc_lock:
                     active_pgids.discard(proc.pid)
@@ -330,6 +405,28 @@ def main():
         out_clean = out_bytes.replace(b'\x00', b'')
         why, skip_why = judge(rc, want, marker, skip_marker, out_clean, args.timeout, timed_out)
         report(name, why, rc, out_clean, skip_why)
+        if why or skip_why:
+            return
+        if not wrap:
+            cpu = children_cpu() - cpu
+        took = unloaded(wall, cpu, threads)
+        with print_lock:
+            if args.times:
+                with open(args.times, 'a', encoding='utf-8', errors='replace') as f:
+                    f.write(f'{took:.2f}\t{wall:.2f}\t{cpu:.2f}\t{name}\n')
+            if took > LONG:
+                long_ones.append((took, wall, cpu, name))
+
+    def report_long():
+        """The entries over LONG; one that is not a known one fails."""
+        if not long_ones or stop_event.is_set():
+            return
+        print(f'== over {LONG:g} s without the waiting for a processor (wall, CPU time):', flush=True)
+        for took, wall, cpu, name in sorted(long_ones, reverse=True):
+            print(f'     {took:5.1f} s ({wall:.1f}, {cpu:.1f})  {short_name(name)}', flush=True)
+            if short_name(name) not in known:
+                stats['fail'] += 1
+                print(f'  FAIL  {name}: an entry ends within {LONG:g} s: make it wait for events, or split it', flush=True)
 
     def report(name, why, rc, out_clean, skip_why=''):
         text = out_clean.decode('utf-8', errors='replace')
@@ -415,6 +512,7 @@ def main():
                 futs = [ex.submit(run_unit, u) for u in units]
                 for f in futs:
                     f.result()
+        report_long()
     finally:
         kill_active()
         if rt_temp:

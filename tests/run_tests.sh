@@ -130,9 +130,11 @@ if [ "$TT_JOBS" -gt 1 ]; then
     PAR_ACTIVE=1
     SRV_LIFE=1800   # the test servers below wait for the queue (killed by par_defer when it ends)
     PAR_DIR=$(mktemp -d "$PWD/$B/test-par.XXXXXX") || exit 1   # private prefixes on the serial prefix's file system (shfileop: its trash)
-    mkdir -p "$PAR_DIR/q" "$PAR_DIR/s" "$PAR_DIR/w" || exit 1
+    mkdir -p "$PAR_DIR/q" "$PAR_DIR/s" "$PAR_DIR/w" && : >"$B/test-times.tsv" || exit 1
     PAR_RT=$(mktemp -d /tmp/tt-rt.XXXXXX) || exit 1   # short: AF_UNIX paths in the tests' XDG_RUNTIME_DIR and TMPDIR
-    (cd $T && TITANIA_PREFIX="$PAR_DIR/template" ../titania hello.exe >/dev/null 2>&1) || rm -rf "${PAR_DIR:?}/template"
+    # each entry's prefix is a copy of this one (bug: hello.exe ends with 7, that removed it, and every entry made a prefix of its own)
+    (cd $T && TITANIA_PREFIX="$PAR_DIR/template" ../titania hello.exe >/dev/null 2>&1); "$RT" --kill-prefix "$PAR_DIR/template" >/dev/null 2>&1
+    [ -s "$PAR_DIR/template/system.reg" ] || rm -rf "${PAR_DIR:?}/template"
 fi
 KWIN_PIDS= KWIN_DIRS= KWIN_BUSES=
 PW_PIDS= PW_DIR=
@@ -178,7 +180,7 @@ _par_exec_queue() {  # qdir jobs
     # in the background: sh runs its INT/TERM trap only once a foreground child ended, a wait it interrupts
     python3 -I tests/par_run.py --jobs "$_j" --queue "$_qd" --cwd "$PWD/$T" --work "$PAR_DIR/w" --rt "$PAR_RT" \
         --template "$([ -d "$PAR_DIR/template" ] && echo "$PAR_DIR/template")" \
-        --nlog "$nlog" --logs "$_logarg" --counts "$PAR_DIR/counts" &
+        --nlog "$nlog" --logs "$_logarg" --counts "$PAR_DIR/counts" --times "$PWD/$B/test-times.tsv" &
     PAR_PID=$!; wait "$PAR_PID"; _prc=$?; PAR_PID=
     [ $_prc = 130 ] && exit 130
     _pcnt=0
@@ -1194,7 +1196,22 @@ run "dpi manifest <dpiAware> only (system aware)" "DPI MANIFEST OK" env WAYLAND_
 run "msgqueue (GetQueueStatus, PM_QS_* and hWnd filters, posted/input/paint/timer order, MsgWaitForMultipleObjectsEx, WaitMessage)" "MSGQUEUE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania msgqueue.exe
 run_serial "msgqueue send stress (cross-thread SendMessage vs PeekMessage + MsgWaitForMultipleObjects on one CPU: no stall)" "MSGQUEUE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 taskset -c 0 ../titania msgqueue.exe sendstress
 run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected; messages, Find/Enum, SetParent/SetWindowPos across processes; SendMessage deadlock and timeouts; dmabuf feedback tranches, modifier choice)" "XWINDOW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe
-run "parallel test runner (par_run.py isolation, grouping, BRE markers, timeouts, Makefile TEST_JOBS, affected.py)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh
+run "parallel test runner pool (par_run.py: jobs side by side, isolation, waits for nothing, prefix template, queued environment)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh pool
+run "parallel test runner groups (order inside a group, shared prefixes, BRE markers, failure reports, the time limit ends the whole group)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh groups
+run "parallel test runner limit (an entry ends within 5 s: the list and the verdict, 3 jobs)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh limit
+run "parallel test runner limit1 (the same with 1 job; tests/long_entries.txt)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh limit1
+run "parallel test runner verdicts (exit code, FAIL lines, crash, timeout and SKIP give one verdict in run and in par_run.py)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh verdicts
+run "parallel test runner end (the summary, its list of skips and the exit code)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh end
+run "parallel test runner filter (TITANIA_TEST_ONLY selects what grep -E does)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh filter
+run "parallel test runner sandbox (tests/sandbox.sh: writable paths, network, buses, refusals; no core dumps)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh sandbox
+run "parallel test runner start (run_tests.sh refuses arguments and unsafe surroundings, cleans up, makes the prefix template)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh start
+run "parallel test runner refuse (the scripts that start Titania ask for a sandbox first; diff_run.py)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh refuse
+run "parallel test runner corpus_sh (gen/corpus.sh: its sandbox and the prefixes it refuses)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh corpus_sh
+run "parallel test runner sockets (live_lists.sh, run_san.sh, run_oracle.py have no network and no session; missing build directories; rm_prefixes)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh sockets
+run "parallel test runner makefile (TEST_JOBS from -j, JOBS and the environment)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh makefile
+run "parallel test runner affected (affected.py and its map against the run lines, markers, programs that never run)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh affected
+run "parallel test runner maps (affected.py selects this test for shell scripts and run_oracle.py)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh maps
+run "parallel test runner script_cases (cases and alone of tests/in_sandbox.sh; each case of a script has an entry)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh script_cases
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania vkinfo.exe   # after an hour of host suspend: calibrated QPC timestamps
 run "vkinfo with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: calibrated QPC timestamps between two QPC reads; bug: 5 s ahead)" "VKINFO OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 ../titania vkinfo.exe
 run_serial "vkinfo suspend-init (SuspendThread inside a static's first initialisation, then the suspender uses it)" "VKINFO SUSPEND OK" env WAYLAND_DISPLAY=titania-none-$$ ../titania vkinfo.exe suspend-init
