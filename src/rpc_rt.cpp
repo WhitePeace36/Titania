@@ -416,6 +416,7 @@ struct Itf {
     void *epv;
     unsigned flags;
     void *callback;               /* RPC_IF_CALLBACK_FN */
+    unsigned max_size;            /* MaxRpcSize; 0 is taken as no limit (not recorded) */
 };
 struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
 /* busy: the calls of one thread using it (context handles are serialized, as Windows' default: another call
@@ -503,6 +504,10 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     if (!itf) st = RPC_S_UNKNOWN_IF;
     else if (!live) st = RPC_S_SERVER_TOO_BUSY;
     else if (!itf->spec->DispatchTable || h.procnum >= itf->spec->DispatchTable->DispatchTableCount) st = RPC_S_PROCNUM_OUT_OF_RANGE;
+    /* documented: with this flag calls over ncacn_* are refused, except ncacn_np */
+    else if ((itf->flags & 0x20 /* RPC_IF_ALLOW_LOCAL_ONLY */) && a->ps == PS_TCP) st = RPC_S_ACCESS_DENIED;
+    else if ((itf->flags & 8 /* RPC_IF_ALLOW_SECURE_ONLY */) && a->ps != PS_LRPC && (h.flags & 0xFF) <= 1 /* RPC_C_AUTHN_LEVEL_NONE */) st = RPC_S_ACCESS_DENIED;
+    else if (itf->max_size && plen > itf->max_size) st = RPC_S_ACCESS_DENIED;
     if (!st) {
         msg.Handle = &call.binding;
         msg.DataRepresentation = 0x10;
@@ -1428,7 +1433,7 @@ static WINAPI LONG tt_RpcBindingVectorFree(BindingVector **v)
     return 0;
 }
 
-static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, unsigned flags, void *cb)
+static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, unsigned flags, void *cb, unsigned max_size = ~0u)
 {
     if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec)) return RPC_S_UNKNOWN_IF;
     if (mgr && !tt_mem_readable(mgr, sizeof(*mgr))) return RPC_S_INVALID_ARG;
@@ -1450,16 +1455,17 @@ static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, 
     i.epv = epv ? epv : spec->DefaultManagerEpv;
     i.flags = flags;
     i.callback = cb;
+    i.max_size = max_size;
     itfs->push_back(i);
     return 0;
 }
 static WINAPI LONG tt_RpcServerRegisterIf(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv) { return register_if(s, mgr, epv, 0, nullptr); }
 static WINAPI LONG tt_RpcServerRegisterIfEx(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, void *cb) { return register_if(s, mgr, epv, flags, cb); }
-static WINAPI LONG tt_RpcServerRegisterIf2(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb) { return register_if(s, mgr, epv, flags, cb); }
-static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb, void *sd)
+static WINAPI LONG tt_RpcServerRegisterIf2(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned max_size, void *cb) { return register_if(s, mgr, epv, flags, cb, max_size); }
+static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned max_size, void *cb, void *sd)
 {
     if (sd && !sd_is_valid_safe(sd)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return RPC_S_INVALID_ARG; }
-    return register_if(s, mgr, epv, flags, cb);
+    return register_if(s, mgr, epv, flags, cb, max_size);
 }
 static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GUID *mgr, unsigned wait)
 {
