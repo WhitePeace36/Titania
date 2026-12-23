@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/random.h"
+#include "util/reg_list.h"
 #include "util/ssdp_upnp.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -848,7 +849,6 @@ typedef LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, 
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *RegSetValueExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *RegDeleteValueW_t)(HANDLE, const WCHAR *);
-typedef LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 
@@ -1158,7 +1158,6 @@ void reg_load_firewall(LoadedFirewall &out)
     tt_reg_system reg_sys_;
     auto open  = kapi<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
     auto qv    = kapi<RegQueryValueExW_t>("advapi32", "RegQueryValueExW");
-    auto ev    = kapi<RegEnumValueW_t>("advapi32", "RegEnumValueW");
     auto close = kapi<RegCloseKey_t>("advapi32", "RegCloseKey");
     if (!open || !close) return;
 
@@ -1177,37 +1176,19 @@ void reg_load_firewall(LoadedFirewall &out)
         }
     }
 
-    if (!ev) return;
     HANDLE k = nullptr;
     if (open(hklm_handle(), (const WCHAR *)REG_FW_RULES, 0, 0x20019, &k)) return;
-    /* A value with a long name or large data must not end the walk: buffers grow on ERROR_MORE_DATA (names up
-     * to the registry's 16383-character limit, data up to 1 MiB) and a value still too big is skipped. */
-    constexpr DWORD MAX_NAME = 16384, MAX_DATA = 1024 * 1024;
-    std::vector<WCHAR> name_buf(256);
-    std::vector<BYTE> data_buf(4096);
-    for (DWORD idx = 0;; idx++) {
-        DWORD nlen = 0, dlen = 0, type = 0;
-        LONG r;
-        for (;;) {
-            nlen = (DWORD)name_buf.size();
-            dlen = (DWORD)data_buf.size();
-            r = ev(k, idx, name_buf.data(), &nlen, nullptr, &type, data_buf.data(), &dlen);
-            if (r != 234 /* ERROR_MORE_DATA */) break;
-            if (dlen > data_buf.size() && dlen <= MAX_DATA) data_buf.resize(dlen + 4);   /* the data did not fit */
-            else if (dlen <= data_buf.size() && name_buf.size() < MAX_NAME) name_buf.resize(MAX_NAME);   /* the name */
-            else break;   /* too big to load */
-        }
-        if (r == 234) continue;   /* oversized value: skip it, keep loading the rest */
-        if (r) break;             /* ERROR_NO_MORE_ITEMS (or the key went away) */
-        if (type != 1 /* REG_SZ */ || dlen < sizeof(char16_t) || nlen >= name_buf.size()) continue;
-        size_t wlen = dlen / sizeof(char16_t);
-        const char16_t *wptr = (const char16_t *)data_buf.data();
-        while (wlen > 0 && wptr[wlen - 1] == 0) wlen--;
-        RuleData rd;
-        if (deserialize_rule(std::u16string((const char16_t *)name_buf.data(), nlen), std::u16string(wptr, wlen), rd))
-            out.rules.push_back(std::move(rd));
-    }
+    std::vector<tt_reg_item> values;
+    tt_reg_list_values(k, values);
     close(k);
+    for (const auto &v : values) {
+        if (v.type != 1 /* REG_SZ */ || v.data.size() < sizeof(char16_t)) continue;
+        std::u16string text(v.data.size() / sizeof(char16_t), 0);
+        memcpy(text.data(), v.data.data(), text.size() * sizeof(char16_t));
+        while (!text.empty() && text.back() == 0) text.pop_back();
+        RuleData rd;
+        if (deserialize_rule(v.name, text, rd)) out.rules.push_back(std::move(rd));
+    }
 }
 
 /* ---- Global in-prefix Firewall State ----

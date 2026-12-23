@@ -23,6 +23,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/reg_list.h"
 #include <deque>
 #include <new>
 
@@ -4473,14 +4474,12 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
     open_t open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    enum_t enumk = (enum_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
     query_t query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     close_t closek = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!open || !enumk || !query || !closek) return;
+    if (!open || !query || !closek) return;
     char path[256];
     snprintf(path, sizeof path, "Software\\Classes\\MediaFoundation\\Transforms\\Categories\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
              category.d1, category.d2, category.d3, category.d4[0], category.d4[1], category.d4[2], category.d4[3], category.d4[4], category.d4[5], category.d4[6], category.d4[7]);
@@ -4489,9 +4488,11 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
     LONG r = open((HANDLE)(ULONG_PTR)0x80000002, wpath, 0, 0x20019 /* KEY_READ */, &cat);
     free(wpath);
     if (r) return;
-    for (DWORD i = 0;; i++) {
-        WCHAR name[64]; DWORD n = 64;
-        if (enumk(cat, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
+    std::vector<std::u16string> names;
+    tt_reg_list_keys(cat, names);
+    closek(cat);
+    for (const auto &n : names) {
+        const WCHAR *name = (const WCHAR *)n.c_str();
         char *u = tt_w2u(name, -1);
         Candidate c;
         bool ok = tt_guid_parse_w(name, &c.clsid, TT_GUID_BRACED_ONLY);
@@ -4519,7 +4520,6 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
         closek(k);
         out->push_back(c);
     }
-    closek(cat);
 }
 
 bool type_match(const std::vector<MFT_REGISTER_TYPE_INFO_> &list, const MFT_REGISTER_TYPE_INFO_ *want)

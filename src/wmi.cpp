@@ -16,6 +16,7 @@
 #include "wmi_internal.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "util/tpm.h"
 #include "com_server.h"
@@ -4945,15 +4946,11 @@ public:
             using rck_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
             using rdk_t = LONG (WINAPI *)(HANDLE, const WCHAR *);
             using rok_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-            using rek_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-            using rev_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
             using rqv_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
             using rcls_t = LONG (WINAPI *)(HANDLE);
             auto pRck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
             auto pRdk = (rdk_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
             auto pRok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-            auto pRek = (rek_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-            auto pRev = (rev_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
             auto pRqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
             auto pRcls = (rcls_t)tt_builtin_lookup("advapi32", "RegCloseKey");
             if (ieq(m, "CreateKey")) {
@@ -4974,14 +4971,10 @@ public:
                 HANDLE hk = nullptr;
                 LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
                 std::vector<std::string> names;
-                if (rc == 0 && hk && pRek) {
-                    for (DWORD idx = 0; idx < 4096; idx++) {
-                        WCHAR nbuf[260] = {};
-                        DWORD nlen = 260;
-                        LONG er = pRek(hk, idx, nbuf, &nlen, nullptr, nullptr, nullptr, nullptr);
-                        if (er != 0) break;
-                        names.push_back(u8(nbuf));
-                    }
+                if (rc == 0 && hk) {
+                    std::vector<std::u16string> subs;
+                    rc = tt_reg_list_keys(hk, subs);
+                    for (const auto &n : subs) names.push_back(u8((const WCHAR *)n.c_str()));
                     if (pRcls) pRcls(hk);
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
@@ -4995,14 +4988,12 @@ public:
                 LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
                 std::vector<std::string> names;
                 std::vector<int32_t> types;
-                if (rc == 0 && hk && pRev) {
-                    for (DWORD idx = 0; idx < 4096; idx++) {
-                        WCHAR nbuf[512] = {};
-                        DWORD nlen = 512, vtype = 0;
-                        LONG er = pRev(hk, idx, nbuf, &nlen, nullptr, &vtype, nullptr, nullptr);
-                        if (er != 0) break;
-                        names.push_back(u8(nbuf));
-                        types.push_back((int32_t)vtype);
+                if (rc == 0 && hk) {
+                    std::vector<tt_reg_item> items;
+                    rc = tt_reg_list_values(hk, items);
+                    for (const auto &i : items) {
+                        names.push_back(u8((const WCHAR *)i.name.c_str()));
+                        types.push_back((int32_t)i.type);
                     }
                     if (pRcls) pRcls(hk);
                 }

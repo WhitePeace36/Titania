@@ -21,6 +21,7 @@
 #include "util/fd_io.h"
 #include "oaidl.h"
 #include "util/guid.h"
+#include "util/reg_list.h"
 #include "util/com_alloc.h"
 #include <pthread.h>
 #include <sys/stat.h>
@@ -2416,11 +2417,10 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
     HANDLE hk;
     if (fn<open_t>("advapi32", "RegOpenKeyExW")(HKCR, tt::U16(k).c_str(), 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
     long best_ma = -1, best_mi = -1;
-    WCHAR name[64];
-    for (DWORD i = 0;; i++) {
-        DWORD n = 64;
-        if (fn<enum_t>("advapi32", "RegEnumKeyExW")(hk, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        char a[64]; tt_utf16_to_utf8(name, -1, a, sizeof a);
+    std::vector<std::u16string> versions;
+    tt_reg_list_keys(hk, versions);
+    for (const auto &name : versions) {
+        char a[64]; tt_utf16_to_utf8((const WCHAR *)name.c_str(), -1, a, sizeof a);
         char *e; unsigned long vma = strtoul(a, &e, 16), vmi;
         if (*e != '.') continue;
         vmi = strtoul(e + 1, &e, 16);

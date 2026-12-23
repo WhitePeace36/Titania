@@ -20,6 +20,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/reg_list.h"
 #include "com.h"
 #include <pthread.h>
 #include <algorithm>
@@ -47,7 +48,6 @@ constexpr DWORD KEY_DELETE_ = 0x10000;
 constexpr DWORD KEY_ENUMERATE_SUB_KEYS_ = 0x0008;
 constexpr LONG ERROR_SUCCESS_ = 0;
 constexpr LONG ERROR_MORE_DATA_ = 234;
-constexpr LONG ERROR_NO_MORE_ITEMS_ = 259;
 
 constexpr size_t MAX_BLOB_BYTES = 16u * 1024u * 1024u;
 constexpr size_t MAX_NAME_CHARS = 65536u;
@@ -100,7 +100,6 @@ struct RegApi {
     LONG (WINAPI *RegSetValueExW)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
     LONG (WINAPI *RegQueryValueExW)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
     LONG (WINAPI *RegDeleteTreeW)(HANDLE, LPCWSTR);
-    LONG (WINAPI *RegEnumKeyExW)(HANDLE, DWORD, LPWSTR, DWORD *, DWORD *, LPWSTR, DWORD *, void *);
     LONG (WINAPI *RegCloseKey)(HANDLE);
 };
 
@@ -115,7 +114,6 @@ static void init_reg_api()
     LOAD_REG(RegSetValueExW);
     LOAD_REG(RegQueryValueExW);
     LOAD_REG(RegDeleteTreeW);
-    LOAD_REG(RegEnumKeyExW);
     LOAD_REG(RegCloseKey);
 #undef LOAD_REG
 }
@@ -125,7 +123,7 @@ static bool ensure_reg_api()
     pthread_once(&g_reg_once, init_reg_api);
     return g_reg.RegCreateKeyExW && g_reg.RegOpenKeyExW && g_reg.RegSetValueExW &&
            g_reg.RegQueryValueExW && g_reg.RegDeleteTreeW &&
-           g_reg.RegEnumKeyExW && g_reg.RegCloseKey;
+           g_reg.RegCloseKey;
 }
 
 static inline HANDLE hkcr_handle() { return (HANDLE)(ULONG_PTR)0x80000000; }
@@ -260,18 +258,14 @@ static bool key_has_subkey(HANDLE parent, LPCWSTR name)
 static bool is_dmo_referenced_in_any_category(HANDLE categories_key, const WCHAR *dmo_str)
 {
     if (!categories_key) return false;
-    for (DWORD idx = 0; ; idx++) {
-        WCHAR cat_name[256];
-        DWORD cat_len = 256;
-        LONG err = g_reg.RegEnumKeyExW(categories_key, idx, cat_name, &cat_len, nullptr, nullptr, nullptr, nullptr);
-        if (err == ERROR_NO_MORE_ITEMS_) break;
-        if (err == ERROR_MORE_DATA_) continue;
-        if (err != ERROR_SUCCESS_) break;
-
+    /* (a category that cannot be read may name it) */
+    std::vector<std::u16string> cats;
+    LONG err = tt_reg_list_keys(categories_key, cats);
+    if (err && !tt_reg_gone(err)) return true;
+    for (const auto &cat : cats) {
         RegKey cat_key;
-        if (g_reg.RegOpenKeyExW(categories_key, cat_name, 0, KEY_READ_, cat_key.put()) == ERROR_SUCCESS_) {
-            if (key_has_subkey(cat_key.h, dmo_str)) return true;
-        }
+        err = g_reg.RegOpenKeyExW(categories_key, wstr_u16(cat.c_str()), 0, KEY_READ_, cat_key.put());
+        if (err ? !tt_reg_gone(err) : key_has_subkey(cat_key.h, dmo_str)) return true;
     }
     return false;
 }
@@ -583,16 +577,12 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
 
     if (have_cats) {
         if (*guidCategory == GUID_NULL_) {
-            for (DWORD idx = 0; ; idx++) {
-                WCHAR cat_name[256];
-                DWORD cat_len = 256;
-                LONG err = g_reg.RegEnumKeyExW(cats.h, idx, cat_name, &cat_len, nullptr, nullptr, nullptr, nullptr);
-                if (err == ERROR_NO_MORE_ITEMS_) break;
-                if (err == ERROR_MORE_DATA_) continue;
-                if (err != ERROR_SUCCESS_) break;
-
+            std::vector<std::u16string> names;
+            LONG err = tt_reg_list_keys(cats.h, names);
+            if (err && !tt_reg_gone(err)) return hresult_from_win32(err);
+            for (const auto &name : names) {
                 RegKey cat_key;
-                if (g_reg.RegOpenKeyExW(cats.h, cat_name, 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, cat_key.put()) == ERROR_SUCCESS_) {
+                if (g_reg.RegOpenKeyExW(cats.h, wstr_u16(name.c_str()), 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, cat_key.put()) == ERROR_SUCCESS_) {
                     if (g_reg.RegDeleteTreeW(cat_key.h, dmo_str) == ERROR_SUCCESS_)
                         removed_any = true;
                 }
@@ -856,14 +846,11 @@ static WINAPI HRESULT tt_DMOEnum(
 
         if (scan_key) {
             std::vector<DMO_PARTIAL_MEDIATYPE_> reg_types;
-            for (DWORD idx = 0; ; idx++) {
-                WCHAR sub_name[256];
-                DWORD sub_len = 256;
-                LONG err = g_reg.RegEnumKeyExW(scan_key, idx, sub_name, &sub_len, nullptr, nullptr, nullptr, nullptr);
-                if (err == ERROR_NO_MORE_ITEMS_) break;
-                if (err == ERROR_MORE_DATA_) continue;
-                if (err != ERROR_SUCCESS_) break;
-
+            std::vector<std::u16string> names;
+            LONG err = tt_reg_list_keys(scan_key, names);
+            if (err && !tt_reg_gone(err)) return hresult_from_win32(err);
+            for (const auto &name : names) {
+                const WCHAR *sub_name = wstr_u16(name.c_str());
                 GUID clsid{};
                 if (!parse_dmo_guid(sub_name, &clsid)) continue;
 

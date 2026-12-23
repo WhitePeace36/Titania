@@ -20,6 +20,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/mpeg_audio.h"
+#include "util/reg_list.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/str_conv.h"
@@ -2878,23 +2879,19 @@ static void purge_auto_cm_keys_for_cat(const GUID &cat)
 static void collect_reg_sw_instances(const GUID &cat, std::vector<DeviceMonikerImpl *> &out)
 {
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *enumk_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     typedef LONG (WINAPI *close_t)(HANDLE);
     auto fn_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto fn_enum = (enumk_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
     auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!fn_open || !fn_enum || !fn_close) return;
+    if (!fn_open || !fn_close) return;
     std::u16string cat_s = guid_to_u16(cat);
     std::u16string inst_key = u"CLSID\\" + cat_s + u"\\Instance";
     HANDLE hk = nullptr;
     if (fn_open((HANDLE)(uintptr_t)0x80000000u, (const WCHAR *)inst_key.c_str(), 0, 0x20019u, &hk) != 0)
         return;
-    for (DWORD idx = 0; idx < 256; ++idx) {
-        WCHAR sub[256] = {};
-        DWORD sub_len = 256;
-        if (fn_enum(hk, idx, sub, &sub_len, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        sub[255] = 0;
-        std::u16string sub_s((const char16_t *)sub);
+    std::vector<std::u16string> subs;
+    tt_reg_list_keys(hk, subs);
+    fn_close(hk);
+    for (const auto &sub_s : subs) {
         std::u16string disp = u"@device:sw:" + cat_s + u"\\" + sub_s;
         bool dup = false;
         for (const auto *m : out) {
@@ -2907,7 +2904,6 @@ static void collect_reg_sw_instances(const GUID &cat, std::vector<DeviceMonikerI
                 out.push_back(m);
         }
     }
-    fn_close(hk);
 }
 
 class SystemDeviceEnumImpl final : public tt::AggCom<SystemDeviceEnumImpl, ICreateDevEnum_> {

@@ -15,6 +15,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
+#include "util/reg_list.h"
 #include "proclist.h"
 #include "thread_times.h"
 #include "module_lookup.h"
@@ -563,12 +564,10 @@ bool tt_registry_environment(bool path_only)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
     auto open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto enumv = (enum_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!open || !enumv || !close) return false;
+    if (!open || !close) return false;
     DWORD saved = tt_get_last_error();
     struct var { std::string name, value; };
     std::vector<var> vars;   /* the registry's block: HKLM's, overlaid by HKCU's */
@@ -596,31 +595,25 @@ bool tt_registry_environment(bool path_only)
     };
     const int nkeys = tt_service_name ? 1 : 2;   /* a service: the system environment, no user's (review 162 M4) */
     std::string sys_path, user_path;
-    std::vector<WCHAR> name(16384), data(4096);
+    std::vector<tt_reg_item> values;
     for (int k = 0; k < nkeys; k++) {
         HANDLE h;
         if (open((HANDLE)keys[k].root, (const WCHAR *)keys[k].path, 0, 0x20019 /* KEY_READ */, &h)) continue;
         std::vector<std::pair<std::string, std::string>> expand_later;
-        for (DWORD i = 0; i < 100000; i++) {
-            DWORD nl = (DWORD)name.size(), dl = (DWORD)(data.size() * 2 - 2), type = 0;
-            LONG r = enumv(h, i, name.data(), &nl, nullptr, &type, (BYTE *)data.data(), &dl);
-            if (r == 234 /* ERROR_MORE_DATA */) {
-                if (data.size() < 32768) { data.resize(32768); i--; }
-                continue;   /* longer than an environment variable can be: this one only */
-            }
-            if (r) break;   /* ERROR_NO_MORE_ITEMS */
-            if ((type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */) || !nl) continue;
-            name[std::min<size_t>(nl, name.size() - 1)] = 0;
-            data[std::min<size_t>(dl / 2, data.size() - 1)] = 0;
-            char *n8 = tt_w2u(name.data(), -1), *v8 = tt_w2u(data.data(), -1);
+        tt_reg_list_values(h, values);
+        close(h);
+        for (auto &i : values) {
+            if ((i.type != 1 /* REG_SZ */ && i.type != 2 /* REG_EXPAND_SZ */) || i.name.empty()) continue;
+            if (i.data.size() > 65534) continue;   /* longer than an environment variable can be */
+            i.data.resize(i.data.size() / 2 * 2 + 2);   /* a terminator */
+            char *n8 = tt_w2u((const WCHAR *)i.name.c_str(), -1), *v8 = tt_w2u((const WCHAR *)i.data.data(), -1);
             if (!strchr(n8, '=')) {
-                if (type == 1) {
+                if (i.type == 1) {
                     if (var *v = find(n8)) v->value = v8; else vars.push_back({ n8, v8 });
                 } else expand_later.push_back({ n8, v8 });
             }
             free(n8); free(v8);
         }
-        close(h);
         for (auto &x : expand_later) {
             std::string v = expand(x.second);
             if (var *o = find(x.first)) o->value = v; else vars.push_back({ x.first, v });

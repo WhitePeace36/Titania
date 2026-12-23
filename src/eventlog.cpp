@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/reg_list.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -50,7 +51,6 @@ std::u16string lower(std::u16string s) { for (auto &c : s) if (c >= 'A' && c <= 
 
 /* ------------------------------------------------------------------ which log */
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-typedef LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
 typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 const char16_t *const SVC = u"SYSTEM\\CurrentControlSet\\Services\\EventLog";
 HANDLE HKLM_() { return (HANDLE)(intptr_t)(int32_t)0x80000002; }
@@ -59,12 +59,10 @@ std::vector<std::u16string> registry_logs()
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     std::vector<std::u16string> out;
     auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto en = lookup<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
     auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
-    if (!open || !en || !close || open(HKLM_(), (const WCHAR *)SVC, 0, 0x20019 /* KEY_READ */, &k)) return out;
-    WCHAR name[256];
-    for (DWORD i = 0;; i++) { DWORD n = 256; if (en(k, i, name, &n, NULL, NULL, NULL, NULL)) break; out.push_back(std::u16string((const char16_t *)name, n)); }
+    if (!open || !close || open(HKLM_(), (const WCHAR *)SVC, 0, 0x20019 /* KEY_READ */, &k)) return out;
+    tt_reg_list_keys(k, out);
     close(k);
     return out;
 }
