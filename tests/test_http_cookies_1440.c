@@ -9,6 +9,7 @@
  *   - IsDomainLegalCookieDomain knew few public suffixes (legal)
  *   - a redirect to another origin lost long cookies and those after the first 150 (redirects)
  *   - a Secure cookie went to http://localhost (labels)
+ *   - i386: dates after 2038 were written as 1969 by WinHttpTimeFromSystemTime and InternetTimeFromSystemTime (times)
  */
 #include <winsock2.h>
 #include <windows.h>
@@ -89,6 +90,7 @@ static HINTERNET (WINAPI *i_request)(HINTERNET, LPCSTR, LPCSTR, LPCSTR, LPCSTR, 
 static BOOL (WINAPI *i_send)(HINTERNET, LPCSTR, DWORD, LPVOID, DWORD);
 static BOOL (WINAPI *i_read)(HINTERNET, LPVOID, DWORD, LPDWORD);
 static BOOL (WINAPI *i_close)(HINTERNET);
+static BOOL (WINAPI *i_query)(HINTERNET, DWORD, LPVOID, LPDWORD, LPDWORD);
 static BOOL (WINAPI *i_set)(LPCSTR, LPCSTR, LPCSTR);
 static BOOL (WINAPI *i_get)(LPCSTR, LPCSTR, LPSTR, LPDWORD);
 static BOOL (WINAPI *i_legal)(LPCWSTR, LPCWSTR);
@@ -205,6 +207,23 @@ static void dates(void)
         fetch("eh.test", path, NULL);
         fetch("eh.test", "/echo", NULL);
         CHECK(!strcmp(out, "c000=xxxxxx"), "inet=%d server's Expires that is no date: '%.60s'", inet, out);
+    }
+}
+
+/* not recorded: the calendar */
+static BOOL (WINAPI *i_time)(const SYSTEMTIME *, DWORD, LPSTR, DWORD);
+static void times(void)
+{
+    static const struct { SYSTEMTIME st; const char *text; } t[] = {
+        { { 2100, 1, 0, 1, 1, 2, 3, 0 }, "Fri, 01 Jan 2100 01:02:03 GMT" }, { { 2038, 1, 0, 19, 3, 14, 8, 0 }, "Tue, 19 Jan 2038 03:14:08 GMT" },
+        { { 1998, 12, 0, 31, 23, 59, 59, 0 }, "Thu, 31 Dec 1998 23:59:59 GMT" }, { { 1601, 1, 0, 1, 0, 0, 0, 0 }, "Mon, 01 Jan 1601 00:00:00 GMT" }, { { 2024, 2, 0, 29, 12, 0, 0, 0 }, "Thu, 29 Feb 2024 12:00:00 GMT" } };
+    for (int i = 0; i < 5; i++) {
+        WCHAR w[64];
+        char a[64] = "", b[64] = "";
+        CHECK(WinHttpTimeFromSystemTime(&t[i].st, w), "gle=%lu", GetLastError());
+        sprintf(a, "%.60ls", w);
+        CHECK(!strcmp(a, t[i].text), "WinHttpTimeFromSystemTime '%s', want '%s'", a, t[i].text);
+        CHECK(i_time(&t[i].st, 0, b, sizeof b) && !strcmp(b, t[i].text), "InternetTimeFromSystemTimeA '%s', want '%s'", b, t[i].text);
     }
 }
 
@@ -457,8 +476,9 @@ int main(void)
     WSADATA w;
     struct sockaddr_in sa = { 0 };
     int n = sizeof sa;
-    char pa[32];
+    char pa[32], buf[8];
     WCHAR pw[32];
+    DWORD z = sizeof buf;
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(!WSAStartup(MAKEWORD(2, 2), &w), "WSAStartup");
     out = calloc(1, MAXREQ);
@@ -472,12 +492,21 @@ int main(void)
     HMODULE m = LoadLibraryA("wininet.dll");
 #define I(p, name) CHECK((*(void **)&p = (void *)GetProcAddress(m, name)) != NULL, "wininet %s", (ULONG_PTR)(name) > 0xffff ? (name) : #name)
     I(i_open, "InternetOpenA"); I(i_connect, "InternetConnectA"); I(i_request, "HttpOpenRequestA"); I(i_send, "HttpSendRequestA");
-    I(i_read, "InternetReadFile"); I(i_close, "InternetCloseHandle"); I(i_set, "InternetSetCookieA"); I(i_get, "InternetGetCookieA");
-    I(i_legal, MAKEINTRESOURCEA(117)); I(i_import, MAKEINTRESOURCEA(110)); I(i_export, MAKEINTRESOURCEA(111));
+    I(i_read, "InternetReadFile"); I(i_close, "InternetCloseHandle"); I(i_query, "HttpQueryInfoW"); I(i_set, "InternetSetCookieA"); I(i_get, "InternetGetCookieA");
+    I(i_time, "InternetTimeFromSystemTimeA"); I(i_legal, MAKEINTRESOURCEA(117)); I(i_import, MAKEINTRESOURCEA(110)); I(i_export, MAKEINTRESOURCEA(111));
     if (fails) return 1;
+    /* q1440.httpquery.HttpQueryInfoW.{wave_863.first_wininet_call,after_InternetCloseHandle}, before any other call */
+    SetLastError(0xdead);
+    CHECK(!i_query((HINTERNET)(ULONG_PTR)0x1440, 19, buf, &z, NULL) && GetLastError() == 12172 /* ERROR_INTERNET_NOT_INITIALIZED */, "first call gle=%lu", GetLastError());
+    CHECK(!i_close((HINTERNET)(ULONG_PTR)0x1440) && GetLastError() == ERROR_INVALID_HANDLE, "InternetCloseHandle gle=%lu", GetLastError());
+    CHECK(!i_query((HINTERNET)(ULONG_PTR)0x1440, 19, buf, &z, NULL) && GetLastError() == ERROR_INVALID_HANDLE, "after a close gle=%lu", GetLastError());
+
     ses = WinHttpOpen(L"cookies", WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw, NULL, 0);
     CHECK(ses, "WinHttpOpen gle=%lu", GetLastError());
-    dates(); totals(); labels(); redirects();
+    DWORD v = 1;
+    z = sizeof v;
+    CHECK(WinHttpQueryOption(ses, WINHTTP_OPTION_RESOLVE_TIMEOUT, &v, &z) && v == ~0u, "resolve timeout %lu", v);   /* q1440.winhttp.1fresh.query.session.resolve */
+    times(); dates(); totals(); labels(); redirects();
     WinHttpCloseHandle(ses);
     inet = TRUE;
     ses = i_open("cookies", 3 /* INTERNET_OPEN_TYPE_PROXY */, pa, NULL, 0);

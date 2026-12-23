@@ -84,7 +84,7 @@ struct whandle {
     whandle *parent = nullptr;
     bool async = false, closed = false, closing_worker = false;
     status_cb cb = nullptr; DWORD mask = 0; DWORD_PTR ctx = 0;
-    DWORD resolve_ms = 0, connect_ms = 60000, send_ms = 30000, recv_ms = 30000;
+    DWORD resolve_ms = ~0u /* run1/sweep111 q1440.winhttp.1fresh.* */, connect_ms = 60000, send_ms = 30000, recv_ms = 30000;
     DWORD resp_ms = 90000;   /* RECEIVE_RESPONSE_TIMEOUT as set; read with resp_timeout() */
     DWORD connect_retries = 5, max_conns = 0xffffffffu, max_conns_1_0 = 0xffffffffu;
     DWORD autologon_policy = 0, max_redirects = 10, max_status_continue = 10;

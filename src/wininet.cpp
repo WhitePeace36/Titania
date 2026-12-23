@@ -2746,6 +2746,7 @@ static bool inet_close_ws_handle(HANDLE hh);
 
 static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
 {
+    if (hh) g_inet_inited.store(true, std::memory_order_release);   /* run9/sweep131 q1440.httpquery.*.after_InternetCloseHandle */
     if (inet_close_ws_handle(hh)) { tt_set_last_error(0); return TRUE; }
     inet *h = detach(hh);
     if (!h) return FALSE;

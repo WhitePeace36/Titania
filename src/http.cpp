@@ -2164,10 +2164,10 @@ bool tt_http_lone_word(const char *s, size_t *len)
 }
 void tt_http_format_date(const tt_systemtime *st, char out[64])
 {
-    struct tm tm = {}; tm.tm_year = st->wYear - 1900; tm.tm_mon = st->wMonth - 1; tm.tm_mday = st->wDay;
-    tm.tm_hour = st->wHour; tm.tm_min = st->wMinute; tm.tm_sec = st->wSecond;
-    time_t t = timegm(&tm); gmtime_r(&t, &tm);
-    snprintf(out, 64, "%s, %02d %s %04d %02d:%02d:%02d GMT", wday[tm.tm_wday], tm.tm_mday, mon[tm.tm_mon], tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    int64_t days = tt_days_from_civil(st->wYear, st->wMonth, st->wDay), y;   /* (i386: time_t ends in 2038) */
+    int m, d;
+    tt_civil_from_days(days, &y, &m, &d);   /* 30 February is 2 March */
+    snprintf(out, 64, "%s, %02d %s %04d %02d:%02d:%02d GMT", wday[(days % 7 + 11) % 7], d, mon[m - 1], (int)y, st->wHour, st->wMinute, st->wSecond);
 }
 int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags, bool keep_trailing)
 {
