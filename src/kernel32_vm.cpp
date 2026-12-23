@@ -6,6 +6,7 @@
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
+#include "util/x64_thunk.h"
 #include "module_lookup.h"
 #include <algorithm>
 #include <link.h>
@@ -5829,23 +5830,12 @@ static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_
         int32_t rel = 0;
         memcpy(&rel, b + TT_BUILTIN_THUNK_HEAD_LEN + 1, 4);
         uintptr_t disp_pc = (uintptr_t)addr + TT_BUILTIN_THUNK_HEAD_LEN + 5 + (intptr_t)rel;
-        if (disp_pc < mod_base || mod_size < 27 || disp_pc > mod_base + mod_size - 27) return false;
-        uint8_t dp[27];
-        if (!vm_self_read((const void *)disp_pc, dp, sizeof dp)) return false;
-        if (dp[0] != 0x41 || dp[1] != 0x5B || dp[2] != 0x4C || dp[3] != 0x8D || dp[4] != 0x15 ||
-            dp[9] != 0x4D || dp[10] != 0x29 || dp[11] != 0xD3 ||
-            dp[12] != 0x49 || dp[13] != 0xC1 || dp[14] != 0xEB || dp[15] != 0x02 ||
-            dp[16] != 0x4C || dp[17] != 0x8D || dp[18] != 0x15 ||
-            dp[23] != 0x43 || dp[24] != 0xFF || dp[25] != 0x24 || dp[26] != 0x1A)
-            return false;
-        int32_t d1 = 0, d2 = 0;
-        memcpy(&d1, dp + 5, 4);
-        memcpy(&d2, dp + 19, 4);
-        uintptr_t base_ret = disp_pc + 9 + (intptr_t)d1;
-        uintptr_t tbl_base = disp_pc + 23 + (intptr_t)d2;
-        uintptr_t ret_pc = (uintptr_t)addr + TT_BUILTIN_THUNK_HEAD_LEN + 5;
-        if (ret_pc < base_ret || ((ret_pc - base_ret) % 32u) != 0) return false;
-        slot = tbl_base + ((ret_pc - base_ret) >> 2);
+        uint8_t dp[32];
+        int64_t at = 0;
+        if (disp_pc < mod_base || mod_size < sizeof dp || disp_pc > mod_base + mod_size - sizeof dp) return false;
+        if (!vm_self_read((const void *)disp_pc, dp, sizeof dp) ||
+            !tt::x64_thunk_slot(dp, (int64_t)disp_pc, (int64_t)(uintptr_t)addr + TT_BUILTIN_THUNK_HEAD_LEN + 5, &at)) return false;
+        slot = (uintptr_t)at;
     } else if (b[TT_BUILTIN_THUNK_HEAD_LEN] == 0xFF && b[TT_BUILTIN_THUNK_HEAD_LEN + 1] == 0x25) {
         int32_t disp = 0;
         memcpy(&disp, b + TT_BUILTIN_THUNK_HEAD_LEN + 2, 4);

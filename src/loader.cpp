@@ -17,6 +17,7 @@
 #include "util/pe_view.h"
 #include "nt_hook_call.h"
 #include "util/random.h"
+#include "util/x64_thunk.h"
 #include <sys/uio.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -2489,24 +2490,15 @@ static bool thunk_needs_direct_jmp(void *fn, const char *en)
         return true;
     return false;
 }
-/* Shared 27-byte in-image thunk dispatcher at disp_rva (thunk_end - 2 * LAZY_THUNK, ahead of the DllMain stub):
- *   00: 41 5B                   pop r11                  ; r11 = base + thunk_rva + ti*32 + 29
- *   02: 4C 8D 15 <d1>           lea r10, [rip + d1]      ; r10 = base + thunk_rva + 29
- *   09: 4D 29 D3                sub r11, r10             ; r11 = ti * 32
- *   0C: 49 C1 EB 02             shr r11, 2               ; r11 = ti * 8
- *   10: 4C 8D 15 <d2>           lea r10, [rip + d2]      ; r10 = base + table_rva
- *   17: 43 FF 24 1A             jmp qword ptr [r10+r11]  ; tail-jump to table[ti] with RSP restored */
+/* The shared thunk dispatcher (util/x64_thunk.h) at disp_rva (thunk_end - 2 * LAZY_THUNK, ahead of the DllMain stub) */
+static_assert(sizeof tt::x64_thunk_disp == LAZY_THUNK && NT_BODY_JMP + 5 + sizeof tt::x64_jmp_r11 == LAZY_THUNK, "x64 export thunk and dispatcher fill a slot each");
 static void build_x64_disp_stub(uint8_t out[LAZY_THUNK], uint32_t disp_rva, uint32_t thunk_rva, uint32_t table_rva)
 {
-    memset(out, 0xCC, LAZY_THUNK);
+    memcpy(out, tt::x64_thunk_disp, LAZY_THUNK);
     int32_t d1 = (int32_t)((int64_t)(thunk_rva + NT_BODY_JMP + 5u) - ((int64_t)disp_rva + 9));
     int32_t d2 = (int32_t)((int64_t)table_rva - ((int64_t)disp_rva + 23));
-    out[0] = 0x41; out[1] = 0x5B;
-    out[2] = 0x4C; out[3] = 0x8D; out[4] = 0x15; memcpy(out + 5, &d1, 4);
-    out[9] = 0x4D; out[10] = 0x29; out[11] = 0xD3;
-    out[12] = 0x49; out[13] = 0xC1; out[14] = 0xEB; out[15] = 0x02;
-    out[16] = 0x4C; out[17] = 0x8D; out[18] = 0x15; memcpy(out + 19, &d2, 4);
-    out[23] = 0x43; out[24] = 0xFF; out[25] = 0x24; out[26] = 0x1A;
+    memcpy(out + 5, &d1, 4);
+    memcpy(out + 19, &d2, 4);
 }
 static bool decode_x64_call_thunk(const uint8_t *base, size_t size, uint32_t call_rva, int64_t *slot_out)
 {
@@ -2514,32 +2506,8 @@ static bool decode_x64_call_thunk(const uint8_t *base, size_t size, uint32_t cal
     int32_t rel = 0;
     memcpy(&rel, base + call_rva + 1, 4);
     int64_t target = (int64_t)call_rva + 5 + (int64_t)rel;
-    if (target < 0 || (uint64_t)target > size || size - (size_t)target < 12) return false;
-    const uint8_t *p = base + target;
-    if (size - (size_t)target >= 27 &&
-        p[0] == 0x41 && p[1] == 0x5B && p[2] == 0x4C && p[3] == 0x8D && p[4] == 0x15 &&
-        p[9] == 0x4D && p[10] == 0x29 && p[11] == 0xD3 &&
-        p[12] == 0x49 && p[13] == 0xC1 && p[14] == 0xEB && p[15] == 0x02 &&
-        p[16] == 0x4C && p[17] == 0x8D && p[18] == 0x15 &&
-        p[23] == 0x43 && p[24] == 0xFF && p[25] == 0x24 && p[26] == 0x1A) {
-        int32_t d1 = 0, d2 = 0;
-        memcpy(&d1, p + 5, 4);
-        memcpy(&d2, p + 19, 4);
-        int64_t base_ret = target + 9 + (int64_t)d1;
-        int64_t tbl_rva = target + 23 + (int64_t)d2;
-        int64_t diff = (int64_t)(call_rva + 5u) - base_ret;
-        if (diff < 0 || (diff % (int64_t)LAZY_THUNK) != 0) return false;
-        *slot_out = tbl_rva + (diff / (int64_t)LAZY_THUNK) * 8;
-        return true;
-    }
-    if (p[0] == 0x41 && p[1] == 0x5B && p[2] == 0x4C && p[3] == 0x8D && p[4] == 0x15 &&
-        p[9] == 0x41 && p[10] == 0xFF && p[11] == 0x22) {
-        int32_t d1 = 0;
-        memcpy(&d1, p + 5, 4);
-        *slot_out = target + 9 + (int64_t)d1;
-        return true;
-    }
-    return false;
+    if (target < 0 || (uint64_t)target > size || size - (size_t)target < LAZY_THUNK) return false;
+    return tt::x64_thunk_slot(base + target, target, (int64_t)call_rva + 5, slot_out);
 }
 #endif
 static inline uint32_t rdata_empty_imp_rva(const builtin_layout &L)
@@ -2738,6 +2706,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                     jmp[NT_BODY_JMP] = 0xE8;
                     int32_t rel = (int32_t)((int64_t)disp_rva - ((int64_t)thunk_rva + NT_BODY_JMP + 5));
                     memcpy(jmp + NT_BODY_JMP + 1, &rel, 4);
+                    memcpy(jmp + NT_BODY_JMP + 5, tt::x64_jmp_r11, sizeof tt::x64_jmp_r11);
                 }
             }
             uint32_t thunk_uw = 0;
@@ -2745,7 +2714,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (!strcmp(en, "KiUserCallbackDispatcher")) thunk_uw = L.unwind_rva + 52u;
                 else if (!strcmp(en, "KiRaiseUserExceptionDispatcher")) thunk_uw = L.unwind_rva + 12u;
             }
-            pdata_add(thunk_rva, thunk_rva + NT_BODY_JMP + (direct ? 6u : 5u), thunk_uw);
+            pdata_add(thunk_rva, thunk_rva + NT_BODY_JMP + (direct ? 6u : 8u), thunk_uw);
 #else
             bool wow64_stub = false;
             int w64_ssn = -1, w64_nargs = 0;
@@ -3066,7 +3035,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (thunks) memcpy(thunks + disp_ti * LAZY_THUNK, dcode, LAZY_THUNK);
                 if (disk_sum) pe_sum_at(sum, disp_rva, dcode, LAZY_THUNK);
             }
-            pdata_add(disp_rva, disp_rva + 27u);
+            pdata_add(disp_rva, disp_rva + LAZY_THUNK);
         }
 #endif
         if (!L.nt_body) {
@@ -4596,7 +4565,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size) { return builtin_view
 
 #ifdef __x86_64__
 /* Topic 525: a copy of a builtin's system32 file the program mapped by hand ran a thunk (or ntdll's/kernel32's body)
- * whose jmp [rip + disp] read a slot still holding TT_MANUAL_BUILTIN_SENTINEL and took a #GP on itself. The fault
+ * whose jmp got its target from a slot still holding TT_MANUAL_BUILTIN_SENTINEL and took a #GP on itself. The fault
  * handler (tt_manual_builtin_fault, async-signal-safe) moves the thread onto its host syscall stack into
  * tt_manual_builtin_tramp (seh_asm.S), which saves the program's volatile registers and FPU/SSE state and calls
  * tt_fill_manual_builtin outside the signal handler: the copy's table is filled from its own export directory and the
@@ -4694,7 +4663,7 @@ extern "C" void tt_fill_manual_builtin(manual_builtin_frame *f)
     errno = saved_errno;
 }
 /* seh.cpp fault_handler, async-signal-safe (no locks, no allocation, no byte of the program's stack): a #GP (error code
- * 0) of a 64-bit program thread at pc. true: it was a hand-mapped builtin's jmp [rip + disp] through a sentinel slot and
+ * 0) of a 64-bit program thread at pc. true: it was a hand-mapped builtin's jmp through a sentinel slot and
  * the thread now runs tt_manual_builtin_tramp on its syscall stack, or the slot was filled meanwhile and the jmp runs
  * again; false: a #GP for the program's handlers. */
 extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
@@ -4706,6 +4675,7 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
     uint32_t op32 = 0;
     int64_t v;
     uintptr_t slot = 0;
+    bool r11 = false;   /* the jmp goes to r11, not through the slot */
     if (!tt_peek_u32((const void *)pc, &op32)) return false;
     if ((op32 & 0xFFFFu) == 0x25FFu) {
         uint32_t disp = 0;
@@ -4719,6 +4689,20 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
     } else if ((op32 & 0xFFFFFFu) == 0x22FF41u) {
         /* kernel32 GetProcAddress dispatch: jmp qword ptr [r10] */
         slot = (uintptr_t)g[REG_R10];
+    } else if ((op32 & 0xFFFFFFu) == 0xE3FF41u && (uint64_t)g[REG_R11] == TT_MANUAL_BUILTIN_SENTINEL) {
+        /* an export thunk's jmp r11, behind its call of the image's dispatcher */
+        uint8_t op, d[32];
+        uint32_t rel = 0;
+        int64_t at, w;
+        if (!tt_peek_u8((const void *)(pc - 5), &op) || op != 0xE8 || !tt_peek_u32((const void *)(pc - 4), &rel)) return false;
+        const uintptr_t disp = pc + (uintptr_t)(intptr_t)(int32_t)rel;
+        for (size_t i = 0; i < sizeof d; i += 8) {
+            if (!tt_peek_i64((const void *)(disp + i), &w)) return false;
+            memcpy(d + i, &w, 8);
+        }
+        if (!tt::x64_thunk_slot(d, (int64_t)disp, (int64_t)pc, &at)) return false;
+        slot = (uintptr_t)at;
+        r11 = true;
     } else {
         return false;
     }
@@ -4730,6 +4714,7 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
          * #GP): run it again, a few times at most */
         if (!manual_target_ok((uint64_t)v)) return false;
         if (again_pc != pc) { again_pc = pc; again = 0; }
+        if (r11) g[REG_R11] = (greg_t)v;
         return ++again <= 3;
     }
     again_pc = 0;

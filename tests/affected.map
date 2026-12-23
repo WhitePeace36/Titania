@@ -8800,3 +8800,7 @@ src/util/secureboot.h          ^test_secureboot_once_1440\b
 src/kuser.cpp                  ^test_secureboot_once_1440\b
 tests/secureboot_once.sh       ^test_secureboot_once_1440\b
 tests/test_secureboot_once_1440.c ^test_secureboot_once_1440\b
+src/loader.cpp                 ^x64_thunk_dispatch_1440\b
+src/kernel32_vm.cpp            ^x64_thunk_dispatch_1440\b
+src/util/x64_thunk.h           ^(x64_thunk_dispatch_1440|x64_thunk_prologue_516|manual_map_builtin_525|syscall|process|ntdll_wave1_530)\b
+tests/x64_thunk_dispatch_1440.c ^x64_thunk_dispatch_1440\b
