@@ -2081,9 +2081,14 @@ static void test_builtin_export_dir(void)
             void *afn = am ? (void *)GetProcAddress(am, apiset_cases[i].sym) : NULL;
             void *hfn = hm ? (void *)GetProcAddress(hm, hsym) : NULL;
             MEMORY_BASIC_INFORMATION mbi;
+            if (!am || !hm || !afn || afn != hfn) printf("%s %s: module %p host %p, address %p host's %p\n",
+                apiset_cases[i].apiset, apiset_cases[i].sym, am, hm, afn, hfn);
             CHECK(am && hm && afn && afn == hfn);
+            /* 32-bit user32 replaces its forward to ntdll by the function itself (Windows 10.0.26100: this test's old line
+             * 2086, x86: not in ntdll; Wine user32 class.c:1033) */
+            HMODULE home = sizeof(void *) == 4 && hsym != apiset_cases[i].sym ? am : hm;
             CHECK(afn && VirtualQuery(afn, &mbi, sizeof mbi) == sizeof mbi &&
-                  mbi.Type == MEM_IMAGE && mbi.AllocationBase == hm && mbi.Protect == PAGE_EXECUTE_READ);
+                  mbi.Type == MEM_IMAGE && mbi.AllocationBase == home && mbi.Protect == PAGE_EXECUTE_READ);
             if (am) FreeLibrary(am);
         }
     }
@@ -2789,13 +2794,15 @@ static void emit_fwd_runner(code_emit *e)
     ce_call_pic_iat(e, pic, R_IAT_EXIT);
 #endif
 }
-static void test_builtin_fwd_dep_init(void)
+/* A program's private DLL with `name` beside it, which its fwd_client.dll imports malloc from as `via`, and whose DllMain
+ * must have run (TT_B=1) before fwd_client's, which else refuses to load: ec 14. */
+static void test_fwd_dep(const char *name, const char *via, DWORD want)
 {
     char tmp[MAX_PATH], dir[MAX_PATH], ucrt_p[MAX_PATH], cli_p[MAX_PATH], exe_p[MAX_PATH], det_dir[MAX_PATH];
     DWORD pid = GetCurrentProcessId();
     CHECK(GetTempPathA(sizeof tmp, tmp) > 0);
     snprintf(dir, sizeof dir, "%stt_fwdinit_%lu", tmp, (unsigned long)pid);
-    snprintf(ucrt_p, sizeof ucrt_p, "%s\\ucrtbase.dll", dir);
+    snprintf(ucrt_p, sizeof ucrt_p, "%s\\%s", dir, name);
     snprintf(cli_p, sizeof cli_p, "%s\\fwd_client.dll", dir);
     snprintf(exe_p, sizeof exe_p, "%s\\fwd_runner.exe", dir);
     snprintf(det_dir, sizeof det_dir, "%s\\detach_ok", dir);
@@ -2804,32 +2811,40 @@ static void test_builtin_fwd_dep_init(void)
     static const char *const ucrt_imps[] = { "SetEnvironmentVariableA" };
     static const char *const cli_imps[] = { "GetEnvironmentVariableA", "CreateDirectoryA" };
     static const char *const exe_imps[] = { "GetModuleHandleA", "LoadLibraryA", "ExitProcess" };
-    CHECK(fwd_write_raw_pe(ucrt_p, TRUE, "ucrtbase.dll", "malloc",
+    CHECK(fwd_write_raw_pe(ucrt_p, TRUE, name, "malloc",
                            "kernel32.dll", ucrt_imps, 1, NULL, NULL,
                            "TT_B", "1", NULL, emit_ucrt_dllmain));
     CHECK(fwd_write_raw_pe(cli_p, TRUE, NULL, NULL,
-                           "kernel32.dll", cli_imps, 2, "api-ms-win-crt-heap-l1-1-0.dll", "malloc",
+                           "kernel32.dll", cli_imps, 2, via, "malloc",
                            "TT_B", NULL, det_dir, emit_client_dllmain));
     CHECK(fwd_write_raw_pe(exe_p, FALSE, NULL, NULL,
                            "kernel32.dll", exe_imps, 3, NULL, NULL,
-                           "ucrtbase.dll", "fwd_client.dll", NULL, emit_fwd_runner));
+                           name, "fwd_client.dll", NULL, emit_fwd_runner));
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi = { 0 };
     CHECK(CreateProcessA(exe_p, NULL, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi));
     if (pi.hProcess) {
         DWORD ec = 999;
         CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
-        CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == 0);
-        if (ec != 0) printf("fwd_runner exit=%lu\n", (unsigned long)ec);
+        CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == want);
+        if (ec != want) printf("fwd_runner with %s: exit=%lu, want %lu\n", name, (unsigned long)ec, (unsigned long)want);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
     DWORD attr = GetFileAttributesA(det_dir);
-    CHECK(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY));
+    CHECK(want ? attr == INVALID_FILE_ATTRIBUTES : attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY));   /* made by its detach */
     RemoveDirectoryA(det_dir);
     DeleteFileA(exe_p);
     DeleteFileA(cli_p);
     DeleteFileA(ucrt_p);
     RemoveDirectoryA(dir);
+}
+static void test_builtin_fwd_dep_init(void)
+{
+    /* ucrtbase.dll is a known DLL: the system's is loaded, never one beside the program (Windows 10.0.26100: this test's
+     * old lines 2822 and 2827, x86: exit code 14, no directory; sweep156 q1440.dll.LoadLibraryW.copy_beside_the_program.
+     * ucrtbase.dll, both architectures) */
+    test_fwd_dep("ucrtbase.dll", "api-ms-win-crt-heap-l1-1-0.dll", 14);
+    test_fwd_dep("tt_fwdb.dll", "tt_fwdb.dll", 0);
 }
 
 /* Topic 368 P0-B: real src/ordinals.inc Windows ordinals and sparse holes in builtin PE EATs. */

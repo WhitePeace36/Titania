@@ -167,11 +167,14 @@ static void test_env(void)
     CHECK(!wcscmp(v, L"TT583=two"), "%ls", v);
     CHECK(pRtlSetCurrentEnvironment(a, &x) == 0 && x == orig && pRtlDestroyEnvironment(orig) == 0);   /* ours to free */
     /* the block moved while it was the process's (as Wine's env.c does): the set leaves the old address alone */
+    const ULONG_PTR was = (ULONG_PTR)a;
     WCHAR *moved = HeapReAlloc(GetProcessHeap(), 0, a, HeapSize(GetProcessHeap(), 0, a) + (1 << 20));
     CHECK(moved && moved != a);
     x = NULL;
     if (moved) {
-        CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && x && x != moved && HeapSize(GetProcessHeap(), 0, x) != (SIZE_T)-1);
+        /* the address it had comes back, freed as it is (Windows 10.0.26100, sweep130 x86 q1440.env2.conf583.moved:
+         * old_is_a_the_freed_address=1; the 64-bit program ends there) */
+        CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && (ULONG_PTR)x == was && x != moved);
         CHECK(pRtlDestroyEnvironment(x) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1);
         CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && x == moved);   /* the one it already is */
         CHECK(pRtlSetCurrentEnvironment(moved, NULL) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1);
