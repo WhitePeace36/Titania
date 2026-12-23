@@ -6,40 +6,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 R=$(realpath "$1") EXE=$(realpath "$2"); SELF=$(realpath "$0")
 fail=0
-# step NAME [ARG...]: one process, which must say "NAME OK" and end with 0
-step() {
-    out=$(timeout 60 "$R" "$EXE" "$@" 2>"$T/err"); rc=$?
-    if [ $rc != 0 ] || ! printf '%s\n' "$out" | grep -q "^$1 OK"; then
-        fail=1; echo "step $* (exit code $rc):"; printf '%s\n' "$out"; tail -3 "$T/err"
-    fi
-}
-# the first program of a prefix starts services, which write defaults for 2-3 s: wait until they have ended (later ones find
-# the defaults there and write nothing)
-# (one that has just been started has only the prefix's name in its environment yet, not registry.gen in its memory)
-quiet() {
-    i=0; while grep -qs "$TITANIA_PREFIX/registry.gen" /proc/[0-9]*/maps || env -u TITANIA_PREFIX grep -qszxF "TITANIA_PREFIX=$TITANIA_PREFIX" /proc/[0-9]*/environ; do
-        i=$((i + 1)); [ $i -lt 300 ] || { fail=1; echo "the prefix's background processes did not end"; break; }
-        sleep 0.1
-    done
-}
-# serve FD [VAR=VALUE...]: a process that runs on (tell FD COMMAND, expect FD COMMAND RESULT); REGFAULT: with that fault while $T/on exists
-serve() {
-    fd=$1; shift; rm -f "$T/go$fd"; mkfifo "$T/go$fd"
-    env "$@" "$R" "$EXE" serve <"$T/go$fd" >"$T/out$fd" 2>/dev/null &
-    eval "pid$fd=\$!; exec $fd>\"$T/go$fd\""
-    expect $fd ready
-}
-tell() { printf '%s\n' "$2" >&$1; }
-expect() {
-    for i in $(seq 1500); do   # 20 s
-        got=$(tail -n 1 "$T/out$1" | tr -d '\r')
-        case "$got " in "$2 "*) break;; esac
-        sleep 0.01
-    done
-    [ "$got" = "$2${3:+ $3}" ] || { fail=1; echo "$what: expected '$2 $3', got '$got'"; }
-}
-ask() { tell "$1" "$2"; expect "$@"; }
-quit() { tell $1 Quit; eval "exec $1>&-; wait \$pid$1"; }
+. "$(dirname "$0")/registry_steps.sh"
 if [ "$3" = full ]; then   # inside the namespace: $4 the mount point
     T=$(mktemp -d) || exit 1
     mount -t tmpfs -o size=128m tt "$4" || exit 1

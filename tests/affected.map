@@ -9115,7 +9115,11 @@ tests/title_wire.py            ^test_small_batch1_1440\b
 src/registry.cpp               ^test_registry_save_1440\b
 tests/registry_save.sh         ^test_registry_save_1440\b
 tests/test_registry_save_1440.c ^test_registry_save_1440\b
-tests/regfault_unix.c          ^test_registry_save_1440\b
+tests/regfault_unix.c          ^test_registry_(save|speed)_1440\b
+tests/registry_steps.sh        ^test_registry_(save|speed)_1440\b
+src/registry.cpp               ^test_registry_speed_1440\b
+tests/registry_speed.sh        ^test_registry_speed_1440\b
+tests/test_registry_speed_1440.c ^test_registry_speed_1440\b
 # test_cert_store_save_1440 (tests/cert_store_save.sh): what cannot be saved is reported and changes nothing
 src/crypt32.cpp                ^test_cert_store_save_1440\b
 src/crypt32_ext.cpp            ^test_cert_store_save_1440\b
