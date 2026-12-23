@@ -291,6 +291,15 @@ timeout -k 2 20 bwrap --dev-bind / / --bind "$D" /mnt python3 -I tests/seq_fuzz/
 timeout -k 2 20 bwrap --dev-bind / / --bind "$D" /mnt python3 -I tests/seq_fuzz/diff_run.py --exe /mnt/rt.sh >"$D/dr2" 2>&1
 ck "diff_run.py: a program without a runtime runs there too" '[ "$(grep -A1 "^stdout=" "$D/dr2" | tr "\n" "|")" = "stdout=root ro|/tmp /tmp/pfx 1|" ]' || cat "$D/dr2"
 ck "diff_run.py: the runtime runs in the sandbox" '[ "$(grep -A1 "^stdout=" "$D/dr" | tr "\n" "|")" = "stdout=root ro|/tmp /tmp/pfx 1|" ]' || cat "$D/dr"
+
+# 3j. The two tests that compare counts of all sockets have a network of their own (bug: with -jN other tests' sockets came between)
+printf 'readlink /proc/self/ns/net; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x lo; cat /sys/class/net/lo/flags 2>/dev/null; echo "arguments $*"\n' >"$D/net.sh"
+for m in tables nodiag; do
+    out=$(TITANIA_TEST_NO_SANDBOX=1 timeout -k 2 10 sh tests/live_lists.sh $m /bin/sh "$D/net.sh" 2>&1)
+    ck "live_lists.sh $m: in a network of its own" '[ "$(printf "%s\n" "$out" | tail -1)" = "arguments tables" ] && ! printf "%s\n" "$out" | grep -qF "$net"' || printf '%s\n' "$out"
+    ck "run_tests.sh starts that test through live_lists.sh $m" 'grep -q "^run \"test_live_lists_1440 tables.*live_lists.sh $m " tests/run_tests.sh'
+done
+
 # run_san.sh and run_oracle.py have a bwrap of their own: the user's session is not reachable there, nor the network (NOSBX-10)
 mkdir -p "$D/san/tests/san" "$D/san/build-ubsan" "$D/san/build" "$D/oh" "$D/gcc"; command cp tests/san/run_san.sh "$D/san/tests/san/"; command cp -r tests/win_oracle "$D/san/tests/"
 printf '%s\n' '#!/bin/sh' 'find /run -type s; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"; echo END' >"$D/san/tests/run_tests.sh"
