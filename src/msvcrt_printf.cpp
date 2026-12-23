@@ -13,14 +13,15 @@
  * a conversion prints nothing for it. Positional arguments (%2$d) are only accepted by the _p
  * variants; there every conversion must name its argument.
  *
- * Floating-point digits come from the host (glibc prints the exact decimal expansion); rounding,
- * layout, special values and the locale's decimal point are done here.
+ * Floating-point digits are the exact ones of the binary value (util/decimal_digits.h), as many as the
+ * rounding looks at; rounding, layout, special values and the locale's decimal point are done here.
  *
  * Variadic arguments are walked as the caller laid them out: 8-byte slots on x64; on x86 4 bytes for
  * int and pointers, 8 for 64-bit integers and doubles.
  */
 #include "titania.h"
 #include "crt_locale.h"
+#include "util/decimal_digits.h"
 #include <math.h>
 #include <string>
 #include <vector>
@@ -192,7 +193,7 @@ template <class C> void emit_padded(out_buf<C> &o, const spec &s, const std::bas
     else if (zero_pad) { o.append(prefix); o.put('0', pad); o.append(body); }
     else { o.put(' ', pad); o.append(prefix); o.append(body); }
 }
-template <class C> std::basic_string<C> widen_ascii(const std::string &a) { std::basic_string<C> r; for (char c : a) r.push_back((C)(unsigned char)c); return r; }
+template <class C> std::basic_string<C> widen_ascii(const std::string &a) { return std::basic_string<C>(a.begin(), a.end()); }
 
 /* ---------------------------------------------------------------- integers */
 template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint64_t opt)
@@ -227,63 +228,27 @@ template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint
 }
 
 /* ---------------------------------------------------------------- floating point */
-/* the exact decimal expansion: value = 0.D * 10^(e10 + 1), D without trailing zeros ("0" for zero) */
-struct decimal { std::string d; int e10; };
-/* The digits rounding needs: the first 'want' significant digits exactly, and whether the rest is above,
- * at or below half. Twenty guard digits decide that unless they are all 0 or all 9 (a possible tie, or a
- * carry glibc's own rounding made); then the whole expansion (up to 767 digits) is taken. Printing all
- * 767 digits for every %f cost microseconds per conversion. */
-decimal exact_decimal(double v, int want)
-{
-    decimal r;
-    v = fabs(v);
-    if (v == 0) { r.d = "0"; r.e10 = 0; return r; }
-    char buf[800];
-    if (want < 1) want = 1;
-    int prec = want + 20;
-    if (prec < 767) {
-        snprintf(buf, sizeof buf, "%.*e", prec, v);
-        char *e = strchr(buf, 'e');
-        /* digits: buf[0], then buf[2..e); the guard digits are those after index 'want' */
-        int ndig = 1 + (int)(e - (buf + 2));
-        bool zeros = true, nines = true;
-        for (int i = want; i < ndig; i++) { char c = i == 0 ? buf[0] : buf[1 + i]; if (c != '0') zeros = false; if (c != '9') nines = false; }
-        if (zeros || nines) prec = 767;
-    } else prec = 767;
-    if (prec == 767) snprintf(buf, sizeof buf, "%.767e", v);
-    char *e = strchr(buf, 'e');
-    r.e10 = atoi(e + 1);
-    r.d.push_back(buf[0]);
-    for (char *p = buf + 2; p < e; p++) r.d.push_back(*p);
-    while (r.d.size() > 1 && r.d.back() == '0') r.d.pop_back();
-    return r;
-}
+__thread unsigned digits_worked;   /* msvcrt!TitaniaDecimalDigits: the cost of this thread's %e %f %g, in digits */
 /* round to 'keep' significant digits (keep >= 0; 0 keeps nothing and may round up to a new digit) */
-void round_digits(decimal &x, int keep, bool standard)
+void round_digits(tt_decimal &x, int keep, bool standard)
 {
-    if (keep < 0) { x.d = "0"; return; }
-    if ((size_t)keep >= x.d.size()) return;
-    bool up;
+    if (keep < 0) { x.d[0] = '0'; x.n = 1; return; }
+    if (keep >= x.n) return;
     char c = x.d[keep];
-    if (!standard) up = c >= '5';
-    else if (c != '5') up = c > '5';
-    else {
-        bool rest = false;
-        for (size_t i = keep + 1; i < x.d.size(); i++) if (x.d[i] != '0') { rest = true; break; }
-        up = rest || (keep > 0 && ((x.d[keep - 1] - '0') & 1));
-    }
-    x.d.resize(keep);
+    bool up = c >= '5';
+    if (standard && c == '5' && keep + 1 == x.n) up = keep > 0 && ((x.d[keep - 1] - '0') & 1);   /* a tie: D ends in no zeros */
+    x.n = keep;
     if (up) {
-        int i = keep - 1;
-        while (i >= 0 && x.d[i] == '9') { x.d[i] = '0'; i--; }
-        if (i >= 0) x.d[i]++;
-        else { x.d.insert(x.d.begin(), '1'); x.e10++; }
+        while (x.n > 0 && x.d[x.n - 1] == '9') x.n--;
+        if (x.n) x.d[x.n - 1]++;
+        else { x.d[0] = '1'; x.n = 1; x.e10++; }
+        return;
     }
-    while (x.d.size() > 1 && x.d.back() == '0') x.d.pop_back();
-    if (x.d.empty()) { x.d = "0"; }
+    while (x.n > 1 && x.d[x.n - 1] == '0') x.n--;
+    if (!x.n) { x.d[0] = '0'; x.n = 1; }
 }
-char digit_at(const decimal &x, int exp10) { int i = x.e10 - exp10; return i >= 0 && (size_t)i < x.d.size() ? x.d[i] : '0'; }
-bool is_zero(const decimal &x) { return x.d == "0"; }
+char digit_at(const tt_decimal &x, int exp10) { int i = x.e10 - exp10; return i >= 0 && i < x.n ? x.d[i] : '0'; }
+bool is_zero(const tt_decimal &x) { return x.n == 1 && x.d[0] == '0'; }
 
 /* msvcrt.dll's legacy specials: "1.#INF", "1.#QNAN", "1.#SNAN", "-1.#IND" are a digit string like any
  * other: precision cuts it and the next character rounds the last one ('I' + 1 = 'J') */
@@ -365,18 +330,18 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         return;
     }
     int prec = s.prec >= 0 ? s.prec : 6;
-    int e10 = (int)floor(log10(fabs(v) > 0 ? fabs(v) : 1.0));
-    int want = lc == 'f' ? e10 + 2 + prec : lc == 'e' ? prec + 2 : (prec ? prec : 1) + 1;
-    if (want > 800) want = 800;
-    if ((opt & O_MSVCRT_DLL) && want > 18) want = 18;
-    decimal x = exact_decimal(v, want);
-    if (opt & O_MSVCRT_DLL) round_digits(x, 17, false);   /* msvcrt.dll keeps 17 significant digits */
+    int P = prec ? prec : 1;   /* %g's significant digits */
+    tt_decimal x;
+    /* msvcrt.dll keeps 17 significant digits */
+    tt_decimal_digits(x, v, opt & O_MSVCRT_DLL ? 18 : lc == 'f' ? 0 : lc == 'e' ? prec + 2 : P + 1, lc == 'f' ? prec + 1 : 2000);
+    digits_worked += (unsigned)x.worked;
+    if (opt & O_MSVCRT_DLL) round_digits(x, 17, false);
     auto exp_str = [&](int e) {
         char b[16]; int a = e < 0 ? -e : e;
         snprintf(b, sizeof b, "%c%c%0*d", upper ? 'E' : 'e', e < 0 ? '-' : '+', three ? 3 : 2, a);
         return std::string(b);
     };
-    auto fixed = [&](decimal y, int p, bool strip) {
+    auto fixed = [&](tt_decimal &y, int p, bool strip) {
         round_digits(y, y.e10 + 1 + p, standard);
         std::string r;
         int top = y.e10 > 0 && !is_zero(y) ? y.e10 : 0;
@@ -387,11 +352,11 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         if (!f.empty() || s.hash) r += dp + f;
         return r;
     };
-    auto expo = [&](decimal y, int p, bool strip) {
+    auto expo = [&](tt_decimal &y, int p, bool strip) {
         round_digits(y, p + 1, standard);
         int e = is_zero(y) ? 0 : y.e10;
         std::string r(1, y.d[0]), f;
-        for (int i = 1; i <= p; i++) f.push_back((size_t)i < y.d.size() ? y.d[i] : '0');
+        for (int i = 1; i <= p; i++) f.push_back(i < y.n ? y.d[i] : '0');
         if (strip) while (!f.empty() && f.back() == '0') f.pop_back();
         if (!f.empty() || s.hash) r += dp + f;
         return r + exp_str(e);
@@ -399,9 +364,8 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
     if (lc == 'f') body = fixed(x, prec, false);
     else if (lc == 'e') body = expo(x, prec, false);
     else {   /* %g: the exponent after rounding to P significant digits picks the style */
-        int P = prec ? prec : 1;
-        decimal y = x; round_digits(y, P, standard);
-        int X = is_zero(y) ? 0 : y.e10;
+        round_digits(x, P, standard);   /* the style's own rounding finds these P digits and changes nothing */
+        int X = is_zero(x) ? 0 : x.e10;
         if (X < -4 || X >= P) body = expo(x, P - 1, !s.hash);
         else body = fixed(x, P - 1 - X, !s.hash);
     }
@@ -1036,6 +1000,8 @@ static CDECL int tt__vsnprintf_s_l(char *b, size_t n, size_t c, const char *f, v
 static CDECL int tt__snprintf_s_l(char *b, size_t n, size_t c, const char *f, void *l, ...) { VA_BEGIN(l); int r = tt__vsnprintf_s_l(b, n, c, f, l, args); VA_END(); return r; }
 static CDECL int tt__vsnwprintf_s_l(W *b, size_t n, size_t c, const W *f, void *l, void *a) { return m_secure_count(b, n, c, f, l, a); }
 static CDECL int tt__snwprintf_s_l(W *b, size_t n, size_t c, const W *f, void *l, ...) { VA_BEGIN(l); int r = tt__vsnwprintf_s_l(b, n, c, f, l, args); VA_END(); return r; }
+/* test hook (TITANIA_TEST_HOOKS=1): the digits this thread's conversions have worked out so far */
+static CDECL unsigned tt_TitaniaDecimalDigits(void) { return digits_worked; }
 /* _set_output_format: _TWO_DIGIT_EXPONENT (1) is the only format */
 static CDECL unsigned tt__get_output_format(void) { return __atomic_load_n(&output_format, __ATOMIC_RELAXED); }
 static CDECL unsigned tt__set_output_format(unsigned f) { return __atomic_exchange_n(&output_format, f & 1, __ATOMIC_RELAXED); }
@@ -1069,7 +1035,8 @@ TT_EXPORTS("msvcrt", crt_printf,
     TT_X(vsprintf_s), TT_X(sprintf_s), TT_X(vswprintf_s), TT_X(swprintf_s), TT_X(_vsprintf_s_l), TT_X(_sprintf_s_l), TT_X(_vswprintf_s_l),
     TT_X(_swprintf_s_l), TT_X(_vsprintf_p), TT_X(_sprintf_p), TT_X(_vswprintf_p), TT_X(_swprintf_p), TT_X(_vsprintf_p_l), TT_X(_sprintf_p_l),
     TT_X(_vswprintf_p_l), TT_X(_swprintf_p_l), TT_X(_vsnprintf_s), TT_X(_snprintf_s), TT_X(_vsnwprintf_s), TT_X(_snwprintf_s),
-    TT_X(_vsnprintf_s_l), TT_X(_snprintf_s_l), TT_X(_vsnwprintf_s_l), TT_X(_snwprintf_s_l), TT_X(_get_output_format), TT_X(_set_output_format))
+    TT_X(_vsnprintf_s_l), TT_X(_snprintf_s_l), TT_X(_vsnwprintf_s_l), TT_X(_snwprintf_s_l), TT_X(_get_output_format), TT_X(_set_output_format),
+    TT_X(TitaniaDecimalDigits))
 /* The UCRT has no _snprintf export (its header inlines one over __stdio_common_vsprintf); this is that
  * inline, so a lookup of ucrtbase!_snprintf prints as the UCRT does (two exponent digits, "inf"), not
  * as msvcrt.dll's export in the shared group would */

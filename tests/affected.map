@@ -9290,3 +9290,8 @@ src/process_suspend.cpp        ^test_stack_growth_1440\b
 src/unixlib.dynlist            ^test_stack_growth_1440\b
 src/kernel32_vm.cpp            ^test_stack_growth_1440\b
 tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/util/decimal_digits.h      ^(test_crt_numbers_1440|crtconf|crtext|crt)\b
+src/msvcrt_printf.cpp          ^test_crt_numbers_1440\b
+src/msvcrt.cpp                 ^test_crt_numbers_1440\b
+src/msvcrt_str.cpp             ^test_crt_numbers_1440\b
+tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
