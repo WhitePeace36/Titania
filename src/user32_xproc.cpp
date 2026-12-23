@@ -144,14 +144,14 @@ static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std:
             if (e < 0) mq = NULL;
         }
     }
-    uint64_t start = timeout != XM_NO_TIMEOUT ? tt_tick_ms() : 0;
+    uint64_t start = timeout != XM_NO_TIMEOUT ? awake_ms() : 0;
     int prev = mq ? __atomic_exchange_n(&mq->xwaiting, 1, __ATOMIC_SEQ_CST) : 0;
     bool ok = false;
     for (;;) {
         if (mq && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); __atomic_store_n(&mq->xwaiting, 1, __ATOMIC_SEQ_CST); continue; }
         int to = -1;
         if (timeout != XM_NO_TIMEOUT) {
-            uint64_t el = tt_tick_ms() - start;
+            uint64_t el = awake_ms() - start;
             if (el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); break; }
             uint64_t rem = (uint64_t)timeout - el;
             to = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
@@ -240,7 +240,7 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
      * ERROR_INVALID_WINDOW_HANDLE for a live window): the connection is tried again while the window exists,
      * within the caller's timeout; only an owner that cannot be reached at all (no broker) fails at once */
     int fd = -1, broken = 0;
-    uint64_t t0 = tt_tick_ms();
+    uint64_t t0 = awake_ms();
     for (;;) {
         int err;
         fd = tt_xm_acquire(pid, false, &err);
@@ -251,7 +251,7 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
             continue;
         }
         if ((err != 1460 && err != 1816) || tt_xwin_owner(h, NULL) != pid) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-        if (timeout != XM_NO_TIMEOUT && tt_tick_ms() - t0 >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
+        if (timeout != XM_NO_TIMEOUT && awake_ms() - t0 >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
         usleep(5000);
     }
     bool ok = xm_wait_reply(fd, flags, timeout, rep, out);
@@ -1054,18 +1054,15 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 dde_exec_put(g, orig);
             } else break;
         }
-        /* Titania's internal messages carry function pointers: never from another process */
-        if (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL) { cleanup_dde(); return; }
         /* parameters that point at memory: refused here, too (H1: they arrived with the sender's address) */
         if (pointer_message(q->msg, (WPARAM)q->wp, post_lp)) { cleanup_dde(); r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
         /* a timer procedure from another process is never called: the message is dropped (Windows ignores it) */
         if ((q->msg == WM_TIMER || q->msg == 0x0118 /* WM_SYSTIMER */) && post_lp) { cleanup_dde(); return; }
-        if (!queue_post(w->thread, h, q->msg, (WPARAM)q->wp, post_lp)) { cleanup_dde(); r->status = 1816 /* ERROR_NOT_ENOUGH_QUOTA */; }
+        if (!queue_post_program(w->thread, h, q->msg, (WPARAM)q->wp, post_lp)) { cleanup_dde(); r->status = 1816 /* ERROR_NOT_ENOUGH_QUOTA */; }
         return;
     }
     case XM_NOTIFY: {
         if (n || pointer_message(q->msg, (WPARAM)q->wp, (LPARAM)(intptr_t)(int64_t)q->lp)) { r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
-        if (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL) return;
         tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
         if (!s) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
         s->hwnd = h; s->msg = q->msg; s->from = (uint8_t)(q->from == 1 ? 1 : 2); s->w = (WPARAM)q->wp; s->l = (LPARAM)(intptr_t)(int64_t)q->lp;
@@ -1074,7 +1071,6 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         return;
     }
     case XM_SEND: case XM_CALL: {
-        if (q->op == XM_SEND && (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL)) break;
         if ((q->flags & SMTO_ABORTIFHUNG_) && thread_hung(w->thread)) { r->status = 1460 /* ERROR_TIMEOUT */; return; }
         xm_built b = {};
         if (q->op == XM_CALL) {

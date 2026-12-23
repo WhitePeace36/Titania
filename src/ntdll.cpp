@@ -3831,7 +3831,7 @@ void tt_ntdll_record_proc_start(void)
 }
 static __attribute__((constructor)) void ntdll_record_proc_start(void)
 {
-    /* Early fallback before tt_kuser_init() configures suspend/tick test knobs; avoid touching qpc_thread_floor/suspend_bias. */
+    /* Early fallback before tt_kuser_init() configures suspend/tick test knobs; avoid touching clock_thread_floor/suspend_bias. */
     uint64_t b = tt_boottime_100ns();
     proc_start_intr_100ns = b;
     proc_start_unb_100ns = b;

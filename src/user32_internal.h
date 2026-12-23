@@ -77,9 +77,9 @@ void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, mini
 #define WM_MOUSEHWHEEL 0x020E
 #define WM_MOUSELEAVE 0x02A3
 #define WM_USER 0x0400
-#define TT_WM_CONFIGURE 0x7F01   /* internal: apply a Wayland configure on the owner thread */
-#define TT_WM_CALL 0x7F02        /* internal: wParam(lParam) on the receiving thread (tt_post_thread_call) */
-#define TT_WM_SENT      0x7F02   /* internal: cross-thread SendMessage */
+/* Titania's own messages, known by the QS_INTERNAL_ of their entry: a program's message may have the same number */
+#define TT_WM_CONFIGURE 0x7F01   /* apply a Wayland configure on the owner thread */
+#define TT_WM_CALL 0x7F02        /* wParam(lParam) on the receiving thread (tt_post_thread_call) */
 
 #define WS_CHILD 0x40000000
 #define WS_VISIBLE 0x10000000
@@ -128,8 +128,13 @@ void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, mini
 #define WS_HSCROLL 0x00100000
 #define SWP_NOREDRAW 0x8
 
-#define QMAX 4096
-static_assert((QMAX & (QMAX - 1)) == 0, "QMAX power of two");
+enum { QMIN = 64, QMAX = 32768 };   /* the ring's entries: at first, and what it grows to (doubling) */
+static_assert((QMAX & (QMAX - 1)) == 0 && (QMIN & (QMIN - 1)) == 0, "powers of two");
+/* the posted messages a thread's queue takes from programs, and the places of input beside them (recorded on Windows 11 26100,
+ * questions 220 and 260): neither takes the other's, all input still arrives in a queue full of posted messages */
+enum { QPOST_MAX = 10000, QINPUT_MAX = 10000 };
+enum : UINT { MSG_LAST = 0x1FFFF };   /* the numbers above are refused (recorded, question 261) */
+static_assert(QINPUT_MAX + QPOST_MAX < QMAX);
 typedef struct tt_timer {
     HWND hwnd;
     UINT_PTR id;
@@ -182,22 +187,28 @@ static inline uint16_t input_src_pack(uint8_t dev, uint8_t org)
 {
     return (uint16_t)dev | ((uint16_t)org << 8);
 }
+struct msgq_entry {
+    MSG msg;
+    LPARAM extra;              /* dwExtraInfo for hardware input entries (GetMessageExtraInfo) */
+    alignas(8) uint64_t xc;    /* a key-down's characters for TranslateMessage (key_chars_pack), 0: none */
+    uint32_t pointer_frame_id; /* pointer frameId for QS_POINTER_ entries (0 for non-pointer messages) */
+    uint16_t qs;               /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
+    uint16_t input_src;        /* packed (device | (origin << 8)) (GetCurrentInputMessageSource) */
+    uint8_t hw;                /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
+};
 struct tt_msgq {
     uint32_t qlock;            /* 3-state futex mutex (0=free, 1=held, 2=contended; msgq_lock/unlock) */
-    MSG ring[QMAX];
-    uint8_t hw[QMAX];          /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
-    uint16_t qs[QMAX];         /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
-    uint64_t xc[QMAX];         /* a key-down's characters for TranslateMessage (key_chars_pack), 0: none */
-    uint32_t pointer_frame_id[QMAX]; /* pointer frameId for QS_POINTER_ entries (0 for non-pointer messages) */
-    LPARAM extra[QMAX];        /* dwExtraInfo for hardware input entries (GetMessageExtraInfo) */
-    uint16_t input_src[QMAX];  /* packed (device | (origin << 8)) per slot (GetCurrentInputMessageSource) */
-    int head, tail;
+    int mask;                  /* entries of the ring - 1 */
+    struct msgq_entry *e;      /* the ring (malloc; msgq_grow): only under the lock */
+    int head, tail;            /* (equal: empty; read without the lock, too) */
+    int n_of[14];              /* entries in the ring per QS_* bit (msgq_count) */
     int coalesce_mm_idx;       /* ring slot of last coalescable hardware WM_MOUSEMOVE (-1: none) */
     bool coalesce_mm_peeked;   /* true once PeekMessage(PM_NOREMOVE) exposed coalesce_mm_idx (blocks RIDEV_NOLEGACY drop while keeping coalescing) */
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
-    alignas(8) uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
-    alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (100ns ticks, ~0: none), kept under lock, read without it */
-    alignas(8) uint64_t last_pump_100ns;  /* last queue pump / retrieval timestamp (tt_qpc_fast_100ns, 100 ns ticks) */
+    /* (times: tt_awake_fast_100ns, which stands still while the PC sleeps) */
+    alignas(8) uint64_t timers_seen;      /* timers due before this time were reported in `changed` already */
+    alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (~0: none), kept under lock, read without it */
+    alignas(8) uint64_t last_pump_100ns;  /* last queue pump / retrieval */
     bool quit; int quit_code;
     struct tt_timer_store *timer_store;
     struct tt_paint_dirty *paint_dirty;
@@ -210,7 +221,6 @@ struct tt_msgq {
     tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
     tt_thread *owner;
     int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
-    int internal_pending;      /* count of QS_INTERNAL_ entries currently in the ring (atomic, kept under q->lock) */
     int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
     int xwait_fd1;             /* eventfd + 1 (0: none yet; fd 0 is valid): wakes the thread while it waits for another process's reply */
     int xwaiting;              /* 1 while it does: queue_sent writes xwait_fd */
@@ -238,8 +248,8 @@ typedef struct { POINT ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptM
 typedef struct { HWND hwnd, hwndInsertAfter; int x, y, cx, cy; UINT flags; } WINDOWPOS;
 
 typedef struct { DWORD dwType, dwSize; HANDLE hDevice; WPARAM wParam; union { struct { USHORT usFlags, pad; USHORT usButtonFlags, usButtonData; ULONG ulRawButtons; LONG lLastX, lLastY; ULONG ulExtraInformation; } mouse; struct { USHORT MakeCode, Flags, Reserved, VKey; UINT Message; ULONG ExtraInformation; } kb; } d; } RAWINPUT;
-#define RAW_RING (4 * QMAX)                                 /* divides 1 << 24 */
-static_assert((1u << 24) % RAW_RING == 0, "the sequence numbers wrap with the ring");
+#define RAW_RING 16384                                      /* divides 1 << 24 */
+static_assert((1u << 24) % RAW_RING == 0 && RAW_RING > QINPUT_MAX, "the sequence numbers wrap with the ring; a full queue fits");
 struct raw_route { bool on; DWORD flags; HWND target; };
 #define SMTO_BLOCK_ 0x1
 #define SMTO_ABORTIFHUNG_ 0x2
@@ -282,6 +292,8 @@ extern HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply = false, bool sync
 extern bool tt_vk_window_has_wayland_surface(HWND);
 extern "C" const void *tt_builtin_thunk_target(const void *p);
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC 100 ns timestamp (0 XMM spills) */
+extern "C" WINAPI uint64_t tt_awake_fast_100ns(void); /* the same without the time the PC slept: every time limit and timer here */
+static inline uint64_t awake_ms(void) { return tt_awake_fast_100ns() / 10000; }
 
 namespace tt_user32 {
 extern uint32_t monitor_topology_id;
@@ -429,7 +441,7 @@ void update_pointer_mode(void);   /* the pointer lock and ClipCursor confinement
 void pointer_mode_cache_invalidate_locked(void);   /* caller holds input_state_lock */
 bool pointer_message(UINT m, WPARAM wp, LPARAM lp);
 extern tt_window *pointer_window;
-void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp, uint16_t input_src = 0);
+void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp);
 void post_mouse(tt_window *w, UINT msg, WPARAM extra);
 void post_raw(RAWINPUT *ri, bool remote_fg_consumed = false);
 void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down);
@@ -449,14 +461,18 @@ static inline uint32_t qs_report(uint16_t qs)
 bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint64_t xc = 0, uint16_t input_src = 0);
 struct tt_msgq *queue_of(tt_thread *t);
 WINAPI __attribute__((noinline, cold)) void msgq_lock_slow(uint32_t *lk);
+WINAPI bool msgq_grow(struct tt_msgq *q);
 WINAPI __attribute__((noinline, cold)) void msgq_unlock_wake(uint32_t *lk);
 WINAPI __attribute__((noinline, cold)) void msgq_nosuspend_leave_slow(void);
 WINAPI __attribute__((noinline, cold)) void thread_wake_ms(tt_thread *t);
 WINAPI __attribute__((noinline, cold)) BOOL queue_post_slow_ms(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l);
 void paint_dirty_set(struct tt_msgq *q, tt_window *w, bool dirty);
 void msgq_aux_free(struct tt_msgq *q);
-bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0, uint32_t pointer_frame_id = 0, uint16_t input_src = 0);
+/* program: a program's PostMessage, which counts against QPOST_MAX (false: no room, or the thread ended) */
+bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0, uint32_t pointer_frame_id = 0, uint16_t input_src = 0, bool program = false);
+static inline bool queue_post_program(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l) { return queue_post(t, h, m, w, l, false, 0, 0, 0, 0, true); }
 bool queue_sent(tt_thread *t, tt_sent *s);
+void remove_entry(struct tt_msgq *q, int i);   /* from the ring, under its lock; the others stay in order */
 extern int queues_live;
 bool raw_get(HANDLE h, RAWINPUT *out);
 void raw_invalidate(HANDLE h);
@@ -728,7 +744,8 @@ static inline __attribute__((always_inline)) void msgq_lock(struct tt_msgq *q)
 }
 static inline __attribute__((always_inline)) void msgq_unlock(struct tt_msgq *q)
 {
-    if (__builtin_expect(__atomic_exchange_n(&q->qlock, 0u, __ATOMIC_RELEASE) != 1u, 0))
+    /* (SEQ_CST: a poster looks at msg_waiting next; on x86 any exchange is a full barrier) */
+    if (__builtin_expect(__atomic_exchange_n(&q->qlock, 0u, __ATOMIC_SEQ_CST) != 1u, 0))
         msgq_unlock_wake(&q->qlock);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
@@ -741,6 +758,48 @@ struct msgq_guard {
     msgq_guard(const msgq_guard &) = delete;
     msgq_guard &operator=(const msgq_guard &) = delete;
 };
+/* The ring's entries, under the queue's lock. n_of counts them per QS_* bit, so that no call walks the ring to learn that nothing
+ * of a class is there (QS_POSTED_'s two bits always come together: counted as QS_POSTMESSAGE_). */
+static inline int msgq_n(const struct tt_msgq *q, uint32_t bit) { return __atomic_load_n(&q->n_of[__builtin_ctz(bit)], __ATOMIC_ACQUIRE); }
+static inline void msgq_count(struct tt_msgq *q, uint16_t qs, int d)
+{
+    if (__builtin_expect(qs == QS_POSTED_, 1)) {
+        int *n = &q->n_of[__builtin_ctz(QS_POSTMESSAGE_)];
+        __atomic_store_n(n, *n + d, __ATOMIC_RELEASE);
+        return;
+    }
+    for (unsigned b = qs & ~QS_ALLPOSTMESSAGE_; b; b &= b - 1) {
+        int *n = &q->n_of[__builtin_ctz(b)];
+        __atomic_store_n(n, *n + d, __ATOMIC_RELEASE);
+    }
+}
+static inline int msgq_used(const struct tt_msgq *q) { return (q->tail - q->head) & q->mask; }
+/* room for n more entries of class qs (the ring grows for them). Posted ones (Titania posts the system's past QPOST_MAX) and
+ * Titania's own leave the others' places alone */
+static inline bool msgq_room(struct tt_msgq *q, uint16_t qs, unsigned n = 1)
+{
+    unsigned used = (unsigned)msgq_used(q);
+    int other = (int)used - msgq_n(q, QS_POSTMESSAGE_);
+    if (used + n >= QMAX || (!(qs & QS_POSTED_) && other >= (qs & QS_INTERNAL_ ? QMAX - 1 - QPOST_MAX : QINPUT_MAX))) return false;
+    while (used + n > (unsigned)q->mask) if (!msgq_grow(q)) return false;
+    return true;
+}
+/* takes out every entry i with drop(i), in one pass; the others stay in order. The classes of those that went */
+template <class F> static uint16_t msgq_drop_if(struct tt_msgq *q, F drop)
+{
+    uint16_t gone = 0;
+    int w = q->head, mm = -1;
+    for (int r = q->head; r != q->tail; r = (r + 1) & q->mask) {
+        if (drop(r)) { gone |= q->e[r].qs; msgq_count(q, q->e[r].qs, -1); continue; }
+        if (r == q->coalesce_mm_idx) mm = w;
+        if (w != r) q->e[w] = q->e[r];
+        w = (w + 1) & q->mask;
+    }
+    q->coalesce_mm_idx = mm;
+    if (mm < 0) q->coalesce_mm_peeked = false;
+    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
+    return gone;
+}
 static inline struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 static inline int hwnd_index(HWND h) { return tt_xwin_index(h); }
 /* tt_window_get: inline in the user32 group (PeekMessage, hit-testing and paint call it per window); user32.cpp

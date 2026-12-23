@@ -346,7 +346,7 @@ static void test_buffer(void)
      * whose data was overwritten is gone, never another event's (bug: a 1024-entry ring wrapped and
      * old WM_INPUTs read new data) */
     pump();
-    CHECK(reg(2, RIDEV_NOLEGACY | RIDEV_INPUTSINK, win));          /* only WM_INPUT in the queue (4096 entries) */
+    CHECK(reg(2, RIDEV_NOLEGACY | RIDEV_INPUTSINK, win));          /* only WM_INPUT in the queue */
     for (int i = 0; i < 3000; i++) move(1 + (i & 1), 0, (ULONG_PTR)i);
     UINT got = 0, bad = 0, next = 0;
     for (;;) {
@@ -363,34 +363,38 @@ static void test_buffer(void)
     CHECK(got == 3000 && bad == 0);
     if (got != 3000 || bad) printf("  burst: got %u, out of order %u\n", got, bad);
 
-    /* a UI stall longer than the queue (9000 events, 4096 entries): the queued WM_INPUTs keep their data,
+    /* a UI stall: 9000 events are all kept, each with its data (recorded on Windows 11 26100: this line with got == 9000, x64 and
+     * x86). Longer than the queue (12000 events, 10000 entries): the queued WM_INPUTs keep their data,
      * the moves that found the queue full are added to the newest queued move, so no motion is lost
      * (bug: every dropped event still took a ring entry, overwriting the data of a queued one: after
      * the stall GetRawInputData failed for every queued WM_INPUT and GetRawInputBuffer returned
      * nothing of it) */
-    pump();
-    for (int i = 0; i < 9000; i++) move(1, 0, (ULONG_PTR)i);
-    CHECK(PeekMessageW(&m, win, WM_INPUT, WM_INPUT, PM_NOREMOVE) && m.message == WM_INPUT);
-    sz = sizeof ri; memset(&ri, 0, sizeof ri);
-    CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
-          ri.data.mouse.lLastX == 1 && ri.data.mouse.ulExtraInformation == 0);
-    LONG sum = 0; ULONG last_extra = 0; got = bad = next = 0;
-    for (;;) {
-        size = sizeof buf;
-        UINT c = GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER));
-        if (c == 0 || c == (UINT)-1) break;
-        for (UINT i = 0; i < c; i++) {
-            RAW64 *r = (RAW64 *)(buf + i * MOUSE_BLOCK);
-            if (got && r->data.mouse.ulExtraInformation <= last_extra) bad++;
-            last_extra = r->data.mouse.ulExtraInformation;
-            sum += r->data.mouse.lLastX;
-            got++;
+    for (int longer = 0; longer < 2; longer++) {
+        pump();
+        const int burst = longer ? 12000 : 9000;
+        for (int i = 0; i < burst; i++) move(1, 0, (ULONG_PTR)i);
+        CHECK(PeekMessageW(&m, win, WM_INPUT, WM_INPUT, PM_NOREMOVE) && m.message == WM_INPUT);
+        sz = sizeof ri; memset(&ri, 0, sizeof ri);
+        CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+              ri.data.mouse.lLastX == 1 && ri.data.mouse.ulExtraInformation == 0);
+        LONG sum = 0; ULONG last_extra = 0; got = bad = next = 0;
+        for (;;) {
+            size = sizeof buf;
+            UINT c = GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER));
+            if (c == 0 || c == (UINT)-1) break;
+            for (UINT i = 0; i < c; i++) {
+                RAW64 *r = (RAW64 *)(buf + i * MOUSE_BLOCK);
+                if (got && r->data.mouse.ulExtraInformation <= last_extra) bad++;
+                last_extra = r->data.mouse.ulExtraInformation;
+                sum += r->data.mouse.lLastX;
+                got++;
+            }
         }
+        CHECK(sum == burst && bad == 0 && last_extra == (ULONG)burst - 1 && (longer ? got > 9000 && got <= 10000 : got == 9000));
+        if (sum != burst || bad || last_extra != (ULONG)burst - 1) printf("  stall: %u blocks, sum %ld, last extra %lu, out of order %u\n", got, sum, last_extra, bad);
     }
-    CHECK(sum == 9000 && bad == 0 && last_extra == 8999 && got > 1000 && got < 4096);
-    if (sum != 9000 || bad || last_extra != 8999) printf("  stall: %u blocks, sum %ld, last extra %lu, out of order %u\n", got, sum, last_extra, bad);
     /* a button on a full queue is dropped, but never overwrites queued data */
-    for (int i = 0; i < 5000; i++) move(1, 0, (ULONG_PTR)i);
+    for (int i = 0; i < 12000; i++) move(1, 0, (ULONG_PTR)i);
     mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0); mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
     CHECK(PeekMessageW(&m, win, WM_INPUT, WM_INPUT, PM_NOREMOVE));
     sz = sizeof ri;
@@ -652,8 +656,8 @@ static void test_coalesce(void)
 
     unreg(2);
 
-    /* 6. Queue-overflow hardware WM_MOUSEMOVE eviction: fill the 4095-slot ring with 1 hardware
-     *    WM_MOUSEMOVE + 4094 posted messages, then post WM_USER+77 and verify it is NOT dropped */
+    /* 6. Posted messages cost no input: 1 hardware WM_MOUSEMOVE + 4094 posted messages, then WM_USER+77: nothing is dropped (recorded
+     *    on Windows 11 26100, q1440.unread.the_question.*: the WM_MOUSEMOVE is there behind 10000 posted messages) */
     reset();
     SetCursorPos(origin.x + 20, origin.y + 40);
     pump(); reset();
@@ -663,7 +667,14 @@ static void test_coalesce(void)
     CHECK(posted == 4094);
     CHECK(PostMessageW(win, WM_USER + 77, 0x1234, 0));
     pump();
-    CHECK(n_user77 == 1 && n_move == 0);
+    CHECK(n_user77 == 1 && n_move == 1);
+    /* 7. Overflow of the input's own 10000 places: the hardware WM_MOUSEMOVE goes (inferred), no key does, nor a message posted then */
+    reset();
+    move(1, 0, 0);
+    for (int i = 0; i < 10000; i++) keybd_event('A', 0, i & 1 ? KEYEVENTF_KEYUP : 0, 0);
+    CHECK(PostMessageW(win, WM_USER + 77, 0x1234, 0));
+    pump();
+    CHECK(n_key == 10000 && n_user77 == 1 && n_move == 0);
 }
 
 /* Topic 360 H1: zero-syscall tt_probe_write_range in GetRawInputBuffer — bad/RO/guard pointers

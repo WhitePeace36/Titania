@@ -232,9 +232,9 @@ static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /*
     __atomic_add_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED);
     if (!queue_sent(h->owner, &s->s)) { __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELAXED); free(s); hook_put(h); return 0; }
     int d;
-    uint64_t end = tt_tick_ms() + LL_TIMEOUT_MS;
+    uint64_t end = awake_ms() + LL_TIMEOUT_MS;
     while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {
-        uint64_t now = tt_tick_ms();
+        uint64_t now = awake_ms();
         if (now >= end) break;
         uint64_t ms = end - now;
         if (me) {   /* SendInput: messages sent to this thread are handled meanwhile, as in SendMessage */

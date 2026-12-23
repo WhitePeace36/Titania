@@ -169,23 +169,9 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
             if (q && q != &dead_queue) {
                 msgq_lock(q);
                 int idx = q->coalesce_mm_idx;
-                if (idx >= 0 && idx < QMAX && !q->coalesce_mm_peeked && q->head != q->tail && q->ring[idx].message == WM_MOUSEMOVE) {
-                    int w = q->head;
-                    bool has_mm = false;
-                    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
-                        if (r == idx) continue;
-                        if (q->qs[r] & QS_MOUSEMOVE_) has_mm = true;
-                        if (w != r) {
-                            q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
-                            q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
-                            q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
-                        }
-                        w = (w + 1) % QMAX;
-                    }
-                    q->coalesce_mm_idx = -1;
-                    q->coalesce_mm_peeked = false;
-                    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
-                    if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
+                if (idx >= 0 && !q->coalesce_mm_peeked && q->head != q->tail && q->e[idx].msg.message == WM_MOUSEMOVE) {
+                    msgq_drop_if(q, [&](int r) { return r == idx; });
+                    if (!msgq_n(q, QS_MOUSEMOVE_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
                 }
                 msgq_unlock(q);
             }
@@ -318,7 +304,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }
     NTSTATUS probe_st = 0;
     UINT max = *size, room = max & ~7u, total = 0, next = 0, count = 0;
-    if (room > QMAX * big) room = QMAX * big;                /* more than a full queue never comes */
+    if (room > QINPUT_MAX * big) room = QINPUT_MAX * big;    /* more than a full queue never comes */
     if (data && !tt_probe_write_range(data, room ? room : 1, &probe_st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     if (data && room > rib_cap) {
         UINT cap = room < 4096 ? 4096 : room;
@@ -330,12 +316,10 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     bool found = false;
     msgq_lock(q);
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
-    int w = q->head;
-    int new_mm_idx = -1;
-    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+    msgq_drop_if(q, [&](int r) {
         bool keep = true;
-        if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
-            int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
+        if (q->e[r].msg.message == WM_INPUT && (q->e[r].qs & QS_RAWINPUT_) && !next) {
+            int i = raw_index_locked((uintptr_t)q->e[r].msg.lParam);
             if (!data) {                                     /* the size of the first block only */
                 if (i >= 0) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
             } else if (i < 0) keep = false;                  /* its data is gone: drop it */
@@ -351,21 +335,15 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                     memcpy(o + ohdr, &ri.d, bsize - ohdr);
                     raw_tag[i] = 0;                          /* taken: GetRawInputData no longer finds it */
                     total += (bsize + 7) & ~7u;
-                    time = q->ring[r].time;
+                    time = q->e[r].msg.time;
                     count++;
                     keep = false;
                 }
             }
         }
-        if (keep) {
-            if (r == q->coalesce_mm_idx) new_mm_idx = w;
-            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r]; }
-            w = (w + 1) % QMAX;
-        }
-    }
-    q->coalesce_mm_idx = new_mm_idx;
+        return !keep;
+    });
     pthread_mutex_unlock(&raw_lock);
-    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
     if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
     msgq_unlock(q);
     if (!data) { *size = found ? next : 0; return 0; }
@@ -396,7 +374,7 @@ static WINAPI TT_NOSP UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr
     return get_raw_input_buffer_slow(data, size);
 }
 /* a thread ends (process.cpp, on the thread, after DLL_THREAD_DETACH): its raw input scratch goes, and its
- * message queue when no window of it is left (bug: ~240 KB per thread that ever looked at messages was
+ * message queue when no window of it is left (bug: that of every thread that ever looked at messages was
  * never freed; SDL restarts its raw input thread per relative-mode toggle, review 85). Later posts to the
  * thread fail on the dead queue. Other threads hold a queue while they use it (queue_ref): a retired
  * queue is freed once nobody does, by this or a later thread end. */
@@ -425,6 +403,7 @@ static void free_queue(struct tt_msgq *q)
         x = n;
     }
     if (q->xwait_fd1 > 0) close(q->xwait_fd1 - 1);
+    free(q->e);
     free(q);
     __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
 }
@@ -543,6 +522,8 @@ static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n,
     }
     return -1;
 }
+/* the PC "slept" ms now (a TITANIA_TEST_SUSPEND_OFFSET_MS the test sets off itself, once everything waits) */
+static WINAPI BOOL tt_TitaniaTestSlept(int ms) { if (!test_hooks_on()) return FALSE; __atomic_store_n(&tt_suspend_test_ms, ms, __ATOMIC_RELAXED); return TRUE; }
 static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic_load_n(&queues_live, __ATOMIC_RELAXED) : -1; }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
 /* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
@@ -1139,7 +1120,7 @@ static WINAPI BOOL tt_BlockInput(BOOL b)
     return TRUE;
 }
 
-TT_EXPORTS("user32", user32_testhooks_rawinput, TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest))
+TT_EXPORTS("user32", user32_testhooks_rawinput, TT_X(TitaniaTestQueues), TT_X(TitaniaTestSlept), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest))
 TT_EXPORTS("user32", user32_rawinput, TT_X(RegisterRawInputDevices), TT_X(GetRawInputData), TT_X(GetRawInputBuffer), TT_X(GetRawInputDeviceList),
     TT_X(GetRawInputDeviceInfoW), TT_X(GetRawInputDeviceInfoA), TT_X(GetRegisteredRawInputDevices), TT_X(DefRawInputProc), TT_X(TrackMouseEvent),
     TT_X(GetDoubleClickTime), TT_X(SwapMouseButton), TT_X(mouse_event), TT_X(keybd_event), TT_X(SendInput), TT_X(BlockInput))

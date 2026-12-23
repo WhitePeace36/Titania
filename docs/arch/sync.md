@@ -74,6 +74,7 @@ Which host clock serves which Windows clock (`include/titania.h`, `src/kuser.cpp
 | `KUSER_SHARED_DATA` InterruptTimeBias | CLOCK_BOOTTIME - CLOCK_MONOTONIC | it *is* the suspended time |
 | QueryPerformanceCounter, Nt/RtlQueryPerformanceCounter (10 MHz), and every QPC value an API hands out: `DWM_TIMING_INFO` qpcVBlank/qpcCompose, `VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR` timestamps, IAudioClock/IAudioCaptureClient QPC positions, MFGetSystemTime and the presentation clock's system time, Windows.Gaming.Input reading time stamps | CLOCK_BOOTTIME (vDSO), 100 ns | yes, as on Windows |
 | relative waits, `Sleep`, relative waitable timers, `timeSetEvent` periods | CLOCK_MONOTONIC | no, as Windows 8+ timeouts |
+| user32's `SetTimer`, `SendMessageTimeout`, `MsgWaitForMultipleObjects`, low-level hook time limit, `IsHungAppWindow` (`tt_awake_fast_100ns`: QPC's TSC reading with CLOCK_MONOTONIC's anchor) | CLOCK_MONOTONIC | no (inferred from the waits: no recording of a Windows PC that slept) |
 | GetSystemTime*, absolute waitable timers | CLOCK_REALTIME | wall clock |
 
 After a suspend of N seconds GetTickCount, the interrupt time and QPC have all advanced by N s
@@ -125,8 +126,8 @@ for a second (it recalibrates in the first frame after every resume). What follo
 - Code that needs a QPC value *now* reads `tt_qpc_100ns()`; code that needs a deadline or an
   interval reads CLOCK_MONOTONIC and never mixes the two.
 
-`TITANIA_TEST_SUSPEND_OFFSET_MS=N` (or `N@T`: the gap appears T ms after the start) simulates a
-suspend of N ms and 51 ns for the tests; `-N` puts CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC, as a
+`TITANIA_TEST_SUSPEND_OFFSET_MS=N` (or `N@T`: the gap appears T ms after the start; user32's test hook
+`TitaniaTestSlept(N)` makes it when the test is ready) simulates a suspend of N ms and 51 ns for the tests; `-N` puts CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC, as a
 time namespace can (the difference keeps its sign in conversions; only the page's unsigned
 InterruptTimeBias is clamped to 0) (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
 N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).

@@ -1365,7 +1365,7 @@ static std::unordered_map<HWND, std::vector<shcn_reg>> shcn_by_hwnd;
 static std::unordered_map<ULONG, HWND> shcn_id_hwnd;
 static uint32_t shcn_count = 0;
 static ULONG shcn_next_id = 1;
-static constexpr size_t SHCN_RING_SIZE = 8192;   /* > 2 * QMAX (4096): live queued messages cannot be evicted */
+static constexpr size_t SHCN_RING_SIZE = 20480;   /* > 2 * the messages a queue takes (user32_internal.h, QPOST_MAX): live queued messages cannot be evicted */
 static shcn_async_pkt *shcn_ring[SHCN_RING_SIZE];
 static size_t shcn_ring_head = 0;
 

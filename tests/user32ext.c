@@ -1162,7 +1162,29 @@ static void test_touch_pointer(void)
             TOUCHINPUT ti_check;
             memset(&ti_check, 0, sizeof ti_check);
             CHECK(GetTouchInputInfo(ht_live, 1, &ti_check, sizeof ti_check) && ti_check.dwID == 45);
+            /* Posted messages take no place of the input: fill that part, too. Every WM_TOUCH that waits keeps its handle (bug: all
+             * but the last 64 were closed), and the posts that fail (more than handles are kept) push none out */
+            int refused = 0, waiting = 0, dead = 0;
+            for (int i = 0; i < 20000; i++) if (!pInjectTouch(1, &tl)) refused++;
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_TOUCH) { waiting++; if (!CloseTouchInputHandle((HTOUCHINPUT)m.lParam)) dead++; }
+            }
+            CHECK(refused == 0 && waiting == 5000 && dead == 0);   /* 10000 places for input (question 260); a touch takes two, WM_POINTERUPDATE and WM_TOUCH */
+            memset(&ti_check, 0, sizeof ti_check);
+            CHECK(GetTouchInputInfo(ht_live, 1, &ti_check, sizeof ti_check) && ti_check.dwID == 45);
             CHECK(CloseTouchInputHandle(ht_live));
+
+            /* A program that closes none: the oldest handles go, never one just made (bug: after 65536 touches the numbers came
+             * again, and the newest handle was taken for the oldest) */
+            HTOUCHINPUT newest = NULL;
+            int touches = 0, lost = 0;
+            for (int i = 0; i < 70000; i++) {
+                pInjectTouch(1, &tl);
+                while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) if (m.message == WM_TOUCH) { newest = (HTOUCHINPUT)m.lParam; touches++; }
+                if (!GetTouchInputInfo(newest, 1, &ti_check, sizeof ti_check)) lost++;
+            }
+            if (lost) printf("  %d of %d touches without data\n", lost, touches);
+            CHECK(touches == 70000 && lost == 0);
 
             /* Injecting toward a destroyed touch window also does not leak or crash */
             HWND tw_gone = CreateWindowW(L"TitaniaPtrTestWnd", L"gone", WS_POPUP | WS_VISIBLE, 600, 100, 50, 50, NULL, NULL, pwc.hInstance, NULL);

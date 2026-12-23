@@ -9594,3 +9594,16 @@ src/kernel32_ext.cpp          ^test_kernel_loader_1440\b
 src/kernel32_p3_ext.cpp       ^test_kernel_loader_1440\b
 src/spawn.cpp                 ^test_kernel_loader_1440\b
 tests/test_kernel_loader_1440.c ^test_kernel_loader_1440\b
+# test_message_queue_1440: the ring's counters and places, posted messages against input, and one clock without the PC's sleep
+src/user32.cpp                 ^test_message_queue_1440\b
+src/user32_msg.cpp             ^test_message_queue_1440\b
+src/user32_events.cpp          ^test_message_queue_1440\b
+src/user32_internal.h          ^test_message_queue_1440\b
+src/user32_xlate.cpp           ^test_message_queue_1440\b
+src/user32_xproc.cpp           ^test_message_queue_1440\b
+src/user32_hooks.cpp           ^test_message_queue_1440\b
+src/user32_rawinput.cpp        ^test_message_queue_1440\b
+src/user32_pointer.cpp         ^test_message_queue_1440\b
+src/user32_misc.cpp            ^test_message_queue_1440\b
+src/kuser.cpp                  ^test_message_queue_1440\b
+tests/test_message_queue_1440.c ^test_message_queue_1440\b

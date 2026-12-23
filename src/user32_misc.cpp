@@ -1156,7 +1156,7 @@ static WINAPI BOOL tt_IsHungAppWindow(HWND h)
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return FALSE;
     uint64_t last = __atomic_load_n(&q->last_pump_100ns, __ATOMIC_ACQUIRE);
-    uint64_t now = tt_qpc_fast_100ns();
+    uint64_t now = tt_awake_fast_100ns();
     return last && now > last && (now - last) >= 50000000ull;   /* Windows' 5-second hung-app threshold */
 }
 static WINAPI UINT tt_GetCurrentMonitorTopologyId(void)
@@ -2374,8 +2374,8 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             struct tt_msgq *q = my_queue();
             if (q && q != &dead_queue) {
                 msgq_lock(q);
-                if (q->coalesce_mm_idx >= 0 && q->coalesce_mm_idx < QMAX &&
-                    q->ring[q->coalesce_mm_idx].message == WM_MOUSEMOVE) {
+                if (q->coalesce_mm_idx >= 0 &&
+                    q->e[q->coalesce_mm_idx].msg.message == WM_MOUSEMOVE) {
                     q->coalesce_mm_peeked = true;
                     __atomic_or_fetch(&q->changed, (uint32_t)QS_MOUSEMOVE_, __ATOMIC_RELEASE);
                 }

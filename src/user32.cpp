@@ -17,13 +17,14 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
 {
     if (!t) return &dead_queue;
     if (!__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE)) {
-        struct tt_msgq *q = ((tt_msgq*)calloc(1, sizeof *q));
-        if (!q) return &dead_queue;
+        struct tt_msgq *q = (tt_msgq *)calloc(1, sizeof *q);
+        if (!q || !(q->e = (msgq_entry *)malloc(QMIN * sizeof *q->e))) { free(q); return &dead_queue; }
+        q->mask = QMIN - 1;
         q->owner = t;
         q->coalesce_mm_idx = -1;
         q->coalesce_mm_peeked = false;
         q->earliest_due = ~0ull;
-        q->last_pump_100ns = tt_qpc_fast_100ns();
+        q->last_pump_100ns = tt_awake_fast_100ns();
         for (int i = 0; i < 256; i++) {
             q->sync_key_seq[i] = __atomic_load_n(&key_async_seq[i], __ATOMIC_ACQUIRE);
             q->sync_keys[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
@@ -32,10 +33,28 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
          * pins its thread. A late tt_thread_wake(q->owner) by a queue_ref holder of a retired queue lands on
          * type-stable tt_thread memory, process.cpp tt_thread_unref. Lookups of another thread's queue name a thread
          * that is pinned (a window's, a SendMessage sender's) or referenced (PostThreadMessageW).) */
-        if (!__sync_bool_compare_and_swap(&t->msgq, NULL, q)) free(q);
+        if (!__sync_bool_compare_and_swap(&t->msgq, NULL, q)) { free(q->e); free(q); }
         else __atomic_add_fetch(&queues_live, 1, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);   /* after queue_ref's q_lookups count */
+}
+/* (under the lock) false: no memory. head stays and tail is stored once: whoever compares them without the lock never sees an empty
+ * queue meanwhile */
+WINAPI __attribute__((noinline, cold)) bool tt_user32::msgq_grow(struct tt_msgq *q)
+{
+    int cap = q->mask + 1;
+    msgq_entry *n = (msgq_entry *)malloc(2 * (size_t)cap * sizeof *n);
+    if (!n) return false;
+    memcpy(n, q->e, (size_t)cap * sizeof *n);
+    if (q->tail < q->head) {   /* what stood at the start goes on behind the old end */
+        memcpy(n + cap, q->e, (size_t)q->tail * sizeof *n);
+        if (q->coalesce_mm_idx >= 0 && q->coalesce_mm_idx < q->tail) q->coalesce_mm_idx += cap;
+        __atomic_store_n(&q->tail, q->tail + cap, __ATOMIC_RELEASE);
+    }
+    free(q->e);
+    q->e = n;
+    q->mask = 2 * cap - 1;
+    return true;
 }
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *lk)
 {
@@ -66,7 +85,10 @@ WINAPI __attribute__((noinline, cold)) void tt_user32::thread_wake_ms(tt_thread 
 }
 WINAPI __attribute__((noinline, cold)) BOOL tt_user32::queue_post_slow_ms(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    return queue_post(t, h, m, w, l) ? TRUE : FALSE;
+    if (queue_post_program(t, h, m, w, l)) return TRUE;
+    tt_set_last_error(__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) != &dead_queue ? 1816 /* ERROR_NOT_ENOUGH_QUOTA */ :
+                      h ? ERROR_INVALID_WINDOW_HANDLE : 1444 /* ERROR_INVALID_THREAD_ID: it ended */);
+    return FALSE;
 }
 /* Another thread's queue, held while in use: the thread may end meanwhile and retire its queue
  * (tt_user_thread_exit), which is freed only once no lookup is in progress and nobody holds it, a
@@ -74,7 +96,7 @@ WINAPI __attribute__((noinline, cold)) BOOL tt_user32::queue_post_slow_ms(tt_thr
  * lookup and the lock for longer wrote into freed memory). q_lookups covers the few instructions
  * between loading t->msgq and counting a user. An ended thread's queue is dead_queue: the
  * lookup never makes one for it (a SendMessageCallback reply or a post racing the end of a thread
- * that never had a queue allocated ~240 KB nothing freed). */
+ * that never had a queue allocated one nothing freed). */
 int tt_user32::q_lookups __attribute__((aligned(64)));   /* its own cache line: every poster to another thread writes it */
 static char q_lookups_pad[64 - sizeof(int)] __attribute__((unused));
 
@@ -130,16 +152,17 @@ bool tt_user32::key_class(uint16_t qs, UINT msg)
     if (qs & QS_POSTED_) return msg >= 0x0100 && msg <= 0x0109;   /* WM_KEYFIRST..WM_KEYLAST */
     return (qs & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0;
 }
-bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint16_t qs, uint64_t xc, uint32_t pointer_frame_id, uint16_t input_src)
+bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint16_t qs, uint64_t xc, uint32_t pointer_frame_id, uint16_t input_src, bool program)
 {
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return false;   /* the thread ended */
-    if (!qs) qs = m == TT_WM_CONFIGURE || m == TT_WM_CALL ? QS_INTERNAL_ : m == 0x0312 /* WM_HOTKEY */ ? QS_POSTED_ | QS_HOTKEY_ : QS_POSTED_;
+    if (!qs) qs = m == 0x0312 /* WM_HOTKEY */ ? QS_POSTED_ | QS_HOTKEY_ : QS_POSTED_;
     /* `changed` is set only once the entry is in: a PeekMessage that clears it afterwards finds the
      * entry (bug: set first, a PeekMessage in between cleared it, missed the entry, and a following
      * MsgWaitForMultipleObjects slept through the message) */
     msgq_lock(q);
+    if (program && msgq_n(q, QS_POSTMESSAGE_) >= QPOST_MAX) { msgq_unlock(q); return false; }
     /* Coalesce hardware WM_MOUSEMOVE in O(1) via cached q->coalesce_mm_idx (updating in place
      * without scanning or shifting queued QS_RAWINPUT_ entries), and coalesce WM_MOUSEWHEEL /
      * WM_MOUSEHWHEEL in place across skippable entries (QS_RAWINPUT_, QS_INTERNAL_, non-input
@@ -148,14 +171,14 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     if (q->tail != q->head && m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_) {
         int idx = q->coalesce_mm_idx;
         if (idx >= 0) {
-            if (q->ring[idx].hwnd == h && q->hw[idx] == hw) {
-                q->ring[idx] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
-                q->hw[idx] = hw;
-                q->qs[idx] = qs;
-                q->xc[idx] = xc;
-                q->pointer_frame_id[idx] = pointer_frame_id;
-                q->extra[idx] = in_send_input ? (LPARAM)injected_extra : 0;
-                q->input_src[idx] = input_src;
+            if (q->e[idx].msg.hwnd == h && q->e[idx].hw == hw) {
+                q->e[idx].msg = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
+                q->e[idx].hw = hw;
+                q->e[idx].qs = qs;
+                q->e[idx].xc = xc;
+                q->e[idx].pointer_frame_id = pointer_frame_id;
+                q->e[idx].extra = in_send_input ? (LPARAM)injected_extra : 0;
+                q->e[idx].input_src = input_src;
                 uint32_t bit = qs_report(qs);
                 uint32_t prev_changed = __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
                 msgq_unlock(q);
@@ -166,15 +189,15 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             q->coalesce_mm_idx = -1;
             q->coalesce_mm_peeked = false;
         }
-    } else if (q->tail != q->head && (m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && qs == QS_MOUSEBUTTON_) {
-        int last = (q->tail + QMAX - 1) % QMAX;
+    } else if (msgq_n(q, QS_MOUSEBUTTON_) && (m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && qs == QS_MOUSEBUTTON_) {
+        int last = (q->tail - 1) & q->mask;
         int match = -1;
         WPARAM merged_w = w;
-        for (int i = last; ; i = (i + QMAX - 1) % QMAX) {
-            const MSG &em = q->ring[i];
-            uint16_t c = q->qs[i];
+        for (int i = last; ; i = (i - 1) & q->mask) {
+            const MSG &em = q->e[i].msg;
+            uint16_t c = q->e[i].qs;
             if (em.message == m && c == QS_MOUSEBUTTON_) {
-                if (em.hwnd == h && q->hw[i] == hw && (em.wParam & 0xFFFF) == (w & 0xFFFF)) {
+                if (em.hwnd == h && q->e[i].hw == hw && (em.wParam & 0xFFFF) == (w & 0xFFFF)) {
                     int sum = (int)(int16_t)HIWORD_(em.wParam) + (int)(int16_t)HIWORD_(w);
                     if (sum != 0 && sum >= INT16_MIN && sum <= INT16_MAX) {
                         merged_w = (w & 0xFFFF) | ((WPARAM)(uint16_t)(int16_t)sum << 16);
@@ -188,13 +211,13 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             if (!can_skip || i == q->head) break;
         }
         if (match >= 0) {
-            q->ring[match] = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_get() };
-            q->hw[match] = hw;
-            q->qs[match] = qs;
-            q->xc[match] = xc;
-            q->pointer_frame_id[match] = pointer_frame_id;
-            q->extra[match] = in_send_input ? (LPARAM)injected_extra : 0;
-            q->input_src[match] = input_src;
+            q->e[match].msg = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_get() };
+            q->e[match].hw = hw;
+            q->e[match].qs = qs;
+            q->e[match].xc = xc;
+            q->e[match].pointer_frame_id = pointer_frame_id;
+            q->e[match].extra = in_send_input ? (LPARAM)injected_extra : 0;
+            q->e[match].input_src = input_src;
             q->coalesce_mm_idx = -1;
             q->coalesce_mm_peeked = false;
             uint32_t bit = qs_report(qs);
@@ -204,49 +227,29 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             return true;
         }
     }
-    int next = (q->tail + 1) % QMAX;
-    if (next == q->head) {
-        /* overflow coalescing: drop the oldest hardware WM_MOUSEMOVE to make room during input floods */
-        int drop_idx = -1;
-        for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
-            if (q->ring[i].message == WM_MOUSEMOVE && q->qs[i] == QS_MOUSEMOVE_) { drop_idx = i; break; }
-        }
-        if (drop_idx < 0) {
+    /* overflow coalescing: drop the oldest hardware WM_MOUSEMOVE to make room during input floods */
+    if (!msgq_room(q, qs)) {
+        int i = msgq_n(q, QS_MOUSEMOVE_) ? q->head : q->tail;
+        while (i != q->tail && !(q->e[i].msg.message == WM_MOUSEMOVE && q->e[i].qs == QS_MOUSEMOVE_)) i = (i + 1) & q->mask;
+        if (i != q->tail) {
+            remove_entry(q, i);
+            if (qs != QS_MOUSEMOVE_ && !msgq_n(q, QS_MOUSEMOVE_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
+        } else {
             msgq_unlock(q);
+            if (in_send_input) tt_set_last_error(1816 /* ERROR_NOT_ENOUGH_QUOTA: SendInput counts the event all the same (question 260) */);
             TT_FIXME("message queue overflow\n");
             return false;
         }
-        for (int j = drop_idx; j != q->head; ) {
-            int p = (j + QMAX - 1) % QMAX;
-            q->ring[j] = q->ring[p];
-            q->hw[j] = q->hw[p];
-            q->qs[j] = q->qs[p];
-            q->xc[j] = q->xc[p];
-            q->pointer_frame_id[j] = q->pointer_frame_id[p];
-            q->extra[j] = q->extra[p];
-            q->input_src[j] = q->input_src[p];
-            j = p;
-        }
-        int new_head = (q->head + 1) % QMAX;
-        q->coalesce_mm_idx = -1;
-        q->coalesce_mm_peeked = false;
-        __atomic_store_n(&q->head, new_head, __ATOMIC_RELEASE);
-        if (qs != QS_MOUSEMOVE_) {
-            bool has_mm = false;
-            for (int j = new_head; j != q->tail; j = (j + 1) % QMAX)
-                if (q->qs[j] & QS_MOUSEMOVE_) { has_mm = true; break; }
-            if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
-        }
     }
     int slot = q->tail;
-    q->ring[slot] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
-    q->hw[slot] = hw;
-    q->qs[slot] = qs;
-    if (qs & QS_INTERNAL_) __atomic_add_fetch(&q->internal_pending, 1, __ATOMIC_RELEASE);
-    q->xc[slot] = xc;
-    q->pointer_frame_id[slot] = pointer_frame_id;
-    q->extra[slot] = (in_send_input && !(qs & (QS_POSTED_ | QS_INTERNAL_))) ? (LPARAM)injected_extra : 0;
-    q->input_src[slot] = input_src;
+    q->e[slot].msg = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
+    q->e[slot].hw = hw;
+    q->e[slot].qs = qs;
+    msgq_count(q, qs, 1);
+    q->e[slot].xc = xc;
+    q->e[slot].pointer_frame_id = pointer_frame_id;
+    q->e[slot].extra = (in_send_input && !(qs & (QS_POSTED_ | QS_INTERNAL_))) ? (LPARAM)injected_extra : 0;
+    q->e[slot].input_src = input_src;
     if (m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_) {
         q->coalesce_mm_idx = slot;
         q->coalesce_mm_peeked = false;
@@ -255,7 +258,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
                         ((qs & QS_POSTED_) != 0 && !(qs & (QS_KEY_ | QS_MOUSEBUTTON_ | QS_MOUSEMOVE_ | QS_TOUCH_ | QS_POINTER_)));
         if (!can_skip) { q->coalesce_mm_idx = -1; q->coalesce_mm_peeked = false; }
     }
-    __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
+    __atomic_store_n(&q->tail, (slot + 1) & q->mask, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     msgq_unlock(q);
     tt_thread_wake_msg(t);
@@ -296,7 +299,14 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
             }
         }
     }
-    return queue_post(t, h, m, w, l, hw, qs, xc, 0, input_src);
+    if (queue_post(t, h, m, w, l, hw, qs, xc, 0, input_src)) return true;
+    /* lost: no message will bring the thread's key state up to date, so GetKeyState asks for it again (bug: a key whose WM_KEYUP
+     * found no room stayed down until it was pressed again) */
+    if (qs == QS_KEY_) {
+        queue_ref qr(t);
+        if (qr.q && qr.q != &dead_queue) for (auto &seq : qr.q->sync_key_seq) __atomic_store_n(&seq, 0, __ATOMIC_RELEASE);
+    }
+    return false;
 }
 
 /* ------------------------------------------------------------------ window table */

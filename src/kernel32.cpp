@@ -148,21 +148,24 @@ DWORD tt_set_last_nt_error(NTSTATUS s)
 typedef struct { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
 
 static uint64_t now_filetime(void) { return tt_now_ft100(); }
+extern uint64_t tt_qpc_tsc_mono0_ns;   /* kuser.cpp */
 #define TT_K32_NOSP __attribute__((no_stack_protector))
 #define TT_K32_AI inline __attribute__((always_inline))
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_awake_100ns_slow(void) { return tt_monotonic_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void) { return now_filetime(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_interrupt_time_precise_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 
 /* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
  * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. */
-static __thread uint64_t qpc_thread_floor;
+static __thread uint64_t clock_thread_floor[2];
 
 /* Lock-free ms_abi leaf invariant-TSC QPC (10 MHz, 100 ns ticks), synced every 1 ms by kuser.cpp.
  * Zero XMM6-15 spills, zero SysV calls, zero vDSO calls on the fast path; falls back to CLOCK_BOOTTIME
- * on non-invariant/non-tsc clocksource, before calibration, during suspend tests, or out-of-window dtsc. */
-static TT_K32_AI uint64_t qpc_fast_100ns(void)
+ * on non-invariant/non-tsc clocksource, before calibration, during suspend tests, or out-of-window dtsc.
+ * awake: without the time the PC slept (CLOCK_MONOTONIC), from the same TSC reading. */
+template <bool awake> static TT_K32_AI uint64_t clock_fast_100ns(void)
 {
     uint64_t v = 0;
 #ifdef __x86_64__
@@ -180,14 +183,14 @@ static TT_K32_AI uint64_t qpc_fast_100ns(void)
             __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
             uint64_t tsc = ((uint64_t)hi << 32) | lo;
             uint64_t tsc0 = __atomic_load_n(&tt_qpc_tsc_state.tsc0, __ATOMIC_RELAXED);
-            uint64_t boot0_ns = __atomic_load_n(&tt_qpc_tsc_state.boot0_ns, __ATOMIC_RELAXED);
+            uint64_t t0_ns = __atomic_load_n(awake ? &tt_qpc_tsc_mono0_ns : &tt_qpc_tsc_state.boot0_ns, __ATOMIC_RELAXED);
             uint64_t mul_ns = __atomic_load_n(&tt_qpc_tsc_state.mul_ns, __ATOMIC_RELAXED);
             uint64_t max_dtsc = __atomic_load_n(&tt_qpc_tsc_state.max_dtsc, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
                 uint64_t dtsc = tsc - tsc0;
                 if (__builtin_expect(dtsc <= max_dtsc, 1)) {
-                    v = (boot0_ns + (uint64_t)(((__uint128_t)dtsc * mul_ns) >> 32)) / 100;
+                    v = (t0_ns + (uint64_t)(((__uint128_t)dtsc * mul_ns) >> 32)) / 100;
                     goto clamp;
                 }
                 break;
@@ -195,18 +198,20 @@ static TT_K32_AI uint64_t qpc_fast_100ns(void)
         }
     }
 #endif
-    v = ms_qpc_100ns_slow();
+    v = awake ? ms_awake_100ns_slow() : ms_qpc_100ns_slow();
 #ifdef __x86_64__
 clamp:
 #endif
-    uint64_t prev = qpc_thread_floor;
+    uint64_t prev = clock_thread_floor[awake];
     if (__builtin_expect(v < prev, 0)) v = prev;
-    else qpc_thread_floor = v;
+    else clock_thread_floor[awake] = v;
     return v;
 }
+static TT_K32_AI uint64_t qpc_fast_100ns(void) { return clock_fast_100ns<false>(); }
 /* Direct leaf WINAPI entry point shared with src/rtl_sync.cpp so RtlQueryPerformanceCounter,
  * QueryPerformanceCounter, and NtQueryPerformanceCounter enforce one per-thread monotonic floor. */
 extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast_100ns(); }
+extern "C" WINAPI TT_K32_NOSP uint64_t tt_awake_fast_100ns(void) { return clock_fast_100ns<true>(); }   /* user32's timers and time limits */
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
  * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount
  * and the interrupt time across a suspend. Only the unbiased interrupt time leaves the suspended time out. */

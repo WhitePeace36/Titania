@@ -55,8 +55,8 @@
   drops the legacy mouse/keyboard messages, `RIDEV_DEVNOTIFY` posts `WM_INPUT_DEVICE_CHANGE`
   arrivals and (controllers) later arrivals/removals, `RIDEV_PAGEONLY`/`RIDEV_EXCLUDE` select usages, and without the foreground only
   `RIDEV_(EX)INPUTSINK` registrations get input (`RIM_INPUTSINK`); the foreground is the compositor's
-  keyboard focus. A `WM_INPUT` gets its ring entry only once it is queued; on a full queue relative
-  moves are added to the newest queued move. `GetRawInputBuffer` takes the
+  keyboard focus. A `WM_INPUT` gets its ring entry only once it is queued; when the input's
+  10000 places are nearly full, relative moves are added to the newest queued move (inferred; Windows keeps 9000 apart, recorded). `GetRawInputBuffer` takes the
   thread's `WM_INPUT` messages out of its queue as 64-bit blocks (also for 32-bit processes, which
   are WOW64 ones); `HRAWINPUT`s carry a sequence number, so a taken or overwritten one is invalid.
   **Mouse-look:** Wayland clients can't warp the pointer, so when an app hides the cursor
@@ -64,6 +64,14 @@
   driven by relative motion. `GetCursorPos`/`SetCursorPos` stay consistent.
   `ClipCursor` with a visible cursor uses `zwp_confined_pointer`. Mouse-move coalescing
   matches Windows.
+- **Message queue** (`struct tt_msgq`, `user32_internal.h`). A program can have 10000 posted messages waiting per thread
+  (`QPOST_MAX`, recorded on Windows 11: then 0 with `ERROR_NOT_ENOUGH_QUOTA`); input has 10000 places of its own (`QINPUT_MAX`,
+  recorded: `SendInput` counts an event past them all the same, with last error 1816), so neither pushes the other out. While 10000 posted
+  messages wait, `WM_HOTKEY` and `TranslateMessage`'s `WM_CHAR` are lost and no `WM_TIMER` comes, however it is asked for (recorded). A
+  message number above 1FFFF is refused with error 87 (`MSG_LAST`, recorded; `CallWindowProc` passes it on). `n_of` counts the entries per `QS_*` bit: no call walks the ring to learn that nothing of a
+  class is there. The ring starts with 64 entries (`QMIN`) and doubles under the queue's lock, up to `QMAX`: a thread that keeps up
+  with its messages has 4 to 5 KB of it. Titania's own messages are known by their entry's `QS_INTERNAL_`, never by the number: 7F01 and 7F02
+  belong to programs. A `SetTimer`'s next tick is a period after the last one was due (recorded: the due times stay on a grid).
 - **Monitors.** `wl_output` + `xdg_output` (logical position/size). The primary monitor is
   normalized to virtual-desktop origin (0,0), as Windows guarantees.
 
