@@ -7,6 +7,7 @@
 # SIO_ADDRESS_LIST_CHANGE, NotifyIpInterfaceChange and the NLM events (an STA's on its thread). The host's network is not touched. A SKIP line where an
 # unprivileged network namespace or veth is not available.
 # tests/netcarrier.sh build-dir. Prints NETCARRIER OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

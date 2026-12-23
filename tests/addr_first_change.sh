@@ -2,6 +2,7 @@
 # tests/test_small_batch1_1440.c, part addr: in an unprivileged network namespace an address is added right after the
 # program's first NotifyAddrChange returned, while the runtime's monitor thread is held at its start.
 # tests/addr_first_change.sh build-dir. Prints TEST_SMALL_BATCH1_1440 OK. The host's network is not touched.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=$(cd "${1:-build}" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/addrfirst.XXXXXX") || exit 1

@@ -5,12 +5,12 @@ Differential Runner & Step Shrinker for Phase 7.2 Stateful Sequence Fuzzers.
 Modes:
   1. Self-determinism check:
        diff_run.py --exe build/tests/test_p7f1_seq_fuzz_core_1440.exe \
-                   --runner build/titania --bwrap --check-determinism --seeds 8 --steps 32
+                   --runner build/titania --check-determinism --seeds 8 --steps 32
   2. Capture baseline trace (e.g., on real Windows 11 10.0.26100 or x86_64):
        diff_run.py --exe test_p7f1_seq_fuzz_core_1440.exe --save-baseline win11.tsv
   3. Differential compare against baseline (+ optional automatic step shrinker):
        diff_run.py --exe build/tests/test_p7f1_seq_fuzz_core_1440.exe \
-                   --runner build/titania --bwrap --baseline win11.tsv --shrink
+                   --runner build/titania --baseline win11.tsv --shrink
   4. Offline trace compare:
        diff_run.py --compare trace_a.tsv trace_b.tsv
 """
@@ -61,24 +61,9 @@ def parse_trace_lines(text: str) -> List[TraceRecord]:
 
 def build_cmd(args: argparse.Namespace, extra_exe_args: List[str]) -> List[str]:
     cmd: List[str] = []
-    if args.bwrap:
-        cmd.extend([
-            "bwrap",
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
-            "--tmpfs", "/dev/shm",
-            "--tmpfs", "/run/user/1000",
-            "--unshare-net",
-            "--chdir", "/tmp",
-            "--setenv", "PIPEWIRE_REMOTE", "titania-no-such-server",
-            "--setenv", "WAYLAND_DISPLAY", "titania-none-diff",
-            "--setenv", "TITANIA_VCREDIST", "0",
-            "--setenv", "TITANIA_PREFIX", "/tmp/pfx",
-            "--setenv", "TITANIA_STRICT", "1",
-        ])
-    if args.runner:
+    if args.runner:   # (random calls, and Z: is the host's /: never without the sandbox)
+        cmd.extend(["sh", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sandbox.sh"),
+                    "env", "-C", "/tmp", "WAYLAND_DISPLAY=titania-none-diff", "TITANIA_STRICT=1"])
         cmd.append(os.path.abspath(args.runner))
     cmd.append(os.path.abspath(args.exe))
     cmd.extend(extra_exe_args)
@@ -152,8 +137,7 @@ def shrink_failure(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Differential runner for Titania stateful sequence fuzzers")
     ap.add_argument("--exe", help="Path to fuzzer .exe")
-    ap.add_argument("--runner", help="Optional runtime binary (e.g. build/titania)")
-    ap.add_argument("--bwrap", action="store_true", help="Run inside isolated bwrap sandbox")
+    ap.add_argument("--runner", help="Optional runtime binary (e.g. build/titania), run in tests/sandbox.sh")
     ap.add_argument("--pool", default="all", help="Pool filter (default: all)")
     ap.add_argument("--seed", type=int, default=None, help="Single seed")
     ap.add_argument("--seed-start", type=int, default=1, help="First seed")

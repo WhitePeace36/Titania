@@ -20,16 +20,7 @@
 cd "$(dirname "$0")/.." || exit 1
 usage() { sed -n 's/^#  //p; /^cd /q' tests/run_tests.sh; }
 case $#:$1 in 0:) ;; 1:-h|1:--help) usage; exit 0 ;; *) { echo "run_tests.sh takes no arguments, only variables:"; usage; } >&2; exit 2 ;; esac
-# The tests start, write and delete as the user, and Z: is the host's /. So: / read-only, the home directory too (not $HOME, that
-# may be a test's own), and the user's session out of reach. tests/sandbox.sh sees to all three.
-if [ "$TITANIA_TEST_NO_SANDBOX" != 1 ]; then
-    eval "_h=~$(id -un)"; _w=
-    awk '$5 == "/" { ro = $6 ~ /^ro(,|$)/ } END { exit !ro }' /proc/self/mountinfo || _w="/ is not mounted read-only"
-    [ ! -w "$_h" ] || _w="$_h is writable"
-    [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] || _w="the user's session bus can be reached"
-    [ -z "$_w" ] || { echo "run_tests.sh: not in a sandbox ($_w), nothing started. Use
-  sh tests/sandbox.sh -w \"\$PWD/build\" [env VAR=VALUE...] sh tests/run_tests.sh" >&2; exit 2; }
-fi
+. tests/in_sandbox.sh   # (ends the run outside a sandbox)
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
 pass=0; fail=0; skip=0; skipped=

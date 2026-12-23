@@ -4,7 +4,8 @@
 # or PROTON_FORCE_NVAPI, the environment DXVK and dxvk-nvapi read, the driver's nvngx files linked into
 # system32 (a fake driver directory) and the NGXCore registry value. With NVAPI_DEPS=<a make deps
 # output> also the real dxvk-nvapi: NvAPI_Initialize on this machine's GPU.
-# Run from the repository root: tests/nvapi.sh [build-dir]. Prints NVAPI OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/nvapi.sh [build-dir]. Prints NVAPI OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 case $B in /*) ;; *) B=$PWD/$B ;; esac

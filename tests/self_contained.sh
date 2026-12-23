@@ -6,7 +6,8 @@
 # (ALLOW_PARTIAL=1 aside), and the runtime starts with the host's libxkbcommon hidden. The deps/ checks need a complete
 # deps/ for the build's architecture (skipped without one); the refusal checks run always, the sandbox run when the
 # runtime links no host libxkbcommon.
-# Run from the repository root: tests/self_contained.sh <build-dir>. Prints SELF CONTAINED OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/self_contained.sh <build-dir>. Prints SELF CONTAINED OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 case $B in /*) ;; *) B=$PWD/$B ;; esac

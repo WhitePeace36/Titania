@@ -3,6 +3,7 @@
 # processes have loaded (tests/test_registry_save_1440.c).
 # "full" needs a small tmpfs of its own: unprivileged user namespaces. Failing file operations: regfault.so beside the test
 # (tests/regfault_unix.c).
+. "$(dirname "$0")/in_sandbox.sh"
 R=$(realpath "$1") EXE=$(realpath "$2"); SELF=$(realpath "$0")
 fail=0
 # step NAME [ARG...]: one process, which must say "NAME OK" and end with 0

@@ -1,6 +1,7 @@
 #!/bin/sh
 # tests/test_fix_services_1440.c in a fresh prefix. Run in build*/tests: fix_services_1440.sh disk | parts [part ...]
 # RUNTIME: the titania to test
+. "$(dirname "$0")/in_sandbox.sh"
 T=${RUNTIME:-../titania}
 export TITANIA_STRICT=1 TITANIA_TEST_ENV=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server
 P=$(mktemp -d) || exit 1

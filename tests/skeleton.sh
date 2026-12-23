@@ -8,7 +8,8 @@
 #     once, a prefix path with spaces, a 20-character user name.
 #  3. An existing prefix of an older list (the test hook TITANIA_TEST_SKELETON_VERSION) that lacks entries gets them at
 #     the first start of this list, once; the user's files and values stay as they are.
-# Run from the repository root: tests/skeleton.sh [build-dir]. Prints SKELETON SH OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/skeleton.sh [build-dir]. Prints SKELETON SH OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

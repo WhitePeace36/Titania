@@ -3,7 +3,8 @@
 # with icons when it exits, and go away with the .lnk (deleted or renamed), with the prefix (sweep
 # script), with --remove-shortcuts, and when the runtime is gone; titania --open runs a .lnk's
 # target with its arguments and working directory, and a .msi in msiexec. Everything under a temporary XDG_DATA_HOME /
-# XDG_CONFIG_HOME. Usage: tests/shortcuts.sh BUILD-DIR [BUILD32-DIR] (absolute). Prints SHORTCUTS OK.
+# XDG_CONFIG_HOME. Usage: sh tests/sandbox.sh -w "$PWD/build" sh tests/shortcuts.sh BUILD-DIR [BUILD32-DIR] (absolute). Prints SHORTCUTS OK.
+. "$(dirname "$0")/in_sandbox.sh"
 B=$1
 B32=${2:-}   # the 32-bit build (optional): its sync must give the same entries
 TT=$B/titania

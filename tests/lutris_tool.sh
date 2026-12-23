@@ -3,7 +3,8 @@
 # command line into the tool's runtime, packaging/steam/wine + the proton script's `wine` verb), Wine's program
 # names through the proton verbs (as umu passes them on), and Lutris' own code (util/wine/proton.py and the prefix
 # handling of runners/commands/wine.py) against the built tool, when Lutris is installed.
-# Run from the repository root: tests/lutris_tool.sh [build-dir]. Prints LUTRIS TOOL OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/lutris_tool.sh [build-dir]. Prints LUTRIS TOOL OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 case $B in /*) ;; *) B=$PWD/$B ;; esac

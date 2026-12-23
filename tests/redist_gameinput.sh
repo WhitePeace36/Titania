@@ -4,7 +4,8 @@
 # pinned by SHA-256 like the real one. The installer comes out of the package (stored or deflated, CRC-checked), its
 # own pin and signature are checked, and Titania's msiexec installs it with its service; gameinput.dll then forwards
 # to the installed GameInputRedist.dll.
-# Run from the repository root: tests/redist_gameinput.sh [build-dir]. Prints REDIST GAMEINPUT OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_gameinput.sh [build-dir]. Prints REDIST GAMEINPUT OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

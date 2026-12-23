@@ -6,6 +6,7 @@
 #           one with TITANIA_EXPLICIT_SYNC=0, which waits for every frame
 #   nosync  implicit sync: every present waits
 # Prints XP STATS OK when that holds.
+. "$(dirname "$0")/in_sandbox.sh"
 want=$1; shift
 field() {  # $1 output, $2 field: avg (us) | waits | pending | kind | presents
     printf '%s\n' "$1" | sed -n 's/.*xp stats (presenter, \([a-z]*\) sync): \([0-9]*\) presents, vkQueuePresentKHR wall avg \([0-9.]*\) us.*, \([0-9]*\) waited for the GPU on the CPU, \([0-9]*\) handed over while still rendering.*/\1 \2 \3 \4 \5/p' |

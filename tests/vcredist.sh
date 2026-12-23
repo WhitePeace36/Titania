@@ -3,7 +3,8 @@
 # Authenticode check against a test root (TITANIA_VCREDIST_TEST_ROOT), cache, install, state,
 # the automatic background install of a new prefix, retries and --clean-cache. The installers are
 # tests/vcredist_fake.c signed by tests/authenticode_sign.py. Run from the repository root:
-# tests/vcredist.sh [build-dir]. Prints VCREDIST OK.
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/vcredist.sh [build-dir]. Prints VCREDIST OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

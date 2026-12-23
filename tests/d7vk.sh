@@ -7,6 +7,7 @@
 # the builtin (ddraw_.dll), creates surfaces through it and gets its Direct3D shells.
 # tests/d7vk.sh [build-dir] (needs build32) prints D7VK OK. tests/d7vk.sh build-dir draw (needs D7VK_DEPS, Wayland and a
 # Vulkan device; else it says what is missing): a real Direct3D 7 frame through d7vk with 16/24/32-bit z, D7VK DRAW OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 MODE=${2:-}

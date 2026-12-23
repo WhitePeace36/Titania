@@ -4,7 +4,8 @@
 # d3dx9_43/d3dcompiler_43/xaudio2_7 (XAudio2 2.7 playing through Microsoft's DLL), 64-bit and 32-bit. The 96 MB package is not downloaded here: it must be in the
 # cache ($XDG_CACHE_HOME/titania/redist, where any `titania --install-redist directx` leaves it) or named by
 # TITANIA_TEST_DIRECTX_REDIST (a local copy of directx_Jun2010_redist.exe); else this prints a SKIP line.
-# Run from the repository root: tests/redist_dx_native.sh [build-dir]. Prints REDIST DX NATIVE OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_dx_native.sh [build-dir]. Prints REDIST DX NATIVE OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
