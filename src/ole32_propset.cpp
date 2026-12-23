@@ -1028,7 +1028,7 @@ public:
         std::vector<ReadPlan> plan(n);
         HRESULT hr = S_OK;
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             for (ULONG i = 0; i < n; i++) {
                 ULONG id;
@@ -1093,7 +1093,7 @@ public:
         std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT res = S_OK;
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) { res = cfb::STG_E_REVERTED; }
             else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
             else {
@@ -1152,7 +1152,7 @@ public:
         std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT res = S_OK;
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) { res = cfb::STG_E_REVERTED; }
             else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
             else {
@@ -1184,7 +1184,7 @@ public:
         std::vector<ULONG> klist(ids, ids + n);
         std::vector<std::pair<bool, ustr>> snap(n);
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             for (ULONG i = 0; i < n; i++) {
                 auto it = names.find(klist[i]);
@@ -1220,7 +1220,7 @@ public:
                 for (size_t k = 0; k < wlen; k++) nlist[i][k] = (char16_t)nm[i][k];
             }
         }
-        tt::UnwindLock l(lock);
+        tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) {
@@ -1240,7 +1240,7 @@ public:
         size_t idb = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb)) return E_POINTER;
         std::vector<ULONG> klist(ids, ids + n);
-        tt::UnwindLock l(lock);
+        tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) names.erase(klist[i]);
@@ -1251,7 +1251,7 @@ public:
         if (f & ~0xFu) return cfb::STG_E_INVALIDFLAG;
         HRESULT hr = S_OK;
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
             hr = dirty ? save() : S_OK;
@@ -1264,7 +1264,7 @@ public:
         std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT hr = S_OK;
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             dirty = false;
             hr = load(&to_clear);
@@ -1279,7 +1279,7 @@ public:
         *out = nullptr;
         PropEnum *e = nullptr;
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             e = new (std::nothrow) PropEnum();
             if (!e) return E_OUTOFMEMORY;
@@ -1298,7 +1298,7 @@ public:
         const GUID *pc = tt_refiid_ptr(c);
         if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return E_POINTER;
         GUID g{}; memcpy(&g, pc, sizeof g);
-        tt::UnwindLock l(lock);
+        tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         clsid = g;
@@ -1310,7 +1310,7 @@ public:
         if (!tt_mem_writable(st, sizeof(*st))) return E_POINTER;
         STATPROPSETSTG_ local = {};
         {
-            tt::UnwindLock l(lock);
+            tt::CallLock l(&lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             local.fmtid = fmtid; local.clsid = clsid;
             local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));

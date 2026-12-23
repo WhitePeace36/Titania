@@ -29,6 +29,7 @@
  * Not yet: trimming delimiters, IDWriteTextFormat3/IDWriteTextLayout4 (font axes).
  */
 #include "dwrite.h"
+#include "util/unwind_lock.h"
 #include <math.h>
 #include <map>
 #include <string>
@@ -55,7 +56,17 @@ HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
     memcpy(buf, s.c_str(), (s.size() + 1) * 2);
     return S_OK;
 }
-template <class T> tt::ComPtr<T> ref(T *p) { if (p) p->AddRef(); return tt::ComPtr<T>(p); }
+/* owning pointer to an object of the program: its AddRef and Release run under the layout's lock (copies of the formatting),
+ * and not any more in a thread that was ended (tt::AppCall) */
+template <class T> struct AppPtr : tt::ComPtr<T> {
+    using P = tt::ComPtr<T>;
+    AppPtr() = default;
+    explicit AppPtr(T *p) : P(p) {}   /* adopts the reference */
+    AppPtr(const AppPtr &o) : P() { *this = o; }
+    AppPtr &operator=(const AppPtr &o) { if (this->get() || o.get()) { tt::AppCall app; P::operator=(o); } return *this; }
+    ~AppPtr() { if (this->get()) { tt::AppCall app; P::operator=(P()); } }
+};
+template <class T> AppPtr<T> ref(T *p) { if (p) { tt::AppCall app; p->AddRef(); } return AppPtr<T>(p); }
 
 bool valid_weight(int w) { return w >= 1 && w <= 999; }
 bool valid_style(int s) { return s >= 0 && s <= 2; }
@@ -64,19 +75,19 @@ bool valid_stretch(int s) { return s >= 1 && s <= 9; }
 /* ================================================================== format */
 
 struct FormatData {
-    tt::ComPtr<IDWriteFontCollection> coll;   /* null: the system collection */
+    AppPtr<IDWriteFontCollection> coll;   /* null: the system collection */
     ws family, locale;
     int weight = 400, style = 0, stretch = 5;
     FLOAT size = 12;
     int align = 0, palign = 0, wrap = 0, reading = 0, flow = 0;
     FLOAT tab = 48;
     DWRITE_TRIMMING_ trim = { 0, 0, 0 };
-    tt::ComPtr<IDWriteInlineObject> sign;
+    AppPtr<IDWriteInlineObject> sign;
     int spacing_method = 0; FLOAT spacing = 0, baseline = 0;
     FLOAT leading_before = 0; int gap_usage = 0;   /* IDWriteTextFormat2: DWRITE_LINE_SPACING */
     /* IDWriteTextFormat1 */
     int vorient = 0, optical = 0; BOOL last_wrap = TRUE;
-    tt::ComPtr<IDWriteFontFallback> fallback;   /* null: the system's */
+    AppPtr<IDWriteFontFallback> fallback;   /* null: the system's */
     /* IDWriteTextFormat3 */
     std::vector<DWRITE_FONT_AXIS_VALUE_> axes;
     DWRITE_AUTOMATIC_FONT_AXES_ auto_axes = DWRITE_AUTOMATIC_FONT_AXES_NONE_;
@@ -90,21 +101,22 @@ struct FormatData {
  * lock is one compare-and-swap and the getters cost what they did */
 __thread char lock_token;   /* its address names the thread */
 struct LayoutLock;
-static void WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l, uint32_t c);
+static bool WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l);
 static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l);
 struct LayoutLock {
     std::atomic<uint32_t> state{0};   /* 0 free, 1 held, 2 held with waiters (futex word) */
     std::atomic<uintptr_t> owner{0};
     unsigned depth = 0;
-    __attribute__((always_inline)) void lock()
+    bool aborted = false;             /* a call was left half way (the thread ended, an exception of the program's object) */
+    __attribute__((always_inline)) bool try_lock()
     {
         uintptr_t self = (uintptr_t)&lock_token;
-        if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return; }
+        if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return true; }
         uint32_t c = 0;
-        if (__builtin_expect(!state.compare_exchange_strong(c, 1, std::memory_order_acquire), 0))
-            layout_lock_slow(this, c);
+        if (__builtin_expect(!state.compare_exchange_strong(c, 1, std::memory_order_acquire), 0)) return false;
         owner.store(self, std::memory_order_relaxed);
         depth = 1;
+        return true;
     }
     __attribute__((always_inline)) void unlock()
     {
@@ -114,28 +126,46 @@ struct LayoutLock {
             layout_unlock_slow(this);
     }
 };
-static void WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l, uint32_t c)
+/* false: a stop came before the wait, and is due first (as tt_mutex_lock_blocked) */
+static bool WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l)
 {
-    if (c != 2) c = l->state.exchange(2, std::memory_order_acquire);
-    while (c) {
-        tt_futex_wait((uint32_t *)&l->state, 2, NULL);
-        c = l->state.exchange(2, std::memory_order_acquire);
+    while (l->state.exchange(2, std::memory_order_acquire)) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        bool stop = tt_suspend_pending && tt_nosuspend == 1;
+        if (!stop) tt_futex_wait((uint32_t *)&l->state, 2, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (stop) return false;
     }
+    l->owner.store((uintptr_t)&lock_token, std::memory_order_relaxed);
+    l->depth = 1;
+    return true;
 }
 static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l)
 {
     tt_futex_wake((uint32_t *)&l->state, 1);
 }
-struct LayoutHold {
-    LayoutLock &l;
-    __attribute__((always_inline)) explicit LayoutHold(LayoutLock &x) : l(x) { l.lock(); }
-    __attribute__((always_inline)) ~LayoutHold() { l.unlock(); }
-};
+/* (a thread that is ended finishes the call, or ends where it would call the program: tt::CallEntry) */
 struct LockGuard {
-    LayoutHold hold;
-    tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) explicit LockGuard(LayoutLock &x)
-        : hold(x), on_unwind(&x, [](void *p) { ((LayoutLock *)p)->unlock(); }) {}
+    LayoutLock &l;
+    tt::CallEntry entry;
+    static void drop(void *p)
+    {
+        LayoutLock *x = (LayoutLock *)p;
+        if (!x) return;
+        if (x->depth == 1 && tt::entry_marked()) x->aborted = true;
+        x->unlock();
+    }
+    __attribute__((always_inline)) explicit LockGuard(LayoutLock &x) : l(x), entry(drop)
+    {
+        {
+            tt::NoStop s;
+            if (__builtin_expect(l.try_lock(), 1)) { entry.held(&x); entry.mark(); return; }
+        }
+        tt::may_end();
+        for (bool got = false; !got; ) { tt::NoStop s; if ((got = layout_lock_slow(&l))) entry.held(&x); }
+        entry.mark();
+    }
+    __attribute__((always_inline)) ~LockGuard() { tt::NoStop s; l.unlock(); entry.pop(); }
     LockGuard(const LockGuard &) = delete;
     LockGuard &operator=(const LockGuard &) = delete;
 };
@@ -157,8 +187,8 @@ template <class I> struct FormatImpl : I {
         if (!t) return E_INVALIDARG;
         DWRITE_TRIMMING_ tv = *t;
         if (tv.granularity < 0 || tv.granularity > 2) return E_INVALIDARG;
-        tt::ComPtr<IDWriteInlineObject> s = ref(sign);
-        tt::ComPtr<IDWriteInlineObject> old;
+        AppPtr<IDWriteInlineObject> s = ref(sign);
+        AppPtr<IDWriteInlineObject> old;
         {
             LockGuard g(mu);
             fd.trim = tv; old = std::move(fd.sign); fd.sign = std::move(s); relayout = true;
@@ -181,7 +211,7 @@ template <class I> struct FormatImpl : I {
     {
         if (!t || !sign) return E_INVALIDARG;
         DWRITE_TRIMMING_ tv;
-        tt::ComPtr<IDWriteInlineObject> s;
+        AppPtr<IDWriteInlineObject> s;
         {
             LockGuard g(mu);
             tv = fd.trim; s = fd.sign;
@@ -229,7 +259,7 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
     {
         if (!c) return E_INVALIDARG;
-        tt::ComPtr<IDWriteFontCollection> fc;
+        AppPtr<IDWriteFontCollection> fc;
         {
             LockGuard g(mu);
             fc = fd.coll ? fd.coll : ref(dwrite_system_collection());
@@ -256,7 +286,7 @@ template <class I> struct FormatImpl : I {
     int WINAPI TT_NOSP GetOpticalAlignment() override { LockGuard g(mu); return fd.optical; }
     HRESULT WINAPI SetFontFallback(IDWriteFontFallback *f) override
     {
-        tt::ComPtr<IDWriteFontFallback> old;   /* released after the lock */
+        AppPtr<IDWriteFontFallback> old;   /* released after the lock */
         LockGuard g(mu);
         old = std::move(fd.fallback); fd.fallback = ref(f); dirty = true;
         return S_OK;
@@ -322,7 +352,7 @@ bool read_format(IDWriteTextFormat *f, FormatData &d)
 {
     IDWriteFontCollection *c = NULL;
     if (f->GetFontCollection(&c) || !c) return false;
-    d.coll = tt::ComPtr<IDWriteFontCollection>(c);
+    d.coll = AppPtr<IDWriteFontCollection>(c);
     std::vector<WCHAR> buf(f->GetFontFamilyNameLength() + 1);
     if (f->GetFontFamilyName(buf.data(), (UINT32)buf.size())) return false;
     d.family = W(buf.data());
@@ -334,14 +364,14 @@ bool read_format(IDWriteTextFormat *f, FormatData &d)
     d.reading = f->GetReadingDirection(); d.flow = f->GetFlowDirection(); d.tab = f->GetIncrementalTabStop();
     IDWriteInlineObject *sign = NULL;
     f->GetTrimming(&d.trim, &sign);
-    d.sign = tt::ComPtr<IDWriteInlineObject>(sign);
+    d.sign = AppPtr<IDWriteInlineObject>(sign);
     f->GetLineSpacing(&d.spacing_method, &d.spacing, &d.baseline);
     void *p = NULL;
     if (f->QueryInterface(IID_IDWriteTextFormat1, &p) == S_OK && p) {
         tt::ComPtr<IDWriteTextFormat1> f1(static_cast<IDWriteTextFormat1 *>(p));
         d.vorient = f1->GetVerticalGlyphOrientation(); d.last_wrap = f1->GetLastLineWrapping(); d.optical = f1->GetOpticalAlignment();
         IDWriteFontFallback *fb = NULL;
-        if (f1->GetFontFallback(&fb) == S_OK) d.fallback = tt::ComPtr<IDWriteFontFallback>(fb);
+        if (f1->GetFontFallback(&fb) == S_OK) d.fallback = AppPtr<IDWriteFontFallback>(fb);
     }
     p = NULL;
     if (f->QueryInterface(IID_IDWriteTextFormat2, &p) == S_OK && p) {
@@ -424,14 +454,14 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
 /* ================================================================== layout */
 
 struct Props {
-    tt::ComPtr<IDWriteFontCollection> coll;
+    AppPtr<IDWriteFontCollection> coll;
     ws family, locale;
     int weight, style, stretch;
     FLOAT size;
     BOOL underline = FALSE, strike = FALSE;
-    tt::ComPtr<tt::IUnknown> effect;
-    tt::ComPtr<IDWriteInlineObject> inl;
-    tt::ComPtr<IDWriteTypography> typo;
+    AppPtr<tt::IUnknown> effect;
+    AppPtr<IDWriteInlineObject> inl;
+    AppPtr<IDWriteTypography> typo;
     BOOL kern = FALSE;                         /* IDWriteTextLayout1 */
     FLOAT lead = 0, trail = 0, min_adv = 0;
     std::vector<DWRITE_FONT_AXIS_VALUE_> axes; /* IDWriteTextLayout4 */
@@ -558,7 +588,7 @@ struct LaidData {
     FLOAT top = 0, height = 0;
     UINT32 max_level = 0;
     int reading = 0, flow = 0;         /* the format's, when the lines were made */
-    tt::ComPtr<IDWriteInlineObject> sign;
+    AppPtr<IDWriteInlineObject> sign;
     DWRITE_TEXT_METRICS_ tm = {};
     FLOAT height_ws = 0;               /* DWRITE_TEXT_METRICS1 */
 };
@@ -775,7 +805,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         DWRITE_TYPOGRAPHIC_FEATURES_ tf = { NULL, 0 }; const DWRITE_TYPOGRAPHIC_FEATURES_ *tfp = &tf; UINT32 tlen = r.len;
         if (p.kern) feats.push_back({ 0x6e72656b /* 'kern' */, 1 });   /* first: the range's typography may turn it off again */
         if (p.typo)
-            for (UINT32 i = 0, n = p.typo->GetFontFeatureCount(); i < n; i++) { DWRITE_FONT_FEATURE_ f; if (!p.typo->GetFontFeature(i, &f)) feats.push_back(f); }
+        {
+            UINT32 n;
+            { tt::AppCall app; n = p.typo->GetFontFeatureCount(); }
+            for (UINT32 i = 0; i < n; i++) {
+                DWRITE_FONT_FEATURE_ f; HRESULT fhr;
+                { tt::AppCall app; fhr = p.typo->GetFontFeature(i, &f); }
+                if (!fhr) feats.push_back(f);
+            }
+        }
         tf = { feats.data(), (UINT32)feats.size() };
         UINT32 nf = feats.empty() ? 0 : 1;
         UINT32 max = r.len * 3 / 2 + 16, count = 0;
@@ -841,6 +879,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
      * meanwhile mark it out of date again. */
     HRESULT analyze()
     {
+        if (mu.aborted) {   /* L may be anything: left behind as it is */
+            mu.aborted = analyzing = false; dirty = true;
+            new (&L) LaidRef();
+        }
         if (analyzing) return E_NOT_VALID_STATE_;
         if ((fd.reading >= 2) == (fd.flow < 2)) return DWRITE_E_FLOWDIRECTIONCONFLICTS;   /* lines must cross the flow */
         if (!dirty && !relayout) return S_OK;
@@ -938,11 +980,14 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     fallback = false;
                     if (i >= fb_end) {   /* each CreateFontFace makes a new face, and runs join only on the same face */
                         UINT32 mapped = 0; IDWriteFont *font = NULL; FLOAT scale = 1;
-                        fd.fallback->MapCharacters(&a, i, s1 - i, coll, (const WCHAR *)p.family.c_str(), p.weight, p.style, p.stretch, &mapped, &font, &scale);
+                        { tt::AppCall app; fd.fallback->MapCharacters(&a, i, s1 - i, coll, (const WCHAR *)p.family.c_str(), p.weight, p.style, p.stretch, &mapped, &font, &scale); }
                         fb_face = tt::ComPtr<IDWriteFontFace>(); fb_em = p.size; fb_end = i + std::min(mapped, s1 - i);
                         if (font) {
                             IDWriteFontFace *ff = NULL;
-                            if (!font->CreateFontFace(&ff) && ff) { fb_face = tt::ComPtr<IDWriteFontFace>(ff); if (scale > 0 && isfinite(scale)) fb_em = p.size * scale; }
+                            HRESULT fhr;
+                            { tt::AppCall app; fhr = font->CreateFontFace(&ff); }
+                            if (!fhr && ff) { fb_face = tt::ComPtr<IDWriteFontFace>(ff); if (scale > 0 && isfinite(scale)) fb_em = p.size * scale; }
+                            tt::AppCall app;
                             font->Release();
                         }
                     }
@@ -998,7 +1043,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             Run &r = L->runs[ri];
             if (r.inline_obj) {
                 int before = DWRITE_BREAK_MAY_NOT, after = DWRITE_BREAK_MAY_NOT;
-                if (FAILED(L->spans[r.props].p.inl->GetBreakConditions(&before, &after)))
+                HRESULT bhr;
+                { tt::AppCall app; bhr = L->spans[r.props].p.inl->GetBreakConditions(&before, &after); }
+                if (FAILED(bhr))
                     before = after = DWRITE_BREAK_MAY_NOT;
                 if (!L->cl.empty()) L->cl.back().can_wrap = combine(L->cl.back().can_wrap ? DWRITE_BREAK_CAN : DWRITE_BREAK_MAY_NOT, before) != DWRITE_BREAK_MAY_NOT;
                 bool all_ws = r.len > 0;
@@ -1258,10 +1305,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* the trimming sign's width */
     FLOAT sign_width()
     {
-        tt::ComPtr<IDWriteInlineObject> s = fd.sign;   /* its GetMetrics may call SetTrimming and drop fd.sign */
+        AppPtr<IDWriteInlineObject> s = fd.sign;   /* its GetMetrics may call SetTrimming and drop fd.sign */
         if (!s) return 0;
         DWRITE_INLINE_OBJECT_METRICS_ m = {};
-        s->GetMetrics(&m);
+        { tt::AppCall app; s->GetMetrics(&m); }
         return m.width;
     }
     void trim_line(Line &l, bool more)
@@ -1714,7 +1761,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (run.inline_obj) {
                     DWRITE_OVERHANG_METRICS_ iom = {};
                     /* Win11 26100 ignores GetOverhangMetrics' HRESULT (layout.c:1199); iom stays zeroed if untouched */
-                    if (spans[run.props].p.inl) (void)spans[run.props].p.inl->GetOverhangMetrics(&iom);
+                    if (spans[run.props].p.inl) { tt::AppCall app; (void)spans[run.props].p.inl->GetOverhangMetrics(&iom); }
                     FLOAT iy = ly + l.baseline - run.obj_baseline;
                     FLOAT ih = run.ascent + run.descent;
                     add_box(s.x - iom.left, iy - iom.top, s.x + run.obj_width + iom.right, iy + ih + iom.bottom);

@@ -1041,8 +1041,8 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     sigaction(SIGALRM, &sa, NULL);
     sigset_t alrm; sigemptyset(&alrm); sigaddset(&alrm, SIGALRM);
     pthread_sigmask(SIG_UNBLOCK, &alrm, NULL);   /* at least the shutdown thread takes it */
-    (void)tt_log_fd();   /* opened now: the handler only reads it */
     alarm(5);
+    (void)tt_log_fd();   /* opened now: the handler only reads it */
 }
 static void terminate_other_threads(UINT code, bool teardown);
 /* If a terminated Windows thread was holding tt_loader_lock (e.g. via LdrLockLoaderLock), reclaim it
@@ -1097,11 +1097,11 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         for (;;) pause();                             /* another thread is ending the process */
     }
     TT_TRACE("process shutdown, exit code %u\n", code);
-    tt_unwind_locks_end();   /* called back out of a call of the runtime that will not go on */
     __atomic_store_n(&shutdown_code, code, __ATOMIC_RELEASE);
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     { extern void tt_loader_mark_shutdown(void); tt_loader_mark_shutdown(); }
-    shutdown_watchdog_arm(code, true);
+    shutdown_watchdog_arm(code, true);   /* first: nothing that could block comes before it */
+    tt_unwind_locks_end();   /* called back out of a call of the runtime that will not go on */
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     terminate_other_threads(code, false);   /* the process ends: no per-thread rundown */
     __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);

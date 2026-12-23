@@ -210,17 +210,20 @@ struct FileBacking final : cfb::Backing {
 
 struct LockBytesBacking final : cfb::Backing {
     ILockBytes *lb;
+    bool own;   /* one of Titania's: the calls are none of the program */
+    /* a call of the program is a tt::AppCall: a thread that was ended does not make it */
+    template <class F> auto call(F f) { if (own) return f(); tt::AppCall app; return f(); }
     /* the program's end as Stat last said (refreshed whenever a read goes beyond it: it may grow); no ReadAt at or past
      * it, and none crossing it (bug: a FAT entry naming a sector past the end of the program's ILockBytes, or a short
      * last sector, read there; a program's ILockBytes over an array may assert on that, the Guild Wars 2 class) */
     uint64_t end = 0;
     bool end_known = false;
     bool locked = false;
-    explicit LockBytesBacking(ILockBytes *l) : lb(l) { lb->AddRef(); }
+    explicit LockBytesBacking(ILockBytes *l) : lb(l), own(tt_code_is_titania((*(void ***)l)[3] /* ReadAt */)) { call([&] { return lb->AddRef(); }); }
     ~LockBytesBacking() override
     {
-        if (locked) lb->UnlockRegion(0x7FFFFF80ULL, 1, 2);
-        lb->Release();
+        if (locked) call([&] { return lb->UnlockRegion(0x7FFFFF80ULL, 1, 2); });
+        call([&] { return lb->Release(); });
     }
     HRESULT acquire_lock()
     {
@@ -243,7 +246,7 @@ struct LockBytesBacking final : cfb::Backing {
         }
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, 1u << 30), r = 0;
-            HRESULT hr = lb->ReadAt(off, buf, k, &r);
+            HRESULT hr = call([&] { return lb->ReadAt(off, buf, k, &r); });
             if (hr < 0) return hr;
             if (r > k) r = k;
             *got += r; off += r; n -= r; buf = (uint8_t *)buf + r;
@@ -255,7 +258,7 @@ struct LockBytesBacking final : cfb::Backing {
     {
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, 1u << 30), w = 0;
-            HRESULT hr = lb->WriteAt(off, buf, k, &w);
+            HRESULT hr = call([&] { return lb->WriteAt(off, buf, k, &w); });
             if (hr < 0) return hr;
             if (!w) return cfb::STG_E_WRITEFAULT;
             if (w > k) w = k;
@@ -267,13 +270,13 @@ struct LockBytesBacking final : cfb::Backing {
     HRESULT size(uint64_t *n) override
     {
         STATSTG st = {};
-        HRESULT hr = lb->Stat(&st, STATFLAG_NONAME);
+        HRESULT hr = call([&] { return lb->Stat(&st, STATFLAG_NONAME); });
         if (hr < 0) return hr;
         *n = st.cbSize;
         return S_OK;
     }
-    HRESULT set_size(uint64_t n) override { HRESULT hr = lb->SetSize(n); end_known = false; return hr; }
-    HRESULT flush() override { return lb->Flush(); }
+    HRESULT set_size(uint64_t n) override { end_known = false; return call([&] { return lb->SetSize(n); }); }
+    HRESULT flush() override { return call([&] { return lb->Flush(); }); }
 };
 
 /* ------------------------------------------------------------------ documents, scopes */
@@ -302,8 +305,8 @@ struct Doc {
     cfb::File file;
     ustr path;                          /* file-based: the full path */
     bool del_on_release = false, simple = false, closed = false;
-    bool on_ilb = false;                /* bk calls the program's ILockBytes */
-    bool broken = false;                /* a failed commit could not read the file back: all is reverted */
+    bool broken = false;                /* half changed for good (a failed commit could not read the file back, a thread was
+                                         * ended in the program's ILockBytes): all is reverted */
     std::vector<ElemRef *> open;        /* opened elements (not roots) */
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void unref()
@@ -320,19 +323,35 @@ struct Doc {
     ~Doc() { pthread_mutex_destroy(&lock); }
 };
 
-/* A thread that is ended in a call finishes it first, the document is half changed until then; not over a program's
- * ILockBytes, whose methods must not run any more. */
+/* A thread that is ended in a call finishes it first, the document is half changed until then. It cannot when it is in,
+ * or gets to, a method of the program's ILockBytes: then the document is broken. */
+void doc_drop(void *p)
+{
+    Doc *d = (Doc *)p;
+    if (!d) return;
+    if (tt_unwind_ending && tt::entry_marked()) d->broken = true;
+    tt::unlock_held(&d->lock);
+}
 struct Lock {
-    tt::CallLock u;
-    __attribute__((always_inline)) explicit Lock(Doc *x) : u(&x->lock, !x->on_ilb) {}
+    Doc *d;
+    tt::CallEntry entry;
+    __attribute__((always_inline)) explicit Lock(Doc *x) : d(x), entry(doc_drop) { entry.lock(&x->lock, x); }
+    ~Lock() { entry.unlock(&d->lock); }
     Lock(const Lock &) = delete;
     Lock &operator=(const Lock &) = delete;
 };
 /* two documents in address order (copies between files) */
 struct Lock2 {
-    tt::CallLock a, b;
+    Doc *d, *d2;   /* d2: null, one document */
+    tt::CallEntry a, b;
     __attribute__((always_inline)) Lock2(Doc *x, Doc *y)
-        : a(&(x < y ? x : y)->lock, !x->on_ilb && !y->on_ilb), b(x == y ? nullptr : &(x < y ? y : x)->lock, !x->on_ilb && !y->on_ilb) {}
+        : d(x < y ? x : y), d2(x == y ? nullptr : x < y ? y : x), a(doc_drop), b(doc_drop)
+    {
+        a.lock(&d->lock, d, false);   /* (nothing is changed before both are held) */
+        b.lock(d2 ? &d2->lock : nullptr, d2);
+        a.mark();
+    }
+    ~Lock2() { b.unlock(d2 ? &d2->lock : nullptr); a.unlock(&d->lock); }
     Lock2(const Lock2 &) = delete;
     Lock2 &operator=(const Lock2 &) = delete;
 };
@@ -384,6 +403,7 @@ public:
     bool simple_created = false;
     Stream(Doc *d, const ElemRef &r, DWORD m, bool sc = false) : doc(d), e(r), mode(m), simple_created(sc) { doc->ref(); doc->open.push_back(&e); }
     ~Stream() { { Lock l(doc); doc->forget(&e); } magic = 0; doc->unref(); }
+    bool valid() const { return !doc->broken && e.valid(); }   /* (Stat and Seek work without: they only look at the element) */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream, &IID_ISequentialStream }); }
 
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
@@ -395,7 +415,7 @@ public:
         size_t avail = 0;
         {
             Lock l(doc);
-            if (!e.valid()) return cfb::STG_E_REVERTED;
+            if (!valid()) return cfb::STG_E_REVERTED;
             if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
             if (!n) return S_OK;
             cfb::Info in;
@@ -411,7 +431,7 @@ public:
             size_t k = 0;
             {
                 Lock l(doc);
-                if (!e.valid()) return cfb::STG_E_REVERTED;
+                if (!valid()) return cfb::STG_E_REVERTED;
                 if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
                 HRESULT hr = e.tree->read(e.node, pos, chunk.data(), want, &k);
                 if (hr < 0) return hr;
@@ -433,7 +453,7 @@ public:
         if (n && !tt_mem_readable(buf, n)) return cfb::STG_E_INVALIDPOINTER;
         if (!n) {
             Lock l(doc);
-            if (!e.valid()) return cfb::STG_E_REVERTED;
+            if (!valid()) return cfb::STG_E_REVERTED;
             if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
             return S_OK;
         }
@@ -444,7 +464,7 @@ public:
             memcpy(chunk.data(), (const uint8_t *)buf + total, want);
             {
                 Lock l(doc);
-                if (!e.valid()) return cfb::STG_E_REVERTED;
+                if (!valid()) return cfb::STG_E_REVERTED;
                 if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
                 if (doc->file.shift == 9 && pos + (n - total) > 0xFFFFFFFFull) return cfb::STG_E_DOCFILETOOLARGE;
                 HRESULT hr = e.tree->write(e.node, pos, chunk.data(), want);
@@ -484,7 +504,7 @@ public:
     HRESULT WINAPI SetSize(uint64_t n) override
     {
         Lock l(doc);
-        if (!e.valid()) return cfb::STG_E_REVERTED;
+        if (!valid()) return cfb::STG_E_REVERTED;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         if (doc->file.shift == 9 && n >> 32) return cfb::STG_E_INVALIDFUNCTION;
         if (simple_created && n < 4096) n = 4096;
@@ -520,7 +540,7 @@ public:
     {
         if (flags & ~0xFu) return cfb::STG_E_INVALIDFLAG;
         Lock l(doc);
-        if (!e.valid()) return cfb::STG_E_REVERTED;
+        if (!valid()) return cfb::STG_E_REVERTED;
         return S_OK;
     }
     HRESULT WINAPI Revert() override { return S_OK; }
@@ -555,7 +575,7 @@ public:
         Stream *s = nullptr;
         {
             Lock l(doc);
-            if (!e.valid()) return cfb::STG_E_REVERTED;
+            if (!valid()) return cfb::STG_E_REVERTED;
             s = new (std::nothrow) Stream(doc, e, mode);
             if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
             s->pos = pos;
@@ -651,7 +671,7 @@ public:
     }
     void close_root()
     {
-        if (!doc->closed && !(mode & STGM_TRANSACTED) && doc->file.writable) doc->file.flush();
+        if (!doc->closed && !doc->broken && !(mode & STGM_TRANSACTED) && doc->file.writable) doc->file.flush();
         doc->closed = true;
         doc->bk.reset();   /* closes the file / releases the ILockBytes */
         if (doc->del_on_release && !doc->path.empty()) {
@@ -1588,7 +1608,6 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     Doc *doc = new (std::nothrow) Doc();
     if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
     doc->bk = std::move(b);
-    doc->on_ilb = true;
     if ((hr = doc->file.create(doc->bk.get(), 3, (mode & STGM_TRANSACTED) != 0)) < 0) { doc->bk.reset(); delete doc; return hr; }
     *out = make_root(doc, mode);
     return S_OK;
@@ -1608,7 +1627,6 @@ static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *pr
     LockBytesBacking *bk = new (std::nothrow) LockBytesBacking(lb);
     if (!bk) { delete doc; return cfb::STG_E_INSUFFICIENTMEMORY; }
     doc->bk.reset(bk);
-    doc->on_ilb = true;
     return open_doc(doc, mode, exclude, out);
 }
 

@@ -146,6 +146,7 @@ inline HRESULT to_prop(const Value &v, PROPVARIANT *p)
 }
 
 using tt::UnwindLock;
+using tt::CallLock;
 
 /* the attribute store behind every IMFAttributes-derived object */
 template <class Derived, class I> class Attributes : public tt::Com<Derived, I> {
@@ -168,7 +169,7 @@ protected:
     {
         GUID key;
         if (!copy_key(k, &key)) return E_POINTER;
-        UnwindLock l(lock_);
+        CallLock l(&lock_);
         Value *v = find(key);
         if (!v) return MF_E_ATTRIBUTENOTFOUND;
         if (v->vt != vt) return MF_E_INVALIDTYPE;
@@ -181,7 +182,7 @@ protected:
         if (!copy_key(k, &key)) return E_POINTER;
         Value dropped;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             if (Value *e = find(key)) { dropped = std::move(*e); *e = v; }
             else items_.push_back({ key, v });
         }
@@ -194,7 +195,7 @@ public:
         if (!copy_key(k, &key)) return E_POINTER;
         Value copy;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             Value *v = find(key);
             if (!v) return MF_E_ATTRIBUTENOTFOUND;
             if (!value) return S_OK;
@@ -209,7 +210,7 @@ public:
         if (!copy_key(k, &key)) return E_POINTER;
         DWORD vt = 0;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             Value *v = find(key);
             if (!v) return MF_E_ATTRIBUTENOTFOUND;
             vt = v->vt;
@@ -226,7 +227,7 @@ public:
         if (!from_prop(value, &want)) { *result = FALSE; return S_OK; }
         BOOL eq = FALSE;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             Value *v = find(key);
             eq = (v && *v == want) ? TRUE : FALSE;
         }
@@ -340,7 +341,7 @@ public:
         if (!copy_key(k, &key)) return E_POINTER;
         Value dropped;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             for (size_t i = 0; i < items_.size(); i++) {
                 if (guid_eq(items_[i].first, key)) {
                     dropped = std::move(items_[i].second);
@@ -355,7 +356,7 @@ public:
     {
         std::vector<std::pair<GUID, Value>> dropped;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             dropped.swap(items_);
         }
         return S_OK;
@@ -404,7 +405,7 @@ public:
         if (!count) return E_POINTER;
         UINT n = 0;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             n = (UINT)items_.size();
         }
         *count = n;
@@ -415,7 +416,7 @@ public:
         GUID k_out = {};
         Value copy;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             if (index >= items_.size()) return E_INVALIDARG;
             k_out = items_[index].first;
             if (value) copy = items_[index].second;
@@ -430,7 +431,7 @@ public:
         if (dest == static_cast<IMFAttributes_ *>(this)) return S_OK;
         std::vector<std::pair<GUID, Value>> snap;
         {
-            UnwindLock l(lock_);
+            CallLock l(&lock_);
             snap = items_;
         }
         dest->DeleteAllItems();

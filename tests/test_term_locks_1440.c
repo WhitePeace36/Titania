@@ -10,9 +10,13 @@
  * ends the process at once in the use. Our own, stricter guarantee: dssenh called directly, GDI+, DirectWrite, storage and
  * MSXML; that nothing is written after TerminateThread has returned.
  *
+ * Ours too: the many rounds (the object is whole for its next user, or a damaged ILockBytes document says STG_E_REVERTED),
+ * that a thread which only waits for the object ends at once, the locks of 12 nested documents.
+ *
  * And a handler that feeds the very MAC hash whose call faulted, then lets the call go on: no overrun of its block buffer.
  *
- * No argument: everything. "term|exit|exitthread NAME", "suspended", "unmap", "handler", "reenter": one case. "bench": us
+ * No argument: everything. "term|exit|exitthread NAME", "suspended", "unmap", "handler", "reenter", "waiter|rounds NAME", "deep",
+ * "inline": one case. "bench": us
  * from ExitProcess to DLL_PROCESS_DETACH, and of TerminateThread. "x NAME": the child of "exit". */
 #define COBJMACROS
 #include <initguid.h>
@@ -372,6 +376,241 @@ static void bench_child(int n, const struct user *u)
     ExitProcess(0);
 }
 
+
+/* ---- a thread that only waits for the object ends at once, whatever the one that has it does */
+static BYTE g_mine[65536];
+static DWORD WINAPI waiter(void *p) { const struct user *u = p; InterlockedExchange(&g_in, 2); u->use(g_mine, sizeof g_mine); return 0; }
+static void t_waiter(const struct user *u)
+{
+    u->open();
+    for (int r = 0; r < 6; r++) {
+        HANDLE c = at_work(u, 2), t;
+        CHECK(SuspendThread(c) == 0, "suspend");
+        t = CreateThread(NULL, 0, waiter, (void *)u, 0, NULL);
+        while (g_in != 2) Sleep(0);
+        if (r < 2) Sleep(10); else for (volatile int i = 0; i < r * r * 100; i++) { }   /* in the wait, and on the way into it */
+        LARGE_INTEGER f, a, b;
+        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+        CHECK(TerminateThread(t, 9), "waiter");
+        QueryPerformanceCounter(&b);
+        CHECK((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart < 125, "waiter: %s: TerminateThread took %d ms", u->name, (int)((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart));
+        CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "waiter: %s: not ended", u->name);
+        memset(g_mine, 0x55, sizeof g_mine);
+        ResumeThread(c);
+        Sleep(r ? 20 : 60);
+        size_t i = 0;
+        while (i < sizeof g_mine && g_mine[i] == 0x55) i++;
+        CHECK(i == sizeof g_mine, "waiter: %s: written after the end", u->name);
+        CloseHandle(t);
+        end_it(c, u, "waiter");
+    }
+}
+
+/* ---- many threads ended at any moment of short calls that change the object; its next user finds it whole, or gets
+ * the error of a damaged one (over a program's ILockBytes only) */
+static IStorage *g_stg; static IPropertyStorage *g_ps;
+static void rs_open(ILockBytes *lb)
+{
+    CHECK(!CreateILockBytesOnHGlobal(NULL, TRUE, &g_lb) && !StgCreateDocfileOnILockBytes(lb ? lb : g_lb, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &g_stg), "rounds: storage");
+}
+static void rs_open_app(void) { rs_open(&g_mylb); }
+static void rs_open_own(void) { rs_open(NULL); }
+static HRESULT rs_work(int i)
+{
+    WCHAR n[8] = { L's', (WCHAR)(L'a' + i % 7), 0 }; IStream *s = NULL; BYTE b[600]; ULARGE_INTEGER z = { .QuadPart = 5000 };
+    memset(b, i, sizeof b);
+    HRESULT hr = IStorage_CreateStream(g_stg, n, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &s);
+    if (hr) return hr;
+    for (int k = 0; k < 3 && !hr; k++) hr = IStream_Write(s, b, sizeof b, NULL);
+    if (!hr && i % 3 == 0) hr = IStream_SetSize(s, z);
+    IStream_Release(s);
+    if (!hr && i % 5 == 0) hr = IStorage_DestroyElement(g_stg, n);
+    return hr;
+}
+static void rs_close(void) { IStorage_Release(g_stg); ILockBytes_Release(g_lb); }
+static void rp_open(void)
+{
+    IPropertySetStorage *pss = NULL; static const FMTID fmt = { 0x12345678, 1, 2, { 3 } };
+    rs_open(NULL);
+    CHECK(!IStorage_QueryInterface(g_stg, &IID_IPropertySetStorage, (void **)&pss) &&
+          !IPropertySetStorage_Create(pss, &fmt, NULL, PROPSETFLAG_DEFAULT, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, &g_ps), "rounds: property set");
+    if (pss) IPropertySetStorage_Release(pss);
+}
+static HRESULT rp_work(int i)
+{
+    PROPSPEC sp[8]; PROPVARIANT v[8]; WCHAR t[40]; PROPID id; LPOLESTR nm = t;
+    i = i < 0 ? 0 : i; id = (PROPID)(2 + i % 9);
+    for (int k = 0; k < 40; k++) t[k] = (WCHAR)(k < 39 ? L'a' + (i % 9 + k) % 26 : 0);   /* (a name of its own for each property) */
+    for (int k = 0; k < 8; k++) { sp[k].ulKind = PRSPEC_PROPID; sp[k].propid = (PROPID)(2 + (i + k) % 9); v[k].vt = VT_LPWSTR; v[k].pwszVal = t; }
+    HRESULT hr = IPropertyStorage_WriteMultiple(g_ps, 8, sp, v, 2);
+    if (!hr) hr = IPropertyStorage_WritePropertyNames(g_ps, 1, &id, &nm);
+    if (!hr) hr = IPropertyStorage_DeleteMultiple(g_ps, 4, sp + 1);
+    return hr;
+}
+static void rp_close(void) { IPropertyStorage_Release(g_ps); rs_close(); }
+static IDWriteFactory *g_dwf; static IDWriteTextFormat *g_fmt; static UINT32 g_n; static WCHAR g_text[600];
+static void rd_open(void)
+{
+    static const WCHAR part[] = L"Office fjord \x05E9\x05DC\x05D5\x05DD 123 \x0645\x0631\x062D\x0628\x0627 \x4E2D\x6587, text.\n";
+    if (!g_dwf) {
+        CHECK(!DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&g_dwf) &&
+              !IDWriteFactory_CreateTextFormat(g_dwf, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"", &g_fmt), "rounds: DirectWrite");
+        while (g_n + N(part) <= N(g_text)) { memcpy(g_text + g_n, part, sizeof part); g_n += N(part) - 1; }
+    }
+    CHECK(!IDWriteFactory_CreateTextLayout(g_dwf, g_text, g_n, g_fmt, 200, 1000, &g_lay), "rounds: layout");
+}
+static HRESULT rd_work(int i)
+{
+    DWRITE_TEXT_METRICS m, w; DWRITE_TEXT_RANGE all = { 0, g_n }, r = { (UINT32)(i * 7) % g_n, 9 }; IDWriteTextLayout *fresh = NULL;
+    if (i < 0) {   /* the next user: the same formatting on a new layout measures the same */
+        HRESULT hr = IDWriteTextLayout_SetFontSize(g_lay, 15, all);
+        if (!hr) hr = IDWriteTextLayout_SetFontWeight(g_lay, DWRITE_FONT_WEIGHT_NORMAL, all);
+        if (!hr) hr = IDWriteTextLayout_GetMetrics(g_lay, &m);
+        if (hr) return hr;
+        IDWriteFactory_CreateTextLayout(g_dwf, g_text, g_n, g_fmt, 200, 1000, &fresh);
+        IDWriteTextLayout_SetFontSize(fresh, 15, all);
+        IDWriteTextLayout_GetMetrics(fresh, &w);
+        IDWriteTextLayout_Release(fresh);
+        CHECK(!memcmp(&m, &w, sizeof m), "rounds: DirectWrite: %u lines, height %f; on a new layout %u, %f", m.lineCount, m.height, w.lineCount, w.height);
+        return S_OK;
+    }
+    IDWriteTextLayout_SetFontSize(g_lay, (FLOAT)(9 + i % 9), r);
+    IDWriteTextLayout_SetFontWeight(g_lay, i & 1 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL, r);
+    return IDWriteTextLayout_GetMetrics(g_lay, &m);
+}
+static void rd_close(void) { IDWriteTextLayout_Release(g_lay); }
+static int (WINAPI *p_save)(void *, UINT *), (WINAPI *p_restore)(void *, UINT), (WINAPI *p_clip)(void *, INT, INT, INT, INT, int);
+static void rg_open(void)
+{
+    HMODULE m = GetModuleHandleA("gdiplus.dll");
+    if (!g_gfx) gdip_open();
+    m = GetModuleHandleA("gdiplus.dll");
+    *(FARPROC *)&p_save = GetProcAddress(m, "GdipSaveGraphics"); *(FARPROC *)&p_restore = GetProcAddress(m, "GdipRestoreGraphics"); *(FARPROC *)&p_clip = GetProcAddress(m, "GdipSetClipRectI");
+}
+static HRESULT rg_work(int i)
+{
+    UINT s[4]; int e = 0;
+    for (int k = 0; k < 4; k++) { e |= p_save(g_gfx, &s[k]); e |= p_clip(g_gfx, i % 50 + k, k, 60, 60, k ? 2 : 0); }
+    e |= p_restore(g_gfx, s[0]);
+    return e ? E_FAIL : S_OK;
+}
+static void rg_close(void) { p_clip(g_gfx, 0, 0, 100, 100, 0); }
+static const struct rounds { const char *name; void (*open)(void); HRESULT (*work)(int); void (*close)(void); int n, app; } rounds[] = {
+    { "ILockBytes", rs_open_app, rs_work, rs_close, 300, 1 }, { "storage", rs_open_own, rs_work, rs_close, 200 }, { "property set", rp_open, rp_work, rp_close, 200 },
+    { "DirectWrite", rd_open, rd_work, rd_close, 120 }, { "GDI+", rg_open, rg_work, rg_close, 200 } };
+static volatile HRESULT g_hr;
+static DWORD WINAPI rounds_thread(void *p) { const struct rounds *r = p; for (int i = 0;; i++) { r->work(i); InterlockedExchange(&g_in, 1); } }
+static DWORD WINAPI rounds_probe(void *p) { const struct rounds *r = p; g_hr = r->work(-1); return 0; }
+static void t_rounds(const struct rounds *r)
+{
+    int bad = 0, broken = 0; unsigned rnd = 1; LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    for (int i = 0; i < r->n; i++) {
+        r->open();
+        g_in = 0;
+        HANDLE t = CreateThread(NULL, 256 << 10, rounds_thread, (void *)r, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!t) { CHECK(0, "rounds: %s: no thread in round %d", r->name, i); return; }
+        while (!g_in) Sleep(0);
+        rnd = rnd * 1103515245u + 12345u;
+        QueryPerformanceCounter(&a);
+        do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < (rnd >> 16) % 700);
+        TerminateThread(t, 9);
+        CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "rounds: %s: not ended", r->name);
+        LONG n = g_prog;
+        CloseHandle(t);
+        if (i % 16 == 0) { Sleep(1); CHECK(g_prog == n, "rounds: %s: the program's code runs on", r->name); }
+        t = CreateThread(NULL, 0, rounds_probe, (void *)r, 0, NULL);
+        if (!t) { CHECK(0, "rounds: %s: no thread in round %d", r->name, i); return; }
+        if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0) { printf("FAIL: rounds: %s: HANG in round %d\n", r->name, i); TerminateProcess(GetCurrentProcess(), 3); }
+        CloseHandle(t);
+        if (r->app && g_hr == STG_E_REVERTED) broken++;
+        else if (g_hr) { bad++; if (bad == 1) printf("rounds: %s: %#lx in round %d\n", r->name, (unsigned long)g_hr, i); }
+        r->close();
+    }
+    CHECK(!bad, "rounds: %s: the next user failed in %d of %d rounds", r->name, bad, r->n);
+    CHECK(broken < r->n, "rounds: %s: always damaged", r->name);
+}
+
+/* ---- ended in the program's ILockBytes, under the locks of 12 documents, each in a stream of the one before: none stays
+ * locked, and what the calls left half changed is not used */
+enum { DEEP = 12 };
+static struct deep { ILockBytes lb; IStream *s; } g_deep[DEEP];
+static HRESULT STDMETHODCALLTYPE dp_read(ILockBytes *o, ULARGE_INTEGER at, void *p, ULONG n, ULONG *r)
+{
+    struct deep *d = (struct deep *)o; LARGE_INTEGER l = { .QuadPart = (LONGLONG)at.QuadPart };
+    HRESULT hr = IStream_Seek(d->s, l, STREAM_SEEK_SET, NULL);
+    return hr ? hr : IStream_Read(d->s, p, n, r);
+}
+static HRESULT STDMETHODCALLTYPE dp_write(ILockBytes *o, ULARGE_INTEGER at, const void *p, ULONG n, ULONG *w)
+{
+    struct deep *d = (struct deep *)o; LARGE_INTEGER l = { .QuadPart = (LONGLONG)at.QuadPart };
+    HRESULT hr = IStream_Seek(d->s, l, STREAM_SEEK_SET, NULL);
+    return hr ? hr : IStream_Write(d->s, p, n, w);
+}
+static HRESULT STDMETHODCALLTYPE dp_size(ILockBytes *o, ULARGE_INTEGER n) { return IStream_SetSize(((struct deep *)o)->s, n); }
+static HRESULT STDMETHODCALLTYPE dp_stat(ILockBytes *o, STATSTG *s, DWORD f) { (void)f; return IStream_Stat(((struct deep *)o)->s, s, STATFLAG_NONAME); }
+static HRESULT STDMETHODCALLTYPE wait_write(ILockBytes *o, ULARGE_INTEGER at, const void *p, ULONG n, ULONG *w)
+{
+    (void)o;
+    if (g_block) { InterlockedExchange(&g_in, 1); for (;;) Sleep(1000); }
+    return ILockBytes_WriteAt(g_lb, at, p, n, w);
+}
+static ILockBytesVtbl dp_vtbl = { lb_qi, lb_ref, lb_ref, dp_read, dp_write, lb_flush, dp_size, lb_lock, lb_lock, dp_stat };
+static ILockBytesVtbl wait_vtbl = { lb_qi, lb_ref, lb_ref, lb_read, wait_write, lb_flush, lb_size, lb_lock, lb_lock, lb_stat };
+static ILockBytes g_waitlb = { &wait_vtbl };
+static HRESULT deep_write(void)
+{
+    LARGE_INTEGER z = { 0 };
+    HRESULT hr = IStream_Seek(g_deep[DEEP - 1].s, z, STREAM_SEEK_END, NULL);
+    for (int i = 0; i < 64 && !hr; i++) hr = IStream_Write(g_deep[DEEP - 1].s, g_big, 4096, NULL);
+    return hr;
+}
+static DWORD WINAPI deep_thread(void *p) { (void)p; deep_write(); return 0; }
+static DWORD WINAPI deep_probe(void *p) { STATSTG st; g_hr = IStream_Stat((IStream *)p, &st, STATFLAG_NONAME); return 0; }
+static void t_deep(void)
+{
+    CHECK(!CreateILockBytesOnHGlobal(NULL, TRUE, &g_lb), "deep");
+    g_block = 0;
+    for (int i = 0; i < DEEP; i++) {
+        IStorage *s = NULL;
+        g_deep[i].lb.lpVtbl = &dp_vtbl;
+        CHECK(!StgCreateDocfileOnILockBytes(i ? &g_deep[i - 1].lb : &g_waitlb, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s) &&
+              !IStorage_CreateStream(s, L"s", STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &g_deep[i].s), "deep %d", i);
+        if (!g_deep[i].s) return;
+    }
+    CHECK(!deep_write(), "deep: a write through all of them");
+    g_in = 0; g_block = 1;
+    HANDLE t = CreateThread(NULL, 0, deep_thread, NULL, 0, NULL);
+    for (int i = 0; i < 2000 && !g_in; i++) Sleep(1);
+    CHECK(g_in, "deep: not in the program's WriteAt");
+    CHECK(TerminateThread(t, 9) && WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "deep");
+    CloseHandle(t);
+    g_block = 0;
+    for (int i = 0; i < DEEP; i++) {
+        t = CreateThread(NULL, 0, deep_probe, g_deep[i].s, 0, NULL);
+        if (WaitForSingleObject(t, 3000) != WAIT_OBJECT_0) { printf("FAIL: deep: document %d stays locked\n", i); TerminateProcess(GetCurrentProcess(), 3); }
+        CloseHandle(t);
+        CHECK(!g_hr, "deep: Stat %d: %#lx", i, (unsigned long)g_hr);
+        ULONG w = 0; HRESULT hr = IStream_Write(g_deep[i].s, g_big, 16, &w);
+        CHECK(hr == STG_E_REVERTED && !w, "deep: document %d is damaged: %#lx", i, (unsigned long)hr);
+    }
+}
+/* DirectWrite: ended in the inline object's GetMetrics, the layout is analysed again for its next user */
+static DWORD WINAPI inline_probe(void *p) { DWRITE_TEXT_METRICS m; g_hr = IDWriteTextLayout_GetMetrics(g_lay, &m); *(FLOAT *)p = m.width; return 0; }
+static void t_inline(void)
+{
+    FLOAT w = 0;
+    dw_open();
+    HANDLE t = at_work(&users[8], 0);
+    CHECK(TerminateThread(t, 9), "inline");
+    CloseHandle(t);
+    g_block = 0;
+    t = CreateThread(NULL, 0, inline_probe, &w, 0, NULL);
+    if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0) { printf("FAIL: inline: HANG\n"); TerminateProcess(GetCurrentProcess(), 3); }
+    CloseHandle(t);
+    CHECK(!g_hr && w > 10, "inline: GetMetrics of the next user: %#lx, width %f", (unsigned long)g_hr, w);
+}
+
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : NULL, *only = argc > 2 ? argv[2] : NULL;
@@ -392,6 +631,18 @@ int main(int argc, char **argv)
         return 0;
     }
     memset(g_big, 1, BIG);
+    if (!part || !strcmp(part, "waiter")) for (int i = 0; i < 6; i++) if (!only || !strcmp(only, users[i].name)) t_waiter(&users[i]);
+    if (part && !strcmp(part, "rounds")) for (int i = 0; i < N(rounds); i++) if (!only || !strcmp(only, rounds[i].name)) t_rounds(&rounds[i]);
+    if (!part) for (int i = 0; i < N(rounds); i++) {   /* a process each: what an ended thread leaves behind fills 32-bit address space after some 800 */
+        char a[64];
+        snprintf(a, sizeof a, "rounds \"%s\"", rounds[i].name);
+        DWORD c = child(a);
+        CHECK(!c, "%s: %u", a, (unsigned)c);
+    }
+    if (!part || !strcmp(part, "deep")) t_deep();
+    if (!part || !strcmp(part, "inline")) t_inline();
+    g_gfx = NULL;
+    if (part && strchr("wrdi", part[0]) && strcmp(part, "reenter")) goto done;
     for (int i = 0; i < N(users); i++) {
         const struct user *u = &users[i];
         if ((only && strcmp(only, u->name)) || (part && !strcmp(part, "reenter"))) continue;
@@ -409,6 +660,7 @@ int main(int argc, char **argv)
         if (!part || !strcmp(part, "exitthread")) t_exitthread(u);
     }
     if (!part || !strcmp(part, "reenter")) { if (part) capi_open(); t_reenter(); }
+done:
     if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d)\n", g_fail); return 1; }
     printf("TEST_TERM_LOCKS_1440 OK\n");
     return 0;

@@ -99,9 +99,11 @@ process and its children always see each other.
   `ExitProcess` drop the caller's own entries first. A thread that `TerminateThread` or `ExitProcess` stopped with
   entries (`susp_in` 5) is woken to drop them itself (`term_release`, `term_deferred_entry`: outside the signal
   handler, on a stack of its own; only the owner can unlock) and stops again; no object of the program is called
-  (`tt_unwind_ending`). In a `tt::CallLock` call (cryptography, storage files: never calls the program) it runs to the end of the call
-  first, as in a region: it may hold a lock inside OpenSSL, or its object is half changed; a fault meanwhile reaches no handler. The caller
-  waits at most 250 ms for all of it. A CRT stream stays locked for good, as on Windows (recorded).
+  (`tt_unwind_ending`). If its innermost entry is a held `tt::CallEntry` (`tt::CallLock`, `Lock` of storage, GDI+, DirectWrite, `obj_lock`;
+  bit 0 of `frame`), it runs to the end of the call first, as in a region: it may hold a lock inside OpenSSL, or its object is half changed;
+  a fault meanwhile reaches no handler. It ends earlier where it would call the program (`tt::AppCall`) or wait for another such lock.
+  A storage document left that way fails its next user with `STG_E_REVERTED`, a text layout is analysed again. A thread
+  that still waits for its lock ends at once. The caller waits at most 250 ms for all of it. A CRT stream stays locked for good, as on Windows (recorded).
 
 ## Address space
 

@@ -736,7 +736,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
         if (!pv && cb) return STG_E_INVALIDPOINTER_;
         ULONG put = 0;
         {
-            tt::UnwindLock serial(append_lock);
+            tt::CallLock serial(&append_lock);
             uint64_t off, end;
             {
                 tt::ScopedLock l(lock);

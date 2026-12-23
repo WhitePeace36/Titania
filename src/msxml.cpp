@@ -1013,7 +1013,7 @@ struct DocMultiUnwind {
             if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
                 tt_unwind_locks.e[idx] = { fp, h.locked[i], doc_unlock_unpin_unwind };
                 tt_unwind_locks.n = idx + 1;
-            }
+            } else tt_unwind_list_full();
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }

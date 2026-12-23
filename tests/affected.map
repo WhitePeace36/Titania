@@ -9197,6 +9197,10 @@ src/dssenh.cpp                 ^test_term_locks_1440\b
 src/msxml.cpp                  ^test_term_locks_1440\b
 src/msvcrt_io.cpp              ^test_term_locks_1440\b
 src/dwrite_layout.cpp          ^test_term_locks_1440\b
+src/mf_attr.h                  ^test_term_locks_1440\b
+src/ole32_propset.cpp          ^test_term_locks_1440\b
+src/gdiplus_draw.cpp           ^test_term_locks_1440\b
+src/gdiplus_metafile.cpp       ^test_term_locks_1440\b
 src/gdiplus_draw.h             ^test_term_locks_1440\b
 src/ole32_storage.cpp          ^test_term_locks_1440\b
 tests/test_term_locks_1440.c   ^test_term_locks_1440\b
