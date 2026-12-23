@@ -1729,7 +1729,8 @@ static void test_no_backend(void)
 }
 
 /* FlashWindow(Ex): an attention request (xdg_activation_v1 without a serial) for a window that is not
- * active; errors as Windows' (Wine's test_FlashWindow(Ex)). Bug: both returned TRUE and did nothing. */
+ * active; errors and return values as recorded on Windows 11 26100 (run 3, flash.bad.* and flash.wlhints_1759).
+ * Bug: both returned TRUE and did nothing. */
 static void test_flash(void)
 {
     BOOL (WINAPI *pFlashEx)(FLASHWINFO *) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "FlashWindowEx");
@@ -1738,7 +1739,7 @@ static void test_flash(void)
     pump_for(300);
     FLASHWINFO fi = { sizeof fi, NULL, FLASHW_TIMER, 3, 200 };
     SetLastError(0xdead);
-    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdead);
     CHECK(!pFlashEx(NULL) && GetLastError() == ERROR_NOACCESS);
     fi.hwnd = a; fi.cbSize = sizeof fi - 1;
@@ -1749,12 +1750,12 @@ static void test_flash(void)
     CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_PARAMETER);
     fi.cbSize = sizeof fi;
     SetLastError(0xdead);
-    CHECK(!FlashWindow(NULL, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
-    /* the inactive window: FALSE (not drawn active), an attention request; the active one: TRUE, none */
+    CHECK(!FlashWindow(NULL, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* the inactive window: 0x8000 too (its caption starts to flash as if it was on), an attention request; the active one: 0x8000, none */
     int before = hints ? hints(a, 5) : -1;
     fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
-    CHECK(pFlashEx(&fi) == FALSE);
-    CHECK(FlashWindow(b, TRUE) == TRUE);
+    CHECK(pFlashEx(&fi) == 0x8000);
+    CHECK(FlashWindow(b, TRUE) == 0x8000);
     fi.dwFlags = FLASHW_STOP;
     CHECK(pFlashEx(&fi) == FALSE);
     CHECK(fi.cbSize == sizeof fi && fi.hwnd == a && fi.dwFlags == FLASHW_STOP && fi.uCount == 3 && fi.dwTimeout == 200);   /* untouched */
@@ -1768,7 +1769,7 @@ static void test_flash(void)
     DestroyWindow(a);
     fi.hwnd = a; fi.dwFlags = FLASHW_ALL;
     SetLastError(0xdead);
-    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(!pFlashEx(&fi) && GetLastError() == ERROR_INVALID_PARAMETER);
     DestroyWindow(b);
     pump_for(50);
 }
