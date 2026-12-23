@@ -2399,6 +2399,24 @@ TT_EXPORTS("ntdll", threadpool_ntdll,
 
 /* ------------------------------------------------------------------ legacy timer queues and registered waits */
 
+#define WT_EXECUTEINTIMERTHREAD 0x20
+/* WT_EXECUTEINTIMERTHREAD: one thread runs these callbacks of all timer queues, one after another (sweep214 queue.*; bug: the
+ * flag was ignored, callbacks written without a lock ran on several threads at once) */
+static tp_pool *timer_thread_pool(void)
+{
+    static tp_pool *d = [] {
+        tp_pool *p = new tp_pool();
+        p->is_default = true;   /* never freed, keeps its thread */
+        p->max = 1;
+        tp_reg(p, TP_KIND_POOL);
+        tt::ScopedLock l(pools_lock);
+        if (!live_pools) live_pools = new std::vector<tp_pool *>();
+        live_pools->push_back(p);
+        return p;
+    }();
+    return d;
+}
+
 typedef void (WINAPI *WAITORTIMER)(void *, BOOLEAN);
 /* a timer queue: its timers, so DeleteTimerQueueEx deletes them (bug: they kept firing, with contexts
  * the program had freed); NULL is the default queue */
@@ -2524,6 +2542,7 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
     if (!l) { tq_unref(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->tp = tt_CreateThreadpoolTimer(legacy_timer_cb, l, nullptr);
     if (!l->tp) { delete l; tq_unref(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (flags & WT_EXECUTEINTIMERTHREAD) l->tp->owner.pool = timer_thread_pool();
     pthread_mutex_lock(&q->lock);
     if (q->deleting) {   /* a queue being deleted takes no timer (it would never go) */
         pthread_mutex_unlock(&q->lock);
@@ -2582,7 +2601,7 @@ static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
 {
     tp_timer *t = l->tp;
     item_owner *o = &t->owner;
-    bool own = tp_current == o;
+    bool own = tp_current == o, in_timer_thread = l->flags & WT_EXECUTEINTIMERTHREAD;   /* (one callback at a time) */
     if (completion == (HANDLE)(LONG_PTR)-1 && own) {
         /* the blocking form from the timer's own callback (review 242 M1, as UnregisterWaitEx): nothing of it may run
          * after this returns (bug: FALSE with ERROR_IO_PENDING while a periodic timer's other callbacks still ran or
@@ -2595,7 +2614,7 @@ static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
         timer_arm(&t->entry, 0, 0, false);
         timer_forget(&t->entry);
         pthread_mutex_lock(&o->lock);
-        if (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!in_timer_thread && (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP)) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         o->idle_waiters++;
         __atomic_fetch_or(&o->state, ST_DROP | ST_WAITERS, __ATOMIC_SEQ_CST);
         while (st_running(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST)) > 1) pthread_cond_wait(&o->idle, &o->lock);
@@ -2606,6 +2625,12 @@ static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
         return TRUE;
     }
     if (!claimed && !legacy_claim(l)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (in_timer_thread) {   /* its queued callback goes: a callback that deletes another timer of its thread would wait for ever */
+        timer_arm(&t->entry, 0, 0, false);
+        timer_forget(&t->entry);
+        owner_drop(o);
+        cancel_queued(o);
+    }
     if (completion == (HANDLE)(LONG_PTR)-1) {
         timer_arm(&t->entry, 0, 0, false);
         timer_forget(&t->entry);
@@ -2650,7 +2675,7 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     legacy_timer *self = nullptr;
     if (wait) for (legacy_timer *l = q->timers_head; l; l = l->q_next) if (tp_current == &l->tp->owner) self = l;
     bool self_dropping = false;   /* another callback of self is in its blocking self-delete, waiting for this one */
-    if (self) self_dropping = (__atomic_load_n(&self->tp->owner.state, __ATOMIC_ACQUIRE) & ST_DROP) != 0;
+    if (self && !(self->flags & WT_EXECUTEINTIMERTHREAD)) self_dropping = (__atomic_load_n(&self->tp->owner.state, __ATOMIC_ACQUIRE) & ST_DROP) != 0;
     /* a queue being deleted already (a second DeleteTimerQueueEx; review 246 L2: it replaced the first one's event,
      * which then waited for ever), or self's other callback waits for this one (review 246 L1): fails at once */
     if (q->deleting || self_dropping) {
