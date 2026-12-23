@@ -3044,7 +3044,7 @@ static void test_remote_nt(void)
         LARGE_INTEGER f, t0, t1; BOOL all = TRUE;
         /* the CPU time of a call here and in the target, the best of ten rounds: other programs on the machine do not
          * count, as they do in the time that passes. The target's part shows a round trip by itself: none, for any number of calls */
-        double us = 1e9, target_us = 1e9;
+        double us = 1e9, target_us = 1e9, pass = 1e9;   /* pass: the time that passes, which also sees a wait */
         QueryPerformanceFrequency(&f);
         for (int r = 0; r < 10; r++) {
             ULONG64 me0, me1, it0, it1;
@@ -3059,11 +3059,26 @@ static void test_remote_nt(void)
             double target = (double)(it1 - it0) * us_a_cycle / 1000, one = (double)(me1 - me0) * us_a_cycle / 1000 + target;
             if (one < us) us = one;
             if (target < target_us) target_us = target;
+            double all_of_it = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart / 1000;
+            if (all_of_it < pass) pass = all_of_it;
+        }
+        /* the same in 500 short windows, of which some run without another program in between (load 36: 2.6 to 3.4 us). Not instead of
+         * pass: the best of so many also finds the rare windows in which an answer from another thread came at once */
+        double wall = 1e9;
+        for (int w = 0; w < 500; w++) {
+            QueryPerformanceCounter(&t0);
+            for (int i = 0; i < 20; i++) all &= WriteProcessMemory(pi.hProcess, (BYTE *)base + 0x1000 + (i & 0xFF) * 4, &v, 4, &n);
+            QueryPerformanceCounter(&t1);
+            double u = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart / 20;
+            if (u < wall) wall = u;
         }
         CHECK(all);
         CHECK(us < 10);
+        CHECK(pass < 10);
+        CHECK(wall < 10);
         CHECK(target_us < 0.1);
-        if (us >= 10 || target_us >= 0.1) printf("  WriteProcessMemory loop: %.1f us a call, %.2f of it in the target\n", us, target_us);
+        if (us >= 10 || pass >= 10 || wall >= 10 || target_us >= 0.1)
+            printf("  WriteProcessMemory loop: %.1f us a call, %.2f of it in the target, %.1f us pass, %.1f in the best window\n", us, target_us, pass, wall);
         pb = (BYTE *)base + 0x1000; ps = 0x1000;
         CHECK(nprot(pi.hProcess, &pb, &ps, PAGE_NOACCESS, &old) == 0);
         SetLastError(0xdead);
