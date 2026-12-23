@@ -2080,27 +2080,31 @@ public:
             /* GetState can block until a renderer gets its sample: not under the graph lock */
             std::vector<IBaseFilter_ *> fs;
             for (auto *b : boxes) fs.push_back(b->f);
-            bool cued = all_cued(fs, 10);
-            for (auto *b : boxes) b->unpin();
+            bool cued = all_cued(fs, 10), ref = false;
             if (cued) {
-                {
-                    tt::ScopedLock al(g->async_lock_);
-                    g->worker_starting_ = true;
-                }
-                g->start_filters(g->default_start(), gen);
-                bool ref;
-                {
+                /* after another thread's seek or IMediaFilter::Run (bug: in the middle of it, so a filter was told to run
+                 * twice at once); after a seek the filters cue again */
+                Changing here(g);
+                cued = all_cued(fs, 0);
+                if (cued) {
+                    {
+                        tt::ScopedLock al(g->async_lock_);
+                        g->worker_starting_ = true;
+                    }
+                    g->start_filters(g->default_start(), gen);
                     tt::ScopedLock al(g->async_lock_);
                     ref = g->worker_ref_;
                     g->worker_starting_ = false;
                 }
-                if (ref) {
-                    if (!g->inner_release()) return;   /* the graph is gone */
-                    tt::ScopedLock al(g->async_lock_);
-                    g->worker_ref_ = false;
-                    pthread_cond_broadcast(&g->async_cond_);
-                }
-            } else {
+            }
+            for (auto *b : boxes) b->unpin();
+            if (ref) {
+                if (!g->inner_release()) return;   /* the graph is gone */
+                tt::ScopedLock al(g->async_lock_);
+                g->worker_ref_ = false;
+                pthread_cond_broadcast(&g->async_cond_);
+            }
+            if (!cued) {
                 tt::ScopedLock al(g->async_lock_);
                 if (!g->async_quit_ && g->run_pending_ && gen == g->run_gen_)
                     cond_wait_ms(&g->async_cond_, &g->async_lock_, 10);

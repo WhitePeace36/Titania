@@ -156,13 +156,14 @@ static IPinVtbl g_pin_vtbl = {
 static IPin g_pin = { &g_pin_vtbl };
 
 /* a media sample with the buffer `data` */
-typedef struct { IMediaSample s; BYTE *data; LONG len; BOOL raise_pointer; LONG pointer_calls; BOOL send; } Sample;
+typedef struct { IMediaSample s; BYTE *data; LONG len; BOOL raise_pointer; LONG pointer_calls; BOOL send; HANDLE entered, until; } Sample;   /* `until`: GetPointer sets `entered` and waits for it */
 static HRESULT WINAPI smp_pointer(IMediaSample *s, BYTE **p)
 {
     Sample *m = (Sample *)s;
     InterlockedIncrement(&m->pointer_calls);
     if (m->raise_pointer) *(volatile BYTE *)g_bad = 1;
     if (m->send) send_once();
+    if (m->until) { SetEvent(m->entered); WaitForSingleObject(m->until, 5000); }
     *p = m->data;
     return S_OK;
 }
@@ -460,6 +461,57 @@ static void part_render_window(void)
     IBaseFilter_Run(f, 0);
     ANSWERED(receive, arg, stop_filter, f);
     IMemInputPin_Release((IMemInputPin *)arg[0]);
+    IPin_Release(in);
+    IBaseFilter_Release(f);
+}
+/* Stop inside Stop: while a Stop waits for the sample that is being rendered it answers a message, whose handler stops and
+ * pauses the renderer. The outer Stop still keeps samples out (bug: the inner one let the next in, and the outer waited for it). */
+static Sample g_first, g_second;
+static IBaseFilter *g_renderer;
+static void *g_second_arg[2];
+static HANDLE g_second_thread;
+static DWORD WINAPI receive_main(void *p) { return (DWORD)receive(p); }
+static HRESULT send_only(void *p) { (void)p; send_once(); return S_OK; }
+static void stop_and_pause(void)
+{
+    SetEvent(g_first.until);
+    IBaseFilter_Stop(g_renderer);
+    IBaseFilter_Pause(g_renderer);
+    g_second_thread = CreateThread(NULL, 0, receive_main, g_second_arg, 0, NULL);
+    HANDLE any[2] = { g_second.entered, g_second_thread };
+    CHECK(WaitForMultipleObjects(2, any, FALSE, 3000) != WAIT_TIMEOUT, "Receive hangs");
+}
+static void part_stop_inside_stop(void)
+{
+    WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
+    AM_MEDIA_TYPE mt = { .majortype = MEDIATYPE_Audio, .subtype = MEDIASUBTYPE_PCM, .bFixedSizeSamples = TRUE, .lSampleSize = 4,
+                         .formattype = FORMAT_WaveFormatEx, .cbFormat = sizeof wf, .pbFormat = (BYTE *)&wf };
+    static BYTE data[W * H * 4];
+    IBaseFilter *f = g_renderer = make_filter(&CLSID_AudioRender);
+    IPin *in = first_pin(f);
+    IMemInputPin *mem = NULL;
+    FILTER_STATE st = -1;
+    HRESULT hr;
+    CHECK((hr = IPin_ReceiveConnection(in, &g_pin, &mt)) == S_OK, "ReceiveConnection %#lx", hr);
+    IPin_QueryInterface(in, &IID_IMemInputPin, (void **)&mem);
+    g_first = g_second = (Sample){ .s = { &g_smp_vtbl }, .data = data, .len = sizeof data };
+    g_first.entered = CreateEventW(NULL, TRUE, FALSE, NULL); g_first.until = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_second.entered = CreateEventW(NULL, TRUE, FALSE, NULL); g_second.until = CreateEventW(NULL, TRUE, FALSE, NULL);
+    void *arg[2] = { mem, &g_first };
+    g_second_arg[0] = mem; g_second_arg[1] = &g_second;
+    IBaseFilter_Pause(f);
+    HANDLE first = CreateThread(NULL, 0, receive_main, arg, 0, NULL);
+    CHECK(WaitForSingleObject(g_first.entered, 3000) == WAIT_OBJECT_0, "the sample is not rendered");
+    g_on_message = stop_and_pause;
+    if (answered(send_only, NULL, stop_filter, f, "Stop with a Stop inside", &hr)) CHECK(hr == S_OK, "Stop %#lx", hr);
+    CHECK(!g_second.pointer_calls, "a sample gets in while Stop waits");
+    SetEvent(g_second.until);
+    HANDLE both[2] = { first, g_second_thread };
+    CHECK(WaitForMultipleObjects(2, both, TRUE, 3000) == WAIT_OBJECT_0, "Receive hangs");
+    CHECK((hr = IBaseFilter_GetState(f, 3000, &st)) == S_OK && st == State_Stopped, "GetState %#lx, state %d", hr, st);
+    CloseHandle(first); CloseHandle(g_second_thread);
+    CloseHandle(g_first.entered); CloseHandle(g_first.until); CloseHandle(g_second.entered); CloseHandle(g_second.until);
+    IMemInputPin_Release(mem);
     IPin_Release(in);
     IBaseFilter_Release(f);
 }
@@ -849,6 +901,7 @@ static void part_notify_window(void)
 /* ---- Run against Pause and Stop ---- */
 typedef struct {
     IBaseFilter f;
+    IMediaSeeking seek;            /* with `seeks` only */
     volatile LONG state;           /* what the last call asked for */
     volatile LONG cueing;          /* GetState: VFW_S_STATE_INTERMEDIATE */
     volatile LONG runs;
@@ -859,6 +912,10 @@ typedef struct {
     HWND send_in_run;              /* Run sends a message to this window */
     volatile LONG answered;
     volatile LONG busy, overlaps;  /* Run called while another Run of this filter goes on */
+    REFERENCE_TIME start;          /* of the Run that was over last */
+    BOOL seeks;
+    HANDLE *cue_for;               /* once, in the query for IAMFilterMiscFlags or in SetPositions: cued, and a wait of 200 ms for these two events */
+    BOOL started_in;               /* one of them came */
     HANDLE in_pause, pause_until;  /* Pause sets the first and waits for the second, not longer than pause_ms */
     DWORD pause_ms;
     IFilterGraph *graph;
@@ -871,9 +928,19 @@ static void ask_graph(const Filter *m, IFilterGraph *g)
     IMediaControl *mc = NULL;
     if (m->asks && g && IFilterGraph_QueryInterface(g, &IID_IMediaControl, (void **)&mc) == S_OK) IMediaControl_Release(mc);
 }
+static void cue_now(Filter *m)
+{
+    HANDLE *runs = InterlockedExchangePointer((void **)&m->cue_for, NULL);
+    if (!runs) return;
+    InterlockedExchange(&m->cueing, 0);
+    m->started_in = WaitForMultipleObjects(2, runs, FALSE, 200) != WAIT_TIMEOUT;
+}
 static HRESULT WINAPI fl_qi(IBaseFilter *f, REFIID iid, void **out)
 {
+    Filter *m = (Filter *)f;
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IPersist) || IsEqualGUID(iid, &IID_IMediaFilter) || IsEqualGUID(iid, &IID_IBaseFilter)) { *out = f; return S_OK; }
+    if (IsEqualGUID(iid, &IID_IMediaSeeking) && m->seeks) { *out = &m->seek; return S_OK; }
+    if (IsEqualGUID(iid, &IID_IAMFilterMiscFlags) && !m->seeks) cue_now(m);
     *out = NULL;
     return E_NOINTERFACE;
 }
@@ -889,7 +956,6 @@ static HRESULT WINAPI fl_pause(IBaseFilter *f)
 static HRESULT WINAPI fl_run(IBaseFilter *f, REFERENCE_TIME t)
 {
     Filter *m = (Filter *)f;
-    (void)t;
     if (InterlockedIncrement(&m->busy) > 1) InterlockedIncrement(&m->overlaps);
     InterlockedIncrement(&m->runs);
     SetEvent(m->in_run);
@@ -900,6 +966,7 @@ static HRESULT WINAPI fl_run(IBaseFilter *f, REFERENCE_TIME t)
         if (m->stopped) { SetEvent(m->stopped); Sleep(100); }
     }
     InterlockedExchange(&m->state, State_Running);
+    m->start = t;
     InterlockedDecrement(&m->busy);
     return S_OK;
 }
@@ -934,6 +1001,26 @@ static HRESULT WINAPI fl_vendor(IBaseFilter *f, LPWSTR *v) { (void)f; (void)v; r
 static IBaseFilterVtbl g_fl_vtbl = { fl_qi, (void *)one_ref, (void *)one_ref, fl_clsid, fl_stop, fl_pause, fl_run, fl_state,
                                      fl_setclock, fl_getclock, fl_pins, fl_find, fl_info, fl_join, fl_vendor };
 
+/* the seeking interface of a filter with `seeks`: after SetPositions it cues again */
+static HRESULT WINAPI fs_qi(IMediaSeeking *s, REFIID iid, void **out) { return fl_qi(&CONTAINING_RECORD(s, Filter, seek)->f, iid, out); }
+static HRESULT WINAPI fs_caps(IMediaSeeking *s, DWORD *c) { (void)s; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI fs_format(IMediaSeeking *s, const GUID *f) { (void)s; return IsEqualGUID(f, &TIME_FORMAT_MEDIA_TIME) ? S_OK : S_FALSE; }
+static HRESULT WINAPI fs_get_format(IMediaSeeking *s, GUID *f) { (void)s; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+static HRESULT WINAPI fs_time(IMediaSeeking *s, LONGLONG *t) { (void)s; (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI fs_convert(IMediaSeeking *s, LONGLONG *to, const GUID *tf, LONGLONG from, const GUID *ff) { (void)s; (void)to; (void)tf; (void)from; (void)ff; return E_NOTIMPL; }
+static HRESULT WINAPI fs_set(IMediaSeeking *s, LONGLONG *c, DWORD cf, LONGLONG *e, DWORD ef)
+{
+    Filter *m = CONTAINING_RECORD(s, Filter, seek);
+    (void)c; (void)cf; (void)e; (void)ef;
+    if (m->cue_for) { cue_now(m); InterlockedExchange(&m->cueing, 1); }
+    return S_OK;
+}
+static HRESULT WINAPI fs_get(IMediaSeeking *s, LONGLONG *a, LONGLONG *b) { (void)s; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI fs_set_rate(IMediaSeeking *s, double r) { (void)s; (void)r; return S_OK; }
+static HRESULT WINAPI fs_rate(IMediaSeeking *s, double *r) { (void)s; *r = 1; return S_OK; }
+static IMediaSeekingVtbl g_fs_vtbl = { fs_qi, (void *)one_ref, (void *)one_ref, fs_caps, fs_caps, fs_format, fs_get_format, fs_get_format, fs_format,
+                                       fs_format, fs_time, fs_time, fs_time, fs_convert, fs_set, fs_get, fs_get, fs_set_rate, fs_rate, fs_time };
+
 typedef struct { IGraphBuilder *g; IMediaControl *mc; Filter f[2]; } RunTest;
 static void run_test_open(RunTest *t)
 {
@@ -942,6 +1029,7 @@ static void run_test_open(RunTest *t)
     IGraphBuilder_QueryInterface(t->g, &IID_IMediaControl, (void **)&t->mc);
     for (int i = 0; i < 2; i++) {
         t->f[i].f.lpVtbl = &g_fl_vtbl;
+        t->f[i].seek.lpVtbl = &g_fs_vtbl;
         t->f[i].in_run = CreateEventW(NULL, FALSE, FALSE, NULL);
         CHECK(IGraphBuilder_AddFilter(t->g, &t->f[i].f, i ? L"b" : L"a") == S_OK, "AddFilter");
     }
@@ -1221,6 +1309,53 @@ static void part_filter_run_order(void)
     both_in(&t, State_Running, "the new Run");
     CloseHandle(t.f[0].stopped);
     IMediaFilter_Release(mf);
+    run_test_close(&t);
+}
+
+/* IMediaFilter::Run while the filters still cue after Run, and they are ready in the middle of it: they run once, with the new
+ * start time (bug: the thread that waits for the cueing told the same filter to run at the same time) */
+static void part_filter_run_cueing(void)
+{
+    RunTest t;
+    IMediaFilter *mf = NULL;
+    HRESULT hr;
+    run_test_open(&t);
+    HANDLE runs[2] = { t.f[0].in_run, t.f[1].in_run };
+    IGraphBuilder_QueryInterface(t.g, &IID_IMediaFilter, (void **)&mf);
+    t.f[0].cueing = 1;
+    CHECK((hr = IMediaControl_Run(t.mc)) == S_FALSE, "Run while cueing: %#lx", hr);
+    t.f[0].run_ms = t.f[1].run_ms = 100;
+    t.f[0].cue_for = runs;
+    CHECK((hr = IMediaFilter_Run(mf, 5)) == S_OK, "Run %#lx", hr);
+    CHECK(!t.f[0].cue_for, "the filter was not asked for IAMFilterMiscFlags");
+    both_in(&t, State_Running, "IMediaFilter::Run while the filters cue");
+    CHECK(!t.f[0].overlaps && !t.f[1].overlaps, "Run was called while the filter was in the Run before (%ld, %ld)", t.f[0].overlaps, t.f[1].overlaps);
+    CHECK(t.f[0].runs == 1 && t.f[1].runs == 1, "%ld and %ld runs", t.f[0].runs, t.f[1].runs);
+    CHECK(t.f[0].start == 5 && t.f[1].start == 5, "the filters run from %lld and %lld", (long long)t.f[0].start, (long long)t.f[1].start);
+    IMediaFilter_Release(mf);
+    run_test_close(&t);
+}
+/* a seek while the filters still cue after Run: they start after it, once they have cued again (bug: in the middle of it) */
+static void part_seek_cueing(void)
+{
+    RunTest t;
+    IMediaSeeking *ms = NULL;
+    LONGLONG to = 100000;
+    HRESULT hr;
+    run_test_open(&t);
+    HANDLE runs[2] = { t.f[0].in_run, t.f[1].in_run };
+    IGraphBuilder_QueryInterface(t.g, &IID_IMediaSeeking, (void **)&ms);
+    t.f[0].seeks = TRUE;
+    t.f[0].cueing = 1;
+    CHECK((hr = IMediaControl_Run(t.mc)) == S_FALSE, "Run while cueing: %#lx", hr);
+    t.f[0].cue_for = runs;
+    CHECK((hr = IMediaSeeking_SetPositions(ms, &to, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning)) == S_OK, "SetPositions %#lx", hr);
+    CHECK(!t.f[0].cue_for && !t.f[0].started_in, "the filters start in the middle of the seek");
+    CHECK(WaitForMultipleObjects(2, runs, FALSE, 100) == WAIT_TIMEOUT && !t.f[0].runs && !t.f[1].runs, "the filters start while they cue after the seek");
+    t.f[0].cueing = 0;
+    CHECK(WaitForMultipleObjects(2, runs, TRUE, 3000) == WAIT_OBJECT_0, "the filters do not start after the seek");
+    CHECK(t.f[0].runs == 1 && t.f[1].runs == 1, "%ld and %ld runs", t.f[0].runs, t.f[1].runs);
+    IMediaSeeking_Release(ms);
     run_test_close(&t);
 }
 
@@ -3025,8 +3160,8 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
     P(graph_names), P(run_stop), P(run_stop_pausing), P(pause_run_pausing), P(graph_last_release), P(run_pause), P(run_stop_inside), P(run_stop_window),
-    P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(stop_full_renderer), P(seek_last_release), P(notify_window),
-    P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order),
+    P(render_window), P(stop_inside_stop), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(stop_full_renderer), P(seek_last_release), P(notify_window),
+    P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order), P(filter_run_cueing), P(seek_cueing),
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
