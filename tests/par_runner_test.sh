@@ -173,6 +173,13 @@ for f in '^hello ' 'fh3 noexcept|XMA2' 'exit code\)$|loop{' '^cxx.*\bthrow\b|(no
     ck "TITANIA_TEST_ONLY='$f' selects what grep -E does" 'cmp -s "$D/sel" "$D/sel-want"' || diff "$D/sel" "$D/sel-want"
 done
 
+# 3f. tests/sandbox.sh: nothing of the host is writable, /tmp is empty, the exit code comes back, what is left behind ends
+# (the sleep would hold this pipe for 60 s)
+out=$(timeout -k 2 20 sh tests/sandbox.sh sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A /tmp /dev/shm "/run/user/$(id -u)" | grep -v ":$" | grep .
+    sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none}"; exit 7'); rc=$?
+ck "sandbox.sh: exit code 7" '[ $rc = 7 ]'
+ck "sandbox.sh: private, empty, read-only host" '[ "$out" = "/tmp/pfx none" ]' || printf '%s\n' "$out"
+
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"
 mj() { env -u TITANIA_TEST_JOBS -u TEST_JOBS -u MAKEFLAGS -u MAKELEVEL -u MFLAGS "$@" --no-print-directory -f "$D/mk" _print; }

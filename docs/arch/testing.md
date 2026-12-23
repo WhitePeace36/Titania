@@ -95,6 +95,17 @@ system Wine's i386-windows); skipped without Wine i386 DLLs or when they are str
 - `test_winhttpws_keys_1440` needs a host libcurl before 7.88 or after 8.11: with those between, WebSockets over TLS read
   and write without the records in memory that the test is about (`src/http.cpp`).
 
+## Short runs
+- `timeout -k 2 60 sh tests/sandbox.sh -w "$PWD" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh`: the sandbox of
+  AGENTS.md. Its private `/tmp` has no huge pages: with bwrap's own `--tmpfs` a prefix takes 1 GB of memory on kernels whose
+  tmpfs default is `huge=always` (each small file 2 MB) and a third more CPU time.
+- A run with `TITANIA_TEST_ONLY` spends 0.4 s on itself. A setup (server, clips, compositor) belongs between two `#@ TAG` lines
+  behind `want TAG`, a check of the host into a function that asks once (`have_av`, `have_dbus`).
+- What a test costs (x64): a program in a running session 0.08 s of CPU time, a session of
+  its own 0.35 s (the service hosts and the prefix). So: many cases in one program, many programs in one session.
+- Wait for the event, never for a time: a marker file or line, `until ...; do sleep 0.05; done` with a limit. A fixed sleep
+  only where the time itself is tested.
+
 ## Parallel test runner
 `make check -jN` (also `check32`, `check-affected`, `check32-affected`; `TEST_JOBS=N` or `TITANIA_TEST_JOBS=N`
 win, `TEST_JOBS=1` builds in parallel and tests serially) runs N tests at a time; a plain `make check` stays serial.
