@@ -160,13 +160,52 @@ static void acm_driver(void)
     CHECK(!seen.found && seen.all == built_in, "after acmDriverRemove: %d, ours %d times", seen.all, seen.found);
 }
 
+/* acmDriverRemove while the process ends (in DllMain, here in a TLS callback): the other threads are stopped already, one of them
+ * inside the driver (bug: it waited for that thread until the process was ended by force) */
+static HACMDRIVERID at_exit;
+static void NTAPI on_tls(void *h, DWORD why, void *p)
+{
+    (void)h; (void)p;
+    if (why == DLL_PROCESS_DETACH && at_exit) TerminateProcess(GetCurrentProcess(), 1000 + acmDriverRemove(at_exit, 0));
+}
+__attribute__((section(".CRT$XLB"), used)) PIMAGE_TLS_CALLBACK media_clock_tls = on_tls;
+static DWORD WINAPI asks(void *p) { static ACMDRIVERDETAILSW d; (void)p; d.cbStruct = sizeof d; return acmDriverDetailsW(at_exit, &d, 0); }
+static DWORD WINAPI removes(void *p) { (void)p; return acmDriverRemove(at_exit, 0); }
+static int exit_child(UINT message)
+{
+    MMRESULT r = acmDriverAddW(&at_exit, GetModuleHandleW(NULL), (LPARAM)driver, 0, ACM_DRIVERADDF_FUNCTION);
+    CHECK(!r, "acmDriverAdd: %u", r);
+    inside = CreateEventW(NULL, FALSE, FALSE, NULL);
+    stay_at = message;
+    CreateThread(NULL, 0, message == 0x600A ? asks : removes, NULL, 0, NULL);
+    CHECK(!WaitForSingleObject(inside, 10000), "the driver was not called");
+    return fails;
+}
+static void at_process_end(const char *self)
+{
+    static const UINT in[] = { 0x600A, 5 };   /* acmDriverDetails goes on; another acmDriverRemove goes on */
+    for (int i = 0; i < 2; i++) {
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+        char cmd[MAX_PATH + 40]; DWORD code = 0;
+        snprintf(cmd, sizeof cmd, "\"%s\" exit %u", self, in[i]);
+        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "CreateProcess: %lu", GetLastError());
+        if (!ok) continue;
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CHECK(code == 1000, "acmDriverRemove at the process end while a thread is in %x: exit code %lu", in[i], code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
+    if (argc > 2) return exit_child(atoi(argv[2]));
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     amstream_first();
     clock_idle();
     acm_driver();
+    at_process_end(argv[0]);
     CoUninitialize();
     if (!fails) printf("TEST_MEDIA_CLOCK_1440 OK\n");
     return fails != 0;
