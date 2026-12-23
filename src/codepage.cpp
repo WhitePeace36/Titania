@@ -528,7 +528,12 @@ WCHAR *tt_a2w(const char *s, int len, unsigned cp)
     if (n < 0 || (size_t)n > (SIZE_MAX / 2) - 1) return nullptr;
     WCHAR *w = (WCHAR *)malloc(((size_t)n + 1) * 2);
     if (!w) return nullptr;
-    if (n) tt_mb_to_utf16(cp, s, sl, w, n);
+    /* another count than before: another thread changes the program's string. Again, into zeros: no byte of ours gets out */
+    for (int k = 0; n && __builtin_expect(tt_mb_to_utf16(cp, s, sl, w, n) != n, 0) && k < 8; k++) {
+        free(w);
+        n = tt_mb_to_utf16(cp, s, sl, nullptr, 0);
+        if (n < 0 || !(w = (WCHAR *)calloc((size_t)n + 1, 2))) return nullptr;
+    }
     w[n] = 0;
     return w;
 }
@@ -540,7 +545,11 @@ char *tt_w2a(const WCHAR *w, int len, unsigned cp)
     if (n < 0) return nullptr;
     char *s = (char *)malloc((size_t)n + 1);
     if (!s) return nullptr;
-    if (n) tt_utf16_to_mb(cp, w, wl, s, n);
+    for (int k = 0; n && __builtin_expect(tt_utf16_to_mb(cp, w, wl, s, n) != n, 0) && k < 8; k++) {   /* as in tt_a2w */
+        free(s);
+        n = tt_utf16_to_mb(cp, w, wl, nullptr, 0);
+        if (n < 0 || !(s = (char *)calloc((size_t)n + 1, 1))) return nullptr;
+    }
     s[n] = 0;
     return s;
 }

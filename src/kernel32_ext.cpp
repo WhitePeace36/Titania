@@ -5363,7 +5363,9 @@ static WINAPI BOOL tt_ExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR
     DWORD need = ex(src, NULL, 0);
     if (!need) return FALSE;
     if (need > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    return ex(src, dst, size) ? TRUE : FALSE;
+    need = ex(src, dst, size);   /* (a variable may have got longer since) */
+    if (need > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    return need ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_ExpandEnvironmentStringsForUserA(HANDLE token, const char *src, char *dst, DWORD size)
 {
@@ -5375,7 +5377,7 @@ static WINAPI BOOL tt_ExpandEnvironmentStringsForUserA(HANDLE token, const char 
     if (!need) return FALSE;
     if (need - 1 > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     std::vector<char> tmp(need);
-    ex(src, tmp.data(), need);
+    if (ex(src, tmp.data(), need) > need) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);   /* (longer since) */
     size_t n = strlen(tmp.data());
     if (n + 1 > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     memcpy(dst, tmp.data(), n + 1);

@@ -302,7 +302,12 @@ char *tt_w2u(const WCHAR *w, int len)
     int wl = len < 0 ? (int)tt_wcslen(w) : len;
     int n = tt_utf16_to_utf8(w, wl, NULL, 0);
     char *s = ((char*)malloc(n + 1));
-    tt_utf16_to_utf8(w, wl, s, n);
+    /* w may be the program's: when another thread changed it since the count, count and convert again */
+    while (__builtin_expect(tt_utf16_to_utf8(w, wl, s, n) != n, 0)) {
+        free(s);
+        n = tt_utf16_to_utf8(w, wl, NULL, 0);
+        s = (char *)malloc(n + 1);
+    }
     s[n] = 0;
     return s;
 }
@@ -313,7 +318,11 @@ WCHAR *tt_u2w(const char *s, int len)
     int sl = len < 0 ? (int)strlen(s) : len;
     int n = tt_utf8_to_utf16(s, sl, NULL, 0);
     WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    tt_utf8_to_utf16(s, sl, w, n);
+    while (__builtin_expect(tt_utf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
+        free(w);
+        n = tt_utf8_to_utf16(s, sl, NULL, 0);
+        w = (WCHAR *)malloc((n + 1) * 2);
+    }
     w[n] = 0;
     return w;
 }
