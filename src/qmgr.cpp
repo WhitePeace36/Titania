@@ -42,11 +42,15 @@ static constexpr HRESULT BG_E_MISSING_FILE_SIZE_              = (HRESULT)0x80200
 static constexpr HRESULT BG_E_INSUFFICIENT_HTTP_SUPPORT_      = (HRESULT)0x80200012;
 static constexpr HRESULT BG_E_INSUFFICIENT_RANGE_SUPPORT_     = (HRESULT)0x80200013;
 static constexpr HRESULT BG_S_PARTIAL_COMPLETE_               = 0x00200017;
+static constexpr HRESULT BG_E_PROXY_LIST_TOO_LARGE_           = (HRESULT)0x80200018;
+static constexpr HRESULT BG_E_PROXY_BYPASS_LIST_TOO_LARGE_    = (HRESULT)0x80200019;
 static constexpr HRESULT BG_E_INVALID_SERVER_RESPONSE_        = (HRESULT)0x8020001B;
 static constexpr HRESULT BG_E_STRING_TOO_LONG_                = (HRESULT)0x80200021;
 static constexpr HRESULT BG_E_INVALID_RANGE_                  = (HRESULT)0x8020002B;
 static constexpr HRESULT BG_E_OVERLAPPING_RANGES_             = (HRESULT)0x8020002C;
+static constexpr HRESULT BG_E_INVALID_PROXY_INFO_             = (HRESULT)0x8020003F;
 static constexpr HRESULT BG_E_TOO_MANY_RANGES_IN_FILE_        = (HRESULT)0x80200052;
+static constexpr HRESULT BG_E_MAXDOWNLOAD_TIMEOUT_            = (HRESULT)0x80200054;
 static constexpr HRESULT BG_E_HTTP_ERROR_0_                   = (HRESULT)0x80190000;   /* + the status */
 static constexpr uint64_t BG_SIZE_UNKNOWN_                   = ~(uint64_t)0;
 static constexpr uint64_t BG_LENGTH_TO_EOF_                  = ~(uint64_t)0;
@@ -396,6 +400,7 @@ struct JobData {
     TransferError error;        /* of the states ERROR and TRANSIENT_ERROR */
     std::shared_ptr<FileData> error_file;
     ULONG error_count = 0;
+    uint64_t used_100ns = 0;    /* time in the states CONNECTING and TRANSFERRING since Resume */
     uint64_t stuck_since = 0;   /* tt_monotonic_100ns of the first transient error without progress after it; 0: none */
 
     ~JobData()
@@ -958,7 +963,7 @@ public:
     {
         tt::ScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        data_->min_retry_delay = Seconds;
+        data_->min_retry_delay = std::max<ULONG>(Seconds, 5);   /* the least BITS takes */
         return S_OK;
     }
     HRESULT WINAPI GetMinimumRetryDelay(ULONG *Seconds) override
@@ -997,6 +1002,10 @@ public:
         std::u16string pl, pb;
         if (ProxyList && !probe_u16(ProxyList, pl)) return E_INVALIDARG;
         if (ProxyBypassList && !probe_u16(ProxyBypassList, pb)) return E_INVALIDARG;
+        if (ProxyUsage > 3 /* BG_JOB_PROXY_USAGE_AUTODETECT */) return E_NOTIMPL;
+        if (ProxyUsage == 2 /* BG_JOB_PROXY_USAGE_OVERRIDE */ ? !ProxyList : ProxyList || ProxyBypassList) return E_INVALIDARG;
+        if (pl.size() > 4000) return BG_E_PROXY_LIST_TOO_LARGE_;
+        if (pb.size() > 4000) return BG_E_PROXY_BYPASS_LIST_TOO_LARGE_;
         tt::ScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
         data_->proxy_usage = ProxyUsage;
@@ -1234,6 +1243,7 @@ struct UrlParts {   /* URL_COMPONENTS */
 struct Transfer {
     JobData &job;
     const uint32_t run;
+    uint64_t end = 0;   /* tt_monotonic_100ns when SetMaximumDownloadTime's time is over */
     void *session = nullptr, *connection = nullptr;
 
     Transfer(JobData &j, uint32_t r) : job(j), run(r) {}
@@ -1262,9 +1272,10 @@ struct Request {   /* closed here, or by who stops the job meanwhile */
 static TransferError local_error() { return { last_error_hr(), BG_ERROR_CONTEXT_LOCAL_FILE_, false }; }
 static TransferError remote_error(HRESULT hr, bool transient = false) { return { hr, BG_ERROR_CONTEXT_REMOTE_FILE_, transient }; }
 /* the last error of a WinHTTP call. Another try can help after: timeout, name not resolved, cannot connect, connection lost */
-static TransferError http_error()
+static TransferError http_error(const Transfer &t)
 {
     DWORD e = tt_get_last_error();
+    if (t.end && tt_monotonic_100ns() >= t.end) return remote_error(BG_E_MAXDOWNLOAD_TIMEOUT_);
     return remote_error((HRESULT)(0x80070000u | e), e == 12002 || e == 12007 || e == 12029 || e == 12030);
 }
 
@@ -1307,7 +1318,7 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
     UrlParts u = {};
     u.dwStructSize = sizeof u;
     u.dwSchemeLength = u.dwHostNameLength = u.dwUserNameLength = u.dwPasswordLength = u.dwUrlPathLength = u.dwExtraInfoLength = (DWORD)-1;
-    if (!w.CrackUrl((LPCWSTR)url.c_str(), 0, 0, &u)) return http_error();
+    if (!w.CrackUrl((LPCWSTR)url.c_str(), 0, 0, &u)) return http_error(t);
     std::u16string host((const char16_t *)u.lpszHostName, u.dwHostNameLength);
     std::u16string path((const char16_t *)u.lpszUrlPath, u.dwUrlPathLength);
     path.append((const char16_t *)u.lpszExtraInfo, u.dwExtraInfoLength);
@@ -1316,7 +1327,7 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
     t.connection = w.Connect(t.session, (LPCWSTR)host.c_str(), u.nPort, 0);
     void *h = t.connection ? w.OpenRequest(t.connection, (LPCWSTR)u"GET", (LPCWSTR)path.c_str(), nullptr, nullptr, nullptr,
                                            u.nScheme == 2 /* https */ ? 0x00800000u /* WINHTTP_FLAG_SECURE */ : 0) : nullptr;
-    if (!h) return http_error();
+    if (!h) return http_error(t);
     {
         tt::ScopedLock l(t.job.mu);
         if (t.job.run == t.run) r.h = t.job.request = h;
@@ -1325,7 +1336,7 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
     std::u16string headers = u"Accept: */*\r\nAccept-Encoding: identity\r\n" + extra;
     DWORD n = sizeof *status;
     if (!w.SendRequest(h, (LPCWSTR)headers.c_str(), (DWORD)headers.size(), nullptr, 0, 0, 0) || !w.ReceiveResponse(h, nullptr) ||
-        !w.QueryHeaders(h, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE, FLAG_NUMBER */, nullptr, status, &n, nullptr)) return http_error();
+        !w.QueryHeaders(h, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE, FLAG_NUMBER */, nullptr, status, &n, nullptr)) return http_error(t);
     return {};
 }
 
@@ -1360,7 +1371,7 @@ static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *requ
     std::vector<BYTE> buf(65536);
     while (length) {
         DWORD n = 0, put = 0;
-        if (!winhttp().ReadData(request, buf.data(), (DWORD)std::min<uint64_t>(length, buf.size()), &n)) return http_error();
+        if (!winhttp().ReadData(request, buf.data(), (DWORD)std::min<uint64_t>(length, buf.size()), &n)) return http_error(t);
         if (!n) return length == BG_SIZE_UNKNOWN_ ? TransferError{} : remote_error((HRESULT)0x80072EFE /* ERROR_WINHTTP_CONNECTION_ERROR */, true);
         if (!write(file, buf.data(), n, &put, nullptr)) return local_error();
         if (put != n) return { (HRESULT)0x80070070 /* ERROR_DISK_FULL */, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
@@ -1370,6 +1381,7 @@ static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *requ
         f.bytes_transferred = *done;
         t.job.stuck_since = 0;
         if (t.job.run != t.run) return { S_FALSE };
+        if (t.end && tt_monotonic_100ns() >= t.end) return remote_error(BG_E_MAXDOWNLOAD_TIMEOUT_);
     }
     return {};
 }
@@ -1463,23 +1475,32 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
 
 static TransferError transfer_file(Transfer &t, FileData &f)
 {
-    std::u16string url, local;
+    std::u16string url, local, proxy, bypass;
+    DWORD usage;
     bool dynamic;
+    int limit_ms = 300000;   /* no answer or no data for so long is an error */
     {
         tt::ScopedLock l(t.job.mu);
         url = f.remote_url;
         local = f.local_name;
         dynamic = t.job.dynamic_content;
+        usage = t.job.proxy_usage;
+        proxy = t.job.proxy_list;
+        bypass = t.job.proxy_bypass;
     }
     /* shortcut: no uploads; a program that sends files with BITS is told so */
     if (t.job.type != 0 /* BG_JOB_TYPE_DOWNLOAD */) return remote_error(BG_E_INSUFFICIENT_HTTP_SUPPORT_);
     uint64_t size = 0;
     if (is_http(url)) {
         if (!t.session) {
-            t.session = winhttp().Open((LPCWSTR)u"Microsoft BITS/7.8", 4 /* WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY */, nullptr, nullptr, 0);
-            if (!t.session) return http_error();
-            winhttp().SetTimeouts(t.session, 300000, 60000, 300000, 300000);   /* no answer or no data for so long is an error */
+            t.session = winhttp().Open((LPCWSTR)u"Microsoft BITS/7.8", usage == 1 ? 1 /* WINHTTP_ACCESS_TYPE_NO_PROXY */ :
+                                       usage == 2 ? 3 /* NAMED_PROXY */ : 4 /* AUTOMATIC_PROXY */,
+                                       usage == 2 ? (LPCWSTR)proxy.c_str() : nullptr, usage == 2 && !bypass.empty() ? (LPCWSTR)bypass.c_str() : nullptr, 0);
+            if (!t.session) return usage == 2 ? remote_error(BG_E_INVALID_PROXY_INFO_) : http_error(t);
         }
+        const uint64_t now = tt_monotonic_100ns();
+        limit_ms = (int)std::min<uint64_t>((uint64_t)limit_ms, now < t.end ? (t.end - now) / 10000 + 1 : 1);
+        winhttp().SetTimeouts(t.session, limit_ms, std::min(limit_ms, 60000), limit_ms, limit_ms);
         TransferError e = transfer_http(t, f, url, local, dynamic);
         if (e.code != S_OK) return e;
         tt::ScopedLock l(t.job.mu);
@@ -1578,12 +1599,24 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
     close(pi.thread);
 }
 
+/* a second of the retry and time limits; shorter for the tests */
+static uint32_t second_ms()
+{
+    static const uint32_t ms = [] {
+        const char *k = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_BITS_SECOND_MS");
+        int n = k && !strcmp(k, "1") && v ? atoi(v) : 0;
+        return n > 0 ? (uint32_t)n : 1000u;
+    }();
+    return ms;
+}
+
 static void run_job(const std::shared_ptr<JobData> &job)
 {
     const pid_t me = tt_current()->tid;
     for (;;) {
         uint32_t run;
-        uint64_t wait_ms = 0;
+        uint64_t began = tt_monotonic_100ns(), wait_ms = 0;
+        const uint64_t second = second_ms() * 10000ull;
         {
             tt::ScopedLock l(job->mu);
             if (job->state != BG_JOB_STATE_QUEUED_) { job->worker = false; return; }
@@ -1598,6 +1631,8 @@ static void run_job(const std::shared_ptr<JobData> &job)
                 {
                     tt::ScopedLock l(job->mu);
                     if (job->run != run) { e.code = S_FALSE; break; }
+                    uint64_t limit = job->max_download_time * second;
+                    t.end = began + (limit > job->used_100ns ? limit - job->used_100ns : 0);
                     auto next = std::find_if(job->files.begin(), job->files.end(), [](const auto &x) { return !x->completed; });
                     if (next == job->files.end()) {
                         job->state = BG_JOB_STATE_TRANSFERRED_;
@@ -1621,15 +1656,16 @@ static void run_job(const std::shared_ptr<JobData> &job)
             pthread_cond_broadcast(&job->idle);
             const uint64_t now = tt_monotonic_100ns();
             if (job->run != run) continue;   /* stopped, and perhaps started again */
+            job->used_100ns += now - began;
             if (e.code != S_OK) {
                 if (!job->stuck_since) job->stuck_since = now;
-                const uint64_t stuck = (now - job->stuck_since) / 10000000u;
+                const uint64_t stuck = (now - job->stuck_since) / second;
                 if (job->min_retry_delay > job->no_progress_timeout || stuck >= job->no_progress_timeout) e.transient = false;
                 job->error = e;
                 job->error_count++;
                 job->state = e.transient ? BG_JOB_STATE_TRANSIENT_ERROR_ : BG_JOB_STATE_ERROR_;
                 job->times.ModificationTime = bits_now_ft();
-                wait_ms = std::min<uint64_t>((uint64_t)job->min_retry_delay * 1000u, 0xFFFFFFFEu);
+                wait_ms = std::min<uint64_t>((uint64_t)job->min_retry_delay * second_ms(), 0xFFFFFFFEu);
             }
         }
         if (!e.transient) { notify_end(job, run); continue; }
@@ -1659,6 +1695,7 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
         /* local files are copied at once, but a callback never comes inside the program's own Resume */
         now = !job->notify_iface && std::none_of(job->files.begin(), job->files.end(), [](const auto &f) { return !f->completed && is_http(f->remote_url); });
         job->state = BG_JOB_STATE_QUEUED_;
+        job->used_100ns = 0;
         job->stuck_since = 0;
         request = stop_transfer(*job);
         fresh = !std::exchange(job->worker, true);

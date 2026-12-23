@@ -5,6 +5,7 @@
  *   full         (run on a "full disk", TITANIA_IO_URING=wfail) the job says so and leaves no file
  *   ranges       AddFileWithRanges ignored the ranges and fetched the whole file, with success
  *   cmdline      the program of SetNotifyCmdLine was never started
+ *   limits       SetProxySettings, SetMinimumRetryDelay, SetNoProgressTimeout, SetMaximumDownloadTime were only given back
  */
 #define COBJMACROS
 #define INITGUID
@@ -20,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef BG_E_MAXDOWNLOAD_TIMEOUT
+#define BG_E_MAXDOWNLOAD_TIMEOUT 0x80200054
+#endif
 static volatile LONG fails;
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL line %d: ", __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); InterlockedIncrement(&fails); } } while (0)
 
@@ -493,6 +497,63 @@ static void test_cmdline(void)
     CHECK(WaitForSingleObject(sem[0], 300) == WAIT_TIMEOUT && WaitForSingleObject(sem[1], 0) == WAIT_TIMEOUT, "started once too often");
 }
 
+static void test_limits(void)
+{
+    WCHAR proxy[64];
+    BG_ERROR_CONTEXT ctx;
+    ULONG n = 0;
+    HRESULT hr;
+    IBackgroundCopyJob3 *j = new_job();
+    swprintf(proxy, 64, L"http=http://127.0.0.1:%d", port);
+    CHECK(IBackgroundCopyJob3_SetProxySettings(j, BG_JOB_PROXY_USAGE_OVERRIDE, NULL, NULL) == E_INVALIDARG, "no proxy list");
+    CHECK(IBackgroundCopyJob3_SetProxySettings(j, BG_JOB_PROXY_USAGE_NO_PROXY, proxy, NULL) == E_INVALIDARG, "a list for no proxy");
+    CHECK(IBackgroundCopyJob3_SetProxySettings(j, 9, NULL, NULL) == E_NOTIMPL, "unknown usage");
+    /* the server has no such name: only the proxy can answer */
+    IBackgroundCopyJob3_AddFile(j, L"http://bits.invalid/f", dst);
+    hr = IBackgroundCopyJob3_SetProxySettings(j, BG_JOB_PROXY_USAGE_OVERRIDE, proxy, L"127.0.0.1");
+    CHECK(hr == S_OK, "SetProxySettings %#lx", hr);
+    IBackgroundCopyJob3_Resume(j);
+    wait_for(j, BG_JOB_STATE_TRANSFERRED);
+    CHECK(proxied == 1, "%ld requests through the proxy", proxied);
+    complete(j, 0);
+    j = file_job("/f");     /* on the bypass list */
+    IBackgroundCopyJob3_SetProxySettings(j, BG_JOB_PROXY_USAGE_OVERRIDE, proxy, L"127.0.0.1");
+    IBackgroundCopyJob3_Resume(j);
+    wait_for(j, BG_JOB_STATE_TRANSFERRED);
+    CHECK(proxied == 1, "the bypass list");
+    cancel(j);
+
+    /* a "second" is 20 ms here (TITANIA_TEST_BITS_SECOND_MS). The least retry delay is 5; no retry at 0, or when the delay is longer */
+    j = file_job("/flaky");
+    IBackgroundCopyJob3_SetMinimumRetryDelay(j, 1);
+    CHECK(IBackgroundCopyJob3_GetMinimumRetryDelay(j, &n) == S_OK && n == 5, "GetMinimumRetryDelay %lu", n);
+    IBackgroundCopyJob3_Resume(j);
+    wait_for(j, BG_JOB_STATE_TRANSFERRED);
+    CHECK(asked_flaky == 2 && IBackgroundCopyJob3_GetErrorCount(j, &n) == S_OK && n == 1, "asked %ld times, %lu errors", asked_flaky, n);
+    complete(j, 0);
+    j = file_job("/broken");
+    IBackgroundCopyJob3_SetNoProgressTimeout(j, 0);
+    fails_with(j, BG_E_HTTP_ERROR_500, BG_ERROR_CONTEXT_REMOTE_FILE);
+    j = file_job("/broken");
+    IBackgroundCopyJob3_SetMinimumRetryDelay(j, 5);
+    IBackgroundCopyJob3_SetNoProgressTimeout(j, 12);
+    IBackgroundCopyJob3_Resume(j);
+    wait_for(j, BG_JOB_STATE_ERROR);
+    IBackgroundCopyJob3_GetErrorCount(j, &n);
+    CHECK(n >= 3 && n <= 4, "%lu tries in 12 seconds, 5 apart", n);
+    hr = error_of(j, &ctx);
+    CHECK(hr == BG_E_HTTP_ERROR_500, "after the last try %#lx", hr);
+    cancel(j);
+
+    IBackgroundCopyJob4 *j4 = NULL;
+    j = file_job("/slow");
+    IBackgroundCopyJob3_QueryInterface(j, &IID_IBackgroundCopyJob4, (void **)&j4);
+    CHECK(IBackgroundCopyJob4_SetMaximumDownloadTime(j4, 10) == S_OK, "SetMaximumDownloadTime");
+    IBackgroundCopyJob4_Release(j4);
+    fails_with(j, BG_E_MAXDOWNLOAD_TIMEOUT, BG_ERROR_CONTEXT_REMOTE_FILE);
+    SetEvent(slow_go);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -520,6 +581,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "full")) fails_with(file_job("/f"), HRESULT_FROM_WIN32(ERROR_DISK_FULL), BG_ERROR_CONTEXT_LOCAL_FILE);
         else if (!strcmp(what, "ranges")) test_ranges();
         else if (!strcmp(what, "cmdline")) test_cmdline();
+        else if (!strcmp(what, "limits")) test_limits();
         else CHECK(0, "which test?");
         IBackgroundCopyManager_Release(mgr);
     }
