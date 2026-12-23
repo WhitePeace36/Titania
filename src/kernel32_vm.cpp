@@ -11,6 +11,7 @@
 #include "module_lookup.h"
 #include "proc_page.h"
 #include <algorithm>
+#include <limits.h>
 #include <link.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -455,6 +456,15 @@ static void non_elf_remember(uint64_t dev, uint64_t ino)
         non_elf_cursor = (non_elf_cursor + 1) % cap;
     }
     elf_lock_leave();
+}
+/* this program again, with another address-space layout; returns if that failed. By its real path: the kernel names the
+ * process after what it was started by (bug: "exe") */
+static void start_again(char **argv)
+{
+    static char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n > 0) { self[n] = 0; execv(self, argv); }
+    execv("/proc/self/exe", argv);   /* (deleted or replaced meanwhile) */
 }
 tt_proc_page *tt_proc_page_ptr;
 tt_proc_page *tt_proc_page_make(void)
@@ -6319,8 +6329,9 @@ void tt_address_space_init(const char *exe, char **argv)
         if (lo >= (uintptr_t)0x800000000000ull) break;   /* [vsyscall] */
         if (lo < VM_CORE_TOP + VM_HEADROOM && hi > VM_CORE_TOP - VM_CORE_SPAN && starts < 3) {   /* the system DLLs' place: draw again */
             char n[2] = { (char)('1' + starts), 0 };
+            tt_log("vm: %lx-%lx lies where the system DLLs belong, starting again (%s)\n", (unsigned long)lo, (unsigned long)hi, n);
             setenv("TITANIA_VA_LAYOUT", n, 1);
-            execv("/proc/self/exe", argv);
+            start_again(argv);
             unsetenv("TITANIA_VA_LAYOUT");
             starts = 3;
         }
@@ -6471,7 +6482,7 @@ static void leave_legacy_layout(char **argv)
         if (unlimited) { rl.rlim_cur = 8u << 20; setrlimit(RLIMIT_STACK, &rl); }
         if (compat) personality(pers & ~ADDR_COMPAT_LAYOUT);
         setenv("TITANIA_VA_LAYOUT", "1", 1);
-        execv("/proc/self/exe", argv);
+        start_again(argv);
         unsetenv("TITANIA_VA_LAYOUT");
     }
     char c = '0';
