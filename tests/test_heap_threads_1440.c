@@ -461,6 +461,37 @@ static void test_locked_and_terminated(void)
     CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
 }
 
+/* HeapUnlock does not touch the heap once another thread can have the lock: that one destroys it. Slabs that emptied
+ * during the HeapLock gave it much to do afterwards */
+static HANDLE g_doomed;
+static volatile LONG g_waits;
+static DWORD WINAPI lock_and_destroy(void *a)
+{
+    (void)a;
+    InterlockedIncrement(&g_waits);
+    HeapLock(g_doomed);
+    HeapUnlock(g_doomed);
+    HeapDestroy(g_doomed);
+    return 0;
+}
+static void test_unlock_then_destroy(void)
+{
+    static struct blocks b;
+    for (int i = 0; i < 20; i++) {
+        g_doomed = slab_heap(48);
+        b.heap = g_doomed; b.size = 16000; b.n = 1500;
+        alloc_n(&b);
+        g_waits = 0;
+        HeapLock(g_doomed);
+        on_thread(free_n, &b);
+        HANDLE t = CreateThread(NULL, 0, lock_and_destroy, NULL, 0, NULL);
+        while (!g_waits) Sleep(1);
+        Sleep(2);
+        HeapUnlock(g_doomed);
+        WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
@@ -475,6 +506,7 @@ int main(void)
     test_walk_beside(0);
     test_walk_beside(1);
     test_locked_and_terminated();
+    test_unlock_then_destroy();   /* (last: its failure is a crash) */
     if (g_fail) { printf("TEST_HEAP_THREADS_1440 FAILED (%d)\n", g_fail); return 1; }
     printf("TEST_HEAP_THREADS_1440 OK\n");
     return 0;

@@ -1250,7 +1250,7 @@ struct lfh_state {
     uint32_t slab_set_len;
     bool slab_set_incomplete;
     uint32_t depot_bytes;  /* in all depots (atomic) */
-    bool kept_empty;       /* there are slabs that emptied during a HeapLock (atomic) */
+    bool kept_empty;       /* there are slabs that emptied during a HeapLock (slabs_lock) */
     lfh_class cls[LFH_NCLASSES];
 };
 static const uint32_t LFH_POOL_MAX = 32;   /* 2 MiB */
@@ -1547,8 +1547,9 @@ static TT_AI lfh_tcache *lfh_tc_private(xheap *h)
  * every frame maps and unmaps nothing (each unmap is a TLB shootdown and a VM update under mem_lock). The pages
  * after the header (which holds the pool link) go back to the kernel lazily (MADV_FREE: their contents may survive,
  * so a reused slab is dirty; MADV_DONTNEED where MADV_FREE is missing). A full pool: VirtualFree. */
-static __attribute__((noinline, cold)) void lfh_free_unlinked_slabs(lfh_slab *dead)
+static __attribute__((noinline, cold)) lfh_slab *lfh_pool_slabs(lfh_slab *dead)   /* the ones there was no room for */
 {
+    lfh_slab *rest_of = NULL;
     while (dead) {
         lfh_slab *next = dead->next_avail;
         lfh_state *lfh = dead->heap->lfh;
@@ -1565,10 +1566,16 @@ static __attribute__((noinline, cold)) void lfh_free_unlinked_slabs(lfh_slab *de
             }
             pthread_mutex_unlock(&lfh->slabs_lock);
         }
-        if (!pooled) tt_virtual_free(dead, 0, MEM_RELEASE);
+        if (!pooled) { dead->next_avail = rest_of; rest_of = dead; }
         dead = next;
     }
+    return rest_of;
 }
+static void lfh_unmap_slabs(lfh_slab *dead)
+{
+    for (lfh_slab *next; dead; dead = next) { next = dead->next_avail; tt_virtual_free(dead, 0, MEM_RELEASE); }
+}
+static __attribute__((noinline, cold)) void lfh_free_unlinked_slabs(lfh_slab *dead) { lfh_unmap_slabs(lfh_pool_slabs(dead)); }
 static inline void lfh_queue_dead_locked(xheap *h, lfh_slab *dead)
 {
     if (!dead) return;
@@ -1585,7 +1592,7 @@ static inline void lfh_queue_dead_locked(xheap *h, lfh_slab *dead)
 static __attribute__((noinline, cold)) void lfh_retire_slabs_ctx(xheap *h, lfh_slab *dead, bool heap_locked, bool compact)
 {
     lfh_state *lfh = h->lfh;
-    pthread_mutex_lock(&lfh->slabs_lock);   /* (tt_HeapLock takes it once: a holder that does not see us here is seen) */
+    pthread_mutex_lock(&lfh->slabs_lock);   /* (tt_HeapLock takes it once: a holder that does not see us here is seen; tt_HeapUnlock lets go under it) */
     if (!compact && __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) {
         for (lfh_slab *next; dead; dead = next) {
             next = dead->next_avail;
@@ -1595,7 +1602,7 @@ static __attribute__((noinline, cold)) void lfh_retire_slabs_ctx(xheap *h, lfh_s
             c->nslabs++;
             pthread_mutex_unlock(&c->lock);
         }
-        __atomic_store_n(&lfh->kept_empty, true, __ATOMIC_RELEASE);
+        lfh->kept_empty = true;
         pthread_mutex_unlock(&lfh->slabs_lock);
         return;
     }
@@ -1751,7 +1758,7 @@ static bool lfh_depot_push(lfh_state *lfh, lfh_class *c, lfh_mag *m)
     pthread_mutex_unlock(&c->lock);
     return ok;
 }
-/* HeapUnlock: the slabs that emptied meanwhile (lfh_retire_slabs_ctx) */
+/* HeapUnlock, still under h->lock: the slabs that emptied meanwhile (lfh_retire_slabs_ctx) into h->dead_lfh_slabs */
 static __attribute__((noinline, cold)) void lfh_drop_empty(xheap *h)
 {
     lfh_slab *dead = NULL;
@@ -1767,7 +1774,7 @@ static __attribute__((noinline, cold)) void lfh_drop_empty(xheap *h)
         lfh_class_note(&c);
         pthread_mutex_unlock(&c.lock);
     }
-    if (dead) lfh_retire_slabs_ctx(h, dead, false, false);
+    if (dead) lfh_retire_slabs_ctx(h, dead, true, false);
 }
 
 static lfh_state *lfh_state_create(void)
@@ -3045,16 +3052,22 @@ static WINAPI BOOL tt_HeapUnlock(HANDLE h)
     if (__atomic_load_n(&x->owner, __ATOMIC_RELAXED) != pthread_self()) { tt_set_last_error(ERROR_NOT_OWNER); return FALSE; }
     if (--x->locks) return TRUE;
     pthread_mutex_lock(&x->inner);   /* a HEAP_NO_SERIALIZE call beside this HeapLock ends first */
+    if (lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&lfh->slabs_lock);   /* lfh_retire_slabs_ctx sees either no owner or its slabs are seen here */
+        __atomic_store_n(&x->owner, (pthread_t)0, __ATOMIC_RELEASE);
+        bool kept = lfh->kept_empty;
+        lfh->kept_empty = false;
+        pthread_mutex_unlock(&lfh->slabs_lock);
+        if (kept) lfh_drop_empty(x);
+    } else __atomic_store_n(&x->owner, (pthread_t)0, __ATOMIC_RELEASE);
     xseg *dead_segs = x->dead_segs;
     if (dead_segs) x->dead_segs = NULL;
     lfh_slab *dead_lfh = x->dead_lfh_slabs;
-    if (dead_lfh) x->dead_lfh_slabs = NULL;
-    __atomic_store_n(&x->owner, (pthread_t)0, __ATOMIC_RELEASE);
+    if (dead_lfh) { x->dead_lfh_slabs = NULL; dead_lfh = lfh_pool_slabs(dead_lfh); }
     pthread_mutex_unlock(&x->inner);
-    tt_mutex_unlock_plain(&x->lock);
+    tt_mutex_unlock_plain(&x->lock);   /* from here on another thread may have the lock and destroy the heap: nothing of it is touched */
     if (__builtin_expect(dead_segs != NULL, 0)) xh_free_dead(dead_segs);
-    if (__builtin_expect(dead_lfh != NULL, 0)) lfh_free_unlinked_slabs(dead_lfh);
-    if (lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE); lfh && __atomic_exchange_n(&lfh->kept_empty, false, __ATOMIC_ACQ_REL)) lfh_drop_empty(x);
+    if (__builtin_expect(dead_lfh != NULL, 0)) lfh_unmap_slabs(dead_lfh);
     return TRUE;
 }
 /* HeapWalk: a heap's backend segments (PROCESS_HEAP_REGION + busy/free blocks) and LFH slabs
