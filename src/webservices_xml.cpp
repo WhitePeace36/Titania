@@ -3265,10 +3265,13 @@ HRESULT WINAPI WsReadValue(WS_XML_READER *reader, WS_VALUE_TYPE valueType, void 
                            ULONG valueSize, WS_ERROR *error) {
     if (!valid_reader(reader) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     std::string txt;
     HRESULT hr = reader_collect_text_utf8(reader, txt, true, error);
     if (FAILED(hr)) return hr;
-    return parse_value_from_text(valueType, txt, value, valueSize);
+    hr = parse_value_from_text(valueType, txt, value, valueSize);
+    if (hr == WS_E_INVALID_FORMAT) reader->faulted = true;   /* until the next WsSetInput */
+    return hr;
 }
 
 HRESULT WINAPI WsReadQualifiedName(WS_XML_READER *reader, WS_HEAP *heap, WS_XML_STRING *prefix,

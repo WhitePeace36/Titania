@@ -264,7 +264,8 @@ static void test_webservices_guid_b64(void)
             free(xml);
         }
 
-        /* Parse braced, urn:uuid:, whitespace-padded GUIDs & reject invalid GUID/Base64 */
+        /* "urn:uuid:{...}" is no GUID: WS_E_INVALID_FORMAT, and the reader is faulted after it (Windows 11 26100, run 5, both
+         * arches); Base64 with spaces and line ends from a fresh reader; characters after '=' are refused */
         WS_XML_READER_TEXT_ENCODING_ re = { { 1 }, 0 /* AUTO */ };
         const char *good_xml =
             "<R><G>  urn:uuid:{01234567-89AB-CDEF-0123-456789ABCDEF}  </G>"
@@ -276,9 +277,12 @@ static void test_webservices_guid_b64(void)
         CHECK(fnSI(r, &re, &ri, NULL, 0, NULL) == S_OK &&
               fnRTS(r, &root, &emp, NULL, NULL) == S_OK && fnRS(r, NULL) == S_OK &&
               fnRTS(r, &gEl, &emp, NULL, NULL) == S_OK && fnRS(r, NULL) == S_OK &&
-              fnRV(r, 14 /* WS_GUID_VALUE_TYPE */, &gout, sizeof(GUID), NULL) == S_OK &&
-              fnRE(r, NULL) == S_OK &&
-              memcmp(&gout, &kRefGuid, sizeof(GUID)) == 0, "WS urn:uuid braced GUID parse");
+              fnRV(r, 14 /* WS_GUID_VALUE_TYPE */, &gout, sizeof(GUID), NULL) == (HRESULT)0x803d0000, "WS urn:uuid braced GUID parse");
+        CHECK(fnRTS(r, &bEl, &emp, NULL, NULL) == (HRESULT)0x803d0001 /* WS_E_OBJECT_FAULTED */, "WS reader faulted after a bad GUID");
+        const char *b64_xml = "<R><B> 3q2+ \r\n 70I= </B></R>";
+        WS_XML_READER_BUFFER_INPUT_ rib = { { 1 }, (void *)b64_xml, (ULONG)strlen(b64_xml) };
+        CHECK(fnSI(r, &re, &rib, NULL, 0, NULL) == S_OK &&
+              fnRTS(r, &root, &emp, NULL, NULL) == S_OK && fnRS(r, NULL) == S_OK, "WS a new input clears the fault");
         CHECK(fnRTS(r, &bEl, &emp, NULL, NULL) == S_OK && fnRS(r, NULL) == S_OK &&
               fnRB(r, bout, sizeof(bout), &blen, NULL) == S_OK &&
               blen == 5 && memcmp(bout, raw, 5) == 0, "WS Base64 whitespace decode");
