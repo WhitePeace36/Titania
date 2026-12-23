@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <malloc.h>
 #include "test_hooks.h"
+#include "parts.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -747,25 +748,36 @@ static BOOL spawn(const WCHAR *args, DWORD flags, void *env, const WCHAR *dir, S
 }
 
 /* runs a child mode with stdout and stderr in a pipe: its output and exit code */
-static BOOL run_child(const WCHAR *args, char *buf, DWORD n, DWORD *code)
+struct kid { HANDLE rd; PROCESS_INFORMATION pi; BOOL ok; };
+static void start_child(struct kid *k, const WCHAR *args)
 {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-    HANDLE rd, wr; PROCESS_INFORMATION pi;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return FALSE;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE wr;
+    k->ok = FALSE;
+    if (!CreatePipe(&k->rd, &wr, &sa, 0)) { k->rd = NULL; return; }
+    SetHandleInformation(k->rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = wr; si.hStdError = wr;
-    BOOL ok = spawn(args, 0, NULL, NULL, &si, &pi);
+    k->ok = spawn(args, 0, NULL, NULL, &si, &k->pi);
     CloseHandle(wr);
+}
+static BOOL end_child(struct kid *k, char *buf, DWORD n, DWORD *code)
+{
     DWORD got = 0, r;
-    while (ok && got < n - 1 && ReadFile(rd, buf + got, n - 1 - got, &r, NULL) && r) got += r;
+    while (k->ok && got < n - 1 && ReadFile(k->rd, buf + got, n - 1 - got, &r, NULL) && r) got += r;
     buf[got] = 0;
-    CloseHandle(rd);
-    if (!ok) return FALSE;
-    ok = WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, code);
-    if (!ok) TerminateProcess(pi.hProcess, 99);   /* a child that hangs must not outlive the test */
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (k->rd) CloseHandle(k->rd);
+    if (!k->ok) return FALSE;
+    BOOL ok = WaitForSingleObject(k->pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(k->pi.hProcess, code);
+    if (!ok) TerminateProcess(k->pi.hProcess, 99);   /* a child that hangs must not outlive the test */
+    CloseHandle(k->pi.hThread); CloseHandle(k->pi.hProcess);
     return ok;
+}
+static BOOL run_child(const WCHAR *args, char *buf, DWORD n, DWORD *code)
+{
+    struct kid k;
+    start_child(&k, args);
+    return end_child(&k, buf, n, code);
 }
 
 /* ---- ntdll thread/process calls (src/ntdll_thread.cpp) ---- */
@@ -1069,14 +1081,19 @@ static SIZE_T private_bytes(void)
     CHECK(gpmi && gpmi(GetCurrentProcess(), &pm, sizeof pm));
     return pm.v[8];
 }
+static DWORD tm_idx[80];
+static void tm_slots(void)
+{
+    for (int i = 0; i < 80; i++) tm_idx[i] = TlsAlloc();   /* one of the first 64 slots and one expansion slot */
+    tm_tls[0] = tm_idx[0]; tm_tls[1] = tm_idx[79];
+    CHECK(tm_tls[1] != TLS_OUT_OF_INDEXES && tm_tls[1] >= 64);
+    for (int i = 0; i < 64; i++) { HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL); WaitForSingleObject(h, INFINITE); CloseHandle(h); }
+}
 static void test_thread_memory(void)
 {
-    DWORD idx[80], code;
-    for (int i = 0; i < 80; i++) idx[i] = TlsAlloc();   /* one of the first 64 slots and one expansion slot */
-    tm_tls[0] = idx[0]; tm_tls[1] = idx[79];
-    CHECK(tm_tls[1] != TLS_OUT_OF_INDEXES && tm_tls[1] >= 64);
+    DWORD code;
+    tm_slots();
     int n = sizeof(void *) == 4 ? 20000 : 8000, made = 0, good = 0;   /* 32-bit: 50000 unfreed threads were the whole address space */
-    for (int i = 0; i < 64; i++) { HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL); WaitForSingleObject(h, INFINITE); CloseHandle(h); }
     SIZE_T before = private_bytes();
     for (int i = 0; i < n; i++) {
         HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL);
@@ -1089,7 +1106,12 @@ static void test_thread_memory(void)
     CHECK(made == n && good == n);
     /* what stays per ended thread is far below the 8 KiB of a TEB */
     if (after > before + (SIZE_T)n * 2048) { printf("FAIL: %d threads left %lu KiB behind\n", n, (unsigned long)((after - before) / 1024)); fails++; }
-
+    for (int i = 0; i < 80; i++) TlsFree(tm_idx[i]);
+}
+static void test_thread_creators(void)
+{
+    DWORD code;
+    tm_slots();
     /* threads starting and ending on several threads at once */
     HANDLE cr[6];
     for (int i = 0; i < 6; i++) cr[i] = CreateThread(NULL, 0, tm_creator, NULL, 0, NULL);
@@ -1097,19 +1119,19 @@ static void test_thread_memory(void)
 
     /* a stack that cannot be reserved: a clean failure, nothing left behind, later threads still start */
     SIZE_T huge = sizeof(void *) == 4 ? 0x7FFF0000u : (SIZE_T)1 << (sizeof(void *) * 8 - 17);
-    before = private_bytes();
+    SIZE_T before = private_bytes();
     for (int i = 0; i < 3000; i++) {
         DWORD tid = 0xdeadbeef;
         SetLastError(0xdeadbeef);
         HANDLE h = CreateThread(NULL, huge, tm_fn, NULL, i & 1 ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, &tid);
         if (h || GetLastError() != ERROR_NOT_ENOUGH_MEMORY || tid != 0xdeadbeef) { CHECK(!h); CHECK(GetLastError() == ERROR_NOT_ENOUGH_MEMORY); CHECK(tid == 0xdeadbeef); if (h) { TerminateThread(h, 0); CloseHandle(h); } break; }
     }
-    after = private_bytes();
+    SIZE_T after = private_bytes();
     if (after > before + 3000 * 2048) { printf("FAIL: 3000 failed CreateThread calls left %lu KiB behind\n", (unsigned long)((after - before) / 1024)); fails++; }
     HANDLE h = CreateThread(NULL, 0x10000, tm_fn, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     CHECK(h && WaitForSingleObject(h, 20000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == 0x77);
     CloseHandle(h);
-    for (int i = 0; i < 80; i++) TlsFree(idx[i]);
+    for (int i = 0; i < 80; i++) TlsFree(tm_idx[i]);
 }
 
 
@@ -1152,12 +1174,13 @@ static DWORD WINAPI tl_racer(void *arg)
     }
     return 0;
 }
-static void test_thread_lifetime(void)
+/* round 1: each thread was suspended once */
+static void ended_threads(int round)
 {
     tl_go = CreateEventA(NULL, TRUE, FALSE, NULL);
     DWORD code;
     int n = sizeof(void *) == 4 ? 12000 : 20000;
-    for (int round = 0; round < 2; round++) {
+    {
         SIZE_T before = 0;
         for (int i = 0; i < n + 500; i++) {
             if (i == 500) before = private_bytes();   /* (after the stack cache and the heap have settled) */
@@ -1172,6 +1195,13 @@ static void test_thread_lifetime(void)
         SIZE_T after = private_bytes();
         if (after > before + (SIZE_T)n * 160) { printf("FAIL: %d ended threads (%s) left %lu bytes each\n", n, round ? "suspended once" : "named", (unsigned long)((after - before) / n)); fails++; }
     }
+    CloseHandle(tl_go);
+}
+static void test_threads_named(void) { ended_threads(0); }
+static void test_threads_suspended(void) { ended_threads(1); }
+static void test_thread_lifetime(void)
+{
+    DWORD code;
     /* an ended thread whose handle outlives it: everything still answers, the ID stays valid until the last close */
     DWORD tid;
     HANDLE h = CreateThread(NULL, 0, tl_quick, (void *)55, 0, &tid);
@@ -1187,6 +1217,9 @@ static void test_thread_lifetime(void)
     if (o) { CHECK(WaitForSingleObject(o, 0) == WAIT_OBJECT_0); CHECK(CloseHandle(o)); }
     SetLastError(0xdeadbeef);
     CHECK(GetExitCodeThread(h, &code) == FALSE && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
+}
+static void test_thread_races(void)
+{
     /* races: ends, waits, OpenThread and closes on several threads at once */
     tl_stop = tl_bad = tl_rounds = 0;
     HANDLE r[4];
@@ -1196,7 +1229,6 @@ static void test_thread_lifetime(void)
     for (int i = 0; i < 4; i++) { CHECK(WaitForSingleObject(r[i], 30000) == WAIT_OBJECT_0); CloseHandle(r[i]); }
     CHECK(tl_bad == 0 && tl_rounds > 100);
     if (tl_bad || tl_rounds <= 100) printf("  threadlife races: %ld bad, %ld rounds\n", (long)tl_bad, (long)tl_rounds);
-    CloseHandle(tl_go);
 }
 
 /* No-suspend regions. Bug: SuspendThread stopped a thread wherever it was, also inside Titania's own locks
@@ -1361,12 +1393,16 @@ static DWORD WINAPI bind_suspender(void *p)
 }
 /* A thread that stays inside one of Titania's no-suspend regions (blocking I/O under a lock): the suspender
  * gives up waiting after 250 ms, and the thread stops itself when it comes out, before any program code. */
-static void test_regions(void)
+static BOOL have_regions(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
-    if (!p_region || p_region(0, 0) != 0) { CHECK(!test_hooks_on()); printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
-    CHECK(p_region(9, 0) == -1 && p_region(23, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
-
+    if (p_region && p_region(0, 0) == 0) return TRUE;
+    CHECK(!test_hooks_on()); printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n");
+    return FALSE;
+}
+static void test_thread_start_windows(void)
+{
+    if (!have_regions()) return;
     /* review F1: a thread bound its TEB only after publishing its thread id. A SuspendThread whose signal landed
      * in between found "no Titania thread" and was never acknowledged: the thread ran on although SuspendThread
      * returned, or (a thread that does not end) the suspender waited forever holding the suspend lock, and every
@@ -1438,6 +1474,12 @@ static void test_regions(void)
         if (f) CloseHandle(f);
     }
 
+}
+
+static void test_regions(void)
+{
+    if (!have_regions()) return;
+    CHECK(p_region(9, 0) == -1 && p_region(23, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
     /* bug: every lock and unlock of a recursive mutex that is no region scanned the table of named regions */
     CHECK(p_region(1, 0) == 0);
     CHECK(p_region(1, 10000) == 0);
@@ -1464,29 +1506,46 @@ static void test_regions(void)
     CHECK(WaitForSingleObject(h, 10000) == WAIT_OBJECT_0);
     CloseHandle(h);
 
+    CHECK(p_region(46, 0) == 0);   /* the merge: one XMM register changed, the others keep their live values */
+}
+
+static void test_exit_in_regions(void)
+{
+    if (!have_regions()) return;
     /* bug: ExitProcess stopped the other threads one after the other, 250 ms for each one inside a region: with
      * 24 of them the 5 s watchdog ended the process before DLL_PROCESS_DETACH */
     {
         char o[2048]; DWORD code = 0, t1 = GetTickCount();
         CHECK(run_child(L"exitregions", o, sizeof o, &code) && code == 12);
-        took = GetTickCount() - t1;
+        DWORD took = GetTickCount() - t1;
         CHECK(strstr(o, "[dll detach exit]") != NULL);
         CHECK(took < 3500);
         if (code != 12 || took >= 3500 || !strstr(o, "[dll detach exit]")) printf("exitregions child (%lu ms, code %lu) said: %s\n", took, code, o);
     }
+}
+static void end_context_child(struct kid *k, int v)
+{
+    DWORD want = v == 2 || v == 4 ? 63u : 61u, code = 0;
+    char o[512];
+    CHECK(end_child(k, o, sizeof o, &code) && code == want);
+    if (code != want) printf("rgnctx %d child: code %lu, said: %s\n", v, code, o);
+}
+static void test_region_contexts(void)
+{
+    if (!have_regions()) return;
     /* bug: SetThreadContext on a thread suspended inside a region applied the whole context taken there when the
      * thread left the region and stopped: a GetThreadContext/SetThreadContext round trip (a GC or profiler walking
      * the suspended threads) sent it back into the region on a stack that had moved on (i386: "execute of address
      * 0" under load) with its region count already down. Only the registers the program changed apply there. */
     /* bug: the real stop replaced the context shown inside the region but kept merging against it: a second
      * GetThreadContext returned another context (3), registers set to their stale values (often 0) were dropped (4) */
+    struct kid k[5];   /* (each sits out its region, 1 s and more: four wait at the same time) */
     for (int v = 0; v < 5; v++) {
-        DWORD want = v == 2 || v == 4 ? 63u : 61u;
-        char o[512]; DWORD code = 0; WCHAR a[32]; swprintf(a, 32, L"rgnctx %d", v);
-        CHECK(run_child(a, o, sizeof o, &code) && code == want);
-        if (code != want) printf("rgnctx %d child: code %lu, said: %s\n", v, code, o);
+        if (v == 4) end_context_child(&k[0], 0);
+        WCHAR a[32]; swprintf(a, 32, L"rgnctx %d", v);
+        start_child(&k[v], a);
     }
-    CHECK(p_region(46, 0) == 0);   /* the merge: one XMM register changed, the others keep their live values */
+    for (int v = 1; v < 5; v++) end_context_child(&k[v], v);
 }
 /* bug: a thread suspended inside a call into Titania (a wait) showed Titania's registers: stack walks of debuggers
  * and crash reporters met host frames, a SetThreadContext that moved the stack pointer left it in a dead part of the
@@ -1494,10 +1553,13 @@ static void test_regions(void)
  * Set applies on the return to the program (pectx in child()). */
 static void test_pe_frame_context(void)
 {
-    for (int v = 0; v < 10; v++) {
-        char o[512]; DWORD code = 0; WCHAR a[32]; swprintf(a, 32, L"pectx %d", v);
-        CHECK(run_child(a, o, sizeof o, &code) && code == 0);
-        if (code != 0) printf("pectx %d child: code %lu, said: %s\n", v, code, o);
+    struct kid k[10];   /* (they mostly sleep: four at the same time) */
+    for (int v = 0; v < 13; v++) {
+        char o[512]; DWORD code = 0; WCHAR a[32];
+        if (v < 10) { swprintf(a, 32, L"pectx %d", v); start_child(&k[v], a); }
+        if (v < 3) continue;
+        CHECK(end_child(&k[v - 3], o, sizeof o, &code) && code == 0);
+        if (code != 0) printf("pectx %d child: code %lu, said: %s\n", v - 3, code, o);
     }
 }
 #ifdef _WIN64
@@ -2115,7 +2177,7 @@ static BOOL run_child_wait(const WCHAR *args, char *buf, DWORD n, DWORD *code, D
  * Bug: TerminateProcess(GetCurrentProcess()), _exit and abort flushed every stream under its lock and had no
  * watchdog: with a thread suspended or terminated inside printf/fputs/fclose the process never ended (ExitProcess
  * was ended by its 5 s watchdog). Windows' TerminateProcess waits for nothing. */
-static void test_exit_locks(void)
+static void exit_locks(BOOL stalled)
 {
     static const struct { int how, holder; DWORD code; } cases[] = {
         /* stdout's lock, its holder suspended. (Not exit: it flushes under the stream locks and waits, on Windows
@@ -2131,6 +2193,7 @@ static void test_exit_locks(void)
     LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     BOOL hooks = region && region(0, 0) == 0;
     for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        if ((cases[k].holder == 5) != stalled) continue;
         WCHAR args[128], name[64]; char o[256], data[16] = ""; DWORD code = 0, took = 0, n = 0;
         swprintf(name, 64, L"exitlock_%lu_%u.tmp", GetCurrentProcessId(), k);
         swprintf(args, 128, L"exitlock %d %d %ls", cases[k].how, cases[k].holder, name);
@@ -2165,6 +2228,8 @@ static DWORD file_size_now(const char *name)
     WIN32_FILE_ATTRIBUTE_DATA d;
     return GetFileAttributesExA(name, GetFileExInfoStandard, &d) ? d.nFileSizeLow : (DWORD)-1;
 }
+static void test_exit_locks(void) { exit_locks(FALSE); }
+
 static void test_exit_flush_suspended_holder(void)
 {
     LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
@@ -2329,11 +2394,18 @@ static void test_suspend_in_locks(void)
  * took that for "busy" and locked again, which waits for good: the event of a killed process hung every later
  * SetEvent on it. */
 static volatile LONG rb_round;
-static DWORD WINAPI rb_toggle(void *p) { for (;;) { SetEvent((HANDLE)p); ResetEvent((HANDLE)p); } }
+static HANDLE rb_ready; static volatile LONG rb_toggling;
+static DWORD WINAPI rb_toggle(void *p)
+{
+    SetEvent((HANDLE)p); ResetEvent((HANDLE)p);
+    if (InterlockedIncrement(&rb_toggling) == 2) SetEvent(rb_ready);   /* both threads are at it */
+    for (;;) { SetEvent((HANDLE)p); ResetEvent((HANDLE)p); }
+}
 static int robust_child(void)
 {
     HANDLE ev = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_robust_event");
-    if (!ev) return 9;
+    rb_ready = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_robust_ready");
+    if (!ev || !rb_ready) return 9;
     CreateThread(NULL, 0, rb_toggle, ev, 0, NULL);
     rb_toggle(ev);
     return 0;
@@ -2349,6 +2421,7 @@ static DWORD WINAPI rb_watch(void *p)
 static void test_robust_shared(void)
 {
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"tt_robust_event"), done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ready = CreateEventW(NULL, FALSE, FALSE, L"tt_robust_ready");
     HANDLE wd = CreateThread(NULL, 0, rb_watch, done, 0, NULL);
     WCHAR cmd[MAX_PATH + 32];
     swprintf(cmd, MAX_PATH + 32, L"\"%ls\" robustchild", self);
@@ -2357,14 +2430,15 @@ static void test_robust_shared(void)
         STARTUPINFOW si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
         CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
         seed = seed * 1103515245 + 12345;
-        Sleep(120 + ((seed >> 16) & 31));
+        CHECK(WaitForSingleObject(ready, 20000) == WAIT_OBJECT_0);
+        Sleep((seed >> 16) & 31);
         CHECK(TerminateProcess(pi.hProcess, 7) && WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
         rb_round = i + 1;
         CHECK(SetEvent(ev) && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 && ResetEvent(ev) && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
     }
     SetEvent(done); WaitForSingleObject(wd, INFINITE);
-    CloseHandle(wd); CloseHandle(done); CloseHandle(ev);
+    CloseHandle(wd); CloseHandle(done); CloseHandle(ready); CloseHandle(ev);
 }
 
 static void test_jobs(void)
@@ -5305,6 +5379,33 @@ static void test_bad_reserved2(void)
     }
 }
 
+static void test_exit_watchdog(void)
+{
+    /* bug (same game): when DLL_PROCESS_DETACH never returns, the 5 s watchdog must end the process
+     * whatever the stopped threads hold; it wrote its message to stderr first and so hung for good
+     * when stderr was a pipe nobody reads (a launcher's) */
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE ord, owr, erd, ewr; PROCESS_INFORMATION hp;
+    CHECK(CreatePipe(&ord, &owr, &sa, 0) && CreatePipe(&erd, &ewr, &sa, 0));
+    SetHandleInformation(ord, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(erd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = owr; si.hStdError = ewr;
+    DWORD t0 = GetTickCount();
+    CHECK(spawn(L"detachhang", 0, NULL, NULL, &si, &hp));
+    CloseHandle(owr); CloseHandle(ewr);
+    exit_locks(TRUE);   /* the other end by the watchdog, at the same time */
+    DWORD w = WaitForSingleObject(hp.hProcess, 15000), took = GetTickCount() - t0, c = 0;
+    CHECK(w == WAIT_OBJECT_0);
+    CHECK(took < 9000);
+    CHECK(GetExitCodeProcess(hp.hProcess, &c) && c == 11);
+    char o[256]; DWORD got = 0, r;
+    while (got < sizeof o - 1 && PeekNamedPipe(ord, NULL, 0, NULL, &r, NULL) && r && ReadFile(ord, o + got, sizeof o - 1 - got, &r, NULL) && r) got += r;
+    o[got] = 0;
+    CHECK(strstr(o, "[dll detach hang]") != NULL);
+    if (w != WAIT_OBJECT_0 || c != 11) { printf("detachhang child: wait %lu after %lu ms, code %lu, said: %s\n", w, took, c, o); TerminateProcess(hp.hProcess, 1); }
+    CloseHandle(hp.hThread); CloseHandle(hp.hProcess); CloseHandle(ord); CloseHandle(erd);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"ctime")) return ctime_child(wcstoul(argv[2], NULL, 10));
@@ -5319,76 +5420,22 @@ int wmain(int argc, wchar_t **argv)
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
     if (argc > 3 && !wcscmp(argv[1], L"hbfetch")) return hb_fetch(wcstoul(argv[2], NULL, 0), wcstoul(argv[3], NULL, 0));
     if (argc > 1 && !wcscmp(argv[1], L"robustchild")) return robust_child();
-    if (argc > 1 && !wcscmp(argv[1], L"robust")) {   /* this test alone */
-        GetModuleFileNameW(NULL, self, MAX_PATH);
-        test_robust_shared();
-        printf(fails ? "PROCESS ROBUST FAIL\n" : "PROCESS ROBUST OK\n");
-        return fails;
-    }
-    if (argc > 1 && !wcscmp(argv[1], L"initctx")) {   /* these tests alone */
-        GetModuleFileNameW(NULL, self, MAX_PATH);
-        test_initial_context();
-        test_deferred_termination();
-        test_suspend_in_dlopen();
-        test_open_ended_thread();
-        printf(fails ? "PROCESS INITCTX FAIL\n" : "PROCESS INITCTX OK\n");
-        return fails;
-    }
-    if (argc > 1 && !wcscmp(argv[1], L"childthread")) {   /* this test alone */
-        GetModuleFileNameW(NULL, self, MAX_PATH);
-        test_child_thread();
-        printf(fails ? "PROCESS CHILDTHREAD FAIL\n" : "PROCESS CHILDTHREAD OK\n");
-        return fails;
-    }
-    if (argc > 1 && !wcscmp(argv[1], L"threadlife")) {   /* this test alone */
-        test_thread_lifetime();
-        printf(fails ? "PROCESS THREADLIFE FAIL\n" : "PROCESS THREADLIFE OK\n");
-        return fails;
-    }
-    if (argc > 1 && !wcscmp(argv[1], L"susplibc")) {   /* these tests alone */
-        test_suspend_in_libc();
-        test_suspend_return_rules();
-        printf(fails ? "PROCESS SUSPLIBC FAIL\n" : "PROCESS SUSPLIBC OK\n");
-        return fails;
-    }
-    if (argc > 1 && !wcscmp(argv[1], L"exitlock")) {   /* this test alone */
-        GetModuleFileNameW(NULL, self, MAX_PATH);
-        test_exit_locks();
-        test_exit_flush_suspended_holder();
-        printf(fails ? "PROCESS EXITLOCK FAIL\n" : "PROCESS EXITLOCK OK\n");
-        return fails;
-    }
-    if (argc > 1 && !wcscmp(argv[1], L"suspend")) {   /* this test alone */
-        test_suspend_in_locks();
-        printf(fails ? "PROCESS SUSPEND FAIL\n" : "PROCESS SUSPEND OK\n");
-        return fails;
-    }
     GetModuleFileNameW(NULL, self, MAX_PATH);
-    if (argc > 1 && !wcscmp(argv[1], L"ntqip")) {   /* this test alone */
-        test_ntqip_other();
-        printf(fails ? "PROCESS NTQIP FAIL\n" : "PROCESS NTQIP OK\n");
-        return fails;
-    }
     if (argc > 2 && !wcscmp(argv[1], L"remotevm-cross")) {   /* this test alone, argv[2]: the other architecture's process.exe */
         test_remote_vm_cross(argv[2]);
         printf(fails ? "PROCESS REMOTEVM CROSS FAIL\n" : "PROCESS REMOTEVM CROSS OK\n");
         return fails;
     }
-    if (argc > 1 && !wcscmp(argv[1], L"remotevm")) {   /* this test alone */
-        test_remote_vm();
-        printf(fails ? "PROCESS REMOTEVM FAIL\n" : "PROCESS REMOTEVM OK\n");
-        return fails;
-    }
-    if (argc > 1 && !wcscmp(argv[1], L"dupnull")) {   /* these tests alone */
-        test_dup_null_target();
-        test_dup_access();
-        printf(fails ? "PROCESS DUPNULL FAIL\n" : "PROCESS DUPNULL OK\n");
-        return fails;
-    }
-    /* everything, or one of three parts: together they are as long as RUN_TIMEOUT of tests/run_tests.sh on a loaded machine */
-    const int part = argc > 1 && !wcsncmp(argv[1], L"part", 4) ? _wtoi(argv[1] + 4) : 0;
+    static const struct part list[] = { PART(test_child_thread), PART(test_exit_watchdog), PART(test_exit_locks), PART(test_exit_flush_suspended_holder),
+        PART(test_robust_shared), PART(test_jobs), PART(test_time_timer_probes), PART(test_nt_threads), PART(test_terminate_starting_thread),
+        PART(test_terminate_thread_creator), PART(test_thread_memory), PART(test_thread_creators), PART(test_threads_named), PART(test_threads_suspended), PART(test_thread_lifetime), PART(test_thread_races), PART(test_suspend_in_locks),
+        PART(test_suspend_edges), PART(test_thread_start_windows), PART(test_regions), PART(test_exit_in_regions), PART(test_region_contexts), PART(test_pe_frame_context),
+        PART(test_suspend_in_libc), PART(test_suspend_return_rules), PART(test_initial_context), PART(test_deferred_termination),
+        PART(test_suspend_in_dlopen), PART(test_open_ended_thread),
+        PART(test_query_full_image_name), PART(test_nt_create_user_process), PART(test_immutable_parent_pid), PART(test_globalroot_paths),
+        PART(test_relative_exe_with_cwd), PART(test_parent_sysinfo_toolhelp), PART(test_create_times), PART(test_bad_reserved2) };
+    if (!parts(list, sizeof list / sizeof list[0], &fails)) { if (!fails) printf("PROCESS OK\n"); return fails; }
     PROCESS_INFORMATION pi; DWORD code = 0;
-    if (part > 1) goto threads;
     test_ntqip_other();
     test_dup_null_target();
     test_dup_access();
@@ -5457,30 +5504,6 @@ int wmain(int argc, wchar_t **argv)
         CHECK(took < 4000);   /* not the 5 s watchdog */
         if (!strstr(o, "[join 0 code 10 mutex 0x80]") || took >= 4000) printf("detachjoin child (%lu ms, code %lu) said: %s\n", took, c, o);
     }
-    /* bug (same game): when DLL_PROCESS_DETACH never returns, the 5 s watchdog must end the process
-     * whatever the stopped threads hold; it wrote its message to stderr first and so hung for good
-     * when stderr was a pipe nobody reads (a launcher's) */
-    {
-        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-        HANDLE ord, owr, erd, ewr; PROCESS_INFORMATION hp;
-        CHECK(CreatePipe(&ord, &owr, &sa, 0) && CreatePipe(&erd, &ewr, &sa, 0));
-        SetHandleInformation(ord, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(erd, HANDLE_FLAG_INHERIT, 0);
-        STARTUPINFOW si = { sizeof si }; si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = owr; si.hStdError = ewr;
-        DWORD t0 = GetTickCount();
-        CHECK(spawn(L"detachhang", 0, NULL, NULL, &si, &hp));
-        CloseHandle(owr); CloseHandle(ewr);
-        DWORD w = WaitForSingleObject(hp.hProcess, 15000), took = GetTickCount() - t0, c = 0;
-        CHECK(w == WAIT_OBJECT_0);
-        CHECK(took < 9000);
-        CHECK(GetExitCodeProcess(hp.hProcess, &c) && c == 11);
-        char o[256]; DWORD got = 0, r;
-        while (got < sizeof o - 1 && PeekNamedPipe(ord, NULL, 0, NULL, &r, NULL) && r && ReadFile(ord, o + got, sizeof o - 1 - got, &r, NULL) && r) got += r;
-        o[got] = 0;
-        CHECK(strstr(o, "[dll detach hang]") != NULL);
-        if (w != WAIT_OBJECT_0 || c != 11) { printf("detachhang child: wait %lu after %lu ms, code %lu, said: %s\n", w, took, c, o); TerminateProcess(hp.hProcess, 1); }
-        CloseHandle(hp.hThread); CloseHandle(hp.hProcess); CloseHandle(ord); CloseHandle(erd);
-    }
     /* bug: ExitThread on the main thread ended the process. Windows: the process lives on until its
      * last thread ends and takes that thread's exit code */
     {
@@ -5505,8 +5528,6 @@ int wmain(int argc, wchar_t **argv)
         CHECK(DeleteFileW(L"spawn_touched"));
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
-
-    test_child_thread();
 
     /* TerminateProcess sets the exit code; OpenProcess on the child waits too */
     {
@@ -5784,45 +5805,6 @@ int wmain(int argc, wchar_t **argv)
         SetLastError(0xdeadbeef); CHECK(!GetProcessTimes((HANDLE)(UINT_PTR)0x1234, &c, &e, &k, &u) && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0xdeadbeef); CHECK(!GetThreadTimes((HANDLE)(UINT_PTR)0x1234, &c, &e, &k, &u) && GetLastError() == ERROR_INVALID_HANDLE);
     }
-
-threads:
-    if (part == 1) goto rest;
-    if (part == 3) goto suspension;
-    test_nt_threads();
-    test_terminate_starting_thread();
-    test_terminate_thread_creator();
-    test_thread_memory();
-    test_thread_lifetime();
-    if (part == 2) goto done;
-suspension:
-    test_suspend_in_locks();
-    test_suspend_edges();
-    test_regions();
-    test_pe_frame_context();
-    test_suspend_in_libc();
-    test_suspend_return_rules();
-    test_initial_context();
-    test_deferred_termination();
-    test_suspend_in_dlopen();
-    test_open_ended_thread();
-    if (part == 3) goto done;
-rest:
-    test_exit_locks();
-    test_exit_flush_suspended_holder();
-    test_robust_shared();
-    test_jobs();
-    test_time_timer_probes();
-    test_query_full_image_name();
-    test_nt_create_user_process();
-    test_immutable_parent_pid();
-    test_globalroot_paths();
-    test_relative_exe_with_cwd();
-    test_parent_sysinfo_toolhelp();
-    test_create_times();
-    test_bad_reserved2();
-
-done:
-    if (!fails && part) printf("PROCESS PART %d OK\n", part);
-    else if (!fails) printf("PROCESS OK\n");
+    if (!fails) printf("PROCESS OK\n");
     return fails;
 }

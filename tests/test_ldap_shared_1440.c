@@ -492,7 +492,7 @@ static void full_socket_test(int port)
 {
     enum { ONE = 300000 };
     static char base[ONE + 1];
-    ULONG secs = 2, worst = 0;
+    ULONG secs = 1, worst = 0;   /* (the shortest there is: a full socket is one that makes a call wait for it) */
     int fit[3] = { 0 };   /* large searches, small ones, ldap_abandon: how many the socket takes, one kind behind the other */
     memset(base, 'a', ONE);
     for (int step = 0; step < 6; step++) {   /* the last three fill it exactly so far (not every time: the kernel's buffers vary) */
@@ -506,7 +506,7 @@ static void full_socket_test(int port)
                 ULONGLONG t = GetTickCount64();
                 g_base = base + (kind ? ONE - 20000 : 0);
                 if (kind == 2) ldap_abandon(ld, 1); else searcher(&a);
-                if (GetTickCount64() - t < 1500) continue;
+                if (GetTickCount64() - t < 750) continue;
                 fit[kind] = n;   /* (it waited for the send timeout) */
                 break;
             }
@@ -516,7 +516,7 @@ static void full_socket_test(int port)
         if (t > worst) worst = (ULONG)t;
     }
     CHECK(fit[0] + fit[1] + fit[2], "the socket never was full");
-    CHECK(worst < 1000, "ldap_unbind_s behind a full socket: %lu ms", worst);
+    CHECK(worst < 500, "ldap_unbind_s behind a full socket: %lu ms", worst);
     g_base = "cn=a";
 }
 
@@ -543,6 +543,35 @@ static void callback_test(int port)
     ended(a.th, 3000, "a request after StartTLS");
     ended(b.th, 3000, "a request after StartTLS");
     CHECK(a.rc == LDAP_COMPARE_TRUE && b.rc == LDAP_COMPARE_TRUE, "requests after StartTLS: %lu %lu", a.rc, b.rc);
+    if (!g_fail) ldap_unbind_s(ld);
+}
+
+/* over TLS 1.3: the first bytes after the handshake are session tickets, not an answer */
+static void tls13_test(int port)
+{
+    call a, b;
+    LDAP *ld = ldap_sslinitA("127.0.0.1", (ULONG)port, 1);
+    CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
+    CHECK(ldap_connect(ld, NULL) == LDAP_SUCCESS, "TLS connection: %lu", LdapGetLastError());
+    start(&a, ld, 10);
+    Sleep(100);
+    start(&b, ld, 10);
+    ended(a.th, 3000, "the first thread over TLS");
+    ended(b.th, 3000, "the second thread over TLS");
+    CHECK(a.good == 10 && b.good == 10, "over TLS: %ld and %ld of 10 answers, last %lu %lu", a.good, b.good, a.rc, b.rc);
+    if (!g_fail) ldap_unbind_s(ld);
+
+    /* the client answers KeyUpdates while its own large request fills the socket */
+    memset(g_big, 'a', BIG);
+    ld = ldap_sslinitA("127.0.0.1", (ULONG)port, 1);
+    CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
+    start_other(&a, ld, 10000, searcher);
+    Sleep(200);
+    start_other(&b, ld, 1, big_comparer);
+    ended(a.th, 9000, "a large result behind KeyUpdates");
+    ended(b.th, 9000, "a large request beside KeyUpdates");
+    CHECK(a.rc == LDAP_SUCCESS && a.good == ENTRIES, "a large result behind KeyUpdates: %lu, %ld entries", a.rc, a.good);
+    CHECK(b.rc == LDAP_COMPARE_TRUE, "a large request beside KeyUpdates: %lu", b.rc);
     if (!g_fail) ldap_unbind_s(ld);
 }
 
@@ -624,34 +653,8 @@ int main(int argc, char **argv)
     static void (*const part[])(void) = { timeout_test, large_test, starttls_test, abandon_test, broken_starttls_test, flood_test };
     for (int i = 0; i < 6; i++) if (argc < 2 || atoi(argv[1]) == -i - 1) part[i]();
 
-    static void (*const tls_part[])(int) = { keys_test, full_socket_test, callback_test };
-    if (argc > 1 && atoi(argv[1]) > 0) for (int i = 0; i < 3; i++) if (argc < 3 || atoi(argv[2]) == i) tls_part[i](atoi(argv[1]));
-
-    if (argc == 2 && atoi(argv[1]) > 0) {   /* over TLS 1.3: the first bytes after the handshake are session tickets, not an answer */
-        ld = ldap_sslinitA("127.0.0.1", (ULONG)atoi(argv[1]), 1);
-        CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
-        CHECK(ldap_connect(ld, NULL) == LDAP_SUCCESS, "TLS connection: %lu", LdapGetLastError());
-        start(&a, ld, 10);
-        Sleep(100);
-        start(&b, ld, 10);
-        ended(a.th, 3000, "the first thread over TLS");
-        ended(b.th, 3000, "the second thread over TLS");
-        CHECK(a.good == 10 && b.good == 10, "over TLS: %ld and %ld of 10 answers, last %lu %lu", a.good, b.good, a.rc, b.rc);
-        if (!g_fail) ldap_unbind_s(ld);
-
-        /* the client answers KeyUpdates while its own large request fills the socket */
-        memset(g_big, 'a', BIG);
-        ld = ldap_sslinitA("127.0.0.1", (ULONG)atoi(argv[1]), 1);
-        CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
-        start_other(&a, ld, 10000, searcher);
-        Sleep(200);
-        start_other(&b, ld, 1, big_comparer);
-        ended(a.th, 9000, "a large result behind KeyUpdates");
-        ended(b.th, 9000, "a large request beside KeyUpdates");
-        CHECK(a.rc == LDAP_SUCCESS && a.good == ENTRIES, "a large result behind KeyUpdates: %lu, %ld entries", a.rc, a.good);
-        CHECK(b.rc == LDAP_COMPARE_TRUE, "a large request beside KeyUpdates: %lu", b.rc);
-        if (!g_fail) ldap_unbind_s(ld);
-    }
+    static void (*const tls_part[])(int) = { keys_test, full_socket_test, callback_test, tls13_test };
+    if (argc > 1 && atoi(argv[1]) > 0) for (int i = 0; i < 4; i++) if (argc < 3 || atoi(argv[2]) == i) tls_part[i](atoi(argv[1]));
 out:
     if (!g_fail) printf("test_ldap_shared_1440: all OK\n");
     fflush(stdout);

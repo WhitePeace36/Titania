@@ -1249,7 +1249,9 @@ int tt_explorer_main(void)
             fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
             extern bool tt_services_session_alive(void);   /* services.cpp */
             extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: no program here, no clock to keep */
-            for (int idle = 0; idle < 3; idle = tt_services_session_alive() ? 0 : idle + 1) sleep(1);
+            extern unsigned tt_session_look_ms(void);
+            const unsigned look = tt_session_look_ms();
+            for (int idle = 0; idle < 3; idle = tt_services_session_alive() ? 0 : idle + 1) usleep(look * 1000);
             return 0;
         }
     }

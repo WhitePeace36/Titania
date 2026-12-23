@@ -2382,12 +2382,14 @@ static bool sched_running(void) { return tt_sched_running && tt_sched_running();
 extern bool tt_sched_process_there(void) __attribute__((weak));
 extern bool tt_sched_test_hook(const char *file) __attribute__((weak));
 static bool test_hook(const char *file) { return tt_sched_test_hook && tt_sched_test_hook(file); }
+/* the time between two looks at the session: its hosts end at the third one without a program. Asked once per host */
+unsigned tt_session_look_ms(void) { return test_hook("test-fast") ? 100 : 1000; }
 /* Once no installed service runs any more: waits for the svchost.exe children, the Schedule service's too, 10 s at most (one
  * can hang, and a long task does not hold the session open). False: a program of the session came. Bug: each counted its own three
  * seconds, so services.exe could end before a child that was held up or still started the boot's services */
 static bool hosts_ended(unsigned look)
 {
-    const uint64_t end = now_ms() + (test_hook("test-short-limit") ? 1000 : 10000);
+    const uint64_t end = now_ms() + 10000 / (test_hook("test-short-limit") ? 10 : 1);
     for (int gone = 0;;) {
         bool runs = tt_sched_process_there && tt_sched_process_there();   /* (not its socket: closed before it ends; one of another container on the prefix counts too: up to 10 s longer) */
         for (int g = 0; g < shared_hosts().n; g++) runs = runs || host_listed(g);
@@ -2418,7 +2420,7 @@ int tt_services_main(void)
     dir_watch w;
     failure_watch services(since);
     bool here = true;
-    const unsigned look = test_hook("test-fast") ? 100 : 1000;
+    const unsigned look = tt_session_look_ms();
     do {
         uint64_t next = now_ms() + look;
         bool changed = true;

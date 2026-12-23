@@ -543,6 +543,8 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
     };
     int st = 0;
     bool timed = o.timeout || o.detach_after || o.tick;
+    struct Ended { struct pollfd p; ~Ended() { if (p.fd >= 0) close(p.fd); } }   /* readable when it ends (bug: up to 0.2 s more for each program) */
+        ended = { { timed ? (int)syscall(SYS_pidfd_open, pid, 0) : -1, POLLIN, 0 } };
     for (;;) {
         pid_t w = waitpid(pid, &st, timed ? WNOHANG : 0);
         if (w == pid) break;
@@ -554,7 +556,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
             fg_child_group = 0;
             return 128 + SIGKILL;
         }
-        if (timed) tt_poll_eintr(nullptr, 0, 200);
+        if (timed) tt_poll_eintr(&ended.p, 1, 200);
         if (o.tick) o.tick();
     }
     fg_child_group = 0;

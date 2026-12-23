@@ -4,10 +4,12 @@
 # tests/redist_dotnet_pkg.py: a fake mscoree.dll for system32/SysWOW64, clr.dll, the NDP\v4\Full detection key), which
 # Titania checks and installs with its msiexec. Then .NET programs (tests/make_clr.py) and a CLR host (redist_clr.exe)
 # start through mscoree.dll!_CorExeMain, installing the framework first where it is missing.
-# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_dotnet.sh [build-dir]. Prints REDIST DOTNET OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_dotnet.sh [build-dir [CASE...]] (no
+# case: all). Prints REDIST DOTNET OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-B=${1:-build}
+CASES="programs install refused failed killed missing failed_start"
+B=${1:-build}; [ $# = 0 ] || shift
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
 command -v wixl >/dev/null || { echo "SKIP: msitools (wixl) not installed"; exit 0; }
@@ -16,23 +18,25 @@ trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 wpath() { printf 'Z:%s' "$1" | tr / '\\'; }
-S=$T/srv; mkdir -p "$S" "$T/w"
-python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/ndp48.exe" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
 # the stand-in mscoreei.dll (built as tests/redist_clr/fake/mscoree.dll) of both architectures (the 64-bit one stands in when the 32-bit tests are not built)
 M64=build/tests/redist_clr/fake/mscoree.dll M32=build32/tests/redist_clr/fake/mscoree.dll
 [ -f "$M64" ] || M64=$B/tests/redist_clr/fake/mscoree.dll
 HAVE32=1; [ -f "$M32" ] || { M32=$M64; HAVE32=0; }
-cp "$M64" "$T/w/mscoree64.dll"; cp "$M32" "$T/w/mscoree32.dll"
-(cd "$T/w" && wixl -a x64 -o netfx.msi "$OLDPWD/tests/redist_dotnet.wxs") || { echo "FAIL: wixl"; exit 1; }
-mkdir -p "$T/pay" "$T/bad"
-python3 -I tests/redist_dotnet_pkg.py "$T/w/netfx.msi" "$T/pay/netfx_Full_x64.msi" "$T/pay/netfx_Full.mzz" --ca "$T/ca" || { echo "FAIL: package"; exit 1; }
-python3 -I tests/redist_dotnet_pkg.py "$T/w/netfx.msi" "$T/bad/netfx_Full_x64.msi" "$T/bad/netfx_Full.mzz" --ca "$T/ca" --tamper || exit 1
-# the payload's other programs (the framework's Setup.exe, SetupResources.dll, ...): signed ones pass; a payload whose
-# Setup.exe is unsigned is refused (review 75 F3: only the package and its cabinet were checked)
-cp "$S/ndp48.exe" "$T/pay/Setup.exe"; printf 'not code\r\n' >"$T/pay/ParameterInfo.xml"
-mkdir -p "$T/unsigned"; cp "$T/pay/"* "$T/unsigned/"; cp "$B/tests/vcredist_fake.exe" "$T/unsigned/Setup.exe"
-export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
-export TITANIA_REDIST_URL_DOTNET48_X64="file://$S/ndp48.exe" TITANIA_REDIST_SHA256_DOTNET48_X64=- VCFAKE_PAYLOAD="$(wpath "$T/pay")"
+make_fixtures() {
+    mkdir -p "$S/w" "$S/pay" "$S/bad" "$S/unsigned" && cp "$M64" "$S/w/mscoree64.dll" && cp "$M32" "$S/w/mscoree32.dll" &&
+    python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/ndp48.exe" --ca "$S/ca" && _w=$PWD/tests/redist_dotnet.wxs &&
+    (cd "$S/w" && wixl -a x64 -o netfx.msi "$_w") &&
+    python3 -I tests/redist_dotnet_pkg.py "$S/w/netfx.msi" "$S/pay/netfx_Full_x64.msi" "$S/pay/netfx_Full.mzz" --ca "$S/ca" &&
+    python3 -I tests/redist_dotnet_pkg.py "$S/w/netfx.msi" "$S/bad/netfx_Full_x64.msi" "$S/bad/netfx_Full.mzz" --ca "$S/ca" --tamper &&
+    # the payload's other programs (the framework's Setup.exe, SetupResources.dll, ...): signed ones pass; a payload whose
+    # Setup.exe is unsigned is refused (review 75 F3: only the package and its cabinet were checked)
+    cp "$S/ndp48.exe" "$S/pay/Setup.exe" && printf 'not code\r\n' >"$S/pay/ParameterInfo.xml" &&
+    cp "$S/pay/"* "$S/unsigned/" && cp "$B/tests/vcredist_fake.exe" "$S/unsigned/Setup.exe"
+}
+fixtures "$B/tests/vcredist_fake.exe" "$M64" "$M32" tests/redist_dotnet.wxs tests/redist_dotnet_pkg.py tests/authenticode_sign.py tests/authenticode_pkg.py
+export TITANIA_VCREDIST_TEST_ROOT=$S/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
+export TITANIA_REDIST_URL_DOTNET48_X64="file://$S/ndp48.exe" TITANIA_REDIST_SHA256_DOTNET48_X64=- VCFAKE_PAYLOAD="$(wpath "$S/pay")"
+BAD=$(wpath "$S/bad") UNSIGNED=$(wpath "$S/unsigned")
 unset TITANIA_VCREDIST TITANIA_PREFIX WAYLAND_SOCKET
 # headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
 WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
@@ -40,7 +44,7 @@ inst() { "$R" --install-redist dotnet48 "$1" >"$T/out" 2>&1; }
 lstate() { grep -q "^state=$2\$" "$1/redist-dotnet48.state" 2>/dev/null; }
 FW=drive_c/windows/Microsoft.NET
 sys() { [ -f "$1/$FW/Framework64/v4.0.30319/mscoreei.dll" ] && [ -f "$1/$FW/Framework/v4.0.30319/mscoreei.dll" ]; }
-oldp() { mkdir -p "$1" && : >"$1/system.reg"; }
+oldp() { old_prefix "$@"; }   # PREFIX [hosts]. The cases install and programs run beside the service hosts, as for the user
 has() { printf "%s\n" "$out" | tr -d "\r" | grep -q "$1"; }
 runp() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
 
@@ -48,6 +52,10 @@ runp() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R" "$@"
 # "Titania"), has .rsrc, and was not replaced by the installer's fake mscoree.dll
 stub() { [ "$(od -An -v -tx1 -j28 -N32 "$1" | tr -d ' \n')" = "$(printf '%064d' 0)" ] && ! grep -qa Titania "$1" &&
     grep -qa '\.rsrc' "$1" && ! grep -qa 'fake _CorExeMain' "$1"; }
+# each case has prefixes and a cache of its own
+cache() { export XDG_CACHE_HOME=$T/cache; }
+
+install() { cache
 # the install: unpack (/x:<new directory> /q), check the unpacked package's signature, install it, remove the directory
 P=$T/p1
 inst "$P"; rc=$?
@@ -62,33 +70,41 @@ ck "state installed" 'lstate "$P" installed && grep -q "^version=x64 4.8.03761$"
 inst "$P"; rc=$?
 ck "reinstall skips what is there" '[ $rc -eq 0 ] && grep -q "x64: 4.8.03761 is already installed" "$T/out" && [ "$(wc -l <"$P/drive_c/ndp48fake.txt")" -eq 1 ]'
 ck "--list-redist names it" '"$R" --list-redist "$P" | grep -q "^dotnet48 Microsoft .NET Framework 4.8 4.8.03761: installed x64 4.8.03761"'
+}
+refused() { cache
 # what is refused: a package whose signature does not match, an unpacking that fails, an unpacking that lacks the package
-P=$T/p2
-VCFAKE_PAYLOAD=$(wpath "$T/bad") inst "$P"; rc=$?
+P=$T/p2; oldp "$P"
+VCFAKE_PAYLOAD=$BAD inst "$P"; rc=$?
 ck "a changed package is not installed" '[ $rc -ne 0 ] && grep -q "the unpacked netfx_Full_x64.msi is refused: the signature check failed: its signature does not match" "$T/out" &&
     ! sys "$P" && lstate "$P" failed && ! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\|^redist-dotnet48$" || { cat "$T/out"; false; }'
-P=$T/p2b
-VCFAKE_PAYLOAD=$(wpath "$T/unsigned") inst "$P"; rc=$?
+P=$T/p2b; oldp "$P"
+VCFAKE_PAYLOAD=$UNSIGNED inst "$P"; rc=$?
 ck "a payload with an unsigned program is not installed" '[ $rc -ne 0 ] && grep -q "the unpacked Setup.exe is refused: the signature check failed" "$T/out" &&
     ! sys "$P" && lstate "$P" failed || { cat "$T/out"; false; }'
-P=$T/p3
+}
+failed() { cache
+P=$T/p3; oldp "$P"
 VCFAKE_EXIT=1603 inst "$P"; rc=$?
 ck "a failed unpacking" '[ $rc -ne 0 ] && grep -q "x64 installer failed with exit code 67 (low 8 bits)" "$T/out" && lstate "$P" failed'
-P=$T/p4; mkdir -p "$T/empty"
+P=$T/p4; oldp "$P"; mkdir -p "$T/empty"
 VCFAKE_PAYLOAD=$(wpath "$T/empty") inst "$P"; rc=$?
 ck "an unpacking without the package" '[ $rc -ne 0 ] && grep -q "x64 installer did not unpack netfx_Full_x64.msi" "$T/out"'
+}
 
+killed() { cache
 # a killed install's directory with what it unpacked (subdirectories, a link out of it): the next install removes it,
 # without following the link
-P=$T/p5; mkdir -p "$P/drive_c/windows/temp/redist-dotnet48/sub/deeper" "$T/victim"; echo keep >"$T/victim/f"
+P=$T/p5; oldp "$P"; mkdir -p "$P/drive_c/windows/temp/redist-dotnet48/sub/deeper" "$T/victim"; echo keep >"$T/victim/f"
 echo x >"$P/drive_c/windows/temp/redist-dotnet48/sub/deeper/netfx_Full_x64.msi"
 ln -s "$T/victim" "$P/drive_c/windows/temp/redist-dotnet48/sub/link"
 inst "$P"; rc=$?
 ck "the next install removes a killed install's unpacked tree, not what a link in it points to" '[ $rc -eq 0 ] && [ ! -e "$P/drive_c/windows/temp/redist-dotnet48" ] &&
     [ -f "$T/victim/f" ] && sys "$P"'
+}
 
+programs() { cache
 # .NET programs: the framework is installed at the first start, the program runs in mscoree.dll!_CorExeMain
-P=$T/t1; oldp "$P"
+P=$T/t1; oldp "$P" hosts
 out=$(runp "$P" clr_any.exe); rc=$?
 ck "an AnyCPU .NET program installs the framework, then runs as a 64-bit process in _CorExeMain" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 64-bit, clr_any.exe$" &&
     grep -q "mscoree.dll is not in this prefix: installing Microsoft.s .NET Framework 4.8 now" "$T/err" && lstate "$P" installed || { echo "rc=$rc"; cat "$T/err"; printf "%s\n" "$out"; false; }'
@@ -117,6 +133,10 @@ if [ $HAVE32 = 1 ] && [ -x build32/titania ]; then
     ck "a 32-bit CLR host loads the 32-bit shim" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, redist_clr.exe$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
     fwd_checks 32-bit
 fi
+out=$(runp "$T/t1" ../redist_clr.exe file); rc=$?
+ck "with the framework, loading system32\\mscoree.dll by its path gets the builtin shim" '[ $rc -eq 0 ] && has "^mscoree file 10.0$" && has "^mscoree path loaded$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+}
+missing() { cache
 P=$T/t2; oldp "$P"
 out=$(TITANIA_VCREDIST=0 runp "$P" clr_v2.exe); rc=$?
 ck "TITANIA_VCREDIST=0: no install, the program cannot run, the message says why" '[ $rc -eq 53 ] && grep -q "clr_v2.exe is a .NET Framework program (runtime v2.0.50727) and the .NET Framework is not installed in this prefix" "$T/err" &&
@@ -130,11 +150,13 @@ ck "TITANIA_VCREDIST=0: LoadLibrary(mscoree.dll) fails with ERROR_MOD_NOT_FOUND"
 # but never mapped as code: without the framework, loading it by its path fails as the bare name does
 out=$(TITANIA_VCREDIST=0 runp "$P" ../redist_clr.exe file); rc=$?
 ck "system32\\mscoree.dll has a version >= 4 and is not loaded as a native DLL without the framework" '[ $rc -eq 0 ] && has "^mscoree file 10.0$" && has "^mscoree path missing 126$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
-out=$(runp "$T/t1" ../redist_clr.exe file); rc=$?
-ck "with the framework, loading system32\\mscoree.dll by its path gets the builtin shim" '[ $rc -eq 0 ] && has "^mscoree file 10.0$" && has "^mscoree path loaded$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+}
+failed_start() { cache
 P=$T/t3; oldp "$P"
 out=$(VCFAKE_EXIT=1603 runp "$P" clr_any.exe); rc=$?
 ck "a failed install: the program does not run and the reason is said" '[ $rc -eq 53 ] && lstate "$P" failed && grep -q "was not installed: x64 installer failed" "$T/err" &&
     grep -q "the .NET Framework is not installed in this prefix" "$T/err"'
+}
+cases "$@"
 
 [ $fails -eq 0 ] && echo "REDIST DOTNET OK"

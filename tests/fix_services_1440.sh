@@ -8,7 +8,11 @@ P=$(mktemp -d) || exit 1
 export TITANIA_PREFIX="$P"
 export XDG_RUNTIME_DIR="$P/run"   # sockets and locks of this prefix alone
 D=$P/out; ok=1
-mkdir -m 700 "$D" "$P/services" "$P/run" || exit 1
+case $2 in end-*) old_prefix "$P" hosts ;; esac   # (these measure a session's end, not a new prefix's first start)
+mkdir -p -m 700 "$D" "$P/services" "$P/run" "$P/tasksched" || exit 1
+# a session's hosts look for its programs every 0.1 s, not every second (each host asks for this file once, when it starts), and
+# end at the third look without one as ever. Every second: the parts end-*, which measure that time, and quiet, the CPU time
+export TITANIA_TEST_HOOKS=1; fast=$P/tasksched/test-fast; : > "$fast"
 t() { $T test_fix_services_1440.exe "$1" "Z:$D" || { echo "FAIL: part $1: exit code $?"; ok=0; }; }
 ended() { flock -w 20 "$P/services/svchost.lock" true || { echo "FAIL: the session does not end"; ok=0; }; }
 # hold <file> [test part]: a process holds the file's lock and is stopped (SIGSTOP) while the part runs
@@ -34,6 +38,12 @@ no_dxvk() {
     TITANIA_BUNDLED=1 PROTON_NO_D3D11=1 t "$1"
     for d in system32 SysWOW64; do [ ! -e "$P/drive_c/windows/$d/d3d11.dll" ] || { echo "FAIL: $1: DXVK is staged in $d"; ok=0; }; done
 }
+# stay [service]: a program starts the session and the service, and keeps them until over
+stay() {
+    $T test_fix_services_1440.exe "stay-$1" "Z:$D" & u=$!
+    i=0; until [ -s "$D/stays.log" ] || [ $i -gt 400 ]; do sleep 0.05; i=$((i+1)); done
+}
+over() { echo over > "$D/over.log"; wait $u || { echo "FAIL: the program that stays: exit code $?"; ok=0; }; }
 hosts() { cat "$P"/services/services.pid "$P"/services/explorer.pid "$P"/services/svchost-*.pid; }
 case $1 in
 disk)   # <prefix>/services on a file system of 256 KB
@@ -49,7 +59,7 @@ disk-in)
     [ $ok = 1 ]; exit ;;
 *)
     shift
-    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck list parent tasks stays quiet old early last look up}; do
+    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck list wmi parent tasks stays quiet quiet-gone quiet-session old early last look look2 up}; do
         case $part in
         held-control)   # the lock file beside the service's socket, named as before wave 1440
             mkdir -p -m 700 "$XDG_RUNTIME_DIR/titania"
@@ -59,7 +69,8 @@ for b in b"tfsheld": h = (h ^ b) * 0x100000001b3 % 2**64
 print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG_RUNTIME_DIR/titania" "$P")" $part ;;
         held-db) hold "$P/services/scm.lock" $part ;;
         held-sched) hold "$P/services/schedule.lock" $part ;;
-        list) t list; ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t list; ended; unset TITANIA_TEST_SCM_LOOK ;;
+        list) t list; ended; stay TfsLook; export TITANIA_TEST_SCM_LOOK=TfsLook; t list2; unset TITANIA_TEST_SCM_LOOK; over; ended ;;
+        wmi) stay TfsLook; export TITANIA_TEST_SCM_LOOK=TfsLook; t wmi; unset TITANIA_TEST_SCM_LOOK; over; ended ;;
         stays)  # a program that a task with InteractiveToken started (here: started and ended, like a launcher) is one of the user's
             # Not elevated, too: a task whose program still runs, and one whose program has started another one and ended
             no_dxvk stays; h=$(hosts)
@@ -72,7 +83,7 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             done
             i=0; until [ -s "$P/user/sleep.log" ] && [ -s "$P/user/sleep-launch.log" ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
             for f in "$D/sleep-launch" "$P/user/sleep-launch" "$P/user/sleep"; do   # each alone keeps the session at last
-                g=$(tr -d '\r' < "$f.log"); sleep 6
+                g=$(tr -d '\r' < "$f.log"); sleep 1   # (ten looks)
                 grep -q '^State:.[^ZX]' "/proc/$g/status" || { echo "FAIL: the task's program ${f#$P/} was ended"; ok=0; }
                 t stayed   # (a program starts the hosts that ended again)
                 [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a task's program ran"; ok=0; }
@@ -81,9 +92,14 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             ended
             flock -w 20 "$P/tasksched/engine.lock" true || { echo "FAIL: the Schedule service still runs"; ok=0; } ;;
         parent) no_dxvk parent; ended ;;
-        quiet) t quiet; ended; t quiet2 ;;
+        quiet) rm "$fast"; t quiet-7; $T --kill-prefix "$P" ;;    # after a start, a stop and a crash
+        quiet-gone) rm "$fast"; t quiet-24; $T --kill-prefix "$P" ;;   # after a delete and a closed watch
+        quiet-session) t quiet-0; ended; rm "$fast"; t quiet2; $T --kill-prefix "$P" ;;
         old) t old; ended; touch -d '+1 hour' "$P/services/tfsoldahead.state"; t old2 ;;
-        look) ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t look; ended; unset TITANIA_TEST_SCM_LOOK ;;
+        look) export TITANIA_TEST_SCM_LOOK=TfsLook; stay; unset TITANIA_TEST_SCM_LOOK; t look; over; $T --kill-prefix "$P" ;;   # (its slow end: look2)
+        look2)  # (services.exe and this one program wait 500 ms at each look)
+            export TITANIA_TEST_SCM_LOOK=TfsLook; stay; unset TITANIA_TEST_SCM_LOOK; t look-start
+            export TITANIA_TEST_SCM_LOOK=TfsLook; t look2; unset TITANIA_TEST_SCM_LOOK; t look-count; over; ended ;;
         early) ended; catch services; catch explorer; t early; wait ;;
         last)   # the session is over at most a second after its last program, the actions and a failure command with it.
             # What a task of the system, a failure command or a service started runs on (a setup). A task of the user keeps the
@@ -97,7 +113,8 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
                 done
             done
             i=0; until [ -s "$P/task/sleep.log" ] && [ -s "$P/task/sleep-launch.log" ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
-            t last; sleep 3.5
+            : > "$P/tasksched/test-short-limit"   # services.exe waits 1 s at most for the Schedule service, whose tasks still run, not 10
+            t last; sleep 1   # (the third look: after 0.3 s at most)
             a=$(wc -l < "$D/TfsLast.log"); ended; b=$(wc -l < "$D/TfsLast.log")
             [ "$a" = "$b" ] || { echo "FAIL: $((b - a)) restarts after the session's end"; ok=0; }
             for f in "$D/sleep-command" "$D/sleep-program" "$D/sleep-helper" "$D/sleep-helperstop" "$P/task/sleep" "$P/task/sleep-launch"; do
@@ -112,11 +129,29 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             done
             # the Schedule service ends some seconds after its last task and writes to the prefix until then
             flock -w 20 "$P/tasksched/engine.lock" true || { echo "FAIL: the Schedule service still runs"; ok=0; } ;;
-        up) # a program that loads for 5 s: it holds the prefix's lock from its first steps on, but is not listed yet
-            t up; h=$(hosts)
-            for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sleep 8 & done
-            sleep 5; t down; wait   # (a program starts the hosts that ended again)
+        up) # a program that loads for ten looks: it holds the prefix's lock from its first steps on, but is not listed yet
+            stay TfsUp; k= n=0; : > "$D/holds"
+            for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sh -c 'echo >> "$0"; exec sleep 8' "$D/holds" >/dev/null 2>&1 & k="$k $!"; n=$((n+1)); done
+            i=0; until [ "$(wc -l < "$D/holds")" = $n ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
+            over; h=$(hosts); sleep 1; t down   # (a program starts the hosts that ended again)
+            kill $k; wait
             [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a program was loading"; ok=0; } ;;
+        end-hosts)  # in real time: the hosts of a session end at the third look after its last program, the looks a second apart
+            rm "$fast"; t sched; a=$(date +%s%N)
+            flock -n "$P/tasksched/engine.lock" true && { echo "FAIL: the Schedule service does not run"; ok=0; }
+            for l in "$P/services/explorer.lock" "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || { echo "FAIL: $l"; ok=0; }; done; h=$((($(date +%s%N) - a) / 1000000))
+            echo "the hosts end $h ms after the last program"
+            [ $h -ge 1900 ] && [ $h -lt 4000 ] || { echo "FAIL: the hosts end after $h ms, not at the third look (2 to 3 s)"; ok=0; }
+            $T --kill-prefix "$P" ;;
+        end-sched)  # the Schedule service, which the last program starts, looks 2, 3 and 4 s after its start (bug: after 2, 4 and 6 s)
+            rm "$fast"; t sched
+            K=$(grep -lzx TITANIA_SERVICE=Schedule /proc/[0-9]*/environ 2>/dev/null | xargs -r grep -lzxF "TITANIA_PREFIX=$P" 2>/dev/null | tr -dc '0-9\n')
+            b=$(sed 's/.*) //' "/proc/$K/stat" | cut -d' ' -f20)   # hundredths of a second since the boot
+            flock -n "$P/tasksched/engine.lock" true && { echo "FAIL: the Schedule service does not run"; ok=0; }
+            flock -w 20 "$P/tasksched/engine.lock" true; e=$((($(cut -d" " -f1 /proc/uptime | tr -d .) - b) * 10))
+            echo "the Schedule service ends $e ms after its start"
+            [ $e -ge 3900 ] && [ $e -lt 5000 ] || { echo "FAIL: the Schedule service ends after $e ms, not at its third look without a program (4 s)"; ok=0; }
+            $T --kill-prefix "$P" ;;
         *) t $part ;;
         esac
     done

@@ -227,12 +227,10 @@ ci_path() {   # absolute Linux path: components that do not exist are matched ca
         case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
         [ -z "$comp" ] && continue
         if [ ! -e "$out/$comp" ] && [ ! -L "$out/$comp" ] && [ -d "${out:-/}" ]; then
-            lc=$(printf '%s' "$comp" | tr 'A-Z' 'a-z')
-            for e in "$out"/* "$out"/.[!.]*; do
-                [ -e "$e" ] || [ -L "$e" ] || continue
-                n=${e##*/}
-                if [ "$(printf '%s' "$n" | tr 'A-Z' 'a-z')" = "$lc" ]; then comp=$n; break; fi
-            done
+            # (one awk for all names: two programs for each took 9 s in /usr/bin)
+            n=$(for e in "$out"/* "$out"/.[!.]*; do [ -e "$e" ] || [ -L "$e" ] || continue; printf '%s\n' "${e##*/}"; done |
+                comp=$comp LC_ALL=C awk 'BEGIN { c = tolower(ENVIRON["comp"]) } !f && tolower($0) == c { print; f = 1 }')
+            [ -z "$n" ] || comp=$n
         fi
         out=$out/$comp
     done

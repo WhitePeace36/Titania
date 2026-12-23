@@ -43,6 +43,7 @@ void tt_token_elevate_process(void);          /* security.cpp */
 void tt_services_autostart(bool delayed);     /* services.cpp */
 DWORD tt_services_explorer_pid(void);         /* services.cpp */
 bool tt_services_session_alive(void);         /* services.cpp */
+unsigned tt_session_look_ms(void);
 int tt_caller_rights(void);                   /* security.cpp */
 extern __thread bool tt_spawn_session1;       /* security_access.cpp: the next child runs in the user's session */
 
@@ -1839,7 +1840,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     }
     int idle = 0;
     int64_t last_check = 0;
-    const int look = tt_sched_test_hook("test-fast") ? 100 : 1000;
+    const int look = tt_session_look_ms();
     while (!stop_requested) {
         int64_t now = time(nullptr), mono = mono_s();
         /* sleep until the next trigger, a request, or (with runs going on) the next look at them */
@@ -1847,7 +1848,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         for (Watch &w : watched) for (int64_t x : w.next) wake = std::min(wake, x);
         for (Pending &p : pending) if (now + (p.due - mono) < wake) wake = now + (p.due - mono);
         int ms = running.empty() ? (int)std::max<int64_t>(0, wake - now) * 1000 : 100;
-        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2 * look));
+        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, idle ? look : 2 * look));   /* (its looks are one apart once no program is left) */
         if (pr > 0) {
             int c;
             do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
@@ -1916,7 +1917,7 @@ int tt_svchost_main(void)
         bool asked = getenv("TITANIA_BOOT_SERVICES");
         unsetenv("TITANIA_BOOT_SERVICES"); tt_env_set("TITANIA_BOOT_SERVICES", nullptr);
         if (tt_sched_test_hook("test-late-host")) sleep(1);
-        const unsigned look = tt_sched_test_hook("test-fast") ? 100 : 1000;
+        const unsigned look = tt_session_look_ms();
         for (int idle = 0, up = 0;; up++) {
             bool alive = session_alive();
             if (!booted && (asked || program_runs())) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }

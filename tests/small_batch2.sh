@@ -22,12 +22,13 @@ hosts_end() { for l in "$P/services/services.lock" "$P"/services/svchost-*.lock;
 
 # stops the host $K while each of its threads sleeps (poll, nanosleep, futex, ppoll, accept4), at the same place before and
 # after the stop, and it holds neither lock of the registry: every other host would wait for it (it waits for these locks with
-# nanosleep too: that alone says nothing)
+# nanosleep too: that alone says nothing). 219, restart_syscall: a sleep that goes on after an attempt that did not fit (bug: that thread
+# was refused until its time was over, and the client's 10 s ended first)
 stop_host() {
     for i in $(seq 500); do
         kill -0 "$K" || return 1
         x=$(cat "/proc/$K/task"/*/syscall 2>/dev/null)   # (refused for a moment while it starts)
-        if ! echo "$x" | grep -Evq '^(7|35|202|230|271|288) '; then
+        if ! echo "$x" | grep -Evq '^(7|35|202|219|230|271|288) '; then
             kill -STOP "$K"
             while grep -L '^State:.[Tt]' "/proc/$K/task"/*/status | grep -q .; do sleep 0.01; done
             [ "$(echo "$x" | awk '{print $(NF-1), $NF}')" = "$(cat "/proc/$K/task"/*/syscall | awk '{print $(NF-1), $NF}')" ] &&
@@ -176,7 +177,7 @@ flock -w 10 "$S/engine.lock" true || fail "the Schedule service does not end aft
 flock -w 10 "$P/services/services.lock" true || fail "services.exe stays after the Schedule service"
 
 # the Schedule service's svchost.exe hangs at the session's end: it answers no more, and services.exe, which asks whether it
-# runs, waits for its limit (tasksched/test-short-limit: 1 s, not 10) and no longer
+# runs, waits for its limit (tasksched/test-short-limit: a tenth of the 10 s) and no longer
 : >"$S/test-short-limit"
 client
 endpoints "the Schedule service does not start"
@@ -189,7 +190,7 @@ client_ends
 flock -w 20 "$P/services/services.lock" true || fail "services.exe stays: it waits for the answer of a Schedule host that hangs"
 t=$((($(date +%s%N) - t) / 1000000))
 flock -n "$S/engine.lock" true && fail "the stopped Schedule host has ended"
-[ $t -ge 1000 ] && [ $t -lt 10000 ] || fail "not the limit of a second ended the wait for the Schedule host: $t ms"
+[ $t -ge 1000 ] && [ $t -lt 3000 ] || fail "not the limit of a second ended the wait for the Schedule host: $t ms"
 kill -CONT "$K"
 flock -w 20 "$S/engine.lock" true || fail "the Schedule host does not end after it went on"
 done_
