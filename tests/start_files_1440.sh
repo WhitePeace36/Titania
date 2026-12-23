@@ -36,9 +36,9 @@ patch() { touch -r "$1" "$T/ref"; printf '\220' | dd of="$1" bs=1 seek=4100 conv
 
 if [ "$2" = images ]; then
     count() { TITANIA_TEST_HOOKS=1 python3 -I ../../tests/count_instructions.py "$R" test_start_files_1440.exe images $1 2>&1 | tr -d '\r'; }
-    count 0 >/dev/null; a=$(count 0) b=$(count 20)   # (the first start makes the prefix)
+    count 0 >/dev/null; a=$(count 0) b=$(count 1000)   # (the first start makes the prefix; two starts differ by up to 1.4 million, so many images)
     case $a in *SKIP:*) echo "$a" | grep SKIP:; exit 0 ;; esac
-    each=$(( (${b##*INSTRUCTIONS } - ${a##*INSTRUCTIONS }) / 20 )) || exit 1
+    each=$(( (${b##*INSTRUCTIONS } - ${a##*INSTRUCTIONS }) / 1000 )) || exit 1
     echo "an image of a small DLL: $each instructions"
     [ -f "$T/p/drive_c/small.dll" ] && [ $each -gt 1000 ] && [ $each -lt 300000 ] && echo "START FILES 1440 OK" && exit 0
     echo "FAIL: not less than 300000: $a / $b"; exit 1
