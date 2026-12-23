@@ -227,7 +227,7 @@ HRESULT File::open(Backing *b, bool wr)
             if (i >= dir.size() || seen[i]) return STG_E_DOCFILECORRUPT;
             seen[i] = 1;
             Entry &e = dir[i];
-            if ((e.type != T_STORAGE && e.type != T_STREAM) || (e.name.empty() && e.type != T_STORAGE) || e.name.size() > 31) return STG_E_DOCFILECORRUPT;
+            if ((e.type != T_STORAGE && e.type != T_STREAM) || e.name.size() > 31) return STG_E_DOCFILECORRUPT;
             parent[i] = st;
             if (e.left != NOSTREAM) stack.push_back(e.left);
             if (e.right != NOSTREAM) stack.push_back(e.right);
@@ -1065,6 +1065,7 @@ HRESULT Overlay::destroy(uint32_t n)
 HRESULT Overlay::rename(uint32_t n, const ustr &name)
 {
     if (n == 0 || n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    if (name.empty() && nodes[n].inf.type != T_STORAGE) return STG_E_INVALIDNAME;   /* as File::rename: the commit would fail */
     uint32_t x;
     if (find(nodes[n].up, name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
     nodes[n].inf.name = name;
@@ -1155,10 +1156,9 @@ static InfoSet full_set(const Info &i)
     return s;
 }
 
-/* a new element (and all below it) into storage bparent of the base */
-HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, int depth)
+/* a new element into storage bparent of the base; a storage's contents go to `work` */
+HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, Work &work)
 {
-    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
     Node &o = nodes[on];
     uint32_t bn;
     HRESULT hr = base->create(bparent, o.inf.name, o.inf.type, &bn);
@@ -1168,18 +1168,14 @@ HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, int depth)
     if (nodes[on].inf.type == T_STREAM) {
         Node &s = nodes[on];
         if (s.own && s.data->size() && (hr = base->write(bn, 0, s.data->data(), s.data->size())) < 0) return hr;
-    } else {
-        std::vector<uint32_t> k = nodes[on].kids;
-        for (uint32_t c : k) if (!nodes[c].dead && (hr = commit_new(c, bn, depth + 1)) < 0) return hr;
-    }
+    } else work.push_back({ on, bn });
     return S_OK;
 }
 
-/* the changes below node on into base storage bn; the overlay keeps them until finish() */
-HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
+/* the changes directly below node on into base storage bn, its storages to `work`; the overlay keeps them until finish() */
+HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
 {
     HRESULT hr;
-    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
     if (nodes[on].dirty && (hr = base->set_info(bn, full_set(nodes[on].inf))) < 0) return hr;
     if (!nodes[on].loaded) return S_OK;
     std::vector<uint32_t> bk, keep;
@@ -1204,7 +1200,7 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
     for (uint32_t c : ren) if ((hr = base->rename(nodes[c].b, nodes[c].inf.name)) < 0) return hr;
     for (uint32_t c : k) {
         if (nodes[c].dead) continue;
-        if (nodes[c].b == NOSTREAM) { if ((hr = commit_new(c, bn, depth + 1)) < 0) return hr; continue; }
+        if (nodes[c].b == NOSTREAM) { if ((hr = commit_new(c, bn, work)) < 0) return hr; continue; }
         if (nodes[c].inf.type == T_STREAM) {
             Node &s = nodes[c];
             if (s.own) {
@@ -1212,7 +1208,7 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
                 if (s.data->size() && (hr = base->write(s.b, 0, s.data->data(), s.data->size())) < 0) return hr;
             }
             if (s.dirty && (hr = base->set_info(s.b, full_set(s.inf))) < 0) return hr;
-        } else if ((hr = commit_dir(c, nodes[c].b, depth + 1)) < 0) return hr;
+        } else work.push_back({ c, nodes[c].b });
     }
     return S_OK;
 }
@@ -1220,7 +1216,14 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
 HRESULT Overlay::apply()
 {
     if (!base_alive()) return STG_E_REVERTED;
-    return commit_dir(0, base_root, 0);
+    /* no recursion: nesting has no limit when the storages are created, so the commit must not have one either */
+    Work work = { { 0, base_root } };
+    while (!work.empty()) {
+        auto [on, bn] = work.back(); work.pop_back();
+        HRESULT hr = commit_dir(on, bn, work);
+        if (hr < 0) return hr;
+    }
+    return S_OK;
 }
 
 /* committed: the base holds the data now */

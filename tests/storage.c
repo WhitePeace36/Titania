@@ -343,6 +343,52 @@ static void test_streams(void)
     CHECK(IStorage_Release(stg) == 0);
 }
 
+/* what CreateStream, RenameElement and CreateStorage take must be there again after a reopen (data loss: a file with a
+ * stream named L"" was refused as corrupt, and a transacted root kept changes that its Commit then refused) */
+static void test_written_is_readable(void)
+{
+    static const BYTE d1[] = "the unnamed stream", d2[] = "the other stream";
+    HRESULT direct_rename = S_OK;
+    for (int tx = 0; tx < 2; tx++) {
+        IStorage *stg = NULL;
+        WCHAR *f = path(tx ? L"unnamed_t.stg" : L"unnamed.stg");
+        CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX | (tx ? STGM_TRANSACTED : 0), 0, &stg), S_OK);
+        if (!stg) return;
+        CHECK_HR(put_stream(stg, L"s", d2, sizeof d2), S_OK);
+        /* a stream renamed to L"": the answer is not recorded, but it is the same in both modes and nothing is lost */
+        HRESULT hr = IStorage_RenameElement(stg, L"s", L"");
+        if (!tx) direct_rename = hr; else CHECK_HR(hr, direct_rename);
+        if (hr == S_OK) CHECK_HR(IStorage_RenameElement(stg, L"", L"s"), S_OK);
+        CHECK_HR(put_stream(stg, L"", d1, sizeof d1), S_OK);
+        CHECK_HR(IStorage_Commit(stg, STGC_DEFAULT), S_OK);
+        CHECK(IStorage_Release(stg) == 0);
+        stg = NULL;
+        CHECK_HR(StgOpenStorage(f, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK);
+        if (!stg) continue;
+        CHECK(stream_is(stg, L"", d1, sizeof d1));
+        CHECK(stream_is(stg, L"s", d2, sizeof d2));
+        IStorage_Release(stg);
+    }
+    /* storages nested 250 deep, committed by a transacted root */
+    enum { N = 250 };
+    static IStorage *at[N + 1];
+    WCHAR *f = path(L"nested_t.stg");
+    int n = 0;
+    CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX | STGM_TRANSACTED, 0, &at[0]), S_OK);
+    if (!at[0]) return;
+    while (n < N && IStorage_CreateStorage(at[n], L"n", RW_EX, 0, 0, &at[n + 1]) == S_OK) n++;
+    CHECK(n == N);
+    CHECK_HR(put_stream(at[n], L"s", d2, sizeof d2), S_OK);
+    CHECK_HR(IStorage_Commit(at[0], STGC_DEFAULT), S_OK);
+    for (; n >= 0; n--) { IStorage_Release(at[n]); at[n] = NULL; }
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &at[0]), S_OK);
+    if (!at[0]) return;
+    for (n = 0; n < N && IStorage_OpenStorage(at[n], L"n", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &at[n + 1]) == S_OK;) n++;
+    CHECK(n == N);
+    CHECK(stream_is(at[n], L"s", d2, sizeof d2));
+    for (; n >= 0; n--) { IStorage_Release(at[n]); at[n] = NULL; }
+}
+
 /* data across the mini stream cutoff, in both directions, and big streams in v3 and v4 */
 static void round_trip(int v4)
 {
@@ -2727,6 +2773,7 @@ int main(int argc, char **argv)
     test_create_modes();
     test_open_modes();
     test_streams();
+    test_written_is_readable();
     round_trip(0);
     round_trip(1);
     test_enum();

@@ -774,7 +774,7 @@ public:
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
         Lock l(doc);
         HRESULT hr = child_mode(m, false, false);
@@ -1450,7 +1450,8 @@ HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
     bool write = can_write(mode) && !(mode & STGM_PRIORITY);
     HANDLE h;
     if ((mode & (3 | 0x70 | STGM_PRIORITY)) == STGM_SHARE_EXCLUSIVE) {
-        /* an exclusive reader needs the file to itself, also beside readers that hold no byte-range locks */
+        /* an exclusive reader needs the file to itself, also beside readers that hold no byte-range locks. Opened twice
+         * because plain readers may come later (CreateFile, StgIsStorageFile: ole32:storage32), which share 0 would stop */
         if (!(h = open_file(name, false, 0, 3 /* OPEN_EXISTING */, &hr))) return hr;
         FileBacking unopened(h);
     }

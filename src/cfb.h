@@ -271,8 +271,9 @@ private:
     std::vector<Node> nodes;
     HRESULT load(uint32_t n);
     HRESULT cow(uint32_t n);
-    HRESULT commit_dir(uint32_t on, uint32_t bn, int depth);
-    HRESULT commit_new(uint32_t on, uint32_t bparent, int depth);
+    using Work = std::vector<std::pair<uint32_t, uint32_t>>;   /* storages still to commit: node, base node */
+    HRESULT commit_dir(uint32_t on, uint32_t bn, Work &work);
+    HRESULT commit_new(uint32_t on, uint32_t bparent, Work &work);
 };
 
 /* copy element `from` of tree `src` into node `to` of tree `dst` (same type): a stream's data, or a
@@ -280,7 +281,7 @@ private:
  * elements of the same name are replaced). `skip` names top-level elements to leave out. */
 HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std::vector<ustr> *skip, bool skip_storages, bool skip_streams, int depth = 0);
 
-/* storages nested deeper than this are not copied or committed (recursion bound; real files nest a few levels) */
+/* storages nested deeper than this are not copied (recursion bound; real files nest a few levels) */
 constexpr int MAX_DEPTH = 200;
 /* false when n bytes cannot be allocated (checked before vectors sized from file contents) */
 bool can_alloc(uint64_t n);
