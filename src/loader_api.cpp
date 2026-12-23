@@ -613,6 +613,9 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     std::vector<dep_ref> deps;
     std::vector<tt_module *> held;   /* not the unit's members: they are going too, possibly freed already */
     module_refs(m, held);
+    /* the program's own DLLs leave right after the one that held them, builtins behind them (the order in the unload ring:
+     * tests/unload.c:263 holds on Windows, where user32 is not between the two) */
+    std::stable_partition(held.begin(), held.end(), [](const tt_module *d) { return !d->builtin; });
     for (tt_module *d : held) if (std::find(unit.begin(), unit.end(), d) == unit.end()) deps.push_back({ d, d->base });
     modlist_synchronize();   /* no lookup can still see m */
     /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
