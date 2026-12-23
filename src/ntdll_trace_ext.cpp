@@ -1251,7 +1251,8 @@ static WINAPI NTSTATUS tt_TpCallbackSendAlpcMessageOnCompletion(void *inst, HAND
 }
 static WINAPI NTSTATUS tt_TpCallbackSendPendingAlpcMessage(void *inst) { (void)inst; return ST_SUCCESS; }
 static WINAPI void *tt_TpCaptureCaller(ULONG type) { (void)type; return __builtin_return_address(0); }
-static WINAPI void tt_TpCheckTerminateWorker(HANDLE thr) { (void)thr; }
+extern void tt_tp_check_terminate(HANDLE thr);   /* process_thread.cpp */
+static WINAPI void tt_TpCheckTerminateWorker(HANDLE thr) { tt_tp_check_terminate(thr); }
 static WINAPI void tt_TpDbgDumpHeapUsage(void *ctx, ULONG flags, void *reserved) { (void)ctx; (void)flags; (void)reserved; }
 static WINAPI void tt_TpDbgSetLogRoutine(void *fn)
 {

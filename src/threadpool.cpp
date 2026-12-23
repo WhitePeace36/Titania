@@ -1349,6 +1349,12 @@ void wait_shutdown(wait_state *w)
 
 WINAPI DWORD tt_tp_worker_main(void *arg) { return worker_main(arg); }
 WINAPI DWORD tt_tp_waiter_main(void *arg) { return waiter_main(arg); }
+/* t is a thread of a pool (worker, wait thread, WT_EXECUTEINTIMERTHREAD's), for TpCheckTerminateWorker */
+bool tt_tp_owns_thread(const tt_thread *t)
+{
+    void *s = (void *)t->start;
+    return s && (s == tt_ntdll_tpp_worker_thread() || s == tt_ntdll_tpp_waiter_thread() || s == (void *)worker_main || s == (void *)waiter_main);
+}
 
 /* the blocking close: CloseThreadpoolCleanupGroupMembers, DeleteTimerQueueTimer/UnregisterWaitEx with
  * INVALID_HANDLE_VALUE (from the object's own callback it cannot wait for itself: freed afterwards) */
