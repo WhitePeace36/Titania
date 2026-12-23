@@ -61,9 +61,10 @@ def parse_trace_lines(text: str) -> List[TraceRecord]:
 
 def build_cmd(args: argparse.Namespace, extra_exe_args: List[str]) -> List[str]:
     cmd: List[str] = []
-    if args.runner:   # (random calls, and Z: is the host's /: never without the sandbox)
+    if os.name != "nt":   # (random calls, and Z: is the host's /; without --runner binfmt_misc may start Wine: never without the sandbox)
         cmd.extend(["sh", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sandbox.sh"),
                     "env", "-C", "/tmp", "WAYLAND_DISPLAY=titania-none-diff", "TITANIA_STRICT=1"])
+    if args.runner:
         cmd.append(os.path.abspath(args.runner))
     cmd.append(os.path.abspath(args.exe))
     cmd.extend(extra_exe_args)

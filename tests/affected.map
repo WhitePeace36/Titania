@@ -8581,7 +8581,7 @@ src/directml.cpp               ^test_p7a_gpu_compute_1440\b
 tests/test_p7a_gpu_compute_1440.c ^test_p7a_gpu_compute_1440\b
 tests/seq_fuzz/seq_fuzz_common.h ^test_p7f1_seq_fuzz_core_1440\b
 tests/seq_fuzz/seq_fuzz_core.c ^test_p7f1_seq_fuzz_core_1440\b
-tests/seq_fuzz/diff_run.py     ^test_p7f1_seq_fuzz_core_1440\b
+tests/seq_fuzz/diff_run.py     ^test_p7f1_seq_fuzz_core_1440\b|^parallel test runner\b
 tests/test_p7f2_seq_fuzz_sec_1440.c ^test_p7f2_seq_fuzz_sec_1440\b
 tests/test_p7m_realworld_matrix_1440.c ^test_p7m_realworld_matrix_1440\b
 src/display.cpp                ^(test_p7b_hybrid_nvapi_gamescope_1440|dxcore|display)\b

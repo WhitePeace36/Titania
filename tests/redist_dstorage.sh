@@ -10,6 +10,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
+[ -d "$B" ] || { echo "REDIST DSTORAGE FAIL: no build directory $B"; exit 1; }   # (bug: rm -rf got a folder of /)
 R=$(cd "$B" && pwd)/titania
 C=${XDG_CACHE_HOME:-$HOME/.cache}/titania/redist
 W=$(cd "$B" && pwd)/dstorage-test
