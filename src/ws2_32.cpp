@@ -229,11 +229,10 @@ static inline bool may_wait(const msghdr *m)
     uintptr_t bad = first_bad(m, iov_total(m), false);
     return bad == ALL_GOOD || on_own_stack(bad);
 }
-/* A receive into a buffer that cannot be written everywhere (Win11 26100 x64: sweep216 badpage_*, partial.*, for TCP, AF_UNIX and UDP;
- * x86 is recorded for buffer.guard_page.recv in sweep202, NULL_buffer_length_5 in sweep162 and test_dplayx_ws2_1434.c:252, 257, 259,
- * 274 and 276 in own-tests, the rest not yet). MSG_PEEK wants the whole buffer: 10014. Else only the pages that the waiting bytes
- * need count, and nothing is written when one is bad: 10014 for a datagram, which stays (a guard page takes it), and the end of a
- * stream, 10053 here and in every later call, a reset for the peer. EAGAIN: nothing waits (may_wait). */
+/* A receive into a buffer that cannot be written everywhere (Win11 26100 x64 and x86: sweep216 badpage_*, partial.*, for TCP, AF_UNIX
+ * and UDP). MSG_PEEK wants the whole buffer: 10014. Else only the pages that the waiting bytes need count, and nothing is written
+ * when one is bad: 10014 for a datagram, which stays (a guard page takes it), and the end of a stream, 10053 here and in every
+ * later call, a reset for the peer. EAGAIN: nothing waits (may_wait). */
 static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
     bool stream = s->type == SOCK_STREAM, look = flags & MSG_PEEK;
@@ -3853,7 +3852,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
             if (r.s->type == SOCK_DGRAM) mark_bound(r.s, r.fd);
             else if (r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING) complete_connecting(r.s);
             sent += (size_t)k;
-            r.until = 0;   /* SO_SNDTIMEO counts from the last progress: a slow reader must not cut a send short without an error */
+            if (r.until != INT64_MAX) r.until = 0;   /* SO_SNDTIMEO counts from the last progress: a slow reader must not cut a send short without an error */
             if (sent >= total || r.s->type != SOCK_STREAM) break;
             if (!force_block && r.s->nonblock && vn <= TT_IOV_MAX) break;
             continue;
@@ -3940,7 +3939,7 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     iovec v = { buf, n };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     /* a synchronous ReadFile/WriteFile is not alertable on Windows and always blocks even on non-blocking sockets */
-    if (!write) r.until = INT64_MAX;   /* SO_RCVTIMEO is Winsock's own (sweep216 filesock.tcp.ReadFile.plain_socket, x64; WriteFile is not recorded) */
+    r.until = INT64_MAX;   /* the limits are Winsock's own (sweep216 filesock.*.ReadFile.plain_socket*, sweep217 sendlimit.WriteFile.nobody_reads) */
     ssize_t k = write ? do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false, true) : do_recvmsg(r, &m, 0, false, true);
     if (k < 0) return no(!write ? recv_status(r.s, errno) : errno == EMSGSIZE ? 0xC0000206 : errno_status(errno));
     DWORD st = (m.msg_flags & MSG_TRUNC) && !stream ? S_BUFFER_OVERFLOW : 0;   /* the rest of the datagram is gone */

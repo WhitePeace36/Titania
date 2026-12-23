@@ -14,15 +14,16 @@
  *   badpage    a TCP receive into a page it cannot write ends the connection: 10053 from then on, 10054 for the peer, and a guard
  *              page loses its guard (sweep202 buffer.guard_page.recv; own-tests test_dplayx_ws2_1434.c:252, 257, 259, 274, 276)
  *   partly     a buffer is only looked at as far as data waits for it (F1)
- *   rules      every kind of bad page, for TCP, AF_UNIX and UDP, with data waiting and without (run 18 sweep216 badpage_*; recorded on
- *              x64, on x86 not yet)
+ *   rules      every kind of bad page, for TCP, AF_UNIX and UDP, with data waiting and without (run 18 sweep216 badpage_*,
+ *              x64 = x86)
  *   waitall    MSG_WAITALL when SO_RCVTIMEO runs out, and ReadFile, which SO_RCVTIMEO does not end (run 18 sweep216 waitall.*,
- *              filesock.*; x86 not recorded yet)
+ *              filesock.*, x64 = x86)
  *   null       a NULL buffer with a length is such a page (sweep162 arrays.*, arrays_overlapped.* NULL_buffer_length_5)
  *   fresh      memory that the program may write and the host not before a first touch: no receive fails, no datagram is lost, and
  *              sends take their data from it
  *   limit      SO_RCVTIMEO counts for the whole call, however often it is woken
- *   send       SO_SNDTIMEO: a send and a TransmitFile that get on deliver everything, a send that does not ends
+ *   send       SO_SNDTIMEO: a send that gets on delivers everything, a send that does not ends; TransmitFile and WriteFile do not
+ *              know it (push 19 sweep217 sendlimit.*, x64 = x86)
  * No argument: all parts. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,7 +218,7 @@ static void part_readfile(void)
     closesocket(c); closesocket(s);
     tcp_pair_of(&c, &s, 0);
     CHECK(!shutdown(c, SD_SEND), "shutdown");
-    one_call("plain socket", "tcp after SD_SEND (not recorded)", c, WR, ERROR_PIPE_NOT_CONNECTED);
+    one_call("plain socket", "tcp after SD_SEND", c, WR, ERROR_PIPE_NOT_CONNECTED);
     closesocket(c); closesocket(s);
     /* bound, or open: it reads */
     CHECK(!bind(u, (struct sockaddr *)&a, sizeof a), "bind");
@@ -422,7 +423,7 @@ static void part_watch(void)
         n = 16;
         CHECK(!GetWriteWatch(0, w, 0x8000, pg, &n, &gran) && n == 2 && pg[0] == w + 0x2000 && pg[1] == w + 0x3000, "call %d: %lu pages written", i, (unsigned long)n);
     }
-    for (int i = 0; i < 4; i++) {   /* MSG_PEEK, and data that comes while a receive is pending, mark none (run 18 sweep216 watch.*, x64; x86 not recorded yet) */
+    for (int i = 0; i < 4; i++) {   /* MSG_PEEK, and data that comes while a receive is pending, mark none (run 18 sweep216 watch.*) */
         SOCKET to = i & 1 ? u : c; WSABUF wb = { sizeof src, w + 0x2000 }; WSAOVERLAPPED ov = { 0 }; int r = 0; fl = 0; got = 0;
         CHECK(!ResetWriteWatch(w, 0x8000), "ResetWriteWatch");
         ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -580,11 +581,12 @@ static void part_rules(void)
 }
 
 struct limited { SOCKET s; int how; int r; DWORD err; char *b; int n; HANDLE file; };
-enum { L_RECV, L_SEND, L_FILE };
+enum { L_RECV, L_SEND, L_FILE, L_WRITE };
 static DWORD WINAPI limited_thread(void *arg)
 {
     struct limited *l = arg;
     WSASetLastError(0);
+    if (l->how == L_WRITE) { DWORD n = 0; l->r = WriteFile((HANDLE)l->s, l->b, l->n, &n, NULL) && n == (DWORD)l->n; l->err = GetLastError(); return 0; }
     l->r = l->how == L_RECV ? recv(l->s, l->b, l->n, MSG_WAITALL) : l->how == L_SEND ? send(l->s, l->b, l->n, 0) : TransmitFile(l->s, l->file, 0, 0, NULL, NULL, 0);
     l->err = WSAGetLastError();
     return 0;
@@ -615,17 +617,20 @@ static void part_waitall(void)
         CHECK(recv(c, b, sizeof b, 0) == 5 && !memcmp(b, "again", 5), "the connection afterwards");
         closesocket(c); closesocket(s);
     }
-    /* 2 bytes wait and more come: all count, and the limit does not start again */
-    static char all[64]; u_long rest;
-    tcp_pair(&c, &s); ms = 400;
-    CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms) && send(s, "01", 2, 0) == 2, "setsockopt"); queued(c, 2);
-    struct limited l = { c, L_RECV, 0, 0, all, sizeof all };
-    HANDLE t = CreateThread(NULL, 0, limited_thread, &l, 0, NULL);
-    for (int i = 0; i < 2; i++) { Sleep(10); CHECK(send(s, "01", 2, 0) == 2, "send"); }
-    CHECK(!WaitForSingleObject(t, 3000), "the recv ends"); CloseHandle(t);
-    rest = avail(c);
-    CHECK(l.r > 2 && l.r + (int)rest == 6 && !l.err, "2 bytes and 4 later: %d, %lu left, error %lu", l.r, rest, l.err);
-    closesocket(c); closesocket(s);
+    /* bytes that come while it waits: then all count, and the limit does not start again */
+    HANDLE t;
+    for (int first = 0; first < 3; first += 2) {
+        static char all[64]; u_long rest;
+        tcp_pair(&c, &s); ms = 300;
+        CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms) && send(s, "01", first, 0) == first, "setsockopt"); queued(c, first);
+        struct limited l = { c, L_RECV, 0, 0, all, sizeof all };
+        t = CreateThread(NULL, 0, limited_thread, &l, 0, NULL);
+        for (int i = 0; i < 2; i++) { Sleep(10); CHECK(send(s, "01", 2, 0) == 2, "send"); }
+        CHECK(!WaitForSingleObject(t, 3000), "the recv ends"); CloseHandle(t);
+        rest = avail(c);
+        CHECK(l.r > first && l.r + (int)rest == first + 4 && !l.err, "%d bytes and 4 later: %d, %lu left, error %lu", first, l.r, rest, l.err);
+        closesocket(c); closesocket(s);
+    }
     /* ReadFile on a synchronous socket does not know the limit */
     tcp_pair_of(&c, &s, 0); ms = 20;
     CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms), "setsockopt");
@@ -729,7 +734,7 @@ static void part_limit(void)
     CloseHandle(t); closesocket(c);
 }
 /* The reader takes a little every 10 ms: the whole of it takes much longer than the limit, no single step does. A short count
- * without an error loses data in every program that does not look (Windows' own answer to a slow reader is not recorded). */
+ * without an error loses data in every program that does not look (Windows takes all of it at once: sweep217 sendlimit.send.*). */
 static void part_send(void)
 {
     enum { ALL = 4 << 20, STEP = 96 << 10 };
@@ -749,6 +754,22 @@ static void part_send(void)
         while (got < ALL && (r = recv(s, part, sizeof part, 0)) > 0) { got += r; Sleep(10); }
         CHECK(!WaitForSingleObject(t, 5000), "the thread ends");
         CHECK(l.r == (how == L_SEND ? ALL : 1) && got == ALL, "%s: %d, error %lu, %d of %d bytes in %llu ms", how == L_SEND ? "send" : "TransmitFile", l.r, l.err, got, (int)ALL, GetTickCount64() - t0);
+        CloseHandle(t); closesocket(c); closesocket(s);
+    }
+    /* the reader begins long after the limit (sendlimit.TransmitFile.reader_starts_after_400_ms; WriteFile is recorded only without a
+     * reader, where it never comes back) */
+    for (int how = L_FILE; how <= L_WRITE; how++) {
+        tcp_pair_of(&c, &s, how == L_WRITE ? 0 : WSA_FLAG_OVERLAPPED); ms = 40; SetFilePointer(f, 0, NULL, FILE_BEGIN);
+        setsockopt(c, SOL_SOCKET, SO_SNDBUF, (char *)&room, sizeof room); setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&room, sizeof room);
+        CHECK(!setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (char *)&ms, sizeof ms), "setsockopt");
+        struct limited l = { c, how, 0, 0, big, ALL, f };
+        HANDLE t = CreateThread(NULL, 0, limited_thread, &l, 0, NULL);
+        int got = 0, r;
+        CHECK(WaitForSingleObject(t, 150) == WAIT_TIMEOUT, "%s ends without a reader: %d, error %lu", how == L_FILE ? "TransmitFile" : "WriteFile", l.r, l.err);
+        ms = 1000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms);
+        while (got < ALL && (r = recv(s, part, sizeof part, 0)) > 0) got += r;
+        CHECK(!WaitForSingleObject(t, 5000), "the thread ends");
+        CHECK(l.r == 1 && got == ALL, "%s, late reader: %d, error %lu, %d of %d bytes", how == L_FILE ? "TransmitFile" : "WriteFile", l.r, l.err, got, (int)ALL);
         CloseHandle(t); closesocket(c); closesocket(s);
     }
     CloseHandle(f);

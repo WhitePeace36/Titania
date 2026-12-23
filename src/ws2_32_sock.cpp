@@ -1142,8 +1142,8 @@ static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
 }
 int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
 /* The count of a receive with MSG_WAITALL that ends before the buffer is full. When SO_RCVTIMEO ended it, bytes that were already
- * there when it began to wait count only if more came afterwards (late); they are gone in any case (Win11 26100 x64: sweep216
- * waitall.*; x86 not recorded yet). */
+ * there when it began to wait count only if more came afterwards (late); they are gone in any case (Win11 26100 x64 and x86:
+ * sweep216 waitall.*). */
 static size_t waitall_count(const sref &r, size_t got, bool late) { return errno == ETIMEDOUT && r.until && !late ? 0 : got; }
 WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
 {

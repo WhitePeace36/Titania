@@ -168,7 +168,8 @@ static int submit_pending(tt_sock *s, sock_op *op)
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     return queued_unlock(s);
 }
-/* without an OVERLAPPED: run the transmission on this thread, waiting for room */
+/* without an OVERLAPPED: run the transmission on this thread, waiting for room. SO_SNDTIMEO does not count (sweep217
+ * sendlimit.TransmitFile.*; TransmitPackets is not recorded) */
 static BOOL xmit_sync(sref &r, sock_op *op)
 {
     for (;;) {
@@ -176,10 +177,8 @@ static BOOL xmit_sync(sref &r, sock_op *op)
         pthread_mutex_lock(&r.s->m);
         if (r.s->closed) { pthread_mutex_unlock(&r.s->m); delete op; set_wsa(WSAENOTSOCK); return FALSE; }
         bool wq_busy = !r.s->wq.empty();
-        size_t before = op->done;
         int a = wq_busy ? 0 : attempt_xmit(r.s, op, &st);
         pthread_mutex_unlock(&r.s->m);
-        if (op->done != before) r.until = 0;   /* (as do_sendmsg_raw: SO_SNDTIMEO counts from the last progress) */
         if (a) {
             delete op;
             if (st) { set_wsa(status_wsa(st)); return FALSE; }
@@ -187,7 +186,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             return TRUE;
         }
         if (wq_busy) { usleep(1000); continue; }
-        if (!wait_fd(r, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
+        if (!wait_fd(r, POLLOUT, 0)) { delete op; fail(); return FALSE; }
     }
 }
 static bool xmit_connected(sref &r)
