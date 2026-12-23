@@ -14,6 +14,7 @@
 #include <avrt.h>
 #include <endpointvolume.h>
 #include <audiopolicy.h>
+#include <devicetopology.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1584,6 +1585,91 @@ static void test_invalidation(IMMDeviceEnumerator *en, int null_mode)
     CoTaskMemFree(mix);
 }
 
+/* IDeviceTopology of an endpoint (Where Winds Meet asks for it): one connector, no subunit, as "Device Topologies" of the Core
+ * Audio documentation describes every endpoint's (no sound device on the Windows machines that recorded: documented values
+ * only). Behind the connector is the sound server, not another device topology: E_NOTFOUND, as documented for that case. */
+static void test_topology(IMMDevice *dev, const WCHAR *id, EDataFlow flow)
+{
+    static const GUID node[2] = { { 0xDFF21CE1, 0xF70F, 0x11D0, { 0xB9, 0x17, 0x00, 0xA0, 0xC9, 0x22, 0x31, 0x96 } },
+                                  { 0xDFF21BE1, 0xF70F, 0x11D0, { 0xB9, 0x17, 0x00, 0xA0, 0xC9, 0x22, 0x31, 0x96 } } };
+    IDeviceTopology *t = NULL, *t2 = NULL;
+    IConnector *c = NULL, *c2 = (void *)1;
+    IPart *p = NULL, *p2 = NULL;
+    ISubUnit *su = (void *)1;
+    IControlInterface *ci = (void *)1;
+    IPartsList *pl = (void *)1;
+    IUnknown *u1 = NULL, *u2 = NULL;
+    UINT n = 9, lid = 0;
+    LPWSTR s = NULL;
+    BOOL on = FALSE;
+    ConnectorType ct = 9;
+    DataFlow df = 9;
+    PartType pt = 9;
+    GUID g;
+    CHECK(IMMDevice_Activate(dev, &IID_IDeviceTopology, CLSCTX_ALL, NULL, (void **)&t) == S_OK && t, "Activate IDeviceTopology");
+    if (!t) return;
+    CHECK(IDeviceTopology_GetConnectorCount(t, &n) == S_OK && n == 1, "topology: %u connectors", n);
+    CHECK(IDeviceTopology_GetSubunitCount(t, &n) == S_OK && n == 0, "topology: %u subunits", n);
+    CHECK(IDeviceTopology_GetConnectorCount(t, NULL) == E_POINTER && IDeviceTopology_GetSubunitCount(t, NULL) == E_POINTER, "topology: counts to NULL");
+    CHECK(IDeviceTopology_GetSubunit(t, 0, &su) == E_INVALIDARG && !su, "topology: GetSubunit(0)");
+    CHECK(IDeviceTopology_GetConnector(t, 1, &c2) == E_INVALIDARG && !c2, "topology: GetConnector(1)");
+    CHECK(IDeviceTopology_GetConnector(t, 0, NULL) == E_POINTER, "topology: GetConnector to NULL");
+    CHECK(IDeviceTopology_GetDeviceId(t, &s) == S_OK && s && !wcscmp(s, id), "topology: device ID %ls", s ? s : L"-");
+    CoTaskMemFree(s);
+    CHECK(IDeviceTopology_GetConnector(t, 0, &c) == S_OK && c, "topology: GetConnector(0)");
+    if (!c) { IDeviceTopology_Release(t); return; }
+    CHECK(IConnector_GetType(c, &ct) == S_OK && ct == Unknown_Connector, "connector: type %d", ct);
+    CHECK(IConnector_GetDataFlow(c, &df) == S_OK && df == (flow == eRender ? In : Out), "connector: flow %d", df);
+    CHECK(IConnector_IsConnected(c, &on) == S_OK && on == TRUE, "connector: connected %d", on);
+    c2 = (void *)1;
+    CHECK(IConnector_GetConnectedTo(c, &c2) == E_NOTFOUND && !c2 && IConnector_GetConnectedTo(c, NULL) == E_POINTER, "connector: GetConnectedTo");
+    s = (void *)1;
+    CHECK(IConnector_GetDeviceIdConnectedTo(c, &s) == E_NOTFOUND && !s, "connector: GetDeviceIdConnectedTo");
+    s = (void *)1;
+    CHECK(IConnector_GetConnectorIdConnectedTo(c, &s) == E_NOTFOUND && !s, "connector: GetConnectorIdConnectedTo");
+    CHECK(IConnector_ConnectTo(c, NULL) == E_POINTER && IConnector_ConnectTo(c, (IConnector *)t) == E_NOINTERFACE &&
+          IConnector_ConnectTo(c, c) == E_INVALIDARG, "connector: ConnectTo");
+    CHECK(IConnector_Disconnect(c) == HRESULT_FROM_WIN32(ERROR_FILE_READ_ONLY), "connector: Disconnect");
+    CHECK(IConnector_QueryInterface(c, &IID_IPart, (void **)&p) == S_OK && p, "connector: IPart");
+    if (p) {
+        CHECK(IPart_GetPartType(p, &pt) == S_OK && pt == Connector, "part: type %d", pt);
+        CHECK(IPart_GetSubType(p, &g) == S_OK && IsEqualGUID(&g, &node[flow == eCapture]), "part: subtype");
+        s = NULL;
+        CHECK(IPart_GetName(p, &s) == S_OK && s && *s, "part: name");
+        CoTaskMemFree(s);
+        s = NULL;
+        CHECK(IPart_GetGlobalId(p, &s) == S_OK && s && *s, "part: global ID");
+        CoTaskMemFree(s);
+        CHECK(IPart_GetLocalId(p, &lid) == S_OK && IDeviceTopology_GetPartById(t, lid, &p2) == S_OK && p2 == p, "part: local ID %x", lid);
+        if (p2) IPart_Release(p2);
+        CHECK(IDeviceTopology_GetPartById(t, lid + 1, &p2) == E_INVALIDARG && !p2, "topology: no such part");
+        CHECK(IPart_GetControlInterfaceCount(p, &n) == S_OK && n == 0 && IPart_GetControlInterface(p, 0, &ci) == E_INVALIDARG && !ci, "part: controls");
+        CHECK(IPart_EnumPartsIncoming(p, &pl) == E_NOTFOUND && !pl, "part: incoming");
+        pl = (void *)1;
+        CHECK(IPart_EnumPartsOutgoing(p, &pl) == E_NOTFOUND && !pl, "part: outgoing");
+        pl = (void *)1;
+        CHECK(IDeviceTopology_GetSignalPath(t, p, p, FALSE, &pl) == E_NOTFOUND && !pl && IDeviceTopology_GetSignalPath(t, p, NULL, FALSE, &pl) == E_POINTER &&
+              IDeviceTopology_GetSignalPath(t, p, (IPart *)t, FALSE, &pl) == E_NOINTERFACE, "topology: GetSignalPath");
+        IUnknown *none = (void *)1;
+        CHECK(IPart_Activate(p, CLSCTX_INPROC_SERVER, &IID_IAudioVolumeLevel, (void **)&none) == E_NOINTERFACE && !none &&
+              IPart_Activate(p, CLSCTX_LOCAL_SERVER, &IID_IAudioVolumeLevel, (void **)&none) == E_INVALIDARG, "part: Activate");
+        CHECK(IPart_RegisterControlChangeCallback(p, &IID_IAudioVolumeLevel, NULL) == E_POINTER &&
+              IPart_UnregisterControlChangeCallback(p, NULL) == E_INVALIDARG &&
+              IPart_UnregisterControlChangeCallback(p, (IControlChangeNotify *)&test_ctx) == E_NOTFOUND, "part: change callback");
+        CHECK(IPart_GetTopologyObjects(p, &t2) == S_OK && t2 == t, "part: topology");
+        if (t2) IDeviceTopology_Release(t2);
+        IPart_QueryInterface(p, &IID_IUnknown, (void **)&u1);
+        IConnector_QueryInterface(c, &IID_IUnknown, (void **)&u2);
+        CHECK(u1 && u1 == u2, "connector and part: one identity");
+        if (u1) IUnknown_Release(u1);
+        if (u2) IUnknown_Release(u2);
+    }
+    IDeviceTopology_Release(t);   /* the connector and the part keep it */
+    CHECK(IConnector_IsConnected(c, &on) == S_OK && on == TRUE, "connector after its topology's release");
+    IConnector_Release(c);
+    if (p) CHECK(IPart_Release(p) == 0, "topology: a reference is left");
+}
+
 /* Deterministic quantum-pacing regression suite (audio.exe quantum with TITANIA_TEST_HOOKS=1 and
  * TITANIA_TEST_AUDIO_MOCK=1024): exercises the real AudioClient::run() + lock-free RT quantum
  * consumer across PipeWire quanta (256/512/768/1024/2048), 48 kHz & 44.1 kHz, IAudioClient3
@@ -1963,6 +2049,7 @@ int main(int argc, char **argv) {
         CHECK(IMMDevice_Activate(dev, &iid_bf, CLSCTX_ALL, NULL, (void **)&u) == S_OK && u, "Activate IBaseFilter");
         if (u) IUnknown_Release(u);
     }
+    test_topology(dev, id, eRender);
     IPropertyStore *ps; PROPVARIANT pv; PropVariantInit(&pv);
     IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps);
     IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv);
@@ -2001,6 +2088,10 @@ int main(int argc, char **argv) {
         CHECK(IMMDevice_QueryInterface(cap, &IID_IMMEndpoint, (void **)&ep) == S_OK && IMMEndpoint_GetDataFlow(ep, &flow) == S_OK && flow == eCapture,
               "default capture endpoint flow");
         IMMEndpoint_Release(ep);
+        LPWSTR cid = NULL;
+        IMMDevice_GetId(cap, &cid);
+        test_topology(cap, cid, eCapture);
+        CoTaskMemFree(cid);
         IMMDevice_Release(cap);
     }
     CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eAll, eConsole, &cap) == E_INVALIDARG, "GetDefaultAudioEndpoint(eAll)");

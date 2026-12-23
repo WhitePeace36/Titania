@@ -214,6 +214,8 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 - `IAudioMeterInformation` (from the endpoint or a session's `IAudioSessionControl`): the peaks of
   the last period of this process's streams, after session/stream volume; 0 while nothing runs.
   Other processes' audio is mixed by the server and not metered.
+- `IDeviceTopology` (from the endpoint): one connector and no subunit, as every endpoint has on Windows; the sound
+  server behind it is no device topology, so `GetConnectedTo` answers `E_NOTFOUND`.
 - xapofx (`CreateFX` in xapofx1_0-1_5 and xaudio2_8/2_9, by either generation's CLSIDs): FXEQ (four
   peaking bands), FXEcho (with `FXECHO_INITDATA`), FXMasteringLimiter (loudness gain, instant-attack
   peak limiting below -0.1 dBFS) and FXReverb, as in-place XAPOs.
