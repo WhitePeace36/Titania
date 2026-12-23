@@ -3,6 +3,7 @@
  * src/process.cpp). run_tests.sh counts the lines.
  *   rare  250 calls of VirtualAlloc that fail with error 487 and 250 of OpenProcess with 87, then one each with 8 and 5
  *   memory  250 calls of VirtualAlloc that fail with 8
+ *   thread  the same, then one by another thread
  *   late  250 calls with 487, 10.5 s of sleep, 250 more
  */
 #define WIN32_LEAN_AND_MEAN
@@ -27,10 +28,13 @@ static void no_memory(void)
     fails(!VirtualAlloc(NULL, all, MEM_RESERVE, PAGE_READWRITE), ERROR_NOT_ENOUGH_MEMORY, "reserving all of user space");
 }
 
+static DWORD WINAPI once(void *unused) { (void)unused; no_memory(); return 0; }
+
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "memory")) {
+    if (argc > 1 && (!strcmp(argv[1], "memory") || !strcmp(argv[1], "thread"))) {
         for (int i = 0; i < 250; i++) no_memory();
+        if (!strcmp(argv[1], "thread")) WaitForSingleObject(CreateThread(NULL, 0, once, NULL, 0, NULL), 20000);
         if (!bad) printf("TRACE_BUDGET OK\n");
         return bad != 0;
     }

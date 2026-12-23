@@ -6,6 +6,7 @@
 #include "dwrite.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/read_once.h"
 #include <sys/stat.h>
 #include <math.h>
 #include <array>
@@ -65,6 +66,18 @@ int64_t stat_file_time(const struct stat &st)
 bool valid_prop_id(int id)
 {
     return id > DWRITE_FONT_PROPERTY_ID_NONE_ && id < DWRITE_FONT_PROPERTY_ID_TOTAL_RS3_;
+}
+/* the program's properties, each read once (its threads, and its objects that the callers ask, may change them): false for
+ * one that is not valid */
+bool read_props(const DWRITE_FONT_PROPERTY_ *props, UINT32 count, std::vector<DWRITE_FONT_PROPERTY_> &own)
+{
+    for (UINT32 i = 0; i < count; i++) {
+        DWRITE_FONT_PROPERTY_ p;
+        tt_read_once(p, props + i);
+        if (!valid_prop_id(p.propertyId) || !p.propertyValue) return false;
+        own.push_back(p);
+    }
+    return true;
 }
 
 /* ================================================================== IDWriteStringList */
@@ -779,7 +792,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!count) return E_INVALIDARG;
         *count = 0;
-        if (!property || !valid_prop_id(property->propertyId) || !property->propertyValue) return E_INVALIDARG;
+        std::vector<DWRITE_FONT_PROPERTY_> own;
+        if (!property || !read_props(property, 1, own)) return E_INVALIDARG;
+        property = own.data();
         UINT32 n = 0;
         for (const auto &e : entries) if (e->matches_prop(*property)) n++;
         *count = n;
@@ -819,12 +834,11 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!fontset) return E_INVALIDARG;
         *fontset = NULL;
-        if (count && !props) return E_INVALIDARG;
+        std::vector<DWRITE_FONT_PROPERTY_> own;
+        if ((count && !props) || !read_props(props, count, own)) return E_INVALIDARG;
+        props = own.data();
         uint32_t needed = 0;
-        for (UINT32 i = 0; i < count; i++) {
-            if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
-            needed |= 1u << (unsigned)props[i].propertyId;
-        }
+        for (UINT32 i = 0; i < count; i++) needed |= 1u << (unsigned)props[i].propertyId;
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
         for (const auto &e : entries) {
@@ -845,8 +859,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!fontset) return E_INVALIDARG;
         *fontset = NULL;
-        if ((num_values && !axis_values) || (property && (!valid_prop_id(property->propertyId) || !property->propertyValue)))
-            return E_INVALIDARG;
+        std::vector<DWRITE_FONT_PROPERTY_> own;
+        if ((num_values && !axis_values) || (property && !read_props(property, 1, own))) return E_INVALIDARG;
+        if (property) property = own.data();
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             if (property && !entries[i]->matches_prop(*property)) continue;
@@ -941,11 +956,17 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         size_t cb = 0;
         if (num_indices && (!indices || !tt::checked_mul((size_t)num_indices, sizeof(UINT32), &cb) || !tt_mem_readable(indices, cb)))
             return E_INVALIDARG;
-        for (UINT32 i = 0; i < num_indices; i++) if (indices[i] >= entries.size()) return E_INVALIDARG;
+        std::vector<std::shared_ptr<FontSetEntry>> picked;
+        picked.reserve(num_indices);
+        for (UINT32 i = 0; i < num_indices; i++) {
+            UINT32 k;
+            tt_read_once(k, indices + i);
+            if (k >= entries.size()) return E_INVALIDARG;
+            picked.push_back(entries[k]);
+        }
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
-        fs->entries.reserve(num_indices);
-        for (UINT32 i = 0; i < num_indices; i++) fs->entries.push_back(entries[indices[i]]);
+        fs->entries = std::move(picked);
         fs->publish();
         *fontset = fs;
         return S_OK;
@@ -976,9 +997,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!fontset) return E_INVALIDARG;
         *fontset = NULL;
-        if (num_properties && !props) return E_INVALIDARG;
-        for (UINT32 i = 0; i < num_properties; i++)
-            if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
+        std::vector<DWRITE_FONT_PROPERTY_> own;
+        if ((num_properties && !props) || !read_props(props, num_properties, own)) return E_INVALIDARG;
+        props = own.data();
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
         for (const auto &e : entries) {
@@ -1025,9 +1046,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (!actual_num_indices) return E_INVALIDARG;
         *actual_num_indices = 0;
-        if ((num_properties && !props) || (num_indices && !indices)) return E_INVALIDARG;
-        for (UINT32 i = 0; i < num_properties; i++)
-            if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
+        std::vector<DWRITE_FONT_PROPERTY_> own;
+        if ((num_properties && !props) || (num_indices && !indices) || !read_props(props, num_properties, own)) return E_INVALIDARG;
+        props = own.data();
         std::vector<UINT32> found;
         for (size_t idx = 0; idx < entries.size(); idx++) {
             bool ok = num_properties == 0 ? true : (select_any_property ? false : true);
@@ -1214,10 +1235,9 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
     /* Slot 3: AddFontFaceReference(ref, props, prop_count) */
     HRESULT WINAPI AddFontFaceReference(IDWriteFontFaceReference *ref, const DWRITE_FONT_PROPERTY_ *props, UINT32 prop_count) override
     {
-        if (!ref || (prop_count && !props)) return E_INVALIDARG;
-        for (UINT32 i = 0; i < prop_count; i++) {
-            if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
-        }
+        std::vector<DWRITE_FONT_PROPERTY_> own;
+        if (!ref || (prop_count && !props) || !read_props(props, prop_count, own)) return E_INVALIDARG;
+        props = own.data();
         if (prop_count == 0) return AddFontFaceReference(ref);
 
         auto e = std::make_shared<FontSetEntry>();
@@ -1385,8 +1405,9 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             (num_ranges && (!axis_ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(axis_ranges, cb))) ||
             (num_properties && (!props || !tt::checked_mul((size_t)num_properties, sizeof(DWRITE_FONT_PROPERTY_), &cb) || !tt_mem_readable(props, cb))))
             return E_INVALIDARG;
-        for (UINT32 i = 0; i < num_properties; i++)
-            if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
+        std::vector<DWRITE_FONT_PROPERTY_> own;
+        if (!read_props(props, num_properties, own)) return E_INVALIDARG;
+        props = own.data();
         auto e = std::make_shared<FontSetEntry>();
         fontfile->AddRef();
         e->file = tt::ComPtr<IDWriteFontFile>(fontfile);

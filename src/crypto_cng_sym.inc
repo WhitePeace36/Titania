@@ -58,7 +58,7 @@ struct cng_key : cng_obj, pooled<cng_key> {
     ULONG eff_bits = 0;                        /* RC2 effective key length */
     std::vector<unsigned char> key;            /* the secret; KDF keys: the key derivation input */
     unsigned char vec[16] = {};                /* CBC/CFB chaining vector */
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    tt::CallMutex lock;   /* obj_lock */
     EVP_CIPHER_CTX *ctx[2] = {};               /* decrypt, encrypt: the key schedule for ctx_slot */
     int ctx_slot[2] = { -1, -1 };
     unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
@@ -71,7 +71,6 @@ struct cng_key : cng_obj, pooled<cng_key> {
         for (auto *c : chains) delete c;
         OPENSSL_cleanse(key.data(), key.size()); OPENSSL_cleanse(prk.data(), prk.size()); OPENSSL_cleanse(vec, sizeof vec);
         OPENSSL_cleanse(S, sizeof S);
-        pthread_mutex_destroy(&lock);
         obj_put(alg);
     }
     ULONG block() const { return d->block; }
@@ -524,11 +523,6 @@ ULONG unit_of(const cng_key *k)
     if (k->mode == MODE_CFB) return k->msg_block <= 1 ? 1 : k->block();
     return k->block();
 }
-struct key_lock {
-    pthread_mutex_t *m;
-    explicit key_lock(cng_key *k) : m(&k->lock) { pthread_mutex_lock(m); }
-    ~key_lock() { pthread_mutex_unlock(m); }
-};
 NTSTATUS_ xts_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, BYTE *iv, ULONG cbiv, BYTE *out)
 {
     /* the IV is the 64-bit number of the first data unit; each unit's tweak is its number, little-endian */
@@ -600,7 +594,7 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
     if (cbin && (!in || !tt_mem_readable(in, cbin))) return ST_INVALID_PARAMETER;
     bool raise_iv_av = false;
     NTSTATUS_ st_out = [&]() -> NTSTATUS_ {
-    key_lock l(k);   /* the mode and message block length change under it */
+    obj_lock l(k);   /* the mode and message block length change under it */
     ULONG bl = k->block(), unit = unit_of(k), need = cbin;
     *res = cbin;
     bool auth = k->mode == MODE_GCM || k->mode == MODE_CCM || k->d->cipher == C_CHACHA;
@@ -701,7 +695,7 @@ cng_key *sym_key_new(cng_alg *a, const BYTE *secret, ULONG cb)
 }
 } // namespace
 
-static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
+static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags, int mode = -1)
 {
     /* a provider without symmetric keys (a hash, Windows 11): not supported, the handle itself is fine */
     if (a->d->cls != CLS_CIPHER && a->d->cls != CLS_KDF) return ST_NOT_SUPPORTED;
@@ -712,6 +706,7 @@ static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BY
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;
     if (NTSTATUS_ st = check_secret(a->d, &cbsecret)) return st;
     cng_key *k = sym_key_new(a, secret, cbsecret);
+    if (mode >= 0) k->mode = mode;
     publish(k, MAGIC_KEY);
     *out = k;
     if (tt_debug) {

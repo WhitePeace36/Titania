@@ -705,11 +705,20 @@ static msi_close_t f_MsiCloseHandle;
 static msi_view_t f_MsiDatabaseOpenViewW;
 static msi_exec_t f_MsiViewExecute;
 static WCHAR g_msi_path[MAX_PATH];
-static volatile LONG g_msi_fail;
+static volatile LONG g_msi_fail, g_msi_tried, g_msi_refused;
+static HANDLE g_msi_free;
 static DWORD WINAPI msi_worker(LPVOID p)
 {
     ULONG db = 0;
-    if (f_MsiOpenDatabaseW(g_msi_path, (LPCWSTR)1 /* MSIDBOPEN_TRANSACT */, &db)) { InterlockedIncrement(&g_msi_fail); return 0; }
+    UINT r = f_MsiOpenDatabaseW(g_msi_path, (LPCWSTR)1 /* MSIDBOPEN_TRANSACT */, &db);
+    InterlockedIncrement(&g_msi_tried);
+    while (g_msi_tried < 2) Sleep(1);
+    if (r == ERROR_OPEN_FAILED) {   /* the other thread has it: win26100 sweep131 q1440.msi.first_transact_1.second_transact_1 */
+        InterlockedIncrement(&g_msi_refused);
+        WaitForSingleObject(g_msi_free, 30000);
+        r = f_MsiOpenDatabaseW(g_msi_path, (LPCWSTR)1, &db);
+    }
+    if (r) { InterlockedIncrement(&g_msi_fail); return 0; }
     for (int i = 0; i < 8; i++) {
         WCHAR q[128];
         ULONG v = 0;
@@ -719,6 +728,7 @@ static DWORD WINAPI msi_worker(LPVOID p)
         if (f_MsiDatabaseCommit(db)) InterlockedIncrement(&g_msi_fail);
     }
     f_MsiCloseHandle(db);
+    SetEvent(g_msi_free);
     return 0;
 }
 static void test_concurrent_saves(void)
@@ -763,10 +773,13 @@ static void test_concurrent_saves(void)
     ULONG db = 0;
     CHECK(f_MsiOpenDatabaseW(g_msi_path, (LPCWSTR)3 /* MSIDBOPEN_CREATE */, &db) == 0 && f_MsiDatabaseCommit(db) == 0, "create msi");
     if (db) f_MsiCloseHandle(db);
+    g_msi_free = CreateEventW(NULL, TRUE, FALSE, NULL);
     for (int i = 0; i < 2; i++) th[i] = CreateThread(NULL, 0, msi_worker, (LPVOID)(ULONG_PTR)i, 0, NULL);
     CHECK(WaitForMultipleObjects(2, th, TRUE, 60000) == WAIT_OBJECT_0, "msi threads hung");
     for (int i = 0; i < 2; i++) CloseHandle(th[i]);
     CHECK(g_msi_fail == 0, "%ld msi operations failed", (long)g_msi_fail);
+    CHECK(g_msi_refused == 1, "%ld of two opens at the same moment refused", (long)g_msi_refused);
+    CloseHandle(g_msi_free);
     db = 0;
     CHECK(f_MsiOpenDatabaseW(g_msi_path, (LPCWSTR)0 /* MSIDBOPEN_READONLY */, &db) == 0, "msi database torn by concurrent saves");
     if (db) f_MsiCloseHandle(db);

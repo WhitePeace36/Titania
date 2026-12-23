@@ -522,7 +522,7 @@ public:
         struct Ref { Graph *g; ~Ref() { g->inner_release(); } } ref;
         tt_unwind_entry on_unwind;
         __attribute__((always_inline)) explicit Pin(Graph *g)
-            : ref{ (g->inner_addref(), g) }, on_unwind(g, [](void *p) { static_cast<Graph *>(p)->inner_release(); }) {}
+            : ref{ (g->inner_addref(), g) }, on_unwind(g, [](void *p) { if (!tt_unwind_ending) static_cast<Graph *>(p)->inner_release(); }) {}
     };
 
     /* this thread handles a message that another thread sent and still waits for */

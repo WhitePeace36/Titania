@@ -14,13 +14,13 @@
  */
 #include "msi.h"
 #include "util/random.h"
+#include "util/xattr_copy.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <stdarg.h>
 #include <sys/stat.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace msi {
@@ -188,14 +188,7 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
          * F9: a restored copy had the time of the backup and lost its attributes) */
         struct stat st;
         if (!fstat(in, &st)) { struct timespec ts[2] = { st.st_atim, st.st_mtim }; futimens(out, ts); }
-        ssize_t len = flistxattr(in, nullptr, 0);   /* its size (review 189 L5: a fixed 4 KB list lost them all on ERANGE) */
-        std::vector<char> names(len > 0 ? (size_t)len : 1);
-        if (len > 0) len = flistxattr(in, names.data(), names.size());
-        std::vector<char> v(65536);
-        for (ssize_t i = 0; i < len; i += (ssize_t)strlen(names.data() + i) + 1) {
-            ssize_t n = fgetxattr(in, names.data() + i, v.data(), v.size());
-            if (n >= 0) fsetxattr(out, names.data() + i, v.data(), (size_t)n, 0);
-        }
+        tt_copy_xattrs(in, out);
     }
     close(in);
     if (out >= 0) close(out);

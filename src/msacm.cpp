@@ -419,25 +419,21 @@ std::set<Stream *> streams;
 /* a stream handle in use: the stream stays alive until this goes out of scope
  * (bug: a bare pointer lookup let a concurrent acmStreamClose free the stream mid-call) */
 class StreamUse {
-    Stream *st_;
-    tt_unwind_entry on_unwind_;   /* a fault on the program's buffers may leave the call: acmStreamClose must not wait for it for ever */
-    static Stream *pin(HANDLE h)
-    {
-        tt::ScopedLock l(lock);
-        if (!streams.count((Stream *)h) || ((Stream *)h)->closing) return nullptr;
-        ((Stream *)h)->users++;
-        return (Stream *)h;
-    }
-    static void unpin(void *p)
-    {
-        Stream *st = (Stream *)p;
-        if (!st) return;
-        tt::ScopedLock l(lock);
-        if (!--st->users && st->closing) pthread_cond_broadcast(&idle);
-    }
+    Stream *st_ = nullptr;
+    /* a fault on the program's buffers may leave the call, or the thread is ended in it: acmStreamClose must not wait for it for
+     * ever. Counted and listed in one step, under the lock (a no-suspend region; an ended thread stops where that ends) */
+    tt::CallEntry entry_;
+    static void left(Stream *st) { if (!--st->users && st->closing) pthread_cond_broadcast(&idle); }
 public:
-    __attribute__((always_inline)) explicit StreamUse(HANDLE h) : st_(pin(h)), on_unwind_(st_, unpin) {}
-    ~StreamUse() { unpin(st_); }
+    __attribute__((always_inline)) explicit StreamUse(HANDLE h) : entry_([](void *p) { if (p) { tt::ScopedLock l(lock); left((Stream *)p); } })
+    {
+        tt::ScopedLock l(lock);
+        if (!streams.count((Stream *)h) || ((Stream *)h)->closing) return;
+        st_ = (Stream *)h;
+        st_->users++;
+        entry_.held(st_);
+    }
+    ~StreamUse() { if (st_) { tt::ScopedLock l(lock); left(st_); entry_.pop(); } }
     StreamUse(const StreamUse &) = delete;
     StreamUse &operator=(const StreamUse &) = delete;
     Stream *get() const { return st_; }
@@ -450,10 +446,14 @@ bool stream_valid(HANDLE h)
 /* a conversion in progress, for acmStreamClose's ACMERR_BUSY */
 struct Converting {
     Stream *st;
-    tt_unwind_entry on_unwind;
-    static void add(Stream *s, int n) { tt::ScopedLock l(lock); s->converting += (unsigned)n; }
-    __attribute__((always_inline)) explicit Converting(Stream *s) : st((add(s, 1), s)), on_unwind(s, [](void *p) { add((Stream *)p, -1); }) {}
-    ~Converting() { add(st, -1); }
+    tt::CallEntry entry;
+    __attribute__((always_inline)) explicit Converting(Stream *s) : st(s), entry([](void *p) { if (p) { tt::ScopedLock l(lock); ((Stream *)p)->converting--; } })
+    {
+        tt::ScopedLock l(lock);
+        st->converting++;
+        entry.held(st);
+    }
+    ~Converting() { tt::ScopedLock l(lock); st->converting--; entry.pop(); }
 };
 
 bool pcm16_or_8(const Format &f) { return f.tag == TAG_PCM && (f.bits == 8 || f.bits == 16) && f.channels <= 2; }

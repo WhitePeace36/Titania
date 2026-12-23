@@ -90,6 +90,26 @@ static NTSTATUS thread_call(void *args)
     pthread_join(t, NULL);
     return 0;
 }
+/* what the TEB of such a thread names as its stack: this frame lies in it, libc's own data (errno among the static thread
+ * variables, struct pthread) does not; then a callback that clears it up to TEB.StackBase */
+struct stack_params { int apart; NTSTATUS cb_status; };
+static void *stack_main(void *arg)
+{
+    struct stack_params *p = arg;
+    void *ret = NULL; uint32_t len = 0;
+    volatile char here = 0;
+    char *base = ((char **)NtCurrentTeb())[1];
+    p->apart = (char *)&here < base && (char *)&errno >= base && (char *)pthread_self() >= base;
+    p->cb_status = KeUserModeCallback(2, NULL, 0, &ret, &len);
+    return NULL;
+}
+static NTSTATUS stack_call(void *args)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, stack_main, args)) return 1;
+    pthread_join(t, NULL);
+    return 0;
+}
 /* A signal handler of the library on top of a blocking system call it makes itself (outside libc: on x86-64 the
  * runtime repeats it with the selector at ALLOW): 1, the handler leaves it by siglongjmp; 2, the handler longjmps
  * inside itself (libpng-style error handling) and returns, so the read goes on and gets the handler's byte. */
@@ -508,4 +528,4 @@ static int direct_fork(unsigned *fork_sp)
     return ok && pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 static NTSTATUS fork_fn(void *args) { ((struct fork_params *)args)->fn = direct_fork; return 0; }
-const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call, fork_fn };
+const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call, fork_fn, stack_call };

@@ -1566,7 +1566,7 @@ static WINAPI NTSTATUS tt_RtlSetUmsThreadInformation(void *ctx, ULONG cls, void 
 { (void)ctx; (void)cls; (void)buf; (void)len; return ST_NOT_SUPPORTED_P; }
 static WINAPI BOOLEAN tt_RtlUmsThreadYield(void *param) { (void)param; return FALSE; }
 
-/* ---- 6. BootStatus / Placeholder / ThreadProfiling / AvailableCpus / System (48) ---- */
+/* ---- 6. BootStatus / Placeholder / AvailableCpus / System (44) ---- */
 
 static WINAPI NTSTATUS tt_RtlCheckBootStatusIntegrity(HANDLE h, BOOLEAN *ok) { (void)h; if (ok) *ok = TRUE; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlCheckSystemBootStatusIntegrity(BOOLEAN *ok) { if (ok) *ok = TRUE; return ST_SUCCESS; }
@@ -1648,19 +1648,6 @@ static WINAPI char tt_RtlSetProcessPlaceholderCompatibilityMode(char mode)
     g_proc_placeholder_mode = mode;
     return prev;
 }
-
-static WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thr, ULONG flags, ULONG64 hw_mask, HANDLE *out)
-{
-    (void)thr; (void)flags; (void)hw_mask;
-    if (!out) return ST_INVALID_PARAMETER;
-    *out = (HANDLE)(uintptr_t)0x50520002u;
-    return ST_SUCCESS;
-}
-static WINAPI NTSTATUS tt_RtlDisableThreadProfiling(HANDLE h) { return h ? ST_SUCCESS : ST_INVALID_HANDLE; }
-static WINAPI NTSTATUS tt_RtlQueryThreadProfiling(HANDLE thr, BOOLEAN *enabled)
-{ (void)thr; if (!enabled) return ST_INVALID_PARAMETER; *enabled = FALSE; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlReadThreadProfilingData(HANDLE h, ULONG flags, void *data)
-{ (void)flags; if (!h || !data) return ST_INVALID_PARAMETER; memset(data, 0, 16); return ST_SUCCESS; }
 
 static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpusCount(HANDLE proc, ULONG *count, ULONG64 *seq)
 {
@@ -2150,7 +2137,7 @@ TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(RtlEnterUmsSchedulingMode), TT_X(RtlExecuteUmsThread), TT_X(RtlGetCurrentUmsThread),
     TT_X(RtlGetNextUmsListItem), TT_X(RtlQueryUmsThreadInformation),
     TT_X(RtlSetUmsThreadInformation), TT_X(RtlUmsThreadYield),
-    /* BootStatus / Placeholder / ThreadProfiling / AvailableCpus / System (48) */
+    /* BootStatus / Placeholder / AvailableCpus / System (44) */
     TT_X(RtlCheckBootStatusIntegrity), TT_X(RtlCheckSystemBootStatusIntegrity),
     TT_X(RtlGetSystemBootStatus), TT_X(RtlGetSystemBootStatusEx),
     TT_X(RtlSetSystemBootStatus), TT_X(RtlSetSystemBootStatusEx),
@@ -2159,8 +2146,7 @@ TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(RtlIsCloudFilesPlaceholder), TT_X(RtlIsPartialPlaceholder),
     TT_X(RtlIsPartialPlaceholderFileHandle), TT_X(RtlIsPartialPlaceholderFileInfo),
     TT_X(RtlQueryThreadPlaceholderCompatibilityMode), TT_X(RtlSetThreadPlaceholderCompatibilityMode),
-    TT_X(RtlSetProcessPlaceholderCompatibilityMode), TT_X(RtlEnableThreadProfiling),
-    TT_X(RtlDisableThreadProfiling), TT_X(RtlQueryThreadProfiling), TT_X(RtlReadThreadProfilingData),
+    TT_X(RtlSetProcessPlaceholderCompatibilityMode),
     TT_X(RtlQueryProcessAvailableCpusCount), TT_X(RtlQueryProcessAvailableCpus),
     TT_X(RtlRegisterAvailableCpusChangeNotification), TT_X(RtlUnregisterAvailableCpusChangeNotification),
     TT_X(RtlGetActiveConsoleId), TT_X(RtlGetConsoleSessionForegroundProcessId),

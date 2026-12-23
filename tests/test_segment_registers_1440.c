@@ -105,8 +105,26 @@ static void make_forms(void)
 static volatile LONG veh_mode, veh_calls;       /* 1: note and step over a two-byte access; 2: note only */
 static EXCEPTION_RECORD seen;
 static CONTEXT seen_ctx;
+/* one thread's access under test: the handler notes it and goes on behind it */
+struct store { const char *name; codefn f; ULONG_PTR arg; int at, len, pop; int calls; EXCEPTION_RECORD rec; CONTEXT ctx; };
+static DWORD tls_store = TLS_OUT_OF_INDEXES;
+static LONG veh_store(EXCEPTION_POINTERS *ep, struct store *s)
+{
+    s->calls++;
+    s->rec = *ep->ExceptionRecord;
+    s->ctx = *ep->ContextRecord;
+    if (s->rec.ExceptionCode == EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_EXECUTION;   /* (a debug register: behind the instruction already) */
+    if (s->rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    IP(ep->ContextRecord) += s->len;
+#ifdef _WIN64
+    ep->ContextRecord->Rsp += s->pop;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void do_store(struct store *s) { s->calls = 0; TlsSetValue(tls_store, s); s->f(s->arg); TlsSetValue(tls_store, NULL); }
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 {
+    if (tls_store != TLS_OUT_OF_INDEXES && TlsGetValue(tls_store)) return veh_store(ep, TlsGetValue(tls_store));
     if (!veh_mode) return EXCEPTION_CONTINUE_SEARCH;
     veh_calls++;
     seen = *ep->ExceptionRecord;
@@ -365,7 +383,200 @@ static void base_0(void)
         store_fs((ULONG_PTR)&variable); CHECKX(variable, (ULONG_PTR)&variable);
     }
 }
+/* A store at fs:[0] is a store at address 0 (fs.nothing.memory: the base is 0): C0000005 {1, 0} at the instruction, the registers as
+ * before it. Bug: it went into the host's thread data, without an exception; the process died at the next one, without a word
+ * (Wuthering Waves: "the fault handler faulted in itself ... address 0xffffffffffffe960"). A watchpoint finds it, from a
+ * thread's first access violation on, or from its start in a program that has done it before. */
+static struct store stores[] = {
+    { .name = "mov fs:[0], rcx", .arg = 0, .len = 9 }, { .name = "mov fs:[0], rcx (a value)", .arg = 0x1122334455667788ull, .len = 9 },
+    { .name = "mov qword fs:[0], 0", .arg = 5, .len = 13 }, { .name = "mov dword fs:[0], imm", .arg = 5, .len = 12 }, { .name = "mov byte fs:[0], imm", .arg = 5, .len = 9 },
+    { .name = "mov fs:[rcx], rax", .arg = 0, .at = 3, .len = 4 }, { .name = "mov fs:[rcx], ax (66 64)", .arg = 0, .at = 3, .len = 4 }, { .name = "mov fs:[rcx], ax (64 66)", .arg = 0, .at = 3, .len = 4 },
+    { .name = "mov fs:[moffs 0], rax", .arg = 5, .at = 3, .len = 11 }, { .name = "mov fs:[r9+rcx*2-6], r10d", .arg = 3, .at = 6, .len = 6 },
+    { .name = "xchg fs:[rdx], rcx", .arg = 0xABCD, .at = 2, .len = 4 }, { .name = "xchg fs:[rdx], ecx", .arg = 0xABCD, .at = 2, .len = 3 },
+    { .name = "push rcx; pop fs:[0]", .arg = 0x77, .at = 1, .len = 8, .pop = 8 }, { .name = "movups fs:[rcx], xmm0", .arg = 0, .at = 3, .len = 4 },
+    { .name = "and fs:[rcx], rcx", .arg = 0, .len = 4 }, { .name = "inc qword fs:[rcx]", .arg = 0, .len = 4 },
+};
+enum { NSTORES = sizeof stores / sizeof *stores };
+static struct store null_load = { .name = "mov eax, [0]", .len = 2 }, null_store = { .name = "mov [0], eax", .len = 2 };
+static void make_stores(void)
+{
+    codefn f[] = {
+        CODE(0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0), CODE(0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0),
+        CODE(0x64, 0x48, 0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0), CODE(0x64, 0xC7, 0x04, 0x25, 0, 0, 0, 0, 0x64, 0x89, 0x01, 0x66), CODE(0x64, 0xC6, 0x04, 0x25, 0, 0, 0, 0, 0x5A),
+        CODE(0x48, 0x33, 0xC0, 0x64, 0x48, 0x89, 0x01), CODE(0x48, 0x33, 0xC0, 0x66, 0x64, 0x89, 0x01), CODE(0x48, 0x33, 0xC0, 0x64, 0x66, 0x89, 0x01),
+        CODE(0x48, 0x33, 0xC0, 0x64, 0x48, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0), CODE(0x4D, 0x33, 0xC9, 0x4D, 0x33, 0xD2, 0x64, 0x45, 0x89, 0x54, 0x49, 0xFA),
+        CODE(0x33, 0xD2, 0x64, 0x48, 0x87, 0x0A), CODE(0x33, 0xD2, 0x64, 0x87, 0x0A),
+        CODE(0x51, 0x64, 0x8F, 0x04, 0x25, 0, 0, 0, 0), CODE(0x0F, 0x57, 0xC0, 0x64, 0x0F, 0x11, 0x01),
+        CODE(0x64, 0x48, 0x21, 0x09), CODE(0x64, 0x48, 0xFF, 0x01),
+    };
+    int i;
+    for (i = 0; i < NSTORES; i++) stores[i].f = f[i];
+    null_load.f = load_null; null_store.f = CODE(0x89, 0x01);
+}
+static void check_store(struct store *s)
+{
+    CHECKX(s->calls, 1);
+    if (s->calls != 1) return;
+    CHECKX(s->rec.ExceptionCode, EXCEPTION_ACCESS_VIOLATION); CHECKX(s->rec.NumberParameters, 2); CHECKX(s->rec.ExceptionFlags, 0);
+    CHECKX(s->rec.ExceptionInformation[0], 1); CHECKX(s->rec.ExceptionInformation[1], 0);
+    CHECKX((ULONG_PTR)s->rec.ExceptionAddress, (ULONG_PTR)(void *)s->f + s->at); CHECKX(s->ctx.Rip, (ULONG_PTR)(void *)s->f + s->at);
+    CHECKX(s->ctx.Rcx, s->arg);
+    check_segs(&s->ctx);
+}
+static void check_null_store(const struct store *s) { CHECKX(s->calls, 1); CHECKX(s->rec.ExceptionInformation[0], 1); CHECKX(s->rec.ExceptionInformation[1], 0); }
+/* a kernel that gives no watchpoint to a program: the store raises nothing, the program goes on */
+static int no_watchpoint(void)
+{
+    char b[8] = "";
+    FILE *f = fopen("Z:\\proc\\sys\\kernel\\perf_event_paranoid", "rb");
+    if (f) { if (!fgets(b, sizeof b, f)) b[0] = 0; fclose(f); }
+    return atoi(b) > 2;
+}
+static DWORD WINAPI storer(void *p)
+{
+    struct store mine[NSTORES], l = null_load, first = null_store;
+    int i, k, bad = 0;
+    memcpy(mine, stores, sizeof mine);
+    if (!p) do_store(&first);   /* (a store at address 0: what gives a thread the watchpoint, else its start in this program does) */
+    for (k = 0; k < 12; k++) for (i = 0; i < NSTORES; i++) {
+        do_store(&mine[i]);
+        if (mine[i].calls != 1 || mine[i].rec.ExceptionInformation[0] != 1 || mine[i].rec.ExceptionInformation[1] || mine[i].ctx.Rcx != mine[i].arg ||
+            mine[i].ctx.Rip != (ULONG_PTR)(void *)mine[i].f + mine[i].at) bad++;
+        SetLastError(77 + i);
+        if (GetFileAttributesW(L"C:\\q1440\\none") != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_PATH_NOT_FOUND) bad += 1000;
+        do_store(&l);
+        if (l.calls != 1 || l.rec.ExceptionInformation[0]) bad += 100000;
+    }
+    return bad;
+}
+static struct store lone;
+static DWORD WINAPI lone_storer(void *p) { struct store l = null_load; (void)p; do_store(&lone); GetFileAttributesW(L"C:\\q1440\\none"); do_store(&l); return l.calls == 1 ? 7 : 8; }
+static void store_0(void)
+{
+    static struct form none = { "fs.nothing", NULL, 0 };
+    int i, k, blind = no_watchpoint();
+    HANDLE t[5];
+    DWORD x;
+    make_stores();
+    none.f = CODE(0x90);
+    F = &none; form = none.name;
+    /* the program's first store at all, in a thread without a violation before it: nothing has armed a watchpoint. The program goes on */
+    step = "store, the first one"; lone = stores[0];
+    t[0] = CreateThread(NULL, 0, lone_storer, NULL, 0, NULL);
+    CHECKX(WaitForSingleObject(t[0], 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t[0], &x)); CHECKX(x, 7); CloseHandle(t[0]);
+    do_store(&null_store); check_null_store(&null_store);
+    for (k = 0; k < 3; k++) for (i = 0; i < NSTORES; i++) {
+        step = stores[i].name;
+        do_store(&stores[i]);
+        if (!blind) check_store(&stores[i]);
+        else do_store(&null_load);   /* (the host's data are put right by the next signal then, not by the store itself) */
+        api(); faults();
+    }
+    step = "store, a thread's first violation"; lone = stores[2];   /* (armed from its start now) */
+    t[0] = CreateThread(NULL, 0, lone_storer, NULL, 0, NULL);
+    CHECKX(WaitForSingleObject(t[0], 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t[0], &x)); CHECKX(x, 7); CloseHandle(t[0]);
+    if (!blind) check_store(&lone);
+    step = "stores, five threads";
+    for (i = 0; i < 5; i++) t[i] = CreateThread(NULL, 0, storer, (void *)(ULONG_PTR)(i & 1), 0, NULL);
+    for (i = 0; i < 5; i++) { CHECKX(WaitForSingleObject(t[i], 20000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t[i], &x)); if (!blind) CHECKX(x, 0); CloseHandle(t[i]); }
+    /* a load reads the host's data instead of raising {0, 0} (docs/arch/process.md); nothing may break */
+    step = "load";
+    { struct store l = { .f = CODE(0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0), .len = 9 }; do_store(&l); }
+    api(); faults();
+    step = "store at 10h";   /* (there too: the second copy of the pointer) */
+    { struct store s = { .f = CODE(0x64, 0x48, 0x89, 0x0C, 0x25, 0x10, 0, 0, 0), .arg = 0, .len = 9 }; for (k = 0; k < 3; k++) { do_store(&s); api(); faults(); } }
+}
+/* The four debug registers are the program's: they do not show the runtime's watchpoint, all four can be used, each is hit; with all four taken a store
+ * at fs:[0] raises nothing, and nothing breaks; free again, it raises again. */
+static DWORD WINAPI dr_thread(void *p)
+{
+    static volatile ULONG_PTR var[4];
+    static CONTEXT c;
+    struct store l = null_store, s = stores[0];
+    int i, blind = no_watchpoint();
+    (void)p;
+    do_store(&l); do_store(&s);
+    if (!blind) check_store(&s);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECK(GetThreadContext(GetCurrentThread(), &c));
+    CHECKX(c.Dr0 | c.Dr1 | c.Dr2 | c.Dr3, 0); CHECKX(c.Dr7, 0);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = (ULONG_PTR)&var[0]; c.Dr1 = (ULONG_PTR)&var[1]; c.Dr2 = (ULONG_PTR)&var[2]; c.Dr3 = (ULONG_PTR)&var[3]; c.Dr6 = 0; c.Dr7 = 0x99990055;   /* writes, 8 bytes */
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    for (i = 0; i < 4; i++) {
+        struct store w = { .f = CODE(0x48, 0x89, 0x09), .arg = (ULONG_PTR)&var[i] };
+        do_store(&w);
+        if (!blind) { CHECKX(w.calls, 1); CHECKX(w.rec.ExceptionCode, EXCEPTION_SINGLE_STEP); CHECKX(w.ctx.Dr6 & 15, 1u << i); CHECKX(w.ctx.Dr0, (ULONG_PTR)&var[0]); CHECKX(w.ctx.Dr7 & 0xFFFF0055, 0x99990055); }
+        CHECKX(var[i], (ULONG_PTR)&var[i]);
+    }
+    for (i = 0; i < 3; i++) { do_store(&s); api(); do_store(&s); do_store(&l); CHECKX(l.calls, 1); }   /* (the calls find the overwritten data first, then a fault does) */
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS; c.Dr0 = c.Dr1 = c.Dr2 = c.Dr3 = c.Dr6 = c.Dr7 = 0;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    do_store(&l); CHECKX(l.calls, 1);
+    do_store(&s);
+    if (!blind) check_store(&s);
+    return 7;
+}
+/* What sees the stores makes the CPU's fast copy 30 times slower: a program that never stores at address 0 has none of it, and it goes away
+ * after a time without such a store (10 s, 400 ms here) */
+static double copy_ns(void)
+{
+    static char from[4096], to[4096];
+    LARGE_INTEGER f, a, b;
+    double best = 1e18;
+    int i, k;
+    QueryPerformanceFrequency(&f);
+    for (k = 0; k < 60; k++) {
+        QueryPerformanceCounter(&a);
+        for (i = 0; i < 200; i++) { void *d = to; const void *s = from; size_t n = sizeof from; __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory"); }
+        QueryPerformanceCounter(&b);
+        if ((double)(b.QuadPart - a.QuadPart) < best) best = (double)(b.QuadPart - a.QuadPart);
+    }
+    return best * 1e9 / (double)f.QuadPart / 200;
+}
+static int window(void)
+{
+    typedef DWORD (WINAPI *guard_t)(void *, void *, DWORD);
+    guard_t guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    double before, after;
+    int i, blind = no_watchpoint();
+    struct store s;
+    make_stores(); s = stores[0];
+    form = "fs.nothing"; step = "window";
+    CHECK(guard && guard(NULL, (void *)400, 0x7E570007) == 0);
+    before = copy_ns();
+    for (i = 0; i < 50; i++) do_store(&null_load);
+    after = copy_ns();
+    printf("4 KB: %.0f ns, after caught loads %.0f ns", before, after); CHECK(after < before * 5);
+    for (i = 0; i < 9; i++) { do_store(&null_store); check_null_store(&null_store); do_store(&s); if (!blind) check_store(&s); Sleep(100); }   /* longer than the time: it stays */
+    Sleep(1000);
+    after = copy_ns();
+    printf(", after the time %.0f ns\n", after); CHECK(after < before * 5);
+    do_store(&null_store); do_store(&s);
+    if (!blind) check_store(&s);
+    if (!fails) printf("SEGMENT WINDOW OK\n");
+    return fails != 0;
+}
+static void debug_registers(void)
+{
+    HANDLE t = CreateThread(NULL, 0, dr_thread, NULL, 0, NULL);
+    DWORD x = 0;
+    form = "fs.nothing"; step = "debug registers";
+    CHECKX(WaitForSingleObject(t, 10000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t, &x)); CHECKX(x, 7);
+    CloseHandle(t);
+}
 #else
+/* The host's thread data begin at gs:[0]: a program that stores there goes on, without an exception (recorded: the 64-bit TEB is there).
+ * Bug: a chain of host faults, exit code 5 */
+static void store_0(void)
+{
+    static struct form none = { "gs.nothing", NULL, 0 };
+    codefn f[] = { CODE(0x65, 0x89, 0x0D, 0, 0, 0, 0), CODE(0x65, 0x89, 0x0D, 0x08, 0, 0, 0) };
+    int i, k;
+    none.f = CODE(0x90);
+    F = &none; form = none.name; step = "store";
+    for (k = 0; k < 3; k++) for (i = 0; i < 2; i++) { struct store s = { .f = f[i], .arg = 0, .len = 7 }; do_store(&s); api(); faults(); CHECKX(s.calls, 0); }
+}
 /* FS in 32-bit code is the TEB: these end the process (or not), as the rows say */
 static int die(const char *row)
 {
@@ -430,15 +641,17 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
-    code = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    code = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     own[0] = own[256] = 0x51AB51AB;
     make_forms();
 #ifndef _WIN64
     if (argc > 1) return die(argv[1]);
-#else
-    (void)argc; (void)argv;
 #endif
     AddVectoredExceptionHandler(1, veh);
+    tls_store = TlsAlloc();
+#ifdef _WIN64
+    if (argc > 1) return (void)argv, window();
+#endif
     main_fiber = ConvertThreadToFiber(NULL);
     CHECK(main_fiber);
     run_forms(0, nharmless);
@@ -447,7 +660,10 @@ int main(int argc, char **argv)
     own_base(0);
     own_base(1);
     base_0();
+    store_0();
+    debug_registers();
 #else
+    store_0();
     rows();
 #endif
     if (fails) printf("%d failures\n", fails);

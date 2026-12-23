@@ -117,6 +117,18 @@ template <class T> struct ref {
     explicit operator bool() const { return p != nullptr; }
     T *get() const { return p; }
 };
+/* The lock of one key, hash or stream (NULL: none), held while the program's memory is read and written: a tt::CallMutex
+ * is no no-suspend region, so a buffer that goes away under a call is the program's access violation, and leaving the call
+ * that way gives back the lock and the caller's reference. A thread that is ended in a call finishes it (tt::CallEntry).
+ * Order when a call needs both: the key, then the hash. */
+template <class T> struct obj_lock {
+    tt::CallMutex *m;
+    tt::CallEntry entry;
+    __attribute__((always_inline)) explicit obj_lock(T *p)
+        : m(p ? &p->lock : nullptr), entry([](void *v) { if (T *o = (T *)v) { tt::unlock_held(&o->lock); if (!tt_unwind_ending) obj_put(o); } }) { entry.lock(m, p); }
+    __attribute__((always_inline)) ~obj_lock() { entry.unlock(m); }
+    obj_lock(const obj_lock &) = delete;
+};
 
 /* ---- property helpers: a NULL buffer asks for the size; a short one fails and leaves it untouched */
 NTSTATUS_ put_bytes(const void *v, ULONG n, BYTE *out, ULONG cb, ULONG *res)
@@ -428,7 +440,8 @@ struct cng_hash : cng_obj, pooled<cng_hash> {
     EVP_MAC_CTX *mac = nullptr;                /* AES-CMAC / AES-GMAC */
     unsigned char iv[16]; ULONG ivlen = 0;     /* AES-GMAC nonce (BCRYPT_INITIALIZATION_VECTOR) */
     bool mac_started = false;
-    bool spent = false;                        /* BCryptDeriveKeyCapi used it up: only BCryptDestroyHash works */
+    tt::CallMutex lock;   /* obj_lock: everything that changes */
+    std::atomic<bool> spent { false };         /* BCryptDeriveKeyCapi used it up: only BCryptDestroyHash works */
     ~cng_hash() { if (mac) EVP_MAC_CTX_free(mac); OPENSSL_cleanse(k0.data(), k0.size()); OPENSSL_cleanse(iv, sizeof iv); }
     unsigned size() const { return d->hash_len; }
     bool start();
@@ -618,6 +631,7 @@ static WINAPI NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flag
     (void)flags;
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
+    obj_lock l(x.get());
     return hash_update(x.get(), in, n);
 }
 static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
@@ -640,6 +654,7 @@ static WINAPI NTSTATUS_ tt_BCryptFinishHash(void *h, BYTE *out, ULONG cb, ULONG 
     (void)flags;
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
+    obj_lock l(x.get());
     return hash_finish(x.get(), out, cb);
 }
 /* Windows: STATUS_INVALID_PARAMETER for a handle that is not a hash (NULL, destroyed) */
@@ -651,6 +666,8 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, U
     if (!x) return ST_INVALID_HANDLE;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     if (obj && cbobj < x->d->object_len) return ST_BUFFER_TOO_SMALL;
+    obj_lock l(x.get());
+    if (x->spent) return ST_INVALID_HANDLE;
     cng_hash *n = new cng_hash();
     n->d = x->d; n->hmac = x->hmac; n->reusable = x->reusable; n->done = x->done; n->k0 = x->k0;
     memcpy(n->iv, x->iv, sizeof n->iv); n->ivlen = x->ivlen; n->mac_started = x->mac_started;

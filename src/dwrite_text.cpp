@@ -45,6 +45,7 @@
 #include <unicode/utf16.h>
 #include "harfbuzz.h"
 #include "util/fnv1a.h"
+#include "util/unwind_lock.h"
 #ifdef TT_HAVE_HARFBUZZ
 #define DW_HB 1
 #endif
@@ -371,6 +372,8 @@ UBreakIterator *dwrite_char_breaks(const WCHAR *s, UINT32 n)
 namespace {
 
 /* without HarfBuzz: the cmap, one glyph per code point, mirrored in RTL runs, grapheme clusters */
+/* (the face may be the program's, and a layout calls this under its lock: a tt::CallOut for each call, where a thread that
+ * was ended does not go on) */
 HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
 {
     UErrorCode nerr = U_ZERO_ERROR;
@@ -386,7 +389,9 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
             if (comp >= 0) {
                 UINT32 ucomp = (UINT32)comp;
                 UINT16 gid = 0;
-                if (face->GetGlyphIndices(&ucomp, 1, &gid) == S_OK && gid != 0) {
+                HRESULT ghr;
+                { tt::CallOut app; ghr = face->GetGlyphIndices(&ucomp, 1, &gid); }
+                if (ghr == S_OK && gid != 0) {
                     cps.back() = ucomp;
                     continue;
                 }
@@ -395,13 +400,18 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
         cps.push_back((UINT32)c); at.push_back(s);
     }
     out.glyphs.resize(cps.size());
-    HRESULT hr = cps.empty() ? S_OK : face->GetGlyphIndices(cps.data(), (UINT32)cps.size(), out.glyphs.data());
-    if (hr) return hr;
+    if (!cps.empty()) {
+        tt::CallOut app;
+        if (HRESULT hr = face->GetGlyphIndices(cps.data(), (UINT32)cps.size(), out.glyphs.data())) return hr;
+    }
     if (a.sideways && !cps.empty()) {   /* the font's vertical forms (vert/vrt2), when it is an IDWriteFontFace1 */
-        void *p = NULL;
-        if (face->QueryInterface(IID_IDWriteFontFace1, &p) == S_OK && p) {
-            tt::ComPtr<IDWriteFontFace1> f1(static_cast<IDWriteFontFace1 *>(p));
-            f1->GetVerticalGlyphVariants((UINT32)out.glyphs.size(), out.glyphs.data(), out.glyphs.data());
+        void *p = NULL; HRESULT qhr;
+        { tt::CallOut app; qhr = face->QueryInterface(IID_IDWriteFontFace1, &p); }
+        if (qhr == S_OK && p) {
+            auto *f1 = static_cast<IDWriteFontFace1 *>(p);
+            { tt::CallOut app; f1->GetVerticalGlyphVariants((UINT32)out.glyphs.size(), out.glyphs.data(), out.glyphs.data()); }
+            tt::CallOut app;
+            f1->Release();
         }
     }
     /* grapheme clusters */
@@ -416,8 +426,9 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     out.cluster.resize(n); out.adv.assign(n, 0); out.dx.assign(n, 0); out.dy.assign(n, 0); out.mark.resize(n); out.unsafe.assign(n, 0);
     /* Check OpenType GDEF GlyphClassDef when available (matches HarfBuzz path on i386 builds without libharfbuzz). */
     const uint8_t *gdef = nullptr; UINT32 gdef_sz = 0; void *gdef_ctx = nullptr; BOOL gdef_ok = FALSE;
-    UINT32 cd_off = 0;
-    if (!FAILED(face->TryGetFontTable(0x46454447u /* 'GDEF' */, (const void **)&gdef, &gdef_sz, &gdef_ctx, &gdef_ok)) && gdef_ok && gdef && gdef_sz >= 12) {
+    UINT32 cd_off = 0; HRESULT thr;
+    { tt::CallOut app; thr = face->TryGetFontTable(0x46454447u /* 'GDEF' */, (const void **)&gdef, &gdef_sz, &gdef_ctx, &gdef_ok); }
+    if (!FAILED(thr) && gdef_ok && gdef && gdef_sz >= 12) {
         cd_off = ((UINT32)gdef[4] << 8) | gdef[5];
         if (cd_off == 0 || cd_off + 4 > gdef_sz) cd_off = 0;
     }
@@ -459,7 +470,7 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
             out.mark[k] = t == U_NON_SPACING_MARK || t == U_ENCLOSING_MARK;
         }
     }
-    if (gdef_ctx) face->ReleaseFontTable(gdef_ctx);
+    if (gdef_ctx) { tt::CallOut app; face->ReleaseFontTable(gdef_ctx); }
     out.positioned = false;
     return S_OK;
 }
@@ -831,7 +842,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         UINT32 feature_ranges, std::vector<int32_t> &adv, std::vector<int32_t> &dx, std::vector<int32_t> &dy, UINT32 *upem)
     {
         if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
-        DWRITE_FONT_METRICS_ fm; face->GetMetrics(&fm);
+        DWRITE_FONT_METRICS_ fm; { tt::CallOut app; face->GetMetrics(&fm); }
         *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
         if (!n) { adv.clear(); dx.clear(); dy.clear(); return S_OK; }
         adv.assign(n, 0); dx.assign(n, 0); dy.assign(n, 0);
@@ -859,8 +870,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         }
         if (!(use && use->positioned) || sideways) {   /* sideways: the vertical advance, plus GPOS' change of it */
             std::vector<DWRITE_GLYPH_METRICS_> gm(n);
-            HRESULT hr = face->GetDesignGlyphMetrics(glyphs, n, gm.data(), sideways);
-            if (hr) return hr;
+            { tt::CallOut app; if (HRESULT hr = face->GetDesignGlyphMetrics(glyphs, n, gm.data(), sideways)) return hr; }
             for (UINT32 g = 0; g < n; g++) adv[g] += (int32_t)(sideways ? gm[g].advanceHeight : gm[g].advanceWidth);
         }
         for (UINT32 g = 0; g < n; g++) if (props[g].isZeroWidthSpace) adv[g] = 0;

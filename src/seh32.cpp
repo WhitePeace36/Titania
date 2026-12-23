@@ -827,6 +827,21 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
     return !(a & 3) && (!lo || !hi || (a >= lo && a + sizeof *f <= hi));
 }
 
+/* A record of the chain was cleared with the stack it lies on, both its words. Windows looks at the whole chain before it calls the first
+ * handler: of such a one it calls none, nor the top-level filter, which belongs to the thread's first record (process.cpp,
+ * first_frames). (Other faults of a chain: the walk of dispatch_exception.) */
+static bool chain_cleared(void)
+{
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {
+        void *next = nullptr, *handler = nullptr;
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler)) return false;
+        if (!handler && !next) return true;
+        if ((uintptr_t)next <= (uintptr_t)f) return false;
+        f = (EXCEPTION_REGISTRATION_RECORD *)next;
+    }
+    return false;
+}
 /* ------------------------------------------------------------------ dispatch */
 
 /* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
@@ -848,14 +863,14 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (loc.found) snprintf(out, n, ", raised by %s+%#lx", loc.name, (unsigned long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
 }
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp)
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, bool no_filter)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
-    else {
+    else if (!no_filter) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
             tt_nosuspend = region; tt_ns_blocked = blocked;
@@ -1069,6 +1084,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
     tt_nosuspend = tt_ns_blocked = 0;
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
+    { extern void tt_term_fault(void); tt_term_fault(); }
     /* (not OutputDebugString's own: debug_string logs the text; W+A calls in turn defeated the repeat suppression) */
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(TT_CALL_EXCEPTION);
     if (tt_debug && rec->ExceptionCode != 0x40010006 && rec->ExceptionCode != 0x4001000A && tt_exc_log_this(rec)) {
@@ -1101,6 +1117,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp32(rec->ExceptionCode, orig_eip, ctx, veh_hit, veh_r);
     if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+    if (chain_cleared()) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, true);
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
@@ -1139,7 +1156,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
-    unhandled(rec, ctx, region.count, region.blocked, &orig_fp);
+    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, false);
 }
 
 void tt_capture_fp_context32(CONTEXT *ctx)
@@ -2260,15 +2277,16 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
 }
 
 extern bool tt_relay_code(uintptr_t pc);   /* loader.cpp */
-/* TITANIA_DEBUG: GS was not the host's (the program changed it); the thread's first four times */
-static __attribute__((noinline, cold)) void log_gs(uintptr_t pc, unsigned was)
+/* TITANIA_DEBUG: GS or the pointer at gs:0 was not the host's (the program changed it); the thread's first four times */
+static __attribute__((noinline, cold)) void log_gs(uintptr_t pc, const char *what, uintptr_t was)
 {
-    static __thread uint8_t lines;
+    static __thread uint8_t count[2];
+    uint8_t &lines = count[*what == 'p'];
     if (lines >= 4) return;
     lines++;
     const int e = errno;   /* (the host code that goes on may be about to read it) */
     char buf[256]; size_t p = crash32_prefix(buf, sizeof buf);
-    p = crash32_str(buf, sizeof buf, p, "GS put back for the host, it was 0x");
+    p = crash32_str(buf, sizeof buf, p, what);
     p = crash32_hex(buf, sizeof buf, p, was);
     p = crash32_str(buf, sizeof buf, p, ", at 0x");
     p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
@@ -2276,15 +2294,29 @@ static __attribute__((noinline, cold)) void log_gs(uintptr_t pc, unsigned was)
     crash32_write_log(buf, p);
     errno = e;
 }
+/* what the program overwrote at gs:0 (util/sig_entry.h): whole again */
+__attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void *ucv)
+{
+    uintptr_t *tcb = (uintptr_t *)top->base;
+    const uintptr_t was = tcb[0];
+    tcb[0] = tcb[2] = top->base;
+    if (!tcb[1]) tcb[1] = top->dtv;
+    if (__builtin_expect(tt_debug, 0)) log_gs((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_EIP], "program wrote gs:[0] some time before, only repaired, watchpoint no, value 0x", was);
+}
 /* the way in from the kernel (util/sig_entry.h) */
 [[gnu::no_stack_protector]] static void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
-    bool lost = tt_sig_segments(ucv);
     if (__builtin_expect(tt_sig_stack_low(ucv), 0)) { tt_sig_last_words(sig, (uintptr_t)g[REG_EIP], (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached()); return; }
-    if (__builtin_expect(lost, 0) && tt_debug) log_gs((uintptr_t)g[REG_EIP], (unsigned)g[REG_GS] & 0xffff);
-    /* the host's own access through the GS that the program had changed: again (a fault for another reason comes back) */
-    if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && (in_host_code((uintptr_t)g[REG_EIP]) || tt_relay_code((uintptr_t)g[REG_EIP]))) { host_segments(g); return; }
+    const tt_sig_top *top = tt_sig_top_of(ucv);
+    const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
+    bool lost = tt_sig_segments(ucv);
+    if (__builtin_expect(lost, 0) && tt_debug) log_gs((uintptr_t)g[REG_EIP], "GS put back for the host, it was 0x", (uintptr_t)g[REG_GS] & 0xffff);
+    /* the host's own access through the GS or the pointers at gs:0 that the program had changed: again (a fault for another reason comes back) */
+    if (__builtin_expect(lost || (top && (now[0] != top->base || now[1] != top->base)), 0) && (sig == SIGSEGV || sig == SIGBUS) && (in_host_code((uintptr_t)g[REG_EIP]) || tt_relay_code((uintptr_t)g[REG_EIP]))) {
+        if (top) lost |= tt_tls_address_back((const uint8_t *)(uintptr_t)g[REG_EIP], g, now, top->base);
+        if (lost) { host_segments(g); return; }
+    }
     fault_handler(sig, si, ucv);
 }
 
@@ -2495,6 +2527,8 @@ static __attribute__((noinline)) void test_walk_fault(DWORD code)
 }
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
+    extern DWORD tt_test_vm_away(uintptr_t which);
+    if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (t.held || only == 0x7E570002 || only == 0x7E570004 || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");

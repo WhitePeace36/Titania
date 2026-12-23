@@ -29,6 +29,7 @@
  * Fonts are untrusted: every read is bounds checked and the work is bounded.
  */
 #include "dwrite.h"
+#include "util/read_once.h"
 #include <math.h>
 #include <algorithm>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -462,7 +463,7 @@ void space_cluster(FLOAT leading, FLOAT trailing, FLOAT min_advance, UINT32 star
         for (UINT32 g = start; g < end; g++) { out_adv[g] = adv[g]; out_offs[g] = offs[g]; }
         return;
     }
-    while (props[last].isZeroWidthSpace) last--;
+    while (last > first && props[last].isZeroWidthSpace) last--;
     /* each glyph's position relative to the one before; read before writing, the output may be the input */
     FLOAT advance = 0;
     for (UINT32 g = start; g < end; g++) {
@@ -523,16 +524,24 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
     if (!len || !glyph_count) return S_OK;
     if (!clusters || !advances || !offsets || !props || !out_advances || !out_offsets || !clusters_ok(clusters, len, glyph_count)) return E_INVALIDARG;
     if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    /* another thread of the program may have changed the map since clusters_ok: each entry is read once more, and checked */
+    UINT16 c;
+    tt_read_once(c, clusters);
+    UINT32 start = c;
+    if (start >= glyph_count) return E_INVALIDARG;
     /* glyphs before the first cluster stay as they are */
-    for (UINT32 g = 0; g < clusters[0]; g++) { out_advances[g] = advances[g]; out_offsets[g] = offsets[g]; }
+    for (UINT32 g = 0; g < start; g++) { out_advances[g] = advances[g]; out_offsets[g] = offsets[g]; }
     std::vector<FLOAT> deltas;
     for (UINT32 i = 0; i < len;) {
-        UINT32 start = clusters[i], next = i + 1;
-        while (next < len && clusters[next] == start) next++;
-        UINT32 end = next < len ? clusters[next] : glyph_count;
+        UINT32 next = i + 1, end = glyph_count;
+        for (; next < len; next++) {
+            tt_read_once(c, clusters + next);
+            if (c != start) { end = c; break; }
+        }
+        if (end <= start || end > glyph_count) return E_INVALIDARG;
         if (deltas.size() < end - start) deltas.resize(end - start);
         space_cluster(leading, trailing, min_advance, start, end, advances, offsets, props, out_advances, out_offsets, deltas.data());
-        i = next;
+        i = next; start = end;
     }
     return S_OK;
 }
@@ -735,8 +744,14 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     if (!si || (len && (!clusters || !out_clusters))) return E_INVALIDARG;
     if (glyph_count && (!glyphs || !advances || !justified_advances || !justified_offsets || !props || !out_glyphs || !out_advances || !out_offsets))
         return E_INVALIDARG;
-    if (len && !clusters_ok(clusters, len, glyph_count)) return E_INVALIDARG;
     if (glyph_count > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph positions */
+    std::vector<UINT16> map;   /* the program's font face, called below, may change its own: each entry is read once */
+    for (UINT32 i = 0; i < len; i++) {
+        UINT16 c;
+        tt_read_once(c, clusters + i);
+        if (c >= glyph_count || (i && c < map[i - 1])) return E_INVALIDARG;
+        map.push_back(c);
+    }
     /* kashidas for the stretched joins of connected scripts, when the font has one */
     UINT16 kashida = 0;
     double width = 0;
@@ -769,8 +784,8 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     }
     UINT32 shift = 0, g = 0;
     for (UINT32 i = 0; i < len; i++) {
-        for (; g < clusters[i]; g++) shift += insert[g];
-        out_clusters[i] = (UINT16)(clusters[i] + shift);
+        for (; g < map[i]; g++) shift += insert[g];
+        out_clusters[i] = (UINT16)(map[i] + shift);
     }
     return S_OK;
 }

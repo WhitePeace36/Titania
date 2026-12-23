@@ -536,6 +536,12 @@ static int collect(IDWriteColorGlyphRunEnumerator *e, Run *out, int max)
     return n;
 }
 
+/* the program's own GetDesignGlyphAdvances: it changes the glyph run that TranslateColorGlyphRun is at work on */
+static DWRITE_GLYPH_RUN *ch_run; static UINT32 ch_count;
+static HRESULT (STDMETHODCALLTYPE *ch_advances)(IDWriteFontFace2 *, UINT32, const UINT16 *, INT32 *, BOOL);
+static HRESULT STDMETHODCALLTYPE changing_advances(IDWriteFontFace2 *f, UINT32 n, const UINT16 *g, INT32 *a, BOOL side)
+{ HRESULT hr = ch_advances(f, n, g, a, side); ch_run->glyphCount = ch_count; return hr; }
+
 static void test_color(IDWriteFactory2 *f, IDWriteFontFace2 *face, IDWriteFontFace2 *plain)
 {
     CHECK(IDWriteFontFace2_IsColorFont(face) == TRUE && IDWriteFontFace2_GetColorPaletteCount(face) == 2 && IDWriteFontFace2_GetPaletteEntryCount(face) == 2);
@@ -575,6 +581,20 @@ static void test_color(IDWriteFactory2 *f, IDWriteFontFace2 *face, IDWriteFontFa
         CHECK(r[2].n == 2 && r[2].pal == 0xFFFF);
         IDWriteColorGlyphRunEnumerator_Release(e);
     }
+    /* the count of the first read stays */
+    IDWriteFontFace2Vtbl *was = face->lpVtbl, own = *was;
+    UINT16 g8[8] = { gA, gD, gA, gA, gA, gA, gA, gA };
+    ch_run = &run; ch_advances = was->GetDesignGlyphAdvances; own.GetDesignGlyphAdvances = changing_advances; run.glyphIndices = g8;
+    for (ch_count = 1; ch_count <= 8; ch_count += 7) {
+        Run q[8]; memset(q, 0, sizeof q); e = NULL; run.glyphCount = 2;
+        face->lpVtbl = &own;
+        CHECK(IDWriteFactory2_TranslateColorGlyphRun(f, 100, 50, &run, NULL, DWRITE_MEASURING_MODE_NATURAL, NULL, 1, &e) == S_OK && e && run.glyphCount == ch_count);
+        face->lpVtbl = was;
+        if (!e) continue;
+        CHECK(collect(e, q, 8) == 3 && q[2].n == 2 && q[2].adv[0] == r[2].adv[0] && q[2].adv[1] == r[2].adv[1] && q[1].x == r[1].x);
+        IDWriteColorGlyphRunEnumerator_Release(e);
+    }
+    run.glyphIndices = g; run.glyphCount = 2;
     /* nothing colored: the caller draws the run itself */
 #define NOCOLOR(want, pal) do { e = BAD; CHECK(IDWriteFactory2_TranslateColorGlyphRun(f, 0, 0, &run, NULL, 0, NULL, pal, &e) == (want) && !e); } while (0)
     NOCOLOR(DWRITE_E_NOCOLOR, 2);

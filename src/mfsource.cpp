@@ -15,6 +15,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/fd_io.h"
+#include "util/file_url.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/sent_messages.h"
@@ -406,9 +407,20 @@ HRESULT seek_pos(pthread_mutex_t &lock, QWORD &cur, int origin, LONGLONG off, DW
 
 class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    HANDLE h_;
     int fd_;
     DWORD access_;
     QWORD pos_ = 0;
+    void close_file()   /* the last error stays */
+    {
+        static void *s_close;
+        const DWORD kept = tt_get_last_error();
+        if (fd_ >= 0) close(fd_);
+        fd_ = -1;
+        if (h_) ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle"))(h_);
+        h_ = nullptr;
+        tt_set_last_error(kept);
+    }
     StreamAttrs attrs_{ this };
     tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
@@ -425,8 +437,9 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
         return S_OK;
     }
 public:
-    FileStream(int fd, DWORD access) : fd_(fd), access_(access) {}
-    ~FileStream() { if (fd_ >= 0) close(fd_); tt_mf_ifaces::delete_bytestream_ext_state(ext_); }
+    /* takes fd and h: null, or its file open through CreateFileW, which keeps others from it until Close */
+    FileStream(HANDLE h, int fd, DWORD access) : h_(h), fd_(fd), access_(access) {}
+    ~FileStream() { close_file(); tt_mf_ifaces::delete_bytestream_ext_state(ext_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -556,37 +569,44 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return E_INVALIDARG;
-        close(fd_);
-        fd_ = -1;
+        close_file();
         return S_OK;
     }
 };
 }   /* namespace */
 
-static HRESULT open_file(const char *path, DWORD access, DWORD mode, IMFByteStream_ **out)
+/* nobody else may write to the file while the stream is there; with MF_FILEFLAGS_ALLOW_WRITE_SHARING the stream opens beside
+ * someone who writes already (win26100 sweep176 q1440.mf.MFCreateFile.*) */
+static HRESULT open_file(const WCHAR *path, DWORD access, DWORD mode, DWORD flags, IMFByteStream_ **out)
 {
-    int flags = (access & 3) == 3 ? O_RDWR : (access & 2) ? O_WRONLY : O_RDONLY;
-    switch (mode) {
-    case 0: break;                                      /* MF_OPENMODE_FAIL_IF_NOT_EXIST */
-    case 1: flags |= O_CREAT | O_EXCL; break;           /* FAIL_IF_EXIST */
-    case 2:                                             /* RESET_IF_EXIST: an existing file, truncated */
-        if (!(access & 2)) return E_INVALIDARG;
-        flags |= O_TRUNC;
-        break;
-    case 3: flags |= O_CREAT; break;                    /* APPEND_IF_EXIST */
-    case 4: unlink(path); flags |= O_CREAT; break;      /* DELETE_IF_EXIST */
-    default: return E_INVALIDARG;
+    static const BYTE disp[] = { 3 /* FAIL_IF_NOT_EXIST: OPEN_EXISTING */, 1 /* FAIL_IF_EXIST: CREATE_NEW */, 5 /* RESET_IF_EXIST: TRUNCATE_EXISTING */,
+                                 4 /* APPEND_IF_EXIST: OPEN_ALWAYS */, 2 /* DELETE_IF_EXIST: CREATE_ALWAYS */ };
+    if (mode >= sizeof disp || (mode == 2 && !(access & 2))) return E_INVALIDARG;
+    static void *s_open;
+    const DWORD kept = tt_get_last_error();
+    auto open_with = [&](DWORD share) {
+        return ((HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_open, "kernel32", "CreateFileW"))(
+            path, ((access & 1) ? 0x80000000u : 0) | ((access & 2) ? 0x40000000u : 0), share, nullptr, disp[mode], 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    };
+    HANDLE h = open_with(5 /* FILE_SHARE_READ | FILE_SHARE_DELETE */);
+    if (h == INVALID_HANDLE_VALUE && (flags & 2 /* MF_FILEFLAGS_ALLOW_WRITE_SHARING */) && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */)
+        h = open_with(7);
+    if (h == INVALID_HANDLE_VALUE) return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFF));
+    tt_set_last_error(kept);
+    int fd = -1;
+    {
+        tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+        if (o && o->u.file.fd >= 0) fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
     }
-    int fd = open(path, flags | O_CLOEXEC, 0644);
-    if (fd < 0) return errno == ENOENT ? (HRESULT)0x80070002 : errno == EEXIST ? (HRESULT)0x80070050 : errno == EACCES ? (HRESULT)0x80070005 : E_FAIL;
-    FileStream *f = new FileStream(fd, access & 3);
-    if (mode == 3) { struct stat st; if (!fstat(fd, &st)) f->SetCurrentPosition((QWORD)st.st_size); }
+    FileStream *f = new FileStream(h, fd, access & 3);
+    if (fd < 0) { f->Release(); return E_FAIL; }
+    struct stat st;
+    if (mode == 3 && !fstat(fd, &st)) f->SetCurrentPosition((QWORD)st.st_size);
     *out = f;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, const WCHAR *url, IMFByteStream_ **out)
 {
-    (void)flags;
     if (!url || !out) return E_POINTER;
     *out = nullptr;
     if (!(access & 3) || access > 3) return E_INVALIDARG;
@@ -594,17 +614,18 @@ static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, con
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HRESULT)0x80070003u;
     }
-    char *path = tt_mf_unix_url(url);
-    HRESULT hr = open_file(path, access, mode, out);
-    if (hr == E_FAIL) {
-        tt_set_last_error(ERROR_PATH_NOT_FOUND);
-        hr = (HRESULT)0x80070003u;
-    }
-    free(path);
-    return hr;
+    return open_file(url, access, mode, flags, out);
 }
 
-HRESULT tt_mf_create_file(DWORD access, DWORD mode, const WCHAR *url, IMFByteStream_ **out) { return tt_MFCreateFile(access, mode, 0, url, out); }
+/* (the name for a sink or a source resolver may be a file: URL, which MFCreateFile does not take) */
+static HRESULT create_file_url(DWORD access, DWORD mode, DWORD flags, const WCHAR *url, IMFByteStream_ **out)
+{
+    std::string win, raw;
+    bool is_file = false;
+    if (url && tt_file_url_to_win_path_u8(tt::U8(url).c_str(), &win, &raw, &is_file) && is_file) return tt_MFCreateFile(access, mode, flags, tt::U16(win.c_str()).c_str(), out);
+    return tt_MFCreateFile(access, mode, flags, url, out);
+}
+HRESULT tt_mf_create_file(DWORD access, DWORD mode, const WCHAR *url, IMFByteStream_ **out) { return create_file_url(access, mode, 0, url, out); }
 
 /* ------------------------------------------------------------------ byte streams over an IStream */
 
@@ -638,7 +659,7 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     {
         StreamByteStream *s = (StreamByteStream *)p;
         tt_mutex_unlock_plain(&s->io_);
-        s->Release();
+        if (!tt_unwind_ending) s->Release();
     }
     struct AsyncIoJob {
         StreamByteStream *self;
@@ -1257,12 +1278,12 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
     for (size_t i = 0; name[i]; i++) dir[n++] = (WCHAR)name[i];
     dir[n] = 0;
     char *path = tt_mf_unix_url(dir);
-    HRESULT hr = open_file(path, access, mode, out);
+    HRESULT hr = open_file(dir, access, mode, 0, out);
     if (hr >= 0) unlink(path);   /* delete on close: the open descriptor keeps the data */
     else if (hr != E_INVALIDARG && mode != 0 && mode != 2) {   /* the modes that need an existing file fail */
         int mfd = memfd_create("mf_temp", MFD_CLOEXEC);
         if (mfd >= 0) {
-            FileStream *f = new (std::nothrow) FileStream(mfd, access & 3);
+            FileStream *f = new (std::nothrow) FileStream(nullptr, mfd, access & 3);
             if (f) { *out = f; hr = S_OK; }
             else { close(mfd); hr = E_OUTOFMEMORY; }
         }
@@ -2890,7 +2911,7 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
             if (mfd < 0) { free(u); return E_OUTOFMEMORY; }
             if (body_len && !tt_write_all_fd(mfd, body, body_len)) { close(mfd); free(u); return E_FAIL; }
             lseek(mfd, 0, SEEK_SET);
-            FileStream *fs = new (std::nothrow) FileStream(mfd, 1 /* READ */);
+            FileStream *fs = new (std::nothrow) FileStream(nullptr, mfd, 1 /* READ */);
             if (!fs) { close(mfd); free(u); return E_OUTOFMEMORY; }
             IMFAttributes_ *attrs = nullptr;
             if (fs->QueryInterface(IID_IMFAttributes, (void **)&attrs) >= 0 && attrs) {
@@ -2936,12 +2957,13 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
     HRESULT hr;
     if (flags & RES_BYTESTREAM) {
         IMFByteStream_ *bs = nullptr;
-        hr = open_file(u, (flags & 0x20000 /* MF_RESOLUTION_WRITE */) ? 3 : 1, 0, &bs);
+        /* also beside someone who writes (win26100 sweep176 q1440.mf.CreateObjectFromURL.BYTESTREAM.*) */
+        hr = create_file_url((flags & 0x20000 /* MF_RESOLUTION_WRITE */) ? 3 : 1, 0, 2 /* MF_FILEFLAGS_ALLOW_WRITE_SHARING */, url, &bs);
         if (hr >= 0) { *type = OBJ_BYTESTREAM; *out = bs; }
     } else {
         if (!network && !(flags & RES_DISABLE_LOCAL_PLUGINS) && has_local_bsh_for_url(url)) {
             IMFByteStream_ *bs = nullptr;
-            if (open_file(u, 1, 0, &bs) >= 0 && bs) {
+            if (tt_mf_create_file(1, 0, url, &bs) >= 0 && bs) {
                 hr = try_local_bytestream_handlers(bs, url, flags, props, type, out);
                 bs->Release();
                 if (hr >= 0) { free(u); return hr; }
