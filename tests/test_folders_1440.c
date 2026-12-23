@@ -105,6 +105,28 @@ static void copy_to_stream(void)
     CHECK(CopyFileA(at("a"), "NUL", FALSE) == CopyFileA(at("q:x"), "NUL", FALSE), "%lu", GLE);
     empty(D);
 }
+/* FOL-38: 80 Chinese characters and an x are 241 of the 255 bytes a Linux name can have: no room for ":Zone.Identifier", but the file is copied, new and over an old one */
+static void copy_long_name(void)
+{
+    WCHAR a[MAX_PATH], b[MAX_PATH]; DWORD n;
+    put(at("a"), "data"); put(at("a:Zone.Identifier"), "zone");
+    MultiByteToWideChar(CP_ACP, 0, at("a"), -1, a, MAX_PATH); MultiByteToWideChar(CP_ACP, 0, at(""), -1, b, MAX_PATH);
+    size_t l = wcslen(b);
+    for (int i = 0; i < 80; i++) b[l++] = 0x4E2D;
+    b[l++] = 'x'; b[l] = 0;
+    for (int over = 0; over < 2; over++) {
+        char got[16] = "";
+        if (over) {
+            HANDLE f = CreateFileW(b, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+            CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, "old text", 8, &n, NULL), "%lu", GLE); CloseHandle(f);
+        }
+        CHECK(CopyFileW(a, b, FALSE) == 1, "over %d: %lu", over, GLE);
+        HANDLE f = CreateFileW(b, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, got, 15, &n, NULL) && !strcmp(got, "data"), "over %d: \"%s\"", over, got); CloseHandle(f);
+        DeleteFileW(b);
+    }
+    empty(D);
+}
 /* FOL-21: the source is a stream of the target, and stays whatever the call answers (what Windows does is not recorded: FOL-26) */
 static void copy_own_stream(void)
 {
@@ -470,7 +492,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "deletes")) deletes();
     else if (!strcmp(argv[1], "marks")) marks();
     else if (!strcmp(argv[1], "nomarks")) stream_goes("x", FILE_ATTRIBUTE_NORMAL);   /* FOL-7: a file system without attributes (folder_faults.c) */
-    else if (!strcmp(argv[1], "copy")) { copy_streams(); copy_to_stream(); copy_own_stream(); copy_keeps(); copy_watched(); }
+    else if (!strcmp(argv[1], "copy")) { copy_streams(); copy_to_stream(); copy_own_stream(); copy_long_name(); copy_keeps(); copy_watched(); }
     else if (!strcmp(argv[1], "fails")) copy_fails();
     else if (!strcmp(argv[1], "copy2")) copy2();
     else if (!strcmp(argv[1], "replace")) replace();
