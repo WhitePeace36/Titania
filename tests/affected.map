@@ -9573,3 +9573,9 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+src/scrollbar.cpp              ^test_list_bars_1440\b
+src/nonclient.cpp              ^test_list_bars_1440\b
+src/controls.cpp               ^test_list_bars_1440\b
+src/listview.cpp               ^test_list_bars_1440\b
+src/treeview.cpp               ^test_list_bars_1440\b
+tests/test_list_bars_1440.c    ^test_list_bars_1440\b
