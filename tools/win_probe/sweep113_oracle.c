@@ -74,7 +74,7 @@ static int is_ours(const WCHAR *drive, const WCHAR *label)
     WCHAR r[8], l[64] = L"";
     ULARGE_INTEGER tot;
     _snwprintf(r, 8, L"%ls\\", drive);
-    return GetVolumeInformationW(r, l, 64, NULL, NULL, NULL, NULL, 0) && !wcscmp(l, label) && GetDiskFreeSpaceExW(r, NULL, &tot, NULL) && tot.QuadPart < 400ULL << 20;
+    return GetVolumeInformationW(r, l, 64, NULL, NULL, NULL, NULL, 0) && !wcscmp(l, label) && GetDiskFreeSpaceExW(r, NULL, &tot, NULL) && tot.QuadPart < (label[5] == L'F' ? 7000ULL : 400ULL) << 20;
 }
 static DWORD diskpart(const WCHAR *script)
 {
@@ -96,6 +96,25 @@ static DWORD diskpart(const WCHAR *script)
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return code;
+}
+/* 0 detach, 1 attach read-only for good; the result is a Win32 error */
+static DWORD disk(int attach)
+{
+    struct { ULONG device; GUID vendor; } type;
+    PF(DWORD, (WINAPI *open_))(void *, const WCHAR *, DWORD, DWORD, void *, HANDLE *);
+    PF(DWORD, (WINAPI *att))(HANDLE, void *, DWORD, ULONG, void *, OVERLAPPED *);
+    PF(DWORD, (WINAPI *det))(HANDLE, DWORD, ULONG);
+    HMODULE m = LoadLibraryW(L"virtdisk.dll");
+    HANDLE h = NULL;
+    DWORD e;
+    if (!m) return GetLastError();
+    open_ = GET(m, "OpenVirtualDisk"); att = GET(m, "AttachVirtualDisk"); det = GET(m, "DetachVirtualDisk");
+    memset(&type, 0, sizeof type);
+    e = open_(&type, g_vhd, attach ? 0x000D0000 : 0x003F0000, 0, NULL, &h);
+    if (e) return 0x10000 | e;
+    e = attach ? att(h, NULL, 1 | 4, 0, NULL, NULL) : det(h, 0, 0);
+    CloseHandle(h);
+    return e;
 }
 static ULONGLONG free_kb(const WCHAR *drive)
 {
@@ -139,7 +158,7 @@ static void grp_volume(int arg)
     path_in(g_vhd, L"v.vhdx");
     if (!is_ours(g_n, L"Q1440N")) {
         if ((GetLogicalDrives() >> 16) & 3) { INFO("setup", "drive letters taken"); return; }
-        _snwprintf(script, 900, L"create vdisk file=\"%ls\" maximum=200 type=expandable\r\nselect vdisk file=\"%ls\"\r\nattach vdisk\r\nconvert mbr\r\ncreate partition primary size=64\r\n"
+        _snwprintf(script, 900, L"create vdisk file=\"%ls\" maximum=6000 type=expandable\r\nselect vdisk file=\"%ls\"\r\nattach vdisk\r\nconvert mbr\r\ncreate partition primary size=64\r\n"
                    L"format fs=ntfs quick label=Q1440N\r\nassign letter=Q\r\ncreate partition primary\r\nformat fs=fat32 quick label=Q1440F\r\nassign letter=R\r\n", g_vhd, g_vhd);
         code = diskpart(script);
         for (i = 0; i < 20 && !is_ours(g_n, L"Q1440N"); i++) Sleep(100);
@@ -195,7 +214,9 @@ static void grp_volume(int arg)
         for (i = 0; i < 8; i++) { void *raw = VirtualAlloc(NULL, 0x100000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); WriteFile(hv, raw, 0x100000, &n, NULL); VirtualFree(raw, 0, MEM_RELEASE); }
         CloseHandle(hv);
         rr = RegLoadAppKeyW(P(2, g_n, L"app.hiv"), &app, KEY_ALL_ACCESS, 0, 0);
-        INFO("full.start", "app_hive=%ld fill_error=%lu free_kb=%llu", rr, fill(P(3, g_n, L"fill.bin")), free_kb(g_n));
+        e = fill(P(3, g_n, L"fill.bin"));
+        INFO("full.start", "app_hive=%ld fill_error=%lu free_kb=%llu", rr, e, free_kb(g_n));
+#define REFILL() fill(P(3, g_n, L"fill.bin"))
         h = CreateFileW(P(0, g_n, L"old.bin"), GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
         for (i = 0; i < 3; i++) if (CASE("full.WriteFile.append.%d", i == 0 ? 1 << 20 : i == 1 ? 65536 : 1)) {
             SetFilePointer(h, i == 2 ? 20480 : 0, NULL, i == 2 ? FILE_BEGIN : FILE_END);
@@ -215,9 +236,9 @@ static void grp_volume(int arg)
             h2 = CreateFileW(P(0, g_n, L"old.bin"), GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
             CALL(WriteFile(h2, g_data, 65536, NULL, &ov));
             r = g_ret; e = g_err;
-            CALL(GetOverlappedResult(h2, &ov, &n, TRUE));
-            g = (BOOL)g_ret; code = g_err; g_ret = r; g_err = e;
-            ROW("then_result=%d/%ld internal=%08lX", g, code == SEED ? -1L : (long)code, (unsigned long)ov.Internal);
+            g = -1; code = 0;
+            if (r || e == ERROR_IO_PENDING) { CALL(GetOverlappedResult(h2, &ov, &n, TRUE)); g = (BOOL)g_ret; code = g_err; g_ret = r; g_err = e; }
+            ROW("result=%d/%lu internal=%08lX", g, code == SEED ? 0 : code, (unsigned long)ov.Internal);
             CloseHandle(h2);
         }
         for (i = 0; i < 3; i++) if (CASE("full.%s", g_how[i])) { CALL(set_size(h, i, 4 << 20)); ROW("size=%lld", size_of(P(0, g_n, L"old.bin"))); }
@@ -236,16 +257,29 @@ static void grp_volume(int arg)
         if (v) UnmapViewOfFile(v);
         if (s) CloseHandle(s);
         CloseHandle(sp);
+        REFILL();
         if (CASE("full.CreateFile.new")) { CALL((h2 = CreateFileW(P(0, g_n, L"new.txt"), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL)) != INVALID_HANDLE_VALUE); if (g_ret) CloseHandle(h2); ROW(NULL); }
+        REFILL();
         if (CASE("full.CopyFile")) { CALL(CopyFileW(tmp, P(0, g_n, L"copy.bin"), FALSE)); ROW("target_size=%lld", size_of(P(0, g_n, L"copy.bin"))); }
+        REFILL();
         if (CASE("full.CopyFile.over_existing")) { CALL(CopyFileW(tmp, P(0, g_n, L"src.bin"), FALSE)); ROW("target_size=%lld", size_of(P(0, g_n, L"src.bin"))); }
+        REFILL();
         if (CASE("full.MoveFileEx.from_other_volume")) { CALL(MoveFileExW(tmp, P(0, g_n, L"moved.bin"), MOVEFILE_COPY_ALLOWED)); ROW("source=%d target_size=%lld", size_of(tmp) >= 0, size_of(P(0, g_n, L"moved.bin"))); }
+        REFILL();
+        mkc(P(4, g_n, L"r1.bin"), 0);
+        for (i = 0; i < 2; i++) if (CASE("full.ReplaceFile.%s", i ? "backup" : "plain")) {
+            CALL(ReplaceFileW(P(0, g_n, L"old.bin"), P(4, g_n, L"r1.bin"), i ? P(5, g_n, L"r2.bin") : NULL, 0, NULL, NULL));
+            ROW("replaced_size=%lld", size_of(P(0, g_n, L"old.bin")));
+            mkc(P(4, g_n, L"r1.bin"), 0);
+        }
+        REFILL();
         if (CASE("full.WritePrivateProfileString")) {
             static WCHAR v2[16001];
             for (i = 0; i < 16000; i++) v2[i] = L'x';
             CALL(WritePrivateProfileStringW(L"s", L"k", v2, P(0, g_n, L"in.ini")));
             ROW("size=%lld", size_of(P(0, g_n, L"in.ini")));
         }
+        REFILL();
         if (CASE("full.RegSaveKeyEx")) {
             privilege(L"SeBackupPrivilege");
             RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies", 0, KEY_READ, &sw);
@@ -254,20 +288,25 @@ static void grp_volume(int arg)
             ROW("target_size=%lld", size_of(P(0, g_n, L"save.hiv")));
             RegCloseKey(sw);
         }
+        REFILL();
         if (CASE("full.RegSetValueEx")) { if (!app) SKIPROW("no_hive"); else { CALL(RegSetValueExW(app, L"v", 0, REG_BINARY, g_data, 600000)); g_err = SEED; ROW(NULL); } }
+        REFILL();
         if (CASE("full.RegFlushKey")) { if (!app) SKIPROW("no_hive"); else { CALL(RegFlushKey(app)); g_err = SEED; ROW(NULL); } }
         if (app) RegCloseKey(app);
+        REFILL();
         if (CASE("full.CreateDirectory.until_it_fails")) {
             WCHAR d[32];
             for (i = 0; i < 3000; i++) { _snwprintf(d, 32, L"dir\\directory%04d", i); CALL(CreateDirectoryW(P(0, g_n, d), NULL)); if (!g_ret) break; }
             ROW("failed=%d", i < 3000);
         }
+        REFILL();
         if (CASE("full.CreateHardLink.until_it_fails")) {
             WCHAR d[32];
-            for (i = 0; i < 1100; i++) { _snwprintf(d, 32, L"dir\\link%04d", i); CALL(CreateHardLinkW(P(0, g_n, d), P(1, g_n, L"src.bin"), NULL)); if (!g_ret) break; }
+            for (i = 0; i < 1100; i++) { _snwprintf(d, 32, L"dir\\link%04d", i); CALL(CreateHardLinkW(P(0, g_n, d), P(1, g_n, L"old.bin"), NULL)); if (!g_ret) break; }
             ROW("failed=%d", i < 1100);
         }
         DeleteFileW(P(3, g_n, L"fill.bin"));
+        mkc(P(0, g_n, L"src.bin"), 20000);
     }
     /* --- across volumes --- */
     mkc(P(0, g_n, L"a.txt"), 10);
@@ -309,7 +348,7 @@ static void grp_volume(int arg)
         for (i = 0; i < 4; i++) {
             static const LONGLONG at[] = { 0xFFFFFFFFLL, 0x100000000LL, 0x10000000000LL, 0x7FFFFFFFFFFFFFFELL };
             if (CASE("fat32.WriteFile.at.%llX", at[i])) { z.QuadPart = at[i]; SetFilePointerEx(h, z, NULL, FILE_BEGIN); CALL(WriteFile(h, g_data, 1, &n, NULL)); ROW(NULL); }
-            if (CASE("fat32.SetEndOfFile.%llX", at[i])) { CALL(set_size(h, 0, at[i])); ROW(NULL); }
+            if (i && CASE("fat32.SetEndOfFile.%llX", at[i])) { CALL(set_size(h, 0, at[i])); ROW(NULL); }
         }
         if (CASE("fat32.ReplaceFile.backup")) { mkc(P(1, g_f, L"c.txt"), 5); CALL(ReplaceFileW(P(0, g_f, L"a.txt"), P(1, g_f, L"c.txt"), P(2, g_f, L"d.txt"), 0, NULL, NULL)); ROW(NULL); }
         CloseHandle(h);
@@ -329,9 +368,8 @@ static void grp_volume(int arg)
             else DeviceIoControl(vol, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &n, NULL);
             CloseHandle(vol);
         } else {
-            _snwprintf(script, 900, L"select vdisk file=\"%ls\"\r\ndetach vdisk\r\n", g_vhd);
-            code = diskpart(script);
-            INFO("gone.detach.call", "diskpart=%lu still_there=%d", code, is_ours(g_n, L"Q1440N"));
+            code = disk(0);
+            INFO("gone.detach.call", "error=%lX still_there=%d", code, is_ours(g_n, L"Q1440N"));
         }
         for (i = 0; i < 3; i++) if (CASE("gone.%s.%s", kn[k], i == 0 ? "read_page" : i == 1 ? "write_page" : "read_page_again")) {
             if (!v) { SKIPROW("no_view"); continue; }
@@ -353,11 +391,10 @@ static void grp_volume(int arg)
         CloseHandle(h);
     }
     /* --- the same disk, read-only --- */
-    _snwprintf(script, 900, L"select vdisk file=\"%ls\"\r\nattach vdisk readonly\r\n", g_vhd);
-    code = diskpart(script);
-    for (i = 0; i < 20 && !is_ours(g_n, L"Q1440N"); i++) Sleep(100);
-    INFO("readonly.setup", "diskpart=%lu there=%d", code, is_ours(g_n, L"Q1440N"));
-    if (is_ours(g_n, L"Q1440N")) {
+    code = disk(1);
+    for (i = 0; i < 40 && !is_ours(g_n, L"Q1440N"); i++) Sleep(100);
+    INFO("readonly.setup", "error=%lX there=%d", code, is_ours(g_n, L"Q1440N"));
+    if (!code && is_ours(g_n, L"Q1440N")) {
         mkc(path_in(tmp, L"o.txt"), 10);
         if (CASE("readonly.CreateFile.new")) { CALL(CreateFileW(P(0, g_n, L"n.txt"), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL) != INVALID_HANDLE_VALUE); ROW(NULL); }
         if (CASE("readonly.CreateFile.write")) { CALL(CreateFileW(P(0, g_n, L"src.bin"), GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL) != INVALID_HANDLE_VALUE); ROW(NULL); }
@@ -369,9 +406,9 @@ static void grp_volume(int arg)
         if (CASE("readonly.CreateHardLink")) { CALL(CreateHardLinkW(P(1, g_n, L"hl2"), P(0, g_n, L"src.bin"), NULL)); ROW(NULL); }
         if (CASE("readonly.SetFileAttributes")) { CALL(SetFileAttributesW(P(0, g_n, L"src.bin"), FILE_ATTRIBUTE_HIDDEN)); ROW(NULL); }
     }
-    _snwprintf(script, 900, L"select vdisk file=\"%ls\"\r\ndetach vdisk\r\n", g_vhd);
-    code = diskpart(script);
-    INFO("remove", "diskpart=%lu file_deleted=%d", code, DeleteFileW(g_vhd));
+    code = disk(0);
+    for (i = 0; i < 20 && !DeleteFileW(g_vhd); i++) Sleep(100);
+    INFO("remove", "error=%lX file_deleted=%d", code, i < 20);
 }
 
 /* ==== renames, links and replacing on one volume ==== */
