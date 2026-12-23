@@ -1081,14 +1081,19 @@ static SIZE_T private_bytes(void)
     CHECK(gpmi && gpmi(GetCurrentProcess(), &pm, sizeof pm));
     return pm.v[8];
 }
+static DWORD tm_idx[80];
+static void tm_slots(void)
+{
+    for (int i = 0; i < 80; i++) tm_idx[i] = TlsAlloc();   /* one of the first 64 slots and one expansion slot */
+    tm_tls[0] = tm_idx[0]; tm_tls[1] = tm_idx[79];
+    CHECK(tm_tls[1] != TLS_OUT_OF_INDEXES && tm_tls[1] >= 64);
+    for (int i = 0; i < 64; i++) { HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL); WaitForSingleObject(h, INFINITE); CloseHandle(h); }
+}
 static void test_thread_memory(void)
 {
-    DWORD idx[80], code;
-    for (int i = 0; i < 80; i++) idx[i] = TlsAlloc();   /* one of the first 64 slots and one expansion slot */
-    tm_tls[0] = idx[0]; tm_tls[1] = idx[79];
-    CHECK(tm_tls[1] != TLS_OUT_OF_INDEXES && tm_tls[1] >= 64);
+    DWORD code;
+    tm_slots();
     int n = sizeof(void *) == 4 ? 20000 : 8000, made = 0, good = 0;   /* 32-bit: 50000 unfreed threads were the whole address space */
-    for (int i = 0; i < 64; i++) { HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL); WaitForSingleObject(h, INFINITE); CloseHandle(h); }
     SIZE_T before = private_bytes();
     for (int i = 0; i < n; i++) {
         HANDLE h = CreateThread(NULL, 0, tm_fn, NULL, 0, NULL);
@@ -1101,7 +1106,12 @@ static void test_thread_memory(void)
     CHECK(made == n && good == n);
     /* what stays per ended thread is far below the 8 KiB of a TEB */
     if (after > before + (SIZE_T)n * 2048) { printf("FAIL: %d threads left %lu KiB behind\n", n, (unsigned long)((after - before) / 1024)); fails++; }
-
+    for (int i = 0; i < 80; i++) TlsFree(tm_idx[i]);
+}
+static void test_thread_creators(void)
+{
+    DWORD code;
+    tm_slots();
     /* threads starting and ending on several threads at once */
     HANDLE cr[6];
     for (int i = 0; i < 6; i++) cr[i] = CreateThread(NULL, 0, tm_creator, NULL, 0, NULL);
@@ -1109,19 +1119,19 @@ static void test_thread_memory(void)
 
     /* a stack that cannot be reserved: a clean failure, nothing left behind, later threads still start */
     SIZE_T huge = sizeof(void *) == 4 ? 0x7FFF0000u : (SIZE_T)1 << (sizeof(void *) * 8 - 17);
-    before = private_bytes();
+    SIZE_T before = private_bytes();
     for (int i = 0; i < 3000; i++) {
         DWORD tid = 0xdeadbeef;
         SetLastError(0xdeadbeef);
         HANDLE h = CreateThread(NULL, huge, tm_fn, NULL, i & 1 ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, &tid);
         if (h || GetLastError() != ERROR_NOT_ENOUGH_MEMORY || tid != 0xdeadbeef) { CHECK(!h); CHECK(GetLastError() == ERROR_NOT_ENOUGH_MEMORY); CHECK(tid == 0xdeadbeef); if (h) { TerminateThread(h, 0); CloseHandle(h); } break; }
     }
-    after = private_bytes();
+    SIZE_T after = private_bytes();
     if (after > before + 3000 * 2048) { printf("FAIL: 3000 failed CreateThread calls left %lu KiB behind\n", (unsigned long)((after - before) / 1024)); fails++; }
     HANDLE h = CreateThread(NULL, 0x10000, tm_fn, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     CHECK(h && WaitForSingleObject(h, 20000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == 0x77);
     CloseHandle(h);
-    for (int i = 0; i < 80; i++) TlsFree(idx[i]);
+    for (int i = 0; i < 80; i++) TlsFree(tm_idx[i]);
 }
 
 
@@ -5408,7 +5418,7 @@ int wmain(int argc, wchar_t **argv)
     }
     static const struct part list[] = { PART(test_child_thread), PART(test_exit_watchdog), PART(test_exit_locks), PART(test_exit_flush_suspended_holder),
         PART(test_robust_shared), PART(test_jobs), PART(test_time_timer_probes), PART(test_nt_threads), PART(test_terminate_starting_thread),
-        PART(test_terminate_thread_creator), PART(test_thread_memory), PART(test_threads_named), PART(test_threads_suspended), PART(test_thread_lifetime), PART(test_thread_races), PART(test_suspend_in_locks),
+        PART(test_terminate_thread_creator), PART(test_thread_memory), PART(test_thread_creators), PART(test_threads_named), PART(test_threads_suspended), PART(test_thread_lifetime), PART(test_thread_races), PART(test_suspend_in_locks),
         PART(test_suspend_edges), PART(test_thread_start_windows), PART(test_regions), PART(test_exit_in_regions), PART(test_region_contexts), PART(test_pe_frame_context),
         PART(test_suspend_in_libc), PART(test_suspend_return_rules), PART(test_initial_context), PART(test_deferred_termination),
         PART(test_suspend_in_dlopen), PART(test_open_ended_thread),
