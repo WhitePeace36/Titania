@@ -1019,8 +1019,7 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
     if ((o->u.mapping.prot & SEC_IMAGE) || !(o->u.mapping.prot & SEC_FILE)) return ST_SECTION_NOT_EXTENDED;
     DWORD sp = o->u.mapping.prot & 0xFFu;
     if ((sp != 0x04u && sp != 0x40u) || o->u.mapping.fd < 0) return ST_SECTION_NOT_EXTENDED;
-    if (req_sz < 0) return ST_INVALID_PARAMETER;
-    tt_obj_lock(o.get());
+    tt_obj_lock(o.get());   /* (a negative size is a huge one: STATUS_SECTION_TOO_BIG, Win11 26100) */
     uint64_t cur = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     if ((uint64_t)req_sz <= cur) {
         tt_obj_unlock(o.get());

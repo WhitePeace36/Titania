@@ -255,7 +255,7 @@ static void extend_section(void)
     }
     LONGLONG had = alloc_size(f);
     CHECK(had <= before + (1 << 20), "no more than its tail allocated: %lld", had);
-    for (int i = 0; i < NLIMITS; i++) {   /* (Windows' values are those of NtCreateSection: both set the file's end) */
+    for (int i = 0; i < NLIMITS; i++) {   /* sweep116_win26100_{x64,x86}.tsv q1440.extend.NtExtendSection.{16T-64K,16T,1P,1E} */
         ns.QuadPart = limits[i].size;
         st = NtES(s, &ns);
         CHECK(st == limits[i].st && ns.QuadPart == limits[i].size, "NtExtendSection(%#llx): %#lx %#lx", limits[i].size, limits[i].st, st);
@@ -267,6 +267,9 @@ static void extend_section(void)
         CHECK(file_size(f) == 1 << 20 && alloc_size(f) < 2 << 20, "nothing allocated: %lld %lld", file_size(f), alloc_size(f));
         CHECK(file_size(f) == 1 << 20 && alloc_size(f) <= had, "nothing allocated: %lld %lld, had %lld", file_size(f), alloc_size(f), had);
     }
+    ns.QuadPart = -1;   /* q1440.extend.NtExtendSection.minus1 (bug: STATUS_INVALID_PARAMETER) */
+    st = NtES(s, &ns);
+    CHECK(st == (NTSTATUS)0xC0000040 && ns.QuadPart == -1 && file_size(f) == 1 << 20, "NtExtendSection(-1): %#lx", st);
     ns.QuadPart = 4096;   /* smaller: nothing to do, the section's size back */
     CHECK(NtES(s, &ns) == 0 && ns.QuadPart == 1 << 20, "NtExtendSection(smaller): %lld", ns.QuadPart);
     CloseHandle(s);
@@ -570,7 +573,7 @@ static void grow_threads(int sparse)
     g_round = g_done[1] = 0; g_grow_stop = 0;
     HANDLE t = CreateThread(NULL, 0, far_writer, NULL, 0, NULL);
     int lost = 0, failed = 0; LONG r = 0;
-    for (DWORD end = GetTickCount() + 400; (LONG)(end - GetTickCount()) > 0;) {
+    for (DWORD end = GetTickCount() + 400; r < 300 || (LONG)(end - GetTickCount()) > 0;) {
         truncate_to(f, 0);
         InterlockedExchange(&g_round, ++r);
         HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, SMALLSEC, NULL);
@@ -581,7 +584,7 @@ static void grow_threads(int sparse)
     g_grow_stop = 1;
     WaitForSingleObject(t, 60000);
     CloseHandle(t); CloseHandle(g_grow_file[1]);
-    CHECK(r > 100 && !lost && !failed, "WriteFile against CreateFileMapping (sparse %d): %d of %ld writes lost, %d calls failed", sparse, lost, r, failed);
+    CHECK(r >= 300 && !lost && !failed, "WriteFile against CreateFileMapping (sparse %d): %d of %ld writes lost, %d calls failed", sparse, lost, r, failed);
     printf("grow, two threads, sparse %d: %ld rounds, %d lost\n", sparse, r, lost);
     CloseHandle(f);
     CHECK(DeleteFileW(path), "DeleteFileW");
@@ -620,7 +623,7 @@ static void grow_processes(int sparse)
     while (sh[2] != -1 && WaitForSingleObject(pi.hProcess, 1) == WAIT_TIMEOUT) {}
     CHECK(sh[2] == -1, "the second process is ready");
     int cut = 0, failed = 0; LONG r = 0;
-    if (sh[2] == -1) for (DWORD end = GetTickCount() + 400; (LONG)(end - GetTickCount()) > 0;) {
+    if (sh[2] == -1) for (DWORD end = GetTickCount() + 400; r < 300 || (LONG)(end - GetTickCount()) > 0;) {
         truncate_to(f, 0);
         InterlockedExchange(&sh[1], ++r);
         HANDLE s = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, SMALLSEC, NULL);
@@ -633,7 +636,7 @@ static void grow_processes(int sparse)
     DWORD code = 99; GetExitCodeProcess(pi.hProcess, &code);
     CHECK(code == 0, "the second process: %lu", code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    CHECK(r > 100 && !cut && !failed, "two processes grow one file (sparse %d): %d of %ld times cut back, %d calls failed", sparse, cut, r, failed);
+    CHECK(r >= 300 && !cut && !failed, "two processes grow one file (sparse %d): %d of %ld times cut back, %d calls failed", sparse, cut, r, failed);
     printf("grow, two processes, sparse %d: %ld rounds, %d cut back\n", sparse, r, cut);
     UnmapViewOfFile((void *)sh); CloseHandle(m); CloseHandle(f);
     CHECK(DeleteFileW(path), "DeleteFileW");
