@@ -2273,6 +2273,16 @@ LONG iocp_expand_root(const IOCP_OA_ &oa_copy, std::u16string &name, bool &has_n
 }
 } // namespace
 
+/* A further handle to a named port or packet. false: its last handle was closed since it was found, so its name is free
+ * again and the port shut down (bug: the caller got a handle to that port). */
+static bool named_reopen(pthread_mutex_t &lock, tt_object *o, DWORD access, HANDLE *h)
+{
+    tt::ScopedLock l(lock);
+    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) return false;
+    *h = tt_handle_alloc_access(o, access);
+    return true;
+}
+
 bool tt_iocp_object_name(const tt_object *o, std::u16string &out)
 {
     if (!o || o->type != TT_OBJ_IOCP) return false;
@@ -2315,6 +2325,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = iocp_norm_name(name_u16, ci);
+    again:   /* another thread created or closed the object of that name meanwhile */
         tt::Ref existing;
         {
             tt::ScopedLock l(iocp_name_lock);
@@ -2337,7 +2348,8 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             if (DWORD se = tt_object_access_check(existing.get(), access, false, &granted_sd))
                 return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
             DWORD tracked = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
-            HANDLE h = tt_handle_alloc_access(existing.get(), tracked);
+            HANDLE h = NULL;
+            if (!named_reopen(iocp_name_lock, existing.get(), tracked, &h)) goto again;
             if (!h) return (LONG)0xC0000017;
             tt_object *expect = existing.release();
             if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
@@ -2358,8 +2370,10 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             tt::ScopedLock l(iocp_name_lock);
             auto &v = named_iocps();
             for (const auto &e : v) {
-                if (iocp_norm_name(e.name, ci) == key && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0)
+                if (iocp_norm_name(e.name, ci) == key && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0) {
+                    if (oa_copy.Attributes & 0x80 /* OBJ_OPENIF */) goto again;   /* open it (bug: a collision) */
                     return (LONG)0xC0000035;
+                }
             }
             tt_object *o = tt_object_new(TT_OBJ_IOCP);
             if (!o) return (LONG)0xC0000017;
@@ -2448,7 +2462,8 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     if (DWORD se = tt_object_access_check(found.get(), access, false, &granted_sd))
         return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
     DWORD tracked = ((access & 0x02000000u) && granted_sd ? granted_sd : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
-    HANDLE h = tt_handle_alloc_access(found.get(), tracked);
+    HANDLE h = NULL;
+    if (!named_reopen(iocp_name_lock, found.get(), tracked, &h)) return (LONG)0xC0000034;
     if (!h) return (LONG)0xC0000017;
     found.release();
     if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
@@ -2740,6 +2755,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = iocp_norm_name(name_u16, ci);
+    again:   /* another thread created or closed the object of that name meanwhile */
         tt::Ref existing;
         {
             tt::ScopedLock l(wcp_name_lock);
@@ -2762,7 +2778,8 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
             if (DWORD se = tt_object_access_check(existing.get(), access, false, &granted_sd))
                 return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
             DWORD eff = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : tracked) | 0x00800000u;
-            HANDLE h = tt_handle_alloc_access(existing.get(), eff);
+            HANDLE h = NULL;
+            if (!named_reopen(wcp_name_lock, existing.get(), eff, &h)) goto again;
             if (!h) return (LONG)0xC0000017;
             tt_object *expect = existing.release();
             if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
@@ -2783,8 +2800,10 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
             tt::ScopedLock l(wcp_name_lock);
             auto &v = named_wcps();
             for (const auto &e : v) {
-                if (iocp_norm_name(e.name, ci) == key && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0)
+                if (iocp_norm_name(e.name, ci) == key && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0) {
+                    if (oa_copy.Attributes & 0x80 /* OBJ_OPENIF */) goto again;   /* open it (bug: a collision) */
                     return (LONG)0xC0000035;
+                }
             }
             tt_object *o = tt_wcp_object_new();
             if (!o) return (LONG)0xC0000017;

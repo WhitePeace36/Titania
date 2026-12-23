@@ -8781,3 +8781,6 @@ src/file_lock.cpp                             ^test_io_teardown_1440\b
 src/dirwatch.cpp                              ^test_io_teardown_1440\b
 src/pipe.cpp                                  ^test_io_teardown_1440\b
 tests/test_io_teardown_1440.c                 ^test_io_teardown_1440\b
+src/iocp.cpp                                  ^test_nt_openif_race_1440\b
+src/sync.cpp                                  ^test_nt_openif_race_1440\b
+tests/test_nt_openif_race_1440.c              ^test_nt_openif_race_1440\b
