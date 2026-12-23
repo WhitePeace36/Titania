@@ -37,12 +37,13 @@ import os, resource, subprocess, sys, time
 def states(pid):   # of the threads of pid and of all it started
     try:
         for t in os.listdir(f'/proc/{pid}/task'):
-            yield open(f'/proc/{pid}/task/{t}/stat').read().rsplit(')', 1)[1].split()[0]
+            s = open(f'/proc/{pid}/task/{t}/stat').read().rsplit(')', 1)[1].split()[0]   # D is a wait for a child it made, or for the disk
+            yield s if s != 'D' or open(f'/proc/{pid}/task/{t}/wchan').read() in ('kernel_clone', 'wait_for_vfork_done') else 'disk'
             for c in open(f'/proc/{pid}/task/{t}/children').read().split(): yield from states(c)
     except OSError: yield 'ended just now'
 p = subprocess.Popen(sys.argv[2:]); asleep = 0; since = None
 while p.poll() is None:
-    now = time.monotonic(); all_sleep = all(s in 'SZDTt' for s in states(p.pid))
+    now = time.monotonic(); all_sleep = all(s in tuple('SZDTt') for s in states(p.pid))
     if all_sleep and since: asleep += now - since
     since = now if all_sleep else None; time.sleep(0.005)
 u = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -216,6 +217,11 @@ for f in '^hello ' 'fh3 noexcept|XMA2' 'exit code\)$|loop{' 'fh3|loop{' '^cxx.*\
         want xwma && echo xwma >>"$1/sel"; want tls && echo tls >>"$1/sel"; :' sh "$D"
     grep -E -- "$f" "$D/names" >"$D/sel-want"; grep -q '^xaudio2 xWMA' "$D/sel-want" && echo xwma >>"$D/sel-want"
     ck "TITANIA_TEST_ONLY='$f' selects what grep -E does" 'cmp -s "$D/sel" "$D/sel-want"' || diff "$D/sel" "$D/sel-want"
+done
+# bug: their dbus-run-session stood on the next line, so have_dbus said yes without asking
+for f in 'on KWin (Provide' 'on KWin fallback'; do
+    ck "TITANIA_TEST_ONLY='tray_activation_517 $f' asks for D-Bus" 'TITANIA_TEST_ONLY=$(printf %s "$f" | sed "s/(/[(]/") sh -c "$(sed -n "/^# selected NAME/,/^# run name expected/p; /^picked() {/,/^have_dbus() {/{/^have_dbus/d;p}" tests/run_tests.sh)
+        want dbus"'
 done
 
 # 3f. tests/sandbox.sh: only the -w directory of the host is writable, the private ones are empty, no network, no buses, no
@@ -477,7 +483,7 @@ def selects(f):
     return o.getvalue().strip()
 for f in 'ci_smoke.sh', 'crypt32_fixtures.sh', 'san/run_san.sh', 'win_oracle/run_oracle.py':
     r = selects('tests/' + f); assert r == 'FULL', f'{f}, which no run line uses, selects {r}'
-r = selects('tests/' + 'in_sandbox.sh'); assert 'prefix case' in r and 'parallel test runner' in r, f'in_sandbox.sh selects {r[:200]}'
+r = selects('tests/' + 'in_sandbox.sh'); assert all(n in r for n in ('prefix case', 'parallel test runner', 'comlocal: malformed messages')), f'in_sandbox.sh selects {r[:200]}'
 print(f'AFFECTED_OK count={len(ents)}')
 EOF
 )

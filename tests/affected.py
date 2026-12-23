@@ -121,7 +121,7 @@ def script_refs(path, seen):
     seen.add(path)
     text = read(path) if path.endswith(('.sh', '.py')) else None
     out = set()
-    for r in REFS.findall(text or '') + ['tests/' + s for s in re.findall(r'^\. "\$\(dirname "\$0"\)/([\w.-]+)"', text or '', re.M)]:
+    for r in REFS.findall(text or '') + ['tests/' + s for s in re.findall(r"""(?:^\. "\$\(dirname "\$0"\)/|'/(?=in_sandbox))([\w.-]+)""", text or '', re.M)]:
         r = norm_ref(r)
         if r == 'tests/run_tests.sh': continue   # a script that names the runner (in a comment) is not run by it
         out.add(r)
