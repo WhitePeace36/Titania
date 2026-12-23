@@ -1,5 +1,6 @@
 /* crypt_cmsg_param.cpp: CryptMsgGetParam, CryptMsgControl, signers, lengths, CTLs and the exports (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
+#include "util/read_once.h"
 
 /* ================================================================== CryptMsgGetParam */
 namespace tt_cmsg {
@@ -580,7 +581,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     case 11: case 13: {   /* CMSG_CTRL_DEL_CERT / DEL_CRL: its index */
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         if (!para) return fail(E_INVALIDARG_);
-        DWORD i = *(const DWORD *)para;
+        DWORD i; tt_read_once(i, para);
         auto &v = ctrl == 11 ? m->certs : m->crls;
         if (ctrl == 11) {   /* counted among the certificates proper */
             DWORD k = 0;
@@ -594,7 +595,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     case 7: {   /* CMSG_CTRL_DEL_SIGNER: its index */
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         if (!para) return fail(E_INVALIDARG_);
-        DWORD i = *(const DWORD *)para;
+        DWORD i; tt_read_once(i, para);
         if (i >= m->signers.size()) return fail(E_INVALID_INDEX);
         m->signers.erase(m->signers.begin() + i); m->modified = true;
         return TRUE;
@@ -603,6 +604,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         const ADD_UNAUTH_PARA_ *a = (const ADD_UNAUTH_PARA_ *)para;
         if (!a || a->cbSize != sizeof *a) return fail(E_INVALIDARG_);
+        ADD_UNAUTH_PARA_ own; tt_read_once(own, a); a = &own;   /* the index that was checked is the one used */
         if (a->dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
         tlv t; DWORD err;
         if (!a->blob.pbData || !der_read(a->blob.pbData, a->blob.cbData, t, &err)) return fail(err ? err : E_ASN1_EOD);
@@ -619,6 +621,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         const DEL_UNAUTH_PARA_ *a = (const DEL_UNAUTH_PARA_ *)para;
         if (!a || a->cbSize != sizeof *a) return fail(E_INVALIDARG_);
+        DEL_UNAUTH_PARA_ own; tt_read_once(own, a); a = &own;   /* the index that was checked is the one used */
         if (a->dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
         auto &u = m->signers[a->dwSignerIndex].unauth;
         if (a->dwUnauthAttrIndex >= u.size()) return fail(E_INVALID_INDEX);
