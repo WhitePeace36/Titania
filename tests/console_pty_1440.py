@@ -150,6 +150,33 @@ def tty():
 ECHO, ICANON = termios.ECHO, termios.ICANON
 
 
+os.environ["PAGER_1440"] = """if 1:
+    import os, sys, termios, time
+    tty = os.open("/dev/tty", os.O_RDWR)
+    os.read(0, 1)
+    if sys.argv[1] == "wait":
+        time.sleep(0.15)
+    before = termios.tcgetattr(tty)
+    m = termios.tcgetattr(tty)
+    m[0] &= ~(termios.ICRNL | termios.IXON)
+    m[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
+    m[6][termios.VMIN] = 3
+    termios.tcsetattr(tty, termios.TCSANOW, m)
+    own = termios.tcgetattr(tty)
+    while os.read(0, 4096):
+        pass
+    time.sleep(0.05)
+    print("<kept>" if termios.tcgetattr(tty) == own else "<changed>", flush=True)
+    termios.tcsetattr(tty, termios.TCSANOW, before)
+"""
+
+
+def waits(j):
+    """does it wait for keys: a mode of its own (a look does not change VSUSP), which neither edits nor echoes"""
+    m = j.mode()
+    return m[4][termios.VSUSP] == b"\0" and not m[3] & (ECHO | ICANON)
+
+
 def differ(a, b):
     """how the mode a is not b, "" if it is"""
     words = ["%s %#x not %#x" % (n, x, y) for n, x, y in zip(("iflag", "oflag", "cflag", "lflag"), a, b) if x != y]
@@ -241,11 +268,13 @@ def jobs_case(name, arg):
             check(j.said(b"@ready") and j.said(b"shell"), "it did not start")
             check(j.mode() == j.before, "the terminal has " + differ(j.mode(), j.before))
             os.write(j.fd, b"yes\r")
-        if arg == "d":                         # Ctrl+D in the wait is the end of input of the script
+        if arg == "d":                         # Ctrl+D in the wait is a character, as on Windows: the script gets it
             check(j.said(b"@ready"), "it did not start")
-            time.sleep(0.3)
+            check(j.until(lambda: waits(j), 3), "the wait edits")
             os.write(j.fd, b"\x04")
-        check(j.said(b"<>" if arg == "d" else b"<yes>", 4), "the script's read")
+            check(j.said(b"shell"), "the wait did not end")
+            os.write(j.fd, b"\r")
+        check(j.said(b"<\x04>" if arg == "d" else b"<yes>", 4), "the script's read")
         j.finish()
         j.kill()
     elif name == "orphan":                     # its child reads a line in the background when the user types one for the shell
@@ -283,31 +312,35 @@ def jobs_case(name, arg):
             stays.append(now - since)
         most = (now - start) / 0.009 + 2       # one in 10 ms of a clock that counts whole ms
         check(len(stays) - 1 <= most, "%d changes to another mode, not %d" % (len(stays) - 1, most))
-        median = sorted(stays)[len(stays) // 2] * 1000
-        check(median < 0.2, "the other mode stays for %.3f ms" % median)
+        most = sorted(stays)[len(stays) * 9 // 10] * 1000
+        check(most < 0.2, "the other mode stays for %.3f ms in one of ten" % most)
         check(j.finish(8) == 0, "it ended with %s" % j.code)
     elif name == "keys":                       # typed in the wait of a program that reads keys: each one once, and no echo
-        j = Job(run + ["keys", arg])
+        pipe, how = arg[:4] == "cat ", arg.replace("cat ", "")
+        j = Job((["sh", "-c", '"$@" | cat', "sh"] if pipe else []) + run + ["keys", how])
         check(j.said(b"go"), "it did not start")
         want = b""
         for key, shown in ((b"\x7f", b"[8:8]"), (b"a", b"[41:61]"), (b"\x7f", b"[8:8]"), (b"b", b"[42:62]"), (b"\x04", b"[44:4]"),
                            (b"\x15", b"[55:15]"), (b"\x17", b"[57:17]"), (b"\x13", b"[53:13]"), (b"\x1b[A", b"[26:0]"), (b"q", b"[51:71]")):
             want += shown + b"\n"
-            if not check(j.until(lambda: j.mode()[4][termios.VSUSP] == b"\0" and not j.mode()[3] & (ECHO | ICANON), 3), "the terminal edits before %r" % key):
+            if not check(j.until(lambda: waits(j), 3), "the terminal edits before %r" % key):
                 break
             os.write(j.fd, key)
             if not check(j.until(lambda: j.out.count(shown) == want.count(shown), 3), "no %r" % key):
                 break
         check(j.finish(8) == 0 and j.text().replace(b"\r\n", b"\n").endswith(b"go\n" + want), "it ended with %s, or an echo" % j.code)
-    elif name == "kill" and arg == "wait":     # SIGKILL in a wait of a program that read a line before: the user sees
-        # and edits what he types. (Ctrl+Z stays a character)
+    elif name == "kill" and arg == "wait":     # SIGKILL in a wait, which is raw, also after a line: nothing is left that could give the terminal back
         j = Job(run + ["idle", "ct"])
         check(j.said(b"@ready"), "it did not start")
-        time.sleep(0.1)
+        check(j.until(lambda: waits(j), 3), "the wait edits")
+        during = j.mode()
         os.kill(j.pid, signal.SIGKILL)
         check(j.finish(8) == -signal.SIGKILL, "it ended with %s" % j.code)
-        check(j.mode()[:4] == j.before[:4], "after it the terminal has " + differ(j.mode(), j.before))
+        check(j.mode() == during, "after it the terminal has " + differ(j.mode(), during))
         return bad
+    elif name == "less":                       # PROGRAM | less: that saves the mode after its first input and sets one of its own, which a program that only writes or waits leaves alone
+        j = Job(["sh", "-c", '"$@" | %s -I -c "$PAGER_1440" %s' % (sys.executable, arg), "sh"] + run + (["idle", "pw"] if arg == "wait" else ["writer", "a"]))
+        check(j.finish(8) == 0 and b"<kept>" in j.out, "it ended with %s, or changed the pager's mode" % j.code)
     elif name == "kill":                       # a signal without a handler, after a look
         j = Job(run + ["idle", "cl"])
         check(j.said(b"@ready"), "it did not start")
@@ -389,7 +422,8 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
-CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("reattach", ""), ("kill", "wait")]
+CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("reattach", ""), ("kill", "wait")]
+CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "read", "getch")]   # behind a pipe a wait waits for keys once the program asked for them
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 

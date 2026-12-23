@@ -110,7 +110,10 @@ bool set_claim(tt_console_tty *t, uint32_t pid, uint32_t what)
  * ahead is not shown without ENABLE_ECHO_INPUT, and Ctrl+C is a key without ENABLE_PROCESSED_INPUT */
 bool plain(tt_console_shm *s, uint32_t what)
 {
-    if (what < TT_TTY_ASK && __atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE)) return true;
+    /* on Windows a wait neither edits nor echoes. Behind a pipe it is raw only for a program that asked for keys: less saves the
+     * mode after its first input, and would leave the shell in ours */
+    const uint32_t others = __atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE);
+    if (others && what < (others == TT_TTY_PIPE ? TT_TTY_WATCH_KEYS : TT_TTY_ASK)) return true;
     const DWORD all = PROCESSED_INPUT | LINE_INPUT | ECHO_INPUT;
     return what == TT_TTY_NONE && (__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & all) == all;
 }
@@ -121,7 +124,7 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
     if (what && what != TT_TTY_ASK) t->c_cc[VSUSP] = _POSIX_VDISABLE;   /* Ctrl+Z is a character, the end of input */
     /* the terminal edits the line. Not what is typed ahead without echo: whether that is shown is decided by the read that
      * takes it (sweep158 echo.typed_ahead.echo_off_while_typing.*) */
-    if (what == TT_TTY_LINE || (what < TT_TTY_WATCH_KEYS && (mode & LINE_INPUT) && (mode & ECHO_INPUT))) {
+    if (what == TT_TTY_LINE || (!what && (mode & LINE_INPUT) && (mode & ECHO_INPUT))) {
         t->c_lflag |= ICANON | ECHO;
         t->c_iflag |= ICRNL;
         if (what == TT_TTY_LINE) t->c_cc[VEOF] = _POSIX_VDISABLE;        /* Ctrl+D is a character (sweep165 console.line_read.*) */
@@ -310,8 +313,8 @@ bool tt_tty_edits(bool keys)
 {
     tt_console_shm *s = console();
     if (!s) return false;
-    if (__atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE)) return may_look(s);
-    return !keys && !(~__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & (LINE_INPUT | ECHO_INPUT));
+    const uint32_t others = __atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE);
+    return others == TT_TTY_PIPE ? !keys : others && may_look(s);
 }
 /* does another process of the console read the terminal? What is typed is for that read */
 bool tt_tty_others(void) { tt_console_shm *s = console(); return s && claimed(&s->tty, (uint32_t)self) >= TT_TTY_ASK; }

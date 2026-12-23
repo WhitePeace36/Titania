@@ -683,12 +683,18 @@ static int jobs(const char *what, const char *arg)
         say("go\n", "");
         ask("ready");
         for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1000;) look();
-    } else if (!strcmp(what, "keys")) {        /* waits, then reads the key. The wait is its first call, or comes after a look, or after a line and a look */
+    } else if (!strcmp(what, "keys")) {        /* waits, then reads the key. The wait is its first call, or comes after a line, or after what arg says */
+        BOOL wait = TRUE;
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
-        if (*arg == 't') { read_line("line"); FlushConsoleInputBuffer(in); }
+        if (!strcmp(arg, "text") || !strcmp(arg, "line")) { read_line("line"); FlushConsoleInputBuffer(in); }
         say("go\n", "");
-        if (*arg) CHECK(GetNumberOfConsoleInputEvents(in, &n) && !n);
-        for (WCHAR c = 0; c != 'q' && WaitForSingleObject(in, 5000) == WAIT_OBJECT_0 && ReadConsoleInputW(in, rec, 16, &n);)
+        if (!strcmp(arg, "text") || !strcmp(arg, "look")) CHECK(GetNumberOfConsoleInputEvents(in, &n) && !n);
+        if (!strcmp(arg, "peek")) CHECK(PeekConsoleInputW(in, rec, 1, &n) && !n);
+        if (!strcmp(arg, "kbhit")) CHECK(!_kbhit());
+        if (!strcmp(arg, "mode")) CHECK(SetConsoleMode(in, P));
+        if (!strcmp(arg, "read")) wait = FALSE;
+        if (!strcmp(arg, "getch")) { m = (DWORD)_getch(); sprintf(b, "[%lx:%lx]", m, m); say("%s\n", b); }
+        for (WCHAR c = 0; c != 'q' && (!wait || WaitForSingleObject(in, 5000) == WAIT_OBJECT_0) && ReadConsoleInputW(in, rec, 16, &n); wait = TRUE)
             for (DWORD i = 0; i < n; i++) {
                 const KEY_EVENT_RECORD *k = &rec[i].Event.KeyEvent;
                 if (rec[i].EventType != KEY_EVENT || !k->bKeyDown) continue;

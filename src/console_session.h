@@ -31,7 +31,8 @@ struct tt_console_tty {
     uint32_t others;           /* atomic: TT_TTY_ALONE... */
     uint32_t looked;           /* atomic: CLOCK_MONOTONIC ms, the last look that changed the mode for a moment */
 };
-/* the strongest one sets the mode. WATCH waits for input and leaves it there, for a program that reads text; WATCH_KEYS too, for any other; ASK waits for the terminal's own answer: none up
+/* the strongest one sets the mode. WATCH waits for input and leaves it there, WATCH_KEYS too, in a program that
+ * asked for keys; ASK waits for the terminal's own answer: none up
  * to it reads a program's input */
 enum : uint32_t { TT_TTY_NONE, TT_TTY_WATCH, TT_TTY_WATCH_KEYS, TT_TTY_ASK, TT_TTY_KEYS, TT_TTY_LINE };
 /* do other programs use the terminal meanwhile: those that the output goes to (PROGRAM | less), or a script that goes on because

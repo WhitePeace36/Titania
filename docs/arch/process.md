@@ -307,25 +307,25 @@ line, and the rest of the bytes of a character that did not fit (`mb_rem`).
 shared memory what it does with the terminal (line read, key read, wait), and the mode follows from these notes and
 `SetConsoleMode`; no process restores what it found. A look at the input (`PeekConsoleInput`, a wait with timeout 0)
 leaves the mode as it was: the terminal goes to non-canonical mode only for the moment in which its bytes are counted, at
-most every 10 ms. A wait is raw, because Backspace, Ctrl+D, U, W and S are keys for a program that reads keys. Only when
-the program has read text (`ReadFile`, `ReadConsole`) and never asked for keys (`ReadConsoleInput`, `PeekConsoleInput`,
-`GetNumberOfConsoleInputEvents`, `_getch`, `_kbhit`), a wait with `ENABLE_LINE_INPUT` and `ENABLE_ECHO_INPUT` looks every
-50 ms and takes only Ctrl+Z from the terminal's mode. Between two looks without a wait the terminal still edits and
-echoes. Other programs use the terminal as well, so where one runs beside the console (`PROGRAM | less`; a script that
-goes on when the first process of the console has left it, by its end or `FreeConsole`, while its child lives) only a read
-changes the mode. A wait there looks every 50 ms in every mode, or, after the first process left, sees whole lines only
-while `ENABLE_LINE_INPUT` is on. Different from Windows: Backspace does not take back characters that were typed before
-such a look. What is typed in raw mode is shown by the read that takes it, as conhost does; counters in the shared memory
-say which bytes the terminal showed already, and `TITANIA_TEST_TTY_WAIT` (with `TITANIA_TEST_HOOKS=1`) makes the moment
-between a change and the count longer. The last process puts the user's mode back, and so does the process a job control
-shell waits for, and `SIGTSTP` before it stops. `tt_console_exit()` does it; every way out calls it that this process
-takes itself: the normal exit, `__fastfail`, a crash, `abort`, the debugger's end, and the signals of `tt_tty_signals`. A
-new `_exit` or `SIGKILL` on itself needs that call too, in `seh.cpp` as well as in `seh32.cpp`. `SIGKILL` from outside
-(also `TerminateProcess` from another process) runs nothing: after a read of keys or a raw wait, the next change by a
-process of the console puts the mode back, and without one the terminal keeps the raw mode. The same holds for a fault
-handler that faults in itself (`tt_sig_last_words`), which can call nothing. `SIGCONT` sets the console's mode again.
-Ctrl+D is character 4 of the line, as on Windows; only a closed terminal ends the input. Which descriptor a console handle
-has (0 input, 1 and 2 output) is its role; a child's inherited handle keeps it.
+most every 10 ms. A wait is raw: on Windows only a read of text edits and echoes. Between two looks without a wait the
+terminal still edits and echoes. Other programs use the terminal as well. Behind a pipe (`PROGRAM | less`) a wait is raw
+only when the program has asked for keys (`ReadConsoleInput`, `PeekConsoleInput`, `GetNumberOfConsoleInputEvents`,
+`_getch`, `_kbhit`, or a mode without `ENABLE_LINE_INPUT`); otherwise it keeps the terminal's mode and looks every 50 ms.
+The limit of that: a program behind a pipe whose very first call is a wait loses a Backspace or Ctrl+U typed there,
+because `less` saves the terminal's mode after its first input and would leave the shell in a raw one. Where a script goes
+on when the first process of the console has left it, by its end or `FreeConsole`, while its child lives, only a read
+changes the mode, and a wait sees whole lines only while `ENABLE_LINE_INPUT` is on. Different from Windows: Backspace does
+not take back characters that were typed before such a look. What is typed in raw mode is shown by the read that takes it,
+as conhost does; counters in the shared memory say which bytes the terminal showed already, and `TITANIA_TEST_TTY_WAIT`
+(with `TITANIA_TEST_HOOKS=1`) makes the moment between a change and the count longer. The last process puts the user's
+mode back, and so does the process a job control shell waits for, and `SIGTSTP` before it stops. `tt_console_exit()` does
+it; every way out calls it that this process takes itself: the normal exit, `__fastfail`, a crash, `abort`, the debugger's
+end, and the signals of `tt_tty_signals`. A new `_exit` or `SIGKILL` on itself needs that call too, in `seh.cpp` as well
+as in `seh32.cpp`. `SIGKILL` from outside (also `TerminateProcess` from another process) runs nothing: after a read of
+keys or a raw wait, the next change by a process of the console puts the mode back, and without one the terminal keeps the
+raw mode. The same holds for a fault handler that faults in itself (`tt_sig_last_words`), which can call nothing.
+`SIGCONT` sets the console's mode again. Ctrl+D is character 4 of the line, as on Windows; only a closed terminal ends the
+input. Which descriptor a console handle has (0 input, 1 and 2 output) is its role; a child's inherited handle keeps it.
 
 ## Structured exception handling (`src/seh.cpp`, `src/seh_asm.S`)
 

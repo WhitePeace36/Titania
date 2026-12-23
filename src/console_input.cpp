@@ -514,10 +514,7 @@ void window_event_if_resized()
 /* this process's one use of the terminal: a read, watch_main or console_output.cpp's query_cursor */
 bool fd0_busy = false;
 tt_thread *fd0_thread;                         /* the program's thread that reads it */
-/* What the program asked for so far. On Windows only a read of text edits and echoes, never a wait. So the terminal does that in
- * the waits of a program that reads text and no keys alone (bug: the first key was lost when the first call was a wait) */
-bool reads_keys = false, reads_text = false;
-bool wait_edits() { return reads_text && !reads_keys; }
+bool reads_keys = false;                       /* the program asked for keys once (tt_tty_claim: a wait behind a pipe) */
 bool fd0_watch = false;                        /* it is watch_main, which gives way to a program's read */
 /* A read that waits. What arrives goes to the oldest one that can use it, before the call that brought it returns, as conhost
  * does it inside WriteConsoleInput: a later read, or a look at the queue, never gets in first (sweep133/135 con.waiting_in_*). */
@@ -647,7 +644,7 @@ bool pump_locked(Read *r)
 /* r's data, waiting for it. qlock held (not across the wait). false: *err */
 bool read_wait(Read &r, DWORD *err)
 {
-    (r.text ? reads_text : reads_keys) = true;   /* (also when the input is here already) */
+    if (!r.text) reads_keys = true;
     if (r.attempt()) return true;
     tt_sio_on on(r.obj);
     r.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -696,11 +693,12 @@ void *watch_main(void *)
                     look = true;
                     if (is_pcon()) pf[1].fd = tt_pcon_in_fd();
                     fd0_busy = fd0_watch = true;
-                    tt_tty_claim(wait_edits() ? TT_TTY_WATCH : TT_TTY_WATCH_KEYS);
-                    /* a terminal that edits tells of a line only when it is finished, but it keeps the user's mode, also after SIGKILL.
+                    const bool keys = reads_keys || !(tt_console_input_mode() & ENABLE_LINE_INPUT);
+                    tt_tty_claim(keys ? TT_TTY_WATCH_KEYS : TT_TTY_WATCH);
+                    /* a terminal that edits (tt_tty_edits) tells of a line only when it is finished.
                      * 1000: another process may change the console's mode.
                      * shortcut: Backspace does not take back what was typed before a look; a mode of its own would, for the price of that */
-                    if (!is_pcon()) ms = tt_tty_edits(!wait_edits()) ? 50 : 1000;
+                    if (!is_pcon()) ms = tt_tty_edits(keys) ? 50 : 1000;
                 }
             }
         }
