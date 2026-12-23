@@ -117,6 +117,13 @@ static void test_timewait_relisten(void)
     closesocket(act);
 }
 
+/* until n bytes are there: only what a receive finds waiting marks its pages */
+static void wait_queued(SOCKET s, u_long n)
+{
+    u_long have = 0;
+    for (int i = 0; i < 2000 && !ioctlsocket(s, FIONREAD, &have) && have < n; i++) Sleep(1);
+    CHECK(have == n, "%lu of %lu bytes queued", have, n);
+}
 static void test_write_watch_recv(void)
 {
     const SIZE_T sz = 0x10000;
@@ -185,17 +192,19 @@ static void test_write_watch_recv(void)
     CHECK(cnt == 1 && pages[0] == base, "expected only pre-dirty page 0, got cnt=%Iu", cnt);
     CloseHandle(ov.hEvent);
 
-    /* 3. Synchronous recv() and recvfrom() into clean page 0 must not trigger write watch. */
+    /* 3. Synchronous recv() and recvfrom() of waiting data count as writes to the page (Win11 26100: this test there, sweep202). */
     CHECK(send(src, "sync1", 5, 0) == 5, "send sync1");
+    wait_queued(dst, 5);
     CHECK(recv(dst, base, 5, 0) == 5 && memcmp(base, "sync1", 5) == 0, "sync recv");
     cnt = 64;
-    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 1 && pages[0] == base,
           "sync recv dirty cnt=%Iu", cnt);
 
     CHECK(send(src, "sync2", 5, 0) == 5, "send sync2");
+    wait_queued(dst, 5);
     CHECK(recvfrom(dst, base + 0x3000, 5, 0, NULL, NULL) == 5 && memcmp(base + 0x3000, "sync2", 5) == 0, "sync recvfrom");
     cnt = 64;
-    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 1 && pages[0] == base + 0x3000,
           "sync recvfrom dirty cnt=%Iu", cnt);
 
     /* 4. Subsequent user write to page 0 MUST still trigger write watch (WP re-armed). */

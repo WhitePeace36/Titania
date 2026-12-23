@@ -1154,7 +1154,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
     for (;;) {   /* MSG_WAITALL on a blocking stream: until full, closed or failed */
         iovec v = { b + got, want - got };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
-        ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
+        ssize_t k = do_recvmsg(r, &m, host_rflags(flags));
         if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
             static unsigned recv_n[64];
             int e = errno;
@@ -1195,7 +1195,7 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
         iovec v = { b + got, want - got };
         memset(&m, 0, sizeof m);
         m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
-        ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
+        ssize_t k = do_recvmsg(r, &m, host_rflags(flags));
         if (k < 0) { if (got) break; return fail(); }
         if (a && alen && m.msg_namelen) addr_out(&ss, m.msg_namelen, a, alen);
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
@@ -2603,14 +2603,13 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
     if (!flags || !user_writable(flags, sizeof *flags)) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    int hf_raw = host_rflags((int)*flags);
-    int hf = hf_raw & ~MSG_WAITALL;
+    int hf = host_rflags((int)*flags);
     if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && (dup_unbound_check(h) || (r.s->state == ST_FRESH && unbound(r.s, r.fd)))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
     if (ov && !r.s->sync_io)
-        return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf_raw, from, fromlen, nullptr, ov, cb, recvd, flags));
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd, flags));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v; if (!v.set(r.s, bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
@@ -2682,10 +2681,9 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     if (ms.Control.len && (!ms.Control.buf || !user_writable(ms.Control.buf, ms.Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     void *name = r.s->type == SOCK_STREAM ? nullptr : ms.name;   /* stream sockets ignore name, like WSARecvFrom */
     int *namelen = name ? &m->namelen : nullptr;
-    int hf_raw = host_rflags((int)ms.dwFlags);
-    int hf = hf_raw & ~MSG_WAITALL;
+    int hf = host_rflags((int)ms.dwFlags);
     if (ov && !r.s->sync_io)
-        return wsa_ok(submit_recv_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, hf_raw, name, namelen, m, ov, cb, recvd));
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, hf, name, namelen, m, ov, cb, recvd));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     /* (the WSAMSG is program memory another thread may change: snapshotted once above into ms) */
     iov_list v; if (!v.set(r.s, ms.lpBuffers, ms.dwBufferCount)) return SOCKET_ERROR;

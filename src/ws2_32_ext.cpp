@@ -364,7 +364,7 @@ static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
     if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
-    ssize_t k = do_recvmsg(r, &m, host_rflags(*flags) & ~MSG_WAITALL);
+    ssize_t k = do_recvmsg(r, &m, host_rflags(*flags));
     if (k < 0) return fail();
     *flags = (m.msg_flags & MSG_TRUNC) ? 0x8000 /* MSG_PARTIAL */ : 0;
     return (int)k;

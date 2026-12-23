@@ -259,6 +259,8 @@ static void test_ws2_cow_bss_recv(void)
         CHECK(make_tcp_pair(&ms, &mc), "make_tcp_pair for mixed WriteWatch + .bss WSARecv");
         if (ms != INVALID_SOCKET) {
             CHECK(send_all_bytes(ms, pat, 12288), "send 12288B for mixed WW+.bss WSARecv");
+            u_long have = 0;   /* only what a receive finds waiting marks its pages */
+            for (int i = 0; i < 2000 && !ioctlsocket(mc, FIONREAD, &have) && have < 12288; i++) Sleep(1);
             int total = 0;
             while (total < 12288) {
                 WSABUF wbs[2];
@@ -287,7 +289,7 @@ static void test_ws2_cow_bss_recv(void)
             UINT wr = GetWriteWatch(0, ww, 8192, waddrs, &wcnt, &wgran);
             CHECK(total == 12288 && memcmp(ww, pat, 4096) == 0 && memcmp(g_bss_mixed_ww, pat + 4096, 8192) == 0,
                   "mixed WW+.bss WSARecv exact 12288B match (total=%d)", total);
-            CHECK(wr == 0 && wcnt == 0, "mixed WW+.bss WSARecv kept WriteWatch clean (wr=%u cnt=%lu)",
+            CHECK(wr == 0 && wcnt == 1 && waddrs[0] == ww, "mixed WW+.bss WSARecv marks the written page (Win11 26100: this test there) (wr=%u cnt=%lu)",
                   wr, (unsigned long)wcnt);
             closesocket(mc);
             closesocket(ms);

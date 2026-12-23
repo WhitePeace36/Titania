@@ -86,7 +86,11 @@ static inline ssize_t recvmsg_eintr_cow(int fd, msghdr *m, int flags, bool pre_c
     return r;
 }
 
-static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags, bool pre_cow = false)
+/* GetWriteWatch and socket receives (Win11 26100): what the call finds waiting is copied for the calling thread, and the pages
+ * count as written, like ReadFile's (sweep202 buffer.write_watch.recv). What arrives while a call waits or is pending does not
+ * mark them (Wine's sock.c test_write_watch, recorded). at_once: the first kind. MSG_WAITALL is not recorded and stays with
+ * the second (tests/test_hunt6_ws2_ntio_gdi_1438.c). */
+static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags, bool pre_cow, bool at_once)
 {
     if (!m || !m->msg_iov || !m->msg_iovlen || !tt_write_watch_overlaps_iov(m->msg_iov, m->msg_iovlen)) {
         return recvmsg_eintr_cow(fd, m, flags, pre_cow);
@@ -109,6 +113,7 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
         if (!ww_range_writable(m->msg_iov[i].iov_base, chunk)) { errno = EFAULT; return -1; }
         check_rem -= chunk;
     }
+    if (at_once) return recvmsg_eintr_cow(fd, m, flags, pre_cow);
     char stk[4096];
     if (total > sizeof stk && (flags & MSG_DONTWAIT)) {
         pollfd pf = { fd, (short)(POLLIN | ((flags & MSG_OOB) ? POLLPRI : 0)), 0 };
@@ -147,13 +152,13 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
     }
     return r;
 }
-static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags, bool pre_cow = false)
+static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags, bool pre_cow = false, bool at_once = false)
 {
     if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         if (!m || !m->msg_iov || !m->msg_iovlen || (m->msg_iovlen == 1 && !ww_may_overlap(m->msg_iov[0].iov_base, m->msg_iov[0].iov_len))) {
             return recvmsg_eintr_cow(fd, m, flags, pre_cow);
         }
-        return recvmsg_no_ww_slow(fd, m, flags, pre_cow);
+        return recvmsg_no_ww_slow(fd, m, flags, pre_cow, at_once);
     }
     return recvmsg_eintr_cow(fd, m, flags, pre_cow);
 }
@@ -162,7 +167,7 @@ static inline ssize_t recv_no_ww(int fd, void *buf, size_t len, int flags)
     if (__builtin_expect(ww_may_overlap(buf, len), 0)) {
         iovec iv = { buf, len };
         msghdr m = {}; m.msg_iov = &iv; m.msg_iovlen = 1;
-        return recvmsg_no_ww_slow(fd, &m, flags);
+        return recvmsg_no_ww_slow(fd, &m, flags, false, false);
     }
     ssize_t r;
     do r = recv(fd, buf, len, flags); while (r < 0 && errno == EINTR);
@@ -2328,7 +2333,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         ssize_t r;
         bool pre_cow = !(flags & MSG_PEEK);
         for (;;) {
-            do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
+            do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow, !(flags & MSG_WAITALL)); while (r < 0 && errno == EINTR);
             pre_cow = false;
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
@@ -2518,7 +2523,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             ssize_t r;
             bool pre_cow = (s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
             for (;;) {
-                do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
+                do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow, !(flags & MSG_WAITALL)); while (r < 0 && errno == EINTR);
                 pre_cow = false;
                 if (r >= 0) break;
                 int u = udp_icmp_recv(s, fd, errno);
@@ -3426,9 +3431,11 @@ void tt_sock_apc_kick(tt_thread *t)
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_SOCKWAKE);
 }
-/* blocking or non-blocking receive into an iovec list */
+/* blocking or non-blocking receive into an iovec list. MSG_WAITALL: what comes first, as without it; the caller goes on */
 ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool force_block)
 {
+    bool at_once = !(flags & MSG_WAITALL);   /* (recvmsg_no_ww_slow) */
+    flags &= ~MSG_WAITALL;
     if (!stream_require_connected(r.s, r.fd)) { errno = ENOTCONN; return -1; }
     if (r.s->type == SOCK_STREAM) {
         if (flags & MSG_OOB) {
@@ -3481,6 +3488,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
             errno = EAGAIN;
             return -1;
         }
+        at_once = false;
         int64_t end = r.s->rcv_ms ? mono_ns() + (int64_t)r.s->rcv_ms * 1000000LL : 0;
         tt::SyncIo sio(r.s->sync_io);
         sio.begin();
@@ -3515,13 +3523,14 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
     bool pre_cow = (r.s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
     bool gave_up = false;
     for (;;) {
-        n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT, pre_cow);
+        n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT, pre_cow, at_once);
         pre_cow = false;
         if (n >= 0) break;
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
         if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; break; }
+        at_once = false;
     }
     if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
     int e = errno;
