@@ -450,6 +450,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     HANDLE h = alloc_user_handle_locked(free_obj, (uint8_t)(inherit ? 1u : 0u), mapped | (access & 0x01000000u));
     if (!h) { user_objects[free_obj].used = false; user_object_sds[free_obj].clear(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (desktop && free_obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
+    if (!desktop) tt_set_last_error(0);   /* sweep182, q1440.sacl.CreateWindowStationW.*; CreateDesktopW keeps it */
     return h;
 }
 }

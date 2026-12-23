@@ -1124,7 +1124,7 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
         h = create ? tt_handle_alloc_sa(o, sa) : tt_handle_alloc(o);
     }
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    tt_set_last_error(0);
+    if (!create || !sa) tt_set_last_error(0);   /* CreatePrivateNamespaceW with attributes keeps it (sweep182, q1440.sacl.CreatePrivateNamespaceW.*; without: not recorded) */
     return h;
 }
 }
