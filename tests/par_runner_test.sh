@@ -219,6 +219,8 @@ for c in "" --version; do
     timeout -k 2 5 sh tests/sandbox.sh ${c:+"$c"} >/dev/null 2>"$D/w-err"; rc=$?
     ck "sandbox.sh with '$c' for COMMAND: refused" '[ $rc = 125 ] && grep -qF "sandbox.sh: no COMMAND: '"'$c'"'" "$D/w-err"' || cat "$D/w-err"
 done
+icmp='import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)'
+ck "sandbox.sh: a program may send ICMP echo requests, as on the host" '! unshare -Urmn mount -t tmpfs tmpfs /tmp 2>/dev/null || timeout -k 2 5 sh tests/sandbox.sh python3 -I -c "$icmp"'
 cp "$D/nomount/unshare" "$D/nomount/bwrap"   # (without mounts of its own, which would hide this /tmp)
 PATH=$D/nomount:$PATH timeout -k 2 5 sh tests/sandbox.sh true; rc=$?
 ck "sandbox.sh: a sandbox that cannot be made is 125, not the command's exit code" '[ $rc = 125 ]'
