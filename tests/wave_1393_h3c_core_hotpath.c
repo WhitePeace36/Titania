@@ -238,7 +238,8 @@ static void test_heap_and_cpuex(void)
         void *veh = AddVectoredExceptionHandler(1, cpuex_av_veh);
         g_cpuex_exc_code = 0;
         if (setjmp(g_cpuex_jmp) == 0) pRtl(NULL);
-        CHECK(g_cpuex_exc_code == STATUS_ACCESS_VIOLATION, "RtlGetCurrentProcessorNumberEx(NULL) -> STATUS_ACCESS_VIOLATION");
+        /* (x86: no exception, q1440.procnum.RtlGetCurrentProcessorNumberEx.null) */
+        CHECK(g_cpuex_exc_code == (sizeof(void *) == 8 ? STATUS_ACCESS_VIOLATION : 0), "RtlGetCurrentProcessorNumberEx(NULL) -> STATUS_ACCESS_VIOLATION");
         void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
         if (ro) {
             g_cpuex_exc_code = 0;
