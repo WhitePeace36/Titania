@@ -610,20 +610,10 @@ static WINAPI void tt_SwitchToFiber(void *target)
     /* at the end of the stack: the overflow comes now, while the TEB still describes the stack we are on (bug: a push
      * of tt_fiber_switch that reached the guard found the other fiber's bounds there: a fatal host fault) */
     (void)*((volatile char *)__builtin_frame_address(0) - 1024);
-    from->stack_base = TEB_FIELD(void *, TEB_StackBase); from->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
-    from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
     from->fls = tt_fls_swap(to->fls);
     to->fls = NULL;
     from->actctx = tt_actctx_fiber_switch(to->actctx);
-    TEB_FIELD(void *, TEB_StackBase) = to->stack_base; TEB_FIELD(void *, TEB_StackLimit) = to->stack_limit;
-    TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
     tt_thread *t = tt_current();
-    t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
-    from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
-    t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
-    from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
-    TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
-    TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
     from->seh_state = tt_seh_fiber_swap(to->seh_state);
     to->seh_state = NULL;
 #ifndef __x86_64__   /* each fiber has its own SEH chain */
@@ -682,6 +672,18 @@ static WINAPI void tt_SwitchToFiber(void *target)
         pthread_mutex_unlock(&conv_fiber_lock);
     }
 #endif
+    /* the stack last, after every call but tt_fiber_switch itself (bug: tt_seh_fiber_swap, whose frame is larger than what
+     * was touched above, reached the guard with the other fiber's bounds in the TEB: a fatal host fault) */
+    from->stack_base = TEB_FIELD(void *, TEB_StackBase); from->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
+    from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
+    TEB_FIELD(void *, TEB_StackBase) = to->stack_base; TEB_FIELD(void *, TEB_StackLimit) = to->stack_limit;
+    TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
+    t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
+    from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
+    t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
+    from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
+    TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
+    TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
     tt_fiber_switch(&from->rsp, to->rsp, (from->flags & 1u) ? from->fx : nullptr, (to->flags & 1u) ? to->fx : nullptr);
 #ifdef __x86_64__
     tt_thread *resumed = tt_current();
