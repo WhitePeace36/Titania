@@ -4278,6 +4278,7 @@ run "test_ww_answers_1440 break (DebugBreak of kernel32 and kernelbase, DbgBreak
 run "test_ww_answers_1440 debugger (hardware breakpoints a debugger sets at CREATE_PROCESS, the first DLL, a string, a new thread and DebugBreak hit; set at a later DLL or the first breakpoint they are gone)" "WW ANSWERS debugger OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe debugger"
 run "test_tokens_1440 write (35 rows of sweep168: what restricted and write-restricted tokens may do with keys and files; a child process, NtFilterToken)" "TOKENS write OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe write
 run "test_tokens_1440 delete (the folder gives DELETE of a file whose own DACL refuses it)" "TOKENS delete OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe delete
+run "test_tokens_1440 create (NtCreateToken and NtCreateTokenEx without SeCreateTokenPrivilege)" "TOKENS create OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe create
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

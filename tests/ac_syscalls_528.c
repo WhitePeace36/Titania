@@ -396,10 +396,10 @@ static void test_guard_tokens(void)
     BYTE *edge = rw_guard + 4096 - 4;
     DWORD one = 1; memcpy(edge, &one, 4);
     arm_guard(rw_guard + 4096);
-    CHECKX(ct(&out, TOKEN_ALL_ACCESS, NULL, 1, NULL, NULL, &user, edge, NULL, NULL, &pg, NULL, NULL), ST_GUARD);
+    CHECKX(ct(&out, TOKEN_ALL_ACCESS, NULL, 1, NULL, NULL, &user, edge, NULL, NULL, &pg, NULL, NULL), sizeof(void *) == 8 ? ST_PRIVILEGE_NOT_HELD : ST_GUARD);   /* no SeCreateTokenPrivilege; WOW64 reads the groups first (own-tests, Windows 11) */
     arm_guard(rw_guard + 4096);
-    CHECKX(ct(&out, TOKEN_ALL_ACCESS, NULL, 1, NULL, NULL, &user, NULL, edge, NULL, &pg, NULL, NULL), ST_GUARD);   /* privileges */
-    CHECKX(ct(&out, TOKEN_ALL_ACCESS, NULL, 1, NULL, NULL, &user, (const void *)(ULONG_PTR)0x1000, NULL, NULL, &pg, NULL, NULL), ST_AV);
+    CHECKX(ct(&out, TOKEN_ALL_ACCESS, NULL, 1, NULL, NULL, &user, NULL, edge, NULL, &pg, NULL, NULL), ST_PRIVILEGE_NOT_HELD);   /* privileges */
+    CHECKX(ct(&out, TOKEN_ALL_ACCESS, NULL, 1, NULL, NULL, &user, (const void *)(ULONG_PTR)0x1000, NULL, NULL, &pg, NULL, NULL), sizeof(void *) == 8 ? ST_PRIVILEGE_NOT_HELD : ST_AV);
 }
 
 static void test_guard_ports(void)

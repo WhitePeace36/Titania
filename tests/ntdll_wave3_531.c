@@ -877,16 +877,16 @@ static void test_security(void)
     TOKEN_SOURCE tsrc = { "Wave3Src", { 1, 0 } };
     ULONG mpol = 1;
     HANDLE new_tok = NULL;
+    /* STATUS_PRIVILEGE_NOT_HELD, whatever the policy is (own-tests, Windows 11: no SeCreateTokenPrivilege) */
     CHECKX(f_ctex(&new_tok, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth_id, &exp_time, &tuser,
-                  NULL, NULL, NULL, NULL, NULL, &mpol, NULL, &tpg, NULL, &tsrc), ST_SUCCESS);
-    CHECK(new_tok != NULL);
-    CloseHandle(new_tok);
+                  NULL, NULL, NULL, NULL, NULL, &mpol, NULL, &tpg, NULL, &tsrc), ST_PRIVILEGE_NOT_HELD);
+    CHECK(new_tok == NULL);
     ULONG bad_mpol = 0x4; /* bit 2 is outside TOKEN_MANDATORY_POLICY_VALID_MASK (0x3) */
     CHECKX(f_ctex(&new_tok, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth_id, &exp_time, &tuser,
-                  NULL, NULL, NULL, NULL, NULL, &bad_mpol, NULL, &tpg, NULL, &tsrc), ST_INVALID_PARAMETER);
+                  NULL, NULL, NULL, NULL, NULL, &bad_mpol, NULL, &tpg, NULL, &tsrc), ST_PRIVILEGE_NOT_HELD);
     arm_guard(guard_page);
     CHECKX(f_ctex(&new_tok, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth_id, &exp_time, &tuser,
-                  NULL, NULL, NULL, NULL, NULL, guard_page, NULL, &tpg, NULL, &tsrc), ST_GUARD);
+                  NULL, NULL, NULL, NULL, NULL, guard_page, NULL, &tpg, NULL, &tsrc), ST_PRIVILEGE_NOT_HELD);
 
     /* NtFilterTokenEx */
     HANDLE ftok = NULL;

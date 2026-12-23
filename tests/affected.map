@@ -10042,4 +10042,5 @@ src/security_access.cpp        ^test_tokens_1440\b
 src/security.cpp               ^test_tokens_1440\b
 src/security_objects.cpp       ^test_tokens_1440\b
 src/security_internal.h        ^test_tokens_1440\b
+src/ntdll_sec_syscalls.cpp     ^test_tokens_1440\b
 tests/test_tokens_1440.c       ^test_tokens_1440\b

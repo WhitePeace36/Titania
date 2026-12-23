@@ -311,11 +311,7 @@ static WINAPI NTSTATUS_S tt_NtCreateTokenEx(HANDLE *out, DWORD access, const voi
     if (!probe_sec_attrs_info_read(user_attrs, &pst)) return (NTSTATUS_S)pst;
     if (!probe_sec_attrs_info_read(dev_attrs, &pst)) return (NTSTATUS_S)pst;
     if (!probe_tok_groups_read(dev_groups, &pst)) return (NTSTATUS_S)pst;
-    if (mandatory_policy) {
-        ULONG pol = 0;
-        if (!tt_probe_read_val((const ULONG *)mandatory_policy, &pol, &pst)) return (NTSTATUS_S)pst;
-        if (pol & ~0x3u /* TOKEN_MANDATORY_POLICY_VALID_MASK */) return ST_INVALID_PARAMETER;
-    }
+    (void)mandatory_policy;   /* Windows asks for the privilege before it reads it */
     return nt_create_token_impl(out, access, oa, token_type, auth_id, expire, user, groups, privs,
                                 owner, primary_group, default_dacl, source);
 }
