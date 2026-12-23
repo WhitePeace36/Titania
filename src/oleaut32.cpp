@@ -1178,6 +1178,16 @@ static bool sa_cells_ok(const SaCells &c)
     size_t bytes = 0;
     return c.pv && c.n && c.cb && c.bytes(&bytes) && tt_mem_writable(c.pv, bytes);
 }
+static void sa_clear_variant(VARIANT *v)
+{
+    if (v->vt < VT_BSTR) v->vt = VT_EMPTY;   /* a number: what VariantClear does, without the call */
+    else if (!vt_calls(v->vt) || (v->vt & VT_ARRAY)) tt_VariantClear(v);   /* in place: the array in it has a mark of its own, and stays when Release does not come back */
+    else {
+        VARIANT old = *v;
+        v->vt = VT_EMPTY;   /* first, as Windows does */
+        tt_VariantClear(&old);
+    }
+}
 /* m: the caller's mark; the cells are another call's when it is lost. empty: no cell keeps a released object (the block stays the array's) */
 static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool empty = false)
 {
@@ -1206,15 +1216,9 @@ static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool emp
         if (c.cb < sizeof(VARIANT)) return;
         for (ULONG64 i = 0; i < c.n; i++) {
             VARIANT *v = (VARIANT *)c.pv + i;
-            if (v->vt < VT_BSTR) { v->vt = VT_EMPTY; continue; }   /* a number: what VariantClear does, without the call */
-            if (!vt_calls(v->vt)) { tt_VariantClear(v); continue; }
-            if (v->vt & VT_ARRAY) tt_VariantClear(v);   /* in place: the array in it has a mark of its own, and stays when Release does not come back */
-            else {
-                VARIANT old = *v;
-                v->vt = VT_EMPTY;   /* first, as Windows does */
-                tt_VariantClear(&old);
-            }
-            if (m && !m->own()) return;
+            const bool calls = vt_calls(v->vt);
+            sa_clear_variant(v);
+            if (calls && m && !m->own()) return;
         }
     }
 }
@@ -1642,7 +1646,7 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
     memcpy(cell, val, cb);
     return S_OK;
 }
-static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *out)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *out)
 {
     if (!psa) return E_INVALIDARG;
     ULONG64 off; void *pv = nullptr; DWORD cb = 0; USHORT feat = 0;
@@ -1652,9 +1656,10 @@ static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *ou
     uint8_t *cell = (uint8_t *)pv + off;
     if (feat & FADF_VARIANT) {
         if (!tt_mem_writable(out, sizeof(VARIANT)) || !tt_mem_readable(cell, sizeof(VARIANT))) return E_INVALIDARG;
+        const VARIANT c = *(VARIANT *)cell, *from = out == cell ? (VARIANT *)cell : &c;   /* read first: out can lie over the cell */
         if (out != cell) tt_VariantInit((VARIANT *)out);
-        if (!vt_calls(((VARIANT *)cell)->vt)) return tt_VariantCopy((VARIANT *)out, (VARIANT *)cell);
-        return psa->cLocks >= 0xFFFF ? sa_get_full(psa) : sa_variant_copy_held(psa, (VARIANT *)out, (VARIANT *)cell);
+        if (!vt_calls(c.vt)) return tt_VariantCopy((VARIANT *)out, from);
+        return psa->cLocks >= 0xFFFF ? sa_get_full(psa) : sa_variant_copy_held(psa, (VARIANT *)out, from);
     }
     if (feat & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
         IRecordInfo *ri = sa_rec(psa);
@@ -1702,8 +1707,10 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
     if (bytes && (src.pv || !src.ri) && !tt_mem_readable(src.pv, bytes)) return E_INVALIDARG;
     if (bytes && !tt_mem_writable(dst.pv, bytes)) return E_INVALIDARG;
     constexpr USHORT ifaces = FADF_UNKNOWN | FADF_DISPATCH;
-    const bool swap = !fresh && !src.ri && !(src.feat & (FADF_VARIANT | FADF_BSTR)) && (src.feat & ifaces) && (dst.feat & ifaces) && !(dst.feat & (FADF_RECORD | FADF_BSTR));
-    if (src.pv == dst.pv && !src.ri && !swap) return S_OK;   /* onto itself: clearing the target would take the source away */
+    const USHORT from = src.ri ? 0 : src.feat & FADF_VARIANT ? FADF_VARIANT : src.feat & FADF_BSTR ? FADF_BSTR : src.feat & ifaces ? ifaces : 0;
+    const USHORT to = dst.feat & FADF_RECORD ? 0 : dst.feat & FADF_BSTR ? FADF_BSTR : dst.feat & ifaces ? ifaces : dst.feat & FADF_VARIANT;
+    const bool swap = !fresh && from && from == to;   /* cell by cell, as Windows: the blocks can overlap */
+    if (src.pv == dst.pv && !src.ri && !(swap && from == ifaces)) return S_OK;   /* onto itself: clearing the target would take the source away */
     if (!fresh && !swap && !(src.ri && (dst.feat & FADF_RECORD))) sa_clear_cells(dst, nullptr, true);
     if (!n) return S_OK;
     if (src.ri) {
@@ -1714,14 +1721,16 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
             if (hr < 0) return hr;
         }
     } else if (src.feat & FADF_VARIANT) {
-        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst.pv + i; tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i); if (hr < 0) return hr; }
+        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst.pv + i; if (swap) sa_clear_variant(d); tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i); if (hr < 0) return hr; }
     } else if (src.feat & FADF_BSTR) {
         for (ULONG64 i = 0; i < n; i++) {
             BSTR s = ((BSTR *)src.pv)[i];
             BSTR *d = (BSTR *)dst.pv + i;
+            if (swap) tt_SysFreeString(*d);
             *d = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
             if (s && !*d) {   /* free our partial copy even when dst is not FADF_BSTR (sa_clear_cells skips it) */
-                while (i) { d = (BSTR *)dst.pv + --i; tt_SysFreeString(*d); *d = NULL; }
+                if (swap) sa_clear_cells(dst);
+                else while (i) { d = (BSTR *)dst.pv + --i; tt_SysFreeString(*d); *d = NULL; }
                 return E_OUTOFMEMORY;
             }
         }
@@ -1736,7 +1745,7 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
             if (old) variant_unk_release_ms(old);   /* one by one, after the new one's AddRef (Win11 26100) */
         }
     } else {
-        memcpy(dst.pv, src.pv, bytes);
+        memmove(dst.pv, src.pv, bytes);
     }
     return S_OK;
 }

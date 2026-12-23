@@ -212,9 +212,25 @@ static void cells(void)
                 CHECK(kind == 0 ? ((LONG *)arr->pvData)[i] == i + 1 : t && !wcscmp(t, L"1234" + i));
             }
         }
+        /* the last three cells over the first three: each moves down by one */
+        SAFEARRAY *low = NULL; CHECK(SafeArrayAllocDescriptor(1, &low) == S_OK); if (!low) return;
+        *low = *other; low->rgsabound[0].cElements = other->rgsabound[0].cElements = 3; other->pvData = (BYTE *)arr->pvData + arr->cbElements;
+        CHECK(SafeArrayCopyData(other, low) == S_OK);
+        for (int i = 0; i < 4; i++) {
+            int n = i < 3 ? i + 1 : 3; VARIANT *v = (VARIANT *)arr->pvData + i;
+            BSTR t = kind == 0 ? NULL : kind == 1 ? ((BSTR *)arr->pvData)[i] : V_VT(v) == VT_BSTR ? V_BSTR(v) : NULL;
+            CHECK(kind == 0 ? ((LONG *)arr->pvData)[i] == n + 1 : t && !wcscmp(t, L"1234" + n));
+        }
+        low->pvData = NULL; CHECK(SafeArrayDestroyDescriptor(low) == S_OK);
         other->pvData = NULL;
         CHECK(SafeArrayDestroyDescriptor(other) == S_OK && SafeArrayDestroy(arr) == S_OK);
     }
+    /* a result that begins in the middle of the cell */
+    arr = SafeArrayCreateVector(VT_VARIANT, 0, 4); CHECK(arr); if (!arr) return;
+    VARIANT num, *part = (VARIANT *)((BYTE *)arr->pvData + sizeof(VARIANT) + 8); V_VT(&num) = VT_I4; V_I4(&num) = 1440; ix = 1;
+    CHECK(SafeArrayPutElement(arr, &ix, &num) == S_OK && SafeArrayGetElement(arr, &ix, part) == S_OK && V_VT(part) == VT_I4 && V_I4(part) == 1440);
+    memset(arr->pvData, 0, 4 * sizeof(VARIANT));
+    CHECK(SafeArrayDestroy(arr) == S_OK);
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 
@@ -323,6 +339,14 @@ static void full(void)
 }
 /* what the methods find: PutElement's old object is in the cell in its Release, the new one in its AddRef (Win11 26100, sweep166) */
 static void seen(const char *w) { CHECK(arr->cLocks == 1 && ((IUnknown **)arr->pvData)[1] == (IUnknown *)&ob[strcmp(w, "Release") ? 2 : 1]); asked++; }
+/* CopyData over VARIANTs (Win11 26100, sweep191 cell.SafeArrayCopyData_over_it.VT_VARIANT): one by one, each is VT_EMPTY in its Release */
+static void seen_variants(const char *w)
+{
+    if (strcmp(w, "Release")) return;
+    VARIANT *v = arr->pvData; int k = asked++;
+    for (int i = 0; i < 4; i++) CHECK(i == k ? V_VT(v + i) == VT_EMPTY : V_VT(v + i) == VT_UNKNOWN && V_UNKNOWN(v + i) == (IUnknown *)&ob[i < k ? 3 - i : i]);
+    CHECK(arr->cLocks == 1);
+}
 static void release(void)
 {
     LONG ix = 1; SAFEARRAYBOUND one = { 1, 0 };
@@ -337,6 +361,13 @@ static void release(void)
     CHECK(SafeArrayCopyData(arr, to) == S_OK && !strcmp(order, "AddRef1 AddRef1 AddRef1 AddRef1 "));
     order[0] = 0;
     CHECK(SafeArrayCopyData(arr, to) == S_OK && !strcmp(order, "AddRef1 Release1 AddRef1 Release1 AddRef1 Release1 AddRef1 Release1 "));
+    on_call = NULL;
+    CHECK(SafeArrayDestroy(to) == S_OK && SafeArrayDestroy(arr) == S_OK);
+    for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
+    op(12, 1); if (!arr || !(to = SafeArrayCreateVector(VT_VARIANT, 0, 4))) return;
+    for (LONG i = 0; i < 4; i++) { VARIANT v; V_VT(&v) = VT_UNKNOWN; V_UNKNOWN(&v) = (IUnknown *)&ob[3 - i]; CHECK(SafeArrayPutElement(to, &i, &v) == S_OK); }
+    asked = 0; on_call = seen_variants;
+    CHECK(SafeArrayCopyData(to, arr) == S_OK && asked == 4);
     on_call = NULL;
     CHECK(SafeArrayDestroy(to) == S_OK && SafeArrayDestroy(arr) == S_OK);
     for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
