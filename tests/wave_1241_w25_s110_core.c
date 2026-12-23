@@ -338,10 +338,12 @@ static void test_nt_outptr(void)
 #endif
         CHECK(fn((HANDLE *)na, THREAD_QUERY_LIMITED_INFORMATION, NULL, NULL) == (LONG)0xC0000005u, "n9 av");
         CHECK(fn(NULL, THREAD_QUERY_LIMITED_INFORMATION, NULL, NULL) == (LONG)0xC0000005u, "n9 null");
-        /* Valid OA + NULL cid still returns STATUS_INVALID_PARAMETER_MIX; NULL OA + valid cid still succeeds */
+        /* Valid OA + NULL cid still returns STATUS_INVALID_PARAMETER_MIX; NULL OA + valid cid: the attributes are
+         * read first (recorded on 10.0.26100: sweep111 q1440.openid.NtOpenThread.no_oa_own) */
         h = S; CHECK(fn(&h, THREAD_QUERY_LIMITED_INFORMATION, &valid_oa, NULL) == (LONG)0xC0000030u, "n9 mix");
         W_CID cid = { (HANDLE)(uintptr_t)GetCurrentProcessId(), (HANDLE)(uintptr_t)GetCurrentThreadId() };
-        h = NULL; CHECK(fn(&h, THREAD_QUERY_LIMITED_INFORMATION, NULL, &cid) == 0 && h != NULL, "n9 valid");
+        h = S; CHECK(fn(&h, THREAD_QUERY_LIMITED_INFORMATION, NULL, &cid) == (LONG)0xC0000005u && h == (sizeof(void *) == 8 ? S : NULL), "n9 no oa");
+        h = NULL; CHECK(fn(&h, THREAD_QUERY_LIMITED_INFORMATION, &valid_oa, &cid) == 0 && h != NULL, "n9 valid");
         if (h) CloseHandle(h);
     }
     /* n10/n11/n12: NtGetNextThread / NtGetNextProcess / NtDuplicateObject */

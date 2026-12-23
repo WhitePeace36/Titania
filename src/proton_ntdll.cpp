@@ -636,7 +636,11 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
 #if !TT_64
-        { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+        /* WoW64 converts the attributes first (a wrong Length keeps *out), then zeroes *out */
+        ULONG len = 0;
+        if (probe_in && attr && tt_probe_read_val(&attr->Length, &len, &pst) && len != sizeof *attr) return ST_INVALID_PARAMETER;
+        HANDLE zero = NULL;
+        memcpy(out, &zero, sizeof zero);
 #endif
     } else if (!out) {
         return STATUS_ACCESS_VIOLATION;

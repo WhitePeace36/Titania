@@ -496,7 +496,9 @@ static void test_thread_oa(void)
 
     CID_ cid = { NULL, (HANDLE)(ULONG_PTR)GetCurrentThreadId() };
     h = NULL;
-    CHECKX(ot(&h, THREAD_QUERY_INFORMATION, NULL, &cid), ST_SUCCESS);
+    CHECKX(ot(&h, THREAD_QUERY_INFORMATION, NULL, &cid), ST_AV);   /* recorded on 10.0.26100: sweep111 q1440.openid.NtOpenThread.no_oa_own */
+    INIT_OA(oa);
+    CHECKX(ot(&h, THREAD_QUERY_INFORMATION, &oa, &cid), ST_SUCCESS);
     if (h) CloseHandle(h);
     INIT_OA(oa);
     CHECKX(zot(&h, THREAD_QUERY_INFORMATION, &oa, &cid), ST_SUCCESS);

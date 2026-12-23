@@ -830,7 +830,9 @@ static void test_nt_threads(void)
     /* NtOpenThread, suspend counts, NtTerminateThread, context */
     HANDLE spin = CreateThread(NULL, 0, nt_spin_fn, NULL, 0, NULL), h2 = NULL;
     CID want = { NULL, (HANDLE)(ULONG_PTR)GetThreadId(spin) };
-    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, NULL, &want) == 0 && h2 && GetThreadId(h2) == GetThreadId(spin));
+    OA_ toa = { sizeof toa };
+    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, NULL, &want) == (NTSTATUS_)0xC0000005);   /* the attributes are read whatever the id (10.0.26100, sweep111 no_oa_own) */
+    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, &toa, &want) == 0 && h2 && GetThreadId(h2) == GetThreadId(spin));
     CHECK(pNtSuspendThread(h2, &prev) == 0 && prev == 0);
     CHECK(pNtSuspendThread(h2, &prev) == 0 && prev == 1);
     LONG c1 = nt_counter; Sleep(30); CHECK(nt_counter == c1);
@@ -842,9 +844,9 @@ static void test_nt_threads(void)
     CHECK(WaitForSingleObject(spin, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(spin, &code) && code == 0x55);
     CloseHandle(h2); CloseHandle(spin);
     want.UniqueThread = (HANDLE)(ULONG_PTR)0x7FFFFFF0;
-    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, NULL, &want) == (NTSTATUS_)0xC000000B);   /* STATUS_INVALID_CID */
+    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, &toa, &want) == (NTSTATUS_)0xC000000B);   /* STATUS_INVALID_CID */
     want.UniqueProcess = (HANDLE)(ULONG_PTR)0x7FFFFFF0; want.UniqueThread = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
-    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, NULL, &want) == (NTSTATUS_)0xC000000B);   /* another process' id */
+    CHECK(pNtOpenThread(&h2, THREAD_ALL_ACCESS, &toa, &want) == (NTSTATUS_)0xC000000B);   /* another process' id */
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(pNtSuspendThread(ev, &prev) == (NTSTATUS_)0xC0000024 && pNtResumeThread((HANDLE)0xdead0, &prev) == (NTSTATUS_)0xC0000008);
     CloseHandle(ev);

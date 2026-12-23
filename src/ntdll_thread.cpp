@@ -379,7 +379,12 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     NTSTATUS pst = 0;
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-        if (!TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); } /* WoW64 zeroes *out on failure */
+        if (!TT_64) {   /* WoW64 converts the attributes first (a wrong Length keeps *out), then zeroes *out */
+            ULONG len = 0;
+            if (probe_in && oa && tt_probe_read_val(&oa->Length, &len, &pst) && len != sizeof(OA)) return ST_INVALID_PARAMETER;
+            HANDLE zero = NULL;
+            memcpy(out, &zero, sizeof zero);
+        }
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
     }
@@ -405,9 +410,10 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
             named = oa->ObjectName != nullptr;
             len_ok = tt_oa_header_ok(oa->Length, oa->Attributes);
         }
+    } else if (probe_in) {
+        return ST_ACCESS_VIOLATION;   /* Windows reads the attributes unconditionally, as in NtOpenProcess */
     }
-    /* Windows opens a thread by name or by client id, never both and never neither;
-     * when both oa and cid are NULL, Win11 26100 faults reading oa -> STATUS_ACCESS_VIOLATION. */
+    /* Windows opens a thread by name or by client id, never both and never neither */
     if (cid && named) return ST_INVALID_PARAMETER_MIX;
     if (named) return len_ok ? ST_OBJECT_NAME_NOT_FOUND : ST_INVALID_PARAMETER;   /* ObOpenObjectByName; threads have no names */
     if (!cid) return oa ? ST_INVALID_PARAMETER_MIX : ST_ACCESS_VIOLATION;

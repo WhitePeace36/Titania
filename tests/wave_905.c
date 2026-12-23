@@ -407,7 +407,28 @@ static void test_om_and_vm(HMODULE ntdll)
         OA_ oa;
         CID_ cid = { NULL, (HANDLE)(ULONG_PTR)0x7FFFFFFEu };
         init_oa(&oa, NULL, NULL, 0);
-        CHK(pOT(&h, THREAD_QUERY_INFORMATION, &oa, &cid) != 0 && h == NULL, "NtOpenThread zeroes *out on fail");
+        /* recorded on 10.0.26100: sweep111 q1440.openid.NtOpenThread.*: x64 keeps the handle, x86 zeroes it */
+#ifdef _WIN64
+        const HANDLE left = h;
+#else
+        const HANDLE left = NULL;
+#endif
+        CHK(pOT(&h, THREAD_QUERY_INFORMATION, &oa, &cid) == (NTSTATUS_)0xC000000B && h == left, "NtOpenThread, wrong id: STATUS_INVALID_CID, *out");
+        h = (HANDLE)(ULONG_PTR)0xdeadbeef;
+        cid.UniqueThread = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+        CHK(pOT(&h, THREAD_QUERY_INFORMATION, NULL, &cid) == (NTSTATUS_)0xC0000005 && h == left, "NtOpenThread without attributes: STATUS_ACCESS_VIOLATION, *out");
+        h = (HANDLE)(ULONG_PTR)0xdeadbeef;
+        oa.Length = 0;
+#ifdef _WIN64
+        CHK(pOT(&h, THREAD_QUERY_INFORMATION, &oa, &cid) == 0 && h && h != left, "NtOpenThread, Length 0: ignored on x64");
+        if (h && h != left && pClose) pClose(h);
+#else
+        CHK(pOT(&h, THREAD_QUERY_INFORMATION, &oa, &cid) == (NTSTATUS_)0xC000000D && h == (HANDLE)(ULONG_PTR)0xdeadbeef, "NtOpenThread, Length 0: STATUS_INVALID_PARAMETER, *out kept on x86");
+        CHK(GetProcAddress(ntdll, "NtOpenProcess") != NULL, "NtOpenProcess resolved");
+        cid.UniqueProcess = (HANDLE)(ULONG_PTR)GetCurrentProcessId(); cid.UniqueThread = NULL;
+        CHK(((fn_NtOpenThread)GetProcAddress(ntdll, "NtOpenProcess"))(&h, PROCESS_QUERY_INFORMATION, &oa, &cid) == (NTSTATUS_)0xC000000D && h == (HANDLE)(ULONG_PTR)0xdeadbeef,
+            "NtOpenProcess, Length 0: STATUS_INVALID_PARAMETER, *out kept on x86");
+#endif
     }
     if (pGNT && pGNP && pClose) {
         HANDLE h = (HANDLE)(ULONG_PTR)0xdeadbeef;

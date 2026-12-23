@@ -661,17 +661,19 @@ static void test_oa_header(void)
     CHECK(tst == ST_SUCCESS, "NtCreateEvent Attributes 0x1802: %#lx", (ULONG)tst);
     if (tst >= 0) pNtClose(th);
     CHECK(cr_event(NULL, EVENT_ALL_ACCESS, &zero, 0, FALSE) == ST_ACCESS_VIOLATION, "NtCreateEvent(NULL handle, Length 0)");
-    /* no object manager capture: a process or thread by its client id, whatever the Length */
+    /* no object manager capture: a process or thread by its client id, whatever the Length. WoW64's conversion of the
+     * attributes wants the right one (both recorded on 10.0.26100: sweep111 q1440.openid.NtOpen{Process,Thread}.oa_length_0) */
+    const NTSTATUS len0 = sizeof(void *) == 8 ? ST_SUCCESS : ST_INVALID_PARAMETER;
     struct { HANDLE pid, tid; } cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), NULL };
     NTSTATUS (WINAPI *open_process)(HANDLE *, ACCESS_MASK, OA_ *, void *) = NTFN("NtOpenProcess");
     NTSTATUS (WINAPI *open_thread)(HANDLE *, ACCESS_MASK, OA_ *, void *) = NTFN("NtOpenThread");
     HANDLE h = NULL;
     NTSTATUS st = open_process(&h, PROCESS_QUERY_LIMITED_INFORMATION, &zero, &cid);
-    CHECK(st == ST_SUCCESS, "NtOpenProcess Length 0: %#lx", (ULONG)st);
+    CHECK(st == len0, "NtOpenProcess Length 0: %#lx", (ULONG)st);
     if (st >= 0) pNtClose(h);
     cid.pid = NULL; cid.tid = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
     st = open_thread(&h, THREAD_QUERY_LIMITED_INFORMATION, &zero, &cid);
-    CHECK(st == ST_SUCCESS, "NtOpenThread Length 0: %#lx", (ULONG)st);
+    CHECK(st == len0, "NtOpenThread Length 0: %#lx", (ULONG)st);
     if (st >= 0) pNtClose(h);
     /* ... but a thread by name is the object manager's (ObOpenObjectByName): the header rule, then no such name */
     WCHAR tname[] = L"\\BaseNamedObjects\\tt_no_thread_579";
