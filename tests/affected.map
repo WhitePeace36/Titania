@@ -9853,3 +9853,7 @@ src/webservices_channel.cpp                  ^test_tls_revocation_1440\b
 src/fwpuclnt.cpp                             ^test_socket_security_1440\b
 tests/test_socket_security_1440.c            ^test_socket_security_1440\b
 src/iphlpapi.cpp                             ^nsi_dns\b
+src/debugapi.cpp                             ^test_ww_answers_1440 dr\b
+src/process_suspend.cpp                      ^test_ww_answers_1440 dr\b
+tests/test_ww_answers_1440.c                 ^test_ww_answers_1440\b
+tests/test_ww_answers_1440.rc                ^test_ww_answers_1440\b

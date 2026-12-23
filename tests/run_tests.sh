@@ -4138,6 +4138,7 @@ run "callback_exceptions_1440 more3 (the last third of them)" "CALLBACK_EXCEPTIO
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
+run "test_ww_answers_1440 dr (debug registers as GetThreadContext and NtGetContextThread show them: all 0 with nothing armed, bit 10 of Dr7 once the thread has run; exceptions, a thread and a process that never ran)" "WW ANSWERS dr OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe dr
 [ -n "$skipped" ] && printf '== skipped, not passed:\n%s' "$skipped"
 echo "== $pass passed, $fail failed, $skip skipped"
 # a filter that matches nothing is a mistake, not a pass

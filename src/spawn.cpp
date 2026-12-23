@@ -3335,7 +3335,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
             WOW64_CONTEXT_ w32 = {};
             if (!set) {
                 w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
-                DWORD out = 0, err = byid_call(t, TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out);
+                DWORD out = 0, err = byid_call(t, TT_MT_GETCTX, 1, &w32, sizeof w32, 0x14Cu, &out);
                 if (err) { tt_set_last_error(err); return FALSE; }
                 widen_wow64_to_amd64(c, w32);
                 return TRUE;
@@ -3395,6 +3395,10 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         }
         DWORD all = cur.ContextFlags;
         if ((f & arch) == arch) tt_context_copy(&cur, c, f & ~(DWORD)0x40);
+#ifdef __x86_64__
+        extern void tt_dr_sanitize(CONTEXT *c);
+        if ((f & (arch | 0x10u)) == (arch | 0x10u)) tt_dr_sanitize(&cur);
+#endif
         cur.ContextFlags = all;
         memcpy(sh->ctx, &cur, sizeof cur);
         __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
@@ -3408,7 +3412,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         WOW64_CONTEXT_ w32 = {};
         if (!set) {
             w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
-            DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
+            DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 1, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
             if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
             widen_wow64_to_amd64(c, w32);
             return TRUE;

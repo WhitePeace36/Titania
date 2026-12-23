@@ -4481,8 +4481,7 @@ static void copy_context_fields(CONTEXT *d, const CONTEXT *s, DWORD f)
     if (f & 0x10) {
         d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7;
 #ifdef __x86_64__
-        d->DebugControl = s->DebugControl;
-        d->LastBranchToRip = s->LastBranchToRip;
+        d->LastBranchToRip = s->LastBranchToRip;   /* (DebugControl: Windows leaves the caller's, recorded) */
         d->LastBranchFromRip = s->LastBranchFromRip;
         d->LastExceptionToRip = s->LastExceptionToRip;
         d->LastExceptionFromRip = s->LastExceptionFromRip;

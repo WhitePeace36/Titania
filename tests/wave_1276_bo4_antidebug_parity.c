@@ -46,9 +46,10 @@ static void verify_debug_regs_zero(const CONTEXT *c, const char *tag)
           (unsigned long long)c->Dr0, (unsigned long long)c->Dr1, (unsigned long long)c->Dr2,
           (unsigned long long)c->Dr3, (unsigned long long)c->Dr6, (unsigned long long)c->Dr7);
 #ifdef _WIN64
-    CHECK(c->DebugControl == 0 && c->LastBranchToRip == 0 && c->LastBranchFromRip == 0 &&
+    /* DebugControl is left as the caller had it (0xCC here; own-tests run5 on Windows 11 26100) */
+    CHECK(c->DebugControl == 0xCCCCCCCCCCCCCCCCull && c->LastBranchToRip == 0 && c->LastBranchFromRip == 0 &&
           c->LastExceptionToRip == 0 && c->LastExceptionFromRip == 0,
-          "%s: DebugControl/LBR not zero (dc=%llx lbt=%llx lbf=%llx let=%llx lef=%llx)", tag,
+          "%s: DebugControl changed or LBR not zero (dc=%llx lbt=%llx lbf=%llx let=%llx lef=%llx)", tag,
           (unsigned long long)c->DebugControl,
           (unsigned long long)c->LastBranchToRip, (unsigned long long)c->LastBranchFromRip,
           (unsigned long long)c->LastExceptionToRip, (unsigned long long)c->LastExceptionFromRip);

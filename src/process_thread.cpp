@@ -16,6 +16,7 @@
 #include "util/guest_probe.h"
 #include "proc_page.h"
 #include <unordered_map>
+extern void tt_dr_show_ran(const tt_thread *t, CONTEXT *c);   /* debugapi.cpp */
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
  * NtSetInformationThread/Process, ThreadPriority/BasePriority/IoPriority) intentionally record and
@@ -1566,6 +1567,7 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
     }
     case TT_MT_GETCTX: case TT_MT_SETCTX:
         err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX);
+        if (!err && op == TT_MT_GETCTX && arg) tt_dr_show_ran(t, c);   /* (arg: a 64-bit program asks a 32-bit one) */
         break;
     case TT_MT_TERMINATE: err = terminate_for_peer(t, arg); break;
     case TT_MT_BOOST:

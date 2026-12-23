@@ -1,0 +1,361 @@
+/* Answers of the system that differed from recorded Windows 11 26100 ones (rows W19-65, W19-66, W19-67, WW6-1, WW6-3 of the bug list).
+ * One group per run: dr, modules, harderr, idle, version. "RUN18 CE" is the recording of the module list and of the message box,
+ * "own-tests" what Windows said to the lines of the tests named there. */
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+static const char *cur = "-";
+#define CHECKX(v, want) do { ULONG64 v_ = (ULONG64)(v), w_ = (ULONG64)(want); if (v_ != w_) { printf("FAIL line %d (%s): %s = %#llx, want %#llx\n", __LINE__, cur, #v, (unsigned long long)v_, (unsigned long long)w_); fails++; } } while (0)
+#define NTF(ret, name, ...) ret (WINAPI *name)(__VA_ARGS__) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), #name)
+#define X64 (sizeof(void *) == 8)
+
+/* ---- the debug registers ---- */
+static volatile LONG var[4];
+static CONTEXT seen;
+static LONG CALLBACK dr_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    seen = *ep->ContextRecord;
+    DWORD old;
+    VirtualProtect((void *)ep->ExceptionRecord->ExceptionInformation[1], 1, PAGE_READWRITE, &old);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void set_dr(HANDLE t, ULONG_PTR dr0, ULONG_PTR dr1, DWORD dr6, DWORD dr7)
+{
+    CONTEXT c;
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = dr0; c.Dr1 = dr1; c.Dr6 = dr6; c.Dr7 = dr7;
+    CHECKX(SetThreadContext(t, &c), TRUE);
+}
+static CONTEXT get_dr(HANDLE t)
+{
+    CONTEXT c;
+    memset(&c, 0xCC, sizeof c);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECKX(GetThreadContext(t, &c), TRUE);
+#ifdef _WIN64
+    CHECKX(c.DebugControl, 0xCCCCCCCCCCCCCCCCull);   /* left alone (own-tests wave_1276_bo4_antidebug_parity.c:49) */
+    CHECKX(c.LastBranchToRip | c.LastBranchFromRip | c.LastExceptionToRip | c.LastExceptionFromRip, 0);
+#endif
+    return c;
+}
+static HANDLE go_on;
+static DWORD WINAPI waiter(void *ready) { SetEvent(ready); WaitForSingleObject(go_on, INFINITE); return 0; }
+static void test_dr(void)
+{
+    const ULONG_PTR a = (ULONG_PTR)&var[0], b = (ULONG_PTR)&var[1];
+    const DWORD armed = 1 | 4 | 0x00DD0000;     /* writes of 4 bytes to a and b */
+    const DWORD ran = X64 ? 0x400 : 0;          /* bit 10 (own-tests test_wave_ap_wow64_dbg_1439.c:585, debugapi.c:1309 fails on x64 only) */
+    const HANDLE me = GetCurrentThread();
+    NTF(LONG, NtContinue, CONTEXT *, BOOLEAN);
+    NTF(LONG, NtGetContextThread, HANDLE, CONTEXT *);
+
+    cur = "own thread, armed";
+    set_dr(me, a, b, 0, armed);
+    CONTEXT c = get_dr(me);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECKX(NtGetContextThread(me, &c), 0);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr7, armed | ran);
+
+    cur = "own thread, set again as read";
+    CHECKX(SetThreadContext(me, &c), TRUE);
+    c = get_dr(me);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
+
+    /* (what the context of an exception and NtContinue do with bit 10 is not recorded: only that nothing gets lost) */
+    cur = "an exception, armed";
+    PVOID veh = AddVectoredExceptionHandler(1, dr_veh);
+    volatile BYTE *page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    memset(&seen, 0xCC, sizeof seen);
+    page[0] = 1;
+    CHECKX(seen.Dr0, a); CHECKX(seen.Dr1, b); CHECKX(seen.Dr7 & ~(ULONG64)0x400, armed);
+    c = get_dr(me);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
+
+    /* nothing armed, x64: all 0 (own-tests test_wave_ap_wow64_dbg_1439.c:687, there for a thread that was stopped); x86 keeps the addresses */
+    cur = "own thread, nothing armed";
+    set_dr(me, a, b, 0, 0);
+    c = get_dr(me);
+    CHECKX(c.Dr0, X64 ? 0 : a); CHECKX(c.Dr1, X64 ? 0 : b); CHECKX(c.Dr2 | c.Dr3 | c.Dr6 | c.Dr7, 0);
+    if (X64) {
+        cur = "an exception, nothing armed";
+        DWORD old;
+        VirtualProtect((void *)page, 1, PAGE_READONLY, &old);
+        memset(&seen, 0xCC, sizeof seen);
+        page[0] = 2;
+        CHECKX(seen.Dr0 | seen.Dr1 | seen.Dr2 | seen.Dr3 | seen.Dr6 | seen.Dr7, 0);
+    }
+    RemoveVectoredExceptionHandler(veh);
+
+    HANDLE ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    go_on = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, waiter, ready, CREATE_SUSPENDED, NULL);
+    /* a thread that never ran (own-tests wave_1312_track1_pass2_audit.c:231 to :266) */
+    cur = "never ran, nothing armed";
+    set_dr(t, (ULONG_PTR)-0x1000, 0x12345000, 0xFFFFFFFF, 0xFC00);
+    c = get_dr(t);
+    CHECKX(c.Dr0, X64 ? 0 : (ULONG_PTR)-0x1000); CHECKX(c.Dr1, X64 ? 0 : 0x12345000);
+    CHECKX(c.Dr6, X64 ? 0 : 0xFFFFFFFF); CHECKX(c.Dr7, X64 ? 0 : 0xFC00);
+    cur = "never ran, armed";
+    set_dr(t, a, b, 0xFFFFFFFF, armed | 0xFC00);
+    c = get_dr(t);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr6, X64 ? 0 : 0xFFFFFFFF); CHECKX(c.Dr7, X64 ? armed : armed | 0xFC00);   /* (no bit 10 yet: :264) */
+    cur = "it has run, armed";
+    ResumeThread(t);
+    WaitForSingleObject(ready, INFINITE);
+    SuspendThread(t);
+    c = get_dr(t);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
+    cur = "set while it is stopped";
+    set_dr(t, b, a, 0, armed);
+    c = get_dr(t);
+    CHECKX(c.Dr0, b); CHECKX(c.Dr1, a); CHECKX(c.Dr7, armed);   /* (test_wave_ap_wow64_dbg_1439.c:598 passes on Windows: as it was set) */
+    ResumeThread(t);
+    SuspendThread(t);
+    c = get_dr(t);
+    CHECKX(c.Dr0, b); CHECKX(c.Dr7, armed | ran);
+    cur = "stopped, nothing armed";
+    set_dr(t, a, b, 0, 0);
+    ResumeThread(t);
+    SuspendThread(t);
+    c = get_dr(t);
+    CHECKX(c.Dr0, X64 ? 0 : a); CHECKX(c.Dr1, X64 ? 0 : b);
+    if (X64) CHECKX(c.Dr7, 0);   /* (x86 recorded: 100h, the reason is not known) */
+    ResumeThread(t);
+    SetEvent(go_on);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t); CloseHandle(ready); CloseHandle(go_on);
+
+    /* the main thread of another process of this kind, made and not started: the kernel is the same */
+    cur = "a new process";
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    WCHAR exe[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (CreateProcessW(exe, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        set_dr(pi.hThread, a, b, 0, 0);
+        memset(&c, 0xCC, sizeof c);
+        c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        CHECKX(GetThreadContext(pi.hThread, &c), TRUE);
+        CHECKX(c.Dr0, X64 ? 0 : a); CHECKX(c.Dr1, X64 ? 0 : b); CHECKX(c.Dr7, 0);
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    } else CHECKX(0, GetLastError());
+    VirtualFree((void *)page, 0, MEM_RELEASE);
+}
+
+/* ---- classes 11 and 77 ---- */
+typedef struct { HANDLE Section; void *MappedBase, *ImageBase; ULONG ImageSize, Flags; USHORT LoadOrderIndex, InitOrderIndex, LoadCount, OffsetToFileName; char FullPathName[256]; } MODINFO;
+typedef struct { USHORT NextOffset; MODINFO b; ULONG ImageChecksum, TimeDateStamp; void *DefaultBase; } MODINFO_EX;
+static const struct { const char *name; ULONG flags; USHORT count; } mods[] = {   /* RUN18 CE a, x64 and x86 alike (ntoskrnl 102 on x86) */
+    { "ntoskrnl.exe", 0x8804000, 100 }, { "hal.dll", 0x8004000, 35 }, { "kd.dll", 0x8804080, 2 }, { "CLFS.SYS", 0x8004080, 4 },
+    { "CI.dll", 0xC0040A0, 2 }, { "cng.sys", 0x8004080, 21 }, { "ksecdd.sys", 0x80040A0, 29 }, { "Wdf01000.sys", 0x8004080, 1 },
+    { "ACPI.sys", 0x8004080, 1 }, { "pci.sys", 0x8004080, 1 }, { "volmgr.sys", 0x8004080, 1 }, { "mountmgr.sys", 0x8004080, 1 },
+    { "partmgr.sys", 0x8004080, 1 }, { "CLASSPNP.SYS", 0xC004080, 2 }, { "disk.sys", 0x8004080, 1 }, { "Ntfs.sys", 0x8004080, 1 },
+    { "Null.SYS", 0x49106080, 1 }, { "condrv.sys", 0x49106080, 1 }, { "Npfs.SYS", 0x49106080, 1 }, { "Msfs.SYS", 0x49106080, 1 },
+    { "mup.sys", 0x8004080, 3 }, { "FLTMGR.SYS", 0x8004080, 16 }, { "NDIS.SYS", 0x8004080, 27 }, { "tcpip.sys", 0x80040A0, 1 },
+    { "nsiproxy.sys", 0x49106080, 1 }, { "afd.sys", 0x49106080, 1 }, { "dxgkrnl.sys", 0x80040A0, 6 }, { "win32k.sys", 0xC004080, 5 },
+    { "win32kbase.sys", 0x49106080, 3 }, { "win32kfull.sys", 0x49106080, 1 },
+};
+static void test_modules(void)
+{
+    NTF(LONG, NtQuerySystemInformation, int, void *, ULONG, ULONG *);
+    HANDLE tok;
+    TOKEN_PRIVILEGES tp = { 1 };
+    LookupPrivilegeValueA(NULL, "SeDebugPrivilege", &tp.Privileges[0].Luid);
+    CHECKX(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok), TRUE);
+    for (int on = 0; on < 2; on++) {
+        tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0;
+        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof tp, NULL, NULL);
+        const BOOL have = on && GetLastError() == ERROR_SUCCESS;
+        ULONG n11 = 0, n77 = 0;
+        NtQuerySystemInformation(11, NULL, 0, &n11);
+        NtQuerySystemInformation(77, NULL, 0, &n77);
+        BYTE *l = calloc(1, n11), *x = calloc(1, n77);
+        CHECKX(NtQuerySystemInformation(11, l, n11, &n11), 0);
+        CHECKX(NtQuerySystemInformation(77, x, n77, &n77), 0);
+        const ULONG n = *(ULONG *)l;
+        const MODINFO *m = (const MODINFO *)(l + sizeof(void *));
+        const MODINFO_EX *e = (const MODINFO_EX *)x;
+        ULONG known = 0;
+        for (ULONG i = 0; i < n && e->NextOffset; i++, e = (const MODINFO_EX *)((const BYTE *)e + e->NextOffset)) {
+            cur = m[i].FullPathName + m[i].OffsetToFileName;
+            CHECKX((ULONG_PTR)e->DefaultBase, 0);
+            CHECKX(e->TimeDateStamp, 0);
+            CHECKX(m[i].ImageBase != NULL, have);
+            for (size_t k = 0; k < sizeof mods / sizeof mods[0]; k++) {
+                if (strcmp(mods[k].name, cur)) continue;
+                known++;
+                CHECKX(m[i].Flags, mods[k].flags); CHECKX(e->b.Flags, mods[k].flags);
+                CHECKX(m[i].LoadCount, mods[k].count); CHECKX(e->b.LoadCount, mods[k].count);
+            }
+        }
+        cur = "all"; CHECKX(known, sizeof mods / sizeof mods[0]);
+        free(l); free(x);
+    }
+    CloseHandle(tok);
+}
+
+/* ---- NtRaiseHardError ---- */
+typedef struct { USHORT Length, MaximumLength; const WCHAR *Buffer; } USTR;
+static struct { WCHAR caption[64], text[64]; HWND box; int ticks, close_at; } mb;
+static BOOL CALLBACK find_box(HWND h, LPARAM p)
+{
+    WCHAR cls[16];
+    if (GetClassNameW(h, cls, 16) && !wcscmp(cls, L"#32770")) { *(HWND *)p = h; return FALSE; }
+    return TRUE;
+}
+static void CALLBACK tick(HWND w, UINT msg, UINT_PTR id, DWORD time)   /* in the box's message loop: reads it, closes it when close_at is reached */
+{
+    (void)w; (void)msg; (void)id; (void)time;
+    HWND h = NULL;
+    EnumThreadWindows(GetCurrentThreadId(), find_box, (LPARAM)&h);
+    if (!h) return;
+    if (!mb.box) { mb.box = h; GetWindowTextW(h, mb.caption, 64); GetDlgItemTextW(h, 0xFFFF, mb.text, 64); }
+    if (++mb.ticks == mb.close_at) PostMessageW(h, WM_CLOSE, 0, 0);
+}
+static LONG (WINAPI *raise)(LONG, ULONG, ULONG, ULONG_PTR *, ULONG, ULONG *);
+/* want_text NULL: no box */
+static void hard(int line, LONG status, ULONG n, ULONG mask, const USTR *text, const USTR *caption, DWORD time, ULONG option,
+                 LONG want, ULONG want_resp, const WCHAR *want_caption, const WCHAR *want_text)
+{
+    ULONG_PTR p[20] = { (ULONG_PTR)text, (ULONG_PTR)caption, MB_OK, time };
+    ULONG resp = 0xFFFFFFFF;
+    memset(&mb, 0, sizeof mb);
+    mb.close_at = n == 3 ? 6 : 60;   /* three parameters: no time, it waits for us. Else the time is over long before */
+    UINT_PTR id = SetTimer(NULL, 0, 15, tick);
+    const LONG st = raise(status, n, mask, p, option, &resp);
+    KillTimer(NULL, id);
+    if (st != want || resp != want_resp) { printf("FAIL line %d: status %#lx response %ld, want %#lx %ld\n", line, st, (long)resp, want, (long)want_resp); fails++; }
+    if (!!mb.box != !!want_text || (mb.box && (wcscmp(mb.caption, want_caption) || wcscmp(mb.text, want_text)))) {
+        printf("FAIL line %d: box %d [%ls] \"%ls\", want [%ls] \"%ls\"\n", line, mb.box != NULL, mb.caption, mb.text, want_text ? want_caption : L"-", want_text ? want_text : L"-");
+        fails++;
+    }
+    if (mb.box && n == 4 && mb.ticks >= mb.close_at) { printf("FAIL line %d: the box did not close after its time\n", line); fails++; }
+    if (mb.box && n == 3 && mb.ticks < mb.close_at) { printf("FAIL line %d: the box did not wait\n", line); fails++; }
+}
+#define HARD(...) hard(__LINE__, __VA_ARGS__)
+static void test_harderr(void)
+{
+    enum { S = 0x50000018, NOBOX = -1 };
+    raise = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtRaiseHardError");
+    static const WCHAR T[] = L"q1440 text", C[] = L"q1440 caption";
+    const USHORT tl = sizeof T - 2, cl = sizeof C - 2;
+    BYTE *pages = VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc(pages, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+    WCHAR *edge = (WCHAR *)(pages + 0x1000 - tl);   /* the text up to the last byte before a bad page */
+    memcpy(edge, T, tl);
+    const USTR text = { tl, sizeof T, T }, caption = { cl, sizeof C, C };
+    const USTR above = { tl, 4, T }, max0 = { tl, 0, T }, odd = { tl - 1, sizeof T, T }, odd_above = { tl - 1, 4, T }, none = { 0, 0, NULL };
+    const USTR bad = { tl, sizeof T, (WCHAR *)0x1000 }, null = { 20, 20, NULL }, into = { tl + 2, tl + 2, edge }, max_into = { tl, tl + 64, edge };
+    const USTR c_above = { cl, 4, C }, c_max0 = { cl, 0, C }, c_odd = { cl - 1, sizeof C, C }, c_bad = { cl, sizeof C, (WCHAR *)0x1000 };
+    /* RUN18 CE f: 1 (the text, the caption) */
+    HARD(S, 4, 3, &text, &caption, 60, 1, 0, 6, C, T);
+    HARD(S, 4, 3, &above, &caption, 60, 0, 0, 6, C, T);
+    HARD(S, 4, 3, &max0, &caption, 60, 1, 0, 6, C, T);
+    HARD(S, 4, 3, &odd, &caption, 60, 1, 0, 6, C, L"q1440 tex");
+    HARD(S, 4, 3, &odd_above, &caption, 60, 0, 0, 6, C, L"q1440 tex");
+    HARD(S, 4, 3, &max_into, &caption, 60, 0, 0, 6, C, T);
+    HARD(S, 4, 3, &text, &c_above, 60, 1, 0, 6, C, T);
+    HARD(S, 4, 3, &text, &c_max0, 60, 0, 0, 6, C, T);
+    HARD(S, 4, 3, &text, &c_odd, 60, 0, 0, 6, L"q1440 captio", T);
+    /* 3 (buffers that are bad) */
+    HARD(S, 4, 3, &none, &caption, 60, 0, 0, 6, C, L"");
+    HARD(S, 4, 3, &bad, &caption, 60, 0, 0, 6, C, L"");
+    HARD(S, 4, 3, &null, &caption, 60, 0, 0, 6, C, L"");
+    HARD(S, 4, 3, &into, &caption, 60, 0, 0, 6, C, L"");
+    HARD(S, 4, 3, &text, &none, 60, 0, 0, 6, L"Error", T);
+    HARD(S, 4, 3, &text, &c_bad, 60, 0, 0, 6, L"Error", T);
+    HARD(S, 4, 3, (USTR *)0x1000, &caption, 60, 0, (LONG)0xC0000005, NOBOX, NULL, NULL);
+    _Alignas(16) BYTE raw[sizeof(USTR) + 1];
+    memcpy(raw + 1, &text, sizeof text);
+    if (X64) HARD(S, 4, 3, (USTR *)(raw + 1), &caption, 60, 0, (LONG)0x80000002, NOBOX, NULL, NULL);
+    else HARD(S, 4, 3, (USTR *)(raw + 1), &caption, 60, 0, 0, 6, C, T);
+    /* 2 (three parameters: no time) */
+    HARD(S, 3, 3, &above, &caption, 60, 1, 0, 6, C, T);
+    /* 4 and 5 */
+    HARD(S, 4, 3, &text, &caption, 60, 7, 0, 6, NULL, NULL);
+    HARD(S, 4, 3, &text, &caption, 60, 8, 0, 6, C, T);
+    HARD(S, 4, 3, &text, &caption, 60, 9, (LONG)0xC00000F2, NOBOX, NULL, NULL);
+    HARD(S, 4, 0xFFFFFFF3, &text, &caption, 60, 1, 0, 1, NULL, NULL);
+    HARD(S, 5, 3, &text, &caption, 60, 1, 0, 1, NULL, NULL);
+    HARD(S, 6, 3, &text, &caption, 60, 1, (LONG)0xC00000F0, NOBOX, NULL, NULL);
+    HARD(S, 20, 3, &text, &caption, 60, 1, (LONG)0xC00000F0, NOBOX, NULL, NULL);
+    ULONG resp = 0xFFFFFFFF;
+    CHECKX((ULONG)raise(S, 4, 3, NULL, 1, &resp), 0xC00000F0); CHECKX(resp, 0xFFFFFFFF);
+    CHECKX((ULONG)raise(S, 4, 3, (ULONG_PTR *)0x1000, 1, &resp), 0xC0000005); CHECKX(resp, 0xFFFFFFFF);
+    SetErrorMode(SEM_FAILCRITICALERRORS);
+    HARD(0x40000018, 4, 3, &text, &caption, 60, 1, 0, 0, NULL, NULL);
+    HARD(S, 4, 3, &text, &caption, 60, 1, 0, 6, C, T);
+    HARD((LONG)0xC0000005, 4, 3, &text, &caption, 60, 1, 0, 0, NULL, NULL);
+    HARD((LONG)0xC0000144, 4, 3, &text, &caption, 60, 1, 0, 0, NULL, NULL);
+    SetErrorMode(0);
+    HARD(0x40000018, 4, 3, &text, &caption, 60, 1, 0, 6, C, T);
+}
+
+/* ---- class 5, the Idle process (own-tests wave_1276_bo4_antidebug_parity.c:244) ---- */
+static void test_idle(void)
+{
+    NTF(LONG, NtQuerySystemInformation, int, void *, ULONG, ULONG *);
+    typedef struct { ULONG Next, Threads; LONGLONG WorkingSetPrivateSize; ULONG HardFaults, High; ULONGLONG Cycles; LONGLONG Times[3]; USTR Name; LONG Prio; HANDLE Pid; } PROC;
+    ULONG n = 0;
+    BYTE *b = NULL;
+    while (NtQuerySystemInformation(5, b, n, &n)) b = realloc(b, n += 8192);
+    const PROC *p = (const PROC *)b;
+    cur = "Idle";
+    CHECKX((ULONG_PTR)p->Pid, 0);
+    CHECKX(p->WorkingSetPrivateSize, 8192);
+    free(b);
+}
+
+/* ---- GetFileVersionInfo (RUN18 CE b 6): dwFileVersion of a file of version 10.0 is what GetVersionEx says to a program whose manifest
+ * does not name Windows 10; the build stays, dwProductVersion and the strings too ---- */
+static void test_version(void)
+{
+    OSVERSIONINFOW v = { sizeof v };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    GetVersionExW(&v);
+#pragma GCC diagnostic pop
+    CHECKX(MAKELONG(v.dwMinorVersion, v.dwMajorVersion), 0x60002);   /* the manifest works */
+    HMODULE lib = LoadLibraryA("version.dll");
+    BOOL (WINAPI *info)(LPCWSTR, DWORD, DWORD, void *) = (void *)GetProcAddress(lib, "GetFileVersionInfoW");
+    BOOL (WINAPI *infoex)(DWORD, LPCWSTR, DWORD, DWORD, void *) = (void *)GetProcAddress(lib, "GetFileVersionInfoExW");
+    DWORD (WINAPI *size)(LPCWSTR, DWORD *) = (void *)GetProcAddress(lib, "GetFileVersionInfoSizeW");
+    BOOL (WINAPI *query)(const void *, LPCWSTR, void **, UINT *) = (void *)GetProcAddress(lib, "VerQueryValueW");
+    static const struct { const WCHAR *file; DWORD ms, product; } files[] = {
+        { L"C:\\windows\\system32\\kernel32.dll", 0x60002, 0xA0000 }, { L"C:\\windows\\system32\\ntdll.dll", 0x60002, 0xA0000 },
+    };
+    for (int i = 0; i < 2; i++) for (int ex = 0; ex < 2; ex++) {
+        DWORD h, n = size(files[i].file, &h);
+        void *b = calloc(1, n);
+        VS_FIXEDFILEINFO *f = NULL;
+        WCHAR *s = NULL;
+        UINT len;
+        CHECKX(ex ? infoex(0, files[i].file, 0, n, b) : info(files[i].file, 0, n, b), TRUE);
+        CHECKX(query(b, L"\\", (void **)&f, &len), TRUE);
+        CHECKX(f->dwFileVersionMS, files[i].ms); CHECKX(HIWORD(f->dwFileVersionLS), 26100);
+        CHECKX(f->dwProductVersionMS, files[i].product);
+        CHECKX(query(b, L"\\StringFileInfo\\040904B0\\FileVersion", (void **)&s, &len) && !wcsncmp(s, L"10.0.", 5), TRUE);
+        free(b);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    static const struct { const char *name; void (*fn)(void); } groups[] = {
+        { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "version", test_version } };
+    int ran = 0;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    for (size_t i = 0; i < sizeof groups / sizeof groups[0]; i++)
+        if (argc > 1 && !strcmp(argv[1], groups[i].name)) { groups[i].fn(); ran = 1; }
+    if (ran && !fails) printf("WW ANSWERS %s OK\n", argv[1]);
+    return ran && !fails ? 0 : 1;
+}
