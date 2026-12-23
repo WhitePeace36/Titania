@@ -1422,6 +1422,15 @@ static bool schedule_pending_rename(Package *p, const ustr &src_tmp, const ustr 
     return true;
 }
 
+/* The file that waits to replace target at the next start. It goes when target is written or deleted now: it would bring a
+ * removed file back, or an older one. (Its entry in the list then finds nothing.) */
+static ustr staged_name(const ustr &target) { return target + u".tt-new"; }
+static void drop_staged(const ustr &target)
+{
+    ustr t = staged_name(target);
+    if (file_exists(t) && !rb_file(t)) unlink(unix_path(t).c_str());
+}
+
 static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
 {
     std::string tmp = path + ".tt-msi";
@@ -1506,7 +1515,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         if (!file_exists(src)) return fail(p, u"The installation source for this product is not available: " + src);
         make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
         if (target_in_use(f.target)) {
-            ustr tmp = f.target + u".tt-new";
+            ustr tmp = staged_name(f.target);
             rb_file(tmp);
             if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(tmp), FALSE) ||
                 !schedule_pending_rename(p, tmp, f.target))
@@ -1514,6 +1523,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             p->log("File: %s in use, scheduled pending rename from %s", u8(f.target).c_str(), u8(tmp).c_str());
             continue;
         }
+        drop_staged(f.target);
         rb_file(f.target);
         if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(f.target), FALSE))
             return fail(p, u"Could not write the file " + f.target);
@@ -1696,7 +1706,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         const File &f0 = p->files[targets[idx][0]];
         std::string copy_src = ao.dst;
         if (target_in_use(f0.target)) {
-            ustr tmp_w = f0.target + u".tt-new";
+            ustr tmp_w = staged_name(f0.target);
             std::string tmp_u = unix_path(tmp_w);
             rb_file(tmp_w);
             if (tmp_u.empty() || rename(ao.tmp.c_str(), tmp_u.c_str())) { p->log("cannot write %s: %s", tmp_u.c_str(), strerror(errno)); return false; }
@@ -1705,6 +1715,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             if (!schedule_pending_rename(p, tmp_w, f0.target)) { p->log("cannot replace %s at the next start", u8(f0.target).c_str()); return false; }
             p->log("File: %s in use, scheduled pending rename from %s", u8(f0.target).c_str(), u8(tmp_w).c_str());
         } else {
+            drop_staged(f0.target);
             rb_file(f0.target);
             if (rename(ao.tmp.c_str(), ao.dst.c_str())) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
@@ -1714,6 +1725,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             const File &f = p->files[targets[idx][ti]];
             make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
             std::string u = unix_path(f.target);
+            drop_staged(f.target);
             rb_file(f.target);
             if (u.empty() || !copy_file_atomic(copy_src, u)) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
             p->log("File: %s installed (%llu bytes)", u8(f.target).c_str(), (unsigned long long)ao.written);
@@ -1803,6 +1815,7 @@ static void delete_file(Package *p, const ustr &path)
 {
     std::string u = unix_path(path);
     if (u.empty()) return;
+    drop_staged(path);
     if (rb_file(path) || !unlink(u.c_str())) p->log("File: %s removed", u8(path).c_str());
 }
 
