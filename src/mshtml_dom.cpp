@@ -9,6 +9,7 @@
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
+#include "wic.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -1908,7 +1909,7 @@ public:
     std::shared_ptr<tt::IUnknown> content_doc_; /* for IFRAME / FRAME */
     std::shared_ptr<FrameNavHook> frame_nav_hook_;
     std::u16string ready_state_ = u"complete";
-    bool img_complete_ = false;
+    bool img_complete_ = false, img_failed_ = false;
     std::shared_ptr<CssStyleStore> inline_style_;
     std::shared_ptr<CssStyleStore> runtime_style_;
     bool style_attr_dirty_ = true;
@@ -2051,6 +2052,26 @@ public:
         tt_mshtml_post_task(async_fire_ev_cb, t, async_fire_ev_cancel);
     }
 
+    /* the body decides, not the status or the type (Windows 11: q1440.doc11.img.*); SVG, for which there is no decoder, is INFERRED */
+    static bool is_picture(const std::string &body)
+    {
+        const size_t text = body.find_first_not_of("\xEF\xBB\xBF \t\r\n");
+        if (text == std::string::npos) return false;
+        if (!body.compare(text, 4, "<svg") || (!body.compare(text, 5, "<?xml") && body.find("<svg") != std::string::npos)) return true;
+        IWICImagingFactory2_ *f = nullptr;
+        IWICStream_ *s = nullptr;
+        IWICBitmapDecoder_ *dec = nullptr;
+        IWICBitmapFrameDecode_ *frame = nullptr;
+        const bool ok = SUCCEEDED(wic_create_factory(&f)) && SUCCEEDED(f->CreateStream(&s)) && body.size() <= 0x7fffffff &&
+                        SUCCEEDED(s->InitializeFromMemory((BYTE *)body.data(), (DWORD)body.size())) &&
+                        SUCCEEDED(f->CreateDecoderFromStream(s, nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &frame));
+        if (frame) frame->Release();
+        if (dec) dec->Release();
+        if (s) s->Release();
+        if (f) f->Release();
+        return ok;
+    }
+
     void trigger_img_load(const std::u16string &src)
     {
         if (name_ == u"INPUT") {
@@ -2074,6 +2095,7 @@ public:
         pthread_mutex_lock(&tree_->mu_);
         cached = (tree_->loaded_img_urls_.count(src) > 0);
         if (!cached) img_complete_ = false;
+        img_failed_ = false;
         pthread_mutex_unlock(&tree_->mu_);
         if (cached) {
             if (!is_ie9_mode()) {
@@ -2090,10 +2112,14 @@ public:
         add_ref();
         auto *fctx = new (std::nothrow) ImgFetchCtx{ this, src };
         if (!fctx) { Release(); return; }
-        tt_mshtml_fetch_url_async(src, [](bool ok, std::string body, void *p) {
+        tt_mshtml_fetch_url_async(src, true, [](bool ok, std::string body, void *p) {
             auto *c = static_cast<ImgFetchCtx *>(p);
             if (!c) return;
-            if (ok && !body.empty()) {
+            ok = ok && is_picture(body);
+            pthread_mutex_lock(&c->n->tree_->mu_);
+            c->n->img_failed_ = !ok;
+            pthread_mutex_unlock(&c->n->tree_->mu_);
+            if (ok) {
                 pthread_mutex_lock(&c->n->tree_->mu_);
                 c->n->img_complete_ = true;
                 c->n->tree_->loaded_img_urls_.insert(c->url);
@@ -2124,7 +2150,8 @@ public:
         add_ref();
         auto *fctx = new (std::nothrow) LinkFetchCtx{ this };
         if (!fctx) { Release(); return; }
-        tt_mshtml_fetch_url_async(href, [](bool ok, std::string, void *p) {
+        /* a sheet that is missing or none is no error, it only has no rules (Windows 11: q1440.doc11.link.*) */
+        tt_mshtml_fetch_url_async(href, false, [](bool ok, std::string, void *p) {
             auto *c = static_cast<LinkFetchCtx *>(p);
             if (!c) return;
             c->n->dispatch_simple_event(ok ? u"load" : u"error", EventKind::Event, false, false);
@@ -8306,7 +8333,13 @@ struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
     HRESULT WINAPI get_vrml(BSTR *p) override { return n_->get_attr_bstr_opt(u"vrml", p); }
     HRESULT WINAPI put_dynsrc(BSTR v) override { return n_->set_attr_bstr(u"dynsrc", v); }
     HRESULT WINAPI get_dynsrc(BSTR *p) override { return n_->get_attr_bstr_opt(u"dynsrc", p); }
-    HRESULT WINAPI get_readyState(BSTR *p) override { return mshtml_alloc_bstr(u"complete", p); }
+    HRESULT WINAPI get_readyState(BSTR *p) override
+    {
+        pthread_mutex_lock(&n_->tree_->mu_);
+        const bool failed = n_->img_failed_;
+        pthread_mutex_unlock(&n_->tree_->mu_);
+        return mshtml_alloc_bstr(failed ? u"uninitialized" : u"complete", p);
+    }
     HRESULT WINAPI get_complete(VARIANT_BOOL *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
@@ -8702,7 +8735,13 @@ struct HtmlImgSub final : ITypedElemSub, IHTMLImgElement_d {
     HRESULT WINAPI get_vrml(BSTR *p) override { return n_->get_attr_bstr_opt(u"vrml", p); }
     HRESULT WINAPI put_dynsrc(BSTR v) override { return n_->set_attr_bstr(u"dynsrc", v); }
     HRESULT WINAPI get_dynsrc(BSTR *p) override { return n_->get_attr_bstr_opt(u"dynsrc", p); }
-    HRESULT WINAPI get_readyState(BSTR *p) override { return mshtml_alloc_bstr(u"complete", p); }
+    HRESULT WINAPI get_readyState(BSTR *p) override
+    {
+        pthread_mutex_lock(&n_->tree_->mu_);
+        const bool failed = n_->img_failed_;
+        pthread_mutex_unlock(&n_->tree_->mu_);
+        return mshtml_alloc_bstr(failed ? u"uninitialized" : u"complete", p);
+    }
     HRESULT WINAPI get_complete(VARIANT_BOOL *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
