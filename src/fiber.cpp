@@ -735,8 +735,6 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     void **fls = f->fls;
     f->fls = nullptr;
     if (fls) tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
-    if (f->alloc_size) tt_pe_stack_gone(f->mem, f->mem + f->alloc_size);
-    else tt_pe_stack_gone(f->stack_limit, f->stack_base);   /* SetThreadContexts pending on its stack (process.cpp) */
 #ifdef __x86_64__
     if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
         pthread_mutex_lock(&conv_fiber_lock);
@@ -775,6 +773,9 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     if (f->cxx_eh_state) tt_cxx_eh_fiber_free(f->cxx_eh_state);
 #endif
     if (f->actctx) tt_actctx_fiber_free(f->actctx);
+    /* SetThreadContexts pending on its stack (process.cpp) */
+    if (unmap_size) tt_pe_stack_gone(unmap_addr, (uint8_t *)unmap_addr + unmap_size);
+    else tt_pe_stack_gone(f->stack_limit, f->stack_base);
     if (unmap_size) munmap(unmap_addr, unmap_size);
     free(f);
     if (park) fiber_park_wake(park);
