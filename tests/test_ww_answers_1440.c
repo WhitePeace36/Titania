@@ -87,19 +87,6 @@ static void test_dr(void)
     c = get_dr(me);
     CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr7, armed | ran);
 
-    /* the debug registers alone, with this architecture's bit, the other one's and none: applied, and NtContinue comes back
-     * (p28_sweep277 q1440.handler.NtContinue.*, .SetThreadContext.*; there 0 on x64 and 1 on x86) */
-    for (int i = 0; i < 6; i++) {
-        static const DWORD flags[] = { 0x10, 0x10010, 0x100010 };
-        cur = i & 1 ? "NtContinue, debug registers alone" : "SetThreadContext, debug registers alone";
-        set_dr(me, b, 0, 0, 0xD0001);
-        memset(&c, 0, sizeof c);
-        c.ContextFlags = flags[i / 2]; c.Dr0 = a; c.Dr7 = 0xD0001;
-        if (i & 1) CHECKX(NtContinue(&c, FALSE), !X64); else CHECKX(SetThreadContext(me, &c), TRUE);
-        c = get_dr(me);
-        CHECKX(c.Dr0, a); CHECKX(c.Dr1, 0); CHECKX(c.Dr7, 0xD0001 | ran);
-    }
-
     cur = "own thread, local and global";   /* q1440.own.set_by_itself.armed_local_and_global_D0003, .nothing_300 */
     set_dr(me, a, 0, 0, 0xD0003);
     c = get_dr(me);
@@ -188,6 +175,20 @@ static void test_dr(void)
         TerminateProcess(pi.hProcess, 0);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     } else CHECKX(0, GetLastError());
+
+    /* the debug registers alone, with this architecture's bit, the other one's and none: applied, and NtContinue comes back
+     * (p28_sweep277 q1440.handler.NtContinue.*, .SetThreadContext.*; there 0 on x64 and 1 on x86) */
+    for (int i = 0; i < 6; i++) {
+        static const DWORD flags[] = { 0x10, 0x10010, 0x100010 };
+        cur = i & 1 ? "NtContinue, debug registers alone" : "SetThreadContext, debug registers alone";
+        set_dr(me, b, 0, 0, 0xD0001);
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = flags[i / 2]; c.Dr0 = a; c.Dr7 = 0xD0001;
+        if (i & 1) CHECKX(NtContinue(&c, FALSE), !X64); else CHECKX(SetThreadContext(me, &c), TRUE);
+        c = get_dr(me);
+        CHECKX(c.Dr0, a); CHECKX(c.Dr1, 0); CHECKX(c.Dr7, 0xD0001 | ran);
+    }
+    set_dr(me, 0, 0, 0, 0);
     VirtualFree((void *)page, 0, MEM_RELEASE);
 }
 
