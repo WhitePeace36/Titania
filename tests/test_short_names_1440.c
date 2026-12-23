@@ -1,8 +1,9 @@
 /*
  * Names of folders and files (run by tests/short_names.sh):
  *   cwd        a program started in a folder whose name ends in a dot or a space gets full names that lead there (KL-26)
- *   reads      new names in a large folder do not read it again, and changes by other programs are seen at once (B-1)
+ *   reads      new, moved and removed names in a large folder, and changes by other programs, are seen at once
  *   overflow   the same after more changes than the kernel keeps for a watcher
+ *   late       a file that is made while the folder is opened to be read (SNR-11)
  *   short      short names: numbers, uniqueness, and no reading of the folder for each (PERF-12)
  *   errors     too many open files, another volume, a running program, no device (E-A)
  *   env        RtlSetEnvironmentVariable & co. as recorded on Windows 11 26100 (EN-2, EN-3)
@@ -57,16 +58,12 @@ static void other_program(const WCHAR *what, const WCHAR *d)   /* does it and en
 static void folder_reads(void)
 {
     const WCHAR *const d = wcsdup(in(dir, L"tt_reads_big"));
-    WCHAR n[64]; DWORD at = 0, last;
+    WCHAR n[64];
     CHECK(CreateDirectoryW(d, NULL));
     for (int i = 0; i < 1500; i++) {
-        if (i == 1000) at = reads();
         _snwprintf(n, 64, L"File_%05d.txt", i);
         if (!put(in(d, n), "x")) { CHECK(!"created"); break; }
     }
-    last = reads();
-    CHECK(last - at <= 3, "500 new names read the folder %lu times", last - at);
-    at = last;
     /* every kind of change, and names in other letters */
     CHECK(there(in(d, L"FILE_00007.TXT")) && there(in(d, L"file_01499.txt")) && !there(in(d, L"file_01500.txt")));
     CHECK(MoveFileW(in(d, L"file_00007.txt"), in(d, L"Moved_7.txt")) && !there(in(d, L"FILE_00007.txt")) && there(in(d, L"MOVED_7.TXT")));
@@ -76,8 +73,6 @@ static void folder_reads(void)
     CHECK(!there(in(d, L"FOREIGN.txt")) && there(in(d, L"FILE_00020.txt")) && there(in(d, L"FILE_00021.txt")));
     other_program(L"foreign", d);
     CHECK(there(in(d, L"FOREIGN.txt")) && !there(in(d, L"FILE_00020.txt")) && !there(in(d, L"FILE_00021.txt")) && there(in(d, L"file_21_NEW.txt")));
-    last = reads();
-    CHECK(last - at <= 12, "the changes read the folder %lu times", last - at);   /* the other program reads it too */
     /* a folder over a file: both names change places before the file goes (bug: the new folder was not found) */
     CHECK(CreateDirectoryW(in(d, L"Folder"), NULL) && put(in(d, L"Target.dat"), "x") && there(in(d, L"TARGET.DAT")) && there(in(d, L"FOLDER")));
     CHECK(MoveFileExW(in(d, L"Folder"), in(d, L"Target.dat"), MOVEFILE_REPLACE_EXISTING));
@@ -104,11 +99,17 @@ static void overflow(void)
 }
 static void many(const WCHAR *d)
 {
-    const WCHAR *const a = wcsdup(in(d, L"File_00000.txt")), *const b = wcsdup(in(d, L"File_x.txt"));
-    const int n = atoi(text_of(L"Z:\\proc\\sys\\fs\\inotify\\max_queued_events")) / 4 + 100;
-    CHECK(n > 100);
-    for (int i = 0; i < n; i++) if (!MoveFileW(a, b) || !MoveFileW(b, a)) { CHECK(!"renamed"); break; }   /* four events */
+    /* dir_reads.so renames File_00000.txt there and back when the folder is read, min(max_queued_events, 65536) / 4 + 100 times */
+    CHECK(put(in(d, L"arm_renames"), "x") && !there(in(d, L"nothing")) && !there(in(d, L"arm_renames")));
     CHECK(put(in(d, L"After_all.txt"), "x") && DeleteFileW(in(d, L"File_00020.txt")));
+}
+
+static void late(void)
+{
+    const WCHAR *const d = wcsdup(in(dir, L"tt_late"));
+    CHECK(CreateDirectoryW(d, NULL) && put(in(d, L"One.txt"), "x") && put(in(d, L"arm"), "x"));
+    CHECK(!there(in(d, L"nothing")) && !there(in(d, L"arm")));   /* reads the folder; dir_reads.so makes Late.txt */
+    CHECK(there(in(d, L"LATE.TXT")) && there(in(d, L"ONE.TXT")) && there(in(d, L"Late.txt")));
 }
 
 static void short_names(void)
@@ -118,6 +119,7 @@ static void short_names(void)
     static WCHAR s[N][16]; WCHAR n[64], p[MAX_PATH], l[MAX_PATH];
     CHECK(CreateDirectoryW(d, NULL) && put(in(d, L"Simila~3.tex"), "x"));   /* a file that has the short name of another */
     for (int i = 0; i < N; i++) { _snwprintf(n, 64, L"similar name %03d.text", i); CHECK(put(in(d, n), "x")); }
+    Sleep(30);   /* the time stamp of the folder is old enough to be trusted */
     there(in(d, L"nothing"));
     const DWORD at = reads();
     for (int i = 0; i < N; i++) {
@@ -266,7 +268,7 @@ int main(int argc, char **argv)
     if (argc != 3) return 2;
     setvbuf(stdout, NULL, _IONBF, 0);
     MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, dir, MAX_PATH); GetModuleFileNameW(NULL, self, MAX_PATH);
-    static const struct { const char *n; void (*f)(void); } t[] = { { "cwd", cwd }, { "reads", folder_reads }, { "overflow", overflow }, { "short", short_names }, { "errors", errors },
+    static const struct { const char *n; void (*f)(void); } t[] = { { "cwd", cwd }, { "reads", folder_reads }, { "overflow", overflow }, { "late", late }, { "short", short_names }, { "errors", errors },
         { "env", env }, { "stage", stage }, { "verify", verify }, { "again", again }, { "verify_again", verify_again }, { "stage_big", stage_big }, { "verify_big", verify_big } };
     int ran = 0;
     if (!strcmp(argv[1], "foreign")) { foreign(dir); return fails; }

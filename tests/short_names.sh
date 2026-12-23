@@ -19,7 +19,7 @@ cwd)
             [ -f "$D/$f/$o" ] && [ ! -e "$D/$n/$o" ] || { echo "FAIL: $o was not saved in \"$f\""; fail=1; }
         done
     done;;
-reads|short|overflow)
+reads|short|overflow|late)
     : >"$D/count"
     # (the preloaded file is for the runtime's word size)
     TT_DIR_READS=$D/count LD_PRELOAD=$B/dir_reads.so "$T" "$X" $part "$W" || fail=1;;
