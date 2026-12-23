@@ -9191,6 +9191,11 @@ src/util/guest_array.h      ^test_gdi_guest_memory_1440\b
 tests/test_gdi_guest_memory_1440.c ^test_gdi_guest_memory_1440\b
 src/frame_trace.cpp            ^test_frame_trace_1440\b
 src/frame_trace.h              ^test_frame_trace_1440\b
+src/util/call_site.h           ^test_frame_trace_1440\b
+src/util/call_site.h           ^(seh|process|threads)\b
+src/util/own_symbols.h         ^test_frame_trace_1440\b
+tests/own_wait.c               ^test_frame_trace_1440 own\b
+src/syscall.cpp                ^test_frame_trace_1440 own\b
 src/vulkan.cpp                 ^test_frame_trace_1440\b
 src/opengl.cpp                 ^test_frame_trace_1440\b
 src/sync.cpp                   ^test_frame_trace_1440\b
