@@ -3,6 +3,7 @@
 # Uses no Titania binaries; verifies parallelism, isolation (PID namespace, private dirs), grouping, BRE markers,
 # failure logs/counts, timeout process-group kill, and Makefile job-count derivation.
 set -u
+unset TT_RUN_LOCKED TITANIA_TEST_QUIET TITANIA_TEST_BUILD   # of the runner that starts this
 cd "$(dirname "$0")/.." || exit 1
 D=$(mktemp -d) || exit 1
 fails=0
@@ -28,10 +29,11 @@ for i in 1 2 3 4; do
     ' sh "$D" "$i" >"$Q/$(printf '%05d' $i)"
 done
 
-# How long do the runner and all its jobs sleep at the same time: 0 to 30 ms, at any load; a runner that waits 1 s: 1 s. (A limit for the
-# whole time was red under load without a fault, one that grew with the load hid a fault, jobs counted beside it did both)
+# How long do the runner and all its jobs sleep at the same time: 0 to 30 ms, at any load; a runner that waits 1 s: 1 s. And their processor
+# time: 200 ms, more in one that is busy instead. (A limit for the whole time was red under load without a fault, one that grew with the
+# load hid a fault, jobs counted beside it did both)
 cat >"$D/asleep.py" <<'EOF'
-import os, subprocess, sys, time
+import os, resource, subprocess, sys, time
 def states(pid):   # of the threads of pid and of all it started
     try:
         for t in os.listdir(f'/proc/{pid}/task'):
@@ -43,21 +45,34 @@ while p.poll() is None:
     now = time.monotonic(); all_sleep = all(s in 'SZ' for s in states(p.pid))
     if all_sleep and since: asleep += now - since
     since = now if all_sleep else None; time.sleep(0.005)
-open(sys.argv[1], 'w').write(str(int(1000 * asleep))); sys.exit(p.returncode)
+u = resource.getrusage(resource.RUSAGE_CHILDREN)
+open(sys.argv[1], 'w').write(f'{1000 * asleep:.0f} {1000 * (u.ru_utime + u.ru_stime):.0f}'); sys.exit(p.returncode)
 EOF
 out=$(python3 -I "$D/asleep.py" "$D/asleep" python3 -I tests/par_run.py --jobs 4 --queue "$Q" --cwd "$D" --work "$W" --nlog 0 --logs "$L" --counts "$C")
-rc=$?; n=$(cat "$D/asleep"); python3 -I "$D/asleep.py" "$D/asleep-1s" sh -c 'sleep 1 & wait'
+rc=$?; read -r n busy <"$D/asleep"
+python3 -I "$D/asleep.py" "$D/asleep-1s" sh -c 'sleep 1 & wait' & python3 -I "$D/asleep.py" "$D/busy-1s" sh -c 'python3 -I -c "import time
+while time.process_time() < 1.1: pass" & wait'; wait
 
 ck "par_run --jobs 4 exited 0" '[ "$rc" = 0 ]'
 ck "par_run --jobs 4 ran the 4 at the same time (each waits for the other three)" '[ "$(cat "$C")" = "4 0 4" ]' || printf '%s\n' "$out"
 ck "par_run --jobs 4 waits for nothing (all asleep for $n ms, under 200)" '[ "$n" -lt 200 ]'
-ck "a wait of 1 s would be seen ($(cat "$D/asleep-1s") ms)" '[ "$(cat "$D/asleep-1s")" -gt 800 ]'
+ck "par_run --jobs 4 computes for $busy ms, under 1000" '[ "$busy" -lt 1000 ]'
+ck "a wait of 1 s would be seen ($(cat "$D/asleep-1s") ms asleep, busy)" '[ "$(cut -d" " -f1 "$D/asleep-1s")" -gt 800 ]'
+ck "a busy second would be seen ($(cat "$D/busy-1s") ms asleep, busy)" '[ "$(cut -d" " -f2 "$D/busy-1s")" -ge 1000 ]'
 ck "all 4 tests got distinct TITANIA_PREFIX" '[ "$(cut -d"|" -f1 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct TMPDIR" '[ "$(cut -d"|" -f2 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct XDG_RUNTIME_DIR" '[ "$(cut -d"|" -f3 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests ran in PID namespaces of their own" '[ "$(cut -d"|" -f4 "$D"/env-* | grep -vx "$(readlink /proc/self/ns/pid)" | sort -u | wc -l)" = 4 ]'
 ck "all 4 per-test logs written" '[ "$(ls "$L"/*.log 2>/dev/null | wc -l)" = 4 ]'
 ck "per-test scratch dirs cleaned up" '[ -z "$(ls -A "$W" 2>/dev/null)" ]'
+
+# Deleting what a test left: folders without permissions too, but nothing behind a link (bug: chmod -R follows the one it is given)
+mkdir -p "$D/rf/closed/sub/x" "$D/rf/stuck" "$D/rf/theirs/sub"; ln -s ../theirs "$D/rf/stuck/link"; ln -s "$D/rf/theirs" "$D/rf/closed/link"
+chmod 500 "$D/rf/theirs/sub" "$D/rf/theirs" "$D/rf/stuck"; chmod 0 "$D/rf/closed/sub"
+python3 -I -c 'import sys; sys.path.insert(0, "tests"); import par_run; [par_run.rmtree_force(p) for p in sys.argv[1:]]' "$D/rf/closed" "$D/rf/stuck/link"
+ck "rmtree_force deletes a folder without permissions" '[ ! -e "$D/rf/closed" ]'
+ck "rmtree_force changes nothing behind a link" '[ "$(stat -c %a "$D/rf/theirs" "$D/rf/theirs/sub" | tr "\n" " ")" = "500 500 " ]' || stat -c '%a %n' "$D/rf/theirs" "$D/rf/theirs/sub"
+chmod -R u+rwX "$D/rf"
 
 # 3. Grouping (sequential order) + pfx: shared prefix group + BRE markers + failure reporting + timeout kill
 Q2=$D/q2; W2=$D/w2; L2=$D/logs2; C2=$D/counts2
@@ -262,7 +277,7 @@ account() { printf '%s:x:%s:%s::%s:/bin/sh\n' "$1" "$(id -u)" "$(id -g)" "$2" >"
 etc_passwd="--ro-bind $D/passwd $(realpath /etc/passwd)"
 starts() {   # starts WANT-RC WANT-TEXT NAME COMMAND...: the exit code, a line of the output; whether the list starts: only if WANT-TEXT says so
     want=$1 text=$2 n=$3; shift 3; command rm -rf "$S/build"
-    out=$(env -u TT_RUN_LOCKED -u TITANIA_TEST_NO_SANDBOX -u TITANIA_TEST_QUIET -u TITANIA_TEST_BUILD "$@" 2>&1); rc=$?
+    out=$(env -u TITANIA_TEST_NO_SANDBOX "$@" 2>&1); rc=$?
     ck "run_tests.sh $n: exit code $want" '[ $rc = "$want" ]' || printf '%s\n' "$out" | head -5
     ck "run_tests.sh $n: says $text" 'printf "%s\n" "$out" | grep -qF -- "$text"' || printf '%s\n' "$out" | head -5
     [ "$text" = "THE LIST STARTS" ] || ck "run_tests.sh $n: starts nothing, makes nothing" '[ ! -e "$S/build" ] && ! printf "%s\n" "$out" | grep -q "THE LIST STARTS"'
@@ -279,6 +294,9 @@ for n in 'r&d' 'John Doe' 'CORP\timon' "o'neil"; do
     account "$n" "$home"
     starts 2 "tests/sandbox.sh -w" "where the home directory of the account $n is writable" $box $etc_passwd --tmpfs "$home" --setenv HOME /nonexistent sh "$S/tests/run_tests.sh"
 done
+echo "x:x:1:1::/:/bin/sh" >"$D/passwd"; : >"$D/empty"; getent=$(realpath "$(command -v getent)")
+starts 2 "tests/sandbox.sh -w" "where the user has no account" $box $etc_passwd --tmpfs "$home" sh "$S/tests/run_tests.sh"
+starts 2 "tests/sandbox.sh -w" "where getent does not run" $box --ro-bind "$D/empty" "$getent" --tmpfs "$home" sh "$S/tests/run_tests.sh"
 starts 2 "tests/sandbox.sh -w" "beside the user's session" $box --setenv XDG_RUNTIME_DIR "$D/rt-bus" sh "$S/tests/run_tests.sh"
 starts 2 "tests/sandbox.sh -w" "beside the user's session bus, found by its address" $box --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$D/rt-bus/bus,guid=1" sh "$S/tests/run_tests.sh"
 for a in "unix:abstract=/tmp/dbus-1" "unix:path=/nonexistent,guid=1;unix:path=$D/rt-bus/bus" "unix:guid=1,path=$D/rt-bus/bus" "unix:path=$D/rt%2dbus/bus"; do
@@ -287,11 +305,17 @@ done
 starts 2 "tests/sandbox.sh -w" "beside the session in /run/user, XDG_RUNTIME_DIR elsewhere" $box --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "with the address of a bus that is out of reach" $box --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=/nonexistent/bus,guid=1" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "where the home directory is writable, on purpose" $box --tmpfs "$home" --setenv TITANIA_TEST_NO_SANDBOX 1 sh "$S/tests/run_tests.sh"
-# What scripts and runs that were killed left in the build directory goes at the next start: only their names, only when an hour old
-command rm -rf "$S/build"; mkdir -p "$S/build/left-test.aaaaaa/pfx" "$S/build/left-test.bbbbbb" "$S/build/backup.aaaaaa" "$S/build/left-test.keep"; echo 'T=$(mktemp -d "$B/left-test.XXXXXX")' >"$S/tests/left.sh"
-touch -d "2 hours ago" "$S/build/left-test.aaaaaa" "$S/build/backup.aaaaaa" "$S/build/left-test.keep"
-out=$(env -u TT_RUN_LOCKED $box sh "$S/tests/run_tests.sh" 2>&1)
-ck "run_tests.sh deletes what a killed script left" '[ "$(ls "$S/build" | tr "\n" " ")" = "backup.aaaaaa left-test.bbbbbb left-test.keep test-logs " ]' || { printf '%s\n' "$out"; ls "$S/build"; }
+# What scripts and runs that were killed left in the build directory goes at the next start: only their names, only when an hour
+# old, not what KEEP=1 keeps, not a prefix in use
+command rm -rf "$S/build"; mkdir -p "$S/build/left-test.aaaaaa/pfx" "$S/build/left-test.bbbbbb" "$S/build/backup.aaaaaa" "$S/build/left-test.keep"
+mkdir -p "$S/build/left-test.closed/pfx/x" "$S/build/left-test.iskept" "$S/build/left-test.in-use/a b/services" "$S/build/left-test.unused/a b/services"; echo 'T=$(mktemp -d "$B/left-test.XXXXXX")' >"$S/tests/left.sh"
+TITANIA_TEST_NO_SANDBOX=1 KEEP=1 sh -c '. tests/in_sandbox.sh; rm_prefixes /no/runtime "$@"' sh "$S/build/left-test.iskept" "$S/build/no-such-folder"
+ck "KEEP=1 keeps a script's folders" '[ -d "$S/build/left-test.iskept" ] && [ ! -e "$S/build/no-such-folder" ]'
+chmod 0 "$S/build/left-test.closed/pfx/x"; chmod 500 "$S/build/left-test.closed/pfx"; : >"$S/build/left-test.unused/a b/services/svchost.lock"
+exec 5>"$S/build/left-test.in-use/a b/services/svchost.lock"; flock -s 5
+for n in left-test.aaaaaa left-test.closed left-test.iskept left-test.in-use left-test.unused left-test.keep backup.aaaaaa; do touch -d "2 hours ago" "$S/build/$n"; done
+out=$($box sh "$S/tests/run_tests.sh" 2>&1); exec 5>&-
+ck "run_tests.sh deletes what a killed script left" '[ "$(ls "$S/build" | tr "\n" " ")" = "backup.aaaaaa left-test.bbbbbb left-test.in-use left-test.iskept left-test.keep test-logs " ] && [ -z "$(printf "%s\n" "$out" | grep -i "denied")" ]' || { printf '%s\n' "$out"; ls "$S/build"; }
 ck "the workflow starts run_tests.sh without a sandbox on purpose" 'grep -q "^u env TITANIA_CI=1 TITANIA_TEST_NO_SANDBOX=1 " .github/ci/run-check.sh'
 
 # 3i. Every other script that starts Titania asks the same question (tests/in_sandbox.sh) before it does anything (bugs NOSBX-1 to
@@ -336,6 +360,8 @@ for n in 'r&d' 'John Doe' 'CORP\timon' "o'neil"; do
     account "$n" /mnt/user; out=$(corpus $u/default b "--unsetenv HOME"); rc=$?
     ck "corpus.sh with the prefix of the account $n, HOME unset: refused, nothing started" '[ $rc = 2 ] && [ "$(ls "$D/cx/logs")" = a ]' || printf '%s\n' "$out" | tail -3
 done
+echo "x:x:1:1::/:/bin/sh" >"$D/passwd"; out=$(corpus /mnt/pfx b); rc=$?
+ck "corpus.sh for a user without an account: refused, nothing started" '[ $rc = 2 ] && [ "$(ls "$D/cx/logs")" = a ]' || printf '%s\n' "$out" | tail -3
 ck "no script makes shell text of the account's name" '! grep -nE "eval.*(id -un|whoami|USER|LOGNAME)" $(find tests gen -name "*.sh" ! -name par_runner_test.sh)'
 # diff_run.py runs a program below a runtime only in tests/sandbox.sh
 printf '%s\n' '#!/bin/sh' 'awk "\$5 == \"/\" {print \"root\", substr(\$6, 1, 2)}" /proc/self/mountinfo | tail -1; echo "$PWD $TITANIA_PREFIX $TITANIA_STRICT"' >"$D/rt.sh"; chmod +x "$D/rt.sh"

@@ -26,8 +26,8 @@ REGEX_META = set('.*^$\\[')
 
 def rmtree_force(path):
     if path and os.path.exists(path) and subprocess.run(['rm', '-rf', '--', path], stderr=subprocess.DEVNULL).returncode:
-        # directories a test left without permissions (chmod -R follows no link: prefixes link to the user's files)
-        subprocess.run(['sh', '-c', 'chmod -R u+rwX -- "$1"; rm -rf -- "$1"', 'sh', path], stderr=subprocess.DEVNULL)
+        # directories a test left without permissions (chmod -R follows only a link it is given: prefixes link to the user's files)
+        subprocess.run(['sh', '-c', '[ -L "$1" ] || chmod -R u+rwX -- "$1"; rm -rf -- "$1"', 'sh', path], stderr=subprocess.DEVNULL)
 
 
 # Each test runs in a PID namespace of its own (bwrap; mounts and files stay the host's). Unless bwrap is setuid

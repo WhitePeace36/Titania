@@ -15,7 +15,7 @@ B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 EXE=$(cd "$B/tests" && pwd)/skeleton.exe
 T=$(mktemp -d "$(cd "$B" && pwd)/skeleton-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
+trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 export TITANIA_VCREDIST=0 TITANIA_STRICT=1
