@@ -1915,6 +1915,24 @@ DWORD tt_services_explorer_pid(void)
     if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
     return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }
+/* "pid start" of the host that holds <name>.lock (fd), in one write into that file; <name>.pid is a link to it. Bug: the
+ * .pid was a new file at every start of a host, so a prefix changed whenever a program came after the last hosts' end */
+static void list_host(int fd, const std::string &name, pid_t child)
+{
+    const std::string pid = dir() + "/" + name + ".pid", lock = name + ".lock";
+    char e[64];
+    const int n = snprintf(e, sizeof e, "%-10u %-20llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
+    struct stat st;
+    const bool timed = !fstat(fd, &st);
+    if (pwrite(fd, e, (size_t)n, 0) != n) return;   /* (a file never blocks a signal's way: no EINTR) */
+    const timespec ts[2] = { { 0, UTIME_OMIT }, st.st_mtim };
+    if (timed) (void)futimens(fd, ts);   /* the lock's time stays its own */
+    char to[64];
+    const ssize_t l = readlink(pid.c_str(), to, sizeof to);
+    if (l == (ssize_t)lock.size() && !memcmp(to, lock.data(), lock.size())) return;
+    unlink(pid.c_str());
+    (void)!symlink(lock.c_str(), pid.c_str());
+}
 static void start_explorer_host(void)
 {
     if (!tt_prefix || !*tt_prefix) return;
@@ -1928,9 +1946,7 @@ static void start_explorer_host(void)
             int r = spawn_service_host(EXPLORER_EXE, nullptr, fd, all, &child, &exe);
             close(all);
             if (!r) {
-                char e[64];
-                snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
-                write_atomic(dir() + "/explorer.pid", e);
+                list_host(fd, "explorer", child);
                 tt::U16 cmd(EXPLORER_EXE);
                 tt_proclist_register_child(child, 0, exe, cmd.c_str(), false, 0);
                 free(exe);
@@ -1983,9 +1999,7 @@ static DWORD start_host(int g, int fd, bool *failed)
     tt::U16 cmd(hc);
     tt_proclist_register_child(child, 0, exe, cmd.c_str(), true, parent);   /* listed before anybody knows its id */
     free(exe);
-    char e[64];
-    snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
-    write_atomic(dir() + "/" + host_file(g, ".pid"), e);
+    list_host(fd, host_file(g, ""), child);
     reap_later(child);
     return (DWORD)child;
 }
