@@ -1695,9 +1695,10 @@ static void test_resume_playback(void)
         MFCLOCK_STATE cst = MFCLOCK_STATE_INVALID;
         /* at the end the session stops its clock (it reads 0 then) and sends MESessionEnded after that: the state, read
          * after the time, tells a time of the running clock; the end itself is waited for above */
-        if (pc && IMFPresentationClock_GetCorrelatedTime(pc, 0, &ct, &sys) == S_OK &&
-            IMFPresentationClock_GetState(pc, 0, &cst) == S_OK && cst == MFCLOCK_STATE_STOPPED) stopped = 1;
-        else if (pc && cst == MFCLOCK_STATE_RUNNING) {
+        if (pc && IMFPresentationClock_GetCorrelatedTime(pc, 0, &ct, &sys) == S_OK) {
+            HRESULT chr = IMFPresentationClock_GetState(pc, 0, &cst);
+            if (chr == S_OK && cst == MFCLOCK_STATE_STOPPED) { stopped = 1; Sleep(2); continue; }
+            CHECK(chr == S_OK && cst == MFCLOCK_STATE_RUNNING);
             CHECK(!stopped);   /* only the end stops it */
             if (prev >= 0 && ct < prev) back++;
             if (prev >= 0 && ct - prev > max_step) max_step = ct - prev;
