@@ -6758,12 +6758,28 @@ static WINAPI SLIST_ENTRY *tt_InterlockedPushEntrySList(SLIST_HEADER *h, SLIST_E
 static WINAPI SLIST_ENTRY *tt_InterlockedPopEntrySList(SLIST_HEADER *h)
 {
     slist_raw o = raw_load(h);
-    SLIST_ENTRY *first;
+    SLIST_ENTRY *first, *next;
+again:
     do {
         first = raw_first(o);
         if (!first) return NULL;
-    } while (!raw_cas(h, &o, raw_make(first->Next, raw_depth(o) - 1, raw_seq(o) + 1)));
+        /* first->Next, with an entry in the fault handlers' table (kernel32_heap.cpp, tt_peek_resume) */
+        __asm__ goto("1: mov (%1), %0\n"
+                     ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                     : "=r"(next) : "r"(first) : "memory" : fault);
+    } while (!raw_cas(h, &o, raw_make(next, raw_depth(o) - 1, raw_seq(o) + 1)));
     return first;
+fault:
+    /* Another thread popped the entry and freed it: again with the new head, as the Windows kernel does
+     * (ExpInterlockedPopEntrySListFault). The same head: the program's own fault, by a read outside the table.
+     * (No call here: it would cost the path above a frame.) */
+    uint64_t seq = raw_seq(o);
+    o = raw_load(h);
+    if (raw_first(o) == first && raw_seq(o) == seq) {
+        (void)*(SLIST_ENTRY *volatile *)first;
+        o = raw_load(h);
+    }
+    goto again;
 }
 static WINAPI SLIST_ENTRY *tt_InterlockedFlushSList(SLIST_HEADER *h)
 {
