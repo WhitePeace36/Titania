@@ -853,7 +853,7 @@ void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines
     /* The SIMD writers of 8-bit planes store 16 bytes at a time and are exact only in the last two rows: they spill
      * into what follows a narrow row, a border, or (bottom-up) the row above. Packed formats are written exactly. */
     bool planes = dst[1] || pix == AV_PIX_FMT_GRAY8;
-    if (!planes || (dst_lines[0] == dw && dw >= 64 && pix != AV_PIX_FMT_YUV410P /* chroma rows end 4 lines early */)) {
+    if (!planes || (dst_lines[0] == dw && dw >= 64 && !(dw & 3) /* 4:1:0 to 4:2:0 doubles whole chroma bytes */ && pix != AV_PIX_FMT_YUV410P /* chroma rows end 4 lines early */)) {
         av.sws_scale(c, src, src_lines, 0, src_h, dst, dst_lines);
         return;
     }

@@ -773,7 +773,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 BYTE *p = nullptr; DWORD len = 0, max_len = 0;
                 if (b->Lock(&p, &max_len, &len) < 0) { b->Release(); return false; }
                 size_t avail = (len == 0 && is_videoproc()) ? max_len : len;
-                /* lock_ is held here and below: a fault would end the process, so memory that is not readable fails instead */
+                /* here and below: memory that is not readable fails the call before FFmpeg starts on it */
                 bool ok = tt_mem_readable(p, avail) && custom_yuv_unpack(ck, p, avail, f->width, f->height, &custom_in_buf_, f);
                 b->Unlock();
                 b->Release();
@@ -2637,8 +2637,7 @@ public:
                                 }
                             } else {
                                 AVPacket *pkt = ensure_pkt();
-                                if (!tt_mem_readable(p, len)) hr = E_INVALIDARG;
-                                else if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
+                                if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
                                 else {
                                     memcpy(pkt->data, p, len);
                                     LONGLONG ts, dur;
@@ -2707,7 +2706,7 @@ public:
             bool conv_swap_uv = false;
             DWORD out_sz = 0;
             {
-                tt::ScopedLock l(lock_);
+                UnwindLock l(lock_);   /* the program's buffers are locked and read below */
                 if (!in_) {
                     hr = MF_E_TRANSFORM_TYPE_NOT_SET;
                 } else if (!dst && is_h264dec() && !d3d_mgr_) {
@@ -2900,7 +2899,7 @@ public:
             HRESULT prep_hr = S_OK;
             DWORD pre_status = 0;
             {
-                tt::ScopedLock l(lock_);
+                UnwindLock l(lock_);   /* as above */
                 if (!in_ || !out_) {
                     prep_hr = MF_E_TRANSFORM_TYPE_NOT_SET;
                 } else if (!dst && is_aacdec()) {

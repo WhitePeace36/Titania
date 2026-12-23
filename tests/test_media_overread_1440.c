@@ -3,10 +3,13 @@
  * because a fault inside the runtime ends it.
  *   vp1d, vp2d         VideoProcessorMFT: a source frame that ends right before a PAGE_NOACCESS page
  *   convert, encode    the sink writer's converter and encoder with such frames
- *   aperture, narrow   8-bit planes written outside their rectangle or their row
+ *   aperture, narrow, rgb8  8-bit planes written outside their rectangle or their row
  *   bottomup, y41p     the same in the DirectShow MPEG video decoder (RGB8, Y41P)
  *   badvideo, badaudio a media sample whose memory is not readable: an access violation, not the end of the process
- *   bad-*              the MFTs and the sink writer with an IMFMediaBuffer whose memory is not readable: an error, and usable afterwards
+ *   yvu9               planes of an odd width scaled from 4:1:0 to 4:2:0
+ *   bad-*              the MFTs and the sink writer with an IMFMediaBuffer whose memory is not readable: an error (H.264:
+ *                      an access violation in ProcessInput), and usable afterwards
+ *   fault-*            an access violation raised in ProcessOutput by the buffer itself: caught, and no lock stays held
  *   rects              IMFMediaEngine::TransferVideoFrame with unreadable rectangles: likewise, and usable afterwards
  *   texture            the same into BGRA and NV12 textures (needs D3D11), and a narrow NV12 texture
  */
@@ -42,6 +45,7 @@ typedef struct {
     DWORD len;
     LONG pitch;   /* 0: no IMF2DBuffer */
     UINT h;       /* rows of a bottom-up image */
+    volatile BYTE *fault;   /* read by Lock and Lock2D: a page that is not readable */
 } Frame;
 #define F2(i) ((Frame *)((BYTE *)(i) - offsetof(Frame, iface2d)))
 static HRESULT frame_qi(Frame *f, REFIID iid, void **out)
@@ -65,6 +69,7 @@ static ULONG WINAPI fb_release(IMFMediaBuffer *i) { return frame_release((Frame 
 static HRESULT WINAPI fb_lock(IMFMediaBuffer *i, BYTE **p, DWORD *max, DWORD *len)
 {
     Frame *f = (Frame *)i;
+    if (f->fault) (void)*f->fault;
     *p = f->p;
     if (max) *max = f->len;
     if (len) *len = f->len;
@@ -80,6 +85,7 @@ static ULONG WINAPI f2_release(IMF2DBuffer *i) { return frame_release(F2(i)); }
 static HRESULT WINAPI f2_get(IMF2DBuffer *i, BYTE **p, LONG *pitch)
 {
     Frame *f = F2(i);
+    if (f->fault) (void)*f->fault;
     *p = f->pitch < 0 ? f->p - (LONG_PTR)f->pitch * (f->h - 1) : f->p;
     *pitch = f->pitch;
     return S_OK;
@@ -144,13 +150,22 @@ static IMFMediaType *vtype(const GUID *sub, UINT w, UINT h, LONG stride, const M
     if (area) IMFMediaType_SetBlob(t, &MF_MT_MINIMUM_DISPLAY_APERTURE, (const BYTE *)area, sizeof *area);
     return t;
 }
-/* one frame through the VideoProcessorMFT; the types and the frame are released */
+static const GUID T_CLSID_ColorConvert = { 0x98230571, 0x0087, 0x4204, { 0xb0, 0x20, 0x32, 0x82, 0x53, 0x8e, 0x57, 0xd3 } };
+static const GUID *vp_clsid = &T_CLSID_VideoProcessor;
+/* one frame through the VideoProcessorMFT, or vp_clsid (which wants an output sample); the types and the frame are released */
 static HRESULT vp(IMFMediaType *in, IMFMediaType *out, Frame *f, BYTE *dst, DWORD cap, DWORD *got)
 {
     IMFTransform *m = NULL;
-    HRESULT hr = CoCreateInstance(&T_CLSID_VideoProcessor, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&m);
+    HRESULT hr = CoCreateInstance(vp_clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&m);
     IMFSample *s = sample_of(f, 0);
     MFT_OUTPUT_DATA_BUFFER o = { 0 };
+    if (vp_clsid != &T_CLSID_VideoProcessor) {
+        IMFMediaBuffer *b = NULL;
+        MFCreateSample(&o.pSample);
+        MFCreateMemoryBuffer(cap, &b);
+        IMFSample_AddBuffer(o.pSample, b);
+        IMFMediaBuffer_Release(b);
+    }
     DWORD st = 0;
     *got = 0;
     if (hr == S_OK) hr = IMFTransform_SetInputType(m, 0, in, 0);
@@ -233,7 +248,29 @@ static IMFMediaType *atype(const GUID *sub, UINT bits, UINT align, UINT avg, con
     if (user) IMFMediaType_SetBlob(t, &MF_MT_USER_DATA, user, user_len);
     return t;
 }
-/* the types are released; a bad sample is refused or dropped, and the next good one is accepted */
+typedef struct { IMFTransform *m; IMFSample *s; HRESULT flush, in; } Good;
+static DWORD WINAPI good_thread(void *p)
+{
+    Good *g = p;
+    g->flush = IMFTransform_ProcessMessage(g->m, MFT_MESSAGE_COMMAND_FLUSH, 0);
+    g->in = IMFTransform_ProcessInput(g->m, 0, g->s, 0);
+    return 0;
+}
+/* flush and a good sample from another thread: hangs when the exception left a lock held */
+static BOOL good_from_thread(const char *name, IMFTransform *m, DWORD len, LONG pitch, UINT h)
+{
+    static Good g;   /* outlives a thread that hangs */
+    g = (Good){ m, sample_of(frame(len, FALSE, pitch, h), 1), E_FAIL, E_FAIL };
+    HANDLE t = CreateThread(NULL, 0, good_thread, &g, 0, NULL);
+    BOOL done = WaitForSingleObject(t, 5000) == WAIT_OBJECT_0;
+    CHECK(done, "%s: a call from another thread hangs", name);
+    if (!done) return FALSE;
+    CHECK(g.flush == S_OK && g.in == S_OK, "%s: from another thread: flush %#lx, input %#lx", name, g.flush, g.in);
+    CloseHandle(t);
+    IMFSample_Release(g.s);
+    return TRUE;
+}
+/* the types are released; ProcessInput raises an access violation (refused) or the sample is dropped, and the next good one is accepted */
 static void bad_mft(const char *name, const GUID *clsid, IMFMediaType *in, IMFMediaType *out, DWORD len, BOOL refused)
 {
     IMFTransform *m = NULL;
@@ -247,12 +284,18 @@ static void bad_mft(const char *name, const GUID *clsid, IMFMediaType *in, IMFMe
         MFT_OUTPUT_DATA_BUFFER o = { 0 };
         DWORD st;
         IMFSample *s = sample_of(bad ? bad_frame(len, 0, 0) : frame(len, FALSE, 0, 0), 0);
-        HRESULT a = IMFTransform_ProcessInput(m, 0, s, 0), b;
+        HRESULT a = S_OK, b;
+        if (bad && refused) {
+            CHECK(RAISES_AV(IMFTransform_ProcessInput(m, 0, s, 0)), "%s: no access violation", name);
+            if (!good_from_thread(name, m, len, 0, 0)) return;
+            continue;
+        }
+        a = IMFTransform_ProcessInput(m, 0, s, 0);
         MFCreateSample(&o.pSample);
         MFCreateMemoryBuffer(sizeof pcm, &ob);
         IMFSample_AddBuffer(o.pSample, ob);
         b = IMFTransform_ProcessOutput(m, 0, 1, &o, &st);
-        if (bad) CHECK(refused ? a == E_INVALIDARG : a == S_OK && b != S_OK, "%s: unreadable: input %#lx, output %#lx", name, a, b);
+        if (bad) CHECK(a == S_OK && b != S_OK, "%s: unreadable: input %#lx, output %#lx", name, a, b);
         else CHECK(a == S_OK, "%s: good sample after it: %#lx", name, a);
         IMFMediaBuffer_Release(ob);
         IMFSample_Release(o.pSample);
@@ -261,6 +304,30 @@ static void bad_mft(const char *name, const GUID *clsid, IMFMediaType *in, IMFMe
     if (m) IMFTransform_Release(m);
     IMFMediaType_Release(in);
     IMFMediaType_Release(out);
+}
+static void test_fault(const char *c)
+{
+    BOOL pcm = !strcmp(c, "pcm");
+    LONG pitch = !strcmp(c, "nv12-2d") ? 64 : 0;
+    DWORD len = pcm ? 8000 : 64 * 72, st;
+    IMFTransform *m = NULL;
+    HRESULT hr = CoCreateInstance(pcm ? &T_CLSID_Resampler : &T_CLSID_VideoProcessor, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&m);
+    if (hr == S_OK) hr = IMFTransform_SetInputType(m, 0, pcm ? atype(&MFAudioFormat_PCM, 16, 4, 176400, NULL, 0) : vtype(&MFVideoFormat_NV12, 64, 48, 64, NULL), 0);
+    if (hr == S_OK) hr = IMFTransform_SetOutputType(m, 0, pcm ? atype(&MFAudioFormat_Float, 32, 8, 352800, NULL, 0) : vtype(&MFVideoFormat_RGB32, 64, 48, 256, NULL), 0);
+    CHECK(hr == S_OK, "%s: set-up %#lx", c, hr);
+    if (hr != S_OK) return;
+    IMFMediaBuffer *ob = NULL;
+    MFT_OUTPUT_DATA_BUFFER o = { 0 };
+    MFCreateSample(&o.pSample);
+    MFCreateMemoryBuffer(1 << 17, &ob);
+    IMFSample_AddBuffer(o.pSample, ob);
+    Frame *f = frame(len, FALSE, pitch, 48);
+    CHECK(IMFTransform_ProcessInput(m, 0, sample_of(f, 0), 0) == S_OK, "%s: input", c);
+    f->fault = f->base + ((len + 4095) & ~4095u) + 4096;   /* the PAGE_NOACCESS page */
+    CHECK(RAISES_AV(IMFTransform_ProcessOutput(m, 0, 1, &o, &st)), "%s: no access violation", c);
+    if (!good_from_thread(c, m, len, pitch, 48)) return;
+    hr = IMFTransform_ProcessOutput(m, 0, 1, &o, &st);
+    CHECK(hr == S_OK, "%s: good sample after it: %#lx", c, hr);
 }
 static void test_badbuffer(const char *c)   /* one place that reads the buffer each: the first fault would hide the others */
 {
@@ -455,6 +522,29 @@ static void test_narrow(void)
         if (!i) check_plane(name, w, h, out_a + w * h, 2, c * 2);
         else { check_plane(name, w, h, out_a + w * h, 1, c); check_plane(name, w, h, out_a + w * h + c, 1, c); }
     }
+}
+static void test_yvu9(void)   /* FFmpeg doubles whole chroma bytes: one too many when the width is 1 or 2 more than a multiple of 4 */
+{
+    static const UINT W[] = { 64, 65, 66, 67, 68, 129, 130 };
+    vp_clsid = &T_CLSID_ColorConvert;   /* the video processor does not take YVU9 */
+    for (int k = 0; k < 7; k++) {
+        UINT w = W[k], h = 16, cw = (w + 1) / 2;
+        DWORD n, c4 = (w + 3) / 4 * (h / 4), want = w * h + cw * (h / 2) * 2;
+        Frame *f = frame(w * h + c4 * 2, FALSE, 0, h);
+        /* chroma changes along the row only, so that a byte written past a row differs from the one it replaces */
+        memset(f->p, 80, w * h);
+        for (DWORD q = 0; q < c4 * 2; q++) f->p[w * h + q] = (BYTE)(q < c4 ? 30 + q % ((w + 3) / 4) * 3 : 230 - q % ((w + 3) / 4) * 3);
+        HRESULT hr = vp(vtype(&SUB_YVU9, w, h, 0, NULL), vtype(&MFVideoFormat_I420, w, h, 0, NULL), f, out_a, sizeof out_a, &n);
+        CHECK(hr == S_OK && n == want, "YVU9 %ux%u: %#lx, %lu bytes, want %lu", w, h, hr, n, want);
+        if (hr != S_OK || n != want) continue;
+        check_plane("Y", w, h, out_a, 1, w * h);
+        check_plane("U", w, h, out_a + w * h, cw, cw * (h / 2));   /* every row equals the last one */
+        check_plane("V", w, h, out_a + w * h + cw * (h / 2), cw, cw * (h / 2));
+        CHECK(abs(out_a[w * h] - out_a[w * h + cw - 1]) > 40, "YVU9 %ux%u: no chroma", w, h);
+    }
+}
+static void test_rgb8(void)
+{
     /* RGB8 is a grey plane: bottom-up, a row spills into the one above */
     for (int k = 0; k < 2; k++) {
         UINT w = k ? 72 : 20, h = 16;
@@ -675,7 +765,7 @@ static void test_texture(void)
 
 int main(int argc, char **argv)
 {
-    static const char *const CASES[] = { "vp1d", "vp2d", "convert", "encode", "aperture", "narrow", "bottomup", "y41p", "badvideo", "badaudio", "bad-nv12", "bad-nv12-2d", "bad-y41p", "bad-h264", "bad-pcm", "bad-mp3", "bad-wma", "bad-writer", "rects", "texture" };
+    static const char *const CASES[] = { "vp1d", "vp2d", "convert", "encode", "aperture", "narrow", "rgb8", "yvu9", "bottomup", "y41p", "badvideo", "badaudio", "bad-nv12", "bad-nv12-2d", "bad-y41p", "bad-h264", "bad-pcm", "bad-mp3", "bad-wma", "bad-writer", "fault-nv12", "fault-nv12-2d", "fault-pcm", "rects", "texture" };
     if (argc > 1) {
         const char *c = argv[1];
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -686,9 +776,12 @@ int main(int argc, char **argv)
         else if (!strcmp(c, "encode")) test_encode();
         else if (!strcmp(c, "aperture")) test_aperture();
         else if (!strcmp(c, "narrow")) test_narrow();
+        else if (!strcmp(c, "rgb8")) test_rgb8();
+        else if (!strcmp(c, "yvu9")) test_yvu9();
         else if (!strcmp(c, "bottomup")) test_bottomup();
         else if (!strcmp(c, "y41p")) test_y41p();
         else if (!strcmp(c, "badvideo") || !strcmp(c, "badaudio")) test_bad_sample(c[3] == 'v');
+        else if (!strncmp(c, "fault-", 6)) test_fault(c + 6);
         else if (!strcmp(c, "bad-writer")) test_bad_writer();
         else if (!strncmp(c, "bad-", 4)) test_badbuffer(c + 4);
         else if (!strcmp(c, "rects")) test_rects();
@@ -709,7 +802,7 @@ int main(int argc, char **argv)
         GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        printf("  %-11s %s (exit code %#lx)\n", CASES[i], code == 42 ? "ok" : "FAILED", code);
+        printf("  %-13s %s (exit code %#lx)\n", CASES[i], code == 42 ? "ok" : "FAILED", code);
         fflush(stdout);
         if (code != 42) g_fails++;
     }
