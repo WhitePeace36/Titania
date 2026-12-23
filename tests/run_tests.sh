@@ -56,6 +56,10 @@ if [ -z "$TT_RUN_LOCKED" ]; then
     [ $rc = 0 ] || echo "   full output: $LOGS/run.log"
     exit $rc
 fi
+# Scratch folders of scripts and runs that a time limit killed: prefixes of thousands of files (they filled a disk's metadata). An hour
+# old: a script started by hand may be at work beside this run
+left=$(grep -ohE '/[a-z0-9-]+\.XXXXXX' tests/*.sh | sort -u | sed 's|/||; s/X/?/g; s/^/-o -name /')
+set -f; find "$B" -maxdepth 1 -type d -mmin +60 \( -false $left \) -exec rm -rf {} +; set +f
 nlog=0
 # SIGINT ignored on entry (a runner started with & by a non-interactive shell) reaches every test and cannot be
 # reset by a shell: the Ctrl+C and child exit code tests fail. Silent when all is well.

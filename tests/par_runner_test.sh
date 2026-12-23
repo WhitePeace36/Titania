@@ -252,6 +252,11 @@ done
 starts 2 "tests/sandbox.sh -w" "beside the session in /run/user, XDG_RUNTIME_DIR elsewhere" $box --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "with the address of a bus that is out of reach" $box --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=/nonexistent/bus,guid=1" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "where the home directory is writable, on purpose" $box --tmpfs "$home" --setenv TITANIA_TEST_NO_SANDBOX 1 sh "$S/tests/run_tests.sh"
+# What scripts and runs that were killed left in the build directory goes at the next start: only their names, only when an hour old
+command rm -rf "$S/build"; mkdir -p "$S/build/left-test.aaaaaa/pfx" "$S/build/left-test.bbbbbb" "$S/build/backup.aaaaaa" "$S/build/left-test.keep"; echo 'T=$(mktemp -d "$B/left-test.XXXXXX")' >"$S/tests/left.sh"
+touch -d "2 hours ago" "$S/build/left-test.aaaaaa" "$S/build/backup.aaaaaa" "$S/build/left-test.keep"
+out=$(env -u TT_RUN_LOCKED $box sh "$S/tests/run_tests.sh" 2>&1)
+ck "run_tests.sh deletes what a killed script left" '[ "$(ls "$S/build" | tr "\n" " ")" = "backup.aaaaaa left-test.bbbbbb left-test.keep test-logs " ]' || { printf '%s\n' "$out"; ls "$S/build"; }
 ck "the workflow starts run_tests.sh without a sandbox on purpose" 'grep -q "^u env TITANIA_CI=1 TITANIA_TEST_NO_SANDBOX=1 " .github/ci/run-check.sh'
 
 # 3i. Every other script that starts Titania asks the same question (tests/in_sandbox.sh) before it does anything (bugs NOSBX-1 to
