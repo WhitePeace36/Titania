@@ -142,9 +142,9 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
      * system classes are two addresses, each run as is) */
     if (text) {
         CHECK(CallWindowProcA(pw, h, WM_SETTEXT, 0, (LPARAM)"drei") == TRUE);
-        /* (EDIT read through its address: the control's own kind, class.c:817-820, 859-862) */
+        /* (EDIT read through its address: the control's own kind, class.c:861-862) */
         memset(w, 0, sizeof w); CHECK(CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei")));
-        memset(w, 0, sizeof w); CHECK(CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei")));
+        memset(w, 0, sizeof w); CHECK(CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && !strcmp((char *)w, "drei"));
         CHECK(CallWindowProcW(pa, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
         a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!"));
         w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!"));
