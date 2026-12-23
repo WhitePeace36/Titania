@@ -1586,8 +1586,6 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
     if (!snsi) return ERR_CALL_NOT_IMPLEMENTED_;
 
     std::vector<BYTE> empty_acl = make_acl({}, 0, 2);
-    std::vector<std::u16string> work;
-    work.push_back(std::u16string((const char16_t *)root_name, nlen));
     DWORD first_err = ERR_SUCCESS_;
     int setting = pis;
 
@@ -1633,59 +1631,70 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         return snsi((WCHAR *)cur.c_str(), obj_type, child_info, owner, group, child_dacl, child_sacl);
     };
 
-    for (size_t idx = 0; idx < work.size(); idx++) {
-        std::u16string cur = work[idx];
+    /* The order and the calls of Win11 26100 (sweep156 tree rows): an object is called for after everything in it, the root
+     * last; each but the first of its parent also before it is changed (status 0, not set). An object whose list is refused gets
+     * the change and status 5, what is in it is left alone, and that is no error of the whole call. */
+    auto call = [&](const std::u16string &cur, DWORD status, BOOL set) {
+        if (!progress || !(setting == 2 /* ProgressInvokeEveryObject */ || (setting == 3 /* ProgressInvokeOnError */ && status))) return 0;
+        int next = setting;
+        progress((WCHAR *)cur.c_str(), status, &next, args, set);
+        if (next != 5 /* ProgressCancelOperation */ && next != 6 /* ProgressRetryOperation */) setting = next;
+        return next;
+    };
+    struct Object { std::u16string name; DWORD err, list_err; std::vector<std::u16string> in; size_t next; };
+    std::vector<Object> path;   /* from the root to the object at work */
+    /* changes the object and lists what is in it; false: deleted before its turn, nothing is left to change */
+    auto enter = [&](std::u16string cur) {
+        const bool is_root = path.empty();
+        Object o = { std::move(cur), 0, 0, {}, 0 };
         /* opened before the change, which may take the right to list the subkeys away; listed after it, so that a subkey
          * made meanwhile has the new rights by inheritance or is in the list */
         HANDLE hk = nullptr, hive = nullptr;
         std::u16string sub;
-        const bool is_key = obj_type == 4 && parse_named_reg_key_u16(cur, hive, sub);
+        const bool is_key = obj_type == 4 && parse_named_reg_key_u16(o.name, hive, sub);
         LONG kerr = is_key ? ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008 /* KEY_ENUMERATE_SUB_KEYS */, &hk) : 0;
-        DWORD err = apply_one(cur, idx == 0);
-        if (progress && (setting == 2 /* ProgressInvokeEveryObject */ ||
-                         (setting == 3 /* ProgressInvokeOnError */ && err != 0))) {
-            int next_set = setting;
-            progress((WCHAR *)cur.c_str(), err, &next_set, args, err == 0 ? TRUE : FALSE);
-            if (next_set == 5 /* ProgressCancelOperation */) {
-                if (hk) rclose(hk);
-                return err ? err : ERR_SUCCESS_;
-            }
-            if (next_set == 6 /* ProgressRetryOperation */) {
-                err = apply_one(cur, idx == 0);
-            } else {
-                setting = next_set;
-            }
-        }
-        if (err && !first_err) first_err = err;
-
-        /* then everything in it: what cannot be listed keeps its old rights, so that is an error */
-        if (obj_type == 1) {
-            tt::U8 u8((const WCHAR *)cur.c_str());
-            char *upath = tt_win_to_unix(u8.c_str());
-            if (upath) {
-                struct stat st{};
-                if (lstat(upath, &st) == 0 && S_ISDIR(st.st_mode)) {
-                    if (DIR *d = opendir(upath)) {
-                        while (struct dirent *de = readdir(d)) {
-                            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-                            std::u16string child = cur;
-                            if (!child.empty() && child.back() != u'\\' && child.back() != u'/') child.push_back(u'\\');
-                            child += tt_utf8_to_u16(de->d_name);
-                            work.push_back(std::move(child));
-                        }
-                        closedir(d);
-                    } else if (errno != ENOENT && !first_err) first_err = tt_errno_to_win(errno);
-                }
-                free(upath);
-            }
-        } else if (is_key) {
+        o.err = apply_one(o.name, is_root);
+        if (!is_root && (tt_reg_gone((LONG)o.err) || (obj_type == 1 && o.err == ERR_PATH_NOT_FOUND_))) { if (hk) rclose(hk); return false; }
+        if (is_key) {
             std::vector<std::u16string> names;
-            if (kerr) kerr = ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008, &hk);
+            if (kerr && (is_root || action != 1 /* TREE_SEC_INFO_SET */)) kerr = ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008, &hk);
             if (!kerr) kerr = tt_reg_list_keys(hk, names);
-            if (kerr && !tt_reg_gone(kerr) && !first_err) first_err = (DWORD)kerr;
-            for (const auto &n : names) work.push_back(cur + (cur.back() == u'\\' ? u"" : u"\\") + n);
+            if (!tt_reg_gone(kerr)) o.list_err = (DWORD)kerr;
+            for (const auto &n : names) o.in.push_back(o.name + (o.name.back() == u'\\' ? u"" : u"\\") + n);
             if (hk) rclose(hk);
+        } else if (obj_type == 1) {
+            tt::U8 u8((const WCHAR *)o.name.c_str());
+            char *upath = tt_win_to_unix(u8.c_str());
+            struct stat st{};
+            if (upath && lstat(upath, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (DIR *d = opendir(upath)) {
+                    while (struct dirent *de = readdir(d)) {
+                        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                        o.in.push_back(o.name + (o.name.back() == u'\\' || o.name.back() == u'/' ? u"" : u"\\") + tt_utf8_to_u16(de->d_name));
+                    }
+                    closedir(d);
+                } else if (errno != ENOENT) o.list_err = tt_errno_to_win(errno);
+            }
+            free(upath);
         }
+        path.push_back(std::move(o));
+        return true;
+    };
+    enter(std::u16string((const char16_t *)root_name, nlen));
+    while (!path.empty()) {
+        Object &o = path.back();
+        if (o.next < o.in.size()) {
+            const bool first = !o.next;
+            std::u16string cur = std::move(o.in[o.next++]);
+            if (!first && call(cur, 0, FALSE) == 5) return first_err;
+            enter(std::move(cur));   /* (o is no longer valid) */
+            continue;
+        }
+        int next = call(o.name, o.err ? o.err : o.list_err, o.err == 0);
+        if (next == 5) return o.err;
+        if (next == 6) o.err = apply_one(o.name, path.size() == 1);
+        if (o.err && !first_err && !(path.size() > 1 && tt_reg_gone((LONG)o.err))) first_err = o.err;
+        path.pop_back();
     }
     return first_err;
 }
