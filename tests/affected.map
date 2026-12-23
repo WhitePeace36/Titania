@@ -10008,3 +10008,9 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+src/clipboard.cpp              ^test_clipboard_1440\b
+src/oledrag.cpp                ^test_clipboard_1440\b
+src/oleclip.cpp                ^clipboard\b
+src/util/owned_calls.h         ^test_clipboard_1440\b
+src/util/host_name.h           ^test_clipboard_1440\b
+tests/test_clipboard_1440.c    ^test_clipboard_1440\b

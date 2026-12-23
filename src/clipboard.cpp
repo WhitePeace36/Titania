@@ -30,9 +30,11 @@
 #include "gdi.h"
 #include "xwindow.h"
 #include "util/dib.h"
+#include "util/host_name.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
+#include "util/owned_calls.h"
 #include "util/poll_eintr.h"
 #include "util/url_pct.h"
 #include <fcntl.h>
@@ -42,6 +44,7 @@
 #include <vector>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -70,6 +73,10 @@ struct clip_entry {
 };
 pthread_mutex_t clip_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void clip_lock_region(void) { tt_mutex_region(&clip_lock); }
+/* One thread at a time opens or closes the clipboard: what this process and the shared file say about it change together. Taken
+ * before clip_lock, never in a call into the program. */
+pthread_mutex_t clip_open_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void clip_open_lock_region(void) { tt_mutex_region(&clip_open_lock); }
 std::vector<clip_entry> clip;
 std::vector<HANDLE> clip_deferred_free;   /* replaced local moveable handles freed at EmptyClipboard */
 std::vector<HWND> clip_listeners;
@@ -412,10 +419,9 @@ std::string hdrop_from_urilist(const std::string &l)
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string path;
         if (line.empty() || line[0] == '#' || !tt_posix_file_uri_to_path(line, path)) continue;
-        char *w = tt_unix_to_win(path.c_str());
-        if (!w) continue;
-        files += utf16(w); files += u'\0';
-        free(w);
+        auto w = tt_win_name_of_host(path);
+        if (w.empty()) continue;
+        files.append((const char16_t *)w.c_str(), w.size() + 1);
     }
     if (files.empty()) return std::string();
     files += u'\0';
@@ -600,6 +606,8 @@ static_assert(sizeof(ShmClipHdr) == 120, "32/64 SHM clipboard header ABI");
 struct ShmClipItem { uint32_t fmt, kind, len; };
 uint32_t local_shm_seq;
 uint64_t local_pub_gen;
+constexpr const char *CLIP_SHM_NAME = "clipboard2";   /* 2: never shorter than its header */
+const ShmClipHdr *clip_shm_page;   /* the file's header, for a look at seq without its lock */
 pthread_mutex_t clip_shm_lock = PTHREAD_MUTEX_INITIALIZER;
 int clip_shm_fd = -1;
 
@@ -674,7 +682,7 @@ int get_clip_shm_fd()
 {
     if (clip_shm_fd >= 0) return clip_shm_fd;
     char name[128];
-    if (!tt_session_shm_name(name, sizeof name, "clipboard", nullptr)) return -1;
+    if (!tt_session_shm_name(name, sizeof name, CLIP_SHM_NAME, nullptr)) return -1;
     int fd = tt_session_shm_open(name);
     if (fd >= 0) {
         struct stat st{};
@@ -683,6 +691,8 @@ int get_clip_shm_fd()
             return -1;
         }
         clip_shm_fd = fd;
+        void *p = tt_fd_fill(fd, sizeof(ShmClipHdr)) ? mmap(nullptr, sizeof(ShmClipHdr), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (p != MAP_FAILED) __atomic_store_n(&clip_shm_page, (const ShmClipHdr *)p, __ATOMIC_RELEASE);
     }
     return clip_shm_fd;
 }
@@ -781,6 +791,12 @@ bool write_all_fd(int fd, const void *buf, size_t n)
     return tt_write_all_fd(fd, buf, n);
 }
 
+/* the file's new contents (locked). It stays as long as its header meanwhile: clip_shm_page of any process */
+bool rewrite_clip_shm(int fd, const void *buf, size_t n)
+{
+    return lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, sizeof(ShmClipHdr)) == 0 && write_all_fd(fd, buf, n);
+}
+
 bool shm_read_hdr(ShmClipHdr *out)
 {
     *out = {};
@@ -817,15 +833,26 @@ bool shm_update_hdr(Fn fn)
             shm_sanitize_hdr(hdr);
         }
         fn(hdr);
-        if (existed) {
-            ok = (lseek(fd, 0, SEEK_SET) == 0 && write_all_fd(fd, &hdr, sizeof hdr));
-        } else {
-            ok = (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, &hdr, sizeof hdr));
-        }
+        ok = existed ? lseek(fd, 0, SEEK_SET) == 0 && write_all_fd(fd, &hdr, sizeof hdr) : rewrite_clip_shm(fd, &hdr, sizeof hdr);
         lock_clip_shm(fd, F_UNLCK);
     }
     return ok;
 }
+
+/* test hook (TitaniaClipTest 0): { thread id, state } twice: that thread stops at the next gap (state 1, at most 10 s) until the
+ * test sets 2 */
+volatile LONG *clip_test_gaps;
+__attribute__((noinline, cold)) void test_gap()
+{
+    volatile LONG *g = clip_test_gaps;
+    for (int i = 0; i < 2; i++, g += 2) {
+        if ((DWORD)__atomic_load_n(&g[0], __ATOMIC_ACQUIRE) != cur_tid() || __atomic_load_n(&g[1], __ATOMIC_ACQUIRE)) continue;
+        __atomic_store_n(&g[1], 1, __ATOMIC_RELEASE);
+        for (int t = 0; t < 10000 && __atomic_load_n(&g[1], __ATOMIC_ACQUIRE) != 2; t++) usleep(1000);
+        return;
+    }
+}
+inline void gap() { if (__builtin_expect(clip_test_gaps != nullptr, 0)) test_gap(); }
 
 uint32_t owner_pid_for_hwnd(HWND h)
 {
@@ -988,7 +1015,7 @@ uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen, int64_t expect = -1, int
         hdr.seq = seq;
         memcpy(payload.data, &hdr, sizeof hdr);
         if ((expect >= 0 && cur != (uint32_t)expect) ||
-            !(lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, payload.data, payload.size)))
+            !rewrite_clip_shm(fd, payload.data, payload.size))
             seq = 0;
         lock_clip_shm(fd, F_UNLCK);
     }
@@ -1046,7 +1073,7 @@ bool shm_merge_item(UINT fmt, HANDLE h, bool bump_seq, uint32_t *out_seq)
                     if (!replaced && out.append(item_buf.data, item_buf.size)) ncnt++;
                     nh.count = ncnt;
                     memcpy(out.data, &nh, sizeof nh);
-                    if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, out.data, out.size)) {
+                    if (rewrite_clip_shm(fd, out.data, out.size)) {
                         if (out_seq) *out_seq = nh.seq;
                         ok = true;
                     }
@@ -1068,6 +1095,8 @@ uint32_t peek_shm_seq()
 void sync_shm_clip(bool allow_open = false, bool force_reload = false)
 {
     uint32_t cur_seq = local_shm_seq;
+    const ShmClipHdr *page = __atomic_load_n(&clip_shm_page, __ATOMIC_ACQUIRE);
+    if (page && !force_reload && __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE) == cur_seq) return;   /* programs poll the clipboard */
     pthread_mutex_unlock(&clip_lock);
     ShmBuf data;
     ShmClipHdr hdr{};
@@ -1350,7 +1379,7 @@ void *bridge_worker(void *)
                 gen = __atomic_load_n(&local_pub_gen, __ATOMIC_ACQUIRE);
             }
             /* text: over what was there at the selection; withdrawal: only our mirror */
-            pub = publish_clip_shm(bridge_blob(ns, text.empty() ? nullptr : &text), gen, text.empty() ? mine : s0);
+            pub = publish_clip_shm(bridge_blob(ns, text.empty() ? nullptr : &text), gen, text.empty() ? mine : s0, 1, 1, true);
         }
         tt::ScopedLock l(clip_lock);
         if (pub) advance_local_shm_seq(pub);
@@ -1756,10 +1785,13 @@ void start_writer(int fd, const export_item &x)
     pthread_attr_destroy(&a);
 }
 /* a delayed format, on the owner's thread: WM_RENDERFORMAT, then the snapshot */
-struct delayed_job { int fd; std::string mime; uint64_t gen; };
+struct delayed_job : tt::OwnedCall { int fd; std::string mime; uint64_t gen; };
+tt::OwnedCalls delayed_jobs;   /* clip_lock */
 void render_delayed(void *p)
 {
-    delayed_job *j = (delayed_job *)p;
+    delayed_job *j;
+    { tt::ScopedLock l(clip_lock); j = static_cast<delayed_job *>(delayed_jobs.take(p)); }
+    if (!j) return;
     export_item x{ j->mime, 0, std::string(), false, std::string() };
     {
         tt::ScopedLock l(clip_lock);
@@ -1784,8 +1816,9 @@ void draw_clipboard(HWND viewer, HWND owner)
 {
     if (in_draw_clipboard) return;
     in_draw_clipboard = true;
-    struct Guard { ~Guard() { in_draw_clipboard = false; } } guard;
+    tt_unwind_entry on_unwind(nullptr, [](void *) { in_draw_clipboard = false; });   /* a viewer of this thread may not come back */
     u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
+    in_draw_clipboard = false;
 }
 void notify_listeners()
 {
@@ -2026,9 +2059,9 @@ void tt_user_on_clip_send(const char *mime, int fd)
         if (x.mime != mime) continue;
         if (!x.delayed) { start_writer(fd, x); return; }
         if (clip_owner_thread) {
-            auto *j = new (std::nothrow) delayed_job{ fd, mime, export_gen };
+            auto *j = new (std::nothrow) delayed_job{ {}, fd, mime, export_gen };
             if (j) {
-                if (tt_post_thread_call(clip_owner_thread, render_delayed, j)) return;
+                if (delayed_jobs.post(clip_owner_thread, render_delayed, j)) return;
                 delete j;
             }
         }
@@ -2042,19 +2075,28 @@ static bool is_valid_wnd(HWND h)
     return h && (tt_window_get(h) || u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h));
 }
 static WINAPI BOOL tt_CloseClipboard(void);
+/* this process does not have it open any more */
+static void shm_set_closed()
+{
+    shm_update_hdr([](ShmClipHdr &hdr) {
+        if (hdr.open_pid != (uint32_t)getpid()) return;
+        hdr.flags &= ~CLIP_SHM_F_OPEN;
+        hdr.open_hwnd = 0; hdr.open_pid = 0; hdr.open_tid = 0;
+    });
+}
 static WINAPI BOOL tt_OpenClipboard(HWND h)
 {
     if (h && !is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     DWORD me = k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")();
+    { tt::ScopedLock l(clip_lock); if (!clip_open_tid) wait_resend_locked(); }   /* (before clip_open_lock: up to a second) */
+    tt::ScopedLock ol(clip_open_lock);
     tt::ScopedLock l(clip_lock);
-    auto busy = [&]() -> bool {
-        if (!clip_open_tid) return false;
-        if (h != clip_open_wnd) return true;
-        return !h && clip_open_tid != me;
-    };
-    if (busy()) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
-    bool acquired_shm = false;
-    if (!clip_open_tid) {
+    if (clip_open_tid && (h != clip_open_wnd || (!h && clip_open_tid != me))) {
+        tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
+        return FALSE;
+    }
+    bool again = clip_open_tid != 0;
+    if (!again) {
         pthread_mutex_unlock(&clip_lock);
         bool shm_busy = false;
         shm_update_hdr([&](ShmClipHdr &hdr) {
@@ -2068,38 +2110,11 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
             hdr.open_hwnd = hwnd32(h);
             hdr.open_pid = (uint32_t)getpid();
             hdr.open_tid = me;
-            acquired_shm = true;
         });
+        gap();
         pthread_mutex_lock(&clip_lock);
-        if (shm_busy || busy()) {
-            if (acquired_shm) {
-                pthread_mutex_unlock(&clip_lock);
-                shm_update_hdr([&](ShmClipHdr &hdr) {
-                    if (hdr.open_pid == (uint32_t)getpid() && hdr.open_tid == me) {
-                        hdr.flags &= ~CLIP_SHM_F_OPEN;
-                        hdr.open_hwnd = 0; hdr.open_pid = 0; hdr.open_tid = 0;
-                    }
-                });
-                pthread_mutex_lock(&clip_lock);
-            }
-            tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
-            return FALSE;
-        }
+        if (shm_busy) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
         apply_foreign();
-        if (busy()) {
-            if (acquired_shm) {
-                pthread_mutex_unlock(&clip_lock);
-                shm_update_hdr([&](ShmClipHdr &hdr) {
-                    if (hdr.open_pid == (uint32_t)getpid() && hdr.open_tid == me) {
-                        hdr.flags &= ~CLIP_SHM_F_OPEN;
-                        hdr.open_hwnd = 0; hdr.open_pid = 0; hdr.open_tid = 0;
-                    }
-                });
-                pthread_mutex_lock(&clip_lock);
-            }
-            tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
-            return FALSE;
-        }
         /* Win11: when clipboard is not owned by a window in this process (e.g. OpenClipboard(NULL)),
          * moveable handles placed before CloseClipboard are freed and returned as GMEM_FIXED on next open. */
         DWORD owner_pid = 0;
@@ -2136,8 +2151,10 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
     }
     clip_open_tid = me; clip_open_wnd = h;
     pthread_mutex_unlock(&clip_lock);
-    if (!acquired_shm) {
+    if (again) {
+        gap();
         shm_update_hdr([&](ShmClipHdr &hdr) {
+            if (__atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) != me) return;   /* its window went meanwhile */
             hdr.flags |= CLIP_SHM_F_OPEN;
             hdr.open_hwnd = hwnd32(h);
             hdr.open_pid = (uint32_t)getpid();
@@ -2154,6 +2171,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
     uint64_t pub_gen = 0;
     std::vector<std::string> mimes;
     ShmBuf shm_blob;
+    tt::ScopedLock ol(clip_open_lock);
     {
         tt::ScopedLock l(clip_lock);
         DWORD me = cur_tid();
@@ -2180,23 +2198,18 @@ static WINAPI BOOL tt_CloseClipboard(void)
             shm_blob = serialize_clip_shm();
         }
     }
+    gap();
     if (changed || added > 0) {
         uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, added > 0 ? 1 : 2, (uint32_t)added, false);
         if (seq) {
             tt::ScopedLock l(clip_lock);
             advance_local_shm_seq(seq, true);
-        }
-        if (changed) {
-            tt_wl_clip_set(mimes);
-            notify_listeners();
-        }
-    } else {
-        shm_update_hdr([&](ShmClipHdr &hdr) {
-            if (hdr.open_pid == (uint32_t)getpid()) {
-                hdr.flags &= ~CLIP_SHM_F_OPEN;
-                hdr.open_hwnd = 0; hdr.open_pid = 0; hdr.open_tid = 0;
-            }
-        });
+        } else shm_set_closed();   /* a newer state was written meanwhile (a delayed format, the owner's window): it left the clipboard open */
+    } else shm_set_closed();
+    ol.unlock();
+    if (changed) {
+        tt_wl_clip_set(mimes);
+        notify_listeners();
     }
     return TRUE;
 }
@@ -2209,15 +2222,22 @@ void tt_clip_process_exit(void)
     if (tt_window_get(__atomic_load_n(&clip_viewer, __ATOMIC_ACQUIRE))) in_draw_clipboard = true;
     tt_CloseClipboard();
 }
-/* a thread ends: the clipboard it left open closes, and it renders no delayed format any more */
+void tt_ole_thread_exit(tt_thread *t);   /* oledrag.cpp */
+/* a thread ends (its windows are gone): the clipboard it left open closes, and it renders no delayed format any more */
 void tt_clip_thread_exit(tt_thread *t)
 {
+    tt_ole_thread_exit(t);
     /* (what is this thread's changes on this thread only; the lock may be held while a clipboard is read) */
     if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == (DWORD)t->tid) tt_CloseClipboard();
-    if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t) return;
+    if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t && delayed_jobs.empty()) return;
     tt::ScopedLock l(clip_lock);
     if (clip_owner_thread == t) clip_owner_thread = nullptr;
     if (clip_owner && !is_valid_wnd(clip_owner)) { clip_owner = nullptr; clip_owner_thread = nullptr; }
+    while (delayed_job *j = static_cast<delayed_job *>(delayed_jobs.take_from(t))) {   /* asked for in its queue: what was rendered at the window's end, else nothing */
+        if (j->gen == export_gen) tt_user_on_clip_send(j->mime.c_str(), j->fd);
+        else close(j->fd);
+        delete j;
+    }
 }
 static WINAPI BOOL tt_EmptyClipboard(void)
 {
@@ -2247,7 +2267,8 @@ static WINAPI BOOL tt_EmptyClipboard(void)
         pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
         shm_blob = serialize_clip_shm();
     }
-    uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, 1, 1, false);
+    gap();
+    uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, 1, 1, true);   /* (its window may have closed it meanwhile) */
     if (seq) {
         tt::ScopedLock l(clip_lock);
         advance_local_shm_seq(seq, true);
@@ -2654,7 +2675,42 @@ HANDLE tt_hdrop_from_uri_list(const char *uris)
     return files.empty() ? nullptr : global_from(files.data(), files.size());
 }
 
+/* test hook (TITANIA_TEST_HOOKS=1), op 0: p: see test_gap, NULL turns it off   1: mirrors a foreign text to the other processes, as
+ * the bridge does   2: p: another process has the shared file locked, NULL: not any more   3: someone else asks for our selection as
+ * MIME type p   4: waits p ms for the end of what 3 gives: its length, -1: not at its end */
+static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
+{
+    static int lock_fd = -1, read_fd = -1;
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -2;
+    if (op == 0) clip_test_gaps = (volatile LONG *)p;
+    else if (op == 1) {
+        std::string t((const char *)u"mirror", 14);
+        return publish_clip_shm(bridge_blob(0, &t), 0, -1, 1, 1, true) != 0;
+    } else if (op == 2) {
+        char name[128];
+        if (lock_fd < 0 && (!tt_session_shm_name(name, sizeof name, CLIP_SHM_NAME, nullptr) || (lock_fd = tt_session_shm_open(name)) < 0)) return -3;
+        return lock_clip_shm(lock_fd, p ? F_WRLCK : F_UNLCK);
+    } else if (op == 3) {
+        int fd[2];
+        if (pipe2(fd, O_CLOEXEC)) return -3;
+        if (read_fd >= 0) close(read_fd);
+        read_fd = fd[0];
+        tt_user_on_clip_send((const char *)p, fd[1]);
+    } else if (op == 4) {
+        char b[4096];
+        for (LONG n = 0;;) {
+            if (tt_poll_fd_eintr(read_fd, POLLIN, (int)(intptr_t)p) <= 0) return -1;
+            ssize_t k = tt_read_some_fd(read_fd, b, sizeof b);
+            if (k <= 0) return n;
+            n += (LONG)k;
+        }
+    }
+    return 1;
+}
+
 TT_EXPORTS("user32", user32_clipboard,
+    TT_X(TitaniaClipTest),
     TT_X(OpenClipboard), TT_X(CloseClipboard), TT_X(EmptyClipboard), TT_X(SetClipboardData), TT_X(GetClipboardData),
     TT_X(IsClipboardFormatAvailable), TT_X(CountClipboardFormats), TT_X(EnumClipboardFormats), TT_X(RegisterClipboardFormatW),
     TT_X(RegisterClipboardFormatA), TT_X(GetClipboardFormatNameW), TT_X(GetClipboardFormatNameA), TT_X(GetClipboardSequenceNumber),
