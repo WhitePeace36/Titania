@@ -9183,6 +9183,14 @@ src/rtl_path.cpp               ^test_rename_handle_1440\b
 src/file_path.cpp              ^test_rename_handle_1440\b
 src/share.cpp                  ^test_rename_handle_1440\b
 src/kernel32_ext.cpp           ^test_rename_handle_1440\b
+src/util/host_move.h           ^test_rename_handle_1440\b
+src/process_env.cpp            ^test_rename_handle_1440\b
+src/mmio.cpp                   ^test_rename_handle_1440\b
+src/kernel32_p3_ext.cpp        ^test_rename_handle_1440\b
+src/ntdll_ktm_syscalls.cpp     ^test_rename_handle_1440\b
+src/ktm_internal.h             ^test_rename_handle_1440\b
+src/util/host_move.h           ^test_p6b_pfr_rm_fs_1440\b
+src/util/host_move.h           ^test_registry_save_1440\b
 tests/test_rename_handle_1440.c ^test_rename_handle_1440\b
 tests/rename_casefold.sh       ^test_rename_handle_1440\b
 src/debugapi.cpp               ^test_segment_registers_1440\b

@@ -123,8 +123,8 @@ ck "twin: not into the backup there before" '[ "$(cat "$P/SysWOW64.titania-twin/
 [ $ARCHDIR = syswow64 ] && ck "twin: its DLL loads from syswow64 ($out)" 'printf "%s" "$out" | grep -qix "LOADED C:.windows.syswow64.ttonly.dll"'
 run ttonly.dll >/dev/null
 ck "twin: a second start leaves it" '[ ! -e "$W/SysWOW64" ] && [ -f "$W/syswow64/ttonly.dll" ] && [ ! -e "$K/ttonly.dll" ] && [ ! -e "$P/SysWOW64.titania-twin.2" ]'
-# file systems without renameat2's flags (ntfs-3g and other FUSE servers; kernel ntfs3 has no RENAME_EXCHANGE): hard
-# links and an exchange in two moves (Wine's file as <name>.wine), or plain renames after a check; drive_c on another
+# file systems without renameat2's flags (ntfs-3g and other FUSE servers; kernel ntfs3 has no RENAME_EXCHANGE): plain
+# renames after a check, and an exchange in two moves (Wine's file as <name>.wine); drive_c on another
 # file system than the prefix: the backup in windows/
 twin_prefix "$T/twin-norename2"
 log=$(TITANIA_PREFIX=$P TITANIA_TEST_HOOKS=1 TITANIA_TEST_RENAME_FAULTS=norename2 "$R" "$D/dllpath.exe" ttonly.dll 2>&1 >/dev/null)

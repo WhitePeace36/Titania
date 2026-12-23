@@ -17,6 +17,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
+#include "util/host_move.h"
 #include "util/clock_sync.h"
 #include "util/str_conv.h"
 #include "util/endian.h"
@@ -2281,28 +2282,16 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                 return io->Status = port ? ST_OBJECT_NAME_NOT_FOUND : con || volume ? ST_INVALID_PARAMETER : other ? (NTSTATUS_)0xC00000D4 /* STATUS_NOT_SAME_DEVICE */ : ST_OBJECT_PATH_NOT_FOUND;
             }
         }
-        extern DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix);   /* file_path.cpp */
-        const std::string written = utf8(dst);
-        if (DWORD e = tt_new_name_resolve_unix(written.c_str(), &ux)) return io->Status = win32_to_status(e);
-        if (cls == 11 || cls == 72) {   /* FileLinkInformation(Ex): another name, the handle stays where it is */
-            extern NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *cased_dst);
-            std::string cased;
-            size_t bsl = n.find_last_of(u"\\/");
-            std::string req_leaf = utf8(bsl == std::u16string::npos ? n : n.substr(bsl + 1));
-            const char *usl = strrchr(ux, '/');
-            if (!req_leaf.empty() && usl && tt_name_eq(req_leaf.data(), req_leaf.size(), usl + 1, strlen(usl + 1)) && strcmp(req_leaf.c_str(), usl + 1) != 0)
-                cased = std::string(ux, (size_t)(usl - ux + 1)) + req_leaf;
-            extern NTSTATUS tt_recase(const char *there, tt_object *o, const char *ub, ULONG flags);   /* file_path.cpp */
-            NTSTATUS_ s = tt_share_link(o.get(), ux, flags, cased.empty() ? nullptr : cased.c_str());
-            if (const char *now = cased.empty() ? ux : cased.c_str(); !s) tt_recase(now, nullptr, now, flags);
-            free(ux);
-            return io->Status = s;
-        }
-        extern NTSTATUS tt_rename_as_written(const char *ua, tt_object *o, char *ub, const char *b, ULONG flags);   /* file_path.cpp */
-        NTSTATUS_ s = tt_rename_as_written(src.c_str(), o.get(), ux, written.c_str(), flags);
-        if (s) { free(ux); return io->Status = s; }
+        std::string name;
+        if (DWORD e = tt_new_name_resolve_unix(utf8(dst).c_str(), &ux, &name)) return io->Status = win32_to_status(e);
+        extern NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *name);   /* share.cpp */
+        extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
+        const bool link = cls == 11 || cls == 72;   /* FileLinkInformation(Ex): another name, the handle stays where it is */
+        NTSTATUS_ s = link ? tt_share_link(o.get(), ux, flags, &name) : tt_share_rename(src.c_str(), o.get(), ux, flags, &name);
+        free(ux);
+        if (link || s) return io->Status = s;
         tt_tx_stage_gone(nullptr, src.c_str(), 1, true);
-        tt_file_path_set(o.get(), ux);
+        tt_file_path_set(o.get(), strdup(name.c_str()));
         break;
     }
     default: return io->Status = ST_INVALID_INFO_CLASS;

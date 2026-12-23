@@ -277,6 +277,13 @@ static int run_pfr_stage(const WCHAR *self_exe)
         RegCloseKey(hk);
     }
 
+    /* 6. A stream is no new name for a file (bug: it was gone after the start). 7. The new name is the old one in another case.
+     * (queued here, after the count of the pairs) */
+    CHECK(write_text_file(L"C:\\p6b_pfr_dir\\src6.txt", "KEEP6") && write_text_file(L"C:\\p6b_pfr_dir\\there6.txt", "THERE6") &&
+          MoveFileExW(L"C:\\p6b_pfr_dir\\src6.txt", L"C:\\p6b_pfr_dir\\there6.txt:x", MOVEFILE_DELAY_UNTIL_REBOOT), "queue rename 6 to a stream");
+    CHECK(write_text_file(L"C:\\p6b_pfr_dir\\case7.txt", "CASE7") &&
+          MoveFileExW(L"C:\\p6b_pfr_dir\\case7.txt", L"C:\\p6b_pfr_dir\\CASE7.txt", MOVEFILE_DELAY_UNTIL_REBOOT), "queue rename 7 to another case");
+
     /* Write a truncated odd-count REG_MULTI_SZ (single string + single NUL, no dst) into
      * PendingFileRenameOperations2: cold boot must ignore it and NOT delete odd_keep.txt. */
     {
@@ -352,6 +359,13 @@ static int run_pfr_verify(void)
     CHECK(GetFileAttributesW(L"C:\\p6b_pfr_dir\\src5_after_del.txt") == INVALID_FILE_ATTRIBUTES, "src5 moved");
     CHECK(read_text_file(L"C:\\p6b_pfr_dir\\dst5_after_del.txt", buf, sizeof(buf)) && strcmp(buf, "AFTER5") == 0,
           "dst5 content='%s'", buf);
+    /* 6. src6 -> "there6.txt:x": refused, 7. case7.txt -> CASE7.txt */
+    CHECK(read_text_file(L"C:\\p6b_pfr_dir\\src6.txt", buf, sizeof(buf)) && strcmp(buf, "KEEP6") == 0, "src6 kept");
+    CHECK(read_text_file(L"C:\\p6b_pfr_dir\\there6.txt", buf, sizeof(buf)) && strcmp(buf, "THERE6") == 0, "there6='%s'", buf);
+    WIN32_FIND_DATAW fd = { 0 };
+    FindClose(FindFirstFileW(L"C:\\p6b_pfr_dir\\case7.txt", &fd));
+    CHECK(wcscmp(fd.cFileName, L"CASE7.txt") == 0 && read_text_file(L"C:\\p6b_pfr_dir\\CASE7.txt", buf, sizeof(buf)) && strcmp(buf, "CASE7") == 0,
+          "7: the name is %ls", fd.cFileName);
     /* PendingFileRenameOperations & PendingFileRenameOperations2 cleared */
     HKEY hk = NULL;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",

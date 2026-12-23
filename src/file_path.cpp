@@ -4,6 +4,7 @@
 #include "prefix_tools.h"
 #include "nls.h"
 #include "util/dos_wild.h"
+#include "util/host_move.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <unordered_map>
@@ -12,6 +13,27 @@
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
 extern bool tt_drive_root_path(const char *u);
+/* fn(path, stream) for each host file "<file>:<stream>" of the file base, until it returns true. A file keeps its streams when its name gets another
+ * case (bug: only those with exactly its name were found), so the case does not count, unless another file has that very name. */
+template <class F> static void each_stream(const char *base, F fn)
+{
+    const char *sl = strrchr(base, '/'), *name = sl ? sl + 1 : base;
+    const std::string dir(base, (size_t)(name - base));
+    DIR *d = *name ? opendir(sl ? dir.c_str() : ".") : nullptr;
+    if (!d) return;
+    const size_t n = strlen(name);
+    while (struct dirent *de = readdir(d)) {
+        const char *c = strchr(de->d_name, ':');
+        if (!c || !c[1]) continue;
+        const size_t fl = (size_t)(c - de->d_name);
+        if (!tt_name_eq(de->d_name, fl, name, n)) continue;
+        struct stat a, b;
+        if ((fl != n || memcmp(de->d_name, name, n)) && !lstat((dir + std::string(de->d_name, fl)).c_str(), &a) &&
+            (lstat(base, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino)) continue;
+        if (fn(dir + de->d_name, c + 1)) break;
+    }
+    closedir(d);
+}
 /* Parse Windows path for invalid filename chars and NTFS ADS syntax ("file:stream" / "file:stream:$DATA" /
  * "file::$DATA"). Returns 0 on success (with *out_unix set — sbo_buf if it fits, else malloc'd — *is_ads set for
  * named streams, and optional *out_base_unix malloc'd for the main file), or ERROR_INVALID_NAME (123). */
@@ -190,22 +212,13 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
 
     char *bu = tt_win_to_unix(base_w.c_str());
     if (!bu) return ERROR_PATH_NOT_FOUND;
-    const char *sl = strrchr(bu, '/');
-    std::string dir = sl ? (sl == bu ? "/" : std::string(bu, (size_t)(sl - bu))) : ".";
-    std::string fname = sl ? std::string(sl + 1) : std::string(bu);
-    if (fname.empty() || tt_drive_root_path(bu)) { free(bu); return 123 /* ERROR_INVALID_NAME */; }
+    if (!*bu || bu[strlen(bu) - 1] == '/' || tt_drive_root_path(bu)) { free(bu); return 123 /* ERROR_INVALID_NAME */; }
     std::string resolved;
-    if (DIR *d = opendir(dir.c_str())) {
-        size_t fl = fname.size();
-        while (struct dirent *de = readdir(d)) {
-            if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' &&
-                strcasecmp(de->d_name + fl + 1, sname.c_str()) == 0) {
-                resolved = (dir == "/" ? "/" : dir + "/") + de->d_name;
-                break;
-            }
-        }
-        closedir(d);
-    }
+    each_stream(bu, [&](const std::string &path, const char *stream) {
+        if (!tt_name_eq(stream, strlen(stream), sname.c_str(), sname.size())) return false;
+        resolved = path;
+        return !strncmp(path.c_str(), bu, strlen(bu));   /* the exact name of the file goes first */
+    });
     if (resolved.empty()) resolved = std::string(bu) + ":" + sname;
     if (out_unix) {
         *out_unix = strdup(resolved.c_str());
@@ -219,15 +232,28 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
 {
     return tt_ads_resolve_unix_ex(wpath, nullptr, 0, out_unix, out_base_unix, is_ads, nullptr, nullptr);
 }
-/* the host path of a new name for a file (rename, link). A stream, in any spelling ("there:x", "there::$DATA"), is no such name:
- * the call succeeded and the whole file became a stream of "there" (bug, DATA LOSS). The error code is not recorded (question 235). */
-DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix)
+/* the new name as it is written in b, where ux, which it led to, is there in another case: Windows keeps the new one. The written name loses
+ * trailing dots and blanks as Win32 strips them. */
+static std::string as_written(const char *ux, const char *b)
+{
+    const char *sl = strrchr(ux, '/'), *leaf = sl ? sl + 1 : ux, *e = b + strlen(b), *c = e;   /* (a relative host path may have no directory part) */
+    while (c > b && c[-1] != '\\' && c[-1] != '/' && c[-1] != ':') c--;
+    while (e > c && (e[-1] == '.' || e[-1] == ' ')) e--;
+    if (e == c || !tt_name_eq(c, (size_t)(e - c), leaf, strlen(leaf))) return ux;   /* same, or not a pure case change */
+    return std::string(ux, (size_t)(leaf - ux)).append(c, (size_t)(e - c));
+}
+/* A stream, in any spelling ("there:x", "there::$DATA"; "1:x" is no drive), is no new name for a file: the call succeeded and the whole file became
+ * a stream of "there" (bug, DATA LOSS). The error code is not recorded (question 235). */
+DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix, std::string *name)
 {
     const char *c = strrchr(wpath, ':');
+    if (c && !(c == wpath + 1 && isalpha((unsigned char)wpath[0])) && c[1] && !strpbrk(c, "\\/")) {   /* a colon in the last part that is not a drive's */
+        DWORD e = tt_ads_resolve_unix(wpath, nullptr, nullptr, nullptr);
+        return e ? e : 123 /* ERROR_INVALID_NAME */;
+    }
     if (DWORD e = tt_ads_resolve_unix(wpath, out_unix, nullptr, nullptr)) return e;
-    if (!c || c == wpath + 1 || !c[1] || strpbrk(c, "\\/")) return 0;   /* no colon in the last part but a drive's */
-    free(*out_unix); *out_unix = nullptr;
-    return 123 /* ERROR_INVALID_NAME */;
+    if (name && out_unix && *out_unix) *name = as_written(*out_unix, wpath);
+    return 0;
 }
 
 /* a "not found" for a name no Windows file can have ("cc:\foo": a ':' or wildcard in a folder name) is
@@ -250,20 +276,8 @@ bool tt_ads_sidecar_ours(const char *path)
 }
 static void ads_unlink_children(const char *base_unix)
 {
-    if (!base_unix || !*base_unix) return;
-    const char *sl = strrchr(base_unix, '/');
-    std::string dir = sl ? (sl == base_unix ? "/" : std::string(base_unix, (size_t)(sl - base_unix))) : ".";
-    std::string fname = sl ? std::string(sl + 1) : std::string(base_unix);
-    if (fname.empty()) return;
-    DIR *d = opendir(dir.c_str());
-    if (!d) return;
-    size_t fl = fname.size();
     std::vector<std::string> victims;
-    while (struct dirent *de = readdir(d)) {
-        if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' && de->d_name[fl + 1] != '\0')
-            victims.push_back((dir == "/" ? "/" : dir + "/") + de->d_name);
-    }
-    closedir(d);
+    each_stream(base_unix, [&](const std::string &path, const char *) { victims.push_back(path); return false; });
     for (const auto &v : victims) {
         struct stat vst;
         if (lstat(v.c_str(), &vst) == 0 && S_ISREG(vst.st_mode) && tt_ads_sidecar_ours(v.c_str()) && !unlink(v.c_str())) {
@@ -701,80 +715,8 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
  * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
  * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
  * file systems. No new name: DeleteFile. */
-extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
-extern bool tt_same_entry(const char *src, const char *dst);
+extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
 static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
-/* both names resolve to the same entry (case-insensitively): a case change ("a.txt" -> "A.TXT") gives the entry the
- * new name as written, Windows keeps that case (bug: the host rename onto itself left "a.txt"); the same name is a
- * successful no-op. The written name loses trailing dots and blanks as Win32 strips them. Takes and returns ub. */
-static char *case_change_target(char *ub, const char *b)
-{
-    char *sl = strrchr(ub, '/'), *name = sl ? sl + 1 : ub;   /* (a relative host path may have no directory part) */
-    const char *c = b + strlen(b);
-    while (c > b && c[-1] != '\\' && c[-1] != '/' && c[-1] != ':') c--;
-    size_t n = strlen(c);
-    while (n && (c[n - 1] == '.' || c[n - 1] == ' ')) n--;
-    if (!n || n != strlen(name) || !memcmp(c, name, n) || !tt_name_eq(c, n, name, n)) return ub;   /* same, or not a pure case change */
-    memcpy(name, c, n);
-    return ub;
-}
-/* the case change of ua to ub (one entry; o: the handle it is renamed through, or NULL). On a case-sensitive host
- * directory ub does not exist yet: one atomic rename(2). A case-insensitive one (vfat, exFAT, ext4/f2fs/tmpfs
- * casefold) finds ub as the same entry, and rename(2) onto itself does nothing there (review 221 L3), so the entry
- * goes through a unique temporary name in the same directory: never unlinked, RENAME_NOREPLACE both ways, and a
- * failed second step renames it back (worst case after a crash between the steps: the file under the temporary name). */
-static NTSTATUS case_rename(const char *ua, tt_object *o, const char *ub, ULONG flags)
-{
-    struct stat sa, sb;
-    if (lstat(ub, &sb) || lstat(ua, &sa) || sa.st_dev != sb.st_dev || sa.st_ino != sb.st_ino) return tt_share_rename(ua, o, ub, flags);
-    static unsigned seq;
-    const char *sl = strrchr(ua, '/');
-    std::string t(ua, sl ? (size_t)(sl - ua) + 1 : 0);
-    char leaf[64];
-    snprintf(leaf, sizeof leaf, "~tt-case-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
-    t += leaf;
-    NTSTATUS r = tt_share_rename(ua, o, t.c_str(), 0);   /* the share checks of the source */
-    if (r) return r;
-    if (!renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ub, RENAME_NOREPLACE)) { tt_ci_cache_invalidate_dir(ub); tt_shortcuts_changed_unix(ub); return 0; }
-    int e = errno;
-    if (renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ua, RENAME_NOREPLACE)) tt_log("MoveFile: %s left as %s (%s)\n", ua, t.c_str(), strerror(errno));
-    return e == EEXIST ? (NTSTATUS)0xC0000035 /* OBJECT_NAME_COLLISION */ : (NTSTATUS)0xC0000022 /* ACCESS_DENIED */;
-}
-/* p with the leaf its directory has for it, or p: where the host ignores case, a rename or link onto another file keeps the case
- * of that file's name. shortcut: not for a name without an ASCII letter, the whole folder would have to be read each time. */
-static std::string entry_as_stored(const std::string &p)
-{
-    struct stat a, b;
-    const size_t leaf = p.rfind('/') + 1;
-    std::string other = p, r = p;
-    for (size_t i = leaf; i < p.size() && other == p; i++) if (isalpha((unsigned char)p[i])) other[i] ^= 0x20;
-    if (other == p || lstat(other.c_str(), &a) || lstat(p.c_str(), &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) return p;
-    DIR *d = opendir(p.substr(0, leaf).c_str());
-    if (!d) return p;
-    while (struct dirent *e = readdir(d)) {
-        if (!strcmp(e->d_name, p.c_str() + leaf)) { r = p; break; }   /* (two links that differ in case, on a host that knows case) */
-        if (tt_name_eq(e->d_name, strlen(e->d_name), p.c_str() + leaf, p.size() - leaf)) r = p.substr(0, leaf) + e->d_name;
-    }
-    closedir(d);
-    return r;
-}
-/* the entry a rename or link (flags: 1, it may have replaced a file) went to as there gets the name ub */
-NTSTATUS tt_recase(const char *there, tt_object *o, const char *ub, ULONG flags)
-{
-    const std::string now = flags & 1 ? entry_as_stored(there) : there;
-    return now == ub ? 0 : case_rename(now.c_str(), o, ub, 0);
-}
-/* tt_share_rename to ub, which gets the name as written in b, also when only its case is new or a file of that name is replaced */
-NTSTATUS tt_rename_as_written(const char *ua, tt_object *o, char *ub, const char *b, ULONG flags)
-{
-    const std::string there = ub;   /* resolved: a file that is there has its own case */
-    case_change_target(ub, b);
-    const char *la = strrchr(ua, '/'), *lb = strrchr(ub, '/');
-    if (tt_same_entry(ua, ub)) return strcmp(la ? la + 1 : ua, lb ? lb + 1 : ub) ? case_rename(ua, o, ub, flags) : tt_share_rename(ua, o, ub, flags);
-    NTSTATUS st = tt_share_rename(ua, o, there.c_str(), flags);
-    if (!st && tt_recase(there.c_str(), o, ub, flags)) strcpy(ub, there.c_str());
-    return st;
-}
 static std::string full_path_str(const char *in);
 static std::string pfr_make_nt_path(const char *p)
 {
@@ -810,7 +752,8 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     if (!b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     char *ua = nullptr, *ub = nullptr;
     if (DWORD ea = tt_ads_resolve_unix(a, &ua, nullptr, nullptr)) { tt_set_last_error(ea); return FALSE; }
-    if (DWORD eb = tt_new_name_resolve_unix(b, &ub)) {
+    std::string name;
+    if (DWORD eb = tt_new_name_resolve_unix(b, &ub, &name)) {
         struct stat sa;
         DWORD err = lstat(ua, &sa) ? tt_path_error(ua, errno) : eb;
         free(ua);
@@ -820,7 +763,7 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     if (ua && has_trailing_sep(a)) {
         if (DWORD terr = check_trailing_dir(a, ua, true)) { free(ua); free(ub); tt_set_last_error(name_error(a, terr)); return FALSE; }
     }
-    NTSTATUS st = tt_rename_as_written(ua, NULL, ub, b, flags & 1 /* REPLACE_EXISTING */);
+    NTSTATUS st = tt_share_rename(ua, NULL, ub, flags & 1 /* REPLACE_EXISTING */, &name);
     /* another file system: MOVEFILE_COPY_ALLOWED copies a file, never a directory (ERROR_NOT_SAME_DEVICE, which the
      * CRT reports as EXDEV; review 221 L2: CopyFile's error for a directory) */
     struct stat sd;
@@ -860,8 +803,11 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if (S_ISDIR(dst_st.st_mode) || !(dst_st.st_mode & S_IWUSR)) tt_set_last_error(ERROR_ACCESS_DENIED);
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
-    else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
-    else if (rename(us, ud) != 0) { if (ub) { tt_ci_cache_invalidate_dir(ud); tt_ci_cache_invalidate_dir(ub); } tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT); }
+    else if (ub && tt_host_move(ud, ub, true)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+    else if (tt_host_move(us, ud, true)) {   /* the replaced file gets its name back (bug: only the backup was left); 1177 says that it did not */
+        tt_set_last_error(ub && tt_host_move(ub, ud, false) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+        if (ub) { tt_ci_cache_invalidate_dir(ud); tt_ci_cache_invalidate_dir(ub); }
+    }
     else { tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub); ok = TRUE; }
     if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
     if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
@@ -2645,26 +2591,14 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
 
     std::vector<std::pair<int64_t, std::u16string>> items;
     if (!S_ISDIR(st.st_mode)) items.emplace_back((LONGLONG)st.st_size, std::u16string(u"::$DATA"));
-    const char *sl = strrchr(u, '/');
-    std::string dir = sl ? (sl == u ? "/" : std::string(u, (size_t)(sl - u))) : ".";
-    std::string fname = sl ? std::string(sl + 1) : std::string(u);
-    if (!fname.empty()) {
-        if (DIR *d = opendir(dir.c_str())) {
-            size_t fl = fname.size();
-            while (struct dirent *de = readdir(d)) {
-                if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' && de->d_name[fl + 1]) {
-                    std::string full = (dir == "/" ? "/" : dir + "/") + de->d_name;
-                    struct stat sst;
-                    if (lstat(full.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(full.c_str())) {
-                        std::string sn = ":" + std::string(de->d_name + fl + 1) + ":$DATA";
-                        tt::U16 ws(sn.c_str());
-                        items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));
-                    }
-                }
-            }
-            closedir(d);
+    each_stream(u, [&](const std::string &path, const char *stream) {
+        struct stat sst;
+        if (lstat(path.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(path.c_str())) {
+            tt::U16 ws((":" + std::string(stream) + ":$DATA").c_str());
+            items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));
         }
-    }
+        return false;
+    });
     free(u);
 
     if (items.empty()) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }

@@ -216,6 +216,9 @@ static void load_steps(const char *step, const char *dir)
         CHECK((r = RegLoadKeyA(HKEY_LOCAL_MACHINE, "TTLoad", f)) == 0, "load again %ld", r);
         k = open_k(HKEY_LOCAL_MACHINE, "TTLoad");
         CHECK(get_dw(k, "Other") == 5 && get_dw(k, "Old") == 1, "another process's change is in the file: %lx", get_dw(k, "Other"));
+        /* a stream is no name for the old file (bug: the hive was a stream of the new file then) */
+        char x[MAX_PATH + 2]; snprintf(x, sizeof x, "%s:x", n);
+        CHECK(RegReplaceKeyA(HKEY_LOCAL_MACHINE, "TTLoad", n, x) != 0 && GetFileAttributesA(x) == INVALID_FILE_ATTRIBUTES, "replace, the old file as a stream");
         /* RegReplaceKey: later changes go on into the old file, the new one is what is loaded next */
         CHECK((r = RegReplaceKeyA(HKEY_LOCAL_MACHINE, "TTLoad", n, o)) == 0, "replace %ld", r);
         CHECK((r = set_dw(k, "Late", 6)) == 0, "write after replace %ld", r);

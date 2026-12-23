@@ -12,6 +12,7 @@
 #include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/host_move.h"
 #include "util/com_alloc.h"
 #include "util/service_profile.h"
 #include "util/ldr_walk.h"
@@ -353,7 +354,6 @@ static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
 static char *w2unix(const WCHAR *w) { char *u = tt_w2u(w, -1); char *x = tt_win_to_unix(u); free(u); return x; }
 extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);   /* file_path.cpp */
-extern DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix);   /* file_path.cpp */
 extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 extern void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
 extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);   /* file_path.cpp */
@@ -411,7 +411,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
             link_clean.pop_back();
     }
     char *lu = tt_w2u((const WCHAR *)link_clean.c_str(), -1), *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
-    DWORD lerr = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
+    DWORD lerr = lu ? tt_new_name_resolve_unix(lu, &l) : ERROR_PATH_NOT_FOUND;
     free(lu);
     if (lerr || !l) { free(l); free(tu); tt_set_last_error(lerr ? lerr : ERROR_PATH_NOT_FOUND); return FALSE; }
     if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

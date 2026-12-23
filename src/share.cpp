@@ -29,6 +29,8 @@
 #include "titania.h"
 #include "nls.h"
 #include "util/rwlock.h"
+#include "util/host_move.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -944,14 +946,11 @@ static NTSTATUS delete_open_status(entry *e)
     if (held(e, B_DENY + 2)) return ST_SHARING_VIOLATION;
     return 0;
 }
-/* rename src (a path; o: the handle it is renamed through, or NULL) to dst. flags: REPLACE_IF_EXISTS 1,
- * POSIX_SEMANTICS 2, IGNORE_READONLY_ATTRIBUTE 0x40 (FileRenameInformationEx). The replaced target
- * must not be open (STATUS_ACCESS_DENIED) unless POSIX semantics and every open shares delete; a
- * directory or (without IGNORE_READONLY) read-only target is never replaced. */
+static bool one_inode(const struct stat &a, const struct stat &b) { return a.st_dev == b.st_dev && a.st_ino == b.st_ino; }
 /* src and dst name one directory entry: the same file (dev, ino), the same directory (by its dev/ino, whatever path
  * leads there) and the same leaf but for case. Another hard link of the file is another name (review 221 L4: it
  * counted as the same, rename(2) then did nothing and reported success). */
-bool tt_same_entry(const char *src, const char *dst)
+static bool same_entry(const char *src, const char *dst)
 {
     const char *a = strrchr(src, '/'), *b = strrchr(dst, '/'), *la = a ? a + 1 : src, *lb = b ? b + 1 : dst;
     /* bug: strcasecmp folds ASCII only, on a case-insensitive host a replacing rename of any other name to its other case unlinked the file */
@@ -959,21 +958,106 @@ bool tt_same_entry(const char *src, const char *dst)
     std::string da = a ? std::string(src, a == src ? 1 : (size_t)(a - src)) : ".", db = b ? std::string(dst, b == dst ? 1 : (size_t)(b - dst)) : ".";
     if (da == db) return true;
     struct stat x, y;
-    return !stat(da.c_str(), &x) && !stat(db.c_str(), &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+    return !stat(da.c_str(), &x) && !stat(db.c_str(), &y) && one_inode(x, y);
 }
+/* src and dst (ss, ds: their lstat) are one entry of a folder. A file with one link has one entry, whatever names lead to it: a host folder that
+ * ignores case takes more names for one than Windows (a sharp s and ss, composed and decomposed letters; bug, DATA LOSS: the "other link" that went
+ * was the only one) */
+static bool one_entry(const char *src, const struct stat &ss, const char *dst, const struct stat &ds)
+{
+    return one_inode(ss, ds) && (S_ISDIR(ss.st_mode) || ss.st_nlink == 1 || same_entry(src, dst));
+}
+/* the folder of p ignores case and has the entry in another spelling: a rename or link onto a file keeps the name of that file there.
+ * shortcut: not for a name without an ASCII letter, the whole folder would have to be read each time. */
+static bool spelled_otherwise(const std::string &p)
+{
+    struct stat a, b;
+    const size_t leaf = p.rfind('/') + 1;
+    std::string other = p;
+    for (size_t i = leaf; i < p.size() && other == p; i++) if (isalpha((unsigned char)p[i])) other[i] ^= 0x20;
+    if (other == p || lstat(other.c_str(), &a) || lstat(p.c_str(), &b) || !one_inode(a, b)) return false;
+    DIR *d = opendir(leaf ? p.substr(0, leaf).c_str() : ".");
+    if (!d) return false;
+    bool there = false;
+    while (struct dirent *e = readdir(d)) if (!strcmp(e->d_name, p.c_str() + leaf)) { there = true; break; }
+    closedir(d);
+    return !there;
+}
+/* src gets the name want, which can lead to the same file already. Where the host knows case and for a free name that is one step. Else rename(2)
+ * would do nothing, so the entry goes through a name of its own: if want is still there then, it is another link of the file, and with replace the
+ * entry goes; else the entry becomes want. A failure takes the first step back (a crash in between leaves the file as "~tt-case-*.tmp"). */
+static int respell(const char *src, const char *want, bool replace)
+{
+    if (!tt_move_noreplace(AT_FDCWD, src, AT_FDCWD, want)) return 0;
+    struct stat a, b;
+    if (errno != EEXIST || lstat(src, &a) || lstat(want, &b) || !one_inode(a, b)) return -1;
+    static unsigned seq;
+    const char *sl = strrchr(src, '/');
+    char leaf[64];
+    snprintf(leaf, sizeof leaf, "~tt-case-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
+    const std::string t = std::string(src, sl ? (size_t)(sl - src) + 1 : 0) + leaf;
+    if (tt_move_noreplace(AT_FDCWD, src, AT_FDCWD, t.c_str())) return -1;
+    int r, e;
+    if (lstat(want, &b) || !one_inode(a, b)) r = tt_move_noreplace(AT_FDCWD, t.c_str(), AT_FDCWD, want);
+    else if (replace) r = unlink(t.c_str());
+    else { r = -1; errno = EEXIST; }
+    if (!r) return 0;
+    e = errno;
+    if (tt_move_noreplace(AT_FDCWD, t.c_str(), AT_FDCWD, src)) tt_log("rename: %s left as %s (%s)\n", src, t.c_str(), strerror(errno));
+    errno = e;
+    return -1;
+}
+/* the file dst was replaced and its entry kept its name: it gets the new one, or *name is what it stays */
+static void name_as_written(const char *dst, std::string *name)
+{
+    if ((*name != dst || spelled_otherwise(dst)) && respell(dst, name->c_str(), false)) *name = dst;
+}
+/* ss, ds: the lstat of src and of dst, or NULL when dst is not there */
+static int host_move(const char *src, const struct stat &ss, const char *dst, const struct stat *ds, bool replace, std::string *name)
+{
+    if (ds && one_inode(ss, *ds)) {
+        if (one_entry(src, ss, dst, *ds)) {
+            const char *want = name ? name->c_str() : dst, *a = strrchr(src, '/'), *b = strrchr(want, '/');
+            if (same_entry(src, want) && !strcmp(a ? a + 1 : src, b ? b + 1 : want) && !spelled_otherwise(want)) return 0;
+            return respell(src, want, false);
+        }
+        if (!replace) { errno = EEXIST; return -1; }
+        if (respell(src, dst, true)) return -1;   /* another link of the file: rename(2) does nothing there, the source name goes */
+    } else if (ds && S_ISDIR(ss.st_mode) && !S_ISDIR(ds->st_mode)) {   /* rename(2) puts no folder over a file, Windows does */
+        if (!replace) { errno = EEXIST; return -1; }
+        std::string kept;
+        if (tt_exchange(AT_FDCWD, src, AT_FDCWD, dst, kept)) return -1;
+        unlink(kept.c_str());
+    } else if (replace ? rename(src, dst) : tt_move_noreplace(AT_FDCWD, src, AT_FDCWD, dst)) return -1;
+    if (name) {
+        if (ds) name_as_written(dst, name);
+        else *name = dst;
+    }
+    return 0;
+}
+int tt_host_move(const char *src, const char *dst, bool replace, std::string *name)
+{
+    struct stat ss, ds;
+    if (lstat(src, &ss)) return -1;
+    return host_move(src, ss, dst, lstat(dst, &ds) ? nullptr : &ds, replace, name);
+}
+/* rename src (a path; o: the handle it is renamed through, or NULL) to dst. flags: REPLACE_IF_EXISTS 1,
+ * POSIX_SEMANTICS 2, IGNORE_READONLY_ATTRIBUTE 0x40 (FileRenameInformationEx). The replaced target
+ * must not be open (STATUS_ACCESS_DENIED) unless POSIX semantics and every open shares delete; a
+ * directory or (without IGNORE_READONLY) read-only target is never replaced. name: as for tt_host_move */
 extern "C" bool tt_any_open_file_under(const char *dir_unix);
 extern "C" void tt_dirwatch_flush(bool now);
 std::string tt_dirwatch_replacing(const char *dst);
 void tt_dirwatch_replaced(const std::string &p);
-NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags)
+NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name)
 {
     struct stat ss, ds;
     if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : (NTSTATUS)0xC000003A /* OBJECT_PATH_NOT_FOUND */;
     if (o && o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
     if (S_ISDIR(ss.st_mode) && tt_any_open_file_under(src)) return ST_ACCESS_DENIED;
     bool target = !lstat(dst, &ds);
-    bool one_file = target && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
-    bool same = one_file && tt_same_entry(src, dst);   /* a case change of one name */
+    bool one_file = target && one_inode(ss, ds);
+    bool same = target && one_entry(src, ss, dst, ds);   /* a case change of one name */
     if (target && !same) {
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
@@ -993,68 +1077,17 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
         }
     }
     if (!st) {
-        /* replacing another hard link of the file: rename(2) does nothing there, the source name goes */
-        if (one_file && !same) {
-            if (unlink(src)) st = errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
-            else tt_ci_cache_invalidate_dir(src);
-        }
-        else if (target && !same && S_ISDIR(ss.st_mode) && !S_ISDIR(ds.st_mode)) {
-            /* Windows allows replacing a non-open, non-readonly file with a directory; POSIX rename(2) rejects it with ENOTDIR.
-             * Exchange atomically first so dst is never lost if src->dst fails (e.g. moving a dir into itself: EINVAL). */
-            auto map_err = [](int e) -> NTSTATUS {
-                return e == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : e == ENOTEMPTY || e == EEXIST ? ST_ACCESS_DENIED
-                     : e == EACCES || e == EPERM ? ST_ACCESS_DENIED : e == EINVAL ? (NTSTATUS)0xC000000D /* INVALID_PARAMETER */
-                     : (NTSTATUS)0xC000003A;
-            };
-            if (!renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_EXCHANGE)) {
-                unlink(src);
-                tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
-                tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
-                tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
-            } else if (errno == ENOSYS || errno == EOPNOTSUPP) {
-                static unsigned seq;
-                const char *sl = strrchr(dst, '/');
-                std::string tmp(dst, sl ? (size_t)(sl - dst) + 1 : 0);
-                char leaf[64];
-                snprintf(leaf, sizeof leaf, "~tt-ren-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
-                tmp += leaf;
-                if (renameat2(AT_FDCWD, dst, AT_FDCWD, tmp.c_str(), RENAME_NOREPLACE)) {
-                    st = map_err(errno);
-                } else if (rename(src, dst)) {
-                    int e = errno;
-                    if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, dst, RENAME_NOREPLACE))
-                        tt_log("rename rollback: %s left as %s (%s)\n", dst, tmp.c_str(), strerror(errno));
-                    st = map_err(e);
-                } else {
-                    unlink(tmp.c_str());
-                    tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
-                    tt_link_mark_drop(dst, &ds);   /* keyed by dst's directory and the old link's inode */
-                    tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
-                }
-            } else {
-                st = map_err(errno);
-            }
+        if (host_move(src, ss, dst, target ? &ds : nullptr, flags & 1, name)) {
+            st = errno == EEXIST && (same || !(flags & 1)) ? ST_NAME_COLLISION
+               : errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */
+               : errno == ENOTEMPTY || errno == EEXIST || errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED
+               : errno == EINVAL && target && S_ISDIR(ss.st_mode) && !S_ISDIR(ds.st_mode) ? (NTSTATUS)0xC000000D /* INVALID_PARAMETER: over a file inside it */
+               : (NTSTATUS)0xC000003A;
         } else {
-            int rr;
-            bool noreplace = !(flags & 1) && !same;
-            if (noreplace) {
-                rr = renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE);
-                if (rr != 0 && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP))
-                    rr = !lstat(dst, &ds) ? (errno = EEXIST, -1) : rename(src, dst);
-            } else {
-                rr = rename(src, dst);
-            }
-            if (rr != 0) {
-                st = (noreplace && errno == EEXIST) ? ST_NAME_COLLISION
-                   : errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */
-                   : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
-                   : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
-            } else {
-                tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
-                if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
-                if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */
-                tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
-            }
+            tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
+            if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
+            if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */
+            tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
         }
     }
     if (ed) release_no_evict(ed);
@@ -1068,19 +1101,19 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
  * replace an existing name, 2 POSIX semantics (an open target goes too), 0x40 replace a read-only one. As Windows: no
  * directories; a replaced name is neither a directory nor open (bug: the classes failed with INVALID_INFO_CLASS, so
  * Go's os.Root.Link failed with ERROR_INVALID_PARAMETER) */
-NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *cased_dst = nullptr)
+NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *name)   /* name: as for tt_host_move */
 {
     struct stat ss, ds;
     if (fstat(o->u.file.fd, &ss)) return (NTSTATUS)0xC000000D;   /* INVALID_PARAMETER */
     if (S_ISDIR(ss.st_mode) || o->u.file.is_dir) return (NTSTATUS)0xC00000BA;   /* FILE_IS_A_DIRECTORY (also a directory link itself) */
-    const char *final_dst = (cased_dst && *cased_dst) ? cased_dst : dst;
     bool target = !lstat(dst, &ds);
     if (target) {
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
-        if (ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) {
-            if (strcmp(dst, final_dst) != 0 && !rename(dst, final_dst)) tt_ci_cache_invalidate_dir(final_dst);
-            return 0;   /* already a name of the file (casing updated if requested) */
+        if (one_inode(ss, ds)) {   /* already a name of the file */
+            name_as_written(dst, name);
+            tt_ci_cache_invalidate_dir(dst);
+            return 0;
         }
     }
     char from[32];
@@ -1107,10 +1140,10 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *c
         if (linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW)) st = map_err(errno);
         else if (target && rename(to, dst)) { st = map_err(errno); unlink(to); }
         else {
-            if (target && strcmp(dst, final_dst) != 0) (void)rename(dst, final_dst);
-            tt_ci_cache_invalidate_dir(final_dst);
+            if (target) name_as_written(dst, name);
+            tt_ci_cache_invalidate_dir(dst);
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
-            tt_shortcuts_changed_unix(final_dst);
+            tt_shortcuts_changed_unix(dst);
         }
     }
     if (ed) release_no_evict(ed);

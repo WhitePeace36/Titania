@@ -248,7 +248,7 @@ static void test_filesystem(void)
     WCHAR tmp[MAX_PATH], dir[MAX_PATH], f1[MAX_PATH + 32], bad[MAX_PATH + 32], miss[MAX_PATH + 32], missd[MAX_PATH + 32];
     GetTempPathW(MAX_PATH, tmp);
     DWORD pid = GetCurrentProcessId();
-    swprintf(dir, MAX_PATH, L"%ls\\tt_w851_%lu", tmp, (unsigned long)pid);
+    swprintf(dir, MAX_PATH, L"%lstt_w851_%lu", tmp, (unsigned long)pid);
     CreateDirectoryW(dir, NULL);
 
     swprintf(f1, MAX_PATH + 32, L"%ls\\base.txt", dir);
