@@ -1,5 +1,5 @@
 /* Answers of the system that differed from recorded Windows 11 26100 ones (rows W19-65, W19-66, W19-67, WW6-1, WW6-3 of the bug list).
- * One group per run: dr, modules, harderr, idle, version. "RUN18 CE" is the recording of the module list and of the message box,
+ * One group per run: dr, modules, harderr, idle, version; log: what TITANIA_DEBUG=2 shall say. "RUN18 CE" is the recording of the module list and of the message box,
  * "own-tests" what Windows said to the lines of the tests named there. */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -348,10 +348,35 @@ static void test_version(void)
     }
 }
 
+/* each once, or twice where only the first call was logged; tests/run_tests.sh looks for the lines */
+static void test_log(void)
+{
+    NTF(LONG, NtQuerySystemInformation, ULONG, void *, ULONG, ULONG *);
+    NTF(LONG, NtSetContextThread, HANDLE, CONTEXT *);
+    NTF(LONG, NtRaiseHardError, LONG, ULONG, ULONG, ULONG_PTR *, ULONG, ULONG *);
+    static char buf[4 << 20];
+    ULONG got, resp;
+    for (int i = 0; i < 2; i++) {
+        CHECKX(NtQuerySystemInformation(77, buf, sizeof buf, &got), 0);
+        CHECKX(NtQuerySystemInformation(64, buf, sizeof buf, &got), 0);
+    }
+    CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS, .Dr1 = 0x12345678 };
+    CHECKX(NtSetContextThread(GetCurrentThread(), &c), 0);
+    struct { USHORT len, max; const WCHAR *s; } text = { 9, 2, L"text" };
+    ULONG_PTR params[4] = { (ULONG_PTR)&text, (ULONG_PTR)&text, 0, 1 };
+    CHECKX(NtRaiseHardError(0x50000018, 4, 3, params, 7, &resp), 0);   /* 7: no box */
+    HANDLE f = CreateFileW(L"ww_answers_log.tmp", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    DWORD n;
+    CHECKX(f != INVALID_HANDLE_VALUE && WriteFile(f, buf, 5000, &n, NULL), TRUE);
+    CHECKX(SetFilePointer(f, 0, NULL, FILE_BEGIN), 0);
+    CHECKX(ReadFile(f, buf, 123, &n, NULL) && n == 123, TRUE);
+    CloseHandle(f);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*fn)(void); } groups[] = {
-        { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "version", test_version } };
+        { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "version", test_version }, { "log", test_log } };
     int ran = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     for (size_t i = 0; i < sizeof groups / sizeof groups[0]; i++)

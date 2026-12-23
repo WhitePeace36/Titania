@@ -179,6 +179,17 @@ NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags)
     return tt_share_set_disposition(o, flags);
 }
 
+/* TITANIA_DEBUG=2: how long the file is and how far it was read or written through its own position (a read at a given offset does
+ * not move that) */
+static __attribute__((noinline, cold)) void trace_file_end(const tt_object *o)
+{
+    struct stat st;
+    if (o->u.file.fd <= 2 || !o->u.file.path || fstat(o->u.file.fd, &st) || !S_ISREG(st.st_mode)) return;
+    thread_local uint32_t said;
+    if (said >= 2000) return;
+    tt_log("file closed: %s size %lld position %lld%s\n", o->u.file.path, (long long)st.st_size, (long long)lseek(o->u.file.fd, 0, SEEK_CUR),
+           ++said == 2000 ? " (the last one logged on this thread)" : "");
+}
 void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
@@ -202,6 +213,7 @@ void tt_file_object_destroy(tt_object *o)
         extern void tt_reparse_handle_close(tt_object *o);
         if (o->u.file.link == TT_FILE_LINK) tt_reparse_handle_close(o);
         file_cleanup(o);   /* an object that never had a handle */
+        if (__builtin_expect(tt_debug >= 2, 0)) trace_file_end(o);
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
         if (o->u.file.locks) tt_flocks_release(o);
         extern void tt_nt_dir_object_destroyed(tt_object *o);

@@ -4143,6 +4143,15 @@ run "test_ww_answers_1440 modules (classes 11 and 77: Flags and LoadCount of eve
 run "test_ww_answers_1440 harderr (NtRaiseHardError 50000018h: odd and long Length, bad buffers, the time in the 4th parameter, status codes, SEM_FAILCRITICALERRORS; what the box shows)" "WW ANSWERS harderr OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania test_ww_answers_1440.exe harderr
 run "test_ww_answers_1440 idle (class 5: 8192 bytes of the Idle process)" "WW ANSWERS idle OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe idle
 run "test_ww_answers_1440 version (GetFileVersionInfo: dwFileVersion 6.2 for a program whose manifest does not name Windows 10)" "WW ANSWERS version OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe version
+run "test_ww_answers_1440 log (TITANIA_DEBUG=2 says the debug registers that are set, the count of the second call of classes 77 and 64 too, names GetProcAddress found, how far a file was read, the lengths of the texts of NtRaiseHardError; nothing of it without TITANIA_DEBUG)" "WW LOG CHECKED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    count() { printf "%s\n" "$out" | grep -cE "$1"; }
+    all="NtSetContextThread: Dr0-3 |cls=(77|64)\) -> 0 count=|GetProcAddress\(.*, NtRaiseHardError\) -> 0x|file closed: .*ww_answers_log|s0=.*Length 9"
+    out=$(TITANIA_DEBUG=2 ../titania test_ww_answers_1440.exe log 2>&1) || { printf "%s\n" "$out" | tail -20; exit 1; }
+    printf "%s\n" "$out" | grep -E "$all"
+    [ "$(count "cls=77\) -> 0 count=[1-9]")" = 2 ] && [ "$(count "cls=64\) -> 0 count=[1-9]")" = 2 ] && [ "$(count "NtSetContextThread: Dr0-3 0 0x12345678 0 0 Dr6 0 Dr7 0")" = 1 ] &&
+    [ "$(count "GetProcAddress\(ntdll.dll, NtRaiseHardError\) -> 0x")" = 1 ] && [ "$(count "file closed: .*ww_answers_log.tmp size 5000 position 123$")" = 1 ] &&
+    [ "$(count "s0=\"text\" \(Length 9, MaximumLength 2\)")" = 1 ] || exit 1
+    out=$(env -u TITANIA_DEBUG ../titania test_ww_answers_1440.exe log 2>&1) && [ "$(count "$all")" = 0 ] && echo "WW LOG CHECKED"'
 [ -n "$skipped" ] && printf '== skipped, not passed:\n%s' "$skipped"
 echo "== $pass passed, $fail failed, $skip skipped"
 # a filter that matches nothing is a mistake, not a pass

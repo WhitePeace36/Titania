@@ -723,11 +723,16 @@ static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
     return tt_(h, (DWORD)code) ? ST_SUCCESS : last_status();
 }
 /* TITANIA_DEBUG=2: which parts of the context a program asks for or sets (ctx: probed) */
-static TT_TRACE_NI void trace_context_flags(const char *fn, HANDLE h, const void *ctx)
+static __attribute__((noinline, cold)) void trace_context_flags(const char *fn, HANDLE h, const void *ctx)
 {
     DWORD f;
     memcpy(&f, (const uint8_t *)ctx + offsetof(CONTEXT, ContextFlags), sizeof f);
     tt_log("%s(%p, %p): ContextFlags=%#x\n", fn, h, ctx, (unsigned)f);
+    if (fn[2] != 'S' || (f & (CONTEXT_ARCH | 0x10)) != (CONTEXT_ARCH | 0x10)) return;
+    CONTEXT c;
+    memcpy(&c, ctx, sizeof c);
+    tt_log("%s: Dr0-3 %#llx %#llx %#llx %#llx Dr6 %#llx Dr7 %#llx\n", fn, (unsigned long long)c.Dr0, (unsigned long long)c.Dr1,
+           (unsigned long long)c.Dr2, (unsigned long long)c.Dr3, (unsigned long long)c.Dr6, (unsigned long long)c.Dr7);
 }
 static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx, tt_self_context *self = nullptr)
 {

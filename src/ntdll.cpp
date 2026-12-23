@@ -3666,7 +3666,7 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, co
     if (!tt_debug) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 103);
+    bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 64 || cls == 77 || cls == 103);
     bool log_fail = st < 0 && !(st == ST_INFO_LENGTH_MISMATCH && ret);
     if (log_fail) {
         char d[32];
@@ -3718,6 +3718,14 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, co
             if (cnt > 0) { read_mod(0, first, sizeof first); read_mod(cnt - 1, last, sizeof last); }
             TT_TRACE("NtQuerySystemInformation(cls=11, len=%u) -> 0 count=%u first=\"%s\" last=\"%s\" from %s\n",
                      (unsigned)len, (unsigned)cnt, first, last, c);
+            return;
+        }
+        if (cls == 64 || cls == 77) {
+            ULONG_PTR cnt = 0;   /* 64: NumberOfHandles; 77: the entries, by their NextOffset */
+            if (cls == 64) { if (len >= sizeof cnt && !tt_probe_read_val((const ULONG_PTR *)buf, &cnt, &pst)) cnt = 0; }
+            else for (uint16_t next = 0; ; cnt++, buf = (const uint8_t *)buf + next, len -= next)
+                if (len < 2 || !tt_probe_read_val((const uint16_t *)buf, &next, &pst) || !next || next > len) break;
+            TT_TRACE("NtQuerySystemInformation(cls=%d) -> 0 count=%u from %s\n", cls, (unsigned)cnt, c);
             return;
         }
         if (cls == 5) {
@@ -9704,6 +9712,7 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
 {
     const void *ra = __builtin_return_address(0);
     std::u16string strs[5];
+    UNICODE_STRING us[5] = {};
     auto finish = [&](NTSTATUS_ st, ULONG resp) -> NTSTATUS_ {
         if (__builtin_expect(tt_debug, 0))
             trace_raise_hard_error(status, nparams, str_mask, strs, us, option, resp, st, ra);
@@ -9712,7 +9721,6 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(response, sizeof(ULONG), &pst))
         return finish((NTSTATUS_)pst, 0);
-    UNICODE_STRING us[5] = {};
     bool svc_notif = (((ULONG)status & ~0x10000000u) == 0x40000018u);   /* STATUS_SERVICE_NOTIFICATION */
     ULONG max_p = svc_notif ? 5u : 4u;
     /* (which parameter: recorded for STATUS_SERVICE_NOTIFICATION only) */
@@ -9755,6 +9763,7 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
         int btn = mb ? mb(NULL, (LPCWSTR)strs[0].c_str(), strs[1].empty() ? NULL /* "Error" */ : (LPCWSTR)strs[1].c_str(), (UINT)local_params[2],
                           0, nparams == 4 ? (DWORD)local_params[3] : 0) : 0;
         switch (btn) {
+        case 32000:   /* IDTIMEOUT: ResponseOk too, whatever the buttons are */
         case 1: resp = 6u; break;   /* IDOK -> ResponseOk */
         case 2: resp = 3u; break;   /* IDCANCEL -> ResponseCancel */
         case 3: resp = 2u; break;   /* IDABORT -> ResponseAbort */
@@ -9763,7 +9772,6 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
         case 6: resp = 8u; break;   /* IDYES -> ResponseYes */
         case 7: resp = 5u; break;   /* IDNO -> ResponseNo */
         case 10: resp = 9u; break;  /* IDTRYAGAIN -> ResponseTryAgain */
-        case 32000:   /* IDTIMEOUT: ResponseOk too, whatever the buttons are */
         case 11: resp = 10u; break; /* IDCONTINUE -> ResponseContinue */
         default: resp = 1u; break;  /* ResponseNotHandled */
         }

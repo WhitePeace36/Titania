@@ -1581,9 +1581,16 @@ extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_entry32(H
  * non-module/private-memory callers (unpacked/obfuscated code). Cold WINAPI helper keeps 0 XMM spills on hot path. */
 static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LPCSTR name, FARPROC ret, const void *caller)
 {
-    if ((ret && !tt_trace_syscalls) || tt_code_is_titania(caller)) return;
-    bool in_mod = tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; });
-    if (ret && in_mod) return;
+    if ((ret && !tt_trace_syscalls && tt_debug < 2) || tt_code_is_titania(caller)) return;
+    if (ret) {
+        bool in_mod = tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; });
+        if (in_mod && tt_debug < 2) return;
+        thread_local uint32_t said;   /* TITANIA_DEBUG=2: the names that were found too, so many for each thread */
+        if ((in_mod || !tt_trace_syscalls) && said++ >= 2000) {
+            if (said == 2001) tt_log("GetProcAddress: 2000 names on this thread, the others that are found are not logged\n");
+            return;
+        }
+    }
     char mod_name[64] = "";
     if (!h) {
         snprintf(mod_name, sizeof mod_name, "%s", tt_main_module ? tt_main_module->name : "(main)");
@@ -1596,7 +1603,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
         if (!found) snprintf(mod_name, sizeof mod_name, "%p", (void *)h);
     }
     char c[96] = "";
-    if (tt_trace_syscalls) {
+    if (tt_trace_syscalls || ret) {
         void tt_code_name(const void *pc, char *out, size_t n);
         tt_code_name(caller, c, sizeof c);
     }
@@ -1618,7 +1625,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
             snprintf(detail, sizeof detail, "%s!%s", mod_name, pname);
             tt_diag_note_fail_slow("sym", detail, tt_get_last_error(), caller);
         }
-        if (tt_trace_syscalls)
+        if (tt_trace_syscalls || ret)
             tt_log("GetProcAddress(%s, %s) -> %p from %s\n", mod_name, pname, (void *)ret, c);
     } else {
         if (!ret && tt_debug) {
@@ -1626,7 +1633,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
             snprintf(detail, sizeof detail, "%s!#%u", mod_name, (unsigned)(uintptr_t)name);
             tt_diag_note_fail_slow("sym", detail, tt_get_last_error(), caller);
         }
-        if (tt_trace_syscalls)
+        if (tt_trace_syscalls || ret)
             tt_log("GetProcAddress(%s, #%u) -> %p from %s\n", mod_name, (unsigned)(uintptr_t)name, (void *)ret, c);
     }
 }
