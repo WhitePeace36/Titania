@@ -9584,3 +9584,7 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+src/profile.cpp                ^test_ini_version_1440\b
+src/display.cpp                ^test_ini_version_1440\b
+src/version.cpp                ^test_ini_version_1440\b
+tests/test_ini_version_1440.c  ^test_ini_version_1440\b

@@ -12,6 +12,7 @@
 #include "fingerprint.h"
 #include "util/fd_io.h"
 #include "util/pe_view.h"
+#include "util/str_conv.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <wctype.h>
@@ -734,60 +735,25 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
 
 /* ------------------------------------------------------------------ VerLanguageName / VerFindFile / VerInstallFile */
 
-static const char *ver_lang_lookup(DWORD lang)
+static std::u16string ver_lang_lookup(DWORD lang)
 {
-    WORD id = (WORD)(lang & 0xFFFFu);
-    static const struct { WORD id; const char *name; } exact[] = {
-        { 0x0000, "Language Neutral" },
-        { 0x0401, "Arabic (Saudi Arabia)" },     { 0x0402, "Bulgarian (Bulgaria)" },
-        { 0x0403, "Catalan (Catalan)" },         { 0x0404, "Chinese (Traditional, Taiwan)" },
-        { 0x0405, "Czech (Czech Republic)" },    { 0x0406, "Danish (Denmark)" },
-        { 0x0407, "German (Germany)" },          { 0x0408, "Greek (Greece)" },
-        { 0x0409, "English (United States)" },   { 0x040A, "Spanish (Spain)" },
-        { 0x040B, "Finnish (Finland)" },         { 0x040C, "French (France)" },
-        { 0x040D, "Hebrew (Israel)" },           { 0x040E, "Hungarian (Hungary)" },
-        { 0x040F, "Icelandic (Iceland)" },       { 0x0410, "Italian (Italy)" },
-        { 0x0411, "Japanese (Japan)" },          { 0x0412, "Korean (Korea)" },
-        { 0x0413, "Dutch (Netherlands)" },       { 0x0414, "Norwegian, Bokmal (Norway)" },
-        { 0x0415, "Polish (Poland)" },           { 0x0416, "Portuguese (Brazil)" },
-        { 0x0418, "Romanian (Romania)" },        { 0x0419, "Russian (Russia)" },
-        { 0x041A, "Croatian (Croatia)" },        { 0x041B, "Slovak (Slovakia)" },
-        { 0x041D, "Swedish (Sweden)" },          { 0x041E, "Thai (Thailand)" },
-        { 0x041F, "Turkish (Turkey)" },          { 0x0422, "Ukrainian (Ukraine)" },
-        { 0x042A, "Vietnamese (Vietnam)" },      { 0x0804, "Chinese (Simplified, PRC)" },
-        { 0x0807, "German (Switzerland)" },      { 0x0809, "English (United Kingdom)" },
-        { 0x080A, "Spanish (Mexico)" },          { 0x080C, "French (Belgium)" },
-        { 0x0810, "Italian (Switzerland)" },     { 0x0813, "Dutch (Belgium)" },
-        { 0x0816, "Portuguese (Portugal)" },     { 0x0C07, "German (Austria)" },
-        { 0x0C09, "English (Australia)" },       { 0x0C0A, "Spanish (International Sort)" },
-        { 0x0C0C, "French (Canada)" },           { 0x1009, "English (Canada)" },
-        { 0x100C, "French (Switzerland)" },      { 0x1409, "English (New Zealand)" },
-    };
-    for (const auto &e : exact) if (e.id == id) return e.name;
-    static const struct { WORD pri; const char *name; } primary[] = {
-        { 0x01, "Arabic" },     { 0x02, "Bulgarian" }, { 0x03, "Catalan" },   { 0x04, "Chinese" },
-        { 0x05, "Czech" },      { 0x06, "Danish" },    { 0x07, "German" },    { 0x08, "Greek" },
-        { 0x09, "English" },    { 0x0A, "Spanish" },   { 0x0B, "Finnish" },   { 0x0C, "French" },
-        { 0x0D, "Hebrew" },     { 0x0E, "Hungarian" }, { 0x0F, "Icelandic" }, { 0x10, "Italian" },
-        { 0x11, "Japanese" },   { 0x12, "Korean" },    { 0x13, "Dutch" },     { 0x14, "Norwegian" },
-        { 0x15, "Polish" },     { 0x16, "Portuguese" },{ 0x18, "Romanian" },  { 0x19, "Russian" },
-        { 0x1A, "Croatian" },   { 0x1B, "Slovak" },    { 0x1D, "Swedish" },   { 0x1E, "Thai" },
-        { 0x1F, "Turkish" },    { 0x22, "Ukrainian" }, { 0x2A, "Vietnamese" },
-    };
-    WORD pri = id & 0x03FFu;
-    for (const auto &p : primary) if (p.pri == pri) return p.name;
-    return "Language Neutral";
+    typedef int (WINAPI *gli_t)(DWORD, DWORD, LPWSTR, int);
+    static gli_t gli = (gli_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    const DWORD kept = tt_get_last_error();
+    WCHAR b[128];
+    int n = lang & 0x3FF ? gli((WORD)lang, 2 /* LOCALE_SLANGUAGE */, b, 128) : 0;   /* (no primary language: also the user's and the system's default) */
+    tt_set_last_error(kept);
+    return n > 1 ? std::u16string((const char16_t *)b, (size_t)n - 1) : u"Language Neutral";
 }
 
 static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLang)
 {
     if (!szLang || cchLang <= 1) return 0;
-    const char *name = ver_lang_lookup(wLang);
-    size_t len = strlen(name);
-    size_t copy = std::min<size_t>(len, cchLang - 1);
+    const std::u16string name = ver_lang_lookup(wLang);
+    size_t copy = std::min<size_t>(name.size(), cchLang - 1);
     if (!tt_mem_writable(szLang, (copy + 1) * sizeof(WCHAR)))
         return 0;
-    for (size_t i = 0; i < copy; i++) szLang[i] = (WCHAR)(unsigned char)name[i];
+    memcpy(szLang, name.c_str(), copy * sizeof(WCHAR));
     szLang[copy] = 0;
     return (DWORD)copy;
 }
@@ -795,10 +761,9 @@ static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLan
 static WINAPI DWORD tt_VerLanguageNameA(DWORD wLang, LPSTR szLang, DWORD cchLang)
 {
     if (!szLang || !cchLang || !tt_mem_writable(szLang, cchLang)) return 0;
-    const char *name = ver_lang_lookup(wLang);
-    size_t len = strlen(name);
-    size_t copy = std::min<size_t>(len, cchLang - 1);
-    memcpy(szLang, name, copy);
+    const std::string name = tt_u16_to_acp(ver_lang_lookup(wLang));
+    size_t copy = std::min<size_t>(name.size(), cchLang - 1);
+    memcpy(szLang, name.data(), copy);
     szLang[copy] = 0;
     return (DWORD)copy;
 }

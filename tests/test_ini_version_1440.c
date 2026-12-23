@@ -1,0 +1,266 @@
+/* .ini files, version.dll and the names of the monitors.
+ * argv: (none)    what a write changes in an .ini file, byte for byte, in every encoding; it is never written over with old content;
+ *                 a write does not take the whole file apart; hidden registry names behind IniFileMapping;
+ *                 VerInstallFile over read-only, held and loaded files; VerLanguageName
+ *       monitor   the monitor is not read from sysfs for every query (TITANIA_DRM_ROOT made by tests/fake_drm.py, may be written)
+ *       bench N   N times WritePrivateProfileString into a file of 1000 lines (N < 0: -N times EnumDisplayDevices) */
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <winternl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_fail, g_checks;
+#define CHECK(cond, fmt, ...) do { DWORD gle_ = GetLastError(); g_checks++; if (!(cond)) { g_fail++; \
+    fprintf(stderr, "FAIL %s:%d: " fmt " (gle=%lu)\n", __FILE__, __LINE__, ##__VA_ARGS__, (unsigned long)gle_); } } while (0)
+
+static WCHAR g_dir[MAX_PATH], g_ini[MAX_PATH];
+static WCHAR *in_dir(WCHAR *out, const WCHAR *leaf) { swprintf(out, MAX_PATH, L"%ls\\%ls", g_dir, leaf); return out; }
+static DWORD slurp(const WCHAR *p, char *b, DWORD cap)
+{
+    DWORD n = 0;
+    HANDLE h = CreateFileW(p, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE || !ReadFile(h, b, cap, &n, NULL)) n = 0;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return n;
+}
+static BOOL put(const WCHAR *p, const void *d, DWORD n)
+{
+    DWORD w = 0;
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    BOOL ok = h != INVALID_HANDLE_VALUE && WriteFile(h, d, n, &w, NULL) && w == n;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return ok;
+}
+static BOOL holds(const WCHAR *p, const void *d, DWORD n)
+{
+    static char b[4096];
+    return slurp(p, b, sizeof b) == n && !memcmp(b, d, n);
+}
+
+/* ---- .ini files ---- */
+#define T(s) s, sizeof s - 1
+#define SECTION ((const WCHAR *)1)   /* the value is the list of a WritePrivateProfileSection */
+static void test_bytes(void)
+{
+    static const struct { const char *in; int in_len; const WCHAR *sec, *key, *val; const char *out; int out_len; } c[] = {
+        /* the first of two sections of one name, the first of two keys */
+        { T("[a]\r\nk=1\r\nk=2\r\n[b]\r\nk=3\r\n[A]\r\nk=4\r\n"), L"A", L"K", L"9", T("[a]\r\nk=9\r\nk=2\r\n[b]\r\nk=3\r\n[A]\r\nk=4\r\n") },
+        { T("[a]\r\nk=1\r\n[b]\r\nk=3\r\n[A]\r\nk=4\r\n"), L"a", L"n", L"9", T("[a]\r\nk=1\r\nn=9\r\n[b]\r\nk=3\r\n[A]\r\nk=4\r\n") },
+        { T("[a]\r\nk=1\r\n[b]\r\nk=3\r\n[A]\r\nk=4\r\n"), L"a", NULL, NULL, T("[b]\r\nk=3\r\n[A]\r\nk=4\r\n") },
+        { T("[a]\r\nk=1\r\n[b]\r\nk=3\r\nj=5"), L"b", L"k", NULL, T("[a]\r\nk=1\r\n[b]\r\nj=5") },
+        { T("[a]\r\nk=1\r\n[b]\r\nk=3"), L"b", L"k", NULL, T("[a]\r\nk=1\r\n[b]\r\n") },
+        /* blanks around everything stay */
+        { T(" \t[ a ] rest\r\n  K\t=  1 \t\r\n"), L"a", L"k", L"9", T(" \t[ a ] rest\r\n  K\t=  9\r\n") },
+        { T("[a\r\nkey=1\r\nke=2\r\nk=3"), L"a", L"k", L"9", T("[a\r\nkey=1\r\nke=2\r\nk=9") },
+        { T("k=0\r\n[]\r\nk=1\r\n"), L"", L"k", L"9", T("k=0\r\n[]\r\nk=9\r\n") },
+        { T("[a]\r\n;k=1\r\n=2\r\nk  \r\n"), L"a", L"k", L"9", T("[a]\r\n;k=1\r\n=2\r\nk  =9\r\n") },
+        { T("[a]\r\n;k=1\r\n=2\r\nk  \r\n"), L"a", L"", L"9", T("[a]\r\n;k=1\r\n=9\r\nk  \r\n") },
+        { T("[a]\r\nx=a=b\r\n"), L"a", L"x", L"c = d", T("[a]\r\nx=c = d\r\n") },
+        /* line ends: CR, LF, CR LF, none */
+        { T("[a]\rk=1\r\r\n[b]\r"), L"a", L"j", L"2", T("[a]\rk=1\rj=2\r\n\r\n[b]\r") },
+        { T("[a]\nk=1\n\n\n[b]\nz"), L"b", L"j", L"2", T("[a]\nk=1\n\n\n[b]\nz\r\nj=2\r\n") },
+        { T("[a]\nk=1\n[b]"), L"b", L"j", L"2", T("[a]\nk=1\n[b]\r\nj=2\r\n") },
+        { T("[a]\nk=1\n[b]"), L"c", L"j", L"2", T("[a]\nk=1\n[b]\r\n[c]\r\nj=2\r\n") },
+        { T(""), L"c", L"j", L"2", T("[c]\r\nj=2\r\n") },
+        /* NULs: at the end none stay, elsewhere all */
+        { T("a\0b\r\n[s]\r\nk=1\r\n\0\0"), L"s", L"j", L"2", T("a\0b\r\n[s]\r\nk=1\r\nj=2\r\n") },
+        /* bytes that are no valid text */
+        { T("\xEF\xBB\xBF[s]\nx=\xff\ny=\xfe\n"), L"s", L"x", L"\xFFFD", T("\xEF\xBB\xBF[s]\nx=\xff\ny=\xfe\n") },
+        { T("\xEF\xBB\xBF[s]\nx=\xff\ny=\xfe\n"), L"s", L"y", L"\x00F6", T("\xEF\xBB\xBF[s]\nx=\xff\ny=\xC3\xB6\n") },
+        /* UTF-8 with a mark, and without one as an earlier Titania wrote it */
+        { T("\xEF\xBB\xBF[\xC3\xA4]\r\nk\xC3\xB6=1\r\n"), L"\x00C4", L"K\x00D6", L"\x20AC", T("\xEF\xBB\xBF[\xC3\xA4]\r\nk\xC3\xB6=\xE2\x82\xAC\r\n") },
+        { T("[s]\nlong enough for eight at once=\xC3\xA4\nk=1\n"), L"s", L"k", L"\x00F6", T("[s]\nlong enough for eight at once=\xC3\xA4\nk=\xC3\xB6\n") },
+        { T("[s]\nlong enough for eight at once=\xE4\nk=1\n"), L"s", L"k", L"\x00F6", T("[s]\nlong enough for eight at once=\xE4\nk=\xF6\n") },
+        /* UTF-16, also with half a character at the end */
+        { T("\xFE\xFF\0[\0s\0]\0\n\0k\0=\0" "1\0\n\0[\0t\0]"), L"s", L"j", L"\x20AC", T("\xFE\xFF\0[\0s\0]\0\n\0k\0=\0" "1\0\n\0j\0=\x20\xAC\0\r\0\n\0[\0t\0]") },
+        { T("\xFF\xFE[\0s\0]\0\n\0k\0=\0" "1\0x"), L"t", L"j", L"2", T("\xFF\xFE[\0s\0]\0\n\0k\0=\0" "1\0\r\0\n\0[\0t\0]\0\r\0\n\0j\0=\0" "2\0\r\0\n\0") },
+        /* a whole section, in place */
+        { T("[a]\nk=1\n[b]\nk=2\n; c\n\n[d]\n"), L"B", SECTION, L"x=1\0 y = 2 \0z\0", T("[a]\nk=1\n[B]\r\nx=1\r\ny = 2\r\nz\r\n[d]\n") },
+        { T("[a]\nk=1"), L"b", SECTION, L"x=1\0", T("[a]\nk=1\r\n[b]\r\nx=1\r\n") },
+        { T("[a]\nk=1\n[b]\nk=2"), L"b", SECTION, L"\0", T("[a]\nk=1\n[b]\r\n") },
+        { T("[a]\nk=1\n[b]\nk=2"), L"a", SECTION, NULL, T("[b]\nk=2") },
+    };
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
+        CHECK(put(g_ini, c[i].in, c[i].in_len), "row %d", i);
+        BOOL ok = c[i].key == SECTION ? WritePrivateProfileSectionW(c[i].sec, c[i].val, g_ini) : WritePrivateProfileStringW(c[i].sec, c[i].key, c[i].val, g_ini);
+        CHECK(ok && holds(g_ini, c[i].out, c[i].out_len), "row %d: %d, other bytes", i, ok);
+    }
+}
+/* another program changes the file between two writes and puts size and write time back: its text stays */
+static void test_other_writer(void)
+{
+    WCHAR v[16];
+    CHECK(WritePrivateProfileStringW(L"new", L"k", L"1", in_dir(g_ini, L"other.ini")) && WritePrivateProfileStringW(L"new", L"j", L"1", g_ini), "two keys");
+    HANDLE h = CreateFileW(g_ini, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    FILETIME t; DWORD n;
+    CHECK(GetFileTime(h, NULL, NULL, &t) && SetFilePointer(h, 9, NULL, FILE_BEGIN) == 9 && WriteFile(h, "7", 1, &n, NULL) && SetFileTime(h, NULL, NULL, &t), "a change from elsewhere");
+    CloseHandle(h);
+    CHECK(WritePrivateProfileStringW(L"new", L"j", L"2", g_ini) && holds(g_ini, T("[new]\r\nk=7\r\nj=2\r\n")), "the change of another program is lost");
+    GetPrivateProfileStringW(L"new", L"k", L"", v, 16, g_ini);
+    CHECK(!wcscmp(v, L"7"), "read: %ls", v);
+    in_dir(g_ini, L"a.ini");
+}
+static void big_ini(int lines)
+{
+    static char b[400000];
+    int n = 0;
+    for (int i = 0; i < lines; i++) n += i % 20 ? sprintf(b + n, "Setting%d = value %d\r\n", i % 20, i) : sprintf(b + n, "[Section %d]\r\n", i / 20);
+    CHECK(put(g_ini, b, n), "a file of %d lines", lines);
+}
+static ULONGLONG cpu(void)
+{
+    FILETIME c, e, k, u;
+    GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+    return ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);
+}
+/* a write needs the bytes of the file and the lines of one section; a read after a flush takes the whole file apart */
+static void test_cost(void)
+{
+    WCHAR v[32], want[32] = L"";
+    ULONGLONG w = 0, r = 0;
+    big_ini(4000);
+    for (int i = 0; i < 20; i++) {
+        ULONGLONG a = cpu();
+        swprintf(want, 32, L"value %d", 5000 + i);
+        CHECK(WritePrivateProfileStringW(L"Section 199", L"Setting19", want, g_ini), "write %d", i);
+        ULONGLONG b = cpu();
+        WritePrivateProfileStringW(NULL, NULL, NULL, g_ini);
+        GetPrivateProfileStringW(L"Section 199", L"Setting19", L"", v, 32, g_ini);
+        CHECK(!wcscmp(v, want), "read %d: %ls", i, v);
+        r += cpu() - b;
+        w += b - a;
+    }
+    CHECK(w * 2 < r, "20 writes into 4000 lines took %lu us, as much as taking the file apart (%lu us)", (unsigned long)(w / 10), (unsigned long)(r / 10));
+}
+
+/* ---- a registry value a<NUL>b is not the value a ---- */
+typedef NTSTATUS (NTAPI *set_t)(HANDLE, UNICODE_STRING *, ULONG, ULONG, void *, ULONG);
+static LSTATUS set_hidden(HKEY k, const WCHAR *name, int chars, const WCHAR *val)
+{
+    UNICODE_STRING n = { (USHORT)(chars * 2), (USHORT)(chars * 2), (WCHAR *)name };
+    return ((set_t)(void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtSetValueKey"))(k, &n, 0, REG_SZ, (void *)val, (ULONG)(wcslen(val) + 1) * 2);
+}
+static void test_hidden_names(void)
+{
+    static const WCHAR MAP[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\q1440.ini";
+    WCHAR b[64]; DWORD n = sizeof b;
+    HKEY m, t;
+    CHECK(!RegCreateKeyExW(HKEY_LOCAL_MACHINE, MAP, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &m, NULL) && !RegCreateKeyW(HKEY_CURRENT_USER, L"Software\\q1440ini", &t), "keys");
+    CHECK(!RegSetKeyValueW(m, L"Hidden", L"other", REG_SZ, L"USR:Software\\q1440ini", 44) && !RegSetKeyValueW(m, NULL, L"Plain", REG_SZ, L"USR:Software\\q1440ini", 44), "mapping");
+    HKEY h;
+    CHECK(!RegOpenKeyExW(m, L"Hidden", 0, KEY_ALL_ACCESS, &h) && !set_hidden(h, L"keep\0x", 6, L"USR:Software\\q1440ini"), "the mapping of keep<NUL>x");
+    CHECK(!RegSetValueExW(t, L"keep", 0, REG_SZ, (const BYTE *)L"1", 4) && !set_hidden(t, L"keep\0y", 6, L"2"), "values");
+    n = GetPrivateProfileSectionW(L"Plain", b, 64, L"q1440.ini");
+    CHECK(n == 7 && !memcmp(b, L"keep=1\0", 16), "the section lists %lu characters: %ls, %ls", (unsigned long)n, b, b + wcslen(b) + 1);
+    WritePrivateProfileStringW(L"Hidden", NULL, NULL, L"q1440.ini");
+    n = sizeof b;
+    CHECK(!RegQueryValueExW(t, L"keep", NULL, NULL, (BYTE *)b, &n) && !wcscmp(b, L"1"), "deleting a section with the key keep<NUL>x deleted keep");
+    RegCloseKey(h); RegCloseKey(t);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\q1440ini");
+    RegDeleteTreeW(m, NULL); RegCloseKey(m);
+    RegDeleteKeyExW(HKEY_LOCAL_MACHINE, MAP, KEY_WOW64_64KEY, 0);
+}
+
+/* ---- version.dll ---- */
+static void test_install(void)
+{
+    static const struct { const char *what; DWORD attr, share; BOOL load; DWORD want; } c[] = {
+        { "a free file", 0, ~0u, FALSE, 0 }, { "a read-only file", FILE_ATTRIBUTE_READONLY, ~0u, FALSE, VIF_WRITEPROT },
+        { "a file held without sharing", 0, 0, FALSE, VIF_FILEINUSE }, { "a file held for reading", 0, FILE_SHARE_READ, FALSE, VIF_FILEINUSE },
+        { "a file whose holder lets others write but not delete", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FALSE, VIF_FILEINUSE },
+        { "a loaded library", 0, ~0u, TRUE, VIF_FILEINUSE } };
+    WCHAR src[MAX_PATH], dst[MAX_PATH], name[MAX_PATH], self[MAX_PATH];
+    static char old[1 << 20], now[1 << 20];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    CHECK(put(in_dir(src, L"src.txt"), "new", 3), "source");
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
+        CHECK(CopyFileW(self, in_dir(dst, L"dst.dll"), FALSE) && SetFileAttributesW(dst, c[i].attr | FILE_ATTRIBUTE_ARCHIVE), "%s", c[i].what);
+        DWORD n = slurp(dst, old, sizeof old);
+        HANDLE h = c[i].share == ~0u ? NULL : CreateFileW(dst, GENERIC_READ, c[i].share, NULL, OPEN_EXISTING, 0, NULL);
+        HMODULE m = c[i].load ? LoadLibraryExW(dst, NULL, DONT_RESOLVE_DLL_REFERENCES) : NULL;
+        CHECK(h != INVALID_HANDLE_VALUE && !m == !c[i].load, "%s", c[i].what);
+        UINT len = MAX_PATH;
+        wcscpy(name, L"?");
+        DWORD r = VerInstallFileW(VIFF_FORCEINSTALL, L"src.txt", L"dst.dll", g_dir, g_dir, g_dir, name, &len);
+        if (h) CloseHandle(h);
+        if (m) FreeLibrary(m);
+        CHECK(r == c[i].want, "VerInstallFile over %s: %#lx, not %#lx", c[i].what, (unsigned long)r, (unsigned long)c[i].want);
+        if (!c[i].want) { CHECK(holds(dst, "new", 3) && !*name, "%s: the new file is not there", c[i].what); continue; }
+        CHECK(slurp(dst, now, sizeof now) == n && !memcmp(old, now, n), "VerInstallFile over %s: it changed", c[i].what);
+        SetFileAttributesW(dst, FILE_ATTRIBUTE_NORMAL);
+    }
+    DeleteFileW(src); DeleteFileW(dst);
+}
+static void test_languages(void)
+{
+    static const struct { WORD id; const WCHAR *has; } c[] = {
+        { 0x0407, L"German" }, { 0x0409, L"English" }, { 0x0425, L"Estonian" }, { 0x0421, L"Indonesian" }, { 0x081A, L"Serbian" }, { 0x041A, L"Croatian" }, { 0x0009, L"English" } };
+    WCHAR w[128]; char a[128], wa[128];
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
+        DWORD n = VerLanguageNameW(c[i].id, w, 128);
+        CHECK(n == wcslen(w) && wcsstr(w, c[i].has), "VerLanguageName(%04X): %ls", c[i].id, w);
+        WideCharToMultiByte(CP_ACP, 0, w, -1, wa, 128, NULL, NULL);
+        CHECK(VerLanguageNameA(c[i].id, a, 128) == strlen(a) && !strcmp(a, wa), "VerLanguageNameA(%04X): %s", c[i].id, a);
+    }
+    SetLastError(77);
+    CHECK(VerLanguageNameW(0, w, 128) == 16 && !wcscmp(w, L"Language Neutral") && GetLastError() == 77, "VerLanguageName(0): %ls", w);
+    CHECK(VerLanguageNameW(0x0409, w, 4) == 3 && !wcscmp(w, L"Eng"), "VerLanguageName cut: %ls", w);
+}
+
+/* ---- monitors ---- */
+static BOOL monitor(char *name) { DISPLAY_DEVICEA d = { sizeof d }; BOOL ok = EnumDisplayDevicesA("\\\\.\\DISPLAY1", 0, &d, 0); strcpy(name, d.DeviceID); return ok; }
+static unsigned long reads(void)   /* read calls of this process so far */
+{
+    static char b[512];
+    HANDLE h = CreateFileA("Z:\\proc\\self\\io", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD n = 0;
+    ReadFile(h, b, sizeof b - 1, &n, NULL); CloseHandle(h);
+    b[n] = 0;
+    const char *p = strstr(b, "syscr:");
+    return p ? strtoul(p + 6, NULL, 10) : 0;
+}
+static void test_monitor(void)
+{
+    char id[128], root[MAX_PATH], path[MAX_PATH]; WCHAR w[MAX_PATH]; BYTE e[256];
+    CHECK(monitor(id) && strstr(id, "TTA1234"), "the monitor: %s", id);
+    unsigned long a = reads();
+    for (int i = 0; i < 1000; i++) monitor(id);
+    unsigned long b = reads();
+    CHECK(a && b - a < 1000, "1000 queries: %lu reads", b - a);
+    /* the display changes its EDID and stays the same output */
+    GetEnvironmentVariableA("TITANIA_DRM_ROOT", root, MAX_PATH);
+    sprintf(path, "Z:%s\\card0-HEADLESS-1\\edid", root);
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, w, MAX_PATH);
+    CHECK(slurp(w, (char *)e, sizeof e) == 128, "the EDID");
+    e[10]++; e[127]--;
+    CHECK(put(w, e, 128), "another EDID");
+    Sleep(1100);
+    CHECK(monitor(id) && strstr(id, "TTA1235"), "the monitor a second after its change: %s", id);
+}
+
+int main(int argc, char **argv)
+{
+    WCHAR t[MAX_PATH];
+    if (argc > 1 && !strcmp(argv[1], "monitor")) test_monitor();
+    else {
+        GetTempPathW(MAX_PATH, t);
+        swprintf(g_dir, MAX_PATH, L"%lsiv1440.%lu", t, (unsigned long)GetCurrentProcessId());
+        CreateDirectoryW(g_dir, NULL);
+        in_dir(g_ini, L"a.ini");
+        if (argc > 2) {
+            int n = atoi(argv[2]); char id[128];
+            big_ini(1000);
+            for (int i = 0; i < -n; i++) monitor(id);
+            for (int i = 0; i < n; i++) { swprintf(t, MAX_PATH, L"value %d", 100 + i); WritePrivateProfileStringW(L"Section 25", L"Setting7", t, g_ini); }
+        } else {
+            test_bytes(); test_other_writer(); test_cost(); test_hidden_names(); test_install(); test_languages();
+        }
+        DeleteFileW(g_ini); DeleteFileW(in_dir(t, L"other.ini"));
+        CHECK(RemoveDirectoryW(g_dir), "files are left");
+    }
+    if (g_fail) { printf("TEST_INI_VERSION_1440 FAILED: %d of %d\n", g_fail, g_checks); return 1; }
+    printf("TEST_INI_VERSION_1440 OK (%d checks)\n", g_checks);
+    return 0;
+}
