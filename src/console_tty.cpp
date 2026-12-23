@@ -5,6 +5,7 @@
  * user's mode back, as does each way out by a signal. All of it also runs in signal handlers. */
 #include "titania.h"
 #include "console_session.h"
+#include "util/sig_entry.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -188,8 +189,8 @@ void raise_default(int sig)
     pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
     raise(sig);
 }
-void on_end(int sig) { tt_console_exit(); raise_default(sig); }
-void on_stop(int sig)
+void on_end(int sig, siginfo_t *, void *) { tt_console_exit(); raise_default(sig); }
+void on_stop(int sig, siginfo_t *, void *)
 {
     const int e = errno;
     if (tt_console_shm *s = console()) { Lock l(s); give_back(s); }
@@ -204,19 +205,19 @@ void on_stop(int sig)
     errno = e;
 }
 /* fg. After SIGSTOP the shell has set a mode of its own */
-void on_continue(int)
+void on_continue(int, siginfo_t *, void *)
 {
     const int e = errno;
     if (tt_console_shm *s = console()) { Lock l(s); apply(s); }
     tt_console_input_signal();
     errno = e;
 }
-void handle(int sig, void (*fn)(int))
+void handle(int sig, void (*fn)(int, siginfo_t *, void *))   /* a tt_sig_entry<> */
 {
     struct sigaction sa = {}, old;
     if (sigaction(sig, nullptr, &old) || (old.sa_flags & SA_SIGINFO) || old.sa_handler != SIG_DFL) return;   /* (nohup) */
-    sa.sa_handler = fn;
-    sa.sa_flags = SA_RESTART | SA_ONSTACK;
+    sa.sa_sigaction = fn;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigaction(sig, &sa, nullptr);
 }
 }   /* namespace */
@@ -231,9 +232,9 @@ void tt_tty_signals(void)
 {
     static bool done;
     if (__atomic_exchange_n(&done, true, __ATOMIC_RELAXED)) return;
-    for (int sig : { SIGTERM, SIGHUP, SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU, SIGVTALRM, SIGPROF }) handle(sig, on_end);
-    handle(SIGTSTP, on_stop);
-    handle(SIGCONT, on_continue);
+    for (int sig : { SIGTERM, SIGHUP, SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU, SIGVTALRM, SIGPROF }) handle(sig, tt_sig_entry<on_end>);
+    handle(SIGTSTP, tt_sig_entry<on_stop>);
+    handle(SIGCONT, tt_sig_entry<on_continue>);
 }
 /* console_output.cpp, under its lock: the process has the console with this shared memory now (-1: none) */
 void tt_tty_bind(int fd)

@@ -317,7 +317,8 @@ job control shell waits for, and `SIGTSTP` before it stops. `tt_console_exit()` 
 process takes itself: the normal exit, `__fastfail`, a crash, `abort`, the debugger's end, and the signals of
 `tt_tty_signals`. A new `_exit` or `SIGKILL` on itself needs that call too, in `seh.cpp` as well as in `seh32.cpp`. `SIGKILL`
 from outside (also `TerminateProcess` from another process) runs nothing: after a read or a wait that it ends, the next
-change by a process of the console puts the mode back, and without one the terminal keeps the raw mode. `SIGCONT` sets the console's mode again. Ctrl+D is
+change by a process of the console puts the mode back, and without one the terminal keeps the raw mode. The same holds for a fault
+handler that faults in itself (`tt_sig_last_words`), which can call nothing. `SIGCONT` sets the console's mode again. Ctrl+D is
 character 4 of the line, as on Windows; only a closed terminal ends the input. Which
 descriptor a console handle has (0 input, 1 and 2 output) is its role; a child's inherited handle keeps it.
 
