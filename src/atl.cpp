@@ -22,6 +22,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
 #include "util/oleaut_decl.h"
@@ -430,6 +431,30 @@ LONG atl_reg_set(HANDLE h, const WCHAR *name, DWORD type, const void *data, DWOR
     auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegSetValueExW");
     return fn ? fn(h, name, 0, type, (const BYTE *)data, cb) : ERROR_CALL_NOT_IMPLEMENTED;
 }
+/* a key without subkeys; one that has some stays */
+LONG atl_reg_del_key(HANDLE root, const WCHAR *sub)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegDeleteKeyW");
+    return fn ? fn(root, sub) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+/* the two keys that ForceRemove and Delete leave; every other one goes, Software too (Win11 26100) */
+bool atl_shared_key(const std::string &name) { std::string u = upper_ascii(name); return u == "CLSID" || u == "TYPELIB"; }
+/* what is in a key besides its default value */
+void atl_reg_holds(HANDLE h, bool *keys, bool *values)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, void *);
+    typedef LONG (WINAPI *qv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    static void *slot_, *qv_slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegQueryInfoKeyW");
+    auto qv = (qv_t)tt_cached_builtin(&qv_slot_, "advapi32", "RegQueryValueExW");
+    DWORD k = 0, v = 0;
+    *keys = *values = true;   /* (unreadable: such a key is not deleted as an empty one) */
+    if (!fn || !qv || fn(h, nullptr, nullptr, nullptr, &k, nullptr, nullptr, &v, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) return;
+    *keys = k != 0;
+    *values = v > (qv(h, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS ? 1u : 0u);
+}
 LONG atl_reg_del_val(HANDLE h, const WCHAR *name)
 {
     typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *);
@@ -469,24 +494,20 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         size_t pos = 0;
         const Registrar *reg;
         bool do_register = true;
-        bool bad_syntax = false;
+        std::vector<std::string> made;   /* the keys this script has created, as paths below the root */
 
         void skip_ws()
         {
             while (pos < src.size() && (unsigned char)src[pos] <= ' ') pos++;
         }
         bool eof() { skip_ws(); return pos >= src.size(); }
-        bool peek_char(char c) { skip_ws(); return pos < src.size() && src[pos] == c; }
 
+        /* false: there is none (the script ends, or a quote stays open) */
         bool read_token(std::string &tok)
         {
             skip_ws();
             tok.clear();
             if (pos >= src.size()) return false;
-            if (src[pos] == '{' || src[pos] == '}' || src[pos] == '=') {
-                tok.push_back(src[pos++]);
-                return true;
-            }
             if (src[pos] == '\'') {
                 pos++;
                 bool closed = false;
@@ -501,18 +522,18 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                         tok.push_back(src[pos++]);
                     }
                 }
-                if (!closed) {
-                    bad_syntax = true;
-                    return false;
-                }
+                if (!closed) return false;
                 tok = reg->expand_tokens(tok);
                 return true;
             }
-            while (pos < src.size() && (unsigned char)src[pos] > ' ' &&
-                   src[pos] != '{' && src[pos] != '}' && src[pos] != '=') {
-                tok.push_back(src[pos++]);
-            }
-            tok = reg->expand_tokens(tok);
+            /* only white space ends a word without quotes: a {, } or = in it is part of the name (Win11 26100, sweep219 script.*.brace.*) */
+            const size_t from = pos;
+            while (pos < src.size() && (unsigned char)src[pos] > ' ') pos++;
+            tok = reg->expand_tokens(src.substr(from, pos - from));
+            /* ours, not recorded: a {GUID} also ends behind its }, so a class written as {GUID}{ is registered */
+            GUID g;
+            const size_t rest = tok.size() > 38 && tt_guid_parse_a(tok.c_str(), 38, &g, TT_GUID_BRACED_ONLY) ? tok.size() - 38 : 0;
+            if (rest && rest < pos - from && !src.compare(pos - rest, rest, tok, 38, rest)) { pos -= rest; tok.resize(38); }
             return !tok.empty();
         }
 
@@ -553,83 +574,121 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             return S_OK;
         }
 
-        HRESULT parse_block(HANDLE parent_key, int depth = 0)
+        /* what is behind "=": type and data; tok: the token after them */
+        bool assign(HANDLE key, const std::string &vname, bool set, std::string &tok)
         {
-            if (depth > 64) return DISP_E_EXCEPTION_;
-            while (!eof()) {
-                if (peek_char('}')) { pos++; return S_OK; }
-                std::string tok;
-                if (!read_token(tok)) return bad_syntax ? DISP_E_EXCEPTION_ : S_OK;
-                bool force_remove = false, no_remove = false, is_val = false;
-                std::string ut = upper_ascii(tok);
-                if (ut == "FORCEREMOVE") { force_remove = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
-                else if (ut == "NOREMOVE") { no_remove = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
-                else if (ut == "VAL") { is_val = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
-                else if (ut == "DELETE") {
-                    std::string del_key;
-                    if (!read_token(del_key)) return DISP_E_EXCEPTION_;
-                    if (parent_key) {
-                        WCHAR *wk = tt_a2w(del_key.c_str(), -1, 65001);
-                        if (wk) { atl_reg_del_tree(parent_key, wk); free(wk); }
-                    }
-                    continue;
-                }
+            std::string vt, vd;
+            if (!read_token(vt) || !read_token(vd)) return false;
+            if (set) set_value(key, vname, vt, vd);
+            return read_token(tok);
+        }
 
-                if (is_val) {
-                    std::string eq, vt, vd;
-                    if (!read_token(eq) || eq != "=" || !read_token(vt) || !read_token(vd))
-                        return DISP_E_EXCEPTION_;
-                    set_value(parent_key, tok, vt, vd);
-                    continue;
-                }
-
-                /* Key name */
-                HANDLE sub = nullptr;
-                bool close_sub = false;
-                WCHAR *wkey = tt_a2w(tok.c_str(), -1, 65001);
-                if (!parent_key) {
-                    sub = reg_root_from_name(tok);
-                    if (!sub) { free(wkey); return DISP_E_EXCEPTION_; }
-                } else {
+        /* the names of one block, up to its }. key is null when nothing is to be done with them: below a key that is not there
+         * (unregistering), below Delete (registering). What Windows 11 26100 does was recorded (270 answers, sweep219) and is kept,
+         * the odd parts too: NoRemove holds for the rest of the block; unregistering deletes a key without subkeys and values
+         * at once and then takes its block for names of this block; a word that begins with } ends the block */
+        HRESULT block(HANDLE key, const std::string &path, int depth)
+        {
+            bool remove = true, missing = !key;
+            std::string t;
+            if (depth > 64 || !read_token(t)) return DISP_E_EXCEPTION_;
+            while (t[0] != '}') {
+                std::string u = upper_ascii(t);
+                const bool del = u == "DELETE";
+                if (del || u == "FORCEREMOVE") {
+                    if (!read_token(t)) return DISP_E_EXCEPTION_;
                     if (do_register) {
-                        if (force_remove && wkey) atl_reg_del_tree(parent_key, wkey);
-                        if (wkey && atl_reg_create(parent_key, wkey, &sub) == ERROR_SUCCESS)
-                            close_sub = true;
-                    } else {
-                        if (wkey && atl_reg_open(parent_key, wkey, &sub) == ERROR_SUCCESS)
-                            close_sub = true;
+                        /* one key: '' and '\' would be the parent, a path some other key */
+                        if (t.empty() || t.find('\\') != t.npos) return DISP_E_EXCEPTION_;
+                        if (key && !atl_shared_key(t)) if (wide w{ tt_a2w(t.c_str(), -1, 65001), free }) atl_reg_del_tree(key, w.get());
+                        if (del) {
+                            if (!read_token(t) || (t == "=" && !assign(nullptr, "", false, t))) return DISP_E_EXCEPTION_;
+                            if (t != "{") continue;
+                            if (HRESULT hr = block(nullptr, path, depth + 1); hr < 0) return hr;
+                            if (!read_token(t)) return DISP_E_EXCEPTION_;
+                            continue;
+                        }
                     }
+                    u = upper_ascii(t);
                 }
+                if (u == "NOREMOVE") {
+                    remove = false;
+                    if (!read_token(t)) return DISP_E_EXCEPTION_;
+                    u = upper_ascii(t);
+                }
+                if (u == "VAL") {
+                    std::string name;
+                    if (!read_token(name) || !read_token(t) || t != "=" || !assign(key, name, key && (do_register || !missing), t)) return DISP_E_EXCEPTION_;
+                    continue;
+                }
+                if (t.find('\\') != t.npos) return DISP_E_EXCEPTION_;
+                const std::string name = t;
+                if (name.empty() && !do_register && remove) {
+                    /* Right below the root key an empty block does nothing (Win11 26100, script.StringUnregister.empty_name). Elsewhere refused, a
+                     * deliberate difference: Windows deletes the key the block belongs to, for HKCU { NoRemove Software { '' { } } } all of HKCU\Software */
+                    if (depth || !read_token(t) || t != "{" || !read_token(t) || t[0] != '}' || !read_token(t)) return DISP_E_EXCEPTION_;
+                    continue;
+                }
+                HANDLE sub = nullptr;
+                wide w{ tt_a2w(name.c_str(), -1, 65001), free };
+                if (name.empty()) sub = missing ? nullptr : key;
+                else if (key && !missing && w && atl_reg_open(key, w.get(), &sub) != ERROR_SUCCESS) {
+                    sub = nullptr;
+                    if (do_register && atl_reg_create(key, w.get(), &sub) == ERROR_SUCCESS) made.push_back(path + name);
+                }
+                HRESULT hr = do_register ? make(sub, name, path, t, depth) : unmake(key, sub, name, w.get(), path, t, remove, missing, depth);
+                if (sub && sub != key) atl_reg_close(sub);
+                if (hr < 0) return hr;
+            }
+            return S_OK;
+        }
+        typedef std::unique_ptr<WCHAR, decltype(&free)> wide;
+        /* registering: the default value and the block of a key */
+        HRESULT make(HANDLE sub, const std::string &name, const std::string &path, std::string &t, int depth)
+        {
+            if (!read_token(t) || (t == "=" && !assign(sub, "", !name.empty(), t))) return DISP_E_EXCEPTION_;
+            if (t != "{") return S_OK;
+            HRESULT hr = block(sub, name.empty() ? path : path + name + "\\", depth + 1);
+            return hr < 0 ? hr : read_token(t) ? S_OK : DISP_E_EXCEPTION_;
+        }
+        /* unregistering: what the script does not name below the key stays, and the key with it */
+        HRESULT unmake(HANDLE key, HANDLE sub, const std::string &name, const WCHAR *w, const std::string &path, std::string &t, bool remove, bool &missing, int depth)
+        {
+            const bool was_missing = !key;
+            bool keys = false, values = false;
+            if (!sub) missing = true;
+            else {
+                atl_reg_holds(sub, &keys, &values);
+                if (!keys && !values && remove) atl_reg_del_key(key, w);
+            }
+            const bool leaf = sub && !keys && !values;
+            if (!read_token(t) || (t == "=" && !assign(nullptr, "", false, t))) return DISP_E_EXCEPTION_;
+            if (leaf) return S_OK;
+            const bool has_block = t == "{";
+            if (has_block) {
+                if (HRESULT hr = block(sub, path, depth + 1); hr < 0) return hr;
+                if (!read_token(t)) return DISP_E_EXCEPTION_;
+                missing = was_missing;
+            }
+            if (!sub || !remove) return S_OK;
+            atl_reg_holds(sub, &keys, &values);
+            if (keys) return has_block ? S_OK : DISP_E_EXCEPTION_;
+            atl_reg_del_key(key, w);
+            return S_OK;
+        }
 
-                /* Optional default value: = s 'value' */
-                if (peek_char('=')) {
-                    std::string eq, vt, vd;
-                    read_token(eq);
-                    if (!read_token(vt) || !read_token(vd)) {
-                        if (close_sub) atl_reg_close(sub);
-                        free(wkey);
-                        return DISP_E_EXCEPTION_;
-                    }
-                    set_value(sub, "", vt, vd);
+        HRESULT run()
+        {
+            while (!eof()) {
+                std::string t, b;
+                HANDLE root = read_token(t) ? reg_root_from_name(t) : nullptr;
+                if (!root || !read_token(b) || b[0] != '{') return DISP_E_EXCEPTION_;   /* the rest of this word is ignored (Win11 26100) */
+                HRESULT hr = block(root, "", 0);
+                if (hr < 0) {   /* what was made goes again (Win11 26100); here only that, not what was there before or was put into it since */
+                    for (; !made.empty(); made.pop_back()) if (wide w{ tt_a2w(made.back().c_str(), -1, 65001), free }) atl_reg_del_key(root, w.get());
+                    return hr;
                 }
-
-                /* Optional nested block { ... } */
-                if (peek_char('{')) {
-                    std::string brace;
-                    read_token(brace);
-                    HRESULT hr = parse_block(sub, depth + 1);
-                    if (hr < 0) {
-                        if (close_sub) atl_reg_close(sub);
-                        free(wkey);
-                        return hr;
-                    }
-                }
-
-                if (close_sub) atl_reg_close(sub);
-                if (!do_register && parent_key && !no_remove && wkey) {
-                    atl_reg_del_tree(parent_key, wkey);
-                }
-                free(wkey);
+                made.clear();
             }
             return S_OK;
         }
@@ -637,8 +696,9 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
 
     HRESULT run_script(const std::string &script, bool do_register)
     {
-        Parser p{ script, 0, this, do_register, false };
-        return p.parse_block(nullptr, 0);
+        const std::string upto_nul = script.c_str();   /* a script in a file can hold a NUL: it ends there (Win11 26100) */
+        Parser p{ upto_nul, 0, this, do_register, {} };
+        return p.run();
     }
 
     HRESULT run_resource(const WCHAR *resFileName, const WCHAR *resId, const WCHAR *resType, bool do_register)

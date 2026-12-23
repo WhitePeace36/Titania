@@ -596,7 +596,10 @@ static void by_atl(void)
 {
     static const GUID ID = { 0x44EC053A, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } }, IID = { 0x44EC053B, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } };
     IUnknown *r = NULL; CHECK(CoCreateInstance(&ID, NULL, CLSCTX_INPROC_SERVER, &IID, (void **)&r) == S_OK); if (!r) return;
-    CHECK((*(HRESULT (WINAPI ***)(void *, LPCOLESTR))r)[10](r, L"HKCR { ForceRemove w1440cls }") == S_OK); IUnknown_Release(r);   /* IRegistrar::StringUnregister */
+    /* Win11 26100, q1440.fixed.HKCR.*: StringUnregister keeps a key with a subkey that the script does not name, Delete in StringRegister takes all of it */
+    HRESULT (WINAPI **run)(void *, LPCOLESTR) = *(HRESULT (WINAPI ***)(void *, LPCOLESTR))r; char was[600] = "", is[600] = "";
+    tree(HKEY_CLASSES_ROOT, L"w1440cls", was); CHECK(run[10](r, L"HKCR { ForceRemove w1440cls { } }") == S_OK); tree(HKEY_CLASSES_ROOT, L"w1440cls", is); CHECK(!strcmp(was, is));
+    CHECK(run[9](r, L"HKCR { Delete w1440cls }") == S_OK); IUnknown_Release(r);
 }
 static void by_comcat(void)
 {

@@ -276,14 +276,7 @@ public:
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
-        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 8, true)) return E_NOTIMPL;
-            if (dst && !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
-            tt::AppCall app;
-            return inner->CopyTo(dst, n, rd, wr);
-        }
-        return E_NOTIMPL;
+        return kind == NONE ? WINCODEC_ERR_NOTINITIALIZED : E_NOTIMPL;   /* also over an IStream (Win11 26100, sweep218 stream2.IWICStream.*) */
     }
     HRESULT WINAPI Commit(DWORD f) override
     {
@@ -321,9 +314,7 @@ public:
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
-        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 14, true)) return E_NOTIMPL; tt::AppCall app; return inner->Clone(out); }
-        return E_NOTIMPL;
+        return kind == NONE ? WINCODEC_ERR_NOTINITIALIZED : E_NOTIMPL;
     }
     HRESULT WINAPI InitializeFromIStream(IStream_ *s) override
     {

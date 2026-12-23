@@ -1662,7 +1662,7 @@ WINAPI LONG tt_advpack_user_uninst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *p
 {
     (void)hwnd; (void)hinst; (void)show;
     ustr guid;
-    if (!parms || !probe_wstr(parms, guid) || guid.empty()) return HR_E_INVALIDARG;
+    if (!parms || !probe_wstr(parms, guid) || guid.empty() || guid.find(u'\\') != guid.npos) return HR_E_INVALIDARG;   /* ("\": all components) */
 
     auto reg_open = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *)>("RegOpenKeyExW");
     auto reg_query = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("RegQueryValueExW");

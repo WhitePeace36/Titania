@@ -15,6 +15,8 @@
 #include "winrt.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/call_refs.h"
+#include "util/stream_copy.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
 #include <atomic>
@@ -1396,8 +1398,9 @@ HRESULT wait_winrt_op(OpT *op)
 struct StreamOverRas final : IStream_ {
     std::atomic<LONG> refs{1};
     IRandomAccessStream_ *ras;
+    const void *origin;   /* the ras of the first of these clones, all on the same bytes: only compared (a chance match costs seeks) */
 
-    explicit StreamOverRas(IRandomAccessStream_ *r) : ras(r) { if (ras) { tt::AppCall app; ras->AddRef(); } }
+    explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r) { if (ras) { tt::AppCall app; ras->AddRef(); } }
     ~StreamOverRas() { if (ras && tt_probe_com_iface(ras, 3, true)) { tt::AppCall app; ras->Release(); } }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1534,7 +1537,18 @@ struct StreamOverRas final : IStream_ {
         uint64_t total_rd = 0, total_wr = 0;
         BYTE tmp[16384];
         HRESULT hr = S_OK;
-        while (total_rd < cb) {
+        tt::CallRefs refs; AddRef(); refs.hold(this);   /* the program's random access stream or target can drop the last one */
+        /* the same bytes: this stream or a second one on ras (which has one position), or a clone */
+        StreamOverRas *to = *(void **)pstm == *(void **)static_cast<IStream_ *>(this) ? static_cast<StreamOverRas *>(pstm) : nullptr;
+        const bool inside = to && to->origin == origin;
+        if (inside && to->ras == ras) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
+            uint64_t at = 0, end = 0;
+            if ((hr = ras->get_Position(&at)) >= 0 && (hr = ras->get_Size(&end)) >= 0) {
+                cb = std::min(cb, end > at ? end - at : 0);
+                if ((hr = ras->Seek(at + 2 * cb)) >= 0) total_rd = total_wr = cb;
+            }
+        } else if (inside) hr = tt_copy_in_stream<IStream_>(this, to, cb, &total_rd, &total_wr);
+        while (!inside && total_rd < cb) {
             ULONG want = (ULONG)std::min<uint64_t>(cb - total_rd, sizeof(tmp));
             ULONG got = 0, wr = 0;
             hr = Read(tmp, want, &got);
@@ -1592,7 +1606,7 @@ struct StreamOverRas final : IStream_ {
         IRandomAccessStream_ *cloned = nullptr;
         HRESULT hr = ras->CloneStream(&cloned);
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-        *ppstm = new (std::nothrow) StreamOverRas(cloned);
+        *ppstm = new (std::nothrow) StreamOverRas(cloned, origin);
         cloned->Release();
         return *ppstm ? S_OK : E_OUTOFMEMORY;
     }

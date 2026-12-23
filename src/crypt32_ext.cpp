@@ -58,16 +58,6 @@ static HANDLE sys_store_root(DWORD flags)
     return (HANDLE)(LONG_PTR)(int)0x80000001; /* HKCU */
 }
 
-static const char *sys_store_base_path(DWORD flags)
-{
-    DWORD loc = flags & CERT_SYS_STORE_LOC_MASK_;
-    if (loc == CERT_SYS_STORE_CU_GP_ || loc == CERT_SYS_STORE_LM_GP_)
-        return "Software\\Policies\\Microsoft\\SystemCertificates\\";
-    if (loc == CERT_SYS_STORE_LM_ENT_)
-        return "Software\\Microsoft\\EnterpriseCertificates\\";
-    return "Software\\Microsoft\\SystemCertificates\\";
-}
-
 static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std::string &path_out)
 {
     if (!pv) return false;
@@ -86,7 +76,7 @@ static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std
     size_t len = 0;
     if (!tt_safe_cwcsnlen((const WCHAR *)pv, 512, &len) || len == 0) return false;
     root_out = sys_store_root(flags);
-    path_out = std::string(sys_store_base_path(flags)) + w2u((const WCHAR *)pv);
+    path_out = system_store_key(loc, w2u((const WCHAR *)pv));
     return true;
 }
 
@@ -347,9 +337,20 @@ static WINAPI BOOL tt_CertRegisterSystemStore(const void *store, DWORD flags, CE
 
 static WINAPI BOOL tt_CertUnregisterSystemStore(const void *store, DWORD flags)
 {
+    if (!(flags & CERT_SYS_STORE_RELOCATE_FLAG_)) {
+        size_t len = 0;
+        if (store && !tt_safe_cwcsnlen((const WCHAR *)store, 512, &len)) return fail(ERROR_FILE_NOT_FOUND);
+        typedef void *(WINAPI *open_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+        api<open_t>("crypt32", "CertOpenStore")((const char *)10 /* CERT_STORE_PROV_SYSTEM_W */, 0, 0, (flags & CERT_SYS_STORE_LOC_MASK_) | 0x10 /* CERT_STORE_DELETE_FLAG */, store);
+        if (tt_get_last_error()) return FALSE;
+        const DWORD loc = flags & CERT_SYS_STORE_LOC_MASK_;
+        if (loc == CERT_SYS_STORE_USERS_ || loc == CERT_SYS_STORE_SERVICES_) tt_set_last_error(ERROR_FILE_NOT_FOUND);   /* (left behind there, Win11 26100) */
+        return TRUE;
+    }
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
+    if (sub.find('\\') != sub.npos) return fail(E_INVALIDARG_);
     typedef LONG (WINAPI *rdt_t)(HANDLE, const WCHAR *);
     auto rdeltree = api<rdt_t>("advapi32", "RegDeleteTreeW");
     auto rdelkey = api<rdt_t>("advapi32", "RegDeleteKeyW");
@@ -420,19 +421,36 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
 static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
 {
     size_t plen = 0;
-    if (!phys_name || !tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(ERROR_FILE_NOT_FOUND);
+    if (phys_name && !tt_safe_cwcsnlen(phys_name, 256, &plen)) return fail(ERROR_FILE_NOT_FOUND);
+    const bool reloc = flags & CERT_SYS_STORE_RELOCATE_FLAG_;
+    if (!reloc && (!sys_store || (tt_mem_readable(sys_store, 2) && !*(const WCHAR *)sys_store))) return fail(E_INVALIDARG_);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
+    if (DWORD e = system_store_name_error(reloc ? 1 /* a plain name */ : (flags & CERT_SYS_STORE_LOC_MASK_) >> 16, reloc ? sub : w2u((const WCHAR *)sys_store))) return fail(e);
+    if (plen && phys_name[0] == '\\') return fail(161 /* ERROR_BAD_PATHNAME */);
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     auto rdeltree = api<rd_t>("advapi32", "RegDeleteTreeW");
-    auto rdel = api<rd_t>("advapi32", "RegDeleteKeyW");
-    if (!rdeltree && !rdel) return fail(E_NOTIMPL_);
-    std::string full = sub + "\\PhysicalStores\\" + w2u(phys_name);
-    std::vector<WCHAR> wfull = u2w(full);
-    LONG rc = rdeltree ? rdeltree(root, wfull.data()) : rdel(root, wfull.data());
-    if (rc != 0) return fail((DWORD)rc);
-    return TRUE;
+    if (!rdeltree) return fail(E_NOTIMPL_);
+    sub += "\\PhysicalStores";
+    if (phys_name) {   /* "p\" is p, "p\sub" only that, and "" the key of them all (Win11 26100) */
+        std::string phys = w2u(phys_name);
+        if (!phys.empty() && phys.back() == '\\') phys.pop_back();
+        if (!phys.empty()) sub += "\\" + phys;
+        LONG rc = rdeltree(root, u2w(sub).data());
+        tt_set_last_error((DWORD)rc);
+        return !rc;
+    }
+    /* no name: what is below that key goes, and yet the call fails (Win11 26100) */
+    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rc_t)(HANDLE);
+    auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
+    auto rclose = api<rc_t>("advapi32", "RegCloseKey");
+    HANDLE k = nullptr;
+    if (!ropen || !rclose) return fail(E_NOTIMPL_);
+    LONG rc = ropen(root, u2w(sub).data(), 0, 0xF003F /* KEY_ALL_ACCESS */, &k);
+    if (!rc) { rc = rdeltree(k, nullptr); rclose(k); }
+    return fail(rc ? (DWORD)rc : ERROR_INVALID_PARAMETER);
 }
 
 typedef BOOL (WINAPI *enum_phys_cb)(const void *pvSys, DWORD dwFlags, const WCHAR *pwszStore,

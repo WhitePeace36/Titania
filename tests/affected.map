@@ -9270,6 +9270,33 @@ src/thread_times.h             ^(test_thread_profiling_1440|test_thread_times_14
 src/ntdll.cpp                  ^test_thread_profiling_1440\b
 tests/test_thread_profiling_1440.c ^test_thread_profiling_1440\b
 src/debugapi.cpp               ^test_segment_registers_1440\b
+src/ole32_storage.cpp          ^test_data_loss_1440 storage\b
+src/cfb.cpp                    ^test_data_loss_1440 storage\b
+src/shlwapi.cpp                ^test_data_loss_1440 storage\b
+src/shlwapi_stream.cpp         ^test_data_loss_1440 storage\b
+src/util/stream_copy.h         ^test_data_loss_1440 storage\b
+tests/test_data_loss_1440.c    ^test_data_loss_1440\b
+tests/own_prefix.h             ^test_data_loss_1440\b
+src/atl.cpp                    ^test_data_loss_1440 atl\b
+src/crypt32.cpp                ^test_data_loss_1440 cert\b
+src/crypt32_ext.cpp            ^test_data_loss_1440 cert\b
+src/shcore_ext.cpp             ^test_data_loss_1440 siblings\b
+src/mapi32.cpp                 ^test_data_loss_1440 siblings\b
+src/p4_satellites.cpp          ^test_data_loss_1440 siblings\b
+src/mfsource.cpp               ^test_data_loss_1440 siblings\b
+src/advpack.cpp                ^test_data_loss_1440 siblings\b
+src/p3_nobuiltin_c.cpp         ^test_data_loss_1440 siblings\b
+src/util/stream_copy.h         ^test_data_loss_1440 siblings\b
+src/shcore_ext.cpp             ^test_data_loss_1440 copies\b
+src/mfsource.cpp               ^test_data_loss_1440 copies\b
+src/mapi32.cpp                 ^test_data_loss_1440 copies\b
+src/p4_satellites.cpp          ^test_data_loss_1440 copies\b
+src/wic.cpp                    ^test_data_loss_1440 copies\b
+src/p4_com_classes.cpp         ^test_data_loss_1440 copies\b
+src/urlmon.cpp                 ^test_data_loss_1440 copies\b
+src/shlwapi.cpp                ^test_data_loss_1440 copies\b
+src/shlwapi_stream.cpp         ^test_data_loss_1440 copies\b
+src/util/stream_copy.h         ^test_data_loss_1440 copies\b
 src/crypto.cpp                 ^test_crypto_threads_1440\b
 src/crypto_cng.inc             ^test_crypto_threads_1440\b
 src/crypto_cng_sym.inc         ^test_crypto_threads_1440\b

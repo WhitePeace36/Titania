@@ -1459,7 +1459,7 @@ bool is_tls_trust_name(const std::string &canon)
 store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *err)
 {
     std::string cn = canon_name(name);
-    std::string path = std::string(loc_path(loc)) + cn;
+    std::string path = system_store_key(loc, cn);
     HANDLE k = nullptr;
     std::vector<WCHAR> w = u2w(path);
     LONG r;
@@ -1536,11 +1536,24 @@ void coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
     while (it != coll->sibs.end() && it->prio >= prio) ++it;   /* higher priority first, then in order of adding */
     coll->sibs.insert(it, sb);
 }
-/* CERT_STORE_DELETE_FLAG on a system store (name canonical): its key, and CurrentUser\My's certificate files */
-void system_store_delete(DWORD loc, const std::string &name, DWORD *err)
+/* the certificates, CRLs and CTLs in a store's key */
+[[nodiscard]] DWORD reg_delete_contents(HANDLE k)
 {
-    std::vector<WCHAR> w = u2w(std::string(loc_path(loc)) + name);
-    *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
+    DWORD err = 0;
+    for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { DWORD e = reg_delete_tree(k, u2w(reg_sub(t)).data()); if (!err) err = e; }
+    return err;
+}
+/* CERT_STORE_DELETE_FLAG on a system store (name canonical): its key, and CurrentUser\My's certificate files.
+ * contents: a registry store (SYSTEM_REGISTRY); its key stays, or is made, with whatever else is in it (Win11 26100) */
+void system_store_delete(DWORD loc, const std::string &name, bool contents, DWORD *err)
+{
+    if ((*err = system_store_name_error(loc, name))) return;
+    std::vector<WCHAR> w = u2w(system_store_key(loc, name));
+    if (contents) {
+        HANDLE k = nullptr;
+        *err = (DWORD)api<reg_create_t>("advapi32", "RegCreateKeyExW")(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+        if (!*err) { *err = reg_delete_contents(k); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
+    } else *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
     if (loc == LOC_CU && name == "MY") { DWORD e = my_cert_files_delete(); if (!*err) *err = e; }
     physical_forget(loc, name);
     trust_changed();
@@ -1551,7 +1564,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
 {
     if (!loc) loc = LOC_CU;
     std::string name = canon_name(name0);
-    if (flags & OPEN_DELETE) { system_store_delete(loc, name, err); return nullptr; }
+    if (flags & OPEN_DELETE) { system_store_delete(loc, name, false, err); return nullptr; }
     store *coll = collection_new();
     coll->flags = flags;
     coll->readonly = (flags & OPEN_READONLY) != 0;
@@ -1613,8 +1626,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 4: {   /* CERT_STORE_PROV_REG: an HKEY */
         if (!para) { *err = ERROR_INVALID_HANDLE; return nullptr; }
         if (flags & OPEN_DELETE) {
-            *err = 0;
-            for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { DWORD e = reg_delete_tree((HANDLE)para, u2w(reg_sub(t)).data()); if (!*err) *err = e; }
+            *err = reg_delete_contents((HANDLE)para);
             trust_changed();
             tls_trust_changed();
             return nullptr;
@@ -1625,14 +1637,14 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     }
     case 9: case 10: case 12: case 13: {   /* system stores & system registry stores by name */
         bool is_sys_reg = (id == 12 || id == 13);
-        if (!para) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
+        if (!para) { *err = is_sys_reg || (flags & OPEN_DELETE) ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
         /* CERT_SYSTEM_STORE_RELOCATE_FLAG: para is a CERT_SYSTEM_STORE_RELOCATE_PARA, not a name (unsupported) */
         if (flags & 0x80000000u) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
         std::string name = id == 9 || id == 12 ? std::string(tt::AU((const char *)para).c_str()) : w2u((const WCHAR *)para);   /* A: the ANSI code page */
         if (!loc || loc > LOC_LM_ENT || loc == 3) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
         if (flags & OPEN_CREATE_NEW) {
             HANDLE k = nullptr;
-            std::vector<WCHAR> w = u2w(std::string(loc_path(loc)) + canon_name(name));
+            std::vector<WCHAR> w = u2w(system_store_key(loc, canon_name(name)));
             if (!api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, 0x20019, &k)) {
                 api<reg_close_t>("advapi32", "RegCloseKey")(k);
                 *err = ERROR_FILE_EXISTS;
@@ -1640,7 +1652,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             }
         }
         if (is_sys_reg) {
-            if (flags & OPEN_DELETE) { system_store_delete(loc, canon_name(name), err); return nullptr; }
+            if (flags & OPEN_DELETE) { system_store_delete(loc, canon_name(name), true, err); return nullptr; }
             return physical_store(loc, name, flags & ~0x00FF0000u, err);
         }
         return system_store(loc, name, flags & ~0x00FF0000u, err);
@@ -1648,6 +1660,13 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 14: {   /* CERT_STORE_PROV_PHYSICAL_W: "Name\\Physical" */
         if (!para || (flags & 0x80000000u /* RELOCATE */)) { *err = E_INVALIDARG_; return nullptr; }
         std::string full = w2u((const WCHAR *)para);
+        if (flags & OPEN_DELETE) {   /* that one key (Win11 26100) */
+            size_t at = full.rfind('\\');
+            if (!loc || loc > LOC_LM_ENT || loc == 3 || at == full.npos || at + 1 == full.size()) *err = E_INVALIDARG_;
+            else if (!(*err = system_store_name_error(loc, full.substr(0, at))))
+                *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), u2w(system_store_key(loc, full.substr(0, at)) + "\\PhysicalStores" + full.substr(at)).data());
+            return nullptr;
+        }
         size_t bs = full.find('\\');
         std::string name = full.substr(0, bs), phys = bs == std::string::npos ? ".Default" : full.substr(bs + 1);
         if (!tt_ascii_strcasecmp(phys.c_str(), ".AuthRoot") || (!tt_ascii_strcasecmp(phys.c_str(), ".Default") && !tt_ascii_strcasecmp(name.c_str(), "AuthRoot"))) return host_root_store();
@@ -2647,6 +2666,21 @@ X509 *cert_x509(const CERT_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d
 X509_CRL *crl_x509(const CRL_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->crl : nullptr; }
 void *store_new_memory() { return store_grant_handle(new store()); }
 bool store_add_der(void *s, const BYTE *der, size_t n) { return tt_CertAddEncodedCertificateToStore(s, 1, der, (DWORD)n, ADD_USE_EXISTING, nullptr); }
+std::string system_store_key(DWORD loc, const std::string &name)
+{
+    size_t bs = name.find('\\');   /* documented: a user's or service's store is named "whose\store" */
+    if (bs != name.npos && loc == LOC_USERS) return name.substr(0, bs) + "\\Software\\Microsoft\\SystemCertificates" + name.substr(bs);
+    if (bs != name.npos && loc == LOC_SERVICES) return "Software\\Microsoft\\Cryptography\\Services\\" + name.substr(0, bs) + "\\SystemCertificates" + name.substr(bs);
+    return loc_path(loc) + name;
+}
+/* '' and '\' would be all stores, a user or service without a store all of theirs */
+DWORD system_store_name_error(DWORD loc, const std::string &name)
+{
+    size_t bs = name.find('\\');
+    if (loc != LOC_SERVICES && loc != LOC_USERS) return name.empty() || bs != name.npos ? E_INVALIDARG_ : 0;
+    if (!bs || bs == name.npos || name.back() == '\\' || name[bs + 1] == '\\') return E_INVALIDARG_;
+    return name.find('\\', bs + 1) != name.npos ? 53u /* ERROR_BAD_NETPATH: "machine\whose\store" (Win11 26100) */ : 0;
+}
 void *system_store_open(const char *name) { tt::AsProcess self; DWORD e; return store_grant_handle(system_store(LOC_CU, name, OPEN_READONLY, &e)); }
 void *system_store_open_loc(const char *name, bool machine) { tt::AsProcess self; DWORD e; return store_grant_handle(system_store(machine ? LOC_LM : LOC_CU, name, OPEN_READONLY, &e)); }
 /* what failed is tried again: a passing error must not decide until the process ends. An error that does not decide

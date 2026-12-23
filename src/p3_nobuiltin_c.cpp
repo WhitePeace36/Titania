@@ -5685,7 +5685,7 @@ static WINAPI LONG tt_recursiveDeleteKey(HKEY hKeyParent, const char *lpszKeyChi
 {
     if (!hKeyParent || !lpszKeyChild) return 87L; /* ERROR_INVALID_PARAMETER */
     std::string sub;
-    if (!read_guest_astr(lpszKeyChild, &sub) || sub.empty()) return 87L;
+    if (!read_guest_astr(lpszKeyChild, &sub) || sub.find_first_not_of('\\') == sub.npos) return 87L;   /* ("\": the parent itself) */
     std::u16string wide;
     if (!tt_acp_to_u16(sub.c_str(), sub.size(), wide)) return 87L;
     if (!tt_reg_delete_tree(hKeyParent, wide)) return 0;

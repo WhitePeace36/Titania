@@ -19,6 +19,8 @@
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/sent_messages.h"
+#include "util/call_refs.h"
+#include "util/stream_copy.h"
 #include <deque>
 #include <new>
 #include <unordered_set>
@@ -637,6 +639,7 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
      * (Begin)Read calls read the same bytes twice. Recursive like Windows' critical section. Taken before lock_. */
     pthread_mutex_t io_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     IStream_ *s_;
+    static inline void *own_vtbl_;
     QWORD pos_ = 0;
     StreamAttrs attrs_{ this };
     tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
@@ -684,7 +687,16 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
         delete j;
     }
 public:
-    explicit StreamByteStream(IStream_ *s) : s_(s) { tt::AppCall app; s->AddRef(); s->Seek(0, 0, nullptr); }
+    explicit StreamByteStream(IStream_ *s) : s_(s)
+    {
+        __atomic_store_n(&own_vtbl_, *(void **)static_cast<IMFByteStream_ *>(this), __ATOMIC_RELEASE);
+        tt::AppCall app; s->AddRef(); s->Seek(0, 0, nullptr);
+    }
+    /* what holds the bytes: the IStream below one of these, else the byte stream itself */
+    static void *data_of(IMFByteStream_ *bs)
+    {
+        return *(void **)bs == __atomic_load_n(&own_vtbl_, __ATOMIC_ACQUIRE) ? (void *)static_cast<StreamByteStream *>(bs)->s_ : bs;
+    }
     ~StreamByteStream() { { tt::AppCall app; s_->Release(); } tt_mf_ifaces::delete_bytestream_ext_state(ext_); pthread_mutex_destroy(&io_); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -970,14 +982,21 @@ public:
             return STG_E_INVALIDPOINTER_;
         if (read) *read = 0;
         if (written) *written = 0;
-        AddRef();
+        tt::CallRefs refs; AddRef(); refs.hold(this);
         BYTE chunk[16384];
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
+        /* a byte stream has one position: to this stream, a clone or another one on it Windows 11 reads and writes 4096 bytes in turn,
+         * each piece over those behind it (sweep218 stream2.*). Two byte streams on one IStream are not recorded: every byte arrives */
+        ByteStreamIStream *to = *(void **)dst == *(void **)static_cast<IStream_ *>(this) ? static_cast<ByteStreamIStream *>(dst) : nullptr;
+        const bool one = to && to->bs_ == bs_;
+        const bool inside = !one && (to ? StreamByteStream::data_of(to->bs_) : (void *)dst) == StreamByteStream::data_of(bs_);
+        const uint64_t piece = one ? 4096 : sizeof chunk;
+        if (inside) hr = tt_copy_in_stream<IStream_>(this, dst, cb, &total_r, &total_w);
         /* Windows 11 writes every chunk read, an empty one too (a failing destination fails the copy), and reports
          * the counts only when the whole copy succeeded */
-        while (total_r < cb) {
-            ULONG want = (ULONG)(cb - total_r < sizeof chunk ? cb - total_r : sizeof chunk), got = 0, put = 0;
+        while (!inside && total_r < cb) {
+            ULONG want = (ULONG)(cb - total_r < piece ? cb - total_r : piece), got = 0, put = 0;
             { tt::AppCall app; hr = bs_->Read(chunk, want, &got); }
             if (hr < 0) break;
             if (got > want) got = want;
@@ -986,7 +1005,6 @@ public:
             total_w += put < got ? put : got;
             if (hr < 0 || put < got || got < want) break;
         }
-        Release();
         if (hr < 0) return hr;
         if (read) *read = total_r;
         if (written) *written = total_w;
