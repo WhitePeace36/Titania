@@ -9327,3 +9327,4 @@ src/seh_host_unwind.cpp        ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|
 src/host_walk.h                ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|seh)\b
 src/seh_asm.S                  ^(callback_exceptions_1440)\b
 tests/callback_exceptions_1440.c ^(callback_exceptions_1440)\b
+tests/test_hooks.h             ^(callback_exceptions_1440)\b
