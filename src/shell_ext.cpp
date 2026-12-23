@@ -543,7 +543,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
 
     DWORD inst = 0;
     if (fn_init(&inst, (void *)dde_shlexec_cb, 0x00000010u /* APPCMD_CLIENTONLY */, 0) != 0)
-        return 30; /* SE_ERR_DDEFAIL */
+        return 29; /* SE_ERR_DDEFAIL */
 
     tt::U8 app8((const WCHAR *)dde_app.c_str());
     tt::U8 top8((const WCHAR *)dde_topic.c_str());
@@ -667,7 +667,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     }
     if (hproc) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hproc);
     e->hProcess = nullptr;
-    return 30; /* SE_ERR_DDEFAIL */
+    return 29; /* SE_ERR_DDEFAIL */
 }
 static int shell_execute(SEIW *e, int depth = 0)
 {
