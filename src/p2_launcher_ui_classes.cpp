@@ -35,6 +35,9 @@
 #include "titania.h"
 #include "util/win_path.h"
 #include "util/com_alloc.h"
+#include "util/guid.h"
+#include "util/service_profile.h"
+#include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "user.h"
 #include "util/guest_probe.h"
@@ -7035,11 +7038,14 @@ struct IShellUIHelper_ : IDispatch {
     virtual HRESULT WINAPI ShowBrowserUI(BSTR bstrName, VARIANT *pvarIn, VARIANT *pvarOut) = 0;
 };
 
-#define TT_DISPATCH_BOILERPLATE                                                                         \
+#define TT_DISPATCH_NO_TYPEINFO                                                                         \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override                                                   \
     { if (!tt_probe_write_obj(n)) return E_POINTER; *n = 0; return S_OK; }                                     \
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override                                     \
-    { if (tt_probe_out_ptr((void **)ti)) return E_NOTIMPL; return E_POINTER; }                             \
+    { if (tt_probe_out_ptr((void **)ti)) return E_NOTIMPL; return E_POINTER; }
+
+#define TT_DISPATCH_BOILERPLATE                                                                         \
+    TT_DISPATCH_NO_TYPEINFO                                                                             \
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override                 \
     { return DISP_E_UNKNOWNNAME; }                                                                      \
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override \
@@ -12511,6 +12517,99 @@ struct IShellLinkDual2_p2 : IShellLinkDual_p2 {
     virtual HRESULT WINAPI get_Target(FolderItem_p2 **ppfi) = 0;
 };
 
+/* names, numbers and argument names of the interfaces (shldisp.h); a member without a number of its own has 0x60020000 (a
+ * derived interface: 0x60030000, ...) + its place in the interface */
+/* the path goes to the caller's variable, the icon's index is the result */
+static HRESULT link_icon_location_by_name(void *self, VARIANT *const *args, VARIANT *res, DISPID, size_t *bad)
+{
+    VARIANT *out = args[0]->vt == (VT_BYREF | VT_VARIANT) ? args[0]->pvarVal : nullptr;
+    BSTR *str = args[0]->vt == (VT_BYREF | VT_BSTR) ? args[0]->pbstrVal : nullptr, path = nullptr;
+    if (!(out ? tt_probe_write_obj(out) : tt_probe_write_obj(str))) { *bad = 0; return DISP_E_TYPEMISMATCH; }
+    int icon = 0;
+    HRESULT hr = static_cast<IShellLinkDual_p2 *>(self)->GetIconLocation(&path, &icon);
+    if (hr < 0) return hr;
+    if (str) { tt_SysFreeString(*str); *str = path; }
+    else { tt_VariantClear(out); out->vt = VT_BSTR; out->bstrVal = path; }
+    res->vt = VT_I4;
+    res->lVal = icon;
+    return hr;
+}
+static constexpr tt::DispMember kFolderItemVerb[] = {
+    TT_DISP_GET(FolderItemVerb_p2, Application, 0x60020000), TT_DISP_GET(FolderItemVerb_p2, Parent, 0x60020001),
+    TT_DISP_GET(FolderItemVerb_p2, Name, 0), TT_DISP_METHOD(FolderItemVerb_p2, DoIt, "", 0x60020003),
+};
+static constexpr tt::DispTable kFolderItemVerbT = { kFolderItemVerb, std::size(kFolderItemVerb) };
+static constexpr tt::DispMember kFolderItemVerbs[] = {
+    TT_DISP_GET(FolderItemVerbs_p2, Count, 0x60020000), TT_DISP_GET(FolderItemVerbs_p2, Application, 0x60020001),
+    TT_DISP_GET(FolderItemVerbs_p2, Parent, 0x60020002), TT_DISP_METHOD(FolderItemVerbs_p2, Item, " index?", 0x60020003),
+    TT_DISP_METHOD(FolderItemVerbs_p2, _NewEnum, "", -4),
+};
+static constexpr tt::DispTable kFolderItemVerbsT = { kFolderItemVerbs, std::size(kFolderItemVerbs) };
+static constexpr tt::DispMember kFolderItem[] = {
+    TT_DISP_GET(FolderItem_p2, Application, 0x60020000), TT_DISP_GET(FolderItem_p2, Parent, 0x60020001),
+    TT_DISP_PROP(FolderItem_p2, Name, 0), TT_DISP_GET(FolderItem_p2, Path, 0x60020004),
+    TT_DISP_GET(FolderItem_p2, GetLink, 0x60020005), TT_DISP_GET(FolderItem_p2, GetFolder, 0x60020006),
+    TT_DISP_GET(FolderItem_p2, IsLink, 0x60020007), TT_DISP_GET(FolderItem_p2, IsFolder, 0x60020008),
+    TT_DISP_GET(FolderItem_p2, IsFileSystem, 0x60020009), TT_DISP_GET(FolderItem_p2, IsBrowsable, 0x6002000a),
+    TT_DISP_PROP(FolderItem_p2, ModifyDate, 0x6002000b), TT_DISP_GET(FolderItem_p2, Size, 0x6002000d),
+    TT_DISP_GET(FolderItem_p2, Type, 0x6002000e), TT_DISP_METHOD(FolderItem_p2, Verbs, "", 0x6002000f),
+    TT_DISP_METHOD(FolderItem_p2, InvokeVerb, " vVerb?", 0x60020010),
+};
+static constexpr tt::DispTable kFolderItemT = { kFolderItem, std::size(kFolderItem) };
+static constexpr tt::DispMember kFolderItem2[] = {
+    TT_DISP_METHOD(FolderItem2_p2, InvokeVerbEx, " verb? args?", 0x60030000),
+    TT_DISP_METHOD(FolderItem2_p2, ExtendedProperty, " propname", 0x60030001),
+};
+static constexpr tt::DispTable kFolderItem2T = { kFolderItem2, std::size(kFolderItem2), &kFolderItemT };
+static constexpr tt::DispMember kFolderItems[] = {
+    TT_DISP_GET(FolderItems_p2, Count, 0x60020000), TT_DISP_GET(FolderItems_p2, Application, 0x60020001),
+    TT_DISP_GET(FolderItems_p2, Parent, 0x60020002), TT_DISP_METHOD(FolderItems_p2, Item, " index?", 0x60020003),
+    TT_DISP_METHOD(FolderItems_p2, _NewEnum, "", -4),
+};
+static constexpr tt::DispTable kFolderItemsT = { kFolderItems, std::size(kFolderItems) };
+static constexpr tt::DispMember kFolderItems2[] = {
+    TT_DISP_METHOD(FolderItems2_p2, InvokeVerbEx, " verb? args?", 0x60030000),
+};
+static constexpr tt::DispTable kFolderItems2T = { kFolderItems2, std::size(kFolderItems2), &kFolderItemsT };
+static constexpr tt::DispMember kFolderItems3[] = {
+    TT_DISP_METHOD(FolderItems3_p2, Filter, " flags spec", 0x60040000), TT_DISP_GET(FolderItems3_p2, Verbs, 0),
+};
+static constexpr tt::DispTable kFolderItems3T = { kFolderItems3, std::size(kFolderItems3), &kFolderItems2T };
+static constexpr tt::DispMember kFolder[] = {
+    TT_DISP_GET(Folder_p2, Title, 0), TT_DISP_GET(Folder_p2, Application, 0x60020001),
+    TT_DISP_GET(Folder_p2, Parent, 0x60020002), TT_DISP_GET(Folder_p2, ParentFolder, 0x60020003),
+    TT_DISP_METHOD(Folder_p2, Items, "", 0x60020004), TT_DISP_METHOD(Folder_p2, ParseName, " bName", 0x60020005),
+    TT_DISP_METHOD(Folder_p2, NewFolder, " bName vOptions?", 0x60020006),
+    TT_DISP_METHOD(Folder_p2, MoveHere, " vItem vOptions?", 0x60020007),
+    TT_DISP_METHOD(Folder_p2, CopyHere, " vItem vOptions?", 0x60020008),
+    TT_DISP_METHOD(Folder_p2, GetDetailsOf, " vItem iColumn", 0x60020009),
+};
+static constexpr tt::DispTable kFolderT = { kFolder, std::size(kFolder) };
+static constexpr tt::DispMember kFolder2[] = {
+    TT_DISP_GET(Folder2_p2, Self, 0x60030000), TT_DISP_GET(Folder2_p2, OfflineStatus, 0x60030001),
+    TT_DISP_METHOD(Folder2_p2, Synchronize, "", 0x60030002), TT_DISP_GET(Folder2_p2, HaveToShowWebViewBarricade, 1),
+    TT_DISP_METHOD(Folder2_p2, DismissedWebViewBarricade, "", 0x60030004),
+};
+static constexpr tt::DispTable kFolder2T = { kFolder2, std::size(kFolder2), &kFolderT };
+static constexpr tt::DispMember kFolder3[] = {
+    TT_DISP_PROP(Folder3_p2, ShowWebViewBarricade, 2),
+};
+static constexpr tt::DispTable kFolder3T = { kFolder3, std::size(kFolder3), &kFolder2T };
+static constexpr tt::DispMember kIShellLinkDual[] = {
+    TT_DISP_PROP(IShellLinkDual_p2, Path, 0x60020000), TT_DISP_PROP(IShellLinkDual_p2, Description, 0x60020002),
+    TT_DISP_PROP(IShellLinkDual_p2, WorkingDirectory, 0x60020004), TT_DISP_PROP(IShellLinkDual_p2, Arguments, 0x60020006),
+    TT_DISP_PROP(IShellLinkDual_p2, Hotkey, 0x60020008), TT_DISP_PROP(IShellLinkDual_p2, ShowCommand, 0x6002000a),
+    TT_DISP_METHOD(IShellLinkDual_p2, Resolve, " fFlags", 0x6002000c),
+    tt::disp_custom("GetIconLocation pbs", 0x6002000d, tt::DISP_METHOD, &link_icon_location_by_name),
+    TT_DISP_METHOD(IShellLinkDual_p2, SetIconLocation, " bs iIcon", 0x6002000e),
+    TT_DISP_METHOD(IShellLinkDual_p2, Save, " vWhere?", 0x6002000f),
+};
+static constexpr tt::DispTable kIShellLinkDualT = { kIShellLinkDual, std::size(kIShellLinkDual) };
+static constexpr tt::DispMember kIShellLinkDual2[] = {
+    TT_DISP_GET(IShellLinkDual2_p2, Target, 0x60030000),
+};
+static constexpr tt::DispTable kIShellLinkDual2T = { kIShellLinkDual2, std::size(kIShellLinkDual2), &kIShellLinkDualT };
+
 struct IShellLinkW_p2 : tt::IUnknown {
     virtual HRESULT WINAPI GetPath(WCHAR *pszFile, int cch, void *pfd, DWORD fFlags) = 0;
     virtual HRESULT WINAPI GetIDList(void **ppidl) = 0;
@@ -12632,7 +12731,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(IShellLinkDual2_p2, kIShellLinkDual2T)
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -12747,7 +12847,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItemVerb_p2, kFolderItemVerbT)
     HRESULT WINAPI get_Application(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_Parent(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_Name(BSTR *pbs) override
@@ -12777,7 +12878,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItemVerbs_p2, kFolderItemVerbsT)
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!tt_probe_write_obj(plCount)) return E_POINTER;
@@ -12881,7 +12983,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItem2_p2, kFolderItem2T)
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
@@ -13112,7 +13215,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(FolderItems3_p2, kFolderItems3T)
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!tt_probe_write_obj(plCount)) return E_POINTER;
@@ -13213,7 +13317,8 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    TT_DISPATCH_NO_TYPEINFO
+    TT_DISPATCH_BY_NAME(Folder3_p2, kFolder3T)
     HRESULT WINAPI get_Title(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -13465,17 +13570,7 @@ public:
         *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellDispatch2_);
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
-    {
-        if (cNames) {
-            size_t bytes = 0;
-            if (!rg || !tt::checked_mul((size_t)cNames, sizeof(DISPID), &bytes) || !tt_mem_writable(rg, bytes))
-                return E_POINTER;
-            for (UINT i = 0; i < cNames; i++) rg[i] = -1;
-        }
-        return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */;
-    }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
+    TT_DISPATCH_BY_NAME(IShellDispatch2_, kIShellDispatch2T)
     HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
     HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
     HRESULT WINAPI NameSpace(VARIANT vDir, IDispatch **p) override

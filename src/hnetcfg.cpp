@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "util/guest_probe.h"
+#include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "util/random.h"
 #include "util/reg_list.h"
@@ -461,6 +462,11 @@ struct IUPnPNAT : IDispatch {
 
 } // namespace hnetcfg
 
+template <> inline constexpr const GUID *tt::disp_iid<hnetcfg::INetFwRule> = &hnetcfg::IID_INetFwRule;
+template <> inline constexpr const GUID *tt::disp_iid<hnetcfg::INetFwOpenPort> = &hnetcfg::IID_INetFwOpenPort;
+template <> inline constexpr const GUID *tt::disp_iid<hnetcfg::INetFwAuthorizedApplication> = &hnetcfg::IID_INetFwAuthorizedApplication;
+template <> inline constexpr const GUID *tt::disp_iid<hnetcfg::INetFwProduct> = &hnetcfg::IID_INetFwProduct;
+
 using namespace hnetcfg;
 
 namespace {
@@ -646,19 +652,142 @@ std::u16string current_exe_path()
     return std::u16string((const char16_t *)buf, n);
 }
 
-#define FW_DISPATCH_IMPL                                                                                                    \
+/* names, numbers and argument names of the interfaces (netfw.h, natupnp.h) */
+static constexpr tt::DispMember kINetFwRules[] = {
+    TT_DISP_GET(INetFwRules, Count, 1), TT_DISP_METHOD(INetFwRules, Add, " rule", 2),
+    TT_DISP_METHOD(INetFwRules, Remove, " name", 3), TT_DISP_METHOD(INetFwRules, Item, " name", 4),
+    TT_DISP_GET(INetFwRules, _NewEnum, -4),
+};
+static constexpr tt::DispMember kINetFwServiceRestriction[] = {
+    TT_DISP_METHOD(INetFwServiceRestriction, RestrictService, " serviceName appName restrictService serviceSidRestricted", 1),
+    TT_DISP_METHOD(INetFwServiceRestriction, ServiceRestricted, " serviceName appName", 2),
+    TT_DISP_GET(INetFwServiceRestriction, Rules, 3),
+};
+static constexpr tt::DispMember kINetFwPolicy2[] = {
+    TT_DISP_GET(INetFwPolicy2, CurrentProfileTypes, 1),
+    TT_DISP_PROP_OF(INetFwPolicy2, FirewallEnabled, " profileType", 2),
+    TT_DISP_PROP_OF(INetFwPolicy2, ExcludedInterfaces, " profileType", 3),
+    TT_DISP_PROP_OF(INetFwPolicy2, BlockAllInboundTraffic, " profileType", 4),
+    TT_DISP_PROP_OF(INetFwPolicy2, NotificationsDisabled, " profileType", 5),
+    TT_DISP_PROP_OF(INetFwPolicy2, UnicastResponsesToMulticastBroadcastDisabled, " profileType", 6),
+    TT_DISP_GET(INetFwPolicy2, Rules, 7), TT_DISP_GET(INetFwPolicy2, ServiceRestriction, 8),
+    TT_DISP_METHOD(INetFwPolicy2, EnableRuleGroup, " profileTypesBitmask group enable", 9),
+    TT_DISP_METHOD(INetFwPolicy2, IsRuleGroupEnabled, " profileTypesBitmask group", 10),
+    TT_DISP_METHOD(INetFwPolicy2, RestoreLocalFirewallDefaults, "", 11),
+    TT_DISP_PROP_OF(INetFwPolicy2, DefaultInboundAction, " profileType", 12),
+    TT_DISP_PROP_OF(INetFwPolicy2, DefaultOutboundAction, " profileType", 13),
+    tt::disp_get<&INetFwPolicy2::get_IsRuleGroupCurrentlyEnabled>("IsRuleGroupCurrentlyEnabled group", 14),
+    TT_DISP_GET(INetFwPolicy2, LocalPolicyModifyState, 15),
+};
+static constexpr tt::DispMember kINetFwOpenPort[] = {
+    TT_DISP_PROP(INetFwOpenPort, Name, 1), TT_DISP_PROP(INetFwOpenPort, IpVersion, 2), TT_DISP_PROP(INetFwOpenPort, Protocol, 3),
+    TT_DISP_PROP(INetFwOpenPort, Port, 4), TT_DISP_PROP(INetFwOpenPort, Scope, 5),
+    TT_DISP_PROP(INetFwOpenPort, RemoteAddresses, 6), TT_DISP_PROP(INetFwOpenPort, Enabled, 7),
+    TT_DISP_GET(INetFwOpenPort, BuiltIn, 8),
+};
+static constexpr tt::DispMember kINetFwOpenPorts[] = {
+    TT_DISP_GET(INetFwOpenPorts, Count, 1), TT_DISP_METHOD(INetFwOpenPorts, Add, " port", 2),
+    TT_DISP_METHOD(INetFwOpenPorts, Remove, " portNumber ipProtocol", 3),
+    TT_DISP_METHOD(INetFwOpenPorts, Item, " portNumber ipProtocol", 4), TT_DISP_GET(INetFwOpenPorts, _NewEnum, -4),
+};
+static constexpr tt::DispMember kINetFwAuthorizedApplication[] = {
+    TT_DISP_PROP(INetFwAuthorizedApplication, Name, 1), TT_DISP_PROP(INetFwAuthorizedApplication, ProcessImageFileName, 2),
+    TT_DISP_PROP(INetFwAuthorizedApplication, IpVersion, 3), TT_DISP_PROP(INetFwAuthorizedApplication, Scope, 4),
+    TT_DISP_PROP(INetFwAuthorizedApplication, RemoteAddresses, 5), TT_DISP_PROP(INetFwAuthorizedApplication, Enabled, 6),
+};
+static constexpr tt::DispMember kINetFwAuthorizedApplications[] = {
+    TT_DISP_GET(INetFwAuthorizedApplications, Count, 1), TT_DISP_METHOD(INetFwAuthorizedApplications, Add, " app", 2),
+    TT_DISP_METHOD(INetFwAuthorizedApplications, Remove, " imageFileName", 3),
+    TT_DISP_METHOD(INetFwAuthorizedApplications, Item, " imageFileName", 4),
+    TT_DISP_GET(INetFwAuthorizedApplications, _NewEnum, -4),
+};
+static constexpr tt::DispMember kINetFwIcmpSettings[] = {
+    TT_DISP_PROP(INetFwIcmpSettings, AllowOutboundDestinationUnreachable, 1), TT_DISP_PROP(INetFwIcmpSettings, AllowRedirect, 2),
+    TT_DISP_PROP(INetFwIcmpSettings, AllowInboundEchoRequest, 3), TT_DISP_PROP(INetFwIcmpSettings, AllowOutboundTimeExceeded, 4),
+    TT_DISP_PROP(INetFwIcmpSettings, AllowOutboundParameterProblem, 5),
+    TT_DISP_PROP(INetFwIcmpSettings, AllowOutboundSourceQuench, 6),
+    TT_DISP_PROP(INetFwIcmpSettings, AllowInboundRouterRequest, 7),
+    TT_DISP_PROP(INetFwIcmpSettings, AllowInboundTimestampRequest, 8),
+    TT_DISP_PROP(INetFwIcmpSettings, AllowInboundMaskRequest, 9),
+    TT_DISP_PROP(INetFwIcmpSettings, AllowOutboundPacketTooBig, 10),
+};
+static constexpr tt::DispMember kINetFwRemoteAdminSettings[] = {
+    TT_DISP_PROP(INetFwRemoteAdminSettings, IpVersion, 1), TT_DISP_PROP(INetFwRemoteAdminSettings, Scope, 2),
+    TT_DISP_PROP(INetFwRemoteAdminSettings, RemoteAddresses, 3), TT_DISP_PROP(INetFwRemoteAdminSettings, Enabled, 4),
+};
+static constexpr tt::DispMember kINetFwService[] = {
+    TT_DISP_GET(INetFwService, Name, 1), TT_DISP_GET(INetFwService, Type, 2), TT_DISP_GET(INetFwService, Customized, 3),
+    TT_DISP_PROP(INetFwService, IpVersion, 4), TT_DISP_PROP(INetFwService, Scope, 5),
+    TT_DISP_PROP(INetFwService, RemoteAddresses, 6), TT_DISP_PROP(INetFwService, Enabled, 7),
+    TT_DISP_GET(INetFwService, GloballyOpenPorts, 8),
+};
+static constexpr tt::DispMember kINetFwServices[] = {
+    TT_DISP_GET(INetFwServices, Count, 1), TT_DISP_METHOD(INetFwServices, Item, " svcType", 2),
+    TT_DISP_GET(INetFwServices, _NewEnum, -4),
+};
+static constexpr tt::DispMember kINetFwProfile[] = {
+    TT_DISP_GET(INetFwProfile, Type, 1), TT_DISP_PROP(INetFwProfile, FirewallEnabled, 2),
+    TT_DISP_PROP(INetFwProfile, ExceptionsNotAllowed, 3), TT_DISP_PROP(INetFwProfile, NotificationsDisabled, 4),
+    TT_DISP_PROP(INetFwProfile, UnicastResponsesToMulticastBroadcastDisabled, 5),
+    TT_DISP_GET(INetFwProfile, RemoteAdminSettings, 6), TT_DISP_GET(INetFwProfile, IcmpSettings, 7),
+    TT_DISP_GET(INetFwProfile, GloballyOpenPorts, 8), TT_DISP_GET(INetFwProfile, Services, 9),
+    TT_DISP_GET(INetFwProfile, AuthorizedApplications, 10),
+};
+static constexpr tt::DispMember kINetFwPolicy[] = {
+    TT_DISP_GET(INetFwPolicy, CurrentProfile, 1), TT_DISP_METHOD(INetFwPolicy, GetProfileByType, " profileType", 2),
+};
+static constexpr tt::DispMember kINetFwMgr[] = {
+    TT_DISP_GET(INetFwMgr, LocalPolicy, 1), TT_DISP_GET(INetFwMgr, CurrentProfileType, 2),
+    TT_DISP_METHOD(INetFwMgr, RestoreDefaults, "", 3),
+    tt::disp_method_out<&INetFwMgr::IsPortAllowed>("IsPortAllowed imageFileName ipVersion portNumber localAddress ipProtocol allowed restricted", 4),
+    tt::disp_method_out<&INetFwMgr::IsIcmpTypeAllowed>("IsIcmpTypeAllowed ipVersion localAddress type allowed restricted", 5),
+};
+static constexpr tt::DispMember kINetFwProduct[] = {
+    TT_DISP_PROP(INetFwProduct, RuleCategories, 1), TT_DISP_PROP(INetFwProduct, DisplayName, 2),
+    TT_DISP_GET(INetFwProduct, PathToSignedProductExe, 3),
+};
+static constexpr tt::DispMember kINetFwProducts[] = {
+    TT_DISP_GET(INetFwProducts, Count, 1), TT_DISP_METHOD(INetFwProducts, Register, " product", 2),
+    TT_DISP_METHOD(INetFwProducts, Item, " index", 3), TT_DISP_GET(INetFwProducts, _NewEnum, -4),
+};
+static constexpr tt::DispMember kIStaticPortMapping[] = {
+    TT_DISP_GET(IStaticPortMapping, ExternalIPAddress, 1), TT_DISP_GET(IStaticPortMapping, ExternalPort, 2),
+    TT_DISP_GET(IStaticPortMapping, InternalPort, 3), TT_DISP_GET(IStaticPortMapping, Protocol, 4),
+    TT_DISP_GET(IStaticPortMapping, InternalClient, 5), TT_DISP_GET(IStaticPortMapping, Enabled, 6),
+    TT_DISP_GET(IStaticPortMapping, Description, 7), TT_DISP_METHOD(IStaticPortMapping, EditInternalClient, " client", 8),
+    TT_DISP_METHOD(IStaticPortMapping, Enable, " enable", 9),
+    TT_DISP_METHOD(IStaticPortMapping, EditDescription, " description", 10),
+    TT_DISP_METHOD(IStaticPortMapping, EditInternalPort, " port", 11),
+};
+static constexpr tt::DispMember kIStaticPortMappingCollection[] = {
+    TT_DISP_GET(IStaticPortMappingCollection, _NewEnum, -4),
+    tt::disp_get<&IStaticPortMappingCollection::get_Item>("Item port protocol", 0),
+    TT_DISP_GET(IStaticPortMappingCollection, Count, 1),
+    TT_DISP_METHOD(IStaticPortMappingCollection, Remove, " port protocol", 2),
+    TT_DISP_METHOD(IStaticPortMappingCollection, Add, " external protocol internal client enabled description", 3),
+};
+static constexpr tt::DispMember kINATEventManager[] = {
+    tt::disp_put<&INATEventManager::put_ExternalIPAddressCallback>("ExternalIPAddressCallback", 1),
+    tt::disp_put<&INATEventManager::put_NumberOfEntriesCallback>("NumberOfEntriesCallback", 2),
+};
+static constexpr tt::DispMember kIUPnPNAT[] = {
+    TT_DISP_GET(IUPnPNAT, StaticPortMappingCollection, 1), TT_DISP_GET(IUPnPNAT, DynamicPortMappingCollection, 2),
+    TT_DISP_GET(IUPnPNAT, NATEventManager, 3),
+};
+
+#define FW_DISPATCH_IMPL(I)                                                                                                 \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }                    \
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }            \
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override                        \
     {                                                                                                                       \
         if (!(iid == IID_NULL_fw)) return DISP_E_UNKNOWNINTERFACE;                                                          \
         if ((n > 0 && (!names || !ids))) return E_INVALIDARG;                                                               \
-        for (UINT i = 0; i < n; i++) ids[i] = DISPID_UNKNOWN;                                                               \
-        return DISP_E_UNKNOWNNAME;                                                                                          \
+        return tt::disp_get_ids({ k##I, std::size(k##I) }, names, n, ids);                                                  \
     }                                                                                                                       \
-    HRESULT WINAPI Invoke(DISPID, const GUID &iid, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override       \
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override \
     {                                                                                                                       \
-        return (iid == IID_NULL_fw) ? DISP_E_MEMBERNOTFOUND : DISP_E_UNKNOWNINTERFACE;                                      \
+        if (!(iid == IID_NULL_fw)) return DISP_E_UNKNOWNINTERFACE;                                                          \
+        return tt::disp_invoke({ k##I, std::size(k##I) }, static_cast<I *>(this), id, lcid, flags, dp, res, ei, ae);         \
     }
 
 /* ---- snapshot IEnumVARIANT over IDispatch* items ---- */
@@ -1763,7 +1892,7 @@ class FwRules final : public tt::Com<FwRules, INetFwRules> {
 public:
     explicit FwRules(bool restriction = false) : is_restriction_(restriction) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwRules }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwRules)
 
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -1884,7 +2013,7 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwServiceRestriction });
     }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwServiceRestriction)
 
     HRESULT WINAPI RestrictService(BSTR serviceName, BSTR appName, VARIANT_BOOL restrictService,
                                    VARIANT_BOOL serviceSidRestricted) override
@@ -1973,7 +2102,7 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwPolicy2 });
     }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwPolicy2)
 
     HRESULT WINAPI get_CurrentProfileTypes(LONG *profile) override
     {
@@ -2160,7 +2289,7 @@ public:
     explicit FwOpenPort(OpenPortData &&d) : d_(std::move(d)) {}
     ~FwOpenPort() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwOpenPort }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwOpenPort)
 
     HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
     HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
@@ -2229,7 +2358,7 @@ class FwOpenPorts final : public tt::Com<FwOpenPorts, INetFwOpenPorts> {
 public:
     FwOpenPorts(int prof_idx, int svc_idx = -1) : prof_idx_(prof_idx), svc_idx_(svc_idx) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwOpenPorts }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwOpenPorts)
 
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -2336,7 +2465,7 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwAuthorizedApplication });
     }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwAuthorizedApplication)
 
     HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
     HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
@@ -2393,7 +2522,7 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwAuthorizedApplications });
     }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwAuthorizedApplications)
 
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -2503,7 +2632,7 @@ class FwIcmpSettings final : public tt::Com<FwIcmpSettings, INetFwIcmpSettings> 
 public:
     explicit FwIcmpSettings(int prof_idx) : prof_idx_(prof_idx) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwIcmpSettings }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwIcmpSettings)
 
     HRESULT WINAPI get_AllowOutboundDestinationUnreachable(VARIANT_BOOL *a) override { return get_f(&IcmpData::out_dest_unreach, a); }
     HRESULT WINAPI put_AllowOutboundDestinationUnreachable(VARIANT_BOOL a) override  { return put_f(&IcmpData::out_dest_unreach, a); }
@@ -2541,7 +2670,7 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwRemoteAdminSettings });
     }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwRemoteAdminSettings)
 
     HRESULT WINAPI get_IpVersion(NET_FW_IP_VERSION *v) override
     {
@@ -2607,7 +2736,7 @@ class FwService final : public tt::Com<FwService, INetFwService> {
 public:
     FwService(int prof_idx, int svc_idx) : prof_idx_(prof_idx), svc_idx_(svc_idx) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwService }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwService)
 
     HRESULT WINAPI get_Name(BSTR *v) override
     {
@@ -2697,7 +2826,7 @@ class FwServices final : public tt::Com<FwServices, INetFwServices> {
 public:
     explicit FwServices(int prof_idx) : prof_idx_(prof_idx) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwServices }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwServices)
 
     HRESULT WINAPI get_Count(LONG *count) override { if (!count) return E_POINTER; *count = 3; return S_OK; }
     HRESULT WINAPI Item(NET_FW_SERVICE_TYPE svcType, INetFwService **service) override
@@ -2732,7 +2861,7 @@ class FwProfile final : public tt::Com<FwProfile, INetFwProfile> {
 public:
     FwProfile(int prof_idx, NET_FW_PROFILE_TYPE t) : prof_idx_(prof_idx), type_(t) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwProfile }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwProfile)
 
     HRESULT WINAPI get_Type(NET_FW_PROFILE_TYPE *t) override { if (!t) return E_POINTER; *t = type_; return S_OK; }
     HRESULT WINAPI get_FirewallEnabled(VARIANT_BOOL *v) override
@@ -2802,7 +2931,7 @@ public:
 class FwPolicy final : public tt::Com<FwPolicy, INetFwPolicy> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwPolicy }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwPolicy)
 
     HRESULT WINAPI get_CurrentProfile(INetFwProfile **profile) override
     {
@@ -2846,7 +2975,7 @@ bool port_matches_spec(const std::u16string &spec, LONG port)
 class FwMgr final : public tt::Com<FwMgr, INetFwMgr> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwMgr }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwMgr)
 
     HRESULT WINAPI get_LocalPolicy(INetFwPolicy **localPolicy) override
     {
@@ -2963,7 +3092,7 @@ public:
         : display_name_(std::move(e.display_name)), categories_(std::move(e.categories)), exe_path_(std::move(e.exe_path)) {}
     ~FwProduct() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwProduct }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwProduct)
 
     HRESULT WINAPI get_RuleCategories(VARIANT *v) override
     {
@@ -3003,7 +3132,7 @@ public:
 class FwProducts final : public tt::Com<FwProducts, INetFwProducts> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwProducts }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INetFwProducts)
 
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -3149,7 +3278,7 @@ public:
     explicit StaticPortMapping(const StaticPortMappingData &d, const tt_upnp_igd &igd = {}) : d_(d), igd_(igd) {}
     ~StaticPortMapping() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_IStaticPortMapping }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(IStaticPortMapping)
 
     HRESULT WINAPI get_ExternalIPAddress(BSTR *v) override
     {
@@ -3238,7 +3367,7 @@ public:
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_IStaticPortMappingCollection });
     }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(IStaticPortMappingCollection)
 
     HRESULT WINAPI get__NewEnum(IUnknown **value) override
     {
@@ -3366,7 +3495,7 @@ public:
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INATEventManager }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(INATEventManager)
 
     HRESULT WINAPI put_ExternalIPAddressCallback(IUnknown *unk) override { return replace(&NATEventManager::ext_ip_cb_, unk); }
     HRESULT WINAPI put_NumberOfEntriesCallback(IUnknown *unk) override { return replace(&NATEventManager::num_entries_cb_, unk); }
@@ -3382,7 +3511,7 @@ public:
         if (auto *p = dyn_coll_.load(std::memory_order_relaxed)) p->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_IUPnPNAT }); }
-    FW_DISPATCH_IMPL
+    FW_DISPATCH_IMPL(IUPnPNAT)
 
     /* Discovers a UPnP IGD gateway via SSDP M-SEARCH; returns S_OK with *collection == NULL when none is present. */
     HRESULT WINAPI get_StaticPortMappingCollection(IStaticPortMappingCollection **collection) override

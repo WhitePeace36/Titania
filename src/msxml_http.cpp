@@ -8,9 +8,9 @@
  * that thread from its message loop, as with MSXML in an apartment. A thread that polls readyState or
  * waitForResponse without a message loop gets the pending changes (and their callbacks) from those calls.
  * abort() and a new open() cancel the transfer; changes of an earlier request are dropped.
- * IDispatch is present for layout; late binding is not supported (as for the DOM objects).
  */
 #include "oleauto.h"
+#include "util/disp_table.h"
 #include "http.h"
 #include "util/guest_probe.h"
 #include <string>
@@ -94,6 +94,27 @@ struct IServiceProvider_ : IUnknown {
     M QueryService(const GUID &, const GUID &, void **) = 0;
 };
 #undef M
+
+static constexpr tt::DispMember kIXMLHTTPRequest[] = {
+    TT_DISP_METHOD(IXMLHTTPRequest, open, " bstrMethod bstrUrl varAsync? bstrUser? bstrPassword?", 1),
+    TT_DISP_METHOD(IXMLHTTPRequest, setRequestHeader, " bstrHeader bstrValue", 2),
+    TT_DISP_METHOD(IXMLHTTPRequest, getResponseHeader, " bstrHeader", 3),
+    TT_DISP_METHOD(IXMLHTTPRequest, getAllResponseHeaders, "", 4), TT_DISP_METHOD(IXMLHTTPRequest, send, " varBody?", 5),
+    TT_DISP_METHOD(IXMLHTTPRequest, abort, "", 6), TT_DISP_GET(IXMLHTTPRequest, status, 7),
+    TT_DISP_GET(IXMLHTTPRequest, statusText, 8), TT_DISP_GET(IXMLHTTPRequest, responseXML, 9),
+    TT_DISP_GET(IXMLHTTPRequest, responseText, 10), TT_DISP_GET(IXMLHTTPRequest, responseBody, 11),
+    TT_DISP_GET(IXMLHTTPRequest, responseStream, 12), TT_DISP_GET(IXMLHTTPRequest, readyState, 13),
+    tt::disp_put<&IXMLHTTPRequest::put_onreadystatechange>("onreadystatechange", 14),
+};
+static constexpr tt::DispMember kIServerXMLHTTPRequest2[] = {
+    TT_DISP_METHOD(IServerXMLHTTPRequest2, setTimeouts, " resolveTimeout connectTimeout sendTimeout receiveTimeout", 15),
+    TT_DISP_METHOD(IServerXMLHTTPRequest2, waitForResponse, " timeoutInSeconds?", 16),
+    TT_DISP_METHOD(IServerXMLHTTPRequest2, getOption, " option", 17), TT_DISP_METHOD(IServerXMLHTTPRequest2, setOption, " option value", 18),
+    TT_DISP_METHOD(IServerXMLHTTPRequest2, setProxy, " proxySetting varProxyServer? varBypassList?", 19),
+    TT_DISP_METHOD(IServerXMLHTTPRequest2, setProxyCredentials, " bstrUserName bstrPassword", 20),
+};
+static constexpr tt::DispTable kRequest = { kIXMLHTTPRequest, std::size(kIXMLHTTPRequest), nullptr, true };
+static constexpr tt::DispTable kServerRequest = { kIServerXMLHTTPRequest2, std::size(kIServerXMLHTTPRequest2), &kRequest, true };
 
 static bool probe_vtable(const void *obj, size_t slots)
 {
@@ -483,8 +504,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) { if (!tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; } return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) { if (!tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = NULL; } return E_NOTIMPL; }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    TT_DISPATCH_BY_NAME(IServerXMLHTTPRequest2, server ? kServerRequest : kRequest)
 
     /* onreadystatechange: DISPID 0 as a method, no arguments, no result, LOCALE_SYSTEM_DEFAULT (as MSXML,
      * checked by Wine's tests on Windows) */
