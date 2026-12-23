@@ -4162,6 +4162,7 @@ run "test_fix_services_1440 early (services and explorer caught at a session's f
 run "test_fix_services_1440 last (actions and commands at a session's end; what they and what tasks started runs on)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts last
 run "test_fix_services_1440 look (a service that stops while it is looked at)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts look
 run "test_fix_services_1440 up (a program that still loads keeps the session's hosts)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts up
+run_serial "test_fix_services_1440 end (a session's hosts and the Schedule service end at the third look without a program)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts end
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_fix_services_1440 on a full disk (CreateService, ChangeServiceConfig, SetServiceObjectSecurity: ERROR_DISK_FULL and nothing changed; services still start and stop)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh disk
 else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot make a namespace here"; fi

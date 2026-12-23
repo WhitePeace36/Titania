@@ -1379,6 +1379,7 @@ int main(void)
     else if (!wcscmp(argv[1], L"stays")) part_stays();
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
+    else if (!wcscmp(argv[1], L"sched")) { SC_HANDLE h = OpenServiceW(scm, L"Schedule", SERVICE_START); CHECK(h && StartServiceW(h, 0, NULL), "start"); }
     else if (!wcscmp(argv[1], L"up")) { SC_HANDLE h = make(L"TfsUp", L"run"); CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); }
     else if (!wcscmp(argv[1], L"down")) {
         SC_HANDLE h = OpenServiceW(scm, L"TfsUp", SERVICE_ALL_ACCESS);
