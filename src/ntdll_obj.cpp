@@ -23,6 +23,7 @@
 #include "util/rwlock.h"
 #include "nt_due.h"
 #include "util/traced.h"
+#include "util/wow64_out.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -1421,7 +1422,7 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
@@ -1533,6 +1534,16 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     return ret_st;
 }
 
+static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    NTSTATUS st = nt_NtCreateDirectoryObject(out, access, oa), bad;
+    /* This call writes 0 before it looks at the name, on x64 too (sweep264 out.NtCreateDirectoryObject.*; a wrong Length and
+     * bad Attributes keep *out) */
+    const HANDLE zero = NULL;
+    if ((st == ST_OBJECT_NAME_COLLISION || st == ST_OBJECT_TYPE_MISMATCH || st == ST_OBJECT_PATH_NOT_FOUND || st == ST_OBJECT_PATH_SYNTAX_BAD ||
+         st == ST_ACCESS_DENIED) && tt_probe_write_range(out, sizeof zero, &bad)) memcpy(out, &zero, sizeof zero);
+    return tt_wow64_out(st, out, oa);
+}
 static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK access, const OA *oa,
                                                     HANDLE shadow_dir, ULONG flags)
 {
@@ -1555,7 +1566,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK acc
     return tt_NtCreateDirectoryObject(out, access, oa);
 }
 
-static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
+static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
@@ -1665,6 +1676,10 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     memcpy(out, &h, sizeof h);
     /* Win11 26100: NtCreateSymbolicLinkObject with OBJ_OPENIF on an existing symlink returns STATUS_SUCCESS. */
     return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
+{
+    return tt_wow64_out(nt_NtCreateSymbolicLinkObject(out, access, oa, target_us), out, oa);
 }
 
 static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
@@ -2046,7 +2061,7 @@ TRACED_WORK NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA 
 }
 static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
 {
-    return TT_TRACED(nt_NtCreateEvent, TRACE_OBJ("NtCreateEvent", true), out, access, oa, type, initial);
+    return tt_wow64_out(TT_TRACED(nt_NtCreateEvent, TRACE_OBJ("NtCreateEvent", true), out, access, oa, type, initial), out, oa);
 }
 TRACED_WORK NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
@@ -2116,7 +2131,7 @@ TRACED_WORK NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA
 }
 static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
 {
-    return TT_TRACED(nt_NtCreateMutant, TRACE_OBJ("NtCreateMutant", true), out, access, oa, owner);
+    return tt_wow64_out(TT_TRACED(nt_NtCreateMutant, TRACE_OBJ("NtCreateMutant", true), out, access, oa, owner), out, oa);
 }
 TRACED_WORK NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
@@ -2213,7 +2228,7 @@ TRACED_WORK NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const
 }
 static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
 {
-    return TT_TRACED(nt_NtCreateSemaphore, TRACE_OBJ("NtCreateSemaphore", true), out, access, oa, init, max);
+    return tt_wow64_out(TT_TRACED(nt_NtCreateSemaphore, TRACE_OBJ("NtCreateSemaphore", true), out, access, oa, init, max), out, oa);
 }
 TRACED_WORK NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
@@ -2284,7 +2299,7 @@ TRACED_WORK NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA 
 }
 static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
 {
-    return TT_TRACED(nt_NtCreateTimer, TRACE_OBJ("NtCreateTimer", true), out, access, oa, type);
+    return tt_wow64_out(TT_TRACED(nt_NtCreateTimer, TRACE_OBJ("NtCreateTimer", true), out, access, oa, type), out, oa);
 }
 TRACED_WORK NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {

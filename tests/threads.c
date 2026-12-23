@@ -904,9 +904,9 @@ static int process_info_tests(void)
      * from anti-cheat); another process needs SeDebugPrivilege first (Windows) */
     struct { ULONG version, reserved; void *cb; } icb = { 0, 0, NULL };
 #ifdef _WIN64
-    const LONG icb_set = 0;
+    const LONG icb_odd = (LONG)0xC0000004;   /* only 8 and 16 */
 #else
-    const LONG icb_set = (LONG)0xC0000004;   /* Win11 26100 WoW64: lengths other than 4 or 12 -> STATUS_INFO_LENGTH_MISMATCH */
+    const LONG icb_odd = 0;   /* any length from 4 on */
 #endif
     BYTE icb_big[32] = { 0 };
     /* clearing (a NULL callback, as the struct or a bare pointer) succeeds on 32-bit too (golden x86
@@ -916,9 +916,9 @@ static int process_info_tests(void)
     PCHECK(sip(full, 40, &icb.cb, sizeof icb.cb) == 0);
     PCHECK(sip(self, 40, &icb, 2) == (LONG)0xC0000004);
     PCHECK(sip(self, 40, &icb, sizeof(void *) - 1) == (LONG)0xC0000004);
-    PCHECK(sip(self, 40, icb_big, sizeof icb + 1) == icb_set);          /* Windows 10 / Wine accept any len >= sizeof(void *) */
-    PCHECK(sip(self, 40, &icb, sizeof icb - 1) == icb_set);
-    PCHECK(sip(self, 40, NULL, sizeof icb) == (LONG)0xC0000004);
+    PCHECK(sip(self, 40, icb_big, sizeof icb + 1) == icb_odd);   /* Windows 11 26100: own-tests of these three lines, x64 and x86 */
+    PCHECK(sip(self, 40, &icb, sizeof icb - 1) == icb_odd);
+    PCHECK(sip(self, 40, NULL, sizeof icb) == (LONG)0xC0000005);
     PCHECK(sip(qonly, 40, &icb, sizeof icb) == (LONG)0xC0000022);
     /* another process (this test, started suspended and never run) */
     char exe[MAX_PATH], cmd[MAX_PATH + 8];

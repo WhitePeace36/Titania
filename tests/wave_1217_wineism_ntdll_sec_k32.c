@@ -165,39 +165,41 @@ static void test_ntdll_om_out_handle_untouched(HMODULE nt)
     CHECK(pOPT(GetCurrentProcess(), TOKEN_QUERY, BAD_PTR) == STATUS_ACCESS_VIOLATION, "NtOpenProcessToken bad out");
     CHECK(pDT((HANDLE)(ULONG_PTR)0xdead, TOKEN_QUERY, NULL, FALSE, TokenPrimary, BAD_PTR) == STATUS_ACCESS_VIOLATION, "NtDuplicateToken bad out");
 
-    /* Failing calls must leave *out untouched (SENTINEL) */
+    /* A failing call keeps *out on x64. WoW64 writes its own handle back, 0 when the call failed; only attributes it cannot
+     * convert keep *out (Windows 11 26100 x86: own-tests of these lines) */
+    const HANDLE failed = sizeof(void *) == 8 ? SENTINEL : NULL;
     h = SENTINEL; st = pCE(&h, GENERIC_ALL, NULL, 2, FALSE);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtCreateEvent st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtCreateEvent st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOE(&h, GENERIC_ALL, NULL);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtOpenEvent st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtOpenEvent st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOM(&h, GENERIC_ALL, NULL);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtOpenMutant st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtOpenMutant st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pCS(&h, GENERIC_ALL, NULL, 2, 1);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtCreateSemaphore st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtCreateSemaphore st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOS(&h, GENERIC_ALL, NULL);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtOpenSemaphore st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtOpenSemaphore st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pCT(&h, GENERIC_ALL, NULL, 2);
-    CHECK(st != STATUS_SUCCESS && h == SENTINEL, "NtCreateTimer st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st != STATUS_SUCCESS && h == failed, "NtCreateTimer st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOT(&h, GENERIC_ALL, NULL);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtOpenTimer st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtOpenTimer st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOI(&h, GENERIC_ALL, NULL);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtOpenIoCompletion st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtOpenIoCompletion st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOJ(&h, GENERIC_ALL, NULL);
-    CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtOpenJobObject st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_PARAMETER && h == failed, "NtOpenJobObject st=%lx h=%p", (unsigned long)st, h);
 
     pInitUS(&us, L"\\NonExistentDir1217\\Item");
     InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
 
     h = SENTINEL; st = pCM(&h, GENERIC_ALL, &oa, FALSE);
-    CHECK(st != STATUS_SUCCESS && h == SENTINEL, "NtCreateMutant bad path st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st != STATUS_SUCCESS && h == failed, "NtCreateMutant bad path st=%lx h=%p", (unsigned long)st, h);
 
     OBJECT_ATTRIBUTES bad_oa;
     memset(&bad_oa, 0, sizeof bad_oa);
@@ -206,42 +208,42 @@ static void test_ntdll_om_out_handle_untouched(HMODULE nt)
     CHECK(st == STATUS_INVALID_PARAMETER && h == SENTINEL, "NtCreateIoCompletion bad oa st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pCD(&h, GENERIC_ALL, &oa);
-    CHECK(st != STATUS_SUCCESS && h == SENTINEL, "NtCreateDirectoryObject bad path st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st != STATUS_SUCCESS && h == NULL, "NtCreateDirectoryObject bad path st=%lx h=%p", (unsigned long)st, h);   /* on x64 too */
 
     pInitUS(&target, L"\\Target");
     target.MaximumLength = 0;
     h = SENTINEL; st = pCL(&h, GENERIC_ALL, &oa, &target);
-    CHECK(st != STATUS_SUCCESS && h == SENTINEL, "NtCreateSymbolicLinkObject st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st != STATUS_SUCCESS && h == failed, "NtCreateSymbolicLinkObject st=%lx h=%p", (unsigned long)st, h);
 
     sz.QuadPart = 4096;
     h = SENTINEL; st = pCSec(&h, SECTION_MAP_WRITE, NULL, &sz, 0x1234, SEC_COMMIT, NULL);
-    CHECK(st != STATUS_SUCCESS && h == SENTINEL, "NtCreateSection bad prot st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st != STATUS_SUCCESS && h == failed, "NtCreateSection bad prot st=%lx h=%p", (unsigned long)st, h);
 
     pInitUS(&us, L"\\??\\pipe\\wave_1217_no_such_pipe");
     InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
     h = SENTINEL; st = pOF(&h, GENERIC_READ, &oa, &iosb, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
-    CHECK(st != STATUS_SUCCESS && h == SENTINEL, "NtOpenFile missing st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st != STATUS_SUCCESS && h == failed, "NtOpenFile missing st=%lx h=%p", (unsigned long)st, h);
 
     to.QuadPart = -10000000LL;
     pInitUS(&us, L"\\??\\pipe\\wave_1217_bad_np");
     InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
     h = SENTINEL;
     st = pCNP(&h, GENERIC_READ | GENERIC_WRITE, &oa, &iosb, 0 /* invalid share */, 2, 0, 0, 0, 0, 1, 256, 256, &to);
-    CHECK(st != STATUS_SUCCESS && h == SENTINEL, "NtCreateNamedPipeFile fail st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st != STATUS_SUCCESS && h == failed, "NtCreateNamedPipeFile fail st=%lx h=%p", (unsigned long)st, h);
 
     CID_ cid = { (ULONG_PTR)0xdeadbeef, (ULONG_PTR)0xdeadbeef };
     InitializeObjectAttributes(&oa, NULL, 0, NULL, NULL);
     h = SENTINEL; st = pOP(&h, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid);
-    CHECK(st == STATUS_INVALID_CID && h == SENTINEL, "NtOpenProcess invalid cid st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_CID && h == failed, "NtOpenProcess invalid cid st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOPT((HANDLE)(ULONG_PTR)0xdead, TOKEN_QUERY, &h);
-    CHECK(st == STATUS_INVALID_HANDLE && h == SENTINEL, "NtOpenProcessToken bad h st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_HANDLE && h == failed, "NtOpenProcessToken bad h st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pOTT((HANDLE)(ULONG_PTR)0xdead, TOKEN_QUERY, TRUE, &h);
-    CHECK(st == STATUS_INVALID_HANDLE && h == SENTINEL, "NtOpenThreadToken bad h st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_HANDLE && h == failed, "NtOpenThreadToken bad h st=%lx h=%p", (unsigned long)st, h);
 
     h = SENTINEL; st = pDT((HANDLE)(ULONG_PTR)0xdead, TOKEN_QUERY, NULL, FALSE, TokenPrimary, &h);
-    CHECK(st == STATUS_INVALID_HANDLE && h == SENTINEL, "NtDuplicateToken bad h st=%lx h=%p", (unsigned long)st, h);
+    CHECK(st == STATUS_INVALID_HANDLE && h == failed, "NtDuplicateToken bad h st=%lx h=%p", (unsigned long)st, h);
 
     /* Sanity: valid creation still writes a real handle */
     h = SENTINEL; st = pCE(&h, GENERIC_ALL, NULL, 1, FALSE);

@@ -414,7 +414,8 @@ static void test_virtual_placeholders(void)
     st = pFree(self, &unaligned, &zsz, MEM_RELEASE);
     CHECK(st == 0 && unaligned == p1 && zsz == 0x10000, "release +0xfff st=%#lx addr=%p sz=%#llx", (unsigned long)st, unaligned, (unsigned long long)zsz);
 
-    /* H1: Ordinary non-placeholder reservation rejects MEM_PRESERVE_PLACEHOLDER AND partial MEM_RELEASE */
+    /* H1: an ordinary reservation rejects MEM_PRESERVE_PLACEHOLDER; a partial MEM_RELEASE takes a part out of it, after
+     * that its old base is no allocation any more (Windows 11 26100: own-tests of these lines, x64 and x86) */
     addr = NULL; sz = 0x30000;
     st = pAllocEx(self, &addr, &sz, MEM_RESERVE, PAGE_NOACCESS, NULL, 0);
     CHECK(st == 0 && addr != NULL, "plain reserve st=%#lx", (unsigned long)st);
@@ -424,14 +425,14 @@ static void test_virtual_placeholders(void)
         void *mid = (char *)addr + 0x10000;
         SIZE_T msz = 0x10000;
         st = pFree(self, &mid, &msz, MEM_RELEASE);
-        CHECK(st == (NTSTATUS)0xC000001A, "partial middle MEM_RELEASE on non-placeholder got %#lx", (unsigned long)st);
+        CHECK(st == 0, "partial middle MEM_RELEASE on non-placeholder got %#lx", (unsigned long)st);
         void *pref = addr;
         msz = 0x10000;
         st = pFree(self, &pref, &msz, MEM_RELEASE);
-        CHECK(st == (NTSTATUS)0xC000001A, "partial prefix MEM_RELEASE on non-placeholder got %#lx", (unsigned long)st);
+        CHECK(st == 0, "partial prefix MEM_RELEASE on non-placeholder got %#lx", (unsigned long)st);
         zsz = 0;
         st = pFree(self, &addr, &zsz, MEM_RELEASE);
-        CHECK(st == 0 && zsz == 0x30000, "free plain reserve st=%#lx sz=%#llx", (unsigned long)st, (unsigned long long)zsz);
+        CHECK(st == (NTSTATUS)0xC00000A0 && zsz == 0, "free plain reserve st=%#lx sz=%#llx", (unsigned long)st, (unsigned long long)zsz);
     }
 }
 

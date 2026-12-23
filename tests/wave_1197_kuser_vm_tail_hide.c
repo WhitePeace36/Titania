@@ -77,18 +77,19 @@ int main(void)
     /* Probe 0x7FFF0000 first so we can verify exact coalescing across the 64 KiB boundary. */
     MEMORY_BASIC_INFORMATION m7fff;
     memset(&m7fff, 0, sizeof m7fff);
-    CHECK(VirtualQuery((const void *)(uintptr_t)0x7FFF0000u, &m7fff, sizeof m7fff) == sizeof m7fff);
+    SetLastError(0);
+    SIZE_T got_7fff = VirtualQuery((const void *)(uintptr_t)0x7FFF0000u, &m7fff, sizeof m7fff);
+    DWORD err_7fff = GetLastError();
     int free_7fff = (m7fff.State == MEM_FREE);
     uintptr_t end_7fff = (uintptr_t)m7fff.BaseAddress + (uintptr_t)m7fff.RegionSize;
 #ifdef _WIN64
+    CHECK(got_7fff == sizeof m7fff);
     CHECK(has_above_7fff);
     CHECK(free_7fff);
 #else
-    if (!has_above_7fff) {
-        /* i386 non-LAA: 0x7FFF0000 is the 64 KiB no-access zone ending 2 GiB user space. */
-        CHECK(m7fff.State == MEM_RESERVE);
-        CHECK((uintptr_t)m7fff.AllocationBase == 0x7FFF0000u);
-    }
+    /* not large-address aware: nothing can be asked about 0x7FFF0000 (Windows 11 26100 x86: own-tests of this line) */
+    if (has_above_7fff) CHECK(got_7fff == sizeof m7fff);
+    else CHECK(got_7fff == 0 && err_7fff == ERROR_INVALID_PARAMETER);
 #endif
 
     /* 1. Verify KUSER_SHARED_DATA page 0x7FFE0000 with all three APIs. */

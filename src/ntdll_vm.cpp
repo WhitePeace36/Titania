@@ -18,6 +18,7 @@
 #include "util/fd_io.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
+#include "util/wow64_out.h"
 #include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -860,16 +861,17 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     int64_t max_val = 0;
-    if (max && !tt_probe_read_i64(&max->QuadPart, &max_val, &pst)) return pst;
+    if (max && !tt_probe_read_i64(&max->QuadPart, &max_val, &pst)) return tt_wow64_out(pst, out, oa);
     probed_oa poa;
     /* Win11 26100 (ntdll:om:604): invalid page protection is rejected before ObjectName length limits,
      * while invalid OA/ObjectName pointers still fault with STATUS_ACCESS_VIOLATION. */
     if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) {
-        if ((st == (NTSTATUS)0xC0000033 || st == (NTSTATUS)0x80000002) && !valid_section_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
-        return st;
+        if ((st == (NTSTATUS)0xC0000033 || st == (NTSTATUS)0x80000002) && !valid_section_prot(prot)) st = ST_INVALID_PAGE_PROTECTION;
+        return tt_wow64_out(st, out, oa);
     }
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
     auto finish = [&](NTSTATUS st) {
+        tt_wow64_out(st, out, oa);
         if (__builtin_expect(tt_debug, 0)) {
             tt_trace_obj_nt(trace_fn, safe_oa, access, out, st, true, ra);
             if (st < 0 && !strcmp(trace_fn, "NtCreateSection") && (!safe_oa || !safe_oa->ObjectName))

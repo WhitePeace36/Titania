@@ -237,7 +237,7 @@ static void test_kernel32_kernelbase(void *unmapped)
     BOOL gfs_r = GetFileSizeEx(INVALID_HANDLE_VALUE, (PLARGE_INTEGER)unmapped);
     CHK(!gfs_r && GetLastError() == ERROR_INVALID_HANDLE, "GetFileSizeEx bad handle gle=%lu", (unsigned long)GetLastError());
 
-    /* CheckNameLegalDOS8Dot3W: oem_size==0 -> 0x7a, tiny_buf illegal -> TRUE, huge oem_size -> 0x57 */
+    /* CheckNameLegalDOS8Dot3W: oem_size==0 or too small -> 0x7a, huge oem_size -> 0x57 */
     typedef BOOL (WINAPI *fn_Check83W)(LPCWSTR, LPSTR, DWORD, PBOOL, PBOOL);
     fn_Check83W p83 = (fn_Check83W)GetProcAddress(k32, "CheckNameLegalDOS8Dot3W");
     if (p83) {
@@ -245,7 +245,8 @@ static void test_kernel32_kernelbase(void *unmapped)
         BOOL legal = TRUE;
         SetLastError(0);
         CHK(!p83(L"bad name.txt", obuf, 0, NULL, &legal) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "Check83 oem_size=0");
-        CHK(p83(L"bad name.txt", obuf, 1, NULL, &legal) && !legal, "Check83 illegal oem_size=1");
+        SetLastError(0);
+        CHK(!p83(L"bad name.txt", obuf, 1, NULL, &legal) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "Check83 illegal oem_size=1");   /* own-tests, x64 and x86 */
         SetLastError(0);
         CHK(!p83(L"a.txt", obuf, 0x10000u, NULL, &legal) && GetLastError() == ERROR_INVALID_PARAMETER, "Check83 oem_size>0x7fff");
     }

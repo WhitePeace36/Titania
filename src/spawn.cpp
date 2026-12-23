@@ -3075,7 +3075,15 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     }
     tt_rthread_info info = {}; DWORD out;
     DWORD err = tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
-    if (err || info.ended) { tt_handle_close_if(ph, po.get()); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* not a (live) thread of a Titania process */
+    if (err || info.ended) {   /* not a (live) thread of a Titania process */
+        tt_handle_close_if(ph, po.get());
+        /* or its process refuses: the runtime it was started with is another one, or replaced since. The thread is there
+         * and listed, so it is refused, not unknown (bug) */
+        pid_t owner;
+        const bool refused = err == ERROR_ACCESS_DENIED && tt_thread_scope(tid, &owner) != TT_SCOPE_NONE && owner == (pid_t)pid;
+        tt_set_last_error(refused ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     extern int tt_process_is_32bit(HANDLE h);
     int is32 = tt_process_is_32bit(ph);
     tt_object *t = tt_object_new(TT_OBJ_THREAD);

@@ -404,7 +404,11 @@ static void test_tcp_close_aborted(void)
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     MY_IOSB io = { { 0 }, 0 };
     char buf[16];
+    /* without an offset: refused at once, the event stays as it is (Windows 11 26100: own-tests, x64 and x86) */
     LONG st = pRead((HANDLE)c, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL);
+    CHECK(st == (LONG)0xC000000D && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "NtReadFile without an offset st=0x%lx", (unsigned long)st);
+    const LARGE_INTEGER zero = { 0 };   /* as ReadFile with an OVERLAPPED */
+    st = pRead((HANDLE)c, ev, NULL, NULL, &io, buf, sizeof buf, &zero, NULL);
     CHECK(st == 0x103 /* STATUS_PENDING */, "NtReadFile pending st=0x%lx", (unsigned long)st);
     closesocket(c);
     CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 &&

@@ -210,7 +210,7 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK_EQ(pDupTok(selfp, TOKEN_QUERY, badp, FALSE, 1, &out), ST_ACCESS_VIOLATION);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pDupTok(badh, TOKEN_QUERY, NULL, FALSE, 1, &out), ST_INVALID_HANDLE);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    CHECK(out == failed_out);   /* (own-tests of the same call in wave_1217, x86) */
 
     CHECK_EQ(pDupObj(badh, selfp, selfp, (HANDLE *)badp, 0, 0, 0), ST_ACCESS_VIOLATION);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;

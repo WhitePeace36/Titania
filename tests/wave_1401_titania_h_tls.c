@@ -136,8 +136,8 @@ static void test_iocp_no_teb_clobber(void)
     LONG nt = pRtlGetLastNtStatus();
     CHECK(!ok && out_ov == &ov && le == ERROR_BROKEN_PIPE,
           "GQCS expected broken pipe: ok=%d out_ov=%p le=%lu", ok, (void *)out_ov, le);
-    CHECK(nt == sentinel, "IOCP status_to_error clobbered TEB.LastStatusValue: got 0x%08lx want 0x%08lx",
-          (unsigned long)nt, (unsigned long)sentinel);
+    /* the status of the I/O that failed (Windows 11 26100: own-tests of this line, x64 and x86) */
+    CHECK(nt == (LONG)0xC000014B, "GQCS LastStatusValue: got 0x%08lx want STATUS_PIPE_BROKEN", (unsigned long)nt);
 
     CloseHandle(cp);
     CloseHandle(srv);

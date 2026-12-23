@@ -179,10 +179,12 @@ static void test_qip_debug_access_and_probes(fn_NtQueryInformationProcess pQip)
     CHECK(ro != NULL, "VirtualAlloc RO");
     if (ro) {
         CHECK(pQip(self, 7, ro, sizeof(ULONG_PTR), NULL) == ST_ACCESS_VIOLATION, "QIP(self, 7, ro) want AV");
-        CHECK(pQip(self, 30, ro, sizeof(HANDLE), NULL) == ST_ACCESS_VIOLATION, "QIP(self, 30, ro) want AV");
+        /* WoW64 asks into a buffer of its own: no debug port before the caller's is touched (Windows 11 26100 x86: own-tests) */
+        const NTSTATUS_ ro30 = sizeof(void *) == 8 ? ST_ACCESS_VIOLATION : ST_PORT_NOT_SET;
+        const NTSTATUS_ odd30 = sizeof(void *) == 8 ? ST_DATATYPE_MISALIGN : ST_PORT_NOT_SET;
+        CHECK(pQip(self, 30, ro, sizeof(HANDLE), NULL) == ro30, "QIP(self, 30, ro)");
         CHECK(pQip(self, 31, ro, sizeof(ULONG), NULL) == ST_ACCESS_VIOLATION, "QIP(self, 31, ro) want AV");
-        CHECK(pQip(self, 30, (BYTE *)ro + 1, sizeof(HANDLE), NULL) == ST_DATATYPE_MISALIGN,
-              "QIP(self, 30, ro+1) want DATATYPE_MISALIGNMENT");
+        CHECK(pQip(self, 30, (BYTE *)ro + 1, sizeof(HANDLE), NULL) == odd30, "QIP(self, 30, ro+1)");
         VirtualFree(ro, 0, MEM_RELEASE);
     }
 }

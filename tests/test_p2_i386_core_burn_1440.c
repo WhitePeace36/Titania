@@ -583,9 +583,9 @@ static void test_info_wow64(void)
     st = pQIP(GetCurrentProcess(), 30, (void *)0xdeadbeefu, 4, &ret);
     CHECK(st == (NTSTATUS)0xC0000353 && ret == 4, "i386 DebugObject(unmapped) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
 
-    /* ProcessInstrumentationCallback length != 4 && != 12 -> STATUS_INFO_LENGTH_MISMATCH */
+    /* ProcessInstrumentationCallback: any length from 4 on, the first DWORD is the callback (q1440.cb40.* x86, length_8) */
     st = pSIP(GetCurrentProcess(), 40, buf, 8);
-    CHECK(st == (NTSTATUS)0xC0000004, "i386 ProcessInstrumentationCallback(8B) st=%#lx", (unsigned long)st);
+    CHECK(st == 0, "i386 ProcessInstrumentationCallback(8B) st=%#lx", (unsigned long)st);
 #else
     (void)pRtlNat; (void)pQSI; (void)pQIP; (void)pSIP;
 #endif

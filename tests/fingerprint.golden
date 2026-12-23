@@ -6,7 +6,7 @@
 wmi.Win32_BIOS[0].Manufacturer=Fake BIOS Inc.
 wmi.Win32_BIOS[0].SMBIOSBIOSVersion=F.10
 wmi.Win32_BIOS[0].Version=Fake BIO - 5.17
-wmi.Win32_BIOS[0].SerialNumber=E66F01D58155FA70
+wmi.Win32_BIOS[0].SerialNumber=E274976F9FBB043A
 wmi.Win32_BIOS[0].ReleaseDate=20210314000000.000000+000
 wmi.Win32_BIOS[0].SMBIOSMajorVersion=3
 wmi.Win32_BIOS[0].SMBIOSMinorVersion=0

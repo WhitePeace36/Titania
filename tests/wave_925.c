@@ -28,7 +28,6 @@ static int fails;
 #define ST_INVALID_PARAMETER    ((NTSTATUS)0xC000000D)
 #define ST_ACCESS_DENIED        ((NTSTATUS)0xC0000022)
 #define ST_PRIVILEGE_NOT_HELD   ((NTSTATUS)0xC0000061)
-#define ST_NOT_SUPPORTED        ((NTSTATUS)0xC00000BB)
 #define ST_VARIABLE_NOT_FOUND   ((NTSTATUS)0xC0000100)
 #define ST_DEBUGGER_INACTIVE    ((NTSTATUS)0xC0000354)
 
@@ -151,10 +150,11 @@ static void test_priv_siblings(HANDLE child)
     if (!pSIP || !pSIT || !pLock || !pUnlock) return;
 
 #ifndef _WIN64
-    /* WoW64 cls=40 non-NULL callback rejects with STATUS_NOT_SUPPORTED before SeDebugPrivilege check */
+    /* WoW64 cls=40: the first DWORD is the callback, 0 here: only SeDebugPrivilege is missing (Windows 11 26100 x86:
+     * own-tests of this line, c0000061) */
     set_priv(20 /* SeDebugPrivilege */, FALSE);
     struct { ULONG ver, res; void *cb; } icb = { 0, 0, (void *)(uintptr_t)0x12340000u };
-    CHECKX(pSIP(child, 40, &icb, sizeof icb), ST_NOT_SUPPORTED);
+    CHECKX(pSIP(child, 40, &icb, sizeof icb), ST_PRIVILEGE_NOT_HELD);
 #else
     (void)child;
 #endif
