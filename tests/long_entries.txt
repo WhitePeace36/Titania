@@ -56,7 +56,6 @@ test_opt_gdiplus_font_text_1440
 test_opt_ws2_select_1440
 test_p7f1_seq_fuzz_core_1440
 test_p7f3_seq_fuzz_tail_1440
-test_registry_save_1440
 test_trace_budget_1440 late
 test_user32_win_msg_1434
 test_ws_channel_end_1440
