@@ -2,6 +2,7 @@
 #pragma once
 
 #include "crypt_int.h"
+#include "util/unwind_lock.h"
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/provider.h>
@@ -167,9 +168,9 @@ struct msg_t {
     std::vector<frame> stack; bool started = false, done = false, content_seen = false, content_ended = false;
     bool has_content = false;      /* the message carries content (not detached) */
     bool bad_oid = false;          /* ContentInfo of an unknown type: failed once its content is seen (Windows order) */
-    /* digests finished on demand by CryptMsgGetParam/Control, which threads may call at once on one message */
-    pthread_mutex_t lazy_lock = PTHREAD_MUTEX_INITIALIZER;
-    const bytes &hash_final() { tt::ScopedLock l(lazy_lock); return hash.final(); }
+    bool walking = false;          /* in walk(): its stream callback may not feed the message again */
+    /* one CryptMsg* call at a time; recursive: pfnStreamOutput may call back with the message */
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
     ~msg_t()
     {
@@ -178,7 +179,7 @@ struct msg_t {
         if (cx) EVP_CIPHER_CTX_free(cx);
         OPENSSL_cleanse(ce_key.data(), ce_key.size());
         OPENSSL_cleanse(pending_key.data(), pending_key.size());
-        pthread_mutex_destroy(&lazy_lock);
+        pthread_mutex_destroy(&lock);
     }
 };
 
@@ -189,15 +190,16 @@ msg_t *msg_get(void *h);
 void msg_put(msg_t *m);
 void *msg_dup(void *h);
 void msg_close_handle(void *h);
+/* a reference; an exception the program's stream callback (or its memory) raises through the call drops it too */
 struct msg_ref {
-    msg_t *p;
-    explicit msg_ref(msg_t *m = nullptr) : p(m) {}
+    struct held { msg_t *p; ~held() { msg_put(p); } } h;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) explicit msg_ref(msg_t *m = nullptr) : h{ m }, on_unwind(m, [](void *p) { msg_put((msg_t *)p); }) {}
     msg_ref(const msg_ref &) = delete;
     msg_ref &operator=(const msg_ref &) = delete;
-    ~msg_ref() { msg_put(p); }
-    msg_t *operator->() const { return p; }
-    explicit operator bool() const { return p != nullptr; }
-    msg_t *get() const { return p; }
+    msg_t *operator->() const { return h.p; }
+    explicit operator bool() const { return h.p != nullptr; }
+    msg_t *get() const { return h.p; }
 };
 bytes attrs_der(const std::vector<attr_t> &attrs, BYTE tag);
 bytes auth_attrs_hash(const signer_t &s, const EVP_MD *md);

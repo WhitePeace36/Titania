@@ -151,7 +151,6 @@ const bytes *signer_digest(msg_t *m, DWORD i)
 {
     if (i >= m->signers.size()) return nullptr;
     const std::string &oid = m->signers[i].hash.oid;
-    tt::ScopedLock l(m->lazy_lock);   /* the result stays valid: a finished hasher's value no longer changes */
     auto it = m->digests.find(oid);
     if (it != m->digests.end()) return &it->second->final();
     /* a hash the digestAlgorithms set did not name: over the content, when the message holds it */
@@ -179,7 +178,7 @@ BOOL encode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
             if (type == P_BARE) return put_bytes(b.data(), b.size(), buf, len);
             bytes c = content_info(OID_DIGESTED, b); return put_bytes(c.data(), c.size(), buf, len);
         }
-        if (type == P_COMPUTED_HASH) { const bytes &h = m->hash_final(); return put_bytes(h.data(), h.size(), buf, len); }
+        if (type == P_COMPUTED_HASH) { const bytes &h = m->hash.final(); return put_bytes(h.data(), h.size(), buf, len); }
         if (type == P_VERSION) { if (m->st != S_FINAL) return fail(E_MSG_ERROR); return dword_out(0, buf, len); }
         break;
     case M_SIGNED:
@@ -251,7 +250,7 @@ BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
         case P_INNER: return put_bytes(m->inner.c_str(), m->inner.empty() ? 0 : m->inner.size() + 1, buf, len);
         case P_CONTENT: if (m->flags & F_DETACHED) break; return put_bytes(m->content.data(), m->content.size(), buf, len);
         case P_HASH_DATA: return put_bytes(m->digest.data(), m->digest.size(), buf, len);
-        case P_COMPUTED_HASH: if (!m->hash.c) return fail(NTE_BAD_ALGID_); { const bytes &h = m->hash_final(); return put_bytes(h.data(), h.size(), buf, len); }
+        case P_COMPUTED_HASH: if (!m->hash.c) return fail(NTE_BAD_ALGID_); { const bytes &h = m->hash.final(); return put_bytes(h.data(), h.size(), buf, len); }
         }
         break;
     case M_SIGNED:
@@ -338,6 +337,7 @@ static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *b
     msg_ref m(msg_get(h));
     if (!m) return fail(E_INVALIDARG_);
     if (!len || !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
+    tt::UnwindLock l(m->lock);
     BOOL ok = m->encode ? encode_get_param(m.get(), type, index, buf, len) : decode_get_param(m.get(), type, index, buf, len);
     if (ok) tt_set_last_error(0);
     else if (tt_get_last_error() != ERROR_MORE_DATA) *len = 0;
@@ -489,6 +489,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     msg_ref mh(msg_get(h));
     msg_t *m = mh.get();
     if (!m) return fail(E_INVALIDARG_);
+    tt::UnwindLock l(m->lock);
     if (m->encode) return fail(E_INVALIDARG_);   /* encoded messages take no controls */
     switch (ctrl) {
     case 1: {   /* CMSG_CTRL_VERIFY_SIGNATURE: the signer's CERT_INFO */
@@ -526,8 +527,8 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_HASHED) return fail(E_INVALID_MSG_TYPE);
         if (!m->done) return fail(STATUS_ACCESS_VIOLATION_);   /* Windows faults on an empty message */
         if (!m->hash.c) return fail(NTE_BAD_ALGID_);
-        if (m->hash_final().size() != m->digest.size()) return FALSE;   /* Win11 sets no error for a digest of another size */
-        if (m->hash_final() != m->digest) return fail(E_HASH_VALUE);
+        if (m->hash.final().size() != m->digest.size()) return FALSE;   /* Win11 sets no error for a digest of another size */
+        if (m->hash.final() != m->digest) return fail(E_HASH_VALUE);
         return TRUE;
     case 2: {   /* CMSG_CTRL_DECRYPT */
         const DECRYPT_PARA_ *d = (const DECRYPT_PARA_ *)para;
@@ -678,6 +679,7 @@ static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **
     msg_ref mh(msg_get(h));
     msg_t *m = mh.get();
     if (!m || (nstores && !stores) || ((flags & 4) && !index)) return fail(E_INVALIDARG_);
+    tt::UnwindLock l(m->lock);
     if (index && !(flags & 4)) *index = 0;
     if (m->encode || m->type != M_SIGNED || !m->done) return fail((flags & 4) ? E_INVALID_MSG_TYPE : E_NO_TRUSTED_SIGNER);
     DWORD first = 0, last = (DWORD)m->signers.size();
@@ -810,6 +812,7 @@ static WINAPI BOOL tt_CryptMsgCountersign(void *h, DWORD index, DWORD n, const S
     msg_ref mh(msg_get(h));
     msg_t *m = mh.get();
     if (!m) return fail(E_INVALIDARG_);
+    tt::UnwindLock l(m->lock);
     if (m->encode || m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
     if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
     std::vector<bytes> cs; DWORD err = 0;

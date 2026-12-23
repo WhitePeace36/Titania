@@ -542,6 +542,7 @@ SEH_PASS tt__lfind
 SEH_PASS tt__lfind_s
 SEH_PASS tt__lsearch
 SEH_PASS tt__lsearch_s
+SEH_PASS tt_CryptMsgUpdate_pass         /* crypt_cmsg_encode.cpp */
 
 /* tt_ntb_bridge: a Win32 export that may call a program's hook on an ntdll export (nt_hook_call.h TT_NT_BRIDGE: only
  * while ntdll is patched) saves the Win32 caller's non-volatile registers on the guest stack right below its return

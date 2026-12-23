@@ -19,7 +19,7 @@ bytes hashed_bare(msg_t *m)
     bytes ci = oid_der(m->st != S_INIT ? OID_DATA : "");   /* Windows: the OID only after an update */
     if (!(m->flags & F_DETACHED) && !m->content.empty()) der_put(ci, 0xA0, octets_der(m->content.data(), m->content.size()));
     der_put(v, 0x30, ci);
-    der_put(v, 0x04, m->st == S_FINAL ? m->hash_final() : bytes());
+    der_put(v, 0x04, m->st == S_FINAL ? m->hash.final() : bytes());
     return der_wrap(0x30, v);
 }
 bool inner_is_data(msg_t *m) { return m->inner.empty() || m->inner == OID_DATA; }
@@ -704,9 +704,14 @@ bool decode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
     }
     if (m->streamed) {
         if (!m->si.pfnStreamOutput) return fail(STATUS_ACCESS_VIOLATION_);
+        if (m->walking) return fail(E_MSG_ERROR);   /* from the stream callback: it would move the input being walked */
         m->in.insert(m->in.end(), d, d + n);
         m->st = S_UPDATED;
-        if (!walk(m, final)) { m->st = S_FINAL; return FALSE; }
+        tt_unwind_entry left(m, [](void *p) { ((msg_t *)p)->walking = false; });
+        m->walking = true;
+        bool ok = walk(m, final);
+        m->walking = false;
+        if (!ok) { m->st = S_FINAL; return FALSE; }
         if (final) m->st = det ? S_DATA_FINAL : S_FINAL;
         return TRUE;
     }
@@ -729,6 +734,7 @@ WINAPI BOOL tt_cmsg::tt_CryptMsgUpdate(void *h, const BYTE *d, DWORD n, BOOL fin
     msg_ref m(msg_get(h));
     if (!m) return fail(E_INVALIDARG_);
     if (n && (!d || !tt_mem_readable(d, n))) return fail(E_INVALIDARG_);
+    tt::UnwindLock l(m->lock);
     return m->encode ? encode_update(m.get(), d, n, final) : decode_update(m.get(), d, n, final);
 }
 
@@ -756,5 +762,13 @@ WINAPI BOOL tt_cmsg::tt_CryptMsgClose(void *h)
     return TRUE;
 }
 
-TT_EXPORTS("crypt32", crypt32_cmsg_encode, TT_X(CryptMsgOpenToEncode), TT_X(CryptMsgOpenToDecode), TT_X(CryptMsgUpdate), TT_X(CryptMsgClose),
+#if TT_64
+/* the export: an exception from pfnStreamOutput goes on into the program's frame that called (TT_SEH_PASS_API, WINAPI) */
+extern "C" WINAPI BOOL tt_CryptMsgUpdate_pass_body(void *h, const BYTE *d, DWORD n, BOOL final);
+extern "C" WINAPI BOOL tt_CryptMsgUpdate_pass(void *h, const BYTE *d, DWORD n, BOOL final);
+extern "C" WINAPI BOOL tt_CryptMsgUpdate_pass_body(void *h, const BYTE *d, DWORD n, BOOL final) { return tt_CryptMsgUpdate(h, d, n, final); }
+#else
+constexpr auto tt_CryptMsgUpdate_pass = tt_CryptMsgUpdate;
+#endif
+TT_EXPORTS("crypt32", crypt32_cmsg_encode, TT_X(CryptMsgOpenToEncode), TT_X(CryptMsgOpenToDecode), { "CryptMsgUpdate", (void *)tt_CryptMsgUpdate_pass }, TT_X(CryptMsgClose),
     TT_X(CryptMsgDuplicate))
