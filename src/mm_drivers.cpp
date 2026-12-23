@@ -18,7 +18,6 @@
 #include "titania.h"
 #include "com.h"
 #include "util/guest_copy.h"
-#include "util/unwind_lock.h"
 #include "acm.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -29,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -638,7 +638,13 @@ static const char *tag_name(WORD tag)
 struct AcmDrvStream {
     AcmCodecKind kind;
     ExtFormat    src, dst;
+    /* the state below. Program memory is only copied (tt_peek_copy, tt_poke_copy) while it is held: no fault leaves it
+     * locked, and as a no-suspend region it lets a TerminateThread wait until the conversion is over */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     int          ima_pred[2] = {}, ima_idx[2] = {};
+    AcmDrvStream() = default;
+    AcmDrvStream(const AcmDrvStream &) = delete;
+    AcmDrvStream &operator=(const AcmDrvStream &) = delete;
 #ifdef TT_HAVE_FFMPEG
     AVCodecContext *av_ctx = nullptr;
     AVPacket       *av_pkt = nullptr;
@@ -648,17 +654,27 @@ struct AcmDrvStream {
     std::vector<BYTE> pending_out;
     ~AcmDrvStream()
     {
+        pthread_mutex_destroy(&lock);
         if (av_swr) { av.swr_free(&av_swr); }
         if (av_frm) { av.av_frame_free(&av_frm); }
         if (av_pkt) { av.av_packet_free(&av_pkt); }
         if (av_ctx) { av.avcodec_free_context(&av_ctx); }
     }
+#else
+    ~AcmDrvStream() { pthread_mutex_destroy(&lock); }
 #endif
 };
 
-static pthread_mutex_t g_acm_drv_mtx = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* recursive: conversions use the program's buffers under it, see UnwindLock */
-static std::map<DWORD_PTR, AcmDrvStream *> g_acm_streams;
+static pthread_mutex_t g_acm_drv_mtx = PTHREAD_MUTEX_INITIALIZER;
+static std::map<DWORD_PTR, std::shared_ptr<AcmDrvStream>> g_acm_streams;   /* the lock covers the map only */
 static std::atomic<uint32_t> g_acm_next_id{ 0x1000 };
+/* the stream, kept alive while a call uses it (nullptr: closed) */
+static std::shared_ptr<AcmDrvStream> acm_stream_ref(DWORD_PTR id)
+{
+    tt::ScopedLock l(g_acm_drv_mtx);
+    auto it = g_acm_streams.find(id);
+    return it == g_acm_streams.end() ? nullptr : it->second;
+}
 
 static bool acm_codec_has_tag(const AcmCodecMeta &m, WORD tag)
 {
@@ -720,7 +736,7 @@ static MMRESULT_ acm_convert_ffmpeg_decode(AcmDrvStream *st, const BYTE *src, DW
         if (st->src.tag == TAG_GSM610_ && chunk < 65u) break;
         av.av_packet_unref(st->av_pkt);
         if (av.av_new_packet(st->av_pkt, (int)chunk) < 0) return MMSYSERR_NOMEM_;
-        memcpy(st->av_pkt->data, src + consumed, chunk);
+        if (!tt_poke_copy(st->av_pkt->data, src + consumed, chunk)) { av.av_packet_unref(st->av_pkt); return MMSYSERR_INVALPARAM_; }
         int sr = av.avcodec_send_packet(st->av_ctx, st->av_pkt);
         av.av_packet_unref(st->av_pkt);
         consumed += chunk;
@@ -758,7 +774,7 @@ static MMRESULT_ acm_convert_ffmpeg_decode(AcmDrvStream *st, const BYTE *src, DW
     DWORD emit = (DWORD)std::min<size_t>(st->pending_out.size(), dst_len);
     emit = (emit / st->dst.align) * st->dst.align;
     if (emit > 0) {
-        memcpy(dst, st->pending_out.data(), emit);
+        if (!tt_poke_copy(dst, st->pending_out.data(), emit)) return MMSYSERR_INVALPARAM_;
         st->pending_out.erase(st->pending_out.begin(), st->pending_out.begin() + emit);
     }
     *src_used = (DWORD)consumed;
@@ -948,16 +964,14 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     if (!acm_codec_pair_ok(k, s, d)) return ACMERR_NOTPOSSIBLE_;
     if (si.fdwOpen & ACM_STREAMOPENF_QUERY_) return MMSYSERR_NOERROR_;
 
-    auto *st = new (std::nothrow) AcmDrvStream();
-    if (!st) return MMSYSERR_NOMEM_;
+    auto st = std::make_shared<AcmDrvStream>();
     st->kind = k;
     st->src = s;
     st->dst = d;
     if (k == AcmCodecKind::GSM610 || k == AcmCodecKind::MP3) {
 #ifdef TT_HAVE_FFMPEG
-        if (!acm_init_ffmpeg(st)) { delete st; return ACMERR_NOTPOSSIBLE_; }
+        if (!acm_init_ffmpeg(st.get())) return ACMERR_NOTPOSSIBLE_;
 #else
-        delete st;
         return ACMERR_NOTPOSSIBLE_;
 #endif
     }
@@ -965,7 +979,7 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     DWORD_PTR id = (DWORD_PTR)g_acm_next_id.fetch_add(1, std::memory_order_relaxed);
     {
         tt::ScopedLock l(g_acm_drv_mtx);
-        g_acm_streams[id] = st;
+        g_acm_streams[id] = std::move(st);
     }
     si.dwDriver = id;
     memcpy(psi, &si, sizeof(si));
@@ -978,15 +992,12 @@ static MMRESULT_ acm_stream_close(LPARAM lp1)
     if (!psi || !tt_mem_readable(psi, sizeof(ACMDRVSTREAMINSTANCE_))) return MMSYSERR_INVALPARAM_;
     ACMDRVSTREAMINSTANCE_ si = {};
     memcpy(&si, psi, sizeof(si));
-    AcmDrvStream *st = nullptr;
-    {
-        tt::ScopedLock l(g_acm_drv_mtx);
-        auto it = g_acm_streams.find(si.dwDriver);
-        if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
-        st = it->second;
-        g_acm_streams.erase(it);
-    }
-    delete st;
+    std::shared_ptr<AcmDrvStream> st;   /* freed after the lock, or by the conversion that still runs */
+    tt::ScopedLock l(g_acm_drv_mtx);
+    auto it = g_acm_streams.find(si.dwDriver);
+    if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
+    st = std::move(it->second);
+    g_acm_streams.erase(it);
     return MMSYSERR_NOERROR_;
 }
 
@@ -996,10 +1007,9 @@ static MMRESULT_ acm_stream_reset(LPARAM lp1)
     if (!psi || !tt_mem_readable(psi, sizeof(ACMDRVSTREAMINSTANCE_))) return MMSYSERR_INVALPARAM_;
     ACMDRVSTREAMINSTANCE_ si = {};
     memcpy(&si, psi, sizeof(si));
-    tt::ScopedLock l(g_acm_drv_mtx);
-    auto it = g_acm_streams.find(si.dwDriver);
-    if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
-    AcmDrvStream *st = it->second;
+    std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver);
+    if (!st) return MMSYSERR_INVALHANDLE_;
+    tt::ScopedLock l(st->lock);
     st->ima_pred[0] = st->ima_pred[1] = 0;
     st->ima_idx[0] = st->ima_idx[1] = 0;
 #ifdef TT_HAVE_FFMPEG
@@ -1021,13 +1031,8 @@ static MMRESULT_ acm_stream_size(LPARAM lp1, LPARAM lp2)
     memcpy(&ss, pss, sizeof(ss));
     if (si.cbStruct < sizeof(si) || ss.cbStruct < sizeof(ss)) return MMSYSERR_INVALPARAM_;
     ExtFormat s, d;
-    {
-        tt::ScopedLock l(g_acm_drv_mtx);
-        auto it = g_acm_streams.find(si.dwDriver);
-        if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
-        s = it->second->src;
-        d = it->second->dst;
-    }
+    if (std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver)) { s = st->src; d = st->dst; }
+    else return MMSYSERR_INVALHANDLE_;
     DWORD q = ss.fdwSize & ACM_STREAMSIZEF_QUERYMASK_;
     if (q != ACM_STREAMSIZEF_SOURCE_ && q != ACM_STREAMSIZEF_DESTINATION_) return MMSYSERR_INVALFLAG_;
 
@@ -1080,19 +1085,31 @@ static MMRESULT_ acm_stream_convert(LPARAM lp1, LPARAM lp2)
     if (hdr.cbDstLength > 0 && (!hdr.pbDst || !tt_mem_writable(hdr.pbDst, hdr.cbDstLength)))
         return MMSYSERR_INVALPARAM_;
 
-    tt::UnwindLock l(g_acm_drv_mtx);
-    auto it = g_acm_streams.find(si.dwDriver);
-    if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
-    AcmDrvStream *st = it->second;
-
-    if (hdr.fdwConvert & ACM_STREAMCONVERTF_START_) {
-        st->ima_pred[0] = st->ima_pred[1] = 0;
-        st->ima_idx[0] = st->ima_idx[1] = 0;
-    }
-
-    const ExtFormat &s = st->src;
-    const ExtFormat &d = st->dst;
+    /* The conversions without a decoder work on copies of the stream's formats and predictor and hold nothing: they do not
+     * wait for each other, and a fault in the program's buffers or a TerminateThread leaves the stream usable. */
+    ExtFormat s, d;
+    int ima_pred[2], ima_idx[2];
     DWORD src_used = 0, dst_used = 0;
+    {
+        std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver);
+        if (!st) return MMSYSERR_INVALHANDLE_;
+        tt::ScopedLock l(st->lock);
+        if (hdr.fdwConvert & ACM_STREAMCONVERTF_START_) {
+            st->ima_pred[0] = st->ima_pred[1] = 0;
+            st->ima_idx[0] = st->ima_idx[1] = 0;
+        }
+        s = st->src;
+        d = st->dst;
+        memcpy(ima_pred, st->ima_pred, sizeof ima_pred);
+        memcpy(ima_idx, st->ima_idx, sizeof ima_idx);
+#ifdef TT_HAVE_FFMPEG
+        if (s.tag == TAG_GSM610_ || s.tag == TAG_MP3_) {
+            MMRESULT_ r = acm_convert_ffmpeg_decode(st.get(), hdr.pbSrc, hdr.cbSrcLength, &src_used,
+                                                    hdr.pbDst, hdr.cbDstLength, &dst_used);
+            if (r != MMSYSERR_NOERROR_) return r;
+        }
+#endif
+    }
 
     if (s.tag == TAG_ALAW_ && d.tag == TAG_MULAW_) {
         DWORD n = std::min(hdr.cbSrcLength, hdr.cbDstLength);
@@ -1130,39 +1147,48 @@ static MMRESULT_ acm_stream_convert(LPARAM lp1, LPARAM lp2)
     } else if ((s.tag == TAG_IMA_ || s.tag == TAG_MSADPCM_) && d.tag == TAG_PCM_) {
         tt_acm::Format af = to_acm_fmt(s);
         std::vector<int16_t> tmp((size_t)s.spb * s.channels);
+        std::vector<BYTE> in(s.align), out((size_t)s.spb * d.align);   /* the program's memory cannot fault past these */
         DWORD out_need = (DWORD)s.spb * d.align;
         while (hdr.cbSrcLength - src_used >= s.align && hdr.cbDstLength - dst_used >= out_need) {
-            DWORD frames = tt_acm::decode(af, hdr.pbSrc + src_used, s.align, tmp.data());
+            if (!tt_peek_copy(in.data(), hdr.pbSrc + src_used, s.align)) return MMSYSERR_INVALPARAM_;
+            DWORD frames = tt_acm::decode(af, in.data(), s.align, tmp.data());
             if (frames > s.spb) frames = s.spb;
             for (DWORD f = 0; f < frames; f++) {
                 for (WORD c = 0; c < d.channels; c++) {
-                    write_pcm_sample(hdr.pbDst + dst_used + f * d.align + c * (d.bits / 8), d.bits, tmp[f * d.channels + c]);
+                    write_pcm_sample(out.data() + f * d.align + c * (d.bits / 8), d.bits, tmp[f * d.channels + c]);
                 }
             }
+            if (!tt_poke_copy(hdr.pbDst + dst_used, out.data(), (size_t)frames * d.align)) return MMSYSERR_INVALPARAM_;
             src_used += s.align;
             dst_used += frames * d.align;
         }
     } else if (s.tag == TAG_PCM_ && (d.tag == TAG_IMA_ || d.tag == TAG_MSADPCM_)) {
         DWORD block_in_bytes = (DWORD)d.spb * s.align;
         std::vector<int16_t> pcm((size_t)d.spb * s.channels);
+        std::vector<BYTE> in(block_in_bytes), out(d.align);
         while (hdr.cbSrcLength - src_used >= block_in_bytes && hdr.cbDstLength - dst_used >= d.align) {
+            if (!tt_peek_copy(in.data(), hdr.pbSrc + src_used, block_in_bytes)) return MMSYSERR_INVALPARAM_;
             for (DWORD f = 0; f < d.spb; f++) {
                 for (WORD c = 0; c < s.channels; c++) {
-                    pcm[f * s.channels + c] = read_pcm_sample(hdr.pbSrc + src_used + f * s.align + c * (s.bits / 8), s.bits);
+                    pcm[f * s.channels + c] = read_pcm_sample(in.data() + f * s.align + c * (s.bits / 8), s.bits);
                 }
             }
-            if (d.tag == TAG_IMA_) ima_encode_block(d, pcm.data(), d.spb, hdr.pbDst + dst_used, st->ima_pred, st->ima_idx);
-            else                   msadpcm_encode_block(d, pcm.data(), d.spb, hdr.pbDst + dst_used);
+            if (d.tag == TAG_IMA_) ima_encode_block(d, pcm.data(), d.spb, out.data(), ima_pred, ima_idx);
+            else                   msadpcm_encode_block(d, pcm.data(), d.spb, out.data());
+            if (!tt_poke_copy(hdr.pbDst + dst_used, out.data(), d.align)) return MMSYSERR_INVALPARAM_;
             src_used += block_in_bytes;
             dst_used += d.align;
         }
-    } else if (s.tag == TAG_GSM610_ || s.tag == TAG_MP3_) {
+        if (d.tag == TAG_IMA_) {
+            if (std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver)) {
+                tt::ScopedLock l(st->lock);
+                memcpy(st->ima_pred, ima_pred, sizeof ima_pred);
+                memcpy(st->ima_idx, ima_idx, sizeof ima_idx);
+            }
+        }
 #ifdef TT_HAVE_FFMPEG
-        MMRESULT_ r = acm_convert_ffmpeg_decode(st, hdr.pbSrc, hdr.cbSrcLength, &src_used,
-                                                hdr.pbDst, hdr.cbDstLength, &dst_used);
-        if (r != MMSYSERR_NOERROR_) return r;
-#else
-        return ACMERR_NOTPOSSIBLE_;
+    } else if (s.tag == TAG_GSM610_ || s.tag == TAG_MP3_) {
+        /* converted above */
 #endif
     } else {
         return ACMERR_NOTPOSSIBLE_;

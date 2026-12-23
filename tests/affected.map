@@ -8972,4 +8972,6 @@ src/schannel.cpp                 ^(test_schannel_fault_1440|test_ws_tls_duplex_1
 tests/test_schannel_fault_1440.c ^test_schannel_fault_1440\b
 src/p4_satellites.cpp            ^test_cryptdll_finish_1440\b
 tests/test_cryptdll_finish_1440.c ^test_cryptdll_finish_1440\b
-src/util/guest_copy.h            ^(test_schannel_fault_1440|test_cryptdll_finish_1440)\b
+src/mm_drivers.cpp               ^test_acm_streams_1440\b
+tests/test_acm_streams_1440.c    ^test_acm_streams_1440\b
+src/util/guest_copy.h            ^(test_schannel_fault_1440|test_cryptdll_finish_1440|test_acm_streams_1440)\b

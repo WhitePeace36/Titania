@@ -3687,6 +3687,7 @@ run "test_file_saves_1440 full (the same savers, colour profiles, AVI files, ima
 run "test_file_saves_1440 native (another program holds an flock on an .ini file and a document: reads go on, writes fail soon with a sharing violation; a write-only file is saved)" "TEST_FILE_SAVES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_saves.sh ../titania test_file_saves_1440.exe native
 run "test_schannel_fault_1440 (Wave 1440: message and handshake buffers that go away during a TLS or NTLM call: an error, not the end of the process)" "test_schannel_fault_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_schannel_fault_1440.exe
 run "test_cryptdll_finish_1440 (Wave 1440: a cryptdll checksum context finished while another thread sums, a buffer that goes away)" "test_cryptdll_finish_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_cryptdll_finish_1440.exe
+run "test_acm_streams_1440 (Wave 1440: ACM codec streams convert side by side, a buffer that goes away, a thread ended inside a conversion)" "test_acm_streams_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_acm_streams_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
