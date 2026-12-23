@@ -19,6 +19,7 @@
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/tls_certs.h"
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
@@ -46,6 +47,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen);                                 
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+DWORD tt_tls_revocation(const std::vector<std::string> &ders, DWORD chain_flags, bool no_list_ok, bool offline_ok);   /* src/crypt_chain.cpp */
 
 typedef LONG SECURITY_STATUS;
 #define SEC_E_OK                   0
@@ -91,6 +93,12 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 #define ISC_RET_ALLOCATED_MEMORY     0x00000100
 #define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008
 #define SCH_CRED_DISABLE_RECONNECTS     0x00000080
+#define SCH_CRED_REVOCATION_CHECK_END_CERT           0x00000100
+#define SCH_CRED_REVOCATION_CHECK_CHAIN              0x00000200
+#define SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT 0x00000400
+#define SCH_CRED_IGNORE_NO_REVOCATION_CHECK          0x00000800
+#define SCH_CRED_IGNORE_REVOCATION_OFFLINE           0x00001000
+constexpr DWORD SCH_REVOCATION = 0x700, SCH_REVOCATION_HOW = 0x1F00;   /* the three that ask for the check; with the two above */
 #define SP_PROT_SSL3_SERVER   0x00000010
 #define SP_PROT_SSL3_CLIENT   0x00000020
 #define SP_PROT_TLS1_0_SERVER 0x00000040
@@ -125,6 +133,8 @@ struct sch_cred {
     EVP_PKEY *pkey = nullptr;
     unsigned raw_gen = 0, eff_gen = 0;
     bool manual = false, no_reconnect = false;
+    DWORD revocation = 0;                /* SCH_CRED_REVOCATION_* and what to ignore; 0: no check */
+    std::string ciphers, suites;         /* what is left of ours when the program forbids some; empty: all */
     int min_ver = 0, max_ver = 0;
     bool ntlm = false, has_auth_id = false, is_server = false, is_dtls = false;
     ULONG cred_use = 0;
@@ -146,6 +156,10 @@ struct sch_ctx {
     unsigned trust_gen = 0;
     bool done = false, manual = false, no_reconnect = false, closed = false, tried_resume = false;
     bool pending_out = false;
+    DWORD revocation = 0;                /* as in sch_cred */
+    bool revocation_known = false;       /* the lists were asked, off the lock: */
+    SECURITY_STATUS revocation_st = SEC_E_OK;
+    int kind() const { return manual ? 1 : (int)revocation; }   /* sessions of connections that were checked differently stay apart */
     bool accepted = false;               /* manual validation: the program used the connection (accept_peer) */
     bool ntlm = false, ntlm_server = false, ntlm_mutual = false, has_auth_id = false, is_dtls = false, dtls_started = false;
     bool alert_pending = false;
@@ -202,13 +216,13 @@ static std::unordered_map<std::string, std::list<SessEntry>::iterator> sess_map;
 
 static void free_chain(STACK_OF(X509) *chain) { if (chain) sk_X509_pop_free(chain, X509_free); }
 
-static std::string sess_key(const std::string &target, int min_ver, int max_ver, bool manual)
+static std::string sess_key(const std::string &target, int min_ver, int max_ver, int kind)
 {
     std::string k;
     k.reserve(target.size() + 24);
     for (unsigned char ch : target) k.push_back((char)tt_ascii_tolower(ch));
     char suf[24];
-    snprintf(suf, sizeof suf, "|%x|%x|%d", min_ver, max_ver, manual ? 1 : 0);
+    snprintf(suf, sizeof suf, "|%x|%x|%x", min_ver, max_ver, kind);
     k += suf;
     return k;
 }
@@ -265,7 +279,7 @@ static int on_new_session(SSL *ssl, SSL_SESSION *sess)
         c->pending_sess = sess; c->pending_chain = chain;
         return 1;
     }
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), sess, chain, c->trust_gen);
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->kind()), sess, chain, c->trust_gen);
     return 1;   /* cache took ownership of sess */
 }
 
@@ -275,21 +289,21 @@ static void accept_peer(sch_ctx *c)
     if (c->accepted) return;
     c->accepted = true;
     if (!c->pending_sess) return;
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), c->pending_sess, c->pending_chain, c->trust_gen);
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->kind()), c->pending_sess, c->pending_chain, c->trust_gen);
     c->pending_sess = nullptr; c->pending_chain = nullptr;
 }
 
 /* returns a session reference (and in *chain a chain reference, or null) the caller owns */
-static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, bool manual, unsigned trust_gen, STACK_OF(X509) **chain)
+static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, int kind, unsigned trust_gen, STACK_OF(X509) **chain)
 {
     *chain = nullptr;
-    std::string key = sess_key(target, min_ver, max_ver, manual);
+    std::string key = sess_key(target, min_ver, max_ver, kind);
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return nullptr;
     SSL_SESSION *s = it->second->sess;
     long to = SSL_SESSION_get_timeout(s);
-    if ((!manual && it->second->trust_gen != trust_gen) ||
+    if ((kind != 1 && it->second->trust_gen != trust_gen) ||
         !SSL_SESSION_is_resumable(s) || (to > 0 && sch_mono_sec() - it->second->stored_mono_s >= (int64_t)to)) {
         SSL_SESSION_free(s);
         free_chain(it->second->chain);
@@ -310,9 +324,9 @@ static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int m
     return s;
 }
 
-static void sess_cache_evict(const std::string &target, int min_ver, int max_ver, bool manual)
+static void sess_cache_evict(const std::string &target, int min_ver, int max_ver, int kind)
 {
-    std::string key = sess_key(target, min_ver, max_ver, manual);
+    std::string key = sess_key(target, min_ver, max_ver, kind);
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return;
@@ -353,8 +367,7 @@ static void sess_cache_clear(const std::string &target)
 static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
 {
     if (!ok) return 0;
-    if (!tt_tls_has_disallowed()) return 1;
-    X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
+    X509 *cert = tt_tls_has_disallowed() ? X509_STORE_CTX_get_current_cert(xctx) : nullptr;
     if (cert) {
         unsigned char *der = nullptr;
         int n = i2d_X509(cert, &der);
@@ -365,7 +378,26 @@ static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
             return 0;
         }
     }
+    if (X509_STORE_CTX_get_error_depth(xctx)) return 1;
+    /* the server's own certificate comes last, all else is good. The lists are downloaded without the context's lock: the handshake
+     * stops here (SSL_ERROR_WANT_RETRY_VERIFY) and initialize goes on with it when their answer is there */
+    SSL *ssl = (SSL *)X509_STORE_CTX_get_ex_data(xctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    const sch_ctx *c = ssl && ssl_ex_idx >= 0 ? (sch_ctx *)SSL_get_ex_data(ssl, ssl_ex_idx) : nullptr;
+    if (!c || !c->revocation) return 1;
+    if (!c->revocation_known) SSL_set_retry_verify(ssl);
+    else if (c->revocation_st) {
+        X509_STORE_CTX_set_error(xctx, c->revocation_st == (LONG)0x80092010 /* CRYPT_E_REVOKED */ ? X509_V_ERR_CERT_REVOKED : X509_V_ERR_UNABLE_TO_GET_CRL);
+        return 0;
+    }
     return 1;
+}
+
+/* what the lists say about the server's chain, as the program's flags ask for it. For a context whose lock is not held */
+static SECURITY_STATUS ask_revocation(const std::vector<std::string> &ders, DWORD how)
+{
+    /* several at once: the one that covers the most. They are CERT_CHAIN_REVOCATION_CHECK_*, 20 bits lower */
+    const DWORD which = how & SCH_CRED_REVOCATION_CHECK_CHAIN ? SCH_CRED_REVOCATION_CHECK_CHAIN : how & SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT ? SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT : SCH_CRED_REVOCATION_CHECK_END_CERT;
+    return (SECURITY_STATUS)tt_tls_revocation(ders, which << 20, how & SCH_CRED_IGNORE_NO_REVOCATION_CHECK, how & SCH_CRED_IGNORE_REVOCATION_OFFLINE);
 }
 
 static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_gen, unsigned *out_eff_gen, bool is_dtls = false)
@@ -1136,6 +1168,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->enabled_protocols = protocols;
     c->manual = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) != 0;
     c->no_reconnect = (flags & SCH_CRED_DISABLE_RECONNECTS) != 0;
+    if (flags & SCH_REVOCATION) c->revocation = flags & SCH_REVOCATION_HOW;
     c->min_ver = TLS1_2_VERSION; c->max_ver = is_v5 ? TLS1_3_VERSION : TLS1_2_VERSION;
     c->cert = cred_cert; c->pkey = cred_pkey;
     if (c->is_dtls) {
@@ -2175,6 +2208,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         nc->min_ver = cr->min_ver; nc->max_ver = cr->max_ver;
         nc->is_dtls = cr->is_dtls;
         nc->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
+        if (!nc->manual) nc->revocation = cr->revocation;
         nc->no_reconnect = cr->no_reconnect || (cr->cert != nullptr);
         if (RAND_bytes(nc->sign_key, sizeof nc->sign_key) != 1) {
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
@@ -2231,7 +2265,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         }
         if (!nc->is_dtls && !nc->no_reconnect && !target.empty()) {
             STACK_OF(X509) *chain = nullptr;
-            if (SSL_SESSION *cached = sess_cache_get(target, nc->min_ver, nc->max_ver, nc->manual, nc->trust_gen, &chain)) {
+            if (SSL_SESSION *cached = sess_cache_get(target, nc->min_ver, nc->max_ver, nc->kind(), nc->trust_gen, &chain)) {
                 if (SSL_set_session(nc->ssl, cached) == 1) { nc->tried_resume = true; nc->resume_chain = chain; chain = nullptr; }
                 SSL_SESSION_free(cached);
             }
@@ -2306,7 +2340,18 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 st = SEC_E_OK;
             } else {
                 ERR_clear_error();
-                int r = SSL_do_handshake(c->ssl);
+                int r = SSL_do_handshake(c->ssl), e = r == 1 ? SSL_ERROR_NONE : SSL_get_error(c->ssl, r);
+                if (e == SSL_ERROR_WANT_RETRY_VERIFY) {   /* schannel_verify_cb: the lists may take 15 s, nobody waits for the lock meanwhile */
+                    const std::vector<std::string> ders = tt_tls_sent_certs(c->ssl);
+                    pthread_mutex_unlock(&c->lock);
+                    const SECURITY_STATUS rst = ask_revocation(ders, c->revocation);
+                    pthread_mutex_lock(&c->lock);
+                    c->revocation_st = rst;
+                    c->revocation_known = true;
+                    ERR_clear_error();
+                    r = SSL_do_handshake(c->ssl);
+                    e = r == 1 ? SSL_ERROR_NONE : SSL_get_error(c->ssl, r);
+                }
                 if (r == 1) {
                     st = SEC_E_OK;
                     c->done = true;
@@ -2322,12 +2367,11 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                         memcpy(c->sign_key, exported, sizeof c->sign_key);
                     explicit_bzero(exported, sizeof exported);
                 } else {
-                    int e = SSL_get_error(c->ssl, r);
                     if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
                     else {
-                        if (c->tried_resume) { sess_cache_evict(c->target, c->min_ver, c->max_ver, c->manual); c->tried_resume = false; }
+                        if (c->tried_resume) { sess_cache_evict(c->target, c->min_ver, c->max_ver, c->kind()); c->tried_resume = false; }
                         long vr = SSL_get_verify_result(c->ssl);
-                        st = verify_error(c->ssl);
+                        st = c->revocation_st ? c->revocation_st : verify_error(c->ssl);
                         char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
                         tt_log("Schannel: handshake with %s failed -> %#x: %s (verify %ld: %s)\n",
                                c->target.c_str(), (unsigned)st, buf, vr, X509_verify_cert_error_string(vr));
@@ -3509,7 +3553,7 @@ struct ExportedCtxHdr {
     uint32_t version;   /* 1 */
     int32_t min_ver;
     int32_t max_ver;
-    uint32_t flags;     /* bit 0: manual, bit 1: no_reconnect */
+    uint32_t flags;     /* bit 0: manual, bit 1: no_reconnect, SCH_REVOCATION_HOW */
     uint32_t target_len;
     uint32_t sess_len;
     uint8_t sign_key[32];
@@ -3557,7 +3601,7 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
         hdr.version = 1;
         hdr.min_ver = c->min_ver;
         hdr.max_ver = c->max_ver;
-        hdr.flags = (c->manual ? 1u : 0u) | (c->no_reconnect ? 2u : 0u);
+        hdr.flags = (c->manual ? 1u : 0u) | (c->no_reconnect ? 2u : 0u) | c->revocation;
         hdr.target_len = (uint32_t)c->target.size();
         hdr.sess_len = (uint32_t)sess_der.size();
         memcpy(hdr.sign_key, c->sign_key, sizeof hdr.sign_key);
@@ -3611,6 +3655,7 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     c->max_ver = hdr.max_ver;
     c->manual = (hdr.flags & 1u) != 0;
     c->no_reconnect = (hdr.flags & 2u) != 0;
+    c->revocation = hdr.flags & SCH_REVOCATION_HOW;
     c->trust_gen = eff_gen;
     if (hdr.target_len) c->target.assign((const char *)(blob + sizeof hdr), hdr.target_len);
     memcpy(c->sign_key, hdr.sign_key, sizeof c->sign_key);

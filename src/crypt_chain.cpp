@@ -1799,10 +1799,10 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
     return ok;
 }
 /* a TLS server's certificates (as it sent them, its own first), the root not asked: 0, or the CRYPT_E_* of one that is revoked,
- * else of the first whose list cannot be had. One that names no list counts as good: WinHTTP and webservices.dll accept it
- * (q1440.revoke.no_list.*; Schannel does not). For any thread that holds no lock.
+ * else of the first whose list cannot be had, unless the caller lets that pass. chain_flags: CERT_CHAIN_REVOCATION_CHECK_*.
+ * For any thread that holds no lock.
  * shortcut: it may wait for the CA's server (15 s) and a cancelled request waits with it; hand the cancel down when that matters */
-DWORD tt_tls_revocation(const std::vector<std::string> &ders)
+DWORD tt_tls_revocation(const std::vector<std::string> &ders, DWORD chain_flags, bool no_list_ok, bool offline_ok)
 {
     ::tt_ensure_thread();
     const CERT_CONTEXT *leaf = ders.empty() ? nullptr : cert_create((const BYTE *)ders[0].data(), ders[0].size());
@@ -1813,18 +1813,27 @@ DWORD tt_tls_revocation(const std::vector<std::string> &ders)
     para.cbSize = offsetof(CHAIN_PARA, RequestedIssuancePolicy);
     const CHAIN *ch = nullptr;
     DWORD res = 0;
-    if (!tt_CertGetCertificateChain(nullptr, leaf, nullptr, sent, &para, 0x40000000 /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */, nullptr, &ch) || !ch)
+    if (!tt_CertGetCertificateChain(nullptr, leaf, nullptr, sent, &para, chain_flags, nullptr, &ch) || !ch)
         res = E_NO_REVOCATION_CHECK;
     else {
         const SIMPLE *s = ch->rgpChain[0];
-        for (DWORD i = 0; i < s->cElement && res != E_REVOKED; i++)
-            if (const REV_INFO *ri = s->rgpElement[i]->pRevocationInfo; ri && ri->dwRevocationResult != E_NO_REVOCATION_CHECK && (!res || ri->dwRevocationResult == E_REVOKED))
-                res = ri->dwRevocationResult;
+        for (DWORD i = 0; i < s->cElement && res != E_REVOKED; i++) {
+            const REV_INFO *ri = s->rgpElement[i]->pRevocationInfo;
+            const DWORD e = ri ? ri->dwRevocationResult : 0;
+            const bool own_root = s->rgpElement[i]->TrustStatus.dwInfoStatus & I_SELF_SIGNED;   /* nobody else could revoke it; not recorded */
+            const bool pass = !e || (own_root && e != E_REVOKED) || (e == E_NO_REVOCATION_CHECK && no_list_ok) || (e == E_REVOCATION_OFFLINE && offline_ok);
+            if (!pass && (!res || e == E_REVOKED)) res = e;
+        }
         tt_CertFreeCertificateChain(ch);
     }
     cert_free(leaf);
     store_close(sent);
     return res;
+}
+/* as WinHTTP and webservices.dll ask: one that names no list counts as good (q1440.revoke.no_list.*; Schannel refuses it) */
+DWORD tt_tls_revocation(const std::vector<std::string> &ders)
+{
+    return tt_tls_revocation(ders, 0x40000000 /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */, true, false);
 }
 
 TT_EXPORTS("crypt32", crypt32_chain, TT_X(I_CertChainEngineIsDisallowedCertificate),
