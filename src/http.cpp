@@ -368,15 +368,33 @@ static tt_http_share_box *box_ref(tt_http_share_box *b)
     if (b) b->refs.fetch_add(1, std::memory_order_relaxed);
     return b;
 }
-static void box_unref(tt_http_share_box *b)
+/* a detached host thread */
+static bool host_thread(void *(*f)(void *), void *arg)
 {
-    if (!b) return;
-    if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    pthread_t th;
+    pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 1 << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int e = pthread_create(&th, &a, f, arg);
+    pthread_attr_destroy(&a);
+    return !e;
+}
+static void *box_free(void *p)
+{
+    tt_http_share_box *b = (tt_http_share_box *)p;
     for (auto &i : b->idle) cu.multi_cleanup(i.second);
     if (b->sh) cu.share_cleanup(b->sh);
     for (auto &s : b->locks) pthread_mutex_destroy(&s.m);
     pthread_mutex_destroy(&b->idle_mu);
     delete b;
+    return nullptr;
+}
+/* curl_multi_cleanup waits for libcurl's lookup threads, and a name server that is silent holds them for 10 s and more (also after a good
+ * request, when only the AAAA record stays away): it never runs where a program waits */
+static void box_unref(tt_http_share_box *b)
+{
+    if (!b || b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (b->idle.empty() || !host_thread(box_free, b)) box_free(b);
 }
 static CURLM *box_take_multi(tt_http_share_box *b, const std::string &origin)
 {
@@ -387,7 +405,8 @@ static CURLM *box_take_multi(tt_http_share_box *b, const std::string &origin)
     pthread_mutex_unlock(&b->idle_mu);
     return m ? m : cu.multi_init();
 }
-static void box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
+/* returns the one that has to go for it, or null: the caller cleans it up, see box_unref */
+static CURLM *box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
 {
     constexpr size_t MAX_IDLE = 16;
     CURLM *drop = nullptr;
@@ -395,7 +414,7 @@ static void box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
     if (b->idle.size() >= MAX_IDLE) { drop = b->idle.front().second; b->idle.erase(b->idle.begin()); }
     b->idle.emplace_back(std::move(origin), m);
     pthread_mutex_unlock(&b->idle_mu);
-    if (drop) cu.multi_cleanup(drop);   /* closes its connections */
+    return drop;
 }
 /* Return a refcounted CURLSH box matching `trust_gen`; when Windows' Root/Disallowed stores
  * actually changed, rotate to a fresh CURLSH so stale keep-alive sockets
@@ -1383,10 +1402,11 @@ unsigned ossl_sync_trust()
 
 /* the transfer on its own multi handle, which tt_http_cancel wakes (curl_multi_wakeup); with b, one of the box's idle
  * multis, given back before the request is marked done if it kept the connection. A WebSocket upgrade keeps
- * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. */
+ * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. *drop: a multi for
+ * curl_multi_cleanup once nobody waits for the request any more, see box_unref */
 /* shortcut: a cancel during a WebSocket upgrade handshake waits for curl_easy_perform's progress poll (up to 1 s);
  * keep the multi handle alive past the transfer if that delay matters. */
-CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
+CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, CURLM **drop)
 {
     size_t sch = r->url.find("://");
     std::string origin = r->url.substr(0, sch == std::string::npos ? sch : r->url.find_first_of("/?#", sch + 3));
@@ -1418,8 +1438,7 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
     curl_socket_t s = CURL_SOCKET_BAD;   /* stays bad when the connection was closed: nothing to keep */
     bool kept = b && c == CURLE_OK && cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD;
     cu.multi_remove_handle(m, h);
-    if (kept) box_put_multi(b, std::move(origin), m);
-    else cu.multi_cleanup(m);
+    *drop = kept ? box_put_multi(b, std::move(origin), m) : m;
     return c;
 }
 /* WINHTTP_AUTH_SCHEME_* -> CURLAUTH_*: only the scheme the app chose, never a downgrade to Basic; 0: any (WinINet) */
@@ -1564,6 +1583,7 @@ void transfer_one(tt_http_req *r)
     if (!req_target.empty()) cu.easy_setopt(h, CURLOPT_REQUEST_TARGET, req_target.c_str());
     cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    if (cu_version >= 0x075700) cu.easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);   /* before 8.20 the easy handle has the lookup thread: not waited for */
     cu.easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.easy_setopt(h, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
@@ -1649,7 +1669,8 @@ void transfer_one(tt_http_req *r)
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
-    CURLcode c = perform(r, h, strict_shared ? box : nullptr);
+    CURLM *drop = nullptr;
+    CURLcode c = perform(r, h, strict_shared ? box : nullptr, &drop);
     if (x.hop_hl) cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.slist_free_all(x.hop_hl);
     char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
@@ -1675,20 +1696,23 @@ void transfer_one(tt_http_req *r)
         return;
     }
     pthread_mutex_unlock(&r->mu);
-    if (r->websocket) {
-        ws_curl_cleanup(h);
-    } else {
+    CURL *ws = r->websocket ? h : nullptr;   /* its multi handle is inside */
+    if (ws) cu.easy_setopt(ws, CURLOPT_NOPROGRESS, 1L);   /* no more on_progress: the request may be gone */
+    else {
         unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
         bool reusable = (c == CURLE_OK) && poolable && (!cur_eff || trust_gen == cur_eff);
         easy_pool().put(h, reusable);
     }
-    cu.slist_free_all(hl);
-    box_unref(box);
-    share_unref(sh);
     pthread_mutex_lock(&r->mu);
     r->joined = true;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
+    /* the program goes on: from here on nothing of the request */
+    if (drop) cu.multi_cleanup(drop);
+    if (ws) ws_curl_cleanup(ws);
+    cu.slist_free_all(hl);
+    box_unref(box);
+    share_unref(sh);
 }
 
 /* Host transfer thread pool: avoids spawning/joining a 1 MiB pthread per HTTP request. */
@@ -1744,13 +1768,7 @@ bool xfer_submit(tt_http_req *r)
     p.total++;
     pthread_mutex_unlock(&p.mu);
 
-    pthread_t th;
-    pthread_attr_t a; pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, 1 << 20);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    int e = pthread_create(&th, &a, xfer_worker, nullptr);
-    pthread_attr_destroy(&a);
-    if (!e) return true;
+    if (host_thread(xfer_worker, nullptr)) return true;
 
     pthread_mutex_lock(&p.mu);
     p.total--;
@@ -1899,11 +1917,9 @@ void tt_ws_cancel(tt_ws_conn *c)
     c->cancelled = true;
     if (c->wake >= 0) { uint64_t one = 1; ssize_t w = write(c->wake, &one, sizeof one); (void)w; }
 }
-void tt_ws_free(tt_ws_conn *c)
+static void *ws_free(void *p)
 {
-    if (!c) return;
-    cu.easy_setopt(c->h, CURLOPT_FORBID_REUSE, 1L);
-    shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket */
+    tt_ws_conn *c = (tt_ws_conn *)p;
     cu.easy_cleanup(c->h);
     cu.slist_free_all(c->hl);
     box_unref(c->box);
@@ -1911,6 +1927,14 @@ void tt_ws_free(tt_ws_conn *c)
     if (c->wake >= 0) close(c->wake);
     pthread_mutex_destroy(&c->io);
     delete c;
+    return nullptr;
+}
+void tt_ws_free(tt_ws_conn *c)
+{
+    if (!c) return;
+    cu.easy_setopt(c->h, CURLOPT_FORBID_REUSE, 1L);
+    shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket */
+    if (!host_thread(ws_free, c)) ws_free(c);   /* see box_unref */
 }
 
 bool tt_http_start(tt_http_req *r)

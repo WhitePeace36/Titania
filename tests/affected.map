@@ -9853,3 +9853,11 @@ src/webservices_channel.cpp                  ^test_tls_revocation_1440\b
 src/fwpuclnt.cpp                             ^test_socket_security_1440\b
 tests/test_socket_security_1440.c            ^test_socket_security_1440\b
 src/iphlpapi.cpp                             ^nsi_dns\b
+src/http.cpp                                 ^test_name_server_1440\b
+include/http.h                               ^test_name_server_1440\b
+src/winhttp.cpp                              ^test_name_server_1440\b
+src/wininet.cpp                              ^test_name_server_1440\b
+src/msxml_http.cpp                           ^test_name_server_1440\b
+src/cryptnet.cpp                             ^test_name_server_1440\b
+tests/name_server.sh                         ^test_name_server_1440\b
+tests/test_name_server_1440.c                ^test_name_server_1440\b
