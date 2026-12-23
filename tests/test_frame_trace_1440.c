@@ -338,7 +338,10 @@ static int vulkan(const char *mode)
     }
     for (int f = 0; f < FRAMES; f++) {
         if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
-        else if (fed) { if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder"); }
+        else if (fed) {
+            if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder");
+            if (f == WARM + 3) Sleep(25);   /* (both threads wait again before the frame ends: that must not hide the long wait) */
+        }
         else if (f == WARM && !strcmp(mode, "shown")) {
             DFN(vkWaitForPresentKHR);
             VkResult r = vkWaitForPresentKHR(dev, target[0].sc, 1000, 100000000);

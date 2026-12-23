@@ -65,7 +65,7 @@ The second line follows the frame back to the thread that held it up: `in that f
 99.4 ms for a condition variable at d3d11.dll+0x1519f7, woken by 85 "dxvk-cs", which waited 100.1 ms for a condition
 variable at d3d11.dll+0xaa77f, woken by 5 "Render thread", which waited 100.0 ms for time at game.exe+0x5a58; on the CPU
 in the last 82.0 ms: ...; all threads: 2.7 ms, usually 2.1 ms per frame; calls: 3 VirtualFree`. It starts with the
-presenting thread; each thread is shown with its last wait of 5 ms or more in this frame (what for, and where the
+presenting thread; each thread is shown with its longest wait of 5 ms or more in this frame (what for, and where the
 program made the call) and who ended it. The last one decides: with a wait it waited for that (`time`: `Sleep`, or a
 wait that ran into its time limit); `without a long wait` and with about all of the CPU time it computed; without either
 it was in a call the trace does not see as a wait (reading a file, a pipe or a socket, `select`, the driver: see `fence

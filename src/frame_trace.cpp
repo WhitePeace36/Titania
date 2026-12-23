@@ -67,9 +67,10 @@ pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 chain chains[CHAINS];
 __thread uint32_t my_tid;
 __thread bool presents;   /* this thread has presented a frame: its waits are looked at */
-/* each thread's last wait of LONG_WAIT or more, by thread ID (two IDs with one slot: the later wait stays) */
+/* each thread's last waits of LONG_WAIT or more, by thread ID (two IDs may share a slot). Four, because a thread that has handed
+ * its work on may have waited again before the frame ends */
 struct alignas(64) waited { uint32_t tid, by; uint64_t from, to; const char *what; const void *at; };   /* by: who ended it; at: the program's call */
-waited waits[SLOTS];
+waited waits[SLOTS][4];
 uint64_t wakers[SLOTS];   /* by futex word: the word's low half, and the thread that woke it last */
 /* the CPU time of every thread when a frame became late. A thread of its own reads it, once for a late frame: 200 threads take
  * 0.2 ms, which neither the game nor the presenting thread shall pay in each frame */
@@ -242,13 +243,19 @@ void start_watch(void)
     pthread_create(&t, &a, watch, nullptr);   /* (without it the lines have no CPU times) */
     pthread_attr_destroy(&a);
 }
-bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)   /* the last long one, if it ended in [from, to] */
+bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)   /* the longest one that ended in [from, to] */
 {
-    const waited &w = waits[id % SLOTS];
-    if (__atomic_load_n(&w.tid, __ATOMIC_ACQUIRE) != id) return false;
-    *out = w;
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return __atomic_load_n(&w.tid, __ATOMIC_RELAXED) == id && w.to == out->to && out->to > from && out->to <= to;
+    bool has = false;
+    for (const waited &w : waits[id % SLOTS]) {
+        if (__atomic_load_n(&w.tid, __ATOMIC_ACQUIRE) != id) continue;
+        waited v = w;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&w.tid, __ATOMIC_RELAXED) != id || w.to != v.to || v.to <= from || v.to > to) continue;
+        if (has && v.to - v.from <= out->to - out->from) continue;
+        *out = v;
+        has = true;
+    }
+    return has;
 }
 /* `5 "Render thread"`: the name the program gave it (asked for as a program would), or Linux's */
 int put_name(char *out, size_t size, uint32_t id)
@@ -281,7 +288,7 @@ int put_wait(char *out, size_t size, const waited &w)
     if (w.at) tt_code_name(w.at, at, sizeof at);
     return snprintf(out, size, "waited %.1f ms for %s%s%s", (double)(w.to - w.from) / MS, w.what, at[0] ? " at " : "", at);
 }
-/* What the threads did in the frame [from, to) that `who` presented: who woke the presenting thread from its last long wait,
+/* What the threads did in the frame [from, to) that `who` presented: who woke the presenting thread from its longest wait,
  * who woke that one, and so on, back to the thread that held the frame up; and the CPU time since the frame became late, of
  * those and of the three busiest */
 void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t to)
@@ -318,7 +325,7 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
         }
     }
     size_t n = 0;
-    auto room = [&] { return n + 200 < size; };
+    auto room = [&] { return n + 256 < size;   /* (an entry can need 210) */ };
     for (unsigned i = 0; i < chained && room(); i++) {
         n += (size_t)snprintf(out + n, size - n, i ? ", woken by " : "thread ");
         n += (size_t)put_name(out + n, size - n, t[i].tid);
@@ -479,7 +486,8 @@ __attribute__((noinline)) void note_wait(const void *word, const char *what, uin
     }
     uint64_t by = __atomic_load_n(&wakers[(uintptr_t)word / 4 % SLOTS], __ATOMIC_RELAXED);
     uint32_t id = tid();
-    waited &w = waits[id % SLOTS];
+    static __thread unsigned nth;
+    waited &w = waits[id % SLOTS][nth++ % std::size(waits[0])];
     __atomic_store_n(&w.tid, 0, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     w.by = woken && (uint32_t)(by >> 32) == (uint32_t)(uintptr_t)word ? (uint32_t)by : 0;
