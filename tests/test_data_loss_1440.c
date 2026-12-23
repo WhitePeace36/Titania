@@ -365,6 +365,33 @@ static const char *keys_look(const WCHAR *base, const WCHAR *const *names, int n
 /* ================================================================== atl */
 #define EXC 0x80020009
 typedef HRESULT (WINAPI *run_t)(void *, const WCHAR *);
+/* a class as the ATL wizards write it: the {GUID} without quotes, with a tab or a line behind it, and as a value */
+static BOOL value_is(const WCHAR *key, const WCHAR *name, const WCHAR *want)
+{
+    WCHAR v[80]; DWORD cb = sizeof v; HKEY k; BOOL ok; if (RegOpenKeyExW(HKEY_CLASSES_ROOT, key, 0, KEY_READ, &k)) return FALSE;
+    ok = !RegQueryValueExW(k, name, NULL, NULL, (BYTE *)v, &cb) && !wcscmp(v, want); RegCloseKey(k); return ok;
+}
+static void wizard(void **vt, void *r)
+{
+#define CLS L"{00001440-0000-0000-0000-0000000000A1}"
+#define LIB L"{00001440-0000-0000-0000-0000000000A2}"
+    static const WCHAR s[] = L"HKCR\r\n{\r\n\tq1440.Class.1 = s 'Class'\r\n\t{\r\n\t\tCLSID = s '" CLS L"'\r\n\t}\r\n\tNoRemove CLSID\r\n\t{\r\n\t\tForceRemove " CLS L" = s 'Class'\r\n\t\t{\r\n"
+        L"\t\t\tProgID = s 'q1440.Class.1'\r\n\t\t\tForceRemove Programmable\r\n\t\t\tInprocServer32 = s 'q1440.dll'\r\n\t\t\t{\r\n\t\t\t\tval ThreadingModel = s 'Apartment'\r\n\t\t\t}\r\n"
+        L"\t\t\tval AppID = s " LIB L"\r\n\t\t\tTypeLib = s " LIB L"\r\n\t\t\t'Implemented Categories'\r\n\t\t\t{\r\n\t\t\t\t" LIB L"\r\n\t\t\t\t" CLS L"\t{ }\r\n\t\t\t}\r\n\t\t}\r\n\t}\r\n}\r\n";
+    static const WCHAR *const names[] = { L"CLSID\\{00001440-0000-0000-0000-000000000000}" }; HKEY k; HRESULT h;
+    keys_make(L"Software\\Classes\\", names, 1);
+    h = ((run_t)vt[9])(r, s);
+    CHECK(h == S_OK && value_is(L"CLSID\\" CLS, NULL, L"Class") && value_is(L"CLSID\\" CLS, L"AppID", LIB) && value_is(L"CLSID\\" CLS L"\\TypeLib", NULL, LIB) && value_is(L"CLSID\\" CLS L"\\InprocServer32", L"ThreadingModel", L"Apartment"),
+          "Register of a wizard's script = %08lx, or the class is not whole", (unsigned long)h);
+    h = RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS L"\\Implemented Categories\\" LIB, 0, KEY_READ, &k); if (!h) RegCloseKey(k);
+    CHECK(!h && !RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS L"\\Implemented Categories\\" CLS, 0, KEY_READ, &k) && !RegCloseKey(k), "a category of the class is missing");
+    h = ((run_t)vt[10])(r, s);
+    CHECK(h == S_OK && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS, 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"q1440.Class.1", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "Unregister of a wizard's script = %08lx, or the class is still there", (unsigned long)h);
+    CHECK(!strcmp(keys_look(L"Software\\Classes\\", names, 1), "1"), "the other class is gone");
+    /* the same {GUID} behind a path, and replaced; a block may still follow a name without a space */
+    HR(((run_t)vt[9])(r, L"HKCU{ NoRemove Software{ q1440w{ {%Q%} = s {a} val x = d 1 } } }"), S_OK); { WCHAR v[8] = L""; DWORD cb = sizeof v; CHECK(!RegGetValueW(HKEY_CURRENT_USER, L"Software\\q1440w\\{guid}", NULL, RRF_RT_REG_SZ, NULL, v, &cb) && !wcscmp(v, L"{a}"), "{%%Q%%} = s {a}: no key, or \"%ls\"", v); }
+    HR(((run_t)vt[10])(r, L"HKCU{ NoRemove Software{ q1440w{ {%Q%} = s {a} val x = d 1 } } }"), S_OK); CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\q1440w", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "q1440w is still there");
+}
 static void atl(void)
 {
     static const GUID cls = { 0x44EC053A, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } }, iid = { 0x44EC053B, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } };
@@ -400,6 +427,7 @@ static void atl(void)
     if (!r) return;
     void **vt = *(void ***)r;
     HR(((HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *))vt[3])(r, L"P", L""), S_OK);   /* AddReplacement */
+    HR(((HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *))vt[3])(r, L"Q", L"guid"), S_OK);
     for (root = 0; root < 2; root++) for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (u = 0; u < 2; u++) {
         const WCHAR *base = root ? L"Software\\Classes\\" : L""; WCHAR s[300]; const char *want = u ? c[i].after_unreg : c[i].after_reg; HRESULT hw = u ? c[i].unreg : c[i].reg;
         keys_make(base, names, 5);
@@ -410,6 +438,7 @@ static void atl(void)
     }
     /* unregistering skips a Delete whose key is not there, as before (question 246: Windows' answer is not recorded) */
     HR(((run_t)vt[10])(r, L"HKCU { Delete q1440missing NoRemove Software { Delete q1440missing } NoRemove q1440missing { Delete 'c' } q1440mine }"), S_OK);
+    wizard(vt, r);
     /* a script in a file can have a NUL in a name; the registry functions end the name there */
     static const char nul[][64] = { "HKCU { ForceRemove '\0' { } }", "HKCU { ForceRemove 'q1440x\0y' { } }", "HKCU { Delete 'q1440x\0y' }", "HKCU { '\0' }" };
     WCHAR rgs[MAX_PATH]; GetTempPathW(MAX_PATH - 16, rgs); wcscat(rgs, L"q1440.rgs");

@@ -502,13 +502,15 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         }
         bool eof() { skip_ws(); return pos >= src.size(); }
         bool peek_char(char c) { skip_ws(); return pos < src.size() && src[pos] == c; }
+        /* a { begins a block only before white space or the end; else a name does: {GUID} without quotes, as the ATL wizards write it */
+        bool at_block() const { return pos < src.size() && src[pos] == '{' && (pos + 1 == src.size() || (unsigned char)src[pos + 1] <= ' '); }
 
         bool read_token(std::string &tok)
         {
             skip_ws();
             tok.clear();
             if (pos >= src.size()) return false;
-            if (src[pos] == '{' || src[pos] == '}' || src[pos] == '=') {
+            if (at_block() || src[pos] == '}' || src[pos] == '=') {
                 tok.push_back(src[pos++]);
                 return true;
             }
@@ -533,8 +535,11 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 tok = reg->expand_tokens(tok);
                 return true;
             }
+            bool braces = false;   /* inside {GUID}: its } ends no block */
             while (pos < src.size() && (unsigned char)src[pos] > ' ' &&
-                   src[pos] != '{' && src[pos] != '}' && src[pos] != '=') {
+                   (braces || (!at_block() && src[pos] != '}' && src[pos] != '='))) {
+                if (src[pos] == '{') braces = true;
+                else if (src[pos] == '}') braces = false;
                 tok.push_back(src[pos++]);
             }
             tok = reg->expand_tokens(tok);
@@ -652,7 +657,8 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 }
 
                 /* Optional nested block { ... } */
-                if (peek_char('{')) {
+                skip_ws();
+                if (at_block()) {
                     std::string brace;
                     read_token(brace);
                     HRESULT hr = parse_block(sub, depth + 1);
