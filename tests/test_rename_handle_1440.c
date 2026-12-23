@@ -5,8 +5,9 @@
  * in the counted name is an error (bug: "there<NUL>ev" replaced the file "there").
  * Recorded on Windows 11 26100, x64 = x86: sweep205 rename.* (names: part BN of RUN16-ANSWERS.md), sweep194 rename.* (nul_places and
  * counted: part BG; its bare names ran with the current directory on another drive, 0/17, that they succeed on one drive follows from sweep205),
- * sweep116 devnames.*.FileRenameInfo (devices). Not recorded: edge, our own promise for a name without an end, and everything from streams on:
- * streams, letter_case (question 235), other_letters, streams_stay, transacted, replace_far. They say what must hold in any case: no file is lost.
+ * sweep116 devnames.*.FileRenameInfo (devices), sweep215 setname.*, stream.*, names.*, letters.* and selfdel.* (streams, stream_names, letter_case,
+ * delete_itself: part AB of RUN17-ANSWERS.md). Not recorded: edge, our own promise for a name without an end, "1:x", the classes -4 to -6, other_letters,
+ * streams_stay, transacted, replace_far. They say what must hold in any case: no file is lost.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -211,14 +212,15 @@ static void devices(void)
     }
 }
 /* one rename or link of D\\old (from) to t: SetFileInformationByHandle for the classes 3 and 22, else NtSetInformationFile; below 0: MoveFileEx, CreateHardLink,
- * ReplaceFile with t as the backup, MoveFileTransacted and the commit, mmioRename, CreateSymbolicLink. TRUE: the call reports success */
+ * ReplaceFile with t as the backup, MoveFileTransacted and the commit, mmioRename, CreateSymbolicLink, ReplaceFile with t as the replaced file. TRUE: the call reports success */
 static const WCHAR *from = L"old";
+static ULONG how = 1; static HANDLE root;   /* the flags and the RootDirectory of the classes above 0 */
 static BOOL change(HANDLE h, int cls, const WCHAR *t, const char **api, DWORD *err)
 {
-    static const char *const an[] = { "MoveFileEx", "CreateHardLink", "ReplaceFile with a backup", "MoveFileTransacted", "mmioRename", "CreateSymbolicLink" };
+    static const char *const an[] = { "MoveFileEx", "CreateHardLink", "ReplaceFile with a backup", "MoveFileTransacted", "mmioRename", "CreateSymbolicLink", "ReplaceFile" };
     IOSB io; LONG st;
     memset(B, 0, sizeof B);
-    R->Flags = 1; R->Length = (ULONG)wcslen(t) * 2; wcscpy(R->Name, t);
+    R->Flags = how; R->Root = root; R->Length = (ULONG)wcslen(t) * 2; wcscpy(R->Name, t);
     SetLastError(0);
     if (cls < 0) {
         const WCHAR *old = in(D, from);
@@ -232,7 +234,7 @@ static BOOL change(HANDLE h, int cls, const WCHAR *t, const char **api, DWORD *e
         }
         if (cls == -5) return !(*err = pMmioRename(old, t, NULL, 0));
         if (cls == -6) { BOOL r = CreateSymbolicLinkW(t, old, 2 /* ALLOW_UNPRIVILEGED_CREATE */); *err = GetLastError(); return r; }
-        BOOL r = cls == -1 ? MoveFileExW(old, t, MOVEFILE_REPLACE_EXISTING) : cls == -2 ? CreateHardLinkW(t, old, NULL) : ReplaceFileW(old, in(D, L"there"), t, 0, NULL, NULL);
+        BOOL r = cls == -1 ? MoveFileExW(old, t, MOVEFILE_REPLACE_EXISTING) : cls == -2 ? CreateHardLinkW(t, old, NULL) : cls == -7 ? ReplaceFileW(t, old, NULL, 0, NULL, NULL) : ReplaceFileW(old, in(D, L"there"), t, 0, NULL, NULL);
         *err = GetLastError();
         return r;
     }
@@ -241,21 +243,31 @@ static BOOL change(HANDLE h, int cls, const WCHAR *t, const char **api, DWORD *e
     st = pNtSet(h, &io, B, NAME_AT + R->Length, cls); *err = (DWORD)st;
     return st >= 0;
 }
-/* A stream is no new name for a file (bug, DATA LOSS: "there:x" reported success and the whole file became a stream of "there", ":x" a host
- * file that no name reaches). What Windows answers is question 235, for ":x" on the stream of the handle too: until then the call
- * fails and nothing changes. */
+static BOOL nt_class(int cls) { return cls == 10 || cls == 65 || cls == 11 || cls == 72; }
+/* A stream is no new name for a file (bug, DATA LOSS: "there:x" reported success and the whole file became a stream of "there"). The error is
+ * the recorded one (setname.*, names.*). Windows replaces "there::$DATA" halfway: 1177, and "there" has a name like 337da; here it keeps its name. */
+static DWORD refusal(int cls, int full, const WCHAR *n)
+{
+    if (!wcscmp(n, L"1:x") || (cls <= -4 && cls >= -6)) return 0;   /* not recorded */
+    if (cls != -7) return nt_class(cls) ? (DWORD)INVALID_NAME : cls == -3 ? 1175 : !full && cls < 0 && !wcscmp(n, L"::$DATA") ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_NAME;
+    if (*n == ':' || wcschr(n, '?')) return !full && !wcscmp(n, L"::$DATA") ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_NAME;
+    if (!full) return ERROR_FILE_NOT_FOUND;   /* the current directory is E, where neither is */
+    return wcscmp(n, L"there::$DATA") ? wcscmp(n, L"old::$DATA") ? ERROR_FILE_NOT_FOUND : ERROR_SHARING_VIOLATION : 1177;
+}
 static void streams(int cls)
 {
-    static const WCHAR *const n[] = { L"there:x", L"old:x", L"new:x", L"there:x:$DATA", L"there::$DATA", L"new::$DATA", L":x", L"n?w", L"1:x" };   /* n?w: sweep113 rename.*.bad_character; 1:x is no drive */
-    for (int full = 0; full < 2; full++) for (int i = 0; i < 9; i++) {
+    static const WCHAR *const n[] = { L"there:x", L"old:x", L"new:x", L"there:x:$DATA", L"there::$DATA", L"new::$DATA", L":x", L"n?w", L"1:x", L"old::$DATA", L"::$DATA" };   /* 1:x is no drive */
+    for (int full = 0; full < 2; full++) for (int i = 0; i < 11; i++) {
+        if (!full && *n[i] == ':' && (cls == 3 || cls == 22 || cls == 10 || cls == 65)) continue;   /* the stream of the handle: stream_names */
         const char *api; DWORD err; WCHAR t[MAX_PATH + 8] = L""; HANDLE h = cls < 0 ? (CloseHandle(fresh(GENERIC_READ)), NULL) : fresh(DELETE | GENERIC_READ | FILE_WRITE_ATTRIBUTES);
         put(in(D, L"there"), "there text");
-        if (full) _snwprintf(t, MAX_PATH, cls == 10 || cls == 65 || cls == 11 || cls == 72 ? L"\\??\\%ls\\" : L"%ls\\", D);
+        if (full) _snwprintf(t, MAX_PATH, nt_class(cls) ? L"\\??\\%ls\\" : L"%ls\\", D);
         wcscat(t, n[i]);
+        const DWORD want = refusal(cls, full, n[i]);
         BOOL r = change(h, cls, t, &api, &err);
         if (h) CloseHandle(h);
         const char *d = list(D, FALSE), *e = list(E, FALSE);
-        CHECK(!r && err && !strcmp(d, " old there") && !*e, "%s, class %d, %s\"%ls\": success %d (%lX), \"%s\", \"%s\"", api, cls, full ? "full path, " : "", n[i], r, err, d, e);
+        CHECK(!r && err && (!want || err == want) && !strcmp(d, " old there") && !*e, "%s, class %d, %s\"%ls\": success %d (%lX, Windows %lX), \"%s\", \"%s\"", api, cls, full ? "full path, " : "", n[i], r, err, want, d, e);
         CHECK(holds(in(D, L"old"), "old text") && holds(in(D, L"there"), "there text"), "%s, class %d, \"%ls\"", api, cls, n[i]);
         for (int k = 0; k < 8; k++) {
             const WCHAR *s = in(k & 1 ? E : D, k < 2 ? L"there:x" : k < 4 ? L"old:x" : k < 6 ? L"new:x" : L"1:x");
@@ -264,6 +276,121 @@ static void streams(int cls)
             DeleteFileW(s);
         }
     }
+}
+/* A name that begins with a colon is the new name of the stream of the handle (setname.-x, setname.--DATA; bug: refused): all of "old" is in old:x
+ * then and "old" is empty. A stream takes no other names, it never leaves its file (stream.*; bug: "new" made a file of it). */
+static void stream_names(int cls)
+{
+    static const struct { BOOL stream; const WCHAR *n; int ok; DWORD err; } c[] = {   /* ok 1: moved, 2: nothing changes; err: when it exists and is not replaced */
+        { FALSE, L":x", 1, 0 }, { FALSE, L":x:$DATA", 1, 0 }, { FALSE, L"::$DATA", 2, 0 }, { FALSE, L"there:x", 0, ERROR_INVALID_NAME },
+        { TRUE, L":t", 1, 0 }, { TRUE, L":s", 2, 0 }, { TRUE, L"::$DATA", 0, ERROR_ALREADY_EXISTS }, { TRUE, L"old:t", 0, 0 }, { TRUE, L"there:t", 0, 0 }, { TRUE, L"new", 0, 0 } };
+    const BOOL nt = nt_class(cls), link = cls == 11 || cls == 72;
+    for (int form = 0; form < 3; form++) for (int fl = 0; fl < (cls == 22 || cls == 65 || cls == 72 ? 4 : 2); fl++) for (int i = 0; i < 10; i++) {   /* form 1: a full path, 2: below a RootDirectory */
+        if (fl == 2 || (form == 2 && !nt) || (form == 1 && !c[i].stream)) continue;   /* (full paths of a file: streams) */
+        const char *api; DWORD err; WCHAR t[MAX_PATH + 8] = L"";
+        const BOOL colon = *c[i].n == ':'; const int ok = form || link ? 0 : c[i].ok;
+        CloseHandle(fresh(GENERIC_READ));
+        put(in(D, L"there"), "there text"); if (c[i].stream) put(in(D, L"old:s"), "stream text");
+        CHECK(SetFileAttributesW(in(D, L"old"), FILE_ATTRIBUTE_HIDDEN), "%lu", GetLastError());
+        HANDLE h = CreateFileW(in(D, c[i].stream ? L"old:s" : L"old"), DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "%lu", GetLastError());
+        if (form == 1) _snwprintf(t, MAX_PATH, nt ? L"\\??\\%ls\\%ls" : L"%ls\\%ls", D, colon ? L"old" : L"");
+        wcscat(t, c[i].n);
+        if (form == 2) root = CreateFileW(D, GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        how = (ULONG)fl;
+        DWORD want = c[i].stream ? (!form && !link && !fl && c[i].err ? c[i].err : ERROR_INVALID_PARAMETER) : form == 2 && colon ? ERROR_INVALID_PARAMETER : ERROR_INVALID_NAME;
+        if (nt) want = want == ERROR_INVALID_PARAMETER ? 0xC000000D : want == ERROR_ALREADY_EXISTS ? 0xC0000035 : (DWORD)INVALID_NAME;
+        BOOL r = change(h, cls, t, &api, &err);
+        how = 1; if (root) CloseHandle(root);
+        root = NULL;
+        CloseHandle(h);
+        const char *d = list(D, FALSE), *e = list(E, FALSE), *o = c[i].stream ? "stream text" : "old text";
+        CHECK(r == !!ok && (ok || err == want) && !strcmp(d, " old there") && !*e, "%s, class %d, flags %d, form %d, %s\"%ls\": success %d (%lX, Windows %lX), \"%s\", \"%s\"", api, cls, fl, form, c[i].stream ? "a stream to " : "", c[i].n, r, err, ok ? 0 : want, d, e);
+        const BOOL moved = ok == 1;
+        CHECK(holds(in(D, L"old"), moved && !c[i].stream ? "" : "old text") && holds(in(D, L"there"), "there text") && holds(in(D, L"old:s"), "stream text") == (c[i].stream && !moved) &&
+              holds(in(D, c[i].stream ? L"old:t" : L"old:x"), o) == moved, "%s, class %d, flags %d, form %d, %s\"%ls\": a file is not what it was", api, cls, fl, form, c[i].stream ? "a stream to " : "", c[i].n);
+        CHECK(GetFileAttributesW(in(D, L"old")) & FILE_ATTRIBUTE_HIDDEN);
+        CHECK(GetFileAttributesW(in(D, L"there:t")) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(in(D, L"there:x")) == INVALID_FILE_ATTRIBUTES);
+    }
+    /* not recorded: names that no stream has, and a stream that is there; all stay */
+    static const WCHAR *const bad[] = { L":", L"::", L":a\\b", L":a/b", L":..\\x", L":a:b", L":a:$INDEX_ALLOCATION", L"::$INDEX_ALLOCATION", L":a:$DATA:b", L":a?b" };
+    for (int i = 0; i < 20 && !link; i++) {
+        const char *api; DWORD err; CloseHandle(fresh(GENERIC_READ));
+        put(in(D, L"old:s"), "stream text");
+        HANDLE h = CreateFileW(in(D, i & 1 ? L"old:s" : L"old"), DELETE | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, 0, NULL);
+        BOOL r = change(h, cls, bad[i / 2], &api, &err);
+        CloseHandle(h);
+        const char *d = list(D, FALSE);
+        CHECK(!r && !strcmp(d, " old") && holds(in(D, L"old"), "old text") && holds(in(D, L"old:s"), "stream text"), "%s, class %d, \"%ls\": success %d (%lX), \"%s\"", api, cls, bad[i / 2], r, err, d);
+    }
+    for (int s = 0; s < 2 && !link; s++) {
+        const char *api; DWORD err; CloseHandle(fresh(GENERIC_READ));
+        put(in(D, L"old:s"), "stream text"); put(in(D, L"old:x"), "x text");
+        HANDLE h = CreateFileW(in(D, s ? L"old:s" : L"old"), DELETE | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, 0, NULL);
+        BOOL r = change(h, cls, L":X", &api, &err);
+        CloseHandle(h);
+        CHECK(!r && holds(in(D, L"old"), "old text") && holds(in(D, L"old:s"), "stream text") && holds(in(D, L"old:x"), "x text"), "%s, class %d: success %d (%lX)", api, cls, r, err);
+    }
+}
+/* ReplaceFile over a stream that is there: 87 (names.there-x.*.ReplaceFileW.replaced.there-x_exists) */
+static void replace_stream(void)
+{
+    CloseHandle(fresh(GENERIC_READ));
+    put(in(D, L"there"), "there text"); put(in(D, L"there:x"), "x text");
+    BOOL r = ReplaceFileW(in(D, L"there:x"), in(D, L"old"), NULL, 0, NULL, NULL); DWORD e = GetLastError();
+    CHECK(!r && e == ERROR_INVALID_PARAMETER && holds(in(D, L"old"), "old text") && holds(in(D, L"there:x"), "x text") && holds(in(D, L"there"), "there text"), "%d (%lu)", r, e);
+}
+/* How a program deletes itself (selfdel.*): it renames its file to ":x", opens it again and marks it with DELETE | POSIX_SEMANTICS (bug: the rename
+ * was refused). Without the rename, or without POSIX_SEMANTICS, a running program is not deleted. A file that does not run goes in any way. */
+static BOOL dispose(const WCHAR *p, int d, DWORD *err)
+{
+    BYTE yes = 1; ULONG fl = d == 1 ? 1 : 3;
+    HANDLE h = CreateFileW(p, DELETE | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "%ls: %lu", p, GetLastError());
+    BOOL r = d ? SetFileInformationByHandle(h, 21, &fl, 4) : SetFileInformationByHandle(h, FileDispositionInfo, &yes, 1);
+    *err = GetLastError();
+    CloseHandle(h);
+    return r;
+}
+static BOOL to_stream(const WCHAR *p, int cls, ULONG flags, DWORD *err)
+{
+    const char *api;
+    HANDLE h = CreateFileW(p, DELETE | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    how = flags;
+    BOOL r = change(h, cls, L":x", &api, err);
+    how = 1;
+    CloseHandle(h);
+    return r;
+}
+static void delete_itself(void)
+{
+    DWORD err = 0; WCHAR own[MAX_PATH], cmd[MAX_PATH + 40], ev[40]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    for (int d = 0; d < 3; d++) for (int v = 0; v < 4; v++) {   /* 3: no rename */
+        CloseHandle(fresh(GENERIC_READ));
+        CHECK(v == 3 || to_stream(in(D, L"old"), v ? 22 : 3, v == 2 ? 3 : (ULONG)v, &err), "%lu", err);
+        CHECK(dispose(in(D, L"old"), d, &err) && !*list(D, FALSE), "disposition %d, rename %d: %lu, \"%s\"", d, v, err, list(D, FALSE));
+        put(in(D, L"old"), "old text");
+        CHECK(GetFileAttributesW(in(D, L"old:x")) == INVALID_FILE_ATTRIBUTES, "disposition %d, rename %d: the stream is still there", d, v);
+    }
+    list(D, TRUE);
+    GetModuleFileNameW(NULL, own, MAX_PATH);
+    _snwprintf(ev, 40, L"rh1440_%lu", GetCurrentProcessId());
+    HANDLE runs = CreateEventW(NULL, FALSE, FALSE, ev);
+    const WCHAR *self = in(D, L"self.exe") + 4;
+    CHECK(CopyFileW(own, self, FALSE), "%lu", GetLastError());
+    _snwprintf(cmd, MAX_PATH + 40, L"\"%ls\" runs %ls", self, ev);
+    BOOL started = CreateProcessW(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(started && !WaitForSingleObject(runs, 10000), "%lu", GetLastError());
+    if (!started) return;
+    for (int d = 0; d < 3; d++) CHECK(!dispose(self, d, &err) && err == ERROR_ACCESS_DENIED, "a running program, disposition %d: %lu", d, err);
+    CHECK(to_stream(self, 3, 0, &err), "%lu", err);
+    CHECK(holds(self, "") && GetFileAttributesW(in(D, L"self.exe:x")) != INVALID_FILE_ATTRIBUTES);
+    for (int d = 0; d < 2; d++) CHECK(!dispose(self, d, &err) && err == ERROR_ACCESS_DENIED && !strcmp(list(D, FALSE), " self.exe"), "a renamed running program, disposition %d: %lu, \"%s\"", d, err, list(D, FALSE));
+    CHECK(dispose(self, 2, &err) && !*list(D, FALSE), "%lu, \"%s\"", err, list(D, FALSE));
+    CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+    TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(runs);
+    CHECK(!*list(D, FALSE), "\"%s\"", list(D, FALSE));
 }
 /* A new name that differs in its case only is a new name (bug: success, and the file kept its old one), and one that replaces a file is
  * there as it was written; both as MoveFileEx, which is the same call on Windows. */
@@ -332,6 +459,25 @@ static void streams_stay(int cls)
     put(in(D, L"old"), "old text");
     CHECK(GetFileAttributesW(in(D, L"old:s")) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(in(D, L"old:\u00c4")) == INVALID_FILE_ATTRIBUTES, "%s, class %d: a new file has the streams of a deleted one", api, cls);
 }
+/* A stream is in no listing, also not when its file is deleted while the folder is read (bug: FindNextFile gave "old:s" then, the directory classes always).
+ * The file is replaced after the stream was made, so it is the one that a host folder in order of time lists first. */
+static void listing(void)
+{
+    static union { FILE_ID_BOTH_DIR_INFO i; BYTE b[4000]; } u; char s[200] = ""; WIN32_FIND_DATAW fd;
+    CloseHandle(fresh(GENERIC_READ));
+    put(in(D, L"old:s"), "stream text"); put(in(D, L"new"), "new text");
+    CHECK(MoveFileExW(in(D, L"new"), in(D, L"old"), MOVEFILE_REPLACE_EXISTING), "%lu", GetLastError());
+    HANDLE h = CreateFileW(D, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    while (GetFileInformationByHandleEx(h, FileIdBothDirectoryInfo, &u, sizeof u))
+        for (FILE_ID_BOTH_DIR_INFO *i = &u.i;; i = (void *)((BYTE *)i + i->NextEntryOffset)) { snprintf(s + strlen(s), sizeof s - strlen(s), " %.*ls", (int)(i->FileNameLength / 2), i->FileName); if (!i->NextEntryOffset) break; }
+    CloseHandle(h);
+    CHECK(!strcmp(s, " . .. old"), "\"%s\"", s);
+    *s = 0;
+    h = FindFirstFileW(in(D, L"*"), &fd);
+    do { snprintf(s + strlen(s), sizeof s - strlen(s), " %.30ls", fd.cFileName); DeleteFileW(in(D, L"old")); } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    CHECK(!strchr(s, ':'), "\"%s\"", s);
+}
 static BOOL other_puts(const WCHAR *p)   /* another program: Windows does not let it have the name (question 215) */
 {
     WCHAR own[MAX_PATH], cmd[MAX_PATH * 3]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 }; DWORD e = 1;
@@ -379,6 +525,7 @@ static void replace_far(void)
 int main(int argc, char **argv)   /* argument: the folder to work in instead of the temporary one (rename_casefold.sh) */
 {
     WCHAR tmp[MAX_PATH], base[MAX_PATH], cwd[MAX_PATH];
+    if (argc == 3 && !strcmp(argv[1], "runs")) { HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[2]); SetEvent(ev); Sleep(20000); return 0; }   /* delete_itself */
     if (argc == 3 && !strcmp(argv[1], "put")) {   /* other_puts */
         HANDLE f = CreateFileA(argv[2], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); DWORD n;
         return f == INVALID_HANDLE_VALUE || !WriteFile(f, "late text", 9, &n, NULL) || !CloseHandle(f);
@@ -397,14 +544,18 @@ int main(int argc, char **argv)   /* argument: the folder to work in instead of 
     for (int cls = FileRenameInfo; cls <= 22; cls += 22 - FileRenameInfo) { names(cls); nul_places(cls); edge(cls); both_files(cls); }   /* 22: FileRenameInfoEx */
     counted(10); counted(65); counted(11);
     devices();
-    static const int all[] = { 3, 22, 10, 65, 11, 72, -1, -2, -3, -4, -5, -6 };
-    for (int i = 0; i < 12; i++) streams(all[i]);
+    static const int all[] = { 3, 22, 10, 65, 11, 72, -1, -2, -3, -4, -5, -6, -7 };
+    for (int i = 0; i < 13; i++) streams(all[i]);
+    for (int i = 0; i < 6; i++) stream_names(all[i]);
+    replace_stream();
+    delete_itself();
     CHECK(SetCurrentDirectoryW(D));   /* a bare name means the same folder for both calls */
     for (int i = 0; i < 4; i++) letter_case(all[i]);
     letter_case(-1); letter_case(-4); letter_case(-5);
     for (int i = 0; i < 7; i++) other_letters(all[i]);
     other_letters(-4);
     streams_stay(3); streams_stay(10); streams_stay(-1); streams_stay(-4);
+    listing();
     transacted();
     replace_far();
     SetCurrentDirectoryW(cwd);

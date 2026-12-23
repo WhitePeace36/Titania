@@ -5,6 +5,7 @@
 #include "nls.h"
 #include "util/dos_wild.h"
 #include "util/host_move.h"
+#include "util/xattr_copy.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <unordered_map>
@@ -13,6 +14,8 @@
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
 extern bool tt_drive_root_path(const char *u);
+extern void tt_ci_cache_invalidate_dir(const char *unix_path);
+extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
 /* fn(path, stream) for each host file "<file>:<stream>" of the file base, until it returns true. A file keeps its streams when its name gets another
  * case (bug: only those with exactly its name were found), so the case does not count, unless another file has that very name. */
 template <class F> static void each_stream(const char *base, F fn)
@@ -243,13 +246,14 @@ static std::string as_written(const char *ux, const char *b)
     return std::string(ux, (size_t)(leaf - ux)).append(c, (size_t)(e - c));
 }
 /* A stream, in any spelling ("there:x", "there::$DATA"; "1:x" is no drive), is no new name for a file: the call succeeded and the whole file became
- * a stream of "there" (bug, DATA LOSS). The error code is not recorded (question 235). */
+ * a stream of "there" (bug, DATA LOSS). The errors: sweep215 names.*, setname.*. */
 DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix, std::string *name)
 {
     const char *c = strrchr(wpath, ':');
     if (c && !(c == wpath + 1 && isalpha((unsigned char)wpath[0])) && c[1] && !strpbrk(c, "\\/")) {   /* a colon in the last part that is not a drive's */
+        if (!strcasecmp(wpath, "::$DATA")) return ERROR_PATH_NOT_FOUND;
         DWORD e = tt_ads_resolve_unix(wpath, nullptr, nullptr, nullptr);
-        return e ? e : 123 /* ERROR_INVALID_NAME */;
+        return e && e != ERROR_FILE_NOT_FOUND ? e : 123 /* ERROR_INVALID_NAME */;
     }
     if (DWORD e = tt_ads_resolve_unix(wpath, out_unix, nullptr, nullptr)) return e;
     if (name && out_unix && *out_unix) *name = as_written(*out_unix, wpath);
@@ -274,14 +278,78 @@ bool tt_ads_sidecar_ours(const char *path)
     size_t pl = tt_prefix ? strlen(tt_prefix) : 0;
     return pl && !strncmp(path, tt_prefix, pl) && (path[pl] == '/' || tt_prefix[pl - 1] == '/');
 }
-static void ads_unlink_children(const char *base_unix)
+bool tt_is_stream(const char *path)
+{
+    const char *sl = strrchr(path, '/'), *c = strchr(sl ? sl + 1 : path, ':');
+    return c && c[1] && tt_ads_sidecar_ours(path);
+}
+bool tt_any_stream(const char *base, bool (*fn)(const char *path))
+{
+    bool r = false;
+    each_stream(base, [&](const std::string &path, const char *) { return r = tt_ads_sidecar_ours(path.c_str()) && fn(path.c_str()); });
+    return r;
+}
+/* The data of src goes to the new stream "to", and src stays as an empty file with its attributes. The empty file is complete, under the name of the
+ * stream, before the two change places: src is never missing. shortcut: the empty file has another file id, and another hard link
+ * of src keeps the data; NTFS keeps the id and changes the file for all its names. */
+static int main_to_stream(const char *src, const struct stat &st, const char *to)
+{
+    int in = open(src, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return -1;
+    int e = 0, out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) { e = errno; close(in); errno = e; return -1; }
+    const struct timespec ts[2] = { st.st_atim, st.st_mtim };
+    tt_copy_xattrs(in, out);
+    fsetxattr(out, TT_STREAMS_XATTR, "1", 1, 0);
+    const bool ro = !(st.st_mode & S_IWUSR);   /* no attribute can be set on a read-only file */
+    if (ro) fchmod(in, st.st_mode | S_IWUSR);
+    fsetxattr(in, "user.titania.ads", "1", 1, 0);
+    if (ro) fchmod(in, st.st_mode);
+    std::string kept;
+    if (fchmod(out, st.st_mode & 07777) || futimens(out, ts) || tt_exchange(AT_FDCWD, src, AT_FDCWD, to, kept)) e = errno;
+    else if (kept != src && tt_move_noreplace(AT_FDCWD, kept.c_str(), AT_FDCWD, src)) {   /* (no RENAME_EXCHANGE) */
+        e = errno;
+        if (tt_move_noreplace(AT_FDCWD, to, AT_FDCWD, src)) tt_log("rename: %s left as %s (%s)\n", src, to, strerror(errno));
+        to = kept.c_str();
+    }
+    if (e) { fremovexattr(in, "user.titania.ads"); unlink(to); }
+    close(in); close(out);
+    errno = e;
+    return e ? -1 : 0;
+}
+/* As recorded (sweep215 setname.*, stream.*). Onto a stream that is there: only "::$DATA" is recorded, the others answer like it. */
+NTSTATUS tt_rename_to_stream(const char *src, tt_object *o, const char *s, ULONG flags, std::string *name)
+{
+    const NTSTATUS taken = (NTSTATUS)(flags & 1 ? 0xC000000D /* INVALID_PARAMETER */ : 0xC0000035 /* OBJECT_NAME_COLLISION */);
+    const bool stream = tt_is_stream(src);
+    const char *sl = strrchr(src, '/'), *c = stream ? strchr(sl ? sl + 1 : src, ':') : src + strlen(src);
+    const std::string base(src, (size_t)(c - src)), to = base + std::string(s, 1 + strcspn(s + 1, ":"));
+    struct stat st, there;
+    tt::Malloc<char> w(tt_unix_to_win(base.c_str()));
+    char *ux = nullptr;
+    bool named = false;
+    if (lstat(src, &st) || !w) return (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */;
+    if (!S_ISREG(st.st_mode)) return (NTSTATUS)0xC000000D;   /* a folder has no main stream */
+    if (strpbrk(s, "\\/") || tt_ads_resolve_unix((std::string(w) + s).c_str(), &ux, nullptr, &named)) return (NTSTATUS)0xC0000033 /* OBJECT_NAME_INVALID */;
+    const bool exists = !lstat(ux, &there);
+    free(ux);
+    *name = src;
+    if (!named) return stream ? taken : 0;   /* "::$DATA" */
+    if (stream && !strcmp(src, to.c_str())) return 0;
+    if (!(stream && tt_name_eq(c, strlen(c), to.c_str() + base.size(), to.size() - base.size())) && exists) return taken;
+    if (stream) return tt_share_rename(src, o, to.c_str(), 0, name);
+    if (main_to_stream(src, st, to.c_str())) return errno == EEXIST ? taken : errno == ENOSPC || errno == EDQUOT ? (NTSTATUS)0xC000007F /* DISK_FULL */ : (NTSTATUS)0xC0000022 /* ACCESS_DENIED */;
+    *name = to;
+    tt_ci_cache_invalidate_dir(src);
+    return 0;
+}
+void tt_streams_unlink(const char *base_unix)
 {
     std::vector<std::string> victims;
     each_stream(base_unix, [&](const std::string &path, const char *) { victims.push_back(path); return false; });
     for (const auto &v : victims) {
         struct stat vst;
         if (lstat(v.c_str(), &vst) == 0 && S_ISREG(vst.st_mode) && tt_ads_sidecar_ours(v.c_str()) && !unlink(v.c_str())) {
-            extern void tt_ci_cache_invalidate_dir(const char *unix_path);
             tt_ci_cache_invalidate_dir(v.c_str());
         }
     }
@@ -313,7 +381,6 @@ bool tt_dir_is_empty(const char *path)
     closedir(d);
     return empty;
 }
-extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);
 /* DeleteFile and RemoveDirectory (share.cpp): a read-only file or a directory cannot be deleted
  * (ERROR_ACCESS_DENIED where unlink would succeed: it only needs a writable directory), an open
@@ -415,7 +482,7 @@ static BOOL u8_DeleteFile(LPCSTR p)
         return FALSE;
     }
     BOOL r = delete_path(p, u, false);
-    if (r && !is_ads) ads_unlink_children(u);
+    if (r && !is_ads) tt_streams_unlink(u);
     free(u);
     return r;
 }
@@ -715,7 +782,6 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
  * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
  * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
  * file systems. No new name: DeleteFile. */
-extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
 static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
 static std::string full_path_str(const char *in);
 static std::string pfr_make_nt_path(const char *p)
@@ -781,6 +847,20 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
+/* a stream as the replaced file (sweep215 names.*.ReplaceFileW.replaced). Windows fails halfway for "there::$DATA": 1177, and "there" is left
+ * under a temporary name; here it keeps its name. */
+static DWORD replaced_stream_error(LPCSTR replaced, LPCSTR replacement, DWORD e)
+{
+    char *d = nullptr, *s = nullptr;
+    bool named = false;
+    struct stat a, b;
+    if (e == 123 /* ERROR_INVALID_NAME */ && !tt_ads_resolve_unix(replaced, &d, nullptr, &named))
+        e = stat(d, &a) ? ERROR_FILE_NOT_FOUND : named ? ERROR_INVALID_PARAMETER
+          : !tt_ads_resolve_unix(replacement, &s, nullptr, nullptr) && !stat(s, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino ? 32 /* ERROR_SHARING_VIOLATION */
+          : ERROR_UNABLE_TO_MOVE_REPLACEMENT_2;
+    free(d); free(s);
+    return e;
+}
 /* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
  * the replacement takes its place. Both steps are renames, so the replace itself is atomic.
  * As Windows, both files stay open across the renames: the replaced one sharing everything, the
@@ -791,11 +871,9 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     (void)flags; (void)x; (void)y;
     if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
-    if (DWORD e = tt_new_name_resolve_unix(replaced, &ud)) { tt_set_last_error(e); return FALSE; }
+    if (DWORD e = tt_new_name_resolve_unix(replaced, &ud)) { tt_set_last_error(replaced_stream_error(replaced, replacement, e)); return FALSE; }
     if (DWORD e = tt_ads_resolve_unix(replacement, &us, nullptr, nullptr)) { free(ud); tt_set_last_error(e); return FALSE; }
-    if (backup) {
-        if (DWORD e = tt_new_name_resolve_unix(backup, &ub)) { free(ud); free(us); tt_set_last_error(e); return FALSE; }
-    }
+    const DWORD bad_backup = backup ? tt_new_name_resolve_unix(backup, &ub) : 0;
     BOOL ok = FALSE;
     HANDLE hd = INVALID_HANDLE_VALUE, hs = INVALID_HANDLE_VALUE;
     struct stat dst_st{};
@@ -803,6 +881,7 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if (S_ISDIR(dst_st.st_mode) || !(dst_st.st_mode & S_IWUSR)) tt_set_last_error(ERROR_ACCESS_DENIED);
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
+    else if (bad_backup) tt_set_last_error(bad_backup == ERROR_PATH_NOT_FOUND && strcasecmp(backup, "::$DATA") ? bad_backup : 1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);   /* sweep215 names.*.ReplaceFileW.backup */
     else if (ub && tt_host_move(ud, ub, true)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
     else if (tt_host_move(us, ud, true)) {   /* the replaced file gets its name back (bug: only the backup was left); 1177 says that it did not */
         tt_set_last_error(ub && tt_host_move(ub, ud, false) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT);
@@ -1781,6 +1860,17 @@ bool tt_dir_case_alias(const char *dir, const struct dirent *e)
     if (e->d_type == DT_UNKNOWN && (lstat(full, &st) || !S_ISLNK(st.st_mode))) return false;   /* no d_type (some FUSE, NFS) */
     return case_alias_target(full, e->d_name) && !stat(full, &st);   /* a dangling pair (Foo -> foo, foo -> Foo) stays */
 }
+/* An entry that no listing shows: a case alias; a stream of a file beside it, or of one that went while the folder was read and took it along (bug:
+ * a program that deletes what it lists got "old:s" after "old"; NtQueryDirectoryFile showed every stream) */
+bool tt_dir_hides(const char *dir, const struct dirent *e)
+{
+    if (const char *c = strchr(e->d_name, ':'); c && c > e->d_name && c[1] && (e->d_type == DT_REG || e->d_type == DT_UNKNOWN)) {
+        const std::string p = std::string(dir) + "/";
+        struct stat st;
+        if (!lstat((p + std::string(e->d_name, (size_t)(c - e->d_name))).c_str(), &st) || lstat((p + e->d_name).c_str(), &st)) return true;
+    }
+    return tt_dir_case_alias(dir, e);
+}
 /* true when names in the directory open as dfd compare exactly (byte for byte): a case-folding file system (FAT,
  * exFAT, SMB, FUSE of any kind) or a casefold (+F) ext4/f2fs directory also opens a name typed in another case,
  * so a literal-name lookup there would report the caller's casing instead of the on-disk one Windows shows */
@@ -2220,14 +2310,8 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
     bool hide_dots = is_drive_root_dir(o->u.find.dirpath);
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
         if (hide_dots && (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))) continue;
-        if (const char *col = strchr(de->d_name, ':'); col && col > de->d_name && col[1] &&
-            (de->d_type == DT_REG || de->d_type == DT_UNKNOWN)) {
-            std::string bpath = std::string(o->u.find.dirpath) + "/" + std::string(de->d_name, (size_t)(col - de->d_name));
-            struct stat bst;
-            if (lstat(bpath.c_str(), &bst) == 0) continue;   /* hide ADS sidecar from normal directory enumeration */
-        }
         if (!find_match_dos(o->u.find.dirpath, o->u.find.pattern, de->d_name)) continue;
-        if (tt_dir_case_alias(o->u.find.dirpath, de)) continue;
+        if (tt_dir_hides(o->u.find.dirpath, de)) continue;
         if (strchr(de->d_name, '\\')) continue;   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
         find_entry(o, de->d_name, de->d_type, name, n, st, m);
         return true;

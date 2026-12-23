@@ -3538,7 +3538,9 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
         static void *s_d2n;
         auto d2n = (NTSTATUS (WINAPI *)(const WCHAR *, UNICODE_STRING *, WCHAR **, void *))tt_cached_builtin(&s_d2n, "ntdll", "RtlDosPathNameToNtPathName_U_WithStatus");
         UNICODE_STRING un = {};
-        st = name.size() == 0x7FFF ? (NTSTATUS)0xC0000106 /* NAME_TOO_LONG */ : d2n((const WCHAR *)name.c_str(), &un, nullptr, nullptr);
+        const bool stream = name[0] == u':';   /* ":x": the new name of the handle's stream, no path (sweep215 setname.-x) */
+        if (stream) { un.Buffer = (WCHAR *)name.data(); un.Length = (USHORT)(name.size() * 2); }
+        st = name.size() == 0x7FFF ? (NTSTATUS)0xC0000106 /* NAME_TOO_LONG */ : stream ? 0 : d2n((const WCHAR *)name.c_str(), &un, nullptr, nullptr);
         if (st) { set_file_err(nt_error(st), st); return FALSE; }
         /* the counted form. The name is absolute now, so NtSetInformationFile refuses a RootDirectory (87), as on Windows */
         const size_t rsz = at + un.Length + 2;
@@ -3550,7 +3552,7 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
             *(DWORD *)(ri + 2 * P) = un.Length;
             memcpy(ri + at, un.Buffer, un.Length);
         }
-        tt_heap_free(un.Buffer);
+        if (!stream) tt_heap_free(un.Buffer);
         if (!gio || !ri) { if (ri) tt_heap_free(ri); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         st = nt_sif ? tt_hooked_nt(nt_sif, h, gio.get(), ri, (ULONG)rsz, nt) : tt_nt_set_info_file_internal(h, gio.get(), ri, (ULONG)rsz, nt);
         tt_heap_free(ri);

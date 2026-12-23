@@ -9184,6 +9184,7 @@ src/file_path.cpp              ^test_rename_handle_1440\b
 src/share.cpp                  ^test_rename_handle_1440\b
 src/kernel32_ext.cpp           ^test_rename_handle_1440\b
 src/util/host_move.h           ^test_rename_handle_1440\b
+src/util/xattr_copy.h          ^(test_rename_handle_1440|msi|test_hunt6_sibs_p0_b1_1438)\b
 src/process_env.cpp            ^test_rename_handle_1440\b
 src/mmio.cpp                   ^test_rename_handle_1440\b
 src/kernel32_p3_ext.cpp        ^test_rename_handle_1440\b

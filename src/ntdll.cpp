@@ -2239,6 +2239,17 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (nl) memcpy(n.data(), b + hdr, nl);
         if (n.find(u'\0') != std::u16string::npos) return io->Status = ST_OBJECT_NAME_INVALID;   /* sweep194 rename.* (bug: "there<NUL>ev" replaced the file "there") */
         HANDLE root = NULL; memcpy(&root, b + P, sizeof root);
+        const bool link = cls == 11 || cls == 72;   /* FileLinkInformation(Ex): another name, the handle stays where it is */
+        std::string name;
+        const bool stream = tt_is_stream(src.c_str());
+        if (stream || n[0] == u':') {   /* the name of a stream, which never leaves its file (sweep215 setname.*, stream.*; bug: "new" made a file of it) */
+            if (root || (stream && (link || n[0] != u':'))) return io->Status = ST_INVALID_PARAMETER;
+            if (link) return io->Status = ST_OBJECT_NAME_INVALID;
+            if (NTSTATUS_ s = tt_rename_to_stream(src.c_str(), o.get(), utf8(n).c_str(), flags, &name)) return io->Status = s;
+            tt_tx_stage_gone(nullptr, src.c_str(), 1, true);
+            tt_file_path_set(o.get(), strdup(name.c_str()));
+            break;
+        }
         char *ux = nullptr;
         std::u16string dst;
         if (!root && !n.empty() && n[0] != u'\\') {   /* a relative name without a root: the file's own directory */
@@ -2282,11 +2293,9 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                 return io->Status = port ? ST_OBJECT_NAME_NOT_FOUND : con || volume ? ST_INVALID_PARAMETER : other ? (NTSTATUS_)0xC00000D4 /* STATUS_NOT_SAME_DEVICE */ : ST_OBJECT_PATH_NOT_FOUND;
             }
         }
-        std::string name;
         if (DWORD e = tt_new_name_resolve_unix(utf8(dst).c_str(), &ux, &name)) return io->Status = win32_to_status(e);
         extern NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *name);   /* share.cpp */
         extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
-        const bool link = cls == 11 || cls == 72;   /* FileLinkInformation(Ex): another name, the handle stays where it is */
         NTSTATUS_ s = link ? tt_share_link(o.get(), ux, flags, &name) : tt_share_rename(src.c_str(), o.get(), ux, flags, &name);
         free(ux);
         if (link || s) return io->Status = s;
@@ -2584,9 +2593,9 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 DIR *d = opendir(dirp);
                 if (!d && errno == ENOTDIR) { res_st = ST_INVALID_PARAMETER; return; }   /* Win11 26100 (ntdll:directory:867): updates IOSB */
                 if (!d) { res_st = ST_NOT_A_DIRECTORY; return; }
-                extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
+                extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
                 for (struct dirent *e; (e = readdir(d));) {
-                    if (strchr(e->d_name, '\\') || tt_dir_case_alias(dirp, e)) continue;
+                    if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
                     bool matched = wild_match(cp->mask, e->d_name);
                     if (!matched && !cp->mask.empty()) {
                         std::string sn = make_short_name(e->d_name);

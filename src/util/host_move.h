@@ -15,3 +15,10 @@ int tt_host_move(const char *src, const char *dst, bool replace, std::string *na
 /* The host path for a new name of a file, link or folder; *name: the same with the last part as the program wrote it, where a file is there in
  * another case. A Windows error for a name no file can get, a stream above all (file_path.cpp) */
 DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix, std::string *name = nullptr);
+/* src (o's file, or a stream of a file) becomes the stream s of the same file: ":x", ":x:$DATA"; "::$DATA" is the main one. A file whose main
+ * stream moves away stays as an empty one. *name: the host path of the data afterwards (file_path.cpp) */
+NTSTATUS tt_rename_to_stream(const char *src, tt_object *o, const char *s, ULONG flags, std::string *name);
+bool tt_is_stream(const char *path);                                     /* a host file that is a stream of another one */
+bool tt_any_stream(const char *base, bool (*fn)(const char *path));      /* fn is true for a stream of base */
+void tt_streams_unlink(const char *base);
+#define TT_STREAMS_XATTR "user.titania.streams"                          /* on a file whose main stream was renamed: it has streams */

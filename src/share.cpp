@@ -37,6 +37,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <string>
 #include <unordered_map>
@@ -499,8 +500,11 @@ int remove_name(const char *path, dev_t dev, ino_t ino)
     struct stat st;
     if (lstat(path, &st)) return errno;
     if (st.st_dev != dev || st.st_ino != ino) return ENOENT;
+    /* shortcut: only a file whose main stream was renamed has the mark, the streams of the others stay (R3 in bugs.tsv: DeleteFile alone looks) */
+    const bool streams = S_ISREG(st.st_mode) && lgetxattr(path, TT_STREAMS_XATTR, nullptr, 0) >= 0;
     int r = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
     if (r) return errno;
+    if (streams) tt_streams_unlink(path);
     tt_ci_cache_invalidate_dir(path);
     tt_link_mark_drop(path, &st);
     tt_shortcuts_changed_unix(path);
@@ -857,6 +861,14 @@ static bool readonly_file(const struct stat &st, const char *path)
 
 /* FileDispositionInformation(Ex) on a handle: flags are the Ex flags (DELETE 1, POSIX_SEMANTICS 2,
  * FORCE_IMAGE_SECTION_CHECK 4, ON_CLOSE 8, IGNORE_READONLY_ATTRIBUTE 0x10) */
+static bool image_runs(const char *path)
+{
+    struct stat st;
+    entry *e = lstat(path, &st) ? nullptr : attach(st.st_dev, st.st_ino);
+    const bool r = e && held(e, B_IMAGE);
+    if (e) release(e);
+    return r;
+}
 NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
 {
     if (o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.fd < 0) return ST_INVALID_PARAMETER;
@@ -887,6 +899,8 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
     if (flags & 1) {
         if (!(flags & 0x10) && named && readonly_file(st, name.c_str())) return ST_CANNOT_DELETE;
         if (S_ISDIR(st.st_mode) && named && !dir_empty(name.c_str())) return ST_DIRECTORY_NOT_EMPTY;
+        /* a running program that renamed its main stream: only POSIX semantics delete the file (sweep215 selfdel.a_running_program.*) */
+        if (!(flags & 2) && named && lgetxattr(name.c_str(), TT_STREAMS_XATTR, nullptr, 0) >= 0 && tt_any_stream(name.c_str(), image_runs)) return ST_CANNOT_DELETE;
     }
     tt_share *s = __atomic_load_n(&o->u.file.share, __ATOMIC_ACQUIRE);
     if (!s) {   /* no shared state: this handle alone decides */
