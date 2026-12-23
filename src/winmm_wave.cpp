@@ -144,14 +144,19 @@ void dev_name(int flow, UINT id, WCHAR out[32])
     if (d) d->Release();
 }
 
-/* A header in flight. The program may free it or its samples while it is queued: what the workers need is copied when it is
- * queued, and what is left (the samples, the results) is touched with fault-safe copies only, as the workers hold the lock. */
+/* A header in flight. The header itself counts: a program may change its loops, flags, data or length while it is queued. It may
+ * also free it or the samples: the copy then stands in, and all access is fault-safe, as the workers hold the lock. */
 struct queued {
     WAVEHDR_ *hdr;
     char *data;
     DWORD len, flags, loops;
     DWORD rec = 0;   /* waveIn: bytes recorded so far */
 };
+void hdr_refresh(queued &q)   /* lock held; a freed header keeps its last copy */
+{
+    WAVEHDR_ s;
+    if (tt_peek_copy(&s, q.hdr, sizeof s)) q = { q.hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops, s.dwBytesRecorded };
+}
 /* takes a header for the queue (lock held) */
 MMRESULT hdr_take(WAVEHDR_ *hdr, bool in)
 {
@@ -461,7 +466,9 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
     if (w->paused) return;
     UINT32 room = w->bufsize > pad ? w->bufsize - pad : 0;
     while (room && w->cur < w->queue.size()) {
-        const queued q = w->queue[w->cur];
+        hdr_refresh(w->queue[w->cur]);
+        queued q = w->queue[w->cur];
+        if (q.len < w->cur_off) q.len = w->cur_off;   /* shortened while it plays: used up */
         if (w->cur_off == 0 && w->dec_pos == w->dec_frames && (q.flags & WHDR_BEGINLOOP) && w->loop_start != w->cur) { w->loop_start = w->cur; w->loops_left = q.loops; }
         UINT32 frames = 0;
         DWORD unit = w->fmt.nBlockAlign;   /* less than this left: the header is used up (a partial last frame is dropped) */
@@ -474,7 +481,8 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
                 HRESULT ghr = w->render->GetBuffer(frames, &dst);
                 if (ghr == AUDCLNT_E_DEVICE_INVALIDATED_) { drain_invalidated(w, done); return; }
                 if (ghr != S_OK) break;
-                /* samples the program has freed play as silence: the other headers and the completions keep their times */
+                /* samples the program has freed play as silence (inferred, Windows not recorded): the other headers and the
+                 * completions keep their times */
                 bool ok = tt_poke_copy(dst, q.data + w->cur_off, (size_t)frames * w->fmt.nBlockAlign);
                 if (w->render->ReleaseBuffer(frames, ok ? 0 : 2 /* AUDCLNT_BUFFERFLAGS_SILENT */) == AUDCLNT_E_DEVICE_INVALIDATED_) { drain_invalidated(w, done); return; }
                 w->cur_off += frames * w->fmt.nBlockAlign;
@@ -1094,12 +1102,15 @@ void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
             w->bytes += n;
             while (off < n && !w->queue.empty()) {
                 queued &q = w->queue.front();
-                size_t room = q.len - q.rec, k = n - off < room ? n - off : room;
+                hdr_refresh(q);
+                size_t room = q.len > q.rec ? q.len - q.rec : 0, k = n - off < room ? n - off : room;
                 bool ok = tt_poke_copy(q.data + q.rec, data + off, k, &k);
+                if (!ok) { size_t part = (q.rec + k) % w->fmt.nBlockAlign; k -= part < k ? part : k; }   /* whole frames only */
                 q.rec += (DWORD)k;
                 off += k;
                 tt_poke(&q.hdr->dwBytesRecorded, q.rec);
-                /* full, or the program has freed its buffer: back with what it holds, the recording goes on in the next one */
+                /* full, or the program has freed its buffer: back with what it holds, the recording goes on in the next one
+                 * (inferred, Windows not recorded) */
                 if (!ok || q.rec >= q.len) { WAVEHDR_ *h = q.hdr; w->queue.pop_front(); in_complete(h, done); }
             }
         }
@@ -1374,6 +1385,7 @@ static WINAPI MMRESULT tt_waveInStop(HANDLE h)
                 w->started = false;
                 cl = w->client;
             }
+            if (!w->queue.empty()) hdr_refresh(w->queue.front());
             if (!w->queue.empty() && w->queue.front().rec) { WAVEHDR_ *f = w->queue.front().hdr; w->queue.pop_front(); in_complete(f, done); }
         }
         if (cl) cl->Stop();

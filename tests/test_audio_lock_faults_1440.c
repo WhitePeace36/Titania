@@ -44,6 +44,7 @@ static volatile LONG armed;
 static DWORD main_tid;
 static BYTE *bad;    /* a page without access */
 static BYTE *pg;     /* a page whose access comes and goes in RACE */
+static BYTE *flip;   /* the page the flipper works on: pg, unless a case says otherwise */
 static volatile LONG flip_stop;
 
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
@@ -71,8 +72,8 @@ static DWORD WINAPI flipper(void *arg)
     DWORD o;
     (void)arg;
     while (!flip_stop) {
-        VirtualProtect(pg, 4096, PAGE_NOACCESS, &o);
-        VirtualProtect(pg, 4096, PAGE_READWRITE, &o);
+        VirtualProtect(flip, 4096, PAGE_NOACCESS, &o);
+        VirtualProtect(flip, 4096, PAGE_READWRITE, &o);
     }
     return 0;
 }
@@ -449,6 +450,20 @@ static void t_mci(void)
     MCIERROR e = mciSendStringA(cmd, NULL, 0, NULL);
     NEED(!e, "open waveaudio -> %lu", e);
     MCIDEVICEID id = mciGetDeviceIDW(L"tt");
+    if (sel("MCI_OPEN read-only parameters")) {
+        MCI_OPEN_PARMSA *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT, PAGE_READWRITE);
+        DWORD o;
+        ro->lpstrDeviceType = "waveaudio";
+        ro->lpstrElementName = path;
+        ro->lpstrAlias = "ttro";
+        VirtualProtect(ro, 4096, PAGE_READONLY, &o);
+        CHECK(AV(mciSendCommandA(0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_ELEMENT | MCI_OPEN_ALIAS, (DWORD_PTR)ro)), "read-only MCI_OPEN_PARMS: no access violation");
+        CHECK(!mciGetDeviceIDA("ttro"), "the failed open left its alias");
+        VirtualProtect(ro, 4096, PAGE_READWRITE, &o);
+        e = mciSendCommandA(0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_ELEMENT | MCI_OPEN_ALIAS, (DWORD_PTR)ro);
+        CHECK(!e && ro->wDeviceID == mciGetDeviceIDA("ttro"), "the retry with writable memory -> %lu", e);
+        CHECK(!mciSendStringA("close ttro", NULL, 0, NULL), "close ttro");
+    }
     BAD("MCI_STATUS", mciSendCommandW(id, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)bad));
     BAD("MCI_SET", mciSendCommandW(id, MCI_SET, MCI_SET_TIME_FORMAT, (DWORD_PTR)bad));
     BAD("MCI_SEEK", mciSendCommandW(id, MCI_SEEK, MCI_TO, (DWORD_PTR)bad));
@@ -463,11 +478,12 @@ static void t_mci(void)
 }
 
 /* ------------------------------------------------------------------ queued wave / MIDI buffers freed by the program */
-static volatile LONG n_done;
+static volatile LONG n_done, n_pos;
 static void CALLBACK wave_cb(HANDLE h, UINT msg, DWORD_PTR inst, DWORD_PTR a, DWORD_PTR b)
 {
     (void)h; (void)inst; (void)a; (void)b;
     if (msg == WOM_DONE || msg == WIM_DATA || msg == MOM_DONE) InterlockedIncrement(&n_done);
+    if (msg == MOM_POSITIONCB) InterlockedIncrement(&n_pos);
 }
 static int wait_done(LONG n)
 {
@@ -510,6 +526,64 @@ static void t_waveout(void)
     wave_out("PCM", &pcm);
     wave_out("mu-law", &ulaw);
 }
+/* what a program changes in a header it has queued counts: loops, flags, length, data */
+static void t_wavelive(void)
+{
+    WAVEFORMATEX w = { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
+    static const struct { const char *name; DWORD passes; } c[] = { { "dwLoops", 5 }, { "dwFlags", 3 }, { "dwBufferLength", 0 }, { "lpData", 1 } };
+    enum { LEN = 3840 };   /* 20 ms */
+    IMMDevice *dev = device();
+    Meter *mi = NULL;
+    if (dev) IMMDevice_Activate(dev, &IID_IAudioMeterInformation_, CLSCTX_ALL, NULL, (void **)&mi);
+    NEED(mi, "meter");
+    for (int k = 0; k < 4; k++) {
+        if (!sel(c[k].name)) continue;
+        HWAVEOUT h = NULL;
+        n_done = 0;
+        NEED(waveOutOpen(&h, WAVE_MAPPER, &w, (DWORD_PTR)wave_cb, 0, CALLBACK_FUNCTION) == 0, "waveOutOpen");
+        WAVEHDR *hd = page();
+        short *loud = page();
+        for (int i = 0; i < LEN * 8 / 2; i++) loud[i] = 16384;
+        hd->lpData = page();   /* silence */
+        hd->dwBufferLength = LEN;
+        waveOutPause(h);
+        CHECK(waveOutPrepareHeader(h, hd, sizeof *hd) == 0, "prepare");
+        if (k == 0) { hd->dwFlags |= WHDR_BEGINLOOP | WHDR_ENDLOOP; hd->dwLoops = 1; }
+        CHECK(waveOutWrite(h, hd, sizeof *hd) == 0, "write");
+        DWORD want = LEN * c[k].passes;
+        if (k == 0) hd->dwLoops = 5;
+        if (k == 1) { hd->dwLoops = 3; hd->dwFlags |= WHDR_BEGINLOOP | WHDR_ENDLOOP; }
+        if (k == 2) want = hd->dwBufferLength = LEN / 2;
+        if (k == 3) { hd->lpData = (LPSTR)loud; want = hd->dwBufferLength = LEN * 8; }
+        CHECK(waveOutRestart(h) == 0, "restart");
+        float pk = 0, m = 0;
+        for (int i = 0; i < 1000 && !n_done; i++) { Sleep(5); if (mi->lpVtbl->GetPeakValue(mi, &m) == S_OK && m > pk) pk = m; }
+        MMTIME t = { 0 };
+        t.wType = TIME_BYTES;
+        CHECK(waveOutGetPosition(h, &t, sizeof t) == 0 && t.wType == TIME_BYTES && t.u.cb == want, "%s changed while queued: %lu bytes played, want %lu", c[k].name, t.u.cb, want);
+        CHECK(n_done == 1 && (hd->dwFlags & (WHDR_DONE | WHDR_INQUEUE)) == WHDR_DONE, "%s: done %ld flags %lx", c[k].name, n_done, hd->dwFlags);
+        if (k == 3) CHECK(pk > 0.4f, "lpData changed while queued: peak %f", pk);
+        CHECK(waveOutReset(h) == 0 && waveOutClose(h) == 0, "close");
+    }
+    if (sel("waveIn lpData and dwBufferLength")) {
+        HWAVEIN h = NULL;
+        n_done = 0;
+        NEED(waveInOpen(&h, WAVE_MAPPER, &w, (DWORD_PTR)wave_cb, 0, CALLBACK_FUNCTION) == 0, "waveInOpen");
+        WAVEHDR *hd = page();
+        BYTE *a = page(), *b = page();
+        memset(a, 0x55, 7680);
+        memset(b, 0x55, 7680);
+        hd->lpData = (LPSTR)a;
+        hd->dwBufferLength = 7680;
+        CHECK(waveInPrepareHeader(h, hd, sizeof *hd) == 0 && waveInAddBuffer(h, hd, sizeof *hd) == 0, "add");
+        hd->lpData = (LPSTR)b;
+        hd->dwBufferLength = 3840;
+        CHECK(waveInStart(h) == 0 && wait_done(1), "waveIn: %ld WIM_DATA", n_done);
+        CHECK(hd->dwBytesRecorded == 3840, "waveIn: dwBufferLength changed while queued: %lu bytes", hd->dwBytesRecorded);
+        CHECK(a[0] == 0x55 && a[3839] == 0x55 && b[0] != 0x55 && b[3839] != 0x55 && b[3840] == 0x55, "waveIn: lpData changed while queued: %02x %02x %02x %02x", a[0], b[0], b[3839], b[3840]);
+        CHECK(waveInReset(h) == 0 && waveInClose(h) == 0, "close");
+    }
+}
 static void t_wavein(void)
 {
     WAVEFORMATEX w = { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
@@ -535,6 +609,21 @@ static void t_wavein(void)
         if (!k) CHECK((hd[1]->dwFlags & (WHDR_DONE | WHDR_INQUEUE)) == WHDR_DONE && !hd[1]->dwBytesRecorded, "%s: it %lx %lu", t, hd[1]->dwFlags, hd[1]->dwBytesRecorded);
         CHECK(waveInAddBuffer(h, hd[3], sizeof *hd[3]) == 0 && wait_done(4), "%s: the stream goes on", t);
         CHECK(waveInReset(h) == 0 && waveInClose(h) == 0, "%s: close", t);
+    }
+    if (sel("waveIn: the buffer's second page freed, in the middle of a frame")) {
+        HWAVEIN h = NULL;
+        DWORD o;
+        n_done = 0;
+        NEED(waveInOpen(&h, WAVE_MAPPER, &w, (DWORD_PTR)wave_cb, 0, CALLBACK_FUNCTION) == 0, "waveInOpen");
+        WAVEHDR *hd = page();
+        BYTE *d = page();
+        hd->lpData = (LPSTR)d + 4096 - 402;
+        hd->dwBufferLength = 4000;
+        CHECK(waveInPrepareHeader(h, hd, sizeof *hd) == 0 && waveInAddBuffer(h, hd, sizeof *hd) == 0, "add");
+        VirtualProtect(d + 4096, 4096, PAGE_NOACCESS, &o);
+        CHECK(waveInStart(h) == 0 && wait_done(1), "%ld of 1 WIM_DATA", n_done);
+        CHECK(hd->dwBytesRecorded == 400, "%lu bytes recorded, want the 100 whole frames", hd->dwBytesRecorded);
+        CHECK(waveInReset(h) == 0 && waveInClose(h) == 0, "close");
     }
 }
 static void t_midistream(void)
@@ -580,6 +669,86 @@ static void t_midistream(void)
         CHECK(midiStreamStop(s) == 0 && wait_done(1), "midiStreamStop returns the header");
         CHECK(midiStreamClose(s) == 0, "close");
     }
+    if (sel("midiStream lpData and dwBytesRecorded changed while queued")) {
+        static const DWORD nop = MEVT_F_CALLBACK | (DWORD)MEVT_NOP << 24;
+        HMIDISTRM s = NULL;
+        UINT dev = 0;
+        n_done = n_pos = 0;
+        NEED(midiStreamOpen(&s, &dev, 1, (DWORD_PTR)wave_cb, 0, CALLBACK_FUNCTION) == 0, "midiStreamOpen");
+        MIDIHDR *h = page();
+        DWORD *cb = page();
+        for (int i = 0; i < 4; i++) cb[3 * i + 2] = nop;   /* four events that call back, at once */
+        h->lpData = page();
+        memcpy(h->lpData, ev, sizeof ev);
+        h->dwBufferLength = h->dwBytesRecorded = 48;
+        CHECK(midiOutPrepareHeader((HMIDIOUT)s, h, sizeof *h) == 0 && midiStreamOut(s, h, sizeof *h) == 0, "queue");
+        h->lpData = (LPSTR)cb;
+        h->dwBytesRecorded = 36;
+        CHECK(midiStreamRestart(s) == 0 && wait_done(1), "%ld MOM_DONE", n_done);
+        CHECK(n_pos == 3, "%ld MOM_POSITIONCB, want 3", n_pos);
+        CHECK(midiStreamClose(s) == 0, "close");
+    }
+}
+
+/* MIDI input on the in-process virtual port pair. The sends run on their own thread: a fault there is the runtime's */
+static struct { HMIDIIN in; HMIDIOUT out; MIDIHDR ih, oh; ULONGLONG until; LONG sent; } mi_;
+static DWORD WINAPI midi_send_thread(void *arg)
+{
+    (void)arg;
+    do {
+        midiInAddBuffer(mi_.in, &mi_.ih, sizeof mi_.ih);   /* refused while the page has no access */
+        if (midiOutLongMsg(mi_.out, &mi_.oh, sizeof mi_.oh)) return 1;
+        mi_.sent++;
+    } while (GetTickCount64() < mi_.until);
+    return 0;
+}
+static void CALLBACK midi_in_cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR a, DWORD_PTR b)
+{
+    (void)h; (void)inst; (void)a; (void)b;
+    if (msg == MIM_LONGDATA) InterlockedIncrement(&n_done);
+}
+static void t_midiin(void)
+{
+    enum { LEN = 60 * 1024 };   /* its last page comes and goes: the copy takes a while to get there */
+    static BYTE sysex[LEN];
+    SetEnvironmentVariableA("TITANIA_VIRTUAL_MIDI", "1");
+    memset(sysex, 1, sizeof sysex);
+    sysex[0] = 0xF0;
+    sysex[LEN - 1] = 0xF7;
+    flip = pg + LEN - 4096;
+    NEED(midiInGetNumDevs() >= 1 && midiInOpen(&mi_.in, 0, (DWORD_PTR)midi_in_cb, 0, CALLBACK_FUNCTION) == 0, "midiInOpen");
+    NEED(midiOutOpen(&mi_.out, midiOutGetNumDevs() - 1, 0, 0, CALLBACK_NULL) == 0, "midiOutOpen");
+    mi_.oh.lpData = (LPSTR)sysex;
+    mi_.ih.lpData = (LPSTR)pg;
+    mi_.oh.dwBufferLength = mi_.ih.dwBufferLength = LEN;
+    CHECK(midiOutPrepareHeader(mi_.out, &mi_.oh, sizeof mi_.oh) == 0 && midiInPrepareHeader(mi_.in, &mi_.ih, sizeof mi_.ih) == 0 && midiInStart(mi_.in) == 0, "prepare, start");
+    if (sel("midiIn buffer race")) {
+        n_done = 0;
+        flip_stop = 0;
+        mi_.until = GetTickCount64() + 100;
+        HANDLE f = CreateThread(NULL, 0, flipper, NULL, 0, NULL);
+        other_thread("midiOutLongMsg", midi_send_thread, NULL);
+        flip_stop = 1;
+        CHECK(WaitForSingleObject(f, 10000) == WAIT_OBJECT_0, "flipper thread");
+        CloseHandle(f);
+        CHECK(n_done > 0, "%ld sent, %ld delivered", mi_.sent, n_done);
+        midiInReset(mi_.in);
+        midiInStart(mi_.in);
+        memset(pg, 0, LEN);
+        n_done = 0;
+        mi_.until = 0;
+        other_thread("midiOutLongMsg", midi_send_thread, NULL);
+        CHECK(n_done == 1 && mi_.ih.dwBytesRecorded == LEN && !memcmp(pg, sysex, LEN), "a delivery after the race: %ld, %lu bytes", n_done, mi_.ih.dwBytesRecorded);
+    }
+    if (sel("midiInReset with a freed header")) {
+        MIDIHDR *h = page();
+        h->lpData = page();
+        h->dwBufferLength = 64;
+        CHECK(midiInPrepareHeader(mi_.in, h, sizeof *h) == 0 && midiInAddBuffer(mi_.in, h, sizeof *h) == 0, "add");
+        VirtualFree(h, 0, MEM_RELEASE);
+        CHECK(midiInReset(mi_.in) == 0, "midiInReset");
+    }
+    CHECK(midiInReset(mi_.in) == 0 && midiInClose(mi_.in) == 0 && midiOutClose(mi_.out) == 0, "close");
 }
 
 /* ------------------------------------------------------------------ mmio, msacm, multimedia drivers */
@@ -694,13 +863,14 @@ static void t_drivers(void)
 }
 
 /* ------------------------------------------------------------------ DirectSound */
-typedef struct { IMediaBuffer iface; BYTE *data; DWORD len; } MBuf;
+typedef struct { IMediaBuffer iface; BYTE *data; DWORD len; LONG refs; } MBuf;
 static HRESULT WINAPI mb_qi(IMediaBuffer *b, REFIID r, void **o) { (void)r; *o = b; return S_OK; }
-static ULONG WINAPI mb_ref(IMediaBuffer *b) { (void)b; return 2; }
+static ULONG WINAPI mb_addref(IMediaBuffer *b) { return InterlockedIncrement(&((MBuf *)b)->refs); }
+static ULONG WINAPI mb_release(IMediaBuffer *b) { return InterlockedDecrement(&((MBuf *)b)->refs); }
 static HRESULT WINAPI mb_setlen(IMediaBuffer *b, DWORD n) { ((MBuf *)b)->len = n; return S_OK; }
 static HRESULT WINAPI mb_max(IMediaBuffer *b, DWORD *n) { (void)b; *n = 4096; return S_OK; }
 static HRESULT WINAPI mb_get(IMediaBuffer *b, BYTE **p, DWORD *n) { if (p) *p = ((MBuf *)b)->data; if (n) *n = ((MBuf *)b)->len; return S_OK; }
-static IMediaBufferVtbl mb_vtbl = { mb_qi, mb_ref, mb_ref, mb_setlen, mb_max, mb_get };
+static IMediaBufferVtbl mb_vtbl = { mb_qi, mb_addref, mb_release, mb_setlen, mb_max, mb_get };
 DEFINE_GUID(FMT_WAVEFORMATEX_, 0x05589f81, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 DEFINE_GUID(MT_AUDIO_, 0x73647561, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 DEFINE_GUID(ST_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
@@ -752,7 +922,7 @@ static void t_dsound(void)
     BAD("IMediaObjectInPlace::Process", IMediaObjectInPlace_Process(ip, 1024, bad, 0, 0));
     RACE("IMediaObjectInPlace::Process race", IMediaObjectInPlace_Process(ip, 1024, pg, 0, 0));
     static BYTE src[4096];
-    MBuf in = { { &mb_vtbl }, src, 1024 }, out = { { &mb_vtbl }, bad, 0 };
+    MBuf in = { { &mb_vtbl }, src, 1024, 1 }, out = { { &mb_vtbl }, bad, 0, 1 };
     DMO_OUTPUT_DATA_BUFFER ob = { &out.iface, 0, 0, 0 };
     DWORD st;
     if (sel("IMediaObject::ProcessOutput")) {
@@ -763,6 +933,8 @@ static void t_dsound(void)
     }
     out.data = pg;
     RACE("IMediaObject::ProcessOutput race", (IMediaObject_Flush(mo), out.len = 0, IMediaObject_ProcessInput(mo, 0, &in.iface, 0, 0, 0), IMediaObject_ProcessOutput(mo, 0, 1, &ob, &st)));
+    IMediaObject_Flush(mo);
+    CHECK(in.refs == 1, "the effect keeps %ld references to the input buffer after Flush", in.refs - 1);
     other_thread("gargle DMO", dmo_thread, ip);
 }
 
@@ -853,7 +1025,7 @@ static void t_dmusic(void)
 /* ------------------------------------------------------------------ main */
 static const struct { const char *name; void (*fn)(void); } cases[] = {
     { "wasapi", t_wasapi }, { "spatial", t_spatial }, { "avrt", t_avrt }, { "mediadevice", t_mediadevice }, { "xapo", t_xapo }, { "mci", t_mci },
-    { "waveout", t_waveout }, { "wavein", t_wavein }, { "midistream", t_midistream }, { "mmio", t_mmio }, { "msacm", t_msacm }, { "drivers", t_drivers },
+    { "waveout", t_waveout }, { "wavelive", t_wavelive }, { "midiin", t_midiin }, { "wavein", t_wavein }, { "midistream", t_midistream }, { "mmio", t_mmio }, { "msacm", t_msacm }, { "drivers", t_drivers },
     { "dsound", t_dsound }, { "dmusic", t_dmusic },
 };
 enum { NCASES = sizeof cases / sizeof *cases };
@@ -865,7 +1037,7 @@ int main(int argc, char **argv)
         main_tid = GetCurrentThreadId();
         AddVectoredExceptionHandler(1, veh);
         bad = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
-        pg = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        flip = pg = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
         for (int i = 0; i < NCASES; i++) {
             if (strcmp(argv[1], cases[i].name)) continue;

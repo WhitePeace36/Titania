@@ -328,6 +328,7 @@ public:
         { tt::ScopedLock l(lock_); v = p_; }
         memcpy(p, &v, sizeof v);
     }
+    bool idle() { return false; }   /* the effect leaves the samples as they are */
     void locked() { tt::ScopedLock l(lock_); static_cast<D *>(this)->reset_state(); static_cast<D *>(this)->tune(); }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
@@ -346,7 +347,7 @@ public:
         }
         out->ValidFrameCount = n;
         out->BufferFlags = in_s.BufferFlags;
-        if (!enabled) return;
+        if (!enabled || static_cast<D *>(this)->idle()) return;
         /* a program may call this itself: its samples are copied in and out without the lock */
         float x[FX_CHUNK], *o = (float *)out_s.pBuffer;
         for (UINT32 k = 0, step = FX_CHUNK / ch; k < n; k += step, o += (size_t)step * ch) {
@@ -370,6 +371,13 @@ public:
         float *f = &p_.FrequencyCenter0;
         for (int b = 0; b < 4; b++) { f[3 * b] = clampf(f[3 * b], 20, 20000); f[3 * b + 1] = clampf(f[3 * b + 1], 0.126f, 7.94f); f[3 * b + 2] = clampf(f[3 * b + 2], 0.1f, 2.0f); }
     }
+    static bool flat(const Band &b) { return b.b0 == 1 && b.b1 == b.a1 && b.b2 == b.a2; }   /* unity gain */
+    bool idle()
+    {
+        tt::ScopedLock l(lock_);
+        for (const Band &b : band_) if (!flat(b)) return false;
+        return true;
+    }
     void reset_state() { for (Band &b : band_) { b.z1.assign(in_ch_, 0.0f); b.z2.assign(in_ch_, 0.0f); } }
     void tune()   /* peaking filters: gain (linear), bandwidth in octaves */
     {
@@ -385,7 +393,7 @@ public:
     void run(float *x, UINT32 n, UINT32 ch, bool)
     {
         for (Band &b : band_) {
-            if (b.b0 == 1 && b.b1 == b.a1 && b.b2 == b.a2) continue;   /* unity gain */
+            if (flat(b)) continue;
             for (UINT32 c = 0; c < ch && c < b.z1.size(); c++)
                 for (UINT32 i = 0; i < n; i++) {
                     float v = x[i * ch + c], y = b.b0 * v + b.z1[c];

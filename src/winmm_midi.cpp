@@ -919,8 +919,8 @@ void hdr_done(MIDIHDR_ *hdr)
 }
 
 /* ================================================================ streams */
-/* The program may free a queued header or its events: the player holds the lock, so it uses these copies and touches the rest
- * with fault-safe copies only. A header whose events are gone counts as played. */
+/* The header itself counts while it is queued; the program may also free it or its events: the copy then stands in, and all access
+ * is fault-safe, as the player holds the lock. A header whose events are gone counts as played (inferred, Windows not recorded). */
 struct StreamBuf { MIDIHDR_ *hdr; const char *data; DWORD len; };
 struct Stream {
     MidiOut *out = nullptr;
@@ -987,6 +987,7 @@ DWORD WINAPI player(void *arg)
             pthread_cond_wait(&s->cv, &s->lock);
             continue;
         }
+        if (MIDIHDR_ c; tt_peek_copy(&c, s->q.front().hdr, HDR_MIN)) s->q.front() = { s->q.front().hdr, c.lpData, c.dwBytesRecorded };
         const StreamBuf sb = s->q.front();
         MIDIHDR_ *h = sb.hdr;
         BYTE e[12];

@@ -940,6 +940,10 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
     }
     if (r) { delete d; return r; }
+    if (p) {   /* a parameter block that cannot take the ID raises its exception here, before there is a window */
+        tt_unwind_entry on_unwind(d, [](void *x) { delete (Device *)x; });
+        *(volatile UINT *)&p->wDeviceID = p->wDeviceID;
+    }
     if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && d->video_w > 0 && d->video_h > 0) {
         const bool is_mpeg = ieq(d->type, "mpegvideo");
         const auto *dp = (const DGV_OPEN_PARMS *)p;
@@ -983,8 +987,8 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
     UINT id = 1;
     while (by_id(id)) id++;
     d->id = id;
+    if (p) p->wDeviceID = id;   /* before the device exists for others: the write may fault */
     devices.push_back(d);
-    if (p) p->wDeviceID = id;
     if (out) *out = d;
     return 0;
 }

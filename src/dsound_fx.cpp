@@ -891,6 +891,8 @@ public:
                         else if (n && (!tt_mem_readable(src + st->held_pos, n) || !tt_mem_writable(dst + dlen, n))) hr = E_FAIL;
                         else {
                             if (n) {
+                                /* a fault leaves the call: the buffer must not stay pinned */
+                                tt_unwind_entry on_unwind(st, [](void *x) { ((DmoState *)x)->unpin_held_locked(((DmoState *)x)->held_gen); });
                                 memmove(dst + dlen, src + st->held_pos, n);
                                 st->run(dst + dlen, n);
                             }
