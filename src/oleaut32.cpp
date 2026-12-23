@@ -1189,8 +1189,9 @@ static inline __attribute__((always_inline)) void sa_clear_variant(VARIANT *v)
         tt_VariantClear(&old);
     }
 }
-/* m: the caller's mark; the cells are another call's when it is lost. empty: no cell keeps a released object (the block stays the array's) */
-static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool empty = false)
+/* m: the caller's mark; the cells are another call's when it is lost. empty: no cell keeps a released object (the block stays the
+ * array's). gone: the block is the array's no more, an object's VARIANT in it stays as it is (Win11 26100, sweep191 SafeArrayRedim) */
+static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool empty = false, bool gone = false)
 {
     if (!sa_cells_ok(c)) return;
     if (c.feat & FADF_RECORD) {
@@ -1218,7 +1219,8 @@ static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool emp
         for (ULONG64 i = 0; i < c.n; i++) {
             VARIANT *v = (VARIANT *)c.pv + i;
             const bool calls = vt_calls(v->vt);
-            sa_clear_variant(v);
+            if (gone && (v->vt == VT_UNKNOWN || v->vt == VT_DISPATCH)) { if (v->punkVal) variant_unk_release_ms(v->punkVal); }
+            else sa_clear_variant(v);
             if (calls && m && !m->own()) return;
         }
     }
@@ -1592,7 +1594,25 @@ static WINAPI HRESULT tt_SafeArrayPtrOfIndex(SAFEARRAY *psa, LONG *idx, void **o
 static WINAPI __attribute__((noinline)) HRESULT sa_variant_copy_held(SAFEARRAY *psa, VARIANT *to, const VARIANT *from)
 {
     SaHold hold(psa, true);
-    return hold.full ? E_UNEXPECTED_ : tt_VariantCopy(to, from);
+    if (hold.full) return E_UNEXPECTED_;
+    if (to == from || (to->vt != VT_UNKNOWN && to->vt != VT_DISPATCH)) return tt_VariantCopy(to, from);
+    VARIANT copy; tt_VariantInit(&copy);
+    HRESULT hr = tt_VariantCopy(&copy, from);
+    if (hr < 0) return hr;
+    sa_clear_variant(to);   /* VT_EMPTY in its Release (Win11 26100, sweep191) */
+    if ((hr = tt_VariantClear(to)) < 0) { tt_VariantClear(&copy); return hr; }   /* what that Release has put there */
+    *to = copy;
+    return S_OK;
+}
+/* an interface cell gets u: the old object's Release while the cell still has it, then the store (Win11 26100, sweep191). What that
+ * Release has put into the cell goes, too */
+static void sa_replace(IUnknown **cell, IUnknown *u)
+{
+    IUnknown *old = *cell;
+    if (old) variant_unk_release_ms(old);
+    IUnknown *put = *cell;
+    *cell = u;
+    if (put && put != old) variant_unk_release_ms(put);
 }
 /* SafeArrayGetElement of an array with 65535 locks takes one of them away (Win11 26100) */
 static HRESULT sa_get_full(SAFEARRAY *psa) { tt_SafeArrayUnlock(psa); return E_UNEXPECTED_; }
@@ -1636,13 +1656,11 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
     }
     if (feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
         if (!tt_mem_writable(cell, sizeof(IUnknown *))) return E_INVALIDARG;
-        IUnknown *u = (IUnknown *)val, *old;
+        IUnknown *u = (IUnknown *)val;
         SaHold hold(psa, true);
         if (hold.full) return E_UNEXPECTED_;
         if (u && *(IUnknown **)cell && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;   /* before the old one goes */
-        /* Win11 26100: the old one's Release while the cell still has it, then the new one goes in, then its AddRef */
-        if ((old = *(IUnknown **)cell)) variant_unk_release_ms(old);
-        *(IUnknown **)cell = u;
+        sa_replace((IUnknown **)cell, u);   /* before the new one's AddRef (Win11 26100) */
         if (u && (hr = variant_unk_addref_ms(u)) < 0) *(IUnknown **)cell = NULL;
         return hr;
     }
@@ -1725,7 +1743,13 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
             if (hr < 0) return hr;
         }
     } else if (src.feat & FADF_VARIANT) {
-        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst.pv + i; if (swap) sa_clear_variant(d); tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i); if (hr < 0) return hr; }
+        for (ULONG64 i = 0; i < n; i++) {
+            VARIANT *d = (VARIANT *)dst.pv + i;
+            if (swap) sa_clear_variant(d);
+            if (!swap || tt_VariantClear(d) < 0) tt_VariantInit(d);   /* again: what that Release has put there. One that cannot be cleared is overwritten */
+            HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i);
+            if (hr < 0) return hr;
+        }
     } else if (src.feat & FADF_BSTR) {
         for (ULONG64 i = 0; i < n; i++) {
             BSTR s = ((BSTR *)src.pv)[i];
@@ -1749,9 +1773,7 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
                     return ahr;
                 }
             }
-            old = swap ? *d : nullptr;   /* now: AddRef can have put another one there */
-            *d = u;
-            if (old) variant_unk_release_ms(old);   /* one by one, after the new one's AddRef (Win11 26100) */
+            if (swap) sa_replace(d, u); else *d = u;   /* one by one, after the new one's AddRef (Win11 26100) */
         }
     } else {
         memmove(dst.pv, src.pv, bytes);
@@ -1762,9 +1784,12 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
 {
     USHORT dims = 0, dst_dims = 0;
     if (!sa_probe_desc(src, false, &dims) || !sa_probe_desc(dst, true, &dst_dims)) return E_INVALIDARG;
-    const SaCells s = sa_cells(src, dims), d = sa_cells(dst, dst_dims);
+    const SaCells s = sa_cells(src, dims);
+    SaCells d = sa_cells(dst, dst_dims);
     if (!dims || dims != dst_dims || s.cb != d.cb || !s.cb || s.n != d.n || !s.pv) return E_INVALIDARG;
     for (USHORT i = 0; i < dims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
+    /* a target that does not say what its cells are has what the source has (Win11 26100, sweep223: interfaces and VARIANTs) */
+    if (!s.ri && !(d.feat & (FADF_CALLS_ | FADF_BSTR))) d.feat |= s.feat & (FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT);
     const bool calls = (s.feat | d.feat) & FADF_CALLS_;
     SaHold hold_src(src, calls);
     if (hold_src.full) return E_UNEXPECTED_;
@@ -1850,7 +1875,7 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
      * of it is used after that: the program can have destroyed it. */
     psa->pvData = d;
     psa->rgsabound[0] = b;
-    if (gone.n) sa_clear_cells(gone);
+    if (gone.n) sa_clear_cells(gone, nullptr, false, true);
     if (fresh && !held) sa_free_data(c.pv);
     tt_set_last_error(0);
     return S_OK;
