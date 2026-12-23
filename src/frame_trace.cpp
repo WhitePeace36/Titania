@@ -8,14 +8,18 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "seh_diag.h"
 #include "util/str_conv.h"
 #include <algorithm>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <link.h>
 #include <linux/futex.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
+#include <string_view>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -205,10 +209,72 @@ unsigned read_clocks(used (&out)[THREADS])
     if (d) closedir(d);
     return n;
 }
+/* The present that runs, and what one that takes LONG_WAIT or more waits for: the kernel's function and who called, from the
+ * return addresses on its stack, innermost first, up to the present itself (an old one may be among them). A layer, the driver
+ * and the kernel are told apart that way. */
+struct { uint32_t tid; uintptr_t frame; uint64_t from; } presenting;
+struct { uint64_t from; char text[400]; } stuck;   /* late_mu */
+void begin_present(uint64_t from, const void *frame)
+{
+    __atomic_store_n(&presenting.tid, tid(), __ATOMIC_RELAXED);
+    __atomic_store_n(&presenting.frame, (uintptr_t)frame, __ATOMIC_RELAXED);
+    __atomic_store_n(&presenting.from, from, __ATOMIC_RELEASE);
+}
+void end_present(void) { __atomic_store_n(&presenting.from, 0, __ATOMIC_RELEASE); }
+bool after_call(uintptr_t ip)
+{
+    uint8_t b[7];
+    if (ip < 0x10000 || !tt_seh_safe_read(ip - 7, b, 7)) return false;
+    return b[2] == 0xE8 || (b[5] == 0xFF && (b[6] & 0x38) == 0x10) || (b[4] == 0xFF && (b[5] & 0xF8) == 0x50) || (b[1] == 0xFF && (b[2] & 0xF8) == 0x90) || (b[1] == 0xFF && b[2] == 0x15);
+}
+void look(uint32_t id, uintptr_t frame, uint64_t from)
+{
+    static uintptr_t stack[2048];
+    char path[64], in[64] = "", regs[256] = "", text[sizeof stuck.text];
+    auto get = [&](const char *what, char *out, int size) {
+        snprintf(path, sizeof path, "/proc/self/task/%u/%s", id, what);
+        if (FILE *f = fopen(path, "re")) { if (!fgets(out, size, f)) out[0] = 0; fclose(f); }
+        out[strcspn(out, "\n")] = 0;
+    };
+    get("wchan", in, sizeof in);
+    get("syscall", regs, sizeof regs);   /* "202 0x.. (6 arguments) sp pc", "-1 sp pc" (a page fault) or "running" */
+    const double at = (double)(now() - from) / MS;
+    char *pc = strrchr(regs, ' ');
+    int n;
+    if (!pc) n = snprintf(text, sizeof text, "  %.1f ms into the present: running", at);
+    else {
+        *pc = 0;
+        const char *sp = strrchr(regs, ' ');
+        const uintptr_t top = sp ? (uintptr_t)strtoull(sp, NULL, 16) : 0;
+        size_t words = frame > top ? std::min(std::size(stack), (frame - top) / sizeof *stack) : 0;
+        if (words && !tt_seh_safe_read(top, stack, words * sizeof *stack)) words = 0;
+        n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, in, atoi(regs));
+        const char *sep = " from ";
+        std::string_view last;
+        for (size_t i = 0; i < words && n + 80 < (int)sizeof text; i++) {
+            dl_find_object at_ip;
+            if (_dl_find_object((void *)stack[i], &at_ip) || !after_call(stack[i])) continue;
+            const bool ours = tt_code_is_titania((void *)stack[i]);
+            const char *file = at_ip.dlfo_link_map->l_name, *slash = strrchr(file, '/'), *name = ours ? "titania" : slash ? slash + 1 : file;
+            if (last == name || !strncmp(name, "libc.so", 7) || !strncmp(name, "linux-", 6)) continue;   /* (the vDSO: calls nothing) */
+            n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", sep, name, (unsigned long)(stack[i] - (uintptr_t)at_ip.dlfo_map_start));
+            last = name; sep = ", ";
+        }
+    }
+    if (__atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE) != from) return;   /* over meanwhile: this was something else */
+    tt::ScopedLock l(late_mu);
+    stuck.from = from;
+    memcpy(stuck.text, text, sizeof text);
+}
 void *watch(void *)
 {
+    uint64_t looked = 0;
     for (;;) {
-        uint64_t t = now(), next = UINT64_MAX, frame = 0;
+        uint64_t t = now(), next = t + LATE_MIN, frame = 0;
+        if (uint64_t p = __atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE); p && p != looked) {
+            if (p + LONG_WAIT <= t) { looked = p; look(__atomic_load_n(&presenting.tid, __ATOMIC_RELAXED), __atomic_load_n(&presenting.frame, __ATOMIC_RELAXED), p); }
+            else next = std::min(next, p + LONG_WAIT);
+        }
         {
             tt::ScopedLock l(mu);
             for (chain &c : chains) {
@@ -224,7 +290,6 @@ void *watch(void *)
             late.at = now();
             late.frame = frame;
         } else {
-            if (next == UINT64_MAX) next = t + LATE_MIN;   /* (nothing new yet) */
             timespec ts = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
         }
@@ -422,10 +487,10 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
 }
 /* the lines of the frames that this thread's present ended at t, once all its swapchains are done: writing them belongs to the
  * next frame of each (bug: with two swapchains in one present the first one's lines counted twice for the second) */
-void write_lines(uint64_t t)
+void write_lines(uint64_t t, uint64_t present)
 {
     for (chain &c : chains) {
-        char line[1300], more[200], summary[1300], threads[1500];
+        char line[1300], more[200], summary[1300], threads[1500], in[sizeof stuck.text] = "";
         uint32_t who = tid();
         uint64_t from;
         {
@@ -438,8 +503,13 @@ void write_lines(uint64_t t)
         if (line[0]) {
             threads[0] = 0;
             put_threads(threads, sizeof threads, who, from, t);   /* (first: a slow log must not delay it) */
+            {
+                tt::ScopedLock l(late_mu);
+                if (stuck.from == present) memcpy(in, stuck.text, sizeof in);
+            }
             tt_log("%s", line);
             tt_log("  in that frame: %s%s\n", threads, more);
+            if (in[0]) tt_log("%s\n", in);
         }
         if (summary[0]) tt_log("%s\n", summary);
     }
@@ -560,12 +630,14 @@ WINAPI VkResult timed_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
     uint32_t n = pi && tt_probe_read_val(pi, &info, &st) ? std::min<uint32_t>(info.swapchainCount, 8) : 0;
     if (n && tt_probe_read_range(info.pSwapchains, n * sizeof *sc, &st)) memcpy(sc, info.pSwapchains, n * sizeof *sc);
     else n = 0;
+    begin_present(from, __builtin_frame_address(0));
     VkResult r = plain_vkQueuePresentKHR(q, pi);
+    end_present();
     if (r < 0) return r;
     const uint64_t t = now();
     bool lines = false;
     for (uint32_t i = 0; i < n; i++) lines |= presented((uint64_t)sc[i], from, t, __builtin_return_address(0));
-    if (lines) write_lines(t);
+    if (lines) write_lines(t, from);
     return r;
 }
 void (WINAPI *plain_vkDestroySwapchainKHR)(VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a);
@@ -583,9 +655,11 @@ unsigned (*plain_eglSwapBuffers)(void *dpy, void *surf);
 unsigned timed_eglSwapBuffers(void *dpy, void *surf)
 {
     uint64_t from = now();
+    begin_present(from, __builtin_frame_address(0));
     unsigned ok = plain_eglSwapBuffers(dpy, surf);
+    end_present();
     const uint64_t t = now();
-    if (ok && presented((uint64_t)(uintptr_t)surf, from, t, nullptr)) write_lines(t);
+    if (ok && presented((uint64_t)(uintptr_t)surf, from, t, nullptr)) write_lines(t, from);
     return ok;
 }
 

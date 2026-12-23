@@ -7,7 +7,8 @@
  *   thread    the same on another thread, which the presenting one waits for
  *   calls     as sleep, with calls that can stall a game: the summary counts them
  *   uneven    no long frame: 4 ms and 9 ms in turn
- *   vblank    DwmFlush for at least 110 ms
+ *   vblank    DwmFlush for at least 150 ms
+ *   driver    vkQueuePresentKHR after rendering that takes 100 ms (lavapipe waits for it there)
  *   io        GetOverlappedResult without an event for 60 ms, and alertable for 60 ms, on a pipe that is written to later
  *   log       as sleep, with a reader of the log that is behind: the next frame is long too
  *   feed      the presenting thread waits for a semaphore that a thread named "FeederThread" releases; in one frame that thread computes
@@ -250,6 +251,15 @@ static void long_frame(const char *mode)
 }
 
 struct target { HWND hwnd; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[16]; VkCommandBuffer cb[16]; int ready[16]; };
+static VkEvent rendered;
+static PFN_vkSetEvent vkSetEvent;
+static DWORD WINAPI render(void *unused)
+{
+    (void)unused;
+    Sleep(100);
+    vkSetEvent(dev, rendered);
+    return 0;
+}
 static int vulkan(const char *mode)
 {
     const uint32_t targets = !strcmp(mode, "two") ? 2 : 1;
@@ -347,7 +357,7 @@ static int vulkan(const char *mode)
             VkResult r = vkWaitForPresentKHR(dev, target[0].sc, 1000, 100000000);
             if (r != VK_TIMEOUT) DIE("vkWaitForPresentKHR -> %d", (int)r);
         }
-        else if (f == WARM) long_frame(mode);
+        else if (f == WARM && strcmp(mode, "driver")) long_frame(mode);
         else Sleep(12);
         uint32_t index[2];
         VkSwapchainKHR sc[2];
@@ -374,9 +384,27 @@ static int vulkan(const char *mode)
             w->ready[i] = 1;
         }
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = targets, .pSwapchains = sc, .pImageIndices = index };
+        HANDLE rendering = NULL;
+        if (f == WARM && !strcmp(mode, "driver")) {
+            DFN(vkCreateEvent); DFN(vkCmdWaitEvents);
+            vkSetEvent = (PFN_vkSetEvent)(void *)gdpa(dev, "vkSetEvent");
+            VkEventCreateInfo ei = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+            VkCommandBuffer cb;
+            VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1 };
+            VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+            VK(vkCreateEvent(dev, &ei, NULL, &rendered));
+            VK(vkAllocateCommandBuffers(dev, &cai, &cb));
+            VK(vkBeginCommandBuffer(cb, &bi));
+            vkCmdWaitEvents(cb, 1, &rendered, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, NULL, 0, NULL, 0, NULL);
+            VK(vkEndCommandBuffer(cb));
+            VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            if (!(rendering = CreateThread(NULL, 0, render, NULL, 0, NULL))) DIE("thread");
+        }
         double from = now_ms();
         VK(vkQueuePresentKHR(queue, &pi));
         presented(from);
+        if (rendering) { WaitForSingleObject(rendering, 20000); CloseHandle(rendering); }
     }
     if (fed) { stop_crunching = true; WaitForMultipleObjects(2, feeding, TRUE, 20000); }
     VK(vkDeviceWaitIdle(dev));

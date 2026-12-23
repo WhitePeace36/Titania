@@ -36,6 +36,8 @@ case $mode in
     vblank) printf '%s\n' "$hitches" | grep -q "other waits \(1[4-9][0-9]\|[2-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
     io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
     glwait) printf '%s\n' "$hitches" | grep -q "present [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the compositor"; exit 1; } ;;
+    driver) printf '%s\n' "$hitches" | grep -q "present \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the present"; exit 1; }
+        printf '%s\n' "$out" | grep -q "\]   $ms into the present: [a-z_0-9.]* (system call [0-9]*) from .*libvulkan_lvp\.so+0x[0-9a-f]*, .*titania+0x[0-9a-f]*$" || { echo "FAIL: no line for what the present waited in"; exit 1; } ;;
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
         printf '%s\n' "$hitches" | grep 'pipelines' && { echo "FAIL: pipelines"; exit 1; } ;;
     pipeline) printf '%s\n' "$hitches" | grep -q "pipelines \([89]\|[1-9][0-9]\)[0-9]\.[0-9] ms ([0-9]* x, longest $ms), " || { echo "FAIL: no line for the pipelines"; exit 1; } ;;

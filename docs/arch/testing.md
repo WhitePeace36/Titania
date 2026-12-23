@@ -74,6 +74,11 @@ usual length, 5 ms at least), for the threads of the chain and the three busiest
 is not what the frame waited for. A name is the one the program gave (`SetThreadDescription`), or Linux's. The first thread after a
 wake that Titania or the kernel made (a timer, the end of I/O) can be a helper of Titania.
 
+A present of 5 ms or more adds a line with what it waited in, looked at once, after 5 ms: `5.1 ms into the present:
+drm_syncobj_array_wait (system call 16) from libdrm.so.2+0x9d3f, libvulkan_radeon.so+0x1c2d3e, titania+0x64ae06`: the kernel's
+function, then who called, innermost first. The callers are the return addresses found on the stack: the first is the one that
+waits, among the later ones can be old ones. A `libVkLayer_...` or overlay library before the driver means a layer.
+
 Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:
 frames more than 1.5 times longer or shorter than the one before them, by at least 1 ms. Many of those with few hitches
