@@ -73,12 +73,17 @@ src/dnsapi.cpp          ^fuzz-regress
 src/cursoricon.cpp      ^fuzz-regress
 src/version.cpp         ^fuzz-regress
 
+# the sandbox and its question: the runner's self-test
+tests/sandbox.sh        ^parallel test runner\b
+tests/in_sandbox.sh     ^parallel test runner\b
+tests/ci_smoke.sh       ^parallel test runner\b
+gen/corpus.sh           ^parallel test runner\b
+
 # no test sees these
 *.md                    NONE
 docs/*                  NONE
 gen/missing/*           NONE
 gen/wtest/*             NONE
-gen/corpus.sh           NONE
 # the conformance tests have their own selection: make conformance DLL=changed
 gen/conformance/*       NONE
 tests/conformance/*     NONE
