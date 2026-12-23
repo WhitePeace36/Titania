@@ -1247,12 +1247,8 @@ int tt_explorer_main(void)
         if (!fstat(3, &a) && !stat(lk.c_str(), &l) && a.st_dev == l.st_dev && a.st_ino == l.st_ino) {
             unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
             fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
-            DWORD me = (DWORD)getpid();
-            auto session_alive = [me]() -> bool {
-                for (const tt_procinfo &p : tt_proclist()) if (p.pid != me && p.session) return true;
-                return false;
-            };
-            for (int idle = 0; idle < 3; idle = session_alive() ? 0 : idle + 1) sleep(1);
+            extern bool tt_services_session_alive(void);   /* services.cpp */
+            for (int idle = 0; idle < 3; idle = tt_services_session_alive() ? 0 : idle + 1) sleep(1);
             return 0;
         }
     }

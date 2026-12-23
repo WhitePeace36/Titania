@@ -41,6 +41,7 @@ const char *tt_rt_dir(void);
 void tt_token_elevate_process(void);          /* security.cpp */
 void tt_services_autostart(bool delayed);     /* services.cpp */
 DWORD tt_services_explorer_pid(void);         /* services.cpp */
+bool tt_services_session_alive(void);         /* services.cpp */
 
 using namespace ts;
 
@@ -550,12 +551,13 @@ void serve(int c)
 
 /* another process of the prefix is there (the session) */
 /* a program of the user's session runs (the service hosts, session 0, do not keep each other alive) */
-bool session_alive(void)
+bool program_runs(void)
 {
     DWORD me = (DWORD)getpid(), ex = tt_services_explorer_pid();
     for (auto &p : tt_proclist()) if (p.pid != me && p.pid != ex && p.session) return true;
     return false;
 }
+bool session_alive(void) { return tt_services_session_alive(); }   /* ... or starts (bug: a program that still loaded did not count) */
 
 /* M4: what "boot" and "logon" are for a prefix. Boot: the first session since the host booted (its boot id, kept in
  * the prefix). Logon: the first session since the user logged in to the host, once per login (a marker in the user's
@@ -1847,7 +1849,7 @@ int tt_svchost_main(void)
         bool off = !tt_prefix || (off_env && *off_env && strcmp(off_env, "0")) || strcmp(tt_service_name, "netsvcs"), booted = off, delayed = off;
         for (int idle = 0, up = 0;; up++) {
             bool alive = session_alive();
-            if (alive && !booted) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
+            if (!booted && program_runs()) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
             if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
             idle = alive ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over (no further second holding the locks) */

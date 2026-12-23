@@ -674,11 +674,13 @@ static void test_service_status_concurrent(void)
         SERVICE_STATUS st;
         memset(&st, 0, sizeof st);
         for (int i = 0; i < 100; i++) {
-            if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING && st.dwCheckPoint == 1419) break;
+            if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING) break;
             Sleep(50);
         }
-        CHECK(st.dwCurrentState == SERVICE_RUNNING && st.dwCheckPoint == 1419,
-              "expected SERVICE_RUNNING cp=1419, got state=%lu cp=%lu", (unsigned long)st.dwCurrentState, (unsigned long)st.dwCheckPoint);
+        /* Windows 10.0.26100.34034 (win-26100-q1440 run9, sweep130_win26100_{x64,x86}.tsv q1440.service.RUNNING.1419): the
+         * checkpoint and wait hint of a state that is not pending read back as 0 */
+        CHECK(st.dwCurrentState == SERVICE_RUNNING && st.dwCheckPoint == 0 && st.dwWaitHint == 0,
+              "expected SERVICE_RUNNING cp=0 hint=0, got state=%lu cp=%lu hint=%lu", (unsigned long)st.dwCurrentState, (unsigned long)st.dwCheckPoint, (unsigned long)st.dwWaitHint);
         SERVICE_STATUS c_st;
         CHECK(ControlService(svc, SERVICE_CONTROL_STOP, &c_st), "ControlService STOP failed");
         for (int i = 0; i < 100; i++) {

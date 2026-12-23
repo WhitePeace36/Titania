@@ -581,9 +581,12 @@ status read_status(const std::string &name)
     status s = raw_status(name);
     if (s.state != SVC_STOPPED && !alive(s)) {   /* the process is gone */
         if (s.state != SVC_STOP_PENDING && !s.exit) s.exit = 1067;   /* ERROR_PROCESS_ABORTED */
-        s.state = SVC_STOPPED; s.controls = 0; s.checkpoint = 0; s.wait = 0; s.pid = 0;
+        s.state = SVC_STOPPED; s.controls = 0; s.checkpoint = 0; s.wait = 0;
     }
-    if (s.connected == STARTING) { s.pid = 0; s.connected = 0; }
+    /* a pid only for a process that runs the service and was alive just now: who waits for its end never waits for one that
+     * is over (bug: the file keeps a stopped service's pid, so a watch on one looked again and again, a full core) */
+    if (s.state == SVC_STOPPED || s.connected == STARTING) s.pid = 0;
+    if (s.connected == STARTING) s.connected = 0;
     return s;
 }
 /* 0 or the Windows error. Windows keeps the state in memory, so a full disk must not stop a service from starting or
@@ -608,6 +611,7 @@ DWORD write_status(const std::string &name, const status &s)
     close(fd);
     return w == SIZE ? 0 : err;
 }
+uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }   /* for deadlines: stands still while the host sleeps, as poll() does */
 /* Waits for a change below <prefix>/services (a state, configuration or pid file replaced or removed) without waking up
  * when nothing happens. Made before the first look at the files, so no change is missed: look, wait, look again. */
 struct dir_watch {
@@ -630,24 +634,26 @@ struct dir_watch {
         return r != 0 || fd < 0;
     }
 };
-/* readable when the process ends; -1: gone already */
+/* readable when the process ends; -1: gone already, or no descriptor left. Never one that is readable by now: it would keep
+ * a poll set from sleeping (alive() takes a zombie for a running process where /proc is another PID namespace's) */
 int pidfd_of(const status &s)
 {
     int fd = s.pid ? (int)syscall(SYS_pidfd_open, (pid_t)s.pid, 0) : -1;
-    if (fd >= 0 && !alive(s)) { close(fd); fd = -1; }   /* the id was another process's by then */
+    pollfd p = { fd, POLLIN, 0 };
+    if (fd >= 0 && (!alive(s) /* the id was another process's by then */ || tt_poll_eintr(&p, 1, 0))) { close(fd); fd = -1; }
     return fd;
 }
 /* the service's status as soon as done() accepts it, else the last one after ms milliseconds */
 template <class F> status wait_status(dir_watch &w, const std::string &name, int ms, F done)
 {
-    uint64_t end = tt_tick_ms() + (uint64_t)ms;
+    uint64_t end = now_ms() + (uint64_t)ms;
     for (;;) {
         status s = read_status(name);
-        uint64_t now = tt_tick_ms();
+        uint64_t now = now_ms();
         if (done(s) || now >= end) return s;
         int p = pidfd_of(s);
         if (s.pid && p < 0 && !alive(s)) continue;   /* it has just ended */
-        w.wait({ { p, POLLIN, 0 } }, (int)(end - now));   /* (poll ignores a -1) */
+        w.wait({ { p, POLLIN, 0 } }, (int)std::min<uint64_t>(end - now, s.pid && p < 0 ? 50 : INT_MAX));   /* (poll ignores a -1; no descriptor left: look) */
         if (p >= 0) close(p);
     }
 }
@@ -693,9 +699,9 @@ void remove_socket(const std::string &name, const status &s)
 bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
 {
     out->clear();
-    uint64_t end = tt_tick_ms() + (uint64_t)timeout_ms;
+    uint64_t end = now_ms() + (uint64_t)timeout_ms;
     for (;;) {
-        uint64_t now = tt_tick_ms();
+        uint64_t now = now_ms();
         if (now >= end) return false;
         pollfd p = { fd, POLLIN, 0 };
         uint64_t rem = end - now;
@@ -710,12 +716,6 @@ bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
         *out += c;
     }
 }
-int ctl_connect(int fd, const sockaddr *a, socklen_t al)
-{
-    int rc;
-    do { rc = connect(fd, a, al); } while (rc < 0 && errno == EINTR);
-    return rc;
-}
 bool ctl_write(int fd, const std::string &s)
 {
     size_t at = 0;
@@ -726,6 +726,30 @@ bool ctl_write(int fd, const std::string &s)
         at += (size_t)n;
     }
     return true;
+}
+/* one control for the service process pid/start, its answer within ms milliseconds in all (bug: connect, send and answer had
+ * that time each): 0, or ERROR_SERVICE_REQUEST_TIMEOUT (documented for a service that does not answer in time; connect
+ * waits too, when the queue of a service that does not run is full), or ERROR_SERVICE_CANNOT_ACCEPT_CTRL */
+DWORD ctl_request(const std::string &name, DWORD pid, uint64_t start, const char *tag, DWORD code, int ms, std::string *answer)
+{
+    const uint64_t end = now_ms() + (uint64_t)ms;
+    auto left = [&] { uint64_t now = now_ms(); return now < end ? (int)(end - now) : 0; };
+    socklen_t al; sockaddr_un a;
+    int fd = control_addr(name, pid, start, &a, &al) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
+    if (fd < 0) return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+    bool ok = false;
+    for (int l; !ok && (l = left());) {
+        struct timeval tv = { l / 1000, l % 1000 * 1000 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        ok = !connect(fd, (sockaddr *)&a, al);
+        if (!ok && errno != EINTR && errno != EAGAIN) break;
+    }
+    char req[32];
+    snprintf(req, sizeof req, "%s\t%u\n", tag, (unsigned)code);
+    ok = ok && tt_hb_peer_ok(fd) &&   /* the dispatcher: a Titania process of ours */
+         ctl_write(fd, req) && ctl_read_line(fd, answer, 64, left());
+    close(fd);
+    return ok ? 0 : left() ? ERROR_SERVICE_CANNOT_ACCEPT_CTRL : ERROR_SERVICE_REQUEST_TIMEOUT;
 }
 
 /* registry mirror: HKLM\SYSTEM\CurrentControlSet\Services\<name> */
@@ -1182,18 +1206,15 @@ static bool deps_circular(const std::string &deps, const std::string &name)
     tt_set_last_error(1059 /* ERROR_CIRCULAR_DEPENDENCY */);
     return true;
 }
-/* the display name is another service's name or display name: ERROR_DUPLICATE_SERVICE_NAME (documented for CreateService
- * and ChangeServiceConfig; bug: only the names were compared, and not at all by ChangeServiceConfig) */
+/* the display name is another service's name: ERROR_DUPLICATE_SERVICE_NAME; two equal display names are fine (Windows 26100
+ * run 9, sweep130 q1440.service.CreateServiceW.display_name_*; for ChangeServiceConfig only the second is recorded) */
 static std::vector<std::string> installed(void);
 static bool display_taken(const config &c)
 {
-    auto same = [&](const std::string &name, const std::string &display) {
-        return strcasecmp(name.c_str(), c.name.c_str()) &&
-               (!strcasecmp(name.c_str(), c.display.c_str()) || !strcasecmp(display.c_str(), c.display.c_str()));
-    };
+    auto same = [&](const std::string &name) { return strcasecmp(name.c_str(), c.name.c_str()) && !strcasecmp(name.c_str(), c.display.c_str()); };
     bool taken = false;
-    for (const std_svc &b : builtins) taken = taken || same(b.name, b.display);
-    for (const std::string &n : taken ? std::vector<std::string>() : installed()) { config o; taken = taken || (load_config(n, o) && same(o.name, o.display)); }
+    for (const std_svc &b : builtins) taken = taken || same(b.name);
+    for (const std::string &n : taken ? std::vector<std::string>() : installed()) taken = taken || same(n);
     if (taken) tt_set_last_error(ERROR_DUPLICATE_SERVICE_NAME_);
     return taken;
 }
@@ -1606,6 +1627,8 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
         if (!acts.empty()) memcpy(acts.data(), f.actions, acts.size() * sizeof(sc_action));
         for (const sc_action &a : acts) {
             if (a.type > 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            /* ChangeServiceConfig2 page: "the caller must have the SE_SHUTDOWN_NAME privilege" (the error is not recorded) */
+            if (a.type == 2 /* SC_ACTION_REBOOT */ && !tt_privilege_enabled(19)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
             if ((a.type == 1 || a.type == 4) && !service_has(s, 0x10 /* SERVICE_START */)) return FALSE;   /* a restart needs that right too (review 162 L3) */
             in.fail_actions += std::to_string(a.type) + "," + std::to_string(a.delay) + ";";
         }
@@ -1813,12 +1836,12 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     if (wait) {
         ok = false;
         int pfd = (int)syscall(SYS_pidfd_open, pid, 0);
-        for (uint64_t end = tt_tick_ms() + 30000;;) {   /* (it writes its state right after it serves) */
+        for (uint64_t end = now_ms() + 30000;;) {   /* (it writes its state right after it serves) */
             if (running()) { ok = true; break; }
-            int ws; if (waitpid(pid, &ws, WNOHANG) == pid) { pid = 0; break; }   /* it ended (another one serves, or it failed) */
-            uint64_t now = tt_tick_ms();
+            int ws; if (waitpid(pid, &ws, WNOHANG)) { pid = 0; break; }   /* it ended (another one serves, or it failed); -1: the program's own wait() took it */
+            uint64_t now = now_ms();
             if (now >= end) break;
-            w.wait({ { pfd, POLLIN, 0 } }, (int)(end - now));
+            w.wait({ { pfd, POLLIN, 0 } }, (int)std::min<uint64_t>(end - now, pfd < 0 ? 50 : 30000));   /* (no descriptor left: look) */
         }
         if (pfd >= 0) close(pfd);
         if (!ok && pid) TT_TRACE("%s: the service process does not serve\n", builtins[b].name);
@@ -1923,6 +1946,7 @@ static DWORD start_host(int g, int fd, bool *failed)
     if (all < 0) return 0;
     /* (not blocking: held exclusively only by a waiter for the hosts' end; a host then just is not waited for) */
     flock(all, LOCK_SH | LOCK_NB);
+    if (g < 0) (void)futimens(fd, nullptr);   /* services.lock's time: this session's start, by the state files' clock (failure_watch) */
     pid_t child; char *exe = nullptr;
     int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe);
     close(all);   /* (the host's descriptor keeps it) */
@@ -1965,10 +1989,10 @@ static DWORD host_pid(int g, bool wait)
     int fd = open_lock(host_file(g, ".lock"));
     if (fd >= 0) {
         std::unique_ptr<dir_watch> w;   /* (only made when there is something to wait for) */
-        for (uint64_t end = tt_tick_ms() + 1000;;) {   /* another process may be starting it: its pid file comes right after the lock */
+        for (uint64_t end = now_ms() + 1000;;) {   /* another process may be starting it: its pid file comes right after the lock */
             if (!flock(fd, LOCK_EX | LOCK_NB)) { got = start_host(g, fd, &local_failed); break; }
             if ((got = host_listed(g)) || !wait) break;
-            uint64_t now = tt_tick_ms();
+            uint64_t now = now_ms();
             if (now >= end) break;
             if (!w) { w.reset(new dir_watch); continue; }
             w->wait({}, (int)(end - now));
@@ -2001,23 +2025,14 @@ DWORD tt_services_host_parent(void)
 }
 /* Send an SCM-originated control (SHUTDOWN/STOP/PRESHUTDOWN) to a running installed service with short timeouts so
  * a wedged handler cannot block session-end teardown in services.exe. */
-static bool send_scm_control(const std::string &name, DWORD pid, uint64_t start, DWORD code)
+static void send_scm_control(const std::string &name, DWORD pid, uint64_t start, DWORD code)
 {
-    socklen_t al; sockaddr_un a;
-    int fd = control_addr(name, pid, start, &a, &al) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    if (fd < 0) return false;
-    struct timeval tv = { 0, 500000 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    bool ok = !ctl_connect(fd, (sockaddr *)&a, al) && tt_hb_peer_ok(fd);
-    if (ok) {
-        char req[32];
-        snprintf(req, sizeof req, "%s\t%u\n", CTL_TAG, (unsigned)code);
-        std::string r;
-        ok = ctl_write(fd, req) && ctl_read_line(fd, &r, 64, 500);
-    }
-    close(fd);
-    return ok;
+    std::string r;
+    (void)ctl_request(name, pid, start, CTL_TAG, code, 500, &r);
 }
+/* failure commands (failure_watch) that may still run; they end with the session, as the services do */
+static pthread_mutex_t g_fail_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<status> g_fail_commands;
 /* Session-end teardown of user-installed services: after all user-session processes have exited, deliver
  * SERVICE_CONTROL_SHUTDOWN (or STOP / PRESHUTDOWN if accepted) to every running installed service verified to belong
  * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, and
@@ -2052,6 +2067,13 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         live.push_back({ std::move(stem), st.pid, st.start, code, pfd });
     }
     closedir(dp);
+    {
+        tt::ScopedLock lk(g_fail_lock);
+        for (const status &c : g_fail_commands) {
+            int pfd = pidfd_of(c);
+            if (pfd >= 0) live.push_back({ "a failure command", c.pid, c.start, 0, pfd });
+        }
+    }
     if (live.empty()) return true;
 
     auto close_all = [&] { for (target &t : live) if (t.pidfd >= 0) { close(t.pidfd); t.pidfd = -1; } };
@@ -2072,13 +2094,13 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         }
     }
 
-    uint64_t deadline = tt_tick_ms() + 2000;
+    uint64_t deadline = now_ms() + 2000;
     for (;;) {
         std::vector<pollfd> pfds;
         for (target &t : live) if (still_alive(t)) pfds.push_back({ t.pidfd, POLLIN, 0 });
         if (pfds.empty()) { close_all(); return true; }
         if (session_alive()) { close_all(); return false; }
-        uint64_t now = tt_tick_ms();
+        uint64_t now = now_ms();
         if (now >= deadline) break;
         tt_poll_eintr(pfds.data(), pfds.size(), (int)std::min<uint64_t>(deadline - now, 100));
     }
@@ -2093,12 +2115,12 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         any_signaled = true;
     }
     if (any_signaled) {
-        uint64_t kill_dl = tt_tick_ms() + 500;
+        uint64_t kill_dl = now_ms() + 500;
         for (;;) {
             std::vector<pollfd> pfds;
             for (target &t : live) if (still_alive(t)) pfds.push_back({ t.pidfd, POLLIN, 0 });
             if (pfds.empty()) break;
-            uint64_t now = tt_tick_ms();
+            uint64_t now = now_ms();
             if (now >= kill_dl) {
                 for (target &t : live) if (still_alive(t)) syscall(SYS_pidfd_send_signal, t.pidfd, SIGKILL, NULL, 0);
                 break;
@@ -2134,7 +2156,8 @@ static bool session_starting(void)
     fclose(f);
     return found;
 }
-static bool session_alive(void)
+/* a program of the user's session runs or starts: what services.exe, the svchost.exe hosts and explorer.exe live for */
+bool tt_services_session_alive(void)
 {
     DWORD ex = tt_services_explorer_pid();
     for (const tt_procinfo &p : tt_proclist()) if (p.pid != (DWORD)getpid() && p.pid != ex && p.session) return true;
@@ -2152,8 +2175,10 @@ struct failure_watch {
     struct service { std::string name; DWORD pid = 0; uint64_t start = 0; bool over = true; int pidfd = -1; DWORD count = 0; uint64_t last = 0, due = 0; sc_action act = {}; };
     struct job { std::string name, command; DWORD type; };
     std::map<std::string, service> all;
-    bool first = true;
+    struct timespec since;   /* when this session's services.exe was started (start_host) */
+    bool blind = false;      /* a running service without a pidfd (no descriptor left): scan once a second */
     static inline std::atomic<int> busy{ 0 };   /* actions that run now */
+    explicit failure_watch(const struct timespec &t) : since(t) {}
 
     static WINAPI DWORD act(void *p)
     {
@@ -2171,6 +2196,12 @@ struct failure_watch {
                                                   (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
             tt_spawn_elevate = false;
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
+            else {
+                status c; c.pid = pi.pid; c.start = tt_proc_start((pid_t)pi.pid); c.has_start = true;
+                tt::ScopedLock lk(g_fail_lock);
+                std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
+                g_fail_commands.push_back(c);
+            }
             for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
         } else {   /* a restart; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
@@ -2200,6 +2231,13 @@ struct failure_watch {
     /* looks at every installed service's state file */
     void scan()
     {
+        /* an ended process's pidfd leaves the set here, whatever became of its state file (bug: DeleteService removed the
+         * file first, the descriptor stayed, always readable: a full core until the session's end) */
+        for (auto &x : all) {
+            pollfd p = { x.second.pidfd, POLLIN, 0 };
+            if (p.fd >= 0 && tt_poll_eintr(&p, 1, 0)) { close(p.fd); x.second.pidfd = -1; }
+        }
+        blind = false;
         DIR *d = opendir(dir().c_str());
         if (!d) return;
         while (dirent *e = readdir(d)) {
@@ -2207,16 +2245,25 @@ struct failure_watch {
             if (n <= 6 || strcmp(e->d_name + n - 6, ".state")) continue;
             std::string name(e->d_name, n - 6);
             if (find_builtin(name) >= 0) continue;
+            struct stat f;
+            if (stat(state_path(name).c_str(), &f)) continue;   /* (before the read: the time is never newer than the content) */
             status st = raw_status(name);
             if (!st.pid || !st.has_start || st.connected == STARTING) continue;
             service &s = all[name];
             const bool ended = st.state != SVC_STOPPED && !alive(st);
-            if (s.pid != st.pid || s.start != st.start) {   /* a new instance; one an earlier session left dead is no failure */
+            if (s.pid != st.pid || s.start != st.start) {
+                /* a new instance. One that had ended before this session is no failure now (bug: "ended at the first look" took
+                 * a crash in the session's first moments for an old one, and an old stop with an error for a new one) */
+                const bool old = f.st_mtim.tv_sec < since.tv_sec || (f.st_mtim.tv_sec == since.tv_sec && f.st_mtim.tv_nsec < since.tv_nsec);
                 if (s.pidfd >= 0) close(s.pidfd);
-                s.name = name; s.pid = st.pid; s.start = st.start; s.over = first && ended; s.pidfd = -1;
+                s.name = name; s.pid = st.pid; s.start = st.start; s.over = old && (ended || st.state == SVC_STOPPED); s.pidfd = -1;
             }
             if (s.over) continue;
-            if (st.state != SVC_STOPPED && !ended) { if (s.pidfd < 0) s.pidfd = pidfd_of(st); continue; }
+            if (st.state != SVC_STOPPED && !ended) {
+                if (s.pidfd < 0) s.pidfd = pidfd_of(st);
+                blind = blind || s.pidfd < 0;
+                continue;
+            }
             s.over = true;
             if (s.pidfd >= 0) { close(s.pidfd); s.pidfd = -1; }
             config c;
@@ -2224,7 +2271,6 @@ struct failure_watch {
             if (ended) remove_socket(name, st);
         }
         closedir(d);
-        first = false;
     }
     /* starts what is due; ms until the next one (at most `ms`) */
     int run_due(int ms)
@@ -2275,23 +2321,26 @@ int tt_services_main(void)
     unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
     dir_watch w;
-    failure_watch services;
+    failure_watch services(a.st_mtim);
     do {
-        uint64_t next = tt_tick_ms() + 1000;
-        bool changed = true;
+        uint64_t next = now_ms() + 1000;
+        bool changed = true, here = true;
         for (int idle = 0; idle < 3;) {   /* (the session is asked for once a second) */
             if (changed) services.scan();
-            uint64_t now = tt_tick_ms();
+            uint64_t now = now_ms();
             if (now >= next) {
                 next = now + 1000;
-                idle = session_alive() || services.busy ? 0 : idle + 1;
-                changed = false;
+                here = tt_services_session_alive();
+                idle = here || services.busy ? 0 : idle + 1;
+                changed = services.blind;
                 continue;
             }
             int ms = (int)(next - now);
-            changed = w.wait(services.fds(), idle ? ms : services.run_due(ms));   /* no action once the session is over */
+            /* no action once the session is over: one that still runs delays the end but starts no other (bug: a service that
+             * crashed at every start kept the session open, and was started again, for as long as it liked) */
+            changed = w.wait(services.fds(), here ? services.run_due(ms) : ms);
         }
-    } while (!shutdown_installed_services(session_alive));
+    } while (!shutdown_installed_services(tt_services_session_alive));
     return 0;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
@@ -2476,32 +2525,16 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
         emit(v.st);
         if (code != 4) { tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL); return FALSE; }
     }
-    socklen_t al; sockaddr_un a;
-    int fd = control_addr(v.name, v.st.pid, v.st.start, &a, &al) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    /* the service answers within 30 s, its connection queue may be full when it does not (bug: connect waited for good) */
-    const int ms = answer_ms();
-    struct timeval tv = { ms / 1000, ms % 1000 * 1000 };
-    if (fd >= 0) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    const int bad = fd < 0 ? EBADF : ctl_connect(fd, (sockaddr *)&a, al) ? errno : 0;
-    if (bad || !tt_hb_peer_ok(fd)) {   /* the dispatcher: a Titania process of ours */
-        if (fd >= 0) close(fd);
-        emit(v.st);
-        tt_set_last_error(bad == EAGAIN ? ERROR_SERVICE_REQUEST_TIMEOUT : ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
-        return FALSE;
-    }
-    DWORD reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
-    char tag[8], req[32]; snprintf(req, sizeof req, "%s\t%u\n", test_env("TITANIA_TEST_SCM_TAG", tag) ? tag : CTL_TAG, code);
+    char tag[8];
     std::string r;
-    const uint64_t asked = tt_tick_ms();
-    if (ctl_write(fd, req) && !ctl_read_line(fd, &r, 64, ms)) {   /* no answer in time (documented: ERROR_SERVICE_REQUEST_TIMEOUT), or the process ended */
-        if (tt_tick_ms() - asked >= (uint64_t)ms) reply = ERROR_SERVICE_REQUEST_TIMEOUT;
-    } else {
+    DWORD reply = ctl_request(v.name, v.st.pid, v.st.start, test_env("TITANIA_TEST_SCM_TAG", tag) ? tag : CTL_TAG, code, answer_ms(), &r);
+    if (!reply) {
+        reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
         char *end = nullptr;
         unsigned long e = strtoul(r.c_str(), &end, 10);
         if (!r.empty() && end && !*end) reply = (DWORD)e;
         else if (!r.compare(0, 9, "badproto\t")) tt_log("ControlService(%s): the service's dispatcher speaks protocol %s, not %d (another Titania version)\n", v.name.c_str(), r.c_str() + 9, CTL_PROTO);
     }
-    close(fd);
     status now = read_status(v.name);
     now.type = v.type;
     emit(now);
@@ -2928,6 +2961,7 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
         bool pending = (local[1] == SVC_START_PENDING || local[1] == SVC_STOP_PENDING ||
                         local[1] == SVC_CONTINUE_PENDING || local[1] == SVC_PAUSE_PENDING);
         r->st.type = local[0]; r->st.state = local[1]; r->st.controls = local[2]; r->st.exit = local[3]; r->st.specific = local[4];
+        if (!pending && local[1] != SVC_STOPPED) r->st.exit = r->st.specific = 0;   /* Windows 26100 (run 9, sweep130 q1440.service.PAUSED.1421): 5, 6 read back as 0, 0 */
         r->st.checkpoint = pending ? local[5] : 0;
         r->st.wait = pending ? local[6] : 0;
         r->st.pid = (DWORD)getpid(); r->st.connected = 1;
@@ -3287,7 +3321,7 @@ void *svc_watch_thread(void *)
             }
             for (const SvcWatch &x : g_svc_watches) seen.push_back({ x.sh, x.id, x.name, x.builtin, x.mask, x.sh->known, {}, "" });
         }
-        bool again = false;
+        int ms = -1;
         std::vector<pollfd> fds = { { g_svc_kick, POLLIN, 0 } };
         for (Seen &x : seen) {
             x.r = look(x.name, x.builtin, x.mask, x.known, &x.names);
@@ -3295,7 +3329,7 @@ void *svc_watch_thread(void *)
             status s; s.pid = x.r.pid; s.start = tt_proc_start((pid_t)s.pid); s.has_start = true;
             int p = pidfd_of(s);
             if (p >= 0) fds.push_back({ p, POLLIN, 0 });
-            else if (!alive(s)) again = true;   /* it ended just now */
+            else if (ms) ms = alive(s) ? 50 : 0;   /* no descriptor left: look; ended just now: the next look finds it stopped, without a pid */
         }
         std::vector<SvcWatch> fire;
         std::vector<Seen *> what;
@@ -3327,8 +3361,8 @@ void *svc_watch_thread(void *)
             for (SvcWatch &f : fire) f.sh->firing--;
             pthread_cond_broadcast(&g_svc_fire_cv);
         }
-        if (!again && fire.empty()) {
-            w.wait(fds, -1);
+        if (fire.empty()) {
+            w.wait(fds, ms);
             uint64_t n;
             (void)tt_read_some_fd(g_svc_kick, &n, sizeof n);
         }

@@ -91,6 +91,9 @@ uint32_t tt_parent_pid(void)
      * InheritedFromUniqueProcessId into a failing OpenProcess (THE FINALS, ARC Raiders: crash on the NULL result) */
     /* computed once: immutable like Windows' InheritedFromUniqueProcessId, and no syscalls on later calls */
     static const uint32_t top = [] {
+        /* the shell's explorer.exe is nobody's child, as on Windows, whoever started it (services.cpp spawn_service_host; bug:
+         * the starter's id when that was listed first, else 0) */
+        if (getenv("TITANIA_SERVICE_LOCKFD")) return 0u;
         uint32_t pp = initial_ppid ? initial_ppid : (uint32_t)getppid();
         return tt_process_scope(pp) != TT_SCOPE_NONE ? pp : 0u;
     }();

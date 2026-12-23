@@ -8,12 +8,17 @@
  *   wait    waiting costs no wake-ups and misses nothing, also when the service process is killed
  *   held    a stopped process holds the locks; stopped a service process that does not answer
  *   up/down a service stays up while the next program is still loading
+ *   quiet   services.exe and a watching program use no CPU time once things have happened; quiet2: in the next session
+ *   old, early, last: failures of the last session, of a session's first moments, and actions at a session's end
+ *   undo    a change that cannot be completed is taken back, the registry's part too
  * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
- * is 1073; full volume: writes and RegSetValueEx fail with 112. Everything else here is from Microsoft's documentation
+ * is 1073; full volume: writes and RegSetValueEx fail with 112. run9 sweep130 q1440.service.*: display names, exit codes
+ * and checkpoints (at the checks). Everything else here is from Microsoft's documentation
  * (named at the check) and not recorded on Windows. */
 #include <windows.h>
 #include <winsvc.h>
 #include <sddl.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +49,7 @@ static DWORD WINAPI handler(DWORD code, DWORD type, void *data, void *ctx)
 {
     (void)type; (void)data; (void)ctx;
     if (code == SERVICE_CONTROL_STOP) { report(SERVICE_STOP_PENDING, 0); SetEvent(stop_ev); }
+    if (code == 200) Sleep(5000);
     return NO_ERROR;
 }
 static int log_lines(const WCHAR *name, ULONGLONG *ticks, int max, char *last)
@@ -74,6 +80,7 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     report(SERVICE_RUNNING, 0);
     if (!wcscmp(what, L"crash") || (!wcsncmp(what, L"crash", 5) && run < _wtoi(what + 5))) TerminateProcess(GetCurrentProcess(), 7);   /* crash<n>: the nth start stays up */
     if (!wcscmp(what, L"late") && run < 3) { Sleep(run == 1 ? 0 : 1300); TerminateProcess(GetCurrentProcess(), 7); }
+    if (!wcscmp(what, L"paused")) { SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, SERVICE_PAUSED, SERVICE_ACCEPT_STOP, 5, 6, 1421, 778 }; SetServiceStatus(sh, &s); }
     if (!wcscmp(what, L"error") && run < 2) { report(SERVICE_STOPPED, ERROR_ACCESS_DENIED); return; }
     WaitForSingleObject(stop_ev, INFINITE);
     report(SERVICE_STOPPED, 0);
@@ -119,6 +126,14 @@ static WCHAR *display(SC_HANDLE h)
     static BYTE b[8192]; DWORD n;
     CHECK(QueryServiceConfigW(h, (QUERY_SERVICE_CONFIGW *)b, sizeof b, &n), "config");
     return ((QUERY_SERVICE_CONFIGW *)b)->lpDisplayName;
+}
+
+static void shutdown_privilege(BOOL on)
+{
+    HANDLE t; TOKEN_PRIVILEGES p = { 1, { { { 0, 0 }, on ? SE_PRIVILEGE_ENABLED : 0 } } };
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &t) && LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &p.Privileges[0].Luid) &&
+          AdjustTokenPrivileges(t, FALSE, &p, 0, NULL, NULL) && !GetLastError(), "SeShutdownPrivilege");
+    CloseHandle(t);
 }
 
 /* ---- a full disk ---- */
@@ -210,6 +225,12 @@ static void part_config(BOOL second)
     SC_HANDLE h = make(L"TfsCfg", L"run"), bits = OpenServiceW(scm, L"BITS", SERVICE_ALL_ACCESS);
     CHECK(bits != NULL, "BITS");
     if (!h || !bits) return;
+    /* ChangeServiceConfig2 page: SC_ACTION_REBOOT needs SE_SHUTDOWN_NAME */
+    SC_ACTION rb = { SC_ACTION_REBOOT, 0 };
+    SERVICE_FAILURE_ACTIONSW fr = { 0, NULL, NULL, 1, &rb };
+    shutdown_privilege(FALSE);
+    FAILS(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, &fr), ERROR_ACCESS_DENIED);
+    shutdown_privilege(TRUE);
     actions_round_trip(h);
     actions_round_trip(bits);
     SC_ACTION bad = { (SC_ACTION_TYPE)9, 0 };
@@ -257,12 +278,26 @@ static void part_config(BOOL second)
     CHECK(argc == 2 && len == 9000 && nl == 1, "a long argument: %s", last);
     stop(h);
 
-    /* CreateService and ChangeServiceConfig pages: ERROR_DUPLICATE_SERVICE_NAME, "exists ... as a service name or as another display name" */
+    /* display names, Windows 26100 run9 sweep130 (x64 = x86) q1440.service.CreateServiceW.*: another service's display name is
+     * accepted (display_name_of_another_service, .other_case, ChangeServiceConfig.display_name_of_another: 1), another service's
+     * name is not (display_name_is_a_service_name: 0/1078); service_name_is_a_display_name: 1 */
     CHECK(ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"Tfs shown"), "display name");
-    FAILS(CreateServiceW(scm, L"TfsDup", L"tfs SHOWN", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL), ERROR_DUPLICATE_SERVICE_NAME);
+    FAILS(CreateServiceW(scm, L"TfsDup", L"TFScfg", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL), ERROR_DUPLICATE_SERVICE_NAME);
+    SC_HANDLE dup = CreateServiceW(scm, L"TfsDup", L"tfs SHOWN", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL);
+    CHECK(dup && !wcscmp(display(dup), L"tfs SHOWN"), "another service's display name");
+    CHECK(make(L"Tfs shown", L"run"), "a display name as the service's name");
     SC_HANDLE o = make(L"TfsOther", L"run");
-    FAILS(ChangeServiceConfigW(o, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"Tfs shown"), ERROR_DUPLICATE_SERVICE_NAME);
+    FAILS(ChangeServiceConfigW(o, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"TFScfg"), ERROR_DUPLICATE_SERVICE_NAME);   /* (as CreateService; not recorded) */
     CHECK(!wcscmp(display(o), L"TfsOther"), "unchanged");
+    CHECK(ChangeServiceConfigW(o, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"tfs shown 2") &&
+          ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"tfs shown 2") && !wcscmp(display(h), L"tfs shown 2"), "changed to another service's display name");
+
+    /* run9 sweep130 q1440.service.PAUSED.1421: SetServiceStatus(PAUSED, exit 5, specific 6, checkpoint 1421, hint 778) reads back 0, 0, 0, 0 */
+    SC_HANDLE pa = make(L"TfsPaused", L"paused");
+    CHECK(StartServiceW(pa, 0, NULL) && reach(pa, SERVICE_PAUSED), "paused");
+    SERVICE_STATUS_PROCESS ps = query(pa);
+    CHECK(!ps.dwWin32ExitCode && !ps.dwServiceSpecificExitCode && !ps.dwCheckPoint && !ps.dwWaitHint, "exit %lu, %lu, checkpoint %lu, hint %lu", ps.dwWin32ExitCode, ps.dwServiceSpecificExitCode, ps.dwCheckPoint, ps.dwWaitHint);
+    stop(pa);
 }
 
 /* ---- two callers ---- */
@@ -382,7 +417,7 @@ static void fence(void)
 {
     SC_ACTION a = { SC_ACTION_RESTART, 0 };
     WCHAR n[32];
-    swprintf(n, 32, L"TfsFence%d", ++fences);
+    swprintf(n, 32, L"TfsFence%lu_%d", GetCurrentProcessId(), ++fences);   /* (new in every session) */
     fence_svc = make(n, L"crash2");
     set_actions(fence_svc, INFINITE, NULL, 1, &a);
     CHECK(StartServiceW(fence_svc, 0, NULL), "fence");
@@ -435,6 +470,7 @@ static void part_actions(void)
      * actions stays down */
     SC_HANDLE ok = make(L"TfsStop", L"run"), boot = make(L"TfsBoot", L"crash"), no = make(L"TfsNone", L"crash");
     SC_ACTION rb = { SC_ACTION_REBOOT, 0 };
+    shutdown_privilege(TRUE);
     set_actions(ok, INFINITE, NULL, 1, once);
     set_actions(boot, INFINITE, NULL, 1, &rb);
     CHECK(StartServiceW(ok, 0, NULL) && reach(ok, SERVICE_RUNNING), "start");
@@ -521,6 +557,8 @@ static void part_wait(void)
 }
 
 /* ---- processes that do not run ---- */
+static LONG (WINAPI *resume_process)(HANDLE);
+static DWORD WINAPI resume_soon(void *p) { Sleep(600); return resume_process(p); }
 static void part_held(const WCHAR *mode)
 {
     limit(12000);
@@ -553,7 +591,195 @@ static void part_held(const WCHAR *mode)
     CHECK(p && !suspend(p), "suspend");
     SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"200");
     for (int i = 0; i < 12; i++) { SERVICE_STATUS s; FAILS(ControlService(h, SERVICE_CONTROL_INTERROGATE, &s), ERROR_SERVICE_REQUEST_TIMEOUT); }
+    /* one time limit for the whole request: the full queue moves on after 0.6 s, then the answer does not come
+     * (bug: connect, send and answer had the time each, 1.6 s here) */
+    resume_process = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtResumeProcess");
+    CHECK(!resume_process(p), "resume");
+    Sleep(300);
+    CHECK(!suspend(p), "suspend");
+    SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"50");
+    for (int i = 0; i < 12; i++) { SERVICE_STATUS s; FAILS(ControlService(h, 200, &s), ERROR_SERVICE_REQUEST_TIMEOUT); }
+    SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"1000");
+    HANDLE t = CreateThread(NULL, 0, resume_soon, p, 0, NULL);
+    ULONGLONG t0 = GetTickCount64();
+    SERVICE_STATUS s;
+    FAILS(ControlService(h, 200, &s), ERROR_SERVICE_REQUEST_TIMEOUT);
+    t0 = GetTickCount64() - t0;
+    printf("no answer: %llu ms\n", t0);
+    CHECK(t0 >= 900 && t0 < 1400, "%llu ms, not 1000", t0);
+    WaitForSingleObject(t, INFINITE);
     TerminateProcess(p, 0);
+}
+
+/* ---- quiet ---- */
+/* ns of CPU time the threads of a process used so far (Linux' count), without tt-kuser, the clock every process has */
+static ULONGLONG cpu(DWORD pid)
+{
+    WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256];
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+    HANDLE f = FindFirstFileW(p, &fd);
+    CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/task", pid);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        for (int k = 0; k < 2; k++) {
+            swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\%ls", pid, fd.cFileName, k ? L"schedstat" : L"comm");
+            FILE *s = _wfopen(p, L"r");
+            BOOL got = s && fgets(l, sizeof l, s);
+            if (s) fclose(s);
+            if (!got || (!k && !strncmp(l, "tt-kuser", 8))) break;
+            if (k) sum += _strtoui64(l, NULL, 10);
+        }
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    return sum;
+}
+static DWORD process(const WCHAR *exe, DWORD *parent)
+{
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W e = { sizeof e };
+    DWORD r = 0;
+    for (BOOL ok = Process32FirstW(s, &e); ok && !r; ok = Process32NextW(s, &e)) if (!_wcsicmp(e.szExeFile, exe)) { r = e.th32ProcessID; if (parent) *parent = e.th32ParentProcessID; }
+    CloseHandle(s);
+    return r;
+}
+/* a busy loop uses the whole second; the session check and the reading here take a few ms */
+static void quiet(const char *after)
+{
+    static DWORD sp;
+    if (!sp) { sp = process(L"services.exe", NULL); CHECK(sp, "services.exe"); }
+    Sleep(300);
+    ULONGLONG a = cpu(GetCurrentProcessId()), b = cpu(sp);
+    Sleep(1000);
+    b = (cpu(sp) - b) / 1000; a = (cpu(GetCurrentProcessId()) - a) / 1000;
+    printf("CPU time in one second after %s: this program %llu us, services.exe %llu us\n", after, a, b);
+    CHECK(a < 50000, "after %s this program does not go quiet: %llu us", after, a);
+    CHECK(b < 50000, "after %s services.exe does not go quiet: %llu us", after, b);
+}
+static void watch(SC_HANDLE h, DWORD mask)
+{
+    static notify2 n[16]; static int used;
+    notify2 *p = &n[used++];
+    p->dwVersion = 2; p->pfn = notified;
+    DWORD e = NotifyServiceStatusChangeW(h, mask, (void *)p);
+    CHECK(!e, "watch: %lu", e);
+}
+static void part_quiet(BOOL second)
+{
+    LONG (WINAPI *suspend)(HANDLE) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtSuspendProcess");
+    LONG (WINAPI *resume)(HANDLE) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtResumeProcess");
+    if (second) {   /* what the last session left: stopped, crashed, stopped by the session's end */
+        for (int i = 0; i < 3; i++) {
+            SC_HANDLE h = OpenServiceW(scm, (const WCHAR *[]){ L"TfsQ1", L"TfsQ2", L"TfsQ4" }[i], SERVICE_ALL_ACCESS);
+            CHECK(h && query(h).dwCurrentState == SERVICE_STOPPED, "service %d", i);
+            watch(h, SERVICE_NOTIFY_RUNNING);
+        }
+        fence();   /* services.exe has started up */
+        quiet("a session change");
+        return;
+    }
+    SC_HANDLE h = make(L"TfsQ1", L"run"), c = make(L"TfsQ2", L"run"), d = make(L"TfsQ3", L"run"), w = make(L"TfsQ4", L"run");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    watch(h, SERVICE_NOTIFY_STOPPED);
+    quiet("a start");
+    stop(h);
+    CHECK(wait_told(1), "told");
+    watch(h, SERVICE_NOTIFY_RUNNING);
+    quiet("a stop, the stopped service watched");
+    CHECK(StartServiceW(c, 0, NULL) && reach(c, SERVICE_RUNNING), "start");
+    watch(c, SERVICE_NOTIFY_PAUSED);
+    HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, query(c).dwProcessId);
+    CHECK(p && TerminateProcess(p, 3) && reach(c, SERVICE_STOPPED), "kill");
+    quiet("a crash, the service watched");
+    /* the state file is gone before services.exe looks: it stands still from the stop to the delete */
+    CHECK(StartServiceW(d, 0, NULL) && reach(d, SERVICE_RUNNING), "start");
+    fence();   /* (services.exe has seen it running) */
+    p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, process(L"services.exe", NULL));
+    HANDLE dp = OpenProcess(SYNCHRONIZE, FALSE, query(d).dwProcessId);
+    CHECK(p && !suspend(p), "suspend services.exe");
+    stop(d);
+    CHECK(dp && !WaitForSingleObject(dp, 10000), "its process ends");
+    CHECK(DeleteService(d) && CloseServiceHandle(d), "delete");
+    CHECK(!resume(p), "resume");
+    quiet("a stop and delete");
+    CHECK(StartServiceW(w, 0, NULL) && reach(w, SERVICE_RUNNING), "start");
+    SC_HANDLE w2 = OpenServiceW(scm, L"TfsQ4", SERVICE_QUERY_STATUS);
+    watch(w2, SERVICE_NOTIFY_STOPPED);
+    CHECK(CloseServiceHandle(w2), "close");
+    quiet("a watched handle was closed");
+    CHECK(told == 1, "told %d times, not once", told);
+}
+
+/* ---- failures and the session ---- */
+static void part_old(BOOL second)
+{
+    if (second) {   /* (bug: the last session's stop with an error, seen first now, started it again) */
+        fence();
+        CHECK(log_lines(L"TfsOldErr", NULL, 0, NULL) == 1, "%d starts, not 1", log_lines(L"TfsOldErr", NULL, 0, NULL));
+        return;
+    }
+    SC_HANDLE h = make(L"TfsOldErr", L"error");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_STOPPED), "stops with an error");
+    fence();   /* services.exe has seen that: no actions were set */
+    SERVICE_FAILURE_ACTIONS_FLAG fl = { TRUE };
+    SC_ACTION a = { SC_ACTION_RESTART, 0 };
+    set_actions(h, INFINITE, NULL, 1, &a);
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &fl), "flag");
+}
+/* the script stops services.exe and explorer.exe as soon as they exist, before their first steps, and lets them go on
+ * when "go" is logged */
+static void part_early(void)
+{
+    CHECK(starts(L"caught", 2), "services.exe and explorer.exe are stopped");
+    SC_HANDLE h = make(L"TfsEarly", L"crash2");
+    SC_ACTION a = { SC_ACTION_RESTART, 0 };
+    set_actions(h, INFINITE, NULL, 1, &a);
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_STOPPED), "crashed");
+    log_line(L"go", "go");
+    CHECK(starts(L"TfsEarly", 2), "a crash before services.exe looked first is a failure too");
+    /* explorer.exe lists itself after this program did: it is nobody's child then too (bug: this program's) */
+    DWORD parent = 0, me = GetCurrentProcessId();
+    for (int i = 0; i < 40 && !parent; i++) { CHECK(process(L"explorer.exe", &parent), "explorer.exe"); Sleep(50); }
+    CHECK(!parent, "explorer.exe's parent is %lu (this program: %lu), not 0", parent, me);
+}
+/* the session ends while a service crashes at every start and a failure command still runs */
+static void part_last(void)
+{
+    WCHAR cmd[3 * MAX_PATH];
+    SC_HANDLE h = make(L"TfsLast", L"crash"), c = make(L"TfsLastCmd", L"crash");
+    SC_ACTION r = { SC_ACTION_RESTART, 0 }, x = { SC_ACTION_RUN_COMMAND, 0 };
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" failsleep %ls", self, dir);
+    set_actions(h, INFINITE, NULL, 1, &r);
+    set_actions(c, INFINITE, cmd, 1, &x);
+    CHECK(StartServiceW(c, 0, NULL) && StartServiceW(h, 0, NULL), "start");
+    CHECK(starts(L"failsleep", 1) && starts(L"TfsLast", 4), "restarts while the session lasts");
+}
+
+/* ---- a change that cannot be completed ---- */
+/* the script made TfsUndo's file a mount point and TfsUndoNew's a directory: storing fails at its last step, the rename */
+static void part_undo(int step)
+{
+    WCHAR txt[256], path[MAX_PATH], pfx[MAX_PATH];
+    if (step == 1) { make(L"TfsUndo", L"run"); return; }
+    SC_HANDLE h = OpenServiceW(scm, L"TfsUndo", SERVICE_ALL_ACCESS), n;
+    CHECK(h != NULL, "TfsUndo");
+    BOOL ok = ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"New name");
+    SetLastError(0);
+    if (step == 2) {
+        CHECK(!ok && !wcscmp(display(h), L"TfsUndo"), "changed %d, %ls", ok, display(h));
+        CHECK(reg_text(L"TfsUndo", L"DisplayName", txt, sizeof txt) && !wcscmp(txt, L"TfsUndo"), "the registry keeps %ls", txt);
+        n = CreateServiceW(scm, L"TfsUndoNew", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL);
+        CHECK(!n && GetLastError(), "created");
+        CHECK(!reg_text(L"TfsUndoNew", L"ImagePath", txt, sizeof txt), "a key of the failed service is left");
+        GetEnvironmentVariableW(L"TITANIA_PREFIX", pfx, MAX_PATH);
+        for (int i = 0; i < 3; i++) {
+            swprintf(path, MAX_PATH, L"Z:%ls\\services\\%ls", pfx, (const WCHAR *[]){ L"tfsundonew.state", L"tfsundonew.conf.new", L"tfsundo.conf.new" }[i]);
+            CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES, "left behind: %ls", path);
+        }
+    } else {
+        CHECK(ok && !wcscmp(display(h), L"New name") && reg_text(L"TfsUndo", L"DisplayName", txt, sizeof txt) && !wcscmp(txt, L"New name"), "changed now");
+        CHECK(make(L"TfsUndoNew", L"run"), "created now");
+    }
 }
 
 int main(void)
@@ -576,6 +802,13 @@ int main(void)
         log_line(L"failcmd", t);
         return 0;
     }
+    if (!wcscmp(argv[1], L"failsleep")) {
+        char t[32];
+        sprintf(t, "%lu", GetCurrentProcessId());
+        log_line(L"failsleep", t);
+        Sleep(120000);
+        return 0;
+    }
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     CHECK(scm != NULL, "SCM");
     if (!wcscmp(argv[1], L"racechild")) {
@@ -589,6 +822,11 @@ int main(void)
     else if (!wcscmp(argv[1], L"race")) part_race();
     else if (!wcscmp(argv[1], L"actions")) part_actions();
     else if (!wcscmp(argv[1], L"wait")) part_wait();
+    else if (!wcsncmp(argv[1], L"quiet", 5)) part_quiet(argv[1][5] != 0);
+    else if (!wcsncmp(argv[1], L"old", 3)) part_old(argv[1][3] != 0);
+    else if (!wcscmp(argv[1], L"early")) part_early();
+    else if (!wcscmp(argv[1], L"last")) part_last();
+    else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"up")) { SC_HANDLE h = make(L"TfsUp", L"run"); CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); }
     else if (!wcscmp(argv[1], L"down")) {

@@ -2,7 +2,7 @@
 # tests/test_fix_services_1440.c in a fresh prefix. Run in build*/tests: fix_services_1440.sh disk | parts [part ...]
 # RUNTIME: the titania to test
 T=${RUNTIME:-../titania}
-export TITANIA_STRICT=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server
+export TITANIA_STRICT=1 TITANIA_TEST_ENV=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server
 P=$(mktemp -d) || exit 1
 export TITANIA_PREFIX="$P"
 export XDG_RUNTIME_DIR="$P/run"   # sockets and locks of this prefix alone
@@ -18,16 +18,31 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); os.kill(os.getpid(), 
     t "$2"
     kill -KILL $H; wait $H 2>/dev/null
 }
+# catch <host>: a process stops the host (services, explorer) of the session that starts next as soon as its pid is known,
+# and lets it go on once the test has logged "go"
+catch() {
+    was=$(cat "$P/services/$1.pid" 2>/dev/null)
+    ( i=0; until n=$(cat "$P/services/$1.pid" 2>/dev/null) && [ -n "$n" ] && [ "$n" != "$was" ]; do [ $i -gt 4000 ] && exit; sleep 0.005; i=$((i+1)); done
+      kill -STOP "${n%% *}"; echo caught >> "$D/caught.log"
+      i=0; until [ -e "$D/go.log" ] || [ $i -gt 400 ]; do sleep 0.05; i=$((i+1)); done
+      kill -CONT "${n%% *}" ) &
+}
+hosts() { cat "$P"/services/services.pid "$P"/services/explorer.pid "$P"/services/svchost-*.pid; }
 case $1 in
 disk)   # <prefix>/services on a file system of 256 KB
-    bwrap --dev-bind / / --size 262144 --tmpfs "$P/services" sh "$0" disk-in "$P" "$D" || ok=0 ;;
+    bwrap --dev-bind / / --size 262144 --tmpfs "$P/services" sh "$0" disk-in "$P" "$D" || ok=0
+    t undo1
+    mkdir "$P/services/tfsundonew.conf"
+    bwrap --dev-bind / / --bind "$P/services/tfsundo.conf" "$P/services/tfsundo.conf" $T test_fix_services_1440.exe undo2 "Z:$D" || { echo "FAIL: part undo2: exit code $?"; ok=0; }
+    rmdir "$P/services/tfsundonew.conf"
+    t undo3; ended ;;
 disk-in)
     rm -rf "$P"; P=$2; D=$3; export TITANIA_PREFIX="$P" XDG_RUNTIME_DIR="$P/run"
     t disk; t disk2; ended
     [ $ok = 1 ]; exit ;;
 *)
     shift
-    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck up}; do
+    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck quiet old early last up}; do
         case $part in
         held-control)   # the lock file beside the service's socket, named as before wave 1440
             mkdir -p -m 700 "$XDG_RUNTIME_DIR/titania"
@@ -37,11 +52,21 @@ for b in b"tfsheld": h = (h ^ b) * 0x100000001b3 % 2**64
 print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG_RUNTIME_DIR/titania" "$P")" $part ;;
         held-db) hold "$P/services/scm.lock" $part ;;
         held-sched) hold "$P/services/schedule.lock" $part ;;
+        quiet) t quiet; ended; t quiet2 ;;
+        old) t old; ended; t old2 ;;
+        early) ended; catch services; catch explorer; t early; wait ;;
+        last)   # the session is over at most a second after its last program, the actions with it
+            t last; sleep 3.5
+            a=$(wc -l < "$D/TfsLast.log"); ended; b=$(wc -l < "$D/TfsLast.log")
+            [ "$a" = "$b" ] || { echo "FAIL: $((b - a)) restarts after the session's end"; ok=0; }
+            c=$(tr -d '\r' < "$D/failsleep.log")
+            if grep -q '^State:.[^ZX]' "/proc/$c/status" 2>/dev/null; then echo "FAIL: the failure command $c still runs"; ok=0; kill -KILL "$c"; fi ;;
         up) # a program that loads for 5 s: it holds the prefix's lock from its first steps on, but is not listed yet
-            t up
+            t up; h=$(hosts)
             for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sleep 5 & done
             wait
-            t down ;;
+            t down   # (a program starts the hosts that ended again)
+            [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a program was loading"; ok=0; } ;;
         *) t $part ;;
         esac
     done
