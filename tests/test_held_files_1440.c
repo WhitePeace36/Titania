@@ -710,7 +710,7 @@ static void test_stages(void)
     LONG (WINAPI *nt_set)(HANDLE, void *, void *, ULONG, int) = proc("ntdll", "NtSetInformationFile");
     LONG (WINAPI *nt_open)(HANDLE *, DWORD, void *, void *, ULONG, ULONG) = proc("ntdll", "NtOpenFile"), (WINAPI *nt_delete)(void *) = proc("ntdll", "NtDeleteFile");
     BOOLEAN yes = TRUE, no = FALSE;
-    DWORD keep = 8 /* ON_CLOSE without DELETE */;
+    DWORD keep = 8 /* ON_CLOSE without DELETE */;   /* rows 3, 8, 11-13: Ex 8/9 on a handle without DELETE_ON_CLOSE is not recorded, question 231 */
     in_dir(f[2], L"c.dat");
     for (int i = 0; i < (int)ARRAYSIZE(ways); i++) {
         BOOL ok = FALSE; HANDLE k = INVALID_HANDLE_VALUE; void *io[2]; BY_HANDLE_FILE_INFORMATION bi; FILE_ID_DESCRIPTOR id = { sizeof id };
