@@ -776,8 +776,8 @@ $(BUILD)/tests/test_disk_full_1440.exe: | $(BUILD)/tests/norename.so
 $(BUILD)/tests/test_short_names_1440.exe: | $(BUILD)/tests/dir_reads.so
 $(BUILD)/tests/forkprobe.so $(BUILD)/tests/syncfail.so $(BUILD)/tests/norename.so $(BUILD)/tests/dir_reads.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
-$(BUILD)/tests/test_folders_1440.exe: | $(BUILD)/tests/one_dirent.so
-$(BUILD)/tests/one_dirent.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
+$(BUILD)/tests/test_folders_1440.exe: | $(BUILD)/tests/dir_reads.so $(BUILD)/tests/one_dirent.so $(BUILD)/tests/folder_faults.so
+$(BUILD)/tests/one_dirent.so $(BUILD)/tests/folder_faults.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/held_sync.so: tests/held_sync.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $<

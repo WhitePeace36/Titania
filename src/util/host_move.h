@@ -27,4 +27,5 @@ void tt_streams_unlink(const char *base);
 void tt_streams_move(const char *src, const char *dst, bool replace);    /* the file src has the name dst now: its streams come along */
 #define TT_STREAMS_XATTR "user.titania.streams"                          /* on a file: it has or had streams (nobody has to read the folder to know) */
 static inline bool tt_has_streams(const char *path) { return lgetxattr(path, TT_STREAMS_XATTR, nullptr, 0) >= 0; }
+bool tt_mark_streams(const char *path);                                  /* sets it, on a read-only file too (file_path.cpp) */
 int tt_set_mark(int fd, const char *name);                               /* an attribute that says yes; no error on a file system without them (process_env.cpp) */

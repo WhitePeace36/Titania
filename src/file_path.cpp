@@ -5,6 +5,7 @@
 #include "nls.h"
 #include "util/dir_sort.h"
 #include "util/dos_wild.h"
+#include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/host_move.h"
 #include "util/sa_copy.h"
@@ -12,6 +13,7 @@
 #include "util/xattr_copy.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <set>
 #include <unordered_map>
 #include <new>
 #include "util/dos_device.h"
@@ -23,15 +25,16 @@ extern bool tt_drive_root_path(const char *u);
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
 /* fn(path, stream) for each host file "<file>:<stream>" of the file base, until it returns true. A file keeps its streams when its name gets another
- * case (bug: only those with exactly its name were found), so the case does not count, unless another file has that very name. */
-template <class F> static void each_stream(const char *base, F fn)
+ * case (bug: only those with exactly its name were found), so the case does not count, unless another file has that very name.
+ * 0, or errno when the folder could not be read to its end: there may be more. */
+template <class F> static int each_stream(const char *base, F fn)
 {
     const char *sl = strrchr(base, '/'), *name = sl ? sl + 1 : base;
     const std::string dir(base, (size_t)(name - base));
     DIR *d = *name ? opendir(sl ? dir.c_str() : ".") : nullptr;
-    if (!d) return;
+    if (!d) return *name ? errno : 0;
     const size_t n = strlen(name);
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = (errno = 0, readdir(d))) {
         const char *c = strchr(de->d_name, ':');
         if (!c || !c[1]) continue;
         const size_t fl = (size_t)(c - de->d_name);
@@ -39,9 +42,11 @@ template <class F> static void each_stream(const char *base, F fn)
         struct stat a, b;
         if ((fl != n || memcmp(de->d_name, name, n)) && !lstat((dir + std::string(de->d_name, fl)).c_str(), &a) &&
             (lstat(base, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino)) continue;
-        if (fn(dir + de->d_name, c + 1)) break;
+        if (fn(dir + de->d_name, c + 1)) { errno = 0; break; }
     }
+    const int e = errno;
     closedir(d);
+    return e;
 }
 /* Parse Windows path for invalid filename chars and NTFS ADS syntax ("file:stream" / "file:stream:$DATA" /
  * "file::$DATA"). Returns 0 on success (with *out_unix set — sbo_buf if it fits, else malloc'd — *is_ads set for
@@ -283,15 +288,16 @@ static DWORD name_error(const char *wpath, DWORD err)
 #define LEFT_XATTR "user.titania.left"   /* the empty file of main_to_stream, until it has the file's name */
 /* a "<file>:<name>" host file is one of Titania's ADS sidecars: marked when made (file.cpp, main_to_stream), or inside the prefix,
  * where nothing else makes such names (older sidecars, file systems without user xattrs). Elsewhere (Z: is the
- * host's /) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). A file that has
+ * host's /, a folder of the prefix can be a link to ~/Documents) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). A file that has
  * streams is none (bug, DATA LOSS: renamed by a Linux program to "Notes: x.pdf" it went with "Notes"). */
+static const char *in_prefix(const char *u);
+extern bool tt_really_in_prefix(const char *dir);   /* file.cpp */
 bool tt_ads_sidecar_ours(const char *path)
 {
     struct stat st;
     if (lgetxattr(path, "user.titania.ads", nullptr, 0) >= 0) return true;
     if (lgetxattr(path, LEFT_XATTR, nullptr, 0) >= 0 && !lstat(path, &st) && !st.st_size) return true;   /* (with data: a kill after the exchange, then written to) */
-    size_t pl = tt_prefix ? strlen(tt_prefix) : 0;
-    return pl && !strncmp(path, tt_prefix, pl) && (path[pl] == '/' || tt_prefix[pl - 1] == '/');
+    return in_prefix(path) && tt_really_in_prefix(std::string(path, (size_t)(strrchr(path, '/') - path)).c_str());
 }
 bool tt_is_stream(const char *path)
 {
@@ -397,6 +403,55 @@ void tt_streams_unlink(const char *base_unix)
             tt_ci_cache_invalidate_dir(v.c_str());
         }
     }
+}
+
+bool tt_mark_streams(const char *path)
+{
+    if (!setxattr(path, TT_STREAMS_XATTR, "1", 1, 0)) return true;
+    struct stat st;   /* a read-only file takes no attribute: writable for this one call (bug: no mark, and DeleteFile left the stream) */
+    if (errno != EACCES || stat(path, &st) || (st.st_mode & S_IWUSR) || chmod(path, (st.st_mode | S_IWUSR) & 07777)) return false;
+    const bool r = !setxattr(path, TT_STREAMS_XATTR, "1", 1, 0);
+    chmod(path, st.st_mode & 07777);
+    return r;
+}
+/* May u have streams? (bug: DeleteFile read the whole folder each time.) Files that got theirs before TT_STREAMS_XATTR existed have no mark: the first
+ * question of the process in a folder reads it and marks them (no mark on the folder: its watchers would be told). copying: outside of the prefix
+ * the mark of the file alone counts, so that a source folder nobody can mark is not read for every file. A move asks as the delete after it does (bug,
+ * DATA LOSS: that one found and deleted a stream the copy had not seen). Yes when the folder cannot be read; but not where nobody may read it: a delete finds none there either.
+ * shortcut: unmarked files with streams that a Linux program puts into a folder read before (cp without -a), or a new folder with the inode number of
+ * a removed one: their streams stay after a delete, as those of a file whose mark found no room on the disk. */
+static bool has_streams(const char *u, bool copying)
+{
+    if (tt_has_streams(u)) return true;
+    const bool no_marks = errno == ENOTSUP;
+    struct stat st;
+    if (!in_prefix(u) && (copying || no_marks)) return false;   /* (there a stream has a mark of its own: tt_ads_sidecar_ours) */
+    if (no_marks || (!lstat(u, &st) && S_ISLNK(st.st_mode))) return true;   /* nothing here, and no link, can be marked: look each time */
+    const char *sl = strrchr(u, '/'), *leaf = sl ? sl + 1 : u;
+    const std::string dir = sl ? std::string(u, (size_t)(leaf - u)) : "./";
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static auto &read_before = *new std::set<std::pair<dev_t, ino_t>>;
+    if (stat(dir.c_str(), &st)) return true;
+    { tt::ScopedLock l(lock); if (read_before.count({ st.st_dev, st.st_ino })) return false; }
+    DIR *d = opendir(dir.c_str());
+    if (!d) return errno != EACCES;
+    std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
+    while (struct dirent *e = (errno = 0, readdir(d))) {
+        const char *c = strrchr(e->d_name, ':');
+        if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str())) with.push_back(tt_name_fold(e->d_name, (size_t)(c - e->d_name)));
+    }
+    const bool read = !errno;
+    bool all = read;
+    if (!with.empty()) {
+        std::sort(with.begin(), with.end());
+        rewinddir(d);
+        while (struct dirent *e = (errno = 0, readdir(d)))
+            if (std::binary_search(with.begin(), with.end(), tt_name_fold(e->d_name, strlen(e->d_name))) && !tt_mark_streams((dir + e->d_name).c_str())) all = false;
+        if (errno) all = false;
+    }
+    closedir(d);
+    if (all) { tt::ScopedLock l(lock); read_before.insert({ st.st_dev, st.st_ino }); }
+    return !read || std::binary_search(with.begin(), with.end(), tt_name_fold(leaf, strlen(leaf)));
 }
 
 /* ------------------------------------------------------------------ path-based APIs */
@@ -514,8 +569,9 @@ static BOOL u8_DeleteFile(LPCSTR p)
         tt_set_last_error(err);
         return FALSE;
     }
+    const bool streams = u && !is_ads && has_streams(u, false);
     BOOL r = delete_path(p, u, false);
-    if (r && !is_ads) tt_streams_unlink(u);
+    if (r && streams) tt_streams_unlink(u);
     free(u);
     return r;
 }
@@ -842,7 +898,7 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
  * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
  * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
  * file systems. No new name: DeleteFile. */
-static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
+static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync = false);
 static std::string full_path_str(const char *in);
 static std::string pfr_make_nt_path(const char *p)
 {
@@ -897,8 +953,19 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     bool dir = st == (NTSTATUS)0xC00000D4 && ua && !stat(ua, &sd) && S_ISDIR(sd.st_mode);
     DWORD src_err = st && lstat(ua, &sd) ? tt_path_error(ua, errno) : 0;   /* the source opens first: else the new name failed */
     free(ua); free(ub);
-    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir)
-        return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
+    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir) {
+        if (!u8_CopyFile(a, b, !(flags & 1), true)) return FALSE;
+        if (u8_DeleteFile(a)) return TRUE;
+        DWORD err = tt_get_last_error();
+        const DWORD at = err == ERROR_ACCESS_DENIED ? u8_GetFileAttributes(a) : INVALID_FILE_ATTRIBUTES;
+        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_READONLY) && u8_SetFileAttributes(a, at & ~FILE_ATTRIBUTE_READONLY)) {   /* a read-only file moves too (sweep113 volume.cross) */
+            if (u8_DeleteFile(a)) return TRUE;
+            err = tt_get_last_error();
+            u8_SetFileAttributes(a, at);   /* it stays, as it was */
+        }
+        tt_set_last_error(err);
+        return FALSE;
+    }
     if (st) {
         DWORD base_err = tt_set_last_nt_error(st);
         tt_set_last_error(src_err ? name_error(a, src_err) : name_error(b, base_err));
@@ -907,11 +974,29 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     return TRUE;
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
-static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
-static bool keep_sd(HANDLE from, HANDLE to)
+static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 2 /* MOVEFILE_COPY_ALLOWED: a file may go to another drive, as documented */); }
+/* the stored attributes of from, or none; from may be on a file system without them */
+static bool dosattrib_copy(int from, int to)
+{
+    char v[32];
+    const ssize_t n = fgetxattr(from, "user.DOSATTRIB", v, sizeof v);
+    return !(n > 0 ? fsetxattr(to, "user.DOSATTRIB", v, (size_t)n, 0) : fremovexattr(to, "user.DOSATTRIB")) || errno == ENODATA || errno == ENOTSUP;
+}
+/* the descriptor and the attributes of the replaced file stay. shortcut: its creation time does not, Linux sets none (FILE-DATES) */
+static bool keep_merged(HANDLE from, HANDLE to)
 {
     tt::Ref f = tt::handle(from, TT_OBJ_FILE), t = tt::handle(to, TT_OBJ_FILE);
-    return f && t && !tt_sd_file_copy(f->u.file.fd, t->u.file.fd);
+    return f && t && !tt_sd_file_copy(f->u.file.fd, t->u.file.fd) && dosattrib_copy(f->u.file.fd, t->u.file.fd);
+}
+extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
+/* an older backup that is open or read-only stays, as for a rename over it (sweep113 link.ReplaceFile.backup_open; bug: it was replaced).
+ * One that is another link of the two files is open by this very call */
+static bool backup_stays(const char *ub, const char *ud, const char *us)
+{
+    struct stat b, d, r;
+    if (lstat(ub, &b) || !S_ISREG(b.st_mode) || stat(ud, &d) || stat(us, &r)) return false;
+    auto same = [&](const struct stat &o) { return o.st_dev == b.st_dev && o.st_ino == b.st_ino; };
+    return !same(d) && !same(r) && (!(b.st_mode & S_IWUSR) || tt_share_check(b.st_dev, b.st_ino, 0x10000 /* DELETE */, 0));
 }
 /* p, or a link on the way from p to its file, is the entry b */
 static bool leads_to(std::string p, const char *b)
@@ -1007,11 +1092,12 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if (backup && (e = replace_backup(backup, ud, us, &ub)) != 0) tt_set_last_error(e);
+    else if (ub && backup_stays(ub, ud, us)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
     /* from another volume the second step cannot succeed: before the first one takes the older backup (bug: 1177) */
     else if (ub && folder_dev(us) != folder_dev(ud)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
     else if (tt_is_stream(us)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);   /* sweep237 from.old-s_to_there.* (bug: it became the file) */
     /* directly before the moves: a call refused above leaves the replacement's descriptor alone */
-    else if (!keep_sd(hd, hs) && !(flags & 6 /* REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS */)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
+    else if (!keep_merged(hd, hs) && !(flags & 6 /* REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS */)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
     else {
         if ((e = replace_moves(ud, us, ub)) != 0) tt_set_last_error(e);
         else {
@@ -1034,15 +1120,39 @@ static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWST
     free(a); free(b); free(c);
     return r;
 }
-/* CopyFile(Ex): the source opened for reading sharing everything, the target for writing sharing
+/* CopyFile(Ex), CopyFile2: the source opened for reading sharing everything, the target for writing sharing
  * read and write (so share modes of other opens apply: ERROR_SHARING_VIOLATION), the same file
- * twice is ERROR_SHARING_VIOLATION. The copy keeps the last-write time and the attributes (a
- * read-only source makes a read-only copy). CopyFileEx calls the progress routine per chunk:
+ * twice is ERROR_SHARING_VIOLATION. The copy keeps the last-write time, the attributes (a
+ * read-only source makes a read-only copy) and the streams. CopyFileEx calls the progress routine per chunk:
  * PROGRESS_CANCEL deletes the target, PROGRESS_STOP keeps it, both fail with ERROR_REQUEST_ABORTED,
  * PROGRESS_QUIET stops the calls; *cancel set to TRUE cancels. */
 typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ done, LARGE_INTEGER_ stream_size, LARGE_INTEGER_ stream_done,
                                         DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
-static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t progress, void *data, BOOL *cancel)
+typedef int (WINAPI *copy2_progress_t)(const void *message, void *data);   /* 0 to 3 as PROGRESS_*, 4 pause */
+struct copy_calls { copy_progress_t ex; copy2_progress_t two; void *data; BOOL *cancel; bool sync; /* the source is deleted next: the copy has to be on the disk (NFS, FUSE and quotas refuse it only then) */ };
+enum { C2_CHUNK_STARTED = 1, C2_CHUNK_FINISHED, C2_STREAM_STARTED, C2_STREAM_FINISHED, C2_ERROR = 6 };
+/* COPYFILE2_MESSAGE: v is (chunk, its size,) stream size (, stream done), total (, total done) */
+struct copy2_message { DWORD type, pad, stream, flags; HANDLE src, dst; alignas(8) uint64_t v[6]; };
+struct copy2_error { DWORD type, pad, phase, stream; LONG hr; DWORD reserved; alignas(8) uint64_t v[5]; };   /* chunk, stream size, stream done, total, total done */
+static_assert(offsetof(copy2_message, v) == 16 + 2 * sizeof(void *) && sizeof(copy2_message) == 64 + 2 * sizeof(void *) && offsetof(copy2_error, v) == 24);
+#define COPY_KEEP 0x80000000u   /* with an error: the target stays as far as it is written */
+
+/* the new file for a stream of a copy (path: "<file>:<stream>"), or -1: *err, or 0 where the file system has no streams, as for a copy to FAT.
+ * A copy leaves out others that cannot be made too; not in a move, which deletes the source (bug, DATA LOSS).
+ * shortcut: a file and its stream share the 255 bytes of one Linux name: a copy goes without a stream that has no room (bug: it failed and the target was
+ * deleted), a move is refused; when that hurts, streams need a store outside of the file's name */
+static int new_stream(const char *path, bool move, DWORD *err)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;   /* (tt_ads_sidecar_ours changes errno: bug, DATA LOSS) */
+    if (fd < 0 && e == EEXIST && tt_ads_sidecar_ours(path) && !unlink(path))   /* left by a file that is gone */
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;
+    if (fd < 0) { *err = (move ? e != EINVAL && e != ENOTSUP : e == ENOSPC || e == EDQUOT || e == EIO) ? tt_errno_to_win(e) : 0; return -1; }
+    if (tt_set_mark(fd, "user.titania.ads")) *err = tt_errno_to_win(errno);
+    if (!*err && tt_ads_sidecar_ours(path)) return fd;
+    close(fd); unlink(path);
+    return -1;
+}
+static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call)
 {
     if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
@@ -1050,13 +1160,19 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     tt::Ref s = tt::handle(h1);
     struct stat ss;
     if (!s || s->type != TT_OBJ_FILE || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { if (s) tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    char *ub = nullptr;
-    if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(eb); return FALSE; }
+    char *ubp = nullptr;
+    bool to_stream = false;
+    if (DWORD eb = tt_ads_resolve_unix(b, &ubp, nullptr, &to_stream)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(eb); return FALSE; }
+    tt::Malloc<char> ub(ubp);
     struct stat ds;
-    bool same = ub && !stat(ub, &ds) && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
-    free(ub);
-    if (same) { tt_handle_close_if(h1, s.get()); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
-    bool can_delete_dst = true;
+    const bool there = ubp && !stat(ubp, &ds);
+    if (there && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) { tt_handle_close_if(h1, s.get()); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
+    if (call.sync && there && !S_ISREG(ds.st_mode)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* a device keeps nothing: the source would be lost */
+    const bool old_streams = there && !to_stream && has_streams(ubp, true);
+    /* the source is a stream of the target (or nobody can say): it goes neither with the target's old streams nor with a target that failed (bug, DATA LOSS) */
+    bool own = false;
+    if (old_streams && each_stream(ubp, [&](const std::string &path, const char *) { struct stat st; return own = !lstat(path.c_str(), &st) && st.st_dev == ss.st_dev && st.st_ino == ss.st_ino; })) own = true;
+    bool can_delete_dst = !own;
     HANDLE h2 = create_file(b, GENERIC_WRITE | 0x10000u /* DELETE */, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
     if (h2 == INVALID_HANDLE_VALUE && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) {
         can_delete_dst = false;
@@ -1070,70 +1186,134 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
         tt_set_last_error(d ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    int in = s->u.file.fd, out = d->u.file.fd;
     DWORD err = 0;
-    uint64_t total = (uint64_t)ss.st_size, done = 0;
-    auto report = [&](DWORD reason) -> bool {
-        if (cancel && *(volatile BOOL *)cancel) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
-        if (!progress) return true;
-        LARGE_INTEGER_ t, n; t.QuadPart = (LONGLONG)total; n.QuadPart = (LONGLONG)done;
-        DWORD r;
-        { tt::AppCall app; r = progress(t, n, t, n, 1, reason, h1, h2, data); }
-        if (r == 3 /* PROGRESS_QUIET */) progress = nullptr;
-        else if (r == 1 /* PROGRESS_CANCEL */ || r == 2 /* PROGRESS_STOP */) { err = r == 1 ? 1235 : 1235 | 0x80000000u; return false; }
-        return true;
+    /* the main stream, then the others, before a progress routine can close the handle. A stream has none of its own, nor has a device */
+    const int out = d->u.file.fd;
+    struct stat os;
+    struct part { std::string from, stream; uint64_t size; };
+    std::vector<part> parts(1);
+    uint64_t total = parts[0].size = (uint64_t)ss.st_size, done = 0;
+    if (const char *us = s->u.file.path; us && !to_stream && !fstat(out, &os) && S_ISREG(os.st_mode) && has_streams(us, !call.sync)) {
+        int unread = 0;
+        const int e = each_stream(us, [&](const std::string &path, const char *stream) {
+            struct stat st;
+            if (lstat(path.c_str(), &st)) { unread = errno; return false; }
+            if (!S_ISREG(st.st_mode) || !tt_ads_sidecar_ours(path.c_str())) return false;
+            parts.push_back({ path, std::string(":") + stream, (uint64_t)st.st_size });
+            total += (uint64_t)st.st_size;
+            return false;
+        });
+        if (call.sync && (e || unread)) err = tt_errno_to_win(e ? e : unread);
+    }
+    if (old_streams && !own) tt_streams_unlink(ubp);   /* a file that is written anew loses them */
+    size_t k = 0;
+    uint64_t part_done = 0, chunk = 0;
+    auto answer = [&](int r) {
+        if (r == 3 /* PROGRESS_QUIET */) call.ex = nullptr, call.two = nullptr;
+        else if (r == 1 /* PROGRESS_CANCEL */ || r == 2 /* PROGRESS_STOP */) err = r == 1 ? 1235 : 1235 | COPY_KEEP;
+        else if (r == 4 && call.two) err = 3050 /* ERROR_REQUEST_PAUSED */ | COPY_KEEP;
+        return !err;
     };
-    lseek(in, 0, SEEK_SET);
-    if (report(1 /* CALLBACK_STREAM_SWITCH */)) {
-        char *buf = (char *)malloc(1 << 20);
-        if (!buf) err = ERROR_NOT_ENOUGH_MEMORY;
-        while (buf) {
+    auto report = [&](int what, uint64_t n = 0) -> bool {
+        if (!call.two && (what == C2_CHUNK_STARTED || what == C2_STREAM_FINISHED)) return true;
+        if (call.cancel && *(volatile BOOL *)call.cancel) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
+        const uint64_t size = parts[k].size;
+        if (call.ex && (what == C2_STREAM_STARTED || what == C2_CHUNK_FINISHED)) {
+            LARGE_INTEGER_ t, dn, sz, sd;
+            t.QuadPart = (LONGLONG)total; dn.QuadPart = (LONGLONG)done; sz.QuadPart = (LONGLONG)size; sd.QuadPart = (LONGLONG)part_done;
+            DWORD r;
+            { tt::AppCall app; r = call.ex(t, dn, sz, sd, (DWORD)k + 1, what == C2_STREAM_STARTED ? 1 /* CALLBACK_STREAM_SWITCH */ : 0 /* CALLBACK_CHUNK_FINISHED */, h1, h2, call.data); }
+            return answer((int)r);
+        }
+        if (!call.two) return true;
+        copy2_message m = { (DWORD)what, 0, (DWORD)k + 1, 0, h1, h2, {} };
+        uint64_t *v = m.v;
+        if (what == C2_CHUNK_STARTED || what == C2_CHUNK_FINISHED) { *v++ = chunk; *v++ = n; }
+        *v++ = size;
+        if (what == C2_CHUNK_FINISHED || what == C2_STREAM_FINISHED) *v++ = part_done;
+        *v++ = total;
+        if (what == C2_CHUNK_FINISHED || what == C2_STREAM_FINISHED) *v++ = done;
+        int r;
+        { tt::AppCall app; r = call.two(&m, call.data); }
+        return answer(r);
+    };
+    lseek(s->u.file.fd, 0, SEEK_SET);
+    const size_t room = (size_t)std::min<uint64_t>(std::max<uint64_t>(total + 1, 4096), 1 << 20);   /* (one more byte: a small file ends with its first read) */
+    char *buf = (char *)malloc(room);
+    if (!buf && !err) err = ERROR_NOT_ENOUGH_MEMORY;
+    for (; !err && k < parts.size(); k++) {
+        int in = s->u.file.fd, w = out;
+        if (k) {
+            if (k == 1 && tt_set_mark(out, TT_STREAMS_XATTR)) { err = tt_errno_to_win(errno); break; }
+            if ((in = open(parts[k].from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) { if (errno == ENOENT && !call.sync) continue; err = tt_errno_to_win(errno); break; }
+            if ((w = new_stream((ubp + parts[k].stream).c_str(), call.sync, &err)) < 0) { close(in); continue; }
+        }
+        part_done = 0; chunk = 0;
+        if (report(C2_STREAM_STARTED)) for (;;) {
             ssize_t n;
-            do n = read(in, buf, 1 << 20); while (n < 0 && errno == EINTR);
+            do n = read(in, buf, room); while (n < 0 && errno == EINTR);
             if (n < 0) { err = tt_errno_to_win(errno); break; }
-            if (!n) break;
+            if (!n || !report(C2_CHUNK_STARTED, (uint64_t)n)) break;
             for (ssize_t off = 0; off < n; ) {
-                ssize_t w = write(out, buf + off, (size_t)(n - off));
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) { err = w < 0 ? tt_errno_to_win(errno) : 112 /* ERROR_DISK_FULL */; break; }
-                off += w;
+                ssize_t o = write(w, buf + off, (size_t)(n - off));
+                if (o < 0 && errno == EINTR) continue;
+                if (o <= 0) { err = o < 0 ? tt_errno_to_win(errno) : 112 /* ERROR_DISK_FULL */; break; }
+                off += o;
             }
             if (err) break;
-            done += (uint64_t)n;
-            if (!report(0 /* CALLBACK_CHUNK_FINISHED */)) break;
+            done += (uint64_t)n; part_done += (uint64_t)n;
+            if (!report(C2_CHUNK_FINISHED, (uint64_t)n)) break;
+            chunk++;
         }
-        free(buf);
+        bool told = !err && !report(C2_STREAM_FINISHED);
+        if (k) {
+            if (int e = call.sync && !err ? tt_fd_sync(w, false) : 0) err = tt_errno_to_win(e);
+            if (close(w) && !err) err = tt_errno_to_win(errno);
+            close(in);
+        }
+        /* (sweep117: a routine that cancels hears once more, but not when it was told the end of the stream) */
+        if (err && !told && call.two) {
+            copy2_error m = { C2_ERROR, 0, 4 /* COPYFILE2_PHASE_WRITE_DESTINATION */, (DWORD)k + 1, (LONG)(0x80070000u | (err & 0xFFFF)), 0, { chunk, parts[k].size, part_done, total, done } };
+            tt::AppCall app;
+            call.two(&m, call.data);
+        }
     }
-    bool keep = !err || err == (1235 | 0x80000000u);
-    err &= 0x7FFFFFFF;
+    free(buf);
+    bool keep = !err || (err & COPY_KEEP);
+    err &= ~COPY_KEEP;
     if (keep) {   /* the source's last-write time and attributes */
         struct timespec ts[2] = { ss.st_atim, ss.st_mtim };
         futimens(out, ts);
-        char v[32]; ssize_t xl = fgetxattr(in, "user.DOSATTRIB", v, sizeof v);
-        if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
+        if (there) dosattrib_copy(s->u.file.fd, out);
+        else {
+            char v[32]; ssize_t xl = fgetxattr(s->u.file.fd, "user.DOSATTRIB", v, sizeof v);
+            if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
+        }
         if (!(ss.st_mode & S_IWUSR)) fchmod(out, ss.st_mode & 0555 & 07777);
-    } else if (can_delete_dst) {
+        if (int e = call.sync ? tt_fd_sync(out, false) : 0) { err = tt_errno_to_win(e); keep = false; }
+    }
+    if (!keep && can_delete_dst) {   /* also a target that was there: sweep113 volume.full.CopyFile.over_existing, sweep117 cancel_at_*.over_existing */
         d->u.file.delete_on_close = true;
     }
     if (s) tt_handle_close_if(h1, s.get());
     if (d) tt_handle_close_if(h2, d.get());
     if (err) { tt_set_last_error(err); return FALSE; }
-    char *u = tt_win_to_unix(b); tt_shortcuts_changed_unix(u); free(u);
+    tt_shortcuts_changed_unix(ubp);
     tt_set_last_error(0);
     return TRUE;
 }
-static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
-static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, nullptr, nullptr, nullptr); }
+static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync) { return copy_file(a, b, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, sync }); }
+static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, {}); }
 static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
-{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::U8 x(a), y(b); return copy_file(x, y, f, p, d, c); }
+{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::U8 x(a), y(b); return copy_file(x, y, f, { p, nullptr, d, c }); }
 static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
-{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::AU x(a, tt_file_cp()), y(b, tt_file_cp()); return copy_file(x, y, f, p, d, c); }
-/* CopyFile2: CopyFileEx with an HRESULT; the COPYFILE2 progress callback is not called (no chunks reported) */
-typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; void *pProgressRoutine, *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
+{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::AU x(a, tt_file_cp()), y(b, tt_file_cp()); return copy_file(x, y, f, { p, nullptr, d, c }); }
+/* CopyFile2: CopyFileEx with an HRESULT and callbacks of its own */
+typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; copy2_progress_t pProgressRoutine; void *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
 static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMETERS_ *ep)
 {
     tt::U8 x(a), y(b);
-    if (copy_file(x, y, ep ? ep->dwCopyFlags : 0, nullptr, nullptr, ep ? ep->pfCancel : nullptr)) return 0;
+    if (copy_file(x, y, ep ? ep->dwCopyFlags : 0, ep ? copy_calls{ nullptr, ep->pProgressRoutine, ep->pvCallbackContext, ep->pfCancel } : copy_calls{})) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFF));   /* HRESULT_FROM_WIN32 */
 }
 
@@ -2930,7 +3110,7 @@ static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBU
     return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d);
 }
 static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags) { tt::AU x(a, FCP), y(b, FCP); return u8_MoveFileEx(x, y, flags); }
-static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }
+static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 2 /* MOVEFILE_COPY_ALLOWED */); }
 static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     tt::AU a(replaced, FCP), b(replacement, FCP), c(backup, FCP);

@@ -267,6 +267,16 @@ static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
     return true;
 }
 
+/* the folder dir lies in the prefix or in its drive_c, which may be a link to another disk (Lutris), not behind a link to another place of the host (file_path.cpp) */
+bool tt_really_in_prefix(const char *dir)
+{
+    std::string pp, trim;
+    char rp[PATH_MAX], drive[PATH_MAX];
+    auto below = [&](const char *top) { const size_t n = strlen(top); return !strncmp(rp, top, n) && (!rp[n] || rp[n] == '/'); };
+    if (!realpath(dir, rp) || !get_prefix_real(pp, trim)) return false;
+    return below(pp.c_str()) || (realpath((pp + "/drive_c").c_str(), drive) && below(drive));
+}
+
 static std::string canonical_prefix_path_fd(int fd)
 {
     if (fd < 0 || !tt_prefix || !*tt_prefix) return {};
@@ -1143,7 +1153,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
         if (is_ads) {   /* ours (tt_ads_sidecar_ours); a rename or delete of the file takes it along */
             tt_set_mark(fd, "user.titania.ads");
-            if (base_up) setxattr(base_up, TT_STREAMS_XATTR, "1", 1, 0);
+            if (base_up) tt_mark_streams(base_up);
         }
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
