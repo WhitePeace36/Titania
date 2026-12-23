@@ -28,9 +28,9 @@ Generated on Titania 07ed9e485 against Windows' export lists (Wine's spec files,
 | [P1 Gaming: input devices](p1-3-input.md) | 1 | 0 | 0 | 0 | 0 |
 | [P1 Gaming: video playback and cutscenes](p1-4-video.md) | 0 | 0 | 0 | 0 | 1 |
 | [P1 Gaming: networking and multiplayer](p1-5-network.md) | 0 | 0 | 0 | 0 | 0 |
-| [P1 Gaming: anti-cheat, DRM and system calls](p1-6-anticheat-drm.md) | 1 | 0 | 0 | 0 | 6 |
+| [P1 Gaming: anti-cheat, DRM and system calls](p1-6-anticheat-drm.md) | 1 | 0 | 0 | 0 | 5 |
 | [P1 Gaming: .NET, XNA and managed games](p1-7-dotnet.md) | 0 | 0 | 0 | 0 | 3 |
-| [P1 Gaming: core functions games call, and stubs that report success](p1-8-game-core.md) | 0 | 6 | 0 | 0 | 18 |
+| [P1 Gaming: core functions games call, and stubs that report success](p1-8-game-core.md) | 0 | 6 | 0 | 0 | 17 |
 | [P2 Launchers: UI, 2D rendering, accessibility and shell objects](p2-1-launcher-ui.md) | 0 | 0 | 0 | 0 | 1 |
 | [P2 Launchers: embedded browser, XML and WinRT](p2-2-launcher-web.md) | 0 | 0 | 0 | 0 | 0 |
 | [P2 Launchers: installers, updaters, services and crash reporting](p2-3-install-update.md) | 0 | 0 | 0 | 0 | 0 |
@@ -42,7 +42,7 @@ Generated on Titania 07ed9e485 against Windows' export lists (Wine's spec files,
 | [P3 Core Windows: security, registry and crypto (advapi32, crypt32, bcrypt)](p3-5-security.md) | 0 | 0 | 0 | 0 | 0 |
 | [P3 Core Windows: C runtime of the OS (ucrtbase, msvcrt)](p3-6-crt.md) | 0 | 0 | 0 | 0 | 0 |
 | [P4 Everything else](p4-other.md) | 1055 | 0 | 0 | 0 | 0 |
-| **Total** | 1057 | 6 | 0 | 0 | 31 |
+| **Total** | 1057 | 6 | 0 | 0 | 29 |
 
 ## Reading an item
 
@@ -55,7 +55,7 @@ Generated on Titania 07ed9e485 against Windows' export lists (Wine's spec files,
 
 ## Updating
 
-`gen/missing/update.sh` fetches the references once (a sparse Wine checkout at the pinned commit and the file list of MicrosoftDocs/sdk-api) into ~/.cache/titania-missing, measures the tree and rewrites these files. Ticks are kept; call it with `--prune`: items now found implemented are removed (git has them).
+`gen/missing/update.sh` fetches the references once (a sparse Wine checkout at the pinned commit and the file list of MicrosoftDocs/sdk-api) into ~/.cache/titania-missing, measures the tree and rewrites these files. Ticks are kept; items now found implemented are removed.
 
 ## Limits
 
