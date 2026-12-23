@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "util/ascii.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "fingerprint.h"
@@ -2703,6 +2704,14 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dll_len <= sizeof dll_str) {
             memcpy(dll_str, dll_stem, l);
             if (has_ext) dll_str[l] = 0; else memcpy(dll_str + l, ".dll", 5);
+            static const char *const as_windows[] = {   /* "KERNEL32.dll"; recorded, so not for comctl32 v6 */
+#define TT_EAT_DIR_NAME
+#include "eat_shared_names.inc"
+#undef TT_EAT_DIR_NAME
+            };
+            if (dll_stem == lname)
+                for (const char *w : as_windows)
+                    if (tt_ascii_ieq(w, dll_str)) memcpy(dll_str, w, dll_len);
             if (dir) memcpy(dir + so, dll_str, dll_len);
             if (disk_sum) pe_sum_at(sum, at + so, dll_str, dll_len);
         }

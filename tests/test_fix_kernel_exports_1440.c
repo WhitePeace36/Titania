@@ -160,6 +160,21 @@ static void test_imports(HMODULE k32)
     CHECK((FARPROC)CheckTokenCapability == GetProcAddress(k32, "CheckTokenCapability"), "import and GetProcAddress differ for CheckTokenCapability");
 }
 
+/* the DLL's name in its export directory: "dll_name" of exports_win26100_2026-12-10_125dlls.json.gz */
+static void test_dll_names(void)
+{
+    static const char *const names[] = { "ntdll.dll", "KERNEL32.dll", "KERNELBASE.dll", "USER32.dll", "GDI32.dll", "ADVAPI32.dll", "WS2_32.dll",
+        "SHLWAPI.dll", "bcryptPrimitives.dll", "UxTheme.dll", "WINSPOOL.DRV", "IPHLPAPI.DLL", "ole32.dll", "msvcrt.dll", "win32u.dll" };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        BYTE *b = (BYTE *)LoadLibraryA(names[i]);
+        CHECK(b, "LoadLibrary %s", names[i]);
+        if (!b) continue;
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+        const char *n = (const char *)b + ((IMAGE_EXPORT_DIRECTORY *)(b + nt->OptionalHeader.DataDirectory[0].VirtualAddress))->Name;
+        CHECK(!strcmp(n, names[i]), "%s, Windows: %s", n, names[i]);
+    }
+}
+
 int main(void)
 {
     HMODULE k32 = GetModuleHandleA("kernel32.dll"), kb = GetModuleHandleA("kernelbase.dll");
@@ -168,6 +183,7 @@ int main(void)
     test_forwarders(k32, "kernel32", K32);
     test_forwarders(kb, "kernelbase", KB);
     test_calls(k32, kb);
+    test_dll_names();
     if (!g_fail) printf("TEST_FIX_KERNEL_EXPORTS_1440 OK\n");
     return g_fail != 0;
 }
