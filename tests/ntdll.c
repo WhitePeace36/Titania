@@ -5893,19 +5893,22 @@ static void test_topic357_parity(void)
         BYTE cb_buf[32];
         memset(cb_buf, 0, sizeof cb_buf);
         if (sizeof(void *) == 8) {
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 12) == 0);
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 32) == 0);
+            /* 8 and 16 only (Windows 11 26100 x64: q1440.cb40.*; the last one: own-tests instrcb.c:166) */
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 8) == 0);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 16) == 0);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 12) == ST_LEN);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 32) == ST_LEN);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == ST_LEN);
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 0xFFFFFFFF) == ST_AV);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 0xFFFFFFFF) == ST_LEN);
         } else {
-            /* Win11 26100 WoW64: lengths other than 4 or 12 -> STATUS_INFO_LENGTH_MISMATCH;
-             * valid length (4 or 12) with NULL callback -> STATUS_SUCCESS, non-NULL -> STATUS_NOT_SUPPORTED. */
+            /* WoW64: any length from 4 on, the first DWORD is the callback (Windows 11 26100 x86: q1440.cb40.*, cb32.*).
+             * None: STATUS_SUCCESS; one: Windows calls it, Titania cannot yet: STATUS_NOT_SUPPORTED */
             BYTE non_null_cb[12];
             memset(non_null_cb, 0, sizeof non_null_cb);
             *(void **)(non_null_cb + 0) = (void *)(uintptr_t)0x12345678u;
             *(void **)(non_null_cb + 8) = (void *)(uintptr_t)0x12345678u;
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 8) == ST_LEN);
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 16) == ST_LEN);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 8) == 0);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 16) == 0);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 2) == ST_LEN);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == 0);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 12) == 0);

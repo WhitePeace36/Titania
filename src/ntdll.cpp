@@ -4921,10 +4921,10 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         break;
     case 22: case 33: if (len != 4) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
     case 12: case 29: case 31: case 34: case 39: if (!buf || len != 4) return ST_INFO_LENGTH_MISMATCH; break;
-    case 40:
-        if (!buf) return ST_INFO_LENGTH_MISMATCH;
+    case 40:   /* a bare pointer or the structure and no other length; WoW64: any length from 4 on */
         if (TT_64 && len && ((uintptr_t)buf & 7u)) return (NTSTATUS_)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
-        if (TT_64 ? (len < sizeof(void *)) : (len != 4 && len != 12)) return ST_INFO_LENGTH_MISMATCH;
+        if (TT_64 ? (len != 8 && len != 16) : len < 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
         break;
     case 41:
         if (!TT_64 && !buf && len == 0) return ST_ACCESS_VIOLATION;
@@ -4937,7 +4937,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     }
     if (probe_guest) {
         NTSTATUS pst = 0;
-        /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/40/52). */
+        /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/52). */
         if (buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     }
     /* Win11 checks privilege / value / self-only before handle resolution on cls 5, 21(x86), 29, 34, 39 */
@@ -5006,22 +5006,20 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
         return set_hint(h, cls, &v, 4);
     case 40: {   /* ProcessInstrumentationCallback: a bare callback pointer or PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
-                  * {Version, Reserved, Callback} (Version and Reserved not checked, as under Wine); NULL takes it away.
-                  * Windows 10 x64 and Wine accept any len >= sizeof(void *).
+                  * {Version, Reserved, Callback} (Version and Reserved not checked); NULL takes it away.
                   * Called on every return to user mode (instrcb.cpp). Another process needs SeDebugPrivilege, as on
-                  * Windows; the callback is set in it through its handle broker (an address there). 32-bit: WOW64
-                  * defines no 32-bit callback, so STATUS_NOT_SUPPORTED stays (docs/IMPORT_GAPS.md). */
-        if (!buf || len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
+                  * Windows; the callback is set in it through its handle broker (an address there). WoW64 takes the
+                  * first DWORD as the callback and ignores the rest (Windows 11 26100, q1440.cb32.*); a 32-bit
+                  * callback is not called here, so setting one is STATUS_NOT_SUPPORTED (docs/IMPORT_GAPS.md). */
         if (!TT_64) {
-            if (len != 4 && len != 12) return ST_INFO_LENGTH_MISMATCH;
             void *cb = nullptr;
-            memcpy(&cb, (uint8_t *)buf + (len == 12 ? 8 : 0), sizeof cb);
+            memcpy(&cb, buf, sizeof cb);
             if (cb) return ST_NOT_SUPPORTED;
             if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
             return ST_SUCCESS;
         }
         if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-        void *cb; memcpy(&cb, (uint8_t *)buf + (len >= 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
+        void *cb; memcpy(&cb, (uint8_t *)buf + (len == 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
         extern LONG tt_instr_set(void *cb);
         if (self_process(h)) return tt_instr_set(cb);
         uint8_t d[24] = {}; uint64_t v = (uint64_t)(uintptr_t)cb; memcpy(d, &v, 8);

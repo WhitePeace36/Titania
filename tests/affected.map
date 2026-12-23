@@ -9571,3 +9571,4 @@ src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
 src/util/wow64_out.h           ^(ntdll|wave_830|wave_1217_wineism_ntdll_sec_k32)\b
+src/ntdll.cpp                  ^(instrcb|dotted_dll_wmi_515|threads|test_p2_com_notimpl_w6_1440|test_p2_i386_core_burn_1440)\b

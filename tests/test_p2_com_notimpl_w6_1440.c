@@ -237,18 +237,18 @@ static void test_part1_debug_peb64_and_instrcb(void)
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 4) == (LONG)0xC0000004, "x64 cls=40 len=4");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 8) == 0, "x64 cls=40 len=8");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 16) == 0, "x64 cls=40 len=16");
-        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 24) == 0, "x64 cls=40 len=24");
+        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 24) == (LONG)0xC0000004, "x64 cls=40 len=24");
 #else
         BYTE nbuf[12];
         memset(nbuf, 0, sizeof(nbuf));
-        *(void **)(nbuf + 0) = (void *)(uintptr_t)0x12345678u;
+        *(void **)(nbuf + 0) = (void *)(uintptr_t)0x12345678u;   /* the callback (WoW64 reads the first DWORD, whatever the length) */
         *(void **)(nbuf + 8) = (void *)(uintptr_t)0x12345678u;
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 2) == (LONG)0xC0000004, "i386 cls=40 len=2");
-        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 8) == (LONG)0xC0000004, "i386 cls=40 len=8");
-        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 11) == (LONG)0xC0000004, "i386 cls=40 len=11");
-        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 13) == (LONG)0xC0000004, "i386 cls=40 len=13");
-        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 16) == (LONG)0xC0000004, "i386 cls=40 len=16");
-        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 24) == (LONG)0xC0000004, "i386 cls=40 len=24");
+        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 8) == 0, "i386 cls=40 len=8");
+        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 11) == 0, "i386 cls=40 len=11");
+        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 13) == 0, "i386 cls=40 len=13");
+        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 16) == 0, "i386 cls=40 len=16");
+        CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 24) == 0, "i386 cls=40 len=24");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 4) == 0, "i386 cls=40 len=4 NULL");
         CHECK(pSIP(GetCurrentProcess(), 40, zbuf, 12) == 0, "i386 cls=40 len=12 NULL");
         CHECK(pSIP(GetCurrentProcess(), 40, nbuf, 4) == (LONG)0xC00000BB, "i386 cls=40 len=4 non-NULL");
