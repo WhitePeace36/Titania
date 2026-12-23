@@ -138,6 +138,7 @@ struct tt_comm {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c;
     pthread_t th; bool th_started = false, stop = false;
+    bool gone = false;       /* the device hung up and all it sent is read: nothing more comes from it (engine only) */
     std::vector<uint8_t> ring; size_t head = 0, count = 0;
     DWORD out_queue = 0;
     COMMTIMEOUTS_ to = {};
@@ -343,23 +344,26 @@ void *engine(void *arg)
         uint64_t next = service(c);
         if (!c->done_ovl.empty()) { complete_overlapped(c); continue; }
         int timeout = -1;
-        bool watch = (c->lines && (c->mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING))) || (c->have_ic && c->mask) || c->tx_pending;
+        bool watch = !c->gone && ((c->lines && (c->mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING))) || (c->have_ic && c->mask) || c->tx_pending);
         if (next) {
             uint64_t now = now_ms();
             if (next <= now) timeout = 0;
             else { uint64_t rem = next - now; timeout = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem; }
         }
         if (watch && (timeout < 0 || timeout > 10)) timeout = 10;   /* lines and counters have no readiness to poll for */
-        struct pollfd pf[2] = { { c->wake, POLLIN, 0 }, { c->fd, 0, 0 } };
+        struct pollfd pf[2] = { { c->wake, POLLIN, 0 }, { c->gone ? -1 : c->fd, 0, 0 } };
         if (c->count < c->ring.size()) pf[1].events |= POLLIN;
         if (!c->writes.empty()) pf[1].events |= POLLOUT;
         pthread_mutex_unlock(&c->m);
         int r = poll(pf, 2, timeout);
         if (r < 0 && errno == EINTR) { pthread_mutex_lock(&c->m); continue; }
         if (r > 0 && pf[0].revents) { uint64_t v; while (read(c->wake, &v, 8) < 0 && errno == EINTR) {} }
-        /* a hung-up device (USB adapter unplugged) stays readable with nothing to read: do not spin */
+        /* (also a device that hung up while its last data does not fit into the queue) */
         if (r > 0 && (pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pf[1].revents & POLLIN)) usleep(10000);
         pthread_mutex_lock(&c->m);
+        /* a hung-up device (USB adapter unplugged) never comes back and stays readable with nothing to read: it is not polled
+         * any more (bug: this thread ran without a pause until the port was closed) */
+        if (r > 0 && (pf[1].revents & POLLHUP)) { pull(c); c->gone = c->count < c->ring.size(); }
     }
     pthread_mutex_unlock(&c->m);
     return NULL;

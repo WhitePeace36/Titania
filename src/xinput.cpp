@@ -146,6 +146,7 @@ struct {
     Pad *slot[4] = {};
     bool enabled = true;
     uint32_t overlay_seen = 0;   /* tt_steam_overlay_gen the motors follow (input thread) */
+    bool overlay_unwatched = false;   /* no pad vibrates: the input thread does not look at the overlay */
     std::shared_ptr<const tt_si_source> filter;   /* what every Pad::hidden was decided from; none: decide again */
     std::deque<XINPUT_KEYSTROKE> keyq[4];
     bool xinput_off = false;         /* TITANIA_XINPUT=0: XInput sees no pads; DirectInput still does */
@@ -397,6 +398,11 @@ void rumble_locked(Pad &p, RumbleJobs &jobs, bool xinput = true)
     /* XInputEnable(FALSE) and the Steam overlay only silence XInput's own requests; the game's value stays in p.vib */
     bool on = !xinput || (xi.enabled && !(__atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1));
     WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
+    if (xi.overlay_unwatched && (p.vib.wLeftMotorSpeed || p.vib.wRightMotorSpeed)) {
+        xi.overlay_unwatched = false;
+        uint64_t one = 1;
+        (void)!write(xi.wake, &one, 8);
+    }
     if (!p.ff_busy && p.ff_sent && strong == p.ff_s && weak == p.ff_w) { p.ff_pend = false; return; }
     if (p.ff_busy || (p.ff_sent && now_ms() - p.ff_sent_at < RUMBLE_MIN_MS) || (p.ff && !p.synthetic && xi.wake >= 0)) {
         bool kick = !p.ff_pend && !p.ff_busy;
@@ -641,7 +647,8 @@ void *input_thread(void *)
         for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
         /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
-        int wait_ms = xi.pads.empty() ? -1 : 250;   /* only pads have anything due; a new one comes through inotify */
+        int wait_ms = xi.pads.empty() || xi.wake >= 0 ? -1 : 250;   /* only pads have anything due; a new one comes through inotify */
+        auto due = [&](UINT64 at) { int ms = at > now ? (int)(at - now) : 0; if (wait_ms < 0 || ms < wait_ms) wait_ms = ms; };
         RumbleJobs rjobs;
         /* the Steam overlay opened or closed (seen within one wait): motors off, or the game's vibration again */
         uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
@@ -649,13 +656,25 @@ void *input_thread(void *)
         for (Pad *p : xi.pads) {
             if (p->ff_pend && !p->ff_busy) {
                 if (now - p->ff_sent_at >= RUMBLE_MIN_MS) send_rumble_locked(*p, p->ff_ps, p->ff_pw, rjobs);
-                else wait_ms = std::min(wait_ms, (int)(p->ff_sent_at + RUMBLE_MIN_MS - now));
+                else due(p->ff_sent_at + RUMBLE_MIN_MS);
+            }
+            if (p->ff_armed_at && !p->ff_busy) {
+                UINT64 at = std::max(p->ff_armed_at + 30001, p->ff_sent_at + 250);   /* 250: a driver that refused it is asked again */
+                if (now >= at) send_rumble_locked(*p, p->ff_s, p->ff_w, rjobs);
+                else due(at);
             }
         }
-        for (Pad *p : xi.pads) if (p->bat_resolve_at && now >= p->bat_resolve_at) resolve.push_back({ p->id, p->path });
+        xi.overlay_unwatched = xi.wake >= 0;
+        for (Pad *p : xi.pads) {
+            if (p->bat_resolve_at && now >= p->bat_resolve_at) resolve.push_back({ p->id, p->path });
+            else if (p->bat_resolve_at) due(p->bat_resolve_at);
+            /* the overlay stops and starts the motors, and nothing tells when it opens or closes (bug: also looked for without
+             * vibration, four times a second for the life of the process) */
+            if (p->vib.wLeftMotorSpeed || p->vib.wRightMotorSpeed) { xi.overlay_unwatched = false; due(now + 250); }
+        }
         pthread_mutex_unlock(&xi.lock);
-        if (!rjobs.empty()) run_rumble_jobs(rjobs);
-        if (!resolve.empty()) resolve_batteries(resolve);
+        if (!rjobs.empty()) { run_rumble_jobs(rjobs); wait_ms = 0; }   /* what is due next has changed */
+        if (!resolve.empty()) { resolve_batteries(resolve); wait_ms = 0; }
 
         if (xi.wake >= 0) { pf.push_back({ xi.wake, POLLIN, 0 }); who.push_back(nullptr); }
         if (tt_poll_eintr(pf.data(), pf.size(), wait_ms) <= 0) continue;
