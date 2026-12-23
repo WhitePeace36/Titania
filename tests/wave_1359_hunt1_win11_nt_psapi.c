@@ -291,37 +291,41 @@ static void test_thread_last_and_times(void)
     }
     CloseHandle(ev);
 
-    /* a thread never ended in the future of GetSystemTimeAsFileTime (bug: a finer clock, up to a tick ahead) */
+    /* the times come from GetSystemTimePreciseAsFileTime's clock, so they can lie after GetSystemTimeAsFileTime:
+     * Windows Server 2025 10.0.26100.34034, sweep119_win26100_{x64,x86}.tsv 269-274 (q1440.times.*) */
     for (int i = 0; i < 5; i++) {
         th = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)Sleep, (void *)20, 0, NULL);
         CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "sleeper thread");
         if (!th) break;
         FILETIME c, e, k, u, now;
         CHECK(GetThreadTimes(th, &c, &e, &k, &u), "GetThreadTimes(sleeper)");
-        GetSystemTimeAsFileTime(&now);
+        GetSystemTimePreciseAsFileTime(&now);
         CHECK(CompareFileTime(&e, &now) <= 0, "exit time %lu:%lu after the system time %lu:%lu",
               e.dwHighDateTime, e.dwLowDateTime, now.dwHighDateTime, now.dwLowDateTime);
         CloseHandle(th);
     }
-    /* nor when it ended at once (bug: its creation time came from the finer clock, and the exit time is never below it);
-     * the next thread, often in the same memory and the same tick, has times of its own */
+    /* the same when it ended at once; the next thread, often in the same memory, has times of its own */
+    int ahead = 0;
     for (int i = 0; i < 40; i++) {
         BOOL sleeps = i & 1;
         th = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)(sleeps ? (void *)Sleep : (void *)GetCurrentThreadId), (void *)(ULONG_PTR)(sleeps ? 20 : 0), 0, NULL);
         CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "short thread");
         if (!th) break;
-        FILETIME c, e, k, u, now;
+        FILETIME c, e, k, u, now, tick;
         CHECK(GetThreadTimes(th, &c, &e, &k, &u), "GetThreadTimes(short)");
-        GetSystemTimeAsFileTime(&now);
+        GetSystemTimeAsFileTime(&tick);
+        GetSystemTimePreciseAsFileTime(&now);
+        ahead += CompareFileTime(&e, &tick) > 0;
         CHECK(CompareFileTime(&c, &now) <= 0 && CompareFileTime(&e, &now) <= 0 && CompareFileTime(&e, &c) >= 0,
-              "round %d: created %lu, ended %lu, the system time is %lu", i, c.dwLowDateTime, e.dwLowDateTime, now.dwLowDateTime);
+              "round %d: created %lu, ended %lu, the precise system time is %lu", i, c.dwLowDateTime, e.dwLowDateTime, now.dwLowDateTime);
         if (sleeps) {
             ULARGE_INTEGER c64 = { .LowPart = c.dwLowDateTime, .HighPart = c.dwHighDateTime }, e64 = { .LowPart = e.dwLowDateTime, .HighPart = e.dwHighDateTime };
             CHECK(e64.QuadPart - c64.QuadPart >= 150000, "round %d: a thread that slept 20 ms ended %llu00 ns after its creation", i, e64.QuadPart - c64.QuadPart);
         }
         CloseHandle(th);
     }
-    for (int i = 0; i < 5; i++) {   /* nor did a process */
+    CHECK(ahead > 0, "no thread ended after the last tick: its time is the tick's");   /* (Windows: 395 of 400) */
+    for (int i = 0; i < 5; i++) {   /* a process */
         char exe[MAX_PATH], cmd[MAX_PATH + 32];
         STARTUPINFOA si = { sizeof si };
         PROCESS_INFORMATION pi;
@@ -332,7 +336,7 @@ static void test_thread_last_and_times(void)
         if (!ok) break;
         FILETIME c, e, k, u, now;
         CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetProcessTimes(pi.hProcess, &c, &e, &k, &u), "GetProcessTimes(ended)");
-        GetSystemTimeAsFileTime(&now);
+        GetSystemTimePreciseAsFileTime(&now);
         CHECK(CompareFileTime(&e, &now) <= 0, "process exit time %lu:%lu after the system time %lu:%lu",
               e.dwHighDateTime, e.dwLowDateTime, now.dwHighDateTime, now.dwLowDateTime);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);

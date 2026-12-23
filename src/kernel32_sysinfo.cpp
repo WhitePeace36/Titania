@@ -832,8 +832,7 @@ static uint64_t finished_thread_exit_ft(const tt_thread *thr, uint64_t cft)
     auto it = thread_exit_ft_map.find(key);
     if (it != thread_exit_ft_map.end()) return it->second;
     if (thread_exit_ft_map.size() >= 4096) thread_exit_ft_map.clear();
-    /* the clock GetSystemTimeAsFileTime reads (bug: CLOCK_REALTIME is up to a tick ahead of it: ended in the future) */
-    uint64_t now = tt_kuser_system_time();
+    uint64_t now = tt_now_ft100();   /* (GetSystemTimePreciseAsFileTime's clock: sweep119 269-272) */
     uint64_t eft = now >= cft ? now : cft;
     thread_exit_ft_map[key] = eft;
     return eft;

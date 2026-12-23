@@ -3330,7 +3330,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
          * EXE entry point or thread proc. Anti-cheats (NCGuard) cross-check both against each other. */
         void *fallback_start = tt_ntdll_rtl_user_thread_start();
         if (!fallback_start) fallback_start = (void *)(uintptr_t)0x1000;
-        uint64_t now_ft = tt_kuser_system_time();
+        uint64_t now_ft = tt_now_ft100();
 
         DWORD self_pid = (DWORD)tt_self_pid();
         DWORD self_ppid = (DWORD)tt_parent_pid();
@@ -5430,7 +5430,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             kut.KernelTime = ft64(ft[2]);
             kut.UserTime = ft64(ft[3]);
         }
-        if (!kut.CreateTime) kut.CreateTime = tt_kuser_system_time();
+        if (!kut.CreateTime) kut.CreateTime = tt_now_ft100();
         memcpy(b, &kut, sizeof kut);
         return ST_SUCCESS;
     }
