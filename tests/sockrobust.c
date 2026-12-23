@@ -36,15 +36,16 @@ static SOCKET listener(struct sockaddr_in *a)
     CHECK(!listen(l, 4));
     return l;
 }
-static void tcp_pair(SOCKET *client, SOCKET *server)
+static void tcp_pair_of(SOCKET *client, SOCKET *server, DWORD flags)
 {
     struct sockaddr_in a; SOCKET l = listener(&a);
-    *client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    *client = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, flags);
     CHECK(connect(*client, (struct sockaddr *)&a, sizeof a) == 0);
     *server = accept(l, NULL, NULL);
     CHECK(*server != INVALID_SOCKET);
     closesocket(l);
 }
+static void tcp_pair(SOCKET *client, SOCKET *server) { tcp_pair_of(client, server, WSA_FLAG_OVERLAPPED); }
 #define EXPECT_ERR(call, err) do { WSASetLastError(0xdeadbeef); int r_ = (int)(call); CHECK(r_ == SOCKET_ERROR); CHECK(WSAGetLastError() == (err)); } while (0)
 
 /* ------------------------------------------------------------------ bad pointers (bug: these crashed inside ws2_32) */
@@ -772,8 +773,14 @@ static void terminate_in_call(void)
 static DWORD WINAPI send_later(void *p) { Sleep(200); send((SOCKET)p, "r", 1, 0); return 0; }
 static void readfile_not_alertable(void)
 {
-    SOCKET c, srv; tcp_pair(&c, &srv);
-    LONG calls = 0; char b[4]; DWORD n = 0;
+    SOCKET c, srv; LONG calls = 0; char b[4]; DWORD n = 9;
+    /* only a socket made without WSA_FLAG_OVERLAPPED waits in a ReadFile without an OVERLAPPED (Win11 26100: 87 for the other;
+     * own-tests sockrobust.c:779, sweep117 sockread) */
+    tcp_pair(&c, &srv);
+    CHECK(send(srv, "zz", 2, 0) == 2);   /* (so that a call which takes it comes back) */
+    CHECK(!ReadFile((HANDLE)c, b, sizeof b, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && n == 0);
+    closesocket(c); closesocket(srv);
+    tcp_pair_of(&c, &srv, 0);
     CHECK(QueueUserAPC(count_apc, GetCurrentThread(), (ULONG_PTR)&calls));
     HANDLE t = CreateThread(NULL, 0, send_later, (void *)srv, 0, NULL);
     CHECK(ReadFile((HANDLE)c, b, sizeof b, &n, NULL) && n == 1 && b[0] == 'r');

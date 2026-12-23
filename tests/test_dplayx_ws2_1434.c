@@ -117,6 +117,13 @@ static void test_timewait_relisten(void)
     closesocket(act);
 }
 
+/* until n bytes are there: only what a receive finds waiting marks its pages */
+static void wait_queued(SOCKET s, u_long n)
+{
+    u_long have = 0;
+    for (int i = 0; i < 2000 && !ioctlsocket(s, FIONREAD, &have) && have < n; i++) Sleep(1);
+    CHECK(have == n, "%lu of %lu bytes queued", have, n);
+}
 static void test_write_watch_recv(void)
 {
     const SIZE_T sz = 0x10000;
@@ -185,17 +192,19 @@ static void test_write_watch_recv(void)
     CHECK(cnt == 1 && pages[0] == base, "expected only pre-dirty page 0, got cnt=%Iu", cnt);
     CloseHandle(ov.hEvent);
 
-    /* 3. Synchronous recv() and recvfrom() into clean page 0 must not trigger write watch. */
+    /* 3. Synchronous recv() and recvfrom() of waiting data count as writes to the page (Win11 26100: this test there, sweep202). */
     CHECK(send(src, "sync1", 5, 0) == 5, "send sync1");
+    wait_queued(dst, 5);
     CHECK(recv(dst, base, 5, 0) == 5 && memcmp(base, "sync1", 5) == 0, "sync recv");
     cnt = 64;
-    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 1 && pages[0] == base,
           "sync recv dirty cnt=%Iu", cnt);
 
     CHECK(send(src, "sync2", 5, 0) == 5, "send sync2");
+    wait_queued(dst, 5);
     CHECK(recvfrom(dst, base + 0x3000, 5, 0, NULL, NULL) == 5 && memcmp(base + 0x3000, "sync2", 5) == 0, "sync recvfrom");
     cnt = 64;
-    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 1 && pages[0] == base + 0x3000,
           "sync recvfrom dirty cnt=%Iu", cnt);
 
     /* 4. Subsequent user write to page 0 MUST still trigger write watch (WP re-armed). */
@@ -239,8 +248,8 @@ static void test_write_watch_recv(void)
     closesocket(us);
     closesocket(uc);
 
-    /* 6. Unwritable (PAGE_READONLY) MEM_WRITE_WATCH page must fail WSAEFAULT WITHOUT consuming
-     *    queued TCP bytes (subsequent recv into a writable page must still read the intact payload). */
+    /* 6. A receive of waiting data into an unwritable (PAGE_READONLY) MEM_WRITE_WATCH page ends the connection with
+     *    WSAECONNABORTED, the data is gone and no page is written (Win11 26100 x64 and x86: this test there). */
     DWORD old_prot = 0;
     CHECK(VirtualProtect(base + 0x5000, 0x1000, PAGE_READONLY, &old_prot), "VirtualProtect PAGE_READONLY");
     cnt = 64;
@@ -249,20 +258,23 @@ static void test_write_watch_recv(void)
     CHECK(send(src, "keepdata", 8, 0) == 8, "send keepdata");
     Sleep(20);
     int rro = recv(dst, base + 0x5000, 8, 0);
-    CHECK(rro == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT,
-          "recv into PAGE_READONLY watched page expected WSAEFAULT, got rc=%d err=%d", rro, WSAGetLastError());
+    CHECK(rro == SOCKET_ERROR && WSAGetLastError() == WSAECONNABORTED,
+          "recv into PAGE_READONLY watched page expected WSAECONNABORTED, got rc=%d err=%d", rro, WSAGetLastError());
     WSABUF robuf = { 8, base + 0x5000 };
     DWORD rflags = 0, rgot = 0;
     int wro = WSARecv(dst, &robuf, 1, &rgot, &rflags, NULL, NULL);
-    CHECK(wro == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT,
-          "WSARecv into PAGE_READONLY watched page expected WSAEFAULT, got rc=%d err=%d", wro, WSAGetLastError());
-    CHECK(recv(dst, base + 0x6000, 8, 0) == 8 && memcmp(base + 0x6000, "keepdata", 8) == 0,
-          "queued TCP payload must remain intact after WSAEFAULT");
+    CHECK(wro == SOCKET_ERROR && WSAGetLastError() == WSAECONNABORTED,
+          "WSARecv into PAGE_READONLY watched page expected WSAECONNABORTED, got rc=%d err=%d", wro, WSAGetLastError());
+    CHECK(recv(dst, base + 0x6000, 8, 0) == SOCKET_ERROR && WSAGetLastError() == WSAECONNABORTED && !base[0x6000],
+          "the connection must be dead after it, err=%d", WSAGetLastError());
     cnt = 64;
     CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
           "post-RO-fault intact recv dirty cnt=%Iu", cnt);
     CHECK(VirtualProtect(base + 0x5000, 0x1000, PAGE_READWRITE, &old_prot), "restore PAGE_READWRITE");
 
+    closesocket(dst);
+    closesocket(src);
+    make_tcp_pair(&dst, &src);   /* the old connection is dead (Win11: 7. fails there, and its wait never ends) */
     /* 7. Idle overlapped WSARecv with a >4 KiB (64 KiB) clean MEM_WRITE_WATCH buffer must return
      *    WSA_IO_PENDING cleanly (poll EAGAIN fast path) and complete without dirtying pages. */
     WSAOVERLAPPED lov;

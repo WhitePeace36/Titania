@@ -97,7 +97,10 @@ static void completion_port(void)
     /* ReadFile/WriteFile on a socket handle */
     OVERLAPPED fo = { 0 };
     CHECK(!ReadFile((HANDLE)s, buf, sizeof buf, NULL, &fo) && GetLastError() == ERROR_IO_PENDING);
-    DWORD w; CHECK(WriteFile((HANDLE)c, "file", 4, &w, NULL) && w == 4);
+    /* without an OVERLAPPED a socket made for overlapped I/O takes nothing (Win11 26100: this line, x64 and x86; sweep117 sockread) */
+    DWORD w = 9; CHECK(!WriteFile((HANDLE)c, "file", 4, &w, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && w == 0);
+    OVERLAPPED wo = { 0 };
+    CHECK((WriteFile((HANDLE)c, "file", 4, NULL, &wo) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult((HANDLE)c, &wo, &w, TRUE) && w == 4);
     CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == &fo && bytes == 4 && !memcmp(buf, "file", 4));
     /* cancellation */
     memset(&ov, 0, sizeof ov);

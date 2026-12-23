@@ -14,6 +14,7 @@
  */
 #include "ws2_32_internal.h"
 #include "util/poll_eintr.h"
+#include "util/vm_known.h"
 #include "nt_io.h"
 #include "util/known_wait.h"
 #include <unordered_map>
@@ -62,36 +63,56 @@ bool tt_ws2::user_writable_noww(const void *p, size_t n)
     return ww_range_writable(p, n);
 }
 
-extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.cpp */
+extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* src/kernel32_vm.cpp */
+extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* src/kernel32_vm.cpp */
 
-/* Kernel recv/recvmsg returns EFAULT on armed PAGE_WRITECOPY (e.g. PE .bss) instead of delivering SIGSEGV. */
-static __attribute__((noinline, cold)) bool materialize_iov_cow(const msghdr *m)
+/* The host's calls return EFAULT for pages that a touch by the program would have made ready (PAGE_WRITECOPY, VirtualProtect
+ * since the last touch, a view committed through another one), where the program would see no error. */
+static __attribute__((noinline, cold)) bool materialize_iov(const msghdr *m, bool write)
 {
-    if (!m || !m->msg_iov || !m->msg_iovlen) return false;
+    if (!m || !m->msg_iov) return false;
     bool any = false;
     for (size_t i = 0; i < m->msg_iovlen; i++) {
-        if (m->msg_iov[i].iov_base && m->msg_iov[i].iov_len &&
-            tt_vm_cow_materialize(m->msg_iov[i].iov_base, m->msg_iov[i].iov_len))
-            any = true;
+        void *p = m->msg_iov[i].iov_base; size_t n = m->msg_iov[i].iov_len;
+        if (!p || !n) continue;
+        if (write && tt_vm_cow_materialize(p, n)) any = true;
+        if (tt_vm_ws_materialize(p, n)) any = true;
     }
     return any;
 }
-static inline ssize_t recvmsg_eintr_cow(int fd, msghdr *m, int flags, bool pre_cow = false)
+/* pre: the pages first, because a datagram the host could not write is gone */
+static inline ssize_t recvmsg_eintr(int fd, msghdr *m, int flags, bool pre = false)
 {
-    if (pre_cow) materialize_iov_cow(m);
+    if (pre) materialize_iov(m, true);
     ssize_t r;
     do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
-    if (!pre_cow && __builtin_expect(r < 0 && errno == EFAULT, 0) && materialize_iov_cow(m)) {
+    if (!pre && __builtin_expect(r < 0 && errno == EFAULT, 0) && materialize_iov(m, true)) {
         do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
     }
     return r;
 }
+/* sendmsg from the program's memory */
+static inline ssize_t sendmsg_user(int fd, const msghdr *m, int flags)
+{
+    ssize_t r;
+    do r = sendmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+    if (__builtin_expect(r < 0 && errno == EFAULT, 0) && materialize_iov(m, false)) {
+        do r = sendmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+    }
+    return r;
+}
 
-static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags, bool pre_cow = false)
+/* GetWriteWatch and socket receives (Win11 26100): what the call finds waiting is copied for the calling thread, and the pages
+ * count as written, like ReadFile's (sweep202 buffer.write_watch.recv). What arrives while a call waits or is pending does not
+ * mark them (Wine's sock.c test_write_watch, recorded; sweep216 watch.*). at_once: the first kind. MSG_WAITALL is not recorded and stays with
+ * the second (tests/test_hunt6_ws2_ntio_gdi_1438.c). */
+static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags, bool pre, bool at_once)
 {
     if (!m || !m->msg_iov || !m->msg_iovlen || !tt_write_watch_overlaps_iov(m->msg_iov, m->msg_iovlen)) {
-        return recvmsg_eintr_cow(fd, m, flags, pre_cow);
+        return recvmsg_eintr(fd, m, flags, pre);
     }
+    if (at_once && !pre) return recvmsg_eintr(fd, m, flags);   /* the host writes only what waits, and leaves it when it cannot */
+    materialize_iov(m, true);
     size_t total = 0;
     constexpr size_t MAX_BOUNCE = 4u << 20;
     for (size_t i = 0; i < m->msg_iovlen; i++) {
@@ -103,13 +124,21 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
         do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
         return r;
     }
-    size_t check_rem = total;
-    for (size_t i = 0; i < m->msg_iovlen && check_rem > 0; i++) {
-        size_t chunk = std::min(check_rem, m->msg_iov[i].iov_len);
-        if (!chunk) continue;
-        if (!ww_range_writable(m->msg_iov[i].iov_base, chunk)) { errno = EFAULT; return -1; }
-        check_rem -= chunk;
+    auto fits = [m](size_t rem) {
+        for (size_t i = 0; i < m->msg_iovlen && rem > 0; i++) {
+            size_t chunk = std::min(rem, m->msg_iov[i].iov_len);
+            if (chunk && !ww_range_writable(m->msg_iov[i].iov_base, chunk)) return false;
+            rem -= chunk;
+        }
+        return true;
+    };
+    if (!fits(total)) {   /* only what waits has to fit */
+        int n = 0;
+        if (ioctl(fd, FIONREAD, &n) || n <= 0) return recvmsg_eintr(fd, m, flags);
+        total = std::min(total, (size_t)n);
+        if (!fits(total)) { errno = EFAULT; return -1; }
     }
+    if (at_once) return recvmsg_eintr(fd, m, flags);
     char stk[4096];
     if (total > sizeof stk && (flags & MSG_DONTWAIT)) {
         pollfd pf = { fd, (short)(POLLIN | ((flags & MSG_OOB) ? POLLPRI : 0)), 0 };
@@ -148,29 +177,118 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
     }
     return r;
 }
-static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags, bool pre_cow = false)
+static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags, bool pre = false, bool at_once = false)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
-        if (!m || !m->msg_iov || !m->msg_iovlen || (m->msg_iovlen == 1 && !ww_may_overlap(m->msg_iov[0].iov_base, m->msg_iov[0].iov_len))) {
-            return recvmsg_eintr_cow(fd, m, flags, pre_cow);
-        }
-        return recvmsg_no_ww_slow(fd, m, flags, pre_cow);
-    }
-    return recvmsg_eintr_cow(fd, m, flags, pre_cow);
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0) &&
+        m->msg_iovlen && !(m->msg_iovlen == 1 && !ww_may_overlap(m->msg_iov[0].iov_base, m->msg_iov[0].iov_len)))
+        return recvmsg_no_ww_slow(fd, m, flags, pre, at_once);
+    return recvmsg_eintr(fd, m, flags, pre);
 }
-static inline ssize_t recv_no_ww(int fd, void *buf, size_t len, int flags)
+static __attribute__((noinline)) bool buf_good_slow(void *p, size_t n, int level)
 {
-    if (__builtin_expect(ww_may_overlap(buf, len), 0)) {
-        iovec iv = { buf, len };
-        msghdr m = {}; m.msg_iov = &iv; m.msg_iovlen = 1;
-        return recvmsg_no_ww_slow(fd, &m, flags);
+    uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    if (!p) return false;
+    int w = tt_vm_range_writable(p, n);
+    if (tt_vm_known_as(p, n, level)) return true;
+    if (level == TT_MEM_READY) {
+        tt_vm_cow_materialize(p, n);
+        if (tt_vm_ws_materialize(p, n)) w = tt_vm_range_writable(p, n);   /* committed through another view of the section */
     }
-    ssize_t r;
-    do r = recv(fd, buf, len, flags); while (r < 0 && errno == EINTR);
-    if (__builtin_expect(r < 0 && errno == EFAULT, 0) && buf && len && tt_vm_cow_materialize(buf, len)) {
-        do r = recv(fd, buf, len, flags); while (r < 0 && errno == EINTR);
+    if (!w || level == TT_MEM_HOST) return w;
+    if (w < 0 && !tt_ws2::user_writable(p, n)) return false;
+    if ((w < 0 || level == TT_MEM_READY) && !(gen & 1)) tt_vm_last = { gen, (uintptr_t)p, (uintptr_t)p + n, TT_MEM_READY };   /* (a gen that moved meanwhile matches no more) */
+    return true;
+}
+static inline __attribute__((always_inline)) bool bufs_good(const msghdr *m, int level)
+{
+    for (size_t i = 0; i < m->msg_iovlen; i++) {
+        void *p = m->msg_iov[i].iov_base; size_t n = m->msg_iov[i].iov_len;
+        if (n && !tt_vm_known_as(p, n, level) && !buf_good_slow(p, n, level)) return false;
     }
-    return r;
+    return true;
+}
+static constexpr uintptr_t ALL_GOOD = ~(uintptr_t)0;
+/* The first page of the first n bytes that cannot be written. A guard page loses its guard here, as on Windows, and counts as bad,
+ * unless lift. Pages that are fine are not touched (GetWriteWatch would show it). */
+static uintptr_t first_bad(const msghdr *m, size_t n, bool lift)
+{
+    for (size_t i = 0; i < m->msg_iovlen && n; i++) {
+        size_t len = std::min(n, m->msg_iov[i].iov_len);
+        uintptr_t a = (uintptr_t)m->msg_iov[i].iov_base, end = a + len;
+        if (end < a) return a;
+        for (; a < end; a = (a | 4095) + 1)
+            if (tt_vm_range_writable((void *)a, 1) <= 0 && !tt_touch_write_byte((void *)a) && !(lift && tt_touch_write_byte((void *)a))) return a;
+        n -= len;
+    }
+    return ALL_GOOD;
+}
+static size_t iov_total(const msghdr *m)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < m->msg_iovlen; i++) n += m->msg_iov[i].iov_len;
+    return n;
+}
+/* Below the used part of the thread's own stack Windows moves the guard and writes the data (sweep202 buffer.stack_guard_page.recv).
+ * The touch in first_bad does so on x64; elsewhere the receive fails only when data is there, and the data stays. */
+static __attribute__((noinline, cold)) bool on_own_stack(uintptr_t a)
+{
+    tt_thread *me = tt_current_or_null();
+    return me && me->teb && a >= *(uintptr_t *)(me->teb + TEB_DeallocationStack) && a < *(uintptr_t *)(me->teb + TEB_StackBase);
+}
+/* Before a receive waits its whole buffer has to be writable, whatever comes later: else it fails with 10014 at once and the
+ * connection goes on (sweep216 badpage_*.nothing_waiting, partial.*.nothing_waiting_*). */
+static inline bool may_wait(const msghdr *m)
+{
+    if (bufs_good(m, TT_MEM_WRITABLE)) return true;
+    uintptr_t bad = first_bad(m, iov_total(m), false);
+    return bad == ALL_GOOD || on_own_stack(bad);
+}
+/* A receive into a buffer that cannot be written everywhere (Win11 26100 x64 and x86: sweep216 badpage_*, partial.*, for TCP, AF_UNIX
+ * and UDP). MSG_PEEK wants the whole buffer: 10014. Else only the pages that the waiting bytes need count, and nothing is written
+ * when one is bad: 10014 for a datagram, which stays (a guard page takes it), and the end of a stream, 10053 here and in every
+ * later call, a reset for the peer. That is for the start of a call (at_once): a receive that waited or was queued, and whose page went
+ * away meanwhile, ends alone with 10014, the data stays; so does one with MSG_WAITALL (not recorded). EAGAIN: nothing waits (may_wait). */
+static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
+{
+    bool stream = s->type == SOCK_STREAM, look = flags & MSG_PEEK;
+    size_t total = iov_total(m);
+    if (look && first_bad(m, total, false) != ALL_GOOD) { errno = EFAULT; return -1; }
+    for (ssize_t seen = -1; ; ) {
+        if (!look && !(flags & MSG_OOB)) {
+            ssize_t k; char c; int n;   /* k: how many bytes wait (a stream: at least 1, a datagram: its length) */
+            bool local = s->family == AF_UNIX;   /* (MSG_TRUNC on a stream leaves the bytes out with TCP only) */
+            do k = recv(fd, local ? &c : nullptr, stream ? local ? 1 : total : 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
+            if (k < 0 || (!k && stream)) return k;
+            if (stream && local && !ioctl(fd, FIONREAD, &n) && n > k) k = n;
+            if (k <= seen) { errno = EFAULT; return -1; }   /* they were writable, and still the host cannot: no endless loop */
+            seen = k;
+            if (uintptr_t bad = first_bad(m, std::min((size_t)k, total), !stream); bad != ALL_GOOD) {
+                if (!stream || !at_once || on_own_stack(bad)) { errno = EFAULT; return -1; }
+                if (!locked) pthread_mutex_lock(&s->m);
+                tt_ws2::abort_conn_locked(s, fd);
+                if (!locked) pthread_mutex_unlock(&s->m);
+                errno = ECONNABORTED;
+                return -1;
+            }
+        }
+        ssize_t r = recvmsg_no_ww(fd, m, flags, !stream && !look, at_once);
+        if (r >= 0 || errno != EFAULT || look || (flags & MSG_OOB)) return r;   /* EFAULT: more came meanwhile, for more pages */
+    }
+}
+/* every receive into the program's buffers. locked: the caller holds s->m. The buffer comes first, because the kernel writes into the
+ * good part before it finds a bad page, and a datagram is gone then. Heap and stacks of the host are left to it for a stream. */
+static inline __attribute__((always_inline)) ssize_t recv_user(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
+{
+    int level = s->type == SOCK_STREAM ? TT_MEM_HOST : TT_MEM_READY;
+    if (flags & MSG_PEEK) { level = TT_MEM_WRITABLE; at_once = false; }   /* marks no page as written (sweep216 watch.*.recv.MSG_PEEK) */
+    if (__builtin_expect(bufs_good(m, level), 1)) {
+        ssize_t r;
+        if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) r = recvmsg_no_ww(fd, m, flags, level == TT_MEM_READY, at_once);
+        else do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+        if (__builtin_expect(r >= 0 || errno != EFAULT, 1)) return r;
+        tt_vm_last.gen = 0;   /* host memory goes without a new vm_region_gen */
+    }
+    return recv_bad_buffer(s, fd, m, flags, at_once, locked);
 }
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
@@ -414,19 +532,39 @@ void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *
     int out_len = (int)alen;
     tt_poke(wlen, out_len);
 }
+/* Windows refuses the unspecified address (INADDR_ANY, in6addr_any) as a peer with WSAEADDRNOTAVAIL, connect with TCP and UDP
+ * (libuv udp_connect, udp_connect6) and a datagram to it (sweep111 bcast.sendto.*.0.0.0.0) alike; Linux takes it for the local host */
+static bool any_addr(const sockaddr *a, socklen_t n)
+{
+    return (a->sa_family == AF_INET && n >= (socklen_t)sizeof(sockaddr_in) && !((const sockaddr_in *)a)->sin_addr.s_addr) ||
+        (a->sa_family == AF_INET6 && n >= (socklen_t)sizeof(sockaddr_in6) && IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)a)->sin6_addr));
+}
+static void swap_fd_locked(tt_sock *s, int nfd);
+/* (s->m held) the connection ends here, as Windows does it: a reset for the peer, WSAECONNABORTED for every later call */
+void tt_ws2::abort_conn_locked(tt_sock *s, int fd)
+{
+    __atomic_store_n(&s->reset_err, ECONNABORTED, __ATOMIC_RELEASE);
+    int dead[2];
+    if (s->family == AF_UNIX && !socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, dead)) {
+        /* here the host resets the peer only when a socket is closed with unread data: one whose peer is gone takes its place */
+        close(dead[1]);
+        swap_fd_locked(s, dead[0]);
+        update_interest(s);
+        return;
+    }
+    sockaddr none = {}; none.sa_family = AF_UNSPEC;
+    (void)!connect(fd, &none, sizeof none);   /* sends the reset and drops the data */
+    int e; socklen_t el = sizeof e;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el);
+    shutdown(fd, SHUT_RDWR);   /* from now on 0 and EPIPE, as after any end: reset_err says which */
+}
 /* connect(2), restarted when interrupted. After a failed attempt Linux answers the next connect() on the socket
  * once with that attempt's error if nobody read it yet (SO_ERROR), else with ECONNABORTED; that call only drops
  * the old attempt. Windows just connects again, so a connect result is retried once: the second call is the real
  * attempt (a refusal the host really reports at once, like no route, simply comes twice). */
 int tt_ws2::host_connect(int fd, const sockaddr *a, socklen_t n)
 {
-    /* Windows refuses the unspecified address (INADDR_ANY, in6addr_any) as a peer with WSAEADDRNOTAVAIL, TCP and UDP
-     * alike; Linux takes it for the local host (libuv udp_connect, udp_connect6) */
-    if ((a->sa_family == AF_INET && n >= (socklen_t)sizeof(sockaddr_in) && !((const sockaddr_in *)a)->sin_addr.s_addr) ||
-        (a->sa_family == AF_INET6 && n >= (socklen_t)sizeof(sockaddr_in6) && IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)a)->sin6_addr))) {
-        errno = EADDRNOTAVAIL;
-        return -1;
-    }
+    if (any_addr(a, n)) { errno = EADDRNOTAVAIL; return -1; }
     auto stale = [](int e) { return e == ECONNABORTED || e == ECONNREFUSED || e == ETIMEDOUT || e == ECONNRESET || e == ENETUNREACH || e == EHOSTUNREACH; };
     int rc, dropped = 0;
     do rc = connect(fd, a, n); while (rc < 0 && (errno == EINTR || (stale(errno) && !dropped++)));
@@ -540,6 +678,10 @@ DWORD tt_ws2::errno_status(int e)
     case ESHUTDOWN: return 0xC00000B0;               /* PIPE_DISCONNECTED: AFD's code for a send after shutdown */
     case EFAULT: return 0xC0000005;                  /* ACCESS_VIOLATION */
     case EINVAL: return 0xC000000D;
+    case EACCES: case EPERM: return 0xC0000022;
+    case EADDRNOTAVAIL: return 0xC0000141;           /* INVALID_ADDRESS */
+    case EINTR: return 0xC0000240;                   /* REQUEST_ABORTED */
+    case ECANCELED: return S_CANCELLED;
     case ENOBUFS: case ENOMEM: return 0xC000009A;    /* INSUFFICIENT_RESOURCES */
     default: return 0xC0000001;
     }
@@ -630,7 +772,10 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
  * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
  * and the program had freed it). Plain count of active finishers; waiters sleep on its futex word. */
 alignas(64) static uint32_t finishing;
-alignas(64) static uint32_t finishing_waiters;
+/* bit 31: somebody sleeps. The finisher that finds it takes it away and wakes all, and who still has to wait sets it again
+ * (bug: a count beside the word. A thread ended in its sleep never took itself off, and every finisher in the process made
+ * a system call from then on). */
+static constexpr uint32_t FINISHING_WAIT = 0x80000000u;
 static __thread uint32_t finishing_self;
 /* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
  * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
@@ -638,9 +783,10 @@ void tt_ws2::finishing_begin() { tt_nosuspend_enter(); finishing_self++; __atomi
 void tt_ws2::finishing_end()
 {
     finishing_self--;
-    __atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+    if (__builtin_expect(__atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST) & FINISHING_WAIT, 0)) {
+        __atomic_and_fetch(&finishing, ~FINISHING_WAIT, __ATOMIC_SEQ_CST);
         syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    }
     tt_nosuspend_leave();
 }
 static void wait_finishing()
@@ -648,15 +794,14 @@ static void wait_finishing()
     if (on_reactor_thread) return;
     uint32_t self = finishing_self;
     uint32_t v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST);
-    if (v <= self) return;
+    if ((v & ~FINISHING_WAIT) <= self) return;
     tt_nosuspend_enter();
-    __atomic_add_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
-    while ((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) > self) {
+    while (((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) & ~FINISHING_WAIT) > self) {
+        if (!(v & FINISHING_WAIT) && !__atomic_compare_exchange_n(&finishing, &v, v | FINISHING_WAIT, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+        syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v | FINISHING_WAIT, nullptr, nullptr, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
-    __atomic_sub_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
 }
 void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
@@ -752,12 +897,11 @@ void tt_ws2::signal_event(tt_object *ev)
 bool tt_ws2::selected(const tt_sock *s) { return s->ev || s->hwnd; }
 /* s->m held: arming failed, so what waits for readiness would wait for good: it ends with the error.
  * The caller finishes out (in a finishing span) and pout after unlocking. */
-static inline void qlen_store_wake(uint32_t *qlen, uint32_t *waiters, uint32_t v)
+static inline void qlen_store_wake(uint32_t *qlen, uint32_t *waiting, uint32_t v)
 {
     if (v == 0u) {
         __atomic_store_n(qlen, 0u, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(waiters, __ATOMIC_SEQ_CST))
-            tt_futex_wake(qlen, INT32_MAX);
+        qlen_wake(waiting);
     } else {
         __atomic_store_n(qlen, v, __ATOMIC_RELEASE);
     }
@@ -769,8 +913,8 @@ void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, s
         for (sock_op *op : *q) out.push_back({ op, st });
         q->clear();
     }
-    qlen_store_wake(&s->rq_len, &s->rq_waiters, 0u);
-    qlen_store_wake(&s->wq_len, &s->wq_waiters, 0u);
+    qlen_store_wake(&s->rq_len, &s->rq_waiting, 0u);
+    qlen_store_wake(&s->wq_len, &s->wq_waiting, 0u);
     if (s->afd_polls) afd_failed(s, st, pout);
 }
 /* s->m held: arm, unlock, and end what arming failed for */
@@ -1159,6 +1303,18 @@ void tt_ws2::ttl_default(int fd, int family)
     if (family == AF_INET) setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
     else if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &ttl, sizeof ttl);
 }
+/* s->m held: the socket goes on with nfd; calls in flight keep the old one until they end */
+static void swap_fd_locked(tt_sock *s, int nfd)
+{
+    int old = s->o->u.file.fd;
+    if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; s->fd_swapped = true; defer_release(s->o); }
+    ev_et_remove_locked(s, old);
+    __atomic_store_n(&s->bound_fd, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
+    if (s->notify) notify_refd_locked(s, old, nfd);
+    abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
+    retire_fd_locked(s, old);
+}
 /* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
 bool tt_ws2::reuse_locked(tt_sock *s)
 {
@@ -1173,13 +1329,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     if (s->type == SOCK_STREAM && s->proto == IPPROTO_TCP) tcp_defaults(nfd);
     ttl_default(nfd, s->family);
     rebind_connector(s, old, nfd);
-    if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; s->fd_swapped = true; defer_release(s->o); }
-    ev_et_remove_locked(s, old);
-    __atomic_store_n(&s->bound_fd, -1, __ATOMIC_RELEASE);
-    __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
-    if (s->notify) notify_refd_locked(s, old, nfd);
-    abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
-    retire_fd_locked(s, old);
+    swap_fd_locked(s, nfd);
     s->rd_eof = s->eof_empty = s->dead = false; clear_connected_at(s);
     s->afd_mute = 0; s->peek_err = 0; s->connect_err = 0;
     __atomic_store_n(&s->so_broadcast, false, __ATOMIC_RELAXED); __atomic_store_n(&s->connected_bcast, false, __ATOMIC_RELAXED);   /* the new fd has it off */
@@ -1227,7 +1377,9 @@ int tt_ws2::attempt_xmit(tt_sock *s, sock_op *op, DWORD *st)
             if (x.fd >= 0) { off_t o = x.off + (off_t)op->seg_done; do r = sendfile(fd, x.fd, &o, n); while (r < 0 && errno == EINTR); }
             else {
                 int more = s->type == SOCK_STREAM && op->seg + 1 < op->segs.size() ? MSG_MORE : 0;
-                do r = send(fd, x.buf + op->seg_done, n, MSG_NOSIGNAL | MSG_DONTWAIT | more); while (r < 0 && errno == EINTR);
+                iovec v = { (void *)(x.buf + op->seg_done), n };
+                msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
+                r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | more);
             }
             if (r < 0 && errno == EAGAIN) return 0;
             if (r < 0) { int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e); *st = errno_status(e); return 1; }
@@ -1417,6 +1569,7 @@ static int send_epipe_errno(tt_sock *s, int fd, int e)
 {
     if (e != EPIPE) return e;
     if (__atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED)) return ESHUTDOWN;
+    if (s->type == SOCK_STREAM && __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) == ECONNABORTED) return ECONNABORTED;   /* abort_conn_locked (sweep216 badpage_*: own_send) */
     if (s->type == SOCK_STREAM && __atomic_load_n(&s->state, __ATOMIC_RELAXED) != ST_CONNECTED) {
         sockaddr_storage ss; socklen_t sl = sizeof ss;
         if (getpeername(fd, (sockaddr *)&ss, &sl)) return ENOTCONN;
@@ -1608,7 +1761,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
                 cap_iov_for_ghost(vp, vn, ghost_cap, si, sl, sn);
                 msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn);
                 ssize_t r;
-                do r = recvmsg_no_ww(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+                r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, false, true);
                 if (r > 0) {
                     if (__atomic_load_n(&s->oob_used, __ATOMIC_RELAXED)) oob_advance_after_recv_locked(s, fd, (size_t)r);
                     complete_connecting_locked(s);
@@ -1657,10 +1810,8 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             *st = recv_status(s, pe);
             return 1;
         }
-        bool pre_cow = (s->type != SOCK_STREAM) && !(op->flags & MSG_PEEK);
         for (;;) {
-            do r = recvmsg_no_ww(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
-            pre_cow = false;
+            r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, false, true);
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
@@ -1716,7 +1867,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
             if (!op->ctl.empty()) { m.msg_control = op->ctl.data(); m.msg_controllen = op->ctl.size(); }
             ssize_t r;
-            do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
+            do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno));
             if (r < 0 && errno == EAGAIN) { reenable_locked(s, WS_FD_WRITE, true, false); return 0; }
             if (r < 0) {   /* a datagram too big: STATUS_INVALID_BUFFER_SIZE, not the receive side's BUFFER_OVERFLOW warning */
                 int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e);
@@ -1729,9 +1880,10 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             if (op->done >= op->total || s->type != SOCK_STREAM) { *st = 0; return 1; }   /* stream sends complete when all is sent */
         }
     case OP_ACCEPT: {
+        iovec first = { op->abuf, op->rlen };
+        msghdr fm = {}; fm.msg_iov = &first; fm.msg_iovlen = 1;
         if (op->accepted) {   /* AcceptEx's first data, on the accepted socket */
-            ssize_t r;
-            do r = recv_no_ww(fd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            ssize_t r = recvmsg_no_ww(fd, &fm, MSG_DONTWAIT);
             if (r < 0 && errno == EAGAIN) return 0;
             if (r < 0) { int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e); *st = errno_status(e); return 1; }
             op->done = (size_t)r; *st = 0;
@@ -1788,8 +1940,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         op->accepted = true;
         reenable_locked(s, WS_FD_ACCEPT, true, true);
         if (!op->rlen) { update_interest(as); pthread_mutex_unlock(&as->m); *st = 0; return 1; }
-        ssize_t r;
-        do r = recv_no_ww(nfd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        ssize_t r = recvmsg_no_ww(nfd, &fm, MSG_DONTWAIT);
         if (r >= 0) { update_interest(as); pthread_mutex_unlock(&as->m); op->done = (size_t)r; *st = 0; return 1; }
         if (errno != EAGAIN) { int e = errno; update_interest(as); pthread_mutex_unlock(&as->m); *st = errno_status(e); return 1; }
         op->tracked = true;
@@ -1798,7 +1949,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
         if (int err = update_interest(as)) {   /* nothing would wake the receive: complete with the error */
             as->rq.pop_back(); s->accepted_ops.pop_back(); op->tracked = false;
-            qlen_store_wake(&as->rq_len, &as->rq_waiters, (uint32_t)as->rq.size());
+            qlen_store_wake(&as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
             pthread_mutex_unlock(&as->m);
             *st = errno_status(err);
             return 1;
@@ -1865,11 +2016,11 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if ((e & EPOLLERR) && is_udp(s)) { e &= ~(uint32_t)EPOLLERR; if (udp_poll_err(s, fd)) e |= EPOLLIN; }   /* drained: a reset to report, or no event (and no reason to go quiet) */
     bool was_connecting = s->state == ST_CONNECTING;
     bool had_accept_op = (s->state == ST_LISTENING && !s->rq.empty());
-    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, &s->rq_waiters, out);
+    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, &s->rq_waiting, out);
     bool snd_drained = true;
     if ((e & EPOLLOUT) && s->snd_buf) snd_drained = drain_snd_buf_locked(s, fd);
     if ((e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && (snd_drained || (e & (EPOLLERR | EPOLLHUP)))) {
-        run_queue(s, s->wq, &s->wq_len, &s->wq_waiters, out);
+        run_queue(s, s->wq, &s->wq_len, &s->wq_waiting, out);
         if (s->snd_shut_pending && !s->snd_buf && s->wq.empty()) {
             s->snd_shut_pending = false;
             shutdown(fd, SHUT_WR);
@@ -1953,6 +2104,8 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if (int err = update_interest(s)) arm_failed_locked(s, err, out, pout);
 }
 
+/* the error a completion routine gets: ReadFileEx's a code of the file calls (bug: a Winsock code), WSARecv's Winsock's */
+static DWORD routine_err(DWORD st, bool file_ex) { return file_ex ? tt_ntstatus_to_dos_error((NTSTATUS)st) : (DWORD)status_wsa(st); }
 WINAPI void tt_ws2::apc_tramp(ULONG_PTR p)
 {
     apc_args *a = (apc_args *)p;
@@ -1970,7 +2123,7 @@ void tt_ws2::complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD
         tt_ov_wake_if_needed(ov);
         apc_args *a = (apc_args *)malloc(sizeof *a);
         if (a) {
-            *a = { (ws_cb)cb, (DWORD)status_wsa(st), bytes, ov, file_ex };
+            *a = { (ws_cb)cb, routine_err(st, file_ex), bytes, ov, file_ex };
             tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
         }
     }
@@ -2064,7 +2217,7 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
         tt_ov_wake_if_needed(op->ov);
         if (!__atomic_load_n(&op->thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { op->cb, (DWORD)status_wsa(status), bytes, op->ov, op->cb_ex }; tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
+            if (a) { *a = { op->cb, routine_err(status, op->cb_ex), bytes, op->ov, op->cb_ex }; tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
         }
     } else if (op->busy_owner && op->ov && !tt_is_nt_req(op->ov)) {
         void *hevp = nullptr;
@@ -2122,7 +2275,7 @@ static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, D
             __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { cb, (DWORD)status_wsa(status), bytes, ov, cb_ex }; tt_queue_apc(th->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
+            if (a) { *a = { cb, routine_err(status, cb_ex), bytes, ov, cb_ex }; tt_queue_apc(th->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
             return;
         }
     }
@@ -2169,6 +2322,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (!stream_require_connected(s, sfd)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
     }
     if (bcast_denied(s, (const sockaddr *)to, tolen)) { set_wsa(WSAEACCES); return SOCKET_ERROR; }
+    if (tolen && s->type == SOCK_DGRAM && any_addr((const sockaddr *)to, tolen)) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
     if (n > 16) {
         sock_op *op = new_op(owner, ov, cb, cb_ex);
         op->kind = OP_SEND; op->flags = flags;
@@ -2190,7 +2344,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (tolen) { m.msg_name = (void *)to; m.msg_namelen = tolen; }
         if (ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
         ssize_t r;
-        do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
+        do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno));
         if (r >= 0) {
             mark_bound(s, fd);
             if (bytes) *bytes = (DWORD)r;
@@ -2237,7 +2391,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (tolen) { m.msg_name = (void *)to; m.msg_namelen = tolen; }
             if (ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
             ssize_t r;
-            do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
+            do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno));
             if (r < 0 && errno == EAGAIN) break;
             if (r < 0) {
                 if (errno == EMSGSIZE && s->type == SOCK_DGRAM) {
@@ -2325,15 +2479,14 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
-        bool pre_cow = !(flags & MSG_PEEK);
         for (;;) {
-            do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
-            pre_cow = false;
+            r = recv_user(s, fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, !(flags & MSG_WAITALL), false);
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
             if (u) break;
         }
+        if (r < 0 && errno == EAGAIN && !may_wait(&m)) errno = EFAULT;
         if (r >= 0) {
             if (from && fromlen) addr_out(&ss, m.msg_namelen, from, fromlen);
             bool trunc = (m.msg_flags & MSG_TRUNC) != 0;
@@ -2448,13 +2601,14 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     iovec v[16]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
                     slice_iov(iov_stk, n, got, v, 16, vheap, &vp, &vn);
                     msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = vn;
-                    do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+                    r = recv_user(s, fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, false, true);
                     if (r > 0) {
                         complete_connecting_locked(s, &afd_done);
                         got += (size_t)r;
                         if (got >= total) break;
                         continue;
                     }
+                    if (r < 0 && errno == EAGAIN && !got && !may_wait(&m)) errno = EFAULT;
                     break;
                 }
                 if (got >= total || r == 0 || (r < 0 && errno != EAGAIN && got > 0)) {
@@ -2515,15 +2669,14 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
             if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
             ssize_t r;
-            bool pre_cow = (s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
             for (;;) {
-                do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
-                pre_cow = false;
+                r = recv_user(s, fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, !(flags & MSG_WAITALL), true);
                 if (r >= 0) break;
                 int u = udp_icmp_recv(s, fd, errno);
                 if (u == 1) errno = ECONNRESET;
                 if (u) break;
             }
+            if (r < 0 && errno == EAGAIN && !may_wait(&m)) errno = EFAULT;
             if (int pe = stream_eof_err_locked(s, r, errno)) { r = -1; errno = pe; }
             if (r >= 0) {
                 std::vector<afd_poll *> afd_done;
@@ -2558,6 +2711,12 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 return SOCKET_ERROR;
             }
         }
+    } else if (msghdr m = {}; m.msg_iov = iov_stk, m.msg_iovlen = n, !may_wait(&m)) {   /* behind another receive */
+        pthread_mutex_unlock(&s->m);
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000005u, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
+        set_wsa(WSAEFAULT);
+        return SOCKET_ERROR;
     }
     sock_op *op = new_op(owner, ov, cb, cb_ex);
     op->kind = OP_RECV; op->flags = flags;
@@ -2606,6 +2765,10 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
             if (s->afd_polls) afd_ready(s, 0, afd_done);
             update_interest(s);
         }
+        if (!a && op->kind == OP_RECV) {
+            msghdr m = {}; m.msg_iov = op->iov_data(); m.msg_iovlen = op->iov_size();
+            if (!may_wait(&m)) { st = 0xC0000005u; a = 1; }
+        }
         if (a == 2) { pthread_mutex_unlock(&s->m); if (!afd_done.empty()) afd_finish(afd_done); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
         if (a == 1) {
             if (selected(s) && !s->deferred_reenable) update_interest(s);
@@ -2651,7 +2814,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
             for (auto ait = as->rq.begin(); ait != as->rq.end(); ++ait) {
                 if (*ait == op) {
                     as->rq.erase(ait);
-                    qlen_store_wake(&as->rq_len, &as->rq_waiters, (uint32_t)as->rq.size());
+                    qlen_store_wake(&as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
                     update_interest(as);
                     found = true;
                     if (!fin) { finishing_begin(); fin = true; }
@@ -2674,8 +2837,8 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
-    qlen_store_wake(&s->rq_len, &s->rq_waiters, (uint32_t)s->rq.size());
-    qlen_store_wake(&s->wq_len, &s->wq_waiters, (uint32_t)s->wq.size());
+    qlen_store_wake(&s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
+    qlen_store_wake(&s->wq_len, &s->wq_waiting, (uint32_t)s->wq.size());
     if (s->wq.empty()) {
         if (s->snd_shut_pending && !s->snd_buf && o->u.file.fd >= 0) {
             s->snd_shut_pending = false;
@@ -3415,9 +3578,18 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
         if (timeout_ns == 0 || (timeout_ns > 0 && mono_ns() >= end)) { errno = ETIMEDOUT; return false; }
     }
 }
-bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
+/* the end of a call with a time limit of ms (0: none), counted from its first wait: a wake-up that brought the call nothing, or
+ * not all, does not start it again */
+static int64_t call_end(sref &r, DWORD ms)
 {
-    return wait_fd_ns(s, cfd, ev, ms ? (int64_t)ms * 1000000LL : -1, alertable);
+    if (ms && !r.until) r.until = mono_ns() + (int64_t)ms * 1000000LL;
+    return ms && r.until != INT64_MAX ? r.until : 0;
+}
+bool tt_ws2::wait_fd(sref &r, short ev, DWORD ms, bool alertable)
+{
+    int64_t left = -1;
+    if (int64_t end = call_end(r, ms); end && (left = end - mono_ns()) <= 0) { errno = ETIMEDOUT; return false; }
+    return wait_fd_ns(r.s, r.fd, ev, left, alertable);
 }
 /* the kick for a thread in a Winsock wait that got a user APC (sync.cpp tt_queue_apc) */
 void tt_sock_apc_kick(tt_thread *t)
@@ -3425,9 +3597,11 @@ void tt_sock_apc_kick(tt_thread *t)
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_SOCKWAKE);
 }
-/* blocking or non-blocking receive into an iovec list */
+/* blocking or non-blocking receive into an iovec list. MSG_WAITALL: what comes first, as without it; the caller goes on */
 ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool force_block)
 {
+    bool at_once = !(flags & MSG_WAITALL);   /* (recvmsg_no_ww_slow) */
+    flags &= ~MSG_WAITALL;
     if (!stream_require_connected(r.s, r.fd)) { errno = ENOTCONN; return -1; }
     if (r.s->type == SOCK_STREAM) {
         if (flags & MSG_OOB) {
@@ -3480,7 +3654,13 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
             errno = EAGAIN;
             return -1;
         }
-        int64_t end = r.s->rcv_ms ? mono_ns() + (int64_t)r.s->rcv_ms * 1000000LL : 0;
+        at_once = false;
+        if (!may_wait(m)) {
+            if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
+            errno = EFAULT;
+            return -1;
+        }
+        int64_t end = call_end(r, r.s->rcv_ms);
         tt::SyncIo sio(r.s->sync_io);
         sio.begin();
         for (;;) {
@@ -3507,21 +3687,19 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
                 }
                 if (rem < 5000000LL) ts.tv_nsec = (long)rem;
             }
-            __atomic_add_fetch(&r.s->rq_waiters, 1u, __ATOMIC_SEQ_CST);
-            uint32_t cur2 = __atomic_load_n(&r.s->rq_len, __ATOMIC_SEQ_CST);
-            if (cur2) tt_futex_wait(&r.s->rq_len, cur2, &ts);
-            __atomic_sub_fetch(&r.s->rq_waiters, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&r.s->rq_waiting, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&r.s->rq_len, __ATOMIC_SEQ_CST)) tt_futex_wait(&r.s->rq_waiting, 1u, &ts);
         }
     }
-    bool pre_cow = (r.s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
+    bool gave_up = false;
     for (;;) {
-        n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT, pre_cow);
-        pre_cow = false;
+        n = recv_user(r.s, r.fd, m, flags | MSG_DONTWAIT, at_once, false);
         if (n >= 0) break;
-        if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
-        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) break;
+        if (!may_wait(m)) { errno = EFAULT; break; }
+        if (!wait_fd(r, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; break; }
+        at_once = false;
     }
     if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
     int e = errno;
@@ -3530,7 +3708,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         oob_advance_after_recv_locked(r.s, r.fd, (size_t)n);
         pthread_mutex_unlock(&r.s->m);
     }
-    if (n < 0) note_stream_rst(r.s, e);
+    if (n < 0 && !gave_up) note_stream_rst(r.s, e);   /* the end of our own wait (SO_RCVTIMEO: ETIMEDOUT too) says nothing about the connection */
     if (n == 0 || (n < 0 && e == ENOTCONN)) {
         if (int pe = take_peek_err(r.s)) { n = -1; e = pe; }
         else if (n == 0 && r.s->type == SOCK_STREAM) {
@@ -3581,6 +3759,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         }
         return (ssize_t)total;
     }
+    if (to && tl && r.s->type == SOCK_DGRAM && any_addr(to, tl)) { errno = EADDRNOTAVAIL; return -1; }
     bool nb_tcp_buf = (r.s->type == SOCK_STREAM && !force_block && r.s->nonblock && !(flags & MSG_OOB) && !ctl_len &&
                        !__atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE));
     if (nb_tcp_buf) {
@@ -3596,8 +3775,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
         slice_iov(iov, (size_t)niov, 0, v, 64, vheap, &vp, &vn);
         msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn); m.msg_name = (void *)to; m.msg_namelen = tl;
-        ssize_t k;
-        do k = sendmsg(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
+        ssize_t k = sendmsg_user(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (k < 0) {
             int e = errno;
             if (e == EAGAIN) {
@@ -3654,7 +3832,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
     }
     if (r.s->type == SOCK_STREAM && !(flags & MSG_OOB) && !ctl_len &&
         (__atomic_load_n(&r.s->snd_buf_len, __ATOMIC_ACQUIRE) || __atomic_load_n(&r.s->wq_len, __ATOMIC_ACQUIRE))) {
-        int64_t end = r.s->snd_ms ? mono_ns() + (int64_t)r.s->snd_ms * 1000000LL : 0;
+        int64_t end = call_end(r, r.s->snd_ms);
         tt::SyncIo sio(r.s->sync_io);
         sio.begin();
         for (;;) {
@@ -3664,7 +3842,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                 pthread_mutex_unlock(&r.s->m);
                 if (!drained) {
                     if (!force_block && r.s->nonblock) { errno = EAGAIN; return -1; }
-                    if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) return -1;
+                    if (!wait_fd(r, POLLOUT, r.s->snd_ms, alertable)) return -1;
                     continue;
                 }
             }
@@ -3680,10 +3858,8 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                 if (rem <= 0) { errno = ETIMEDOUT; return -1; }
                 if (rem < 5000000LL) ts.tv_nsec = (long)rem;
             }
-            __atomic_add_fetch(&r.s->wq_waiters, 1u, __ATOMIC_SEQ_CST);
-            uint32_t wcur2 = __atomic_load_n(&r.s->wq_len, __ATOMIC_SEQ_CST);
-            if (wcur2) tt_futex_wait(&r.s->wq_len, wcur2, &ts);
-            __atomic_sub_fetch(&r.s->wq_waiters, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&r.s->wq_waiting, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&r.s->wq_len, __ATOMIC_SEQ_CST)) tt_futex_wait(&r.s->wq_waiting, 1u, &ts);
         }
     }
     for (;;) {
@@ -3691,19 +3867,20 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         slice_iov(iov, (size_t)niov, sent, v, 64, vheap, &vp, &vn);
         msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn); m.msg_name = (void *)to; m.msg_namelen = tl;
         if (ctl && ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
-        ssize_t k = sendmsg(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
+        ssize_t k = sendmsg_user(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
         if (k >= 0) {
             if (r.s->type == SOCK_DGRAM) mark_bound(r.s, r.fd);
             else if (r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING) complete_connecting(r.s);
             sent += (size_t)k;
             if (sent >= total || r.s->type != SOCK_STREAM) break;
+            if (r.until != INT64_MAX) r.until = 0;   /* SO_SNDTIMEO counts from the last progress: a slow reader must not cut a send short without an error */
             if (!force_block && r.s->nonblock && vn <= TT_IOV_MAX) break;
             continue;
         }
-        if (errno == EINTR || udp_icmp_send(r.s, r.fd, errno)) continue;
+        if (udp_icmp_send(r.s, r.fd, errno)) continue;
         if (errno == EAGAIN) {
             if (!force_block && r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE, true); errno = EAGAIN; return -1; }
-            if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) { if (sent) break; return -1; }
+            if (!wait_fd(r, POLLOUT, r.s->snd_ms, alertable)) { if (sent) break; return -1; }
             continue;
         }
         if (sent) break;
@@ -3745,37 +3922,50 @@ void tt_sock_mark_shared(tt_object *o)
     }
 }
 
-/* ReadFile/WriteFile/ReadFileEx/WriteFileEx on a socket handle */
+/* ReadFile/WriteFile/ReadFileEx/WriteFileEx on a socket handle. They fail with the codes of the file calls, not Winsock's
+ * (Win11 26100 x64 and x86: sweep117 and sweep118 sockread.*, every state below). */
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write, void *cb)
 {
+    auto no = [](DWORD st) { tt_set_last_nt_error((NTSTATUS)st); return 0; };
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
-    if (!r.hold()) { set_wsa(WSAENOTSOCK); return 0; }
+    if (!r.hold()) return no(0xC0000008);
     if (done) *done = 0;
-    if (ovp) {
-        if (cb && o->port) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (write && __atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
-        if (!write && __atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
-        if (!write && r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return 0; }
-        if (!r.s->sync_io) {
-            WSABUF wb = { n, (char *)buf };
-            int rc = write
-                ? submit_send_ov(o, r.s, &wb, 1, 0, nullptr, 0, nullptr, 0, (WSAOV *)ovp, cb, done, cb != nullptr)
-                : submit_recv_ov(o, r.s, &wb, 1, 0, nullptr, nullptr, nullptr, (WSAOV *)ovp, cb, done, nullptr, cb != nullptr);
-            if (rc == 0) return 1;
-            return wsa_error == WSA_IO_PENDING ? -1 : 0;
-        }
-        if (!user_writable(ovp, sizeof(WSAOV))) { set_wsa(WSAEFAULT); return 0; }
+    if (ovp && cb && o->port) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    /* a file object made for overlapped I/O (socket(), WSA_FLAG_OVERLAPPED); an AF_UNIX one waits (sweep162 closesocket_during.ReadFile_unix) */
+    if (!ovp && !r.s->sync_io && r.s->family != AF_UNIX) return no(0xC000000D);
+    WSAOV *ov = (WSAOV *)ovp;
+    if (ov && !user_writable(ov, sizeof *ov)) return no(0xC0000005);
+    if (ov && !cb) {
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);   /* ReadFile itself: it stays when the call fails */
+    }
+    bool stream = r.s->type == SOCK_STREAM;
+    if (!write && !stream && r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) return no(0xC000000D);
+    if (stream && __atomic_load_n(&r.s->reset_err, __ATOMIC_ACQUIRE) == ECONNABORTED) return no(0xC000013B);   /* LOCAL_DISCONNECT */
+    if (stream ? !stream_require_connected(r.s, r.fd) : write && r.s->type == SOCK_DGRAM && r.s->state != ST_CONNECTED) return no(0xC0000140);
+    if (__atomic_load_n(write ? &r.s->wr_shut : &r.s->rd_shut, __ATOMIC_ACQUIRE)) return no(0xC00000B0);
+    if (ov && !r.s->sync_io) {
+        WSABUF wb = { n, (char *)buf };
+        int rc = write
+            ? submit_send_ov(o, r.s, &wb, 1, 0, nullptr, 0, nullptr, 0, ov, cb, done, cb != nullptr)
+            : submit_recv_ov(o, r.s, &wb, 1, 0, nullptr, nullptr, nullptr, ov, cb, done, nullptr, cb != nullptr);
+        if (rc == 0) return 1;
+        if (wsa_error == WSA_IO_PENDING) return -1;
+        if (wsa_error == WSAEMSGSIZE) return no(S_BUFFER_OVERFLOW);   /* it has completed: the OVERLAPPED may be gone */
+        DWORD st = (DWORD)ov->Internal;
+        return no(status_wsa(st) == wsa_error ? st : wsa_error == WSAEFAULT ? 0xC0000005 : 0xC0000008);
     }
     iovec v = { buf, n };
-    ssize_t k;
+    msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     /* a synchronous ReadFile/WriteFile is not alertable on Windows and always blocks even on non-blocking sockets */
-    if (write) k = do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false, true);
-    else { msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; k = do_recvmsg(r, &m, 0, false, true); }
-    if (k < 0) { fail(); return 0; }
+    r.until = INT64_MAX;   /* the limits are Winsock's own (sweep216 filesock.*.ReadFile.plain_socket*, sweep217 sendlimit.WriteFile.nobody_reads) */
+    ssize_t k = write ? do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false, true) : do_recvmsg(r, &m, 0, false, true);
+    if (k < 0) return no(!write ? recv_status(r.s, errno) : errno == EMSGSIZE ? 0xC0000206 : errno_status(errno));
+    DWORD st = (m.msg_flags & MSG_TRUNC) && !stream ? S_BUFFER_OVERFLOW : 0;   /* the rest of the datagram is gone */
     if (done) *done = (DWORD)k;
-    if (ovp) complete_sync_ov(o, (WSAOV *)ovp, cb, 0, (DWORD)k, cb != nullptr);
-    return 1;
+    if (ov) complete_sync_ov(o, ov, cb, st, (DWORD)k, cb != nullptr);
+    return st ? no(st) : 1;
 }
 
 TT_EXPORTS("ws2_32", ws2_32, TT_X(WSAStartup), TT_X(WSACleanup), TT_X(WSAGetLastError), TT_X(WSASetLastError))

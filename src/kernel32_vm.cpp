@@ -8,6 +8,7 @@
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "util/x64_thunk.h"
+#include "util/vm_known.h"
 #include "module_lookup.h"
 #include "proc_page.h"
 #include <linux/futex.h>
@@ -53,7 +54,7 @@ static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers 
  * change is made under it. vm_read lets the fault handlers and VirtualQuery read without the lock (audit: every
  * fault on every thread waited for VirtualAlloc & co. inside the signal handler once a program used PAGE_GUARD). */
 static unsigned vm_seq;
-static uint64_t vm_region_gen = 2;   /* even while unlocked, odd while mem_lock held; invalidates per-thread region cache */
+uint64_t vm_region_gen = 2;   /* even while unlocked, odd while mem_lock held; invalidates per-thread region cache */
 static tt_thread *mem_stack_defer_t;     /* (mem_lock) deferred stack growth while mem_owner == self */
 static uintptr_t mem_stack_defer_page;
 static uintptr_t mem_stack_defer_sp;
@@ -1033,14 +1034,20 @@ bool tt_vm_page_ws_evicted(const void *va)
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return ev;
 }
+static bool rview_materialize(uintptr_t lo, uintptr_t hi);
+/* The pages of [addr, addr+len) that the program may use and that only a fault would give to the host: a system call into
+ * program memory fails there with EFAULT. True when something changed. */
 bool tt_vm_ws_materialize(const void *addr, size_t len)
 {
-    if (!len || !__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return false;
+    if (!len) return false;
     uintptr_t a = (uintptr_t)addr, end = a + len;
     if (end < a) return false;
     uintptr_t lo = a & ~(uintptr_t)0xFFF, hi = (end + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi < lo) return false;
-    bool any = false;
+    bool any = rview_materialize(lo, hi);
+    if (!__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return any;
+    bool hit = true;   /* without the lock first: a datagram socket asks before every receive */
+    if (vm_read([&] { hit = ws_evict_overlaps_locked(lo, hi); return true; }) && !hit) return any;
     mem_lock_enter();
     for (;;) {
         uintptr_t s = 0, t = 0;
@@ -1678,6 +1685,37 @@ extern "C" int tt_vm_program_prot(const void *addr)
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return prot;
 }
+__thread tt_vm_known tt_vm_last;
+/* (src/util/vm_known.h) without a touch or a lock */
+int tt_vm_range_writable(const void *addr, size_t len)
+{
+    uintptr_t a = (uintptr_t)addr, end = a + len, lo = 0, hi = 0;
+    if (end < a) return 0;
+    uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    int ok = 1;
+    DWORD prot = 0;
+    auto look = [&] {
+        ok = 1;
+        for (uintptr_t p = a; ok > 0 && p < end; p = hi) {
+            lo = 0; hi = ~(uintptr_t)0;   /* the region that holds p, or the gap between two */
+            region_node *n = rlink(region_root);
+            for (int steps = 0; n && steps < 128; steps++) {
+                uintptr_t b = (uintptr_t)rget(n->r.base), e = b + rget(n->r.size);
+                if (p < b) { hi = b; n = rlink(n->left); }
+                else if (p >= e) { lo = e; n = rlink(n->right); }
+                else { lo = b; hi = e; break; }
+            }
+            if (!n) { ok = p == a && end <= hi ? -1 : 0; continue; }
+            prot = rget(n->r.prot);
+            if (rget(n->r.state) != MEM_COMMIT || !(prot & 0xCC) || (prot & 0x100)) ok = 0;
+        }
+        return true;
+    };
+    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+    if (ok && !(gen & 1) && a >= lo && end <= hi)   /* ready: neither copy-on-write nor taken out of the working set */
+        tt_vm_last = { gen, lo, hi, ok < 0 ? TT_MEM_HOST : (prot & 0x44) && !__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) ? TT_MEM_READY : TT_MEM_WRITABLE };
+    return ok;
+}
 
 /* Inspect the mapped view or image whose AllocationBase is exactly base (MEM_MAPPED or MEM_IMAGE).
  * Returns true and fills *type_out / *size_out when found; false otherwise. */
@@ -2291,6 +2329,30 @@ static bool rview_fault(void *addr, int write)
     bool ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
     mem_lock_leave();
     return ok;
+}
+/* pages of reserve views that another view of the section committed (tt_vm_ws_materialize) */
+static bool rview_materialize(uintptr_t lo, uintptr_t hi)
+{
+    if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return false;
+    bool any = false;
+    for (uintptr_t p = lo, at; ; p = at + 4096) {
+        auto look = [&] {   /* the next reserved page of a view, region by region: a datagram socket asks before every receive */
+            at = hi;
+            for (uintptr_t q = p; q < hi; ) {
+                region_node *n = region_find((void *)q);
+                if (!n && !(n = region_upper_bound(q))) break;
+                region r = rload(n->r);
+                uintptr_t b = (uintptr_t)r.base, e = b + r.size;
+                if (b >= hi || e <= q) break;
+                if (r.state == MEM_RESERVE && r.type == 0x40000 /* MEM_MAPPED */) { at = std::max(b, q); break; }
+                q = e;
+            }
+            return true;
+        };
+        if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+        if (at >= hi) return any;
+        if (rview_fault((void *)at, 0)) any = true;
+    }
 }
 void tt_memory_unregister(void *base)
 {

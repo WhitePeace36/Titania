@@ -586,9 +586,9 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             recv_params x;
             st = STATUS_INVALID_PARAMETER;
             if (r.s->type == SOCK_STREAM && r.s->state == ST_LISTENING) { st = (NTSTATUS)0xC0000140; break; }   /* STATUS_INVALID_CONNECTION */
-            if (fn == A_RECV && r.s->rd_shut) { st = (NTSTATUS)0xC00000B0; break; }   /* STATUS_PIPE_DISCONNECTED */
-            if (inl < sizeof x) break;
             if (fn == A_RECV && r.s->type != SOCK_STREAM && unbound(r.s, r.fd)) break;   /* (no address yet) */
+            if (fn == A_RECV) if (int e = recv_refused(r.s, r.fd, 0)) { st = (NTSTATUS)(e == WSAECONNABORTED ? 0xC000013B : 0xC00000B0); break; }   /* STATUS_LOCAL_DISCONNECT, _PIPE_DISCONNECTED */
+            if (inl < sizeof x) break;
             memcpy(&x, in, sizeof x);
             if (x.n > 65536) break;
             NTSTATUS pst = 0;

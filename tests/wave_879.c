@@ -168,8 +168,9 @@ static void test_udp_bound_cache(void)
     CHECK(recv(c2, (char *)&back2, sizeof back2, 0) == (int)sizeof back2 && back2 == tag, "c2 recv after ov autobind");
     closesocket(c2);
 
-    /* 4. connect(AF_UNSPEC) resets cached bound_fd: autobound-only UDP becomes unbound again,
-     *    while explicitly bound UDP stays bound. */
+    /* 4. connect(AF_UNSPEC) resets cached bound_fd; the socket stays bound, also when only connect() had bound it
+     *    (Win11 26100 x64 and x86: the recvfrom of c3 in this test waited there, it did not fail). */
+    u_long nb = 1;
     SOCKET c3 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(c3 != INVALID_SOCKET, "socket(c3)");
     CHECK(connect(c3, (struct sockaddr *)&sa, sizeof sa) == 0, "connect(c3)");
@@ -178,8 +179,10 @@ static void test_udp_bound_cache(void)
     unspec.sin_family = AF_UNSPEC;
     CHECK(connect(c3, (struct sockaddr *)&unspec, sizeof unspec) == 0, "connect(c3, AF_UNSPEC)");
     fromlen = sizeof from;
-    CHECK(recvfrom(c3, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
-          "c3 unbound after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK(ioctlsocket(c3, FIONBIO, &nb) == 0, "c3 FIONBIO");
+    CHECK(recvfrom(c3, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK,
+          "c3 still bound after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK((nb = 0, ioctlsocket(c3, FIONBIO, &nb)) == 0, "c3 blocking again");
     /* After AF_UNSPEC (-2 sentinel), sendto() re-autobinds c3 and recvfrom() succeeds via getsockname() fallback */
     CHECK(sendto(c3, "r1", 2, 0, (struct sockaddr *)&sa, sizeof sa) == 2, "c3 sendto after AF_UNSPEC err=%d", WSAGetLastError());
     fromlen = sizeof from;
@@ -191,25 +194,32 @@ static void test_udp_bound_cache(void)
           "c3 recvfrom after AF_UNSPEC+sendto err=%d", WSAGetLastError());
     closesocket(c3);
 
-    /* After AF_UNSPEC (-2 sentinel), explicit bind() + recvfrom() succeeds */
+    /* A socket that only connect() bound keeps its port after AF_UNSPEC and gives up its address: bind() is refused, the name is
+     * 0.0.0.0, to which nothing can be sent, and the port still receives (Win11 26100 x64 and x86: sweep209 udplines.wave_879.*
+     * for these lines, udp.autobound_by_connect.AF_UNSPEC.*, sweep111 bcast.sendto.*.0.0.0.0) */
     SOCKET c4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(c4 != INVALID_SOCKET, "socket(c4)");
+    DWORD limit = 1000;   /* a call below that fails must not wait for ever */
+    CHECK(setsockopt(c4, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit) == 0, "SO_RCVTIMEO(c4)");
     CHECK(connect(c4, (struct sockaddr *)&sa, sizeof sa) == 0, "connect(c4)");
     CHECK(connect(c4, (struct sockaddr *)&unspec, sizeof unspec) == 0, "connect(c4, AF_UNSPEC)");
     fromlen = sizeof from;
-    CHECK(recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
-          "c4 unbound after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK(recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT,   /* run 18 sweep216 line206.wave_879.line_206.recvfrom, x64 = x86 */
+          "c4 receives after AF_UNSPEC err=%d", WSAGetLastError());
     struct sockaddr_in sa4;
     memset(&sa4, 0, sizeof sa4);
     sa4.sin_family = AF_INET;
     sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    CHECK(bind(c4, (struct sockaddr *)&sa4, sizeof sa4) == 0, "bind(c4) after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK(bind(c4, (struct sockaddr *)&sa4, sizeof sa4) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL, "bind(c4) after AF_UNSPEC err=%d", WSAGetLastError());
     int slen4 = sizeof sa4;
     CHECK(getsockname(c4, (struct sockaddr *)&sa4, &slen4) == 0 && sa4.sin_port != 0, "getsockname(c4)");
+    CHECK(sa4.sin_addr.s_addr == 0, "c4 is at %#lx", (unsigned long)sa4.sin_addr.s_addr);
+    CHECK(sendto(c, "b4", 2, 0, (struct sockaddr *)&sa4, sizeof sa4) == SOCKET_ERROR && WSAGetLastError() == WSAEADDRNOTAVAIL, "sendto the any address err=%d", WSAGetLastError());
+    sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     CHECK(sendto(c, "b4", 2, 0, (struct sockaddr *)&sa4, sizeof sa4) == 2, "sendto c4");
     fromlen = sizeof from;
     CHECK(recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == 2 && memcmp(buf, "b4", 2) == 0,
-          "c4 recvfrom after AF_UNSPEC+bind err=%d", WSAGetLastError());
+          "c4 recvfrom after AF_UNSPEC err=%d", WSAGetLastError());
     closesocket(c4);
 
     /* Explicitly bound to a non-zero port: connect then AF_UNSPEC stays bound */

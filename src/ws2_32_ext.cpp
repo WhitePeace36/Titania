@@ -168,7 +168,8 @@ static int submit_pending(tt_sock *s, sock_op *op)
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     return queued_unlock(s);
 }
-/* without an OVERLAPPED: run the transmission on this thread, waiting for room */
+/* without an OVERLAPPED: run the transmission on this thread, waiting for room. SO_SNDTIMEO does not count (sweep217
+ * sendlimit.TransmitFile.*; TransmitPackets is not recorded) */
 static BOOL xmit_sync(sref &r, sock_op *op)
 {
     for (;;) {
@@ -185,7 +186,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             return TRUE;
         }
         if (wq_busy) { usleep(1000); continue; }
-        if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
+        if (!wait_fd(r, POLLOUT, 0)) { delete op; fail(); return FALSE; }
     }
 }
 static bool xmit_connected(sref &r)
@@ -360,11 +361,10 @@ static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
     if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
     iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
-    ssize_t k = do_recvmsg(r, &m, host_rflags(*flags) & ~MSG_WAITALL);
+    ssize_t k = do_recvmsg(r, &m, host_rflags(*flags));
     if (k < 0) return fail();
     *flags = (m.msg_flags & MSG_TRUNC) ? 0x8000 /* MSG_PARTIAL */ : 0;
     return (int)k;

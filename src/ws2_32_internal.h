@@ -209,7 +209,7 @@ struct alignas(64) tt_sock {
     int peek_err = 0;                          /* host errno consumed by an internal MSG_PEEK, returned once by recv/SO_ERROR (m) */
     int connect_err = 0;                       /* host errno from last connect attempt, preserved across repeated connect_result_locked (m) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
-    uint32_t rq_waiters = 0, wq_waiters = 0;   /* Dekker-paired waiter counts for rq_len/wq_len futex wakes */
+    uint32_t rq_waiting = 0, wq_waiting = 0;   /* 1: somebody may sleep here until rq_len/wq_len is 0 (Dekker-paired, qlen_wake) */
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
      * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables
@@ -397,6 +397,7 @@ const sigset_t *sockwake_open_mask();
 extern __thread pid_t sockwake_tid;
 int status_wsa(DWORD st);
 DWORD errno_status(int e);   /* the NTSTATUS an overlapped operation completes with */
+void abort_conn_locked(tt_sock *s, int fd);
 int submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes);
 int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                    const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
@@ -419,7 +420,7 @@ constexpr size_t TT_IOV_MAX = 1024;
 static inline size_t iov_cap(size_t n) { return n < TT_IOV_MAX ? n : TT_IOV_MAX; }
 int waiter_add(tt_sock *s, sock_waiter *w, int fd);
 void waiter_remove(tt_sock *s, sock_waiter *w);
-bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable = true);
+bool wait_fd(sref &r, short ev, DWORD ms, bool alertable = true);
 bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true);
 bool winsock2_caller();
 extern __thread int wsa_error;
@@ -466,6 +467,21 @@ inline bool wsa_handle_known(SOCKET h) { return (::tt_handle_get_internal_flags(
 inline void dup_unbound_mark(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 8u); }
 inline void dup_unbound_clear(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 0u); }
 inline bool dup_unbound_check(SOCKET h) { return (::tt_handle_get_internal_flags((HANDLE)h) & 8u) != 0; }
+/* Why a receive on the socket (h: its handle, 0 when the caller has none) cannot start: 0 or the Winsock error. Win11 26100: a
+ * datagram socket without an address says so also after SD_RECEIVE, and SD_RECEIVE over data that waited ended the connection
+ * (sweep117 and sweep118 sockread.*, x64 and x86) */
+inline int recv_refused(tt_sock *s, int fd, SOCKET h)
+{
+    if (s->type == SOCK_DGRAM && ((h && dup_unbound_check(h)) || (s->state == ST_FRESH && unbound(s, fd)))) return WSAEINVAL;
+    if (!__atomic_load_n(&s->rd_shut, __ATOMIC_ACQUIRE)) return 0;
+    return __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) == ECONNABORTED ? WSAECONNABORTED : WSAESHUTDOWN;
+}
+/* the queue length was set to 0. A flag that the waker takes, not a count: a thread ended in its sleep leaves one useless
+ * wake behind, not one for every operation to come. */
+inline void qlen_wake(uint32_t *waiting)
+{
+    if (__atomic_load_n(waiting, __ATOMIC_SEQ_CST) && __atomic_exchange_n(waiting, 0u, __ATOMIC_SEQ_CST)) tt_futex_wake(waiting, INT32_MAX);
+}
 inline void note_stream_rst(tt_sock *s, int e)
 {
     if (s->type != SOCK_STREAM) return;
@@ -497,6 +513,7 @@ struct pin_table { uint32_t n, cap; uintptr_t low; pin_rec r[]; };
 struct sref {
     tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
     tt_thread *owner = nullptr; int slot = -1; uintptr_t mark = 0;   /* mark: set by sref_array for heap srefs */
+    int64_t until = 0;   /* when this call's SO_RCVTIMEO or SO_SNDTIMEO runs out: call_end (INT64_MAX: never) */
     sref() = default;
     sref(const sref &) = delete; sref &operator=(const sref &) = delete;
     ~sref() { if (pin) unpin(); }
