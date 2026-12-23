@@ -1993,11 +1993,16 @@ static __attribute__((noinline)) void touch_stack(int pages)
     X(int, sigaction, (int sig, const struct sigaction *act, struct sigaction *old), (sig, act, old), noexcept) \
     X(sighandler_t, signal, (int sig, sighandler_t h), (sig, h), noexcept)
 #endif
+/* where /sys cannot be read they let the kernel write to a buffer of a page in their own frame */
+#define TT_PAGE_CALLS(X) \
+    X(int, get_nprocs, (void), (), noexcept) \
+    X(long, sysconf, (int name), (name), noexcept)
 /* and nobody blocks SIGSEGV: under a driver's full mask any depth of its code would do (d3dkmt.cpp and shobj.cpp
  * start threads like that, and Mesa). The touch is for the sigaction that often follows: a small frame, too */
 #define TT_MASK_CALLS(X) X(pthread_sigmask) X(sigprocmask)
 #define X(ret, name, params, args, ex) static decltype(&::name) next_##name;
 TT_BLOCKED_CALLS(X)
+TT_PAGE_CALLS(X)
 #undef X
 #define X(name) static decltype(&::name) next_##name;
 TT_MASK_CALLS(X)
@@ -2007,6 +2012,7 @@ __attribute__((constructor)) static void load_blocked_calls(void)
 {
 #define X(ret, name, params, args, ex) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
     TT_BLOCKED_CALLS(X)
+    TT_PAGE_CALLS(X)
 #undef X
 #define X(name) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
     TT_MASK_CALLS(X)
@@ -2015,6 +2021,10 @@ __attribute__((constructor)) static void load_blocked_calls(void)
 #define X(ret, name, params, args, ex) \
     extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); return next_##name args; }
 TT_BLOCKED_CALLS(X)
+#undef X
+#define X(ret, name, params, args, ex) \
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(2); return next_##name args; }
+TT_PAGE_CALLS(X)
 #undef X
 #define X(name) \
     extern "C" __attribute__((visibility("default"))) int name(int how, const sigset_t *set, sigset_t *old) noexcept \

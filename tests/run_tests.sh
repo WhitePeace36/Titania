@@ -4254,6 +4254,7 @@ run "test_process_start_1440 late (TIME-1: a program, a DLL, an ini file and a m
 run "test_process_start_1440 syspid (PID-1: a program that is given process id 4 is not System: another id, its exit code goes through)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania syspid
 run "test_process_start_1440 half (DUP-15: half a surrogate pair in file names, environment names and values comes back from every function)" "PROCESS START 1440 OK" sh ../../tests/process_start_1440.sh ../titania half
 run "test_process_start_1440 stack (SGW-3: pthread_create and isatty on a stack in the program's .bss, 64 positions)" "PROCESS START 1440 OK" sh ../../tests/process_start_1440.sh ../titania stack
+run "test_process_start_1440 calls (SGW-1, SGW-2: sigaction(SIGABRT) and the number of processors without /sys and /proc/stat, from every position of a stack)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania calls
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
