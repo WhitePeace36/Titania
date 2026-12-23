@@ -607,13 +607,14 @@ static inline unsigned xh_segs_upto(const xheap *h, uintptr_t a)
     return lo;
 }
 /* Locate the segment of `h` containing chunk `c` with at least XMIN bytes before the fence (lock held). (Bug: it walked the list
- * of all segments, for each free chunk xh_take looked at: with a large heap one allocation took milliseconds.) */
-static inline xseg *xh_find_seg(xheap *h, const void *p)
+ * of all segments, for each free chunk xh_take looked at: with a large heap one allocation took milliseconds.) last: a segment of
+ * `h` that is looked at first, for a walk: chunks freed one after another mostly lie in the same one */
+static inline xseg *xh_find_seg(xheap *h, const void *p, xseg *last = NULL)
 {
     uintptr_t a = (uintptr_t)p;
     if (!a || (a & (XALIGN - 1)) != (XHDR & (XALIGN - 1))) return NULL;
-    xseg *s = &h->seg0;
-    size_t at = a - (uintptr_t)h, hdr = XHEAP_HDR;
+    xseg *s = last && a - (uintptr_t)xh_seg_base(last, h) < last->size ? last : &h->seg0;
+    size_t at = a - (uintptr_t)xh_seg_base(s, h), hdr = xh_seg_hdr(s, h);
     if (at >= s->size) {
         unsigned i = xh_segs_upto(h, a);
         if (!i) return NULL;
@@ -1003,9 +1004,10 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
 {
     if (b == h->none_bin && need >= h->none_size) return NULL;
     xchunk *prev = NULL;
+    xseg *s = NULL;
     for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
         if (!looks--) return NULL;
-        if (!xh_find_seg(h, x) || (x->size & XH_INUSE) || xh_prevf(x) != prev) {
+        if (!(s = xh_find_seg(h, x, s)) || (x->size & XH_INUSE) || xh_prevf(x) != prev) {
             xh_corrupt_log("xh_take(walk)", h, x);
             h->bins[b] = NULL;
             h->map[b / 64] &= ~(1ull << (b % 64));

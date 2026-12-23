@@ -3,6 +3,8 @@
  * Meet: each free chunk of about the size was looked at, and the list of all segments was walked for each).
  * tests/step_count.py runs the program and counts the instructions, so no result depends on the load of the PC.
  *   cost    a block with 500 big ones alive and 1000 free chunks a little too small, against a fresh heap
+ *           full: and with no room left in the heap's first segment, so that every chunk is one of the 500 other segments' (whether
+ *           there is room depends on what the process has in its heap: once 465 instructions more, over the limit, once not)
  *   repeat  a private heap in which nothing fits: it looks through those chunks once, not at each growth
  *   order   segments that come and go in any order: HeapWalk has them in the order they were made, each block stays in its heap
  *   memory  the chunks that fit lie behind 40 that do not, round after round: they are used before the heap grows
@@ -42,6 +44,7 @@ static void neighbours(void)   /* both merge with what lies beside them */
     CHECK(HeapFree(H, 0, live[500]), "gle %lu", GetLastError());
     live[500] = get(17000);
 }
+static BOOL in_first(void *p) { MEMORY_BASIC_INFORMATION m; return VirtualQuery(p, &m, sizeof m) && m.AllocationBase == (void *)H; }
 /* n free chunks too small for 24000 bytes, in the same class of sizes, between live blocks */
 static void fill(int n)
 {
@@ -64,6 +67,12 @@ static void cost(void)
     CHECK(beside < fresh + 2500, "%d instead of %d", beside, fresh);
     /* (the sorted array of segments moves by one entry, twice: 4000 bytes on i386) */
     CHECK(segs_big < fresh_big + 4000, "%d instead of %d", segs_big, fresh_big);
+    do keep(); while (nkept < 64 && in_first(kept[nkept - 1]));
+    CHECK(!in_first(kept[nkept - 1]), "still room in the first segment");
+    int full = steps(one);
+    printf("full: %d instructions, %d blocks more\n", full, nkept);
+    CHECK(full < fresh + 2000, "%d instead of %d", full, fresh);
+    while (nkept) CHECK(HeapFree(H, 0, kept[--nkept]), "block %d", nkept);
     for (int i = 0; i < SEGS; i++) CHECK(HeapFree(H, 0, big[i]), "big %d", i);
     CHECK(HeapValidate(H, 0, NULL), "after it");
 }
