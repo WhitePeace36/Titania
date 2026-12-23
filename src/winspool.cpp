@@ -19,6 +19,7 @@
 #include "print_internal.h"
 #include "util/str_conv.h"
 #include "util/poll_eintr.h"
+#include "util/unwind_lock.h"
 #include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
@@ -865,7 +866,7 @@ public:
             if (!x) return;
             auto *h = (prn_handle *)x;
             tt_mutex_unlock_unwind(&h->mu);
-            unref(h);
+            if (!tt_unwind_ending) unref(h);   /* (stopped anywhere: its members may be half changed) */
         }) {}
     handle_use(const handle_use &) = delete;
     handle_use &operator=(const handle_use &) = delete;

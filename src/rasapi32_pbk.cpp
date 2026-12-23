@@ -21,6 +21,7 @@
  */
 #include "rasapi32_pbk.h"
 #include "fingerprint.h"
+#include "util/file_save.h"
 #include "util/flock_ns.h"
 #include "util/k32_alloc.h"
 #include <errno.h>
@@ -370,6 +371,7 @@ DWORD commit(file &f)
     if (f.read_only || f.too_long) return ERROR_CANNOT_WRITE_PHONEBOOK;
     std::string data = serialize(f);
     if (data.size() > PBK_MAX) return ERROR_CANNOT_WRITE_PHONEBOOK;   /* nobody could read it any more */
+    if (tt_save_share_check(f.unix_path.c_str())) return ERROR_CANNOT_WRITE_PHONEBOOK;   /* another program keeps it to itself */
     char *real = realpath(f.unix_path.c_str(), nullptr);   /* a link is followed: the file it names is replaced */
     std::string target = real ? real : f.unix_path;
     free(real);

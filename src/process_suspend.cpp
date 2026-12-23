@@ -4,6 +4,11 @@
 #include "util/unwind_lock.h"
 #include "thread_times.h"
 #include "util/sig_entry.h"
+#include <spawn.h>
+#include <sys/random.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <threads.h>
 
 /* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
  * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
@@ -1431,13 +1436,47 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(uc)); }
     return true;
 }
-/* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 2 saw the request inside a no-suspend
+/* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 5 the same, holding locks of an interrupted
+ * call (tt_unwind_locks); 2 saw the request inside a no-suspend
  * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
  * inside a region holding more than what it waits for (it stops itself when it comes out) */
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 /* Normal-context teardown trampoline for threads declared terminated while inside a no-suspend region
  * (tt_thread_terminated_at_exit): never run tt_thread_teardown (locks/free) inside SIG_SUSPEND. */
 static __thread void *term_deferred_stk;
+enum : size_t { TERM_STK = 65536 };
+/* What a thread that ends in the middle of a call of the runtime still has to do. Windows' own locks go with the call or
+ * stay behind for good; ours protect objects that Windows does not lock (a hash, a document), so they are given back.
+ * Only their owner can unlock them: a thread that TerminateThread or ExitProcess stopped does it itself, on a stack of its
+ * own (susp_in 5, term_release). tt_thread.term_deferred: 0 none; 1 end and take yourself apart (tt_thread_terminated_at_exit);
+ * 2 give the locks back and stop again; 3 as 1, accepted.
+ * A call that holds the lock of a tt::CallEntry (cryptography, storage, text layouts) goes on to its end instead, as a
+ * no-suspend region does: stopped halfway it would leave a half changed object to its next user, or a lock inside
+ * OpenSSL, which nobody could give back. The program's code must not run any more: such a thread ends where the call
+ * would run it (tt::CallOut), and where it would wait for another lock. The innermost entry decides: a call that still
+ * waits for its lock, and the calls that may run the program without a CallOut, end where they stopped. */
+__thread bool tt_unwind_ending;
+void tt_unwind_locks_end(void)
+{
+    if (!tt_unwind_locks.n) return;
+    /* (no stop between an entry and its lock: nobody would drop the rest) */
+    sigset_t m, old; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
+    pthread_sigmask(SIG_BLOCK, &m, &old);
+    tt_unwind_ending = true;
+    while (tt_unwind_locks.n) {
+        const tt_unwind_lock &l = tt_unwind_locks.e[--tt_unwind_locks.n];
+        l.drop(l.obj);
+    }
+    tt_unwind_ending = false;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+WINAPI void tt_unwind_list_full(void)
+{
+    static bool said;
+    if (!__atomic_exchange_n(&said, true, __ATOMIC_RELAXED))
+        fprintf(stderr, "titania: more than %zu nested locks: one stays held if its call is left by an exception\n", sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e);
+}
+static bool in_call_lock(void) { return tt_unwind_locks.n && (tt_unwind_locks.e[tt_unwind_locks.n - 1].frame & 3) == 1; }   /* (3: in a tt::CallOut) */
 static void __attribute__((noreturn)) term_deferred_entry(void)
 {
     /* Block SIG_SUSPEND and clear stale region state so no queued SIG_SUSPEND or lock unlock
@@ -1446,14 +1485,20 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     tt_unwind_guard = NULL;
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
-    if (void *s = term_deferred_stk) { term_deferred_stk = NULL; tt_vm_hide_range(s, 32768); }
+    if (void *s = term_deferred_stk) { term_deferred_stk = NULL; tt_vm_hide_range(s, TERM_STK); }
     tt_thread *t = tt_current();
-    extern void tt_thread_teardown(tt_thread *t);
-    tt_thread_teardown(t);
-    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-    rundown_terminated(t);
-    tt_apc_drain_free(t);
+    tt_unwind_locks_end();
+    __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     for (;;) {
+        uint32_t v = __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST);
+        if (v) futex_op(&t->term_deferred, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        if (v & 1) {
+            extern void tt_thread_teardown(tt_thread *t);
+            tt_thread_teardown(t);
+            { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
+            rundown_terminated(t);
+            tt_apc_drain_free(t);
+        }
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
@@ -1517,6 +1562,70 @@ static void susp_ymm_take(tt_thread *t, void *ucv)
         : : "a"(in) : "memory", "cc");
 }
 #endif
+/* a fault of a thread that counts as ended (its call goes on to the end): no handler of the program runs */
+void tt_term_fault(void) { if (__atomic_load_n(&tt_current()->term_deferred, __ATOMIC_RELAXED)) term_deferred_entry(); }
+/* Is the thread, stopped here, in a call that finishes first (tt::CallLock), without a handler of the program (for a fault
+ * in that call) in between? pw: the program's last frame. NULL: its code was stopped, or no unwind table led there
+ * (OpenSSL's i386 assembly has none): then a return address into the program on the stack below the call's frame tells. */
+static bool in_finishing_call(void *ucv, const pe_walk *pw)
+{
+    if (!in_call_lock()) return false;
+    uintptr_t sp = UC_SP(ucv), f = tt_unwind_locks.e[tt_unwind_locks.n - 1].frame & ~(uintptr_t)3;
+    if (f < sp) return false;
+    if (pw) return f < (uintptr_t)pw->slot;
+    if (!is_host_elf_pc(UC_PC(ucv)) || f - sp > 65536) return false;
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    volatile bool program = true;
+    if (sigsetjmp(jb, 1) == 0) {
+        tt_unwind_guard = &jb;
+        const uintptr_t *p = (const uintptr_t *)((sp + sizeof *p - 1) & ~(sizeof *p - 1));
+        while ((uintptr_t)p < f && !(*p > 0xFFFF && tt_pe_code_addr(*p) && call_before((const uint8_t *)*p))) p++;
+        program = (uintptr_t)p < f;
+    }
+    tt_unwind_guard = outer;
+    return !program;
+}
+/* stopped, and told to end or to give back its locks (term_deferred): true, the handler returns */
+static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
+{
+    uint32_t v = __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST);
+    if (!v || (v == 1 && !__atomic_compare_exchange_n(&t->term_deferred, &v, 3, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))) return false;
+    __atomic_store_n(&t->susp_in, 2, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+    if (in_finishing_call(ucv, pw)) { tt_suspend_pending = 1; return true; }   /* on to its end (tt::CallEntry) */
+    /* out of SIG_SUSPEND to normal context before anything is taken apart */
+    ucontext_t *uc = (ucontext_t *)ucv;
+    sigaddset(&uc->uc_sigmask, SIG_SUSPEND);
+    tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
+    { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(UC_PC(ucv), (uintptr_t)term_deferred_entry); }
+    uintptr_t safe_top = 0;
+    /* (a stack of its own before the system-call stack: that one may hold the wait blocks of the call it was stopped in) */
+    void *stk = mmap(NULL, TERM_STK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stk != MAP_FAILED) { term_deferred_stk = stk; safe_top = (uintptr_t)stk + TERM_STK; }
+#ifdef __x86_64__
+    uintptr_t slo = 0, stop = 0;
+    if (!safe_top && tt_syscall_stack_bounds(&slo, &stop) && stop - slo >= 0x8000u)
+        safe_top = stop;
+#endif
+#ifdef __x86_64__
+    uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 8u) : (((UC_SP(ucv) - 128u) & ~(uintptr_t)15u) - 8u);
+    if (safe_top) *(uintptr_t *)sp = 0;
+    else if (tt_touch_write_byte((void *)sp) && tt_touch_write_byte((char *)sp + sizeof(uintptr_t) - 1)) *(uintptr_t *)sp = 0;
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)sp;
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)term_deferred_entry;
+    tt_ucontext_force_cs64(ucv);
+#else
+    uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 4u) : (((UC_SP(ucv) - 16u) & ~(uintptr_t)15u) - 4u);
+    if (safe_top) *(uintptr_t *)sp = 0;
+    else if (tt_touch_write_byte((void *)sp) && tt_touch_write_byte((char *)sp + sizeof(uintptr_t) - 1)) *(uintptr_t *)sp = 0;
+    uc->uc_mcontext.gregs[REG_ESP] = (greg_t)sp;
+    uc->uc_mcontext.gregs[REG_EIP] = (greg_t)(uintptr_t)term_deferred_entry;
+#endif
+    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x500;   /* clear DF and TF for SysV ABI entry */
+    return true;
+}
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
 #if !TT_64
@@ -1603,48 +1712,12 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             __atomic_add_fetch(&susp_host_entry_stops, 1, __ATOMIC_RELAXED);
     }
 #endif
-    __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
-    /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
-     * its own stop, outside every lock), bounce out of SIG_SUSPEND to normal context before tearing down */
-    if (__atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
-        uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
-        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-        ucontext_t *uc = (ucontext_t *)ucv;
-        sigaddset(&uc->uc_sigmask, SIG_SUSPEND);
-        tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
-        { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(UC_PC(ucv), (uintptr_t)term_deferred_entry); }
-        uintptr_t safe_top = 0;
-#ifdef __x86_64__
-        uintptr_t slo = 0, stop = 0;
-        if (tt_syscall_stack_bounds(&slo, &stop) && stop - slo >= 0x8000u)
-            safe_top = stop;
-#endif
-        if (!safe_top) {
-            void *stk = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (stk != MAP_FAILED) { term_deferred_stk = stk; safe_top = (uintptr_t)stk + 32768u; }
-        }
-#ifdef __x86_64__
-        uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 8u) : (((UC_SP(ucv) - 128u) & ~(uintptr_t)15u) - 8u);
-        if (safe_top) *(uintptr_t *)sp = 0;
-        else if (tt_touch_write_byte((void *)sp) && tt_touch_write_byte((char *)sp + sizeof(uintptr_t) - 1)) *(uintptr_t *)sp = 0;
-        uc->uc_mcontext.gregs[REG_RSP] = (greg_t)sp;
-        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)term_deferred_entry;
-        tt_ucontext_force_cs64(ucv);
-#else
-        uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 4u) : (((UC_SP(ucv) - 16u) & ~(uintptr_t)15u) - 4u);
-        if (safe_top) *(uintptr_t *)sp = 0;
-        else if (tt_touch_write_byte((void *)sp) && tt_touch_write_byte((char *)sp + sizeof(uintptr_t) - 1)) *(uintptr_t *)sp = 0;
-        uc->uc_mcontext.gregs[REG_ESP] = (greg_t)sp;
-        uc->uc_mcontext.gregs[REG_EIP] = (greg_t)(uintptr_t)term_deferred_entry;
-#endif
-        uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x500;   /* clear DF and TF for SysV ABI entry */
-        return;
-    }
+    __atomic_store_n(&t->susp_in, tt_unwind_locks.n ? 5 : 1, __ATOMIC_SEQ_CST);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
     for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        if (term_take(t, ucv, pe ? &pw : NULL)) return;   /* (declared terminated while it was inside a region, or stopped with locks) */
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
@@ -1692,26 +1765,51 @@ void tt_nosuspend_leave_slow(void)
     }
     tt_suspend_pending = 0;
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
-    if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST)) {
-        sigset_t m, old; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
-        pthread_sigmask(SIG_BLOCK, &m, &old);
-        if (__atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
-            __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
-            term_deferred_entry();
-        }
-        pthread_sigmask(SIG_SETMASK, &old, NULL);
-    }
+    if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) && !in_call_lock()) term_deferred_entry();   /* (in a call: the handler sees where) */
     stop_signal((pid_t)syscall(SYS_gettid), true);   /* the deferred suspension */
+}
+void tt_app_call_pending(bool region)
+{
+    if (!tt_in_fault_handler && tt_thread_has_teb()) tt_term_fault();
+    if (region) tt_nosuspend_leave_slow();
+}
+WINAPI void tt_unwind_leave_ms(void) { tt_nosuspend_leave_slow(); }
+WINAPI void tt_unwind_wait_ms(void) { if (!tt_nosuspend) tt_app_call_pending(false); }
+/* Before the wait for a lock, counted as blocked: a stop came first. Not for a thread that was ended and finishes its call:
+ * the handler sets tt_suspend_pending again each time, and the lock is part of what it has to finish. */
+bool tt_stop_due(void)
+{
+    if (!tt_suspend_pending || tt_nosuspend != 1) return false;
+    return !(in_call_lock() && tt_thread_has_teb() && __atomic_load_n(&tt_current()->term_deferred, __ATOMIC_SEQ_CST));
 }
 /* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
  * redirected to the region wrapper. */
 int tt_mutex_lock_blocked(pthread_mutex_t *m)
 {
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {   /* a stop that came before the count: here, not after the wait (its sender waited 250 ms) */
+        tt_ns_blocked--;
+        tt_nosuspend_leave(); tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
     int r = (pthread_mutex_lock)(m);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     return r;
 }
+WINAPI bool tt::CallMutex::wait()
+{
+    while (state.exchange(2, std::memory_order_acquire)) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        bool stop = tt_stop_due();
+        if (!stop) tt_futex_wait((uint32_t *)&state, 2, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (stop) return false;
+    }
+    owner.store((uintptr_t)&tt_unwind_locks, std::memory_order_relaxed);
+    depth = 1;
+    return true;
+}
+WINAPI void tt::CallMutex::wake(void *state) { tt_futex_wake((uint32_t *)state, 1); }
 /* Condition variables: a sequence word and a waiter count in the pthread_cond_t's storage, on futexes
  * (titania.h redirects pthread_cond_wait/timedwait/signal/broadcast). The wait releases the mutex through the
  * region wrapper, so a waiter is outside every region and is stopped like any thread that sleeps in the
@@ -2079,6 +2177,42 @@ static int dl_test_spin(struct dl_phdr_info *, size_t, void *arg)
     for (DWORD k = 0, n = *(DWORD *)arg * 2000; k < n; k++) __asm__ volatile("" ::: "memory");
     return 1;
 }
+/* op 52: a host function that has every signal blocked for a moment or gives the kernel a buffer in its own frame, or
+ * code under a full mask as in a graphics driver.
+ * The program calls it from every position of its stack (tests/test_stack_growth_1440.c). 0: done */
+static __attribute__((noinline)) void use_stack(void) { volatile char room[6000]; room[0] = 0; (void)room[0]; }
+static const pthread_t first_thread = pthread_self();
+static __attribute__((noinline)) LONG masked_calls_test(DWORD which)
+{
+    static char *none[] = { (char *)"/nonexistent", nullptr };
+    static pthread_t target;
+    static const int tty = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    pthread_t th; thrd_t c11; pid_t pid; sigset_t all, old; FILE *f; char c; termios t;
+    switch (which) {
+    case 0: return pthread_create(&th, nullptr, [](void *) -> void * { return nullptr; }, nullptr) || pthread_join(th, nullptr);
+    case 1: return posix_spawn(&pid, none[0], nullptr, nullptr, none, environ) != ENOENT;
+    case 2: return posix_spawnp(&pid, none[0], nullptr, nullptr, none, environ) != ENOENT;
+    case 3:
+        if (!(pid = fork())) _exit(0);
+        while (pid > 0 && waitpid(pid, nullptr, 0) < 0) if (errno != EINTR) return -1;
+        return pid < 0;
+    case 4: return !(f = popen(":", "r")) || pclose(f);
+    case 5: return system(":") != 0;
+    case 6: return pthread_cancel(target) || pthread_join(target, nullptr);
+    case 7: sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); use_stack(); return pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    case 8: sigfillset(&all); sigprocmask(SIG_SETMASK, &all, &old); use_stack(); return sigprocmask(SIG_SETMASK, &old, nullptr);
+    case 9: return getrandom(&c, 1, 0) != 1;
+    case 10: { char far[6000]; return readlink("/proc/self/exe", far, sizeof far) <= 0; }   /* the kernel writes to the new page first: not EFAULT */
+    case 11: return thrd_create(&c11, [](void *) { return 0; }, nullptr) || thrd_join(c11, nullptr);
+    case 12: return pthread_kill(first_thread, 0);
+    case 13: return isatty(tty) != 1;
+    case 14: return tcgetattr(tty, &t);
+    case 15: return tcgetattr(tty, &t) || tcsetattr(tty, TCSANOW, &t);
+    case 101: return dlsym(RTLD_DEFAULT, "pthread_kill") != dlsym(RTLD_NEXT, "pthread_kill");   /* what the host's libraries get is libc's own */
+    case 100: return pthread_create(&target, nullptr, [](void *) -> void * { for (;;) pause(); }, nullptr);   /* for 6 */
+    }
+    return -1;
+}
 static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -2125,6 +2259,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         (dlclose)(h);
         return 1;
     }
+    if (op == 52) return masked_calls_test(arg);
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
@@ -2240,11 +2375,11 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         return 0;
 #endif
     }
+    static __thread uint64_t cb_addr;
     if (op == 48 || op == 49 || op == 51) {
         /* Region-mutex UnwindLock test hook: 48 sets callback low32, 49 sets high32 and invokes under
          * tt::UnwindLock on a region mutex, 51 checks the mutex is unlocked and returns tt_nosuspend. */
         static pthread_mutex_t rgn_mu = PTHREAD_MUTEX_INITIALIZER;
-        static __thread uint64_t cb_addr;
         if (op == 48) { cb_addr = (uint64_t)arg; return 0; }
         if (op == 49) {
             cb_addr = (cb_addr & 0xFFFFFFFFull) | ((uint64_t)arg << 32);
@@ -2256,15 +2391,35 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         pthread_mutex_unlock(&rgn_mu);
         return tt_nosuspend;
     }
+    static DWORD out_ms;
+    if (op == 53) { out_ms = arg; return 0; }
+    if (op == 54) {   /* a call that finishes, about to call the program (op 48's address, arg: its high half): sleeps right before, for op 53's ms */
+        static pthread_mutex_t call_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+        cb_addr = (cb_addr & 0xFFFFFFFFull) | ((uint64_t)arg << 32);
+        tt::CallLock l(&call_mu);
+        tt::CallOut app;
+        struct timespec ts = { (time_t)(out_ms / 1000), (long)(out_ms % 1000) * 1000000 };
+        while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+        ((void (WINAPI *)(void))(uintptr_t)cb_addr)();
+        return 0;
+    }
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
-    if (!t || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && href->type == TT_OBJ_THREAD && tt_thread_obj_remote(href.get());
+    if ((!t && !remote) || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (h != (HANDLE)(LONG_PTR)-2) {
         DWORD a = tt_handle_access(h);
         if (a && !(a & 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
+    if (remote) {   /* bug: ERROR_INVALID_HANDLE for a thread of another process */
+        extern bool tt_rthread_boost(tt_object *t, DWORD arg, DWORD *out);
+        DWORD v;
+        if (!tt_rthread_boost(href.get(), 0, &v)) return FALSE;
+        *disabled = (BOOL)v;
+        return TRUE;
     }
     extern bool tt_thread_boost_get(const tt_thread *t);
     *disabled = tt_thread_boost_get(t) ? TRUE : FALSE;
@@ -2402,7 +2557,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
      * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
      * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
      * stops. Bug: SetThreadContext failed with ERROR_NOT_SUPPORTED for such a thread. */
-    for (uint64_t start = tt_monotonic_100ns(); !t->susp_slow && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
+    for (uint64_t start = tt_monotonic_100ns(); !t->susp_slow && (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) & 3) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
         if (tt_monotonic_100ns() - start > 2500000) { t->susp_slow = true; break; }   /* later calls on this suspension do not wait again */
         struct timespec nap = { 0, 50000 };
         nanosleep(&nap, NULL);
@@ -2664,6 +2819,7 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     tt_thread *t = tt_current();
     t->exit_code = code;
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
+    tt_unwind_locks_end();   /* the same for the locks of a call it is in (an exception handler, a callback) */
     tt_loader_unlock_for_thread_exit(); /* release tt_loader_lock if ExitThread was called inside DllMain/TLS callback before siglongjmp */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */

@@ -7,6 +7,7 @@
  */
 #include "cab.h"
 #include "util/endian.h"
+#include "util/file_save.h"
 #include "util/win_path.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -1073,6 +1074,12 @@ static int open_extract_dest_fd(int root_fd, const std::string &rel, int &err_ou
         }
         if (is_last) {
             int fd;
+            struct stat held;   /* a file another program keeps to itself is not cut (32 there) */
+            if (!fstatat(cur, comp.c_str(), &held, 0) && tt_share_check(held.st_dev, held.st_ino, 2 /* FILE_WRITE_DATA */, 7)) {
+                if (own_cur) close(cur);
+                err_out = EBUSY;
+                return -1;
+            }
             do {
                 fd = openat(cur, comp.c_str(),
                             O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);

@@ -8,9 +8,12 @@
  */
 #include "msi.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
+#include "util/random.h"
 #include "util/str_conv.h"
+#include "util/xattr_copy.h"
 #include <algorithm>
 #include <tuple>
 #include <fcntl.h>
@@ -214,6 +217,18 @@ bool Storage::open_mem(const uint8_t *data, size_t size)
     return cfb::File::open(mem.get(), false) >= 0;
 }
 
+bool Storage::detach()
+{
+    if (!map || fd < 0) return true;
+    void *m = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return false;
+    memcpy(m, map, map_size);
+    /* to the same address: readers of the old mapping go on */
+    if (mremap(m, map_size, map_size, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)map) == MAP_FAILED) { munmap(m, map_size); return false; }
+    close(fd); fd = -1;
+    return true;
+}
+
 static bool copy_cfb_children(cfb::File &dst, uint32_t dst_parent, const Storage &src, uint32_t src_parent, int depth)
 {
     if (depth > 32) return false;
@@ -237,10 +252,9 @@ static bool copy_cfb_children(cfb::File &dst, uint32_t dst_parent, const Storage
     return true;
 }
 
-bool storage_write(const char *path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
+bool storage_image(cfb::VecBacking &img, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
                    const std::vector<SubStorageSpec> *substorages)
 {
-    cfb::VecBacking img;
     cfb::File f;
     if (f.create(&img, 3) < 0) return false;
     for (auto &s : streams) {
@@ -261,8 +275,12 @@ bool storage_write(const char *path, const std::vector<std::pair<ustr, const std
     cfb::InfoSet is;
     is.clsid = clsid;
     if (clsid && f.set_info(0, is) < 0) return false;
-    if (f.flush() < 0) return false;
-    return tt_write_file_atomic(path, img.v.data(), img.v.size(), 0644, true);
+    return f.flush() >= 0;
+}
+bool storage_write(const ustr &win_path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16])
+{
+    cfb::VecBacking img;
+    return storage_image(img, streams, clsid) && !tt_save_replace(unix_path(win_path).c_str(), img.v.data(), img.v.size());
 }
 
 static int utf2mime(int x)
@@ -675,10 +693,108 @@ void db_lock_release(const std::string &key, bool write)
     else { if (it->second.readers > 0) it->second.readers--; }
     if (it->second.readers == 0 && it->second.writers == 0) g_db_locks.erase(it);
 }
+void unhold_file(HANDLE &h);
+/* 0 or the Win32 error; the last error stays. made: a missing file is created, and was it? */
+DWORD hold_file(const ustr &win, bool write, HANDLE &h, bool *made = nullptr)
+{
+    static void *s_open;
+    auto open = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
+    std::unique_ptr<char, decltype(&free)> name(tt_win_to_unix(u8(win).c_str()), free);
+    for (int round = 0;; round++) {
+        DWORD kept = tt_get_last_error();
+        HANDLE f = open(wc(win), write ? 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */ : 0x80000000u, 1 /* FILE_SHARE_READ */, nullptr,
+                        made ? 4 /* OPEN_ALWAYS */ : 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        DWORD e = tt_get_last_error();
+        tt_set_last_error(kept);
+        if (f == INVALID_HANDLE_VALUE) return e ? e : E_OPEN_FAILED;
+        if (made) *made = e != ERROR_ALREADY_EXISTS;
+        h = f;
+        /* another process may have put a new file there (replace_file) after the name was looked up and before the share mode
+         * was set: the lock is on the old file then, and what is written to it is lost. 100: a name that never leads to its file */
+        tt::Ref o = tt::handle(f, TT_OBJ_FILE);
+        struct stat a, b;
+        if (!o || !name || round == 100 || fstat(o->u.file.fd, &a) ||
+            (!stat(name.get(), &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino)) return 0;
+        unhold_file(h);
+    }
+}
+void unhold_file(HANDLE &h)
+{
+    if (!h) return;
+    static void *s_close;
+    DWORD kept = tt_get_last_error();
+    ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle"))(h);
+    tt_set_last_error(kept);
+    h = nullptr;
+}
+/* A new file with these bytes takes the name dest and is held as h, before it has the name: a program that is killed
+ * leaves the whole old or the whole new one. 1; 0: not possible here, nothing happened; -1: failed, the old one is there */
+int replace_file(const std::string &dest, HANDLE &h, cfb::VecBacking &img)
+{
+    struct stat st;
+    bool old = !lstat(dest.c_str(), &st);
+    /* a link, a file with more names or of another owner stays what it is */
+    if (old ? !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() : errno != ENOENT) return 0;
+    uint64_t r;
+    char name[32];
+    if (!tt_getrandom_full(&r, sizeof r)) return 0;
+    snprintf(name, sizeof name, ".tt-tmp.%016llx", (unsigned long long)r);
+    std::string tmp = dest.substr(0, dest.rfind('/') + 1) + name;
+    std::unique_ptr<char, decltype(&free)> win(tt_unix_to_win(tmp.c_str()), free);
+    HANDLE n = nullptr;
+    bool made = false;
+    if (!win || hold_file(u16(win.get()), true, n, &made)) return 0;
+    tt::Ref to = tt::handle(n, TT_OBJ_FILE), from = tt::handle(h, TT_OBJ_FILE);
+    int fd = to ? to->u.file.fd : -1, e = 0;
+    fremovexattr(fd, "user.DOSATTRIB");   /* of a file whose name begins with a dot (CreateFileW) */
+    /* the group, the attributes and the descriptor are there before the bytes. Not possible: in place */
+    if (made && old && (!from || !tt_copy_xattrs(from->u.file.fd, fd) || fchown(fd, (uid_t)-1, st.st_gid) || fchmod(fd, st.st_mode & 07777))) {
+        unlink(tmp.c_str());
+        unhold_file(n);
+        return 0;
+    }
+    bool ok = made && tt_write_all_fd(fd, img.v.data(), img.v.size());
+    while (ok && fsync(fd) && (e = errno) != EINVAL) ok = e == EINTR;   /* (EINVAL: a file system without it) */
+    ok = ok && !rename(tmp.c_str(), dest.c_str());
+    if (!ok) {
+        if (made) unlink(tmp.c_str());
+        unhold_file(n);
+        return -1;
+    }
+    unhold_file(h);
+    h = n;
+    return 1;
+}
 }   /* namespace */
 
-void Database::release_locks()
+UINT Database::hold(const ustr &win, bool write)
 {
+    unhold_file(file);
+    return hold_file(win, write, file) ? E_OPEN_FAILED : ERROR_SUCCESS;
+}
+bool Database::save(cfb::VecBacking &img)
+{
+    HANDLE &h = out_path.empty() ? file : out_file;
+    if (!h) return false;
+    if (int r = replace_file(out_path.empty() ? unix_path : out_path, h, img)) return r > 0;
+    /* in place. What is not loaded yet is read from the old bytes later */
+    return (!out_path.empty() || stg.detach()) && !tt_save_handle(h, true, img.v.data(), img.v.size());
+}
+void Database::close_files()
+{
+    /* the direct modes keep changes without a commit (win26100 sweep63 fuzz.msi_db.073-075, 096). On purpose they keep all of
+     * them, a database that opens: Windows loses new tables and texts then, or leaves a file nobody can open (sweep175
+     * q1440.direct.DIRECT.*.MsiCloseHandle, q1440.fresh.CREATEDIRECT.*.MsiCloseHandle) */
+    if (dirty && !read_only && !pkg_attached && (mode == 2 || mode == 4)) commit();
+    dirty = false;
+    if (created_new && !committed) {
+        const std::string &dest = out_path.empty() ? unix_path : out_path;
+        if (!dest.empty()) unlink(dest.c_str());
+    }
+    created_new = false;
+    for (auto &x : ext_streams) x.second.owner->close_files();
+    unhold_file(file);
+    unhold_file(out_file);
     if (!lock_out_key.empty()) {
         db_lock_release(lock_out_key, true);
         lock_out_key.clear();
@@ -690,16 +806,7 @@ void Database::release_locks()
     }
 }
 
-Database::~Database()
-{
-    /* MSIDBOPEN_DIRECT / CREATEDIRECT write through on Windows unless attached to a package (#hdb) */
-    if (!read_only && !pkg_attached && (mode == 2 || mode == 4) && (dirty || (created_new && !committed))) commit();
-    if (created_new && !committed) {
-        const std::string &dest = out_path.empty() ? unix_path : out_path;
-        if (!dest.empty()) unlink(dest.c_str());
-    }
-    release_locks();
-}
+Database::~Database() { close_files(); }
 
 uint32_t Database::intern(const ustr &s)
 {
@@ -715,7 +822,7 @@ uint32_t Database::intern(const ustr &s)
 
 UINT Database::open(const ustr &wpath, int m, const ustr &out)
 {
-    release_locks();
+    close_files();
     path = wpath;
     mode = m;
     char *u = tt_win_to_unix(u8(wpath).c_str());
@@ -731,32 +838,13 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     read_only = m == 0;
     /* Win11 StgOpenStorage/StgCreateDocfile sharing: READONLY (and copy-on-save source) takes
      * STGM_SHARE_DENY_WRITE; TRANSACT/DIRECT/CREATE/CREATEDIRECT (and persist output) takes
-     * STGM_SHARE_EXCLUSIVE, held until the Database object (including open views) is destroyed. */
+     * STGM_SHARE_EXCLUSIVE, held until the Database object (including open views) is destroyed. The table answers for
+     * the databases of this process, hold_file for every other open. */
     struct LockGuard {
         Database *d;
         bool ok = false;
-        ~LockGuard() {
-            if (!ok) {
-                if (d->created_new && !d->committed) {
-                    const std::string &dest = d->out_path.empty() ? d->unix_path : d->out_path;
-                    if (!dest.empty()) unlink(dest.c_str());
-                    d->created_new = false;
-                }
-                d->release_locks();
-            }
-        }
+        ~LockGuard() { if (!ok) d->close_files(); }
     } lg{ this };
-    /* the database to write: may it be written? An old one is not cut here (the commit replaces it whole), and while the
-     * open can still fail only a file made here is created_new. After it Windows deletes an old one too, unless committed */
-    auto claim = [this](const std::string &p) {
-        if (tt_save_share_check(p.c_str())) return false;
-        int fd = ::open(p.c_str(), O_WRONLY | O_CLOEXEC);
-        created_new = fd < 0 && errno == ENOENT;
-        if (created_new) fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0) return false;
-        close(fd);
-        return dirty = true;
-    };
     bool in_write = (m != 0 && out_path.empty());
     std::string ik = canonical_db_key(unix_path);
     if (!db_lock_acquire(ik, in_write)) return E_OPEN_FAILED;
@@ -767,12 +855,11 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         if (!db_lock_acquire(ok, true)) return E_OPEN_FAILED;
         lock_out_key = std::move(ok);
     }
-    /* open elsewhere without sharing (inferred: the error of a database that is open) */
-    struct stat held;
-    if (!stat(unix_path.c_str(), &held) &&
-        tt_share_check(held.st_dev, held.st_ino, in_write ? 3 /* FILE_READ_DATA | FILE_WRITE_DATA */ : 1, 7))
-        return E_OPEN_FAILED;
     if (m == 3 || m == 4) {   /* MSIDBOPEN_CREATE / CREATEDIRECT */
+        /* an old file stays until the commit. Without one Windows deletes it (msi:db, db.c:155); while the open can still
+         * fail only a file made here is created_new */
+        if (DWORD e = hold_file(wpath, true, file, &created_new))
+            return e == 32 /* ERROR_SHARING_VIOLATION */ || e == ERROR_ACCESS_DENIED ? E_CREATE_FAILED : E_OPEN_FAILED;
         codepage = 0;
         strings.assign(5, ustr());   /* 0: header; 1..4: reserved bootstrap slots (Win11 _StringPool layout) */
         str_ids.clear();
@@ -780,24 +867,28 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         /* {000C1084-0000-0000-C000-000000000046}: an installer package */
         static const uint8_t pkg[16] = { 0x84, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
         memcpy(clsid, pkg, 16);
-        dirty = true;
-        if (m == 3) {
-            if (!claim(unix_path)) return E_OPEN_FAILED;
-            created_new = true;
+        if (m == 4) {
+            /* direct: an old database is gone from here on, the file is a storage without tables until the commit, but keeps
+             * its size (win26100 sweep152 msi.existing_file.CREATEDIRECT.*: size_while_open) */
+            cfb::VecBacking img;
+            struct stat st;
+            if (!storage_image(img, {}, clsid)) return E_CREATE_FAILED;
+            if (!stat(unix_path.c_str(), &st) && (uint64_t)st.st_size > img.v.size()) img.v.resize((size_t)st.st_size);
+            if (!save(img)) return E_CREATE_FAILED;
         }
+        dirty = m == 4;   /* a database afterwards, also without tables (close_files) */
+        created_new = m == 3;
         lg.ok = true;
         return ERROR_SUCCESS;
     }
-    if (!stg.open(unix_path.c_str())) {
-        struct stat st;
-        return stat(unix_path.c_str(), &st) ? E_OPEN_FAILED : E_INSTALL_PACKAGE_INVALID;
-    }
+    if (UINT r = hold(wpath, in_write)) return r;
+    if (!stg.open(unix_path.c_str())) return E_INSTALL_PACKAGE_INVALID;
     if (!out_path.empty()) {
         struct stat in_st{}, out_st{};
         if (stg.fd >= 0 && !fstat(stg.fd, &in_st) && !stat(out_path.c_str(), &out_st) &&
             in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino)
             return E_OPEN_FAILED;
-        if (!claim(out_path)) return E_OPEN_FAILED;
+        if (hold_file(out, true, out_file, &created_new)) return E_OPEN_FAILED;
     }
     memcpy(clsid, stg.root_clsid(), 16);
     std::map<ustr, uint32_t> tstreams;
@@ -1231,8 +1322,10 @@ UINT Database::commit()
             if (si != stored_storages.end()) subs.push_back({ n, &stg, si->second });
         }
     }
-    const std::string &dest = out_path.empty() ? unix_path : out_path;
-    if (!storage_write(dest.c_str(), list, clsid, subs.empty() ? nullptr : &subs)) return E_FUNCTION_FAILED;
+    cfb::VecBacking img;
+    if (!storage_image(img, list, clsid, subs.empty() ? nullptr : &subs)) return E_FUNCTION_FAILED;
+    out.clear(); keep.clear();   /* (memory: the old file is read next) */
+    if (!save(img)) return E_FUNCTION_FAILED;
     dirty = false;
     committed = true;
     return ERROR_SUCCESS;

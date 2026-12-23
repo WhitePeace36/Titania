@@ -10,6 +10,7 @@
  * COLR version 1 glyphs, which Windows reports through IDWriteFactory4 and later.
  */
 #include "dwrite.h"
+#include "util/read_once.h"
 #include FT_TRUETYPE_TABLES_H
 #include FT_TRUETYPE_IDS_H
 #include FT_SFNT_NAMES_H
@@ -384,6 +385,7 @@ HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32
     return S_OK;
 }
 
+/* run: the caller's own copy, since the font face may be the program's and change the run it gave us */
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv)
 {
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
@@ -611,12 +613,16 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
 };
 } // namespace tt_dwrite_tables
 
-HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, DWRITE_GLYPH_IMAGE_FORMATS_ desired_formats,
+HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *app_run, DWRITE_GLYPH_IMAGE_FORMATS_ desired_formats,
     DWRITE_PAINT_FEATURE_LEVEL_ feature_level, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator1 **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!run || !run->fontFace || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
+    if (!app_run) return E_INVALIDARG;
+    DWRITE_GLYPH_RUN_ own;
+    tt_read_once(own, app_run);
+    const DWRITE_GLYPH_RUN_ *run = &own;
+    if (!run->fontFace || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     if (!(desired_formats & (DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_)))
         return DWRITE_E_NOCOLOR;

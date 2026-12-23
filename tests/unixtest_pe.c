@@ -6,6 +6,7 @@
 #include <wchar.h>
 #include <windows.h>
 #include "stackalign.h"
+#include "stack_wipe.h"
 
 typedef LONG NTSTATUS;
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR;
@@ -24,6 +25,19 @@ struct host_params {
 struct thread_params { void *teb; NTSTATUS close_status; };
 
 static NTSTATUS WINAPI cb_plain(void *args, ULONG len) { (void)args; (void)len; return 0x1234; }
+static DWORD WINAPI cb_thread(void *p) { return (DWORD)(ULONG_PTR)p + 1; }
+static void cb_cleared(void)   /* the stack of the library's thread is cleared: the runtime and libc go on */
+{
+    static DWORD code;
+    static HANDLE th;
+    void *p = HeapAlloc(GetProcessHeap(), 0, 100000);
+    CHECK(p != NULL);
+    HeapFree(GetProcessHeap(), 0, p);
+    th = CreateThread(NULL, 0, cb_thread, (void *)41, 0, NULL);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 42);
+    CloseHandle(th);
+}
+static NTSTATUS WINAPI cb_wipe(void *args, ULONG len) { (void)args; (void)len; CHECK(wipe_around(cb_cleared)); return 0x2345; }
 static NTSTATUS WINAPI cb_ping(void *args, ULONG len)
 {
     NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCallbackReturn");
@@ -148,6 +162,14 @@ __declspec(dllexport) int run_unix_tests(void)
     /* a Linux thread of the library calling host functions */
     struct thread_params tp = { 0 };
     CHECK(dispatch(handle, 2, &tp) == 0 && tp.teb && tp.teb != NtCurrentTeb() && tp.close_status == (NTSTATUS)0xC0000008);
+    /* its stack, as the TEB names it, is the program's to clear (bug: libc's data for the thread lay in it) */
+    struct { int apart; NTSTATUS cb_status; } st = { 0 };
+    static void *stack_table[3] = { (void *)cb_ping, (void *)cb_plain, (void *)cb_wipe };
+    *peb_table = stack_table;
+    CHECK(dispatch(handle, 10, &st) == 0);
+    if (st.apart != 1 || st.cb_status != 0x2345) printf("stack of a host thread: apart %d, callback %#lx\n", st.apart, (unsigned long)st.cb_status);
+    CHECK(st.apart == 1 && st.cb_status == 0x2345);
+    *peb_table = saved;
 
     /* a host signal handler that leaves the library's own blocking system call by siglongjmp, and one that longjmps
      * inside itself (bug: the selector stayed at ALLOW after the first, and the program's next system call ran as a

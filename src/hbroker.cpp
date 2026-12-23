@@ -25,6 +25,7 @@
 #include "titania.h"
 #include "prefix_tools.h"
 #include "remote_thread.h"
+#include "util/poll_eintr.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 #include <errno.h>
@@ -40,7 +41,9 @@ extern int tt_console_current_shm_fd(void);
 #include <limits.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <algorithm>
 #include <string>
+#include <vector>
 
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
 extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj);
@@ -71,7 +74,13 @@ uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
+void tt_dbg_answered(int op);                                                     /* debugapi.cpp */
 DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out);   /* spawn.cpp */
+int tt_process_token_fd(void);   /* security_access.cpp */
+void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullptr);   /* process_thread.cpp */
+DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);   /* ntdll_thread.cpp */
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);                 /* loader.cpp */
+bool tt_vm_ws_materialize(const void *addr, size_t len);                          /* kernel32_vm.cpp */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
 ULONG tt_vm_region_type(const void *addr, DWORD type);                            /* kernel32_ext.cpp */
 int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *); /* kernel32_vm.cpp */
@@ -83,7 +92,17 @@ enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, 
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle). TTX_THREAD_GET/SET (remote_thread.h): hb_tt.arg the
  * value, which follows the message in the same record, both ways */
 struct hb_tt { uint32_t il, arg; };
-/* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast, 8: a query (call); the request and the answer in m.path */
+/* in m.flags of an HB_VM call that changes nothing (it may be asked twice): the connection serves more of them */
+constexpr uint32_t HB_KEEP = 16;
+/* HB_TTHREAD calls of this file, beside TT_MT_*: every thread of the process (NtSuspendProcess, NtResumeProcess), an APC
+ * for one (hb_apc behind hb_tt in m.path) */
+enum { TTX_SUSPEND_ALL = 100, TTX_RESUME_ALL, TTX_APC, TTX_END = 104, TTX_RUN };   /* (103: TT_MT_BOOST) */
+/* a new thread that waits suspended for its creator's word: ended or let go also when the creator gave up, and never undone */
+inline bool ttx_anyway(const uint32_t op) { return op == TTX_END || op == TTX_RUN; }
+struct hb_apc { uint64_t fn, a[3]; uint32_t user, pad; };
+static_assert(sizeof(hb_apc) == 40, "one layout for 32- and 64-bit processes");
+/* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast; the request and the answer in m.path */
+constexpr uint32_t VM_TOKEN = 0x100;   /* beside the TT_VM_* calls: a descriptor of the process's token (security_access.cpp) */
 struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, ntst; tt_vm_mbi mbi; };
 struct hb_vm_map { uint64_t sec_size, offset, commit; uint32_t sec_prot, alloc_type, view_prot, access; };
 static_assert(sizeof(hb_vm_map) == 40 && sizeof(hb_vm) + sizeof(hb_vm_map) <= 1024, "one layout for 32- and 64-bit processes");
@@ -129,6 +148,7 @@ void set_timeouts(int s, int ms)
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
+uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 bool send_msg(int s, const hb_msg &m, int fd, const void *extra = NULL, size_t extra_len = 0)
 {
     iovec v[2] = { { (void *)&m, sizeof m }, { (void *)extra, extra_len } };
@@ -256,6 +276,12 @@ void runtimes_init()
     }
     if (tt_other_runtime_candidates(cand)) for (auto &c : cand) add(c, false);
 }
+/* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
+int test_delay(const char *var)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
+    return h && *h == '1' && v ? atoi(v) : 0;
+}
 pthread_once_t runtimes_once = PTHREAD_ONCE_INIT;   /* the listener, and tt_hb_peer_ok on any thread */
 /* S1: the peer is a Titania process. The broker exports, installs and closes handles and drives windows for whoever
  * asks, so a request is served only for a process that runs a Titania runtime (its /proc/<pid>/exe is one of
@@ -272,6 +298,8 @@ int exe_matches_runtime(pid_t pid)
 {
     if (pid <= 0) return 0;
     if (pid == getpid()) return 1;
+    static const int foreign = test_delay("TITANIA_TEST_HB_FOREIGN");   /* test hook: every other process runs another Titania (2: serve finds out) */
+    if (foreign == 1) return 0;
     char p[48]; snprintf(p, sizeof p, "/proc/%d/exe", (int)pid);
     struct stat st;
     if (stat(p, &st)) return -1;
@@ -361,13 +389,45 @@ bool embed_job_start(int c, const hb_msg &m, pid_t peer, uint32_t via)
     if (!ok) { delete j; job_done(peer, kind); }
     return ok;
 }
+/* test hook: between the work and its answer, where a stop from Linux can come too (not for what only asks) */
+void work_delay() { static const int ms = test_delay("TITANIA_TEST_HB_WORK_DELAY"); if (ms) usleep((useconds_t)ms * 1000); }
+/* test hook: between the answer to HB_PUT and HB_GET and the last close here */
+void sent_delay() { static const int ms = test_delay("TITANIA_TEST_HB_SENT_DELAY"); if (ms) usleep((useconds_t)ms * 1000); }
+/* the one that sent the request on c no longer waits for the answer: it was told that the call failed */
+bool gave_up(int c)
+{
+    pollfd x = { c, POLLRDHUP, 0 };
+    return poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR));
+}
+/* The thread operations at work, the newest first. One whose caller gave up (it hung up) is undone before a later one
+ * begins (bug: that caller's next call saw a suspend count that was about to be taken back). */
+struct op_turn { int c; op_turn *next; };
+op_turn *turns;
+pthread_mutex_t turn_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t turn_cond = PTHREAD_COND_INITIALIZER;
+void turn_enter(op_turn *t, int c)
+{
+    tt::ScopedLock l(turn_lock);
+    *t = { c, turns }; turns = t;
+    for (op_turn *o = t->next; o; ) {
+        if (gave_up(o->c)) { pthread_cond_wait(&turn_cond, &turn_lock); o = t->next; }
+        else o = o->next;
+    }
+}
+void turn_leave(op_turn *t)   /* before its socket is closed */
+{
+    tt::ScopedLock l(turn_lock);
+    for (op_turn **o = &turns; *o; o = &(*o)->next) if (*o == t) { *o = t->next; break; }
+    pthread_cond_broadcast(&turn_cond);
+}
 /* HB_THREAD (our main thread) and HB_TTHREAD (any thread of ours by its id: another process's OpenThread handle, a
  * debugger's thread handles): the operation and its answer on c. HB_TTHREAD's rights were checked on its side, by its
  * handle, as Windows checks the handle; never for a process of a lower integrity level (as HB_VM). */
-void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
+void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
 {
     hb_msg r = {}; r.op = m.op;
     int op = (int)m.handle;
+    std::vector<DWORD> resumed;   /* by TTX_RESUME_ALL */
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     hb_tt q; memcpy(&q, m.path, sizeof q);
     DWORD il = q.il, rec;
@@ -379,6 +439,15 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
         DWORD out = 0;
         r.status = (int32_t)tt_main_thread_op(op, m.flags, has_ctx ? ctx : NULL, &out);
         r.handle = out;
+    } else if (op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL) {
+        tt_suspend_process_threads(op == TTX_RESUME_ALL, &resumed);
+    } else if (ttx_anyway((uint32_t)op)) {
+        DWORD out;
+        r.status = (int32_t)tt_thread_op_by_id(m.flags, op == TTX_RUN ? TT_MT_RESUME : TT_MT_TERMINATE, 0, NULL, &out, NULL);
+    } else if (op == TTX_APC) {
+        hb_apc a; memcpy(&a, m.path + sizeof q, sizeof a);
+        r.status = m.access != (TT_64 ? 0x8664u : 0x14Cu) ? ERROR_NOT_SUPPORTED
+                 : (int32_t)tt_queue_apc_by_id(m.flags, (void *)(uintptr_t)a.fn, (ULONG_PTR)a.a[0], (ULONG_PTR)a.a[1], (ULONG_PTR)a.a[2], a.user != 0);
     } else if (op == TT_MT_LIST) {
         r.handle = tt_thread_list_ids((tt_rthread_ent *)(void *)r.path, (uint32_t)((sizeof r.path - 1) / sizeof(tt_rthread_ent)), q.arg);
     } else {
@@ -387,7 +456,20 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
         r.handle = out;
         if (op == TT_MT_INFO) memcpy(r.path, &info, sizeof info);
     }
-    if (send_msg(c, r, -1) && !r.status && op == TT_MT_GETCTX) {
+    if (op == TT_MT_SUSPEND || op == TT_MT_RESUME || op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL || op == TTX_RUN ||
+        op == TTX_APC || op == TT_MT_TERMINATE) work_delay();
+    if (!send_msg(c, r, -1)) {   /* the caller gave up while we worked on it (recv_answer): it was told it failed, so it is undone */
+        DWORD out;
+        if (r.status) return;
+        work_delay();   /* (the caller's next request overtakes) */
+        if (op == TTX_SUSPEND_ALL) tt_suspend_process_threads(true);
+        for (DWORD tid : resumed) tt_thread_op_by_id(tid, TT_MT_SUSPEND, 0, NULL, &out, NULL);
+        if (op != TT_MT_SUSPEND && (op != TT_MT_RESUME || !r.handle)) return;
+        const int back = op == TT_MT_SUSPEND ? TT_MT_RESUME : TT_MT_SUSPEND;
+        if (m.op == HB_THREAD) tt_main_thread_op(back, 0, NULL, &out); else tt_thread_op_by_id(m.flags, back, 0, NULL, &out, NULL);
+        return;
+    }
+    if (!r.status && op == TT_MT_GETCTX) {
         size_t off = 0;
         while (off < sizeof *ctx) {
             ssize_t w = send(c, (const char *)ctx + off, sizeof *ctx - off, MSG_NOSIGNAL);
@@ -396,6 +478,12 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
             off += (size_t)w;
         }
     }
+}
+void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
+{
+    op_turn t; turn_enter(&t, c);
+    if (ttx_anyway(m.handle) || !gave_up(c)) thread_op_work(c, m, ctx, ctx_got, sender);
+    turn_leave(&t);
 }
 /* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
  * for the thread to stop, and the one listener never waits (bug: another process's SuspendThread of a busy thread
@@ -422,6 +510,28 @@ bool thread_job_start(int c, const hb_msg &m, const CONTEXT &ctx, size_t ctx_got
     if (!ok) { delete j; job_done(peer, 2); }
     return ok;
 }
+/* what serve did for a caller that gave up meanwhile (recv_answer): it was told that it failed */
+void undo(const hb_msg &m, const hb_msg &r, tt::Ref &made, tt::Ref &moved, DWORD moved_access)
+{
+    if (made) {
+        const HANDLE h = (HANDLE)(uintptr_t)r.handle;
+        tt_handle_set_flags(h, 2, 0);   /* (protected from close, as its source) */
+        tt_handle_close_if(h, made.get());
+    }
+    if (moved) {
+        const HANDLE h = (HANDLE)(uintptr_t)m.handle;
+        __atomic_add_fetch(&moved->refs, 1, __ATOMIC_ACQ_REL);   /* (the handle's) */
+        if (tt_handle_install(h, moved.get(), (uint8_t)(r.flags & 3u))) tt_handle_set_access(h, moved_access);
+        else tt_object_release(moved.get());   /* (the value is in use again) */
+    }
+    if (m.op != HB_VM) return;
+    hb_vm q, a; memcpy(&q, m.path, sizeof q); memcpy(&a, r.path, sizeof a);
+    if (a.err || !a.addr) return;
+    DWORD out;
+    if (m.handle == TT_VM_ALLOC && (!q.addr || (q.type & 0x2000 /* MEM_RESERVE */))) tt_virtual_free((void *)(uintptr_t)a.addr, 0, 0x8000 /* MEM_RELEASE */);
+    else if (m.handle == TT_VM_MAP_VIEW) tt_unmap_view_local((void *)(uintptr_t)a.addr, true);
+    else if (m.handle == TT_VM_CREATE_THREAD) tt_thread_op_by_id((DWORD)a.addr, TT_MT_TERMINATE, 0, NULL, &out, NULL);   /* (it has not run) */
+}
 /* the process that connected (a first filter, so silent non-Titania clients go at once; every request is checked again
  * by its sender) */
 bool connector_ok(int c)
@@ -439,33 +549,55 @@ bool connector_ok(int c)
     if (pfd >= 0) close(pfd);
     return ok;
 }
-/* one request on c (readable); true: the connection was handed over (WINPRESENT, WINEMBED, WINMSG) and must stay
- * open. need_pidfd: the socket passes the sender's pidfd (SO_PASSPIDFD). */
-bool serve(int c, bool need_pidfd)
+/* one request on c (readable). need_pidfd: the socket passes the sender's pidfd (SO_PASSPIDFD). */
+enum { SV_CLOSE = 0, SV_TAKEN = 1 /* handed over (WINPRESENT, WINEMBED, WINMSG), stays open */, SV_KEEP = 2 /* HB_KEEP: more requests may come */ };
+/* a thread call that was taken but is refused gets an answer: its end without one says that the process ended (ended_by_it) */
+void refuse_thread_op(int c, const hb_msg &m)
 {
-    hb_msg m; int fd; pid_t sender; uid_t suid; int spfd;
+    if (m.op != HB_THREAD && m.op != HB_TTHREAD) return;
+    hb_msg r = {}; r.op = m.op; r.status = ERROR_ACCESS_DENIED;
+    send_msg(c, r, -1);
+}
+int serve(int c, bool need_pidfd)
+{
+    hb_msg m = {}; int fd; pid_t sender; uid_t suid; int spfd;
     /* HB_THREAD's CONTEXT or a thread's name, in the request's record (R2: was a second record, 50 ms later at most) */
     alignas(16) static uint8_t extra[TT_RT_MAX + 2];   /* (the listener's thread only) */
     size_t ctx_got;
-    if (!recv_msg(c, &m, &fd, &sender, &suid, &spfd, MSG_DONTWAIT, extra, sizeof extra, &ctx_got)) return false;
+    if (!recv_msg(c, &m, &fd, &sender, &suid, &spfd, MSG_DONTWAIT, extra, sizeof extra, &ctx_got)) { refuse_thread_op(c, m); return SV_CLOSE; }
     /* H1: the process that sent this request, not the one that connected (it may have handed the socket on, or run
      * Titania only to connect) */
-    bool ok = suid == getuid() && peer_same_ns(sender) && peer_is_titania(sender, spfd, need_pidfd);
+    static const bool foreign = test_delay("TITANIA_TEST_HB_FOREIGN") == 2;
+    bool ok = !foreign && suid == getuid() && peer_same_ns(sender) && peer_is_titania(sender, spfd, need_pidfd);
     if (spfd >= 0) close(spfd);
-    if (!ok) { if (fd >= 0) close(fd); return false; }
+    if (!ok) { if (fd >= 0) close(fd); refuse_thread_op(c, m); return SV_CLOSE; }
     /* the credentials were for this check: a connection handed over (window channels) or reading HB_THREAD's context
      * gets no SCM_CREDENTIALS/SCM_PIDFD with its messages (the channels' control buffers hold one fd: MSG_CTRUNC made
      * xwindow drop every message, and a pidfd would be installed per message). The listening socket set both; its
      * connections inherit them (review 141 R1). */
-    int zero = 0;
-    setsockopt(c, SOL_SOCKET, SO_PASSPIDFD, &zero, sizeof zero);
-    setsockopt(c, SOL_SOCKET, SO_PASSCRED, &zero, sizeof zero);
-    int fl = fcntl(c, F_GETFL);
-    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
-    set_timeouts(c, 50);   /* (replies fit the socket buffer) */
+    const bool keep = m.op == HB_VM && (m.flags & HB_KEEP);   /* (only VM calls follow: each is checked by its sender as this one) */
+    if (!keep) {
+        int zero = 0;
+        setsockopt(c, SOL_SOCKET, SO_PASSPIDFD, &zero, sizeof zero);
+        setsockopt(c, SOL_SOCKET, SO_PASSCRED, &zero, sizeof zero);
+        int fl = fcntl(c, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
+        set_timeouts(c, 50);   /* (replies fit the socket buffer) */
+    }
     hb_msg r = {}; r.op = m.op;
     int out_fd = -1;
     std::string extra_reply;
+    tt::Ref made, moved;   /* HB_PUT's new handle's object; HB_GET's when its source was closed (its last close waits for the answer) */
+    DWORD moved_access = 0;
+    /* a request whose caller gave up (we were stopped from Linux) is not carried out late: it has been told it failed
+     * (review 145 F5; bug: only memory calls were dropped, a NtSuspendProcess that had failed still suspended us and a
+     * DuplicateHandle that had failed still left a handle here). HB_VM below: not for its queries */
+    if ((m.op == HB_PUT || m.op == HB_GET || m.op == HB_CLOSE || m.op == HB_THREAD || m.op == HB_TTHREAD || m.op == HB_DEBUG || m.op == HB_JOB) &&
+        !(m.op == HB_TTHREAD && ttx_anyway(m.handle)) && gave_up(c)) {
+        if (fd >= 0) close(fd);
+        if (m.op == HB_PUT && m.path[0]) tt_object_sd_discard(m.path);
+        return SV_CLOSE;
+    }
     switch (m.op) {
     case HB_PUT: {
         tt_object *o = tt_object_import(&m.e, fd, m.path[0] ? m.path : NULL);
@@ -526,6 +658,7 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         if (m.flags & 3) tt_handle_set_flags(h, 3, (uint8_t)(m.flags & 3));
+        made = tt::handle(h, 0);
         r.handle = (uint32_t)(uintptr_t)h;
         break;
     }
@@ -546,7 +679,11 @@ bool serve(int c, bool need_pidfd)
         r.flags = tt_handle_flags((HANDLE)(uintptr_t)m.handle) & 3u;
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
         if (m.flags & 2) {
+            moved_access = tt_handle_access((HANDLE)(uintptr_t)m.handle);
+            const bool pinned = tt_object_handle_pin(exp_ref.get());
             NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, exp_ref.get());
+            if (pinned && cst) tt_object_handle_unpin(exp_ref.get());
+            else if (pinned) moved = std::move(exp_ref);
             if (cst == (NTSTATUS)0xC0000235) {
                 if (out_fd >= 0) { close(out_fd); out_fd = -1; }
                 if (r.path[0]) { tt_object_sd_discard(r.path); r.path[0] = 0; }
@@ -566,27 +703,27 @@ bool serve(int c, bool need_pidfd)
         break;
     case HB_WINPRESENT:   /* another process presents into one of our windows: the connection becomes its channel */
         if (fd >= 0) close(fd);
-        if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path) && !tt_xembed_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return false; }
-        if (!send_msg(c, r, -1)) return false;
+        if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path) && !tt_xembed_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return SV_CLOSE; }
+        if (!send_msg(c, r, -1)) return SV_CLOSE;
         set_timeouts(c, 0);
-        return tt_xwin_serve_present(c, m.handle);
+        return tt_xwin_serve_present(c, m.handle) ? SV_TAKEN : SV_CLOSE;
     case HB_WINEMBED: {   /* the peer's window m.handle is a child of our window m.access: the connection becomes its embed channel */
         if (fd >= 0) close(fd);
         /* flags 2: nested (topic 107), the peer's window `via` (embedded here) vouches for another process's
          * m.handle under the peer's window m.access */
         uint32_t via = 0;
-        if (m.flags & 2) { memcpy(&via, m.path, sizeof via); if (!via) { r.status = 1400; send_msg(c, r, -1); return false; } }
+        if (m.flags & 2) { memcpy(&via, m.path, sizeof via); if (!via) { r.status = 1400; send_msg(c, r, -1); return SV_CLOSE; } }
         /* our window is embedded elsewhere: the peer gets a channel to that process instead; a nested request asks
          * the child's process. Both on a thread of their own (review 107 L4, R-M1: the composing process asks us
          * and the child's process back; the one listener never waits for another process) */
         if (via || tt_xembed_wants_redirect(m.access)) {
-            if (!embed_job_start(c, m, sender, via)) { r.status = 1816; send_msg(c, r, -1); return false; }
-            return true;
+            if (!embed_job_start(c, m, sender, via)) { r.status = 1816; send_msg(c, r, -1); return SV_CLOSE; }
+            return SV_TAKEN;
         }
-        if (!tt_xembed_serve(-1, m.handle, m.access, sender, 0, NULL, NULL)) { r.status = 1400; send_msg(c, r, -1); return false; }
-        if (!send_msg(c, r, -1)) return false;
+        if (!tt_xembed_serve(-1, m.handle, m.access, sender, 0, NULL, NULL)) { r.status = 1400; send_msg(c, r, -1); return SV_CLOSE; }
+        if (!send_msg(c, r, -1)) return SV_CLOSE;
         set_timeouts(c, 0);   /* the channel polls (review 104b L10) */
-        return tt_xembed_serve(c, m.handle, m.access, sender, 0, NULL, NULL);
+        return tt_xembed_serve(c, m.handle, m.access, sender, 0, NULL, NULL) ? SV_TAKEN : SV_CLOSE;
     }
     case HB_WINASK:   /* topic 107 (review H1): the process composing our window's parent asks whether we asked for it */
         r.status = tt_xembed_asked(m.handle, m.access) ? 0 : 1400;
@@ -595,9 +732,9 @@ bool serve(int c, bool need_pidfd)
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd); fd = -1;
         if (!tt_xwin_msg_admit(c)) { r.status = 1816 /* ERROR_NOT_ENOUGH_QUOTA: too many connections of that peer */; break; }
-        if (!send_msg(c, r, -1)) { tt_xwin_msg_unadmit(c); return false; }
+        if (!send_msg(c, r, -1)) { tt_xwin_msg_unadmit(c); return SV_CLOSE; }
         set_timeouts(c, 0);
-        return tt_xwin_serve_messages(c);
+        return tt_xwin_serve_messages(c) ? SV_TAKEN : SV_CLOSE;
     case HB_THREAD:
     case HB_TTHREAD:
         if (fd >= 0) close(fd);
@@ -612,9 +749,9 @@ bool serve(int c, bool need_pidfd)
             if (r.status || extra_reply.size() > TT_RT_MAX) extra_reply.clear();
             break;
         }
-        if (thread_job_start(c, m, *(const CONTEXT *)extra, ctx_got, sender)) return true;   /* (the worker answers and closes c) */
+        if (thread_job_start(c, m, *(const CONTEXT *)extra, ctx_got, sender)) return SV_TAKEN;   /* (the worker answers and closes c) */
         thread_op(c, m, (CONTEXT *)extra, ctx_got, sender);   /* no worker free: here, as before */
-        return false;
+        return SV_CLOSE;
     case HB_DEBUG: {
         /* a debugger (debugapi.cpp): attach (the port in fd), query, break in; never for a process of a lower integrity
          * level, as HB_VM. The answer in r.handle. */
@@ -651,17 +788,16 @@ bool serve(int c, bool need_pidfd)
         DWORD il = q.il, rec;
         if (tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
         if (il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }
-        /* a request whose caller gave up (it timed out while we were stopped, NtSuspendProcess) is not carried out
-         * late: it has been told it failed (review 145 F5) */
         if (m.handle == TT_VM_GEN) {   /* our VM generation page, for the sender's WriteProcessMemory cache */
             int g = tt_vm_gen_fd();
             if (g < 0 || (out_fd = fcntl(g, F_DUPFD_CLOEXEC, 0)) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
-        if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT && m.handle != TT_VM_MAPPED_NAME && m.handle != TT_VM_REGION) {
-            pollfd x = { c, POLLRDHUP, 0 };
-            if (poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR))) { r.status = ERROR_ACCESS_DENIED; break; }
+        if (m.handle == VM_TOKEN) {   /* our primary token, for a child that is created as if by us */
+            if ((out_fd = tt_process_token_fd()) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
+            break;
         }
+        if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT && m.handle != TT_VM_MAPPED_NAME && m.handle != TT_VM_REGION && gave_up(c)) { r.status = ERROR_ACCESS_DENIED; break; }
         if (m.handle == TT_VM_PINFO) {   /* a process setting (ntdll.cpp; the value checked on the caller's side, again there) */
             uint8_t d[24]; uint64_t w[3] = { q.addr, q.size, q.hi }; memcpy(d, w, sizeof d);
             hb_vm a = {};
@@ -711,6 +847,9 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         case TT_VM_QUERY: {
+            /* a ReadProcessMemory failed there: memory of ours that is only filled or opened when it is touched (before the
+             * query, which fills an export directory too; bug: then it was said to be nothing new) */
+            if (q.size) a.size = (uint64_t)tt_lazy_export_dir(addr, (size_t)q.size) | (uint64_t)tt_vm_ws_materialize(addr, (size_t)q.size);
             struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
             if (!tt_virtual_query(addr, &mb, sizeof mb, &err)) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
             a.mbi.base = (uintptr_t)mb.BaseAddress; a.mbi.alloc_base = (uintptr_t)mb.AllocationBase; a.mbi.size = mb.RegionSize;
@@ -871,18 +1010,18 @@ bool serve(int c, bool need_pidfd)
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
+    if (m.op == HB_PUT || m.op == HB_GET || m.op == HB_DEBUG ||
+        (m.op == HB_VM && (m.handle == TT_VM_ALLOC || m.handle == TT_VM_CREATE_THREAD || m.handle == TT_VM_MAP_VIEW))) work_delay();
     bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
     if (!sent && (m.op == HB_GET || m.op == HB_KMT) && r.path[0]) tt_object_sd_discard(r.path);
-    if (out_fd >= 0) close(out_fd);
-    return false;
+    if (sent && (m.op == HB_PUT || m.op == HB_GET)) sent_delay();
+    if (sent && m.op == HB_DEBUG && !r.status) tt_dbg_answered((int)m.handle);
+    if (out_fd >= 0) close(out_fd);   /* (what is still held here ends with the connection: the caller waits for that, wait_end) */
+    if (!sent && !r.status) undo(m, r, made, moved, moved_access);
+    if (moved) tt_object_handle_unpin(moved.get());
+    return sent && keep ? SV_KEEP : SV_CLOSE;
 }
 bool listen_pidfd;   /* the listening socket passes pidfds (SO_PASSPIDFD; not on old kernels); set before the listener starts */
-/* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
-int test_delay(const char *var)
-{
-    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
-    return h && *h == '1' && v ? atoi(v) : 0;
-}
 /* M2: one thread, a poll loop over the listening socket and the clients that have not sent their request yet (each
  * has 5 s; at most 64, the oldest goes). SOCK_SEQPACKET delivers a request whole, so a readable client is served at
  * once and nobody waits for a client that sends nothing (it held every request to this process 250 ms before). */
@@ -892,11 +1031,12 @@ void *listener(void *arg)
     pthread_setname_np(pthread_self(), "tt-hbroker");
     pthread_once(&runtimes_once, runtimes_init);
     const int accept_delay = test_delay("TITANIA_TEST_HB_ACCEPT_DELAY");   /* between accept and the connector's check */
-    enum { MAXC = 64 };
-    struct client { int fd; uint64_t deadline; } cl[MAXC];
+    int busy = test_delay("TITANIA_TEST_HB_BUSY");   /* before the first request is served, once */
+    enum { MAXC = 64, KEEP_MS = 1000 };
+    const int hook_max = test_delay("TITANIA_TEST_HB_CLIENTS"), maxc = hook_max > 0 && hook_max < MAXC ? hook_max : MAXC;
+    struct client { int fd; uint64_t deadline; bool idle; } cl[MAXC];   /* idle: served before, kept for more (HB_KEEP) */
     int n = 0;
     pollfd p[MAXC + 1];
-    auto now_ms = [] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; };
     uint64_t no_accept_until = 0;   /* L9: out of descriptors, the listening socket stays readable: wait before the next accept */
     for (;;) {
         uint64_t now = now_ms(), first = ~0ull;
@@ -916,11 +1056,19 @@ void *listener(void *arg)
         int kept = 0;
         for (int i = 0; i < n; i++) {
             if (!p[i + 1].revents && cl[i].deadline > now) { cl[kept++] = cl[i]; continue; }
-            if (!p[i + 1].revents || !serve(cl[i].fd, listen_pidfd)) close(cl[i].fd);
+            if (busy) { usleep((useconds_t)busy * 1000); busy = 0; }
+            const int sv = p[i + 1].revents ? serve(cl[i].fd, listen_pidfd) : SV_CLOSE;
+            if (sv == SV_KEEP) cl[kept++] = { cl[i].fd, now + KEEP_MS, true };
+            else if (sv == SV_CLOSE) close(cl[i].fd);
         }
         n = kept;
         if (!(p[0].revents & POLLIN)) continue;
         for (;;) {
+            /* full: requests that are here already are served first (bug: with more askers than places the oldest was closed
+             * with its request unread) */
+            bool idle_one = n < maxc, waiting = false;
+            for (int i = 0; i < n && !idle_one; i++) { pollfd x = { cl[i].fd, POLLIN, 0 }; idle_one = cl[i].idle; waiting |= poll(&x, 1, 0) > 0; }
+            if (!idle_one && waiting) break;
             int c = accept4(s, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (c < 0) {
                 if (errno == EINTR || errno == ECONNABORTED) continue;
@@ -931,17 +1079,117 @@ void *listener(void *arg)
             /* (no setsockopt here: c has SO_PASSCRED/SO_PASSPIDFD from the listening socket since accept, R1: set
              * here, a request sent between accept and that setsockopt came without credentials and was refused) */
             if (!connector_ok(c)) { close(c); continue; }
-            if (n == MAXC) { close(cl[0].fd); memmove(cl, cl + 1, (size_t)--n * sizeof *cl); }   /* full: the oldest goes */
-            cl[n++] = { c, now + 5000 };
+            if (n == maxc) {   /* full: the idle one unused for longest goes (its owner connects again), without one the oldest */
+                int x = -1;
+                for (int i = 0; i < n; i++) if (cl[i].idle && (x < 0 || cl[i].deadline < cl[x].deadline)) x = i;
+                if (x < 0) x = 0;
+                close(cl[x].fd); memmove(cl + x, cl + x + 1, (size_t)(--n - x) * sizeof *cl);
+            }
+            cl[n++] = { c, now + 5000, false };
         }
     }
 }
+/* How long an answer may take decides nothing: a loaded machine, or a process busy with another request, is no reason for
+ * a call to fail, as none is on Windows. So the one asking waits while the process lives and runs (WAIT_MAX_MS: a net under
+ * a listener that hangs). Bug: 5 s (threads 10 s, some queries 0.2 and 1 s), then ERROR_ACCESS_DENIED, a default value or
+ * a wrong exit code. One that is stopped as a whole (from Linux: SIGSTOP, a debugger) is not waited for. */
+constexpr int WAIT_MAX_MS = 30000, WAIT_STEP_MS = 250;
+bool peer_runs(pid_t pid, uint64_t start) { return tt_proc_alive(pid, start) && !tt_proc_stopped(pid); }
+/* until s has something to read or its end; false: given up. Signals do not make it longer (bug: each began the step again) */
+bool wait_readable(int s, pid_t pid, uint64_t start)
+{
+    const uint64_t until = now_ms() + WAIT_MAX_MS;
+    for (;;) {
+        const int k = tt_poll_fd_eintr(s, POLLIN, WAIT_STEP_MS);
+        if (k) return k > 0;
+        if (now_ms() >= until || !peer_runs(pid, start)) return false;
+    }
+}
+/* false: errno, 0 when the peer had taken the request and closed without an answer */
+bool recv_answer(int s, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
+{
+    if (!wait_readable(s, pid, start)) {
+        /* given up: from here on it cannot answer (it undoes what it did: thread_op, undo); what it had answered counts */
+        shutdown(s, SHUT_RDWR);
+        const bool ok = recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got);
+        errno = EAGAIN;
+        return ok;
+    }
+    errno = 0;
+    if (recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got)) return true;
+    /* closed with the request unread is ECONNRESET, but the kernel shows the end a moment before that error */
+    if (int e = 0; !errno) { socklen_t l = sizeof e; if (!getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l)) errno = e; }
+    return false;
+}
+/* A thread call that failed (errno of recv_answer) because its process ended after it had taken the request: the call may be
+ * what ended it, so it has worked. Bug: CreateRemoteThread of a thread that calls ExitProcess failed when the end was faster
+ * than the answer */
+bool ended_by_it(int op) { return !errno && (op == TT_MT_RESUME || op == TT_MT_TERMINATE || op == TTX_RESUME_ALL || op == TTX_APC || ttx_anyway((uint32_t)op)); }
+/* After the answer: the other side still holds what it handed over, until it closes the connection. For those calls whose
+ * caller may rely on the last close (limits as in recv_answer). Bug: a file taken out of a process with
+ * DUPLICATE_CLOSE_SOURCE and closed could not be opened with share mode 0 for a moment. */
+void wait_end(int s, pid_t pid, uint64_t start) { wait_readable(s, pid, start); }
+/* Connections to processes that were just asked something (HB_KEEP), for the next question: a crash reporter or a debugger
+ * asks thousands of times, and a connection of its own was most of a question's cost. A call takes one out and puts it back, so
+ * no thread waits for another's; one process, one connection (more at a time are closed after use). Whoever is asked closes it
+ * after a second of silence or when it needs the room: a call that finds it closed connects again. */
+struct idle_conn { pid_t pid, owner; uint64_t start; int fd; uint32_t used; } idle[8];   /* pid 0: free; owner: us (not after a fork) */
+uint32_t idle_clock;
+pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
+void idle_drop(idle_conn &x) { close(x.fd); x.pid = 0; }
+int idle_take(pid_t pid, uint64_t *start)   /* -1: none */
+{
+    tt::ScopedLock l(idle_lock);
+    for (idle_conn &x : idle) {
+        if (x.pid != pid) continue;
+        if (x.owner != getpid() || !tt_proc_alive(pid, x.start)) { idle_drop(x); continue; }   /* (another process with its pid) */
+        x.pid = 0; *start = x.start;
+        return x.fd;
+    }
+    return -1;
+}
+void idle_put(pid_t pid, uint64_t start, int fd)
+{
+    tt::ScopedLock l(idle_lock);
+    idle_conn *to = &idle[0];
+    for (idle_conn &x : idle) {
+        if (x.pid == pid) { close(fd); return; }
+        if (x.pid && gave_up(x.fd)) idle_drop(x);
+        if (to->pid && (!x.pid || (int32_t)(x.used - to->used) < 0)) to = &x;
+    }
+    if (to->pid) idle_drop(*to);
+    *to = { pid, getpid(), start, fd, ++idle_clock };
+}
+/* connects to a process's broker for a call on its threads: one that has just been started listens in a moment */
+bool connect_thread_op(int s, pid_t pid, bool once)
+{
+    const uint64_t start = tt_proc_start(pid);
+    sockaddr_un a; const socklen_t al = addr_of(pid, start, &a);
+    if (!al) return false;
+    set_timeouts(s, once ? WAIT_STEP_MS : 5000);
+    for (int ms = 0; connect(s, (sockaddr *)&a, al); ) {
+        if (errno == EINTR) continue;
+        if (once || (errno != ECONNREFUSED && errno != ENOENT && errno != EAGAIN) || (ms += 10) > WAIT_MAX_MS || !peer_runs(pid, start)) return false;
+        if (ms == 10) { pthread_once(&runtimes_once, runtimes_init); if (exe_matches_runtime(pid) != 1) return false; }
+        usleep(10000);
+    }
+    return true;
+}
 int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL, bool *transport_err = NULL,
-         void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL, const void *req = NULL, size_t req_len = 0)
+         void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL, const void *req = NULL, size_t req_len = 0, int again = 0)
 {
     *reply_fd = -1;   /* callers close it on every path, also when no reply came */
     if (transport_err) *transport_err = false;
-    uint64_t start = tt_proc_start(pid);
+    const bool ask = m.op == HB_VM && (m.flags & HB_KEEP);
+    uint64_t start = 0;
+    if (int s = ask ? idle_take(pid, &start) : -1; s >= 0) {
+        const bool ok = send_msg(s, m, fd) && recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got);
+        const int e = errno;
+        if (ok) { idle_put(pid, start, s); return reply->status; }
+        close(s);
+        if (e == EAGAIN) { if (transport_err) *transport_err = true; return 109; }   /* no answer; else: it had closed this one */
+    }
+    start = tt_proc_start(pid);
     sockaddr_un a; socklen_t al = addr_of(pid, start, &a);
     if (!al) { if (transport_err) *transport_err = true; return ERROR_INVALID_HANDLE; }   /* gone, or no runtime directory */
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -958,9 +1206,9 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
      * tt_hbroker_start), and a listener not yet listening (ECONNREFUSED) is retried while not stopped (200 ms for
      * unknown/host peers, within the 2 s budget for Titania peers) (H1 of review 248: 5 s each, minutes for a process
      * walk); its caller falls back to the defaults. Our own child that is just starting is no case for retries:
-     * tt_vm_target waited for its setup (tt_spawn_wait_setup). The answer is waited for as usual (5 s; a query,
-     * m.flags 8: 1 s): a live target's one listener may be busy, and a request it gets late is dropped (review 248
-     * R-M1: a set was lost); a stopped target is not asked at all (tt_hbroker_pinfo) */
+     * tt_vm_target waited for its setup (tt_spawn_wait_setup). The answer is waited for as usual (recv_answer): a live
+     * target's one listener may be busy, and a request it gets late is dropped (review 248 R-M1: a set was lost); a
+     * stopped target is not asked at all (tt_hbroker_pinfo) */
     bool fast = m.op == HB_VM && (m.flags & 4);
     bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED || m.op == HB_WINASK;
     /* HB_WINASK: a nested embed request waits for it (topic 107): 1 s in all, connecting included (review 107 R-M1) */
@@ -973,12 +1221,12 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     while (connect(s, (sockaddr *)&a, al)) {
         int e = errno;
         if (e == EINTR) continue;
-        if (fast && e == ENOENT && titania_peer < 0) {
+        if (!win && titania_peer < 0) {
             pthread_once(&runtimes_once, runtimes_init);
             titania_peer = exe_matches_runtime(pid) == 1 ? 1 : 0;
         }
         bool fast_retry = fast && (e == ECONNREFUSED || (e == ENOENT && titania_peer == 1)) && !tt_proc_stopped(pid);
-        int max_tries = (win && (m.flags & 1)) ? 0 : brief ? 100 : (fast && titania_peer == 1) ? 200 : fast ? 20 : 500;
+        int max_tries = (win && (m.flags & 1)) ? 0 : brief ? 100 : (fast && titania_peer == 1) ? 200 : fast ? 20 : titania_peer == 1 ? WAIT_MAX_MS / 10 : 500;
         if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || (fast && !fast_retry) || !tt_proc_alive(pid, start)
             || ++tries > max_tries || (brief && left_ms() <= 10)) {
             close(s);
@@ -990,11 +1238,21 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     static const int send_delay = test_delay("TITANIA_TEST_HB_SEND_DELAY");   /* (test hook: the listener accepts first) */
     if (send_delay) usleep((useconds_t)send_delay * 1000);
     if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } set_timeouts(s, (int)l); }
-    if (fast) set_timeouts(s, (m.flags & 8) ? 1000 : 5000);
-    bool ok = send_msg(s, m, fd, req, req_len) && recv_msg(s, reply, reply_fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got);
+    bool ok = send_msg(s, m, fd, req, req_len) && (win ? recv_msg(s, reply, reply_fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got)
+                                         : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got));
     int io_err = ok ? 0 : errno;
-    if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
-    if (!ok) { if (transport_err) *transport_err = true; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
+    if (ok && (m.op == HB_PUT || m.op == HB_GET || m.op == HB_KMT || m.op == HB_DEBUG)) wait_end(s, pid, start);
+    if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; }
+    else if (ask && ok) idle_put(pid, start, s);
+    else close(s);
+    /* closed before it was read (these two errors say so: the listener had no place for it): not carried out, asked again.
+     * Not of a process of another Titania installation: it refuses us for good (connector_ok) */
+    if (!win && (io_err == ECONNRESET || io_err == EPIPE) && again < 50 && peer_runs(pid, start) &&
+        (pthread_once(&runtimes_once, runtimes_init), exe_matches_runtime(pid) == 1)) {
+        usleep(1000);
+        return call(pid, m, fd, reply, reply_fd, keep, transport_err, extra, extra_len, extra_got, req, req_len, again + 1);
+    }
+    if (!ok) { if (transport_err) *transport_err = true; errno = io_err; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
     return reply->status;
 }
 }
@@ -1391,13 +1649,8 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     if (has_ctx) m.access = TT_64 ? 0x8664u : 0x14Cu;
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
-    sockaddr_un a; socklen_t al = addr_of(pid, tt_proc_start(pid), &a);
-    /* (the child listens before its main thread starts). A suspension may wait 5 s for a thread stuck in libc. */
-    set_timeouts(s, 10000);
     /* a child that cannot be reached is ending (or gone): its thread is, as Windows says, ERROR_ACCESS_DENIED (review 106 R4) */
-    int crc = -1;
-    if (al) { do { crc = connect(s, (sockaddr *)&a, al); } while (crc < 0 && errno == EINTR); }
-    if (crc) { close(s); return ERROR_ACCESS_DENIED; }
+    if (!connect_thread_op(s, pid, false)) { close(s); return ERROR_ACCESS_DENIED; }
     alignas(16) CONTEXT tmp;
     if (has_ctx) memcpy(&tmp, c, sizeof tmp);
     hb_msg r; int fd = -1;
@@ -1406,12 +1659,13 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     msghdr h = {}; h.msg_iov = v; h.msg_iovlen = has_ctx ? 2 : 1;
     ssize_t sent;
     do sent = sendmsg(s, &h, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
-    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? sizeof tmp : 0)) && recv_msg(s, &r, &fd);
+    const uint64_t start = tt_proc_start(pid);
+    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? sizeof tmp : 0)) && recv_answer(s, pid, start, &r, &fd);
+    if (!ok && op == TT_MT_TERMINATE && ended_by_it(op)) { r = {}; ok = true; }   /* (TT_MT_RESUME: tt_rthread_suspend) */
     if (fd >= 0) close(fd);
     DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;   /* (no answer: it is ending) */
     if (!err && op == TT_MT_GETCTX) {
-        ssize_t n;
-        do n = recv(s, &tmp, sizeof tmp, 0); while (n < 0 && errno == EINTR);
+        ssize_t n = wait_readable(s, pid, start) ? recv(s, &tmp, sizeof tmp, MSG_DONTWAIT) : -1;
         if (n != (ssize_t)sizeof tmp) err = ERROR_ACCESS_DENIED;
         else { DWORD f = c->ContextFlags; memcpy(c, &tmp, sizeof tmp); c->ContextFlags = f; }
     }
@@ -1451,11 +1705,7 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
     if (brief && tt_proc_stopped(pid)) return ERROR_ACCESS_DENIED;
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
-    sockaddr_un a; socklen_t al = addr_of(pid, tt_proc_start(pid), &a);
-    set_timeouts(s, brief ? 200 : 10000);   /* (a suspension may wait 5 s for a thread stuck in libc) */
-    int crc = -1;
-    if (al) { do { crc = connect(s, (sockaddr *)&a, al); } while (crc < 0 && errno == EINTR); }
-    if (crc) { close(s); return ERROR_ACCESS_DENIED; }   /* gone or ending */
+    if (!connect_thread_op(s, pid, brief)) { close(s); return ERROR_ACCESS_DENIED; }   /* gone or ending */
     alignas(16) uint8_t tmp[2048];
     if (has_ctx) memcpy(tmp, ctx, ctx_size);
     iovec v[2] = { { &m, sizeof m }, { tmp, ctx_size } };
@@ -1463,12 +1713,13 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
     ssize_t sent;
     do sent = sendmsg(s, &h, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
     hb_msg r; int fd = -1;
-    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? ctx_size : 0)) && recv_msg(s, &r, &fd);
+    const uint64_t start = tt_proc_start(pid);
+    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? ctx_size : 0)) && recv_answer(s, pid, start, &r, &fd);
+    if (!ok && ended_by_it(op)) { r = {}; r.handle = op == TT_MT_RESUME; ok = true; }   /* (a thread that did it was suspended once) */
     if (fd >= 0) close(fd);
     DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;
     if (!err && op == TT_MT_GETCTX) {
-        ssize_t got;
-        do got = recv(s, tmp, ctx_size, 0); while (got < 0 && errno == EINTR);
+        ssize_t got = wait_readable(s, pid, start) ? recv(s, tmp, ctx_size, MSG_DONTWAIT) : -1;
         if (got != (ssize_t)ctx_size) err = ERROR_ACCESS_DENIED;
         else { DWORD f; memcpy(&f, (uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), 4); memcpy(ctx, tmp, ctx_size); memcpy((uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), &f, 4); }
     }
@@ -1500,6 +1751,35 @@ LONG tt_hbroker_thread_value(pid_t pid, DWORD tid, bool set, uint32_t what, std:
     data.swap(a);
     return st;
 }
+/* a TTX_* call: 0 or a Win32 error; *asked: it has the request, but we gave up waiting for the answer (recv_answer) */
+static DWORD tthread_ext(pid_t pid, int op, DWORD tid, const hb_apc *apc, bool *asked = NULL)
+{
+    hb_msg m = {}; m.op = HB_TTHREAD; m.handle = (uint32_t)op; m.flags = tid; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_tt q = { tt_process_il(), 0 };
+    memcpy(m.path, &q, sizeof q);
+    if (apc) memcpy(m.path + sizeof q, apc, sizeof *apc);
+    hb_msg r; int fd;
+    bool lost = false;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &lost);
+    if (asked) *asked = lost && err == 109 && errno == EAGAIN;
+    if (lost && err == 109 && ended_by_it(op)) { lost = false; err = 0; }
+    if (fd >= 0) close(fd);
+    return lost ? ERROR_ACCESS_DENIED : err;
+}
+DWORD tt_hbroker_suspend_process(pid_t pid, bool resume) { return tthread_ext(pid, resume ? TTX_RESUME_ALL : TTX_SUSPEND_ALL, 0, NULL); }
+/* Lets the new, suspended thread tid of process pid go (run) or ends it. A process that is stopped does it when it goes on:
+ * that is no failure. Bug: the thread of a CreateRemoteThread that had worked stayed suspended for good */
+DWORD tt_hbroker_new_thread(pid_t pid, DWORD tid, bool run)
+{
+    bool asked;
+    const DWORD e = tthread_ext(pid, run ? TTX_RUN : TTX_END, tid, NULL, &asked);
+    return asked ? 0 : e;
+}
+DWORD tt_hbroker_queue_apc(pid_t pid, DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user)
+{
+    const hb_apc a = { (uint64_t)(uintptr_t)fn, { a1, a2, a3 }, user, 0 };
+    return tthread_ext(pid, TTX_APC, tid, &a);
+}
 /* a debugger's request to process pid (debugapi.cpp): op, arg, the port in fd (-1: none); *out: the answer */
 DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)
 {
@@ -1524,11 +1804,23 @@ DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uin
     *out = r.handle;
     return 0;
 }
+/* our last handle to process pid is closed, or it ended */
+void tt_hbroker_forget(pid_t pid)
+{
+    if (pid <= 0) return;   /* (a process object without one; 0 marks a free place) */
+    {
+        tt::ScopedLock l(idle_lock);
+        for (idle_conn &x : idle) if (x.pid == pid) idle_drop(x);
+    }
+    tt::ScopedLock l(pc_lock);   /* and what tt_proc_alive keeps to watch it: made again when someone asks */
+    for (pcache &c : pc) if (c.pid == pid) { if (c.pidfd >= 0) close(c.pidfd); c = { 0, 0, -1, false }; }
+}
 /* a memory call in process pid (TT_VM_*, include/titania.h) */
 DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi, NTSTATUS *ntst_out, uint64_t *out_size)
 {
     static_assert(sizeof(hb_vm) <= sizeof(((hb_msg *)0)->path), "HB_VM in the message");
     hb_msg m = {}; m.op = HB_VM; m.handle = (uint32_t)op; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    if (op == TT_VM_QUERY || op == TT_VM_HCOUNT || op == TT_VM_IL) m.flags = HB_KEEP;
     hb_vm q = {}; q.addr = addr; q.size = size; q.hi = hi; q.type = type; q.prot = prot; q.il = tt_process_il();
     /* test hook: a sender that claims a level it does not have (the receiver caps a child's claim at what it recorded) */
     static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
@@ -1552,7 +1844,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
 /* remote MemoryMappedFilenameInformation (TT_VM_MAPPED_NAME): returns 0 + UTF-8 NT path, or exact NTSTATUS */
 NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_utf8)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_MAPPED_NAME; m.flags = 4u | 8u /* fast connect, query wait */;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_MAPPED_NAME; m.flags = 4u /* fast connect */ | HB_KEEP;
     m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
     static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
@@ -1577,7 +1869,7 @@ NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_ut
 /* remote MemoryRegionInformation (TT_VM_REGION): returns 0 + 64-bit region info, or exact NTSTATUS */
 NTSTATUS tt_hbroker_vm_region(pid_t pid, uint64_t addr, tt_vm_region *out_region)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_REGION; m.flags = 4u | 8u /* fast connect, query wait */;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_REGION; m.flags = 4u /* fast connect */ | HB_KEEP;
     m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
     static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
@@ -1653,11 +1945,23 @@ NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr)
     return a.err ? tt_vm_status(a.err, TT_VM_UNMAP_VIEW) : 0;
 }
 
+/* the primary token of process pid, a copy (spawn.cpp: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS), or NULL */
+tt_object *tt_hbroker_process_token(pid_t pid)
+{
+    extern tt_object *tt_token_import_fd(int fd, uint32_t size);
+    hb_msg m = {}; m.op = HB_VM; m.handle = VM_TOKEN; m.flags = 4u /* fast connect */; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.il = tt_process_il();
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int fd;
+    struct stat st;
+    if (call(pid, m, -1, &r, &fd) || fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return NULL; }
+    return tt_token_import_fd(fd, (uint32_t)std::min<off_t>(st.st_size, UINT32_MAX));   /* (takes fd) */
+}
 /* a process setting in process pid (TT_VM_PINFO) */
 LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.flags = set ? 4u : (4u | 8u) /* fast connect, a query's short wait (call) */; m.access = TT_64 ? 0x8664u : 0x14Cu;
-    /* stopped as a whole (NtSuspendProcess, SIGSTOP): its broker cannot answer, not asked (review 248 R-M1; a stop that
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.flags = 4u /* fast connect */; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    /* stopped as a whole (from Linux, SIGSTOP): its broker cannot answer, not asked (review 248 R-M1; a stop that
      * comes after this costs one wait) */
     if (tt_proc_stopped(pid)) { *reached = false; return (LONG)0xC0000022; }
     hb_vm q = {}; uint64_t w[3]; memcpy(w, d, sizeof w);
@@ -1675,16 +1979,16 @@ LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached
 __thread bool tt_hb_vm_noanswer;
 const uint64_t *tt_hbroker_vm_gen(pid_t pid)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.flags = 4u /* fast connect */; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.il = tt_process_il();
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;
     DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
     void *p = MAP_FAILED;
-    /* only the sealed page tt_vm_gen_fd makes (F_SEAL_SEAL|SHRINK|GROW, a page long): it cannot shrink under the map (SIGBUS) */
+    /* only the sealed page tt_proc_page_make makes (F_SEAL_SEAL|SHRINK|GROW, a page long): it cannot shrink under the map (SIGBUS) */
     struct stat st;
     if (!err && fd >= 0 && (fcntl(fd, 1034 /* F_GET_SEALS */) & 7) == 7 && !fstat(fd, &st) && st.st_size >= 4096)
-        p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fd >= 0) close(fd);
     return p == MAP_FAILED ? NULL : (const uint64_t *)p;
 }

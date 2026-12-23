@@ -1185,6 +1185,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread i
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_suspend_pending;
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_ns_blocked;
 void tt_nosuspend_leave_slow(void) __attribute__((noinline, cold));
+void tt_app_call_pending(bool region) __attribute__((noinline, cold));   /* tt::AppCall with a stop pending */
 static inline __attribute__((always_inline)) void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
 static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
 static inline __attribute__((always_inline)) unsigned tt_modlist_stripe_idx(void)
@@ -1683,18 +1684,21 @@ void tt_sock_thread_gone(tt_thread *t);   /* TerminateThread/ExitThread: drop it
 void tt_sock_unwound(tt_thread *t, uintptr_t sp);   /* an unwind/longjmp to the frame at sp: Winsock calls below it are gone */
 /* A lock held while the runtime touches program memory or calls the program (the CRT's stream locks). A fault or longjmp
  * that leaves its frame skips the destructor; seh.cpp/seh32.cpp then run drop, as a __finally does on Windows. */
-struct tt_unwind_lock { uintptr_t frame; void *obj; void (*drop)(void *obj); };   /* frame: of the function that holds the lock */
+struct tt_unwind_lock { uintptr_t frame; void *obj; void (*drop)(void *obj); };   /* frame: of the function that holds the lock; bit 0: tt::CallEntry (util/unwind_lock.h) */
 /* The entries are the thread's own memory: after a jump nobody reports (a C++ throw of mingw's SJLJ kind out of an
  * invalid-parameter handler) an entry outlives its frame. obj therefore is nothing on the stack and is never freed.
- * shortcut: locks nested deeper than the array stay held after a jump, more entries when a program nests so deep. */
-struct tt_unwind_list { unsigned n; tt_unwind_lock e[8]; };
+ * shortcut: locks nested deeper than the array stay held after a jump (and say so once), more entries when a program nests so deep. */
+struct tt_unwind_list { unsigned n; tt_unwind_lock e[32]; };
+WINAPI void tt_unwind_list_full(void) __attribute__((noinline, cold));   /* process_suspend.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_unwind_list tt_unwind_locks;   /* msvcrt_io.cpp; outermost first */
 class tt_unwind_entry {
+protected:
     unsigned at;
 public:
     __attribute__((always_inline)) tt_unwind_entry(void *obj, void (*drop)(void *)) : at(tt_unwind_locks.n)
     {
         if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) { tt_unwind_locks.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, drop }; tt_unwind_locks.n = at + 1; }
+        else tt_unwind_list_full();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
     }
     __attribute__((always_inline)) ~tt_unwind_entry()
@@ -2505,7 +2509,7 @@ class AppCall {
 public:
     AppCall() : saved_(tt_nosuspend) {
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (saved_ && tt_suspend_pending) tt_nosuspend_leave_slow();
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_app_call_pending(saved_ != 0);   /* (a thread that was ended does not come back) */
 #ifdef __x86_64__
         uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
         uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;

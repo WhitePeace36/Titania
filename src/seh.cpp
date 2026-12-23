@@ -2292,7 +2292,9 @@ static void log_exec_av_diag(const char *tag, const EXCEPTION_RECORD *rec)
                    vb[8], vb[9], vb[10], vb[11], vb[12], vb[13], vb[14], vb[15]);
     }
 }
-static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0)
+extern bool tt_thread_start_frame_gone(void);   /* process.cpp */
+static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0,
+                      bool no_filter = false)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
@@ -2312,7 +2314,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
             if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
             tt_RtlRestoreContext(ctx, NULL);
         }
-    } else {
+    } else if (!no_filter) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
             tt_nosuspend = region; tt_ns_blocked = blocked;
@@ -2779,6 +2781,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
     }
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
     DWORD64 nested_limit = 0;              /* highest NestedFrame EstablisherFrame (EXCEPTION_NESTED_CALL scope) */
+    bool no_filter = false;                /* the handler of the thread's first frame calls the top-level filter: not when that was cleared */
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
@@ -2870,12 +2873,13 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
                     while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < ctx.Rsp) level--;
                 continue;
             }
+            no_filter = tt_thread_start_frame_gone();
             break;
         }
         ctx = next;
     }
     ddepth = level;
-    unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp);
+    unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp, no_filter);
 }
 /* Runs on the faulting thread's stack, as Windows' KiUserExceptionDispatcher does: the vectored handlers get as little of
  * it below the fault as there (Go keeps 4 KB under each goroutine's stack guard for that and throws "exception dispatched
@@ -2918,6 +2922,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         host_fault_ctx = NULL;
     }
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
+    { extern void tt_term_fault(void); tt_term_fault(); }
     /* (not OutputDebugString's own: debug_string logs the text; W+A calls in turn defeated the repeat suppression) */
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(TT_CALL_EXCEPTION);
     const bool shown = tt_debug && rec->ExceptionCode != 0x40010006 && rec->ExceptionCode != 0x4001000A && tt_exc_log_this(rec);   /* (a repeat's walk lines go with its first lines) */
@@ -5644,6 +5649,8 @@ __asm__(".pushsection .text\n.type tt_test_wrong_table,@function\ntt_test_wrong_
 static void test_raise(DWORD code) { tt_RaiseException(code, 0, 0, NULL); }
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
+    extern DWORD tt_test_vm_away(uintptr_t which);
+    if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (only == 0x7E570007) {   /* the time a watchpoint at fs:0 stays, arg in ms (tests/test_segment_registers_1440.c) */
         const char *h = getenv("TITANIA_TEST_HOOKS");

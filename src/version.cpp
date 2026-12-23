@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/pe_view.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -964,6 +965,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     (void)szCurDir;
     constexpr DWORD VIF_TEMPFILE_      = 0x00000001u;
     constexpr DWORD VIF_SRCOLD_        = 0x00000004u;
+    constexpr DWORD VIF_FILEINUSE_     = 0x00000080u;
     constexpr DWORD VIF_CANNOTCREATE_  = 0x00000800u;
     constexpr DWORD VIF_CANNOTRENAME_  = 0x00002000u;
     constexpr DWORD VIF_CANNOTREADSRC_ = 0x00010000u;
@@ -1071,6 +1073,11 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         unlink(tmp_u);
         free(src_u); free(dst_u); free(tmp_u);
         return VIF_CANNOTRENAME_;
+    }
+    if (tt_save_share_check(dst_u)) {
+        unlink(tmp_u);
+        free(src_u); free(dst_u); free(tmp_u);
+        return VIF_FILEINUSE_;
     }
     if (rename(tmp_u, dst_u) != 0) {
         unlink(tmp_u);

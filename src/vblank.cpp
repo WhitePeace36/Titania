@@ -20,6 +20,9 @@
  * Feedback is not trusted blindly: a refresh period outside [500 us, 1 s] means "use the one in
  * effect", a timestamp ahead of now is moved back by whole periods (the anchor never lies in the
  * future), one more than a second ahead is no vblank of this clock at all.
+ * Refresh 0 is the protocol's "no constant refresh rate" (variable refresh): such a frame was shown when it
+ * was ready, so it is a present but no vblank, and the grid keeps its phase and period (the mode's, which is
+ * the monitor's highest rate) until a feedback with a constant rate anchors it again.
  *
  * Writers (the Wayland event thread, a reader that finds the mode changed, test hooks) serialise
  * on a mutex; readers use a seqlock, so D3DKMTGetScanLine in a spin loop takes no lock. Waiters
@@ -198,7 +201,8 @@ void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t m
 {
     int mhz = 60000;
     for (int i = 0; i < tt_wl_monitor_count(); i++) if (tt_wl_monitor(i)->output == output) { mhz = sane_mhz(tt_wl_monitor(i)->refresh_mhz); break; }
-    /* nonsense (0: not constant, e.g. VRR; a compositor bug): the period in effect stays.
+    const bool constant = refresh_ns != 0;
+    /* nonsense (a compositor bug) or 0 (not constant): the period in effect stays.
      * Bug: a refresh of 1 ns was taken, DwmFlush returned at once (a busy loop) and the rate
      * overflowed an int. */
     if (refresh_ns < min_period_ns || refresh_ns > max_period_ns) refresh_ns = 0;
@@ -213,6 +217,9 @@ void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t m
     /* once an output sent vsync-aligned feedback, presents without the flag are tearing (async)
      * flips at arbitrary times: they count as presents but do not move the grid */
     bool anchor = vsync || !s->vsync_seen;
+    /* Bug: with VRR each feedback (four a second) moved the grid to wherever that frame fell: a program paced by
+     * DwmFlush or D3DKMTWaitForVerticalBlankEvent waited 8.1 to 8.4 ms instead of 6.06 there (165 Hz) */
+    if (!constant) anchor = false;
     if (ns < 0 || ns > now + max_period_ns) anchor = false;             /* not this clock's time: no vblank of ours */
     if (anchor && old.anchored && ns < old.anchor_ns) anchor = false;   /* out of order: keep the newer anchor */
     int64_t pres = ns > now ? now : ns;

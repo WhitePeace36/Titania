@@ -3079,6 +3079,14 @@ public:
         {
             tt::ScopedLock l(s->lock_);
             if (!s->io_busy_ || !pthread_equal(s->io_tid_, pthread_self())) return;   /* already released */
+            if (tt_unwind_ending) {   /* this thread runs none of the program's code any more: what the I/O held stays, with its references */
+                new (&s->io_bs_) ComRef<IMFByteStream_>;
+                new (&s->io_types_) std::vector<ComRef<IMFMediaType_>>;
+                new (&s->io_data_) std::vector<uint8_t>;
+                s->io_busy_ = false;
+                pthread_cond_broadcast(&s->io_cond_);
+                return;
+            }
         }
         s->release_io_and_cleanup();
     }

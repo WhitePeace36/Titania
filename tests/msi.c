@@ -8,6 +8,7 @@
  *   msi.exe write PATH         write the query test database to PATH (cross-checked with msiinfo)
  *   msi.exe wixl PATH          query, install and remove a package built by wixl (msitools)
  *   msi.exe services G D B     service actions of tests/msi_svc.wxs packages (a service, a driver, a failing one)
+ *   msi.exe names              registry keys that would name another key (a prefix of its own: tests/own_prefix.h)
  *   msi.exe camarker PATH      (deferred custom action) write PATH
  *   msi.exe caserver PATH      DLL custom actions of both architectures (tests/msi_ca.c, tests/msi_ca.wxs):
  *                              the other architecture's run in a custom action server */
@@ -32,6 +33,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#include "own_prefix.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -5333,11 +5335,75 @@ static void test_msi_p2_3_apis(const char *pkg)
     }
 }
 
+/* (Registry rows also write: a NUL does not lead to the value of another key)
+ * a RemoveRegistry row with Name "-", and a Registry row with Name "-" on removal, whose key formats to the key above, to one beside
+ * it or to nothing delete nothing, and the user's own hive is not emptied (bug: Key `[NOPROP]` emptied HKEY_CURRENT_USER and the installation succeeded) */
+static BOOL whole(HKEY root, const char *key)
+{
+    char b[16]; DWORD n = sizeof b, m = sizeof b;   /* (in both views) */
+    return !RegGetValueA(root, key, "V", RRF_RT_REG_SZ | 0x00010000, NULL, b, &n) && !strcmp(b, "whole") && !RegGetValueA(root, key, "V", RRF_RT_REG_SZ | 0x00020000, NULL, b, &m) && !strcmp(b, "whole");
+}
+static int test_key_names(void)
+{
+    enum { VALUE = 2 };   /* (gone: only V of the key, the key and its subkey stay) */
+    static const struct { int root; const char *key, *name; BOOL gone; } in[] = {
+        { 1, "[NOPROP]", "-" }, { 2, "[NOPROP]", "-" }, { 1, "Software\\[NOPROP]", "-" }, { 2, "Software\\[NOPROP]", "-" }, { 1, "Software\\TitaniaGone[~]zz", "-", TRUE }, { 1, "Software\\[~]zz", "-" }, { 1, "[~]zz", "-" },
+        { 1, "Software\\TitaniaOther[NOPROP]", "-" }, { 1, "Software\\TitaniaOther\\[NOPROP]", "-" }, { 1, "Software\\[NOPROP]\\TitaniaOther", "-" }, { 1, "Software\\[NOPROP]\\", "-" }, { 1, "\\", "-" },
+        { 3, "[UserSID]", "-" }, { 1, "Software\\TitaniaOther[[GOOD]]", "-" }, { 1, "Software\\[NOPROP]TitaniaOther", "-" }, { 1, "Software\\TitaniaOther[NOPROP]\\sub", "-" },
+        { 1, "Software\\TitaniaGone[~]zz", "V", VALUE }, { 1, "Software\\TitaniaOther", "V[~]zz" },
+        { 1, "Software\\Titania[GOOD]", "-", TRUE }, { 1, "Software\\TitaniaGone\\", "-", TRUE }, { 1, "Software\\[GOOD2]\\sub", "-", TRUE },
+        { 1, "Software\\[GOOD2]\\", "-", TRUE }, { 1, "Software\\TitaniaGone{\\[NOPROP]}", "-", TRUE },
+        { 1, "[ENDS]", "-", TRUE }, { 1, "[ENDS]\\sub", "-", TRUE }, { 1, "Software[SLASH]", "-" }, { 1, "Software\\{[NOPROP]}", "-" },
+        { 1, "Software[\\\\]TitaniaGone", "-", TRUE }, { 1, "Software\\TitaniaGone[\\\\]", "-", TRUE }, { 1, "Software[SLASH]TitaniaGone", "-", TRUE }, { 1, "Software\\[OTH[NOPROP]]", "-" },
+        /* a key that comes to nothing, to the user's hive or to Software itself, however it is written */
+        { 1, "Software\\[\\\\]", "-" }, { 1, "Software[\\\\]", "-" }, { 1, "Software\\{[\\\\]}", "-" }, { 1, "Software{\\[NOPROP]}", "-" }, { 1, "Software", "-" }, { 1, "SOFTWARE\\", "-" }, { 1, "\\Software", "-" },
+        { 1, "Software\\[SLASH]", "-" }, { 1, "[SLASH]Software", "-" }, { 1, "[SOFT]", "-" }, { 1, "[\\S]oftware", "-" }, { 1, "{\\[NOPROP]}Software", "-" }, { 1, "Software{{x}}", "-" }, { 1, "Software[~]\\zz", "-" },
+        { 1, "[\\\\]", "-" }, { 1, "[SLASH]", "-" }, { 1, "{[NOPROP]}", "-" }, { 1, "{}", "-" }, { 1, "{{x}}", "-" }, { 1, "[NOPROP]", "*" }, { 1, "Software[\\\\]", "*" }, { 2, "Software[\\\\]", "-" }, { 2, "Software", "-" },
+        { 3, "[UserSID]\\", "-" }, { 3, "[UserSID]\\Software", "-" }, { 3, "[UserSID]\\Software[\\\\]", "-" }, { 3, "[UserSID][~]zz", "-" }, { 3, "[UserSID]\\[NOPROP]", "-" },
+        /* every other complete name, to the NUL if there is one */
+        { 1, "Software\\[GOOD2][SLASH]", "-", TRUE }, { 1, "Software\\TitaniaGone[SLASH]", "-", TRUE }, { 1, "Software\\TitaniaGone\\[~]zz", "-", TRUE }, { 1, "SOFTWARE\\titaniagone", "-", TRUE }, { 1, "Software\\{[GOOD2]}", "-", TRUE },
+        { 1, "Software\\{{x}}TitaniaGone", "-", TRUE }, { 1, "[\\S]oftware\\TitaniaGone", "-", TRUE }, { 1, "[SOFT]TitaniaGone", "-", TRUE }, { 3, "[UserSID]\\Software\\TitaniaGone", "-", TRUE },
+        { 1, "Software\\TitaniaGone\\", "V", VALUE }, { 1, "Software\\TitaniaGone[SLASH]", "V", VALUE } };
+    char pkg[MAX_PATH]; need_own_prefix();
+    GetTempPathA(MAX_PATH - 16, testdir); path(pkg, "names.msi"); MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    for (int c = 0; c < (int)(sizeof in / sizeof *in); c++) for (int removal = 0; removal < 2; removal++) {
+        MSIHANDLE db, si; HKEY k;
+        for (int i = 0; i < 8; i++) {
+            char sub[60]; snprintf(sub, sizeof sub, "Software\\Titania%s\\sub", i & 1 ? "Gone" : "Other");
+            for (int up = 0; up < 2; up++) { CHECK(!RegCreateKeyExA(i & 2 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, sub, 0, NULL, 0, KEY_ALL_ACCESS | (i & 4 ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), NULL, &k, NULL) && !RegSetValueExA(k, "V", 0, REG_SZ, (const BYTE *)"whole", 6)); RegCloseKey(k); *strrchr(sub, '\\') = 0; }
+        }
+        DeleteFileA(pkg); CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0); create_schema(db);
+        static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'", "'ENDS', 'Software\\TitaniaGone\\'", "'SLASH', '\\'", "'OTH', 'TitaniaOther'", "'SOFT', 'Software\\'" };
+        for (int i = 0; i < (int)(sizeof props / sizeof *props); i++) sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES (%s)", props[i]);
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+        sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('C', '" COMP_MAIN "', 'TARGETDIR', 0)");
+        sql(db, "INSERT INTO `Feature` (`Feature`, `Display`, `Level`, `Attributes`) VALUES ('F', 1, 1, 0)");
+        sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F', 'C')");
+        sql(db, "CREATE TABLE `RemoveRegistry` (`RemoveRegistry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL LOCALIZABLE, `Name` CHAR(255) LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `RemoveRegistry`)");
+        sqlf(db, "INSERT INTO `%s` (`%s`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', %d, '%s', '%s', 'C')", removal ? "Registry" : "RemoveRegistry", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name);
+        for (int i = 0; sequence[i][0]; i++) if (strstr("CostInitialize FileCost CostFinalize InstallValidate InstallInitialize ProcessComponents RemoveRegistryValues WriteRegistryValues RegisterProduct PublishFeatures PublishProduct InstallFinalize", sequence[i][0]))
+            sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%s', %s)", sequence[i][0], sequence[i][2]);
+        CHECKR(MsiGetSummaryInformationA(db, NULL, 5, &si), 0); MsiSummaryInfoSetPropertyA(si, 7, VT_LPSTR, 0, NULL, "Intel;1033"); MsiSummaryInfoSetPropertyA(si, 9, VT_LPSTR, 0, NULL, "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F40BBBB}");
+        MsiSummaryInfoSetPropertyA(si, 14, VT_I4, 200, NULL, NULL); MsiSummaryInfoSetPropertyA(si, 15, VT_I4, 2, NULL, NULL); MsiSummaryInfoPersist(si); MsiCloseHandle(si); CHECKR(MsiDatabaseCommit(db), 0); MsiCloseHandle(db);
+        CHECKR(MsiInstallProductA(pkg, NULL), 0);
+        if (in[c].gone == VALUE) CHECK(!whole(HKEY_CURRENT_USER, "Software\\TitaniaGone"));   /* deleted already, or written */
+        CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
+        const BOOL user = whole(HKEY_CURRENT_USER, "Software\\TitaniaOther") && whole(HKEY_CURRENT_USER, "Software\\TitaniaOther\\sub"), machine = whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther\\sub") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaGone") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaGone\\sub"),
+            there = whole(HKEY_CURRENT_USER, "Software\\TitaniaGone\\sub"), above = whole(HKEY_CURRENT_USER, "Software\\TitaniaGone");
+        const char *last = strrchr(in[c].key, '\\');   /* a key that ends in \sub: the key above it stays */
+        if (!user || !machine || there == (in[c].gone == TRUE) || above == (in[c].gone && !(last && !strcmp(last, "\\sub")))) { printf("FAIL %s, root %d, Key %s, Name %s: HKCU %s, HKLM %s, TitaniaGone %s, its sub %s\n", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name, user ? "whole" : "LOST", machine ? "whole" : "LOST", above ? "there" : "gone", there ? "there" : "gone"); fails++; }
+    }
+    DeleteFileA(pkg);
+    if (!fails) puts("MSI NAMES OK");
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
     strcpy(dir, selfexe);
     *strrchr(dir, '\\') = 0;
+    if (argc > 1 && !strcmp(argv[1], "names")) return test_key_names();
     if (argc > 1 && !strcmp(argv[1], "cafail")) return 1;   /* test_rollback's failing deferred action */
     if (argc > 1 && !strcmp(argv[1], "casleep")) { Sleep(30000); return 0; }   /* the long-lived child of CaSpawnCrash */
     if (argc > 3 && !strcmp(argv[1], "rmchild")) {

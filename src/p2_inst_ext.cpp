@@ -23,6 +23,7 @@
 #include "util/com_alloc.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "com.h"
@@ -740,6 +741,9 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
         return r;
     };
 
+    if (want_write || creation_disp == 2 /* CREATE_ALWAYS */) {   /* not over a file another program keeps to itself */
+        if (DWORD e = tt_save_share_check(upath.c_str())) { tt_set_last_error(e); return nullptr; }
+    }
     int fd = -1;
     bool created = false;
     bool newly_created = false;
@@ -4211,6 +4215,22 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     return write_out_buf(out.get(), (size_t)patched_size);
 }
 
+/* the file to write as ApplyPatchToFile opens it, before it looks at the patch: 0 or the error (win26100 sweep176
+ * q1440.patch.ApplyPatchToFileW.*). It is only opened: Windows cuts it here, and it stays empty if the call fails later */
+static DWORD patch_target_error(const u16str &new_w, const u16str *old_w)
+{
+    auto open = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto close = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!open || !close) return ERROR_NOT_ENOUGH_MEMORY;
+    HANDLE h = open((const WCHAR *)new_w.c_str(), 0x40000000u /* GENERIC_WRITE */, 7, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return tt_get_last_error() == ERROR_FILE_NOT_FOUND ? 0 : tt_get_last_error();
+    close(h);
+    struct stat a, b;
+    bool same = old_w && !old_w->empty() && !stat(win_to_unix_u16(new_w).c_str(), &a) && !stat(win_to_unix_u16(*old_w).c_str(), &b) &&
+                a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    return same ? 32 /* ERROR_SHARING_VIOLATION */ : 0;
+}
+
 static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u16str *new_w,
                              ULONG apply_flags, patch_progress_cb_t cb, void *cb_ctx, bool test_only)
 {
@@ -4227,18 +4247,34 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
             return FALSE;
         }
     }
+    const bool writes = !test_only && new_w && !new_w->empty();
+    struct stat ps;   /* the patch: win26100 sweep191 q1440.patch.ApplyPatchToFileW.held_share_0.* */
+    if (!test_only && !stat(win_to_unix_u16(patch_w).c_str(), &ps) && tt_share_check(ps.st_dev, ps.st_ino, 1 /* FILE_READ_DATA */, 7)) {
+        tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
+        return FALSE;
+    }
+    if (DWORD e = writes ? patch_target_error(*new_w, old_w) : 0) {
+        tt_set_last_error(e);
+        return FALSE;
+    }
     uint8_t *out_ptr = nullptr;
     ULONG out_sz = 0;
-    DWORD err = apply_pa19_buffers(patch_data.data(), (ULONG)patch_data.size(),
+    DWORD err = writes && patch_data.empty() ? 487 /* ERROR_INVALID_ADDRESS (as recorded) */ :
+                apply_pa19_buffers(patch_data.data(), (ULONG)patch_data.size(),
                                    old_data.empty() ? nullptr : old_data.data(), (ULONG)old_data.size(),
                                    test_only ? nullptr : &out_ptr, 0, &out_sz, nullptr,
                                    apply_flags, cb, cb_ctx, test_only);
     if (err != ERROR_SUCCESS) {
+        /* the file to write is gone then (the same rows, and sweep191 for a damaged patch) */
+        if (writes && (err == ERR_PATCH_WRONG_FILE_ || err == ERR_PATCH_CORRUPT_ || err == 487)) {
+            auto del = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+            if (del && !del((const WCHAR *)new_w->c_str()) && tt_get_last_error() != ERROR_FILE_NOT_FOUND) err = tt_get_last_error();
+        }
         tt_set_last_error(err);
         return FALSE;
     }
     if (!test_only) {
-        if (!new_w || new_w->empty()) {
+        if (!writes) {
             if (out_ptr) {
                 if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
                     pVf(out_ptr, 0, 0x8000);
@@ -4246,16 +4282,13 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        std::string nu = win_to_unix_u16(*new_w);
-        errno = 0;
-        bool ok = !nu.empty() && tt_write_file_atomic(nu.c_str(), out_ptr, out_sz, 0644, true);
-        int werr = errno;
+        DWORD werr = tt_save_replace(win_to_unix_u16(*new_w).c_str(), out_ptr, out_sz);
         if (out_ptr) {
             if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
                 pVf(out_ptr, 0, 0x8000);
         }
-        if (!ok) {
-            tt_set_last_error((werr == ENOENT || werr == ENOTDIR) ? 3u /* ERROR_PATH_NOT_FOUND */ : ERROR_WRITE_FAULT_);
+        if (werr) {
+            tt_set_last_error(werr == 32 /* ERROR_SHARING_VIOLATION */ ? werr : ERROR_WRITE_FAULT_);
             return FALSE;
         }
     }

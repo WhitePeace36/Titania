@@ -626,15 +626,44 @@ static void pinfo_fast_checks(HANDLE p, sip_fn sip, qip_fn qip, const char *what
     v = 9; PFAST(what, qip(p, 39, &v, 4, NULL) == 0 && v == 5);
     PROCESS_POWER_THROTTLING_STATE pt; memset(&pt, 0xcc, sizeof pt);
     PFAST(what, qip(p, 77, &pt, sizeof pt, NULL) == 0 && pt.Version == 1 && pt.ControlMask == 0 && pt.StateMask == 0);
-    ULONG ls[2] = { 7, 7 }; PFAST(what, qip(p, 97, ls, 8, NULL) == 0 && ls[0] == 0 && ls[1] == 0);
+    ULONG ls[2] = { 7, 7 }; PFAST(what, qip(p, 97, ls, 8, NULL) == (LONG)0xC000000D && ls[0] == 7 && ls[1] == 7);   /* (its own process only) */
     /* sets: hints succeed (nothing to keep), the others ACCESS_DENIED, the priority class renices */
     v = 1; PFAST(what, sip(p, 39, &v, 4) == 0);
-    ULONG cl[2] = { 1, 0 }; PFAST(what, sip(p, 97, cl, 8) == 0);
+    ULONG cl[2] = { 1, 0 }; PFAST(what, sip(p, 97, cl, 8) == (LONG)0xC000000D);
     SetLastError(0); PFAST(what, !SetProcessAffinityMask(p, osm) && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0); PFAST(what, !SetProcessPriorityBoost(p, TRUE) && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0); PFAST(what, !SetProcessWorkingSetSize(p, 1 << 20, 4 << 20) && GetLastError() == ERROR_ACCESS_DENIED);
     v = 1; PFAST(what, sip(p, 33, &v, 4) == (LONG)0xC0000022);
     if (set_class) PFAST(what, SetPriorityClass(p, NORMAL_PRIORITY_CLASS));
+}
+/* a child suspended as a whole (NtSuspendProcess): its settings are read and set as those of a running one (recorded on
+ * Windows 11 10.0.26100, own-tests run, x64 and x86; the defaults and ACCESS_DENIED came from the SIGSTOP this used to
+ * be). pt0: its throttling state read before the stop; the other values are what process_info_tests set */
+static void pinfo_suspended_checks(HANDLE p, sip_fn sip, qip_fn qip, const PROCESS_POWER_THROTTLING_STATE *pt0)
+{
+    const char *what = "stopped";
+    DWORD_PTR opm, osm, pm = 0, sm = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &opm, &osm);
+    PFAST(what, GetPriorityClass(p) == IDLE_PRIORITY_CLASS);
+    PFAST(what, GetProcessAffinityMask(p, &pm, &sm) && sm == osm && pm == osm);
+    BOOL b = 7; PFAST(what, GetProcessPriorityBoost(p, &b) && b == FALSE);
+    SIZE_T mn = 0, mx = 0; DWORD fl = 0;
+    PFAST(what, GetProcessWorkingSetSizeEx(p, &mn, &mx, &fl) && mn == 2 << 20 && mx == 4 << 20);
+    BYTE pc[2] = { 9, 9 }; SetLastError(0xdead);
+    PFAST(what, qip(p, 18, pc, 2, NULL) == 0 && pc[0] == 0 && pc[1] == 1 && GetLastError() == 0xdead);
+    ULONG v = 9; PFAST(what, qip(p, 22, &v, 4, NULL) == 0 && v == 0);
+    v = 9; PFAST(what, qip(p, 33, &v, 4, NULL) == 0 && v == 1);
+    v = 9; PFAST(what, qip(p, 39, &v, 4, NULL) == 0 && v == 1);
+    PROCESS_POWER_THROTTLING_STATE pt; memset(&pt, 0xcc, sizeof pt);
+    PFAST(what, qip(p, 77, &pt, sizeof pt, NULL) == 0 && pt.Version == 1 && pt.ControlMask != 0 && !memcmp(&pt, pt0, sizeof pt));
+    ULONG ls[2] = { 7, 7 }; PFAST(what, qip(p, 97, ls, 8, NULL) == (LONG)0xC000000D && ls[0] == 7 && ls[1] == 7);
+    v = 1; PFAST(what, sip(p, 39, &v, 4) == 0);
+    ULONG cl[2] = { 1, 0 }; PFAST(what, sip(p, 97, cl, 8) == (LONG)0xC000000D);
+    PFAST(what, SetProcessAffinityMask(p, osm));
+    PFAST(what, SetProcessPriorityBoost(p, TRUE));
+    PFAST(what, SetProcessWorkingSetSize(p, 1 << 20, 4 << 20));
+    v = 1; PFAST(what, sip(p, 33, &v, 4) == 0);
+    PFAST(what, SetPriorityClass(p, NORMAL_PRIORITY_CLASS));
 }
 /* the target's own check (review 248 L1): REALTIME and I/O priority high from a sender below high integrity are refused
  * there (SeIncreaseBasePriorityPrivilege belongs to an elevated token), even when the sender says it holds the privilege.
@@ -661,7 +690,8 @@ static int pinfo_il_child(DWORD pid)
 /* a live target whose one broker listener is busy (run with TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=400, which the
  * child inherits: each request waits 400 ms there): its settings are still set and read back (review 248 R-M1: the
  * caller gave up after 200 ms and the target dropped the late request; SetPriorityClass reported TRUE all the same).
- * Stopped, it is still answered at once (not asked) */
+ * Suspended as a whole it is still answered, with its own values, and at once (300 ms each: Windows needs no help of the
+ * target for them) */
 static int pinfo_busy_tests(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -689,15 +719,73 @@ static int pinfo_busy_tests(void)
     v = 1; PCHECK(sip(c, 33, &v, 4) == 0);
     v = 9; PCHECK(qip(c, 33, &v, 4, NULL) == 0 && v == 1);
     if (nsus && nres && nsus(c) == 0) {
-        PFAST("busy, stopped", GetPriorityClass(c) == NORMAL_PRIORITY_CLASS);
-        SetLastError(0); PFAST("busy, stopped", !SetProcessPriorityBoost(c, FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
+        PFAST("busy, stopped", GetPriorityClass(c) == HIGH_PRIORITY_CLASS);
+        PFAST("busy, stopped", SetProcessPriorityBoost(c, FALSE));
         v = 1; PFAST("busy, stopped", sip(c, 39, &v, 4) == 0);
         PCHECK(nres(c) == 0);
-        PCHECK(GetPriorityClass(c) == HIGH_PRIORITY_CLASS && GetProcessPriorityBoost(c, &b) && b);
+        PCHECK(GetPriorityClass(c) == HIGH_PRIORITY_CLASS && GetProcessPriorityBoost(c, &b) && !b);
     } else PCHECK(0);
     TerminateProcess(c, 0); WaitForSingleObject(c, 5000);
     CloseHandle(pi.hThread); CloseHandle(c);
     printf("%s\n", pfails ? "PINFO BUSY FAIL" : "PINFO BUSY OK");
+    return pfails ? 1 : 0;
+}
+/* a child stopped from Linux (SIGSTOP, job control, a debugger): nothing in it runs, its broker neither, and what needs it
+ * fails soon (review 248 H1). tests/run_tests.sh sends the signals our STOPME and CONTME lines ask for */
+static char linux_state(DWORD pid)
+{
+    char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pid);
+    FILE *f = fopen(path, "r"); if (!f) return 0;
+    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    fclose(f);
+    char *q = strrchr(buf, ')');
+    return q && q[1] ? q[2] : 0;
+}
+#define PSOON(c) do { ULONGLONG t0_ = GetTickCount64(); SetLastError(0); PCHECK(c); PCHECK(GetTickCount64() - t0_ < 2000); } while (0)
+static int linux_stopped_tests(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    sip_fn sip = (sip_fn)GetProcAddress(nt, "NtSetInformationProcess");
+    qip_fn qip = (qip_fn)GetProcAddress(nt, "NtQueryInformationProcess");
+    LONG (WINAPI *nsus)(HANDLE) = (void *)GetProcAddress(nt, "NtSuspendProcess");
+    char exe[MAX_PATH], cmd[MAX_PATH + 8];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\"", exe);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    PCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    HANDLE c = pi.hProcess;
+    if (!c) return 1;
+    DWORD *a = VirtualAllocEx(c, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), v = 0x12345678, r = 0; SIZE_T n = 0;
+    HANDLE d = NULL; DWORD handles = 0, now = 1;
+    PCHECK(a != NULL && GetProcessHandleCount(c, &handles));
+    printf("STOPME %lu\n", pi.dwProcessId); fflush(stdout);
+    for (int i = 0; i < 30000 && linux_state(pi.dwProcessId) != 'T'; i++) Sleep(1);
+    PCHECK(linux_state(pi.dwProcessId) == 'T');
+    pinfo_fast_checks(c, sip, qip, "stopped from Linux", 1);
+    PSOON(!VirtualAllocEx(c, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) && GetLastError() == ERROR_ACCESS_DENIED);
+    PSOON(!CreateRemoteThread(c, NULL, 0, (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetCurrentProcessId"), NULL, 0, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    PSOON(nsus(c) == (LONG)0xC0000022);
+    PSOON(!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), c, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    PSOON(WriteProcessMemory(c, a, &v, 4, &n) && n == 4);
+    PSOON(ReadProcessMemory(c, a, &r, 4, &n) && n == 4 && r == v);
+    printf("CONTME %lu\n", pi.dwProcessId); fflush(stdout);
+    for (int i = 0; i < 30000 && linux_state(pi.dwProcessId) == 'T'; i++) Sleep(1);
+    PCHECK(linux_state(pi.dwProcessId) != 'T');
+    /* what could not be set is not set late */
+    BOOL b = 7; SIZE_T mn = 0, mx = 0; ULONG u = 9;
+    PCHECK(GetPriorityClass(c) == NORMAL_PRIORITY_CLASS);
+    PCHECK(GetProcessPriorityBoost(c, &b) && !b);
+    PCHECK(GetProcessWorkingSetSize(c, &mn, &mx) && mn == 200 * 1024 && mx == 1380 * 1024);
+    PCHECK(qip(c, 33, &u, 4, NULL) == 0 && u == 2);
+    u = 9; PCHECK(qip(c, 39, &u, 4, NULL) == 0 && u == 5);
+    PCHECK(SetProcessPriorityBoost(c, TRUE) && GetProcessPriorityBoost(c, &b) && b);   /* reached again */
+    /* bug: the NtSuspendProcess and the DuplicateHandle that had failed were done now */
+    PCHECK(SuspendThread(pi.hThread) == 1 && ResumeThread(pi.hThread) == 2);
+    PCHECK(GetProcessHandleCount(c, &now) && now == handles);
+    PCHECK(ResumeThread(pi.hThread) == 1);
+    TerminateProcess(c, 0); WaitForSingleObject(c, 5000);
+    CloseHandle(pi.hThread); CloseHandle(c);
+    printf("%s\n", pfails ? "LINUX STOPPED FAIL" : "LINUX STOPPED OK");
     return pfails ? 1 : 0;
 }
 static int process_info_tests(void)
@@ -867,8 +955,8 @@ static int process_info_tests(void)
         cpt.ControlMask = 2; PCHECK(sip(child, 77, &cpt, sizeof cpt) == (LONG)0xC000000D);
         memset(&cpt, 0xcc, sizeof cpt);
         PCHECK(qip(self, 77, &cpt, sizeof cpt, NULL) == 0 && cpt.ControlMask == 0 && cpt.StateMask == 0);
-        ULONG cl[2] = { 1, 0 }; PCHECK(sip(child, 97, cl, 8) == 0);
-        cl[0] = 7; cl[1] = 7; PCHECK(qip(child, 97, cl, 8, NULL) == 0 && cl[0] == 1 && cl[1] == 0);
+        ULONG cl[2] = { 1, 0 }; PCHECK(sip(child, 97, cl, 8) == (LONG)0xC000000D);   /* leap seconds: its own process only */
+        cl[0] = 7; cl[1] = 7; PCHECK(qip(child, 97, cl, 8, NULL) == (LONG)0xC000000D && cl[0] == 7 && cl[1] == 7);
         cl[0] = 2; PCHECK(sip(child, 97, cl, 8) == (LONG)0xC000000D);
         cl[0] = 7; PCHECK(qip(self, 97, cl, 8, NULL) == 0 && cl[0] == 0);
         /* priority class, affinity, priority boost, I/O priority, working-set limits */
@@ -932,18 +1020,19 @@ static int process_info_tests(void)
         SetLastError(0); PCHECK(!GetProcessPriorityBoost(syn, &boost) && GetLastError() == ERROR_ACCESS_DENIED);
         SetLastError(0); PCHECK(!GetProcessAffinityMask(syn, &cpm, &csm) && GetLastError() == ERROR_ACCESS_DENIED);
         CloseHandle(lim); CloseHandle(quota); CloseHandle(syn);
-        /* stopped as a whole (NtSuspendProcess, SIGSTOP): its broker cannot answer, the calls do not wait for it (review
-         * 248 H1); what they could not set is not set late once it runs again */
+        /* suspended as a whole (NtSuspendProcess): settings are read and set all the same, and stay (Windows 11
+         * 10.0.26100: class 0x20, boost 1, minimum 0x100000 after the resume) */
         LONG (WINAPI *nsus)(HANDLE) = (void *)GetProcAddress(nt, "NtSuspendProcess");
         LONG (WINAPI *nres)(HANDLE) = (void *)GetProcAddress(nt, "NtResumeProcess");
         PCHECK(nsus && nres);
+        PCHECK(qip(child, 77, &cpt, sizeof cpt, NULL) == 0);
         if (nsus && nres && nsus(child) == 0) {
-            pinfo_fast_checks(child, sip, qip, "stopped", 1);
+            pinfo_suspended_checks(child, sip, qip, &cpt);
             PCHECK(nres(child) == 0);
-            PCHECK(GetPriorityClass(child) == IDLE_PRIORITY_CLASS);
-            PCHECK(GetProcessPriorityBoost(child, &boost) && !boost);
+            PCHECK(GetPriorityClass(child) == NORMAL_PRIORITY_CLASS);
+            PCHECK(GetProcessPriorityBoost(child, &boost) && boost);
             v = 9; PCHECK(qip(child, 39, &v, 4, NULL) == 0 && v == 1);
-            PCHECK(GetProcessWorkingSetSize(child, &wmn, &wmx) && wmn == 2 << 20 && wmx == 4 << 20);
+            PCHECK(GetProcessWorkingSetSize(child, &wmn, &wmx) && wmn == 1 << 20 && wmx == 4 << 20);
         }
         /* mitigations and debug flags of another process: not set, read as none */
         ULONG cm[2] = { 6, 1 };
@@ -1722,6 +1811,7 @@ static int topic438_thread_parity_tests(void)
 }
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "pinfo-busy")) return pinfo_busy_tests();
+    if (argc > 1 && !strcmp(argv[1], "linux-stopped")) return linux_stopped_tests();
     if (argc > 2 && !strcmp(argv[1], "pinfo-il")) return pinfo_il_child((DWORD)strtoul(argv[2], NULL, 10));
     int sus_ok = suspend_tests() & tls_free_tests() & thread_description_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();

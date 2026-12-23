@@ -941,7 +941,7 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
     }
     if (r) { delete d; return r; }
     if (p) {   /* a parameter block that cannot take the ID raises its exception here, before there is a window */
-        tt_unwind_entry on_unwind(d, [](void *x) { delete (Device *)x; });
+        tt_unwind_entry on_unwind(d, [](void *x) { if (!tt_unwind_ending) delete (Device *)x; });
         *(volatile UINT *)&p->wDeviceID = p->wDeviceID;
     }
     if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && d->video_w > 0 && d->video_h > 0) {

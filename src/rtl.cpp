@@ -11,6 +11,7 @@
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "module_lookup.h"
+#include "proc_page.h"
 #include "com.h"
 #include "nls.h"
 #include <string>
@@ -1312,28 +1313,9 @@ static bool process_handle(HANDLE h)
 /* Working-set limits: Windows' defaults (200 KiB minimum, 1380 KiB maximum, no hard limits) until the process
  * sets its own; they read back. Linux has no per-process working set to size, and trimming (-1, -1) only moves
  * pages to the standby list on Windows, so nothing observable is left out. Another process's are kept there
- * (tt_ws_serve, through its handle broker; PROCESS_SET_QUOTA to set them, as on Windows); one that does not answer:
+ * (proc_page.h; PROCESS_SET_QUOTA to set them, as on Windows); one that does not answer:
  * ERROR_ACCESS_DENIED to set, the defaults. */
 static bool other_process(HANDLE h) { return h != (HANDLE)(LONG_PTR)-1 && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) != (DWORD)getpid(); }
-static SIZE_T ws_min = 200 * 1024, ws_max = 1380 * 1024;
-static DWORD ws_flags = 0x2 | 0x8;                                 /* QUOTA_LIMITS_HARDWS_MIN_DISABLE | _MAX_DISABLE */
-static pthread_mutex_t ws_lock = PTHREAD_MUTEX_INITIALIZER;
-/* d: uint64 minimum, maximum, uint32 flags (ntdll.cpp tt_process_info_serve; the broker's thread: no TEB); a set
- * is checked again (the caller checked it, and took a trim (-1, -1) as done) */
-LONG tt_ws_serve(bool set, uint8_t *d)
-{
-    uint64_t v[2]; uint32_t f; memcpy(v, d, 16); memcpy(&f, d + 16, 4);
-    if (set && ((f & ~0xFu) || (f & 3) == 3 || (f & 0xC) == 0xC || v[0] > v[1] || v[1] > (uint64_t)(SIZE_T)-1)) return (LONG)0xC000000D;
-    pthread_mutex_lock(&ws_lock);
-    if (set) {
-        ws_min = (SIZE_T)v[0]; ws_max = (SIZE_T)v[1];
-        if (f & 3) ws_flags = (ws_flags & ~3u) | (f & 3);
-        if (f & 0xC) ws_flags = (ws_flags & ~0xCu) | (f & 0xC);
-    } else { v[0] = ws_min; v[1] = ws_max; f = ws_flags; }
-    pthread_mutex_unlock(&ws_lock);
-    memcpy(d, v, 16); memcpy(d + 16, &f, 4);
-    return 0;
-}
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
 static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *mx, DWORD *flags)
 {
@@ -1343,7 +1325,7 @@ static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *m
     uint64_t v[2] = { 200 * 1024, 1380 * 1024 }; uint32_t f = 0x2 | 0x8;
     uint8_t d[24] = {};
     bool reached = true;
-    if (!other_process(h)) tt_ws_serve(false, d);
+    if (!other_process(h)) tt_proc_page_info(tt_proc_page_self(), false, 1, d, ~0u);
     else if (tt_process_info_remote(h, false, 1, d, &reached) || !reached) reached = false;
     if (reached) { memcpy(v, d, 16); memcpy(&f, d + 16, 4); }
     /* a 64-bit process's limits beyond what a 32-bit caller can hold: the most it can */
@@ -1360,7 +1342,7 @@ static WINAPI BOOL tt_SetProcessWorkingSetSizeEx(HANDLE h, SIZE_T mn, SIZE_T mx,
     if (trim) return TRUE;
     uint8_t d[24] = {}; uint64_t v[2] = { mn, mx }; uint32_t f = flags;
     memcpy(d, v, 16); memcpy(d + 16, &f, 4);
-    if (!other_process(h)) { tt_ws_serve(true, d); return TRUE; }
+    if (!other_process(h)) { tt_proc_page_info(tt_proc_page_self(), true, 1, d, ~0u); return TRUE; }
     bool reached; LONG st = tt_process_info_remote(h, true, 1, d, &reached);
     if (st) { tt_set_last_error(st == (LONG)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED); return FALSE; }
     return TRUE;
