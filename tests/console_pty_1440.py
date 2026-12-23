@@ -271,28 +271,37 @@ def jobs_case(name, arg):
     elif name == "busy":                       # another program that starts meanwhile finds the terminal as it was
         j = Job(run + ["busy"])
         check(j.said(b"@ready"), "it did not start")
-        changes, other, start = 0, False, time.monotonic()
-        while time.monotonic() < start + 0.7:
-            was, other = other, j.mode() != j.before
-            changes += other and not was
-        most = (time.monotonic() - start) / 0.009 + 2   # one in 10 ms of a clock that counts whole ms
-        check(changes <= most, "%d changes to another mode, not %d" % (changes, most))
+        since, stays, start = None, [0], time.monotonic()
+        while (now := time.monotonic()) < start + 0.7:
+            other = j.mode() != j.before
+            if other and since is None:
+                since = now
+            elif not other and since is not None:
+                stays.append(now - since)
+                since = None
+        if since is not None:
+            stays.append(now - since)
+        most = (now - start) / 0.009 + 2       # one in 10 ms of a clock that counts whole ms
+        check(len(stays) - 1 <= most, "%d changes to another mode, not %d" % (len(stays) - 1, most))
+        median = sorted(stays)[len(stays) // 2] * 1000
+        check(median < 0.2, "the other mode stays for %.3f ms" % median)
         check(j.finish(8) == 0, "it ended with %s" % j.code)
     elif name == "keys":                       # typed in the wait of a program that reads keys: each one once, and no echo
-        j = Job(run + ["keys"])
+        j = Job(run + ["keys", arg])
         check(j.said(b"go"), "it did not start")
         want = b""
-        for key, shown in ((b"a", b"[41:61]"), (b"\x7f", b"[8:8]"), (b"b", b"[42:62]"), (b"\x04", b"[44:4]"), (b"\x15", b"[55:15]"),
-                           (b"\x17", b"[57:17]"), (b"\x13", b"[53:13]"), (b"\x1b[A", b"[26:0]"), (b"q", b"[51:71]")):
+        for key, shown in ((b"\x7f", b"[8:8]"), (b"a", b"[41:61]"), (b"\x7f", b"[8:8]"), (b"b", b"[42:62]"), (b"\x04", b"[44:4]"),
+                           (b"\x15", b"[55:15]"), (b"\x17", b"[57:17]"), (b"\x13", b"[53:13]"), (b"\x1b[A", b"[26:0]"), (b"q", b"[51:71]")):
             want += shown + b"\n"
             if not check(j.until(lambda: j.mode()[4][termios.VSUSP] == b"\0" and not j.mode()[3] & (ECHO | ICANON), 3), "the terminal edits before %r" % key):
                 break
             os.write(j.fd, key)
-            if not check(j.said(shown, 3), "no %r" % key):
+            if not check(j.until(lambda: j.out.count(shown) == want.count(shown), 3), "no %r" % key):
                 break
         check(j.finish(8) == 0 and j.text().replace(b"\r\n", b"\n").endswith(b"go\n" + want), "it ended with %s, or an echo" % j.code)
-    elif name == "kill" and arg == "wait":     # SIGKILL in a wait: the user sees and edits what he types. (Ctrl+Z stays a character)
-        j = Job(run + ["idle", "cw"])
+    elif name == "kill" and arg == "wait":     # SIGKILL in a wait of a program that read a line before: the user sees
+        # and edits what he types. (Ctrl+Z stays a character)
+        j = Job(run + ["idle", "ct"])
         check(j.said(b"@ready"), "it did not start")
         time.sleep(0.1)
         os.kill(j.pid, signal.SIGKILL)
@@ -380,7 +389,7 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
-CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("reattach", ""), ("kill", "wait")]
+CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("reattach", ""), ("kill", "wait")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 

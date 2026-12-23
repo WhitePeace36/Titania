@@ -668,8 +668,9 @@ static int jobs(const char *what, const char *arg)
         CONSOLE_READCONSOLE_CONTROL c = { sizeof c, 0, 1u << 4, 0 };
         ask_later("wake");
         CHECK(ReadConsoleW(in, wb, 60, &n, &c) && n == 3 && !memcmp(wb, L"ab\4", 6));   /* at once, without Enter */
-    } else if (!strcmp(what, "idle")) {        /* looks at the input or waits for it, and reads nothing */
+    } else if (!strcmp(what, "idle")) {        /* looks at the input or waits for it, and reads nothing, or (d, t) one line before that */
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        if (arg[1] == 'd' || arg[1] == 't') { read_line("line"); FlushConsoleInputBuffer(in); }
         const char *name = *arg == 's' && arg[1] != 'd' ? "yes" : "ready";
         say("go\n", "");                      /* (the first output asks the terminal for the cursor position, 200 ms without an answer) */
         if (arg[1] == 'l') { look(); ask(name); Sleep(*arg == 'c' ? 3000 : 300); }
@@ -682,10 +683,11 @@ static int jobs(const char *what, const char *arg)
         say("go\n", "");
         ask("ready");
         for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1000;) look();
-    } else if (!strcmp(what, "keys")) {        /* waits, then reads the key */
+    } else if (!strcmp(what, "keys")) {        /* waits, then reads the key. The wait is its first call, or comes after a look, or after a line and a look */
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        if (*arg == 't') { read_line("line"); FlushConsoleInputBuffer(in); }
         say("go\n", "");
-        CHECK(GetNumberOfConsoleInputEvents(in, &n) && !n);
+        if (*arg) CHECK(GetNumberOfConsoleInputEvents(in, &n) && !n);
         for (WCHAR c = 0; c != 'q' && WaitForSingleObject(in, 5000) == WAIT_OBJECT_0 && ReadConsoleInputW(in, rec, 16, &n);)
             for (DWORD i = 0; i < n; i++) {
                 const KEY_EVENT_RECORD *k = &rec[i].Event.KeyEvent;
