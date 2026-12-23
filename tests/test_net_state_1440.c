@@ -33,6 +33,8 @@
 #include <afunix.h>
 #include <mswsock.h>
 #include <windows.h>
+#define PSAPI_VERSION 2   /* (QueryWorkingSetEx of kernel32) */
+#include <psapi.h>
 
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { int w_ = WSAGetLastError(); g_fail++; printf("FAIL line %d: %s (error %d): ", __LINE__, #c, w_); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
@@ -527,6 +529,15 @@ static void part_null(void)
 /* A receive into memory that cannot be written. MSG_PEEK, and a call that would have to wait: the whole buffer counts, 10014, and
  * everything goes on. Else only the bytes that wait count: 10014 for a datagram, which stays, the end of both sides for a stream.
  * Nothing is written into the good part, and a guard page always loses its guard; a datagram arrives then. */
+struct taker { SOCKET s; HANDLE in; char *b; int n, e; };
+static DWORD WINAPI taker_thread(void *arg)
+{
+    struct taker *t = arg;
+    SetEvent(t->in);
+    t->n = recv(t->s, t->b, 16, 0); t->e = t->n < 0 ? WSAGetLastError() : 0;
+    return 0;
+}
+static void CALLBACK set_event(ULONG_PTR e) { SetEvent((HANDLE)e); }
 static void part_rules(void)
 {
     static const char *const kn[] = { "TCP", "AF_UNIX", "UDP" }, *const mn[] = { "NOACCESS", "READONLY", "GUARD", "NULL", "4 bytes before NOACCESS", "enough room before READONLY" };
@@ -586,8 +597,14 @@ static void part_rules(void)
     FAILS(recv(c, pg, 0x1000, 0), WSAEFAULT);
     CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old), "VirtualProtect");
     CHECK(recv(c, pg, 0x1000, 0) == 3 && !memcmp(pg, "two", 3), "the datagram is lost, error %d", WSAGetLastError());
-    VirtualUnlock(pg, 0x1000);   /* takes the page out of the working set, the program can still use it */
-    CHECK(send(s, "six", 3, 0) == 3 && recv(c, pg, 0x1000, 0) == 3 && !memcmp(pg, "six", 3), "page not in the working set: error %d", WSAGetLastError());
+    VirtualFree(pg, 0, MEM_RELEASE);
+    /* a datagram runs from a page of the working set into one that is not there, though the program may use it */
+    static char big[0x1800]; memset(big, 'x', sizeof big);
+    pg = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); pg[0] = pg[0x1000] = 1;
+    CHECK(VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &old) && VirtualProtect(pg + 0x1000, 0x1000, PAGE_READWRITE, &old), "VirtualProtect");
+    PSAPI_WORKING_SET_EX_INFORMATION ws[2] = { { pg }, { pg + 0x1000 } };
+    CHECK(QueryWorkingSetEx(GetCurrentProcess(), ws, sizeof ws) && ws[0].VirtualAttributes.Valid && !ws[1].VirtualAttributes.Valid, "only the second page is out of the working set");
+    CHECK(send(s, big, sizeof big, 0) == sizeof big && recv(c, pg, 0x2000, 0) == sizeof big && !memcmp(pg, big, sizeof big), "page not in the working set: error %d", WSAGetLastError());
     closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
     /* an address where nothing is, the same rules (only NULL is recorded) */
     char *none = (char *)0x100; DWORD ms = 20;
@@ -597,23 +614,35 @@ static void part_rules(void)
     FAILS(recv(c, none, 8, MSG_PEEK), WSAEFAULT);
     FAILS(recv(c, none, 8, 0), WSAECONNABORTED);
     closesocket(c); closesocket(s);
-    /* The page of a pending receive goes away before the data comes: the connection lives and no byte is lost. (Whether the receive
-     * itself takes the data, because Windows locks its pages, or ends with 10014 is not recorded: NETST-20.) */
-    for (int k = 0; k < 3; k++) {
-        char all[16] = ""; WSAEVENT ev = WSACreateEvent(); int n; u_long nb = 1;
-        pg = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); memset(&ov, 0, sizeof ov); ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    /* The page of a receive that waits (a WSARecv with OVERLAPPED, a recv in another thread) goes away before the data comes: the
+     * connection lives and no byte is lost. (Whether the receive itself takes the data, because Windows locks its pages, or ends with
+     * 10014 is not recorded: NETST-20.) */
+    for (int way = 0; way < 2; way++) for (int k = 0; k < 3; k++) {
+        char all[16] = "", what[32]; WSAEVENT ev = WSACreateEvent(); int n; u_long nb = 1; static struct taker tk; HANDLE t = NULL;
+        sprintf(what, "%s %s", kn[k], way ? "recv" : "WSARecv");
+        pg = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); memset(&ov, 0, sizeof ov); ov.hEvent = CreateEventW(NULL, way == 0, FALSE, NULL);
         if (k == 0) tcp_pair(&c, &s); else if (k == 1) unix_pair(&c, &s); else udp_pair(&c, &s);
-        CHECK(!WSAEventSelect(c, ev, FD_READ | FD_CLOSE), "WSAEventSelect");
-        FAILS(WSARecv(c, &(WSABUF){ 16, pg }, 1, NULL, &fl, &ov, NULL), WSA_IO_PENDING);
-        CHECK(VirtualProtect(pg, 0x1000, PAGE_NOACCESS, &old) && send(s, "0123456789", 10, 0) == 10, "%s: send", kn[k]);
-        CHECK(!WaitForSingleObject(ov.hEvent, 3000), "%s: the receive ends", kn[k]);
-        BOOL took = WSAGetOverlappedResult(c, &ov, &got, FALSE, &fl); int e = took ? 0 : WSAGetLastError();
+        if (way) {
+            tk = (struct taker){ c, ov.hEvent, pg };
+            t = CreateThread(NULL, 0, taker_thread, &tk, 0, NULL);
+            /* the APC runs only inside the wait of the recv; then a moment to sleep again */
+            CHECK(!WaitForSingleObject(ov.hEvent, 3000) && QueueUserAPC(set_event, t, (ULONG_PTR)ov.hEvent) && !WaitForSingleObject(ov.hEvent, 3000), "%s: it waits", what);
+            Sleep(10);
+        } else {
+            CHECK(!WSAEventSelect(c, ev, FD_READ | FD_CLOSE), "WSAEventSelect");
+            FAILS(WSARecv(c, &(WSABUF){ 16, pg }, 1, NULL, &fl, &ov, NULL), WSA_IO_PENDING);
+        }
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_NOACCESS, &old) && send(s, "0123456789", 10, 0) == 10, "%s: send", what);
+        CHECK(!WaitForSingleObject(way ? t : ov.hEvent, 3000), "%s: the receive ends", what);
+        BOOL took = way ? tk.n >= 0 : WSAGetOverlappedResult(c, &ov, &got, FALSE, &fl); int e = took ? 0 : way ? tk.e : WSAGetLastError();
+        if (way) got = tk.n;
         VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old);
         if (took) memcpy(all, pg, n = (int)min(got, 16)); else { ioctlsocket(c, FIONBIO, &nb); n = recv(c, all, sizeof all, 0); }
-        CHECK((took || e == WSAEFAULT) && n == 10 && !memcmp(all, "0123456789", 10), "%s, page gone: error %d, then %d bytes, error %d", kn[k], e, n, WSAGetLastError());
-        CHECK(send(s, "again", 5, 0) == 5, "%s: the peer sends", kn[k]); queued(c, 5);
+        CHECK((took || e == WSAEFAULT) && n == 10 && !memcmp(all, "0123456789", 10), "%s, page gone: error %d, then %d bytes, error %d", what, e, n, WSAGetLastError());
+        CHECK(send(s, "again", 5, 0) == 5, "%s: the peer sends", what); queued(c, 5);
         n = recv(c, all, sizeof all, 0); int back = k < 2 ? send(c, "back", 4, 0) : 4;
-        CHECK(n == 5 && back == 4, "%s goes on: %d, own send %d, error %d", kn[k], n, back, WSAGetLastError());
+        CHECK(n == 5 && back == 4, "%s goes on: %d, own send %d, error %d", what, n, back, WSAGetLastError());
+        if (t) CloseHandle(t);
         WSACloseEvent(ev); CloseHandle(ov.hEvent); closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
     }
 }

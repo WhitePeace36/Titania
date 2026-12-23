@@ -242,12 +242,11 @@ static inline bool may_wait(const msghdr *m)
     uintptr_t bad = first_bad(m, iov_total(m), false);
     return bad == ALL_GOOD || on_own_stack(bad);
 }
-static __thread bool on_reactor_thread;
 /* A receive into a buffer that cannot be written everywhere (Win11 26100 x64 and x86: sweep216 badpage_*, partial.*, for TCP, AF_UNIX
  * and UDP). MSG_PEEK wants the whole buffer: 10014. Else only the pages that the waiting bytes need count, and nothing is written
  * when one is bad: 10014 for a datagram, which stays (a guard page takes it), and the end of a stream, 10053 here and in every
- * later call, a reset for the peer. A queued receive whose page went away meanwhile (the reactor) ends alone: Windows looked at the
- * pages when the call began. EAGAIN: nothing waits (may_wait). */
+ * later call, a reset for the peer. That is for the start of a call (at_once): a receive that waited or was queued, and whose page went
+ * away meanwhile, ends alone with 10014, the data stays; so does one with MSG_WAITALL (not recorded). EAGAIN: nothing waits (may_wait). */
 static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
     bool stream = s->type == SOCK_STREAM, look = flags & MSG_PEEK;
@@ -263,7 +262,7 @@ static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int f
             if (k <= seen) { errno = EFAULT; return -1; }   /* they were writable, and still the host cannot: no endless loop */
             seen = k;
             if (uintptr_t bad = first_bad(m, std::min((size_t)k, total), !stream); bad != ALL_GOOD) {
-                if (!stream || on_reactor_thread || on_own_stack(bad)) { errno = EFAULT; return -1; }
+                if (!stream || !at_once || on_own_stack(bad)) { errno = EFAULT; return -1; }
                 if (!locked) pthread_mutex_lock(&s->m);
                 tt_ws2::abort_conn_locked(s, fd);
                 if (!locked) pthread_mutex_unlock(&s->m);
@@ -761,6 +760,7 @@ int tt_ws2::status_wsa(DWORD st)
 int tt_ws2::ep_fd = -1, tt_ws2::ep_wake = -1, tt_ws2::nt_fd = -1;
 static int et_fd = -1;
 static void ev_et_drain();
+static __thread bool on_reactor_thread;
 static pthread_mutex_t rel_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_object *> rel_list;   /* references dropped by the reactor after its current batch */
 static uint32_t rel_pending;                /* atomic gate: 1 while rel_list is non-empty */
