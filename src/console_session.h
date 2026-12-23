@@ -1,6 +1,7 @@
 #pragma once
 #include "titania.h"
 #include <stdint.h>
+#include <termios.h>
 
 /* Shared-memory console session + ConDrv custom object kinds.
  * Shared via memfd across inherited CUI children, AttachConsole(pid), and DuplicateHandle. */
@@ -17,6 +18,17 @@ static constexpr size_t TT_CONSOLE_SHM_MAXPIDS = 64u;
 struct tt_console_cell { WCHAR ch; WORD attr; };
 static_assert(sizeof(tt_console_cell) == 4, "console cell");
 
+/* the terminal on stdin, which the console's processes share (console_tty.cpp) */
+struct tt_console_tty {
+    alignas(8) uint64_t claims[TT_CONSOLE_SHM_MAXPIDS];   /* atomic: pid << 32 | TT_TTY_* of a process that uses it */
+    uint32_t lock;             /* atomic: pid of the process that changes the rest */
+    uint32_t ours;             /* it has a mode of the console, not the user's */
+    uint32_t edited, typed;    /* atomic: bytes it held when it went to raw mode, and when it left that: the others are not shown yet */
+    struct termios user;       /* its mode before the first change */
+};
+/* the strongest one sets the mode. LOOK is a moment, ASK waits for the terminal's own answer: they read no program's input */
+enum : uint32_t { TT_TTY_NONE, TT_TTY_LOOK, TT_TTY_WATCH, TT_TTY_ASK, TT_TTY_KEYS, TT_TTY_LINE };
+
 struct tt_console_shm {
     uint32_t magic;
     uint32_t orphaned;         /* atomic: 1 once owner allocates a new console (old handles signaled) */
@@ -31,7 +43,8 @@ struct tt_console_shm {
     uint32_t in_cp, out_cp;
     uint32_t colors[16];
     uint32_t pids[TT_CONSOLE_SHM_MAXPIDS];
-    tt_console_cell cells[TT_CONSOLE_SHM_CELLS];
+    tt_console_tty tty;
+    tt_console_cell cells[TT_CONSOLE_SHM_CELLS];   /* (last: console_tty.cpp maps what is before them) */
 };
 
 struct tt_console_sess {
@@ -53,6 +66,17 @@ bool tt_console_sess_has_window(void);
 bool tt_console_input_mode_io(DWORD *get, const DWORD *set);
 bool tt_console_cp_io(bool output, UINT *get, const UINT *set);
 
+/* console_tty.cpp */
+void tt_tty_bind(int fd);
+bool tt_tty_bound(void);
+bool tt_tty_fg(void);
+void tt_tty_signals(void);
+bool tt_tty_claim(uint32_t what);
+bool tt_tty_others(void);
+size_t tt_tty_took(size_t n);
+void tt_tty_mode_changed(void);
+void tt_console_exit(void);
+
 /* ConDrv + cross-process handle export/import (implemented in console_output.cpp) */
 HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access);
 int tt_console_obj_export_fd(const tt_object *o);         /* dup'd shm fd or -1 */
@@ -63,6 +87,8 @@ bool tt_console_is_any_handle(HANDLE h);                  /* true for CIB/CSB/CO
  * only clears it. No lock held. Returns ok */
 BOOL tt_console_report(DWORD *count, DWORD v, BOOL ok);
 extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o);
+bool tt_console_input_ready(void);                        /* the terminal holds input that nobody reads */
+bool tt_console_is_object(const tt_object *o);            /* an input or screen buffer without a terminal */
 
 /* Helpers in console_input.cpp / kernel32.cpp / kernel32_more.cpp / hbroker.cpp / spawn.cpp */
 void tt_console_input_clear(void);

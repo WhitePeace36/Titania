@@ -895,6 +895,7 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 int tt_exit_signal;   /* the console control default handler: end by this signal after the cleanup */
 static void exit_by_signal(void)   /* async-signal-safe (the shutdown watchdog) */
 {
+    { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
     int sig = __atomic_load_n(&tt_exit_signal, __ATOMIC_ACQUIRE);
     struct sigaction old;
     /* a signal the parent made us ignore (nohup) was never replaced: keep it, the caller's _exit follows */
@@ -1397,6 +1398,7 @@ static DWORD terminate_for_peer(tt_thread *t, DWORD code)
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
     terminate_thread(t, code);
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
+        { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
         if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) kill(getpid(), SIGKILL);
         for (;;) pause();
     }

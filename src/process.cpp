@@ -2711,6 +2711,7 @@ static void sigterm_debug_init(void)
         if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
             struct sigaction sa = {};
             sa.sa_sigaction = tt_sig_entry<[](int, siginfo_t *, void *) {
+                { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
                 if (!tt_debug_signal_dump(SIGTERM)) {
                     struct sigaction dfl = {};
                     dfl.sa_handler = SIG_DFL;

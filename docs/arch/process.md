@@ -298,9 +298,16 @@ programs is converted from/to the console code pages.
 
 **Console input** (`src/console_input.cpp`). One queue of records serves `ReadConsoleInput`, `ReadConsole`, `ReadFile`,
 `_getch` and waits on the handle. Whatever arrives (typed keys, `WriteConsoleInput`) is handed to the oldest waiting read
-inside the call that brought it, as conhost does, so a later read never gets in first. Only one thread reads the terminal at
-a time: a waiting read, or for a pending `WaitForSingleObject` the watch thread, in raw mode only while it waits. What a read
-leaves over stays for the next one: the rest of a line, and the rest of the bytes of a character that did not fit (`mb_rem`).
+inside the call that brought it, as conhost does, so a later read never gets in first. Only one thread of a process reads the
+terminal at a time. A pending `WaitForSingleObject` reads nothing: the watch thread only looks whether something is there,
+because the input may be for another process of the console. What a read leaves over stays for the next one: the rest of a
+line, and the rest of the bytes of a character that did not fit (`mb_rem`).
+
+**The terminal's mode** (`src/console_tty.cpp`) belongs to all processes of the console. Each one notes in the console's shared
+memory what it does with the terminal (line read, key read, wait), and the mode follows from these notes and `SetConsoleMode`;
+no process restores what it found. The last process puts the user's mode back, and so does every end by a signal or a crash,
+`SIGTSTP` before it stops, and the process a job control shell waits for. `SIGCONT` sets the console's mode again. Which
+descriptor a console handle has (0 input, 1 and 2 output) is its role; a child's inherited handle keeps it.
 
 ## Structured exception handling (`src/seh.cpp`, `src/seh_asm.S`)
 

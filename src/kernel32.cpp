@@ -1161,7 +1161,7 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
      * output ENABLE_PROCESSED_OUTPUT..ENABLE_LVB_GRID_WORLDWIDE */
     if (m & (k == 'i' ? ~0x3FFu : ~0x1Fu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
-    if (k == 'i') { console_input_mode = m; tt_console_input_mode_io(nullptr, &m); }
+    if (k == 'i') { console_input_mode = m; tt_console_input_mode_io(nullptr, &m); tt_tty_mode_changed(); }
     else { console_output_mode = m; tt_console_buffer_mode(h, nullptr, &m); }
     return TRUE;
 }

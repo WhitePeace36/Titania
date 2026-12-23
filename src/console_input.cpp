@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "console_session.h"
 #include "kbdlayout.h"
+#include "nt_io.h"
 #include "util/guest_probe.h"
 #include "util/mb_tail.h"
 #include "util/poll_eintr.h"
@@ -35,6 +36,7 @@
 
 extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' output, 0 not a console */
 extern DWORD tt_console_input_mode(void);
+extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);   /* kernel32.cpp */
 extern bool tt_console_attached(void);
 extern void tt_obj_wake(tt_object *o);         /* sync.cpp */
 
@@ -111,7 +113,8 @@ void wake_waited()
         tt_object_release(o);
     }
 }
-/* A wait cannot read the terminal itself: while one is open and nobody reads, a thread does (watch_main). */
+/* A wait does not see the terminal itself: while one is open and nobody reads, a thread looks at it (watch_main). */
+uint32_t ready;                                /* atomic: the terminal holds input that nobody reads; a wait is over, the input stays there */
 int watch_efd = -1;
 void *watch_main(void *);
 void watch_start()
@@ -127,7 +130,12 @@ void watch_kick() { int fd = __atomic_load_n(&watch_efd, __ATOMIC_ACQUIRE); if (
 void flush_echo();
 class QueueLock {
 public:
-    QueueLock() { pthread_mutex_lock(&qlock); }
+    QueueLock()
+    {
+        if (!tt_tty_bound() && !headless())    /* the processes share the terminal's mode through the console's memory */
+            if (tt_console_sess *s = tt_console_sess_current()) tt_console_sess_release(s);
+        pthread_mutex_lock(&qlock);
+    }
     ~QueueLock()
     {
         const bool w = wake_due;
@@ -406,12 +414,16 @@ void parse_pending(bool flush_escape)
         if (c == 0) { push_key(0x20, 0x39, 0, LEFT_CTRL); i++; continue; }   /* Ctrl+Space */
         if (c < 0x20) { keydef k = key_of('a' + c - 1); push_key(k.vk, k.scan, (WCHAR)c, LEFT_CTRL); i++; continue; }
         if (c < 0x80) { keydef k = key_of(c); push_key(k.vk, k.scan, (WCHAR)c, k.shift ? SHIFT : 0); i++; continue; }
-        /* UTF-8 */
-        int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-        if (i + (size_t)len > pending.size()) break;
-        WCHAR w[2]; int n = tt_utf8_to_utf16(pending.data() + i, len, w, 2);
+        /* UTF-8. A byte that is none is a replacement character alone: the keys after it stay (bug: they were its rest) */
+        const size_t len = c < 0xC2 || c >= 0xF5 ? 0 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+        size_t have = 1;
+        while (have < len && i + have < pending.size() && ((unsigned char)pending[i + have] & 0xC0) == 0x80) have++;
+        if (have < len && i + have == pending.size()) break;
+        WCHAR w[2] = { 0xFFFD };
+        const int n = have == len ? tt_utf8_to_utf16(pending.data() + i, (int)len, w, 2) : 0;
+        if (n <= 0) { push_key(0, 0, 0xFFFD, 0); i++; continue; }
         for (int k = 0; k < n; k++) push_key(0, 0, w[k], 0);
-        i += (size_t)len;
+        i += len;
     }
     pending.erase(0, i);
 }
@@ -437,20 +449,18 @@ void take_pending_text(bool line)
     for (WCHAR c : w) queue.push_back(char_record(line && c == '\n' ? (WCHAR)'\r' : c, line ? SHOWN : 0));
     pending.erase(0, end);
 }
-void on_winch(int, siginfo_t *, void *)
+}   /* namespace */
+void tt_console_input_signal(void)             /* async-signal-safe */
 {
     int saved = errno;
-    resized = 1;
+    resized = 1;                               /* (also after SIGCONT: no SIGWINCH came in the background) */
     int fd = __atomic_load_n(&wake_efd, __ATOMIC_ACQUIRE);
-    if (fd >= 0) {
-        uint64_t one = 1;
-        ssize_t r;
-        do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
-        (void)r;
-    }
+    if (fd >= 0) efd_signal(fd);
     watch_kick();
     errno = saved;
 }
+namespace {
+void on_winch(int, siginfo_t *, void *) { tt_console_input_signal(); }
 void ensure_winch()
 {
     static bool done;
@@ -459,7 +469,7 @@ void ensure_winch()
     sa.sa_sigaction = tt_sig_entry<on_winch>;
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigaction(SIGWINCH, &sa, nullptr);
-    sigaction(SIGCONT, &sa, nullptr);          /* fg: a wait that left the terminal alone in the background may read it now */
+    tt_tty_signals();                          /* fg: a wait that left the terminal alone in the background may read it now */
 }
 void window_event_if_resized()
 {
@@ -473,33 +483,10 @@ void window_event_if_resized()
     r.Event.Size.X = (short)ws.ws_col; r.Event.Size.Y = (short)ws.ws_row;
     queue.push_back(r);
 }
-/* The terminal's mode while its one reader (fd0_busy) reads: raw for events (canonical input holds keys until Enter). A line
- * is left to the terminal, which edits it; there the console's own echo and Ctrl+C modes count. */
-struct termios tty_saved;
-bool tty_changed;                              /* atomic: tty_saved has to come back (tt_console_exit) */
+/* this process's one use of the terminal: a read, watch_main or console_output.cpp's query_cursor */
 bool fd0_busy = false;
 tt_thread *fd0_thread;                         /* the program's thread that reads it */
-bool fd0_watch = false;                        /* the reader is watch_main, which gives way to a program's read */
-bool tty_enter(bool line)
-{
-    if (tcgetattr(0, &tty_saved)) return false;
-    struct termios t = tty_saved;
-    const DWORD mode = tt_console_input_mode();
-    if (!(mode & ENABLE_PROCESSED_INPUT)) t.c_lflag &= ~(tcflag_t)ISIG;   /* Ctrl+C as a key */
-    t.c_cc[VSUSP] = _POSIX_VDISABLE;                                      /* Ctrl+Z is a character, the end of input */
-    if (line) {
-        if (!(mode & ENABLE_ECHO_INPUT)) t.c_lflag &= ~(tcflag_t)ECHO;    /* (bug: a typed password was shown) */
-    } else {
-        t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-        t.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
-        t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
-    }
-    __atomic_store_n(&tty_changed, true, __ATOMIC_RELEASE);
-    tcsetattr(0, TCSANOW, &t);
-    return true;
-}
-void tty_leave() { if (__atomic_exchange_n(&tty_changed, false, __ATOMIC_ACQ_REL)) tcsetattr(0, TCSANOW, &tty_saved); }
-static bool tty_fg(void) { pid_t fg = tcgetpgrp(0); return fg < 0 || fg == getpgrp(); }
+bool fd0_watch = false;                        /* it is watch_main, which gives way to a program's read */
 /* A read that waits. What arrives goes to the oldest one that can use it, before the call that brought it returns, as conhost
  * does it inside WriteConsoleInput: a later read, or a look at the queue, never gets in first (sweep133/135 con.waiting_in_*). */
 struct Read {
@@ -509,6 +496,7 @@ struct Read {
     bool done = false;
     int efd = -1;                              /* done, or it is this thread's turn to read the terminal */
     tt_thread *const thread = tt_current();
+    tt_object *obj = nullptr;                  /* the handle's: CancelIoEx */
     virtual bool attempt() = 0;                /* takes its data; false: it has to wait. qlock held */
 };
 std::vector<Read *> readers;                   /* qlock; the oldest first */
@@ -537,39 +525,41 @@ void take_pending(bool line, bool flush)
     if (line || vt) take_pending_text(line);
     else parse_pending(flush);
 }
-/* Moves what the terminal has to the queue. A read r, or watch_main (watch), waits for it, or for r->efd (watch_efd); without
- * both it is only a look. Called and returns with qlock held, not across the wait; only the one thread that claims fd0_busy
- * reads fd 0. false: CancelSynchronousIo ended the wait */
-bool pump_locked(Read *r, bool watch = false)
+bool input_there(int fd) { short rev = 0; return tt_poll_fd_eintr(fd, POLLIN, 0, &rev) > 0 && (rev & POLLIN); }
+/* Moves what the terminal has to the queue. A read r waits for it, or for r->efd; without r it is only a look. Called and
+ * returns with qlock held, not across the wait; only the one thread that claims fd0_busy reads fd 0. false:
+ * CancelSynchronousIo or CancelIoEx ended the wait */
+bool pump_locked(Read *r)
 {
     const int wake = get_wake_fd();
     ensure_winch();
-    const bool wait = r || watch, line = r && r->line;
+    const bool line = r && r->line;
     window_event_if_resized();
     take_pending(line, true);
-    if (wait && !queue.empty()) return true;
+    if (r && !queue.empty()) return true;
     const bool pcon = is_pcon(), drive = !fd0_busy;
     const int rfd = pcon ? tt_pcon_in_fd() : 0;
     /* a background process leaves the keys to the shell; a read of text stops it (SIGTTIN), as any program's */
-    const bool fg = pcon || headless() || tty_fg();
-    const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || (r && r->text))));
-    if (!term && !wait) return true;
+    const bool fg = pcon || headless() || tt_tty_fg();
+    const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || (r && r->text)))) && (r || !tt_tty_others());
+    if (!term && !r) return true;
     if (r && fd0_busy && fd0_watch) watch_kick();   /* (it passes the terminal on) */
-    if (drive) { fd0_busy = true; fd0_watch = watch; fd0_thread = r ? r->thread : nullptr; }
-    const bool is_tty = term && !pcon && fg && tty_enter(line);
+    if (drive) { fd0_busy = true; fd0_watch = false; fd0_thread = r ? r->thread : nullptr; }
+    const bool is_tty = term && !pcon && fg && tt_tty_claim(line ? TT_TTY_LINE : TT_TTY_KEYS);
     pthread_mutex_unlock(&qlock);
     flush_echo();
 
     struct pollfd pf[3];
     nfds_t nfds = 0;
     if (term) pf[nfds++] = { rfd, POLLIN, 0 };
-    if (wait) pf[nfds++] = { watch ? watch_efd : r->efd, POLLIN, 0 };
+    if (r) pf[nfds++] = { r->efd, POLLIN, 0 };
     if (r && drive) pf[nfds++] = { wake, POLLIN, 0 };
     tt::SyncIo sio(r != nullptr);
-    const int pr = sio.poll(pf, nfds, wait ? -1 : 0);
+    const int pr = sio.poll(pf, nfds, r ? -1 : 0);
     const bool cancelled = pr < 0 && errno == ECANCELED;
     std::string chunk;
     bool ended = false;
+    size_t keys = 0;                           /* bytes typed in raw mode, although this is a line */
     if (term && pr > 0) {
         ssize_t n = -1;
         if (pf[0].revents & POLLIN) {
@@ -579,21 +569,18 @@ bool pump_locked(Read *r, bool watch = false)
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
                 chunk.append(buf, (size_t)n);
-                if (pcon) {
-                    short more = 0;
-                    if (tt_poll_fd_eintr(rfd, POLLIN, 0, &more) <= 0 || !(more & POLLIN)) break;
-                    continue;
-                }
-                if (!is_tty || line) break;
+                if ((!pcon && (!is_tty || line)) || !input_there(rfd)) break;
             }
         }
+        if (is_tty && !chunk.empty()) keys = tt_tty_took(chunk.size());
         ended = chunk.empty() && ((n == 0 && (!is_tty || line)) || (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL)));
     }
 
     pthread_mutex_lock(&qlock);
     if (r) efd_drain(r->efd);
     if (r && drive && pr > 0 && (pf[nfds - 1].revents & POLLIN)) efd_drain(wake);
-    pending.append(chunk);
+    pending.append(chunk, 0, line ? chunk.size() - keys : std::string::npos);
+    if (term) __atomic_store_n(&ready, 0u, __ATOMIC_SEQ_CST);
     if (pcon) parse_pending(false);
     const bool need_esc_wait = !line && (pcon ? pcon_has_incomplete_esc(pending) : (pending.size() == 1 && pending[0] == 0x1B));
     if (need_esc_wait && term && !cancelled) {                             /* ESC/CSI: flush unless more bytes follow within 30 ms */
@@ -609,20 +596,22 @@ bool pump_locked(Read *r, bool watch = false)
         if (n > 0) pending.append(buf, (size_t)n);
     }
     if (!cancelled) take_pending(line, true);
+    if (line && keys) { pending.append(chunk, chunk.size() - keys, std::string::npos); take_pending(false, true); }
     window_event_if_resized();
-    if (is_tty) tty_leave();
+    if (is_tty) tt_tty_claim(TT_TTY_NONE);
     if (drive) { fd0_busy = fd0_watch = false; fd0_thread = nullptr; }
     if (r && ended) r->ended = true;
     if (!r) {
         serve_readers();
-        if (!watch || !readers.empty()) pass_on();
+        pass_on();
     }
-    return !cancelled && !(watch && ended);
+    return !cancelled;
 }
 /* r's data, waiting for it. qlock held (not across the wait). false: *err */
 bool read_wait(Read &r, DWORD *err)
 {
     if (r.attempt()) return true;
+    tt_sio_on on(r.obj);
     r.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (r.efd < 0) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     readers.push_back(&r);
@@ -635,29 +624,71 @@ bool read_wait(Read &r, DWORD *err)
     pass_on();
     return r.done;
 }
-/* reads the terminal's keys for threads in a wait on the console's input, in their place */
+/* Is there input for a wait: in the queue, or in the terminal, where it stays: another process of the console may be the one
+ * that reads it (bug: a parent that waited for its child and stdin took the child's input). qlock held */
+bool look_for_wait()
+{
+    window_event_if_resized();
+    take_pending(false, true);
+    bool there = false;
+    const bool pcon = is_pcon();
+    if (queue.empty() && (!fd0_busy || fd0_watch) && (pcon || (!headless() && tt_tty_fg())) && !tt_tty_others()) {
+        there = input_there(pcon ? tt_pcon_in_fd() : 0);
+        if (!there && !pcon && !fd0_busy && tt_tty_claim(TT_TTY_LOOK)) {   /* (a line being typed is seen in raw mode alone) */
+            there = input_there(0);
+            tt_tty_claim(TT_TTY_NONE);
+        }
+    }
+    __atomic_store_n(&ready, (uint32_t)there, __ATOMIC_SEQ_CST);
+    return there || !queue.empty();
+}
+/* looks at the terminal for threads in a wait on the console's input. It reads nothing */
 void *watch_main(void *)
 {
     for (;;) {
         efd_drain(watch_efd);
-        bool again = false;
+        struct pollfd pf[2] = { { watch_efd, POLLIN, 0 }, { 0, POLLIN, 0 } };
+        bool look = false;
+        int ms = -1;
         {
             QueueLock l;
-            if (!queue.empty()) publish_locked();   /* (events from just before the wait began) */
-            else if (readers.empty() && !fd0_busy && any_waited()) {
-                again = pump_locked(nullptr, true);
-                publish_locked();
+            if (any_waited() && readers.empty() && !fd0_busy) {
+                if (look_for_wait()) {         /* (or it came just before the wait began) */
+                    publish_locked();
+                    wake_due = true;
+                    if (queue.empty()) ms = 100;   /* another process may take it while a wait for all objects goes on */
+                } else if (is_pcon() || (!headless() && tt_tty_fg())) {
+                    look = true;
+                    if (is_pcon()) pf[1].fd = tt_pcon_in_fd();
+                    fd0_busy = fd0_watch = true;
+                    tt_tty_claim(TT_TTY_WATCH);
+                }
             }
         }
-        if (!again) tt_poll_fd_eintr(watch_efd, POLLIN, -1);
+        if (tt_poll_eintr(pf, look ? 2 : 1, ms) < 0 || !look) continue;
+        bool theirs;
+        {
+            QueueLock l;
+            theirs = pf[1].revents && ((pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) || tt_tty_others());
+            if ((pf[1].revents & POLLIN) && !theirs) {
+                __atomic_store_n(&ready, 1u, __ATOMIC_SEQ_CST);
+                wake_due = true;
+            }
+            tt_tty_claim(TT_TTY_NONE);
+            fd0_busy = fd0_watch = false;
+            if (!readers.empty()) pass_on();
+        }
+        /* another process reads what came; or the terminal is gone */
+        if (theirs) tt_poll_fd_eintr(watch_efd, POLLIN, pf[1].revents & POLLIN ? 20 : -1);
     }
     return nullptr;
 }
 
 /* io: a read of console input (ReadConsole, ReadConsoleInput), which fails on other handles as tt_console_io_error says */
-bool input_handle(HANDLE h, bool io = false)
+bool input_handle(HANDLE h, bool io = false, tt_object **obj = nullptr)   /* *obj: a reference, when it succeeds */
 {
-    if (tt_console_kind(h) == 'i') return true;
+    if (tt_console_kind_ref(h, obj) == 'i') return true;
+    if (obj && *obj) { tt_object_release(*obj); *obj = nullptr; }
     tt_set_last_error(io ? tt_console_io_error(h, ERROR_INVALID_PARAMETER) : ERROR_INVALID_HANDLE);
     return false;
 }
@@ -724,25 +755,28 @@ struct EventRead : Read {                      /* ReadConsoleInput */
 };
 BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
 {
-    if (!input_handle(h, remove)) return tt_console_report(got, 0, FALSE);
-    if (!n) return tt_console_report(got, 0, TRUE);   /* (with a null buffer too: sweep118 296-302) */
-    if ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf)) {
-        tt_set_last_error(ERROR_NOACCESS); return tt_console_report(got, 0, FALSE);
-    }
+    tt_object *obj = nullptr;
+    if (!input_handle(h, remove, remove ? &obj : nullptr)) return tt_console_report(got, 0, FALSE);
     Records out;
     DWORD err = 0;
     {
-        QueueLock l;
-        if (remove) {
-            EventRead r(out, n, ansi);
-            read_wait(r, &err);
-        } else {
-            pump_locked(nullptr);
-            take_events(out, n, false, ansi);
+        tt::Ref o(obj);                        /* (gone before a bad pointer raises) */
+        if (!n) {}                             /* (success with a null buffer too: sweep118 296-302) */
+        else if ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf)) err = ERROR_NOACCESS;
+        else {
+            QueueLock l;
+            if (remove) {
+                EventRead r(out, n, ansi);
+                r.obj = obj;
+                read_wait(r, &err);
+            } else {
+                pump_locked(nullptr);
+                take_events(out, n, false, ansi);
+            }
         }
     }
     if (err) { tt_set_last_error(err); return tt_console_report(got, 0, FALSE); }
-    memcpy(buf, out.data(), out.n * sizeof *buf);
+    if (out.n) memcpy(buf, out.data(), out.n * sizeof *buf);
     return tt_console_report(got, (DWORD)out.n, TRUE);
 }
 
@@ -768,13 +802,14 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 static void forget_input()
 {
     queue.clear(); line_rem.clear(); mb_rem.clear(); ansi_rem.clear(); pending.clear();
+    __atomic_store_n(&ready, 0u, __ATOMIC_SEQ_CST);
 }
 static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
 {
     if (!input_handle(h)) return FALSE;
     QueueLock l;
     forget_input();
-    if (!is_pcon() && !headless() && tty_fg()) tcflush(0, TCIFLUSH);
+    if (!is_pcon() && !headless() && tt_tty_fg()) { tcflush(0, TCIFLUSH); tt_tty_took(0); }
     publish_locked();
     return TRUE;
 }
@@ -997,7 +1032,7 @@ struct WideRead : TextRead {
 
 /* ReadFile on the console's input (file) and ReadConsoleA: the bytes read, -1 with errno. A result that starts with Ctrl+Z
  * is the end of the input to ReadFile: 0 bytes, the others are gone */
-ssize_t tt_console_read_bytes(void *buf, DWORD n, bool file)
+ssize_t tt_console_read_bytes(tt_object *o, void *buf, DWORD n, bool file)
 {
     if (!n) return 0;
     if (!buf || !tt_mem_writable(buf, n)) { errno = EFAULT; return -1; }
@@ -1005,7 +1040,9 @@ ssize_t tt_console_read_bytes(void *buf, DWORD n, bool file)
     DWORD err = 0;
     {
         QueueLock l;
-        ByteRead(s, n).run(&err);
+        ByteRead r(s, n);
+        r.obj = o;
+        r.run(&err);
     }
     if (err) { errno = err == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : ECANCELED; return -1; }
     if (file && !s.empty() && s[0] == 0x1A) return 0;
@@ -1022,7 +1059,7 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
     *ok = FALSE;
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return true; }
     if (nread) *nread = 0;
-    const ssize_t r = tt_console_read_bytes(buf, n, true);
+    const ssize_t r = tt_console_read_bytes(o.get(), buf, n, true);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return true; }
     if (nread) *nread = (DWORD)r;
     *ok = TRUE;
@@ -1031,7 +1068,8 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
 bool tt_console_tty_claim(bool take)
 {
     tt::ScopedLock l(qlock);
-    if (take && fd0_busy) return false;
+    if (take && (fd0_busy || tt_tty_others() || !tt_tty_claim(TT_TTY_ASK))) return false;
+    if (!take) tt_tty_claim(TT_TTY_NONE);
     fd0_busy = take;
     if (!take) pass_on();
     return true;
@@ -1044,7 +1082,7 @@ void tt_console_thread_gone(tt_thread *t)
     for (size_t i = readers.size(); i-- > 0;)
         if (readers[i]->thread == t) { close(readers[i]->efd); readers.erase(readers.begin() + (ptrdiff_t)i); }
     if (!fd0_busy || fd0_thread != t) return;
-    tty_leave();
+    tt_tty_claim(TT_TTY_NONE);
     fd0_busy = false; fd0_thread = nullptr;
     pass_on();
 }
@@ -1094,29 +1132,32 @@ int64_t tt_console_getch(bool wide, bool look)
         return wide ? k.uChar.UnicodeChar : (unsigned char)k.uChar.AsciiChar;
     }
 }
-/* process_thread.cpp, the end of the process: a thread that still reads leaves the terminal in its own mode */
-void tt_console_exit(void) { tty_leave(); }
-
 /* ---- sync.cpp: waits on the console's input ---- */
+bool tt_console_is_object(const tt_object *o)
+{
+    if (o->type != TT_OBJ_CUSTOM) return false;
+    const int k = o->u.custom.kind;
+    return k == TT_CIB_KIND || k == TT_CSB_KIND || k == TT_CONDRV_IN_KIND || k == TT_CONDRV_OUT_KIND;
+}
+bool tt_console_input_ready(void) { return __atomic_load_n(&ready, __ATOMIC_SEQ_CST) != 0; }
 static bool wait_is_input(const tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) return tt_console_is_input_fd(o->u.file.fd);
-    const int k = o->u.custom.kind;
-    return o->type == TT_OBJ_CUSTOM && (k == TT_CIB_KIND || k == TT_CSB_KIND || k == TT_CONDRV_IN_KIND || k == TT_CONDRV_OUT_KIND);
+    return tt_console_is_object(o);
 }
 /* a file object: signaled unless it is the terminal's input without events */
 extern "C" WINAPI bool tt_console_file_signaled(const tt_object *o)
 {
-    return !wait_is_input(o) || __atomic_load_n(&queued, __ATOMIC_SEQ_CST) != 0;
+    return !wait_is_input(o) || __atomic_load_n(&queued, __ATOMIC_SEQ_CST) != 0 || tt_console_input_ready();
 }
-/* the same before a wait: takes what was typed meanwhile (no lock held) */
+/* the same before a wait: with what was typed meanwhile (no lock held) */
 extern "C" WINAPI bool tt_console_look(const tt_object *o)
 {
     if (!wait_is_input(o)) return true;
     QueueLock l;
-    pump_locked(nullptr);
+    const bool there = look_for_wait();
     publish_locked();
-    return !queue.empty();
+    return there;
 }
 /* a thread starts or ends its wait for o. o is locked */
 extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
@@ -1129,7 +1170,7 @@ extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
         __atomic_store_n(&waits, (uint32_t)waited.size(), __ATOMIC_SEQ_CST);
     }
     if (!starts || (headless() && !__atomic_load_n(&queued, __ATOMIC_SEQ_CST))) return;
-    static pthread_once_t once = PTHREAD_ONCE_INIT;   /* reads the terminal, or wakes for events that came just now */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;   /* looks at the terminal, or wakes for events that came just now */
     pthread_once(&once, watch_start);
     watch_kick();
 }
@@ -1177,7 +1218,9 @@ HANDLE tt_console_open_conin(void)
 
 static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
 {
-    if (!input_handle(h, true)) return FALSE;
+    tt_object *obj = nullptr;
+    if (!input_handle(h, true, &obj)) return FALSE;
+    tt::Ref o(obj);
     if (n) {
         size_t bytes = 0;
         if (!buf || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
@@ -1208,6 +1251,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     {
         QueueLock l;
         WideRead r(out, n, crc.dwCtrlWakeupMask);
+        r.obj = o.get();
         if ((r.mode & ENABLE_LINE_INPUT) && line_rem.empty() && line_cur.empty()) { line_cur = init; line_init = init.size(); }
         r.run(&err);
         state = r.wake.state;
@@ -1221,13 +1265,15 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
 /* (its count pointer behaves as ReadConsoleW's; the control structure is for ReadConsoleW alone) */
 static WINAPI BOOL tt_ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *nread, void *)
 {
-    if (!input_handle(h, true)) return FALSE;
+    tt_object *obj = nullptr;
+    if (!input_handle(h, true, &obj)) return FALSE;
+    tt::Ref o(obj);
     if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (nread) {
         if (!tt_mem_writable(nread, sizeof *nread)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         *nread = 0;
     }
-    const ssize_t r = tt_console_read_bytes(buf, n, false);
+    const ssize_t r = tt_console_read_bytes(o.get(), buf, n, false);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (nread) *nread = (DWORD)r;
     return TRUE;

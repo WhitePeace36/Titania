@@ -241,6 +241,7 @@ static tt_console_sess *ensure_sess_locked(int def_w = 80, int def_h = 25)
         pthread_mutex_lock(&sess_cnt_lock);
         g_sess = ns;
         pthread_mutex_unlock(&sess_cnt_lock);
+        tt_tty_bind(ns ? ns->fd : -1);
     }
     return g_sess;
 }
@@ -504,15 +505,7 @@ void draw_all(Buffer *b)
 bool query_cursor(int fd, int *x, int *y)
 {
     if (!isatty(0) || !isatty(fd)) return false;
-    pid_t fg = tcgetpgrp(0);
-    if (fg >= 0 && fg != getpgrp()) return false;
-    if (!tt_console_tty_claim(true)) return false;   /* a thread reads the keys: the report would be one */
-    struct termios old, raw;
-    if (tcgetattr(0, &old)) { tt_console_tty_claim(false); return false; }
-    raw = old;
-    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-    raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
-    tcsetattr(0, TCSANOW, &raw);
+    if (!tt_console_tty_claim(true)) return false;   /* a thread or another process reads the keys: the report would be one */
     bool ok = false;
     ssize_t wr;
     do { wr = write(fd, "\033[6n", 4); } while (wr < 0 && errno == EINTR);
@@ -537,7 +530,6 @@ bool query_cursor(int fd, int *x, int *y)
         }
         if (!got.empty()) tt_console_input_unread(got.data(), got.size());
     }
-    tcsetattr(0, TCSANOW, &old);
     tt_console_tty_claim(false);
     return ok;
 }
@@ -996,8 +988,10 @@ bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out)
  * `find` gives the buffer, under lock. false: out of memory */
 template <class F> bool stream_text(F find, const char *s, size_t n, AnsiBuf *out)
 {
+    const bool rest = __atomic_load_n(&rests, __ATOMIC_RELAXED);
+    if (!n || (!rest && (uint8_t)s[n - 1] < 0x80)) return from_ansi_safe(s, n, out);   /* (such a byte ends or is a character) */
     const unsigned cp = tt_console_cp(true);
-    if (!n || (!__atomic_load_n(&rests, __ATOMIC_RELAXED) && !tt_mb_tail(cp, s, n))) return from_ansi_safe(s, n, out);
+    if (!rest && !tt_mb_tail(cp, s, n)) return from_ansi_safe(s, n, out);
     std::string t(s, n);                       /* (the program's memory is not read under lock) */
     {
         tt::ScopedLock l(lock);
@@ -2069,8 +2063,9 @@ bool tt_console_sess_attach_fd(int fd)
 {
     tt_console_sess *s = sess_from_fd(fd);
     if (!s) return false;
-    sess_add_pid(s->shm, (uint32_t)getpid());
     tt::ScopedLock l(lock);
+    tt_tty_bind(s->fd);
+    sess_add_pid(s->shm, (uint32_t)getpid());
     tt_console_sess *old = nullptr;
     pthread_mutex_lock(&sess_cnt_lock);
     old = g_sess;
@@ -2119,6 +2114,7 @@ void tt_console_sess_alloc_new(int w, int h, bool has_window)
     old = g_sess;
     g_sess = ns;
     pthread_mutex_unlock(&sess_cnt_lock);
+    tt_tty_bind(ns ? ns->fd : -1);
     if (old) {
         sess_remove_pid(old->shm, (uint32_t)getpid());
         tt_console_sess_release(old);
@@ -2140,6 +2136,7 @@ void tt_console_sess_detach(void)
         old = g_sess;
         g_sess = nullptr;
         pthread_mutex_unlock(&sess_cnt_lock);
+        tt_tty_bind(-1);
         if (old) {
             bool still_shared = false;
             if (old->shm) {
@@ -2324,7 +2321,7 @@ extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o)
     }
     if (!s || !s->shm) return false;
     return __atomic_load_n(&s->shm->orphaned, __ATOMIC_ACQUIRE) != 0 ||
-           __atomic_load_n(&s->shm->input_count, __ATOMIC_ACQUIRE) != 0;
+           __atomic_load_n(&s->shm->input_count, __ATOMIC_ACQUIRE) != 0 || tt_console_input_ready();
 }
 
 TT_EXPORTS("kernel32", console_output,
