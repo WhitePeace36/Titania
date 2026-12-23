@@ -1,6 +1,7 @@
 /* For test programs that delete, or would delete if the product were wrong, what a whole prefix needs (HKLM\Software, a
  * root, the user's hive): need_own_prefix() ends the program unless TITANIA_PREFIX names a prefix other than the default
- * one. Host variables are not in a program's environment, so they are read from the process itself. */
+ * one; a path that looks like a default one is refused whatever HOME is. Host variables are not in a program's environment,
+ * so they are read from the process itself. */
 #pragma once
 #include <stdio.h>
 #include <string.h>
@@ -22,7 +23,7 @@ static void need_own_prefix(void)
         f = CreateFileA(dir, 0, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
         found[i] = f != INVALID_HANDLE_VALUE && GetFileInformationByHandle(f, &id[i]); CloseHandle(f);
     }
-    if (found[0] && !(found[1] && id[0].dwVolumeSerialNumber == id[1].dwVolumeSerialNumber && id[0].nFileIndexHigh == id[1].nFileIndexHigh && id[0].nFileIndexLow == id[1].nFileIndexLow)) return;
+    if (found[0] && !strstr(prefix, "/.local/share/titania/default") && !(found[1] && id[0].dwVolumeSerialNumber == id[1].dwVolumeSerialNumber && id[0].nFileIndexHigh == id[1].nFileIndexHigh && id[0].nFileIndexLow == id[1].nFileIndexLow)) return;
     printf("FAIL: this test deletes whole parts of the registry: start it with TITANIA_PREFIX set to a new directory (absolute path), not the default prefix\n");
     fflush(stdout); ExitProcess(2);
 }
