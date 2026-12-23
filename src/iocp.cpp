@@ -1336,6 +1336,9 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (xr > 0) { if (done) *done = 0; set_err(997 /* ERROR_IO_PENDING */); return -1; }
         if (xr < 0) return 0;
     }
+    /* (already pending: tt_pipe_shared, in a no-suspend region; the program may have given the memory back meanwhile. Bug: an
+     * access violation in CreateProcess, or the end of the process) */
+    if (!already_pending) __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     if (o->u.file.pipe) tt_pipe_transfer_pends(o);
     bool evless = !is_pipe && !tt_is_nt_req(ov) && !ov_has_event(ov) &&
                   !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
@@ -1364,7 +1367,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (!p) {
         if (probe.pipe_rd_pend) tt_pipe_read_pend_end(o, probe.n, probe.pipe_rd_gen);
         transfer_done(o, skip_pipe_done);
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
         ov_wake_if_needed(ov);
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -1379,12 +1382,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
         delete p;
         transfer_done(o, skip_pipe_done);
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
         ov_wake_if_needed(ov);
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     /* not stopped until the request has its thread: nobody else could complete or cancel it (bug: a caller suspended here
      * left CancelIoEx without effect, a terminated one left the request pending for good) */
     tt_nosuspend_enter();
@@ -1446,6 +1448,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     bool skip_pipe_done = tt_is_nt_req(ov) || ov_has_event(ov);
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     {
         pending *u = new (std::nothrow) pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
         if (u) {
@@ -1475,7 +1478,6 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     p->issuer = tt_issuer();
     p->issuer_th = tt_thread_has_teb() ? tt_current() : nullptr;
     p->skip_pipe_done = skip_pipe_done;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     /* not stopped until the request has its thread: nobody else could complete or cancel it (bug: a caller suspended here
      * left CancelIoEx without effect, a terminated one left the request pending for good) */
     tt_nosuspend_enter();
