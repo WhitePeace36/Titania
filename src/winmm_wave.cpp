@@ -26,6 +26,7 @@
 #include "util/com_alloc.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "com.h"
 #include "mmcss.h"
 #include "acm.h"
@@ -218,7 +219,7 @@ struct wave_out {
     DWORD tid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
-    unsigned users = 0;   /* handles_lock: in-flight API calls keeping w alive */
+    tt_io_threads users;   /* handles_lock: in-flight API calls keeping w alive */
     bool closing = false; /* handles_lock: waveOutClose claimed this handle */
     wave_out() = default;
     ~wave_out() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&lock); pthread_mutex_destroy(&ctrl_lock); }
@@ -235,13 +236,14 @@ struct WaveOutUse {
     explicit WaveOutUse(HANDLE h)
     {
         tt::ScopedLock l(handles_lock);
-        for (auto *x : handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->users++; break; }
+        for (auto *x : handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->users.enter(); break; }
     }
     ~WaveOutUse()
     {
         if (!w) return;
         tt::ScopedLock l(handles_lock);
-        if (!--w->users && w->closing) pthread_cond_broadcast(&handles_idle);
+        w->users.leave(tt_current()->tid);
+        if (w->closing) pthread_cond_broadcast(&handles_idle);
     }
     WaveOutUse(const WaveOutUse &) = delete;
     WaveOutUse &operator=(const WaveOutUse &) = delete;
@@ -753,7 +755,7 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
         tt::ScopedLock l(handles_lock);
         for (auto *x : handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->closing = true; break; }
         if (!w) return MMSYSERR_INVALHANDLE;
-        while (w->users != 0) pthread_cond_wait(&handles_idle, &handles_lock);
+        w->users.wait_out(&handles_idle, &handles_lock);
     }
     bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;
@@ -1028,7 +1030,7 @@ struct wave_in {
     DWORD tid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
-    unsigned users = 0;
+    tt_io_threads users;
     bool closing = false;
     wave_in() = default;
     ~wave_in() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&lock); pthread_mutex_destroy(&ctrl_lock); }
@@ -1041,13 +1043,14 @@ struct WaveInUse {
     explicit WaveInUse(HANDLE h)
     {
         tt::ScopedLock l(handles_lock);
-        for (auto *x : in_handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->users++; break; }
+        for (auto *x : in_handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->users.enter(); break; }
     }
     ~WaveInUse()
     {
         if (!w) return;
         tt::ScopedLock l(handles_lock);
-        if (!--w->users && w->closing) pthread_cond_broadcast(&handles_idle);
+        w->users.leave(tt_current()->tid);
+        if (w->closing) pthread_cond_broadcast(&handles_idle);
     }
     WaveInUse(const WaveInUse &) = delete;
     WaveInUse &operator=(const WaveInUse &) = delete;
@@ -1290,7 +1293,7 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         tt::ScopedLock l(handles_lock);
         for (auto *x : in_handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->closing = true; break; }
         if (!w) return MMSYSERR_INVALHANDLE;
-        while (w->users != 0) pthread_cond_wait(&handles_idle, &handles_lock);
+        w->users.wait_out(&handles_idle, &handles_lock);
     }
     bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;

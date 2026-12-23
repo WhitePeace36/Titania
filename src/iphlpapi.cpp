@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "util/guid.h"
+#include "util/completing.h"
 #include "util/k32_alloc.h"
 #include "proclist.h"
 #include "fingerprint.h"
@@ -1182,8 +1183,8 @@ pthread_cond_t note_cond = PTHREAD_COND_INITIALIZER;
 std::vector<OV_ *> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRouteChange, one-shot */
 struct nsi_waiter { uint32_t mod_tag; uint32_t table; OV_ *ov; };
 std::vector<nsi_waiter> nsi_waiters;
-int nsi_completing = 0;   /* monitor currently completing popped NSI waiters outside note_lock */
-int ip_completing = 0;    /* currently completing popped NotifyAddr/RouteChange waiters outside note_lock */
+tt_completing nsi_completing;   /* popped NSI waiters (note_lock) */
+tt_completing ip_completing;    /* popped NotifyAddr/RouteChange waiters (note_lock) */
 uint64_t nsi_gen = 0;
 std::vector<mib_sub *> subs;
 uint64_t note_gen;
@@ -1373,8 +1374,8 @@ WINAPI DWORD monitor(void *arg)
                 if (nsi_matches(*it)) { nsi_done.push_back(it->ov); it = nsi_waiters.erase(it); }
                 else ++it;
             }
-            if (!ip_done.empty()) ip_completing++;
-            if (!nsi_done.empty()) nsi_completing++;
+            if (!ip_done.empty()) ip_completing.begin();
+            if (!nsi_done.empty()) nsi_completing.begin();
             note_gen++;
             nsi_gen++;
             pthread_cond_broadcast(&note_cond);
@@ -1383,9 +1384,8 @@ WINAPI DWORD monitor(void *arg)
             for (OV_ *ov : ip_done) tt_overlapped_complete(nullptr, ov, 0, 0, false);
             for (OV_ *ov : nsi_done) tt_overlapped_complete(nullptr, ov, 0, 0, false);
             tt::ScopedLock l(note_lock);
-            if (!ip_done.empty()) ip_completing--;
-            if (!nsi_done.empty()) nsi_completing--;
-            pthread_cond_broadcast(&note_cond);
+            if (!ip_done.empty()) ip_completing.end(&note_cond);
+            if (!nsi_done.empty()) nsi_completing.end(&note_cond);
         }
         for (auto &hk : hooks) hk.first(hk.second);
         std::vector<ifc> list = interfaces();
@@ -1413,11 +1413,14 @@ WINAPI DWORD monitor(void *arg)
 }
 void start_monitor()
 {
+    struct unstoppable { bool on = false; ~unstoppable() { if (on) tt_nosuspend_leave(); } } starting;
     {
         tt::ScopedLock l(note_lock);
         while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
         if (monitor_state == 2) return;
         monitor_state = 1;
+        starting.on = true;   /* (bug: a caller terminated before it started the monitor left all later ones waiting for it) */
+        tt_nosuspend_enter();
     }
     /* On the caller's thread: a change after the caller returns is in the socket's queue, whenever the thread gets to run
      * (bug: the thread did this, so a change before it was never reported). Nothing waits for the thread: the caller may
@@ -1430,8 +1433,8 @@ void start_monitor()
         ifc_cache_invalidate();      /* not a snapshot from before the bind */
         ms->list = interfaces();     /* after bind: no change is lost between the two */
     }
-    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    HANDLE th = bound ? ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, monitor, ms, 0, nullptr) : NULL;
+    DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
+    HANDLE th = bound ? tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err) : NULL;
     if (th) {
         tt_handle_close(th);
         tt::ScopedLock l(note_lock);
@@ -1531,18 +1534,17 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
             static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
                 (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
             if (!shutdown_in_progress || !shutdown_in_progress())
-                while (ip_completing > 0) pthread_cond_wait(&note_cond, &note_lock);
+                ip_completing.wait(&note_cond, &note_lock);
             return FALSE;
         }
-        ip_completing++;
+        ip_completing.begin();
     }
     /* the request completes cancelled, as CancelIoEx's would: the event set, GetOverlappedResult woken with
      * ERROR_OPERATION_ABORTED (bug: neither; a program waiting for its notification thread hung) */
     tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
     {
         tt::ScopedLock l(note_lock);
-        ip_completing--;
-        pthread_cond_broadcast(&note_cond);
+        ip_completing.end(&note_cond);
     }
     return TRUE;
 }
@@ -4090,13 +4092,14 @@ DWORD nsi_request_change(uint32_t mod_tag, uint32_t table, void *ovr_p, HANDLE *
         return NO_ERROR_;
     }
     OV_ *ov = (OV_ *)ovr_p;
+    HANDLE ev = *(HANDLE volatile *)&ov->hEvent;   /* a bad pointer faults here, not under the lock (fatal) */
+    OV_ start = {}; start.hEvent = ev;
     {
         tt::ScopedLock l(note_lock);
         for (const nsi_waiter &w : nsi_waiters)
             if (w.ov == ov) return ERR_INVALID_PARAMETER;
-        tt_overlapped_start(ov);
-        ov->InternalHigh = 0;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103, __ATOMIC_RELEASE);
+        tt_overlapped_start(&start);
+        tt_ov_store(ov, 0x103, 0);
         nsi_waiters.push_back({ mod_tag, table, ov });
     }
     if (handle) *handle = notify_handle();
@@ -4121,16 +4124,15 @@ DWORD nsi_cancel_change(void *ovr_p)
             static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
                 (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
             if (!shutdown_in_progress || !shutdown_in_progress())
-                while (nsi_completing > 0) pthread_cond_wait(&note_cond, &note_lock);
+                nsi_completing.wait(&note_cond, &note_lock);
             return ERR_NOT_FOUND;
         }
-        nsi_completing++;
+        nsi_completing.begin();
     }
     tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
     {
         tt::ScopedLock l(note_lock);
-        nsi_completing--;
-        pthread_cond_broadcast(&note_cond);
+        nsi_completing.end(&note_cond);
     }
     return NO_ERROR_;
 }

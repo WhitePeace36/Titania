@@ -667,9 +667,10 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     }
     AcceptArg *arg = new (std::nothrow) AcceptArg{ fd, ps };
     if (!arg) { close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
-    HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 128 << 10, accept_thread, arg, 0, nullptr);
+    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+    HANDLE t = tt_thread_create_internal(128 << 10, accept_thread, arg, 0, nullptr, &err);
     if (!t) { delete arg; close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    tt_handle_close(t);
     endpoints->push_back({ ps, PROTSEQ_NAME[ps], ep, path, fd });
     return 0;
 }

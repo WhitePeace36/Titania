@@ -241,15 +241,18 @@ static void flush_pipe_done(std::vector<PipeDone> &done)
     }
     done.clear();
 }
+/* (tt_completing's rules, util/completing.h: the thread cannot be stopped between the two) */
 static inline void pipe_conn_completing_add(pipe_conn *c)
 {
-    if (c) __atomic_add_fetch(&c->completing, 1u, __ATOMIC_ACQ_REL);
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&c->completing, 1u, __ATOMIC_ACQ_REL);
 }
 static inline void pipe_conn_completing_done(pipe_conn *c)
 {
-    if (c && __atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST) == 0 &&
+    if (__atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST) == 0 &&
         __atomic_load_n(&c->finishing_waiters, __ATOMIC_SEQ_CST) != 0)
         syscall(SYS_futex, &c->completing, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    tt_nosuspend_leave();
 }
 static void pipe_conn_finishing(pipe_conn *c)
 {
@@ -574,8 +577,7 @@ DWORD status_error(NTSTATUS st)
 static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_apc_fn apc, tt_thread *th, bool write)
 {
     if (!ov) return;
-    ov->InternalHigh = bytes;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+    tt_ov_store(ov, (DWORD)st, bytes);
     tt_ov_wake_if_needed(ov);
     if (!apc || !th || __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE)) return;
     pipe_ex_apc *a = (pipe_ex_apc *)malloc(sizeof *a);

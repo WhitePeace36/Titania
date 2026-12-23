@@ -784,7 +784,8 @@ MCIERROR start_player(Device *d)
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
     pthread_cond_broadcast(&d->cv);
-    d->thread = K32(HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "CreateThread")(nullptr, 0, player, d, 0, nullptr);
+    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+    d->thread = tt_thread_create_internal(0, player, d, 0, nullptr, &err);
     if (!d->thread) {
         d->running = false;
         if (d->pcm()) { ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(d->out); K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event); }

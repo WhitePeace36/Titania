@@ -21,6 +21,7 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "util/completing.h"
 #include "util/guest_probe.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
@@ -150,7 +151,7 @@ struct tt_comm {
     std::deque<comm_op *> reads, writes;
     comm_op *wait = nullptr;
     std::vector<comm_op *> done_ovl;   /* finished overlapped operations to complete outside the lock */
-    uint32_t completing = 0;           /* in-flight complete_overlapped() calls (barrier for cancel/purge/close) */
+    tt_completing completing;          /* complete_overlapped() calls (barrier for cancel/purge/close) */
 };
 
 namespace {
@@ -313,7 +314,7 @@ void complete_overlapped(tt_comm *c)
 {
     if (c->done_ovl.empty()) return;
     std::vector<comm_op *> v; v.swap(c->done_ovl);
-    c->completing++;
+    c->completing.begin();
     pthread_mutex_unlock(&c->m);
     for (comm_op *op : v) {
         if (op->apc) tt_complete_io_apc(op->apc_th, op->apc, op->ov, op->status, op->done);
@@ -322,15 +323,15 @@ void complete_overlapped(tt_comm *c)
         delete op;
     }
     pthread_mutex_lock(&c->m);
-    if (--c->completing == 0) pthread_cond_broadcast(&c->c);
+    c->completing.end(&c->c);
 }
 
 void drain_overlapped(tt_comm *c)
 {
     for (;;) {
         if (!c->done_ovl.empty()) { complete_overlapped(c); continue; }
-        if (c->completing == 0) break;
-        pthread_cond_wait(&c->c, &c->m);
+        if (!c->completing.under_way) break;
+        c->completing.wait(&c->c, &c->m);
     }
 }
 

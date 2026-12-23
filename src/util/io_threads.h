@@ -4,6 +4,7 @@
  *
  *   enter/leave   under the object's lock; leave does nothing for a thread that was already dropped
  *   drop_ended    under the object's lock: forgets the threads that have ended, calls gone(tid) for each
+ *   wait_out      under the object's lock: until every thread has left or ended
  *   tt_cond_wait_look   the wait of a loop that calls drop_ended: an ended thread signals nothing, so look now and then
  */
 #ifndef TT_IO_THREADS_H
@@ -14,6 +15,7 @@
 #include <vector>
 
 extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
+static inline bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns = -1);
 
 struct tt_io_threads {
     std::vector<pid_t> tids;   /* (a thread may be in it more than once) */
@@ -34,10 +36,17 @@ struct tt_io_threads {
             gone(tid);
         }
     }
+    void wait_out(pthread_cond_t *c, pthread_mutex_t *m)
+    {
+        for (;; tt_cond_wait_look(c, m)) {
+            drop_ended([](pid_t) {});
+            if (idle()) return;
+        }
+    }
 };
 
 /* false: deadline_ns (CLOCK_MONOTONIC, negative: none) has passed. true: signalled, or 50 ms are over */
-static inline bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns = -1)
+static inline bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

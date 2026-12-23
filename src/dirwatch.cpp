@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "nls.h"
+#include "util/completing.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -134,7 +135,7 @@ struct tt_dirwatch {
 
 static pthread_mutex_t dw_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dw_cond = PTHREAD_COND_INITIALIZER;
-static int dw_completing = 0;   /* in-flight completions popped under dw_lock */
+static tt_completing dw_completing;   /* requests of any directory (dw_lock) */
 static __thread bool on_dw_watcher = false;
 static std::map<uint64_t, tt_dirwatch *> live;
 static uint32_t live_count = 0;
@@ -576,8 +577,7 @@ static void complete_unlocked(dw_completion &c)
         }
     } else if (c.cb && c.thread) {
         if (c.ov && tt_mem_writable(c.ov, sizeof(OVERLAPPED_))) {
-            c.ov->InternalHigh = c.bytes;
-            __atomic_store_n(&c.ov->Internal, (ULONG_PTR)c.status, __ATOMIC_SEQ_CST);
+            tt_ov_store(c.ov, (DWORD)c.status, c.bytes);
             tt_ov_wake_if_needed(c.ov);
         }
         if (!__atomic_load_n(&c.thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
@@ -605,8 +605,7 @@ static void complete_all_unlocked(std::vector<dw_completion> &comps)
     if (comps.empty()) return;
     for (auto &c : comps) complete_unlocked(c);
     pthread_mutex_lock(&dw_lock);
-    dw_completing--;
-    pthread_cond_broadcast(&dw_cond);
+    dw_completing.end(&dw_cond);
     pthread_mutex_unlock(&dw_lock);
     /* release refs after clearing dw_completing so dropping c.owner cannot re-enter destroy while counted */
     for (const auto &c : comps) {
@@ -621,7 +620,7 @@ static void wait_completing_unlocked()
         (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
     if (shutdown_in_progress && shutdown_in_progress()) return;
     pthread_mutex_lock(&dw_lock);
-    while (dw_completing > 0) pthread_cond_wait(&dw_cond, &dw_lock);
+    dw_completing.wait(&dw_cond, &dw_lock);
     pthread_mutex_unlock(&dw_lock);
 }
 
@@ -924,7 +923,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush, 
             if (!idle) { wroot = w->root; wfilter = w->filter; }
             if (lost && w->subtree) for (const auto &kv : w->wds) if (kv.second.empty()) scan.push_back({ "", 0, kv.first });
         }
-        if (!comps.empty()) dw_completing++;
+        if (!comps.empty()) dw_completing.begin();
         pthread_mutex_unlock(&dw_lock);
         /* Watch the immediate new dir(s) first (O(1), non-recursive) so a caller woken by comp can
          * immediately create files inside the new dir without racing inotify_add_watch, then complete
@@ -943,7 +942,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush, 
                 if (w->event) signal_locked(w); else { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; }
                 deliver_locked(w, &comps, true);
             }
-            if (!comps.empty()) dw_completing++;
+            if (!comps.empty()) dw_completing.begin();
             pthread_mutex_unlock(&dw_lock);
             complete_all_unlocked(comps);
             end = 0;   /* no barriers yet for the rest */
@@ -1004,7 +1003,7 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
         w->deleted = true;
         deliver_locked(w, &comps, true);
     }
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
 }
@@ -1143,7 +1142,7 @@ void tt_dirwatch_destroy(tt_object *o)
     pthread_mutex_lock(&dw_lock);
     if (o->u.file.watch) { had_watch = true; watch_free_locked(o->u.file.watch, &comps, &ev); }
     o->u.file.watch = nullptr;
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev) tt_object_release(ev);
@@ -1190,7 +1189,7 @@ bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only)
             return (!ov || ov == (void *)r.ov || ov == r.nt_iosb) && (!only || r.issuer == only->serial);
         });
     }
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (had_watch) wait_completing_unlocked();
@@ -1205,7 +1204,7 @@ bool tt_dirwatch_cancel_sync(uint64_t serial)
     pthread_mutex_lock(&dw_lock);
     for (auto &e : live)
         hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync_done && r.issuer == serial; }, true);
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     return hit;
@@ -1218,7 +1217,7 @@ void tt_dirwatch_thread_gone(tt_thread *t)
     pthread_mutex_lock(&dw_lock);
     for (auto &e : live)
         cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.issuer == serial; }, true);
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     wait_completing_unlocked();
@@ -1300,7 +1299,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     w->reqs.push_back(r);
     cancel_if_closed_locked(o.get(), w, &comps);
     deliver_locked(w, &comps, false);
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     if (discard) { close(discard->ino); delete discard; }
     complete_all_unlocked(comps);
@@ -1399,7 +1398,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     w->reqs.push_back(r);
     cancel_if_closed_locked(o.get(), w, &comps);
     deliver_locked(w, &comps, false);
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     if (discard) { close(discard->ino); delete discard; }
     complete_all_unlocked(comps);
@@ -1464,7 +1463,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
         watch_free_locked(w, &comps, &ev_rel);
     }
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev_rel) tt_object_release(ev_rel);
@@ -1506,7 +1505,7 @@ void tt_dirwatch_event_last_close(tt_object *o)
         notify_handles.erase(it);
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
     }
-    if (!comps.empty()) dw_completing++;
+    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev) tt_object_release(ev);
