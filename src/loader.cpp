@@ -7139,7 +7139,7 @@ void tt_code_name(const void *pc, char *out, size_t n)
  * NtQueryVirtualMemory, or an unresolved GetModuleHandleEx(FROM_ADDRESS) / RtlPcToFileHeader. On Windows that address
  * lies in its DLL's image; a protector that checks its imports that way sees the difference here. The detector for a
  * host pointer that still leaks to a program (topic 575: window procedures are covered by TT_IMAGE_PROCS). */
-void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller)
+__attribute__((noinline, cold)) void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller)
 {
     static unsigned n;
     uintptr_t off;
@@ -7786,7 +7786,7 @@ void tt_log_stack_callers(const char *what)
  * A protector that ends the process silently leaves only this. */
 static const void *trace_exit_off_teb[4096 / sizeof(void *)];   /* tt_trace_exit's copy of an off-TEB stack (once) */
 static const void *trace_exit_teb_copy[4096 / sizeof(void *)];  /* page chunk buffer for real TEB stack scan */
-void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code)
+__attribute__((noinline, cold)) void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code)
 {
     static int done;
     if (!tt_debug || __atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
