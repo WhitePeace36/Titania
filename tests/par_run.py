@@ -47,6 +47,9 @@ def rmtree_force(path):
 # so concurrent tests never see each other's windows while a test's own processes still share them. Tables
 # of namespaces that are gone are swept by the next Titania process in the first namespace (the serial tail).
 PIDNS = ['bwrap', '--dev-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--die-with-parent']
+# The ids 3 to 5 are used up first: Titania started as process 4 (Windows' System) runs the program in a child, and a test that stops
+# or limits the process it started would reach only the one that stands for it (src/process.cpp leave_system_pid).
+SKIP_PID_4 = ['sh', '-c', '(:); (:); (:); exec "$@"', 'sh']
 
 
 def pidns_works():
@@ -339,7 +342,7 @@ def main():
         start = time.monotonic()
         try:
             proc = subprocess.Popen(
-                wrap + (['--info-fd', str(info[1]), '--'] if wrap else []) + argv,
+                wrap + (['--info-fd', str(info[1]), '--'] + SKIP_PID_4 if wrap else []) + argv,
                 pass_fds=info[1:],
                 cwd=args.cwd,
                 env=env,

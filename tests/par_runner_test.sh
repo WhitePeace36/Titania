@@ -25,10 +25,11 @@ Q=$D/q1; W=$D/w1; L=$D/logs1; C=$D/counts1
 mkdir -p "$Q" "$W" "$L"
 for i in 1 2 3 4; do
     printf '%s\0' "" "par job $i (isolation)" "JOB $i OK" sh -c '
+        true & first=$!
         : >"$1/up$2"; i=0; until [ -e "$1/up1" ] && [ -e "$1/up2" ] && [ -e "$1/up3" ] && [ -e "$1/up4" ]; do [ $i -lt 400 ] || { echo "the others do not run"; exit 1; }; sleep 0.05; i=$((i+1)); done
         [ -d "$TITANIA_PREFIX" ] && [ -d "$TMPDIR" ] && [ -d "$XDG_RUNTIME_DIR" ] || exit 1
         [ "$(stat -c %a "$XDG_RUNTIME_DIR")" = 700 ] || exit 1
-        printf "%s|%s|%s|%s\n" "$TITANIA_PREFIX" "$TMPDIR" "$XDG_RUNTIME_DIR" "$(readlink /proc/self/ns/pid)" > "$1/env-$2"
+        printf "%s|%s|%s|%s|%s\n" "$TITANIA_PREFIX" "$TMPDIR" "$XDG_RUNTIME_DIR" "$(readlink /proc/self/ns/pid)" "$first" > "$1/env-$2"
         echo "JOB $2 OK"
     ' sh "$D" "$i" >"$Q/$(printf '%05d' $i)"
 done
@@ -72,6 +73,7 @@ ck "all 4 tests got distinct TITANIA_PREFIX" '[ "$(cut -d"|" -f1 "$D"/env-* | so
 ck "all 4 tests got distinct TMPDIR" '[ "$(cut -d"|" -f2 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct XDG_RUNTIME_DIR" '[ "$(cut -d"|" -f3 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests ran in PID namespaces of their own" '[ "$(cut -d"|" -f4 "$D"/env-* | grep -vx "$(readlink /proc/self/ns/pid)" | sort -u | wc -l)" = 4 ]'
+ck "no program of a test gets the process id 4" '[ "$(cut -d"|" -f5 "$D"/env-* | awk "\$1 > 4" | wc -l)" = 4 ]' || cut -d"|" -f5 "$D"/env-*
 ck "all 4 per-test logs written" '[ "$(ls "$L"/*.log 2>/dev/null | wc -l)" = 4 ]'
 ck "per-test scratch dirs cleaned up" '[ -z "$(ls -A "$W" 2>/dev/null)" ]'
 
