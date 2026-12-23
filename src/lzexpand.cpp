@@ -416,17 +416,22 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
     }
     return total;
 }
+/* names are looked at in UTF-16: the second byte of a character can be a '\\' or a '_' (932, 936) */
+static std::u16string wide_name(const char *fn)
+{
+    tt::A16 w(fn, -1, tt_file_cp());
+    return w ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
+}
+/* where the file part starts */
+static size_t name_base(const std::u16string &m) { return m.find_last_of(u"\\/:") + 1; }   /* (npos + 1 is 0) */
 /* the packed name: the extension's last character becomes '_' ("x.tx" -> "x.tx_" below 3 characters), "._"
  * goes on a name without one */
-static std::string packed_name(const char *fn)
+static std::u16string packed_name(std::u16string m)
 {
-    std::string m = fn;
-    size_t base = m.find_last_of("\\/:");
-    base = base == std::string::npos ? 0 : base + 1;
-    size_t dot = m.rfind('.');
-    if (dot == std::string::npos || dot < base) m += "._";
-    else if (m.size() - dot - 1 < 3) m += '_';
-    else m.back() = '_';
+    size_t dot = m.rfind(u'.');
+    if (dot == std::u16string::npos || dot < name_base(m)) m += u"._";
+    else if (m.size() - dot - 1 < 3) m += u'_';
+    else m.back() = u'_';
     return m;
 }
 static WINAPI int tt_LZOpenFileA(const char *fn, OFSTRUCT_ *ofs, WORD mode)
@@ -434,7 +439,11 @@ static WINAPI int tt_LZOpenFileA(const char *fn, OFSTRUCT_ *ofs, WORD mode)
     if (!fn || !ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
     BYTE cbytes = ofs->cBytes;
     int fd = tt_OpenFile(fn, ofs, mode);
-    if (fd == HFILE_ERROR_) fd = tt_OpenFile(packed_name(fn).c_str(), ofs, mode);
+    /* only a file to open can be the packed one: never made or deleted in place of the one named */
+    if (fd == HFILE_ERROR_ && !(mode & (OF_CREATE | OF_DELETE))) {
+        tt::A8 packed((const WCHAR *)packed_name(wide_name(fn)).c_str(), -1, tt_file_cp());
+        if (packed) fd = tt_OpenFile(packed, ofs, mode);
+    }
     if (fd == HFILE_ERROR_) { ofs->cBytes = cbytes; return LZERROR_BADINHANDLE; }
     if ((mode & ~OF_SHARE_MASK) != OF_READ) return fd;
     int lz = tt_LZInit(fd);
@@ -443,53 +452,53 @@ static WINAPI int tt_LZOpenFileA(const char *fn, OFSTRUCT_ *ofs, WORD mode)
 static WINAPI int tt_LZOpenFileW(const WCHAR *fn, OFSTRUCT_ *ofs, WORD mode)
 {
     if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
-    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    int n = api<w2m_t>("WideCharToMultiByte")(0 /* CP_ACP */, 0, fn, -1, nullptr, 0, nullptr, nullptr);
-    std::string a(n > 0 ? (size_t)n : 1, '\0');
-    api<w2m_t>("WideCharToMultiByte")(0, 0, fn, -1, &a[0], n, nullptr, nullptr);
-    return tt_LZOpenFileA(a.c_str(), ofs, mode);
+    tt::A8 a(fn, -1, tt_file_cp());
+    return tt_LZOpenFileA(a ? a.c_str() : "", ofs, mode);
 }
-static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
+/* in: the file; name: the same in UTF-16, changed to the unpacked file's */
+static int expanded_name(const char *in, std::u16string &name)
 {
-    if (!in || !out) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); return LZERROR_BADVALUE; }
     OFSTRUCT_ ofs = {};
     int fd = tt_OpenFile(in, &ofs, OF_READ);
     if (fd == HFILE_ERROR_) return LZERROR_BADVALUE;
     char last = 0; DWORD len = 0;
     int r = read_header(fd, &last, &len);
     api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));
-    std::string name = in;
     if (r > 0) {
-        size_t base = name.find_last_of("\\/:");
-        base = base == std::string::npos ? 0 : base + 1;
         bool lower = true;                                  /* Win32 MakeExpandedName: lowercase only if no uppercase letters in path */
-        for (char c : name) if (isupper((unsigned char)c)) { lower = false; break; }
+        for (char16_t c : name) if (c >= u'A' && c <= u'Z') { lower = false; break; }
         if (isalpha((unsigned char)last)) last = (char)(lower ? tolower((unsigned char)last) : toupper((unsigned char)last));
-        size_t dot = name.rfind('.');
-        if (dot != std::string::npos && dot >= base) {
+        size_t dot = name.rfind(u'.');
+        if (dot != std::u16string::npos && dot >= name_base(name)) {
             if (dot + 1 == name.size()) name.erase(dot);
-            else if (name.back() == '_') {
-                if (last) name.back() = last;
+            else if (name.back() == u'_') {
+                char16_t c = 0;
+                if (last) tt_mb_to_utf16(tt_file_cp(), &last, 1, (WCHAR *)&c, 1);
+                if (c) name.back() = c;
                 else name.erase(dot + 2 == name.size() ? dot : name.size() - 1);   /* "x._" -> "x" */
             }
         }
     }
-    memcpy(out, name.c_str(), name.size() + 1);
     return 1;
+}
+static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
+{
+    if (!in || !out) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); return LZERROR_BADVALUE; }
+    std::u16string name = wide_name(in);
+    int r = expanded_name(in, name);
+    if (r < 0) return r;
+    tt::A8 a((const WCHAR *)name.c_str(), -1, tt_file_cp());
+    if (!a) return LZERROR_GLOBALLOC;
+    memcpy(out, a.c_str(), strlen(a) + 1);
+    return r;
 }
 static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
 {
     if (!in || !out) return LZERROR_BADVALUE;
-    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    int n = api<w2m_t>("WideCharToMultiByte")(0, 0, in, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return LZERROR_BADVALUE;
-    std::string a((size_t)n, '\0'), o((size_t)n + 1, '\0');
-    api<w2m_t>("WideCharToMultiByte")(0, 0, in, -1, &a[0], n, nullptr, nullptr);
-    int r = tt_GetExpandedNameA(a.c_str(), &o[0]);
-    if (r > 0) {
-        api<m2w_t>("MultiByteToWideChar")(0, 0, o.c_str(), -1, out, n + 1);
-    }
+    tt::A8 a(in, -1, tt_file_cp());
+    if (!a) return LZERROR_BADVALUE;
+    std::u16string name((const char16_t *)in);
+    if (expanded_name(a, name) > 0) memcpy(out, name.c_str(), (name.size() + 1) * sizeof(WCHAR));
     return 0; /* Win NT/10/11 GetExpandedNameW returns 0 */
 }
 static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share, DWORD disp, WCHAR *out_name)

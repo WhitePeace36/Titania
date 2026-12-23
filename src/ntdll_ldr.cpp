@@ -11,6 +11,7 @@
  * LdrAccessResource), LdrLockLoaderLock/LdrUnlockLoaderLock and the DLL notifications.
  */
 #include "titania.h"
+#include "util/acp_cut.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
 #include "nt_internal.h"
@@ -158,13 +159,12 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
                     m.LoadCount = load_cnt;
                     if (tt_peek_ptr(&d->FullDllName.Buffer, &name_buf) && name_buf) {
                         size_t wlen = 0;
-                        if (tt_safe_wcsnlen((const WCHAR *)name_buf, 32768, &wlen) && wlen < 32768) {
-                            tt::U8 p((const WCHAR *)name_buf, (int)wlen);
-                            snprintf(m.FullPathName, sizeof m.FullPathName, "%s", p.c_str() ? p.c_str() : "");
-                        }
+                        if (tt_safe_wcsnlen((const WCHAR *)name_buf, 32768, &wlen) && wlen < 32768)
+                            tt_utf16_to_acp_cut((const WCHAR *)name_buf, wlen, m.FullPathName, sizeof m.FullPathName);
                     }
-                    const char *bs = strrchr(m.FullPathName, '\\');
-                    m.NameOffset = (USHORT)(bs ? bs + 1 - m.FullPathName : 0);
+                    /* by characters: the second byte of one can be a '\\' (932, 936) */
+                    for (const char *c = m.FullPathName; *c; c = tt_cp_next_char(tt_acp, c))
+                        if (*c == '\\') m.NameOffset = (USHORT)(c + 1 - m.FullPathName);
                     mods.push_back(m);
                     cur = next;
                 }

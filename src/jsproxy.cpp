@@ -1266,7 +1266,7 @@ bool read_pac_file(const char *win_path, std::string &out)
     size_t plen = 0;
     if (!win_path || !tt_safe_strnlen(win_path, 1, 4096, &plen) || plen == 0) return false;
     std::string p(win_path, plen);
-    char *u = tt_win_to_unix(p.c_str());
+    char *u = tt_win_to_unix(tt::AU(p.c_str()));
     if (!u) return false;
     int fd = open(u, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     free(u);

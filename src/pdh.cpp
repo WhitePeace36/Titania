@@ -216,12 +216,14 @@ template <class C> struct PDH_COUNTER_INFO_T {
 static_assert(sizeof(PDH_COUNTER_INFO_T<char>) == (TT_64 ? 112 : 72), "PDH_COUNTER_INFO_A");
 static_assert(sizeof(PDH_COUNTER_INFO_T<WCHAR>) == (TT_64 ? 112 : 72), "PDH_COUNTER_INFO_W");
 
-/* ---- Guest pointer/string probing helpers ---- */
+/* ---- Guest pointer/string probing helpers: texts are UTF-8 in here, the A functions take and give them in the ANSI code page ---- */
 constexpr size_t PDH_MAX_STR = 4096;
 
 bool read_guest_str_a(const char *p, std::string &out)
 {
-    return tt_read_guest_astr(p, out, PDH_MAX_STR);
+    if (!tt_read_guest_astr(p, out, PDH_MAX_STR)) return false;
+    if (!tt_au_same(out.c_str(), tt_acp)) out = tt_u16_to_utf8(tt_acp_to_u16(out));
+    return true;
 }
 
 bool read_guest_str_w(const WCHAR *p, std::string &out)
@@ -256,17 +258,23 @@ std::basic_string<WCHAR> to_u16(const std::string &s)
     return w;
 }
 
+std::string to_acp(const std::string &s)
+{
+    return tt_au_same(s.c_str(), tt_acp) ? s : tt_u16_to_acp(tt_utf8_to_u16(s));
+}
+
 size_t encoded_len_chars(const std::string &s, bool wide)
 {
-    if (!wide) return s.size();
+    if (!wide) return to_acp(s).size();
     if (s.empty()) return 0;
     int n = tt_utf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
     return n > 0 ? (size_t)n : 0;
 }
 
-PDH_STATUS copy_string_out_a(const std::string &src, char *buf, DWORD *pcch)
+PDH_STATUS copy_string_out_a(const std::string &text, char *buf, DWORD *pcch)
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    const std::string src = to_acp(text);
     DWORD cap = *pcch;
     DWORD need = (DWORD)(src.size() + 1);
     if (!buf || cap < need) {
@@ -305,7 +313,7 @@ PDH_STATUS copy_multistr_out_a(const std::vector<std::string> &items, char *buf,
     if (items.empty()) need = 2;
     else {
         for (const auto &s : items) {
-            if (__builtin_add_overflow(need, s.size() + 1, &need)) return PDH_INVALID_ARGUMENT_;
+            if (__builtin_add_overflow(need, encoded_len_chars(s, false) + 1, &need)) return PDH_INVALID_ARGUMENT_;
         }
     }
     if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
@@ -320,7 +328,8 @@ PDH_STATUS copy_multistr_out_a(const std::vector<std::string> &items, char *buf,
         p[0] = 0;
         p[1] = 0;
     } else {
-        for (const auto &s : items) {
+        for (const auto &item : items) {
+            const std::string s = to_acp(item);
             memcpy(p, s.c_str(), s.size() + 1);
             p += s.size() + 1;
         }
@@ -2349,8 +2358,9 @@ static PDH_STATUS parse_counter_path_impl(const std::string &path_str, PDH_COUNT
         if (!include) return nullptr;
         C *ret = (C *)dst;
         if constexpr (sizeof(C) == 1) {
-            memcpy(dst, s.c_str(), s.size() + 1);
-            dst += s.size() + 1;
+            const std::string a = to_acp(s);
+            memcpy(dst, a.c_str(), a.size() + 1);
+            dst += a.size() + 1;
         } else {
             std::basic_string<WCHAR> w = to_u16(s);
             if (!w.empty()) memcpy(dst, w.data(), w.size() * sizeof(WCHAR));
@@ -2880,8 +2890,9 @@ static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, D
         const inst_sample &is = insts[i];
         items[i].szName = (C *)str_dst;
         if constexpr (sizeof(C) == 1) {
-            memcpy(str_dst, is.name.c_str(), is.name.size() + 1);
-            str_dst += is.name.size() + 1;
+            const std::string a = to_acp(is.name);
+            memcpy(str_dst, a.c_str(), a.size() + 1);
+            str_dst += a.size() + 1;
         } else {
             std::basic_string<WCHAR> w = to_u16(is.name);
             if (!w.empty()) memcpy(str_dst, w.data(), w.size() * sizeof(WCHAR));
@@ -2946,8 +2957,9 @@ static PDH_STATUS get_raw_array_impl(void *hc, DWORD *buf_sz, DWORD *item_cnt, P
         const inst_sample &is = insts[i];
         items[i].szName = (C *)str_dst;
         if constexpr (sizeof(C) == 1) {
-            memcpy(str_dst, is.name.c_str(), is.name.size() + 1);
-            str_dst += is.name.size() + 1;
+            const std::string a = to_acp(is.name);
+            memcpy(str_dst, a.c_str(), a.size() + 1);
+            str_dst += a.size() + 1;
         } else {
             std::basic_string<WCHAR> w = to_u16(is.name);
             if (!w.empty()) memcpy(str_dst, w.data(), w.size() * sizeof(WCHAR));
@@ -3031,8 +3043,9 @@ static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz
             if (!inc) return nullptr;
             C *ret = (C *)dst;
             if constexpr (sizeof(C) == 1) {
-                memcpy(dst, s.c_str(), s.size() + 1);
-                dst += s.size() + 1;
+                const std::string a = to_acp(s);
+                memcpy(dst, a.c_str(), a.size() + 1);
+                dst += a.size() + 1;
             } else {
                 std::basic_string<WCHAR> w = to_u16(s);
                 if (!w.empty()) memcpy(dst, w.data(), w.size() * sizeof(WCHAR));
@@ -3935,8 +3948,9 @@ static bool vb_elem_buf_valid(char *dst, DWORD buf_len)
     return memchr(dst, '\0', buf_len) == nullptr;
 }
 
-static PDH_STATUS copy_vb_elem(const std::string &src, char *dst, DWORD buf_len)
+static PDH_STATUS copy_vb_elem(const std::string &text, char *dst, DWORD buf_len)
 {
+    const std::string src = to_acp(text);
     if (src.size() >= (size_t)buf_len) return PDH_MORE_DATA_;
     if (!src.empty()) memcpy(dst, src.data(), src.size());
     dst[src.size()] = '\0';

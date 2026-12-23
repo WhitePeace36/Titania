@@ -326,7 +326,7 @@ static BOOL delete_path(const char *w, const char *u, bool dir)
 /* a device name ("C:\\dir\\nul", "CON", "lpt1"; tt_path_device) in a call that changes the namespace: it names the
  * device, not a host file of that name, so the call fails and leaves such a file alone (review 100 R3: DeleteFile,
  * MoveFile, CreateDirectory, ... deleted, renamed or made host files named nul or con). err: the error for the device. */
-static bool device_refused(const char *wpath, DWORD err)
+bool tt_device_refused(const char *wpath, DWORD err)
 {
     char dev[8];
     int kind = tt_path_device(wpath, dev);
@@ -375,7 +375,7 @@ static DWORD check_trailing_dir(const char *p, const char *u, bool allow_dir_lin
 }
 static BOOL u8_DeleteFile(LPCSTR p)
 {
-    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    if (tt_device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     if (has_trailing_sep(p)) {
         char *u = tt_win_to_unix(p);
         DWORD err = !u ? ERROR_PATH_NOT_FOUND : check_trailing_dir(p, u, true);
@@ -413,7 +413,7 @@ static BOOL u8_RemoveDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
+    if (tt_device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
     char *u = nullptr;
     bool is_ads = false;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, &is_ads)) { tt_set_last_error(err); return FALSE; }
@@ -465,7 +465,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    if (tt_device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     /* NTFS names: '<', '>', '|', '"', control characters or bad stream syntax ERROR_INVALID_NAME; a named stream
      * ("dir:s") is no directory, STATUS_NOT_A_DIRECTORY (bug: Linux made a host directory "invalid>" or "test:lol") */
     char *u = nullptr;
@@ -590,7 +590,7 @@ static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_
 static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    if (tt_device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     char *u = nullptr;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return FALSE; }
     if (!u) { tt_set_last_error(name_error(p, ERROR_FILE_NOT_FOUND)); return FALSE; }
@@ -749,7 +749,7 @@ static std::string pfr_make_nt_path(const char *p)
 static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
+    if (tt_device_refused(a, ERROR_ACCESS_DENIED) || (b && tt_device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
     if (flags & 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */) {
         if (flags & 2 /* MOVEFILE_COPY_ALLOWED */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!*a || (b && !*b)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -821,6 +821,7 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
 {
     (void)flags; (void)x; (void)y;
     if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (backup && tt_device_refused(backup, ERROR_ACCESS_DENIED)) return FALSE;
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
     if (DWORD e = tt_ads_resolve_unix(replaced, &ud, nullptr, nullptr)) { tt_set_last_error(e); return FALSE; }
     if (DWORD e = tt_ads_resolve_unix(replacement, &us, nullptr, nullptr)) { free(ud); tt_set_last_error(e); return FALSE; }

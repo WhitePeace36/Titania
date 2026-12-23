@@ -85,18 +85,6 @@ static bool read_wstr(const WCHAR *p, size_t max_chars, std::u16string *out)
     return out && tt_read_guest_wstr(p, *out, max_chars);
 }
 
-static std::u16string utf8_to_wstr(const std::string &s)
-{
-    if (s.empty()) return {};
-    WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
-    if (!w) return {};
-    size_t len = 0;
-    while (w[len]) len++;
-    std::u16string res(reinterpret_cast<const char16_t *>(w), len);
-    free(w);
-    return res;
-}
-
 static std::u16string to_lower_w(const std::u16string &s)
 {
     std::u16string out;
@@ -488,7 +476,7 @@ static WINAPI const char *tt_GetMajorTaskA(void)
         tt::ScopedLock lk(g_wds_lock);
         if (!g_wds_major_tasks.empty()) top = g_wds_major_tasks.back();
     }
-    tl_wds_major_a = tt_u16_to_utf8(top);
+    tl_wds_major_a = tt_u16_to_acp(top);
     return tl_wds_major_a.c_str();
 }
 
@@ -533,7 +521,7 @@ static WINAPI const char *tt_GetMinorTaskA(void)
         tt::ScopedLock lk(g_wds_lock);
         if (!g_wds_minor_tasks.empty()) top = g_wds_minor_tasks.back();
     }
-    tl_wds_minor_a = tt_u16_to_utf8(top);
+    tl_wds_minor_a = tt_u16_to_acp(top);
     return tl_wds_minor_a.c_str();
 }
 
@@ -1268,7 +1256,7 @@ static WINAPI BOOL tt_WdsGetBlackboardStringA(void *hBB, const WCHAR *pwszNs, co
         size_t wc = copy.bytes.size() / 2;
         std::u16string w(reinterpret_cast<const char16_t *>(copy.bytes.data()), wc);
         while (!w.empty() && w.back() == 0) w.pop_back();
-        out = tt_u16_to_utf8(w);
+        out = tt_u16_to_acp(w);
     } else {
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
@@ -1300,7 +1288,7 @@ static WINAPI BOOL tt_WdsGetBlackboardStringW(void *hBB, const WCHAR *pwszNs, co
         while (!out.empty() && out.back() == 0) out.pop_back();
     } else if (copy.type == WDS_DATA_STRINGA && !copy.bytes.empty()) {
         size_t n = strnlen(reinterpret_cast<const char *>(copy.bytes.data()), copy.bytes.size());
-        out = utf8_to_wstr(std::string(reinterpret_cast<const char *>(copy.bytes.data()), n));
+        out = tt_acp_to_u16(std::string(reinterpret_cast<const char *>(copy.bytes.data()), n));
     } else {
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
@@ -2055,7 +2043,7 @@ static WINAPI HANDLE tt_RegOpenServerA(const char *pszServerName)
         tt_set_last_error(kErrInvalidParameter);
         return nullptr;
     }
-    std::u16string w = utf8_to_wstr(name);
+    std::u16string w = tt_acp_to_u16(name);
     return tt_RegOpenServerW(pszServerName ? reinterpret_cast<const WCHAR *>(w.c_str()) : nullptr);
 }
 
@@ -2389,7 +2377,7 @@ static DWORD reg_drv_enum_a(RegDrvKind k, HANDLE hServer, DWORD *pIndex, DWORD *
         tt::ScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
-        for (const auto &kv : drv_map(srv, k)) names.push_back(tt_u16_to_utf8(kv.second.name));
+        for (const auto &kv : drv_map(srv, k)) names.push_back(tt_u16_to_acp(kv.second.name));
     }
     DWORD start = *pIndex;
     if (start >= names.size()) { *pEntries = 0; return kErrNoMoreItems; }
@@ -2414,29 +2402,29 @@ static DWORD reg_drv_enum_a(RegDrvKind k, HANDLE hServer, DWORD *pIndex, DWORD *
 }
 
 static WINAPI DWORD tt_RegCdCreateW(HANDLE h, const WCHAR *n, BOOL c, const void *p, DWORD cb) { return reg_drv_create_w(REG_DRV_CD, h, n, c, p, cb); }
-static WINAPI DWORD tt_RegCdCreateA(HANDLE h, const char *n, BOOL c, const void *p, DWORD cb) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_create_w(REG_DRV_CD, h, reinterpret_cast<const WCHAR *>(w.c_str()), c, p, cb); }
+static WINAPI DWORD tt_RegCdCreateA(HANDLE h, const char *n, BOOL c, const void *p, DWORD cb) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_create_w(REG_DRV_CD, h, reinterpret_cast<const WCHAR *>(w.c_str()), c, p, cb); }
 static WINAPI DWORD tt_RegCdDeleteW(HANDLE h, const WCHAR *n) { return reg_drv_delete_w(REG_DRV_CD, h, n); }
-static WINAPI DWORD tt_RegCdDeleteA(HANDLE h, const char *n) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_delete_w(REG_DRV_CD, h, reinterpret_cast<const WCHAR *>(w.c_str())); }
+static WINAPI DWORD tt_RegCdDeleteA(HANDLE h, const char *n) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_delete_w(REG_DRV_CD, h, reinterpret_cast<const WCHAR *>(w.c_str())); }
 static WINAPI DWORD tt_RegCdQueryW(HANDLE h, const WCHAR *n, void *p, DWORD cb, DWORD *r) { return reg_drv_query_w(REG_DRV_CD, h, n, p, cb, r); }
-static WINAPI DWORD tt_RegCdQueryA(HANDLE h, const char *n, void *p, DWORD cb, DWORD *r) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_query_w(REG_DRV_CD, h, reinterpret_cast<const WCHAR *>(w.c_str()), p, cb, r); }
+static WINAPI DWORD tt_RegCdQueryA(HANDLE h, const char *n, void *p, DWORD cb, DWORD *r) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_query_w(REG_DRV_CD, h, reinterpret_cast<const WCHAR *>(w.c_str()), p, cb, r); }
 static WINAPI DWORD tt_RegCdEnumerateW(HANDLE h, DWORD *i, DWORD *e, WCHAR *b, DWORD *cb) { return reg_drv_enum_w(REG_DRV_CD, h, i, e, b, cb); }
 static WINAPI DWORD tt_RegCdEnumerateA(HANDLE h, DWORD *i, DWORD *e, char *b, DWORD *cb) { return reg_drv_enum_a(REG_DRV_CD, h, i, e, b, cb); }
 
 static WINAPI DWORD tt_RegPdCreateW(HANDLE h, const WCHAR *n, BOOL c, const void *p, DWORD cb) { return reg_drv_create_w(REG_DRV_PD, h, n, c, p, cb); }
-static WINAPI DWORD tt_RegPdCreateA(HANDLE h, const char *n, BOOL c, const void *p, DWORD cb) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_create_w(REG_DRV_PD, h, reinterpret_cast<const WCHAR *>(w.c_str()), c, p, cb); }
+static WINAPI DWORD tt_RegPdCreateA(HANDLE h, const char *n, BOOL c, const void *p, DWORD cb) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_create_w(REG_DRV_PD, h, reinterpret_cast<const WCHAR *>(w.c_str()), c, p, cb); }
 static WINAPI DWORD tt_RegPdDeleteW(HANDLE h, const WCHAR *n) { return reg_drv_delete_w(REG_DRV_PD, h, n); }
-static WINAPI DWORD tt_RegPdDeleteA(HANDLE h, const char *n) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_delete_w(REG_DRV_PD, h, reinterpret_cast<const WCHAR *>(w.c_str())); }
+static WINAPI DWORD tt_RegPdDeleteA(HANDLE h, const char *n) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_delete_w(REG_DRV_PD, h, reinterpret_cast<const WCHAR *>(w.c_str())); }
 static WINAPI DWORD tt_RegPdQueryW(HANDLE h, const WCHAR *n, void *p, DWORD cb, DWORD *r) { return reg_drv_query_w(REG_DRV_PD, h, n, p, cb, r); }
-static WINAPI DWORD tt_RegPdQueryA(HANDLE h, const char *n, void *p, DWORD cb, DWORD *r) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_query_w(REG_DRV_PD, h, reinterpret_cast<const WCHAR *>(w.c_str()), p, cb, r); }
+static WINAPI DWORD tt_RegPdQueryA(HANDLE h, const char *n, void *p, DWORD cb, DWORD *r) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_query_w(REG_DRV_PD, h, reinterpret_cast<const WCHAR *>(w.c_str()), p, cb, r); }
 static WINAPI DWORD tt_RegPdEnumerateW(HANDLE h, DWORD *i, DWORD *e, WCHAR *b, DWORD *cb) { return reg_drv_enum_w(REG_DRV_PD, h, i, e, b, cb); }
 static WINAPI DWORD tt_RegPdEnumerateA(HANDLE h, DWORD *i, DWORD *e, char *b, DWORD *cb) { return reg_drv_enum_a(REG_DRV_PD, h, i, e, b, cb); }
 
 static WINAPI DWORD tt_RegWdCreateW(HANDLE h, const WCHAR *n, BOOL c, const void *p, DWORD cb) { return reg_drv_create_w(REG_DRV_WD, h, n, c, p, cb); }
-static WINAPI DWORD tt_RegWdCreateA(HANDLE h, const char *n, BOOL c, const void *p, DWORD cb) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_create_w(REG_DRV_WD, h, reinterpret_cast<const WCHAR *>(w.c_str()), c, p, cb); }
+static WINAPI DWORD tt_RegWdCreateA(HANDLE h, const char *n, BOOL c, const void *p, DWORD cb) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_create_w(REG_DRV_WD, h, reinterpret_cast<const WCHAR *>(w.c_str()), c, p, cb); }
 static WINAPI DWORD tt_RegWdDeleteW(HANDLE h, const WCHAR *n) { return reg_drv_delete_w(REG_DRV_WD, h, n); }
-static WINAPI DWORD tt_RegWdDeleteA(HANDLE h, const char *n) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_delete_w(REG_DRV_WD, h, reinterpret_cast<const WCHAR *>(w.c_str())); }
+static WINAPI DWORD tt_RegWdDeleteA(HANDLE h, const char *n) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_delete_w(REG_DRV_WD, h, reinterpret_cast<const WCHAR *>(w.c_str())); }
 static WINAPI DWORD tt_RegWdQueryW(HANDLE h, const WCHAR *n, void *p, DWORD cb, DWORD *r) { return reg_drv_query_w(REG_DRV_WD, h, n, p, cb, r); }
-static WINAPI DWORD tt_RegWdQueryA(HANDLE h, const char *n, void *p, DWORD cb, DWORD *r) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = utf8_to_wstr(s); return reg_drv_query_w(REG_DRV_WD, h, reinterpret_cast<const WCHAR *>(w.c_str()), p, cb, r); }
+static WINAPI DWORD tt_RegWdQueryA(HANDLE h, const char *n, void *p, DWORD cb, DWORD *r) { std::string s; if (!read_cstr(n, 256, &s)) return kErrInvalidParameter; auto w = tt_acp_to_u16(s); return reg_drv_query_w(REG_DRV_WD, h, reinterpret_cast<const WCHAR *>(w.c_str()), p, cb, r); }
 static WINAPI DWORD tt_RegWdEnumerateW(HANDLE h, DWORD *i, DWORD *e, WCHAR *b, DWORD *cb) { return reg_drv_enum_w(REG_DRV_WD, h, i, e, b, cb); }
 static WINAPI DWORD tt_RegWdEnumerateA(HANDLE h, DWORD *i, DWORD *e, char *b, DWORD *cb) { return reg_drv_enum_a(REG_DRV_WD, h, i, e, b, cb); }
 
@@ -2471,7 +2459,7 @@ static WINAPI DWORD tt_RegWinStationCreateA(HANDLE hServer, const char *pszName,
 {
     std::string s;
     if (!read_cstr(pszName, 256, &s)) return kErrInvalidParameter;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_RegWinStationCreateW(hServer, reinterpret_cast<const WCHAR *>(w.c_str()), bCreate, pCfg, cbCfg);
 }
 
@@ -2489,7 +2477,7 @@ static WINAPI DWORD tt_RegWinStationDeleteA(HANDLE hServer, const char *pszName)
 {
     std::string s;
     if (!read_cstr(pszName, 256, &s)) return kErrInvalidParameter;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_RegWinStationDeleteW(hServer, reinterpret_cast<const WCHAR *>(w.c_str()));
 }
 
@@ -2530,7 +2518,7 @@ static WINAPI DWORD tt_RegWinStationQueryA(HANDLE hServer, const char *pszName, 
 {
     std::string s;
     if (!read_cstr(pszName, 256, &s)) return kErrInvalidParameter;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_RegWinStationQueryEx(hServer, reinterpret_cast<const WCHAR *>(w.c_str()), pCfg, cbCfg, pcbRet, FALSE);
 }
 
@@ -2586,7 +2574,7 @@ static WINAPI DWORD tt_RegWinStationEnumerateA(HANDLE hServer, DWORD *pIndex, DW
         tt::ScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
-        for (const auto &kv : srv->winstations) names.push_back(tt_u16_to_utf8(kv.second.name));
+        for (const auto &kv : srv->winstations) names.push_back(tt_u16_to_acp(kv.second.name));
     }
     DWORD start = *pIndex;
     if (start >= names.size()) { *pEntries = 0; return kErrNoMoreItems; }
@@ -2707,7 +2695,7 @@ static WINAPI DWORD tt_RegWinStationQuerySecurityA(HANDLE hServer, const char *p
 {
     std::string s;
     if (!read_cstr(pszName, 256, &s)) return kErrInvalidParameter;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_RegWinStationQuerySecurityW(hServer, reinterpret_cast<const WCHAR *>(w.c_str()), pSD, cbSD, pcbRet);
 }
 
@@ -2734,7 +2722,7 @@ static WINAPI DWORD tt_RegWinStationSetSecurityA(HANDLE hServer, const char *psz
 {
     std::string s;
     if (!read_cstr(pszName, 256, &s)) return kErrInvalidParameter;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_RegWinStationSetSecurityW(hServer, reinterpret_cast<const WCHAR *>(w.c_str()), pSD, cbSD);
 }
 
@@ -2783,7 +2771,7 @@ static WINAPI DWORD tt_RegConsoleShadowQueryA(HANDLE hServer, const char *pszNam
 {
     std::string s;
     if (!read_cstr(pszName, 256, &s)) return kErrInvalidParameter;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_RegConsoleShadowQueryW(hServer, reinterpret_cast<const WCHAR *>(w.c_str()), pdwShadow);
 }
 
@@ -2819,7 +2807,7 @@ static WINAPI DWORD tt_RegDefaultUserConfigQueryA(const char *pszServer, void *p
 {
     std::string s;
     if (pszServer && !read_cstr(pszServer, 256, &s)) return kErrInvalidParameter;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     /* Win11 USERCONFIGA fits within 2048 bytes (~1280). */
     return reg_default_user_config_query(pszServer ? reinterpret_cast<const WCHAR *>(w.c_str()) : nullptr,
                                          pCfg, cbCfg, pcbRet, 1280u);
@@ -4419,7 +4407,7 @@ static WINAPI INT tt_bcp_initA(HANDLE hdbc, const char *szTable, const char *szD
     if (!hdbc || !read_cstr(szTable, 512, &tbl) || tbl.empty()) return BCP_FAIL;
     if (szDataFile && !read_cstr(szDataFile, 1024, &dfile)) return BCP_FAIL;
     if (szErrorFile && !read_cstr(szErrorFile, 1024, &efile)) return BCP_FAIL;
-    auto wt = utf8_to_wstr(tbl), wd = utf8_to_wstr(dfile), we = utf8_to_wstr(efile);
+    auto wt = tt_acp_to_u16(tbl), wd = tt_acp_to_u16(dfile), we = tt_acp_to_u16(efile);
     return tt_bcp_initW(hdbc, reinterpret_cast<const WCHAR *>(wt.c_str()),
                         szDataFile ? reinterpret_cast<const WCHAR *>(wd.c_str()) : nullptr,
                         szErrorFile ? reinterpret_cast<const WCHAR *>(we.c_str()) : nullptr,
@@ -4724,7 +4712,7 @@ static WINAPI INT tt_bcp_writefmtA(HANDLE hdbc, const char *szFormatFile)
 {
     std::string s;
     if (!read_cstr(szFormatFile, 1024, &s)) return BCP_FAIL;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_bcp_writefmtW(hdbc, reinterpret_cast<const WCHAR *>(w.c_str()));
 }
 
@@ -4785,7 +4773,7 @@ static WINAPI INT tt_bcp_readfmtA(HANDLE hdbc, const char *szFormatFile)
 {
     std::string s;
     if (!read_cstr(szFormatFile, 1024, &s)) return BCP_FAIL;
-    auto w = utf8_to_wstr(s);
+    auto w = tt_acp_to_u16(s);
     return tt_bcp_readfmtW(hdbc, reinterpret_cast<const WCHAR *>(w.c_str()));
 }
 

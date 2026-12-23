@@ -558,6 +558,8 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     if (!qualified) { tt_set_last_error(0); return 1223 /* ERROR_CANCELLED */; }
     char *a = tt_w2u(p, -1);
     if (!a) { tt_set_last_error(8); return 8; }
+    extern bool tt_device_refused(const char *wpath, DWORD err);   /* file_path.cpp */
+    if (tt_device_refused(a, ERROR_ACCESS_DENIED)) { free(a); return (LONG)tt_get_last_error(); }   /* as CreateDirectory */
     char *u = tt_win_to_unix(a); free(a);
     if (!u || !*u) { free(u); tt_set_last_error(161); return 161; }
     int e = 0;

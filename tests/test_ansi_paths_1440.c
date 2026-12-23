@@ -1,0 +1,633 @@
+/*
+ * test_ansi_paths_1440: names outside ASCII through the functions of the A family. A program gets and gives them in its ANSI
+ * code page (file functions: the OEM code page after SetFileApisToOEM), never in UTF-8, and a length counts bytes.
+ *  - SearchPathA, OpenFile, LZOpenFile, GetExpandedName (DUP-1), Process32First, Module32First, LdrQueryProcessModuleInformation
+ *    (DUP-2), and the same mistake in msdelta, pdh, gdiplus, avicap32, cfgmgr32, jsproxy, npptools, rpcrt4, regapi, wdscore,
+ *    inetcomm and atmlib
+ *  - LZOpenFile with OF_CREATE or OF_DELETE never turns to the packed name (DUP-10)
+ *  - CreateHardLink, CreateSymbolicLink, SHCreateDirectoryEx and ReplaceFile's backup make no file with a device's name (DUP-13)
+ * run_tests.sh runs it under the ANSI code pages 1252, 932, 936 and UTF-8 (TITANIA_LOCALE, TITANIA_ACP), as a user whose name
+ * is not ASCII either.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include <lzexpand.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <rpc.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
+
+static int fails;
+#define CHECK(c, fmt, ...) do { if (!(c)) { printf("FAIL line %d: " fmt " [%s]\n", __LINE__, ##__VA_ARGS__, #c); fails++; } } while (0)
+#define PROC(ret, name, args) ret (WINAPI *p##name) args = (ret (WINAPI *) args)(void *)GetProcAddress(m, #name); \
+    CHECK(p##name != NULL, #name " missing")
+
+static const WCHAR *name;       /* a name with characters outside ASCII, all in the ANSI code page */
+static WCHAR dir[MAX_PATH];     /* a folder of that name, with a backslash at the end */
+
+static UINT file_cp(void) { return AreFileApisANSI() ? CP_ACP : CP_OEMCP; }
+/* w as the program sees it; four results live at a time */
+static const char *cv(UINT cp, const WCHAR *w)
+{
+    static char buf[4][1024];
+    static int i;
+    char *b = buf[i++ & 3];
+    int n = WideCharToMultiByte(cp, 0, w, -1, b, sizeof buf[0], NULL, NULL);
+    CHECK(n > 0, "WideCharToMultiByte");
+    return b;
+}
+#define A(w) cv(CP_ACP, w)
+#define F(w) cv(file_cp(), w)
+static const WCHAR *in_dir(const WCHAR *file)
+{
+    static WCHAR buf[4][MAX_PATH];
+    static int i;
+    WCHAR *b = buf[i++ & 3];
+    swprintf(b, MAX_PATH, L"%ls%ls", dir, file);
+    return b;
+}
+/* for messages: bytes, whatever the code page */
+static const char *hex(const char *s)
+{
+    static char buf[4][400];
+    static int i;
+    char *b = buf[i++ & 3], *p = b;
+    for (*p = 0; s && *s && p < b + 390; s++) p += sprintf(p, (BYTE)*s < 0x80 && *s != '<' ? "%c" : "<%02X>", (BYTE)*s);
+    return b;
+}
+static void put(const WCHAR *path, const void *data, DWORD n)
+{
+    DWORD wr = 0;
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, data, n, &wr, NULL) && wr == n, "create %s: %lu", hex(cv(CP_UTF8, path)), GetLastError());
+    CloseHandle(h);
+}
+static BOOL there(const WCHAR *path) { return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; }
+static int same_file(HANDLE h, const WCHAR *path)
+{
+    BY_HANDLE_FILE_INFORMATION a, b;
+    HANDLE o = CreateFileW(path, 0, 7, NULL, OPEN_EXISTING, 0, NULL);
+    int r = GetFileInformationByHandle(h, &a) && GetFileInformationByHandle(o, &b) &&
+            a.nFileIndexLow == b.nFileIndexLow && a.nFileIndexHigh == b.nFileIndexHigh;
+    CloseHandle(o);
+    return r;
+}
+
+/* ---- DUP-1: SearchPathA, OpenFile, LZOpenFile, GetExpandedName; twice, with the ANSI and with the OEM code page */
+static void t_search_path(void)
+{
+    WCHAR file[64], want[MAX_PATH];
+    swprintf(file, 64, L"%ls.dat", name);
+    wcscpy(want, in_dir(file));
+    const char *a = F(want), *fa = F(file), *da = F(dir);
+    DWORD len = (DWORD)strlen(a);
+    char buf[600], *part = NULL;
+
+    SetLastError(77);
+    DWORD r = SearchPathA(da, fa, NULL, sizeof buf, buf, &part);
+    CHECK(r == len && !strcmp(buf, a), "SearchPathA %lu of %lu: %s, not %s (error %lu)", r, len, hex(buf), hex(a), GetLastError());
+    CHECK(r && part == buf + strlen(da) && !strcmp(part, fa), "the file part at %d, not %d", part ? (int)(part - buf) : -1, (int)strlen(da));
+    r = SearchPathA(da, F(name), ".dat", sizeof buf, buf, NULL);
+    CHECK(r == len && !strcmp(buf, a), "with an extension %lu: %s", r, hex(buf));
+    r = SearchPathA(da, fa, NULL, 0, NULL, NULL);
+    CHECK(r == len + 1, "size asked for: %lu, not %lu", r, len + 1);
+    memset(buf, '#', sizeof buf);
+    r = SearchPathA(da, fa, NULL, len, buf, NULL);       /* the 0 at the end has no room */
+    CHECK(r == len + 1 && buf[0] == '#' && buf[len] == '#', "one byte short: %lu, not %lu, buffer %02X", r, len + 1, (BYTE)buf[0]);
+    memset(buf, '#', sizeof buf);
+    r = SearchPathA(da, fa, NULL, len + 1, buf, NULL);
+    CHECK(r == len && !strcmp(buf, a) && buf[len + 1] == '#', "exactly enough: %lu, not %lu", r, len);
+}
+static void t_open_file(void)
+{
+    WCHAR file[64], want[MAX_PATH];
+    OFSTRUCT of;
+    swprintf(file, 64, L"%ls.dat", name);
+    wcscpy(want, in_dir(file));
+    const char *a = F(want);
+    HFILE f = OpenFile(a, &of, OF_READ);
+    CHECK(f != HFILE_ERROR && of.nErrCode == 0, "OpenFile: error %u", of.nErrCode);
+    CHECK(f != HFILE_ERROR && same_file((HANDLE)(LONG_PTR)f, want), "another file");
+    CHECK(!strcmp((char *)of.szPathName, a), "szPathName %s, not %s", hex((char *)of.szPathName), hex(a));
+    if (f != HFILE_ERROR) CloseHandle((HANDLE)(LONG_PTR)f);
+    CHECK(OpenFile(a, &of, OF_EXIST) == 1, "OF_EXIST: error %u", of.nErrCode);
+    CHECK(OpenFile(NULL, &of, OF_EXIST | OF_REOPEN) == 1, "OF_REOPEN: error %u", of.nErrCode);
+    /* by its name alone, from the current folder */
+    SetCurrentDirectoryW(dir);
+    CHECK(OpenFile(F(file), &of, OF_EXIST) == 1 && !strcmp((char *)of.szPathName, a), "from the current folder: error %u, %s", of.nErrCode, hex((char *)of.szPathName));
+    SetCurrentDirectoryW(L"C:\\");
+    const WCHAR *gone = in_dir(L"gone.dat");
+    put(gone, "x", 1);
+    CHECK(OpenFile(F(gone), &of, OF_DELETE) == 1 && !there(gone), "OF_DELETE: error %u", of.nErrCode);
+}
+static void t_lz(void)
+{
+    /* a packed file: "SZDD", method 'A', last character '1', size 1; one flag byte and the literal 'z' */
+    static const BYTE packed[] = { 'S','Z','D','D',0x88,0xF0,0x27,0x33,'A','1', 1,0,0,0, 1,'z' };
+    OFSTRUCT of;
+    char out[MAX_PATH], b[2] = "";
+    WCHAR outw[MAX_PATH], file[64];
+    put(in_dir(L"p.tx_"), packed, sizeof packed);
+    INT h = LZOpenFileA((LPSTR)F(in_dir(L"p.tx1")), &of, OF_READ);
+    CHECK(h >= 0 && LZRead(h, b, 1) == 1 && b[0] == 'z', "LZOpenFileA of the packed file: %d, error %u", h, of.nErrCode);
+    CHECK(!strcmp((char *)of.szPathName, F(in_dir(L"p.tx_"))), "szPathName %s", hex((char *)of.szPathName));
+    if (h >= 0) LZClose(h);
+    h = LZOpenFileW((LPWSTR)in_dir(L"p.tx1"), &of, OF_READ);
+    CHECK(h >= 0, "LZOpenFileW: %d, error %u", h, of.nErrCode);
+    if (h >= 0) LZClose(h);
+    /* the extension is one character, whatever its bytes: "a.<c>" is packed as "a.<c>_" */
+    swprintf(file, 64, L"a.%lc_", name[0]);
+    put(in_dir(file), packed, sizeof packed);
+    file[3] = 0;
+    h = LZOpenFileA((LPSTR)F(in_dir(file)), &of, OF_READ);
+    CHECK(h >= 0, "LZOpenFileA of %s: %d, error %u", hex(F(file)), h, of.nErrCode);
+    if (h >= 0) LZClose(h);
+    CHECK(GetExpandedNameA((LPSTR)F(in_dir(L"p.tx_")), out) == 1 && !strcmp(out, F(in_dir(L"p.tx1"))), "GetExpandedNameA: %s", hex(out));
+    outw[0] = 0;
+    GetExpandedNameW((LPWSTR)in_dir(L"p.tx_"), outw);
+    CHECK(!wcscmp(outw, in_dir(L"p.tx1")), "GetExpandedNameW: %s", hex(A(outw)));
+    /* a last character whose second byte is '_' is not a '_': the name stays */
+    if (GetACP() == 932) {
+        const WCHAR *w = in_dir(L"q.ab\u30C0");
+        put(w, packed, sizeof packed);
+        CHECK(GetExpandedNameA((LPSTR)F(w), out) == 1 && !strcmp(out, F(w)), "GetExpandedNameA: %s, not %s", hex(out), hex(F(w)));
+    }
+}
+
+/* ---- DUP-10: only a file that is opened may be the packed one */
+static void t_lz_modes(void)
+{
+    OFSTRUCT of;
+    static const WCHAR t[] = L"C:\\lzt.dat", t_[] = L"C:\\lzt.da_", x[] = L"C:\\lzx.txt", x_[] = L"C:\\lzx.tx_";
+    char p[] = "C:\\lzt.dat";
+    put(t, "old", 3);
+    DeleteFileW(t_); DeleteFileW(x);
+    HANDLE held = CreateFileW(t, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    INT h = LZOpenFileA(p, &of, OF_CREATE);
+    CHECK(h < 0 && of.nErrCode == ERROR_SHARING_VIOLATION, "OF_CREATE of a file in use: %d, error %u, %s", h, of.nErrCode, (char *)of.szPathName);
+    CHECK(!there(t_), "OF_CREATE made lzt.da_");
+    if (h >= 0) CloseHandle((HANDLE)(LONG_PTR)h);
+    CloseHandle(held);
+    put(x_, "packed", 6);
+    strcpy(p, "C:\\lzx.txt");
+    h = LZOpenFileA(p, &of, OF_DELETE);
+    CHECK(h < 0 && of.nErrCode == ERROR_FILE_NOT_FOUND, "OF_DELETE of a missing file: %d, error %u", h, of.nErrCode);
+    CHECK(there(x_), "OF_DELETE deleted the packed file lzx.tx_");
+    h = LZOpenFileA(p, &of, OF_EXIST);
+    CHECK(h == 1 && !strcmp((char *)of.szPathName, "C:\\lzx.tx_"), "OF_EXIST still finds the packed file: %d", h);
+    DeleteFileW(t); DeleteFileW(t_); DeleteFileW(x_);
+}
+
+/* ---- DUP-13: a device's name never becomes a file */
+static int listed(const WCHAR *folder, const WCHAR *file)
+{
+    WIN32_FIND_DATAW fd;
+    WCHAR pat[MAX_PATH];
+    int hit = 0;
+    swprintf(pat, MAX_PATH, L"%ls*", folder);
+    HANDLE h = FindFirstFileW(pat, &fd);
+    CHECK(h != INVALID_HANDLE_VALUE, "FindFirstFile");
+    do hit |= !_wcsicmp(fd.cFileName, file); while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return hit;
+}
+static void t_devices(void)
+{
+    static const WCHAR *const dev[] = { L"NUL", L"com7" };   /* after a folder only NUL is a device, alone com7 is one too */
+    static const char *const what[] = { "CreateHardLinkW", "CreateSymbolicLinkW", "SHCreateDirectoryExW", "ReplaceFileW" };
+    WCHAR r[MAX_PATH], s[MAX_PATH], d[MAX_PATH], sub[MAX_PATH];
+    wcscpy(r, in_dir(L"replaced")); wcscpy(s, in_dir(L"replacement"));
+    put(r, "old", 3); put(s, "newer", 5);
+    for (int i = 0; i < 8; i++) {   /* each call in a folder of its own */
+        swprintf(sub, MAX_PATH, L"%lsdev%d\\", dir, i);
+        CreateDirectoryW(sub, NULL);
+        SetCurrentDirectoryW(sub);
+        swprintf(d, MAX_PATH, L"%ls%ls", i & 1 ? L"" : sub, dev[i & 1]);
+        SetLastError(0);
+        BOOL made = i / 2 == 0 ? CreateHardLinkW(d, r, NULL) : i / 2 == 1 ? CreateSymbolicLinkW(d, r, 2)
+                  : i / 2 == 2 ? !SHCreateDirectoryExW(NULL, d, NULL) : ReplaceFileW(r, s, d, 0, NULL, NULL);
+        CHECK(!made && (i / 2 == 2 || GetLastError()), "%s says it made %ls", what[i / 2], dev[i & 1]);
+        CHECK(!listed(sub, dev[i & 1]), "%s made a file %ls", what[i / 2], dev[i & 1]);
+    }
+    SetCurrentDirectoryW(L"C:\\");
+    WIN32_FILE_ATTRIBUTE_DATA fa = { 0 };
+    CHECK(GetFileAttributesExW(r, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == 3 && there(s), "ReplaceFileW moved files and failed");
+}
+
+/* ---- DUP-2: the child is a copy of this program in a folder of that name */
+typedef struct {
+    HANDLE Section; void *MappedBase, *ImageBase; ULONG ImageSize, Flags;
+    USHORT LoadOrderIndex, InitOrderIndex, LoadCount, NameOffset; char FullPathName[256];
+} MODINFO;
+/* got holds want, or as many whole characters of it as fit into cap bytes with the 0 */
+static int fits(const char *got, const WCHAR *want, size_t cap)
+{
+    WCHAR back[MAX_PATH * 2];
+    const char *a = A(want);
+    if (strlen(a) < cap) return !strcmp(got, a);
+    size_t n = strnlen(got, cap);
+    if (n >= cap || n + 4 < cap) return 0;
+    int k = MultiByteToWideChar(CP_ACP, GetACP() == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0, got, -1, back, MAX_PATH * 2);
+    return k > 1 && !wcsncmp(back, want, k - 1);
+}
+static int child(void)
+{
+    WCHAR self[MAX_PATH * 2];
+    GetModuleFileNameW(NULL, self, MAX_PATH * 2);
+    const WCHAR *base = wcsrchr(self, '\\') + 1;
+    MODULEENTRY32 me = { .dwSize = sizeof me };
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    CHECK(Module32First(s, &me), "Module32First: %lu", GetLastError());
+    CHECK(fits(me.szModule, base, sizeof me.szModule), "szModule %s, not %s", hex(me.szModule), hex(A(base)));
+    CHECK(fits(me.szExePath, self, sizeof me.szExePath), "szExePath %s, not %s", hex(me.szExePath), hex(A(self)));
+    CloseHandle(s);
+    static BYTE info[256 * 1024];
+    HMODULE m = GetModuleHandleA("ntdll.dll");
+    PROC(LONG, LdrQueryProcessModuleInformation, (void *, ULONG, ULONG *));
+    LONG st = pLdrQueryProcessModuleInformation(info, sizeof info, NULL);
+    const MODINFO *mi = (const MODINFO *)(info + sizeof(void *));
+    CHECK(!st && fits(mi->FullPathName, self, sizeof mi->FullPathName), "LdrQueryProcessModuleInformation %lx: %s", st, hex(mi->FullPathName));
+    size_t off = strlen(A(self)) - strlen(A(base));
+    if (strlen(A(self)) < sizeof mi->FullPathName) CHECK(mi->NameOffset == off, "NameOffset %u, not %u", mi->NameOffset, (unsigned)off);
+    return fails;
+}
+static HANDLE start(const WCHAR *exe, PROCESS_INFORMATION *pi)
+{
+    WCHAR self[MAX_PATH], cmd[] = L"x child";
+    STARTUPINFOW si = { .cb = sizeof si };
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    CHECK(CopyFileW(self, exe, FALSE), "CopyFileW: %lu", GetLastError());
+    BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, pi);
+    CHECK(ok, "CreateProcessW: %lu", GetLastError());
+    return ok ? pi->hProcess : NULL;
+}
+static void finish(PROCESS_INFORMATION *pi)
+{
+    DWORD code = 99;
+    ResumeThread(pi->hThread);
+    CHECK(WaitForSingleObject(pi->hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi->hProcess, &code) && !code, "the child: %lu failed checks", code);
+    CloseHandle(pi->hThread); CloseHandle(pi->hProcess);
+}
+static void t_pdh_instances(void);
+static void t_toolhelp(void)
+{
+    WCHAR exe[MAX_PATH], file[64];
+    PROCESS_INFORMATION pi;
+    swprintf(file, 64, L"%ls.exe", name);
+    wcscpy(exe, in_dir(file));
+    if (!start(exe, &pi)) return;
+    PROCESSENTRY32 pe = { .dwSize = sizeof pe };
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    BOOL more = Process32First(s, &pe);
+    while (more && pe.th32ProcessID != pi.dwProcessId) more = Process32Next(s, &pe);
+    CHECK(more && !strcmp(pe.szExeFile, A(file)), "Process32Next: %s, not %s", more ? hex(pe.szExeFile) : "no such process", hex(A(file)));
+    CloseHandle(s);
+    t_pdh_instances();
+    finish(&pi);
+    /* a path longer than the arrays: cut after a whole character */
+    WCHAR deep[MAX_PATH * 2];
+    wcscpy(deep, dir);
+    while (wcslen(deep) < 190) {
+        for (int i = 0; i < 30; i++) wcsncat(deep, name, 1);
+        CHECK(CreateDirectoryW(deep, NULL), "CreateDirectoryW: %lu", GetLastError());
+        wcscat(deep, L"\\");
+    }
+    wcscat(deep, L"d.exe");
+    if (start(deep, &pi)) finish(&pi);
+}
+
+/* ---- the same mistake elsewhere */
+static void t_pdh_instances(void)
+{
+    static char inst[64 * 1024], ctrs[64 * 1024];
+    DWORD ci = sizeof inst, cc = sizeof ctrs;
+    const char *want = A(name);
+    int hit = 0;
+    PDH_STATUS st = PdhEnumObjectItemsA(NULL, NULL, "Process", ctrs, &cc, inst, &ci, PERF_DETAIL_WIZARD, 0);
+    for (const char *p = inst; !st && *p; p += strlen(p) + 1) hit |= !strcmp(p, want);
+    CHECK(hit, "PdhEnumObjectItemsA %lx: no process %s", (long)st, hex(want));
+    PDH_HQUERY q;
+    PDH_HCOUNTER c;
+    CHECK(!PdhOpenQueryA(NULL, 0, &q) && !PdhAddCounterA(q, "\\Process(*)\\ID Process", 0, &c) && !PdhCollectQueryData(q), "PdhAddCounterA(*)");
+    static union { PDH_RAW_COUNTER_ITEM_A raw[1]; PDH_FMT_COUNTERVALUE_ITEM_A fmt[1]; char b[256 * 1024]; } u;
+    for (int f = 0; f < 2; f++) {
+        DWORD cb = 0, n = 0;
+        st = f ? PdhGetFormattedCounterArrayA(c, PDH_FMT_LARGE, &cb, &n, NULL) : PdhGetRawCounterArrayA(c, &cb, &n, NULL);
+        CHECK(st == (PDH_STATUS)PDH_MORE_DATA && cb < sizeof u, "size of the array %d: %lx", f, (long)st);
+        DWORD size = f ? sizeof u.fmt[0] * n : sizeof u.raw[0] * n;
+        st = f ? PdhGetFormattedCounterArrayA(c, PDH_FMT_LARGE, &cb, &n, u.fmt) : PdhGetRawCounterArrayA(c, &cb, &n, u.raw);
+        hit = 0;
+        for (DWORD i = 0; !st && i < n; i++) {
+            const char *s = f ? u.fmt[i].szName : u.raw[i].szName;
+            hit |= !strcmp(s, want);
+            size += (DWORD)strlen(s) + 1;
+        }
+        CHECK(!st && hit, "the array %d %lx: no process %s", f, (long)st, hex(want));
+        CHECK(size == cb, "the array %d: %lu bytes, said %lu", f, size, cb);
+    }
+    PdhCloseQuery(q);
+}
+static void t_pdh_paths(void)
+{
+    WCHAR path[128];
+    static union { PDH_COUNTER_PATH_ELEMENTS_A el; PDH_COUNTER_INFO_A ia; PDH_COUNTER_INFO_W iw; char b[4096]; } u;
+    PDH_HQUERY q;
+    PDH_HCOUNTER ca, cw;
+    DWORD cb = sizeof u;
+    swprintf(path, 128, L"\\Process(%ls)\\ID Process", name);
+    CHECK(!PdhParseCounterPathA(A(path), &u.el, &cb, 0) && !strcmp(u.el.szInstanceName, A(name)) && !strcmp(u.el.szCounterName, "ID Process"),
+          "PdhParseCounterPathA: %s", hex(u.el.szInstanceName));
+    PdhOpenQueryA(NULL, 0, &q);
+    CHECK(!PdhAddCounterA(q, A(path), 0, &ca) && !PdhAddCounterW(q, path, 0, &cw), "PdhAddCounter");
+    cb = sizeof u;
+    CHECK(!PdhGetCounterInfoW(ca, FALSE, &cb, &u.iw) && !wcscmp(u.iw.szInstanceName, name), "added with A, asked with W: %s", hex(cv(CP_UTF8, u.iw.szInstanceName)));
+    DWORD need = 0;
+    CHECK(PdhGetCounterInfoA(cw, FALSE, &need, NULL) == (PDH_STATUS)PDH_MORE_DATA, "size");
+    memset(&u, '#', sizeof u);
+    cb = need;
+    CHECK(!PdhGetCounterInfoA(cw, FALSE, &cb, &u.ia) && !strcmp(u.ia.szInstanceName, A(name)), "added with W, asked with A: %s", hex(u.ia.szInstanceName));
+    CHECK(cb == need && u.b[need] == '#' && u.b[need - 1] == 0, "PdhGetCounterInfoA: %lu bytes, said %lu", cb, need);
+    PdhCloseQuery(q);
+    PDH_COUNTER_PATH_ELEMENTS_A el = { NULL, (char *)"Process", (char *)A(name), NULL, 0, (char *)"ID Process" };
+    char got[256];
+    cb = sizeof got;
+    CHECK(!PdhMakeCounterPathA(&el, got, &cb, 0) && strstr(got, A(path)) && cb == strlen(got) + 1, "PdhMakeCounterPathA %lu: %s", cb, hex(got));
+    DWORD index = 0;
+    cb = 64;
+    CHECK(!PdhParseInstanceNameA(A(name), got, &cb, got + 100, &(DWORD){ 64 }, &index) && !strcmp(got, A(name)) && cb == strlen(A(name)) + 1, "PdhParseInstanceNameA: %s", hex(got));
+}
+static void t_msdelta(void)
+{
+    typedef struct { const void *p; SIZE_T n; BOOL edit; } IN_;
+    typedef struct { DWORD n; BYTE v[32]; } HASH;
+    HMODULE m = LoadLibraryA("msdelta.dll");
+    PROC(BOOL, CreateDeltaA, (INT64, INT64, INT64, LPCSTR, LPCSTR, LPCSTR, LPCSTR, IN_, const FILETIME *, DWORD, LPCSTR));
+    PROC(BOOL, ApplyDeltaA, (INT64, LPCSTR, LPCSTR, LPCSTR));
+    PROC(BOOL, GetDeltaSignatureA, (INT64, DWORD, LPCSTR, HASH *));
+    PROC(BOOL, GetDeltaSignatureW, (INT64, DWORD, LPCWSTR, HASH *));
+    HASH a = { 0 }, w = { 0 };
+    IN_ none = { 0 };
+    put(in_dir(L"src"), "one two three", 13); put(in_dir(L"tgt"), "one two four", 12);
+    CHECK(pCreateDeltaA(1, 0, 0, A(in_dir(L"src")), A(in_dir(L"tgt")), NULL, NULL, none, NULL, 0x8004, A(in_dir(L"delta"))), "CreateDeltaA: %lu", GetLastError());
+    CHECK(there(in_dir(L"delta")) && pApplyDeltaA(0, A(in_dir(L"src")), A(in_dir(L"delta")), A(in_dir(L"out"))) && there(in_dir(L"out")), "ApplyDeltaA: %lu", GetLastError());
+    CHECK(pGetDeltaSignatureW(1, 0x8004, in_dir(L"tgt"), &w) && pGetDeltaSignatureA(1, 0x8004, A(in_dir(L"tgt")), &a) && a.n == 20 && !memcmp(&a, &w, sizeof a), "GetDeltaSignatureA: %lu", GetLastError());
+}
+/* a font whose family has that name: Arial with another name table entry */
+static void t_gdiplus(void)
+{
+    HMODULE m = LoadLibraryA("gdiplus.dll");
+    struct { UINT32 v; void *cb; BOOL a, b; } in = { 1 };
+    ULONG_PTR tok = 0;
+    void *font = NULL, *fam = NULL;
+    WCHAR got[LF_FACESIZE] = L"";
+    PROC(int, GdiplusStartup, (ULONG_PTR *, const void *, void *));
+    PROC(void, GdiplusShutdown, (ULONG_PTR));
+    PROC(int, GdipCreateFontFromLogfontA, (HDC, const LOGFONTA *, void **));
+    PROC(int, GdipGetFamily, (void *, void **));
+    PROC(int, GdipGetFamilyName, (void *, WCHAR *, LANGID));
+    PROC(int, GdipDeleteFont, (void *));
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT arial = CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial"), old = SelectObject(dc, arial);
+    DWORD n = GetFontData(dc, 0, 0, NULL, 0);
+    CHECK(n != GDI_ERROR && n > 100, "GetFontData: %lu", n);
+    BYTE *d = calloc(1, n + 1);
+    GetFontData(dc, 0, 0, d, n);
+#define BE(p) ((p)[0] << 8 | (p)[1])
+    for (int i = 0; i < BE(d + 4); i++) {
+        const BYTE *t = d + 12 + 16 * i;
+        if (memcmp(t, "name", 4)) continue;
+        BYTE *nt = d + ((DWORD)BE(t + 8) << 16 | BE(t + 10)), *str = nt + BE(nt + 4);
+        for (int r = 0; r < BE(nt + 2); r++) {
+            BYTE *rec = nt + 6 + 12 * r, *s = str + BE(rec + 10);
+            int id = BE(rec + 6), len = (int)wcslen(name) * 2;
+            if (BE(rec) != 3 || (id != 1 && id != 4 && id != 16) || BE(rec + 8) < len) { rec[7] = 99; continue; }   /* (99: no name we know) */
+            for (int k = 0; k < len / 2; k++) { s[2 * k] = (BYTE)(name[k] >> 8); s[2 * k + 1] = (BYTE)name[k]; }
+            rec[8] = 0; rec[9] = (BYTE)len;
+        }
+    }
+    put(in_dir(L"f.ttf"), d, n);
+    free(d);
+    DeleteObject(SelectObject(dc, old));
+    CHECK(AddFontResourceExA(A(in_dir(L"f.ttf")), FR_PRIVATE, NULL) == 1, "AddFontResourceExA");
+    LOGFONTA lf = { .lfHeight = -20, .lfWeight = 400, .lfCharSet = DEFAULT_CHARSET };
+    strcpy(lf.lfFaceName, A(name));
+    CHECK(!pGdiplusStartup(&tok, &in, NULL), "GdiplusStartup");
+    int st = pGdipCreateFontFromLogfontA(dc, &lf, &font);
+    CHECK(!st && !pGdipGetFamily(font, &fam) && !pGdipGetFamilyName(fam, got, 0) && !wcscmp(got, name), "GdipCreateFontFromLogfontA %d: the family %s", st, hex(cv(CP_UTF8, got)));
+    if (font) pGdipDeleteFont(font);
+    pGdiplusShutdown(tok);
+    RemoveFontResourceExW(in_dir(L"f.ttf"), FR_PRIVATE, NULL);
+    DeleteDC(dc);
+}
+static void t_avicap(void)
+{
+    HMODULE m = LoadLibraryA("avicap32.dll");
+    WCHAR got[64] = L"";
+    PROC(HWND, capCreateCaptureWindowA, (LPCSTR, DWORD, int, int, int, int, HWND, int));
+    HWND w = pcapCreateCaptureWindowA(A(name), WS_POPUP, 0, 0, 10, 10, NULL, 0);
+    CHECK(w && GetWindowTextW(w, got, 64) == (int)wcslen(name) && !wcscmp(got, name), "capCreateCaptureWindowA: %s", hex(cv(CP_UTF8, got)));
+    if (w) DestroyWindow(w);
+}
+static void t_cfgmgr32(void)
+{
+    static const GUID g = { 0xE7A1D3C2, 0x1440, 0x4A5B, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    HMODULE m = LoadLibraryA("cfgmgr32.dll");
+    PROC(DWORD, CM_Locate_DevNodeA, (DWORD *, char *, ULONG));
+    PROC(DWORD, CM_Register_Device_InterfaceA, (DWORD, const GUID *, LPCSTR, LPSTR, ULONG *, ULONG));
+    PROC(DWORD, CM_Register_Device_InterfaceW, (DWORD, const GUID *, LPCWSTR, LPWSTR, ULONG *, ULONG));
+    PROC(DWORD, CM_Unregister_Device_InterfaceA, (LPCSTR, ULONG));
+    PROC(DWORD, CM_Unregister_Device_InterfaceW, (LPCWSTR, ULONG));
+    DWORD dn = 0;
+    WCHAR w[512] = L"";
+    char a[1024] = "";
+    ULONG nw = 512, na = 0;
+    CHECK(!pCM_Locate_DevNodeA(&dn, NULL, 0), "CM_Locate_DevNodeA");
+    CHECK(!pCM_Register_Device_InterfaceW(dn, &g, name, w, &nw, 0) && !pCM_Unregister_Device_InterfaceW(w, 0), "CM_Register_Device_InterfaceW");
+    DWORD r = pCM_Register_Device_InterfaceA(dn, &g, A(name), NULL, &na, 0), len = (DWORD)strlen(A(w));
+    CHECK(r == 0x1A /* CR_BUFFER_SMALL */ && na == len + 1, "the size: %lx, %lu, not %lu", r, na, len + 1);
+    na = sizeof a;
+    r = pCM_Register_Device_InterfaceA(dn, &g, A(name), a, &na, 0);
+    CHECK(!r && na == len + 1 && !strcmp(a, A(w)), "CM_Register_Device_InterfaceA %lx, %lu: %s, not %s", r, na, hex(a), hex(A(w)));
+    r = pCM_Unregister_Device_InterfaceA(A(w), 0);
+    CHECK(!r && pCM_Unregister_Device_InterfaceW(w, 0), "CM_Unregister_Device_InterfaceA %lx", r);
+}
+static void t_jsproxy(void)
+{
+    static const char pac[] = "function FindProxyForURL(u, h) { return \"PROXY p:1\"; }";
+    HMODULE m = LoadLibraryA("jsproxy.dll");
+    char *proxy = NULL;
+    DWORD n = 0;
+    PROC(BOOL, InternetInitializeAutoProxyDll, (DWORD, LPSTR, LPSTR, void *, void *));
+    PROC(BOOL, InternetDeInitializeAutoProxyDll, (LPSTR, DWORD));
+    PROC(BOOL, InternetGetProxyInfo, (LPCSTR, DWORD, LPSTR, DWORD, LPSTR *, DWORD *));
+    put(in_dir(L"p.pac"), pac, sizeof pac - 1);
+    CHECK(pInternetInitializeAutoProxyDll(0, (char *)A(in_dir(L"p.pac")), NULL, NULL, NULL), "InternetInitializeAutoProxyDll: %lu", GetLastError());
+    CHECK(pInternetGetProxyInfo("http://a.b/", 11, (char *)"a.b", 3, &proxy, &n) && proxy && !strcmp(proxy, "PROXY p:1"), "InternetGetProxyInfo: %s", proxy ? proxy : "none");
+    if (proxy) GlobalFree(proxy);
+    pInternetDeInitializeAutoProxyDll(NULL, 0);
+}
+static void t_npptools(void)
+{
+    HMODULE m = LoadLibraryA("npptools.dll");
+    void *b = NULL, *back = NULL;
+    PROC(DWORD, CreateBlob, (void **));
+    PROC(DWORD, DestroyBlob, (void *));
+    PROC(DWORD, SetStringInBlob, (void *, LPCSTR, LPCSTR, LPCSTR, LPCSTR));
+    PROC(DWORD, WriteBlobToFile, (void *, LPCSTR));
+    PROC(DWORD, ReadBlobFromFile, (void **, LPCSTR));
+    PROC(DWORD, WriteCrackedBlobToFile, (void *, LPCSTR));
+    CHECK(!pCreateBlob(&b) && !pSetStringInBlob(b, "O", "C", "T", "v"), "CreateBlob");
+    CHECK(!pWriteBlobToFile(b, A(in_dir(L"blob"))) && there(in_dir(L"blob")), "WriteBlobToFile");
+    CHECK(!pReadBlobFromFile(&back, A(in_dir(L"blob"))) && back, "ReadBlobFromFile");
+    CHECK(!pWriteCrackedBlobToFile(b, A(in_dir(L"cracked"))) && there(in_dir(L"cracked")), "WriteCrackedBlobToFile");
+    pDestroyBlob(b);
+    if (back) pDestroyBlob(back);
+}
+static void t_rpc(void)
+{
+    RPC_CSTR a = NULL;
+    RPC_WSTR w = NULL;
+    CHECK(!RpcServerInqDefaultPrincNameA(RPC_C_AUTHN_WINNT, &a) && !RpcServerInqDefaultPrincNameW(RPC_C_AUTHN_WINNT, &w), "RpcServerInqDefaultPrincName");
+    CHECK(a && w && !strcmp((char *)a, A((WCHAR *)w)), "RpcServerInqDefaultPrincNameA: %s, not %s", hex((char *)a), hex(A((WCHAR *)w)));
+    RpcStringFreeA(&a); RpcStringFreeW(&w);
+    /* a principal set with A is the same text for W, and the other way round */
+    RPC_BINDING_HANDLE h = NULL;
+    ULONG lv, sv, az;
+    RPC_AUTH_IDENTITY_HANDLE id;
+    CHECK(!RpcBindingFromStringBindingA((RPC_CSTR)"ncacn_ip_tcp:127.0.0.1[9]", &h), "RpcBindingFromStringBindingA");
+    CHECK(!RpcBindingSetAuthInfoA(h, (RPC_CSTR)A(name), RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT, NULL, 0) &&
+          !RpcBindingInqAuthInfoW(h, &w, &lv, &sv, &id, &az) && !wcscmp((WCHAR *)w, name), "RpcBindingSetAuthInfoA: %s", hex(cv(CP_UTF8, w ? (WCHAR *)w : L"")));
+    if (w) RpcStringFreeW(&w);
+    CHECK(!RpcBindingSetAuthInfoW(h, (RPC_WSTR)name, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT, NULL, 0) &&
+          !RpcBindingInqAuthInfoA(h, &a, &lv, &sv, &id, &az) && !strcmp((char *)a, A(name)), "RpcBindingInqAuthInfoA: %s", hex((char *)a));
+    if (a) RpcStringFreeA(&a);
+    RpcBindingFree(&h);
+}
+static void t_regapi(void)
+{
+    HMODULE m = LoadLibraryA("regapi.dll");
+    BYTE cfg[128] = { 0 };
+    WCHAR w[256] = L"";
+    char a[256] = "";
+    PROC(HANDLE, RegOpenServerW, (const WCHAR *));
+    PROC(DWORD, RegCloseServer, (HANDLE));
+    PROC(DWORD, RegCdCreateA, (HANDLE, LPCSTR, BOOL, const void *, DWORD));
+    PROC(DWORD, RegCdDeleteA, (HANDLE, LPCSTR));
+    PROC(DWORD, RegCdEnumerateA, (HANDLE, DWORD *, DWORD *, char *, DWORD *));
+    PROC(DWORD, RegCdEnumerateW, (HANDLE, DWORD *, DWORD *, WCHAR *, DWORD *));
+    PROC(DWORD, RegWinStationCreateW, (HANDLE, const WCHAR *, BOOL, const void *, DWORD));
+    PROC(DWORD, RegWinStationDeleteA, (HANDLE, LPCSTR));
+    PROC(DWORD, RegWinStationEnumerateA, (HANDLE, DWORD *, DWORD *, char *, DWORD *));
+    HANDLE s = pRegOpenServerW(NULL);
+    CHECK(!pRegCdCreateA(s, A(name), TRUE, cfg, sizeof cfg), "RegCdCreateA");
+    DWORD i = 0, n = 0, cb = sizeof w;
+    int hit = 0;
+    CHECK(!pRegCdEnumerateW(s, &i, &n, w, &cb), "RegCdEnumerateW");
+    for (const WCHAR *p = w; *p; p += wcslen(p) + 1) hit |= !wcscmp(p, name);
+    CHECK(hit, "RegCdCreateA made another name");
+    CHECK(!pRegWinStationCreateW(s, name, TRUE, cfg, sizeof cfg), "RegWinStationCreateW");
+    for (int k = 0; k < 2; k++) {
+        DWORD size = 1;
+        i = n = hit = 0; cb = sizeof a;
+        CHECK(!(k ? pRegWinStationEnumerateA : pRegCdEnumerateA)(s, &i, &n, a, &cb), "EnumerateA %d", k);
+        for (const char *p = a; *p; p += strlen(p) + 1) { hit |= !strcmp(p, A(name)); size += (DWORD)strlen(p) + 1; }
+        CHECK(hit && size == cb, "EnumerateA %d: %lu bytes, said %lu, found %d", k, size, cb, hit);
+    }
+    CHECK(!pRegCdDeleteA(s, A(name)) && !pRegWinStationDeleteA(s, A(name)), "DeleteA");
+    pRegCloseServer(s);
+}
+static void t_wdscore(void)
+{
+    HMODULE m = LoadLibraryA("wdscore.dll");
+    BYTE data[64] = { 0 };
+    char a[64] = "";
+    PROC(void *, WdsCreateBlackboard, (const WCHAR *, DWORD, DWORD));
+    PROC(BOOL, WdsDestroyBlackboard, (void *));
+    PROC(BOOL, WdsInitializeDataStringW, (void *, const WCHAR *));
+    PROC(BOOL, WdsFreeData, (void *));
+    PROC(BOOL, WdsSetBlackboardValue, (void *, const WCHAR *, const WCHAR *, const void *));
+    PROC(BOOL, WdsGetBlackboardStringA, (void *, const WCHAR *, const WCHAR *, char *, DWORD));
+    void *bb = pWdsCreateBlackboard(NULL, 1, 0);
+    CHECK(pWdsInitializeDataStringW(data, name) && pWdsSetBlackboardValue(bb, L"N", L"K", data), "WdsSetBlackboardValue");
+    CHECK(pWdsGetBlackboardStringA(bb, L"N", L"K", a, sizeof a) && !strcmp(a, A(name)), "WdsGetBlackboardStringA: %s", hex(a));
+    pWdsFreeData(data);
+    pWdsDestroyBlackboard(bb);
+}
+static void t_inetcomm_atmlib(void)
+{
+    char a[MAX_PATH] = "";
+    WCHAR cur[MAX_PATH];
+    HMODULE m = LoadLibraryA("inetcomm.dll");
+    PROC(HRESULT, HrGetLastOpenFileDirectory, (int, LPSTR));
+    SetCurrentDirectoryW(dir);
+    GetCurrentDirectoryW(MAX_PATH, cur);
+    CHECK(!pHrGetLastOpenFileDirectory(MAX_PATH, a) && !strcmp(a, A(cur)), "HrGetLastOpenFileDirectory: %s, not %s", hex(a), hex(A(cur)));
+    SetCurrentDirectoryW(L"C:\\");
+    m = LoadLibraryA("atmlib.dll");
+    PROC(int, ATMMakePFMA, (LPCSTR, LPCSTR, LPCSTR, int));
+    put(in_dir(L"f.afm"), "StartFontMetrics 2.0\n", 21);
+    int r = pATMMakePFMA(A(in_dir(L"f.afm")), A(in_dir(L"f.pfm")), NULL, 0);
+    CHECK(!r && there(in_dir(L"f.pfm")), "ATMMakePFMA: %d", r);
+}
+
+static void wipe(const WCHAR *folder)
+{
+    WIN32_FIND_DATAW fd;
+    WCHAR p[MAX_PATH * 2];
+    swprintf(p, MAX_PATH * 2, L"%ls*", folder);
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            BOOL d = fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+            swprintf(p, MAX_PATH * 2, d ? L"%ls%ls\\" : L"%ls%ls", folder, fd.cFileName);
+            if (d) wipe(p); else DeleteFileW(p);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(folder);
+}
+
+int main(int argc, char **argv)
+{
+    WCHAR file[64];
+    UINT acp = GetACP();
+    setvbuf(stdout, NULL, _IONBF, 0);   /* the child writes to it too */
+    if (argc > 1 && !strcmp(argv[1], "child")) return child();
+    /* 932: the second bytes are 5C 5C 5F, 936: 5C; characters for a '\' and a '_' to a program that looks at bytes */
+    name = acp == 932 ? L"\u8868\u30BD\u30C0" : acp == 936 ? L"\u8AA0\u4E2D" : acp == CP_UTF8 ? L"\u00C9\u8868" : L"\u00C9\u00FC\u00DF";
+    BOOL lost = FALSE;
+    CHECK(WideCharToMultiByte(CP_ACP, 0, name, -1, NULL, 0, NULL, acp == CP_UTF8 ? NULL : &lost) && !lost, "the name is not in the code page %u", acp);
+    swprintf(dir, MAX_PATH, L"C:\\ansi_%ls\\", name);
+    wipe(dir);
+    CHECK(CreateDirectoryW(dir, NULL), "CreateDirectoryW: %lu", GetLastError());
+    swprintf(file, 64, L"%ls.dat", name);
+    put(in_dir(file), "x", 1);
+
+    t_search_path(); t_open_file(); t_lz();
+    SetFileApisToOEM();
+    t_search_path(); t_open_file(); t_lz();
+    SetFileApisToANSI();
+    t_lz_modes();
+    t_devices();
+    t_toolhelp();
+    t_pdh_paths();
+    t_msdelta();
+    t_gdiplus();
+    t_avicap();
+    t_cfgmgr32();
+    t_jsproxy();
+    t_npptools();
+    t_rpc();
+    t_regapi();
+    t_wdscore();
+    t_inetcomm_atmlib();
+    wipe(dir);
+
+    if (fails) { printf("%d checks failed (ANSI code page %u)\n", fails, acp); return 1; }
+    printf("TEST_ANSI_PATHS_1440 OK (ANSI code page %u)\n", acp);
+    return 0;
+}

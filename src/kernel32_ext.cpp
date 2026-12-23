@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/com_alloc.h"
 #include "util/service_profile.h"
+#include "util/acp_cut.h"
 #include "util/ldr_walk.h"
 #include "proclist.h"
 #include "nt_internal.h"
@@ -70,19 +71,6 @@ int put_wide(const WCHAR *s, size_t n, WCHAR *buf, int len)
     if ((size_t)len < n + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     memcpy(buf, s, n * 2); buf[n] = 0;
     return (int)n + 1;
-}
-int wide_to_ansi(const WCHAR *w, int wlen, char *buf, int len, bool partial = false)
-{
-    char *u = tt_w2u(w, wlen);
-    if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    int n = (int)strlen(u);
-    if (!len) { free(u); return n + 1; }
-    if (len < n + 1) {
-        if (partial && buf && len > 0 && tt_mem_writable(buf, (size_t)len)) memcpy(buf, u, (size_t)len);
-        free(u); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0;
-    }
-    memcpy(buf, u, n + 1); free(u);
-    return n + 1;
 }
 
 } // namespace
@@ -353,6 +341,7 @@ static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
 static char *w2unix(const WCHAR *w) { char *u = tt_w2u(w, -1); char *x = tt_win_to_unix(u); free(u); return x; }
 extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);   /* file_path.cpp */
+extern bool tt_device_refused(const char *wpath, DWORD err);   /* file_path.cpp */
 extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 extern void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
 extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);   /* file_path.cpp */
@@ -364,6 +353,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     char *lu = tt_w2u(link, -1), *tu = tt_w2u(target, -1);
     char *l = nullptr, *t = nullptr;
+    if (lu && tt_device_refused(lu, ERROR_ACCESS_DENIED)) { free(lu); free(tu); return FALSE; }
     DWORD le = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
     DWORD te = !le ? (tu ? tt_ads_resolve_unix(tu, &t, nullptr, nullptr) : ERROR_PATH_NOT_FOUND) : 0;
     free(lu); free(tu);
@@ -410,6 +400,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
             link_clean.pop_back();
     }
     char *lu = tt_w2u((const WCHAR *)link_clean.c_str(), -1), *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
+    if (lu && tt_device_refused(lu, ERROR_ACCESS_DENIED)) { free(lu); free(tu); return FALSE; }
     DWORD lerr = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
     free(lu);
     if (lerr || !l) { free(l); free(tu); tt_set_last_error(lerr ? lerr : ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -647,7 +638,8 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
 }
 static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const char *ext, DWORD len, char *buf, char **part)
 {
-    WCHAR *p = path ? tt_acp2w(path, -1) : NULL, *f = file ? tt_acp2w(file, -1) : NULL, *e = ext ? tt_acp2w(ext, -1) : NULL, *wp;
+    UINT cp = tt_file_cp();
+    WCHAR *p = path ? tt_a2w(path, -1, cp) : NULL, *f = file ? tt_a2w(file, -1, cp) : NULL, *e = ext ? tt_a2w(ext, -1, cp) : NULL, *wp = NULL;
     std::vector<WCHAR> w(2048);
     DWORD n = tt_SearchPathW(p, f, e, (DWORD)w.size(), w.data(), &wp);
     if (n >= w.size() && n <= 32768) {
@@ -656,16 +648,12 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
     }
     free(p); free(f); free(e);
     if (!n || n >= w.size()) return n;
-    if (!len || !buf) return (DWORD)wide_to_ansi(w.data(), (int)n, NULL, 0);
-    DWORD saved = tt_get_last_error();
-    int r = wide_to_ansi(w.data(), (int)n, buf, (int)(len > 0x7FFFFFFFu ? 0x7FFFFFFFu : len));
-    if (!r) {
-        if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;   /* out of memory: not a size */
-        tt_set_last_error(saved);
-        return (DWORD)wide_to_ansi(w.data(), (int)n, NULL, 0);
-    }
-    if (part) { char *s = strrchr(buf, '\\'); *part = s ? s + 1 : buf; }
-    return (DWORD)r - 1;
+    int need = tt_utf16_to_mb(cp, w.data(), (int)n + 1, NULL, 0);   /* bytes, with the 0 */
+    if (!buf || len < (DWORD)need) return (DWORD)need;
+    tt_utf16_to_mb(cp, w.data(), (int)n + 1, buf, need);
+    /* measured on the wide path: the second byte of a character can be a '\\' (932, 936) */
+    if (part) *part = wp ? buf + tt_utf16_to_mb(cp, w.data(), (int)(wp - w.data()), NULL, 0) : NULL;
+    return (DWORD)need - 1;
 }
 
 /* NeedCurrentDirectoryForExePath: whether CreateProcess/SearchPath may look in the current directory
@@ -1904,7 +1892,7 @@ static WINAPI BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
     PROCESSENTRY32W_ w; w.dwSize = sizeof w;
     if (!tt_Process32NextW(h, &w)) return FALSE;
     memcpy(pe, &w, offsetof(PROCESSENTRY32W_, szExeFile)); pe->dwSize = sizeof *pe;
-    char *u = tt_w2u(w.szExeFile, -1); snprintf(pe->szExeFile, 260, "%s", u); free(u);
+    tt_utf16_to_acp_cut(w.szExeFile, tt_wcslen(w.szExeFile), pe->szExeFile, sizeof pe->szExeFile);
     return TRUE;
 }
 static WINAPI BOOL tt_Process32First(HANDLE h, PROCESSENTRY32_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32Next(h, pe); }
@@ -1925,8 +1913,8 @@ static WINAPI BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
     MODULEENTRY32W_ w; w.dwSize = sizeof w;
     if (!tt_Module32NextW(h, &w)) return FALSE;
     memcpy(me, &w, offsetof(MODULEENTRY32W_, szModule)); me->dwSize = sizeof *me;
-    char *a = tt_w2u(w.szModule, -1), *b = tt_w2u(w.szExePath, -1);
-    snprintf(me->szModule, 256, "%s", a); snprintf(me->szExePath, 260, "%s", b); free(a); free(b);
+    tt_utf16_to_acp_cut(w.szModule, tt_wcslen(w.szModule), me->szModule, sizeof me->szModule);
+    tt_utf16_to_acp_cut(w.szExePath, tt_wcslen(w.szExePath), me->szExePath, sizeof me->szExePath);
     return TRUE;
 }
 static WINAPI BOOL tt_Module32First(HANDLE h, MODULEENTRY32_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32Next(h, me); }
