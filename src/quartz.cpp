@@ -536,7 +536,7 @@ public:
         {
             tt::ScopedLock al(async_lock_);
             if (!worker_ref_ && worker_starting_) { worker_ref_ = true; inner_addref(); }
-            worker = worker_ref_;
+            worker = worker_ref_ && worker_starting_;   /* else it is giving the reference back */
         }
         const ULONG r = inner_release();
         return r && worker ? r - 1 : r;
@@ -1950,8 +1950,13 @@ public:
         for (pthread_t t : starters_) if (pthread_equal(t, pthread_self())) return true;
         return false;
     }
-    /* another thread is in the middle of a start (async_lock_ held) */
-    bool starting_elsewhere_locked() { return !starters_.empty() && !starting_here_locked(); }
+    /* another thread is in the middle of a start, or the worker still has the graph's reference from one (async_lock_ held;
+     * bug: GetState came back first, and the graph lived on for a moment after its last Release) */
+    bool starting_elsewhere_locked()
+    {
+        if (worker_ref_ && !(async_tid_set_ && pthread_equal(pthread_self(), async_tid_))) return true;
+        return !starters_.empty() && !starting_here_locked();
+    }
     static void start_over(void *self)
     {
         Graph *g = static_cast<Graph *>(self);
@@ -2059,9 +2064,14 @@ public:
                 {
                     tt::ScopedLock al(g->async_lock_);
                     ref = g->worker_ref_;
-                    g->worker_starting_ = g->worker_ref_ = false;
+                    g->worker_starting_ = false;
                 }
-                if (ref && !g->inner_release()) return;   /* the graph is gone */
+                if (ref) {
+                    if (!g->inner_release()) return;   /* the graph is gone */
+                    tt::ScopedLock al(g->async_lock_);
+                    g->worker_ref_ = false;
+                    pthread_cond_broadcast(&g->async_cond_);
+                }
             } else {
                 tt::ScopedLock al(g->async_lock_);
                 if (!g->async_quit_ && g->run_pending_ && gen == g->run_gen_)

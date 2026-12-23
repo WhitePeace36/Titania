@@ -965,6 +965,16 @@ static void part_run_state_reenter(void)
     state_window(INFINITE, msg_state, State_Running, "GetState");
     state_window(INFINITE, msg_release, State_Running, "Release");
 }
+/* the graph is gone when GetState is back, whichever thread had its last reference (bug: sometimes it went later). On one
+ * processor the thread in GetState can go on before the one that ran the filters. */
+static void part_run_release_now(void)
+{
+    DWORD_PTR was, all;
+    GetProcessAffinityMask(GetCurrentProcess(), &was, &all);
+    SetProcessAffinityMask(GetCurrentProcess(), was & (~was + 1));
+    for (int i = 0; i < 80 && !g_fail; i++) state_window(INFINITE, msg_release, State_Running, "Release, again");
+    SetProcessAffinityMask(GetCurrentProcess(), was);
+}
 /* the same Release in the program's own message loop */
 static HRESULT run_and_dispatch(void *p)
 {
@@ -2815,7 +2825,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
     P(graph_names), P(run_stop), P(run_pause), P(run_stop_inside), P(run_stop_window),
     P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(notify_window),
-    P(run_state_window), P(run_state_reenter), P(run_release_loop), P(filter_run_order),
+    P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order),
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
