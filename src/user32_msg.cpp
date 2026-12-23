@@ -31,6 +31,7 @@ struct tt_timer_store {
     std::unordered_map<timer_key, tt_timer *, timer_key_hash> by_key;
     std::unordered_map<HWND, tt_timer *> by_hwnd;
     std::unordered_map<void *, uint32_t> proc_refs;
+    uint32_t sets;   /* SetTimer calls (tt_timer.set_no) */
 };
 
 static void heap_sift_up(std::vector<tt_timer *> &h, uint32_t i)
@@ -571,6 +572,31 @@ static uint64_t timer_next_due(const tt_timer *t, uint64_t now)
     return __builtin_expect(due > now, 1) ? due : now + period - (now - due) % period;
 }
 
+/* Of the timers due now the one that became due first; of those due in the same tick of Windows' clock (15.625 ms) the one set last
+ * (recorded on Windows 11 26100, RUN18 part AK). Under the lock; a node's children in the heap are never due before it */
+static tt_timer *timer_due_pick(const std::vector<tt_timer *> &heap, uint64_t now, HWND filter, bool want_timer, bool want_sys)
+{
+    constexpr uint64_t TICK = 156250;
+    tt_timer *hit = nullptr;
+    uint64_t last = now, hit_tick = 0;   /* last: what is due later does not come now */
+    uint32_t stack[32], sp = 0, n = (uint32_t)heap.size();   /* (at most one entry per level and one more) */
+    if (n) stack[sp++] = 0;
+    while (sp) {
+        uint32_t i = stack[--sp];
+        tt_timer *t = heap[i];
+        if (t->due > last) continue;
+        if ((t->sys ? want_sys : want_timer) && hwnd_matches(filter, t->hwnd)) {
+            uint64_t tick = t->due / TICK;
+            if (!hit || tick < hit_tick || (int32_t)(t->set_no - hit->set_no) > 0) {   /* (tick > hit_tick: beyond last) */
+                hit = t; hit_tick = tick;
+                last = std::min(now, (tick + 1) * TICK - 1);
+            }
+        }
+        if (2 * i + 2 < n) stack[sp++] = 2 * i + 2;
+        if (2 * i + 1 < n) stack[sp++] = 2 * i + 1;
+    }
+    return hit;
+}
 static inline void timers_changed_locked(struct tt_msgq *q)
 {
     uint64_t e = (q->timer_store && !q->timer_store->heap.empty()) ? q->timer_store->heap[0]->due : ~0ull;
@@ -1903,6 +1929,7 @@ static UINT_PTR timer_set_q(struct tt_msgq *q, tt_window *tw, HWND h, UINT_PTR i
         heap_update(ts->heap, t->heap_idx, prev_due);
         purge_materialized_timer_locked(q, h, id, sys);
     }
+    t->set_no = ++ts->sets;
     timers_changed_locked(q);
     msgq_unlock(q);
     tt_thread_wake_msg(q->owner);

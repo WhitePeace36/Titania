@@ -144,6 +144,7 @@ typedef struct tt_timer {
     uint64_t due;
     void *proc;
     uint32_t heap_idx;
+    uint32_t set_no;           /* counts the SetTimer calls of the queue: the newest of the timers due together comes first */
     struct tt_timer *hwnd_prev, *hwnd_next;
     bool sys;
 } tt_timer;
