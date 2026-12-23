@@ -10189,3 +10189,10 @@ src/mfreader.cpp               ^test_players_1440\b
 src/wmvcore.cpp                ^test_players_1440\b
 src/mfwriter.cpp               ^test_players_1440\b
 tests/test_players_1440.c      ^test_players_1440\b
+src/file_path.cpp              ^test_folders_1440\b
+src/file.cpp                   ^test_folders_1440\b
+src/util/dir_sort.h            ^test_folders_1440\b
+src/ntdll.cpp                  ^test_folders_1440\b
+tests/test_folders_1440.c      ^test_folders_1440\b
+tests/folders.sh               ^test_folders_1440\b
+tests/one_dirent.c             ^test_folders_1440\b

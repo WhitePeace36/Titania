@@ -3,6 +3,7 @@
 #include "file_internal.h"
 #include "prefix_tools.h"
 #include "nls.h"
+#include "util/dir_sort.h"
 #include "util/dos_wild.h"
 #include "util/flock_ns.h"
 #include "util/host_move.h"
@@ -725,7 +726,33 @@ DWORD tt_file_get_attrs_w(const WCHAR *p)
 }
 static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_w(p); }
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
- * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
+ * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. u: the host path (st: its stat), 0 or the Win32 error */
+static DWORD set_host_attrs(const char *u, const struct stat &st, DWORD a)
+{
+    if (a == 0x80) a = 0;
+    bool dir = S_ISDIR(st.st_mode);
+    /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
+    mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
+    bool unlock = !dir && !(st.st_mode & S_IWUSR);
+    if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) return tt_errno_to_win(errno);
+    DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
+    char v[16];
+    ssize_t on = getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);   /* SPARSE_FILE stays: only FSCTL_SET_SPARSE changes it */
+    if (on > 0) { v[on] = 0; keep |= (DWORD)strtoul(v, nullptr, 0) & 0x200; }
+    int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
+    int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
+    if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) return tt_errno_to_win(errno);
+    if (xe && xe != ENOTSUP && xe != EPERM) return tt_errno_to_win(xe);   /* no xattrs: mode bits only */
+    return 0;
+}
+/* by descriptor: whatever the file is called */
+DWORD tt_fd_attrs_set(int fd, DWORD a)
+{
+    char p[32];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    return fstat(fd, &st) ? tt_errno_to_win(errno) : set_host_attrs(p, st, a);
+}
 static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
@@ -749,22 +776,10 @@ static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
         }
         if (stat(u, &st)) { tt_set_last_error(name_error(p, tt_path_error(u, errno))); free(u); return FALSE; }
     }
-    if (a == 0x80) a = 0;
-    bool dir = S_ISDIR(st.st_mode);
-    /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
-    mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
-    bool unlock = !dir && !(st.st_mode & S_IWUSR);
-    if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
-    DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
-    char v[16];
-    ssize_t on = getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);   /* SPARSE_FILE stays: only FSCTL_SET_SPARSE changes it */
-    if (on > 0) { v[on] = 0; keep |= (DWORD)strtoul(v, nullptr, 0) & 0x200; }
-    int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
-    int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
-    if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    const DWORD e = set_host_attrs(u, st, a);
     free(u);
-    if (xe && xe != ENOTSUP && xe != EPERM) { tt_set_last_error(tt_errno_to_win(xe)); return FALSE; }   /* no xattrs: mode bits only */
-    return TRUE;
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a)
 {
@@ -2350,7 +2365,25 @@ static std::string win32_find_mask(const char *pat)
         else if (c == '.' && (nxt == '*' || nxt == '?' || nxt == '\0')) out.push_back('"');
         else out.push_back(c);
     }
+    if (out == "<\"*") out = "*";   /* PERF: "*.*" names everything, without a look at the names */
     return out;
+}
+/* PERF: most names of a large folder begin or end otherwise than the mask, "*.dll", "log*", and then neither they nor their short names need the
+ * matcher (3,400 instructions each). tail: what follows the last wildcard of the mask */
+static bool other_name(const char *mask, const char *tail, const char *name)
+{
+    auto plain = [](char c) { return (signed char)c > 0 && isalnum((unsigned char)c); };
+    if (plain(mask[0]) && plain(name[0]) && tolower((unsigned char)mask[0]) != tolower((unsigned char)name[0])) return true;
+    const char *dot = strrchr(tail, '.'), *ext = strrchr(name, '.');
+    if (!dot || !dot[1]) return false;
+    if (ext && ext > name) {   /* the short name has the first three characters of the extension, others than letters and digits perhaps changed */
+        size_t n = 0;
+        while (n < 3 && plain(ext[1 + n])) n++;
+        if ((n < 3 && ext[1 + n]) || (strlen(dot + 1) == n && !strncasecmp(dot + 1, ext + 1, n))) return false;
+    }
+    for (const char *t : { tail, name }) for (; *t; t++) if (*t & 0x80) return false;   /* (letters beyond ASCII are the matcher's) */
+    const size_t nt = strlen(tail), nn = strlen(name);
+    return nn < nt || strcasecmp(name + nn - nt, tail);
 }
 static bool find_match_dos(const char *dir_path, const char *mask, const char *name)
 {
@@ -2368,24 +2401,48 @@ static bool find_match_dos(const char *dir_path, const char *mask, const char *n
         return false;
     return tt_dir_short_name(dir_path, name, sh) && tt_dos_wild_match_u8(mask, sh, true, true);
 }
-/* an entry found: its name, stat and the find_meta details fill_find_meta reads */
-static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, char *name, size_t n, struct stat *st, find_meta &m)
+/* What FindFirstFile found, in the order of the names (bug: in the order of the host file system), which no change of the folder disturbs. The program may
+ * ask for the next one from two threads (bug: they shared one readdir). u.find.dir has it; tt_find_stream_destroy frees it. */
+struct find_list {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    DIR *dir = nullptr;                /* not read yet: "." and ".." come first and may be all the program wants */
+    std::vector<std::string> names;
+    size_t pos = 0;
+    ~find_list() { if (dir) closedir(dir); }
+};
+static void find_read(const tt_object *o, find_list &l)
 {
-    snprintf(name, n, "%s", d_name);
+    const char *path = o->u.find.dirpath, *mask = o->u.find.pattern, *tail = mask + strlen(mask);
+    while (tail > mask && !strchr("*?<>\"", tail[-1])) tail--;
+    while (struct dirent *e = readdir(l.dir)) {
+        const char *n = e->d_name;
+        if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
+        if (other_name(mask, tail, n) || !find_match_dos(path, mask, n) || tt_dir_hides(path, e)) continue;
+        if (!strchr(n, '\\')) l.names.push_back(n);   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
+    }
+    closedir(l.dir);
+    l.dir = nullptr;
+    tt_dir_sort(l.names);
+}
+/* an entry found: its name, stat and the find_meta details fill_find_meta reads; false: it is gone */
+static bool find_entry(tt_object *o, const std::string &d_name, char *name, size_t n, struct stat *st, find_meta &m)
+{
+    name[d_name.copy(name, n - 1)] = 0;
     std::string full = std::string(o->u.find.dirpath) + "/" + d_name;
     m.tag = 0;
     m.is_pipe = false;
-    if (d_type == DT_LNK || d_type == DT_UNKNOWN) {
-        if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, st, &m.birth)) { memset(st, 0, sizeof *st); m.birth = st->st_ctim; }
-        else if (S_ISLNK(st->st_mode)) {   /* a dangling one: the link */
-            struct stat ls = *st;
-            struct timespec lbirth = m.birth;
-            if (tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), st, &m.birth), st, &m.tag))
-                m.birth = lbirth;
-        }
-    } else if (tt_stat_birth(AT_FDCWD, full.c_str(), 0, st, &m.birth) != 0) { memset(st, 0, sizeof *st); m.birth = st->st_ctim; }
+    if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, st, &m.birth)) {
+        if (errno == ENOENT) return false;
+        memset(st, 0, sizeof *st); m.birth = st->st_ctim;
+    } else if (S_ISLNK(st->st_mode)) {   /* a dangling one: the link */
+        struct stat ls = *st;
+        struct timespec lbirth = m.birth;
+        if (tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), st, &m.birth), st, &m.tag))
+            m.birth = lbirth;
+    }
     if (S_ISSOCK(st->st_mode)) m.tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */;
     m.full_path = std::move(full);
+    return true;
 }
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_meta &m)
 {
@@ -2405,36 +2462,16 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
             }
         }
     }
-    struct dirent *de;
-    if (!o->u.find.dir) {   /* a literal name (find_open), or a FindFirstStreamW handle */
-        char *one = (char *)o->u.find.first;
-        if (!one) return false;
-        o->u.find.first = nullptr;
-        find_entry(o, one, DT_UNKNOWN, name, n, st, m);
-        free(one);
-        return true;
-    }
-    auto is_drive_root_dir = [](const char *dp) -> bool {
-        if (!dp || !*dp) return false;
-        if (!strcmp(dp, "/")) return true;
-        if (!tt_prefix || !*tt_prefix) return false;
-        size_t plen = strlen(tt_prefix);
-        while (plen > 1 && tt_prefix[plen - 1] == '/') plen--;
-        if (strncmp(dp, tt_prefix, plen) != 0 || dp[plen] != '/') return false;
-        const char *r = dp + plen;
-        while (*r == '/') r++;
-        if (!strcmp(r, "drive_c") || !strcmp(r, "drive_c/")) return true;
-        if (!strncmp(r, "dosdevices/", 11) && r[11] && r[12] == ':' && (!r[13] || (r[13] == '/' && !r[14]))) return true;
-        return false;
-    };
-    bool hide_dots = is_drive_root_dir(o->u.find.dirpath);
-    while ((de = readdir(((DIR*)o->u.find.dir)))) {
-        if (hide_dots && (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))) continue;
-        if (!find_match_dos(o->u.find.dirpath, o->u.find.pattern, de->d_name)) continue;
-        if (tt_dir_hides(o->u.find.dirpath, de)) continue;
-        if (strchr(de->d_name, '\\')) continue;   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
-        find_entry(o, de->d_name, de->d_type, name, n, st, m);
-        return true;
+    auto *l = (find_list *)o->u.find.dir;   /* (none: a FindFirstStreamW handle) */
+    while (l) {
+        std::string next;
+        {
+            tt::ScopedLock lk(l->lock);
+            if (l->pos == l->names.size() && l->dir) { l->names.clear(); l->pos = 0; find_read(o, *l); }
+            if (l->pos == l->names.size()) return false;
+            next = std::move(l->names[l->pos++]);
+        }
+        if (find_entry(o, next, name, n, st, m)) return true;
     }
     return false;
 }
@@ -2485,6 +2522,21 @@ static bool find_device(const char *wpat, char *name, size_t n, bool *is_dev)
     while (c[l] && c[l] != '.' && c[l] != ':' && c[l] != ' ' && l + 1 < n) { name[l] = c[l]; l++; }
     name[l] = 0;
     return true;
+}
+/* (its "." and ".." are in no listing) */
+static bool is_drive_root_dir(const char *dp)
+{
+    if (!dp || !*dp) return false;
+    if (!strcmp(dp, "/")) return true;
+    if (!tt_prefix || !*tt_prefix) return false;
+    size_t plen = strlen(tt_prefix);
+    while (plen > 1 && tt_prefix[plen - 1] == '/') plen--;
+    if (strncmp(dp, tt_prefix, plen) != 0 || dp[plen] != '/') return false;
+    const char *r = dp + plen;
+    while (*r == '/') r++;
+    if (!strcmp(r, "drive_c") || !strcmp(r, "drive_c/")) return true;
+    if (!strncmp(r, "dosdevices/", 11) && r[11] && r[12] == ':' && (!r[13] || (r[13] == '/' && !r[14]))) return true;
+    return false;
 }
 static tt_object *find_open(const char *wpat)
 {
@@ -2574,7 +2626,10 @@ static tt_object *find_open(const char *wpat)
     }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
     if (!o) { closedir(d); free(ud); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    o->u.find.dir = d; o->u.find.dirpath = ud;
+    auto *l = new (std::nothrow) find_list;
+    if (!l) { closedir(d); free(ud); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    l->dir = d;
+    o->u.find.dir = l; o->u.find.dirpath = ud;
     std::string q = win32_find_mask(pat.c_str());
     o->u.find.pattern = strdup(q.c_str());
     if (!o->u.find.pattern) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -2591,12 +2646,13 @@ static tt_object *find_open(const char *wpat)
         if (base && (size_t)(base - full) == dl && !strncmp(full, ud, dl) && !strcasecmp(base + 1, pat.c_str())) {
             int r = lstat(full, &st);
             if (r ? errno == ENOENT || errno == ENOTDIR : !S_ISLNK(st.st_mode)) {
-                closedir(d); o->u.find.dir = nullptr;
-                o->u.find.first = r ? nullptr : strdup(base + 1);   /* none: ERROR_FILE_NOT_FOUND */
+                closedir(d); l->dir = nullptr;
+                if (!r) l->names.push_back(base + 1);   /* none: ERROR_FILE_NOT_FOUND */
             }
         }
         free(full);
     }
+    if (l->dir && !is_drive_root_dir(ud)) for (const char *dot : { ".", ".." }) if (find_match_dos(ud, o->u.find.pattern, dot)) l->names.push_back(dot);
     return o;
 }
 /* nothing matched: a pattern no Windows name can match (':', '|', a control character: "cc:foo") is ERROR_INVALID_NAME */
@@ -2769,6 +2825,8 @@ void tt_find_stream_destroy(tt_object *o)
         tt::ScopedLock l(find_pipe_lock);
         if (find_pipe_map && find_pipe_map->erase(o)) __atomic_sub_fetch(&find_pipe_count, 1, __ATOMIC_RELEASE);
     }
+    delete (find_list *)o->u.find.dir;
+    o->u.find.dir = nullptr;
     tt::ScopedLock l(find_stream_lock);
     if (find_stream_map) find_stream_map->erase(o);
 }
