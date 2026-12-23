@@ -816,8 +816,8 @@ static void t_msacm(void)
 }
 
 typedef LRESULT (WINAPI *driverproc_t)(DWORD_PTR, HDRVR, UINT, LPARAM, LPARAM);
+#pragma pack(push, 1)   /* msacmdrv.h: all of them */
 typedef struct { DWORD cbStruct; void *src, *dst, *flt; DWORD_PTR cb, inst; DWORD fdwOpen, fdwDriver; DWORD_PTR dwDriver; HANDLE has; } DRVINST;
-#pragma pack(push, 1)
 typedef struct {
     DWORD cbStruct, fdwStatus; DWORD_PTR dwUser;
     BYTE *pbSrc; DWORD cbSrcLength, cbSrcLengthUsed; DWORD_PTR dwSrcUser;

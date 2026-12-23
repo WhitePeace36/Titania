@@ -314,10 +314,10 @@ struct Mp3Dec {
     AVCodecContext *ctx = nullptr;
     AVPacket *pkt = nullptr;
     AVFrame *frm = nullptr;
-    std::vector<uint8_t> padded;
+    std::vector<uint8_t> held, padded;   /* held: input that is not a whole frame yet */
     std::vector<int16_t> pcm;
     size_t pcm_off = 0;
-    bool drained = false;
+    bool synced = false;   /* a frame begins at the start of `held` */
     ~Mp3Dec()
     {
         if (ctx) acm_av.avcodec_free_context(&ctx);
@@ -347,7 +347,8 @@ void mp3_dec_reset(Mp3Dec *m)
     if (m->ctx) acm_av.avcodec_flush_buffers(m->ctx);
     m->pcm.clear();
     m->pcm_off = 0;
-    m->drained = false;
+    m->held.clear();
+    m->synced = false;
 }
 size_t mp3_frame_bytes(const BYTE *h, size_t avail)
 {
@@ -619,41 +620,45 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
             }
             if (m->pcm_off >= m->pcm.size()) { m->pcm.clear(); m->pcm_off = 0; }
         };
+        /* Recorded on Windows 11 (run14 p3_sweep151, q1440.mp3.*): the whole input counts as used, also the part of a frame at its end,
+         * which the codec keeps; the first frame, also after a gap, is taken when the next one's header follows it; END flushes nothing. */
         flush_pcm();
-        while (used < src_len && dst_len - made >= d.align && m->pcm.empty()) {
-            size_t pos = used;
-            if (pos + 10 <= src_len && h->pbSrc[pos] == 'I' && h->pbSrc[pos + 1] == 'D' && h->pbSrc[pos + 2] == '3') {
-                size_t id3 = 10 + (((size_t)(h->pbSrc[pos + 6] & 0x7F) << 21) | ((size_t)(h->pbSrc[pos + 7] & 0x7F) << 14) |
-                                   ((size_t)(h->pbSrc[pos + 8] & 0x7F) << 7) | (size_t)(h->pbSrc[pos + 9] & 0x7F));
-                if (pos + id3 <= src_len) pos += id3;
+        for (bool full = false; !full && used < src_len; ) {
+            const DWORD n = std::min<DWORD>(src_len - used, 65536);
+            m->held.reserve(m->held.size() + n);   /* (first: the next line can fault on the program's memory) */
+            m->held.insert(m->held.end(), h->pbSrc + used, h->pbSrc + used + n);
+            used += n;
+            const BYTE *in = m->held.data();
+            const size_t len = m->held.size();
+            size_t pos = 0;
+            while (pos + 4 <= len && dst_len - made >= d.align && m->pcm.empty()) {
+                if (!m->synced && pos + 10 <= len && !memcmp(in + pos, "ID3", 3)) {
+                    size_t id3 = 10 + (((size_t)(in[pos + 6] & 0x7F) << 21) | ((size_t)(in[pos + 7] & 0x7F) << 14) | ((size_t)(in[pos + 8] & 0x7F) << 7) | (size_t)(in[pos + 9] & 0x7F));
+                    if (pos + id3 <= len) { pos += id3; continue; }
+                }
+                const size_t flen = mp3_frame_bytes(in + pos, len - pos);
+                if (!flen) { if (!m->synced) pos++; m->synced = false; continue; }
+                if (pos + flen + (m->synced ? 0 : 4) > len) break;
+                if (!m->synced && !mp3_frame_bytes(in + pos + flen, len - pos - flen)) { pos++; continue; }
+                m->synced = true;
+                m->padded.assign(in + pos, in + pos + flen);
+                m->padded.resize(flen + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+                m->pkt->data = m->padded.data();
+                m->pkt->size = (int)flen;
+                acm_av.avcodec_send_packet(m->ctx, m->pkt);
+                mp3_receive_pcm(m, d.channels);
+                pos += flen;
+                flush_pcm();
             }
-            while (pos + 4 <= src_len && mp3_frame_bytes(h->pbSrc + pos, src_len - pos) == 0) pos++;
-            if (pos + 4 > src_len) {
-                if ((flags & CONVERT_END) && used == 0) used = src_len;
-                break;
+            m->held.erase(m->held.begin(), m->held.begin() + (ptrdiff_t)pos);
+            /* the output is full: the program gets the frames that are left back (what Windows does then is not recorded) */
+            const size_t rest = m->held.size();
+            full = dst_len - made < d.align || !m->pcm.empty();
+            if (full && rest >= 4 && mp3_frame_bytes(m->held.data(), rest) <= rest) {
+                const DWORD back = (DWORD)std::min<size_t>(rest, used);
+                used -= back;
+                m->held.resize(rest - back);
             }
-            size_t flen = mp3_frame_bytes(h->pbSrc + pos, src_len - pos);
-            size_t chunk = flen;
-            if (flen > src_len - pos) {
-                if (!(flags & CONVERT_END) || used > 0) break;
-                chunk = src_len - pos;
-            }
-            m->padded.assign(h->pbSrc + pos, h->pbSrc + pos + chunk);
-            m->padded.resize(chunk + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-            m->pkt->data = m->padded.data();
-            m->pkt->size = (int)chunk;
-            acm_av.avcodec_send_packet(m->ctx, m->pkt);
-            mp3_receive_pcm(m, d.channels);
-            used = (DWORD)(pos + chunk);
-            flush_pcm();
-        }
-        if ((flags & CONVERT_END) && used == src_len && dst_len - made >= d.align && m->pcm.empty() && !m->drained) {
-            m->drained = true;
-            m->pkt->data = nullptr;
-            m->pkt->size = 0;
-            acm_av.avcodec_send_packet(m->ctx, nullptr);
-            mp3_receive_pcm(m, d.channels);
-            flush_pcm();
         }
 #endif
         break;
@@ -765,6 +770,8 @@ struct FuncDrv {
     DWORD_PTR drv_id = 0;
     HANDLE hinst = nullptr;
     bool wide = false;
+    DWORD support = 0;   /* as acmDriverEnum tells it */
+    unsigned nr = 0;     /* counts the drivers up */
     /* under `lock`: calls in the procedure (not acmDriverRemove's own), open instances, acmDriverRemove calls: running (all on
      * the thread `remover`) and waiting for it */
     unsigned users = 0, opens = 0, removes = 0, waiters = 0;
@@ -1400,6 +1407,19 @@ static WINAPI MMRESULT tt_acmDriverEnum(BOOL (WINAPI *cb)(HANDLE, DWORD_PTR, DWO
 {
     if (!cb) return MMSYSERR_INVALPARAM;
     if (flags & ~(ENUM_NOLOCAL | ENUM_DISABLED)) return MMSYSERR_INVALFLAG;
+    /* the program's own drivers first: they have priority (acmDriverAdd's documentation). The callback may add and remove some */
+    for (unsigned last = 0; !(flags & ENUM_NOLOCAL);) {
+        FuncDrv *next = nullptr;
+        DWORD support = 0;
+        {
+            tt::ScopedLock l(lock);
+            for (FuncDrv *fd : func_drvs) if (fd->nr > last && (!next || fd->nr < next->nr)) next = fd;
+            if (!next) break;
+            last = next->nr;
+            support = next->support;
+        }
+        if (!cb((HANDLE)next, inst, support)) return MMSYSERR_NOERROR;
+    }
     for (auto &d : drvs) {
         if (d.disabled && !(flags & ENUM_DISABLED)) continue;
         if (!cb((HANDLE)&d, inst, d.support | (d.disabled ? SUPPORT_DISABLED : 0))) break;
@@ -1497,6 +1517,23 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
     *phadid = (HANDLE)d;
     return MMSYSERR_NOERROR;
 }
+/* what acmDriverAdd asks a driver that is open. Recorded on Windows 11 (run16 p5_sweep169, q1440.acm.steps.add): the details, each
+ * format tag, whether it has a configuration dialog and an about box (-1: only the question) */
+template <class C, class T> static MMRESULT ask_driver(FuncDrv *fd)
+{
+    DRIVERDETAILS_<C> dd = {};
+    dd.cbStruct = sizeof dd;
+    if (MMRESULT r = (MMRESULT)fd->proc(fd->drv_id, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&dd, 0)) return r;
+    fd->support = dd.fdwSupport | SUPPORT_LOCAL;
+    for (DWORD i = 0; i < dd.cFormatTags; i++) {
+        T t = {};
+        t.cbStruct = sizeof t; t.dwFormatTagIndex = i;
+        if (fd->proc(fd->drv_id, (HANDLE)fd, 0x6019 /* ACMDM_FORMATTAG_DETAILS */, (LPARAM)&t, 0 /* ACM_FORMATTAGDETAILSF_INDEX */)) break;
+    }
+    fd->proc(fd->drv_id, (HANDLE)fd, 0x0008 /* DRV_QUERYCONFIGURE */, 0, 0);
+    fd->proc(fd->drv_id, (HANDLE)fd, 0x600B /* ACMDM_DRIVER_ABOUT */, -1, 0);
+    return MMSYSERR_NOERROR;
+}
 /* installable drivers are not loaded (the built-in codecs cover what Windows ships); the
  * notification window of ACM_DRIVERADDF_NOTIFYHWND is accepted */
 static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags, bool wide)
@@ -1532,16 +1569,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             return od.dwError ? (MMRESULT)od.dwError : 1 /* MMSYSERR_ERROR */;
         }
         fd->drv_id = did;
-        MMRESULT dr;
-        if (wide) {
-            DRIVERDETAILS_<WCHAR> tmp = {};
-            tmp.cbStruct = sizeof tmp;
-            dr = (MMRESULT)proc(did, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
-        } else {
-            DRIVERDETAILS_<char> tmp = {};
-            tmp.cbStruct = sizeof tmp;
-            dr = (MMRESULT)proc(did, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
-        }
+        MMRESULT dr = wide ? ask_driver<WCHAR, ACMFORMATTAGDETAILSW_>(fd) : ask_driver<char, ACMFORMATTAGDETAILSA_>(fd);
         if (dr) {
             proc(did, (HANDLE)fd, 0x0004 /* DRV_CLOSE */, 0, 0);
             proc(0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
@@ -1549,8 +1577,9 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             delete fd;
             return dr;
         }
-        { tt::ScopedLock l(lock); func_drvs.insert(fd); }
+        { tt::ScopedLock l(lock); static unsigned added; fd->nr = ++added; func_drvs.insert(fd); }
         *phadid = (HANDLE)fd;
+        tt_set_last_error(0);   /* (recorded, as above) */
         return MMSYSERR_NOERROR;
     }
     case 1:   /* ACM_DRIVERADDF_NAME */
@@ -1561,8 +1590,9 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
 }
 static WINAPI MMRESULT tt_acmDriverAddW(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, true); }
 static WINAPI MMRESULT tt_acmDriverAddA(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, false); }
+extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 /* the last acmDriverRemove that knows the driver frees it; under `lock` */
-static void forget_removed(FuncDrv *fd) { if (fd->gone && !fd->removes && !fd->waiters) { tt::kill_magic(fd->magic); delete fd; } }
+static void forget_removed(FuncDrv *fd) { if (fd->gone && !fd->removes && !fd->waiters && !fd->users /* (only at the process end) */) { tt::kill_magic(fd->magic); delete fd; } }
 /* an acmDriverRemove is over; under `lock` */
 static void remove_done(FuncDrv *fd)
 {
@@ -1591,15 +1621,17 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
             /* in the driver's own procedure (bug: waited for itself for good; inferred for messages other than the recorded ones). Before any
              * wait: the acmDriverRemove of another thread may be waiting for this very call (bug: both waited for good) */
             if (tt_pin_count(fd)) return MMSYSERR_ALLOCATED;
+            const bool ending = tt_process_is_shutting_down();   /* who we would wait for is stopped for good (bug: it waited until the process was ended by force) */
             fd->waiters++;   /* (a thread that is ended in this wait: the driver's few bytes stay) */
-            while (!fd->gone && fd->remover && fd->remover != me) pthread_cond_wait(&idle, &lock);
+            while (!ending && !fd->gone && fd->remover && fd->remover != me) pthread_cond_wait(&idle, &lock);
             fd->waiters--;
             if (fd->gone) { forget_removed(fd); return MMSYSERR_INVALHANDLE; }
-            if (fd->opens || fd->closing) return MMSYSERR_ALLOCATED;   /* (inferred for the DRV_CLOSE of acmDriverRemove) */
+            if (fd->opens) { tt_set_last_error(0); return MMSYSERR_ALLOCATED; }   /* (recorded: q1440.acm.acmDriverRemove.driver_is_open) */
+            if (fd->closing) return MMSYSERR_ALLOCATED;   /* (inferred for the DRV_CLOSE of acmDriverRemove) */
             fd->remover = me;
             fd->removes++;
             on_unwind.held(fd);
-            while (fd->users && fd->remover == me) pthread_cond_wait(&idle, &lock);
+            while (!ending && fd->users && fd->remover == me) pthread_cond_wait(&idle, &lock);
             if (fd->remover != me) { remove_done(fd); on_unwind.end(); return MMSYSERR_ALLOCATED; }   /* one of them was an acmDriverOpen (bug: its HACMDRIVER kept a driver that was freed) */
         } else if (drv_id(hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;

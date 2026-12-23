@@ -10177,3 +10177,8 @@ src/msvcrt_printf.cpp          ^test_path_strings_1440 format\b
 tests/test_path_strings_1440.c ^test_path_strings_1440\b
 src/windows_storage.cpp        ^test_data_loss_1440 copies\b
 src/shlwapi_int.h              ^test_data_loss_1440 copies\b
+
+# Wave 1440 (TIME-19, LOCK-21, RT2-2, ACM-1, ACM-3, ME-7): the DirectShow clock, own ACM drivers, MP3 through the ACM
+src/dshow_base.cpp             ^(test_media_clock_1440|test_cancel_stop_1440 hooks)\b
+src/msacm.cpp                  ^test_media_clock_1440\b
+tests/test_media_clock_1440.c  ^test_media_clock_1440\b
