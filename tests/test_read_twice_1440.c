@@ -194,6 +194,27 @@ static void cells(void)
         CHECK(SafeArrayDestroy(arr) == S_OK);
         for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
     }
+    /* onto itself, and between two descriptors on one block: the cells stay */
+    for (int kind = 0; kind < 3; kind++) {
+        SAFEARRAY *other = NULL; arr = SafeArrayCreateVector(kind == 0 ? VT_I4 : kind == 1 ? VT_BSTR : VT_VARIANT, 0, 4);
+        CHECK(arr && SafeArrayAllocDescriptor(1, &other) == S_OK); if (!arr || !other) return;
+        for (LONG i = 0; i < 4; i++) {
+            LONG n = i + 1; BSTR t = SysAllocString(L"1234" + i); VARIANT v; V_VT(&v) = VT_BSTR; V_BSTR(&v) = t;
+            CHECK(SafeArrayPutElement(arr, &i, kind == 0 ? (void *)&n : kind == 1 ? (void *)t : (void *)&v) == S_OK); SysFreeString(t);
+        }
+        other->fFeatures = arr->fFeatures & (FADF_BSTR | FADF_VARIANT); other->cbElements = arr->cbElements; other->rgsabound[0] = arr->rgsabound[0]; other->pvData = arr->pvData;
+        for (int n = 0; n < 3; n++) {
+            if (n < 2) CHECK(SafeArrayCopyData(arr, n ? other : arr) == S_OK);
+            else if (kind == 2) for (LONG i = 0; i < 4; i++) CHECK(SafeArrayGetElement(arr, &i, (VARIANT *)arr->pvData + i) == S_OK);
+            for (int i = 0; i < 4; i++) {
+                VARIANT *v = (VARIANT *)arr->pvData + i;
+                BSTR t = kind == 0 ? NULL : kind == 1 ? ((BSTR *)arr->pvData)[i] : V_VT(v) == VT_BSTR ? V_BSTR(v) : NULL;
+                CHECK(kind == 0 ? ((LONG *)arr->pvData)[i] == i + 1 : t && !wcscmp(t, L"1234" + i));
+            }
+        }
+        other->pvData = NULL;
+        CHECK(SafeArrayDestroyDescriptor(other) == S_OK && SafeArrayDestroy(arr) == S_OK);
+    }
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 

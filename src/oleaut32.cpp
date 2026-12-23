@@ -1651,7 +1651,7 @@ static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *ou
     uint8_t *cell = (uint8_t *)pv + off;
     if (feat & FADF_VARIANT) {
         if (!tt_mem_writable(out, sizeof(VARIANT)) || !tt_mem_readable(cell, sizeof(VARIANT))) return E_INVALIDARG;
-        tt_VariantInit((VARIANT *)out);
+        if (out != cell) tt_VariantInit((VARIANT *)out);
         if (!vt_calls(((VARIANT *)cell)->vt)) return tt_VariantCopy((VARIANT *)out, (VARIANT *)cell);
         return psa->cLocks >= 0xFFFF ? sa_get_full(psa) : sa_variant_copy_held(psa, (VARIANT *)out, (VARIANT *)cell);
     }
@@ -1702,7 +1702,11 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
     if (bytes && !tt_mem_writable(dst.pv, bytes)) return E_INVALIDARG;
     constexpr USHORT ifaces = FADF_UNKNOWN | FADF_DISPATCH;
     const bool swap = !fresh && !src.ri && !(src.feat & (FADF_VARIANT | FADF_BSTR)) && (src.feat & ifaces) && (dst.feat & ifaces) && !(dst.feat & (FADF_RECORD | FADF_BSTR));
-    if (!fresh && !swap && !(src.ri && (dst.feat & FADF_RECORD))) { sa_clear_cells(dst); memset(dst.pv, 0, bytes); }   /* (a copy that fails leaves empty cells) */
+    if (src.pv == dst.pv && !src.ri && !swap) return S_OK;   /* onto itself: clearing the target would take the source away */
+    if (!fresh && !swap && !(src.ri && (dst.feat & FADF_RECORD))) {
+        sa_clear_cells(dst);
+        if (dst.feat & ifaces) memset(dst.pv, 0, bytes);   /* its pointers stay there: a copy that fails leaves empty cells */
+    }
     if (!n) return S_OK;
     if (src.ri) {
         if (!tt_probe_com_iface(src.ri, 6, true)) return E_INVALIDARG;
