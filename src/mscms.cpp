@@ -104,7 +104,7 @@ constexpr DWORD BM_CMYKQUADS_    = 0x0020u;
 constexpr DWORD BM_XYZTRIPLETS_  = 0x0201u;
 constexpr DWORD BM_LabTRIPLETS_  = 0x0203u;
 constexpr DWORD BM_GRAY_         = 0x0209u;
-constexpr DWORD BM_16b_GRAY_     = 0x0506u;
+constexpr DWORD BM_16b_GRAY_     = 0x0505u;
 
 #define SRGB_NAME "sRGB Color Space Profile.icm"
 #define COLOR_DIR "C:\\windows\\system32\\spool\\drivers\\color"

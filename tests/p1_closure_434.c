@@ -72,7 +72,6 @@ typedef struct {
     BYTE *pbPreparedDst;
     DWORD cbPreparedDstLength;
 } T_ACMDRVSTREAMHEADER;
-#pragma pack(pop)
 
 typedef struct {
     DWORD cbStruct;
@@ -94,6 +93,7 @@ typedef struct {
     void *pwfxDst;
     DWORD cbwfxDst;
 } T_ACMDRVFORMATSUGGEST;
+#pragma pack(pop)   /* msacmdrv.h packs all of them; on x64 msg711.acm of Windows 11 26100 faults on the others unpacked (CONST-112) */
 
 static void test_acm_drivers(void)
 {

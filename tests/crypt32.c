@@ -1153,6 +1153,19 @@ static void test_ctl_find(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     PCCTL_CONTEXT f = CertFindCTLInStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CTL_FIND_SUBJECT, &fp, NULL);
     CHECK(f && f->pCtlInfo->cCTLEntry == 1);
     if (f) CertFreeCTLContext(f);
+    /* bug (CONST-9): CertVerifyCTLUsage and CertFindSubjectInCTL had the two subject types mixed up */
+    CTL_ANY_SUBJECT_INFO any = { { (LPSTR)szOID_OIWSEC_sha1, { 0, NULL } }, { sizeof hash, hash } };
+    CTL_VERIFY_USAGE_PARA vp = { sizeof vp, { 0, NULL }, 1, &s, 0, NULL };
+    CTL_VERIFY_USAGE_STATUS vs = { sizeof vs };
+    CTL_USAGE su = { 1, &usage };
+    for (DWORD type = 1 /* CTL_ANY_SUBJECT_TYPE */; type <= 2 /* CTL_CERT_SUBJECT_TYPE */; type++) {
+        void *subject = type == 2 ? (void *)leaf : (void *)&any;
+        CHECKERR(CertVerifyCTLUsage(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, type, subject, &su, 0, &vp, &vs), CRYPT_E_NO_TRUSTED_SIGNER);   /* nobody signed it; signed ones: test_ctl_usage */
+        PCCTL_CONTEXT cc = CertEnumCTLsInStore(s, NULL);
+        CHECK(cc && CertFindSubjectInCTL(X509_ASN_ENCODING, type, subject, cc, 0) == &cc->pCtlInfo->rgCTLEntry[0]);
+        if (cc) CertFreeCTLContext(cc);
+    }
+    CHECK(!CertVerifyCTLUsage(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 2, (void *)inter, &su, 0, &vp, &vs));
     fp.pvSubject = (void *)inter;
     CHECKERR(CertFindCTLInStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CTL_FIND_SUBJECT, &fp, NULL), CRYPT_E_NOT_FOUND);
     CertCloseStore(s, 0);
@@ -3411,6 +3424,81 @@ static void test_cmsg_streaming(PCCERT_CONTEXT leaf)
     CryptMsgClose(d);
     if (fr) CryptReleaseContext(kh, 0);
 }
+/* CertVerifyCTLUsage (W19-59): a list of `inter`, signed by `leaf`, whose certificate is in the message */
+static void test_ctl_usage(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter, CMSG_SIGNER_ENCODE_INFO *signer_info)
+{
+    const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    enum { LISTED, OTHER, CHANGED };            /* subjects: inter, leaf, the hash in the list that was changed after signing */
+    enum { NONE = -1, LIST, EMPTY, BAD_LIST, EXPIRED, SIGNER, STRANGER, STORES };
+    static const struct { DWORD type; int subject, usage, store, flags, signers; DWORD err; } row[] = {
+        /* recorded on Windows 11 26100, x64 = x86 (sweep265, q1440.ctl) */
+        { 2, LISTED, 0, LIST, 0, NONE, 0 },
+        { 2, OTHER, 0, LIST, 0, NONE, 0x8009202A },
+        { 2, OTHER, 1, LIST, 0, NONE, 0x80092028 },
+        { 2, OTHER, 0, EMPTY, 0, NONE, 0x80092028 },
+        { 2, OTHER, 0, NONE, 0, NONE, 0x80092028 },
+        { 2, OTHER, 0, LIST, 2 /* CERT_VERIFY_TRUSTED_SIGNERS_FLAG */, NONE, 0x8009202B },
+        { 2, LISTED, 0, LIST, 2, NONE, 0x8009202B },
+        { 1, LISTED, 0, LIST, 0, NONE, 0 },
+        { 1, OTHER, 0, LIST, 0, NONE, 0x8009202A },
+        { 3, OTHER, 0, LIST, 0, NONE, 0x8009202A },
+        { 0, OTHER, 0, LIST, 0, NONE, 0x8009202A },
+        { 2, LISTED, 1, LIST, 0, NONE, 0x80092028 },
+        /* documented: the signer is in a store of the caller, or another certificate is */
+        { 2, LISTED, 0, LIST, 2, SIGNER, 0 },
+        { 2, OTHER, 0, LIST, 2, SIGNER, 0x8009202A },
+        { 2, LISTED, 0, LIST, 2, STRANGER, 0x8009202B },
+        /* the signature does not fit the list */
+        { 1, CHANGED, 0, BAD_LIST, 0, NONE, 0x8009202B },
+        { 1, CHANGED, 0, BAD_LIST, 2, SIGNER, 0x8009202B },
+        /* NextUpdate is over (W19-59b): not taken without CERT_VERIFY_NO_TIME_CHECK_FLAG; the code is not recorded */
+        { 2, LISTED, 0, EXPIRED, 0, NONE, 0x80092028 },
+        { 2, LISTED, 0, EXPIRED, 4 /* CERT_VERIFY_NO_TIME_CHECK_FLAG */, NONE, 0 },
+    };
+    BYTE hash[3][20]; DWORD n = 20;
+    CHECK(CertGetCertificateContextProperty(inter, CERT_SHA1_HASH_PROP_ID, hash[LISTED], &n) && CertGetCertificateContextProperty(leaf, CERT_SHA1_HASH_PROP_ID, hash[OTHER], &n));
+    memcpy(hash[CHANGED], hash[LISTED], 20); hash[CHANGED][7] ^= 1;
+    LPSTR use[2] = { (LPSTR)"1.2.3.1440", (LPSTR)"1.2.3.1441" };
+    CTL_ENTRY ent = { { 20, hash[LISTED] }, 0, NULL };
+    CTL_INFO ci; memset(&ci, 0, sizeof ci);
+    ci.dwVersion = CTL_V1; ci.SubjectUsage.cUsageIdentifier = 1; ci.SubjectUsage.rgpszUsageIdentifier = use;
+    GetSystemTimeAsFileTime(&ci.ThisUpdate);
+    ci.SubjectAlgorithm.pszObjId = (LPSTR)szOID_OIWSEC_sha1; ci.cCTLEntry = 1; ci.rgCTLEntry = &ent;
+    CERT_BLOB cb = { leaf->cbCertEncoded, leaf->pbCertEncoded };
+    CMSG_SIGNED_ENCODE_INFO sei; memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei; sei.cSigners = 1; sei.rgSigners = signer_info; sei.cCertEncoded = 1; sei.rgCertEncoded = &cb;
+    static BYTE msg[8192]; DWORD ml = sizeof msg;
+    CHECK(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0, msg, &ml));
+    HCERTSTORE st[STORES];
+    for (int i = 0; i < STORES; i++) st[i] = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(CertAddEncodedCTLToStore(st[LIST], ENC, msg, ml, CERT_STORE_ADD_ALWAYS, NULL));
+    for (DWORD i = 0; i + 20 <= ml; i++) if (memeq(msg + i, hash[LISTED], 20)) { memcpy(msg + i, hash[CHANGED], 20); break; }
+    CHECK(CertAddEncodedCTLToStore(st[BAD_LIST], ENC, msg, ml, CERT_STORE_ADD_ALWAYS, NULL));
+    SYSTEMTIME from = { 2024, 1, 1, 1 }, to = { 2024, 2, 4, 1 };
+    SystemTimeToFileTime(&from, &ci.ThisUpdate); SystemTimeToFileTime(&to, &ci.NextUpdate);
+    ml = sizeof msg;
+    CHECK(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0, msg, &ml) && CertAddEncodedCTLToStore(st[EXPIRED], ENC, msg, ml, CERT_STORE_ADD_ALWAYS, NULL));
+    CHECK(CertAddCertificateContextToStore(st[SIGNER], leaf, CERT_STORE_ADD_ALWAYS, NULL) && CertAddCertificateContextToStore(st[STRANGER], inter, CERT_STORE_ADD_ALWAYS, NULL));
+    for (unsigned i = 0; i < sizeof row / sizeof *row; i++) {
+        PCCTL_CONTEXT list = NULL; PCCERT_CONTEXT signer = NULL;
+        CTL_USAGE u = { 1, &use[row[i].usage] };
+        CTL_ANY_SUBJECT_INFO any = { { (LPSTR)szOID_OIWSEC_sha1, { 0, NULL } }, { 20, hash[row[i].subject] } };
+        CTL_VERIFY_USAGE_PARA p = { sizeof p, { 0, NULL }, row[i].store != NONE, st + (row[i].store != NONE ? row[i].store : 0),
+                                    row[i].signers != NONE, st + (row[i].signers != NONE ? row[i].signers : 0) };
+        CTL_VERIFY_USAGE_STATUS s = { sizeof s, 0x1440, 0, &list, 0x1440, &signer, 0x1440 };
+        void *subject = row[i].type == 1 ? (void *)&any : (void *)(row[i].subject == LISTED ? inter : leaf);
+        SetLastError(0);
+        BOOL ok = CertVerifyCTLUsage(ENC, row[i].type, subject, &u, row[i].flags, &p, &s);
+        DWORD e = ok ? 0 : GetLastError();
+        BOOL right = ok == !row[i].err && e == row[i].err && s.dwError == row[i].err && !s.dwFlags && !s.dwCtlEntryIndex && !s.dwSignerIndex &&
+                     !list == !ok && !signer == !ok && (!signer || (signer->cbCertEncoded == leaf->cbCertEncoded && memeq(signer->pbCertEncoded, leaf->pbCertEncoded, leaf->cbCertEncoded)));
+        if (!right) printf("  row %u: result=%d error=%08lX dwError=%08lX list=%d entry=%lX signer=%d signer_index=%lX, not error %08lX\n", i, ok, e, s.dwError, list != NULL, s.dwCtlEntryIndex, signer != NULL, s.dwSignerIndex, row[i].err);
+        CHECK(right);
+        if (list) CertFreeCTLContext(list);
+        if (signer) CertFreeCertificateContext(signer);
+    }
+    for (int i = 0; i < STORES; i++) CertCloseStore(st[i], 0);
+}
 static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
 {
     const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
@@ -3538,6 +3626,7 @@ static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     PCCTL_CONTEXT ctl = CertCreateCTLContext(ENC, msg, ml);
     CHECK(ctl != NULL);
     if (ctl) CertFreeCTLContext(ctl);
+    test_ctl_usage(leaf, inter, &se[0]);
     CHECKERR(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0x100, msg, &ml), E_INVALIDARG);
     /* bug: the flag check took 0x8 for CMSG_CMS_ENCAPSULATED_CTL_FLAG (0x8000), which was refused and
      * never reached the encoding; there is no flag 0x8 */

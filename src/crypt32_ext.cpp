@@ -81,6 +81,8 @@ static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std
 }
 
 /* ---- CTL Verification structures ---- */
+constexpr DWORD CTL_ANY_SUBJECT_TYPE_ = 1, CTL_CERT_SUBJECT_TYPE_ = 2;
+constexpr DWORD E_NO_VERIFY_USAGE_CHECK_ = 0x80092028, E_NOT_IN_CTL_ = 0x8009202A, E_NO_TRUSTED_SIGNER_ = 0x8009202B;
 struct CTL_ANY_SUBJECT_INFO_ { ALGID SubjectAlgorithm; BLOB SubjectIdentifier; };
 struct CTL_VERIFY_USAGE_PARA_ {
     DWORD cbSize;
@@ -559,7 +561,6 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                                          DWORD flags, const CTL_VERIFY_USAGE_PARA_ *para,
                                          CTL_VERIFY_USAGE_STATUS_ *status)
 {
-    (void)flags;
     if (!subj || !subj_usage || !status ||
         !tt_mem_readable(subj_usage, sizeof(USAGE)) ||
         !tt_mem_writable(status, sizeof(DWORD)) ||
@@ -603,8 +604,14 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             return fail(E_INVALIDARG_);
         list_id.assign(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.pbData + para_snap.ListIdentifier.cbData);
     }
+    std::vector<void *> signer_stores;
+    if (para_snap.cSignerStore) {
+        if (para_snap.cSignerStore > 256 || !para_snap.rghSignerStore || !tt_mem_readable(para_snap.rghSignerStore, para_snap.cSignerStore * sizeof(void *)))
+            return fail(E_INVALIDARG_);
+        signer_stores.assign(para_snap.rghSignerStore, para_snap.rghSignerStore + para_snap.cSignerStore);
+    }
 
-    status->dwError = E_NOT_FOUND;
+    status->dwError = E_INVALIDARG_;
     status->dwFlags = 0;
     status->dwCtlEntryIndex = 0;
     status->dwSignerIndex = 0;
@@ -613,7 +620,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
 
     /* Compute subject identifier bytes (SHA-256, SHA-1, MD5 for certs) */
     std::vector<BYTE> subj_sha256, subj_sha1, subj_md5, subj_raw;
-    if (subj_type == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+    if (subj_type == CTL_CERT_SUBJECT_TYPE_) {
         if (!tt_mem_readable(subj, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
         CERT_CONTEXT cc;
         memcpy(&cc, subj, sizeof cc);
@@ -628,7 +635,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         subj_md5.resize(16);
         dlen = 16;
         EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_md5.data(), &dlen, EVP_md5(), nullptr);
-    } else if (subj_type == 2 /* CTL_ANY_SUBJECT_TYPE */) {
+    } else if (subj_type == CTL_ANY_SUBJECT_TYPE_) {
         if (!tt_mem_readable(subj, sizeof(CTL_ANY_SUBJECT_INFO_))) return fail(E_INVALIDARG_);
         CTL_ANY_SUBJECT_INFO_ any;
         memcpy(&any, subj, sizeof any);
@@ -636,9 +643,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             !tt_mem_readable(any.SubjectIdentifier.pbData, any.SubjectIdentifier.cbData))
             return fail(E_INVALIDARG_);
         subj_raw.assign(any.SubjectIdentifier.pbData, any.SubjectIdentifier.pbData + any.SubjectIdentifier.cbData);
-    } else {
-        return fail(E_INVALIDARG_);
-    }
+    }   /* another type is in no list */
 
     /* Gather stores to search */
     std::vector<void *> stores;
@@ -655,9 +660,11 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
     auto enum_ctls = api<const CTL_CONTEXT *(WINAPI *)(void *, const CTL_CONTEXT *)>("crypt32", "CertEnumCTLsInStore");
     auto dup_ctl = api<const CTL_CONTEXT *(WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertDuplicateCTLContext");
     auto free_ctl = api<BOOL (WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertFreeCTLContext");
+    auto verify_signer = api<BOOL (WINAPI *)(void *, DWORD, void **, DWORD, const CERT_CONTEXT **, DWORD *)>("crypt32", "CryptMsgGetAndVerifySigner");
     bool matched = false;
+    DWORD err = E_NO_VERIFY_USAGE_CHECK_;   /* no list with this usage */
 
-    if (enum_ctls && dup_ctl && free_ctl) {
+    if (enum_ctls && dup_ctl && free_ctl && verify_signer) {
         for (void *st : stores) {
             if (!safe_store_is(st)) continue;
             const CTL_CONTEXT *ctl = nullptr;
@@ -680,13 +687,26 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                     }
                 }
                 if (!usage_ok) continue;
+                /* An expired list is not taken without CERT_VERIFY_NO_TIME_CHECK_FLAG. The documentation names no code for it:
+                 * it counts as no usable list, 80092028 (not recorded on 26100). */
+                if (!(flags & 4) && ft64(ci->NextUpdate) && now_ft() > ft64(ci->NextUpdate)) continue;
                 /* Search CTL entries for subject identifier */
                 if (ci->cCTLEntry > 0 && !ci->rgCTLEntry) continue;
+                /* The signer comes before the subject (recorded on 26100). With CERT_VERIFY_TRUSTED_SIGNERS_FLAG only the
+                 * caller's stores may have him, else the list's own certificates too; the signature must fit in any case. */
+                const CERT_CONTEXT *signer = nullptr;
+                DWORD signer_idx = 0;
+                if (!verify_signer(ctl->hCryptMsg, (DWORD)signer_stores.size(), signer_stores.data(),
+                                   (flags & 2) ? 1 /* CMSG_TRUSTED_SIGNER_FLAG */ : 0, &signer, &signer_idx)) {
+                    err = E_NO_TRUSTED_SIGNER_;
+                    continue;
+                }
+                err = E_NOT_IN_CTL_;
                 for (DWORD idx = 0; idx < ci->cCTLEntry; idx++) {
                     const BLOB &id = ci->rgCTLEntry[idx].SubjectIdentifier;
                     if (!id.pbData || id.cbData == 0) continue;
                     bool hit = false;
-                    if (subj_type == 1) {
+                    if (subj_type == CTL_CERT_SUBJECT_TYPE_) {
                         if (id.cbData == 32 && memcmp(id.pbData, subj_sha256.data(), 32) == 0) hit = true;
                         else if (id.cbData == 20 && memcmp(id.pbData, subj_sha1.data(), 20) == 0) hit = true;
                         else if (id.cbData == 16 && memcmp(id.pbData, subj_md5.data(), 16) == 0) hit = true;
@@ -698,18 +718,24 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                         status->dwCtlEntryIndex = idx;
                         if (status->ppCtl && tt_mem_writable(status->ppCtl, sizeof(void *)))
                             *status->ppCtl = dup_ctl(ctl);
+                        status->dwSignerIndex = signer_idx;
+                        if (status->ppSigner && tt_mem_writable(status->ppSigner, sizeof(void *))) {
+                            *status->ppSigner = signer;
+                            signer = nullptr;
+                        }
                         matched = true;
                         free_ctl(ctl);
                         break;
                     }
                 }
+                if (signer) cert_free(signer);
                 if (matched) break;
             }
             if (matched) break;
         }
     }
     if (owned_trust) store_close(owned_trust);
-    if (!matched) return fail(E_NOT_FOUND);
+    if (!matched) { status->dwError = err; return fail(err); }
     return TRUE;
 }
 
@@ -1713,7 +1739,7 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         return nullptr;
     }
     std::vector<BYTE> id_bytes;
-    if (dwSubjectType == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+    if (dwSubjectType == CTL_CERT_SUBJECT_TYPE_) {
         if (!tt_mem_readable(pvSubject, sizeof(CERT_CONTEXT))) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }
@@ -1727,7 +1753,7 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
             prop = 4 /* CERT_MD5_HASH_PROP_ID */;
         if (get_prop && get_prop((const CERT_CONTEXT *)pvSubject, prop, hash, &cb) && cb > 0)
             id_bytes.assign(hash, hash + cb);
-    } else if (dwSubjectType == 2 /* CTL_ANY_SUBJECT_TYPE */) {
+    } else if (dwSubjectType == CTL_ANY_SUBJECT_TYPE_) {
         if (!tt_mem_readable(pvSubject, sizeof(CTL_ANY_SUBJECT_INFO_))) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }

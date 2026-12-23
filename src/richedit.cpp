@@ -6838,7 +6838,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         tt::CtlRef<re> pin = tom_pin(ed);
 
         bool paste = (flags & 0x1000 /* tomPasteFile */) != 0;
-        if (is_rtf(raw.data(), raw.size()) && (flags & 0xF) != 1 /* tomText */) {
+        if (is_rtf(raw.data(), raw.size()) && (flags & 0xF) != 2 /* tomText */) {
             load_rtf(ed, raw.data(), raw.size(), paste, false);
             return S_OK;
         }
@@ -6886,7 +6886,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         default: break;
         }
         std::string payload;
-        if ((flags & 0xF) == 2 /* tomRTF */) {
+        if ((flags & 0xF) == 1 /* tomRTF */) {
             payload = rtf_write(ed->d, 0, len(ed));
         } else if (cp == 1200) {
             std::u16string txt = range_text(ed, 0, len(ed), true, true);

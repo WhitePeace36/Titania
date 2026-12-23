@@ -91,6 +91,7 @@ static IClassFactory g_cf = { &g_cf_vtbl };
 
 /* ---- Test IMessageFilter ---- */
 static int g_mf_calls = 0;
+static DWORD g_mf_type = 99;
 static HRESULT WINAPI mf_qi(IMessageFilter *This, REFIID riid, void **ppv)
 {
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMessageFilter)) { *ppv = This; return S_OK; }
@@ -100,7 +101,8 @@ static ULONG WINAPI mf_addref(IMessageFilter *This) { (void)This; return 2; }
 static ULONG WINAPI mf_release(IMessageFilter *This) { (void)This; return 1; }
 static DWORD WINAPI mf_handle(IMessageFilter *This, DWORD ct, HTASK caller, DWORD tc, LPINTERFACEINFO info)
 {
-    (void)This; (void)ct; (void)caller; (void)tc; (void)info;
+    (void)This; (void)caller; (void)tc; (void)info;
+    g_mf_type = ct;
     int n = g_mf_calls++;
     if (n == 0) return SERVERCALL_REJECTED;
     if (n == 1) return SERVERCALL_RETRYLATER;
@@ -359,6 +361,7 @@ static void test_marshal(void)
         IUnknown *obj = NULL;
         hr = IClassFactory_CreateInstance(proxy, NULL, &IID_IUnknown, (void **)&obj);
         CHECK(hr == RPC_E_CALL_REJECTED, "server mf reject hr=0x%08lx", (unsigned long)hr);
+        CHECK(g_mf_type == 1 /* CALLTYPE_TOPLEVEL (CONST-6: 0) */, "HandleInComingCall call type %lu", (unsigned long)g_mf_type);
         CoRegisterMessageFilter(&g_mf, NULL);
         hr = IClassFactory_CreateInstance(proxy, NULL, &IID_IUnknown, (void **)&obj);
         CHECK(hr == S_OK && obj != NULL, "client mf retry hr=0x%08lx", (unsigned long)hr);

@@ -749,11 +749,14 @@ bool parse_mp3(const void *p, Format *f)
 }
 
 typedef LRESULT (WINAPI *ACMDRVPROC)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM);
+#pragma pack(push, 1)   /* msacmdrv.h */
 struct ACMDRVOPENDESC_ {
     DWORD cbStruct, fccType, fccComp, dwVersion, dwFlags, dwError;
     const void *pszSectionName, *pszAliasName;
     DWORD dnDevNode;
 };
+#pragma pack(pop)
+static_assert(sizeof(ACMDRVOPENDESC_) == (sizeof(void *) == 8 ? 44 : 36), "ACMDRVOPENDESC_ size");
 static_assert(offsetof(ACMDRVOPENDESC_, dwError) == 20, "ACMDRVOPENDESC_ dwError offset");
 static_assert(offsetof(ACMDRVOPENDESC_, pszSectionName) == 24, "ACMDRVOPENDESC_ pszSectionName offset");
 struct FuncDrv {

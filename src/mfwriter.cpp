@@ -592,7 +592,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetCharacteristics(DWORD *caps) override { if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER; *caps = 0x8u /* MEDIASINK_RATELESS */; return S_OK; }
+    HRESULT WINAPI GetCharacteristics(DWORD *caps) override { if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER; *caps = 0x4u /* MEDIASINK_RATELESS */; return S_OK; }
     HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return MF_E_STREAMSINKS_FIXED; }
     HRESULT WINAPI RemoveStreamSink(DWORD) override { return MF_E_STREAMSINKS_FIXED; }
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override;

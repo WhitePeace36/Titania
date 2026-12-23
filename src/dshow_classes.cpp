@@ -64,9 +64,9 @@ constexpr HRESULT MS_E_BUSY_                 = (HRESULT)0x80040406;
 constexpr HRESULT MS_E_NOTINIT_              = (HRESULT)0x80040407;
 constexpr HRESULT MS_E_INVALIDSTREAMTYPE_    = (HRESULT)0x80040409;
 constexpr HRESULT MS_E_NOTRUNNING_           = (HRESULT)0x8004040A;
-constexpr HRESULT VFW_E_DVD_INVALIDDOMAIN_   = (HRESULT)0x80040275;
-constexpr HRESULT VFW_E_DVD_NO_BUTTON_       = (HRESULT)0x80040276;
-constexpr HRESULT VFW_E_DVD_RENDERFAIL_      = (HRESULT)0x80040284;
+constexpr HRESULT VFW_E_DVD_INVALIDDOMAIN_   = (HRESULT)0x80040277;
+constexpr HRESULT VFW_E_DVD_NO_BUTTON_       = (HRESULT)0x80040278;
+constexpr HRESULT VFW_E_DVD_RENDERFAIL_      = (HRESULT)0x8004027A;
 constexpr HRESULT MK_E_SYNTAX_               = (HRESULT)0x800401E4;
 constexpr HRESULT MK_E_NOSTORAGE_            = (HRESULT)0x800401ED;
 constexpr HRESULT STG_E_FILENOTFOUND_        = (HRESULT)0x80030002;
@@ -2414,7 +2414,7 @@ public:
                         };
                         if (u16_ieq(inst, fcc)) {
                             if (fn_icopen && fn_icgetinfo && fn_icclose) {
-                                HANDLE hic = fn_icopen(0x63646976u, info.fccHandler, 2 /* ICMODE_QUERY */);
+                                HANDLE hic = fn_icopen(0x63646976u, info.fccHandler, 4 /* ICMODE_QUERY */);
                                 if (hic) {
                                     ICINFO_P info2{};
                                     info2.dwSize = sizeof(info2);
@@ -2798,7 +2798,7 @@ static void collect_vfw_video_compressors(const GUID &cat, std::vector<DeviceMon
         info.dwSize = sizeof(info);
         if (!fn_icinfo(kICTYPE_VIDEO, idx, &info)) break;
         if (fn_icopen && fn_icgetinfo && fn_icclose) {
-            HANDLE hic = fn_icopen(kICTYPE_VIDEO, info.fccHandler, 2 /* ICMODE_QUERY */);
+            HANDLE hic = fn_icopen(kICTYPE_VIDEO, info.fccHandler, 4 /* ICMODE_QUERY */);
             if (hic) {
                 ICINFO_L info2{};
                 info2.dwSize = sizeof(info2);

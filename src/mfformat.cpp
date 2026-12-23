@@ -2840,7 +2840,7 @@ HRESULT WINAPI MixerVideoProc::GetVideoProcessorCaps(GUID *mode, void *caps)
             return E_INVALIDARG;
     }
     EvrVideoMixer::DXVA2_VideoProcessorCaps_ c = {};
-    c.dev_caps = 2u;       /* DXVA2_VPDev_SoftwareDevice */
+    c.dev_caps = 4u;       /* DXVA2_VPDev_SoftwareDevice */
     c.in_pool = 2u;        /* D3DPOOL_SYSTEMMEM */
     c.procamp_caps = 0xFu; /* Brightness | Contrast | Hue | Saturation */
     c.vp_ops = 0x1Fu;      /* YUV2RGB | StretchX | StretchY | SubRects | PlanarAlpha */

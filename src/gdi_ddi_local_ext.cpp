@@ -118,7 +118,7 @@ constexpr DWORD DDHALINFO_ISPRIMARYDISPLAY_ = 0x00000001u;
 constexpr DWORD DDPF_RGB_                   = 0x00000040u;
 constexpr DWORD DDCAPS_BLT_                 = 0x00000040u;
 constexpr DWORD DDCAPS_BLTCOLORFILL_        = 0x04000000u;
-constexpr DWORD DDCAPS_CANBLTSYSMEM_        = 0x08000000u;
+constexpr DWORD DDCAPS_CANBLTSYSMEM_        = 0x80000000u;
 constexpr DWORD DDSCAPS_BACKBUFFER_         = 0x00000004u;
 constexpr DWORD DDSCAPS_FLIP_               = 0x00000010u;
 constexpr DWORD DDSCAPS_OFFSCREENPLAIN_     = 0x00000040u;
@@ -3598,7 +3598,7 @@ static WINAPI ULONG tt_XFORMOBJ_iGetXform(void *pxo, void *pxform)
         XF_ id{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
         memcpy(pxform, &id, sizeof id);
     }
-    return 1u /* GX_IDENTITY */;
+    return 0 /* GX_IDENTITY */;
 }
 static WINAPI BOOL tt_XFORMOBJ_bApplyXform(void *pxo, ULONG iMode, ULONG cPoints, void *pvIn, void *pvOut)
 {

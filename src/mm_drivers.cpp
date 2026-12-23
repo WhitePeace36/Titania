@@ -223,9 +223,7 @@ struct ACMDRVSTREAMHEADER_ {
     BYTE      *pbPreparedDst;
     DWORD      cbPreparedDstLength;
 };
-#pragma pack(pop)
 
-/* Naturally-aligned ACM driver structs per msacmdrv.h */
 struct ACMDRVOPENDESCW_ {
     DWORD        cbStruct;
     DWORD        fccType;
@@ -266,6 +264,11 @@ struct ACMDRVFORMATSUGGEST_ {
     void  *pwfxDst;
     DWORD  cbwfxDst;
 };
+#pragma pack(pop)
+/* msacmdrv.h packs to 1 byte (bug: these had natural alignment on x64) */
+static_assert(sizeof(ACMDRVOPENDESCW_) == (sizeof(void *) == 8 ? 44 : 36), "ACMDRVOPENDESCW size");
+static_assert(sizeof(ACMDRVSTREAMINSTANCE_) == (sizeof(void *) == 8 ? 68 : 40), "ACMDRVSTREAMINSTANCE size");
+static_assert(sizeof(ACMDRVFORMATSUGGEST_) == (sizeof(void *) == 8 ? 32 : 24), "ACMDRVFORMATSUGGEST size");
 
 /* ---- Safe WAVEFORMATEX parsing (including GSM 6.10 & MP3) ---- */
 
@@ -1904,7 +1907,7 @@ constexpr DWORD MCI_MODE_PLAY_          = 526;
 constexpr DWORD MCI_MODE_PAUSE_         = 529;
 constexpr DWORD MCI_FORMAT_MILLISECONDS_ = 0;
 constexpr DWORD MCI_INFO_PRODUCT_       = 0x00000100u;
-constexpr DWORD MCIERR_INVALID_DEVICE_ID_ = 263;
+constexpr DWORD MCIERR_INVALID_DEVICE_ID_ = 257;
 constexpr DWORD MCIERR_UNSUPPORTED_FUNCTION_ = 274;
 constexpr DWORD MCIERR_MISSING_PARAMETER_ = 273;
 constexpr DWORD MCIERR_NULL_PARAMETER_BLOCK_ = 297;
@@ -2211,8 +2214,8 @@ static HRESULT WINAPI dmport_GetCaps(EmulatedDMusicPort *self, DMUS_PORTCAPS_ *p
     if (sz < sizeof(DMUS_PORTCAPS_)) return E_INVALIDARG;
     DMUS_PORTCAPS_ out = {};
     out.dwSize = sizeof(DMUS_PORTCAPS_);
-    out.dwFlags = 0x00000010u; /* DMUS_PC_SHAREABLE */
-    out.dwClass = 0;           /* DMUS_PC_OUTPUTCLASS */
+    out.dwFlags = 0x00000100u; /* DMUS_PC_SHAREABLE */
+    out.dwClass = 1;           /* DMUS_PC_OUTPUTCLASS */
     out.dwType = 0;            /* DMUS_PORT_WINMM_DRIVER */
     out.dwMaxChannelGroups = 1;
     out.dwMaxVoices = 0xFFFFFFFFu;
@@ -2388,7 +2391,7 @@ static LRESULT WINAPI tt_mciwave_DriverProc(DWORD_PTR id, HANDLE h, UINT m, LPAR
 static DWORD WINAPI tt_wdmaud_midMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUser, DWORD_PTR dwParam1, DWORD_PTR dwParam2)
 {
     (void)wDevID; (void)dwUser; (void)dwParam1; (void)dwParam2;
-    if (wMsg == 100 /* MIDM_GETNUMDEVS */) return 0;
+    if (wMsg == 53 /* MIDM_GETNUMDEVS */) return 0;
     if (wMsg == DRVM_INIT_ || wMsg == DRVM_EXIT_ || wMsg == DRVM_ENABLE_ || wMsg == DRVM_DISABLE_)
         return MMSYSERR_NOERROR_;
     return MMSYSERR_NOTSUPPORTED_;

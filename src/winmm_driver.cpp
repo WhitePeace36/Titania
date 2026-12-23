@@ -26,7 +26,7 @@ template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_
 enum : UINT {
     DRV_LOAD = 1, DRV_ENABLE = 2, DRV_OPEN = 3, DRV_CLOSE = 4, DRV_DISABLE = 5, DRV_FREE = 6, DRV_INSTALL = 9, DRV_REMOVE = 10,
     DCB_NULL = 0, DCB_WINDOW = 1, DCB_TASK = 2, DCB_FUNCTION = 3, DCB_EVENT = 5, DCB_TYPEMASK = 7,
-    WM_USER_ = 0x400, TASKERR_OUTOFMEMORY = 1,
+    WM_USER_ = 0x400, TASKERR_OUTOFMEMORY = 2,
 };
 constexpr DWORD GDF_EXIST = 0x80000000;   /* GetDriverFlags: a live driver (the only flag of 32-bit drivers) */
 

@@ -4327,7 +4327,7 @@ HRESULT VideoRenderer::DDrawVideoStub::GetDirectDraw(void **dd)
 HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceType(DWORD *st)
 {
     if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
-    *st = r_->connected_() ? 0x04u /* AMDDS_RGBOFF */ : 0u;
+    *st = r_->connected_() ? 0x10u /* AMDDS_RGBOFF */ : 0u;
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::SetDefault()
