@@ -9587,3 +9587,5 @@ tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
 src/rpc_rt.cpp                 ^test_rpc_security_1440\b
 src/rpcrt4_ext.cpp             ^test_rpc_security_1440\b
 tests/test_rpc_security_1440.c ^test_rpc_security_1440\b
+src/security_objects.cpp       ^test_rpc_security_1440\b
+src/security_access.cpp        ^test_rpc_security_1440\b

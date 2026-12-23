@@ -171,37 +171,68 @@ static void svc_report(DWORD state, DWORD wrong)
     SetServiceStatus(svc_h, &s);
 }
 static void WINAPI svc_control(DWORD c) { if (c == SERVICE_CONTROL_STOP) SetEvent(svc_stop); }
-static void WINAPI svc_main(DWORD argc, WCHAR **argv)
+/* the answer that a program with this token gets from SYS_EP */
+static DWORD child_call(HANDLE token)
 {
     char self[MAX_PATH], cmd[MAX_PATH + 32];
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi;
-    DWORD wrong = 0, code = 0;
+    DWORD code = 99;
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" syscall", self);
+    if (!CreateProcessAsUserA(token, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 98;
+    if (WaitForSingleObject(pi.hProcess, 5000) || !GetExitCodeProcess(pi.hProcess, &code)) code = 97;
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code;
+}
+static BOOL endpoint(const char *name, const char *sddl)
+{
+    void *sd = sd_of(sddl);
+    RPC_STATUS st = RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)name, sd);
+    LocalFree(sd);
+    return !st;
+}
+static void WINAPI svc_main(DWORD argc, WCHAR **argv)
+{
+    char file[MAX_PATH];
+    DWORD wrong = 0;
+    HANDLE token = restricted_token(), other = NULL, f;
     (void)argc; (void)argv;
     svc_stop = CreateEventA(NULL, TRUE, FALSE, NULL);
     svc_h = RegisterServiceCtrlHandlerW(L"rpcsec1440", svc_control);
-    void *sd = sd_of(SYSTEM_ONLY);
-    HANDLE token = restricted_token();
-    if (RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)"rpcsec_system", sd)) wrong |= 1;
+    if (!endpoint("rpcsec_system", SYSTEM_ONLY)) wrong |= 1;
     if (RpcServerRegisterIf(&itf[IF_PLAIN], NULL, NULL) || RpcServerListen(1, 10, TRUE)) wrong |= 2;
+    svc_report(SERVICE_RUNNING, 0);
     if (call(SYS_EP, IF_PLAIN, 8, 0)) wrong |= 4;
     /* a thread that impersonates is what its token says, and the service again afterwards */
     ImpersonateLoggedOnUser(token);
     if (call(SYS_EP, IF_PLAIN, 8, 0) != 5) wrong |= 8;
-    if (!RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)"rpcsec_system2", sd)) wrong |= 16;
+    if (endpoint("rpcsec_system2", SYSTEM_ONLY)) wrong |= 16;
     RevertToSelf();
     if (call(SYS_EP, IF_PLAIN, 8, 0)) wrong |= 32;
-    /* a child with a restricted token is not SYSTEM */
-    GetModuleFileNameA(NULL, self, MAX_PATH);
-    snprintf(cmd, sizeof cmd, "\"%s\" syscall", self);
-    if (!CreateProcessAsUserA(token, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) || WaitForSingleObject(pi.hProcess, 5000) || !GetExitCodeProcess(pi.hProcess, &code) || code != 5) wrong |= 64;
-    svc_report(SERVICE_RUNNING, 0);
+    /* SYSTEM gets what the descriptor gives SYSTEM, not everything (RPCS-11) */
+    if (!endpoint("rpcsec_guests", "D:(A;;GA;;;BG)") || call("ncalrpc:[rpcsec_guests]", IF_PLAIN, 8, 0) != 5) wrong |= 64;
+    if (!endpoint("rpcsec_not_system", "D:(D;;GA;;;SY)(A;;GA;;;WD)") || call("ncalrpc:[rpcsec_not_system]", IF_PLAIN, 8, 0) != 5) wrong |= 128;
+    /* and a file that it made for SYSTEM only stays open to it */
+    SECURITY_ATTRIBUTES sa = { sizeof sa, sd_of("O:SYG:SYD:(A;;FA;;;SY)") };
+    GetTempPathA(MAX_PATH, file); strcat(file, "rpcsec_system.txt");
+    f = CreateFileA(file, GENERIC_READ | GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) wrong |= 256;
+    CloseHandle(f);
+    f = CreateFileA(file, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) wrong |= 512;
+    CloseHandle(f);
+    DeleteFileA(file);
+    /* a child with a restricted token is not SYSTEM, nor is one with the token of another account (RPCS-12) */
+    if (child_call(token) != 5) wrong |= 1024;
+    if (!LogonUserA("LocalService", "NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &other) || child_call(other) != 5) wrong |= 2048;
     WaitForSingleObject(svc_stop, 10000);
     svc_report(SERVICE_STOPPED, wrong);
 }
-static DWORD svc_wait(SC_HANDLE s, DWORD state, SERVICE_STATUS *st)
+/* seconds: to STOPPED longer than the two children of the service may take */
+static DWORD svc_wait(SC_HANDLE s, DWORD state, int seconds, SERVICE_STATUS *st)
 {
-    for (int i = 0; i < 1000 && QueryServiceStatus(s, st) && st->dwCurrentState != state && st->dwCurrentState != SERVICE_STOPPED; i++) Sleep(5);
+    for (int i = 0; i < seconds * 200 && QueryServiceStatus(s, st) && st->dwCurrentState != state && st->dwCurrentState != SERVICE_STOPPED; i++) Sleep(5);
     return st->dwCurrentState;
 }
 static void test_service(void)
@@ -213,11 +244,11 @@ static void test_service(void)
     SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     SC_HANDLE s = CreateServiceW(m, L"rpcsec1440", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE, cmd, NULL, NULL, NULL, NULL, NULL);
     CHECK(s && StartServiceW(s, 0, NULL), "the service does not start: error %lu", GetLastError());
-    CHECK(svc_wait(s, SERVICE_RUNNING, &st) == SERVICE_RUNNING, "the service is in state %lu", st.dwCurrentState);
+    DeleteService(s);   /* once it has ended, also when this program does not get that far */
+    CHECK(svc_wait(s, SERVICE_RUNNING, 5, &st) == SERVICE_RUNNING, "the service is in state %lu", st.dwCurrentState);
     IS(call(SYS_EP, IF_PLAIN, 8, 0), 5);   /* a program of the user is not SYSTEM */
     ControlService(s, SERVICE_CONTROL_STOP, &st);
-    CHECK(svc_wait(s, SERVICE_STOPPED, &st) == SERVICE_STOPPED && !st.dwWin32ExitCode, "the service: wrong %#lx", st.dwServiceSpecificExitCode);
-    DeleteService(s);
+    CHECK(svc_wait(s, SERVICE_STOPPED, 15, &st) == SERVICE_STOPPED && !st.dwWin32ExitCode, "the service: wrong %#lx", st.dwServiceSpecificExitCode);
     CloseServiceHandle(s); CloseServiceHandle(m);
     void *sd = sd_of(SYSTEM_ONLY);
     CHECK(RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)"rpcsec_system", sd), "a program of the user can name SYSTEM as the owner");
