@@ -1768,6 +1768,7 @@ public:
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* for a render() that waits out a pause */
     float clock_rate_ = 1.0f;
     LONGLONG end_ = 0;   /* presentation time at the end of the audio written so far */
+    LONGLONG silence_ = 0;   /* before the sample that is due: it follows a gap */
     float master_ = 1.0f; BOOL mute_ = FALSE;
     float chan_[32];
     bool in_float_ = true; UINT in_bits_ = 32;
@@ -1919,6 +1920,7 @@ public:
         /* a sample bigger than the whole buffer is written in pieces (render): it waits only for an empty buffer */
         if (t > now + lead + 200000 || (frames > bufsize_ ? pad > 0 : pad + frames > bufsize_)) { *wait = 5; return WAIT; }
         render_gen_ = gen_;
+        silence_ = t > end_ + 10000 && t > now + lead ? t - now - lead : 0;
         return RENDER;
     }
     void render(IMFSample_ *s) override
@@ -1943,8 +1945,11 @@ public:
                 else if (bpf != in_bits_ / 8 * channels_) break;   /* the type changed between pieces */
                 UINT32 pad = 0;
                 if (client_->GetCurrentPadding(&pad) < 0) break;
-                UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
                 BYTE *dst = nullptr;
+                UINT quiet = std::min((UINT)(silence_ * rate_ / 10000000), bufsize_ > pad ? bufsize_ - pad : 0u);
+                silence_ = 0;
+                if (quiet && render_->GetBuffer(quiet, &dst) >= 0) { render_->ReleaseBuffer(quiet, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */); pad += quiet; }
+                UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
                 if (n && render_->GetBuffer(n, &dst) < 0) break;
                 if (n) {
                     float *o = (float *)dst;
@@ -2011,8 +2016,7 @@ public:
         ts_start_off_ = (offset == (LONGLONG)0x7fffffffffffffffLL) ? ts_paused_ : offset;
         ts_state_ = MFCLOCK_STATE_RUNNING;
         eos_seen_ = false;
-        end_ = 0;
-        rendered_end_ = ts_start_off_;
+        end_ = rendered_end_ = ts_start_off_;
         gen_++;
         pthread_cond_broadcast(&cond_);
     }
