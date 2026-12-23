@@ -9299,3 +9299,8 @@ src/webservices_channel.cpp      ^test_ws_security_1440\b
 src/webservices_internal.h       ^test_ws_security_1440\b
 tests/tls_duplex.py              ^test_ws_security_1440\b
 tests/test_ws_security_1440.c    ^test_ws_security_1440\b
+src/p123_com_classes.cpp                     ^test_winhttprequest_redirect_1440\b
+src/winhttp.cpp                              ^test_winhttprequest_redirect_1440\b
+src/http.cpp                                 ^test_winhttprequest_redirect_1440\b
+tests/http_server.py                         ^test_winhttprequest_redirect_1440\b
+tests/test_winhttprequest_redirect_1440.c    ^test_winhttprequest_redirect_1440\b

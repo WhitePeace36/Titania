@@ -1186,6 +1186,7 @@ enum : DWORD {
     WH_OPT_SECURITY_FLAGS   = 31,
     WH_OPT_REDIRECT_POLICY  = 88,
     WH_OPT_REDIRECT_NEVER   = 0,
+    WH_OPT_REDIRECT_NOT_TO_HTTP = 1,
     WH_OPT_REDIRECT_ALWAYS  = 2,
 };
 
@@ -1796,7 +1797,7 @@ public:
         std::u16string method, url, ua, proxy_srv, bypass, c_user, c_pass;
         std::vector<std::pair<std::u16string, std::u16string>> hdrs;
         LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0;
-        bool has_c = false, redir = true;
+        bool has_c = false, redir = true, redir_to_http = false;
         uint32_t my_gen = 0;
         State prev_state = ST_OPENED;
         {
@@ -1817,6 +1818,7 @@ public:
             c_user = cred_user_; c_pass = cred_pass_; c_flags = cred_flags_; has_c = has_creds_;
             ssl_ign = ssl_ignore_flags_;
             redir = enable_redirects_;
+            redir_to_http = https_to_http_redirects_;
         }
 
         /* Scope guard: restore prev_state on any error return so state_ never wedges at ST_SENT */
@@ -1918,7 +1920,7 @@ public:
                 DWORD sf = (DWORD)ssl_ign;
                 wh_setopt(hrq, WH_OPT_SECURITY_FLAGS, &sf, sizeof(sf));
             }
-            DWORD rp = redir ? WH_OPT_REDIRECT_ALWAYS : WH_OPT_REDIRECT_NEVER;
+            DWORD rp = !redir ? WH_OPT_REDIRECT_NEVER : redir_to_http ? WH_OPT_REDIRECT_ALWAYS : WH_OPT_REDIRECT_NOT_TO_HTTP;
             wh_setopt(hrq, WH_OPT_REDIRECT_POLICY, &rp, sizeof(rp));
         }
         if (has_c && wh_cred) {
