@@ -518,14 +518,7 @@ template <class C> static void WINAPI undecorate(C *p)
     size_t n = slen(ext);
     for (size_t i = 0; i <= n; i++) b[i] = ext[i];
 }
-template <class C> static bool same_text(const C *a, const C *b)
-{
-    for (int i, j;; a += i, b += j) {
-        unsigned c = ch_at(a, &i);
-        if (fold<C>(c, true) != fold<C>(ch_at(b, &j), true)) return false;
-        if (!c) return true;
-    }
-}
+/* PathFindSuffixArray: case counts (Win11 26100) */
 template <class C> static C *WINAPI find_suffix_array(const C *path, const C **suffixes, int count)
 {
     if (!path || !suffixes || count <= 0) return nullptr;
@@ -533,7 +526,7 @@ template <class C> static C *WINAPI find_suffix_array(const C *path, const C **s
     for (int i = 0; i < count; i++) {
         if (!suffixes[i]) continue;
         size_t k = slen(suffixes[i]);
-        if (k <= n && at_char(path, path + n - k) && same_text(path + n - k, suffixes[i])) return (C *)suffixes[i];
+        if (k <= n && at_char(path, path + n - k) && !memcmp(path + n - k, suffixes[i], k * sizeof(C))) return (C *)suffixes[i];
     }
     return nullptr;
 }

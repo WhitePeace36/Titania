@@ -309,7 +309,8 @@ static void test_path_strings(void)
     /* PathFindSuffixArray / PathParseIconLocation */
     {
         const char *sa[] = { ".exe", ".TXT" }; const WCHAR *sw[] = { L"bar", NULL, L"foo.bar" };
-        CHECK(PathFindSuffixArrayA("x.txt", sa, 2) == sa[1] && PathFindSuffixArrayA("x.doc", sa, 2) == NULL && PathFindSuffixArrayA("x.exe", sa, 0) == NULL);
+        /* case counts: Windows 11 26100 (own-tests/classified.tsv shlwapi.c:311) 'PathFindSuffixArrayA("x.txt", sa, 2) == sa[1]: 0, test wants 9492078' */
+        CHECK(PathFindSuffixArrayA("x.txt", sa, 2) == NULL && PathFindSuffixArrayA("x.TXT", sa, 2) == sa[1] && PathFindSuffixArrayA("x.doc", sa, 2) == NULL && PathFindSuffixArrayA("x.exe", sa, 0) == NULL);
         CHECK(PathFindSuffixArrayW(L"foo.bar", sw, 3) == sw[0] && PathFindSuffixArrayW(NULL, sw, 3) == NULL && PathFindSuffixArrayW(L"x", NULL, 1) == NULL);
     }
     strcpy(a, "c:\\x.dll,-12"); CHECK(PathParseIconLocationA(a) == -12 && AEQ(a, "c:\\x.dll"));

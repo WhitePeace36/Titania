@@ -55,7 +55,7 @@ static void cp1252(void)
     char o[MAX_PATH]; const char *suf[2] = { ".x", ".\xE4" };
     CHECK(PathMatchSpecA("C:\\\xC4.TXT", "*\xE4.txt"), "case"); CHECK(!PathMatchSpecA("\xC4", "\xE0"), "another letter"); CHECK(PathMatchSpecExA("\xD6", "x;\xF6", PMSF_MULTIPLE) == S_OK, "case");
     CHECK(PathIsPrefixA("C:\\\xC4", "c:\\\xE4\\x"), "case"); CHECK(PathCommonPrefixA("C:\\\xC4\\a", "C:\\\xE4\\b", o) == 4, "case"); IS(o, "C:\\\xC4");
-    CHECK(PathIsSameRootA("\\\\\xC4\\s\\x", "\\\\\xE4\\s\\y"), "case"); CHECK(PathFindSuffixArrayA("a.\xC4", suf, 2) == suf[1], "case");
+    CHECK(PathIsSameRootA("\\\\\xC4\\s\\x", "\\\\\xE4\\s\\y"), "case"); CHECK(!PathFindSuffixArrayA("a.\xC4", suf, 2) && PathFindSuffixArrayA("a.\xE4", suf, 2) == suf[1], "here case counts");
     CHECK(PathRelativePathToA(o, "C:\\\xC4\\a", FILE_ATTRIBUTE_DIRECTORY, "C:\\\xE4\\b", FILE_ATTRIBUTE_DIRECTORY), "fails"); IS(o, "..\\b");
     strcpy(o, "C:\\\xC4" "B"); CHECK(PathMakePrettyA(o), "fails"); IS(o, "C:\\\xE4" "b");
     CHECK(StrCmpICA("\xC4", "\xE4") != 0 && !StrCmpICA("A", "a"), "StrCmpIC knows the case of a-z only");
