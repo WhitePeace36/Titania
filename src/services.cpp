@@ -576,10 +576,26 @@ status raw_status(const std::string &name)   /* the file as it is */
     }
     return s;
 }
+/* the file, and whether the process ended without SERVICE_STOPPED. A service reports that and ends, maybe between the read
+ * and the question whether it lives: a dead process is a crash only when the file, read once more, still says the same
+ * (bug: a clean stop counted as a failure and the service was started again, or showed 1067 for a moment) */
+status look_status(const std::string &name, bool *died)
+{
+    static const char *const slow = getenv("TITANIA_TEST_SCM_LOOK");   /* tests: this service's process has 500 ms to end in between */
+    for (;;) {
+        status s = raw_status(name);
+        if (__builtin_expect(slow != nullptr, 0) && !strcasecmp(slow, name.c_str())) usleep(500000);
+        *died = s.state != SVC_STOPPED && !alive(s);
+        if (!*died) return s;
+        status t = raw_status(name);
+        if (t.pid == s.pid && t.start == s.start && t.state != SVC_STOPPED) return t;
+    }
+}
 status read_status(const std::string &name)
 {
-    status s = raw_status(name);
-    if (s.state != SVC_STOPPED && !alive(s)) {   /* the process is gone */
+    bool died;
+    status s = look_status(name, &died);
+    if (died) {
         if (s.state != SVC_STOP_PENDING && !s.exit) s.exit = 1067;   /* ERROR_PROCESS_ABORTED */
         s.state = SVC_STOPPED; s.controls = 0; s.checkpoint = 0; s.wait = 0;
     }
@@ -1699,6 +1715,7 @@ static bool keep_env(const char *e)
                                         "TITANIA_VCREDIST=", "TITANIA_UAC=", "TITANIA_DEBUG=", "TITANIA_LOG=", "TITANIA_STRICT=",
                                         "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=", "TITANIA_CODEPAGE=",
                                         "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=", "TITANIA_TEST_SKELETON_VERSION=",
+                                        "TITANIA_TEST_SCM_LOOK=",
                                         "TITANIA_NO_AUTOSTART_SERVICES=",
                                         "TITANIA32=", "TITANIA64=",
                                         /* the test host's identity (honoured only with TITANIA_TEST_HOOKS): every process seeds
@@ -2030,14 +2047,11 @@ static void send_scm_control(const std::string &name, DWORD pid, uint64_t start,
     std::string r;
     (void)ctl_request(name, pid, start, CTL_TAG, code, 500, &r);
 }
-/* failure commands (failure_watch) that may still run; they end with the session, as the services do */
-static pthread_mutex_t g_fail_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<status> g_fail_commands;
 /* Session-end teardown of user-installed services: after all user-session processes have exited, deliver
  * SERVICE_CONTROL_SHUTDOWN (or STOP / PRESHUTDOWN if accepted) to every running installed service verified to belong
- * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, and
- * terminate stragglers via pidfd so lingering updater/anti-cheat services do not outlive the session and pin Steam's
- * reaper. Returns false if a new user-session process appeared before termination. */
+ * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, also of
+ * what services and failure commands started, and terminate stragglers via pidfd so lingering updater/anti-cheat services
+ * do not outlive the session and pin Steam's reaper. Returns false if a new user-session process appeared before termination. */
 static bool shutdown_installed_services(bool (*session_alive)(void))
 {
     struct target { std::string name; DWORD pid; uint64_t start; DWORD code; int pidfd; };
@@ -2067,12 +2081,21 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         live.push_back({ std::move(stem), st.pid, st.start, code, pfd });
     }
     closedir(dp);
-    {
-        tt::ScopedLock lk(g_fail_lock);
-        for (const status &c : g_fail_commands) {
-            int pfd = pidfd_of(c);
-            if (pfd >= 0) live.push_back({ "a failure command", c.pid, c.start, 0, pfd });
-        }
+    /* failure commands and what a service or a command started (bug: `cmd /c program` left the program): every other process
+     * of session 0, except the standard services, which end by themselves, and what those started (a task that still runs) */
+    const std::vector<tt_procinfo> procs = tt_proclist();
+    std::set<DWORD> keep;
+    for (const tt_procinfo &p : procs) for (const std_svc &b : builtins) if (p.cmd == b.binary || (b.host && p.cmd == b.host)) keep.insert(p.pid);
+    for (bool more = true; more;) {
+        more = false;
+        for (const tt_procinfo &p : procs) if (keep.count(p.ppid) && keep.insert(p.pid).second) more = true;
+    }
+    for (const target &t : live) keep.insert(t.pid);
+    for (const tt_procinfo &p : procs) {
+        if (p.session || p.host || p.kernel || p.pid == self_pid || keep.count(p.pid)) continue;
+        status c; c.pid = p.pid; c.start = tt_proc_start((pid_t)p.pid); c.has_start = true;
+        int pfd = pidfd_of(c);
+        if (pfd >= 0) live.push_back({ p.image, c.pid, c.start, 0, pfd });
     }
     if (live.empty()) return true;
 
@@ -2138,7 +2161,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
  * tests/services.c uac-user, "the service that uac-setup started is not running", now and then.) */
 extern const char *tt_prefix_run_dir(void);
 extern bool tt_pid_alive(pid_t pid);
-static bool session_starting(void)
+static bool session_starting(const std::set<DWORD> &session0)
 {
     const char *rd = tt_prefix_run_dir();
     struct stat st;
@@ -2151,17 +2174,30 @@ static bool session_starting(void)
         if (sscanf(l.c_str(), "%*s FLOCK %*s %*s %d %x:%x:%llu", &pid, &maj, &min, &ino) != 4 || ino != st.st_ino ||
             maj != major(st.st_dev) || min != minor(st.st_dev)) continue;
         tt_procinfo pi;
-        found = tt_pid_alive(pid) && (!tt_procinfo_of((DWORD)pid, pi) || pi.session);   /* (a lock can outlive who took it: a forked child has it too) */
+        if (session0.count((DWORD)pid) || !tt_pid_alive(pid)) continue;   /* (a lock can outlive who took it: a forked child has it too) */
+        found = !tt_procinfo_of((DWORD)pid, pi) || pi.session;
+        /* not listed: a program that loads, or what a process of session 0 just started. "pid (name) state parent ..." */
+        std::string s = read_text("/proc/" + std::to_string(pid) + "/stat");
+        size_t p = s.rfind(')');
+        if (found && p != std::string::npos && p + 4 < s.size() && tt_procinfo_of((DWORD)atoi(s.c_str() + p + 4), pi) && !pi.session) found = false;
     }
     fclose(f);
     return found;
 }
 /* a program of the user's session runs or starts: what services.exe, the svchost.exe hosts and explorer.exe live for */
+static std::set<DWORD> g_session0;   /* session 0 at the last look (one thread per host asks) */
 bool tt_services_session_alive(void)
 {
     DWORD ex = tt_services_explorer_pid();
-    for (const tt_procinfo &p : tt_proclist()) if (p.pid != (DWORD)getpid() && p.pid != ex && p.session) return true;
-    return session_starting();
+    std::set<DWORD> now;
+    bool runs = false;
+    for (const tt_procinfo &p : tt_proclist()) if (!p.session) now.insert(p.pid); else if (p.pid != (DWORD)getpid() && p.pid != ex) runs = true;
+    /* a process that ends leaves the list before it lets go of the lock (bug: a service that stopped when the session's end
+     * asked it to was a program that starts: the end was called off, and failure actions ran again) */
+    std::set<DWORD> session0 = now;
+    session0.merge(g_session0);
+    g_session0 = std::move(now);
+    return runs || session_starting(session0);
 }
 /* Failure actions (SERVICE_CONFIG_FAILURE_ACTIONS), run by services.exe as by Windows' SCM. A service has failed when its
  * process ends without having reported SERVICE_STOPPED, or, with SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, when it reports
@@ -2196,12 +2232,6 @@ struct failure_watch {
                                                   (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
             tt_spawn_elevate = false;
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
-            else {
-                status c; c.pid = pi.pid; c.start = tt_proc_start((pid_t)pi.pid); c.has_start = true;
-                tt::ScopedLock lk(g_fail_lock);
-                std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
-                g_fail_commands.push_back(c);
-            }
             for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
         } else {   /* a restart; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
@@ -2247,14 +2277,19 @@ struct failure_watch {
             if (find_builtin(name) >= 0) continue;
             struct stat f;
             if (stat(state_path(name).c_str(), &f)) continue;   /* (before the read: the time is never newer than the content) */
-            status st = raw_status(name);
+            bool ended;
+            status st = look_status(name, &ended);
             if (!st.pid || !st.has_start || st.connected == STARTING) continue;
             service &s = all[name];
-            const bool ended = st.state != SVC_STOPPED && !alive(st);
             if (s.pid != st.pid || s.start != st.start) {
                 /* a new instance. One that had ended before this session is no failure now (bug: "ended at the first look" took
-                 * a crash in the session's first moments for an old one, and an old stop with an error for a new one) */
-                const bool old = f.st_mtim.tv_sec < since.tv_sec || (f.st_mtim.tv_sec == since.tv_sec && f.st_mtim.tv_nsec < since.tv_nsec);
+                 * a crash in the session's first moments for an old one, and an old stop with an error for a new one). A time
+                 * still to come is old too: the clock was set back since.
+                 * shortcut: set back during the session, a crash before the first look is taken for old, too rare for more */
+                struct timespec now;
+                clock_gettime(CLOCK_REALTIME, &now);
+                auto before = [](const struct timespec &x, const struct timespec &y) { return x.tv_sec != y.tv_sec ? x.tv_sec < y.tv_sec : x.tv_nsec < y.tv_nsec; };
+                const bool old = before(f.st_mtim, since) || before(now, f.st_mtim);
                 if (s.pidfd >= 0) close(s.pidfd);
                 s.name = name; s.pid = st.pid; s.start = st.start; s.over = old && (ended || st.state == SVC_STOPPED); s.pidfd = -1;
             }
@@ -2322,9 +2357,10 @@ int tt_services_main(void)
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
     dir_watch w;
     failure_watch services(a.st_mtim);
+    bool here = true;
     do {
         uint64_t next = now_ms() + 1000;
-        bool changed = true, here = true;
+        bool changed = true;
         for (int idle = 0; idle < 3;) {   /* (the session is asked for once a second) */
             if (changed) services.scan();
             uint64_t now = now_ms();
@@ -2879,7 +2915,9 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     /* control requests until the service reports SERVICE_STOPPED */
     while (!__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) {
         pollfd p[2] = { { ls, POLLIN, 0 }, { r->stop_fd, POLLIN, 0 } };
-        if (tt_poll_eintr(p, 2, r->stop_fd < 0 ? 200 : -1) <= 0 || !(p[0].revents & POLLIN)) continue;   /* (200 ms: no descriptor left for the eventfd) */
+        if (tt_poll_eintr(p, 2, r->stop_fd < 0 ? 200 : -1) <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
+        if (p[0].revents & ~POLLIN) { unlink(a.sun_path); ls = -1; }   /* closed under us: always "ready", and not ours to close any more */
+        if (ls < 0 || !(p[0].revents & POLLIN)) continue;
         int c;
         do { c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
         if (c < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */

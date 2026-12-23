@@ -10,6 +10,7 @@
  *   up/down a service stays up while the next program is still loading
  *   quiet   services.exe and a watching program use no CPU time once things have happened; quiet2: in the next session
  *   old, early, last: failures of the last session, of a session's first moments, and actions at a session's end
+ *   look    a service that stops and ends between two steps of who looks at it has not crashed
  *   undo    a change that cannot be completed is taken back, the registry's part too
  * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
  * is 1073; full volume: writes and RegSetValueEx fail with 112. run9 sweep130 q1440.service.*: display names, exit codes
@@ -69,6 +70,12 @@ static void log_line(const WCHAR *name, const char *text)
     FILE *f = _wfopen(p, L"a");
     if (f) { fprintf(f, "%s\n", text); fclose(f); }
 }
+static void failsleep(void)   /* a program that stays */
+{
+    WCHAR cmd[3 * MAX_PATH]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" failsleep %ls sleep-%ls", self, dir, what);
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "failsleep");
+}
 static void WINAPI service_main(DWORD argc, WCHAR **argv)
 {
     char t[128];
@@ -82,7 +89,10 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     if (!wcscmp(what, L"late") && run < 3) { Sleep(run == 1 ? 0 : 1300); TerminateProcess(GetCurrentProcess(), 7); }
     if (!wcscmp(what, L"paused")) { SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, SERVICE_PAUSED, SERVICE_ACCEPT_STOP, 5, 6, 1421, 778 }; SetServiceStatus(sh, &s); }
     if (!wcscmp(what, L"error") && run < 2) { report(SERVICE_STOPPED, ERROR_ACCESS_DENIED); return; }
-    WaitForSingleObject(stop_ev, INFINITE);
+    if (!wcsncmp(what, L"helper", 6)) failsleep();
+    if (!wcscmp(what, L"helperstop")) { report(SERVICE_STOPPED, 0); return; }
+    if (wcscmp(what, L"look") || run < 2) WaitForSingleObject(stop_ev, INFINITE);
+    if (!wcscmp(what, L"look")) Sleep(run < 2 ? 100 : 1000);   /* the second time it stops on its own */
     report(SERVICE_STOPPED, 0);
 }
 
@@ -612,10 +622,13 @@ static void part_held(const WCHAR *mode)
 }
 
 /* ---- quiet ---- */
-/* ns of CPU time the threads of a process used so far (Linux' count), without tt-kuser, the clock every process has */
-static ULONGLONG cpu(DWORD pid)
+/* ns of CPU time each thread of a process used so far (Linux' count), without tt-kuser, the clock every process has; the
+ * result: what the threads that are there now used since *t was filled in (one that has ended meanwhile does not count) */
+typedef struct { int n; struct { DWORD tid; ULONGLONG ns; } t[256]; } cpu_times;
+static ULONGLONG cpu(DWORD pid, cpu_times *t)
 {
-    WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256];
+    WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256]; cpu_times old = *t;
+    t->n = 0;
     swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
     HANDLE f = FindFirstFileW(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/task", pid);
@@ -628,7 +641,13 @@ static ULONGLONG cpu(DWORD pid)
             BOOL got = s && fgets(l, sizeof l, s);
             if (s) fclose(s);
             if (!got || (!k && !strncmp(l, "tt-kuser", 8))) break;
-            if (k) sum += _strtoui64(l, NULL, 10);
+            if (!k) continue;
+            ULONGLONG ns = _strtoui64(l, NULL, 10), was = 0;
+            DWORD tid = wcstoul(fd.cFileName, NULL, 10);
+            for (int i = 0; i < old.n; i++) if (old.t[i].tid == tid && old.t[i].ns <= ns) was = old.t[i].ns;
+            sum += ns - was;
+            CHECK(t->n < 256, "threads");
+            if (t->n < 256) { t->t[t->n].tid = tid; t->t[t->n++].ns = ns; }
         }
     } while (FindNextFileW(f, &fd));
     FindClose(f);
@@ -649,9 +668,11 @@ static void quiet(const char *after)
     static DWORD sp;
     if (!sp) { sp = process(L"services.exe", NULL); CHECK(sp, "services.exe"); }
     Sleep(300);
-    ULONGLONG a = cpu(GetCurrentProcessId()), b = cpu(sp);
+    static cpu_times ta, tb;
+    ULONGLONG a, b;
+    cpu(GetCurrentProcessId(), &ta); cpu(sp, &tb);
     Sleep(1000);
-    b = (cpu(sp) - b) / 1000; a = (cpu(GetCurrentProcessId()) - a) / 1000;
+    b = cpu(sp, &tb) / 1000; a = cpu(GetCurrentProcessId(), &ta) / 1000;
     printf("CPU time in one second after %s: this program %llu us, services.exe %llu us\n", after, a, b);
     CHECK(a < 50000, "after %s this program does not go quiet: %llu us", after, a);
     CHECK(b < 50000, "after %s services.exe does not go quiet: %llu us", after, b);
@@ -678,6 +699,7 @@ static void part_quiet(BOOL second)
         quiet("a session change");
         return;
     }
+    fence();   /* services.exe has started up */
     SC_HANDLE h = make(L"TfsQ1", L"run"), c = make(L"TfsQ2", L"run"), d = make(L"TfsQ3", L"run"), w = make(L"TfsQ4", L"run");
     CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
     watch(h, SERVICE_NOTIFY_STOPPED);
@@ -716,15 +738,41 @@ static void part_old(BOOL second)
     if (second) {   /* (bug: the last session's stop with an error, seen first now, started it again) */
         fence();
         CHECK(log_lines(L"TfsOldErr", NULL, 0, NULL) == 1, "%d starts, not 1", log_lines(L"TfsOldErr", NULL, 0, NULL));
+        CHECK(log_lines(L"TfsOldAhead", NULL, 0, NULL) == 1, "its time still to come: %d starts, not 1", log_lines(L"TfsOldAhead", NULL, 0, NULL));
         return;
     }
-    SC_HANDLE h = make(L"TfsOldErr", L"error");
+    SC_HANDLE h = make(L"TfsOldErr", L"error"), ahead = make(L"TfsOldAhead", L"error");
     CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_STOPPED), "stops with an error");
+    CHECK(StartServiceW(ahead, 0, NULL) && reach(ahead, SERVICE_STOPPED), "stops with an error");
     fence();   /* services.exe has seen that: no actions were set */
     SERVICE_FAILURE_ACTIONS_FLAG fl = { TRUE };
     SC_ACTION a = { SC_ACTION_RESTART, 0 };
     set_actions(h, INFINITE, NULL, 1, &a);
     CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &fl), "flag");
+    set_actions(ahead, INFINITE, NULL, 1, &a);
+    CHECK(ChangeServiceConfig2W(ahead, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &fl), "flag");
+}
+/* who asks for the state reads TfsLook's file, waits 500 ms (TITANIA_TEST_SCM_LOOK), then asks whether its process lives:
+ * by then it has reported SERVICE_STOPPED and ended (bug: a crash, started again and shown with 1067) */
+static void part_look(void)
+{
+    SC_HANDLE h = make(L"TfsLook", L"look");
+    SC_ACTION a = { SC_ACTION_RESTART, 0 };
+    SERVICE_STATUS s;
+    set_actions(h, INFINITE, NULL, 1, &a);
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    Sleep(2500);   /* services.exe has looked at every state up to now and waits for the next */
+    CHECK(ControlService(h, SERVICE_CONTROL_STOP, &s) && reach(h, SERVICE_STOPPED), "stop");
+    fence();
+    CHECK(log_lines(L"TfsLook", NULL, 0, NULL) == 1, "%d starts after a clean stop, not 1", log_lines(L"TfsLook", NULL, 0, NULL));
+    CHECK(StartServiceW(h, 0, NULL), "start");
+    for (int i = 0; i < 20; i++) {
+        SERVICE_STATUS_PROCESS q = query(h);
+        CHECK(!q.dwWin32ExitCode, "state %lu, exit code %lu", q.dwCurrentState, q.dwWin32ExitCode);
+        if (q.dwCurrentState == SERVICE_STOPPED) break;
+    }
+    fence();
+    CHECK(log_lines(L"TfsLook", NULL, 0, NULL) == 2, "%d starts, not 2", log_lines(L"TfsLook", NULL, 0, NULL));
 }
 /* the script stops services.exe and explorer.exe as soon as they exist, before their first steps, and lets them go on
  * when "go" is logged */
@@ -742,17 +790,26 @@ static void part_early(void)
     for (int i = 0; i < 40 && !parent; i++) { CHECK(process(L"explorer.exe", &parent), "explorer.exe"); Sleep(50); }
     CHECK(!parent, "explorer.exe's parent is %lu (this program: %lu), not 0", parent, me);
 }
-/* the session ends while a service crashes at every start and a failure command still runs */
+/* the session ends while a service crashes at every start and what failure commands and services started still runs: a
+ * command, the program of a cmd /c, a running service's and a stopped one's program */
 static void part_last(void)
 {
     WCHAR cmd[3 * MAX_PATH];
     SC_HANDLE h = make(L"TfsLast", L"crash"), c = make(L"TfsLastCmd", L"crash");
     SC_ACTION r = { SC_ACTION_RESTART, 0 }, x = { SC_ACTION_RUN_COMMAND, 0 };
-    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" failsleep %ls", self, dir);
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" failsleep %ls sleep-command", self, dir);
     set_actions(h, INFINITE, NULL, 1, &r);
     set_actions(c, INFINITE, cmd, 1, &x);
+    SC_HANDLE c2 = make(L"TfsLastCmd2", L"crash"), s1 = make(L"TfsLastHelper", L"helper"), s2 = make(L"TfsLastHelper2", L"helperstop");
+    swprintf(cmd, 3 * MAX_PATH, L"C:\\windows\\system32\\cmd.exe /c \"\"%ls\" failsleep %ls sleep-program\"", self, dir);
+    set_actions(c2, INFINITE, cmd, 1, &x);
+    CHECK(StartServiceW(c2, 0, NULL) && StartServiceW(s1, 0, NULL) && StartServiceW(s2, 0, NULL), "start");
     CHECK(StartServiceW(c, 0, NULL) && StartServiceW(h, 0, NULL), "start");
-    CHECK(starts(L"failsleep", 1) && starts(L"TfsLast", 4), "restarts while the session lasts");
+    for (int i = 0; i < 4; i++) {
+        const WCHAR *n = (const WCHAR *[]){ L"sleep-command", L"sleep-program", L"sleep-helper", L"sleep-helperstop" }[i];
+        CHECK(starts(n, 1), "%ls runs", n);
+    }
+    CHECK(starts(L"TfsLast", 4), "restarts while the session lasts");
 }
 
 /* ---- a change that cannot be completed ---- */
@@ -805,7 +862,7 @@ int main(void)
     if (!wcscmp(argv[1], L"failsleep")) {
         char t[32];
         sprintf(t, "%lu", GetCurrentProcessId());
-        log_line(L"failsleep", t);
+        log_line(argc > 3 ? argv[3] : L"sleep", t);   /* (a file each: two that append at the same time can lose a line, as on Windows) */
         Sleep(120000);
         return 0;
     }
@@ -826,6 +883,7 @@ int main(void)
     else if (!wcsncmp(argv[1], L"old", 3)) part_old(argv[1][3] != 0);
     else if (!wcscmp(argv[1], L"early")) part_early();
     else if (!wcscmp(argv[1], L"last")) part_last();
+    else if (!wcscmp(argv[1], L"look")) part_look();
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"up")) { SC_HANDLE h = make(L"TfsUp", L"run"); CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); }
