@@ -1761,8 +1761,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
         if (term_take(t, ucv, pe ? &pw : NULL)) return;   /* (declared terminated while it was inside a region, or stopped with locks) */
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0) break;   /* (resumed: nobody waits for its stop) */
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
         futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
     }
     uintptr_t old_pc = UC_PC(ucv), old_sp = UC_SP(ucv);
@@ -2023,7 +2023,7 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
     }
     t->susp_slow = false;
     *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
-    futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
+    if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST)) futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
     return true;
 }
 /* signal: the stop signal for another thread; false if it is gone */
