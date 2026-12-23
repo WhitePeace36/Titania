@@ -9587,6 +9587,7 @@ tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
 # test_disk_full_1440 (tests/disk_full.sh): what cannot be saved is reported and leaves the old content
 src/esent.cpp                  ^test_disk_full_1440 (lock|full)
 src/ole32_propset.cpp          ^test_disk_full_1440 (sets|full)
+src/cfb.cpp                    ^test_disk_full_1440 full
 src/propsys.cpp                ^test_disk_full_1440 sets
 src/setupapi_inf.cpp           ^test_disk_full_1440 drivers
 src/util/flock_ns.h            ^test_disk_full_1440 lock

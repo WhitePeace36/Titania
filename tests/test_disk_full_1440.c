@@ -245,6 +245,27 @@ static void full_ese(void)
     DeleteFileW(f);
     inst = start(L"tdf_g", &ses); IS(op(ses, 'a'), 0); IS(rows(ses), 3); IS(JetTerm(inst), 0); DeleteFileW(db);
 }
+/* a stream that would outgrow the mini stream (4096 bytes) keeps what it has */
+static void full_stream(void)
+{
+    WCHAR f[MAX_PATH], s[MAX_PATH]; IStorage *stg = NULL; IStream *st = NULL; ULARGE_INTEGER size = { { 5000, 0 } }; LARGE_INTEGER zero = { { 0, 0 } }; static BYTE is[5000]; ULONG n; int k;
+    wsprintfW(f, L"%s\\fill", dir); wsprintfW(s, L"%s\\d.stg", dir);
+    IS(StgCreateDocfile(s, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &stg), S_OK);
+    IS(IStorage_CreateStream(stg, L"s", STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &st), S_OK);
+    IS(IStream_Write(st, blob + 1000, 4000, &n), S_OK); IS(IStorage_Commit(stg, 0), S_OK); fill(f);
+    for (k = 0; k < 3; k++) {
+        IS(IStream_Seek(st, zero, STREAM_SEEK_SET, NULL), S_OK);
+        if (k == 0) IS(IStream_Write(st, blob, 5000, &n), STG_E_MEDIUMFULL);
+        if (k == 1) IS(IStream_SetSize(st, size), STG_E_MEDIUMFULL);
+        if (k == 2) {   /* the file as well */
+            IStream_Release(st); IStorage_Release(stg); DeleteFileW(f);
+            IS(StgOpenStorage(s, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK); IS(IStorage_OpenStream(stg, L"s", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &st), S_OK);
+        }
+        IS(IStream_Seek(st, zero, STREAM_SEEK_SET, NULL), S_OK); memset(is, 0, sizeof is); n = 99; IStream_Read(st, is, sizeof is, &n);
+        CHECK(n == 4000 && !memcmp(is, blob + 1000, 4000), "step %d: the stream is damaged (%lu bytes)", k, n);
+    }
+    IStream_Release(st); IStorage_Release(stg); DeleteFileW(s);
+}
 static void full_sets(void)
 {
     WCHAR f[MAX_PATH], s[MAX_PATH]; IStorage *stg = NULL; IPropertySetStorage *pss = NULL; IPropertyStorage *ps; IEnumSTATSTG *e; STATSTG st; IStream *pad = NULL;
@@ -406,7 +427,7 @@ int main(void)
     if (!wcscmp(a[1], L"lock")) test_lock();
     else if (!wcscmp(a[1], L"excl")) test_excl();
     else if (!wcscmp(a[1], L"sets")) test_sets();
-    else if (!wcscmp(a[1], L"full")) { full_ese(); full_sets(); }
+    else if (!wcscmp(a[1], L"full")) { full_stream(); full_ese(); full_sets(); }
     else if (!wcscmp(a[1], L"drivers")) test_drivers();
     else return 2;
     if (!fails) printf("%ls OK\n", a[1]);

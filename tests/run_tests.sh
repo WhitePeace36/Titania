@@ -3960,7 +3960,7 @@ else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot ma
 run "test_disk_full_1440 lock (an ESE database belongs to one process, also after saves, until it detaches it or is killed; read-only copies; a create without RENAME_NOREPLACE)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh lock excl
 run "test_disk_full_1440 sets (property sets in a stream without room, IPropertyStore::SetValue, PropStgNameToFmtId)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh sets
 if bwrap --dev-bind / / true 2>/dev/null; then
-    run "test_disk_full_1440 full (every Jet call that saves and IPropertySetStorage::Create on a full disk: an error, the old file stays, the next save has everything)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh full
+    run "test_disk_full_1440 full (every Jet call that saves, IPropertySetStorage::Create and a stream that grows on a full disk: an error, the old file stays, the next save has everything)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh full
     run "test_disk_full_1440 drivers (SetupCopyOEMInf and DriverStoreAddDriverPackage without room for the catalog, the package or its driver: ERROR_DISK_FULL and nothing left)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh drivers
 else skip "test_disk_full_1440 full, drivers" "bwrap is missing or cannot make a namespace here"; fi
 run "test_thread_times_1440 (creation, exit and processor times and exit codes of ended threads, more than 4096 of them, of processes, their primary threads and threads opened by id)" "TEST_THREAD_TIMES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_times_1440.exe
