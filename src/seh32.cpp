@@ -1993,6 +1993,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
      * breakpoint or hook on an export ended the process as a crash in host code.) */
     bool image_trap = pe_thread && (sig == SIGTRAP || sig == SIGILL) &&
                       tt::with_module_by_addr_signal((void *)(pc - (sig == SIGTRAP && !single_step)), [](tt_module *m) { return m != nullptr; });
+    if (single_step && pe_thread && !image_trap) image_trap = tt_dr_hit_told(si->si_code);
     if (!pe_thread || walking || (!chkstk_fault && !dbg_bp_trap && !image_trap && in_host_code(pc))) {
         if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
