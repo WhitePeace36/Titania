@@ -2043,28 +2043,8 @@ public:
         if (!res || !tt_mem_writable(res, sizeof(*res))) return E_POINTER;
         if (!other) return E_INVALIDARG;
         tt::ComPtr<SWbemObject> ours = SWbemObject::acquire(other);
-        ISWbemObject *qi_ref = nullptr;
-        if (!ours) {
-            void *vt = nullptr;
-            void *own = SWbemObject::own_vtbl();
-            if (!tt_probe_com_iface(other, 3, true) || !tt_peek_ptr(other, &vt) || (own && vt == own))
-                return E_INVALIDARG;
-            HRESULT qhr = E_FAIL;
-            { tt::AppCall app; qhr = other->QueryInterface(IID_ISWbemObject, (void **)&qi_ref); }
-            if (FAILED(qhr) || !qi_ref) return E_INVALIDARG;
-            ours = SWbemObject::acquire(qi_ref);
-            if (!ours) {
-                void *qvt = nullptr;
-                if (tt_probe_com_iface(qi_ref, 3, true) && tt_peek_ptr(qi_ref, &qvt) && (!own || qvt != own)) {
-                    tt::AppCall app;
-                    qi_ref->Release();
-                }
-                return E_INVALIDARG;
-            }
-        }
+        if (!ours) return E_INVALIDARG;   /* never asked for an interface: what a foreign object hands out cannot be released safely */
         HRESULT hr = obj_->CompareTo(flags, ours->inner());
-        ours = tt::ComPtr<SWbemObject>();
-        if (qi_ref) qi_ref->Release();
         if (FAILED(hr)) return hr;
         *res = (hr == WBEM_S_SAME) ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
@@ -2389,24 +2369,7 @@ static IWbemContext *ctx_from_disp(IDispatch *nvs)
     void *vt = nullptr;
     void *own = SWbemNamedValueSet::own_vtbl();
     if (!tt_probe_com_iface(nvs, 3, true) || !tt_peek_ptr(nvs, &vt) || (own && vt == own))
-        return nullptr;
-    ISWbemNamedValueSet *s = nullptr;
-    HRESULT qhr = E_FAIL;
-    { tt::AppCall app; qhr = nvs->QueryInterface(IID_ISWbemNamedValueSet, (void **)&s); }
-    if (SUCCEEDED(qhr) && s) {
-        if (auto ours = SWbemNamedValueSet::acquire(s)) {
-            IWbemContext *ctx = ours->context();
-            if (ctx) ctx->AddRef();
-            ours = tt::ComPtr<SWbemNamedValueSet>();
-            s->Release();
-            return ctx;
-        }
-        void *svt = nullptr;
-        if (tt_probe_com_iface(s, 3, true) && tt_peek_ptr(s, &svt) && (!own || svt != own)) {
-            tt::AppCall app;
-            s->Release();
-        }
-    }
+        return nullptr;   /* (never asked for ISWbemNamedValueSet: see CompareTo_) */
     IWbemContext *ctx = nullptr;
     { tt::AppCall app; nvs->QueryInterface(IID_IWbemContext, (void **)&ctx); }
     return ctx;
