@@ -196,13 +196,14 @@ par_serial_end() { [ "$TT_JOBS" -gt 1 ] && PAR_ACTIVE=1; }
 
 # run name expected-marker [rc=N] [skip=marker] command...
 # Passed: the exit code is 0 (rc=N: exactly N, only where the test is about that code), the marker is in the output and
-# no line of it starts with FAIL. A timeout, or a death by SIGKILL, always fails. skip=marker: a run that ends well with
-# that marker instead is a SKIP, never a pass; only where this computer lacks what the test needs (${NO_VK:+skip="..."}).
+# no line of it is a failed check ("FAIL ...", "[FAIL] ...", "name: FAIL"). A timeout, or a death by SIGKILL, always
+# fails. skip=marker: a run that ends well with that marker instead is a SKIP, never a pass; only where this
+# computer lacks what the test needs (${NO_VK:+skip="..."}).
 # tests/par_run.py judges by the same rules; tests/par_runner_test.sh compares the two.
 RUN_TIMEOUT=120
 judge() {  # exit-code expected-code marker skip-marker output: sets why (empty: passed) and skip_why
     why= skip_why=
-    _fl=$(printf '%s\n' "$5" | grep -a -m1 '^[[:blank:]]*FAIL\($\|[^A-Za-z0-9_-]\)')
+    _fl=$(printf '%s\n' "$5" | grep -aE -m1 '(^[[:blank:]]*\[?|:[[:blank:]]+)FAIL($|[^A-Za-z0-9_-])')
     if [ "$1" = 124 ]; then why="timeout: not ended after $RUN_TIMEOUT s"
     elif [ "$1" = 137 ]; then why="killed by SIGKILL (a timeout that SIGTERM did not end, or from outside)"
     elif [ "$1" != "$2" ]; then
@@ -620,14 +621,15 @@ run_serial "kernelext tick-wrap (TITANIA_TICK_START_MS: GetTickCount/timeGetTime
 # the test knob itself: a plain decimal number of ms is where the tick count starts, anything else is ignored (tick-child 0 0: the tick count is QPC's)
 run "kernelext TITANIA_TICK_START_MS (valid values shift the tick count, invalid ones are ignored)" "TICK START OK" sh -c 'for v in "" abc -5 +5 " 5" 12x 1e3 0x10 99999999999999999999999 922337203685478; do TITANIA_TICK_START_MS="$v" ../titania kernelext.exe tick-child 0 0 || { echo "not ignored: $v"; exit 1; }; done
     TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 1000000 1060000 && TITANIA_TICK_START_MS=0 ../titania kernelext.exe tick-child 0 60000 &&
-    TITANIA_TICK_START_MS=922337203685477 ../titania kernelext.exe tick-child 922337203685477 922337203745477 && ! TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 0 0 && echo TICK START OK'
+    TITANIA_TICK_START_MS=922337203685477 ../titania kernelext.exe tick-child 922337203685477 922337203745477 &&
+    { TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 0 0; [ $? = 3 ]; } && echo TICK START OK'   # 3: refused, not a crash
 run_serial "kernelext tick-suspend (TITANIA_TEST_SUSPEND_OFFSET_MS: GetTickCount, timeGetTime, QPC, interrupt time and message times count host suspend; unbiased interrupt time and waits do not; Nt/RtlQueryPerformanceCounter)" "KERNELEXT TICK SUSPEND OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_STRICT=1 ../titania kernelext.exe tick-suspend
 run_serial "kernelext tick-resume (a simulated resume while the clocks are read: one jump, QPC and GetTickCount together, never backwards, InterruptTimeBias follows)" "KERNELEXT TICK RESUME OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 TITANIA_STRICT=1 ../titania kernelext.exe tick-resume
 # clock reads as slow as a clocksource that is a system call (hpet, acpi_pm): the resume must still be noticed
 run_serial "kernelext tick-resume with slow clock reads (TITANIA_TEST_SLOW_CLOCK_US: the bias follows a resume whatever a clock read costs)" "KERNELEXT TICK RESUME OK" env TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 TITANIA_STRICT=1 ../titania kernelext.exe tick-resume
 run "kernelext TITANIA_TEST_SUSPEND_OFFSET_MS (invalid values are ignored; with TITANIA_TICK_START_MS)" "SUSPEND KNOB OK" sh -c 'for v in "" abc - -x --5 -5@5 5@-5 +5 " 5" 5@ @5 5@x 5@@5 1e3 0x10 2147483648 -2147483648 4294967296 99999999999; do TITANIA_TEST_SUSPEND_OFFSET_MS="$v" ../titania kernelext.exe tick-gap 0 2>/dev/null || { echo "not ignored: $v"; exit 1; }; done
     TITANIA_TEST_SUSPEND_OFFSET_MS=2147483647 ../titania kernelext.exe tick-gap 2147483647 && TITANIA_TEST_SUSPEND_OFFSET_MS=7 ../titania kernelext.exe tick-gap 7 &&
-    ! TITANIA_TEST_SUSPEND_OFFSET_MS=7 ../titania kernelext.exe tick-gap 0 2>/dev/null >/dev/null &&
+    { TITANIA_TEST_SUSPEND_OFFSET_MS=7 ../titania kernelext.exe tick-gap 0 2>/dev/null >/dev/null; [ $? = 5 ]; } &&
     TITANIA_TEST_SUSPEND_OFFSET_MS=5000 TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 1000000 1060000 && echo SUSPEND KNOB OK'
 # CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace): the conversions keep the negative difference (bug: clamped to 0, ahead of QPC)
 run_serial "kernelext tick-behind (TITANIA_TEST_SUSPEND_OFFSET_MS=-5000: CLOCK_BOOTTIME behind CLOCK_MONOTONIC, InterruptTimeBias 0)" "KERNELEXT TICK BEHIND OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 TITANIA_STRICT=1 ../titania kernelext.exe tick-behind 5000

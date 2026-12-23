@@ -125,7 +125,7 @@ def match_marker(out_bytes, marker_str):
     return r.returncode == 0
 
 
-FAIL_LINE = re.compile(rb'^[ \t]*FAIL(?![A-Za-z0-9_-]).*', re.M)
+FAIL_LINE = re.compile(rb'^(?:[ \t]*\[?|.*:[ \t]+)FAIL(?![A-Za-z0-9_-]).*', re.M)
 
 
 def judge(rc, want, marker, skip_marker, out, limit, timed_out):

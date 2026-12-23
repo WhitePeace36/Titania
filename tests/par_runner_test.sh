@@ -6,7 +6,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 D=$(mktemp -d) || exit 1
 fails=0
-trap 'rm -rf "$D"' EXIT INT TERM
+trap 'rm -rf "$D"' EXIT; trap 'exit 130' INT TERM
 
 ck() {
     if eval "$2"; then return 0; else echo "FAIL: $1"; fails=$((fails+1)); return 1; fi
@@ -95,13 +95,16 @@ mkdir -p "$D/q"
 cat >"$D/cases" <<'EOF'
 run "PASS plain" "T OK" sh -c 'echo T OK'
 run "PASS expected code" "T OK" rc=7 sh -c 'echo T OK; exit 7'
-run "PASS expected crash" "T OK" rc=139 sh -c 'echo T OK; ulimit -c 0; kill -SEGV $$'
+run "PASS expected crash" "T OK" rc=139 prlimit --core=1 sh -c 'echo T OK; kill -SEGV $$'
 run "PASS a line FAILED is no failed check" "FAILED 126" sh -c 'echo FAILED 126'
+run "PASS E_FAIL is no failed check" "T OK" sh -c 'echo "hr: E_FAIL, x: FAILED(hr)"; echo T OK'
 run "PASS skip marker allowed, not used" "T OK" skip="T SKIP" sh -c 'echo T OK'
 run "FAIL no marker" "T OK" sh -c 'echo nothing'
 run "FAIL code after OK" "T OK" sh -c 'echo T OK; exit 5'
-run "FAIL crash after OK" "T OK" sh -c 'echo T OK; ulimit -c 0; kill -SEGV $$'
+run "FAIL crash after OK" "T OK" prlimit --core=1 sh -c 'echo T OK; kill -SEGV $$'
 run "FAIL failed check and OK" "T OK" sh -c 'echo "FAIL line 12: x == y"; echo T OK'
+run "FAIL [FAIL] and OK" "T OK" sh -c 'echo "[FAIL] x == y"; echo T OK'
+run "FAIL name: FAIL and OK" "T OK" sh -c 'echo "unwind 0x12: FAIL"; echo T OK'
 run "FAIL hang after OK" "T OK" sh -c 'echo T OK; exec sleep 4'
 run "FAIL hang after OK, SIGTERM ignored" "T OK" sh -c 'trap "" TERM; echo T OK; exec sleep 4'
 run "FAIL hang where 124 is expected" "T OK" rc=124 sh -c 'echo T OK; exec sleep 4'
@@ -131,12 +134,31 @@ for m in serial pool tail; do
     ck "$m: a hang is called a timeout" 'grep -q "FAIL  FAIL hang after OK (rc=124): timeout" "$D/v-$m"'
     ck "$m: a skip has its reason" 'grep -q "SKIP  SKIP allowed (T SKIP (no device))" "$D/v-$m"'
 done
-ck "serial: 5 passed, 12 failed, 1 skipped" '[ "$(cat "$D/n-serial")" = "5 12 1" ]' || cat "$D/n-serial"
+ck "serial: 6 passed, 14 failed, 1 skipped" '[ "$(cat "$D/n-serial")" = "6 14 1" ]' || cat "$D/n-serial"
 ck "serial: the skipped test is listed" 'grep -q "^ *SKIP allowed: T SKIP" "$D/s-serial"'
 for m in pool tail; do
-    ck "$m: 5 passed, 12 failed, then the skipped test" '[ "$(cat "$D/n-$m")" = "5 12 0
+    ck "$m: 6 passed, 14 failed, then the skipped test" '[ "$(cat "$D/n-$m")" = "6 14 0
 SKIP allowed: T SKIP (no device)" ]' || cat "$D/n-$m"
 done
+
+# 3d. The end of the runner: the pool's results through _par_exec_queue, the summary with its list of skips, the exit code
+mkdir -p "$D/e/q"
+(
+    set +u; unset TITANIA_TEST_ONLY TITANIA_CI TT_QUIET_RUN
+    eval "$(sed -n '/^_par_exec_queue() {/,/^}/p; /^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh)"
+    end=$(sed -n '/^\[ -n "$skipped" \] &&/,$p' tests/run_tests.sh)
+    PAR_ACTIVE=1 PAR_TAIL= PAR_QSEQ=0 PAR_GROUP= PAR_DIR=$D/e PAR_RT= nlog=0 pass=0 fail=0 skip=0 skipped= T=$(realpath --relative-to=. "$D")
+    run "ends well" "T OK" sh -c 'echo T OK'
+    run "pool skip" "T OK" skip="T SKIP" sh -c 'echo T SKIP'
+    _par_exec_queue "$D/e/q" 2 >/dev/null
+    (eval "$end") >"$D/v-end"; echo $? >"$D/rc-end"
+    (cannot_run "no server" "it did not start"; eval "$end") >"$D/v-endfail"; echo $? >"$D/rc-endfail"
+)
+ck "end: the pool's skip is counted" 'grep -qx "== 1 passed, 0 failed, 1 skipped" "$D/v-end"' || cat "$D/v-end"
+ck "end: the pool's skip is listed" 'grep -q "^== skipped, not passed:" "$D/v-end" && grep -q "^ *pool skip: T SKIP" "$D/v-end"' || cat "$D/v-end"
+ck "end: a skip is no failure (exit code 0)" '[ "$(cat "$D/rc-end")" = 0 ]'
+ck "end: cannot_run counts as a failure" 'grep -qx "== 1 passed, 1 failed, 1 skipped" "$D/v-endfail"' || cat "$D/v-endfail"
+ck "end: a failure ends the runner with 1" '[ "$(cat "$D/rc-endfail")" = 1 ]'
 
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"
