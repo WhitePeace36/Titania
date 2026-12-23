@@ -63,7 +63,8 @@ struct tt_flocks {
     std::vector<tt_flock_rec> r;
     bool hinted;
     uint32_t wait_gen = 0;   /* per-inode futex word bumped on unlock/release/cancel of this file */
-    uint32_t waiters = 0;    /* threads currently sleeping in fl_wait/fl_pause on this file (flocks_m held) */
+    bool sleepers = false;   /* a thread may sleep in fl_wait/fl_pause on this file (flocks_m held): each sets it, a waker clears it
+                              * (bug: a count, which a terminated thread left raised: a system call for each later unlock) */
     int refs = 1;            /* atomic lifetime refcount: table entry + active waiters + pending wakes */
     bool dead = false;       /* last handle closed; removed from flocks_files (flocks_m held) */
     std::vector<fl_kwait *> kw;   /* the threads in fl_wait_other (flocks_m held) */
@@ -99,7 +100,7 @@ uint64_t hint_cleaned_ms;          /* the last sweep for counters of dead proces
  * sleep on a generation word with the mutex released and the region left. */
 static pthread_mutex_t flocks_m = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t flocks_done_gen;                                /* bumped when a lock_waiter finishes completing */
-static uint32_t flocks_cancel_waiters;                          /* threads waiting in tt_flocks_cancel() (flocks_m held) */
+static bool flocks_cancel_sleepers;                             /* a thread may sleep in tt_flocks_cancel() (as tt_flocks::sleepers) */
 static void fl_lock(void) { pthread_mutex_lock(&flocks_m); }
 static void fl_unlock(void) { pthread_mutex_unlock(&flocks_m); }
 namespace { struct FLock { FLock() { fl_lock(); } ~FLock() { fl_unlock(); } }; }
@@ -107,8 +108,10 @@ static tt_flocks *fl_mark_wake(tt_flocks *l)   /* flocks_m held; caller invokes 
 {
     if (!l) return nullptr;
     __atomic_add_fetch(&l->wait_gen, 1, __ATOMIC_SEQ_CST);
-    if (l->waiters > 0) { fl_ref(l); return l; }
-    return nullptr;
+    if (!l->sleepers) return nullptr;
+    l->sleepers = false;
+    fl_ref(l);
+    return l;
 }
 static void fl_wake_now(tt_flocks *l)    /* outside flocks_m */
 {
@@ -119,7 +122,9 @@ static void fl_wake_now(tt_flocks *l)    /* outside flocks_m */
 static bool fl_mark_done(void)   /* flocks_m held; caller invokes fl_wake_done() after fl_unlock() if true */
 {
     __atomic_add_fetch(&flocks_done_gen, 1, __ATOMIC_SEQ_CST);
-    return flocks_cancel_waiters > 0;
+    bool any = flocks_cancel_sleepers;
+    flocks_cancel_sleepers = false;
+    return any;
 }
 static void fl_wake_done(void)   /* outside flocks_m */
 {
@@ -128,21 +133,19 @@ static void fl_wake_done(void)   /* outside flocks_m */
 static void fl_wait(tt_flocks *l)   /* flocks_m held (caller holds a ref on l), and held again on return */
 {
     uint32_t g = __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST);
-    l->waiters++;
+    l->sleepers = true;
     fl_unlock();
     tt_wait_syscall(SYS_futex, &l->wait_gen, FUTEX_WAIT_PRIVATE, g, NULL, NULL, 0);
     fl_lock();
-    l->waiters--;
 }
 static void fl_pause(tt_flocks *l)   /* poll, waking early on cancel/unlock: only where fl_wait_other cannot wait */
 {
     uint32_t g = __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST);
-    l->waiters++;
+    l->sleepers = true;
     fl_unlock();
     struct timespec ts = { 0, 5000000 };   /* 5 ms */
     tt_wait_syscall(SYS_futex, &l->wait_gen, FUTEX_WAIT_PRIVATE, g, &ts, NULL, 0);
     fl_lock();
-    l->waiters--;
 }
 /* what a kicked waiter's descriptor becomes: a lock on it never waits (all of them share its one description) */
 static int fl_dummy(void)
@@ -755,11 +758,10 @@ bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
     };
     while (has_inflight()) {
         uint32_t g = __atomic_load_n(&flocks_done_gen, __ATOMIC_SEQ_CST);
-        flocks_cancel_waiters++;
+        flocks_cancel_sleepers = true;
         fl_unlock();
         syscall(SYS_futex, &flocks_done_gen, FUTEX_WAIT_PRIVATE, g, NULL, NULL, 0);
         fl_lock();
-        flocks_cancel_waiters--;
     }
     fl_unlock();
     return any;
@@ -794,6 +796,7 @@ void tt_flocks_thread_gone(tt_thread *t)
                 sync_lk_wait *sw = flocks_sync_waits[i];   /* (its stack is still there) */
                 fl_unlist(sw->l, sw->kw);
                 if (sw->kw.fd >= 0) close(sw->kw.fd);
+                fl_unref(sw->l);   /* (lock_range's FlRef) */
                 flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i);
                 removed = true;
             } else {
