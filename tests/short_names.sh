@@ -29,9 +29,12 @@ errors)
 env) run env "$W";;
 killed)
     export TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx"
-    run stage "$W"
-    if TITANIA_TEST_HOOKS=1 TITANIA_TEST_RENAME_FAULTS=pfrkill "$T" "$X" verify "$W" >/dev/null 2>&1; then echo "FAIL: the start was not killed"; fail=1; fi
-    run verify "$W";;
+    for w in "" _again; do
+        if [ -z "$w" ]; then run stage "$W"; else run again "$W"; fi
+        if TITANIA_TEST_HOOKS=1 TITANIA_TEST_RENAME_FAULTS=pfrkill "$T" "$X" verify "$W" >/dev/null 2>&1; then echo "FAIL: the start was not killed"; fail=1; fi
+        [ -z "$w" ] || run again "$W"
+        run verify$w "$W"
+    done;;
 big)
     export TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx"
     run stage_big "$W"; run verify_big "$W";;

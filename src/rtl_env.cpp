@@ -237,7 +237,7 @@ static NTSTATUS set_variable(WCHAR **env, const UNICODE_STRING *name, const UNIC
 }
 /* env NULL or *env NULL: the process environment; else the block, replaced by a new one (the old
  * one is freed). value NULL removes the variable. A '=' past the name's first character is invalid.
- * An unreadable block raises, as in RtlExpandEnvironmentStrings; RtlQueryEnvironmentVariable returns the status (Win11 26100). */
+ * An unreadable block raises; RtlQueryEnvironmentVariable returns the status (Win11 26100). */
 static WINAPI NTSTATUS tt_RtlSetEnvironmentVariable(WCHAR **env, const UNICODE_STRING *name, const UNICODE_STRING *value)
 {
     bool bad_env = false;
@@ -249,8 +249,9 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentVariable(WCHAR **env, const UNICODE_S
 /* %NAME% replaced by its value (unknown names and an unfinished % stay as they are), into dst (count characters)
  * the way Windows fills a buffer that is too small: text is cut one character
  * short without a NUL, a variable's value goes in whole or not at all with a NUL right after it (or where it would
- * start). count: what is left of dst. Returns the size needed in characters with the NUL. */
-static size_t expand_into(const WCHAR *env, const char16_t *s, size_t n, WCHAR *dst, size_t &count, bool *bad_env)
+ * start). count: what is left of dst. Returns the size needed in characters with the NUL.
+ * An unreadable block has no variables: the text stays, no error (Win11 26100, own-tests run6). */
+static size_t expand_into(const WCHAR *env, const char16_t *s, size_t n, WCHAR *dst, size_t &count)
 {
     size_t total = 1;
     ustring v;
@@ -278,7 +279,7 @@ static size_t expand_into(const WCHAR *env, const char16_t *s, size_t n, WCHAR *
         if (j > i + 1) {
             if (!loaded) {
                 loaded = true;
-                if (!entries(env, es)) { *bad_env = true; return 0; }
+                if (!entries(env, es)) es.clear();
             }
             if (find_in(es, s + i + 1, j - i - 1, v)) { put(v.data(), v.size(), true); i = j + 1; continue; }
         }
@@ -296,13 +297,9 @@ static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings(const WCHAR *env, const WC
     if (src_len && (!src || src_len > SIZE_MAX / sizeof(WCHAR) || !tt_probe_read_range(src, src_len * sizeof(WCHAR), &pst)))
         return src ? pst : ST_ACCESS_VIOLATION;
     if (dst && count && (count > SIZE_MAX / sizeof(WCHAR) || !tt_probe_write_range(dst, count * sizeof(WCHAR), &pst))) return pst;
-    size_t left = count, need;
-    bool bad_env = false;
-    {
-        ustring s(src_len ? (const char16_t *)src : u"", src_len);
-        need = expand_into(env, s.data(), s.size(), dst, left, &bad_env);
-    }
-    if (bad_env) { tt_raise_av(false); return ST_ACCESS_VIOLATION; }
+    ustring s(src_len ? (const char16_t *)src : u"", src_len);
+    size_t left = count;
+    size_t need = expand_into(env, s.data(), s.size(), dst, left);
     if (len) *len = need;
     return left ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
 }
@@ -316,13 +313,9 @@ static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings_U(const WCHAR *env, const 
     if (len && !tt_probe_write_range(len, sizeof *len, &pst)) return pst;
     if (su.Length && !tt_probe_read_range(su.Buffer, su.Length, &pst)) return pst;
     if (du.Buffer && du.MaximumLength && !tt_probe_write_range(du.Buffer, du.MaximumLength, &pst)) return pst;
-    size_t left = du.MaximumLength / 2, need;
-    bool bad_env = false;
-    {
-        ustring s(su.Length ? (const char16_t *)su.Buffer : u"", su.Length / 2);
-        need = expand_into(env, s.data(), s.size(), du.Buffer, left, &bad_env);
-    }
-    if (bad_env) { tt_raise_av(false); return ST_ACCESS_VIOLATION; }
+    ustring s(su.Length ? (const char16_t *)su.Buffer : u"", su.Length / 2);
+    size_t left = du.MaximumLength / 2;
+    size_t need = expand_into(env, s.data(), s.size(), du.Buffer, left);
     if (len) *len = (ULONG)(need * 2);
     if (!left || need > MAX_USTR_CHARS) return ST_BUFFER_TOO_SMALL;
     dst->Length = (USHORT)((need - 1) * 2);

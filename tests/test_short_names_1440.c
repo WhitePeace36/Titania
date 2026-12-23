@@ -78,6 +78,11 @@ static void folder_reads(void)
     CHECK(there(in(d, L"FOREIGN.txt")) && !there(in(d, L"FILE_00020.txt")) && !there(in(d, L"FILE_00021.txt")) && there(in(d, L"file_21_NEW.txt")));
     last = reads();
     CHECK(last - at <= 12, "the changes read the folder %lu times", last - at);   /* the other program reads it too */
+    /* a folder over a file: both names change places before the file goes (bug: the new folder was not found) */
+    CHECK(CreateDirectoryW(in(d, L"Folder"), NULL) && put(in(d, L"Target.dat"), "x") && there(in(d, L"TARGET.DAT")) && there(in(d, L"FOLDER")));
+    CHECK(MoveFileExW(in(d, L"Folder"), in(d, L"Target.dat"), MOVEFILE_REPLACE_EXISTING));
+    CHECK(GetFileAttributesW(in(d, L"TARGET.DAT")) == FILE_ATTRIBUTE_DIRECTORY && !there(in(d, L"FOLDER")), "%lX", GetFileAttributesW(in(d, L"TARGET.DAT")));
+    CHECK(!CreateDirectoryW(in(d, L"TARGET.dat"), NULL) && GetLastError() == ERROR_ALREADY_EXISTS);
     /* the folder goes, another one of that name comes */
     WCHAR gone[MAX_PATH]; _snwprintf(gone, MAX_PATH, L"%ls.old", d);
     CHECK(MoveFileW(d, gone) && !there(in(d, L"file_00030.txt")) && there(in(gone, L"FILE_00030.txt")));
@@ -100,7 +105,9 @@ static void overflow(void)
 static void many(const WCHAR *d)
 {
     const WCHAR *const a = wcsdup(in(d, L"File_00000.txt")), *const b = wcsdup(in(d, L"File_x.txt"));
-    for (int i = 0; i < 4200; i++) if (!MoveFileW(a, b) || !MoveFileW(b, a)) { CHECK(!"renamed"); break; }   /* two events each */
+    const int n = atoi(text_of(L"Z:\\proc\\sys\\fs\\inotify\\max_queued_events")) / 4 + 100;
+    CHECK(n > 100);
+    for (int i = 0; i < n; i++) if (!MoveFileW(a, b) || !MoveFileW(b, a)) { CHECK(!"renamed"); break; }   /* four events */
     CHECK(put(in(d, L"After_all.txt"), "x") && DeleteFileW(in(d, L"File_00020.txt")));
 }
 
@@ -186,8 +193,11 @@ static void env(void)
     WCHAR *bad = (WCHAR *)(pages + 4096) - 4, *p = bad; memcpy(bad, L"A=1", 8);
     USTR src = us(L"%AA%"), dst = { 0, sizeof out, out };
     CHECK(RAISED(set(&p, &aa, &v)) == 0xC0000005 && p == bad, "%lX", raised);
-    CHECK(RAISED(expand(bad, L"%AA%", 4, out, 32, &l)) == 0xC0000005, "%lX", raised);
-    CHECK(RAISED(expand_u(bad, &src, &dst, &ul)) == 0xC0000005, "%lX", raised);
+    /* expanding finds no variable there and keeps the text (own-tests run6: status 0 on x64 and x86) */
+    NTSTATUS st = -1;
+    CHECK(RAISED(st = expand(bad, L"%AA%", 4, out, 32, &l)) == 0 && st == 0 && l == 5 && !wcscmp(out, L"%AA%"), "%lX %lX", raised, st);
+    out[0] = 0; st = -1;
+    CHECK(RAISED(st = expand_u(bad, &src, &dst, &ul)) == 0 && st == 0 && ul == 10 && dst.Length == 8 && !wcscmp(out, L"%AA%"), "%lX %lX", raised, st);
     CHECK(query(bad, L"AA", 2, out, 32, &l) == (NTSTATUS)0xC0000005);
     /* the address for the old block cannot be written: raised, but the new block is the current one */
     WCHAR *mine = NULL, *prev = NULL; *(WCHAR **)pages = NULL;
@@ -226,6 +236,14 @@ static void verify(void)
     for (int i = 0; i < 9; i++) CHECK(!strcmp(text_of(in(L"C:\\pfr", f[i])), want[i]), "%ls: %s", f[i], text_of(in(L"C:\\pfr", f[i])));
     CHECK(values() == 0);
 }
+/* a start that is killed when the list is deleted, then the same list again (bug: it counted as done) */
+static void again(void)
+{
+    CreateDirectoryW(L"C:\\pfr", NULL);
+    CHECK(put(L"C:\\pfr\\one.new", there(L"C:\\pfr\\one.exe") ? "second" : "first"));
+    later(L"C:\\pfr\\one.new", L"C:\\pfr\\one.exe", MOVEFILE_REPLACE_EXISTING);
+}
+static void verify_again(void) { CHECK(!strcmp(text_of(L"C:\\pfr\\one.exe"), "second") && !there(L"C:\\pfr\\one.new") && values() == 0, "%s", text_of(L"C:\\pfr\\one.exe")); }
 /* a list of more than 16 MB: files that do not exist, then one that does */
 static void stage_big(void)
 {
@@ -249,7 +267,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, dir, MAX_PATH); GetModuleFileNameW(NULL, self, MAX_PATH);
     static const struct { const char *n; void (*f)(void); } t[] = { { "cwd", cwd }, { "reads", folder_reads }, { "overflow", overflow }, { "short", short_names }, { "errors", errors },
-        { "env", env }, { "stage", stage }, { "verify", verify }, { "stage_big", stage_big }, { "verify_big", verify_big } };
+        { "env", env }, { "stage", stage }, { "verify", verify }, { "again", again }, { "verify_again", verify_again }, { "stage_big", stage_big }, { "verify_big", verify_big } };
     int ran = 0;
     if (!strcmp(argv[1], "foreign")) { foreign(dir); return fails; }
     if (!strcmp(argv[1], "many")) { many(dir); return fails; }

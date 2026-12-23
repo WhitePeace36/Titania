@@ -277,7 +277,8 @@ static void ci_events(CiDirCache &c)
             auto [it, end] = e->names.equal_range(fold);
             const bool other = it != end;
             while (it != end && it->second != name) ++it;
-            if (ev->mask & (IN_CREATE | IN_MOVED_TO)) {
+            if (it != end && (ev->mask & IN_MOVED_TO)) ci_drop(c, e);   /* two names that change places: the old b is told to leave after a came to b */
+            else if (ev->mask & (IN_CREATE | IN_MOVED_TO)) {
                 if (it == end) { e->names.emplace(fold, name); c.total_entries++; }
                 if (e->names.size() > CiDirCache::MAX_DIR_ENTRIES) ci_drop(c, e);
             } else if (it != end) { e->names.erase(it); c.total_entries--; }
@@ -1657,7 +1658,7 @@ static bool fd_wine_marked_at(int dfd, const char *n)
  * TITANIA_TEST_RENAME_FAULTS, a list of norename2 (renameat2 with flags: EINVAL), noexchange (RENAME_EXCHANGE:
  * EINVAL), noxattr (tt_set_mark: ENOSPC), exdev (the twin's move out of drive_c: EXDEV), noout (every move of the twin
  * itself: EACCES, a merge that cannot finish), nocopy (tt_set_mark works, but main_to_stream's new file takes no other
- * attribute: EACCES), pfrkill (the start is killed right after the second pending rename). */
+ * attribute: EACCES), pfrkill (the start is killed right after the second pending rename; with fewer, when their list is deleted). */
 enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOXATTR = 4, RF_EXDEV = 8, RF_NOOUT = 16, RF_NOCOPY = 32, RF_PFRKILL = 64 };
 static unsigned rename_faults(void)
 {
@@ -3303,8 +3304,7 @@ static void pfr_execute_all_locked(void)
     static const char16_t val_names[2][32] = { u"PendingFileRenameOperations", u"PendingFileRenameOperations2" };
     /* How far a list is done: the number of its first entries and their checksum (another list does not match). A start that is
      * killed goes on from there. An entry that was done but not counted is done twice, which changes nothing; a whole list is not
-     * (a -> b, c -> a: the new a would go to b). shortcut: killed between the removal of the two values, the same list queued
-     * again would count as done. */
+     * (a -> b, c -> a: the new a would go to b). */
     static const char16_t done_name[] = u"TitaniaPendingRenamesDone";
 
     /* Held until the values are gone, so that nothing a concurrent writer (e.g. an internal service host) queues is
@@ -3322,16 +3322,20 @@ static void pfr_execute_all_locked(void)
     HANDLE hk = nullptr;
     if (reg_open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKLM */, (const WCHAR *)sm_key, 0,
                  0x20019 /* KEY_READ */ | 0x20006 /* KEY_WRITE */ | 0x0100 /* KEY_WOW64_64KEY */, &hk) == 0 && hk) {
-        bool any = false;
+        bool unread = false;
         for (int vi = 0; vi < 2; vi++) {
             DWORD type = 0, cb = 0;
-            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &cb) != 0 ||
-                type != 7 /* REG_MULTI_SZ */ || cb < sizeof(WCHAR))
+            const LONG e = reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &cb);
+            if (e || type != 7 /* REG_MULTI_SZ */ || cb < sizeof(WCHAR)) {
+                if (e && e != ERROR_FILE_NOT_FOUND) unread = true;
                 continue;
+            }
             std::vector<BYTE> raw((size_t)cb + sizeof(WCHAR), 0);
             DWORD got = cb;
-            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 || type != 7)
-                continue;   /* not read: it stays for the next start */
+            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 || type != 7) {
+                unread = true;   /* it stays for the next start */
+                continue;
+            }
             const auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
             struct { uint32_t n, crc; } done = {}, now = {};
             got = sizeof done;
@@ -3349,9 +3353,10 @@ static void pfr_execute_all_locked(void)
                 reg_setv(hk, (const WCHAR *)done_name, 0, 3 /* REG_BINARY */, (const BYTE *)&now, sizeof now);
             }
             reg_delv(hk, (const WCHAR *)val_names[vi]);
-            any = true;
+            if (rename_faults() & RF_PFRKILL) kill(getpid(), SIGKILL);
         }
-        if (any) reg_delv(hk, (const WCHAR *)done_name);
+        /* also without a list: a start that was killed right here left it (bug: the same list, queued again, counted as done) */
+        if (!unread) reg_delv(hk, (const WCHAR *)done_name);
         reg_close(hk);
     }
     tt_set_last_error(saved_gle);
