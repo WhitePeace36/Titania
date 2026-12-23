@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <setjmp.h>
 #include <windows.h>
 #include "stackalign.h"
 #include "stack_wipe.h"
@@ -39,6 +40,23 @@ static void cb_cleared(void)   /* the stack of the library's thread is cleared: 
     CloseHandle(th);
 }
 static NTSTATUS WINAPI cb_wipe(void *args, ULONG len) { (void)args; (void)len; CHECK(wipe_around(cb_cleared)); return 0x2345; }
+/* a callback that does not return: a longjmp, which unwinds, or one nobody reports. NtCallbackReturn after it has no
+ * callback to end (bug: it went to the frame of the one that was left) */
+static jmp_buf jump_buf;
+static void *jump_quiet_buf[5];
+static int jump_quiet;
+static NTSTATUS WINAPI cb_jump(void *args, ULONG len)
+{
+    (void)args; (void)len;
+    if (jump_quiet) __builtin_longjmp(jump_quiet_buf, 1);
+    longjmp(jump_buf, 1);
+}
+static NTSTATUS __attribute__((noinline)) return_after_jump(dispatcher_t dispatch, UINT64 handle, struct host_params *hp)
+{
+    NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCallbackReturn");
+    if (jump_quiet ? !__builtin_setjmp(jump_quiet_buf) : !setjmp(jump_buf)) { dispatch(handle, 1, hp); return 0; }
+    return ret(NULL, 0, 0x55);
+}
 static NTSTATUS WINAPI cb_ping(void *args, ULONG len)
 {
     NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCallbackReturn");
@@ -170,6 +188,16 @@ __declspec(dllexport) int run_unix_tests(void)
     CHECK(dispatch(handle, 10, &st) == 0);
     if (st.apart != 1 || st.cb_status != 0x2345) printf("stack of a host thread: apart %d, callback %#lx\n", st.apart, (unsigned long)st.cb_status);
     CHECK(st.apart == 1 && st.cb_status == 0x2345);
+    static void *jump_table[2] = { (void *)cb_jump, (void *)cb_plain };
+    for (jump_quiet = 0; jump_quiet < 2; jump_quiet++) {
+        *peb_table = jump_table;
+        NTSTATUS r = return_after_jump(dispatch, handle, &hp);
+        if (r != (NTSTATUS)0xC0000258) printf("NtCallbackReturn after jump %d: %#lx\n", jump_quiet, (unsigned long)r);
+        CHECK(r == (NTSTATUS)0xC0000258);   /* STATUS_NO_CALLBACK_ACTIVE */
+        *peb_table = table;
+        memset(hp.cb_data, 0, sizeof hp.cb_data);
+        CHECK(dispatch(handle, 1, &hp) == 0 && hp.cb_status == 0x77 && !strcmp(hp.cb_data, "pong"));   /* the next one returns as ever */
+    }
     *peb_table = saved;
 
     /* a host signal handler that leaves the library's own blocking system call by siglongjmp, and one that longjmps
