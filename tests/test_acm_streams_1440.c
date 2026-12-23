@@ -1,6 +1,7 @@
 /* Wave 1440 (CT-4): the ACM codec drivers converted under one lock for all streams: a conversion waited for every other one, and
  * a buffer that went away during it ended the process.
- * usage: test_acm_streams_1440.exe [wait | gone | kill] */
+ * And MP3 that came in pieces was not decoded.
+ * usage: test_acm_streams_1440.exe [wait | gone | kill | mp3 [FILE]] */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,9 +27,10 @@ typedef LRESULT (WINAPI *driver_proc)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM);
 typedef struct { driver_proc dp; DWORD_PTR did; instance enc, dec; WAVEFORMATEX pcm; BYTE coded[64]; } codec;
 typedef struct { codec *c; instance *si; BYTE *src, *dst; DWORD ns, nd; volatile LONG state; LRESULT st; DWORD used; } job;
 
+static DWORD g_flags = 0x10;   /* ACM_STREAMCONVERTF_START */
 static LRESULT convert(codec *c, instance *si, BYTE *src, DWORD ns, BYTE *dst, DWORD nd, DWORD *used)
 {
-    header h = { .cbStruct = sizeof h, .pbSrc = src, .cbSrcLength = ns, .pbDst = dst, .cbDstLength = nd, .fdwConvert = 0x10 };
+    header h = { .cbStruct = sizeof h, .pbSrc = src, .cbSrcLength = ns, .pbDst = dst, .cbDstLength = nd, .fdwConvert = g_flags };
     LRESULT r = c->dp(c->did, NULL, CONVERT_, (LPARAM)si, (LPARAM)&h);
     if (used) *used = h.cbDstLengthUsed;
     return r;
@@ -49,7 +51,13 @@ static BOOL codec_open(codec *c, const char *dll, WORD tag)
         memcpy(c->coded, &g, sizeof g);
         memcpy(c->coded + 18, "\x40\x01", 2);
     }
-    LRESULT a = tag == 0x31 ? 0 : c->dp(c->did, NULL, SUGGEST_, (LPARAM)&s, 0), b = c->dp(c->did, NULL, OPEN_, (LPARAM)&c->enc, 0), d = c->dp(c->did, NULL, OPEN_, (LPARAM)&c->dec, 0);
+    if (tag == 0x55) {
+        WAVEFORMATEX g = { tag, 1, 48000, 4000, 1, 0, 12 };
+        memcpy(c->coded, &g, sizeof g);
+        memcpy(c->coded + 18, "\1\0" "\0\0\0\0" "\x60\0" "\1\0" "\x71\5", 12);
+        c->pcm = (WAVEFORMATEX){ 1, 1, 48000, 96000, 2, 16, 0 };
+    }
+    LRESULT a = tag == 0x31 || tag == 0x55 ? 0 : c->dp(c->did, NULL, SUGGEST_, (LPARAM)&s, 0), b = c->dp(c->did, NULL, OPEN_, (LPARAM)&c->enc, 0), d = c->dp(c->did, NULL, OPEN_, (LPARAM)&c->dec, 0);
     CHECK(!a && !d, "%s: suggest %ld, streams %ld %ld", dll, (long)a, (long)b, (long)d);
     return !a && !d;
 }
@@ -65,36 +73,43 @@ static DWORD WINAPI converter(void *p)
 #define BIG (48u << 20)
 static BYTE *g_a, *g_b, *g_page;
 
-/* a short conversion on one stream while a long one runs on another */
+/* A short conversion on one stream while a long one runs on another. Counted only from the long one's first output byte to its
+ * last one: before and after, a driver with one lock for all streams does not hold it (it probes the buffers, for example). */
 static void wait_test(void)
 {
     static const struct { const char *dll; WORD tag; } t[] = { { "msg711.acm", 7 }, { "imaadp32.acm", 0x11 }, { "msadp32.acm", 2 } };
     for (int i = 0; i < 3; i++) {
         codec a, b;
         BYTE small[4096] = { 0 }, out[4096];
+        DWORD total = 0, used = 0;
         if (!codec_open(&a, t[i].dll, t[i].tag) || !codec_open(&b, t[i].dll, t[i].tag)) continue;
+        LRESULT r = convert(&a, &a.enc, g_a, BIG, g_b, BIG, &total);
+        CHECK(r == 0 && total, "%s: conversion %ld", t[i].dll, (long)r);
+        /* the bytes that show the start and the end: any that the conversion writes other than 0xAA */
+        volatile BYTE *first = g_b, *last = g_b + total - 1;
+        while (*first == 0xAA) first++;
+        while (*last == 0xAA) last--;
+        memset(g_b, 0xAA, BIG);
         job j = { &a, &a.enc, g_a, g_b, BIG, BIG, 0, 0, 0 };
         HANDLE th = CreateThread(NULL, 0, converter, &j, 0, NULL);
-        while (!j.state) YieldProcessor();
-        Sleep(8);
-        CHECK(j.state == 1, "%s: the long conversion is already over", t[i].dll);
+        while (*first == 0xAA && j.state != 2) YieldProcessor();
         int during = 0;
-        DWORD used = 0;
-        while (j.state == 1) {
-            LRESULT r = convert(&b, &b.enc, small, sizeof small, out, sizeof out, &used);
+        BOOL running = *last == 0xAA;
+        CHECK(running, "%s: the long conversion is already over", t[i].dll);
+        while (*last == 0xAA && j.state != 2) {
+            r = convert(&b, &b.enc, small, sizeof small, out, sizeof out, &used);
             CHECK(r == 0 && used, "%s: short conversion %ld", t[i].dll, (long)r);
-            during += j.state == 1;
+            during += *last == 0xAA;
         }
         WaitForSingleObject(th, INFINITE);
         CloseHandle(th);
-        CHECK(j.st == 0 && j.used, "%s: long conversion %ld", t[i].dll, (long)j.st);
-        /* (one or two also end between the long one's last byte and the end of its thread) */
+        CHECK(j.st == 0 && j.used == total, "%s: long conversion %ld, %lu of %lu bytes", t[i].dll, (long)j.st, j.used, total);
         CHECK(during >= 20, "%s: only %d conversions while another stream's ran", t[i].dll, during);
     }
 }
 
 /* the output (or input) goes away during the conversion: an exception or an error, not the end of the process */
-static volatile LONG g_stop, g_faults;
+static volatile LONG g_stop, g_faults, g_flips;
 static __thread int g_armed;
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
 {
@@ -111,6 +126,7 @@ static DWORD WINAPI flipper(void *p)
     while (!g_stop) {
         VirtualProtect(g_page, 8 * 4096, PAGE_NOACCESS, &old);
         VirtualProtect(g_page, 8 * 4096, PAGE_READWRITE, &old);
+        g_flips++;
         for (volatile int i = 0; i < 300; i++) { }
     }
     return 0;
@@ -124,11 +140,19 @@ static void gone_test(void)
         static BYTE in[16384], out[8 * 4096 * 4];
         if (!codec_open(&c, t[i].dll, t[i].tag)) continue;
         memset(g_page, 0, 8 * 4096);
-        g_stop = 0;
+        DWORD old;   /* without any race first */
+        VirtualProtect(g_page, 8 * 4096, PAGE_NOACCESS, &old);
+        instance *way_in = t[i].decode ? &c.dec : &c.enc;
+        LRESULT to = convert(&c, way_in, in, sizeof in, g_page, 8 * 4096, NULL), from = convert(&c, way_in, g_page, 8 * 4096, out, sizeof out, NULL);
+        VirtualProtect(g_page, 8 * 4096, PAGE_READWRITE, &old);
+        CHECK(to == 11 && from == 11, "%s: into a closed page %ld, out of it %ld", t[i].dll, (long)to, (long)from);
+        g_stop = g_flips = 0;
         HANDLE th = CreateThread(NULL, 0, flipper, NULL, 0, NULL);
+        while (g_flips < 2) Sleep(0);   /* (on a busy machine it may start late) */
         int ok = 0, refused = 0, other = 0;
         g_armed = 1;
-        for (ULONGLONG end = GetTickCount64() + 200; GetTickCount64() < end;) {
+        /* at least 200 ms, and until the page was met both open and closed (a busy machine may not run the flipper for that long) */
+        for (ULONGLONG t0 = GetTickCount64(), now = t0; now - t0 < 200 || (!(ok && refused) && now - t0 < 5000); now = GetTickCount64()) {
             for (int way = 0; way < 2; way++) {   /* 0: into the page, 1: out of it */
                 LRESULT r = convert(&c, t[i].decode ? &c.dec : &c.enc, way ? g_page : in, way ? 8 * 4096 : sizeof in, way ? out : g_page, way ? sizeof out : 8 * 4096, NULL);
                 if (r == 0) ok++; else if (r == 11 /* MMSYSERR_INVALPARAM */) refused++; else other++;
@@ -171,6 +195,35 @@ static void kill_test(void)
     CloseHandle(th);
 }
 
+/* MP3 to PCM: the same samples whether the stream comes whole or in pieces that cut its frames */
+static void mp3_test(const char *file)
+{
+    enum { FRAMES = 50, FRAME = 96 };   /* 48 kHz, one channel, 32 kbit/s: 1152 samples each */
+    static BYTE in[300000], whole[4 << 20], parts[4 << 20];
+    DWORD len = 10 + FRAMES * FRAME, n = 0, used = 0, total = 0;
+    if (file) {
+        HANDLE f = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(ReadFile(f, in, sizeof in, &len, NULL), "%s: error %lu", file, GetLastError());
+        CloseHandle(f);
+    } else {   /* silent frames behind the header of an empty tag */
+        memcpy(in, "ID3\4\0\0\0\0\0\0", 10);
+        for (int i = 0; i < FRAMES; i++) memcpy(in + 10 + i * FRAME, "\xFF\xFB\x14\xC4", 4);
+    }
+    codec c, d;
+    if (!codec_open(&c, "l3codeca.acm", 0x55) || !codec_open(&d, "l3codeca.acm", 0x55)) return;
+    LRESULT r = convert(&c, &c.dec, in, len, whole, sizeof whole, &n);
+    int loud = 0;
+    for (DWORD i = 0; i < n; i++) loud += whole[i] != 0;
+    CHECK(r == 0 && (file ? loud > 0 : n == FRAMES * 1152 * 2), "MP3 in one piece: %ld, %lu bytes, %d not zero", (long)r, n, loud);
+    for (DWORD at = 0; at < len && !r; at += 1000) {
+        r = convert(&d, &d.dec, in + at, min(1000, len - at), parts + total, sizeof parts - total, &used);
+        g_flags = 0;
+        total += used;
+    }
+    g_flags = 0x10;
+    CHECK(r == 0 && total == n && !memcmp(whole, parts, n), "MP3 in pieces: %ld, %lu bytes, whole %lu", (long)r, total, n);
+}
+
 int main(int argc, char **argv)
 {
     g_a = VirtualAlloc(NULL, BIG, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -181,6 +234,7 @@ int main(int argc, char **argv)
     if (argc < 2 || !strcmp(argv[1], "wait")) wait_test();
     if (argc < 2 || !strcmp(argv[1], "kill")) kill_test();
     if (argc < 2 || !strcmp(argv[1], "gone")) gone_test();
+    if (argc < 2 || !strcmp(argv[1], "mp3")) mp3_test(argc > 2 ? argv[2] : NULL);
     if (!g_fail) printf("test_acm_streams_1440: all OK\n");
     fflush(stdout);
     return g_fail != 0;

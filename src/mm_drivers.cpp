@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/guest_copy.h"
+#include "util/mpeg_audio.h"
 #include "acm.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -652,6 +653,7 @@ struct AcmDrvStream {
     SwrContext     *av_swr = nullptr;
     bool            av_is_enc = false;
     std::vector<BYTE> pending_out;
+    std::vector<BYTE> mp3_in;   /* the start of a frame whose rest comes with the next conversion */
     ~AcmDrvStream()
     {
         pthread_mutex_destroy(&lock);
@@ -722,6 +724,73 @@ static bool acm_init_ffmpeg(AcmDrvStream *st)
     return true;
 }
 
+/* the packet in st->av_pkt to samples at the end of st->pending_out */
+static MMRESULT_ acm_decode_packet(AcmDrvStream *st)
+{
+    int sr = av.avcodec_send_packet(st->av_ctx, st->av_pkt);
+    av.av_packet_unref(st->av_pkt);
+    if (sr < 0) return MMSYSERR_NOERROR_;   /* a damaged frame: skipped */
+    while (true) {
+        av.av_frame_unref(st->av_frm);
+        int rr = av.avcodec_receive_frame(st->av_ctx, st->av_frm);
+        if (rr < 0 || st->av_frm->nb_samples <= 0) break;
+        AVSampleFormat want_fmt = (st->dst.bits == 8) ? AV_SAMPLE_FMT_U8 : AV_SAMPLE_FMT_S16;
+        if (!st->av_swr) {
+            AVChannelLayout out_ch = {};
+            av.av_channel_layout_default(&out_ch, st->dst.channels);
+            int r = av.swr_alloc_set_opts2(&st->av_swr, &out_ch, want_fmt, (int)st->dst.rate,
+                                           &st->av_frm->ch_layout, (AVSampleFormat)st->av_frm->format,
+                                           st->av_frm->sample_rate, 0, nullptr);
+            av.av_channel_layout_uninit(&out_ch);
+            if (r < 0 || av.swr_init(st->av_swr) < 0) { av.swr_free(&st->av_swr); return MMSYSERR_ERROR_; }
+        }
+        int max_out = av.swr_get_out_samples(st->av_swr, st->av_frm->nb_samples);
+        if (max_out <= 0) continue;
+        size_t out_bytes = 0, new_sz = 0;
+        size_t old_sz = st->pending_out.size();
+        if (!tt::checked_mul((size_t)max_out, (size_t)st->dst.align, &out_bytes) ||
+            !tt::checked_add(old_sz, out_bytes, &new_sz) || new_sz > 64u * 1024u * 1024u)
+            return MMSYSERR_NOMEM_;
+        st->pending_out.resize(new_sz);
+        uint8_t *out_ptrs[1] = { st->pending_out.data() + old_sz };
+        int got = av.swr_convert(st->av_swr, out_ptrs, max_out,
+                                 (const uint8_t *const *)st->av_frm->extended_data, st->av_frm->nb_samples);
+        if (got > 0) st->pending_out.resize(old_sz + (size_t)got * st->dst.align);
+        else st->pending_out.resize(old_sz);
+    }
+    return MMSYSERR_NOERROR_;
+}
+
+/* MP3 comes in pieces of any size: whole frames go to the decoder, the start of the next one waits for its rest. (Bug: a
+ * piece was taken for a frame, and one that did not begin and end with frames gave no sound.) */
+static MMRESULT_ acm_decode_mp3(AcmDrvStream *st, const BYTE *src, DWORD src_len, DWORD dst_len, size_t *consumed)
+{
+    std::vector<BYTE> &in = st->mp3_in;
+    size_t pos = 0;
+    MMRESULT_ r = MMSYSERR_NOERROR_;
+    while (r == MMSYSERR_NOERROR_ && st->pending_out.size() < dst_len) {
+        tt_mpeg_audio_hdr h{};
+        while (in.size() - pos >= 4 && !(tt_mpeg_audio_parse_hdr(&in[pos], 4, &h) && h.layer == 1)) pos++;   /* tags, damage */
+        if (in.size() - pos >= 4 && in.size() - pos >= h.frame_bytes) {
+            av.av_packet_unref(st->av_pkt);
+            if (av.av_new_packet(st->av_pkt, (int)h.frame_bytes) < 0) { r = MMSYSERR_NOMEM_; break; }
+            memcpy(st->av_pkt->data, &in[pos], h.frame_bytes);
+            pos += h.frame_bytes;
+            r = acm_decode_packet(st);
+            continue;
+        }
+        if (*consumed == src_len) break;
+        in.erase(in.begin(), in.begin() + (ptrdiff_t)pos);
+        pos = 0;
+        size_t n = std::min<size_t>(src_len - *consumed, 4096), at = in.size();
+        in.resize(at + n);
+        if (!tt_poke_copy(&in[at], src + *consumed, n)) { in.resize(at); return MMSYSERR_INVALPARAM_; }
+        *consumed += n;
+    }
+    in.erase(in.begin(), in.begin() + (ptrdiff_t)pos);
+    return r;
+}
+
 static MMRESULT_ acm_convert_ffmpeg_decode(AcmDrvStream *st, const BYTE *src, DWORD src_len, DWORD *src_used,
                                            BYTE *dst, DWORD dst_len, DWORD *dst_used)
 {
@@ -729,47 +798,17 @@ static MMRESULT_ acm_convert_ffmpeg_decode(AcmDrvStream *st, const BYTE *src, DW
     *dst_used = 0;
     if (!st->av_ctx) return MMSYSERR_ERROR_;
     size_t consumed = 0;
-    const DWORD step = (st->src.tag == TAG_GSM610_) ? 65u : src_len;
-    while (consumed < src_len && st->pending_out.size() < dst_len) {
-        DWORD rem = src_len - (DWORD)consumed;
-        DWORD chunk = (st->src.tag == TAG_GSM610_) ? std::min<DWORD>(step, rem) : std::min<DWORD>(rem, 0x1000000u);
-        if (st->src.tag == TAG_GSM610_ && chunk < 65u) break;
+    if (st->src.tag == TAG_MP3_) {
+        MMRESULT_ r = acm_decode_mp3(st, src, src_len, dst_len, &consumed);
+        if (r != MMSYSERR_NOERROR_) return r;
+    }
+    while (st->src.tag == TAG_GSM610_ && src_len - consumed >= 65u && st->pending_out.size() < dst_len) {
         av.av_packet_unref(st->av_pkt);
-        if (av.av_new_packet(st->av_pkt, (int)chunk) < 0) return MMSYSERR_NOMEM_;
-        if (!tt_poke_copy(st->av_pkt->data, src + consumed, chunk)) { av.av_packet_unref(st->av_pkt); return MMSYSERR_INVALPARAM_; }
-        int sr = av.avcodec_send_packet(st->av_ctx, st->av_pkt);
-        av.av_packet_unref(st->av_pkt);
-        consumed += chunk;
-        if (sr < 0) break;
-        while (true) {
-            av.av_frame_unref(st->av_frm);
-            int rr = av.avcodec_receive_frame(st->av_ctx, st->av_frm);
-            if (rr < 0 || st->av_frm->nb_samples <= 0) break;
-            AVSampleFormat want_fmt = (st->dst.bits == 8) ? AV_SAMPLE_FMT_U8 : AV_SAMPLE_FMT_S16;
-            if (!st->av_swr) {
-                AVChannelLayout out_ch = {};
-                av.av_channel_layout_default(&out_ch, st->dst.channels);
-                int r = av.swr_alloc_set_opts2(&st->av_swr, &out_ch, want_fmt, (int)st->dst.rate,
-                                               &st->av_frm->ch_layout, (AVSampleFormat)st->av_frm->format,
-                                               st->av_frm->sample_rate, 0, nullptr);
-                av.av_channel_layout_uninit(&out_ch);
-                if (r < 0 || av.swr_init(st->av_swr) < 0) { av.swr_free(&st->av_swr); return MMSYSERR_ERROR_; }
-            }
-            int max_out = av.swr_get_out_samples(st->av_swr, st->av_frm->nb_samples);
-            if (max_out <= 0) continue;
-            size_t out_bytes = 0, new_sz = 0;
-            size_t old_sz = st->pending_out.size();
-            if (!tt::checked_mul((size_t)max_out, (size_t)st->dst.align, &out_bytes) ||
-                !tt::checked_add(old_sz, out_bytes, &new_sz) || new_sz > 64u * 1024u * 1024u)
-                return MMSYSERR_NOMEM_;
-            st->pending_out.resize(new_sz);
-            uint8_t *out_ptrs[1] = { st->pending_out.data() + old_sz };
-            int got = av.swr_convert(st->av_swr, out_ptrs, max_out,
-                                     (const uint8_t *const *)st->av_frm->extended_data, st->av_frm->nb_samples);
-            if (got > 0) st->pending_out.resize(old_sz + (size_t)got * st->dst.align);
-            else st->pending_out.resize(old_sz);
-        }
-        if (st->src.tag == TAG_MP3_) break;
+        if (av.av_new_packet(st->av_pkt, 65) < 0) return MMSYSERR_NOMEM_;
+        if (!tt_poke_copy(st->av_pkt->data, src + consumed, 65)) { av.av_packet_unref(st->av_pkt); return MMSYSERR_INVALPARAM_; }
+        consumed += 65;
+        MMRESULT_ r = acm_decode_packet(st);
+        if (r != MMSYSERR_NOERROR_) return r;
     }
     DWORD emit = (DWORD)std::min<size_t>(st->pending_out.size(), dst_len);
     emit = (emit / st->dst.align) * st->dst.align;
@@ -1014,6 +1053,7 @@ static MMRESULT_ acm_stream_reset(LPARAM lp1)
     st->ima_idx[0] = st->ima_idx[1] = 0;
 #ifdef TT_HAVE_FFMPEG
     st->pending_out.clear();
+    st->mp3_in.clear();
     if (st->av_ctx) av.avcodec_flush_buffers(st->av_ctx);
 #endif
     return MMSYSERR_NOERROR_;
@@ -1097,6 +1137,11 @@ static MMRESULT_ acm_stream_convert(LPARAM lp1, LPARAM lp2)
         if (hdr.fdwConvert & ACM_STREAMCONVERTF_START_) {
             st->ima_pred[0] = st->ima_pred[1] = 0;
             st->ima_idx[0] = st->ima_idx[1] = 0;
+#ifdef TT_HAVE_FFMPEG
+            st->pending_out.clear();
+            st->mp3_in.clear();
+            if (st->av_ctx) av.avcodec_flush_buffers(st->av_ctx);
+#endif
         }
         s = st->src;
         d = st->dst;
