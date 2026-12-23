@@ -434,8 +434,8 @@ static void test_break(void)
             if (h) RemoveVectoredExceptionHandler(h);
             CHECKX(hits, 1); CHECKX(at_int3, i != 5); CHECKX(in_system, i != 4); CHECKX(one_param, i != 5);
             /* where the breakpoint lies: p28_sweep278 and p29_sweep278 q1440.brk.vectored_handler.*, x64 and x86 */
-            if (i < 2) { CHECKX(bp_at, (BYTE *)break_fn(1) + 2); CHECKX(memcmp(bp_at, "\xCC\xC3\xCC\xCC\xCC\xCC\xCC\xCC", 8), 0); }
-            else if (i < 4) CHECKX(bp_at, fn);
+            if (i < 2) { CHECKX((ULONG_PTR)bp_at, (ULONG_PTR)break_fn(1) + 2); CHECKX(memcmp(bp_at, "\xCC\xC3\xCC\xCC\xCC\xCC\xCC\xCC", 8), 0); }
+            else if (i < 4) CHECKX((ULONG_PTR)bp_at, (ULONG_PTR)fn);
         }
         if (i < 2) {   /* its own breakpoint: ntdll's overwritten with ret does not matter (p29_sweep278) */
             BYTE *nt = (BYTE *)break_fn(2);
