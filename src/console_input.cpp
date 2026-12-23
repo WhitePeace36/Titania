@@ -587,11 +587,13 @@ bool pump_locked(Read *r)
     size_t shown = 0;                          /* bytes that the terminal edited and echoed; the others were typed in raw mode */
     if (term && pr > 0) {
         ssize_t n = -1;
+        bool failed = false;                   /* EIO: in the background, and no shell is there that could continue the process */
         if (pf[0].revents & POLLIN) {
             char buf[4096];   /* (a line of a terminal is never longer) */
             for (;;) {
                 n = read(rfd, buf, sizeof buf);
                 if (n < 0 && errno == EINTR) continue;
+                failed = n < 0 && errno != EAGAIN;
                 if (n <= 0) break;
                 chunk.append(buf, (size_t)n);
                 if ((!pcon && (!is_tty || line)) || !input_there(rfd)) break;
@@ -602,7 +604,7 @@ bool pump_locked(Read *r)
         const bool ctrl_d = n == 0 && is_tty && line && !(polled(rfd) & GONE);
         if (ctrl_d) chunk = "\x04";
         shown = ctrl_d ? 0 : is_tty && !chunk.empty() ? chunk.size() - tt_tty_took(chunk.data(), chunk.size(), line) : line ? chunk.size() : 0;
-        ended = chunk.empty() && ((n == 0 && (!is_tty || line)) || (pf[0].revents & GONE));
+        ended = chunk.empty() && (failed || (n == 0 && (!is_tty || line)) || (pf[0].revents & GONE));
     }
 
     pthread_mutex_lock(&qlock);
