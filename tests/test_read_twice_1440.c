@@ -786,7 +786,7 @@ static void order_seen(void)
     }
     for (int i = 0; i < 4; i++) ob[i].refs = 1;
 }
-/* what is in the cell when its turn comes is released, not forgotten: a Release puts another object there, or it is a locked array */
+/* what a Release puts into the cell meanwhile is released, not forgotten; a VARIANT that cannot be cleared is overwritten */
 static void replaced(void)
 {
     for (cell_kind = 0; cell_kind < 3; cell_kind += 2) for (copying = 0; copying < 2; copying++) {
@@ -803,8 +803,16 @@ static void replaced(void)
     extra.refs = 1; ob[1].refs = 1;
     cell_kind = 2; filled(); arr = SafeArrayCreateVector(VT_VARIANT, 0, 4); SAFEARRAY *inner = SafeArrayCreateVector(VT_I4, 0, 1); if (!arr || !inner) return;
     VARIANT *cell = arr->pvData; V_VT(cell) = VT_ARRAY | VT_I4; V_ARRAY(cell) = inner; SafeArrayLock(inner);
-    CHECK(SafeArrayCopyData(from_arr, arr) == DISP_E_ARRAYISLOCKED && V_VT(cell) == (VT_ARRAY | VT_I4) && V_ARRAY(cell) == inner && inner->cLocks == 1 && fresh[0].refs == 1);
-    CHECK(SafeArrayUnlock(inner) == S_OK && SafeArrayDestroy(arr) == S_OK && SafeArrayDestroy(from_arr) == S_OK);
+    /* the locked array is overwritten and stays the program's (the answer of Windows is not recorded: RTA-8) */
+    CHECK(SafeArrayCopyData(from_arr, arr) == S_OK && inner->cLocks == 1 && fresh[0].refs == 2);
+    for (int i = 0; i < 4; i++) CHECK(has_cell(arr->pvData, i, &fresh[i], 0));
+    CHECK(SafeArrayUnlock(inner) == S_OK && SafeArrayDestroy(inner) == S_OK && SafeArrayDestroy(arr) == S_OK);
+    /* a target in memory that was never set */
+    arr = SafeArrayCreateVector(VT_VARIANT, 0, 4); if (!arr) return;
+    memset(arr->pvData, 0x5A, 4 * sizeof(VARIANT));
+    CHECK(SafeArrayCopyData(from_arr, arr) == S_OK);
+    for (int i = 0; i < 4; i++) CHECK(has_cell(arr->pvData, i, &fresh[i], 0) && fresh[i].refs == 2);
+    CHECK(SafeArrayDestroy(arr) == S_OK && SafeArrayDestroy(from_arr) == S_OK);
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 /* HRESULT Next([in] VARIANT *a, [out, retval] VARIANT *r) through DispInvoke, with one VARIANT for both */

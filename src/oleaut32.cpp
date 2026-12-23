@@ -1743,7 +1743,13 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
             if (hr < 0) return hr;
         }
     } else if (src.feat & FADF_VARIANT) {
-        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst.pv + i; if (swap) sa_clear_variant(d); else tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i); if (hr < 0) return hr; }
+        for (ULONG64 i = 0; i < n; i++) {
+            VARIANT *d = (VARIANT *)dst.pv + i;
+            if (swap) sa_clear_variant(d);
+            if (!swap || tt_VariantClear(d) < 0) tt_VariantInit(d);   /* again: what that Release has put there. One that cannot be cleared is overwritten */
+            HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i);
+            if (hr < 0) return hr;
+        }
     } else if (src.feat & FADF_BSTR) {
         for (ULONG64 i = 0; i < n; i++) {
             BSTR s = ((BSTR *)src.pv)[i];
