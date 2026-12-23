@@ -79,6 +79,8 @@ static void revoke(char **v)
         /* as documented: each flag ignores its own error; END looks at the server's own certificate only, whose CA's list is offline here */
         { NONE, WHOLE | NO_LIST_OK, 0 }, { NONE, WHOLE | OFFLINE_OK, CRYPT_E_NO_REVOCATION_CHECK }, { OFFLINE, WHOLE | OFFLINE_OK, 0 }, { OFFLINE, WHOLE | NO_LIST_OK, CRYPT_E_REVOCATION_OFFLINE },
         { CHAIN, END | NO_LIST_OK, 0 }, { CHAIN, WHOLE | NO_LIST_OK, CRYPT_E_REVOCATION_OFFLINE }, { CHAIN, NO_ROOT | NO_LIST_OK, CRYPT_E_REVOCATION_OFFLINE }, { CHAIN, WHOLE | NO_LIST_OK | OFFLINE_OK, 0 },
+        /* CHECK_CACHE_ONLY, CACHE_ONLY_URL_RETRIEVAL: nothing may be downloaded; not recorded, so nobody is refused */
+        { OFFLINE, WHOLE | 0x4000, 0 }, { OFFLINE, WHOLE | 0x8000, 0 },
         /* a program that validates itself is not disturbed */
         { REVOKED, WHOLE | MANUAL, 0 }, { NONE, WHOLE | MANUAL, 0 } };
     WSADATA w;

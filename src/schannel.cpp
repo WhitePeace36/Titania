@@ -1239,7 +1239,9 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->enabled_protocols = protocols;
     c->manual = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) != 0;
     c->no_reconnect = (flags & SCH_CRED_DISABLE_RECONNECTS) != 0;
-    if (flags & SCH_REVOCATION) c->revocation = flags & SCH_REVOCATION_HOW;
+    /* no check with SCH_CRED_REVOCATION_CHECK_CACHE_ONLY or SCH_CRED_CACHE_ONLY_URL_RETRIEVAL: they forbid the download, and what Windows
+     * answers without a list in its cache is not recorded (TLSB-3) */
+    if ((flags & SCH_REVOCATION) && !(flags & 0xC000)) c->revocation = flags & SCH_REVOCATION_HOW;
     c->min_ver = TLS1_2_VERSION; c->max_ver = is_v5 ? TLS1_3_VERSION : TLS1_2_VERSION;
     c->cert = cred_cert; c->pkey = cred_pkey;
     if (c->is_dtls) {
