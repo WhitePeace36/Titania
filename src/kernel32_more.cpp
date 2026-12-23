@@ -1154,9 +1154,11 @@ void ctrl_close(int sig, siginfo_t *si, void *)
     if (si && si->si_code == SI_TIMER) ctrl_default_end(__atomic_load_n(&ctrl_closing, __ATOMIC_ACQUIRE));
     else if (!__atomic_load_n(&ctrl_any, __ATOMIC_ACQUIRE) || !__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) ctrl_default_end(sig);
     /* (once: the shell and the kernel both send SIGHUP) */
-    else if (__atomic_compare_exchange_n(&ctrl_closing, &none, sig, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
-             (timer_settime(ctrl_limit, 0, &at, nullptr) || write(ctrl_pipe[1], &ev, 1) != 1))
-        ctrl_default_end(sig);
+    else if (__atomic_compare_exchange_n(&ctrl_closing, &none, sig, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ssize_t w = -1;
+        if (!timer_settime(ctrl_limit, 0, &at, nullptr)) do { w = write(ctrl_pipe[1], &ev, 1); } while (w < 0 && errno == EINTR);
+        if (w != 1) ctrl_default_end(sig);
+    }
     errno = e;
 }
 __attribute__((constructor)) void ctrl_signals_init(void)
