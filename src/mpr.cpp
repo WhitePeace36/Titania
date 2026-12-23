@@ -794,11 +794,10 @@ static WINAPI DWORD tt_WNetGetUniversalNameW(LPCWSTR localPath, DWORD infoLevel,
     if (infoLevel != UNIVERSAL_NAME_INFO_LEVEL_ && infoLevel != REMOTE_NAME_INFO_LEVEL_)
         return wnet_ret(124 /* ERROR_INVALID_LEVEL */);
 
-    if (!bufSize || !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
-
     std::u16string univ, conn, rem;
     DWORD r = resolve_universal_core(path, univ, conn, rem);
-    if (r != WN_NO_ERROR_) return wnet_ret(r);
+    if (r != WN_NO_ERROR_) return wnet_ret(r);   /* a local drive: 2250, also without a size */
+    if (!bufSize || !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
 
     size_t hdr = (infoLevel == UNIVERSAL_NAME_INFO_LEVEL_) ? sizeof(UNIVERSAL_NAME_INFOW_) : sizeof(REMOTE_NAME_INFOW_);
     size_t b_univ = (univ.size() + 1) * sizeof(WCHAR);
