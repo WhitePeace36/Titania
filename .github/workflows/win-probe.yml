@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ["sweep139"]
+        suite: ["sweep140", "sweep141", "sweep142", "sweep143", "sweep144"]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -110,7 +110,7 @@ jobs:
               "matrix_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
-          # Hash all executables/DLLs in $bin, run twice for flaky detection, and log summary.
+          # Hash all executables/DLLs in $bin, run three times for flaky detection, and log summary.
           function Run-And-Hash($suite, $arch, $bin, $exe) {
             if (Test-Path $exe) {
               $binFull = (Resolve-Path $bin).Path
@@ -125,12 +125,18 @@ jobs:
               $err2 = "out\${suite}_win26100_${arch}_run2_err.log"
               Invoke-Oracle $exeFull $tsv "out\${suite}_win26100_${arch}_err.log" "${suite}_$arch" | Out-File -Append $sum
               Invoke-Oracle $exeFull $tsv2 $err2 "${suite}_${arch}_run2" | Out-File -Append $sum
+              $tsv3 = "out\${suite}_win26100_${arch}_run3.tsv"
+              $err3 = "out\${suite}_win26100_${arch}_run3_err.log"
+              Invoke-Oracle $exeFull $tsv3 $err3 "${suite}_${arch}_run3" | Out-File -Append $sum
               $r1 = Read-Rows $tsv
+              $r3 = Read-Rows $tsv3
               $r2 = Read-Rows $tsv2
-              [string[]]$flaky = @(@($r1.Keys) + @($r2.Keys) | Sort-Object -Unique -CaseSensitive | Where-Object { $r1[$_] -cne $r2[$_] })
+              [string[]]$flaky = @(@($r1.Keys) + @($r2.Keys) + @($r3.Keys) | Sort-Object -Unique -CaseSensitive | Where-Object { $r1[$_] -cne $r2[$_] -or $r1[$_] -cne $r3[$_] })
+              # the other values of the unstable rows
+              [IO.File]::WriteAllLines((Join-Path $PWD "out\flaky-${suite}-${arch}.tsv"), [string[]]@($flaky | ForEach-Object { "1`t$($r1[$_])"; "2`t$($r2[$_])"; "3`t$($r3[$_])" }))
               [IO.File]::WriteAllLines((Join-Path $PWD "out\flaky-${suite}-${arch}.txt"), $flaky)
               "${suite}_$arch flaky=$($flaky.Count)" | Out-File -Append $sum
-              Remove-Item -Force -ErrorAction SilentlyContinue $tsv2, $err2
+              Remove-Item -Force -ErrorAction SilentlyContinue $tsv2, $err2, $tsv3, $err3
             } else {
               "${suite}_$arch BUILD_FAILED" | Out-File -Append $sum
             }
@@ -240,7 +246,7 @@ jobs:
               [ -e "$s" ] || continue
               b=$(basename "$s" .txt); b=${b#summary_}; suite=${b%_*}; arch=${b##*_}
               rm -rf "$TREE/${suite}_win26100_${arch}.tsv" "$TREE/${suite}_win26100_${arch}_err.log" "$TREE/build_${suite}_${arch}.log" \
-                     "$TREE/flaky-${suite}-${arch}.txt" "$TREE/bin/${suite}/${arch}"
+                     "$TREE/flaky-${suite}-${arch}.txt" "$TREE/flaky-${suite}-${arch}.tsv" "$TREE/bin/${suite}/${arch}"
             done
             cp -r "$OUT"/. "$TREE"/
             rm -f "$TREE/summary_oracle.txt"

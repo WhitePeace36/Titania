@@ -143,7 +143,7 @@ static void vrow(int hex, int err, const char *fmt, va_list ap)
     }
     line(g_key, st, r, e, d);
 }
-#define ROWFN(name, hex, err) static void name(const char *fmt, ...) \
+#define ROWFN(name, hex, err) static __inline void name(const char *fmt, ...) \
     { va_list ap; va_start(ap, fmt); vrow(hex, err, fmt, ap); va_end(ap); }
 ROWFN(ROW, 0, 1)      /* return value decimal, last error */
 ROWFN(ROWST, 1, 0)    /* a status: hexadecimal, no last error */

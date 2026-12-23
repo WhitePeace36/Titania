@@ -264,10 +264,23 @@ static LONGLONG a_copyto(void)
 static LONGLONG a_marshal(void) { IStream *s = NULL; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); g_com = 2; return CoMarshalInterThreadInterfaceInStream(&IID_IUnknown, (IUnknown *)&g_st, &s); }
 static LONGLONG a_unmarshal(void) { IUnknown *u = NULL; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); g_com = 3; return CoGetInterfaceAndReleaseStream(&g_st, &IID_IUnknown, (void **)&u); }
 /* ==== DllMain and a TLS callback: a copy of this file, made a DLL. No C runtime in here. ==== */
+static DWORD g_dllraise;
+static BOOL CALLBACK dll_once(PINIT_ONCE o, void *p, void **c) { (void)o; (void)p; (void)c; if (g_dllraise == L'0') RaiseException(0xE0001234, 0, 0, NULL); else if (g_dllraise == L'1') *(volatile int *)(ULONG_PTR)0x10 = 1; return TRUE; }
+static BOOL CALLBACK dll_locale(LPWSTR s, DWORD f, LPARAM l) { (void)s; (void)f; (void)l; dll_once(NULL, NULL, NULL); return FALSE; }
 static void in_dll(WCHAR who)
 {
     WCHAR e[8];
-    if (GetEnvironmentVariableW(L"Q98", e, 8) != 2 || e[0] != who) return;
+    if (GetEnvironmentVariableW(L"Q98", e, 8) != 2) return;
+    if (who == L'M' && e[0] >= L'X' && e[0] <= L'Z') {       /* sweep143: DllMain calls an API whose callback raises */
+        INIT_ONCE o = INIT_ONCE_STATIC_INIT;
+        SetEnvironmentVariableW(L"Q98N", L"3");
+        g_dllraise = e[1];
+        if (e[0] == L'X') InitOnceExecuteOnce(&o, dll_once, NULL, NULL);
+        else if (e[0] == L'Z') EnumSystemLocalesEx(dll_locale, 0, 0, NULL);
+        else { __try { __try { InitOnceExecuteOnce(&o, dll_once, NULL, NULL); } __except (EXCEPTION_CONTINUE_SEARCH) { } } __finally { SetEnvironmentVariableW(L"Q98F", L"1"); } }
+        return;
+    }
+    if (e[0] != who) return;
     SetEnvironmentVariableW(L"Q98N", who == L'T' ? L"1" : L"2");
     if (e[1] == L'0') RaiseException(0xE0001234, 0, 0, NULL);
     else if (e[1] == L'1') *(volatile int *)(ULONG_PTR)0x10 = 1;
@@ -307,6 +320,9 @@ static LONGLONG load(WCHAR who)
 static LONGLONG a_dllmain(void) { return load(L'M'); }
 static LONGLONG a_tls(void) { return load(L'T'); }
 
+#ifdef Q98_APIS_FILE        /* another suite with this frame and its own list (sweep143) */
+#include Q98_APIS_FILE
+#else
 static const struct { const char *name; LONGLONG (*fn)(void); int gui; } apis[] = {
     { "EnumWindows", a_enum_windows, 1 }, { "EnumThreadWindows", a_enum_thread, 1 }, { "EnumChildWindows", a_enum_child, 1 }, { "SendMessageW.same_thread", a_send, 1 },
     { "SendMessageW.other_thread", a_send_other, 1 }, { "DispatchMessageW.posted", a_dispatch, 1 }, { "DispatchMessageW.TimerProc", a_timer, 1 }, { "CallWindowProcW", a_callproc, 1 },
@@ -319,6 +335,7 @@ static const struct { const char *name; LONGLONG (*fn)(void); int gui; } apis[] 
     { "IStream_CopyTo.Write", a_copyto, 0 }, { "CoMarshalInterThreadInterfaceInStream.QueryInterface", a_marshal, 0 }, { "CoGetInterfaceAndReleaseStream.Read", a_unmarshal, 0 },
     { "LoadLibraryW.DllMain", a_dllmain, 0 }, { "LoadLibraryW.tls_callback", a_tls, 0 },
 };
+#endif
 enum { NAPI = sizeof apis / sizeof *apis, BATCH = 8 };
 
 /* ==== the process of one case: <exe> sub API KIND TRY MAPPING DLL ==== */
@@ -513,6 +530,7 @@ static void grp_msg(int arg)
         ROW("callbacks=%ld the_other_call: %s%s ret=%ld err=%08lX", g_n, g_when, late ? " and still blocked" : "", g_ir, (DWORD)g_ie);
     }
 }
+#ifndef Q98_APIS_FILE
 static const Group groups[] = {
     { "exc_env", grp_env, 0, 0, 5000 },
     { "manifest", grp_manifest, 0, 0, 5000 },
@@ -526,3 +544,4 @@ int main(int argc, char **argv)
     if (argc == 7 && !strcmp(argv[1], "sub")) return sub_main(argv);
     return frame_main(argc, argv, groups, (int)(sizeof groups / sizeof *groups), "q1440exc");
 }
+#endif
