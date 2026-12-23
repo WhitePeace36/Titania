@@ -682,6 +682,15 @@ static void link_rows(void)
         CHECK(!delete_by(i ? TREE : REG, LM, "HKLM", DEL L"\\t\\m")); tree(LM, DEL, is); CHECK(!strcmp(is, "0v{ t=0v{ m=LINK}}"));
         RegDeleteTreeW(LM, DEL);
     }
+    /* ... also when it leads to a key it is in: what comes before the link goes, the rest stays (*_of_the_link.link_to_the_parent, .link_to_the_tree_itself;
+     * reg.exe there ends with a stack overflow, SHDeleteKeyW is not recorded) */
+    for (int i = 0; i < 8; i++) {
+        const int how = by[i % 4].how; char is[600] = "";
+        put_text(LM, DEL L"\\out\\s1\\deep", L"v", L"x"); put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x"); put_link(LM, DEL L"\\t\\m", i < 4 ? L"\\Registry\\Machine\\" DEL : L"\\Registry\\Machine\\" DEL L"\\t");
+        const DWORD r = delete_by(how == TREE_HANDLE ? TREE : how, LM, "HKLM", DEL L"\\t\\m"); tree(LM, DEL, is);
+        if (r != (how == REG ? 1 : how == SHELL ? 5 : ERROR_NOT_ENOUGH_MEMORY) || strcmp(is, i < 4 ? "0v{ t=1v{ m=LINK z=1v{}}}" : "0v{ out=0v{ s1=0v{ deep=1v{}}} t=1v{ m=LINK z=1v{}}}")) { printf("FAIL regdel.%s_of_the_link.%s: %lu, %s\n", by[i % 4].name, i < 4 ? "link_to_the_parent" : "link_to_the_tree_itself", r, is); fails++; }
+        RegDeleteTreeW(LM, DEL);
+    }
     /* reg copy /s: a link's keys are copied, one that leads to nothing ends the copy (reg_copy.link_*) */
     for (int i = 0; i < 2; i++) {
         char is[600] = "";

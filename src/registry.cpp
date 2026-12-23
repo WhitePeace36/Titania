@@ -5205,7 +5205,8 @@ void undo_from_files(Key *k);
 LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill = nullptr);
 /* the walk of RegDeleteTree, reg delete and SHDeleteKey opens each key below for this. A link is not entered, on purpose: Windows
  * goes through it and destroys what it leads to, also outside the tree (and with a loop never ends: Win11 26100,
- * q1440.regdel.*.link_*); here the link goes and its target stays, as no program can depend on the loss */
+ * q1440.regdel.*.link_*); here the link goes and its target stays, as no program can depend on the loss. Only a
+ * named key that is a link is followed, as there */
 const DWORD WALK_ = DELETE_ | KEY_ENUM | KEY_QUERY;
 bool stays(Key *k) { return closed_child(k->parent, k) || is_builtin_user_hive(k) || need_key(k, k->link ? DELETE_ : WALK_); }
 /* nothing below k (neither HKLM nor HKEY_USERS) refuses */
@@ -5224,8 +5225,10 @@ bool free_below(Key *k)
 /* deletes the subkeys of k and, for a key of HKEY_CLASSES_ROOT in both parts (k is the user's), of mach, in the order of the
  * merged view. A key that refuses stays, with the keys above it and their values. again (RegDeleteTree): lists anew after every
  * delete, so a subkey in both parts goes in both, and ends at the first that refuses; else every name is deleted once: the
- * user's key, and the machine's under it is only emptied. some: a key was deleted (Win11 26100, q1440.hkcr.*, *.refused_subkey) */
-LONG delete_below(Key *k, Key *mach, bool again, bool *some)
+ * user's key, and the machine's under it is only emptied. some: a key was deleted (Win11 26100, q1440.hkcr.*, *.refused_subkey).
+ * round: the named key was a link to this one. Where the walk comes to a link that leads here again, Windows goes round until its
+ * stack or memory ends: what comes after it stays (*_of_the_link.link_to_the_parent, .link_to_the_tree_itself) */
+LONG delete_below(Key *k, Key *mach, bool again, bool *some, Key *round = nullptr)
 {
     std::set<u16> names;
     for (Key *p : { k, mach }) if (p) for (auto &c : p->children) names.insert(c.first);
@@ -5235,8 +5238,10 @@ LONG delete_below(Key *k, Key *mach, bool again, bool *some)
     for (const u16 &n : names) {
         for (;;) {
             Key *u = get(k, n), *m = get(mach, n), *c = u ? u : m;
+            LONG e = 0;
             if (stays(c)) err = ERROR_ACCESS_DENIED;
-            else if (!c->link && ((u && m) || !free_below(c)) && delete_below(c, u && m && !m->link ? m : nullptr, again, some)) err = ERROR_ACCESS_DENIED;
+            else if (round && c->link && sub_key(c, 64, u"") == round) err = ERROR_NOT_ENOUGH_MEMORY;
+            else if (!c->link && ((u && m) || round || !free_below(c)) && (e = delete_below(c, u && m && !m->link ? m : nullptr, again, some, round))) err = e;
             else {
                 Key *from = u ? k : mach;
                 record(OP_DELKEY, c); from->children.erase(n); free_tree(c);
@@ -5245,10 +5250,19 @@ LONG delete_below(Key *k, Key *mach, bool again, bool *some)
             }
             break;
         }
-        if (err && again) break;
+        if (err && (again || err == ERROR_NOT_ENOUGH_MEMORY)) break;
     }
     for (int i = 0; i < 2; i++) if (gone[i]) { touch(i ? mach : k); notify(i ? mach : k, NOTIFY_NAME); }
     return err;
+}
+bool named_link(Key *p, const Cr &cr, int view, const char16_t *sub)   /* the key sub names is itself a link */
+{
+    if (!sub || !*sub || !__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return false;
+    for (Key *from : { cr.on ? cr.user : p, cr.on ? cr.mach : nullptr }) {
+        Key *k = nullptr; bool made;
+        if (from && !find_key(from, sub, view, false, REG_OPTION_OPEN_LINK, &k, &made) && k->link) return true;
+    }
+    return false;
 }
 /* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide; some and keep:
  * tt_reg_delete_listable; one: tt_reg_delete_tree */
@@ -5282,11 +5296,12 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
          * key than the one at k's place, and neither is touched */
         if (m && (m->link || m != (!cr.mach || !sub || !*sub ? cr.mach : sub_key(cr.mach, open_view(sam, view), sub)))) m = nullptr;
         bool any = false;
-        if (m || (some && !named) || !free_below(k)) {
+        Key *round = named_link(p, cr, open_view(sam, view), sub) ? k : nullptr;
+        if (m || round || (some && !named) || !free_below(k)) {
             /* the walk is saved before anything else changes: what is undone after it knows only its own keys */
             if (LONG e = refused(k)) return e;
             if (m) if (LONG e = refused(m)) return e;
-            LONG r = delete_below(k, m, !some, some ? some : &any), e = w.commit();
+            LONG r = delete_below(k, m, !some, some ? some : &any, round), e = w.commit();
             if (e) undo_from_files(k);
             if (m) if (LONG f = tm->commit()) { undo_from_files(m); if (!e) e = f; }
             if (e) { if (some) *some = false; return e; }   /* (k and m may be other keys now) */
