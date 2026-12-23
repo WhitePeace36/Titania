@@ -73,6 +73,7 @@ uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
+void tt_dbg_answered(int op);                                                     /* debugapi.cpp */
 DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out);   /* spawn.cpp */
 int tt_process_token_fd(void);   /* security_access.cpp */
 void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullptr);   /* process_thread.cpp */
@@ -998,10 +999,12 @@ int serve(int c, bool need_pidfd)
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
-    if (m.op == HB_PUT || m.op == HB_GET || (m.op == HB_VM && (m.handle == TT_VM_ALLOC || m.handle == TT_VM_CREATE_THREAD))) work_delay();
+    if (m.op == HB_PUT || m.op == HB_GET || m.op == HB_DEBUG ||
+        (m.op == HB_VM && (m.handle == TT_VM_ALLOC || m.handle == TT_VM_CREATE_THREAD || m.handle == TT_VM_MAP_VIEW))) work_delay();
     bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
     if (!sent && (m.op == HB_GET || m.op == HB_KMT) && r.path[0]) tt_object_sd_discard(r.path);
     if (sent && (m.op == HB_PUT || m.op == HB_GET)) sent_delay();
+    if (sent && m.op == HB_DEBUG && !r.status) tt_dbg_answered((int)m.handle);
     if (out_fd >= 0) close(out_fd);   /* (what is still held here ends with the connection: the caller waits for that, wait_end) */
     if (!sent && !r.status) undo(m, r, made, moved, moved_access);
     if (moved) tt_object_handle_unpin(moved.get());
@@ -1784,6 +1787,7 @@ DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uin
 /* our last handle to process pid is closed, or it ended */
 void tt_hbroker_forget(pid_t pid)
 {
+    if (pid <= 0) return;   /* (a process object without one; 0 marks a free place) */
     {
         tt::ScopedLock l(idle_lock);
         for (idle_conn &x : idle) if (x.pid == pid) idle_drop(x);

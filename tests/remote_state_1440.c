@@ -586,7 +586,8 @@ static char linux_state(DWORD pid)
 static void linux_stop(DWORD pid, BOOL on)
 {
     printf("%s %lu\n", on ? "STOPME" : "CONTME", pid); fflush(stdout);
-    for (int i = 0; i < 30000 && (linux_state(pid) == 'T') != on; i++) Sleep(1);
+    char s;   /* (0, Z: it is gone) */
+    for (int i = 0; i < 30000 && (s = linux_state(pid)) && s != 'Z' && (s == 'T') != on; i++) Sleep(1);
 }
 static volatile LONG stop_at = 60;
 static DWORD WINAPI stop_350(void *pid) { Sleep((DWORD)stop_at); linux_stop((DWORD)(ULONG_PTR)pid, TRUE); Sleep(320); linux_stop((DWORD)(ULONG_PTR)pid, FALSE); return 0; }
@@ -644,6 +645,11 @@ static void test_late(void)
     CHECK(ResumeThread(w) == 1);
     STOPPED(ok, pSuspendProcess(p) == 0, pResumeProcess(p));
     CHECK(ResumeThread(w) == 0 && counting(60000));
+    CHECK(pSuspendProcess(p) == 0);
+    STOPPED(ok, pResumeProcess(p) == 0, pSuspendProcess(p));
+    CHECK(ResumeThread(w) == 1 && !counting(100) && ResumeThread(pi.hThread) == 1 && counting(60000));
+    STOPPED(ok, SuspendThread(pi.hThread) != (DWORD)-1, ResumeThread(pi.hThread));
+    CHECK(ResumeThread(pi.hThread) == 0);
     /* a new thread, stopped while it is made (stop_at 60) and while it is let go (260): none, or one that runs. Bug: there was
      * one, and it stayed suspended for good */
     const int nt = threads_of(pi.dwProcessId);
@@ -663,6 +669,12 @@ static void test_late(void)
     }
     CHECK(made);
     stop_at = 60;
+    /* bug: the end of a debugger that had been told it could not attach ended the child */
+    STOPPED(ok, DebugActiveProcess(pi.dwProcessId), DebugActiveProcessStop(pi.dwProcessId));
+    CHECK(WaitForSingleObject(p, 300) == WAIT_TIMEOUT && counting(60000));
+    BOOL dbg = TRUE;
+    for (int i = 0; i < 500 && dbg; i++) { CHECK(CheckRemoteDebuggerPresent(p, &dbg)); if (dbg) Sleep(10); }
+    CHECK(!dbg);
     CHECK(GetProcessHandleCount(p, &n0));
     STOPPED(ok, DuplicateHandle(me, me, p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS), DuplicateHandle(p, d, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
     CHECK(GetProcessHandleCount(p, &n1) && n1 == n0);
@@ -677,6 +689,10 @@ static void test_late(void)
     CHECK(a && VirtualFreeEx(p, a, 0, MEM_RELEASE));
     STOPPED(ok, VirtualAllocEx(p, a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != NULL, VirtualFreeEx(p, a, 0, MEM_RELEASE));
     CHECK(VirtualQueryEx(p, a, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
+    HANDLE s = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL); void *v; SIZE_T vs;
+    STOPPED(ok, (v = a, vs = 0, pMapView(s, p, &v, 0, 0, NULL, &vs, 2 /* ViewUnmap */, 0, PAGE_READWRITE)) == 0, pUnmapView(p, a));
+    CHECK(VirtualQueryEx(p, a, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
+    CloseHandle(s);
     CloseHandle(w);
     finish(&pi);
 }

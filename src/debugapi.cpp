@@ -221,6 +221,7 @@ uint32_t pending_breakin;   /* a break-in arrived while attach_pending was set (
 uint32_t port_gen;          /* futex: bumped when a port is installed (the DEBUG_PROCESS start waits for it) */
 bool port_created;          /* true while current port came from HD_CREATED (not HD_ATTACH) */
 bool kill_on_exit = true;
+bool attach_answered = true;   /* the debugger was told that it has us */
 bool no_inherit;            /* DEBUG_ONLY_THIS_PROCESS: our children are not debugged with us */
 pthread_t port_thread;
 bool port_thread_set;
@@ -317,7 +318,7 @@ void hangup(void)
 {
     /* DebugSetProcessKillOnExit(TRUE), the default: the debugger's end is ours; not once we are ending anyway (the
      * debugger closes the port after EXIT_PROCESS. Bug: that killed us before our exit code was set) */
-    if (kill_on_exit && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) {
+    if (kill_on_exit && __atomic_load_n(&attach_answered, __ATOMIC_ACQUIRE) && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) {
         TT_TRACE("debugger gone: process ends\n");
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, STATUS_DEBUGGER_INACTIVE_);
         kill(getpid(), SIGKILL);
@@ -742,6 +743,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     bool prev_ni = __atomic_load_n(&no_inherit, __ATOMIC_RELAXED);
     bool ni = !created || only_this;
     kill_on_exit = true;
+    __atomic_store_n(&attach_answered, created, __ATOMIC_RELEASE);
     __atomic_store_n(&no_inherit, ni, __ATOMIC_RELEASE);
     __atomic_store_n(&port_fd, fd, __ATOMIC_RELEASE);
     __atomic_store_n(&port_created, created, __ATOMIC_RELEASE);
@@ -764,6 +766,9 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
 }
 }   /* namespace */
 
+/* The answer to HD_ATTACH went out. Until then the end of the port is a debugger that gave up (we were stopped from Linux)
+ * and was told that it failed: we go on. Bug: we were killed. */
+void tt_dbg_answered(int op) { if (op == HD_ATTACH) __atomic_store_n(&attach_answered, true, __ATOMIC_RELEASE); }
 /* the handle broker's HB_DEBUG (native thread): 0 or a Win32 error; fd is taken */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
 {
