@@ -4251,6 +4251,7 @@ run "wave_1440_control_callbacks (Wave 1440: list, combo box, toolbar, list view
 run "test_list_bars_1440 (PERF-10: the scroll bar of a list box, list view and tree view is drawn when its thumb, arrows or place changed, not for every item, and always shows what a repaint shows)" "test_list_bars_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_list_bars_1440.exe
 run "test_gl_picture_1440 current (what a failing wglMakeCurrent leaves current, as recorded on Windows)" "GL PICTURE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe current
 run "test_fiber_switch_1440 (FSW-1: instructions of a SwitchToFiber, also inside a handler; handlers in progress belong to their fiber, on another thread too, and go with it)" "TEST_FIBER_SWITCH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_fiber_switch_1440.exe
+run "test_fiber_switch_1440 exit (RRH-7: ExitThread of a thread that is a fiber, on a stack switched to by hand)" "TEST_FIBER_SWITCH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fiber_switch_1440.exe exit
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
