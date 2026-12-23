@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""show.py SRC GCC LIST: rewrites the failing checks named in LIST (lines "file.c:123") in SRC/tests so that they also print
+"""show.py SRC GCC LIST: rewrites the failing checks named in LIST (lines "file.c:123", or
+"file.c:*" for all) in SRC/tests so that they also print
 the values they compare (own_show.h). A line that no longer compiles gets its old text back.   show.py selftest"""
-import collections, os, re, subprocess, sys
+import collections, multiprocessing, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONST = re.compile(r"^\(*\s*(?:\([\w\s*]+\)\s*)*-?[\w.]+\s*\)*$")
@@ -81,7 +82,7 @@ def closing(s, i):
 def cond_macros(s):
     r = set()
     for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)\(\s*(\w+)[^)]*\)((?:[^\n\\]|\\.|\\\n)*)", s, re.M):
-        if re.search(r"!\s*\(\s*%s\s*\)" % m.group(2), m.group(3)): r.add(m.group(1))
+        if re.search(r"(?:!|\bif)\s*\(\s*%s\s*\)" % m.group(2), m.group(3)): r.add(m.group(1))
     return r
 
 def rewrite(s, lines):
@@ -102,7 +103,8 @@ def rewrite(s, lines):
             except (IndexError, ValueError): continue
             if not (m.start() < starts[ln] and e >= starts[ln - 1]): continue
             a = top(s[m.end():e], [","])[0][0]
-            new = term(a)
+            try: new = term(a)
+            except (IndexError, ValueError): continue
             if new != a and (m.end(), m.end() + len(a), new) not in edits: edits.append((m.end(), m.end() + len(a), new)); done.add(ln)
     for b, e, new in sorted(edits, reverse=True): s = s[:b] + new + s[e:]
     return s, done
@@ -119,27 +121,30 @@ def main():
     src, gcc, lst = sys.argv[1:4]
     want = collections.defaultdict(set)
     for l in open(lst):
-        m = re.match(r"([\w.-]+):(\d+)", l)
-        if m: want[m.group(1)].add(int(m.group(2)))
-    tot = 0
-    for f, lines in sorted(want.items()):
-        path = os.path.join(src, "tests", f)
-        if not f.endswith(".c") or not os.path.exists(path): continue
-        old = open(path, encoding="utf-8", errors="surrogateescape").read()
-        for attempt in range(6):
-            new, done = rewrite(old, lines)
-            if new == old: break
-            open(path, "w", encoding="utf-8", errors="surrogateescape").write('#include "%s/own_show.h"\n#line 1 "tests/%s"\n' % (HERE, f) + new)
-            r = subprocess.run([gcc, "-fsyntax-only", "-w", "-Ithird_party/vulkan", "tests/" + f], cwd=src, capture_output=True, text=True)
-            if not r.returncode: break
-            bad = {int(x) for x in re.findall(r"tests/%s:(\d+):\d+:" % re.escape(f), r.stderr)}   # also the "in expansion of macro" lines
-            near = {x for x in done if any(abs(x - b) <= 1 for b in bad)} if attempt < 3 else done
-            lines = lines - (near or done)
-        else: new = old
-        if new == old: open(path, "w", encoding="utf-8", errors="surrogateescape").write(old)
-        tot += len(done)
-        print("%s: %d of %d lines" % (f, len(done), len(want[f])))
-    print("show.py: %d lines of %d" % (tot, sum(map(len, want.values()))))
+        m = re.match(r"([\w.-]+\.c):(\d+|\*)", l)
+        if m: want[m.group(1)].add(0 if m.group(2) == "*" else int(m.group(2)))
+    with multiprocessing.Pool() as pool:
+        r = pool.starmap(one, [(src, gcc, f, lines) for f, lines in sorted(want.items())], 1)
+    print("\n".join(x for x, _ in r))
+    print("show.py: %d lines in %d files" % (sum(n for _, n in r), len(r)))
+
+def one(src, gcc, f, lines):
+    path = os.path.join(src, "tests", f)
+    if not os.path.exists(path): return "%s: no such file" % f, 0
+    old = open(path, encoding="utf-8", errors="surrogateescape").read()
+    if 0 in lines: lines = set(range(1, old.count("\n") + 1))
+    for attempt in range(6):
+        new, done = rewrite(old, lines)
+        if new == old: break
+        open(path, "w", encoding="utf-8", errors="surrogateescape").write('#include "%s/own_show.h"\n#line 1 "tests/%s"\n' % (HERE, f) + new)
+        r = subprocess.run([gcc, "-fsyntax-only", "-w", "-fmax-errors=0", "-Ithird_party/vulkan", "tests/" + f], cwd=src, capture_output=True, text=True, errors="replace")
+        if not r.returncode: break
+        bad = {int(x) for x in re.findall(r"tests/%s:(\d+):\d+:" % re.escape(f), r.stderr)}   # also the "in expansion of macro" lines
+        near = {x for x in done if any(abs(x - b) <= 1 for b in bad)} if attempt < 4 else done
+        lines = lines - (near or done)
+    else: new = old
+    if new == old: open(path, "w", encoding="utf-8", errors="surrogateescape").write(old)
+    return "%s: %d lines" % (f, len(done) if new != old else 0), len(done) if new != old else 0
 
 if __name__ == "__main__":
     main()

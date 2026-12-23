@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Runs Titania's test programs on real Windows (own-tests.yml): run.py PACK SHARD SHARDS OUT.json
+"""Runs Titania's test programs on real Windows (own-tests.yml): run.py PACK SHARD SHARDS OUT.json PASS
 PACK: jobs.json (pick.py), tests/ (the programs), http_server.py and tls_echo.py. Every job is a process of its own in a
 new directory with its files, a fresh environment and 20 s. Pass 1: 3 at a time; pass 2: one at a time, and with
-OWN_TRACE (own.c: goes on after a crash) and 45 s if pass 1 crashed or hung. SHARD "last": the jobs marked last, both passes one at a time."""
-import ctypes, json, os, re, shutil, struct, subprocess, sys, threading, time
+OWN_TRACE (own.c: goes on after a crash) and 45 s if pass 1 crashed or hung. SHARD "last": the jobs marked last, both
+passes one at a time. A job has at most 3 GB and 300 processes, and the proxy settings of the user are reset after it: a
+test that eats the machine or sets a proxy cuts the runner off, and all results of the shard are lost."""
+import ctypes, json, os, re, shutil, struct, subprocess, sys, threading, time, winreg
 from ctypes import wintypes as w
 
-LIMIT, LIMIT_TRACE, DEADLINE = 20, 45, time.time() + 40 * 60
+LIMIT, LIMIT_TRACE, DEADLINE = 20, 45, time.time() + 25 * 60
 ROOT = "C:\\t"
 k = ctypes.WinDLL("kernel32", use_last_error=True)
 k.CreateJobObjectW.restype = w.HANDLE
@@ -37,6 +39,8 @@ def servers(pack):
         a = files[0]
         names = [x for x in a if x != "--tls"]
         paths = [os.path.join(ROOT, "port-" + n) for n in names]
+        for p in paths:
+            if os.path.exists(p): os.remove(p)
         cmd = [sys.executable, "-I", os.path.join(pack, script)] + a[:len(a) - len(names)] + [paths[0], "3600"] + paths[1:]
         subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
         for n, p in zip(names, paths):
@@ -77,7 +81,9 @@ def one(pack, i, job, trace):
     log = os.path.join(ROOT, "%d.log" % i)
     jo = k.CreateJobObjectW(None, None)
     lim = (ctypes.c_byte * 144)()                       # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-    struct.pack_into("<I", lim, 16, 0x2000 | 0x800)     # KILL_ON_JOB_CLOSE, BREAKAWAY_OK
+    struct.pack_into("<I", lim, 16, 0x2000 | 0x800 | 0x200 | 8)     # KILL_ON_JOB_CLOSE, BREAKAWAY_OK, JOB_MEMORY, ACTIVE_PROCESS
+    struct.pack_into("<I", lim, 40, 300)
+    struct.pack_into("<Q", lim, 120, 3 << 30)
     k.SetInformationJobObject(jo, 9, lim, 144)
     t0, rc = time.time(), None
     with open(log, "wb") as out:
@@ -95,6 +101,13 @@ def one(pack, i, job, trace):
         k.TerminateJobObject(jo, 1)
         k.CloseHandle(jo)
     sec = round(time.time() - t0, 1)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings", 0, winreg.KEY_SET_VALUE) as h:
+            winreg.SetValueEx(h, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+            for v in ("ProxyServer", "AutoConfigURL"):
+                try: winreg.DeleteValue(h, v)
+                except OSError: pass
+    except OSError: pass
     b = open(log, "rb").read()
     if len(b) > 120000:
         b = b[:80000] + b"\n[...]\n" + b[-40000:]
@@ -114,7 +127,10 @@ def main():
     mine = [j for j in jobs if j["last"]] if shard == "last" else normal[int(shard)::shards]
     os.makedirs(ROOT, exist_ok=True)
     servers(pack)
-    res = [dict(exe=j["exe"], args=j["args"], marker=j["marker"], want=j["rc"]) for j in mine]
+    if sys.argv[5] == "2" and os.path.exists(outf):
+        res = json.load(open(outf))
+    else:
+        res = [dict(exe=j["exe"], args=j["args"], marker=j["marker"], want=j["rc"]) for j in mine]
     def save():
         json.dump(res, open(outf + ".new", "w"), indent=0); os.replace(outf + ".new", outf)
     todo, lock = iter(range(len(mine))), threading.Lock()
@@ -124,13 +140,15 @@ def main():
                 i = next(todo, None)
             if i is None:
                 return
-            res[i]["p1"] = r = one(pack, i, mine[i], False)
+            r = one(pack, i, mine[i], False)
+            with lock:
+                res[i]["p1"] = r
+                save()
             with printing:
                 print(1, mine[i]["exe"], r["rc"], r["sec"], flush=True)
-    ts = [threading.Thread(target=worker) for _ in range(1 if shard == "last" else 3)]
+    ts = [] if sys.argv[5] == "2" else [threading.Thread(target=worker) for _ in range(1 if shard == "last" else 3)]
     [t.start() for t in ts]; [t.join() for t in ts]
-    save()
-    for i, j in enumerate(mine):
+    for i, j in enumerate(mine if sys.argv[5] == "2" else []):
         a = res[i].get("p1")
         if not a or time.time() > DEADLINE:
             continue

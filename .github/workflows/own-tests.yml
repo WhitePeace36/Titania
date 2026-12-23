@@ -33,7 +33,7 @@ jobs:
           path: src
           persist-credentials: false
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: src/${{ matrix.arch == 'x86' && 'build32' || 'build' }}/tests
           key: own-${{ matrix.arch }}-${{ steps.cfg.outputs.ref }}-${{ hashFiles('tools/win_probe/own_tests/own.c') }}-${{ hashFiles('tools/win_probe/own_tests/**') }}
@@ -59,6 +59,8 @@ jobs:
           # what the cache restored is newer than the checkout's sources: nothing is built twice
           find $b/tests -type f -exec touch {} +
           python3 -I "$own/pick.py" targets . ${{ matrix.arch }} "${{ steps.cfg.outputs.names }}" >../targets
+          # show.txt: the lines whose values are printed as well (own_show.h)
+          if [ -s "$own/show.txt" ]; then python3 -I "$own/show.py" . $t-gcc "$own/show.txt" >../show.log; tail -1 ../show.log; fi
           nice make -k -j"$(nproc)" $a CC=true CXX=true MINGW="$PWD/../mgcc" $(cat ../targets) >../build.log 2>&1 || grep -E ' error |error:|\*\*\*|undefined reference' ../build.log | head -100 || true
           python3 -I "$own/pick.py" jobs . ${{ matrix.arch }} "${{ steps.cfg.outputs.names }}" ../pack/jobs.json
           python3 -I - "$b" <<'EOF'
@@ -69,8 +71,15 @@ jobs:
           EOF
           ls ../pack/tests/*.exe >/dev/null
           cp tests/http_server.py tests/tls_echo.py "$own/run.py" ../pack/
+          if [ -f ../show.log ]; then cat ../show.log >>../build.log; fi
           cp ../build.log ../pack/
           cd ../pack && tar --zstd -cf ../pack.tar.zst . && ls -l ../pack.tar.zst
+      # only programs of unchanged sources
+      - if: hashFiles('tools/win_probe/own_tests/show.txt') == '' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: src/${{ matrix.arch == 'x86' && 'build32' || 'build' }}/tests
+          key: own-${{ matrix.arch }}-${{ steps.cfg.outputs.ref }}-${{ hashFiles('tools/win_probe/own_tests/own.c') }}-${{ hashFiles('tools/win_probe/own_tests/**') }}
       - uses: actions/upload-artifact@v4
         with:
           name: own-pack-${{ matrix.arch }}
@@ -86,7 +95,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x64, x86]
-        shard: ["0", "1", "2", "3", "4", "5", "6", "7", "last"]
+        shard: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "last"]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -100,13 +109,26 @@ jobs:
           reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v DontShowUI /t REG_DWORD /d 1 /f
           reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f
           mkdir C:\out
-          python -I run.py C:\pack ${{ matrix.shard }} 8 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json
+          python -I run.py C:\pack ${{ matrix.shard }} 12 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json 1
           copy build.log C:\out\build-${{ matrix.arch }}.log
+          exit /b 0
+      # uploaded after each pass: a test can cut the runner off
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: own-out1-${{ matrix.arch }}-${{ matrix.shard }}
+          path: C:\out
+          retention-days: 7
+      - if: always()
+        shell: cmd
+        run: |
+          cd /d C:\pack
+          python -I run.py C:\pack ${{ matrix.shard }} 12 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json 2
           exit /b 0
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: own-out-${{ matrix.arch }}-${{ matrix.shard }}
+          name: own-out2-${{ matrix.arch }}-${{ matrix.shard }}
           path: C:\out
           retention-days: 7
 
@@ -124,14 +146,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: out
-          pattern: own-out-*
-          merge-multiple: true
+          pattern: own-out*
       - name: put own-tests/ into win-probe-results (every other file kept, one orphan commit)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          OUT=$PWD/out
+          OUT=$PWD/flat; mkdir "$OUT"
+          for d in out/own-out1-* out/own-out2-*; do if [ -d "$d" ]; then cp "$d"/*.json "$d"/*.log "$OUT"/ || true; fi; done      # pass 2 replaces pass 1
           zstd -q --rm "$OUT"/*.json "$OUT"/*.log
           git init -q repo && cd repo
           git config user.name "github-actions[bot]"
