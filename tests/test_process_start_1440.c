@@ -198,6 +198,13 @@ int main(int argc, char **argv)
     const char *g = argc > 1 ? argv[1] : "";
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     if (!strcmp(g, "child")) return 42;
+    if (!strcmp(g, "sleep")) {   /* (its id into a file, then until a signal) */
+        FILE *f = fopen(argv[2], "w");
+        if (!f) return 1;
+        fprintf(f, "%lu", GetCurrentProcessId()); fclose(f);
+        Sleep(20000);
+        return 0;
+    }
     if (!strcmp(g, "half-child")) return half_child();
     if (!strcmp(g, "late")) late(argv[2]);
     else if (!strcmp(g, "syspid")) syspid();

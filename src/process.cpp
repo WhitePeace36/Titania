@@ -1911,7 +1911,7 @@ static int stat_at(int dir, const char *path, struct stat *st, int flags)
 {
     struct statx x;
     if (!statx(dir, path, flags | AT_NO_AUTOMOUNT, STATX_BASIC_STATS, &x)) { tt_stat_from_statx(x, st); return 0; }
-    if (errno != ENOSYS && errno != EPERM) return -1;   /* EPERM: old seccomp profiles (Docker < 18.04) deny statx */
+    if (errno != ENOSYS) return -1;
     static int (*real)(int, const char *, struct stat *, int);
     if (!__atomic_load_n(&real, __ATOMIC_RELAXED)) tt_libc_resolve(real, "fstatat64");
     return real(dir, path, st, flags);
@@ -3400,17 +3400,17 @@ static void leave_system_pid(void)
     sigfillset(&all);
     for (int s : { SIGTSTP, SIGTTIN, SIGTTOU }) sigdelset(&all, s);   /* the terminal stops both */
     sigprocmask(SIG_SETMASK, &all, &old);
+    signal(SIGCHLD, SIG_DFL);   /* before the child can end: where who started us ignores it, the kernel throws its exit code away */
     const pid_t child = fork();
     if (child <= 0) {
         if (!child) prctl(PR_SET_PDEATHSIG, SIGKILL);
         sigprocmask(SIG_SETMASK, &old, nullptr);
         return;
     }
-    signal(SIGCHLD, SIG_DFL);
     for (int st;;) {
         if (waitpid(child, &st, WNOHANG) == child) {
             if (!WIFSIGNALED(st)) _exit(WEXITSTATUS(st));
-            const struct rlimit none = {};
+            const struct rlimit none = { 1, 1 };   /* (0 does not count where core_pattern is a pipe) */
             setrlimit(RLIMIT_CORE, &none);   /* (the child's is the one to look at) */
             signal(WTERMSIG(st), SIG_DFL);
             sigprocmask(SIG_SETMASK, &old, nullptr);
