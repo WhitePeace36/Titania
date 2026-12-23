@@ -623,7 +623,7 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
         /* Recorded on Windows 11 (run14 p3_sweep151, q1440.mp3.*): the whole input counts as used, also the part of a frame at its end,
          * which the codec keeps; the first frame, also after a gap, is taken when the next one's header follows it; END flushes nothing. */
         flush_pcm();
-        for (bool full = false; !full && used < src_len; ) {
+        for (bool full = dst_len - made < d.align || !m->pcm.empty(); !full && used < src_len; ) {
             const DWORD n = std::min<DWORD>(src_len - used, 65536);
             m->held.reserve(m->held.size() + n);   /* (first: the next line can fault on the program's memory) */
             m->held.insert(m->held.end(), h->pbSrc + used, h->pbSrc + used + n);
@@ -1270,19 +1270,10 @@ template <class C> MMRESULT driver_details(HANDLE hadid, DRIVERDETAILS_<C> *dd, 
             if (!cb) return MMSYSERR_INVALPARAM;
             DRIVERDETAILS_<C> o = {};
             o.cbStruct = cb;
-            MMRESULT r;
-            if (fd->wide) {
-                DRIVERDETAILS_<WCHAR> tmp = {};
-                tmp.cbStruct = sizeof tmp;
-                r = (MMRESULT)fd->proc(fd->drv_id, hadid, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
-                if (!r) convert_dd(o, tmp);
-            } else {
-                DRIVERDETAILS_<char> tmp = {};
-                tmp.cbStruct = sizeof tmp;
-                r = (MMRESULT)fd->proc(fd->drv_id, hadid, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
-                if (!r) convert_dd(o, tmp);
-            }
-            if (r) return r;
+            DRIVERDETAILS_<WCHAR> tmp = {};   /* (room for the wide form: see ask_driver) */
+            tmp.cbStruct = fd->wide ? sizeof tmp : sizeof(DRIVERDETAILS_<char>);
+            if (MMRESULT r = (MMRESULT)fd->proc(fd->drv_id, hadid, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0)) return r;
+            if (fd->wide) convert_dd(o, tmp); else convert_dd(o, *(const DRIVERDETAILS_<char> *)&tmp);
             memcpy(dd, &o, o.cbStruct);
             return MMSYSERR_NOERROR;
         }
@@ -1518,16 +1509,18 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
     return MMSYSERR_NOERROR;
 }
 /* what acmDriverAdd asks a driver that is open. Recorded on Windows 11 (run16 p5_sweep169, q1440.acm.steps.add): the details, each
- * format tag, whether it has a configuration dialog and an about box (-1: only the question) */
-template <class C, class T> static MMRESULT ask_driver(FuncDrv *fd)
+ * format tag, whether it has a configuration dialog and an about box (-1: only the question).
+ * A driver added with acmDriverAddA gets the size of the A structure, but room for the wide one, whose first fields are the same: it may
+ * write Unicode names without looking at cbStruct (bug: over our stack) */
+static MMRESULT ask_driver(FuncDrv *fd)
 {
-    DRIVERDETAILS_<C> dd = {};
-    dd.cbStruct = sizeof dd;
+    DRIVERDETAILS_<WCHAR> dd = {};
+    dd.cbStruct = fd->wide ? sizeof dd : sizeof(DRIVERDETAILS_<char>);
     if (MMRESULT r = (MMRESULT)fd->proc(fd->drv_id, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&dd, 0)) return r;
     fd->support = dd.fdwSupport | SUPPORT_LOCAL;
     for (DWORD i = 0; i < dd.cFormatTags; i++) {
-        T t = {};
-        t.cbStruct = sizeof t; t.dwFormatTagIndex = i;
+        ACMFORMATTAGDETAILSW_ t = {};
+        t.cbStruct = fd->wide ? sizeof t : sizeof(ACMFORMATTAGDETAILSA_); t.dwFormatTagIndex = i;
         if (fd->proc(fd->drv_id, (HANDLE)fd, 0x6019 /* ACMDM_FORMATTAG_DETAILS */, (LPARAM)&t, 0 /* ACM_FORMATTAGDETAILSF_INDEX */)) break;
     }
     fd->proc(fd->drv_id, (HANDLE)fd, 0x0008 /* DRV_QUERYCONFIGURE */, 0, 0);
@@ -1569,7 +1562,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             return od.dwError ? (MMRESULT)od.dwError : 1 /* MMSYSERR_ERROR */;
         }
         fd->drv_id = did;
-        MMRESULT dr = wide ? ask_driver<WCHAR, ACMFORMATTAGDETAILSW_>(fd) : ask_driver<char, ACMFORMATTAGDETAILSA_>(fd);
+        MMRESULT dr = ask_driver(fd);
         if (dr) {
             proc(did, (HANDLE)fd, 0x0004 /* DRV_CLOSE */, 0, 0);
             proc(0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
