@@ -18,6 +18,7 @@
 #include "nls.h"
 #include "timezones.h"
 #include "nt_io.h"   /* tt_poke */
+#include <algorithm>
 #include <signal.h>
 #include "util/random.h"
 #include "util/rwlock.h"
@@ -533,6 +534,7 @@ static DWORD year_zone_id(const year_offsets &y, time_t now)
  * both in step. */
 static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
 {
+    year = std::clamp(year, 1901, 30827);   /* before: the local time of a town, to the second; after: no SYSTEMTIME has it */
     memset(tz, 0, sizeof *tz);
     year_offsets y; scan_year(year, &y);
     const long *off = y.off; const int64_t *beg = y.beg; const int bi = y.bi, bj = y.bj;
@@ -605,9 +607,9 @@ void tt_host_zone_look(void)
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static bool known; static dev_t dev; static ino_t ino; static time_t mtime; static char env[128];
     const char *e = getenv("TZ"); struct stat st = {};
-    if (!e && stat("/etc/localtime", &st)) return;   /* (just being replaced) */
-    if (!e) e = "";
     tt::ScopedLock l(lock);
+    if (!e && stat("/etc/localtime", &st)) { if (known) return; st = {}; }   /* just being replaced; none at the start: one may come */
+    if (!e) e = "";
     if (known && dev == st.st_dev && ino == st.st_ino && mtime == st.st_mtime && !strncmp(env, e, sizeof env - 1)) return;
     dev = st.st_dev; ino = st.st_ino; mtime = st.st_mtime; snprintf(env, sizeof env, "%s", e);
     if (!known) { known = true; return; }            /* localtime_r reads it with its first call */

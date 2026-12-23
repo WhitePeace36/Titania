@@ -127,8 +127,12 @@ static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
     if (__builtin_expect(!__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE), 0)) {
         tt::ScopedWrLock wl(crt_tz_lock);
         if (!__atomic_load_n(&crt_tz_ready, __ATOMIC_RELAXED)) {
+            extern uint32_t tt_zone_changes;   /* kernel32.cpp */
+            const uint32_t changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
             tz_read_locked();
-            __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_SEQ_CST);
+            /* changed meanwhile: the next conversion reads it again (bug: the old names stayed) */
+            if (__atomic_load_n(&tt_zone_changes, __ATOMIC_SEQ_CST) != changes && !crt_tz_env) __atomic_store_n(&crt_tz_ready, 0, __ATOMIC_RELEASE);
         }
     }
     tt::ScopedRdLock rl(crt_tz_lock);

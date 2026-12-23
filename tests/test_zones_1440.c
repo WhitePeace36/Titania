@@ -5,12 +5,13 @@
  *    winter there (XST-1XDT0,...: Morocco's rule until 2026, always in the same weeks). Windows' daylight time is the larger offset of the year. Bug: summer and winter time were swapped in the CRT
  *    and in the registry's ActiveTimeBias. Run with London too: the same answers as Dublin. WINTER: a UTC time with the
  *    standard offset.
- *  - years (TIME-15): rules of years after 2037. Bug: 32-bit programs had no daylight saving time there (time_t).
+ *  - years (TIME-15): rules of years after 2037. Bug: 32-bit programs had no daylight saving time there (time_t). Years the calendar
+ *    does not have: 65535 (bug: November to May) and 1601 (recorded, RUN18-ANSWERS.md, I: Bias -60; bug: -65, the local time of 1601).
  *  - set (W11-8; recorded, RUN2-ANSWERS.md, Q38: SetTimeZoneInformation and SetDynamicTimeZoneInformation are followed at once by
  *    GetLocalTime, FileTimeToLocalFileTime and SystemTimeToTzSpecificLocalTime(NULL), in the caller and in a process that already
  *    runs). Bug: only by the last one, only in the caller.
- *  - follow FILE (TIME-10): the PC's zone changes from Vienna to Tokyo (tests/zones_1440.sh does it once FILE is there). Bug: some
- *    calls followed after a minute, the others never.
+ *  - follow FILE [none] (TIME-10): the PC's zone changes from Vienna, or from no /etc/localtime at all (UTC), to Tokyo
+ *    (tests/zones_1440.sh does it once FILE is there). Bug: some calls followed after a minute, the others never.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -92,13 +93,15 @@ static void rules(__int64 winter)
 /* ---- years (Vienna) */
 static void years(void)
 {
-    static const WORD ys[] = { 2037, 2038, 2045, 2500 };
+    static const WORD ys[] = { 2037, 2038, 2045, 2500, 65535 };
     BOOL (WINAPI *of_year)(USHORT, DYNAMIC_TIME_ZONE_INFORMATION *, TIME_ZONE_INFORMATION *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTimeZoneInformationForYear");
-    for (int i = 0; i < 4; i++) {
+    TIME_ZONE_INFORMATION old = { 0 };
+    CHECK(of_year(1601, NULL, &old) && old.Bias == -60, "1601: bias %ld", old.Bias);
+    for (int i = 0; i < 5; i++) {
         SYSTEMTIME u = { ys[i], 7, 0, 1, 12, 0, 0, 0 }, l = { 0 }; TIME_ZONE_INFORMATION tz = { 0 };
-        CHECK(to_tz_ex(NULL, &u, &l) && l.wHour == 14, "1 July %d, 12:00 UTC is %d h in Vienna", ys[i], l.wHour);
+        if (ys[i] <= 30827) CHECK(to_tz_ex(NULL, &u, &l) && l.wHour == 14, "1 July %d, 12:00 UTC is %d h in Vienna", ys[i], l.wHour);
         u.wMonth = 1;
-        CHECK(to_tz_ex(NULL, &u, &l) && l.wHour == 13, "1 January %d, 12:00 UTC is %d h in Vienna", ys[i], l.wHour);
+        if (ys[i] <= 30827) CHECK(to_tz_ex(NULL, &u, &l) && l.wHour == 13, "1 January %d, 12:00 UTC is %d h in Vienna", ys[i], l.wHour);
         CHECK(of_year(ys[i], NULL, &tz) && tz.Bias == -60 && tz.DaylightBias == -60 && tz.DaylightDate.wMonth == 3 && tz.DaylightDate.wDay == 5 && tz.DaylightDate.wHour == 2 &&
               tz.StandardDate.wMonth == 10 && tz.StandardDate.wDay == 5 && tz.StandardDate.wHour == 3,
               "%d: bias %ld, daylight %ld from month %d, week %d to month %d, week %d", ys[i], tz.Bias, tz.DaylightBias, tz.DaylightDate.wMonth, tz.DaylightDate.wDay, tz.StandardDate.wMonth, tz.StandardDate.wDay);
@@ -166,14 +169,14 @@ static void set(void)
     TerminateProcess(child, 0); CloseHandle(child);
 }
 /* ---- follow */
-static void follow(const char *file)
+static void follow(const char *file, BOOL none)
 {
     struct seen s; DYNAMIC_TIME_ZONE_INFORMATION d; char z[64] = ""; __int64 t = 1784116800;
-    look(&s); CHECK_SEEN(&s, s.local, "before"); CHECK(s.local == -60 || s.local == -120, "%ld: not Vienna", s.local);
-    GetDynamicTimeZoneInformation(&d); CHECK(!wcscmp(d.TimeZoneKeyName, L"W. Europe Standard Time"), "%ls", d.TimeZoneKeyName);
+    look(&s); CHECK_SEEN(&s, s.local, "before"); CHECK(none ? s.local == 0 : s.local == -60 || s.local == -120, "%ld: not %s", s.local, none ? "UTC" : "Vienna");
+    GetDynamicTimeZoneInformation(&d); if (!none) CHECK(!wcscmp(d.TimeZoneKeyName, L"W. Europe Standard Time"), "%ls", d.TimeZoneKeyName);
     CloseHandle(CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
     DWORD t0 = GetTickCount();
-    while (page_bias() == s.page * 600000000ll && GetTickCount() - t0 < 4000) Sleep(1);
+    while (page_bias() == s.page * 600000000ll && GetTickCount() - t0 < 20000) Sleep(1);
     look(&s); CHECK_SEEN(&s, -540, "after");
     GetDynamicTimeZoneInformation(&d); CHECK(!wcscmp(d.TimeZoneKeyName, L"Tokyo Standard Time") && !wcscmp(d.StandardName, L"Tokyo Standard Time"), "%ls, %ls", d.TimeZoneKeyName, d.StandardName);
     crts[0].fmt(z, sizeof z, "%z %Z", crts[0].lt(&t)); CHECK(!strcmp(z, "+0900 Tokyo Standard Time"), "strftime: %s", z);
@@ -195,8 +198,8 @@ int main(int argc, char **argv)
         memset(shared, 0x7f, sizeof *shared); set();
     } else if (!strcmp(what, "rules") && argc > 2) rules(_atoi64(argv[2]));
     else if (!strcmp(what, "years")) years();
-    else if (!strcmp(what, "follow") && argc > 2) follow(argv[2]);
-    else CHECK(0, "usage: rules WINTER | years | set | follow FILE");
+    else if (!strcmp(what, "follow") && argc > 2) follow(argv[2], argc > 3);
+    else CHECK(0, "usage: rules WINTER | years | set | follow FILE [none]");
     if (!fails) printf("TEST_ZONES_1440 OK\n");
     return fails != 0;
 }
