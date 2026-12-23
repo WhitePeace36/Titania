@@ -3,7 +3,8 @@
  * on them: the exception reaches the program (it used to end the process, when one of Titania's locks was held), no
  * lock and no "in progress" mark stays behind (a second thread still gets through), and Pause or Stop wins over an
  * IMediaControl::Run that is still cueing or starting its filters. A call that waits for another thread answers the
- * messages which the program's object on that thread sends to a window of the waiting thread.
+ * messages which the program's object on that thread sends to a window of the waiting thread. The audio renderer's
+ * clock never runs backwards or stands, and an MFPlay callback arrives on the thread that made the player.
  *
  * "wave_1440_media_lock_faults.exe <part>" runs one part only.
  */
@@ -21,6 +22,8 @@
 #include <mfidl.h>
 #include <mferror.h>
 #include <mfreadwrite.h>
+#include <mfplay.h>
+#include <mfmediaengine.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
@@ -2238,6 +2241,378 @@ static void part_pin_connect_raises(void)
     dmo_close(&t);
 }
 
+/* ---- waits of other calls, and what is left after the last Release ---- */
+typedef HRESULT (WINAPI *mfp_create_t)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS, IMFPMediaPlayerCallback *, HWND, IMFPMediaPlayer **);
+static mfp_create_t mfp_create(void) { return (mfp_create_t)(void *)GetProcAddress(LoadLibraryA("mfplay.dll"), "MFPCreateMediaPlayer"); }
+/* counts its events by thread; `act` is what it does in the next one */
+typedef struct { IMFPMediaPlayerCallback c; volatile LONG refs, events, elsewhere; DWORD thread; IMFPMediaPlayer *act_on; void (*act)(IMFPMediaPlayer *); DWORD_PTR last; } PlayCb;
+static HRESULT WINAPI pc_qi(IMFPMediaPlayerCallback *c, REFIID iid, void **out)
+{
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IMFPMediaPlayerCallback)) { *out = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&((PlayCb *)c)->refs);
+    *out = c;
+    return S_OK;
+}
+static ULONG WINAPI pc_addref(IMFPMediaPlayerCallback *c) { return InterlockedIncrement(&((PlayCb *)c)->refs); }
+static ULONG WINAPI pc_release(IMFPMediaPlayerCallback *c) { return InterlockedDecrement(&((PlayCb *)c)->refs); }
+static void WINAPI pc_event(IMFPMediaPlayerCallback *c, MFP_EVENT_HEADER *e)
+{
+    PlayCb *p = (PlayCb *)c;
+    if (p->thread && GetCurrentThreadId() != p->thread) InterlockedIncrement(&p->elsewhere);
+    if (e->eEventType == MFP_EVENT_TYPE_MEDIAITEM_CREATED) {
+        DWORD_PTR user = MFP_GET_MEDIAITEM_CREATED_EVENT(e)->dwUserData;
+        CHECK(!p->last || user == p->last + 1, "item %Iu created after %Iu", user, p->last);
+        p->last = user;
+    }
+    void (*act)(IMFPMediaPlayer *) = p->act;
+    p->act = NULL;
+    if (act) act(p->act_on);
+    send_once();
+    InterlockedIncrement(&p->events);
+}
+static IMFPMediaPlayerCallbackVtbl g_pc_vtbl = { pc_qi, pc_addref, pc_release, pc_event };
+/* an asynchronous item: its event always comes (the file does not exist) */
+static HRESULT play_item(IMFPMediaPlayer *p, DWORD_PTR user) { return IMFPMediaPlayer_CreateMediaItemFromURL(p, L"Z:\\no\\such\\file.wav", FALSE, user, NULL); }
+static HRESULT play_event(void *p) { return play_item((IMFPMediaPlayer *)p, 1); }
+static HRESULT play_shutdown(void *p) { return IMFPMediaPlayer_Shutdown((IMFPMediaPlayer *)p); }
+/* Shutdown while a callback sends a message to that thread */
+static void part_mfplay_window(void)
+{
+    static PlayCb cb[2];
+    for (int i = 0; i < 2; i++) {
+        IMFPMediaPlayer *p = NULL;
+        cb[i].c.lpVtbl = &g_pc_vtbl;
+        HRESULT hr = mfp_create()(NULL, FALSE, i ? MFP_OPTION_FREE_THREADED_CALLBACK : MFP_OPTION_NONE, &cb[i].c, NULL, &p);
+        CHECK(hr == S_OK && p, "MFPCreateMediaPlayer %#lx", hr);
+        if (!p) return;
+        ANSWERED(play_event, p, play_shutdown, p);
+    }
+}
+static BOOL pump(PlayCb *cb, LONG events)
+{
+    for (ULONGLONG t0 = GetTickCount64(); cb->events < events; Sleep(1)) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        if (GetTickCount64() - t0 > 10000) return FALSE;
+    }
+    return TRUE;
+}
+static void act_shutdown(IMFPMediaPlayer *p) { HRESULT hr = IMFPMediaPlayer_Shutdown(p); CHECK(hr == S_OK, "Shutdown in the callback %#lx", hr); }
+static void act_release(IMFPMediaPlayer *p) { IMFPMediaPlayer_Release(p); }
+static HRESULT mfplay_sta(void *arg)
+{
+    static PlayCb cb;
+    IMFPMediaPlayer *p = NULL;
+    MSG m;
+    (void)arg;
+    CoUninitialize();
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    CHECK(hr == S_OK, "CoInitializeEx %#lx", hr);
+    /* the events come through this thread's message loop, in order, on this thread */
+    cb.c.lpVtbl = &g_pc_vtbl;
+    cb.thread = GetCurrentThreadId();
+    hr = mfp_create()(NULL, FALSE, MFP_OPTION_NONE, &cb.c, NULL, &p);
+    CHECK(hr == S_OK && p, "MFPCreateMediaPlayer %#lx", hr);
+    if (!p) return E_FAIL;
+    for (int i = 1; i <= 5; i++) CHECK((hr = play_item(p, i)) == S_OK, "CreateMediaItemFromURL %#lx", hr);
+    Sleep(100);
+    CHECK(!cb.events, "%ld events without a message loop", cb.events);
+    CHECK(pump(&cb, 5), "%ld events, not 5", cb.events);
+    /* Shutdown throws away what is still on its way */
+    for (int i = 0; i < 3; i++) play_item(p, 6 + i);
+    Sleep(50);
+    CHECK((hr = IMFPMediaPlayer_Shutdown(p)) == S_OK, "Shutdown %#lx", hr);
+    CHECK(!cb.refs, "%ld references to the callback after Shutdown", cb.refs);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    CHECK(cb.events == 5, "%ld events after Shutdown", cb.events - 5);
+    IMFPMediaPlayer_Release(p);
+    /* Shutdown and the last Release inside a callback, and the last Release with a message on its way */
+    for (int i = 0; i < 3; i++) {
+        cb.events = cb.last = 0;
+        CHECK((hr = mfp_create()(NULL, FALSE, MFP_OPTION_NONE, &cb.c, NULL, &p)) == S_OK, "MFPCreateMediaPlayer %#lx", hr);
+        cb.act_on = p;
+        cb.act = i == 0 ? act_shutdown : i == 1 ? act_release : NULL;
+        play_item(p, 1);
+        play_item(p, 2);
+        if (i < 2) CHECK(pump(&cb, 1), "no event");
+        if (i != 1) IMFPMediaPlayer_Release(p);
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        CHECK(cb.events == (i < 2) && !cb.refs, "case %d: %ld events, %ld references", i, cb.events, cb.refs);
+    }
+    /* the free-threaded option: no message loop */
+    cb = (PlayCb){ .c.lpVtbl = &g_pc_vtbl };
+    CHECK((hr = mfp_create()(NULL, FALSE, MFP_OPTION_FREE_THREADED_CALLBACK, &cb.c, NULL, &p)) == S_OK, "MFPCreateMediaPlayer %#lx", hr);
+    play_item(p, 1);
+    for (int i = 0; i < 1000 && !cb.events; i++) Sleep(10);
+    CHECK(cb.events == 1, "no event for a free-threaded callback");
+    IMFPMediaPlayer_Release(p);
+    CHECK(!cb.elsewhere, "%ld events on other threads", cb.elsewhere);
+    /* the caller goes on with this player after the end of this thread */
+    static PlayCb gone;
+    gone.c.lpVtbl = &g_pc_vtbl;
+    gone.thread = GetCurrentThreadId();
+    CHECK((hr = mfp_create()(NULL, FALSE, MFP_OPTION_NONE, &gone.c, NULL, (IMFPMediaPlayer **)arg)) == S_OK, "MFPCreateMediaPlayer %#lx", hr);
+    gone.act_on = NULL;
+    CoUninitialize();
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    return gone.elsewhere;
+}
+static HRESULT play_item_release(void *p)
+{
+    HRESULT hr = play_event(p);
+    Sleep(50);
+    IMFPMediaPlayer_Release((IMFPMediaPlayer *)p);
+    return hr;
+}
+/* without MFP_OPTION_FREE_THREADED_CALLBACK the creating thread gets the events (documented, not recorded) */
+static void part_mfplay_sta(void)
+{
+    static IMFPMediaPlayer *p;
+    HANDLE h;
+    static Other o = { mfplay_sta, &p, E_FAIL };
+    h = CreateThread(NULL, 0, other_main, &o, 0, NULL);
+    CHECK(WaitForSingleObject(h, 30000) == WAIT_OBJECT_0, "the thread hangs");
+    CloseHandle(h);
+    HRESULT hr = E_FAIL;
+    if (p) CHECK(other_thread(play_item_release, p, &hr) && hr == S_OK, "a player whose thread has ended: %#lx", hr);
+}
+
+/* the media engine */
+typedef struct { IMFMediaEngineNotify n; volatile LONG refs; } EngineCb;
+static HRESULT WINAPI ec_qi(IMFMediaEngineNotify *c, REFIID iid, void **out)
+{
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IMFMediaEngineNotify)) { *out = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&((EngineCb *)c)->refs);
+    *out = c;
+    return S_OK;
+}
+static ULONG WINAPI ec_addref(IMFMediaEngineNotify *c) { return InterlockedIncrement(&((EngineCb *)c)->refs); }
+static ULONG WINAPI ec_release(IMFMediaEngineNotify *c) { return InterlockedDecrement(&((EngineCb *)c)->refs); }
+static HRESULT WINAPI ec_event(IMFMediaEngineNotify *c, DWORD e, DWORD_PTR a, DWORD b) { (void)c; (void)e; (void)a; (void)b; send_once(); return S_OK; }
+static IMFMediaEngineNotifyVtbl g_ec_vtbl = { ec_qi, ec_addref, ec_release, ec_event };
+static IMFMediaEngine *make_engine(EngineCb *cb)
+{
+    IMFMediaEngineClassFactory *f = NULL;
+    IMFAttributes *a = NULL;
+    IMFMediaEngine *e = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IMFMediaEngineClassFactory, (void **)&f);
+    if (!f) { CHECK(FALSE, "class factory %#lx", hr); return NULL; }
+    MFCreateAttributes(&a, 1);
+    IMFAttributes_SetUnknown(a, &MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)&cb->n);
+    hr = IMFMediaEngineClassFactory_CreateInstance(f, MF_MEDIA_ENGINE_AUDIOONLY, a, &e);
+    if (hr != S_OK) CHECK(FALSE, "CreateInstance %#lx", hr);
+    IMFAttributes_Release(a);
+    IMFMediaEngineClassFactory_Release(f);
+    return e;
+}
+static HRESULT engine_event(void *e) { return IMFMediaEngine_SetVolume((IMFMediaEngine *)e, 0.5); }   /* VOLUMECHANGE */
+static HRESULT engine_shutdown(void *e) { return IMFMediaEngine_Shutdown((IMFMediaEngine *)e); }
+static HRESULT engine_release(void *e) { return IMFMediaEngine_Release((IMFMediaEngine *)e); }
+static void part_engine_window(void)
+{
+    static EngineCb cb[2] = { { { &g_ec_vtbl }, 0 }, { { &g_ec_vtbl }, 0 } };
+    for (int i = 0; i < 2; i++) {
+        IMFMediaEngine *e = make_engine(&cb[i]);
+        if (e) ANSWERED(engine_event, e, i ? engine_release : engine_shutdown, e);
+    }
+}
+static void part_engine_last_release(void)
+{
+    static EngineCb cb = { { &g_ec_vtbl }, 0 };
+    int late = 0;
+    DWORD_PTR all, sys;
+    GetProcessAffinityMask(GetCurrentProcess(), &all, &sys);
+    SetProcessAffinityMask(GetCurrentProcess(), all & -all);   /* one processor: this thread often runs before the engine's has ended */
+    for (int i = 0; i < 1000; i++) {
+        IMFMediaEngine *e = make_engine(&cb);
+        if (!e) return;
+        if (i & 1) IMFMediaEngine_Shutdown(e);
+        IMFMediaEngine_Release(e);
+        if (cb.refs) { late++; Sleep(1); }
+    }
+    SetProcessAffinityMask(GetCurrentProcess(), all);
+    CHECK(!late, "%d of 1000 engines lived on after their last Release", late);
+}
+
+/* an event queue: GetEvent answers no sent messages while it waits (run14 sweep151
+ * q1440.answer.IMFMediaEventQueue_GetEvent.{MTA,STA}, x64 = x86) */
+static const GUID g_no_guid;
+static HRESULT queue_event(void *q)
+{
+    DWORD_PTR r;
+    SetEvent(g_sending);
+    if (SendMessageTimeoutW(g_hwnd, WM_APP, 0, 0, SMTO_NORMAL, 300, &r)) InterlockedIncrement(&g_answered);
+    return IMFMediaEventQueue_QueueEventParamVar((IMFMediaEventQueue *)q, MEUnknown, &g_no_guid, S_OK, NULL);
+}
+static HRESULT queue_get(void *q)
+{
+    IMFMediaEvent *e = NULL;
+    HRESULT hr = IMFMediaEventQueue_GetEvent((IMFMediaEventQueue *)q, 0, &e);
+    if (e) IMFMediaEvent_Release(e);
+    return hr;
+}
+static void part_event_queue_window(void)
+{
+    static Answer a;
+    IMFMediaEventQueue *q = NULL;
+    HRESULT hr;
+    MFCreateEventQueue(&q);
+    a = (Answer){ queue_event, q, queue_get, q, E_FAIL, FALSE, FALSE };
+    CHECK(other_thread(answer_wait, &a, &hr) && hr == S_OK && a.sent && a.op_back, "GetEvent does not come back with the event");
+    CHECK(!g_answered, "GetEvent answered a sent message");
+}
+
+/* the picture in a smaller window: lines are left out, not ANDed into the next */
+static void part_render_small(void)
+{
+    static BYTE data[W * H * 4];
+    static LONG image[sizeof(BITMAPINFOHEADER) / 4 + W * H];
+    Sample s = { { &g_smp_vtbl }, data, sizeof data, FALSE, 0, FALSE };
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) ((DWORD *)data)[y * W + x] = y & 1 ? 0xFF0000 : 0x00FFFF;
+    IBaseFilter *f = make_filter(&CLSID_VideoRenderer);
+    IPin *in = first_pin(f);
+    IMemInputPin *mem = NULL;
+    IVideoWindow *vw = NULL;
+    IBasicVideo *bv = NULL;
+    HRESULT hr;
+    CHECK((hr = connect_video(in)) == S_OK, "ReceiveConnection %#lx", hr);
+    IPin_QueryInterface(in, &IID_IMemInputPin, (void **)&mem);
+    IBaseFilter_QueryInterface(f, &IID_IVideoWindow, (void **)&vw);
+    IBaseFilter_QueryInterface(f, &IID_IBasicVideo, (void **)&bv);
+    IVideoWindow_put_Caption(vw, (BSTR)L"tt1440small");
+    HWND h = FindWindowW(NULL, L"tt1440small");
+    CHECK(h != NULL, "no window");
+    IBasicVideo_SetDestinationPosition(bv, 0, 0, W, H / 2);
+    IBaseFilter_Run(f, 0);
+    CHECK((hr = IMemInputPin_Receive(mem, &s.s)) == S_OK, "Receive %#lx", hr);
+    HDC dc = GetDC(h);
+    int whole = 0;
+    for (int y = 0; y < H / 2; y++) { COLORREF c = GetPixel(dc, 5, y); whole += c == RGB(255, 0, 0) || c == RGB(0, 255, 255); }
+    CHECK(whole == H / 2, "%d of %d lines have a color of the picture, the first is %#lx", whole, H / 2, GetPixel(dc, 5, 0));
+    ReleaseDC(h, dc);
+    /* the picture as it came, bottom-up */
+    IBaseFilter_Pause(f);
+    LONG size = sizeof image;
+    CHECK((hr = IBasicVideo_GetCurrentImage(bv, &size, image)) == S_OK && size == sizeof image, "GetCurrentImage %#lx, %ld bytes", hr, size);
+    CHECK(((BITMAPINFOHEADER *)image)->biHeight == H && !memcmp((BYTE *)image + sizeof(BITMAPINFOHEADER), data, sizeof data), "another picture");
+    IBaseFilter_Stop(f);
+    IVideoWindow_Release(vw);
+    IBasicVideo_Release(bv);
+    IMemInputPin_Release(mem);
+    IPin_Release(in);
+    IBaseFilter_Release(f);
+}
+
+/* the same for the Media Foundation video renderer */
+static void part_mf_render_small(void)
+{
+    WNDCLASSW wc = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"tt1440video" };
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP | WS_VISIBLE, 0, 0, 64, 32, NULL, NULL, NULL, NULL);
+    IMFActivate *act = NULL;
+    IMFMediaSink *sink = NULL;
+    IMFStreamSink *ss = NULL;
+    IMFMediaTypeHandler *th = NULL;
+    IMFMediaType *t = NULL;
+    IMFPresentationClock *clock = NULL;
+    IMFPresentationTimeSource *ts = NULL;
+    IMFVideoDisplayControl *vdc = NULL;
+    IMFSample *smp = make_sample(64 * 64 * 4);
+    IMFMediaBuffer *b = NULL;
+    DWORD *p = NULL;
+    MFCreateVideoRendererActivate(h, &act);
+    HRESULT hr = IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink);
+    CHECK(hr == S_OK && sink, "ActivateObject %#lx", hr);
+    if (!sink) return;
+    IMFSample_GetBufferByIndex(smp, 0, &b);
+    IMFMediaBuffer_Lock(b, (BYTE **)&p, NULL, NULL);
+    for (int i = 0; i < 64 * 64; i++) p[i] = i / 64 & 1 ? 0xFF0000 : 0x00FFFF;
+    IMFMediaBuffer_Unlock(b);
+    MFCreateMediaType(&t);
+    IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+    IMFMediaType_SetUINT64(t, &MF_MT_FRAME_SIZE, 64ull << 32 | 64);
+    IMFMediaType_SetUINT32(t, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss);
+    IMFStreamSink_GetMediaTypeHandler(ss, &th);
+    CHECK((hr = IMFMediaTypeHandler_SetCurrentMediaType(th, t)) == S_OK, "SetCurrentMediaType %#lx", hr);
+    MFGetService((IUnknown *)sink, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, (void **)&vdc);
+    CHECK(vdc != NULL, "no IMFVideoDisplayControl");
+    if (vdc) { IMFVideoDisplayControl_SetAspectRatioMode(vdc, MFVideoARMode_None); IMFVideoDisplayControl_Release(vdc); }
+    MFCreatePresentationClock(&clock);
+    MFCreateSystemTimeSource(&ts);
+    IMFPresentationClock_SetTimeSource(clock, ts);
+    IMFMediaSink_SetPresentationClock(sink, clock);
+    IMFPresentationClock_Start(clock, 0);
+    HDC dc = GetDC(h);
+    PatBlt(dc, 0, 0, 64, 32, WHITENESS);
+    CHECK((hr = IMFStreamSink_ProcessSample(ss, smp)) == S_OK, "ProcessSample %#lx", hr);
+    for (int i = 0; i < 300 && GetPixel(dc, 5, 31) == RGB(255, 255, 255); i++) Sleep(10);
+    int whole = 0;
+    for (int y = 0; y < 32; y++) { COLORREF c = GetPixel(dc, 5, y); whole += c == RGB(255, 0, 0) || c == RGB(0, 255, 255); }
+    CHECK(whole == 32, "%d of 32 lines have a color of the picture, the first is %#lx", whole, GetPixel(dc, 5, 0));
+    ReleaseDC(h, dc);
+    IMFMediaSink_Shutdown(sink);
+    DestroyWindow(h);
+}
+
+/* the renderer's clock never runs backwards or stands: another rate plays past the audio written so far */
+static LONGLONG audio_time(void)
+{
+    LONGLONG t = -1;
+    HRESULT hr = IMFPresentationClock_GetTime(g_audio.clock, &t);
+    CHECK(hr == S_OK, "GetTime %#lx", hr);
+    return t / 10000;
+}
+static void part_audio_rate(void)
+{
+    static Silence a, b;
+    for (int paused = 0; paused < 2; paused++) {
+        IMFRateControl *rc = NULL;
+        if (audio_open() && IMFPresentationClock_QueryInterface(g_audio.clock, &IID_IMFRateControl, (void **)&rc) == S_OK) {
+            HRESULT hr;
+            IMFPresentationClock_Start(g_audio.clock, 0);
+            audio_sample(&a, 0, 100);
+            Sleep(50);
+            CHECK((hr = IMFRateControl_SetRate(rc, FALSE, 2.0f)) == S_OK, "SetRate(2) %#lx", hr);
+            Sleep(300);
+            if (paused) IMFPresentationClock_Pause(g_audio.clock);
+            LONGLONG t1 = audio_time();
+            CHECK(t1 >= 500, "%lld ms after 300 ms at rate 2", t1);
+            CHECK((hr = IMFRateControl_SetRate(rc, FALSE, 1.0f)) == S_OK, "SetRate(1) %#lx", hr);
+            if (paused) IMFPresentationClock_Start(g_audio.clock, 0x7fffffffffffffffLL);
+            LONGLONG t2 = audio_time();
+            CHECK(t2 >= t1, "back at rate 1%s: the clock goes from %lld to %lld ms", paused ? " in a pause" : "", t1, t2);
+            /* audio in the future: the clock gets there */
+            audio_sample(&b, (int)t2 + 300, 100);
+            for (int i = 0; i < 300 && audio_time() < t2 + 300; i++) Sleep(10);
+            LONGLONG t3 = audio_time();
+            CHECK(t3 >= t2 + 300, "the clock stands at %lld ms", t3);
+        } else CHECK(FALSE, "no rate control");
+        if (rc) IMFRateControl_Release(rc);
+        audio_close();
+    }
+}
+/* no audio at all for 300 ms, at the start and later: the clock waits for it, and the sound that starts then is heard to
+ * its end (inferred: not recorded on Windows) */
+static void part_audio_late(void)
+{
+    static Silence a, b;
+    for (int later = 0; later < 2; later++) {
+        if (audio_open()) {
+            ULONGLONG t0 = GetTickCount64();
+            IMFPresentationClock_Start(g_audio.clock, 0);
+            if (later) audio_sample(&a, 0, 100);
+            Sleep(later ? 400 : 300);
+            LONGLONG t = audio_time();
+            CHECK(t <= 100, "the clock is at %lld ms without audio", t);
+            audio_sample(&b, later ? 100 : 0, 500);
+            audio_marker(t0, later ? 880 : 780);
+        }
+        audio_close();
+    }
+}
+
 static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
@@ -2248,6 +2623,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
     P(sink_last_release), P(clock_last_release), P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises),
+    P(mfplay_window), P(mfplay_sta), P(engine_window), P(engine_last_release), P(event_queue_window), P(render_small), P(mf_render_small), P(audio_rate), P(audio_late),
 };
 
 int main(int argc, char **argv)

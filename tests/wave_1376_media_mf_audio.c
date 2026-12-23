@@ -153,7 +153,8 @@ static void test_mmdevapi_toctou(void)
     CHECK(fn != NULL, "ActivateAudioInterfaceAsync export");
     if (!fn) return;
 
-    TestActHandler h = { g_act_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL) };
+    static TestActHandler h;   /* the activation may still release it after its answer */
+    h = (TestActHandler){ g_act_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL) };
     BYTE blob_data[16] = { 1, 2, 3, 4 };
     PROPVARIANT pv;
     memset(&pv, 0, sizeof(pv));
