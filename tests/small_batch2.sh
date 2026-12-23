@@ -45,5 +45,6 @@ sleep 0.2
 "$T" $E kmt-held >"$P/k.txt" 2>&1 || { cat "$P/k.txt"; fail "a D3DKMT record while its lock is held: exit code $?"; }
 kill -0 $H 2>/dev/null || { cat "$P/k.txt"; fail "a D3DKMT record waited for the lock of a stopped process"; }
 pkill -P $H; wait $H 2>/dev/null
+hosts_end   # (they would write into the removed prefix)
 [ $fails = 0 ] && echo "SMALL BATCH2 SH OK"
 [ $fails = 0 ]
