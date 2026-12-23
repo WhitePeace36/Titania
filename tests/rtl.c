@@ -1481,6 +1481,7 @@ static void test_env(void)
 static void *export_target(void *p)
 {
     if (!p) return NULL;
+    if (!memcmp(p, "\x66\x90\xCC\xC3\xCC\xCC\xCC\xCC\xCC\xCC", 10)) return p;   /* kernelbase!DebugBreak: the bytes from +2 on as recorded (p29_sweep282 q1440.patched.*.nothing_changed) */
 #ifdef _WIN64
     /* On x86-64 every base-DLL export resolves to in-image code (syscall stub, k32/nt body,
      * 24-byte hook-safe prologue + E8 rel32 / FF 25 disp32 thunk, or CC C3 Dbg*BreakPoint): GetProcAddress
