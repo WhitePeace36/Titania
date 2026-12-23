@@ -883,7 +883,6 @@ DWORD store_free(store *s)
 typedef LONG (WINAPI *reg_create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
 typedef LONG (WINAPI *reg_open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *reg_close_t)(HANDLE);
-typedef LONG (WINAPI *reg_enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
 typedef LONG (WINAPI *reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *reg_set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *reg_delete_tree_t)(HANDLE, const WCHAR *);
@@ -2623,14 +2622,13 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     std::vector<std::string> names = { "MY", "Root", "Trust", "CA", "TrustedPublisher", "Disallowed", "AuthRoot", "TrustedPeople" };
     HANDLE k = nullptr;
     std::vector<WCHAR> base = u2w(std::string(loc_path(loc)).substr(0, strlen(loc_path(loc)) - 1));
-    if (!api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), base.data(), 0, 0x20019, &k)) {
-        for (DWORD i = 0;; i++) {
-            WCHAR n[256]; DWORD nl = 256;
-            if (api<reg_enum_t>("advapi32", "RegEnumKeyExW")(k, i, n, &nl, nullptr, nullptr, nullptr, nullptr)) break;
-            std::string s = w2u(n), c = canon_name(s);
-            if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(s);
-        }
-        api<reg_close_t>("advapi32", "RegCloseKey")(k);
+    std::vector<std::u16string> keys;
+    LONG e = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), base.data(), 0, 0x20019, &k);
+    if (!e) { e = tt_reg_list_keys(k, keys); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
+    if (e && !tt_reg_gone(e)) return fail((DWORD)e);
+    for (auto &n : keys) {
+        std::string s = w2u((const WCHAR *)n.c_str()), c = canon_name(s);
+        if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(s);
     }
     struct { DWORD cbSize; const WCHAR *pwszLocalizedName; } info = { sizeof info, nullptr };
     for (auto &n : names) {

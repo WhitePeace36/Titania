@@ -5,6 +5,7 @@
 #include "crypt_int.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/reg_list.h"
 #include "util/reg_set.h"
 #include <algorithm>
 #include <climits>
@@ -140,37 +141,26 @@ HANDLE keyid_reg_root(DWORD loc)
 bool keyid_load_subkey_locked(HANDLE root, const keyid_name &k)
 {
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *rv_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *cl_t)(HANDLE);
     auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
-    auto renumv = api<rv_t>("advapi32", "RegEnumValueW");
     auto rclose = api<cl_t>("advapi32", "RegCloseKey");
-    if (!ropen || !renumv || !rclose) return false;
+    if (!ropen || !rclose) return false;
     std::vector<WCHAR> wsub = u2w("Software\\Microsoft\\SystemCertificates\\Keys\\" + k.second);
     HANDLE hk = nullptr;
     if (ropen(root, wsub.data(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return false;
     std::vector<keyid_prop> props;
-    for (DWORD i = 0; ; i++) {
-        WCHAR vname[64] = {};
-        DWORD vlen = 64, type = 0, dlen = 0;
-        LONG r = renumv(hk, i, vname, &vlen, nullptr, &type, nullptr, &dlen);
-        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
-        vname[vlen < 64 ? vlen : 63] = 0;
-        std::string nm = w2u(vname);
+    std::vector<tt_reg_item> values;
+    LONG r = tt_reg_list_values(hk, values);
+    rclose(hk);
+    if (r) return false;
+    for (auto &v : values) {
+        std::string nm = w2u((const WCHAR *)v.name.c_str());
         if (nm.compare(0, 5, "Prop_") != 0 || nm.size() == 5) continue;
         char *ep = nullptr;
         unsigned long pid = strtoul(nm.c_str() + 5, &ep, 10);
         if (!ep || *ep) continue;
-        std::vector<BYTE> data(dlen);
-        vlen = 64;
-        if (dlen > 0) {
-            r = renumv(hk, i, vname, &vlen, nullptr, &type, data.data(), &dlen);
-            if (r != 0) continue;
-            data.resize(dlen);
-        }
-        props.push_back({ (DWORD)pid, std::move(data) });
+        props.push_back({ (DWORD)pid, std::move(v.data) });
     }
-    rclose(hk);
     g_keyids[k] = std::move(props);
     return true;
 }
@@ -182,28 +172,24 @@ void keyid_load_one_locked(const keyid_name &k)
 void keyid_load_all_locked(DWORD loc)
 {
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *rk_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, FT *);
     typedef LONG (WINAPI *cl_t)(HANDLE);
     auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
-    auto renumk = api<rk_t>("advapi32", "RegEnumKeyExW");
     auto rclose = api<cl_t>("advapi32", "RegCloseKey");
-    if (!ropen || !renumk || !rclose) return;
+    if (!ropen || !rclose) return;
     HANDLE root = keyid_reg_root(loc);
     std::vector<WCHAR> wbase = u2w("Software\\Microsoft\\SystemCertificates\\Keys");
     HANDLE hk = nullptr;
     if (ropen(root, wbase.data(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return;
-    for (DWORD i = 0; ; i++) {
-        WCHAR kname[260] = {};
-        DWORD klen = 260;
-        if (renumk(hk, i, kname, &klen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        kname[klen < 260 ? klen : 259] = 0;
-        std::string hex = w2u(kname);
+    std::vector<std::u16string> names;
+    tt_reg_list_keys(hk, names);
+    rclose(hk);
+    for (auto &n : names) {
+        std::string hex = w2u((const WCHAR *)n.c_str());
         if (hex.empty() || (hex.size() & 1)) continue;
         for (char &ch : hex) if (ch >= 'a' && ch <= 'f') ch = (char)(ch - 'a' + 'A');
         keyid_name k{ loc, hex };
         if (g_keyids.find(k) == g_keyids.end()) keyid_load_subkey_locked(root, k);
     }
-    rclose(hk);
 }
 
 /* ---- LRU Cache ---- */
@@ -479,25 +465,24 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
     }
 
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *re_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
     auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
-    auto renum = api<re_t>("advapi32", "RegEnumKeyExW");
     auto rquery = api<rq_t>("advapi32", "RegQueryValueExW");
     auto rclose = api<rc_t>("advapi32", "RegCloseKey");
-    if (ropen && renum && rclose) {
+    if (ropen && rclose) {
         std::vector<WCHAR> wphys = u2w(sub + "\\PhysicalStores");
         HANDLE hk = nullptr;
-        if (ropen(root, wphys.data(), 0, 0x20019, &hk) == 0 && hk) {
-            for (DWORD i = 0;; i++) {
-                WCHAR nm[256] = {};
-                DWORD nl = 256;
-                if (renum(hk, i, nm, &nl, nullptr, nullptr, nullptr, nullptr) != 0) break;
+        std::vector<std::u16string> names;
+        LONG e = ropen(root, wphys.data(), 0, 0x20019, &hk);
+        if (!e) e = tt_reg_list_keys(hk, names);
+        if (e && !tt_reg_gone(e)) { if (hk) rclose(hk); return fail((DWORD)e); }
+        if (hk) {
+            for (auto &n : names) {
+                const WCHAR *nm = (const WCHAR *)n.c_str();
                 if (!wicmp(nm, (const WCHAR *)u".Default")) continue;
                 phys_rec r{};
-                r.name.assign(nm, nm + nl + 1);
-                r.name.back() = 0;
+                r.name.assign(nm, nm + n.size() + 1);
                 r.info.cbSize = sizeof(r.info);
                 r.info.pszOpenStoreProvider = (const char *)13;
                 HANDLE sk = nullptr;
