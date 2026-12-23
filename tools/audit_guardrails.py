@@ -339,7 +339,64 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetRawInputBuffer",
         "tt_GetRawInputData",
     ),
+    "msvcrt.o": (
+        "tt_memcmp",
+        "tt_memchr",
+        "tt_m_floor",
+        "tt_m_floorf",
+        "tt_m_ceil",
+        "tt_m_ceilf",
+        "tt_m_trunc",
+        "tt_m_truncf",
+        "tt_m_round",
+        "tt_m_roundf",
+        "tt_m_nearbyint",
+        "tt_m_nearbyintf",
+        "tt_m_rint",
+        "tt_m_rintf",
+        "ucrt_m_floor",
+        "ucrt_m_floorf",
+        "ucrt_m_ceil",
+        "ucrt_m_ceilf",
+        "ucrt_m_fabs",
+        "tt_m_sqrt",
+        "tt_m_sqrtf",
+        "tt_m_fabs",
+        "tt_m_fabsf",
+        "tt_m_copysign",
+        "tt_m_copysignf",
+        "tt_m_fmin",
+        "tt_m_fminf",
+        "tt_m_fmax",
+        "tt_m_fmaxf",
+    ),
+    "msvcrt_str.o": (
+        "tt_strlen",
+        "tt_strnlen",
+        "tt_strchr",
+        "tt_strrchr",
+        "tt_strcmp",
+        "tt_strncmp",
+        "tt_crt_wcslen",
+        "tt_wcsnlen",
+        "tt_wcscmp",
+        "tt_wcsncmp",
+        "tt_wcschr",
+        "tt_wcsrchr",
+        "tt__wcsicmp",
+        "tt__wcsnicmp",
+        "ucrt_strncmp",
+    ),
 }
+
+# Of these, the ones that must look at 16 bytes at a time (util/page_scan.h): their code has a pmovmskb. One character
+# per step cost 4 to 5 times the instructions (HOT-5).
+VECTOR_ENFORCED: Dict[str, Tuple[str, ...]] = {
+    "msvcrt.o": ("tt_memcmp", "tt_memchr"),
+    "msvcrt_str.o": XMM_ENFORCED["msvcrt_str.o"],
+}
+# check 1 goes through XMM_ENFORCED: a name that is only here would pass unseen
+assert all(set(names) <= set(XMM_ENFORCED.get(obj, ())) for obj, names in VECTOR_ENFORCED.items()), "VECTOR_ENFORCED has names XMM_ENFORCED does not"
 
 # Known pending hot-path symbols that currently spill XMM6-15 or emit a stack
 # canary on main. Reported under --strict; move each symbol into XMM_ENFORCED
@@ -644,14 +701,15 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             continue
         disassembled_objs += 1
 
-        # Parse .text functions -> (xmm_spill_count, has_stack_chk)
+        # Parse .text functions -> (xmm_spill_count, has_stack_chk, has_pmovmskb)
         # Also track standalone TT_COLD_FN functions in .text.unlikely (excluding .cold fragments)
-        sym_stats: Dict[str, Tuple[int, bool]] = {}
-        cold_sym_stats: Dict[str, Tuple[int, bool]] = {}
+        sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
+        cold_sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
         cur_sym: Optional[str] = None
         cur_sec = ""
         spills = 0
         has_chk = False
+        has_vec = False
 
         def _flush():
             if cur_sym is None or cur_sym.startswith(".L"):
@@ -662,13 +720,13 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = sym_stats.get(canon)
-                sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
+                sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
             elif cur_sec == ".text.unlikely" or cur_sec.startswith(".text.unlikely."):
                 if ".cold" in cur_sym or ".part" in cur_sym:
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = cold_sym_stats.get(canon)
-                cold_sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
+                cold_sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
 
         for line in proc.stdout.splitlines():
             if line.startswith("Disassembly of section "):
@@ -682,6 +740,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 cur_sym = m.group(1)
                 spills = 0
                 has_chk = False
+                has_vec = False
                 continue
             if cur_sym is None:
                 continue
@@ -689,9 +748,11 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 spills += 1
             if "__stack_chk_fail" in line:
                 has_chk = True
+            if "pmovmskb" in line:
+                has_vec = True
         _flush()
 
-        def _lookup(target: str) -> Optional[Tuple[int, bool]]:
+        def _lookup(target: str) -> Optional[Tuple[int, bool, bool]]:
             for tbl in (sym_stats, cold_sym_stats):
                 if target in tbl:
                     return tbl[target]
@@ -716,7 +777,15 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                         message=f"enforced hot symbol `{sym}` not found in `{rel_obj}` (renamed, moved, or cloned?)",
                     ))
                 continue
-            n_spills, chk = st
+            n_spills, chk, vec = st
+            if not vec and sym in VECTOR_ENFORCED.get(obj_name, ()):
+                findings.append(Finding(
+                    check="xmm-spills-and-canary",
+                    path=rel_obj,
+                    line=0,
+                    key=f"{obj_name}:{sym}:vector",
+                    message=f"hot WINAPI symbol `{sym}` goes one character at a time (no pmovmskb)",
+                ))
             if n_spills > 0 or chk:
                 parts = []
                 if n_spills > 0:
@@ -740,7 +809,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 if not allow_missing:
                     notes.append(f"xmm-spills-and-canary: pending baseline symbol `{obj_name}:{sym}` not found in `{rel_obj}` (moved or renamed?)")
                 continue
-            n_spills, chk = st
+            n_spills, chk, _ = st
             if n_spills > 0 or chk:
                 parts = []
                 if n_spills > 0:
@@ -5954,6 +6023,33 @@ def run_self_test() -> int:
                 )
             else:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
+            # The same for the vector rule: tt_memcmp looks at 16 bytes at a time, tt_memchr at one.
+            vec_dir = os.path.join(tmp, "obj_vec")
+            os.makedirs(vec_dir, exist_ok=True)
+            src_c = os.path.join(tmp, "syn_vec.cpp")
+            with open(src_c, "w", encoding="utf-8") as f:
+                f.write(
+                    '#include <emmintrin.h>\n'
+                    'extern "C" __attribute__((ms_abi)) int tt_memcmp(const void *a, const void *b, unsigned long long) {\n'
+                    '    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)b)));\n'
+                    '}\n'
+                    'extern "C" __attribute__((ms_abi)) const char *tt_memchr(const char *p, int c, unsigned long long n) {\n'
+                    '    for (; n; n--, p++) if (*p == (char)c) return p;\n'
+                    '    return 0;\n'
+                    '}\n'
+                )
+            p = subprocess.run(
+                [gcc, "-O2", "-c", src_c, "-o", os.path.join(vec_dir, "msvcrt.o")],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            if p.returncode == 0:
+                vec_f, _ = check_xmm_and_canary(vec_dir, explicit_obj=True, allow_missing=True)
+                expect(
+                    [x.key for x in vec_f] == ["msvcrt.o:tt_memchr:vector"],
+                    f"check 1 catches a VECTOR_ENFORCED symbol without pmovmskb (got: {[x.key for x in vec_f]})",
+                )
+            else:
+                print(f"  [SKIP] check 1 vector compile failed: {p.stderr.strip()}")
         else:
             print("  [SKIP] check 1 synthetic ELF test (gcc/objdump unavailable)")
 

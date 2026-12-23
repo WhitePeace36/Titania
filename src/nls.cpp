@@ -646,8 +646,11 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
     case 0x0C: return cached(L, 0x0E) == u"," ? u";" : u",";                     /* SLIST */
     case 0x0D: { UErrorCode e = U_ZERO_ERROR; return ulocdata_getMeasurementSystem(full, &e) == UMS_US ? u"1" : u"0"; }
     case 0x100A: { UErrorCode e = U_ZERO_ERROR; int32_t h = 0, w = 0; ulocdata_getPaperSize(full, &h, &w, &e); return h == 279 ? u"1" : u"9"; }
-    case 0x0E: return num_symbol(icu, UNUM_DECIMAL, UNUM_DECIMAL_SEPARATOR_SYMBOL);
-    case 0x0F: return num_symbol(icu, UNUM_DECIMAL, UNUM_GROUPING_SEPARATOR_SYMBOL);
+    case 0x0E: case 0x0F:                                                        /* SDECIMAL / STHOUSAND */
+        /* ICU's signs belong to the native digits (U+066B, U+066C), Windows' to ASCII ones; recorded for these two (Win11 26100) */
+        if (!strcmp(full, "ar_Arab_EG")) return t == 0x0E ? u"." : u",";
+        if (!strcmp(full, "fa_Arab_IR")) return t == 0x0E ? u"/" : u",";
+        return num_symbol(icu, UNUM_DECIMAL, t == 0x0E ? UNUM_DECIMAL_SEPARATOR_SYMBOL : UNUM_GROUPING_SEPARATOR_SYMBOL);
     case 0x10: return grouping(icu, UNUM_DECIMAL);
     case 0x11: return u"2";                                                      /* IDIGITS */
     case 0x12: return u"1";                                                      /* ILZERO */

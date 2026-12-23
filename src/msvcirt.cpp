@@ -9,6 +9,7 @@
  * constructor flags match Windows / Wine msvcirt.dll on both architectures.
  */
 #include "titania.h"
+#include "crt_locale.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
 #define IRT_MEMBER WINAPI
@@ -2241,6 +2242,7 @@ static ostream *ostream_internal_print_float(ostream *ostr, double d, bool dbl)
             n = snprintf(number_str, sizeof number_str, "%s%s", d < 0 ? "-" : "", inf_s);
         } else {
             n = snprintf(number_str, sizeof number_str, fmt, prec, d);
+            if (char *p = strchr(number_str, '.')) *p = *crt_decimal_point(nullptr);   /* msvcrt.dll's current locale (Win11 26100: "1,5" in German) */
             /* MSVC msvcirt uses 3-digit exponents (e+001) instead of glibc's 2-digit (e+01) */
             if (n >= 4 && (size_t)n + 1 < sizeof number_str) {
                 char *ep = strpbrk(number_str, "eE");
@@ -3154,7 +3156,7 @@ static bool istream_internal_read_float(istream *self, int max_chars, double *ou
     bool ok = false;
     if (istream_ipfx(self, 0)) {
         if (istream_getdouble(self, buffer, max_chars) > 0) {
-            double v = strtod(buffer, nullptr);
+            double v = crt_strtod(buffer, nullptr, nullptr);   /* "1.5" is 1 in German: '.' was taken, but is not the decimal point */
             if (out) *out = v;
             ok = true;
         }

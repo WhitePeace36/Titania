@@ -9532,3 +9532,16 @@ src/share.cpp                  ^test_ansi_paths_1440\b
 src/util/dos_device.h          ^(test_ansi_paths_1440|ntdll|crtext)\b
 src/msvcrt_file.cpp            ^(test_ansi_paths_1440|ntdll|crtext)\b
 tests/test_ansi_paths_1440.c   ^test_ansi_paths_1440\b
+src/util/decimal_digits.h      ^(test_crt_numbers_1440|crtconf|crtext|crt)\b
+src/util/page_scan.h           ^(test_crt_numbers_1440|crtext|crt)\b
+src/msvcrt_printf.cpp          ^test_crt_numbers_1440\b
+src/crt_x87.h                 ^test_crt_numbers_1440\b
+src/msvcrt.cpp                 ^test_crt_numbers_1440\b
+src/msvcrt_str.cpp             ^test_crt_numbers_1440\b
+src/crt_locale.cpp             ^test_crt_numbers_1440\b
+src/msvcrt_scanf.cpp           ^test_crt_numbers_1440\b
+src/msvcrt_ext.cpp             ^test_crt_numbers_1440\b
+src/msvcirt.cpp                ^test_crt_numbers_1440\b
+src/nls.cpp                    ^test_crt_numbers_1440\b
+src/crt_c99.cpp                ^test_crt_numbers_1440\b
+tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b

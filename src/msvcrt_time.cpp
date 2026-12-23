@@ -470,13 +470,6 @@ static CDECL size_t ucrt_strftime(char *b, size_t n, const char *f, const ms_tm 
 static CDECL size_t ucrt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, true); }
 static CDECL size_t ucrt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time_cp(b, n, f, t, crt_time_data(l), true, l); }
 static CDECL size_t ucrt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), true); }
-/* the UCRT's strncmp says -1/0/1 on x86 too */
-static CDECL int ucrt_strncmp(const char *a, const char *b, size_t n)
-{
-    if (!n) return 0;
-    while (--n && *a && *a == *b) { a++; b++; }
-    return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
-}
 TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (void *)ucrt__wtoi }, { "_wtoi64", (void *)ucrt__wtoi64 },
     { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi }, { "_atoi64", (void *)tt_atoll },
     { "strtoul", (void *)ucrt_strtoul }, { "strtoull", (void *)ucrt_strtoull }, { "_strtoui64", (void *)ucrt_strtoull },

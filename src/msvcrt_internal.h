@@ -96,6 +96,7 @@ CDECL char *u8_getcwd(char *b, int n);
 CDECL int u8_putenv(const char *s);
 CDECL int u8_putenv_s(const char *n, const char *v);
 CDECL int ucrt_atoi(const char *s);
+CDECL int ucrt_strncmp(const char *a, const char *b, size_t n);
 CDECL ULONG ucrt_strtoul(const char *s, char **e, int b);
 CDECL ULONG ucrt_strtoul_l(const char *s, char **e, int b, void *);
 CDECL uint64_t ucrt_strtoull(const char *s, char **e, int b);
