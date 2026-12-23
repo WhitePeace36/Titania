@@ -9022,7 +9022,7 @@ src/user32_display.cpp       ^test_user32_controls_1440\b
 src/menu.cpp                 ^test_user32_controls_1440\b
 tests/test_user32_controls_1440.c ^test_user32_controls_1440\b
 src/clipboard.cpp            ^(user32_585|test_user32_controls_1440)\b
-tests/cc6_ctx.h              ^(wave_958|wave_1044_sweep83_84|wave_1384_p4_gfx_ole_ui2)\b
+tests/cc6_ctx.h              ^(wave_958|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui|wave_1130_msvc_struct_layout_parity|wave_1244_conf_comctl_mid|wave_1384_p4_gfx_ole_ui2|wave_1404_h4_ui_gdi_0xmm)\b
 src/ws2_32_sock.cpp            ^test_perf_storm_net_fs_ldr_1440\b
 src/ws2_32_dns.cpp             ^test_perf_storm_net_fs_ldr_1440\b
 src/iocp.cpp                   ^test_perf_storm_net_fs_ldr_1440\b

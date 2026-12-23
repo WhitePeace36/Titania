@@ -648,6 +648,43 @@ static void part_tb_tip_messages(void)
     CHECK(!strncmp(g_log, "34 34 7 ", 8), "before the mouse message: %s", g_log);
     DestroyWindow(g_tb); DestroyWindow(g_tips);
 }
+/* the toolbar is destroyed in the middle */
+static LRESULT CALLBACK gone_sub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    (void)id; (void)ref;
+    if (m == WM_CAPTURECHANGED) { g_calls++; DestroyWindow(h); return 0; }
+    return DefSubclassProc(h, m, wp, lp);
+}
+static void part_tb_destroyed(void)
+{
+    static const UINT msg[] = { TTM_GETTOOLINFOW, TTM_DELTOOLW, TTM_ADDTOOLW };
+    for (size_t i = 0; i < COUNT(msg); i++) for (int info = 0; info < 2; info++) {
+        TBBUTTONINFOW bi = { sizeof bi, TBIF_COMMAND | TBIF_LPARAM | TBIF_TEXT, 55 };
+        bi.pszText = L"text";
+        toolbar_new(0, 3);
+        ARM(msg[i], destroy_toolbar);
+        LRESULT r = info ? SendMessageW(g_tb, TB_SETBUTTONINFOW, 11, (LPARAM)&bi) : SendMessageW(g_tb, TB_SETCMDID, 1, 55);
+        CHECK(r == TRUE && g_calls == 1 && !IsWindow(g_tb), "tooltip message %#x, %s: %lld, %d calls", msg[i], info ? "TB_SETBUTTONINFOW" : "TB_SETCMDID", L(r), g_calls);
+        toolbar_end();
+    }
+    for (int ask = 0; ask < 2; ask++) {   /* the rectangles are told before the tooltip's handle is given away or a click is passed on */
+        toolbar_new(0, 3);
+        SendMessageW(g_tb, TB_SETBUTTONSIZE, 0, MAKELPARAM(40, 30));
+        ARM(TTM_NEWTOOLRECTW, destroy_toolbar);
+        SendMessageW(g_tb, ask ? TB_GETTOOLTIPS : WM_LBUTTONDOWN, 0, MAKELPARAM(5, 5));
+        CHECK(g_calls == 1 && !IsWindow(g_tb), "%s: %d calls", ask ? "TB_GETTOOLTIPS" : "WM_LBUTTONDOWN", g_calls);
+        CHECK(GetCapture() == NULL, "a window that is gone has the mouse");
+        toolbar_end();
+    }
+    toolbar_new(0, 3);   /* the pressed button goes, and the lost capture destroys the toolbar */
+    SendMessageW(g_tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+    CHECK(GetCapture() == g_tb, "the toolbar has no capture");
+    SetWindowSubclass(g_tb, gone_sub, 1, 0);
+    g_calls = 0;
+    CHECK(SendMessageW(g_tb, TB_DELETEBUTTON, 0, 0) == TRUE && g_calls == 1 && !IsWindow(g_tb), "WM_CAPTURECHANGED: %d calls", g_calls);
+    g_no_buttons = 1;
+    toolbar_end();
+}
 static int g_clicked;
 static LRESULT click_notify(NMHDR *h) { if (h->hwndFrom == g_tb && h->code == (UINT)NM_CLICK) g_clicked = (int)((NMMOUSE *)h)->dwItemSpec; return 0; }
 static void part_tb_pressed(void)
@@ -1140,7 +1177,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(long_item), P(liar_ansi), P(text_lengths), P(liar_hook), P(liar_combo), P(combo_typed), P(liar_dir), P(liar_process), P(huge_uia), P(huge_label),
     P(tb_setcmdid), P(tb_setbuttoninfo), P(tb_add), P(tb_layout), P(tb_create_tips), P(tb_restore), P(tb_infotip), P(tb_text), P(tb_wrap),
-    P(tb_tip_messages), P(tb_pressed), P(tb_edge), P(lv_delete_all), P(lv_jump),
+    P(tb_tip_messages), P(tb_destroyed), P(tb_pressed), P(tb_edge), P(lv_delete_all), P(lv_jump),
     P(lv_next), P(lv_set), P(lv_edit), P(lv_find), P(lv_rect), P(lv_text), P(lv_header), P(lv_resize), P(lv_wide_index),
     P(tree_text), P(tab), P(status_tip), P(pager), P(comboex), P(imagelist),
 };
