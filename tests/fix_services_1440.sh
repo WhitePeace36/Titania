@@ -60,12 +60,25 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
         held-sched) hold "$P/services/schedule.lock" $part ;;
         list) t list; ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t list; ended; unset TITANIA_TEST_SCM_LOOK ;;
         stays)  # a program that a task with InteractiveToken started (here: started and ended, like a launcher) is one of the user's
-            no_dxvk stays; h=$(hosts); sleep 6
-            g=$(tr -d '\r' < "$D/sleep-launch.log")
-            grep -q '^State:.[^ZX]' "/proc/$g/status" || { echo "FAIL: the task's program was ended"; ok=0; }
-            t stayed   # (a program starts the hosts that ended again)
-            [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a task's program ran"; ok=0; }
-            kill -KILL "$g"; ended ;;
+            # Not elevated, too: a task whose program still runs, and one whose program has started another one and ended
+            no_dxvk stays; h=$(hosts)
+            mkdir "$P/user"
+            for m in failsleep launch; do
+                for a in "/create /f /sc once /st 23:59 /tr" /run; do
+                    [ "$a" = /run ] && set -- || set -- "\"Z:$PWD/test_fix_services_1440.exe\" $m Z:$P/user"
+                    $T "$P/drive_c/windows/system32/schtasks.exe" $a "$@" /tn TfsUser-$m > "$P/user/out" 2>&1 || { cat "$P/user/out"; echo "FAIL: schtasks $a"; ok=0; }
+                done
+            done
+            i=0; until [ -s "$P/user/sleep.log" ] && [ -s "$P/user/sleep-launch.log" ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
+            for f in "$D/sleep-launch" "$P/user/sleep-launch" "$P/user/sleep"; do   # each alone keeps the session at last
+                g=$(tr -d '\r' < "$f.log"); sleep 6
+                grep -q '^State:.[^ZX]' "/proc/$g/status" || { echo "FAIL: the task's program ${f#$P/} was ended"; ok=0; }
+                t stayed   # (a program starts the hosts that ended again)
+                [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a task's program ran"; ok=0; }
+                kill -KILL "$g"
+            done
+            ended
+            flock -w 20 "$P/tasksched/engine.lock" true || { echo "FAIL: the Schedule service still runs"; ok=0; } ;;
         parent) no_dxvk parent; ended ;;
         quiet) t quiet; ended; t quiet2 ;;
         old) t old; ended; touch -d '+1 hour' "$P/services/tfsoldahead.state"; t old2 ;;

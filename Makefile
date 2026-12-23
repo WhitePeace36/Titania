@@ -623,6 +623,7 @@ $(BUILD)/tests/wave_1266_wmi_storage_dg.exe: TEST_LIBS += -lole32 -loleaut32 -lu
 $(BUILD)/tests/wave_1359_hunt1_win11_nt_psapi.exe: TEST_LIBS += -lole32 -loleaut32 -luuid
 $(BUILD)/tests/game_p0_540.exe: TEST_LIBS += -lole32 -loleaut32 -luuid
 $(BUILD)/tests/wtsapi.exe $(BUILD)/tests/test_fix_services_1440.exe: TEST_LIBS += -lwtsapi32
+$(BUILD)/tests/test_fix_services_1440.exe: TEST_LIBS += -lole32 -loleaut32 -lwbemuuid
 # the OS pieces of the GameInput redistributable (tests/gameinput_os.c); a fake GameInputRedist.dll and an empty DLL
 $(BUILD)/tests/gameinput_os.exe: tests/gameinput_os.c $(BUILD)/tests/gameinput_fake.dll $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< -lwtsapi32 -lruntimeobject $(TEST_LIBS)

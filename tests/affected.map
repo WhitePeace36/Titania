@@ -9211,3 +9211,5 @@ src/cli_sys_exe.cpp            ^test_fix_services_1440\b
 src/security_access.cpp        ^test_fix_services_1440\b
 src/hbroker.cpp                ^test_fix_services_1440\b
 src/proton.cpp                 ^test_fix_services_1440\b
+src/advapi32_etw_elf_reg.cpp   ^test_fix_services_1440\b
+src/wmi.cpp                    ^test_fix_services_1440\b

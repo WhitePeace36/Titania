@@ -261,7 +261,7 @@ std::string substitute(const std::string &s, const std::vector<std::string> &arg
 }
 void close_handle(HANDLE h) { if (h) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); }
 /* a job for a task's program (Win11 26100, question 133): its children are in it too in the user's session, not those of a task in
- * session 0. It ends nobody, /end neither. Whether a child may ask to break away is not known: allowed, as without a job. Our
+ * session 0. It ends nobody, /end neither. In the user's session no child may break away (question 150a: limit flags 0, error 5). Our
  * handle keeps the job for the children (their CreateProcess asks us), so it stays open while one of its processes runs */
 HANDLE task_job(bool user_session)
 {
@@ -276,7 +276,7 @@ HANDLE task_job(bool user_session)
     if (!h) return h;
     struct alignas(8) { int64_t times[2]; DWORD flags; SIZE_T ws[2]; DWORD active; ULONG_PTR affinity; DWORD priority, sched; uint64_t io[6]; SIZE_T memory[4]; } lim = {};
     static_assert(sizeof lim == (TT_64 ? 144 : 112), "JOBOBJECT_EXTENDED_LIMIT_INFORMATION");
-    lim.flags = user_session ? 0x800 /* JOB_OBJECT_LIMIT_BREAKAWAY_OK */ : 0x1000 /* JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK */;
+    lim.flags = user_session ? 0 : 0x1000 /* JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK */;
     if (!fn<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("kernel32", "SetInformationJobObject")(h, 9, &lim, sizeof lim)) { close_handle(h); return nullptr; }
     jobs.push_back(h);
     return h;
@@ -316,11 +316,12 @@ bool start_action(Inst *in)
         bool svc = pr && (service_account(text(pr, "UserId")) || text(pr, "LogonType") == "ServiceAccount");
         bool elevate = in->admin && (svc || (pr && text(pr, "RunLevel") == "HighestAvailable"));
         tt_spawn_elevate = elevate; tt_spawn_deelevate = !elevate;
-        /* InteractiveToken: the user's session, S4U and SYSTEM: 0 (Win11 26100, question 133); InteractiveTokenOrPassword is
-         * Password now (TASK_LOGON_TYPE page), not interactive. Bug: all in session 0, without the user's named objects, window
+        /* InteractiveToken, a group, and no LogonType or principal: the user's session, S4U and SYSTEM: 0 (Win11 26100, questions
+         * 133, 150a); InteractiveTokenOrPassword is Password now (TASK_LOGON_TYPE page), not interactive. Bug: all in session 0, without the user's named objects, window
          * station and session: "start the game elevated" gave a game that did not see its launcher's mutex and lost its services
-         * when the launcher ended. No LogonType, and a group: not known, session 0 as before */
-        tt_spawn_session1 = !svc && pr && text(pr, "LogonType") == "InteractiveToken";
+         * when the launcher ended */
+        std::string lt = pr ? text(pr, "LogonType") : "";
+        tt_spawn_session1 = !svc && lt != "S4U" && lt != "Password" && lt != "InteractiveTokenOrPassword";
         HANDLE job = task_job(tt_spawn_session1);
         typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
         BOOL ok = fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cl.data(), nullptr, nullptr, FALSE, 0x404 /* CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED */, nullptr,
@@ -335,6 +336,10 @@ bool start_action(Inst *in)
         }
         if (!job || !fn<BOOL (WINAPI *)(HANDLE, HANDLE)>("kernel32", "AssignProcessToJobObject")(job, pi.process))
             tt_log("task %s: its program runs in no job (error %u)\n", in->path.c_str(), tt_get_last_error());
+        /* Settings/Priority (TaskSettings.Priority page), 7 without one: BELOW_NORMAL_PRIORITY_CLASS (question 150a) */
+        static const DWORD classes[11] = { 0x100, 0x80, 0x8000, 0x8000, 0x20, 0x20, 0x20, 0x4000, 0x4000, 0x40, 0x40 };
+        unsigned prio = (unsigned)atoi(text(in->task, "Settings/Priority", "7").c_str());
+        fn<BOOL (WINAPI *)(HANDLE, DWORD)>("kernel32", "SetPriorityClass")(pi.process, classes[prio > 10 ? 7 : prio]);
         fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "ResumeThread")(pi.thread);
         close_handle(pi.thread);
         in->proc = pi.process; in->pid = pi.pid;
@@ -2165,10 +2170,11 @@ int sch_create(std::map<std::string, std::string> &o)
         set_attr(pr, "id", "Author");
         /* /NP: "the task does not run interactively"; a password without /IT: whether the user is logged on or not (a standard
          * user may not register that here: as before) */
-        set_text(pr, "LogonType", o.count("/np") ? "S4U" : o.count("/rp") && !o.count("/it") && !service_account(o["/ru"]) && tt_caller_rights() == 2 ? "Password" : "InteractiveToken");
+        if (!service_account(o["/ru"]))   /* (none for these, and RunLevel only for HIGHEST: Win11 26100, question 150b) */
+            set_text(pr, "LogonType", o.count("/np") ? "S4U" : o.count("/rp") && !o.count("/it") && tt_caller_rights() == 2 ? "Password" : "InteractiveToken");
         std::string rl = upper(o["/rl"]);
         if (!rl.empty() && rl != "LIMITED" && rl != "HIGHEST") { node_unref(t); return fail("Invalid value for /RL option."); }
-        set_text(pr, "RunLevel", rl == "HIGHEST" ? "HighestAvailable" : "LeastPrivilege");
+        if (rl == "HIGHEST") set_text(pr, "RunLevel", "HighestAvailable");
         if (o.count("/z")) set_text(t, "Settings/DeleteExpiredTaskAfter", "PT0S");
         if (HRESULT hr = check_task(t)) { node_unref(t); return fail_hr(hr); }
     }
