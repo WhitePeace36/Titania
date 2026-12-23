@@ -1452,8 +1452,16 @@ typedef int (CDECL *cmp_ctx_fn)(void *, const void *, const void *);
 TT_SEH_PASS_API(void *, tt_bsearch_s, (const void *k, const void *b, size_t n, size_t sz, cmp_ctx_fn f, void *ctx))
 {
     if (!k || !f || (n && (!b || !sz))) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
-    size_t lo = 0, hi = n;
-    while (lo < hi) { size_t mid = lo + (hi - lo) / 2; const void *e = (const char *)b + mid * sz; int c = f(ctx, k, e); if (!c) return (void *)e; if (c < 0) hi = mid; else lo = mid + 1; }
+    /* the UCRT's halves: which of several equal elements is found, and the comparisons made, are what programs see */
+    for (const char *lo = (const char *)b; n; ) {
+        size_t half = n / 2;
+        if (!half) return f(ctx, k, lo) ? NULL : (void *)lo;
+        size_t before = n & 1 ? half : half - 1;
+        const char *mid = lo + before * sz;
+        int c = f(ctx, k, mid);
+        if (!c) return (void *)mid;
+        if (c < 0) n = before; else { lo = mid + sz; n = half; }
+    }
     return NULL;
 }
 TT_SEH_PASS_API(void *, tt__lfind_s, (const void *k, const void *b, unsigned *num, size_t sz, cmp_ctx_fn f, void *ctx))
