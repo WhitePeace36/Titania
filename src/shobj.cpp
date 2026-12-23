@@ -323,6 +323,16 @@ static int ns_create(const std::string &path)
     if (delay_ms) usleep(delay_ms * 1000);
     return fd;
 }
+/* what a program is told when the host refuses a shared object. No more descriptors or memory (a full /dev/shm or /run is
+ * memory) is not "access denied", which a single-instance check takes for a copy that runs with higher rights */
+static DWORD ns_error(int e)
+{
+    switch (e) {
+    case EMFILE: case ENFILE: return ERROR_TOO_MANY_OPEN_FILES;
+    case EACCES: case EPERM: case EROFS: case ELOOP: return ERROR_ACCESS_DENIED;
+    default: return ERROR_NOT_ENOUGH_MEMORY;
+    }
+}
 /* open a namespace file and take our shared hold. *fresh: we initialise it (under the exclusive lock, then
  * downgrade); otherwise ready(fd) says its creator did. -1 + *err on failure */
 int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool (*ready)(int fd))
@@ -334,11 +344,11 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
             fd = ns_create(path);
             if (fd < 0 && errno == EEXIST) continue;   /* lost a race: open the winner's */
-            if (fd < 0) { *err = ERROR_ACCESS_DENIED; return -1; }
+            if (fd < 0) { *err = ns_error(errno); return -1; }
             *fresh = true;
             return fd;
         }
-        if (fd < 0) { *err = ERROR_ACCESS_DENIED; return -1; }
+        if (fd < 0) { *err = ns_error(errno); return -1; }
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
             /* nobody holds it (a new name is locked): left over from a dead process, or its last holder is just
              * removing it. A new object gets a new file: a process may still map this one's page. */
@@ -348,7 +358,7 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
         }
         /* Nest nosuspend (>= 2) via tt_flock_eintr_blocked so post-syscall rax == 0 cannot park holding LOCK_SH. */
         int r = tt_flock_eintr_blocked(fd, LOCK_SH);
-        if (r) { close(fd); *err = ERROR_ACCESS_DENIED; return -1; }
+        if (r) { *err = ns_error(errno); close(fd); return -1; }
         /* the holder we waited for was the last one and removed the name: the object is gone, start again (bug: we
          * opened that orphan, which no later creator or opener of the name meets) */
         if (!ns_linked(fd)) { flock(fd, LOCK_UN); close(fd); continue; }
@@ -440,7 +450,7 @@ static DWORD alive_token(void)
     if (fd >= 0) { __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE); return 0; }
     int e = errno;
     tt_log("shobj: no liveness token (%s): no shared object\n", strerror(e));
-    return e == EMFILE || e == ENFILE ? ERROR_TOO_MANY_OPEN_FILES : ERROR_NOT_ENOUGH_MEMORY;
+    return ns_error(e);
 }
 static bool owner_alive(uint32_t tid, uint32_t lock_pid, bool held_long)
 {
@@ -1313,6 +1323,7 @@ static NTSTATUS pns_err_nt(DWORD e)
     case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return (NTSTATUS)0xC0000034;   /* STATUS_OBJECT_NAME_NOT_FOUND */
     case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC0000017;         /* STATUS_NO_MEMORY */
+    case ERROR_TOO_MANY_OPEN_FILES: return (NTSTATUS)0xC000011F;       /* STATUS_TOO_MANY_OPENED_FILES */
     case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;
     default: return tt_sa_status(e, (NTSTATUS)0xC000000D);
     }
