@@ -1921,7 +1921,7 @@ static void test_toolbar(void)
     /* with the arrows the button grows by the arrow, and only the arrow drops down */
     CHECK(SendMessageW(tb, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DRAWDDARROWS) == 0 && SendMessageW(tb, TB_GETEXTENDEDSTYLE, 0, 0) == TBSTYLE_EX_DRAWDDARROWS);
     SendMessageW(tb, TB_GETITEMRECT, 3, (LPARAM)&r3);
-    CHECK(r3.right - r3.left == LOWORD(SendMessageW(tb, TB_GETBUTTONSIZE, 0, 0)) + 11);
+    CHECK(r3.right - r3.left == LOWORD(SendMessageW(tb, TB_GETBUTTONSIZE, 0, 0)) + 15);   /* Windows 11 26100, sweep173 wrap.v5|v6.*.DROPDOWN.DRAWDDARROWS.3_buttons: 38 for a 23 wide button */
     nccn = 0;
     SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(r3.left + 3, r3.top + 3));
     SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(r3.left + 3, r3.top + 3));

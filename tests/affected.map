@@ -9573,6 +9573,24 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+# program code that runs in the middle of a control's work (procedures, subclasses, notifications, tooltips, streams)
+src/util/sent_text.h           ^wave_1440_control_callbacks\b
+src/user32_internal.h          ^wave_1440_control_callbacks\b
+src/ui.h                       ^wave_1440_control_callbacks\b
+src/controls_ref.h             ^wave_1440_control_callbacks\b
+src/win32u_ext.cpp             ^wave_1440_control_callbacks\b
+src/user32_hooks.cpp           ^wave_1440_control_callbacks\b
+src/user32_xproc.cpp           ^wave_1440_control_callbacks\b
+src/user32_ui_ext.cpp          ^wave_1440_control_callbacks\b
+src/combobox.cpp               ^wave_1440_control_callbacks\b
+src/toolbar.cpp                ^wave_1440_control_callbacks\b
+src/listview.cpp               ^wave_1440_control_callbacks\b
+src/treeview.cpp               ^wave_1440_control_callbacks\b
+src/tab.cpp                    ^wave_1440_control_callbacks\b
+src/statusbar.cpp              ^wave_1440_control_callbacks\b
+src/comctl32.cpp               ^wave_1440_control_callbacks\b
+src/uiautomation.cpp           ^wave_1440_control_callbacks\b
+tests/wave_1440_control_callbacks.c ^wave_1440_control_callbacks\b
 src/scrollbar.cpp              ^test_list_bars_1440\b
 src/nonclient.cpp              ^test_list_bars_1440\b
 src/controls.cpp               ^test_list_bars_1440\b

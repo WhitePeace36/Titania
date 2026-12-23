@@ -1382,7 +1382,8 @@ bool delete_all(listview *v, bool in_ncdestroy = false)
     bool quiet = lv_notify(v, &nm.hdr, LVN_DELETEALLITEMS) != 0;
     if (!in_ncdestroy && v->dead) return true;
     if (!quiet && !owner_data(v)) {
-        for (int i = 0; i < (int)v->items.size(); i++) {
+        for (int i = (int)v->items.size(); i-- > 0; ) {   /* the last first; what the handler adds is not visited (Windows 11, sweep173 list.*) */
+            if (i >= (int)v->items.size()) continue;   /* the handler deleted items */
             NMLISTVIEW_ d = {}; d.iItem = i; d.lParam = v->items[(size_t)i].lparam;
             lv_notify(v, &d.hdr, LVN_DELETEITEM);
             if (!in_ncdestroy && v->dead) return true;
