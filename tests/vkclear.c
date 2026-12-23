@@ -254,9 +254,9 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
         HWND panel = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE, 50, 40, 400, 300, hwnd, NULL, NULL, NULL);
         long long (WINAPI *xt)(HWND, int, int, unsigned long long *) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaXembedTest");
         HANDLE child = NULL;
-        code = remote_child(frames, panel, "embed", 1500, &child);
+        code = remote_child(frames, panel, "embed", 300, &child);
         unsigned long long out[4] = { 0 };
-        if (!code && xt) xt(hwnd, 0, 0, out);
+        while (!code && xt && !(out[0] == 1 && out[2] >= 10) && WaitForSingleObject(child, 0) != WAIT_OBJECT_0) { pump(20); xt(hwnd, 0, 0, out); }
         if (!code) code = wait_child(child);
         printf("embed: %llu child windows embedded, %llu dmabuf frames committed there while it ran\n", out[0], out[2]);
         if (!code && (!xt || out[0] != 1 || out[2] < 10)) { printf("VKCLEAR REMOTE FAIL (no frames on the embedded child's subsurface)\n"); code = 1; }

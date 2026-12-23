@@ -1407,9 +1407,12 @@ void tt_window_copy_update(tt_window *w, pixman_region32_t *out)
 /* screen rectangles of a window and of its client area */
 static RECT screen_window_rect(tt_window *w)
 {
-    RECT r = tt_rect_load(&w->rect);
-    if (tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : nullptr) { LONG x, y; client_origin(p, &x, &y); r.left += x; r.right += x; r.top += y; r.bottom += y; }
-    return r;
+    /* from the client area: it knows where another process's parent is (bug: the rectangle in that parent was taken as
+     * the screen's; GetWindowDC and UpdateLayeredWindow drew nothing on an embedded child) */
+    RECT r = tt_rect_load(&w->rect), c = tt_rect_load(&w->client);
+    LONG x, y; client_origin(w, &x, &y);
+    x -= c.left; y -= c.top;
+    return { x, y, x + r.right - r.left, y + r.bottom - r.top };
 }
 static RECT screen_client_rect(tt_window *w)
 {

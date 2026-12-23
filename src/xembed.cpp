@@ -29,9 +29,10 @@
 #include <deque>
 
 extern int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent);
+extern bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
 
 namespace {
-struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; bool req; };   /* req: asked for, no answer yet */
+struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; bool req; bool argb; };   /* req: asked for, no answer yet */
 struct client {
     HWND e, parent; pid_t pid; int sock;
     pthread_mutex_t lock;
@@ -41,6 +42,8 @@ struct client {
     RECT unsent; bool unsent_on; /* damage not presented yet */
     POINT origin; bool has_origin;
     bool closed;
+    bool parent_none;            /* the parent has no bitmap (WS_EX_NOREDIRECTIONBITMAP) */
+    bool layers_on; pixman_region32_t layers;   /* E itself does not show, only these parts (ARGB buffers) */
     tt_xp_msg geom; bool geom_sent;
     int cursor;                  /* the shape sent last (-1: none since the pointer came) */
     int refused_w, refused_h;    /* the parent's process refused a buffer of this size: not asked again until XE_EXPOSE */
@@ -99,11 +102,11 @@ void free_buf(client *c, sbuf &b)
     b = {}; b.fd = -1;
 }
 /* asks the parent's process for a buffer (the answer, XE_SHMBUF, makes it live) */
-bool ask_buf(client *c, sbuf &b, int w, int h)
+bool ask_buf(client *c, sbuf &b, int w, int h, bool argb)
 {
-    b = {}; b.fd = -1; b.w = w; b.h = h; b.id = c->next_id++; b.req = true;
+    b = {}; b.fd = -1; b.w = w; b.h = h; b.id = c->next_id++; b.req = true; b.argb = argb;
     tt_xp_msg m = {}; m.op = XP_BUFFER; m.id = b.id; m.w = (uint32_t)w; m.h = (uint32_t)h; m.stride = (uint32_t)w * 4;
-    m.format = 1 /* WL_SHM_FORMAT_XRGB8888 */; m.flags = XPB_SHM;
+    m.format = argb ? 0 : 1 /* WL_SHM_FORMAT_ARGB8888, XRGB8888 */; m.flags = XPB_SHM;
     if (send_locked(c, m)) return true;
     b = {}; b.fd = -1;
     return false;
@@ -223,6 +226,17 @@ void *reader(void *arg)
 struct asking { HWND e, parent; };
 pthread_mutex_t asking_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<asking> askings;
+/* the window whose bitmap a child of parent uses has none (user32_ext.cpp shows()) */
+bool has_no_bitmap(HWND parent)
+{
+    for (int d = 0; parent && d < 64; d++) {
+        tt_xwin_info i;
+        if (!tt_xwin_local_info(parent, &i) && !tt_xwin_query(parent, &i)) return false;
+        if (!(i.style & 0x40000000u /* WS_CHILD */) || (i.exstyle & 0x80000u /* WS_EX_LAYERED */)) return (i.exstyle & 0x00200000u) != 0;
+        parent = (HWND)(uintptr_t)i.parent;
+    }
+    return false;
+}
 client *open_client(HWND e, HWND parent)
 {
     pid_t pid = tt_xwin_owner(parent, NULL);
@@ -242,6 +256,8 @@ client *open_client(HWND e, HWND parent)
     if (cr.pid != pid) TT_TRACE("window %p: composed by process %d (the parent's process %d is embedded there)\n", e, (int)cr.pid, (int)pid);
     pid = cr.pid;
     client *c = new client();
+    c->parent_none = has_no_bitmap(parent);   /* shortcut: not asked again when a window above parent gets another parent */
+    pixman_region32_init(&c->layers);
     c->e = e; c->parent = parent; c->pid = pid; c->sock = s; c->next_id = 1; c->cursor = -1;
     pthread_mutex_init(&c->lock, NULL);
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
@@ -255,7 +271,7 @@ client *open_client(HWND e, HWND parent)
     pthread_attr_destroy(&at);
     if (!ok) {
         pthread_mutex_destroy(&c->lock);
-        close(s); delete c; return NULL;
+        pixman_region32_fini(&c->layers); close(s); delete c; return NULL;
     }
     return c;
 }
@@ -281,33 +297,50 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
     client *c = find(e);
     if (!c) return false;
     if (w <= 0 || h <= 0) return true;
-    /* WS_EX_NOREDIRECTIONBITMAP: GDI has no bitmap to draw into, only UpdateLayeredWindow brings one (bug: a launcher's
-     * white class brush covered its content); swapchains on E have channels of their own and are not affected */
+    /* (bug: the white class brush of a browser's child covered its content); swapchains on E have channels of their own */
     tt_window *win = tt_window_get(e);
-    bool no_bitmap = win && (win->exstyle & 0x00200000u) && !tt_window_is_ulw(win);
+    pixman_region32_t layers;
+    bool hidden = win && tt_window_hidden_layer(win, c->parent_none, &layers);
     tt::ScopedLock l(c->lock);
-    if (c->closed) return true;
+    if (c->closed) { if (hidden) pixman_region32_fini(&layers); return true; }
+    bool nothing = hidden && !c->layers_on && !pixman_region32_not_empty(&layers);   /* nor did anything show before */
+    if (!nothing && (hidden != c->layers_on || (hidden && !pixman_region32_equal(&layers, &c->layers)))) {   /* other parts show: all again */
+        for (sbuf &b : c->bufs) if (b.live) { b.pend = { 0, 0, b.w, b.h }; b.pend_on = true; }
+        c->unsent = { 0, 0, w, h }; c->unsent_on = true;
+        c->layers_on = hidden;
+        if (hidden) pixman_region32_copy(&c->layers, &layers);
+    }
+    if (hidden) pixman_region32_fini(&layers);
     RECT d = damage ? *damage : RECT{ 0, 0, 0, 0 };
     d.left = std::max(0L, (long)d.left); d.top = std::max(0L, (long)d.top); d.right = std::min((long)w, (long)d.right); d.bottom = std::min((long)h, (long)d.bottom);
     for (sbuf &b : c->bufs) if (b.live) add_rect(b.pend, b.pend_on, d);
     add_rect(c->unsent, c->unsent_on, d);
-    if (no_bitmap) return true;   /* (the damage stays pending for a style or UpdateLayeredWindow that shows it) */
+    if (nothing) return true;   /* (the damage stays pending for what shows it later) */
     if (!c->unsent_on && !c->dirty) return true;   /* nothing new */
     sbuf *pick = NULL;
-    for (sbuf &b : c->bufs) if (b.live && !b.busy && b.w == w && b.h == h) { pick = &b; break; }
+    for (sbuf &b : c->bufs) if (b.live && !b.busy && b.w == w && b.h == h && b.argb == hidden) { pick = &b; break; }
     if (!pick) {
         /* another size (resized), or none yet: one is asked for at a time; its answer presents */
         bool asking = false;
-        for (sbuf &b : c->bufs) asking |= b.req && b.w == w && b.h == h;
+        for (sbuf &b : c->bufs) asking |= b.req && b.w == w && b.h == h && b.argb == hidden;
         if (!asking && (w != c->refused_w || h != c->refused_h))
-            for (sbuf &b : c->bufs) if (!b.busy && !b.req) { free_buf(c, b); ask_buf(c, b, w, h); break; }
+            for (sbuf &b : c->bufs) if (!b.busy && !b.req) { free_buf(c, b); ask_buf(c, b, w, h, hidden); break; }
         c->dirty = true;   /* the buffer coming (back) next presents it */
         return true;
     }
     if (pick->pend_on) {
         RECT r = pick->pend;
         r.left = std::max(0L, (long)r.left); r.top = std::max(0L, (long)r.top); r.right = std::min((long)w, (long)r.right); r.bottom = std::min((long)h, (long)r.bottom);
-        for (long y = r.top; y < r.bottom; y++) memcpy(pick->px + (size_t)y * w + r.left, px + y * pitch + r.left, (size_t)(r.right - r.left) * 4);
+        for (long y = r.top; y < r.bottom && r.right > r.left; y++) {
+            uint32_t *to = pick->px + (size_t)y * w; const uint32_t *from = px + y * pitch;
+            if (!hidden) { memcpy(to + r.left, from + r.left, (size_t)(r.right - r.left) * 4); continue; }
+            for (long x = r.left; x < r.right; x++) to[x] = 0;
+            int n = 0;
+            const pixman_box32_t *bx = pixman_region32_rectangles(&c->layers, &n);
+            for (int i = 0; i < n; i++)
+                if (y >= bx[i].y1 && y < bx[i].y2)
+                    for (long x = std::max(r.left, (LONG)bx[i].x1); x < std::min(r.right, (LONG)bx[i].x2); x++) to[x] = from[x] | 0xFF000000u;
+        }
         pick->pend_on = false;
     }
     RECT u = c->unsent;

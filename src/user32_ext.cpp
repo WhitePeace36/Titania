@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace tt_user32 { bool xproc_print_window(HWND h, HDC dc, UINT flags); }
+namespace tt_user32 { bool xproc_print_window(HWND h, HDC dc, UINT flags); std::vector<tt_window *> visible_children(tt_window *w); }
 
 #ifndef IS_INTRESOURCE
 #define IS_INTRESOURCE(p) (((ULONG_PTR)(p) >> 16) == 0)
@@ -237,6 +237,64 @@ static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
 #define ULW_ALPHA_ 2
 #define ULW_OPAQUE_ 4
 #define ULW_EX_NORESIZE_ 8
+/* Bits of tt_window::ulw_flags above the ULW_* flags */
+enum : uint8_t { ULW_F_DRAWN = 0x10 /* UpdateLayeredWindow has drawn */, W_F_LATE = 0x20 /* WS_EX_LAYERED came after creation */ };
+/* Which windows have a bitmap to draw into, and whether the screen shows it: as recorded on Windows 11 26100 (sweep121,
+ * rows q1440.top.* and q1440.child.aware.*). A top-level and a layered window have one of their own, other children use
+ * their parent's. WS_EX_NOREDIRECTIONBITMAP (0x200000) takes it away from a window with one of its own, except from
+ * UpdateLayeredWindow (bug: a launcher's white class brush covered its swapchain); on other children it means nothing.
+ * Created layered, a window has none before its first SetLayeredWindowAttributes or UpdateLayeredWindow. */
+static bool shows(const tt_window *w, bool parent_none)
+{
+    bool none = (w->exstyle & 0x00200000u) != 0, child = tt_is_child(w);
+    if (w->exstyle & WS_EX_LAYERED_) {
+        uint8_t st = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE);
+        if (st == 2) return !child || !parent_none || none;
+        if (st == 1) return !none;
+        if (!(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_LATE)) return false;
+    }
+    return child ? !parent_none : !none;
+}
+static void layers_below(tt_window *p, bool none, int depth, pixman_region32_t *out)
+{
+    if (depth >= 64) return;
+    for (tt_window *c : tt_user32::visible_children(p)) {
+        bool layered = (c->exstyle & WS_EX_LAYERED_) && __atomic_load_n(&c->lw_state, __ATOMIC_ACQUIRE);
+        if (layered && shows(c, none)) {
+            pixman_region32_t r;
+            tt_window_visible_region(c, true, false, (c->style & 0x04000000 /* WS_CLIPSIBLINGS */) != 0, &r);
+            pixman_region32_union(out, out, &r);
+            pixman_region32_fini(&r);
+        }
+        layers_below(c, layered ? (c->exstyle & 0x00200000u) != 0 : none, depth + 1, out);
+    }
+}
+/* w (a surface's root; parent_none: the window above it, another process's, has no bitmap) does not show itself; layers:
+ * the parts of its surface that show all the same, its layered children with a bitmap of their own.
+ * shortcut: their pixels live in w's surface, so where w or another child draws over one that shows, one that goes away
+ * without any drawing stays until the next frame, and its alpha is not applied (as below a window that shows); upgrade:
+ * subsurfaces for layered children. */
+bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers)
+{
+    if (shows(w, parent_none)) return false;
+    if (layers) { pixman_region32_init(layers); layers_below(w, true, 0, layers); }
+    return true;
+}
+/* What is drawn into w is lost (gdi_region.cpp place_window_dc) */
+bool tt_window_draws_nowhere(tt_window *w)
+{
+    for (int d = 0; d < 64 && tt_is_child(w) && !(w->exstyle & WS_EX_LAYERED_); d++) {
+        tt_window *p = tt_window_get(w->parent);
+        if (!p) break;
+        w = p;
+    }
+    if (!(w->exstyle & WS_EX_LAYERED_)) return false;
+    uint8_t st = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE);
+    if (st == 2) return !w->ulw_drawing;
+    if (st == 1) return tt_is_child(w) && (w->exstyle & 0x00200000u);
+    return !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_LATE);
+}
+extern "C" void tt_gdi_lock_update_changed(HWND hwnd);   /* places the DCs in use of a window and its children again */
 static void redraw_all(HWND h)
 {
     typedef BOOL (WINAPI *rw_t)(HWND, const RECT *, HANDLE, UINT);
@@ -294,6 +352,11 @@ void tt_layered_compose(tt_window *w)
     }
     pixman_region32_t clip;
     bool has = region_in_buffer(w, &clip);
+    pixman_region32_t layers;
+    if (tt_window_hidden_layer(w, false, &layers)) {
+        if (has) { pixman_region32_intersect(&layers, &layers, &clip); pixman_region32_fini(&clip); }
+        clip = layers; has = true;
+    }
     tt_wl_set_compose(wl, a, key, has ? &clip : nullptr, pa);
     if (has) pixman_region32_fini(&clip);
     tt_layered_sync_input_region(w);
@@ -305,7 +368,6 @@ void tt_layered_exstyle(tt_window *w, DWORD old_ex)
     if (!(diff & WS_EX_LAYERED_)) {
         if ((diff & WS_EX_TRANSPARENT_) && (cur_ex & WS_EX_LAYERED_))
             tt_layered_sync_input_region(w);
-        if (diff & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */) tt_layered_compose(w);   /* the undrawn background */
         return;
     }
     if (!(cur_ex & WS_EX_LAYERED_)) {
@@ -320,7 +382,9 @@ void tt_layered_exstyle(tt_window *w, DWORD old_ex)
         w->lw_key = 0;
     } else {
         __atomic_and_fetch(&w->lw_flags, (uint8_t)(LWA_ALPHA_ | LWA_COLORKEY_), __ATOMIC_RELEASE);
+        __atomic_or_fetch(&w->ulw_flags, W_F_LATE, __ATOMIC_RELEASE);
     }
+    tt_gdi_lock_update_changed(w->hwnd);
     tt_layered_compose(w);
 }
 static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, DWORD flags)
@@ -331,11 +395,13 @@ static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, 
     /* only the constant alpha changes (a fade): the compositor applies it, nothing is repainted (review 99
      * L3: every call repainted the whole window, a fade animation each frame) */
     bool alpha_only = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 && (flags & (LWA_ALPHA_ | LWA_COLORKEY_)) == w->lw_flags && (!(flags & LWA_COLORKEY_) || key == w->lw_key);
+    bool first = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) != 1;
     /* only what the flags name changes; both start at 0 (Windows since Vista) */
     if (flags & LWA_ALPHA_) __atomic_store_n(&w->lw_alpha, alpha, __ATOMIC_RELAXED);
     if (flags & LWA_COLORKEY_) w->lw_key = key;
     __atomic_store_n(&w->lw_flags, (uint8_t)(flags & (LWA_ALPHA_ | LWA_COLORKEY_)), __ATOMIC_RELEASE);
     __atomic_store_n(&w->lw_state, 1, __ATOMIC_RELEASE);
+    if (first) tt_gdi_lock_update_changed(h);
     tt_layered_compose(w);
     if (alpha_only && w->wl && tt_wl_commit_alpha(w->wl)) return TRUE;
     redraw_all(h);
@@ -387,15 +453,16 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
             tt_gdi_window_resized(h);
         }
     }
-    w->ulw_flags = (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_));
+    bool drawn = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2;
+    __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
+    __atomic_or_fetch(&w->ulw_flags, (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_)), __ATOMIC_RELEASE);
     w->ulw_key = key;
     w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
     w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
-    /* the first picture: what GDI left in the window's surface has no alpha (bug: a new surface's 0x00FFFFFF, outside
-     * the dirty rectangle or a smaller source, added white to everything below the window) */
-    bool first = __atomic_exchange_n(&w->lw_state, 2, __ATOMIC_ACQ_REL) != 2;
+    __atomic_store_n(&w->lw_state, 2, __ATOMIC_RELEASE);
     tt_layered_compose(w);
-    if (!src) return TRUE;   /* only moved */
+    /* only moved, or no size before the first picture (recorded, sweep121 q1440.top.UpdateLayeredWindow.first_no_size) */
+    if (!src || (!sz && !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & ULW_F_DRAWN))) return TRUE;
     int cx = sz ? sz->cx : cur_w, cy = sz ? sz->cy : cur_h;
     RECT d = { 0, 0, cx, cy };
     if (dirty) { d.left = std::max(0L, (long)dirty->left); d.top = std::max(0L, (long)dirty->top); d.right = std::min((long)cx, (long)dirty->right); d.bottom = std::min((long)cy, (long)dirty->bottom); }
@@ -404,7 +471,9 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     HDC wdc = u32<gdc_t>("GetWindowDC")(h);
     w->ulw_drawing = false;
     if (!wdc) return FALSE;
-    if (first && w->ulw_pixel_alpha) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))tt_builtin_lookup("gdi32", "PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
+    /* the first picture: what GDI left in the window's surface has no alpha (bug: a new surface's 0x00FFFFFF, outside
+     * the dirty rectangle or a smaller source, added white to everything below the window) */
+    if (!(__atomic_fetch_or(&w->ulw_flags, ULW_F_DRAWN, __ATOMIC_ACQ_REL) & ULW_F_DRAWN) && w->ulw_pixel_alpha) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))tt_builtin_lookup("gdi32", "PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
     BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, d.left, d.top, d.right - d.left, d.bottom - d.top, src,
                                                           (spt ? spt->x : 0) + d.left, (spt ? spt->y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
     u32<rdc_t>("ReleaseDC")(h, wdc);   /* presents */

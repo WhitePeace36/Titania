@@ -154,16 +154,19 @@ static void sync_window_geometry(struct tt_wl_window *ww)
     ww->geom_w = ww->surf_w;
     ww->geom_h = ww->surf_h;
 }
-/* WS_EX_NOREDIRECTIONBITMAP: the window has no bitmap for GDI to draw into, so GDI output never shows (bug: a
- * launcher's white class brush over its swapchain); UpdateLayeredWindow brings a bitmap of its own */
-static bool no_gdi_bitmap(const tt_window *w) { return w && (w->exstyle & 0x00200000u) && !tt_window_is_ulw(w); }
+extern bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
+/* the window itself does not show, and nothing on it does or did */
+static bool nothing_shows(const struct tt_wl_window *ww)
+{
+    return ww->gdi_last < 0 && ww->win && tt_window_hidden_layer(ww->win, false, NULL) && !(ww->c_clip_on && pixman_region32_not_empty((pixman_region32_t *)&ww->c_clip));
+}
 /* The colour (premultiplied ARGB) of a surface nothing was drawn on. Windows shows nothing of a layered window before
  * its first UpdateLayeredWindow or SetLayeredWindowAttributes (bug: a splash screen was black until then) */
 static uint32_t background_fill(const struct tt_wl_window *ww)
 {
     /* the bars beside aspect-fit content (compute_placement) of a fullscreen window stay black; 1: its rounding */
     bool bars = ww->cfg_fullscreen && (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
-    if (!bars && (tt_window_is_unredirected_layered(ww->win) || no_gdi_bitmap(ww->win))) return 0;
+    if (!bars && (tt_window_is_unredirected_layered(ww->win) || (ww->win && (ww->win->exstyle & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */)))) return 0;
     return (wl.alpha_mgr ? 255u : (uint32_t)ww->c_alpha) << 24;   /* (else apply_alpha_modifier does the constant alpha) */
 }
 static void attach_background_buf(struct tt_wl_window *ww)
@@ -893,7 +896,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     tt_wl_lock();
     uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
     uint64_t my_seq = seq ? seq : (std::max({ ww->gdi_committed_seq, ww->pend_seq, min_seq ? min_seq - 1 : 0 }) + 1);
-    if ((!ww->surface && !ww->win) || no_gdi_bitmap(ww->win) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
+    if ((!ww->surface && !ww->win) || nothing_shows(ww) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
         tt_wl_unlock();
         return;
     }

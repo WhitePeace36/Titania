@@ -739,6 +739,8 @@ void gdi_window_destroyed(tt_window *w)
 extern "C" bool tt_is_window_update_locked(HWND h);
 enum { DCX_WINDOW_ = 0x1, DCX_CLIPCHILDREN_ = 0x8, DCX_CLIPSIBLINGS_ = 0x10, DCX_EXCLUDERGN_ = 0x40, DCX_INTERSECTRGN_ = 0x80,
        DCX_INTERSECTUPDATE_ = 0x200, DCX_LOCKWINDOWUPDATE_ = 0x400, DCX_USESTYLE_ = 0x10000 };
+extern bool tt_window_draws_nowhere(tt_window *w), tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
+extern void tt_layered_compose(tt_window *w);
 static bool place_window_dc(gdi_dc *dc, DWORD flags)
 {
     tt_window *w = tt_window_get(dc->hwnd);
@@ -786,7 +788,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
     /* a window UpdateLayeredWindow shows has no surface to paint on: drawing into it (WM_PAINT, GetDC) does
      * not show, as on Windows (bug, topic 99: a WM_PAINT painted over the picture it had been handed) */
-    if (tt_window_is_ulw(top) && !top->ulw_drawing) pixman_region32_clear(dc->visrgn);
+    if ((tt_window_is_ulw(top) && !top->ulw_drawing) || tt_window_draws_nowhere(w)) pixman_region32_clear(dc->visrgn);
     if (!(flags & DCX_LOCKWINDOWUPDATE_) && tt_is_window_update_locked(w->hwnd)) pixman_region32_clear(dc->visrgn);
     if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */
         pixman_region32_t u; pixman_region32_init(&u);
@@ -858,6 +860,8 @@ static void dispatch_presents(const std::vector<pending_present> &jobs)
             if (tt_trace_budget(&present_n, "GDI present"))
                 TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", j.hwnd, j.w, j.h, (long)dmg->left, (long)dmg->top, (long)dmg->right, (long)dmg->bottom);
         }
+        /* only its layered children show: where they are now */
+        if (tt_window *t = tt_window_get(j.hwnd); t && (t->exstyle & 0x280000u /* WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP */) && tt_window_hidden_layer(t, false, NULL)) tt_layered_compose(t);
         tt_wl_present_surface(j.wl, j.px, j.w, j.h, j.pitch, dmg, j.seq);
     }
 }

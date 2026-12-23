@@ -1412,6 +1412,10 @@ static void process_finish(tt_object *o, bool from_monitor)
     o->u.process.status = code;
     o->u.process.reaping = true;
     tt_obj_unlock(o);
+    /* before a waiter runs: a program may end at once after its wait, and the line with it */
+    if (have && si.si_code != CLD_EXITED)   /* waitid: si_status is WTERMSIG, CLD_DUMPED is WCOREDUMP */
+        TT_TRACE("child %d ended: exit code %#x (signal %d, core dumped %d)\n", (int)o->u.process.pid, code, si.si_status, (int)(si.si_code == CLD_DUMPED));
+    else TT_TRACE("child %d ended: exit code %#x\n", (int)o->u.process.pid, code);
     jobs_process_exited(o, code);
     tt_obj_lock(o);
     __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
@@ -1422,9 +1426,6 @@ static void process_finish(tt_object *o, bool from_monitor)
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
     syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-    if (have && si.si_code != CLD_EXITED)   /* waitid: si_status is WTERMSIG, CLD_DUMPED is WCOREDUMP */
-        TT_TRACE("child %d ended: exit code %#x (signal %d, core dumped %d)\n", (int)o->u.process.pid, code, si.si_status, (int)(si.si_code == CLD_DUMPED));
-    else TT_TRACE("child %d ended: exit code %#x\n", (int)o->u.process.pid, code);
     if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
     pending_rt_ops_clear(o->u.process.pid);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */

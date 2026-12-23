@@ -2830,6 +2830,9 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         break;
     }
     case GWL_EXSTYLE: {
+        /* WS_EX_NOREDIRECTIONBITMAP is fixed at creation (recorded, sweep121 q1440.top.style_{set,cleared}_later). Not
+         * recorded: a call that changes other bits too; those are taken over as before (realgame_run15_507) */
+        if (((DWORD)v ^ w->exstyle) == 0x00200000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         DWORD o = w->exstyle;
         struct { DWORD styleOld, styleNew; } ss = { o, (DWORD)v };
@@ -2842,7 +2845,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         /* WS_EX_TOPMOST only changes through SetWindowPos: the window keeps its z-band (Win11 26100) */
         RECT ins_before = {}, ins_after = {};
         frame_insets(w->style, cur_o, &ins_before, tt_is_child(w));
-        w->exstyle = fix_exstyle(w->style, (ss.styleNew & ~0x8u) | (cur_o & 0x8u /* WS_EX_TOPMOST */));
+        w->exstyle = fix_exstyle(w->style, (ss.styleNew & ~0x200008u) | (cur_o & 0x200008u /* WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP */));
         frame_insets(w->style, w->exstyle, &ins_after, tt_is_child(w));
         DWORD diff = cur_o ^ w->exstyle;
         bool frame_bits = memcmp(&ins_before, &ins_after, sizeof ins_before) != 0 ||

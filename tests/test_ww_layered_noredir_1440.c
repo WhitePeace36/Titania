@@ -6,6 +6,10 @@
  *  3. nothing said which signal ended a child process, or why CreateProcess failed.
  * Found with them: a first UpdateLayeredWindowIndirect that covers a part of the window added white elsewhere, and the
  * background of an undrawn window ignored its constant alpha and style changes.
+ * Rows named q1440.* are recorded on Windows 11 26100, files sweep121_win26100_{x64,x86}.tsv (the same on both). Those of
+ * children come from a program with a Windows 10 manifest: without one Windows creates no layered child, Titania does.
+ * INFERRED: combinations of those rows that are not recorded themselves; also, this program having no manifest, the plain
+ * and style children of another process below a parent with the style (the recording ran out of time there).
  * The surface checks need a compositor and TITANIA_TEST_HOOKS=1; the window state is checked without them too.
  * "diag": tests/run_tests.sh sends the signals (SIGNALME lines) and checks the TITANIA_DEBUG=1 log.
  */
@@ -141,19 +145,26 @@ static void test_layered(BOOL wl)
     if (wl) CHECK(wait_configured(h) && last_frame(h) == 0x40101010u, "content after hide and show %08lx", last_frame(h));
     DestroyWindow(h);
 
-    /* the first picture covers only a part: the rest stays transparent (it was 00ffffff, added as white) */
-    h = CreateWindowExW(WS_EX_LAYERED, L"ww1440blank", L"partial", WS_POPUP, 60, 60, 200, 120, NULL, NULL, NULL, NULL);
-    ShowWindow(h, SW_SHOWNA);
-    pump_for(50);
-    if (wl) CHECK(wait_configured(h), "partial window not mapped");
-    RECT dirty = { 10, 10, 100, 100 };
-    struct { DWORD cb; HDC dst; const POINT *pt; const SIZE *sz; HDC src; const POINT *spt; COLORREF key; const BLENDFUNCTION *bf; DWORD flags; const RECT *dirty; }
-        info = { sizeof info, NULL, NULL, &sz, dc, &src, 0, &bf, ULW_ALPHA, &dirty };
-    BOOL (WINAPI *indirect)(HWND, const void *) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "UpdateLayeredWindowIndirect");
-    CHECK(indirect && indirect(h, &info), "UpdateLayeredWindowIndirect");
-    pump_for(50);
-    if (wl) CHECK(last_frame(h) == 0x40101010u && frame_at(h, 150, 50) == 0, "partial first picture: %08lx inside, %08lx outside", last_frame(h), frame_at(h, 150, 50));
-    DestroyWindow(h);
+    /* the first picture covers only a part: the rest stays transparent (it was 00ffffff, added as white), also when
+     * calls without a source, for the opacity (1) or a move (2), come before it */
+    for (int pre = 0; pre < 3; pre++) {
+        h = CreateWindowExW(WS_EX_LAYERED, L"ww1440blank", L"partial", WS_POPUP, 60, 60, 200, 120, NULL, NULL, NULL, NULL);
+        ShowWindow(h, SW_SHOWNA);
+        pump_for(50);
+        if (wl) CHECK(wait_configured(h), "partial window not mapped");
+        POINT to = { 70, 70 };
+        if (pre == 1) CHECK(UpdateLayeredWindow(h, NULL, NULL, NULL, NULL, NULL, 0, &bf, ULW_ALPHA), "opacity only");
+        if (pre == 2) CHECK(UpdateLayeredWindow(h, NULL, &to, NULL, NULL, NULL, 0, NULL, 0), "move only");
+        RECT dirty = { 10, 10, 100, 100 };
+        struct { DWORD cb; HDC dst; const POINT *pt; const SIZE *sz; HDC src; const POINT *spt; COLORREF key; const BLENDFUNCTION *bf; DWORD flags; const RECT *dirty; }
+            info = { sizeof info, NULL, NULL, &sz, dc, &src, 0, &bf, ULW_ALPHA, &dirty };
+        BOOL (WINAPI *indirect)(HWND, const void *) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "UpdateLayeredWindowIndirect");
+        CHECK(indirect && indirect(h, &info), "UpdateLayeredWindowIndirect");
+        pump_for(50);
+        /* q1440.top.UpdateLayeredWindow.first_partial_dirty */
+        if (wl) CHECK(last_frame(h) == 0x40101010u && frame_at(h, 150, 50) == 0, "partial first picture after call %d: %08lx inside, %08lx outside", pre, last_frame(h), frame_at(h, 150, 50));
+        DestroyWindow(h);
+    }
     SelectObject(dc, old); DeleteObject(bm); DeleteDC(dc);
 
     /* SetLayeredWindowAttributes: redirected from then on, GDI content shows and is opaque */
@@ -199,9 +210,8 @@ static void test_layered(BOOL wl)
         CHECK(wait_configured(h) && last_frame(h) == NO_FRAME && decls(h) == 1, "plain window: %d opaque regions, want 1", decls(h));
         SetWindowPos(h, NULL, 0, 0, 210, 120, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); pump_for(50);
         CHECK(decls(h) == 1, "resized: %d opaque regions, want 1", decls(h));
-        static const DWORD bits[] = { WS_EX_LAYERED, EX_NOREDIR };
-        for (int i = 0, want = 1; i < 4; i++) {
-            DWORD bit = bits[i / 2], ex = (DWORD)GetWindowLongW(h, GWL_EXSTYLE) ^ bit;
+        for (int i = 0, want = 1; i < 2; i++) {
+            DWORD bit = WS_EX_LAYERED, ex = (DWORD)GetWindowLongW(h, GWL_EXSTYLE) ^ bit;
             SetWindowLongW(h, GWL_EXSTYLE, (LONG)ex);
             pump_for(50);
             CHECK(((DWORD)GetWindowLongW(h, GWL_EXSTYLE) & bit) == (ex & bit), "style %lx not changed", bit);
@@ -210,6 +220,208 @@ static void test_layered(BOOL wl)
             CHECK(decls(h) == want, "style %lx %s and resized: %d opaque regions, want %d", bit, ex & bit ? "set" : "cleared", decls(h), want);
         }
     }
+    DestroyWindow(h);
+}
+
+/* UpdateLayeredWindow with an opaque picture; cx 0: no size given; dirty: only this much is dirty */
+static BOOL ulw(HWND h, COLORREF c, int cx, int cy, int dirty)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 200, -120, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    DWORD *bits = NULL;
+    HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    HGDIOBJ old = SelectObject(dc, bm);
+    for (int i = 0; bits && i < 200 * 120; i++) bits[i] = 0xFF000000u | GetRValue(c) << 16 | GetGValue(c) << 8 | GetBValue(c);
+    POINT src = { 0, 0 };
+    SIZE sz = { cx, cy };
+    RECT d = { 0, 0, dirty, dirty };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    struct { DWORD cb; HDC dst; const POINT *pt; const SIZE *sz; HDC src; const POINT *spt; COLORREF key; const BLENDFUNCTION *bf; DWORD flags; const RECT *dirty; }
+        info = { sizeof info, NULL, NULL, cx ? &sz : NULL, dc, &src, 0, &bf, ULW_ALPHA, &d };
+    BOOL (WINAPI *indirect)(HWND, const void *) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "UpdateLayeredWindowIndirect");
+    BOOL r = dirty ? indirect(h, &info) : UpdateLayeredWindow(h, NULL, NULL, cx ? &sz : NULL, dc, &src, 0, &bf, ULW_ALPHA);
+    DWORD e = GetLastError();
+    SelectObject(dc, old); DeleteObject(bm); DeleteDC(dc);
+    SetLastError(e);
+    return r;
+}
+#define FIRST  RGB(0x11, 0x22, 0x33)
+#define SECOND RGB(0x44, 0x55, 0x66)
+#define P_FIRST  0xFF112233u
+#define P_SECOND 0xFF445566u
+static DWORD shown_at(HWND h, int x, int y)   /* what the screen shows there: opaque colour, 0 for what is behind */
+{
+    DWORD p = frame_at(h, x, y);
+    return p == NO_FRAME ? 0 : decls(h) > 0 ? p | 0xFF000000u : p;
+}
+static HWND top_window(DWORD ex, BOOL show)
+{
+    HWND h = CreateWindowExW(ex, L"ww1440blank", L"row", WS_POPUP, 60, 60, 200, 120, NULL, NULL, NULL, NULL);
+    CHECK(h != NULL, "CreateWindowEx %lx", ex);
+    if (show) { ShowWindow(h, SW_SHOWNA); pump_for(50); }
+    return h;
+}
+/* SetWindowLongPtr(GWL_EXSTYLE) that would set or clear WS_EX_NOREDIRECTIONBITMAP: 0, error 87, nothing changes */
+static void change_noredir(HWND h, const char *row)
+{
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    SetLastError(0xBEEF);
+    LONG_PTR r = SetWindowLongPtrW(h, GWL_EXSTYLE, ex ^ EX_NOREDIR);
+    DWORD e = GetLastError();
+    CHECK(r == 0 && e == ERROR_INVALID_PARAMETER, "%s: SetWindowLongPtr %#llx, error %lu", row, (long long)r, e);
+    CHECK(GetWindowLongPtrW(h, GWL_EXSTYLE) == ex, "%s: ex style %#llx, was %#llx", row, (long long)GetWindowLongPtrW(h, GWL_EXSTYLE), (long long)ex);
+}
+#define SHOWS(want, what) do { pump_for(50); if (wl) CHECK(wait_configured(h) && shown_at(h, 20, 20) == (want), "%s, %s: %08lx, want %08lx", row, what, shown_at(h, 20, 20), (DWORD)(want)); } while (0)
+static void test_top_rows(BOOL wl)
+{
+    static const char *const names[] = { "style_set_later", "style_cleared_later", "style_set_while_hidden", "style_cleared_while_hidden" };
+    for (int i = 0; i < 4; i++) {
+        char row[80];
+        sprintf(row, "q1440.top.%s", names[i]);
+        BOOL noredir = i & 1;
+        HWND h = top_window(noredir ? EX_NOREDIR : 0, i < 2);
+        if (i < 2) { fill(h, FIRST); SHOWS(noredir ? 0 : P_FIRST, "painted"); }
+        change_noredir(h, row);
+        if (i < 2) SHOWS(noredir ? 0 : P_FIRST, "changed");
+        else ShowWindow(h, SW_SHOWNA);
+        fill(h, SECOND); SHOWS(noredir ? 0 : P_SECOND, "painted after the change");
+        SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SHOWS(noredir ? 0 : P_SECOND, "frame changed");
+        SetWindowPos(h, NULL, 0, 0, 190, 110, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); fill(h, FIRST);
+        SHOWS(noredir ? 0 : P_FIRST, "resized and painted");
+        ShowWindow(h, SW_HIDE); pump_for(50); ShowWindow(h, SW_SHOWNA); fill(h, SECOND);
+        SHOWS(noredir ? 0 : P_SECOND, "hidden, shown and painted");
+        DestroyWindow(h);
+    }
+    const char *row = "q1440.top.layered.no_attributes";
+    HWND h = top_window(WS_EX_LAYERED, TRUE);
+    HDC held = GetDC(h);
+    fill(h, FIRST); SHOWS(0, "painted");
+    CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "%s", row);
+    pump_for(50);
+    if (wl) CHECK(shown_at(h, 20, 20) != P_FIRST, "%s: what was painted before the attributes shows", row);
+    fill(h, SECOND); SHOWS(P_SECOND, "painted after the attributes");
+    RECT all = { 0, 0, 200, 120 };   /* INFERRED: a DC from before the attributes draws like a new one */
+    HBRUSH b = CreateSolidBrush(FIRST);
+    FillRect(held, &all, b); DeleteObject(b); ReleaseDC(h, held); GdiFlush();
+    SHOWS(P_FIRST, "painted on a DC from before the attributes");
+    DestroyWindow(h);
+
+    row = "q1440.top.layered.style_set_later";
+    h = top_window(0, TRUE);
+    fill(h, FIRST); SHOWS(P_FIRST, "painted");
+    CHECK(SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_LAYERED) == 0, "%s", row);
+    SHOWS(P_FIRST, "set");
+    fill(h, SECOND); SHOWS(P_SECOND, "painted without attributes");
+    CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "%s", row); SHOWS(P_SECOND, "attributes");
+    SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & ~(LONG_PTR)WS_EX_LAYERED); SHOWS(P_SECOND, "cleared");
+    DestroyWindow(h);
+
+    row = "q1440.top.layered.attributes_then_noredirection";
+    h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "%s", row);
+    fill(h, FIRST); SHOWS(P_FIRST, "painted");
+    change_noredir(h, row); SHOWS(P_FIRST, "set");
+    fill(h, SECOND); SHOWS(P_SECOND, "painted");
+    DestroyWindow(h);
+
+    row = "q1440.top.layered_and_style.attributes";
+    h = top_window(WS_EX_LAYERED | EX_NOREDIR, TRUE);
+    CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "%s", row);
+    fill(h, FIRST); SHOWS(0, "painted");
+    DestroyWindow(h);
+
+    row = "q1440.top.layered_and_style.UpdateLayeredWindow";
+    h = top_window(WS_EX_LAYERED | EX_NOREDIR, TRUE);
+    CHECK(ulw(h, FIRST, 200, 120, 0), "%s", row); SHOWS(P_FIRST, "updated");
+    DestroyWindow(h);
+
+    row = "q1440.top.UpdateLayeredWindow.full, .second_partial_dirty, .then_attributes";
+    h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(ulw(h, FIRST, 200, 120, 0), "%s", row); SHOWS(P_FIRST, "updated");
+    fill(h, SECOND); SHOWS(P_FIRST, "painted");
+    CHECK(ulw(h, SECOND, 200, 120, 40), "%s", row); SHOWS(P_SECOND, "a part updated");
+    if (wl) CHECK(shown_at(h, 150, 100) == P_FIRST, "%s: %08lx outside the part, want the first picture", row, shown_at(h, 150, 100));
+    CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "%s", row); SHOWS(P_SECOND, "attributes");
+    fill(h, FIRST); SHOWS(P_FIRST, "painted after the attributes");
+    DestroyWindow(h);
+
+    row = "q1440.top.UpdateLayeredWindow.first_no_size";
+    h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(ulw(h, FIRST, 0, 0, 0), "%s", row); SHOWS(0, "updated");
+    DestroyWindow(h);
+
+    row = "q1440.top.attributes.then_UpdateLayeredWindow";
+    h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "%s", row);
+    fill(h, FIRST); SHOWS(P_FIRST, "painted");
+    SetLastError(0xBEEF);
+    BOOL r = ulw(h, SECOND, 200, 120, 0);
+    DWORD e = GetLastError();
+    CHECK(!r && e == ERROR_INVALID_PARAMETER, "%s: %d, error %lu", row, r, e); SHOWS(P_FIRST, "updated");
+    DestroyWindow(h);
+}
+
+/* rows q1440.child.aware.{same,other}_process.{parent_plain,parent_style}.<name>: does the screen show the child? */
+enum { C_NOTHING, C_SLWA, C_ULW };
+static const struct { const char *name; DWORD ex; int call, shows[2]; } kids[] = {   /* shows: parent plain, with the style */
+    { "plain",                                0,                          C_NOTHING, { 1, 0 } },
+    { "style",                                EX_NOREDIR,                 C_NOTHING, { 1, 0 } },
+    { "layered.attributes",                   WS_EX_LAYERED,              C_SLWA,    { 1, 1 } },
+    { "layered_and_style.attributes",         WS_EX_LAYERED | EX_NOREDIR, C_SLWA,    { 0, 0 } },
+    { "layered.UpdateLayeredWindow",          WS_EX_LAYERED,              C_ULW,     { 1, 0 } },
+    { "layered_and_style.UpdateLayeredWindow", WS_EX_LAYERED | EX_NOREDIR, C_ULW,    { 1, 1 } },
+    { "layered.no_attributes",                WS_EX_LAYERED,              C_NOTHING, { 0, 0 } },
+};
+#define N_KIDS (int)(sizeof kids / sizeof *kids)
+static void draw_kid(HWND k, int i, COLORREF c)
+{
+    if (kids[i].call == C_ULW) CHECK(ulw(k, c, 60, 50, 0), "UpdateLayeredWindow, child %s", kids[i].name);
+    else fill(k, c);
+}
+static HWND make_kid(HWND parent, int i, int x, int y)
+{
+    HWND k = CreateWindowExW(kids[i].ex, L"ww1440blank", L"child", WS_CHILD | WS_VISIBLE, x, y, 60, 50, parent, NULL, NULL, NULL);
+    CHECK(k != NULL, "child %s", kids[i].name);
+    if (kids[i].call == C_SLWA) CHECK(SetLayeredWindowAttributes(k, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes, child %s", kids[i].name);
+    draw_kid(k, i, FIRST);
+    return k;
+}
+static void test_child_rows(BOOL wl)
+{
+    for (int i = 0; i < 2 * N_KIDS; i++) {
+        int k = i / 2, noredir = i & 1;
+        BOOL shows = kids[k].shows[noredir];
+        const char *name = kids[k].name, *pn = noredir ? "parent_style" : "parent_plain";
+        DWORD behind = noredir ? 0 : 0xFF808080u;
+        HWND h = top_window(noredir ? EX_NOREDIR : 0, TRUE), c;
+        CreateWindowExW(0, L"ww1440white", L"sibling", WS_CHILD | WS_VISIBLE, 0, 60, 60, 50, h, NULL, NULL, NULL);
+        fill(h, RGB(0x80, 0x80, 0x80));
+        c = make_kid(h, k, 100, 10);
+        pump_for(50);
+        if (wl) {
+            CHECK(wait_configured(h) && shown_at(h, 120, 30) == (shows ? P_FIRST : behind), "%s.%s: %08lx in the child, want %08lx", pn, name, shown_at(h, 120, 30), shows ? P_FIRST : behind);
+            CHECK(shown_at(h, 20, 20) == behind, "%s.%s: %08lx in the parent, want %08lx", pn, name, shown_at(h, 20, 20), behind);
+            if (noredir) CHECK(shown_at(h, 20, 80) == 0, "%s.%s: a plain sibling shows, %08lx", pn, name, shown_at(h, 20, 80));
+        }
+        SetWindowPos(c, NULL, 100, 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        draw_kid(c, k, SECOND);
+        pump_for(50);
+        if (wl) {
+            CHECK(shown_at(h, 120, 80) == (shows ? P_SECOND : behind), "%s.%s: %08lx in the child moved and painted again, want %08lx", pn, name, shown_at(h, 120, 80), shows ? P_SECOND : behind);
+            if (noredir) CHECK(shown_at(h, 120, 30) == 0, "%s.%s: %08lx where the child was", pn, name, shown_at(h, 120, 30));
+        }
+        DestroyWindow(h);
+    }
+    /* the same for a layered window that becomes a child after it was set up (INFERRED) */
+    HWND h = top_window(EX_NOREDIR, TRUE), c = top_window(WS_EX_LAYERED, FALSE);
+    CHECK(SetLayeredWindowAttributes(c, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes");
+    SetWindowLongW(c, GWL_STYLE, WS_CHILD);
+    CHECK(SetParent(c, h) != NULL, "SetParent");
+    SetWindowPos(c, NULL, 0, 0, 60, 50, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    fill(c, FIRST);
+    pump_for(50);
+    if (wl) CHECK(wait_configured(h) && shown_at(h, 20, 20) == P_FIRST && shown_at(h, 120, 80) == 0, "layered child after SetParent: %08lx, beside it %08lx", shown_at(h, 20, 20), shown_at(h, 120, 80));
     DestroyWindow(h);
 }
 
@@ -270,69 +482,69 @@ static BOOL start(const char *args, DWORD flags, PROCESS_INFORMATION *pi)
     return CreateProcessA(NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, pi);
 }
 
-/* kid <parent> <ex> [toggle]: a white child of another process's window; ends when that window's process says so.
- * toggle: painted red while it has the style for a moment, then without it one corner green */
-static int kid(HWND parent, DWORD ex, BOOL toggle)
+/* children of another process's window, one after the other. After those of kids[] two of the style with a layered child of
+ * their own, which shows where they do not (INFERRED) */
+#define N_EMBED (N_KIDS + 2)
+static int kid(HWND plain, HWND noredir)
 {
     HANDLE ready = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-ready"), go = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-go");
-    HWND e = CreateWindowExW(ex, L"ww1440white", L"kid", WS_CHILD | WS_VISIBLE, 10, 10, 100, 80, parent, NULL, NULL, NULL);
-    if (!ready || !go || !e) return 2;
-    if (((DWORD)GetWindowLongW(e, GWL_EXSTYLE) & EX_NOREDIR) != ex) return 3;
-    for (int i = 0; i < 10; i++) { fill(e, RGB(255, 255, 255)); pump_for(30); }
-    if (toggle) {
-        for (int i = 0; i < 6; i++) { fill_to(e, RGB(255, 255, 255), 5); pump_for(30); }   /* until every buffer holds the white */
-        SetWindowLongW(e, GWL_EXSTYLE, (LONG)EX_NOREDIR);
-        fill(e, RGB(255, 0, 0)); pump_for(50);
-        SetWindowLongW(e, GWL_EXSTYLE, 0);
-        fill_to(e, RGB(0, 255, 0), 5);
+    if (!ready || !go) return 2;
+    for (int i = 0; i < 2 * N_EMBED; i++) {
+        int n = i / 2, k = n < N_KIDS ? n : n == N_KIDS ? 1 : 3;
+        HWND e = make_kid(i & 1 ? noredir : plain, k, 10, 10);
+        if (!e) return 3;
+        if (n >= N_KIDS) {
+            HWND c = make_kid(e, 2, 0, 0);
+            SetWindowPos(c, NULL, 0, 0, 20, 20, SWP_NOMOVE | SWP_NOZORDER);
+            fill(e, RGB(255, 255, 255)); fill(c, FIRST);
+        }
+        for (int j = 0; j < 3; j++) { pump_for(10); if (n < N_KIDS) draw_kid(e, k, FIRST); }
+        SetEvent(ready);
+        if (!wait_pumping(go, 20000)) return 4;
+        DestroyWindow(e);
     }
-    SetEvent(ready);
-    if (!wait_pumping(go, 20000)) return 4;
-    DestroyWindow(e);
-    return 0;
+    return g_fails ? 5 : 0;
 }
 static void test_embedded(BOOL wl)
 {
-    HWND host = CreateWindowExW(0, L"ww1440white", L"host", WS_POPUP | WS_VISIBLE, 60, 60, 300, 200, NULL, NULL, NULL, NULL);
-    CHECK(host != NULL, "host window");
-    if (wl) CHECK(wait_configured(host), "host not mapped");
-    for (int round = 0; round < 3; round++) {
-        BOOL noredir = round == 1, toggle = round == 2;
-        HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "ww1440-ready"), go = CreateEventA(NULL, FALSE, FALSE, "ww1440-go");
-        char args[64];
-        PROCESS_INFORMATION pi;
-        sprintf(args, "kid %lu %lu%s", (unsigned long)(ULONG_PTR)host, noredir ? (unsigned long)EX_NOREDIR : 0ul, toggle ? " toggle" : "");
-        BOOL ok = start(args, 0, &pi);
-        CHECK(ok, "CreateProcess kid");
-        if (!ok) return;
-        CHECK(wait_pumping(ready, 30000), "kid not ready");
+    HWND host[2];
+    HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "ww1440-ready"), go = CreateEventA(NULL, FALSE, FALSE, "ww1440-go");
+    for (int i = 0; i < 2; i++) {
+        host[i] = CreateWindowExW(i ? EX_NOREDIR : 0, L"ww1440white", L"host", WS_POPUP | WS_VISIBLE, 60, 60, 300, 200, NULL, NULL, NULL, NULL);
+        CHECK(host[i] != NULL, "host window %d", i);
+        if (wl) CHECK(wait_configured(host[i]), "host %d not mapped", i);
+    }
+    char args[64];
+    PROCESS_INFORMATION pi;
+    sprintf(args, "kid %lu %lu", (unsigned long)(ULONG_PTR)host[0], (unsigned long)(ULONG_PTR)host[1]);
+    BOOL ok = start(args, 0, &pi);
+    CHECK(ok, "CreateProcess kid");
+    if (!ok) return;
+    for (int i = 0; i < 2 * N_EMBED; i++) {
+        int n = i / 2;
+        HWND h = host[i & 1];
+        const char *name = n < N_KIDS ? kids[n].name : n == N_KIDS ? "style, with a layered child" : "layered_and_style.attributes, with a layered child";
+        BOOL shows = n < N_KIDS ? kids[n].shows[i & 1] : TRUE, parts = n > N_KIDS || (n == N_KIDS && (i & 1));
+        CHECK(wait_pumping(ready, 30000), "kid %s not ready", name);
         unsigned long long out[4] = { 0 };
         if (wl && p_xembed) {
-            for (int i = 0; i < 100; i++) {   /* (the frames without the flag take a moment; none may come with it) */
-                p_xembed(host, 20, 20, out);
-                if (!noredir && out[1]) break;
-                pump_for(noredir ? 3 : 10);
+            long long c = -1, rest = -1;
+            for (int t = 0; t < 100; t++) {   /* (frames that show take a moment; none may come of the others) */
+                c = p_xembed(h, 20, 20, out); rest = p_xembed(h, 60, 50, out);
+                if (shows && c == 0x112233) break;
+                pump_for(shows ? 10 : 2);
             }
-            CHECK(out[0] == 1, "%llu embedded children, want 1", out[0]);
-            if (noredir) CHECK(out[1] == 0, "%llu GDI frames of a WS_EX_NOREDIRECTIONBITMAP child", out[1]);
-            else CHECK(out[1] >= 1, "no GDI frame of a plain child");
-        }
-        if (toggle && wl && p_xembed) {   /* what was drawn meanwhile comes with the next frame, not only its own damage */
-            long long corner = -1, rest = -1;
-            for (int i = 0; i < 100; i++) {
-                corner = p_xembed(host, 11, 11, out) & 0xFFFFFF; rest = p_xembed(host, 60, 60, out) & 0xFFFFFF;
-                if (corner == 0x00FF00) break;
-                pump_for(10);
-            }
-            CHECK(corner == 0x00FF00 && rest == 0xFF0000, "style set and cleared: corner %06llx, rest %06llx, want 00ff00 and ff0000", corner, rest);
+            CHECK(out[0] == 1, "%d.%s: %llu embedded children, want 1", i & 1, name, out[0]);
+            if (!shows) CHECK(out[1] == 0, "%d.%s: %llu GDI frames, want none", i & 1, name, out[1]);
+            else CHECK(c == 0x112233 && rest == (n < N_KIDS ? 0x112233 : parts ? 0 : 0xFFFFFF), "%d.%s: %06llx, rest %06llx", i & 1, name, c, rest);
         }
         SetEvent(go);
-        DWORD code = 99;
-        CHECK(wait_pumping(pi.hProcess, 30000) && GetExitCodeProcess(pi.hProcess, &code) && code == 0, "kid's exit code %lu", code);
-        CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
-        for (int i = 0; wl && p_xembed && i < 300; i++) { p_xembed(host, 0, 0, out); if (!out[0]) break; pump_for(10); }
+        for (int t = 0; wl && p_xembed && t < 300; t++) { p_xembed(h, 0, 0, out); if (!out[0]) break; pump_for(10); }
     }
-    DestroyWindow(host);
+    DWORD code = 99;
+    CHECK(wait_pumping(pi.hProcess, 30000) && GetExitCodeProcess(pi.hProcess, &code) && code == 0, "kid: exit code %lu", code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
+    DestroyWindow(host[0]); DestroyWindow(host[1]);
 }
 
 static void test_create_process_errors(void)
@@ -374,7 +586,6 @@ static int diag(void)
     CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 42, "exit code %lu, want 42", code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     test_create_process_errors();
-    Sleep(200);   /* the children's monitor writes its line right after it woke us */
     printf(g_fails ? "WW1440 DIAG FAILED\n" : "WW1440 DIAG OK\n");
     return g_fails != 0;
 }
@@ -394,7 +605,7 @@ int main(int argc, char **argv)
     wc.lpszClassName = L"ww1440white";
     wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
     CHECK(RegisterClassW(&wc), "RegisterClass white");
-    if (argc > 3 && !strcmp(argv[1], "kid")) return kid((HWND)(ULONG_PTR)strtoul(argv[2], NULL, 10), (DWORD)strtoul(argv[3], NULL, 10), argc > 4);
+    if (argc > 3 && !strcmp(argv[1], "kid")) return kid((HWND)(ULONG_PTR)strtoul(argv[2], NULL, 10), (HWND)(ULONG_PTR)strtoul(argv[3], NULL, 10));
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     p_compose = (compose_t)(void *)GetProcAddress(u32, "TitaniaWlTestCompose");
@@ -407,6 +618,8 @@ int main(int argc, char **argv)
 
     test_layered(wl);
     test_noredir(wl);
+    test_top_rows(wl);
+    test_child_rows(wl);
     test_fullscreen_bars(wl);
     test_embedded(wl);
     test_create_process_errors();
