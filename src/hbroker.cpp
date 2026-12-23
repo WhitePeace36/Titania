@@ -40,6 +40,7 @@ extern int tt_console_current_shm_fd(void);
 #include <limits.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <algorithm>
 #include <string>
 
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
@@ -72,6 +73,7 @@ extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out);   /* spawn.cpp */
+int tt_process_token_fd(void);   /* security_access.cpp */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
 ULONG tt_vm_region_type(const void *addr, DWORD type);                            /* kernel32_ext.cpp */
 int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *); /* kernel32_vm.cpp */
@@ -84,6 +86,7 @@ enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, 
  * value, which follows the message in the same record, both ways */
 struct hb_tt { uint32_t il, arg; };
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast, 8: a query (call); the request and the answer in m.path */
+constexpr uint32_t VM_TOKEN = 0x100;   /* beside the TT_VM_* calls: a descriptor of the process's token (security_access.cpp) */
 struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, ntst; tt_vm_mbi mbi; };
 struct hb_vm_map { uint64_t sec_size, offset, commit; uint32_t sec_prot, alloc_type, view_prot, access; };
 static_assert(sizeof(hb_vm_map) == 40 && sizeof(hb_vm) + sizeof(hb_vm_map) <= 1024, "one layout for 32- and 64-bit processes");
@@ -656,6 +659,10 @@ bool serve(int c, bool need_pidfd)
         if (m.handle == TT_VM_GEN) {   /* our VM generation page, for the sender's WriteProcessMemory cache */
             int g = tt_vm_gen_fd();
             if (g < 0 || (out_fd = fcntl(g, F_DUPFD_CLOEXEC, 0)) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
+        if (m.handle == VM_TOKEN) {   /* our primary token, for a child that is created as if by us */
+            if ((out_fd = tt_process_token_fd()) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
         if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT && m.handle != TT_VM_MAPPED_NAME && m.handle != TT_VM_REGION) {
@@ -1653,6 +1660,18 @@ NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr)
     return a.err ? tt_vm_status(a.err, TT_VM_UNMAP_VIEW) : 0;
 }
 
+/* the primary token of process pid, a copy (spawn.cpp: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS), or NULL */
+tt_object *tt_hbroker_process_token(pid_t pid)
+{
+    extern tt_object *tt_token_import_fd(int fd, uint32_t size);
+    hb_msg m = {}; m.op = HB_VM; m.handle = VM_TOKEN; m.flags = 4u | 8u /* fast connect, query wait */; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.il = tt_process_il();
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int fd;
+    struct stat st;
+    if (call(pid, m, -1, &r, &fd) || fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return NULL; }
+    return tt_token_import_fd(fd, (uint32_t)std::min<off_t>(st.st_size, UINT32_MAX));   /* (takes fd) */
+}
 /* a process setting in process pid (TT_VM_PINFO) */
 LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached)
 {

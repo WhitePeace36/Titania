@@ -85,7 +85,8 @@
   (svchost.exe) while the prefix has a session: time, daily, weekly, monthly, registration, logon (once per host
   login) and boot (once per host boot) triggers; elevated runs only for tasks an administrator registered,
   Run/Stop, MultipleInstancesPolicy, ExecutionTimeLimit, RunLevel; `schtasks.exe` /create /delete /query /run
-  /end /change. Open: Task Scheduler 1.0 (mstask), COM handler actions, event/idle triggers, IDispatch.
+  /end /change. A task's program runs in a job: with `InteractiveToken` in the user's session 1 (windows, `Local\` names;
+  the session lasts as long as it runs; its children are in the job too), every other one in session 0 (its children are not). Open: Task Scheduler 1.0 (mstask), COM handler actions, event/idle triggers, IDispatch.
 - Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
   **Direct3D 11 through DXVK** and **Direct3D 12 through VKD3D-Proton** (validated on a
   GCN1 GPU with RADV, on headless Weston and in a Plasma session on a physical DisplayPort

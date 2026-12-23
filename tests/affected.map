@@ -9208,3 +9208,6 @@ src/gdiplus_draw.h             ^test_term_locks_1440\b
 src/ole32_storage.cpp          ^test_term_locks_1440\b
 tests/test_term_locks_1440.c   ^test_term_locks_1440\b
 src/cli_sys_exe.cpp            ^test_fix_services_1440\b
+src/security_access.cpp        ^test_fix_services_1440\b
+src/hbroker.cpp                ^test_fix_services_1440\b
+src/proton.cpp                 ^test_fix_services_1440\b

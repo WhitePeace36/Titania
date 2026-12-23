@@ -2257,6 +2257,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     /* taken once (review 145 L4: sized and written in two steps, a token changed in between gave the child the default,
      * unrestricted token) */
     std::vector<uint8_t> tok_blob;
+    extern void tt_spawn_parent_enter(DWORD pid);
+    extern void tt_spawn_parent_leave(void);
+    struct as_parent { bool on; ~as_parent() { if (on) tt_spawn_parent_leave(); } } as_parent_{ opt.attr_ppid != 0 };
+    if (opt.attr_ppid) tt_spawn_parent_enter(opt.attr_ppid);
     for (int tries = 0;; tries++) {
         uint32_t n = tt_spawn_token_blob(NULL, 0);
         tok_blob.resize(n);
@@ -2319,7 +2323,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     sh->env_off = hdr + (uint32_t)(opt.cmd.size() + 1) * 2; sh->env_chars = (uint32_t)opt.envb.size();
     memcpy((BYTE *)sh + sh->env_off, opt.envb.data(), opt.envb.size() * 2);
     sh->inherit_off = inh_off; sh->inherit_count = (uint32_t)inh.size();
-    sh->flags = ((tt_elevated && !tt_spawn_deelevate) || tt_spawn_elevate) ? TT_SPAWN_ELEVATED : 0;   /* runas / COM's Explorer */
+    extern bool tt_spawn_elevated(void);
+    sh->flags = tt_spawn_elevated() ? TT_SPAWN_ELEVATED : 0;   /* runas / COM's Explorer */
     if (tok_size) {   /* a token of its own (CreateProcessAsUser, a restricted creator's): its elevation (review 145 F2) */
         extern int tt_token_blob_elevated(const uint8_t *, uint32_t);
         sh->flags = tt_token_blob_elevated(tok_blob.data(), tok_size) > 0 ? TT_SPAWN_ELEVATED : 0;
@@ -2582,7 +2587,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
 
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway);
-static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway);
+static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent);
 static DWORD spawn_job_error(NTSTATUS st);
 
 namespace { bool job_probe_sd_read(const void *sd, NTSTATUS *status); }
@@ -2803,7 +2808,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     tt::Ref proc_hold, thr_hold;
     DWORD err = spawn_child(opt, &local_pi, &proc_hold, &thr_hold);
     if (err) { tt_set_last_error(err); return FALSE; }
-    if (NTSTATUS jst = spawn_assign_jobs(local_pi.hProcess, job_list, breakaway)) {
+    if (NTSTATUS jst = spawn_assign_jobs(local_pi.hProcess, job_list, breakaway, opt.attr_ppid)) {
         tt_spawn_terminate(local_pi.hProcess, 0);
         tt_handle_close_if(local_pi.hThread, thr_hold.get());
         tt_handle_close_if(local_pi.hProcess, proc_hold.get());
@@ -5004,7 +5009,14 @@ static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool skipping, bo
     }
     return J_SUCCESS;
 }
-static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway)
+static bool job_live_member_locked(const job *j, pid_t pid)
+{
+    for (tt_object *m : j->procs) if (m->u.process.pid == pid && !__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE)) return true;
+    return false;
+}
+/* parent: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process, or 0: its jobs, not ours (Win11 26100, question 133: explorer.exe as the
+ * parent, no job; bug: in our jobs). shortcut: of its jobs those we are in, too; another one it is in is not looked up */
+static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent)
 {
     tt::Ref proc_ref = tt::handle(hproc, TT_OBJ_PROCESS);
     bool skipping = true, innermost = true;
@@ -5015,6 +5027,7 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
         bool breaking = breakaway;
         while (keep > 0) {
             job *j = self_jobs[keep - 1];
+            if (parent && !job_live_member_locked(j, (pid_t)parent)) { keep--; continue; }
             if (j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) { keep--; continue; }
             if (breaking && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) { keep--; continue; }
             break;
@@ -5056,11 +5069,6 @@ static tt_object *member_object(pid_t pid)
     process_object_list(o);
     monitor_add(o);
     return o;
-}
-static bool job_live_member_locked(const job *j, pid_t pid)
-{
-    for (tt_object *m : j->procs) if (m->u.process.pid == pid && !__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE)) return true;
-    return false;
 }
 /* HB_JOB (the broker's native thread): `sender`, a running member of our job `id`, created `child`. flags 1: it asks to break
  * away, 2: no job inside this one took the child, 4: this is its innermost job, 8: only the breakaway answer, before the
@@ -6126,7 +6134,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     }
 
     /* Inherit parent jobs and assign any requested job objects */
-    if (NTSTATUS st = spawn_assign_jobs(pi.hProcess, job_list, breakaway)) {
+    if (NTSTATUS st = spawn_assign_jobs(pi.hProcess, job_list, breakaway, opt.attr_ppid)) {
         tt_spawn_terminate(pi.hProcess, 0);
         tt_handle_close_if(pi.hThread, thr_hold.get());
         tt_handle_close_if(pi.hProcess, proc_hold.get());

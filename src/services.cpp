@@ -1788,6 +1788,7 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
     if (svc && *svc) ev.push_back(std::string("TITANIA_SERVICE=") + svc);
     ev.push_back("TITANIA_SERVICE_LOCKFD=3");
+    ev.push_back("TITANIA_SERVICES_ENV=1");   /* its children's, too (proton.cpp) */
     std::vector<char *> argv, envp;
     for (auto &x : av) argv.push_back(x.data());
     for (auto &x : ev) envp.push_back(x.data());
