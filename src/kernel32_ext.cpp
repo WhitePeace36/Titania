@@ -1547,7 +1547,7 @@ struct remote_mod {
 
 static bool still_there(int pidfd);
 extern NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
-/* *moving: the process is there and its list was read, but it kept changing (every reading: tt_ldr_walk) */
+/* *moving: the process is there, but its list changed in every reading (tt_ldr_walk): false, out has the last one */
 static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mod> &out, DWORD *err_out, bool *moving = nullptr)
 {
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
@@ -1575,9 +1575,12 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
         for (int i = 0; i < n; i++) if (!rread((uintptr_t)part[i].at, part[i].to, part[i].n)) return false;
         return true;
     };
+    bool changes = false;
     auto finish = [&](bool ok, const std::vector<tt_ldr_mod> &found) -> bool {
         bool there = still_there(pidfd);   /* (ended: its pid, and what was read, may be another's) */
-        if (!ok || !there) { *err_out = ERROR_PARTIAL_COPY; if (moving) *moving = there; return false; }
+        if (moving) *moving = changes && there;
+        if (!ok || !there) *err_out = ERROR_PARTIAL_COPY;
+        if (!there || (!ok && !changes)) return false;
         out.reserve(found.size());
         for (const tt_ldr_mod &f : found) {
             remote_mod rm = {};
@@ -1596,7 +1599,7 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
             if (!m.szModule[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
             out.push_back(rm);
         }
-        return true;
+        return ok;
     };
     std::vector<tt_ldr_mod> found;
     if (TT_64 && is32 > 0) {
@@ -1619,7 +1622,7 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
         };
         static_assert(offsetof(LDR32, DllBase) == 0x18 && offsetof(LDR32, FullDllName) == 0x24 && offsetof(LDR32, BaseDllName) == 0x2C, "LDR32");
         uintptr_t head = (uintptr_t)ldr32 + 0x0Cu /* PEB_LDR_DATA32.InLoadOrderModuleList */;
-        if (!finish(tt_ldr_walk<LDR32, LE32>(gather, head, found), found)) return false;
+        if (!finish(tt_ldr_walk<LDR32, LE32>(gather, head, found, &changes), found)) return false;
         /* Preserve caller-supplied path casing on the main module (Win11 GetFullPathName keeps input case). */
         uint32_t pp32 = 0;
         if (!out.empty() && out[0].me.szExePath[0] &&
@@ -1662,7 +1665,7 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
     ULONG_PTR ldr = 0;
     if (!rread((uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) { *err_out = ERROR_PARTIAL_COPY; return false; }
     uintptr_t head = (uintptr_t)ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
-    return finish(tt_ldr_walk<LDR_DATA_TABLE_ENTRY, LIST_ENTRY>(gather, head, found), found);
+    return finish(tt_ldr_walk<LDR_DATA_TABLE_ENTRY, LIST_ENTRY>(gather, head, found, &changes), found);
 }
 
 extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx, DWORD *err_out)
@@ -2310,7 +2313,7 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
     if (psapi_is_remote(p, &rpid)) {
         std::vector<remote_mod> rmods;
         DWORD err = ERROR_ACCESS_DENIED;
-        if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, 0);
+        if (!collect_remote_modules_h(p, rpid, rmods, &err) && !psapi_find_remote_mod(rmods, h)) return set_error_ret(err, 0);
         const remote_mod *rm = psapi_find_remote_mod(rmods, h);
 #ifdef __x86_64__
         std::vector<remote_mod> w64;
@@ -2394,7 +2397,7 @@ static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
         }
         std::vector<remote_mod> rmods;
         DWORD err = ERROR_ACCESS_DENIED;
-        if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, 0);
+        if (!collect_remote_modules_h(p, rpid, rmods, &err) && !psapi_find_remote_mod(rmods, h)) return set_error_ret(err, 0);
         const remote_mod *rm = psapi_find_remote_mod(rmods, h);
         bool is_non_main_32 = false;
 #ifdef __x86_64__
@@ -2597,7 +2600,7 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
     if (psapi_is_remote(p, &rpid)) {
         std::vector<remote_mod> rmods;
         DWORD err = ERROR_ACCESS_DENIED;
-        if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, FALSE);
+        if (!collect_remote_modules_h(p, rpid, rmods, &err) && !psapi_find_remote_mod(rmods, h)) return set_error_ret(err, FALSE);
         const remote_mod *rm = psapi_find_remote_mod(rmods, h);
 #ifdef __x86_64__
         std::vector<remote_mod> w64;

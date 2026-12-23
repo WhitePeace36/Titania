@@ -1,8 +1,9 @@
 #!/bin/sh
 # IP Helper's lists while they change, where the test program alone cannot make the case:
 #   nodiag: NETLINK_SOCK_DIAG refused by a seccomp filter, as in some containers: the tables come from /proc
+#   processes: 300 entries in the prefix's process list, each of a living process of ours (sleep)
 #   routes: 600 routes and neighbours in a network namespace of our own, ip(8) adds and removes others
-# usage: live_lists.sh nodiag|routes RUNTIME EXE   (in the test directory)
+# usage: live_lists.sh nodiag|processes|routes RUNTIME EXE   (in the test directory)
 what=$1 R=$2 EXE=$3
 case $what in
 nodiag)
@@ -22,6 +23,31 @@ try: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4); sys.exit("the filter 
 except PermissionError: pass
 socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0).close()
 os.execv(sys.argv[1], sys.argv[1:])' "$R" "$EXE" tables
+    ;;
+processes)
+    exec python3 -I -c '
+import os, subprocess, sys, tempfile
+def start(pid):
+    with open("/proc/%d/stat" % pid) as f: return int(f.read().rsplit(")", 1)[1].split()[19])
+with tempfile.TemporaryDirectory() as rt:
+    p = subprocess.Popen(sys.argv[1:], env=dict(os.environ, XDG_RUNTIME_DIR=rt), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        if line.startswith("ready"): break
+    procs = [subprocess.Popen(["sleep", "30"]) for i in range(300)]
+    try:
+        dirs = [d for d, _, _ in os.walk(rt) if d.endswith("/procs")]
+        entry = [e for d in dirs for e in os.listdir(d) if e.startswith("%d-" % p.pid) and "." not in e]
+        assert len(dirs) == 1 and len(entry) == 1, (p.pid, [os.listdir(d) for d in dirs])
+        _, ns, own = entry[0].split("-")   # <pid>-<pid namespace>-<start time, plus a constant>
+        with open(dirs[0] + "/" + entry[0], "rb") as f: text = f.read()
+        for q in procs:
+            fd = os.open(dirs[0] + "/" + "%d-%s-%x" % (q.pid, ns, int(own, 16) - start(p.pid) + start(q.pid)), os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, text); os.close(fd)
+        print(p.communicate("go\n", timeout=30)[0], end="")
+    finally:
+        for q in procs: q.kill(); q.wait()
+        p.kill()
+sys.exit(p.wait())' "$R" "$EXE" processes 300
     ;;
 routes)
     if ! command -v ip >/dev/null || ! unshare -rn true 2>/dev/null; then echo "SKIP: needs ip and unshare -rn"; exit 0; fi

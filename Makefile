@@ -682,7 +682,9 @@ $(BUILD)/tests/hbroker_intruder: tests/hbroker_intruder_unix.c | $(BUILD)/tests
 # the thread and child list steam.cpp reads, in a host program (threads that end hide living ones)
 $(BUILD)/tests/task_children: tests/task_children_unix.cpp src/util/task_children.h | $(BUILD)/tests
 	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $< -lpthread
-$(BUILD)/tests/test_live_lists_1440.exe: | $(BUILD)/tests/task_children
+$(BUILD)/tests/dump_union: tests/dump_union_unix.cpp src/util/dump_union.h | $(BUILD)/tests
+	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $<
+$(BUILD)/tests/test_live_lists_1440.exe: | $(BUILD)/tests/task_children $(BUILD)/tests/dump_union
 $(BUILD)/tests/hbroker_stall.so: tests/hbroker_stall_unix.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
 # review S2: a DLL importing kernel32!TtNoSuchExportS2, which nothing exports (an unimplemented-import stub)

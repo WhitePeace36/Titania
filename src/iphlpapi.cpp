@@ -20,6 +20,7 @@
 #include "netlist.h"
 #include "iphlpapi_shared.h"
 #include "util/proc_table.h"
+#include "util/dump_union.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -1644,17 +1645,16 @@ void hex_addr(const char *h, bool v6, uint8_t *out)
 const uint32_t TCP_ALL = ~(1u << 13);   /* TCPF_*: every state but TCP_BOUND_INACTIVE, a socket /proc/net/tcp does not list either */
 const uint32_t TCP_LISTENERS = 1u << 10;
 struct diag_row { conn c; uint64_t cookie; };   /* cookie: the kernel's number of the socket, never used again */
-enum { DIAG_NONE, DIAG_WHOLE, DIAG_PARTS };
 /* One dump of the kernel's sockets, appended to out. The kernel fills one message at a time; inside a message it cannot
  * miss a socket, at the start of the next one it finds its place in a hash bucket by counting: a socket that shares the
  * bucket (one port used by several) is then missing or double when another one went or came. big: the messages have 32 KB
  * from the first one on (about 330 sockets), else it has 8 KB: a second dump has its cuts elsewhere.
- * DIAG_WHOLE: one message, nothing can be missing; DIAG_PARTS: several; DIAG_NONE: failed (*never: it always will) */
-int diag_dump(bool tcp, bool v6, uint32_t states, bool big, std::vector<diag_row> &out, bool *never)
+ * TT_DUMP_WHOLE: one message, nothing can be missing; TT_DUMP_PARTS: several; TT_DUMP_FAILED (*never: it always will) */
+tt_dump diag_dump(bool tcp, bool v6, uint32_t states, bool big, std::vector<diag_row> &out, bool *never)
 {
     const size_t BUF = 32768;
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
-    if (fd < 0) return DIAG_NONE;
+    if (fd < 0) return TT_DUMP_FAILED;
     char *buf = (char *)malloc(BUF);   /* (aligned for nlmsghdr) */
     struct { nlmsghdr h; inet_diag_req_v2 r; } req = {};
     bool ok = buf;
@@ -1689,22 +1689,18 @@ int diag_dump(bool tcp, bool v6, uint32_t states, bool big, std::vector<diag_row
     }
     free(buf);
     close(fd);
-    return !ok ? DIAG_NONE : msgs > 1 || full ? DIAG_PARTS : DIAG_WHOLE;
+    return !ok ? TT_DUMP_FAILED : msgs > 1 || full ? TT_DUMP_PARTS : TT_DUMP_WHOLE;
 }
 bool read_sock_diag(bool tcp, bool v6, uint32_t states, std::vector<conn> &out)
 {
     static bool never[2];   /* (atomic) */
     if (__atomic_load_n(&never[tcp], __ATOMIC_RELAXED)) return false;
     std::vector<diag_row> rows; bool no = false;
-    int r = diag_dump(tcp, v6, states, true, rows, &no);
-    if (r == DIAG_PARTS) {   /* what this dump missed at one of its cuts the other one has (a row closed meanwhile was open during the call) */
-        r = diag_dump(tcp, v6, states, false, rows, &no);
-    }
+    bool ok = tt_dump_united(rows, [&](bool first, std::vector<diag_row> &to) { return diag_dump(tcp, v6, states, first, to, &no); });
     if (no) __atomic_store_n(&never[tcp], true, __ATOMIC_RELAXED);
-    if (r == DIAG_NONE) return false;
+    if (!ok) return false;
     out.reserve(rows.size());
-    std::set<uint64_t> seen;
-    for (const diag_row &x : rows) if (r == DIAG_WHOLE || seen.insert(x.cookie).second) out.push_back(x.c);
+    for (const diag_row &x : rows) out.push_back(x.c);
     return true;
 }
 /* Without sock_diag. (Under changes one reading in several parts misses about every tenth row.) */
@@ -2000,7 +1996,7 @@ static WINAPI DWORD tt_GetBestRoute(DWORD dst, DWORD src, FWDROW *row)
     return NO_ERROR_;
 }
 
-/* one netlink dump (RTM_GETROUTE / RTM_GETNEIGH), every message to fn; *msgs: in how many parts it came, *changed: the
+/* one netlink dump (RTM_GETROUTE / RTM_GETNEIGH), every message to fn; *msgs: in how many parts its rows came, *changed: the
  * kernel says that the list changed meanwhile */
 template <class F> static bool nl_dump_once(int type, int family, F fn, int *msgs, bool *changed)
 {
@@ -2018,19 +2014,21 @@ template <class F> static bool nl_dump_once(int type, int family, F fn, int *msg
         ssize_t n = recv(fd, buf, 32768, 0);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ok = false; break; }
-        ++*msgs;
+        bool rows = false;
         for (nlmsghdr *h = (nlmsghdr *)buf; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_flags & NLM_F_DUMP_INTR) *changed = true;
             if (h->nlmsg_type == NLMSG_DONE) { done = true; break; }
             if (h->nlmsg_type == NLMSG_ERROR) { ok = false; break; }
+            rows = true;
             fn(h);
         }
+        *msgs += rows;
     }
     close(fd);
     return ok;
 }
 /* The whole list, rows put into its vector by fn: again when the kernel says that it changed while it was read, and
- * (neighbours: no such sign) when it came in more than two parts, the last of them the end, until two readings have the
+ * (neighbours: no such sign) when it came in several parts, until two readings have the
  * same rows. The rows of all readings are united: a list that never holds still misses nothing that was there all the time */
 template <class T, class K, class F> static void nl_dump(int type, int family, std::vector<T> &out, K key, F fn)
 {
@@ -2041,14 +2039,14 @@ template <class T, class K, class F> static void nl_dump(int type, int family, s
         rows.clear();
         bool ok = nl_dump_once(type, family, [&](nlmsghdr *h) { fn(h, rows); }, &msgs, &changed);
         bool by_key = type == RTM_GETROUTE && family == AF_INET;   /* (the kernel finds its place by the address: nothing is missed) */
-        if (!i && (!ok || by_key || (!changed && msgs <= 2))) { out.swap(rows); return; }
+        if (!i && (!ok || by_key || (!changed && msgs <= 1))) { out.swap(rows); return; }
         now.clear();
         for (const T &r : rows) {
             std::string k = key(r);
             if (seen.insert(k).second) out.push_back(r);
             now.insert(std::move(k));
         }
-        if (!ok || (!changed && (msgs <= 2 || now == last))) return;
+        if (!ok || (!changed && (msgs <= 1 || now == last))) return;
         last.swap(now);
     }
 }

@@ -3,6 +3,7 @@
  *   tables: UDP and TCP tables while another process opens and closes sockets (own ports; one port shared by all; more
  *           rows than one kernel message holds), the owner of a helper's socket opened right after a table was read
  *   values: a registry value that grows between "how large?" and "give it to me"
+ *   processes: dbgeng's list on a machine with more than 256 of them (tests/live_lists.sh makes them)
  *   modules: Toolhelp, psapi and dbghelp on a process whose module list changes, is broken or was relinked by the program
  *   routes: routes and neighbours while ip(8) changes them (tests/live_lists.sh makes the network namespace) */
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +17,8 @@
 #include <dbghelp.h>
 #include <winternl.h>
 #include <shlwapi.h>
+#include <initguid.h>
+#include <dbgeng.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -220,6 +223,24 @@ static int list_broken(int how)
     *e = was;
     return 0;
 }
+/* 4000 entries with two names of 64 KB each before the real ones' end: what a hostile program can put there */
+static int list_of_names(void)
+{
+    LIST_ENTRY *head = ldr_head(), *last = head->Blink;
+    WCHAR *text = malloc(131072);
+    LDR *e = calloc(4000, sizeof *e);
+    if (!text || !e) return 1;
+    for (int i = 0; i < 65536; i++) text[i] = L'n';
+    for (int i = 0; i < 4000; i++) {
+        e[i].base = (void *)(ULONG_PTR)(0x10000000 + i * 0x10000); e[i].size = 0x1000;
+        e[i].full.Length = e[i].name.Length = 0xFFFE; e[i].full.Buffer = text; e[i].name.Buffer = text + 32768;
+        after(head->Blink, &e[i].load);
+    }
+    SetEvent(ready);
+    WaitForSingleObject(stop, 20000);
+    head->Blink = last; last->Flink = head;
+    return 0;
+}
 struct mods { DWORD n; void *base[256]; };
 static void add(struct mods *m, void *b) { if (m->n < 256) m->base[m->n++] = b; }
 static DWORD toolhelp(DWORD pid, struct mods *m)
@@ -271,12 +292,34 @@ static void modules(void)
     CHECK(psapi(pi.hProcess, &m) == 0 && m.n == all.n);
     end(&pi);
 
-    /* a list that leads nowhere is an error, no short list: Toolhelp's documented "try again", psapi's partial copy */
+    /* A list that leads nowhere and does not change: the nine modules before the break, at once. Bug: ERROR_BAD_LENGTH, and
+     * the programs that ask again until it goes away, as Microsoft says, never ended; a look-up of one module failed too. */
     pi = child("broken");
-    int seen = 0;
-    CHECK(toolhelp(pi.dwProcessId, &m) == ERROR_BAD_LENGTH);
-    CHECK(psapi(pi.hProcess, &m) == ERROR_PARTIAL_COPY);
-    CHECK(!EnumerateLoadedModules64(pi.hProcess, count_cb, &seen) && seen == 0);
+    int seen = 0, tries = 0; DWORD e; WCHAR w[MAX_PATH]; MODULEINFO mi;
+    while ((e = toolhelp(pi.dwProcessId, &m)) == ERROR_BAD_LENGTH && ++tries < 100) { }
+    CHECK(e == 0 && tries == 0);
+    CHECK(m.n == 9 && !memcmp(m.base, all.base, 9 * sizeof *m.base));
+    CHECK(psapi(pi.hProcess, &m) == 0 && m.n == 9 && !memcmp(m.base, all.base, 9 * sizeof *m.base));
+    CHECK(EnumerateLoadedModules64(pi.hProcess, count_cb, &seen) && seen == 9);
+    CHECK(GetModuleBaseNameW(pi.hProcess, NULL, w, MAX_PATH) && !_wcsicmp(w, L"test_live_lists_1440.exe"));
+    for (int i = 0; i < 9; i++) {
+        CHECK(GetModuleBaseNameW(pi.hProcess, all.base[i], w, MAX_PATH) && w[0]);
+        CHECK(GetModuleFileNameExW(pi.hProcess, all.base[i], w, MAX_PATH) && w[0]);
+        CHECK(GetModuleInformation(pi.hProcess, all.base[i], &mi, sizeof mi) && mi.lpBaseOfDll == all.base[i] && mi.SizeOfImage);
+    }
+    SetLastError(0);
+    CHECK(!GetModuleBaseNameW(pi.hProcess, all.base[12], w, MAX_PATH) && GetLastError() == ERROR_INVALID_HANDLE);   /* (behind the break) */
+    end(&pi);
+
+    /* names without end: a call takes a bounded amount of memory (bug: 546 MB) */
+    pi = child("names");
+    PROCESS_MEMORY_COUNTERS before, now;
+    CHECK(GetProcessMemoryInfo(GetCurrentProcess(), &before, sizeof before));
+    CHECK(toolhelp(pi.dwProcessId, &m) == 0 && m.n == 256);
+    CHECK(GetModuleBaseNameW(pi.hProcess, NULL, w, MAX_PATH));
+    CHECK(GetProcessMemoryInfo(GetCurrentProcess(), &now, sizeof now));
+    printf("4000 modules with long names: peak %lu MB more\n", (unsigned long)((now.PeakWorkingSetSize - before.WorkingSetSize) >> 20));
+    CHECK(now.PeakWorkingSetSize - before.WorkingSetSize < 64u << 20);
     end(&pi);
 
     /* while it changes */
@@ -308,12 +351,14 @@ static void modules(void)
 /* ------------------------------------------------------------------ a registry value asked for its size, then read, while it grows and shrinks */
 #define VKEY L"Software\\Microsoft\\Internet Explorer\\Main"
 #define VNAME L"Start Page"
+static HKEY volatile storm_key;
 static const WCHAR small_v[] = L"http://a/"; static WCHAR big_v[1500]; static volatile LONG quit, written;
-static DWORD WINAPI value_storm(void *key)
+static DWORD WINAPI value_storm(void *unused)
 {
+    (void)unused;
     for (int i = 0; !quit; i++) {
         const WCHAR *v = i & 1 ? big_v : small_v;
-        RegSetValueExW(key, VNAME, 0, REG_SZ, (const BYTE *)v, (DWORD)(wcslen(v) + 1) * 2); written++;
+        RegSetValueExW(storm_key, VNAME, 0, REG_SZ, (const BYTE *)v, (DWORD)(wcslen(v) + 1) * 2); written++;
         for (volatile int k = 0; k < 300; k++) { }
     }
     return 0;
@@ -321,7 +366,7 @@ static DWORD WINAPI value_storm(void *key)
 static int whole(const WCHAR *w) { return w && (!wcscmp(w, small_v) || !wcscmp(w, big_v)); }
 static int whole_a(const char *a) { WCHAR w[2000]; return MultiByteToWideChar(CP_ACP, 0, a, -1, w, 2000) && whole(w); }
 static HKEY vkey;
-static HMODULE shlwapi, resutils, setupapi, hlink;
+static HMODULE shlwapi, resutils, setupapi, hlink, mfplat;
 #define FN(m, name, ret, ...) ((ret (WINAPI *)(__VA_ARGS__))(void *)GetProcAddress(m, name))
 static int v_shget(void) { WCHAR b[2000]; DWORD n = sizeof b, t; return !FN(shlwapi, "SHGetValueW", LONG, HKEY, LPCWSTR, LPCWSTR, DWORD *, void *, DWORD *)(HKEY_CURRENT_USER, VKEY, VNAME, &t, b, &n) && whole(b); }
 static int v_shget_a(void) { char b[2000]; DWORD n = sizeof b, t; return !FN(shlwapi, "SHGetValueA", LONG, HKEY, LPCSTR, LPCSTR, DWORD *, void *, DWORD *)(HKEY_CURRENT_USER, "Software\\Microsoft\\Internet Explorer\\Main", "Start Page", &t, b, &n) && whole_a(b); }
@@ -343,25 +388,46 @@ static int v_setup(void)
     return ok;
 }
 static int v_hlink(void) { WCHAR *w = NULL; int ok = !FN(hlink, "HlinkGetSpecialReference", HRESULT, ULONG, WCHAR **)(0 /* HLSR_HOME */, &w) && whole(w); CoTaskMemFree(w); return ok; }
+static int v_property(void)   /* CLUSPROP: the name's size and text, then the value's */
+{
+    struct { WCHAR *Name, *KeyName; DWORD Format; ULONG_PTR Default; DWORD Minimum, Maximum, Flags, Offset; } item = { (WCHAR *)VNAME, NULL, 3 /* CLUSPROP_FORMAT_SZ */, 0, 0, 0, 0, 0 };
+    BYTE b[4096]; void *at = b; DWORD n = sizeof b, name, len;
+    if (FN(resutils, "ResUtilGetProperty", DWORD, HKEY, const void *, void **, DWORD *)(vkey, &item, &at, &n)) return 0;
+    memcpy(&name, b + 4, 4); name = 8 + ((name + 3) & ~3u);
+    memcpy(&len, b + name + 4, 4);
+    return (len == sizeof small_v || len == sizeof big_v) && whole((WCHAR *)(b + name + 8));
+}
+static int v_mf(void)   /* the buffer may be too small by then, with the new size; nothing else */
+{
+    WCHAR b[2000]; DWORD n = 100;
+    HRESULT hr = FN(mfplat, "MFGetConfigurationString", HRESULT, LPCWSTR, LPCWSTR, WCHAR *, DWORD *)(L"tt_ll", VNAME, b, &n);
+    return hr == 0 ? whole(b) : hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && n >= 1500;
+}
 static void values(void)
 {
     static const struct { const char *name; int (*read)(void); } api[] = {
         { "SHGetValueW", v_shget }, { "SHGetValueA", v_shget_a }, { "SHRegGetUSValueA", v_us }, { "SHOpenRegStream2W", v_stream },
-        { "ResUtilGetBinaryValue", v_bin }, { "ResUtilGetSzValue", v_sz }, { "setupapi QueryRegistryValue", v_setup }, { "HlinkGetSpecialReference", v_hlink } };
-    shlwapi = LoadLibraryA("shlwapi.dll"); resutils = LoadLibraryA("resutils.dll"); setupapi = LoadLibraryA("setupapi.dll"); hlink = LoadLibraryA("hlink.dll");
+        { "ResUtilGetBinaryValue", v_bin }, { "ResUtilGetSzValue", v_sz }, { "setupapi QueryRegistryValue", v_setup }, { "HlinkGetSpecialReference", v_hlink },
+        { "ResUtilGetProperty", v_property }, { "MFGetConfigurationString", v_mf } };
+    enum { N = sizeof api / sizeof *api }; HKEY mfkey;
+    shlwapi = LoadLibraryA("shlwapi.dll"); resutils = LoadLibraryA("resutils.dll"); setupapi = LoadLibraryA("setupapi.dll"); hlink = LoadLibraryA("hlink.dll"); mfplat = LoadLibraryA("mfplat.dll");
     DWORD disp;
     for (int i = 0; i < 1499; i++) big_v[i] = L'b';
     CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, VKEY, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &vkey, &disp));
     CHECK(!RegSetValueExW(vkey, VNAME, 0, REG_SZ, (const BYTE *)small_v, sizeof small_v));
-    for (int k = 0; k < 8; k++) CHECK(api[k].read());
-    HANDLE t = CreateThread(NULL, 0, value_storm, vkey, 0, NULL);
-    for (int k = 0; k < 8; k++) {
+    CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows Media Foundation\\tt_ll", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &mfkey, &disp));
+    CHECK(!RegSetValueExW(mfkey, VNAME, 0, REG_SZ, (const BYTE *)small_v, sizeof small_v));
+    for (int k = 0; k < N; k++) CHECK(api[k].read());
+    storm_key = vkey;
+    HANDLE t = CreateThread(NULL, 0, value_storm, NULL, 0, NULL);
+    for (int k = 0; k < N; k++) {
+        storm_key = api[k].read == v_mf ? mfkey : vkey;
         int calls = 0, wrong = 0;
         for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 150; calls++) wrong += !api[k].read();
         printf("%s: %d of %d values wrong (%ld written)\n", api[k].name, wrong, calls, written);
         CHECK(wrong == 0);
     }
-    quit = 1; WaitForSingleObject(t, INFINITE); CloseHandle(t); RegCloseKey(vkey);
+    quit = 1; WaitForSingleObject(t, INFINITE); CloseHandle(t); RegCloseKey(vkey); RegCloseKey(mfkey);
 }
 
 /* ------------------------------------------------------------------ routes and neighbours (tests/live_lists.sh) */
@@ -397,6 +463,21 @@ static void routes(int want)
     }
 }
 
+/* ------------------------------------------------------------------ more than 256 processes */
+static void processes(int want)
+{
+    static ULONG ids[4096]; ULONG n = 0, me = 0; char line[16]; IDebugClient *c = NULL;
+    printf("ready\n");
+    CHECK(fgets(line, sizeof line, stdin) != NULL);   /* (the script has made them) */
+    CHECK(FN(LoadLibraryA("dbgeng.dll"), "DebugCreate", HRESULT, REFIID, void **)(&IID_IDebugClient, (void **)&c) == S_OK && c);
+    if (!c) return;
+    CHECK(c->lpVtbl->GetRunningProcessSystemIds(c, 0, ids, 4096, &n) == S_OK);
+    for (ULONG i = 0; i < n && i < 4096; i++) me += ids[i] == GetCurrentProcessId();
+    printf("GetRunningProcessSystemIds: %lu\n", n);
+    CHECK(n > (ULONG)want && me == 1);
+    c->lpVtbl->Release(c);
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wd; WSAStartup(0x202, &wd);
@@ -409,6 +490,7 @@ int main(int argc, char **argv)
     if (!strcmp(what, "modstorm")) return module_storm();
     if (!strcmp(what, "quiet")) return list_broken(0);
     if (!strcmp(what, "broken")) return list_broken(1);
+    if (!strcmp(what, "names")) return list_of_names();
     if (!strcmp(what, "relinked")) return list_broken(2);
     if (!strcmp(what, "tables")) {
         tables_agree();
@@ -419,6 +501,7 @@ int main(int argc, char **argv)
         owners();
     } else if (!strcmp(what, "modules")) modules();
     else if (!strcmp(what, "values")) values();
+    else if (!strcmp(what, "processes")) processes(argc > 2 ? atoi(argv[2]) : 300);
     else if (!strcmp(what, "routes")) routes(atoi(argv[2]));
     else CHECK(!"which part?");
     if (!fails) puts("TEST_LIVE_LISTS_1440 OK");

@@ -5781,11 +5781,11 @@ void remote_modules(HANDLE p, std::vector<module_dump> &out)
     ULONG_PTR ldr = 0;
     if (!rread(p, (ULONG64)(uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) return;
     ULONG64 head = ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
-    std::vector<tt_ldr_mod> found;   /* (a list that never holds still: what the last reading had) */
+    std::vector<tt_ldr_mod> found; bool moving;   /* (a list that never holds still: what the last reading had) */
     tt_ldr_walk<LDR_DATA_TABLE_ENTRY, LIST_ENTRY>([&](const tt_ldr_part *part, int n) {
         for (int i = 0; i < n; i++) if (!rread(p, part[i].at, part[i].to, part[i].n)) return false;
         return true;
-    }, head, found);
+    }, head, found, &moving);
     for (const tt_ldr_mod &f : found) {
         module_dump m = {}; m.base = f.base; m.size = f.size;
         if (char *u = f.full.empty() ? nullptr : tt_w2u((const WCHAR *)f.full.c_str(), -1)) { m.name = u; free(u); }

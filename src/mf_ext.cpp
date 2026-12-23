@@ -1107,6 +1107,7 @@ static WINAPI HRESULT tt_MFGetConfigurationPolicy(const WCHAR *subkey, const WCH
         if (!buf || *cb < need) { *cb = need; return E_NOT_SUFFICIENT_BUFFER; }
         DWORD got = *cb;
         r = reg_get_value()(root, (const WCHAR *)key.c_str(), name, RRF_RT_ANY_, nullptr, buf, &got);
+        if (r == ERROR_MORE_DATA) { *cb = got; return E_NOT_SUFFICIENT_BUFFER; }   /* (it has grown since) */
         if (r) return hresult_from_win32((DWORD)r);
         *cb = got;
         return S_OK;

@@ -3724,6 +3724,8 @@ run "test_live_lists_1440 tables without sock_diag (refused by a seccomp filter:
 run "test_live_lists_1440 modules (Toolhelp, psapi, dbghelp on a process whose module list changes, is broken or relinked)" "TEST_LIVE_LISTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_live_lists_1440.exe modules
 run "test_live_lists_1440 values (registry values that grow between the size call and the data call)" "TEST_LIVE_LISTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_live_lists_1440.exe values
 run "test_live_lists_1440 routes (routes and neighbours while ip changes them, in a network namespace)" "TEST_LIVE_LISTS_1440 OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/live_lists.sh routes ../titania test_live_lists_1440.exe
+run "test_live_lists_1440 processes (dbgeng lists more than 256 processes)" "TEST_LIVE_LISTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/live_lists.sh processes ../titania test_live_lists_1440.exe
+run "dump_union (two dumps of the sockets, whole or cut in parts, give each socket once)" "DUMP_UNION OK" ./dump_union
 run "task_children (the launcher's list of threads and children while threads end)" "TASK_CHILDREN OK" ./task_children
 par_flush
 par_flush_serial
