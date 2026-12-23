@@ -1,5 +1,5 @@
-/* Answers of the system that differed from recorded Windows 11 26100 ones (rows W19-65, W19-66, W19-67, WW6-1, WW6-3 of the bug list).
- * One group per run: dr, modules, harderr, idle, version; log: what TITANIA_DEBUG=2 shall say;
+/* Answers of the system that differed from recorded Windows 11 26100 ones (rows W19-65, W19-66, WW6-1, WW6-3 of the bug list).
+ * One group per run: dr, modules, harderr, idle; log: what TITANIA_DEBUG=2 shall say;
  * break, debugger: rows WWA-2 and WWA-1 (what Windows documents, not recorded). "RUN18 CE" is the recording of the module list and of the message box,
  * "own-tests" what Windows said to the lines of the tests named there. */
 #define _WIN32_WINNT 0x0A00
@@ -316,39 +316,6 @@ static void test_idle(void)
     free(b);
 }
 
-/* ---- GetFileVersionInfo (RUN18 CE b 6): dwFileVersion of a file of version 10.0 is what GetVersionEx says to a program whose manifest
- * does not name Windows 10; the build stays, dwProductVersion and the strings too ---- */
-static void test_version(void)
-{
-    OSVERSIONINFOW v = { sizeof v };
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    GetVersionExW(&v);
-#pragma GCC diagnostic pop
-    CHECKX(MAKELONG(v.dwMinorVersion, v.dwMajorVersion), 0x60002);   /* the manifest works */
-    HMODULE lib = LoadLibraryA("version.dll");
-    BOOL (WINAPI *info)(LPCWSTR, DWORD, DWORD, void *) = (void *)GetProcAddress(lib, "GetFileVersionInfoW");
-    BOOL (WINAPI *infoex)(DWORD, LPCWSTR, DWORD, DWORD, void *) = (void *)GetProcAddress(lib, "GetFileVersionInfoExW");
-    DWORD (WINAPI *size)(LPCWSTR, DWORD *) = (void *)GetProcAddress(lib, "GetFileVersionInfoSizeW");
-    BOOL (WINAPI *query)(const void *, LPCWSTR, void **, UINT *) = (void *)GetProcAddress(lib, "VerQueryValueW");
-    static const struct { const WCHAR *file; DWORD ms, product; } files[] = {
-        { L"C:\\windows\\system32\\kernel32.dll", 0x60002, 0xA0000 }, { L"C:\\windows\\system32\\ntdll.dll", 0x60002, 0xA0000 },
-    };
-    for (int i = 0; i < 2; i++) for (int ex = 0; ex < 2; ex++) {
-        DWORD h, n = size(files[i].file, &h);
-        void *b = calloc(1, n);
-        VS_FIXEDFILEINFO *f = NULL;
-        WCHAR *s = NULL;
-        UINT len;
-        CHECKX(ex ? infoex(0, files[i].file, 0, n, b) : info(files[i].file, 0, n, b), TRUE);
-        CHECKX(query(b, L"\\", (void **)&f, &len), TRUE);
-        CHECKX(f->dwFileVersionMS, files[i].ms); CHECKX(HIWORD(f->dwFileVersionLS), 26100);
-        CHECKX(f->dwProductVersionMS, files[i].product);
-        CHECKX(query(b, L"\\StringFileInfo\\040904B0\\FileVersion", (void **)&s, &len) && !wcsncmp(s, L"10.0.", 5), TRUE);
-        free(b);
-    }
-}
-
 /* ---- breakpoints the system's DLLs raise in the program's name (WWA-2), and a debugger's hardware breakpoints (WWA-1) ---- */
 #ifdef _WIN64
 #define PCREG Rip
@@ -505,7 +472,7 @@ static void test_log(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*fn)(void); } groups[] = {
-        { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "version", test_version }, { "log", test_log },
+        { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "log", test_log },
         { "break", test_break }, { "debugger", test_debugger } };
     int ran = 0;
     setvbuf(stdout, NULL, _IONBF, 0);

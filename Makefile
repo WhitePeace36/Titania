@@ -998,10 +998,6 @@ $(BUILD)/tests/wave_1003_sweep55_56.exe: tests/wave_1003_sweep55_56.c | $(BUILD)
 $(BUILD)/tests/wave_1017_audit21_22.exe: tests/wave_1017_audit21_22.c tests/wave_1017_audit21_22.rc | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/wave_1017_rc.o tests/wave_1017_audit21_22.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/wave_1017_rc.o $(TEST_LIBS)
-# its manifest names no Windows later than 8
-$(BUILD)/tests/test_ww_answers_1440.exe: tests/test_ww_answers_1440.c tests/test_ww_answers_1440.rc | $(BUILD)/tests
-	$(WINDRES) -o $(BUILD)/tests/test_ww_answers_1440_rc.o tests/test_ww_answers_1440.rc
-	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/test_ww_answers_1440_rc.o $(TEST_LIBS)
 $(BUILD)/tests/wave_1010_sweep61_63.exe: tests/wave_1010_sweep61_63.c tests/wave_1010_sweep61_63.rc | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/wave_1010_rc.o tests/wave_1010_sweep61_63.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/wave_1010_rc.o $(TEST_LIBS) -lstrmiids -lmsi -lcabinet -lsetupapi

@@ -187,7 +187,8 @@ static __attribute__((noinline, cold)) void trace_file_end(const tt_object *o)
     if (o->u.file.fd <= 2 || !o->u.file.path || fstat(o->u.file.fd, &st) || !S_ISREG(st.st_mode)) return;
     thread_local uint32_t said;
     if (said >= 2000) return;
-    tt_log("file closed: %s size %lld position %lld%s\n", o->u.file.path, (long long)st.st_size, (long long)lseek(o->u.file.fd, 0, SEEK_CUR),
+    const char *n = strrchr(o->u.file.path, '/');   /* (the name only: the path tells the account's name) */
+    tt_log("file closed: %s size %lld position %lld%s\n", n ? n + 1 : o->u.file.path, (long long)st.st_size, (long long)lseek(o->u.file.fd, 0, SEEK_CUR),
            ++said == 2000 ? " (the last one logged on this thread)" : "");
 }
 void tt_file_object_destroy(tt_object *o)

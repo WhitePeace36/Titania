@@ -20,7 +20,6 @@
 #include <unistd.h>
 #include <string>
 #include <vector>
-uint8_t *tt_current_peb(void);   /* ntdll.cpp */
 
 extern bool tt_is_builtin_dll(const char *lname);
 
@@ -568,15 +567,6 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     if (total > copied) { total = (uint16_t)copied; memcpy(data, &total, 2); }
     /* Windows 26100 (oracle p13.res.ver.info_len64): a buffer smaller than the block fails */
     if (n < raw) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    /* Windows 26100 gives a file of version 10.0 the version GetVersionEx tells the program (the PEB's, from its manifest: 6.2 without
-     * Windows 10 in it); the build, dwProductVersion and the strings stay */
-    const uint8_t *ffi; UINT ffi_len; bool ffi_text;
-    uint32_t file_ms = 0, peb_major = 0, peb_minor = 0;
-    if (query((const uint8_t *)data, u"\\", &ffi, &ffi_len, &ffi_text) && ffi_len >= 12) memcpy(&file_ms, ffi + 8, 4);
-    if (const uint8_t *peb = tt_current_peb(); file_ms == 0xA0000 && peb && tt_peek_u32(peb + PEB_OSMajorVersion, &peb_major) && tt_peek_u32(peb + PEB_OSMinorVersion, &peb_minor)) {
-        file_ms = peb_major << 16 | (peb_minor & 0xFFFF);
-        memcpy((uint8_t *)data + (ffi - (const uint8_t *)data) + 8, &file_ms, 4);
-    }
     if (n < raw * 2 + 4) return TRUE;
     memcpy((uint8_t *)data + raw, "FE2X", 4);
     return TRUE;
