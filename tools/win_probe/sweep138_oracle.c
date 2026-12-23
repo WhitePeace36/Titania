@@ -203,11 +203,11 @@ static DWORD g_blob_n;
 static HCRYPTMSG g_msg;
 static HCRYPTMSG open_msg(int decode, PFN_CMSG_STREAM_OUTPUT out)
 {
-    CMSG_HASHED_ENCODE_INFO hi;
+    CMSG_SIGNED_ENCODE_INFO hi;     /* without signers: no key needed. For CMSG_HASHED Windows never calls pfnStreamOutput */
     CMSG_STREAM_INFO si;
-    memset(&hi, 0, sizeof hi); hi.cbSize = sizeof hi; hi.HashAlgorithm.pszObjId = (char *)szOID_OIWSEC_sha1;
+    memset(&hi, 0, sizeof hi); hi.cbSize = sizeof hi;
     memset(&si, 0, sizeof si); si.cbContent = decode ? CMSG_INDEFINITE_LENGTH : sizeof g_data; si.pfnStreamOutput = out;
-    return decode ? CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &si) : CryptMsgOpenToEncode(ENC, 0, CMSG_HASHED, &hi, NULL, out ? &si : NULL);
+    return decode ? CryptMsgOpenToDecode(ENC, 0, 0, 0, NULL, &si) : CryptMsgOpenToEncode(ENC, 0, CMSG_SIGNED, &hi, NULL, out ? &si : NULL);
 }
 static void make_blob(void)
 {
