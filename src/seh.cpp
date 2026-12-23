@@ -430,6 +430,12 @@ static inline bool is_known_code_signal(DWORD64 pc, bool allow_cache_update)
     return false;
 }
 
+/* The .pdata tables of builtins known to be built, so that a walk need not ask tt_lazy_export_dir again (bug: it searched all
+ * modules' lazy sections for every exception, a fifth of a raise). An entry stays right for good: a builtin's image is never
+ * unmapped, not by FreeLibrary and not by UnmapViewOfFile (loader.cpp), and what is built stays built. */
+static uintptr_t built_pdata[16];   /* atomic; by address */
+static inline uintptr_t *built_slot(const void *tab) { return &built_pdata[((uintptr_t)tab >> 16 ^ (uintptr_t)tab >> 20) & 15]; }
+
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
 {
     *known_code = false;
@@ -445,7 +451,7 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         RUNTIME_FUNCTION *tab = NULL;
         DWORD ntab = 0;
         if (!module_pdata(m, &tab, &ntab)) return NULL;
-        if (m->builtin && !builtin_tab) {
+        if (m->builtin && !builtin_tab && __atomic_load_n(built_slot(tab), __ATOMIC_ACQUIRE) != (uintptr_t)tab) {
             builtin_tab = tab;
             builtin_len = ntab * (DWORD)sizeof(RUNTIME_FUNCTION);
             return NULL;   /* materialize outside ModListRead before searching */
@@ -469,6 +475,7 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
                                     : tt::with_module_by_addr_signal((void *)pc, probe);
     if (allow_cb && builtin_tab) {
         tt_lazy_export_dir(builtin_tab, builtin_len);
+        __atomic_store_n(built_slot(builtin_tab), (uintptr_t)builtin_tab, __ATOMIC_RELEASE);
         fe = tt::with_module_by_addr((void *)pc, probe);
     }
     if (mod_known) *known_code = true;

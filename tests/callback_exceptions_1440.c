@@ -1429,6 +1429,28 @@ static void x_stub_stack_end(void)
             CloseHandle(t);
         }
 }
+/* ---- the function table of a module is found on the first look and on every later one, also once it was let go and loaded again ---- */
+static void x_builtin_tables(void)
+{
+#ifdef __x86_64__
+    static const struct { const WCHAR *dll; const char *fn; } d[] = { { L"avifil32", "AVIFileInit" }, { L"cabinet", "FDICreate" }, { L"hid", "HidD_GetHidGuid" }, { L"wtsapi32", "WTSFreeMemory" },
+        { L"dsound", "DirectSoundCreate" }, { L"odbc32", "SQLAllocHandle" }, { L"mpr", "WNetOpenEnumW" }, { L"credui", "CredUIParseUserNameW" } };
+    unsigned i, k;
+    for (i = 0; i < sizeof d / sizeof *d; i++) {
+        RUNTIME_FUNCTION first = { 0 };
+        for (k = 0; k < 6; k++) {
+            HMODULE m = LoadLibraryW(d[i].dll);
+            char *pc = (char *)GetProcAddress(m, d[i].fn);
+            DWORD64 base = 0;
+            RUNTIME_FUNCTION *f = pc ? RtlLookupFunctionEntry((DWORD64)(pc + 1), &base, NULL) : NULL;
+            CHECK(f && base == (DWORD64)m && f->BeginAddress <= (DWORD64)pc + 1 - base && f->EndAddress > (DWORD64)pc + 1 - base, "%ls, time %u: %p", d[i].dll, k, f);
+            if (f && !k) first = *f;
+            if (f && k) CHECK(!memcmp(f, &first, sizeof first), "%ls, time %u: another entry", d[i].dll, k);
+            FreeLibrary(m);
+        }
+    }
+#endif
+}
 static const struct { const char *name; void (*fn)(void); } more[] = {
     { "nested", x_nested }, { "longjmp", x_longjmp }, { "longjmp_lock", x_longjmp_lock }, { "unwind_raise", x_unwind_raise }, { "stack_overflow", x_stack_overflow },
     { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },
@@ -1438,7 +1460,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
-    { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end },
+    { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },
     { "etw", x_etw }, { "script", x_script }, { "metafile", x_metafile }, { "combase", x_combase }, { "mshtml", x_mshtml },
 };
 enum { NMORE = sizeof more / sizeof *more };
