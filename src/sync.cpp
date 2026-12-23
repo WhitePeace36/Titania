@@ -5263,12 +5263,12 @@ TT_COLD_FN static uintptr_t cold_srw_wait_shared(uintptr_t a, uintptr_t v)
 }
 TT_COLD_FN static uintptr_t cold_srw_wake_excl(uintptr_t a, uintptr_t)
 {
-    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, SRW_BIT_EXCL);
+    tt_wake_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, SRW_BIT_EXCL);
     return 0;
 }
 TT_COLD_FN static uintptr_t cold_srw_wake_shared(uintptr_t a, uintptr_t)
 {
-    long n = syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, SRW_BIT_SHARED);
+    long n = tt_wake_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, SRW_BIT_SHARED);
     return n > 0 ? (uintptr_t)n : 0;   /* the readers woken */
 }
 
@@ -5510,6 +5510,33 @@ struct alignas(64) addr_bucket {
 };
 static addr_bucket addr_buckets[1024];
 static addr_bucket cv_buckets[1024];
+/* what the calling thread sleeps for on `word`, for the frame trace (the wait block is linked until the wait is over); NULL: no
+ * wait of this file */
+__attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
+{
+    tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
+    if (!me || word != &me->wake_seq) return NULL;
+    uintptr_t block = (uintptr_t)__atomic_load_n(&me->wait_q, __ATOMIC_RELAXED);
+    if (block & 1) {
+        const addr_bucket *b = ((const addr_waiter *)(block - 1))->bucket;
+        return b >= cv_buckets && b < cv_buckets + 1024 ? "a condition variable" : "an address";
+    }
+    const tt_wait_q *q = (const tt_wait_q *)block;
+    if (__atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED)) return "a message";
+    if (!q || !q->count) return "time";
+    if (q->count > 1) return "one of several objects";
+    switch (q->objs[0]->type) {
+    case TT_OBJ_EVENT: return "an event";
+    case TT_OBJ_MUTEX: return "a mutex";
+    case TT_OBJ_SEMAPHORE: return "a semaphore";
+    case TT_OBJ_THREAD: return "a thread to end";
+    case TT_OBJ_PROCESS: return "a process to end";
+    case TT_OBJ_TIMER: return "a timer";
+    case TT_OBJ_IOCP: return "a completion port";
+    case TT_OBJ_FILE: return "a file";
+    default: return "an object";
+    }
+}
 
 static TT_AI void ab_nosuspend_leave(void)
 {

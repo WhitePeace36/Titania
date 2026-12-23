@@ -10,12 +10,16 @@
  *   vblank    DwmFlush for at least 110 ms
  *   io        GetOverlappedResult without an event for 60 ms, and alertable for 60 ms, on a pipe that is written to later
  *   log       as sleep, with a reader of the log that is behind: the next frame is long too
+ *   feed      the presenting thread waits for a semaphore that a thread named "FeederThread" releases; in one frame that thread computes
+ *             for 100 ms, in a later one it sleeps for 100 ms. "Cruncher" computes all the time and is not the reason
+ *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
+ *   two       as log, with two swapchains in one vkQueuePresentKHR
  *   gl        Sleep(100) between two SwapBuffers
  *   glwait    a SwapBuffers that waits for eight frames of the compositor
  *   d3dbusy, d3dsleep, d3dfaults   Direct3D 11 (DXVK presents on a thread of its own): this thread computes for 150 ms,
  *             sleeps for 100 ms, or touches new memory for 100 ms (32768 pages at least)
- * It prints how many frames were hitches, and how many differed a lot from the one before, by its own clock ("at least-at most": this clock and Titania's are not read at
- * the same moment), so a machine under load cannot change the verdict; frame_trace_check.sh compares that with the log.
+ * It prints how many frames were hitches, and how many differed a lot from the one before, by its own clock ("at least-at most": Titania reads the clock
+ * somewhere within the present), so a machine under load cannot change the verdict; frame_trace_check.sh compares that with the log.
  */
 #define WIN32_LEAN_AND_MEAN
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -45,36 +49,36 @@ static double now_ms(void)
 }
 static int cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 
-static double length[FRAMES + 1], last_present;
+/* a frame's shortest and longest possible length: Titania reads its clock somewhere within the present */
+static double least[FRAMES + 1], most[FRAMES + 1], last_from, last_to;
 static int frames;
-static void presented(void)
+static void presented(double from)
 {
-    double t = now_ms();
-    if (last_present != 0 && frames < FRAMES + 1) length[frames++] = t - last_present;
-    last_present = t;
+    double to = now_ms();
+    if (last_to != 0 && frames < FRAMES + 1) { least[frames] = from - last_to - 0.02; most[frames++] = to - last_from + 0.02; }
+    last_from = from; last_to = to;
 }
 /* the documented rule: at least 10 ms and more than 2.5 times the median of the last 32 frames, from the 17th on.
- * off: by how much the two clocks may differ on one frame */
-static int hitches(double off)
+ * possible: how many may be hitches, or how many must be */
+static int hitches(bool possible)
 {
     int n = 0;
     for (int i = 16; i < frames; i++) {
-        double s[FRAMES + 1];
-        memcpy(s, length, (size_t)i * sizeof *s);
+        double s[FRAMES + 1], len = possible ? most[i] : least[i];
+        memcpy(s, possible ? least : most, (size_t)i * sizeof *s);
         qsort(s, (size_t)i, sizeof *s, cmp);
-        n += length[i] + off >= 10 && length[i] + off > 2.5 * s[i / 2];
+        n += len >= 10 && len > 2.5 * s[i / 2];
     }
     return n;
 }
 
 /* frames more than 1.5 times longer or shorter than the one before, by at least 1 ms */
-static int changes(double off)
+static bool differ(double longer, double shorter) { return longer > 1.5 * shorter && longer - shorter >= 1; }
+static int changes(bool possible)
 {
     int n = 0;
-    for (int i = 1; i < frames; i++) {
-        double lo = min(length[i], length[i - 1]) - off, hi = max(length[i], length[i - 1]) + off;
-        n += hi > 1.5 * lo && hi - lo >= 1;
-    }
+    for (int i = 1; i < frames; i++)
+        n += possible ? differ(most[i], least[i - 1]) || differ(most[i - 1], least[i]) : differ(least[i], most[i - 1]) || differ(least[i - 1], most[i]);
     return n;
 }
 
@@ -188,12 +192,41 @@ static DWORD WINAPI fill_log(void *unused)
     return 0;
 }
 static HRESULT (WINAPI *dwm_flush)(void);
+static HANDLE fed;
+static bool stop_crunching;
+static void named(const WCHAR *name)
+{
+    HRESULT (WINAPI *describe)(HANDLE, PCWSTR) = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription");
+    if (!describe || FAILED(describe(GetCurrentThread(), name))) DIE("SetThreadDescription");
+}
+static void compute(double ms) { for (double t = cpu_ms(); cpu_ms() - t < ms;) {} }
+static DWORD WINAPI feeder(void *unused)
+{
+    (void)unused;
+    named(L"FeederThread");
+    for (int f = 0; f < FRAMES; f++) {
+        if (f == WARM) compute(100); else Sleep(f == WARM + 3 ? 100 : 12);
+        ReleaseSemaphore(fed, 1, NULL);
+    }
+    return 0;
+}
+static DWORD WINAPI cruncher(void *unused)
+{
+    (void)unused;
+    named(L"Cruncher");
+    while (!__atomic_load_n(&stop_crunching, __ATOMIC_RELAXED)) compute(1);
+    return 0;
+}
 static void long_frame(const char *mode)
 {
-    if (!strcmp(mode, "log")) CloseHandle(CreateThread(NULL, 0, fill_log, NULL, 0, NULL));
+    if (!strcmp(mode, "log") || !strcmp(mode, "two")) CloseHandle(CreateThread(NULL, 0, fill_log, NULL, 0, NULL));
     if (!strcmp(mode, "io")) { overlapped_reads(); return; }
     if (!strcmp(mode, "vblank")) {
-        for (double t = now_ms(); now_ms() - t < 110;) if (FAILED(dwm_flush())) DIE("DwmFlush");
+        for (double in = 0; in < 150;) {   /* (time in the calls: a machine under load may keep the thread from running between them) */
+            double t = now_ms();
+            if (FAILED(dwm_flush())) DIE("DwmFlush");
+            in += min(now_ms() - t, 17);
+        }
         return;
     }
     if (!strcmp(mode, "d3dbusy")) { for (double t = cpu_ms(); cpu_ms() - t < 150;) {} return; }   /* (95 have to be in the line: DXVK presents some ms after the game) */
@@ -216,12 +249,15 @@ static void long_frame(const char *mode)
     } else Sleep(100);
 }
 
+struct target { HWND hwnd; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[16]; VkCommandBuffer cb[16]; int ready[16]; };
 static int vulkan(const char *mode)
 {
+    const uint32_t targets = !strcmp(mode, "two") ? 2 : 1;
+    static struct target target[2];
     if (!(vk = LoadLibraryW(L"vulkan-1.dll"))) DIE("vulkan-1.dll");
     gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
     IFN(vkCreateInstance);
-    const char *iext[] = { "VK_KHR_surface", "VK_KHR_win32_surface" }, *dext[] = { "VK_KHR_swapchain" };
+    const char *iext[] = { "VK_KHR_surface", "VK_KHR_win32_surface" }, *dext[] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                  .enabledExtensionCount = 2, .ppEnabledExtensionNames = iext };
@@ -237,47 +273,54 @@ static int vulkan(const char *mode)
     n = 16;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, qp);
     while (qf < n && !(qp[qf].queueFlags & VK_QUEUE_GRAPHICS_BIT)) qf++;
-    HWND hwnd = window();
-    VkSurfaceKHR surf;
-    VkWin32SurfaceCreateInfoKHR wsi = { .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, .hinstance = GetModuleHandleW(NULL), .hwnd = hwnd };
-    VK(vkCreateWin32SurfaceKHR(inst, &wsi, NULL, &surf));
-    VkBool32 can = VK_FALSE;
-    VK(vkGetPhysicalDeviceSurfaceSupportKHR(pd, qf, surf, &can));
-    if (!can) { printf("FRAME_TRACE SKIP (the driver cannot present)\n"); return 0; }
+    for (struct target *w = target; w < target + targets; w++) {
+        w->hwnd = window();
+        VkWin32SurfaceCreateInfoKHR wsi = { .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, .hinstance = GetModuleHandleW(NULL), .hwnd = w->hwnd };
+        VK(vkCreateWin32SurfaceKHR(inst, &wsi, NULL, &w->surf));
+        VkBool32 can = VK_FALSE;
+        VK(vkGetPhysicalDeviceSurfaceSupportKHR(pd, qf, w->surf, &can));
+        if (!can) { printf("FRAME_TRACE SKIP (the driver cannot present)\n"); return 0; }
+    }
     float prio = 1;
     VkDeviceQueueCreateInfo dq = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qf, .queueCount = 1, .pQueuePriorities = &prio };
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &dq,
                                .enabledExtensionCount = 1, .ppEnabledExtensionNames = dext };
-    VK(vkCreateDevice(pd, &dci, NULL, &dev));
+    VkPhysicalDevicePresentIdFeaturesKHR ids = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .presentId = VK_TRUE };
+    VkPhysicalDevicePresentWaitFeaturesKHR waits = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &ids, .presentWait = VK_TRUE };
+    if (!strcmp(mode, "shown")) { dci.pNext = &waits; dci.enabledExtensionCount = 3; }
+    VkResult made = vkCreateDevice(pd, &dci, NULL, &dev);
+    if (made == VK_ERROR_EXTENSION_NOT_PRESENT && !strcmp(mode, "shown")) { printf("FRAME_TRACE SKIP (no VK_KHR_present_wait)\n"); return 0; }
+    VK(made);
     DFN(vkGetDeviceQueue); DFN(vkCreateSwapchainKHR); DFN(vkGetSwapchainImagesKHR); DFN(vkAcquireNextImageKHR); DFN(vkQueuePresentKHR);
     DFN(vkCreateFence); DFN(vkWaitForFences); DFN(vkResetFences); DFN(vkCreateShaderModule); DFN(vkCreatePipelineLayout);
     DFN(vkCreateCommandPool); DFN(vkAllocateCommandBuffers); DFN(vkBeginCommandBuffer); DFN(vkCmdPipelineBarrier); DFN(vkEndCommandBuffer);
     DFN(vkQueueSubmit); DFN(vkDeviceWaitIdle); DFN(vkDestroySwapchainKHR); DFN(vkDestroyDevice);
     VkQueue queue;
     vkGetDeviceQueue(dev, qf, 0, &queue);
-    VkSurfaceCapabilitiesKHR caps;
-    VkSurfaceFormatKHR fmt;
-    n = 1;
-    VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps));
-    if (vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf, &n, &fmt) < 0) DIE("formats");
-    VkSwapchainCreateInfoKHR sci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surf, .minImageCount = caps.minImageCount,
-        .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace, .imageExtent = caps.currentExtent, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE };
-    VkSwapchainKHR sc;
-    VK(vkCreateSwapchainKHR(dev, &sci, NULL, &sc));
-    VkImage img[16];
-    n = 16;
-    VK(vkGetSwapchainImagesKHR(dev, sc, &n, img));
+    for (struct target *w = target; w < target + targets; w++) {
+        VkSurfaceCapabilitiesKHR caps;
+        VkSurfaceFormatKHR fmt;
+        n = 1;
+        VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, w->surf, &caps));
+        if (vkGetPhysicalDeviceSurfaceFormatsKHR(pd, w->surf, &n, &fmt) < 0) DIE("formats");
+        VkSwapchainCreateInfoKHR sci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = w->surf, .minImageCount = caps.minImageCount,
+            .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace, .imageExtent = caps.currentExtent, .imageArrayLayers = 1,
+            .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .preTransform = caps.currentTransform,
+            .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE };
+        VK(vkCreateSwapchainKHR(dev, &sci, NULL, &w->sc));
+        n = 16;
+        VK(vkGetSwapchainImagesKHR(dev, w->sc, &n, w->img));
+    }
     VkFence fence;
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VK(vkCreateFence(dev, &fi, NULL, &fence));
     VkCommandPool pool;
     VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qf };
     VK(vkCreateCommandPool(dev, &cpi, NULL, &pool));
-    VkCommandBuffer cb[16];
-    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = n };
-    VK(vkAllocateCommandBuffers(dev, &cai, cb));
+    for (struct target *w = target; w < target + targets; w++) {
+        VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 16 };
+        VK(vkAllocateCommandBuffers(dev, &cai, w->cb));
+    }
     static const uint32_t spirv[] = {   /* a compute shader that does nothing */
         0x07230203, 0x00010000, 0, 5, 0, 2 << 16 | 17, 1, 3 << 16 | 14, 0, 1, 5 << 16 | 15, 5, 3, 0x6e69616d, 0,
         6 << 16 | 16, 3, 17, 1, 1, 1, 2 << 16 | 19, 1, 3 << 16 | 33, 2, 1, 5 << 16 | 54, 1, 3, 0, 2, 2 << 16 | 248, 4, 1 << 16 | 253, 1 << 16 | 56 };
@@ -286,39 +329,59 @@ static int vulkan(const char *mode)
     VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     VK(vkCreatePipelineLayout(dev, &pli, NULL, &layout));
 
+    HANDLE feeding[2] = { NULL, NULL };
+    if (!strcmp(mode, "feed")) {
+        fed = CreateSemaphoreW(NULL, 0, FRAMES, NULL);
+        feeding[0] = CreateThread(NULL, 0, feeder, NULL, 0, NULL);
+        feeding[1] = CreateThread(NULL, 0, cruncher, NULL, 0, NULL);
+        if (!fed || !feeding[0] || !feeding[1]) DIE("threads");
+    }
     for (int f = 0; f < FRAMES; f++) {
         if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
+        else if (fed) { if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder"); }
+        else if (f == WARM && !strcmp(mode, "shown")) {
+            DFN(vkWaitForPresentKHR);
+            VkResult r = vkWaitForPresentKHR(dev, target[0].sc, 1000, 100000000);
+            if (r != VK_TIMEOUT) DIE("vkWaitForPresentKHR -> %d", (int)r);
+        }
         else if (f == WARM) long_frame(mode);
         else Sleep(12);
-        uint32_t i;
-        static int ready[16];
-        VK(vkAcquireNextImageKHR(dev, sc, 5000000000ull, VK_NULL_HANDLE, fence, &i));
-        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull));
-        VK(vkResetFences(dev, 1, &fence));
-        if (!ready[i]) {   /* its first use: the layout a present needs */
+        uint32_t index[2];
+        VkSwapchainKHR sc[2];
+        for (uint32_t k = 0; k < targets; k++) {
+            struct target *w = &target[k];
+            uint32_t i;
+            sc[k] = w->sc;
+            VK(vkAcquireNextImageKHR(dev, w->sc, 5000000000ull, VK_NULL_HANDLE, fence, &i));
+            index[k] = i;
+            VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull));
+            VK(vkResetFences(dev, 1, &fence));
+            if (w->ready[i]) continue;   /* its first use: the layout a present needs */
             VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                       .image = img[i], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb[i] };
-            VK(vkBeginCommandBuffer(cb[i], &bi));
-            vkCmdPipelineBarrier(cb[i], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-            VK(vkEndCommandBuffer(cb[i]));
+                                       .image = w->img[i], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &w->cb[i] };
+            VK(vkBeginCommandBuffer(w->cb[i], &bi));
+            vkCmdPipelineBarrier(w->cb[i], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            VK(vkEndCommandBuffer(w->cb[i]));
             VK(vkQueueSubmit(queue, 1, &si, fence));
             VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull));
             VK(vkResetFences(dev, 1, &fence));
-            ready[i] = 1;
+            w->ready[i] = 1;
         }
-        VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &sc, .pImageIndices = &i };
+        VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = targets, .pSwapchains = sc, .pImageIndices = index };
+        double from = now_ms();
         VK(vkQueuePresentKHR(queue, &pi));
-        presented();
+        presented(from);
     }
+    if (fed) { stop_crunching = true; WaitForMultipleObjects(2, feeding, TRUE, 20000); }
     VK(vkDeviceWaitIdle(dev));
-    vkDestroySwapchainKHR(dev, sc, NULL);
+    for (uint32_t k = 0; k < targets; k++) vkDestroySwapchainKHR(dev, target[k].sc, NULL);
     vkDestroyDevice(dev, NULL);
-    vkDestroySurfaceKHR(inst, surf, NULL);
+    for (uint32_t k = 0; k < targets; k++) vkDestroySurfaceKHR(inst, target[k].surf, NULL);
     vkDestroyInstance(inst, NULL);
-    DestroyWindow(hwnd);
+    for (uint32_t k = 0; k < targets; k++) DestroyWindow(target[k].hwnd);
     return 1;
 }
 
@@ -344,8 +407,10 @@ static int gl(bool wait)
         Sleep(f == WARM && !wait ? 100 : 12);
         if (wait && f == WARM - 1) interval(8);   /* (the next SwapBuffers waits for this one's eight frames) */
         if (wait && f == WARM + 1) interval(0);
+        double from = now_ms();
         if (!SwapBuffers(dc)) DIE("SwapBuffers");
-        presented();
+        double to = now_ms();
+        presented(max(from, to - 1));   /* (Titania reads the clock at the end; the wait for the compositor comes before that) */
     }
     current(NULL, NULL);
     return 1;
@@ -375,8 +440,9 @@ static int d3d(const char *mode)
         if (f == WARM) long_frame(mode); else Sleep(12);
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
         ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, col);
+        double from = now_ms();
         if (FAILED(IDXGISwapChain_Present(sc, 0, 0))) DIE("Present");
-        presented();
+        presented(from);
     }
     ID3D11RenderTargetView_Release(rtv); ID3D11Texture2D_Release(bb); IDXGISwapChain_Release(sc); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dv);
     return 1;
@@ -392,7 +458,7 @@ int main(int argc, char **argv)
     }
     if (!(d3d11 ? d3d(mode) : !strncmp(mode, "gl", 2) ? gl(!strcmp(mode, "glwait")) : vulkan(mode))) return 0;
     /* the frame after the long one ends for this clock when its lines are written, and Direct3D presents on another thread */
-    if (d3d11 || !strcmp(mode, "log")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", d3d11 ? 1 : 2, FRAMES, FRAMES); return 0; }
-    printf("FRAME_TRACE OK hitches=%d-%d changes=%d-%d\n", hitches(-5), hitches(5), changes(-1), changes(1));
+    if (d3d11 || !strcmp(mode, "log") || !strcmp(mode, "two")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", d3d11 ? 1 : 2, FRAMES, FRAMES); return 0; }
+    printf("FRAME_TRACE OK hitches=%d-%d changes=%d-%d\n", hitches(false), hitches(true), changes(false), changes(true));
     return 0;
 }

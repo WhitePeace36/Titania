@@ -123,7 +123,7 @@ int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
 {
     return (int)tt_wait_syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
 }
-int tt_futex_wake(uint32_t *addr, int n) { return (int)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
+int tt_futex_wake(uint32_t *addr, int n) { return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
 uint64_t tt_monotonic_100ns(void)
 {

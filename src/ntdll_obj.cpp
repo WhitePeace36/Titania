@@ -533,7 +533,7 @@ bool futex_wait_until(uint32_t *word, uint32_t val, obj_deadline &dl)
     if (r < 0 && errno == ETIMEDOUT) return !obj_deadline_expired(dl, true);
     return true;
 }
-void futex_wake(uint32_t *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0); }
+void futex_wake(uint32_t *word) { tt_wake_syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0); }
 /* Nt calls leave the thread's last error alone; the kernel32 calls underneath set it */
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
@@ -2904,7 +2904,7 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
         return want > 0 && tt_thread_foreign((DWORD)want) ? (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_INVALID_CID;
     }
     uint32_t prev = __atomic_exchange_n(&target->alert_word, 1, __ATOMIC_ACQ_REL);
-    if (prev == 2) syscall(SYS_futex, &target->alert_word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    if (prev == 2) tt_wake_syscall(SYS_futex, &target->alert_word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     tt_thread_unref(target);
     tt_nosuspend_leave();
     return ST_SUCCESS;

@@ -3547,10 +3547,15 @@ static unsigned vfree_traces;   /* VirtualFree's decommit and release lines (TIT
 static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD err, const void *ra)
 {
     /* no memory: with TITANIA_DEBUG=1 too. Each error has its own budget: a hook engine probes for free memory near a
-     * module with failing calls (bug: 200 of those hid every later failure) */
+     * module with failing calls (bug: 200 of those hid every later failure). A thread's first failure with each error is
+     * always logged (bug: the budget one thread had used up hid another thread's only one) */
     static unsigned n[64];
+    static __thread uint64_t failed;
     const bool no_memory = err == ERROR_NOT_ENOUGH_MEMORY || err == 1455 /* ERROR_COMMITMENT_LIMIT */;
-    if (tt_code_is_titania(ra) || (!no_memory && tt_debug < 2) || !tt_trace_budget(&n[err % 64], "VirtualAlloc failures")) return;
+    if (tt_code_is_titania(ra) || (!no_memory && tt_debug < 2)) return;
+    const bool first = !(failed >> (err % 64) & 1);
+    failed |= 1ull << (err % 64);
+    if (!tt_trace_budget(&n[err % 64], "VirtualAlloc failures") && !first) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(ra, c, sizeof c);
