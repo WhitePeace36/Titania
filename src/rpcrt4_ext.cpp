@@ -1779,7 +1779,9 @@ static WINAPI LONG tt_RpcServerUseProtseqIfA(char *protseq, unsigned int max_cal
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfW(WCHAR *protseq, unsigned int max_calls, void *if_spec, void *sd)
 {
-    (void)if_spec;
+    /* the endpoint comes from the interface; without one: Windows 11, sweep169 rpc2.after_UseProtseqIfW_no_endpoint */
+    auto *spec = (const RPC_INTERFACE_ *)if_spec;
+    if (spec && tt_mem_readable(spec, sizeof *spec) && !spec->RpcProtseqEndpointCount) return 1703;   /* RPC_S_INVALID_RPC_PROTSEQ */
     return tt_RpcServerUseProtseqExW(protseq, max_calls, sd, nullptr);
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfExA(char *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)

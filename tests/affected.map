@@ -587,7 +587,7 @@ src/user32_mag_desk_ime_ext.cpp ^(user32_mag_desk_ime_562|user32_rim_inject_559|
 tests/user32_mag_desk_ime_562.c ^user32_mag_desk_ime_562\b
 src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|user32_rim_inject_559|user32_dwm_band_556|user32 resources|winhier|export_parity|builtin)\b
 tests/user32_shell_legacy_564.c ^user32_shell_legacy_564\b
-src/ole32_ole1.cpp ^(ole_wave1_573|p3_com_450|storage|comrt|export_parity|builtin)\b
+src/ole32_ole1.cpp ^(ole_wave1_573|hunt6_wave_n_1439|hostile_qi_b_1436|p3_com_450|storage|comrt|export_parity|builtin)\b
 tests/ole_wave1_573.c ^ole_wave1_573\b
 tests/k32conf_584*.c    ^k32conf_584\b
 src/file_path.cpp       ^k32conf_584\b
@@ -6761,6 +6761,26 @@ src/mf_attr.h                  ^wave_1408_h4_alloc_unify\b
 src/mfreader.cpp               ^wave_1408_h4_alloc_unify\b
 src/quartz.cpp                 ^wave_1408_h4_alloc_unify\b
 tests/wave_1408_h4_alloc_unify.c ^wave_1408_h4_alloc_unify\b
+include/rpc_server_flag.h      ^com_server_state_1440\b
+src/util/com_identity.h        ^(com_server_state_1440|marshal)\b
+src/util/com_identity.h        ^gameinput
+src/esent.cpp                  ^(com_server_state_1440|wave_1158_p1_p2_rpc_dbg_esent_pdh)\b
+src/pdh.cpp                    ^com_server_state_1440\b
+src/rpcrt4.cpp                 ^com_server_state_1440\b
+src/rpc_rt.cpp                 ^com_server_state_1440\b
+src/rpcrt4_ext.cpp             ^com_server_state_1440\b
+src/com_runtime.cpp            ^com_server_state_1440\b
+src/marshal.cpp                ^com_server_state_1440\b
+src/tapi32.cpp                 ^com_server_state_1440\b
+src/rasapi32.cpp               ^com_server_state_1440\b
+src/ws2_32_dns.cpp             ^com_server_state_1440\b
+src/shell_ext.cpp              ^com_server_state_1440\b
+src/misc.cpp                   ^com_server_state_1440\b
+src/qmgr.cpp                   ^com_server_state_1440\b
+src/p4_satellites.cpp          ^com_server_state_1440\b
+src/ieframe_webbrowser.cpp     ^com_server_state_1440\b
+src/p2_launcher_ui_classes.cpp ^com_server_state_1440\b
+tests/com_server_state_1440.c  ^com_server_state_1440\b
 Makefile                       ^wave_1409_h4_tls_apc_iocp\b
 include/titania.h              ^wave_1409_h4_tls_apc_iocp\b
 src/sync.cpp                   ^wave_1409_h4_tls_apc_iocp\b

@@ -23,6 +23,7 @@
 #include "util/fnv1a.h"
 #include "util/url_pct.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -624,6 +625,8 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (ps == PS_NONE) return RPC_S_PROTSEQ_NOT_SUPPORTED;
     std::string ep = ep_in ? *ep_in : std::string();
     if (ep_in && !endpoint_valid(ps, ep)) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    /* recorded for a\b/c (sweep169 rpc2.after_UseProtseqEpW_ncalrpc_bad_endpoint); inferred that the backslash is what counts */
+    if (ep_in && ps == PS_LRPC && ep.find('\\') != std::string::npos) return RPC_S_INVALID_ENDPOINT_FORMAT;
     if (!ep_in) {   /* a dynamic endpoint, unless the server has one already */
         {
             tt::ScopedLock l(srv_lock);
@@ -672,6 +675,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (!t) { delete arg; close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
     tt_handle_close(t);
     endpoints->push_back({ ps, PROTSEQ_NAME[ps], ep, path, fd });
+    tt_rpc_server_start();
     return 0;
 }
 
@@ -1083,16 +1087,15 @@ static bool rpc_probe_w(const WCHAR *s)
     size_t n = 0;
     return tt_safe_cwcsnlen(s, 65536, &n);
 }
-/* no StringBinding: Win11 26100 returns RPC_S_OK before looking at the parts (even a bad object UUID) */
+/* no StringBinding: Win11 26100's W form returns RPC_S_OK before looking at the parts, the A form checks them */
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
 {
-    if (!out) return 0;
-    if (!tt_mem_writable(out, sizeof(*out)) ||
+    if ((out && !tt_mem_writable(out, sizeof(*out))) ||
         !rpc_probe_a(obj) || !rpc_probe_a(ps) || !rpc_probe_a(addr) || !rpc_probe_a(ep) || !rpc_probe_a(opt))
         return RPC_S_INVALID_ARG;
     std::string s;
     DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
-    if (st) return (LONG)st;
+    if (st || !out) return (LONG)st;
     *out = dup_a(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
 }

@@ -389,15 +389,14 @@ static void test_crypt32_props_and_cycles(void)
     VirtualFree(gp, 0, MEM_RELEASE);
 }
 
-/* 5. P1 #6: FillLockBytes re-entrant WriteAt -> FillAppend must not self-deadlock */
+/* 5. P1 #6: a program's ILockBytes whose WriteAt calls back into the object that writes must not self-deadlock */
 typedef struct ReentrantLB {
     ILockBytes iface;
     LONG refs;
-    IFillLockBytes *flb;
-    int depth;
+    IStorage *stg;
     int inner_called;
-    HRESULT inner_hr;
-    BYTE buf[64];
+    HRESULT inner_stat, inner_hr;
+    BYTE buf[65536];
     ULONG size;
 } ReentrantLB;
 
@@ -437,23 +436,31 @@ static HRESULT WINAPI rlb_ReadAt(ILockBytes *iface, ULARGE_INTEGER off, void *pv
 static HRESULT WINAPI rlb_WriteAt(ILockBytes *iface, ULARGE_INTEGER off, const void *pv, ULONG cb, ULONG *pcbWritten)
 {
     ReentrantLB *self = (ReentrantLB *)iface;
-    if (self->depth == 0 && self->flb) {
-        self->depth++;
-        ULONG w2 = 0;
-        self->inner_hr = IFillLockBytes_FillAppend(self->flb, "BBBB", 4, &w2);
+    if (self->stg && !self->inner_called) {
         self->inner_called = 1;
-        self->depth--;
+        STATSTG st;
+        IStream *s = NULL;
+        self->inner_stat = IStorage_Stat(self->stg, &st, STATFLAG_NONAME);
+        self->inner_hr = IStorage_CreateStream(self->stg, L"inner", STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &s);
+        if (s) { IStream_Write(s, "BBBB", 4, NULL); IStream_Release(s); }
     }
+    if (pcbWritten) *pcbWritten = 0;
+    if (off.QuadPart > sizeof(self->buf) || cb > sizeof(self->buf) - (ULONG)off.QuadPart) return STG_E_MEDIUMFULL;
     ULONG pos = (ULONG)off.QuadPart;
-    if (pos + cb <= sizeof(self->buf)) {
-        memcpy(self->buf + pos, pv, cb);
-        if (pos + cb > self->size) self->size = pos + cb;
-    }
+    memcpy(self->buf + pos, pv, cb);
+    if (pos + cb > self->size) self->size = pos + cb;
     if (pcbWritten) *pcbWritten = cb;
     return S_OK;
 }
 static HRESULT WINAPI rlb_Flush(ILockBytes *iface) { (void)iface; return S_OK; }
-static HRESULT WINAPI rlb_SetSize(ILockBytes *iface, ULARGE_INTEGER cb) { (void)iface; (void)cb; return S_OK; }
+static HRESULT WINAPI rlb_SetSize(ILockBytes *iface, ULARGE_INTEGER cb)
+{
+    ReentrantLB *self = (ReentrantLB *)iface;
+    if (cb.QuadPart > sizeof(self->buf)) return STG_E_MEDIUMFULL;
+    if ((ULONG)cb.QuadPart > self->size) memset(self->buf + self->size, 0, (ULONG)cb.QuadPart - self->size);
+    self->size = (ULONG)cb.QuadPart;
+    return S_OK;
+}
 static HRESULT WINAPI rlb_LockRegion(ILockBytes *iface, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { (void)iface; (void)a; (void)b; (void)c; return S_OK; }
 static HRESULT WINAPI rlb_UnlockRegion(ILockBytes *iface, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { (void)iface; (void)a; (void)b; (void)c; return S_OK; }
 static HRESULT WINAPI rlb_Stat(ILockBytes *iface, STATSTG *st, DWORD f)
@@ -479,24 +486,52 @@ static void test_fill_lockbytes_reentrant(void)
     CHECK(pGetFLB != NULL, "StgGetIFillLockBytesOnILockBytes export");
     if (!pGetFLB) return;
 
-    ReentrantLB rlb;
+    static ReentrantLB rlb;
     memset(&rlb, 0, sizeof(rlb));
     rlb.iface.lpVtbl = &g_rlb_vtbl;
     rlb.refs = 1;
 
     IFillLockBytes *flb = NULL;
     HRESULT hr = pGetFLB(&rlb.iface, &flb);
-    CHECK(hr == S_OK && flb != NULL, "StgGetIFillLockBytesOnILockBytes hr=0x%lx", (unsigned long)hr);
-    if (flb) {
-        rlb.flb = flb;
-        ULONG written = 0;
-        hr = IFillLockBytes_FillAppend(flb, "AAAA", 4, &written);
-        CHECK(hr == S_OK && written == 4 && rlb.inner_called == 1 && rlb.inner_hr == S_OK,
-              "Re-entrant FillAppend hr=0x%lx w=%lu inner=%d ihr=0x%lx",
-              (unsigned long)hr, (unsigned long)written, rlb.inner_called, (unsigned long)rlb.inner_hr);
-        rlb.flb = NULL;
-        IFillLockBytes_Release(flb);
+    /* not implemented on Windows 11 (wave_1173:489): no program's array is ever filled */
+    CHECK(hr == (HRESULT)0x800300FEu && flb == NULL, "StgGetIFillLockBytesOnILockBytes hr=0x%lx", (unsigned long)hr);
+    CHECK(rlb.refs == 1 && rlb.inner_called == 0, "the array is left alone refs=%ld", (long)rlb.refs);
+
+    /* the way that is left: a compound file over the program's array, whose WriteAt uses the same storage */
+    const DWORD rw = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+    IStorage *stg = NULL;
+    IStream *s = NULL;
+    hr = StgCreateDocfileOnILockBytes(&rlb.iface, STGM_CREATE | rw, 0, &stg);
+    CHECK(hr == S_OK && stg, "StgCreateDocfileOnILockBytes(program's array) hr=0x%lx", (unsigned long)hr);
+    if (!stg) return;
+    hr = IStorage_CreateStream(stg, L"outer", rw, 0, 0, &s);
+    CHECK(hr == S_OK && s, "CreateStream(outer) hr=0x%lx", (unsigned long)hr);
+    if (s) {
+        rlb.stg = stg;
+        CHECK(IStream_Write(s, "AAAA", 4, NULL) == S_OK, "write outer");
+        IStream_Release(s);
+        hr = IStorage_Commit(stg, STGC_DEFAULT);
+        rlb.stg = NULL;
+        CHECK(hr == S_OK && rlb.inner_called == 1 && rlb.inner_stat == S_OK && rlb.inner_hr == S_OK,
+              "re-entrant WriteAt: commit 0x%lx called %d stat 0x%lx create 0x%lx", (unsigned long)hr, rlb.inner_called,
+              (unsigned long)rlb.inner_stat, (unsigned long)rlb.inner_hr);
     }
+    IStorage_Release(stg);
+    stg = NULL;
+    hr = StgOpenStorageOnILockBytes(&rlb.iface, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg);
+    CHECK(hr == S_OK && stg, "reopen after a re-entrant WriteAt hr=0x%lx", (unsigned long)hr);
+    static const struct { const WCHAR *name; const char *data; } want[] = { { L"outer", "AAAA" }, { L"inner", "BBBB" } };
+    for (int i = 0; stg && i < 2; i++) {
+        char b[8];
+        ULONG n = 0;
+        s = NULL;
+        hr = IStorage_OpenStream(stg, want[i].name, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &s);
+        CHECK(hr == S_OK && s && IStream_Read(s, b, sizeof b, &n) == S_OK && n == 4 && !memcmp(b, want[i].data, 4),
+              "%ls after a re-entrant WriteAt hr=0x%lx n=%lu", want[i].name, (unsigned long)hr, n);
+        if (s) IStream_Release(s);
+    }
+    if (stg) IStorage_Release(stg);
+    CHECK(rlb.refs == 1, "the array is released refs=%ld", (long)rlb.refs);
 }
 
 /* 6. P1 #7: IPropertyStorage ReadMultiple/WriteMultiple/SetClass/Commit with PAGE_GUARD pointers */

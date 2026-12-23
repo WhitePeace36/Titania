@@ -72,7 +72,7 @@ static void test_rpc(void)
 
     CHECK(RpcStringBindingComposeW((RPC_WSTR)L"not-a-uuid", (RPC_WSTR)L"ncalrpc", NULL, NULL, NULL, NULL) == RPC_S_OK);
     CHECK(RpcStringBindingComposeW((RPC_WSTR)L"not-a-uuid", (RPC_WSTR)L"ncalrpc", NULL, NULL, NULL, &sb) == RPC_S_INVALID_STRING_UUID);
-    CHECK(RpcStringBindingComposeA((RPC_CSTR)"not-a-uuid", (RPC_CSTR)"ncalrpc", NULL, NULL, NULL, NULL) == RPC_S_OK);
+    CHECK(RpcStringBindingComposeA((RPC_CSTR)"not-a-uuid", (RPC_CSTR)"ncalrpc", NULL, NULL, NULL, NULL) == RPC_S_INVALID_STRING_UUID);   /* Windows 11, wave_1111:75 */
 
     RPC_BINDING_HANDLE h = (RPC_BINDING_HANDLE)(ULONG_PTR)0xdead;
     CHECK(RpcBindingCopy(NULL, &h) == RPC_S_INVALID_ARG);
@@ -158,7 +158,8 @@ static void test_storage(void)
     CHECK(StgCreateDocfileOnILockBytes(lb, STGM_CREATE | RW_EX, 0, &stg) == S_OK);
     ILockBytes_Release(lb);
     if (!stg) return;
-    CHECK(IStorage_CreateStream(stg, L"", RW_EX, 0, 0, &stm) == STG_E_INVALIDNAME);
+    CHECK(IStorage_CreateStream(stg, L"", RW_EX, 0, 0, &stm) == S_OK && stm);   /* Windows 11, wave_1111:161 */
+    if (stm) { IStream_Release(stm); stm = NULL; }
     CHECK(IStorage_CreateStream(stg, L"data", RW_EX, 0, 0, &stm) == S_OK);
     if (stm) {
         CHECK(IStream_Stat(stm, &st, STATFLAG_NOOPEN) == STG_E_INVALIDFLAG);

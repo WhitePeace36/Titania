@@ -227,7 +227,7 @@ HRESULT File::open(Backing *b, bool wr)
             if (i >= dir.size() || seen[i]) return STG_E_DOCFILECORRUPT;
             seen[i] = 1;
             Entry &e = dir[i];
-            if ((e.type != T_STORAGE && e.type != T_STREAM) || (e.name.empty() && e.type != T_STORAGE) || e.name.size() > 31) return STG_E_DOCFILECORRUPT;
+            if ((e.type != T_STORAGE && e.type != T_STREAM) || e.name.size() > 31) return STG_E_DOCFILECORRUPT;
             parent[i] = st;
             if (e.left != NOSTREAM) stack.push_back(e.left);
             if (e.right != NOSTREAM) stack.push_back(e.right);
@@ -706,8 +706,8 @@ HRESULT File::find(uint32_t p, const ustr &name, uint32_t *out)
 HRESULT File::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *out)
 {
     if (!writable) return STG_E_ACCESSDENIED;
-    /* the entry holds 31 characters; Win11 26100 names a storage L"" */
-    if ((name.empty() && type != T_STORAGE) || name.size() > 31) return STG_E_INVALIDNAME;
+    /* the entry holds 31 characters; Win11 26100 names a storage or stream L"" */
+    if (name.size() > 31) return STG_E_INVALIDNAME;
     uint32_t x;
     if (find(p, name, &x) >= 0) return STG_E_FILEALREADYEXISTS;
     uint32_t i;
@@ -774,7 +774,7 @@ HRESULT File::rename(uint32_t n, const ustr &name)
 {
     if (!writable) return STG_E_ACCESSDENIED;
     if (n == 0 || n >= dir.size() || dir[n].type == T_EMPTY) return STG_E_FILENOTFOUND;
-    if ((name.empty() && dir[n].type != T_STORAGE) || name.size() > 31) return STG_E_INVALIDNAME;
+    if (name.size() > 31) return STG_E_INVALIDNAME;   /* L"" is a name (Windows 11, sweep166 RenameElement_to_it.empty) */
     uint32_t x;
     if (find(parent[n], name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
     dir[n].name = name;
@@ -1155,10 +1155,9 @@ static InfoSet full_set(const Info &i)
     return s;
 }
 
-/* a new element (and all below it) into storage bparent of the base */
-HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, int depth)
+/* a new element into storage bparent of the base; a storage's contents go to `work` */
+HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, Work &work)
 {
-    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
     Node &o = nodes[on];
     uint32_t bn;
     HRESULT hr = base->create(bparent, o.inf.name, o.inf.type, &bn);
@@ -1168,18 +1167,14 @@ HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, int depth)
     if (nodes[on].inf.type == T_STREAM) {
         Node &s = nodes[on];
         if (s.own && s.data->size() && (hr = base->write(bn, 0, s.data->data(), s.data->size())) < 0) return hr;
-    } else {
-        std::vector<uint32_t> k = nodes[on].kids;
-        for (uint32_t c : k) if (!nodes[c].dead && (hr = commit_new(c, bn, depth + 1)) < 0) return hr;
-    }
+    } else work.push_back({ on, bn });
     return S_OK;
 }
 
-/* the changes below node on into base storage bn; the overlay keeps them until finish() */
-HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
+/* the changes directly below node on into base storage bn, its storages to `work`; the overlay keeps them until finish() */
+HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
 {
     HRESULT hr;
-    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
     if (nodes[on].dirty && (hr = base->set_info(bn, full_set(nodes[on].inf))) < 0) return hr;
     if (!nodes[on].loaded) return S_OK;
     std::vector<uint32_t> bk, keep;
@@ -1204,7 +1199,7 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
     for (uint32_t c : ren) if ((hr = base->rename(nodes[c].b, nodes[c].inf.name)) < 0) return hr;
     for (uint32_t c : k) {
         if (nodes[c].dead) continue;
-        if (nodes[c].b == NOSTREAM) { if ((hr = commit_new(c, bn, depth + 1)) < 0) return hr; continue; }
+        if (nodes[c].b == NOSTREAM) { if ((hr = commit_new(c, bn, work)) < 0) return hr; continue; }
         if (nodes[c].inf.type == T_STREAM) {
             Node &s = nodes[c];
             if (s.own) {
@@ -1212,7 +1207,7 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
                 if (s.data->size() && (hr = base->write(s.b, 0, s.data->data(), s.data->size())) < 0) return hr;
             }
             if (s.dirty && (hr = base->set_info(s.b, full_set(s.inf))) < 0) return hr;
-        } else if ((hr = commit_dir(c, nodes[c].b, depth + 1)) < 0) return hr;
+        } else work.push_back({ c, nodes[c].b });
     }
     return S_OK;
 }
@@ -1220,7 +1215,14 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
 HRESULT Overlay::apply()
 {
     if (!base_alive()) return STG_E_REVERTED;
-    return commit_dir(0, base_root, 0);
+    /* no recursion: nesting has no limit when the storages are created, so the commit must not have one either */
+    Work work = { { 0, base_root } };
+    while (!work.empty()) {
+        auto [on, bn] = work.back(); work.pop_back();
+        HRESULT hr = commit_dir(on, bn, work);
+        if (hr < 0) return hr;
+    }
+    return S_OK;
 }
 
 /* committed: the base holds the data now */
@@ -1263,41 +1265,48 @@ HRESULT Overlay::commit()
 
 /* ------------------------------------------------------------------ copying between trees */
 
-HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std::vector<ustr> *skip, bool skip_storages, bool skip_streams, int depth)
+static HRESULT copy_stream(Tree *src, uint32_t from, Tree *dst, uint32_t to)
 {
-    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
-    Info si;
-    HRESULT hr = src->info(from, si);
+    HRESULT hr = dst->set_size(to, 0);
     if (hr < 0) return hr;
-    if (si.type == T_STREAM) {
-        if ((hr = dst->set_size(to, 0)) < 0) return hr;
-        std::vector<uint8_t> buf(65536);
-        for (uint64_t off = 0;;) {
-            size_t got = 0;
-            if ((hr = src->read(from, off, buf.data(), buf.size(), &got)) < 0) return hr;
-            if (!got) break;
-            if ((hr = dst->write(to, off, buf.data(), got)) < 0) return hr;
-            off += got;
-        }
-        return S_OK;
+    std::vector<uint8_t> buf(65536);
+    for (uint64_t off = 0;;) {
+        size_t got = 0;
+        if ((hr = src->read(from, off, buf.data(), buf.size(), &got)) < 0) return hr;
+        if (!got) return S_OK;
+        if ((hr = dst->write(to, off, buf.data(), got)) < 0) return hr;
+        off += got;
     }
-    InfoSet s;
-    s.clsid = si.clsid; s.state_bits = si.state; s.state_mask = ~0u;
-    if ((hr = dst->set_info(to, s)) < 0) return hr;
-    std::vector<uint32_t> k;
-    if ((hr = src->kids(from, k)) < 0) return hr;
-    for (uint32_t c : k) {
-        Info ci;
-        if ((hr = src->info(c, ci)) < 0) return hr;
-        if (skip) { bool sk = false; for (auto &n : *skip) if (!name_cmp(n, ci.name)) sk = true; if (sk) continue; }
-        if ((ci.type == T_STORAGE && skip_storages) || (ci.type == T_STREAM && skip_streams)) continue;
-        uint32_t d;
-        if (dst->find(to, ci.name, &d) >= 0) {
-            Info di;
-            dst->info(d, di);
-            if (di.type != ci.type) { if ((hr = dst->destroy(d)) < 0) return hr; if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr; }
-        } else if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr;
-        if ((hr = copy_element(src, c, dst, d, nullptr, skip_storages, skip_streams, depth + 1)) < 0) return hr;
+}
+HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std::vector<ustr> *skip, bool skip_storages, bool skip_streams)
+{
+    /* no recursion; in the order of one. Windows 11 copies 4000 levels (sweep169 com.IStorage_CopyTo.*), more is not recorded */
+    constexpr int COPY_DEPTH = 4000;
+    struct Item { uint32_t from, to; int depth; };   /* depth 0: `to` is the copy itself, else the storage to make it in */
+    std::vector<Item> work = { { from, to, 0 } };
+    while (!work.empty()) {
+        Item it = work.back(); work.pop_back();
+        Info si;
+        HRESULT hr = src->info(it.from, si);
+        if (hr < 0) return hr;
+        if (it.depth > COPY_DEPTH && si.type == T_STORAGE) return STG_E_INSUFFICIENTMEMORY;
+        uint32_t d = it.to;
+        if (it.depth) {
+            if (it.depth == 1 && skip) { bool sk = false; for (auto &n : *skip) if (!name_cmp(n, si.name)) sk = true; if (sk) continue; }
+            if ((si.type == T_STORAGE && skip_storages) || (si.type == T_STREAM && skip_streams)) continue;
+            if (dst->find(it.to, si.name, &d) >= 0) {
+                Info di;
+                dst->info(d, di);
+                if (di.type != si.type) { if ((hr = dst->destroy(d)) < 0) return hr; if ((hr = dst->create(it.to, si.name, si.type, &d)) < 0) return hr; }
+            } else if ((hr = dst->create(it.to, si.name, si.type, &d)) < 0) return hr;
+        }
+        if (si.type == T_STREAM) { if ((hr = copy_stream(src, it.from, dst, d)) < 0) return hr; continue; }
+        InfoSet s;
+        s.clsid = si.clsid; s.state_bits = si.state; s.state_mask = ~0u;
+        if ((hr = dst->set_info(d, s)) < 0) return hr;
+        std::vector<uint32_t> k;
+        if ((hr = src->kids(it.from, k)) < 0) return hr;
+        for (size_t i = k.size(); i-- > 0;) work.push_back({ k[i], d, it.depth + 1 });
     }
     return S_OK;
 }

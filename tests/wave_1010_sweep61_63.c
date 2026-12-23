@@ -370,7 +370,7 @@ static void test_storage(void)
     CHECK(IStorage_CreateStream(stg, L"t", RW_EX, 0, 0, &x) == STG_E_FILEALREADYEXISTS, "a closed one exists");
     /* rename: the destination first */
     CHECK(IStorage_RenameElement(stg, L"zz", L"s") == STG_E_ACCESSDENIED, "rename onto an open element");
-    CHECK(IStorage_RenameElement(stg, L"zz", L"t") == STG_E_FILEALREADYEXISTS, "rename onto an existing element");
+    CHECK(IStorage_RenameElement(stg, L"zz", L"t") == STG_E_ACCESSDENIED, "rename onto an existing element");   /* Windows 11, wave_1010:373 */
     CHECK(IStorage_RenameElement(stg, L"zz", L"q") == STG_E_FILENOTFOUND, "rename of a missing element");
     /* Seek zeroes the new position first */
     LARGE_INTEGER zero; zero.QuadPart = 0;

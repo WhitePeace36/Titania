@@ -39,6 +39,7 @@ static HRESULT (WINAPI *pOleCreateLinkEx)(IMoniker *, REFIID, DWORD, DWORD, ULON
 static HRESULT (WINAPI *pOleCreateLinkFromDataEx)(IDataObject *, REFIID, DWORD, DWORD, ULONG, DWORD *, FORMATETC *, IAdviseSink *, DWORD *, IOleClientSite *, IStorage *, void **);
 static HRESULT (WINAPI *pOleCreateLinkToFileEx)(const WCHAR *, REFIID, DWORD, DWORD, ULONG, DWORD *, FORMATETC *, IAdviseSink *, DWORD *, IOleClientSite *, IStorage *, void **);
 static HRESULT (WINAPI *pOleConvertOLESTREAMToIStorageEx)(OLESTREAM *, IStorage *, CLIPFORMAT *, LONG *, LONG *, DWORD *, STGMEDIUM *);
+static HRESULT (WINAPI *pOleConvertOLESTREAMToIStorageEx2)(OLESTREAM *, IStorage *, CLIPFORMAT *, LONG *, LONG *, DWORD *, STGMEDIUM *, DWORD, void *, void *);
 static HRESULT (WINAPI *pOpenOrCreateStream)(IStorage *, const WCHAR *, IStream **);
 static HRESULT (WINAPI *pGetDocumentBitStg)(IStorage *);
 static HRESULT (WINAPI *pSetDocumentBitStg)(IStorage *, BOOL);
@@ -140,25 +141,26 @@ static void test_valid(void)
 {
     BYTE buf[32];
     ESP_BEGIN();
+    /* Windows 11 looks at none of its arguments (ole_wave1:147-172) */
     CHECK(pIsValidPtrIn(NULL, 16) == TRUE, "IsValidPtrIn: NULL is a valid in pointer");
     ESP_CHECK("IsValidPtrIn");
     CHECK(pIsValidPtrIn(buf, sizeof buf) == TRUE, "IsValidPtrIn: readable buffer");
     CHECK(pIsValidPtrIn(g_ro, PAGE) == TRUE, "IsValidPtrIn: read-only page");
-    CHECK(pIsValidPtrIn(g_guard + PAGE, 1) == FALSE, "IsValidPtrIn: no-access page");
+    CHECK(pIsValidPtrIn(g_guard + PAGE, 1) == TRUE, "IsValidPtrIn: no-access page");
     CHECK(pIsValidPtrIn(g_guard + PAGE, 0) == TRUE, "IsValidPtrIn: zero bytes");
     CHECK(pIsValidPtrIn(g_guard + PAGE - 4, 4) == TRUE, "IsValidPtrIn: exactly to the page end");
-    CHECK(pIsValidPtrIn(g_guard + PAGE - 4, 5) == FALSE, "IsValidPtrIn: one byte past the page end");
+    CHECK(pIsValidPtrIn(g_guard + PAGE - 4, 5) == TRUE, "IsValidPtrIn: one byte past the page end");
 
     ESP_BEGIN();
-    CHECK(pIsValidPtrOut(NULL, 16) == FALSE, "IsValidPtrOut: NULL is not a valid out pointer");
+    CHECK(pIsValidPtrOut(NULL, 16) == TRUE, "IsValidPtrOut: NULL");
     CHECK(pIsValidPtrOut(NULL, 0) == TRUE, "IsValidPtrOut: zero bytes are writable anywhere, at NULL too");
     CHECK(pIsValidPtrOut(g_guard + PAGE, 0) == TRUE, "IsValidPtrOut: zero bytes at a no-access page");
     ESP_CHECK("IsValidPtrOut");
     CHECK(pIsValidPtrOut(buf, sizeof buf) == TRUE, "IsValidPtrOut: writable buffer");
-    CHECK(pIsValidPtrOut(g_ro, 1) == FALSE, "IsValidPtrOut: read-only page");
-    CHECK(pIsValidPtrOut(g_guard + PAGE, 1) == FALSE, "IsValidPtrOut: no-access page");
+    CHECK(pIsValidPtrOut(g_ro, 1) == TRUE, "IsValidPtrOut: read-only page");
+    CHECK(pIsValidPtrOut(g_guard + PAGE, 1) == TRUE, "IsValidPtrOut: no-access page");
     CHECK(pIsValidPtrOut(g_guard + PAGE - 4, 4) == TRUE, "IsValidPtrOut: exactly to the page end");
-    CHECK(pIsValidPtrOut(g_guard + PAGE - 4, 5) == FALSE, "IsValidPtrOut: one byte past the page end");
+    CHECK(pIsValidPtrOut(g_guard + PAGE - 4, 5) == TRUE, "IsValidPtrOut: one byte past the page end");
     memset(buf, 0x5A, sizeof buf);
     pIsValidPtrOut(buf, sizeof buf);
     CHECK(buf[0] == 0x5A && buf[31] == 0x5A, "IsValidPtrOut leaves the bytes alone");
@@ -166,10 +168,10 @@ static void test_valid(void)
     ESP_BEGIN();
     CHECK(pIsValidIid(&IID_IUnknown) == TRUE, "IsValidIid: a real IID");
     ESP_CHECK("IsValidIid");
-    CHECK(pIsValidIid(NULL) == FALSE, "IsValidIid: NULL");
-    CHECK(pIsValidIid((REFIID)(g_guard + PAGE)) == FALSE, "IsValidIid: no-access page");
+    CHECK(pIsValidIid(NULL) == TRUE, "IsValidIid: NULL");
+    CHECK(pIsValidIid((REFIID)(g_guard + PAGE)) == TRUE, "IsValidIid: no-access page");
     CHECK(pIsValidIid((REFIID)(g_guard + PAGE - 16)) == TRUE, "IsValidIid: 16 bytes to the page end");
-    CHECK(pIsValidIid((REFIID)(g_guard + PAGE - 15)) == FALSE, "IsValidIid: 15 readable bytes");
+    CHECK(pIsValidIid((REFIID)(g_guard + PAGE - 15)) == TRUE, "IsValidIid: 15 readable bytes");
 }
 
 static void test_query_release(void)
@@ -180,11 +182,11 @@ static void test_query_release(void)
     CreateFileMoniker(L"c:\\dir\\doc.txt", &file);
     CreateItemMoniker(L"!", L"item", &item);
     ESP_BEGIN();
-    CHECK_HR(pCoQueryReleaseObject(NULL), E_INVALIDARG, "CoQueryReleaseObject(NULL)");
+    CHECK_HR(pCoQueryReleaseObject(NULL), S_FALSE, "CoQueryReleaseObject(NULL)");   /* Windows 11, ole_wave1:183 */
     ESP_CHECK("CoQueryReleaseObject");
-    CHECK_HR(pCoQueryReleaseObject((IUnknown *)(g_guard + PAGE)), E_INVALIDARG, "CoQueryReleaseObject(no-access)");
+    CHECK_HR(pCoQueryReleaseObject((IUnknown *)(g_guard + PAGE)), S_FALSE, "CoQueryReleaseObject(no-access)");   /* Windows 11, ole_wave1:185 */
     void *bad_vtbl = g_guard + PAGE;
-    CHECK_HR(pCoQueryReleaseObject((IUnknown *)&bad_vtbl), E_INVALIDARG, "CoQueryReleaseObject(unreadable vtable)");
+    CHECK_HR(pCoQueryReleaseObject((IUnknown *)&bad_vtbl), S_FALSE, "CoQueryReleaseObject(unreadable vtable)");   /* Windows 11, ole_wave1:187 */
     CHECK_HR(pCoQueryReleaseObject((IUnknown *)&plain), S_FALSE, "CoQueryReleaseObject(program object)");
     CHECK(plain.refs == 1, "CoQueryReleaseObject does not call the object");
     if (item) CHECK_HR(pCoQueryReleaseObject((IUnknown *)item), S_FALSE, "CoQueryReleaseObject(item moniker)");
@@ -220,11 +222,12 @@ static void test_relative_path(void)
     CHECK(out == b, "MonikerRelativePathTo: MK_S_HIM hands out the destination");
     if (out) IMoniker_Release(out);
 
-    /* not from a method: the source's own answer */
+    /* not from a method: refused */
     HRESULT want = IMoniker_RelativePathTo(a, b, &direct);
+    CHECK(direct != NULL || FAILED(want), "IMoniker::RelativePathTo");
     out = NULL;
-    CHECK_HR(pMonikerRelativePathTo(a, b, &out, FALSE), want, "MonikerRelativePathTo: simple/simple asks the source");
-    CHECK((out != NULL) == (direct != NULL), "MonikerRelativePathTo: same result as the source's method");
+    CHECK_HR(pMonikerRelativePathTo(a, b, &out, FALSE), E_INVALIDARG, "MonikerRelativePathTo: only from a method");   /* Windows 11, ole_wave1:226 */
+    CHECK(out == NULL, "MonikerRelativePathTo: no moniker");
     if (out) IMoniker_Release(out);
     if (direct) IMoniker_Release(direct);
 
@@ -290,7 +293,9 @@ static void test_create_ex(void)
     CHECK(obj == NULL, "OleCreateLinkEx: out cleared on failure");
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_FORMAT, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: OLERENDER_FORMAT without formats");
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_FORMAT, 1, NULL, fmts, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: formats without advf");
-    CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_NONE, 1, advf, fmts, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: formats without OLERENDER_FORMAT");
+    CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_NONE, 1, advf, fmts, NULL, NULL, NULL, stg, &obj), S_OK, "OleCreateLinkEx: formats without OLERENDER_FORMAT");   /* Windows 11, ole_wave1:293 */
+    CHECK(obj != NULL, "OleCreateLinkEx: formats without OLERENDER_FORMAT: the link");
+    if (obj) { IUnknown_Release((IUnknown *)obj); obj = NULL; }
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, OLERENDER_FORMAT, 1, advf, fmts, NULL, conns, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: connections without a sink");
     CHECK_HR(pOleCreateLinkEx(mk, &IID_IOleObject, 0, 4, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: bad render option");
     CHECK_HR(pOleCreateLinkEx(mk, NULL, 0, OLERENDER_NONE, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateLinkEx: NULL iid");
@@ -592,7 +597,7 @@ static void test_olestream_ex(void)
     ESP_BEGIN();
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: metafile presentation");
     ESP_CHECK("OleConvertOLESTREAMToIStorageEx");
-    CHECK(cf == CF_METAFILEPICT && w == 100 && h == 200 && size == 16, "OleConvertOLESTREAMToIStorageEx: format, extent and size");
+    CHECK(cf == CF_METAFILEPICT && w == 100 && h == -200 /* Windows 11, ole_wave1_573:595 */ && size == 16, "OleConvertOLESTREAMToIStorageEx: format, extent and size");
     CHECK(med.tymed == TYMED_HGLOBAL && med.hGlobal && med.pUnkForRelease == NULL, "OleConvertOLESTREAMToIStorageEx: TYMED_NULL becomes an HGLOBAL");
     if (med.tymed == TYMED_HGLOBAL && med.hGlobal) {
         BYTE *p = GlobalLock(med.hGlobal);
@@ -615,11 +620,26 @@ static void test_olestream_ex(void)
     med.tymed = TYMED_ISTREAM;
     med.pstm = stm;
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: DIB into a stream");
-    CHECK(cf == CF_DIB && w == 7 && h == 9 && size == 16 && med.tymed == TYMED_ISTREAM && med.pstm == stm, "OleConvertOLESTREAMToIStorageEx: stream medium kept");
+    CHECK(cf == CF_DIB && w == 7 && h == -9 /* Windows 11, ole_wave1_573:618 */ && size == 16 && med.tymed == TYMED_ISTREAM && med.pstm == stm, "OleConvertOLESTREAMToIStorageEx: stream medium kept");
     STATSTG st;
     memset(&st, 0, sizeof st);
     IStream_Stat(stm, &st, STATFLAG_NONAME);
     CHECK(st.cbSize.QuadPart == 16, "OleConvertOLESTREAMToIStorageEx: 16 bytes written to the stream");
+
+    /* the Ex2 form hands the presentation out too */
+    os.pos = 0;
+    memset(&med, 0, sizeof med);
+    cf = 99; w = h = 99; size = 99;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: DIB");
+    CHECK(cf == CF_DIB && w == 7 && h == -9 && size == 16 && med.tymed == TYMED_HGLOBAL && med.hGlobal, "OleConvertOLESTREAMToIStorageEx2: the presentation");
+    if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
+    /* every output is needed; nothing is read or changed (Windows 11, sweep166 OleConvertOLESTREAMToIStorageEx2.*.no_medium, all_outputs_NULL) */
+    os.pos = 0;
+    cf = 99; w = h = 99; size = 99;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, NULL, 0, NULL, NULL), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx2: NULL medium");
+    CHECK(cf == 99 && w == 99 && h == 99 && size == 99 && os.pos == 0, "OleConvertOLESTREAMToIStorageEx2: NULL medium, the rest untouched");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx2: no outputs");
+    CHECK(os.pos == 0, "OleConvertOLESTREAMToIStorageEx2: no outputs, nothing read");
 
     /* a generic presentation: clipboard format number instead of an extent */
     os.pos = 0;
@@ -635,7 +655,7 @@ static void test_olestream_ex(void)
     CHECK(cf == 0x1234 && w == 0 && h == 0 && size == 3 && med.tymed == TYMED_HGLOBAL, "OleConvertOLESTREAMToIStorageEx: generic format and size");
     if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
-    /* a generic presentation whose format is a registered name (format number 0): refused, not guessed */
+    /* a generic presentation whose format is a registered name (format number 0; Windows 11, ole_wave1_573:650/651) */
     os.pos = 0;
     at = put32(b, pres, 0x501);
     at = put32(b, at, 5);
@@ -647,8 +667,9 @@ static void test_olestream_ex(void)
     os.size = at + 3;
     memset(&med, 0, sizeof med);
     cf = 99; size = 99;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_FMT, "OleConvertOLESTREAMToIStorageEx: registered-format presentation");
-    CHECK(cf == 0 && size == 0 && med.tymed == TYMED_NULL, "OleConvertOLESTREAMToIStorageEx: no format, size or medium from a refused presentation");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: registered-format presentation");
+    CHECK(cf == RegisterClipboardFormatA("Wave573Format") && size == 3 && med.tymed == TYMED_HGLOBAL, "OleConvertOLESTREAMToIStorageEx: the registered format");
+    if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
     /* no presentation: outputs zeroed, medium untouched */
     os.pos = 0;
@@ -675,13 +696,13 @@ static void test_olestream_ex(void)
     /* hostile lengths: a huge data size, a class name longer than any class */
     os.pos = 0;
     os.size = ole1_presentation(b, pres, "DIB", 1, 1, 0x7FFFFFFF);
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_FMT, "OleConvertOLESTREAMToIStorageEx: absurd data size");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), E_OUTOFMEMORY, "OleConvertOLESTREAMToIStorageEx: absurd data size");   /* Windows 11, ole_wave1_573:678 */
     os.pos = 0;
     at = put32(b, pres, 0x501);
     at = put32(b, at, 5);
     at = put32(b, at, 0xFFFFFFFF);
     os.size = sizeof b;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_GET, "OleConvertOLESTREAMToIStorageEx: absurd class name length");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), E_OUTOFMEMORY, "OleConvertOLESTREAMToIStorageEx: absurd class name length");   /* Windows 11, ole_wave1_573:684 */
 
     /* arguments */
     os.pos = 0;
@@ -897,194 +918,126 @@ static void check_hello(IStorage *stg, const char *what)
     if (s) IStream_Release(s);
 }
 
+/* the bytes of an array */
+static int array_is(ILockBytes *lb, const void *want, SIZE_T size)
+{
+    ULARGE_INTEGER off = { .QuadPart = 0 };
+    STATSTG st = { 0 };
+    ULONG n = 0;
+    BYTE *b = malloc(size + 1);
+    int ok = ILockBytes_Stat(lb, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == size &&
+             (!size || (ILockBytes_ReadAt(lb, off, b, (ULONG)size, &n) == S_OK && n == size && !memcmp(b, want, size)));
+    free(b);
+    return ok;
+}
+static int file_is(const WCHAR *path, const void *want, DWORD size)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);   /* share 0: nobody has it open */
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BYTE *b = malloc(size + 1);
+    DWORD n = 0;
+    int ok = ReadFile(h, b, size + 1, &n, NULL) && n == size && !memcmp(b, want, size);
+    free(b);
+    CloseHandle(h);
+    return ok;
+}
+static int g_fill_qi;
+static HRESULT WINAPI fill_qi(IUnknown *iface, REFIID iid, void **out) { g_fill_qi++; return obj_qi(iface, iid, out); }
+static const IUnknownVtbl fill_vtbl = { fill_qi, obj_addref, obj_release };
+
+/* Windows 11 has none of the three: 0x800300FE in every case, the output untouched, the array, object or file left alone.
+ * So a program never has an IFillLockBytes. */
 static void test_fill_lockbytes(void)
 {
     SIZE_T size = 0;
-    BYTE *doc = docfile_bytes(&size), buf[16];
-    ILockBytes *lb = NULL, *rd = NULL;
-    IFillLockBytes *flb = (IFillLockBytes *)1;
-    IStorage *stg = (IStorage *)1;
-    ULONG n = 99;
-    ULARGE_INTEGER off;
+    BYTE *doc = docfile_bytes(&size);
+    ULARGE_INTEGER off = { .QuadPart = 0 };
+    ULONG n;
     if (!doc || size < 1024) { CHECK(0, "docfile bytes"); return; }
-    CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
 
-    ESP_BEGIN();
-    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(NULL, &flb), STG_E_INVALIDPOINTER, "StgGetIFillLockBytesOnILockBytes: NULL array");
-    ESP_CHECK("StgGetIFillLockBytesOnILockBytes");
-    CHECK(flb == NULL, "StgGetIFillLockBytesOnILockBytes: out cleared");
-    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(lb, NULL), STG_E_INVALIDPOINTER, "StgGetIFillLockBytesOnILockBytes: NULL out");
-    CHECK_HR(pStgGetIFillLockBytesOnILockBytes(lb, &flb), S_OK, "StgGetIFillLockBytesOnILockBytes");
-    if (!flb) return;
-    IUnknown *unk = NULL;
-    CHECK_HR(IFillLockBytes_QueryInterface(flb, &IID_IUnknown, (void **)&unk), S_OK, "IFillLockBytes: IUnknown");
-    if (unk) IUnknown_Release(unk);
-    CHECK_HR(IFillLockBytes_QueryInterface(flb, &IID_IOleObject, (void **)&unk), E_NOINTERFACE, "IFillLockBytes: no other interface");
-    CHECK_HR(IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd), S_OK, "IFillLockBytes: the reading side");
-    if (!rd) return;
-
-    ESP_BEGIN();
-    CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), STG_E_INVALIDPOINTER, "StgOpenAsyncDocfileOnIFillLockBytes: NULL fill");
-    ESP_CHECK("StgOpenAsyncDocfileOnIFillLockBytes");
-    CHECK(stg == NULL, "StgOpenAsyncDocfileOnIFillLockBytes: out cleared");
-    CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, NULL), STG_E_INVALIDPOINTER, "StgOpenAsyncDocfileOnIFillLockBytes: NULL out");
-    Obj plain = { &plain_vtbl, 1, NULL, NULL, 0 };
-    CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes((IFillLockBytes *)&plain, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), E_NOINTERFACE, "StgOpenAsyncDocfileOnIFillLockBytes: not a byte array");
-
-    /* nothing filled: every read is pending, and so is the open */
-    off.QuadPart = 0;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt before any fill");
-    CHECK(n == 0, "ReadAt: a pending read reads nothing");
-    CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), E_PENDING, "StgOpenAsyncDocfileOnIFillLockBytes: header not there yet");
-    CHECK(stg == NULL, "StgOpenAsyncDocfileOnIFillLockBytes: no storage while pending");
-
-    /* the first 100 bytes: the edge of the filled part */
-    n = 0;
-    CHECK_HR(IFillLockBytes_FillAppend(flb, doc, 100, &n), S_OK, "FillAppend");
-    CHECK(n == 100, "FillAppend: bytes written");
-    CHECK_HR(IFillLockBytes_FillAppend(flb, NULL, 4, &n), STG_E_INVALIDPOINTER, "FillAppend: NULL data");
-    CHECK_HR(IFillLockBytes_FillAppend(flb, doc, 0, NULL), S_OK, "FillAppend: nothing, no count");
-    off.QuadPart = 92;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "ReadAt: up to the last filled byte");
-    CHECK(n == 8 && !memcmp(buf, doc + 92, 8), "ReadAt: the filled bytes");
-    off.QuadPart = 93;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt: one byte past the filled part");
-    off.QuadPart = 0xFFFFFFFFFFFFFFFFull;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt: offset + size wraps");
-
-    /* FillAt is not implemented (on Windows neither): nothing is written, the filled part does not move */
-    off.QuadPart = 100;
-    n = 99;
-    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc + 100, 28, &n), E_NOTIMPL, "FillAt");
-    CHECK(n == 0, "FillAt: no bytes written");
-    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc + 100, 28, NULL), E_NOTIMPL, "FillAt: no count");
-    off.QuadPart = 93;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt: FillAt did not extend the filled part");
-    CHECK_HR(IFillLockBytes_FillAppend(flb, doc + 100, 28, &n), S_OK, "FillAppend: the next 28 bytes");
-    off.QuadPart = 120;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "ReadAt: FillAppend extended the filled part");
-    off.QuadPart = size;
-    CHECK_HR(IFillLockBytes_SetFillSize(flb, off), S_OK, "SetFillSize");
-    STATSTG st;
-    memset(&st, 0, sizeof st);
-    CHECK(ILockBytes_Stat(rd, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == size, "SetFillSize sizes the array");
-    off.QuadPart = 200;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt: sized but not filled is still pending");
-    CHECK_HR(IFillLockBytes_FillAppend(flb, doc + 128, (ULONG)size - 128, &n), S_OK, "FillAppend: the rest");
-    off.QuadPart = size - 8;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "ReadAt: the last bytes, still filling");
-
-    /* complete: opens while still unterminated, and after a normal end */
-    stg = NULL;
-    CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), S_OK, "StgOpenAsyncDocfileOnIFillLockBytes: all bytes there");
-    if (stg) { check_hello(stg, "async docfile: the stream reads"); IStorage_Release(stg); }
-    CHECK_HR(IFillLockBytes_Terminate(flb, FALSE), S_OK, "Terminate(FALSE)");
-    off.QuadPart = size;
-    n = 99;
-    CHECK(ILockBytes_ReadAt(rd, off, buf, 8, &n) == S_OK && n == 0, "ReadAt at the end after a normal end: the array's own answer");
-    CHECK_HR(IFillLockBytes_FillAppend(flb, doc, 4, &n), STG_E_TERMINATED, "FillAppend after Terminate");
-    off.QuadPart = 0;
-    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc, 4, &n), E_NOTIMPL, "FillAt after Terminate");
-    ILockBytes_Release(rd);
-    CHECK(IFillLockBytes_Release(flb) == 0, "IFillLockBytes: last reference");
-    ILockBytes_Release(lb);
-
-    /* a cancelled download */
-    lb = NULL; flb = NULL; rd = NULL;
-    CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
-    pStgGetIFillLockBytesOnILockBytes(lb, &flb);
-    if (flb) {
-        IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd);
-        IFillLockBytes_FillAppend(flb, doc, 512, &n);
-        CHECK_HR(IFillLockBytes_Terminate(flb, TRUE), S_OK, "Terminate(TRUE)");
-        off.QuadPart = 0;
-        if (rd) CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), STG_E_INCOMPLETE, "ReadAt after a cancelled fill");
-        stg = (IStorage *)1;
-        CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), STG_E_INCOMPLETE, "StgOpenAsyncDocfileOnIFillLockBytes after a cancelled fill");
-        CHECK(stg == NULL, "no storage from a cancelled fill");
-        if (rd) ILockBytes_Release(rd);
-        IFillLockBytes_Release(flb);
-    }
-    ILockBytes_Release(lb);
-
-    /* a caller's array that already holds bytes: nothing of it has arrived yet, the fill starts at offset 0 */
-    lb = NULL; flb = NULL; rd = NULL;
-    CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
-    off.QuadPart = 0;
-    ILockBytes_WriteAt(lb, off, "0123456789abcdef", 16, &n);
-    pStgGetIFillLockBytesOnILockBytes(lb, &flb);
-    if (flb) {
-        IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd);
-        if (rd) CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "pre-sized array: its bytes are pending until filled");
-        CHECK_HR(IFillLockBytes_FillAppend(flb, "ABCDEFGH", 8, &n), S_OK, "pre-sized array: FillAppend");
-        if (rd) {
-            CHECK(ILockBytes_ReadAt(rd, off, buf, 8, &n) == S_OK && n == 8 && !memcmp(buf, "ABCDEFGH", 8), "pre-sized array: the fill starts at offset 0");
-            ILockBytes_Release(rd);
+    /* sweep206 q1440.fill.StgGetIFillLockBytesOnILockBytes.* */
+    static const char *const arr[] = { "OnILockBytes: NULL_array", "OnILockBytes: NULL_output", "OnILockBytes: both_NULL", "OnILockBytes: new_array",
+                                       "OnILockBytes: array_with_16_bytes", "OnILockBytes: array_with_a_docfile" };
+    for (int i = 0; i < 6; i++) {
+        ILockBytes *lb = NULL;
+        IFillLockBytes *flb = (IFillLockBytes *)1;
+        const void *bytes = i == 5 ? (const void *)doc : "0123456789abcdef";
+        ULONG len = i == 5 ? (ULONG)size : i == 4 ? 16 : 0;
+        CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
+        if (len) CHECK(ILockBytes_WriteAt(lb, off, bytes, len, &n) == S_OK && n == len, arr[i]);
+        ESP_BEGIN();
+        CHECK_HR(pStgGetIFillLockBytesOnILockBytes(i == 0 || i == 2 ? NULL : lb, i == 1 || i == 2 ? NULL : &flb), STG_E_UNIMPLEMENTEDFUNCTION, arr[i]);
+        ESP_CHECK("StgGetIFillLockBytesOnILockBytes");
+        CHECK(flb == (IFillLockBytes *)1, arr[i]);
+        CHECK(array_is(lb, bytes, len), arr[i]);
+        if (i == 5) {
+            IStorage *stg = NULL;
+            CHECK_HR(StgOpenStorageOnILockBytes(lb, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK, "the docfile of the array opens");
+            if (stg) { check_hello(stg, "the docfile of the array: the stream reads"); IStorage_Release(stg); }
         }
-        IFillLockBytes_Release(flb);
+        CHECK(ILockBytes_Release(lb) == 0, arr[i]);
     }
-    ILockBytes_Release(lb);
 
-    /* on a file */
-    WCHAR path[MAX_PATH], bad[MAX_PATH];
-    GetTempPathW(MAX_PATH - 40, path);
-    lstrcpyW(bad, path);
-    lstrcatW(bad, L"no-such-dir-573\\x.bin");
-    lstrcatW(path, L"ole_wave1_573_fill.bin");
+    /* sweep206 q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.*: READ | SHARE_EXCLUSIVE, and READWRITE | SHARE_EXCLUSIVE with *out NULL before */
+    static const char *const obj[] = { "OpenAsync: NULL_object", "OpenAsync: NULL_output", "OpenAsync: both_NULL", "OpenAsync: object_without_ILockBytes",
+                                       "OpenAsync: object_with_ILockBytes" };
+    for (int i = 0; i < 10; i++) {
+        int c = i % 5;
+        Obj o = { &fill_vtbl, 1, c == 1 || c == 4 ? &IID_ILockBytes : NULL, NULL, 0 };   /* NULL_output was recorded with an ILockBytes object */
+        IStorage *was = i < 5 ? (IStorage *)1 : NULL, *stg = was;
+        g_fill_qi = 0;
+        ESP_BEGIN();
+        CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(c == 0 || c == 2 ? NULL : (IFillLockBytes *)&o, i < 5 ? STGM_READ | STGM_SHARE_EXCLUSIVE : STGM_RWX, 0,
+                                                      c == 1 || c == 2 ? NULL : &stg), STG_E_UNIMPLEMENTEDFUNCTION, obj[c]);
+        ESP_CHECK("StgOpenAsyncDocfileOnIFillLockBytes");
+        CHECK(stg == was, obj[c]);
+        CHECK(!g_fill_qi && o.refs == 1, obj[c]);
+    }
+    /* sweep229 q1440.fill2.*: other modes and flags change nothing */
+    static const struct { DWORD mode, flags; const char *what; } any[] = { { 0xFFFF0000u, 0, "OpenAsync: mode FFFF0000" }, { 0, 0, "OpenAsync: mode 0" },
+        { 0xFFFFFFFFu, 0, "OpenAsync: mode FFFFFFFF" }, { STGM_READ | STGM_SHARE_EXCLUSIVE, 1, "OpenAsync: flags 1" },
+        { STGM_READ | STGM_SHARE_EXCLUSIVE, 0xFFFFFFFFu, "OpenAsync: flags FFFFFFFF" }, { STGM_READ | STGM_SHARE_EXCLUSIVE, 0, "OpenAsync: flags 0" } };
+    for (int i = 0; i < 24; i++) {
+        int c = i / 4;
+        Obj o = { &fill_vtbl, 1, &IID_ILockBytes, NULL, 0 };
+        IStorage *was = i & 1 ? NULL : (IStorage *)1, *stg = was;
+        g_fill_qi = 0;
+        CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(i & 2 ? NULL : (IFillLockBytes *)&o, any[c].mode, any[c].flags, &stg), STG_E_UNIMPLEMENTEDFUNCTION, any[c].what);
+        CHECK(stg == was && !g_fill_qi && o.refs == 1, any[c].what);
+    }
+
+    /* sweep166 q1440.storage.StgGetIFillLockBytesOnFile.*; that the bytes stay is this test's own demand */
+    static const char *const kind[] = { "OnFile: new_file", "OnFile: existing_storage_file", "OnFile: existing_text_file", "OnFile: read_only_file",
+                                        "OnFile: NULL_name", "OnFile: NULL_output", "OnFile: directory", "OnFile: missing_directory", "OnFile: empty_name" };
+    WCHAR dir[MAX_PATH], path[MAX_PATH], miss[MAX_PATH];
+    GetTempPathW(MAX_PATH - 60, dir);
+    lstrcpyW(path, dir); lstrcatW(path, L"ole_wave1_573_fill.bin");
+    lstrcpyW(miss, dir); lstrcatW(miss, L"no-such-dir-573\\x.bin");
     DeleteFileW(path);
-    flb = (IFillLockBytes *)1;
-    ESP_BEGIN();
-    CHECK_HR(pStgGetIFillLockBytesOnFile(NULL, &flb), STG_E_INVALIDPOINTER, "StgGetIFillLockBytesOnFile: NULL name");
-    ESP_CHECK("StgGetIFillLockBytesOnFile");
-    CHECK(flb == NULL, "StgGetIFillLockBytesOnFile: out cleared");
-    CHECK_HR(pStgGetIFillLockBytesOnFile(path, NULL), STG_E_INVALIDPOINTER, "StgGetIFillLockBytesOnFile: NULL out");
-    CHECK_HR(pStgGetIFillLockBytesOnFile(L"", &flb), STG_E_INVALIDNAME, "StgGetIFillLockBytesOnFile: empty name");
-    CHECK_HR(pStgGetIFillLockBytesOnFile(bad, &flb), STG_E_PATHNOTFOUND, "StgGetIFillLockBytesOnFile: no such directory");
-    CHECK(flb == NULL, "StgGetIFillLockBytesOnFile: no object on failure");
-    CHECK_HR(pStgGetIFillLockBytesOnFile(path, &flb), S_OK, "StgGetIFillLockBytesOnFile");
-    if (flb) {
-        CHECK_HR(IFillLockBytes_FillAppend(flb, doc, 256, &n), S_OK, "file: FillAppend half a header");
-        stg = NULL;
-        CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), E_PENDING, "file: half a header is pending");
-        if (stg) IStorage_Release(stg);
-        stg = (IStorage *)1;
-        HRESULT flag_hr = pStgOpenAsyncDocfileOnIFillLockBytes(flb, 0xFFFF0000u, 0, &stg);
-        CHECK(FAILED(flag_hr) && flag_hr != E_PENDING && stg == NULL, "file: a bad mode while filling is its own error, not pending");
-        CHECK_HR(IFillLockBytes_FillAppend(flb, doc + 256, (ULONG)(size - 256), &n), S_OK, "file: FillAppend the rest");
-        CHECK_HR(IFillLockBytes_Terminate(flb, FALSE), S_OK, "file: Terminate");
-        stg = NULL;
-        CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), S_OK, "file: the docfile opens");
-        if (stg) { check_hello(stg, "file: the stream reads"); IStorage_Release(stg); }
-        IFillLockBytes_Release(flb);
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        CHECK(GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == size, "file: holds exactly the filled bytes");
-
-        /* a file that is already there: never truncated, its bytes are the filled part, FillAppend goes behind them */
-        flb = NULL; rd = NULL;
-        CHECK_HR(pStgGetIFillLockBytesOnFile(path, &flb), S_OK, "StgGetIFillLockBytesOnFile: existing file");
-        if (flb) {
-            CHECK(GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == size, "existing file: not truncated by the open");
-            IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd);
-            off.QuadPart = size - 8;
-            if (rd) {
-                CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "existing file: its last bytes read while filling");
-                CHECK(n == 8 && !memcmp(buf, doc + size - 8, 8), "existing file: the old bytes");
-                off.QuadPart = size - 7;
-                CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "existing file: one byte past it is pending");
-            }
-            CHECK_HR(IFillLockBytes_FillAppend(flb, "tail", 4, &n), S_OK, "existing file: FillAppend");
-            if (rd) {
-                off.QuadPart = size - 4;
-                CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "existing file: old end and new bytes in one read");
-                CHECK(n == 8 && !memcmp(buf, doc + size - 4, 4) && !memcmp(buf + 4, "tail", 4), "existing file: the append went behind the old bytes");
-                off.QuadPart = 0;
-                CHECK(ILockBytes_ReadAt(rd, off, buf, 8, &n) == S_OK && !memcmp(buf, doc, 8), "existing file: the start was not overwritten");
-                ILockBytes_Release(rd);
-            }
-            IFillLockBytes_Release(flb);
-            CHECK(GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == size + 4, "existing file: old size plus the appended bytes");
+    for (int i = 0; i < 9; i++) {
+        const WCHAR *name = i == 4 ? NULL : i == 6 ? dir : i == 7 ? miss : i == 8 ? L"" : path;
+        const void *bytes = i == 1 ? (const void *)doc : "text";
+        DWORD len = i == 1 ? (DWORD)size : 4;
+        int file = i >= 1 && i <= 3;
+        if (file) {
+            HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, i == 3 ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, bytes, len, &n, NULL) && n == len, kind[i]);
+            CloseHandle(h);
         }
-        CHECK(DeleteFileW(path), "file: closed with the last reference");
+        IFillLockBytes *flb = (IFillLockBytes *)1;
+        ESP_BEGIN();
+        CHECK_HR(pStgGetIFillLockBytesOnFile(name, i == 5 ? NULL : &flb), STG_E_UNIMPLEMENTEDFUNCTION, kind[i]);
+        ESP_CHECK("StgGetIFillLockBytesOnFile");
+        CHECK(flb == (IFillLockBytes *)1, kind[i]);
+        if (!file) { CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES, kind[i]); continue; }
+        CHECK(file_is(path, bytes, len), kind[i]);
+        if (i == 1) {
+            IStorage *stg = NULL;
+            CHECK_HR(StgOpenStorage(path, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK, "file: the docfile opens");
+            if (stg) { check_hello(stg, "file: the stream reads"); IStorage_Release(stg); }
+        }
+        SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+        CHECK(DeleteFileW(path), kind[i]);
     }
     free(doc);
 }
@@ -1232,7 +1185,7 @@ static void test_oleaut(void)
     disp = NULL;
     CHECK_HR(pOleLoadPictureFileEx(name, 32, 32, LP_COLOR, &disp), S_OK, "OleLoadPictureFileEx: size and colour hints on a bitmap");
     if (disp) IDispatch_Release(disp);
-    CHECK_HR(pOleLoadPictureFileEx(name, 0, 0, LP_DEFAULT, NULL), E_INVALIDARG, "OleLoadPictureFileEx: NULL out");
+    CHECK_HR(pOleLoadPictureFileEx(name, 0, 0, LP_DEFAULT, NULL), E_POINTER, "OleLoadPictureFileEx: NULL out");   /* Windows 11, ole_wave1:1235 */
     DeleteFileW(path);
     disp = (IDispatch *)1;
     CHECK(FAILED(pOleLoadPictureFileEx(name, 0, 0, LP_DEFAULT, &disp)) && disp == NULL, "OleLoadPictureFileEx: missing file fails, out cleared");
@@ -1253,6 +1206,7 @@ int main(void)
     GET(ole32, MonikerRelativePathTo);
     GET(ole32, OleCreateEx); GET(ole32, OleCreateLinkEx); GET(ole32, OleCreateLinkFromDataEx); GET(ole32, OleCreateLinkToFileEx);
     GET(ole32, OleConvertOLESTREAMToIStorageEx);
+    GET(ole32, OleConvertOLESTREAMToIStorageEx2);
     GET(ole32, OpenOrCreateStream); GET(ole32, GetDocumentBitStg); GET(ole32, SetDocumentBitStg); GET(ole32, ReadOleStg); GET(ole32, WriteOleStg);
     GET(ole32, StgGetIFillLockBytesOnFile); GET(ole32, StgGetIFillLockBytesOnILockBytes); GET(ole32, StgOpenAsyncDocfileOnIFillLockBytes);
     GET(oleaut32, LPSAFEARRAY_Size); GET(oleaut32, LPSAFEARRAY_Marshal); GET(oleaut32, LPSAFEARRAY_Unmarshal);

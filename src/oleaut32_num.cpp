@@ -552,11 +552,12 @@ static WINAPI HRESULT tt_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD *out)
     switch (clr >> 24) {
     case 0x00: r = clr; break;
     case 0x01: {
-        if (!hpal) return E_INVALIDARG;
+        r = clr;
+        if (!hpal) break;   /* no palette: the index is not checked */
         BYTE e[4];
         auto gpe = api<UINT (WINAPI *)(HANDLE, UINT, UINT, BYTE *)>("gdi32", "GetPaletteEntries");
         if (!gpe || gpe(hpal, clr & 0xFFFF, 1, e) != 1) return E_INVALIDARG;
-        r = clr; break;
+        break;
     }
     case 0x02: r = clr; break;
     case 0x80: {

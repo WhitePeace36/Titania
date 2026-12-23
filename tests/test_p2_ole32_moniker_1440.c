@@ -329,17 +329,17 @@ static void test_class_moniker_bind_to_storage(void *ro_page)
     CHECK(hr == E_INVALIDARG && unk == NULL, "BindToStorage(NULL bc) hr=%#lx unk=%p", hr, unk);
 
     hr = IMoniker_BindToStorage(cm, bc, NULL, &IID_IUnknown, NULL);
-    CHECK(hr == E_POINTER, "BindToStorage(NULL out) hr=%#lx", hr);
+    CHECK(hr == E_INVALIDARG /* Windows 11, row :332 */, "BindToStorage(NULL out) hr=%#lx", hr);
 
     hr = IMoniker_BindToStorage(cm, bc, NULL, &IID_IUnknown, (void **)ro_page);
     CHECK(hr == E_POINTER, "BindToStorage(RO out) hr=%#lx", hr);
 
-    /* Non-NULL left returns MK_E_NOTBINDABLE and zeroes *out */
+    /* Non-NULL left is not implemented (Windows 11, row :342); *out is zeroed */
     IMoniker *anti = NULL;
     CreateAntiMoniker(&anti);
     unk = (IUnknown *)(uintptr_t)0xdeadbeef;
     hr = IMoniker_BindToStorage(cm, bc, anti, &IID_IUnknown, (void **)&unk);
-    CHECK(hr == MK_E_NOTBINDABLE && unk == NULL, "BindToStorage(left!=NULL) hr=%#lx unk=%p", hr, unk);
+    CHECK(hr == E_NOTIMPL && unk == NULL, "BindToStorage(left!=NULL) hr=%#lx unk=%p", hr, unk);
     IMoniker_Release(anti);
 
     /* SelfPin: re-entrant IBindCtx::GetBindOptions releases last external ref on cm */
@@ -441,7 +441,7 @@ static void test_mkparsedisplayname_at_progid(void)
         eaten = 0xdeadbeef;
         mk = (IMoniker *)(uintptr_t)0xdeadbeef;
         hr = MkParseDisplayName(bc, bad_names[i], &eaten, &mk);
-        CHECK(hr == MK_E_SYNTAX && eaten == 0 && mk == NULL,
+        CHECK(hr == (bad_names[i][0] == '@' ? CO_E_CLASSSTRING /* Windows 11, row :444 */ : MK_E_SYNTAX) && eaten == 0 && mk == NULL,
               "bad_names[%d] hr=%#lx eaten=%lu mk=%p", i, hr, eaten, mk);
     }
 

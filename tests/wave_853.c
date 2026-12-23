@@ -108,7 +108,7 @@ static HRESULT WINAPI spy_qi(void *s, const GUID *r, void **ppv)
 }
 static ULONG  WINAPI spy_ar(void *s) { return (ULONG)InterlockedIncrement(&((TestSpy *)s)->refs); }
 static ULONG  WINAPI spy_rl(void *s) { return (ULONG)InterlockedDecrement(&((TestSpy *)s)->refs); }
-static SIZE_T WINAPI spy_pre_alloc(void *s, SIZE_T cb) { InterlockedIncrement(&((TestSpy *)s)->pre_alloc); return cb; }
+static SIZE_T WINAPI spy_pre_alloc(void *s, SIZE_T cb) { InterlockedIncrement(&((TestSpy *)s)->pre_alloc); return cb == 853 ? 0 : cb; }   /* refuses 853 bytes */
 static void  *WINAPI spy_post_alloc(void *s, void *p) { InterlockedIncrement(&((TestSpy *)s)->post_alloc); return p; }
 static void  *WINAPI spy_pre_free(void *s, void *p, BOOL sp)
 {
@@ -154,8 +154,8 @@ static void test_com(void)
 {
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)));
 
-    /* 1. CoRevokeClassObject with bogus cookie -> S_OK */
-    CHECK(CoRevokeClassObject(0x7FFFFFFFu) == S_OK);
+    /* 1. CoRevokeClassObject with a cookie never given out (Windows 11, wave_853:158) */
+    CHECK(CoRevokeClassObject(0x7FFFFFFFu) == CO_E_OBJNOTREG);
 
     /* 2. REGCLS_SINGLEUSE auto-revokes after 1st activation */
     static DummyObj d = { g_dummy_vtbl, 1 };
@@ -190,12 +190,12 @@ static void test_com(void)
     /* Free block allocated before spy registration -> fSpyed == FALSE */
     CoTaskMemFree(pre_spy_blk);
     CHECK(spy.last_free_spyed == 0);
-    /* Reallocating a pre-spy block must NOT falsely mark it spied */
+    /* A pre-spy block that is reallocated is spied from there on (Windows 11, wave_853:198) */
     pre_spy_re = CoTaskMemRealloc(pre_spy_re, 128);
     CHECK(pre_spy_re != NULL);
     spy.last_free_spyed = -1;
     CoTaskMemFree(pre_spy_re);
-    CHECK(spy.last_free_spyed == 0);
+    CHECK(spy.last_free_spyed == 1);
     /* Normal alloc/realloc/realloc(0) */
     void *sp = CoTaskMemAlloc(32);
     CHECK(sp != NULL);
@@ -209,23 +209,33 @@ static void test_com(void)
     if (keep) {
         memcpy(keep, "w853-keep", 10);
         spy.force_realloc_fail = 1;
+        SetLastError(0xdead);
         CHECK(CoTaskMemRealloc(keep, 64) == NULL);
+        CHECK(GetLastError() == 0xdead);   /* kept (the same row) */
         spy.force_realloc_fail = 0;
+        /* a refused CoTaskMemAlloc has no PostAlloc either (sweep166 CoTaskMemAlloc.PreAlloc_gives_0) */
+        LONG posts = spy.post_alloc;
+        CHECK(CoTaskMemAlloc(853) == NULL && GetLastError() == 0xdead && spy.post_alloc == posts);
         CHECK(memcmp(keep, "w853-keep", 10) == 0);
     }
-    /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live; new alloc bypasses spy; freeing `keep` finalizes revoke */
+    /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live; a new block is spied too, so
+     * freeing `keep` does not finalize the revoke, freeing the last one does (Windows 11, wave_853:220/223) */
     CHECK(CoRevokeMallocSpy() == E_ACCESSDENIED);
     LONG pa_before = spy.pre_alloc, post_before = spy.post_alloc;
     void *during_pend = CoTaskMemAlloc(32);
-    CHECK(during_pend != NULL && spy.pre_alloc == pa_before && spy.post_alloc == post_before);
+    CHECK(during_pend != NULL && spy.pre_alloc == pa_before + 1 && spy.post_alloc == post_before + 1);
     CoTaskMemFree(keep);
     CHECK(spy.last_free_spyed == 1);
-    CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
+    CHECK(CoRevokeMallocSpy() == E_ACCESSDENIED);
     CoTaskMemFree(during_pend);
+    CHECK(spy.last_free_spyed == 1);
+    CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
     /* Re-register and clean immediate revoke with no live spied blocks */
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == S_OK);
     CHECK(spy.pre_alloc >= 2 && spy.post_alloc >= 2);
-    CHECK(spy.pre_realloc >= 4 && spy.post_realloc >= 4);
+    /* CoTaskMemRealloc(sp2, 0) is a Free for the spy (Windows 11, wave_853:228: three) */
+    CHECK(spy.pre_realloc == 3);
+    CHECK(spy.post_realloc == 2);   /* none for the one that was refused (Windows 11, sweep166 CoTaskMemRealloc.spied_block.PreRealloc_gives_0) */
     CHECK(spy.pre_free >= 3 && spy.post_free >= 3);
     CHECK(CoRevokeMallocSpy() == S_OK);
     CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);

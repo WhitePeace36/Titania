@@ -266,6 +266,7 @@ static int shell_path(const char *file)
     V_VT(&loc) = VT_I4; V_I4(&loc) = CSIDL_DESKTOP; VariantInit(&root); VariantInit(&empty);
     HRESULT hr = CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_LOCAL_SERVER, &IID_IShellWindows, (void **)&sw);
     if (FAILED(hr)) { printf("ShellWindows: %#lx\n", hr); return 101; }
+    if (CoAllowSetForegroundWindow((IUnknown *)sw, NULL) != S_OK) return 120;   /* Windows 11, sweep166 CoAllowSetForegroundWindow.ShellWindows */
     step++; if (IShellWindows_FindWindowSW(sw, &loc, &root, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &disp) != S_OK || !disp || !hwnd) return 101 + step;
     IDispatch *none = (IDispatch *)1; long h2 = 1;
     step++; if (IShellWindows_FindWindowSW(sw, &loc, &root, SWC_BROWSER, &h2, SWFO_NEEDDISPATCH, &none) != S_FALSE || none || h2) return 101 + step;
@@ -455,6 +456,7 @@ int main(int argc, char **argv)
     if (!a) { printf("COMLOCAL FAILED (no server)\n"); return 1; }
     LONG v = 0, pid = 0, tid = 0;
     CHECK_HR(ITestAuto_Add(a, 2, 40, &v), S_OK); CHECK(v == 42);
+    CHECK_HR(CoAllowSetForegroundWindow((IUnknown *)a, NULL), S_OK);   /* the proxy of another process's object */
     CHECK_HR(ITestAuto_get_Pid(a, &pid), S_OK); CHECK(pid && (DWORD)pid != GetCurrentProcessId());
     CHECK_HR(ITestAuto_Thread(a, &tid), S_OK); CHECK(tid && (DWORD)tid != GetCurrentThreadId());
     BSTR s1 = SysAllocString(L"out-of-"), s2 = SysAllocString(L"process"), r = NULL;

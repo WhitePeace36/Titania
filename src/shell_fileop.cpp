@@ -1040,9 +1040,10 @@ static DWORD run_rename(op_state &o, const std::vector<ws> &from, const std::vec
     }
     return move_item(o, it.path, it.attr, target, true);
 }
-/* too_long: a source name is MAX_PATH or longer; Windows makes the target folder first, then fails before copying */
+/* bad_source: a source name is MAX_PATH or longer, or one of several is missing; Windows makes the target folder first,
+ * then fails before copying */
 static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, const std::vector<ws> &to, const std::vector<std::vector<item>> &all,
-                           bool too_long)
+                           bool bad_source)
 {
     size_t n = from.size(), m = to.size();
     bool multi = o.req->fFlags & FOF_MULTIDESTFILES;
@@ -1061,7 +1062,7 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
     }
     for (size_t i = 0; i < n; i++) {
         const std::vector<item> &v = all[i];
-        if (v.empty() && !too_long) continue;
+        if (v.empty() && !bad_source) continue;
         ws d = dest(i);
         bool wild = !v.empty() && v[0].wild;
         DWORD da = attrs(d);
@@ -1070,7 +1071,7 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
             if (da != NO_ATTR && !(da & FA_DIR)) return fail(o, d, DE_INVALIDFILES);
             if (DWORD e = make_dirs(o, d, false)) return e;
         }
-        if (too_long) return DE_INVALIDFILES;
+        if (bad_source) return DE_INVALIDFILES;
         for (const item &it : v) {
             ws target = into ? join(d, leaf(it.path)) : d;
             DWORD a = attrs(it.path);
@@ -1143,12 +1144,15 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi)
     if (func == FO_RENAME) r = run_rename(o, from, to);
     else {
         std::vector<std::vector<item>> all(from.size());
-        bool too_long = false;
+        DWORD bad_source = 0;
         for (size_t i = 0; i < from.size() && !r; i++) {
             r = expand(o, from[i], func, all[i]);
-            if (r == DE_INVALIDFILES && func != FO_DELETE && full(from[i]).size() >= MAX_PATH) { too_long = true; r = 0; break; }
+            if (func != FO_DELETE && ((r == DE_INVALIDFILES && full(from[i]).size() >= MAX_PATH) || (r == ERROR_FILE_NOT_FOUND && from.size() > 1))) {
+                bad_source = r; r = 0; break;
+            }
         }
-        if (!r) r = func == FO_DELETE ? run_delete(o, all) : run_copy_move(o, func, from, to, all, too_long);
+        if (!r) r = func == FO_DELETE ? run_delete(o, all) : run_copy_move(o, func, from, to, all, bad_source != 0);
+        if (bad_source == ERROR_FILE_NOT_FOUND && r != ERR_CANCELLED) r = bad_source;
     }
     if (r == ERR_CANCELLED) o.aborted = true;
     if (r && r != ERR_CANCELLED && !(o.f & FOF_NOERRORUI) && K().MessageBoxW) {

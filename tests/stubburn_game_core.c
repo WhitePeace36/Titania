@@ -171,8 +171,9 @@ static void test_com(void)
         CHK(ss((IUnknown *)bad_ptr()) == S_OK && ss(NULL) == S_OK, "CoSetState junk");
     }
 
-    /* CoInitialize: pvReserved (an IMalloc in 16-bit OLE) is ignored */
-    CHK(CoInitialize((void *)(uintptr_t)1) == S_OK, "CoInitialize(reserved)");
+    /* CoInitialize: pvReserved (an IMalloc in 16-bit OLE) has to be NULL (Windows 11, stubburn_game_core:175/176) */
+    CHK(CoInitialize((void *)(uintptr_t)1) == E_INVALIDARG, "CoInitialize(reserved)");
+    CHK(CoInitialize(NULL) == S_OK, "CoInitialize");
     CHK(CoInitialize(NULL) == S_FALSE, "CoInitialize again");
     CHK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == RPC_E_CHANGED_MODE, "STA entered");
     if (ss) CHK(ss((IUnknown *)&u) == S_OK && u.refs == 1, "CoSetState in an STA");

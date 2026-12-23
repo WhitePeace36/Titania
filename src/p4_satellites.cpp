@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
+#include "orpc.h"
 #include "com_moniker.h"
 #include "oleauto.h"
 #include "util/com_alloc.h"
@@ -4102,7 +4103,7 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
         if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr_) {
             AddRef(); *ppv = static_cast<IWiaDevMgr_sat *>(this); return S_OK;
         }
-        *ppv = nullptr; return E_NOINTERFACE;
+        *ppv = nullptr; return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* as WiaDevMgr2 */
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
@@ -4174,7 +4175,7 @@ struct WiaDevMgr2Impl final : IWiaDevMgr2_sat {
         if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr2_) {
             AddRef(); *ppv = static_cast<IWiaDevMgr2_sat *>(this); return S_OK;
         }
-        *ppv = nullptr; return E_NOINTERFACE;
+        *ppv = nullptr; return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* a service's proxy refuses CoAllowSetForegroundWindow (sweep183 q1440.front.*) */
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }

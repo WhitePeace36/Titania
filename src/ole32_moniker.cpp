@@ -2006,14 +2006,15 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
             }
         }
     }
+    if (has_at) return (HRESULT)0x800401F3;   /* CO_E_CLASSSTRING: "@" names a class, never a file */
     size_t k = s.find(u'!');
     ustr path = s.substr(0, k);
     if (path.empty()) return MK_E_SYNTAX;
     IMoniker *m = nullptr;
     HRESULT hr = tt_CreateFileMoniker((const WCHAR *)path.c_str(), &m);
     if (hr < 0) return hr;
-    /* Win11 MkParseDisplayName (FindFileMoniker) requires the target to be running in the ROT
-     * or exist on disk; nonexistent paths fail with MK_E_SYNTAX. */
+    /* Win11 MkParseDisplayName (FindFileMoniker) requires the target to be running in the ROT or exist on disk:
+     * a missing path cannot be opened, a name that is no path is a syntax error. */
     bool exists = false;
     IRunningObjectTable *r = nullptr;
     if (tt_probe_com_iface(bc, 9, true)) {
@@ -2032,7 +2033,7 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
         auto gfa = api<gfa_t>("kernel32", "GetFileAttributesW");
         if (gfa && gfa((const WCHAR *)path.c_str()) != 0xFFFFFFFFu /* INVALID_FILE_ATTRIBUTES */) exists = true;
     }
-    if (!exists) { m->Release(); return MK_E_SYNTAX; }
+    if (!exists) { m->Release(); return path.find(u'\\') != ustr::npos ? (HRESULT)0x800401EA /* MK_E_CANTOPENFILE */ : MK_E_SYNTAX; }
     size_t at = path.size();
     if (at == s.size()) { *eaten = (ULONG)at; *out = m; return S_OK; }
     /* each "!item" is an item moniker; one composite of all parts (linear in the string) */

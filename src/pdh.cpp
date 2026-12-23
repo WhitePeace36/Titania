@@ -23,6 +23,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "proclist.h"
+#include "rpc_server_flag.h"
 #include "fingerprint.h"
 #include <stddef.h>
 #include <algorithm>
@@ -2475,6 +2476,7 @@ static WINAPI PDH_STATUS tt_PdhEnumObjectsW(const WCHAR *src, const WCHAR *machi
     if (hs && s.empty()) return PDH_INVALID_ARGUMENT_;
     if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    tt_rpc_server_start();
     std::vector<std::string> objs;
     for (const auto &o : kObjects) objs.emplace_back(o.name);
     return copy_multistr_out_w(objs, list, pcch);
@@ -2651,6 +2653,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
     tt::ScopedLock l(pdh_lock);
     query *q = as_query_locked(hq);
     if (!q) return PDH_INVALID_HANDLE_;
+    if (!q->counters.empty()) tt_rpc_server_start();
     return collect_query_locked(q, nullptr);
 }
 
@@ -3865,7 +3868,7 @@ static WINAPI PDH_STATUS tt_PdhBrowseCountersA(void *cfg)
     if (!cfg || !tt_mem_readable(cfg, sizeof(DWORD) * 4)) return PDH_INVALID_ARGUMENT_;
     return PDH_DIALOG_CANCELLED_;
 }
-static WINAPI PDH_STATUS tt_PdhBrowseCountersW(void *cfg)  { return tt_PdhBrowseCountersA(cfg); }
+static WINAPI PDH_STATUS tt_PdhBrowseCountersW(void *cfg)  { tt_rpc_server_start(); return tt_PdhBrowseCountersA(cfg); }
 static WINAPI PDH_STATUS tt_PdhBrowseCountersHA(void *cfg) { return tt_PdhBrowseCountersA(cfg); }
 static WINAPI PDH_STATUS tt_PdhBrowseCountersHW(void *cfg) { return tt_PdhBrowseCountersA(cfg); }
 
@@ -3922,6 +3925,7 @@ static std::vector<std::string> g_vb_counter_paths;
 static WINAPI DWORD tt_PdhVbCreateCounterPathList(DWORD detail, DWORD flags)
 {
     (void)flags;
+    tt_rpc_server_start();   /* sweep229 rpc2.*: this, PdhBrowseCountersW, PdhEnumObjectsW and collecting a counter; not PdhOpenQueryW */
     static const char *const kDefaultPaths[] = {
         "\\Processor(_Total)\\% Processor Time",
         "\\Processor(_Total)\\% Idle Time",

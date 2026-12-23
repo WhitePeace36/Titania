@@ -7,6 +7,7 @@
  * and schema queries (JetGetTableColumnInfoW).
  */
 #include "titania.h"
+#include "rpc_server_flag.h"
 #include "util/completing.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -1325,6 +1326,7 @@ static WINAPI LONG tt_JetGetSystemParameterW(ULONG_PTR instance, ULONG_PTR sesid
 static WINAPI LONG tt_JetInit2(ULONG_PTR *pinstance, ULONG grbit)
 {
     (void)grbit;
+    tt_rpc_server_start();   /* sweep229 rpc2.*.JetInit.*; JetCreateInstanceW does not */
     ULONG_PTR in_inst = 0;
     if (pinstance) {
         if (!tt_mem_writable(pinstance, sizeof(*pinstance)))

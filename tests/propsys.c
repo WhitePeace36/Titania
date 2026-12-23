@@ -260,7 +260,7 @@ static void test_compare(void)
     sa.vt = VT_LPWSTR; sa.pwszVal = L"Hello";
     sb.vt = VT_LPWSTR; sb.pwszVal = L"hello";
     CHECK(PropVariantCompareEx(&sa, &sb, PVCU_DEFAULT, PVCF_USESTRCMPI) == 0);
-    CHECK(PropVariantCompareEx(&sa, &sb, PVCU_DEFAULT, PVCF_USESTRCMP) < 0);
+    CHECK(PropVariantCompareEx(&sa, &sb, PVCU_DEFAULT, PVCF_USESTRCMP) == 1);   /* locale order, "h" before "H" (Windows 11, propsys:263) */
 
     /* Byte vectors */
     BYTE bv1[2] = { 1, 2 }, bv2[1] = { 2 };
@@ -275,7 +275,7 @@ static void test_compare(void)
 static void test_property_keys(void)
 {
     PROPERTYKEY pk = { 0 };
-    CHECK(PSGetPropertyKeyFromName(NULL, &pk) == E_POINTER);
+    CHECK(PSGetPropertyKeyFromName(NULL, &pk) == CO_E_NOTINITIALIZED);   /* Windows 11, propsys:278 */
     CHECK(PSGetPropertyKeyFromName(L"System.AppUserModel.ID", NULL) == E_POINTER);
     CHECK(PSGetPropertyKeyFromName(L"System.Title", &pk) == CO_E_NOTINITIALIZED);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);

@@ -58,14 +58,14 @@ struct NIDW { DWORD cbSize; HWND hWnd; UINT uID, uFlags, uCallbackMessage; HICON
 struct NIDA { DWORD cbSize; HWND hWnd; UINT uID, uFlags, uCallbackMessage; HICON hIcon; char szTip[128]; DWORD dwState, dwStateMask;
               char szInfo[256]; UINT uVersion; char szInfoTitle[64]; DWORD dwInfoFlags; GUID guidItem; HICON hBalloonIcon; };
 /* what a size covers: 1 NOTIFYICONDATA_V1 (64-character tip), 2 V2 (state, balloon, version), 3 V3 (GUID), 4 all
- * (balloon icon); 0 too small */
+ * (balloon icon); 0 too small. No size at all is taken as version 1 */
 template <class N> int level_of(DWORD cb, size_t ch)
 {
     if (cb >= sizeof(N)) return 4;
     if (cb >= offsetof(N, hBalloonIcon)) return 3;
     if (cb >= offsetof(N, guidItem)) return 2;
     if (cb >= offsetof(N, szTip) + 64 * ch) return 1;
-    return 0;
+    return cb ? 0 : 1;
 }
 enum { NIM_ADD_ = 0, NIM_MODIFY_ = 1, NIM_DELETE_ = 2, NIM_SETFOCUS_ = 3, NIM_SETVERSION_ = 4 };
 enum { NIF_MESSAGE_ = 1, NIF_ICON_ = 2, NIF_TIP_ = 4, NIF_STATE_ = 8, NIF_INFO_ = 0x10, NIF_GUID_ = 0x20 };
