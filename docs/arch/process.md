@@ -113,6 +113,9 @@ process and its children always see each other.
   A caller gives up on a process that is stopped as a whole (from Linux) and closes its connection for good first; the
   broker, which then cannot send its answer, undoes what it did (suspend counts, new handles, a source closed by
   `DUPLICATE_CLOSE_SOURCE`, new memory, views and threads): a call that failed is not done afterwards. Nothing is queued.
+  Queries (`HB_KEEP`: VirtualQueryEx and the like) keep their connection, one per process asked: the asking side holds
+  up to 8 (`idle`), the broker closes one after 1 s of silence or when its 64 places are taken; each request's sender is
+  checked as before.
   A state another process publishes is read again once that process was found dead (it may have published it and ended
   after the first look). APCs for another process's thread are queued by its broker, for a primary thread that has not
   started they wait in the shared page. A request whose caller gave up is dropped, not carried out late.

@@ -79,6 +79,7 @@ tt_spawn_shared *tt_spawn_info;
 static size_t spawn_info_mapped;
 /* tt_spawn_shared.flags, 4 bits: which bit the child's priority class (Win32 value) is; 0: a parent that does not say */
 static constexpr int SPAWN_CLASS_SHIFT = 20;
+void tt_hbroker_forget(pid_t pid);   /* hbroker.cpp */
 static uint32_t initial_ppid; static uint64_t initial_ppid_start;   /* who started us, and its start time */
 static uint64_t parent_start;   /* the creator's (tt_spawn_info->parent_pid's) start time: its identity with its pid */
 /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the process a child is created as if by (pseudo handle -1: us, *pid 0) */
@@ -1494,6 +1495,7 @@ static void process_finish(tt_object *o, bool from_monitor)
         rthread_signal(mt, __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED ? sh->main_exit_code : code);
         tt_object_release(mt);
     }
+    tt_hbroker_forget(o->u.process.pid);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
 }
 static void *monitor_main(void *)
@@ -1620,6 +1622,7 @@ void tt_process_object_destroy(tt_object *o)
         for (tt_object *&p : process_objects) if (p == o) { p = process_objects.back(); process_objects.pop_back(); break; }
     }
     tt_spawn_forget_times(o);
+    tt_hbroker_forget(o->u.process.pid);
     proc_shared_fd_drop(o);
     free(o->u.process.image);
     if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);

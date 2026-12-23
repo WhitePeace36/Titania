@@ -12,6 +12,7 @@
  *   late:  with TITANIA_TEST_HB_WORK_DELAY=200, its STOPME/CONTME lines obeyed (tests/run_tests.sh): a call that failed because
  *          the child was stopped from Linux for 350 ms is not done afterwards
  *   gen:   its STOPME/CONTME lines obeyed: a failed read is not remembered longer than it is true
+ *   keep:  with TITANIA_TEST_HB_ACCEPT_DELAY=40: queries do not connect to the child each time
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -127,6 +128,14 @@ static int child(const char *what)
         sh->wait_tid = 1;
         while (!sh->quit) Sleep(1);
         return 7;
+    }
+    if (!strcmp(what, "ask")) {   /* many calls into the test process */
+        HANDLE p = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, (DWORD)sh->pad);
+        MEMORY_BASIC_INFORMATION m; int bad = !p;
+        InterlockedIncrement(&sh->ready);
+        while (!sh->quit) if (VirtualQueryEx(p, (void *)0x10000, &m, sizeof m) != sizeof m) bad++; else InterlockedIncrement(&sh->count);
+        CloseHandle(p);
+        return bad ? 8 : 7;
     }
     if (!strcmp(what, "settings")) {
         check_settings(GetCurrentProcess(), &by_parent);
@@ -609,6 +618,80 @@ static void test_late(void)
     CloseHandle(w);
     finish(&pi);
 }
+static int linux_fds(DWORD pid)
+{
+    char path[64]; snprintf(path, sizeof path, "Z:\\proc\\%lu\\fd\\*", (unsigned long)pid);
+    WIN32_FIND_DATAA f; int n = 0; HANDLE h = FindFirstFileA(path, &f);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do n++; while (FindNextFileA(h, &f));
+    FindClose(h);
+    return n;
+}
+static DWORD WINAPI ask_child(void *p)
+{
+    MEMORY_BASIC_INFORMATION m; DWORD bad = 0;
+    for (int i = 0; i < 20; i++) bad += VirtualQueryEx(p, (void *)0x10000, &m, sizeof m) != sizeof m;
+    return bad;
+}
+/* bug: each query was a connection of its own: a crash reporter's 40,607 VirtualQueryEx calls took seconds */
+static void test_keep(void)
+{
+    static NTSTATUS_ (WINAPI *pQueryVm)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+    pQueryVm = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryVirtualMemory");
+    PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; BYTE b[16]; SIZE_T n; int bad = 0;
+    if (!start(self, "idle", 0, &pi)) return;
+    CHECK(wait_for(&sh->ready));
+    CHECK(!ReadProcessMemory(pi.hProcess, (void *)0x10, b, 16, &n));   /* (asks for the child's page, once) */
+    CHECK(VirtualQueryEx(pi.hProcess, (void *)0x10000, &m, sizeof m) == sizeof m);
+    ULONGLONG t0 = GetTickCount64();
+    for (int i = 0; i < 40; i++) {
+        bad += VirtualQueryEx(pi.hProcess, (void *)(ULONG_PTR)sh->page, &m, sizeof m) != sizeof m || m.State != MEM_COMMIT;
+        bad += pQueryVm(pi.hProcess, (void *)(ULONG_PTR)sh->page, 0, &m, sizeof m, &n) != 0 || m.State != MEM_COMMIT;
+        bad += pQueryVm(pi.hProcess, (void *)(ULONG_PTR)sh->page, 3 /* MemoryRegionInformation */, b, 0, &n) == 0;
+    }
+    t0 = GetTickCount64() - t0;
+    printf("%llu ms for 80 queries\n", t0);
+    CHECK(bad == 0 && t0 < 1000);
+    /* it is kept for a while only, and asked for again */
+    const int kept = linux_fds(pi.dwProcessId);
+    Sleep(1300);
+    CHECK(linux_fds(pi.dwProcessId) < kept);
+    CHECK(VirtualQueryEx(pi.hProcess, (void *)0x10000, &m, sizeof m) == sizeof m);
+    /* many at a time; nothing stays here with the last handle */
+    HANDLE t[16]; DWORD code;
+    for (int i = 0; i < 16; i++) t[i] = CreateThread(NULL, 0, ask_child, pi.hProcess, 0, NULL);
+    for (int i = 0; i < 16; i++) { CHECK(WaitForSingleObject(t[i], 60000) == WAIT_OBJECT_0 && GetExitCodeThread(t[i], &code) && code == 0); CloseHandle(t[i]); }
+    HANDLE o = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pi.dwProcessId);
+    const DWORD id = pi.dwProcessId;
+    finish(&pi);
+    CHECK(!VirtualQueryEx(o, (void *)0x10000, &m, sizeof m));
+    CloseHandle(o);
+    const int none = linux_fds(GetCurrentProcessId());
+    for (int i = 0; i < 3; i++) {   /* each next child: as many descriptors as before */
+        if (!start(self, "idle", 0, &pi)) return;
+        CHECK(wait_for(&sh->ready) && pi.dwProcessId != id);
+        CHECK(VirtualQueryEx(pi.hProcess, (void *)0x10000, &m, sizeof m) == sizeof m);
+        finish(&pi);
+    }
+    int now = linux_fds(GetCurrentProcessId());
+    for (int i = 0; i < 200 && now > none; i++) { Sleep(10); now = linux_fds(GetCurrentProcessId()); }   /* (the thread that watches the children closes its own a little later) */
+    if (now > none) printf("%d descriptors, %d before\n", now, none);
+    CHECK(now <= none);
+}
+/* more askers than connections are kept (TITANIA_TEST_HB_CLIENTS=2): all are answered */
+static void test_askers(void)
+{
+    PROCESS_INFORMATION pi[5]; STARTUPINFOA si = { sizeof si }; char cmd[2 * MAX_PATH + 100];
+    memset(sh, 0, sizeof *sh); sh->pad = (LONG)GetCurrentProcessId();
+    snprintf(cmd, sizeof cmd, "\"%s\" child %s ask", self, map_name);
+    for (int i = 0; i < 5; i++) CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi[i]));
+    for (int i = 0; i < 60000 && sh->ready < 5; i++) Sleep(1);
+    Sleep(200);
+    sh->quit = 1;
+    printf("%ld answers\n", sh->count);
+    CHECK(sh->count > 20);
+    for (int i = 0; i < 5; i++) finish(&pi[i]);
+}
 
 int main(int argc, char **argv)
 {
@@ -645,6 +728,8 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "dlls")) test_dlls();
     else if (!strcmp(mode, "gen")) test_gen();
     else if (!strcmp(mode, "late")) test_late();
+    else if (!strcmp(mode, "keep")) test_keep();
+    else if (!strcmp(mode, "askers")) test_askers();
     else {
         test_creation_class(prog);
         test_created_suspended(prog, !cross);
