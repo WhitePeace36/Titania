@@ -3042,18 +3042,28 @@ static void test_remote_nt(void)
      * answers are kept per process object while its VM generation stays), and a change of its VM is seen at once */
     {
         LARGE_INTEGER f, t0, t1; BOOL all = TRUE;
-        double us = 1e9;   /* the best of ten rounds: 3 to 9 us on an idle machine, the average under load is over 10 */
+        /* the CPU time of a call here and in the target, the best of ten rounds: other programs on the machine do not
+         * count, as they do in the time that passes. The target's part shows a round trip by itself: none, for any number of calls */
+        double us = 1e9, target_us = 1e9;
         QueryPerformanceFrequency(&f);
         for (int r = 0; r < 10; r++) {
+            ULONG64 me0, me1, it0, it1;
             QueryPerformanceCounter(&t0);
+            unsigned long long tsc0 = __builtin_ia32_rdtsc();
+            CHECK(QueryThreadCycleTime(GetCurrentThread(), &me0) && QueryProcessCycleTime(pi.hProcess, &it0));
             for (int i = 0; i < 1000; i++) all &= WriteProcessMemory(pi.hProcess, (BYTE *)base + 0x1000 + (i & 0xFF) * 4, &v, 4, &n);
+            CHECK(QueryProcessCycleTime(pi.hProcess, &it1) && QueryThreadCycleTime(GetCurrentThread(), &me1));
+            unsigned long long tsc1 = __builtin_ia32_rdtsc();
             QueryPerformanceCounter(&t1);
-            double one = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart / 1000;
+            double us_a_cycle = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart / (double)(tsc1 - tsc0);
+            double target = (double)(it1 - it0) * us_a_cycle / 1000, one = (double)(me1 - me0) * us_a_cycle / 1000 + target;
             if (one < us) us = one;
+            if (target < target_us) target_us = target;
         }
         CHECK(all);
         CHECK(us < 10);
-        if (us >= 10) printf("  WriteProcessMemory loop: %.1f us a call\n", us);
+        CHECK(target_us < 0.1);
+        if (us >= 10 || target_us >= 0.1) printf("  WriteProcessMemory loop: %.1f us a call, %.2f of it in the target\n", us, target_us);
         pb = (BYTE *)base + 0x1000; ps = 0x1000;
         CHECK(nprot(pi.hProcess, &pb, &ps, PAGE_NOACCESS, &old) == 0);
         SetLastError(0xdead);
