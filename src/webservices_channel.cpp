@@ -1509,59 +1509,76 @@ static const char *http_content_type_for(WS_ENVELOPE_VERSION env, WS_ENCODING en
  * Security descriptions (WS_SECURITY_DESCRIPTION)
  * ========================================================================= */
 
-/* what a channel or listener has to do for its security description */
+/* what a channel has to do for its security description */
 struct ChannelSecurity {
+    bool bound = false;           /* it has a binding: a client's channel, never one for WsAcceptChannel */
     bool ssl = false;             /* only over https */
     ULONG certIgnore = 0;         /* WS_CERT_FAILURE_*: 1 name, 2 date, 4 root, 8 usage, 16 revocation */
     ULONG tlsOff = 0;             /* WS_SECURE_PROTOCOL_*: 1 SSL 2, 2 SSL 3, 4 TLS 1.0, 8 1.1, 16 1.2 */
     WS_PROTECTION_LEVEL level = WS_PROTECTION_LEVEL_NONE;
 };
 
-template <typename P> static bool security_ulong(const P &p, ULONG *v) {
-    if (p.valueSize != sizeof(ULONG) || !p.value || !probe_read(p.value, sizeof(ULONG))) return false;
-    memcpy(v, p.value, sizeof(ULONG));
+/* the program can change its description meanwhile: each field is read once */
+template <typename T> static bool read_once(const T *p, T *out) {
+    if (!probe_read_t(p)) return false;
+    memcpy(out, p, sizeof *out);
     return true;
 }
 
+template <typename P> static bool security_ulong(const P &p, ULONG *v) {
+    return p.valueSize == sizeof(ULONG) && p.value && read_once((const ULONG *)p.value, v);
+}
+
 /* Everything in a security description is either done or refused: no channel comes up without a protection that the program
- * asked for. The codes are INFERRED (Windows question 268): E_INVALIDARG for what the documentation rules out,
- * WS_E_NOT_SUPPORTED for what is missing here. */
-static HRESULT read_security(const WS_SECURITY_DESCRIPTION *d, WS_CHANNEL_BINDING channel, bool server, ChannelSecurity *out) {
-    if (!d) return S_OK;
-    if (!probe_read_t(d) || (d->securityBindingCount && !probe_read_t(d->securityBindings, d->securityBindingCount)) ||
-        (d->propertyCount && !probe_read_t(d->properties, d->propertyCount)))
-        return E_INVALIDARG;
+ * asked for. The codes are INFERRED (Windows question 268): E_INVALIDARG for what the documentation rules out and what is
+ * unknown, WS_E_NOT_SUPPORTED for what is missing here. */
+static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BINDING channel, bool server, ChannelSecurity *out) {
+    if (!desc) return S_OK;
+    WS_SECURITY_DESCRIPTION d;
+    if (!read_once(desc, &d)) return E_INVALIDARG;
     HRESULT hr = S_OK;
     ULONG seen = 0, v = 0;
-    for (ULONG i = 0; i < d->securityBindingCount; ++i) {
-        const WS_SECURITY_BINDING *b = d->securityBindings[i];
-        if (!probe_read_t(b) || (b->propertyCount && !probe_read_t(b->properties, b->propertyCount))) return E_INVALIDARG;
+    for (ULONG i = 0; i < d.securityBindingCount; ++i) {
+        WS_SECURITY_BINDING *at = nullptr;
+        WS_SECURITY_BINDING b;
+        if (!read_once(d.securityBindings + i, &at) || !read_once(at, &b)) return E_INVALIDARG;
         bool fits = false;
-        switch (b->bindingType) {
+        switch (b.bindingType) {
             case WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE:
             case WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE: fits = channel == WS_HTTP_CHANNEL_BINDING; break;
             case WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE: fits = channel == WS_TCP_CHANNEL_BINDING; break;
             case WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE: fits = channel == WS_NAMEDPIPE_CHANNEL_BINDING; break;
             default:
-                fits = b->bindingType < WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE &&
+                fits = b.bindingType < WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE &&
                        channel != WS_UDP_CHANNEL_BINDING && channel != WS_CUSTOM_CHANNEL_BINDING;
         }
-        if (!fits || (seen & (1u << b->bindingType))) return E_INVALIDARG;
-        seen |= 1u << b->bindingType;
-        if (b->bindingType != WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE) { hr = WS_E_NOT_SUPPORTED; continue; }
-
-        const auto *ssl = (const WS_SSL_TRANSPORT_SECURITY_BINDING *)b;
-        if (!probe_read_t(ssl)) return E_INVALIDARG;
-        if (server || ssl->localCertCredential) hr = WS_E_NOT_SUPPORTED;
-        out->ssl = true;
-        for (ULONG k = 0; k < b->propertyCount; ++k) {
-            const WS_SECURITY_BINDING_PROPERTY &p = b->properties[k];
+        if (!fits || (seen & (1u << b.bindingType))) return E_INVALIDARG;
+        seen |= 1u << b.bindingType;
+        const bool ssl = b.bindingType == WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE;
+        /* shortcut: a client does not log on with its HTTP header binding; it gets the server's 401 as an error */
+        if (server || !(ssl || b.bindingType == WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE)) { hr = WS_E_NOT_SUPPORTED; continue; }
+        if (ssl) {
+            WS_CERT_CREDENTIAL *cert = nullptr;
+            if (!read_once(&((const WS_SSL_TRANSPORT_SECURITY_BINDING *)at)->localCertCredential, &cert)) return E_INVALIDARG;
+            if (cert) hr = WS_E_NOT_SUPPORTED;
+            out->ssl = true;
+        }
+        out->bound = true;
+        for (ULONG k = 0; k < b.propertyCount; ++k) {
+            WS_SECURITY_BINDING_PROPERTY p;
+            if (!read_once(b.properties + k, &p)) return E_INVALIDARG;
+            if (!ssl) {
+                if (p.id != WS_SECURITY_BINDING_PROPERTY_WINDOWS_INTEGRATED_AUTH_PACKAGE &&
+                    (p.id < WS_SECURITY_BINDING_PROPERTY_ALLOWED_IMPERSONATION_LEVEL || p.id > WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_DIGEST_DOMAIN))
+                    hr = WS_E_NOT_SUPPORTED;
+                continue;
+            }
             switch (p.id) {
                 case WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE:
-                    if (!security_ulong(p, &out->certIgnore)) return E_INVALIDARG;
+                    if (!security_ulong(p, &out->certIgnore) || out->certIgnore > 31) return E_INVALIDARG;
                     break;
                 case WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS:
-                    if (!security_ulong(p, &out->tlsOff)) return E_INVALIDARG;
+                    if (!security_ulong(p, &out->tlsOff) || out->tlsOff > 31) return E_INVALIDARG;
                     break;
                 case WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT:
                 case WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK:   /* (none is made) */
@@ -1574,17 +1591,20 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *d, WS_CHANNEL_BINDIN
     }
     constexpr ULONG kTransport = 1u << WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE | 1u << WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE |
                                  1u << WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE;
-    if (seen & kTransport) out->level = WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT;
-    for (ULONG i = 0; i < d->propertyCount; ++i) {   /* the others say how messages are secured, or change no protection */
-        const WS_SECURITY_PROPERTY &p = d->properties[i];
+    const bool transport = seen & kTransport, ssl = seen & 1u << WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE;
+    if (transport) out->level = WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT;
+    for (ULONG i = 0; i < d.propertyCount; ++i) {
+        WS_SECURITY_PROPERTY p;
+        if (!read_once(d.properties + i, &p) || p.id < WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL || p.id > WS_SECURITY_PROPERTY_SERVICE_IDENTITIES)
+            return E_INVALIDARG;
         if (p.id == WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL) {
             if (!security_ulong(p, &v) || v < WS_PROTECTION_LEVEL_NONE || v > WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT) return E_INVALIDARG;
-            if (out->ssl ? v != WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT : !(seen & kTransport) && v != WS_PROTECTION_LEVEL_NONE) return E_INVALIDARG;
+            if (ssl ? v != WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT : !transport && v != WS_PROTECTION_LEVEL_NONE) return E_INVALIDARG;
             out->level = (WS_PROTECTION_LEVEL)v;
         } else if (p.id == WS_SECURITY_PROPERTY_EXTENDED_PROTECTION_POLICY) {
             if (!security_ulong(p, &v)) return E_INVALIDARG;
             if (server && v == WS_EXTENDED_PROTECTION_POLICY_ALWAYS) hr = WS_E_NOT_SUPPORTED;
-        }
+        }   /* the others say how messages are secured, or change no protection */
     }
     return hr;
 }
@@ -1704,7 +1724,6 @@ struct WS_LISTENER {
     USHORT bindPort = 0;
     std::string bindPath = "/";
     WS_URL_SCHEME_TYPE scheme = WS_URL_HTTP_SCHEME_TYPE;
-    ChannelSecurity security;
 
     /* Custom listener */
     bool isCustom = false;
@@ -2045,7 +2064,6 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
     if (!ch) return E_OUTOFMEMORY;
     ch->type = listener->channelType;
     ch->binding = listener->channelBinding;
-    ch->security = listener->security;
     ch->isServerSide = true;
     if (ch->binding == WS_TCP_CHANNEL_BINDING) ch->encoding = WS_ENCODING_XML_BINARY_SESSION_1;
     HRESULT hr = apply_channel_properties(ch, properties, propertyCount, true);
@@ -2360,7 +2378,7 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
     if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
         if (channel->scheme != WS_URL_HTTP_SCHEME_TYPE && channel->scheme != WS_URL_HTTPS_SCHEME_TYPE)
             return WS_E_INVALID_ENDPOINT_URL;
-        if (channel->security.ssl && channel->scheme != WS_URL_HTTPS_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
+        if (channel->security.ssl && channel->scheme != WS_URL_HTTPS_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;   /* INFERRED (question 268) */
         /* HTTP connects lazily per request (or keeps socket open); validate host/port */
         channel->state = WS_CHANNEL_STATE_OPEN;
         return S_OK;
@@ -3170,7 +3188,8 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
         return E_OUTOFMEMORY;
     }
     HRESULT hr = apply_listener_properties(l, properties, propertyCount, true);
-    if (SUCCEEDED(hr)) hr = read_security(securityDescription, channelBinding, true, &l->security);
+    ChannelSecurity none;   /* (a listener's bindings are all refused) */
+    if (SUCCEEDED(hr)) hr = read_security(securityDescription, channelBinding, true, &none);
     if (FAILED(hr)) { delete l; return hr; }
     if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && l->customCbs.createListenerCallback) {
         hr = l->customCbs.createListenerCallback(channelType, l->customParams, l->customParamsSize,
@@ -3274,7 +3293,7 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
     listener->bindPort = u->port;
     listener->bindPath = u->path.length > 0 ? utf16_to_utf8(u->path.chars, u->path.length) : "/";
     WsFreeHeap(tmp);
-    /* (bug: an https listener served its clients in clear text) */
+    /* (bug: an https listener served its clients in clear text; the code is INFERRED, question 268) */
     if ((listener->channelBinding == WS_HTTP_CHANNEL_BINDING && listener->scheme != WS_URL_HTTP_SCHEME_TYPE) ||
         (listener->channelBinding == WS_TCP_CHANNEL_BINDING && listener->scheme != WS_URL_NETTCP_SCHEME_TYPE) ||
         (listener->channelBinding == WS_UDP_CHANNEL_BINDING && listener->scheme != WS_URL_SOAPUDP_SCHEME_TYPE))
@@ -3422,6 +3441,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                                const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_listener(listener) || !valid_channel(channel)) return E_INVALIDARG;
     if (channel->state != WS_CHANNEL_STATE_CREATED) return WS_E_INVALID_OPERATION;
+    if (channel->security.bound) return E_INVALIDARG;   /* WsCreateChannel made it, for a client (INFERRED, question 268) */
 
     if (listener->isCustom && listener->customCbs.acceptChannelCallback && listener->customInstance) {
         if (listener->state != WS_LISTENER_STATE_OPEN) return WS_E_INVALID_OPERATION;
@@ -3624,10 +3644,10 @@ static HRESULT read_template(WS_BINDING_TEMPLATE_TYPE type, const void *templ, U
                   sizeof(WS_CHANNEL_PROPERTY) == sizeof(WS_SECURITY_BINDING_PROPERTY));
     *channelProps = {};
     *security = nullptr;
-    auto join = [&](size_t off, Props *out) -> HRESULT {
+    auto join = [&](size_t off, size_t templOff, Props *out) -> HRESULT {
         Props a{}, b{};
         if (policy) memcpy(&a, (const BYTE *)policy + off, sizeof a);
-        if (templ) memcpy(&b, (const BYTE *)templ + off, sizeof b);
+        if (templ) memcpy(&b, (const BYTE *)templ + templOff, sizeof b);
         size_t bytes = 0;
         if (!a.count) a.p = nullptr;
         if (!b.count) b.p = nullptr;
@@ -3643,30 +3663,39 @@ static HRESULT read_template(WS_BINDING_TEMPLATE_TYPE type, const void *templ, U
         out->count = a.count + b.count;
         return S_OK;
     };
-    int binding = -1;
+    ULONG bindings[2];
+    size_t n = 0;
     switch (type) {
         case WS_HTTP_BINDING_TEMPLATE_TYPE: case WS_TCP_BINDING_TEMPLATE_TYPE: break;
-        case WS_HTTP_SSL_BINDING_TEMPLATE_TYPE: binding = WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE; break;
+        case WS_HTTP_SSL_BINDING_TEMPLATE_TYPE: case WS_HTTP_SSL_HEADER_AUTH_BINDING_TEMPLATE_TYPE:
+            bindings[n++] = WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE;
+            if (type == WS_HTTP_SSL_BINDING_TEMPLATE_TYPE) break;
+            [[fallthrough]];
+        case WS_HTTP_HEADER_AUTH_BINDING_TEMPLATE_TYPE: bindings[n++] = WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE; break;
         default:   /* (bug: went on without the security of the template) */
             return type > WS_TCP_SSPI_KERBEROS_APREQ_SECURITY_CONTEXT_BINDING_TEMPLATE_TYPE ? E_INVALIDARG : WS_E_NOT_SUPPORTED;
     }
-    size_t need = binding < 0 ? sizeof(Props) : 3 * sizeof(Props), needTempl = need + (binding < 0 ? 0 : sizeof(void *));
-    if (policy && (policySize < need || !probe_read(policy, policySize))) return E_INVALIDARG;
-    if (templ && (templSize < needTempl || !probe_read(templ, templSize))) return E_INVALIDARG;
-    HRESULT hr = join(0, (Props *)channelProps);
-    if (FAILED(hr) || binding < 0) return hr;
+    const size_t head = (n ? 2 : 1) * sizeof(Props), step = sizeof(Props) + sizeof(void *);
+    if (policy && (policySize < head + n * sizeof(Props) || !probe_read(policy, policySize))) return E_INVALIDARG;
+    if (templ && (templSize < head + n * step || !probe_read(templ, templSize))) return E_INVALIDARG;
+    HRESULT hr = join(0, 0, (Props *)channelProps);
+    if (FAILED(hr) || !n) return hr;
 
-    struct Desc { WS_SECURITY_DESCRIPTION d; WS_SECURITY_BINDING *list[1]; WS_SSL_TRANSPORT_SECURITY_BINDING ssl; };
+    /* (WS_HTTP_HEADER_AUTH_SECURITY_BINDING has the same layout: the binding and a credential) */
+    struct Desc { WS_SECURITY_DESCRIPTION d; WS_SECURITY_BINDING *list[2]; WS_SSL_TRANSPORT_SECURITY_BINDING b[2]; };
     auto *desc = (Desc *)heap_alloc_zero(heap, sizeof(Desc));
     if (!desc) return WS_E_QUOTA_EXCEEDED;
-    Props sec{}, bind{};
-    hr = join(sizeof(Props), &sec);
-    if (SUCCEEDED(hr)) hr = join(2 * sizeof(Props), &bind);
+    Props sec{};
+    hr = join(sizeof(Props), sizeof(Props), &sec);
+    for (size_t i = 0; SUCCEEDED(hr) && i < n; ++i) {
+        Props pr{};
+        hr = join(head + i * sizeof(Props), head + i * step, &pr);
+        desc->b[i].binding = { bindings[i], (WS_SECURITY_BINDING_PROPERTY *)pr.p, pr.count };
+        if (templ) memcpy(&desc->b[i].localCertCredential, (const BYTE *)templ + head + i * step + sizeof(Props), sizeof(void *));
+        desc->list[i] = &desc->b[i].binding;
+    }
     if (FAILED(hr)) return hr;
-    desc->ssl.binding = { (ULONG)binding, (WS_SECURITY_BINDING_PROPERTY *)bind.p, bind.count };
-    if (templ) memcpy(&desc->ssl.localCertCredential, (const BYTE *)templ + need, sizeof(void *));
-    desc->list[0] = &desc->ssl.binding;
-    desc->d = { desc->list, 1, (WS_SECURITY_PROPERTY *)sec.p, sec.count };
+    desc->d = { desc->list, (ULONG)n, (WS_SECURITY_PROPERTY *)sec.p, sec.count };
     *security = &desc->d;
     return S_OK;
 }
