@@ -10,6 +10,7 @@
 #include <string.h>
 #include <setjmp.h>
 #include <windows.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s \n", __LINE__, #c); fails++; } } while (0)
@@ -591,7 +592,7 @@ static DWORD WINAPI queue_none_id(void *p) { (void)p; queue_none_tid = GetCurren
 static void test_queue_freed(void)
 {
     int (WINAPI *queues)(void) = (int (WINAPI *)(void))GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestQueues");
-    if (!queues || queues() < 0) { printf("note: no test hooks, queue release not checked\n"); return; }
+    if (!queues || queues() < 0) { CHECK(!test_hooks_on()); printf("note: no test hooks, queue release not checked\n"); return; }
     int n0 = queues();
     for (int i = 0; i < 40; i++) run_thread(queue_user, NULL);
     run_thread(queue_user, (void *)1);   /* its window goes with it */
@@ -667,7 +668,7 @@ static void test_stolen_slot(void)
     BOOL (WINAPI *steal)(HWND) = (BOOL (WINAPI *)(HWND))GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestXwinSteal");
     HWND a = CreateWindowA("static", "a", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     CHECK(a != NULL);
-    if (!steal || !steal(a)) { printf("no shared HWND table: stolen slot check skipped\n"); DestroyWindow(a); return; }
+    if (!steal || !steal(a)) { CHECK(!test_hooks_on()); printf("no shared HWND table: stolen slot check skipped\n"); DestroyWindow(a); return; }
     HWND b = CreateWindowA("static", "b", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     CHECK(b != NULL && b != a && LOWORD(b) != LOWORD(a));
     CHECK(IsWindow(a) && IsWindow(b));

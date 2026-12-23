@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <windows.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -524,7 +525,7 @@ static void test_review_local(void)
         CHECK(b && b != a && xt(3, NULL, NULL, 0, sa, 0, ai, 0) == 1 && (UINT)sa[0] == GetCurrentProcessId()
               && (UINT)(sa[0] >> 32 & 0xFFFF) == ((ULONG_PTR)a >> 16) && (UINT)sa[1] == GetCurrentThreadId());
         DestroyWindow(b);
-    }
+    } else CHECK(!test_hooks_on());
     DestroyWindow(a);
     /* the atom table's lock word: a dead owner's (an ended process's pid, a namesake of ours) is taken over at once.
      * Only in a pid namespace of our own: the word is shared with every process of the namespace */

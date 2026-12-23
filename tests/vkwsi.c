@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vk_common.h"
+#include "test_hooks.h"
 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 static void pump(void) { MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
@@ -257,6 +258,7 @@ static void vblank_follows(struct dv *d, VkSwapchainKHR chain)
     int n = GetSystemMetrics(SM_CMONITORS), had = 0, now = 0;
     LONGLONG out[6];
     for (int m = 0; hook && m < n; m++) if (hook(m, NULL, out) && out[4]) had = 1;
+    EXPECT(hook || !test_hooks_on(), "no TitaniaVblankTest");
     if (!had) { printf("vblank feedback with two surfaces: skipped (no hook or no feedback)\n"); return; }
     for (int m = 0; m < n; m++) hook(m | 0x80000, NULL, NULL);
     for (int i = 0; i < 50 && !now; i++) {

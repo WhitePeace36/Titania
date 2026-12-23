@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <windows.h>
 #include <commctrl.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -90,7 +91,7 @@ static void test_key_focus(void)
 {
     typedef BOOL (WINAPI *inject_t)(UINT evdev, BOOL down, UINT utf32);
     inject_t inject = (inject_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaInjectKey");
-    if (!inject || !inject(0, FALSE, 0)) { printf("repaint: no key hook (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!inject || !inject(0, FALSE, 0)) { CHECK(!test_hooks_on()); printf("repaint: no key hook (TITANIA_TEST_HOOKS=1)\n"); return; }
     HWND top = CreateWindowExW(0, L"RepaintCount", L"keys", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE, 10, 10, 100, 20, top, NULL, NULL, NULL);
     SetForegroundWindow(top);
@@ -177,7 +178,7 @@ static void test_held_buffers(void)
     HWND page1 = solid(WS_CHILD | WS_VISIBLE, top, RGB(0xFF, 0x00, 0x00), 0, 0, 200, 80);
     HWND page2 = solid(WS_CHILD, top, RGB(0x00, 0x00, 0xFF), 0, 0, 200, 80);
     wait_ms(300);
-    if (!hold || !pixel || !hold(top, TRUE)) { printf("repaint: no buffer hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(top); return; }
+    if (!hold || !pixel || !hold(top, TRUE)) { CHECK((hold && pixel) || !test_hooks_on()); printf("repaint: no buffer hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(top); return; }
     hold(top, FALSE); wait_ms(100);
     CHECK(pixel(top, 50, 40) == 0xFF0000 && pixel(top, 50, 100) == 0xF0F0F0);   /* page 1 on screen */
     hold(top, TRUE);
@@ -424,7 +425,7 @@ static void test_finished_frames(void)
     HWND top = region_win(WS_POPUP | WS_VISIBLE, NULL, RGB(0, 0, 0xFF), 0, 0, 240, 160);
     HWND bar = region_win(WS_CHILD | WS_VISIBLE, top, RGB(0, 0xFF, 0), 20, 100, 200, 20);
     wait_ms(300);
-    if (!frames || frames(top, 30, 110, NULL, NULL, 0) < 0) { printf("repaint: no frame hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(top); return; }
+    if (!frames || frames(top, 30, 110, NULL, NULL, 0) < 0) { CHECK(frames || !test_hooks_on()); printf("repaint: no frame hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(top); return; }
     DWORD pix[64]; RECT dmg[64];
     RECT area = { 10, 95, 230, 125 };
     int n, red = 0;
@@ -523,7 +524,7 @@ static void test_move(void)
     RegisterClassW(&wc);
     drag_win = CreateWindowExW(0, L"RepaintDrag", L"drag", WS_POPUP | WS_THICKFRAME | WS_VISIBLE, 100, 100, 200, 100, NULL, NULL, NULL, NULL);
     wait_ms(300);
-    if (!inject_ptr || !grab || !inject_ptr(drag_win, 60, 60, 0, FALSE, 0)) { printf("repaint: no pointer hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(drag_win); return; }
+    if (!inject_ptr || !grab || !inject_ptr(drag_win, 60, 60, 0, FALSE, 0)) { CHECK((inject_ptr && grab) || !test_hooks_on()); printf("repaint: no pointer hook (Wayland and TITANIA_TEST_HOOKS=1)\n"); DestroyWindow(drag_win); return; }
     RECT before; GetWindowRect(drag_win, &before);
     UINT serial = 0; int edges = -1;
     int g0 = grab(NULL, NULL);
@@ -711,7 +712,7 @@ static int layered(void)
         CHECK(SetWindowRgn(h, NULL, TRUE) == 1);
         wait_ms(300);
         CHECK((lw_px(h, 1, 1) & 0xFFFFFF) == 0x4080C0 && lw_rects == -1);
-    } else printf("layered: no compose hook (Wayland and TITANIA_TEST_HOOKS=1), the surface is not checked\n");
+    } else { CHECK(compose || !test_hooks_on()); printf("layered: no compose hook (Wayland and TITANIA_TEST_HOOKS=1), the surface is not checked\n"); }
     /* GetWindowRgn / GetWindowRgnBox, hit testing (no Wayland needed) */
     {
         HRGN q = CreateRectRgn(0, 0, 1, 1);
@@ -813,6 +814,7 @@ static void test_partial_shm_rotation(void)
     HWND top = solid(WS_POPUP | WS_VISIBLE, NULL, RGB(0x20, 0x20, 0x20), 0, 0, 240, 160);
     wait_ms(300);
     if (!frames || !hold || !pixel || !cmp || frames(top, 120, 80, NULL, NULL, 0) < 0) {
+        CHECK((frames && hold && pixel && cmp) || !test_hooks_on());
         printf("repaint: no partial-shm hooks (Wayland and TITANIA_TEST_HOOKS=1)\n");
         DestroyWindow(top);
         return;

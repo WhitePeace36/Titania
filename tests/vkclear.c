@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "vk_common.h"
+#include "test_hooks.h"
 
 static int running = 1, paint_fill;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -578,7 +579,7 @@ int main(int argc, char **argv)
                    "in the other process's again %d, back on the desktop %d, hidden %d\n", s0, s1, s2, s2l, s2f, s3, s4);
             DestroyWindow(t);
             DestroyWindow(mine);
-            if (s0 == -1) { printf("VKCLEAR SKIP: no test hooks\n"); return 0; }
+            if (s0 == -1) { printf("VKCLEAR SKIP: no test hooks\n"); return test_hooks_on(); }
             return s0 == 1 && s1 == 0 && s2 == 0 && s2l == 0 && s3 == 1 && s4 == 0 ? 0 : 1;
         }
         if (argc > 4 && (!strcmp(argv[4], "embed") || !strcmp(argv[4], "embedidle"))) {   /* into a child of ours in that window */

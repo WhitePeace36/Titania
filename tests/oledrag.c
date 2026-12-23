@@ -11,6 +11,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlguid.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -369,10 +370,11 @@ int main(void)
         /* revoked: no target any more */
         RevokeDragDrop(child);
         CHECK(inject(0, top, 175, 25, items, DROPEFFECT_COPY, NULL) == 0);
-    } else printf("oledrag: no test hook (TITANIA_TEST_HOOKS=1)\n");
+    } else { CHECK(!test_hooks_on()); printf("oledrag: no test hook (TITANIA_TEST_HOOKS=1)\n"); }
     /* a press the compositor does not turn into a drag (here a serial it never gave): the release comes back
      * to us; bug: DoDragDrop kept reporting the button held and never returned */
     wltp_t wltp = (wltp_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+    CHECK(wltp || !test_hooks_on());
     /* (Weston cancels the source of a drag it refuses; button 7: a compositor that ignores the request) */
     if (wltp && wltp(top, 1, 0, 7, FALSE, 0) && wltp(top, 50, 50, 0x110, TRUE, 4242)) {
         rsource r = { { &rsource_vtbl }, 1, 0, top, wltp };

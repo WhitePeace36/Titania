@@ -126,10 +126,9 @@ static LONG CALLBACK bad_veh(EXCEPTION_POINTERS *ep)
 }
 static DWORD WINAPI put_bad(void *p)
 {
-    (void)p;
     bad_tid = GetCurrentThreadId(); bad_exc = 0;
     void *v = AddVectoredExceptionHandler(1, bad_veh);
-    if (!__builtin_setjmp(bad_jb)) bad_hr = pRtwqPutWaitingWorkItem(bad_handle, 0, bad_ar, bad_key);
+    if (!__builtin_setjmp(bad_jb)) bad_hr = p ? pRtwqScheduleWorkItem(bad_ar, -60000, bad_key) : pRtwqPutWaitingWorkItem(bad_handle, 0, bad_ar, bad_key);
     RemoveVectoredExceptionHandler(v);
     return 0;
 }
@@ -613,6 +612,20 @@ static void test_waiting_scheduled_periodic(void)
         CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == RTWQ_E_OPERATION_CANCELLED);
         if (!i) CloseHandle(bad);
         CloseHandle(all);
+    }
+
+    /* A bad key pointer raises in the caller, waiting and scheduled: the process goes on, no lock and no reference stay behind
+     * (written with the lock of the timed items held, it ended the process) */
+    for (int i = 0; i < 3; i++) {
+        HANDLE unset = CreateEventW(NULL, TRUE, FALSE, NULL), t;
+        bad_ar = ar; bad_handle = i == 1 ? NULL : unset; bad_key = (RTWQWORKITEM_KEY *)0x10; bad_hr = 0xDEAD;
+        t = CreateThread(NULL, 0, put_bad, (void *)(ULONG_PTR)(i == 2), 0, NULL);
+        CHECK(WaitForSingleObject(t, INFINITE) == WAIT_OBJECT_0 && bad_exc == EXCEPTION_ACCESS_VIOLATION && bad_hr == (HRESULT)0xDEAD);
+        CloseHandle(t);
+        t = CreateThread(NULL, 0, schedule_far, ar, 0, NULL);
+        if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) { printf("FAIL line %d: the lock of the timed items is held\n", __LINE__); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+        CloseHandle(t);
+        CloseHandle(unset);
     }
 
     /* Waiting work item with NULL handle: succeeds and completes on cancel */

@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -392,7 +393,7 @@ static void test_review(void)
         HeapFree(GetProcessHeap(), 0, h);
     }
     region = (region_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
-    if (!region || region(2, 0) < 0) { printf("(no TITANIA_TEST_HOOKS: host-thread checks skipped)\n"); return; }
+    if (!region || region(2, 0) < 0) { CHECK(!test_hooks_on()); printf("(no TITANIA_TEST_HOOKS: host-thread checks skipped)\n"); return; }
     /* H1: a host thread with every signal blocked gets a TEB, then makes system calls outside libc (bug: exit 159) */
     CHECKX(region(40, 0), 1);
     /* M1: a thread stopped while host code's system call is repeated with the selector at ALLOW, moved elsewhere by

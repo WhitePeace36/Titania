@@ -4,6 +4,7 @@
 #include <wchar.h>
 #include <windows.h>
 #include <malloc.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -1363,7 +1364,7 @@ static DWORD WINAPI bind_suspender(void *p)
 static void test_regions(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
-    if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!p_region || p_region(0, 0) != 0) { CHECK(!test_hooks_on()); printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
     CHECK(p_region(9, 0) == -1 && p_region(23, 0) == -1 && p_region(-1, 5) == -1);   /* unknown ops */
 
     /* review F1: a thread bound its TEB only after publishing its thread id. A SuspendThread whose signal landed
@@ -1666,7 +1667,7 @@ static void test_suspend_in_libc(void)
         printf("suspend in libc: %ld stops at a return from libc, %ld busy answers\n", (long)stops, (long)busy);
         CHECK(stops > rounds / 20);      /* the mechanism took effect */
         CHECK(busy < rounds * 8);        /* (it was asked hundreds of times for one stop) */
-    } else printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n");
+    } else { CHECK(!test_hooks_on()); printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); }
 }
 /* ---- what the stop at the return from a libc call must and must not do (TitaniaRegionTest ops 10-15) */
 static volatile LONG sx_started, sx_res, sx_op, sx_ms;
@@ -1729,7 +1730,7 @@ static void test_suspend_return_rules(void)
         CHECK(sp_bad == 0 && sp_calls > 0);
         if (sp_bad) printf("parsing under suspension: %ld wrong results of %ld rounds\n", (long)sp_bad, (long)sp_calls);
     }
-    if (!p_region || p_region(0, 0) != 0) { printf("skip: return trampoline rules (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!p_region || p_region(0, 0) != 0) { CHECK(!test_hooks_on()); printf("skip: return trampoline rules (TITANIA_TEST_HOOKS=1)\n"); return; }
     LONG stops = 0, r; int rounds = 0;
     /* every register a function can return a result in passes the trampoline, with the stop taken (the same bug,
      * without the luck of meeting it: mask 4 = xmm0 was lost) */
@@ -2022,7 +2023,7 @@ static DWORD WINAPI dt_holder(void *p)
 static void test_deferred_termination(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
-    if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!p_region || p_region(0, 0) != 0) { CHECK(!test_hooks_on()); printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
     dt_mutex = CreateMutexA(NULL, FALSE, NULL); dt_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
     rg_count = 0;
     HANDLE t = CreateThread(NULL, 0, dt_holder, (void *)(ULONG_PTR)1500, 0, NULL);
@@ -2061,7 +2062,7 @@ static DWORD WINAPI dl_watchdog(void *p) { (void)p; Sleep(60000); printf("FAIL: 
 static void test_suspend_in_dlopen(void)
 {
     p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
-    if (!p_region || p_region(0, 0) != 0) { printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!p_region || p_region(0, 0) != 0) { CHECK(!test_hooks_on()); printf("skip: no TitaniaRegionTest (TITANIA_TEST_HOOKS=1)\n"); return; }
     if (p_region(4, 1) != 1) { printf("skip: no host library to load (libanl.so.1)\n"); return; }
     CHECK(p_region(5, 0) == 1);
     dl_stop = dl_loads = 0;
@@ -2133,7 +2134,7 @@ static void test_exit_locks(void)
         WCHAR args[128], name[64]; char o[256], data[16] = ""; DWORD code = 0, took = 0, n = 0;
         swprintf(name, 64, L"exitlock_%lu_%u.tmp", GetCurrentProcessId(), k);
         swprintf(args, 128, L"exitlock %d %d %ls", cases[k].how, cases[k].holder, name);
-        if (cases[k].holder == 5 && !hooks) { printf("skip: exit stall case (TITANIA_TEST_HOOKS=1)\n"); continue; }
+        if (cases[k].holder == 5 && !hooks) { CHECK(!test_hooks_on()); printf("skip: exit stall case (TITANIA_TEST_HOOKS=1)\n"); continue; }
         BOOL ok = run_child_wait(args, o, sizeof o, &code, cases[k].holder == 5 ? 20000 : 8000, &took);
         CHECK(ok && code == cases[k].code);
         /* at once when the holder is stopped; a running holder is waited for, 250 ms at most */
@@ -2167,7 +2168,7 @@ static DWORD file_size_now(const char *name)
 static void test_exit_flush_suspended_holder(void)
 {
     LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
-    if (!region || region(0, 0) != 0) { printf("skip: exit flush with a suspended holder (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!region || region(0, 0) != 0) { CHECK(!test_hooks_on()); printf("skip: exit flush with a suspended holder (TITANIA_TEST_HOOKS=1)\n"); return; }
     for (int mode = 1; mode >= 0; mode--) {
         char name[64]; sprintf(name, "exitflush_%lu_%d.tmp", GetCurrentProcessId(), mode);
         FILE *g = fopen(name, "w");

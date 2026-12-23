@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -328,7 +329,7 @@ static void test_oledrag(void)
 {
     HMODULE ole = GetModuleHandleW(L"ole32.dll");
     g_inject_drag = ole ? (pfn_inject_drag)GetProcAddress(ole, "TitaniaInjectDrag") : NULL;
-    if (!g_inject_drag) return;
+    if (!g_inject_drag) { CHECK(!test_hooks_on(), "no TitaniaInjectDrag"); return; }
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = DefWindowProcW;

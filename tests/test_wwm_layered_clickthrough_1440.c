@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "test_hooks.h"
 
 static int g_fails = 0;
 
@@ -102,6 +103,7 @@ int main(void)
     p_compose = (compose_t)GetProcAddress(u32, "TitaniaWlTestCompose");
     p_hints   = (hints_t)GetProcAddress(u32, "TitaniaWlTestHints");
     p_pointer = (pointer_t)GetProcAddress(u32, "TitaniaWlTestPointer");
+    CHECK((p_compose && p_hints && p_pointer) || !test_hooks_on(), "a test hook is missing");
 
     WNDCLASSW wc = { 0 };
     wc.hInstance = hi;

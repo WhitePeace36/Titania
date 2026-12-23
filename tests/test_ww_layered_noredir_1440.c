@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_hooks.h"
 
 #define EX_NOREDIR 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */
 #define NO_FRAME   0xDEADBEEFu /* TitaniaWlTestCompose: no GDI frame was ever presented */
@@ -620,6 +621,7 @@ int main(int argc, char **argv)
     p_compose = (compose_t)(void *)GetProcAddress(u32, "TitaniaWlTestCompose");
     p_pace = (pace_t)(void *)GetProcAddress(u32, "TitaniaWlTestPace");
     p_xembed = (xembed_t)(void *)GetProcAddress(u32, "TitaniaXembedTest");
+    CHECK((p_compose && p_pace && p_xembed) || !test_hooks_on(), "a test hook is missing");
     HWND probe = CreateWindowExW(0, L"ww1440white", L"probe", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
     BOOL wl = p_compose && decls(probe) >= 0;
     DestroyWindow(probe);

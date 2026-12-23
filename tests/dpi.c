@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <windows.h>
+#include "test_hooks.h"
 #define GET_X_LPARAM_(l) ((int)(short)LOWORD(l))
 #define GET_Y_LPARAM_(l) ((int)(short)HIWORD(l))
 
@@ -616,7 +617,7 @@ static void test_wayland(UINT scale, const char *how)
         POINT c; GetCursorPos(&c);
         CHECK(c.x == wr.left + 50 && c.y == wr.top + 40);
         CHECK(PeekMessageW(&m, h, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) && GET_X_LPARAM_(m.lParam) == 50 && GET_Y_LPARAM_(m.lParam) == 40);
-    } else printf("dpi wl: no pointer hook (TITANIA_TEST_HOOKS=1)\n");
+    } else { CHECK(inject || !test_hooks_on()); printf("dpi wl: no pointer hook (TITANIA_TEST_HOOKS=1)\n"); }
     DestroyWindow(h);
 }
 

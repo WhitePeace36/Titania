@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int g_fail;
 #define CHECK(cond, fmt, ...) do { \
@@ -429,7 +430,7 @@ static __attribute__((noinline)) void test_terminated_sleepers(void)
 {
     int (WINAPI *sleepers)(HANDLE) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
     g_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!sleepers || sleepers(g_ev) < 0) { printf("note: no test hooks, the lock part looks at nothing\n"); CloseHandle(g_ev); return; }
+    if (!sleepers || sleepers(g_ev) < 0) { CHECK(!test_hooks_on(), "no TitaniaTestWaitQueued"); printf("note: no test hooks, the lock part looks at nothing\n"); CloseHandle(g_ev); return; }
     g_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     for (int round = 0; round < 40; round++) {
         HANDLE t[12];
@@ -456,7 +457,7 @@ static __attribute__((noinline)) void test_early_stop(void)
     DWORD code = 1;
     HANDLE t = hook ? CreateThread(NULL, 0, lock_sleeper, hook, 0, NULL) : NULL;
     while (t && !g_ready && WaitForSingleObject(t, 0) == WAIT_TIMEOUT) Sleep(0);
-    if (!g_ready) { printf("note: no test hooks, the early stop is not tested\n"); if (t) CloseHandle(t); return; }
+    if (!g_ready) { CHECK(!test_hooks_on(), "no TitaniaTestCountLockSleep"); printf("note: no test hooks, the early stop is not tested\n"); if (t) CloseHandle(t); return; }
     CHECK(SuspendThread(t) == 0, "suspend");
     CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
     CHECK(GetThreadContext(t, &c), "context");

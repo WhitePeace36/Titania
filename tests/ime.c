@@ -7,6 +7,7 @@
 #include <string.h>
 #include <windows.h>
 #include <imm.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -296,7 +297,7 @@ int main(void)
         ime(L"", -1, -1, L"hi", 0, 0);
         CHECK(count(WM_IME_CHAR) == 2 && count(WM_CHAR) == 2 && notes[find(WM_CHAR, 0)].wp == 'h');
         DestroyWindow(aw);
-    } else printf("ime: no test hook (TITANIA_TEST_HOOKS=1)\n");
+    } else { CHECK(!test_hooks_on()); printf("ime: no test hook (TITANIA_TEST_HOOKS=1)\n"); }
     /* ImmGetCandidateListCountA/W: valid context returns sizeof(CANDIDATEINFO) == 144 with count == 0 */
     {
         DWORD cnt = 99;

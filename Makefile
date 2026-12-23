@@ -709,6 +709,7 @@ $(BUILD)/tests/stubpage_dll.dll: tests/stubpage_dll.c | $(BUILD)/tests
 	$(DLLTOOL) -d $(BUILD)/tests/stubpage_apiset.def -l $(BUILD)/tests/libstubpage_apiset.a
 	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lstubpage -lstubpage_k32 -lstubpage_shell -lstubpage_nt -lstubpage_msi -lstubpage_apiset
 $(BUILD)/tests/stackalign.exe: tests/stackalign.h
+$(patsubst %,$(BUILD)/tests/%.exe,audio dpi dwm i386_user_limit_500 ime iocp msgqueue oledrag process repaint sync syscall test_kernel_loader_1440 test_p5d_pipewire_audio_1440 test_perf_storm_wayland_wsi_1440 test_ww_layered_noredir_1440 test_wwm_layered_clickthrough_1440 vkclear vkwsi wave_1123_reactos_font_regclass_imm wave_1147_ubsan_bughunt wave_1250_kbd_klid wave_1392_h3e_core_scale wave_999 wlhints xwindow): tests/test_hooks.h
 $(BUILD)/tests/wave_1012_audit15_18.exe: tests/wave_1012_fx_blobs.h
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
@@ -722,7 +723,7 @@ $(BUILD)/tests/forkprobe.so: tests/forkprobe.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/held_sync.so: tests/held_sync.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
-$(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c tests/stackalign.h | $(BUILD)/tests
+$(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c tests/stackalign.h tests/test_hooks.h | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(UNIXCC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread -ldl
@@ -1398,16 +1399,16 @@ $(BUILD)/tests/d3dbench.exe: tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dben
 	$(MINGW) -O2 -static -Itests -o $@ tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c -ldxguid -luuid
 $(BUILD)/tests/process.exe: tests/process.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/hbroker_intruder $(BUILD)/tests/hbroker_stall.so $(BUILD)/tests/stubpage_dll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -municode -o $@ $< $(TEST_LIBS)
-$(BUILD)/tests/dcomp.exe: tests/dcomp.cpp | $(BUILD)/tests
+$(BUILD)/tests/dcomp.exe: tests/dcomp.cpp tests/test_hooks.h | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $< -ldcomp -ld3d11 -ldxgi -luser32 -luuid
 $(BUILD)/tests/test_dcomp_alpha_1440.exe: tests/test_dcomp_alpha_1440.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $< -ldcomp -ld3d11 -ldxgi -lopengl32 -lgdi32 -luser32 -luuid
 $(BUILD)/tests/cxx.exe: tests/cxx.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $<
 # 32-bit SEH: fs:[0] frames and hardware faults (i386 only)
-$(BUILD)/tests/seh32.exe: tests/seh32.c | $(BUILD)/tests
+$(BUILD)/tests/seh32.exe: tests/seh32.c tests/test_hooks.h | $(BUILD)/tests
 	$(MINGW) -O1 -static -o $@ $<
-$(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests
+$(BUILD)/tests/seh.exe: tests/seh.c tests/test_hooks.h | $(BUILD)/tests
 	@if command -v $(CLANG) >/dev/null; then \
 	  $(CLANG) --target=$(CLANG_TARGET) --sysroot=/usr/$(CLANG_TARGET) -fms-extensions -O1 -c -o $(BUILD)/tests/seh.o $< && \
 	  $(MINGW) -o $@ $(BUILD)/tests/seh.o; else echo "clang not found: skipping seh.exe"; fi

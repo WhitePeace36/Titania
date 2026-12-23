@@ -18,6 +18,7 @@
 #include <dxgi1_5.h>
 #include <d3d12.h>
 #include <d3d11_4.h>
+#include "test_hooks.h"
 __CRT_UUID_DECL(IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0)   /* missing in mingw's dcomp.h */
 __CRT_UUID_DECL(IDCompositionEffectGroup, 0xa7929a74, 0xe6b2, 0x4bd6, 0x8b, 0x95, 0x40, 0x40, 0x11, 0x9c, 0xa3, 0x4d)
 __CRT_UUID_DECL(IDCompositionEffect, 0xec81b08f, 0xbfcb, 0x4e8d, 0xb1, 0x93, 0xa9, 0x15, 0x58, 0x79, 0x99, 0xe8)
@@ -302,6 +303,7 @@ static void test_d3d12(IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &sd0, IDC
     ID3D12Device *dev = NULL;
     if (!create || FAILED(create(NULL, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev)) || !dev) { printf("skip: no D3D12 device\n"); return; }
     long long (WINAPI *hook)(int) = (long long (WINAPI *)(int))GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
+    CHECK((hook && hook(0) >= 0) || !test_hooks_on());
     D3D12_COMMAND_QUEUE_DESC qd = {};
     ID3D12CommandQueue *q = NULL;
     ID3D12CommandAllocator *ca = NULL; ID3D12GraphicsCommandList *cl = NULL; ID3D12DescriptorHeap *heap = NULL;
@@ -1517,6 +1519,7 @@ int main(int argc, char **argv)
     hook_fn = (long long (WINAPI *)(int))GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
     auto hook = [] { return hook_fn ? hook_fn(0) : -1; };
     long long before = hook();
+    CHECK(before >= 0 || !test_hooks_on());
     CHECK_HR(d->Commit(), S_OK);
     ID3D11Texture2D *bb = NULL;
     CHECK_HR(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&bb), S_OK);

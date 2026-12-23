@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "test_hooks.h"
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -750,6 +751,7 @@ static void test_atom_scaling(void)
         typedef INT_PTR (WINAPI *xm_test_t)(int, HWND, const void *, UINT, void *, UINT, UINT_PTR, UINT_PTR);
         HMODULE u32 = LoadLibraryA("user32.dll");
         xm_test_t xm_test = u32 ? (xm_test_t)GetProcAddress(u32, "TitaniaXmTest") : NULL;
+        CHECK(xm_test || !test_hooks_on(), "no TitaniaXmTest");
         if (xm_test) {
             WCHAR n1[64], n2[64], n3[64], n4[64];
             swprintf(n1, 64, L"W1392_ClaimA_%lu", (unsigned long)pid);
