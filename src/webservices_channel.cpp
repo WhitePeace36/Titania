@@ -1549,7 +1549,7 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
             case WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE: fits = channel == WS_TCP_CHANNEL_BINDING; break;
             case WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE: fits = channel == WS_NAMEDPIPE_CHANNEL_BINDING; break;
             default:
-                fits = b.bindingType < WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE &&
+                fits = b.bindingType && b.bindingType < WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE &&
                        channel != WS_UDP_CHANNEL_BINDING && channel != WS_CUSTOM_CHANNEL_BINDING;
         }
         if (!fits || (seen & (1u << b.bindingType))) return E_INVALIDARG;
@@ -1557,20 +1557,19 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
         const bool ssl = b.bindingType == WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE;
         /* shortcut: a client does not log on with its HTTP header binding; it gets the server's 401 as an error */
         if (server || !(ssl || b.bindingType == WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE)) { hr = WS_E_NOT_SUPPORTED; continue; }
-        if (ssl) {
-            WS_CERT_CREDENTIAL *cert = nullptr;
-            if (!read_once(&((const WS_SSL_TRANSPORT_SECURITY_BINDING *)at)->localCertCredential, &cert)) return E_INVALIDARG;
-            if (cert) hr = WS_E_NOT_SUPPORTED;
-            out->ssl = true;
-        }
+        WS_CERT_CREDENTIAL *credential = nullptr;   /* (WS_HTTP_HEADER_AUTH_SECURITY_BINDING has the same layout) */
+        if (!read_once(&((const WS_SSL_TRANSPORT_SECURITY_BINDING *)at)->localCertCredential, &credential) || (!ssl && !credential)) return E_INVALIDARG;
+        if (ssl && credential) hr = WS_E_NOT_SUPPORTED;
+        out->ssl |= ssl;
         out->bound = true;
         for (ULONG k = 0; k < b.propertyCount; ++k) {
             WS_SECURITY_BINDING_PROPERTY p;
             if (!read_once(b.properties + k, &p)) return E_INVALIDARG;
-            if (!ssl) {
-                if (p.id != WS_SECURITY_BINDING_PROPERTY_WINDOWS_INTEGRATED_AUTH_PACKAGE &&
-                    (p.id < WS_SECURITY_BINDING_PROPERTY_ALLOWED_IMPERSONATION_LEVEL || p.id > WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_DIGEST_DOMAIN))
-                    hr = WS_E_NOT_SUPPORTED;
+            if (!ssl) {   /* a client names one scheme and one target; realms and domain are a server's */
+                const bool scheme = p.id == WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME;
+                if ((!scheme && p.id != WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_TARGET) || !security_ulong(p, &v) ||
+                    !v || (v & (v - 1)) || v > (scheme ? 32u : 2u))
+                    return E_INVALIDARG;
                 continue;
             }
             switch (p.id) {
@@ -1585,7 +1584,8 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
                     if (!security_ulong(p, &v)) return E_INVALIDARG;
                     if (p.id == WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT && v) hr = WS_E_NOT_SUPPORTED;
                     break;
-                default: hr = WS_E_NOT_SUPPORTED;
+                case WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT: hr = WS_E_NOT_SUPPORTED; break;
+                default: return E_INVALIDARG;
             }
         }
     }
@@ -1593,6 +1593,7 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
                                  1u << WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE;
     const bool transport = seen & kTransport, ssl = seen & 1u << WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE;
     if (transport) out->level = WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT;
+    bool unprotected = false;   /* the program says so itself */
     for (ULONG i = 0; i < d.propertyCount; ++i) {
         WS_SECURITY_PROPERTY p;
         if (!read_once(d.properties + i, &p) || p.id < WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL || p.id > WS_SECURITY_PROPERTY_SERVICE_IDENTITIES)
@@ -1601,11 +1602,14 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
             if (!security_ulong(p, &v) || v < WS_PROTECTION_LEVEL_NONE || v > WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT) return E_INVALIDARG;
             if (ssl ? v != WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT : !transport && v != WS_PROTECTION_LEVEL_NONE) return E_INVALIDARG;
             out->level = (WS_PROTECTION_LEVEL)v;
+            unprotected = v == WS_PROTECTION_LEVEL_NONE;
         } else if (p.id == WS_SECURITY_PROPERTY_EXTENDED_PROTECTION_POLICY) {
             if (!security_ulong(p, &v)) return E_INVALIDARG;
             if (server && v == WS_EXTENDED_PROTECTION_POLICY_ALWAYS) hr = WS_E_NOT_SUPPORTED;
         }   /* the others say how messages are secured, or change no protection */
     }
+    /* documented: header authentication without SSL only for a program that asks for no protection in so many words */
+    if (!server && !transport && (seen & 1u << WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE) && !unprotected) return E_INVALIDARG;
     return hr;
 }
 

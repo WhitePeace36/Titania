@@ -21,6 +21,8 @@ static int fails;
 #define UNVERIFIED ((HRESULT)0x803D000A)      /* WS_E_SECURITY_VERIFICATION_FAILURE */
 #define NOT_SUPPORTED ((HRESULT)0x803D0017)   /* WS_E_NOT_SUPPORTED */
 #define BAD_URL ((HRESULT)0x803D0020)         /* WS_E_INVALID_ENDPOINT_URL */
+/* WS_SECURITY_BINDING_TYPE as Microsoft's header has it: MinGW's counts from 0, so its names must not be used */
+enum { SSL_BINDING = 1, SSPI_BINDING = 2, HEADER_BINDING = 3, USERNAME_BINDING = 4, PIPE_BINDING = 9 };
 /* (not in the MinGW header) */
 enum { LEVEL_NONE = 1, LEVEL_SIGN, LEVEL_ENCRYPT };
 enum { CERT_WRONG_NAME = 1, CERT_WRONG_DATE = 2, CERT_UNKNOWN_ROOT = 4 };
@@ -30,6 +32,10 @@ typedef struct { ULONG type; WS_STRING user, password, domain; } WINDOWS_CREDENT
 typedef struct { ULONG type; WS_STRING user, password; } USER_CREDENTIAL;
 typedef struct { WS_SECURITY_BINDING binding; void *credential; } TRANSPORT_BINDING;       /* SSL, TCP_SSPI, NAMEDPIPE_SSPI, HTTP_HEADER_AUTH */
 typedef struct { WS_SECURITY_BINDING binding; ULONG usage; void *credential, *validator, *state; } MESSAGE_BINDING;   /* USERNAME; begins like the others */
+
+static ULONG level_none = LEVEL_NONE;
+static WS_SECURITY_PROPERTY unprotected = { WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL, &level_none, sizeof level_none };
+static WINDOWS_CREDENTIAL some_user = { 1, WS_STRING_VALUE(L"user"), WS_STRING_VALUE(L"hunter2"), WS_STRING_VALUE(L"") };
 
 static WS_XML_STRING act_req = WS_XML_STRING_VALUE("urn:titania:Req"), act_rep = WS_XML_STRING_VALUE("urn:titania:Rep");
 static WS_XML_STRING loc_req = WS_XML_STRING_VALUE("Req"), loc_rep = WS_XML_STRING_VALUE("Rep"), ns_t = WS_XML_STRING_VALUE("urn:titania:tls");
@@ -140,8 +146,8 @@ static void clear_text(void)
 {
     WINDOWS_CREDENTIAL win = { 1, WS_STRING_VALUE(L"user"), WS_STRING_VALUE(L"hunter2"), WS_STRING_VALUE(L"") };
     USER_CREDENTIAL user = { 1, WS_STRING_VALUE(L"user"), WS_STRING_VALUE(L"hunter2") };
-    TRANSPORT_BINDING ssl = { { WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, NULL, 0 }, NULL };
-    TRANSPORT_BINDING sspi = { { WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE, NULL, 0 }, NULL }, sspi_user = { sspi.binding, &win };
+    TRANSPORT_BINDING ssl = { { SSL_BINDING, NULL, 0 }, NULL };
+    TRANSPORT_BINDING sspi = { { SSPI_BINDING, NULL, 0 }, NULL }, sspi_user = { sspi.binding, &win };
     ULONG level = LEVEL_ENCRYPT, sign = LEVEL_SIGN;
     WS_SECURITY_PROPERTY encrypt = { WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL, &level, sizeof level };
     WS_SECURITY_PROPERTY only_sign = { WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL, &sign, sizeof sign };
@@ -160,8 +166,8 @@ static void clear_text(void)
     refused("net.tcp with a protection level alone", WS_TCP_CHANNEL_BINDING, NULL, NULL, &only_sign, 1);
     refused("net.tcp with SSL", WS_TCP_CHANNEL_BINDING, &ssl.binding, NULL, NULL, 0);
     refused("http with SSPI", WS_HTTP_CHANNEL_BINDING, &sspi.binding, NULL, NULL, 0);
-    for (ULONG t = WS_USERNAME_MESSAGE_SECURITY_BINDING_TYPE; t <= WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE; t++) {
-        MESSAGE_BINDING m = { { t, NULL, 0 }, 1 /* WS_SUPPORTING_MESSAGE_SECURITY_USAGE */, t == WS_USERNAME_MESSAGE_SECURITY_BINDING_TYPE ? (void *)&user : NULL, NULL, NULL };
+    for (ULONG t = USERNAME_BINDING; t <= PIPE_BINDING; t++) {
+        MESSAGE_BINDING m = { { t, NULL, 0 }, 1 /* WS_SUPPORTING_MESSAGE_SECURITY_USAGE */, t == USERNAME_BINDING ? (void *)&user : NULL, NULL, NULL };
         char what[64];
         sprintf(what, "http with message binding %lu", t);
         refused(what, WS_HTTP_CHANNEL_BINDING, &m.binding, NULL, NULL, 0);
@@ -170,9 +176,11 @@ static void clear_text(void)
     }
     WS_SECURITY_PROPERTY unknown = { 99, &level, sizeof level };
     refused("an unknown security property", WS_HTTP_CHANNEL_BINDING, NULL, NULL, &unknown, 1);
-    TRANSPORT_BINDING auth = { { WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE, NULL, 0 }, &win };
+    TRANSPORT_BINDING auth = { { HEADER_BINDING, NULL, 0 }, &win };
     refused("http with SSL and header authentication", WS_HTTP_CHANNEL_BINDING, &ssl.binding, &auth.binding, NULL, 0);
-    refused("the same binding twice", WS_HTTP_CHANNEL_BINDING, &auth.binding, &auth.binding, NULL, 0);
+    refused("the same binding twice", WS_HTTP_CHANNEL_BINDING, &auth.binding, &auth.binding, &unprotected, 1);
+    refused("header authentication, nothing said about protection", WS_HTTP_CHANNEL_BINDING, &auth.binding, NULL, NULL, 0);
+    refused("binding type 0", WS_HTTP_CHANNEL_BINDING, &(TRANSPORT_BINDING){ { 0, NULL, 0 }, NULL }.binding, NULL, NULL, 0);
     refused("header authentication and a protection level", WS_HTTP_CHANNEL_BINDING, &auth.binding, NULL, &encrypt, 1);
     refused("an unknown binding", WS_HTTP_CHANNEL_BINDING, &(TRANSPORT_BINDING){ { 77, NULL, 0 }, NULL }.binding, NULL, NULL, 0);
 }
@@ -185,10 +193,11 @@ static void values(void)
         { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 31, S_OK }, { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 64, E_INVALIDARG },
         { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 0xFFFFFFFF, E_INVALIDARG },
         { WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT, FALSE, S_OK }, { WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT, TRUE, NOT_SUPPORTED },
-        { WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT, 0, NOT_SUPPORTED }, { 99, 0, NOT_SUPPORTED } };
+        { WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT, 0, NOT_SUPPORTED }, { 99, 0, E_INVALIDARG },
+        { 0, 0, E_INVALIDARG }, { 24, 0, E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, 2, E_INVALIDARG } };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
         WS_SECURITY_BINDING_PROPERTY pr = { t[i].id, (void *)&t[i].v, sizeof(ULONG) };
-        TRANSPORT_BINDING ssl = { { WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, &pr, 1 }, NULL };
+        TRANSPORT_BINDING ssl = { { SSL_BINDING, &pr, 1 }, NULL };
         WS_SECURITY_BINDING *list[1] = { &ssl.binding };
         WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
         WS_CHANNEL *ch = NULL;
@@ -201,7 +210,7 @@ static void values(void)
 /* a channel that was closed and reset still has its security */
 static void reopened(void)
 {
-    TRANSPORT_BINDING ssl = { { WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, NULL, 0 }, NULL };
+    TRANSPORT_BINDING ssl = { { SSL_BINDING, NULL, 0 }, NULL };
     WS_SECURITY_BINDING *list[1] = { &ssl.binding };
     WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
     WS_CHANNEL *ch = NULL;
@@ -219,20 +228,25 @@ static void reopened(void)
 /* header authentication protects no message: the client's channel works, and the server's 401 is an error */
 static void header_authentication(void)
 {
-    static const struct { ULONG id, v; HRESULT hr; } props[] = { { 6 /* HTTP_HEADER_AUTH_SCHEME */, 2 /* BASIC */, S_OK }, { 99, 0, E_FAIL } };
-    WINDOWS_CREDENTIAL win = { 1, WS_STRING_VALUE(L"user"), WS_STRING_VALUE(L"hunter2"), WS_STRING_VALUE(L"") };
-    for (int i = 0; i < 2; i++) {
-        WS_SECURITY_BINDING_PROPERTY pr = { props[i].id, (void *)&props[i].v, sizeof(ULONG) };
-        TRANSPORT_BINDING auth = { { WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE, &pr, 1 }, &win };
+    enum { SCHEME = WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, TARGET = WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_TARGET };
+    static const struct { ULONG id, v, size; BOOL no_user, no_level; HRESULT hr; } props[] = {
+        { SCHEME, 2 /* BASIC */, 4, .hr = S_OK }, { 99, 0, 4, .hr = E_INVALIDARG }, { SCHEME, 2, 4, .no_user = TRUE, .hr = E_INVALIDARG },
+        { SCHEME, 2, 4, .no_level = TRUE, .hr = E_INVALIDARG }, { SCHEME, 0, 4, .hr = E_INVALIDARG }, { SCHEME, 2 | 4, 4, .hr = E_INVALIDARG },
+        { SCHEME, 0xDEAD0000, 4, .hr = E_INVALIDARG }, { SCHEME, 2, 0, .hr = E_INVALIDARG }, { TARGET, 1 /* SERVICE */, 4, .hr = S_OK }, { TARGET, 4, 4, .hr = E_INVALIDARG },
+        { 0, 0, 4, .hr = E_INVALIDARG }, { 24, 0, 4, .hr = E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_WINDOWS_INTEGRATED_AUTH_PACKAGE, 1, 4, .hr = E_INVALIDARG },
+        { WS_SECURITY_BINDING_PROPERTY_ALLOWED_IMPERSONATION_LEVEL, 1, 4, .hr = E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_BASIC_REALM, 1, 4, .hr = E_INVALIDARG } };
+    for (unsigned i = 0; i < sizeof props / sizeof *props; i++) {
+        WS_SECURITY_BINDING_PROPERTY pr = { props[i].id, props[i].size ? (void *)&props[i].v : NULL, props[i].size };
+        TRANSPORT_BINDING auth = { { HEADER_BINDING, &pr, 1 }, props[i].no_user ? NULL : &some_user };
         WS_SECURITY_BINDING *list[1] = { &auth.binding };
-        WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
+        WS_SECURITY_DESCRIPTION sd = { list, 1, &unprotected, !props[i].no_level };
         const WS_MESSAGE_DESCRIPTION *d[1] = { &d_rep };
         WS_CHANNEL *ch = NULL;
         WS_MESSAGE *m = NULL;
         ULONG level = 0;
         int v = 0;
         HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
-        CHECK(SUCCEEDED(hr) == (props[i].hr == S_OK), "header authentication with property %lu: %#lx", props[i].id, (unsigned long)hr);
+        CHECK(hr == props[i].hr, "header authentication, row %u, property %lu = %#lx: %#lx", i, props[i].id, props[i].v, (unsigned long)hr);
         if (!ch) continue;
         CHECK(WsGetChannelProperty(ch, WS_CHANNEL_PROPERTY_PROTECTION_LEVEL, &level, sizeof level, NULL) == S_OK && level == LEVEL_NONE, "its protection level is %lu", level);
         wired = 0;
@@ -256,6 +270,11 @@ static void templates(void)
         memset(&t, 0, sizeof t);
         memset(&d, 0, sizeof d);
         px = NULL;
+        if (type == WS_HTTP_HEADER_AUTH_BINDING_TEMPLATE_TYPE || type == WS_HTTP_SSL_HEADER_AUTH_BINDING_TEMPLATE_TYPE) {
+            struct { WS_SECURITY_BINDING_PROPERTIES p; void *credential; } *b = (void *)t.b;
+            b[type == WS_HTTP_SSL_HEADER_AUTH_BINDING_TEMPLATE_TYPE].credential = &some_user;
+            if (type == WS_HTTP_HEADER_AUTH_BINDING_TEMPLATE_TYPE) t.security = (WS_SECURITY_PROPERTIES){ &unprotected, 1 };
+        }
         HRESULT hr = WsCreateServiceProxyFromTemplate(type >= WS_TCP_BINDING_TEMPLATE_TYPE && type != 10 && type != 11 ? WS_CHANNEL_TYPE_DUPLEX_SESSION : WS_CHANNEL_TYPE_REQUEST,
                                                       NULL, 0, type, &t, sizeof t, &d, sizeof d, &px, NULL);
         BOOL is_tcp = type >= WS_TCP_BINDING_TEMPLATE_TYPE && type != 10 && type != 11;
@@ -266,7 +285,7 @@ static void templates(void)
             WS_ENDPOINT_ADDRESS ep = { { (ULONG)n, url }, NULL, NULL, NULL };
             hr = WsOpenServiceProxy(px, &ep, NULL, NULL);
         }
-        CHECK(is_plain ? hr == S_OK : FAILED(hr), "template %d to a server without protection: %#lx", type, (unsigned long)hr);
+        CHECK(hr == (is_plain ? S_OK : type == 1 || type == 3 ? BAD_URL : NOT_SUPPORTED), "template %d to a server without protection: %#lx", type, (unsigned long)hr);
         if (px) { WsCloseServiceProxy(px, NULL, NULL); WsFreeServiceProxy(px); }
     }
 }
@@ -275,7 +294,7 @@ static void templates(void)
 static BOOL with_auth;   /* header authentication beside SSL */
 static HRESULT tell_tls(int port, const char *host, WS_SECURITY_BINDING_PROPERTY *pr, ULONG npr, ULONG *level)
 {
-    TRANSPORT_BINDING ssl = { { WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, pr, npr }, NULL }, auth = { { WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE, NULL, 0 }, NULL };
+    TRANSPORT_BINDING ssl = { { SSL_BINDING, pr, npr }, NULL }, auth = { { HEADER_BINDING, NULL, 0 }, &some_user };
     WS_SECURITY_BINDING *list[2] = { &ssl.binding, &auth.binding };
     WS_SECURITY_DESCRIPTION sd = { list, with_auth ? 2 : 1, NULL, 0 };
     const WS_MESSAGE_DESCRIPTION *d[1] = { &d_rep };
@@ -311,6 +330,7 @@ static HRESULT call_tls(int type, int port, WS_SECURITY_BINDING_PROPERTY *pr, BO
     static const WS_OPERATION_DESCRIPTION op = { 1, &m_in, &m_out, 0, 0, 2, params };
     struct { WS_CHANNEL_PROPERTIES channel; WS_SECURITY_PROPERTIES security; struct { WS_SECURITY_BINDING_PROPERTIES p; void *credential; } b[2]; } t = { 0 };
     struct { WS_CHANNEL_PROPERTIES channel; WS_SECURITY_PROPERTIES security; WS_SECURITY_BINDING_PROPERTIES b[2]; } d = { 0 };
+    if (type == 3) t.b[1].credential = &some_user;
     if (pr && in_policy) { d.b[0].properties = pr; d.b[0].propertyCount = 1; }
     if (pr && !in_policy) { t.b[0].p.properties = pr; t.b[0].p.propertyCount = 1; }
     WS_SERVICE_PROXY *px = NULL;
@@ -425,7 +445,7 @@ static HRESULT serves_plain(const WS_SECURITY_DESCRIPTION *sd)
 }
 static void listeners(void)
 {
-    TRANSPORT_BINDING ssl = { { WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, NULL, 0 }, NULL }, sspi = { { WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE, NULL, 0 }, NULL };
+    TRANSPORT_BINDING ssl = { { SSL_BINDING, NULL, 0 }, NULL }, sspi = { { SSPI_BINDING, NULL, 0 }, NULL };
     WS_SECURITY_BINDING *l_ssl[1] = { &ssl.binding }, *l_sspi[1] = { &sspi.binding };
     WS_SECURITY_DESCRIPTION sd_ssl = { l_ssl, 1, NULL, 0 }, sd_sspi = { l_sspi, 1, NULL, 0 };
     WS_LISTENER *l = NULL;
@@ -436,9 +456,9 @@ static void listeners(void)
 
     for (int i = 0; i < 2; i++) {
         hr = WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd_ssl, &l, NULL);
-        CHECK(FAILED(hr) && !l, "a listener with %s: %#lx", i ? "header authentication" : "SSL", (unsigned long)hr);
+        CHECK(hr == NOT_SUPPORTED && !l, "a listener with %s: %#lx", i ? "header authentication" : "SSL", (unsigned long)hr);
         if (l) { WsFreeListener(l); l = NULL; }
-        ssl.binding.bindingType = WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE;
+        ssl.binding.bindingType = HEADER_BINDING;
     }
     /* an https address: it served plain HTTP there */
     CHECK(WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &l, NULL) == S_OK, "a listener without security");
@@ -458,11 +478,11 @@ static DWORD WINAPI plain_poster(void *p)
 }
 static void accepted(void)
 {
-    static const ULONG types[] = { WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE };
+    static const ULONG types[] = { SSL_BINDING, HEADER_BINDING };
     for (int i = 0; i < 2; i++) {
-        TRANSPORT_BINDING b = { { types[i], NULL, 0 }, NULL };
+        TRANSPORT_BINDING b = { { types[i], NULL, 0 }, i ? &some_user : NULL };
         WS_SECURITY_BINDING *list[1] = { &b.binding };
-        WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
+        WS_SECURITY_DESCRIPTION sd = { list, 1, &unprotected, i };
         WS_LISTENER *l = NULL;
         WS_CHANNEL *ch = NULL;
         WCHAR text[64];
@@ -471,9 +491,13 @@ static void accepted(void)
         HRESULT hr = WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &l, NULL);
         CHECK(hr == S_OK && (hr = WsOpenListener(l, &u, NULL, NULL)) == S_OK, "an http listener: %#lx", (unsigned long)hr);
         hr = WsCreateChannel(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
+        CHECK(hr == S_OK, "a server's channel with binding %lu: %#lx", types[i], (unsigned long)hr);
         if (hr == S_OK) {
             HANDLE t = CreateThread(NULL, 0, plain_poster, (void *)(INT_PTR)port, 0, NULL);
-            CHECK(FAILED(hr = WsAcceptChannel(l, ch, NULL, NULL)), "a channel with binding %lu takes a plain client: %#lx", types[i], (unsigned long)hr);
+            for (int k = 0; k < 2; k++) {   /* also after a reset */
+                CHECK((hr = WsAcceptChannel(l, ch, NULL, NULL)) == E_INVALIDARG, "round %d, a channel with binding %lu takes a plain client: %#lx", k, types[i], (unsigned long)hr);
+                CHECK((hr = WsResetChannel(ch, NULL)) == S_OK, "reset: %#lx", (unsigned long)hr);
+            }
             WaitForSingleObject(t, 10000);
             CloseHandle(t);
             WsCloseChannel(ch, NULL, NULL);
