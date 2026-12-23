@@ -3644,7 +3644,7 @@ public:
         IMFSourceResolver_ *sr = nullptr;
         HRESULT hr = csr(&sr);
         if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
-        DWORD obj_type = 0; /* MF_OBJECT_INVALID */
+        DWORD obj_type = 2; /* MF_OBJECT_INVALID */
         tt::IUnknown *src = nullptr;
         hr = sr->CreateObjectFromURL((const WCHAR *)url_.c_str(), 1u /* MF_RESOLUTION_MEDIASOURCE */, nullptr, &obj_type, &src);
         sr->Release();
@@ -3688,7 +3688,7 @@ public:
         if (!r || !tt_probe_com_iface(r, 8, true)) return E_INVALIDARG;
         if (!type || !tt_mem_writable(type, sizeof *type)) return E_POINTER;
         if (!obj || !tt_mem_writable(obj, sizeof *obj)) return E_POINTER;
-        *type = 0; /* MF_OBJECT_INVALID */
+        *type = 2; /* MF_OBJECT_INVALID */
         *obj = nullptr;
         HRESULT st;
         { tt::AppCall app; st = r->GetStatus(); }

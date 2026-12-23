@@ -1,11 +1,15 @@
 /* Wave 1440: numbers, ids and layouts of Microsoft's headers that Titania had wrong (titania-patches scans/scan-constants.md, CONST-*;
  * not recorded on Windows). The expected values are literals from Microsoft's headers, not MinGW's names: MinGW has some of them wrong
- * too. Rows that need the objects of another test stand there: crypt32 (9), wave_1333 (6). */
+ * too. Rows that need the objects of another test stand there: crypt32 (9), wave_1333 (6), p7a_gpu_compute (22), dxva2 (69),
+ * p2_com_mf_wmv (73, 75), gdi_ddi_local_561 (103), p1_closure_434 (112). */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
 #include <mmsystem.h>
-#include <ole2.h>
+#include <dshow.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mferror.h>
 #include <richedit.h>
 #include <iphlpapi.h>
 #include <stdio.h>
@@ -23,9 +27,11 @@ static void *fn(const char *dll, const char *name)
     return p;
 }
 
-/* stands in for an IDirect3DDevice9 and a render target */
+/* stands in for an IDirect3DDevice9, an IDirectDraw, an IDirectDrawSurface and the output pin of a filter */
 static HRESULT WINAPI m_qi(void *o, const GUID *iid, void **out) { (void)o; (void)iid; *out = NULL; return E_NOINTERFACE; }
 static ULONG WINAPI m_ref(void *o) { (void)o; return 2; }
+static HRESULT WINAPI m_dir(void *o, DWORD *dir) { (void)o; *dir = 1; /* PINDIR_OUTPUT */ return S_OK; }
+static HRESULT WINAPI m_att(void *o, void *caps, void **out) { (void)o; (void)caps; (void)out; return E_FAIL; }
 static HRESULT WINAPI m_no(void *o, void *p) { (void)o; (void)p; return E_FAIL; }
 static void *g_vt[64];
 static struct { void **vt; } g_mock = { g_vt };
@@ -137,12 +143,208 @@ static void test_tom(void)   /* CONST-8: tomRTF 1, tomText 2 */
     DeleteFileA("constmedia.rtf"); DeleteFileA("constmedia.txt");
 }
 
+/* ==== the other rows ==== */
+static DWORD g_open_size, g_open_mode;
+static LRESULT CALLBACK acm_proc(DWORD_PTR id, HDRVR h, UINT msg, LPARAM a, LPARAM b)   /* refuses to open: acmDriverAdd takes it back */
+{
+    (void)id; (void)h; (void)a;
+    if (msg == 3 /* DRV_OPEN */) { g_open_size = *(DWORD *)b; return 0; }
+    return 1;
+}
+static LRESULT CALLBACK icm_proc(DWORD_PTR id, HDRVR h, UINT msg, LPARAM a, LPARAM b)   /* a compressor "cm44" */
+{
+    (void)id; (void)h;
+    if (msg == 3 /* DRV_OPEN */) { g_open_mode = ((DWORD *)b)[4]; /* ICOPEN.dwFlags */ return 1; }
+    if (msg == 0x5002 /* ICM_GETINFO */) { ((DWORD *)a)[1] = 0x63646976; ((DWORD *)a)[2] = 0x34346D63; return b; }
+    return 1;
+}
+static LRESULT CALLBACK io_proc(LPSTR info, UINT msg, LPARAM a, LPARAM b) { (void)info; (void)msg; (void)a; (void)b; return 0; }
+
+static void test_mm(void)
+{
+    void *(WINAPI *install)(DWORD, void *, DWORD) = fn("winmm.dll", "mmioInstallIOProc16");
+    ROW("mmioInstallIOProc16(MMIO_INSTALLPROC | MMIO_GLOBALPROC) refused", install(0x34346D63, (void *)io_proc, 0x10010000) != (void *)io_proc, 0);   /* 24 */
+    install(0x34346D63, NULL, 0x20000 /* MMIO_REMOVEPROC */);
+
+    UINT (WINAPI *task)(void *, HANDLE *, DWORD_PTR) = fn("winmm.dll", "mmTaskCreate");
+    ROW("mmTaskCreate(NULL): TASKERR_OUTOFMEMORY", task(NULL, NULL, 0), 2);   /* 76: the refusal is Titania's own, the number Microsoft's */
+
+    DWORD_PTR status[4] = { 0 };   /* MCI_STATUS_PARMS */
+    static const char *drivers[] = { "mciwave.dll", "mciseq.dll", "mciavi32.dll" };
+    for (int i = 0; i < 3; i++) {   /* 110: MCIERR_INVALID_DEVICE_ID */
+        LRESULT (WINAPI *driver)(DWORD_PTR, HDRVR, UINT, LPARAM, LPARAM) = fn(drivers[i], "DriverProc");
+        ROW(drivers[i], driver(0x7777, NULL, 0x814 /* MCI_STATUS */, 0x100 /* MCI_STATUS_ITEM */, (LPARAM)status), 257);
+    }
+
+    HRESULT (WINAPI *port)(void *, void *, void **) = fn("dmusic32.dll", "CreateCDirectMusicEmulatePort");
+    DWORD caps[77] = { sizeof caps };   /* DMUS_PORTCAPS */
+    void *p = NULL;
+    ROW("CreateCDirectMusicEmulatePort", port(&status, &status, &p), S_OK);
+    if (p) {   /* 111 */
+        ROW("IDirectMusicPort::GetCaps", VT(p, 11, void *)(p, caps), S_OK);
+        ROW("GetCaps, dwFlags: DMUS_PC_SHAREABLE", caps[1], 0x100);
+        ROW("GetCaps, dwClass: DMUS_PC_OUTPUTCLASS", caps[6], 1);
+        ROW("GetCaps, dwType: DMUS_PORT_WINMM_DRIVER", caps[7], 0);
+        IUnknown_Release((IUnknown *)p);
+    }
+
+    MMRESULT (WINAPI *add)(HANDLE *, HMODULE, LPARAM, DWORD, DWORD) = fn("msacm32.dll", "acmDriverAddW");
+    HANDLE drv = NULL;
+    ROW("acmDriverAdd of a driver that does not open: succeeded", !add(&drv, GetModuleHandleA(NULL), (LPARAM)acm_proc, 0, 3 /* FUNCTION */), 0);
+    ROW("ACMDRVOPENDESC.cbStruct", g_open_size, sizeof(void *) == 8 ? 44 : 36);   /* 112 */
+
+    DWORD (WINAPI *mid)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR) = fn("wdmaud.drv", "midMessage");
+    ROW("midMessage(MIDM_GETNUMDEVS)", mid(0, 53, 0, 0, 0), 0);   /* 113 */
+
+    ULONG (WINAPI *xform)(void *, void *) = fn("gdi32.dll", "XFORMOBJ_iGetXform");
+    float m[6] = { 0 };
+    ROW("XFORMOBJ_iGetXform: GX_IDENTITY", xform(&g_mock, m), 0);   /* 103 */
+
+    BOOL (WINAPI *bits)(HANDLE, void *, DWORD, DWORD, DWORD, DWORD, void *, DWORD, DWORD, void *, LPARAM) = fn("mscms.dll", "TranslateBitmapBits");
+    BYTE px[16] = { 0 };
+    SetLastError(0);   /* 114: the format is known, only the transform is not */
+    bits((HANDLE)(ULONG_PTR)0xDEAD0, px, 0x505 /* BM_16b_GRAY */, 1, 1, 0, px + 8, 0x505, 0, NULL, 0);
+    ROW("TranslateBitmapBits(BM_16b_GRAY) refused as ERROR_INVALID_PARAMETER", GetLastError() == 87, 0);
+}
+
+static void test_d3drm(void)   /* CONST-65 */
+{
+    static const GUID iid_dev2 = { 0x93281501, 0x8cf8, 0x11d0, { 0x89, 0xab, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29 } };
+    HRESULT (WINAPI *create)(void **) = fn("d3drm.dll", "Direct3DRMCreate");
+    void *rm = NULL, *dev = NULL, *d3d = NULL, *d3d2 = NULL, *vp = NULL;
+    create(&rm);
+    ROW("CreateDeviceFromSurface", VT(rm, 15, void *, void *, void *, void **)(rm, NULL, &g_mock, &g_mock, &dev), S_OK);
+    if (!dev) return;
+    ROW("GetDirect3DDevice", VT(dev, 33, void **)(dev, &d3d), S_OK);
+    if (d3d) {
+        ROW("NextViewport without one: D3DERR_NOVIEWPORTS", VT(d3d, 11, void *, void **, DWORD)(d3d, NULL, &vp, 2 /* D3DNEXT_HEAD */), 0x88760304);
+        ROW("DeleteViewport of a strange one", VT(d3d, 10, void *)(d3d, &g_mock), 0x88760304);
+        ROW("QueryInterface(IDirect3DDevice2)", IUnknown_QueryInterface((IUnknown *)d3d, &iid_dev2, &d3d2), S_OK);
+        if (d3d2) {
+            ROW("GetCurrentViewport without one: D3DERR_NOCURRENTVIEWPORT", VT(d3d2, 14, void **)(d3d2, &vp), 0x88760307);
+            IUnknown_Release((IUnknown *)d3d2);
+        }
+        IUnknown_Release((IUnknown *)d3d);
+    }
+    IUnknown_Release((IUnknown *)dev);
+    IUnknown_Release((IUnknown *)rm);
+}
+
+static void test_dshow(void)
+{
+    static const GUID iid_ddv = { 0x36d39eb0, 0xdd75, 0x11ce, { 0xbf, 0x0e, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
+    BOOL (WINAPI *ic_install)(DWORD, DWORD, LPARAM, char *, UINT) = fn("msvfw32.dll", "ICInstall");
+    BOOL (WINAPI *ic_remove)(DWORD, DWORD, UINT) = fn("msvfw32.dll", "ICRemove");
+    ICreateDevEnum *de = NULL;
+    IEnumMoniker *en = NULL;
+    ic_install(0x63646976 /* vidc */, 0x34346D63 /* cm44 */, (LPARAM)icm_proc, NULL, 1 /* ICINSTALL_FUNCTION */);
+    CoCreateInstance(&CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC_SERVER, &IID_ICreateDevEnum, (void **)&de);
+    ROW("CreateClassEnumerator(video compressors)", de ? ICreateDevEnum_CreateClassEnumerator(de, &CLSID_VideoCompressorCategory, &en, 0) : E_FAIL, S_OK);
+    ROW("the driver is opened with ICMODE_QUERY", g_open_mode, 4);   /* 66 */
+    if (en) IEnumMoniker_Release(en);
+    if (de) ICreateDevEnum_Release(de);
+    ic_remove(0x63646976, 0x34346D63, 0);
+
+    void *dvd = NULL, *cmd = NULL, *vol = NULL, *ddv = NULL;   /* 67 */
+    DWORD st[8] = { 0 };   /* AM_DVD_RENDERSTATUS */
+    ROW("DVDNavigator", CoCreateInstance(&CLSID_DVDNavigator, NULL, CLSCTX_INPROC_SERVER, &IID_IDvdControl2, &dvd), S_OK);
+    if (dvd) {
+        ROW("PlayTitle without a disc: VFW_E_DVD_INVALIDDOMAIN", VT(dvd, 3, ULONG, DWORD, void **)(dvd, 1, 0, &cmd), 0x80040277);
+        ROW("SelectRelativeButton: VFW_E_DVD_NO_BUTTON", VT(dvd, 17, DWORD)(dvd, 1), 0x80040278);
+        IUnknown_Release((IUnknown *)dvd);
+    }
+    ROW("DvdGraphBuilder", CoCreateInstance(&CLSID_DvdGraphBuilder, NULL, CLSCTX_INPROC_SERVER, &IID_IDvdGraphBuilder, &vol), S_OK);
+    if (vol) {
+        ROW("RenderDvdVideoVolume without a disc: VFW_E_DVD_RENDERFAIL", VT(vol, 5, const WCHAR *, DWORD, void *)(vol, NULL, 0, st), 0x8004027A);
+        IUnknown_Release((IUnknown *)vol);
+    }
+
+    IBaseFilter *vr = NULL;   /* 68 */
+    IPin *in = NULL;
+    CoCreateInstance(&CLSID_VideoRenderer, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&vr);
+    if (vr) IBaseFilter_FindPin(vr, L"In", &in);
+    ROW("VideoRenderer, pin \"In\"", in != NULL, 1);
+    if (!in) return;
+    VIDEOINFOHEADER vih = { .bmiHeader = { sizeof(BITMAPINFOHEADER), 64, 64, 1, 32, BI_RGB, 64 * 64 * 4 } };
+    AM_MEDIA_TYPE mt = { MEDIATYPE_Video, MEDIASUBTYPE_RGB32, TRUE, FALSE, 64 * 64 * 4, FORMAT_VideoInfo, NULL, sizeof vih, (BYTE *)&vih };
+    ROW("ReceiveConnection", IPin_ReceiveConnection(in, (IPin *)&g_mock, &mt), S_OK);
+    ROW("QueryInterface(IDirectDrawVideo)", IBaseFilter_QueryInterface(vr, &iid_ddv, &ddv), S_OK);
+    if (ddv) {
+        DWORD type = 99;
+        ROW("GetSurfaceType", VT(ddv, 11, DWORD *)(ddv, &type), S_OK);
+        ROW("GetSurfaceType of a connected renderer: AMDDS_RGBOFF", type, 0x10);
+        IUnknown_Release((IUnknown *)ddv);
+    }
+    IPin_Disconnect(in);
+    IPin_Release(in);
+    IBaseFilter_Release(vr);
+}
+
+static void test_mf(void)
+{
+    static const GUID mime = { 0x6c990d37, 0xbb8e, 0x477a, { 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a } };
+    static const GUID iid_scheme = { 0x6d4c7b74, 0x52a0, 0x4bb7, { 0xb0, 0xdb, 0x55, 0xf2, 0x9f, 0x47, 0xa6, 0x68 } };   /* IMFSchemeHandler */
+    static const GUID app_context = { 0x6c990d32, 0xbb8e, 0x477a, { 0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a } };
+    ROW("MFStartup", MFStartup(0x20070, 0), S_OK);
+
+    static BYTE mp3[60 * 417];   /* silent frames: MPEG 1 layer III, 128 kbit/s, 44100 Hz */
+    for (int i = 0; i < 60; i++) memcpy(mp3 + i * 417, "\xFF\xFB\x90\x00", 4);
+    write_file("constmedia.mp3", mp3, sizeof mp3);
+    IMFSourceResolver *res = NULL;
+    IMFMediaSource *src = NULL;
+    IMFPresentationDescriptor *pd = NULL;
+    IUnknown *unk = NULL;
+    MF_OBJECT_TYPE type;
+    WCHAR path[MAX_PATH], text[64] = L"";
+    GetFullPathNameW(L"constmedia.mp3", MAX_PATH, path, NULL);
+    MFCreateSourceResolver(&res);
+    ROW("CreateObjectFromURL", IMFSourceResolver_CreateObjectFromURL(res, path, 1 /* MF_RESOLUTION_MEDIASOURCE */, NULL, &type, &unk), S_OK);
+    if (unk) {   /* 23 */
+        IUnknown_QueryInterface(unk, &IID_IMFMediaSource, (void **)&src);
+        IMFMediaSource_CreatePresentationDescriptor(src, &pd);
+        ROW("MF_PD_MIME_TYPE of an MP3 file", IMFPresentationDescriptor_GetString(pd, &mime, text, 64, NULL), S_OK);
+        ROW("MF_PD_MIME_TYPE starts with audio/", !wcsncmp(text, L"audio/", 6), 1);
+        ROW("MF_PD_APP_CONTEXT", IMFPresentationDescriptor_GetItem(pd, &app_context, NULL), 0xC00D36E6 /* MF_E_ATTRIBUTENOTFOUND */);
+        IMFPresentationDescriptor_Release(pd);
+        IMFMediaSource_Shutdown(src);
+        IMFMediaSource_Release(src);
+        IUnknown_Release(unk);
+    }
+    IMFSourceResolver_Release(res);
+    DeleteFileA("constmedia.mp3");
+
+    HRESULT (WINAPI *plugin)(const GUID *, void **) = fn("mf.dll", "MFCreateSoundEventSchemePlugin");
+    void *sh = NULL;
+    IMFAsyncResult *ar = NULL;
+    MFCreateAsyncResult(NULL, NULL, NULL, &ar);
+    ROW("MFCreateSoundEventSchemePlugin", plugin(&iid_scheme, &sh), S_OK);
+    if (sh && ar) {   /* 72 */
+        type = 99;
+        IMFAsyncResult_SetStatus(ar, E_FAIL);
+        ROW("EndCreateObject", VT(sh, 4, IMFAsyncResult *, MF_OBJECT_TYPE *, IUnknown **)(sh, ar, &type, &unk), E_FAIL);
+        ROW("EndCreateObject without an object: MF_OBJECT_INVALID", type, 2);
+    }
+    if (sh) IUnknown_Release((IUnknown *)sh);
+    if (ar) IMFAsyncResult_Release(ar);
+
+    IMFPresentationTimeSource *ts = NULL;
+    MFCLOCK_PROPERTIES prop = { 0 };
+    MFCreateSystemTimeSource(&ts);
+    ROW("IMFClock::GetProperties", IMFPresentationTimeSource_GetProperties(ts, &prop), S_OK);
+    ROW("dwClockTolerance: MFCLOCK_TOLERANCE_UNKNOWN", prop.dwClockTolerance, 50000);   /* 74 */
+    IMFPresentationTimeSource_Release(ts);
+    MFShutdown();
+}
+
 int main(void)
 {
     for (int i = 0; i < 64; i++) g_vt[i] = (void *)m_no;
     g_vt[0] = (void *)m_qi; g_vt[1] = g_vt[2] = (void *)m_ref;
+    g_vt[9] = (void *)m_dir;    /* IPin::QueryDirection */
+    g_vt[12] = (void *)m_att;   /* IDirectDrawSurface::GetAttachedSurface */
     CoInitialize(NULL);
     test_dxva2(); test_connectivity(); test_mci_tempo(); test_tom();
+    test_mm(); test_d3drm(); test_dshow(); test_mf();
     CoUninitialize();
     printf(g_fail ? "test_const_media_1440: %d failed\n" : "test_const_media_1440: all OK\n", g_fail);
     return g_fail != 0;

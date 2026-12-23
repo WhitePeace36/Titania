@@ -1896,7 +1896,7 @@ public:
         memset(p, 0, sizeof *p);
         p->qwCorrelationRate = 0;
         p->qwClockFrequency = 10000000;   /* MFCLOCK_FREQUENCY_HNS */
-        p->dwClockTolerance = 50;          /* MFCLOCK_TOLERANCE_UNKNOWN */
+        p->dwClockTolerance = 50000;       /* MFCLOCK_TOLERANCE_UNKNOWN */
         p->dwClockJitter = 1;
         return S_OK;
     }

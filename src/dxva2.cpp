@@ -982,7 +982,7 @@ static WINAPI HRESULT tt_DXVA2CreateVideoService(tt::IUnknown *dev, const GUID *
 
 /* ================================================================== physical monitors (DDC/CI) */
 
-constexpr DWORD ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA_ = 0xC0262582, ERROR_GRAPHICS_INVALID_PHYSICAL_MONITOR_HANDLE_ = 0xC026258B;
+constexpr DWORD ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA_ = 0xC0262582, ERROR_GRAPHICS_INVALID_PHYSICAL_MONITOR_HANDLE_ = 0xC026258C;
 struct PHYSICAL_MONITOR_ { HANDLE hPhysicalMonitor; WCHAR szPhysicalMonitorDescription[128]; };
 
 namespace {

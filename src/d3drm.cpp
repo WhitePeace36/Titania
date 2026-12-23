@@ -4427,7 +4427,7 @@ class D3DRM_D3DDevice1 final {
             }
             if (cur_vp_ && cur_vp_->ptr == vp) drop_cur = std::move(cur_vp_);
         }
-        return drop ? S_OK : (HRESULT)0x887602EEu; /* D3DERR_NOVIEWPORTS */
+        return drop ? S_OK : (HRESULT)0x88760304u; /* D3DERR_NOVIEWPORTS */
     }
 
     HRESULT next_vp(void *ref, void **out, DWORD flags)
@@ -4437,7 +4437,7 @@ class D3DRM_D3DDevice1 final {
         ComBox<tt::IUnknown> hit;
         {
             tt::ScopedLock l(mu_);
-            if (vps_.empty()) return (HRESULT)0x887602EEu;
+            if (vps_.empty()) return (HRESULT)0x88760304u;
             if (flags == 2 /* D3DNEXT_HEAD */) hit = vps_.front();
             else if (flags == 4 /* D3DNEXT_TAIL */) hit = vps_.back();
             else {
@@ -4449,7 +4449,7 @@ class D3DRM_D3DDevice1 final {
                 }
             }
         }
-        if (!hit) return (HRESULT)0x887602EEu;
+        if (!hit) return (HRESULT)0x88760304u;
         { tt::AppCall app; hit->ptr->AddRef(); }
         *out = hit->ptr;
         return S_OK;
@@ -4470,7 +4470,7 @@ class D3DRM_D3DDevice1 final {
         *out = nullptr;
         ComBox<tt::IUnknown> cur;
         { tt::ScopedLock l(mu_); cur = cur_vp_; }
-        if (!cur) return (HRESULT)0x887602EFu; /* D3DERR_NOCURRENTVIEWPORT */
+        if (!cur) return (HRESULT)0x88760307u; /* D3DERR_NOCURRENTVIEWPORT */
         { tt::AppCall app; cur->ptr->AddRef(); }
         *out = cur->ptr;
         return S_OK;

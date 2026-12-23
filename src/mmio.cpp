@@ -1010,7 +1010,7 @@ static WINAPI void *tt_mmioInstallIOProcW(FOURCC f, void *proc, DWORD flags) { r
 static WINAPI void *tt_mmioInstallIOProc16(FOURCC f, void *proc, DWORD flags)
 {
     constexpr DWORD kAllowed = MMIO_INSTALLPROC | MMIO_REMOVEPROC | MMIO_FINDPROC |
-                               0x00100000u /* MMIO_GLOBALPROC */ | MMIO_UNICODEPROC;
+                               0x10000000u /* MMIO_GLOBALPROC */ | MMIO_UNICODEPROC;
     if (f == 0 || (flags & ~kAllowed) != 0) return nullptr;
     DWORD op = flags & (MMIO_INSTALLPROC | MMIO_REMOVEPROC | MMIO_FINDPROC);
     if (op == 0) return nullptr;

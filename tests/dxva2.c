@@ -18,7 +18,7 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define ERR_I2C 0xC0262582u
-#define ERR_PHYS 0xC026258Bu
+#define ERR_PHYS 0xC026258Cu
 #define ERR_OPM_NOT_SUPPORTED ((HRESULT)0xC0262500u)
 #define ERR_COPP_NOT_SUPPORTED ((HRESULT)0xC0262501u)
 #define MF_E_NO_MORE_TYPES_ ((HRESULT)0xC00D36B9u)

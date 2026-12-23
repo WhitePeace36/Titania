@@ -716,7 +716,7 @@ static void test_mfformat_and_evr(void)
 
         memset(&caps, 0, sizeof caps);
         CHECK(IMFVideoProcessor_GetVideoProcessorCaps(vp, (GUID *)&kDXVA2_SoftwareVP, &caps) == S_OK &&
-              caps.DeviceCaps == 2 && caps.ProcAmpControlCaps == 0xF && caps.VideoProcessorOperations != 0,
+              caps.DeviceCaps == 4 && caps.ProcAmpControlCaps == 0xF && caps.VideoProcessorOperations != 0,
               "VP GetCaps dev=%u pa=0x%x ops=0x%x", caps.DeviceCaps, caps.ProcAmpControlCaps, caps.VideoProcessorOperations);
         CHECK(IMFVideoProcessor_GetVideoProcessorCaps(vp, (GUID *)&kUnknownGuid, &caps) == E_INVALIDARG, "VP GetCaps bad GUID");
 
@@ -803,7 +803,8 @@ static void test_mfwriter_sink_and_mft(void)
     hr = IMFSinkWriter_GetServiceForStream(sw, MF_SINK_WRITER_MEDIASINK, &kGUID_NULL, &IID_IMFMediaSink, (void **)&ms);
     CHECK(hr == S_OK && ms, "SinkWriter GetServiceForStream(MEDIASINK) hr=0x%08lx", (unsigned long)hr);
     if (ms) {
-        DWORD scnt = 0;
+        DWORD scnt = 0, sch = 0;
+        CHECK(IMFMediaSink_GetCharacteristics(ms, &sch) == S_OK && sch == 4 /* MEDIASINK_RATELESS (CONST-75: 8) */, "FileMediaSink characteristics 0x%lx", (unsigned long)sch);
         CHECK(IMFMediaSink_GetStreamSinkCount(ms, &scnt) == S_OK && scnt == 1, "FileMediaSink GetStreamSinkCount == 1");
         IMFStreamSink *ss = NULL;
         CHECK(IMFMediaSink_GetStreamSinkByIndex(ms, 0, NULL) == E_POINTER, "FileMediaSink GetStreamSinkByIndex NULL");

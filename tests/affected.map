@@ -9575,9 +9575,25 @@ src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
 
 # Wave 1440 (CONST-*): numbers, ids and layouts of Microsoft's headers
-src/dxva2.cpp                    ^test_const_media_1440\b
+src/dxva2.cpp                    ^(test_const_media_1440|dxva2)\b
 src/iphlpapi.cpp                 ^test_const_media_1440\b
 src/winmm_mci.cpp                ^test_const_media_1440\b
 src/richedit.cpp                 ^test_const_media_1440\b
+src/mmio.cpp                     ^test_const_media_1440\b
+src/winmm_driver.cpp             ^test_const_media_1440\b
+src/mm_drivers.cpp               ^(test_const_media_1440|p1_closure_434)\b
+src/vfw_codecs.cpp               ^test_const_media_1440\b
+src/msacm.cpp                    ^test_const_media_1440\b
+src/mscms.cpp                    ^test_const_media_1440\b
+src/d3drm.cpp                    ^test_const_media_1440\b
+src/dshow_classes.cpp            ^test_const_media_1440\b
+src/dshow_render.cpp             ^test_const_media_1440\b
+src/mf_guids.h                   ^test_const_media_1440\b
+src/mf_ext.cpp                   ^test_const_media_1440\b
+src/mfsession.cpp                ^test_const_media_1440\b
+src/gdi_ddi_local_ext.cpp        ^(test_const_media_1440|gdi_ddi_local_561)\b
 src/marshal.cpp                  ^wave_1333_ole32_dplayx_closure\b
+src/directml.cpp                 ^test_p7a_gpu_compute_1440\b
+src/mfformat.cpp                 ^p2_com_mf_wmv_1440\b
+src/mfwriter.cpp                 ^p2_com_mf_wmv_1440\b
 tests/test_const_media_1440.c    ^test_const_media_1440\b

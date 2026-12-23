@@ -208,6 +208,8 @@ int main(void)
     CHECK(halInfo.dwSize == sizeof(DDHALINFO), "GdiEntry2 halInfo.dwSize=%lu", halInfo.dwSize);
     CHECK(halInfo.vmiData.dwDisplayWidth > 0 && halInfo.vmiData.dwDisplayHeight > 0, "GdiEntry2 display dims");
     CHECK(halInfo.ddCaps.dwSize == sizeof(DDCORECAPS), "GdiEntry2 ddCaps.dwSize=%lu", halInfo.ddCaps.dwSize);
+    CHECK((halInfo.ddCaps.dwCaps & 0x88000000u) == 0x80000000u /* DDCAPS_CANBLTSYSMEM, not BANKSWITCHED (CONST-103) */,
+          "GdiEntry2 ddCaps.dwCaps=%08lx", halInfo.ddCaps.dwCaps);
     CHECK(ddCb.dwSize == sizeof(DDHAL_DDCALLBACKS), "GdiEntry2 ddCb.dwSize");
 
     BOOL newMode = TRUE;
