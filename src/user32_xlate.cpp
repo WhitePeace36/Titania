@@ -644,7 +644,7 @@ enum : DWORD {
     ISMEX_CALLBACK_ = 0x00000004,
     ISMEX_REPLIED_  = 0x00000008,
 };
-struct sent_frame {
+struct sent_frame {   /* on the heap: a jump nobody reports (__builtin_longjmp) must not leave the thread with a dead frame's */
     tt_sent *s;
     DWORD flags;
     bool replied;
@@ -711,10 +711,11 @@ static void sent_done(tt_sent *s)
     if (is_xproc) sent_xunref(s);
 }
 /* the procedure returned r */
-static void sent_frame_done(LRESULT r)
+static void sent_frame_done(sent_frame *done, LRESULT r)
 {
-    sent_frame *f = active_sent_frame;
+    const sent_frame frame = *done, *f = &frame;
     active_sent_frame = f->prev;
+    free(done);
     if (!f->replied) { f->s->result = r; sent_done(f->s); return; }
     /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND
      * we kept s alive across call_wndproc via xrefs so marshaled lParam stays valid until return. */
@@ -761,17 +762,19 @@ void tt_user32::process_sent(struct tt_msgq *q)
         } else {
             DWORD ismex = s->kind == SENT_WAIT ? ISMEX_SEND_ :
                           s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
-            sent_frame frame = { s, ismex, false, active_sent_frame, is_xproc ? s : nullptr };
-            active_sent_frame = &frame;
+            sent_frame *frame = (sent_frame *)malloc(sizeof *frame);
+            if (!frame) { s->result = 0; sent_done(s); continue; }
+            *frame = { s, ismex, false, active_sent_frame, is_xproc ? s : nullptr };
+            active_sent_frame = frame;
             LRESULT res;
             {
-                tt::UnwindUndo on_unwind(nullptr, [](void *) { sent_frame_done(0); });
+                tt::UnwindUndo on_unwind(frame, [](void *f) { sent_frame_done((sent_frame *)f, 0); });
                 input_src_scope scope(0);
                 res = sent_hooked() ? call_wndproc_hooked(sw, s->msg, s->w, s->l, s->from, MAP_SEND, false)
                     : s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
                     : call_wndproc(sw, s->msg, s->w, s->l);
             }
-            sent_frame_done(res);
+            sent_frame_done(frame, res);
             continue;
         }
         sent_done(s);
