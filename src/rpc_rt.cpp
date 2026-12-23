@@ -754,31 +754,26 @@ bool ep_lookup(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
     if (ep_lookup_once(itf, vmaj, ps, ep)) return true;
     return ep_lookup_demand_start(itf, vmaj, ps, ep);
 }
-/* resolve b->endpoint under b->lock, dropping b->lock before any service demand-start */
+/* resolve b->endpoint; the program's interface and any service demand-start without b->lock */
 DWORD resolve_binding(Binding *b, const RPC_INTERFACE_ *itf)
 {
-    Protseq ps = PS_NONE;
+    std::string seq, ep;
     {
         tt::ScopedLock l(b->lock);
         if (!b->endpoint.empty()) return 0;
-        DWORD st = 0;
-        ps = protseq_of(b->protseq, &st);
-        if (!itf) return EPT_S_NOT_REGISTERED;
-        for (unsigned i = 0; i < itf->RpcProtseqEndpointCount && itf->RpcProtseqEndpoint; i++) {
-            const RPC_PROTSEQ_ENDPOINT_ &pe = itf->RpcProtseqEndpoint[i];
-            if (pe.RpcProtocolSequence && pe.Endpoint && lower((const char *)pe.RpcProtocolSequence) == lower(b->protseq)) {
-                b->endpoint = (const char *)pe.Endpoint;
-                return 0;
-            }
-        }
-        std::string ep;
-        if (ep_lookup_once(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep)) {
-            b->endpoint = ep;
-            return 0;
+        seq = b->protseq;
+    }
+    if (!itf) return EPT_S_NOT_REGISTERED;
+    bool found = false;
+    for (unsigned i = 0; !found && i < itf->RpcProtseqEndpointCount && itf->RpcProtseqEndpoint; i++) {
+        const RPC_PROTSEQ_ENDPOINT_ pe = itf->RpcProtseqEndpoint[i];
+        if (pe.RpcProtocolSequence && pe.Endpoint && lower((const char *)pe.RpcProtocolSequence) == lower(seq)) {
+            ep = (const char *)pe.Endpoint;
+            found = true;
         }
     }
-    std::string ep;
-    if (!ep_lookup_demand_start(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep))
+    DWORD st = 0;
+    if (!found && !ep_lookup(itf->InterfaceId.guid, itf->InterfaceId.ver.major, protseq_of(seq, &st), &ep))
         return EPT_S_NOT_REGISTERED;
     tt::ScopedLock l(b->lock);
     if (b->endpoint.empty()) b->endpoint = ep;

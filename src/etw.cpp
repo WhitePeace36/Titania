@@ -1452,6 +1452,9 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
         }
     }
 
+    GUID guid;
+    tt_read_once(guid, provider);   /* a bad pointer faults here, not under the lock */
+    provider = &guid;
     std::vector<PendingCallback> cbs;
     {
         tt::ScopedLock lock(etw_lock);
