@@ -29,6 +29,7 @@
  */
 #include "titania.h"
 #include "module_lookup.h"
+#include "util/unwind_undo.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -360,6 +361,7 @@ static WINAPI NTSTATUS tt___wine_unix_call(UINT64 handle, unsigned int code, voi
 /* the callback's result is copied: its stack is gone once we are back in KeUserModeCallback */
 static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS status)
 {
+    tt_undo_left();   /* cb_top of a callback that a jump left */
     cb_frame *f = cb_top;
     if (!f) return ST_NO_CALLBACK_ACTIVE;
     if (ret_len) {
@@ -623,7 +625,8 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     NTSTATUS pst = 0;
     if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return ST_NOT_IMPLEMENTED;
     cb_frame f;
-    f.prev = cb_top; f.ret = nullptr; f.ret_len = 0;
+    f.ret = nullptr; f.ret_len = 0;
+    tt::UnwindUndo top_unwind([&] { return (void *)(f.prev = cb_top); }, [](void *p) { cb_top = (cb_frame *)p; });
     cb_top = &f;
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     uintptr_t ucall_slot[3];
