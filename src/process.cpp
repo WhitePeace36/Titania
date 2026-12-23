@@ -1558,6 +1558,9 @@ bool tt_thread_start_frame_gone(void)
     size_t ret;
     return guest_entry_host_rsp && tt_peek_word((const size_t *)(tt_current()->init_sp - 0x50u), &ret) && !ret;
 }
+/* From StackBase down to below the frames of ntdll and kernel32 that call a thread's first function: they leave most of their
+ * room as it is (bug: only 0x100 bytes were cleared, and the entry point found the runtime's pointers) */
+static void clear_first_frames(uintptr_t init_sp, uintptr_t sb) { memset((void *)(init_sp - 0x100u), 0, sb - init_sp + 0x100u); }
 extern "C" DWORD tt_call_guest_thread_x64(void *nt_entry, void *start, void *arg, void *k32_btit, uintptr_t init_sp, uintptr_t *saved_rsp);
 extern "C" void tt_guest_thread_return(void);
 __asm__(".pushsection .text\n"
@@ -2116,7 +2119,7 @@ static void *thread_trampoline(void *p)
 #ifdef __x86_64__
                 if (!is_host_titania_code((const void *)start) && tt_ntdll_rtl_user_thread_start()) {
                     void *ew = tt_ntdll_rtl_user_thread_start();
-                    memset((void *)t->init_sp, 0, 0x100);
+                    clear_first_frames(t->init_sp, prog_sb);
                     start_ymm(t);
                     code = tt_call_guest_thread_x64(ew, (void *)start, arg, nullptr, t->init_sp, &guest_entry_host_rsp);
                 } else {
@@ -3048,7 +3051,7 @@ static void *win_main_thread(void *p)
 #ifdef __x86_64__
     struct main_entry { DWORD (WINAPI *fn)(void *); void *arg; DWORD code; } me = { (DWORD (WINAPI *)(void *))entry, entry_arg, 0 };
     if (void *ew = tt_ntdll_rtl_user_thread_start()) {
-        memset((void *)init_sp, 0, 0x100);
+        clear_first_frames(init_sp, prog_sb);
         me.code = tt_call_guest_thread_x64(ew, (void *)entry, entry_arg, nullptr, init_sp, &guest_entry_host_rsp);
     } else {
         tt_call_at_sp([](void *p) { auto *e = (main_entry *)p; e->code = tt_call_entry(e->fn, e->arg, TT_ENTRY_THREAD); }, &me, (init_sp - 0x80u) & ~(uintptr_t)15u);
