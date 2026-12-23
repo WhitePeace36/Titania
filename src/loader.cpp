@@ -5778,8 +5778,7 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         return true;
     };
     if (*sys && take(file_exists_ci(sys, fname, out, outsz))) return true;
-    if (system) return last(false);
-    if (lf) return last(search_wine_dll(fname, out, outsz));   /* no current directory, no PATH */
+    if (system || lf) return last(search_wine_dll(fname, out, outsz));   /* no current directory, no PATH */
     if (!set_dll_dir && take(file_exists_ci(".", fname, out, outsz))) return true;
     /* the standard search order ends with the directories in PATH (programs put their own bin there) */
     if (char *path = tt_env_get("PATH")) {
