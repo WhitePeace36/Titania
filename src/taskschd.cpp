@@ -1741,7 +1741,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         if (HRESULT hr = load(&t)) return hr;
         const auto each = timed(t);
         int64_t now = time(nullptr), x = TS_NEVER;
-        if (enabled(t)) for (auto &[k, at] : each) x = std::min(x, next_fire(k, now, false, true));
+        for (auto &[k, at] : each) x = std::min(x, next_fire(k, now, false, true));
         node_unref(t);
         *v = x != TS_NEVER ? to_date(x) : 0;
         return x != TS_NEVER ? S_OK : each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
@@ -1800,8 +1800,8 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         /* (Windows 26100, sweep156 and sweep169 runs.*) the runs after start, up to and with end. A start of the year 0 is none:
          * the runs from the first on; such an end is before them all. count 0: 4062 at most (65,000 bytes). S_FALSE: there are
          * more up to the end. bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one */
-        const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1;
-        int64_t a = first, b = wall_time(30828, 1, 1, 0, 0, 0) - 1;   /* (a SYSTEMTIME's years end with 30827) */
+        const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1, last = wall_time(30828, 1, 1, 0, 0, 0) - 1;   /* (a SYSTEMTIME's years) */
+        int64_t a = first, b = last;
         auto bad = [&](const SYSTEMTIME_ *s, int64_t *at) { if (s && !s->y) *at = first; return s && s->y && !parse_systime(&s->y, at); };
         if (bad(start, &a) || bad(end, &b)) { *count = 0; return E_INVALIDARG; }
         Node *t;
@@ -1813,6 +1813,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
             int64_t x = TS_NEVER;
             for (auto &[k, at] : each) {
                 if (at <= a) at = next_fire(k, a, false, true);
+                if (at > last && at != TS_NEVER && trigger_type(k) == TT_DAILY) at = last;   /* again and again (sweep188 dates.*.daily_from_30827-12-30) */
                 x = std::min(x, at);
             }
             if (x > b) break;

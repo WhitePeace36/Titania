@@ -241,20 +241,25 @@ static void part_sched(void)
     CHECK(n == 1, "%d runs", n);
     n = sched_runs(DAILY(L"1969-12-01T10:00:00", L"<EndBoundary>1970-01-01T00:00:00Z</EndBoundary>"), DAY(2027, 1, 1), NULL, 2, &r, NULL);
     CHECK(n == 0, "an EndBoundary of 1970: %d runs", n);
-    /* a SYSTEMTIME's last year is 30827: no run after it (inferred: Windows' answer for these is not recorded) */
-    static const struct { const WCHAR *trigger; SYSTEMTIME from; DWORD ask, n; SYSTEMTIME last; } far_[] = {
-        { DAILY(L"2027-01-01T10:00:00", L""), { 30827, 12, 0, 30 }, 5, 2, { 30827, 12, 0, 31, 10 } },
+    /* a SYSTEMTIME's last year is 30827: Windows 26100, sweep188 dates.GetRunTimes.<task>.start_30827.end_NULL.count_5. The first
+     * row is daily_from_30827-12-30 (a StartBoundary that Titania cannot read yet) with an earlier start, the last one inferred
+     * from 29_February, which has no run after 30824 */
+    static const struct { const WCHAR *trigger; SYSTEMTIME from; DWORD ask, n; SYSTEMTIME last; HRESULT hr; } far_[] = {
+        { DAILY(L"2027-01-01T10:00:00", L""), { 30827, 12, 0, 30 }, 5, 5, { 30827, 12, 0, 31, 23, 59 }, S_FALSE },
+        { DAILY(L"2020-01-01T12:00:00", L""), { 30827, 12, 0, 1 }, 5, 5, { 30827, 12, 0, 5, 12 }, S_FALSE },
+        { L"<CalendarTrigger><StartBoundary>2097-02-28T12:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>29</Day></DaysOfMonth>"
+          L"<Months><February /></Months></ScheduleByMonth></CalendarTrigger>", { 30827, 12, 0, 1 }, 5, 0, { 0 }, NO_MORE_RUNS },
         { L"<CalendarTrigger><StartBoundary>2027-01-01T10:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>29</Day></DaysOfMonth>"
-          L"<Months><February /></Months></ScheduleByMonth></CalendarTrigger>", { 2027, 1, 0, 1 }, 100000, 6984, { 30824, 2, 0, 29, 10 } },
+          L"<Months><February /></Months></ScheduleByMonth></CalendarTrigger>", { 2027, 1, 0, 1 }, 100000, 6984, { 30824, 2, 0, 29, 10 }, S_OK },
     };
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 4; i++) {
         IRegisteredTask *t = sched_reg(L"\\SB2F", far_[i].trigger);
         SYSTEMTIME *times = NULL, from = far_[i].from, l = { 0 };
         DWORD c = far_[i].ask;
         HRESULT h = t ? IRegisteredTask_GetRunTimes(t, &from, NULL, &c, &times) : E_FAIL;
         if (h >= 0 && c) l = times[c - 1];
-        CHECK(h == S_OK && c == far_[i].n && l.wYear == far_[i].last.wYear && l.wMonth == far_[i].last.wMonth && l.wDay == far_[i].last.wDay && l.wHour == 10,
-              "to the last year %d: %#lx, %lu runs, the last %d-%d-%d %d:00", i, (unsigned long)h, c, l.wYear, l.wMonth, l.wDay, l.wHour);
+        CHECK(h == far_[i].hr && c == far_[i].n && l.wYear == far_[i].last.wYear && l.wMonth == far_[i].last.wMonth && l.wDay == far_[i].last.wDay && l.wHour == far_[i].last.wHour && l.wMinute == far_[i].last.wMinute,
+              "to the last year %d: %#lx, %lu runs, the last %d-%d-%d %d:%d", i, (unsigned long)h, c, l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute);
         if (h >= 0) CoTaskMemFree(times);
         sched_del(t, L"\\SB2F");
     }
@@ -422,7 +427,17 @@ static void part_sched(void)
         CoTaskMemFree(times);
         sched_del(t, L"\\SB2A");
     }
-    /* NextRunTime */
+    /* NextRunTime; a disabled task's is the next date as well (sweep188 dates.NextRunTime.task_disabled.daily) */
+    IRegisteredTask *dt = sched_reg(L"\\SB2O", DAILY(L"2020-01-01T12:00:00", L""));
+    if (dt) {
+        DATE d = 0, dn = 0;
+        SYSTEMTIME now;
+        CHECK(IRegisteredTask_put_Enabled(dt, VARIANT_FALSE) == S_OK, "put_Enabled");
+        GetLocalTime(&now); SystemTimeToVariantTime(&now, &dn);
+        hr = IRegisteredTask_get_NextRunTime(dt, &d);
+        CHECK(hr == S_OK && d > dn - 1e-4 && d < dn + 1.05, "NextRunTime of a disabled task: %#lx %f, now %f", (unsigned long)hr, d, dn);
+        sched_del(dt, L"\\SB2O");
+    }
     IRegisteredTask *t = sched_reg(L"\\SB2N", DAILY(L"2099-06-01T12:00:00", L""));
     if (t) {
         DATE d = 0;
