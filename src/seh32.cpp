@@ -1186,11 +1186,13 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
     for (DWORD i = 0; i < rec.NumberParameters; i++) rec.ExceptionInformation[i] = args[i];
     dispatch_exception(&rec, ctx);
 }
+extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
     capture_extra_context32(ctx);
+    ctx->Eip = (DWORD)tt_real_return(ctx->Eip, ctx->Esp - 8);   /* (the return address of "ret 4") */
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     raise_via_kued32(rec, ctx, ymmh);
 }
@@ -1212,7 +1214,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
 {
     (void)ip;   /* x86 RtlUnwind returns to its caller; the caller jumps to the target itself */
     EXCEPTION_RECORD local = {};
-    if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
+    if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)tt_real_return(ctx->Eip, ctx->Esp - 20); rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
     ctx->Eax = (DWORD)(uintptr_t)retval;   /* visible to unwind handlers, which may mutate it (Win11 RtlUnwind) */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
@@ -1479,7 +1481,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* ke
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
-extern "C" uintptr_t tt_stack_overflow_magic(void), tt_real_return(uintptr_t ret, uintptr_t slot);
+extern "C" uintptr_t tt_stack_overflow_magic(void);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
@@ -2514,6 +2516,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 {
     extern DWORD tt_test_vm_away(uintptr_t which);
     if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
+    if (only == 0x7E570004) return arg ? tt_undos.n : 0;   /* as seh.cpp */
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (t.held || only == 0x7E570002 || only == 0x7E570004 || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");

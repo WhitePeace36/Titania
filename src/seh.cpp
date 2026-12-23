@@ -759,10 +759,15 @@ static inline bool peek_u64(const void *a, DWORD64 *out)
     return true;
 }
 extern "C" uintptr_t tt_stack_overflow_magic(void), tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
-static inline bool peek_ret(DWORD64 slot, DWORD64 *ret)   /* a return address */
+extern "C" __attribute__((visibility("hidden"))) uintptr_t tt_so_magic;
+static inline __attribute__((always_inline)) uintptr_t real_return(uintptr_t ret, uintptr_t slot)   /* the same, for walks */
+{
+    return __builtin_expect(ret == __atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED), 0) ? tt_real_return(ret, slot) : ret;
+}
+static inline __attribute__((always_inline)) bool peek_ret(DWORD64 slot, DWORD64 *ret)   /* a return address */
 {
     if (!peek_u64((const void *)slot, ret)) return false;
-    *ret = tt_real_return(*ret, slot);
+    *ret = real_return(*ret, slot);
     return true;
 }
 static inline bool peek_rf(const RUNTIME_FUNCTION *p, RUNTIME_FUNCTION *out)
@@ -2277,7 +2282,7 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     bool match = (pc && ea == pc && ctx->Rip == pc) || (ntpc && ea == ntpc && ctx->Rip == ntpc);
     size_t ret;
     if (!match || !tt_seh_safe_read((uintptr_t)ctx->Rsp, &ret, sizeof ret)) return;
-    ret = tt_real_return(ret, ctx->Rsp);
+    ret = real_return(ret, ctx->Rsp);
     tt::module_loc loc = tt::locate_module_by_addr((const void *)ret);
     if (loc.found) snprintf(out, n, ", raised by %s+%#llx", loc.name, (unsigned long long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
@@ -2556,7 +2561,7 @@ static __attribute__((noinline, cold)) bool guard_live(const CONTEXT *ctx, const
     if (!host_exec_code(at.Rip)) { if (!peek_ret(at.Rsp, &at.Rip)) return true; at.Rsp += 8; }   /* RaiseException's own frame */
     tt_host_walk_note note = { r->sp, 0, 0 };
     host_ctx_caller(&at, &caller, &note);
-    return !note.at_ret || note.at_ret == r->ret;
+    return !note.at_ret || note.at_ret == r->ret || r->ret == tt_stack_overflow_magic();   /* (the call itself had used up the stack) */
 }
 /* the guard that takes an exception whose phase-1 walk reached host code at rsp, at dispatcher nesting level: only the
  * innermost guard of this stack set at that nesting whose call is below it, when its filter accepts, the host frames
@@ -3185,9 +3190,12 @@ static __attribute__((noinline, cold)) bool dstack_resolve_lazy(int i, CONTEXT *
  * stack while the export runs, so a walk that meets the export's host frames goes on in the program's frame that called
  * it, as Windows' walks on through ucrtbase (bug: a C++ exception thrown by qsort's comparator found no catch, the
  * CRT called terminate()). An unwind that leaves drops it with the frames below it (RtlRestoreContext). */
+/* ctx: a stub of seh_asm.S read the return address itself, maybe after its own frame had used up the stack */
+static inline void real_rip(CONTEXT *ctx) { ctx->Rip = real_return(ctx->Rip, ctx->Rsp - 8); }
 extern "C" WINAPI int tt_seh_host_call_enter(CONTEXT *caller)
 {
     int d = ddepth;
+    real_rip(caller);
     dstack_push(caller);
     return d;
 }
@@ -3219,6 +3227,7 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
+    real_rip(ctx);
     CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(code, ctx, &caller) ? &caller : NULL;
     tt_xstate_raise(ctx, ymmh);   /* no debug registers: Win11 x64 hands a raise's context over without them */
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's "ret"
@@ -3251,6 +3260,7 @@ extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
+    real_rip(ctx);
     CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(rec->ExceptionCode, ctx, &caller) ? &caller : NULL;
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)ctx->Rip;
     /* Win11 x64 RtlRaiseException calls NtRaiseException (routing through KiUserExceptionDispatcher and
@@ -3285,6 +3295,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
 {
     EXCEPTION_RECORD local_rec;
     CONTEXT local_ctx, *context = ctx_param ? ctx_param : &local_ctx;
+    real_rip(captured);
     if (!rec) {
         memset(&local_rec, 0, sizeof local_rec);
         local_rec.ExceptionCode = (DWORD)STATUS_UNWIND; local_rec.ExceptionAddress = (void *)captured->Rip;
@@ -5118,7 +5129,7 @@ static void host_frame_safe(DWORD64 ip, char *line, int *len, int cap)
 static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
 {
     host_walk *w = (host_walk *)arg;
-    DWORD64 ip = tt_real_return((uintptr_t)_Unwind_GetIP(uc), (uintptr_t)_Unwind_GetCFA(uc) - 8);
+    DWORD64 ip = real_return((uintptr_t)_Unwind_GetIP(uc), (uintptr_t)_Unwind_GetCFA(uc) - 8);
     if (!ip || ++w->frames > 64) return _URC_END_OF_STACK;
     bool known = is_known_code_signal(ip, false);
     if (known) {
@@ -5999,7 +6010,7 @@ static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PT
         ULONG64 ret_ip = 0;
         if (!tt_probe_read_val((const ULONG64 *)ctx->Rsp, &ret_ip, &pst)) return pst;
         *frame_ret = ctx->Rsp;
-        ctx->Rip = tt_real_return(ret_ip, ctx->Rsp);
+        ctx->Rip = real_return(ret_ip, ctx->Rsp);
         ctx->Rsp += 8;
         if (type && data && !tt_probe_write_val(data, (void *)nullptr, &pst)) return pst;
         return 0;

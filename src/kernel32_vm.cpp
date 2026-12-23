@@ -1288,8 +1288,9 @@ bool tt_vm_guard_consume(const void *addr)
 static bool vm_touches_pool(uintptr_t a, uintptr_t e);
 #define STACK_ZONE_OFF 0x2000
 #define STACK_ZONE_SIZE 0xE000
-static uintptr_t so_magic;   /* atomic: a page that cannot be executed; a return to it is the pending overflow */
-extern "C" uintptr_t tt_stack_overflow_magic(void) { return __atomic_load_n(&so_magic, __ATOMIC_RELAXED); }
+extern "C" __attribute__((visibility("hidden"))) uintptr_t tt_so_magic;
+uintptr_t tt_so_magic;   /* atomic: a page that cannot be executed; a return to it is the pending overflow */
+extern "C" uintptr_t tt_stack_overflow_magic(void) { return __atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED); }
 /* For whoever reads return addresses (unwinders, stack walks): ret, read at slot, or the real one it stands for. Bug: near the
  * end of the stack the search for a handler made the overflow pending itself, took the magic for the API's caller and ended
  * there: C0000029, or an unhandled exception. */
@@ -1312,12 +1313,12 @@ static void so_pend(tt_thread *t, void *addr, void **slot)
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot) { if (t) so_pend(t, addr, slot); }
 void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
 {
-    if (!__atomic_load_n(&so_magic, __ATOMIC_RELAXED)) {
+    if (!__atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED)) {
         /* (readable: libgcc's unwinder looks for the sigreturn code at a return address it has no table for) */
         void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         uintptr_t none = 0;
         if (m != MAP_FAILED) {
-            if (__atomic_compare_exchange_n(&so_magic, &none, (uintptr_t)m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            if (__atomic_compare_exchange_n(&tt_so_magic, &none, (uintptr_t)m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 tt_vm_hide_range(m, 4096);
             else
                 munmap(m, 4096);
