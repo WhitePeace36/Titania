@@ -258,14 +258,15 @@ static bool key_has_subkey(HANDLE parent, LPCWSTR name)
 static bool is_dmo_referenced_in_any_category(HANDLE categories_key, const WCHAR *dmo_str)
 {
     if (!categories_key) return false;
-    /* (a category that cannot be read may name it) */
+    /* (a category that cannot be read may name it, and one names it also when its key there may not be opened) */
     std::vector<std::u16string> cats;
     LONG err = tt_reg_list_keys(categories_key, cats);
     if (err && !tt_reg_gone(err)) return true;
     for (const auto &cat : cats) {
-        RegKey cat_key;
+        RegKey cat_key, dmo_key;
         err = g_reg.RegOpenKeyExW(categories_key, wstr_u16(cat.c_str()), 0, KEY_READ_, cat_key.put());
-        if (err ? !tt_reg_gone(err) : key_has_subkey(cat_key.h, dmo_str)) return true;
+        if (!err) err = g_reg.RegOpenKeyExW(cat_key.h, dmo_str, 0, KEY_READ_, dmo_key.put());
+        if (!tt_reg_gone(err)) return true;
     }
     return false;
 }
@@ -571,9 +572,10 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
 
     bool removed_any = false;
     RegKey cats;
-    bool have_cats = (g_reg.RegOpenKeyExW(root.h, wstr_u16(u"Categories"),
-                                          0, KEY_READ_ | KEY_WRITE_ | KEY_ENUMERATE_SUB_KEYS_,
-                                          cats.put()) == ERROR_SUCCESS_);
+    LONG cats_err = g_reg.RegOpenKeyExW(root.h, wstr_u16(u"Categories"),
+                                        0, KEY_READ_ | KEY_WRITE_ | KEY_ENUMERATE_SUB_KEYS_, cats.put());
+    if (cats_err != ERROR_SUCCESS_ && !tt_reg_gone(cats_err)) return S_FALSE;   /* one that cannot be read may name the DMO */
+    bool have_cats = cats_err == ERROR_SUCCESS_;
 
     if (have_cats) {
         if (*guidCategory == GUID_NULL_) {

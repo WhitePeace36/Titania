@@ -65,13 +65,13 @@ struct Key {
     }
     ~Key() { if (k) adv<LONG (WINAPI *)(HANDLE)>("RegCloseKey")(k); }
     Key(const Key &) = delete;
-    /* the subkeys whose name is a GUID; a key that is there but cannot be read: err */
-    std::vector<GUID> guids()
+    /* the subkeys whose name is a GUID; none of a key that may not be read (Win11 26100 for Component Categories; for the
+     * others, also Required Categories, not recorded) */
+    std::vector<GUID> guids() const
     {
         std::vector<GUID> v;
         std::vector<ustr> names;
-        if (!err) err = tt_reg_list_keys(k, names);
-        if (tt_reg_gone(err)) err = 0;
+        if (k) tt_reg_list_keys(k, names);
         auto parse = (HRESULT (WINAPI *)(const WCHAR *, GUID *))tt_builtin_lookup("ole32", "IIDFromString");
         GUID g;
         for (const ustr &n : names) if (n.size() == 38 && parse((const WCHAR *)n.c_str(), &g) >= 0) v.push_back(g);
@@ -115,11 +115,7 @@ bool class_matches(const GUID &clsid, ULONG nimpl, const GUID *impl, ULONG nreq,
         if (!any) return false;
     }
     /* what the class requires must be among what the caller offers; -1: whatever it requires */
-    if (nreq != (ULONG)-1) {
-        Key required(class_path(clsid, REQUIRED), false);
-        for (const GUID &g : required.guids()) if (!among(g, req, nreq)) return false;
-        if (required.err) return false;   /* nobody knows what it requires */
-    }
+    if (nreq != (ULONG)-1) for (const GUID &g : Key(class_path(clsid, REQUIRED), false).guids()) if (!among(g, req, nreq)) return false;
     return true;
 }
 
@@ -145,9 +141,7 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
         if (!out) return E_POINTER;
         *out = nullptr;
         if (Key(u"CLSID\\" + str(clsid), false).err) return (HRESULT)0x80040154; /* REGDB_E_CLASSNOTREG */
-        Key k(class_path(clsid, type), false);
-        std::vector<GUID> v = k.guids();
-        return k.err ? hr_of(k.err) : enum_guids(v, out);
+        return enum_guids(Key(class_path(clsid, type), false).guids(), out);
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -200,10 +194,7 @@ public:
     {
         if (!out) return E_POINTER;
         std::vector<CATEGORYINFO> v;
-        Key all(u"Component Categories", false);
-        const std::vector<GUID> ids = all.guids();
-        if (all.err) { *out = nullptr; return hr_of(all.err); }
-        for (const GUID &g : ids) {
+        for (const GUID &g : Key(u"Component Categories", false).guids()) {
             CATEGORYINFO ci = { g, lcid, {} };
             if (description(Key(category_path(g), false), lcid, ci.desc, sizeof ci.desc) < 0) memset(ci.desc, 0, sizeof ci.desc);
             v.push_back(ci);
@@ -229,10 +220,7 @@ public:
     {
         if (!nimpl || !out || (nimpl != (ULONG)-1 && !impl) || (nreq && nreq != (ULONG)-1 && !req)) return E_INVALIDARG;
         std::vector<GUID> v;
-        Key all(u"CLSID", false);
-        const std::vector<GUID> ids = all.guids();
-        if (all.err) { *out = nullptr; return hr_of(all.err); }
-        for (const GUID &g : ids) if (class_matches(g, nimpl, impl, nreq, req)) v.push_back(g);
+        for (const GUID &g : Key(u"CLSID", false).guids()) if (class_matches(g, nimpl, impl, nreq, req)) v.push_back(g);
         return enum_guids(v, out);
     }
     HRESULT WINAPI IsClassOfCategories(const GUID &clsid, ULONG nimpl, const GUID *impl, ULONG nreq, const GUID *req) override

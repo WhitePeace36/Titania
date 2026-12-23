@@ -308,9 +308,8 @@ static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *co
     HANDLE key;
     if (open && close) {
         std::vector<std::u16string> all;
-        LONG e = open(HKLM_, (const WCHAR *)packages_key, 0, 0x20019 /* KEY_READ */, &key);
-        if (!e) { e = tt_reg_list_keys(key, all); close(key); }
-        if (e && !tt_reg_gone(e)) return e;
+        /* (a key that may not be read: no packages; Windows' answer is not recorded) */
+        if (!open(HKLM_, (const WCHAR *)packages_key, 0, 0x20019 /* KEY_READ */, &key)) { tt_reg_list_keys(key, all); close(key); }
         for (const auto &full : all) {
             const WCHAR *k = (const WCHAR *)full.c_str();
             size_t n = full.size();

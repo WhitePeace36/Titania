@@ -2420,8 +2420,8 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
     std::vector<std::u16string> versions;
     tt_reg_list_keys(hk, versions);
     for (const auto &name : versions) {
-        char a[64]; tt_utf16_to_utf8((const WCHAR *)name.c_str(), -1, a, sizeof a);
-        char *e; unsigned long vma = strtoul(a, &e, 16), vmi;
+        tt::U8 a((const WCHAR *)name.c_str());
+        char *e; unsigned long vma = strtoul(a.c_str(), &e, 16), vmi;
         if (*e != '.') continue;
         vmi = strtoul(e + 1, &e, 16);
         if (*e || vma > 0xFFFF || vmi > 0xFFFF) continue;

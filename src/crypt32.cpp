@@ -2625,7 +2625,7 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     std::vector<std::u16string> keys;
     LONG e = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), base.data(), 0, 0x20019, &k);
     if (!e) { e = tt_reg_list_keys(k, keys); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
-    if (e && !tt_reg_gone(e)) return fail((DWORD)e);
+    if (e && !tt_reg_gone(e)) return fail(5 /* ERROR_ACCESS_DENIED, also at identification level (Win11 26100) */);
     for (auto &n : keys) {
         std::string s = w2u((const WCHAR *)n.c_str()), c = canon_name(s);
         if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(s);

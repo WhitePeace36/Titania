@@ -474,9 +474,8 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
         std::vector<WCHAR> wphys = u2w(sub + "\\PhysicalStores");
         HANDLE hk = nullptr;
         std::vector<std::u16string> names;
-        LONG e = ropen(root, wphys.data(), 0, 0x20019, &hk);
-        if (!e) e = tt_reg_list_keys(hk, names);
-        if (e && !tt_reg_gone(e)) { if (hk) rclose(hk); return fail((DWORD)e); }
+        if (!ropen(root, wphys.data(), 0, 0x20019, &hk)) tt_reg_list_keys(hk, names);
+        /* (a key that may not be read: as if it had none; Windows' answer is not recorded) */
         if (hk) {
             for (auto &n : names) {
                 const WCHAR *nm = (const WCHAR *)n.c_str();
@@ -502,7 +501,7 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
                             if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, (BYTE *)&pid, &cb_sz) == 0 && pid)
                                 r.info.pszOpenStoreProvider = (const char *)(uintptr_t)pid;
                         } else if (t == 1 && cb_sz >= 2) {
-                            std::vector<WCHAR> wbuf(cb_sz / 2 + 1, 0);
+                            std::vector<WCHAR> wbuf(cb_sz / 2 + 2, 0);   /* (cb_sz may be odd) */
                             if (rquery(sk, (const WCHAR *)u"OpenStoreProvider", nullptr, &t, (BYTE *)wbuf.data(), &cb_sz) == 0)
                                 r.prov_str = w2u(wbuf.data());
                         }
