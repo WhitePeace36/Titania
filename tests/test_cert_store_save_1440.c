@@ -239,6 +239,39 @@ static BOOL add_sip(GUID *g, const WCHAR *dll)
     SIP_ADD_NEWPROVIDER p = { sizeof p, g, (WCHAR *)dll, NULL, f, f, f, f, f, f };
     return CryptSIPAddProvider(&p);
 }
+/* a key that another thread makes while a registration that then fails is under way is not ours to remove. The other key is
+ * volatile, so the registration cannot go on below it; it is deep, which leaves the time for the two to meet */
+#define FUNCTION_KEYS L"Software\\Microsoft\\Cryptography\\OID\\EncodingType 1\\TT1440"
+static volatile LONG rival_stop, rival_lost, rival_made, tries;
+static DWORD WINAPI rival(void *arg)
+{
+    (void)arg;
+    while (!rival_stop) {
+        HKEY k; DWORD disp;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, FUNCTION_KEYS, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, &disp)) continue;
+        if (disp == REG_CREATED_NEW_KEY) {
+            rival_made++;
+            for (LONG t = tries; tries - t < 2 && !rival_stop;) YieldProcessor();   /* the registration that met it has failed */
+            if (RegSetValueExW(k, L"theirs", 0, REG_SZ, (const BYTE *)L"x", 4)) rival_lost++;
+            RegDeleteKeyW(HKEY_LOCAL_MACHINE, FUNCTION_KEYS);
+        }
+        RegCloseKey(k);
+        for (volatile int i = 0; i < 20000; i++) {}   /* it is gone for a moment */
+    }
+    return 0;
+}
+static void test_rival(void)
+{
+    char oid[2 * 120 + 1] = "";
+    for (int i = 0; i < 120; i++) strcat(oid, i ? "\\1" : "1");
+    HANDLE th = CreateThread(NULL, 0, rival, NULL, 0, NULL);
+    for (DWORD end = GetTickCount() + 1000; (int)(GetTickCount() - end) < 0; tries++)
+        if (CryptRegisterOIDFunction(X509_ASN_ENCODING, "TT1440", oid, L"tt.dll", NULL)) RegDeleteTreeW(HKEY_LOCAL_MACHINE, FUNCTION_KEYS);
+    rival_stop = 1;
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    if (rival_lost || !rival_made) { printf("FAIL: %ld of %ld keys of another thread removed\n", rival_lost, rival_made); fails++; }
+}
 static void test_half_providers(void)
 {
     GUID one = { 0x14400000, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 1 } }, two = one;
@@ -346,7 +379,8 @@ static void test_full(void)
     if (m) CertFreeCertificateContext(m);
     CertCloseStore(my2, 0);
 
-    /* other registry stores: the registry says that it could not save */
+    /* other registry stores: the registry says that it could not save (needs w1440-fix-registry-save, which makes
+     * RegSetValueEx tell; before it these three and "P", "Q" and the last line below fail) */
     CHECK(RegSetValueExW(k, L"big", 0, REG_BINARY, (const BYTE *)big, sizeof big) == ERROR_DISK_FULL);
     FAILS(add(reg, b, CERT_STORE_ADD_NEW), ERROR_DISK_FULL);
     CHECK(count(reg) == 1);
@@ -417,7 +451,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(mode, "full")) test_full();
     else if (!strcmp(mode, "links")) test_links();
-    else { test_registry_store(); test_file_store(); test_add_race(); test_half_providers(); test_registrations(); }
+    else { test_registry_store(); test_file_store(); test_add_race(); test_half_providers(); test_rival(); test_registrations(); }
     if (fails) { printf("%s: %d failed\n", mode, fails); return 1; }
     printf("%s OK\n", mode);
     return 0;

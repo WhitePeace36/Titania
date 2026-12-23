@@ -9025,6 +9025,7 @@ src/seh_asm.S                  ^test_cryptmsg_threads_1440\b
 tests/test_cryptmsg_threads_1440.c ^test_cryptmsg_threads_1440\b
 src/crypt_sip.cpp             ^test_cert_store_save_1440\b
 src/util/reg_set.h            ^test_cert_store_save_1440\b
+src/util/as_process.h         ^test_distrust_unreadable_1440\b
 src/crypt32.cpp               ^test_distrust_unreadable_1440\b
 src/crypt_chain.cpp           ^test_distrust_unreadable_1440\b
 src/schannel.cpp              ^test_distrust_unreadable_1440\b

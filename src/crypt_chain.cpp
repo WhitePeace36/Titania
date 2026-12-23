@@ -103,6 +103,7 @@ void engine_release(engine *e)
 /* a root's restrictions and the distrusted certificates must be known, or nothing can be called trusted */
 DWORD engine_load_error(const engine *e)
 {
+    store_load_error(e->world); store_load_error(e->peers);   /* (read again if need be; without them a chain is only less trusted) */
     DWORD err = store_load_error(e->disallowed);
     return err ? err : store_load_error(e->roots);
 }
@@ -132,7 +133,6 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
     engine *e = default_engines[id];
     if (!e) {
         e = make_engine(id != 0, nullptr);
-        if (engine_load_error(e)) return e;   /* the caller's alone: the next one reads the stores again */
         e->permanent = true;
         __atomic_store_n(&default_engines[id], e, __ATOMIC_RELEASE);
     }
@@ -1284,6 +1284,17 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
     if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: %u elements, error %#x info %#x\n", h->simple.cElement, h->ctx.TrustStatus.dwErrorStatus, h->ctx.TrustStatus.dwInfoStatus);
     return TRUE;
 }
+/* unreadable stores: every certificate may be in them */
+static WINAPI BOOL tt_I_CertChainEngineIsDisallowedCertificate(void *eng, const CERT_CONTEXT *cert)
+{
+    if (!cert_is(cert)) return FALSE;
+    DWORD err = 0;
+    engine *e = get_engine(eng, false, &err);
+    if (!e) return fail(err);
+    BOOL bad = store_load_error(e->disallowed) || store_has_cert(e->disallowed, cert) || ms_disallowed(cert);
+    engine_release(e);
+    return bad;
+}
 static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c)
 {
     if (!c) return;
@@ -1788,7 +1799,7 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
     return ok;
 }
 
-TT_EXPORTS("crypt32", crypt32_chain,
+TT_EXPORTS("crypt32", crypt32_chain, TT_X(I_CertChainEngineIsDisallowedCertificate),
     TT_X(CertCreateCertificateChainEngine), TT_X(CertFreeCertificateChainEngine), TT_X(CertResyncCertificateChainEngine),
     TT_X(CertGetCertificateChain), TT_X(CertFreeCertificateChain), TT_X(CertDuplicateCertificateChain), TT_X(CertVerifyCertificateChainPolicy),
     TT_X(CertFindChainInStore), TT_X(CertVerifyRevocation))

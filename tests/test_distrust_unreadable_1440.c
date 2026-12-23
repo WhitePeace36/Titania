@@ -2,7 +2,9 @@
  * it could not read, so a certificate that the user distrusts was trusted again by the next process once the key had a DACL
  * that denies reading. Now only "not found" means empty: otherwise CertGetCertificateChain fails with the registry's error, and
  * schannel and WinHTTP refuse every certificate. Also: CertControlStore(RESYNC) did nothing on a system store, so a running
- * program never saw what others distrust; WintrustGetRegPolicyFlags wrote the defaults over flags it could not read.
+ * program never saw what others distrust (and it must not replace the contexts that programs hold); a read error stayed for the
+ * life of the process; first use while impersonating at identification level read nothing; WintrustGetRegPolicyFlags wrote the
+ * defaults over flags it could not read; I_CertChainEngineIsDisallowedCertificate never said TRUE.
  *   (no argument)                       makes the certificate and the server, starts the processes that verify
  *   check PORT EXPECTED [KEY EXPECTED]  one of those; EXPECTED: the user's engine, the machine's, TLS, each T trusted,
  *                                       D distrusted, U unreadable, - not looked at; KEY gets its access back in between */
@@ -15,6 +17,8 @@
 #include <wintrust.h>
 #include <sddl.h>
 #include <winhttp.h>
+#include <softpub.h>
+#include <winldap.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -140,8 +144,58 @@ static DWORD winhttp_client(DWORD ignore)   /* 0 or the error */
     return e;
 }
 
+static ULONG ldap_client(void)
+{
+    LDAP *l = ldap_sslinitA((char *)"127.0.0.1", port, 1);
+    ULONG e = ldap_connect(l, NULL);
+    ldap_unbind(l);
+    return e;
+}
+static HRESULT webservices_client(void)   /* (no header for it in every mingw) */
+{
+    HMODULE ws = LoadLibraryA("webservices.dll");
+#define WS(ret, name, ...) ret (WINAPI *name)(__VA_ARGS__) = (ret (WINAPI *)(__VA_ARGS__))(void *)GetProcAddress(ws, #name)
+    WS(HRESULT, WsCreateChannel, ULONG, ULONG, const void *, ULONG, const void *, void **, void *);
+    WS(HRESULT, WsOpenChannel, void *, const void *, const void *, void *);
+    WS(HRESULT, WsCloseChannel, void *, const void *, void *);
+    WS(void, WsFreeChannel, void *);
+    WS(HRESULT, WsCreateMessageForChannel, void *, const void *, ULONG, void **, void *);
+    WS(HRESULT, WsInitializeMessage, void *, ULONG, void *, void *);
+    WS(HRESULT, WsWriteMessageStart, void *, void *, const void *, void *);
+    WS(HRESULT, WsWriteMessageEnd, void *, void *, const void *, void *);
+    WS(void, WsFreeMessage, void *);
+    WCHAR url[64];
+    struct { struct { ULONG length; WCHAR *chars; } url; void *headers, *extensions; ULONG count; void *identity; } to;
+    void *ch = NULL, *msg = NULL;
+    memset(&to, 0, sizeof to);
+    to.url.length = (ULONG)wsprintfW(url, L"https://127.0.0.1:%u/", port); to.url.chars = url;
+    HRESULT hr = WsCreateChannel(16 /* WS_CHANNEL_TYPE_REQUEST */, 0 /* WS_HTTP_CHANNEL_BINDING */, NULL, 0, NULL, &ch, NULL);
+    if (hr == S_OK) hr = WsOpenChannel(ch, &to, NULL, NULL);
+    if (hr == S_OK) hr = WsCreateMessageForChannel(ch, NULL, 0, &msg, NULL);
+    if (hr == S_OK) hr = WsInitializeMessage(msg, 0 /* WS_BLANK_MESSAGE */, NULL, NULL);
+    if (hr == S_OK) hr = WsWriteMessageStart(ch, msg, NULL, NULL);
+    if (hr == S_OK) hr = WsWriteMessageEnd(ch, msg, NULL, NULL);
+    if (msg) WsFreeMessage(msg);
+    if (ch) { WsCloseChannel(ch, NULL, NULL); WsFreeChannel(ch); }
+    return hr;
+}
+
 /* ---- the certificate as this process sees it */
 static PCCERT_CONTEXT subject;
+static LONG verify_trust(void)
+{
+    GUID act = WINTRUST_ACTION_GENERIC_CERT_VERIFY;
+    WINTRUST_CERT_INFO ci = { sizeof ci, L"tt1440", (CERT_CONTEXT *)subject };
+    WINTRUST_DATA wd = { sizeof wd };
+    wd.dwUIChoice = WTD_UI_NONE; wd.dwUnionChoice = WTD_CHOICE_CERT; wd.pCert = &ci;
+    return WinVerifyTrust(NULL, &act, &wd);
+}
+static BOOL disallowed(HCERTCHAINENGINE engine)
+{
+    static BOOL (WINAPI *f)(HCERTCHAINENGINE, PCCERT_CONTEXT);
+    if (!f) f = (BOOL (WINAPI *)(HCERTCHAINENGINE, PCCERT_CONTEXT))(void *)GetProcAddress(GetModuleHandleA("crypt32"), "I_CertChainEngineIsDisallowedCertificate");
+    return f(engine, subject);
+}
 static char chain_state(HCERTCHAINENGINE engine)
 {
     CERT_CHAIN_PARA para = { sizeof para };
@@ -166,7 +220,15 @@ static void check(const char *want)
     CHECK(CertCreateCertificateChainEngine(&cfg, &own));
     expect("an engine of its own", chain_state(own), want[0]);
     CertFreeCertificateChainEngine(own);
-    if (want[2] == '-') return;
+    if (want[2] == '-') return;   /* (a Root store alone) */
+    CHECK(!disallowed(NULL) == (want[0] == 'T') && !disallowed(HCCE_LOCAL_MACHINE) == (want[1] == 'T'));
+    LONG wvt = verify_trust();
+    if (want[0] == 'T' ? wvt : !wvt) { printf("FAIL: WinVerifyTrust: %#lx, %c expected\n", wvt, want[0]); fails++; }
+    ULONG ldap = ldap_client();
+    HRESULT ws = webservices_client();
+    if (want[2] == 'T' ? ldap || ws : !ldap || ws != (HRESULT)0x803D000A /* WS_E_SECURITY_VERIFICATION_FAILURE */) {
+        printf("FAIL: TLS, %c expected: ldap %#lx, webservices %#lx\n", want[2], ldap, ws); fails++;
+    }
     SECURITY_STATUS st = schannel_client();
     DWORD plain = winhttp_client(0), ignoring = winhttp_client(SECURITY_FLAG_IGNORE_UNKNOWN_CA);
     if (want[2] == 'T' ? st || plain || ignoring : st != SEC_E_UNTRUSTED_ROOT || plain != ERROR_WINHTTP_SECURE_FAILURE || ignoring != ERROR_WINHTTP_SECURE_FAILURE) {
@@ -192,6 +254,13 @@ static int run(const char *args)   /* another process of this program */
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return (int)code;
 }
+static void part(int line, const char *name, const char *args)   /* a test that needs a process of its own */
+{
+    char a[100];
+    snprintf(a, sizeof a, "%s %u %s", name, port, args);
+    if (run(a)) { printf("FAIL line %d: %s\n", line, a); fails++; }
+}
+#define PART(name, args) part(__LINE__, name, args)
 static void verify(int line, const char *what, const char *args)
 {
     char a[500];
@@ -200,12 +269,99 @@ static void verify(int line, const char *what, const char *args)
 }
 #define VERIFY(what, args) verify(__LINE__, what, args)
 
-/* ---- another process distrusts the certificate while this one runs: seen after CertControlStore(RESYNC), and while a thread goes
- * on with that there is no moment in which it is trusted */
+/* ---- CertControlStore(RESYNC): another process changed the store while this one runs */
+static BOOL resync(HCERTSTORE s) { return CertControlStore(s, 0, CERT_STORE_CTRL_RESYNC, NULL); }
+static PCCERT_CONTEXT variant(int i)   /* the same certificate with another serial number */
+{
+    static const BYTE v3[] = { 0xA0, 3, 2, 1, 2, 2 };   /* [0] { INTEGER 2 }, then the serial number */
+    DWORD n = subject->cbCertEncoded, k = 0;
+    BYTE *d = malloc(n);
+    memcpy(d, subject->pbCertEncoded, n);
+    while (k + 9 < n && memcmp(d + k, v3, sizeof v3)) k++;
+    d[k + 8] ^= (BYTE)i;
+    PCCERT_CONTEXT c = CertCreateCertificateContext(X509_ASN_ENCODING, d, n);
+    free(d);
+    return c;
+}
+static int variant_of(PCCERT_CONTEXT c) { const CRYPT_INTEGER_BLOB *a = &c->pCertInfo->SerialNumber, *b = &subject->pCertInfo->SerialNumber; return a->pbData[a->cbData - 2] ^ b->pbData[b->cbData - 2]; }
+static void put_variants(const char *name, int from, int to)
+{
+    for (int i = from; i <= to; i++) { PCCERT_CONTEXT c = variant(i); CHECK(c && put(CU, name, c)); CertFreeCertificateContext(c); }
+}
+static int count(HCERTSTORE s) { int n = 0; for (PCCERT_CONTEXT c = NULL; (c = CertEnumCertificatesInStore(s, c));) n++; return n; }
+static PCCERT_CONTEXT find(HCERTSTORE s, int i)
+{
+    PCCERT_CONTEXT v = variant(i), c = CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, v, NULL);
+    CertFreeCertificateContext(v);
+    return c;
+}
+static BOOL set_name(PCCERT_CONTEXT c, DWORD id, DWORD flags, const WCHAR *name)
+{
+    CRYPT_DATA_BLOB b = { (DWORD)(lstrlenW(name) + 1) * 2, (BYTE *)name };
+    return CertSetCertificateContextProperty(c, id, flags, &b);
+}
+static BOOL name_is(PCCERT_CONTEXT c, DWORD id, const WCHAR *want)
+{
+    WCHAR b[64] = L""; DWORD n = sizeof b;
+    return c && CertGetCertificateContextProperty(c, id, b, &n) && !lstrcmpW(b, want);
+}
+static void other_changes(void)   /* the other process: 2 gets another name, 5 goes, 7 comes */
+{
+    HCERTSTORE s = open_store(CU, "TT1440");
+    CHECK(set_name(find(s, 2), CERT_FRIENDLY_NAME_PROP_ID, 0, L"theirs") && CertDeleteCertificateFromStore(find(s, 5)));
+    put_variants("TT1440", 7, 7);
+    CertCloseStore(s, 0);
+}
+/* what is still in the store stays the same object: programs hold it */
+static void test_merge(void)
+{
+    CHECK(find_subject());
+    put_variants("TT1440", 1, 6);
+    HCERTSTORE s = open_store(CU, "TT1440"), other = open_store(CU, "TT1440"), rt = open_store(LM, "Root");
+    unsigned seen = 0; int n = 0;
+    for (PCCERT_CONTEXT c = NULL; (c = CertEnumCertificatesInStore(s, c)); n++) {
+        seen |= 1u << (variant_of(c) & 31);
+        if (n == 1) CHECK(resync(other));
+    }
+    CHECK(n == 6 && seen == 0x7E);
+
+    PCCERT_CONTEXT two = find(s, 2), three = find(s, 3), four = find(s, 4), five = find(s, 5), c;
+    CERT_KEY_CONTEXT kc = { sizeof kc, { 0x1440 }, AT_SIGNATURE }, got = { sizeof got }; DWORD gl = sizeof got;
+    CHECK(CertSetCertificateContextProperty(four, CERT_KEY_CONTEXT_PROP_ID, CERT_STORE_NO_CRYPT_RELEASE_FLAG, &kc));
+    CHECK(set_name(two, CERT_DESCRIPTION_PROP_ID, CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG, L"mine alone"));
+    CHECK(run("changes") == 0 && count(s) == 6 && resync(s));
+    CHECK(count(s) == 6 && !find(s, 5) && find(s, 7));
+    CHECK(name_is(two, CERT_FRIENDLY_NAME_PROP_ID, L"theirs") && name_is(two, CERT_DESCRIPTION_PROP_ID, L"mine alone"));
+    CHECK(CertGetCertificateContextProperty(four, CERT_KEY_CONTEXT_PROP_ID, &got, &gl) && got.hCryptProv == 0x1440 && got.dwKeySpec == AT_SIGNATURE);
+    CHECK(set_name(three, CERT_FRIENDLY_NAME_PROP_ID, 0, L"new") && name_is(find(other, 3), CERT_FRIENDLY_NAME_PROP_ID, L"new"));
+    CHECK(CertDeleteCertificateFromStore(CertDuplicateCertificateContext(three)) && !find(other, 3) && count(other) == 5);
+    CHECK(resync(s) && !find(other, 3) && count(other) == 5);
+    CHECK(five->cbCertEncoded == subject->cbCertEncoded);   /* (still ours) */
+
+    /* a root that is removed is not trusted any more */
+    c = CertFindCertificateInStore(rt, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, subject, NULL);
+    CHECK(c && chain_state(NULL) == 'T' && resync(rt));
+    CHECK(CertDeleteCertificateFromStore(c) && chain_state(NULL) == '?');
+    CHECK(put(LM, "Root", subject) && chain_state(NULL) == 'T');
+
+    /* the user's own certificates are files: a directory that cannot be read does not empty the store */
+    char dir[MAX_PATH], away[MAX_PATH];
+    HCERTSTORE my = open_store(CU, "MY");
+    ExpandEnvironmentStringsA("%APPDATA%\\Microsoft\\SystemCertificates\\My\\Certificates", dir, sizeof dir);
+    snprintf(away, sizeof away, "%s.away", dir);
+    CHECK(count(my) == 1 && MoveFileA(dir, away));
+    CloseHandle(CreateFileA(dir, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL));
+    CHECK(!resync(my) && count(my) == 1);
+    CHECK(DeleteFileA(dir) && MoveFileA(away, dir) && resync(my) && count(my) == 1);
+    CertCloseStore(my, 0);
+    CertCloseStore(s, 0); CertCloseStore(other, 0); CertCloseStore(rt, 0);
+    RegDeleteTreeA(HKEY_CURRENT_USER, STORES "TT1440");
+}
+/* seen after RESYNC, and while a thread goes on with that there is no moment in which it is trusted */
 static volatile LONG stop;
 static DWORD WINAPI resyncer(void *store)
 {
-    while (!stop) CertControlStore(store, 0, CERT_STORE_CTRL_RESYNC, NULL);
+    while (!stop) resync(store);
     return 0;
 }
 static void test_resync(void)
@@ -213,8 +369,9 @@ static void test_resync(void)
     HCERTSTORE dis = open_store(CU, "Disallowed");
     CHECK(find_subject() && chain_state(NULL) == 'T');
     CHECK(run("distrust 0") == 0);
-    CHECK(CertControlStore(dis, 0, CERT_STORE_CTRL_RESYNC, NULL));
+    CHECK(resync(dis));
     CHECK(chain_state(NULL) == 'D');
+    put_variants("Disallowed", 1, 40);
     HANDLE th = CreateThread(NULL, 0, resyncer, dis, 0, NULL);
     int trusted = 0;
     for (DWORD end = GetTickCount() + 400; (int)(GetTickCount() - end) < 0;) trusted += chain_state(NULL) != 'D';
@@ -222,6 +379,49 @@ static void test_resync(void)
     CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
     CHECK(!trusted);
     CloseHandle(th); CertCloseStore(dis, 0);
+}
+/* ---- the store cannot be read for a moment only: what was opened before or in it recovers. The certificate is distrusted */
+static void test_passing_error(void)
+{
+#define CERTS "CU\\Disallowed\\Certificates"
+    CERT_CHAIN_ENGINE_CONFIG cfg = { sizeof cfg };
+    HCERTCHAINENGINE before, within;
+    HCERTSTORE dis = open_store(CU, "Disallowed");
+    CHECK(find_subject() && CertCreateCertificateChainEngine(&cfg, &before));
+    check("DTD");
+    CHECK(set_access(CERTS, DENIED));
+    CHECK(!resync(dis) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(CertCreateCertificateChainEngine(&cfg, &within));
+    CHECK(chain_state(before) == 'U' && chain_state(within) == 'U');
+    check("UTD");
+    CHECK(set_access(CERTS, ALLOWED));
+    CHECK(chain_state(before) == 'D' && chain_state(within) == 'D');
+    check("DTD");
+    CHECK(resync(dis));
+    CertFreeCertificateChainEngine(before); CertFreeCertificateChainEngine(within); CertCloseStore(dis, 0);
+}
+/* the same, when the store cannot even be opened and nothing was before */
+static void test_passing_error_open(void)
+{
+    CERT_CHAIN_ENGINE_CONFIG cfg = { sizeof cfg };
+    HCERTCHAINENGINE within;
+    CHECK(find_subject() && set_access("CU\\Disallowed", DENIED));
+    CHECK(CertCreateCertificateChainEngine(&cfg, &within));
+    CHECK(chain_state(within) == 'U' && chain_state(NULL) == 'U');
+    CHECK(set_access("CU\\Disallowed", ALLOWED));
+    CHECK(chain_state(within) == 'D' && chain_state(NULL) == 'D');
+    CertFreeCertificateChainEngine(within);
+}
+/* ---- the lists are the process's: the first use is by a thread whose token may read nothing. Its token stays */
+static void test_impersonating(SECURITY_IMPERSONATION_LEVEL level, const char *want)
+{
+    HKEY k; HANDLE t;
+    CHECK(find_subject() && ImpersonateSelf(level));
+    check(want);
+    LONG e = RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_READ, &k);
+    CHECK(e == (level == SecurityAnonymous ? ERROR_CANT_OPEN_ANONYMOUS : ERROR_BAD_IMPERSONATION_LEVEL));
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) == (level != SecurityAnonymous));
+    CHECK(RevertToSelf());
 }
 
 static PCCERT_CONTEXT make_cert(void)
@@ -258,6 +458,12 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "distrust")) return !find_subject() || !put(CU, "Disallowed", subject);
     if (argc > 1 && !strcmp(argv[1], "resync")) { test_resync(); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "merge")) { test_merge(); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "changes")) { CHECK(find_subject()); other_changes(); return fails; }
+    if (argc > 2) port = (WORD)atoi(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "passing")) { test_passing_error(); return fails; }
+    if (argc > 2 && !strcmp(argv[1], "passing-open")) { test_passing_error_open(); return fails; }
+    if (argc > 4 && !strcmp(argv[1], "impersonating")) { test_impersonating((SECURITY_IMPERSONATION_LEVEL)atoi(argv[3]), argv[4]); return fails; }
 
     PCCERT_CONTEXT c = make_cert();
     struct sockaddr_in a = { AF_INET }; int al = sizeof a;
@@ -275,8 +481,14 @@ int main(int argc, char **argv)
     CHECK(put(CU, "MY", c) && put(LM, "Root", c));
     RegDeleteTreeA(HKEY_CURRENT_USER, STORES "Disallowed"); RegDeleteTreeA(HKEY_LOCAL_MACHINE, STORES "Disallowed");
     VERIFY("no Disallowed store", "TTT");
-    CHECK(run("resync") == 0);
+    PART("impersonating", "1 TTT");   /* SecurityIdentification */
+    PART("impersonating", "0 TTT");   /* SecurityAnonymous */
+    PART("merge", "");
+    PART("resync", "");
     VERIFY("distrusted by the user", "DTD");
+    PART("impersonating", "1 DTD");
+    PART("passing", "");
+    PART("passing-open", "");
     CHECK(set_access("CU\\Disallowed", DENIED));
     VERIFY("the store cannot be read", "UTD");
     VERIFY("the store cannot be read, then it can", "UTD CU\\Disallowed DTD");

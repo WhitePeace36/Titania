@@ -508,6 +508,22 @@ void *put_sid(out_buf &o, const sid_buf &s)
 
 /* ------------------------------------------------------------------ tokens */
 
+/* util/as_process.h: the token (with its reference) that t impersonates with is set aside, and comes back unless t
+ * got another one meanwhile */
+void *tt_impersonation_suspend(tt_thread *t)
+{
+    tt::ScopedLock l(imp_lock);
+    return __atomic_exchange_n(&t->imp_token, (void *)nullptr, __ATOMIC_ACQ_REL);
+}
+void tt_impersonation_resume(tt_thread *t, void *k)
+{
+    {
+        tt::ScopedLock l(imp_lock);
+        if (!t->imp_token) { __atomic_store_n(&t->imp_token, k, __ATOMIC_RELEASE); return; }
+    }
+    token_unref((token *)k);
+}
+
 /* a thread ends: its impersonation token goes (sync.cpp tt_thread_finished) */
 void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_token(t, nullptr); }
 /* effective user name for GetUserNameA/W (respects impersonated NT AUTHORITY service accounts) */

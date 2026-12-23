@@ -20,6 +20,7 @@
  */
 #include "crypt_int.h"
 #include "ms_roots.h"
+#include "util/as_process.h"
 #include "util/ascii.h"
 #include "util/rwlock.h"
 #include <openssl/pem.h>
@@ -67,7 +68,7 @@ struct cdata {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 };
 struct context;
-struct prop { DWORD id; std::vector<BYTE> v; };
+struct prop { DWORD id; std::vector<BYTE> v; bool local = false; /* set on the context alone, not saved */ };
 /* properties, shared by a context and its links */
 struct cprops {
     LONG refs = 1;
@@ -133,6 +134,7 @@ struct store {
     bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
     DWORD load_err = 0;                    /* why something in it could not be read (store_load_error) */
+    std::string sys_name; DWORD sys_loc = 0;   /* a system store: what its collection was opened as */
     std::vector<prop> props;               /* CertSetStoreProperty */
     store()
     {
@@ -1003,18 +1005,25 @@ void load_element(store *s, ctype t, const BYTE *blob, size_t size, const std::s
         if (pr.id == 3 && tt_ascii_strcasecmp(hex_upper(pr.v.data(), pr.v.size()).c_str(), key_hex.c_str()) != 0) { data_release(d); return; }
     add_loaded(s, d, props);
 }
-void reg_load(store *s)
+void reg_load(store *s)   /* a store that nobody else sees yet */
 {
     /* only what is not there may count as missing: a distrust list that cannot be read is not an empty one */
     DWORD bad = 0;
     auto failed = [&](DWORD e) { if (e && e != ERROR_FILE_NOT_FOUND && e != 1018 /* ERROR_KEY_DELETED */ && !bad) bad = e; return e != 0; };
     std::vector<std::string> from_files;   /* uppercase SHA-1s: a leftover registry copy of one is not loaded twice */
-    if (!s->cert_dir.empty())
-        if (DIR *dir = opendir(s->cert_dir.c_str())) {
+    if (!s->cert_dir.empty()) {
+        DIR *dir = opendir(s->cert_dir.c_str());
+        if (!dir && errno != ENOENT) failed(save_err(errno));
+        if (dir) {
             while (dirent *e = readdir(dir)) {
                 std::vector<BYTE> blob;
                 /* regular files only: a FIFO must not hang the open, nor a link pull in a file from elsewhere */
-                if (!is_sha1_name(e->d_name) || !read_unix(s->cert_dir + "/" + e->d_name, blob, true)) continue;
+                if (!is_sha1_name(e->d_name)) continue;
+                errno = 0;
+                if (!read_unix(s->cert_dir + "/" + e->d_name, blob, true)) {
+                    if (errno && errno != ENOENT && errno != ELOOP && errno != ENXIO) failed(save_err(errno));
+                    continue;
+                }
                 load_element(s, CT_CERT, blob.data(), blob.size(), e->d_name);
                 std::string u = e->d_name;
                 for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
@@ -1022,6 +1031,7 @@ void reg_load(store *s)
             }
             closedir(dir);
         }
+    }
     for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) {
         DWORD e;
         HANDLE sub = reg_child(s->hkey, reg_sub(t), false, &e);
@@ -1049,7 +1059,75 @@ void reg_load(store *s)
         }
         api<reg_close_t>("advapi32", "RegCloseKey")(sub);
     }
-    __atomic_store_n(&s->load_err, bad, __ATOMIC_RELEASE);
+    s->load_err = bad;
+}
+/* the saved properties take the place of the old ones; hashes (kept as they are asked for) and what was set on the context
+ * alone stay. True when something changed */
+bool take_props(cprops *p, const std::vector<prop> &saved)
+{
+    tt::ScopedLock l(p->lock);
+    auto in = [](const std::vector<prop> &v, DWORD id) { return std::find_if(v.begin(), v.end(), [&](const prop &x) { return x.id == id; }); };
+    bool changed = std::erase_if(p->list, [&](const prop &x) { return !x.local && !is_hash_prop(x.id) && in(saved, x.id) == saved.end(); }) != 0;
+    for (const prop &x : saved) {
+        auto it = in(p->list, x.id);
+        if (it == p->list.end()) p->list.push_back(x);
+        else if (!it->local && it->v != x.v) p->list[(size_t)(it - p->list.begin())].v = x.v;
+        else continue;
+        changed = true;
+    }
+    return changed;
+}
+/* reads a registry store again. A context whose element is still there stays the same object at its place: programs hold
+ * it, change it and enumerate from it. After a read error none goes: it may be a distrusted certificate */
+DWORD reg_refresh(store *s)
+{
+    store *now = new store();
+    now->kind = SK_REG; now->hkey = s->hkey; now->cert_dir = s->cert_dir;
+    std::vector<context *> to_free, reindex;
+    bool changed;
+    DWORD err;
+    {
+        change_guard g(s);
+        reg_load(now);
+        err = now->load_err;
+        tt::ScopedLock l(s->lock);
+        changed = s->load_err != err;
+        std::unordered_map<Sha1Key, std::vector<context *>, Sha1Hash> olds;
+        auto key = [](context *c) { Sha1Key k; memcpy(k.b, data_sha1(c->d), 20); return k; };
+        for (context *c : s->items) olds[key(c)].push_back(c);
+        for (context *n : now->items) {
+            cert_idx_erase_locked(now, n);
+            auto &twins = olds[key(n)];
+            auto it = std::find_if(twins.begin(), twins.end(), [&](context *o) { return o->d->type == n->d->type && o->d->der == n->d->der; });
+            if (it == twins.end()) {
+                n->st = s; n->seq = s->next_seq++;
+                s->items.push_back(n);
+                cert_idx_insert_locked(s, n);
+                changed = true;
+                continue;
+            }
+            if (take_props((*it)->p, n->p->list)) { reindex.push_back(ctx_addref(*it)); changed = true; }
+            twins.erase(it);
+            to_free.push_back(n);
+        }
+        now->items.clear();
+        if (!err) {
+            for (auto &e : olds) for (context *c : e.second) {
+                cert_idx_erase_locked(s, c);
+                c->in_store = false;
+                if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
+                changed = true;
+            }
+            std::erase_if(s->items, [](context *c) { return !c->in_store; });
+        }
+        __atomic_store_n(&s->load_err, err, __ATOMIC_RELEASE);
+    }
+    now->hkey = nullptr;
+    store_release(now);
+    for (context *c : to_free) ctx_free(c);
+    for (context *c : reindex) { cert_idx_reindex_props(c->p); ctx_release(c); }
+    if (changed) store_changed(s);
+    return err;
 }
 store *reg_store(HANDLE key, DWORD flags, DWORD *err, const std::string &cert_dir = std::string())
 {
@@ -1402,15 +1480,19 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
     char key[16]; snprintf(key, sizeof key, "%u|", (unsigned)loc);
     std::string k = key + canon_name(name);
     for (auto &c : k) c = (char)tt_ascii_tolower((unsigned char)c);
+    store *hit = nullptr;
     {
         tt::ScopedRdLock l(phys_lock);
         if (phys_cache)
-            for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); return e.second; }
+            for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); hit = e.second; break; }
+    }
+    if (hit) {
+        if (__atomic_load_n(&hit->load_err, __ATOMIC_ACQUIRE)) reg_refresh(hit);   /* the reason may be gone */
+        return hit;
     }
     /* writable when the key can be opened so; created unless only existing ones are wanted (off-lock I/O) */
     store *s = physical_store(loc, name, flags & ~OPEN_READONLY, err);
     if (!s) return physical_store(loc, name, OPEN_READONLY | OPEN_EXISTING, err);   /* read-only access: not shared */
-    if (s->load_err) return s;   /* not shared either: the next open reads it again */
     store *winner = nullptr;
     {
         tt::ScopedWrLock l(phys_lock);
@@ -1466,6 +1548,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
     store *coll = collection_new();
     coll->flags = flags;
     coll->readonly = (flags & OPEN_READONLY) != 0;
+    coll->sys_name = name; coll->sys_loc = loc;
     bool any = false;
     DWORD e = 0;
     auto add = [&](DWORD l, bool primary) {
@@ -1712,39 +1795,19 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     if (!s) return fail(ERROR_INVALID_HANDLE);
     if (s->kind == SK_COLLECTION && (ctrl == 1 || ctrl == 3)) {   /* every system store is one */
         std::vector<store *> subs;
+        if (ctrl == 1) cr::store_load_error(s.get());   /* what could not be opened may be there now */
         { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
         BOOL ok = TRUE; DWORD err = 0;
         for (store *sub : subs) {
             if (!tt_CertControlStore(sub, flags, ctrl, para) && ok) { ok = FALSE; err = tt_get_last_error(); }   /* the others all the same */
             store_release(sub);
         }
-        if (!ok) return fail(err);
-        return TRUE;
+        if (ok && ctrl == 1 && (err = __atomic_load_n(&s->load_err, __ATOMIC_ACQUIRE))) ok = FALSE;
+        return ok || fail(err);
     }
     switch (ctrl) {
     case 1: /* CERT_STORE_CTRL_RESYNC */
-        if (s->kind == SK_REG) {
-            {
-                change_guard g(s.get());
-                size_t old;
-                { tt::ScopedLock l(s->lock); old = s->items.size(); }
-                reg_load(s.get());   /* before the old ones go: no moment in which nothing is distrusted */
-                std::vector<context *> to_free;
-                {
-                    tt::ScopedLock l(s->lock);
-                    for (size_t i = 0; i < old; i++) {
-                        context *c = s->items[i];
-                        cert_idx_erase_locked(s.get(), c);
-                        c->in_store = false;
-                        if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
-                    }
-                    s->items.erase(s->items.begin(), s->items.begin() + (ptrdiff_t)old);
-                }
-                for (context *c : to_free) ctx_free(c);
-            }
-            trust_changed();
-            if (s->tls_trust) tls_trust_changed();
-        }
+        if (s->kind == SK_REG) if (DWORD err = reg_refresh(s.get())) return fail(err);
         return TRUE;
     case 2: case 4: case 5: return TRUE;   /* NOTIFY_CHANGE, AUTO_RESYNC, CANCEL_NOTIFY */
     case 3: /* COMMIT */
@@ -2431,6 +2494,7 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         }
         tt::ScopedLock l(p->lock);
         apply(p->list);
+        for (auto &x : p->list) if (saved) x.local = false; else if (x.id == id) x.local = t->st && t->st->kind == SK_REG;
         if (saved) { prop_set(p->list, 3, data_sha1(t->d), 20); rehash = true; }   /* as reg_write saved it */
         if (id == 6 && data && p->has_key_ctx) p->key_spec = spec;
     }
@@ -2576,16 +2640,33 @@ X509 *cert_x509(const CERT_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d
 X509_CRL *crl_x509(const CRL_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->crl : nullptr; }
 void *store_new_memory() { return store_grant_handle(new store()); }
 bool store_add_der(void *s, const BYTE *der, size_t n) { return tt_CertAddEncodedCertificateToStore(s, 1, der, (DWORD)n, ADD_USE_EXISTING, nullptr); }
-void *system_store_open(const char *name) { DWORD e; return store_grant_handle(system_store(LOC_CU, name, OPEN_READONLY, &e)); }
-void *system_store_open_loc(const char *name, bool machine) { DWORD e; return store_grant_handle(system_store(machine ? LOC_LM : LOC_CU, name, OPEN_READONLY, &e)); }
+void *system_store_open(const char *name) { tt::AsProcess self; DWORD e; return store_grant_handle(system_store(LOC_CU, name, OPEN_READONLY, &e)); }
+void *system_store_open_loc(const char *name, bool machine) { tt::AsProcess self; DWORD e; return store_grant_handle(system_store(machine ? LOC_LM : LOC_CU, name, OPEN_READONLY, &e)); }
+/* what failed is tried again: a passing error must not decide until the process ends */
 DWORD store_load_error(void *h)
 {
     store_ref s = as_store(h);
     if (!s) return 0;
-    if (s->load_err) return s->load_err;
-    tt::ScopedLock l(s->lock);
-    for (auto &x : s->sibs) if (DWORD e = __atomic_load_n(&x.s->load_err, __ATOMIC_ACQUIRE)) return e;
-    return 0;
+    DWORD err = __atomic_load_n(&s->load_err, __ATOMIC_ACQUIRE);
+    tt::AsProcess self;
+    if (s->kind != SK_COLLECTION) return err ? reg_refresh(s.get()) : 0;
+    if (err) {   /* a physical store could not be opened */
+        DWORD e;
+        if (store *now = system_store(s->sys_loc, s->sys_name, s->flags, &e)) {
+            for (auto &sb : now->sibs) coll_add(s.get(), sb.s, sb.flags, sb.prio);
+            err = now->load_err;
+            __atomic_store_n(&s->load_err, err, __ATOMIC_RELEASE);
+            store_release(now);
+        }
+    }
+    std::vector<store *> subs;
+    { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
+    for (store *sub : subs) {
+        DWORD e = store_load_error(sub);
+        if (!err) err = e;
+        store_release(sub);
+    }
+    return err;
 }
 std::vector<const CERT_CONTEXT *> store_certs(void *h)
 {
@@ -2639,6 +2720,7 @@ const CERT_CONTEXT *store_find_cert(void *h, const CERT_CONTEXT *c)
  * stores), unlike the host's CA bundle and AuthRoot, which stand for the roots Windows ships */
 bool root_in_user_store(const CERT_CONTEXT *c)
 {
+    tt::AsProcess self;
     for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP, LOC_LM_ENT }) {
         DWORD e;
         store *p = physical_shared(loc, "Root", OPEN_EXISTING, &e);
@@ -2738,6 +2820,7 @@ void tls_trust_ensure()
         tt::ScopedLock l(tc.lock);
         if (tc.scan_gen == cur && !tls_distrust_unreadable.load(std::memory_order_acquire)) return;
     }
+    tt::AsProcess self;   /* the lists are the process's, whomever the thread impersonates */
     unsigned target = tls_raw_generation();
     std::unordered_set<std::string> dis_set;
     std::vector<std::string> dis_ders;

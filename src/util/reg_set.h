@@ -11,7 +11,6 @@ class RegSet {
     struct key { HANDLE root, k; std::vector<value> old; std::vector<std::vector<WCHAR>> made; };
     std::vector<key> keys;
     template <class F> static F api(const char *name) { return (F)tt_builtin_lookup("advapi32", name); }
-    using open_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     using create_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     using query_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     using set_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
@@ -26,16 +25,17 @@ public:
     LONG open(HANDLE root, const std::vector<WCHAR> &path)
     {
         key e = { root, nullptr, {}, {} };
-        for (size_t i = 0; i < path.size(); i++) {   /* every level that is missing is made by us */
+        auto create = api<create_t>("RegCreateKeyExW");
+        for (size_t i = 0; i < path.size(); i++) {   /* level by level: the registry says which of them are ours */
             if (path[i] && path[i] != u'\\') continue;
             std::vector<WCHAR> part(path.begin(), path.begin() + (ptrdiff_t)i);
             part.push_back(0);
             HANDLE k;
-            LONG r = e.made.empty() ? api<open_t>("RegOpenKeyExW")(root, part.data(), 0, 1 /* KEY_QUERY_VALUE */, &k) : 2;
-            if (!r) api<close_t>("RegCloseKey")(k);
-            else if (r == 2 /* ERROR_FILE_NOT_FOUND */) e.made.push_back(part);
+            DWORD disp = 0;
+            if (create(root, part.data(), 0, nullptr, 0, 0x20000 /* READ_CONTROL */, nullptr, &k, &disp)) continue;   /* (the whole path tells) */
+            api<close_t>("RegCloseKey")(k);
+            if (disp == 1 /* REG_CREATED_NEW_KEY */) e.made.push_back(part);
         }
-        auto create = api<create_t>("RegCreateKeyExW");
         LONG r = create(root, path.data(), 0, nullptr, 0, 0x20007 /* KEY_WRITE | KEY_QUERY_VALUE */, nullptr, &e.k, nullptr);
         if (r == 5 /* ERROR_ACCESS_DENIED */) r = create(root, path.data(), 0, nullptr, 0, 0x20006 /* KEY_WRITE: old values unknown */, nullptr, &e.k, nullptr);
         if (!r) keys.push_back(std::move(e));

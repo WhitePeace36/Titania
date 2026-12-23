@@ -2570,12 +2570,6 @@ static WINAPI BOOL tt_CryptUpdateProtectedState(void *sid, const WCHAR *old_pwd,
 }
 
 /* Internal I_Cert*, I_Crypt*, I_PFX*, PFXExportCertStore2 (20) */
-static WINAPI BOOL tt_I_CertChainEngineIsDisallowedCertificate(void *engine, const CERT_CONTEXT *cert)
-{
-    (void)engine;
-    if (!cert || !tt_mem_readable(cert, sizeof *cert)) return FALSE;
-    return FALSE;
-}
 static WINAPI DWORD tt_I_CertDiagControl(DWORD cmd, void *in, DWORD in_len)
 {
     (void)cmd; (void)in; (void)in_len;
@@ -2767,7 +2761,7 @@ TT_EXPORTS("crypt32", crypt32_ext,
     TT_X(CryptExportPublicKeyInfoFromBCryptKeyHandle), TT_X(CryptGetKeyIdentifierProperty),
     TT_X(CryptInstallDefaultContext), TT_X(CryptRetrieveTimeStamp), TT_X(CryptSIPGetSealedDigest),
     TT_X(CryptUninstallDefaultContext), TT_X(CryptUpdateProtectedState), TT_X(CryptVerifyTimeStampSignature),
-    TT_X(I_CertChainEngineIsDisallowedCertificate), TT_X(I_CertDiagControl), TT_X(I_CertFinishSslHandshake),
+    TT_X(I_CertDiagControl), TT_X(I_CertFinishSslHandshake),
     TT_X(I_CertProcessSslHandshake), TT_X(I_CertProtectFunction), TT_X(I_CertSrvProtectFunction),
     TT_X(I_CertSyncStore), TT_X(I_CertWnfEnableFlushCache), TT_X(I_CryptAddSmartCardCertToStore),
     TT_X(I_CryptAllocTlsEx), TT_X(I_CryptDisableLruOfEntries), TT_X(I_CryptEnableLruOfEntries),
