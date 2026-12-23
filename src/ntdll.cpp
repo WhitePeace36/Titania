@@ -3969,8 +3969,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     /* Win11 x64 checks ProcessDebugObjectHandle 4-byte alignment on non-zero length before probing ReturnLength. */
     if (TT_64 && cls == 30 && len > 0 && buf && ((uintptr_t)buf & 3u)) return (NTSTATUS_)0x80000002u;
     /* ReturnLength is probed first, but a 32-bit process's WoW64 refuses the wrong size of the PROCESS_BASIC_INFORMATION
-     * it converts before it (Windows 26100 x86: STATUS_INFO_LENGTH_MISMATCH, also with bad pointers) */
-    if (probe_guest && ret && (TT_64 || cls != 0 || pre != ST_INFO_LENGTH_MISMATCH)) {
+     * it converts before it (Windows 26100 x86: STATUS_INFO_LENGTH_MISMATCH, also with bad pointers), and it looks at the
+     * handle first for ProcessWow64Information and ProcessDebugFlags */
+    if (probe_guest && ret && (TT_64 || (cls != 26 && (cls != 0 || pre != ST_INFO_LENGTH_MISMATCH) && (cls != 31 || pre != ST_INVALID_INFO_CLASS)))) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
     }
@@ -4089,16 +4090,20 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return pre;
     }
     const bool pre_probe_cls = len && cls != 1 && cls != 3 && cls != 27 && cls != 37 && cls != 43 && cls != 47 && cls != 60 && cls != 61 && cls != 64 && cls != 88 && (TT_64 || cls != 30);
-    /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
+    /* Before the handle only the buffer's address counts; its pages are touched after it (sweep130 q1440.qip.class_*.
+     * {null,bad}_handle.buffer_100.returned_*: the handle's status. Bug: the buffer's). */
     if (pre_probe_cls && buf && probe_guest) {
-        NTSTATUS pst = 0;
-        size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
-                         : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
-        if (!tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
+        const uintptr_t a = (uintptr_t)buf, umax = tt_probe_user_max();
+        const size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
+                               : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
+        if (a & (buf_align - 1)) return (NTSTATUS_)0x80000002u;   /* STATUS_DATATYPE_MISALIGNMENT */
+        if (a > umax || len - 1 > umax - a) return ST_ACCESS_VIOLATION;
     }
     /* Win11 x64 writes PROCESS_EXTENDED_BASIC_INFORMATION.Size before ObReferenceObjectByHandle. */
     if (TT_64 && cls == 0 && len == 64u && buf) {
         SIZE_T szf = 64u;
+        NTSTATUS pst = 0;
+        if (probe_guest && !tt_probe_write_range(buf, sizeof szf, &pst)) return (NTSTATUS_)pst;
         memcpy(buf, &szf, sizeof szf);
     }
     /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
@@ -4107,7 +4112,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) {
             if (!TT_64 && ret) {
-                if (cls == 27 || cls == 43 || cls == 60) { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); }
+                /* what was there less WoW64's 8 bytes (sweep130 x86 q1440.qip.class_27.*_handle.*.returned_good; bug: 0 - 8) */
+                if (cls == 27 || cls == 43 || cls == 60) { ULONG w; memcpy(&w, ret, sizeof w); w -= 8u; memcpy(ret, &w, sizeof w); }
                 else if (cls == 7 || cls == 30) { ULONG w = 0xFFFFFFFCu; memcpy(ret, &w, sizeof w); }
             }
             return st;
@@ -4116,7 +4122,18 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, (cls == 7 || cls == 30 || cls == 31 || cls == 34) ? 0x0400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
             return ST_ACCESS_DENIED;
     }
-    if (pre_probe_cls && !buf) return ST_ACCESS_VIOLATION;
+    if (!TT_64 && cls == 26 && ret && probe_guest) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    }
+    if (pre_probe_cls) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (!buf || (probe_guest && !tt_probe_write_range(buf, len, &pst))) {
+            if (!TT_64 && cls == 0) set_rl(24u);   /* WoW64 has the length already */
+            if (!TT_64 && cls == 7 && !buf) set_rl(0xFFFFFFFCu);
+            return (NTSTATUS_)pst;
+        }
+    }
     if (cls == 3 || cls == 37 || cls == 47 || cls == 61 || cls == 88) {
         if (cls == 61 && len < 1u) return ST_INFO_LENGTH_MISMATCH;
         if (len) {
@@ -4306,7 +4323,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
             return ST_INFO_LENGTH_MISMATCH;
         }
-        if (!b) return ST_ACCESS_VIOLATION;
+        if (!b) { if (!TT_64) set_rl(0xFFFFFFFCu); return ST_ACCESS_VIOLATION; }
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
         HANDLE null_h = NULL;
         if (TT_64) memcpy(b, &null_h, sizeof null_h);
@@ -4552,7 +4569,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (ret) memcpy(ret, &total, sizeof total);
             return ST_INFO_LENGTH_MISMATCH;
         }
-        if (!b) return ST_ACCESS_VIOLATION;
+        const bool wow_name = !TT_64 && cls == 27;   /* WoW64 has the length already and refuses a null buffer itself (sweep130 x86) */
+        if (wow_name) set_rl(total);
+        if (!b) return wow_name ? ST_INVALID_PARAMETER : ST_ACCESS_VIOLATION;
         if (probe_guest) {
             NTSTATUS pst = 0;
             if (!tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;

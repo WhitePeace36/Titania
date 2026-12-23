@@ -429,8 +429,35 @@ static void test_group_b_preserved(HMODULE nt)
 
     /* the process and file information calls probe before the handle (golden
      * ntdll.NtQueryInformationProcess.bad_buf_before_handle: 0xC0000005; p7.ntinfo.sip/qif/sif: the length, then the
-     * probe; Titania since 8dcde694); the I/O calls below stay handle-before-probe */
-    CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_ACCESS_VIOLATION);
+     * probe; Titania since 8dcde694); the I/O calls below stay handle-before-probe. A null buffer is no bad one here:
+     * the handle is looked at (sweep130 q1440.qip.class_30.null_handle.buffer_null.returned_good, both architectures) */
+    CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_INVALID_HANDLE);
+    /* the order for every buffer and return length that is good, null or bad (sweep130 q1440.qip.class_*, 252 rows on each
+     * architecture): the return length, the handle, the buffer. Bug: a bad buffer came before the handle. 32-bit: classes
+     * 26 and 31 look at the handle before the return length, 31 knows no handle but a process', 30 does not touch the
+     * buffer without a debugger, and the return length can be written before the buffer is found bad. */
+    {
+        enum { W32 = sizeof(void *) == 4 };
+        static const struct { int cls; ULONG len; } q[] = { { 0, 6 * sizeof(void *) }, { 7, sizeof(void *) }, { 30, sizeof(void *) },
+            { 31, 4 }, { 26, sizeof(void *) }, { 29, 4 }, { 27, 2048 } };
+        static ULONG_PTR qbuf[256];
+        HANDLE const hs[4] = { NULL, (HANDLE)(ULONG_PTR)0xDEAD0, GetCurrentProcess(), CreateEventW(NULL, TRUE, FALSE, NULL) };
+        for (int c = 0; c < 7; c++) for (int h = 0; h < 4; h++) for (int b = 0; b < 3; b++) for (int r = 0; r < 3; r++) {
+            const int cls = q[c].cls;
+            rl = 0x5555;
+            NTSTATUS st = pQIP(hs[h], cls, b == 0 ? NULL : b == 1 ? badp : qbuf, q[c].len, r == 0 ? &rl : r == 1 ? NULL : (ULONG *)badp);
+            NTSTATUS of_handle = W32 && cls == 31 && h != 2 ? ST_INVALID_INFO_CLASS : h == 2 ? ST_SUCCESS : h == 3 ? ST_OBJECT_TYPE_MISMATCH : ST_INVALID_HANDLE;
+            NTSTATUS of_good = cls == 30 ? (NTSTATUS)0xC0000353 /* STATUS_PORT_NOT_SET: no debugger */ : ST_SUCCESS;
+            NTSTATUS of_buffer = b == 2 || (W32 && cls == 30 && b == 1) ? of_good : W32 && cls == 27 && b == 0 ? (NTSTATUS)0xC000000D : ST_ACCESS_VIOLATION;
+            NTSTATUS want = W32 && (cls == 26 || cls == 31) && of_handle ? of_handle : r == 2 ? ST_ACCESS_VIOLATION : of_handle ? of_handle : of_buffer;
+            if (st != want) { CHECK_EQ(st, want); printf("  class %d handle %d buffer %d returned %d\n", cls, h, b, r); }
+            if (!W32 && b != 2) CHECK(rl == 0x5555);
+            if (W32 && r == 0 && h == 2 && b != 2 && (cls == 0 || cls == 27)) CHECK(cls ? rl != 0x5555 : rl == 24);
+            if (W32 && r == 0 && h != 2 && cls == 27) CHECK(rl == 0x5555 - 8);
+            if (W32 && r == 0 && h == 2 && b == 0 && (cls == 7 || cls == 30)) CHECK(rl == 0xFFFFFFFC);
+        }
+        CloseHandle(hs[3]);
+    }
     /* x86: 48 is no PROCESS_BASIC_INFORMATION size, WoW64 says so first; x64: its size, the pointers are probed */
     CHECK_EQ(pQIP(badh, 0, badp, 48, (ULONG *)badp), sizeof(void *) == 8 ? ST_ACCESS_VIOLATION : ST_INFO_LENGTH_MISMATCH);
     CHECK_EQ(pSIP(badh, 31, badp, 4), ST_ACCESS_VIOLATION);
