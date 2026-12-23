@@ -1282,7 +1282,8 @@ static bool wsock32_mswsock_name(const char *n)
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
 }
-static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz);
+struct eat_fwd_range;
+static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz, const eat_fwd_range *own = nullptr);
 /* what wsock32 has of ws2_32: its forwarders and four functions of its own */
 static bool wsock32_ws2_name(const char *n)
 {
@@ -2186,16 +2187,16 @@ static void for_each_ord_forwarder(const char *lname, F &&fn)
         fn(eat_fwd_ord[i].ord, eat_fwd_ord[i].fwd);
 }
 /* the forwarders of the named table: what a DLL only forwards needs no entry in its export tables */
-template <class F>
-static void for_each_named_forwarder(const char *lname, F &&fn)
+struct eat_fwd_range { size_t lo, hi; };
+static eat_fwd_range eat_fwd_of(const char *lname)
 {
     size_t lo = 0, hi = sizeof eat_fwd_named / sizeof *eat_fwd_named;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         if (strcmp(eat_fwd_named[mid].dll, lname) < 0) lo = mid + 1; else hi = mid;
     }
-    for (size_t i = lo; i < sizeof eat_fwd_named / sizeof *eat_fwd_named && !strcmp(eat_fwd_named[i].dll, lname); i++)
-        fn(eat_fwd_named[i].name);
+    for (hi = lo; hi < sizeof eat_fwd_named / sizeof *eat_fwd_named && !strcmp(eat_fwd_named[hi].dll, lname);) hi++;
+    return { lo, hi };
 }
 static const struct { const char *sym, *fwd; } user32_fwds[] = {
     { "DefWindowProcA", "NTDLL.NtdllDefWindowProc_A" },
@@ -2203,7 +2204,8 @@ static const struct { const char *sym, *fwd; } user32_fwds[] = {
     { "DefDlgProcA",    "NTDLL.NtdllDialogWndProc_A" },
     { "DefDlgProcW",    "NTDLL.NtdllDialogWndProc_W" },
 };
-static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz)
+/* own: eat_fwd_of(lname), for who asks for every name of a DLL */
+static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz, const eat_fwd_range *own)
 {
     /* Real Windows kernel32/kernelbase -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS):
      * emitted as PE export forwarder strings inside .rdata so GetProcAddress resolves to the exact
@@ -2327,10 +2329,10 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
         }
         return join_str(buf, bufsz, "DBGHELP.", name);
     }
-    size_t lo = 0, hi = sizeof eat_fwd_named / sizeof *eat_fwd_named;
+    size_t lo = own ? own->lo : 0, hi = own ? own->hi : sizeof eat_fwd_named / sizeof *eat_fwd_named;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int c = strcmp(eat_fwd_named[mid].dll, lname);
+        int c = own ? 0 : strcmp(eat_fwd_named[mid].dll, lname);
         if (!c) c = strcmp(eat_fwd_named[mid].name, name);
         if (!c) {
             const char *f = eat_fwd_named[mid].fwd;
@@ -2375,6 +2377,7 @@ struct builtin_eat_plan {
     uint32_t num_funcs;       /* ed->NumberOfFunctions */
     uint32_t *by_fn;          /* zeroed, by_fn_size (a power of 2) > n_names slots: lazy_dir_fill's ex index + 1 by function */
     uint32_t by_fn_size;
+    eat_fwd_range fwd;        /* the DLL's entries in eat_fwd_named */
 };
 /* Collect, sort, deduplicate, and assign real Windows ordinal slots for builtin `lname` into a single
  * mmap'd scratch buffer (`plan.mem`, `plan.scratch`). Async-signal-safe (mmap only, no malloc/STL/locks).
@@ -2384,10 +2387,11 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     plan = {};
     bool base = is_base_dll(lname);
     if (!base && is_apiset_name(lname)) return false;
+    plan.fwd = eat_fwd_of(lname);
     bool is_ntdll = !strcmp(lname, "ntdll"), is_ucrt = !strcmp(lname, "ucrtbase");
     const char *ord_table = eat_dll_stem(lname);
     const bool is_cc5 = !strcmp(lname, "comctl32");
-    size_t cap = 0, syn_cap = 0, syn_bytes = 0, ord_cap = 0, fwd_cap = 0;
+    size_t cap = 0, syn_cap = 0, syn_bytes = 0, ord_cap = 0, fwd_cap = plan.fwd.hi - plan.fwd.lo;
     auto count_source = [&](const char *table_dll, bool (*keep)(const char *)) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
             if (!same_dll(t->dll, table_dll)) continue;
@@ -2415,7 +2419,6 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     }
     bool has_ord_fwd = false;
     for_each_ord_forwarder(lname, [&](WORD, const char *) { has_ord_fwd = true; });
-    for_each_named_forwarder(lname, [&](const char *) { fwd_cap++; });
     size_t total_cap = cap + syn_cap + fwd_cap;
     if (!total_cap && !ord_cap && !has_ord_fwd) return false;
     auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~(size_t)7u; };
@@ -2462,11 +2465,10 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         sc.ex[sc.n++] = &syn_ex[si++];
     }
     if (is_ntdll) scan_table_only(lname, "msvcrt", sc, tt_loader::ntdll_crt_name);
-    for_each_named_forwarder(lname, [&](const char *nm) {
-        if (si >= syn_cap + fwd_cap || sc.n >= sc.cap) return;
-        syn_ex[si] = (tt_export){ nm, (void *)eat_fwd_named };   /* the function is never used: export_forwarder names the target */
+    for (size_t f = plan.fwd.lo; f < plan.fwd.hi && si < syn_cap + fwd_cap && sc.n < sc.cap; f++) {
+        syn_ex[si] = (tt_export){ eat_fwd_named[f].name, (void *)eat_fwd_named };   /* the function is never used: export_forwarder names the target */
         sc.ex[sc.n++] = &syn_ex[si++];
-    });
+    }
     for (size_t i = 0; i < sc.n; i++) pos[i] = i;
     dir_sort(sc.ex, pos, sc.n);
     const char *prev = nullptr;
@@ -2623,7 +2625,7 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     char fbuf[160];
     for (size_t i = 0; i < n; i++) {
         strings += strlen(plan.ex[i]->name) + 1;
-        if (const char *fwd = export_forwarder(lname, plan.ex[i]->name, fbuf, sizeof fbuf)) strings += strlen(fwd) + 1;
+        if (const char *fwd = export_forwarder(lname, plan.ex[i]->name, fbuf, sizeof fbuf, &plan.fwd)) strings += strlen(fwd) + 1;
         else if (is_code(plan.ex[i]->fn)) non_fwd++;
     }
     for_each_ord_forwarder(lname, [&](WORD, const char *fwd) { strings += strlen(fwd) + 1; });
@@ -2744,7 +2746,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     char fbuf[160];
     for (size_t i = 0; i < n; i++) {
         strings += strlen(ex[i]->name) + 1;
-        if (const char *fwd = export_forwarder(lname, ex[i]->name, fbuf, sizeof fbuf)) strings += strlen(fwd) + 1;
+        if (const char *fwd = export_forwarder(lname, ex[i]->name, fbuf, sizeof fbuf, &plan.fwd)) strings += strlen(fwd) + 1;
     }
     for_each_ord_forwarder(lname, [&](WORD, const char *fwd) { strings += strlen(fwd) + 1; });
     constexpr size_t PTR = sizeof(void *);
@@ -2957,7 +2959,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             size_t ssn_matched = 0;
             for (size_t i = 0; i < n; i++) {
                 const char *en = ex[i]->name;
-                if (en[0] == 'N' && en[1] == 't' && is_code(ex[i]->fn) && !export_forwarder(lname, en, fbuf, sizeof fbuf)) {
+                if (en[0] == 'N' && en[1] == 't' && is_code(ex[i]->fn) && !export_forwarder(lname, en, fbuf, sizeof fbuf, &plan.fwd)) {
                     int nargs = 0;
                     int ssn = tt_syscall_stub_info32(en, &nargs);
                     if (ssn < 0 && !strcmp(en, "NtQuerySystemTime")) ssn = 0x005a;
@@ -2971,7 +2973,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             size_t extra_slots = 0;
             for (size_t i = 0; i < n; i++) {
                 const char *en = ex[i]->name;
-                if (export_forwarder(lname, en, fbuf, sizeof fbuf)) continue;
+                if (export_forwarder(lname, en, fbuf, sizeof fbuf, &plan.fwd)) continue;
                 if (!strcmp(en, "LdrSystemDllInitBlock") || !strcmp(en, "__wine_unix_call_dispatcher") ||
                     !strcmp(en, "_fltused") || !strcmp(en, "Wow64Transition")) continue;
                 if (!is_code(ex[i]->fn)) { extra_slots++; continue; }
@@ -3029,7 +3031,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (!strcmp(lname, "comctl32")) fn = (void *)tt_comctl32_v5_DllGetVersion;
                 else if (is_comctl32_v6_lname(lname)) fn = (void *)tt_comctl32_v6_DllGetVersion;
             }
-            const char *fwd = export_forwarder(lname, en, fbuf, sizeof fbuf);
+            const char *fwd = export_forwarder(lname, en, fbuf, sizeof fbuf, &plan.fwd);
             if (fwd) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = at + (uint32_t)so;
