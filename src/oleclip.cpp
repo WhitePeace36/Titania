@@ -154,9 +154,9 @@ DWORD tymed_for(UINT cf)
 }
 HANDLE copy_global(HANDLE h)
 {
-    SIZE_T n = tt_GlobalSize(h);
     void *s = tt_GlobalLock(h);
     if (!s) return nullptr;
+    SIZE_T n = tt_GlobalSize(h);   /* (locked: it stays that size) */
     HANDLE r = tt_GlobalAlloc(0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n ? n : 1);
     if (!r) { tt_GlobalUnlock(h); return nullptr; }
     void *d = tt_GlobalLock(r);

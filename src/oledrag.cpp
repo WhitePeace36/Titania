@@ -24,6 +24,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/k32_alloc.h"
+#include "util/read_once.h"
 #include <new>
 #include <string>
 #include <vector>
@@ -274,24 +275,27 @@ class OfferData final : public tt::Com<OfferData, IDataObject_> {
     uint64_t id_;
     std::vector<std::pair<UINT, std::string>> formats_;   /* format, the MIME type it is read from */
     const std::string *mime_of(UINT fmt) { for (auto &f : formats_) if (f.first == fmt) return &f.second; return nullptr; }
+    HRESULT check(const FORMATETC_ &f, const std::string **mime) { return !(*mime = mime_of(f.cfFormat)) ? DV_E_FORMATETC : !(f.tymed & TYMED_HGLOBAL) ? DV_E_TYMED : S_OK; }
 public:
     OfferData(uint64_t id, const std::vector<std::string> &mimes) : id_(id), formats_(tt_clip_formats_of_mimes(mimes)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataObject_ }); }
     HRESULT WINAPI QueryGetData(FORMATETC_ *f) override
     {
         if (!f) return E_INVALIDARG;
-        if (!mime_of(f->cfFormat)) return DV_E_FORMATETC;
-        if (!(f->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
-        return S_OK;
+        const std::string *mime;
+        return check(*f, &mime);
     }
     HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) override
     {
         if (!f || !m) return E_INVALIDARG;
-        HRESULT hr = QueryGetData(f);
+        FORMATETC_ fe;
+        tt_read_once(fe, f);
+        const std::string *mime;
+        HRESULT hr = check(fe, &mime);
         if (hr != S_OK) return hr;
-        std::string mime = *mime_of(f->cfFormat), b;
-        if (!offer_read(id_, mime.c_str(), b)) return E_UNEXPECTED_;
-        std::string d = tt_clip_import(f->cfFormat, mime, b);
+        std::string b;
+        if (!offer_read(id_, mime->c_str(), b)) return E_UNEXPECTED_;
+        std::string d = tt_clip_import(fe.cfFormat, *mime, b);
         if (d.empty()) return E_UNEXPECTED_;
         m->tymed = TYMED_HGLOBAL; m->hGlobal = global_from(d); m->pUnkForRelease = nullptr;
         return m->hGlobal ? S_OK : E_OUTOFMEMORY;

@@ -30,6 +30,7 @@
 #include "gdi.h"
 #include "xwindow.h"
 #include "util/dib.h"
+#include "util/exact_name.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
@@ -417,7 +418,7 @@ std::string hdrop_from_urilist(const std::string &l)
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string path;
         if (line.empty() || line[0] == '#' || !tt_posix_file_uri_to_path(line, path)) continue;
-        char *w = tt_unix_to_win(path.c_str());
+        char *w = tt_unix_to_win_exact(path.c_str());
         if (!w) continue;
         files += utf16(w); files += u'\0';
         free(w);
