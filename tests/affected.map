@@ -9174,3 +9174,8 @@ src/thread_times.h             ^(test_thread_profiling_1440|test_thread_times_14
 src/ntdll.cpp                  ^test_thread_profiling_1440\b
 tests/test_thread_profiling_1440.c ^test_thread_profiling_1440\b
 src/debugapi.cpp               ^test_segment_registers_1440\b
+src/process.cpp                ^test_stack_growth_1440\b
+src/process_suspend.cpp        ^test_stack_growth_1440\b
+src/unixlib.dynlist            ^test_stack_growth_1440\b
+src/kernel32_vm.cpp            ^test_stack_growth_1440\b
+tests/test_stack_growth_1440.c ^test_stack_growth_1440\b

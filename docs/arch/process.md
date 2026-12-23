@@ -164,6 +164,16 @@ process and its children always see each other.
   (glibc reuses the stack). A stack the program reserved itself (its guard page walks down, `stack_grow_locked`)
   keeps its lowest quarter, 28 KiB at most, as that room (`stack_room`), a fiber's `TT_FIBER_GUARD`; host
   code that reaches it leaves the same pending overflow (`tt_stack_end_host`).
+- **Signals blocked on a program's stack**: the fault that grows the stack must be handled, and the kernel ends the process
+  when SIGSEGV is blocked at that moment. glibc blocks every signal inside `pthread_create`, `pthread_cancel`,
+  `posix_spawn(p)`, `fork`, `popen`, `system` and in a thread's first `getrandom`; graphics drivers and the runtime do so
+  around their thread starts. The executable therefore stands in front of these functions, for host libraries too
+  (process.cpp `touch_stack`, `src/unixlib.dynlist`): it touches the next page before the call, takes SIGSEGV out of the
+  masks of `pthread_sigmask`/`sigprocmask`, and `thread_bind` makes a thread's random state on the host's stack. The SIGSYS
+  handler, which builds the exception for `int 0x80`, leaves SIGSEGV open for the same reason. A new function of glibc
+  that blocks signals belongs into the list. The kernel's own writes to a local buffer are safe (the
+  `call` of the system call's wrapper pushes its return address below the buffer first, which grows the stack), except in
+  the glibc functions with the system call in their own frame, which got EFAULT: `isatty`, `tcgetattr`, `tcsetattr`.
 - **Segment registers the program writes** (`src/util/sig_entry.h`): the host's thread data are behind `%fs` (x64)
   or `%gs` (i386), which mean nothing to a Windows program, so it may write them (`push fs; pop fs`, `mov fs, 0`,
   `wrfsbase`). Nothing checks that on an API call. The host's next access through the register faults, every handler
