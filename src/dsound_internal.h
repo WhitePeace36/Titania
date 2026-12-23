@@ -604,7 +604,9 @@ public:
     float mat[MAX_CH][MAX_CH];      /* [device channel][source channel] */
     uint32_t cur_gen = 0;           /* bumped when the program stops or moves the buffer: a pass under way leaves its cursor alone */
     Buffer *mix_next = nullptr;     /* Device::mix_jobs */
-    struct { const BYTE *mem; uint64_t start, step, end, adv; float mat[MAX_CH][MAX_CH]; uint32_t gen; bool looping, ended; } mx;   /* the pass: mix_begin to mix_end */
+    LONG pins = 0;                  /* the mixer's own references in ifaces_ (only its thread uses this) */
+    /* the pass: mix_begin to mix_end (running); next: where pos will be after it */
+    struct { const BYTE *mem; uint64_t start, step, end, adv, next; float mat[MAX_CH][MAX_CH]; uint32_t gen; bool looping, ended, running; } mx = {};
     float doppler = 1.0f;
     DS3DBUFFER cur3d = default_3d, pend3d = default_3d;
     bool dirty3d = false;
@@ -653,6 +655,7 @@ public:
     bool app_fx_queue(uint64_t need, FxJob &j);   /* device lock held */
     void app_fx_trim(DWORD off, DWORD bytes);     /* device lock held */
     DWORD play_cursor_locked();
+    DWORD write_cursor_locked() const;
     void stop_locked(bool to_play_cursor);
     bool mix_begin(UINT32 frames);                /* device lock held */
     void mix_run(float *acc, UINT32 frames);

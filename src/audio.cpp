@@ -4445,7 +4445,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             return S_OK;
         }
         HRESULT WINAPI GetControlInterfaceCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
-        HRESULT WINAPI GetControlInterface(UINT, tt::IUnknown **out) override { if (!out) return E_POINTER; *out = nullptr; return E_INVALIDARG; }
+        HRESULT WINAPI GetControlInterface(UINT, tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI EnumPartsIncoming(tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI EnumPartsOutgoing(tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI GetTopologyObject(IDeviceTopology **out) override

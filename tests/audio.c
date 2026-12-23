@@ -1643,7 +1643,7 @@ static void test_topology(IMMDevice *dev, const WCHAR *id, EDataFlow flow)
         CHECK(IPart_GetLocalId(p, &lid) == S_OK && IDeviceTopology_GetPartById(t, lid, &p2) == S_OK && p2 == p, "part: local ID %x", lid);
         if (p2) IPart_Release(p2);
         CHECK(IDeviceTopology_GetPartById(t, lid + 1, &p2) == E_INVALIDARG && !p2, "topology: no such part");
-        CHECK(IPart_GetControlInterfaceCount(p, &n) == S_OK && n == 0 && IPart_GetControlInterface(p, 0, &ci) == E_INVALIDARG && !ci, "part: controls");
+        CHECK(IPart_GetControlInterfaceCount(p, &n) == S_OK && n == 0 && IPart_GetControlInterface(p, 0, &ci) == E_NOTFOUND && !ci, "part: controls");
         CHECK(IPart_EnumPartsIncoming(p, &pl) == E_NOTFOUND && !pl, "part: incoming");
         pl = (void *)1;
         CHECK(IPart_EnumPartsOutgoing(p, &pl) == E_NOTFOUND && !pl, "part: outgoing");

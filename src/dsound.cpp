@@ -636,6 +636,7 @@ void Device::run_app_fx(UINT32 frames)
         if (!b->playing || b->fxdata.empty() || fx_jobs.size() == fx_jobs.capacity()) continue;
         FxJob j;
         if (!b->app_fx_queue(b->fx_need(frames), j) || !b->iface_try_up()) continue;
+        b->pins++;
         b->fx_pending = j.frames;
         fx_jobs.push_back(j);
     }
@@ -656,9 +657,9 @@ void Device::run_app_fx(UINT32 frames)
 void Device::drop_jobs()
 {
     if (!__atomic_load_n(&fx_inflight, __ATOMIC_RELAXED)) return;   /* (only the mixer sets it) */
-    for (FxJob &j : fx_jobs) j.b->iface_down();
+    for (FxJob &j : fx_jobs) { j.b->pins = 0; j.b->iface_down(); }
     fx_jobs.clear();
-    for (Buffer *b = mix_jobs, *next; b; b = next) { next = b->mix_next; b->iface_down(); }
+    for (Buffer *b = mix_jobs, *next; b; b = next) { next = b->mix_next; b->pins = 0; b->iface_down(); }
     mix_jobs = nullptr;
     if (__builtin_expect(__atomic_exchange_n(&fx_inflight, 0u, __ATOMIC_ACQ_REL) == 2u, 0))
         tt_futex_wake(&fx_inflight, INT32_MAX);
@@ -678,7 +679,17 @@ bool Buffer::mix_begin(UINT32 frames)
     mx.looping = looping;
     mx.gen = cur_gen;
     memcpy(mx.mat, mat, sizeof mat);
+    const uint64_t endfp = (uint64_t)nframes() << 32, to = pos + frames * step;
+    mx.next = looping ? to % endfp : to + step <= endfp ? to : 0;   /* (as mix_end leaves pos) */
+    mx.running = true;
     return true;
+}
+
+/* lock held: the frame from which on the program may write. While a pass mixes this buffer that is where the pass ends:
+ * the mixer reads what comes before it */
+DWORD Buffer::write_cursor_locked() const
+{
+    return (DWORD)((mx.running && playing && cur_gen == mx.gen ? mx.next : pos) >> 32);
 }
 
 /* resamples this buffer into dev->tmp (source channels), runs its effects and adds it to acc. Without the lock: of what
@@ -761,10 +772,12 @@ void Buffer::mix_run(float *acc, UINT32 frames)
 }
 
 /* lock held: cursor bookkeeping and notifications of what mix_run mixed; none if the program stopped or moved the buffer
- * meanwhile: its call counts as made after the pass */
+ * meanwhile (its call counts as made before the pass) or released it for good: only the mixer's pins are left, and the
+ * program may have closed the events */
 void Buffer::mix_end(UINT32 frames)
 {
-    if (!playing || cur_gen != mx.gen) return;
+    mx.running = false;
+    if (!playing || cur_gen != mx.gen || __atomic_load_n(&ifaces_, __ATOMIC_ACQUIRE) <= pins) return;
     const uint64_t n = nframes(), start = mx.start, step = mx.step, endfp = n << 32;
     const unsigned block = fmt.block;
     const DWORD len = data->len;
@@ -817,6 +830,7 @@ void Device::mix_pass(float *out, UINT32 frames)
         if (primary && primary->playing && primary->mix_begin(frames)) { primary->mix_run(m, frames); primary->mix_end(frames); }
     } else for (Buffer *b : buffers) {
         if (!b->playing || !b->mix_begin(frames) || !b->iface_try_up()) continue;
+        b->pins++;
         b->mix_next = nullptr;
         *tail = b;
         tail = &b->mix_next;
@@ -884,7 +898,7 @@ HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
             pc = (DWORD)((played * fmt.rate / dev->rate) * blk % len);
             wc = (DWORD)(((uint64_t)pc + (uint64_t)pad * fmt.rate / dev->rate * blk) % len) / blk * blk;
         } else {
-            wc = (DWORD)(pos >> 32) * fmt.block;
+            wc = write_cursor_locked() * fmt.block;
             pc = play_cursor_locked() * fmt.block;
         }
     }
@@ -988,7 +1002,7 @@ HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, voi
         if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
         if (lost) return DSERR_BUFFERLOST;
         DWORD len = data->len;
-        if (lflags & DSBLOCK_FROMWRITECURSOR) offset = (DWORD)(pos >> 32) * fmt.block;
+        if (lflags & DSBLOCK_FROMWRITECURSOR) offset = write_cursor_locked() * fmt.block;
         if (lflags & DSBLOCK_ENTIREBUFFER) bytes = len;
         if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
         DWORD a = bytes, b = 0;
