@@ -10008,3 +10008,10 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+src/mfplay.cpp                 ^test_players_1440\b
+src/mfengine.cpp               ^test_players_1440\b
+src/mfsession.cpp              ^test_players_1440\b
+src/mfreader.cpp               ^test_players_1440\b
+src/wmvcore.cpp                ^test_players_1440\b
+src/mfwriter.cpp               ^test_players_1440\b
+tests/test_players_1440.c      ^test_players_1440\b

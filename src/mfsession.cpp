@@ -40,6 +40,7 @@ using namespace tt_mfattr;
 
 /* private IIDs: Titania's own objects behind interface pointers */
 TT_GUID(MF_EVENT_START_PRESENTATION_TIME_AT_OUTPUT_, 0x5ad914d2, 0x9b45, 0x4a8d, 0xa2, 0xc0, 0x81, 0xd1, 0xe5, 0xb, 0xfb, 0x7);
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
 TT_GUID(IID_TtTopologyNode, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x01);
 TT_GUID(IID_TtTopology, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x02);
 TT_GUID(IID_TtPresentationClock, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x03);
@@ -2424,7 +2425,7 @@ void PresentationClock::stop_poll()
     poll_stop_ = true;
     pthread_cond_broadcast(&poll_cond_);
     if (has_poll_tid_ && pthread_equal(pthread_self(), poll_tid_)) return;
-    while (poll_running_ && poll_stop_) pthread_cond_wait(&poll_cond_, &lock_);
+    while (poll_running_ && poll_stop_ && !tt_process_in_exit_process()) pthread_cond_wait(&poll_cond_, &lock_);
 }
 void PresentationClock::poll_proc(void *arg)
 {
@@ -4527,7 +4528,7 @@ public:
             for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
         } else if (wait_drain) {
             tt::ScopedLock l(lock_);
-            while (!shutdown_done_ && draining_) pthread_cond_wait(&drain_cond_, &lock_);
+            while (!shutdown_done_ && draining_ && !tt_process_in_exit_process()) pthread_cond_wait(&drain_cond_, &lock_);
         }
         if (clk) { clk->shutdown(); clk->Release(); }
         return S_OK;
