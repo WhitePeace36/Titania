@@ -198,8 +198,10 @@ static void grp_lang(int arg)
     }
 }
 
+#ifndef Q268_PART
 static const Group groups[] = {
     { "getobj", grp_getobj, 0, 0, 8000 }, { "menu", grp_menu, 0, 0, 8000 }, { "replace", grp_replace, 0, 0, 12000 }, { "owner", grp_owner, 0, 0, 12000 },
     { "lang", grp_lang, 0, 0, 5000 }, { "show", grp_show, 0, 0, 25000 }, { "cpsui", grp_cpsui, 0, 0, 40000 },
 };
 int main(int argc, char **argv) { return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440win6"); }
+#endif

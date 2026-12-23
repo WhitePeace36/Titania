@@ -32,7 +32,7 @@ static void grp_seq(int arg)
         static ALIGNED(16) CONTEXT c; PF(NTS, (WINAPI *cont))(CONTEXT *, BOOLEAN) = GET(g_nt, "NtContinue"); ULONG_PTR sp = ((ULONG_PTR)room + sizeof room - 0x400) & ~(ULONG_PTR)15; NTS s; BOOL ok;
         o_[0] = 0; memset(&c, 0, sizeof c); c.ContextFlags = DRF; c.Dr0 = (ULONG_PTR)va; c.Dr1 = (ULONG_PTR)vb; c.Dr7 = d7[i]; ok = SetThreadContext(GetCurrentThread(), &c); SAY("set=%d", ok);
         get("get", GetCurrentThread()); q_change = ch; fault_one(); get("get after the exception", GetCurrentThread()); get("again", GetCurrentThread());
-        memset(&c, 0, sizeof c); c.ContextFlags = ARCH | 7; RtlCaptureContext(&c); c.ContextFlags = OTHER | 0x10; c.PCREG = (ULONG_PTR)q_landing;
+        memset(&c, 0, sizeof c); c.ContextFlags = ARCH | 7; GetThreadContext(GetCurrentThread(), &c); c.ContextFlags = OTHER | 0x10; c.PCREG = (ULONG_PTR)q_landing;
 #ifdef _WIN64
         c.Rsp = sp - 8;
 #else
@@ -68,11 +68,11 @@ static void grp_change(int arg)
 {
     static const char *const wn[] = { "CREATE_PROCESS", "first_LOAD_DLL", "first_breakpoint", "CREATE_THREAD", "OUTPUT_DEBUG_STRING", "first_chance_exception", "EXIT_THREAD" }; int w, k;
     (void)arg;
-    for (k = 0; k < 8; k++) for (w = 0; w < 7; w++) {
+    for (k = 0; k < 10; k++) for (w = 0; w < 7; w++) {
         STARTUPINFOW si; PROCESS_INFORMATION pi; WCHAR cmd[MAX_PATH + 16]; DEBUG_EVENT e; DWORD code = 0, t0, who = 0; int done = 0, n = 0, steps = 0, nth = 0; CONTEXT c;
-        if ((k == 1 && (w == 1 || w == 6)) || ((k == 2 || k == 3) && w != 2) || (k == 4 && w != 5) || (k == 5 && w != 2) || (k >= 6 && w != 1)) continue;
-        if (!CASE("%s.at_%s", k == 0 ? "trap_flag" : k == 1 ? "instruction_pointer" : k == 2 ? "write_A_watch.started_suspended_and_context_set" : k == 3 ? "write_A_watch.started_suspended" : k == 4 ? "write_A_watch.exception_handled_by_the_debugger" : k == 5 ? "write_A_watch.second_breakpoint_that_is_a_DebugBreak_of_the_program" : k == 6 ? "write_A_watch.second_DLL" : "write_A_watch.third_DLL", wn[w])) continue;
-        o_[0] = 0; memset(&si, 0, sizeof si); si.cb = sizeof si; _snwprintf(cmd, MAX_PATH + 16, k == 5 ? L"\"%ls\" debugbreak" : L"\"%ls\" debugged", g_exe[0]);
+        if ((k == 1 && (w == 1 || w == 6)) || ((k == 2 || k == 3) && w != 2) || (k == 4 && w != 5) || (k == 5 && w != 2) || ((k == 6 || k == 7) && w != 1) || (k >= 8 && w != 3)) continue;
+        if (!CASE("%s.at_%s", k == 0 ? "trap_flag" : k == 1 ? "instruction_pointer" : k == 2 ? "write_A_watch.started_suspended_and_context_set" : k == 3 ? "write_A_watch.started_suspended" : k == 4 ? "write_A_watch.exception_handled_by_the_debugger" : k == 5 ? "write_A_watch.second_breakpoint_that_is_a_DebugBreak_of_the_program" : k == 6 ? "write_A_watch.second_DLL" : k == 7 ? "write_A_watch.third_DLL" : k == 8 ? "write_A_watch.thread_created_suspended" : "write_A_watch.thread_created_suspended_and_context_set", wn[w])) continue;
+        o_[0] = 0; memset(&si, 0, sizeof si); si.cb = sizeof si; _snwprintf(cmd, MAX_PATH + 16, k == 5 ? L"\"%ls\" debugbreak" : k == 8 ? L"\"%ls\" suspended" : k == 9 ? L"\"%ls\" context" : L"\"%ls\" debugged", g_exe[0]);
         if (!CreateProcessW(g_exe[0], cmd, NULL, NULL, FALSE, DEBUG_ONLY_THIS_PROCESS | (k == 2 || k == 3 ? CREATE_SUSPENDED : 0), NULL, NULL, &si, &pi)) { SKIPROW("no_process"); continue; }
         if (k == 2) { BOOL a, b; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL; a = GetThreadContext(pi.hThread, &c); b = SetThreadContext(pi.hThread, &c); SAY(" | context read=%d set=%d", a, b); }
         if (k == 2 || k == 3) ResumeThread(pi.hThread);
@@ -85,7 +85,7 @@ static void grp_change(int arg)
             if (e.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) { ex = e.u.Exception.ExceptionRecord.ExceptionCode; if (ex != EXCEPTION_BREAKPOINT && ex != EXCEPTION_SINGLE_STEP) how = DBG_EXCEPTION_NOT_HANDLED; }
             here = w == 0 ? e.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT : w == 1 ? e.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT : w == 2 ? ex == EXCEPTION_BREAKPOINT : w == 3 ? e.dwDebugEventCode == CREATE_THREAD_DEBUG_EVENT && e.u.CreateThread.lpStartAddress == c_thread
                  : w == 4 ? e.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT : w == 5 ? ex == 0xE0001440 : e.dwDebugEventCode == EXIT_THREAD_DEBUG_EVENT;
-            if (here && k >= 5 && ++nth < (k == 7 ? 3 : 2)) here = 0;
+            if (here && k >= 5 && k < 8 && ++nth < (k == 7 ? 3 : 2)) here = 0;
             if (k == 4 && ex == 0xE0001440) how = DBG_CONTINUE;
             t = OpenThread(THREAD_ALL_ACCESS, FALSE, e.dwThreadId);
             if (done == 1) { SAY(" | next event: %s %lX%s", ev_name(e.dwDebugEventCode), ex, e.dwThreadId == who ? "" : " of another thread"); done = 2; }
@@ -138,11 +138,19 @@ static void grp_wow2(int arg)
 #endif
 }
 
+static int t_main(int set)
+{
+    HANDLE t = CreateThread(NULL, 0, c_thread, NULL, CREATE_SUSPENDED, NULL); CONTEXT c; BOOL ok = TRUE;
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL; if (set) ok = GetThreadContext(t, &c) && SetThreadContext(t, &c);
+    ResumeThread(t); WaitForSingleObject(t, 3000); return ok ? 0x5A0 : 0x5A1;
+}
 static const Group groups2[] = { { "seq", grp_seq, 0, 0, 12000 }, { "patched", grp_patched, 0, 0, 10000 }, { "change", grp_change, 0, 0, 35000 }, { "wow", grp_wow2, 0, 0, 20000 } };
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "debugged")) return c_main();
     if (argc == 2 && !strcmp(argv[1], "debugbreak")) { DebugBreak(); return c_main(); }
+    if (argc == 2 && !strcmp(argv[1], "suspended")) return t_main(0);
+    if (argc == 2 && !strcmp(argv[1], "context")) return t_main(1);
     (void)unused_main;
     GetModuleFileNameW(NULL, g_exe[0], MAX_PATH);
     return frame_main(argc, argv, groups2, sizeof groups2 / sizeof *groups2, "q1440dr2");
