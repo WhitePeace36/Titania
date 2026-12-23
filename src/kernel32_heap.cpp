@@ -3130,10 +3130,6 @@ static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
 {
     return heap_walk_impl(heap, e, NULL);
 }
-static WINAPI void *tt_RtlAllocateHeap(HANDLE h, ULONG f, SIZE_T n) { return tt_HeapAlloc(h, f, n); }
-static WINAPI BOOL tt_RtlFreeHeap(HANDLE h, ULONG f, void *p) { return tt_HeapFree(h, f, p); }
-static WINAPI void *tt_RtlReAllocateHeap(HANDLE h, ULONG f, void *p, SIZE_T n) { return tt_HeapReAlloc(h, f, p, n); }
-static WINAPI SIZE_T tt_RtlSizeHeap(HANDLE h, ULONG f, const void *p) { return tt_HeapSize(h, f, p); }
 
 /* ---- ntdll Rtl* heap exports ---- */
 struct rtl_heap_entry_ {
@@ -4350,7 +4346,9 @@ static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m)
 
 TT_EXPORTS("kernel32", k32misc_heap, TT_X(GetProcessHeap), TT_X(HeapCreate), TT_X(HeapDestroy), TT_X(HeapAlloc), TT_X(HeapFree), TT_X(HeapSize),
     TT_X(HeapReAlloc), TT_X(HeapValidate), TT_X(HeapSetInformation), TT_X(HeapQueryInformation), TT_X(HeapCompact), TT_X(GetProcessHeaps), TT_X(HeapLock), TT_X(HeapUnlock),
-    TT_X(HeapWalk), TT_X(RtlAllocateHeap), TT_X(RtlFreeHeap), TT_X(RtlReAllocateHeap), TT_X(RtlSizeHeap), TT_X(LocalAlloc), TT_X(LocalFree),
+    TT_X(HeapWalk), /* one function under both names, as on Windows: no wrapper in the hot path */
+    { "RtlAllocateHeap", (void *)tt_HeapAlloc }, { "RtlFreeHeap", (void *)tt_HeapFree }, { "RtlReAllocateHeap", (void *)tt_HeapReAlloc },
+    { "RtlSizeHeap", (void *)tt_HeapSize }, TT_X(LocalAlloc), TT_X(LocalFree),
     TT_X(LocalReAlloc), TT_X(LocalSize), TT_X(LocalLock), TT_X(LocalUnlock), TT_X(LocalFlags), TT_X(LocalHandle), TT_X(GlobalAlloc), TT_X(GlobalFree),
     TT_X(GlobalReAlloc), TT_X(GlobalSize), TT_X(GlobalLock), TT_X(GlobalUnlock), TT_X(GlobalFlags), TT_X(GlobalHandle), TT_X(GlobalWire),
     TT_X(GlobalUnWire), TT_X(GlobalFix), TT_X(GlobalUnfix), TT_X(GlobalCompact), TT_X(LocalCompact), TT_X(LocalShrink), TT_X(GlobalMemoryStatusEx),

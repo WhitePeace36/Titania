@@ -12,8 +12,7 @@
  *   barriers                       RtlInitBarrier/RtlBarrier/RtlDeleteBarrier and kernel32's
  *                                  Initialize/Enter/DeleteSynchronizationBarrier: the last thread
  *                                  to arrive releases a phase and gets TRUE
- *   clocks                         RtlQueryPerformanceCounter/Frequency, RtlGetSystemTimePrecise,
- *                                  RtlQueryUnbiasedInterruptTime
+ *   clocks                         RtlGetSystemTimePrecise, RtlQueryUnbiasedInterruptTime
  */
 #include "titania.h"
 #include "frame_trace.h"
@@ -410,15 +409,13 @@ static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlD
 
 static WINAPI __attribute__((noinline, cold)) ULONGLONG ms_unbiased_100ns_rtl(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_realtime_100ns_rtl(void) { return realtime_100ns(); }
-/* BOOL: kernelbase forwards its functions of these names here, and their callers look at all of eax */
-static WINAPI TT_NOSP BOOL tt_RtlQueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) return FALSE; *c = (LONGLONG)tt_qpc_fast_100ns(); return TRUE; }
-static WINAPI TT_NOSP BOOL tt_RtlQueryPerformanceFrequency(LONGLONG *f) { if (f) *f = 10000000; return TRUE; }
 static WINAPI TT_NOSP LONGLONG tt_RtlGetSystemTimePrecise(void) { return (LONGLONG)ms_realtime_100ns_rtl(); }
 static WINAPI __attribute__((noinline, cold)) BOOL unbiased_null_err(void)
 {
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
+/* BOOL: kernelbase forwards QueryUnbiasedInterruptTime here, and its callers look at all of eax */
 static WINAPI TT_NOSP BOOL tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (__builtin_expect(!t, 0)) return unbiased_null_err();
@@ -433,6 +430,6 @@ TT_EXPORTS("ntdll", rtl_sync,
     TT_X(RtlInitializeResource), TT_X(RtlDeleteResource), TT_X(RtlAcquireResourceExclusive), TT_X(RtlAcquireResourceShared),
     TT_X(RtlReleaseResource), TT_X(RtlConvertSharedToExclusive), TT_X(RtlConvertExclusiveToShared), TT_X(RtlDumpResource),
     TT_X(RtlInitBarrier), TT_X(RtlBarrier), TT_X(RtlDeleteBarrier),
-    TT_X(RtlQueryPerformanceCounter), TT_X(RtlQueryPerformanceFrequency), TT_X(RtlGetSystemTimePrecise), TT_X(RtlQueryUnbiasedInterruptTime))
+    TT_X(RtlGetSystemTimePrecise), TT_X(RtlQueryUnbiasedInterruptTime))
 TT_EXPORTS("kernel32", rtl_sync_k32, TT_X(ReinitializeCriticalSection), TT_X(InitializeSynchronizationBarrier),
     TT_X(EnterSynchronizationBarrier), TT_X(DeleteSynchronizationBarrier))

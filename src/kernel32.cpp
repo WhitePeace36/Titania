@@ -208,8 +208,8 @@ clamp:
     return v;
 }
 static TT_K32_AI uint64_t qpc_fast_100ns(void) { return clock_fast_100ns<false>(); }
-/* Direct leaf WINAPI entry point shared with src/rtl_sync.cpp so RtlQueryPerformanceCounter,
- * QueryPerformanceCounter, and NtQueryPerformanceCounter enforce one per-thread monotonic floor. */
+/* Direct leaf WINAPI entry point for the other files, so that they and QueryPerformanceCounter enforce one per-thread
+ * monotonic floor. */
 extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast_100ns(); }
 extern "C" WINAPI TT_K32_NOSP uint64_t tt_awake_fast_100ns(void) { return clock_fast_100ns<true>(); }   /* user32's timers and time limits */
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
@@ -1845,5 +1845,7 @@ TT_EXPORTS("user32", k32_char_user32, TT_X(CharUpperW), TT_X(CharLowerW), TT_X(C
 /* ntdll exports forwarded by kernel32/kernelbase on Windows */
 TT_EXPORTS("ntdll", k32misc_nt,
     { "RtlRestoreLastWin32Error", (void *)tt_RestoreLastError },
+    { "RtlQueryPerformanceCounter", (void *)tt_QueryPerformanceCounter },
+    { "RtlQueryPerformanceFrequency", (void *)tt_QueryPerformanceFrequency },
     { "RtlEncodeSystemPointer", (void *)tt_EncodeSystemPointer },
     { "RtlDecodeSystemPointer", (void *)tt_DecodeSystemPointer })

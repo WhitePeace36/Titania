@@ -128,6 +128,17 @@ static void test_calls(HMODULE k32, HMODULE kb)
     LARGE_INTEGER a = { { 0 } }, b = { { 0 } }, c = { { 0 } }, q = { { 0 } };
     CHECK(QueryPerformanceCounter(&a) && qpc(&b) == TRUE && QueryPerformanceCounter(&c) && a.QuadPart <= b.QuadPart && b.QuadPart <= c.QuadPart, "kernelbase!QueryPerformanceCounter");
     CHECK(qpf(&q) == TRUE && QueryPerformanceFrequency(&a) && a.QuadPart == q.QuadPart, "kernelbase!QueryPerformanceFrequency");
+    /* one function in all three DLLs: NULL gets one answer (Windows' own is not recorded) */
+    for (int i = 0; i < 2; i++) {
+        BOOL (WINAPI *k)(LARGE_INTEGER *) = i ? QueryPerformanceFrequency : QueryPerformanceCounter, (WINAPI *b1)(LARGE_INTEGER *) = i ? qpf : qpc;
+        SetLastError(0x1234);
+        BOOL r1 = k(NULL);
+        DWORD e1 = GetLastError();
+        SetLastError(0x1234);
+        BOOL r2 = b1(NULL);
+        DWORD e2 = GetLastError();
+        CHECK(r1 == r2 && e1 == e2, "QueryPerformance%s(NULL): kernel32 %d/%lu, kernelbase %d/%lu", i ? "Frequency" : "Counter", r1, e1, r2, e2);
+    }
     BOOL (WINAPI *qui)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryUnbiasedInterruptTime");
     ULONGLONG u = 0, v = 0;
     CHECK(QueryUnbiasedInterruptTime(&u) && qui(&v) == TRUE && v >= u, "kernelbase!QueryUnbiasedInterruptTime");
