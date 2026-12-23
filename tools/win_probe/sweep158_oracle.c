@@ -24,7 +24,7 @@ static DWORD WINAPI rq(void *q)
     case 0: r->ret = ReadFile(g_in, r->b, r->want, &r->n, NULL); break;
     case 1: r->ret = ReadConsoleA(g_in, r->b, r->want, &r->n, NULL); break;
     case 2: r->ret = ReadConsoleW(g_in, r->b, r->want, &r->n, NULL); break;
-    case 3: r->ret = ReadConsoleInputA(g_in, r->rec, r->want, &r->n); break;
+    case 3: do r->ret = ReadConsoleInputA(g_in, r->rec, r->want, &r->n); while (r->ret && r->rec[0].EventType != KEY_EVENT); break;   /* a new console starts with focus events */
     case 4: r->ret = PeekConsoleInputA(g_in, r->rec, r->want, &r->n); break;
     }
     r->err = GetLastError();
@@ -72,14 +72,15 @@ static void ctrl_c(int how)
     if (how == 0) con_type(L"\x03");
     if (how == 1) GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
     if (how == 2) { INPUT_RECORD r; DWORD n; memset(&r, 0, sizeof r); r.EventType = KEY_EVENT; r.Event.KeyEvent.bKeyDown = TRUE; r.Event.KeyEvent.wRepeatCount = 1; r.Event.KeyEvent.wVirtualKeyCode = 'C'; r.Event.KeyEvent.uChar.UnicodeChar = 3; r.Event.KeyEvent.dwControlKeyState = LEFT_CTRL_PRESSED; WriteConsoleInputW(g_in, &r, 1, &n); }
-    if (how == 3) { HWND w = GetConsoleWindow(); ShowWindow(w, SW_SHOW); SetForegroundWindow(w); Sleep(150); if (GetForegroundWindow() != w) return; press(VK_CONTROL, 0); press('C', 0); press('C', 1); press(VK_CONTROL, 1); }
+    if (how == 3) { HWND w = GetConsoleWindow(); ShowWindow(w, SW_SHOW); press(VK_MENU, 0); SetForegroundWindow(w); press(VK_MENU, 1); Sleep(200); if (GetForegroundWindow() != w) { INPUT i[2]; RECT q; SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW); GetWindowRect(w, &q); SetCursorPos(q.left + 60, q.top + 12); memset(i, 0, sizeof i); i[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN; i[1].mi.dwFlags = MOUSEEVENTF_LEFTUP; SendInput(2, i, sizeof *i); Sleep(250); } if (GetForegroundWindow() != w) return; press(VK_CONTROL, 0); press('C', 0); press('C', 1); press(VK_CONTROL, 1); }
 }
 static void grp_ctrl(int arg)
 {
     static const char *const hn[] = { "char_3_written", "GenerateConsoleCtrlEvent", "Ctrl_and_C_written", "Ctrl_and_C_pressed" }, *const rn[] = { "ReadFile", "ReadConsoleA", "ReadConsoleW", "ReadConsoleInputA" };
     int h, k, ty; (void)arg;
     con_open();
-    for (h = 0; h < 4; h++) for (k = 0; k < 4; k++) for (ty = 0; ty < 2; ty++) {
+    { char c[60] = "?"; RECT q = { 0, 0, 0, 0 }; HWND w = GetConsoleWindow(); GetClassNameA(w, c, 60); GetWindowRect(w, &q); INFO("console_window", "class=%s visible=%d size=%s", c, IsWindowVisible(w), q.right > q.left ? "some" : "none"); }
+    for (h = 3; h >= 0; h--) for (k = 0; k < 4; k++) for (ty = 0; ty < 2; ty++) {
         static Rq r, s; char o[400] = "still_waiting ", o2[400] = "never"; HANDLE t, u; int fg;
         if (ty && (k == 3 || h == 1)) continue;
         if (!CASE("%s.%s%s", hn[h], rn[k], ty ? ".after_ab" : "")) continue;

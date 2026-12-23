@@ -32,14 +32,25 @@ static HANDLE quiet_child(DWORD flags, DWORD *err)
     return pi.hProcess;
 }
 static void end(HANDLE p) { if (p) { TerminateProcess(p, 0); WaitForSingleObject(p, 2000); CloseHandle(p); } }
+/* the names of the job's processes: "name*count" */
+static void job_names(char *o, size_t n)
+{
+    static BYTE b[4000]; JOBOBJECT_BASIC_PROCESS_ID_LIST *l = (void *)b; PROCESSENTRY32W e; HANDLE s; DWORD i; size_t k = 0;
+    o[0] = 0; memset(b, 0, sizeof b); QueryInformationJobObject(NULL, JobObjectBasicProcessIdList, b, sizeof b, NULL);
+    s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); e.dwSize = sizeof e;
+    if (Process32FirstW(s, &e)) do for (i = 0; i < l->NumberOfProcessIdsInList; i++) if (l->ProcessIdList[i] == e.th32ProcessID && k + 60 < n) k += (size_t)snprintf(o + k, n - k, "%s%.40ls", k ? "," : "", e.szExeFile); while (Process32NextW(s, &e));
+    CloseHandle(s);
+}
 static void job_report(char *o, size_t n)
 {
+    char nm[500];
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION x;
     JOBOBJECT_BASIC_UI_RESTRICTIONS ui;
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION ac;
     DWORD e1 = 0, e2, e3, e4 = 0, e5 = 0, eu = 0;
     HANDLE b, c, j, j2;
     BOOL inb = 9, inc = 9, a1 = 0, a2 = 0, me = in_job(GetCurrentProcess());
+    job_names(nm, sizeof nm);
     memset(&x, 0, sizeof x); memset(&ui, 0, sizeof ui); memset(&ac, 0, sizeof ac);
     if (!QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &x, sizeof x, NULL)) e1 = GetLastError();
     if (!QueryInformationJobObject(NULL, JobObjectBasicUIRestrictions, &ui, sizeof ui, NULL)) eu = GetLastError();
@@ -49,15 +60,15 @@ static void job_report(char *o, size_t n)
     j = CreateJobObjectW(NULL, NULL); j2 = CreateJobObjectW(NULL, NULL);
     if (c && !(a1 = AssignProcessToJobObject(j, c))) e4 = GetLastError();
     if (!(a2 = AssignProcessToJobObject(j2, GetCurrentProcess()))) e5 = GetLastError();
-    snprintf(o, n, "in_a_job=%d limits=%lX/%lu ui_restrictions=%lX/%lu active=%lu priority_class=%lX; child: error=%lu in_a_job=%d; child with BREAKAWAY: error=%lu in_a_job=%d; own job for the child=%d/%lu for itself=%d/%lu",
-             me, x.BasicLimitInformation.LimitFlags, e1, ui.UIRestrictionsClass, eu, ac.ActiveProcesses, GetPriorityClass(GetCurrentProcess()), e3, inc, e2, inb, a1, e4, a2, e5);
+    snprintf(o, n, "in_a_job=%d limits=%lX/%lu ui_restrictions=%lX/%lu active=%lu priority_class=%lX; child: error=%lu in_a_job=%d; child with BREAKAWAY: error=%lu in_a_job=%d; own job for the child=%d/%lu for itself=%d/%lu; processes of the job: %s",
+             me, x.BasicLimitInformation.LimitFlags, e1, ui.UIRestrictionsClass, eu, ac.ActiveProcesses, GetPriorityClass(GetCurrentProcess()), e3, inc, e2, inb, a1, e4, a2, e5, nm);
     end(b); end(c);
 }
 /* <exe> jobtell TAG DIR */
 static int jobtell(char **argv)
 {
     WCHAR tag[64], dir[MAX_PATH], t2[80];
-    char b[560];
+    char b[1100];
     MultiByteToWideChar(CP_ACP, 0, argv[2], -1, tag, 64);
     MultiByteToWideChar(CP_ACP, 0, argv[3], -1, dir, MAX_PATH);
     about_me(b, sizeof b); say(dir, tag, b);
@@ -94,7 +105,7 @@ static WCHAR g_tn[60];
 static void run_task(const WCHAR *tag, char *o, size_t n)
 {
     WCHAR c[2 * MAX_PATH], t2[80];
-    char a[600], b[600];
+    char a[600], b[1100];
     DWORD ran, pid;
     _snwprintf(c, 2 * MAX_PATH, L"schtasks.exe /run /tn %ls", g_tn); ran = run_wait(c);
     if (heard(tag, 6000, a, &pid)) { _snwprintf(t2, 80, L"%ls_job", tag); heard(t2, 5000, b, &pid); } else strcpy(b, "-");
@@ -121,8 +132,8 @@ static void grp_taskjob(int arg)
         { "GroupId_Administrators", L"<GroupId>S-1-5-32-544</GroupId>" },
         { "empty_principal", L"" }, { "no_principals", NULL },
         { "S4U", L"<UserId>%ls</UserId><LogonType>S4U</LogonType>" }, { "SYSTEM", L"<UserId>S-1-5-18</UserId>" } };
-    static char x8[9000], out[1400];
-    char lt[60], rb[600];
+    static char x8[9000], out[1800];
+    char lt[60], rb[1100];
     int i;
     (void)arg;
     if (CASE("this_program")) { job_report(rb, sizeof rb); g_ret = 1; g_err = SEED; ROW("%s", rb); }
@@ -149,11 +160,15 @@ static void grp_schtasks(int arg)
 {
     static const struct { const char *n; const WCHAR *o; int user; } k[] = {
         { "no_ru", L"", 0 }, { "ru_rp", L"/ru q1440u /rp " PW, 1 }, { "ru_rp_highest", L"/ru q1440u /rl HIGHEST /rp " PW, 1 }, { "ru_rp_it", L"/ru q1440u /it /rp " PW, 1 },
-        { "ru_rp_wrong", L"/ru q1440u /rp wrong", 1 }, { "ru_SYSTEM", L"/ru SYSTEM", 0 }, { "ru_NetworkService", L"/ru \"NT AUTHORITY\\NETWORK SERVICE\"", 0 }, { "ru_Users", L"/ru \"BUILTIN\\Users\"", 0 }, { "np", L"/ru q1440u /np", 1 } };
-    static char x8[9000], out[1400];
+        { "ru_rp_wrong", L"/ru q1440u /rp wrong", 1 }, { "ru_SYSTEM", L"/ru SYSTEM", 0 }, { "ru_NetworkService", L"/ru \"NT AUTHORITY\\NETWORK SERVICE\"", 0 }, { "ru_Users", L"/ru \"BUILTIN\\Users\"", 0 } };
+    static char x8[9000], out[1800];
     int i;
+    WCHAR all[2 * MAX_PATH], exe[MAX_PATH];
     (void)arg;
-    for (i = 0; i < 9; i++) {
+    /* a folder that every account may use */
+    wcscpy(g_dir, L"C:\\q1440all"); CreateDirectoryW(g_dir, NULL); _snwprintf(all, 2 * MAX_PATH, L"icacls.exe %ls /grant *S-1-1-0:(OI)(CI)F", g_dir); run_wait(all);
+    _snwprintf(exe, MAX_PATH, L"%ls\\p.exe", g_dir); CopyFileW(g_self, exe, FALSE); wcscpy(g_self, exe);
+    for (i = 0; i < 8; i++) {
         WCHAR c[3 * MAX_PATH], tag[40]; char lt[60], rl[60]; DWORD made; int ue = 0;
         if (!CASE("create.%s", k[i].n)) continue;
         if (k[i].user && (ue = add_user()) != 0 && ue != NERR_UserExists) { char s[40]; snprintf(s, sizeof s, "NetUserAdd_%d", ue); SKIPROW(s); continue; }
@@ -165,6 +180,7 @@ static void grp_schtasks(int arg)
         ROW("(exit code) LogonType=%s RunLevel=%s UserId=%d GroupId=%d %s", lt, rl, strstr(x8, "<UserId>") != NULL, strstr(x8, "<GroupId>") != NULL, out);
         drop_task(); if (k[i].user) NetUserDel(NULL, L"q1440u");
     }
+    rmtree(g_dir);
 }
 static void debug_right(void)
 {
@@ -200,7 +216,7 @@ static void grp_resume(int arg)
     int w, i, j;
     (void)arg;
     for (w = 0; w < 3; w++) {
-        static BYTE b[8000]; SC_HANDLE s[6]; DWORD need, cnt, size = 400, res = 0, total = 0, after = 0; int seen[6] = { 0 }, twice = 0, done = 0, is_index = 1; BOOL ok; WCHAR last[260] = L"", next[260] = L"";
+        static BYTE b[8000]; SC_HANDLE s[6]; DWORD need, cnt, size = 400, res = 0, total = 0, after = 0, stop = 0, cnt0 = 0, gone = 0; int seen[6] = { 0 }, twice = 0, done = 0; BOOL ok; WCHAR last[260] = L"", next[260] = L"";
         if (!CASE("EnumServicesStatusExW.%s", wn[w])) continue;
         for (i = 0; i < 6; i++) s[i] = CreateServiceW(m, nm[i], nm[i], SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE, L"C:\\q1440\\none.exe", NULL, NULL, NULL, NULL, NULL);
         do {
@@ -211,15 +227,15 @@ static void grp_resume(int arg)
             size = 400;
             if (done == 1) { wcscpy(next, q[0].lpServiceName); done = 2; }
             for (j = 0; j < (int)cnt; j++) for (i = 0; i < 6; i++) if (!_wcsicmp(q[j].lpServiceName, nm[i]) && seen[i]++) twice++;
-            total += cnt; if (!ok && res != total) is_index = 0;
+            total += cnt;
             wcsncpy(last, q[cnt - 1].lpServiceName, 259);
             for (i = 0; i < 6; i++) if (!done && !_wcsicmp(last, nm[i]) && i < 5) {
-                j = w == 1 ? i : w == 2 ? i + 1 : -1; after = (DWORD)i + 1; done = 1;
-                if (j >= 0) { DeleteService(s[j]); CloseServiceHandle(s[j]); s[j] = NULL; }
+                j = w == 1 ? i : w == 2 ? i + 1 : -1; after = (DWORD)i + 1; done = 1; stop = res; cnt0 = total;
+                if (j >= 0) { DeleteService(s[j]); CloseServiceHandle(s[j]); s[j] = NULL; Sleep(300); { SC_HANDLE o = OpenServiceW(m, nm[j], SERVICE_QUERY_STATUS); gone = o ? 0 : GetLastError(); if (o) CloseServiceHandle(o); } }
             }
         } while (!ok);
         g_ret = ok; g_err = SEED; g_exc = 0;
-        ROW("seen=%d%d%d%d%d%d twice=%d; stopped_after=a%lu then_came=%ls; resume_value_is_the_count_so_far=%d at_the_end=%lu", seen[0], seen[1], seen[2], seen[3], seen[4], seen[5], twice, after, wcsncmp(next, L"Q1440", 5) ? L"another" : next, is_index, res);
+        ROW("seen=%d%d%d%d%d%d twice=%d; stopped_after=a%lu then_came=%ls; resume_value=%s count_so_far=%s at_the_end=%lu; OpenService after the deletion=%lu", seen[0], seen[1], seen[2], seen[3], seen[4], seen[5], twice, after, wcsncmp(next, L"Q1440", 5) ? L"another" : next, stop == cnt0 ? "the_count" : stop > cnt0 ? "more_than_the_count" : "less", "-", res, gone);
         for (i = 0; i < 6; i++) if (s[i]) { DeleteService(s[i]); CloseServiceHandle(s[i]); }
     }
     CloseServiceHandle(m);

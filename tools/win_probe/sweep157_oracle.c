@@ -40,7 +40,7 @@ static void grp_regwait(int arg)
         CALL(RegisterWaitForSingleObject(&r, (HANDLE)(LONG_PTR)(-10 - i), wait_cb, NULL, 150, WT_EXECUTEONLYONCE));
         s = 0; if (g_ret) Sleep(350);
         ROW("wait_handle=%d calls=%ld timeouts=%ld", r != NULL, g_calls, g_timeouts); (void)s;
-        if (r) UnregisterWaitEx(r, NULL);
+        (void)r;      /* no UnregisterWaitEx: it never returned after the exception */
         NEXT_PROCESS();
     }
     for (v = 0; v < 6; v++) {

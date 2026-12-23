@@ -1,6 +1,6 @@
 /*
  * sweep159_oracle.c - suite "q1440reg3": reg.exe and regedit.exe over whole HKEY_LOCAL_MACHINE (question 149a). The programs run
- * at the same time and are stopped after 72 s; the files are deleted. Frame and output: see q1440.h.
+ * at the same time and are stopped after 66 s; the files are deleted. Frame and output: see q1440.h.
  */
 #include "q1440.h"
 static HANDLE g_p[5], g_o[5];
@@ -29,28 +29,46 @@ static int root_in(const WCHAR *f, const WCHAR *name)
     CloseHandle(h);
     return hit;
 }
+/* what an 8-bit output says about the keys SAM and SECURITY, and its error lines */
+static void about(HANDLE h, char *o)
+{
+    static char b[0x80000 + 1]; LARGE_INTEGER z; DWORD n, keep = 0; int sam = 0, samsam = 0, sec = 0, below = 0, soft = 0, sys = 0, err = 0;
+    z.QuadPart = 0; SetFilePointerEx(h, z, NULL, FILE_BEGIN);
+    while (ReadFile(h, b + keep, 0x80000 - keep, &n, NULL) && n) {
+        n += keep; b[n] = 0;
+        sam |= strstr(b, "HKEY_LOCAL_MACHINE\\SAM\r") != NULL; samsam |= strstr(b, "HKEY_LOCAL_MACHINE\\SAM\\SAM\r") != NULL; sec |= strstr(b, "HKEY_LOCAL_MACHINE\\SECURITY\r") != NULL; below |= strstr(b, "HKEY_LOCAL_MACHINE\\SECURITY\\") != NULL;
+        soft |= strstr(b, "HKEY_LOCAL_MACHINE\\SOFTWARE\r") != NULL; sys |= strstr(b, "HKEY_LOCAL_MACHINE\\SYSTEM\r") != NULL; err |= strstr(b, "\nERROR: ") != NULL || !memcmp(b, "ERROR: ", 7);
+        keep = n < 60 ? n : 60; memmove(b, b + n - keep, keep);
+    }
+    sprintf(o, "lines: SAM=%d SAM\\SAM=%d SECURITY=%d below_SECURITY=%d SOFTWARE=%d SYSTEM=%d ERROR=%d", sam, samsam, sec, below, soft, sys, err);
+}
 static void grp_whole(int arg)
 {
-    static const char *const n[] = { "reg_export_HKLM", "reg_export_HKLM_SOFTWARE", "reg_query_HKLM_s", "regedit_e_whole", "regedit_e_HKLM" };
-    static const WCHAR *const c[] = { L"reg.exe export HKLM \"%ls\" /y", L"reg.exe export HKLM\\SOFTWARE \"%ls\" /y", L"reg.exe query HKLM /s", L"regedit.exe /e \"%ls\"", L"regedit.exe /e \"%ls\" HKEY_LOCAL_MACHINE" };
-    int i; (void)arg;
+    static const char *const n[] = { "reg_export_HKLM", "reg_query_HKLM_s", "reg_query_HKLM_s_k_f" };
+    static const WCHAR *const c[] = { L"reg.exe export HKLM \"%ls\" /y", L"reg.exe query HKLM /s", L"reg.exe query HKLM /s /k /e /f q1440none" };
+    int i, j; (void)arg;
     g_t0 = GetTickCount();
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 3; i++) {
         STARTUPINFOW si; PROCESS_INFORMATION pi; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; WCHAR x[MAX_PATH + 80], y[20];
         _snwprintf(y, 20, L"w%d.reg", i); path_in(g_f[i], y); _snwprintf(y, 20, L"w%d.txt", i); g_o[i] = CreateFileW(path_in(x, y), GENERIC_READ | GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
         _snwprintf(x, MAX_PATH + 80, c[i], g_f[i]); memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = g_o[i];
         if (CreateProcessW(NULL, x, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { g_p[i] = pi.hProcess; CloseHandle(pi.hThread); }
     }
-    for (i = 0; i < 5; i++) {
-        DWORD x = 9999, t = GetTickCount() - g_t0, lim = 14000u * (DWORD)(i + 1); char o[400]; LARGE_INTEGER s; int late;
+    for (j = 1; j <= 6; j++) {      /* every case is progress for the frame's watch */
+        if (!CASE("waited_%d_s", j * 11)) continue;
+        while (GetTickCount() - g_t0 < 11000u * (DWORD)j && WaitForMultipleObjects(3, g_p, TRUE, 0)) Sleep(100);
+        CALL(1); g_err = SEED; ROW("-");
+    }
+    for (i = 0; i < 3; i++) {
+        DWORD x = 9999; char o[400], a[200]; LARGE_INTEGER s; int late;
         if (!CASE("%s", n[i])) continue;
-        late = g_p[i] && WaitForSingleObject(g_p[i], t < lim ? lim - t : 0); if (late) { TerminateProcess(g_p[i], 9998); WaitForSingleObject(g_p[i], 3000); }
+        late = g_p[i] && WaitForSingleObject(g_p[i], 0); if (late) { TerminateProcess(g_p[i], 9998); WaitForSingleObject(g_p[i], 3000); }
         if (g_p[i]) GetExitCodeProcess(g_p[i], &x);
-        s.QuadPart = 0; GetFileSizeEx(g_o[i], &s); tail(g_o[i], o, 380); CALL(x); g_err = SEED;
-        ROW("(exit code)%s output_bytes=%s end_of_output=[%s] file=%s; in the file: SOFTWARE=%d SYSTEM=%d HARDWARE=%d SAM=%d SAM\\SAM=%d SECURITY=%d", late ? " STOPPED" : "", s.QuadPart > 100000 ? "many" : s.QuadPart ? "few" : "0", o, fsize(g_f[i]) < 0 ? "none" : fsize(g_f[i]) > 1000000 ? "large" : "small",
-            root_in(g_f[i], L"SOFTWARE"), root_in(g_f[i], L"SYSTEM"), root_in(g_f[i], L"HARDWARE"), root_in(g_f[i], L"SAM]"), root_in(g_f[i], L"SAM\\SAM"), root_in(g_f[i], L"SECURITY"));
+        s.QuadPart = 0; GetFileSizeEx(g_o[i], &s); tail(g_o[i], o, late ? 0 : 200); about(g_o[i], a); CALL(x); g_err = SEED;
+        ROW("(exit code)%s output_bytes=%s end_of_output=[%s] %s; file=%s; in the file: SOFTWARE=%d SYSTEM=%d SAM=%d SAM\\SAM=%d SECURITY=%d", late ? " STOPPED" : "", s.QuadPart > 100000 ? "many" : s.QuadPart ? "few" : "0", o, a, fsize(g_f[i]) < 0 ? "none" : fsize(g_f[i]) > 1000000 ? "large" : "small",
+            root_in(g_f[i], L"SOFTWARE"), root_in(g_f[i], L"SYSTEM"), root_in(g_f[i], L"SAM]"), root_in(g_f[i], L"SAM\\SAM"), root_in(g_f[i], L"SECURITY"));
         CloseHandle(g_o[i]); DeleteFileW(g_f[i]); if (g_p[i]) CloseHandle(g_p[i]);
     }
 }
-static const Group groups[] = { { "whole", grp_whole, 0, 0, 80000 } };
+static const Group groups[] = { { "whole", grp_whole, 0, 0, 84000 } };
 int main(int argc, char **argv) { return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440reg3"); }

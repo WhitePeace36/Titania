@@ -154,7 +154,12 @@ static void grp_zone(int arg)
 
 /* ==== tree ==== */
 static char g_prog[900]; static int g_kill;
-static void prog(LPWSTR name, DWORD st, PPROG_INVOKE_SETTING inv, PVOID arg, BOOL set)
+#ifdef _MSC_VER
+#define PROG WINAPI     /* the SDK's FN_PROGRESS; mingw leaves the convention out */
+#else
+#define PROG
+#endif
+static void PROG prog(LPWSTR name, DWORD st, PPROG_INVOKE_SETTING inv, PVOID arg, BOOL set)
 {
     const WCHAR *l = wcsstr(name, L"q1440t"); (void)arg;
     if (strlen(g_prog) < 800) sprintf(g_prog + strlen(g_prog), " %ls=%lu/%d/%d", l ? l : L"?", st, set, *inv);
