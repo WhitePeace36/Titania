@@ -183,7 +183,6 @@ ULONG tt_rpc_get_server_stack_size(void)
 }
 static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n)
 {
-    if (n && n < (256u << 10)) return 1764;   /* RPC_S_CANNOT_SUPPORT: recorded for 64 KB, while 0 (the default), 256 and 512 KB are taken */
     __atomic_store_n(&g_rpc_server_stack_size, n ? n : 256u << 10, __ATOMIC_RELEASE);
     return 0;
 }
