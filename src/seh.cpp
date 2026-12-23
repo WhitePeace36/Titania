@@ -15,6 +15,7 @@
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "nt_hook_call.h"
+#include <fcntl.h>
 #include <unwind.h>
 #include <setjmp.h>
 #include <dlfcn.h>
@@ -5018,6 +5019,30 @@ static void crash_timeout_handler(int)
     syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), s);
     _exit(128 + s);
 }
+/* Leaves the address space reservations (PROT_NONE, 1 GiB and more) out of the core dump. The kernel walks a mapping
+ * that ever held a page 4 KiB at a time, and freed ranges of the VM pool merge into its reservations (up to 128 TB;
+ * bug: the process sat in the dump for hours and ignored SIGTERM). Async-signal-safe. */
+static void core_skip_reservations(void)
+{
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[1024];
+    uintptr_t lo = 0, v = 0;
+    enum { START, END, PERM, REST } at = START;   /* "<start>-<end> <perm> ...\n" */
+    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR);)
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n') { at = START; v = 0; }
+            else if (at == START && c == '-') { lo = v; v = 0; at = END; }
+            else if (at == END && c == ' ') at = PERM;
+            else if (at == PERM) {
+                if (c == '-' && v - lo >= ((uintptr_t)1 << 30)) madvise((void *)lo, v - lo, MADV_DONTDUMP);
+                at = REST;
+            } else if (at != REST) v = v * 16 + (uintptr_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+    close(fd);
+}
+static bool crash_stop_test;   /* TitaniaSehGuardTest 0x7E570003: stop before the end, for a look at /proc/<pid>/smaps */
 static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread, bool phase2)
 {
     in_fatal_crash = 1;
@@ -5055,6 +5080,8 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
         p = crash_append_hex(buf, sizeof buf, p, rsp);
         crash_write_line(fd, buf, p, /*dup_stderr=*/true);
     }
+    core_skip_reservations();
+    if (crash_stop_test) syscall(SYS_kill, getpid(), SIGSTOP);
     size_t w0 = 0, w1 = 0;
     if (pc >= 0x10000 && tt_seh_safe_read((uintptr_t)pc, &w0, sizeof w0)) {
         if ((uintptr_t)pc + 8 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 8, &w1, sizeof w1);
@@ -5346,9 +5373,10 @@ static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return r
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
-    if (t.held || only == 0x7E570002) {
+    if (t.held || only == 0x7E570002 || only == 0x7E570003) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        crash_stop_test = only == 0x7E570003;
         if (!t.held) tt_test_fault_on_signal_stack(arg);   /* tests/hostfault.c: fatal, never the program's */
         only = 0;
     }
