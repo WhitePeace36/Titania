@@ -269,7 +269,7 @@ static void test_register_xml(void)
     HR(IRegisteredTask_get_Enabled(t, &en), S_OK); CHECK(en == VARIANT_TRUE);
     HR(IRegisteredTask_get_LastRunTime(t, &date), SCHED_S_TASK_HAS_NOT_RUN); CHECK(date == 0);
     HR(IRegisteredTask_get_LastTaskResult(t, &res), S_OK); CHECK(res == SCHED_S_TASK_HAS_NOT_RUN);
-    HR(IRegisteredTask_get_NextRunTime(t, &date), SCHED_S_TASK_NO_MORE_RUNS);
+    HR(IRegisteredTask_get_NextRunTime(t, &date), SCHED_S_TASK_NOT_SCHEDULED); CHECK(date == 0);   /* no trigger: Windows 26100, sweep169 runs.NextRunTime.no_trigger */
 
     /* the file in system32\Tasks: UTF-16 with a BOM, as on Windows */
     WCHAR file[MAX_PATH];
