@@ -100,17 +100,17 @@ bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view)
     close_key(h);
     return true;
 }
-/* the key in that view: its contents through a handle of the view, then the key (RegDeleteTree has no view) */
+/* the key in that view (RegDeleteTree has none: a handle of the root has it), by name in one call: what refuses to go, the user's
+ * own hive below HKEY_USERS, is not emptied (bug) */
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
     if (!tt_reg_names_a_key(key) || key.back() == u'\\') return;   /* ("CLSID\\" and an empty name) */
     rb_reg_tree(root, key, view);
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, nullptr);
+    if (api<create_t>("advapi32", "RegCreateKeyExW")(root, (const WCHAR *)u"", 0, nullptr, 0, 0x20019 /* KEY_READ */ | view, nullptr, &h, nullptr)) return;
+    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, wc(key));
     close_key(h);
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD)>("advapi32", "RegDeleteKeyExW")(root, wc(key), view, 0);
 }
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {

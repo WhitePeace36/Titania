@@ -2633,17 +2633,40 @@ static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const us
     return out;
 }
 
+static bool skip_row(Package *p, const char *table, const ustr &row, int root, const ustr &key, const char *why)
+{
+    p->log("%s row %s, root %d, key %s: skipped, %s", table, u8(row).c_str(), root, u8(key).c_str(), why);
+    return true;
+}
+/* a NUL ([~]) ends the formatted key or value name early: another key or value than the row means */
+static bool cut_name(Package *p, const char *table, const ustr &row, int root, const ustr &key, const ustr &name)
+{
+    return (key + name).find(u'\0') != ustr::npos && skip_row(p, table, row, root, key, "a NUL in its key or name");
+}
+/* the key of a row that deletes a tree; false: such a row deletes nothing. A property without a value would make it another key,
+ * mostly one above (Key `[UNDEFINED]`: all of HKCU, bug); in a group, {\[X]}, it is meant to go. (Windows' answer is not recorded.) */
+static bool tree_key(Package *p, const char *table, const ustr &row, int root, ustr raw, ustr &key)
+{
+    auto gap = [](const ustr &s) { return s.empty() || s.front() == u'\\' || s.back() == u'\\' || s.find(u"\\\\") != ustr::npos; };
+    while (!raw.empty() && raw.back() == u'\\') raw.pop_back();
+    Formatter f{ p, nullptr, true, true };
+    key = f.run(raw);
+    if (!f.empty_keys && tt_reg_names_a_key(key) && (key == raw || !gap(key))) return true;
+    return !skip_row(p, table, row, root, key, "the name of the tree to delete is not complete");
+}
+
 static UINT act_write_registry(Package *p)
 {
     if (!has_table(p, "Registry")) return ERROR_SUCCESS;
     std::vector<Ptr<Record>> rows;
-    query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`", rows);
+    query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_`, `Registry` FROM `Registry`", rows);
     for (auto &r : rows) {
         auto c = p->comps.find(r->str(5));
         if (c == p->comps.end() || (c->second.action != IS_LOCAL && c->second.action != IS_SOURCE)) continue;
         HKEY_ root = registry_root(p, r->integer(1));
         DWORD view = comp_view(c->second);
         ustr key = p->format(r->str(2)), name = p->format(r->str(3));
+        if (cut_name(p, "Registry", r->str(6), r->integer(1), key, name)) continue;
         bool has_value = !r->null(4);
         ustr value = p->format(r->str(4));
         if (!has_value && (name == u"+" || name == u"-" || name == u"*" || name.empty())) {
@@ -2719,35 +2742,19 @@ static void delete_key_if_empty(HKEY_ root, ustr key, DWORD view)
     }
 }
 
-/* the key of a row that deletes a tree; false: such a row deletes nothing. A property without a value at its end or between two
- * backslashes would name the key above or beside the one meant (Key `[UNDEFINED]`: all of HKCU, bug), a NUL ([~]) ends the name
- * early. (What Windows deletes then is not recorded.) */
-static bool tree_key(Package *p, const ustr &raw, ustr &key)
-{
-    auto gap = [](const ustr &s) { return s.empty() || s.front() == u'\\' || s.back() == u'\\' || s.find(u"\\\\") != ustr::npos; };
-    ustr head = raw;
-    while (!head.empty() && head.back() == u'\\') head.pop_back();
-    const size_t last = !head.empty() && head.back() == u']' ? head.rfind(u'[') : ustr::npos;
-    const bool plain = key == raw;
-    if (plain) key = head;
-    if (tt_reg_names_a_key(key) && (plain || !gap(key)) && (last == ustr::npos || p->format(head.substr(0, last)) != p->format(head))) return true;
-    p->log("Registry key %s = %s: not deleted, the name is not complete", u8(raw).c_str(), u8(key).c_str());
-    return false;
-}
-
 static UINT act_remove_registry(Package *p)
 {
     std::vector<Ptr<Record>> rows;
     if (has_table(p, "Registry")) {
-        query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`", rows);
+        query(p, "SELECT `Root`, `Key`, `Name`, `Value`, `Component_`, `Registry` FROM `Registry`", rows);
         for (auto &r : rows) {
             auto c = p->comps.find(r->str(5));
             if (c == p->comps.end() || !really_remove(p, c->second)) continue;
             HKEY_ root = registry_root(p, r->integer(1));
             DWORD view = comp_view(c->second);
             ustr key = p->format(r->str(2)), name = p->format(r->str(3));
-            if (r->null(4) && (name == u"-" || name == u"*")) { if (tree_key(p, r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
-            if ((r->null(4) && name == u"+") || (key + name).find(u'\0') != ustr::npos) continue;   /* (a NUL: another key or value) */
+            if (r->null(4) && (name == u"-" || name == u"*")) { if (tree_key(p, "Registry", r->str(6), r->integer(1), r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
+            if ((r->null(4) && name == u"+") || cut_name(p, "Registry", r->str(6), r->integer(1), key, name)) continue;
             if (r->null(4) && name.empty()) { schedule(p, [root, key, view]() { delete_key_if_empty(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
             ustr val = p->format(r->str(4));
             if (val.find(u'\0') != ustr::npos && (val.empty() || val[0] != u'#')) {
@@ -2785,15 +2792,15 @@ static UINT act_remove_registry(Package *p)
     }
     /* RemoveRegistry: deleted when the component is installed */
     if (has_table(p, "RemoveRegistry")) {
-        query(p, "SELECT `Root`, `Key`, `Name`, `Component_` FROM `RemoveRegistry`", rows);
+        query(p, "SELECT `Root`, `Key`, `Name`, `Component_`, `RemoveRegistry` FROM `RemoveRegistry`", rows);
         for (auto &r : rows) {
             auto c = p->comps.find(r->str(4));
             if (c == p->comps.end() || c->second.action != IS_LOCAL) continue;
             HKEY_ root = registry_root(p, r->integer(1));
             DWORD view = comp_view(c->second);
             ustr key = p->format(r->str(2)), name = p->format(r->str(3));
-            if (name == u"-") { if (tree_key(p, r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); }
-            else if ((key + name).find(u'\0') == ustr::npos) schedule(p, [root, key, name, view]() { reg_delete_value(root, key, name, view); return (UINT)ERROR_SUCCESS; });
+            if (name == u"-") { if (tree_key(p, "RemoveRegistry", r->str(5), r->integer(1), r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); }
+            else if (!cut_name(p, "RemoveRegistry", r->str(5), r->integer(1), key, name)) schedule(p, [root, key, name, view]() { reg_delete_value(root, key, name, view); return (UINT)ERROR_SUCCESS; });
         }
     }
     return ERROR_SUCCESS;

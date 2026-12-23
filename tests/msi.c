@@ -5335,26 +5335,30 @@ static void test_msi_p2_3_apis(const char *pkg)
     }
 }
 
-/* a RemoveRegistry row with Name "-", and a Registry row with Name "-" on removal, whose key formats to the key above, to one beside
- * it or to nothing delete nothing (bug: Key `[NOPROP]` emptied HKEY_CURRENT_USER and the installation succeeded) */
+/* (Registry rows also write: a NUL does not lead to the value of another key)
+ * a RemoveRegistry row with Name "-", and a Registry row with Name "-" on removal, whose key formats to the key above, to one beside
+ * it or to nothing delete nothing, and the user's own hive is not emptied (bug: Key `[NOPROP]` emptied HKEY_CURRENT_USER and the installation succeeded) */
 static BOOL whole(HKEY root, const char *key)
 {
-    char b[16]; DWORD n = sizeof b; return !RegGetValueA(root, key, "V", RRF_RT_REG_SZ, NULL, b, &n) && !strcmp(b, "whole");
+    char b[16]; DWORD n = sizeof b, m = sizeof b;   /* (in both views) */
+    return !RegGetValueA(root, key, "V", RRF_RT_REG_SZ | 0x00010000, NULL, b, &n) && !strcmp(b, "whole") && !RegGetValueA(root, key, "V", RRF_RT_REG_SZ | 0x00020000, NULL, b, &m) && !strcmp(b, "whole");
 }
 static int test_key_names(void)
 {
     static const struct { int root; const char *key, *name; BOOL gone; } in[] = {
         { 1, "[NOPROP]", "-" }, { 2, "[NOPROP]", "-" }, { 1, "Software\\[NOPROP]", "-" }, { 2, "Software\\[NOPROP]", "-" }, { 1, "Software\\TitaniaOther[~]zz", "-" }, { 1, "Software\\[~]zz", "-" }, { 1, "[~]zz", "-" },
         { 1, "Software\\TitaniaOther[NOPROP]", "-" }, { 1, "Software\\TitaniaOther\\[NOPROP]", "-" }, { 1, "Software\\[NOPROP]\\TitaniaOther", "-" }, { 1, "Software\\[NOPROP]\\", "-" }, { 1, "\\", "-" },
+        { 3, "[UserSID]", "-" }, { 1, "Software\\TitaniaOther[[GOOD]]", "-" }, { 1, "Software\\[NOPROP]TitaniaOther", "-" }, { 1, "Software\\TitaniaOther[NOPROP]\\sub", "-" },
         { 1, "Software\\TitaniaOther[~]zz", "V" }, { 1, "Software\\TitaniaOther", "V[~]zz" },
-        { 1, "Software\\Titania[GOOD]", "-", TRUE }, { 1, "Software\\TitaniaGone\\", "-", TRUE }, { 1, "Software\\[GOOD2]\\sub", "-", TRUE } };
+        { 1, "Software\\Titania[GOOD]", "-", TRUE }, { 1, "Software\\TitaniaGone\\", "-", TRUE }, { 1, "Software\\[GOOD2]\\sub", "-", TRUE },
+        { 1, "Software\\[GOOD2]\\", "-", TRUE }, { 1, "Software\\TitaniaGone{\\[NOPROP]}", "-", TRUE } };
     char pkg[MAX_PATH]; need_own_prefix();
     GetTempPathA(MAX_PATH - 16, testdir); path(pkg, "names.msi"); MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     for (int c = 0; c < (int)(sizeof in / sizeof *in); c++) for (int removal = 0; removal < 2; removal++) {
         MSIHANDLE db, si; HKEY k;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 8; i++) {
             char sub[60]; snprintf(sub, sizeof sub, "Software\\Titania%s\\sub", i & 1 ? "Gone" : "Other");
-            for (int up = 0; up < 2; up++) { CHECK(!RegCreateKeyA(i & 2 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, sub, &k) && !RegSetValueExA(k, "V", 0, REG_SZ, (const BYTE *)"whole", 6)); RegCloseKey(k); *strrchr(sub, '\\') = 0; }
+            for (int up = 0; up < 2; up++) { CHECK(!RegCreateKeyExA(i & 2 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, sub, 0, NULL, 0, KEY_ALL_ACCESS | (i & 4 ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), NULL, &k, NULL) && !RegSetValueExA(k, "V", 0, REG_SZ, (const BYTE *)"whole", 6)); RegCloseKey(k); *strrchr(sub, '\\') = 0; }
         }
         DeleteFileA(pkg); CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0); create_schema(db);
         static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'" };
@@ -5365,7 +5369,7 @@ static int test_key_names(void)
         sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F', 'C')");
         sql(db, "CREATE TABLE `RemoveRegistry` (`RemoveRegistry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL LOCALIZABLE, `Name` CHAR(255) LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `RemoveRegistry`)");
         sqlf(db, "INSERT INTO `%s` (`%s`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', %d, '%s', '%s', 'C')", removal ? "Registry" : "RemoveRegistry", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name);
-        for (int i = 0; sequence[i][0]; i++) if (strstr("CostInitialize FileCost CostFinalize InstallValidate InstallInitialize ProcessComponents RemoveRegistryValues RegisterProduct PublishFeatures PublishProduct InstallFinalize", sequence[i][0]))
+        for (int i = 0; sequence[i][0]; i++) if (strstr("CostInitialize FileCost CostFinalize InstallValidate InstallInitialize ProcessComponents RemoveRegistryValues WriteRegistryValues RegisterProduct PublishFeatures PublishProduct InstallFinalize", sequence[i][0]))
             sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%s', %s)", sequence[i][0], sequence[i][2]);
         CHECKR(MsiGetSummaryInformationA(db, NULL, 5, &si), 0); MsiSummaryInfoSetPropertyA(si, 7, VT_LPSTR, 0, NULL, "Intel;1033"); MsiSummaryInfoSetPropertyA(si, 9, VT_LPSTR, 0, NULL, "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F40BBBB}");
         MsiSummaryInfoSetPropertyA(si, 14, VT_I4, 200, NULL, NULL); MsiSummaryInfoSetPropertyA(si, 15, VT_I4, 2, NULL, NULL); MsiSummaryInfoPersist(si); MsiCloseHandle(si); CHECKR(MsiDatabaseCommit(db), 0); MsiCloseHandle(db);
@@ -5375,7 +5379,6 @@ static int test_key_names(void)
         if (!user || !machine || there == in[c].gone) { printf("FAIL %s, root %d, Key %s, Name %s: HKCU %s, HKLM %s, TitaniaGone %s\n", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name, user ? "whole" : "LOST", machine ? "whole" : "LOST", there ? "there" : "gone"); fails++; }
     }
     DeleteFileA(pkg);
-    for (int i = 0; i < 2; i++) for (const char *const *s = (const char *const[]){ "Software\\TitaniaOther", "Software\\TitaniaGone", NULL }; *s; s++) RegDeleteTreeA(i ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, *s);
     if (!fails) puts("MSI NAMES OK");
     return fails != 0;
 }
