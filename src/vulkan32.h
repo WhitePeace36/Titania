@@ -12,7 +12,7 @@
  */
 #if !defined(VK32_DECLARED) && !defined(__x86_64__)
 #define VK32_DECLARED
-enum { VK32_COPY = 1, VK32_INLINE, VK32_PTR, VK32_OUTPTR, VK32_PPTR, VK32_PNEXT, VK32_UNION, VK32_BYTES, VK32_ZERO };
+enum { VK32_COPY = 1, VK32_INLINE, VK32_PTR, VK32_OUTPTR, VK32_PPTR, VK32_PNEXT, VK32_UNION, VK32_BYTES, VK32_ZERO, VK32_THUNK };
 typedef struct { int kind, woff, hoff, n, count_woff, count_hoff, aux; } vk32_member;
 typedef struct { int32_t disc; int kind, n, aux; } vk32_union_arm;
 typedef struct { int first, n; } vk32_union;
@@ -622,6 +622,7 @@ static inline __attribute__((always_inline)) void vk32_in_step(vk32_arena *a, in
         }
         break;
     }
+    case VK32_THUNK: vk32_copy4(to, from); break;   /* the thunk converts it; the way back leaves it like every pointer */
     case VK32_BYTES: vk32_copy_bytes(to, from, m->n); break;
     case VK32_ZERO: vk32_copy_bytes(to, NULL, m->n); break;
     }

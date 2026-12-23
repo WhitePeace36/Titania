@@ -57,6 +57,12 @@ static inline int vkl_same(const void *p, size_t n, unsigned seed, unsigned fiel
     F(presentStartTimeUs) F(presentEndTimeUs) F(driverStartTimeUs) F(driverEndTimeUs) F(osRenderQueueStartTimeUs) F(osRenderQueueEndTimeUs) \
     F(gpuRenderStartTimeUs) F(gpuRenderEndTimeUs)
 #define HEAP(F) F(size) F(flags)
+#define SPARSE(F) F(memoryRequirements)
+#define COUNTER(F) F(unit) F(scope) F(storage) F(uuid)
+#define FAULT_ADDRESS(F) F(addressType) F(reportedAddress) F(addressPrecision)
+#define FAULT(F) F(flags) F(groupId) F(description)
+#define COUNTER_TEXT(F) F(flags) F(name) F(category) F(description)
 
-/* vkGetSemaphoreCounterValue's semaphore: what the driver reports */
-enum { VKL_ASK_FAILURES = 1, VKL_ASK_COMMANDS, VKL_ASK_COST, VKL_COUNT_ONLY, VKL_CHECK_AGAIN };
+/* vkGetSemaphoreCounterValue's semaphore: what the driver reports. VKL_WORD_AT: the value pointer is a word of the program that
+ * the driver changes while it is called, as another thread of the program could just then. */
+enum { VKL_ASK_FAILURES = 1, VKL_ASK_COMMANDS, VKL_ASK_COST, VKL_COUNT_ONLY, VKL_CHECK_AGAIN, VKL_WORD_AT };

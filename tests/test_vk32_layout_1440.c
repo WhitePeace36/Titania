@@ -223,6 +223,50 @@ static void outputs(PFN_vkGetDeviceProcAddr gdpa, VkInstance inst, VkPhysicalDev
     for (unsigned i = 0; i < VK_MAX_MEMORY_HEAPS; i++) VKL_CHECK(HEAP, &mp.memoryHeaps[i], 230 + i);
 }
 
+/* The count of an output array comes by pointer. The driver gets a count and an array that belong together, whatever another
+ * thread writes into the program's count meanwhile, and what it did not write stays as it was. */
+static void count_by_pointer(PFN_vkGetDeviceProcAddr gdpa, VkInstance inst, VkPhysicalDevice pd)
+{
+    DEV(GetImageSparseMemoryRequirements2);
+    LOAD(inst, vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR);
+    VkImageSparseMemoryRequirementsInfo2 i = { VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2, NULL, VK_NULL_HANDLE };
+    VkSparseImageMemoryRequirements2 r[16];
+    GARBAGE(r);
+    for (unsigned k = 0; k < 16; k++) { r[k].sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2; r[k].pNext = NULL; }
+    uint32_t n = 3;
+    ask(dev, (VkSemaphore)(uintptr_t)VKL_WORD_AT, (uint64_t *)&n);
+    GetImageSparseMemoryRequirements2(dev, &i, &n, r);
+#ifndef _WIN64   /* with one memory for both the other thread's count is the last one written */
+    CHECK(n == 2);
+#endif
+    for (unsigned k = 0; k < 2; k++) VKL_CHECK(SPARSE, &r[k], 240 + k);
+    unsigned touched = 0;
+    for (unsigned k = 2; k < 16; k++) for (unsigned b = 0; b < sizeof r[k].memoryRequirements; b++) touched += ((unsigned char *)&r[k].memoryRequirements)[b] != 0xA5;
+    CHECK(touched == 0);
+
+    VkPerformanceCounterKHR c[3]; VkPerformanceCounterDescriptionKHR d[3];
+    GARBAGE(c); GARBAGE(d);
+    for (unsigned k = 0; k < 3; k++) {
+        c[k].sType = VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR; c[k].pNext = NULL;
+        d[k].sType = VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR; d[k].pNext = NULL;
+    }
+    n = 3;
+    CHECK(vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(pd, 0, &n, c, d) == VK_SUCCESS && n == 3);
+    for (unsigned k = 0; k < 3; k++) { VKL_CHECK(COUNTER, &c[k], 242 + k); VKL_CHECK(COUNTER_TEXT, &d[k], 245 + k); }
+
+    DEV(GetDeviceFaultInfoEXT); DEV(GetDeviceFaultReportsKHR);
+    VkDeviceFaultAddressInfoEXT a[3]; VkDeviceFaultInfoKHR f[3];
+    GARBAGE(a); GARBAGE(f);
+    VkDeviceFaultCountsEXT fc = { VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT, NULL, 3 };
+    VkDeviceFaultInfoEXT fi = { VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, .pAddressInfos = a };
+    CHECK(GetDeviceFaultInfoEXT(dev, &fc, &fi) == VK_SUCCESS && fc.addressInfoCount == 2 && fi.pAddressInfos == a && a[2].reportedAddress == 0xA5A5A5A5A5A5A5A5ull);
+    for (unsigned k = 0; k < 2; k++) VKL_CHECK(FAULT_ADDRESS, &a[k], 248 + k);
+    for (unsigned k = 0; k < 3; k++) { f[k].sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR; f[k].pNext = NULL; }
+    n = 3;
+    CHECK(GetDeviceFaultReportsKHR(dev, 0x1122334455667788ull, &n, f) == VK_SUCCESS && n == 3);
+    for (unsigned k = 0; k < 3; k++) VKL_CHECK(FAULT, &f[k], 250 + k);
+}
+
 /* data for a callback of the program: converted to the host's layout by the call and back for the callback */
 static int told;
 static VkBool32 VKAPI_CALL messenger(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type, const VkDebugUtilsMessengerCallbackDataEXT *d, void *user)
@@ -329,7 +373,7 @@ int main(void)
     vkGetPhysicalDeviceProperties(pd, &pp);
     if (strcmp(pp.deviceName, "vk32_layout")) { printf("FAIL: the driver is %s, not vk32_layout_icd.so (VK_DRIVER_FILES)\n", pp.deviceName); return 1; }
     float prio = 1;
-    const char *dext[] = { "VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_EXT_descriptor_buffer", "VK_NV_low_latency2", "VK_KHR_maintenance8", "VK_EXT_line_rasterization", "VK_EXT_descriptor_heap" };
+    const char *dext[] = { "VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_EXT_descriptor_buffer", "VK_NV_low_latency2", "VK_KHR_maintenance8", "VK_EXT_line_rasterization", "VK_EXT_descriptor_heap", "VK_KHR_performance_query", "VK_EXT_device_fault", "VK_KHR_device_fault" };
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, sizeof dext / sizeof *dext, dext, NULL };
     r = vkCreateDevice(pd, &dci, NULL, &dev);
@@ -349,6 +393,7 @@ int main(void)
     unsigned arrived = (unsigned)ask_driver(VKL_ASK_COMMANDS);
     CHECK(arrived == 2 * 14);
     callback_data(inst);
+    count_by_pointer(gdpa, inst, pd);
     unsigned wrong = (unsigned)ask_driver(VKL_ASK_FAILURES);
     if (wrong) { failures++; printf("FAIL: %u fields arrived wrong at the driver\n", wrong); }
     changing_count(gdpa);

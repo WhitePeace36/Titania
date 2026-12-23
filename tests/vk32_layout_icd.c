@@ -13,6 +13,7 @@
 #define EXPORT __attribute__((visibility("default")))
 static uint64_t failures, commands;
 static int count_only;   /* the instruction measurement: arrive and return */
+static uint32_t *program_word;   /* VKL_WORD_AT */
 static void vkl_bad(const char *what, const char *field, unsigned seed)
 {
     if (failures++ < 40) fprintf(stderr, "driver: %s.%s (structure %u) is not what the program wrote\n", what, field, seed);
@@ -235,6 +236,54 @@ static VKAPI_ATTR void VKAPI_CALL GetLatencyTimingsNV(VkDevice dev, VkSwapchainK
     for (unsigned k = 0; k < 2; k++) VKL_FILL(FRAME_REPORT, &i->pTimings[k], 220 + k);
     i->timingCount = 2;
 }
+/* The array holds as many structures as the count says, also when the program's own count is raised after the conversion and
+ * before this reads it; a second time after the answer: only the two structures written here go back. */
+static VKAPI_ATTR void VKAPI_CALL GetImageSparseMemoryRequirements2(VkDevice dev, const VkImageSparseMemoryRequirementsInfo2 *i, uint32_t *n, VkSparseImageMemoryRequirements2 *r)
+{
+    (void)dev; (void)i;
+    *program_word = 16;
+    uint32_t good = 0;
+    while (good < *n && r[good].sType == VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2 && !r[good].pNext) good++;
+    WANT(good == *n);
+    for (unsigned k = 0; k < 2; k++) VKL_FILL(SPARSE, &r[k], 240 + k);
+    *n = 2;
+    *program_word = 16;
+}
+/* two arrays with one count */
+static VKAPI_ATTR VkResult VKAPI_CALL EnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(VkPhysicalDevice pd, uint32_t family, uint32_t *n, VkPerformanceCounterKHR *c, VkPerformanceCounterDescriptionKHR *d)
+{
+    (void)pd;
+    WANT(family == 0 && *n == 3);
+    for (unsigned k = 0; k < 3; k++) {
+        int whole = c[k].sType == VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR && !c[k].pNext && d[k].sType == VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR && !d[k].pNext;
+        WANT(whole);
+        if (!whole) break;
+        VKL_FILL(COUNTER, &c[k], 242 + k);
+        VKL_FILL(COUNTER_TEXT, &d[k], 245 + k);
+    }
+    return VK_SUCCESS;
+}
+/* an array whose count is in another structure, and one whose count has a name of its own */
+static VKAPI_ATTR VkResult VKAPI_CALL GetDeviceFaultInfoEXT(VkDevice dev, VkDeviceFaultCountsEXT *n, VkDeviceFaultInfoEXT *f)
+{
+    (void)dev;
+    WANT(n->addressInfoCount == 3 && f->pAddressInfos && !f->pVendorInfos);
+    for (unsigned k = 0; k < 2; k++) VKL_FILL(FAULT_ADDRESS, &f->pAddressInfos[k], 248 + k);
+    n->addressInfoCount = 2;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL GetDeviceFaultReportsKHR(VkDevice dev, uint64_t timeout, uint32_t *n, VkDeviceFaultInfoKHR *f)
+{
+    (void)dev;
+    WANT(*n == 3 && timeout == 0x1122334455667788ull);
+    for (unsigned k = 0; k < 3; k++) {
+        int whole = f[k].sType == VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR && !f[k].pNext;
+        WANT(whole);
+        if (!whole) break;
+        VKL_FILL(FAULT, &f[k], 250 + k);
+    }
+    return VK_SUCCESS;
+}
 static VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *m)
 {
     (void)pd;
@@ -255,6 +304,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL GetSemaphoreCounterValue(VkDevice dev, VkS
     case VKL_ASK_COMMANDS: *v = commands; return VK_SUCCESS;
     case VKL_COUNT_ONLY: count_only = 1; return VK_SUCCESS;
     case VKL_CHECK_AGAIN: count_only = 0; return VK_SUCCESS;
+    case VKL_WORD_AT: program_word = (uint32_t *)v; return VK_SUCCESS;
     }
     if (fd == -2 && getenv("VKL_NO_COUNTER")) fd = -1;   /* to try the other way */
     if (fd == -2) {
@@ -284,7 +334,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceExtensionProperties(const
 static VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *l, uint32_t *n, VkExtensionProperties *out)
 {
     static const VkExtensionProperties e[] = { { "VK_KHR_deferred_host_operations", 4 }, { "VK_KHR_acceleration_structure", 13 }, { "VK_EXT_descriptor_buffer", 1 },
-        { "VK_NV_low_latency2", 2 }, { "VK_KHR_maintenance8", 1 }, { "VK_EXT_line_rasterization", 1 }, { "VK_EXT_descriptor_heap", 1 } };
+        { "VK_NV_low_latency2", 2 }, { "VK_KHR_maintenance8", 1 }, { "VK_EXT_line_rasterization", 1 }, { "VK_EXT_descriptor_heap", 1 }, { "VK_KHR_performance_query", 1 }, { "VK_EXT_device_fault", 2 }, { "VK_KHR_device_fault", 1 } };
     (void)pd; (void)l;
     return EnumerateExtensions(e, sizeof e / sizeof *e, n, out);
 }
@@ -333,6 +383,7 @@ static PFN_vkVoidFunction find(const char *name)
 #define T(f) { "vk" #f, (PFN_vkVoidFunction)f },
         T(CmdPipelineBarrier2) T(UpdateDescriptorSets) T(CmdBeginRendering) T(QueueSubmit2) T(CmdCopyBuffer2) T(CmdCopyBufferToImage2) T(CreateRenderPass2) T(CmdBuildAccelerationStructuresKHR)
         T(GetDescriptorEXT) T(CmdPushDataEXT) T(WriteResourceDescriptorsEXT) T(CreateComputePipelines) T(CreateGraphicsPipelines) T(GetBufferMemoryRequirements2) T(GetLatencyTimingsNV)
+        T(GetImageSparseMemoryRequirements2) T(EnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR) T(GetDeviceFaultInfoEXT) T(GetDeviceFaultReportsKHR)
         T(GetPhysicalDeviceMemoryProperties) T(GetPhysicalDeviceMemoryProperties2) T(GetSemaphoreCounterValue)
         T(EnumerateInstanceExtensionProperties) T(EnumerateDeviceExtensionProperties) T(CreateInstance) T(DestroyInstance) T(EnumeratePhysicalDevices)
         T(GetPhysicalDeviceProperties) T(GetPhysicalDeviceProperties2) T(GetPhysicalDeviceQueueFamilyProperties) T(GetPhysicalDeviceQueueFamilyProperties2)
