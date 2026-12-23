@@ -37,6 +37,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <linux/sockios.h>
 #include <sys/mman.h>
@@ -1015,7 +1016,7 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
 /* Synchronous poll that wakes on queued user APCs / NtAlertThread when opened with FILE_SYNCHRONOUS_IO_ALERT. */
 int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t nfds, int timeout_ms)
 {
-    if (!alertable || nfds > 2) return sio.poll(pfs, nfds, timeout_ms);
+    if (!alertable || nfds > 3) return sio.poll(pfs, nfds, timeout_ms);
     tt_thread *me = tt_current();
     if (!me) return sio.poll(pfs, nfds, timeout_ms);
     auto has_alert = [&]() -> bool {
@@ -1075,7 +1076,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t diff_ms = (deadline_ns - now_ns + 999999ull) / 1000000ull;
             rem = diff_ms > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)diff_ms;
         }
-        struct pollfd apfs[3];
+        struct pollfd apfs[4];
         for (size_t i = 0; i < nfds; i++) apfs[i] = pfs[i];
         apfs[nfds] = { efd, POLLIN, 0 };
         int r = sio.poll(apfs, nfds + 1, rem);
@@ -1122,11 +1123,63 @@ static inline void atomic_dec_sat(uint32_t *v)
     while (cur > 0 && !__atomic_compare_exchange_n(v, &cur, cur - 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
 }
 namespace {
+/* The sidecar of a write in another process has no readiness that a read could poll for: the read looks every 5 ms. One
+ * that goes on waiting watches the pipe's namespace file instead, which xpw_try_start_write touches when a sidecar is
+ * there (bug: 200 wake-ups a second for each thread that waits so). All reads share the process' one inotify instance
+ * (a user has as few as 128): whoever finds it readable empties it and wakes all of them, each through its own eventfd,
+ * because a poll that looks again after that finds the instance empty and sleeps on. */
+struct side_wait { const tt_pipe *p; int fd; uint64_t thread; };
+pthread_mutex_t side_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<side_wait> side_waits;   /* side_lock */
+uint32_t side_count;                 /* atomic: their number */
+int side_ino = -1;
+/* p: the reads of this pipe, NULL: all, when the instance has something to tell (under the lock: a thread that is
+ * suspended or ended between the two would keep it from the others) */
+void side_wake(const tt_pipe *p)
+{
+    char ev[1024]; ssize_t r; bool any = p;
+    uint64_t one = 1;
+    tt::ScopedLock l(side_lock);
+    while (!p && ((r = ::read(side_ino, ev, sizeof ev)) > 0 || (r < 0 && errno == EINTR))) any = true;
+    for (const side_wait &s : side_waits) if (any && (!p || s.p == p)) (void)!write(s.fd, &one, sizeof one);
+}
+/* those of a descriptor, or of a thread that TerminateThread ended */
+void side_drop(int fd, uint64_t thread)
+{
+    tt::ScopedLock l(side_lock);
+    for (size_t i = side_waits.size(); i--; ) if (side_waits[i].fd == fd || (thread && side_waits[i].thread == thread)) {
+        close(side_waits[i].fd);
+        side_waits.erase(side_waits.begin() + (ptrdiff_t)i);
+        __atomic_sub_fetch(&side_count, 1, __ATOMIC_RELAXED);
+    }
+}
+struct SidecarWatch {
+    int fd = -1;
+    bool open(const tt_pipe *p)
+    {
+        char path[32]; snprintf(path, sizeof path, "/proc/self/fd/%d", p->n->fd);
+        tt::ScopedLock l(side_lock);
+        if (side_ino < 0) __atomic_store_n(&side_ino, inotify_init1(IN_NONBLOCK | IN_CLOEXEC), __ATOMIC_RELEASE);
+        if (side_ino < 0 || inotify_add_watch(side_ino, path, IN_ATTRIB) < 0 || (fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) return false;
+        side_waits.push_back({ p, fd, tt_issuer() });
+        __atomic_add_fetch(&side_count, 1, __ATOMIC_RELAXED);
+        return true;
+    }
+    void woke(bool ino)
+    {
+        uint64_t v; ssize_t r;
+        if (ino) side_wake(nullptr);
+        do r = ::read(fd, &v, sizeof v); while (r < 0 && errno == EINTR);
+    }
+    ~SidecarWatch() { if (fd >= 0) side_drop(fd, 0); }
+};
 NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got, bool sio_on = false, tt_object *owner = nullptr)
 {
     tt_sio_on on(sio_on && block ? owner : nullptr);   /* CancelIoEx(h, NULL) reaches the wait */
     tt::SyncIo sio(sio_on);
     bool marked_busy = false;
+    SidecarWatch side;
+    int looks = 0;
     struct SyncBusyGuard {
         tt_object *o;
         bool *on;
@@ -1136,7 +1189,12 @@ NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *go
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
         /* Drain p->left and AF_UNIX before checking cross-process xpw sidecar so FIFO is never inverted. */
         NTSTATUS st;
-        { tt::ScopedLock l(p->rl); st = recv_locked(p, fd, (char *)buf, n, got); }
+        {
+            tt::ScopedLock l(p->rl);
+            st = recv_locked(p, fd, (char *)buf, n, got);
+            /* a rest stays here, where the poll of another read that sleeps does not see it: wake it (bug: it slept on) */
+            if (st != ST_PENDING && p->left_size() && __atomic_load_n(&side_count, __ATOMIC_RELAXED) > (side.fd >= 0)) side_wake(p);
+        }
         if (st != ST_PENDING) {
             if (st == ST_PIPE_BROKEN && owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
             return st;
@@ -1155,8 +1213,13 @@ NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *go
             if (__atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != me ||
                 __atomic_load_n(&sl->client_pid, __ATOMIC_ACQUIRE) != me) poll_ms = 5;
         }
-        struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-        if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, poll_ms) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
+        if (poll_ms > 0 && p->n) {   /* nothing for 100 ms: a long wait, worth a watch */
+            if (side.fd < 0 && ++looks > 20) { looks = 0; if (side.open(p)) continue; }   /* (what came before the watch) */
+            if (side.fd >= 0) poll_ms = -1;
+        }
+        struct pollfd pfs[3] = { { fd, POLLIN | POLLRDHUP, 0 }, { side.fd, POLLIN, 0 }, { side_ino, POLLIN, 0 } }, &pf = pfs[0];
+        if (pipe_sio_poll_n(sio, sio_on && p->alertable, pfs, side.fd >= 0 ? 3 : 1, poll_ms) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
+        if (pfs[1].revents || pfs[2].revents) side.woke(pfs[2].revents);
         if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;   /* DisconnectNamedPipe from another thread */
     }
 }
@@ -2593,6 +2656,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         p->xpw = op;
         __atomic_store_n(&p->xpw_busy, 1u, __ATOMIC_RELEASE);
     }
+    fchmod(p->n->fd, 0600);   /* wakes the reads that wait for it (SidecarWatch) */
     unguard(p->n);
     tt_pipe_transfer_pends(o);
     pthread_t th; pthread_attr_t attr; pthread_attr_init(&attr);
@@ -3493,6 +3557,7 @@ static void live_pipe_remove(tt_object *o)
 }
 void tt_pipe_thread_gone(tt_thread *t)
 {
+    if (t && t->serial && __atomic_load_n(&side_count, __ATOMIC_RELAXED)) side_drop(-1, t->serial);
     if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE) || !pipe_issuer_has(t->serial)) return;
     std::vector<tt_object *> snap;
     {

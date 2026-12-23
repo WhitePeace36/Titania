@@ -9314,3 +9314,8 @@ src/process_suspend.cpp        ^test_idle_clock_1440\b
 src/orpc.cpp                   ^test_idle_clock_1440\b
 src/debugapi.cpp               ^test_idle_clock_1440\b
 tests/test_idle_clock_1440.c   ^test_idle_clock_1440\b
+src/pipe.cpp                   ^test_idle_threads_1440\b
+src/xinput.cpp                 ^test_idle_threads_1440\b
+src/mfsinks.cpp                ^test_idle_threads_1440\b
+src/dshow_source.cpp           ^test_idle_threads_1440\b
+tests/test_idle_threads_1440.c ^test_idle_threads_1440\b

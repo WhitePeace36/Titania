@@ -364,7 +364,8 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
     while (f->done_.empty() && !f->flushing_) {
         REFERENCE_TIME n = now_100ns();
         if (timeout != 0xFFFFFFFF && n >= deadline) break;
-        cond_wait_ms(&f->io_cond_, &f->io_lock_, timeout == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+        if (timeout == 0xFFFFFFFF) pthread_cond_wait(&f->io_cond_, &f->io_lock_);
+        else cond_wait_ms(&f->io_cond_, &f->io_lock_, (DWORD)((deadline - n) / 10000 + 1));
     }
     const bool got = !f->done_.empty();
     std::pair<IMediaSample_ *, DWORD_PTR> d{ nullptr, 0 };

@@ -558,9 +558,7 @@ public:
         s->has_presenter_tid_ = true;
         while (!s->shutdown_) {
             if (s->items_.empty() || s->state_ != RUNNING || s->timer_) {
-                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                ts.tv_nsec += 50 * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-                pthread_cond_clockwait(&s->cond_, &s->lock_, CLOCK_MONOTONIC, &ts);
+                pthread_cond_wait(&s->cond_, &s->lock_);
                 continue;
             }
             ComRef<IMFPresentationClock_> clock = s->clock_;
@@ -742,6 +740,7 @@ public:
             old_k.swap(timer_key_);
             timer_active_ = false;
             timer_gen_++;
+            wake();   /* without a timer the presenter's */
         }
         if (old_t && old_k) old_t.get()->CancelTimer(old_k.get());
         old_k.reset();
