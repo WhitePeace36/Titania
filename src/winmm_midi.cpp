@@ -118,7 +118,7 @@ struct Synth {
     std::atomic<bool> quit{false};
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     bool ready = false;
-    bool stopping = false;
+    pid_t stopper = 0;   /* life: the thread in synth_stop */
     HRESULT init_hr = S_OK;
 };
 Synth g;
@@ -539,12 +539,42 @@ DWORD WINAPI render_thread(void *)
     return 0;
 }
 
+/* ends the render thread; g.life is held, but not while it waits. Everything stays in place until the thread is over: when the program
+ * ends the calling thread in here, the next one does it again (bug: every later midiOutOpen and midiOutClose hung) */
+void synth_stop()
+{
+    g.stopper = tt_current()->tid;
+    g.quit = true;
+    HANDLE th = g.thread, ev = g.event;
+    pthread_mutex_unlock(&g.life);
+    if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+    if (th) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
+    pthread_mutex_lock(&g.life);
+    { tt::ScopedLock gl(g.lock); g.event = nullptr; }
+    g.thread = nullptr;
+    g.ready = false;
+    g.stopper = 0;
+    pthread_cond_broadcast(&g.cv);
+    pthread_mutex_unlock(&g.life);
+    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (th) close_h(th);
+    if (ev) close_h(ev);
+    pthread_mutex_lock(&g.life);
+}
+/* g.life held: until no thread is in synth_stop */
+void synth_settle()
+{
+    while (g.stopper) {
+        if (tt_thread_tid_stopped(g.stopper, false)) synth_stop();
+        else tt_cond_wait_look(&g.cv, &g.life);
+    }
+}
 /* every opener waits for the render thread's start and gets its result (bug: a second opener
  * returned while the first was still starting the thread, and kept a handle after a failed start) */
 MMRESULT synth_acquire()
 {
     tt::ScopedLock l(g.life);
-    while (g.stopping) pthread_cond_wait(&g.cv, &g.life);
+    synth_settle();
     bool first = false;
     { tt::ScopedLock gl(g.lock); first = (g.users++ == 0); }
     if (first) {
@@ -562,58 +592,16 @@ MMRESULT synth_acquire()
     { tt::ScopedLock gl(g.lock); last = (--g.users == 0); }
     if (last) {
         tt_log("midi: no audio stream for the synthesiser (hr %#x)\n", (unsigned)hr);
-        HANDLE th = g.thread;
-        g.thread = nullptr;
-        g.ready = false;
-        g.stopping = true;
-        l.unlock();
-        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (th) { api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF); close_h(th); }
-        HANDLE ev;
-        { tt::ScopedLock gl(g.lock); ev = g.event; g.event = nullptr; }
-        if (ev) close_h(ev);
-        {
-            tt::ScopedLock l2(g.life);
-            g.stopping = false;
-        }
-        pthread_cond_broadcast(&g.cv);
+        synth_stop();
     }
     return hr == E_OUTOFMEMORY ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
 }
 void synth_release()
 {
-    HANDLE th = nullptr, ev = nullptr;
-    {
-        tt::ScopedLock l(g.life);
-        while (g.stopping) pthread_cond_wait(&g.cv, &g.life);
-        {
-            tt::ScopedLock gl(g.lock);
-            if (--g.users) return;
-            ev = g.event;
-        }
-        g.quit = true;
-        th = g.thread;
-        g.thread = nullptr;
-        g.ready = false;
-        g.stopping = true;
-    }
-    if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (th) {
-        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
-        close_h(th);
-    }
-    {
-        tt::ScopedLock gl(g.lock);
-        ev = g.event;
-        g.event = nullptr;
-    }
-    if (ev) close_h(ev);
-    {
-        tt::ScopedLock l(g.life);
-        g.stopping = false;
-    }
-    pthread_cond_broadcast(&g.cv);
+    tt::ScopedLock l(g.life);
+    synth_settle();
+    { tt::ScopedLock gl(g.lock); if (--g.users) return; }
+    synth_stop();
 }
 
 /* ================================================================ MIDI port discovery (GM synth + PipeWire/ALSA seq + virtual loopback) */
@@ -1383,17 +1371,17 @@ void deliver_in_short_unlocked(MidiIn *m, DWORD msg, int depth = 0)
     deliver_in_short_cb((HANDLE)m, cb, ts, msg, depth);
 }
 
-void deliver_in_long_cb(const CbInfo &cb, MIDIHDR_ *hdr, DWORD ts, const uint8_t *data, DWORD len)
+/* in_lock held: m's next header leaves the queue with the data in it. In one step, as midiInReset gives back what is queued and the
+ * program frees the rest (bug: the data were copied after the lock, into freed memory). nullptr: the header is not writable */
+MIDIHDR_ *take_long(MidiIn *m, const uint8_t *data, DWORD len)
 {
-    /* one of our threads, and the program may free the header or its buffer at any time */
-    MIDIHDR_ s;
-    if (hdr && tt_mem_writable(hdr, HDR_MIN) && tt_peek_copy(&s, hdr, HDR_MIN)) {
-        DWORD n = len < s.dwBufferLength ? len : s.dwBufferLength;
-        if (!tt_poke_copy(s.lpData, data, n)) n = 0;
-        tt_poke(&hdr->dwBytesRecorded, n);
-        hdr_done(hdr);
-        fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
-    }
+    MIDIHDR_ *hdr = m->queued.front(), s;
+    m->queued.pop_front();
+    if (!tt_peek_copy(&s, hdr, HDR_MIN) || !tt_poke(&hdr->dwBytesRecorded, (DWORD)0)) return nullptr;
+    DWORD n = len < s.dwBufferLength ? len : s.dwBufferLength;
+    if (tt_poke_copy(s.lpData, data, n)) tt_poke(&hdr->dwBytesRecorded, n);
+    hdr_done(hdr);
+    return hdr;
 }
 
 void deliver_in_long_unlocked(MidiIn *m, const uint8_t *data, DWORD len)
@@ -1405,13 +1393,12 @@ void deliver_in_long_unlocked(MidiIn *m, const uint8_t *data, DWORD len)
     {
         tt::ScopedLock l(in_lock);
         if (!m->running || m->closing || m->queued.empty()) return;
-        hdr = m->queued.front();
-        m->queued.pop_front();
+        hdr = take_long(m, data, len);
         cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
         uint64_t now = tt_monotonic_100ns();
         ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
     }
-    deliver_in_long_cb(cb, hdr, ts, data, len);
+    if (hdr) fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
 }
 
 void deliver_virtual_short(DWORD msg, int depth)
@@ -1443,15 +1430,14 @@ void deliver_virtual_long(const uint8_t *data, DWORD len)
         uint64_t now = tt_monotonic_100ns();
         for (MidiIn *m : in_handles) {
             if (!m->closing && m->running && m->kind == PORT_VIRTUAL && !m->queued.empty()) {
-                MIDIHDR_ *hdr = m->queued.front();
-                m->queued.pop_front();
+                MIDIHDR_ *hdr = take_long(m, data, len);
                 DWORD ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
                 dsts.push_back({ { (HANDLE)m, m->cb_type, m->cb, m->inst }, hdr, ts });
             }
         }
     }
     for (const Target &t : dsts)
-        deliver_in_long_cb(t.cb, t.hdr, t.ts, data, len);
+        if (t.hdr) fire_cb(t.cb, MIM_LONGDATA, (DWORD_PTR)t.hdr, (DWORD_PTR)t.ts);
 }
 
 DWORD WINAPI alsa_in_thread(void *arg)

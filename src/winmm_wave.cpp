@@ -229,7 +229,7 @@ struct wave_out {
 
 pthread_mutex_t handles_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t handles_idle = PTHREAD_COND_INITIALIZER;
-DWORD device_volume = 0xFFFFFFFF;            /* waveOutSetVolume on the device ID */
+DWORD device_volume[64];                     /* waveOutSetVolume on a device ID; inverted: 0 is full */
 wave_out *handles[64];
 struct WaveOutUse {
     wave_out *w = nullptr;
@@ -909,10 +909,21 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
     }
     return fill_position(t, size, bytes, w->fmt, frames);
 }
+namespace {
+ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr);
+float volume_level(DWORD vol) { return (float)std::max((WORD)vol, (WORD)(vol >> 16)) / 65535.0f; }
+/* the device number that waveOutGetVolume and waveOutSetVolume were given instead of a handle; -1: a handle, or nothing */
+int volume_device(HANDLE h)
+{
+    if ((ULONG_PTR)h == WAVE_MAPPER) h = (HANDLE)(ULONG_PTR)default_id(eRender_);
+    if ((ULONG_PTR)h >= sizeof device_volume / sizeof *device_volume) return -1;
+    return !h || (ULONG_PTR)h < num_devs(eRender_) ? (int)(ULONG_PTR)h : -1;
+}
+}
 static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
 {
     if (!vol || !tt_mem_writable(vol, sizeof *vol)) return MMSYSERR_INVALPARAM;
-    if ((ULONG_PTR)h == 0 || (ULONG_PTR)h == WAVE_MAPPER) { *vol = device_volume; return MMSYSERR_NOERROR; }
+    if (int d = volume_device(h); d >= 0) { *vol = ~device_volume[d]; return MMSYSERR_NOERROR; }
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_BADDEVICEID;
@@ -923,14 +934,18 @@ static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
 }
 static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
 {
-    if ((ULONG_PTR)h == 0 || (ULONG_PTR)h == WAVE_MAPPER) { device_volume = vol; return MMSYSERR_NOERROR; }
+    if (int d = volume_device(h); d >= 0) {
+        device_volume[d] = ~vol;
+        /* the volume of the program's session: open handles play at it, and those opened later (bug: only the number was kept) */
+        if (ISimpleAudioVolume_ *v = mixer_volume((UINT)d)) { v->SetMasterVolume(volume_level(vol), nullptr); v->Release(); }
+        return MMSYSERR_NOERROR;
+    }
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     tt::ScopedLock l(w->lock);
     w->volume = vol;
-    WORD left = (WORD)vol, right = (WORD)(vol >> 16);
-    if (w->simple) w->simple->SetMasterVolume((float)(left > right ? left : right) / 65535.0f, nullptr);
+    if (w->simple) w->simple->SetMasterVolume(volume_level(vol), nullptr);
     return MMSYSERR_NOERROR;
 }
 /* a handle opened on WAVE_MAPPER reports WAVE_MAPPER (Windows; Wine's wave.c; bug: the default
@@ -1539,6 +1554,7 @@ struct player {
     DWORD pcm_len = 0;
     bool loop = false;
     HANDLE stop = nullptr;
+    pid_t tid = 0;             /* ps_lock: the thread that plays it (that of the caller until that one runs) */
 };
 pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t ps_cv = PTHREAD_COND_INITIALIZER;
@@ -1772,6 +1788,7 @@ BOOL play(player *p)
     auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
     auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    { tt::ScopedLock l(ps_lock); p->tid = tt_current()->tid; }
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
     if (ok) {
@@ -1804,6 +1821,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     constexpr DWORD SND_VALID_FLAGS_ = 0x003F20DFu;
     if (flags & ~SND_VALID_FLAGS_) return FALSE;
     player *p = nullptr;
+    const pid_t me = tt_current()->tid;
     if (name && !(flags & SND_PURGE)) {
         p = new (std::nothrow) player();
         if (!p) return FALSE;
@@ -1824,15 +1842,24 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         tt::ScopedLock l(ps_lock);
         if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); if (p) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(p->stop); delete p; } return FALSE; }
         while (ps_current) {   /* stop what plays and wait for it to go */
+            /* its thread was ended, by ExitProcess before a DLL_PROCESS_DETACH or by the program (bug: waited for good)
+             * shortcut: its waveOut handle stays open, and a loop goes on, if the program ends the thread of an SND_LOOP itself */
+            if (tt_thread_tid_stopped(ps_current->tid, false)) break;
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ps_current->stop);
-            pthread_cond_wait(&ps_cv, &ps_lock);
+            tt_cond_wait_look(&ps_cv, &ps_lock);
         }
         ps_current = p;
+        if (p) p->tid = me;
     }
     if (!p) return TRUE;
     if (!(flags & SND_ASYNC)) return play(p);
-    HANDLE t = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, play_thread, p, 0, nullptr);
+    DWORD tid = 0;
+    HANDLE t = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, play_thread, p, 0, &tid);
     if (!t) { play(p); return TRUE; }
+    {   /* ExitProcess may end it before it gets to run */
+        tt::ScopedLock l(ps_lock);
+        if (ps_current == p && p->tid == me) p->tid = (pid_t)tid;
+    }
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
     return TRUE;
 }
@@ -2017,7 +2044,7 @@ MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
 }
 
 /* the session volume of a mixer's endpoint; the caller releases it */
-ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr)
+ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl)
 {
     UINT nout;
     if (id >= mixer_count(&nout)) return nullptr;
