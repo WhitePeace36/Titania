@@ -706,6 +706,7 @@ run "audit_vm_seh without fallocate (a file that other threads and processes gro
 _other=$([ "$B" = build32 ] && echo build || echo build32); _lw="Z:$PWD/$_other/tests/lockwait.exe"
 [ -e "$_other/tests/lockwait.exe" ] || { _lw=; skip "lockwait across architectures" "build the other architecture's test-bins"; }
 run "lockwait (LockFileEx while another process holds the range: no polling, woken by its unlock, close, exit and kill, 32- and 64-bit; cancel, close and thread end leave no lock)" "LOCKWAIT OK" env TITANIA_STRICT=1 TT_LOCK_UID="$(id -u)" ../titania lockwait.exe ${_lw:+"$_lw"}
+run "lockwait where the kernel does not wait for locks (F_OFD_SETLKW fails with ENOLCK: a look every 5 ms, cancel, close and thread end as ever)" "LOCKWAIT OK" python3 -I ../../tests/no_lock_wait.py env TITANIA_STRICT=1 TT_LOCK_UID="$(id -u)" ../titania lockwait.exe poll
 run "hostsignals (xdg-open and curl started by Titania have the default SIGPIPE and SIGXFSZ)" "HOSTSIGNALS OK" sh ../../tests/hostsignals.sh "$PWD/$B"
 run "crypt_bigfile (WinVerifyTrust, IsCatalogFile, CryptSIPRetrieveSubjectGuid, CalcHashFromFileHandle, CryptQueryObject on a 2 GiB sparse PE; SIP Put appends then patches, Remove in place)" "CRYPT_BIGFILE OK" env TITANIA_STRICT=1 ../titania crypt_bigfile.exe
 run "esent (committed rows persist across JetTerm/reload, saves leave no temp files beside the database, SDK JET_err values)" "ESENT OK" env TITANIA_STRICT=1 ../titania esent.exe

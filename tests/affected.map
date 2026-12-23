@@ -2276,6 +2276,7 @@ src/ntdll_vm.cpp          ^audit_vm_seh\b
 src/file_map.cpp          ^(addrspace|audit_vm_seh)\b
 src/file_lock.cpp         ^(audit_vm_seh|lockwait)\b
 tests/lockwait.c          ^lockwait\b
+tests/no_lock_wait.py     ^lockwait\b
 src/writewatch.cpp        ^(audit_vm_seh|vm|ntdll|kernelext|syscall|core_ntdll_614)\b
 src/seh.cpp               ^(seh|audit_vm_seh)\b
 src/winspool_ext.cpp      ^(stubburn_game_core|printing|p3_ui_print_449)\b

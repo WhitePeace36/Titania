@@ -4,7 +4,8 @@
 # Stand-ins on PATH write down /proc/self/status. Usage: tests/hostsignals.sh BUILD-DIR (absolute). Prints HOSTSIGNALS OK.
 B=$1
 T=$(mktemp -d) || exit 1
-trap 'rm -rf "$T"' EXIT
+trap 'rm -rf "$T" 2>/dev/null || { sleep 1; rm -rf "$T"; }' EXIT   # (a Titania that is just ending may still write to the prefix)
+trap 'exit 1' HUP INT TERM   # (without it a test that is stopped leaves the directory)
 mkdir -p "$T/bin" "$T/work"
 for p in xdg-open curl; do
     printf '#!/bin/sh\ncat /proc/$$/status >"%s/%s.tmp"; mv "%s/%s.tmp" "%s/%s.status"; exit 1\n' "$T" $p "$T" $p "$T" $p >"$T/bin/$p"

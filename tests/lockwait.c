@@ -1,14 +1,15 @@
 /* LockFileEx and NtLockFile while another process holds the range (src/file_lock.cpp): the waiter sleeps in the kernel until
  * the holder unlocks, closes, ends or is killed (bug: it looked 200 times a second), of either bitness; cancelling, closing the
  * handle and ending the thread end the wait at once and leave no lock behind.
- * lockwait.exe [OTHER-ARCHITECTURE'S lockwait.exe] */
+ * lockwait.exe [OTHER-ARCHITECTURE'S lockwait.exe | poll]; poll: under tests/no_lock_wait.py, where the kernel refuses to wait
+ * and the runtime has to look every 5 ms */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static int fails;
+static int fails, poll;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf(" (gle=%lu)\n", GetLastError()); fails++; } } while (0)
 #define SOON 5000   /* ms: far above what a loaded machine needs */
 
@@ -170,7 +171,7 @@ static void test_wake(const char *exe, int other)
         waiter w; start_wait(&w, async, 0, 100, flags);
         if (how == 0) {
             long a = switches(0); Sleep(300); long b = switches(0);
-            CHECK(a > 0 && b - a <= 12, "a waiting LockFileEx (async %d) sleeps: %ld wake-ups in 300 ms", async, b - a);
+            CHECK(a > 0 && (b - a <= 12) == !poll, "a waiting LockFileEx (async %d) %s: %ld wake-ups in 300 ms", async, poll ? "looks again and again" : "sleeps", b - a);
             printf("async %d: %ld wake-ups in 300 ms\n", async, b - a);
         }
         LARGE_INTEGER t0, t1, hz; QueryPerformanceFrequency(&hz); QueryPerformanceCounter(&t0);
@@ -244,6 +245,22 @@ static void test_own(const char *exe)
         CHECK(!tell(&o, LOCK, 10, 10, 0) && tell(&o, LOCK, 0, 10, 0) && tell(&o, UNLOCK, 0, 10, 0), "for another process its exclusive part is exclusive, the rest shared");
         end_wait(&w);
     }
+    /* the own lock 0 to 50 us after the request, while that prepares its wait (bug: 5 of 16 slept on the own lock) */
+    int hung = 0;
+    LARGE_INTEGER t0, t1, hz; QueryPerformanceFrequency(&hz);
+    for (int i = 0; i < 204; i++) {
+        CHECK(tell(&o, LOCK, 0, 10, EXCL), "the holder locks");
+        waiter w; memset(&w, 0, sizeof w);
+        w.async = 1; w.h = open_file(FILE_FLAG_OVERLAPPED); w.ov.hEvent = w.thread = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(!LockFileEx(w.h, 0, 0, 20, 0, &w.ov) && GetLastError() == ERROR_IO_PENDING, "the shared request pends");
+        QueryPerformanceCounter(&t0);
+        do QueryPerformanceCounter(&t1); while ((t1.QuadPart - t0.QuadPart) * 1000000 < i % 51 * hz.QuadPart);
+        CHECK(lock(w.h, 10, 10, EXCL | NOW), "the handle's exclusive lock");
+        CHECK(tell(&o, UNLOCK, 0, 10, 0), "the holder unlocks");
+        if (hung < 3 && !ended(&w)) { hung++; printf("own lock %d us after the request: it hangs\n", i % 51); }
+        end_wait(&w);
+        if (hung == 3) break;   /* (enough: each takes SOON) */
+    }
     end_holder(&o);
     check_free("own lock");
 }
@@ -302,6 +319,7 @@ int main(int argc, char **argv)
     char self[MAX_PATH];
     GetModuleFileNameA(NULL, self, MAX_PATH);
     GetTempPathA(MAX_PATH - 20, path); strcat(path, "lockwait.dat");
+    if (argc > 1 && !strcmp(argv[1], "poll")) { poll = 1; argc = 1; }
     test_wake(self, 0);
     if (argc > 1) test_wake(argv[1], 1);
     test_abandon(argc > 1 ? argv[1] : self);

@@ -345,7 +345,7 @@ bool tt_fd_fill(int fd, size_t size)
  * it space only where data is written (bug: ENOSPC for a section larger than the free space).
  * No step can shrink the file, which another thread or process may grow at the same time (bug: fstat, then ftruncate cut
  * off what WriteFile had just added). The space is taken past the end first (FALLOC_FL_KEEP_SIZE), the size follows in
- * one step with the last byte's block: a failure leaves the size as it was. */
+ * one step with the last byte's block: a failure leaves the size as it was (blocks past the end may stay allocated). */
 int tt_file_grow(int fd, uint64_t from, uint64_t to)
 {
     if (to <= from) return 0;
@@ -646,7 +646,9 @@ static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool
         if (l->r.empty()) hint_set_off(l);
         return 2;
     }
-    if (excl && !l->kw.empty()) fl_kick(l, true);   /* a shared request of this handle waits for less now */
+    /* a shared request of this handle waits for less now: also one that opens its descriptor just now and is not in kw yet
+     * (bug: it slept on this very lock until the program gave it up) */
+    if (excl) { __atomic_add_fetch(&l->wait_gen, 1, __ATOMIC_SEQ_CST); fl_kick(l, true); }
     return 0;
 }
 /* flocks_m held: after fl_wait_other and the try_lock that followed it (its result, 1 when there was none): what the wait
@@ -844,6 +846,7 @@ static void *lock_waiter(void *arg)
         nt_lock_complete(w->o, w->nt, (NTSTATUS)st, t, false);
     }
     fl_clear_busy(w->o, w->busy);
+    tt_object_release(w->o);   /* before the wait leaves the list: the last CloseHandle waits for that, then lets go of the locks (bug: they stayed a moment longer) */
     bool wake_done = false;
     {
         FLock g;
@@ -854,7 +857,6 @@ static void *lock_waiter(void *arg)
     if (wake_done) fl_wake_done();
     if (w->nt.ev) tt_object_release(w->nt.ev);
     if (w->issuer_obj) tt_object_release(w->issuer_obj);
-    tt_object_release(w->o);
     fl_unref(w->l);
     delete w;
     return NULL;
