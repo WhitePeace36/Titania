@@ -1,6 +1,8 @@
 /* user32_rawinput.cpp: raw input, thread exit, test hooks, TrackMouseEvent, SendInput (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/steam_input_filter.h"
 #include "util/tls_pointer.h"
+#include "hid.h"
 
 /* raw input */
 typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
@@ -574,10 +576,22 @@ static bool raw_pnp_instance(const raw_guid &cls, char *out, size_t n)
     tt_set_last_error(saved_le);
     return ok;
 }
+/* the names of the mouse and the keyboard, kept until a device comes or goes (the directory of the nodes) or something changes
+ * that hides one (bug: the list of all devices was built for each GetRawInputDeviceInfo) */
+static pthread_mutex_t raw_names_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { tt_si_source src; tt_si_file_id nodes; char name[256]; } raw_names[2];
 static bool raw_device_name(HANDLE dev, char *out, size_t n)
 {
     uintptr_t v = (uintptr_t)dev;
     if (v == 1 || v == 2) {
+        auto &kept = raw_names[v - 1];
+        tt_si_file_id nodes = tt_si_file_id_of(tt_hid_dev_dir());
+        {
+            tt::ScopedLock l(raw_names_lock);
+            if (kept.nodes == nodes && kept.src.same()) { snprintf(out, n, "%s", kept.name); return true; }
+        }
+        tt_si_source src = tt_si_source::now();
+        tt_devenum_kick();   /* SetupDi's list may be older than the change */
         static const raw_guid mouse_cls = { 0x4d36e96f, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
         static const raw_guid kbd_cls   = { 0x4d36e96b, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
         char inst[256] = {};
@@ -590,6 +604,10 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
         snprintf(out, n, "\\\\?\\%s#{%s}", inst,
                  v == 1 ? "378de44c-56ef-11d1-bc8c-00a0c91405dd"
                         : "884b96c3-56ef-11d1-bc8c-00a0c91405dd");
+        tt::ScopedLock l(raw_names_lock);
+        kept.src = std::move(src);
+        kept.nodes = nodes;
+        snprintf(kept.name, sizeof kept.name, "%s", out);
         return true;
     }
     tt_joy_info j;
