@@ -364,9 +364,9 @@ static void test_buffer(void)
     if (got != 3000 || bad) printf("  burst: got %u, out of order %u\n", got, bad);
 
     /* a UI stall: 9000 events are all kept, each with its data (recorded on Windows 11 26100: this line with got == 9000, x64 and
-     * x86). Longer than the queue (12000 events, 10000 entries): the queued WM_INPUTs keep their data,
-     * the moves that found the queue full are added to the newest queued move, so no motion is lost
-     * (bug: every dropped event still took a ring entry, overwriting the data of a queued one: after
+     * x86). Longer than the queue (12000 events, 10000 entries): the queued WM_INPUTs keep their data, each its
+     * own move, and what comes later is lost (recorded, q1440.raw.12000_moves_of_1: WM_INPUT=9987 or 9988,
+     * sum_of_lLastX the same, largest=1) (bug: every dropped event still took a ring entry, overwriting the data of a queued one: after
      * the stall GetRawInputData failed for every queued WM_INPUT and GetRawInputBuffer returned
      * nothing of it) */
     for (int longer = 0; longer < 2; longer++) {
@@ -384,14 +384,14 @@ static void test_buffer(void)
             if (c == 0 || c == (UINT)-1) break;
             for (UINT i = 0; i < c; i++) {
                 RAW64 *r = (RAW64 *)(buf + i * MOUSE_BLOCK);
-                if (got && r->data.mouse.ulExtraInformation <= last_extra) bad++;
+                if (r->data.mouse.ulExtraInformation != got || r->data.mouse.lLastX != 1) bad++;
                 last_extra = r->data.mouse.ulExtraInformation;
                 sum += r->data.mouse.lLastX;
                 got++;
             }
         }
-        CHECK(sum == burst && bad == 0 && last_extra == (ULONG)burst - 1 && (longer ? got > 9000 && got <= 10000 : got == 9000));
-        if (sum != burst || bad || last_extra != (ULONG)burst - 1) printf("  stall: %u blocks, sum %ld, last extra %lu, out of order %u\n", got, sum, last_extra, bad);
+        CHECK(sum == (LONG)got && bad == 0 && last_extra == got - 1 && (longer ? got >= 9987 && got <= 10000 : got == 9000));
+        if (sum != (LONG)got || bad || last_extra != got - 1 || got < 9000) printf("  stall: %u blocks, sum %ld, last extra %lu, out of order %u\n", got, sum, last_extra, bad);
     }
     /* a button on a full queue is dropped, but never overwrites queued data */
     for (int i = 0; i < 12000; i++) move(1, 0, (ULONG_PTR)i);
@@ -668,13 +668,14 @@ static void test_coalesce(void)
     CHECK(PostMessageW(win, WM_USER + 77, 0x1234, 0));
     pump();
     CHECK(n_user77 == 1 && n_move == 1);
-    /* 7. Overflow of the input's own 10000 places: the hardware WM_MOUSEMOVE goes (inferred), no key does, nor a message posted then */
+    /* 7. Overflow of the input's own 10000 places: the hardware WM_MOUSEMOVE stays, the last key is lost, a message posted then is
+     *    not (recorded on Windows 11 26100, q1440.lost.a_move_then_10000_key_events: moves=1 downs=5000 ups=4999) */
     reset();
     move(1, 0, 0);
     for (int i = 0; i < 10000; i++) keybd_event('A', 0, i & 1 ? KEYEVENTF_KEYUP : 0, 0);
     CHECK(PostMessageW(win, WM_USER + 77, 0x1234, 0));
     pump();
-    CHECK(n_key == 10000 && n_user77 == 1 && n_move == 0);
+    CHECK(n_key == 9999 && n_user77 == 1 && n_move == 1);
 }
 
 /* Topic 360 H1: zero-syscall tt_probe_write_range in GetRawInputBuffer — bad/RO/guard pointers

@@ -253,12 +253,15 @@ static void test_full(void)
     CHECK(GetAsyncKeyState('A') >= 0, "A is down");
     g = read_all(h);
     CHECK(g.down == 5000 && g.up == 5000, "%d downs, %d ups", g.down, g.up);
-    /* a key whose WM_KEYUP was lost does not stay down (inferred; bug: GetKeyState said so until it was pressed again) */
+    /* a key whose WM_KEYUP was lost stays down for the thread, whoever asked before the queue was read (recorded on Windows 11 26100,
+     * q1440.lost.B_held_while_A_goes_down_and_up_12000_times: GetKeyState(B) 0 before reading, then FF81; A FF80, its last up is lost too) */
+    n = GetKeyState('A') & 1;   /* (test_input has pressed it once; the 5000 downs that are kept change nothing about it) */
     send_key('B', 0);
     SendInput(12000, in, sizeof *in);
     send_key('B', 1);
+    CHECK(!GetKeyState('B') && GetAsyncKeyState('B') >= 0, "B before the queue is read: %#x", GetKeyState('B') & 0xFFFF);
     g = read_all(h);
-    CHECK(g.down + g.up == 10000 && GetKeyState('B') >= 0, "%d keys, B %#x", g.down + g.up, GetKeyState('B') & 0xFFFF);
+    CHECK(g.down + g.up == 10000 && (GetKeyState('B') & 0xFFFF) == 0xFF81 && (GetKeyState('A') & 0xFFFF) == (0xFF80 | n), "%d keys, B %#x, A %#x", g.down + g.up, GetKeyState('B') & 0xFFFF, GetKeyState('A') & 0xFFFF);
     DestroyWindow(h);
 }
 /* message numbers: up to 1FFFF unchanged, above that refused (CallWindowProc passes every number on) */

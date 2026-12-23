@@ -227,13 +227,13 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             return true;
         }
     }
-    /* overflow coalescing: drop the oldest hardware WM_MOUSEMOVE to make room during input floods */
+    /* no room: a WM_MOUSEMOVE takes the place of the oldest one, anything else is lost and the waiting move stays (recorded on
+     * Windows 11 26100, q1440.lost.a_move_then_10000_key_events; bug: the move went) */
     if (!msgq_room(q, qs)) {
-        int i = msgq_n(q, QS_MOUSEMOVE_) ? q->head : q->tail;
+        int i = qs == QS_MOUSEMOVE_ && msgq_n(q, QS_MOUSEMOVE_) ? q->head : q->tail;
         while (i != q->tail && !(q->e[i].msg.message == WM_MOUSEMOVE && q->e[i].qs == QS_MOUSEMOVE_)) i = (i + 1) & q->mask;
         if (i != q->tail) {
             remove_entry(q, i);
-            if (qs != QS_MOUSEMOVE_ && !msgq_n(q, QS_MOUSEMOVE_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
         } else {
             msgq_unlock(q);
             if (in_send_input) tt_set_last_error(1816 /* ERROR_NOT_ENOUGH_QUOTA: SendInput counts the event all the same (question 260) */);
@@ -284,7 +284,7 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
         /* Target thread updates sync_keys when PeekMessage/GetMessage dequeues the key message,
          * so suppress lazy async-pull in GetKeyState until then (Windows sync vs async key state). */
         queue_ref qr(t);
-        if (qr.q && qr.q != &dead_queue) {
+        if (qr.q != &dead_queue) {
             uint8_t vk = (uint8_t)(w & 0xFF);
             __atomic_store_n(&qr.q->sync_key_seq[vk], __atomic_load_n(&key_async_seq[vk], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             if (vk == 0x10 || vk == 0x11 || vk == 0x12) {
@@ -299,14 +299,8 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
             }
         }
     }
-    if (queue_post(t, h, m, w, l, hw, qs, xc, 0, input_src)) return true;
-    /* lost: no message will bring the thread's key state up to date, so GetKeyState asks for it again (bug: a key whose WM_KEYUP
-     * found no room stayed down until it was pressed again) */
-    if (qs == QS_KEY_) {
-        queue_ref qr(t);
-        if (qr.q && qr.q != &dead_queue) for (auto &seq : qr.q->sync_key_seq) __atomic_store_n(&seq, 0, __ATOMIC_RELEASE);
-    }
-    return false;
+    /* (no room: a key whose WM_KEYUP is lost stays down for the thread, as on Windows 11 26100, q1440.lost.B_held_*: GetKeyState FF81) */
+    return queue_post(t, h, m, w, l, hw, qs, xc, 0, input_src);
 }
 
 /* ------------------------------------------------------------------ window table */

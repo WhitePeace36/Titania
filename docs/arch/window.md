@@ -55,8 +55,8 @@
   drops the legacy mouse/keyboard messages, `RIDEV_DEVNOTIFY` posts `WM_INPUT_DEVICE_CHANGE`
   arrivals and (controllers) later arrivals/removals, `RIDEV_PAGEONLY`/`RIDEV_EXCLUDE` select usages, and without the foreground only
   `RIDEV_(EX)INPUTSINK` registrations get input (`RIM_INPUTSINK`); the foreground is the compositor's
-  keyboard focus. A `WM_INPUT` gets its ring entry only once it is queued; when the input's
-  10000 places are nearly full, relative moves are added to the newest queued move (inferred; Windows keeps 9000 apart, recorded). `GetRawInputBuffer` takes the
+  keyboard focus. A `WM_INPUT` gets its ring entry only once it is queued; what comes when the
+  input's 10000 places are taken is lost, moves too, and a key whose `WM_KEYUP` was lost stays down for the thread (recorded). `GetRawInputBuffer` takes the
   thread's `WM_INPUT` messages out of its queue as 64-bit blocks (also for 32-bit processes, which
   are WOW64 ones); `HRAWINPUT`s carry a sequence number, so a taken or overwritten one is invalid.
   **Mouse-look:** Wayland clients can't warp the pointer, so when an app hides the cursor
