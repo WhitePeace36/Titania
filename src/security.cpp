@@ -382,7 +382,7 @@ token *token_copy(token *src, DWORD kind)
     tt::ScopedLock l(src->lock);
     t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
     t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
-    t->filtered = src->filtered; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
+    t->filtered = src->filtered; t->write_restricted = src->write_restricted; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
     t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi;
     if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
     return t;
@@ -2113,7 +2113,9 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;
     Unref u_new = { n };
-    n->filtered = true;
+    if (flags || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty()) n->filtered = true;   /* (sweep168: restricted.no_SID) */
+    if (flags & 8u /* WRITE_RESTRICTED */) n->write_restricted |= !n->nrestrict;   /* a token that is restricted for everything stays so: a sandbox must not give itself more to read */
+    else if (!res_sids.empty()) n->write_restricted = false;   /* these SIDs count for reading too */
     auto drop_priv = [&](DWORD luid) {
         int k = priv_index(n, luid);
         if (k >= 0) {

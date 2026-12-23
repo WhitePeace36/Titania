@@ -10038,5 +10038,8 @@ tests/test_ww_answers_1440.c                 ^test_ww_answers_1440\b
 src/loader_api.cpp                           ^test_ww_answers_1440 log\b
 src/ntdll_thread.cpp                         ^test_ww_answers_1440 log\b
 src/file.cpp                                 ^test_ww_answers_1440 log\b
+src/security_access.cpp        ^test_tokens_1440\b
+src/security.cpp               ^test_tokens_1440\b
 src/security_objects.cpp       ^test_tokens_1440\b
+src/security_internal.h        ^test_tokens_1440\b
 tests/test_tokens_1440.c       ^test_tokens_1440\b

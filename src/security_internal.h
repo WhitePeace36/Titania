@@ -161,6 +161,7 @@ struct token {
     int nrestrict;               /* restricting SIDs (any number: Chromium's sandbox restricts by every SID of its token) */
     std::vector<sid_buf> restrict_sids;
     bool filtered;               /* made by CreateRestrictedToken (TokenHasRestrictions) */
+    bool write_restricted;       /* WRITE_RESTRICTED: the restricting SIDs count for writing only */
     bool elevated;               /* the full administrator token (else UAC's filtered one): groups, integrity, elevation */
     bool owner_admins;           /* TokenOwner is BUILTIN\Administrators (SetTokenInformation), else the user */
     sid_buf group;               /* TokenPrimaryGroup */

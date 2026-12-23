@@ -20,7 +20,8 @@
  * SeTakeOwnershipPrivilege (both are reported in the PRIVILEGE_SET), the owner gets READ_CONTROL
  * and WRITE_DAC unless an OWNER RIGHTS ACE says otherwise, no DACL grants everything, then the ACEs
  * in order (deny ACEs match deny-only groups too; inherit-only ACEs do not apply); a restricted
- * token is checked a second time against its restricting SIDs and gets what both passes grant;
+ * token is checked a second time against its restricting SIDs and gets what both passes grant
+ * (WRITE_RESTRICTED: of the rights to write);
  * a mandatory label above the token's integrity takes the write (read, execute) rights its policy
  * names. MAXIMUM_ALLOWED collects every right the descriptor grants. */
 #define ST_ACCESS_DENIED_ ((NTSTATUS_S)0xC0000022)
@@ -69,7 +70,7 @@ struct token_snap {
     DWORD kind = 0;
     uint32_t deny_only = 0;
     DWORD il = 0;
-    bool priv_sec = false, priv_take_own = false;
+    bool priv_sec = false, priv_take_own = false, write_restricted = false;
     sid_buf user;
     int ngroups = 0;
     group_def groups[MAX_GROUPS];
@@ -89,6 +90,7 @@ static token_snap snap_token(const token *tk)
     }
     s.ngroups = token_groups(tk, s.groups);
     if (tk->nrestrict) s.restrict_sids = tk->restrict_sids;
+    s.write_restricted = tk->write_restricted;
     return s;
 }
 static bool snap_has_sid(const token_snap &s, const void *sid, bool deny)
@@ -159,6 +161,16 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     }
     if ((want & 0x00080000 /* WRITE_OWNER */) && snap.priv_take_own) { granted |= 0x00080000; r.used[r.nused++] = 9; }
     bool is_owner = owner && snap_has_sid(snap, owner, false);
+    /* WRITE_RESTRICTED: the restricting SIDs count for the rights to write only. What it newly refuses is what Windows was
+     * recorded refusing for keys and files (sweep168, q1440.refused.token.write_restricted.*); w: the rights of the second pass.
+     * Open: WRITE_OWNER and the other kinds of objects for a token without such a SID */
+    const bool is_key = map->GenericWrite == key_mapping.GenericWrite, is_file = map->GenericWrite == file_mapping.GenericWrite;
+    DWORD w = snap.restrict_sids.empty() ? 0 : ~0u;
+    if (snap.write_restricted) {
+        if (w) w = (map->GenericWrite & ~0x00120000u /* READ_CONTROL | SYNCHRONIZE */) | 0x000D0000 /* DELETE | WRITE_DAC | WRITE_OWNER */;
+        else if (is_key) w = 0x00010006;   /* DELETE, KEY_SET_VALUE, KEY_CREATE_SUB_KEY */
+        else if (is_file) w = 6;           /* FILE_WRITE_DATA, FILE_APPEND_DATA */
+    }
     const ACL_ *acl = (const ACL_ *)sd.part[3];
     if (!acl) granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
     else {
@@ -179,15 +191,15 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
             p += sz;
         }
         DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
-        bool denied = false;
+        bool denied = false, r_owner = false;
+        for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
+        if (snap.write_restricted && !snap.restrict_sids.empty() && (is_key || is_file)) is_owner = is_owner && r_owner;
         DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied, map_ace);
         if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
-        if (!snap.restrict_sids.empty()) {
-            bool r_owner = false;
-            for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
-            DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied, map_ace);
+        if (w) {
+            DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want & w, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied, map_ace);
             if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
-            g1 &= g2;
+            g1 &= g2 | ~w;
         }
         granted = g1;
     }
@@ -598,7 +610,9 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
-    n->filtered = true;
+    if (flags || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
+    if (flags & 8 /* WRITE_RESTRICTED */) n->write_restricted |= !n->nrestrict;   /* a token that is restricted for everything stays so: a sandbox must not give itself more to read */
+    else if (nres) n->write_restricted = false;   /* these SIDs count for reading too */
     for (const sid_buf &b : res_sids) {   /* bug: more than 8 failed with ERROR_INVALID_PARAMETER */
         if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         n->restrict_sids.push_back(b); n->nrestrict++;
@@ -894,7 +908,7 @@ constexpr uint32_t TOK_BLOB_MAGIC = 0x424B5454;   /* "TTKB" */
 static_assert(sizeof(tok_blob) == 124 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36 &&
               offsetof(tok_blob, id_lo) == 104 && offsetof(tok_blob, sd_len) == 112 &&
               offsetof(tok_blob, id_hi) == 116 && offsetof(tok_blob, mod_hi) == 120, "one layout for 32- and 64-bit processes (the spawn page)");
-enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
+enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_WRITE_RESTRICTED = 128, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
 static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *buf, uint32_t cap)
 {
     tt::ScopedLock l(t->lock);
@@ -907,7 +921,7 @@ static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *bu
     b.flags = (t->elevated ? TB_ELEVATED : 0) | (t->filtered ? TB_FILTERED : 0) |
               (t->owner_admins ? TB_OWNER_ADMINS : 0) | (t->dacl ? TB_DACL : 0) |
               (t->other_session ? TB_OTHER_SESSION : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0) |
-              (t->src_advapi ? TB_SRC_ADVAPI : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
+              (t->src_advapi ? TB_SRC_ADVAPI : 0) | (t->write_restricted ? TB_WRITE_RESTRICTED : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
     b.nprivs = (uint32_t)t->nprivs; b.nrestrict = (uint32_t)t->nrestrict; b.dacl_len = dl; b.il = t->il; b.group = t->group;
     b.id_lo = t->id.lo; b.id_hi = t->id.hi; b.mod_lo = t->modified.lo; b.mod_hi = t->modified.hi; b.sd_len = sl;
     uint8_t *p = buf;
@@ -938,7 +952,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     t->elevated = (b.flags & TB_ELEVATED) != 0; t->filtered = (b.flags & TB_FILTERED) != 0;
     t->owner_admins = (b.flags & TB_OWNER_ADMINS) != 0;
     t->other_session = (b.flags & TB_OTHER_SESSION) != 0; t->label_explicit = (b.flags & TB_LABEL_EXPLICIT) != 0;
-    t->src_advapi = (b.flags & TB_SRC_ADVAPI) != 0;
+    t->src_advapi = (b.flags & TB_SRC_ADVAPI) != 0; t->write_restricted = (b.flags & TB_WRITE_RESTRICTED) != 0;
     t->acct = (uint8_t)((b.flags & TB_ACCT_MASK) >> TB_ACCT_SHIFT);
     if (t->acct > TOK_ACCT_NETWORK_SERVICE) t->acct = TOK_ACCT_USER;
     if (b.id_lo || b.id_hi) t->id = { b.id_lo, b.id_hi };
