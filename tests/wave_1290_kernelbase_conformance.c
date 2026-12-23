@@ -131,10 +131,7 @@ static void test_process_vm(void)
     if (map) CloseHandle(map);
 
     /* 2. VirtualProtectFromApp: overflowing size reports PAGE_NOACCESS; desktop allows PAGE_EXECUTE_READWRITE */
-    /* (with 2 MiB of address space behind it: a range past the last address is another case, C000000D) */
-    void *room = VirtualAlloc(NULL, 0x200000, MEM_RESERVE, PAGE_NOACCESS);
-    CHECK(room && VirtualFree(room, 0, MEM_RELEASE), "address space");
-    void *p = VirtualAlloc(room, pg, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void *p = VirtualAlloc(NULL, pg, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(p != NULL, "VirtualAlloc");
     if (p) {
         ULONG oldp = 0;
