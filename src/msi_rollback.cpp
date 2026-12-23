@@ -50,20 +50,25 @@ typedef LONG (WINAPI *close_t)(HKEY_);
 static void close_key(HKEY_ h) { api<close_t>("advapi32", "RegCloseKey")(h); }
 
 typedef tt_reg_item RegValue;
-struct RegTree { std::vector<RegValue> values; std::vector<std::pair<ustr, RegTree>> subkeys; };
+struct RegTree { std::vector<RegValue> values; std::vector<std::pair<ustr, RegTree>> subkeys; bool link = false; };
 
-/* 0, or why the key or one in it cannot be read (a subkey that others delete meanwhile is no error) */
-static LONG read_tree(HKEY_ root, const ustr &key, DWORD view, RegTree &t)
+/* 0, or why the key or one in it cannot be read (a subkey that others delete meanwhile is no error). Two names led here again and
+ * again: one that starts with a NUL (a C string for it is "", the key itself), and a link; the delete does not follow links in the
+ * tree either, so the link is kept as one */
+static LONG read_tree(HKEY_ root, const ustr &key, DWORD view, RegTree &t, int depth = 0)
 {
     HKEY_ h = nullptr;
     std::vector<ustr> names;
-    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 /* KEY_READ */ | view, &h);
+    if (depth > 512) return 1003 /* ERROR_CAN_NOT_COMPLETE: deeper than a registry gets */;
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), depth ? 8 /* REG_OPTION_OPEN_LINK */ : 0, 0x20019 /* KEY_READ */ | view, &h);
     if (e) return e;
     e = tt_reg_list_values(h, t.values);
-    if (!e) e = tt_reg_list_keys(h, names);
+    for (RegValue &v : t.values) { t.link |= depth && v.type == 6 /* REG_LINK */ && v.name == u"SymbolicLinkValue"; tt_reg_counted_name(&v.name); }
+    if (!e && !t.link) e = tt_reg_list_keys(h, names);
     for (size_t i = 0; !e && i < names.size(); i++) {
+        tt_reg_counted_name(&names[i]);
         t.subkeys.push_back({ names[i], RegTree() });
-        e = read_tree(h, names[i], view, t.subkeys.back().second);
+        e = read_tree(h, names[i], view, t.subkeys.back().second, depth + 1);
         if (tt_reg_gone(e)) { t.subkeys.pop_back(); e = 0; }
     }
     close_key(h);
@@ -71,6 +76,15 @@ static LONG read_tree(HKEY_ root, const ustr &key, DWORD view, RegTree &t)
 }
 static void write_tree(HKEY_ root, const ustr &key, const RegTree &t, DWORD view)
 {
+    if (t.link) {
+        SysWrite sys_;
+        HKEY_ h = nullptr;
+        if (!api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *)>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 2 /* REG_OPTION_CREATE_LINK */, 0xF003F | view, nullptr, &h, nullptr)) {
+            for (auto &v : t.values) api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("advapi32", "RegSetValueExW")(h, wc(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size());
+            close_key(h);
+        } else rb_log("link %s could not be restored", u8(key).c_str());
+        return;
+    }
     if (!reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view)) rb_log("key %s could not be restored", u8(key).c_str());
     for (auto &v : t.values)
         if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view))

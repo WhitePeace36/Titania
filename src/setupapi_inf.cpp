@@ -2313,7 +2313,7 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
          * deletes no key at all here, so one malformed line ("HKCU", "HKLM,,") cannot empty a hive.
          * A value named on such a line is deleted from the root, as on Windows. */
         if (sub.empty() && (!have_value || value.empty() || (flags & FLG_DELREG_KEYONLY_COMMON))) return TRUE;
-        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub.c_str()); return TRUE; }
+        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub); return TRUE; }
         HKEY k;
         if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
         adv<delv_t>("RegDeleteValueW")(k, wc(value));
@@ -6460,7 +6460,7 @@ WINAPI BOOL tt_RegistryDelnode(HKEY hkey, const WCHAR *subkey)
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    LONG rc = tt_reg_delete_tree(hkey, sk.c_str());
+    LONG rc = tt_reg_delete_tree(hkey, sk);
     if (rc != 0) { set_error((DWORD)rc); return FALSE; }
     set_error(0);
     return TRUE;

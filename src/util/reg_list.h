@@ -5,8 +5,12 @@
  * or a Windows error, with an empty list: an unreadable key is not an empty one. (HKEY_PERFORMANCE_*, also as
  * Perflib\009 and Perflib\CurrentLanguage: the values Global and Costly.) */
 #include "titania.h"
+#include "reg_name.h"
 #include <string>
 #include <vector>
+
+/* a name from a list may hold NULs: made fit for the functions that take a C string (RegOpenKeyExW of Titania and the like) */
+void tt_reg_counted_name(std::u16string *name);
 
 struct tt_reg_item { std::u16string name; DWORD type; std::vector<uint8_t> data; };
 LONG tt_reg_list_keys(HANDLE key, std::vector<std::u16string> &names);
@@ -21,9 +25,9 @@ LONG tt_reg_nt_query_value(HANDLE key, const std::u16string &name, DWORD *type, 
 LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, DWORD sam, bool *some, bool keep = false);
 /* RegDeleteTree for Titania's own callers, in the view of sam (KEY_WOW64_*KEY). RegDeleteTree on HKEY_CLASSES_ROOT empties the
  * user's and the machine's key, as on Windows; this takes the user's when there is one, else the machine's, and leaves the
- * other whole: who removes one registration calls this, and once. It never empties the key of the handle: no name is
- * ERROR_INVALID_PARAMETER */
-LONG tt_reg_delete_tree(HANDLE key, const char16_t *sub, DWORD sam = 0);
+ * other whole: who removes one registration calls this, and once. It never empties the key of the handle: a name
+ * without a component, or with a NUL (a counted name, cut), is ERROR_INVALID_PARAMETER */
+LONG tt_reg_delete_tree(HANDLE key, std::u16string_view sub, DWORD sam = 0);
 /* a hive's files could not be read: what is not found may be there */
 bool tt_reg_unread(void);
 /* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */

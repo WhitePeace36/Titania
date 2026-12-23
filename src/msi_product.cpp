@@ -109,7 +109,7 @@ void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
         if (!e) close_key(h);
         return reg_delete_tree(reg_root(tt_reg_gone(e) ? 2 : 1), cls, view);
     }
-    if (rb_reg_tree(root, key, view)) tt_reg_delete_tree(root, key.c_str(), view);
+    if (rb_reg_tree(root, key, view)) tt_reg_delete_tree(root, key, view);
 }
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {

@@ -78,7 +78,7 @@ struct Key {
         return v;
     }
 };
-LONG delete_tree(const ustr &path) { return tt_reg_delete_tree((HANDLE)(LONG_PTR)(int)0x80000000, path.c_str()); }
+LONG delete_tree(const ustr &path) { return tt_reg_delete_tree((HANDLE)(LONG_PTR)(int)0x80000000, path); }
 ustr str(const GUID &g)
 {
     WCHAR b[40] = {};

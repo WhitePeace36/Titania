@@ -37421,7 +37421,7 @@ static bool scrobj_reg_set_default(const std::u16string &subkey, const std::u16s
     return r == 0;
 }
 
-static void scrobj_reg_delete_tree(const std::u16string &subkey) { tt_reg_delete_tree((HANDLE)(intptr_t)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, subkey.c_str()); }
+static void scrobj_reg_delete_tree(const std::u16string &subkey) { tt_reg_delete_tree((HANDLE)(intptr_t)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, subkey); }
 
 static bool wsc_is_valid_braced_guid(const std::string &s)
 {

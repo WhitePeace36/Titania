@@ -5688,7 +5688,7 @@ static WINAPI LONG tt_recursiveDeleteKey(HKEY hKeyParent, const char *lpszKeyChi
     if (!read_guest_astr(lpszKeyChild, &sub) || sub.empty()) return 87L;
     std::u16string wide;
     if (!tt_acp_to_u16(sub.c_str(), sub.size(), wide)) return 87L;
-    if (!tt_reg_delete_tree(hKeyParent, wide.c_str())) return 0;
+    if (!tt_reg_delete_tree(hKeyParent, wide)) return 0;
     static void *s_delkey = nullptr;
     auto fn_delkey  = (pfn_RegDeleteKeyA)tt_cached_builtin(&s_delkey, "advapi32", "RegDeleteKeyA");
     return fn_delkey ? fn_delkey(hKeyParent, sub.c_str()) : 2L;

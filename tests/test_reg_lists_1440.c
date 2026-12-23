@@ -17,6 +17,7 @@
 #define _WIN32_WINNT 0x0A00
 #include "own_prefix.h"
 #include <windows.h>
+#include <winternl.h>
 #include <aclapi.h>
 #include <sddl.h>
 #include <comcat.h>
@@ -890,6 +891,21 @@ static void sql(MSIHANDLE db, const char *q)
 }
 #define OLD "{11111440-0000-0000-0000-0000000000AA}"   /* the upgrade code */
 enum { ROLLBACK, CLASS_BACK, CLASS, SERVICE, APPEND, APPEND_OFTEN };   /* deletes HKCU\Software\W1440\msi and fails; deletes a class and fails; deletes it; deletes a service; adds to a list and a variable */
+/* HKCU\Software\W1440\msi\<name>, a counted name: made with a value whose name holds a NUL too, or read again */
+static LONG hidden(const WCHAR *name, DWORD chars, BOOL make_it)
+{
+    LONG (WINAPI *create)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, ULONG, UNICODE_STRING *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtCreateKey");
+    LONG (WINAPI *open)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtOpenKey");
+    LONG (WINAPI *set)(HANDLE, UNICODE_STRING *, ULONG, ULONG, const void *, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtSetValueKey");
+    LONG (WINAPI *query)(HANDLE, UNICODE_STRING *, ULONG, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtQueryValueKey");
+    HKEY parent = make(CU, BASE L"\\msi"); HANDLE k = NULL; BYTE b[100]; ULONG n; LONG r;
+    UNICODE_STRING key = { chars * 2, chars * 2, (WCHAR *)name }, value = { 6, 6, (WCHAR *)L"v\0w" }; OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &key, 0, parent, NULL);
+    if (make_it) { if (!(r = create(&k, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL))) r = set(k, &value, 0, REG_BINARY, name, chars * 2); }
+    else if (!(r = open(&k, KEY_READ, &oa))) { r = query(k, &value, 2, b, sizeof b, &n); if (!r && (*(ULONG *)(b + 8) != chars * 2 || memcmp(b + 12, name, chars * 2))) r = -1; }
+    if (k) RegCloseKey((HKEY)k);
+    RegCloseKey(parent);
+    return r;
+}
 static struct { int root; char key[200]; } gone = { 0, "w1440cls" };   /* what CLASS and CLASS_BACK delete */
 static void build_package(const char *file, int kind)
 {
@@ -1055,6 +1071,20 @@ static void msi(void)
     CHECK(!set_access(CU, BASE L"\\msi\\k500", ALLOWED));
     BACK();
     n = 4; DWORD v = 0; CHECK(!RegGetValueW(CU, BASE L"\\msi\\k500", L"v", RRF_RT_REG_DWORD, NULL, &v, &n) && v == 1440);
+
+    /* names with a NUL (as copy protections make them) and links are kept as they are; both led to the same keys again (bug: endless) */
+    {
+        const WCHAR *const names[] = { L"\0x", L"\0y", L"k0\0z" }; const DWORD chars[] = { 2, 2, 4 }; WCHAR *sid = user_sid(); char is[200] = "";
+        RegDeleteTreeW(CU, BASE L"\\msi"); put_text(CU, BASE L"\\msi\\k0\\in", L"v", L"plain"); put_text(CU, BASE L"\\out\\in", L"v", L"x");
+        for (int i = 0; i < 3; i++) CHECK(!hidden(names[i], chars[i], TRUE));
+        swprintf(b, 400, L"\\Registry\\User\\%ls\\" BASE L"\\msi", sid); put_link(CU, BASE L"\\msi\\loop", b); put_link(CU, BASE L"\\msi\\loop2", b);
+        swprintf(b, 400, L"\\Registry\\User\\%ls\\" BASE L"\\out", sid); put_link(CU, BASE L"\\msi\\link", b); LocalFree(sid);
+        CHECK(MsiInstallProductA(PKG, NULL) == ERROR_INSTALL_FAILURE);
+        for (int i = 0; i < 3; i++) CHECK(!hidden(names[i], chars[i], FALSE));
+        CHECK(is_value(CU, BASE L"\\msi\\k0\\in", L"v", L"plain", 6)); CHECK(is_value(CU, BASE L"\\msi\\link\\in", L"v", L"x", 2)); CHECK(is_value(CU, BASE L"\\msi\\loop2\\k0\\in", L"v", L"plain", 6));
+        CHECK(drop_link(CU, BASE L"\\msi\\loop")); CHECK(drop_link(CU, BASE L"\\msi\\loop2")); CHECK(drop_link(CU, BASE L"\\msi\\link")); tree(CU, BASE L"\\out", is); CHECK(!strcmp(is, "0v{ in=1v{}}"));
+        RegDeleteTreeW(CU, BASE L"\\msi"); RegDeleteTreeW(CU, BASE L"\\out");
+    }
 
     /* FindRelatedProducts: the value names below UpgradeCodes are the products' codes, squashed; each one is installed */
     static const WCHAR UP[] = L"Software\\Classes\\Installer\\UpgradeCodes\\044111110000000000000000000000AA", CODE[] = L"0441222200000000000000000000%04d";

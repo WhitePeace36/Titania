@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "util/reg_name.h"
 #include "util/crc32.h"
 #include "util/display_guid.h"
 #include "util/filetime.h"
@@ -5326,13 +5327,11 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
 
 } // namespace
 LONG tt_reg_delete_handle(HANDLE h) { TT_REG_CALL; return delete_key(h, nullptr, false); }   /* NtDeleteKey */
-LONG tt_reg_delete_tree(HANDLE h, const char16_t *sub, DWORD sam)
+LONG tt_reg_delete_tree(HANDLE h, std::u16string_view sub, DWORD sam)
 {
-    const char16_t *name = sub;
-    while (name && *name == u'\\') name++;
-    if (!name || !*name) return ERROR_INVALID_PARAMETER;   /* RegDeleteTree would empty the key of h, which may be a root */
+    if (!tt_reg_names_a_key(sub)) return ERROR_INVALID_PARAMETER;   /* RegDeleteTree would empty the key of h, which may be a root */
     TT_REG_CALL;
-    return delete_key(h, sub, true, sam, nullptr, true);
+    return delete_key(h, u16(sub).c_str(), true, sam, nullptr, true);
 }
 LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, DWORD sam, bool *some, bool keep) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, sam, some, false, keep); }
 namespace {

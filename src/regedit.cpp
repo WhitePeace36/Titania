@@ -187,7 +187,7 @@ bool reg_import(const ws &text, RegImport &opt)
                 ws leaf;
                 HANDLE p = open_parent(root, rest, opt.sam, leaf);
                 if (!p) continue;
-                tt_reg_delete_tree(p, leaf.c_str(), opt.sam);
+                tt_reg_delete_tree(p, leaf, opt.sam);
                 if (p != root) RegCloseKey_()(p);
             } else if (rest.empty()) key = root;
             else if (RegCreateKeyExW_()(root, W(rest), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &key, nullptr)) { key = nullptr; opt.keys_failed++; }
@@ -418,7 +418,7 @@ int regedit_main()
             ws rest, leaf;
             HANDLE root = parse_root(k, true, nullptr, &rest);
             HANDLE p = root && !rest.empty() ? open_parent(root, rest, 0, leaf) : nullptr;
-            if (!p || tt_reg_delete_tree(p, leaf.c_str())) { box(silent, u"Cannot delete " + k + u": Error while deleting the key.", 0x10); rc = 1; }
+            if (!p || tt_reg_delete_tree(p, leaf)) { box(silent, u"Cannot delete " + k + u": Error while deleting the key.", 0x10); rc = 1; }
             if (p && p != root) RegCloseKey_()(p);
         }
         return rc;
