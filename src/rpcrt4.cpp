@@ -179,12 +179,13 @@ static ULONG g_rpc_server_stack_size = 256u << 10;
 ULONG tt_rpc_get_server_stack_size(void)
 {
     ULONG n = __atomic_load_n(&g_rpc_server_stack_size, __ATOMIC_ACQUIRE);
-    return n < (64u << 10) ? (64u << 10) : n;
+    return n > (16u << 20) ? (16u << 20) : n;
 }
 static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n)
 {
-    (void)n;
-    return 1764;   /* RPC_S_CANNOT_SUPPORT (Win8+ / Win11 26100) */
+    if (n && n < (256u << 10)) return 1764;   /* RPC_S_CANNOT_SUPPORT: recorded for 64 KB, while 0 (the default), 256 and 512 KB are taken */
+    __atomic_store_n(&g_rpc_server_stack_size, n ? n : 256u << 10, __ATOMIC_RELEASE);
+    return 0;
 }
 
 TT_EXPORTS("rpcrt4", rpcrt4,

@@ -96,10 +96,10 @@ static void test_rpcrt4(HMODULE rpc)
     set_stack_t pSetStack = (set_stack_t)GetProcAddress(rpc, "RpcMgmtSetServerStackSize");
     CHECK(pSetStack != NULL, "RpcMgmtSetServerStackSize missing");
     if (pSetStack) {
-        /* Win11 26100 always returns RPC_S_CANNOT_SUPPORT (1764) */
-        CHECK(pSetStack(0) == RPC_S_CANNOT_SUPPORT, "SetServerStackSize(0) expected CANNOT_SUPPORT");
-        CHECK(pSetStack(256 * 1024) == RPC_S_CANNOT_SUPPORT, "SetServerStackSize(256K) expected CANNOT_SUPPORT");
-        CHECK(pSetStack(512 * 1024) == RPC_S_CANNOT_SUPPORT, "SetServerStackSize(512K) expected CANNOT_SUPPORT");
+        /* Windows 11, p3_com_450:100-102 */
+        CHECK(pSetStack(0) == RPC_S_OK, "SetServerStackSize(0) expected RPC_S_OK");
+        CHECK(pSetStack(256 * 1024) == RPC_S_OK, "SetServerStackSize(256K) expected RPC_S_OK");
+        CHECK(pSetStack(512 * 1024) == RPC_S_OK, "SetServerStackSize(512K) expected RPC_S_OK");
     }
 
     /* 2. DceErrorInqTextA / W */

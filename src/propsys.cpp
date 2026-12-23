@@ -1779,7 +1779,11 @@ int cmp_wstr_flags(const WCHAR *a, const WCHAR *b, int flags)
     if (!a) a = (const WCHAR *)u"";
     if (!b) b = (const WCHAR *)u"";
     if (flags & PVCF_DIGITSASNUMBERS_CASESENSITIVE_) return wcscmp_logical(a, b, true);
-    if (flags & (PVCF_USESTRCMP_ | PVCF_USESTRCMPC_)) return wcscmp_w(a, b);
+    if (flags & PVCF_USESTRCMP_) {   /* StrCmp sorts as the locale does ("hello" before "Hello"), StrCmpC by code */
+        static const auto cmp = lookup_api<int (WINAPI *)(const WCHAR *, const WCHAR *)>("shlwapi", "StrCmpW");
+        return cmp(a, b);
+    }
+    if (flags & PVCF_USESTRCMPC_) return wcscmp_w(a, b);
     if (flags & (PVCF_USESTRCMPI_ | PVCF_USESTRCMPIC_)) return wcsicmp_w(a, b);
     /* Default PropVariantCompareEx string mode: case-insensitive */
     return wcsicmp_w(a, b);
@@ -2072,7 +2076,8 @@ static WINAPI INT tt_VariantCompare(const void *p1, const void *p2)
 
 static WINAPI HRESULT tt_PSGetPropertyKeyFromName(const WCHAR *name, PROPERTYKEY *pkey)
 {
-    if (!name || !pkey) return E_POINTER_;
+    if (!pkey) return E_POINTER_;
+    if (!name) return tt_com_apartment() < 0 ? (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */ : E_POINTER_;
     PROPERTYKEY zero = {};
     memcpy(pkey, &zero, sizeof zero);
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
@@ -2389,6 +2394,7 @@ static WINAPI HRESULT tt_PropVariantToStringVectorAlloc(const PROPVARIANT *pprop
         LONG lb = 0, ub = -1;
         if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0) return E_INVALIDARG_;
         if (ub < lb) return S_OK;
+        if (lb) return (HRESULT)0x8002000B;   /* DISP_E_BADINDEX: Windows reads from index 0 whatever the lower bound is */
         uint64_t cnt = (uint64_t)((int64_t)ub - (int64_t)lb + 1);
         if (cnt > UINT32_MAX || cnt > (SIZE_MAX / sizeof(WCHAR *))) return E_OUTOFMEMORY_;
         ULONG n = (ULONG)cnt;

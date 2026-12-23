@@ -1082,16 +1082,15 @@ static bool rpc_probe_w(const WCHAR *s)
     size_t n = 0;
     return tt_safe_cwcsnlen(s, 65536, &n);
 }
-/* no StringBinding: Win11 26100 returns RPC_S_OK before looking at the parts (even a bad object UUID) */
+/* no StringBinding: Win11 26100's W form returns RPC_S_OK before looking at the parts, the A form checks them */
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
 {
-    if (!out) return 0;
-    if (!tt_mem_writable(out, sizeof(*out)) ||
+    if ((out && !tt_mem_writable(out, sizeof(*out))) ||
         !rpc_probe_a(obj) || !rpc_probe_a(ps) || !rpc_probe_a(addr) || !rpc_probe_a(ep) || !rpc_probe_a(opt))
         return RPC_S_INVALID_ARG;
     std::string s;
     DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
-    if (st) return (LONG)st;
+    if (st || !out) return (LONG)st;
     *out = dup_a(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
 }
