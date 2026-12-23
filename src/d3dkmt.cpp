@@ -1727,8 +1727,8 @@ struct kmt_gsync_rec {
 };
 
 /* The .kmt_gsync_<handle> files of all the user's prefixes lie in one directory; they appear and go under its lock. A
- * process stopped while it holds the lock does not hold up the others for long: a record is then published without it,
- * and one to be removed stays for the next look at it, when its process is dead */
+ * process stopped while it holds the lock does not hold up the others for long: they then go on without it (bug: a
+ * record to be removed stayed, and the destroyed object could still be opened) */
 constexpr unsigned KMT_GSYNC_LOCK_MS = 100;
 static int kmt_gsync_open_dir(void)
 {
@@ -1757,7 +1757,8 @@ static void kmt_gsync_unlink(const char *path, uint32_t pid, uint64_t start)
 {
     tt::ScopedFlockFd lk(kmt_gsync_open_dir());
     kmt_gsync_rec rec = {};
-    if (!lk.lock_for(LOCK_EX, KMT_GSYNC_LOCK_MS) && kmt_gsync_read(path, &rec) && rec.pid == pid && rec.proc_start == start) unlink(path);
+    lk.lock_for(LOCK_EX, KMT_GSYNC_LOCK_MS);
+    if (kmt_gsync_read(path, &rec) && rec.pid == pid && rec.proc_start == start) unlink(path);
 }
 
 static inline bool is_kmt_global(UINT h) { return (h & 0xC0000000u) != 0 && (h & 0x3Fu) == 2u; }
