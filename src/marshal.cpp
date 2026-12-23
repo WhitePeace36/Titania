@@ -1887,16 +1887,18 @@ HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, 
     return S_OK;
 }
 
-/* drops the stub of `identity` (CoDisconnectObject, IMarshal::DisconnectObject) WITHOUT calling ReleaseConnection (marshal.c:2489-2490, 2600-2601) */
+/* drops the stub of `identity` (CoDisconnectObject, IMarshal::DisconnectObject) WITHOUT calling ReleaseConnection (marshal.c:2489-2490, 2600-2601).
+ * Another apartment than the object's changes nothing (Windows 11, sweep269 discon.*) */
 void disconnect(tt::IUnknown *identity)
 {
     if (!identity) return;
+    long apt = tt_com_apartment();
     StubTeardown td;
     {
         tt::ScopedLock l(table_lock);
         for (;;) {
             StubMgr *sm = stub_find_by_id_locked(identity);
-            if (!sm) break;
+            if (!sm || sm->apt != apt) break;
             if (stub_has_other_pinner_locked(sm)) {
                 tt_cond_wait_look(&table_cv, &table_lock);
                 continue;
