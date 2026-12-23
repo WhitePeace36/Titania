@@ -215,6 +215,13 @@ typedef struct TestLookup {
     LONG refs;
     IMFTransform *mixer;
 } TestLookup;
+/* the host's IMediaEventSink (one object without a count) */
+static const GUID kIID_IMediaEventSink = { 0x56a868a2, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+static HRESULT WINAPI te_qi(void *self, REFIID riid, void **out) { (void)riid; *out = self; return S_OK; }
+static ULONG WINAPI te_ref(void *self) { (void)self; return 2; }
+static HRESULT WINAPI te_notify(void *self, LONG code, LONG_PTR a, LONG_PTR b) { (void)self; (void)code; (void)a; (void)b; return S_OK; }
+static void *g_te_vtbl[4] = { te_qi, te_ref, te_ref, te_notify };
+static void *g_event_sink = g_te_vtbl;
 
 static HRESULT WINAPI tl_qi(IMFTopologyServiceLookup *self, REFIID riid, void **out)
 {
@@ -239,6 +246,10 @@ static HRESULT WINAPI tl_lookup(IMFTopologyServiceLookup *self, MF_SERVICE_LOOKU
         HRESULT hr = IMFTransform_QueryInterface(tl->mixer, riid, objs);
         if (SUCCEEDED(hr)) *n = 1;
         return hr;
+    }
+    if (IsEqualGUID(svc, &kMR_VIDEO_RENDER_SERVICE) && IsEqualGUID(riid, &kIID_IMediaEventSink)) {
+        objs[0] = &g_event_sink; *n = 1;
+        return S_OK;
     }
     *n = 0;
     return MF_E_UNSUPPORTED_SERVICE;
@@ -280,7 +291,8 @@ static void test_evr_nv12_and_edges(void)
     IMFMediaType *mt = NULL;
     IMFAttributes *out_attr = (IMFAttributes *)(uintptr_t)0xdeadbeef;
     CHECK(IMFTransform_GetInputAvailableType(mixer, 0, 0, &mt) == E_NOTIMPL && mt == NULL, "Mixer GetInputAvailableType E_NOTIMPL");
-    CHECK(IMFTransform_GetOutputStreamAttributes(mixer, 0, &out_attr) == E_NOTIMPL && out_attr == NULL, "Mixer GetOutputStreamAttributes E_NOTIMPL");
+    CHECK(IMFTransform_GetOutputStreamAttributes(mixer, 0, &out_attr) == E_NOTIMPL && out_attr == (IMFAttributes *)(uintptr_t)0xdeadbeef,
+          "Mixer GetOutputStreamAttributes E_NOTIMPL, the pointer untouched");
     CHECK(IMFTransform_DeleteInputStream(mixer, 0) == MF_E_INVALIDSTREAMNUMBER, "DeleteInputStream(0) == MF_E_INVALIDSTREAMNUMBER");
 
     /* Stream Z-order edge: non-zero stream -> z=0 returns MF_E_INVALIDREQUEST */
