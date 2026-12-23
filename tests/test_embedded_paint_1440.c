@@ -170,6 +170,7 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) == WM_LBUTTONDOWN) say(host_log, "%s:notify%x,%d,%d ", h == top ? "top" : "parent", LOWORD(wp), (short)LOWORD(lp), (short)HIWORD(lp));
         else if (h == par) say(host_log, "notify%x,%d%s ", LOWORD(wp), HIWORD(wp), LOWORD(wp) != WM_CREATE || GetWindow(h, GW_CHILD) == c ? "" : "(not its child)");
     }
+    if (m == WM_SETFOCUS || m == WM_KILLFOCUS || (m == WM_DESTROY && h == par)) say(host_log, "%s:%s ", h == top ? "top" : "parent", m == WM_SETFOCUS ? "focus" : m == WM_KILLFOCUS ? "unfocus" : "destroy");
     if (m == WM_PAINT) { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); return 0; }
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -287,7 +288,11 @@ static void run_all(void)
         step("SetParent, parent hidden", K_SETPARENT, NULL);
         ShowWindow(par, SW_SHOW); step("parent shown 2", K_STATE, NULL);
         DestroyWindow(par); step("parent destroyed", K_STATE, NULL);
-        DestroyWindow(top);
+        par = CreateWindowExW(0, L"embpainthost", L"p", WS_CHILD | WS_VISIBLE, 20, 30, 300, 200, top, NULL, NULL, NULL);
+        sh->parent = N(par);
+        step("create in another parent", K_CREATE, NULL);
+        step("focus in another parent", K_FOCUS, NULL);
+        DestroyWindow(top); step("top-level destroyed with the focus in the child", K_STATE, NULL);
         pump();
     }
 }

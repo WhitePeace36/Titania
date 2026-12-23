@@ -1085,7 +1085,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             /* SetFocus on our window only from the process it is embedded in, or one with a child in it (their input is shared) */
             if (q->msg == XC_SETFOCUS) {
                 HWND root = embed_root(w);
-                if (!peer || ((!root || tt_xembed_host(root) != peer) && !tt_xembed_has_child(h, peer)) || !w->visible || !w->enabled) { r->status = ERROR_ACCESS_DENIED; return; }
+                if (!peer || ((!root || tt_xembed_host(root) != peer) && !tt_xembed_has_child(h, peer)) || w->destroying || !w->visible || !w->enabled) { r->status = ERROR_ACCESS_DENIED; return; }
             }
             if (q->msg == XC_SETLONG && xc_setlong_denied(w, (int)(int32_t)q->wp, xc_setlong_size(q->arg[0]))) { r->status = ERROR_ACCESS_DENIED; return; }
             /* DestroyWindow refuses another process's window; the one exception is a parent's process

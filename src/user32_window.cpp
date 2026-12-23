@@ -1635,6 +1635,8 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
 {
     HWND h = w->hwnd;
     if (how == DESTROY_WITH_PARENT) {   /* as a child of the same process, which its parent's WM_DESTROY reached before */
+        if (focus_within(h)) tt_SetFocus(NULL);   /* the parent's process took it already; XE_KILLFOCUS may come later than this */
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
         send_destroy(w);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
         how = DESTROY_CALL;
