@@ -9549,13 +9549,6 @@ src/seh.cpp                    ^test_stack_layout_1440\b
 src/seh32.cpp                  ^test_stack_layout_1440\b
 src/ntdll_rtl_ext.cpp          ^test_stack_layout_1440\b
 tests/test_stack_layout_1440.c ^test_stack_layout_1440\b
-src/seh.cpp                    ^(test_context_flags_1440|wave_916|wave_905)\b
-src/seh32.cpp                  ^test_context_flags_1440\b
-src/seh_asm.S                  ^(test_context_flags_1440|wave_916|wave_905)\b
-src/process_suspend.cpp        ^test_context_flags_1440\b
-src/misc.cpp                   ^test_context_flags_1440\b
-src/ntdll_thread.cpp           ^test_context_flags_1440\b
-tests/test_context_flags_1440.c ^test_context_flags_1440\b
 # test_ansi_paths_1440: names outside ASCII in the A functions
 src/kernel32_ext.cpp           ^test_ansi_paths_1440\b
 src/lzexpand.cpp               ^test_ansi_paths_1440\b
