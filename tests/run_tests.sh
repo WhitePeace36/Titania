@@ -799,7 +799,12 @@ if [ "$B" = build ] && [ -x build32/titania ] && [ -e build32/tests/process.exe 
 else skip "process: a 64-bit runtime outside the standard layout drives its 32-bit child (review 141 M1)" "build the 32-bit runtime and test-bins"; fi
 if [ -e "$_other/tests/process.exe" ]; then
     run "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "PROCESS REMOTEVM CROSS OK" env TITANIA_STRICT=1 ../titania process.exe remotevm-cross "Z:$PWD/$_other/tests/process.exe"
-else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
+    run "remote_state_1440: memory and thread calls between the 32- and the 64-bit runtime" "REMOTE_STATE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania remote_state_1440.exe "Z:$PWD/$_other/tests/remote_state_1440.exe"
+else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; skip "remote_state_1440: memory and thread calls between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
+run "remote_state_1440 (memory, thread, context and APC calls into a process that is created suspended, starting, suspended as a whole or ending)" "REMOTE_STATE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania remote_state_1440.exe
+run "remote_state_1440: a process that answers after 6 s is waited for" "REMOTE_STATE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_BUSY=6000 ../titania remote_state_1440.exe slow
+run "remote_state_1440: a child that gets on and ends between two looks at it" "REMOTE_STATE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_LOOK_DELAY=1500 ../titania remote_state_1440.exe look
+run "remote_state_1440: the system DLLs lie at the same addresses in every process, whatever address space the kernel draws" "REMOTE_STATE_1440 BASES OK" sh -c 'a=$(../titania remote_state_1440.exe bases) && b=$(setarch -R ../titania remote_state_1440.exe bases) && c=$(TITANIA_TEST_HOOKS=1 TITANIA_VM_TEST=coretaken ../titania remote_state_1440.exe bases) && echo "$a $b $c" && [ -n "$a" ] && [ "$a" = "$b" ] && [ "$a" = "$c" ] && echo REMOTE_STATE_1440 BASES OK'
 run "remote_threads_1440 (names of another process's threads; sweep161)" "REMOTE_THREADS_1440 OK" env TITANIA_STRICT=1 ../titania remote_threads_1440.exe
 if [ -e "$_other/tests/remote_threads_1440.exe" ]; then
     run "remote_threads_1440: between the 32- and the 64-bit runtime" "REMOTE_THREADS_1440 OK" env TITANIA_STRICT=1 ../titania remote_threads_1440.exe "Z:$PWD/$_other/tests/remote_threads_1440.exe"

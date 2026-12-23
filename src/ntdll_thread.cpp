@@ -950,7 +950,7 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, vo
     if (special) {
         if (!r->u.thread.t) return ST_NOT_SUPPORTED;
     }
-    if (!special && !res && !(flags & 0x00010000u) && !r->u.thread.t) {   /* a child's primary thread before it starts: an early-bird APC (spawn.cpp) */
+    if (!special && !res && !(flags & 0x00010000u) && !r->u.thread.t) {   /* another process's thread (spawn.cpp) */
         extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
         DWORD e = tt_spawn_queue_start_apc(r.get(), fn, a1, a2, a3, false);
         return !e ? ST_SUCCESS : e == 31 ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : e == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY : ST_NOT_SUPPORTED;
@@ -973,6 +973,22 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, vo
     if (!ok)
         return tt_apc_closed(r->u.thread.t) ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : ST_NO_MEMORY;
     return ST_SUCCESS;
+}
+/* another process's APC for a thread of ours (hbroker.cpp, a native thread); user: QueueUserAPC's. 0 or a Win32 error */
+DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user)
+{
+    tt::Ref o(tt_thread_object_by_id(tid));
+    tt_thread *t = o ? o->u.thread.t : nullptr;
+    if (!t || tt_apc_closed(t)) return 31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL, an ended thread */;
+    bool ok;
+    if (user) ok = tt_queue_apc(t, (void (WINAPI *)(ULONG_PTR))fn, a1);
+    else {
+        apc3 *a = (apc3 *)malloc(sizeof *a);
+        if (!a) return ERROR_NOT_ENOUGH_MEMORY;
+        *a = { (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn, a1, a2, a3, nullptr, 0 };
+        ok = tt_queue_apc(t, apc3_thunk, (ULONG_PTR)a, apc3_drop);
+    }
+    return ok ? 0 : tt_apc_closed(t) ? 31 : ERROR_NOT_ENOUGH_MEMORY;
 }
 static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {

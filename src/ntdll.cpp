@@ -4398,6 +4398,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
         ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;
         if (!exact(n)) return ST_INFO_LENGTH_MISMATCH;
+        if (cls == 97 && !self_process(h)) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
         uint8_t d[24] = {};
         if (cls == 39) d[0] = 5;
         bool reached = true;
@@ -5062,7 +5063,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 97: {   /* ProcessLeapSecondInformation: PROCESS_LEAP_SECOND_INFO {Flags, Reserved}; Flags: SIXTY_SECOND (1) */
         if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
         ULONG ls[2]; memcpy(ls, buf, 8);
-        if ((ls[0] & ~1u) || ls[1]) return ST_INVALID_PARAMETER;
+        if ((ls[0] & ~1u) || ls[1] || !self_process(h)) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
         return set_hint(h, cls, &ls[0], 4);
     }
     default:
@@ -8557,9 +8558,11 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     return ST_SUCCESS;
 }
 
-/* NtSuspendProcess/NtResumeProcess: another process stops and continues as a whole (SIGSTOP and
- * SIGCONT through its pidfd); suspending our own process is not supported */
-static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
+/* NtSuspendProcess/NtResumeProcess on another process: its handle broker suspends or resumes every thread, by the count
+ * SuspendThread uses. (Bug: SIGSTOP stopped the process as a whole, its broker too: VirtualAllocEx, VirtualProtectEx,
+ * VirtualQueryEx, CreateRemoteThread, GetThreadContext and DuplicateHandle on it waited for seconds and failed.) Our own
+ * process: not supported. */
+static WINAPI NTSTATUS_ suspend_process(HANDLE h, bool resume)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return ST_NOT_SUPPORTED;
     tt::Ref o;
@@ -8567,25 +8570,17 @@ static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
     if (!tt_process_access_ok(h, 0x0800 /* PROCESS_SUSPEND_RESUME */) || o->u.process.host) return ST_ACCESS_DENIED;
     pid_t pid = o->u.process.pid;
     if (pid == (pid_t)tt_self_pid()) return ST_NOT_SUPPORTED;
-    /* the object's own pidfd (bug: one opened by the pid, which is another process's once this one has ended) */
-    int fd = o->u.process.pidfd;
     extern bool tt_spawn_ended(HANDLE h);
+    extern DWORD tt_hbroker_suspend_process(pid_t pid, bool resume);
+    tt_spawn_wait_setup(h);   /* a child that was just created */
     if (tt_spawn_ended(h)) return (NTSTATUS_)0xC000010A;   /* STATUS_PROCESS_IS_TERMINATING */
-    int r = (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0);
-    /* suspended when it returns, as on Windows (a stop is delivered asynchronously: a WriteProcessMemory right after it
-     * took the broker's path and waited for its timeout, review 179); at most 100 ms */
-    if (!r && sig == SIGSTOP)
-        for (int i = 0; i < 200 && !tt_proc_stopped(pid); i++) {
-            pollfd x = { fd, POLLIN, 0 };
-            if (poll(&x, 1, 0) > 0) break;   /* (ended) */
-            usleep(500);
-        }
-    return r ? ST_ACCESS_DENIED : ST_SUCCESS;
+    if (tt_hbroker_suspend_process(pid, resume)) return tt_spawn_ended(h) ? (NTSTATUS_)0xC000010A : ST_ACCESS_DENIED;
+    return ST_SUCCESS;
 }
-static WINAPI NTSTATUS_ tt_NtSuspendProcess(HANDLE h) { return process_signal(h, SIGSTOP); }
+static WINAPI NTSTATUS_ tt_NtSuspendProcess(HANDLE h) { return suspend_process(h, false); }
 static WINAPI NTSTATUS_ tt_NtResumeProcess(HANDLE h)
 {
-    NTSTATUS_ st = process_signal(h, SIGCONT);
+    NTSTATUS_ st = suspend_process(h, true);
     if (!st) { extern void tt_spawn_resume_process(HANDLE h); tt_spawn_resume_process(h); }
     return st;
 }

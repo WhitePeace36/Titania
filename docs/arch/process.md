@@ -105,6 +105,15 @@ process and its children always see each other.
   A storage document left that way fails its next user with `STG_E_REVERTED`, a text layout is analysed again. A thread
   that still waits for its lock ends at once. The caller waits at most 250 ms for all of it. A CRT stream stays locked for good, as on Windows (recorded).
 
+- **Calls into another process** (`src/hbroker.cpp`, `src/spawn.cpp`): memory, thread and context calls are done by the
+  target's handle broker, a native thread that no suspension stops. `NtSuspendProcess`/`NtResumeProcess` therefore
+  suspend and resume every thread by its suspend count (`tt_suspend_process_threads`), never the process with a signal.
+  The caller waits for the answer as long as the target lives and is not stopped from Linux (`recv_answer`; 30 s are
+  only a net under a broker that hangs): no time limit decides whether a call works.
+  A state another process publishes is read again once that process was found dead (it may have published it and ended
+  after the first look). APCs for another process's thread are queued by its broker, for a primary thread that has not
+  started they wait in the shared page.
+
 ## Address space
 
 - **Address space of 32-bit programs**: without `IMAGE_FILE_LARGE_ADDRESS_AWARE` the upper 2 GiB of the
@@ -148,6 +157,12 @@ process and its children always see each other.
     Only the initial thread and threads sharing arena 0 are affected; `malloc_trim` (`HeapCompact`) still
     returns the pages.
   32-bit processes have no pools (the kernel places top-down below the limit above).
+- **The system DLLs lie at the same addresses in every process**, as on Windows: injectors start `LoadLibraryW` in
+  another process by their own address of it, sandboxes patch another process's ntdll stubs. x64: below `VM_CORE_TOP`
+  (256 MiB, 64 MiB free above), which is under everything the kernel places near the top (the initial stack, 16 GiB) and
+  above most of what it places from `mmap_base` (1 TiB of random bits); about one start in 3000 finds the runtime or a
+  host library there, and `tt_address_space_init` starts the runtime again (at most 3 times, `TITANIA_VA_LAYOUT` counts).
+  i386: the slots of `core_slots_32`. Never choose such an address from what happens to be free in this process.
 
 ## Guard pages and the end of a stack
 

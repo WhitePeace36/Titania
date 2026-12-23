@@ -145,6 +145,13 @@ bool tt_rthread_ended(tt_object *t, DWORD *code);
 DWORD tt_rthread_tid(tt_object *t);
 extern tt_object *tt_thread_object_by_id(DWORD tid);
 extern DWORD tt_thread_id(tt_thread *t);
+/* test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_LOOK_DELAY ms between the look at what a child publishes and the look whether
+ * it lives, where a loaded machine preempts: the child gets on and ends in between */
+static void test_look_delay(void)
+{
+    static const int ms = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_LOOK_DELAY") ? atoi(getenv("TITANIA_TEST_LOOK_DELAY")) : 0;
+    if (__builtin_expect(ms, 0)) { timespec t = { ms / 1000, (ms % 1000) * 1000000L }; while (nanosleep(&t, &t) && errno == EINTR) { } }   /* (the child's end interrupts it) */
+}
 /* poll() on a pidfd with EINTR retry and monotonic deadline recomputation: returns true ONLY when
  * poll() reported revents > 0 (never treats -1 / EINTR as readable). */
 static bool pidfd_readable(int pfd, int timeout_ms)
@@ -1613,9 +1620,10 @@ static DWORD main_tid_wait(tt_object *p)
     for (;;) {
         uint32_t tid = __atomic_load_n(&sh->main_tid, __ATOMIC_ACQUIRE);
         if (tid) return tid;
-        if (p->u.process.pidfd < 0 || pidfd_readable(p->u.process.pidfd, 0)) return 0;   /* it has ended */
+        test_look_delay();
+        if (p->u.process.pidfd < 0 || pidfd_readable(p->u.process.pidfd, 0)) return __atomic_load_n(&sh->main_tid, __ATOMIC_ACQUIRE);   /* it has ended (perhaps after it published the id) */
         /* (a child of another runtime version never publishes it: GetThreadId reads it later if it comes) */
-        if (tt_monotonic_100ns() - start > 50000000ull) { tt_log("CreateProcess: child %d did not start its main thread in 5 s\n", (int)p->u.process.pid); return 0; }
+        if (tt_monotonic_100ns() - start > 300000000ull) { tt_log("CreateProcess: child %d did not start its main thread in 30 s\n", (int)p->u.process.pid); return 0; }
         struct timespec ts = { 0, 100000000 };
         syscall(SYS_futex, &sh->main_tid, FUTEX_WAIT, 0, &ts, NULL, 0);
     }
@@ -2872,22 +2880,26 @@ static bool rthread_gone(tt_object *t)
 static uint32_t proc_state_wait(tt_object *p);
 static uint32_t rthread_state_wait(tt_object *t) { return proc_state_wait(t->u.thread.proc); }
 static pthread_mutex_t start_apc_lock = PTHREAD_MUTEX_INITIALIZER;   /* our writers of a child's apc[] (only its creator has the page) */
-/* QueueUserAPC (user) / NtQueueApcThread on a child's primary thread that has not started: an early-bird APC, kept in the
- * shared page until the thread starts (tt_spawn_run_start_apcs). 0 or a Win32 error; a thread that runs already:
- * ERROR_NOT_SUPPORTED (no APCs into another process's running thread) */
+/* QueueUserAPC (user) / NtQueueApcThread on another process's thread. A child's primary thread that has not started: an
+ * early-bird APC, kept in the shared page until the thread starts (tt_spawn_run_start_apcs); else its process queues it
+ * (bug: ERROR_NOT_SUPPORTED for a thread that runs). 0 or a Win32 error */
 DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user)
 {
-    tt_spawn_shared *sh = !t->u.thread.byid && t->u.thread.proc ? t->u.thread.proc->u.process.shared : nullptr;
-    if (!sh || !(sh->flags & TT_SPAWN_MAIN_THREAD)) return 50 /* ERROR_NOT_SUPPORTED */;
+    if (!t->u.thread.proc) return 50 /* ERROR_NOT_SUPPORTED */;
     if (rthread_gone(t)) return 31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL, as for an ended thread of ours */;
-    if (rthread_state_wait(t) != TT_MAIN_READY) return 50;
-    tt::ScopedLock l(start_apc_lock);
-    uint32_t n = __atomic_load_n(&sh->apc_n, __ATOMIC_ACQUIRE);
-    if (n & TT_SPAWN_APC_TAKEN) return 50;
-    if (n >= 8) return ERROR_NOT_ENOUGH_MEMORY;   /* shortcut: 8 early-bird APCs per thread; a real queue if a program needs more */
-    sh->apc[n][0] = (uint64_t)(uintptr_t)fn; sh->apc[n][1] = a1; sh->apc[n][2] = a2; sh->apc[n][3] = a3;
-    if (user) sh->apc_user |= 1u << n; else sh->apc_user &= ~(1u << n);
-    return __atomic_compare_exchange_n(&sh->apc_n, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : 50;   /* (it started meanwhile) */
+    tt_spawn_shared *sh = !t->u.thread.byid ? t->u.thread.proc->u.process.shared : nullptr;
+    if (sh && (sh->flags & TT_SPAWN_MAIN_THREAD) && rthread_state_wait(t) == TT_MAIN_READY) {
+        tt::ScopedLock l(start_apc_lock);
+        uint32_t n = __atomic_load_n(&sh->apc_n, __ATOMIC_ACQUIRE);
+        if (n < 8 && !(n & TT_SPAWN_APC_TAKEN)) {
+            sh->apc[n][0] = (uint64_t)(uintptr_t)fn; sh->apc[n][1] = a1; sh->apc[n][2] = a2; sh->apc[n][3] = a3;
+            if (user) sh->apc_user |= 1u << n; else sh->apc_user &= ~(1u << n);
+            if (__atomic_compare_exchange_n(&sh->apc_n, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;   /* (else it started meanwhile) */
+        }
+    }
+    extern DWORD tt_hbroker_queue_apc(pid_t pid, DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
+    DWORD e = tt_hbroker_queue_apc(t->u.thread.proc->u.process.pid, tt_rthread_tid(t), fn, a1, a2, a3, user);
+    return e == ERROR_ACCESS_DENIED && rthread_gone(t) ? 31 : e;
 }
 /* the memory calls on a child of ours (ReadProcessMemory, VirtualAllocEx, ...): its address space is set up (the image
  * and the DLLs it imports mapped, as Windows has the image and ntdll when CreateProcess returns) once its primary
@@ -2906,8 +2918,9 @@ static uint32_t proc_state_wait(tt_object *p)
     tt_spawn_shared *sh = p->u.process.shared;
     for (int i = 0; i < 300; i++) {
         uint32_t st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
-        if (st != TT_MAIN_STARTING || __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) return st;
-        if (p->u.process.pidfd < 0 || pidfd_readable(p->u.process.pidfd, 0)) return st;
+        if (st != TT_MAIN_STARTING) return st;
+        test_look_delay();
+        if (__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) || p->u.process.pidfd < 0 || pidfd_readable(p->u.process.pidfd, 0)) break;   /* (read again: it may have got on before it ended) */
         struct timespec ts = { 0, 100000000 };
         futex(&sh->main_state, FUTEX_WAIT, TT_MAIN_STARTING, &ts);
     }
@@ -3583,7 +3596,7 @@ DWORD tt_spawn_pid(HANDLE h)
  * mix two processes), 0 for another process. CreateProcess returns once the child's main thread exists, before its
  * setup (e740654: 3-6 ms less to wait); the PEB comes once its image is mapped, so the first query waits for it (on
  * Windows it is there when CreateProcess returns, suspended or not). An ended child has none (review 102 F2, tested in
- * process.exe). A child that never publishes it (an older runtime) costs one wait of 5 s at most per process object. */
+ * process.exe). A child that never publishes it (an older runtime) costs one wait of 30 s at most per process object. */
 bool tt_spawn_no_debug_inherit(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
@@ -3604,10 +3617,11 @@ uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
          * F4, bug: a child that had published it and exited said NULL) */
         uint32_t seq = __atomic_load_n(&sh->main_seq, __ATOMIC_ACQUIRE);   /* before main_peb: a publish in between changes it */
         if (uint64_t peb = __atomic_load_n(&sh->main_peb, __ATOMIC_ACQUIRE)) return peb;
-        if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return 0;
+        test_look_delay();
         if (__atomic_load_n(&o->u.process.peb_gave_up, __ATOMIC_ACQUIRE)) return 0;
-        if (o->u.process.pidfd < 0 || pidfd_readable(o->u.process.pidfd, 0)) return 0;   /* it has ended without one */
-        if (tt_monotonic_100ns() - start > 50000000ull) { __atomic_store_n(&o->u.process.peb_gave_up, true, __ATOMIC_RELEASE); return 0; }
+        if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) || o->u.process.pidfd < 0 || pidfd_readable(o->u.process.pidfd, 0))
+            return __atomic_load_n(&sh->main_peb, __ATOMIC_ACQUIRE);   /* it has ended; bug: 0 for one that published it after the look above */
+        if (tt_monotonic_100ns() - start > 300000000ull) { __atomic_store_n(&o->u.process.peb_gave_up, true, __ATOMIC_RELEASE); return 0; }
         struct timespec ts = { 0, 100000000 };   /* (the end of the child does not wake us: poll again) */
         futex(&sh->main_seq, FUTEX_WAIT, seq, &ts);
     }

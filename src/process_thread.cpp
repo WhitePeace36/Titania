@@ -1194,6 +1194,46 @@ void tt_unfreeze(void)
     }
     pthread_mutex_unlock(&suspend_lock);
 }
+/* NtSuspendProcess / NtResumeProcess on this process, for another one (hbroker.cpp, a native thread): one more or one less on
+ * the suspend count of every thread, as Windows counts them (Wine ntdll exception.c test_suspend_process, recorded on
+ * 10.0.26100): SuspendThread and ResumeThread see it, NtResumeProcess also ends a SuspendThread or CREATE_SUSPENDED. All are
+ * signalled first and waited for afterwards; again for threads that one of them created meanwhile. */
+void tt_suspend_process_threads(bool resume)
+{
+    struct item { tt_thread *t; uint32_t gen; bool wait; };
+    std::vector<item> ts;
+    for (size_t done = 0;;) {
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                bool known = t->finished;
+                for (size_t i = 0; i < done && !known; i++) known = ts[i].t == t;
+                if (!known) { tt_thread_ref(t); ts.push_back({ t, 0, false }); }
+            }
+        }
+        if (resume || ts.size() == done) break;
+        pthread_mutex_lock(&suspend_lock);
+        const uint64_t signalled = tt_monotonic_100ns();
+        for (size_t i = done; i < ts.size(); i++) {
+            item &x = ts[i];
+            if (__atomic_load_n(&x.t->finished, __ATOMIC_ACQUIRE) || x.t->susp_count - x.t->dbg_frozen + (x.t->suspended ? 1 : 0) >= 127) continue;
+            x.wait = suspend_begin(x.t, &x.gen);
+            if (x.wait && !suspend_signal(x.t)) {   /* gone */
+                x.wait = false;
+                if (__atomic_sub_fetch(&x.t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(x.t);
+            }
+        }
+        for (size_t i = done; i < ts.size(); i++) if (ts[i].wait) suspend_wait(ts[i].t, ts[i].gen, signalled, 0);
+        pthread_mutex_unlock(&suspend_lock);
+        done = ts.size();
+    }
+    if (!resume && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);   /* (as suspend_thread) */
+    extern bool tt_spawn_main_try_resume(void);
+    for (const item &x : ts) {
+        if (resume && !resume_thread(x.t) && x.t == main_thread) tt_spawn_main_try_resume();
+        tt_thread_unref(x.t);
+    }
+}
 /* a thread on its way to its start routine while the process is frozen: it waits here, before anything of the program
  * ran, until its stop count is 0 again (the freeze over and no SuspendThread meanwhile). It counts as not started
  * (dbg_gate): Get/SetThreadContext show and change its initial context, which it starts with (review 183 M1: it was
