@@ -3881,6 +3881,7 @@ run "test_term_locks_1440 (Wave 1440: a thread ended by TerminateThread, ExitPro
 run "test_dwrite_reads_1440 (Wave 1440: DirectWrite reads each count, index, name and pointer of the program once: font faces, inline objects, trimming signs, drawing effects, formats, collections and threads that change a glyph run, cluster map, WOFF directory, font properties or the layout during the call)" "TEST_DWRITE_READS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 MALLOC_PERTURB_=165 ../titania test_dwrite_reads_1440.exe
 run "test_dwrite_reads_1440 length (a format of the program with a name of two billion characters: a layout or an error, not the end of the process)" "^length: ok" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dwrite_reads_1440.exe length
 run "test_sec_read_twice_1440 (SID, ACL and descriptor lengths that change while a security function runs)" "TEST_SEC_READ_TWICE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_sec_read_twice_1440.exe
+run "test_sd_refused_1440 (security descriptors that cannot be set, are invalid or cannot be read)" "TEST_SD_REFUSED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_sd_refused_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

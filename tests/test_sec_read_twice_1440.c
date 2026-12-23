@@ -559,6 +559,262 @@ static void part_oldacl(void)
     stop();
 }
 
+/* ------------------------------------------------------------------ what a new object gets */
+/* the DACL of an object, NULL when it has none (an all-access one) or none can be read */
+static ACL *dacl_of(HANDLE h, BYTE *buf, DWORD size)
+{
+    DWORD l;
+    BOOL has = FALSE, def;
+    ACL *d = NULL;
+    return GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, buf, size, &l) && GetSecurityDescriptorDacl(buf, &has, &d, &def) && has ? d : NULL;
+}
+static BOOL one_ace(HANDLE h, const void *sid, DWORD sidlen)   /* its DACL is one ACE, for this SID */
+{
+    BYTE buf[1024];
+    const ACL *d = dacl_of(h, buf, sizeof buf);
+    return d && d->AceCount == 1 && !memcmp((const BYTE *)(d + 1) + 8, sid, sidlen);
+}
+/* one thread: the descriptor an earlier call checked, but did not use, is not the one of the next object at that address */
+static void part_leftover(void)
+{
+    BYTE tu[256];
+    DWORD l;
+    HANDLE tok, r = NULL, w = NULL;
+    WCHAR self[MAX_PATH];
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, tu, sizeof tu, &l), "TokenUser %lu", GetLastError());
+    void *me = ((TOKEN_USER *)tu)->User.Sid;
+    BYTE a[256] = { 2 };
+    ACL *mine = (ACL *)a;
+    mine->AclSize = (WORD)(16 + GetLengthSid(me)); mine->AceCount = 1;
+    put_ace(a + 8, 0, 0, (WORD)(8 + GetLengthSid(me)), GENERIC_ALL, me, GetLengthSid(me));
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, NULL);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    sd.Control |= SE_DACL_PRESENT;   /* a NULL DACL: everyone may do everything */
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    HANDLE f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, &sa, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE, "CreateFileW %lu", GetLastError());
+    sd.Dacl = mine;
+    CHECK(CreatePipe(&r, &w, &sa, 0), "CreatePipe %lu", GetLastError());
+    CHECK(one_ace(r, me, GetLengthSid(me)), "the read end of a pipe has the descriptor of an earlier call");
+    CHECK(one_ace(w, me, GetLengthSid(me)), "the write end of a pipe has the descriptor of an earlier call");
+    CloseHandle(r); CloseHandle(w); CloseHandle(f);
+
+    /* the same with an event that existed already */
+    sd.Dacl = NULL;
+    HANDLE e = CreateEventW(NULL, TRUE, FALSE, L"sec_read_twice_leftover"), e2 = CreateEventW(&sa, TRUE, FALSE, L"sec_read_twice_leftover");
+    CHECK(e && e2 && GetLastError() == ERROR_ALREADY_EXISTS, "a second CreateEventW %lu", GetLastError());
+    sd.Dacl = mine;
+    HANDLE m = CreateMutexW(&sa, FALSE, NULL);
+    CHECK(one_ace(m, me, GetLengthSid(me)), "a mutex has the descriptor of an earlier call");
+    CloseHandle(m); CloseHandle(e2); CloseHandle(e); CloseHandle(tok);
+}
+/* both ends of a pipe: the first state's DACL. (Both are made from one descriptor.) */
+static void part_pipe(void)
+{
+    ACL *acl = trap_acl();
+    put_ace((BYTE *)(acl + 1), 0, 0, 20, FILE_ALL_ACCESS, everyone, 12);
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    start(&acl->AceCount, 1, 2);
+    for (begin(); more(); ) {
+        HANDLE r, w;
+        if (CreatePipe(&r, &w, &sa, 0)) {
+            g_ok++;
+            CHECK(one_ace(r, everyone, 12), "CreatePipe makes a read end without the descriptor it was given");
+            CHECK(one_ace(w, everyone, 12), "CreatePipe makes a write end without the descriptor it was given");
+            CloseHandle(r); CloseHandle(w);
+        }
+        if (g_fails) break;
+    }
+    stop();
+}
+/* a descriptor of 860 bytes: 40 ACEs, or 41 where only 40 fit */
+static void part_bigevent(void)
+{
+    BYTE *a = (BYTE *)calloc(1, 4096), buf[2048];
+    ACL *acl = (ACL *)a;
+    acl->AclRevision = 2; acl->AclSize = 8 + 40 * 20; acl->AceCount = 40;
+    for (int i = 0; i < 41; i++) put_ace(a + 8 + 20 * i, 0, 0, 20, i < 40 ? READ_CONTROL : 0x1F01FF, everyone, 12);
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    start(&acl->AceCount, 40, 41);
+    for (begin(); more(); ) {
+        HANDLE h = CreateEventW(&sa, TRUE, FALSE, NULL);
+        if (h) {
+            const ACL *d = dacl_of(h, buf, sizeof buf);
+            g_ok++;
+            CHECK(d && d->AceCount == 40 && !sprung(d), "CreateEventW makes an event with %d ACEs instead of the 40 it was given", d ? d->AceCount : -1);
+            CloseHandle(h);
+        }
+        if (g_fails) break;
+    }
+    stop();
+}
+/* one descriptor for the process and its thread */
+static void part_process(void)
+{
+    ACL *acl = trap_acl();
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    WCHAR self[MAX_PATH], cmd[] = L"child list";
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    start(&acl->AceCount, 1, 2);
+    g_end = GetTickCount64() + 12 * g_ms;
+    do {
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi;
+        g_calls++;
+        if (!CreateProcessW(self, cmd, &sa, &sa, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) continue;
+        g_ok++;
+        CHECK(has_first(pi.hProcess), "CreateProcessW makes a process without the descriptor it was given");
+        CHECK(has_first(pi.hThread), "CreateProcessW makes a thread without the descriptor it was given");
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    } while (!g_fails && GetTickCount64() < g_end);
+    stop();
+}
+/* a named object's descriptor lies in memory that every process sharing the object can write (Titania): a damaged one
+ * must not allow what the good one refused */
+static void part_damaged(void)
+{
+    static const BYTE mark[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0x5D, 0x41, 0x4D, 0x67 };   /* the SID to look for */
+    BYTE a[64] = { 2 };
+    ACL *acl = (ACL *)a;
+    acl->AclSize = 32; acl->AceCount = 1;
+    put_ace(a + 8, 0, 0, 24, EVENT_ALL_ACCESS, mark, 16);
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    HANDLE maps = CreateFileW(L"Z:\\proc\\self\\maps", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (maps == INVALID_HANDLE_VALUE) return;   /* real Windows: no such memory */
+    HANDLE e = CreateEventW(&sa, TRUE, FALSE, L"sec_read_twice_damaged");
+    CHECK(e && !OpenEventW(EVENT_MODIFY_STATE, FALSE, L"sec_read_twice_damaged") && GetLastError() == ERROR_ACCESS_DENIED, "the good descriptor: %lu", GetLastError());
+    char *t = (char *)calloc(1, 1 << 20);
+    DWORD n = 0, got = 0, hits = 0;
+    while (n < (1 << 20) - 1 && ReadFile(maps, t + n, (1 << 20) - 1 - n, &got, NULL) && got) n += got;
+    CloseHandle(maps);
+    for (char *line = strtok(t, "\n"); line; line = strtok(NULL, "\n")) {
+        char *end;
+        if (!strstr(line, " rw-s ")) continue;
+        BYTE *from = (BYTE *)(ULONG_PTR)_strtoui64(line, &end, 16), *to = (BYTE *)(ULONG_PTR)_strtoui64(end + 1, NULL, 16);
+        for (BYTE *p = from; p + 32 <= to; p += 4) if (!memcmp(p + 16, mark, 16) && ((ACL *)p)->AceCount == 1) { ((ACL *)p)->AceCount = 0x7FFF; hits++; }
+    }
+    CHECK(hits == 1, "the descriptor of the event was found %lu times", hits);
+    HANDLE o = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"sec_read_twice_damaged");
+    CHECK(!o && GetLastError() == ERROR_ACCESS_DENIED, "a damaged descriptor allows everything (%lu)", GetLastError());
+    if (o) CloseHandle(o);
+    CloseHandle(e);
+    free(t);
+}
+/* a desktop, the SAM server */
+static void part_userobj(void)
+{
+    ACL *acl = trap_acl();
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    HWINSTA ws = CreateWindowStationW(NULL, 0, GENERIC_ALL, NULL);
+    CHECK(ws != NULL, "CreateWindowStationW %lu", GetLastError());
+    start(&acl->AceCount, 1, 2);
+    for (begin(); more(); ) {
+        SECURITY_INFORMATION what = DACL_SECURITY_INFORMATION;
+        BYTE buf[1024];
+        DWORD l;
+        BOOL has = FALSE, def;
+        ACL *d = NULL;
+        if (SetUserObjectSecurity(ws, &what, &sd)) {
+            g_ok++;
+            CHECK(GetUserObjectSecurity(ws, &what, buf, sizeof buf, &l) && IsValidSecurityDescriptor(buf), "a window station keeps an invalid descriptor");
+            CHECK(GetSecurityDescriptorDacl(buf, &has, &d, &def) && has && d && d->AceCount == 1, "a window station keeps %d ACEs", d ? d->AceCount : -1);
+        }
+        HDESK desk = CreateDesktopW(L"sec_read_twice", NULL, NULL, 0, GENERIC_ALL, &sa);
+        if (desk) {
+            what = DACL_SECURITY_INFORMATION; d = NULL; has = FALSE;
+            CHECK(GetUserObjectSecurity(desk, &what, buf, sizeof buf, &l) && GetSecurityDescriptorDacl(buf, &has, &d, &def) && has && d && d->AceCount == 1, "a new desktop has %d ACEs", d ? d->AceCount : -1);
+            CloseDesktop(desk);
+        }
+        if (g_fails) break;
+    }
+    stop();
+    if (ws) CloseWindowStation(ws);
+
+    /* the owner changes to a group this token may not give */
+    BYTE owner[16];
+    memcpy(owner, admins, 16);
+    sd = new_sd(owner, NULL);
+    start(owner + 12, 0x220, 0x221);
+    for (begin(); more(); ) {
+        SECURITY_INFORMATION what = OWNER_SECURITY_INFORMATION;
+        BYTE buf[1024];
+        DWORD l;
+        BOOL def;
+        void *o = NULL;
+        HDESK desk = CreateDesktopW(L"sec_read_twice", NULL, NULL, 0, GENERIC_ALL, &sa);
+        if (desk) {
+            g_ok++;
+            CHECK(GetUserObjectSecurity(desk, &what, buf, sizeof buf, &l) && GetSecurityDescriptorOwner(buf, &o, &def) && o && EqualSid(o, (void *)admins), "a new desktop belongs to a group that was refused");
+            CloseDesktop(desk);
+        }
+        if (g_fails) break;
+    }
+    stop();
+}
+static void part_sam(void)
+{
+    HMODULE m = LoadLibraryA("samlib");
+    NTSTATUS (WINAPI *conn)(void *, HANDLE *, DWORD, void *) = (void *)GetProcAddress(m, "SamConnect");
+    NTSTATUS (WINAPI *set)(HANDLE, DWORD, void *) = (void *)GetProcAddress(m, "SamSetSecurityObject");
+    NTSTATUS (WINAPI *get)(HANDLE, DWORD, void **) = (void *)GetProcAddress(m, "SamQuerySecurityObject");
+    NTSTATUS (WINAPI *freem)(void *) = (void *)GetProcAddress(m, "SamFreeMemory");
+    NTSTATUS (WINAPI *cl)(HANDLE) = (void *)GetProcAddress(m, "SamCloseHandle");
+    HANDLE h = NULL;
+    CHECK(conn && set && get && freem && cl && !conn(NULL, &h, 0x000F003F, NULL), "SamConnect");
+    if (!h) return;
+    BYTE rel[256];
+    DWORD l = sizeof rel;
+    ACL *acl = trap_acl();
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    CHECK(MakeSelfRelativeSD(&sd, rel, &l), "MakeSelfRelativeSD %lu", GetLastError());
+    l = GetSecurityDescriptorLength(rel);
+    memcpy(rel + l, (BYTE *)acl + 28, 20);   /* the second ACE behind it, as in acl */
+    void *old = NULL;
+    CHECK(!get(h, DACL_SECURITY_INFORMATION, &old), "SamQuerySecurityObject");
+    start(&((ACL *)(rel + l - 28))->AceCount, 1, 2);
+    for (begin(); more(); ) {
+        void *p = NULL;
+        if (!set(h, DACL_SECURITY_INFORMATION, rel)) {
+            BOOL has = FALSE, def;
+            ACL *d = NULL;
+            g_ok++;
+            CHECK(!get(h, DACL_SECURITY_INFORMATION, &p) && GetSecurityDescriptorDacl(p, &has, &d, &def) && has && d && d->AceCount == 1, "the SAM server keeps %d ACEs", d ? d->AceCount : -1);
+            if (p) freem(p);
+        }
+        if (g_fails) break;
+    }
+    stop();
+    if (old) { set(h, DACL_SECURITY_INFORMATION, old); freem(old); }
+    cl(h);
+}
+/* the SID in the new ACE has as many parts as the ACE has room for */
+static void part_policyace(void)
+{
+    NTSTATUS (WINAPI *add)(ACL *, ULONG, ULONG, DWORD, void *) = (void *)nt("RtlAddScopedPolicyIDAce");
+    BYTE *sid = new_sid(1), *a = (BYTE *)calloc(1, 1024);
+    ACL *acl = (ACL *)a;
+    CHECK(add != NULL, "RtlAddScopedPolicyIDAce");
+    if (!add) return;
+    start(sid, 0x0101, 0x0F01);
+    for (begin(); more(); ) {
+        memset(a, 0, 1024);
+        InitializeAcl(acl, 1024, ACL_REVISION_DS);
+        if (!add(acl, ACL_REVISION_DS, 0, 0, sid)) {
+            g_ok++;
+            CHECK(((ACE_HEADER *)(a + 8))->AceSize == 8 + SID_BYTES(a[17]), "RtlAddScopedPolicyIDAce: %u parts in an ACE of %u bytes", a[17], ((ACE_HEADER *)(a + 8))->AceSize);
+        }
+        if (g_fails) break;
+    }
+    stop();
+}
+
 /* ------------------------------------------------------------------ outputs that overlap the input (one thread) */
 static void part_overlap(void)
 {
@@ -600,6 +856,8 @@ static const struct { const char *name; void (*fn)(void); } parts[] = {
     { "lsa", part_lsa }, { "efskey", part_efskey }, { "addaces", part_addaces },
     { "getentries", part_getentries }, { "toaccess", part_toaccess }, { "inherit", part_inherit },
     { "access", part_access }, { "event", part_event }, { "setsec", part_setsec }, { "private", part_private }, { "sddl", part_sddl }, { "oldacl", part_oldacl },
+    { "leftover", part_leftover }, { "pipe", part_pipe }, { "bigevent", part_bigevent }, { "process", part_process }, { "damaged", part_damaged },
+    { "userobj", part_userobj }, { "sam", part_sam }, { "policyace", part_policyace },
 };
 int main(int argc, char **argv)
 {
