@@ -1565,7 +1565,7 @@ static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, void
     *written = copy;
     return need <= avail ? ST_SUCCESS : ST_BUFFER_OVERFLOW;
 }
-extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink);
+extern bool tt_file_delete_pending(tt_object *o, nlink_t nlink);
 static ULONG handle_granted_access(HANDLE h, const tt_object *o);
 static inline bool file_access_ok(HANDLE h, DWORD want)
 {
@@ -1780,7 +1780,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(24)) return io->Status;
         FSTANDARD fs;
         if (is_pipe) fill_pipe_std(&fs);
-        else fill_standard(fi.st, tt_share_delete_pending(o.get(), fi.st.st_nlink), &fs);
+        else fill_standard(fi.st, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs);
         memcpy(b, &fs, sizeof fs);
         break;
     }
@@ -1815,7 +1815,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         memset(b, 0, fixed);
         FBASIC bi; FSTANDARD fs;
         if (is_pipe) { fill_pipe_basic(&bi); fill_pipe_std(&fs); }
-        else { fill_basic(fi.st, fi.birth, fi.path, &bi); bi.Attributes |= fi.reparse; fill_standard(fi.st, tt_share_delete_pending(o.get(), fi.st.st_nlink), &fs); tt_wr64_le(b + 64, (uint64_t)fi.st.st_ino); }
+        else { fill_basic(fi.st, fi.birth, fi.path, &bi); bi.Attributes |= fi.reparse; fill_standard(fi.st, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs); tt_wr64_le(b + 64, (uint64_t)fi.st.st_ino); }
         memcpy(b, &bi, sizeof bi);
         memcpy(b + 40, &fs, sizeof fs);
         tt_wr32_le(b + 76, handle_granted_access(h, o.get()));
@@ -1911,7 +1911,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(12)) return io->Status;
         memset(b, 0, 12);
         ULONG nl = fi.st.st_nlink ? nt_links(fi.st) : 1u;
-        bool dp = tt_share_delete_pending(o.get(), fi.st.st_nlink);
+        bool dp = tt_file_delete_pending(o.get(), fi.st.st_nlink);
         tt_wr32_le(b, nl - (dp && fi.st.st_nlink ? 1u : 0u)); tt_wr32_le(b + 4, nl);   /* accessible: without the delete-pending name */
         b[8] = dp ? 1 : 0;
         b[9] = S_ISDIR(fi.st.st_mode) ? 1 : 0;
@@ -2106,8 +2106,8 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             if (!fstat(o->u.file.fd, &st) && S_ISREG(st.st_mode) && ::tt_vm_file_is_mapped(st.st_dev, st.st_ino))
                 return io->Status = ST_CANNOT_DELETE;
         }
-        extern NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags);
-        NTSTATUS_ s = tt_share_set_disposition(o.get(), dflags);
+        extern NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags);
+        NTSTATUS_ s = tt_file_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;
         break;
     }

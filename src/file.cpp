@@ -9,6 +9,7 @@
 #include "nt_io.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/rwlock.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "nt_internal.h"
@@ -106,6 +107,55 @@ bool tt_pipe_dir_no_slash_has(const tt_object *o)
     return pipe_noslash_set && pipe_noslash_set->count(o) != 0;
 }
 
+extern void tt_share_close(tt_object *o);
+extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink);
+extern NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags);
+/* releases the share mode and deletes the file of a delete-on-close handle (needs the fd); a second call finds nothing */
+static void file_cleanup(tt_object *o)
+{
+    if (o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm) return;
+    extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
+    struct stat del_st{};
+    bool check_reparse_del = (o->u.file.delete_on_close || o->u.file.posix_delete) && o->u.file.fd >= 0 && !fstat(o->u.file.fd, &del_st);
+    std::string del_path;
+    if (check_reparse_del) {
+        tt::Malloc<char> dp(tt_file_path_dup(o));
+        if (dp) del_path = dp.get();
+    }
+    tt_share_close(o);
+    o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the name may be a new file's from now on */
+    if (check_reparse_del) {
+        struct stat chk{};
+        if (del_path.empty() || lstat(del_path.c_str(), &chk) != 0 || chk.st_dev != del_st.st_dev || chk.st_ino != del_st.st_ino)
+            tt_reparse_raw_del(del_st.st_dev, del_st.st_ino);
+    }
+}
+/* The share state goes with the last handle, while another thread may still be in a call on the object: such a call holds
+ * this lock for reading, as share.cpp uses the state without a reference of its own. */
+struct alignas(64) share_use_lock { pthread_rwlock_t l = PTHREAD_RWLOCK_INITIALIZER; };
+static share_use_lock share_use[16];
+static pthread_rwlock_t &share_use_of(const tt_object *o) { return share_use[((uintptr_t)o >> 6) & 15].l; }
+/* The last handle was closed (iocp.cpp's tt_io_last_close), whatever references are left: requests that complete, calls of
+ * other threads. As Windows' IRP_MJ_CLEANUP (bug: only the last reference did it, so after CloseHandle opening the file
+ * again could fail with ERROR_SHARING_VIOLATION, and a delete-on-close file still existed). */
+void tt_file_last_close(tt_object *o)
+{
+    if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) == 1) { file_cleanup(o); return; }   /* the closing handle's: no other call */
+    tt::ScopedWrLock l(share_use_of(o));
+    file_cleanup(o);
+}
+bool tt_file_delete_pending(tt_object *o, nlink_t nlink)
+{
+    tt::ScopedRdLock l(share_use_of(o));
+    return tt_share_delete_pending(o, nlink);
+}
+NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags)
+{
+    tt::ScopedRdLock l(share_use_of(o));
+    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE: closed meanwhile */
+    return tt_share_set_disposition(o, flags);
+}
+
 void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
@@ -126,25 +176,9 @@ void tt_file_object_destroy(tt_object *o)
         { extern uint32_t tt_winusb_dev_count; extern void tt_winusb_release(tt_object *o); if (__builtin_expect(__atomic_load_n(&tt_winusb_dev_count, __ATOMIC_ACQUIRE), 0)) tt_winusb_release(o); }
         if (o->u.file.pipe) { pipe_noslash_del(o); tt_pipe_release(o); }
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
-        extern void tt_share_close(tt_object *o);
-        extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
         extern void tt_reparse_handle_close(tt_object *o);
         if (o->u.file.link == TT_FILE_LINK) tt_reparse_handle_close(o);
-        struct stat del_st{};
-        bool check_reparse_del = !o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm &&
-                                 (o->u.file.delete_on_close || o->u.file.posix_delete) &&
-                                 o->u.file.fd >= 0 && !fstat(o->u.file.fd, &del_st);
-        std::string del_path;
-        if (check_reparse_del) {
-            tt::Malloc<char> dp(tt_file_path_dup(o));
-            if (dp) del_path = dp.get();
-        }
-        if (!o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm) tt_share_close(o);   /* delete on close; needs the fd */
-        if (check_reparse_del) {
-            struct stat chk{};
-            if (del_path.empty() || lstat(del_path.c_str(), &chk) != 0 || chk.st_dev != del_st.st_dev || chk.st_ino != del_st.st_ino)
-                tt_reparse_raw_del(del_st.st_dev, del_st.st_ino);
-        }
+        file_cleanup(o);   /* an object that never had a handle */
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
         extern void tt_flocks_release(tt_object *);
         if (o->u.file.locks) tt_flocks_release(o);
@@ -3190,9 +3224,8 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
-    extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink);
     nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* NTFS: a directory has one name; 0 once removed */
-    fi->nNumberOfLinks = (DWORD)nlink - (nlink && tt_share_delete_pending(o.get(), nlink) ? 1u : 0u);   /* a delete-pending name no longer counts */
+    fi->nNumberOfLinks = (DWORD)nlink - (nlink && tt_file_delete_pending(o.get(), nlink) ? 1u : 0u);   /* a delete-pending name no longer counts */
     fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
 }
@@ -3395,7 +3428,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
         nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* a removed directory: DeletePending (libuv fs-event) */
-        extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink); bool dp = tt_share_delete_pending(o.get(), nlink);
+        bool dp = tt_file_delete_pending(o.get(), nlink);
         tt_wr64_le(b, (uint64_t)((LONGLONG)st.st_blocks * 512));
         tt_wr64_le(b + 8, (uint64_t)(S_ISDIR(st.st_mode) ? 0 : (LONGLONG)st.st_size));   /* a directory has no end of file (NTFS, as fill_standard) */
         tt_wr32_le(b + 16, (DWORD)nlink - (dp && nlink ? 1u : 0u));

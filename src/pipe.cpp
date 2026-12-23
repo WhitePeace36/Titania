@@ -2768,6 +2768,8 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 action = 1; out_st = ST_PIPE_BROKEN; out_bytes = 0;
             } else if (client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
                 action = 1; out_st = ST_PIPE_DISCONNECTED; out_bytes = 0;
+            } else if (c->closed) {   /* before its socket is shut down (bug: a write queued then never completed) */
+                action = 1; out_st = ST_PIPE_CLOSING; out_bytes = 0;
             } else {
                 struct pollfd pf = { fd, POLLRDHUP, 0 };
                 if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {

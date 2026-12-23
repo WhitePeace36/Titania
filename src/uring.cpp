@@ -47,6 +47,7 @@ constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: s
 void *tt_uring_reaper(void *);
 void tt_cancel_finishing(bool begin);   /* iocp.cpp */
 void tt_cancel_wake(void);
+void tt_test_io_pause(bool release);
 extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
 
 namespace {
@@ -88,6 +89,7 @@ struct alignas(64) ring {
     alignas(64) tt_object *fin_o = nullptr;
     void *fin_ov = nullptr;
     uint64_t fin_issuer = 0;
+    bool fin_file = false;     /* a transfer of a file, not a readiness request */
 };
 enum { RINGS = 4 };
 ring rings[RINGS];         /* the first is set up before any other; without it there is no io_uring */
@@ -354,7 +356,7 @@ void *tt_uring_reaper(void *arg)
                 auto it = pending.find(c.user_data);
                 if (it != pending.end()) {
                     x = it->second;
-                    R.fin_ov = x->ov; R.fin_issuer = x->issuer;
+                    R.fin_ov = x->ov; R.fin_issuer = x->issuer; R.fin_file = !x->ready;
                     __atomic_store_n(&R.fin_o, x->o, __ATOMIC_RELEASE);
                     if (!x->ready) {
                         cow_retry = !x->write && c.res == -EFAULT && !x->cow_retried && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
@@ -394,10 +396,12 @@ void *tt_uring_reaper(void *arg)
                     erase_pending_locked(x);
                     if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                 }
+                tt_test_io_pause(false);
                 finish(x, status, bytes);
                 if (x->done) x->done(x->ctx);
                 if (cancelled) tt_cancel_finishing(false);   /* (iocp.cpp's cancel_wait) */
                 uring_inflight_end(x);
+                tt_test_io_pause(true);
                 tt_object_release(x->o);
                 delete x;
                 continue;
@@ -471,9 +475,11 @@ void *tt_uring_reaper(void *arg)
             else if (c.res == -EBADF) status = 0xC0000008;    /* STATUS_INVALID_HANDLE */
             else if (c.res == -EFAULT) status = 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
             else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
+            tt_test_io_pause(false);
             finish(x, status, bytes);
             if (cancelled) tt_cancel_finishing(false);
             uring_inflight_end(x);
+            tt_test_io_pause(true);
             tt_object_release(x->o);
             delete x;
         }
@@ -487,8 +493,7 @@ void *tt_uring_reaper(void *arg)
 int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
-    ring *R = my_ring();
-    if (!R) return -2;
+    if (!ring_ready(rings[0])) return -2;
     int fd = o->u.file.fd;
     uint64_t off = (uint64_t)ov->OffsetHigh << 32 | ov->Offset;
     /* FILE_WRITE_TO_END_OF_FILE: the caller's atomic RWF_APPEND write, done at once as Windows completes extending
@@ -571,6 +576,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     op *x = new (std::nothrow) op{ o, ov, h, n, write, apc, tt_current() };
     if (!x) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) *done = 0; return 0; }
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */
+    ring *R = my_ring();   /* only now: what the page cache answers needs no ring and thread of its own */
     x->r = R; x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     x->issuer_th = tt_current_or_null();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -712,16 +718,16 @@ bool tt_uring_finishing(const tt_object *o)
     return false;
 }
 /* iocp.cpp's cancel_wait: a request of the object (only: issued by that thread) that was cancelled and has not
- * completed yet, or that is completing right now */
-bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only)
+ * completed yet, or that is completing right now. files: only transfers of files */
+bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files)
 {
     if (__atomic_load_n(&rings[0].state, __ATOMIC_ACQUIRE) <= 0) return false;
     tt::ScopedLock l(pending_lock);
     for (auto &kv : pending)
-        if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))
+        if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && (!files || !x->ready) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))
             return true;
     for (ring &R : rings)
-        if (tt_object *fo = __atomic_load_n(&R.fin_o, __ATOMIC_SEQ_CST); fo && (!o || fo == o) && (!ov || R.fin_ov == ov) && (!only || R.fin_issuer == only->serial))
+        if (tt_object *fo = __atomic_load_n(&R.fin_o, __ATOMIC_SEQ_CST); fo && (!o || fo == o) && (!ov || R.fin_ov == ov) && (!only || R.fin_issuer == only->serial) && (!files || R.fin_file))
             return true;
     return false;
 }

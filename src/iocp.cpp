@@ -893,6 +893,7 @@ typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
  * a new client brings another; transfers on the object's current fd took the next client's data. */
 struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
                  completion_t apc = nullptr; tt_thread *thread = nullptr; uint64_t issuer = 0 /* tt_issuer() */; bool cancelled = false;
+                 bool finishing = false; /* pend_lock: worker() completes it; it stays listed until the last use of o, ov and the thread */
                  DWORD cancel_status = ST_CANCELLED; /* set with cancelled (pend_lock): a pipe end's last close says PIPE_BROKEN */
                  DWORD done = 0; /* cumulative bytes transferred across EAGAIN resumptions (pipes) */
                  uint64_t pipe_rd_gen = 0;
@@ -904,6 +905,7 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  size_t pend_idx = SIZE_MAX; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
+uint32_t pend_finishing;   /* atomic: the finishing ones (written under pend_lock) */
 inline void pend_push_locked(pending *p) { p->pend_idx = pend.size(); pend.push_back(p); }
 inline void pend_erase_locked(pending *p)
 {
@@ -939,6 +941,19 @@ void inflight_end(pending *p)
 /* cancelled operations taken off the pending lists (both engines) whose completion is not posted yet; cancel_seq
  * (futex) moves when one is, for the waiters cancel_wait counts */
 uint32_t cancel_left, cancel_seq, cancel_waiters;
+}
+/* TITANIA_TEST_IO_PAUSE=<ms>,<ms> + TITANIA_TEST_HOOKS=1: a completer pauses before it publishes a completion, and
+ * before it lets go of the object: the two moments the program's next call may fall into */
+void tt_test_io_pause(bool release)
+{
+    struct pause { int ms[2]; };
+    static const pause p = [] {
+        pause r = {};
+        const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d", &r.ms[0], &r.ms[1]);
+        return r;
+    }();
+    if (__builtin_expect(p.ms[release] > 0, 0)) usleep((useconds_t)p.ms[release] * 1000u);
 }
 void tt_cancel_wake(void)   /* something cancel_wait looks at is done */
 {
@@ -1160,12 +1175,12 @@ void *worker(void *arg)
         if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
         if (pf[0].revents & POLLERR) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
     }
-    bool cancelled;
     {
         tt::ScopedLock l(pend_lock);
-        pend_erase_locked(p);
-        if ((cancelled = p->cancelled)) tt_cancel_finishing(true);
+        p->finishing = true;
+        __atomic_add_fetch(&pend_finishing, 1u, __ATOMIC_SEQ_CST);
     }
+    tt_test_io_pause(false);
     complete_pending(p, status, bytes);
     clear_busy(p);
     if (p->listen_fd >= 0) {
@@ -1177,9 +1192,15 @@ void *worker(void *arg)
     }
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
-    if (cancelled) tt_cancel_finishing(false);
     inflight_end(p);
+    tt_test_io_pause(true);
     tt_object_release(p->o);
+    {
+        tt::ScopedLock l(pend_lock);
+        pend_erase_locked(p);
+        __atomic_sub_fetch(&pend_finishing, 1u, __ATOMIC_SEQ_CST);
+    }
+    tt_cancel_wake();
     delete p;
     return NULL;
 }
@@ -1493,22 +1514,25 @@ static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWOR
     bool any = false;
     tt::ScopedLock l(pend_lock);
     for (pending *p : pend)
-        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled) {
+        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled && !p->finishing) {
             p->cancelled = true;
             __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELEASE);
             uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true;
         }
     return any;
 }
-extern bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only);
+extern bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files = false);
 extern bool tt_uring_finishing(const tt_object *o);
+extern "C" volatile int tt_process_exiting;
+/* a request of the object (worker(): of any) is completing right now */
+static bool any_finishing(const tt_object *o) { return __atomic_load_n(&pend_finishing, __ATOMIC_SEQ_CST) || tt_uring_finishing(o); }
 /* the lists first: an operation leaves them and enters cancel_left in one critical section */
 static bool cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
     {
         tt::ScopedLock l(pend_lock);
         for (pending *p : pend)
-            if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && p->cancelled) return true;
+            if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && (p->cancelled || p->finishing)) return true;
     }
     return tt_uring_cancel_busy(o, ov, only) || __atomic_load_n(&cancel_left, __ATOMIC_SEQ_CST);
 }
@@ -1516,14 +1540,18 @@ static bool cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
  * CancelIoEx. A program that cancels, drains its port and closes the handle on that completion (mio) has the instance
  * gone before it creates the next one (bug: the completion came a moment later from the worker or the reaper, the
  * instance was still there, and a CreateNamedPipeW with another access mode failed with ERROR_ACCESS_DENIED: tokio's
- * test_named_pipe_access). Bounded (100 ms): an operation that does not finish does not hold the caller. */
-static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
+ * test_named_pipe_access). Bounded (100 ms): an operation that does not finish (a pipe's lock may be held by another
+ * process) does not hold the caller. drain: the handle or the thread goes away, and the kernel writes into the buffer of
+ * a file request until it is done, so those are waited for up to 5 minutes. */
+static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool drain = false)
 {
-    uint64_t end = tt_monotonic_100ns() + 1000000;
+    uint64_t start = tt_monotonic_100ns();
     __atomic_add_fetch(&cancel_waiters, 1u, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t seq = __atomic_load_n(&cancel_seq, __ATOMIC_SEQ_CST);
-        if (!cancel_busy(o, ov, only) || tt_monotonic_100ns() >= end) break;
+        if (!cancel_busy(o, ov, only)) break;
+        if (uint64_t t = tt_monotonic_100ns() - start; t >= 1000000 &&
+            !(drain && t < 5 * 60 * 10000000ull && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && tt_uring_cancel_busy(o, ov, only, true))) break;
         struct timespec ts = { 0, 10000000 };
         syscall(SYS_futex, &cancel_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
     }
@@ -1536,8 +1564,8 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (!ov && !only && sio_cancel_on(o)) any = true;   /* CancelIoEx(h, NULL): the synchronous transfers too */
     if (tt_uring_cancel(NULL, o, ov, only)) any = true;
     /* also for a request that is completing right now: ERROR_NOT_FOUND means that its OVERLAPPED is final (bug: it still
-     * said STATUS_PENDING, and io_uring's thread wrote to it after the program had reused it) */
-    if (any || tt_uring_finishing(o)) cancel_wait(o, ov, only);
+     * said STATUS_PENDING, and the completer wrote to it after the program had reused it) */
+    if (any || any_finishing(o)) cancel_wait(o, ov, only);
     if (tt_http_queue_is(o)) return tt_http_queue_cancel(o, ov, only) || any;
     if (o->type != TT_OBJ_FILE) return any;
     if (o->u.file.pipe && tt_pipe_cancel_conn(o, ov, only, ST_CANCELLED)) any = true;
@@ -1559,22 +1587,22 @@ void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status)
 }
 extern void tt_sock_last_close(tt_object *o);
 extern void tt_pipe_last_close(tt_object *o);
+extern void tt_file_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
  * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP); on a pipe end with STATUS_PIPE_BROKEN,
  * as NPFS completes the reads, writes and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995). The operations keep
  * their references until they complete, so the object goes away after the last completion. One that is completing
- * right now is waited for (bug: the program had its packet and closed the handle, but the ring's thread still held the
- * file: opening it again failed with ERROR_SHARING_VIOLATION, a delete-on-close file still existed).
+ * right now is waited for. The share mode and delete on close do not wait for the references (tt_file_last_close).
  * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */
 void tt_io_last_close(tt_object *o)
 {
     bool pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
     bool shared_pipe = pipe && tt_pipe_is_shared(o);
     __atomic_or_fetch(&o->port_flags, (uint8_t)(TT_PORT_IO_CLOSED | (shared_pipe ? TT_PORT_IO_SHARED_CLOSE : 0u)), __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) != 0 || tt_uring_finishing(o)) {
+    if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) != 0 || any_finishing(o)) {
         DWORD st = (pipe && !shared_pipe) ? ST_PIPE_BROKEN : ST_CANCELLED;
         bool any = cancel_matching(o, NULL, NULL, st);
-        if (tt_uring_cancel(NULL, o, NULL, NULL, st) || any || cancel_busy(o, NULL, NULL)) cancel_wait(o, NULL, NULL);
+        if (tt_uring_cancel(NULL, o, NULL, NULL, st) || any || cancel_busy(o, NULL, NULL)) cancel_wait(o, NULL, NULL, true);
     }
     if (o->type != TT_OBJ_FILE) return;
     if (o->u.file.sock) tt_sock_last_close(o);
@@ -1585,6 +1613,7 @@ void tt_io_last_close(tt_object *o)
     if (o->u.file.comm) tt_comm_cancel(o, NULL, NULL);
     if (o->u.file.fd < 0 && tt_mailslot_any()) tt_mailslot_last_close(o);
     tt_flocks_cancel(o, NULL, NULL);
+    tt_file_last_close(o);
 }
 /* Windows IoCancelThreadIo: cancel and drain every pending async I/O issued by a dying thread
  * BEFORE its stack is unmapped / tt_thread_finished signals waiters (prevents guest OVERLAPPED/buffer UAF). */
@@ -1603,7 +1632,7 @@ void tt_io_thread_exit(tt_thread *t)
     tt_pipe_thread_gone(t);   /* before async_io_inflight check so any op migrated onto tt_async_io is seen */
     if (__atomic_load_n(&t->async_io_inflight, __ATOMIC_SEQ_CST) != 0) {
         bool any = cancel_matching(nullptr, nullptr, t, ST_CANCELLED);
-        if (tt_uring_cancel(NULL, nullptr, nullptr, t, ST_CANCELLED) || any || cancel_busy(nullptr, nullptr, t)) cancel_wait(nullptr, nullptr, t);
+        if (tt_uring_cancel(NULL, nullptr, nullptr, t, ST_CANCELLED) || any || cancel_busy(nullptr, nullptr, t)) cancel_wait(nullptr, nullptr, t, true);
     }
     tt_sock_cancel_thread(t);
     tt_dirwatch_thread_gone(t);

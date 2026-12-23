@@ -542,7 +542,8 @@ static void expect_failed(HANDLE port, OVERLAPPED *ov, ULONG_PTR st, DWORD err, 
     CHECK(!GetQueuedCompletionStatus(port, &n, &key, &got, 0) && !got, "%s: one packet only", what);
 }
 
-/* The peer's last CloseHandle against a read issued at the same moment: the read must end, whichever comes first */
+/* The peer's last CloseHandle against a read, or a write larger than the quota, issued at the same moment: the request
+ * must end, whichever comes first */
 typedef struct { HANDLE cli; volatile LONG round, closed; } Closer;
 enum { CLOSE_ROUNDS = 3000 };
 
@@ -557,9 +558,10 @@ static DWORD WINAPI closer_thread(LPVOID param)
     return 0;
 }
 
-static void test_close_races_read(void)
+static void test_close_races(int write)
 {
-    Closer c;
+    static Closer c;   /* (after a failure the closer thread still uses it) */
+    static char big[65536];
     memset(&c, 0, sizeof c);
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL), t = CreateThread(NULL, 0, closer_thread, &c, 0, NULL);
     int lost = 0;
@@ -575,19 +577,19 @@ static void test_close_races_read(void)
         memset(&ov, 0, sizeof ov); ov.hEvent = ev;
         InterlockedExchange(&c.round, i);
         for (int k = i % 64 * 8; k; k--) YieldProcessor();
-        BOOL r = ReadFile(srv, b, sizeof b, NULL, &ov);
+        BOOL r = write ? WriteFile(srv, big, sizeof big, NULL, &ov) : ReadFile(srv, b, sizeof b, NULL, &ov);
         DWORD e = GetLastError();
         if (!r && e == ERROR_IO_PENDING) {
             if (WaitForSingleObject(ev, lost ? 100 : 5000) != WAIT_OBJECT_0) { lost++; CancelIoEx(srv, &ov); }
             r = GetOverlappedResult(srv, &ov, &n, TRUE);
             e = GetLastError();
         }
-        CHECK(!r && (e == ERROR_BROKEN_PIPE || lost), "race: r=%d err=%lu", r, (unsigned long)e);
+        CHECK(!r && (e == ERROR_BROKEN_PIPE || (write && e == ERROR_NO_DATA) || lost), "race: write=%d r=%d err=%lu", write, r, (unsigned long)e);
         while (InterlockedCompareExchange(&c.closed, 0, 0) < i) YieldProcessor();
         CloseHandle(srv);
         if (lost > 2) break;   /* (failed: the closer thread waits until the process ends) */
     }
-    CHECK(!lost, "race: %d reads never ended", lost);
+    CHECK(!lost, "race: %d %s never ended", lost, write ? "writes" : "reads");
     if (!lost) CHECK(joined(t), "closer thread");
     CloseHandle(ev);
 }
@@ -735,7 +737,7 @@ static DWORD WINAPI close_after_thread(LPVOID param)
     return 0;
 }
 
-static void test_close_after_completion(void)
+static void test_close_after_completion(int ring)
 {
     HANDLE t[MAX_THREADS];
     for (int i = 0; i < MAX_THREADS; i++) t[i] = CreateThread(NULL, 0, close_after_thread, (void *)(intptr_t)i, 0, NULL);
@@ -743,6 +745,7 @@ static void test_close_after_completion(void)
     for (int i = 0; i < MAX_THREADS; i++) CloseHandle(t[i]);
     CHECK(!g_still_there && !g_still_shared, "after CloseHandle %ld files still existed, %ld were still open",
           (long)g_still_there, (long)g_still_shared);
+    if (ring) CHECK(g_not_found > 0, "no CancelIoEx came too late");
     CHECK(!g_not_final, "%ld of %ld ERROR_NOT_FOUND requests were still pending", (long)g_not_final, (long)g_not_found);
 }
 
@@ -762,7 +765,7 @@ int main(int argc, char **argv)
     uint32_t div = argc > 1 && !strcmp(argv[1], "ring") ? 5 : 1;
 
     make_file();
-    if (wanted(argc, argv, "edges")) { test_blocked_read_wakes(); test_close_races_read(); test_overlapped_edges(); test_close_after_completion(); }
+    if (wanted(argc, argv, "edges")) { test_blocked_read_wakes(); test_close_races(0); test_close_races(1); test_overlapped_edges(); test_close_after_completion(div != 1); }
     if (wanted(argc, argv, "pingpong")) { storm_pipe_pingpong(1, 20000); storm_pipe_pingpong(8, 5000); }
     if (wanted(argc, argv, "ovpipe")) { storm_ov_pipe(1, 50000); storm_ov_pipe(8, 20000); }
     if (wanted(argc, argv, "cached")) {
