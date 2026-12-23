@@ -476,6 +476,7 @@ static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.file.access = rights;
     o->u.file.link = TT_FILE_LINK;
+    o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: no completion port took it) */
     o->u.file.is_dir = dir;
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     HANDLE h = tt_handle_alloc_access(o, granted);

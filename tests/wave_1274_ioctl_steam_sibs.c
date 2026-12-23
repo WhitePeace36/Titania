@@ -459,7 +459,8 @@ static void test_fsctl_overlapped_overflow(void)
                 SetLastError(0);
                 BOOL q1 = DeviceIoControl(hf, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof query,
                                           out1, sizeof out1, &got, &ov);
-                CHECK(!q1 && GetLastError() == ERROR_MORE_DATA && got == sizeof out1,
+                /* sweep126_win26100_{x64,x86}.tsv 61 (port.QUERY_ALLOCATED_RANGES.16_room_for_1.port.skip_on_success.event): 0/997 */
+                CHECK(!q1 && GetLastError() == ERROR_IO_PENDING && got == sizeof out1,
                       "QUERY_ALLOCATED_RANGES overflow ok=%d err=%lu got=%lu", q1, GetLastError(), got);
                 CHECK((DWORD)ov.Internal == 0x80000005u && ov.InternalHigh == sizeof out1 &&
                       WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
@@ -528,24 +529,6 @@ static void test_fsctl_overlapped_overflow(void)
         DWORD got = 0;
         BOOL srok = DeviceIoControl(hj, FSCTL_SET_REPARSE_POINT, setbuf, 8 + datalen, NULL, 0, &got, NULL);
         CHECK(srok, "FSCTL_SET_REPARSE_POINT err=%lu", GetLastError());
-
-        /* without a completion port: inferred, not measured for this code. Other overlapped warnings without one give 234
-         * (sweep118_win26100_{x64,x86}.tsv 353-355, 383-385); 997 and 103 are recorded with a port only (below) */
-        if (srok) {
-            BYTE cut[28];
-            OVERLAPPED ov = { .hEvent = ev };
-            IO_STATUS_BLOCK_ io = { 0 };
-            ResetEvent(ev);
-            SetLastError(0);
-            BOOL ok = DeviceIoControl(hj, FSCTL_GET_REPARSE_POINT, NULL, 0, cut, sizeof cut, &got, &ov);
-            CHECK(!ok && GetLastError() == ERROR_MORE_DATA && got == 28 && (DWORD)ov.Internal == 0x80000005u && ov.InternalHigh == 28 &&
-                  WaitForSingleObject(ev, 0) == WAIT_OBJECT_0, "GET_REPARSE_POINT overflow, no port: ok=%d err=%lu got=%lu Internal=0x%lx",
-                  ok, GetLastError(), got, (unsigned long)ov.Internal);
-            ResetEvent(ev);
-            NTSTATUS st = pNtFsControlFile(hj, ev, NULL, NULL, &io, FSCTL_GET_REPARSE_POINT, NULL, 0, cut, sizeof cut);
-            CHECK(st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 && io.Information == 28 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
-                  "NtFsControlFile(GET_REPARSE_POINT), no port: st=0x%08lx info=%lu", (unsigned long)st, (unsigned long)io.Information);
-        }
 
         HANDLE iocp = CreateIoCompletionPort(hj, NULL, (ULONG_PTR)0x7E9A, 1);
         CHECK(iocp != NULL, "CreateIoCompletionPort(junc) err=%lu", GetLastError());
@@ -630,6 +613,80 @@ static void test_fsctl_overlapped_overflow(void)
     RemoveDirectoryW(jdir);
     RemoveDirectoryW(tdir);
     CloseHandle(ev);
+}
+
+/* a result that does not fit, with and without a completion port: Windows Server 2025 10.0.26100.34034,
+ * sweep126_win26100_{x64,x86}.tsv, q1440.port.* rows 6-75 (each case: no port, port, port with SKIP_ON_SUCCESS; the event
+ * reset, set, none) */
+static void test_ioctl_port(void)
+{
+    static LONGLONG range[2] = { 0, 0x1000000 };
+    static const struct { const char *name; int file; DWORD out, err, count; } c[] = {   /* count 0: whatever there is */
+        { "GET_REPARSE_POINT.4096 6-12", 0, 4096, 0, 0 }, { "GET_REPARSE_POINT.28 13-19", 0, 28, ERROR_MORE_DATA, 28 },
+        { "GET_REPARSE_POINT.27 20-26", 0, 27, ERROR_INSUFFICIENT_BUFFER, 0x5555 }, { "GET_REPARSE_POINT.24 27-33", 0, 24, ERROR_INSUFFICIENT_BUFFER, 0x5555 },
+        { "QUERY_ALLOCATED_RANGES.4096 34-40", 1, 4096, 0, 48 }, { "QUERY_ALLOCATED_RANGES.32 41-47", 1, 32, ERROR_MORE_DATA, 32 },
+        { "QUERY_ALLOCATED_RANGES.24 48-54", 1, 24, ERROR_MORE_DATA, 16 }, { "QUERY_ALLOCATED_RANGES.16 55-61", 1, 16, ERROR_MORE_DATA, 16 },
+        { "QUERY_ALLOCATED_RANGES.8 62-68", 1, 8, ERROR_INSUFFICIENT_BUFFER, 0x5555 }, { "QUERY_ALLOCATED_RANGES.0 69-75", 1, 0, ERROR_INSUFFICIENT_BUFFER, 0x5555 },
+    };
+    static BYTE data[65536], out[4096];
+    WCHAR dir[MAX_PATH], path[2][MAX_PATH], sub[MAX_PATH + 8];
+    DWORD n = 0;
+    GetCurrentDirectoryW(MAX_PATH - 40, dir);
+    wsprintfW(path[0], L"%ls\\w1274_port_dir_%lu", dir, GetCurrentProcessId());
+    wsprintfW(path[1], L"%ls\\w1274_port_file_%lu", dir, GetCurrentProcessId());
+    CreateDirectoryW(path[0], NULL);
+    HANDLE h = CreateFileW(path[0], GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    USHORT sl = (USHORT)(wsprintfW(sub, L"\\??\\%ls", dir) * 2), pl = (USHORT)(sl - 8), w[4] = { 0, sl, (USHORT)(sl + 2), pl }, len = (USHORT)(sl + pl + 12);
+    ULONG tag = 0xA0000003u;
+    memset(out, 0, sizeof out);
+    memcpy(out, &tag, 4); memcpy(out + 4, &len, 2); memcpy(out + 8, w, 8); memcpy(out + 16, sub, sl); memcpy(out + 18 + sl, dir, pl);
+    CHECK(DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, out, 8 + len, NULL, 0, &n, NULL), "set junction err=%lu", GetLastError());
+    CloseHandle(h);
+    h = CreateFileW(path[1], GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &n, NULL), "set sparse err=%lu", GetLastError());
+    for (int i = 0; i < 3; i++) {   /* three ranges, too far apart for one 2 MB page of a tmpfs, which would fill the holes */
+        SetFilePointer(h, i * 0x400000, NULL, FILE_BEGIN);
+        CHECK(WriteFile(h, data, sizeof data, &n, NULL), "write err=%lu", GetLastError());
+    }
+    CloseHandle(h);
+
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) for (int port = 0; port < 3; port++) for (int m = 0; m < 3; m++) {
+        if (port == 2 && m) continue;   /* (recorded with an event only) */
+        BOOL fits = !c[i].err, cut = c[i].err == ERROR_MORE_DATA;
+        h = CreateFileW(path[c[i].file], GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        HANDLE cp = port ? CreateIoCompletionPort(h, NULL, 0x77, 1) : NULL;
+        CHECK(h != INVALID_HANDLE_VALUE && (!port || cp) && (port < 2 || SetFileCompletionNotificationModes(h, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)), "open err=%lu", GetLastError());
+        OVERLAPPED ov = { .Internal = 0x7777, .InternalHigh = 0x7777, .hEvent = m == 2 ? NULL : CreateEventW(NULL, TRUE, m == 1, NULL) };
+        n = 0x5555;
+        SetLastError(0xDEAD);
+        BOOL ok = DeviceIoControl(h, c[i].file ? FSCTL_QUERY_ALLOCATED_RANGES : FSCTL_GET_REPARSE_POINT, c[i].file ? range : NULL, c[i].file ? sizeof range : 0,
+                                  c[i].out ? out : NULL, c[i].out, &n, &ov);
+        DWORD err = GetLastError(), count = c[i].count ? c[i].count : n, want = fits ? 0xDEAD : cut && port ? ERROR_IO_PENDING : c[i].err;
+        BOOL sig = ov.hEvent && WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0;
+        CHECK(ok == fits && err == want && n == count && n > 27 - 12 * c[i].file && (DWORD)ov.Internal == (fits ? 0 : cut ? 0x80000005u : 0x103u) &&
+              ov.InternalHigh == (fits || cut ? count : 0x7777) && sig == ((fits || cut) && ov.hEvent), "%s, port %d, event %d: ok=%d err=%lu got=%lx Internal=%lx High=%lx event=%d",
+              c[i].name, port, m, ok, err, n, (unsigned long)ov.Internal, (unsigned long)ov.InternalHigh, sig);
+        if (cp) {
+            DWORD bytes = 0x5555; ULONG_PTR key = 0; OVERLAPPED *pov = NULL;
+            SetLastError(0);
+            BOOL q = GetQueuedCompletionStatus(cp, &bytes, &key, &pov, 0);
+            DWORD qe = GetLastError();
+            if (cut || (fits && port == 1)) CHECK(q == fits && (fits || qe == ERROR_MORE_DATA) && pov == &ov && bytes == count && key == 0x77, "%s, port %d, event %d: packet %d/%lu bytes=%lx", c[i].name, port, m, q, qe, bytes);
+            else CHECK(!q && qe == WAIT_TIMEOUT && !pov, "%s, port %d, event %d: packet %d/%lu", c[i].name, port, m, q, qe);
+            CloseHandle(cp);
+        }
+        DWORD got = 0x5555;
+        if (fits || cut || (DWORD)ov.Internal == 0x103) {
+            SetLastError(0);
+            ok = GetOverlappedResult(h, &ov, &got, FALSE);
+            err = GetLastError();
+            CHECK(ok == fits && (fits || err == (cut ? ERROR_MORE_DATA : ERROR_IO_INCOMPLETE)) && got == count, "%s, port %d, event %d: GetOverlappedResult=%d/%lu %lx", c[i].name, port, m, ok, err, got);
+        }
+        if (ov.hEvent) CloseHandle(ov.hEvent);
+        CloseHandle(h);
+    }
+    RemoveDirectoryW(path[0]);
+    DeleteFileW(path[1]);
 }
 
 /* DeviceIoControl that fails: the OVERLAPPED says pending for good, its count and the byte count stay, its event is reset.
@@ -826,6 +883,7 @@ int main(int argc, char **argv)
         test_sync_pipe_fsctl();
         test_diskdev_and_nsi_nt_iocp();
         test_fsctl_overlapped_overflow();
+        test_ioctl_port();
         test_ioctl_errors();
         test_ioctl_hooked();
     }

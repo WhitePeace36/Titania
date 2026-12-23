@@ -2507,6 +2507,8 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         }
     }
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
+    /* a warning that completed at once: pending for the caller of a handle with a completion port (sweep126 13-61) */
+    auto pends = [&] { return ov && f->u.file.overlapped && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE); };
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
     bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
@@ -2518,6 +2520,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             if (((ULONG)fst >> 30) == 2) {
                 if (r) *r = fn;
                 if (ov) tt_overlapped_complete(f.get(), ov, (DWORD)fst, fn, false);
+                if (pends()) fst = 0x103;
             }
             tt_set_last_error(((ULONG)fst >> 16) == 0xC007u ? (DWORD)(fst & 0xFFFFu) : tt_set_last_nt_error(fst));
             return FALSE;
@@ -2532,8 +2535,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             if (((ULONG)st >> 30) != 3) {   /* a warning reports its count and completes OVERLAPPED, an error leaves *r */
                 if (r) *r = n;
                 if (ov) tt_overlapped_complete(f.get(), ov, (DWORD)st, n, false);
-                /* as NtFsControlFile (ntdll.cpp): sweep111 x64 725, x86 761, recorded with a completion port only */
-                if (ov && f->u.file.overlapped && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) st = 0x103;
+                if (pends()) st = 0x103;
             }
             tt_set_last_nt_error(st);
             return FALSE;
