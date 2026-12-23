@@ -15,6 +15,7 @@
  *   keep:  with TITANIA_TEST_HB_ACCEPT_DELAY=40: queries do not connect to the child each time
  *   closed: with TITANIA_TEST_HB_SENT_DELAY=30: what DuplicateHandle took out of a process or put into it is not held there after
  *          the call
+ *   foreign: with TITANIA_TEST_HB_FOREIGN=1 (every other process counts as another Titania's): a refusal is not asked again
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -665,6 +666,19 @@ static void test_closed(void)
     finish(&pi);
     DeleteFileA(file);
 }
+/* bug: a process that refuses every request (its Titania is another installation) was asked 50 times a call, 1 ms apart */
+static void test_foreign(void)
+{
+    PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; DWORD n;
+    if (!start(self, "idle", 0, &pi)) return;
+    CHECK(wait_for(&sh->ready));
+    ULONGLONG t0 = GetTickCount64();
+    for (int i = 0; i < 40; i++) { CHECK(!VirtualQueryEx(pi.hProcess, (void *)0x10000, &m, sizeof m)); CHECK(!GetProcessHandleCount(pi.hProcess, &n)); }
+    t0 = GetTickCount64() - t0;
+    printf("%llu ms for 80 refused queries\n", t0);
+    CHECK(t0 < 1500);
+    finish(&pi);
+}
 static int linux_fds(DWORD pid)
 {
     char path[64]; snprintf(path, sizeof path, "Z:\\proc\\%lu\\fd\\*", (unsigned long)pid);
@@ -778,6 +792,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "keep")) test_keep();
     else if (!strcmp(mode, "askers")) test_askers();
     else if (!strcmp(mode, "closed")) test_closed();
+    else if (!strcmp(mode, "foreign")) test_foreign();
     else {
         test_creation_class(prog);
         test_created_suspended(prog, !cross);

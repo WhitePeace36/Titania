@@ -271,6 +271,12 @@ void runtimes_init()
     }
     if (tt_other_runtime_candidates(cand)) for (auto &c : cand) add(c, false);
 }
+/* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
+int test_delay(const char *var)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
+    return h && *h == '1' && v ? atoi(v) : 0;
+}
 pthread_once_t runtimes_once = PTHREAD_ONCE_INIT;   /* the listener, and tt_hb_peer_ok on any thread */
 /* S1: the peer is a Titania process. The broker exports, installs and closes handles and drives windows for whoever
  * asks, so a request is served only for a process that runs a Titania runtime (its /proc/<pid>/exe is one of
@@ -287,6 +293,8 @@ int exe_matches_runtime(pid_t pid)
 {
     if (pid <= 0) return 0;
     if (pid == getpid()) return 1;
+    static const int foreign = test_delay("TITANIA_TEST_HB_FOREIGN");   /* test hook: every other process runs another Titania */
+    if (foreign) return 0;
     char p[48]; snprintf(p, sizeof p, "/proc/%d/exe", (int)pid);
     struct stat st;
     if (stat(p, &st)) return -1;
@@ -375,12 +383,6 @@ bool embed_job_start(int c, const hb_msg &m, pid_t peer, uint32_t via)
     pthread_attr_destroy(&at);
     if (!ok) { delete j; job_done(peer, kind); }
     return ok;
-}
-/* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
-int test_delay(const char *var)
-{
-    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
-    return h && *h == '1' && v ? atoi(v) : 0;
 }
 /* test hook: between the work and its answer, where a stop from Linux can come too (not for what only asks) */
 void work_delay() { static const int ms = test_delay("TITANIA_TEST_HB_WORK_DELAY"); if (ms) usleep((useconds_t)ms * 1000); }
@@ -1217,8 +1219,10 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; }
     else if (ask && ok) idle_put(pid, start, s);
     else close(s);
-    /* closed before it was read (these two errors say so: the listener had no place for it): not carried out, asked again */
-    if (!win && (io_err == ECONNRESET || io_err == EPIPE) && again < 50 && peer_runs(pid, start)) {
+    /* closed before it was read (these two errors say so: the listener had no place for it): not carried out, asked again.
+     * Not of a process of another Titania installation: it refuses us for good (connector_ok) */
+    if (!win && (io_err == ECONNRESET || io_err == EPIPE) && again < 50 && peer_runs(pid, start) &&
+        (pthread_once(&runtimes_once, runtimes_init), exe_matches_runtime(pid) == 1)) {
         usleep(1000);
         return call(pid, m, fd, reply, reply_fd, keep, transport_err, extra, extra_len, extra_got, req, req_len, again + 1);
     }
