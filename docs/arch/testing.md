@@ -45,7 +45,10 @@ disk, preempted 201 x` is written for a frame of at least 10 ms and more than 2.
 16 are known. The first time of a cause is the presenting thread's; `+ N ms on other threads` ran next to it (a pipeline
 compiled in the background does not have to be the reason). `other waits` are the presenting thread's sleeps and waits for
 other threads; `the rest` is its own code, the driver, and waiting for a CPU. Ten lines per swapchain and 10 s, a frame
-longer than all before it in those 10 s always; the summary (`frames: ... hitches: ...`) counts all of them. DXVK and
+longer than all before it in those 10 s always; the summary (`frames: ... hitches: ...`) counts all of them. It also has the
+length that 5 % and 95 % of the frames stay below, and `changes`: frames more than 1.5 times longer or shorter than the one
+before them, by at least 1 ms. Many of those with few hitches (4 ms and 9 ms in turn) make a monitor with a variable refresh
+rate flicker. DXVK and
 VKD3D-Proton pass through the same Vulkan functions. The timed functions are chosen when a program looks them up, so
 without tracing they cost nothing.
 

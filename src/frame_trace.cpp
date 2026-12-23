@@ -42,7 +42,7 @@ struct chain {
     uint32_t usual[USUAL], frames;   /* microseconds */
     /* the current period */
     uint64_t start, longest, hitch_ns, hitch_longest;
-    uint32_t n, hitches, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
+    uint32_t n, hitches, changes, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
     spent hitch[TT_FRAME_CAUSES];
 };
 pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -94,23 +94,30 @@ const char *shown(const chain &c, char (&out)[48])
     snprintf(out, sizeof out, c.hwnd ? "%s, window %p" : "%s", c.api, (void *)c.hwnd);
     return out;
 }
+/* the length in ms that `part` of a hundred of c's frames reach (one at least) */
+double reached_by(const chain &c, unsigned part)
+{
+    uint64_t left = std::max<uint64_t>((uint64_t)c.n * part / 100, 1);
+    unsigned step = STEPS;
+    while (step > 0 && left > c.tenths[step - 1]) left -= c.tenths[--step];
+    return std::min((double)c.longest / MS, step && step < STEPS ? step / 10.0 : 1e300);
+}
 /* the summary of c's period, which ends now */
 void put_summary(char *out, size_t size, chain &c, uint64_t t)
 {
-    unsigned left = c.n / 100 ? c.n / 100 : 1, step = STEPS;
-    while (step > 0 && left > c.tenths[step - 1]) left -= c.tenths[--step];
-    double worst = std::min((double)c.longest / MS, step && step < STEPS ? step / 10.0 : 1e300);
     double secs = (double)(t - c.start) / 1e9;
     char where[48];
-    int n = snprintf(out, size, "frames: %u in %.1f s (%s), %.1f ms on average, 1 %% worst %.1f ms, longest %.1f ms; hitches: %u",
-                     c.n, secs, shown(c, where), secs * 1000 / c.n, worst, (double)c.longest / MS, c.hitches);
+    int n = snprintf(out, size, "frames: %u in %.1f s (%s), %.1f ms on average, 5 %% %.1f ms, 95 %% %.1f ms, 1 %% worst %.1f ms, "
+                     "longest %.1f ms; changes: %u; hitches: %u",
+                     c.n, secs, shown(c, where), secs * 1000 / c.n, reached_by(c, 95), reached_by(c, 5), reached_by(c, 1),
+                     (double)c.longest / MS, c.changes, c.hitches);
     if (c.hitches) {
         n += snprintf(out + n, size - (size_t)n, ", %.1f ms: ", (double)c.hitch_ns / MS);
         put_causes(out + n, size - (size_t)n, c.hitch, c.hitch_ns);
     }
     c.start = t;
     c.longest = c.hitch_ns = c.hitch_longest = 0;
-    c.n = c.hitches = 0;
+    c.n = c.hitches = c.changes = 0;
     memset(c.tenths, 0, sizeof c.tenths);
     memset(c.hitch, 0, sizeof c.hitch);
 }
@@ -179,7 +186,9 @@ void presented(uint64_t key, const char *api, uint64_t from, bool vk)
                 }
                 if (len > c.hitch_longest) c.hitch_longest = len;
             }
-            uint64_t us = len / 1000, step = us / 100;
+            uint64_t us = len / 1000, step = us / 100, before = c.frames ? c.usual[(c.frames - 1) % USUAL] : us;
+            /* a monitor with a variable refresh rate flickers when frame times alternate (4 ms, 9 ms), which is no hitch */
+            if (std::max(us, before) * 2 > std::min(us, before) * 3 && std::max(us, before) - std::min(us, before) >= 1000) c.changes++;
             c.usual[c.frames++ % USUAL] = us < UINT32_MAX ? (uint32_t)us : UINT32_MAX;
             c.n++;
             c.tenths[step < STEPS ? step : STEPS - 1]++;

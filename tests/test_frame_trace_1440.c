@@ -5,8 +5,9 @@
  *   sleep     Sleep(100) between two presents
  *   pipeline  90 ms of vkCreateComputePipelines on the presenting thread
  *   thread    the same on another thread, which the presenting one waits for
+ *   uneven    no long frame: 4 ms and 9 ms in turn
  *   gl        Sleep(100) between two SwapBuffers
- * It prints how many frames were hitches by its own clock ("at least-at most": this clock and Titania's are not read at
+ * It prints how many frames were hitches, and how many differed a lot from the one before, by its own clock ("at least-at most": this clock and Titania's are not read at
  * the same moment), so a machine under load cannot change the verdict; frame_trace_check.sh compares that with the log.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -51,6 +52,17 @@ static int hitches(double off)
         memcpy(s, length, (size_t)i * sizeof *s);
         qsort(s, (size_t)i, sizeof *s, cmp);
         n += length[i] + off >= 10 && length[i] + off > 2.5 * s[i / 2];
+    }
+    return n;
+}
+
+/* frames more than 1.5 times longer or shorter than the one before, by at least 1 ms */
+static int changes(double off)
+{
+    int n = 0;
+    for (int i = 1; i < frames; i++) {
+        double lo = min(length[i], length[i - 1]) - off, hi = max(length[i], length[i - 1]) + off;
+        n += hi > 1.5 * lo && hi - lo >= 1;
     }
     return n;
 }
@@ -176,7 +188,9 @@ static int vulkan(const char *mode)
     VK(vkCreatePipelineLayout(dev, &pli, NULL, &layout));
 
     for (int f = 0; f < FRAMES; f++) {
-        if (f == WARM) long_frame(mode); else Sleep(12);
+        if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
+        else if (f == WARM) long_frame(mode);
+        else Sleep(12);
         uint32_t i;
         static int ready[16];
         VK(vkAcquireNextImageKHR(dev, sc, 5000000000ull, VK_NULL_HANDLE, fence, &i));
@@ -239,6 +253,6 @@ int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "sleep";
     if (!(!strcmp(mode, "gl") ? gl() : vulkan(mode))) return 0;
-    printf("FRAME_TRACE OK hitches=%d-%d\n", hitches(-5), hitches(5));
+    printf("FRAME_TRACE OK hitches=%d-%d changes=%d-%d\n", hitches(-5), hitches(5), changes(-1), changes(1));
     return 0;
 }

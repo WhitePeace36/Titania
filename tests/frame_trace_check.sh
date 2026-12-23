@@ -6,7 +6,8 @@ out=$(../titania test_frame_trace_1440.exe "$mode" 2>&1); rc=$?
 out=$(printf '%s\n' "$out" | tr -d '\r'); printf '%s\n' "$out"
 [ $rc = 0 ] || { echo "FAIL: exit code $rc"; exit 1; }
 case $out in *"FRAME_TRACE SKIP"*) exit 0 ;; esac
-own=$(printf '%s\n' "$out" | sed -n 's/^FRAME_TRACE OK hitches=\([0-9]*-[0-9]*\)$/\1/p')
+own=$(printf '%s\n' "$out" | sed -n 's/^FRAME_TRACE OK hitches=\([0-9]*-[0-9]*\) changes=[0-9]*-[0-9]*$/\1/p')
+changes=$(printf '%s\n' "$out" | sed -n 's/^FRAME_TRACE OK hitches=.* changes=\([0-9]*-[0-9]*\)$/\1/p')
 [ -n "$own" ] || { echo "the program failed"; exit 1; }
 hitches=$(printf '%s\n' "$out" | grep '\] frame hitch: ')
 n=$(printf '%s' "$hitches" | grep -c .)
@@ -14,7 +15,7 @@ if [ "$FRAME_TRACE_WANT" = none ]; then
     printf '%s\n' "$out" | grep -q '\] frames: \|\] frame hitch: ' && { echo "FAIL: frame lines without tracing"; exit 1; }
     echo "FRAME TRACE CHECKED"; exit 0
 fi
-[ "$n" -ge "${own%-*}" ] && [ "$n" -le "${own#*-}" ] && [ "$n" -ge 1 ] || { echo "FAIL: $n hitch lines"; exit 1; }
+[ "$n" -ge "${own%-*}" ] && [ "$n" -le "${own#*-}" ] && { [ "$n" -ge 1 ] || [ "$mode" = uneven ]; } || { echo "FAIL: $n hitch lines"; exit 1; }
 ms='[0-9]*\.[0-9] ms'
 case $mode in
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
@@ -23,6 +24,11 @@ case $mode in
     thread) printf '%s\n' "$hitches" | grep -q "pipelines 0\.0 ms + \([89]\|[1-9][0-9]\)[0-9]\.[0-9] ms on other threads ([0-9]* x, longest $ms on thread [0-9]*), .*other waits " || { echo "FAIL: no line for the other thread's pipelines"; exit 1; } ;;
 esac
 # (an OpenGL surface has no summary at its end, only every 10 s)
-[ "$mode" = gl ] || printf '%s\n' "$out" | grep -q "\] frames: 29 in [0-9.]* s (.*, window 0x[0-9a-f]*), $ms on average, 1 % worst $ms, longest $ms; hitches: $n, $ms: " ||
+[ "$mode" = gl ] || printf '%s\n' "$out" | grep -q "\] frames: 29 in [0-9.]* s (.*, window 0x[0-9a-f]*), $ms on average, 5 % $ms, 95 % $ms, 1 % worst $ms, longest $ms; changes: [0-9]*; hitches: $n\(, $ms: .*\)*$" ||
     { echo "FAIL: no summary"; exit 1; }
+if [ "$mode" != gl ]; then
+    c=$(printf '%s\n' "$out" | sed -n 's/.*\] frames: .*; changes: \([0-9]*\); .*/\1/p')
+    [ "$c" -ge "${changes%-*}" ] && [ "$c" -le "${changes#*-}" ] || { echo "FAIL: $c changes"; exit 1; }
+    [ "$mode" != uneven ] || [ "$c" -ge 20 ] || { echo "FAIL: only $c changes"; exit 1; }
+fi
 echo "FRAME TRACE CHECKED"
