@@ -9290,3 +9290,9 @@ src/process_suspend.cpp        ^test_stack_growth_1440\b
 src/unixlib.dynlist            ^test_stack_growth_1440\b
 src/kernel32_vm.cpp            ^test_stack_growth_1440\b
 tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/process.cpp                ^(test_main_stack_1440|unixcall)\b
+src/loader.cpp                 ^test_main_stack_1440\b
+src/seh.cpp                    ^test_main_stack_1440\b
+src/seh32.cpp                  ^test_main_stack_1440\b
+tests/test_main_stack_1440.c   ^test_main_stack_1440\b
+tests/stack_wipe.h             ^(test_main_stack_1440|unixcall)\b

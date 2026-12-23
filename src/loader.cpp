@@ -1738,12 +1738,14 @@ enum : uint32_t {
     NT_BODY_RTLDISP_OFF = 0x160,  /* RtlDispatchException in-image thunk (x64, called by KUED via E8 rel32) */
     NT_BODY_ENTRY_OFF   = 0x180,  /* x64 in-image RtlUserThreadStart-shaped entry trampoline with .pdata/.xdata (49 bytes) */
     NT_BODY_TLS_OFF     = 0x1C0,  /* x64 in-image TLS callback trampoline with .pdata/.xdata (44 bytes) */
+    NT_BODY_START32_OFF = 0x1C0,  /* i386: the three stubs of tt_ntdll_start_stub, 16 bytes each */
     NT_BODY_SVC_OFF     = 0x200,  /* in-image Win32StartAddress placeholder for Titania host-ELF service threads */
     NT_BODY_VEH_OFF     = 0x220,  /* x64 in-image VEH call trampoline with .pdata/.xdata (27 bytes) */
     NT_BODY_CALL5_OFF   = 0x240,  /* in-image 5-arg call trampoline into ntdll exports (x64: .pdata/.xdata; i386: stdcall) */
     NT_BODY_WOW64_TRANS_OFF   = 0x280, /* i386 in-image Wow64Transition stub (jmp [ptrs+0x10]) */
     NT_BODY_WOW64_SYSCALL_OFF = 0x2A0, /* i386 in-image Wow64SystemServiceCall (jmp [ntdll!Wow64Transition]) */
-    K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
+    K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
+    K32_BTIT_LEN        = 40,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
     NT_UNWIND_RESERVE   = 176u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (176 bytes used) */
@@ -1764,7 +1766,7 @@ enum : uint32_t {
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
     NT_DATA_LDR_OFF     = 0x400,  /* ntdll in-image ldr_global_mem (PEB->Ldr, LdrpHashTable[32], PEB->LoaderLock) */
     NT_DATA_PEBLOCK_OFF = 0x800,  /* ntdll in-image PEB->FastPebLock (RTL_CRITICAL_SECTION) */
-    K32_DATA_PTRS_OFF   = 0x200,  /* kernel32 k32_body_ptrs (GetProcAddress) off .data + 0 */
+    K32_DATA_PTRS_OFF   = 0x200,  /* kernel32 k32_body_ptrs (GetProcAddress, tt_guest_thread_return) off .data + 0 */
     KB_DATA_PTRS_OFF    = 0x200,  /* kernelbase kb_ntcall tail pointer (tt_kb_ntcall_ret) off .data + 0 */
     U32_DATA_SHAREDINFO_OFF = 0x000, /* user32!gSharedInfo (SHAREDINFO, <= 0x240 bytes) */
     U32_DATA_SC_SENDMSG_OFF = 0x300, /* user32!gapfnScSendMessage (32 dispatch slots, <= 0x100 bytes) */
@@ -2120,6 +2122,10 @@ static uint8_t *nt_body, *nt_body_base, *nt_body_ptrs;   /* ntdll's in-image ent
 #ifndef __x86_64__
 static void *tt_ntdll_wow64_tr;
 void *tt_ntdll_wow64_transition(void) { return __atomic_load_n(&tt_ntdll_wow64_tr, __ATOMIC_ACQUIRE); }
+/* 0: the handler of a thread's first two exception records (it goes on with the search); where a thread's start routine (1)
+ * and the program's entry point (2) return to (process.cpp) */
+void *tt_ntdll_start_stub(unsigned i) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_START32_OFF + 16u * i : nullptr; }
+extern "C" char tt_thread_entry_ret[], tt_main_entry_ret[];   /* process.cpp */
 void *tt_ntdll_wow64_syscall(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_WOW64_SYSCALL_OFF : nullptr; }
 #endif
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
@@ -3321,7 +3327,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
             pdata_add(L.body_rva, L.body_rva + NT_BODY_JMP + 5u);
-            pdata_add(L.body_rva + K32_BODY_BTIT_OFF, L.body_rva + K32_BODY_BTIT_OFF + 33u, L.unwind_rva + 20u);
+            pdata_add(L.body_rva + K32_BODY_BTIT_OFF, L.body_rva + K32_BODY_BTIT_OFF + K32_BTIT_LEN, L.unwind_rva + 20u);
             pdata_add(L.body_rva + K32_BODY_DISP_OFF, L.body_rva + K32_BODY_DISP_OFF + 12u);
         }
         if (!pdata_ok) ok = false;
@@ -3757,21 +3763,25 @@ static void k32_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     memcpy(dp + 5, &disp, 4);
     dp[9] = 0x41; dp[10] = 0xFF; dp[11] = 0x22;               /* jmp qword ptr [r10] */
     /* Windows-shaped kernel32!BaseThreadInitThunk(ecx=0, rdx=start, r8=arg) frame (sub rsp, 0x28):
-     * scrubs rax/r8, calls rdx with rcx=arg, returns exit code in eax to ntdll's entry frame. */
-    static const uint8_t k32_btit[33] = {
+     * scrubs rax/r8, calls rdx with rcx=arg, then ends the thread (the process) with its exit code without another look
+     * at the stack, as Windows' (bug: it returned to ntdll's entry frame, which a program may have cleared). */
+    uint8_t k32_btit[K32_BTIT_LEN] = {
         0x48, 0x83, 0xEC, 0x28,             /*  0: sub rsp, 0x28 */
         0x85, 0xC9,                         /*  4: test ecx, ecx */
-        0x75, 0x0F,                         /*  6: jnz +15 (-> 23) */
+        0x75, 0x16,                         /*  6: jnz +22 (-> 30) */
         0x4C, 0x89, 0xC1,                   /*  8: mov rcx, r8 (arg) */
         0x31, 0xC0,                         /* 11: xor eax, eax */
         0x45, 0x31, 0xC0,                   /* 13: xor r8d, r8d */
         0xFF, 0xD2,                         /* 16: call rdx (start) */
-        0x48, 0x83, 0xC4, 0x28,             /* 18: add rsp, 0x28 */
-        0xC3,                               /* 22: ret */
-        0xB8, 0x57, 0x00, 0x00, 0x00,       /* 23: mov eax, ERROR_INVALID_PARAMETER */
-        0x48, 0x83, 0xC4, 0x28,             /* 28: add rsp, 0x28 */
-        0xC3,                               /* 32: ret */
+        0x89, 0xC1,                         /* 18: mov ecx, eax */
+        0x48, 0x83, 0xC4, 0x28,             /* 20: add rsp, 0x28 */
+        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, /* 24: jmp [rip + k32_body_ptrs[8]] (tt_guest_thread_return) */
+        0xB8, 0x57, 0x00, 0x00, 0x00,       /* 30: mov eax, ERROR_INVALID_PARAMETER */
+        0x48, 0x83, 0xC4, 0x28,             /* 35: add rsp, 0x28 */
+        0xC3,                               /* 39: ret */
     };
+    int32_t gret_disp = (int32_t)((int64_t)ptr_rva + 8 - ((int64_t)code_rva + K32_BODY_BTIT_OFF + 30));
+    memcpy(k32_btit + 26, &gret_disp, 4);
     static_assert(K32_BODY_JMP + 5 <= K32_BODY_BTIT_OFF, "k32_btit past GetProcAddress");
     static_assert(K32_BODY_BTIT_OFF + sizeof k32_btit <= K32_BODY_DISP_OFF, "k32_disp past k32_btit");
     memcpy(at + K32_BODY_BTIT_OFF, k32_btit, sizeof k32_btit);
@@ -3945,6 +3955,14 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva, u
     at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     at[NT_BODY_KFSCRET_OFF] = 0xC3;                                      /* KiFastSystemCallRet: ret */
+    static const uint8_t go_on_searching[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };   /* mov eax, ExceptionContinueSearch; ret */
+    memcpy(at + NT_BODY_START32_OFF, go_on_searching, sizeof go_on_searching);
+    for (uint32_t i = 1; i <= 2; i++) {   /* jmp dword ptr [nt_body_ptrs[0x10 + 4 * i]] */
+        uint8_t *stub = at + NT_BODY_START32_OFF + 16u * i;
+        const uint32_t slot = image_base + ptr_rva + 0x10u + 4u * i;
+        stub[0] = 0xFF; stub[1] = 0x25;
+        memcpy(stub + 2, &slot, 4);
+    }
     at[NT_BODY_SVC_OFF] = 0xC2; at[NT_BODY_SVC_OFF + 1] = 0x04; at[NT_BODY_SVC_OFF + 2] = 0x00; /* ret 4 */
     static const uint8_t call5_wrap32[] = {
         0x55,                               /* push ebp */
@@ -4318,7 +4336,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         }
         if (L.body) {
             k32_body_code(b + L.body_rva, L.body_rva, L.data_rva + K32_DATA_PTRS_OFF);
-            memcpy(b + L.data_rva + K32_DATA_PTRS_OFF, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+            for (uint32_t off = 0; off <= 8; off += 8) memcpy(b + L.data_rva + K32_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
         }
         if (L.u32_data) {
             ULONG he_sz = 24u;
@@ -5081,6 +5099,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x08, &fn_tpwait, sizeof fn_tpwait);
             memcpy(ptrs + 0x0C, &fn_kued, sizeof fn_kued);
             memcpy(ptrs + 0x10, &fn_w64_raw, sizeof fn_w64_raw);
+            void *const fn_rets[2] = { tt_thread_entry_ret, tt_main_entry_ret };
+            memcpy(ptrs + 0x14, fn_rets, sizeof fn_rets);
             extern void *tt_unix_call_dispatcher_fn(void);
             void *fn_ucall = tt_unix_call_dispatcher_fn();
             memcpy(data_pg + NT_DATA_WOW64_OFF, &fn_w64, sizeof fn_w64);
@@ -5149,8 +5169,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
             k32_body_code(at, L.body_rva, L.data_rva + K32_DATA_PTRS_OFF);
             pe_sum_at(disk_sum, L.body_rva, at, 0x1000);
-            pe_sum_at(disk_sum, L.data_rva + K32_DATA_PTRS_OFF, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+            for (uint32_t off = 0; off <= 8; off += 8) pe_sum_at(disk_sum, L.data_rva + K32_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+            void *fn_gret = (void *)tt_guest_thread_return;
             memcpy(ptrs, &fn, sizeof fn);
+            memcpy(ptrs + 8, &fn_gret, sizeof fn_gret);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             /* x86-64 .data stays PROT_READ | PROT_WRITE matching Characteristics 0xC0000040 & PAGE_READWRITE */
             k32_body_base = m->base;

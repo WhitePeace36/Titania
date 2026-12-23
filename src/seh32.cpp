@@ -827,6 +827,21 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
     return !(a & 3) && (!lo || !hi || (a >= lo && a + sizeof *f <= hi));
 }
 
+/* A record of the chain was cleared with the stack it lies on. Windows looks at the whole chain before it calls the first
+ * handler: of such a one it calls none, nor the top-level filter, which belongs to the thread's first record (process.cpp,
+ * first_frames). (Other faults of a chain: the walk of dispatch_exception.) */
+static bool chain_cleared(void)
+{
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {
+        void *next = nullptr, *handler = nullptr;
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler)) return false;
+        if (!handler) return true;
+        if ((uintptr_t)next <= (uintptr_t)f) return false;
+        f = (EXCEPTION_REGISTRATION_RECORD *)next;
+    }
+    return false;
+}
 /* ------------------------------------------------------------------ dispatch */
 
 /* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
@@ -848,14 +863,14 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (loc.found) snprintf(out, n, ", raised by %s+%#lx", loc.name, (unsigned long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
 }
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp)
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, bool no_filter)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
-    else {
+    else if (!no_filter) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
             tt_nosuspend = region; tt_ns_blocked = blocked;
@@ -1102,6 +1117,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp32(rec->ExceptionCode, orig_eip, ctx, veh_hit, veh_r);
     if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+    if (chain_cleared()) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, true);
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
@@ -1140,7 +1156,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
-    unhandled(rec, ctx, region.count, region.blocked, &orig_fp);
+    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, false);
 }
 
 void tt_capture_fp_context32(CONTEXT *ctx)
