@@ -1171,11 +1171,11 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
             errno = e;
         }
         if (k < 0) { if (!got) return fail(); got = waitall_count(r, got, late); break; }
-        late = r.until != 0;
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* bug: a truncated datagram was a success */
         if (__builtin_expect(tt_debug >= 3, 0)) trace_data("recv", h, b + got, (long)k);
         got += (size_t)k;
         if (!(flags & 8) || (flags & 3) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
+        late = r.until != 0;
     }
     return wsa_ok((int)got);
 }
@@ -1206,11 +1206,11 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
         m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags));
         if (k < 0) { if (!got) return fail(); got = waitall_count(r, got, late); break; }
-        late = r.until != 0;
         if (a && alen && m.msg_namelen) addr_out(&ss, m.msg_namelen, a, alen);
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
         got += (size_t)k;
         if (!(flags & 8) || (flags & 3) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
+        late = r.until != 0;
     }
     return wsa_ok((int)got);
 }
@@ -2651,9 +2651,9 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
         k = do_recvmsg(r, &m, hf, true, ov != nullptr);
         if (patched) v.p[idx] = head_saved;
         if (k < 0) { if (got) k = (ssize_t)waitall_count(r, got, late); break; }
-        late = r.until != 0;
         got += (size_t)k;
         if (!waitall || !k || got >= want) { k = (ssize_t)got; break; }
+        late = r.until != 0;
         size_t adv = (size_t)k;
         while (idx < n && adv >= v.p[idx].iov_len - off) {
             adv -= v.p[idx].iov_len - off;

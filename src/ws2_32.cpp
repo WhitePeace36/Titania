@@ -14,6 +14,7 @@
  */
 #include "ws2_32_internal.h"
 #include "util/poll_eintr.h"
+#include "util/vm_known.h"
 #include "nt_io.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
@@ -182,14 +183,26 @@ static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags, bool pre = fal
         return recvmsg_no_ww_slow(fd, m, flags, pre, at_once);
     return recvmsg_eintr(fd, m, flags, pre);
 }
-extern int tt_vm_range_writable(const void *addr, size_t len);   /* src/kernel32_vm.cpp */
-static inline bool iov_writable(const msghdr *m)
+static __attribute__((noinline)) bool buf_good_slow(void *p, size_t n, int level)
+{
+    uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    if (!p) return false;
+    int w = tt_vm_range_writable(p, n);
+    if (tt_vm_known_as(p, n, level)) return true;
+    if (level == TT_MEM_READY) {
+        tt_vm_cow_materialize(p, n);
+        if (tt_vm_ws_materialize(p, n)) w = tt_vm_range_writable(p, n);   /* committed through another view of the section */
+    }
+    if (!w || level == TT_MEM_HOST) return w;
+    if (w < 0 && !tt_ws2::user_writable(p, n)) return false;
+    if ((w < 0 || level == TT_MEM_READY) && !(gen & 1)) tt_vm_last = { gen, (uintptr_t)p, (uintptr_t)p + n, TT_MEM_READY };   /* (a gen that moved meanwhile matches no more) */
+    return true;
+}
+static inline __attribute__((always_inline)) bool bufs_good(const msghdr *m, int level)
 {
     for (size_t i = 0; i < m->msg_iovlen; i++) {
         void *p = m->msg_iov[i].iov_base; size_t n = m->msg_iov[i].iov_len;
-        if (!n) continue;
-        int w = p ? tt_vm_range_writable(p, n) : 0;
-        if (__builtin_expect(w <= 0, 0) && (!w || !tt_ws2::user_writable(p, n))) return false;
+        if (n && !tt_vm_known_as(p, n, level) && !buf_good_slow(p, n, level)) return false;
     }
     return true;
 }
@@ -225,14 +238,16 @@ static __attribute__((noinline, cold)) bool on_own_stack(uintptr_t a)
  * connection goes on (sweep216 badpage_*.nothing_waiting, partial.*.nothing_waiting_*). */
 static inline bool may_wait(const msghdr *m)
 {
-    if (__builtin_expect(iov_writable(m), 1)) return true;
+    if (bufs_good(m, TT_MEM_WRITABLE)) return true;
     uintptr_t bad = first_bad(m, iov_total(m), false);
     return bad == ALL_GOOD || on_own_stack(bad);
 }
+static __thread bool on_reactor_thread;
 /* A receive into a buffer that cannot be written everywhere (Win11 26100 x64 and x86: sweep216 badpage_*, partial.*, for TCP, AF_UNIX
  * and UDP). MSG_PEEK wants the whole buffer: 10014. Else only the pages that the waiting bytes need count, and nothing is written
  * when one is bad: 10014 for a datagram, which stays (a guard page takes it), and the end of a stream, 10053 here and in every
- * later call, a reset for the peer. EAGAIN: nothing waits (may_wait). */
+ * later call, a reset for the peer. A queued receive whose page went away meanwhile (the reactor) ends alone: Windows looked at the
+ * pages when the call began. EAGAIN: nothing waits (may_wait). */
 static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
     bool stream = s->type == SOCK_STREAM, look = flags & MSG_PEEK;
@@ -248,7 +263,7 @@ static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int f
             if (k <= seen) { errno = EFAULT; return -1; }   /* they were writable, and still the host cannot: no endless loop */
             seen = k;
             if (uintptr_t bad = first_bad(m, std::min((size_t)k, total), !stream); bad != ALL_GOOD) {
-                if (!stream || on_own_stack(bad)) { errno = EFAULT; return -1; }
+                if (!stream || on_reactor_thread || on_own_stack(bad)) { errno = EFAULT; return -1; }
                 if (!locked) pthread_mutex_lock(&s->m);
                 tt_ws2::abort_conn_locked(s, fd);
                 if (!locked) pthread_mutex_unlock(&s->m);
@@ -260,13 +275,18 @@ static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int f
         if (r >= 0 || errno != EFAULT || look || (flags & MSG_OOB)) return r;   /* EFAULT: more came meanwhile, for more pages */
     }
 }
-/* every receive into the program's buffers. locked: the caller holds s->m */
-static inline ssize_t recv_user(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
+/* every receive into the program's buffers. locked: the caller holds s->m. The buffer comes first, because the kernel writes into the
+ * good part before it finds a bad page, and a datagram is gone then. Heap and stacks of the host are left to it for a stream. */
+static inline __attribute__((always_inline)) ssize_t recv_user(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
-    if (flags & MSG_PEEK) at_once = false;   /* marks no page as written (sweep216 watch.*.recv.MSG_PEEK) */
-    if (__builtin_expect(iov_writable(m), 1)) {
-        ssize_t r = recvmsg_no_ww(fd, m, flags, s->type != SOCK_STREAM && !(flags & MSG_PEEK), at_once);
+    int level = s->type == SOCK_STREAM ? TT_MEM_HOST : TT_MEM_READY;
+    if (flags & MSG_PEEK) { level = TT_MEM_WRITABLE; at_once = false; }   /* marks no page as written (sweep216 watch.*.recv.MSG_PEEK) */
+    if (__builtin_expect(bufs_good(m, level), 1)) {
+        ssize_t r;
+        if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) r = recvmsg_no_ww(fd, m, flags, level == TT_MEM_READY, at_once);
+        else do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
         if (__builtin_expect(r >= 0 || errno != EFAULT, 1)) return r;
+        tt_vm_last.gen = 0;   /* host memory goes without a new vm_region_gen */
     }
     return recv_bad_buffer(s, fd, m, flags, at_once, locked);
 }
@@ -741,7 +761,6 @@ int tt_ws2::status_wsa(DWORD st)
 int tt_ws2::ep_fd = -1, tt_ws2::ep_wake = -1, tt_ws2::nt_fd = -1;
 static int et_fd = -1;
 static void ev_et_drain();
-static __thread bool on_reactor_thread;
 static pthread_mutex_t rel_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_object *> rel_list;   /* references dropped by the reactor after its current batch */
 static uint32_t rel_pending;                /* atomic gate: 1 while rel_list is non-empty */
@@ -3852,8 +3871,8 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
             if (r.s->type == SOCK_DGRAM) mark_bound(r.s, r.fd);
             else if (r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING) complete_connecting(r.s);
             sent += (size_t)k;
-            if (r.until != INT64_MAX) r.until = 0;   /* SO_SNDTIMEO counts from the last progress: a slow reader must not cut a send short without an error */
             if (sent >= total || r.s->type != SOCK_STREAM) break;
+            if (r.until != INT64_MAX) r.until = 0;   /* SO_SNDTIMEO counts from the last progress: a slow reader must not cut a send short without an error */
             if (!force_block && r.s->nonblock && vn <= TT_IOV_MAX) break;
             continue;
         }

@@ -578,6 +578,44 @@ static void part_rules(void)
     CHECK(send(s, "c", 1, 0) == 1, "send"); queued(c, 1);
     FAILS(recv(c, pg, 8, 0), WSAECONNABORTED);
     CloseHandle(ov.hEvent); closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
+    /* a page that took a datagram a moment ago is taken away and given back: the next datagram waits for it */
+    pg = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    udp_pair(&c, &s);
+    CHECK(send(s, "one", 3, 0) == 3 && recv(c, pg, 0x1000, 0) == 3 && send(s, "two", 3, 0) == 3, "UDP"); queued(c, 3);
+    CHECK(VirtualProtect(pg, 0x1000, PAGE_NOACCESS, &old), "VirtualProtect");
+    FAILS(recv(c, pg, 0x1000, 0), WSAEFAULT);
+    CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old), "VirtualProtect");
+    CHECK(recv(c, pg, 0x1000, 0) == 3 && !memcmp(pg, "two", 3), "the datagram is lost, error %d", WSAGetLastError());
+    VirtualUnlock(pg, 0x1000);   /* takes the page out of the working set, the program can still use it */
+    CHECK(send(s, "six", 3, 0) == 3 && recv(c, pg, 0x1000, 0) == 3 && !memcmp(pg, "six", 3), "page not in the working set: error %d", WSAGetLastError());
+    closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
+    /* an address where nothing is, the same rules (only NULL is recorded) */
+    char *none = (char *)0x100; DWORD ms = 20;
+    tcp_pair(&c, &s); setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms);
+    FAILS(recv(c, none, 8, 0), WSAEFAULT);
+    CHECK(send(s, "data", 4, 0) == 4, "send"); queued(c, 4);
+    FAILS(recv(c, none, 8, MSG_PEEK), WSAEFAULT);
+    FAILS(recv(c, none, 8, 0), WSAECONNABORTED);
+    closesocket(c); closesocket(s);
+    /* The page of a pending receive goes away before the data comes: the connection lives and no byte is lost. (Whether the receive
+     * itself takes the data, because Windows locks its pages, or ends with 10014 is not recorded: NETST-20.) */
+    for (int k = 0; k < 3; k++) {
+        char all[16] = ""; WSAEVENT ev = WSACreateEvent(); int n; u_long nb = 1;
+        pg = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); memset(&ov, 0, sizeof ov); ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (k == 0) tcp_pair(&c, &s); else if (k == 1) unix_pair(&c, &s); else udp_pair(&c, &s);
+        CHECK(!WSAEventSelect(c, ev, FD_READ | FD_CLOSE), "WSAEventSelect");
+        FAILS(WSARecv(c, &(WSABUF){ 16, pg }, 1, NULL, &fl, &ov, NULL), WSA_IO_PENDING);
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_NOACCESS, &old) && send(s, "0123456789", 10, 0) == 10, "%s: send", kn[k]);
+        CHECK(!WaitForSingleObject(ov.hEvent, 3000), "%s: the receive ends", kn[k]);
+        BOOL took = WSAGetOverlappedResult(c, &ov, &got, FALSE, &fl); int e = took ? 0 : WSAGetLastError();
+        VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old);
+        if (took) memcpy(all, pg, n = (int)min(got, 16)); else { ioctlsocket(c, FIONBIO, &nb); n = recv(c, all, sizeof all, 0); }
+        CHECK((took || e == WSAEFAULT) && n == 10 && !memcmp(all, "0123456789", 10), "%s, page gone: error %d, then %d bytes, error %d", kn[k], e, n, WSAGetLastError());
+        CHECK(send(s, "again", 5, 0) == 5, "%s: the peer sends", kn[k]); queued(c, 5);
+        n = recv(c, all, sizeof all, 0); int back = k < 2 ? send(c, "back", 4, 0) : 4;
+        CHECK(n == 5 && back == 4, "%s goes on: %d, own send %d, error %d", kn[k], n, back, WSAGetLastError());
+        WSACloseEvent(ev); CloseHandle(ov.hEvent); closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
+    }
 }
 
 struct limited { SOCKET s; int how; int r; DWORD err; char *b; int n; HANDLE file; };

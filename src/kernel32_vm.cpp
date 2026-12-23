@@ -8,6 +8,7 @@
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "util/x64_thunk.h"
+#include "util/vm_known.h"
 #include "module_lookup.h"
 #include "proc_page.h"
 #include <linux/futex.h>
@@ -53,7 +54,7 @@ static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers 
  * change is made under it. vm_read lets the fault handlers and VirtualQuery read without the lock (audit: every
  * fault on every thread waited for VirtualAlloc & co. inside the signal handler once a program used PAGE_GUARD). */
 static unsigned vm_seq;
-static uint64_t vm_region_gen = 2;   /* even while unlocked, odd while mem_lock held; invalidates per-thread region cache */
+uint64_t vm_region_gen = 2;   /* even while unlocked, odd while mem_lock held; invalidates per-thread region cache */
 static tt_thread *mem_stack_defer_t;     /* (mem_lock) deferred stack growth while mem_owner == self */
 static uintptr_t mem_stack_defer_page;
 static uintptr_t mem_stack_defer_sp;
@@ -1668,32 +1669,35 @@ extern "C" int tt_vm_program_prot(const void *addr)
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return prot;
 }
-/* Whether the program may write all of [addr, addr+len), without a touch or a lock: 0 when a part is not committed, not writable or
- * a guard page, -1 when a part is not in the tables (the host's own memory). */
+__thread tt_vm_known tt_vm_last;
+/* (src/util/vm_known.h) without a touch or a lock */
 int tt_vm_range_writable(const void *addr, size_t len)
 {
-    uintptr_t a = (uintptr_t)addr, end = a + len;
+    uintptr_t a = (uintptr_t)addr, end = a + len, lo = 0, hi = 0;
     if (end < a) return 0;
-    static thread_local struct { uint64_t gen; uintptr_t lo, hi; } last = {};   /* the region of the last answer: every receive asks, mostly for the same buffer */
     uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(gen == last.gen && a >= last.lo && end <= last.hi, 1)) return 1;
     int ok = 1;
-    uintptr_t lo = 0, hi = 0;
+    DWORD prot = 0;
     auto look = [&] {
         ok = 1;
-        for (uintptr_t p = a; p < end; ) {
-            region_node *n = region_find((void *)p);
-            if (!n) { ok = -1; break; }
-            DWORD prot = rget(n->r.prot);
-            if (rget(n->r.state) != MEM_COMMIT || !(prot & 0xCC) || (prot & 0x100)) { ok = 0; break; }
-            lo = (uintptr_t)rget(n->r.base); hi = lo + rget(n->r.size);
-            if (hi <= p) return false;   /* (a torn read) */
-            p = hi;
+        for (uintptr_t p = a; ok > 0 && p < end; p = hi) {
+            lo = 0; hi = ~(uintptr_t)0;   /* the region that holds p, or the gap between two */
+            region_node *n = rlink(region_root);
+            for (int steps = 0; n && steps < 128; steps++) {
+                uintptr_t b = (uintptr_t)rget(n->r.base), e = b + rget(n->r.size);
+                if (p < b) { hi = b; n = rlink(n->left); }
+                else if (p >= e) { lo = e; n = rlink(n->right); }
+                else { lo = b; hi = e; break; }
+            }
+            if (!n) { ok = p == a && end <= hi ? -1 : 0; continue; }
+            prot = rget(n->r.prot);
+            if (rget(n->r.state) != MEM_COMMIT || !(prot & 0xCC) || (prot & 0x100)) ok = 0;
         }
         return true;
     };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
-    if (ok == 1 && !(gen & 1) && a >= lo && end <= hi) last = { gen, lo, hi };
+    if (ok && !(gen & 1) && a >= lo && end <= hi)   /* ready: neither copy-on-write nor taken out of the working set */
+        tt_vm_last = { gen, lo, hi, ok < 0 ? TT_MEM_HOST : (prot & 0x44) && !__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) ? TT_MEM_READY : TT_MEM_WRITABLE };
     return ok;
 }
 
