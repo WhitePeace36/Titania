@@ -202,7 +202,7 @@ static void bsd_write_file_io_locked(const std::string &path, const BYTE *data, 
 {
     if (path.empty()) return;
     int fd;
-    do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
+    do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
@@ -214,6 +214,7 @@ static void bsd_write_file_io_locked(const std::string &path, const BYTE *data, 
         if (r == 0) break;
         written += (size_t)r;
     }
+    if (written == len && ftruncate(fd, (off_t)len) != 0) {}   /* (cut last: a full disk or a kill leaves no empty file) */
     close(fd);
 }
 

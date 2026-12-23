@@ -8914,3 +8914,26 @@ src/util/unwind_lock.h         ^wave_1440_media_lock_faults\b
 src/util/locked_copy.h         ^wave_1440_media_lock_faults\b
 src/util/sent_messages.h       ^wave_1440_media_lock_faults\b
 tests/wave_1440_media_lock_faults.c ^wave_1440_media_lock_faults\b
+# test_file_saves_1440 (tests/file_saves.sh): failed saves are reported and keep the old file
+src/util/file_save.h           ^test_file_saves_1440\b
+src/profile.cpp                ^test_file_saves_1440\b
+src/msxml.cpp                  ^test_file_saves_1440\b
+src/oleaut32_ext.cpp           ^test_file_saves_1440\b
+src/mscms.cpp                  ^test_file_saves_1440\b
+src/p3_nobuiltin_a.cpp         ^test_file_saves_1440\b
+src/p3_nobuiltin_c.cpp         ^test_file_saves_1440\b
+src/imagehlp.cpp               ^test_file_saves_1440\b
+src/avifil32.cpp               ^test_file_saves_1440\b
+src/eventlog.cpp               ^test_file_saves_1440\b
+src/wininet.cpp                ^test_file_saves_1440\b
+src/cryptui.cpp                ^test_file_saves_1440\b
+src/d3drm.cpp                  ^test_file_saves_1440\b
+src/metafile.cpp               ^test_file_saves_1440\b
+src/p4_com_classes.cpp         ^test_file_saves_1440\b
+src/p4_satellites.cpp          ^test_file_saves_1440\b
+src/setupapi_inf.cpp           ^test_file_saves_1440\b
+src/advapi32_lsa_efs_safer.cpp ^test_file_saves_1440\b
+tests/file_saves.sh            ^test_file_saves_1440\b
+tests/test_file_saves_1440.c   ^test_file_saves_1440\b
+src/wmvcore.cpp                ^test_file_saves_1440\b
+src/ntdll_rtl_str_ext.cpp      ^test_file_saves_1440\b

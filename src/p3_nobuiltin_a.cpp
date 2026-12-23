@@ -9,6 +9,7 @@
  *   5. odbcbcp.dll  (28 exports): SQL Server ODBC Bulk Copy Program (BCP) & server enum.
  */
 #include "titania.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -4709,26 +4710,14 @@ static WINAPI INT tt_bcp_writefmtW(HANDLE hdbc, const WCHAR *szFormatFile)
         if (it == g_bcp_sessions.end()) return BCP_FAIL;
         fmts = it->second.col_fmts;
     }
-    std::string utf8 = tt_u16_to_utf8(path);
-    char *upath = tt_win_to_unix(utf8.c_str());
-    if (!upath) return BCP_FAIL;
-    int fd = open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
-    free(upath);
-    if (fd < 0) return BCP_FAIL;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ftruncate(fd, 0) != 0) {
-        close(fd);
-        return BCP_FAIL;
-    }
-    FILE *f = fdopen(fd, "wb");
-    if (!f) { close(fd); return BCP_FAIL; }
-    fprintf(f, "10.0\n%zu\n", fmts.size());
+    std::string out = "10.0\n" + std::to_string(fmts.size()) + "\n";
+    char line[96];
     for (size_t i = 0; i < fmts.size(); i++) {
-        fprintf(f, "%zu %u %d %ld %d\n", i + 1, (unsigned)fmts[i].data_type,
-                fmts[i].indicator_len, (long)fmts[i].data_len, fmts[i].server_col);
+        snprintf(line, sizeof line, "%zu %u %d %ld %d\n", i + 1, (unsigned)fmts[i].data_type,
+                 fmts[i].indicator_len, (long)fmts[i].data_len, fmts[i].server_col);
+        out += line;
     }
-    fclose(f);
-    return BCP_SUCCEED;
+    return tt_save_file((const WCHAR *)path.c_str(), out.data(), out.size()) ? BCP_FAIL : BCP_SUCCEED;
 }
 
 static WINAPI INT tt_bcp_writefmtA(HANDLE hdbc, const char *szFormatFile)

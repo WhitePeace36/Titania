@@ -23,6 +23,7 @@
 #include "com_moniker.h"
 #include "oleauto.h"
 #include "util/com_alloc.h"
+#include "util/file_save.h"
 #include "util/k32_alloc.h"
 #include "wmi_internal.h"
 #include <ctype.h>
@@ -2158,11 +2159,8 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (FAILED(rhr) || got == 0) break;
         }
         stm->Release();
-        char *upath = tt_win_to_unix(wpath.c_str());
-        if (!upath) return E_FAIL;
-        bool ok = tt_write_regular_file(upath, bytes.data(), bytes.size());
-        free(upath);
-        return ok ? S_OK : (HRESULT)0x80070005u;
+        DWORD e = tt_save_file(wpath.c_str(), bytes.data(), bytes.size());
+        return e ? (HRESULT)(0x80070000u | e) : S_OK;
     }
     HRESULT WINAPI GetHandle(HANDLE *phBody) override {
         if (!phBody || !tt_mem_writable(phBody, sizeof(HANDLE))) return E_INVALIDARG;

@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "util/com_box.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
@@ -2836,11 +2837,7 @@ public:
                 x += (i + 1 < lfs.size()) ? ",\r\n" : ";\r\n";
             }
             x += "}\r\n";
-            char *upath = tt_win_to_unix(wpath.c_str());
-            if (!upath) return D3DRMERR_BADVALUE_;
-            bool ok = tt_write_regular_file(upath, x.data(), x.size());
-            free(upath);
-            return ok ? D3DRM_OK_ : D3DRMERR_BADFILE_;
+            return tt_save_file(wpath.c_str(), x.data(), x.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;
         }
         HRESULT WINAPI Scale(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->scale_impl(x, y, z); }
         HRESULT WINAPI Translate(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->translate_impl(x, y, z); }
@@ -3986,11 +3983,7 @@ public:
                 }
             }
             text += ";;\r\n }\r\n}\r\n";
-            char *upath = tt_win_to_unix(wpath.c_str());
-            if (!upath) return D3DRMERR_BADVALUE_;
-            bool ok = tt_write_regular_file(upath, text.data(), text.size());
-            free(upath);
-            return ok ? D3DRM_OK_ : D3DRMERR_BADFILE_;
+            return tt_save_file(wpath.c_str(), text.data(), text.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;
         }
     } i2;
 

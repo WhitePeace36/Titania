@@ -40,6 +40,7 @@
  */
 #include "security_internal.h"
 #include "util/ascii.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -2346,7 +2347,12 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
         for (;;) {
             ssize_t n = read(rfd, buf, sizeof(buf));
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
+            if (n < 0) {   /* not the end: what follows would be lost */
+                tt_set_last_error(tt_errno_to_win(errno));
+                close(rfd);
+                return FALSE;
+            }
+            if (n == 0) break;
             if (existing.size() + (size_t)n > 256u * 1024u) {
                 close(rfd);
                 tt_set_last_error(ERR_ACCESS_DENIED_);
@@ -2361,26 +2367,10 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
     }
 
     std::string updated = update_desktop_ini_encryption(existing, disable);
-    int fd = open(ini_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
-    if (fd < 0) {
-        tt_set_last_error(ERR_ACCESS_DENIED_);
-        return FALSE;
-    }
-    struct stat wst{};
-    if (fstat(fd, &wst) != 0 || !S_ISREG(wst.st_mode) || ftruncate(fd, 0) != 0) {
-        close(fd);
-        tt_set_last_error(ERR_ACCESS_DENIED_);
-        return FALSE;
-    }
-    size_t len = updated.size(), off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, updated.data() + off, len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { close(fd); tt_set_last_error(ERR_ACCESS_DENIED_); return FALSE; }
-        off += (size_t)w;
-    }
-    close(fd);
-    return TRUE;
+    std::u16string ini_win = path + u"\\desktop.ini";
+    DWORD e = tt_save_file((const WCHAR *)ini_win.c_str(), updated.data(), updated.size());
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 
 static WINAPI DWORD tt_FlushEfsCache(const WCHAR *server_name)

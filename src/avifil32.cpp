@@ -441,6 +441,16 @@ static bool pwrite_exact(int fd, uint64_t off, const void *buf, size_t len)
     return tt_pwrite_all(fd, buf, len, off);
 }
 
+/* room for size bytes before the first old one is overwritten; a full disk leaves the file as it was */
+static bool reserve_space(int fd, uint64_t size)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0) return false;
+    if (!tt_file_grow(fd, (uint64_t)st.st_size, size)) return true;
+    if (ftruncate(fd, st.st_size) != 0) {}
+    return false;
+}
+
 static bool copy_fd_range(int src_fd, uint64_t src_off, int dst_fd, uint64_t dst_off, uint64_t len)
 {
     std::vector<uint8_t> buf(65536);
@@ -1051,7 +1061,8 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
         return hr;
     }
 
-    int out_fd = open(unix_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    /* (cut by the flush at its end: a full disk leaves the file that is there) */
+    int out_fd = open(unix_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
     if (out_fd < 0) {
         free(unix_path);
         return AVIERR_FILEOPEN_;
@@ -1903,6 +1914,7 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
         return AVIERR_FILEWRITE_;
 
     /* Write header & movi directly to out_fd */
+    if (!reserve_space(out_fd, 8 + total_riff_payload)) return AVIERR_FILEWRITE_;
     uint64_t wpos = 0;
     uint8_t top[12];
     wr_le32(top + 0, FCC_RIFF);
@@ -2048,6 +2060,7 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd, bool update_offsets)
     if (audio->format.size() > UINT32_MAX || data_bytes > UINT32_MAX || riff_payload > UINT32_MAX)
         return AVIERR_FILEWRITE_;
 
+    if (!reserve_space(out_fd, 8 + riff_payload)) return AVIERR_FILEWRITE_;
     uint64_t wpos = 0;
     uint8_t top[12];
     wr_le32(top + 0, FCC_RIFF);

@@ -28,6 +28,7 @@
 #include "msi.h"
 #include "cab.h"
 #include "com_server.h"
+#include "util/file_save.h"
 #include "util/k32_alloc.h"
 #include <algorithm>
 #include <atomic>
@@ -4173,9 +4174,10 @@ std::string fl_escape_field(const ustr &s)
     return out;
 }
 
-bool fl_save_locked(FileLog *fl)
+/* 0 or the Win32 error */
+DWORD fl_save_locked(FileLog *fl)
 {
-    if (!fl || fl->query_only || fl->path.empty() || !in_drive_c(fl->path)) return true;
+    if (!fl || fl->query_only || fl->path.empty() || !in_drive_c(fl->path)) return 0;
     make_dirs(dir_of(fl->path));
     std::string out;
     for (const auto &skv : fl->sections) {
@@ -4187,16 +4189,9 @@ bool fl_save_locked(FileLog *fl)
                    fl_escape_field(e.desc) + "," + fl_escape_field(e.other) + "\r\n";
         }
     }
-    char *u = tt_win_to_unix(u8(fl->path).c_str());
-    if (!u) return false;
-    int fd;
-    do { fd = open(u, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644); } while (fd < 0 && errno == EINTR);
-    free(u);
-    if (fd < 0) return false;
-    bool ok = safe_write_all_fd(fd, out.data(), out.size());
-    close(fd);
-    if (ok) fl->dirty = false;
-    return ok;
+    DWORD err = tt_save_file((const WCHAR *)fl->path.c_str(), out.data(), out.size());
+    if (!err) fl->dirty = false;
+    return err;
 }
 
 std::vector<std::string> fl_parse_csv(const std::string &s)
@@ -4299,7 +4294,7 @@ void *init_file_log_impl(const ustr *name, DWORD flags)
     if (flags & SPFILELOG_FORCENEW) {
         fl->dirty = true;
         if (!in_drive_c(path)) { delete fl; set_error(ERR_ACCESS_DENIED); return (void *)-1; }
-        fl_save_locked(fl);
+        if (DWORD e = fl_save_locked(fl)) { delete fl; set_error(e); return (void *)-1; }
     } else {
         fl_load_from_disk(fl);
     }
@@ -4335,11 +4330,11 @@ WINAPI BOOL tt_SetupTerminateFileLog(void *h)
         if (!fl_set.erase((FileLog *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         fl = (FileLog *)h;
     }
-    if (fl->dirty && !fl->query_only) fl_save_locked(fl);
+    DWORD e = fl->dirty && !fl->query_only ? fl_save_locked(fl) : 0;
     tt::kill_magic(fl->magic);
     delete fl;
-    set_error(0);
-    return TRUE;
+    set_error(e);
+    return !e;
 }
 
 BOOL log_file_impl(void *h, const ustr &sec_in, const ustr &src, const ustr &dst, DWORD checksum,
@@ -4365,9 +4360,9 @@ BOOL log_file_impl(void *h, const ustr &sec_in, const ustr &src, const ustr &dst
     if (s.first.empty()) s.first = sec;
     s.second[fold(dst)] = std::move(e);
     fl->dirty = true;
-    fl_save_locked(fl);
-    set_error(0);
-    return TRUE;
+    DWORD err = fl_save_locked(fl);
+    set_error(err);
+    return !err;
 }
 
 WINAPI BOOL tt_SetupLogFileW(void *h, const WCHAR *sec, const WCHAR *src, const WCHAR *dst, DWORD csum,
@@ -4411,7 +4406,7 @@ BOOL remove_file_log_entry_impl(void *h, const ustr *sec_in, const ustr *dst_in)
             if (sit->second.second.empty()) fl->sections.erase(sit);
         }
         fl->dirty = true;
-        fl_save_locked(fl);
+        if (DWORD e = fl_save_locked(fl)) { set_error(e); return FALSE; }
     }
     set_error(0);
     return TRUE;

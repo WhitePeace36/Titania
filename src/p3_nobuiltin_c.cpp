@@ -12,6 +12,7 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/file_save.h"
 #include "util/str_conv.h"
 #include "nls.h"
 #include "com.h"
@@ -57,11 +58,6 @@ static bool read_guest_wstr_len(const WCHAR *ws, size_t len, std::u16string *out
 static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = 65536u) { return out && tt_read_guest_astr(s, *out, max_chars); }
 
 static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
-
-static bool write_all_fd(int fd, const uint8_t *buf, size_t len)
-{
-    return tt_write_all_fd(fd, buf, len);
-}
 
 static bool read_all_fd(int fd, std::vector<uint8_t> *out, size_t max_bytes)
 {
@@ -5100,14 +5096,8 @@ static WINAPI DWORD tt_WriteBlobToFile(HBLOB hBlob, const char *pFileName)
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_serialize_blob_locked(b, &wire)) return NMERR_OUT_OF_MEMORY_;
     }
-    char *upath = tt_win_to_unix(fname.c_str());
-    if (!upath) return NMERR_FILE_NOT_FOUND_;
-    int fd = open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    free(upath);
-    if (fd < 0) return NMERR_FILE_NOT_FOUND_;
-    bool ok = write_all_fd(fd, wire.data(), wire.size());
-    close(fd);
-    return ok ? NMERR_SUCCESS_ : NMERR_OUT_OF_MEMORY_;
+    DWORD e = tt_save_file(fname.c_str(), wire.data(), wire.size());
+    return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;
 }
 
 static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
@@ -5165,14 +5155,8 @@ static WINAPI DWORD tt_WriteCrackedBlobToFile(HBLOB hBlob, const char *pFileName
             }
         }
     }
-    char *upath = tt_win_to_unix(fname.c_str());
-    if (!upath) return NMERR_FILE_NOT_FOUND_;
-    int fd = open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    free(upath);
-    if (fd < 0) return NMERR_FILE_NOT_FOUND_;
-    bool ok = text.empty() ? true : write_all_fd(fd, (const uint8_t *)text.data(), text.size());
-    close(fd);
-    return ok ? NMERR_SUCCESS_ : NMERR_OUT_OF_MEMORY_;
+    DWORD e = tt_save_file(fname.c_str(), text.data(), text.size());
+    return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;
 }
 
 /* Registry thunk helpers (all via WINAPI tt_cached_builtin -> zero XMM spills) */

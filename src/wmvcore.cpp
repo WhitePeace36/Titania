@@ -3967,12 +3967,18 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 __atomic_store_n(&save_pct_, 100u, __ATOMIC_RELEASE);
                 return S_OK;
             }
-            int out_fd = ::open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            int out_fd = ::open(dst_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
             free(dst_path);
             if (out_fd < 0) { ::close(in_fd); return E_FAIL; }
             BYTE buf[16384];
             HRESULT hr = S_OK;
-            for (;;) {
+            /* the space first: a full disk leaves the file that is there */
+            if (fstat(out_fd, &dst_st) || tt_file_grow(out_fd, (uint64_t)dst_st.st_size, (uint64_t)in_st.st_size)) {
+                if (ftruncate(out_fd, dst_st.st_size) != 0) {}
+                hr = E_FAIL;
+            }
+            uint64_t total = 0;
+            while (hr >= 0) {
                 ssize_t r;
                 do { r = ::read(in_fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
                 if (r < 0) { hr = E_FAIL; break; }
@@ -3984,8 +3990,9 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                     if (w <= 0) { hr = E_FAIL; break; }
                     off += (size_t)w;
                 }
-                if (hr < 0) break;
+                total += (uint64_t)r;
             }
+            if (hr >= 0 && ftruncate(out_fd, (off_t)total) != 0) hr = E_FAIL;
             ::close(out_fd);
             ::close(in_fd);
             if (hr >= 0) __atomic_store_n(&save_pct_, 100u, __ATOMIC_RELEASE);

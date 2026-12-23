@@ -15,6 +15,8 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/fd_io.h"
+#include "util/flock_ns.h"
+#include "util/fnv1a.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
@@ -5532,13 +5534,6 @@ bool same_unix_file(const std::string &a, const std::string &b)
     return false;
 }
 
-uint64_t fnv1a_64(const std::string &s)
-{
-    uint64_t h = 14695981039346656037ull;
-    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
-    return h;
-}
-
 std::string sanitize_token(const std::string &in, size_t max_len)
 {
     std::string out;
@@ -5642,22 +5637,21 @@ bool read_str(const std::vector<BYTE> &b, size_t &off, std::string &s)
     return true;
 }
 
+/* The index file (<cache>/index.dat): a header with its records, then what every process of the prefix appended, each
+ * under the flock of index.dat.lock: "TTID" + a record adds or replaces a URL's entry, "TTIX" + a URL removes it. A
+ * process only adds what it changed itself, so none loses another's entries. When more than half is superseded, one
+ * process writes the file anew from what it says (never from its own memory). */
 pthread_mutex_t g_cache_io_mu = PTHREAD_MUTEX_INITIALIZER;
-uint64_t g_cache_index_gen = 0;      /* monotonic generation under g_cache_mu */
-uint64_t g_cache_flushed_gen = 0;    /* highest generation persisted (full or delta) under g_cache_io_mu */
-uint64_t g_cache_full_flushed_gen = 0; /* highest full TTIC snapshot generation persisted under g_cache_io_mu */
-uint32_t g_cache_delta_count = 0;    /* appended TTID delta records since last full TTIC rewrite */
+std::vector<BYTE> g_cache_pending;       /* to append, in order (g_cache_mu) */
+std::unordered_map<std::string, uint64_t> *g_cache_saved = nullptr;   /* URL -> hash of the record read or queued last (g_cache_mu) */
+uint64_t g_cache_compact_at = 0;         /* the file size that asks for a rewrite (g_cache_io_mu; set by the load before) */
 constexpr size_t MAX_CACHE_ENTRIES = 8192;
-constexpr uint32_t MAX_CACHE_DELTAS = 128;
+constexpr uint64_t CACHE_COMPACT_MIN = 64 * 1024;
 
-struct CacheIndexSnap {
-    uint64_t gen = 0;
-    bool is_delta = false;
-    std::string dir;
-    std::vector<BYTE> buf;
-};
+struct CacheIndexSnap { bool changed = false; };
 
-void append_cache_entry_rec(std::vector<BYTE> &buf, const CacheEntry &e)
+/* the hit count and access time alone are not worth a write (stable: left out for the hash) */
+void append_cache_entry_rec(std::vector<BYTE> &buf, const CacheEntry &e, bool stable = false)
 {
     append_str(buf, e.url);
     append_str(buf, e.local_file_win);
@@ -5665,88 +5659,183 @@ void append_cache_entry_rec(std::vector<BYTE> &buf, const CacheEntry &e)
     append_str(buf, e.headers);
     append_str(buf, e.original_url);
     append_u32(buf, e.entry_type);
-    append_u32(buf, e.hit_rate);
+    append_u32(buf, stable ? 0u : e.hit_rate);
     append_u32(buf, e.exempt_delta);
     append_u32(buf, e.owned_file ? 1u : 0u);
     append_u64(buf, e.file_size);
     append_u64(buf, e.last_modified);
     append_u64(buf, e.expire_time);
-    append_u64(buf, e.last_access);
+    append_u64(buf, stable ? 0u : e.last_access);
     append_u64(buf, e.last_sync);
 }
+uint64_t cache_entry_hash(const CacheEntry &e)
+{
+    std::vector<BYTE> rec;
+    append_cache_entry_rec(rec, e, true);
+    return tt_fnv1a_64(rec.data(), rec.size());
+}
+void append_index_magic(std::vector<BYTE> &buf, const char *magic) { buf.insert(buf.end(), magic, magic + 4); }
 
+CacheIndexSnap snap_entry_locked(const CacheEntry &e)
+{
+    if (g_cache_dir_unix.empty() || !g_cache_saved) return {};
+    append_index_magic(g_cache_pending, "TTID");
+    append_cache_entry_rec(g_cache_pending, e);
+    (*g_cache_saved)[e.url] = cache_entry_hash(e);
+    return { true };
+}
+/* everything this process changed since the last snapshot */
 CacheIndexSnap snap_index_locked()
 {
+    if (g_cache_dir_unix.empty() || !g_cache_entries || !g_cache_saved) return {};
     CacheIndexSnap s;
-    if (g_cache_dir_unix.empty() || !g_cache_entries) return s;
-    s.gen = ++g_cache_index_gen;
-    s.dir = g_cache_dir_unix;
-    g_cache_delta_count = 0;
-    s.buf.reserve(4096);
-    const char magic[4] = { 'T', 'T', 'I', 'C' };
-    s.buf.insert(s.buf.end(), magic, magic + 4);
-    append_u32(s.buf, 1u);
-    append_u32(s.buf, (uint32_t)g_cache_entries->size());
-    for (const auto &kv : *g_cache_entries) append_cache_entry_rec(s.buf, kv.second);
+    for (auto it = g_cache_saved->begin(); it != g_cache_saved->end();) {
+        if (g_cache_entries->count(it->first)) { ++it; continue; }
+        append_index_magic(g_cache_pending, "TTIX");
+        append_str(g_cache_pending, it->first);
+        it = g_cache_saved->erase(it);
+        s.changed = true;
+    }
+    for (const auto &kv : *g_cache_entries) {
+        auto it = g_cache_saved->find(kv.first);
+        if (it == g_cache_saved->end() || it->second != cache_entry_hash(kv.second)) s = snap_entry_locked(kv.second);
+    }
     return s;
 }
 
-CacheIndexSnap snap_delta_or_full_locked(const CacheEntry &e)
+bool read_cache_entry_rec(const std::vector<BYTE> &raw, size_t &off, CacheEntry &e)
 {
-    if (g_cache_dir_unix.empty() || !g_cache_entries) return {};
-    if (g_cache_index_gen == 0 || g_cache_delta_count >= MAX_CACHE_DELTAS)
-        return snap_index_locked();
-    CacheIndexSnap s;
-    s.gen = ++g_cache_index_gen;
-    s.is_delta = true;
-    s.dir = g_cache_dir_unix;
-    g_cache_delta_count++;
-    const char magic[4] = { 'T', 'T', 'I', 'D' };
-    s.buf.insert(s.buf.end(), magic, magic + 4);
-    append_cache_entry_rec(s.buf, e);
-    return s;
+    uint32_t owned = 0;
+    uint64_t fsz = 0, lm = 0, ex = 0, la = 0, ls = 0;
+    if (!read_str(raw, off, e.url) ||
+        !read_str(raw, off, e.local_file_win) ||
+        !read_str(raw, off, e.ext) ||
+        !read_str(raw, off, e.headers) ||
+        !read_str(raw, off, e.original_url) ||
+        !read_u32(raw, off, e.entry_type) ||
+        !read_u32(raw, off, e.hit_rate) ||
+        !read_u32(raw, off, e.exempt_delta) ||
+        !read_u32(raw, off, owned) ||
+        !read_u64(raw, off, fsz) ||
+        !read_u64(raw, off, lm) ||
+        !read_u64(raw, off, ex) ||
+        !read_u64(raw, off, la) ||
+        !read_u64(raw, off, ls))
+        return false;
+    e.file_size = fsz;
+    e.last_modified = lm;
+    e.expire_time = ex;
+    e.last_access = la;
+    e.last_sync = ls;
+    e.owned_file = owned != 0;
+    return true;
+}
+bool cache_header_ok(const BYTE *h)
+{
+    uint32_t ver;
+    memcpy(&ver, h + 4, 4);
+    return !memcmp(h, "TTIC", 4) && ver == 1u;
+}
+/* what the index says: URL -> entry. A record cut short (its writer was killed) is skipped, not the ones behind it */
+std::unordered_map<std::string, CacheEntry> parse_cache_index(const std::vector<BYTE> &raw)
+{
+    std::unordered_map<std::string, CacheEntry> m;
+    if (raw.size() < 12 || !cache_header_ok(raw.data())) return m;
+    size_t off = 8;
+    uint32_t count = 0;
+    read_u32(raw, off, count);
+    for (uint32_t i = 0; i < count; i++) {
+        CacheEntry e;
+        if (!read_cache_entry_rec(raw, off, e)) break;
+        if (!e.url.empty()) m[e.url] = std::move(e);
+    }
+    auto magic_at = [&raw](size_t at, const char *magic) { return at + 4 <= raw.size() && !memcmp(raw.data() + at, magic, 4); };
+    while (off + 4 <= raw.size()) {
+        bool gone = magic_at(off, "TTIX");
+        size_t end = off + 4;
+        CacheEntry e;
+        if ((!gone && !magic_at(off, "TTID")) || !(gone ? read_str(raw, end, e.url) : read_cache_entry_rec(raw, end, e)) ||
+            (end != raw.size() && !magic_at(end, "TTID") && !magic_at(end, "TTIX"))) { off++; continue; }
+        off = end;
+        if (gone) m.erase(e.url);
+        else if (!e.url.empty()) m[e.url] = std::move(e);
+    }
+    return m;
+}
+/* the entry's file on this system; false: it is gone, and the entry with it */
+bool resolve_cache_file(CacheEntry &e, const std::string &dir)
+{
+    if (e.local_file_win.empty()) { e.owned_file = false; return true; }
+    char *lu = tt_win_to_unix(e.local_file_win.c_str());
+    if (lu) { e.local_file_unix = lu; free(lu); }
+    struct stat st;
+    if (e.local_file_unix.empty() || lstat(e.local_file_unix.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    e.file_size = (ULONGLONG)st.st_size;
+    e.owned_file = e.owned_file && is_inside_dir(e.local_file_unix, dir);
+    return true;
+}
+bool read_cache_index(const std::string &idx, std::vector<BYTE> &raw)
+{
+    int fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = read_all_fd(fd, raw);
+    close(fd);
+    return ok;
+}
+/* the index anew, without what is superseded (its lock held) */
+void compact_cache_index(const std::string &idx, const std::string &dir)
+{
+    std::vector<BYTE> raw, recs, out;
+    uint32_t n = 0;
+    if (!read_cache_index(idx, raw)) return;
+    for (auto &kv : parse_cache_index(raw))
+        if (resolve_cache_file(kv.second, dir)) { append_cache_entry_rec(recs, kv.second); n++; }
+    append_index_magic(out, "TTIC");
+    append_u32(out, 1u);
+    append_u32(out, n);
+    out.insert(out.end(), recs.begin(), recs.end());
+    bool ok = tt_write_file_atomic(idx.c_str(), out.data(), out.size(), 0644, true);
+    g_cache_compact_at = CACHE_COMPACT_MIN + 2 * (uint64_t)(ok ? out.size() : raw.size());
+}
+bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf)
+{
+    ensure_dir_p(dir);
+    std::string idx = dir + "/index.dat";
+    tt::ScopedFlockFd lk(open((idx + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644));
+    if (lk.fd() >= 0) (void)lk.lock(LOCK_EX);
+    int fd = open(idx.c_str(), O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    struct stat st;
+    BYTE h[12];
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode);
+    if (ok && !(st.st_size >= 12 && tt_pread_all(fd, h, 12, 0) && cache_header_ok(h))) {   /* new, or no index */
+        static const BYTE empty[12] = { 'T', 'T', 'I', 'C', 1 };
+        ok = !ftruncate(fd, 0) && tt_write_all_fd(fd, empty, sizeof empty);
+        st.st_size = ok ? 12 : 0;
+    }
+    /* a full disk: no half record */
+    if (ok && !tt_write_all_fd(fd, buf.data(), buf.size())) { ok = false; if (ftruncate(fd, st.st_size) != 0) {} }
+    if (close(fd) != 0) ok = false;
+    if (ok && (uint64_t)st.st_size + buf.size() > g_cache_compact_at) compact_cache_index(idx, dir);
+    return ok;
 }
 
 void flush_index_unlocked(const CacheIndexSnap &s)
 {
-    if (!s.gen || s.dir.empty()) return;
+    if (!s.changed) return;
     tt::ScopedLock io(g_cache_io_mu);
-    if (s.gen <= g_cache_full_flushed_gen) return;   /* newer or equal full TTIC snapshot already persisted */
-    ensure_dir_p(s.dir);
-    std::string idx = s.dir + "/index.dat";
-    if (s.is_delta && s.gen == g_cache_flushed_gen + 1) {
-        int fd = open(idx.c_str(), O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
-        if (fd >= 0) {
-            size_t off = 0;
-            bool ok = true;
-            while (off < s.buf.size()) {
-                ssize_t w = write(fd, s.buf.data() + off, s.buf.size() - off);
-                if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
-                off += (size_t)w;
-            }
-            close(fd);
-            if (ok) { g_cache_flushed_gen = s.gen; return; }
-        }
-    }
-    if (!s.is_delta && s.gen >= g_cache_flushed_gen) {
-        if (tt_write_file_atomic(idx.c_str(), s.buf.data(), s.buf.size(), 0644, true)) {
-            g_cache_flushed_gen = s.gen;
-            g_cache_full_flushed_gen = s.gen;
-        }
-        return;
-    }
-    /* Out-of-order delta/full snapshot or append failure: rebuild authoritative full TTIC snapshot */
-    CacheIndexSnap full;
-    { tt::ScopedLock g(g_cache_mu); full = snap_index_locked(); }
-    if (full.gen && tt_write_file_atomic(idx.c_str(), full.buf.data(), full.buf.size(), 0644, true)) {
-        g_cache_flushed_gen = full.gen;
-        g_cache_full_flushed_gen = full.gen;
-    }
+    std::vector<BYTE> buf;
+    std::string dir;
+    { tt::ScopedLock g(g_cache_mu); buf.swap(g_cache_pending); dir = g_cache_dir_unix; }
+    if (buf.empty() || append_cache_index(dir, buf)) return;   /* (empty: another thread's flush took them) */
+    tt::ScopedLock g(g_cache_mu);   /* with the next change, then */
+    if (buf.size() < (4u << 20)) g_cache_pending.insert(g_cache_pending.begin(), buf.begin(), buf.end());
 }
 
 void ensure_cache_init_locked()
 {
     if (!g_cache_entries) g_cache_entries = new std::map<std::string, CacheEntry>();
+    if (!g_cache_saved) g_cache_saved = new std::unordered_map<std::string, uint64_t>();
     if (!g_cache_retired) g_cache_retired = new std::vector<CacheEntry>();
     if (!g_cache_streams) g_cache_streams = new std::unordered_map<uintptr_t, CacheStream *>();
     if (!g_cache_enums) g_cache_enums = new std::unordered_map<uintptr_t, CacheEnum *>();
@@ -5775,61 +5864,19 @@ void ensure_cache_init_locked()
     }
     if (g_cache_dir_unix.empty()) return;
 
-    std::string idx = g_cache_dir_unix + "/index.dat";
-    int fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return;
     std::vector<BYTE> raw;
-    bool ok = read_all_fd(fd, raw);
-    close(fd);
-    if (!ok || raw.size() < 12 || memcmp(raw.data(), "TTIC", 4) != 0) return;
-    size_t off = 4;
-    uint32_t ver = 0, count = 0;
-    if (!read_u32(raw, off, ver) || ver != 1u || !read_u32(raw, off, count)) return;
-    auto read_one_rec = [&]() -> bool {
-        CacheEntry e;
-        uint32_t owned = 0;
-        uint64_t fsz = 0, lm = 0, ex = 0, la = 0, ls = 0;
-        if (!read_str(raw, off, e.url) ||
-            !read_str(raw, off, e.local_file_win) ||
-            !read_str(raw, off, e.ext) ||
-            !read_str(raw, off, e.headers) ||
-            !read_str(raw, off, e.original_url) ||
-            !read_u32(raw, off, e.entry_type) ||
-            !read_u32(raw, off, e.hit_rate) ||
-            !read_u32(raw, off, e.exempt_delta) ||
-            !read_u32(raw, off, owned) ||
-            !read_u64(raw, off, fsz) ||
-            !read_u64(raw, off, lm) ||
-            !read_u64(raw, off, ex) ||
-            !read_u64(raw, off, la) ||
-            !read_u64(raw, off, ls))
-            return false;
-        e.id = g_cache_entry_seq++;
-        e.file_size = fsz;
-        e.last_modified = lm;
-        e.expire_time = ex;
-        e.last_access = la;
-        e.last_sync = ls;
-        e.owned_file = false;
-        if (!e.local_file_win.empty()) {
-            char *lu = tt_win_to_unix(e.local_file_win.c_str());
-            if (lu) { e.local_file_unix = lu; free(lu); }
-            struct stat st;
-            if (e.local_file_unix.empty() || lstat(e.local_file_unix.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
-                return true;
-            e.file_size = (ULONGLONG)st.st_size;
-            e.owned_file = (owned != 0) && is_inside_dir(e.local_file_unix, g_cache_dir_unix);
+    uint64_t live = 0;
+    if (read_cache_index(g_cache_dir_unix + "/index.dat", raw)) {
+        for (auto &kv : parse_cache_index(raw)) {
+            CacheEntry &e = kv.second;
+            if (!resolve_cache_file(e, g_cache_dir_unix)) continue;
+            e.id = g_cache_entry_seq++;
+            live += 100 + e.url.size() + e.local_file_win.size() + e.ext.size() + e.headers.size() + e.original_url.size();
+            (*g_cache_saved)[e.url] = cache_entry_hash(e);
+            (*g_cache_entries)[e.url] = std::move(e);
         }
-        if (!e.url.empty()) (*g_cache_entries)[e.url] = std::move(e);
-        return true;
-    };
-    for (uint32_t i = 0; i < count; i++) {
-        if (!read_one_rec()) break;
     }
-    while (off + 4 <= raw.size() && memcmp(raw.data() + off, "TTID", 4) == 0) {
-        off += 4;
-        if (!read_one_rec()) break;
-    }
+    g_cache_compact_at = CACHE_COMPACT_MIN + 2 * live;
 }
 
 template <class C> std::vector<C> encode_str(const std::string &utf8)
@@ -5945,7 +5992,7 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
 
     std::string safe_ext = sanitize_ext(ext_in);
     std::string stem = extract_url_stem(url);
-    uint64_t h = fnv1a_64(url);
+    uint64_t h = tt_fnv1a_64(url.data(), url.size());
 
     /* Guarantee full Windows path fits within MAX_PATH (260 chars including NUL) */
     size_t suffix_len = 1 + 8 + 1 + 4 + 1 + 8 + (safe_ext.empty() ? 0 : 1 + safe_ext.size());
@@ -6098,7 +6145,7 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
         g_cache_entries->erase(victim);
         evicted_any = true;
     }
-    CacheIndexSnap idx_snap = evicted_any ? snap_index_locked() : snap_delta_or_full_locked((*g_cache_entries)[url]);
+    CacheIndexSnap idx_snap = evicted_any ? snap_index_locked() : snap_entry_locked((*g_cache_entries)[url]);
     pthread_mutex_unlock(&g_cache_mu);
     if (!old_unlink.empty()) safe_unlink_cache_file(old_unlink);
     for (const auto &u : evict_unlinks) safe_unlink_cache_file(u);
@@ -6182,7 +6229,7 @@ template <class C> BOOL cache_set_info(const std::string &url, const CacheEntryI
     if (fc & UC_FC_SYNCTIME) e.last_sync = ft_to_u64(snap.LastSyncTime);
     if (fc & UC_FC_EXEMPT_DELTA) e.exempt_delta = snap.dwExemptDelta;
     if (fc & UC_FC_HEADERINFO) e.headers = std::move(new_headers);
-    CacheIndexSnap idx_snap = snap_delta_or_full_locked(e);
+    CacheIndexSnap idx_snap = snap_entry_locked(e);
     pthread_mutex_unlock(&g_cache_mu);
     flush_index_unlocked(idx_snap);
     return TRUE;

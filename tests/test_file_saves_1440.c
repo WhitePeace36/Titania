@@ -1,0 +1,836 @@
+/* A file a program saves: what the API reports is what happened, and the content that was there stays when it fails.
+ * argv: (none)      saves over a file another handle keeps to itself, readers during a save, .ini files written by two
+ *                   processes, with a locked range and with an old write time, the font stream and property bag, the
+ *                   WinINet cache index shared by processes
+ *       full DIR    the same savers on a full disk: DIR is on a small file system of its own (tests/file_saves.sh)
+ *       bench       1000 WritePrivateProfileString calls
+ *       keys, cache child processes */
+#define COBJMACROS
+#define _WIN32_WINNT 0x0A00
+#include <initguid.h>
+#include <windows.h>
+#include <ole2.h>
+#include <olectl.h>
+#include <ocidl.h>
+#include <oleauto.h>
+#include <wininet.h>
+#include <wincrypt.h>
+#include <vfw.h>
+#include <d3drm.h>
+#include <msxml.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_fail, g_checks;
+#define CHECK(cond, fmt, ...) do { DWORD gle_ = GetLastError(); g_checks++; if (!(cond)) { g_fail++; \
+    fprintf(stderr, "FAIL %s:%d: " fmt " (gle=%lu)\n", __FILE__, __LINE__, ##__VA_ARGS__, (unsigned long)gle_); } } while (0)
+
+DEFINE_GUID(CLSID_DOM60, 0x88d96a05, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
+DEFINE_GUID(IID_DOM, 0x2933BF81, 0x7B36, 0x11D2, 0xB2, 0x0E, 0x00, 0xC0, 0x4F, 0x98, 0x3E, 0x60);
+DEFINE_GUID(CLSID_DX8, 0x58356C5D, 0x0BFD, 0x48ED, 0x93, 0xC5, 0xF4, 0x52, 0x0B, 0x62, 0x33, 0xDE);
+DEFINE_GUID(IID_DX8, 0x3AC50043, 0xCF82, 0x4C44, 0x86, 0x2E, 0xB2, 0x06, 0xB4, 0xF0, 0x33, 0x01);
+DEFINE_GUID(CLSID_MBody, 0xfd853cdb, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+DEFINE_GUID(IID_MBody, 0xc558834c, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+
+static void *proc(const char *dll, const char *fn)
+{
+    void *p = (void *)GetProcAddress(LoadLibraryA(dll), fn);
+    if (!p) { printf("no %s!%s\n", dll, fn); exit(3); }
+    return p;
+}
+
+/* ---- files ---- */
+static WCHAR g_dir[MAX_PATH], g_full[MAX_PATH];
+static BYTE *slurp(const WCHAR *p, DWORD *n)
+{
+    HANDLE h = CreateFileW(p, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    *n = 0;
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD sz = GetFileSize(h, NULL);
+    BYTE *b = calloc(1, sz + 1);
+    if (!ReadFile(h, b, sz, n, NULL)) *n = 0;
+    CloseHandle(h);
+    return b;
+}
+static BOOL put(const WCHAR *p, const void *d, DWORD n)
+{
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w = 0;
+    BOOL ok = h != INVALID_HANDLE_VALUE && WriteFile(h, d, n, &w, NULL) && w == n;
+    CloseHandle(h);
+    return ok;
+}
+static BOOL holds(const WCHAR *p, const void *d, DWORD n)
+{
+    DWORD got; BYTE *b = slurp(p, &got);
+    BOOL same = b && got == n && !memcmp(b, d, n);
+    free(b);
+    return same;
+}
+static HANDLE g_filler;
+static void fill_disk(void)
+{
+    static char z[65536];
+    WCHAR p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\filler", g_full);
+    memset(z, 'f', sizeof z);
+    g_filler = CreateFileW(p, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    for (DWORD n = sizeof z, w; n; n = n > 512 ? 512 : 0) while (WriteFile(g_filler, z, n, &w, NULL) && w == n) {}
+}
+static void free_disk(void) { CloseHandle(g_filler); }
+
+/* ---- the savers: TRUE when the API reported success ---- */
+static DWORD g_err;   /* the error it reported */
+static BOOL hres(HRESULT hr) { g_err = (DWORD)hr; return SUCCEEDED(hr); }
+static BOOL gle(BOOL ok) { g_err = ok ? 0 : GetLastError(); return ok; }
+
+static IXMLDOMDocument *g_dom;
+static BOOL save_xml(const WCHAR *path)
+{
+    VARIANT v; VARIANT_BOOL ok = 0;
+    if (!g_dom) {
+        CHECK(CoCreateInstance(&CLSID_DOM60, NULL, CLSCTX_INPROC_SERVER, &IID_DOM, (void **)&g_dom) == S_OK, "DOMDocument");
+        static WCHAR x[40100] = L"<r>";
+        for (int i = 3; i < 40000; i++) x[i] = 'a' + i % 26;
+        wcscpy(x + 40000, L"</r>");
+        BSTR b = SysAllocString(x);
+        CHECK(IXMLDOMDocument_loadXML(g_dom, b, &ok) == S_OK && ok, "loadXML");
+        SysFreeString(b);
+    }
+    v.vt = VT_BSTR; v.bstrVal = SysAllocString(path);
+    HRESULT hr = IXMLDOMDocument_save(g_dom, v);
+    SysFreeString(v.bstrVal);
+    return hres(hr);
+}
+static BOOL save_picture(const WCHAR *path)
+{
+    static BYTE bmp[54 + 100 * 300];
+    IStream *s = NULL; IPicture *pic = NULL; IDispatch *d = NULL;
+    memcpy(bmp, "BM", 2);
+    *(DWORD *)(bmp + 2) = sizeof bmp; *(DWORD *)(bmp + 10) = 54; *(DWORD *)(bmp + 14) = 40;
+    *(LONG *)(bmp + 18) = 100; *(LONG *)(bmp + 22) = 100; *(WORD *)(bmp + 26) = 1; *(WORD *)(bmp + 28) = 24;
+    CreateStreamOnHGlobal(NULL, TRUE, &s);
+    IStream_Write(s, bmp, sizeof bmp, NULL);
+    LARGE_INTEGER z = { { 0 } }; IStream_Seek(s, z, 0, NULL);
+    CHECK(OleLoadPicture(s, sizeof bmp, FALSE, &IID_IPicture, (void **)&pic) == S_OK, "OleLoadPicture");
+    IPicture_QueryInterface(pic, &IID_IDispatch, (void **)&d);
+    BSTR b = SysAllocString(path);
+    HRESULT hr = OleSavePictureFile(d, b);
+    SysFreeString(b); IDispatch_Release(d); IPicture_Release(pic); IStream_Release(s);
+    return hres(hr);
+}
+static BOOL save_typelib(const WCHAR *path)
+{
+    ICreateTypeLib2 *l = NULL;
+    CHECK(CreateTypeLib2(sizeof(void *) == 8 ? SYS_WIN64 : SYS_WIN32, path, &l) == S_OK, "CreateTypeLib2");
+    for (int i = 0; i < 100; i++) {
+        WCHAR n[80]; ICreateTypeInfo *ti = NULL;
+        swprintf(n, 80, L"AnInterfaceWithALongNameSoThatTheFileNeedsMorePages%d", i);
+        CHECK(ICreateTypeLib2_CreateTypeInfo(l, n, TKIND_INTERFACE, &ti) == S_OK, "CreateTypeInfo");
+        if (ti) ICreateTypeInfo_Release(ti);
+    }
+    HRESULT hr = ICreateTypeLib2_SaveAllChanges(l);
+    ICreateTypeLib2_Release(l);
+    return hres(hr);
+}
+static BOOL save_bcp(const WCHAR *path)
+{
+    HANDLE db = (HANDLE)(uintptr_t)0x14400001;
+    INT (WINAPI *init)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, INT) = proc("odbcbcp", "bcp_initW");
+    INT (WINAPI *cols)(HANDLE, INT) = proc("odbcbcp", "bcp_columns");
+    INT (WINAPI *wr)(HANDLE, const WCHAR *) = proc("odbcbcp", "bcp_writefmtW");
+    CHECK(init(db, L"dbo.T", NULL, NULL, 1) == 1 && cols(db, 2000) == 1, "bcp_init");
+    return gle(wr(db, path) == 1);
+}
+static BOOL save_blob(const WCHAR *path)
+{
+    DWORD (WINAPI *create)(void **) = proc("npptools", "CreateBlob");
+    DWORD (WINAPI *set)(void *, const char *, const char *, const char *, const char *) = proc("npptools", "SetStringInBlob");
+    DWORD (WINAPI *wr)(void *, const char *) = proc("npptools", "WriteBlobToFile");
+    void *b = NULL; char a[MAX_PATH], n[16];
+    CHECK(create(&b) == 0, "CreateBlob");
+    for (int i = 0; i < 400; i++) { sprintf(n, "Name%d", i); set(b, "NPP", "Config", n, "a value of some length for the file"); }
+    WideCharToMultiByte(CP_ACP, 0, path, -1, a, MAX_PATH, NULL, NULL);
+    return hres(wr(b, a) ? E_FAIL : S_OK);
+}
+static BOOL save_blob_text(const WCHAR *path)
+{
+    DWORD (WINAPI *create)(void **) = proc("npptools", "CreateBlob");
+    DWORD (WINAPI *set)(void *, const char *, const char *, const char *, const char *) = proc("npptools", "SetStringInBlob");
+    DWORD (WINAPI *wr)(void *, const char *) = proc("npptools", "WriteCrackedBlobToFile");
+    void *b = NULL; char a[MAX_PATH], n[16];
+    CHECK(create(&b) == 0, "CreateBlob");
+    for (int i = 0; i < 400; i++) { sprintf(n, "Name%d", i); set(b, "NPP", "Config", n, "a value of some length for the file"); }
+    WideCharToMultiByte(CP_ACP, 0, path, -1, a, MAX_PATH, NULL, NULL);
+    return hres(wr(b, a) ? E_FAIL : S_OK);
+}
+static BOOL save_emf(const WCHAR *path)
+{
+    HDC dc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    for (int i = 0; i < 1500; i++) LineTo(dc, i, i * 7 % 100);
+    HENHMETAFILE m = CloseEnhMetaFile(dc);
+    HENHMETAFILE c = CopyEnhMetaFileW(m, path);
+    BOOL ok = gle(c != NULL);
+    if (c) DeleteEnhMetaFile(c);
+    DeleteEnhMetaFile(m);
+    return ok;
+}
+static BOOL save_mesh(const WCHAR *path)
+{
+    HRESULT (WINAPI *create)(IDirect3DRM **) = proc("d3drm", "Direct3DRMCreate");
+    IDirect3DRM *d = NULL; IDirect3DRMMeshBuilder *mb = NULL; char a[MAX_PATH];
+    CHECK(create(&d) == 0 && IDirect3DRM_CreateMeshBuilder(d, &mb) == 0, "CreateMeshBuilder");
+    WideCharToMultiByte(CP_ACP, 0, path, -1, a, MAX_PATH, NULL, NULL);
+    HRESULT hr = IDirect3DRMMeshBuilder_Save(mb, a, D3DRMXOF_TEXT, D3DRMXOFSAVE_ALL);
+    IDirect3DRMMeshBuilder_Release(mb); IDirect3DRM_Release(d);
+    return hres(hr);
+}
+static BOOL save_dx8_mesh(const WCHAR *path)
+{
+    void **o = NULL; IUnknown *box = NULL;
+    CHECK(CoCreateInstance(&CLSID_DX8, NULL, CLSCTX_INPROC_SERVER, &IID_DX8, (void **)&o) == S_OK, "D3DX8");
+    void **v = *(void ***)o;
+    ((HRESULT (WINAPI *)(void *, IUnknown *, float, float, float, IUnknown **, IUnknown **))v[63])(o, NULL, 1, 1, 1, NULL, &box);
+    BSTR b = SysAllocString(path);
+    HRESULT hr = ((HRESULT (WINAPI *)(void *, BSTR, IUnknown *, void *, void *, LONG, LONG))v[47])(o, b, box, NULL, NULL, 0, 0);
+    SysFreeString(b);
+    IUnknown_Release(box); IUnknown_Release((IUnknown *)o);
+    return hres(hr);
+}
+static BOOL save_mime(const WCHAR *path)
+{
+    void **o = NULL; IStream *s = NULL; char a[MAX_PATH];
+    CHECK(CoCreateInstance(&CLSID_MBody, NULL, CLSCTX_INPROC_SERVER, &IID_MBody, (void **)&o) == S_OK, "IMimeBody");
+    void **v = *(void ***)o;
+    CreateStreamOnHGlobal(NULL, TRUE, &s);
+    for (int i = 0; i < 500; i++) IStream_Write(s, "a line of the body of this message, plain text\r\n", 48, NULL);
+    LARGE_INTEGER z = { { 0 } }; IStream_Seek(s, z, 0, NULL);
+    CHECK(((HRESULT (WINAPI *)(void *, DWORD, LPCSTR, LPCSTR, const GUID *, void *))v[37])(o, 4, "text", "plain", &IID_IStream, s) == S_OK, "SetData");
+    WideCharToMultiByte(CP_ACP, 0, path, -1, a, MAX_PATH, NULL, NULL);
+    HRESULT hr = ((HRESULT (WINAPI *)(void *, DWORD, LPCSTR))v[41])(o, 4, a);
+    IUnknown_Release((IUnknown *)o); IStream_Release(s);
+    return hres(hr);
+}
+static BOOL save_cert(const WCHAR *path)
+{
+    struct { DWORD size; LPCWSTR file; DWORD choice; PCCERT_CONTEXT cert; DWORD n; HCERTSTORE *st; } ei;
+    struct { DWORD size, fmt; BOOL chain, keys; LPCWSTR pw; BOOL strong; } ci;
+    BOOL (WINAPI *ex)(DWORD, HWND, LPCWSTR, const void *, void *) = proc("cryptui", "CryptUIWizExport");
+    static PCCERT_CONTEXT c;
+    if (!c) {
+        BYTE nb[256]; DWORD nl = sizeof nb;
+        CertStrToNameA(X509_ASN_ENCODING, "CN=TitaniaFileSaves", CERT_X500_NAME_STR, NULL, nb, &nl, NULL);
+        CERT_NAME_BLOB subj = { nl, nb };
+        c = CertCreateSelfSignCertificate(0, &subj, 0, NULL, NULL, NULL, NULL, NULL);
+        CHECK(c != NULL, "certificate");
+    }
+    memset(&ei, 0, sizeof ei); memset(&ci, 0, sizeof ci);
+    ei.size = sizeof ei; ei.file = path; ei.choice = 1; ei.cert = c;
+    ci.size = sizeof ci; ci.fmt = 1;
+    return gle(ex(1, NULL, NULL, &ei, &ci));
+}
+static BOOL save_filelog(const WCHAR *path)
+{
+    HANDLE (WINAPI *open)(LPCWSTR, DWORD) = proc("setupapi", "SetupInitializeFileLogW");
+    BOOL (WINAPI *log)(HANDLE, LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPCWSTR, LPCWSTR, LPCWSTR, DWORD) = proc("setupapi", "SetupLogFileW");
+    BOOL (WINAPI *end)(HANDLE) = proc("setupapi", "SetupTerminateFileLog");
+    HANDLE h = open(path, 2 /* SPFILELOG_FORCENEW */);
+    if (!gle(h != INVALID_HANDLE_VALUE)) return FALSE;
+    BOOL ok = gle(log(h, L"Sec", L"a.dll", L"C:\\a.dll", 1, NULL, NULL, NULL, 0));
+    end(h);
+    return ok;
+}
+static BOOL save_efs(const WCHAR *path)   /* path: <folder>\desktop.ini */
+{
+    BOOL (WINAPI *dis)(LPCWSTR, BOOL) = proc("advapi32", "EncryptionDisable");
+    WCHAR d[MAX_PATH]; wcscpy(d, path); *wcsrchr(d, '\\') = 0;
+    return gle(dis(d, TRUE));
+}
+static BOOL save_symbols(const WCHAR *path)   /* path: <folder>\saves.dbg */
+{
+    BOOL (WINAPI *split)(LPSTR, LPCSTR, LPSTR, ULONG) = proc("imagehlp", "SplitSymbols");
+    char self[MAX_PATH], img[MAX_PATH], dir[MAX_PATH], out[MAX_PATH] = "";
+    WideCharToMultiByte(CP_ACP, 0, path, -1, dir, MAX_PATH, NULL, NULL); *strrchr(dir, '\\') = 0;
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(img, sizeof img, "%s\\saves.exe", dir);
+    CHECK(CopyFileA(self, img, FALSE), "copy of the image");
+    BOOL ok = gle(split(img, dir, out, 0));
+    DeleteFileA(img);
+    return ok;
+}
+static BOOL save_ini(const WCHAR *path)
+{
+    static WCHAR v[6000];
+    for (int i = 0; i < 5999; i++) v[i] = 'a' + i % 26;
+    return gle(WritePrivateProfileStringW(L"s", L"k", v, path));
+}
+
+static const struct saver { const char *name; const WCHAR *file; BOOL (*save)(const WCHAR *); BOOL full; } g_savers[] = {
+    { "IXMLDOMDocument::save", L"doc.xml", save_xml, TRUE },
+    { "OleSavePictureFile", L"pic.bmp", save_picture, TRUE },
+    { "ICreateTypeLib2::SaveAllChanges", L"lib.tlb", save_typelib, TRUE },
+    { "bcp_writefmtW", L"bcp.fmt", save_bcp, TRUE },
+    { "WriteBlobToFile", L"blob.bin", save_blob, TRUE },
+    { "WriteCrackedBlobToFile", L"blob.txt", save_blob_text, TRUE },
+    { "CopyEnhMetaFileW", L"m.emf", save_emf, TRUE },
+    { "IMimeBody::SaveToFile", L"body.txt", save_mime, TRUE },
+    { "WritePrivateProfileStringW", L"p.ini", save_ini, TRUE },
+    { "IDirect3DRMMeshBuilder::Save", L"mesh.x", save_mesh },
+    { "ID3DX8::SaveMeshToX", L"mesh8.x", save_dx8_mesh },
+    { "CryptUIWizExport", L"c.cer", save_cert },
+    { "SetupInitializeFileLogW", L"file.log", save_filelog },
+    { "EncryptionDisable", L"desktop.ini", save_efs },
+    { "SplitSymbols", L"saves.dbg", save_symbols },
+};
+#define NSAVERS (sizeof g_savers / sizeof g_savers[0])
+static const char OLD[] = "[old]\r\nkeep=1\r\n";
+
+/* another handle keeps the file to itself: the save fails and changes nothing */
+static void test_held(void)
+{
+    for (size_t i = 0; i < NSAVERS; i++) {
+        const struct saver *s = &g_savers[i];
+        WCHAR p[MAX_PATH]; DWORD n = 0;
+        swprintf(p, MAX_PATH, L"%ls\\%ls", g_dir, s->file);
+        CHECK(put(p, OLD, sizeof OLD - 1), "%s: old file", s->name);
+        HANDLE h = CreateFileW(p, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        BOOL ok = s->save(p);
+        CloseHandle(h);
+        CHECK(!ok, "%s over a file held without sharing: success", s->name);
+        CHECK(holds(p, OLD, sizeof OLD - 1), "%s changed a file held without sharing", s->name);
+        CHECK(s->save(p), "%s: %#lx", s->name, (unsigned long)g_err);
+        BYTE *b = slurp(p, &n);
+        CHECK(b && n && !(n == sizeof OLD - 1 && !memcmp(b, OLD, n)), "%s: %lu bytes saved", s->name, (unsigned long)n);
+        /* saved again it is the same file: nothing of a longer old one is left */
+        BYTE *big = malloc(300000); memset(big, '\n', 300000);
+        if (s->save != save_ini && s->save != save_efs) {
+            DWORD n2 = 0; put(p, big, 300000);
+            CHECK(s->save(p), "%s over a longer file: %#lx", s->name, (unsigned long)g_err);
+            BYTE *b2 = slurp(p, &n2);
+            CHECK(n2 == n, "%s over a longer file: %lu bytes, not %lu", s->name, (unsigned long)n2, (unsigned long)n);
+            free(b2);
+        }
+        free(big); free(b);
+        DeleteFileW(p);
+    }
+    WCHAR p[MAX_PATH];   /* read-only */
+    swprintf(p, MAX_PATH, L"%ls\\ro.xml", g_dir);
+    put(p, OLD, sizeof OLD - 1); SetFileAttributesW(p, FILE_ATTRIBUTE_READONLY);
+    CHECK(!save_xml(p) && g_err == 0x80070005, "save over a read-only file: %#lx", (unsigned long)g_err);
+    CHECK(!WritePrivateProfileStringW(L"a", L"b", L"c", p) && GetLastError() == ERROR_ACCESS_DENIED, ".ini read-only");
+    CHECK(holds(p, OLD, sizeof OLD - 1), "a read-only file changed");
+    SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); DeleteFileW(p);
+}
+
+/* the file never gets short on the way to its new content (what a killed program would leave) */
+static volatile LONG g_stop, g_short, g_looks, g_least;
+static WCHAR g_watch[MAX_PATH];
+static DWORD WINAPI watcher(void *arg)
+{
+    while (!g_stop) {
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        if (GetFileAttributesExW(g_watch, GetFileExInfoStandard, &a)) { g_looks++; if ((LONG)a.nFileSizeLow < g_least) g_short++; }
+    }
+    return 0;
+}
+static NTSTATUS (WINAPI *p_bsd)(HANDLE, BOOLEAN, ULONG, void *, ULONG, ULONG *);
+static HANDLE g_bsd;
+static void save_boot(int i) { UCHAR v = (UCHAR)(i % 30 + 1); ULONG n; CHECK(p_bsd(g_bsd, FALSE, 3 /* the menu's timeout */, &v, 1, &n) == 0, "RtlGetSetBootStatusData"); }
+static void save_watched(int i) { CHECK(save_xml(g_watch), "save %d", i); }
+static void never_short(const char *what, void (*save)(int))
+{
+    WIN32_FILE_ATTRIBUTE_DATA a = { 0 };
+    save(0);
+    CHECK(GetFileAttributesExW(g_watch, GetFileExInfoStandard, &a) && a.nFileSizeLow, "%s: saved", what);
+    g_least = (LONG)a.nFileSizeLow; g_stop = g_short = g_looks = 0;
+    HANDLE t = CreateThread(NULL, 0, watcher, NULL, 0, NULL);
+    for (int i = 1; i < 300; i++) save(i);
+    g_stop = 1; WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(g_looks > 0 && !g_short, "%s: the file was cut during a save (%ld of %ld looks)", what, g_short, g_looks);
+}
+static void test_never_short(void)
+{
+    swprintf(g_watch, MAX_PATH, L"%ls\\watch.xml", g_dir);
+    never_short("IXMLDOMDocument::save", save_watched);
+    DeleteFileW(g_watch);
+    p_bsd = proc("ntdll", "RtlGetSetBootStatusData");
+    CHECK(((NTSTATUS (WINAPI *)(void *))proc("ntdll", "RtlCreateBootStatusDataFile"))(NULL) == 0 &&
+          ((NTSTATUS (WINAPI *)(HANDLE *))proc("ntdll", "RtlLockBootStatusData"))(&g_bsd) == 0, "boot status data");
+    wcscpy(g_watch, L"C:\\windows\\bootstat.dat");
+    never_short("bootstat.dat", save_boot);
+    ((NTSTATUS (WINAPI *)(HANDLE))proc("ntdll", "RtlUnlockBootStatusData"))(g_bsd);
+}
+
+/* ---- full disk ---- */
+static DWORD align4(DWORD n) { return (n + 3) & ~3u; }
+static void avi_frames(IAVIFile *f, IAVIStream *s, int from, int n)
+{
+    static BYTE px[64 * 64 * 3];
+    for (int i = from; i < from + n; i++) { memset(px, i + 1, sizeof px); AVIStreamWrite(s, i, 1, px, sizeof px, AVIIF_KEYFRAME, NULL, NULL); }
+}
+static HRESULT avi_make(const WCHAR *p, int frames, IAVIFile **out)
+{
+    HRESULT (WINAPI *open)(IAVIFile **, LPCWSTR, UINT, const CLSID *) = proc("avifil32", "AVIFileOpenW");
+    IAVIFile *f = NULL; IAVIStream *s = NULL;
+    HRESULT hr = open(&f, p, OF_CREATE | OF_WRITE, NULL);
+    if (hr) return hr;
+    AVISTREAMINFOW si; memset(&si, 0, sizeof si);
+    si.fccType = streamtypeVIDEO; si.dwScale = 1; si.dwRate = 25; si.dwSuggestedBufferSize = 64 * 64 * 3; si.rcFrame.right = si.rcFrame.bottom = 64;
+    BITMAPINFOHEADER bi = { sizeof bi, 64, 64, 1, 24, BI_RGB, 64 * 64 * 3 };
+    hr = AVIFileCreateStreamW(f, &s, &si);
+    if (!hr) hr = AVIStreamSetFormat(s, 0, &bi, sizeof bi);
+    if (!hr) avi_frames(f, s, 0, frames);
+    if (s) AVIStreamRelease(s);
+    if (out) *out = f; else AVIFileRelease(f);
+    return hr;
+}
+static DWORD cert_image(BYTE *pe, DWORD size)   /* the smallest PE32+ image ImageAddCertificate takes */
+{
+    memset(pe, 0, size);
+    memcpy(pe, "MZ", 2); pe[0x3c] = 0x80; memcpy(pe + 0x80, "PE", 2);
+    *(WORD *)(pe + 0x84) = 0x8664; *(WORD *)(pe + 0x86) = 1; *(WORD *)(pe + 0x94) = 0xf0; *(WORD *)(pe + 0x96) = 0x22;
+    *(WORD *)(pe + 0x98) = 0x20b; *(DWORD *)(pe + 0x98 + 56) = 0x2000; *(DWORD *)(pe + 0x98 + 60) = 0x200;
+    *(DWORD *)(pe + 0x98 + 64) = 0xDEADBEEF; *(WORD *)(pe + 0x98 + 68) = 3; *(DWORD *)(pe + 0x98 + 108) = 16;
+    memcpy(pe + 0x188, ".text", 5);
+    *(DWORD *)(pe + 0x188 + 8) = 0x200; *(DWORD *)(pe + 0x188 + 12) = 0x1000; *(DWORD *)(pe + 0x188 + 16) = 0x200; *(DWORD *)(pe + 0x188 + 20) = 0x200;
+    return size;
+}
+static HANDLE open_profile(const WCHAR *p, DWORD create)
+{
+    struct { DWORD type; void *data; DWORD cb; } pr = { 1 /* PROFILE_FILENAME */, (void *)p, (DWORD)(wcslen(p) + 1) * 2 };
+    HANDLE (WINAPI *open)(void *, DWORD, DWORD, DWORD) = proc("mscms", "OpenColorProfileW");
+    return open(&pr, 2 /* PROFILE_READWRITE */, 1, create);
+}
+static BOOL close_profile(HANDLE h) { return ((BOOL (WINAPI *)(HANDLE))proc("mscms", "CloseColorProfile"))(h); }
+/* IWMReaderAdvanced2::SaveFileAs: a copy of the file a reader has open */
+typedef struct { const void *const *v; HANDLE opened; } WmCb;
+static HRESULT WINAPI wm_qi(WmCb *c, REFIID r, void **o) { *o = c; return S_OK; }
+static ULONG WINAPI wm_ref(WmCb *c) { return 2; }
+static HRESULT WINAPI wm_status(WmCb *c, int st, HRESULT hr, int type, BYTE *v, void *ctx) { if (st == 1 /* WMT_OPENED */) SetEvent(c->opened); return S_OK; }
+static HRESULT WINAPI wm_sample(WmCb *c, DWORD n, ULONGLONG t, ULONGLONG d, DWORD f, IUnknown *s, void *ctx) { return S_OK; }
+DEFINE_GUID(IID_WmAdv2, 0xae14a945, 0xb90c, 0x4d0d, 0x91, 0x27, 0x80, 0xd6, 0x65, 0xf7, 0xd7, 0x3e);
+static void test_full_wm(void)
+{
+    static const void *const vt[] = { wm_qi, wm_ref, wm_ref, wm_status, wm_sample };
+    static BYTE wav[44 + 40000]; WCHAR in[MAX_PATH], out[MAX_PATH];
+    WmCb cb = { vt, CreateEventW(NULL, TRUE, FALSE, NULL) };
+    void **r = NULL, **a = NULL;
+    memcpy(wav, "RIFF", 4); *(DWORD *)(wav + 4) = sizeof wav - 8; memcpy(wav + 8, "WAVEfmt ", 8); *(DWORD *)(wav + 16) = 16;
+    *(WORD *)(wav + 20) = 1; *(WORD *)(wav + 22) = 1; *(DWORD *)(wav + 24) = 8000; *(DWORD *)(wav + 28) = 16000; *(WORD *)(wav + 32) = 2;
+    *(WORD *)(wav + 34) = 16; memcpy(wav + 36, "data", 4); *(DWORD *)(wav + 40) = 40000;
+    swprintf(in, MAX_PATH, L"%ls\\in.wav", g_dir); swprintf(out, MAX_PATH, L"%ls\\out.wav", g_full);
+    CHECK(put(in, wav, sizeof wav) && put(out, OLD, sizeof OLD - 1), "wav files");
+    CHECK(((HRESULT (WINAPI *)(void *, DWORD, void **))proc("wmvcore", "WMCreateReader"))(NULL, 0, (void **)&r) == S_OK, "WMCreateReader");
+    if (!r) return;
+    void **v = *(void ***)r;
+    CHECK(((HRESULT (WINAPI *)(void *, LPCWSTR, void *, void *))v[3])(r, in, &cb, NULL) == S_OK && WaitForSingleObject(cb.opened, 10000) == WAIT_OBJECT_0, "IWMReader::Open");
+    CHECK(IUnknown_QueryInterface((IUnknown *)r, &IID_WmAdv2, (void **)&a) == S_OK, "IWMReaderAdvanced2");
+    if (a) {
+        HRESULT (WINAPI *save)(void *, LPCWSTR) = (void *)(*(void ***)a)[28];
+        fill_disk();
+        HRESULT hr = save(a, out);
+        free_disk();
+        CHECK(FAILED(hr) && holds(out, OLD, sizeof OLD - 1), "SaveFileAs on a full disk: %#lx, or the old file is lost", (unsigned long)hr);
+        CHECK(save(a, out) == S_OK && holds(out, wav, sizeof wav), "SaveFileAs");
+        static BYTE big[60000];
+        put(out, big, sizeof big);
+        CHECK(save(a, out) == S_OK && holds(out, wav, sizeof wav), "SaveFileAs over a longer file");
+        IUnknown_Release((IUnknown *)a);
+    }
+    ((HRESULT (WINAPI *)(void *))v[4])(r);
+    IUnknown_Release((IUnknown *)r); DeleteFileW(in); DeleteFileW(out);
+}
+static void test_full(void)
+{
+    WCHAR p[MAX_PATH]; DWORD n = 0;
+    for (size_t i = 0; i < NSAVERS; i++) {
+        const struct saver *s = &g_savers[i];
+        if (!s->full) continue;
+        swprintf(p, MAX_PATH, L"%ls\\%ls", g_full, s->file);
+        DeleteFileW(p);
+        CHECK(s->save(p), "%s: %#lx", s->name, (unsigned long)g_err);
+        free(slurp(p, &n));
+        CHECK(n > 4096, "%s: %lu bytes fit into the old file's page", s->name, (unsigned long)n);
+        CHECK(put(p, OLD, sizeof OLD - 1), "%s: old file", s->name);
+        fill_disk();
+        BOOL ok = s->save(p);
+        free_disk();
+        CHECK(!ok, "%s on a full disk: success", s->name);
+        CHECK(holds(p, OLD, sizeof OLD - 1), "%s on a full disk: the old file is lost", s->name);
+        if (s->save == save_ini) CHECK(g_err == ERROR_DISK_FULL, "WritePrivateProfileStringW on a full disk: error %lu", (unsigned long)g_err);
+        CHECK(s->save(p), "%s with space again: %#lx", s->name, (unsigned long)g_err);
+        DeleteFileW(p);
+    }
+
+    /* a colour profile: written when it closes */
+    BOOL (WINAPI *setsize)(HANDLE, DWORD, DWORD) = proc("mscms", "SetColorProfileElementSize");
+    swprintf(p, MAX_PATH, L"%ls\\c.icm", g_full);
+    HANDLE h = open_profile(p, CREATE_NEW);
+    CHECK(h && close_profile(h), "new profile");
+    BYTE *b = slurp(p, &n);
+    h = open_profile(p, OPEN_EXISTING);
+    CHECK(h && setsize(h, 0x54657374, 60000), "SetColorProfileElementSize");
+    fill_disk();
+    BOOL ok = gle(close_profile(h));
+    free_disk();
+    CHECK(!ok && g_err == ERROR_DISK_FULL, "CloseColorProfile on a full disk: %d, error %lu", ok, (unsigned long)g_err);
+    CHECK(b && n && holds(p, b, n), "CloseColorProfile on a full disk: the old profile is lost");
+    free(b); DeleteFileW(p);
+
+    /* AVIFile: frames added to a file that is there, and IPersistFile::Save over another file */
+    HRESULT (WINAPI *aopen)(IAVIFile **, LPCWSTR, UINT, const CLSID *) = proc("avifil32", "AVIFileOpenW");
+    IAVIFile *f = NULL; IAVIStream *s = NULL; IPersistFile *pf = NULL;
+    AVIFileInit();
+    swprintf(p, MAX_PATH, L"%ls\\v.avi", g_full);
+    CHECK(avi_make(p, 3, NULL) == 0, "AVI file");
+    b = slurp(p, &n);
+    CHECK(n > 3 * 64 * 64 * 3, "AVI file of %lu bytes", (unsigned long)n);
+    CHECK(aopen(&f, p, OF_READWRITE, NULL) == 0 && AVIFileGetStream(f, &s, streamtypeVIDEO, 0) == 0, "AVIFileOpen OF_READWRITE");
+    if (s) { avi_frames(f, s, 3, 6); AVIStreamRelease(s); }
+    fill_disk();
+    if (f) AVIFileRelease(f);
+    free_disk();
+    CHECK(b && holds(p, b, n), "AVI frames added on a full disk: the old file is damaged");
+    free(b); DeleteFileW(p);
+    WCHAR src[MAX_PATH]; swprintf(src, MAX_PATH, L"%ls\\src.avi", g_dir);
+    f = NULL;
+    CHECK(avi_make(src, 3, &f) == 0, "AVI source");
+    if (f && f->lpVtbl->QueryInterface(f, &IID_IPersistFile, (void **)&pf) == S_OK) {
+        put(p, OLD, sizeof OLD - 1);
+        fill_disk();
+        HRESULT hr = IPersistFile_Save(pf, p, FALSE);
+        free_disk();
+        CHECK(FAILED(hr), "AVI IPersistFile::Save on a full disk: %#lx", (unsigned long)hr);
+        CHECK(holds(p, OLD, sizeof OLD - 1), "AVI IPersistFile::Save on a full disk: the old file is lost");
+        IPersistFile_Release(pf);
+    } else CHECK(0, "AVI IPersistFile");
+    if (f) AVIFileRelease(f);
+    AVIFileExit(); DeleteFileW(p); DeleteFileW(src);
+
+    /* a certificate added to an image */
+    BOOL (WINAPI *add)(HANDLE, void *, DWORD *) = proc("imagehlp", "ImageAddCertificate");
+    static BYTE pe[1024]; static struct { DWORD len; WORD rev, type; BYTE d[30000]; } cert;
+    DWORD idx = 0;
+    cert.len = align4(sizeof cert); cert.rev = 0x200; cert.type = 2; memset(cert.d, 0x5a, sizeof cert.d);
+    cert_image(pe, sizeof pe);
+    swprintf(p, MAX_PATH, L"%ls\\signed.exe", g_full);
+    put(p, pe, sizeof pe);
+    h = CreateFileW(p, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    fill_disk();
+    ok = gle(add(h, &cert, &idx));
+    free_disk();
+    CHECK(!ok && g_err == ERROR_DISK_FULL, "ImageAddCertificate on a full disk: %d, error %lu", ok, (unsigned long)g_err);
+    CHECK(gle(add(h, &cert, &idx)), "ImageAddCertificate with space again: %lu", (unsigned long)g_err);
+    CloseHandle(h);
+    cert_image(pe, sizeof pe); put(p, pe, sizeof pe);
+    h = CreateFileW(p, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    fill_disk(); add(h, &cert, &idx); free_disk();
+    CloseHandle(h);
+    CHECK(holds(p, pe, sizeof pe), "ImageAddCertificate on a full disk changed the image");
+    DeleteFileW(p);
+
+    /* the backup of an event log */
+    HANDLE ev = OpenEventLogW(NULL, L"Application"), src_h = RegisterEventSourceW(NULL, L"FileSaves");
+    LPCWSTR str = L"an event";
+    CHECK(ev && src_h && ReportEventW(src_h, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, &str, NULL), "ReportEvent");
+    swprintf(p, MAX_PATH, L"%ls\\app.evt", g_full);
+    fill_disk();
+    ok = gle(BackupEventLogW(ev, p));
+    free_disk();
+    CHECK(!ok && g_err == ERROR_DISK_FULL, "BackupEventLog on a full disk: %d, error %lu", ok, (unsigned long)g_err);
+    CHECK(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "BackupEventLog on a full disk left a half backup");
+    CHECK(gle(BackupEventLogW(ev, p)), "BackupEventLog with space again: %lu", (unsigned long)g_err);
+    DeregisterEventSource(src_h); CloseEventLog(ev); DeleteFileW(p);
+}
+
+/* ---- processes ---- */
+static HANDLE spawn(const WCHAR *args)
+{
+    WCHAR exe[MAX_PATH], cmd[2 * MAX_PATH + 64];
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, 2 * MAX_PATH + 64, L"\"%ls\" %ls", exe, args);
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess");
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static void finish(HANDLE p, const char *what)
+{
+    DWORD rc = 99;
+    CHECK(WaitForSingleObject(p, 60000) == WAIT_OBJECT_0 && GetExitCodeProcess(p, &rc) && rc == 0, "%s: exit code %lu", what, (unsigned long)rc);
+    CloseHandle(p);
+}
+#define KEYS 200
+static int child_keys(int me, const WCHAR *ini)
+{
+    HANDLE go = OpenEventW(SYNCHRONIZE, FALSE, L"FileSavesGo"), up = OpenSemaphoreW(SEMAPHORE_MODIFY_STATE, FALSE, L"FileSavesUp");
+    int bad = 0;
+    ReleaseSemaphore(up, 1, NULL);
+    WaitForSingleObject(go, 30000);
+    for (int i = 0; i < KEYS; i++) {
+        WCHAR k[32]; swprintf(k, 32, L"p%d_%d", me, i);
+        bad += !WritePrivateProfileStringW(L"s", k, k, ini);
+    }
+    return bad;
+}
+static void test_ini(void)
+{
+    WCHAR ini[MAX_PATH], a[MAX_PATH + 32], v[64];
+    swprintf(ini, MAX_PATH, L"%ls\\two.ini", g_dir);
+    CHECK(WritePrivateProfileStringW(L"first", L"keep", L"kept", ini), "first key");
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, L"FileSavesGo"), up = CreateSemaphoreW(NULL, 0, 2, L"FileSavesUp"), pr[2];
+    for (int i = 0; i < 2; i++) { swprintf(a, MAX_PATH + 32, L"keys %d \"%ls\"", i, ini); pr[i] = spawn(a); }
+    for (int i = 0; i < 2; i++) CHECK(WaitForSingleObject(up, 30000) == WAIT_OBJECT_0, "child %d", i);
+    SetEvent(go);
+    int lost_read = 0;   /* a reader meanwhile */
+    while (WaitForMultipleObjects(2, pr, TRUE, 0) == WAIT_TIMEOUT) {
+        GetPrivateProfileStringW(L"first", L"keep", L"", v, 64, ini);
+        lost_read += wcscmp(v, L"kept") != 0;
+    }
+    for (int i = 0; i < 2; i++) finish(pr[i], "keys");
+    CHECK(!lost_read, "%d reads during the writes did not find a key that is always there", lost_read);
+    int lost = 0;
+    for (int m = 0; m < 2; m++) for (int i = 0; i < KEYS; i++) {
+        WCHAR k[32]; swprintf(k, 32, L"p%d_%d", m, i);
+        GetPrivateProfileStringW(L"s", k, L"", v, 64, ini);
+        lost += wcscmp(v, k) != 0;
+    }
+    CHECK(!lost, "two processes writing one .ini: %d of %d keys lost", lost, 2 * KEYS);
+    CloseHandle(go); CloseHandle(up); DeleteFileW(ini);
+
+    /* a range another handle locked: the content cannot be read, so it must not be written either */
+    static char big[20000]; DWORD n = 0;
+    n = (DWORD)sprintf(big, "[s]\r\n");
+    while (n < 19000) n += (DWORD)sprintf(big + n, "key%lu=value\r\n", (unsigned long)n);
+    CHECK(put(ini, big, n), "a big .ini");
+    HANDLE h = CreateFileW(ini, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(LockFile(h, 15000, 0, 100, 0), "LockFile");
+    BOOL ok = WritePrivateProfileStringW(L"s", L"new", L"1", ini);
+    UnlockFile(h, 15000, 0, 100, 0); CloseHandle(h);
+    CHECK(!ok, "WritePrivateProfileString with a range of the file locked: success");
+    CHECK(holds(ini, big, n), "WritePrivateProfileString with a range of the file locked: content lost");
+    DeleteFileW(ini);
+
+    /* same size, same write time (SetFileTime): still the new value */
+    put(ini, "[s]\r\nk=1\r\n", 10);
+    FILETIME c, ac, w;
+    h = CreateFileW(ini, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(GetFileTime(h, &c, &ac, &w) && SetFileTime(h, NULL, NULL, &w), "SetFileTime");   /* (a multiple of 100 ns) */
+    CloseHandle(h);
+    Sleep(60);   /* (old enough to be remembered) */
+    GetPrivateProfileStringW(L"s", L"k", L"", v, 64, ini);
+    CHECK(!wcscmp(v, L"1"), "first value");
+    h = CreateFileW(ini, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    SetFilePointer(h, 7, NULL, FILE_BEGIN);
+    CHECK(WriteFile(h, "2", 1, &n, NULL) && SetFileTime(h, NULL, NULL, &w), "second value");
+    CloseHandle(h);
+    GetPrivateProfileStringW(L"s", L"k", L"", v, 64, ini);
+    CHECK(!wcscmp(v, L"2"), "a changed .ini with its old write time: old value %ls", v);
+    DeleteFileW(ini);
+}
+
+/* ---- the font in a stream and in a property bag ---- */
+typedef struct { IPropertyBag i; VARIANT v[8]; WCHAR n[8][24]; int count; } Bag;
+static HRESULT WINAPI bag_qi(IPropertyBag *b, REFIID r, void **o) { *o = b; return S_OK; }
+static ULONG WINAPI bag_ref(IPropertyBag *b) { return 2; }
+static HRESULT WINAPI bag_read(IPropertyBag *i, LPCOLESTR n, VARIANT *v, IErrorLog *l)
+{
+    Bag *b = (Bag *)i;
+    for (int k = 0; k < b->count; k++) if (!_wcsicmp(b->n[k], n)) return VariantCopy(v, &b->v[k]);
+    return E_INVALIDARG;
+}
+static HRESULT WINAPI bag_write(IPropertyBag *i, LPCOLESTR n, VARIANT *v)
+{
+    Bag *b = (Bag *)i;
+    if (b->count == 8) return E_FAIL;
+    wcscpy(b->n[b->count], n); VariantInit(&b->v[b->count]);
+    return VariantCopy(&b->v[b->count++], v);
+}
+static IPropertyBagVtbl bag_vt = { bag_qi, bag_ref, bag_ref, bag_read, bag_write };
+static IFont *new_font(const WCHAR *name, LONGLONG size, short weight, short charset, BOOL i, BOOL u, BOOL s)
+{
+    FONTDESC d = { sizeof d, (LPOLESTR)name, { .int64 = size }, weight, charset, i, u, s };
+    IFont *f = NULL;
+    CHECK(OleCreateFontIndirect(&d, &IID_IFont, (void **)&f) == S_OK, "OleCreateFontIndirect");
+    return f;
+}
+static void font_is(IFont *f, const char *what, const WCHAR *name, LONGLONG size, short weight, short charset, BOOL i, BOOL u, BOOL s)
+{
+    BSTR n = NULL; CY cy = { 0 }; short w = 0, c = 0; BOOL bi = 9, bu = 9, bs = 9;
+    IFont_get_Name(f, &n); IFont_get_Size(f, &cy); IFont_get_Weight(f, &w); IFont_get_Charset(f, &c);
+    IFont_get_Italic(f, &bi); IFont_get_Underline(f, &bu); IFont_get_Strikethrough(f, &bs);
+    CHECK(n && !wcscmp(n, name) && cy.int64 == size && w == weight && c == charset && bi == i && bu == u && bs == s,
+          "%s: %ls %ld %d %d %d%d%d", what, n, (long)cy.int64, w, c, bi, bu, bs);
+    SysFreeString(n);
+}
+static void test_font(void)
+{
+    static const BYTE want[] = { 1, 0xee, 0, 0x0a, 0xbc, 2, 0x84, 0xde, 1, 0, 5, 'A', 'r', 'i', 'a', 'l' };
+    LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER pos;
+    IFont *f = new_font(L"Arial", 122500, 700, 238, TRUE, FALSE, TRUE), *g = new_font(L"Tahoma", 80000, 400, 0, FALSE, TRUE, FALSE);
+    IPersistStream *p = NULL, *q = NULL; IStream *s = NULL; BYTE b[64]; ULONG n = 0;
+    CHECK(IFont_QueryInterface(f, &IID_IPersistStream, (void **)&p) == S_OK && IFont_QueryInterface(g, &IID_IPersistStream, (void **)&q) == S_OK, "IPersistStream");
+    CreateStreamOnHGlobal(NULL, TRUE, &s);
+    IStream_Write(s, "AB", 2, NULL);
+    CHECK(IPersistStream_Save(p, s, TRUE) == S_OK, "font Save");
+    IStream_Write(s, "Z", 1, NULL);
+    IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_Read(s, b, sizeof b, &n);
+    CHECK(n == 3 + sizeof want && !memcmp(b, "AB", 2) && !memcmp(b + 2, want, sizeof want) && b[2 + sizeof want] == 'Z', "font stream: %lu bytes", (unsigned long)n);
+    CHECK(IPersistStream_GetSizeMax(p, &pos) == S_OK && pos.QuadPart == sizeof want, "font GetSizeMax %lu", (unsigned long)pos.QuadPart);
+    z.QuadPart = 2; IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
+    CHECK(IPersistStream_Load(q, s) == S_OK, "font Load");
+    b[0] = 0; IStream_Read(s, b, 1, NULL);
+    CHECK(b[0] == 'Z', "after Load the stream is at the data behind the font");
+    font_is(g, "font from the stream", L"Arial", 122500, 700, 238, TRUE, FALSE, TRUE);
+    /* a stream cut short or of another version: an error, and the font stays */
+    IFont *k = new_font(L"Tahoma", 80000, 400, 0, FALSE, TRUE, FALSE); IPersistStream *r = NULL;
+    IFont_QueryInterface(k, &IID_IPersistStream, (void **)&r);
+    for (int i = 0; i < 2; i++) {
+        IStream *t = NULL; BYTE c[sizeof want]; LARGE_INTEGER o = { { 0 } };
+        memcpy(c, want, sizeof want); if (i) c[0] = 2;
+        CreateStreamOnHGlobal(NULL, TRUE, &t); IStream_Write(t, c, i ? sizeof c : sizeof c - 2, NULL); IStream_Seek(t, o, STREAM_SEEK_SET, NULL);
+        CHECK(FAILED(IPersistStream_Load(r, t)), "Load of a bad font stream %d", i);
+        IStream_Release(t);
+    }
+    font_is(k, "font after a failed Load", L"Tahoma", 80000, 400, 0, FALSE, TRUE, FALSE);
+    /* Save and Load through a property bag */
+    Bag bag; memset(&bag, 0, sizeof bag); bag.i.lpVtbl = &bag_vt;
+    IPersistPropertyBag *pb = NULL, *rb = NULL;
+    CHECK(IFont_QueryInterface(f, &IID_IPersistPropertyBag, (void **)&pb) == S_OK && IFont_QueryInterface(k, &IID_IPersistPropertyBag, (void **)&rb) == S_OK, "IPersistPropertyBag");
+    CHECK(IPersistPropertyBag_Save(pb, &bag.i, TRUE, TRUE) == S_OK && bag.count == 7, "font to a property bag: %d properties", bag.count);
+    CHECK(IPersistPropertyBag_Load(rb, &bag.i, NULL) == S_OK, "font from a property bag");
+    font_is(k, "font from the property bag", L"Arial", 122500, 700, 238, TRUE, FALSE, TRUE);
+    bag.count = 0;
+    CHECK(IPersistPropertyBag_Load(rb, &bag.i, NULL) == S_OK, "font from an empty property bag");
+    font_is(k, "font after an empty property bag", L"Arial", 122500, 700, 238, TRUE, FALSE, TRUE);
+    IPersistPropertyBag_Release(pb); IPersistPropertyBag_Release(rb);
+    IPersistStream_Release(p); IPersistStream_Release(q); IPersistStream_Release(r); IStream_Release(s);
+    IFont_Release(f); IFont_Release(g); IFont_Release(k);
+}
+
+/* ---- the WinINet cache index ---- */
+static BOOL cache_put(const WCHAR *url)
+{
+    WCHAR f[MAX_PATH]; FILETIME z = { 0 };
+    return CreateUrlCacheEntryW(url, 4, L"txt", f, 0) && put(f, "data", 4) && CommitUrlCacheEntryW(url, f, z, z, NORMAL_CACHE_ENTRY, NULL, 0, L"txt", NULL);
+}
+static BOOL cache_has(const WCHAR *url, WCHAR *file)
+{
+    union { INTERNET_CACHE_ENTRY_INFOW i; BYTE b[8192]; } u; DWORD n = sizeof u;
+    if (!GetUrlCacheEntryInfoW(url, &u.i, &n)) return FALSE;
+    if (file) wcscpy(file, u.i.lpszLocalFileName);
+    return TRUE;
+}
+#define URL(x) L"http://filesaves1440.test/" x
+static int child_cache(const WCHAR *what)
+{
+    if (!wcscmp(what, L"first")) {   /* knows the index of now; later adds one entry and removes another */
+        HANDLE go = OpenEventW(SYNCHRONIZE, FALSE, L"FileSavesCacheGo"), up = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"FileSavesCacheUp");
+        BOOL ok = cache_put(URL("gone")) && cache_put(URL("a0"));
+        SetEvent(up);
+        ok = WaitForSingleObject(go, 30000) == WAIT_OBJECT_0 && ok;
+        return !(cache_put(URL("a1")) && DeleteUrlCacheEntryW(URL("gone")) && ok);
+    }
+    if (!wcscmp(what, L"second")) return !cache_put(URL("b"));
+    if (!wcscmp(what, L"torn")) return !cache_put(URL("t"));
+    int bad = !cache_has(URL("a0"), NULL) | !cache_has(URL("a1"), NULL) << 1 | !cache_has(URL("b"), NULL) << 2 | cache_has(URL("gone"), NULL) << 3;
+    if (!wcscmp(what, L"look2")) bad |= !cache_has(URL("t"), NULL) << 4;
+    return bad;
+}
+static void test_cache(void)
+{
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, L"FileSavesCacheGo"), up = CreateEventW(NULL, TRUE, FALSE, L"FileSavesCacheUp");
+    HANDLE a = spawn(L"cache first");
+    CHECK(WaitForSingleObject(up, 30000) == WAIT_OBJECT_0, "first process");
+    finish(spawn(L"cache second"), "second process");
+    SetEvent(go);
+    finish(a, "first process");
+    finish(spawn(L"cache look"), "entries of two processes in the cache index (1 a0, 2 a1, 4 b lost, 8 removed one is back)");
+    /* a record its writer did not finish: only that one is lost */
+    WCHAR f[MAX_PATH]; DWORD n;
+    CHECK(cache_has(URL("a0"), f), "an entry's file");
+    for (WCHAR *b; (b = wcsrchr(f, '\\')) != NULL;) {   /* the folder above it that has the index */
+        wcscpy(b, L"\\index.dat");
+        if (GetFileAttributesW(f) != INVALID_FILE_ATTRIBUTES) break;
+        *b = 0;
+    }
+    HANDLE h = CreateFileW(f, FILE_APPEND_DATA, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "TTID\x40\0\0\0http://torn", 19, &n, NULL), "a torn record");
+    CloseHandle(h);
+    finish(spawn(L"cache torn"), "after the torn record");
+    finish(spawn(L"cache look2"), "entries behind a torn record (16)");
+    DeleteUrlCacheEntryW(URL("a0")); DeleteUrlCacheEntryW(URL("a1")); DeleteUrlCacheEntryW(URL("b")); DeleteUrlCacheEntryW(URL("t"));
+    CloseHandle(go); CloseHandle(up);
+}
+
+static void test_profiles(void)
+{
+    WCHAR p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\notes.icm", g_dir);
+    put(p, "notes", 5);
+    HANDLE h = open_profile(p, OPEN_ALWAYS);
+    if (h) close_profile(h);
+    CHECK(!h && holds(p, "notes", 5), "OpenColorProfile OPEN_ALWAYS on a file that is no profile replaced it");
+    h = open_profile(p, CREATE_NEW);
+    if (h) close_profile(h);
+    CHECK(!h && holds(p, "notes", 5), "OpenColorProfile CREATE_NEW replaced a file");
+    DeleteFileW(p);
+    /* InstallColorProfile over an installed one that another program keeps to itself */
+    BOOL (WINAPI *inst)(LPCWSTR, LPCWSTR) = proc("mscms", "InstallColorProfileW");
+    BOOL (WINAPI *cdir)(LPCWSTR, WCHAR *, DWORD *) = proc("mscms", "GetColorDirectoryW");
+    WCHAR d[MAX_PATH]; DWORD n = sizeof d, len = 0;
+    swprintf(p, MAX_PATH, L"%ls\\fs1440.icm", g_dir);
+    h = open_profile(p, CREATE_NEW);
+    CHECK(h && close_profile(h) && inst(NULL, p) && cdir(NULL, d, &n), "InstallColorProfile");
+    wcscat(d, L"\\fs1440.icm");
+    BYTE *b = slurp(d, &len);
+    CHECK(len > 128 && put(d, OLD, sizeof OLD - 1), "installed profile");
+    HANDLE k = CreateFileW(d, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    BOOL ok = gle(inst(NULL, p));
+    CloseHandle(k);
+    CHECK(!ok && holds(d, OLD, sizeof OLD - 1), "InstallColorProfile over a file held without sharing: %d", ok);
+    CHECK(inst(NULL, p) && holds(d, b, len), "InstallColorProfile again");
+    free(b); DeleteFileW(d); DeleteFileW(p);
+}
+
+static void bench(void)
+{
+    WCHAR ini[MAX_PATH], k[16], v[16]; LARGE_INTEGER f, a, b;
+    swprintf(ini, MAX_PATH, L"%ls\\bench.ini", g_dir);
+    QueryPerformanceFrequency(&f);
+    for (int pass = 0; pass < 2; pass++) {
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < 1000; i++) {
+            swprintf(k, 16, L"key%d", pass ? i % 200 : i); swprintf(v, 16, L"v%d", i);
+            WritePrivateProfileStringW(L"s", k, v, ini);
+        }
+        QueryPerformanceCounter(&b);
+        printf("1000 WritePrivateProfileString, %s: %.1f ms\n", pass ? "200 keys changed" : "1000 new keys", (double)(b.QuadPart - a.QuadPart) * 1000 / (double)f.QuadPart);
+    }
+    DeleteFileW(ini);
+}
+
+int main(void)
+{
+    int argc; WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc > 3 && !wcscmp(argv[1], L"keys")) return child_keys(_wtoi(argv[2]), argv[3]);
+    if (argc > 2 && !wcscmp(argv[1], L"cache")) return child_cache(argv[2]);
+    CoInitialize(NULL);
+    swprintf(g_dir, MAX_PATH, L"C:\\filesaves%lu", (unsigned long)GetCurrentProcessId());
+    CHECK(CreateDirectoryW(g_dir, NULL), "folder");
+    if (argc > 1 && !wcscmp(argv[1], L"bench")) bench();
+    else if (argc > 2 && !wcscmp(argv[1], L"full")) { wcscpy(g_full, argv[2]); test_full(); test_full_wm(); }
+    else {
+        test_font();
+        test_held();
+        test_never_short();
+        test_profiles();
+        test_ini();
+        test_cache();
+    }
+    RemoveDirectoryW(g_dir);
+    printf(g_fail ? "%d of %d checks failed\n" : "TEST_FILE_SAVES_1440 OK\n", g_fail, g_checks);
+    return g_fail != 0;
+}

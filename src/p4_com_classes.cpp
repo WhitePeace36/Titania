@@ -29,6 +29,7 @@
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -18764,12 +18765,8 @@ public:
             x += buf;
         }
         x += "}\r\n";
-        std::string u8 = tt_u16_to_utf8(fp);
-        char *up = tt_win_to_unix(u8.c_str());
-        if (!up) return E_FAIL;
-        bool ok = tt_write_regular_file(up, x.data(), x.size());
-        free(up);
-        return ok ? S_OK : (HRESULT)0x80070005u;
+        DWORD e = tt_save_file((const WCHAR *)fp.c_str(), x.data(), x.size());
+        return e ? (HRESULT)(0x80070000u | e) : S_OK;
     }
     HRESULT WINAPI LoadMeshFromXof(IUnknown *xof, LONG, IUnknown *, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **r) override
     {

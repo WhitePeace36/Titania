@@ -20,6 +20,7 @@
  */
 #include "gdi.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -1188,11 +1189,9 @@ HDC make_dc(gdi_mf *m, HDC ref = nullptr)
 bool write_file(const std::u16string &file, const bytes &d)
 {
     if (file.empty()) return true;
-    tt::U8 u((const WCHAR *)file.c_str());
-    char *p = tt_win_to_unix(u.c_str());
-    bool ok = p && tt_write_regular_file(p, d.data(), d.size());
-    free(p);
-    return ok;
+    DWORD e = tt_save_file((const WCHAR *)file.c_str(), d.data(), d.size());
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 bool read_file(const WCHAR *file, bytes *out)
 {

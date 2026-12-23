@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/k32_alloc.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "crypt_int.h"
 #include <cstdio>
 #include <cstdlib>
@@ -374,11 +375,9 @@ static bool write_host_file(const WCHAR *win_path, const BYTE *data, size_t len)
 {
     std::string u8;
     if (!read_wstr_utf8(win_path, u8)) return false;
-    char *up = tt_win_to_unix(u8.c_str());
-    if (!up) return false;
-    bool ok = tt_write_regular_file(up, data, len);
-    free(up);
-    return ok;
+    DWORD e = tt_save_file(u8.c_str(), data, len);
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 
 static bool copy_store_contents(void *src_store, void *dst_store)

@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/pe_view.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
@@ -894,6 +895,14 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     uint32_t new_sec_size = 0;
     uint64_t new_fsize = fsize;
     static const uint8_t zeros[8] = {};
+    /* the space first: a full disk then leaves the image as it was */
+    auto reserve = [&](uint64_t end) {
+        int e = tt_file_grow(fd, fsize, end);
+        if (!e) return true;
+        if (ftruncate(fd, (off_t)fsize) != 0) {}
+        tt_set_last_error(tt_errno_to_win(e));
+        return false;
+    };
 
     if (pe.sec_table_size == 0) {
         uint64_t pad_pre = (8u - (fsize & 7u)) & 7u;
@@ -902,6 +911,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
             write_off > UINT32_MAX ||
             padded_len > UINT32_MAX - write_off)
             return fail(ERROR_INVALID_DATA);
+        if (!reserve(write_off + padded_len)) return FALSE;
         if (pad_pre && !pwrite_exact(fd, fsize, zeros, (size_t)pad_pre))
             return fail(ERROR_ACCESS_DENIED);
         if (!pwrite_exact(fd, write_off, entry.data(), entry.size()))
@@ -920,6 +930,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
             !tt::checked_add<uint64_t>(pe.sec_table_size, pad_mid + padded_len, &total_sec) ||
             total_sec > UINT32_MAX)
             return fail(ERROR_INVALID_DATA);
+        if (!reserve(write_off + padded_len)) return FALSE;
         if (pad_mid && !pwrite_exact(fd, fsize, zeros, (size_t)pad_mid))
             return fail(ERROR_ACCESS_DENIED);
         if (!pwrite_exact(fd, write_off, entry.data(), entry.size()))
@@ -939,6 +950,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
             reloc_off > UINT32_MAX || total_sec > UINT32_MAX ||
             append_off > UINT32_MAX || padded_len > UINT32_MAX - append_off)
             return fail(ERROR_INVALID_DATA);
+        if (!reserve(append_off + padded_len)) return FALSE;
         if (pad_pre && !pwrite_exact(fd, fsize, zeros, (size_t)pad_pre))
             return fail(ERROR_ACCESS_DENIED);
         if (!copy_range_fd(fd, pe.sec_table_off, reloc_off, pe.sec_table_size))
@@ -2334,21 +2346,6 @@ static std::string replace_ext_dbg(const std::string &fname)
     return fname.substr(0, dot) + ".dbg";
 }
 
-static bool write_host_file_exact(const std::string &unix_path, const uint8_t *data, size_t len)
-{
-    int fd;
-    do { fd = open(unix_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ftruncate(fd, 0) != 0) {
-        close(fd);
-        return false;
-    }
-    bool ok = tt_write_all_fd(fd, data, len);
-    close(fd);
-    return ok;
-}
-
 static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, char *SymbolFilePath, ULONG Flags)
 {
     (void)SPLITSYM_REMOVE_PRIVATE_;
@@ -2478,10 +2475,8 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     for (const auto &d : dbg_dirs) append_raw(&d, sizeof d);
     for (const auto &pl : dbg_payloads) if (!pl.empty()) append_raw(pl.data(), pl.size());
 
-    char *unix_out = tt_win_to_unix(out_win.c_str());
-    bool wrote = unix_out && write_host_file_exact(unix_out, dbg_blob.data(), dbg_blob.size());
-    free(unix_out);
-    if (!wrote) return abort_unmod(ERROR_PATH_NOT_FOUND);
+    if (DWORD e = tt_save_file(out_win.c_str(), dbg_blob.data(), dbg_blob.size()))
+        return abort_unmod(e == ERROR_FILE_NOT_FOUND ? ERROR_PATH_NOT_FOUND : e);
 
     if (!(Flags & SPLITSYM_SYMBOLPATH_IS_SRC_)) {
         uint16_t chars = rd16(li.MappedAddress + pe.e_lfanew + 22u);

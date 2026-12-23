@@ -730,8 +730,14 @@ static BOOL write_backup_file(const LogFile &f, const char16_t *backup)
         d += k;
     }
     ok = ok && wf(b, &be, sizeof be, &w, NULL) && w == sizeof be;
+    DWORD e = tt_get_last_error();
     ch(b);
-    if (!ok) { tt_set_last_error(29 /* ERROR_WRITE_FAULT */); return FALSE; }
+    if (!ok) {   /* no half backup, which would also make the next try fail with ERROR_ALREADY_EXISTS */
+        static void *s_del;
+        ((BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_del, "kernel32", "DeleteFileW"))((const WCHAR *)backup);
+        tt_set_last_error(e == 112 /* ERROR_DISK_FULL */ ? e : 29 /* ERROR_WRITE_FAULT */);
+        return FALSE;
+    }
     return TRUE;
 }
 /* the backup is the log as a .evt of its own (header, the records, the end record); an existing file is not

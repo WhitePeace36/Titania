@@ -12,7 +12,9 @@
 #include "istream.h"
 #include "snap_enum.h"
 #include "util/dib.h"
+#include "util/file_save.h"
 #include "util/file_url.h"
+#include "util/str_conv.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -1057,6 +1059,11 @@ struct IPersistPropertyBag_ : tt::IUnknown {
     virtual HRESULT WINAPI Save(tt::IUnknown *pPropBag, BOOL fClearDirty, BOOL fSaveAllProperties) = 0;
 };
 
+struct IPropertyBag_font : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *name, VARIANT *v, tt::IUnknown *log) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *name, VARIANT *v) = 0;
+};
+
 struct ICreateTypeInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI SetGuid(const GUID &guid) = 0;
     virtual HRESULT WINAPI SetTypeFlags(UINT uTypeFlags) = 0;
@@ -1338,8 +1345,8 @@ struct OleFontPropBagTearOff final : IPersistPropertyBag_ {
         return S_OK;
     }
     HRESULT WINAPI InitNew() override { return S_OK; }
-    HRESULT WINAPI Load(tt::IUnknown *pPropBag, tt::IUnknown *) override { return pPropBag ? S_OK : E_POINTER; }
-    HRESULT WINAPI Save(tt::IUnknown *pPropBag, BOOL, BOOL) override { return pPropBag ? S_OK : E_POINTER; }
+    HRESULT WINAPI Load(tt::IUnknown *pPropBag, tt::IUnknown *pErrorLog) override;
+    HRESULT WINAPI Save(tt::IUnknown *pPropBag, BOOL, BOOL) override;
 };
 
 struct OleFontPersistTearOff final : IPersistStream_pic {
@@ -1354,14 +1361,10 @@ struct OleFontPersistTearOff final : IPersistStream_pic {
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
-    HRESULT WINAPI Load(IStream_ *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI Save(IStream_ *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
-    {
-        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
-        *pcbSize = 32;
-        return S_OK;
-    }
+    HRESULT WINAPI Load(IStream_ *pStm) override;
+    HRESULT WINAPI Save(IStream_ *pStm, BOOL) override;
+    HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override;
+    std::string bytes();
 };
 
 TT_GUID(IID_IConnectionPointContainer_, 0xB196B284, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
@@ -2545,6 +2548,112 @@ static HRESULT stream_read_exact(IStream_ *stm, uint8_t *dst, ULONG len)
     return S_OK;
 }
 
+static HRESULT stream_write_exact(IStream_ *stm, const void *src, ULONG len)
+{
+    ULONG put = 0;
+    HRESULT hr;
+    { tt::AppCall app; hr = stm->Write(src, len, &put); }
+    return hr < 0 ? hr : put == len ? S_OK : E_FAIL;
+}
+
+/* A font in a stream ([MS-OFORMS] StdFont; VB6, MFC and Delphi store it in the middle of a form's stream): version 1,
+ * charset (2 bytes), attributes (2 italic, 4 underline, 8 strikethrough), weight (2), size (4, 1/10000 point), the
+ * name's length (1) and the name in the ANSI code page */
+std::string OleFontPersistTearOff::bytes()
+{
+    tt::ScopedLock l(o->lock);
+    std::string name;
+    tt_u16_to_acp((const char16_t *)o->name.data(), o->name.size(), name);
+    if (name.size() > 255) name.resize(255);
+    uint8_t h[11] = { 1 };
+    uint32_t size = (uint32_t)o->size.int64;
+    memcpy(h + 1, &o->charset, 2);
+    h[3] = (uint8_t)((o->italic ? 2 : 0) | (o->underline ? 4 : 0) | (o->strikethrough ? 8 : 0));
+    memcpy(h + 4, &o->weight, 2);
+    memcpy(h + 6, &size, 4);
+    h[10] = (uint8_t)name.size();
+    return std::string((const char *)h, sizeof h) + name;
+}
+HRESULT WINAPI OleFontPersistTearOff::GetSizeMax(uint64_t *pcbSize)
+{
+    if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
+    *pcbSize = bytes().size();
+    return S_OK;
+}
+HRESULT WINAPI OleFontPersistTearOff::Save(IStream_ *pStm, BOOL)
+{
+    if (!pStm || !tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG;
+    std::string b = bytes();
+    return stream_write_exact(pStm, b.data(), (ULONG)b.size());
+}
+HRESULT WINAPI OleFontPersistTearOff::Load(IStream_ *pStm)
+{
+    if (!pStm || !tt_probe_com_iface(pStm, 4, true)) return E_INVALIDARG;
+    uint8_t h[11], name[255];
+    if (stream_read_exact(pStm, h, 1) < 0 || h[0] != 1 || stream_read_exact(pStm, h + 1, 10) < 0 ||
+        stream_read_exact(pStm, name, h[10]) < 0) return E_FAIL;
+    std::u16string w = tt_acp_to_u16((const char *)name, h[10]);
+    uint32_t size;
+    memcpy(&size, h + 6, 4);
+    tt::ScopedLock l(o->lock);
+    memcpy(&o->charset, h + 1, 2);
+    o->italic = !!(h[3] & 2); o->underline = !!(h[3] & 4); o->strikethrough = !!(h[3] & 8);
+    memcpy(&o->weight, h + 4, 2);
+    o->size.int64 = size;
+    o->name.assign((const WCHAR *)w.data(), w.size());
+    o->invalidate_hfont_locked();
+    return S_OK;
+}
+/* the same as named properties (a VB6 .frm: Name, Size, Charset, Weight, Underline, Italic, Strikethrough) */
+static const struct { const char16_t *name; VARTYPE vt; } font_props[7] = {
+    { u"Name", VT_BSTR }, { u"Size", VT_CY }, { u"Charset", VT_I2 }, { u"Weight", VT_I2 },
+    { u"Underline", VT_BOOL }, { u"Italic", VT_BOOL }, { u"Strikethrough", VT_BOOL } };
+HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown *pErrorLog)
+{
+    if (!pPropBag || !tt_probe_com_iface(pPropBag, 4, true)) return E_POINTER;
+    for (int i = 0; i < 7; i++) {
+        VARIANT v, t;
+        tt_VariantInit(&v); tt_VariantInit(&t);
+        HRESULT hr;
+        { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Read((const WCHAR *)font_props[i].name, &v, pErrorLog); }
+        if (hr == E_INVALIDARG) continue;   /* a property the bag does not have keeps its value */
+        if (hr >= 0) hr = tt_VariantChangeTypeEx(&t, &v, 0x0409, 0, font_props[i].vt);
+        if (hr >= 0) switch (i) {
+            case 0: hr = o->put_Name(t.bstrVal); break;
+            case 1: hr = o->put_Size(t.cyVal); break;
+            case 2: hr = o->put_Charset(t.iVal); break;
+            case 3: hr = o->put_Weight(t.iVal); break;
+            case 4: hr = o->put_Underline(t.boolVal); break;
+            case 5: hr = o->put_Italic(t.boolVal); break;
+            case 6: hr = o->put_Strikethrough(t.boolVal); break;
+        }
+        tt_VariantClear(&v); tt_VariantClear(&t);
+        if (hr < 0) return hr;
+    }
+    return S_OK;
+}
+HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
+{
+    if (!pPropBag || !tt_probe_com_iface(pPropBag, 5, true)) return E_POINTER;
+    VARIANT v[7];
+    for (int i = 0; i < 7; i++) { tt_VariantInit(&v[i]); v[i].vt = font_props[i].vt; }
+    HRESULT hr = S_OK;
+    {
+        tt::ScopedLock l(o->lock);
+        v[0].bstrVal = tt_SysAllocStringLen(o->name.data(), (UINT)o->name.size());
+        if (!v[0].bstrVal) hr = E_OUTOFMEMORY;
+        v[1].cyVal = o->size;
+        v[2].iVal = o->charset;
+        v[3].iVal = o->weight;
+        v[4].boolVal = o->underline ? -1 : 0;
+        v[5].boolVal = o->italic ? -1 : 0;
+        v[6].boolVal = o->strikethrough ? -1 : 0;
+    }
+    for (int i = 0; i < 7 && hr >= 0; i++) { tt::AppCall app; hr = ((tt_oleaut_com::IPropertyBag_font *)pPropBag)->Write((const WCHAR *)font_props[i].name, &v[i]); }
+    tt_VariantClear(&v[0]);
+    return hr < 0 ? hr : S_OK;
+}
+
 /* The bytes of a stored picture (IPicture's IPersistStream form, OleLoadPicture): any number of 8-byte "lt\0\0" + size
  * headers, then the picture (oleaut32:olepicture test_pic stacks up to eight headers). The last header's size replaces
  * lSize, and a size of 0 is the empty picture (S_OK, *total 0). lSize <= 0 without a header: to the end of the stream.
@@ -2630,14 +2739,13 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
     hr = o->SaveAsFile(mem, TRUE, &sz);
     if (hr < 0 || sz < 0 || (uint64_t)sz > (64u << 20)) { mem->Release(); return hr < 0 ? hr : E_FAIL; }
     uint32_t hdr[2] = { 0x0000746Cu, (uint32_t)sz };
-    ULONG w = 0;
-    { tt::AppCall app; hr = pStm->Write(hdr, 8, &w); }
+    hr = stream_write_exact(pStm, hdr, 8);
     if (hr >= 0 && sz > 0) {
         mem->Seek(0, 0, nullptr);
         uint8_t *buf = (uint8_t *)malloc((size_t)sz);
         if (!buf) { mem->Release(); return E_OUTOFMEMORY; }
         hr = stream_read_exact(mem, buf, (ULONG)sz);
-        if (hr >= 0) { tt::AppCall app; hr = pStm->Write(buf, (ULONG)sz, &w); }
+        if (hr >= 0) hr = stream_write_exact(pStm, buf, (ULONG)sz);
         free(buf);
     }
     mem->Release();
@@ -2882,17 +2990,9 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
     }
     stm->Release();
 
-    char *u = tt_w2u(bstrFileName, -1);
-    char *unix_p = u ? tt_win_to_unix(u) : nullptr;
-    free(u);
-    if (!unix_p) { free(buf); return E_FAIL; }
-    FILE *fp = fopen(unix_p, "wbe");
-    free(unix_p);
-    if (!fp) { free(buf); return E_FAIL; }
-    bool ok = (got == 0) || (fwrite(buf, 1, got, fp) == got);
+    DWORD e = tt_save_file(bstrFileName, buf, got);
     free(buf);
-    fclose(fp);
-    return ok ? S_OK : E_FAIL;
+    return e ? E_FAIL : S_OK;
 }
 
 static WINAPI HANDLE tt_OleIconToCursor(HANDLE hinstExe, HANDLE hIcon)
@@ -5003,16 +5103,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
 
         if (tt_typelib_disk_path_loaded(file_path.c_str()))
             return (HRESULT)0x80070005; /* E_ACCESSDENIED */
-        char *u = tt_w2u(file_path.c_str(), -1);
-        char *unix_p = u ? tt_win_to_unix(u) : nullptr;
-        free(u);
-        if (!unix_p) return (HRESULT)0x80028CA2; /* TYPE_E_IOERROR */
-        FILE *fp = fopen(unix_p, "wbe");
-        free(unix_p);
-        if (!fp) return (HRESULT)0x80028029;
-        bool ok = fwrite(out.data(), 1, out.size(), fp) == out.size();
-        fclose(fp);
-        return ok ? S_OK : (HRESULT)0x80028029;
+        return tt_save_file(file_path.c_str(), out.data(), out.size()) ? (HRESULT)0x80028CA2 /* TYPE_E_IOERROR (documented) */ : S_OK;
     }
 };
 

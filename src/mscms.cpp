@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/file_save.h"
 #include "util/k32_alloc.h"
 #include "com.h"
 #include <sys/stat.h>
@@ -255,6 +256,7 @@ struct ProfileObj {
     DWORD access = PROFILE_READ_;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::string unix_path;
+    std::u16string win_path;
     bool dirty = false;
     std::vector<BYTE> data;
     ~ProfileObj() { tt::kill_magic(magic); pthread_mutex_destroy(&mu); }
@@ -356,8 +358,7 @@ bool write_file_raw(const char *path, const std::vector<BYTE> &data)
     FILE *f = fopen(path, "wbe");
     if (!f) return false;
     bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
-    fclose(f);
-    return ok;
+    return !fclose(f) && ok;
 }
 
 void ensure_color_dir_exists(std::string &out_dir, bool create = true)
@@ -1390,13 +1391,18 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
         if (strstr(u.c_str(), SRGB_NAME)) free(srgb_path());
         char *path = tt_win_to_unix(u.c_str());
         bool ok = false;
+        DWORD werr = 0;
         if (path) {
+            struct stat est;
             p->unix_path = path;
+            p->win_path = name;
             ok = read_file_raw(path, p->data);
-            if (!ok && (create == 1 /* CREATE_NEW */ || create == 2 /* CREATE_ALWAYS */ || create == 4 /* OPEN_ALWAYS */)) {
+            /* only CREATE_ALWAYS replaces a file that is there (and no profile) */
+            if (!ok && (create == 2 /* CREATE_ALWAYS */ || ((create == 1 /* CREATE_NEW */ || create == 4 /* OPEN_ALWAYS */) && stat(path, &est)))) {
                 p->data = build_srgb_icc_profile();
                 p->dirty = true;
-                ok = write_file_raw(path, p->data);
+                werr = tt_save_file((const WCHAR *)name.c_str(), p->data.data(), p->data.size());
+                ok = !werr;
             }
             free(path);
         }
@@ -1410,6 +1416,7 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
                 struct stat st;
                 if (parent.empty() || stat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
                     err = ERROR_PATH_NOT_FOUND;
+                else if (werr) err = werr;
             }
             tt_set_last_error(err);
             return nullptr;
@@ -1452,17 +1459,18 @@ static WINAPI BOOL tt_CloseColorProfile(HANDLE h)
         g_live_profiles.erase(it);
     }
     std::vector<BYTE> flush_data;
-    std::string flush_path;
+    std::u16string flush_path;
     {
         tt::ScopedLock plk(p->mu);
         if (p->dirty && !p->unix_path.empty() && (p->access & PROFILE_READWRITE_)) {
             flush_data = p->data;
-            flush_path = p->unix_path;
+            flush_path = p->win_path;
             p->dirty = false;
         }
     }
-    if (!flush_path.empty()) write_file_raw(flush_path.c_str(), flush_data);
-    return TRUE;
+    DWORD e = flush_path.empty() ? 0 : tt_save_file((const WCHAR *)flush_path.c_str(), flush_data.data(), flush_data.size());
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 
 static WINAPI BOOL tt_GetColorProfileFromHandle(HANDLE h, BYTE *buf, DWORD *size)
@@ -1857,9 +1865,9 @@ static WINAPI BOOL tt_InstallColorProfileW(LPCWSTR machine, LPCWSTR profile_name
     if (!ok) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     std::string dir;
     ensure_color_dir_exists(dir);
-    std::string dst = dir + "/" + basename_win(u.c_str());
-    if (!write_file_raw(dst.c_str(), data)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    return TRUE;
+    DWORD e = tt_save_file((COLOR_DIR "\\" + basename_win(u.c_str())).c_str(), data.data(), data.size());
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 
 static WINAPI BOOL tt_InstallColorProfileA(LPCSTR machine, LPCSTR profile_name)

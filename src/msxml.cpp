@@ -18,6 +18,7 @@
 #include "p2_web_ifaces.h"
 #include "util/base64.h"
 #include "util/com_alloc.h"
+#include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -709,7 +710,6 @@ std::string variant_string(const VARIANT &v)
     return s;
 }
 
-#define E_ACCESSDENIED_ ((HRESULT)0x80070005)
 HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
 {
     const VARIANT *cur = s;
@@ -8233,22 +8233,8 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
             LOCK;
             if (!save_bytes(&crlf)) return E_OUTOFMEMORY;
         }
-        char *u = tt_win_to_unix(utf8(dst.bstrVal).c_str());
-        int fd = u ? ::open(u, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0666) : -1;
-        free(u);
-        if (fd < 0) return E_ACCESSDENIED_;
-        struct stat st{};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return E_ACCESSDENIED_;
-        }
-        int fl = ::fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-        FILE *f = fdopen(fd, "wb");
-        if (!f) { ::close(fd); return E_ACCESSDENIED_; }
-        bool ok = fwrite(crlf.data(), 1, crlf.size(), f) == crlf.size();
-        fclose(f);
-        return ok ? S_OK : E_FAIL;
+        DWORD e = tt_save_file(dst.bstrVal, crlf.data(), crlf.size());
+        return e ? (HRESULT)(0x80070000u | e) : S_OK;   /* HRESULT_FROM_WIN32 */
     }
     if ((dst.vt == VT_UNKNOWN || dst.vt == VT_DISPATCH) && dst.punkVal) {
         if (!probe_com_slots3(dst.punkVal)) return E_INVALIDARG;
