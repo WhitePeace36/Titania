@@ -665,8 +665,14 @@ namespace {
 /* Deterministic mock quantum backend for TITANIA_TEST_HOOKS=1 + TITANIA_TEST_AUDIO_MOCK=<q>
  * (tests/audio.c "quantum"): emulates PwStream's lock-free ring, RT quantum consumer, and futex
  * wait_event()/wake() so AudioClient::run() and release_buffer() can be tested across arbitrary
- * PipeWire quanta (256/512/768/1024/2048) without depending on host PipeWire settings. */
+ * PipeWire quanta (256/512/768/1024/2048) without depending on host PipeWire settings.
+ * With the virtual clock (hook 0x30001) there is no consumer thread: quanta and wait_event()'s deadlines come at their time on
+ * a clock that only the test moves, and only while the stream's thread sleeps (virtual_step): the result does not depend on
+ * how late the host wakes a thread. */
+class MockAudioStream;
 struct MockAudioStats {
+    bool virt = false;
+    MockAudioStream *virt_stream = nullptr;
     uint32_t quantum = 1024;
     uint32_t early_first_ms = 0;
     uint64_t total_underrun = 0;
@@ -694,6 +700,12 @@ public:
     pthread_t th_;
     bool th_ok_ = false, quit_ = false, active_ = false;
     uint64_t start_gen_ = 0;
+    const bool virt_ = mock_audio.virt;
+    /* mu_, times in ns: the clock (starts an hour ahead: what the stopped stream waits for on the real clock never comes),
+     * the first quantum since the start, what the sleeping stream thread waits for */
+    int64_t vnow_ = 0, first_q_ = 0, wait_dl_ = 0;
+    uint64_t quanta_ = 0;
+    bool asleep_ = false;
 
     MockAudioStream(bool capture, const tt_audio_be::StreamFormat &f, uint32_t period, uint32_t q)
         : capture_(capture), block_(f.block), rate_(f.rate), period_(period), quantum_(q ? q : 1024),
@@ -710,6 +722,11 @@ public:
         __atomic_store_n(&mock_audio.last_writable, buffered_frames(period_), __ATOMIC_RELEASE);
         pthread_mutex_init(&mu_, nullptr);
         pthread_cond_init(&cv_, nullptr);
+        if (virt_) {
+            vnow_ = ((int64_t)tt_monotonic_100ns() + 3600 * 10000000LL) * 100;
+            mock_audio.virt_stream = this;
+            return;
+        }
         th_ok_ = !pthread_create(&th_, nullptr, [](void *p) -> void * { ((MockAudioStream *)p)->rt_loop(); return nullptr; }, this);
     }
     ~MockAudioStream()
@@ -721,6 +738,7 @@ public:
             pthread_mutex_unlock(&mu_);
             pthread_join(th_, nullptr);
         }
+        if (virt_) mock_audio.virt_stream = nullptr;
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
     }
@@ -736,10 +754,50 @@ public:
     }
     void notify_waiter(bool from_rt)
     {
+        if (virt_ && !from_rt) pthread_mutex_lock(&mu_);   /* (a quantum comes from virtual_step) */
         if (from_rt) __atomic_add_fetch(&rt_seq_, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&wake_seq_, 1, __ATOMIC_SEQ_CST);
+        if (virt_) {
+            asleep_ = false;
+            pthread_cond_broadcast(&cv_);
+            if (!from_rt) pthread_mutex_unlock(&mu_);
+            return;
+        }
         if (__atomic_load_n(&waiters_, __ATOMIC_SEQ_CST) != 0)
             tt_futex_wake(&wake_seq_, INT_MAX);
+    }
+    bool settled()   /* mu_ held: the stream's thread sleeps in wait_event and has seen everything */
+    {
+        struct timespec end;
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        end.tv_sec += 5;
+        while (!asleep_) if (pthread_cond_clockwait(&cv_, &mu_, CLOCK_MONOTONIC, &end) == ETIMEDOUT) return false;
+        return true;
+    }
+    /* moves the virtual clock to the next quantum or deadline, by max_ns at most, and returns when the stream's thread sleeps again */
+    bool virtual_step(int64_t max_ns)
+    {
+        pthread_mutex_lock(&mu_);
+        bool ok = settled();
+        if (ok && max_ns) {
+            int64_t t = std::min(vnow_ + max_ns, wait_dl_), q = first_q_ + (int64_t)(quanta_ * quantum_ * 1000000000ULL / rate_);
+            if (active_ && q < t) t = q;
+            __atomic_store_n(&vnow_, t, __ATOMIC_RELAXED);
+            if (active_ && q == t) process_quantum(quanta_++);
+            asleep_ = false;
+            pthread_cond_broadcast(&cv_);
+            ok = settled();
+        }
+        pthread_mutex_unlock(&mu_);
+        return ok;
+    }
+    int64_t virtual_ns() const { return __atomic_load_n(&vnow_, __ATOMIC_RELAXED); }
+    void now(struct timespec *t) const override
+    {
+        if (!virt_) { Stream::now(t); return; }
+        int64_t v = virtual_ns();
+        t->tv_sec = (time_t)(v / 1000000000LL);
+        t->tv_nsec = (long)(v % 1000000000LL);
     }
     void rt_loop()
     {
@@ -810,7 +868,12 @@ public:
     void set_active(bool on) override
     {
         pthread_mutex_lock(&mu_);
-        if (on && !active_) start_gen_++;
+        if (on && !active_) {
+            start_gen_++;
+            uint32_t early = __atomic_load_n(&mock_audio.early_first_ms, __ATOMIC_ACQUIRE);
+            first_q_ = vnow_ + (early ? early * 1000000LL : quantum_ * 1000000000LL / rate_);
+            quanta_ = 0;
+        }
         active_ = on;
         pthread_cond_signal(&cv_);
         pthread_mutex_unlock(&mu_);
@@ -876,6 +939,17 @@ public:
     uint64_t rt_frames() const override { return __atomic_load_n(&rt_frames_, __ATOMIC_ACQUIRE); }
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
+        if (virt_) {
+            tt::ScopedLock l(mu_);
+            for (wait_dl_ = abs_mono->tv_sec * 1000000000LL + abs_mono->tv_nsec;; pthread_cond_wait(&cv_, &mu_)) {
+                asleep_ = false;
+                if (rt_seq_ != last_rt_seq) { last_rt_seq = rt_seq_; return 1; }
+                if (wake_seq_ != expected_wseq) return -1;
+                if (vnow_ >= wait_dl_) return 0;
+                asleep_ = true;
+                pthread_cond_broadcast(&cv_);
+            }
+        }
         uint32_t rt = __atomic_load_n(&rt_seq_, __ATOMIC_ACQUIRE);
         if (rt != last_rt_seq) { last_rt_seq = rt; return 1; }
         if (__atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE) != expected_wseq) return -1;
@@ -979,6 +1053,8 @@ void backend_init()
  * 2 brings that endpoint back,
  * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
+ * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
+ *   thread finishes what it has to do, then the clock goes on to the next thing due, by us at most (0: stands), and that is done too;
  * 0 done, -1 nothing to do, -3 without test hooks */
 WINAPI int64_t tt_TitaniaAudioTest(int what)
 {
@@ -1001,6 +1077,9 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         __atomic_store_n(&mock_audio.early_first_ms, (uint32_t)(what & 0xFFFF), __ATOMIC_RELEASE);
         return 0;
     }
+    if (what == 17) return mock_audio.virt_stream ? mock_audio.virt_stream->virtual_ns() : -1;
+    if (what >= 0x30000 && what < 0x40000) { mock_audio.virt = what & 1; return 0; }
+    if (what >= 0x40000 && what < 0x50000) return mock_audio.virt_stream && mock_audio.virt_stream->virtual_step((what & 0xFFFF) * 1000LL) ? 0 : -1;
     if (what == 4) {
         backend_init();
         return (be.impl && be.impl->simulate_disconnect()) ? 0 : -1;
@@ -2236,8 +2315,9 @@ private:
             ts = ts_add_ns(ts, step);
         };
 
+        auto clock_now = [&](struct timespec *t) { if (stream_) stream_->now(t); else clock_gettime(CLOCK_MONOTONIC, t); };
         struct timespec next;
-        clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
+        clock_now(&next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
         uint32_t rt_seq = 0;
         uint32_t last_underrun = 0;
         uint32_t prime_goal = 0;
@@ -2268,7 +2348,7 @@ private:
         auto mark_drained = [&]() {
             render_in_flight = false;
             struct timespec t;
-            clock_gettime(CLOCK_MONOTONIC, &t);
+            clock_now(&t);
             prime_ready_at = ts_add_ns(t, period_ns / 8);
             prime_grace = true;
         };
@@ -2291,7 +2371,7 @@ private:
                  * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
                 if (!(was_started_ && event_mode_ && event_)) {
                     pthread_cond_wait(&cond_, &lock_);
-                    clock_gettime(CLOCK_MONOTONIC, &next);
+                    clock_now(&next);
                     rem_acc = 0;
                     continue;
                 }
@@ -2300,11 +2380,11 @@ private:
                     signal_event();
                     advance_next(next);
                     struct timespec now;
-                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    clock_now(&now);
                     if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }
                 }
                 if (started_) {
-                    clock_gettime(CLOCK_MONOTONIC, &next);
+                    clock_now(&next);
                     rem_acc = 0;
                 }
                 continue;
@@ -2314,7 +2394,7 @@ private:
                 tick(true);
                 advance_next(next);
                 struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
+                clock_now(&now);
                 if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }   /* fell far behind */
                 pthread_mutex_unlock(&lock_);
                 while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {
@@ -2336,7 +2416,7 @@ private:
              * cushion instead of locking into permanent per-quantum underruns. */
             if (seen_start_gen != start_gen_) {
                 seen_start_gen = start_gen_;
-                clock_gettime(CLOCK_MONOTONIC, &next);
+                clock_now(&next);
                 rem_acc = 0;
                 ev_pending = false;
                 prime_goal = 0;
@@ -2354,7 +2434,7 @@ private:
             }
 
             struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
+            clock_now(&now);
             bool overdue = false;
             if (ts_diff_ns(now, next) >= 0) {
                 if (capture_) {
@@ -2419,7 +2499,7 @@ private:
                 break;
             }
             if (!started_) {
-                clock_gettime(CLOCK_MONOTONIC, &next);
+                clock_now(&next);
                 rem_acc = 0;
                 ev_pending = false;
                 continue;

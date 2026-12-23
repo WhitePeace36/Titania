@@ -1674,7 +1674,23 @@ static void test_topology(IMMDevice *dev, const WCHAR *id, EDataFlow flow)
  * TITANIA_TEST_AUDIO_MOCK=1024): exercises the real AudioClient::run() + lock-free RT quantum
  * consumer across PipeWire quanta (256/512/768/1024/2048), 48 kHz & 44.1 kHz, IAudioClient3
  * low-latency periods (144/240), exclusive mode (bufsize == period), early first quantum, Reset()
- * restart, and immediate drain on ReleaseBuffer(). */
+ * restart, and immediate drain on ReleaseBuffer().
+ * Periods, quanta and refills are on the mock's virtual clock: it moves only in vwait and vsleep, once the stream's thread
+ * has nothing left to do. Bug: they were on the real clock, and the test compared how late the host woke its threads. */
+static LONGLONG (WINAPI *vhook)(int);
+static LONGLONG vnow(void) { return vhook(17); }   /* ns */
+static DWORD vwait(HANDLE ev, DWORD ms)            /* WaitForSingleObject on the virtual clock; ev NULL: only the time */
+{
+    LONGLONG end = vnow() + ms * 1000000LL;
+    for (LONGLONG us = 0;;) {
+        if (vhook(0x40000 | (int)us) != 0) { CHECK(0, "the stream's thread does not go back to sleep"); return WAIT_FAILED; }
+        if (ev && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
+        us = (end - vnow() + 999) / 1000;
+        if (us <= 0) return WAIT_TIMEOUT;
+        if (us > 0xFFFF) us = 0xFFFF;
+    }
+}
+static void vsleep(DWORD ms) { vwait(NULL, ms); }
 static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const char *label,
                              UINT32 quantum, UINT32 rate, UINT32 period_frames,
                              int exclusive, int fill_all, UINT32 early_first_ms, int check_reset, int prefill)
@@ -1730,19 +1746,20 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     }
 
     CHECK(IAudioClient_Start(ac) == S_OK, "%s: Start", label);
-    LARGE_INTEGER qf, q0 = { 0 }, q1 = { 0 };
-    QueryPerformanceFrequency(&qf);
+    LONGLONG q0 = 0, q1 = 0, qh = 0;
+    int ev_half = 0;
     int ev_total = 0, ev_base = 0, timeouts = 0, too_large = 0, bursts = 0;
     const LONGLONG target_quanta = 32;
     DWORD deadline = GetTickCount() + 6000;
     while (hook(13) < target_quanta && GetTickCount() < deadline) {
-        if (WaitForSingleObject(ev, 500) != WAIT_OBJECT_0) { timeouts++; continue; }
+        if (vwait(ev, 500) != WAIT_OBJECT_0) { timeouts++; continue; }
         ev_total++;
-        if (ev_total == 6) { QueryPerformanceCounter(&q0); ev_base = ev_total; }
-        LARGE_INTEGER prev = q1;
-        QueryPerformanceCounter(&q1);
+        if (ev_total == 6) { q0 = vnow(); ev_base = ev_total; }
+        LONGLONG prev = q1;
+        q1 = vnow();
+        if (!qh && hook(13) >= target_quanta / 2) { qh = q1; ev_half = ev_total; }
         /* a priming event overlapping the periodic one: two events < period/4 apart in steady state */
-        if (ev_total > 6 && (q1.QuadPart - prev.QuadPart) * 4 * (LONGLONG)rate < (LONGLONG)period_frames * qf.QuadPart) bursts++;
+        if (ev_total > 6 && (q1 - prev) * 4 * (LONGLONG)rate < (LONGLONG)period_frames * 1000000000LL) bursts++;
         UINT32 pad = 0;
         IAudioClient_GetCurrentPadding(ac, &pad);
         UINT32 room = bufsize > pad ? bufsize - pad : 0;
@@ -1767,7 +1784,7 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     LONGLONG quanta = hook(13), tot_und = hook(10), first_und = hook(11), steady_und = hook(12);
     IAudioClient_Stop(ac);
 
-    double elapsed = q0.QuadPart && q1.QuadPart > q0.QuadPart ? (double)(q1.QuadPart - q0.QuadPart) / qf.QuadPart : 0.0;
+    double elapsed = q0 && q1 > q0 ? (double)(q1 - q0) / 1e9 : 0.0;
     double actual_hz = elapsed > 0.0 ? (double)(ev_total - ev_base) / elapsed : 0.0;
     double expect_hz = (double)rate / (double)period_frames;
     double err_pct = expect_hz > 0.0 ? fabs(actual_hz - expect_hz) * 100.0 / expect_hz : 100.0;
@@ -1782,6 +1799,9 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     if (!fill_all) CHECK(too_large == 0, "%s: GetBuffer insufficient room %d times", label, too_large);
     else CHECK(bursts == 0, "%s: %d double-event bursts (priming overlapped the periodic event)", label, bursts);
     CHECK(err_pct <= 2.0, "%s: event rate %.2f Hz vs expected %.2f Hz (%.2f%% off)", label, actual_hz, expect_hz, err_pct);
+    /* the second half has no priming events: one event a period, to the nanosecond (each period is rounded down by less than one) */
+    LONGLONG off = (LONGLONG)((double)(ev_total - ev_half) * period_frames * 1e9 / rate) - (q1 - qh);
+    CHECK(qh && ev_total > ev_half && off >= -1 && off <= ev_total - ev_half, "%s: the last %d periods are %lld ns off", label, ev_total - ev_half, (long long)off);
 
     if (check_reset) {
         /* Verify Stop -> Reset -> prefill -> Start has zero first-quantum underrun (flush/drop_to_ fix) */
@@ -1793,7 +1813,7 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
         CHECK(IAudioClient_Start(ac) == S_OK, "%s: post-Reset Start", label);
         DWORD d2 = GetTickCount() + 2000;
         while (hook(13) < q_before + 5 && GetTickCount() < d2) {
-            if (WaitForSingleObject(ev, 200) == WAIT_OBJECT_0) {
+            if (vwait(ev, 200) == WAIT_OBJECT_0) {
                 UINT32 pad = 0; IAudioClient_GetCurrentPadding(ac, &pad);
                 UINT32 room = bufsize > pad ? bufsize - pad : 0;
                 if (room && IAudioRenderClient_GetBuffer(rc, room, &p) == S_OK) {
@@ -1831,30 +1851,28 @@ static void test_immediate_drain(IMMDevice *dev, LONGLONG (WINAPI *hook)(int))
     /* Start with empty buffer: server ring has writable = 2528 > 0 */
     CHECK(IAudioClient_Start(ac) == S_OK, "drain: Start");
     /* Consume the initial Start event so AudioClient::run() is asleep in wait_event() */
-    WaitForSingleObject(ev, 200);
-    Sleep(2);   /* middle of 10 ms period and 42.67 ms quantum */
+    CHECK(vwait(ev, 200) == WAIT_OBJECT_0, "drain: Start event");
+    vsleep(2);   /* middle of 10 ms period and 42.67 ms quantum */
     LONGLONG w0 = hook(14);
     BYTE *p = NULL;
     CHECK(IAudioRenderClient_GetBuffer(rc, 480, &p) == S_OK, "drain: GetBuffer(480)");
-    LARGE_INTEGER qf, t0, t1;
-    QueryPerformanceFrequency(&qf);
-    QueryPerformanceCounter(&t0);
+    LONGLONG t0 = vnow();
     if (p) { memset(p, 0, 480 * 8); CHECK(IAudioRenderClient_ReleaseBuffer(rc, 480, 0) == S_OK, "drain: ReleaseBuffer(480)"); }
     LONGLONG w1 = w0;
     double ms = 0.0;
     for (;;) {
+        vsleep(0);   /* the stream's thread has done what ReleaseBuffer woke it for */
         w1 = hook(14);
-        QueryPerformanceCounter(&t1);
-        ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / qf.QuadPart;
+        ms = (double)(vnow() - t0) / 1e6;
         if (w1 >= w0 + 480 || ms >= 20.0) break;
-        Sleep(1);
+        vsleep(1);
     }
     UINT32 pad = 999;
     IAudioClient_GetCurrentPadding(ac, &pad);
     IAudioClient_Stop(ac);
     printf("drain: ReleaseBuffer(480) drained to server in %.2f ms (written %lld -> %lld, pad=%u)\n",
            ms, (long long)w0, (long long)w1, pad);
-    CHECK(w1 >= w0 + 480 && ms < 6.0 && pad == 0, "drain: trapped in AudioClient::ring_ (%.2f ms, delta %lld, pad %u)",
+    CHECK(w1 >= w0 + 480 && ms == 0.0 && pad == 0, "drain: trapped in AudioClient::ring_ (%.2f ms, delta %lld, pad %u)",
           ms, (long long)(w1 - w0), pad);
     CloseHandle(ev);
     IAudioRenderClient_Release(rc);
@@ -1883,10 +1901,10 @@ static void test_underrun_recovery(IMMDevice *dev, LONGLONG (WINAPI *hook)(int))
     LONGLONG und_post_stall = -1, q_post_stall = 0;
     DWORD deadline = GetTickCount() + 5000;
     while (hook(13) < 30 && GetTickCount() < deadline) {
-        if (WaitForSingleObject(ev, 500) != WAIT_OBJECT_0) continue;
+        if (vwait(ev, 500) != WAIT_OBJECT_0) continue;
         if (!stalled && hook(13) >= 5) {
             stalled = 1;
-            Sleep(90);   /* force a genuine mid-stream underrun */
+            vsleep(90);   /* force a genuine mid-stream underrun */
             continue;
         }
         BYTE *p = NULL;
@@ -1925,14 +1943,11 @@ static void test_idle_event_pacing(IMMDevice *dev, LONGLONG (WINAPI *hook)(int))
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     IAudioClient_SetEventHandle(ac, ev);
     CHECK(IAudioClient_Start(ac) == S_OK, "idle: Start");
-    LARGE_INTEGER qf, t0, t1;
-    QueryPerformanceFrequency(&qf);
-    QueryPerformanceCounter(&t0);
+    LONGLONG t0 = vnow();
     int events = 0;
     for (;;) {
-        QueryPerformanceCounter(&t1);
-        if ((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / qf.QuadPart >= 150.0) break;
-        if (WaitForSingleObject(ev, 50) == WAIT_OBJECT_0) events++;
+        if (vnow() - t0 >= 150 * 1000000LL) break;
+        if (vwait(ev, 50) == WAIT_OBJECT_0) events++;
     }
     LONGLONG quanta = hook(13);
     IAudioClient_Stop(ac);
@@ -1956,6 +1971,8 @@ static int test_quantum_pacing(void)
     LONGLONG (WINAPI *hook)(int) = mm ? (void *)GetProcAddress(mm, "TitaniaAudioTest") : NULL;
     CHECK(hook != NULL, "quantum: TitaniaAudioTest hook available");
     if (dev && hook) {
+        vhook = hook;
+        CHECK(hook(0x30001) == 0, "quantum: virtual clock");
         test_immediate_drain(dev, hook);
         run_quantum_case(dev, hook, "q1024-48k-p480-fixed-early", 1024, 48000, 480, 0, 0, 2, 0, 1);
         run_quantum_case(dev, hook, "q1024-48k-p480-noprefill",   1024, 48000, 480, 0, 0, 2, 0, 0);
