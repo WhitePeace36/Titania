@@ -1529,7 +1529,16 @@ static lfh_tcache *lfh_tc_new(void)
     pthread_setspecific(lfh_tc_key, tc);   /* (any value: lfh_tc_thread_end takes all of the thread's caches) */
     return tc;
 }
-static WINAPI __attribute__((noinline, cold)) lfh_tcache *lfh_tc_init(void) { return lfh_tc_p = lfh_tc_new(); }
+static __thread bool lfh_tc_over;   /* the thread has given its caches back and gets none any more */
+static WINAPI __attribute__((noinline, cold)) lfh_tcache *lfh_tc_init(void) { return lfh_tc_over ? NULL : (lfh_tc_p = lfh_tc_new()); }
+/* before the thread's handle is signalled. (Bug: the caches went back when the pthread ended: a program that had waited for its
+ * thread and walked the heap then lost the slab it stood in, HeapWalk failed with ERROR_INVALID_PARAMETER) */
+void tt_heap_thread_end(void)
+{
+    lfh_tc_over = true;
+    lfh_tc_thread_end(NULL);
+    if (xh_tcache *t = xtc_p) { pthread_setspecific(xtc_key, NULL); xtc_thread_end(t); }
+}
 /* the heap this cache is for was destroyed (read without its lock: it can go at any time) */
 static bool lfh_tc_orphan(lfh_tc_ref r)
 {
@@ -1541,6 +1550,7 @@ static bool lfh_tc_orphan(lfh_tc_ref r)
  * caches for keeps them). NULL: not now */
 static WINAPI __attribute__((noinline, cold)) lfh_tcache *lfh_tc_make(xheap *h)
 {
+    if (lfh_tc_over) return NULL;
     unsigned i;
     __atomic_fetch_add(&lfh_tc_looks, 1, __ATOMIC_RELAXED);
     for (i = 0; i < LFH_TC_PRIV; i++) if (!lfh_tc_priv[i].gen || lfh_tc_orphan(lfh_tc_priv[i])) break;

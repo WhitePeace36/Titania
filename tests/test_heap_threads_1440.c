@@ -587,6 +587,27 @@ static void test_unlock_then_destroy(void)
     }
 }
 
+/* a thread that ended has given back what it kept: who waited for it can walk the heap, without HeapLock */
+static DWORD WINAPI two_slabs(void *h)
+{
+    struct blocks b = { h, 16000, 4 };   /* (three to a slab; it keeps all four when they are free) */
+    alloc_n(&b); free_n(&b);
+    return 0;
+}
+static void test_join_then_walk(void)
+{
+    HANDLE h = slab_heap(48);
+    int failed = g_fail;
+    for (int i = 0; i < 100 && g_fail == failed; i++) {
+        HANDLE t = CreateThread(NULL, 0, two_slabs, h, 0, NULL);
+        while (t && WaitForSingleObject(t, 0) != WAIT_OBJECT_0) {}   /* (sees it at once: what the thread still does comes later) */
+        int n = regions(h), later;
+        CloseHandle(t);
+        Sleep(2);
+        CHECK(n == (later = regions(h)), "round %d: %d regions when the last thread has ended, %d a little later", i, n, later);
+    }
+    CHECK(HeapDestroy(h), "HeapDestroy");
+}
 /* ---- run as "free" with TITANIA_VM_TEST=pause: VirtualFree waits 200 ms before it frees the pages of a large range, beside its
  * lock. The heap must not hold one of its own meanwhile */
 static struct { HANDLE heap; void *p; int how; } g_large;
@@ -657,6 +678,7 @@ int main(int argc, char **argv)
     test_stray_write(1);
     test_idle_threads();
     test_thinned_out();
+    test_join_then_walk();
     test_many_threads();
     test_walk_beside(0);
     test_walk_beside(1);
