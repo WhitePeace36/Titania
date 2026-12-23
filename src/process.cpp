@@ -26,6 +26,7 @@
 #include "module_lookup.h"
 #include <spawn.h>
 #include <sys/random.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <threads.h>
 #include <link.h>
@@ -3356,8 +3357,42 @@ static void run_in_other_runtime(char **argv, const char *exe)
     exit(2);
 }
 
+/* 4 is the id of Windows' System process. In a container with process ids of its own the program can be the one that gets it (bug: it
+ * opened itself with OpenProcess(4), and System was missing in every list): a child, which has another one, runs the program then,
+ * and this process stands for it: signals, exit code. (A child of CreateProcess never has it: its parent's threads do.) */
+static void leave_system_pid(void)
+{
+    if (__builtin_expect(getpid() != 4, 1)) return;
+    sigset_t all, old;
+    sigfillset(&all);
+    for (int s : { SIGTSTP, SIGTTIN, SIGTTOU }) sigdelset(&all, s);   /* the terminal stops both */
+    sigprocmask(SIG_SETMASK, &all, &old);
+    const pid_t child = fork();
+    if (child <= 0) {
+        if (!child) prctl(PR_SET_PDEATHSIG, SIGKILL);
+        sigprocmask(SIG_SETMASK, &old, nullptr);
+        return;
+    }
+    signal(SIGCHLD, SIG_DFL);
+    for (int st;;) {
+        if (waitpid(child, &st, WNOHANG) == child) {
+            if (!WIFSIGNALED(st)) _exit(WEXITSTATUS(st));
+            const struct rlimit none = {};
+            setrlimit(RLIMIT_CORE, &none);   /* (the child's is the one to look at) */
+            signal(WTERMSIG(st), SIG_DFL);
+            sigprocmask(SIG_SETMASK, &old, nullptr);
+            raise(WTERMSIG(st));
+            _exit(128 + WTERMSIG(st));
+        }
+        siginfo_t si;
+        const int s = sigwaitinfo(&all, &si);
+        if (s > 0 && s != SIGCHLD && si.si_code <= 0) kill(child, s);   /* (sent by a process; what the terminal sends, both get) */
+    }
+}
+
 int main(int argc, char **argv)
 {
+    leave_system_pid();
     argc = wine_cli_drop_loader(argc, argv);
     if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
     /* host environment defaults, set before any thread runs (before glibc 2.40 a setenv of a new name could free the
