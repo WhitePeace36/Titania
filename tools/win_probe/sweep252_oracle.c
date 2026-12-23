@@ -104,5 +104,7 @@ static void grp_wave(int arg)
     int w, g; static char o[3000]; char a[40]; WCHAR me[MAX_PATH]; (void)arg; GetModuleFileNameW(NULL, me, MAX_PATH);
     for (w = 0; w < 2; w++) for (g = 0; g < 2; g++) if (CASE("%s.%s", w ? "CreateThread" : "main_thread", g ? "stack_grown_before" : "as_it_is")) { sprintf(a, "wave %d %d", w, g); g_ret = (LONG)ask(me, a, o, sizeof o); g_exc = 0; ROWST("%s", o); }
 }
+#ifndef Q252_PART
 static const Group groups[] = { { "wave_1366", grp_wave, 0, 0, 10000 }, { "own", grp_own, 0, 0, 30000 } };      /* (push 21 had thread and main too) */
 int main(int argc, char **argv) { (void)guarded; (void)grp_thread; (void)grp_main; (void)grp_env; if (argc == 4 && !strcmp(argv[1], "wave")) return wave_main(argv); if (argc == 5 && !strcmp(argv[1], "own")) return own_main(argv); if (argc == 2 && !strcmp(argv[1], "stk")) return main_main(); return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440guard"); }
+#endif
