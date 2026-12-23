@@ -2825,6 +2825,12 @@ static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
     } else munmap(addr, size);
 }
 #ifdef __x86_64__
+/* Windows has its system DLLs at the same addresses in every process (injectors start LoadLibraryW, sandboxes patch
+ * ntdll's stubs in another process by their own addresses). So the builtins go below a fixed address that the kernel does
+ * not use, whatever it draws: the initial stack starts in the top 16 GiB, everything else 16 GiB + RLIMIT_STACK + 1 MiB
+ * and up to 1 TiB (16 TiB) below the top. Bug: below the top, where 1 start in 200 had its stack: ntdll lay elsewhere. The
+ * runtime itself or a host library in the way (1 start in 3000) starts the runtime again (tt_address_space_init). */
+static constexpr uintptr_t VM_CORE_TOP = 0x7FFBFB000000, VM_CORE_SPAN = (uintptr_t)256 << 20, VM_HEADROOM = (uintptr_t)64 << 20;
 static uintptr_t vm_image_hi;     /* x64: top-down image ceiling leaving >= 64 MiB contiguous free above ntdll.dll (mem_lock) */
 static uintptr_t vm_builtin_hi;   /* x64: monotonically descending ceiling leaving a 1 MiB free gap between builtin DLLs (mem_lock) */
 #endif
@@ -2841,13 +2847,18 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
     mem_lock_enter();
     void *p = NULL;
 #ifdef __x86_64__
-    if (!addr && (flags & TT_VM_TOP_DOWN) && (flags & (TT_VM_HEADROOM | TT_VM_BUILTIN_GAP)) && vm_npool) {
-        constexpr size_t HEADROOM = (size_t)64 << 20;
+    if (!addr && (flags & TT_VM_TOP_DOWN) && (flags & (TT_VM_HEADROOM | TT_VM_BUILTIN_GAP)) && (vm_npool || (flags & TT_VM_BUILTIN_GAP))) {
+        constexpr size_t HEADROOM = VM_HEADROOM;
         constexpr size_t BUILTIN_GAP = (size_t)1 << 20;
         uintptr_t span = up64k(size);
         uintptr_t max = tt_max_app_address();
         uintptr_t max_top = max + 1;
         if (span >= size) {
+            if (!vm_image_hi && (flags & TT_VM_BUILTIN_GAP)) {
+                vm_free_node *core = vm_npool ? vm_free_at(VM_CORE_TOP - VM_CORE_SPAN) : NULL;
+                if (!vm_npool || (core && core->lo <= VM_CORE_TOP - VM_CORE_SPAN && core->hi >= VM_CORE_TOP + HEADROOM))
+                    vm_builtin_hi = vm_image_hi = VM_CORE_TOP - 1;
+            }
             if (!vm_image_hi && (flags & TT_VM_BUILTIN_GAP)) {
                 /* Pick the highest free pool range holding [c, c + span) with >= 64 MiB contiguous free space
                  * immediately above it, so guest VirtualAlloc(hint, ...) right above ntdll.dll succeeds on
@@ -2869,7 +2880,7 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
             }
             uintptr_t hi = (flags & TT_VM_BUILTIN_GAP) ? vm_builtin_hi : vm_image_hi;
             if (hi) {
-                p = vm_map_locked(NULL, size, prot, true, 0, hi);
+                p = vm_npool ? vm_map_locked(NULL, size, prot, true, 0, hi) : map_aligned((void *)(hi + 1 - span), size, prot, 0);
                 if (p && (flags & TT_VM_BUILTIN_GAP)) {
                     uintptr_t a = (uintptr_t)p;
                     if (a > BUILTIN_GAP + 0x10000 && a - BUILTIN_GAP - 1 < vm_builtin_hi)
@@ -6221,7 +6232,6 @@ static void drain_high_heap(void)
 static uintptr_t eos_pending_lo, eos_pending_sz;
 void tt_address_space_init(const char *exe, char **argv)
 {
-    (void)argv;
     const char *mode = getenv("TITANIA_VM_LAYOUT");
     if (mode && !strcmp(mode, "legacy")) return;
     struct rlimit rl;
@@ -6240,6 +6250,10 @@ void tt_address_space_init(const char *exe, char **argv)
         if (!getrlimit(RLIMIT_STACK, &sl) && sl.rlim_cur != RLIM_INFINITY && sl.rlim_cur / 2 < room) room = (size_t)(sl.rlim_cur / 2) & ~(size_t)0xFFF;
         if (room >= 0x10000) grow_initial_stack(room);
     }
+    int starts = 0;   /* how often we started again (below) */
+    if (const char *again = getenv("TITANIA_VA_LAYOUT")) { starts = atoi(again); unsetenv("TITANIA_VA_LAYOUT"); }
+    if (const char *tm = getenv("TITANIA_VM_TEST"); tm && !strcmp(tm, "coretaken") && !starts)   /* (tests) */
+        mmap((void *)(VM_CORE_TOP - 0x10000), 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     /* the free ranges, from the kernel's list (raw reads into static memory: nothing here may map anything,
      * and the whole list is read before the first reservation changes it) */
     fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
@@ -6289,6 +6303,13 @@ void tt_address_space_init(const char *exe, char **argv)
         char *end; uintptr_t lo = strtoul(l, &end, 16), hi = *end == '-' ? strtoul(end + 1, NULL, 16) : 0;
         if (hi <= cur) continue;
         if (lo >= (uintptr_t)0x800000000000ull) break;   /* [vsyscall] */
+        if (lo < VM_CORE_TOP + VM_HEADROOM && hi > VM_CORE_TOP - VM_CORE_SPAN && starts < 3) {   /* the system DLLs' place: draw again */
+            char n[2] = { (char)('1' + starts), 0 };
+            setenv("TITANIA_VA_LAYOUT", n, 1);
+            execv("/proc/self/exe", argv);
+            unsetenv("TITANIA_VA_LAYOUT");
+            starts = 3;
+        }
         /* below the initial stack: room to grow that is smaller than the kernel's stack guard gap, so that
          * nothing else is ever mapped into it */
         uintptr_t stop = strstr(l, "[stack]") && lo > cur + 0x80000 ? lo - 0x80000 : lo;
