@@ -25,6 +25,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "util/call_refs.h"
 #include "util/guest_probe.h"
 #include "util/overread.h"
 #include "wasapi_com.h"
@@ -329,7 +330,11 @@ public:
     /* configuration */
     Mode mode_ = MODE_AUDIO;
     DWORD flags_ = 0;
-    IMFMediaEngineNotify_ *notify_ = nullptr;
+    typedef tt_mf_ifaces::ComRef<IMFMediaEngineNotify_> NotifyRef;
+    NotifyRef *notify_ = nullptr;   /* until Shutdown */
+    /* Windows 11 holds two references of the program's callback, and both are gone when Shutdown returns (recorded) */
+    static NotifyRef *hold_notify(IMFMediaEngineNotify_ *cb) { if (cb) cb->AddRef(); return NotifyRef::adopt(cb); }
+    static void drop_notify(NotifyRef *n) { if (n) { n->ptr->Release(); n->drop(); } }   /* without lock_ */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;
     tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_> *ext_ = nullptr;
     GUID session_id_ = {};
@@ -425,7 +430,7 @@ public:
         for (FrameBuf *b : spare_) delete b;
         if (audio_sess_) audio_sess_->Release();
         if (ext_) ext_->drop();
-        if (notify_) notify_->Release();
+        drop_notify(notify_);
         if (dxgi_) dxgi_->Release();
         if (bytes_) bytes_->drop();
         tt_mf_ifaces::delete_timed_text_state(tt_state_);
@@ -453,8 +458,11 @@ public:
     /* nothing reaches the application after Shutdown (also when it is called from a callback) */
     void notify(DWORD ev, DWORD_PTR p1 = 0, DWORD p2 = 0)
     {
-        { tt::ScopedLock l(lock_); if (shutdown_) return; }
-        notify_->EventNotify(ev, p1, p2);
+        tt::CallRefs refs;   /* the callback may raise an exception in the program's own call */
+        NotifyRef *n;
+        { tt::ScopedLock l(lock_); if (shutdown_ || !notify_) return; n = notify_; n->grab(); }
+        refs.hold(n, [](void *p) { ((NotifyRef *)p)->drop(); });
+        n->ptr->EventNotify(ev, p1, p2);
     }
     static void worker_main(void *p) { ((Engine *)p)->worker(); }
     void worker()
@@ -1623,21 +1631,26 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         bool from_worker;
+        NotifyRef *n;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
+            n = notify_;
+            notify_ = nullptr;
             gen_++;
             cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
             pthread_cond_broadcast(&cond_);
             from_worker = worker_tid_ && worker_tid_ == ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         }
-        if (from_worker) return S_OK;   /* from a callback: the worker shuts down after it */
-        /* no callback after Shutdown returns: wait for the worker (bounded, in case a callback blocks on the caller) */
-        tt::ScopedLock l(lock_);
-        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-        ts.tv_sec += 10;
-        while (!worker_done_) if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts)) break;
+        if (!from_worker) {   /* from a callback: the worker shuts down after it */
+            /* no callback after Shutdown returns: wait for the worker (bounded, in case a callback blocks on the caller) */
+            tt::ScopedLock l(lock_);
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += 10;
+            while (!worker_done_) if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts)) break;
+        }
+        drop_notify(n);   /* the program may free or unload its callback once Shutdown has returned */
         return S_OK;
     }
 
@@ -2440,7 +2453,7 @@ public:
         if (hr < 0) return hr;   /* MF_E_ATTRIBUTENOTFOUND */
         Engine *e = new (std::nothrow) Engine;
         if (!e) { if (cb) cb->Release(); return E_OUTOFMEMORY; }
-        e->notify_ = cb;
+        e->notify_ = Engine::hold_notify(cb);
         e->flags_ = flags;
         e->real_time_ = flags & CREATE_REAL_TIME;
         e->muted_ = flags & CREATE_FORCEMUTE;

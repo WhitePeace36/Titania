@@ -12,6 +12,7 @@
  *   fault-*            an access violation raised by the program's object itself (buffer, media type, surface) or for its
  *                      memory while a transform or a surface buffer uses it: caught, no lock and no reference stays held,
  *                      and the state is the one before the call
+ *   callback           the media engine holds no reference to its callback once Shutdown has returned
  *   rects              IMFMediaEngine::TransferVideoFrame with unreadable rectangles: likewise, and usable afterwards
  *   texture            the same into BGRA and NV12 textures (needs D3D11), and a narrow NV12 texture
  */
@@ -842,26 +843,38 @@ static void test_bad_sample(BOOL video)
 }
 
 /* ------------------------------------------------------------------ media engine */
-typedef struct { IMFMediaEngineNotify iface; HANDLE ready; } Note;
+typedef struct { IMFMediaEngineNotify iface; HANDLE ready; LONG ref; DWORD raise; IMFMediaEngine *ask; } Note;   /* ask: Release asks this engine from another thread; raise: the thread whose events raise an access violation */
 static HRESULT WINAPI no_qi(IMFMediaEngineNotify *i, REFIID iid, void **out)
 {
-    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaEngineNotify)) { *out = i; return S_OK; }
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaEngineNotify)) { IMFMediaEngineNotify_AddRef(i); *out = i; return S_OK; }
     *out = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI no_ref(IMFMediaEngineNotify *i) { (void)i; return 2; }   /* static storage */
+static ULONG WINAPI no_addref(IMFMediaEngineNotify *i) { return InterlockedIncrement(&((Note *)i)->ref); }
+static DWORD WINAPI ask_thread(void *e) { IMFMediaEngine_GetCurrentTime((IMFMediaEngine *)e); return 0; }
+static ULONG WINAPI no_release(IMFMediaEngineNotify *i)   /* static storage */
+{
+    IMFMediaEngine *ask = ((Note *)i)->ask;
+    if (ask) {
+        HANDLE t = CreateThread(NULL, 0, ask_thread, ask, 0, NULL);
+        CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0, "the callback is released with a lock of the engine held");
+        CloseHandle(t);
+    }
+    return InterlockedDecrement(&((Note *)i)->ref);
+}
 static HRESULT WINAPI no_event(IMFMediaEngineNotify *i, DWORD ev, DWORD_PTR a, DWORD b)
 {
     (void)a; (void)b;
+    if (((Note *)i)->raise == GetCurrentThreadId()) *(volatile BYTE *)8 = 0;
     if (ev == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) SetEvent(((Note *)i)->ready);
     return S_OK;
 }
-static IMFMediaEngineNotifyVtbl no_vtbl = { no_qi, no_ref, no_ref, no_event };
+static IMFMediaEngineNotifyVtbl no_vtbl = { no_qi, no_addref, no_release, no_event };
+static Note note = { { &no_vtbl }, NULL, 1, 0, NULL };
 
 /* an engine that shows a one-colour 64x48 video */
 static IMFMediaEngine *engine(IMFDXGIDeviceManager *mgr)
 {
-    static Note note;
     WCHAR dir[MAX_PATH], path[MAX_PATH + 32];
     IMFMediaEngineClassFactory *fac = NULL;
     IMFAttributes *a = NULL;
@@ -870,7 +883,6 @@ static IMFMediaEngine *engine(IMFDXGIDeviceManager *mgr)
     wsprintfW(path, L"%lsovr1440_%lu.mp4", dir, GetCurrentProcessId());
     HRESULT hr = write_mp4(path, 4, 64, 48, 64, 48, FALSE, TRUE, 10);
     CHECK(hr == S_OK, "fixture: %#lx", hr);
-    note.iface.lpVtbl = &no_vtbl;
     note.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     hr = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IMFMediaEngineClassFactory, (void **)&fac);
     if (hr == S_OK) hr = MFCreateAttributes(&a, 3);
@@ -880,6 +892,7 @@ static IMFMediaEngine *engine(IMFDXGIDeviceManager *mgr)
         if (mgr) IMFAttributes_SetUnknown(a, &MF_MEDIA_ENGINE_DXGI_MANAGER, (IUnknown *)mgr);
         hr = IMFMediaEngineClassFactory_CreateInstance(fac, 0, a, &e);
     }
+    if (a) IMFAttributes_Release(a);
     if (hr == S_OK) { BSTR u = SysAllocString(path); hr = IMFMediaEngine_SetSource(e, u); SysFreeString(u); }
     CHECK(hr == S_OK && WaitForSingleObject(note.ready, 10000) == WAIT_OBJECT_0, "media engine: %#lx", hr);
     DeleteFileW(path);
@@ -896,6 +909,49 @@ static void bad_rects(IMFMediaEngine *e, IUnknown *surface, const char *what)
     CHECK(RAISES_AV(IMFMediaEngine_TransferVideoFrame(e, surface, &src, (RECT *)bad, &border)), "%s: unreadable destination", what);
     CHECK(RAISES_AV(IMFMediaEngine_TransferVideoFrame(e, surface, &src, &dst, (MFARGB *)bad)), "%s: unreadable border", what);
     CHECK(IMFMediaEngine_TransferVideoFrame(e, surface, &src, &dst, &border) == S_OK, "%s: after the exceptions", what);
+}
+/* recorded on Windows 11 (26100, x64 and x86, audio only and frame server, with and without a source): the engine holds two
+ * references to the callback, none when Shutdown has returned; a second Shutdown is MF_E_SHUTDOWN */
+static void test_callback(void)
+{
+    for (int i = 0; i < 4; i++) {
+        IMFMediaEngineClassFactory *fac = NULL;
+        IMFMediaEngine *e = NULL;
+        IMFAttributes *a = NULL;
+        LONG made;
+        note.ref = 1;
+        if (i == 3) e = engine(NULL);   /* with a source, and an event that raised an exception in our own call */
+        else {
+            CoCreateInstance(&CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IMFMediaEngineClassFactory, (void **)&fac);
+            MFCreateAttributes(&a, 2);
+            IMFAttributes_SetUnknown(a, &MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)&note.iface);
+            if (i) IMFAttributes_SetUINT32(a, &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
+            if (fac) IMFMediaEngineClassFactory_CreateInstance(fac, i ? 0 : MF_MEDIA_ENGINE_AUDIOONLY, a, &e);
+            IMFAttributes_Release(a);
+            if (fac) IMFMediaEngineClassFactory_Release(fac);
+        }
+        CHECK(e != NULL, "engine %d", i);
+        if (!e) return;
+        made = note.ref;
+        CHECK(made == 3, "engine %d: %ld references to the callback", i, made);
+        if (i == 2) {
+            BSTR u = SysAllocString(L"C:\\no\\such\\file.wav");
+            CHECK(IMFMediaEngine_SetSource(e, u) == S_OK, "missing source");
+            SysFreeString(u);
+        }
+        if (i == 3) {
+            note.raise = GetCurrentThreadId();
+            CHECK(RAISES_AV(IMFMediaEngine_SetCurrentTime(e, 0.1)), "seeking: no access violation");
+            note.raise = 0;
+        }
+        note.ask = e;
+        HRESULT hr = IMFMediaEngine_Shutdown(e);
+        note.ask = NULL;
+        CHECK(hr == S_OK && note.ref == 1, "engine %d: %ld references to the callback after Shutdown", i, note.ref);
+        CHECK(IMFMediaEngine_Shutdown(e) == MF_E_SHUTDOWN && note.ref == 1, "engine %d: second Shutdown, %ld references", i, note.ref);
+        IMFMediaEngine_Release(e);
+        CHECK(note.ref == 1, "engine %d: %ld references to the callback after Release", i, note.ref);
+    }
 }
 static void test_rects(void)
 {
@@ -956,7 +1012,7 @@ static void test_texture(void)
 
 int main(int argc, char **argv)
 {
-    static const char *const CASES[] = { "vp1d", "vp2d", "convert", "encode", "aperture", "narrow", "rgb8", "yvu9", "bottomup", "y41p", "badvideo", "badaudio", "bad-nv12", "bad-nv12-2d", "bad-y41p", "bad-h264", "bad-pcm", "bad-mp3", "bad-wma", "bad-writer", "fault-nv12", "fault-nv12-2d", "fault-pcm", "fault-manager", "fault-type", "fault-surface", "rects", "texture" };
+    static const char *const CASES[] = { "vp1d", "vp2d", "convert", "encode", "aperture", "narrow", "rgb8", "yvu9", "bottomup", "y41p", "badvideo", "badaudio", "bad-nv12", "bad-nv12-2d", "bad-y41p", "bad-h264", "bad-pcm", "bad-mp3", "bad-wma", "bad-writer", "fault-nv12", "fault-nv12-2d", "fault-pcm", "fault-manager", "fault-type", "fault-surface", "callback", "rects", "texture" };
     if (argc > 1) {
         const char *c = argv[1];
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -978,6 +1034,7 @@ int main(int argc, char **argv)
         else if (!strncmp(c, "fault-", 6)) test_fault(c + 6);
         else if (!strcmp(c, "bad-writer")) test_bad_writer();
         else if (!strncmp(c, "bad-", 4)) test_badbuffer(c + 4);
+        else if (!strcmp(c, "callback")) test_callback();
         else if (!strcmp(c, "rects")) test_rects();
         else if (!strcmp(c, "texture")) test_texture();
         else return 99;
