@@ -104,19 +104,32 @@ static ULONG open_ld(void)
 }
 static ULONG cmp(void) { return ldap_compare_sW(g_ld, (PWCHAR)L"cn=x", (PWCHAR)L"cn", (PWCHAR)L"x"); }
 
+/* the search on a thread of its own: some never come back */
+static DWORD WINAPI search_thread(void *t)
+{
+    LDAPMessage *res = NULL;
+    CALL(ldap_search_stW(g_ld, (PWCHAR)L"o=q", LDAP_SCOPE_BASE, (PWCHAR)L"(objectClass=*)", NULL, 0, t, &res));
+    return 0;
+}
+static int search_12s(struct l_timeval *t)
+{
+    HANDLE h;
+    g_ret = -2; h = CreateThread(NULL, 0, search_thread, t, 0, NULL);
+    if (WaitForSingleObject(h, 12000)) { g_ret = -2; return 1; }
+    CloseHandle(h); return 0;
+}
 static void grp_timeout(int arg)
 {
-    static const struct { const char *n; int mode; } c[] = { { "answer_comes", NORMAL }, { "no_answer", NOTHING }, { "6_bytes_then_nothing", SIX_BYTES }, { "6_bytes_rest_after_1.8_s", SIX_THEN_REST }, { "2_bytes_every_0.5_s", DRIP } };
+    static const struct { const char *n; int mode; } c[] = { { "answer_comes", NORMAL }, { "no_answer", NOTHING }, { "6_bytes_rest_after_1.8_s", SIX_THEN_REST }, { "2_bytes_every_0.5_s", DRIP }, { "6_bytes_then_nothing", SIX_BYTES } };
     int i, k;
     (void)arg;
     for (i = 0; i < 5; i++) for (k = 0; k < 2; k++) {
         struct l_timeval t = { 1, 0 };
-        LDAPMessage *res = NULL;
         ULONG b, c1, c2;
         DWORD t0, t1, t2;
         if (!CASE("ldap_search_stW.1_s.%s%s", c[i].n, k ? ".compare_after_1_s" : ".compare_at_once")) continue;
         b = open_ld(); g_mode = c[i].mode;
-        t0 = GetTickCount(); CALL(ldap_search_stW(g_ld, (PWCHAR)L"o=q", LDAP_SCOPE_BASE, (PWCHAR)L"(objectClass=*)", NULL, 0, &t, &res)); t1 = GetTickCount();
+        t0 = GetTickCount(); if (search_12s(&t)) { ROW("(-2: not back after 12 s) bind=%lu connections=%ld server_saw:%s", b, g_conns, g_log); NEXT_PROCESS(); } t1 = GetTickCount();
         g_err = SEED; if (k) Sleep(1000);
         g_mode = NORMAL; t2 = GetTickCount(); c1 = cmp(); t2 = GetTickCount() - t2; c2 = cmp();
         ROW("bind=%lu after_about_%lu.%lu_s then compare=%lu/%lu (6 is true) first_took_about_%lu_s connections=%ld server_saw:%s", b, (t1 - t0 + 250) / 500 / 2, (t1 - t0 + 250) / 500 % 2 * 5, c1, c2, (t2 + 300) / 1000, g_conns, g_log);
@@ -207,7 +220,6 @@ static void grp_udp(int arg)
         struct sockaddr_in a;
         int al = sizeof a;
         struct l_timeval t = { 2, 0 };
-        LDAPMessage *res = NULL;
         DWORD t0;
         if (!CASE("cldap.search.%s", n[i])) continue;
         start(); g_log[0] = 0;
@@ -216,9 +228,10 @@ static void grp_udp(int arg)
         g_umode = i; CloseHandle(CreateThread(NULL, 0, udp, NULL, 0, NULL));
         g_ld = cldap_openW((PWCHAR)L"127.0.0.1", ntohs(a.sin_port));
         t0 = GetTickCount();
-        CALL(g_ld ? (LONGLONG)ldap_search_stW(g_ld, (PWCHAR)L"", LDAP_SCOPE_BASE, (PWCHAR)L"(objectClass=*)", NULL, 0, &t, &res) : -1); g_err = SEED;
+        if (g_ld) search_12s(&t); else CALL(-1);
+        g_err = SEED;
         t0 = GetTickCount() - t0;
-        ROW("(-1: cldap_openW failed) after_about_%lu_s server_saw:%s", (t0 + 400) / 1000, g_log);
+        ROW("(-1: cldap_openW failed, -2: not back after 12 s) after_about_%lu_s server_saw:%s", (t0 + 400) / 1000, g_log);
         NEXT_PROCESS();
     }
 }
@@ -386,9 +399,9 @@ static void grp_ws(int arg)
 }
 static const Group groups[] = {
     { "ldap_env", grp_env, 0, 0, 5000 },
-    { "timeout", grp_timeout, 0, 0, 30000 },
+    { "timeout", grp_timeout, 0, 0, 70000 },
     { "tls", grp_tls, 0, 0, 20000 },
-    { "udp", grp_udp, 0, 0, 10000 },
+    { "udp", grp_udp, 0, 0, 46000 },
     { "ws", grp_ws, 0, 0, 35000 },
     { "unbind", grp_unbind, 0, 0, 50000 },
 };

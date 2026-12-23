@@ -282,6 +282,37 @@ static void grp_import(int arg)
         ROW("cookies:%s", o);
     }
 }
+static void grp_import_max(int arg)
+{
+    PF(BOOL, (WINAPI *imn))(const WCHAR *) = GET(LoadLibraryW(L"wininet.dll"), (const char *)110);
+    static const char *const nm[] = { "a", "abcdefghij" };
+    int k, i;
+    (void)arg;
+    net();
+    for (k = 0; k < 2; k++) {
+        static char b[8000], got[8000];
+        int lo = 4000, hi = 5200, len0;
+        char line[200];
+        if (!CASE("longest_value.name_of_%d", (int)strlen(nm[k]))) continue;
+        if (!imn) { SKIPROW("no_export"); continue; }
+        for (i = 0; hi - lo > 1; i++) {
+            int z = (lo + hi) / 2;
+            char u[60];
+            WCHAR f[MAX_PATH];
+            HANDLE h;
+            DWORD n;
+            len0 = sprintf(b, "m%d%c%lu.test\tFALSE\t/\tFALSE\t4102444800\t%s\t", i + 10, 'a' + k, GetTickCount() % 1000 + 1000, nm[k]);
+            snprintf(u, sizeof u, "http://%.*s/", (int)(strchr(b, '\t') - b), b);
+            memset(b + len0, 'v', (size_t)z); strcpy(b + len0 + z, "\r\n");
+            h = CreateFileW(path_in(f, L"imp.txt"), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(h, b, (DWORD)strlen(b), &n, NULL); CloseHandle(h);
+            imn(f); n = sizeof got;
+            if (InternetGetCookieA(u, NULL, got, &n)) lo = z; else hi = z;
+        }
+        snprintf(line, sizeof line, "host_of_%d_letters: the whole line had %d characters", (int)(strchr(b, '\t') - b), len0 + lo);
+        CALL(lo); g_err = SEED;
+        ROW("(longest value that is stored) %s", line);
+    }
+}
 static void grp_securelo(int arg)
 {
     static const struct { const char *n, *host; int direct; } c[] = { { "localhost", "localhost", 1 }, { "a.localhost", "a.localhost", 0 }, { "127.0.0.1", "127.0.0.1", 1 }, { "other_host", "sec.test", 0 } };
@@ -406,6 +437,13 @@ static void grp_limit(int arg)
         }
     }
 }
+#ifdef LONG_DRIP
+#define DRIP_FROM 5
+#define DRIP_TO 9
+#else
+#define DRIP_FROM 0
+#define DRIP_TO 5
+#endif
 static void grp_drip(int arg)
 {
     static const char *const n[] = { "body", "head", "silent_after_the_first_piece", "15_s_silent_after_the_first_piece", "15_s_without_an_answer" }, *const pa[] = { "/drip", "/driphead", "/dripsilent", "/dripsilent", "/dripnone" };
@@ -413,21 +451,22 @@ static void grp_drip(int arg)
     (void)arg;
     net();
     g_piece = 5; g_pieces = 8; g_gap = 400;             /* 3.2 s in all, the timeout is 1 s */
-    for (w = 0; w < 2; w++) for (k = 0; k < 5; k++) {
-        DWORD t0, t1, t2, n1 = 0, tot = 0, to = 1000, e1 = 0, e2 = 0;
+    for (w = 0; w < 2; w++) for (k = DRIP_FROM; k < DRIP_TO; k++) {
+        static const DWORD tos[] = { 1000, 1000, 1000, 1000, 1000, 250, 3000, 6000, 10000 };
+        DWORD t0, t1, t2, n1 = 0, tot = 0, to = tos[k], e1 = 0, e2 = 0;
         char b[200];
-        if (!CASE("%s.receive_timeout_1000.%s", wn[w], n[k])) continue;
+        if (!CASE("%s.receive_timeout_%lu.%s", wn[w], to, n[k > 4 ? 4 : k])) continue;
         g_silence = k > 2 ? 15000 : 3000;
         t0 = GetTickCount(); t1 = t0;
         if (w) {
             WCHAR p[40]; void *c, *r;
-            _snwprintf(p, 40, L"%hs", pa[k]);
+            _snwprintf(p, 40, L"%hs", pa[k > 4 ? 4 : k]);
             c = h_conn(g_direct, L"127.0.0.1", (WORD)g_pt[0], 0); r = h_req(c, NULL, p, NULL, NULL, NULL, 0);
-            h_times(r, 0, 1000, 1000, 1000); { DWORD rr = 1000; h_set(r, 7 /* WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT */, &rr, 4); }
+            h_times(r, 0, 1000, 1000, (int)to); { DWORD rr = to; h_set(r, 7 /* WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT */, &rr, 4); }
             CALL(h_send(r, NULL, 0, NULL, 0, 0, 0) && h_recv(r, NULL)); e1 = g_err; t1 = GetTickCount();
             if (g_ret) { SetLastError(0); while (h_read(r, b, sizeof b, &n1) && n1) tot += n1; e2 = GetLastError(); }
         } else {
-            HINTERNET c = InternetConnectA(g_idirect, "127.0.0.1", (INTERNET_PORT)g_pt[0], NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0), r = HttpOpenRequestA(c, NULL, pa[k], NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+            HINTERNET c = InternetConnectA(g_idirect, "127.0.0.1", (INTERNET_PORT)g_pt[0], NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0), r = HttpOpenRequestA(c, NULL, pa[k > 4 ? 4 : k], NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
             InternetSetOptionA(r, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, 4); InternetSetOptionA(r, INTERNET_OPTION_DATA_RECEIVE_TIMEOUT, &to, 4);
             CALL(HttpSendRequestA(r, NULL, 0, NULL, 0)); e1 = g_err; t1 = GetTickCount();
             if (g_ret) { SetLastError(0); while (InternetReadFile(r, b, sizeof b, &n1) && n1) tot += n1; e2 = GetLastError(); }
@@ -439,13 +478,18 @@ static void grp_drip(int arg)
 }
 static const Group groups[] = {
     { "net2_env", grp_env, 0, 0, 5000 },
+#ifndef LONG_DRIP
     { "expires", grp_expires, 0, 0, 14000 },
     { "domain", grp_domain, 0, 0, 40000 },
     { "export", grp_export, 0, 0, 5000 },
     { "import", grp_import, 0, 0, 5000 },
+    { "import_max", grp_import_max, 0, 0, 10000 },
     { "securelo", grp_securelo, 0, 0, 40000 },
     { "redirect", grp_redirect, 0, 0, 5000 },
-    { "drip", grp_drip, 0, 0, 90000 },
+#endif
+    { "drip", grp_drip, 0, 0, 80000 },
+#ifndef LONG_DRIP
     { "limit", grp_limit, 0, 0, 25000 },
+#endif
 };
 int main(int argc, char **argv) { (void)ROWST; (void)guarded; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440net2"); }
