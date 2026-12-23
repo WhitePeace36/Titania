@@ -21,9 +21,11 @@
  */
 #include "user.h"
 #include "com.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/k32_alloc.h"
+#include "util/owned_calls.h"
 #include "util/read_once.h"
 #include <new>
 #include <string>
@@ -183,6 +185,8 @@ std::vector<UINT> formats_of(IDataObject_ *d)
     std::vector<UINT> out;
     IEnumFORMATETC_ *en = nullptr;
     if (SUCCEEDED(d->EnumFormatEtc(1 /* DATADIR_GET */, &en)) && en) {
+        tt::CallRefs refs;
+        refs.hold(en);
         FORMATETC_ f;
         int n = 0;
         for (; n < 256 && en->Next(1, &f, nullptr) == S_OK; n++) {
@@ -196,7 +200,7 @@ std::vector<UINT> formats_of(IDataObject_ *d)
                 if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
             }
         }
-        en->Release();
+        refs.undo(en);
         if (n > 0) {
             FORMATETC_ q = { 1 /* CF_TEXT */, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
             d->QueryGetData(&q);
@@ -405,7 +409,8 @@ struct incoming {
     std::string mime;
 };
 incoming in;   /* protected by drop_lock */
-struct dnd_event { int kind; uint64_t id; HWND target; POINT pt; std::vector<std::string> mimes; DWORD allowed; };
+tt::OwnedCalls posted;   /* drop_lock: the events on their way to a window's thread */
+struct dnd_event : tt::OwnedCall { int kind; uint64_t id; HWND target; POINT pt; std::vector<std::string> mimes; DWORD allowed; };
 void feedback(uint64_t id, DWORD eff, const std::string &mime)
 {
     if (id == TEST_OFFER) { test_offer.last_effect = eff; test_offer.last_mime = eff ? mime : std::string(); return; }
@@ -416,6 +421,7 @@ void finish(uint64_t id, DWORD eff)
     if (id == TEST_OFFER) { test_offer.finished = true; test_offer.finish_effect = eff; return; }
     tt_wl_dnd_finish(id, actions_of_effect(eff));
 }
+void unpin(void *o) { ((IncomingRefs *)o)->unpin(); }
 void forget_current(bool leave, uint64_t only_id = 0)
 {
     IncomingRefs *old = nullptr;
@@ -426,17 +432,30 @@ void forget_current(bool leave, uint64_t only_id = 0)
         in = incoming();
     }
     if (old) {
+        tt::CallRefs refs;
+        refs.hold(old, unpin);
         if (leave && old->t) old->t->DragLeave();
-        old->unpin();
     }
+}
+/* the event is over: a drop nobody answered (its target did not come back, its thread ended) took nothing */
+void event_over(void *p)
+{
+    dnd_event *e = (dnd_event *)p;
+    if (e->kind == 3) finish(e->id, 0);
+    delete e;
 }
 void on_dnd(void *p)
 {
-    dnd_event *e = (dnd_event *)p;
+    dnd_event *e;
+    { tt::ScopedLock l(drop_lock); e = static_cast<dnd_event *>(posted.take(p)); }
+    if (!e) return;
+    tt::CallRefs refs;   /* the target may raise an exception */
+    refs.hold(e, event_over);
     POINTL_ pt = { e->pt.x, e->pt.y };
     DWORD keys = key_state() | MK_LBUTTON;
     HWND th = nullptr;
     IDropTarget_ *t = e->kind == 2 ? nullptr : target_of(e->target, &th);
+    if (t) refs.hold(t);
     bool entered_new = false, same_id = false;
     IncomingRefs *old = nullptr, *over = nullptr;
     DWORD over_allowed = 0;
@@ -455,8 +474,9 @@ void on_dnd(void *p)
     }
     if (entered_new) {   /* entered a (new) target */
         if (old) {
+            refs.hold(old, unpin);
             if (same_id && old->t) old->t->DragLeave();
-            old->unpin();
+            refs.undo(old);
         }
         if (t) {
             DWORD allowed = e->allowed ? e->allowed : DROPEFFECT_COPY | DROPEFFECT_MOVE;
@@ -473,8 +493,9 @@ void on_dnd(void *p)
             if (src_data) { src_data->AddRef(); data = src_data; }
             else data = new OfferData(e->id, e->mimes);
             IncomingRefs *nr = new IncomingRefs(t, data);
-            t = nullptr;
+            refs.give(t);
             nr->pin();   /* keep alive across DragEnter even if DragEnter re-enters */
+            refs.hold(nr, unpin);
             IncomingRefs *prev = nullptr;
             {
                 tt::ScopedLock l(drop_lock);
@@ -492,7 +513,7 @@ void on_dnd(void *p)
                 if (in.obj == nr && in.id == e->id) in.effect = masked;
             }
             feedback(e->id, masked, mime);
-            nr->unpin();
+            refs.undo(nr);
         } else {
             {
                 tt::ScopedLock l(drop_lock);
@@ -501,6 +522,7 @@ void on_dnd(void *p)
             feedback(e->id, 0, std::string());
         }
     } else if (over) {   /* over the same target */
+        refs.hold(over, unpin);
         DWORD eff = over_allowed;
         if (FAILED(over->t->DragOver(keys, pt, &eff))) eff = 0;
         DWORD masked = eff & over_allowed;
@@ -515,9 +537,8 @@ void on_dnd(void *p)
             }
         }
         if (changed) feedback(e->id, masked, fb_mime);
-        over->unpin();
+        refs.undo(over);
     }
-    if (t) t->Release();
     if (e->kind == 2) forget_current(true, e->id);
     else if (e->kind == 3) {
         IncomingRefs *drop_obj = nullptr;
@@ -531,6 +552,7 @@ void on_dnd(void *p)
             drop_allowed = in.allowed;
             in = incoming();
         }
+        if (drop_obj) refs.hold(drop_obj, unpin);
         DWORD eff = 0;
         if (can_drop) {
             eff = drop_allowed;
@@ -539,11 +561,19 @@ void on_dnd(void *p)
         } else if (do_leave && drop_obj && drop_obj->t) {
             drop_obj->t->DragLeave();
         }
-        if (drop_obj) drop_obj->unpin();
+        if (drop_obj) refs.undo(drop_obj);
         finish(e->id, eff);
+        e->kind = 2;   /* answered */
     }
-    delete e;
 }
+
+/* the drag's own window has the mouse */
+void end_capture(void *cap)
+{
+    if (api<HWND (WINAPI *)(void)>("user32", "GetCapture")() == cap) api<BOOL (WINAPI *)(void)>("user32", "ReleaseCapture")();
+    api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")((HWND)cap);
+}
+void set_cursor(void *c) { api<HANDLE (WINAPI *)(HANDLE)>("user32", "SetCursor")((HANDLE)c); }
 
 /* ---- DoDragDrop without the compositor: the mouse as Windows tracks it ---- */
 HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *effect)
@@ -551,18 +581,18 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
     typedef BOOL (WINAPI *gcp_t)(POINT *); typedef HWND (WINAPI *wfp_t)(POINT); typedef SHORT (WINAPI *gaks_t)(int);
     typedef BOOL (WINAPI *pm_t)(MSG *, HWND, UINT, UINT, UINT); typedef LRESULT (WINAPI *dm_t)(const MSG *);
     typedef DWORD (WINAPI *mw_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
-    typedef HANDLE (WINAPI *gc_t)(void); typedef HANDLE (WINAPI *sc_t)(HANDLE);
+    typedef HANDLE (WINAPI *gc_t)(void);
     typedef HWND (WINAPI *cwe_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
-    typedef HWND (WINAPI *scap_t)(HWND); typedef HWND (WINAPI *gcap_t)(void); typedef BOOL (WINAPI *rcap_t)(void);
-    typedef BOOL (WINAPI *dw_t)(HWND);
+    typedef HWND (WINAPI *scap_t)(HWND);
     gcp_t gcp = api<gcp_t>("user32", "GetCursorPos"); wfp_t wfp = api<wfp_t>("user32", "WindowFromPoint"); gaks_t gaks = api<gaks_t>("user32", "GetAsyncKeyState");
     pm_t pm = api<pm_t>("user32", "PeekMessageW"); dm_t dm = api<dm_t>("user32", "DispatchMessageW"); mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects");
-    HANDLE saved_cursor = api<gc_t>("user32", "GetCursor")();
+    tt::CallRefs refs;   /* undone at the end, last first, also when the source or a target raises an exception */
+    refs.hold(api<gc_t>("user32", "GetCursor")(), set_cursor);
     WCHAR cls_static[] = { 'S','T','A','T','I','C',0 };
     WCHAR empty_w[] = { 0 };
     /* hidden capture window so GetCapture() is non-NULL during callbacks without blocking WindowFromPoint */
     HWND cap = api<cwe_t>("user32", "CreateWindowExW")(0, cls_static, empty_w, 0x80000000u /* WS_POPUP */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
-    if (cap) api<scap_t>("user32", "SetCapture")(cap);
+    if (cap) { refs.hold(cap, end_capture); api<scap_t>("user32", "SetCapture")(cap); }
     IDropTarget_ *cur = nullptr;
     HWND cur_hwnd = nullptr;
     DWORD eff = 0;
@@ -583,7 +613,8 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
         HWND under = wfp(p), th = nullptr;
         IDropTarget_ *t = under ? target_of(under, &th) : nullptr;
         if (th != cur_hwnd) {
-            if (cur) { cur->DragLeave(); cur->Release(); }
+            if (t) refs.hold(t);
+            if (cur) { cur->DragLeave(); refs.undo(cur); }
             cur = t; cur_hwnd = th; t = nullptr;
             eff = 0;
             if (cur) { DWORD e = ok; if (FAILED(cur->DragEnter(data, keys, pl, &e))) e = 0; eff = e & ok; }
@@ -631,21 +662,21 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
         }
         if (gaks(0x1B) < 0) escape = true;
     }
-    if (cur) cur->Release();
-    if (cap) {
-        if (api<gcap_t>("user32", "GetCapture")() == cap) api<rcap_t>("user32", "ReleaseCapture")();
-        api<dw_t>("user32", "DestroyWindow")(cap);
-    }
-    api<sc_t>("user32", "SetCursor")(saved_cursor);
     *effect = eff;
     return result;
 }
 
 /* ---- DoDragDrop as a Wayland drag ---- */
-struct src_event { int ev; std::string mime; int fd; uint32_t action; };
+struct src_event : tt::OwnedCall { int ev; std::string mime; int fd; uint32_t action; };
+tt::OwnedCalls src_posted;   /* drop_lock */
+void src_event_over(void *p) { src_event *e = (src_event *)p; if (e->fd >= 0) close(e->fd); delete e; }
 void on_src_event(void *p)   /* the dragging thread */
 {
-    src_event *e = (src_event *)p;
+    src_event *e;
+    { tt::ScopedLock l(drop_lock); e = static_cast<src_event *>(src_posted.take(p)); }
+    if (!e) return;
+    tt::CallRefs refs;   /* the data object may raise an exception: who reads its data sees the end */
+    refs.hold(e, src_event_over);
     if (src.active && src.wayland) switch (e->ev) {
     case TT_DRAG_SEND: {
         UINT fmt = tt_clip_format_of_mime(e->mime), use = fmt;
@@ -662,18 +693,12 @@ void on_src_event(void *p)   /* the dragging thread */
     case TT_DRAG_FINISHED: src.finished = true; break;
     case TT_DRAG_CANCELLED: src.cancelled = true; break;
     }
-    if (e->fd >= 0) close(e->fd);
-    delete e;
 }
 void src_callback(int ev, const char *mime, int fd, uint32_t action)   /* the event thread */
 {
-    tt_thread *t;
-    {
-        tt::ScopedLock l(drop_lock);
-        t = src.active ? src.thread : nullptr;
-    }
-    src_event *e = new src_event{ ev, mime ? mime : "", fd, action };
-    if (!t || !tt_post_thread_call(t, on_src_event, e)) { if (fd >= 0) close(fd); delete e; }
+    src_event *e = new src_event{ {}, ev, mime ? mime : "", fd, action };
+    tt::ScopedLock l(drop_lock);
+    if (!src.active || !src_posted.post(src.thread, on_src_event, e)) src_event_over(e);
 }
 HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
 {
@@ -681,7 +706,9 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
     typedef DWORD (WINAPI *mw_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD); typedef SHORT (WINAPI *gaks_t)(int);
     pm_t pm = api<pm_t>("user32", "PeekMessageW"); dm_t dm = api<dm_t>("user32", "DispatchMessageW");
     mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects"); gaks_t gaks = api<gaks_t>("user32", "GetAsyncKeyState");
-    HANDLE saved_cursor = api<HANDLE (WINAPI *)(void)>("user32", "GetCursor")();
+    tt::CallRefs refs;   /* as in local_drag */
+    refs.hold(api<HANDLE (WINAPI *)(void)>("user32", "GetCursor")(), set_cursor);
+    refs.hold(&src, [](void *) { tt_wl_drag_end(); });
     DWORD last_fb = (DWORD)-1;
     HRESULT result = DRAGDROP_S_CANCEL;
     *effect = 0;
@@ -714,12 +741,32 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
         if (fb != last_fb) { last_fb = fb; if (source->GiveFeedback(fb) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(fb); }
         mw(0, nullptr, FALSE, 20, 0x04FF);
     }
-    tt_wl_drag_end();
-    api<HANDLE (WINAPI *)(HANDLE)>("user32", "SetCursor")(saved_cursor);
     return result;
 }
 
+void source_over(void *) { tt::ScopedLock l(drop_lock); src = source_state(); }
+
 }   // namespace
+
+/* a thread ends (its windows are gone): what is left in its queue is answered, and a drag it was in the middle of ends */
+void tt_ole_thread_exit(tt_thread *t)
+{
+    if (posted.empty() && src_posted.empty() && __atomic_load_n(&src.thread, __ATOMIC_RELAXED) != t) return;
+    bool drag = false;
+    for (;;) {
+        dnd_event *e; src_event *s;
+        {
+            tt::ScopedLock l(drop_lock);
+            e = static_cast<dnd_event *>(posted.take_from(t));
+            s = e ? nullptr : static_cast<src_event *>(src_posted.take_from(t));
+            if (!e && !s && src.active && src.thread == t) { drag = src.wayland; src = source_state(); }
+        }
+        if (e) event_over(e);
+        else if (s) src_event_over(s);
+        else break;
+    }
+    if (drag) tt_wl_drag_end();
+}
 
 /* event thread: the window with a registered drop target at a surface point of top, or NULL (then
  * the files path, WM_DROPFILES, applies); screen gets the point in screen coordinates */
@@ -733,8 +780,13 @@ void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::
 {
     tt_window *w = tt_window_get(target);
     tt_thread *t = w ? w->thread : nullptr;
-    dnd_event *e = t ? new dnd_event{ kind, id, target, screen, mimes, effect_of_action(src_actions) } : nullptr;
-    if (!e || !tt_post_thread_call(t, on_dnd, e)) { if (kind == 3) finish(id, 0); delete e; }
+    dnd_event *e = new dnd_event{ {}, kind, id, target, screen, mimes, effect_of_action(src_actions) };
+    bool sent;
+    {
+        tt::ScopedLock l(drop_lock);
+        sent = t && tt_window_get(target) && posted.post(t, on_dnd, e);   /* (a thread that ends has no window any more when it looks at what is left) */
+    }
+    if (!sent) event_over(e);
 }
 
 bool tt_ole_initialized(void);   /* misc.cpp */
@@ -789,6 +841,8 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
         src = source_state();
         src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current(); tt_thread_pin(src.thread);
     }
+    tt::CallRefs refs;   /* the program's objects may raise an exception */
+    refs.hold(&src, source_over);
     std::vector<std::string> mimes = tt_clip_mimes_of_formats(formats_of(data));
     drag_image img = {};
     IDataObject_ *gone = nullptr;
@@ -798,12 +852,8 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
     }
     if (gone) gone->Release();
     tt_drag_icon icon = { img.w, img.h, (int)img.hot.x, (int)img.hot.y, img.px.empty() ? nullptr : img.px.data() };
-    HRESULT hr;
-    if (!mimes.empty() && tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) { src.wayland = true; hr = wayland_drag(source, ok, effect); }
-    else hr = local_drag(data, source, ok, effect);
-    tt::ScopedLock l(drop_lock);
-    src = source_state();
-    return hr;
+    if (!mimes.empty() && tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) { src.wayland = true; return wayland_drag(source, ok, effect); }
+    return local_drag(data, source, ok, effect);
 }
 /* the test hook (TITANIA_TEST_HOOKS=1): a fake Wayland offer through the same path. Kinds 0-3 as
  * tt_ole_on_dnd at surface point (x, y) of top (kind 0 takes "mime\0data\0...\0" items); kind 4

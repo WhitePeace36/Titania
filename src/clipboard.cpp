@@ -34,6 +34,7 @@
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
+#include "util/owned_calls.h"
 #include "util/poll_eintr.h"
 #include "util/url_pct.h"
 #include <fcntl.h>
@@ -1785,10 +1786,13 @@ void start_writer(int fd, const export_item &x)
     pthread_attr_destroy(&a);
 }
 /* a delayed format, on the owner's thread: WM_RENDERFORMAT, then the snapshot */
-struct delayed_job { int fd; std::string mime; uint64_t gen; };
+struct delayed_job : tt::OwnedCall { int fd; std::string mime; uint64_t gen; };
+tt::OwnedCalls delayed_jobs;   /* clip_lock */
 void render_delayed(void *p)
 {
-    delayed_job *j = (delayed_job *)p;
+    delayed_job *j;
+    { tt::ScopedLock l(clip_lock); j = static_cast<delayed_job *>(delayed_jobs.take(p)); }
+    if (!j) return;
     export_item x{ j->mime, 0, std::string(), false, std::string() };
     {
         tt::ScopedLock l(clip_lock);
@@ -1813,8 +1817,9 @@ void draw_clipboard(HWND viewer, HWND owner)
 {
     if (in_draw_clipboard) return;
     in_draw_clipboard = true;
-    struct Guard { ~Guard() { in_draw_clipboard = false; } } guard;
+    tt_unwind_entry on_unwind(nullptr, [](void *) { in_draw_clipboard = false; });   /* a viewer of this thread may not come back */
     u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
+    in_draw_clipboard = false;
 }
 void notify_listeners()
 {
@@ -2055,9 +2060,9 @@ void tt_user_on_clip_send(const char *mime, int fd)
         if (x.mime != mime) continue;
         if (!x.delayed) { start_writer(fd, x); return; }
         if (clip_owner_thread) {
-            auto *j = new (std::nothrow) delayed_job{ fd, mime, export_gen };
+            auto *j = new (std::nothrow) delayed_job{ {}, fd, mime, export_gen };
             if (j) {
-                if (tt_post_thread_call(clip_owner_thread, render_delayed, j)) return;
+                if (delayed_jobs.post(clip_owner_thread, render_delayed, j)) return;
                 delete j;
             }
         }
@@ -2218,15 +2223,22 @@ void tt_clip_process_exit(void)
     if (tt_window_get(__atomic_load_n(&clip_viewer, __ATOMIC_ACQUIRE))) in_draw_clipboard = true;
     tt_CloseClipboard();
 }
-/* a thread ends: the clipboard it left open closes, and it renders no delayed format any more */
+void tt_ole_thread_exit(tt_thread *t);   /* oledrag.cpp */
+/* a thread ends (its windows are gone): the clipboard it left open closes, and it renders no delayed format any more */
 void tt_clip_thread_exit(tt_thread *t)
 {
+    tt_ole_thread_exit(t);
     /* (what is this thread's changes on this thread only; the lock may be held while a clipboard is read) */
     if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == (DWORD)t->tid) tt_CloseClipboard();
-    if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t) return;
+    if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t && delayed_jobs.empty()) return;
     tt::ScopedLock l(clip_lock);
     if (clip_owner_thread == t) clip_owner_thread = nullptr;
     if (clip_owner && !is_valid_wnd(clip_owner)) { clip_owner = nullptr; clip_owner_thread = nullptr; }
+    while (delayed_job *j = static_cast<delayed_job *>(delayed_jobs.take_from(t))) {   /* asked for in its queue: what was rendered at the window's end, else nothing */
+        if (j->gen == export_gen) tt_user_on_clip_send(j->mime.c_str(), j->fd);
+        else close(j->fd);
+        delete j;
+    }
 }
 static WINAPI BOOL tt_EmptyClipboard(void)
 {
