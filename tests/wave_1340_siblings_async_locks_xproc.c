@@ -366,6 +366,20 @@ static DWORD WINAPI dw_touch_thread(void *arg)
     return 0;
 }
 
+/* a new file every few ms: the first call makes the watch, and one file made before that would never be reported */
+static volatile LONG g_dw_returned;
+static DWORD WINAPI dw_touch_until_returned(void *arg)
+{
+    WCHAR f[MAX_PATH];
+    Sleep(80);
+    for (int i = 0; !g_dw_returned; i++, Sleep(5)) {
+        wsprintfW(f, L"%s\\a%d.txt", (const WCHAR *)arg, i);
+        HANDLE h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    return 0;
+}
+
 static void test_dirwatch_siblings(void)
 {
     WCHAR tmp[MAX_PATH], dir[MAX_PATH], f1[MAX_PATH], f2[MAX_PATH];
@@ -385,9 +399,10 @@ static void test_dirwatch_siblings(void)
         BYTE buf[1024];
         g_dw_apc_called = 0;
         g_dw_apc_ctx = NULL;
-        HANDLE th = CreateThread(NULL, 0, dw_touch_thread, f1, 0, NULL);
+        HANDLE th = CreateThread(NULL, 0, dw_touch_until_returned, dir, 0, NULL);
         NTSTATUS st = pNtNotifyChangeDirectoryFile(hsync, ev, (void *)dw_apc_fn, (void *)(ULONG_PTR)0x4242,
                                                    &iosb, buf, sizeof(buf), FILE_NOTIFY_CHANGE_FILE_NAME, FALSE);
+        g_dw_returned = 1;
         WaitForSingleObject(th, 3000);
         CloseHandle(th);
         CHECK(st == STATUS_SUCCESS, "SIB-IO1: sync NtNotifyChangeDirectoryFile expected 0, got 0x%08lx", (unsigned long)st);

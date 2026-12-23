@@ -39,6 +39,7 @@ static void WINAPI routine(DWORD err, DWORD bytes, OVERLAPPED *ov)
 { (void)ov; routine_err = err; routine_bytes = bytes; InterlockedIncrement(&routine_calls); }
 
 static DWORD WINAPI make_later(void *p) { Sleep(100); touch((const WCHAR *)p, "x"); return 0; }
+static DWORD WINAPI cancel_sync(void *thread) { while (!CancelSynchronousIo((HANDLE)thread)) Sleep(1); return 0; }
 
 static DWORD WINAPI cancel_io_thread(void *d) { return !CancelIo((HANDLE)d); }
 
@@ -693,8 +694,25 @@ static int calls_meanwhile(const char *dir, const char *request)
     return fails != 0;
 }
 
+static int replace_in_root(void)   /* prints the first change */
+{
+    static DWORD buf[1024];
+    const FILE_NOTIFY_INFORMATION *r = (const void *)buf;
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    DWORD n = 0;
+    CHECK(CreateDirectoryW(L"Z:\\t", NULL));
+    wcscpy(root, L"Z:\\t"); touch(L"a.txt", "a"); touch(L"b.txt", "b");
+    HANDLE d = CreateFileW(L"Z:\\", FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL));
+    CHECK(MoveFileExW(L"Z:\\t\\a.txt", L"Z:\\t\\b.txt", MOVEFILE_REPLACE_EXISTING));
+    CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0 && GetOverlappedResult(d, &ov, &n, FALSE) && n);
+    printf("%lu %.*ls\n", r->Action, (int)(r->FileNameLength / 2), r->FileName);
+    return fails;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "root")) return replace_in_root();
     if (argc == 4 && !strcmp(argv[1], "calls")) return calls_meanwhile(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "print")) return print_changes(argv[2], argv[3]);
     CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
@@ -709,6 +727,12 @@ int main(int argc, char **argv)
     /* synchronous: blocks until something changes */
     HANDLE d = open_dir(FALSE);
     CHECK(d != INVALID_HANDLE_VALUE);
+    /* the first call makes the watch: what changes before is not reported, and make_later's file would never come */
+    HANDLE self, c;
+    CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    c = CreateThread(NULL, 0, cancel_sync, self, 0, NULL);
+    CHECK(!ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, &n, NULL, NULL) && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(WaitForSingleObject(c, 5000) == WAIT_OBJECT_0); CloseHandle(c); CloseHandle(self);
     HANDLE t = CreateThread(NULL, 0, make_later, (void *)L"a.txt", 0, NULL);
     CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, &n, NULL, NULL) && n > 0 && has(buf, n, FILE_ACTION_ADDED, L"a.txt"));
     WaitForSingleObject(t, INFINITE); CloseHandle(t);

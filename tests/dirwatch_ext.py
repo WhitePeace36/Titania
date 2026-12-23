@@ -85,6 +85,23 @@ try:
         got = sync() + sync() + sync()
         check("made in new directories, watcher awake", sorted(got) == want, set(want) ^ set(got) or got)
 
+    # Many new directories with something in them at once: a CreateDirectoryW waits until they are watched, not until all is
+    # listed and reported. Bug: it listed them itself. (All records fit into the buffer: none may be lost.)
+    shares = []
+    for r in range(3):
+        with Stopped():
+            want = fill(["f%d_%d" % (r, i) for i in range(500)])
+            touch(REQ)
+        t, got = time.monotonic(), []
+        while len(got) < len(want) + 1:
+            got.append(line())
+            if got[-1] == "mkdir": answer = time.monotonic() - t
+        shares.append(answer / (time.monotonic() - t))
+        got.remove("mkdir")
+        check("many new directories", sorted(got) == want, (len(got), sorted(set(want) ^ set(got))[:5]))
+    print("CreateDirectoryW while new directories are listed (share of it): " + " ".join("%.2f" % s for s in shares))
+    check("CreateDirectoryW while new directories are listed", sorted(shares)[1] < 0.6, shares)
+
     # A directory created and renamed at once. Bug: only the old name was tried, so it was never watched.
     with Stopped():
         for i in range(20):
@@ -246,6 +263,16 @@ try:
     print("longest call during a scan (share of it, ms):", shares)
     check("another directory during a scan", min(shares)[0] < 0.5, shares)
     check("exit status", p.wait() == 0, p.returncode)
+
+    # A file replaced while Z:\\ is watched. Bug: no path was below "/", so there was no REMOVED for it. (In a sandbox with a
+    # small Z:\\: the host's is in a directory that cannot be listed.)
+    sandbox = ["bwrap", "--perms", "0111", "--dir", "/host", "--dev-bind", "/", "/host/r"] + \
+              [a for e in os.listdir("/") for a in ("--symlink", "/host/r/" + e, "/" + e)]
+    if subprocess.run(sandbox + ["true"], stderr=subprocess.DEVNULL).returncode:
+        print("skip: a file replaced below Z:\\ (no usable bwrap)")
+    else:
+        r = subprocess.run(sandbox + ["--chdir", os.getcwd(), sys.argv[1], sys.argv[2], "root"], stdout=subprocess.PIPE)
+        check("a file replaced below Z:\\", r.returncode == 0 and r.stdout.strip() == b"2 t\\b.txt", (r.returncode, r.stdout))
 except (TimeoutError, EOFError) as e:
     check("no answer:", False, e)
 finally:
