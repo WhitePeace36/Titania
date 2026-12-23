@@ -450,7 +450,7 @@ static DWORD alive_token(void)
     if (fd >= 0) { __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE); return 0; }
     int e = errno;
     tt_log("shobj: no liveness token (%s): no shared object\n", strerror(e));
-    return ns_error(e);
+    return e == EMFILE || e == ENFILE ? ERROR_TOO_MANY_OPEN_FILES : ERROR_NOT_ENOUGH_MEMORY;   /* (never "access denied": it says nothing about the name) */
 }
 static bool owner_alive(uint32_t tid, uint32_t lock_pid, bool held_long)
 {

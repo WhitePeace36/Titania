@@ -83,6 +83,7 @@ c_errors() {
     prlimit --pid "$W" --nofile=1024:
     say create second 0; say open third 2; say section fourth 0; say pns fifth 0
     hush
+    chmod 0 "$D/alive"; talk; say create sixth 8; hush; chmod 600 "$D/alive"   # no liveness token: no question of rights
 }
 c_services() {
     talk; say service tt-one 0; rm -r "$T/p/services"; say service tt-two 0
