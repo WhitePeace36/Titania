@@ -4,7 +4,8 @@
  * lock and no "in progress" mark stays behind (a second thread still gets through), and Pause or Stop wins over an
  * IMediaControl::Run that is still cueing or starting its filters. A call that waits for another thread answers the
  * messages which the program's object on that thread sends to a window of the waiting thread. The audio renderer's
- * clock never runs backwards or stands, and an MFPlay callback arrives on the thread that made the player.
+ * clock never runs backwards or stands, and an MFPlay callback arrives on the thread that made the player. A thread that
+ * TerminateThread ends inside the program's object runs no Release and leaves nothing that others wait for.
  *
  * "wave_1440_media_lock_faults.exe <part>" runs one part only.
  */
@@ -53,6 +54,13 @@ static LONG CALLBACK on_fault(PEXCEPTION_POINTERS ep)
 
 static BYTE *g_bad;   /* a page without access */
 #define BAD(type) ((type *)g_bad)
+static volatile LONG g_hold;   /* the object that would raise does not come back instead (part_ended) */
+static HANDLE g_held;
+static void raise_now(void)
+{
+    if (InterlockedExchange(&g_hold, 0)) { SetEvent(g_held); Sleep(INFINITE); }
+    *(volatile BYTE *)g_bad = 1;
+}
 
 /* ---- the call on another thread, which must come back ---- */
 typedef struct { HRESULT (*fn)(void *); void *arg; HRESULT hr; } Other;
@@ -179,7 +187,7 @@ static ULONG WINAPI st_release(IStream *s) { return InterlockedDecrement(&((Stre
 static HRESULT WINAPI st_read(IStream *s, void *p, ULONG n, ULONG *got)
 {
     Stream *m = (Stream *)s;
-    if (m->raise) *(volatile BYTE *)g_bad = 1;
+    if (m->raise) raise_now();
     if (m->pos >= m->size) n = 0;
     memset(p, 0, n);
     for (ULONGLONG i = m->pos; m->head && i < 44 && i < m->pos + n; i++) ((BYTE *)p)[i - m->pos] = m->head[i];
@@ -192,7 +200,7 @@ static HRESULT WINAPI st_write(IStream *s, const void *p, ULONG n, ULONG *put)
     Stream *m = (Stream *)s;
     (void)p;
     send_once();
-    if (m->raise) *(volatile BYTE *)g_bad = 1;
+    if (m->raise) raise_now();
     m->pos += n;
     if (put) *put = n;
     return S_OK;
@@ -1968,7 +1976,7 @@ typedef struct { struct { HRESULT (WINAPI *qi)(void *, REFIID, void **); ULONG (
 /* which method of the program raises, once */
 enum { AT_NOTHING, AT_INPUT, AT_OUTPUT, AT_FLUSH, AT_RECEIVE, AT_EOS, AT_CONNECT, AT_NOTIFY, AT_DIRECTION };
 static volatile LONG g_raise_at;
-static void raise_at(int where) { if (InterlockedCompareExchange(&g_raise_at, AT_NOTHING, where) == where) *(volatile BYTE *)g_bad = 1; }
+static void raise_at(int where) { if (InterlockedCompareExchange(&g_raise_at, AT_NOTHING, where) == where) raise_now(); }
 
 #define RAISES_AT(where, call) do { g_raise_at = (where); RAISES(call); CHECK(g_raise_at == AT_NOTHING, "%s raised elsewhere", #call); } while (0)
 
@@ -2239,6 +2247,76 @@ static void part_pin_connect_raises(void)
         }
     }
     dmo_close(&t);
+}
+
+/* A thread that TerminateThread ends inside the program's object: none of the program's code runs on it any more, not even a
+ * Release of what the call holds, and nobody waits for it. `last`: released meanwhile, so that the call has the last reference */
+static void ended(HRESULT (*fn)(void *), void *arg, volatile LONG *refs, IMFByteStream *last, const char *what)
+{
+    Other o = { fn, arg, E_FAIL };
+    ResetEvent(g_held);
+    g_hold = 1;
+    HANDLE h = CreateThread(NULL, 0, other_main, &o, 0, NULL);
+    CHECK(WaitForSingleObject(g_held, 3000) == WAIT_OBJECT_0, "%s: the program's object was not called", what);
+    g_hold = 0;
+    if (last) IMFByteStream_Release(last);
+    LONG n = *refs;
+    CHECK(TerminateThread(h, 1) && WaitForSingleObject(h, 3000) == WAIT_OBJECT_0, "%s: TerminateThread", what);
+    CHECK(*refs == n, "%s: the ended thread called Release: %ld references, %ld before", what, *refs, n);
+    CloseHandle(h);
+}
+typedef struct { IPin *pin, *peer; AM_MEDIA_TYPE mt; } ConnectArg;
+static HRESULT pin_connect(void *p) { ConnectArg *a = p; return IPin_Connect(a->pin, a->peer, &a->mt); }
+static HRESULT pin_receive_connection(void *p) { ConnectArg *a = p; return IPin_ReceiveConnection(a->pin, a->peer, &a->mt); }
+static HRESULT process_sample(void *p) { void **a = p; return IMFStreamSink_ProcessSample((IMFStreamSink *)a[0], (IMFSample *)a[1]); }
+static HRESULT filter_state(void *f) { FILTER_STATE s; return IBaseFilter_GetState((IBaseFilter *)f, 0, &s); }
+static void part_ended(void)
+{
+    static Stream st = { { &g_st_vtbl }, FALSE, 4096, 0 }, out = { { &g_st_vtbl }, FALSE, 0, 0 };
+    static DmoTest t[4];
+    static ConnectArg c;
+    IMFByteStream *bs = NULL;
+    HRESULT hr = MFCreateMFByteStreamOnStream(&st.s, &bs);
+    g_held = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(hr == S_OK && bs, "MFCreateMFByteStreamOnStream %#lx", hr);
+    for (int i = 0; i < 3; i++) {
+        st.raise = TRUE;
+        ended(i == 1 ? bs_write : bs_read, bs, &st.refs, i == 2 ? bs : NULL, i == 1 ? "IStream::Write" : i ? "IStream::Read, last reference" : "IStream::Read");
+        st.raise = FALSE;
+        if (i < 2) CHECK(other_thread(bs_read, bs, &hr) && hr == S_OK, "Read after a thread was ended in the stream: %#lx", hr);
+    }
+
+    IMFStreamSink *ss = NULL;
+    IMFMediaSink *sink = make_mp3_sink(&out, &bs, &ss);
+    void *sample[2] = { ss, make_sample(64) };
+    out.raise = TRUE;
+    ended(process_sample, sample, &out.refs, NULL, "ProcessSample of a file sink");
+    out.raise = FALSE;
+    ULONGLONG at = out.pos;
+    CHECK(other_thread(process_sample, sample, &hr) && hr == S_OK && out.pos - at >= 64, "the next sample: %#lx, %llu bytes", hr, out.pos - at);
+    CHECK(other_thread(sink_shutdown, sink, &hr) && hr == S_OK, "Shutdown of the file sink: %#lx", hr);
+
+    int n = 0;
+    audio_type((DMO_MEDIA_TYPE *)&c.mt);
+    for (int where = AT_CONNECT; where <= AT_NOTIFY; where++, n++) {
+        if (!dmo_open(&t[n])) return;
+        c.pin = t[n].out; c.peer = &t[n].down.p;
+        g_raise_at = where;
+        ended(pin_connect, &c, &t[n].down.refs, NULL, "IPin::Connect");
+        CHECK(other_thread(filter_state, t[n].f, &hr), "GetState after Connect");
+        CoRevokeClassObject(t[n].cookie);
+    }
+    if (!dmo_open(&t[n])) return;
+    c.pin = t[n].in; c.peer = &t[n].up.p;
+    g_raise_at = AT_DIRECTION;
+    ended(pin_receive_connection, &c, &t[n].up.refs, NULL, "IPin::ReceiveConnection");
+    CoRevokeClassObject(t[n++].cookie);
+    if (!dmo_open(&t[n]) || !dmo_connect(&t[n])) return;
+    IBaseFilter_Run(t[n].f, 0);
+    g_raise_at = AT_INPUT;
+    ended(receive, t[n].recv, &g_dmo_refs, NULL, "IMediaObject::ProcessInput");
+    CHECK(other_thread(receive, t[n].recv, &hr) && hr == S_OK && t[n].down.received == 1, "Receive after a thread was ended in the DMO: %#lx, %ld samples", hr, t[n].down.received);
+    CoRevokeClassObject(t[n].cookie);
 }
 
 /* ---- waits of other calls, and what is left after the last Release ---- */
@@ -2731,7 +2809,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
-    P(sink_last_release), P(clock_last_release), P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises),
+    P(sink_last_release), P(clock_last_release), P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises), P(ended),
     P(mfplay_window), P(mfplay_sta), P(mfplay_modal), P(engine_window), P(engine_last_release), P(event_queue_window), P(render_small), P(mf_render_small), P(audio_rate), P(audio_late), P(audio_readers), P(audio_late_marker),
 };
 

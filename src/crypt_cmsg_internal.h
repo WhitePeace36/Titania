@@ -195,7 +195,7 @@ void msg_close_handle(void *h);
 struct msg_ref {
     struct held { msg_t *p; ~held() { msg_put(p); } } h;
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) explicit msg_ref(msg_t *m = nullptr) : h{ m }, on_unwind(m, [](void *p) { msg_put((msg_t *)p); }) {}
+    __attribute__((always_inline)) explicit msg_ref(msg_t *m = nullptr) : h{ m }, on_unwind(m, [](void *p) { if (!tt_unwind_ending) msg_put((msg_t *)p); }) {}
     msg_ref(const msg_ref &) = delete;
     msg_ref &operator=(const msg_ref &) = delete;
     msg_t *operator->() const { return h.p; }

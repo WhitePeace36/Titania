@@ -659,7 +659,7 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     {
         StreamByteStream *s = (StreamByteStream *)p;
         tt_mutex_unlock_plain(&s->io_);
-        s->Release();
+        if (!tt_unwind_ending) s->Release();
     }
     struct AsyncIoJob {
         StreamByteStream *self;
