@@ -516,7 +516,7 @@ static void full_socket_test(int port)
         if (t > worst) worst = (ULONG)t;
     }
     CHECK(fit[0] + fit[1] + fit[2], "the socket never was full");
-    CHECK(worst < 1000, "ldap_unbind_s behind a full socket: %lu ms", worst);
+    CHECK(worst < 500, "ldap_unbind_s behind a full socket: %lu ms", worst);
     g_base = "cn=a";
 }
 
