@@ -2682,7 +2682,8 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
              * ERROR_NOT_SUPPORTED, and nothing is applied. Segments are accepted and left as they are. The XSTATE
              * part's YMM upper halves go into the frame (x64: the entry loads them on the way out) or, 32-bit, into
              * the registers. */
-            DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : 0;
+            /* the debug registers alone through the pseudo handle: also without this architecture's bit (recorded, q1440.handler.SetThreadContext) */
+            DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : h == (HANDLE)(LONG_PTR)-2 && (f & ~0x00110000u) == 0x10u ? 0x10u : 0;
             DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
 #ifdef __x86_64__
             if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }

@@ -1742,7 +1742,8 @@ static int seh_context_parity_364(void)
         h5_mode = 0;
         RemoveVectoredExceptionHandler(vh);
 
-        /* H6(a): NtContinue with ContextFlags missing CONTEXT_AMD64 (0x10 or CONTEXT_i386|0x10) must NOT restore Dr* */
+        /* H6(a): NtContinue with CONTEXT_i386 | 0x10 applies the debug registers, returns 0 and does not jump; Dr7 = 0 leaves all of them 0.
+         * (Recorded on 26100 for exactly these values, p29_sweep282, seh.c:1758; what stood here before, "nothing applied", was wrong) */
         static DWORD64 dr_stack[128] __attribute__((aligned(16)));
         CONTEXT bad;
         memset(&bad, 0, sizeof bad);
@@ -1751,12 +1752,12 @@ static int seh_context_parity_364(void)
         bad.Rip = (DWORD64)(ULONG_PTR)h4_landing;
         bad.Rsp = (DWORD64)(ULONG_PTR)&dr_stack[96];
         bad.Dr0 = 0xDEADULL; bad.Dr1 = 0xBEEFULL; bad.Dr7 = 0;
-        if (!setjmp(h4_jb)) pNtContinue(&bad, FALSE);
-        memset(&got, 0, sizeof got);
+        volatile NTSTATUS cont = -1;
+        if (!setjmp(h4_jb)) cont = pNtContinue(&bad, FALSE);
+        memset(&got, 0xCC, sizeof got);
         got.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if (!GetThreadContext(GetCurrentThread(), &got) ||
-            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x405 /* bit 10, inferred: as debugapi.c test_hw_breakpoints */) {
-            printf("H6(a) DR mask FAIL: dr0=%#llx dr1=%#llx dr7=%#llx\n",
+        if (cont != 0 || !GetThreadContext(GetCurrentThread(), &got) || got.Dr0 || got.Dr1 || got.Dr2 || got.Dr3 || got.Dr6 || got.Dr7) {
+            printf("H6(a) DR mask FAIL: status=%#lx (-1: it jumped) dr0=%#llx dr1=%#llx dr7=%#llx\n", (unsigned long)cont,
                    (unsigned long long)got.Dr0, (unsigned long long)got.Dr1, (unsigned long long)got.Dr7);
             ok = 0;
         }
