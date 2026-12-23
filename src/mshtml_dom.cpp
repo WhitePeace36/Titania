@@ -5,6 +5,7 @@
  * IHTMLElement1..4,6, IHTMLUniqueName, IEventTarget, IDispatchEx, and typed HTML elements.
  */
 #include "mshtml_internal.h"
+#include "mshtml_text.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
@@ -26,6 +27,7 @@ namespace tt_mshtml {
 
 static constexpr size_t kMaxDomDepth   = 512;
 static constexpr size_t kMaxDomNodes   = 200000;
+static constexpr size_t kMaxDomAttrs   = 256;   /* per element: each new one is compared with all before it */
 static constexpr size_t kMaxStrLen     = 16u * 1024u * 1024u;
 static constexpr HRESULT kEUnexpected  = (HRESULT)0x8000FFFFu;
 static constexpr HRESULT kDispEUnknown = (HRESULT)0x80020006u;
@@ -1378,8 +1380,9 @@ static std::u16string decode_html_entities(const std::u16string &in)
     out.reserve(in.size());
     for (size_t i = 0; i < in.size(); ) {
         if (in[i] == u'&') {
-            size_t semi = in.find(u';', i + 1);
-            if (semi != std::u16string::npos && semi - i <= 12) {
+            size_t semi = i + 1;   /* near only: a page of '&' without ';' must not be searched to its end each time */
+            while (semi < in.size() && semi - i <= 12 && in[semi] != u';') semi++;
+            if (semi < in.size() && in[semi] == u';' && semi - i <= 12) {
                 std::u16string ent = in.substr(i + 1, semi - i - 1);
                 if (ent == u"amp" || ent == u"AMP")      { out.push_back(u'&'); i = semi + 1; continue; }
                 if (ent == u"lt" || ent == u"LT")        { out.push_back(u'<'); i = semi + 1; continue; }
@@ -1387,6 +1390,17 @@ static std::u16string decode_html_entities(const std::u16string &in)
                 if (ent == u"quot" || ent == u"QUOT")    { out.push_back(u'"'); i = semi + 1; continue; }
                 if (ent == u"apos")                      { out.push_back(u'\''); i = semi + 1; continue; }
                 if (ent == u"nbsp")                      { out.push_back(0x00A0); i = semi + 1; continue; }
+                static constexpr struct { const char16_t *name; char16_t c; } kNamed[] = {
+                    { u"ldquo", 0x201C }, { u"rdquo", 0x201D }, { u"lsquo", 0x2018 }, { u"rsquo", 0x2019 },
+                    { u"laquo", 0x00AB }, { u"raquo", 0x00BB }, { u"mdash", 0x2014 }, { u"ndash", 0x2013 },
+                    { u"hellip", 0x2026 }, { u"middot", 0x00B7 }, { u"bull", 0x2022 }, { u"copy", 0x00A9 },
+                    { u"reg", 0x00AE }, { u"trade", 0x2122 }, { u"sect", 0x00A7 }, { u"para", 0x00B6 },
+                    { u"deg", 0x00B0 }, { u"yen", 0x00A5 }, { u"times", 0x00D7 }, { u"ensp", 0x2002 },
+                    { u"emsp", 0x2003 }, { u"thinsp", 0x2009 }, { u"shy", 0x00AD },
+                };
+                char16_t named = 0;
+                for (const auto &k : kNamed) if (ent == k.name) named = k.c;
+                if (named) { out.push_back(named); i = semi + 1; continue; }
                 if (ent.size() >= 2 && ent[0] == u'#') {
                     uint32_t cp = 0;
                     bool ok = false;
@@ -1408,8 +1422,11 @@ static std::u16string decode_html_entities(const std::u16string &in)
                             else { ok = false; break; }
                         }
                     }
-                    if (ok && cp > 0 && cp <= 0xFFFFu) {
-                        out.push_back((char16_t)cp);
+                    if (ok && cp > 0 && cp <= 0x10FFFFu) {
+                        if (cp > 0xFFFFu) {
+                            out.push_back((char16_t)(0xD7C0u + (cp >> 10)));
+                            out.push_back((char16_t)(0xDC00u + (cp & 0x3FFu)));
+                        } else out.push_back((char16_t)cp);
                         i = semi + 1;
                         continue;
                     }
@@ -1472,6 +1489,8 @@ struct DomTree : std::enable_shared_from_this<DomTree> {
     float document_mode_ = 11.0f; /* 5, 7, 8, 9, 10, 11 */
     LONG next_unique_num_ = 1;
     size_t node_count_ = 0;
+    size_t max_nodes_ = kMaxDomNodes;
+    size_t max_attrs_ = kMaxDomAttrs;   /* per element */
     DomNode *root_ = nullptr;     /* strong ref owned by DomTree, detached in teardown */
     std::u16string raw_xmlview_body_; /* preserved verbatim for CLSID_XMLView */
     std::u16string selection_type_ = u"None";
@@ -4965,7 +4984,7 @@ HRESULT WINAPI DomAttr::Attr3Sub::get_ownerElement(void **p)
 static DomNode *create_node_locked(const std::shared_ptr<DomTree> &tree, DomNodeType type,
                                    const std::u16string &name, const std::u16string &data)
 {
-    if (!tree || tree->node_count_ >= kMaxDomNodes) return nullptr;
+    if (!tree || tree->node_count_ >= tree->max_nodes_) return nullptr;
     auto *n = new (std::nothrow) DomNode(tree, type, name, data);
     if (n) tree->node_count_++;
     return n;
@@ -9810,7 +9829,7 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
             std::u16string tail = html.substr(i);
             bool all_ws = true;
             for (char16_t c : tail) if (!is_html_space(c)) { all_ws = false; break; }
-            if (!(full_document && !explicit_body && all_ws && !body_el->children_.empty()))
+            if (!(full_document && !explicit_body && all_ws && body_el && !body_el->children_.empty()))
                 push_text(tail, true);
             break;
         }
@@ -9910,6 +9929,9 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
         std::u16string tname = to_upper_u16(html.substr(st, j - st));
 
         std::vector<std::pair<std::u16string, std::u16string>> attrs;
+        auto set_attrs = [&](DomNode *to) {
+            for (const auto &kv : attrs) if (to->attrs_.size() < tree->max_attrs_) to->set_attr_locked(kv.first, kv.second);
+        };
         bool self_close = false;
         while (j < n) {
             while (j < n && is_html_space(html[j])) j++;
@@ -9941,27 +9963,27 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
                     aval = decode_html_entities(html.substr(vst, j - vst));
                 }
             }
-            if (!aname.empty()) attrs.emplace_back(std::move(aname), std::move(aval));
+            if (!aname.empty() && tree->max_attrs_) attrs.emplace_back(std::move(aname), std::move(aval));
         }
         i = j;
 
         if (full_document) {
             if (tname == u"HTML" && html_el) {
-                for (const auto &kv : attrs) html_el->set_attr_locked(kv.first, kv.second);
+                set_attrs(html_el);
                 continue;
             }
             if (tname == u"HEAD" && head_el) {
-                for (const auto &kv : attrs) head_el->set_attr_locked(kv.first, kv.second);
+                set_attrs(head_el);
                 in_head = true;
                 open_stack.clear();
-                open_stack.push_back(body_el);
+                open_stack.push_back(body_el ? body_el : html_el);   /* a FRAMESET has replaced BODY */
                 open_stack.push_back(head_el);
                 continue;
             }
             if (tname == u"BODY" && body_el) {
                 in_head = false;
                 explicit_body = true;
-                for (const auto &kv : attrs) body_el->set_attr_locked(kv.first, kv.second);
+                set_attrs(body_el);
                 open_stack.clear();
                 open_stack.push_back(body_el);
                 continue;
@@ -9981,12 +10003,11 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
                 }
                 DomNode *fs = create_node_locked(tree, DOM_NODE_ELEMENT, u"FRAMESET");
                 if (fs) {
-                    for (const auto &kv : attrs) fs->set_attr_locked(kv.first, kv.second);
+                    set_attrs(fs);
                     fs->parent_ = html_el;
                     html_el->children_.push_back(fs);
-                    open_stack.clear();
-                    open_stack.push_back(fs);
                 }
+                open_stack.assign(1, fs ? fs : html_el);   /* never the dropped BODY */
                 continue;
             }
         }
@@ -10020,7 +10041,7 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
 
         DomNode *el = create_node_locked(tree, DOM_NODE_ELEMENT, tname);
         if (!el) break;
-        for (const auto &kv : attrs) el->set_attr_locked(kv.first, kv.second);
+        set_attrs(el);
         el->parent_ = par;
         par->children_.push_back(el);
 
@@ -10257,6 +10278,99 @@ void tt_mshtml_dom_ingest_html(const std::shared_ptr<DomTree> &tree, const std::
     }
     pthread_mutex_unlock(&tree->mu_);
     for (DomNode *d : drop) d->Release();
+}
+
+/* the page as text for the painter: what a reader needs of an agreement, without CSS, images or scripts */
+HtmlText tt_mshtml_html_to_text(const std::u16string &html)
+{
+    HtmlText out;
+    auto tree = tt_mshtml_create_dom_tree(nullptr, false);
+    tree->max_nodes_ = 50000;   /* any page a program shows lands here; a node takes about 2 KB */
+    tree->max_attrs_ = 0;       /* none is read here */
+    tt_mshtml_dom_ingest_html(tree, html, false);
+
+    enum Kind { INLINE, SKIP, BLOCK, PARA /* a blank line around it */, LIST, ITEM, CELL };
+    static constexpr struct { const char16_t *tag; Kind kind; } kTags[] = {
+        { u"SCRIPT", SKIP }, { u"STYLE", SKIP }, { u"TITLE", SKIP }, { u"TEMPLATE", SKIP },
+        { u"NOFRAMES", SKIP }, { u"NOEMBED", SKIP },
+        { u"P", PARA }, { u"H1", PARA }, { u"H2", PARA }, { u"H3", PARA }, { u"H4", PARA }, { u"H5", PARA }, { u"H6", PARA },
+        { u"PRE", PARA }, { u"XMP", PARA }, { u"PLAINTEXT", PARA }, { u"BLOCKQUOTE", PARA }, { u"DL", PARA }, { u"HR", PARA },
+        { u"UL", LIST }, { u"OL", LIST }, { u"LI", ITEM }, { u"TD", CELL }, { u"TH", CELL },
+        { u"DIV", BLOCK }, { u"TR", BLOCK }, { u"TABLE", BLOCK }, { u"DT", BLOCK }, { u"DD", BLOCK }, { u"CENTER", BLOCK },
+        { u"ADDRESS", BLOCK }, { u"FORM", BLOCK }, { u"FIELDSET", BLOCK }, { u"LEGEND", BLOCK }, { u"CAPTION", BLOCK },
+        { u"TEXTAREA", BLOCK }, { u"OPTION", BLOCK }, { u"BODY", BLOCK }, { u"SECTION", BLOCK }, { u"ARTICLE", BLOCK },
+        { u"HEADER", BLOCK }, { u"FOOTER", BLOCK }, { u"MAIN", BLOCK }, { u"NAV", BLOCK }, { u"ASIDE", BLOCK }, { u"FIGURE", BLOCK },
+    };
+    struct Frame { DomNode *node; size_t next; Kind kind; uint8_t style; bool pre; };
+    std::vector<Frame> stack;
+    std::vector<int> lists;        /* open lists: an ordered one's last number, -1 for bullets */
+    int newlines = 2;              /* at the end of the text; the start counts as after a blank line */
+    bool space = false;            /* white space seen, not written yet */
+    bool marker = false;           /* a list item's marker was written last: its text goes beside it */
+    uint8_t style = 0;
+    auto put = [&](char16_t c) { out.text.push_back(c); out.style.push_back(style); };
+    auto end_line = [&](int want) {
+        space = false;
+        if (marker) return;
+        style = 0;   /* an empty line is a normal one high, also after a heading */
+        for (; newlines < want; newlines++) put(u'\n');
+    };
+
+    pthread_mutex_lock(&tree->mu_);
+    if (tree->root_) stack.push_back({ tree->root_, 0, INLINE, 0, false });
+    while (!stack.empty()) {
+        Frame &f = stack.back();
+        style = f.style;
+        if (f.next < f.node->children_.size()) {
+            DomNode *n = f.node->children_[f.next++];
+            if (n->type_ == DOM_NODE_TEXT) {
+                for (char16_t c : n->data_) {
+                    if (f.pre && c == u'\n') { put(c); newlines++; marker = false; continue; }
+                    if (f.pre && c == u'\t') c = u' ';
+                    if (c < 0x20 || (c == u' ' && !f.pre)) { if (!f.pre) space = true; continue; }
+                    if (space && !newlines && !marker) put(u' ');
+                    put(c);
+                    space = marker = false;
+                    newlines = 0;
+                }
+                continue;
+            }
+            if (n->type_ != DOM_NODE_ELEMENT) continue;
+            const std::u16string &tag = n->name_;
+            if (tag == u"BR") { put(u'\n'); newlines++; space = marker = false; continue; }
+            Frame c{ n, 0, INLINE, f.style, f.pre };
+            for (const auto &k : kTags) if (tag == k.tag) { c.kind = k.kind; break; }
+            if (c.kind == SKIP) continue;
+            if (tag == u"PRE" || tag == u"XMP" || tag == u"PLAINTEXT" || tag == u"TEXTAREA") c.pre = true;
+            if (tag.size() == 2 && tag[0] == u'H' && tag[1] >= u'1' && tag[1] <= u'6') c.style = (uint8_t)((c.style & 0xF0) | (tag[1] - u'0'));
+            else if ((tag == u"B" || tag == u"STRONG" || tag == u"TH") && !(c.style & 0xF)) c.style |= kHtmlBold;
+            if ((c.kind == LIST || tag == u"BLOCKQUOTE") && c.style < 0xF0) c.style = (uint8_t)(c.style + 0x10);
+            if (c.kind == PARA) end_line(2);
+            else if (c.kind == LIST) { end_line(lists.empty() ? 2 : 1); lists.push_back(tag == u"OL" ? 0 : -1); }
+            else if (c.kind == BLOCK || c.kind == ITEM) end_line(1);
+            else if (c.kind == CELL) space = true;
+            if (c.kind == ITEM) {
+                std::u16string m = u"\u2022 ";
+                if (!lists.empty() && lists.back() >= 0) m = long_to_u16(++lists.back()) + u". ";
+                style = c.style;
+                for (char16_t ch : m) put(ch);
+                marker = true;
+                newlines = 0;
+            }
+            stack.push_back(c);
+        } else {
+            Kind kind = f.kind;
+            stack.pop_back();   /* f is gone */
+            if (kind == ITEM) marker = false;
+            if (kind == LIST) lists.pop_back();
+            if (kind == PARA || (kind == LIST && lists.empty())) end_line(2);
+            else if (kind == BLOCK || kind == ITEM || kind == LIST) end_line(1);
+        }
+    }
+    pthread_mutex_unlock(&tree->mu_);
+    tt_mshtml_dom_detach_host(tree);   /* the nodes hold the tree: this ends the cycle */
+    while (!out.text.empty() && out.text.back() == u'\n') { out.text.pop_back(); out.style.pop_back(); }
+    return out;
 }
 
 std::u16string tt_mshtml_dom_serialize_html(const std::shared_ptr<DomTree> &tree)

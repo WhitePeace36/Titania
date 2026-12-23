@@ -25,6 +25,7 @@
 #include "oleauto.h"
 #include "p2_web_ifaces.h"
 #include "mshtml_internal.h"
+#include "mshtml_text.h"
 #include "com_moniker.h"
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
@@ -112,6 +113,7 @@ constexpr ULONG IMGBITS_TOTAL_m     = 0x08000000u;
 constexpr size_t MAX_WEB_CHARS = 0x10000;   /* 64 Ki WCHARs */
 constexpr size_t MAX_OPT_BYTES = 0x100000;  /* 1 MiB */
 constexpr size_t MAX_DOC_BYTES = 0x400000;  /* 4 MiB */
+constexpr size_t MAX_DOC_CHARS = MAX_DOC_BYTES / 2;   /* one document.write */
 
 inline bool ok_hr(HRESULT hr) { return hr >= 0; }
 inline bool err_hr(HRESULT hr) { return hr < 0; }
@@ -1307,7 +1309,7 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
                          (((snap.fFeatures & FADF_BSTR) != 0) || (snap.cbElements == sizeof(BSTR)));
     if (!is_variant && !is_bstr) return E_INVALIDARG;
 
-    for (ULONG i = 0; i < count && accum.size() < MAX_WEB_CHARS; i++) {
+    for (ULONG i = 0; i < count && accum.size() < MAX_DOC_CHARS; i++) {
         if (is_variant) {
             VARIANT v;
             memcpy(&v, (const uint8_t *)snap.pvData + (size_t)i * snap.cbElements, sizeof(VARIANT));
@@ -1316,7 +1318,7 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
             if (extract_variant_bstr(v, &b)) {
                 if (b) {
                     std::u16string part;
-                    if (read_wstr((const WCHAR *)b, part)) accum += part;
+                    if (read_wstr((const WCHAR *)b, part, MAX_DOC_CHARS)) accum += part;
                 }
             } else if (extract_variant_i4(v, &iv)) {
                 char buf[32];
@@ -1328,7 +1330,7 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
             memcpy(&b, (const uint8_t *)snap.pvData + (size_t)i * snap.cbElements, sizeof(BSTR));
             if (b) {
                 std::u16string part;
-                if (read_wstr((const WCHAR *)b, part)) accum += part;
+                if (read_wstr((const WCHAR *)b, part, MAX_DOC_CHARS)) accum += part;
             }
         }
     }
@@ -1847,7 +1849,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 raw.insert(raw.end(), chunk, chunk + take);
                 if (hr == S_FALSE) break;
             }
-            std::u16string html = utf8_to_u16(raw.data(), raw.size());
+            std::u16string html = tt_mshtml::tt_mshtml_decode_html(std::string((const char *)raw.data(), raw.size()));
             o_->ensure_about_blank_moniker();
             o_->ingest_html(html, false);
             pthread_mutex_lock(&o_->mu_);
@@ -1863,8 +1865,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
             tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
-            std::u16string full = o_->serialize_html();
-            std::string utf8 = u16_to_utf8(full);
+            std::string utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
             ULONG written = 0;
             HRESULT hr;
             { tt::AppCall app; hr = pStm->Write(utf8.data(), (ULONG)utf8.size(), &written); }
@@ -1876,8 +1877,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI GetSizeMax(ULONGLONG *pCbSize) override
         {
             if (!pCbSize || !tt_mem_writable(pCbSize, sizeof(ULONGLONG))) return E_POINTER;
-            std::string utf8 = u16_to_utf8(o_->serialize_html());
-            *pCbSize = (ULONGLONG)utf8.size();
+            *pCbSize = (ULONGLONG)tt_mshtml::tt_mshtml_encode_html(o_->serialize_html()).size();
             return S_OK;
         }
         HRESULT WINAPI InitNew() override
@@ -8169,4 +8169,10 @@ __attribute__((constructor)) static void tt_p2_mshtml_reg_progids(void)
     tt_com_register_progid("xhtmlfile",                &tt_p2_mshtml::CLSID_XHTMLDocumentClass);
     tt_com_register_progid("IImgCtx",                  &tt_p2_mshtml::CLSID_IImgCtx);
     tt_com_register_progid("PersistentZoneIdentifier", &tt_p2_mshtml::CLSID_PersistentZoneIdentifier);
+}
+
+/* document.write's SAFEARRAY as text, for the WebBrowser control's document (src/ieframe_webbrowser.cpp) */
+HRESULT tt_mshtml_write_text(void *sa, std::u16string &out)
+{
+    return tt_p2_mshtml::append_safearray_text(static_cast<SAFEARRAY *>(sa), out);
 }

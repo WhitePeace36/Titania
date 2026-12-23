@@ -7,6 +7,7 @@
 #include "com.h"
 #include "istream.h"
 #include "util/ascii.h"
+#include "util/charset.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -441,6 +442,25 @@ static const CharsetAlias kCharsetAliases[] = {
     { "ks_c_5601",     949,   949 },
     { "tis-620",       874,   874 },
 };
+
+/* a web charset label ("gb2312", any case) as its family and its own code page */
+static bool find_charset(const std::string &low, UINT *family, UINT *cp)
+{
+    if (low.compare(0, 5, "_auto") == 0) return false;
+    for (const MimeCpEntry &e : kMimeCPs) {
+        if (tt_ascii_ieq(low.c_str(), e.web) || tt_ascii_ieq(low.c_str(), e.hdr) || tt_ascii_ieq(low.c_str(), e.body)) {
+            *family = e.family; *cp = e.cp;
+            return true;
+        }
+    }
+    for (const auto &a : kCharsetAliases) {
+        if (low == a.name) {
+            *family = a.cp; *cp = a.inet;
+            return true;
+        }
+    }
+    return false;
+}
 
 static void fill_mimecpinfo(const MimeCpEntry &e, MIMECPINFO_ *out)
 {
@@ -1857,29 +1877,13 @@ public:
         std::u16string ucs;
         if (!tt_read_guest_wstr(Charset, ucs) || ucs.empty()) return E_FAIL;
         std::string low = tt_ascii_lower_str(tt_u16_to_utf8(ucs));
-        if (low.compare(0, 5, "_auto") == 0) return E_FAIL;
-
-        for (size_t i = 0; i < kNumMimeCPs; i++) {
-            if (tt_ascii_ieq(low.c_str(), kMimeCPs[i].web) ||
-                tt_ascii_ieq(low.c_str(), kMimeCPs[i].hdr) ||
-                tt_ascii_ieq(low.c_str(), kMimeCPs[i].body)) {
-                memset(pCharsetInfo, 0, sizeof *pCharsetInfo);
-                pCharsetInfo->uiCodePage = kMimeCPs[i].family;
-                pCharsetInfo->uiInternetEncoding = kMimeCPs[i].cp;
-                copy_ascii_to_wbuf(pCharsetInfo->wszCharset, 50, low.c_str());
-                return S_OK;
-            }
-        }
-        for (const auto &a : kCharsetAliases) {
-            if (low == a.name) {
-                memset(pCharsetInfo, 0, sizeof *pCharsetInfo);
-                pCharsetInfo->uiCodePage = a.cp;
-                pCharsetInfo->uiInternetEncoding = a.inet;
-                copy_ascii_to_wbuf(pCharsetInfo->wszCharset, 50, low.c_str());
-                return S_OK;
-            }
-        }
-        return E_FAIL;
+        UINT family = 0, cp = 0;
+        if (!find_charset(low, &family, &cp)) return E_FAIL;
+        memset(pCharsetInfo, 0, sizeof *pCharsetInfo);
+        pCharsetInfo->uiCodePage = family;
+        pCharsetInfo->uiInternetEncoding = cp;
+        copy_ascii_to_wbuf(pCharsetInfo->wszCharset, 50, low.c_str());
+        return S_OK;
     }
 
     HRESULT WINAPI IsConvertible(DWORD dwSrcEncoding, DWORD dwDstEncoding) override
@@ -2240,6 +2244,20 @@ static HRESULT create_mlang_string(const GUID &iid, void **out)
 }
 
 } // namespace tt_mlang
+
+/* util/charset.h */
+UINT tt_mlang_charset_cp(const std::string &label)
+{
+    UINT family = 0, cp = 0;
+    return tt_mlang::find_charset(tt_ascii_lower_str(label), &family, &cp) ? cp : 0;
+}
+bool tt_mlang_decode(UINT cp, const char *src, size_t n, std::u16string &out)
+{
+    std::vector<WCHAR> w;
+    if (!tt_mlang::mb_to_u16_vec(cp, src, n, w)) return false;
+    out.assign((const char16_t *)w.data(), w.size());
+    return true;
+}
 
 TT_COM_CLASS(CMultiLanguage,       tt_mlang::CLSID_CMultiLanguage,       tt_mlang::create_multilanguage)
 TT_COM_CLASS(CMLangConvertCharset, tt_mlang::CLSID_CMLangConvertCharset, tt_mlang::create_convert_charset)
