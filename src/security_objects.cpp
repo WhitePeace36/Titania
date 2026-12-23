@@ -140,14 +140,15 @@ static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what, DWORD *e
     return finish_sd(v, what, nullptr);
 }
 /* LocalSystem: a service or its child (session 0; their tokens name the user), while the thread does not impersonate and unless
- * the process was started with a restricted or lowered token.
- * shortcut: LocalService and NetworkService services count too; their tokens would have to know the account */
+ * the process was started with a restricted, lowered or unelevated token or with one of LogonUser for another account.
+ * shortcut: LocalService and NetworkService services count too; their tokens would have to know the account (RPCS-13) */
 bool tt_caller_is_system_service(void)
 {
     if (!tt_session0 || tt_impersonation_serial()) return false;
     token *t = process_token();
     tt::ScopedLock l(t->lock);
-    return !t->nrestrict && !t->deny_only && (t->il < 0 || t->il >= 12288);
+    return !t->nrestrict && !t->deny_only && token_il(t) >= 12288 &&
+           (t->acct == TOK_ACCT_SYSTEM || (t->acct == TOK_ACCT_USER && !t->src_advapi));
 }
 /* is the owner one a token may give an object: its user, a group it holds with SE_GROUP_OWNER
  * (Administrators, enabled), SYSTEM for LocalSystem, or anyone with SeRestorePrivilege enabled */

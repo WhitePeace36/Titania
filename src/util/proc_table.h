@@ -1,6 +1,7 @@
 /* A kernel table read as text from /proc (route, arp, tcp, ...). The kernel hands out at most a page of it per read and
  * finds its place again by counting rows, so an entry added or removed between two reads makes rows missing or double.
- * A table that came in several parts is read until two readings have the same rows. */
+ * A table that came in several parts is read until two readings have the same rows, each reading with its cuts elsewhere
+ * (bug: always at the same rows, so the ones behind a cut were missing in every reading while others kept closing). */
 #pragma once
 #include <errno.h>
 #include <fcntl.h>
@@ -9,8 +10,8 @@
 #include <string>
 #include <unistd.h>
 
-/* the whole file; *parts: how many reads it took. false: it cannot be opened or read */
-static inline bool tt_proc_table_once(const char *path, std::string &out, int *parts)
+/* the whole file; first: the size of the first read, it moves the cuts; *parts: how many reads it took. false: it cannot be opened or read */
+static inline bool tt_proc_table_once(const char *path, std::string &out, int *parts, size_t first = 4096)
 {
     out.clear(); *parts = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -18,8 +19,9 @@ static inline bool tt_proc_table_once(const char *path, std::string &out, int *p
     ssize_t n;
     for (;;) {
         size_t at = out.size();
-        out.resize(at + 4096);
-        do n = read(fd, &out[at], 4096); while (n < 0 && errno == EINTR);
+        const size_t want = at ? 4096 : first;
+        out.resize(at + want);
+        do n = read(fd, &out[at], want); while (n < 0 && errno == EINTR);
         out.resize(at + (n > 0 ? (size_t)n : 0));
         if (n <= 0) break;
         ++*parts;
@@ -36,7 +38,7 @@ static inline bool tt_proc_table_text(const char *path, unsigned columns, std::s
     if (!tt_proc_table_once(path, out, &parts)) return false;
     std::set<std::string> seen, last, now;
     for (int i = 0; parts > 1 && i < 12; i++) {
-        if (i && !tt_proc_table_once(path, text, &parts)) return false;
+        if (i && !tt_proc_table_once(path, text, &parts, 4096 - (size_t)(i * 5 % 12) * 341 /* twelfths of a page, neighbours far apart */)) return false;
         if (!columns) {
             if (i && text == out) return true;
             if (i) out.swap(text);

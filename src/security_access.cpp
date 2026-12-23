@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <new>
+bool tt_caller_is_system_service(void);   /* security_objects.cpp */
 
 /* ------------------------------------------------------------------ access checks */
 
@@ -78,6 +79,7 @@ struct token_snap {
 static token_snap snap_token(const token *tk)
 {
     token_snap s;
+    bool sys = tk == process_token() && tt_caller_is_system_service();   /* (takes the token's lock itself) */
     s.user = token_user_sid(tk);
     tt::ScopedLock l(const_cast<token *>(tk)->lock);
     s.kind = tk->kind;
@@ -88,6 +90,9 @@ static token_snap snap_token(const token *tk)
         else if (tk->p[i].luid == 9 && (tk->p[i].attrs & 2)) s.priv_take_own = true;
     }
     s.ngroups = token_groups(tk, s.groups);
+    /* a service is checked as LocalSystem, at System level (recorded: RUN14 question 133); its token names the user */
+    static_assert(MAX_GROUPS >= 16, "room for one more than the 10 base_groups() gives");
+    if (sys) { s.groups[s.ngroups++] = { make_sid(5, { 18 }), 7 }; s.il = 16384; }
     if (tk->nrestrict) s.restrict_sids = tk->restrict_sids;
     return s;
 }
