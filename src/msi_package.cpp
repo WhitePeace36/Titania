@@ -646,7 +646,7 @@ struct Formatter {
     int empty_keys = 0;
     int bad_keys = 0;
     int blank_keys = 0;     /* values that are empty, also inside a name, outside of dropped groups */
-    bool dropped = false;   /* a {group} or {{comment}} was left out, or a value is only backslashes */
+    bool dropped = false;   /* a {group} or {{comment}} was left out */
 
     static bool is_field_idx(const ustr &k, int &n)
     {
@@ -728,7 +728,6 @@ struct Formatter {
                 if (eval_key(inner, v)) {
                     valid_keys++;
                     if (v.empty()) empty_keys++, blank_keys++;
-                    else if (v.find_first_not_of(u'\\') == ustr::npos) dropped = true;
                     out += v;
                 } else {
                     bad_keys++;
@@ -2658,25 +2657,32 @@ static bool skip_row(Package *p, const char *table, const ustr &row, int root, c
     p->log("%s row %s, root %d, key %s: skipped, %s", table, u8(row).c_str(), root, u8(key).c_str(), why);
     return true;
 }
-/* a NUL ([~]) ends the formatted key or value name early: another key or value than the row means */
+/* a NUL ([~]) ends a key's name (Win11 26100, q1440.msi.*.Software-Other-NUL-zz) */
+static ustr row_key(Package *p, const ustr &raw) { ustr k = p->format(raw); return k.substr(0, k.find(u'\0')); }
+/* a value's name with a NUL would be another value than the row means */
 static bool cut_name(Package *p, const char *table, const ustr &row, int root, const ustr &key, const ustr &name)
 {
-    return (key + name).find(u'\0') != ustr::npos && skip_row(p, table, row, root, key, "a NUL in its key or name");
+    return name.find(u'\0') != ustr::npos && skip_row(p, table, row, root, key, "a NUL in its name");
 }
-/* the key of a row that deletes a tree; false: such a row deletes nothing. A property without a value (or "\" at an end) would make it
- * another key, mostly one above (Key `[UNDEFINED]`: all of HKCU, bug); in a group, {\[X]}, it is meant to go. (Windows' answer is not
- * recorded.) A value that ends in a backslash still names its key */
-static bool tree_key(Package *p, const char *table, const ustr &row, int root, ustr raw, ustr &key)
+/* the key of a row that deletes a tree; false: such a row deletes nothing. However it is spelled, a key that comes to nothing, to a
+ * user's hive or to Software itself is refused (Win11 26100, q1440.msi.RemoveRegistry.NOPROP, .Software-NOPROP: error 1404, nothing is
+ * deleted; bug: all of HKCU was). shortcut: the row is left out, the installation does not fail with 1603 as there (MK-4).
+ * Not recorded: a property without a value elsewhere in it. That makes it another key, mostly one above or beside, and is refused too;
+ * in a group, {\[X]}, it is meant to go */
+static bool tree_key(Package *p, const char *table, const ustr &row, int root, const ustr &raw, ustr &key)
 {
-    auto gap = [](const ustr &s) { return s.empty() || s.front() == u'\\' || s.back() == u'\\' || s.find(u"\\\\") != ustr::npos; };
-    while (!raw.empty() && raw.back() == u'\\') raw.pop_back();
+    auto gap = [](const ustr &s) { return s.front() == u'\\' || s.back() == u'\\' || s.find(u"\\\\") != ustr::npos; };
     Formatter f{ p, nullptr, true, true };
-    key = f.run(raw);
-    if (!f.blank_keys && tt_reg_names_a_key(key) && (!f.dropped || !gap(key))) {
-        while (key.back() == u'\\') key.pop_back();
-        return true;
-    }
-    return !skip_row(p, table, row, root, key, "the name of the tree to delete is not complete");
+    key = f.run(raw.substr(0, raw.find_last_not_of(u'\\') + 1));
+    key = key.substr(0, key.find(u'\0'));
+    ustr below = key.substr(0, key.find_last_not_of(u'\\') + 1);
+    auto down = [&](size_t from) { from = below.find_first_not_of(u'\\', from); below = from == ustr::npos ? ustr() : below.substr(from); };
+    down(0);
+    if (root == 3 /* HKEY_USERS */) down(below.find(u'\\'));
+    if (below.empty() || (root && ieq(below, u"Software")) || f.blank_keys || (f.dropped && gap(key)))
+        return !skip_row(p, table, row, root, key, "it does not name a tree that may be deleted");
+    key.resize(key.find_last_not_of(u'\\') + 1);
+    return true;
 }
 
 static UINT act_write_registry(Package *p)
@@ -2689,7 +2695,7 @@ static UINT act_write_registry(Package *p)
         if (c == p->comps.end() || (c->second.action != IS_LOCAL && c->second.action != IS_SOURCE)) continue;
         HKEY_ root = registry_root(p, r->integer(1));
         DWORD view = comp_view(c->second);
-        ustr key = p->format(r->str(2)), name = p->format(r->str(3));
+        ustr key = row_key(p, r->str(2)), name = p->format(r->str(3));
         if (cut_name(p, "Registry", r->str(6), r->integer(1), key, name)) continue;
         bool has_value = !r->null(4);
         ustr value = p->format(r->str(4));
@@ -2776,7 +2782,7 @@ static UINT act_remove_registry(Package *p)
             if (c == p->comps.end() || !really_remove(p, c->second)) continue;
             HKEY_ root = registry_root(p, r->integer(1));
             DWORD view = comp_view(c->second);
-            ustr key = p->format(r->str(2)), name = p->format(r->str(3));
+            ustr key = row_key(p, r->str(2)), name = p->format(r->str(3));
             if (r->null(4) && (name == u"-" || name == u"*")) { if (tree_key(p, "Registry", r->str(6), r->integer(1), r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
             if ((r->null(4) && name == u"+") || cut_name(p, "Registry", r->str(6), r->integer(1), key, name)) continue;
             if (r->null(4) && name.empty()) { schedule(p, [root, key, view]() { delete_key_if_empty(root, key, view); return (UINT)ERROR_SUCCESS; }); continue; }
@@ -2822,7 +2828,7 @@ static UINT act_remove_registry(Package *p)
             if (c == p->comps.end() || c->second.action != IS_LOCAL) continue;
             HKEY_ root = registry_root(p, r->integer(1));
             DWORD view = comp_view(c->second);
-            ustr key = p->format(r->str(2)), name = p->format(r->str(3));
+            ustr key = row_key(p, r->str(2)), name = p->format(r->str(3));
             if (name == u"-") { if (tree_key(p, "RemoveRegistry", r->str(5), r->integer(1), r->str(2), key)) schedule(p, [root, key, view]() { reg_delete_tree(root, key, view); return (UINT)ERROR_SUCCESS; }); }
             else if (!cut_name(p, "RemoveRegistry", r->str(5), r->integer(1), key, name)) schedule(p, [root, key, name, view]() { reg_delete_value(root, key, name, view); return (UINT)ERROR_SUCCESS; });
         }

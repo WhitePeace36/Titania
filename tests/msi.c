@@ -5345,15 +5345,25 @@ static BOOL whole(HKEY root, const char *key)
 }
 static int test_key_names(void)
 {
+    enum { VALUE = 2 };   /* (gone: only V of the key, the key and its subkey stay) */
     static const struct { int root; const char *key, *name; BOOL gone; } in[] = {
-        { 1, "[NOPROP]", "-" }, { 2, "[NOPROP]", "-" }, { 1, "Software\\[NOPROP]", "-" }, { 2, "Software\\[NOPROP]", "-" }, { 1, "Software\\TitaniaOther[~]zz", "-" }, { 1, "Software\\[~]zz", "-" }, { 1, "[~]zz", "-" },
+        { 1, "[NOPROP]", "-" }, { 2, "[NOPROP]", "-" }, { 1, "Software\\[NOPROP]", "-" }, { 2, "Software\\[NOPROP]", "-" }, { 1, "Software\\TitaniaGone[~]zz", "-", TRUE }, { 1, "Software\\[~]zz", "-" }, { 1, "[~]zz", "-" },
         { 1, "Software\\TitaniaOther[NOPROP]", "-" }, { 1, "Software\\TitaniaOther\\[NOPROP]", "-" }, { 1, "Software\\[NOPROP]\\TitaniaOther", "-" }, { 1, "Software\\[NOPROP]\\", "-" }, { 1, "\\", "-" },
         { 3, "[UserSID]", "-" }, { 1, "Software\\TitaniaOther[[GOOD]]", "-" }, { 1, "Software\\[NOPROP]TitaniaOther", "-" }, { 1, "Software\\TitaniaOther[NOPROP]\\sub", "-" },
-        { 1, "Software\\TitaniaOther[~]zz", "V" }, { 1, "Software\\TitaniaOther", "V[~]zz" },
+        { 1, "Software\\TitaniaGone[~]zz", "V", VALUE }, { 1, "Software\\TitaniaOther", "V[~]zz" },
         { 1, "Software\\Titania[GOOD]", "-", TRUE }, { 1, "Software\\TitaniaGone\\", "-", TRUE }, { 1, "Software\\[GOOD2]\\sub", "-", TRUE },
         { 1, "Software\\[GOOD2]\\", "-", TRUE }, { 1, "Software\\TitaniaGone{\\[NOPROP]}", "-", TRUE },
         { 1, "[ENDS]", "-", TRUE }, { 1, "[ENDS]\\sub", "-", TRUE }, { 1, "Software[SLASH]", "-" }, { 1, "Software\\{[NOPROP]}", "-" },
-        { 1, "Software[\\\\]TitaniaGone", "-", TRUE }, { 1, "Software\\TitaniaGone[\\\\]", "-", TRUE }, { 1, "Software[SLASH]TitaniaGone", "-", TRUE }, { 1, "Software\\[OTH[NOPROP]]", "-" } };
+        { 1, "Software[\\\\]TitaniaGone", "-", TRUE }, { 1, "Software\\TitaniaGone[\\\\]", "-", TRUE }, { 1, "Software[SLASH]TitaniaGone", "-", TRUE }, { 1, "Software\\[OTH[NOPROP]]", "-" },
+        /* a key that comes to nothing, to the user's hive or to Software itself, however it is written */
+        { 1, "Software\\[\\\\]", "-" }, { 1, "Software[\\\\]", "-" }, { 1, "Software\\{[\\\\]}", "-" }, { 1, "Software{\\[NOPROP]}", "-" }, { 1, "Software", "-" }, { 1, "SOFTWARE\\", "-" }, { 1, "\\Software", "-" },
+        { 1, "Software\\[SLASH]", "-" }, { 1, "[SLASH]Software", "-" }, { 1, "[SOFT]", "-" }, { 1, "[\\S]oftware", "-" }, { 1, "{\\[NOPROP]}Software", "-" }, { 1, "Software{{x}}", "-" }, { 1, "Software[~]\\zz", "-" },
+        { 1, "[\\\\]", "-" }, { 1, "[SLASH]", "-" }, { 1, "{[NOPROP]}", "-" }, { 1, "{}", "-" }, { 1, "{{x}}", "-" }, { 1, "[NOPROP]", "*" }, { 1, "Software[\\\\]", "*" }, { 2, "Software[\\\\]", "-" }, { 2, "Software", "-" },
+        { 3, "[UserSID]\\", "-" }, { 3, "[UserSID]\\Software", "-" }, { 3, "[UserSID]\\Software[\\\\]", "-" }, { 3, "[UserSID][~]zz", "-" }, { 3, "[UserSID]\\[NOPROP]", "-" },
+        /* every other complete name, to the NUL if there is one */
+        { 1, "Software\\[GOOD2][SLASH]", "-", TRUE }, { 1, "Software\\TitaniaGone[SLASH]", "-", TRUE }, { 1, "Software\\TitaniaGone\\[~]zz", "-", TRUE }, { 1, "SOFTWARE\\titaniagone", "-", TRUE }, { 1, "Software\\{[GOOD2]}", "-", TRUE },
+        { 1, "Software\\{{x}}TitaniaGone", "-", TRUE }, { 1, "[\\S]oftware\\TitaniaGone", "-", TRUE }, { 1, "[SOFT]TitaniaGone", "-", TRUE }, { 3, "[UserSID]\\Software\\TitaniaGone", "-", TRUE },
+        { 1, "Software\\TitaniaGone\\", "V", VALUE }, { 1, "Software\\TitaniaGone[SLASH]", "V", VALUE } };
     char pkg[MAX_PATH]; need_own_prefix();
     GetTempPathA(MAX_PATH - 16, testdir); path(pkg, "names.msi"); MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     for (int c = 0; c < (int)(sizeof in / sizeof *in); c++) for (int removal = 0; removal < 2; removal++) {
@@ -5363,7 +5373,7 @@ static int test_key_names(void)
             for (int up = 0; up < 2; up++) { CHECK(!RegCreateKeyExA(i & 2 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, sub, 0, NULL, 0, KEY_ALL_ACCESS | (i & 4 ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), NULL, &k, NULL) && !RegSetValueExA(k, "V", 0, REG_SZ, (const BYTE *)"whole", 6)); RegCloseKey(k); *strrchr(sub, '\\') = 0; }
         }
         DeleteFileA(pkg); CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0); create_schema(db);
-        static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'", "'ENDS', 'Software\\TitaniaGone\\'", "'SLASH', '\\'", "'OTH', 'TitaniaOther'" };
+        static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'", "'ENDS', 'Software\\TitaniaGone\\'", "'SLASH', '\\'", "'OTH', 'TitaniaOther'", "'SOFT', 'Software\\'" };
         for (int i = 0; i < (int)(sizeof props / sizeof *props); i++) sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES (%s)", props[i]);
         sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
         sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('C', '" COMP_MAIN "', 'TARGETDIR', 0)");
@@ -5375,11 +5385,13 @@ static int test_key_names(void)
             sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%s', %s)", sequence[i][0], sequence[i][2]);
         CHECKR(MsiGetSummaryInformationA(db, NULL, 5, &si), 0); MsiSummaryInfoSetPropertyA(si, 7, VT_LPSTR, 0, NULL, "Intel;1033"); MsiSummaryInfoSetPropertyA(si, 9, VT_LPSTR, 0, NULL, "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F40BBBB}");
         MsiSummaryInfoSetPropertyA(si, 14, VT_I4, 200, NULL, NULL); MsiSummaryInfoSetPropertyA(si, 15, VT_I4, 2, NULL, NULL); MsiSummaryInfoPersist(si); MsiCloseHandle(si); CHECKR(MsiDatabaseCommit(db), 0); MsiCloseHandle(db);
-        CHECKR(MsiInstallProductA(pkg, NULL), 0); CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
-        const BOOL user = whole(HKEY_CURRENT_USER, "Software\\TitaniaOther") && whole(HKEY_CURRENT_USER, "Software\\TitaniaOther\\sub"), machine = whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther\\sub"),
+        CHECKR(MsiInstallProductA(pkg, NULL), 0);
+        if (in[c].gone == VALUE) CHECK(!whole(HKEY_CURRENT_USER, "Software\\TitaniaGone"));   /* deleted already, or written */
+        CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
+        const BOOL user = whole(HKEY_CURRENT_USER, "Software\\TitaniaOther") && whole(HKEY_CURRENT_USER, "Software\\TitaniaOther\\sub"), machine = whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther\\sub") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaGone") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaGone\\sub"),
             there = whole(HKEY_CURRENT_USER, "Software\\TitaniaGone\\sub"), above = whole(HKEY_CURRENT_USER, "Software\\TitaniaGone");
         const char *last = strrchr(in[c].key, '\\');   /* a key that ends in \sub: the key above it stays */
-        if (!user || !machine || there == in[c].gone || (last && !strcmp(last, "\\sub") && !above)) { printf("FAIL %s, root %d, Key %s, Name %s: HKCU %s, HKLM %s, TitaniaGone %s, its sub %s\n", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name, user ? "whole" : "LOST", machine ? "whole" : "LOST", above ? "there" : "gone", there ? "there" : "gone"); fails++; }
+        if (!user || !machine || there == (in[c].gone == TRUE) || above == (in[c].gone && !(last && !strcmp(last, "\\sub")))) { printf("FAIL %s, root %d, Key %s, Name %s: HKCU %s, HKLM %s, TitaniaGone %s, its sub %s\n", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name, user ? "whole" : "LOST", machine ? "whole" : "LOST", above ? "there" : "gone", there ? "there" : "gone"); fails++; }
     }
     DeleteFileA(pkg);
     if (!fails) puts("MSI NAMES OK");
