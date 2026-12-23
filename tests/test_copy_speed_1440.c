@@ -5,7 +5,8 @@
  *   compare  memcmp and memchr of every size to 300 with a difference at every place
  *   strings  strcpy, strncpy, strcat, strncat, strstr and the wide ones, against an unreadable page and overlapping
  *   faults   the exception of a bad pointer names an address of the bad page; what cannot be read in full changes nothing
- *   changing the source gets longer while it is copied, by a fault handler and by a second thread: the copy ends all the same
+ *   changing the source gets longer while it is copied, by a fault at the target, by one between two looks at the source and by a
+ *            second thread: the copy ends all the same
  *   cost     the stack one call of a short block writes to: glibc's function behind it would save xmm6-15 there (not the time,
  *            which a loaded PC changes), and the registers and the direction flag it must keep
  */
@@ -266,6 +267,29 @@ static LONG CALLBACK on_write(EXCEPTION_POINTERS *e)
     set_end('x');
     return VirtualProtect(D + PAGE, 2 * PAGE, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
+/* the source lies over the end of a page and its end in the second one, which cannot be read: the first look there opens it and
+ * closes the first page, the next look at that one opens it too and moves the end. What a single read copies has an end at once,
+ * what is measured first and then copied must bring its own */
+static volatile int looked;
+static LONG CALLBACK on_look(EXCEPTION_POINTERS *e)
+{
+    DWORD old;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !end_at || looked > 1) return EXCEPTION_CONTINUE_SEARCH;
+    VirtualProtect(S + PAGE, PAGE, PAGE_READWRITE, &old);
+    if (!looked++) VirtualProtect(S, PAGE, PAGE_NOACCESS, &old);
+    else { VirtualProtect(S, PAGE, PAGE_READWRITE, &old); set_end('x'); }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static BYTE *look_begin(int wide, int len)      /* len characters, and 40 more if the end goes */
+{
+    DWORD old; BYTE *s = S + PAGE - ((len - 1) << wide);
+    for (int j = 0; j < len + 40; j++) if (wide) ((WCHAR *)s)[j] = 'a'; else s[j] = 'a';
+    memset(s + ((len + 40) << wide), 0, 2);
+    end_size = 1 << wide; end_at = s + (len << wide); set_end(0);
+    looked = 0; VirtualProtect(S + PAGE, PAGE, PAGE_NOACCESS, &old);
+    return s;
+}
+static int look_end(void) { DWORD old; end_at = NULL; VirtualProtect(S, 2 * PAGE, PAGE_READWRITE, &old); return looked == 2; }
 static DWORD WINAPI changer(void *arg) { (void)arg; while (!stop) { set_end('x'); set_end(0); } return 0; }
 static int ends(const BYTE *d, int wide, int max) { for (int i = 0; i < max; i++) if (wide ? !((const WCHAR *)d)[i] : !d[i]) return 1; return 0; }
 static void test_changing(void)
@@ -290,6 +314,22 @@ static void test_changing(void)
     }
     RemoveVectoredExceptionHandler(h);
     CHECK(faulted == 88, "%d of 88 copies faulted", faulted);
+    /* the source changes between two looks at it, at every length */
+    h = AddVectoredExceptionHandler(1, on_look);
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 6; k++) {
+        int wide = k >= 3, moved = 0, none = 0, first = 0;
+        for (int len = 5; len <= 300; len++) {
+            memset(D, 0x7A, PAGE); if (k % 3) memset(D, 0, 2);
+            BYTE *s = look_begin(wide, len), *d = D;
+            if (k % 3 < 2) ((str_t)SYM(l, name[k]))((char *)D, (char *)s); else d = ((void *(__cdecl *)(const void *))SYM(l, name[k]))(s);
+            moved += look_end();
+            if (!d || !ends(d, wide, k % 3 < 2 ? len + 41 : (int)(((size_t (__cdecl *)(void *))SYM(l, "_msize"))(d) >> wide))) if (!none++) first = len;
+            if (k % 3 == 2) ((void (__cdecl *)(void *))SYM(l, "free"))(d);
+        }
+        printf("%s!%s: read twice in %d of 296\n", dll_name[l], name[k], moved);
+        CHECK(!none, "%s!%s: longer between two looks at it, %d of 296 copies have no end (first: %d characters)", dll_name[l], name[k], none, first);
+    }
+    RemoveVectoredExceptionHandler(h);
     /* a second thread, for 0.2 s in all */
     for (int wide = 0; wide < 2; wide++) {
         enum { LEN = 40, LONGER = 60 };

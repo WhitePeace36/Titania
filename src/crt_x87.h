@@ -53,6 +53,15 @@ struct __attribute__((unused)) X87ReadRounding {
 #endif
         return sse;
     }
+    /* what the host's strtod did before the readers were recorded, for those that still are not: in a 64-bit program MXCSR's
+     * mode if that is not "nearest", else the x87 word's */
+    static unsigned host()
+    {
+#ifdef __x86_64__
+        if (unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13) return sse;
+#endif
+        return word();
+    }
     X87ReadRounding(unsigned mode)
     {
         __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory");
