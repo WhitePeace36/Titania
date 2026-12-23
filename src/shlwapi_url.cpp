@@ -902,9 +902,9 @@ static WINAPI HRESULT tt_UrlCreateFromPathA(const char *p, char *o, DWORD *n, DW
     (void)r;
     if (!p || !o || !n || !*n) return E_INVALIDARG;
     if (*n > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
-    std::string s;
-    HRESULT hr = create_from_path(p, s);
-    return out_str(s, o, n, hr);
+    wstr s;
+    HRESULT hr = create_from_path(to_w(p).c_str(), s);   /* '\\' can be the second byte of a character */
+    return out_str(to_a(s.c_str()), o, n, hr);
 }
 static WINAPI HRESULT tt_PathCreateFromUrlW(const WCHAR *u, WCHAR *o, DWORD *n, DWORD r)
 {

@@ -1049,6 +1049,10 @@ static void random_access(void)
     HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&s), S_OK); HR(IStream_Clone(s, &c), S_OK);
     same_stream(s, c, "stream over an InMemoryRandomAccessStream", NOTHING); IStream_Release(c);
     HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&c), S_OK); one_position(s, c, "second stream over an InMemoryRandomAccessStream", NOTHING); IStream_Release(c);
+    {   /* a stream over the program's own clone of it: another class of stream, on the same bytes */
+        IUnknown *twin = NULL; HR(RA(12, (void *, void **))(ra.in, (void **)&twin), S_OK); HR(CreateStreamOverRandomAccessStream(twin, &IID_IStream, (void **)&c), S_OK); IUnknown_Release(twin);
+        same_stream(s, c, "stream over an InMemoryRandomAccessStream, to one over its CloneStream", NOTHING); same_stream(c, s, "stream over a CloneStream, to one over the InMemoryRandomAccessStream", NOTHING); IStream_Release(c);
+    }
     full_target(s, "stream over a random access stream"); dropped(s, "stream over a random access stream");
     HR(CreateStreamOverRandomAccessStream(&ra, &IID_IStream, (void **)&s), S_OK);
     { LARGE_INTEGER z = { { 0 } }; ULONG got = 0; int k;   /* onto itself, and to a clone (which reads and writes) */

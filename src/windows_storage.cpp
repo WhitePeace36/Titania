@@ -17,6 +17,7 @@
 #include "util/win_path.h"
 #include "com.h"
 #include "winrt.h"
+#include "shlwapi_int.h"
 #include "util/com_alloc.h"
 #include <atomic>
 #include <algorithm>
@@ -433,6 +434,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     }
 };
 
+static std::atomic<void *> g_inmem_vtbl{nullptr};   /* tells an InMemoryRasObj from the streams of the program */
 /* Wrapper for Windows.Storage.Streams.InMemoryRandomAccessStream reporting exact runtime class name with unified COM identity */
 struct InMemoryRasObj final : IRandomAccessStream_ {
     struct InputTearOff final : IInputStream_ {
@@ -501,6 +503,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     explicit InMemoryRasObj(IRandomAccessStream_ *ras)
         : inner(ras), in_iface(this), out_iface(this), close_iface(this)
     {
+        g_inmem_vtbl.store(*(void **)static_cast<IRandomAccessStream_ *>(this), std::memory_order_relaxed);
         if (inner) {
             inner->AddRef();
             void *p = nullptr;
@@ -1260,7 +1263,6 @@ static const KfCsidlEntry kKfCsidlMap[] = {
 
 static std::atomic<int32_t> g_scn_suspend_count{0};
 static thread_local DWORD g_ws_thread_flags = 0;
-static thread_local int32_t g_scn_thread_reg_count = 0;
 
 /* Standard Shell / Storage GUIDs used across windows.storage exports */
 TT_GUID(IID_IShellItem_,                  0x43826d1e, 0xe718, 0x42ee, 0xbc,0x55, 0xa1,0xe2,0x61,0xc3,0x7b,0xfe);
@@ -3394,6 +3396,12 @@ static HRESULT get_storage_file_factory(const GUID &iid, void **out)
 
 } // namespace tt_windows_storage
 
+void *tt_ras_inside(void *ras)
+{
+    using namespace tt_windows_storage;
+    void *v = g_inmem_vtbl.load(std::memory_order_relaxed);
+    return v && *(void **)ras == v ? static_cast<InMemoryRasObj *>(static_cast<IRandomAccessStream_ *>(ras))->inner : ras;
+}
 TT_WINRT_CLASS(ws_inmem_ras, u"Windows.Storage.Streams.InMemoryRandomAccessStream", tt_windows_storage::get_inmem_ras_factory)
 TT_WINRT_CLASS(ws_ras_ref, u"Windows.Storage.Streams.RandomAccessStreamReference", tt_windows_storage::get_ras_ref_factory)
 TT_WINRT_CLASS(ws_storage_folder, u"Windows.Storage.StorageFolder", tt_windows_storage::get_storage_folder_factory)
@@ -4028,15 +4036,8 @@ static WINAPI HRESULT tt_ws_AssocGetDetailsOfPropKey(void *psf, const void *pidl
     WS_FN("shell32", AssocGetDetailsOfPropKey, HRESULT (WINAPI *)(void *, const void *, const void *, void *, BOOL *));
     return fn ? fn(psf, pidl, pkey, pv, pfFoundPropKey) : E_FAIL;
 }
-static WINAPI void tt_ws_SHChangeNotifyRegisterThread(DWORD status)
-{
-    if (status == 1 /* SCNRT_ENABLE */) {
-        tt_windows_storage::g_scn_thread_reg_count++;
-    } else if (status == 0 /* SCNRT_DISABLE */) {
-        if (tt_windows_storage::g_scn_thread_reg_count > 0)
-            tt_windows_storage::g_scn_thread_reg_count--;
-    }
-}
+/* SCNRT_ENABLE 0, SCNRT_DISABLE 1: only whether registrations may run on another thread, which never happens here (as in shell32) */
+static WINAPI void tt_ws_SHChangeNotifyRegisterThread(DWORD status) { (void)status; }
 static WINAPI HRESULT tt_ws_SHCreateDefaultExtractIcon(const GUID *riid, void **ppv)
 {
     WS_FN("shell32", SHCreateDefaultExtractIcon, HRESULT (WINAPI *)(const GUID *, void **));

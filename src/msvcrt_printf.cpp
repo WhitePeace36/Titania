@@ -93,7 +93,24 @@ template <class C> bool is_digit(C c) { return c >= '0' && c <= '9'; }
 template <class C> int read_num(const C *&p) { int64_t n = 0; while (is_digit(*p)) { if (n < 0x7fffffff) n = n * 10 + (*p - '0'); p++; } return (int)(n > 0x7fffffff ? 0x7fffffff : n); }
 
 /* one parsed piece of the format: text to copy, or a conversion */
-template <class C> struct piece { const C *text; size_t len; bool is_spec; spec s; };
+template <class C> struct piece { const C *text = nullptr; size_t len = 0; bool is_spec = false; spec s; };
+/* the pieces of a format in order: the first four lie on the stack (about 550 bytes), so that the usual format needs no allocation */
+template <class C> struct piece_list {
+    alignas(piece<C>) unsigned char few[4 * sizeof(piece<C>)];
+    size_t n = 0;   /* of those in few */
+    std::vector<piece<C>> many;
+    piece<C> *begin() { return many.empty() ? (piece<C> *)few : many.data(); }
+    piece<C> *end() { return begin() + (many.empty() ? n : many.size()); }
+    piece<C> &add()
+    {
+        if (many.empty()) {
+            if (n < 4) return *new ((piece<C> *)few + n++) piece<C>();
+            many.reserve(16); many.assign((piece<C> *)few, (piece<C> *)few + n);
+        }
+        return many.emplace_back();
+    }
+    void add_text(const C *t, size_t len) { piece<C> &p = add(); p.text = t; p.len = len; }
+};
 
 /* Parse from just after '%'. Returns where parsing continues. On a complete conversion sets *ok;
  * otherwise lit/litlen is text to print (the character that was not valid there) or nothing (the
@@ -588,17 +605,17 @@ template <class C> void fmt_char(out_buf<C> &o, const spec &s, uint32_t v, uint6
 template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, uint64_t opt, void *loc)
 {
     if (!fmt) return false;
-    std::vector<piece<C>> pieces;
+    piece_list<C> pieces;
     bool bad_pos = false, any_pos = false;
     for (const C *p = fmt; *p; ) {
-        if (*p != '%') { const C *q = p; while (*q && *q != '%') q++; pieces.push_back({ p, (size_t)(q - p), false, spec() }); p = q; continue; }
-        if (p[1] == '%') { pieces.push_back({ p + 1, 1, false, spec() }); p += 2; continue; }
+        if (*p != '%') { const C *q = p; while (*q && *q != '%') q++; pieces.add_text(p, (size_t)(q - p)); p = q; continue; }
+        if (p[1] == '%') { pieces.add_text(p + 1, 1); p += 2; continue; }
         spec s; bool ok; const C *lit; size_t litlen;
         p = parse_spec(p + 1, s, opt, ok, lit, litlen, bad_pos);
-        if (ok) { pieces.push_back({ nullptr, 0, true, s }); any_pos |= s.pos > 0; }
+        if (ok) { piece<C> &x = pieces.add(); x.is_spec = true; x.s = s; any_pos |= s.pos > 0; }
         else if (lit) {
             if (!(opt & O_MSVCRT_DLL)) return false;   /* the UCRT validates: "%y" is an invalid parameter; msvcrt.dll prints it */
-            pieces.push_back({ lit, litlen, false, spec() });
+            pieces.add_text(lit, litlen);
         }
     }
     /* the arguments: in order, or (positional) by number with their types from the conversions */

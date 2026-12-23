@@ -75,20 +75,7 @@ template <class C> inline bool ceq(C a, C b, bool ci) { return ci ? upc(a) == up
  * NORM_IGNORECASE: 1252 a-umlaut matches A-umlaut); double-byte characters compare exactly.
  * (bug: the bytes were compared one by one: a trail byte matched a single-byte character, 0x5C in
  * Shift-JIS "SO" (83 5C) was found as a backslash.) */
-inline unsigned ch_at(const WCHAR *p, int *n) { *n = 1; return *p; }
-inline unsigned ch_at(const char *p, int *n)
-{
-    unsigned char b = (unsigned char)*p;
-    if (acp_lead_fast(b) && p[1]) { *n = 2; return b | (unsigned)(unsigned char)p[1] << 8; }
-    *n = 1; return b;
-}
 inline unsigned ansi_char(unsigned c) { return acp_lead_fast((unsigned char)c) ? c & 0xFFFF : c & 0xFF; }
-template <class C> inline unsigned fold(unsigned c, bool ci)
-{
-    if (!ci) return c;
-    if constexpr (sizeof(C) == 2) return upc((WCHAR)c);
-    else return c < 0x100 ? acp_upper_fast((unsigned char)c) : c;
-}
 template <class C> C *WINAPI chr(const C *s, unsigned c, bool ci, size_t max = (size_t)-1)
 {
     if (!s || bad_ptr(s)) return nullptr;

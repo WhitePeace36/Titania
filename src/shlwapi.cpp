@@ -227,20 +227,18 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
         r = f(buf, (size_t)cap, fmt, ap);
     } else {
         /* wsprintfW/wnsprintfW convert narrow %C/%hc using CP_ACP rather than CRT "C" locale. */
-        std::vector<WCHAR> fmt2;
+        const size_t len = tt_wcslen(fmt);
+        std::basic_string<WCHAR> fmt2;
         std::vector<uint8_t> args2;
+        fmt2.reserve(len + len / 2 + 1);   /* "%C" becomes "%lc" */
+        args2.reserve(256);
+        const WCHAR *done = fmt;   /* the format is in fmt2 up to here */
         const uint8_t *src = (const uint8_t *)ap;
         constexpr size_t kSlot = sizeof(void *);
-        auto copy_arg = [&](size_t bytes) {
-            size_t off = args2.size();
-            args2.resize(off + bytes);
-            memcpy(args2.data() + off, src, bytes);
-            src += bytes;
-        };
+        auto copy_arg = [&](size_t bytes) { args2.insert(args2.end(), src, src + bytes); src += bytes; };
         for (const WCHAR *p = fmt; *p; ) {
-            if (*p != '%') { fmt2.push_back(*p++); continue; }
-            if (p[1] == '%') { fmt2.push_back('%'); fmt2.push_back('%'); p += 2; continue; }
-            const WCHAR *spec_start = p;
+            if (*p != '%') { p++; continue; }
+            if (p[1] == '%') { p += 2; continue; }
             const WCHAR *q = p + 1;
             while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') q++;
             if (*q == '*') { copy_arg(kSlot); q++; } else while (*q >= '0' && *q <= '9') q++;
@@ -261,23 +259,19 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
                 else break;
             }
             WCHAR conv = *q;
-            if (!conv) { fmt2.insert(fmt2.end(), spec_start, q); p = q; break; }
+            if (!conv) break;
             if ((conv == 'C' && !is_lw) || (conv == 'c' && is_h && !is_lw)) {
                 uint32_t raw = 0;
                 memcpy(&raw, src, sizeof(raw));
                 src += kSlot;
                 uint64_t wval = acp_byte_to_wchar((unsigned char)(raw & 0xFFu));
-                size_t off = args2.size();
-                args2.resize(off + kSlot);
-                memcpy(args2.data() + off, &wval, kSlot);
-                fmt2.insert(fmt2.end(), spec_start, len_start);
-                fmt2.push_back('l');
-                fmt2.push_back('c');
+                args2.insert(args2.end(), (const uint8_t *)&wval, (const uint8_t *)&wval + kSlot);
+                fmt2.append(done, len_start).append((const WCHAR *)u"lc", 2);
+                done = q + 1;
             } else if (conv == 'c' && is_h && is_lw) {
                 copy_arg(kSlot);
-                fmt2.insert(fmt2.end(), spec_start, len_start);
-                fmt2.push_back('l');
-                fmt2.push_back('c');
+                fmt2.append(done, len_start).append((const WCHAR *)u"lc", 2);
+                done = q + 1;
             } else {
                 bool is_flt = (conv == 'e' || conv == 'E' || conv == 'f' || conv == 'F' ||
                                conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A');
@@ -289,12 +283,11 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
                     size_t arg_sz = (TT_64 || is_flt || (is_int && is_64)) ? 8 : 4;
                     copy_arg(arg_sz);
                 }
-                fmt2.insert(fmt2.end(), spec_start, q + 1);
             }
             p = q + 1;
         }
-        fmt2.push_back(0);
-        r = f(buf, (size_t)cap, fmt2.data(), args2.empty() ? ap : (uint64_t *)args2.data());
+        fmt2 += done;
+        r = f(buf, (size_t)cap, fmt2.c_str(), args2.empty() ? ap : (uint64_t *)args2.data());
     }
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;
@@ -310,11 +303,11 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
     if (strstr(fmt, "ll")) {
         /* Windows wnsprintfA/ntdll _snprintf treat pairs of 'l' before %s/%S as 64-bit length modifiers (ignored for strings),
          * so %lls/%lllls stay narrow while %ls/%llls are wide. Strip 'll' pairs on %s/%S when no h/w overrides them. */
-        bool changed = false;
+        const char *done = fmt;   /* the format is in norm up to here */
         for (const char *p = fmt; *p; ) {
-            if (*p != '%') { norm.push_back(*p++); continue; }
-            if (p[1] == '%') { norm.append("%%"); p += 2; continue; }
-            const char *spec = p++;
+            if (*p != '%') { p++; continue; }
+            if (p[1] == '%') { p += 2; continue; }
+            p++;
             while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') p++;
             if (*p == '*') p++; else while (*p >= '0' && *p <= '9') p++;
             if (*p == '.') { p++; if (*p == '*') p++; else while (*p >= '0' && *p <= '9') p++; }
@@ -329,16 +322,12 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
                 else break;
             }
             if ((*p == 's' || *p == 'S') && !has_hw && lcount >= 2) {
-                norm.append(spec, len_start);
+                norm.append(done, len_start);
                 if (lcount & 1) norm.push_back('l');
-                norm.push_back(*p++);
-                changed = true;
-            } else {
-                if (*p) p++;
-                norm.append(spec, p);
-            }
+                done = p++;
+            } else if (*p) p++;
         }
-        if (changed) use_fmt = norm.c_str();
+        if (done != fmt) use_fmt = norm.append(done).c_str();
     }
     int r = f(buf, (size_t)cap, use_fmt, ap);
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
@@ -809,6 +798,11 @@ struct Stream final : IStream_ {
         if (mb->is_hglobal) n = (uint32_t)n;   /* HGLOBAL streams ignore HighPart (Windows) */
         return mb->resize(n) ? S_OK : E_OUTOFMEMORY;
     }
+    bool same_memory(Stream *o)
+    {
+        void *h = o->mb == mb ? nullptr : mb->handle();
+        return o->mb == mb || (h && o->mb->handle() == h);
+    }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         if ((rd && !tt_mem_writable(rd, sizeof(*rd))) || (wr && !tt_mem_writable(wr, sizeof(*wr))))
@@ -831,9 +825,11 @@ struct Stream final : IStream_ {
             return S_OK;
         }
         if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */
-            membuf *to = static_cast<Stream *>(dst)->mb;
-            void *h = to == mb ? nullptr : mb->handle();
-            if (to == mb || (h && to->handle() == h)) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
+            if (same_memory(static_cast<Stream *>(dst))) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
+        } else if (IStream_ *in = tt_stream_inside(dst)) {   /* or a stream over a random access stream on it */
+            bool same = tt_same_memory(this, in);
+            { tt::AppCall app; in->Release(); }
+            if (same) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
         }
         uint64_t total = 0, written = 0; std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
@@ -880,6 +876,14 @@ struct Stream final : IStream_ {
         return S_OK;
     }
 };
+}
+bool tt_same_memory(IStream_ *a, IStream_ *b)
+{
+    Stream *x = Stream::try_acquire(a), *y = Stream::try_acquire(b);
+    bool same = x && y && x->same_memory(y);
+    if (x) x->Release();
+    if (y) y->Release();
+    return same;
 }
 /* grfMode: STGM_READ 0, STGM_WRITE 1, STGM_READWRITE 2, STGM_CREATE 0x1000 */
 static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out);

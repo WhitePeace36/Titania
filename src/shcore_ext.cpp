@@ -1395,12 +1395,25 @@ HRESULT wait_winrt_op(OpT *op)
     return S_OK;
 }
 
+/* one of ours, with a reference (live-set lookup + CAS try_addref, no private-IID guest QI round-trip), or null */
+static RandomAccessStreamObj *find_own_ras(const void *ras)
+{
+    tt::ScopedLock g(g_ras_mu);
+    auto &m = ras_live_map();
+    auto it = m.find(ras);
+    return it != m.end() && it->second->try_addref() ? it->second : nullptr;
+}
+static std::atomic<void *> g_over_ras_vtbl{nullptr};   /* tells a StreamOverRas from the streams of the program */
 struct StreamOverRas final : IStream_ {
     std::atomic<LONG> refs{1};
     IRandomAccessStream_ *ras;
     const void *origin;   /* the ras of the first of these clones, all on the same bytes: only compared (a chance match costs seeks) */
 
-    explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r) { if (ras) { tt::AppCall app; ras->AddRef(); } }
+    explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r)
+    {
+        g_over_ras_vtbl.store(*(void **)static_cast<IStream_ *>(this), std::memory_order_relaxed);
+        if (ras) { tt::AppCall app; ras->AddRef(); }
+    }
     ~StreamOverRas() { if (ras && tt_probe_com_iface(ras, 3, true)) { tt::AppCall app; ras->Release(); } }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1541,14 +1554,20 @@ struct StreamOverRas final : IStream_ {
         /* the same bytes: this stream or a second one on ras (which has one position), or a clone */
         StreamOverRas *to = *(void **)pstm == *(void **)static_cast<IStream_ *>(this) ? static_cast<StreamOverRas *>(pstm) : nullptr;
         const bool inside = to && to->origin == origin;
+        bool twin = false;   /* another class of stream, or one over the program's own clone of ras, on the same bytes */
+        if (!inside) if (IStream_ *mine = tt_stream_inside(this)) {
+            IStream_ *its = tt_stream_inside(pstm);
+            twin = tt_same_memory(mine, its ? its : pstm);
+            { tt::AppCall app; mine->Release(); if (its) its->Release(); }
+        }
         if (inside && to->ras == ras) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
             uint64_t at = 0, end = 0;
             if ((hr = ras->get_Position(&at)) >= 0 && (hr = ras->get_Size(&end)) >= 0) {
                 cb = std::min(cb, end > at ? end - at : 0);
                 if ((hr = ras->Seek(at + 2 * cb)) >= 0) total_rd = total_wr = cb;
             }
-        } else if (inside) hr = tt_copy_in_stream<IStream_>(this, to, cb, &total_rd, &total_wr);
-        while (!inside && total_rd < cb) {
+        } else if (inside || twin) hr = tt_copy_in_stream<IStream_>(this, pstm, cb, &total_rd, &total_wr);
+        while (!inside && !twin && total_rd < cb) {
             ULONG want = (ULONG)std::min<uint64_t>(cb - total_rd, sizeof(tmp));
             ULONG got = 0, wr = 0;
             hr = Read(tmp, want, &got);
@@ -1654,6 +1673,17 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
 }
 
 } // namespace
+
+IStream_ *tt_stream_inside(IStream_ *s)
+{
+    void *v = g_over_ras_vtbl.load(std::memory_order_relaxed);
+    if (!v || *(void **)s != v) return nullptr;
+    RandomAccessStreamObj *own = find_own_ras(tt_ras_inside(static_cast<StreamOverRas *>(s)->ras));
+    if (!own) return nullptr;
+    IStream_ *stm = own->acquire_stream();
+    own->Release();
+    return stm;
+}
 
 /* ================================================================== DPI / scale exports */
 static WINAPI int tt_GetScaleFactorForDevice(int deviceType)
@@ -1804,15 +1834,7 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
     if (!ras) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
 
-    /* Direct live-set lookup + CAS try_addref (no private-IID guest QI round-trip). */
-    RandomAccessStreamObj *own = nullptr;
-    {
-        tt::ScopedLock g(g_ras_mu);
-        auto &m = ras_live_map();
-        auto it = m.find(static_cast<const void *>(ras));
-        if (it != m.end() && it->second->try_addref())
-            own = it->second;
-    }
+    RandomAccessStreamObj *own = find_own_ras(ras);
     if (own) {
         IStream_ *stm = own->acquire_stream();
         own->Release();
