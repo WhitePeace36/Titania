@@ -7,7 +7,8 @@
  *   quartz   the position ran on, then stepped back, while the filters were still pausing or stopping
  *   gl       OpenGL into a D3DKMTCreateDCFromMemory bitmap whose memory another thread takes away
  * tests/small_batch2.sh holds the ones about the boot's services (`short` ends at once, `query` asks for a status,
- * `install` makes the auto-start service whose program is `serve`) and about a stopped process with the lock of the D3DKMT
+ * `install` makes the auto-start service whose program is `serve`, `poll` a service that asks for a status all the time and
+ * a task) and about a stopped process with the lock of the D3DKMT
  * records (`kmt-held`). */
 #define COBJMACROS
 #include <winsock2.h>
@@ -856,6 +857,53 @@ static void part_gl(void)
     }
 }
 
+/* another service's status, which starts its svchost.exe when that has ended: its pid */
+static DWORD other_status(void)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), h = OpenServiceW(scm, L"Winmgmt", SERVICE_QUERY_STATUS);
+    SERVICE_STATUS_PROCESS sp = { 0 };
+    DWORD need;
+    BOOL ok = QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need);
+    CloseServiceHandle(h); CloseServiceHandle(scm);
+    return ok ? sp.dwProcessId : 0;
+}
+static HANDLE poll_stop;
+static void WINAPI poll_control(DWORD c) { if (c == SERVICE_CONTROL_STOP) SetEvent(poll_stop); }
+static void WINAPI poll_main(DWORD argc, WCHAR **argv)
+{
+    SERVICE_STATUS st = { SERVICE_WIN32_OWN_PROCESS, SERVICE_RUNNING, SERVICE_ACCEPT_STOP };
+    (void)argc; (void)argv;
+    poll_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SERVICE_STATUS_HANDLE h = RegisterServiceCtrlHandlerW(L"Sb2Poll", poll_control);
+    SetServiceStatus(h, &st);
+    while (WaitForSingleObject(poll_stop, 200)) other_status();
+    st.dwCurrentState = SERVICE_STOPPED;
+    SetServiceStatus(h, &st);
+}
+static int run_line(WCHAR *cmd)
+{
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 99;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return -1;
+    WaitForSingleObject(pi.hProcess, 20000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    return (int)code;
+}
+static int poll_and_task(void)
+{
+    WCHAR cmd[3 * MAX_PATH];
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE), h;
+    swprintf(cmd, 2 * MAX_PATH, L"\"%ls\" polls", self);
+    h = CreateServiceW(scm, L"Sb2Poll", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    CHECK(h && StartServiceW(h, 0, NULL), "the service: %lu", GetLastError());
+    swprintf(cmd, 3 * MAX_PATH, L"schtasks.exe /create /f /tn Sb2 /sc once /st 00:00 /ru SYSTEM /tr \"\\\"%ls\\\" query\"", self);
+    CHECK(!run_line(cmd), "schtasks /create");
+    wcscpy(cmd, L"schtasks.exe /run /tn Sb2");
+    CHECK(!run_line(cmd), "schtasks /run");
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
@@ -863,15 +911,17 @@ int main(int argc, char **argv)
     const char *only = argc > 1 ? argv[1] : NULL;
     if (only && !strcmp(only, "short")) TerminateProcess(GetCurrentProcess(), 0);
     if (only && !strcmp(only, "query")) {   /* as a service that asks for another one's status and stays a while */
-        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), h = OpenServiceW(scm, L"Winmgmt", SERVICE_QUERY_STATUS);
-        SERVICE_STATUS_PROCESS sp = { 0 };
-        DWORD need;
-        BOOL ok = QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need);
-        printf("query %d pid %lu\n", ok, sp.dwProcessId); fflush(stdout);
+        DWORD pid = other_status();
+        printf("query pid %lu\n", pid); fflush(stdout);
         Sleep(2500);
-        return !ok || !sp.dwProcessId;
+        return !pid;
+    }
+    if (only && !strcmp(only, "polls")) {
+        SERVICE_TABLE_ENTRYW table[] = { { L"Sb2Poll", poll_main }, { NULL, NULL } };
+        return !StartServiceCtrlDispatcherW(table);
     }
     GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (only && !strcmp(only, "poll")) return poll_and_task();
     if (only && !strcmp(only, "install")) {
         WCHAR cmd[2 * MAX_PATH];
         SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);

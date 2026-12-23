@@ -97,4 +97,11 @@ rm -f "$M"
 TITANIA_SERVICE=Sb2 "$T" $E query >"$P/q.txt" 2>&1 || { fail "a service's status query: exit code $?"; cat "$P/q.txt"; }
 hosts_end
 [ -e "$M" ] || [ -e "$D" ] && fail "auto-start for a service's status query alone"
+
+# at the session's end a service that asks for another one's status (it starts an ended svchost.exe again) and a task of 2.5 s
+"$T" $E poll >"$P/p.txt" 2>&1 || { fail "a service that polls and a task: exit code $?"; cat "$P/p.txt"; }
+flock -n "$S/engine.lock" true && fail "the Schedule service does not run"
+flock -w 10 "$S/engine.lock" true || fail "the Schedule service does not end"
+flock -n "$P/services/services.lock" true && fail "services.exe ends before the Schedule service, which has a task"
+flock -w 10 "$P/services/services.lock" true || fail "services.exe stays: a service starts the svchost.exe it waits for again"
 done_

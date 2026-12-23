@@ -2376,10 +2376,22 @@ struct failure_watch {
         return r;
     }
 };
-static bool svchost_runs(void)
+extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
+static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
+/* Once no installed service runs any more: waits for the svchost.exe children, the Schedule service's too, 10 s at most (one
+ * can hang, and a long task does not hold the session open). False: a program of the session came. Bug: each counted its own three
+ * seconds, so services.exe could end before a child that was held up or still started the boot's services */
+static bool hosts_ended(void)
 {
-    for (int g = 0; g < shared_hosts().n; g++) if (host_listed(g)) return true;
-    return false;
+    const uint64_t end = now_ms() + 10000;
+    for (int gone = 0;;) {
+        bool runs = sched_running();
+        for (int g = 0; g < shared_hosts().n; g++) runs = runs || host_listed(g);
+        gone = runs && now_ms() < end ? 0 : gone + 1;
+        if (tt_services_session_alive()) return false;
+        if (gone == 2) return true;   /* (seen twice: never at the same moment as the last one) */
+        usleep(200000);
+    }
 }
 /* services.exe (builtin program, as host_pid starts it): the session-0 process the service hosts are children of (Titania's
  * SCM itself is a library in every process). It holds services.lock (fd 3) and svchost.lock shared (fd 4), runs the
@@ -2411,9 +2423,6 @@ int tt_services_main(void)
                 next = now + 1000;
                 here = tt_services_session_alive();
                 idle = here || services.busy ? 0 : idle + 1;
-                /* its svchost.exe children first, then a second look. Bug: each counted its own three seconds, so services.exe
-                 * could end before a child that was held up or still started the boot's services */
-                if (idle > 1 && svchost_runs()) idle = 1;
                 changed = services.blind;
                 continue;
             }
@@ -2422,7 +2431,9 @@ int tt_services_main(void)
              * crashed at every start kept the session open, and was started again, for as long as it liked) */
             changed = w.wait(services.fds(), here ? services.run_due(ms) : ms);
         }
-    } while (!shutdown_installed_services(tt_services_session_alive));
+        /* (the services before the hosts: one that asks for a status starts an ended host again; and after them: a host that
+         * was held up can still have started the boot's) */
+    } while (!shutdown_installed_services(tt_services_session_alive) || !hosts_ended() || !shutdown_installed_services(tt_services_session_alive));
     return 0;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
@@ -2439,8 +2450,6 @@ void tt_services_process_start(void)
     for (int g = 0; g < hg.n; g++) if (hg.autostart[g]) host_pid(g, false);   /* (no wait for pids it does not need) */
     start_explorer_host();
 }
-extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
-static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
 static bool host_running(int b) { return !strcasecmp(builtins[b].name, "Schedule") && sched_running(); }
 static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
 {
