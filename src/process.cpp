@@ -2617,7 +2617,8 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     t->arg = arg;
     { extern void tt_actctx_thread_prepare(uint64_t serial); tt_actctx_thread_prepare(t->serial); }
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
-    if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
+    tt_thread *const cur = tt_thread_has_teb() ? tt_current() : nullptr;
+    if (cur) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
     t->resume_futex = t->suspended ? START_SUSPENDED : START_GO;
     tt_object *o = tt_thread_object_new(t);
@@ -2649,6 +2650,15 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     });
     if (t->counted) __atomic_add_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
     pthread_attr_t a; pthread_attr_init(&a);
+    /* A thread that is ending blocks SIG_SUSPEND, and so did what it started then (tt::UnwindUndo: a service thread's successor; bug:
+     * nothing could stop that one, ExitProcess waited for its watchdog). Only such a creator, or a host thread, looks at its mask. */
+    if (__builtin_expect(!cur || __atomic_load_n(&cur->finished, __ATOMIC_ACQUIRE), 0)) {
+        sigset_t m;
+        if (!pthread_sigmask(SIG_BLOCK, nullptr, &m) && sigismember(&m, SIG_SUSPEND) == 1) {
+            sigdelset(&m, SIG_SUSPEND);
+            pthread_attr_setsigmask_np(&a, &m);
+        }
+    }
     int fail_ms = __builtin_expect(create_fail_ms, 0) ? __atomic_exchange_n(&create_fail_ms, 0, __ATOMIC_ACQ_REL) : 0;
     pthread_t cth;
     int r = 0;
