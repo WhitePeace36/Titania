@@ -46,7 +46,6 @@
 #include <errno.h>
 
 bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
-bool tt_caller_is_system_service(void);   /* src/security_objects.cpp */
 ULONG tt_rpc_get_server_stack_size(void);   /* src/rpcrt4.cpp */
 extern bool tt_sched_ensure_rpc(void) __attribute__((weak));   /* src/taskschd_engine.cpp */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -374,7 +373,6 @@ DWORD endpoint_sd_check(const std::string &path, Protseq ps)
     std::vector<BYTE> sd;
     bool there = tt_sd_tail_get(fd, 0, &sd);
     close(fd);
-    if (tt_caller_is_system_service()) return 0;   /* (its token has no S-1-5-18 that an entry for SYSTEM could name) */
     if (!there) return RPC_S_ACCESS_DENIED;
     return (ps == PS_NP ? tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, 0x0012019Bu, nullptr)
                         : tt_sd_buf_access_check(sd, TT_OBJ_CUSTOM, tt_alpc::KIND_PORT_CONN, tt_alpc::PORT_CONNECT, nullptr)) ? RPC_S_ACCESS_DENIED : 0;
