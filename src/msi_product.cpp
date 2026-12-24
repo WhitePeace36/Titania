@@ -2123,8 +2123,6 @@ static WINAPI UINT tt_MsiEnumComponentsExW(const WCHAR *sid, DWORD ctx, DWORD id
     if (comp_out && !tt_mem_writable(comp_out, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
     if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256) * sizeof(WCHAR)))
-        return ERROR_INVALID_PARAMETER;
     thread_local int64_t last_idx = -1;
     if (idx > 0 && (last_idx < 0 || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
     bool sid_filter = !sw.empty() && !ieq(sw, u"s-1-1-0");

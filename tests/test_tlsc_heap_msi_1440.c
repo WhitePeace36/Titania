@@ -20,9 +20,11 @@ static int g_fails = 0;
 
 typedef UINT (WINAPI *MsiEnumProductsExW_fn)(LPCWSTR, LPCWSTR, DWORD, DWORD, LPWSTR, DWORD *, LPWSTR, DWORD *);
 typedef UINT (WINAPI *MsiEnumComponentsExW_fn)(LPCWSTR, DWORD, DWORD, LPWSTR, DWORD *, LPWSTR, DWORD *);
+typedef UINT (WINAPI *MsiEnumComponentsW_fn)(DWORD, LPWSTR);
 
 static MsiEnumProductsExW_fn pMsiEnumProductsExW;
 static MsiEnumComponentsExW_fn pMsiEnumComponentsExW;
+static MsiEnumComponentsW_fn pMsiEnumComponentsW;
 
 /* Shared VEH state */
 enum {
@@ -30,9 +32,12 @@ enum {
     MODE_TLSC1_ALLOC,
     MODE_TLSC1_FILL,
     MODE_TLSC2_ALLOC_POP,
+    MODE_TLSC2_ALLOC_ABA,
     MODE_TLSC2_FREE_SWITCH,
+    MODE_TLSC2_FREE_PERSIST,
     MODE_TLSC3_PROD,
     MODE_TLSC3_COMP,
+    MODE_TLSC3_COMPW,
 };
 
 static volatile int g_mode = MODE_NONE;
@@ -41,10 +46,24 @@ static void *g_fault_page = NULL;
 static HANDLE g_veh_heap = NULL;
 static HANDLE g_veh_heap2 = NULL;
 static void *g_veh_alloc_ptr = NULL;
+static void *g_veh_alloc_ptr2 = NULL;
 static void *g_veh_free_ptr = NULL;
 static void **g_veh_free_list = NULL;
 static int g_veh_free_count = 0;
 static SIZE_T g_veh_alloc_size = 64;
+
+static void disarm_watchpoint(void)
+{
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (GetThreadContext(GetCurrentThread(), &ctx)) {
+        ctx.Dr0 = 0;
+        ctx.Dr6 = 0;
+        ctx.Dr7 = 0;
+        SetThreadContext(GetCurrentThread(), &ctx);
+    }
+}
 
 static LONG CALLBACK veh_handler(EXCEPTION_POINTERS *ep)
 {
@@ -90,7 +109,39 @@ static LONG CALLBACK veh_handler(EXCEPTION_POINTERS *ep)
         }
     }
 
-    if ((mode == MODE_TLSC3_PROD || mode == MODE_TLSC3_COMP) && code == STATUS_SINGLE_STEP) {
+    if (mode == MODE_TLSC2_ALLOC_ABA && code == STATUS_SINGLE_STEP) {
+        ep->ContextRecord->Dr7 = 0;
+        ep->ContextRecord->Dr6 = 0;
+        disarm_watchpoint(); /* disarm live DR7 before nested HeapAlloc reads c1 */
+        g_mode = MODE_NONE;
+        g_veh_hits++;
+        /* Pop c1, pop live c2, re-free c1 -> t->bin[k]==c1 (ABA!) while c2 is live! */
+        void *v1 = HeapAlloc(g_veh_heap, 0, g_veh_alloc_size);
+        void *v2 = HeapAlloc(g_veh_heap, 0, g_veh_alloc_size);
+        if (v2) *(DWORD *)v2 = 0x52525252u;
+        g_veh_alloc_ptr = v1;
+        g_veh_alloc_ptr2 = v2;
+        if (v1) HeapFree(g_veh_heap, 0, v1);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    if (mode == MODE_TLSC2_FREE_PERSIST && code == STATUS_SINGLE_STEP) {
+        ep->ContextRecord->Dr6 = 0;
+        int hits = ++g_veh_hits;
+        /* Mutate t->bin[k] on every trap while keeping DR0 armed (cap at 5 so buggy retry loop fails instead of hanging). */
+        if (hits >= 5) {
+            ep->ContextRecord->Dr7 = 0;
+            disarm_watchpoint();
+            g_mode = MODE_NONE;
+        }
+        if (g_veh_free_list && hits <= g_veh_free_count && g_veh_free_list[hits - 1]) {
+            HeapFree(g_veh_heap, 0, g_veh_free_list[hits - 1]);
+            g_veh_free_list[hits - 1] = NULL;
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    if ((mode == MODE_TLSC3_PROD || mode == MODE_TLSC3_COMP || mode == MODE_TLSC3_COMPW) && code == STATUS_SINGLE_STEP) {
         ep->ContextRecord->Dr7 = 0;
         ep->ContextRecord->Dr6 = 0;
         g_mode = MODE_NONE;
@@ -101,6 +152,14 @@ static LONG CALLBACK veh_handler(EXCEPTION_POINTERS *ep)
             pMsiEnumProductsExW(L"{99999999-9999-9999-9999-999999999999}", NULL, 4, 0, tmp, &tctx, NULL, NULL);
         } else if (mode == MODE_TLSC3_COMP && pMsiEnumComponentsExW) {
             pMsiEnumComponentsExW(L"S-1-5-21-0-0-0-99999", 2, 0, tmp, &tctx, NULL, NULL);
+        } else if (mode == MODE_TLSC3_COMPW && pMsiEnumComponentsW) {
+            /* Bump tt_reg_generation() and re-enter MsiEnumComponentsW(0, ...) to replace thread_local all. */
+            HKEY rk = NULL;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTlsc3Bump", 0, NULL, 0, KEY_WRITE, NULL, &rk, NULL) == ERROR_SUCCESS) {
+                RegCloseKey(rk);
+                RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaTlsc3Bump");
+            }
+            pMsiEnumComponentsW(0, tmp);
         }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -370,7 +429,7 @@ static void test_tlsc2(void)
     HeapDestroy(h2c);
 }
 
-static BOOL arm_write_watchpoint(void *addr)
+static BOOL arm_watchpoint(void *addr, DWORD rw_bits)
 {
     CONTEXT ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -378,21 +437,84 @@ static BOOL arm_write_watchpoint(void *addr)
     if (!GetThreadContext(GetCurrentThread(), &ctx)) return FALSE;
     ctx.Dr0 = (ULONG_PTR)addr;
     ctx.Dr6 = 0;
-    /* Local enable DR0 (bit 0), write-only (01 at bits 17:16), 4-byte length (11 at bits 19:18). */
-    ctx.Dr7 = 1u | (1u << 16) | (3u << 18);
+    /* Local enable DR0 (bit 0), rw_bits (1=write, 3=read/write at bits 17:16), 4-byte length (3 at bits 19:18). */
+    ctx.Dr7 = 1u | (rw_bits << 16) | (3u << 18);
     return SetThreadContext(GetCurrentThread(), &ctx);
 }
 
-static void disarm_watchpoint(void)
+static BOOL arm_write_watchpoint(void *addr) { return arm_watchpoint(addr, 1u); }
+static BOOL arm_rw_watchpoint(void *addr) { return arm_watchpoint(addr, 3u); }
+
+static void test_tlsc2_dr0(void)
 {
-    CONTEXT ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (GetThreadContext(GetCurrentThread(), &ctx)) {
-        ctx.Dr0 = 0;
-        ctx.Dr6 = 0;
-        ctx.Dr7 = 0;
-        SetThreadContext(GetCurrentThread(), &ctx);
+    /* ---- Scenario 2D (Review #205.1): xh_alloc_raw DR0 R/W watchpoint ABA double-alloc ---- */
+    HANDLE hd = HeapCreate(0, 0, 0);
+    CHECK(hd != NULL, "TLSC2D HeapCreate");
+    if (hd) {
+        void *sp = HeapAlloc(hd, 0, 4096);
+        void *c1 = HeapAlloc(hd, 0, 64);
+        void *c2 = HeapAlloc(hd, 0, 64);
+        CHECK(sp && c1 && c2, "TLSC2D allocs");
+        /* Free c2 then c1 -> t->bin[k] = c1 -> c2 -> NULL */
+        CHECK(HeapFree(hd, 0, c2), "TLSC2D free c2");
+        CHECK(HeapFree(hd, 0, c1), "TLSC2D free c1");
+
+        g_veh_hits = 0;
+        g_veh_heap = hd;
+        g_veh_alloc_size = 64;
+        g_veh_alloc_ptr = NULL;
+        g_veh_alloc_ptr2 = NULL;
+        g_mode = MODE_TLSC2_ALLOC_ABA;
+        CHECK(arm_rw_watchpoint(c1), "TLSC2D arm_rw_watchpoint");
+        void *q1 = HeapAlloc(hd, 0, 64);
+        disarm_watchpoint();
+        g_mode = MODE_NONE;
+        CHECK(g_veh_hits == 1, "TLSC2D veh_hits=%d", g_veh_hits);
+        CHECK(g_veh_alloc_ptr == c1 && g_veh_alloc_ptr2 == c2, "TLSC2D veh popped c1=%p c2=%p", g_veh_alloc_ptr, g_veh_alloc_ptr2);
+        /* Next allocations must NEVER return live c2 (double-alloc!) or underflow t->n/t->total. */
+        void *q2 = HeapAlloc(hd, 0, 64);
+        void *q3 = HeapAlloc(hd, 0, 64);
+        CHECK(q1 && q2 && q3, "TLSC2D allocs q1..q3");
+        CHECK(q1 != c2 && q2 != c2 && q3 != c2, "TLSC2D ABA DOUBLE ALLOC of live c2=%p (q1=%p q2=%p q3=%p)", c2, q1, q2, q3);
+        CHECK(q1 != q2 && q1 != q3 && q2 != q3, "TLSC2D duplicate ptrs");
+        CHECK(*(DWORD *)c2 == 0x52525252u, "TLSC2D live c2 clobbered");
+        HeapFree(hd, 0, c2);
+        HeapFree(hd, 0, q1);
+        HeapFree(hd, 0, q2);
+        HeapFree(hd, 0, q3);
+        HeapFree(hd, 0, sp);
+        CHECK(HeapValidate(hd, 0, NULL), "TLSC2D HeapValidate");
+        HeapDestroy(hd);
+    }
+
+    /* ---- Scenario 2E (Review #205.2): xh_free persistent DR0 write watchpoint bounded (no retry loop hang) ---- */
+    HANDLE he = HeapCreate(0, 0, 0);
+    CHECK(he != NULL, "TLSC2E HeapCreate");
+    if (he) {
+        void *sp = HeapAlloc(he, 0, 4096);
+        void *p1 = HeapAlloc(he, 0, 64);
+        void *helpers[5];
+        for (int i = 0; i < 5; i++) helpers[i] = HeapAlloc(he, 0, 64);
+        void *pr = HeapAlloc(he, 0, 96);
+        HeapFree(he, 0, pr);
+        pr = HeapAlloc(he, 0, 96);
+
+        g_veh_hits = 0;
+        g_veh_heap = he;
+        g_veh_free_list = helpers;
+        g_veh_free_count = 5;
+        g_mode = MODE_TLSC2_FREE_PERSIST;
+        CHECK(arm_write_watchpoint(p1), "TLSC2E arm_write_watchpoint");
+        BOOL ok = HeapFree(he, 0, p1);
+        disarm_watchpoint();
+        g_mode = MODE_NONE;
+        CHECK(ok, "TLSC2E HeapFree returned FALSE");
+        CHECK(g_veh_hits == 1, "TLSC2E unbounded retry loop: veh_hits=%d expected 1", g_veh_hits);
+        for (int i = 0; i < 5; i++) if (helpers[i]) HeapFree(he, 0, helpers[i]);
+        HeapFree(he, 0, pr);
+        HeapFree(he, 0, sp);
+        CHECK(HeapValidate(he, 0, NULL), "TLSC2E HeapValidate");
+        HeapDestroy(he);
     }
 }
 
@@ -403,8 +525,9 @@ static void test_tlsc3(void)
     if (!msi) return;
     pMsiEnumProductsExW = (MsiEnumProductsExW_fn)GetProcAddress(msi, "MsiEnumProductsExW");
     pMsiEnumComponentsExW = (MsiEnumComponentsExW_fn)GetProcAddress(msi, "MsiEnumComponentsExW");
-    CHECK(pMsiEnumProductsExW && pMsiEnumComponentsExW, "TLSC3 GetProcAddress");
-    if (!pMsiEnumProductsExW || !pMsiEnumComponentsExW) return;
+    pMsiEnumComponentsW = (MsiEnumComponentsW_fn)GetProcAddress(msi, "MsiEnumComponentsW");
+    CHECK(pMsiEnumProductsExW && pMsiEnumComponentsExW && pMsiEnumComponentsW, "TLSC3 GetProcAddress");
+    if (!pMsiEnumProductsExW || !pMsiEnumComponentsExW || !pMsiEnumComponentsW) return;
 
     /* Register 2 dummy per-user products in HKCU. */
     const wchar_t *pk1 = L"Software\\Microsoft\\Installer\\Products\\11111111111111111111111111111111";
@@ -453,11 +576,14 @@ static void test_tlsc3(void)
     if (c1) RegCloseKey(c1);
     if (c2) RegCloseKey(c2);
 
-    /* Unprobed osid check: invalid osid with non-zero sidlen must fail with ERROR_INVALID_PARAMETER
-     * even when filter matches 0 items (matching MsiEnumProductsExW). */
+    /* Invalid osid with matching item must fail with ERROR_INVALID_PARAMETER (via copy_out_w exact-byte probe);
+     * 0-match filter preserves main's ERROR_NO_MORE_ITEMS without an unrecorded stricter upfront osid refusal. */
     DWORD bad_sl = 64;
-    UINT rbad = pMsiEnumComponentsExW(L"S-1-5-21-0-0-0-99999", 2, 0, out, &octx, (WCHAR *)(uintptr_t)0x1234, &bad_sl);
-    CHECK(rbad == ERROR_INVALID_PARAMETER, "TLSC3b invalid osid returned %u expected %u", rbad, (unsigned)ERROR_INVALID_PARAMETER);
+    UINT rbad = pMsiEnumComponentsExW(NULL, 2, 0, out, &octx, (WCHAR *)(uintptr_t)0x1234, &bad_sl);
+    CHECK(rbad == ERROR_INVALID_PARAMETER, "TLSC3b invalid osid on match returned %u expected %u", rbad, (unsigned)ERROR_INVALID_PARAMETER);
+    DWORD bad_sl2 = 64;
+    UINT rnomatch = pMsiEnumComponentsExW(L"S-1-5-21-0-0-0-99999", 2, 0, out, &octx, (WCHAR *)(uintptr_t)0x1234, &bad_sl2);
+    CHECK(rnomatch == ERROR_NO_MORE_ITEMS, "TLSC3b 0-match osid returned %u expected %u", rnomatch, (unsigned)ERROR_NO_MORE_ITEMS);
 
     /* Baseline idx=0 and idx=1 */
     WCHAR comp0[40] = {0}, comp1_exp[40] = {0};
@@ -483,6 +609,23 @@ static void test_tlsc3(void)
     CHECK(octx == 2, "TLSC3b octx=%lu expected 2", (unsigned long)octx);
     CHECK(wcscmp(osid, usid) == 0, "TLSC3b osid mismatch");
 
+    /* ---- TLSC-3c (Review #205.4): MsiEnumComponentsW DR0 watchpoint VEH replacing thread_local all ---- */
+    WCHAR cw0[40] = {0}, cw1_exp[40] = {0};
+    CHECK(pMsiEnumComponentsW(0, cw0) == ERROR_SUCCESS, "TLSC3c compW idx=0");
+    CHECK(pMsiEnumComponentsW(1, cw1_exp) == ERROR_SUCCESS, "TLSC3c compW idx=1 baseline");
+    CHECK(pMsiEnumComponentsW(0, cw0) == ERROR_SUCCESS, "TLSC3c compW idx=0 reset");
+    memset(out, 0, sizeof(out));
+    g_veh_hits = 0;
+    g_mode = MODE_TLSC3_COMPW;
+    armed = arm_write_watchpoint(&out[2]);
+    CHECK(armed, "TLSC3c arm_write_watchpoint");
+    r = pMsiEnumComponentsW(1, out);
+    disarm_watchpoint();
+    g_mode = MODE_NONE;
+    CHECK(g_veh_hits == 1, "TLSC3c veh_hits=%d", g_veh_hits);
+    CHECK(r == ERROR_SUCCESS, "TLSC3c r=%u", r);
+    CHECK(wcscmp(out, cw1_exp) == 0, "TLSC3c out mismatch");
+
     RegDeleteKeyW(HKEY_CURRENT_USER, pk1);
     RegDeleteKeyW(HKEY_CURRENT_USER, pk2);
     RegDeleteKeyExW(HKEY_LOCAL_MACHINE, ck1, KEY_WOW64_64KEY, 0);
@@ -495,7 +638,7 @@ int main(int argc, char **argv)
     CHECK(vh != NULL, "AddVectoredExceptionHandler");
     const char *which = argc > 1 ? argv[1] : "all";
     if (strcmp(which, "all") == 0 || strcmp(which, "tlsc1") == 0) test_tlsc1();
-    if (strcmp(which, "all") == 0 || strcmp(which, "tlsc2") == 0) test_tlsc2();
+    if (strcmp(which, "all") == 0 || strcmp(which, "tlsc2") == 0) { test_tlsc2(); test_tlsc2_dr0(); }
     if (strcmp(which, "all") == 0 || strcmp(which, "tlsc3") == 0) test_tlsc3();
     RemoveVectoredExceptionHandler(vh);
     if (g_fails == 0) {
