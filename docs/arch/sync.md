@@ -38,6 +38,8 @@
     boundary descriptor next to the named objects; `alias\name` becomes a name in it.
   - *SignalObjectAndWait* locks both objects and queues the waiter before the signal becomes
     visible, so a `PulseEvent` provoked by the signal always reaches it.
+  - *Becoming shared*: a local object moves into a page under its object lock (`tt_shobj_promote`), so `o->sh` is only decided on
+    after that lock was taken; a look before it is a hint.
   - *Suspended waiters* take no event, semaphore, mutex or synchronization timer (`q1440.susp.*`): `wake_locked` passes over
     them, the signal goes to the next waiter or stays in the object, and the thread looks at its objects itself when it goes on
     (`tt_stops`). Named objects: every process does this for its own threads.

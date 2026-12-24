@@ -561,6 +561,7 @@ bool tt_shobj_promote(tt_object *o)
     __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&o->sh, sh, __ATOMIC_RELEASE);
     reg_add(o, sh);
+    if (o->type == TT_OBJ_MUTEX) { extern void tt_mutex_shared(tt_object *o); tt_mutex_shared(o); }   /* sync.cpp */
     return true;
 }
 tt_object *tt_shobj_attach(int fd)
