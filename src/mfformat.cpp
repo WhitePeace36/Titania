@@ -7,6 +7,7 @@
 #include "mf_attr.h"
 #include "mf_d3d.h"
 #include "util/com_alloc.h"
+#include "util/dib.h"
 #include "util/guest_probe.h"
 #include <pthread.h>
 #include <vector>
@@ -1028,8 +1029,9 @@ static WINAPI HRESULT tt_MFCalculateBitmapImageSize(const BITMAPINFOHEADER_ *b, 
     HRESULT hr = S_OK;
     if (b->biCompression == 0 || b->biCompression == 3) {   /* BI_RGB, BI_BITFIELDS: DWORD-aligned rows, any bit count */
         if (b->biWidth < 0 || !b->biBitCount || b->biBitCount > 32) return E_INVALIDARG;
-        uint64_t n = ((uint64_t)b->biWidth * b->biBitCount + 31) / 32 * 4 * h;
-        if (n > 0xFFFFFFFFu) return (HRESULT)0x80070216;   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
+        uint64_t n = 0;
+        if (!tt_dib_size((uint64_t)b->biWidth, (uint64_t)h, b->biBitCount, nullptr, &n, 0xFFFFFFFFu))
+            return (HRESULT)0x80070216;   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
         *image = (UINT)n;
     } else if (dib_subtype(b, &sub) && find_format(sub)) {
         if (b->biWidth < 0) return E_INVALIDARG;

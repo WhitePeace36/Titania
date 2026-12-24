@@ -1965,13 +1965,13 @@ public:
      * wait is cancelled too. entry: then this thread is listed as stopping, with no moment in between and no second wait. */
     void wait_starts(tt::CallEntry *entry = nullptr)
     {
-        const REFERENCE_TIME deadline = now_100ns() + 10000000;
+        const uint64_t deadline = tt_monotonic_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
         for (;;) {
             want_ = State_Stopped;   /* also for a Run that came since cancel_run() */
             run_pending_ = false;
             if (!changing_here_locked(true)) run_gen_++;
-            if (!changing_elsewhere_locked() || now_100ns() >= deadline || tt_process_only_exiter()) break;
+            if (!changing_elsewhere_locked() || tt_monotonic_100ns() >= deadline || tt_process_only_exiter()) break;
             tt::cond_wait_answering(&async_cond_, &async_lock_);
         }
         if (!entry) return;
@@ -2012,9 +2012,9 @@ public:
     };
     void change_begin(tt::CallEntry &entry)
     {
-        const REFERENCE_TIME deadline = now_100ns() + 10000000;
+        const uint64_t deadline = tt_monotonic_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
-        while (changing_elsewhere_locked(true) && now_100ns() < deadline && !tt_process_only_exiter()) tt::cond_wait_answering(&async_cond_, &async_lock_);
+        while (changing_elsewhere_locked(true) && tt_monotonic_100ns() < deadline && !tt_process_only_exiter()) tt::cond_wait_answering(&async_cond_, &async_lock_);
         changers_.push_back({ pthread_self(), Changer::Change });
         entry.held(this);
     }
@@ -2296,20 +2296,21 @@ public:
     {
         if (!st) return E_POINTER;
         Pin pin(this);
-        REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
+        const uint64_t now0 = tt_monotonic_100ns();
+        const uint64_t deadline = now0 + (uint64_t)ms * 10000;
         /* A run still cueing: until `ms` is over. A start in progress: whatever `ms` is (Windows waits for the graph's
          * lock there), but like wait_starts() not longer than a second for a filter that waits for this thread. Outside
          * lock_, so async_run_main can finish. */
         {
-            const REFERENCE_TIME start_deadline = std::max(deadline, now_100ns() + 10000000);
+            const uint64_t start_deadline = std::max(deadline, now0 + 10000000);
             tt::ScopedLock al(async_lock_);
             bool on_async = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
             const bool in_sent = in_sent_message();   /* that can be from the filter's Run, which waits for this very handler */
             while (!on_async) {
-                const REFERENCE_TIME end = run_pending_ ? deadline : !in_sent && changing_elsewhere_locked() ? start_deadline : 0;
-                const REFERENCE_TIME n = now_100ns();
+                const uint64_t end = run_pending_ ? deadline : !in_sent && changing_elsewhere_locked() ? start_deadline : 0;
+                const uint64_t n = tt_monotonic_100ns();
                 if (!end || (ms != 0xFFFFFFFF && n >= end)) break;
-                tt::cond_wait_answering(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<REFERENCE_TIME>((end - n) / 10000 + 1, 10));
+                tt::cond_wait_answering(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<uint64_t>((end - n) / 10000 + 1, 10));
             }
         }
         FILTER_STATE cur_state;
@@ -2324,9 +2325,10 @@ public:
         *st = cur_state;
         HRESULT ret = S_OK;
         for (auto *b : boxes.v) {
-            REFERENCE_TIME left = (deadline - now_100ns()) / 10000;
+            uint64_t n = tt_monotonic_100ns();
+            uint64_t left = deadline > n ? (deadline - n) / 10000 : 0;
             FILTER_STATE fs;
-            HRESULT hr = b->f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)(left > 0 ? left : 0), &fs);
+            HRESULT hr = b->f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)left, &fs);
             if (hr < 0) return hr;
             if (hr == VFW_S_CANT_CUE_) ret = hr;   /* wins over VFW_S_STATE_INTERMEDIATE (Windows) */
             else if (hr == VFW_S_STATE_INTERMEDIATE && ret == S_OK) ret = hr;

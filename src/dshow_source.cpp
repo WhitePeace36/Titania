@@ -360,9 +360,9 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
     *s = nullptr; *user = 0;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     pthread_mutex_lock(&f->io_lock_);
-    REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)timeout * 10000;
+    const uint64_t deadline = tt_monotonic_100ns() + (uint64_t)timeout * 10000;
     while (f->done_.empty() && !f->flushing_) {
-        REFERENCE_TIME n = now_100ns();
+        uint64_t n = tt_monotonic_100ns();
         if (timeout != 0xFFFFFFFF && n >= deadline) break;
         if (timeout == 0xFFFFFFFF) pthread_cond_wait(&f->io_cond_, &f->io_lock_);
         else cond_wait_ms(&f->io_cond_, &f->io_lock_, (DWORD)((deadline - n) / 10000 + 1));

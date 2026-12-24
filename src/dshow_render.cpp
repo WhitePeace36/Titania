@@ -5236,7 +5236,7 @@ public:
         }
     }
     REFERENCE_TIME lead() override { return 2000000; }   /* 200 ms */
-    void write_ds(const BYTE *p, DWORD n)
+    void write_ds(const BYTE *p, DWORD n, tt::UnwindLock &dev_l)
     {
         if (!size_ || !wf_.nBlockAlign) return;
         DWORD silence = size_ / 4;
@@ -5250,14 +5250,21 @@ public:
             DWORD space = (DWORD)(size_ - (written_ - played_));
             space -= space % wf_.nBlockAlign;
             if (space < min_space) {
-                pthread_mutex_unlock(&dev_lock_);
-                pthread_mutex_lock(&lock_);
-                bool stop = gen_ != sample_gen_;
-                if (!stop && !ready_ && !flushing_ && state_ == State_Paused) { ready_ = true; cond_broadcast(); }
-                if (!stop) cond_wait_ms(10);
-                stop = gen_ != sample_gen_;
-                pthread_mutex_unlock(&lock_);
+                {
+                    tt::NoStop ns;
+                    dev_l.entry.held(nullptr);
+                    pthread_mutex_unlock(&dev_lock_);
+                }
+                bool stop;
+                {
+                    tt::UnwindLock bl(lock_);
+                    stop = gen_ != sample_gen_;
+                    if (!stop && !ready_ && !flushing_ && state_ == State_Paused) { ready_ = true; cond_broadcast(); }
+                    if (!stop) cond_wait_ms(10);
+                    stop = gen_ != sample_gen_;
+                }
                 pthread_mutex_lock(&dev_lock_);
+                dev_l.entry.held(&dev_lock_);
                 if (stop || !buf_) return;
                 continue;
             }
@@ -5301,7 +5308,7 @@ public:
         LONG n = s->GetActualDataLength();
         if (n <= 0) return;
         tt::UnwindLock l(dev_lock_);
-        if (buf_) write_ds(p, (DWORD)n);
+        if (buf_) write_ds(p, (DWORD)n, l);
         else if (wo_) write_wo(p, (DWORD)n);
     }
     void prepare(IMediaSample_ *s) override

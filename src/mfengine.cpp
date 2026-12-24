@@ -486,33 +486,41 @@ public:
         worker_tid_ = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         for (;;) {
             if (cmds_.empty()) {
-                bool ticking = playing_ && timeupdate_timer_;
-                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t ms = ticking ? 250 : 1000;
-                int64_t ns = (int64_t)ts.tv_nsec + ms * 1000000LL;
-                ts.tv_sec += (time_t)(ns / 1000000000LL);
-                ts.tv_nsec = (long)(ns % 1000000000LL);
                 bool scrub_wait = scrub_ && scrub_started_ && !scrub_done_;
+                bool need_timer = playing_ && !shutdown_ && (timeupdate_timer_ || !isnan(marker_));
+                if (!scrub_wait && !need_timer) {
+                    pthread_cond_wait(&cond_, &lock_);
+                    continue;
+                }
+                struct timespec ts;
+                bool has_ts = false;
+                if (need_timer) {
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    int64_t ms = timeupdate_timer_ ? 250 : 1000;
+                    int64_t ns = (int64_t)ts.tv_nsec + ms * 1000000LL;
+                    ts.tv_sec += (time_t)(ns / 1000000000LL);
+                    ts.tv_nsec = (long)(ns % 1000000000LL);
+                    has_ts = true;
+                }
                 if (scrub_wait) {
                     struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
                     if (now.tv_sec > scrub_deadline_.tv_sec || (now.tv_sec == scrub_deadline_.tv_sec && now.tv_nsec >= scrub_deadline_.tv_nsec)) {
                         cmds_.push_back({ C_SCRUB_TIMEOUT, gen_, (LONGLONG)scrub_seq_, nullptr });
                         continue;
                     }
-                    if (scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) ts = scrub_deadline_;
+                    if (!has_ts || scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) ts = scrub_deadline_;
                 }
                 int r = 0;
-                while (cmds_.empty()) {
+                do {
                     r = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
-                    if (r == EINTR) continue;
-                    if (r != 0) break;
-                }
+                } while (r == EINTR);
                 if (r == ETIMEDOUT && cmds_.empty() && playing_ && !shutdown_) {
                     double now = current_time_locked();
                     bool marker = !isnan(marker_) && now >= marker_;
                     if (marker) marker_ = NAN;
+                    bool tu = timeupdate_timer_;
                     pthread_mutex_unlock(&lock_);
-                    if (timeupdate_timer_) notify(EV_TIMEUPDATE);
+                    if (tu) notify(EV_TIMEUPDATE);
                     if (marker) notify(EV_TIMELINE_MARKER);
                     pthread_mutex_lock(&lock_);
                 }
@@ -2359,6 +2367,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         marker_ = t;
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetTimelineMarkerTimer(double *t) override
@@ -2369,7 +2378,7 @@ public:
         *t = v;
         return S_OK;
     }
-    HRESULT WINAPI CancelTimelineMarkerTimer() override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; marker_ = NAN; return S_OK; }
+    HRESULT WINAPI CancelTimelineMarkerTimer() override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; marker_ = NAN; pthread_cond_broadcast(&cond_); return S_OK; }
     BOOL WINAPI IsStereo3D() override { return FALSE; }
     HRESULT WINAPI GetStereo3DFramePackingMode(DWORD *m) override
     {
@@ -2417,7 +2426,7 @@ public:
     }
     HRESULT WINAPI SetRealTimeMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; real_time_ = e != 0; return S_OK; }
     HRESULT WINAPI SetCurrentTimeEx(double t, DWORD mode) override { if (mode > 1) return E_INVALIDARG; return seek(t, false); }
-    HRESULT WINAPI EnableTimeUpdateTimer(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; timeupdate_timer_ = e != 0; return S_OK; }
+    HRESULT WINAPI EnableTimeUpdateTimer(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; timeupdate_timer_ = e != 0; pthread_cond_broadcast(&cond_); return S_OK; }
 };
 
 SessionEvents::SessionEvents(Engine *eng, IMFMediaSession_ *s, unsigned g) : e(eng), session(s), gen(g) { e->ref(); s->AddRef(); }

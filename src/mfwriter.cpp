@@ -214,7 +214,7 @@ void fill_planes(AVPixelFormat pix, bool swap_uv, BYTE *scan0, LONG pitch, int h
 }
 
 enum OpKind { OP_SAMPLE, OP_TICK, OP_MARKER, OP_ENDSEG, OP_FLUSH, OP_FINALIZE, OP_QUIT };
-struct Op { OpKind kind; DWORD stream; IMFSample_ *sample; LONGLONG time; void *ctx; };
+struct Op { OpKind kind; DWORD stream; IMFSample_ *sample; LONGLONG time; void *ctx; DWORD len = 0; };
 
 class Writer;
 /* a stream sink's events, for the writer while it lives */
@@ -400,17 +400,25 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
     {
         if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        *f = pending_ ? 0u : 1u;
+        DWORD st = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            st = pending_ ? 0u : 1u;
+        }
+        *f = st;
         return S_OK;
     }
     HRESULT WINAPI GetOutputStatus(DWORD *f) override
     {
         if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        *f = pending_ ? 1u : 0u;
+        DWORD st = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            st = pending_ ? 1u : 0u;
+        }
+        *f = st;
         return S_OK;
     }
     HRESULT WINAPI SetOutputBounds(LONGLONG lo, LONGLONG hi) override { tt::ScopedLock l(lock_); out_lower_ = lo; out_upper_ = hi; return S_OK; }
@@ -943,9 +951,7 @@ public:
             Stream *s = op.kind == OP_FINALIZE || op.kind == OP_FLUSH ? nullptr : stream(op.stream);
             if (op.kind == OP_SAMPLE && s) {
                 s->queued--;
-                DWORD n = 0;
-                op.sample->GetTotalLength(&n);
-                s->stats.dwByteCountQueued -= n < s->stats.dwByteCountQueued ? n : s->stats.dwByteCountQueued;
+                s->stats.dwByteCountQueued -= op.len < s->stats.dwByteCountQueued ? op.len : s->stats.dwByteCountQueued;
                 pthread_cond_broadcast(&cond_);
             }
             HRESULT err = error_;
@@ -1654,7 +1660,7 @@ public:
                 else {
                     s->queued++;
                     s->stats.dwByteCountQueued += len;
-                    enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr });
+                    enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr, len });
                     queued = true;
                 }
             }
@@ -1707,9 +1713,7 @@ public:
                 if (it->kind == OP_SAMPLE && (index == ALL_STREAMS || it->stream == index)) {
                     Stream *s = stream(it->stream);
                     s->queued--;
-                    DWORD n = 0;
-                    it->sample->GetTotalLength(&n);
-                    s->stats.dwByteCountQueued -= n < s->stats.dwByteCountQueued ? n : s->stats.dwByteCountQueued;
+                    s->stats.dwByteCountQueued -= it->len < s->stats.dwByteCountQueued ? it->len : s->stats.dwByteCountQueued;
                     drop.push_back(it->sample);
                     it = ops_.erase(it);
                 } else ++it;
@@ -1793,7 +1797,7 @@ public:
                     out.dwByteCountQueued += x.dwByteCountQueued; out.qwByteCountProcessed += x.qwByteCountProcessed;
                     out.dwNumOutstandingSinkSampleRequests += x.dwNumOutstandingSinkSampleRequests;
                 }
-                out.cb = stats->cb;
+                out.cb = sizeof out;
             } else {
                 Stream *s = stream(index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;

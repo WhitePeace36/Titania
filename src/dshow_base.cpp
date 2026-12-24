@@ -1345,11 +1345,11 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
     HRESULT hr;
     {
         tt::UnwindLock l(lock_);
-        REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
+        const uint64_t deadline = tt_monotonic_100ns() + (uint64_t)ms * 10000;
         while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped) {
-            REFERENCE_TIME n = now_100ns();
+            uint64_t n = tt_monotonic_100ns();
             if (ms != 0xFFFFFFFF && n >= deadline) break;
-            cond_wait_answering(ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));   /* (CBaseRenderer: WaitDispatchingMessages) */
+            cond_wait_answering(ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<uint64_t>((deadline - n) / 10000 + 1, 10));   /* (CBaseRenderer: WaitDispatchingMessages) */
         }
         st = state_;
     }

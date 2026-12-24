@@ -11810,3 +11810,13 @@ src/websocket.cpp               ^test_h7_http_rpc_1440 ws_rpc_proxy\b
 src/jsproxy.cpp                 ^test_h7_http_rpc_1440 ws_rpc_proxy\b
 src/util/proxy_list.h           ^test_h7_http_rpc_1440 ws_rpc_proxy\b
 tests/test_h7_http_rpc_1440.c   ^test_h7_http_rpc_1440\b
+# test_h7_media_dshow_1440: DLS-4, DLS-5, DLS-12, TMR-7, UNF-5, TMR-8
+src/dshow_render.cpp              ^test_h7_media_dshow_1440 dls4\b
+src/dshow_source.cpp              ^test_h7_media_dshow_1440 tmr7\b
+src/dshow_base.cpp                ^test_h7_media_dshow_1440 (dls4|tmr7)\b
+src/quartz.cpp                    ^test_h7_media_dshow_1440 tmr7\b
+src/mfwriter.cpp                  ^test_h7_media_dshow_1440 (dls5|dls12)\b
+src/mftransform.cpp               ^test_h7_media_dshow_1440 dls12\b
+src/mfformat.cpp                  ^test_h7_media_dshow_1440 unf5\b
+src/mfengine.cpp                  ^test_h7_media_dshow_1440 tmr8\b
+tests/test_h7_media_dshow_1440.c  ^test_h7_media_dshow_1440\b
