@@ -11601,3 +11601,13 @@ src/dshow_source.cpp          ^test_ffmpeg_asm_1440\b
 src/mfav.cpp                  ^test_ffmpeg_asm_1440\b
 packaging/ffmpeg.sh           ^test_ffmpeg_asm_1440\b
 tests/test_ffmpeg_asm_1440.c  ^test_ffmpeg_asm_1440\b
+
+# test_net_sockets_1440: NETST-1, WSK-4, NETST-14, NETST-17, W11-10, NAMESRV-1, SNU-16
+src/ws2_32.cpp                ^test_net_sockets_1440 (fionread|send|w11)\b
+src/ws2_32_sock.cpp           ^test_net_sockets_1440 (fionread|psn|w11)\b
+src/ws2_32_ext.cpp            ^test_net_sockets_1440 (psn|send|w11)\b
+include/http.h                ^test_net_sockets_1440 (http|resolve)\b
+src/http.cpp                  ^test_net_sockets_1440 (http|resolve)\b
+src/winhttp.cpp               ^test_net_sockets_1440 (http|resolve)\b
+src/wininet.cpp               ^test_net_sockets_1440 http\b
+tests/test_net_sockets_1440.c ^test_net_sockets_1440\b
