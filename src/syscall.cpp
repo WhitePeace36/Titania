@@ -349,7 +349,7 @@ static int w32_index(const char *name)
 }
 /* win32u's export of a call without a builtin: on x86-64 GetProcAddress/imports/directory give its stub when
  * stubs are on, these only when stubs are off; on i386 stdcall thunks indexed by known arity (0..17) pop 4*n bytes
- * (unknown arity -1 pops 0), returning 0 or STATUS_NOT_IMPLEMENTED according to family (review 271 H1, M1). */
+ * (arity -1, a call that Windows 11 does not have, pops 0), returning 0 or STATUS_NOT_IMPLEMENTED according to family (review 271 H1, M1). */
 #ifdef __x86_64__
 static WINAPI ULONG_PTR tt_w32_unimpl_zero(void) { return 0; }
 static WINAPI ULONG_PTR tt_w32_unimpl_ntstatus(void) { return (ULONG)ST_NOT_IMPLEMENTED; }
