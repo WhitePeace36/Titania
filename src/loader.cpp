@@ -6453,6 +6453,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 for (; sb[i] && i + 1 < sizeof m->name; i++) m->name[i] = (char)tolower((unsigned char)sb[i]);
                 m->name[i] = 0;
             }
+            /* (written in place: these names are short, tt::module_full_name) */
             m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */
         }
         bool had_stands_for = stands_for != nullptr;
@@ -8723,8 +8724,9 @@ void tt_loader_commit_deferred_iat(void)
 
 /* Does an import that find_export did not find fail the load of its DLL, as on Windows (STATUS_ENTRYPOINT_NOT_FOUND, by
  * ordinal STATUS_ORDINAL_NOT_FOUND)? Only when dep is a DLL of the program's and its export directory has no such entry:
- * a DLL that stands for one of Windows' (a builtin, DXVK, NVIDIA's, Wine's) may lack what Windows' has, and an entry that
- * is there but leads nowhere is a forwarder to one: these get a stub. */
+ * a DLL that stands for one of Windows' (a builtin, DXVK, NVIDIA's, Wine's) may lack what Windows' has: it gets a stub.
+ * So does an entry that is there but leads nowhere: a forwarder to such a DLL, or to a function that another DLL of the
+ * program's lacks (Windows fails there, LDR2-2). */
 static __attribute__((noinline, cold)) bool import_must_exist(tt_module *dep, const char *name, WORD ordinal)
 {
     if (dep->builtin || dep->steam_redirected || dep->wine_names > 0) return false;
@@ -8916,14 +8918,26 @@ void tt_loader::ddag_unlink_and_free(LDR_DDAG_NODE *dag)
 
 /* ------------------------------------------------------------------ static TLS */
 
-/* IMAGE_TLS_DIRECTORY.Characteristics bits 20 to 23, values as IMAGE_SCN_ALIGN_*: alignas(64) thread_local data wants 0x700000 */
+/* IMAGE_TLS_DIRECTORY.Characteristics bits 20 to 23, values as IMAGE_SCN_ALIGN_*: alignas(64) thread_local data wants 0x700000.
+ * Windows 11 takes 0xF00000 (16384), too, which has no name there (recorded: RUN23 FW 2) */
 static size_t tls_align(DWORD characteristics)
 {
     unsigned v = (characteristics >> 20) & 15;
-    return v > 5 && v < 15 ? (size_t)1 << (v - 1) : 16;
+    return v > 5 ? (size_t)1 << (v - 1) : 16;
 }
-/* the start of the heap block stands in front of the aligned one */
-static void tls_free_block(void *b) { if (b) tt_heap_free(((void **)b)[-1]); }
+/* The start of the heap block and a mark stand in front of the aligned one. The slots are the program's memory: one may
+ * hold a block that a manual mapper or a protector has put there. Without the mark it is freed as it is. */
+static uintptr_t tls_mark(const void *b, const void *raw) { return (uintptr_t)b ^ (uintptr_t)raw ^ (uintptr_t)0x544C53426C6F636Bull; }
+static void tls_free_block(void *b)
+{
+    void *raw = NULL, *mark = NULL;
+    if (!b) return;
+    if (tt_peek_ptr((void **)b - 1, &raw) && tt_peek_ptr((void **)b - 2, &mark) && (uintptr_t)mark == tls_mark(b, raw)) {
+        ((void **)b)[-2] = NULL;   /* (the memory's next owner may leave it as it is) */
+        b = raw;
+    }
+    tt_heap_free(b);
+}
 /* The main executable always gets TLS index 0, as on Windows: linkers resolve an EXE's
  * __declspec(thread) accesses with a hardcoded slot 0 (no _tls_index load), and its imports are
  * set up before it. DLLs take indexes from 1. */
@@ -8950,8 +8964,9 @@ static uint8_t *tls_alloc_block(tt_module *m)
     /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
     uint8_t *raw = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
     if (!raw) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); return NULL; }
-    uint8_t *b = (uint8_t *)(((uintptr_t)raw + align) & ~(uintptr_t)(align - 1));   /* (a heap block is aligned to 8 at least: so much is in front) */
+    uint8_t *b = (uint8_t *)(((uintptr_t)raw + align) & ~(uintptr_t)(align - 1));   /* (a heap block is aligned to 16, on i386 to 8 at least: two words are in front) */
     ((void **)b)[-1] = raw;
+    ((void **)b)[-2] = (void *)tls_mark(b, raw);
     if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
     return b;
 }

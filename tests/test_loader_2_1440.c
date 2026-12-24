@@ -1,6 +1,7 @@
 /* Loading of DLLs and start of threads (LOAD-1, 2, 3, 5, 6). The DLLs are copies of two small ones, changed in the file.
- *   tls      the thread-local block of every thread is aligned as IMAGE_TLS_DIRECTORY.Characteristics says, 16 to 8192, for
- *            a DLL loaded while threads run, for threads started after it and for a program
+ *   tls      the thread-local block of every thread is aligned as IMAGE_TLS_DIRECTORY.Characteristics says, 16 to 16384, for
+ *            a DLL loaded while threads run, for threads started after it and for a program; a block that the program
+ *            has put into the slot itself is not taken for one of the loader's when the thread ends or the DLL goes
  *   names    DLLs whose names have 60 to 80 characters and differ only in the last ones are different DLLs
  *   missing  a function missing in one of the program's own DLLs: LoadLibrary fails with 127 (by ordinal 182), also when a
  *            DLL below it needs it; a program does not start (C0000139)
@@ -92,7 +93,7 @@ static BYTE *tls_block(ULONG index)
 #endif
     return blocks[index];
 }
-enum { DLLS = 14 };
+enum { DLLS = 16 * 4 };   /* each value of the four bits with four sizes */
 static ULONG index_of[DLLS];
 static DWORD size_of[DLLS], template_of[DLLS];
 static HANDLE go, seen;
@@ -108,24 +109,64 @@ static void look(int i, ULONG index, DWORD align, DWORD tmpl, DWORD zero)
         InterlockedIncrement(&avx_stores);
     }
 }
-static DWORD align_of(int i) { return i < 4 ? 16 : 1u << i; }   /* Characteristics: 0, and i + 1 for 2^i */
+static DWORD align_of(int bits) { return bits <= 5 ? 16 : 1u << (bits - 1); }   /* bits 20 to 23; Windows gives no less than 8 */
 static DWORD WINAPI tls_thread(void *early)
 {
     if (early) { ReleaseSemaphore(seen, 1, NULL); WaitForSingleObject(go, 20000); }
-    for (int i = 0; i < DLLS; i++) look(i, index_of[i], align_of(i), template_of[i], size_of[i]);
+    for (int i = 0; i < DLLS; i++) look(i, index_of[i], align_of(i / 4), template_of[i], size_of[i]);
     return 0;
 }
-static DWORD WINAPI tls_exe_thread(void *p) { (void)p; look(-1, _tls_index, 4096, 0, 0); return 0; }
-static int tls_exe(void)   /* the copy whose thread-local data wants 4096 */
+static DWORD WINAPI tls_exe_thread(void *bits) { look(-1, _tls_index, align_of((int)(INT_PTR)bits), 0, 0); return 0; }
+static int tls_exe(int bits)   /* the copy with these bits */
 {
     HANDLE t[17];
-    tls_exe_thread(NULL);
-    for (int i = 0; i < 17; i++) t[i] = CreateThread(NULL, 0, tls_exe_thread, NULL, 0, NULL);
+    tls_exe_thread((void *)(INT_PTR)bits);
+    for (int i = 0; i < 17; i++) t[i] = CreateThread(NULL, 0, tls_exe_thread, (void *)(INT_PTR)bits, 0, NULL);
     WaitForMultipleObjects(17, t, TRUE, 20000);
     return wrong ? 1 : 42;
 }
+/* A program (a manual mapper, a protector) puts a block of its own into the slot: nothing in front of it is the loader's. */
+struct own_block { void *next; char tls[4096]; };
+static struct own_block *own[2];
+static BYTE *next_of[2];
+static HANDLE put, freed;
+static void put_block(int which, int closed)   /* closed: behind a page without access */
+{
+    BYTE **slot = (BYTE **)*(BYTE ***)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x58 : 0x2C)) + index_of[which];
+    if (closed) {
+        BYTE *p = VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD old;
+        CHECK(p && VirtualProtect(p, 4096, PAGE_NOACCESS, &old), "VirtualProtect: %lu", GetLastError());
+        *slot = p + 4096;
+        return;
+    }
+    own[which] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *own[which]);
+    own[which]->next = next_of[which] = HeapAlloc(GetProcessHeap(), 0, 200);
+    memset(next_of[which], 0x3C, 200);
+    *slot = (BYTE *)own[which]->tls;
+}
+static DWORD WINAPI put_and_end(void *closed) { put_block(0, closed != NULL); return 0; }
+static DWORD WINAPI put_and_wait(void *closed)
+{
+    put_block(1, closed != NULL);
+    ReleaseSemaphore(put, 1, NULL);
+    WaitForSingleObject(freed, 20000);
+    return 0;
+}
+static void check_next(int which, const char *when)   /* the block that own_block.next points to is still the program's */
+{
+    void *more[64];
+    int same = 0, bytes = 0;
+    SIZE_T size = HeapSize(GetProcessHeap(), 0, next_of[which]);
+    for (int i = 0; i < 64; i++) { more[i] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 200); same += more[i] == next_of[which]; }
+    for (int i = 0; i < 200; i++) bytes += next_of[which][i] == 0x3C;
+    CHECK(size == 200 && !same && bytes == 200, "%s: the program's block was freed (size %ld, handed out again %d times, %d of 200 bytes left)",
+          when, (long)size, same, bytes);
+    for (int i = 0; i < 64; i++) HeapFree(GetProcessHeap(), 0, more[i]);
+}
 static void tls(void)
 {
+    static const DWORD recorded[] = { 16, 100, 4096 };   /* bytes of data, RUN23 (sweep353 tls), with 0 to 2, 4 to 9 and 13 to 15 */
     static const DWORD sizes[] = { 24, 40, 72, 136, 1000, 2056, 16, 4104, 8, 520, 88, 264, 6008, 152 };
     HANDLE t[17];
     HMODULE m[DLLS];
@@ -138,9 +179,10 @@ static void tls(void)
         char name[40];
         read_own("test_loader_2_dll.dll");
         IMAGE_TLS_DIRECTORY *d = tls_dir();
-        d->SizeOfZeroFill = size_of[i] = sizes[i];
-        d->Characteristics = i ? (DWORD)(i + 1) << 20 : 0;
-        template_of[i] = (DWORD)(d->EndAddressOfRawData - d->StartAddressOfRawData);
+        DWORD tmpl = template_of[i] = (DWORD)(d->EndAddressOfRawData - d->StartAddressOfRawData);
+        size_of[i] = i % 4 == 3 ? sizes[i / 4 % 14] : recorded[i % 4] > tmpl ? recorded[i % 4] - tmpl : 0;
+        d->SizeOfZeroFill = size_of[i];
+        d->Characteristics = (DWORD)(i / 4) << 20;
         snprintf(name, sizeof name, "l2_tls_%d.dll", i);
         m[i] = LoadLibraryA(write_file(name));
         CHECK(m[i], "%s: %lu", name, GetLastError());
@@ -156,17 +198,43 @@ static void tls(void)
     WaitForMultipleObjects(9, t + 8, TRUE, 20000);
     CHECK(!wrong, "%ld blocks of threads are not as they should be", wrong);
     printf("%ld aligned AVX stores\n", avx_stores);
+    put = CreateSemaphoreA(NULL, 0, 2, NULL);
+    freed = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE w = CreateThread(NULL, 0, put_and_end, NULL, 0, NULL);
+    WaitForSingleObject(w, 20000);
+    t[0] = CreateThread(NULL, 0, put_and_wait, NULL, 0, NULL);
+    WaitForSingleObject(put, 20000);
+    CHECK(FreeLibrary(m[1]), "FreeLibrary: %lu", GetLastError());
+    check_next(1, "FreeLibrary");
+    w = CreateThread(NULL, 0, put_and_end, (void *)1, 0, NULL);
+    WaitForSingleObject(w, 20000);
+    printf("thread end with a closed page before the block\n"); fflush(stdout);
+    char again[MAX_PATH + 80];
+    snprintf(again, sizeof again, "%s\\l2_tls_1.dll", tmp);
+    m[1] = LoadLibraryA(again);
+    CHECK(m[1], "l2_tls_1.dll again: %lu", GetLastError());
+    index_of[1] = ((ULONG (*)(void))GetProcAddress(m[1], "l2_index"))();
+    t[1] = CreateThread(NULL, 0, put_and_wait, (void *)1, 0, NULL);
+    WaitForSingleObject(put, 20000);
     for (int i = 0; i < DLLS; i++) CHECK(FreeLibrary(m[i]), "FreeLibrary: %lu", GetLastError());
+    SetEvent(freed);
+    WaitForMultipleObjects(2, t, TRUE, 20000);
+    check_next(0, "thread end");   /* (only here: a thread's blocks may be freed after its handle is signalled) */
+    check_next(1, "thread end after FreeLibrary");
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "the heap is damaged");
 
     read_own("test_loader_2_dep.dll");
     write_file("test_loader_2_dep.dll");
     read_own("test_loader_2_1440.exe");
-    tls_dir()->Characteristics = 13 << 20;
-    char exe[MAX_PATH];
-    strcpy(exe, write_file("l2_tls.exe"));
-    DWORD code = run(exe, "tlsexe");
-    CHECK(code == 42, "a program whose thread-local data wants 4096: %lx", code);
+    for (int bits = 0; bits < 16; bits++) {
+        char exe[MAX_PATH], name[40];
+        tls_dir()->Characteristics = (DWORD)bits << 20;
+        snprintf(name, sizeof name, "l2_tls_%d.exe", bits);
+        strcpy(exe, write_file(name));
+        snprintf(name, sizeof name, "tlsexe %d", bits);
+        DWORD code = run(exe, name);
+        CHECK(code == 42, "a program whose thread-local data wants %lu: %lx", align_of(bits), code);
+    }
 }
 
 /* ---- names ---- */
@@ -405,7 +473,7 @@ int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
     if (!strcmp(what, "exit7")) return l2_present() == 77 ? 7 : 8;
-    if (!strcmp(what, "tlsexe")) return tls_exe();
+    if (!strcmp(what, "tlsexe") && argc > 2) return tls_exe(atoi(argv[2]));
     char base[MAX_PATH];
     GetModuleFileNameA(NULL, here, sizeof here);
     *strrchr(here, '\\') = 0;

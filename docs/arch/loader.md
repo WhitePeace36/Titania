@@ -5,7 +5,8 @@ resolves imports, applies section protections, and handles:
 
 - **Static TLS** (`IMAGE_TLS_DIRECTORY`, `ThreadLocalStoragePointer`) including modules
   loaded after threads already exist, and TLS callbacks (mingw relies on them). Each block is aligned
-  as `IMAGE_TLS_DIRECTORY.Characteristics` says; the start of its heap block stands in front of it.
+  as `IMAGE_TLS_DIRECTORY.Characteristics` says; the start of its heap block and a mark stand in front of it. A block
+  without the mark is one that the program has put into the slot itself.
 - **Exports** with binary search, ordinals and forwarders (`NTDLL.RtlAllocateHeap`); a forwarder
   target is loaded and initialised once as a dependency of the forwarding DLL and released with it.
 - **What a system DLL brings along.** `builtin_deps` (loader_builtin.cpp) lists the DLLs Windows 11 loads with one, in its
