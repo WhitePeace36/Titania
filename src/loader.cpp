@@ -750,11 +750,48 @@ static tt_module *builtin_by_lname(const char *lname)
     tt::ModListRead rd;
     return builtin_by_lname_locked(lname);
 }
+static bool amd64_image(const char *path);
+std::string tt_loader::in_program_dir(const char *name, bool load)
+{
+    std::string at;
+    if (!name[0] || name[0] == '\\' || name[0] == '/' || name[1] == ':' || !tt_main_module || !tt_main_module->win_path) return at;
+    if (char *exe = tt_w2u(tt_main_module->win_path, -1)) { at = exe; free(exe); }
+    at.resize(at.rfind('\\') + 1);
+    if (at.empty()) return at;
+    at += name;
+    char *up = dll_unix_path(at.c_str(), true);
+    if (!up || access(up, F_OK) || (load && amd64_image(up))) at.clear();
+    free(up);
+    return at;
+}
+/* the same for the current folder, "C:sub\x.dll" of its drive included: one read of it, another thread may change it at any moment */
+static std::string in_current_dir(const char *name)
+{
+    char *cur = tt_cwd_get();
+    std::string at = cur ? cur : "";
+    free(cur);
+    if (name[1] == ':') {
+        if (at[0] == 0 || at[1] != ':' || tt_ascii_tolower(at[0]) != tt_ascii_tolower(name[0])) return "";
+        name += 2;
+    }
+    if (at.empty()) return at;
+    if (at.back() != '\\') at += '\\';
+    at += name;
+    char *up = dll_unix_path(at.c_str(), true);
+    if (!up || access(up, F_OK)) at.clear();
+    free(up);
+    return at;
+}
 /* the Unix path of a DLL named by path (malloc'd, NULL on failure): a file name without an extension gets ".dll"
  * (Windows; a trailing dot keeps it bare). The program's name decides: the path conversion drops a trailing dot.
- * LoadLibrary and GetModuleHandle both use it */
-char *tt_loader::dll_unix_path(const char *name)
+ * LoadLibrary and GetModuleHandle both use it. A relative path is looked for in the program's folder before the current
+ * one (Windows 26100, RUN23 FW 5) */
+char *tt_loader::dll_unix_path(const char *name, bool current_only)
 {
+    if (!current_only) {
+        std::string at = in_program_dir(name);
+        if (!at.empty()) return dll_unix_path(at.c_str(), true);
+    }
     const char *bn = name;
     for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') bn = q + 1;
     std::string n = name;
@@ -6237,8 +6274,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     }
     /* LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES (1) and REQUIRE_SIGNED_TARGET (0x80): this DLL only, not the DLLs it
      * imports (the caller, u8_LoadLibrary, restores load_flags) */
-    const bool no_resolve = load_flags & 1, require_signed = load_flags & 0x80;
-    load_flags &= ~0x81u;
+    const bool no_resolve = load_flags & 1, require_signed = load_flags & 0x80, current_first = load_flags & LOAD_CURRENT_FIRST;
+    load_flags &= ~(0x81u | LOAD_CURRENT_FIRST);
     /* Windows 10/11 API-Set redirection: api-ms-win-* / ext-ms-win-* resolve directly to their real
      * host DLL (e.g. ucrtbase.dll, kernelbase.dll, combase.dll, sechost.dll, user32.dll) from system32/builtin
      * so callers and manual PE EAT walkers receive a real populated PE module. */
@@ -6256,6 +6293,15 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         from_apiset = true;
     }
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
+    bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
+    bool restrict_rel = rel_subpath && ((explicit_search_path && *explicit_search_path) ||
+                        (load_flags & 0x1f00) || (!(load_flags & 8) && (tt_default_dll_dirs() & 0x1e00)));
+    std::string full_name;   /* a relative path becomes a full one here, once: the file and the module's name come from the same */
+    if (by_path && !restrict_rel && name[0] != '\\' && name[0] != '/' && (rel_subpath || (name[2] != '\\' && name[2] != '/'))) {
+        if (rel_subpath && !current_first) full_name = in_program_dir(name, true);
+        if (full_name.empty()) full_name = in_current_dir(name);
+        if (!full_name.empty()) name = full_name.c_str();
+    }
     char lname[64];
     if (!from_apiset && strlen(name) < sizeof lname && strlen(apiset_lname) < sizeof lname - 4) strcpy(lname, apiset_lname);   /* (neither was cut) */
     else base_name_lower(name, lname, sizeof lname, true);
@@ -6303,7 +6349,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool only_builtin = false;
     if (builtin_only_dll) {
         if (by_path && !strcmp(lname, "psapi")) {
-            char *up = dll_unix_path(name);
+            char *up = dll_unix_path(name, true);
             bool local_real = up && !in_system_dir(up) && access(up, R_OK) == 0;
             free(up);
             if (!local_real) only_builtin = true;
@@ -6340,11 +6386,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool direct_by_path = false;
     if (!only_builtin) {
         bool sys_path = false;
-        bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
-        bool restrict_rel = rel_subpath && ((explicit_search_path && *explicit_search_path) ||
-                            (load_flags & 0x1f00) || (!(load_flags & 8) && (tt_default_dll_dirs() & 0x1e00)));
         if (by_path && !restrict_rel) {
-            char *up = dll_unix_path(name);
+            char *up = dll_unix_path(name, true);
             sys_path = up && in_system_dir(up);
             if (up && (access(up, R_OK) == 0 || (errno == EACCES && !sys_path))) { snprintf(path, sizeof path, "%s", up); have_file = true; }   /* (map_pe says why one that may not be read fails) */
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
@@ -6661,7 +6704,7 @@ tt_module *tt_load_library(const char *name, DWORD *err) { return tt_load_librar
 
 /* ------------------------------------------------------------------ exports */
 
-static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program = false);
+static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program = false, int hint = -1);
 
 /* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
  * (one reference) the first time one of m's forwarders names it, released when m unloads. */
@@ -8280,8 +8323,8 @@ static const char *find_export_owner(const char *group, const char *skip_dll, co
 }
 extern "C" void *tt_crtdll_data_lookup(const char *func);
 /* program: GetProcAddress asks, so a builtin has what its export directory holds, as on Windows; imports and forwarders
- * also find what MinGW's import libraries and Titania's group tables put elsewhere */
-static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program)
+ * also find what MinGW's import libraries and Titania's group tables put elsewhere. hint: native_export's */
+static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth, bool program, int hint)
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
         char ord[8] = "";
@@ -8452,31 +8495,17 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         }
         return name ? relay_wrap(fn, m->name, name, 0) : relay_wrap(fn, m->name, NULL, ordinal);
     }
-    const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
-    /* a directory or table outside the image exports nothing (review R1); O(1) per lookup */
-    if (!dd->Size || !export_dir_ok(m->base, m->size, dd)) return NULL;
-    IMAGE_EXPORT_DIRECTORY *ed = ((IMAGE_EXPORT_DIRECTORY*)rva(m, dd->VirtualAddress));
-    DWORD *funcs = ((DWORD*)rva(m, ed->AddressOfFunctions)), *names = ((DWORD*)rva(m, ed->AddressOfNames));
-    WORD *ords = ((WORD*)rva(m, ed->AddressOfNameOrdinals));
-    DWORD idx = (DWORD)-1;
-    if (name) {
-        size_t nlen = strlen(name) + 1;   /* strcmp reads no more of an export name than this */
-        int lo = 0, hi = (int)ed->NumberOfNames - 1;
-        while (lo <= hi) {   /* export names are sorted */
-            int mid = (lo + hi) / 2;
-            DWORD r = names[mid];
-            if (r >= m->size) break;
-            size_t lim = m->size - r;
-            int c = strncmp(name, (char *)rva(m, r), nlen < lim ? nlen : lim);
-            if (!c && lim < nlen) c = 1;   /* the image ends inside that name */
-            if (!c) { idx = ords[mid]; break; }
-            if (c < 0) hi = mid - 1; else lo = mid + 1;
+    uint32_t f;
+    bool forwarder;
+    if ((name ? native_export(m, name, hint, &f, &forwarder) : native_export_ord(m, ordinal, &f, &forwarder)) <= 0) return NULL;
+    if (forwarder) {
+        std::string to;   /* a copy: its page may be closed at any moment */
+        for (uint8_t c; ; to.push_back((char)c)) {
+            if (f + to.size() >= m->size || !tt_peek_u8(m->base + f + to.size(), &c)) return NULL;
+            if (!c) break;
         }
-    } else if (ordinal >= ed->Base && ordinal - ed->Base < ed->NumberOfFunctions) idx = ordinal - ed->Base;
-    if (idx == (DWORD)-1 || idx >= ed->NumberOfFunctions || !funcs[idx]) return NULL;
-    DWORD f = funcs[idx];
-    if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size)
-        return rva_str(m->base, m->size, f) ? resolve_forwarder(m, ((const char*)rva(m, f)), depth) : NULL;
+        return resolve_forwarder(m, to.c_str(), depth);
+    }
     return rva(m, f);
 }
 
@@ -8765,26 +8794,34 @@ void tt_loader_commit_deferred_iat(void)
     commit_deferred_iat_slots(slots, exe_base);
 }
 
-/* Does an import that find_export did not find fail the load of its DLL, as on Windows (STATUS_ENTRYPOINT_NOT_FOUND, by
- * ordinal STATUS_ORDINAL_NOT_FOUND)? Only when dep is a DLL of the program's and its export directory has no such entry:
+/* The error with which an import that find_export did not find fails the load of its DLL, as on Windows (STATUS_ENTRYPOINT_NOT_FOUND, by
+ * ordinal STATUS_ORDINAL_NOT_FOUND); 0: it gets a stub. Only when dep is a DLL of the program's and its export directory has no such entry:
  * a DLL that stands for one of Windows' (a builtin, DXVK, NVIDIA's, Wine's) may lack what Windows' has: it gets a stub.
  * So does an entry that is there but leads nowhere: a forwarder to such a DLL, or to a function that another DLL of the
  * program's lacks (Windows fails there, LDR2-2). */
-static __attribute__((noinline, cold)) bool import_must_exist(tt_module *dep, const char *name, WORD ordinal)
+static __attribute__((noinline, cold)) DWORD import_must_exist(tt_module *dep, const char *name, WORD ordinal)
 {
-    if (dep->builtin || dep->steam_redirected || dep->wine_names > 0) return false;
+    export_dir d;
+    if (dep->builtin) return 0;
+    if (!native_export_dir(dep, &d)) return ERROR_NOACCESS;
+    if (dep->steam_redirected || dep->wine_names > 0) return 0;
     char lname[64];
     base_name_lower(tt::module_full_name(dep), lname, sizeof lname, true);
     if (builtin_group(lname, false) || is_direct3d_name(lname) || tt_str_starts(lname, "nvapi") || tt_str_starts(lname, "nvofapi") ||
-        tt_str_starts(lname, "amdxcffx") || (dep->unix_path && tt_wine_builtin_file(dep->unix_path))) return false;
-    const IMAGE_DATA_DIRECTORY *dd = pe_dir(dep->base, DIR_EXPORT);
-    if (!dd->Size || !export_dir_ok(dep->base, dep->size, dd)) return true;
-    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)rva(dep, dd->VirtualAddress);
-    if (!name) return ordinal < ed->Base || ordinal - ed->Base >= ed->NumberOfFunctions || !((const DWORD *)rva(dep, ed->AddressOfFunctions))[ordinal - ed->Base];
-    const DWORD *names = (const DWORD *)rva(dep, ed->AddressOfNames);
-    for (DWORD i = 0; i < ed->NumberOfNames; i++)   /* each one: a table that is not sorted has it for Windows, which looks at the hint first */
-        if (rva_str(dep->base, dep->size, names[i]) && !strcmp((const char *)rva(dep, names[i]), name)) return false;
-    return true;
+        tt_str_starts(lname, "amdxcffx") || (dep->unix_path && tt_wine_builtin_file(dep->unix_path))) return 0;
+    if (!d.at) return 193;   /* ERROR_BAD_EXE_FORMAT: no export directory (recorded, RUN23 FW 1; a wiped header: run 24) */
+    uint32_t f, r;
+    if (!name) {
+        if (ordinal < d.base || ordinal - d.base >= d.nfuncs) return 182;   /* ERROR_INVALID_ORDINAL */
+        if (!tt_peek_u32(dep->base + d.funcs + (size_t)(ordinal - d.base) * 4, &f)) { export_unreadable(false); return ERROR_NOACCESS; }
+        return f ? 0 : 182;
+    }
+    for (DWORD i = 0; i < d.nnames; i++) {   /* each one: a table that is not sorted may have it */
+        int c = tt_peek_u32(dep->base + d.names + (size_t)i * 4, &r) ? native_export_cmp(dep, name, r) : EXPORT_UNREADABLE;
+        if (c == EXPORT_UNREADABLE) { export_unreadable(false); return ERROR_NOACCESS; }
+        if (!c) return 0;
+    }
+    return ERROR_PROC_NOT_FOUND;
 }
 
 bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
@@ -8829,7 +8866,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
         if (!dep && !stub_all) {
             LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err);
-            if (err_out && (err == ERROR_PROC_NOT_FOUND || err == 182 /* ERROR_INVALID_ORDINAL */)) *err_out = err;   /* what dll's own load failed with */
+            if (err_out && (err == ERROR_PROC_NOT_FOUND || err == 182 /* ERROR_INVALID_ORDINAL */ || err == ERROR_NOACCESS)) *err_out = err;   /* what dll's own load failed with */
             rollback_deps();
             return false;
         }
@@ -8837,6 +8874,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
             void *fn; char fname[96];
             const char *n = NULL;
             WORD ord = 0;
+            export_fault.at = 0;
             if (*ilt >> ord_bit) {
                 ord = (WORD)(*ilt & 0xFFFF);
                 snprintf(fname, sizeof fname, "#%u", ord);
@@ -8844,12 +8882,14 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
             } else {
                 n = (const char *)rva(m, (DWORD)*ilt) + 2;
                 snprintf(fname, sizeof fname, "%s", n);
-                fn = stub_all ? NULL : find_export(dep, n, 0, 0);
+                WORD hint;
+                memcpy(&hint, n - 2, sizeof hint);
+                fn = stub_all ? NULL : find_export(dep, n, 0, 0, false, hint);
             }
             if (!fn) {
-                if (!stub_all && !m->steam_redirected && !tt_list_imports && import_must_exist(dep, n, ord)) {
-                    LOAD_LOG("%s: %s has no function %s\n", m->name, dep->name, fname);
-                    if (err_out) *err_out = n ? ERROR_PROC_NOT_FOUND : 182 /* ERROR_INVALID_ORDINAL */;
+                if (DWORD e = !stub_all && !m->steam_redirected && !tt_list_imports ? export_fault.at ? ERROR_NOACCESS : import_must_exist(dep, n, ord) : 0) {
+                    LOAD_LOG("%s: %s has no function %s (error %u)\n", m->name, dep->name, fname, e);
+                    if (err_out) *err_out = e;
                     rollback_deps();
                     return false;
                 }
@@ -9658,9 +9698,11 @@ void tt_process_attach_all(void)
     }
 }
 
+/* DisableThreadLibraryCalls (no_thread_calls) has no effect on a DLL with a TLS directory, though it says TRUE (recorded,
+ * RUN23 FW 3); the flag that the program sets itself has */
 static bool wants_thread_calls(const tt_module *m)
 {
-    return !m->no_thread_calls && !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS) && tt_module_entry(m);
+    return (m->no_thread_calls ? m->tls_dir != 0 : !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS)) && tt_module_entry(m);
 }
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {

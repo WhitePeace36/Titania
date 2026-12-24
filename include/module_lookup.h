@@ -88,7 +88,10 @@ static inline uint32_t module_lname_hash(const char *s, size_t len)
 
 static inline bool module_lname_eq(const char *mname, const char *want, size_t wl)
 {
-    return !strncmp(mname, want, wl) && (!mname[wl] || (wl && !strcmp(mname + wl, ".dll")));
+    if (strncmp(mname, want, wl)) return false;
+    const char *e = mname + wl;   /* (by hand: strcmp is slow for a constant near the end of a page) */
+    if (e[0] != '.') return !e[0];
+    return e[1] == 'd' && e[2] == 'l' && e[3] == 'l' && !e[4] && wl;
 }
 
 static inline const modname_slot *modtab_name_slots(const tt_modtab *t)

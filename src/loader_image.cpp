@@ -24,6 +24,112 @@ bool tt_loader::export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA
            rva_in(size, ed->AddressOfNameOrdinals, (uint64_t)ed->NumberOfNames * 2);
 }
 
+/* A protection may have closed the pages of its DLL's header or export tables, or written over them, and the loader reads them
+ * with its lock held: nothing here may fault. */
+extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp */
+__thread tt_loader::export_fault_t tt_loader::export_fault;
+__attribute__((noinline, cold)) int tt_loader::export_unreadable(bool header)
+{
+    export_fault = { tt_peek_fault_addr, tt_peek_fault_vm, header };
+    return -1;
+}
+static inline __attribute__((always_inline)) bool read_export_dir(const tt_module *m, export_dir *d, bool names)
+{
+    const uint8_t *const base = m->base;
+    const size_t size = m->size;
+    uint32_t pe, n;
+    *d = {};
+    if (!tt_peek_u32(base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &pe)) return export_unreadable(true), false;
+    if (pe + (uint64_t)sizeof(IMAGE_NT_HEADERS_N) > size) return true;
+    const IMAGE_OPTIONAL_HEADER_N *oh = &((const IMAGE_NT_HEADERS_N *)(const void *)(base + pe))->OptionalHeader;
+    if (!tt_peek_u32(&oh->NumberOfRvaAndSizes, &n) || !tt_peek_u32(&oh->DataDirectory[DIR_EXPORT].VirtualAddress, &d->at) ||
+        !tt_peek_u32(&oh->DataDirectory[DIR_EXPORT].Size, &d->size)) return export_unreadable(true), false;
+    if (!n || !d->size) d->at = 0;
+    if (!d->at || d->at + (uint64_t)sizeof(IMAGE_EXPORT_DIRECTORY) > size) return true;
+    const IMAGE_EXPORT_DIRECTORY *p = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(base + d->at);
+    /* one table after the other: few values at a time, this is on the way of every GetProcAddress */
+    auto inside = [size](uint32_t at, uint64_t len) { return at + len <= size; };   /* (a sum of 32 and 34 bits) */
+    if (!tt_peek_u32(&p->NumberOfNames, &n) || !tt_peek_u32(&p->AddressOfNames, &d->names) || (names && !tt_peek_u32(&p->AddressOfNameOrdinals, &d->ords)))
+        return export_unreadable(false), false;
+    if (!inside(d->names, (uint64_t)n * 4) || (names && !inside(d->ords, (uint64_t)n * 2))) return true;
+    uint32_t nf;
+    if (!tt_peek_u32(&p->NumberOfFunctions, &nf) || !tt_peek_u32(&p->AddressOfFunctions, &d->funcs)) return export_unreadable(false), false;
+    if (!inside(d->funcs, (uint64_t)nf * 4)) return true;
+    if (!tt_peek_u32(&p->Base, &d->base)) return export_unreadable(false), false;
+    d->nnames = n;
+    d->nfuncs = nf;
+    return true;
+}
+bool tt_loader::native_export_dir(const tt_module *m, export_dir *d) { return read_export_dir(m, d, true); }
+static inline __attribute__((always_inline)) int export_cmp(const char *name, const char *p, const char *end)
+{
+    /* a word at a time, where neither can lead into the next page */
+    constexpr uintptr_t ones = ~(uintptr_t)0 / 255;
+    while ((size_t)(end - p) >= sizeof(uintptr_t) && ((uintptr_t)p & 4095) <= 4096 - sizeof(uintptr_t) && ((uintptr_t)name & 4095) <= 4096 - sizeof(uintptr_t)) {
+        void *n, *w;
+        if (!tt_peek_ptr(name, &n) || !tt_peek_ptr(p, &w)) return EXPORT_UNREADABLE;
+        const uintptr_t a = (uintptr_t)n, diff = a ^ (uintptr_t)w, zero = (a - ones) & ~a & (ones << 7);   /* zero: right up to the first 0 */
+        if (diff | zero) {
+            const int at = __builtin_ctzll(diff | zero) & ~7;
+            if (!(uint8_t)(diff >> at)) return 0;   /* the first of the two is the end of both */
+            return (uint8_t)(a >> at) < (uint8_t)((uintptr_t)w >> at) ? -1 : 1;
+        }
+        name += sizeof(uintptr_t); p += sizeof(uintptr_t);
+    }
+    for (; p < end; name++, p++) {
+        uint8_t a, b;
+        if (!tt_peek_u8(name, &a) || !tt_peek_u8(p, &b)) return EXPORT_UNREADABLE;
+        if (a != b) return a < b ? -1 : 1;
+        if (!a) return 0;
+    }
+    return 1;   /* the image ends inside that name */
+}
+int tt_loader::native_export_cmp(const tt_module *m, const char *name, uint32_t r)
+{
+    return r < m->size ? export_cmp(name, (const char *)m->base + r, (const char *)m->base + m->size) : 1;
+}
+static inline __attribute__((always_inline)) int export_at(const tt_module *m, const export_dir &d, uint32_t idx, uint32_t *f, bool *forwarder)
+{
+    uint32_t v;
+    if (idx >= d.nfuncs) return 0;
+    if (!tt_peek_u32(m->base + d.funcs + (size_t)idx * 4, &v)) return export_unreadable(false);
+    *f = v;
+    *forwarder = v - d.at < d.size;
+    return v != 0;
+}
+int tt_loader::native_export_ord(const tt_module *m, WORD ordinal, uint32_t *f, bool *forwarder)
+{
+    export_dir d;
+    if (!read_export_dir(m, &d, false)) return -1;
+    return export_at(m, d, ordinal - d.base, f, forwarder);
+}
+int tt_loader::native_export(const tt_module *m, const char *name, int hint, uint32_t *f, bool *forwarder)
+{
+    export_dir d;
+    if (!read_export_dir(m, &d, true)) return -1;
+    const uint8_t *const base = m->base;
+    const size_t size = m->size;
+    const uint32_t *names = (const uint32_t *)(const void *)(base + d.names);
+    const char *const end = (const char *)base + size;
+    auto at = [&](int i, uint16_t *o) __attribute__((always_inline)) {   /* name against the i-th; *o: its index when it is that */
+        uint32_t r;
+        if (!tt_peek_u32(names + i, &r)) return EXPORT_UNREADABLE;
+        if (r >= size) return EXPORT_OUTSIDE;
+        int c = export_cmp(name, (const char *)base + r, end);
+        return c || tt_peek_u16(base + d.ords + (size_t)i * 2, o) ? c : EXPORT_UNREADABLE;
+    };
+    uint16_t o = 0;
+    int c = hint >= 0 && (uint32_t)hint < d.nnames ? at(hint, &o) : 1;
+    for (int lo = 0, hi = (int)d.nnames - 1; c && c != EXPORT_UNREADABLE; ) {   /* export names are sorted */
+        if (lo > hi) return 0;
+        int mid = (lo + hi) / 2;
+        c = at(mid, &o);
+        if (c == EXPORT_OUTSIDE) return 0;
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return c ? export_unreadable(false) : export_at(m, d, o, f, forwarder);
+}
+
 bool tt_loader::lsteamclient_enabled(void) { const char *v = getenv("PROTON_DISABLE_LSTEAMCLIENT"); return !v || !*v || !strcmp(v, "0"); }
 
 /* An IL-only PE32 image (AnyCPU .NET assembly) in a 64-bit process: like the Windows loader, map

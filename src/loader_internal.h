@@ -153,6 +153,19 @@ BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved);
 void call_tls_callbacks(tt_module *m, DWORD reason);
 char dll_override(const char *lname);
 bool export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd);
+/* An export of the program's DLL m, by name or ordinal: 1 with its RVA, 0 not there, -1 a page of the header or of the tables
+ * cannot be read (export_fault). hint: the index an import gives, looked at first, as Windows does; -1: none */
+int native_export(const tt_module *m, const char *name, int hint, uint32_t *f, bool *forwarder);
+int native_export_ord(const tt_module *m, WORD ordinal, uint32_t *f, bool *forwarder);
+int native_export_cmp(const tt_module *m, const char *name, uint32_t r);   /* name against the string at r: < 0, 0, > 0; EXPORT_UNREADABLE */
+struct export_dir { uint32_t at, size, base, nfuncs, nnames, funcs, names, ords; };   /* at 0: none; the counts 0 when a table lies outside the image (review R1) */
+bool native_export_dir(const tt_module *m, export_dir *d);   /* false: unreadable */
+/* The page that this thread could not read last. A load fails with ERROR_NOACCESS then; the fault is raised in the program once no
+ * lock is held (closed_page, loader_api.cpp). */
+struct export_fault_t { uintptr_t at; int vm; bool header; };
+extern __thread export_fault_t export_fault;
+int export_unreadable(bool header);   /* notes the fault of the tt_peek_* just before; -1 */
+constexpr int EXPORT_UNREADABLE = 2, EXPORT_OUTSIDE = 3;
 extern tt_export_table *export_tables;
 extern tt_image_proc_table *image_proc_tables;   /* fixed once the constructors ran */
 bool hidden_export(const char *n);
@@ -161,7 +174,8 @@ bool msvcrt_debug_name(const char *n);   /* msvcrt.dll's debug-CRT exports, whic
 bool i386_only_export(const char *lname, const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);
-char *dll_unix_path(const char *name);   /* a by-path DLL name as a Unix path, ".dll" added as Windows does */
+char *dll_unix_path(const char *name, bool current_only = false);   /* a by-path DLL name as a Unix path, ".dll" added as Windows does */
+std::string in_program_dir(const char *name, bool load = false);   /* a relative path as the full one of the file in the program's folder; empty: not there, or (load) of the other architecture */
 bool is_builtin_only(const char *lname);
 bool ntdll_has_zw_alias(const char *nt_name);
 const char *ordinal_name(const char *lname, const char *func);
@@ -169,6 +183,7 @@ extern __thread const char *load_dir;
 void loader_mirror_enter(void);
 void loader_mirror_leave(void);
 extern __thread DWORD load_flags;
+constexpr DWORD LOAD_CURRENT_FIRST = 0x10000;   /* a load_flags bit of our own: a relative path is not looked for in the program's folder first */
 bool lsteamclient_enabled(void);
 void *make_stub(const char *dll, const char *func);
 #ifndef __x86_64__

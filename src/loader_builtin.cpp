@@ -574,8 +574,7 @@ void tt_apiset_map_init(void)
     }
 
     const ULONG count = (ULONG)uniq.size();
-    ULONG val_count = 0;
-    for (const apiset_entry *e : uniq) if (e->host_dll) val_count++;
+    const ULONG val_count = count;   /* one each, an empty one without a host (Windows 26100: all 147 of them) */
 
     const ULONG entry_off = (ULONG)sizeof(API_SET_NAMESPACE_V6);
     const ULONG hash_off = entry_off + count * (ULONG)sizeof(API_SET_NAMESPACE_ENTRY_V6);
@@ -629,7 +628,6 @@ void tt_apiset_map_init(void)
         kv.second = { off, blen };
     }
 
-    ULONG vi = 0;
     for (ULONG i = 0; i < count; i++) {
         const apiset_entry *e = uniq[i];
         auto [noff, nlen] = write_utf16(e->name, cur_str);
@@ -646,19 +644,12 @@ void tt_apiset_map_init(void)
         entries[i].NameOffset = noff;
         entries[i].NameLength = nlen;
         entries[i].HashedLength = (ULONG)(hchars * 2u);
-        if (e->host_dll) {
+        entries[i].ValueOffset = val_off + i * (ULONG)sizeof(API_SET_VALUE_ENTRY_V6);
+        entries[i].ValueCount = 1;
+        if (e->host_dll) {   /* (the memory is zero) */
             auto it = host_strs.find(e->host_dll);
-            entries[i].ValueOffset = val_off + vi * (ULONG)sizeof(API_SET_VALUE_ENTRY_V6);
-            entries[i].ValueCount = 1;
-            values[vi].Flags = 0;
-            values[vi].NameOffset = 0;
-            values[vi].NameLength = 0;
-            values[vi].ValueOffset = it->second.first;
-            values[vi].ValueLength = it->second.second;
-            vi++;
-        } else {
-            entries[i].ValueOffset = 0;
-            entries[i].ValueCount = 0;
+            values[i].ValueOffset = it->second.first;
+            values[i].ValueLength = it->second.second;
         }
         hashes[i].Hash = hash;
         hashes[i].Index = i;
