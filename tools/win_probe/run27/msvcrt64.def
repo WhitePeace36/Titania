@@ -1,0 +1,11 @@
+LIBRARY msvcrt.dll
+EXPORTS
+_CxxThrowException
+__CxxFrameHandler3
+__C_specific_handler
+_setjmp
+_setjmpex
+longjmp
+memset
+memcpy
+strlen

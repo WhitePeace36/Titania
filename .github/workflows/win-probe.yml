@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep411 sweep413 sweep415]
+        suite: [sweep411, sweep413, sweep415, sweep416, sweep417, sweep418, sweep419]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -153,6 +153,8 @@ jobs:
             New-Item -ItemType Directory -Force -Path $bin | Out-Null
             $exe = ".\$bin\${suite}_oracle.exe"
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:$exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
+            # programs of its own (C++, other flags): beside the oracle
+            if (Test-Path "tools\win_probe\${suite}_build.cmd") { cmd /c "`"$vc`" && call tools\win_probe\${suite}_build.cmd $arch $bin" >> "out\build_${suite}_$arch.log" 2>&1 }
             # MSVC refuses the source: the x64 half is still answered by a program of the image's MinGW
             if (-not (Test-Path $exe) -and $arch -eq 'x64' -and (Get-Command gcc -ErrorAction SilentlyContinue)) {
               $l = 'user32 gdi32 advapi32 ole32 oleaut32 uuid shell32 shlwapi urlmon wininet winhttp ws2_32 iphlpapi rpcrt4 crypt32 secur32 wldap32 winmm msacm32 mf mfplat mfreadwrite mfuuid strmiids comctl32 setupapi' -split ' ' | ForEach-Object { "-l$_" }
