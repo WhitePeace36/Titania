@@ -9222,6 +9222,8 @@ src/dbgeng.cpp                 ^test_live_lists_1440 processes\b
 src/mf_ext.cpp                 ^test_live_lists_1440 values\b
 tests/dump_union_unix.cpp      ^dump_union\b
 tests/proc_table_unix.cpp      ^proc_table\b
+src/util/nl_dump.h             ^(test_live_lists_1440|nl_dump)\b
+tests/nl_dump_unix.cpp         ^nl_dump\b
 src/util/ldr_walk.h            ^test_live_lists_1440 modules\b
 src/util/sized_read.h          ^test_live_lists_1440 values\b
 src/util/task_children.h       ^(steambridge|task_children)\b
