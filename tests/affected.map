@@ -10948,3 +10948,6 @@ src/hid.h                      ^test_pads_raw_1440\b
 src/devenum.cpp                ^test_pads_raw_1440\b
 tests/fake_dinput.py           ^test_pads_raw_1440\b
 tests/test_pads_raw_1440.c     ^test_pads_raw_1440\b
+tests/test_vm_places_1440.c    ^test_vm_places_1440\b
+src/kernel32_vm.cpp            ^test_vm_places_1440\b
+src/ntdll_vm.cpp               ^test_vm_places_1440\b
