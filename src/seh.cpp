@@ -1426,6 +1426,7 @@ static bool take_collided(DISPATCHER_CONTEXT *dc, DISPATCHER_CONTEXT *collided)
 }
 static __thread CONTEXT *nt_continue_apc_ctx;
 extern __thread uintptr_t tt_special_run;   /* sync.cpp */
+extern bool tt_apc_late;   /* process_suspend.cpp */
 /* A fault in host code the program called (fault_handler): the context of the program frame above it, where the walk
  * goes on when it meets the host frames, as Windows' goes on through the system DLL's. It lies in the fault's frame
  * on the stack, for the dispatch of the context named here only. */
@@ -2149,6 +2150,7 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     if (tt_special_run && frame_left(tt_special_run, sp)) tt_special_run = 0;
     tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
+    if (__builtin_expect(t->special_apcs != NULL, 0)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (it would have run at the end of the wait that is left) */
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }
 static __attribute__((noinline)) LONG invoke_top_filter(EXCEPTION_POINTERS *ep, bool from_unhandled)

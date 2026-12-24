@@ -968,7 +968,7 @@ static int cfi_enc_size(uint8_t enc)
 #endif
 struct pe_walk {
     uintptr_t pc, ra, *slot, host_ip, host_fn, called, gr[16];   /* the start of the function of host_ip (1: stopped in the program's code), and of the one it called */
-    bool started, pend, sys;   /* sys: the program's frame is its own system call instruction's (x64) */
+    bool started, pend, routine, sys;   /* routine: inside an APC whose routine is a function of ours; sys: the program's frame is its own system call instruction's (x64) */
     int frames, rec;
 #ifdef __x86_64__
     uintptr_t sp0;      /* the stack pointer where the thread stopped */
@@ -1141,7 +1141,7 @@ void tt_process::pe_thread_gone(tt_thread *t)
 extern "C" char tt_sud_nt_entry[];
 #endif
 #ifdef __x86_64__
-extern "C" __attribute__((visibility("hidden"))) char tt_apc_code[], tt_apc_again[], tt_apc_look[], tt_apc_end[], tt_instr_kiuser_resume[];   /* below; instrcb.cpp */
+extern "C" __attribute__((visibility("hidden"))) char tt_apc_code[], tt_apc_again[], tt_apc_look[], tt_apc_end[], tt_instr_kiuser_resume[], tt_instr_apc_called[];   /* below; instrcb.cpp */
 #endif
 static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 {
@@ -1164,7 +1164,8 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
         if (w->x_pend >> i & 1) { pe_xmm_take(w, i, (uintptr_t)_Unwind_GetCFA(uc) + (intptr_t)w->x_off[i]); w->x_pend &= (uint16_t)~(1u << i); }
 #endif
 #ifdef __x86_64__
-    if (ip == (uintptr_t)tt_apc_look) { w->way = true; return _URC_END_OF_STACK; }
+    if (ip == (uintptr_t)tt_instr_apc_called) w->routine = true;
+    if (ip == (uintptr_t)tt_apc_look) { w->way = !w->routine; return _URC_END_OF_STACK; }
     if (ip == (uintptr_t)tt_instr_kiuser_resume) before = 0;   /* (KiUserApcDispatcher's CONTEXT: on to who delivers the APC) */
 #endif
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
@@ -1899,7 +1900,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             __atomic_add_fetch(&susp_host_entry_stops, 1, __ATOMIC_RELAXED);
     }
 #endif
-    { extern bool tt_wait_called(uintptr_t, uintptr_t); tt_win_stack_of(t)->idle = !tt_unwind_locks.n && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && (pe ? tt_wait_called(pw.host_fn, pw.called) : pw.host_fn == 1); }
+    { extern bool tt_wait_called(uintptr_t, uintptr_t); tt_win_stack_of(t)->idle = !tt_unwind_locks.n && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && (pe ? !pw.routine && tt_wait_called(pw.host_fn, pw.called) : pw.host_fn == 1); }
     __atomic_store_n(&t->susp_in, tt_unwind_locks.n ? 5 : 1, __ATOMIC_SEQ_CST);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */

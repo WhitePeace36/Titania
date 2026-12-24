@@ -6,6 +6,7 @@
  *   computes a thread that computes: at once; none is lost, the thread's registers stay
  *   stops    SuspendThread and GetThreadContext meanwhile (SAV-1) show the program, not the runtime's way into the routine
  *   nested   (SAV-5, Windows not recorded) one routine after the other; one that never returns does not hold up the next
+ *   hangs    (SAW-1, SAW-2) a routine that is a system function, and more routines than the thread can run, hold up no SuspendThread and no TerminateThread
  * x86 (recorded): FALSE, ERROR_NOT_SUPPORTED. */
 #include <windows.h>
 #include <stdio.h>
@@ -390,6 +391,129 @@ static void test_nested(void)
     w = WaitForSingleObject(t, 3000); GetExitCodeThread(t, &bad);
     CHECK(!w && bad == 5 && ran == 3, "a routine that calls ExitThread: wait %lx, code %lu, %ld of 3 ran", w, bad, ran);
 }
+/* a stop, or the end, of t in us; a call that does not come back within 2 s ends the test */
+static HANDLE stop_what;
+static volatile LONGLONG stop_took;
+static DWORD WINAPI stops_it(void *p)
+{
+    LONGLONG from = now_us();
+    CONTEXT __attribute__((aligned(16))) c = { .ContextFlags = CONTEXT_FULL };
+    BOOL ok = p ? TerminateThread(stop_what, 3) : SuspendThread(stop_what) == 0 && GetThreadContext(stop_what, &c);
+    stop_took = now_us() - from;
+    return ok;
+}
+static LONGLONG stop_time(HANDLE t, int end)
+{
+    DWORD ok = 0;
+    stop_what = t;
+    HANDLE h = CreateThread(NULL, 0, stops_it, (void *)(INT_PTR)end, 0, NULL);
+    if (WaitForSingleObject(h, 2000)) { printf("FAIL %s does not come back\nSPECIAL APC hangs: failed\n", end ? "TerminateThread" : "SuspendThread and GetThreadContext"); TerminateProcess(GetCurrentProcess(), 1); }
+    GetExitCodeThread(h, &ok); CloseHandle(h);
+    return ok ? stop_took : 9999999;
+}
+static void test_system_routine(void)
+{
+    PAPCFUNC sleep = (PAPCFUNC)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
+    for (int end = 0; end < 2; end++) {
+        about = 0; stop = 0;
+        HANDLE t = CreateThread(NULL, 0, compute, NULL, 0, NULL);
+        while (!about) Sleep(1);
+        BOOL ok = apc2(sleep, t, end ? INFINITE : 800, 1);
+        Sleep(50);   /* (so that it is in there) */
+        LONGLONG took = stop_time(t, end);
+        if (!end) ResumeThread(t);
+        stop = 1;
+        DWORD w = WaitForSingleObject(t, 3000), code = 99;
+        GetExitCodeThread(t, &code);
+        CHECK(ok && took < 300000 && !w && code == (end ? 3u : 0u), "the routine is Sleep: %s took %lld us, wait %lx, code %lu", end ? "TerminateThread" : "SuspendThread", took, w, code);
+        CloseHandle(t);
+    }
+}
+/* two threads get special and ordinary ones as fast as they can be sent */
+static HANDLE stormed[2];
+static volatile LONG st_ran[2], st_sent[2], st_done, st_end;
+static void CALLBACK st_count(ULONG_PTR p) { InterlockedIncrement(&st_ran[p]); }
+static DWORD WINAPI st_target(void *p) { (void)p; while (!st_end) { SleepEx(0, TRUE); for (int i = 0; i < 100; i++) YieldProcessor(); } return 0; }
+static DWORD WINAPI st_sender(void *p)
+{
+    for (int i = (int)(INT_PTR)p; !st_done;) {
+        if (st_sent[i] - st_ran[i] > 60000) { YieldProcessor(); continue; }   /* (its memory) */
+        if (apc2(st_count, stormed[i], i, 1)) InterlockedIncrement(&st_sent[i]);
+        if (QueueUserAPC(st_count, stormed[i], i)) InterlockedIncrement(&st_sent[i]);
+    }
+    return 0;
+}
+static void test_storm(void)
+{
+    HANDLE s[4];
+    LONGLONG longest = 0;
+    int stops = 0;
+    for (int i = 0; i < 2; i++) stormed[i] = CreateThread(NULL, 0, st_target, NULL, 0, NULL);
+    for (int i = 0; i < 4; i++) s[i] = CreateThread(NULL, 0, st_sender, (void *)(INT_PTR)(i & 1), 0, NULL);
+    for (LONGLONG from = now_ms(); now_ms() - from < 700; stops++) {
+        HANDLE t = stormed[stops & 1];
+        LONGLONG took = stop_time(t, 0);
+        if (took > longest) longest = took;
+        ResumeThread(t);
+    }
+    st_done = 1;
+    DWORD ws = WaitForMultipleObjects(4, s, TRUE, 3000);
+    for (LONGLONG from = now_ms(); (st_ran[0] < st_sent[0] || st_ran[1] < st_sent[1]) && now_ms() - from < 2000;) Sleep(1);
+    st_end = 1;
+    DWORD w = WaitForMultipleObjects(2, stormed, TRUE, 3000);
+    CHECK(longest < 500000 && stops > 10 && !ws && !w && st_sent[0] + st_sent[1] > 1000 && st_ran[0] == st_sent[0] && st_ran[1] == st_sent[1],
+          "a storm: the longest of %d SuspendThread took %lld us, wait %lx %lx, %ld and %ld sent, %ld and %ld ran", stops, longest, ws, w, st_sent[0], st_sent[1], st_ran[0], st_ran[1]);
+}
+/* sent to a thread inside a call that never returns, it runs behind the jump */
+static volatile LONG returned;
+static void (*volatile jump)(jmp_buf, int) = (void (*)(jmp_buf, int))(void *)longjmp;   /* (not noreturn here: a return is counted) */
+static __attribute__((noinline)) DWORD WINAPI jumping(void *p) { (void)p; about = 1; while (!stop) if (!setjmp(out)) { jump(out, 1); returned++; } return 0; }
+static void test_jumping(void)
+{
+    target = 0; ran = about = 0; stop = 0;
+    DWORD id;
+    HANDLE t = CreateThread(NULL, 0, jumping, NULL, CREATE_SUSPENDED, &id);
+    target = id; ResumeThread(t);
+    while (!about) Sleep(1);
+    int sent = 0;
+    for (; sent < 300 && ran == sent; sent++) {
+        apc2(routine, t, 7, 1);
+        for (LONGLONG from = now_ms(); ran == sent && now_ms() - from < 1000;) YieldProcessor();
+    }
+    LONG all = ran;
+    stop = 1;
+    CHECK(!WaitForSingleObject(t, 3000) && !wrong_thread && sent == 300 && all == 300 && !returned, "a thread that does nothing but longjmp: %ld of %d ran, longjmp returned %ld times", all, sent, returned);
+}
+/* a window procedure jumps out of the wait at whose end the routine would have run; the thread computes from then on */
+static volatile HWND wnd;
+static LRESULT CALLBACK jumps_out(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_USER + 1) longjmp(out, 1); return DefWindowProcA(h, m, w, l); }
+static DWORD WINAPI wait_left(void *p)
+{
+    MSG m;
+    WNDCLASSA c = { .lpfnWndProc = jumps_out, .lpszClassName = "apc", .hInstance = GetModuleHandleA(NULL) };
+    (void)p;
+    target = GetCurrentThreadId();
+    RegisterClassA(&c);
+    wnd = CreateWindowA("apc", "", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, c.hInstance, NULL);
+    if (!setjmp(out)) GetMessageA(&m, NULL, WM_KEYDOWN, WM_KEYDOWN);
+    while (!stop) YieldProcessor();
+    return 0;
+}
+static void test_wait_left(void)
+{
+    MSG m;
+    ran = 0; stop = 0;
+    HANDLE t = CreateThread(NULL, 0, wait_left, NULL, 0, NULL);
+    while (!wnd) Sleep(1);
+    Sleep(50);   /* (so that it waits) */
+    apc2(routine, t, 7, 1);
+    Sleep(20);
+    SendNotifyMessageA(wnd, WM_USER + 1, 0, 0);
+    for (LONGLONG from = now_ms(); !ran && now_ms() - from < 1000;) { PeekMessageA(&m, NULL, 0, 0, PM_REMOVE); Sleep(1); }
+    CHECK(ran == 1, "a window procedure jumps out of the wait: ran %ld", ran);
+    stop = 1;
+    CHECK(!WaitForSingleObject(t, 3000), "the thread ends");
+}
 #endif
 
 int main(int argc, char **argv)
@@ -406,6 +530,8 @@ int main(int argc, char **argv)
     if (!strcmp(part, "waits")) { test_waits(); test_many(); }
     else if (!strcmp(part, "stops")) test_stops();
     else if (!strcmp(part, "nested")) test_nested();
+    else if (!strcmp(part, "hangs")) { test_system_routine(); test_storm(); test_jumping(); test_wait_left(); }
+    else if (!strcmp(part, "left")) test_wait_left();
     else { test_computes(); test_pair(); test_raise(); test_fiber(); }
 #else
     HANDLE t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)Sleep, (void *)50, 0, NULL);

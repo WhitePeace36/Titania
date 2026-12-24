@@ -2531,18 +2531,18 @@ static TT_AI bool alert_take(tt_thread *t) { return __atomic_exchange_n(&t->user
 
 void tt_apc_drop_free(ULONG_PTR p) { free((void *)p); }
 void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
-static bool apc_append(tt_thread *t, struct tt_apc **slot, struct tt_apc *a)   /* false: t has ended */
+static int apc_append(tt_thread *t, struct tt_apc **slot, struct tt_apc *a)   /* 0: t has ended; 2: it is the only one in the list */
 {
     a->next = NULL; a->tail = a;
     apc_lock(t);
-    if (tt_apc_closed(t)) { apc_unlock(t); return false; }
+    if (tt_apc_closed(t)) { apc_unlock(t); return 0; }
     struct tt_apc *head = *slot;
     if (head) { head->tail->next = a; head->tail = a; }
     else __atomic_store_n(slot, a, __ATOMIC_RELEASE);
     apc_unlock(t);
-    return true;
+    return head ? 1 : 2;
 }
-static bool queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
+static int queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
 {
     if (tt_apc_closed(t)) {
         if (drop) drop(arg);
@@ -2554,7 +2554,7 @@ static bool queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)
         return false;
     }
     a->fn = fn; a->arg = arg; a->drop = drop;
-    if (apc_append(t, slot, a)) return true;
+    if (int r = apc_append(t, slot, a)) return r;
     free(a);
     if (drop) drop(arg);
     return false;
@@ -2568,11 +2568,11 @@ static void apc_wake_thread(tt_thread *t)
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
 }
-static bool queue_apc_to(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
+static int queue_apc_to(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
 {
-    if (!queue_apc_link(t, slot, fn, arg, drop)) return false;
-    apc_wake_thread(t);
-    return true;
+    const int r = queue_apc_link(t, slot, fn, arg, drop);
+    if (r) apc_wake_thread(t);
+    return r;
 }
 /* also from native threads (socket completion routines, timers): touches no TEB */
 bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR))
@@ -2583,10 +2583,11 @@ bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, voi
 bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR))
 {
     if (!t) { if (drop) drop(arg); return false; }
-    if (!queue_apc_to(t, &t->special_apcs, fn, arg, drop)) return false;
+    const int r = queue_apc_to(t, &t->special_apcs, fn, arg, drop);
+    if (!r) return false;
     extern void tt_special_apc_lead(tt_thread *t);   /* process_suspend.cpp */
     if (t == tt_current()) run_special_now(t);
-    else tt_special_apc_lead(t);
+    else if (r == 2) tt_special_apc_lead(t);   /* (one signal for the whole list. Bug: one each; a thread that got them faster ran nothing but the handler) */
     return true;
 }
 static void drop_apc_chain(struct tt_apc *a)

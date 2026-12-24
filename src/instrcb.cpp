@@ -427,6 +427,8 @@ __asm__(".pushsection .text\n"
         "    movq 0x18(%rsp), %rax\n"
         "    movq %rsp, %r9\n"
         "    call *%rax\n"
+        ".globl tt_instr_apc_called\n.hidden tt_instr_apc_called\n"
+        "tt_instr_apc_called:\n"            /* (process_suspend.cpp pe_frame: the routine is a function of ours) */
         "    movq %rsp, %rcx\n"
         "    xorl %edx, %edx\n"
         "    call *tt_instr_continue(%rip)\n"
