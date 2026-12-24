@@ -121,9 +121,21 @@ bool latched_test(const watch *w, uintptr_t p)
 }
 } // namespace
 
+/* Pre-touch 8 KiB top-down before locking ww_lock so stack growth on t->win_stack cannot fault
+ * into tt_vm_fault -> mem_lock while ww_lock is held (canonical order is mem_lock -> ww_lock). */
+static __attribute__((noinline)) void ww_pretouch_stack(void)
+{
+    volatile char pad[8192];
+    pad[8191] = 0;
+    pad[4095] = 0;
+    pad[0] = 0;
+    (void)pad;
+}
+
 /* a new MEM_WRITE_WATCH reservation: false when write watching is not available */
 bool tt_write_watch_add(void *base, size_t size)
 {
+    ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
     if (!kernel.open_once()) return false;
     if (tt_write_watch_count == capwatches) {
@@ -150,6 +162,7 @@ void tt_write_watch_remove(void *base)
 {
     uintptr_t b = (uintptr_t)base;
     if (!ww_bounds_may_overlap(b, b < ~(uintptr_t)0 ? b + 1 : b)) return;
+    ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
     size_t i = lower_bound_base_locked(b);
     if (i < tt_write_watch_count && watches[i].base == b) {
@@ -221,22 +234,12 @@ void tt_write_watch_rearm(void *addr, size_t size)
 {
     uintptr_t a = (uintptr_t)addr, e = a + size;
     if (!size || (e > a && !ww_bounds_may_overlap(a, e))) return;
+    ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
     if (kernel.uffd >= 0 && find_locked(a, size)) kernel.arm(a, size);
 }
 /* Win11 latches write-watch dirty pages when VirtualProtect touches a watched range so a later
  * MEM_DECOMMIT preserves those dirty pages until ResetWriteWatch / WRITE_WATCH_FLAG_RESET. */
-/* Pre-touch 8 KiB top-down before locking ww_lock so stack growth on t->win_stack cannot fault
- * into tt_vm_fault -> mem_lock while ww_lock is held (canonical order is mem_lock -> ww_lock). */
-static __attribute__((noinline)) void ww_pretouch_stack(void)
-{
-    volatile char pad[8192];
-    pad[8191] = 0;
-    pad[4095] = 0;
-    pad[0] = 0;
-    (void)pad;
-}
-
 void tt_write_watch_on_protect(void *addr, size_t size)
 {
     if (!__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE)) return;

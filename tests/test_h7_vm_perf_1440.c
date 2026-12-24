@@ -269,6 +269,28 @@ static LONG CALLBACK lpf2_veh(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+typedef struct {
+    volatile LONG stop;
+    char *blk;
+} race_ws_ctx;
+
+static DWORD WINAPI lpf2_ws_mutator(LPVOID arg)
+{
+    race_ws_ctx *c = (race_ws_ctx *)arg;
+    DWORD old = 0;
+    for (int i = 0; i < 600 && !InterlockedCompareExchange(&c->stop, 0, 0); i++) {
+        /* Cycle PAGE_NOACCESS -> PAGE_READWRITE (arms ws_evict) -> PAGE_NOACCESS / PAGE_GUARD */
+        VirtualProtect(c->blk, 4 * PG, PAGE_NOACCESS, &old);
+        VirtualProtect(c->blk, 4 * PG, PAGE_READWRITE, &old);
+        if ((i & 3) == 0) VirtualProtect(c->blk, PG, PAGE_READWRITE | PAGE_GUARD, &old);
+        if ((i & 7) == 0) {
+            VirtualFree(c->blk + 2 * PG, 2 * PG, MEM_DECOMMIT);
+            VirtualAlloc(c->blk + 2 * PG, 2 * PG, MEM_COMMIT, PAGE_READWRITE);
+        }
+    }
+    return 0;
+}
+
 static DWORD WINAPI lpf2_stress_worker(LPVOID arg)
 {
     stress2_ctx *c = (stress2_ctx *)arg;
@@ -411,6 +433,29 @@ static void test_lpf2(void)
         CHECK(VirtualFree(shared, 0, MEM_RELEASE));
     }
 
+    /* Review #1 regression: concurrent VirtualProtect(PAGE_NOACCESS/PAGE_READWRITE/PAGE_GUARD) + MEM_DECOMMIT
+     * vs touching pages (ws_evict & PAGE_GUARD faults) must never leave RW kernel PTEs under PAGE_NOACCESS. */
+    char *ws_blk = (char *)VirtualAlloc(NULL, 4 * PG, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(ws_blk != NULL);
+    if (ws_blk) {
+        for (int p = 0; p < 4; p++) ws_blk[p * PG] = (char)(p + 1);
+        race_ws_ctx rc = { 0, ws_blk };
+        HANDLE mt = CreateThread(NULL, 0, lpf2_ws_mutator, &rc, 0, NULL);
+        CHECK(mt != NULL);
+        for (int i = 0; i < 800; i++) {
+            /* Safe probe of page 0 & 2 via IsBadReadPtr (consumes PAGE_GUARD / triggers ws_evict fault path). */
+            (void)IsBadReadPtr(ws_blk + ((i & 1) ? 2 * PG : 0), 1);
+        }
+        InterlockedExchange(&rc.stop, 1);
+        WaitForSingleObject(mt, 5000);
+        CloseHandle(mt);
+        /* Final strict check: set PAGE_NOACCESS and verify kernel PTE is truly PROT_NONE (IsBadReadPtr == TRUE). */
+        DWORD old = 0;
+        CHECK(VirtualProtect(ws_blk, 4 * PG, PAGE_NOACCESS, &old));
+        for (int p = 0; p < 4; p++) CHECK(IsBadReadPtr(ws_blk + p * PG, 1) != 0);
+        CHECK(VirtualFree(ws_blk, 0, MEM_RELEASE));
+    }
+
     if (comm_blk) VirtualFree(comm_blk, 0, MEM_RELEASE);
     if (prot_blk) VirtualFree(prot_blk, 0, MEM_RELEASE);
     if (target) VirtualFree(target, 0, MEM_RELEASE);
@@ -540,6 +585,25 @@ static void test_hpp78(void)
         CHECK(qvm(GetCurrentProcess(), blk, 0, &aligned, sizeof(aligned) - 1, &rlen) == (NTSTATUS_)0xC0000004);
         CHECK(qvm(GetCurrentProcess(), blk, 0, NULL, sizeof(aligned), &rlen) == (NTSTATUS_)0xC0000005);
 #ifdef _WIN64
+        /* Review #5 regression: x64 MEMORY_BASIC_INFORMATION padding bytes (+20..23 and +44..47) must be 0
+         * (no uninitialized host stack leak) on both cache miss and cache hit for VirtualQuery & NtQueryVirtualMemory. */
+        {
+            unsigned char raw[sizeof(MEMORY_BASIC_INFORMATION)];
+            /* First call (cache miss after fresh alloc) + second call (cache hit) */
+            for (int iter = 0; iter < 4; iter++) {
+                memset(raw, 0xA5, sizeof raw);
+                const void *qaddr = (iter & 1) ? (blk + PG) : blk;
+                if (iter < 2) {
+                    CHECK(VirtualQuery(qaddr, (MEMORY_BASIC_INFORMATION *)raw, sizeof raw) == sizeof raw);
+                } else {
+                    CHECK(qvm(GetCurrentProcess(), qaddr, 0, raw, sizeof raw, &rlen) == 0 && rlen == sizeof raw);
+                }
+                uint32_t pad0 = 0, pad1 = 0;
+                memcpy(&pad0, raw + 20, 4);
+                memcpy(&pad1, raw + 44, 4);
+                CHECK(pad0 == 0 && pad1 == 0);
+            }
+        }
         /* High address beyond user space */
         CHECK(qvm(GetCurrentProcess(), (const void *)(uintptr_t)0x7FFFFFFF0000ULL, 0, &aligned, sizeof(aligned), &rlen) == (NTSTATUS_)0xC000000D);
         /* Verify XMM6..XMM15 are preserved across VirtualQuery & NtQueryVirtualMemory */

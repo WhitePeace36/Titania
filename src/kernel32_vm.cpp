@@ -165,9 +165,11 @@ static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
         waited = true;
         uint32_t s = __atomic_load_n(&vm_busy_seq, __ATOMIC_RELAXED);
         vm_busy_waiters++;
+        tt_nosuspend_enter();
         mem_lock_leave();
         syscall(SYS_futex, &vm_busy_seq, FUTEX_WAIT_PRIVATE, s, NULL, NULL, 0);
         mem_lock_enter();
+        tt_nosuspend_leave();
         vm_busy_waiters--;
     }
     return waited;
@@ -1773,7 +1775,9 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
 bool tt_vm_guard_consume(const void *addr)
 {
     if (!__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) return false;
+    uintptr_t pg = (uintptr_t)addr & ~(uintptr_t)0xFFF;
     mem_lock_enter();
+    vm_busy_wait_locked(pg, pg + 4096);
     region_ensure_slack_locked();
     bool r = guard_consume_locked((uintptr_t)addr);
     mem_lock_leave();
@@ -2295,16 +2299,21 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
         if (!vm_read([&] { in_ws = ws_evict_find(pg) >= 0; return true; })) in_ws = true;
         if (in_ws) {
             mem_lock_enter();
+            bool waited = vm_busy_wait_locked(pg, pg + 4096);
             if (ws_evict_find(pg) >= 0) {
                 ws_evict_remove_locked(pg, pg + 4096);
                 const bool ok = page_open_locked(addr, access);
                 static unsigned n;   /* (mem_lock) */
-                if (ok && !__atomic_load_n(&vm_ws_asked, __ATOMIC_RELAXED) && (n >= WS_EXACT || ++n >= WS_EXACT))
-                    ws_open_locked(pg & ~(uintptr_t)0xFFFF, (pg | 0xFFFF) + 1);
+                uintptr_t u_lo = pg & ~(uintptr_t)0xFFFF, u_hi = (pg | 0xFFFF) + 1;
+                if (ok && !__atomic_load_n(&vm_ws_asked, __ATOMIC_RELAXED) && (n >= WS_EXACT || ++n >= WS_EXACT) &&
+                    !vm_busy_overlaps_locked(u_lo, u_hi))
+                    ws_open_locked(u_lo, u_hi);
                 mem_lock_leave();
                 if (ok) return 3;
             } else {
+                bool ok_after = waited && fault_now_ok(addr, access);
                 mem_lock_leave();
+                if (ok_after && fault_retry(addr, access)) return 3;
             }
         }
     }
@@ -2324,7 +2333,9 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
             return true;
         });
         if (!quick) {
+            uintptr_t pg = (uintptr_t)addr & ~(uintptr_t)0xFFF;
             mem_lock_enter();
+            vm_busy_wait_locked(pg, pg + 4096);
             region_in_fault = true;
             g = guards ? guard_consume_locked((uintptr_t)addr) : false;
             grown = g ? stack_grow_locked(t, (uintptr_t)addr, sp) : 0;
@@ -3078,6 +3089,7 @@ static bool rview_fault(void *addr, int access)
             no = !n || (st != MEM_RESERVE && (acc == 0x01 || (access == 1 && !(acc & 0xCC)) || (access == 8 && !(acc & 0xF0))));
             return true; }) && no) return false;
     mem_lock_enter();
+    vm_busy_wait_locked((uintptr_t)pg, (uintptr_t)pg + 4096);
     int k = rview_find(pg);
     region_node *n = k >= 0 ? region_find(pg) : NULL;
     if (n && n->r.state == MEM_RESERVE) {
@@ -3133,7 +3145,14 @@ void tt_memory_unregister(void *base)
     vm_change changed_;   /* (when it returns) */
     tt_map_hold mark;
     mem_lock_enter();
+unreg_retry:
     uint8_t *ab = ((uint8_t*)base);
+    size_t total = 0;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; n = region_next(n)) {
+        size_t e = (size_t)(n->r.base + n->r.size - ab);
+        if (e > total) total = e;
+    }
+    if (total && vm_busy_wait_locked((uintptr_t)ab, (uintptr_t)ab + total)) goto unreg_retry;
     cow_disarm_alloc_locked(ab);
     vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
@@ -5214,10 +5233,13 @@ vfree_retry:
                 return;
             }
             if (!vm_npool) {
+                bool pinned = vm_busy_add_locked(lo, hi);
                 vm_unmap_gen++;
                 vm_changed();
-                tt_nosuspend_enter();
-                mem_lock_leave();
+                if (pinned) {
+                    tt_nosuspend_enter();
+                    mem_lock_leave();
+                }
                 bool filled = was_watched ? huge_filled(ab, total) : false;
                 if (rflags & REG_F_WRITE_WATCH) {
                     extern void tt_write_watch_remove(void *base);
@@ -5225,8 +5247,11 @@ vfree_retry:
                 }
                 for (int i = 0; i < n_away; i++) away.take_mapped(away_spans[i].lo, away_spans[i].sz);
                 munmap(ab, total);
-                mem_lock_enter();
-                tt_nosuspend_leave();
+                if (pinned) {
+                    mem_lock_enter();
+                    tt_nosuspend_leave();
+                    vm_busy_remove_locked(lo, hi);
+                }
                 if (was_watched) huge_freed_finish_locked(total, filled);
                 vm_low_freed(lo, hi);
                 return;
@@ -5432,6 +5457,10 @@ awe_retry:
         }
     } else {
         can_drop = false;
+        for (size_t i = 0; i < count; i++) {
+            if (!vm_awe_validate_range_locked(ops[i].va, ops[i].size)) continue;
+            if (vm_busy_wait_locked((uintptr_t)ops[i].va, (uintptr_t)ops[i].va + ops[i].size)) goto awe_retry;
+        }
     }
     int pinned_cnt = 0;
     if (can_drop && npins > 0) {
@@ -6698,12 +6727,28 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
             }
             if (stay_none) {
                 if (!ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
-                    if (was_evicted || old_kprot != new_kprot) mprotect(a, len, new_kprot);
+                    if ((was_evicted || old_kprot != new_kprot) && mprotect(a, len, new_kprot) != 0) {
+                        int e = errno;
+                        if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
+                        mem_lock_leave();
+                        if (e == EACCES) return (NTSTATUS)0xC000004E;
+                        if (e == ENOMEM) return (NTSTATUS)0xC0000017;
+                        return (NTSTATUS)0xC000000D;
+                    }
+                    if (was_evicted) ws_evict_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
                 }
             } else {
                 if (was_evicted) ws_evict_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
-                if (re_none && !ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len)))
-                    mprotect(a, len, new_kprot);
+                if (re_none && !ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
+                    if (mprotect(a, len, new_kprot) != 0) {
+                        int e = errno;
+                        if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
+                        mem_lock_leave();
+                        if (e == EACCES) return (NTSTATUS)0xC000004E;
+                        if (e == ENOMEM) return (NTSTATUS)0xC0000017;
+                        return (NTSTATUS)0xC000000D;
+                    }
+                }
             }
             n = region_find(a);
             if (n) region_set_single_locked(n, a, len, sp);
@@ -7679,7 +7724,7 @@ extern "C" WINAPI __attribute__((no_stack_protector)) SIZE_T tt_virtual_query_ms
         vm_vq_cache.busy = true;
         __atomic_signal_fence(__ATOMIC_ACQ_REL);
         const bool hit = vm_vq_cache.gen == g0 && page >= vm_vq_cache.lo && page < vm_vq_cache.hi;
-        MEMORY_BASIC_INFORMATION q;
+        MEMORY_BASIC_INFORMATION q = {};
         if (__builtin_expect(hit, 1)) {
             q.BaseAddress = (void *)page;
             q.AllocationBase = vm_vq_cache.alloc_base;
@@ -7697,7 +7742,7 @@ extern "C" WINAPI __attribute__((no_stack_protector)) SIZE_T tt_virtual_query_ms
         }
     }
     /* Lockless vm_read fast path for ordinary private/mapped/non-builtin-image regions (0 SysV calls). */
-    MEMORY_BASIC_INFORMATION q;
+    MEMORY_BASIC_INFORMATION q = {};
     uintptr_t cache_lo = 0, cache_hi = 0;
     uint64_t g_snap = 0;
     bool ok_fast = false;
@@ -7846,6 +7891,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         uintptr_t next = (b >= end || mbi.RegionSize >= end - b) ? end : b + mbi.RegionSize;
         if (next <= cur) return ERROR_INVALID_PARAMETER;
         mem_lock_enter();
+        vm_busy_wait_locked(a, end);
         if (region_node *ub = region_upper_bound(cur); ub && (uintptr_t)ub->r.base < next) next = (uintptr_t)ub->r.base;
         if (next <= cur) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
         cur = next;
