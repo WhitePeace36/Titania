@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include "raises.h"
 
 #define GLE_SENTINEL 0x55AA1234u
 #define BOGUS_HMOD ((HMODULE)(uintptr_t)0xDEAD0000u)
@@ -96,10 +97,11 @@ static void test_pointer_encoding(void)
         CHECK(pRERP && pRDRP, "RtlEncode/DecodeRemotePointer exports missing");
         if (pRERP && pRDRP) {
             PVOID out = NULL;
-            CHECK(pRERP(GetCurrentProcess(), vals[2], NULL) == (LONG)0xC000000Du, "RtlEncodeRemotePointer NULL out");
-            CHECK(pRERP(GetCurrentProcess(), vals[2], (PVOID *)(uintptr_t)0x1000u) == (LONG)0xC0000005u, "RtlEncodeRemotePointer bad out");
-            CHECK(pRDRP(GetCurrentProcess(), vals[2], (PVOID *)(uintptr_t)0x1000u) == (LONG)0xC0000005u, "RtlDecodeRemotePointer bad out");
-            CHECK(pRERP((HANDLE)(uintptr_t)0xDEADu, vals[2], &out) == (LONG)0xC0000008u, "RtlEncodeRemotePointer bad handle");
+            /* recorded on Windows 26100: the result is written unchecked, a failure is the NTSTATUS as an HRESULT */
+            CHECK(RAISES_AV(pRERP(GetCurrentProcess(), vals[2], NULL)), "RtlEncodeRemotePointer NULL out");
+            CHECK(RAISES_AV(pRERP(GetCurrentProcess(), vals[2], (PVOID *)(uintptr_t)0x1000u)), "RtlEncodeRemotePointer bad out");
+            CHECK(RAISES_AV(pRDRP(GetCurrentProcess(), vals[2], (PVOID *)(uintptr_t)0x1000u)), "RtlDecodeRemotePointer bad out");
+            CHECK(pRERP((HANDLE)(uintptr_t)0xDEADu, vals[2], &out) == (LONG)0xD0000008u, "RtlEncodeRemotePointer bad handle");
             HANDLE hSelf = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
             CHECK(hSelf != NULL, "OpenProcess(self)");
             if (hSelf) {

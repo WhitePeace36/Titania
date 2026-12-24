@@ -243,10 +243,12 @@
 { "kernelbase", "CopyMemoryNonTemporal", "NTDLL.RtlCopyMemoryNonTemporal" },
 #endif
 { "kernelbase", "DecodePointer", "NTDLL.RtlDecodePointer" },
+{ "kernelbase", "DecodeRemotePointer", "NTDLL.RtlDecodeRemotePointer" },
 { "kernelbase", "DecodeSystemPointer", "NTDLL.RtlDecodeSystemPointer" },
 { "kernelbase", "DeleteCriticalSection", "NTDLL.RtlDeleteCriticalSection" },
 { "kernelbase", "DisassociateCurrentThreadFromCallback", "NTDLL.TpDisassociateCallback" },
 { "kernelbase", "EncodePointer", "NTDLL.RtlEncodePointer" },
+{ "kernelbase", "EncodeRemotePointer", "NTDLL.RtlEncodeRemotePointer" },
 { "kernelbase", "EncodeSystemPointer", "NTDLL.RtlEncodeSystemPointer" },
 { "kernelbase", "EnterCriticalSection", "NTDLL.RtlEnterCriticalSection" },
 { "kernelbase", "EventActivityIdControl", "NTDLL.EtwEventActivityIdControl" },

@@ -1667,77 +1667,6 @@ static WINAPI void tt_TerminateProcessOnMemoryExhaustion(SIZE_T FailedAllocation
 }
 
 /* ============================================================================
- * 7. Remote Pointer Encoding (2 exports — kernelbase-only, HRESULT, LastError-safe)
- * ============================================================================ */
-
-static uint64_t g_ptr_cookie_seed = 0;
-static pthread_once_t g_ptr_cookie_once = PTHREAD_ONCE_INIT;
-
-static uintptr_t remote_ptr_cookie(DWORD pid, unsigned *rot_out)
-{
-    pthread_once(&g_ptr_cookie_once, []() {
-        uint64_t s = 0;
-        if (!tt_getrandom_full(&s, sizeof s, 0))
-            s = ((uint64_t)time(nullptr) << 32) ^ (uint64_t)(uintptr_t)&g_ptr_cookie_seed ^ 0xA5A55A5AF00D1234ull;
-        if (!s) s = 0x9E3779B97F4A7C15ull;
-        g_ptr_cookie_seed = s;
-    });
-    uint64_t x = g_ptr_cookie_seed ^ ((uint64_t)pid * 0x9E3779B97F4A7C15ull);
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    x ^= x >> 31;
-    uintptr_t c = (uintptr_t)x;
-    if (c == 0) c = (uintptr_t)0x5A5A5A5Au;
-    constexpr unsigned BITS = (unsigned)(sizeof(uintptr_t) * 8u);
-    *rot_out = (unsigned)((x >> 56) % (BITS - 1u)) + 1u; /* 1..BITS-1, never 0 or BITS */
-    return c;
-}
-
-static WINAPI HRESULT tt_EncodeRemotePointer(HANDLE ProcessHandle, void *Ptr, void **EncodedPtr)
-{
-    SaveLastError guard;
-    if (!EncodedPtr) return E_POINTER;
-    if (!tt_probe_write(EncodedPtr, sizeof *EncodedPtr)) return E_POINTER;
-    DWORD pid = 0, perr = 0;
-    if (!check_process_handle(ProcessHandle, 0x0400u /* PROCESS_QUERY_INFORMATION */, &pid, &perr))
-        return HR_FROM_WIN32(perr);
-    void *res;
-    if (pid == (DWORD)getpid()) {
-        res = ::tt_encode_pointer(Ptr);
-    } else {
-        unsigned rot = 1;
-        uintptr_t cookie = remote_ptr_cookie(pid, &rot);
-        constexpr unsigned BITS = (unsigned)(sizeof(uintptr_t) * 8u);
-        uintptr_t v = (uintptr_t)Ptr ^ cookie;
-        res = (void *)((v << rot) | (v >> (BITS - rot)));
-    }
-    memcpy(EncodedPtr, &res, sizeof res);
-    return S_OK;
-}
-
-static WINAPI HRESULT tt_DecodeRemotePointer(HANDLE ProcessHandle, void *Ptr, void **DecodedPtr)
-{
-    SaveLastError guard;
-    if (!DecodedPtr) return E_POINTER;
-    if (!tt_probe_write(DecodedPtr, sizeof *DecodedPtr)) return E_POINTER;
-    DWORD pid = 0, perr = 0;
-    if (!check_process_handle(ProcessHandle, 0x0400u /* PROCESS_QUERY_INFORMATION */, &pid, &perr))
-        return HR_FROM_WIN32(perr);
-    void *res;
-    if (pid == (DWORD)getpid()) {
-        res = ::tt_decode_pointer(Ptr);
-    } else {
-        unsigned rot = 1;
-        uintptr_t cookie = remote_ptr_cookie(pid, &rot);
-        constexpr unsigned BITS = (unsigned)(sizeof(uintptr_t) * 8u);
-        uintptr_t v = (uintptr_t)Ptr;
-        res = (void *)(((v >> rot) | (v << (BITS - rot))) ^ cookie);
-    }
-    memcpy(DecodedPtr, &res, sizeof res);
-    return S_OK;
-}
-
-/* ============================================================================
  * 8. OS Boot / Manufacturing / CEIP / WTS / Alignment (6 exports)
  * ============================================================================ */
 
@@ -2017,8 +1946,6 @@ TT_EXPORTS("kernelbase", kernelbase_win10_sec,
     TT_X(SetComputerNameEx2W),
     TT_X(TerminateProcessOnMemoryExhaustion),
     /* Remote Pointer Encoding (2) */
-    TT_X(EncodeRemotePointer),
-    TT_X(DecodeRemotePointer),
     /* OS Boot / Manufacturing / CEIP / WTS / Alignment (6) */
     TT_X(CeipIsOptedIn),
     TT_X(GetOsSafeBootMode),
