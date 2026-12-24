@@ -237,6 +237,7 @@ typedef struct {
     WCHAR sec_win[512];
     WCHAR wr_win[512];
     int req;
+    DWORD tid;
     volatile LONG done;
 } REMOTE_PROBE_ARG;
 
@@ -260,6 +261,7 @@ static DWORD WINAPI remote_landlock_probe(LPVOID lp)
     if (hw != INVALID_HANDLE_VALUE) { CloseHandle(hw); if (a->req) ok = 0; }
     else if (a->req && gle_w != ERROR_ACCESS_DENIED) ok = 0;
 
+    a->tid = GetCurrentThreadId();
     InterlockedExchange(&a->done, 1);
     return ok ? 0x50415353u : 0x4641494Cu;
 }
@@ -289,6 +291,9 @@ static int mode_remote_target(const WCHAR *sec_win, const WCHAR *wr_win, int req
     if (!test_c_rw(L"C:\\p7p_remote_ready.txt", "READY\n")) return 1;
 
     for (int i = 0; i < 200 && !InterlockedCompareExchange(&g_remote_arg.done, 0, 0); i++) Sleep(50);
+    /* the thread sets done before it returns: this process ends only behind it (else ExitProcess ends it, with 0) */
+    HANDLE ht = OpenThread(SYNCHRONIZE, FALSE, g_remote_arg.tid);
+    if (ht) { WaitForSingleObject(ht, 5000); CloseHandle(ht); }   /* (no such thread: it has ended) */
     return InterlockedCompareExchange(&g_remote_arg.done, 0, 0) ? 0 : 1;
 }
 

@@ -6260,8 +6260,8 @@ static bool lacks_load_config(tt_module *m)
     const auto &nt = *nt_headers(m->base); const auto &oh = nt.OptionalHeader;
     if (oh.MajorSubsystemVersion * 256 + oh.MinorSubsystemVersion < 0x603 || !oh.AddressOfEntryPoint || oh.NumberOfRvaAndSizes <= 10 ||
         nt.FileHeader.TimeDateStamp == TT_BUILTIN_TIMESTAMP) return false;
-    const IMAGE_DATA_DIRECTORY *config = pe_dir(m->base, 10 /* IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG */), *clr = pe_dir(m->base, 14);
-    return !config->VirtualAddress && !config->Size && !clr->VirtualAddress;
+    const IMAGE_DATA_DIRECTORY &config = oh.DataDirectory[10 /* IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG */];   /* (pe_dir gives no size without an address) */
+    return !config.VirtualAddress && !config.Size && !pe_dir(m->base, 14)->VirtualAddress;
 }
 
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)

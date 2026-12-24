@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <sddl.h>
 #include <winternl.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,21 @@ static DWORD loads(const char *path, DWORD flags)
     FreeLibrary(m);
     return 0;
 }
+/* ShellExecuteEx and ShellExecute of a program that CreateProcess refuses with `error`: SE_ERR_ACCESSDENIED, SE_ERR_SHARE and
+ * ERROR_BAD_FORMAT are Microsoft's documentation of the two; that the last error is CreateProcess's own is recorded for none of them */
+static void shell(const char *path, DWORD error, INT_PTR inst)
+{
+    typedef HINSTANCE (WINAPI *se_t)(HWND, LPCSTR, LPCSTR, LPCSTR, LPCSTR, int);
+    HMODULE s = LoadLibraryA("shell32.dll");
+    BOOL (WINAPI *ex)(SHELLEXECUTEINFOA *) = (void *)GetProcAddress(s, "ShellExecuteExA");
+    SHELLEXECUTEINFOA e = { .cbSize = sizeof e, .fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI, .lpFile = path, .nShow = SW_SHOWNORMAL };
+    SetLastError(0xBEEF);
+    const BOOL ok = ex(&e); const DWORD last = GetLastError();
+    CHECK(!ok && last == error && (INT_PTR)e.hInstApp == inst && !e.hProcess, "ShellExecuteEx of %s: %d, error %lu, %d", path, ok, last, (int)(INT_PTR)e.hInstApp);
+    SetLastError(0xBEEF);
+    const INT_PTR r = (INT_PTR)((se_t)(void *)GetProcAddress(s, "ShellExecuteA"))(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL);
+    CHECK(r == inst && GetLastError() == error, "ShellExecute of %s: %d", path, (int)r);
+}
 static void allow(const char *path, const char *sddl)
 {
     PSECURITY_DESCRIPTOR sd;
@@ -95,6 +111,7 @@ static void rights(void)
         snprintf(n, sizeof n, "r%u.dll", i);
         p = put(n, lib, lib_n); allow(p, r[i].sddl); b = loads(p, 0); c = loads(p, LOAD_LIBRARY_AS_DATAFILE);
         CHECK(a == r[i].start && b == r[i].load && c == r[i].data, "%s: CreateProcess %lX, LoadLibrary %lu, as data %lu", r[i].name, a, b, c);
+        if (i == 8) shell(in_dir("r8.exe"), 5, SE_ERR_ACCESSDENIED);
     }
     /* nobody set anything on these two: no descriptor (and no x bit on Linux), or one that comes from the folder. They start here
      * whatever the folder says (Windows would look at that too), so that no game is refused for the place it was copied to */
@@ -121,6 +138,7 @@ static void busy(void)
             HANDLE h = CreateFileA(p, o[i].access, o[i].share, NULL, OPEN_EXISTING, o[i].flags, NULL);
             CHECK(h != INVALID_HANDLE_VALUE, "%s", o[i].name);
             got[k] = k ? loads(p, 0) : starts(p);
+            if (!i && !k) shell(p, 32, SE_ERR_SHARE);
             CloseHandle(h);
         }
         CHECK(got[0] == (o[i].busy ? 32 : RUNS + 42) && got[1] == (o[i].busy ? 32 : 0), "%s: CreateProcess %lX, LoadLibrary %lu", o[i].name, got[0], got[1]);
@@ -180,6 +198,15 @@ static void kinds(void)
         for (int e = 0; e < 3; e++) { snprintf(name, sizeof name, "k%u.%s", i, ext[e]); got[e] = starts(put(name, d, n)); if (!e) got[3] = type_of(in_dir(name)); }
         *h = was;
         CHECK(got[0] == k[i].exe && got[1] == k[i].exe && got[2] == k[i].bin && (!k[i].type || got[3] == k[i].type), "%s: .exe %lX, .com %lX, .bin %lX, GetBinaryType %lX", k[i].name, got[0], got[1], got[2], got[3]);
+        if (k[i].exe == 216) {   /* cmd says that it is not for this version of Windows */
+            char cmd[MAX_PATH], args[MAX_PATH * 2 + 8]; PROCESS_INFORMATION pi;
+            GetSystemDirectoryA(cmd, sizeof cmd); strcat(cmd, "\\cmd.exe");
+            snprintf(name, sizeof name, "k%u.exe", i); snprintf(args, sizeof args, "/c %s", in_dir(name));
+            const DWORD c = create(cmd, args, 0, &pi) ? end_of(&pi) : 0xDEAD;
+            CHECK(c == 216, "cmd /c of %s: %lu", k[i].name, c);
+            shell(in_dir(name), 216, 11 /* ERROR_BAD_FORMAT */);
+        }
+        if (k[i].what == EMPTY) shell(in_dir("k0.exe"), 193, 11);
     }
     /* what Titania starts itself */
     CHECK(starts(put("program.com", prog, prog_n)) == RUNS + 42 && starts(put("program.bin", prog, prog_n)) == RUNS + 42, "a program with another extension");
@@ -211,6 +238,10 @@ static void config(void)
     /* not recorded, loads as before: a DLL without code of its own (the api-ms-win DLLs that games bring) */
     h[1]->OptionalHeader.AddressOfEntryPoint = 0;
     CHECK(!loads(put("names.dll", lib, lib_n), 0), "10.0 without an entry point");
+    /* not recorded, starts as before: an entry without an address that has a size */
+    h[0]->OptionalHeader.DataDirectory[10] = (IMAGE_DATA_DIRECTORY){ 0, sizeof load_config };
+    const DWORD size_only = starts(put("size.exe", prog, prog_n));
+    CHECK(size_only == RUNS + 42, "10.0 with a load configuration entry that has only a size: %lX", size_only);
     /* Titania's own programs have none */
     char cmd[MAX_PATH]; DWORD z; PROCESS_INFORMATION pi;
     GetSystemDirectoryA(cmd, sizeof cmd); strcat(cmd, "\\cmd.exe");
