@@ -11395,3 +11395,5 @@ src/loader.cpp                  ^test_start_cost_1440 sqlite\b
 src/hostlibs.cpp                ^test_start_cost_1440 (opens|locales)\b
 tests/test_start_cost_1440.c    ^test_start_cost_1440\b
 tests/start_cost_1440.sh        ^test_start_cost_1440\b
+src/vulkan.cpp                  ^test_start_cost_1440 early\b
+tests/count_instructions.py     ^test_start_cost_1440 (early|cost)\b
