@@ -14,7 +14,8 @@
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
-enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000 };
+enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000,
+    GROWS_48 = X64 ? 151 : 174, GROWS_2000 = X64 ? 263 : 305, MALLOC_100 = X64 ? 146 : 189, FREE_NULL = X64 ? 36 : 61 };
 
 static __attribute__((noinline)) void step(void) { __asm__ volatile("int3; jmp 1f; .ascii \"STEP\"; 1:" ::: "memory"); }
 static __attribute__((noinline)) int done(void)
@@ -31,6 +32,34 @@ static int pair(HANDLE h, DWORD flags, SIZE_T n)
     step();
     for (int i = 0; i < 8; i++) HeapFree(h, 0, HeapAlloc(h, flags, n));
     return done() / 8;
+}
+/* HeapAlloc alone, in a heap that only grows: the thread's magazine is always empty */
+static int grows(void *(__cdecl *crt_malloc)(size_t), SIZE_T n)
+{
+    static void *b[1000];
+    HANDLE h = GetProcessHeap();
+    for (int i = 0; i < 950; i++) b[i] = crt_malloc ? crt_malloc(n) : HeapAlloc(h, 0, n);
+    step();
+    if (crt_malloc) for (int i = 950; i < 1000; i++) b[i] = crt_malloc(n);
+    else for (int i = 950; i < 1000; i++) b[i] = HeapAlloc(h, 0, n);
+    int cost = done() / 50;
+    for (int i = 0; i < 1000; i++) CHECK(b[i] && HeapFree(h, 0, b[i]), "block %d of %d bytes", i, (int)n);
+    return cost;
+}
+static void test_rare(void)
+{
+    void (__cdecl *crt_free)(void *) = (void (__cdecl *)(void *))GetProcAddress(LoadLibraryA("ucrtbase"), "free");
+    void *(__cdecl *crt_malloc)(size_t) = (void *(__cdecl *)(size_t))GetProcAddress(GetModuleHandleA("ucrtbase"), "malloc");
+    int g48 = grows(NULL, 48), g2000 = grows(NULL, 2000), m100 = grows(crt_malloc, 100);
+    for (int i = 0; i < 8; i++) crt_free(NULL);
+    step();
+    for (int i = 0; i < 8; i++) crt_free(NULL);
+    int none = done() / 8;
+    printf("a heap that grows: 48 bytes %d, 2000 bytes %d, malloc of 100 bytes %d; free(NULL) %d\n", g48, g2000, m100, none);
+    CHECK(g48 <= GROWS_48, "%d", g48);
+    CHECK(g2000 <= GROWS_2000, "%d", g2000);
+    CHECK(m100 <= MALLOC_100, "%d", m100);
+    CHECK(none <= FREE_NULL, "%d", none);
 }
 static void test_pairs(void)
 {
@@ -201,6 +230,7 @@ int main(int argc, char **argv)
     if (!strcmp(part, "steps")) {
         HANDLE p = HeapCreate(0, 0, 0);
         test_pairs();
+        test_rare();
         test_cache_goes();
         test_answers(GetProcessHeap());
         for (int i = 0; i < 40; i++) HeapFree(p, 0, HeapAlloc(p, 0, 48));   /* (it has slabs from now on) */

@@ -2475,7 +2475,7 @@ static WINAPI __attribute__((noinline)) void *lfh_alloc_one(xheap *h, unsigned c
     return p && lfh_drop_live(&p, 1) ? lfh_hand_out(p, n, zero) : lfh_alloc_refill(NULL, h, ci, n, zero);
 }
 /* the magazine in use is empty: the second one, then the run of never-used slots, without a lock */
-static WINAPI TT_NOSP __attribute__((noinline)) void *lfh_alloc_slow(lfh_tcache *tc, xheap *h, unsigned ci, size_t n, bool zero)
+static TT_AI void *lfh_alloc_slow_here(lfh_tcache *tc, xheap *h, unsigned ci, size_t n, bool zero)
 {
     if (tc) {
         lfh_mag *m = tc->spare[ci], *e = lfh_tc_mag(tc, ci);
@@ -2495,6 +2495,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) void *lfh_alloc_slow(lfh_tcache 
     }
     return lfh_alloc_refill(tc, h, ci, n, zero);
 }
+static WINAPI TT_NOSP __attribute__((noinline)) void *lfh_alloc_slow(lfh_tcache *tc, xheap *h, unsigned ci, size_t n, bool zero) { return lfh_alloc_slow_here(tc, h, ci, n, zero); }
 
 /* the block's magic word goes: one of two frees of it gets that. What the program wrote over it since the caller saw it stays */
 static TT_AI bool lfh_claim(void *p)
@@ -2538,18 +2539,32 @@ static TT_AI void *lfh_alloc_process(xheap *ph, size_t n, bool zero)
     return lfh_alloc_from(__builtin_expect(!__atomic_load_n(&ph->owner, __ATOMIC_ACQUIRE), 1) ? lfh_tc_p : NULL, ph, ci, n, zero);
 }
 /* The usual calls: a small block of the process heap out of this thread's magazine and into it, nothing else. They call no function,
- * so that HeapAlloc and HeapFree need no stack frame. NULL, false: nothing is done yet, the full way it is */
-static TT_AI void *lfh_alloc_quick(const xheap *ph, size_t n, bool zero)
+ * so that HeapAlloc and HeapFree need no stack frame. NULL, false: nothing is done yet, the full way it is (*empty: the size
+ * class + 1 when only the magazine was empty) */
+static TT_AI void *lfh_alloc_quick(const xheap *ph, size_t n, bool zero, unsigned *empty = nullptr)
 {
     if (__builtin_expect(n > 256, 0) && (zero || tt_proton_heap_zero || n > LFH_MAX_SIZE)) return NULL;
     const unsigned ci = lfh_class_of(n);
     lfh_tcache *tc = lfh_tc_p;   /* (there is one: so there is a process heap) */
     if (__builtin_expect(!tc || word_set(&ph->owner), 0)) return NULL;
     void *p = lfh_tc_pop(tc, ci);
-    if (__builtin_expect(!p, 0)) return NULL;
+    if (__builtin_expect(!p, 0)) {
+        if (empty) *empty = ci + 1;
+        return NULL;
+    }
     lfh_mark(p, n);
     if (__builtin_expect(zero || tt_proton_heap_zero, 0)) lfh_zero_small(p, n);
     return p;
+}
+/* the same block when lfh_alloc_quick found nothing: mostly the magazine is empty, as always in a heap that only grows. NULL: the
+ * full way it is */
+static TT_AI void *lfh_alloc_next(xheap *ph, size_t n, bool zero)
+{
+    const unsigned ci = lfh_class_of(n);
+    lfh_tcache *tc = lfh_tc_p;
+    if (__builtin_expect(!tc || word_set(&ph->owner), 0)) return NULL;
+    if (void *p = lfh_tc_pop(tc, ci)) return lfh_hand_out(p, n, zero);
+    return lfh_alloc_slow_here(tc, ph, ci, n, zero);
 }
 static uint32_t g_heap_user_info_count = 0;
 static TT_AI bool lfh_free_quick(void *p, const lfh_slab *s)
@@ -3118,10 +3133,17 @@ static TT_FAR_FN uintptr_t ms_heap_alloc_full(uintptr_t n, uintptr_t zero)
     if (__builtin_expect(!ph, 0)) return (uintptr_t)ms_heap_alloc_init(n, zero);
     return (uintptr_t)(n <= LFH_MAX_SIZE ? lfh_alloc_process(ph, n, zero || tt_proton_heap_zero) : ms_xh_alloc(ph, n, zero));
 }
+static TT_FAR_FN uintptr_t ms_heap_alloc_empty(uintptr_t n, uintptr_t ci_zero)   /* the thread's magazine is empty; class * 2 + zero */
+{
+    lfh_tcache *tc = lfh_tc_p;
+    if (!tc) __builtin_unreachable();
+    return (uintptr_t)lfh_alloc_slow_here(tc, __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE), (unsigned)ci_zero >> 1, n, (ci_zero & 1) || tt_proton_heap_zero);
+}
 WINAPI TT_NOSP void *tt_heap_alloc_ms(size_t n, bool zero)
 {
-    void *p = lfh_alloc_quick(__atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE), n, zero);
-    return __builtin_expect(p != NULL, 1) ? p : (void *)TT_COLD_CALL(ms_heap_alloc_full, n, zero);
+    unsigned empty = 0;
+    void *p = lfh_alloc_quick(__atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE), n, zero, &empty);
+    return __builtin_expect(p != NULL, 1) ? p : (void *)TT_FAR_PICK(empty, ms_heap_alloc_empty, ms_heap_alloc_full, n, empty ? (empty - 1) * 2 + zero : zero);
 }
 void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 /* free a block: 0, or the error (ERROR_INVALID_PARAMETER, ERROR_NOACCESS) for a pointer that is no
@@ -3180,6 +3202,7 @@ bool tt_heap_free_checked(void *p) { return !heap_free_status(p); }
 static TT_FAR_FN uintptr_t ms_heap_free_full(uintptr_t p, uintptr_t) { return heap_free_status<true>((void *)p); }
 WINAPI TT_NOSP void tt_heap_free_ms(void *p)
 {
+    if (!p) return;
     lfh_slab *s = lfh_live_slab(p);
     if (__builtin_expect(!s || !lfh_free_quick(p, s), 0)) (void)TT_COLD_CALL(ms_heap_free_full, p, 0);
 }
@@ -3440,19 +3463,34 @@ template <bool BIG> static TT_AI uintptr_t heap_alloc_way(uintptr_t heap, uintpt
 #if TT_64
 static TT_FAR_FN uintptr_t heap_alloc_full(uintptr_t h, uintptr_t flags, uintptr_t n) { return heap_alloc_way<false>(h, flags, n); }
 static TT_FAR_FN uintptr_t heap_alloc_big(uintptr_t h, uintptr_t flags, uintptr_t n) { return heap_alloc_way<true>(h, flags, n); }
+/* h is the process heap, n small and no flag special */
+static TT_FAR_FN uintptr_t heap_alloc_next(uintptr_t h, uintptr_t flags, uintptr_t n)
+{
+    void *p = lfh_alloc_next((xheap *)h, n, (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero);
+    return __builtin_expect(p != NULL, 1) ? (uintptr_t)p : heap_alloc_full(h, flags, n);
+}
 #else   /* (two registers for three arguments: a is { flags, n }) */
 static TT_FAR_FN uintptr_t heap_alloc_full(uintptr_t h, uintptr_t a) { return heap_alloc_way<false>(h, ((const uintptr_t *)a)[0], ((const uintptr_t *)a)[1]); }
 static TT_FAR_FN uintptr_t heap_alloc_big(uintptr_t h, uintptr_t a) { return heap_alloc_way<true>(h, ((const uintptr_t *)a)[0], ((const uintptr_t *)a)[1]); }
+static TT_FAR_FN uintptr_t heap_alloc_next(uintptr_t h, uintptr_t a)
+{
+    void *p = lfh_alloc_next((xheap *)h, ((const uintptr_t *)a)[1], (((const uintptr_t *)a)[0] & HEAP_ZERO_MEMORY) || tt_proton_heap_zero);
+    return __builtin_expect(p != NULL, 1) ? (uintptr_t)p : heap_alloc_full(h, a);
+}
 #endif
 static WINAPI TT_NOSP void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
 {
     xheap *ph = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(h == (HANDLE)ph && !(flags & (0xF00u | 0x60u)), 1))   /* (HEAP_NO_SERIALIZE differs only while someone has the lock) */
+    bool usual = false;
+    if (__builtin_expect(h == (HANDLE)ph && !(flags & (0xF00u | 0x60u)), 1)) {   /* (HEAP_NO_SERIALIZE differs only while someone has the lock) */
         if (void *p = lfh_alloc_quick(ph, n, flags & HEAP_ZERO_MEMORY)) return p;
+        usual = true;
+    }
 #if TT_64
-    return (void *)(n <= LFH_MAX_SIZE ? heap_alloc_full : heap_alloc_big)((uintptr_t)h, flags, n);   /* (one call for both: far_call.h) */
+    return (void *)(n > LFH_MAX_SIZE ? heap_alloc_big : usual ? heap_alloc_next : heap_alloc_full)((uintptr_t)h, flags, n);   /* (one call for all: far_call.h) */
 #else
     const uintptr_t a[2] = { flags, n };
+    if (usual && n <= LFH_MAX_SIZE) return (void *)TT_COLD_CALL(heap_alloc_next, h, a);
     return (void *)TT_FAR_PICK(n <= LFH_MAX_SIZE, heap_alloc_full, heap_alloc_big, h, a);
 #endif
 }
@@ -3481,9 +3519,10 @@ static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p)
 {
     if (!p) return TRUE;
     lfh_slab *s = NULL;
-    if (__builtin_expect(!(f & 1 /* HEAP_NO_SERIALIZE */), 1)) {
-        h = NULL;
+    if (!(f & 1 /* HEAP_NO_SERIALIZE */)) h = NULL;   /* (it differs only while someone has the lock) */
+    if (TT_64 || !h) {   /* (i386 has no register to keep h) */
         if (__builtin_expect((s = lfh_live_slab(p)) != NULL, 1) && __builtin_expect(lfh_free_quick(p, s), 1)) return TRUE;
+        if (h) s = NULL;
     }
     return (BOOL)TT_FAR_PICK(s, heap_free_slot, heap_free_full, h, p);
 }
