@@ -34,6 +34,7 @@
 #include "util/guid.h"
 #include "util/host_move.h"
 #include "util/regf.h"
+#include "util/run_dir.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/secureboot.h"
@@ -250,11 +251,31 @@ std::vector<const Value *> in_order(const TrackedMap<Value> &m)
     return r;
 }
 
+struct RawText {
+    uint32_t refs = 1;
+    bool wine = false;
+    bool ours = false;
+    size_t len = 0;
+    char data[1];
+};
+RawText *raw_text_alloc(size_t n)
+{
+    RawText *r = (RawText *)malloc(offsetof(RawText, data) + n + 1);
+    if (!r) return nullptr;
+    r->refs = 1; r->wine = false; r->ours = false; r->len = n; r->data[n] = 0;
+    return r;
+}
+inline void raw_text_ref(RawText *r) { if (r) __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED); }
+inline void raw_text_unref(RawText *r) { if (r && __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) free(r); }
+
 struct Key {
     u16 name;
     Key *parent = nullptr;
     TrackedMap<Key *> children;          /* by lowercase name */
-    TrackedMap<Value> values;            /* by lowercase name ("" = default value) */
+    mutable TrackedMap<Value> values;    /* by lowercase name ("" = default value) */
+    mutable RawText *raw_buf = nullptr;  /* ST2-1/STF-6: unparsed value lines in the hive text buffer */
+    mutable uint32_t raw_off = 0, raw_len = 0;
+    uint32_t refs = 0;                   /* LEAK-6: handles, watches, mounts, overrides, and live children */
     uint64_t write_time = 0;
     uint32_t user_flags = 0;
     bool deleted = false;
@@ -266,7 +287,16 @@ struct Key {
     bool sd_dyn = false;                 /* its DACL's inherited part follows the parent (TT_SD_DYNAMIC) */
     int hive = 0;                        /* the stored hive it is in: 1 = HKCU, 0 = HKLM and the rest of HKU */
     uint16_t depth = 0;                  /* levels below its tree's root (REG_MAX_DEPTH) */
+    ~Key() { raw_text_unref(raw_buf); }
 };
+void materialize_values(const Key *k);
+inline void ensure_values(const Key *k) { if (__builtin_expect(k && k->raw_len != 0, 0)) materialize_values(k); }
+inline void drop_raw_values(const Key *k)
+{
+    if (!k->raw_buf) return;
+    raw_text_unref(k->raw_buf);
+    k->raw_buf = nullptr; k->raw_off = 0; k->raw_len = 0;
+}
 
 /* 32-stripe cache-line-aligned writer-preferring suspend-safe rwlock:
  * - Readers acquire only their thread's stripe (zero cross-core cache-line bouncing on 8+ cores).
@@ -428,6 +458,7 @@ struct Registry {
      * [5 + hive]: odd while a process compacts the hive, another number each time (read_beside); [9 + hive]: the snapshot the
      * last compaction wrote (stamp) */
     uint64_t *gen = nullptr;
+    int gen_fd = -1;                     /* REGSP-1: open LOCK_SH while this user process lives */
     bool gen_shut = false;               /* registry.gen could not be opened for now (map_gen): other processes may have it */
     struct Hive {
         uint64_t seen_gen = 0;           /* gen[] when this process last caught up */
@@ -471,11 +502,28 @@ bool have_links;   /* some key is a link: lookups have to watch for them */
 static inline void reg_wrlock() { reg.lock.wrlock(); }
 static inline void reg_unlock() { reg.lock.wrunlock(); }
 void drain_app_unloads(bool try_only);
+void drain_deferred_free();
 uint32_t pending_app_n = 0;
+uint32_t reg_lock_drops = 0;             /* LEAK-6: threads currently holding a transient Key* across a reg.lock drop */
+uint32_t deferred_free_n = 0;
+std::vector<Key *> deferred_free;        /* protected by watches_lock; freed under RegLock when reg_lock_drops == 0 */
+struct RegDropGuard {
+    RegDropGuard() { __atomic_add_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL); }
+    ~RegDropGuard() { __atomic_sub_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL); }
+    RegDropGuard(const RegDropGuard &) = delete;
+    RegDropGuard &operator=(const RegDropGuard &) = delete;
+};
 struct RegLock {
     bool locked = true;
     RegLock() { reg.lock.wrlock(); }
-    void unlock() { if (locked) { locked = false; reg.lock.wrunlock(); } }
+    void unlock()
+    {
+        if (locked) {
+            if (__builtin_expect(__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE), 0)) drain_deferred_free();
+            locked = false;
+            reg.lock.wrunlock();
+        }
+    }
     ~RegLock() { unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
     RegLock(const RegLock &) = delete;
     RegLock &operator=(const RegLock &) = delete;
@@ -488,6 +536,7 @@ struct RegRdLock {
     void unlock()
     {
         if (!locked) return;
+        if (wr && __builtin_expect(__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE), 0)) drain_deferred_free();
         locked = false;
         if (wr) reg.lock.wrunlock();
         else reg.lock.rdunlock(stripe);
@@ -500,6 +549,7 @@ struct RegRdLock {
     void upgrade()
     {
         if (wr) return;
+        RegDropGuard dg;
         reg.lock.rdunlock(stripe);
         reg.lock.wrlock();
         wr = true;
@@ -559,12 +609,17 @@ bool folds_in(OpKind kind, const Key *k, const Value *v)
 {
     if (k->vol) return false;
     if (kind != OP_SET) return true;
+    ensure_values(k);
     LowerBuf l(v->name);
     auto it = k->values.find(l.sv);
     return it == k->values.end() || it->second.type != v->type || it->second.data != v->data;
 }
 /* err (errno): a private hive (RegLoadAppKey's) whose file could not be read again: not written over it */
-struct Mount { Key *root; std::string file; bool dirty = false; bool app = false; FileId id = {}; int err = 0; bool mine = false; /* RegLoadKey of this process */ };
+struct Mount {
+    Key *root; std::string file; bool dirty = false; bool app = false; FileId id = {}; int err = 0;
+    bool mine = false; /* RegLoadKey of this process */
+    int file_lock_fd = -1; bool exclusive = false; bool replaced = false;
+};
 std::vector<Mount> mounts;
 Mount *mount_of(Key *k);
 void mark_dirty(Key *k);
@@ -617,9 +672,56 @@ pthread_mutex_t watches_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t watches_n = 0;
 std::vector<Watch> watches;
 struct AppRef { Key *root; uint32_t refs; };
+struct MountHandleRef { Key *root; uint32_t refs; int lock_fd; };
 uint32_t app_refs_n = 0;
 std::vector<AppRef> app_refs;
+std::vector<MountHandleRef> mount_hrefs;
 std::vector<Key *> pending_app_unloads;
+inline void key_ref(Key *k) { if (k) __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED); }
+inline void key_unref_wl_held(Key *k)
+{
+    if (!k) return;
+    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&k->deleted, __ATOMIC_ACQUIRE)) {
+        deferred_free.push_back(k);
+        __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
+    }
+}
+inline void key_unref_deferred(Key *k)
+{
+    if (!k) return;
+    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&k->deleted, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock wl(watches_lock);
+        deferred_free.push_back(k);
+        __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
+    }
+}
+void drain_deferred_free()
+{
+    if (!__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE) || __atomic_load_n(&reg_lock_drops, __ATOMIC_ACQUIRE)) return;
+    std::vector<Key *> todo;
+    {
+        tt::ScopedLock wl(watches_lock);
+        todo.swap(deferred_free);
+        __atomic_store_n(&deferred_free_n, 0, __ATOMIC_RELEASE);
+    }
+    for (size_t i = 0; i < todo.size(); i++) {
+        Key *k = todo[i];
+        if (__atomic_load_n(&k->refs, __ATOMIC_ACQUIRE) != 0) continue;
+        Key *p = k->parent;
+        delete k;
+        if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&p->deleted, __ATOMIC_ACQUIRE))
+            todo.push_back(p);
+    }
+}
+inline void set_parent(Key *c, Key *p)
+{
+    Key *old = c->parent;
+    if (old == p) return;
+    if (p) key_ref(p);
+    c->parent = p;
+    if (old) key_unref_deferred(old);
+}
+extern Key *classes_cache[2];
 /* bumped by every change of a key's subkeys: an HKCR handle with a missing half looks for it again then */
 uint32_t key_births;
 Key *counterpart(Key *k, int hive);
@@ -663,14 +765,21 @@ void notify(Key *k, DWORD what, bool same = false)
         Watch &w = watches[i];
         if (w.cr && (!w.key2 || w.key2->deleted) && w.gen != key_births && !w.key->deleted) {
             w.gen = key_births;
+            Key *old2 = w.key2;
             w.key2 = counterpart(w.key, w.key->hive ? 0 : 1);
+            key_ref(w.key2);
+            key_unref_wl_held(old2);
         }
         bool hit = false;
         if (w.filter & what) {
             if (w.key == k || w.key2 == k) hit = !same || w.subtree || !w.event || w.done.sync_st;
             else if (w.subtree) for (Key *a = k->parent; a && !hit; a = a->parent) hit = a == w.key || (w.key2 && a == w.key2);
         }
-        if (hit) { Watch fired = w; watches.erase(watches.begin() + (long)i); fire_watch(fired); }
+        if (hit) {
+            Watch fired = w; watches.erase(watches.begin() + (long)i);
+            key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
+            fire_watch(fired);
+        }
         else i++;
     }
     __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
@@ -684,6 +793,7 @@ void notify_deleted(Key *k)
         if (watches[i].key == k || watches[i].key2 == k) {
             Watch fired = watches[i];
             watches.erase(watches.begin() + (long)i);
+            key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
             fire_watch(fired);
         } else i++;
     }
@@ -699,7 +809,7 @@ Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr
      * also for an over-deep chain in an older log being replayed */
     if (!create || k->depth >= REG_MAX_DEPTH) return nullptr;
     Key *c = new Key;
-    c->name = name_of(u16(sub)); c->parent = k; c->hive = k->hive; c->depth = k->depth + 1; c->write_time = now_ft();
+    c->name = name_of(u16(sub)); set_parent(c, k); c->hive = k->hive; c->depth = k->depth + 1; c->write_time = now_ft();
     c->mounted = mounted || (k->mounted && !vol);
     c->vol = vol || k->vol || c->mounted;
     k->children.set(u16(l.sv), c);
@@ -732,17 +842,41 @@ Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bo
 
 void free_tree(Key *k)
 {
+    if (classes_cache[0] == k) classes_cache[0] = nullptr;
+    if (classes_cache[1] == k) classes_cache[1] = nullptr;
     notify_deleted(k);
     for (auto &c : k->children) free_tree(c.second);
     k->children.clear();
+    drop_raw_values(k);
     k->values.clear();
-    k->deleted = true;
-    /* the Key itself may still be referenced by open handles; it is leaked intentionally */
+    k->name.clear(); k->name.shrink_to_fit();
+    k->cls.clear(); k->cls.shrink_to_fit();
+    k->sd.clear(); k->sd.shrink_to_fit();
+    __atomic_store_n(&k->deleted, true, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&k->refs, __ATOMIC_ACQUIRE) == 0) {
+        if (__atomic_load_n(&reg_lock_drops, __ATOMIC_ACQUIRE) == 0) {
+            Key *p = k->parent;
+            delete k;
+            if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&p->deleted, __ATOMIC_ACQUIRE)) {
+                tt::ScopedLock wl(watches_lock);
+                deferred_free.push_back(p);
+                __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
+            }
+        } else {
+            tt::ScopedLock wl(watches_lock);
+            deferred_free.push_back(k);
+            __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
+        }
+    }
 }
 /* a private tree (a hive file being compacted): nothing refers to it, so its nodes are freed */
 void destroy_children(Key *k)
 {
-    for (auto &c : k->children) { destroy_children(c.second); delete c.second; }
+    for (auto &c : k->children) {
+        destroy_children(c.second);
+        delete c.second;
+        __atomic_sub_fetch(&k->refs, 1, __ATOMIC_RELAXED);
+    }
     k->children.clear();
 }
 
@@ -974,6 +1108,7 @@ bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
 void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t epoch = 0)
 {
     if (k->vol && !(keep_vol && k->mounted)) return;   /* volatile keys (and their subkeys, which must be volatile too) */
+    ensure_values(k);
     if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty() || k->link) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
         if (epoch) fprintf(f, "#titania-epoch=%llu\n", (unsigned long long)epoch);
@@ -1042,6 +1177,7 @@ void apply(Key *root, const Op &op, bool live)
     case OP_CREATE: break;
     case OP_CLASS: k->cls = op.val.name; break;
     case OP_LINK:
+        ensure_values(k);
         k->link = true;
         if (live) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
         break;
@@ -1051,6 +1187,7 @@ void apply(Key *root, const Op &op, bool live)
         if (live) notify(k, NOTIFY_SECURITY);
         break;
     case OP_SET: {
+        ensure_values(k);
         u16 l = lower(op.val.name);
         auto it = k->values.find(l);
         const bool same = it != k->values.end() && it->second.type == op.val.type && it->second.data == op.val.data, as_it_is = same && it->second.name == op.val.name;
@@ -1059,12 +1196,14 @@ void apply(Key *root, const Op &op, bool live)
         break;
     }
     case OP_DELVAL:
+        ensure_values(k);
         if (k->values.erase(lower(op.val.name)) && live) notify(k, NOTIFY_LAST_SET);
         k->write_time = op.time;
         break;
     case OP_CLEAR:
         if (live) for (auto &c : k->children) free_tree(c.second);
         else destroy_children(k);
+        drop_raw_values(k);
         k->children.clear(); k->values.clear(); k->write_time = op.time;
         if (live) notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
         break;
@@ -1110,91 +1249,284 @@ FILE *open_read(const std::string &path)
     if (!f) { close(fd); errno = ENOMEM; }
     return f;
 }
+/* Parse a deferred key's value lines from its shared RawText slice (ST2-1/STF-6).
+ * Called under RegLock (or on an offline tree). */
+void materialize_values(const Key *k)
+{
+    if (!k || !k->raw_len || !k->raw_buf) return;
+    RawText *rt = k->raw_buf;
+    const char *p = rt->data + k->raw_off;
+    const char *end = p + k->raw_len;
+    const bool wine = rt->wine;
+    k->raw_buf = nullptr;
+    k->raw_off = 0;
+    k->raw_len = 0;
+    std::string whole;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        const char *trim = le;
+        while (trim > p && (trim[-1] == '\r' || trim[-1] == '\n')) trim--;
+        size_t llen = (size_t)(trim - p);
+        const char *next_p = nl ? nl + 1 : end;
+        if (llen >= 2 && (p[0] == '"' || (p[0] == '@' && p[1] == '='))) {
+            const char *line = p;
+            if (p[llen - 1] == '\\') {
+                whole.clear();
+                whole.append(p, llen - 1);
+                p = next_p;
+                while (p < end) {
+                    const char *nl2 = (const char *)memchr(p, '\n', (size_t)(end - p));
+                    const char *le2 = nl2 ? nl2 : end;
+                    const char *t2 = le2;
+                    while (t2 > p && (t2[-1] == '\r' || t2[-1] == '\n')) t2--;
+                    size_t l2 = (size_t)(t2 - p);
+                    bool more = l2 && p[l2 - 1] == '\\';
+                    whole.append(p, l2 - more);
+                    p = nl2 ? nl2 + 1 : end;
+                    if (!more) break;
+                }
+                line = whole.c_str();
+            } else {
+                whole.assign(p, llen);
+                line = whole.c_str();
+                p = next_p;
+            }
+            const char *q = line + 1;
+            Value v;
+            if (line[0] == '"') v.name = wine ? wine_unescape(&q) : unescape(&q);
+            if (*q == '=' && parse_value(q + 1, v)) {
+                u16 l = lower(v.name);
+                k->values.set(l, std::move(v));
+            }
+            continue;
+        }
+        p = next_p;
+    }
+    raw_text_unref(rt);
+}
+
+static RawText *read_file_raw(FILE *f, int *err)
+{
+    int fd = fileno(f);
+    struct stat st;
+    if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size <= (256ULL << 20)) {
+        size_t sz = (size_t)st.st_size;
+        RawText *rt = raw_text_alloc(sz);
+        if (!rt) { if (err) *err = ENOMEM; return nullptr; }
+        size_t off = 0;
+        while (off < sz) {
+            ssize_t r;
+            do { r = read(fd, rt->data + off, sz - off); } while (r < 0 && errno == EINTR);
+            if (r < 0) { if (err) *err = errno; raw_text_unref(rt); return nullptr; }
+            if (r == 0) break;
+            off += (size_t)r;
+        }
+        rt->len = off;
+        rt->data[off] = 0;
+        return rt;
+    }
+    std::string tmp;
+    char buf[16384];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof buf, f)) > 0) tmp.append(buf, r);
+    if (ferror(f)) { if (err) *err = EIO; return nullptr; }
+    RawText *rt = raw_text_alloc(tmp.size());
+    if (!rt) { if (err) *err = ENOMEM; return nullptr; }
+    if (!tmp.empty()) memcpy(rt->data, tmp.data(), tmp.size());
+    return rt;
+}
+
 /* read a hive file into root (offline when live == false: touches no globals or watches) and close it; its epoch. *err: the
- * errno of a file that could not be read to its end */
-uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr, bool *saw_link = nullptr, int *err = nullptr)
+ * errno of a file that could not be read to its end. lazy: defer parsing value lines until a key's values are accessed. */
+uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr, bool *saw_link = nullptr, int *err = nullptr, bool lazy = false)
 {
     uint64_t epoch = 0;
+    RawText *rt = read_file_raw(f, err);
+    fclose(f);
+    if (!rt) return 0;
+
     Key *cur = nullptr;
-    char *buf = nullptr; size_t cap = 0; ssize_t n;
-    auto next = [&] {
-        if ((n = getline(&buf, &cap, f)) <= 0) return false;
-        while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
-        return true;
-    };
-    /* a key's path mostly begins as the one before it: its walk goes on at the last key both have. The keys on it, with the end of their names */
-    u16 last;
+    /* a key's path mostly begins as the one before it: its walk goes on at the last key both have */
+    char16_t last_buf[512];
+    size_t last_len = 0;
+    u16 last_heap;
+    const char16_t *last_ptr = last_buf;
     std::vector<std::pair<size_t, Key *>> on_path;
-    auto key_at = [&](u16 path) {
-        const size_t same = (size_t)(std::mismatch(last.begin(), last.end(), path.begin(), path.end()).first - last.begin());
+    auto key_at_sv = [&](std::u16string_view path) {
+        size_t min_len = std::min(last_len, path.size()), same = 0;
+        while (same < min_len && last_ptr[same] == path[same]) same++;
         while (!on_path.empty() && (on_path.back().first > same || (on_path.back().first < path.size() && path[on_path.back().first] != u'\\'))) on_path.pop_back();
         Key *k = on_path.empty() ? root : on_path.back().second;
         for (size_t at = on_path.empty() ? 0 : on_path.back().first; k;) {
             while (at < path.size() && path[at] == u'\\') at++;
             if (at == path.size()) break;
-            const size_t e = std::min(path.find(u'\\', at), path.size());
+            size_t e = at;
+            while (e < path.size() && path[e] != u'\\') e++;
             if ((k = child(k, { path.data() + at, e - at }, true, nullptr, false, live))) on_path.push_back({ e, k });
             at = e;
         }
-        last = std::move(path);
+        if (path.size() <= 512) {
+            if (!path.empty()) memcpy(last_buf, path.data(), path.size() * sizeof(char16_t));
+            last_ptr = last_buf;
+            last_len = path.size();
+        } else {
+            last_heap.assign(path.data(), path.size());
+            last_ptr = last_heap.data();
+            last_len = last_heap.size();
+        }
         return k;
     };
-    bool wine = false, ours = false;   /* wine: Wine's escapes and #time; ours: Titania wrote it (#link) */
-    std::string whole;
-    while (next()) {
-        const char *line = buf;
-        if (!strncmp(line, "TITANIA REGISTRY 1", 18) || !strncmp(line, "#titania-epoch=", 15)) ours = true;
-        if ((line[0] == '"' || line[0] == '@') && buf[n - 1] == '\\') {   /* Wine's long binary data goes on in the next lines */
-            whole.clear();
-            for (;;) {
-                bool more = n && buf[n - 1] == '\\';
-                whole.append(buf, (size_t)(n - more));
-                if (!more || !next()) break;
+
+    bool wine = false, ours = false;
+    std::string whole, tmp;
+    const char *p = rt->data, *end = rt->data + rt->len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        const char *trim = le;
+        while (trim > p && (trim[-1] == '\r' || trim[-1] == '\n')) trim--;
+        size_t llen = (size_t)(trim - p);
+        const char *next_p = nl ? nl + 1 : end;
+        if (!llen) { p = next_p; continue; }
+
+        char c0 = p[0];
+        if (c0 == '"' || (c0 == '@' && llen >= 2 && p[1] == '=')) {
+            const char *val_start = p;
+            bool cont = p[llen - 1] == '\\';
+            if (lazy && cur && !cur->link) {
+                if (cont) {
+                    p = next_p;
+                    while (p < end) {
+                        const char *nl2 = (const char *)memchr(p, '\n', (size_t)(end - p));
+                        const char *le2 = nl2 ? nl2 : end;
+                        const char *t2 = le2;
+                        while (t2 > p && (t2[-1] == '\r' || t2[-1] == '\n')) t2--;
+                        bool more = t2 > p && t2[-1] == '\\';
+                        p = nl2 ? nl2 + 1 : end;
+                        if (!more) break;
+                    }
+                } else {
+                    p = next_p;
+                }
+                if (!cur->raw_buf) {
+                    raw_text_ref(rt);
+                    cur->raw_buf = rt;
+                    cur->raw_off = (uint32_t)(val_start - rt->data);
+                }
+                cur->raw_len = (uint32_t)(p - (rt->data + cur->raw_off));
+                continue;
             }
-            line = whole.c_str();
+            const char *line;
+            if (cont) {
+                whole.clear();
+                whole.append(p, llen - 1);
+                p = next_p;
+                while (p < end) {
+                    const char *nl2 = (const char *)memchr(p, '\n', (size_t)(end - p));
+                    const char *le2 = nl2 ? nl2 : end;
+                    const char *t2 = le2;
+                    while (t2 > p && (t2[-1] == '\r' || t2[-1] == '\n')) t2--;
+                    size_t l2 = (size_t)(t2 - p);
+                    bool more = l2 && p[l2 - 1] == '\\';
+                    whole.append(p, l2 - more);
+                    p = nl2 ? nl2 + 1 : end;
+                    if (!more) break;
+                }
+                line = whole.c_str();
+            } else {
+                whole.assign(p, llen);
+                line = whole.c_str();
+                p = next_p;
+            }
+            if (cur) {
+                const char *q = line + 1;
+                Value v; if (line[0] == '"') v.name = wine ? wine_unescape(&q) : unescape(&q);
+                if (*q == '=' && parse_value(q + 1, v)) {
+                    u16 l = lower(v.name);
+                    cur->values.set(l, std::move(v));
+                }
+            }
+            continue;
         }
-        if (line[0] == '[') {
-            const char *p = line + 1;
-            /* key path is escaped but brackets are not special inside it: find "] " from the end */
-            const char *end = strrchr(line, ']');
-            if (!end) continue;
-            std::string raw(p, end - p);
-            const char *q = raw.c_str();
-            u16 kpath = wine ? wine_unescape(&q, '\0') : unescape(&q, '\0');
-            cur = key_at(path_of(std::move(kpath)));
-            if (cur) cur->write_time = strtoull(end + 1, nullptr, 10);   /* none: too deep, its lines are skipped */
-        } else if ((!strncmp(line, "#sd=", 4) || !strncmp(line, "@sd ", 4)) && cur) {   /* "@sd ": files before 2026-12 */
+        p = next_p;
+        if (c0 == '[') {
+            const char *rb = trim;
+            while (rb > (trim - llen) && rb[-1] != ']') rb--;
+            if (rb == trim - llen) continue;
+            rb--;
+            const char *kp = (trim - llen) + 1;
+            /* Fast ASCII path unescape directly onto stack (no std::string/u16 alloc for ~99.9% of keys) */
+            char16_t pbuf[512];
+            size_t pn = 0;
+            bool fast = true;
+            for (const char *s = kp; s < rb; s++) {
+                char ch = *s;
+                if (ch == '\\') {
+                    if (s + 1 >= rb) { fast = false; break; }
+                    ch = *++s;
+                    if (ch != '\\' && ch != '"') { fast = false; break; }
+                }
+                if ((signed char)ch < 0 || pn == 512) { fast = false; break; }
+                pbuf[pn++] = (char16_t)ch;
+            }
+            if (fast) {
+                cur = key_at_sv({ pbuf, pn });
+            } else {
+                tmp.assign(kp, (size_t)(rb - kp));
+                const char *q = tmp.c_str();
+                u16 kpath = path_of(wine ? wine_unescape(&q, '\0') : unescape(&q, '\0'));
+                cur = key_at_sv(kpath);
+            }
+            if (cur) {
+                uint64_t wt = 0;
+                const char *ts = rb + 1;
+                while (ts < trim && (*ts == ' ' || *ts == '\t')) ts++;
+                while (ts < trim && *ts >= '0' && *ts <= '9') { wt = wt * 10 + (uint64_t)(*ts - '0'); ts++; }
+                cur->write_time = wt;
+            }
+        } else if ((llen >= 4 && (!memcmp(trim - llen, "#sd=", 4) || !memcmp(trim - llen, "@sd ", 4))) && cur) {
+            tmp.assign((trim - llen) + 4, llen - 4);
             bool dyn;
-            if (parse_sd(line + 4, cur->sd, &dyn)) {
+            if (parse_sd(tmp.c_str(), cur->sd, &dyn)) {
                 cur->sd_dyn = dyn;
                 if (!cur->sd.empty()) {
                     if (live) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
                     if (saw_sd) *saw_sd = true;
                 }
             } else cur->sd.clear();
-        } else if (!strncmp(line, "#class=\"", 8) && cur) {
-            const char *p = line + 8;
-            cur->cls = wine_unescape(&p);
-        } else if (!strcmp(line, "#link") && cur && ours) {
+        } else if (llen >= 8 && !memcmp(trim - llen, "#class=\"", 8) && cur) {
+            tmp.assign((trim - llen) + 8, llen - 8);
+            const char *q = tmp.c_str();
+            cur->cls = wine_unescape(&q);
+        } else if (llen == 5 && !memcmp(trim - llen, "#link", 5) && cur && ours) {
             cur->link = true;
+            if (cur->raw_len) materialize_values(cur);
             if (live) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
             if (saw_link) *saw_link = true;
-        } else if ((line[0] == '"' || (line[0] == '@' && line[1] == '=')) && cur) {   /* '@': Wine's default value */
-            const char *p = line + 1;
-            Value v; if (line[0] == '"') v.name = wine ? wine_unescape(&p) : unescape(&p);
-            if (*p != '=' || !parse_value(p + 1, v)) continue;
-            u16 l = lower(v.name);
-            cur->values.set(l, std::move(v));
-        } else if (!strncmp(line, "TITANIA REGISTRY 1 ", 19)) epoch = strtoull(line + 19, nullptr, 10);
-        else if (!strncmp(line, "#titania-epoch=", 15)) {   /* Titania's own with Wine's header (Lutris) */
+        } else if (llen >= 18 && !memcmp(trim - llen, "TITANIA REGISTRY 1", 18)) {
+            ours = true;
+            if (llen > 19 && (trim - llen)[18] == ' ') {
+                tmp.assign((trim - llen) + 19, llen - 19);
+                epoch = strtoull(tmp.c_str(), nullptr, 10);
+            }
+        } else if (llen >= 15 && !memcmp(trim - llen, "#titania-epoch=", 15)) {
+            ours = true;
             wine = false;
-            if (!epoch) epoch = strtoull(line + 15, nullptr, 10);
-        } else if (!strncmp(line, "WINE REGISTRY", 13)) wine = true;
-        else if (wine && !strncmp(line, "#time=", 6) && cur) cur->write_time = strtoull(line + 6, nullptr, 16);
+            if (!epoch) {
+                tmp.assign((trim - llen) + 15, llen - 15);
+                epoch = strtoull(tmp.c_str(), nullptr, 10);
+            }
+        } else if (llen >= 13 && !memcmp(trim - llen, "WINE REGISTRY", 13)) {
+            wine = true;
+        } else if (wine && llen >= 6 && !memcmp(trim - llen, "#time=", 6) && cur) {
+            tmp.assign((trim - llen) + 6, llen - 6);
+            cur->write_time = strtoull(tmp.c_str(), nullptr, 16);
+        }
     }
-    if (err && (ferror(f) || !feof(f))) *err = ferror(f) ? EIO : ENOMEM;
-    free(buf);
-    fclose(f);
+    rt->wine = wine;
+    rt->ours = ours;
+    raw_text_unref(rt);
     return epoch;
 }
 /* the snapshot's epoch (0: no snapshot): its header, or (a file Lutris rewrote without it) the meta line under its first key.
@@ -1342,12 +1674,12 @@ int readable(int hive)
  * it is still named "<log>.new" (bug: ignored, and with it the volatile keys and the hives loaded below HKLM). Shared or
  * exclusive hive lock held. Returns 0, or the errno of a file that could not be read: root is not the hive then, and l has
  * no descriptor. */
-int load_hive(Key *root, int hive, LogFile &l)
+int load_hive(Key *root, int hive, LogFile &l, bool lazy = false)
 {
     l = LogFile();
     int err = 0;
     uint64_t epoch = 0;
-    if (FILE *f = open_read(hive_path(hive))) epoch = load_text(root, f, false, nullptr, nullptr, &err);
+    if (FILE *f = open_read(hive_path(hive))) epoch = load_text(root, f, false, nullptr, nullptr, &err, lazy);
     else if (errno != ENOENT) err = errno;
     if (err) return err;
     std::string s;
@@ -1470,6 +1802,7 @@ void hive_lock(int hive, bool exclusive)
     for (;;) {
         bool foreign_ex = h.ex_owner_valid && !pthread_equal(h.ex_owner, self);
         if ((exclusive && h.compacting) || h.flock_busy || foreign_ex) {
+            RegDropGuard dg;
             tt_nosuspend_enter();
             pthread_mutex_lock(&h.compact_mu);
             reg_unlock();
@@ -1504,6 +1837,7 @@ void hive_lock(int hive, bool exclusive)
                 /* Drop reg.lock across blocking cross-process flock so readers and the other hive never stall.
                  * Hold an extra tt_nosuspend_enter() across the whole flock_busy span so tt_nosuspend >= 2
                  * inside flock_until() (deferred stop rather than freezing while holding flock_busy/hv[0]). */
+                RegDropGuard dg;
                 tt_nosuspend_enter();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = true;
@@ -1559,6 +1893,7 @@ void hive_unlock(int hive, bool exclusive)
         if (!h.ex_depth && exclusive && h.lock_fd >= 0 && !h.lock_err) {
             int fd = h.lock_fd, err = 0;
             if (try_flock(h, fd, LOCK_SH)) {
+                RegDropGuard dg;
                 tt_nosuspend_enter();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = true;
@@ -1594,6 +1929,13 @@ void bump(int hive)
  * changes. Keys the live tree lacks are taken out of fresh, not copied */
 bool same_values(const Key *a, const Key *b)
 {
+    if (a->raw_len && b->raw_len) {
+        if (a->raw_len == b->raw_len && a->raw_buf->wine == b->raw_buf->wine &&
+            !memcmp(a->raw_buf->data + a->raw_off, b->raw_buf->data + b->raw_off, a->raw_len))
+            return true;
+    }
+    ensure_values(a);
+    ensure_values(b);
     if (a->values.size() != b->values.size()) return false;
     if (a->values.size() <= 1) {
         if (a->values.empty()) return true;
@@ -1614,7 +1956,7 @@ void adopt(Key *k, int hive, uint16_t depth)
     if (!k->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) {
         DWORD what = 0;
-        if (!k->values.empty()) what |= NOTIFY_LAST_SET;
+        if (k->raw_len || !k->values.empty()) what |= NOTIFY_LAST_SET;
         if (!k->sd.empty()) what |= NOTIFY_SECURITY;
         if (!k->children.empty()) what |= NOTIFY_NAME;
         if (what) notify(k, what);
@@ -1623,7 +1965,7 @@ void adopt(Key *k, int hive, uint16_t depth)
 }
 void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's volatile keys, which fresh cannot know, stay */
 {
-    if (!same_values(live, fresh)) { live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); }
+    if (!same_values(live, fresh)) { drop_raw_values(live); ensure_values(fresh); live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); }
     if (fresh->write_time) live->write_time = fresh->write_time;
     live->vol = fresh->vol;
     live->mounted = fresh->mounted;
@@ -1643,7 +1985,7 @@ void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's vo
         auto it = live->children.find(c->first);
         if (it == live->children.end()) {
             Key *k = c->second;
-            k->parent = live;
+            set_parent(k, live);
             live->children.m.insert(fresh->children.m.extract(c++)); live->children.gen++;
             notify(live, NOTIFY_NAME);
             adopt(k, live->hive, (uint16_t)(live->depth + 1));
@@ -1708,7 +2050,7 @@ void reload(int hive)
     LogFile l;
     if (err == ENOENT) err = 0;
     if (!err && h.load_err) err = readable(hive);
-    if (!err) err = load_hive(&fresh, hive, l);
+    if (!err) err = load_hive(&fresh, hive, l, true);
     if (err) { read_failed(hive, err); destroy_children(&fresh); return; }
     h.load_err = 0;
     h.log_fd = l.fd; h.log_dev = l.dev; h.log_ino = l.ino; h.log_off = l.off; h.log_ro = l.ro; h.log_new = l.pending; h.epoch = l.epoch;
@@ -1723,6 +2065,7 @@ void reload(int hive)
     destroy_children(&fresh);
     if (h.lock_err) read_failed(hive, h.lock_err);   /* read in the middle of a change, maybe: once more with the lock */
 }
+static bool is_service_host();
 /* registry.gen, when it can be opened (tried again with each call until then: the prefix may become writable) */
 void map_gen()
 {
@@ -1732,8 +2075,20 @@ void map_gen()
     reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
     if (fd < 0) return;
     void *m = tt_fd_fill(fd, 4096) ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
-    close(fd);
-    if (m == MAP_FAILED) return;
+    if (m == MAP_FAILED) { close(fd); return; }
+    /* REGSP-1: user-session processes hold LOCK_SH on registry.gen so exiting processes know whether
+     * another user process is still alive in the prefix (service hosts do not hold it so shell tests
+     * and Lutris see compacted hives as soon as the last user process exits). */
+    if (!is_service_host()) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        int ferr = 0;
+        while (flock(fd, LOCK_SH) != 0) { if (errno != EINTR) { ferr = errno; break; } }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+        if (!ferr) { if (reg.gen_fd >= 0) close(reg.gen_fd); reg.gen_fd = fd; fd = -1; }
+    }
+    if (fd >= 0) close(fd);
     __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
     if (reg.loaded) { bump(0); bump(1); }   /* this process's changes until now */
     for (auto &h : reg.hv) {
@@ -2017,6 +2372,7 @@ bool compact(int hive)
      * while flock(LOCK_EX) holds cross-process exclusion. Extra tt_nosuspend_enter prevents SuspendThread
      * from parking while h.compacting is true. */
     tt_nosuspend_enter();
+    RegDropGuard dg;
     pthread_mutex_lock(&h.compact_mu);
     h.compacting = true;
     pthread_mutex_unlock(&h.compact_mu);
@@ -2085,6 +2441,7 @@ bool compact(int hive)
 
 void set_sz(Key *k, const char16_t *name, const std::string &val, DWORD type = REG_SZ)
 {
+    ensure_values(k);
     u16 s = utf16(val);
     Value v; v.name = name; v.type = type;
     v.data.assign((const uint8_t *)s.c_str(), (const uint8_t *)(s.c_str() + s.size() + 1));
@@ -2093,25 +2450,29 @@ void set_sz(Key *k, const char16_t *name, const std::string &val, DWORD type = R
 }
 void set_dword(Key *k, const char16_t *name, uint32_t d)
 {
+    ensure_values(k);
     Value v; v.name = name; v.type = REG_DWORD; v.data.assign((uint8_t *)&d, (uint8_t *)&d + 4);
     record(OP_SET, k, &v);
     k->values.set(lower(name), std::move(v));
 }
 void set_qword(Key *k, const char16_t *name, uint64_t q)
 {
+    ensure_values(k);
     Value v; v.name = name; v.type = 11 /* REG_QWORD */; v.data.assign((uint8_t *)&q, (uint8_t *)&q + 8);
     record(OP_SET, k, &v);
     k->values.set(lower(name), std::move(v));
 }
 void set_binary(Key *k, const char16_t *name, const void *data, size_t n)
 {
+    ensure_values(k);
     Value v; v.name = name; v.type = 3 /* REG_BINARY */; v.data.assign((const uint8_t *)data, (const uint8_t *)data + n);
     record(OP_SET, k, &v);
     k->values.set(lower(name), std::move(v));
 }
-bool has(Key *k, const char16_t *name) { LowerBuf l(name); return k->values.count(l.sv) != 0; }
+bool has(Key *k, const char16_t *name) { ensure_values(k); LowerBuf l(name); return k->values.count(l.sv) != 0; }
 bool get_dword(Key *k, const char16_t *name, uint32_t *out)
 {
+    ensure_values(k);
     LowerBuf l(name);
     auto it = k->values.find(l.sv);
     if (it == k->values.end() || it->second.type != REG_DWORD || it->second.data.size() != 4) return false;
@@ -2121,6 +2482,7 @@ bool get_dword(Key *k, const char16_t *name, uint32_t *out)
 /* a string value as UTF-8; false when missing or not REG_SZ/REG_EXPAND_SZ */
 bool get_sz(Key *k, const char16_t *name, std::string *out, DWORD *type = nullptr)
 {
+    ensure_values(k);
     LowerBuf l(name);
     auto it = k->values.find(l.sv);
     if (it == k->values.end() || (it->second.type != REG_SZ && it->second.type != REG_EXPAND_SZ)) return false;
@@ -2225,12 +2587,14 @@ void seed_shell_folders(Key *root, const char *const (*defs)[2], size_t n, bool 
 
 bool value_is(const Key *k, const u16 &lname, DWORD type, const void *data, size_t n)
 {
+    ensure_values(k);
     auto it = k->values.find(lname);
     return it != k->values.end() && it->second.type == type && it->second.data.size() == n && !memcmp(it->second.data.data(), data, n);
 }
 /* a value set only when its type or data differ (a start that changes nothing writes nothing) */
 void put_value(Key *k, const char16_t *name, DWORD type, const void *data, size_t n)
 {
+    ensure_values(k);
     if (value_is(k, lower(name), type, data, n)) return;
     Value v; v.name = name; v.type = type; v.data.assign((const uint8_t *)data, (const uint8_t *)data + n);
     record(OP_SET, k, &v);
@@ -2325,6 +2689,7 @@ void seed_international(Key *tk)
 /* d already holds exactly these rows: seed_zone runs at every TZ change, an unchanged key must not grow the log (review 278 L6) */
 static bool dynamic_dst_same(const Key *d, const uint8_t (*rows)[44], int first, int last)
 {
+    ensure_values(d);
     uint32_t f = first, l = last;
     if (first >= last || d->values.size() != (size_t)(last - first + 3) || !d->children.empty()) return false;
     if (!value_is(d, u"firstentry", REG_DWORD, &f, 4) || !value_is(d, u"lastentry", REG_DWORD, &l, 4)) return false;
@@ -2504,7 +2869,8 @@ void seed_volatile(Key *m)
     }
     /* device names (filled by drivers on Windows): Scsi disk 0 (from /sys/block, no reg.lock reentrancy) and VIDEO */
     struct video_entry {
-        std::string guid, desc, chip, bios, svc;
+        std::string guid, desc, chip, bios, svc, matching_id;
+        tt_display_driver drv;
         uint64_t vram;
     };
     struct devmap_vals {
@@ -2602,10 +2968,15 @@ void seed_volatile(Key *m)
             uint16_t sven = sven_s.empty() ? 0 : (uint16_t)strtoul(sven_s.c_str(), nullptr, 16);
             uint16_t sdev = sdev_s.empty() ? 0 : (uint16_t)strtoul(sdev_s.c_str(), nullptr, 16);
             uint8_t rev = rev_s.empty() ? 0 : (uint8_t)strtoul(rev_s.c_str(), nullptr, 16);
+            tt_display_adapter da = {};
+            da.pci = true; da.ven = ven; da.dev = did; da.sven = sven; da.sdev = sdev; da.rev = rev;
+            std::string match_id = tt_display_adapter_hwid(da);
+            for (char &ch : match_id) ch = (char)tolower((unsigned char)ch);
             video_entry ve{
                 tt_display_video_guid_str(tt_display_sysfs_hash(key.c_str()), ven, did, sven, sdev, rev),
                 "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter",
-                "Hardware Version 0.0", "BasicDisplay", 2ULL << 30
+                "Hardware Version 0.0", "BasicDisplay", std::move(match_id),
+                tt_display_driver_of(da), 2ULL << 30
             };
             char vn[128] = {}, dn[128] = {};
             tt_pci_names(ven, did, vn, sizeof vn, dn, sizeof dn);
@@ -2622,10 +2993,15 @@ void seed_volatile(Key *m)
             r.videos.push_back(std::move(ve));
         }
         if (r.videos.empty()) {
+            tt_display_adapter da = {};
+            da.pci = false; da.ven = TT_DISPLAY_FALLBACK_VEN; da.dev = TT_DISPLAY_FALLBACK_DEV;
+            std::string match_id = tt_display_adapter_hwid(da);
+            for (char &ch : match_id) ch = (char)tolower((unsigned char)ch);
             r.videos.push_back({
                 tt_display_video_guid_str(TT_DISPLAY_FALLBACK_HASH, TT_DISPLAY_FALLBACK_VEN, TT_DISPLAY_FALLBACK_DEV, 0, 0, 0),
                 "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter",
-                "Hardware Version 0.0", "BasicDisplay", 2ULL << 30
+                "Hardware Version 0.0", "BasicDisplay", std::move(match_id),
+                tt_display_driver_of(da), 2ULL << 30
             });
         }
         r.video0 = std::string("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\") + r.videos[0].guid + "\\0000";
@@ -2686,23 +3062,36 @@ void seed_volatile(Key *m)
             set_dword(sb_state, u"UEFISecureBootEnabled", tt_efi_secureboot_enabled());
     }
     /* Control\Video\{<guid>}\0000 & ...\Video: target of HARDWARE\DEVICEMAP\VIDEO\Device\Video0
-     * and EnumDisplayDevicesW DeviceKey (keep parents persistent; seed every reachable adapter). */
+     * and EnumDisplayDevicesW DeviceKey (keep parents persistent; seed and refresh every reachable adapter).
+     * Also seed Control\Class\{4d36e968-...}\NNNN with full tt_display_driver_of metadata before SetupAPI runs (ENG-2). */
     Key *vid_parent = walk(m, u"System\\ControlSet001\\Control\\Video", true, nullptr, false, false);
-    for (const auto &ve : dv.videos) {
+    Key *disp_cls = walk(m, u"System\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}", true, nullptr, false, false);
+    auto seed_disp_vals = [](Key *k, const video_entry &ve, bool dev_desc) {
+        if (dev_desc) set_sz(k, u"Device Description", ve.desc);
+        set_sz(k, u"DriverDesc", ve.desc);
+        set_sz(k, u"ProviderName", ve.drv.provider);
+        set_sz(k, u"DriverVersion", ve.drv.version);
+        set_sz(k, u"DriverDate", ve.drv.date);
+        set_binary(k, u"DriverDateData", &ve.drv.date_ft, 8);
+        set_sz(k, u"InfPath", ve.drv.inf);
+        set_sz(k, u"MatchingDeviceId", ve.matching_id);
+        set_sz(k, u"HardwareInformation.AdapterString", ve.desc);
+        set_sz(k, u"HardwareInformation.ChipType", ve.chip);
+        set_sz(k, u"HardwareInformation.BiosString", ve.bios);
+        set_qword(k, u"HardwareInformation.qwMemorySize", ve.vram);
+    };
+    for (size_t i = 0; i < dv.videos.size(); i++) {
+        const auto &ve = dv.videos[i];
         Key *vid_guid = child(vid_parent, utf16(ve.guid), true, nullptr, false, false);
         Key *vid_0000 = child(vid_guid, u"0000", true, nullptr, false, false);
-        if (!has(vid_0000, u"Device Description")) set_sz(vid_0000, u"Device Description", ve.desc);
-        if (!has(vid_0000, u"DriverDesc")) set_sz(vid_0000, u"DriverDesc", ve.desc);
-        if (!has(vid_0000, u"HardwareInformation.AdapterString")) set_sz(vid_0000, u"HardwareInformation.AdapterString", ve.desc);
-        if (!has(vid_0000, u"HardwareInformation.ChipType")) set_sz(vid_0000, u"HardwareInformation.ChipType", ve.chip);
-        if (!has(vid_0000, u"HardwareInformation.BiosString")) set_sz(vid_0000, u"HardwareInformation.BiosString", ve.bios);
-        if (!has(vid_0000, u"HardwareInformation.qwMemorySize")) set_qword(vid_0000, u"HardwareInformation.qwMemorySize", ve.vram);
+        seed_disp_vals(vid_0000, ve, true);
         Key *vid_sub = child(vid_guid, u"Video", true, nullptr, false, false);
-        if (!has(vid_sub, u"Service")) set_sz(vid_sub, u"Service", ve.svc);
+        set_sz(vid_sub, u"Service", ve.svc);
+        char ord[16];
+        snprintf(ord, sizeof ord, "%04u", (unsigned)i);
+        Key *disp_n = child(disp_cls, utf16(ord), true, nullptr, false, false);
+        seed_disp_vals(disp_n, ve, false);
     }
-    /* Display class 0000 default DriverDesc (devenum overwrites with full driver metadata once SetupDi/CfgMgr runs) */
-    Key *disp_0000 = walk(m, u"System\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000", true, nullptr, false, false);
-    if (!has(disp_0000, u"DriverDesc")) set_sz(disp_0000, u"DriverDesc", dv.videos[0].desc);
     /* Volatile Win11 UEFI Boot Configuration Data (HKLM\BCD00000000) */
     Key *bcd = walk(m, u"BCD00000000", true, nullptr, true, false);
     bcd->vol = true;
@@ -3515,6 +3904,7 @@ void ensure_loaded()
         }
         if (pthread_equal(reg.init_owner, self)) return;
         tt_nosuspend_enter();
+        RegDropGuard dg;
         pthread_mutex_lock(&reg.init_mu);
         reg_unlock();
         tt_nosuspend_enter();
@@ -3528,6 +3918,7 @@ void ensure_loaded()
     }
     reg.machine.name = u"MACHINE"; reg.machine.hive = 0;
     reg.users.name = u"USER"; reg.users.depth = USERS_DEPTH;
+    reg.machine.refs = 1; reg.users.refs = 1;   /* static roots: never freed */
     make_top();
     u16 user_sid_w = utf16(tt_fp::user_sid_string());
     reg.loading = true;
@@ -3685,6 +4076,66 @@ bool reg_needs_write_refresh()
 /* "\REGISTRY" itself (NtOpenKey), above the two trees: can be listed and opened from, nothing else (top_ok: a call that does one of these) */
 const DWORD KEY_TRACKED = 0x08000000, KEY_QUERY = 0x1, KEY_SET = 0x2, KEY_CREATE_SUB = 0x4, KEY_ENUM = 0x8, KEY_NOTIFY_ = 0x10, DELETE_ = 0x10000;
 Key top_key;
+u16 mount_name(const Key *root);
+std::string hive_lock_dir()
+{
+    char b[PATH_MAX];
+    return tt_shared_run_dir("reg-hives", b, sizeof b) ? std::string(b) : std::string();
+}
+std::string mount_hold_lock_path(const Key *root)
+{
+    std::string dir = hive_lock_dir();
+    if (dir.empty() || !tt_prefix || !*tt_prefix) return "";
+    uint64_t ph = tt_fnv1a_64(tt_prefix, strlen(tt_prefix));
+    u16 mn = lower(mount_name(root));
+    uint64_t mh = tt_fnv1a_64(mn.data(), mn.size() * sizeof(char16_t));
+    char b[96];
+    snprintf(b, sizeof b, "/mnt_%016llx_%016llx.lock", (unsigned long long)ph, (unsigned long long)mh);
+    return dir + b;
+}
+std::string app_file_lock_path(const std::string &path)
+{
+    std::string dir = hive_lock_dir();
+    if (dir.empty() || path.empty()) return "";
+    /* Canonicalize parent directory + basename so atomic renames (new inode) keep the same lock key */
+    std::string canon = path;
+    size_t sl = path.rfind('/');
+    if (sl != std::string::npos) {
+        char rp[PATH_MAX];
+        std::string pd = sl ? path.substr(0, sl) : "/";
+        if (realpath(pd.c_str(), rp)) canon = std::string(rp) + path.substr(sl);
+    }
+    uint64_t h = tt_fnv1a_64(canon.data(), canon.size());
+    char b[64];
+    snprintf(b, sizeof b, "/app_%016llx.lock", (unsigned long long)h);
+    return dir + b;
+}
+void mount_handle_acquire(tt_object *o, Key *k)
+{
+    if (!k || !k->mounted) return;
+    Key *top = k;
+    while (top->parent && top->parent->mounted) top = top->parent;
+    tt::ScopedLock wl(watches_lock);
+    for (auto &mh : mount_hrefs) {
+        if (mh.root == top) {
+            mh.refs++;
+            o->u.key.watched = true;
+            o->u.key.notify |= 0x20u;
+            return;
+        }
+    }
+    int lfd = -1;
+    std::string lp = mount_hold_lock_path(top);
+    if (!lp.empty()) {
+        lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+        if (lfd >= 0 && flock(lfd, LOCK_SH | LOCK_NB) != 0) { close(lfd); lfd = -1; }
+    }
+    key_ref(top);
+    mount_hrefs.push_back({ top, 1, lfd });
+    o->u.key.watched = true;
+    o->u.key.notify |= 0x20u;
+}
+
 Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false, DWORD want_access = 0)
 {
     key_err = ERROR_INVALID_HANDLE;
@@ -3692,10 +4143,12 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
     if (predefined(h) == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
         if (view) *view = NATIVE_VIEW;
         Key *u = classes_of(1), *m = classes_of(0);
+        if (u) ensure_values(u);
+        if (m) ensure_values(m);
         if (cr) { cr->on = true; cr->user = u; cr->mach = m; }
         return u ? u : m;
     }
-    if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; return r; }
+    if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; ensure_values(r); return r; }
     tt::Ref o = tt::handle(h, TT_OBJ_KEY);
     if (!o) return nullptr;
     if (want_access) {
@@ -3707,6 +4160,7 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
         const char *p = o->u.key.pend;
         Key *k = walk(p[0] == 'M' ? &reg.machine : &reg.users, utf16(p + 1).c_str(), false);   /* (a NUL in a name travels as NAME_NUL) */
         free(o->u.key.pend); o->u.key.pend = nullptr;
+        if (k) { key_ref(k); o->u.key.watched = true; mount_handle_acquire(o.get(), k); }
         if (o->u.key.cr_user || !o->u.key.cr) o->u.key.node = k; else o->u.key.mnode = k;
         o->u.key.cr_gen = key_births - 1;   /* the other half: looked for below */
     }
@@ -3721,16 +4175,22 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
         Key *&other = o->u.key.cr_user ? m : k;
         if ((!other || other->deleted) && o->u.key.cr_gen != key_births) {
             o->u.key.cr_gen = key_births;
+            Key *old_other = other;
             other = counterpart(prim, o->u.key.cr_user ? 0 : 1);
+            if (other) { key_ref(other); o->u.key.watched = true; }
+            if (old_other) key_unref_deferred(old_other);
             if (o->u.key.cr_user) o->u.key.mnode = m; else o->u.key.node = k;
         }
         if (k && k->deleted) k = nullptr;
         if (m && m->deleted) m = nullptr;
+        if (k) ensure_values(k);
+        if (m) ensure_values(m);
         if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
         return k ? k : m;
     }
     if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
     if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
+    ensure_values(k);
     return k;
 }
 /* Read-only key_of under RegRdLock: stays on rdlock whenever hive gen[] is current and no lazy
@@ -3745,20 +4205,25 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
     HANDLE ph = predefined(h);
     if (ph == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
         Key *m = classes_cache[0];
-        if (!m || m->deleted) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
+        if (!m || m->deleted || m->raw_len) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
         Key *u = (classes_cache[1] && !classes_cache[1]->deleted) ? classes_cache[1]
                                                                   : walk(reg.current_user, u"Software\\Classes", false);
+        if (u && u->raw_len) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
         if (view) *view = NATIVE_VIEW;
         if (cr) { cr->on = true; cr->user = u; cr->mach = m; }
         return u ? u : m;
     }
     if (ph == HKEY_CURRENT_CONFIG && !(overrides[5] && !overrides[5]->deleted)) {
         Key *cc = walk(&reg.machine, u"System\\ControlSet001\\Hardware Profiles\\Current", false);
-        if (!cc) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
+        if (!cc || cc->raw_len) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
         if (view) *view = NATIVE_VIEW;
         return cc;
     }
-    if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; return r; }
+    if (Key *r = root_key(h)) {
+        if (r->raw_len) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
+        if (view) *view = NATIVE_VIEW;
+        return r;
+    }
     bool need_upgrade = false;
     Key *ret = nullptr;
     {
@@ -3783,13 +4248,18 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
                 } else {
                     if (k && k->deleted) k = nullptr;
                     if (m && m->deleted) m = nullptr;
-                    if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
-                    ret = k ? k : m;
+                    if ((k && k->raw_len) || (m && m->raw_len)) {
+                        need_upgrade = true;
+                    } else {
+                        if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
+                        ret = k ? k : m;
+                    }
                 }
             } else {
                 if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
                 if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
-                ret = k;
+                if (k->raw_len) need_upgrade = true;
+                else ret = k;
             }
         }
     }
@@ -3800,12 +4270,13 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
     return ret;
 }
 
-HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
+HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already_ref = false)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
-    if (!o) return nullptr;   /* out of memory: the caller's ERROR_NO_SYSTEM_RESOURCES, as a full handle table */
+    if (!o) { if (already_ref) key_unref_deferred(k); return nullptr; }   /* out of memory: the caller's ERROR_NO_SYSTEM_RESOURCES, as a full handle table */
     o->u.key.node = k;
     o->u.key.view = view;
+    if (k) { if (!already_ref) key_ref(k); o->u.key.watched = true; }
     if (__builtin_expect(__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE), 0) && k) {
         Key *top = k;
         while (top->parent) top = top->parent;
@@ -3819,22 +4290,24 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
             }
         }
     }
+    if (k && k->mounted) mount_handle_acquire(o, k);
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) tt_object_release(o);   /* a full handle table: nullptr, the caller's ERROR_NO_SYSTEM_RESOURCES (Windows: STATUS_INSUFFICIENT_RESOURCES; bug: leaked, success with no handle) */
     return h;
 }
 /* a key opened through HKEY_CLASSES_ROOT: its value has bit 1 set ((h & 3) == 2, Windows; Wine's
  * test_classesroot_mask), the tag bits every handle lookup ignores */
-HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0, uint32_t kb = key_births)
+HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0, uint32_t kb = key_births, bool already_ref = false)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
-    if (!o) return nullptr;   /* (as new_handle) */
+    if (!o) { if (already_ref) { key_unref_deferred(user); key_unref_deferred(mach); } return nullptr; }   /* (as new_handle) */
     o->u.key.node = user;
     o->u.key.mnode = mach;
     o->u.key.view = view;
     o->u.key.cr = true;
     o->u.key.cr_user = user != nullptr;   /* the half it is opened on: the user's when it has one */
     o->u.key.cr_gen = kb;
+    if (user || mach) { if (!already_ref) { key_ref(user); key_ref(mach); } o->u.key.watched = true; }
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) tt_object_release(o);
     return h ? (HANDLE)((uintptr_t)h | 2) : h;
@@ -4410,6 +4883,7 @@ static Key *const FOUND_UNSET = (Key *)(uintptr_t)1;
 void make_top()
 {
     top_key.name = u"REGISTRY";
+    top_key.refs = 1;
     top_key.children.set(u"machine", &reg.machine);
     top_key.children.set(u"user", &reg.users);
 }
@@ -4660,8 +5134,9 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (!*sub && !create) {
             if (LONG e = grant(p, false, &g)) { *out = nullptr; return e; }
             uint32_t kb = key_births;
-            if (mounts.empty()) l.unlock();
-            *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g, kb) : new_handle(p, view, g);
+            if (cr.on) { key_ref(cr.user); key_ref(cr.mach); } else key_ref(p);
+            if (mounts.empty() && !p->mounted) l.unlock();
+            *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g, kb, true) : new_handle(p, view, g, true);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
     }
@@ -4715,8 +5190,9 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             }
         }
     }
-    if (mounts.empty()) l.unlock();
-    *out = new_handle(k, view, g);
+    key_ref(k);
+    if (mounts.empty() && !k->mounted) l.unlock();
+    *out = new_handle(k, view, g, true);
     return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 bool is_performance(HANDLE h);
@@ -4850,6 +5326,8 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
  * key. A write (Txn held). */
 void merge_missing(Key *dst, const Key *src)
 {
+    ensure_values(src);
+    ensure_values(dst);
     for (const Value *v : in_order(src->values)) {
         u16 l = lower(v->name);
         if (!dst->values.count(l)) { record(OP_SET, dst, v); dst->values.set(l, *v); }
@@ -4877,6 +5355,8 @@ void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
             if (!d) { path.pop_back(); continue; }   /* past the depth limit */
             if (rel == 2 || inst == 2) {
                 /* a parent of a shared key or of Installer: its values, then its children one by one */
+                ensure_values(k);
+                ensure_values(d);
                 for (const Value *v : in_order(k->values)) {
                     u16 l = lower(v->name);
                     if (!d->values.count(l)) { record(OP_SET, d, v); d->values.set(l, *v); }
@@ -5058,7 +5538,8 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
             if (reg_needs_write_refresh()) { l.upgrade(); refresh_all(); }
             Key *k = nullptr; bool cr_unused = false;
             if (find_key(&reg.machine, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", 0, false, 0, &k, &cr_unused, false) == ERROR_SUCCESS && k) {
-                if (const Value *found = find_value(k, Cr{}, name)) {
+                if (__builtin_expect(k->raw_len != 0, 0)) { l.upgrade(); if (!k->deleted) ensure_values(k); }
+                if (!k->deleted) if (const Value *found = find_value(k, Cr{}, name)) {
                     const Value &v = *found;
                     if (ansi && is_string_type(v.type)) return copy_out(to_ansi(v.data), v.type, type, data, len, true);
                     return copy_out(v.data, v.type, type, data, len, ansi);
@@ -5255,6 +5736,16 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
                     }
                 } else {
                     if (LONG e = need(h, p, KEY_QUERY)) r = e;
+                }
+                if (!r) {
+                    if (__builtin_expect(target->raw_len || (target_cr.on && target_cr.mach && target_cr.mach->raw_len), 0)) {
+                        l.upgrade();
+                        if (target->deleted) { r = ERROR_KEY_DELETED; }
+                        else {
+                            ensure_values(target);
+                            if (target_cr.on && target_cr.mach && !target_cr.mach->deleted) ensure_values(target_cr.mach);
+                        }
+                    }
                 }
                 if (!r) {
                     const Value *found = find_value(target, target_cr, name);
@@ -5486,6 +5977,29 @@ bool hive_root(Key *k)
     const Mount *m = mount_of(k);
     return m && m->root == k;
 }
+/* TDR-7: built-in machine hive roots directly below HKLM (and HKLM\SOFTWARE\WOW6432Node, which 32-bit
+ * processes reach via HKLM\SOFTWARE); Windows keeps the root and leaves SOFTWARE/SYSTEM/SAM/SECURITY intact. */
+bool builtin_machine_hive(const Key *k, bool *empty_on_reg_del = nullptr)
+{
+    if (!k || !k->parent) return false;
+    LowerBuf l(k->name);
+    if (k->parent == &reg.machine) {
+        if (l.sv == u"hardware") { if (empty_on_reg_del) *empty_on_reg_del = true; return true; }
+        if (l.sv == u"software" || l.sv == u"system" || l.sv == u"sam" || l.sv == u"security") {
+            if (empty_on_reg_del) *empty_on_reg_del = false;
+            return true;
+        }
+        return false;
+    }
+    if (k->parent->parent == &reg.machine && l.sv == u"wow6432node") {
+        LowerBuf pl(k->parent->name);
+        if (pl.sv == u"software") {
+            if (empty_on_reg_del) *empty_on_reg_del = false;
+            return true;
+        }
+    }
+    return false;
+}
 bool guarded(Key *k) { return closed_child(k->parent, k) || is_builtin_user_hive(k) || hive_root(k); }
 bool stays(Key *k) { return guarded(k) || need_key(k, k->link ? DELETE_ : WALK_); }
 /* nothing below k (neither HKLM nor HKEY_USERS) refuses */
@@ -5579,11 +6093,25 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
     }
     /* nothing of it: the installer's rollback has not kept a hive. below_hive: one loaded from a file and named itself, not the user's
      * under its other names (bug: HKEY_USERS\<SID>_Classes emptied HKCU\Software\Classes) */
-    if (one && root && !(below_hive && hive_root(k) && !named_link(p, cr, open_view(sam, view), sub))) return ERROR_ACCESS_DENIED;
+    Key *nl = named_link(p, cr, open_view(sam, view), sub);
+    if (one && root && !(below_hive && hive_root(k) && !nl)) return ERROR_ACCESS_DENIED;
+    /* TDR-7: [-HKLM\SOFTWARE], \SYSTEM, \SAM, \SECURITY refuse and stay intact; [-HKLM\HARDWARE] and [-HKCU\Software\Classes]
+     * keep the hive root and empty subkeys and values (Win11 26100, RUN29 KK). */
+    bool empty_hive_root = false;
+    if (one && named) {
+        bool empty_all = false;
+        if (builtin_machine_hive(k, &empty_all)) {
+            if (!empty_all || !below_hive || nl) return ERROR_ACCESS_DENIED;
+            empty_hive_root = true;
+        } else if (k == classes_of(1, false) && !nl) {
+            empty_hive_root = true;
+        }
+    }
     if (!tree && (root || !k->children.empty())) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
     if (named && (!k->parent || is_builtin_user_hive(k))) return ERROR_ACCESS_DENIED;
     if (tm && t->hive == 0) t.reset();   /* the class is only the machine's: tm saves it (a nested Txn saves nothing) */
     Txn &w = t ? *t : *tm;
+    if (empty_hive_root) return clear_key(k, w);
     if (tree && (k->parent || some)) {
         Key *m = !one && cr.on && k->hive == 1 && k != classes_of(1) ? counterpart(k, 0) : nullptr;
         /* the machine's part is what the name asked for (or the handle) leads to there: with a link in either part that is another
@@ -5636,12 +6164,13 @@ namespace {
  * the call, with what came before it copied (Win11 26100, q1440.regdel.RegCopyTreeW.*) */
 Key *clone(const Key *src, LONG *stop = nullptr)
 {
+    ensure_values(src);
     Key *k = new Key;
     k->name = src->name; k->cls = src->cls; k->link = src->link; k->values.assign(src->values); k->write_time = src->write_time; k->vol = src->vol;
     for (auto &c : src->children) {
         if (stop && !*stop) *stop = c.second->link ? ERROR_INVALID_PARAMETER : need_key(c.second, KEY_QUERY | KEY_ENUM);
         if (stop && *stop) break;
-        Key *d = clone(c.second, stop); d->parent = k; k->children.set(c.first, d);
+        Key *d = clone(c.second, stop); set_parent(d, k); k->children.set(c.first, d);
     }
     return k;
 }
@@ -5674,6 +6203,8 @@ bool copy_into(Key *dst, const Key *src, bool vol, bool copy_sd = false)
         record(OP_SD, dst, &sv);
         notify(dst, NOTIFY_SECURITY);
     }
+    ensure_values(src);
+    ensure_values(dst);
     for (const Value *v : in_order(src->values)) {
         record(OP_SET, dst, v);
         dst->values.set(lower(v->name), *v);
@@ -5707,6 +6238,7 @@ void undo_from_files(Key *k)
 LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
 {
     if (LONG e = refused(k)) return e;
+    ensure_values(k);
     if (k == &reg.users || (k == &reg.machine && !test_hooks())) {
         for (auto it = k->children.begin(); it != k->children.end();)
             if (guarded(it->second)) ++it;
@@ -5772,6 +6304,7 @@ struct RegfAdapter {
         for (const auto &c : x->children) fn(c.second);
     }
     template <typename Fn> void for_each_value(const Key *x, Fn &&fn) const {
+        ensure_values(x);
         for (const Value *v : in_order(x->values)) fn(v->name, v->type, v->data.data(), v->data.size());
     }
 };
@@ -5892,7 +6425,14 @@ Mount *mount_of(Key *k)
     std::string file;
     Key *files = r->parent ? mount_files(false) : nullptr;
     if (!files || !get_sz(files, mount_name(r).c_str(), &file)) return nullptr;
-    mounts.erase(std::remove_if(mounts.begin(), mounts.end(), [](const Mount &m) { return m.root->deleted; }), mounts.end());
+    for (auto it = mounts.begin(); it != mounts.end();) {
+        if (it->root->deleted) {
+            if (it->file_lock_fd >= 0) close(it->file_lock_fd);
+            key_unref_deferred(it->root);
+            it = mounts.erase(it);
+        } else ++it;
+    }
+    key_ref(r);
     mounts.push_back({ r, file });
     return &mounts.back();
 }
@@ -5916,6 +6456,7 @@ int save_mounts(bool *saved)
         /* Keep tt_nosuspend >= 1 while dropping reg.lock so SuspendThread never parks a thread
          * holding h.ex_owner + flock(LOCK_EX). */
         tt_nosuspend_enter();
+        RegDropGuard dg;
         reg_unlock();
         int err = tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true) ? 0 : errno;
         FileId id = file_id(path);
@@ -5959,7 +6500,10 @@ void drain_app_unloads_locked()
             auto it = std::find_if(app_refs.begin(), app_refs.end(), [&](const AppRef &a) { return a.root == r && a.refs == 0; });
             if (it != app_refs.end()) {
                 app_refs.erase(it);
+                key_unref_wl_held(r);
                 todo.push_back(r);
+            } else {
+                key_unref_wl_held(r);
             }
         }
         pending_app_unloads.clear();
@@ -5970,9 +6514,13 @@ void drain_app_unloads_locked()
         size_t i = 0;
         while (i < mounts.size() && mounts[i].root != r) i++;
         if (i < mounts.size()) {
+            if (mounts[i].file_lock_fd >= 0) close(mounts[i].file_lock_fd);
+            Key *mr = mounts[i].root;
             mounts.erase(mounts.begin() + (long)i);
+            key_unref_deferred(mr);
             free_tree(r);
         }
+        key_unref_deferred(r);
     }
 }
 void drain_app_unloads(bool try_only)
@@ -6152,11 +6700,25 @@ bool in_use(const std::string &path, bool app)
     auto same = [&](const std::string &p) { const FileId o = file_id(p); return f.ino && o.ino == f.ino && o.dev == f.dev; };
     for (auto &m : mounts) if ((app ? m.mine : !m.root->parent) && !m.root->deleted && same(m.file)) return true;
     std::string p;
-    if (Key *files = mount_files(false))
-        for (auto &v : files->values) if ((!app || v.first.starts_with(u"user\\")) && get_sz(files, v.second.name.c_str(), &p) && same(p)) return true;
+    if (Key *files = mount_files(false)) {
+        ensure_values(files);
+        for (auto &v : files->values) {
+            if (v.first.starts_with(u"r\\")) continue;   /* RegReplaceKey marker */
+            if ((!app || v.first.starts_with(u"user\\")) && get_sz(files, v.second.name.c_str(), &p) && same(p)) return true;
+        }
+    }
     return false;
 }
-void forget_mount(Key *root) { mounts.erase(std::remove_if(mounts.begin(), mounts.end(), [&](const Mount &m) { return m.root == root; }), mounts.end()); }
+void forget_mount(Key *root)
+{
+    for (auto it = mounts.begin(); it != mounts.end();) {
+        if (it->root == root) {
+            if (it->file_lock_fd >= 0) close(it->file_lock_fd);
+            key_unref_deferred(it->root);
+            it = mounts.erase(it);
+        } else ++it;
+    }
+}
 /* nt: NtLoadKey, whose answer for a hive that is there already below HKLM is not recorded */
 LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = false)
 {
@@ -6184,6 +6746,15 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
         return a.ino && a.ino == b.ino && a.dev == b.dev && !(nt && parent != &reg.users) ? ERROR_SUCCESS : parent == &reg.users ? ERROR_ACCESS_DENIED : ERROR_ALREADY_EXISTS;
     }
     if (in_use(path, false)) return 32 /* ERROR_SHARING_VIOLATION */;
+    /* RG-4: check if another process holds this file open as an application hive (RegLoadAppKey) */
+    if (std::string lp = app_file_lock_path(path); !lp.empty()) {
+        int lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+        if (lfd >= 0) {
+            int busy = flock(lfd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+            close(lfd);
+            if (busy) return 32 /* ERROR_SHARING_VIOLATION */;
+        }
+    }
     /* read under the lock (bug: before it; a change another process saved to the file meanwhile was written over later) */
     FileId id = file_id(path);
     Key tree;
@@ -6198,6 +6769,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     if (there) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
     Key *root = walk(parent, sub, true, nullptr, true, true, true);
+    key_ref(root);
     mounts.push_back({ root, path, false, false, id, 0, true });
     copy_into(root, &tree, false, true);
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
@@ -6250,13 +6822,28 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
                 return ERROR_ACCESS_DENIED;
             }
         }
+        /* RG-4: refuse to unload while another process holds an open handle into this mounted hive */
+        if (std::string lp = mount_hold_lock_path(k); !lp.empty()) {
+            int lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+            if (lfd >= 0) {
+                bool held = flock(lfd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+                close(lfd);
+                if (held) {
+                    if (live_handle) *live_handle = true;
+                    return ERROR_ACCESS_DENIED;
+                }
+            }
+        }
         /* its file has every change already (save_mounts) */
         if (Key *parent = k->parent) {
             u16 name = lower(k->name);
             Key *files = mount_files(false);
-            std::optional<Value> file;
+            std::optional<Value> file, rep;
             Value gone; gone.name = mount_name(k);
+            Value rgone; rgone.name = u"R\\" + gone.name;
+            if (files) ensure_values(files);
             if (files && (file = files->values.take(lower(gone.name)))) record(OP_DELVAL, files, &gone);
+            if (files && (rep = files->values.take(lower(rgone.name)))) record(OP_DELVAL, files, &rgone);
             uint64_t was = parent->write_time;
             record(OP_DELKEY, k);
             if ((m = mount_of(k))) m->dirty = false;
@@ -6264,7 +6851,10 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
             if (LONG e = t.commit()) {
                 parent->children.put_back(name, k);
                 parent->write_time = was;
-                if (files) files->values.put_back(lower(gone.name), std::move(file));
+                if (files) {
+                    files->values.put_back(lower(gone.name), std::move(file));
+                    files->values.put_back(lower(rgone.name), std::move(rep));
+                }
                 return e;
             }
             notify(parent, NOTIFY_NAME);
@@ -6306,8 +6896,11 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
         *g |= KEY_TRACKED;
         return 0;
     };
+    const bool want_excl = (options & 1u /* REG_PROCESS_APPKEY */) != 0;
     for (auto &m : mounts) {
         if (m.app && !m.root->parent && m.file == path && !m.root->deleted) {
+            /* RG-4: REG_PROCESS_APPKEY refuses a second load (exclusive vs shared or exclusive vs exclusive) */
+            if (m.exclusive || want_excl) return 32 /* ERROR_SHARING_VIOLATION */;
             DWORD g = 0;
             if (LONG e = compute_grant(m.root, &g)) return e;
             *out = new_handle(m.root, view, g);
@@ -6315,6 +6908,17 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
         }
     }
     if (in_use(path, true)) return 32 /* ERROR_SHARING_VIOLATION */;
+    /* RG-4: cross-process exclusive/shared app hive flock (LOCK_EX for REG_PROCESS_APPKEY, LOCK_SH otherwise) */
+    int file_lfd = -1;
+    if (std::string lp = app_file_lock_path(path); !lp.empty()) {
+        file_lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+        if (file_lfd >= 0 && flock(file_lfd, (want_excl ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
+            int e = errno;
+            close(file_lfd);
+            file_lfd = -1;
+            if (e == EWOULDBLOCK) return 32 /* ERROR_SHARING_VIOLATION */;
+        }
+    }
     Key *root = new Key;
     root->name = u"AppKey";
     FileId id = file_id(path);
@@ -6322,18 +6926,20 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     LONG r = load_tree(path, root, &saw_sd, &saw_link);
     if (r == ERROR_FILE_NOT_FOUND) {   /* a new hive file */
         int e = reg.hv[0].lock_err;   /* (without the lock it could be another process's new file by now) */
-        if (e || (!save_tree(root, path, true) && (e = errno))) { delete root; return e == ENOENT || e == ENOTDIR ? ERROR_PATH_NOT_FOUND : save_error(e); }
+        if (e || (!save_tree(root, path, true) && (e = errno))) { if (file_lfd >= 0) close(file_lfd); delete root; return e == ENOENT || e == ENOTDIR ? ERROR_PATH_NOT_FOUND : save_error(e); }
         id = file_id(path);
         r = ERROR_SUCCESS;
     }
-    if (r) { destroy(root); return r; }
+    if (r) { if (file_lfd >= 0) close(file_lfd); destroy(root); return r; }
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     DWORD g = 0;
-    if (LONG e = compute_grant(root, &g)) { destroy(root); return e; }
-    mounts.push_back({ root, path, false, true, id });
+    if (LONG e = compute_grant(root, &g)) { if (file_lfd >= 0) close(file_lfd); destroy(root); return e; }
+    key_ref(root);
+    mounts.push_back({ root, path, false, true, id, 0, false, file_lfd, want_excl, false });
     {
         tt::ScopedLock wl(watches_lock);
+        key_ref(root);
         app_refs.push_back({ root, 0 });
         __atomic_store_n(&app_refs_n, (uint32_t)app_refs.size(), __ATOMIC_RELEASE);
     }
@@ -6341,12 +6947,18 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (!*out) {
         {
             tt::ScopedLock wl(watches_lock);
-            app_refs.erase(std::remove_if(app_refs.begin(), app_refs.end(), [&](const AppRef &a) { return a.root == root; }), app_refs.end());
-            pending_app_unloads.erase(std::remove(pending_app_unloads.begin(), pending_app_unloads.end(), root), pending_app_unloads.end());
+            for (auto it = app_refs.begin(); it != app_refs.end();) {
+                if (it->root == root) { key_unref_wl_held(it->root); it = app_refs.erase(it); } else ++it;
+            }
+            for (auto it = pending_app_unloads.begin(); it != pending_app_unloads.end();) {
+                if (*it == root) { key_unref_wl_held(*it); it = pending_app_unloads.erase(it); } else ++it;
+            }
             __atomic_store_n(&app_refs_n, (uint32_t)app_refs.size(), __ATOMIC_RELEASE);
             __atomic_store_n(&pending_app_n, (uint32_t)pending_app_unloads.size(), __ATOMIC_RELEASE);
         }
+        if (mounts.back().file_lock_fd >= 0) close(mounts.back().file_lock_fd);
         mounts.pop_back();
+        key_unref_deferred(root);
         destroy(root);
         return ERROR_NO_SYSTEM_RESOURCES;
     }
@@ -6373,6 +6985,9 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     if (k->deleted) return ERROR_KEY_DELETED;
     Mount *m = mount_of(k);
     if (!m || m->root != k) return ERROR_INVALID_PARAMETER;   /* only loaded hives are backed by a file of their own */
+    /* RG-4: a second RegReplaceKey on the same loaded hive returns ERROR_ACCESS_DENIED (Win11 26100, RUN9 Q88) */
+    Key *files_ro = k->parent ? mount_files(false) : nullptr;
+    if (m->replaced || (files_ro && has(files_ro, (u"R\\" + mount_name(k)).c_str()))) return ERROR_ACCESS_DENIED;
     /* the current file (every change is in it) becomes oldfile, and the loaded hive goes on in it; newfile is what the key
      * holds when it is loaded next (bug: a later change, or the unload, wrote the old hive over the new file) */
     std::string mfile = m->file;
@@ -6384,14 +6999,22 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     if (rename(np.c_str(), mfile.c_str())) { r = tt_errno_to_win(errno); back(); return r; }
     Key *files = k->parent ? mount_files(true) : nullptr;
     std::optional<Value> was;
-    if (files) { was = files->values.take(lower(mount_name(k))); set_sz(files, mount_name(k).c_str(), op); }
+    if (files) {
+        ensure_values(files);
+        was = files->values.take(lower(mount_name(k)));
+        set_sz(files, mount_name(k).c_str(), op);
+        set_dword(files, (u"R\\" + mount_name(k)).c_str(), 1);
+    }
     if ((r = t.commit())) {
-        if (files) files->values.put_back(lower(mount_name(k)), std::move(was));
+        if (files) {
+            files->values.put_back(lower(mount_name(k)), std::move(was));
+            files->values.erase(lower(u"R\\" + mount_name(k)));
+        }
         if (rename(mfile.c_str(), np.c_str())) tt_log("registry: %s is now %s: %s\n", np.c_str(), mfile.c_str(), strerror(errno));
         back();
         return r;
     }
-    if ((m = mount_of(k))) m->file = op;
+    if ((m = mount_of(k))) { m->file = op; m->replaced = true; }
     return ERROR_SUCCESS;
 }
 
@@ -6497,6 +7120,7 @@ bool tt_reg_skeleton_check(void (*report)(const tt_skel_entry &e, int state, con
         Key *k = skeleton_key(e, false);
         if (!k) { report(e, TT_SKEL_MISSING, ""); continue; }
         if (e.kind == TT_SKEL_KEY) { report(e, TT_SKEL_OK, ""); continue; }
+        ensure_values(k);
         auto it = k->values.find(lower(utf16(e.name)));
         if (it == k->values.end()) { report(e, TT_SKEL_MISSING, ""); continue; }
         const Value &v = it->second;
@@ -6540,6 +7164,7 @@ bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::str
     refresh_all();
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
     if (!k) return false;
+    ensure_values(k);
     auto it = k->values.find(lower(name));
     if (it == k->values.end() || it->second.type != 3 /* REG_BINARY */) return false;
     out->assign((const char *)it->second.data.data(), it->second.data.size());
@@ -6552,6 +7177,7 @@ bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const vo
     Txn t(0);
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), data != nullptr);
     if (!k) return !data;   /* nothing to delete */
+    ensure_values(k);
     u16 ln = lower(name);
     std::optional<Value> old = k->values.take(ln);
     Value gone; gone.name = name;
@@ -6569,6 +7195,7 @@ void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix
     Txn t(0);
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
     if (!k) return;
+    ensure_values(k);
     u16 end = lower(suffix);
     std::vector<u16> names;
     for (auto &v : k->values)
@@ -6840,6 +7467,7 @@ bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view)
  * The caller checked SeBackupPrivilege; both handles need KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS and must be different keys */
 static Key *clone_persistent(const Key *src)
 {
+    ensure_values(src);
     Key *k = new Key;
     k->name = src->name;
     k->cls = src->cls; k->link = src->link;
@@ -6849,7 +7477,7 @@ static Key *clone_persistent(const Key *src)
         for (auto &c : src->children) {
             if (c.second->vol) continue;
             Key *d = clone_persistent(c.second);
-            d->parent = k;
+            set_parent(d, k);
             k->children.set(c.first, d);
         }
     }
@@ -6858,6 +7486,8 @@ static Key *clone_persistent(const Key *src)
 static void overlay_persistent(Key *dst, const Key *src)
 {
     if (src->vol) return;
+    ensure_values(src);
+    ensure_values(dst);
     for (const Value *v : in_order(src->values)) dst->values.set(lower(v->name), *v);
     if (src->write_time > dst->write_time) dst->write_time = src->write_time;
     for (auto &c : src->children) {
@@ -6987,6 +7617,7 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
 {
     struct ent { int n; std::string key; uint32_t arrival; };
     auto read = [](Key *k, std::vector<ent> &es) {
+        ensure_values(k);
         es.clear();
         static const u16 pre = u"disk.";
         for (auto &v : k->values) {
@@ -7051,6 +7682,7 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
     touch(k);
     std::sort(kept.begin(), kept.end(), [](const ent &a, const ent &b) { return a.n < b.n; });
     std::vector<u16> stale;   /* the visible key: "0".."Count-1", Count, NextInstance only (also an older build's values) */
+    ensure_values(vis);
     for (auto &v : vis->values) {
         const u16 &n = v.first;
         bool idx = !n.empty() && n.size() <= 3 && (n == u"0" || n[0] != u'0');
@@ -7089,25 +7721,156 @@ static bool own_format(int hive)
     if (FILE *f = open_read(hive_path(hive))) { if (!fgets(head, sizeof head, f)) *head = 0; fclose(f); }
     return !strcmp(head, "TITANIA REGISTRY 1");
 }
-/* at exit: fold this process's WAL changes (or an oversized WAL) into the snapshot so hive files alone
- * describe the registry for external tools (Lutris, vcredist checks), without a read-only helper
- * forcing compaction on live writers */
+/* at exit: fold this process's WAL changes (or an oversized WAL) into the snapshot when this is the
+ * last user process in the prefix (or the log is full/foreign), avoiding a full hive rewrite+fsync
+ * on every intermediate child process exit (REGSP-1) while keeping system.reg/user.reg complete once
+ * the prefix goes idle for external tools (Lutris, shell tests). */
 void tt_registry_save(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     RegLock l;
+    bool need_compact[2] = {}, urgent[2] = {};
     for (int h = 0; h < 2; h++) {
         /* what is not for the snapshot stays in the log, but every start replays it: not more than 64 KB */
-        const bool foreign = reg.hv[h].logged && !own_format(h), wrote = reg.hv[h].wrote || foreign || (reg.hv[h].logged && reg.hv[h].log_off - reg.hv[h].base >= 65536);
-        if (!wrote && reg.hv[h].log_off < COMPACT_AT) continue;
+        const bool foreign = reg.hv[h].logged && !own_format(h);
+        const bool big_log = reg.hv[h].log_off >= COMPACT_AT || (reg.hv[h].logged && reg.hv[h].log_off - reg.hv[h].base >= 65536);
+        const bool wrote = reg.hv[h].wrote || foreign || big_log;
+        if (!wrote) continue;
         /* epoch skip: another process compacted after this one's last append (a new log, not yet large), so this
          * process's changes are in that snapshot already: no rewrite, no reload in the other processes */
         struct stat st;
-        if (wrote && !stat(log_path(h).c_str(), &st) && st.st_size < COMPACT_AT &&
+        if (!big_log && !foreign && !stat(log_path(h).c_str(), &st) && st.st_size < COMPACT_AT &&
             (st.st_ino != reg.hv[h].wrote_ino || st.st_dev != reg.hv[h].wrote_dev)) continue;
-        Txn t(h);
-        if (log_has_changes(h) || (foreign && !own_format(h))) compact(h);   /* (another process may have brought it back meanwhile) */
+        need_compact[h] = true;
+        /* Defer non-urgent full hive rewrite+fsync for HKLM (system.reg, ~300 KB) until the last user
+         * process exits; HKCU (user.reg, ~8 KB) still compacts on exit so live external tools (Lutris)
+         * and tests observing user.reg between child runs see updates immediately. */
+        bool ext_mod = false;
+        if (h == 0 && reg.gen) {
+            uint64_t expected = __atomic_load_n(&reg.gen[9 + h], __ATOMIC_ACQUIRE);
+            if (expected && stamp(file_id(hive_path(h))) != expected) ext_mod = true;
+        }
+        urgent[h] = (h == 1) || foreign || big_log || ext_mod;
+        if (h == 0 && reg.gen) __atomic_store_n(&reg.gen[11], 1, __ATOMIC_SEQ_CST);
     }
+    bool last_proc = true;
+    if (reg.gen && reg.gen_fd >= 0) {
+        /* Dekker order: store deferred flag above, release LOCK_SH, then load deferred flag & try LOCK_EX|LOCK_NB. */
+        flock(reg.gen_fd, LOCK_UN);
+        bool any_deferred = need_compact[0] || __atomic_load_n(&reg.gen[11], __ATOMIC_SEQ_CST) != 0;
+        if (any_deferred) {
+            int err = 0;
+            while (flock(reg.gen_fd, LOCK_EX | LOCK_NB) != 0) {
+                if (errno == EINTR) continue;
+                err = errno;
+                break;
+            }
+            if (err == EWOULDBLOCK) {
+                last_proc = false;
+            } else {
+                if (__atomic_exchange_n(&reg.gen[11], 0, __ATOMIC_SEQ_CST)) need_compact[0] = true;
+                if (!err) flock(reg.gen_fd, LOCK_UN);
+            }
+        }
+        close(reg.gen_fd);
+        reg.gen_fd = -1;
+    }
+    for (int h = 0; h < 2; h++) {
+        if (!need_compact[h] || (!last_proc && !urgent[h])) continue;
+        const bool foreign = reg.hv[h].logged && !own_format(h);
+        Txn t(h);
+        if (log_has_changes(h) || (foreign && !own_format(h))) {
+            if (!compact(h) && h == 0 && reg.gen) __atomic_store_n(&reg.gen[11], 1, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+/* REGSP-1: HKLM query view for redist.cpp (live registry when prefix == tt_prefix, else system.reg + active log) */
+struct tt_reg_hklm_snap {
+    bool live = false;
+    Key root;
+};
+static Key *hklm_snap_walk(tt_reg_hklm_snap *s, const std::string &key)
+{
+    if (!s) return nullptr;
+    u16 w = utf16(key);
+    if (!s->live) return walk(&s->root, w.c_str(), false);
+    return walk(&reg.machine, w.c_str(), false);
+}
+tt_reg_hklm_snap *tt_reg_hklm_open(const std::string &prefix)
+{
+    auto *s = new tt_reg_hklm_snap;
+    if (tt_prefix && *tt_prefix && prefix == tt_prefix && __atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) {
+        s->live = true;
+        return s;
+    }
+    /* Offline prefix (or before ensure_loaded): read system.reg + active system.reg.log / .new */
+    int err = 0;
+    uint64_t epoch = 0;
+    std::string sp = prefix + "/system.reg";
+    if (FILE *f = open_read(sp)) epoch = load_text(&s->root, f, false, nullptr, nullptr, &err, true);
+    else if (errno != ENOENT) err = errno;
+    if (!err) {
+        std::string lp = sp + ".log", body;
+        LogFile lf;
+        bool header = false, boot = false;
+        int lerr = read_log(lp, lf, body, &header, &boot);
+        if (!lerr && (!header || lf.epoch != epoch)) {
+            LogFile nf; std::string nbody; bool nboot = false;
+            if (!read_log(lp + ".new", nf, nbody, &header, &nboot) && header && nf.epoch == epoch) {
+                std::swap(lf, nf); body.swap(nbody); boot = nboot;
+            }
+            if (nf.fd >= 0) close(nf.fd);
+        }
+        if (lf.fd >= 0) close(lf.fd);
+        if (!lerr && header && lf.epoch == epoch) {
+            size_t head = body.find('\n');
+            if (head != std::string::npos) apply_records(&s->root, body.data() + head + 1, body.size() - (head + 1), false);
+            if (!boot && reg.boot_id[0]) prune_volatile(&s->root);
+        }
+    }
+    return s;
+}
+void tt_reg_hklm_close(tt_reg_hklm_snap *s)
+{
+    if (!s) return;
+    if (!s->live) destroy_children(&s->root);
+    delete s;
+}
+bool tt_reg_hklm_has_key(tt_reg_hklm_snap *s, const std::string &key)
+{
+    if (!s) return false;
+    if (s->live) {
+        RegLock l;
+        refresh(0);
+        return hklm_snap_walk(s, key) != nullptr;
+    }
+    return hklm_snap_walk(s, key) != nullptr;
+}
+std::string tt_reg_hklm_installed(tt_reg_hklm_snap *s, const std::string &key, const char *flag)
+{
+    if (!s || !flag) return "";
+    auto query = [&]() -> std::string {
+        Key *k = hklm_snap_walk(s, key);
+        if (!k) return "";
+        uint32_t v = 0;
+        if (!get_dword(k, utf16(flag).c_str(), &v) || v != 1) return "";
+        std::string ver;
+        return get_sz(k, u"Version", &ver) && !ver.empty() ? ver : "0";
+    };
+    if (s->live) { RegLock l; refresh(0); return query(); }
+    return query();
+}
+std::string tt_reg_hklm_string(tt_reg_hklm_snap *s, const std::string &key, const char *name)
+{
+    if (!s || !name) return "";
+    auto query = [&]() -> std::string {
+        Key *k = hklm_snap_walk(s, key);
+        std::string out;
+        return k && get_sz(k, utf16(name).c_str(), &out) ? out : "";
+    };
+    if (s->live) { RegLock l; refresh(0); return query(); }
+    return query();
 }
 
 /* A drive's MountedDevices entry, created at most once across processes (src/fingerprint.cpp volume_guid): under the
@@ -7123,6 +7886,7 @@ std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
     Txn t(0);
     Key *md = walk(&reg.machine, u"SYSTEM\\MountedDevices", true);
     if (!md || md->deleted) return "";
+    ensure_values(md);
     u16 dos = u"\\DosDevices\\"; dos += (char16_t)letter; dos += u':';
     auto have = md->values.find(lower(dos));
     if (have == md->values.end()) {
@@ -7335,7 +8099,10 @@ static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
         overrides[v - 0x80000000u] = saved;
         if (!to) return ERROR_INVALID_HANDLE;
     }
+    Key *old = overrides[v - 0x80000000u];
+    key_ref(to);
     overrides[v - 0x80000000u] = to;
+    key_unref_deferred(old);
     __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);   /* other keys behind the same names */
     return ERROR_SUCCESS;
 }
@@ -7439,6 +8206,8 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     if (cr.on && key->hive == 1) { tm.emplace(0); cr_recheck(cr, 0); }
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
+    ensure_values(key);
+    if (tm && cr.mach) ensure_values(cr.mach);
     Value gone; gone.name = sn.s ? name_of(sn.s) : u16();
     const u16 ln = lower(gone.name);
     /* HKEY_CLASSES_ROOT: the machine's value when the user has none of that name (Win11 26100, q1440.hkcr.*_m0.both) */
@@ -7595,7 +8364,7 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     if (o) {
         if (!(o->u.key.notify & 0x80u)) {
             o->u.key.watched = true;
-            o->u.key.notify = (uint8_t)((o->u.key.notify & 0x40u) | 0x80u | (filter & 0xFu) | (subtree ? 0x10u : 0u));
+            o->u.key.notify = (uint8_t)((o->u.key.notify & 0x60u) | 0x80u | (filter & 0xFu) | (subtree ? 0x10u : 0u));
         }
         filter = o->u.key.notify & 0xF; subtree = o->u.key.notify & 0x10;
     }
@@ -7603,24 +8372,27 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     if (done.io) { const ULONG_PTR pending[2] = { 0x103 /* STATUS_PENDING */, 0 }; copy_user(done.io, pending, sizeof pending); }
     if (thread) thread->reg_watches = 1;
     {
+        Key *wkey2 = second ? second : cr.on && cr.mach != key ? cr.mach : nullptr;
+        key_ref(key); key_ref(wkey2);
         tt::ScopedLock wl(watches_lock);
-        watches.push_back({ key, second ? second : cr.on && cr.mach != key ? cr.mach : nullptr, subtree != FALSE, filter & 0xF, ev ? ev.release() : nullptr,
+        watches.push_back({ key, wkey2, subtree != FALSE, filter & 0xF, ev ? ev.release() : nullptr,
                             cr.on && !second, key_births, o.get(), thread, done });
         __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
     }
     start_watcher();
     return ERROR_SUCCESS;
 }
-/* object_destroy (sync.cpp): a watched or app-hive key's last handle closed */
+/* object_destroy (sync.cpp): a watched, mounted, app-hive, or refcounted key's last handle closed */
 void tt_reg_key_closed(tt_object *o)
 {
     bool need_drain = false;
-    if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE) || (o->u.key.notify & 0x40u)) {
+    if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE) || (o->u.key.notify & 0x60u)) {
         tt::ScopedLock wl(watches_lock);
         for (size_t i = 0; i < watches.size();) {
             if (watches[i].handle == o) {
                 Watch fired = watches[i];
                 watches.erase(watches.begin() + (long)i);
+                key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
                 fire_watch(fired, NOTIFY_CLEANUP);
             } else i++;
         }
@@ -7631,6 +8403,7 @@ void tt_reg_key_closed(tt_object *o)
             for (auto &a : app_refs) {
                 if (a.root == top) {
                     if (a.refs > 0 && --a.refs == 0) {
+                        key_ref(top);
                         pending_app_unloads.push_back(top);
                         __atomic_store_n(&pending_app_n, (uint32_t)pending_app_unloads.size(), __ATOMIC_RELEASE);
                         need_drain = true;
@@ -7639,7 +8412,24 @@ void tt_reg_key_closed(tt_object *o)
                 }
             }
         }
+        if ((o->u.key.notify & 0x20u) && o->u.key.node) {
+            Key *top = (Key *)o->u.key.node;
+            while (top->parent && top->parent->mounted) top = top->parent;
+            for (size_t i = 0; i < mount_hrefs.size(); i++) {
+                if (mount_hrefs[i].root == top) {
+                    if (mount_hrefs[i].refs > 0 && --mount_hrefs[i].refs == 0) {
+                        if (mount_hrefs[i].lock_fd >= 0) { flock(mount_hrefs[i].lock_fd, LOCK_UN); close(mount_hrefs[i].lock_fd); }
+                        Key *mr = mount_hrefs[i].root;
+                        mount_hrefs.erase(mount_hrefs.begin() + (long)i);
+                        key_unref_wl_held(mr);
+                    }
+                    break;
+                }
+            }
+        }
     }
+    key_unref_deferred((Key *)o->u.key.node);
+    if (o->u.key.cr) key_unref_deferred((Key *)o->u.key.mnode);
     if (need_drain) drain_app_unloads(true);
 }
 static bool on_thread_stack(tt_thread *t, const void *p, size_t n)   /* (before its stack is freed: thread_let_go) */
@@ -7668,6 +8458,7 @@ void tt_reg_thread_exit(tt_thread *t)
             if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
             Watch fired = watches[i];
             watches.erase(watches.begin() + (long)i);
+            key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
             fire_watch(fired, NOTIFY_CLEANUP);
         } else i++;
     __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
