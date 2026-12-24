@@ -12,7 +12,9 @@
 #include "util/fd_sync.h"
 #include "util/file_stamp.h"
 #include "util/filetime.h"
+#include "util/fnv1a.h"
 #include "util/guest_probe.h"
+#include "util/host_clock.h"
 #include "util/host_move.h"
 #include "util/host_stat.h"
 #include "util/mb_tail.h"
@@ -618,6 +620,8 @@ DWORD tt_file_anew(HANDLE h, DWORD *attrs)
         tt_dos_attrib_get(o->u.file.fd, &d);   /* the creation date a program has set stays */
         d.attrs = *attrs;
         tt_dos_attrib_set(o->u.file.fd, d);
+        extern void tt_dir_mark_dosattrib_fd(int fd);
+        tt_dir_mark_dosattrib_fd(o->u.file.fd);
         return 0;
     }
     uint64_t created;
@@ -626,8 +630,8 @@ DWORD tt_file_anew(HANDLE h, DWORD *attrs)
     *attrs = a;
     return !st.st_size ? 0 : tt_vm_file_is_mapped(st.st_dev, st.st_ino) ? 1224 /* ERROR_USER_MAPPED_FILE */ : tt_share_cut(o->u.file.fd, st, -1);
 }
-/* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
- * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
+/* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL, or ERROR_INVALID_OWNER for a foreign owner):
+ * 1: empty SACL (existing opens, new fails 1314); 2: real/NULL SACL (existing refused too); 3: foreign owner (existing opens, new fails 1307).
  * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants
  * attrs: CreateFile itself, whose attributes count for a file that is there too (attrs_of_new_contents)
  * again: how often this call has already seen the name come or go between its look and the open */
@@ -652,8 +656,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     const bool no_new = refused && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING;
     auto not_made = [&](const char *path) {
         DWORD e = tt_path_error(path, ENOENT);
-        if (no_new && e == ERROR_FILE_NOT_FOUND) set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061);
-        else set_file_win_err(e);
+        if (no_new && e == ERROR_FILE_NOT_FOUND) {
+            const DWORD re = refused == 3 ? 1307 /* ERROR_INVALID_OWNER */ : 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+            set_file_err(re, tt_sa_status(re, (NTSTATUS)0xC0000061));
+        } else set_file_win_err(e);
         return INVALID_HANDLE_VALUE;
     };
     if (share & ~7u) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
@@ -1201,6 +1207,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         bool is_dotfile = bn[0] == '.' && strcmp(bn, ".") != 0 && strcmp(bn, "..") != 0;
         if (dos || (is_dotfile && (flags & 0x80u /* FILE_ATTRIBUTE_NORMAL */))) {
             tt_dos_attrib_set(fd, { dos });
+            extern void tt_dir_mark_dosattrib(const char *path);
+            tt_dir_mark_dosattrib(up);
         }
         if (is_ads) {   /* ours (tt_ads_sidecar_ours); a rename or delete of the file takes it along */
             tt_set_mark(fd, "user.titania.ads");
@@ -1249,7 +1257,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.delete_on_close = false;
         tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
-    if (dos) tt_dos_attrib_set(fd, { dos, created });   /* (before the mode: user.* attributes need write permission) */
+    if (dos) {
+        tt_dos_attrib_set(fd, { dos, created });   /* (before the mode: user.* attributes need write permission) */
+        extern void tt_dir_mark_dosattrib(const char *path);
+        tt_dir_mark_dosattrib(up);
+    }
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) { fchmod(fd, 0444); tt_readonly_attr(fd, true); }
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
     return h;
@@ -1349,8 +1361,8 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
     const int err = errno;   /* the program's too: an open that succeeds leaves it (bug: ENODATA of the attributes a file does not have) */
     if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
         if (DWORD e = tt_sa_check(sa)) {
-            if (e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
-            refused = tt_sa_refuses_new(e, sa) ? 1 : 2;
+            if (e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && e != 1307 /* ERROR_INVALID_OWNER */) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+            refused = tt_sa_refuses_new(e, sa) ? (e == 1307 ? 3 : 1) : 2;
         }
     }
     /* (NtCreateFile comes with strict_trunc false: nothing of it is recorded) */
@@ -2126,10 +2138,10 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         file_handle(h);   /* the error */
         return FALSE;
     }
+    if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     /* bad or partially unreadable buffer: ERROR_INVALID_USER_BUFFER at once (as NtWriteFile's STATUS_INVALID_USER_BUFFER); a named
      * pipe ERROR_NOACCESS (sweep411 q1440.sync.WriteFile.output_buffer_unreadable, q1440.over.*) */
     if (__builtin_expect(n && (!buf || !tt_mem_readable(buf, n)), 0)) { file_ov_submit(o.get(), ov); if (written) *written = 0; set_file_win_err(o->u.file.pipe ? 998 /* ERROR_NOACCESS */ : 1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
-    if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     if (o->u.file.disk) { tt_ov_submit(ov); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov,
                               void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
@@ -2240,7 +2252,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     if (!ov || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = file_handle(h);
     if (!o) return FALSE;
-    if (n && (!b || !(write ? tt_mem_readable(b, n) : tt_mem_writable(b, n)))) { tt_set_last_error(write ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
+    if (n && (!b || !(write ? tt_mem_readable(b, n) : tt_mem_writable(b, n)))) { tt_set_last_error(write && !o->u.file.pipe && !o->u.file.hid ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
     int fd = o->u.file.fd;
     if (o->u.file.pipe) {
         extern BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ov, io_completion_t cb, bool write);
@@ -2766,7 +2778,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))
 
 
-static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
+static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32 = false)
 {
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -2789,6 +2801,7 @@ static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG di
         target = sc->stdi.EndOfFile + dist;
     }
     if (target < 0) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
+    if (limit32 && (ULONGLONG)target > 0xFFFFFFFFULL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!(method == 1 && dist == 0)) {
         sc->pos = target;
         NTSTATUS st = tt_hooked_nt(sif, h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
@@ -2797,18 +2810,57 @@ static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG di
     if (newpos) *newpos = target;
     return TRUE;
 }
-static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
+static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32 = false)
 {
     static void *s_qif, *s_sif;
     if (tt_ntdll_hooked(&s_sif, "NtSetInformationFile") || tt_ntdll_hooked(&s_qif, "NtQueryInformationFile"))
-        return set_fp_via_nt(h, dist, newpos, method);
+        return set_fp_via_nt(h, dist, newpos, method, limit32);
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir) {
         extern bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *newpos);
-        if (!tt_reparse_link_seek(o.get(), dist, method, newpos)) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
+        LONGLONG old_p = 0, np = 0;
+        if (limit32) tt_reparse_link_seek(o.get(), 0, 1, &old_p);
+        if (!tt_reparse_link_seek(o.get(), dist, method, &np)) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
+        if (limit32 && (ULONGLONG)np > 0xFFFFFFFFULL) {
+            tt_reparse_link_seek(o.get(), old_p, 0, nullptr);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (newpos) *newpos = np;
+        return TRUE;
+    }
+    /* W19-187 (RUN25 HQ.1): SetFilePointer without high-part refuses resulting positions >= 4 GB with 87, leaving pos unchanged. */
+    if (limit32 && method != 0) {
+        if (method == 1) {
+            off_t cur = lseek(fd, 0, SEEK_CUR);
+            if (cur < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+            int64_t tgt;
+            if (__builtin_add_overflow((int64_t)cur, (int64_t)dist, &tgt) || tgt < 0) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
+            if ((uint64_t)tgt > 0xFFFFFFFFULL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (dist == 0) { if (newpos) *newpos = cur; return TRUE; }
+            off_t r = lseek(fd, (off_t)tgt, SEEK_SET);
+            if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
+            if (newpos) *newpos = r;
+            return TRUE;
+        }
+        struct stat st;
+        if (!fstat(fd, &st) && S_ISREG(st.st_mode)) {
+            int64_t tgt;
+            if (__builtin_add_overflow((int64_t)st.st_size, (int64_t)dist, &tgt) || tgt < 0) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
+            if ((uint64_t)tgt > 0xFFFFFFFFULL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            off_t r = lseek(fd, (off_t)tgt, SEEK_SET);
+            if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
+            if (newpos) *newpos = r;
+            return TRUE;
+        }
+        off_t old = lseek(fd, 0, SEEK_CUR);
+        off_t r = lseek(fd, dist, SEEK_END);
+        if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
+        if ((uint64_t)r > 0xFFFFFFFFULL) { if (old >= 0) lseek(fd, old, SEEK_SET); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (newpos) *newpos = r;
         return TRUE;
     }
     off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
@@ -2827,7 +2879,7 @@ static WINAPI DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
         return 0xFFFFFFFF;
     }
     LONGLONG d = hi ? ((LONGLONG)*hi << 32) | (DWORD)lo : lo, np;
-    if (!file_set_pointer_ex(h, d, &np, method)) return 0xFFFFFFFF;
+    if (!file_set_pointer_ex(h, d, &np, method, !hi)) return 0xFFFFFFFF;
     if (hi) *hi = (LONG)(np >> 32);
     if ((DWORD)np == 0xFFFFFFFF) tt_set_last_error(0);   /* tells a valid INVALID_SET_FILE_POINTER apart; else GLE stays */
     return (DWORD)np;
@@ -3273,7 +3325,76 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_bt
  * "0x%x", where Wine and Samba keep them, so prefixes stay interchangeable (util/dos_attrib.h) */
 const DWORD tt_file::DOSATTRIB_STORED = 0x2 /* HIDDEN */ | 0x4 /* SYSTEM */ | 0x20 /* ARCHIVE */ | 0x100 /* TEMPORARY */ |
                                       0x1000 /* OFFLINE */ | 0x2000 /* NOT_CONTENT_INDEXED */;
-static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, tt_btime *birth)
+/* FSR-5: on SMB/NFS a per-entry getxattr(user.DOSATTRIB) during directory listings triggers one server round-trip
+ * per file. Mark the parent folder with user.titania.dosattrs whenever Titania stores user.DOSATTRIB on a network FS,
+ * and check that mark once per listing (and skip on FAT32/exFAT or after ENOTSUP). Local FS with xattrs stay unchanged. */
+static constexpr const char *TT_DIR_DOSATTRS_XATTR = "user.titania.dosattrs";
+static uint64_t g_dosattrs_mark_gen = 1;
+static pthread_mutex_t g_dosattrs_mark_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<uint64_t> *g_dosattrs_marked_dirs;
+static inline bool is_net_fs_type(unsigned long t)
+{
+    return t == 0xFE534D42u /* SMB2 */ || t == 0xFF534D42u /* CIFS */ || t == 0x517Bu /* SMB */ || t == 0x6969u /* NFS */;
+}
+static inline bool is_no_xattr_fs_type(unsigned long t)
+{
+    return t == 0x4d44u /* MSDOS/FAT32 */ || t == 0x2011BAB0u /* EXFAT */;
+}
+static void mark_parent_net_dir(const char *path)
+{
+    if (!path || !*path) return;
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+    const char *sl = (const char *)memrchr(path, '/', len);
+    if (!sl) return;
+    std::string par(path, sl == path ? 1u : (size_t)(sl - path));
+    struct stat pst;
+    if (!stat(par.c_str(), &pst)) {
+        const uint64_t k[2] = { (uint64_t)pst.st_dev, (uint64_t)pst.st_ino };
+        const uint64_t h = tt_fnv1a_64(k, sizeof k);
+        tt::ScopedLock lk(g_dosattrs_mark_lock);
+        if (!g_dosattrs_marked_dirs) g_dosattrs_marked_dirs = new (std::nothrow) std::unordered_set<uint64_t>();
+        if (g_dosattrs_marked_dirs && g_dosattrs_marked_dirs->count(h)) return;
+        if (g_dosattrs_marked_dirs && g_dosattrs_marked_dirs->size() >= 4096) g_dosattrs_marked_dirs->clear();
+        if (g_dosattrs_marked_dirs) g_dosattrs_marked_dirs->insert(h);
+    }
+    setxattr(par.c_str(), TT_DIR_DOSATTRS_XATTR, "1", 1, 0);
+    __atomic_add_fetch(&g_dosattrs_mark_gen, 1, __ATOMIC_RELEASE);
+}
+void tt_dir_mark_dosattrib_fd(int fd)
+{
+    if (fd < 0) return;
+    struct statfs fs;
+    if (fstatfs(fd, &fs) || !is_net_fs_type((unsigned long)fs.f_type)) return;
+    extern bool tt_fd_path(int fd, std::string *out);
+    std::string p;
+    if (tt_fd_path(fd, &p)) mark_parent_net_dir(p.c_str());
+}
+void tt_dir_mark_dosattrib(const char *path)
+{
+    if (!path || !*path) return;
+    if (!strncmp(path, "/proc/self/fd/", 14)) { tt_dir_mark_dosattrib_fd(atoi(path + 14)); return; }
+    struct statfs fs;
+    if (statfs(path, &fs) || !is_net_fs_type((unsigned long)fs.f_type)) return;
+    mark_parent_net_dir(path);
+}
+void tt_dir_mark_dosattrib_if_has(const char *path)
+{
+    if (!path || !*path) return;
+    struct statfs fs;
+    if (statfs(path, &fs) || !is_net_fs_type((unsigned long)fs.f_type)) return;
+    if (getxattr(path, TT_DOSATTRIB, nullptr, 0) >= 0) mark_parent_net_dir(path);
+}
+uint8_t tt_dir_dosattrib_mode(int dirfd)
+{
+    struct statfs fs;
+    if (dirfd < 0 || fstatfs(dirfd, &fs)) return 0;
+    const unsigned long t = (unsigned long)fs.f_type;
+    if (is_no_xattr_fs_type(t)) return 1;
+    if (is_net_fs_type(t)) return fgetxattr(dirfd, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 2 : 1;
+    return 0;
+}
+static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, tt_btime *birth, bool skip_dos_xattr = false, int *no_xattr_out = nullptr)
 {
     if (!path) return false;
     if (st) {
@@ -3290,8 +3411,12 @@ static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, 
         if (!lstat(path, &ls) && S_ISLNK(ls.st_mode))
             return tt_link_attrs_get(path, &ls, out);
     }
+    if (skip_dos_xattr) return false;
     tt_dos_attrib d;
-    if (!tt_dos_attrib_get(path, &d)) return false;
+    if (!tt_dos_attrib_get(path, &d)) {
+        if (no_xattr_out && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)) *no_xattr_out = 1;
+        return false;
+    }
     *out = d.attrs & DOSATTRIB_READ;
     tt_dos_created(d, birth);
     return true;
@@ -3320,19 +3445,52 @@ static DWORD attrs_from_stat_fd(int fd, tt_object *o, const struct stat *st, con
     if (S_ISSOCK(st->st_mode)) a |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
     return a ? a : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
 }
-__attribute__((no_stack_protector)) DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const char *full, tt_btime *birth)   /* (no buffer here; every listed name comes through) */
+DWORD tt_file_attrs_from_stat_ex(const struct stat *st, const char *name, const char *full, tt_btime *birth, bool skip_dos_xattr, int *no_xattr_out)
 {
     bool dir = S_ISDIR(st->st_mode);
     DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored;
-    bool has_dos = read_dosattrib(full ? full : name, st, &stored, birth);
+    bool has_dos = read_dosattrib(full ? full : name, st, &stored, birth, skip_dos_xattr, no_xattr_out);
     if (has_dos) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
     if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
     if (S_ISSOCK(st->st_mode)) a |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
     return a ? a : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
 }
+__attribute__((no_stack_protector)) DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const char *full, tt_btime *birth)   /* (no buffer here; every listed name comes through) */
+{
+    return tt_file_attrs_from_stat_ex(st, name, full, birth, false, nullptr);
+}
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth)
 {
-    return tt_file::attrs_from_stat(st, path, path, birth);
+    bool skip = false;
+    int no_xattr = 0;
+    struct dir_dos_tls { uint64_t hash; size_t len; uint64_t gen; int64_t until; uint8_t skip; };
+    static __thread dir_dos_tls tls;
+    if (path && st && !S_ISLNK(st->st_mode)) {
+        const char *sl = strrchr(path, '/');
+        if (sl && sl > path) {
+            const size_t dlen = (size_t)(sl - path);
+            const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
+            const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
+            const int64_t now = (int64_t)tt_host_monotonic_100ns();
+            if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
+                skip = tls.skip != 0;
+            } else {
+                std::string dir(path, dlen);
+                struct statfs fs;
+                uint8_t s = 0;
+                if (!statfs(dir.c_str(), &fs)) {
+                    const unsigned long t = (unsigned long)fs.f_type;
+                    if (is_no_xattr_fs_type(t)) s = 1;
+                    else if (is_net_fs_type(t)) s = getxattr(dir.c_str(), TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+                }
+                tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
+                skip = s != 0;
+            }
+        }
+    }
+    DWORD r = tt_file_attrs_from_stat_ex(st, path, path, birth, skip, &no_xattr);
+    if (no_xattr) tls.skip = 1;
+    return r;
 }
 
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow; } BY_HANDLE_FILE_INFORMATION;

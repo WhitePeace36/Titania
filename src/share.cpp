@@ -2091,6 +2091,10 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             /* sweep237 after.old_to_new.* (bug: they stayed as files "old:s", and dst had those of the replaced file) */
             if (old_streams) tt_streams_unlink(dst);
             tt_streams_move(src, name ? name->c_str() : dst, !one_file);
+            if (S_ISREG(ss.st_mode) || S_ISDIR(ss.st_mode)) {
+                extern void tt_dir_mark_dosattrib_if_has(const char *path);
+                tt_dir_mark_dosattrib_if_has(name ? name->c_str() : dst);
+            }
             tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
             if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */

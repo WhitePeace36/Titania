@@ -510,12 +510,38 @@ static bool drive_root_refused(const char *w, const char *u)
     if (w && (w[0] == '\\' || w[0] == '/') && (w[1] == '\\' || w[1] == '/') && (w[2] == '?' || w[2] == '.') && (w[3] == '\\' || w[3] == '/')) w += 4;
     return strcmp(u, "/") == 0 || !w || !((w[0] == 'z' || w[0] == 'Z') && w[1] == ':');
 }
+/* W19-98 (RUN20 DJ): DeleteFileW requires DELETE; RemoveDirectoryW requires DELETE | SYNCHRONIZE.
+ * Parent folder's FILE_DELETE_CHILD grants DELETE (not SYNCHRONIZE) when the parent's label allows the caller. */
+static DWORD delete_access_check(const char *u, bool dir)
+{
+    extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
+    extern DWORD tt_caller_il(void);
+    const DWORD needed = dir ? 0x00110000u /* DELETE | SYNCHRONIZE */ : 0x00010000u /* DELETE */;
+    DWORD se = tt_file_xattr_access_check(u, dir, needed, nullptr);
+    if (!se) return 0;
+    if (dir && tt_file_xattr_access_check(u, true, 0x00100000u /* SYNCHRONIZE */, nullptr) != 0)
+        return ERROR_ACCESS_DENIED;
+    std::string par(u);
+    while (par.size() > 1 && par.back() == '/') par.pop_back();
+    size_t sl = par.rfind('/');
+    if (sl == std::string::npos) return se;
+    par.resize(sl ? sl : 1);
+    if (getxattr(par.c_str(), "user.wine.sd", nullptr, 0) < 0)
+        return tt_caller_il() < 0x2000u ? ERROR_ACCESS_DENIED : 0;   /* default folder: Medium label, grants DELETE_CHILD */
+    return tt_file_xattr_access_check(par.c_str(), true, 0x00000040u /* FILE_DELETE_CHILD */, nullptr);
+}
 static BOOL delete_path(const char *w, const char *u, bool dir)
 {
     if (!u || !*u) { tt_set_last_error(name_error(w, ERROR_PATH_NOT_FOUND)); return FALSE; }
     if (drive_root_refused(w, u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     struct stat del_st{};
     bool has_del_st = !lstat(u, &del_st);
+    if (has_del_st && !S_ISLNK(del_st.st_mode) && (dir ? S_ISDIR(del_st.st_mode) : S_ISREG(del_st.st_mode))) {
+        if (DWORD se = delete_access_check(u, dir)) {
+            tt_set_last_error(se);
+            return FALSE;
+        }
+    }
     if (!dir && has_del_st && S_ISREG(del_st.st_mode)) {
         extern bool tt_file_map_has_image_section(dev_t dev, ino_t ino);
         if ((attrs_from_stat(&del_st, u) & FILE_ATTRIBUTE_READONLY) || tt_file_map_has_image_section(del_st.st_dev, del_st.st_ino)) {
@@ -584,7 +610,8 @@ static BOOL u8_DeleteFile(LPCSTR p)
         tt_set_last_error(err);
         return FALSE;
     }
-    const bool streams = u && !is_ads && has_streams(u, false);
+    struct stat del_nlink_st{};
+    const bool streams = u && !is_ads && !lstat(u, &del_nlink_st) && S_ISREG(del_nlink_st.st_mode) && del_nlink_st.st_nlink == 1 && has_streams(u, false);
     BOOL r = delete_path(p, u, false);
     if (r && streams) tt_streams_unlink(u);
     free(u);
@@ -659,7 +686,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
 {
     tt_sa_copy own;   /* the check, what the directory keeps and its mode: one state of the program's descriptor */
     const DWORD refused = own.check(sa);
-    if (refused && refused != 1314 /* ERROR_PRIVILEGE_NOT_HELD: only for a new one (sweep190, q1440.exists.CreateDirectoryW.*) */) { tt_set_last_error(refused); return FALSE; }
+    if (refused && refused != 1314 && refused != 1307 /* ERROR_PRIVILEGE_NOT_HELD / ERROR_INVALID_OWNER: only for a new one (sweep190, q1440.exists.CreateDirectoryW.*) */) { tt_set_last_error(refused); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (DWORD e = tt_device_error(p, TT_DEV_MKDIR)) {
@@ -808,6 +835,8 @@ void tt_readonly_attr(const char *u, bool ro)
     if (ro == (bool)(d.attrs & FILE_ATTRIBUTE_READONLY)) return;
     d.attrs ^= FILE_ATTRIBUTE_READONLY;
     tt_dos_attrib_set(u, d);
+    extern void tt_dir_mark_dosattrib(const char *path);
+    tt_dir_mark_dosattrib(u);
 }
 void tt_readonly_attr(int fd, bool ro)
 {
@@ -829,6 +858,8 @@ void tt_fd_created_set(int fd, uint64_t ft)
     const bool unlock = !(st.st_mode & S_IWUSR);   /* user.* attributes need write permission */
     if (unlock && chmod(p, (st.st_mode | S_IWUSR) & 07777)) return;
     tt_dos_attrib_set(p, d);
+    extern void tt_dir_mark_dosattrib_fd(int fd);
+    tt_dir_mark_dosattrib_fd(fd);
     if (unlock) chmod(p, st.st_mode & 07777);
 }
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
@@ -845,6 +876,10 @@ static DWORD set_host_attrs(const char *u, const struct stat &st, DWORD a)
     tt_dos_attrib_get(u, &d);
     d.attrs = (d.attrs & 0x200) | (a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0)));
     int xe = tt_dos_attrib_set(u, d) ? errno : 0;
+    if (!xe) {
+        extern void tt_dir_mark_dosattrib(const char *path);
+        tt_dir_mark_dosattrib(u);
+    }
     if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) return tt_errno_to_win(errno);
     if (!dir && (a & FILE_ATTRIBUTE_READONLY)) tt_readonly_attr(u, true);
     if (xe && xe != ENOTSUP && xe != EPERM) return tt_errno_to_win(xe);   /* no xattrs: mode bits only */
@@ -1167,7 +1202,12 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
             if (had_streams) setxattr(ud, TT_STREAMS_XATTR, "1", 1, 0);   /* they stay under the name */
             tt_streams_move(us, ud, true);
             tt_dos_attrib d;
-            if (ub && tt_dos_attrib_get(ub, &d) && !(d.attrs & FILE_ATTRIBUTE_ARCHIVE)) { d.attrs |= FILE_ATTRIBUTE_ARCHIVE; tt_dos_attrib_set(ub, d); }   /* (q1440.over.*) */
+            if (ub && tt_dos_attrib_get(ub, &d) && !(d.attrs & FILE_ATTRIBUTE_ARCHIVE)) {
+                d.attrs |= FILE_ATTRIBUTE_ARCHIVE;
+                tt_dos_attrib_set(ub, d);
+                extern void tt_dir_mark_dosattrib(const char *path);
+                tt_dir_mark_dosattrib(ub);
+            }   /* (q1440.over.*) */
             ok = TRUE;
         }
         tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub);
@@ -1360,7 +1400,11 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         tt_dos_attrib d{ from.attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY, call.sync ? created_of(from, sb) : old.created };
         /* (recorded for sources with READONLY, HIDDEN and ARCHIVE; with others the target gets the source's as they are, until Windows is asked: FAT-1) */
         if (there && !call.sync && !(from.attrs & ~0x23u)) d.attrs |= FILE_ATTRIBUTE_ARCHIVE | (old.attrs & 0x2100 /* NOT_CONTENT_INDEXED | TEMPORARY */);
-        if (stored || d.created || d.attrs != FILE_ATTRIBUTE_ARCHIVE) tt_dos_attrib_set(out, d);
+        if (stored || d.created || d.attrs != FILE_ATTRIBUTE_ARCHIVE) {
+            tt_dos_attrib_set(out, d);
+            extern void tt_dir_mark_dosattrib_fd(int fd);
+            tt_dir_mark_dosattrib_fd(out);
+        }
         else if (there) fremovexattr(out, TT_DOSATTRIB);
         if (ro) { fchmod(out, ss.st_mode & 0555 & 07777); tt_readonly_attr(out, true); }
         if (int e = call.sync ? tt_fd_sync(out, false) : 0) { err = tt_errno_to_win(e); keep = false; }
@@ -2697,6 +2741,8 @@ struct find_meta {
     ULONG tag = 0;
     DWORD err = 0;   /* nothing found: why, 0 at the end of the list */
     bool is_pipe = false;
+    bool skip_dos = false;
+    uint8_t *dos_mode_ptr = nullptr;
 };
 struct find_pipe_item { std::string name; uint32_t cur_inst; };
 struct find_pipe_state { std::vector<find_pipe_item> items; size_t pos = 0; };
@@ -2768,6 +2814,7 @@ struct find_list {
     std::vector<std::string> names;
     size_t pos = 0;
     DWORD err = 0;                     /* the error that broke off the reading: told behind the names (bug: told as the end) */
+    uint8_t dos_mode = 0;              /* FSR-5: 0 = check (learn ENOTSUP), 1 = skip user.DOSATTRIB getxattr, 2 = must check */
     ~find_list() { if (dir) closedir(dir); }
 };
 static void find_read(const tt_object *o, find_list &l)
@@ -2832,7 +2879,12 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
             if (l->pos == l->names.size()) { m.err = l->err; return false; }
             next = std::move(l->names[l->pos++]);
         }
-        if (find_entry(o, next, name, n, st, m)) return true;
+        if (find_entry(o, next, name, n, st, m)) {
+            const uint8_t dm = __atomic_load_n(&l->dos_mode, __ATOMIC_RELAXED);
+            m.skip_dos = (dm == 1);
+            m.dos_mode_ptr = dm == 0 ? &l->dos_mode : nullptr;
+            return true;
+        }
     }
     return false;
 }
@@ -2844,7 +2896,10 @@ static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct 
         fd->nFileSizeLow = (DWORD)st->st_size;
         return;
     }
-    fd->dwFileAttributes = attrs_from_stat(st, name, m.full_path.c_str(), &m.birth);
+    extern DWORD tt_file_attrs_from_stat_ex(const struct stat *st, const char *name, const char *full, tt_btime *birth, bool skip_dos_xattr, int *no_xattr_out);
+    int no_xattr = 0;
+    fd->dwFileAttributes = tt_file_attrs_from_stat_ex(st, name, m.full_path.c_str(), &m.birth, m.skip_dos, m.dos_mode_ptr ? &no_xattr : nullptr);
+    if (no_xattr && m.dos_mode_ptr) __atomic_store_n(m.dos_mode_ptr, 1, __ATOMIC_RELAXED);
     if (!m.full_path.empty() && m.tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = m.tag; }
     unix_to_ft(&m.birth, &fd->ftCreationTime); unix_to_ft(&tt_atime(*st, m.birth), &fd->ftLastAccessTime); unix_to_ft(&tt_mtime(*st, m.birth), &fd->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
@@ -3019,6 +3074,10 @@ static tt_object *find_open(const char *wpat)
     auto *l = new (std::nothrow) find_list;
     if (!l) { if (d) closedir(d); free(ud); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     l->dir = d;
+    if (d) {
+        extern uint8_t tt_dir_dosattrib_mode(int dirfd);
+        l->dos_mode = tt_dir_dosattrib_mode(dirfd(d));
+    }
     o->u.find.dir = l; o->u.find.dirpath = ud;
     o->u.find.pattern = strdup(q.c_str());
     if (!o->u.find.pattern) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }

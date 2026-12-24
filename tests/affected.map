@@ -11620,3 +11620,8 @@ tests/kwin_surface_wire.awk    ^test_kwin_surface_1440 (state|glassbars)\b
 
 src/kernel32_vm.cpp           ^test_aion2_vm_1440\b
 tests/test_aion2_vm_1440.c    ^test_aion2_vm_1440\b
+src/file.cpp                   ^test_file_ops_1440\b
+src/file.cpp                   ^wave_1029_audit32_33\b
+src/file_path.cpp              ^test_file_ops_1440\b
+src/share.cpp                  ^test_file_ops_1440\b
+src/util/sa_copy.h             ^test_file_ops_1440\b

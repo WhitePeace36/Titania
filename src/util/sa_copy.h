@@ -19,9 +19,12 @@ struct tt_sa_copy {
      * q1440.sacl.*); the copy then has none. null_sacl: the same for a NULL one */
     DWORD check(const void *&sa, bool empty_sacl = false, bool null_sacl = false);
 };
-/* e, from check() or tt_sa_check, is about an empty SACL: it refuses a new object, but one that exists is opened
- * (sweep190, q1440.exists.*; a NULL SACL refuses both). The caller answers e where it would make one. */
-static inline bool tt_sa_refuses_new(DWORD e, const void *sa) { return e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_copy().check(sa, true); }
+/* e, from check() or tt_sa_check, is about an empty SACL or a foreign owner: it refuses a new object, but one that
+ * exists is opened (sweep190, q1440.exists.*; a NULL SACL refuses both). The caller answers e where it would make one. */
+static inline bool tt_sa_refuses_new(DWORD e, const void *sa)
+{
+    return e == 1307 /* ERROR_INVALID_OWNER */ || (e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_copy().check(sa, true));
+}
 /* the status of the error check() or tt_sa_check gave; `other` for any other error */
 static inline NTSTATUS tt_sa_status(DWORD err, NTSTATUS other)
 {

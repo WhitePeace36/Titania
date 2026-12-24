@@ -145,7 +145,15 @@ static BOOL c_dir(SECURITY_ATTRIBUTES *sa, HANDLE *h)
     const BOOL ok = CreateDirectoryW(path(L"d"), sa);
     const DWORD e = GetLastError();
     *h = NULL;
-    CHECK(RemoveDirectoryW(path(L"d")) == ok, "CreateDirectoryW gave %d, the directory is another matter", ok);
+    SECURITY_DESCRIPTOR *s = ok && sa ? (SECURITY_DESCRIPTOR *)sa->lpSecurityDescriptor : NULL;
+    if (s && !(s->Control & SE_SELF_RELATIVE) && (s->Control & SE_DACL_PRESENT) && s->Dacl && !s->Dacl->AceCount) {
+        /* Win11 (RUN20 DJ.6 q1440.delete.folder_empty): RemoveDirectoryW needs SYNCHRONIZE, so an empty DACL returns 5. */
+        SetLastError(0);
+        CHECK(!RemoveDirectoryW(path(L"d")) && GetLastError() == ERROR_ACCESS_DENIED, "empty-DACL RemoveDirectoryW: %lu", GetLastError());
+        CHECK(SetFileSecurityW(path(L"d"), DACL_SECURITY_INFORMATION, make(VALID)) && RemoveDirectoryW(path(L"d")), "restore+RemoveDirectoryW: %lu", GetLastError());
+    } else {
+        CHECK(RemoveDirectoryW(path(L"d")) == ok, "CreateDirectoryW gave %d, the directory is another matter", ok);
+    }
     SetLastError(e);
     return ok;
 }
