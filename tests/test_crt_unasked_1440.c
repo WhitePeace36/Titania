@@ -6,6 +6,7 @@
  *   ucrtbase | msvcrt          the calls of table[] and the lists below, in children that are started again behind a call that ended one
  *   ucrtbase <k> <n> ends     the calls that end the program, part k of n
  *   list <dll> <names...>      prints the lines of table[] for these functions (how it was made)
+ *   list ucrtbase 0 deep <file with names>   the same for deep_table[]; build it with -DMOVED=74565 too: what differs then hangs on an address
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -239,6 +240,7 @@ static const struct { const char *name, *text; } table[] = {
     { "_o_strncat_s", "22 e22|22 e22|0|22 e22|0|22 e22|0|0|22 e22|0" },
     { "_o_strncpy_s", "0|22 e22|0|22 e22|AV|0|0|0|0|0" },
     { "_o_strtod", "|returns|AV||AV|returns|AV|AV||AV" },
+    { "_o_strtold", "returns e22|returns|AV|AV|AV|returns|AV|AV|AV|AV" },
     { "_o_strtof", "returns e22|returns|AV|AV|AV|returns|AV|AV|AV|AV" },
     { "_o_strtok_s", "0 e22|0 e22|0 e22|AV|AV|0 e22|AV|0 e22|AV|AV" },
     { "_o_strtol", "0 e22|0 e22|AV|AV|AV|0 e22|AV|AV|AV|AV" },
@@ -586,6 +588,8 @@ static const struct { const char *what, *ucrt, *ms; } extra[] = {   /* "ENDS x":
     { "_getdcwd(0,NULL,-1)", "ENDS 0 e22 h1", "open" },
     { "_wgetdcwd(0,NULL,-1)", "ENDS 0 e22 h1", "open" },
     { "_wgetcwd(NULL,-1)", "ENDS 0 e22 h1", "open" },
+    { "_write(-2,NULL,1)", "-1 e9", "-1 e9" },
+    { "_o__write(-2,NULL,1)", "-1 e9", "" },
     { "_chdrive(0)", "ENDS -1 e13 h1", "-1 e13" },
     { "strftime(%m) of field 4 = 13", "0 e22", "0 e22" },
     { "strftime(%m) of field 4 = -2", "0 e22", "0 e22" },
@@ -726,6 +730,249 @@ static const struct { const char *what, *ucrt, *ms; } extra[] = {   /* "ENDS x":
     { "strftime(%x) of field 4 = -2147483648", "0 e22", "0 e22" },
     { "strftime(%x) of field 4 = 2147483647", "0 e22", "0 e22" },
 };
+/* what the same names leave behind for deep_pat[]: "result e<errno> h<calls of the handler> O=, P=<an out parameter, x: an address or more> B=x #<how many
+ * other bytes of the buffer and the out parameters changed>.<hash of them>"; golden a76e23dba. "!": without a handler it ends or answers otherwise;
+ * a~b: x64~x86; empty: recorded, or not the same twice (time, folder, descriptors 0 and 3), or a file's name was accepted (_o__chdrive(3) left errno 61 until 704592034 */
+static const struct { const char *name, *text; } deep_table[] = {
+    { "_o__access", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__access_s", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__aligned_malloc", "0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|set|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o__aligned_msize", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__aligned_offset_malloc", "0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|set|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o__aligned_offset_realloc", "|||||||||||||||||||||0 e22 h1||||||" },
+    { "_o__aligned_realloc", "|||||||||||||||||||||0 e22 h1||||||" },
+    { "_o__atodbl", "AV|AV|AV|AV|AV|AV|0 O=0~0 O=0 #4.1C18|0 O=0~0 O=0 #4.1C18|0 O=0~0 O=0 #4.1C18|0 O=0~0 O=0 #4.1C18|0 O=0~0 O=0 #4.1C18|AV|AV|AV|AV|0 #7.25BC|0 #7.25BC|AV|AV|AV|22 e22 h1 #7.25BC|22 e22 h1|AV|AV|AV|AV|0 O=0~0 O=0 #4.1C18|AV" },
+    { "_o__atoflt", "AV|AV|AV|AV|AV|AV|0 O=0|0 O=0|0 O=0|0 O=0|0 O=0|AV|AV|AV|AV|0 #3.79EF|0 #3.79EF|AV|AV|AV|22 e22 h1 #3.79EF|22 e22 h1|AV|AV|AV|AV|0 O=0|AV" },
+    { "_o__atoi64", "0|0|0|0|0|0|0|0|0|0|0|AV|AV|0|0|0|0|0|0|0|0|0 e22 h1|0|0|0|AV|0|0" },
+    { "_o__cgets", "|||||||||||||||||||||0 e22 h1||||||" },
+    { "_o__cgets_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__cgetws", "|||||||||||AV|AV|AV|AV|||AV|AV|||0 e22 h1||||AV||" },
+    { "_o__cgetws_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__chdir", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__chdrive", "-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1|-1 e13 h1||-1 e13 h1|-1 e13 h1" },
+    { "_o__close", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
+    { "_o__controlfp_s", "|||||||||||||||||||||22 e22 h1||||||" },
+    { "_o__cputs", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__cputws", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__ctime32_s", "34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|34 e34 h1 #1.0000|22 e22 h1|22 e22 h1|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__ctime64_s", "34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|34 e34 h1 #1.0000|22 e22 h1|22 e22 h1|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__dup", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
+    { "_o__dup2", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
+    { "_o__dupenv_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 B=x|22 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o__ecvt_s", "0 O=1 P=0 #4.24D4|0 O=3 P=1 #4.A890|0 O=-3 P=1 #4.3385|0 O=1 P=0 #4.24D4|0 O=3 P=1 #4.A890|0 O=-3 P=1 #4.3385|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #5.9959|0 O=3 P=1 #5.7191|0 O=-3 P=1 #5.4756|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__expand", "|||||||||||||||||||||0||||||" },
+    { "_o__fcvt_s", "0 O=1 P=0 #5.9959|0 O=3 P=1 #7.18CD|0 O=-3 P=1 #1.0000|34 e34 h1 P=0 #1.0000|34 e34 h1 P=1 #1.0000|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #3.66DF|0 O=-3 P=1 #1.0000|0 O=1 P=0 #1.0000|0 O=3 P=1 #3.66DF|0 O=-3 P=1 #1.0000|0 O=1 P=0 #2.101E|0 O=3 P=1 #4.A890|0 O=-3 P=1 #1.0000|0 O=1 P=0 #2.101E|0 O=3 P=1 #4.A890|0 O=-3 P=1 #1.0000|0 O=1 P=0 #6.1690|0 O=3 P=1 #8.D7EB|0 O=-3 P=1 #2.32D7|34 e34 h1 P=0 #1.0000|34 e34 h1 P=1 #1.0000|0 O=-3 P=1 #2.32D7|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1" },
+    { "_o__fdopen", "|||||||||||||||0 e22 h1||0 e22 h1|0 e22 h1||0 e22 h1||||||0 e22 h1|" },
+    { "_o__fileno", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__findfirst32", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
+    { "_o__findfirst64", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
+    { "_o__findnext32", "||||||||||||||||||||-1 e22 h1|||||||" },
+    { "_o__findnext64", "||||||||||||||||||||-1 e22 h1|||||||" },
+    { "_o__fsopen", "||||||0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|||0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1||0 e22 h1|0 e22 h1|||||0 e22 h1|" },
+    { "_o__fstat64", "||||||-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|-1 e9 h1 #55.4B2C|||-1 e9 h1 O=0 #48.EEB5~-1 e9 h1 O=0 #52.D238|-1 e9 h1 O=0 #48.EEB5~-1 e9 h1 O=0 #52.D238||-1 e22 h1|||||||" },
+    { "_o__ftime64", "|||||||||||AV|AV|AV|AV|||AV|AV|||returns e22 h1||||AV||" },
+    { "_o__ftime64_s", "|||||||||||AV|AV|AV|AV|||AV|AV|||22 e22 h1||||AV||" },
+    { "_o__fullpath", "AV|AV|AV|AV|AV|AV|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|AV|AV|AV||set|AV|AV|AV|0 e34|0 e34|AV" },
+    { "_o__gcvt_s", "0 #5.DF8D|0 #5.9579|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|0 #6.40DB|0 #7.C9E9|0 #7.8CCF|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|0 #6.E3EE|0 #7.1A11|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|!34 e34 h1 #1.0000|22 e22 h1|0 #10.8FF9|0 #10.81C1|22 e22 h1" },
+    { "_o__get_daylight", "0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 O=0|0 O=0|0 O=0|0 O=0|0 O=0|AV|AV|AV|AV|0 #3.79EF|0 #3.79EF|AV|AV|0 #3.79EF|0 #3.79EF|22 e22 h1|0 #4.2C47|0 #4.2C47|0 #2.B8D6|AV|0 O=0|0 #3.79EF" },
+    { "_o__get_doserrno", "0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 O=0|0 O=0|0 O=0|0 O=0|0 O=0|AV|AV|AV|AV|0 #3.79EF|0 #3.79EF|AV|AV|0 #3.79EF|0 #3.79EF|22 h1|0 #4.2C47|0 #4.2C47|0 #2.B8D6|AV|0 O=0|0 #3.79EF" },
+    { "_o__get_dstbias", "0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 O=0|0 O=0|0 O=0|0 O=0|0 O=0|AV|AV|AV|AV|0 #3.79EF|0 #3.79EF|AV|AV|0 #3.79EF|0 #3.79EF|22 e22 h1|0 #4.2C47|0 #4.2C47|0 #2.B8D6|AV|0 O=0|0 #3.79EF" },
+    { "_o__get_errno", "0 #3.5414|0 #3.5414|0 #3.5414|0 #3.5414|0 #3.5414|0 #3.5414|0 O=77|0 O=77|0 O=77|0 O=77|0 O=77|AV|AV|AV|AV|0 #3.5414|0 #3.5414|AV|AV|0 #3.5414|0 #3.5414|22 h1|0 #4.639A|0 #4.639A|0 #2.67E3|AV|0 O=77|0 #3.5414" },
+    { "_o__get_fmode", "0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 O=0|0 O=0|0 O=0|0 O=0|0 O=0|AV|AV|AV|AV|0 #3.79EF|0 #3.79EF|AV|AV|0 #3.79EF|0 #3.79EF|22 e22 h1|0 #4.2C47|0 #4.2C47|0 #2.B8D6|AV|0 O=0|0 #3.79EF" },
+    { "_o__get_osfhandle", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
+    { "_o__get_timezone", "0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 #3.79EF|0 O=0|0 O=0|0 O=0|0 O=0|0 O=0|AV|AV|AV|AV|0 #3.79EF|0 #3.79EF|AV|AV|0 #3.79EF|0 #3.79EF|22 e22 h1|0 #4.2C47|0 #4.2C47|0 #2.B8D6|AV|0 O=0|0 #3.79EF" },
+    { "_o__get_tzname", "AV|AV|AV|AV|AV|AV|22 e22 h1 B=x|22 e22 h1 B=x|22 e22 h1 B=x|22 e22 h1 B=x|22 e22 h1 B=x|22 e22 h1 B=x|22 e22 h1 B=x|22 e22 h1 B=x|22 e22 h1 B=x|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|22 e22 h1 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__getcwd", "0 e34|0 e34|0 e34|0 e34|0 e34|0 e34||||||AV|AV|AV|AV|||AV|AV|0 e34|0 e22 h1||0 e34|0 e34|0 e34|AV||0 e34" },
+    { "_o__getdcwd", "|||||||||||||||||||||||||0 e22 h1||" },
+    { "_o__gmtime64", "0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|AV|AV|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22 h1|0 e22|0 e22|0 e22|AV|0 e22|0 e22" },
+    { "_o__gmtime64_s", "AV|AV|AV|AV|AV|AV|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|AV|AV|AV|AV|22 e22 #36.2FFD|22 e22 #36.2FFD|AV|AV|AV|22 e22 h1 #36.2FFD|22 e22 h1|AV|AV|AV|AV|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|AV" },
+    { "_o__i64toa_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|0 #5.8334~AV|34 e34 h1 #3.6CF4~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|AV|AV|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1|22 e22 h1~AV|0 O=x~AV|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__i64tow_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|0 #8.6DC8~AV|34 e34 h1 #4.DF23~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|AV|AV|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1|22 e22 h1~AV|0 O=48~AV|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__isatty", "0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1|0 e9 h1||0 e9 h1|0 e9 h1|0 e9 h1||0 e9 h1|0 e9 h1" },
+    { "_o__itoa_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #5.8334|34 e34 h1 #3.6CF4|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__itow_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #8.6DC8|34 e34 h1 #4.DF23|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=48|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__lfind", "|||||||||||0 e22 h1|0 e22 h1|||0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o__localtime64", "0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|AV|AV|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22 h1|0 e22|0 e22|0 e22|AV|0 e22|0 e22" },
+    { "_o__localtime64_s", "AV|AV|AV|AV|AV|AV|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|AV|AV|AV|AV|22 e22 #36.2FFD|22 e22 #36.2FFD|AV|AV|AV|22 e22 h1 #36.2FFD|22 e22 h1|AV|AV|AV|AV|22 e22 O=-1 #28.64E8~22 e22 O=-1 #32.476B|AV" },
+    { "_o__lsearch_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 e22 h1|0 e22 h1|AV|AV|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o__lseek", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
+    { "_o__ltoa_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #5.8334|34 e34 h1 #3.6CF4|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__ltow_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #8.6DC8|34 e34 h1 #4.DF23|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=48|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__makepath", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns|AV|AV|AV|AV|returns O=x|AV" },
+    { "_o__makepath_s", "AV|AV|AV|AV|34 e34 h1 #9.DD37|34 e34 h1 #5.0A99|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 #8.4A63|22 e22 h1|22 e22 h1|0 #1.0000|0 #1.0000|0 #1.0000|AV|0 O=x|0 #1.0000" },
+    { "_o__mbscat_s", "0 #7.2D8E|34 e34 h1 #3.D09E|0 #2.88D7|0 #2.88D7|0 #7.2D8E|0 #2.88D7|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__mbscmp", "AV|AV|AV|AV|AV|AV|-1|-1|-1|-1|-1|AV|AV|1|0|-1|0|1|1|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|-1|AV" },
+    { "_o__mbscoll", "AV|AV|AV|AV|AV|AV|-1|-1|-1|-1|-1|AV|AV|1|0|-1|0|1|1|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|-1|AV" },
+    { "_o__mbscpy_s", "0 #6.2D52|34 e34 h1 #3.74AD|0|0|0 #6.2D52|0|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__mbsicmp", "AV|AV|AV|AV|AV|AV|1|1|1|1|1|AV|AV|1|0|-1|0|-1|-1|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|1|AV" },
+    { "_o__mbslwr_s", "0|0|0|0|0|0|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|AV|AV|AV|AV|0|0|AV|AV|0|22 e22 h1|22 e22 h1|0 #6.2EE7|22 e22 h1 #1.0000|0|AV|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0" },
+    { "_o__mbsnbcat_s", "0 #4.CBD5|34 e34 h1 #3.D09E|0 #2.88D7|0 #2.88D7|0 #7.2D8E|0 #2.88D7|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__mbsnbcpy_s", "0 #3.4DB8|80 #2.0314|0|0|0 #6.2D52|0|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0 #1.0000|0 #1.0000|0 #1.0000|AV|0 O=x|0 #1.0000" },
+    { "_o__mbsnbset_s", "0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0|22 e22 h1 #1.0000|0|AV|0|0" },
+    { "_o__mbsnbset_s_l", "0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0|22 e22 h1 #1.0000|0|AV|0|0" },
+    { "_o__mbsncat_s", "0 #4.CBD5|80 #2.88D7|0 #2.88D7|0 #2.88D7|0 #7.2D8E|0 #2.88D7|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0|22 e22 h1 #1.0000|0|AV|0|0" },
+    { "_o__mbsncat_s_l", "AV~0 #4.CBD5|AV~80 #2.88D7|AV~0 #2.88D7|AV~0 #2.88D7|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0|22 e22 h1 #1.0000|0|AV|0|0" },
+    { "_o__mbsncpy_s", "0 #3.4DB8|80 #2.0314|0|0|0 #6.2D52|0|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__mbsnset_s", "0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0|22 e22 h1 #1.0000|0|AV|0|0" },
+    { "_o__mbsnset_s_l", "0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0|22 e22 h1 #1.0000|0|AV|0|0" },
+    { "_o__mbsset_s", "0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0 #8.7470|22 e22 h1 #1.0000|0 #1.0000|AV|0 O=0 P=0 #112.940D~0 O=0 P=0 #120.04E0|0 #1.0000" },
+    { "_o__mbsset_s_l", "0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 #1.1260|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0 #8.7470|22 e22 h1 #1.0000|0 #1.0000|AV|0 O=0 P=0 #112.940D~0 O=0 P=0 #120.04E0|0 #1.0000" },
+    { "_o__mbstrnlen", "1|1|1|1|1|1|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~128|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~6|-1 e22 h1~1|-1 e22 h1~1|-1 e22 h1~1|-1 e22 h1~6|-1 e22 h1~1|1|0|-1 e22 h1|8|5|1|-1 e22 h1~AV|-1 e22 h1~128|1" },
+    { "_o__mbstrnlen_l", "AV|AV|AV|AV|AV|AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~AV|-1 e22 h1~6|-1 e22 h1~1|1|0|-1 e22 h1|8|5|1|-1 e22 h1~AV|-1 e22 h1~128|1" },
+    { "_o__mbsupr_s", "0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0|0|0|0|0|AV|AV|AV|AV|0 #1.2753|0 #1.2753|AV|AV|0 #1.2753|22 e22 h1|22 e22 h1|0 #2.7DAD|22 e22 h1 #1.0000|0 #1.2753|AV|0|0 #1.2753" },
+    { "_o__mkdir", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__mktemp", "0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1|set e2 #6.9D8C|set e2 #6.9D8C|0 e22 h1 #1.0000|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
+    { "_o__mktemp_s", "22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0 e2 #6.9D8C|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__mktime64", "-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|AV|AV|-1 e22|AV|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22|-1 e22 h1|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22" },
+    { "_o__msize", "|||||||||||||||||||||0||||||" },
+    { "_o__putenv", "-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|AV|AV|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22 h1|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22" },
+    { "_o__putenv_s", "AV|AV|AV|AV|AV|AV|0|0|0|0|0|AV|AV|0|0|0|0|0|0|AV|22 e22 h1|22 e22 h1|AV|AV|AV|AV|0|AV" },
+    { "_o__read", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
+    { "_o__rmdir", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__searchenv_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|2 e2 #1.0000|2 e2 #1.0000|22 e22 h1|AV|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__set_fmode", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__setmode", "-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1|-1 e22 h1||-1 e22 h1|-1 e22 h1|-1 e22 h1||-1 e22 h1|-1 e22 h1" },
+    { "_o__splitpath", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV" },
+    { "_o__stat64", "|||||||||||||||||||||-1 e22 h1 O=0 #48.EEB5~-1 e22 h1 O=0 #52.D238||||||" },
+    { "_o__strdate_s", "0 #9.C81A|34 e34 h1 #1.0000|0 #9.C81A|34 e34 h1 #1.0000|0 #9.C81A|34 e34 h1 #1.0000|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|0 O=x #1.34F2~0 O=x #5.862B|AV|AV|AV|AV|0 #9.C81A|0 #9.C81A|AV|AV|0 #9.C81A|22 e22 h1|22 e22 h1|0 #8.B25F|34 e34 h1 #1.0000|0 #9.C81A|AV|0 O=x #1.34F2~0 O=x #5.862B|0 #9.C81A" },
+    { "_o__strerror_s", "0 #9.3B1E|0 #2.0314|0 #9.0070|0 #2.D94B|0 #9.3B1E|0 #5.5978|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 #10.A84B|22 e22 h1|22 e22 h1|0 #8.1AB3|0 #5.170D|0 #9.0B7E|AV|0 O=x #7.52A5~0 O=x #11.6C43|0 #15.846D" },
+    { "_o__stricmp", "AV|AV|AV|AV|AV|AV|25~1|25~1|25~1|25~1|25~1|AV|AV|98~1|0|-98~-1|0|-25~-1|-25~-1|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|25~1|AV" },
+    { "_o__stricoll", "AV|AV|AV|AV|AV|AV|25|25|25|25|25|AV|AV|98|0|-98|0|-25|-25|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|25|AV" },
+    { "_o__strlwr_s", "0|0|0|0|0|0|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|AV|AV|0|0|0|0|0|0|0|22 e22 h1|22 e22 h1|0 #6.2EE7|22 e22 h1 #1.0000|0|AV|0 O=x P=x #112.C6A3~0 O=x P=x #120.55B6|0" },
+    { "_o__strncoll", "AV|AV|AV|AV|AV|AV|-1|-1|-1|-1|-1|AV|AV|1|0|-1|0|1|1|0|set e22 h1|set e22 h1|0|0|0|0|0|0" },
+    { "_o__strnicmp", "set e22 h1~AV|set e22 h1~AV|set e22 h1~AV|set e22 h1~AV|set e22 h1~AV|set e22 h1~AV|25~1|25~1|25~1|25~1|25~1|AV|AV|98~1|0|-98~-1|0|set e22 h1~-1|set e22 h1~-1|0|set e22 h1|set e22 h1|0|0|0|0|0|0" },
+    { "_o__strnicoll", "AV|AV|AV|AV|AV|AV|25|25|25|25|25|AV|AV|98|0|-98|0|-25|-25|0|set e22 h1|set e22 h1|0|0|0|0|0|0" },
+    { "_o__strnset_s", "||||||0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0|22 e22 h1 #1.0000|0|AV|0|0" },
+    { "_o__strset_s", "||||||0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.4932~0 O=x P=x #120.E194|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|0 O=x P=x #112.C603~0 O=x P=x #120.8EE4|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|0 #8.7470|22 e22 h1 #1.0000|0 #1.0000|AV|0 O=0 P=0 #112.940D~0 O=0 P=0 #120.04E0|0 #1.0000" },
+    { "_o__strtime_s", "0 #9.5615|34 e34 h1 #1.0000|0 #9.5615|34 e34 h1 #1.0000|0 #9.5615|34 e34 h1 #1.0000|0 O=x #1.34F2~0 O=x #5.E8D4|0 O=x #1.34F2~0 O=x #5.E8D4|0 O=x #1.34F2~0 O=x #5.E8D4|0 O=x #1.34F2~0 O=x #5.E8D4|0 O=x #1.34F2~0 O=x #5.E8D4|AV|AV|AV|AV|0 #9.5615|0 #9.5615|AV|AV|0 #9.5615|22 e22 h1|22 e22 h1|0 #8.E4BB|34 e34 h1 #1.0000|0 #9.5615|AV|0 O=x #1.34F2~0 O=x #5.E8D4|0 #9.5615" },
+    { "_o__strtoi64", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o__strtoui64", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o__strupr_s", "0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0|0|0|0|0|AV|AV|AV|AV|0 #1.2753|0 #1.2753|AV|AV|0 #1.2753|22 e22 h1|22 e22 h1|0 #2.7DAD|22 e22 h1 #1.0000|0 #1.2753|AV|0|0 #1.2753" },
+    { "_o__ui64toa_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|0 #5.8334~AV|34 e34 h1 #3.6CF4~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|AV|AV|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1|22 e22 h1~AV|0 O=x~AV|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__ui64tow_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|0 #8.6DC8~AV|34 e34 h1 #4.DF23~AV|22 e22 h1 #1.0000~AV|22 e22 h1 #1.0000~AV|AV|AV|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1 O=x~22 e22 h1 #1.0000|22 e22 h1|22 e22 h1~AV|0 O=48~AV|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__ultoa_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #5.8334|34 e34 h1 #3.6CF4|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__ultow_s", "AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 #8.6DC8|34 e34 h1 #4.DF23|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1|22 e22 h1|0 O=48|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__umask_s", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__unlink", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__waccess", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__waccess_s", "22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1||22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__wasctime", "0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|AV|AV|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|AV|0 e22 h1|0 e22 h1" },
+    { "_o__wasctime_s", "34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|34 e34 h1 #1.0000|22 e22 h1|22 e22 h1|34 e34 h1 #2.5C6B|34 e34 h1 #2.5C6B|34 e34 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__wchdir", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__wcserror_s", "0 #18.299B|0 #4.430A|0 #18.299B|0 #4.430A|0 #18.299B|0 #10.A475|0 O=x #30.8FBF~0 O=x #34.C0EB|0 O=x #24.DE7A~0 O=x #28.45E3|0 O=x #30.8FBF~0 O=x #34.C0EB|0 O=x #24.DE7A~0 O=x #28.45E3|0 O=x #24.DE7A~0 O=x #28.45E3|AV|AV|AV|AV|0 #30.43DE|0 #30.43DE|AV|AV|0 #16.B691|22 e22 h1|22 e22 h1|0 #18.DAD8|0 #9.CDEE|0 #8.B7A9|AV|0 O=x #10.F05F~0 O=x #14.40A1|0 #16.B691" },
+    { "_o__wcsicmp", "AV|AV|AV|AV|AV|AV|23033|23033|23033|23033|23033|AV|AV|25088|98|-25088|-98|2055|-23033|AV|AV|AV|AV|AV|AV|AV|-2055|AV" },
+    { "_o__wcsicoll", "AV|AV|AV|AV|AV|AV|23033|23033|23033|23033|23033|AV|AV|25088|98|-25088|-98|2055|-23033|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|-2055|AV" },
+    { "_o__wcslwr_s", "0|0|0|0|0|0|0|0|0|0|0|AV|AV|AV|AV|0|0|AV|AV|0|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|0 #6.CD24|AV|0|0" },
+    { "_o__wcsnset_s", "||||||0 O=x P=x #112.DBEF~0 O=x P=x #120.1BA7|0 O=x P=x #112.3B0E~0 O=x P=x #120.4103|0 O=x P=x #112.DBEF~0 O=x P=x #120.1BA7|0 O=x P=x #112.3B0E~0 O=x P=x #120.4103|0 O=x P=x #112.3B0E~0 O=x P=x #120.4103|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|0|AV|0|0" },
+    { "_o__wcsset_s", "||||||0 O=x P=x #112.DBEF~0 O=x P=x #120.1BA7|0 O=x P=x #112.3B0E~0 O=x P=x #120.4103|0 O=x P=x #112.DBEF~0 O=x P=x #120.1BA7|0 O=x P=x #112.3B0E~0 O=x P=x #120.4103|0 O=x P=x #112.3B0E~0 O=x P=x #120.4103|AV|AV|AV|AV|0 #1.07B9|0 #1.07B9|AV|AV|0 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #15.EA9F|22 e22 h1 #8.7470|0 #8.E8E1|AV|0 O=0 P=0 #112.940D~0 O=0 P=0 #120.04E0|0 #1.0000" },
+    { "_o__wcstoi64", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o__wcsupr_s", "0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0 #1.2753|0|0|0|0|0|AV|AV|AV|AV|0 #1.2753|0 #1.2753|AV|AV|0 #1.2753|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|0 #2.185D|AV|0|0 #1.2753" },
+    { "_o__wctime32", "set|set|set|set|set|set|set|set|set|set|set|AV|AV|set|set|set|set|set|set|set|set|0 e22 h1|set|set|set|AV|set|set" },
+    { "_o__wctime64", "0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|AV|AV|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22|0 e22 h1|0 e22|0 e22|0 e22|AV|0 e22|0 e22" },
+    { "_o__wctime64_s", "34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|34 e34 h1 #1.0000|22 e22 h1|22 e22 h1|34 e34 h1 #2.5C6B|34 e34 h1 #2.5C6B|34 e34 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__wctomb_l", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|1 #1.05BE|AV|0|1 #1.072B|1 #1.02DF|1 #1.072B|-1 e42|-1 e42|1 #1.16F8" },
+    { "_o__wfdopen", "|||||||||||||||0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1||0 e22 h1||||||0 e22 h1|" },
+    { "_o__wfindfirst32", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
+    { "_o__wfindfirst64", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
+    { "_o__wfindnext64", "||||||||||||||||||||-1 e22 h1|||||||" },
+    { "_o__wfopen", "|||||||||||||||0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1||0 e22 h1|0 e22 h1||||0 e22 h1|0 e22 h1|" },
+    { "_o__wfopen_s", "||||||||||||||||||||22 e22 h1 B=x|22 e22 h1|||||22 e22 h1 O=0|" },
+    { "_o__wfullpath", "AV|AV|AV|AV|AV|AV|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|0 e34|AV|AV|AV||set|AV|AV|AV|0 e34|0 e34|AV" },
+    { "_o__wgetcwd", "0 e34|0 e34|0 e34|0 e34|0 e34|0 e34||||||AV|AV|AV|AV|||AV|AV|0 e34|0 e22 h1||0 e34|0 e34|0 e34|AV||0 e34" },
+    { "_o__wgetdcwd", "|||||||||||||||||||||||||0 e22 h1||" },
+    { "_o__wgetenv_s", "AV|AV|AV|AV|AV|AV|||34 O=129 #1.0000|34 O=129 #1.0000|34 O=129 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #5.E15B~22 e22 h1 #1.0000" },
+    { "_o__wmakepath", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns|AV|AV|AV|AV|returns O=x~returns O=x #2.67FD|AV" },
+    { "_o__wmakepath_s", "AV|AV|AV|AV|34 e34 h1 #16.526D|34 e34 h1 #8.E911|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|34 e34 h1 #17.D8ED|22 e22 h1|22 e22 h1|0 #2.5C6B|0 #2.5C6B|0 #1.0000|AV|0 O=x|0 #1.0000" },
+    { "_o__wmkdir", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__wmktemp", "0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|0 e22 h1 O=x|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|AV|AV|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1|0 e22 h1 #2.5C6B|0 e22 h1 #2.5C6B|set e2 #6.7937|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
+    { "_o__wmktemp_s", "22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|22 e22 h1 O=x|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|0 e2 #6.7937|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o__wputenv", "-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|AV|AV|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22|-1 e22 h1|-1 e22|-1 e22|-1 e22|AV|-1 e22|-1 e22" },
+    { "_o__wputenv_s", "AV|AV|AV|AV|AV|AV|0|0|0|0|0|AV|AV|0|0|0|0|0|0|AV|22 e22 h1|22 e22 h1|AV|AV|AV|AV|0|AV" },
+    { "_o__wremove", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__wrename", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
+    { "_o__write", "-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1|-1 e9 h1||-1 e9 h1|-1 e9 h1" },
+    { "_o__wrmdir", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o__wsearchenv_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|||22 e22 h1|AV|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__wsplitpath", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV" },
+    { "_o__wstat64", "||||||||||||||||||||-1 e22 h1|-1 e22 h1 O=0 #48.EEB5~-1 e22 h1 O=0 #52.D238||||||" },
+    { "_o__wstrdate_s", "0 #16.27D2|34 e34 h1 #1.0000|0 #16.27D2|34 e34 h1 #1.0000|0 #16.27D2|34 e34 h1 #1.0000|0 O=x #10.72E8~0 O=x #14.92C3|0 O=x #10.72E8~0 O=x #14.92C3|0 O=x #10.72E8~0 O=x #14.92C3|0 O=x #10.72E8~0 O=x #14.92C3|0 O=x #10.72E8~0 O=x #14.92C3|AV|AV|AV|AV|0 #16.27D2|0 #16.27D2|AV|AV|0 #16.27D2|22 e22 h1|22 e22 h1|0 #18.D20F|34 e34 h1 #2.5C6B|0 #8.CF5B|AV|0 O=x #10.72E8~0 O=x #14.92C3|0 #16.27D2" },
+    { "_o__wstrtime_s", "0 #16.6B0D|34 e34 h1 #1.0000|0 #16.6B0D|34 e34 h1 #1.0000|0 #16.6B0D|34 e34 h1 #1.0000|0 O=x #10.91CC~0 O=x #14.E50A|0 O=x #10.91CC~0 O=x #14.E50A|0 O=x #10.91CC~0 O=x #14.E50A|0 O=x #10.91CC~0 O=x #14.E50A|0 O=x #10.91CC~0 O=x #14.E50A|AV|AV|AV|AV|0 #16.6B0D|0 #16.6B0D|AV|AV|0 #16.6B0D|22 e22 h1|22 e22 h1|0 #18.1157|34 e34 h1 #2.5C6B|0 #8.8CD5|AV|0 O=x #10.91CC~0 O=x #14.E50A|0 #16.6B0D" },
+    { "_o__wtoi", "0|0|0|0|0|0|0|0|0|0|0|AV|AV|0|0|0|0|0|0|0|0|0 e22 h1|0|0|0|AV|0|0" },
+    { "_o__wtoi64", "0|0|0|0|0|0|0|0|0|0|0|AV|AV|0|0|0|0|0|0|0|0|0 e22 h1|0|0|0|AV|0|0" },
+    { "_o__wtol", "0|0|0|0|0|0|0|0|0|0|0|AV|AV|0|0|0|0|0|0|0|0|0 e22 h1|0|0|0|AV|0|0" },
+    { "_o__wunlink", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_asctime", "0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|AV|AV|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1||0 e22 h1|0 e22 h1|0 e22 h1|AV|0 e22 h1|0 e22 h1" },
+    { "_o_asctime_s", "34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|34 e34 h1 #1.0000|22 e22 h1|22 e22 h1|34 e34 h1 #1.0000|34 e34 h1 #1.0000|34 e34 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o_atoi", "0|0|0|0|0|0|0|0|0|0|0|AV|AV|0|0|0|0|0|0|0|0|0 e22 h1|0|0|0|AV|0|0" },
+    { "_o_atol", "0|0|0|0|0|0|0|0|0|0|0|AV|AV|0|0|0|0|0|0|0|0|0 e22 h1|0|0|0|AV|0|0" },
+    { "_o_bsearch", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0|AV|AV|0|0|0|0|0|0" },
+    { "_o_fclose", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_feof", "|||||||||||||||||||||0 e22 h1||||||" },
+    { "_o_ferror", "|||||||||||||||||||||0 e22 h1||||||" },
+    { "_o_fgetc", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_fgets", "|||||||||||||||||||0 e22 h1|||0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o_fopen", "|||||||||||||||0 e22 h1||0 e22 h1|0 e22 h1||0 e22 h1|0 e22 h1|||||0 e22 h1|" },
+    { "_o_fopen_s", "||||||||||||||||||||22 e22 h1 B=x|22 e22 h1|||||22 e22 h1 O=0|" },
+    { "_o_fputs", "||||||||||||||||||||-1 e22 h1|||||||" },
+    { "_o_fread", "||||||||||||||||||||||0|0|0|0|0|0" },
+    { "_o_freopen", "|||||||||||||||||||0 e22 h1|||0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o_fseek", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_ftell", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_fwrite", "||||||||||||||||||||||0|0|0|0|0|0" },
+    { "_o_getenv", "set|set|set|set|set|set|set|set|set|set|set|AV|AV|set|set|set|set|set|set|set|set|0 e22 h1|0|0|set|AV|set|set" },
+    { "_o_getenv_s", "AV|AV|AV|AV|AV|AV|34 O=65 #1.0000|34 O=65 #1.0000|0 O=7 #6.2D52|34 O=7 #1.0000|34 O=7 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #7.25BC~22 e22 h1 #3.79EF|22 e22 h1 #7.25BC~22 e22 h1 #3.79EF|22 e22 h1|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #7.25BC~22 e22 h1 #3.79EF" },
+    { "_o_mblen", "1|1|1|1|1|1|1|1|1|1|1|AV|AV|1|1|1|1|1|1|1|0|0|1|1|1|AV|1|1" },
+    { "_o_mbsrtowcs", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|-1 e22 h1||AV|AV|AV|0|AV|AV" },
+    { "_o_mbstowcs", "AV|AV|AV|AV|AV|AV|1 O=97|1 O=97|1 O=97|1 O=97|1 O=97|AV|AV|AV|AV|3 #3.E510|1|AV|AV|0|-1 e22 h1|128|0|0|0|0|0|0" },
+    { "_o_mbstowcs_s", "AV|AV|AV|AV|AV|AV|0 O=7 #11.DB75|34 e34 h1 O=0 #1.0000|0 O=2|0 O=2|0 O=2|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|0 O=x|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #5.E15B~22 e22 h1 #1.0000" },
+    { "_o_memcpy_s", "0 #2.74AD|34 e34 h1 #2.B8D6|34 e34 h1 #9.45C0|0|34 e34 h1 #9.45C0|34 e34 h1 #5.1F91|AV|AV|AV|AV|AV|AV|AV|AV|AV|||AV|AV|22 e22 h1 #9.45C0|34 e34 h1|22 e22 h1|0|0|0|0|0|0" },
+    { "_o_puts", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_qsort", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV||returns|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1" },
+    { "_o_qsort_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns e22 h1|returns|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1|returns e22 h1" },
+    { "_o_rand_s", "|||||||||||AV|AV|AV|AV|||AV|AV|||returns e22 h1||||AV||" },
+    { "_o_remove", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_rename", "||||||||||||||||||||-1 e22 h1|-1 e22 h1||||||" },
+    { "_o_rewind", "|||||||||||||||||||||returns e22 h1||||||" },
+    { "_o_setvbuf", "|||||||||||||||||||||-1 e22 h1||||||" },
+    { "_o_strcat_s", "0 #7.2D8E|34 e34 h1 #3.D09E|0 #2.88D7|0 #2.88D7|0 #7.2D8E|0 #2.88D7|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1||22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o_strcoll", "AV|AV|AV|AV|AV|AV|-1|-1|-1|-1|-1|AV|AV|1|0|-1|0|1|1|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|-1|AV" },
+    { "_o_strcpy_s", "0 #6.2D52|34 e34 h1 #3.74AD|0|0|0 #6.2D52|0|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #1.0000|22 e22 h1 #1.0000|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o_strerror_s", "0 #10.A84B|0 #3.F77A|0 #10.A84B|0 #3.F77A|0 #10.A84B|0 #6.9A7F|0 O=x #11.C9A1~0 O=x #15.E6AF|0 O=x #8.BE9A~0 O=x #12.3080|0 O=x #11.C9A1~0 O=x #15.E6AF|0 O=x #8.BE9A~0 O=x #12.3080|0 O=x #8.BE9A~0 O=x #12.3080|AV|AV|AV|AV|0 #16.E300|0 #16.E300|AV|AV|0 #9.3D81|22 e22 h1|22 e22 h1|0 #8.AB92|0 #5.876F|0 #9.3D81|AV|0 O=x #1.34F2~0 O=x #5.B5F9|0 #9.3D81" },
+    { "_o_strftime", "AV|AV|AV|AV|6 #6.2D52|1|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1|0 e22 h1|0 e22 h1 #1.0000|0 e22 h1 #1.0000|0 e22 h1 #1.0000|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
+    { "_o_strncat_s", "0 #4.CBD5|80 #2.88D7|0 #2.88D7|0 #2.88D7|0 #7.2D8E|0 #2.88D7|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0|0|0|0|0|0" },
+    { "_o_strncpy_s", "0 #3.4DB8|80 #2.0314|0|0|0 #6.2D52|0|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0 #1.0000|0 #1.0000|0 #1.0000|AV|0 O=x|0 #1.0000" },
+    { "_o_strtod", "AV|AV|AV|AV|AV|AV|returns B=x|returns B=x|returns B=x|returns B=x|returns B=x|AV|AV|returns B=x|returns B=x|AV|AV|returns O=x|returns O=x|AV|returns|!returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_strtof", "AV|AV|AV|AV|AV|AV|returns B=x|returns B=x|returns B=x|returns B=x|returns B=x|AV|AV|returns B=x|returns B=x|AV|AV|returns O=x|returns O=x|AV|returns|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_strtok_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|set B=x|set B=x|0 e22 h1|0 e22 h1|AV|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o_strtol", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_strtoul", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_tmpfile_s", "0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|0 O=x|0 O=x|0 O=x|0 O=x|0 O=x|AV|AV|AV|AV|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|22 e22 h1|0 B=x|0 B=x|0 B=x|AV|0 O=x|0 B=x" },
+    { "_o_ungetc", "||||||||||||||||||||-1 e22 h1|||||||" },
+    { "_o_wcscat_s", "0 #8.20BC|34 e34 h1 #5.F5C4|0 #13.1EC8|34 e34 h1 #4.39F8|0 #8.20BC|34 e34 h1 #10.A40F|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o_wcscoll", "AV|AV|AV|AV|AV|AV|1|1|1|1|1|AV|AV|1|1|-1|-1|1|-1|AV|set e22 h1|set e22 h1|AV|AV|AV|AV|-1|AV" },
+    { "_o_wcscpy_s", "0 #7.19CC|34 e34 h1 #5.A65B|0 #11.DB75|34 e34 h1 #4.E510|0 #7.19CC|34 e34 h1 #10.4453|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|22 e22 h1 #2.5C6B|22 e22 h1 #2.5C6B|22 e22 h1 #1.0000|AV|22 e22 h1 O=x|22 e22 h1 #1.0000" },
+    { "_o_wcsftime", "AV|AV|AV|AV|3 #7.19CC|0 e34 #1.0000|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|0 e22 h1 #1.0000|0 e22 h1|0 e22 h1|0 e22 h1 #2.5C6B|0 e22 h1 #2.5C6B|0 e22 h1 #1.0000|AV|0 e22 h1 O=x|0 e22 h1 #1.0000" },
+    { "_o_wcsncat_s", "0 #8.20BC|80 #4.2424|0 #13.1EC8|34 e34 h1 #4.39F8|0 #8.20BC|34 e34 h1 #10.A40F|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0|0|0|0|0|0" },
+    { "_o_wcsncpy_s", "0 #7.19CC|80 #5.4729|0 #11.DB75|0 #3.7D34|0 #7.19CC|34 e34 h1 #10.4453|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1|22 e22 h1|0 #2.5C6B|0 #2.5C6B|0 #1.0000|AV|0 O=x|0 #1.0000" },
+    { "_o_wcsrtombs", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|-1 e22 h1|AV|AV|AV|AV|0|AV|AV" },
+    { "_o_wcstod", "AV|AV|AV|AV|AV|AV|returns B=x|returns B=x|returns B=x|returns B=x|returns B=x|AV|AV|returns B=x|returns B=x|AV|AV|returns O=x|returns O=x|AV|returns|!returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_wcstof", "AV|AV|AV|AV|AV|AV|returns B=x|returns B=x|returns B=x|returns B=x|returns B=x|AV|AV|returns B=x|returns B=x|AV|AV|returns O=x|returns O=x|AV|returns|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_wcstok_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|set B=x|set B=x|0 e22 h1|0 e22 h1|AV|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1|0 e22 h1" },
+    { "_o_wcstol", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_wcstombs", "AV|AV|AV|AV|AV|AV|1 O=x|1 O=x|1 O=x|1 O=x|1 O=x|AV|AV|AV|AV|-1 e42|3 #2.74AD|-1 e42|-1 e42|0|-1 e22 h1|-1 e42|0|0|0|0|0|0" },
+    { "_o_wcstombs_s", "AV|AV|AV|AV|AV|AV|42 e42 O=0 #1.0000|42 e42 O=0 #1.0000|0 O=5 #4.16D2|34 e34 O=0 #1.0000|80 O=3 #1.8A60|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|22 e22 h1 #5.E15B~22 e22 h1 #1.0000|0 O=x|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #8.7470~22 e22 h1 #4.2C47|22 e22 h1 #4.588E~22 e22 h1 #2.B8D6|AV|22 e22 h1 O=0|22 e22 h1 #5.E15B~22 e22 h1 #1.0000" },
+    { "_o_wcstoul", "AV|AV|AV|AV|AV|AV|0 B=x|0 B=x|0 B=x|0 B=x|0 B=x|AV|AV|0 B=x|0 B=x|AV|AV|0 e22 h1 O=x|0 e22 h1 O=x|AV|0 e22 h1|0 e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o_wctomb", "1 #1.05BE|1 #1.07B9|1 #1.05BE|1 #1.07B9|1 #1.05BE|1 #1.0F72|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|-1 e42|1 #1.05BE|1 #1.0000|0|1 #1.072B|1 #1.02DF|1 #1.072B|-1 e42|-1 e42|1 #1.16F8" },
+    { "_o_wctomb_s", "22 e22 h1 #4.075E~AV|22 e22 h1 #4.075E~42 e42 #4.075E|22 e22 h1 #4.075E~42 e42 #4.075E|22 e22 h1 #4.075E~AV|22 e22 h1 #4.075E~42 e42 #4.075E|22 e22 h1 #4.075E~42 e42 #4.075E|42 e42 O=-1|42 e42 O=-1|42 e42 O=-1|42 e42 O=-1|42 e42 O=-1|AV|AV|AV|AV|42 e42 #4.075E|42 e42 #4.075E|AV|AV|42 e42 #4.075E|22 e22 h1 #4.075E|22 e22 h1~0 O=x|34 e34 h1 #4.075E|34 e34 h1 #4.075E|34 e34 h1 #4.075E|AV|34 e34 h1 O=-1|34 e34 h1 #4.075E" },
+    { "_o_wmemcpy_s", "0 #5.1E36|34 e34 h1 #3.43A0|34 e34 h1 #17.52AF|0 #1.4E09|34 e34 h1 #17.52AF|34 e34 h1 #9.9D44|AV|AV|AV|AV|AV|AV|AV|AV|AV|||AV|AV|22 e22 h1 #17.52AF|34 e34 h1|22 e22 h1|0|0|0|0|0|0" },
+    { "_o_wmemmove_s", "0 #5.1E36|34 e34 h1|34 e34 h1|0 #1.4E09|34 e34 h1|34 e34 h1|AV|AV|AV|AV|AV|AV|AV|34 e34 h1|34 e34 h1|34 e34 h1|34 e34 h1|AV|AV|22 e22 h1|34 e34 h1|22 e22 h1|0|0|0|0|0|0" },
+    { "_o_strtold", "AV|AV|AV|AV|AV|AV|returns B=x|returns B=x|returns B=x|returns B=x|returns B=x|AV|AV|returns B=x|returns B=x|AV|AV|returns O=x|returns O=x|AV|returns|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o__splitpath_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|34 e34 h1 O=x P=x #1.0000|0 O=x P=x #1.0000|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|AV|22 e22 h1|22 e22 h1 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__wsplitpath_s", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|22 e22 h1 #1.0000|22 e22 h1 #1.0000|0 O=x P=x #1.0000~0 O=x P=x #5.2F2C|0 O=x P=x #7.C565~0 O=x P=x #11.5D5C|AV|AV|22 e22 h1 O=x|22 e22 h1 O=x|AV|22 e22 h1|22 e22 h1 O=x|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1|22 e22 h1" },
+    { "_o__strtod_l", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o__strtof_l", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+    { "_o__wcstod_l", "AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|AV|returns e22 h1 O=0|AV|AV|AV|AV|AV|AV" },
+};
 /* END */
 
 static char out[600];
@@ -787,7 +1034,7 @@ static int no_answer(const char *n)
 {
     char key[80];
     snprintf(key, sizeof key, " %s ", strncmp(n, "_o_", 3) ? n : n + 3);
-    return strstr(" _splitpath _wsplitpath _makepath _wmakepath qsort qsort_s _ftime64 rewind strtod strtof wcstod wcstof rand_s ", key) != NULL;
+    return strstr(" _splitpath _wsplitpath _makepath _wmakepath qsort qsort_s _ftime64 rewind strtod strtof strtold wcstod wcstof rand_s _strtod_l _strtof_l _wcstod_l ", key) != NULL;
 }
 static void one(const char *name, int p)
 {
@@ -802,6 +1049,71 @@ static void one(const char *name, int p)
     end();
     __asm__ volatile("fninit");                             /* a double that nobody took */
 }
+/* the second round: a buffer and two out parameters filled with a pattern, and every byte the call leaves in them; first without a handler,
+ * then with one */
+enum { O = -102, P = -103, L = -104, W = -105, T = -106, WT = -107 };   /* the out parameters, "abcdef" narrow and wide, B with "abXXXXXX" */
+static const int deep_pat[][9] = { { B, 10, L, 3, O, P }, { B, 3, L, -1, O, P }, { B, 10, W, -1, O, P }, { B, 3, W, 2, O, P }, { B, 10, L, L, L, L }, { B, 6, W, W, W, W },
+    { O, B, 10, L, -1 }, { O, B, 3, L, 10 }, { O, B, 10, W, 4 }, { O, B, 3, W, 10 }, { O, B, 3, W, -1 }, { 1234, B, 10, 10 }, { 1234, B, 3, 10 }, { L, B, 3, O, 4, P, 5 },
+    { W, B, 3, O, 9, P, 9 }, { B, L, 3, O }, { B, W, 3, O }, { L, O, B, 300 }, { W, O, B, 300 }, { B, 10, 0, L, W }, { B, 0, L, 1 }, { 0, O, W, 3 }, { T, 9 }, { T, 5 }, { WT, 9 }, { 3, O }, { O, L }, { B, 40 } };
+enum { DEEPS = sizeof deep_pat / sizeof *deep_pat };
+#ifndef MOVED                                              /* -DMOVED=n: every address is another one, to find the answers that hang on one (list ... deep) */
+#define MOVED 0
+#endif
+static char dump[400];
+static struct { BYTE room[16 + MOVED], b[4096], out[2][64]; } area, was;
+static const struct { char room[16 + MOVED], text[8]; WCHAR wide[8]; } abc = { "", "abcdef", L"abcdef" };
+static int masked, address;                                 /* a name or a date in the buffer: any digit is a 9; an address is stored there */
+static void fill(int t)                                     /* T, WT, or how many bytes of "a" */
+{
+    memset(&area, 0x5A, sizeof area); memcpy(area.b, "a\0\0", t > 0 ? t : 0);
+    if (t == T) strcpy((char *)area.b, "abXXXXXX"); else if (t == WT) wcscpy((WCHAR *)area.b, L"abXXXXXX");
+    was = area;
+}
+/* an out parameter: the number in it, then the bytes behind it, "x" for an address */
+static void left(void)
+{
+    UINT hash = 0; int n = 0; dump[0] = 0;
+    if (address && memcmp(area.b, was.b, sizeof(void *))) { SAY(" B=x"); memcpy(area.b, was.b, sizeof(void *)); }
+    for (int i = 0; i < 2; i++) {
+        intptr_t v; int low;
+        if (!memcmp(area.out[i], was.out[i], sizeof v)) continue;
+        memcpy(&v, area.out[i], sizeof v); memcpy(&low, area.out[i], 4);
+        if (!memcmp(area.out[i] + 4, was.out[i] + 4, sizeof v - 4) && sizeof v > 4) v = low;
+        if ((UINT)((int)v + 65536) > 131072 || (int)v != v) SAY(" %c=x", "OP"[i]); else SAY(" %c=%d", "OP"[i], (int)v);
+        memcpy(area.out[i], was.out[i], sizeof v);
+    }
+    const BYTE *now = (const BYTE *)&area + sizeof area.room, *then = (const BYTE *)&was + sizeof area.room;   /* b, then out */
+    for (int i = 0; i < (int)(sizeof area - sizeof area.room); i++) if (now[i] != then[i]) {
+        BYTE c = now[i];
+        if (masked && c >= '0' && c <= '9') c = '9';
+        hash = (hash ^ (UINT)i) * 16777619; hash = (hash ^ c) * 16777619;
+        if (n++ < 40) snprintf(dump + strlen(dump), 12, " %X:%02X", i, c);
+    }
+    if (n) SAY(" #%d.%04X", n, (hash ^ hash >> 16) & 0xFFFF);
+}
+static WCHAR deep_dir[MAX_PATH];
+static void two(const char *name, int p)
+{
+    void *f = (void *)GetProcAddress(dll, name);
+    const int at = stream_at(name), cvt = strstr(name, "cvt_s") != NULL;
+    intptr_t a[9];
+    if (!f || (at >= 0 && deep_pat[p][at]) || strstr(name, "_recalloc") || (!cvt && strstr(name, "cvt"))) { number++; return; }
+    fill(cvt ? 0 : deep_pat[p][0] == T || deep_pat[p][0] == WT ? deep_pat[p][0] : strstr(name, "wcs") || strstr(name, "ws") || strstr(name, "tow") || strstr(name, "_o__w") || strstr(name, "_o_w") ? 4 : 2); masked = strstr(name, "date") || strstr(name, "strtime") || strstr(name, "mktemp");
+    address = strstr(name, "_strto") || (strstr(name, "_wcsto") && !strstr(name, "_wcstom")) || strstr(name, "tmpfile_s") || strstr(name, "dupenv") || strstr(name, "tzname") || strstr(name, "fopen_s");
+    for (int i = 0; i < 9; i++) { const int v = deep_pat[p][i]; a[i] = v == B || v == T || v == WT ? (intptr_t)area.b : v == O || v == P ? (intptr_t)area.out[v == P] : v == L ? (intptr_t)abc.text : v == W ? (intptr_t)abc.wide : v; }
+    if (!begin()) return;
+    ERRNO = 77;
+    if (cvt) {                                              /* a number: the last four calls lack one argument */
+        static const double value[] = { 1.5, -123.456, -0.0001 };
+        void *const b = p == 24 ? NULL : area.b, *const dec = p == 25 ? NULL : area.out[0], *const sign = p == 26 ? NULL : area.out[1];
+        const size_t size = p == 27 ? 0 : p % 6 < 3 ? 10 : 4; const int digits = (const int[]) { 3, -1, 0, 4, 2 }[p / 6];
+        if (!__builtin_setjmp(jb)) say(strstr(name, "gcvt") ? FN(int, name, void *, size_t, double, int)(b, size, value[p % 3], digits)
+                                                         : FN(int, name, void *, size_t, double, int, void *, void *)(b, size, value[p % 3], digits, dec, sign));
+    } else if (!__builtin_setjmp(jb)) { intptr_t r = ((intptr_t (__cdecl *)(intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t))f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]); if (no_answer(name)) SAY("returns"); else say(r); }
+    end();
+    if (!fault) left();
+    __asm__ volatile("fninit");
+}
 static void names(void)
 {
     if (strcmp(dll_name, "ucrtbase") || parts) return;
@@ -815,6 +1127,36 @@ static void names(void)
             if (*out) { snprintf(what, sizeof what, "%s, arguments %d", table[i].name, p); check(what, want[p]); }
         }
     }
+}
+static void no_handler(void) { if (GetProcAddress(dll, "_set_invalid_parameter_handler")) FN(void *, "_set_invalid_parameter_handler", void *)(NULL); }   /* msvcrt.dll has none */
+static void deep(void)
+{
+    WCHAR before[MAX_PATH];
+    if (strcmp(dll_name, "ucrtbase") || parts) return;
+    GetCurrentDirectoryW(MAX_PATH, before); FN(void, "_tzset", void)();
+    GetTempPathW(MAX_PATH, deep_dir); swprintf(deep_dir + wcslen(deep_dir), 30, L"unasked_%lu", GetCurrentProcessId()); CreateDirectoryW(deep_dir, NULL); SetCurrentDirectoryW(deep_dir);
+    for (int h = 0; h < 2; h++) {
+        FN(void *, "_set_invalid_parameter_handler", void *)(h ? (void *)on_invalid : NULL);
+        for (int i = 0; i < (int)(sizeof deep_table / sizeof *deep_table); i++) {
+            const char *s = deep_table[i].text;
+            for (int p = 0; p < DEEPS; p++, s += *s == '|') {
+                char want[100], what[100], *cut; int n = 0;
+                while (*s && *s != '|') want[n++] = *s++;
+                want[n] = 0;
+                if (!n || (*want == '!' && !h)) { number++; continue; }
+                char *w = want + (*want == '!');
+                if ((cut = strchr(w, '~'))) { if (sizeof(void *) == 8) *cut = 0; else w = cut + 1; }
+                if (!h && (cut = strstr(w, " h"))) memmove(cut, cut + 3, strlen(cut + 3) + 1);
+                out[0] = dump[0] = 0; two(deep_table[i].name, p);
+                if (!*out) continue;
+                snprintf(what, sizeof what, "%s, second round %d, handler %d", deep_table[i].name, p, h);
+                n = failures; check(what, w);
+                if (failures > n && *dump) printf("    the bytes:%s\n", dump);
+            }
+        }
+    }
+    no_handler();
+    SetCurrentDirectoryW(before); RemoveDirectoryW(deep_dir);
 }
 static WCHAR file_w[MAX_PATH]; static char file_a[MAX_PATH];
 static void make_file(void)
@@ -875,6 +1217,8 @@ static void files(void)
     CALL("_getdcwd(0,NULL,-1)", say((intptr_t)FN(char *, "_getdcwd", int, char *, int)(0, NULL, -1));)
     CALL("_wgetdcwd(0,NULL,-1)", say((intptr_t)FN(WCHAR *, "_wgetdcwd", int, WCHAR *, int)(0, NULL, -1));)
     CALL("_wgetcwd(NULL,-1)", say((intptr_t)FN(WCHAR *, "_wgetcwd", WCHAR *, int)(NULL, -1));)
+    CALL("_write(-2,NULL,1)", say(FN(int, "_write", int, const void *, unsigned)(-2, NULL, 1));)
+    if (strcmp(dll_name, "msvcrt")) CALL("_o__write(-2,NULL,1)", say(FN(int, "_o__write", int, const void *, unsigned)(-2, NULL, 1));)
     CALL("_chdrive(0)", say(FN(int, "_chdrive", int)(0));)
 }
 static void dates(void)
@@ -891,14 +1235,13 @@ static void dates(void)
         CALL(what, say((int)FN(size_t, "strftime", char *, size_t, const char *, const void *)(b, 40, f, t));)
     }
 }
-static void no_handler(void) { if (GetProcAddress(dll, "_set_invalid_parameter_handler")) FN(void *, "_set_invalid_parameter_handler", void *)(NULL); }   /* msvcrt.dll has none */
 static int child(int from)
 {
     first = from; dll = LoadLibraryA(dll_name);
     AddVectoredExceptionHandler(1, veh);
     no_handler();
     if (!first) SetEnvironmentVariableA("PATH", "C:\\Windows");
-    names(); modes(); streams(); files(); dates();
+    names(); deep(); modes(); streams(); files(); dates();
     if (!parts && !strcmp(dll_name, "ucrtbase")) {          /* the calls that end a program, with a handler */
         FN(void *, "_set_invalid_parameter_handler", void *)((void *)on_invalid);
         const LONG at = *place; handled = 1; first = number = 0; modes(); streams(); files(); dates(); *place = at;
@@ -915,6 +1258,14 @@ int main(int argc, char **argv)
         no_handler();
         if (argc == 3 || argc == 4) { first = argc == 4 ? atoi(argv[3]) : 0; modes(); streams(); files(); dates(); fflush(stdout); ExitProcess(0); }
         int from = atoi(argv[3]), k = 0;
+        if (!strcmp(argv[4], "deep")) {
+            GetTempPathW(MAX_PATH, deep_dir); swprintf(deep_dir + wcslen(deep_dir), 30, L"unasked_%lu", GetCurrentProcessId()); CreateDirectoryW(deep_dir, NULL); SetCurrentDirectoryW(deep_dir);
+            char name[80]; FN(void, "_tzset", void)(); FILE *in = fopen(argv[5], "r");
+            while (fscanf(in, "%79s", name) == 1) for (int p = 0; p < 2 * DEEPS; p++, k++) if (k >= from) {
+                if (!(p % DEEPS)) FN(void *, "_set_invalid_parameter_handler", void *)(p ? (void *)on_invalid : NULL);
+                printf("%d %s %d ", k, name, p); fflush(stdout); out[0] = dump[0] = 0; two(name, p % DEEPS); printf("=> %s  {%s }\n", out, dump); }
+            fflush(stdout); ExitProcess(0);
+        }
         for (int i = 4; i < argc; i++) for (int p = 0; p < PATS; p++, k++) if (k >= from) { printf("%d %s %d ", k, argv[i], p); fflush(stdout); out[0] = 0; one(argv[i], p); printf("=> %s\n", out); }
         fflush(stdout); ExitProcess(0);
     }

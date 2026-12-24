@@ -2579,7 +2579,7 @@ TT_D intptr_t d__get_osfhandle(int fd) { return closed(fd) ? refuse_fd<D>() : tt
 TT_D int d__isatty(int fd) { return get_ioinfo_nolock(fd) == &badioinfo && fd != NO_CONSOLE_FD ? refuse_fd<D>(), 0 : tt__isatty(fd); }
 TT_D LONG d__lseek(int fd, LONG off, int whence) { return closed(fd) ? refuse_fd<D>() : tt__lseek(fd, off, whence); }
 TT_D int d__read(int fd, void *b, unsigned n) { return closed(fd) ? refuse_fd<D>() : tt__read(fd, b, n); }
-TT_D int d__write(int fd, const void *b, unsigned n) { REFUSE_IF(!b && n && !closed(fd), EINVAL_, -1) return tt__write(fd, b, n); }
+TT_D int d__write(int fd, const void *b, unsigned n) { REFUSE_IF(!b && n && !fd_closed(get_ioinfo_nolock(fd)), EINVAL_, -1) return tt__write(fd, b, n); }   /* -2 too is closed (sweep341 *._write(-2)) */
 TT_D int d__setmode(int fd, int m)
 {
     REFUSE_IF(m != O_TEXT_ && m != O_BINARY_ && m != O_WTEXT_ && m != O_U16TEXT_ && m != O_U8TEXT_, EINVAL_, -1)

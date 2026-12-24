@@ -1082,7 +1082,8 @@ template <crt_dll D> static int wcstombs_s_l(size_t *conv, char *d, size_t dn, c
     if (n != (size_t)-1 && u.size() > n) u.resize(whole(n));
     if (u.size() + 1 > dn) {
         if (n == (size_t)-1) { size_t k = whole(dn - 1); memcpy(d, u.data(), k); d[k] = 0; if (conv) *conv = k + 1; return 80 /* STRUNCATE */; }
-        memcpy(d, u.data(), u.size() < dn ? u.size() : dn); d[0] = 0;   /* (sweep324 p3.wcstombs_s short) */
+        if (D != CRT_SHARED) memcpy(d, u.data(), u.size() < dn ? u.size() : dn);   /* (sweep324 p3.wcstombs_s short) */
+        d[0] = 0;
         if (D == CRT_SHARED) { errno = ERANGE; return ERANGE; }
         return crt_refuse<D>(ERANGE);
     }

@@ -1195,7 +1195,7 @@ TT_EXPORTS("ucrtbase", ucrt_strtod,
     { "wcstod", (void *)ucrt_wcstod }, { "_wcstod_l", (void *)ucrt__wcstod_l }, { "wcstof", (void *)ucrt_wcstof }, { "_wcstof_l", (void *)ucrt__wcstof_l },
     { "wcstold", (void *)ucrt_wcstold }, { "_wcstold_l", (void *)ucrt__wcstold_l }, { "_wtof", (void *)ucrt__wtof }, { "_wtof_l", (void *)ucrt__wtof_l },
     { "_atodbl", (void *)ucrt__atodbl }, { "_atodbl_l", (void *)ucrt__atodbl_l }, { "_atoflt", (void *)ucrt__atoflt }, { "_o__atoflt", (void *)tt__atoflt },
-    { "_o_strtof", (void *)strto_o<float, char> }, { "_o_wcstof", (void *)strto_o<float, WCHAR> }, { "_o__strtod_l", (void *)strto_o_l<double, char> },
+    { "_o_strtold", (void *)strto_o<double, char> }, { "_o_strtof", (void *)strto_o<float, char> }, { "_o_wcstof", (void *)strto_o<float, WCHAR> }, { "_o__strtod_l", (void *)strto_o_l<double, char> },
     { "_o__strtof_l", (void *)strto_o_l<float, char> }, { "_o__wcstod_l", (void *)strto_o_l<double, WCHAR> })
 
 /* ================================================================== LC_TIME */

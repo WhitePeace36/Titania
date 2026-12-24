@@ -168,7 +168,8 @@ template <crt_dll D, class C> static int split_path_s(const C *p, C *d, size_t d
 {
     int r = split_path(p, d, dn, dir, dirn, f, fn, e, en);
     if (D == CRT_UCRT && r == EINVAL_ && d && !dn) *d = 0;   /* (sweep324 p3._splitpath_s ptr,0) */
-    return r == EINVAL_ ? crt_refuse<D>(r) : r ? fail(r) : 0;   /* no room: no handler (sweep341 none.*._splitpath_s(short)) */
+    if (r == EINVAL_ || (r && D == CRT_SHARED)) return crt_refuse<D>(r);
+    return r ? fail(r) : 0;   /* no room: no handler in the plain names (sweep341 none.*._splitpath_s(short)) */
 }
 static CDECL void tt__wsplitpath(const WCHAR *p, WCHAR *d, WCHAR *dir, WCHAR *f, WCHAR *e) { split_path_max(p, d, dir, f, e); }
 template <crt_dll D> static CDECL int tt__wsplitpath_s(const WCHAR *p, WCHAR *d, size_t dn, WCHAR *dir, size_t dirn, WCHAR *f, size_t fn, WCHAR *e, size_t en)
@@ -521,7 +522,7 @@ template <crt_dll D, class C> static int mktemp_s_impl(C *t, size_t size)
     int saved = errno;
     for (C letter = 'a'; letter <= 'z'; letter++) {
         *p = letter;
-        if (templ_free(t)) { errno = saved; return 0; }
+        if (templ_free(t)) { if (D != CRT_SHARED) errno = saved; return 0; }   /* (sweep324 p3._mktemp_s ok) */
     }
     t[0] = 0;
     return fail(EEXIST_);
@@ -753,7 +754,7 @@ template <crt_dll D> static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, 
     int need = (int)w.size();
     if (!dst) { if (ret) *ret = (size_t)need + 1; return 0; }
     bool trunc = count == (size_t)-1;
-    if ((size_t)need + 1 > n && !trunc) { memcpy(dst, w.data(), ((size_t)need < n ? (size_t)need : n) * 2); dst[0] = 0; return crt_refuse<D>(ERANGE_); }
+    if ((size_t)need + 1 > n && !trunc) { if (D != CRT_SHARED) memcpy(dst, w.data(), ((size_t)need < n ? (size_t)need : n) * 2); dst[0] = 0; return crt_refuse<D>(ERANGE_); }
     size_t out = (size_t)need + 1 > n ? n - 1 : (size_t)need;
     if (out < (size_t)need && out > 0 && w[out - 1] >= 0xD800 && w[out - 1] <= 0xDBFF) out--;
     memcpy(dst, w.data(), out * 2);
@@ -853,7 +854,8 @@ template <crt_dll D> static CDECL int tt__strerror_s(char *buf, size_t sz, const
     const char *msg = crt_strerror(errno, false);
     std::string out;
     if (prefix && *prefix) { out = prefix; out += ": "; }
-    out += msg ? msg : "Unknown error";                      /* no line end (sweep324 p3._strerror_s ok) */
+    out += msg ? msg : "Unknown error";
+    if (D == CRT_SHARED) out += '\n';                        /* not the plain names (sweep324 p3._strerror_s ok) */
     /* a prefix without room for ": " ends the program in ucrtbase.dll, with a handler too; with less than six
      * characters behind it it is left out (sweep357 err.*._strerror_s_mess.size_*). msvcrt.dll below that: any text */
     if (prefix && *prefix) {

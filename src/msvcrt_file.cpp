@@ -643,7 +643,7 @@ static CDECL int tt__stat64(const char *p, ms_stat64 *m)
     WCHAR *w = crt_path_to_w(p); ms_stat64 s; int r = tt_crt_stat_path(w, &s, false); free(w); if (!r) *m = s; return r;
 }
 CDECL int tt_crt::tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
-template <crt_dll D> static CDECL int fstat64_(int fd, ms_stat64 *m) { if (!m || fd == -1) { crt_refuse<D>(m ? EBADF : EINVAL); return -1; } return tt__fstat64(fd, m); }
+template <crt_dll D> static CDECL int fstat64_(int fd, ms_stat64 *m) { if (!m || fd == -1) { if (m) memset(m, 0, sizeof *m); crt_refuse<D>(m ? EBADF : EINVAL); return -1; } return tt__fstat64(fd, m); }
 /* _fstat32i64: 32-bit times, 64-bit size */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
 static_assert(sizeof(ms_stati64) == 48, "struct _stat32i64");

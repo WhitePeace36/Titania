@@ -107,10 +107,10 @@ template <crt_dll D = CRT_SHARED> int ecvt_impl(char *buf, size_t bufsz, double 
 template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign, bool secure)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
-        if (D != CRT_SHARED && buf && bufsz) buf[0] = 0;
+        if (buf && bufsz) buf[0] = 0;
         return crt_refuse<D>(EINVAL);
     }
-    if (!secure || !isfinite(number)) *sign = signbit(number) ? 1 : 0;
+    if (!secure || D == CRT_SHARED || !isfinite(number)) *sign = signbit(number) ? 1 : 0;
     if (!isfinite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
     double mag = fabs(number);
     int frac = ndigits > 350 ? 350 : ndigits < -350 ? -350 : ndigits;   /* below 0: tens, hundreds ... (Win11 26100: 25 at -1 is "3", 2) */
@@ -125,7 +125,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
     if (out.size() >= bufsz) {
         if (secure) {
             buf[0] = 0;
-            return crt_refuse<D>(ERANGE);                                   /* *sign stays (sweep324 p3._fcvt_s short) */
+            return crt_refuse<D>(ERANGE);                                   /* the plain names leave *sign (sweep324 p3._fcvt_s short) */
         }
         memcpy(buf, out.data(), bufsz - 1);
         buf[bufsz - 1] = 0;
@@ -133,7 +133,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
         return 0;
     }
     memcpy(buf, out.data(), out.size() + 1);
-    if (out.empty() && bufsz > 1) buf[1] = 0;                /* (sweep368 *._fcvt_s(b,10,count_-1)) */
+    if (D != CRT_SHARED && out.empty() && bufsz > 1) buf[1] = 0;                /* (sweep368 *._fcvt_s(b,10,count_-1)) */
     *sign = signbit(number) ? 1 : 0;
     *decpt = dp;
     return 0;
