@@ -17986,6 +17986,39 @@ static std::shared_ptr<ScriptSplit> script_split_of(const std::shared_ptr<Script
     return split;
 }
 
+/* The object whose method runs in scope, for a call of its member nm by the name alone; nm of the script or of the procedure: none. */
+struct ScriptMe {
+    ComBox<ScriptDispatchObj> obj;
+    VARIANT self;
+    const VARIANT *val = nullptr;
+    ScriptMe(ScriptDispatchObj *scope, const std::u16string &nm, bool itself /* calls_itself */)
+    {
+        tt_VariantInit(&self);
+        if (itself || !scope->has_own_member(nm)) obj = scope->proto_ref();
+        if (!obj || obj->ptr->custom_type_name().empty() || !obj->ptr->has_own_member(nm)) return;
+        self.vt = VT_DISPATCH; self.pdispVal = static_cast<IDispatch *>(obj->ptr);
+        val = &self;
+    }
+};
+
+/* VBScript: *v is what nm stands for in owner. The name of a Function, Sub or Property Get alone is a call of it; a variable with a
+ * reference to one (GetRef) is a value. */
+static HRESULT vbs_call_name(ScriptDispatchObj *owner, const std::u16string &nm, VARIANT *v)
+{
+    if (v->vt != VT_DISPATCH || !v->pdispVal) return S_OK;
+    ScriptMe me(owner, nm, false);
+    if (!(me.val ? me.obj->ptr : owner)->has_func_member(nm)) return S_OK;
+    auto *fn = static_cast<ScriptDispatchObj *>(try_acquire_script_dispatch(v->pdispVal));
+    if (!fn) return S_OK;
+    HRESULT hr = S_OK;
+    if (fn->is_script_func()) {
+        tt_VariantClear(v);
+        hr = fn->call_with_this(me.val, {}, v, nullptr);
+    }
+    fn->Release();
+    return hr;
+}
+
 static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                      const std::u16string &raw, VARIANT *out, bool want_res, int depth)
 {
@@ -20270,6 +20303,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             bool callee_is_ident = !callee.empty() && script_is_ident_start(callee[0]);
             for (size_t ci = 1; callee_is_ident && ci < callee.size(); ci++)
                 if (!script_is_ident_char(callee[ci])) callee_is_ident = false;
+            const bool bracketed = vbs && callee.size() > 2 && callee.front() == '[' && callee.find(']') == callee.size() - 1;
+            if (bracketed) { callee = vbs_norm_ident(callee); callee_is_ident = true; }   /* [my function](1) */
             bool host_found = false;
             HRESULT hr = S_OK;
             bool handled_local = false;
@@ -20366,16 +20401,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     } else if (fn.vt == VT_DISPATCH && fn.pdispVal && probe_com_vtable(fn.pdispVal, 7)) {
                         void *raw = nullptr;
                         if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                            VARIANT self_v; tt_VariantInit(&self_v);
-                            const VARIANT *tv = nullptr;
-                            ComBox<ScriptDispatchObj> pr = (again || !scope->has_own_member(callee)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
-                            if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(callee)) {
-                                self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
-                                tv = &self_v;
-                            }
+                            ScriptMe me(scope, callee, again);
                             std::vector<int> aak = vbs ? hrefs.arg_arr_kinds(args.size()) : std::vector<int>();
                             if (vbs) hrefs.prepare_local(args);
-                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(tv, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
+                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
                             if (vbs) hrefs.write_back(args);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
@@ -20399,12 +20428,16 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (!handled_local && !host_found && scope) {
                 VARIANT fn; tt_VariantInit(&fn);
                 VarBox arr;   /* of the script, in a procedure */
-                if (vbs && st && callee_is_ident && ctx_item.empty()) {
+                bool got = false;   /* (a Function of the script is meant itself here, its name as an expression is a call) */
+                if (vbs && st && callee_is_ident) {
                     ComBox<ScriptDispatchObj> gs;
                     pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu);
-                    if (gs && gs->ptr != scope) arr = gs->ptr->array_box(callee);
+                    if (gs && gs->ptr != scope) {
+                        if (ctx_item.empty()) arr = gs->ptr->array_box(callee);
+                        got = !arr && gs->ptr->has_func_member(callee) && gs->ptr->get_member(callee, &fn);
+                    }
                 }
-                HRESULT fhr = arr ? S_OK : script_eval_expr(scope, st, callee, &fn, depth + 1);
+                HRESULT fhr = arr || got ? S_OK : script_eval_expr(scope, st, bracketed ? u"[" + callee + u"]" : callee, &fn, depth + 1);
                 if (FAILED(fhr)) {
                     hr = (!vbs && callee_is_ident && fhr == (HRESULT)0x800A1391u) ? (HRESULT)0x800A138Fu : fhr;
                 } else {
@@ -20424,16 +20457,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     } else if (fn.vt == VT_DISPATCH && fn.pdispVal && probe_com_vtable(fn.pdispVal, 7)) {
                         void *raw = nullptr;
                         if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                            VARIANT self_v; tt_VariantInit(&self_v);
-                            const VARIANT *tv = nullptr;
-                            ComBox<ScriptDispatchObj> pr = (!scope->has_own_member(callee)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
-                            if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(callee)) {
-                                self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
-                                tv = &self_v;
-                            }
+                            ScriptMe me(scope, callee, false);
                             std::vector<int> aak = vbs ? hrefs.arg_arr_kinds(args.size()) : std::vector<int>();
                             if (vbs) hrefs.prepare_local(args);
-                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(tv, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
+                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
                             if (vbs) hrefs.write_back(args);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
@@ -20559,7 +20586,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
             }
         }
-        if (scope->get_member(id_t, out)) return S_OK;
+        if (scope->get_member(id_t, out)) return vbs ? vbs_call_name(scope, id_t, out) : S_OK;
         if (st) {
             ComBox<ScriptDispatchObj> gs;
             pthread_mutex_lock(&st->mu);
@@ -20608,7 +20635,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
             if (!ctx_item.empty() && script_get_host_ident(st, id_t, out, ctx_item, false)) return S_OK;
-            if (gs && gs->ptr != scope && gs->ptr->get_member(id_t, out)) return S_OK;
+            if (gs && gs->ptr != scope && gs->ptr->get_member(id_t, out)) return vbs ? vbs_call_name(gs->ptr, id_t, out) : S_OK;
             /* Explicit SCRIPTITEM_ISVISIBLE named item (e.g. Trim) wins over VBScript builtins */
             if (vbs) {
                 std::u16string vis_nm;
@@ -22521,12 +22548,14 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     if (host_found) { if (FAILED(hr)) return hr; handled_call = true; }
                     else {
                         VARIANT fn; tt_VariantInit(&fn);
-                        if (scope->calls_itself(ce.substr(0, sp), 0, false, &fn) || scope->get_member(ce.substr(0, sp), &fn) ||
+                        const bool again = scope->calls_itself(ce.substr(0, sp), 0, false, &fn);
+                        if (again || scope->get_member(ce.substr(0, sp), &fn) ||
                             (st && [&]() { ComBox<ScriptDispatchObj> gs; pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu); return gs && gs->ptr->get_member(ce.substr(0, sp), &fn); }())) {
                             if (fn.vt == VT_DISPATCH && fn.pdispVal) {
                                 void *raw = nullptr;
                                 if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                                    hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(nullptr, {}, nullptr, nullptr);
+                                    ScriptMe me(scope, ce.substr(0, sp), again);
+                                    hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, {}, nullptr, nullptr);
                                     static_cast<ScriptDispatchObj *>(raw)->Release();
                                     handled_call = true;
                                 }
@@ -23142,16 +23171,10 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 if ((again || scope->get_member(nm, &fn)) && fn.vt == VT_DISPATCH && fn.pdispVal) {
                     void *raw = nullptr;
                     if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                        VARIANT self_v; tt_VariantInit(&self_v);
-                        const VARIANT *tv = nullptr;
-                        ComBox<ScriptDispatchObj> pr = (again || !scope->has_own_member(nm)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
-                        if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(nm)) {
-                            self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
-                            tv = &self_v;
-                        }
+                        ScriptMe me(scope, nm, again);
                         std::vector<int> aak = hrefs.arg_arr_kinds(args.size());
                         hrefs.prepare_local(args);
-                        hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(tv, args, nullptr, nullptr, false, &args, &aak);
+                        hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, args, nullptr, nullptr, false, &args, &aak);
                         hrefs.write_back(args);
                         static_cast<ScriptDispatchObj *>(raw)->Release();
                         called = true;

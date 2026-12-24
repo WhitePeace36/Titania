@@ -5,7 +5,7 @@
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py)
  * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1):
- *   test_script_limits_1440  lists */
+ *   test_script_limits_1440 names | lists */
 #define COBJMACROS
 #include <windows.h>
 #include <ole2.h>
@@ -336,6 +336,35 @@ static DWORD WINAPI levels(void *unused)
     CoUninitialize(); return 0;
 }
 
+static void names(void)   /* RSLM-10, RSLM-11, RSLM-13: VBScript calls a Function whose name stands alone, in a class with its object */
+{
+    start(TRUE);
+    IS("Dim r, i, k, g, o, v\nFunction nm\n nm = \"N\"\nEnd Function\nFunction two\n two = 2\nEnd Function\nFunction add(a, b)\n add = a + b\nEnd Function\nFunction cnt\n k = k + 1\n cnt = k\nEnd Function\n"
+       "Function lst\n lst = Array(4, 5)\nEnd Function\nFunction dic\n Set dic = CreateObject(\"Scripting.Dictionary\")\n dic.Add \"a\", 5\nEnd Function\nSub show(x)\n r = r & x\nEnd Sub\nSub chg(ByRef x)\n x = 9\nEnd Sub\n"
+       "r = \"a\" & nm", "r", "aN");
+    IS("r = (two + two * two) & Len(nm) & LCase(nm) & (nm) & Array(nm)(0) & TypeName(nm) & IsObject(nm) & -two", "r", "61nNNStringFalse-2");
+    IS("r = cnt & cnt & k", "r", "122");   /* (once each) */
+    IS("r = \"\"\nshow nm\nshow two + 1\nCall show(nm)\nshow cnt\nchg two\nr = r & two", "r", "N3N32");
+    IS("r = \"\"\nIf nm = \"N\" And two > 1 Then r = \"if\"\nSelect Case two\n Case 2 r = r & \"case\"\nEnd Select\nFor i = 1 To two\n r = r & i\nNext\nFor Each i In lst\n r = r & i\nNext\nWith dic\n r = r & .Count\nEnd With", "r", "ifcase12451");
+    IS("Set o = dic\nv = lst\nr = o.Count & dic.Item(\"a\") & v(1) & UBound(lst) & lst()(0)\nReDim v(3)\nv(two) = nm\nr = r & v(two)", "r", "15514N");
+    /* from a procedure; with arguments; local names come first */
+    IS("Function out3\n out3 = \"<\" & nm & add(add(1, two), 3) & \">\"\nEnd Function\nFunction local(two)\n Dim nm\n nm = 3\n local = nm & two\nEnd Function\nr = out3 & local(7) & add(two, two)", "r", "<N6>374");
+    IS("Function deep(n)\n Execute \"Function made\" & vbLf & \" made = two\" & vbLf & \"End Function\"\n deep = made & Eval(\"nm & two\") & n\nEnd Function\nr = deep(two) & Eval(\"nm\")", "r", "2N22N");
+    /* a reference is a value, also as an argument */
+    IS("Sub apply(f)\n r = r & f()\nEnd Sub\nr = \"\"\nSet g = GetRef(\"nm\")\napply g\napply GetRef(\"two\")\nr = r & IsObject(g) & g()", "r", "N2TrueN");
+    IS("On Error Resume Next\nr = \"-\"\nr = \"a\" & add\nr = r & Err.Number\nOn Error GoTo 0", "r", "-450");
+    IS("Dim [a-b]\n[a-b] = Array(6, 7)\nFunction fact(n)\n If n < 2 Then fact = 1 Else fact = n * [fact](n - 1)\nEnd Function\nr = [nm] & [add](1, 2) & [a-b](1) & [fact](4) & add([two], 1)", "r", "N37243");
+    /* in a class: Function, Property Get and Sub with its object */
+    IS("Class Cl\n Private n\n Public Function Inc\n  n = n + 1\n  Inc = n\n End Function\n Public Property Get Size\n  Size = n * 10\n End Property\n Private Sub Five\n  n = n + 5\n End Sub\n Public Function Own(x)\n  Own = \"o\" & x\n End Function\n"
+       " Public Function Both\n  Both = \"<\" & Inc & Size & nm & Own(Inc) & Own(Size) & \">\"\n End Function\n Public Function Subs\n  Call Five\n  Five\n  Call Five()\n  Subs = n\n End Function\n Public Function Brk(k)\n  If k > 0 Then Brk = [Brk](k - 1) + 1 Else Brk = [Inc]\n End Function\nEnd Class\n"
+       "Set o = New Cl\nr = o.Both & o.Subs & o.Size & o.Brk(2)", "r", "<110No2o20>1717020");
+    IS("Class Tree\n Public v\n Public Function Kid\n  Set Kid = New Tree\n  Kid.v = v + 1\n End Function\n Public Function Down\n  Dim t\n  Set t = Kid\n  Down = t.v & Kid.v & Kid.Kid.v\n End Function\nEnd Class\nSet o = New Tree\no.v = 1\nr = o.Down", "r", "223");
+    stop();
+    start(FALSE);   /* JScript: the function itself */
+    IS("function f() { return 1; } function g(h) { return typeof h + h(); } var r = typeof f + g(f) + (f == f) + ('' + f).substr(0, 10);", "r", "functionfunction1truefunction f");
+    stop();
+}
+
 static void recursion(void)   /* RSLM-4: in a Function its name with parentheses is a call, alone the variable for the result */
 {
     start(TRUE);
@@ -467,6 +496,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "place")) place();
     else if (!strcmp(mode, "recursion")) recursion();
     else if (!strcmp(mode, "memory")) memory();
+    else if (!strcmp(mode, "names")) names();
     else if (!strcmp(mode, "lists")) lists();
     else if (!strcmp(mode, "timeout") && argc > 2) timeout(argv[2]);
     else if (!strcmp(mode, "levels")) {
@@ -475,7 +505,7 @@ int main(int argc, char **argv)
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | lists | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | lists | cost put|get N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;
