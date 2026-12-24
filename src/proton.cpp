@@ -56,6 +56,7 @@
  */
 #include "titania.h"
 #include "amd_gpu.h"
+#include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include <dirent.h>
 #include <dlfcn.h>
@@ -364,6 +365,10 @@ struct StageRec {
     std::string name, src;
     uint64_t src_size = 0, dst_size = 0, dst_ino = 0;
     int64_t src_sec = 0, src_nsec = 0, dst_sec = 0, dst_nsec = 0;
+    /* packages can give all their files one date. Behind src_nsec in its field, where an older Titania reads over them; 0 in
+     * its records, which so count as outdated once */
+    unsigned long long src_ino = 0;
+    long long src_csec = 0, src_cnsec = 0;
 };
 struct StageLock {
     static pthread_mutex_t mu;
@@ -414,7 +419,7 @@ static bool stage_copy_at(int dirfd, const char *name, const char *src, struct s
         }
     }
     struct stat dst_st = {};
-    if (ok && fstat(dfd, &dst_st)) ok = false;
+    if (ok && (fstat(dfd, &dst_st) || tt_fd_sync(dfd, true))) ok = false;   /* its record must not outlive the data: zeros after a power loss */
     if (close(dfd)) ok = false;
     close(sfd);
     if (!ok || renameat(dirfd, tmp, dirfd, name)) { unlinkat(dirfd, tmp, 0); return false; }
@@ -447,6 +452,7 @@ static std::vector<StageRec> read_manifest(const std::string &path)
         r.src_size = strtoull(flds[2], NULL, 10);
         r.src_sec = strtoll(flds[3], NULL, 10);
         r.src_nsec = strtoll(flds[4], NULL, 10);
+        sscanf(flds[4], "%*d:%llu:%lld:%lld", &r.src_ino, &r.src_csec, &r.src_cnsec);
         r.dst_size = strtoull(flds[5], NULL, 10);
         r.dst_sec = strtoll(flds[6], NULL, 10);
         r.dst_nsec = strtoll(flds[7], NULL, 10);
@@ -471,9 +477,9 @@ static void write_manifest(const std::string &path, const std::vector<StageRec> 
     bool ok = true;
     for (const StageRec &r : recs) {
         if (r.name.find_first_of("\t\n\r") != std::string::npos || r.src.find_first_of("\t\n\r") != std::string::npos) continue;
-        if (fprintf(f, "%s\t%s\t%llu\t%lld\t%lld\t%llu\t%lld\t%lld\t%llu\n",
+        if (fprintf(f, "%s\t%s\t%llu\t%lld\t%lld:%llu:%lld:%lld\t%llu\t%lld\t%lld\t%llu\n",
                     r.name.c_str(), r.src.c_str(), (unsigned long long)r.src_size,
-                    (long long)r.src_sec, (long long)r.src_nsec, (unsigned long long)r.dst_size,
+                    (long long)r.src_sec, (long long)r.src_nsec, r.src_ino, r.src_csec, r.src_cnsec, (unsigned long long)r.dst_size,
                     (long long)r.dst_sec, (long long)r.dst_nsec, (unsigned long long)r.dst_ino) < 0) { ok = false; break; }
     }
     if (fclose(f) || !ok || rename(tmp, path.c_str())) unlink(tmp);
@@ -487,7 +493,8 @@ static bool rec_matches_dst(const StageRec &r, const struct stat &st)
 static bool rec_matches_src(const StageRec &r, const char *src, const struct stat &st)
 {
     return r.src == src && (uint64_t)st.st_size == r.src_size &&
-           st.st_mtim.tv_sec == r.src_sec && st.st_mtim.tv_nsec == r.src_nsec;
+           st.st_mtim.tv_sec == r.src_sec && st.st_mtim.tv_nsec == r.src_nsec && st.st_ino == r.src_ino &&
+           st.st_ctim.tv_sec == r.src_csec && st.st_ctim.tv_nsec == r.src_cnsec;
 }
 static std::string find_entry_ci(int dirfd, const char *name)
 {
@@ -570,6 +577,7 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, std::vector<Sta
     StageRec nr;
     nr.name = actual; nr.src = canon_src;
     nr.src_size = (uint64_t)new_src.st_size; nr.src_sec = new_src.st_mtim.tv_sec; nr.src_nsec = new_src.st_mtim.tv_nsec;
+    nr.src_ino = new_src.st_ino; nr.src_csec = new_src.st_ctim.tv_sec; nr.src_cnsec = new_src.st_ctim.tv_nsec;
     nr.dst_size = (uint64_t)new_dst.st_size; nr.dst_sec = new_dst.st_mtim.tv_sec; nr.dst_nsec = new_dst.st_mtim.tv_nsec;
     nr.dst_ino = (uint64_t)new_dst.st_ino;
     if (it != recs.end()) *it = std::move(nr);

@@ -2713,6 +2713,33 @@ out=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TIT
 echo "$out" | grep -q "PROBE_FAIL_OK d3d11.dll" && [ ! -e "$P/drive_c/windows/$SYS/d3d11.dll" ] || { echo "FAIL TITANIA_BUNDLED=0 isolation: $out"; exit 1; }
 echo "WAVE_912_STAGING OK"
 '
+run "wave_912_restage (a staged DLL whose source changed with the same size and date is staged again, a record without the source's inode and change time too; one the disk refuses is not staged)" "WAVE_912_RESTAGE OK" sh -c '
+set -e
+T=$(mktemp -d)
+trap "../titania --kill-prefix \"\$T/pfx\" >/dev/null 2>&1 || :; ../titania --kill-prefix \"\$T/pfx2\" >/dev/null 2>&1 || :; rm -rf \"\$T\" || :" EXIT
+if [ -d i386-unix ]; then ARCH=i386-windows; SYS=SysWOW64; M=.titania-proton-dlls-32; else ARCH=x86_64-windows; SYS=system32; M=.titania-proton-dlls-64; fi
+P=$T/pfx; PR=$T/proton; DX=$PR/files/lib/wine/dxvk/$ARCH; W=drive_c/windows
+mkdir -p "$P/$W/$SYS" "$DX" "$T/pfx2/$W/tt_syncfail_full"
+probe() { env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_PROTON="$PR" TITANIA_PREFIX="$@"; }
+cp fakedll.dll "$DX/d3d11.dll"; printf "W912_SRC_V1_0001" >>"$DX/d3d11.dll"; touch -d @1000000000 "$DX/d3d11.dll"
+probe "$P" ../titania wave_912.exe --probe-dll d3d11.dll | grep "PROBE_OK .* W912_SRC_V1_0001"
+# an update that keeps size and date, as packages do whose files all have one date
+cp fakedll.dll "$DX/next"; printf "W912_SRC_V2_0002" >>"$DX/next"; touch -d @1000000000 "$DX/next"; mv -f "$DX/next" "$DX/d3d11.dll"
+probe "$P" ../titania wave_912.exe --probe-dll d3d11.dll | grep "PROBE_OK .* W912_SRC_V2_0002"
+# nothing changed: the same staged file stays; a record of an older Titania (without inode and change time): staged once more
+I=$(stat -c %i "$P/$W/$SYS/d3d11.dll")
+probe "$P" ../titania wave_912.exe --probe-dll d3d11.dll | grep "PROBE_OK .* W912_SRC_V2_0002"
+[ "$(stat -c %i "$P/$W/$SYS/d3d11.dll")" = "$I" ] || { echo "FAIL staged again without a change"; exit 1; }
+grep -q "	1000000000	0:" "$P/$M" || { echo "FAIL no inode and change time in the record"; exit 1; }
+sed -i "s/	1000000000	0:[0-9:]*	/	1000000000	0	/" "$P/$M"
+probe "$P" ../titania wave_912.exe --probe-dll d3d11.dll | grep "PROBE_OK .* W912_SRC_V2_0002"
+[ "$(stat -c %i "$P/$W/$SYS/d3d11.dll")" != "$I" ] && grep -q "	1000000000	0:" "$P/$M" || { echo "FAIL an old record counts as current"; exit 1; }
+# the disk refuses the copy when it is flushed
+ln -s tt_syncfail_full "$T/pfx2/$W/$SYS"
+probe "$T/pfx2" env LD_PRELOAD="$0" ../titania wave_912.exe --probe-dll d3d11.dll | grep "PROBE_OK .* W912_SRC_V2_0002"
+[ ! -e "$T/pfx2/$W/tt_syncfail_full/d3d11.dll" ] || { echo "FAIL staged although the disk does not have it"; exit 1; }
+echo "WAVE_912_RESTAGE OK"
+' "$PWD/$T/syncfail.so"
 run "wave_911 (Wave 911: THE FINALS start==NULL threads, NamedPipe dir enum & PoE2 cursor GetDIBits fix)" "WAVE_911 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_911.exe
 run "wave_914 (Wave 914: ws2_32+iphlpapi+dnsapi+mswsock Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_914 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_914.exe
 run "wave_921 (Wave 921: d3dcompiler+webservices Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_921 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_921.exe
