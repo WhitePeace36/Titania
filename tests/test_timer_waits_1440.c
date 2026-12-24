@@ -7,6 +7,8 @@
  *    suspended or ended, a routine, other objects in the same wait, a time limit, a wait completion packet, a child process.
  *  - query (TM-1b, KL-4; q1440.timer.*, sweep189, x64 = x86): the remaining time of a timer that does not run is minus the uptime.
  *    Bug: 0 once it had been set. NtSetTimer and NtCancelTimer refuse a high-resolution timer with C000000D. Bug: C0000024.
+ *  - alert (R10): NtAlertThreadByThreadId reaches the thread with that id, however many there are, and never one that has ended.
+ *    With "alert N M": N idle threads and M alerts for one of them, for tests/count_instructions.py. Bug: it walked the list of all threads.
  *
  * No check here needs a computer that is not busy: a time is only ever a lower limit, or 10 s for something that takes milliseconds.
  */
@@ -274,6 +276,53 @@ static void test_query(void)
     }
 }
 
+static NTSTATUS (NTAPI *alert)(HANDLE), (NTAPI *wait_alert)(const void *, const LARGE_INTEGER *);
+static volatile LONG alerted, stop;
+static DWORD WINAPI alert_thread(void *p)
+{
+    (void)p;
+    LARGE_INTEGER limit = { .QuadPart = -30ll * LONG_MS * 10000 / 10 };
+    while (!stop) { NTSTATUS s = wait_alert(NULL, &limit); if (s != 0x101) { CHECK(0, "%#lx", s); break; } InterlockedIncrement(&alerted); }
+    return 0;
+}
+static DWORD WINAPI alert_once(void *p) { (void)p; LARGE_INTEGER limit = { .QuadPart = -30ll * LONG_MS * 10000 / 10 }; if (wait_alert(NULL, &limit) == 0x101) InterlockedIncrement(&alerted); return 0; }
+static DWORD WINAPI idle(void *ev) { WaitForSingleObject(ev, INFINITE); return 0; }
+static void test_alert(int others, int alerts)
+{
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL), *h = calloc((size_t)others + 1, sizeof *h); DWORD tid;
+    alerted = stop = 0;
+    HANDLE t = CreateThread(NULL, 0, alert_thread, NULL, 0, &tid);
+    for (int i = 0; i < others; i++) CHECK(h[i] = CreateThread(NULL, 128 << 10, idle, go, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL), "thread %d", i);
+    for (int i = 0; i < alerts; i++) if (alert((HANDLE)(ULONG_PTR)tid)) { CHECK(0, "alert %d", i); break; }
+    while (alerts && !alerted) SwitchToThread();
+    /* the same id again and again: an ended thread with a handle takes it, without one the id means nothing */
+    stop = 1; CHECK(!alert((HANDLE)(ULONG_PTR)tid), "the last one");
+    CHECK(WaitForSingleObject(t, 3 * LONG_MS) == 0, "it did not end");
+    CHECK(alert((HANDLE)(ULONG_PTR)tid) == 0, "an ended thread with a handle");
+    CloseHandle(t);
+    NTSTATUS s = 0;
+    for (double end = now_ms() + LONG_MS; !(s = alert((HANDLE)(ULONG_PTR)tid)) && now_ms() < end;) SwitchToThread();   /* (its Linux thread still ends) */
+    CHECK(s == (NTSTATUS)0xC000000B, "an ended thread without a handle: %#lx", s);
+    SetEvent(go);
+    for (int i = 0; i < others; i++) { WaitForSingleObject(h[i], INFINITE); CloseHandle(h[i]); }
+    free(h); CloseHandle(go);
+
+    /* a thread that has not run yet keeps the alert for its first wait */
+    LONG was = alerted; stop = 1;
+    t = CreateThread(NULL, 0, alert_once, NULL, CREATE_SUSPENDED, &tid);
+    CHECK(!alert((HANDLE)(ULONG_PTR)tid), "a thread that has not run yet");
+    ResumeThread(t);
+    CHECK(WaitForSingleObject(t, LONG_MS) == 0 && alerted == was + 1, "its first wait");
+    CloseHandle(t);
+}
+/* n alerts for a thread that sleeps in another wait (so it does nothing), the oldest one of `threads` */
+static void alert_steps(int threads, int n)
+{
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL); DWORD first = 0, tid;
+    for (int i = 0; i < threads; i++) { CHECK(CreateThread(NULL, 128 << 10, idle, go, STACK_SIZE_PARAM_IS_A_RESERVATION, &tid), "thread %d", i); if (!i) first = tid; }
+    while (n--) if (alert((HANDLE)(ULONG_PTR)first)) { CHECK(0, "alert"); return; }
+}
+
 /* "measure": how late a wait of 5 ms ends, and the instructions of the paths that must not change ("event", "address", "srw") */
 static HANDLE ping, pong;
 static DWORD WINAPI ponger(void *p) { for (int n = (int)(INT_PTR)p; n--;) { WaitForSingleObject(ping, INFINITE); SetEvent(pong); } return 0; }
@@ -307,11 +356,14 @@ static int measure(const char *what, int n)
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : "";
+    alert = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtAlertThreadByThreadId");
+    wait_alert = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWaitForAlertByThreadId");
     NtSetTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetTimer");
     NtCancelTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCancelTimer");
     NtQueryTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryTimer");
     if (!strcmp(part, "child")) return argc < 3 || WaitForSingleObject((HANDLE)(size_t)strtoull(argv[2], NULL, 10), LONG_MS) != 0;
     if (!strcmp(part, "measure")) return measure(argc > 2 ? argv[2] : "", argc > 3 ? atoi(argv[3]) : 0);
+    if (!strcmp(part, "alert") && argc == 4) { alert_steps(atoi(argv[2]), atoi(argv[3])); return fails != 0; }
     queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
     if (!queued) { printf("FAIL: TitaniaTestWaitQueued is missing\n"); return 1; }
 #define PART(n, call) do { if (!*part || !strcmp(part, n)) call; } while (0)
@@ -319,6 +371,7 @@ int main(int argc, char **argv)
     PART("orders", test_orders());
     PART("others", test_others(argv[0]));
     PART("query", test_query());
+    PART("alert", test_alert(20, 2000));
     if (!fails) printf("TEST_TIMER_WAITS_1440 OK\n");
     return fails != 0;
 }

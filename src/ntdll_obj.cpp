@@ -24,6 +24,7 @@
 #include "nt_due.h"
 #include "util/traced.h"
 #include "util/wow64_out.h"
+#include "util/live_thread.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -2903,13 +2904,10 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     tt_thread *target = nullptr;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (t->tid == want && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-                tt_thread_ref(t);
-                tt_nosuspend_enter();   /* stay non-suspendable across unlock + alert_word exchange + wake + unref */
-                target = t;
-                break;
-            }
+        target = tt_live_thread_by_id(want);
+        if (target) {
+            tt_thread_ref(target);
+            tt_nosuspend_enter();   /* stay non-suspendable across unlock + alert_word exchange + wake + unref */
         }
     }
     if (!target) {
