@@ -677,6 +677,7 @@ uint64_t local_owner_id()
     return v;
 }
 
+bool lock_clip_shm(int fd, short type);
 /* Persistent pinned fd: tt_session_shm_open holds LOCK_SH for the process's lifetime so
  * sweep_stale_tables() in another prefix cannot unlink our live clipboard SHM. Caller holds clip_shm_lock. */
 int get_clip_shm_fd()
@@ -692,7 +693,10 @@ int get_clip_shm_fd()
             return -1;
         }
         clip_shm_fd = fd;
-        void *p = tt_fd_fill(fd, sizeof(ShmClipHdr)) ? mmap(nullptr, sizeof(ShmClipHdr), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+        const bool locked = st.st_size < (off_t)sizeof(ShmClipHdr) && lock_clip_shm(fd, F_WRLCK);   /* (another process may write its first data) */
+        const bool filled = tt_fd_fill(fd, sizeof(ShmClipHdr));
+        if (locked) lock_clip_shm(fd, F_UNLCK);
+        void *p = filled ? mmap(nullptr, sizeof(ShmClipHdr), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
         if (p != MAP_FAILED) __atomic_store_n(&clip_shm_page, (const ShmClipHdr *)p, __ATOMIC_RELEASE);
     }
     return clip_shm_fd;
