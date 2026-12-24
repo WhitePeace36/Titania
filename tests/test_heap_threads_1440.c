@@ -825,6 +825,43 @@ static void test_large_frees(void)
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "the process heap");
 }
 
+/* a thread is stopped while it makes the block of a handle smaller: the others get at the handle (T-H) */
+static HGLOBAL g_handle;
+static DWORD WINAPI realloc_handle(void *a)
+{
+    (void)a;
+    InterlockedExchange(&g_running, 1);
+    CHECK(GlobalReAlloc(g_handle, 2 << 20, GMEM_MOVEABLE) == g_handle, "GlobalReAlloc");
+    InterlockedExchange(&g_running, 0);
+    return 0;
+}
+static DWORD WINAPI use_handle(void *a)
+{
+    (void)a;
+    CHECK(GlobalLock(g_handle) != NULL && GlobalSize(g_handle) == 2 << 20, "GlobalLock");
+    GlobalUnlock(g_handle);
+    CHECK(GlobalFree(g_handle) == NULL, "GlobalFree");
+    return 0;
+}
+static void test_stopped_realloc(void)
+{
+    g_handle = GlobalAlloc(GMEM_MOVEABLE, 64 << 20);
+    CHECK(g_handle != NULL, "GlobalAlloc");
+    BYTE *p = GlobalLock(g_handle);
+    memset(p, 7, 64 << 20);
+    GlobalUnlock(g_handle);
+    g_running = 0;
+    HANDLE t = CreateThread(NULL, 0, realloc_handle, NULL, 0, NULL);
+    while (HeapValidate(GetProcessHeap(), 0, p) && (g_running || WaitForSingleObject(t, 0) == WAIT_TIMEOUT)) SwitchToThread();   /* (no block while its pages are given back) */
+    CHECK(g_running == 1, "GlobalReAlloc was over before the thread was stopped: nothing is tested");
+    CHECK(SuspendThread(t) == 0, "SuspendThread");
+    HANDLE u = CreateThread(NULL, 0, use_handle, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(u, 1500) == WAIT_OBJECT_0, "GlobalLock waits for a thread that is stopped");
+    CHECK(ResumeThread(t) == 1, "ResumeThread");
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    WaitForSingleObject(u, INFINITE); CloseHandle(u);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
@@ -832,6 +869,7 @@ int main(int argc, char **argv)
     CHECK(p_test != NULL, "no TitaniaHeapTest (TITANIA_TEST_HOOKS=1 is not set?)");
     if (argc > 1 && !strcmp(argv[1], "free")) {
         test_large_frees();
+        test_stopped_realloc();
         printf(g_fail ? "TEST_HEAP_THREADS_1440 FREE FAILED (%d)\n" : "TEST_HEAP_THREADS_1440 FREE OK\n", g_fail);
         return g_fail != 0;
     }

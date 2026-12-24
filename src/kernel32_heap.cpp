@@ -4560,6 +4560,8 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
     void *ret = NULL; DWORD err = 0;
     bool zero = f & LMEM_ZEROINIT_;
     if (mem_handle_shaped(h)) {
+        void *np = NULL;   /* the block it moves to, made for one that had np_for bytes */
+        size_t np_for = 0;
         for (;;) {
             void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
             bool do_resize = false, in_place = false;
@@ -4571,6 +4573,9 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             else if (n) {
                 in_place = m->lock && !(f & LMEM_MOVEABLE_);
                 old = m->ptr;
+                /* (a region: others wait until it is not busy any more, so SuspendThread and TerminateThread stop the thread after
+                 * that. So nothing in it touches the program's memory in a way that may fault, and no block is allocated in it) */
+                tt_nosuspend_enter();
                 m->flags |= MEM_BUSY;   /* pin entry across unlocked alloc/copy/zero against GlobalFree+GlobalAlloc ABA */
                 do_resize = true;
             } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
@@ -4583,8 +4588,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             if (!do_resize) break;
 
             bool z = zero || tt_proton_heap_zero;
-            void *np = NULL;
-            bool resized_in_place = false, need_alloc = false;
+            bool resized_in_place = false, need_alloc = false, moved = false;
             size_t old_sz = 0;
             NTSTATUS fault_st = 0;
             bool fault_write = false;
@@ -4662,20 +4666,12 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 size_t cp = old ? (old_sz < n ? old_sz : n) : 0;
                 if (cp && !mem_probe_fault(old, cp, false, &fault_st, &fault_addr))
                     fault_write = false;
-                if (!fault_st) {
-                    np = heap_alloc_moveable_backing(n, !old && zero, xh_room(old ? old_sz : n, n));
-                    if (!np) {
-                        err = ERROR_NOT_ENOUGH_MEMORY;
-                    } else if (old) {
-                        /* (another thread may have protected it since it was looked at: a fault of the program's) */
-                        size_t done = 0;
-                        tt_peek_fault_vm = 0;
-                        if (!tt_poke_copy(np, old, cp, &done)) {
-                            fault_st = mem_fault_status();
-                            fault_addr = (const uint8_t *)old + done;
-                            tt_heap_free(np); np = NULL;
-                        } else if (z) heap_zero_grown(np, old_sz, n);
-                    }
+                if (!fault_st && np && np_for == old_sz) {
+                    /* (another thread may have protected it since it was looked at: a fault of the program's) */
+                    size_t done = 0;
+                    tt_peek_fault_vm = 0;
+                    moved = !cp || tt_poke_copy(np, old, cp, &done);
+                    if (!moved) { fault_st = mem_fault_status(); fault_addr = (const uint8_t *)old + done; }
                 }
             }
 
@@ -4684,9 +4680,10 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             if (m) {
                 m->flags &= ~MEM_BUSY;
                 pthread_cond_broadcast(&mem_idle);
-                if (np) {
+                if (moved) {
                     if (old) { moved_from = old; moved_to = np; free_after = old; }
                     mem_set_ptr(m, np);
+                    np = NULL;
                     m->flags &= ~MEM_DISCARDED;
                     ret = h;
                 } else if (resized_in_place) {
@@ -4694,11 +4691,21 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                     ret = h;
                 }
             } else {
-                if (np) free_after = np;
+                moved = true;
                 if (!fault_st) err = ERROR_INVALID_HANDLE;
             }
             mem_handles_leave();
+            tt_nosuspend_leave();
 
+            if (np) { tt_heap_free(np); np = NULL; }
+            if (need_alloc && !fault_st && !moved) {   /* now that nobody waits for this thread: a block, zero where it has to be, and again */
+                np = heap_alloc_moveable_backing(n, !old && zero, xh_room(old ? old_sz : n, n));
+                np_for = old_sz;
+                if (np && old && z) heap_zero_grown(np, old_sz, n);
+                if (np) continue;
+                err = ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
             if (moved_from) heap_user_info_moved(moved_from, moved_to);
             if (free_after) tt_heap_free(free_after);
             if (fault_st) {
@@ -4708,6 +4715,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             }
             break;
         }
+        if (np) tt_heap_free(np);
     } else if (!mem_fixed_valid(h)) {
         size_t w;
         err = (mem_ptr_shaped(h) && ((uintptr_t)h < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)h - 1, &w)))
