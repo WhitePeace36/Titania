@@ -128,5 +128,7 @@ static void grp_strict(int arg)
         if (i == 1) r = CloseHandle(bad); else if (i == 2) r = CloseHandle(h); else if (i == 3) r = NT(LONG, "NtClose", HANDLE)(bad); else if (i == 4) r = NT(LONG, "NtClose", HANDLE)(h); else if (i == 5) r = SetEvent(bad); else if (i == 6) r = (BOOL)WaitForSingleObject(bad, 0); else if (i == 7) { CloseHandle(h); SetLastError(0); r = CloseHandle(h); } else if (i == 8) { p = 0; r = SetProcessMitigationPolicy(ProcessStrictHandleCheckPolicy, &p, 4); }
         { DWORD e = GetLastError(); RemoveVectoredExceptionHandler(v); if (i) SAY(" result=%lX/%lu", (unsigned long)r, i == 3 || i == 4 ? 0 : e); } if (i == 8) { GetProcessMitigationPolicy(GetCurrentProcess(), ProcessStrictHandleCheckPolicy, &q, 4); SAY(" policy=%lX", q); } put_row(); NEXT_PROCESS(); }
 }
+#ifndef Q341_PART
 static const Group groups[] = { { "none", grp_crt, 0, 0, 40000 }, { "handler", grp_crt, 1, 0, 15000 }, { "byhandle", grp_byhandle, 0, 0, 10000 }, { "strict", grp_strict, 0, 0, 15000 } };
 int main(int argc, char **argv) { (void)grp_env; (void)guarded; (void)sv_run; return frame_main(argc, argv, groups, 4, "q1440crt3"); }
+#endif
