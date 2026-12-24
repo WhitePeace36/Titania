@@ -1,7 +1,7 @@
 /* JScript and VBScript: no loop, array, text or expression ends silently at a number (SSPD-1 to SSPD-8, RSSP-1, RSSP-2).
  *   test_script_limits_1440 turns | arrays | json | expr | vbs | cells | stop | place
- * and what the review of that found (RSLM-1 to RSLM-4):
- *   test_script_limits_1440 levels | memory | recursion
+ * and what the review of that found (RSLM-1 to RSLM-5):
+ *   test_script_limits_1440 levels | memory | recursion | timeout js|vbs
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py) */
 #define COBJMACROS
@@ -376,6 +376,37 @@ static void memory(void)   /* RSLM-3: no room for a text is error 7. The runner 
     stop();
 }
 
+/* RSLM-5: cscript //T:n and WScript.Timeout end a script that runs longer */
+static void timeout(const char *kind)   /* js or vbs */
+{
+    static const struct { const char *file, *args, *code, *out; } t[] = {
+        { "t1.js", "//T:1", "WScript.Echo('on'); for (;;) ;\nWScript.Echo('after');", "on" },
+        { "t2.vbs", "//T:1", "On Error Resume Next\nWScript.Echo \"on\"\nDo\nLoop\nWScript.Echo \"after\"", "on" },
+        { "t3.js", "", "WScript.Timeout = 1; WScript.Echo('on'); try { for (;;) ;\n } catch (e) { WScript.Echo('caught'); }", "on" },
+        { "t4.vbs", "//T:1", "WScript.Echo \"on\"\nWScript.Sleep 60000\nWScript.Echo \"after\"", "on" },
+        { "t5.js", "//T:1", "WScript.Timeout = 0; var d = new Date(); while (new Date() - d < 1200) ;\nWScript.Echo('all');", "all" },
+        { "t6.js", "//T:60", "WScript.Echo(WScript.Timeout);", "60" } };
+    char dir[MAX_PATH], cmd[2 * MAX_PATH], out[1024];
+    GetTempPathA(sizeof dir, dir); SetCurrentDirectoryA(dir);
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        if (!strstr(t[i].file, kind)) continue;
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD n, rc = 99, at = 0;
+        HANDLE f = CreateFileA(t[i].file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL), r, w;
+        WriteFile(f, t[i].code, (DWORD)strlen(t[i].code), &n, NULL); CloseHandle(f);
+        CreatePipe(&r, &w, &sa, 0); SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+        si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = w; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        snprintf(cmd, sizeof cmd, "cscript.exe //nologo %s %s", t[i].args, t[i].file);
+        if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "%s: %lu", cmd, GetLastError()); return; }
+        CloseHandle(w);
+        if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) { CHECK(0, "%s runs for ever", cmd); TerminateProcess(pi.hProcess, 98); }
+        while (at < sizeof out - 1 && ReadFile(r, out + at, sizeof out - 1 - at, &n, NULL) && n) at += n;
+        out[at] = 0; GetExitCodeProcess(pi.hProcess, &rc);
+        const BOOL ends = i < 4, said = strstr(out, "Script execution time was exceeded on script \"") && strstr(out, t[i].file) && strstr(out, "\".\r\nScript execution was terminated.");
+        CHECK(rc == 0 && !strncmp(out, t[i].out, strlen(t[i].out)) && ends == said && !strstr(out, "after") && !strstr(out, "caught"), "%s: exit code %lu, \"%s\"", cmd, rc, out);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(r); DeleteFileA(t[i].file);
+    }
+}
+
 static void cost(const char *what, int n)   /* 200 elements of n written or read */
 {
     char code[256]; snprintf(code, sizeof code, "Dim a, s, i\nReDim a(%d)\na(7) = 7", n);
@@ -399,13 +430,14 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "place")) place();
     else if (!strcmp(mode, "recursion")) recursion();
     else if (!strcmp(mode, "memory")) memory();
+    else if (!strcmp(mode, "timeout") && argc > 2) timeout(argv[2]);
     else if (!strcmp(mode, "levels")) {
         if (argc > 3) { only = argv[2]; only_n = atoi(argv[3]); }
         HANDLE t = CreateThread(NULL, 1 << 20, levels, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | cost put|get N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;
