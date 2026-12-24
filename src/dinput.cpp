@@ -472,6 +472,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     DWORD set_flags = 0;                      /* DIEP_* given so far */
     int ff_id = -1; bool playing = false; DWORD started = 0, iterations = 0;
     uint32_t ff_joy = 0;                      /* the connection ff_id belongs to */
+    DWORD parts = 1;                          /* what was built lasts 1/parts of the duration */
     explicit Effect(Device *d, const GUID &g, DWORD t);
     ~Effect();
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2167,7 +2168,8 @@ int16_t level(LONG v, DWORD gain)
     if (x < -1) x = -1;
     return (int16_t)lround(x * 0x7FFF);
 }
-uint16_t ms_of(DWORD us, uint16_t inf) { if (us == INFINITE_) return inf; DWORD m = us / 1000; return (uint16_t)(m > 0x7FFF ? 0x7FFF : m); }
+/* evdev's milliseconds: at most 32767 (linux/input.h); less than one is one, as 0 means without end */
+uint16_t ms_of(DWORD us, uint16_t inf) { if (us == INFINITE_) return inf; DWORD m = us && us < 1000 ? 1 : us / 1000; return (uint16_t)(m > 0x7FFF ? 0x7FFF : m); }
 HRESULT Effect::build(struct ff_effect *fe)
 {
     memset(fe, 0, sizeof *fe);
@@ -2178,7 +2180,12 @@ HRESULT Effect::build(struct ff_effect *fe)
     fe->type = (uint16_t)effect_kinds[k].ff;
     fe->id = (int16_t)ff_id;
     fe->direction = ff_direction(*this);
-    fe->replay.length = ms_of(p.dwDuration, 0);
+    /* a longer one is played as several in a row, unless one would see where they meet.
+     * shortcut: those (ramp, envelope, start delay) end after 32767 ms, a timer that stops them when a game needs it */
+    parts = 1;
+    if (p.dwDuration != INFINITE_ && p.dwDuration / 1000 > 0x7FFF && eff_type != DIEFT_RAMPFORCE && !p.dwStartDelay &&
+        !(has_env && (env.dwAttackTime || env.dwFadeTime))) parts = (p.dwDuration / 1000 + 0x7FFE) / 0x7FFF;
+    fe->replay.length = ms_of(p.dwDuration == INFINITE_ ? INFINITE_ : p.dwDuration / parts, 0);
     fe->replay.delay = ms_of(p.dwStartDelay, 0);
     DWORD gain = p.dwGain > 10000 ? 10000 : p.dwGain;
     struct ff_envelope envl = {};
@@ -2434,7 +2441,10 @@ HRESULT Effect::Unload()
  * stopped here again */
 bool Effect::play(uint32_t joy, int id, DWORD n)
 {
-    if (tt_joy_ff_play(joy, id, (int)(n == INFINITE_ ? 0x7FFFFFFF : n)) < 0) return false;
+    pthread_mutex_lock(&dev->lock);
+    uint64_t count = n == INFINITE_ ? 0x7FFFFFFF : (uint64_t)n * parts;
+    pthread_mutex_unlock(&dev->lock);
+    if (tt_joy_ff_play(joy, id, (int)std::min<uint64_t>(count, 0x7FFFFFFF)) < 0) return false;
     pthread_mutex_lock(&dev->lock);
     bool still = exclusive_acquired(dev) && joy == dev->d.joy_id;
     if (still && ff_id == id) { playing = true; started = now_ms(); iterations = n; }
