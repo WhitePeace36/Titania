@@ -152,6 +152,7 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             echo "the Schedule service ends $e ms after its start"
             [ $e -ge 3900 ] && [ $e -lt 5000 ] || { echo "FAIL: the Schedule service ends after $e ms, not at its third look without a program (4 s)"; ok=0; }
             $T --kill-prefix "$P" ;;
+        deleted) t deleted; ended; t deleted2 ;;
         linger) t linger; ended
             for g in $(tr -d '\r' < "$D/linger.log"); do
                 grep -q '^State:.[^ZX]' "/proc/$g/status" 2>/dev/null && { echo "FAIL: a stopped service's process still runs after the session's end"; ok=0; kill -KILL "$g"; }

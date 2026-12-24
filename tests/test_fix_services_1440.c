@@ -17,6 +17,7 @@
  *   expand  a command line with %variables% runs, expanded with the system's environment, not the caller's
  *   linger  a service process that stays after SERVICE_STOPPED ends with the session
  *   pending the error of a control for a service that starts or stops
+ *   deleted a service marked for deletion stays until it has stopped and no process has a handle to it
  *   tasks   a task's program: its session, by its principal, and its job; stays: the session lasts as long as such a program runs
  * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
  * is 1073; full volume: writes and RegSetValueEx fail with 112. run9 sweep130 q1440.service.*: display names, exit codes
@@ -56,11 +57,13 @@ static void report(DWORD state, DWORD exit)
     SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0, exit, 0, 0, 0 };
     SetServiceStatus(sh, &s);
 }
+static DWORD WINAPI stop_later(void *p) { (void)p; Sleep(200); SetEvent(stop_ev); return 0; }
 static DWORD WINAPI handler(DWORD code, DWORD type, void *data, void *ctx)
 {
     (void)type; (void)data; (void)ctx;
     if (code == SERVICE_CONTROL_STOP) { report(SERVICE_STOP_PENDING, 0); SetEvent(stop_ev); }
     if (code == 200) Sleep(5000);
+    if (code == 201) { CloseHandle(CreateThread(NULL, 0, stop_later, NULL, 0, NULL)); }
     return NO_ERROR;
 }
 static int log_lines(const WCHAR *name, ULONGLONG *ticks, int max, char *last)
@@ -1427,6 +1430,77 @@ static void part_pending(void)
     CHECK(reach(h, SERVICE_STOPPED), "end");
 }
 
+/* ---- DeleteService ---- */
+/* its page: "The database entry is not removed until all open handles to the service have been closed by calls to the
+ * CloseServiceHandle function, and the service is not running"; CreateService page: ERROR_SERVICE_MARKED_FOR_DELETE until then */
+static void there(const WCHAR *name)   /* marked, still in the database */
+{
+    WCHAR txt[MAX_PATH * 3]; SC_HANDLE h;
+    FAILS(CreateServiceW(scm, name, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL), ERROR_SERVICE_MARKED_FOR_DELETE);
+    CHECK(reg_text(name, L"ImagePath", txt, sizeof txt), "%ls: its key is gone", name);
+    h = OpenServiceW(scm, name, SERVICE_ALL_ACCESS);
+    CHECK(h, "open %ls", name);
+    if (!h) return;
+    FAILS(DeleteService(h), ERROR_SERVICE_MARKED_FOR_DELETE);
+    if (query(h).dwCurrentState == SERVICE_STOPPED) FAILS(StartServiceW(h, 0, NULL), ERROR_SERVICE_MARKED_FOR_DELETE);
+    CloseServiceHandle(h);
+}
+static void gone(const WCHAR *name)
+{
+    WCHAR txt[MAX_PATH * 3];
+    FAILS(OpenServiceW(scm, name, SERVICE_QUERY_STATUS), ERROR_SERVICE_DOES_NOT_EXIST);
+    CHECK(!reg_text(name, L"ImagePath", txt, sizeof txt), "%ls: its key is left", name);
+    SC_HANDLE h = make(name, L"run");   /* the name is free */
+    CHECK(h && DeleteService(h) && CloseServiceHandle(h), "delete");
+}
+static void part_deleted(BOOL second)
+{
+    WCHAR txt[MAX_PATH * 3];
+    limit(20000);
+    if (second) {   /* the next session: TfsDelRun ran until the end of the last one, TfsDelLeft's handle was never closed */
+        CHECK(!reg_text(L"TfsDelRun", L"ImagePath", txt, sizeof txt), "the end of the session leaves the key of a deleted service");
+        gone(L"TfsDelRun");
+        gone(L"TfsDelLeft");
+        return;
+    }
+    /* it runs, no handle is left; then a handle is left, and it has stopped */
+    SC_HANDLE h = make(L"TfsDel", L"run");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    DWORD pid = query(h).dwProcessId;
+    CHECK(DeleteService(h) && CloseServiceHandle(h), "delete");
+    there(L"TfsDel");
+    CHECK((h = OpenServiceW(scm, L"TfsDel", SERVICE_ALL_ACCESS)) && query(h).dwCurrentState == SERVICE_RUNNING && query(h).dwProcessId == pid, "still the one that runs");
+    if (h) { stop(h); there(L"TfsDel"); CloseServiceHandle(h); }
+    gone(L"TfsDel");
+    /* no handle: its own report ends it (code 201), or the end of its process */
+    for (int crash = 0; crash < 2; crash++) {
+        h = make(L"TfsDel", L"run"); SC_HANDLE st = OpenServiceW(scm, L"TfsDel", SERVICE_ALL_ACCESS);
+        CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+        HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, query(h).dwProcessId); SERVICE_STATUS s;
+        CHECK(DeleteService(h) && CloseServiceHandle(h), "delete");
+        if (!crash) CHECK(ControlService(st, 201, &s), "stop later");
+        CloseServiceHandle(st);
+        if (crash) TerminateProcess(p, 3);
+        CHECK(p && !WaitForSingleObject(p, 10000), "its process ends");
+        if (!crash) CHECK(!reg_text(L"TfsDel", L"ImagePath", txt, sizeof txt), "it has stopped, its key is left");
+        gone(L"TfsDel");
+        CloseHandle(p);
+    }
+    /* another program has the handle, and ends without closing it */
+    WCHAR cmd[3 * MAX_PATH]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    h = make(L"TfsDelHeld", L"run");
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" deleted-hold %ls", self, dir);
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && starts(L"held", 1), "the holder");
+    CHECK(DeleteService(h) && CloseServiceHandle(h), "delete");
+    there(L"TfsDelHeld");
+    TerminateProcess(pi.hProcess, 3); WaitForSingleObject(pi.hProcess, 10000);
+    gone(L"TfsDelHeld");
+    /* for the next session */
+    h = make(L"TfsDelRun", L"run");
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING) && DeleteService(h) && CloseServiceHandle(h), "TfsDelRun");
+    CHECK(DeleteService(make(L"TfsDelLeft", L"run")), "TfsDelLeft");
+}
+
 int main(void)
 {
     int argc;
@@ -1497,6 +1571,8 @@ int main(void)
     else if (!wcscmp(argv[1], L"expand")) part_expand();
     else if (!wcscmp(argv[1], L"linger")) part_linger();
     else if (!wcscmp(argv[1], L"pending")) part_pending();
+    else if (!wcscmp(argv[1], L"deleted") || !wcscmp(argv[1], L"deleted2")) part_deleted(argv[1][7] != 0);
+    else if (!wcscmp(argv[1], L"deleted-hold")) { limit(20000); CHECK(OpenServiceW(scm, L"TfsDelHeld", SERVICE_QUERY_STATUS), "hold"); log_line(L"held", "here"); Sleep(INFINITE); }
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"sched")) { SC_HANDLE h = OpenServiceW(scm, L"Schedule", SERVICE_START); CHECK(h && StartServiceW(h, 0, NULL), "start"); }

@@ -4453,6 +4453,7 @@ run "test_fix_services_1440 old (failures of the last session)" "FIX SERVICES 14
 run "test_fix_services_1440 expand (%variables% of a service's command line: the system's, not the caller's)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts expand
 run "test_fix_services_1440 linger (a service process that stays after SERVICE_STOPPED ends with the session)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts linger
 run "test_fix_services_1440 pending (a control for a service that starts or stops: 1061, whatever it accepts)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts pending
+run "test_fix_services_1440 deleted (DeleteService: the service stays until it has stopped and no process has a handle to it)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts deleted
 run "test_fix_services_1440 early (services and explorer caught at a session's first moments; explorer.exe's parent)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts early
 run "test_fix_services_1440 last (actions and commands at a session's end; what they and what tasks started runs on)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts last
 run "test_fix_services_1440 look (a service that stops while services.exe looks at it is not started again)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts look
