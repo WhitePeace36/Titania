@@ -15,6 +15,7 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -24,6 +25,7 @@
 #include "util/poll_eintr.h"
 #include "util/proxy_list.h"
 #include "util/rwlock.h"
+#include "util/save_beside.h"
 #include "util/url_pct.h"
 #include "util/wipe.h"
 #include <algorithm>
@@ -4719,7 +4721,9 @@ BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &l
     href fref = get(fh, K_FTP_FILE);
 
     int oflags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (fail_if_exists ? O_EXCL : 0);
-    int lfd = open(local_unix.c_str(), oflags, 0644);
+    std::string beside;   /* the old file stays until the new one is whole */
+    int lfd = fail_if_exists ? -1 : tt_save_beside(local_unix, beside);
+    if (lfd < 0) lfd = open(local_unix.c_str(), oflags, 0644);
     if (lfd < 0) {
         int saved_errno = errno;
         tt_InternetCloseHandle(fh);
@@ -4769,8 +4773,9 @@ BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &l
         ok = false;
         fail_err = (fref->ftp_close_code < 0) ? ERROR_FTP_DROPPED : ERROR_INTERNET_EXTENDED_ERROR;
     }
+    if (ok && !beside.empty() && rename(beside.c_str(), local_unix.c_str())) { ok = false; fail_err = ERROR_WRITE_FAULT; }
     if (!ok) {
-        unlink(local_unix.c_str());
+        unlink(beside.empty() ? local_unix.c_str() : beside.c_str());
         tt_set_last_error(fail_err ? fail_err : ERROR_FTP_DROPPED);
         return FALSE;
     }
@@ -9639,11 +9644,16 @@ static BOOL export_cookie_file(const WCHAR *path, BOOL append)
     auto wf = TT_BUILTIN_FN("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
     auto ch = TT_BUILTIN_FN("kernel32", CloseHandle, BOOL, HANDLE);
     if (!cf || !wf || !ch) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!append) {
+        const std::string all = "# Netscape HTTP Cookie File\n" + tt_http_cookies_netscape(tt_http_share_global());
+        const DWORD e = tt_save_file(path, all.data(), all.size(), 1);
+        tt_set_last_error(e);
+        return !e;
+    }
     /* appending: FILE_APPEND_DATA puts every write at the end of what is there */
-    HANDLE h = cf(path, append ? 0x0004u /* FILE_APPEND_DATA */ : 0x40000000u /* GENERIC_WRITE */, 1, nullptr,
-                  append ? 4 /* OPEN_ALWAYS */ : 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+    HANDLE h = cf(path, 0x0004u /* FILE_APPEND_DATA */, 1, nullptr, 4 /* OPEN_ALWAYS */, 0x80, nullptr);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
-    bool existed = append && tt_get_last_error() == 183 /* ERROR_ALREADY_EXISTS */;
+    bool existed = tt_get_last_error() == 183 /* ERROR_ALREADY_EXISTS */;
     std::string out = (existed ? "" : "# Netscape HTTP Cookie File\n") + tt_http_cookies_netscape(tt_http_share_global());
     DWORD put = 0, err = 0;
     for (size_t off = 0; off < out.size(); off += put)

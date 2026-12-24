@@ -10,6 +10,7 @@
 #include "util/find_end.h"
 #include "util/k32_alloc.h"
 #include "util/readdir.h"
+#include "util/trash.h"
 #include "util/url_pct.h"
 #include "util/win_path.h"
 #include <dirent.h>
@@ -183,7 +184,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceA(LPCSTR root, DWORD *a, DWORD *b, DWORD *
  *   (made 0700), as Windows has a $Recycle.Bin per drive. Only an item without a usable trash (read-only file
  *   system, no rights) is deleted for good, as Windows does on a drive without a bin (asked first without
  *   FOF_NOCONFIRMATION or with FOF_WANTNUKEWARNING). TITANIA_TRASH=0 turns the trash off: every drive is one
- *   without a bin. A future SHEmptyRecycleBin must never empty the whole desktop trash: only entries whose Path=
+ *   without a bin. SHEmptyRecycleBin (shell32_fs.cpp) must never empty the whole desktop trash: only entries whose Path=
  *   lies under a Titania drive, or none.
  * - Links: a directory symlink (DIRECTORY|REPARSE_POINT) is never entered by a delete, move or copy walk: delete
  *   removes the link, move moves it, copy recreates it (COPY_FILE_COPY_SYMLINK semantics), so cycles and links to Z:\
@@ -729,11 +730,11 @@ static bool same_mount(const std::string &d, const std::string &r)
 /* the trash for the item at real host path r (XDG trash spec 1.0): the home trash if it is on r's file system, else
  * that file system's $topdir/.Trash/$uid (.Trash a sticky folder, no link) or $topdir/.Trash-$uid; topdir: "" for
  * the home trash (Path= absolute), else the top (Path= relative to it). "": no usable trash. */
+static std::string disk_trash(const std::string &r, std::string &topdir, bool make);
 static std::string trash_for(const std::string &r, std::string &topdir)
 {
-    struct stat is, ts;
+    struct stat ts;
     topdir.clear();
-    if (lstat(r.c_str(), &is)) return "";
     std::string home = trash_dir();
     if (!home.empty()) {
         /* only for an item on the home trash's mount (a rename to it works; review 227 L8: by mount, not device, so a
@@ -748,6 +749,13 @@ static std::string trash_for(const std::string &r, std::string &topdir)
             if (!h.empty() && same_mount(h, r) && own_trash(h, false)) return h;
         }
     }
+    return disk_trash(r, topdir, true);
+}
+/* the second part of trash_for; make: a folder that is not there is made */
+static std::string disk_trash(const std::string &r, std::string &topdir, bool make)
+{
+    struct stat is;
+    if (lstat(r.c_str(), &is)) return "";
     /* the top of r's file system: up while the device stays and no mount point is passed */
     size_t sl = r.rfind('/');
     std::string top = sl ? r.substr(0, sl) : "/";
@@ -763,11 +771,11 @@ static std::string trash_for(const std::string &r, std::string &topdir)
     struct stat st;
     std::string shared = base + "/.Trash";
     if (!lstat(shared.c_str(), &st) && S_ISDIR(st.st_mode) && (st.st_mode & S_ISVTX)) {
-        mkdir((shared + "/" + uid).c_str(), 0700);
+        if (make) mkdir((shared + "/" + uid).c_str(), 0700);
         if (own_trash(shared + "/" + uid, false)) { topdir = top; return shared + "/" + uid; }
     }
     std::string mine = base + "/.Trash-" + uid;
-    mkdir(mine.c_str(), 0700);
+    if (make) mkdir(mine.c_str(), 0700);
     if (own_trash(mine, true)) { topdir = top; return mine; }
     return "";
 }
@@ -1251,6 +1259,16 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
     return (int)r;
 }
 } // namespace fileop
+std::vector<tt_trash> tt_trash_places(const std::string &folder)
+{
+    using namespace fileop;
+    std::vector<tt_trash> r;
+    if (!trash_enabled()) return r;
+    std::string top, home = trash_dir(), disk = disk_trash(folder + "/.", top, false);   /* (as for an item in it) */
+    if (!home.empty()) r.push_back({ home, "" });
+    if (!disk.empty()) r.push_back({ disk, top });
+    return r;
+}
 
 int tt_file_operation_skip(void *op) { return fileop::file_operation((SHFILEOPSTRUCTW_ *)op, false, true); }   /* IFileOperation (p2_launcher_ui_classes.cpp) */
 static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op) { return fileop::file_operation(op, false); }

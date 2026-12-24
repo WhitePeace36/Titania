@@ -10,6 +10,7 @@
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 #include "util/readdir.h"
+#include "util/trash.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -344,17 +345,6 @@ public:
 
 /* ---- XDG Trash helpers (strictly scoped to Titania prefix paths) ---- */
 
-std::string get_xdg_trash_dir()
-{
-    const char *t = getenv("TITANIA_TRASH");
-    if (t && strcmp(t, "0") == 0) return {};
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (xdg && xdg[0] == '/') return std::string(xdg) + "/Trash";
-    const char *home = getenv("HOME");
-    if (home && home[0] == '/') return std::string(home) + "/.local/share/Trash";
-    return {};
-}
-
 bool url_decode_safe(const std::string &s, std::string &out)
 {
     out.clear();
@@ -446,7 +436,8 @@ std::string recycle_scope_unix_prefix(const wstr &root_str)
     return req;
 }
 
-bool read_trashinfo_orig_path(const std::string &info_path, std::string &orig_path)
+/* top: tt_trash::top */
+bool read_trashinfo_orig_path(const std::string &info_path, const std::string &top, std::string &orig_path)
 {
     int fd;
     do {
@@ -467,9 +458,10 @@ bool read_trashinfo_orig_path(const std::string &info_path, std::string &orig_pa
             size_t n = strlen(line);
             while (n > 5 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
             std::string decoded;
-            if (url_decode_safe(std::string(line + 5), decoded) &&
-                canonicalize_abs_unix_lexical(decoded, orig_path))
-                found = true;
+            if (url_decode_safe(std::string(line + 5), decoded)) {
+                if (!top.empty() && decoded[0] != '/') decoded = top + "/" + decoded;
+                found = canonicalize_abs_unix_lexical(decoded, orig_path);
+            }
             break;
         }
     }
@@ -994,6 +986,30 @@ static WINAPI HRESULT tt_SHPathPrepareForWriteA(HWND hwnd, tt::IUnknown *punkEna
 
 /* the bin could not be listed, or not to its end */
 static HRESULT list_hr(int e) { return (HRESULT)(0x80070000u | tt_errno_to_win(e)); }
+struct bin_item { std::string file, info; };
+/* what lies in the bin and comes from scope; S_OK or the first folder's error, with what was found all the same */
+static HRESULT bin_items(const std::string &scope, std::vector<bin_item> &items)
+{
+    HRESULT hr = S_OK;
+    for (const tt_trash &t : tt_trash_places(scope)) {
+        const std::string info_dir = t.dir + "/info/";
+        DIR *d = opendir(info_dir.c_str());
+        if (!d) { if (errno != ENOENT && hr == S_OK) hr = list_hr(errno); continue; }
+        while (struct dirent *e = tt_readdir(d)) {
+            std::string nm(e->d_name);
+            if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
+            std::string item_name = nm.substr(0, nm.size() - 10);
+            if (!is_safe_trash_item_name(item_name)) continue;
+            std::string orig;
+            if (!read_trashinfo_orig_path(info_dir + nm, t.top, orig)) continue;
+            if (!path_has_prefix(orig, scope)) continue;
+            items.push_back({ t.dir + "/files/" + item_name, info_dir + nm });
+        }
+        if (errno && hr == S_OK) hr = list_hr(errno);
+        closedir(d);
+    }
+    return hr;
+}
 static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBINFO_s32 *pSHQueryRBInfo)
 {
     if (!pSHQueryRBInfo || !tt_mem_writable(pSHQueryRBInfo, sizeof(DWORD))) return E_INVALIDARG;
@@ -1004,30 +1020,13 @@ static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBI
     pSHQueryRBInfo->i64Size = 0;
     pSHQueryRBInfo->i64NumItems = 0;
 
-    std::string trash = get_xdg_trash_dir();
     std::string scope = recycle_scope_unix_prefix(root_str);
-    if (trash.empty() || scope.empty()) return S_OK;
+    if (scope.empty()) return S_OK;
 
-    std::string info_dir = trash + "/info";
-    std::string files_dir = trash + "/files";
-    DIR *d = opendir(info_dir.c_str());
-    if (!d) return errno == ENOENT ? S_OK : list_hr(errno);
-
-    int64_t total_size = 0, total_items = 0;
-    while (struct dirent *e = tt_readdir(d)) {
-        std::string nm(e->d_name);
-        if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
-        std::string item_name = nm.substr(0, nm.size() - 10);
-        if (!is_safe_trash_item_name(item_name)) continue;
-        std::string orig;
-        if (!read_trashinfo_orig_path(info_dir + "/" + nm, orig)) continue;
-        if (!path_has_prefix(orig, scope)) continue;
-        total_size += recursive_path_size(files_dir + "/" + item_name);
-        total_items++;
-    }
-    const int broken = errno;
-    closedir(d);
-    if (broken) return list_hr(broken);
+    std::vector<bin_item> items;
+    if (HRESULT hr = bin_items(scope, items)) return hr;
+    int64_t total_size = 0, total_items = (int64_t)items.size();
+    for (const bin_item &i : items) total_size += recursive_path_size(i.file);
     pSHQueryRBInfo->i64Size = total_size;
     pSHQueryRBInfo->i64NumItems = total_items;
     return S_OK;
@@ -1047,34 +1046,16 @@ static WINAPI HRESULT tt_SHEmptyRecycleBinW(HWND hwnd, const WCHAR *pszRootPath,
     (void)hwnd; (void)dwFlags;
     wstr root_str;
     if (pszRootPath && !safe_read_w(pszRootPath, root_str)) return E_INVALIDARG;
-    std::string trash = get_xdg_trash_dir();
     std::string scope = recycle_scope_unix_prefix(root_str);
-    if (trash.empty() || scope.empty()) return S_OK;
+    if (scope.empty()) return S_OK;
 
-    std::string info_dir = trash + "/info";
-    std::string files_dir = trash + "/files";
-    DIR *d = opendir(info_dir.c_str());
-    if (!d) return errno == ENOENT ? S_OK : list_hr(errno);
-
-    std::vector<std::string> doomed;
-    while (struct dirent *e = tt_readdir(d)) {
-        std::string nm(e->d_name);
-        if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
-        std::string item_name = nm.substr(0, nm.size() - 10);
-        if (!is_safe_trash_item_name(item_name)) continue;
-        std::string orig;
-        if (!read_trashinfo_orig_path(info_dir + "/" + nm, orig)) continue;
-        if (!path_has_prefix(orig, scope)) continue;
-        doomed.push_back(std::move(item_name));
+    std::vector<bin_item> doomed;
+    const HRESULT hr = bin_items(scope, doomed);
+    for (const bin_item &i : doomed) {
+        recursive_unlink(i.file);
+        unlink(i.info.c_str());
     }
-    const int broken = errno;
-    closedir(d);
-
-    for (const auto &item : doomed) {
-        recursive_unlink(files_dir + "/" + item);
-        unlink((info_dir + "/" + item + ".trashinfo").c_str());
-    }
-    return broken ? list_hr(broken) : S_OK;
+    return hr;
 }
 
 static WINAPI HRESULT tt_SHEmptyRecycleBinA(HWND hwnd, const char *pszRootPath, DWORD dwFlags)

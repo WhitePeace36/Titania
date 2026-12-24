@@ -35,7 +35,7 @@ static int delete_in_view(int import, const char *full, const char *path, int vi
     printf("%s\n", a);
     return reg(a);
 }
-/* what cannot be deleted is not emptied: the user's hive refuses, a hive loaded from a file is let go and its file stays whole */
+/* the user's hive refuses and is not emptied; of a hive loaded from a file the subkeys go, the root stays, for delete and import */
 static void hives(const char *file)
 {
     char user[200], hive[MAX_PATH], b[16], *sid = NULL; DWORD n = sizeof user, d; HANDLE t; HKEY k; BOOLEAN was;
@@ -52,14 +52,14 @@ static void hives(const char *file)
         for (int i = 0; i < 2; i++) {
             const HKEY root = i ? HKEY_USERS : HKEY_LOCAL_MACHINE;
             CHECK(!(d = RegLoadKeyA(root, "TitaniaHive", hive))); CHECK(WHOLE(root, "TitaniaHive\\sub"));
-            d = delete_in_view(import, i ? "HKEY_USERS" : "HKEY_LOCAL_MACHINE", "TitaniaHive", view, file); const BOOL emptied = !import;
-            /* Win11 26100, q1440.root.reg_delete_f.HKLM.* and .HKU.*: "Access is denied.", the subkeys are gone, the root stays, and so it is loaded again */
-            if (emptied) CHECK(d == 1 && strstr(err, "ERROR: Access is denied.") && !RegUnLoadKeyA(root, "TitaniaHive")); else RegUnLoadKeyA(root, "TitaniaHive");
+            d = delete_in_view(import, i ? "HKEY_USERS" : "HKEY_LOCAL_MACHINE", "TitaniaHive", view, file);
+            /* Win11 26100, q1440.root.reg_delete_f.HKLM.* and .HKU.*: "Access is denied.", the subkeys are gone, the root stays, and so it is loaded again;
+             * q1440.root.reg_import_minus_key.HKLM.* and .HKU.*: the same with a success */
+            CHECK(import ? !d : d == 1 && strstr(err, "ERROR: Access is denied.")); CHECK(!RegUnLoadKeyA(root, "TitaniaHive"));
             CHECK(!RegLoadKeyA(root, "TitaniaHive", hive));
-            if (emptied) CHECK(RegOpenKeyExA(root, "TitaniaHive\\sub", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
-            else CHECK(WHOLE(root, "TitaniaHive\\sub"));
+            CHECK(RegOpenKeyExA(root, "TitaniaHive\\sub", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
             CHECK(!RegUnLoadKeyA(root, "TitaniaHive"));
-            if (emptied) { DeleteFileA(hive); CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, KEY, 0, KEY_READ, &k) && !RegSaveKeyA(k, hive, NULL)); RegCloseKey(k); }
+            DeleteFileA(hive); CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, KEY, 0, KEY_READ, &k) && !RegSaveKeyA(k, hive, NULL)); RegCloseKey(k);
         }
     }
     DeleteFileA(hive); LocalFree(sid);

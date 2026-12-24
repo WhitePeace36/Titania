@@ -11049,3 +11049,24 @@ src/actctx.cpp                 ^test_pool_dll_1440 context\b
 src/loader_api.cpp             ^test_pool_dll_1440 (library|detach)\b
 src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
 tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
+# test_tools_data_1440: Windows' tools and shell functions that lost data or told a wrong success
+src/regedit.cpp                        ^test_tools_data_1440 saves\b
+src/regedit.cpp                        ^test_tools_data_1440 hive\b
+src/registry.cpp                       ^test_tools_data_1440 hive\b
+src/reg_exe.cpp                        ^test_tools_data_1440 saves\b
+src/wininet.cpp                        ^test_tools_data_1440 (saves|ftp)\b
+src/util/save_beside.h                 ^test_tools_data_1440 ftp\b
+src/util/file_save.h                   ^test_tools_data_1440 saves\b
+src/d3dcompiler.cpp                    ^test_tools_data_1440 saves\b
+src/mf_video_classes.cpp               ^test_tools_data_1440 saves\b
+src/p4_tail_w4.cpp                     ^test_tools_data_1440 saves\b
+src/winrt_classes_ext.cpp              ^test_tools_data_1440 saves\b
+src/p3_nobuiltin_a.cpp                 ^test_tools_data_1440 saves\b
+src/shell_fileop.cpp                   ^test_tools_data_1440 bin\b
+src/shell32_fs.cpp                     ^test_tools_data_1440 bin\b
+src/util/trash.h                       ^test_tools_data_1440 bin\b
+src/cmd_exe.cpp                        ^test_tools_data_1440 cmd\b
+src/p2_web_ext.cpp                     ^test_tools_data_1440 hive\b
+tests/tools_data.sh                    ^test_tools_data_1440 bin\b
+tests/test_tools_data_1440.c           ^test_tools_data_1440
+src/shelllink.cpp                      ^test_locked_reads_2_1440 locked\b

@@ -4668,11 +4668,12 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
         }
         fclose(f);
     } else {
+        /* there is no server behind it, so no rows: a file that holds something is not emptied for them (bug) */
         int fd = open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
         free(upath);
         if (fd < 0) return BCP_FAIL;
         struct stat st{};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ftruncate(fd, 0) != 0) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size) {
             close(fd);
             return BCP_FAIL;
         }

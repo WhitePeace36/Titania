@@ -5530,11 +5530,11 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
 
 } // namespace
 LONG tt_reg_delete_handle(HANDLE h) { TT_REG_CALL; return delete_key(h, nullptr, false); }   /* NtDeleteKey */
-LONG tt_reg_delete_tree(HANDLE h, std::u16string_view sub, DWORD sam)
+LONG tt_reg_delete_tree(HANDLE h, std::u16string_view sub, DWORD sam, bool below_hive)
 {
     if (!tt_reg_names_a_key(sub)) return ERROR_INVALID_PARAMETER;   /* RegDeleteTree would empty the key of h, which may be a root */
     TT_REG_CALL;
-    return delete_key(h, u16(sub).c_str(), true, sam, nullptr, true);
+    return delete_key(h, u16(sub).c_str(), true, sam, nullptr, !below_hive);
 }
 LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, DWORD sam, bool *some, bool keep) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, sam, some, false, keep); }
 namespace {
