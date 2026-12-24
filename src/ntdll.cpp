@@ -181,6 +181,8 @@ std::u16string exact_win_name(const char *host)
     if (!TT_64 && istarts(r, sys) && (r.size() == l || r[l] == u'\\')) r.insert(6, 1, u'\\');
     return r;
 }
+/* a name below C:\ that a 32-bit program's Win32 calls are redirected for */
+bool wow64_name(const std::u16string &n) { return istarts(n, "windows\\system32") || istarts(n, "windows\\sysnative"); }
 /* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
 NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
 {
@@ -189,6 +191,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     if (NTSTATUS_ dst = expand_dir_root(oa)) return dst;
     std::u16string n = oa.name;
     if (n.find(u'\0') != std::u16string::npos) return ST_OBJECT_NAME_INVALID;
+    const bool real = !TT_64 && !oa.RootDirectory && istarts(n, "\\DosDevices\\");   /* WOW64 redirects "\??\", not this (test_redirection) */
     /* Resolve dynamic NT symbolic links (e.g. \DosDevices\test_link -> \BaseNamedObjects) */
     if (!oa.RootDirectory && !n.empty() && n[0] == u'\\') {
         bool is_dir = false, trailing_dir = false;
@@ -208,6 +211,9 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         out = exact_win_name(fp);
         if (out.empty()) return ST_NO_MEMORY;
         if (out.back() != u'\\' && !n.empty()) out += u'\\';
+        /* Windows redirects a name below the handle of System32 itself, not one below C:\ (ntdll:directory test_redirection) */
+        if (!TT_64 && out.size() == 7 && istarts(out, "\\\\?\\C:\\") && wow64_name(n)) out += u'\\';
+        else if (!TT_64 && out.size() == 25 && istarts(out, "\\\\?\\C:\\\\windows\\system32\\")) out.erase(6, 1);
         out += n;
         return ST_SUCCESS;
     }
@@ -292,7 +298,11 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         auto is_drv_letter = [](char16_t c) { return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z'); };
         if (n.size() >= 2 && is_drv_letter(n[0]) && n[1] == u':') {
             if (n.size() == 2) { out = u"\\\\.\\" + n; return ST_SUCCESS; }
-            if (n[2] == u'\\') { out = u"\\\\?\\" + n; return ST_SUCCESS; }
+            if (n[2] == u'\\') {
+                if (real && istarts(n, "C:\\") && wow64_name(n.substr(3))) n.insert(2, 1, u'\\');   /* (as exact_win_name) */
+                out = u"\\\\?\\" + n;
+                return ST_SUCCESS;
+            }
             return n.find(u'\\') == std::u16string::npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
         }
         if (istarts(n, "PhysicalDrive") ||
@@ -2600,8 +2610,11 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 cp->names.push_back(lit);
             } else {
                 DIR *d = opendir(dirp);
-                if (!d && errno == ENOTDIR) { res_st = ST_INVALID_PARAMETER; return; }   /* Win11 26100 (ntdll:directory:867): updates IOSB */
-                if (!d) { res_st = ST_NOT_A_DIRECTORY; return; }
+                if (!d) {   /* (not begun: the next call gets the same, not "no more files") */
+                    cp->started = false;
+                    res_st = errno == ENOTDIR ? ST_INVALID_PARAMETER : ST_NOT_A_DIRECTORY;   /* Win11 26100 (ntdll:directory:867): updates IOSB */
+                    return;
+                }
                 extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
                 for (struct dirent *e; (e = readdir(d));) {
                     if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
