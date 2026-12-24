@@ -7,8 +7,9 @@
  * all show up here, so one backend covers them.
  *
  *  - discovery: initial scan + inotify on the directory (IN_ATTRIB too: udev fixes the
- *    permissions after the node appears); a node is a gamepad if it has BTN_SOUTH or
- *    BTN_JOYSTICK plus ABS_X, so the motion/touchpad sub-devices of a DualSense are skipped
+ *    permissions after the node appears); a node is a controller if it has BTN_SOUTH or
+ *    BTN_JOYSTICK plus ABS_X, so the motion/touchpad sub-devices of a DualSense are skipped.
+ *    Only one with BTN_SOUTH (BTN_GAMEPAD) is an XInput pad, the others are for DirectInput
  *  - mapping (positional, as XInput games expect): face buttons by position; xpad reports
  *    the left button as 0x133, while Sony/Nintendo drivers follow the kernel gamepad spec
  *    (0x133 = BTN_NORTH, top). Sticks are rescaled from their ABS ranges, Y inverted;
@@ -111,7 +112,7 @@ struct Pad {
     bool ff_pend = false, ff_busy = false; /* ff_ps/ff_pw wait for the input thread (RUMBLE_MIN_MS or in-flight ioctl) */
     WORD ff_ps = 0, ff_pw = 0;
     int slot = -1;
-    int slot_prio = 0;               /* 2: Steam Virtual Gamepad, 1: BTN_GAMEPAD pad, 0: non-gamepad stick/wheel */
+    int slot_prio = 0;               /* 2: Steam Virtual Gamepad, 1: BTN_GAMEPAD pad, 0: stick, wheel or pedals, never a slot */
     /* staged by events, published at SYN_REPORT */
     XINPUT_GAMEPAD pend = {};
     WORD pend_btn = 0;
@@ -564,7 +565,7 @@ void open_device(const std::string &path)
     if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     pthread_mutex_lock(&xi.lock);
     if (xi.slot[0] && p->slot_prio > xi.slot[0]->slot_prio) {
-        /* Prioritize Steam Virtual Gamepad (and BTN_GAMEPAD pads) over non-gamepad HOTAS/wheels for slot 0. */
+        /* Steam's virtual gamepad is user 0 */
         int free_s = -1;
         for (int i = 1; i < 4; i++) if (!xi.slot[i]) { free_s = i; break; }
         Pad *prev = xi.slot[0];
@@ -579,7 +580,7 @@ void open_device(const std::string &path)
         xi.slot[0] = p;
         p->slot = 0;
         xi.keyq[0].clear();
-    } else {
+    } else if (p->slot_prio) {   /* XInput does not know DirectInput devices (Microsoft: "XInput and DirectInput Side by Side") */
         for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
     }
     p->id = ++xi.next_id;

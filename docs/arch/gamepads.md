@@ -6,7 +6,10 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
 - **Discovery:** an initial scan plus inotify on `/dev/input`, including `IN_ATTRIB`,
   because udev sets permissions after the node appears. A node counts as a controller if it
   has `BTN_SOUTH` or `BTN_JOYSTICK` plus `ABS_X`, which filters out the motion and touchpad
-  sub-devices.
+  sub-devices. This is read from `capabilities/` in sysfs before the node is opened: closing an
+  evdev node waits for the kernel (RCU, 8 ms and more).
+- **XInput or not:** only a controller with `BTN_SOUTH` (`BTN_GAMEPAD`) becomes an XInput user. Flight sticks, wheels,
+  pedals and joysticks (`BTN_JOYSTICK`) stay with DirectInput, joy*, raw input and Windows.Gaming.Input, as on Windows.
 - **Mapping is positional,** which is what XInput games assume. xpad reports the left face
   button as 0x133, while Sony and Nintendo drivers follow the kernel gamepad spec, where
   0x133 is `BTN_NORTH` (top), so the vendor id selects the layout.

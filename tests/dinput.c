@@ -501,7 +501,7 @@ static void test_joystick(IDirectInput8A *di)
     CHECK(vp.dwData == MAKELONG(0x046d, 0xc215));
     DIPROPGUIDANDPATH gp = { { sizeof gp, sizeof(DIPROPHEADER), 0, DIPH_DEVICE } };
     CHECK_HR(IDirectInputDevice8_GetProperty(j, DIPROP_GUIDANDPATH, &gp.diph), DI_OK);
-    CHECK(wcsstr(gp.wszPath, L"VID_046D&PID_C215&IG_00") != NULL);       /* the XInput pad 0: "IG_" marks XInput devices */
+    CHECK(wcsstr(gp.wszPath, L"VID_046D&PID_C215#") != NULL);       /* a joystick is no XInput device: no "&IG_" (Windows 11: dinput:joystick8, joystick8.c:2129) */
     /* raw input lists the stick as a HID device (SDL matches DirectInput devices against it) */
     {
         RAWINPUTDEVICELIST rl[8]; UINT rn = 8;
@@ -514,7 +514,7 @@ static void test_joystick(IDirectInput8A *di)
         CHECK(GetRawInputDeviceInfoA(hid, RIDI_DEVICEINFO, &di, &dsz) == sizeof di && di.dwType == RIM_TYPEHID);
         CHECK(MAKELONG(di.hid.dwVendorId, di.hid.dwProductId) == (LONG)MAKELONG(0x046d, 0xc215) && di.hid.usUsagePage == 1);
         char rname[256]; UINT nsz = sizeof rname;
-        CHECK(GetRawInputDeviceInfoA(hid, RIDI_DEVICENAME, rname, &nsz) > 0 && strstr(rname, "VID_046D&PID_C215&IG_00") != NULL);
+        CHECK(GetRawInputDeviceInfoA(hid, RIDI_DEVICENAME, rname, &nsz) > 0 && strstr(rname, "VID_046D&PID_C215#") != NULL);
         UINT need = 0;
         CHECK(GetRawInputDeviceInfoW(hid, RIDI_DEVICENAME, NULL, &need) == 0 && need == strlen(rname) + 1);
         UINT small = 4;
