@@ -11921,3 +11921,9 @@ src/console_tty.cpp             ^test_console_tty_1440\b
 src/console_session.h           ^test_console_tty_1440\b
 src/p3_kernel_sat.cpp           ^test_console_tty_1440 core\b
 tests/test_console_tty_1440.c   ^test_console_tty_1440\b
+# test_cmd_conpty_mailslot_1440: NCI-1, CTR2-2, CTC-2, PCN-2, SCM-10, SCM-11
+src/cmd_exe.cpp                 ^test_cmd_conpty_mailslot_1440\b
+src/kernel32_more.cpp           ^test_cmd_conpty_mailslot_1440\b
+src/kernel32_p3_ext.cpp         ^test_cmd_conpty_mailslot_1440\b
+src/spawn.cpp                   ^test_cmd_conpty_mailslot_1440\b
+tests/test_cmd_conpty_mailslot_1440.c ^test_cmd_conpty_mailslot_1440\b

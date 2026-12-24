@@ -586,6 +586,16 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
             if (pflags & 64) { *fd_out = export_dup(src); close(src); if (*fd_out < 0) *fd_out = -2; return *fd_out >= 0; }
             break;
         }
+        extern bool tt_mailslot_any(void);
+        if (o->u.file.fd < 0 && tt_mailslot_any()) {
+            extern bool tt_mailslot_export(tt_object *o, int *fd, std::string *path, uint32_t *flags);
+            uint32_t mflags = 0;
+            if (!tt_mailslot_export(o, &src, path, &mflags)) return false;
+            e->flags |= 32u | mflags;
+            *fd_out = export_dup(src);
+            if (*fd_out < 0) { *fd_out = -2; return false; }
+            return true;
+        }
         src = o->u.file.fd;
         e->flags |= (uint32_t)o->u.file.link << 16;   /* the receiver's deletes and renames act on the link too */
         extern uint64_t tt_pipe_anon_export(tt_object *o);
@@ -855,6 +865,17 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             o = tt_pipe_inherited(fd, path, e->flags, e->flags & 1);
             if (o) {
                 o->u.file.access = e->pad ? (e->pad & ~0x00800000u) : (DWORD)e->a;
+                uint8_t pf = (uint8_t)((e->flags >> 22) & 3u);
+                __atomic_or_fetch(&o->port_flags, (uint8_t)(pf | TT_PORT_ELSEWHERE), __ATOMIC_RELEASE);
+            }
+            break;
+        }
+        if ((e->flags & 48u) == 32u) {   /* mailslot handle */
+            extern tt_object *tt_mailslot_import(int fd, const char *path, uint32_t flags, DWORD access);
+            DWORD acc = e->pad ? (e->pad & ~0x00800000u) : (DWORD)e->a;
+            o = tt_mailslot_import(fd, path, e->flags, acc);
+            fd = -1;   /* tt_mailslot_import always takes ownership of fd */
+            if (o) {
                 uint8_t pf = (uint8_t)((e->flags >> 22) & 3u);
                 __atomic_or_fetch(&o->port_flags, (uint8_t)(pf | TT_PORT_ELSEWHERE), __ATOMIC_RELEASE);
             }
@@ -1524,7 +1545,7 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si, const
     case SIGILL: return 0xC000001D;                 /* STATUS_ILLEGAL_INSTRUCTION */
     case SIGFPE: return 0xC0000094;                 /* STATUS_INTEGER_DIVIDE_BY_ZERO */
     case SIGABRT: return 3;                         /* abort() */
-    case SIGINT: return 0xC000013A;                 /* STATUS_CONTROL_C_EXIT */
+    case SIGINT: case SIGHUP: return 0xC000013A;     /* STATUS_CONTROL_C_EXIT */
     case SIGKILL: return at && !in_open_jobs ? at->code : 1;   /* by a job or from outside (util/exit_code.h); an open job ends nobody */
     default: return 1;
     }
@@ -2239,6 +2260,7 @@ struct spawn_opts {
     ws si_desktop, si_title, si_reserved;
     DWORD creation_flags = 0;
     bool has_pcon = false;
+    void *pcon_handle = nullptr;
     int16_t pcon_cols = 0, pcon_rows = 0;
     int pcon_in_fd = -1, pcon_out_fd = -1;
     ~spawn_opts()
@@ -2320,6 +2342,21 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
     if (ext.str_present & 1u) apply_str(pp->DesktopInfo, ext.desktop_off, ext.desktop_chars, true);
     if (ext.str_present & 2u) apply_str(pp->WindowTitle, ext.title_off, ext.title_chars, true);
     if (ext.str_present & 4u) apply_str(pp->ShellInfo, ext.reserved_off, ext.reserved_chars, false);
+    /* SCM-10: ConPTY child without explicit std handles gets CONIN$/CONOUT$ even when host has no TTY */
+    if ((ext.console_flags & TT_SCON_PSEUDOCONSOLE) && !(tt_spawn_info->flags & TT_SPAWN_STD_EXPLICIT)) {
+        extern HANDLE tt_console_open_conin(void);
+        extern HANDLE tt_console_open_conout(void);
+        HANDLE hin = tt_console_open_conin();
+        HANDLE hout = tt_console_open_conout();
+        HANDLE herr = nullptr;
+        if (hout && hout != INVALID_HANDLE_VALUE) {
+            if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, hout, (HANDLE)(LONG_PTR)-1, &herr, 0, TRUE, 2))
+                herr = tt_console_open_conout();
+        }
+        if (hin && hin != INVALID_HANDLE_VALUE) { tt_handle_set_flags(hin, 1, 1); tt_std_handle_adopt(0, hin); }
+        if (hout && hout != INVALID_HANDLE_VALUE) { tt_handle_set_flags(hout, 1, 1); tt_std_handle_adopt(1, hout); }
+        if (herr && herr != INVALID_HANDLE_VALUE) { tt_handle_set_flags(herr, 1, 1); tt_std_handle_adopt(2, herr); }
+    }
 }
 
 static bool spawn_read_startup_ext(tt_spawn_startup_ext *out)
@@ -2598,7 +2635,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 inh.push_back(e);
                 return true;
             };
-            if (opt.inherit) {
+            if (is_cui && opt.has_pcon) {
+                /* SCM-10: CUI child in a pseudoconsole without STARTF_USESTDHANDLES always gets CONIN$/CONOUT$ */
+                std_explicit = false;
+            } else if (opt.inherit) {
                 for (int i = 0; i < 3; i++) {
                     HANDLE sv = opt.inherit_std_handles ? resolve_std(tt_std_handle(i)) : nullptr;
                     if (!is_cui && is_console_std(sv)) continue;
@@ -2616,13 +2656,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 }
             } else if (is_cui) {
                 /* Win10/11 CUI child without STARTF_USESTDHANDLES and bInheritHandles=FALSE implicitly duplicates valid
-                 * parent std handles; with a pseudoconsole, console/invalid/NULL parent std handles fall back to the
-                 * pseudoconsole's default FILE_TYPE_CHAR handles instead of inheriting parent's console or NULL. */
-                int exported = 0;
+                 * parent std handles. */
                 for (int i = 0; i < 3; i++) {
                     HANDLE sv = resolve_std(tt_std_handle(i));
                     if (!sv || sv == INVALID_HANDLE_VALUE) continue;
-                    if (opt.has_pcon && is_console_std(sv)) continue;
                     HANDLE usv = tt_handle_untag(sv);
                     if (!usv || (intptr_t)usv < 0) continue;
                     uint32_t hv = (uint32_t)(uintptr_t)usv;
@@ -2633,9 +2670,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                     }
                     std_inherit[i] = hv;
                     std_fd[i] = fd_of(usv);
-                    exported++;
                 }
-                if (opt.has_pcon && !exported) std_explicit = false;
             }
         }
     }
@@ -2723,6 +2758,15 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             scon_flags = TT_SCON_OWN_CONSOLE | ((!new_con_flag && no_win_flag) ? TT_SCON_NO_WINDOW : 0u);
         } else {
             scon_flags = TT_SCON_INHERIT_CON;
+            int pin = tt_pcon_in_fd(), pout = tt_pcon_out_fd();
+            if (pin >= 0) {
+                opt.pcon_in_fd = fcntl(pin, F_DUPFD_CLOEXEC, fd_floor);
+                if (opt.pcon_in_fd < 0) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
+            }
+            if (pout >= 0) {
+                opt.pcon_out_fd = fcntl(pout, F_DUPFD_CLOEXEC, fd_floor);
+                if (opt.pcon_out_fd < 0) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
+            }
         }
     }
     opt.ctrl_console = is_cui_child && (scon_flags & TT_SCON_INHERIT_CON) != 0;
@@ -2936,11 +2980,23 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     extern DWORD tt_token_blob_il(const uint8_t *, uint32_t);
     DWORD child_il = tok_size ? tt_token_blob_il(tok_blob.data(), tok_size) : 0;
     if (!child_il) child_il = (sh->flags & TT_SPAWN_ELEVATED) ? 12288u : 8192u;
+    posix_spawnattr_t sattr;
+    bool use_sattr = false;
+    if (opt.has_pcon && !posix_spawnattr_init(&sattr)) {
+        sigset_t dset;
+        sigemptyset(&dset);
+        sigaddset(&dset, SIGHUP);
+        sigaddset(&dset, SIGINT);
+        posix_spawnattr_setsigdefault(&sattr, &dset);
+        posix_spawnattr_setflags(&sattr, POSIX_SPAWN_SETSIGDEF);
+        use_sattr = true;
+    }
     pthread_mutex_lock(&child_il_lock);
     const uint64_t created = spawn_times(sh)->created = tt_now_ft100();
-    int r = posix_spawn(&pid, tt_runtime_exec(self), &fa, NULL, argv, envp.data());
+    int r = posix_spawn(&pid, tt_runtime_exec(self), &fa, use_sattr ? &sattr : NULL, argv, envp.data());
     if (!r) child_il_record_locked(pid, child_il);
     pthread_mutex_unlock(&child_il_lock);
+    if (use_sattr) posix_spawnattr_destroy(&sattr);
     posix_spawn_file_actions_destroy(&fa);
     close_std_tmp();
     close_inh_fds();
@@ -2975,6 +3031,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = opt.attr_ppid ? (pid_t)opt.attr_ppid : getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
     o->u.process.ctrl_console = opt.ctrl_console;
+    if (opt.pcon_handle) {
+        extern void tt_pseudoconsole_attach_child(void *hpcon, pid_t child_pid, int child_pidfd);
+        tt_pseudoconsole_attach_child(opt.pcon_handle, pid, pfd);
+    }
     { tt::ScopedLock lk(proc_times_lock); proc_times_map[o].create_ft = created; }
     /* the primary thread: its own object (bug: the thread handle was the process object, so ResumeThread was the only
      * thread call that worked on it, a wait on it waited for the process, and dwThreadId was the process id) */
@@ -3181,6 +3241,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                             if (opt.pcon_in_fd >= 0) close(opt.pcon_in_fd);
                             if (opt.pcon_out_fd >= 0) close(opt.pcon_out_fd);
                             opt.has_pcon = true;
+                            opt.pcon_handle = hpcon;
                             opt.pcon_cols = cols;
                             opt.pcon_rows = rows;
                             opt.pcon_in_fd = pin;

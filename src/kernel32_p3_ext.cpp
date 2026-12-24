@@ -25,14 +25,21 @@
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
+extern void tt_pipe_shared(tt_object *o);
+extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "nls.h"
 #include "util/stdcall_takes.h"
 #include "util/ascii.h"
 #include "util/exit_code.h"
 #include "util/completing.h"
 #include "util/dos_attrib.h"
+#include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include "util/guest_probe.h"
 #include "util/host_move.h"
+#include "util/known_wait.h"
+#include "util/poll_eintr.h"
+#include "util/run_dir.h"
 #include "util/sd_tail.h"
 #include "util/str_conv.h"
 #include "util/win_path.h"
@@ -51,7 +58,10 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include <limits.h>
 #include <map>
 #include <new>
+#include <linux/futex.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,7 +70,10 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include <strings.h>
 #include "util/random.h"
 #include "util/win_id.h"
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -1938,26 +1951,62 @@ struct mailslot_pending {
 
 struct mailslot_sync_wait {
     uint64_t issuer;
+    tt_object *slot_obj;
     bool cancelled;
+};
+
+static constexpr uint32_t MAILSLOT_SHM_MAGIC = 0x4D534C54u; /* "MSLT" */
+static constexpr off_t MAILSLOT_SD_OFF = 4096;
+static constexpr off_t MAILSLOT_MSG_BASE = 0x22000; /* 4096 + TT_SD_MAX (0x20100), page-aligned */
+
+/* Fixed-width 32<->64 cross-process shared mailslot header (page 0 of state file) */
+struct alignas(8) mailslot_shm_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t seq;            /* shared futex word: bumped on write / close / cancel */
+    uint32_t max_msg_size;   /* 0 = unlimited */
+    uint32_t quota;
+    uint32_t msg_count;
+    uint32_t next_msg_size;  /* 0xFFFFFFFFu when msg_count == 0 */
+    uint32_t flags;          /* bit 0: from_nt_write */
+    int64_t  read_timeout;   /* NT 100ns units: -1 == MAILSLOT_WAIT_FOREVER, 0 == 0ms */
+    uint64_t read_off;       /* >= MAILSLOT_MSG_BASE */
+    uint64_t write_off;      /* >= MAILSLOT_MSG_BASE */
+    uint32_t key_len;
+    uint32_t sd_len;
+    char     key_buf[512];
+};
+static_assert(sizeof(mailslot_shm_hdr) <= 4096, "mailslot_shm_hdr fits in 1 page");
+static_assert(offsetof(mailslot_shm_hdr, read_timeout) == 32 && offsetof(mailslot_shm_hdr, write_off) == 48,
+              "mailslot_shm_hdr 32<->64 layout");
+static_assert(MAILSLOT_SD_OFF + (off_t)TT_SD_MAX <= MAILSLOT_MSG_BASE, "SD fits before messages");
+
+struct mailslot_file_id {
+    dev_t dev;
+    ino_t ino;
+    bool operator==(const mailslot_file_id &o) const { return dev == o.dev && ino == o.ino; }
+};
+struct mailslot_file_id_hash {
+    size_t operator()(const mailslot_file_id &id) const
+    {
+        return (size_t)(((uint64_t)id.dev * 11400714819323198485ull) ^ (uint64_t)id.ino);
+    }
 };
 
 struct mailslot_core {
     LONG refs = 1;
+    mailslot_file_id id = { 0, 0 };
     std::string key;
-    ULONG max_msg_size = 0;
-    ULONG quota = 0;
-    int64_t read_timeout = -1; /* NT 100ns units: -1 == MAILSLOT_WAIT_FOREVER, 0 == 0ms, negative == relative */
-    bool server_alive = true;
-    bool async_server = false;
-    bool from_nt_write = false;
+    std::string shm_path;
+    int io_fd = -1;            /* process-private OFD for byte-0 lock + pread/pwrite + mmap */
+    mailslot_shm_hdr *hdr = nullptr;
+    bool watcher_running = false;
     tt_completing completing;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
     bool cv_init = false;
-    std::deque<std::vector<BYTE>> msgs;
     std::deque<mailslot_pending> pending_reads;
     std::vector<mailslot_sync_wait *> sync_waits;
-    std::vector<BYTE> sd;      /* who may open it; empty: the default descriptor */
 
     mailslot_core()
     {
@@ -1971,6 +2020,8 @@ struct mailslot_core {
     }
     ~mailslot_core()
     {
+        if (hdr) munmap(hdr, 4096);
+        if (io_fd >= 0) close(io_fd);
         if (cv_init) pthread_cond_destroy(&cv);
         pthread_mutex_destroy(&mu);
     }
@@ -1978,15 +2029,89 @@ struct mailslot_core {
 
 struct mailslot_handle {
     mailslot_core *core;
+    int srv_lock_fd = -1;      /* server OFD holding byte-1 F_RDLCK (shared across inherited server handles) */
     bool is_server;
-    bool can_read = false;   /* client opened with read access (GENERIC_READ/ALL, FILE_READ_DATA, MAXIMUM_ALLOWED) */
-    bool can_write = true;   /* ... with FILE_WRITE_DATA or FILE_APPEND_DATA */
+    bool can_read = false;     /* client opened with read access (GENERIC_READ/ALL, FILE_READ_DATA, MAXIMUM_ALLOWED) */
+    bool can_write = true;     /* ... with FILE_WRITE_DATA or FILE_APPEND_DATA */
+    bool async_server = false;
 };
 
 static pthread_mutex_t g_mailslot_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<std::string, mailslot_core *> g_mailslots;
+static std::unordered_map<mailslot_file_id, mailslot_core *, mailslot_file_id_hash> g_mailslots_by_id;
 static std::unordered_map<tt_object *, mailslot_handle *> g_mailslot_objs;
 static uint32_t g_mailslot_count = 0;
+
+static void mailslot_ofd_lk(int fd, int cmd, short type, off_t byte)
+{
+    if (fd < 0) return;
+    struct flock f = {};
+    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
+    int r;
+    if (cmd == F_OFD_SETLKW) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+    } else {
+        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
+    }
+}
+
+static bool mailslot_ofd_try(int fd, short type, off_t byte)
+{
+    if (fd < 0) return false;
+    struct flock f = {};
+    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
+    int r;
+    do r = fcntl(fd, F_OFD_SETLK, &f); while (r < 0 && errno == EINTR);
+    return r == 0;
+}
+
+static bool mailslot_server_alive_fd(int io_fd)
+{
+    if (io_fd < 0) return false;
+    struct flock f = {};
+    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1; f.l_len = 1;
+    int r;
+    do r = fcntl(io_fd, F_OFD_GETLK, &f); while (r < 0 && errno == EINTR);
+    return r == 0 && f.l_type != F_UNLCK;
+}
+
+static void mailslot_file_lock(mailslot_core *c)
+{
+    if (c->io_fd >= 0) {
+        tt_nosuspend_enter();
+        mailslot_ofd_lk(c->io_fd, F_OFD_SETLKW, F_WRLCK, 0);
+    }
+}
+
+static void mailslot_file_unlock(mailslot_core *c)
+{
+    if (c->io_fd >= 0) {
+        mailslot_ofd_lk(c->io_fd, F_OFD_SETLK, F_UNLCK, 0);
+        tt_nosuspend_leave();
+    }
+}
+
+static void mailslot_wake(mailslot_core *c)
+{
+    if (c->hdr) {
+        __atomic_add_fetch(&c->hdr->seq, 1, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &c->hdr->seq, FUTEX_WAKE, 0x7FFFFFFF, nullptr, nullptr, 0);
+    }
+}
+
+static std::string mailslot_shm_path(const std::string &key)
+{
+    char dir[PATH_MAX];
+    if (!tt_shared_run_dir("titania-mailslots", dir, sizeof dir)) return {};
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    for (unsigned char ch : key) { h ^= (unsigned char)tt_ascii_tolower(ch); h *= TT_FNV1A_64_PRIME; }
+    char b[32];
+    snprintf(b, sizeof b, "/%016llx", (unsigned long long)h);
+    return std::string(dir) + b;
+}
 
 static void mailslot_core_ref(mailslot_core *c)
 {
@@ -1995,8 +2120,21 @@ static void mailslot_core_ref(mailslot_core *c)
 
 static void mailslot_core_release(mailslot_core *c)
 {
-    if (c && __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0)
-        delete c;
+    if (!c) return;
+    LONG cur = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE);
+    while (cur > 1) {
+        if (__atomic_compare_exchange_n(&c->refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+        if (c->id.ino) {
+            auto it = g_mailslots_by_id.find(c->id);
+            if (it != g_mailslots_by_id.end() && it->second == c) g_mailslots_by_id.erase(it);
+        }
+    }
+    delete c;
 }
 
 static int64_t ms_to_nt_timeout(DWORD ms)
@@ -2074,6 +2212,150 @@ static void mailslot_complete_pending(mailslot_pending &pr, NTSTATUS st, ULONG_P
     if (pr.ev) { tt_event_set(pr.ev); tt_object_release(pr.ev); }
 }
 
+/* Pop front message from shared file; caller holds c->mu AND mailslot_file_lock(c).
+ * Returns false if queue is empty; true if popped (*st_out==0) or error (*st_out!=0, msg kept on BUFFER_TOO_SMALL). */
+static bool mailslot_pop_msg_locked(mailslot_core *c, ULONG max_len, std::vector<BYTE> &out, NTSTATUS *st_out)
+{
+    if (!c->hdr || c->hdr->msg_count == 0) return false;
+    uint32_t mlen = c->hdr->next_msg_size;
+    if (mlen > max_len) { *st_out = (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */ return true; }
+    out.resize(mlen);
+    if (mlen > 0 && !tt_pread_all(c->io_fd, out.data(), mlen, (off_t)(c->hdr->read_off + 4u))) {
+        *st_out = (NTSTATUS)0xC00000E9; /* STATUS_UNEXPECTED_IO_ERROR */
+        return true;
+    }
+    c->hdr->read_off += 4u + (uint64_t)mlen;
+    c->hdr->msg_count--;
+    if (c->hdr->msg_count == 0) {
+        c->hdr->read_off = c->hdr->write_off = (uint64_t)MAILSLOT_MSG_BASE;
+        c->hdr->next_msg_size = 0xFFFFFFFFu;
+        (void)ftruncate(c->io_fd, MAILSLOT_MSG_BASE);
+    } else {
+        uint32_t nxt = 0;
+        if (tt_pread_all(c->io_fd, &nxt, 4, (off_t)c->hdr->read_off)) c->hdr->next_msg_size = nxt;
+    }
+    *st_out = 0;
+    return true;
+}
+
+static bool mailslot_push_msg_locked(mailslot_core *c, const void *buf, uint32_t len)
+{
+    if (!c->hdr || c->io_fd < 0) return false;
+    off_t off = (off_t)c->hdr->write_off;
+    if (!tt_pwrite_all(c->io_fd, &len, 4, off)) return false;
+    if (len > 0 && !tt_pwrite_all(c->io_fd, buf, len, off + 4)) return false;
+    if (c->hdr->msg_count == 0) c->hdr->next_msg_size = len;
+    c->hdr->write_off += 4u + (uint64_t)len;
+    c->hdr->msg_count++;
+    mailslot_wake(c);
+    return true;
+}
+
+/* Detached watcher delivering cross-process writes to queued async pending_reads (started only when pending_reads non-empty) */
+static void *mailslot_async_watcher(void *arg)
+{
+    tt_own_thread own;
+    auto *c = (mailslot_core *)arg;
+    for (;;) {
+        struct done_read { mailslot_pending pr; std::vector<BYTE> data; NTSTATUS st; };
+        std::vector<done_read> batch;
+        uint32_t seen_seq = 0;
+        bool stop = false;
+        pthread_mutex_lock(&c->mu);
+        mailslot_file_lock(c);
+        if (c->pending_reads.empty()) {
+            c->watcher_running = false;
+            stop = true;
+        } else if (!c->hdr || !mailslot_server_alive_fd(c->io_fd)) {
+            while (!c->pending_reads.empty()) {
+                batch.push_back({ c->pending_reads.front(), {}, (NTSTATUS)0xC0000120 });
+                c->pending_reads.pop_front();
+            }
+            c->watcher_running = false;
+            stop = true;
+        } else {
+            while (!c->pending_reads.empty() && c->hdr->msg_count > 0) {
+                mailslot_pending pr = c->pending_reads.front();
+                c->pending_reads.pop_front();
+                std::vector<BYTE> payload;
+                NTSTATUS st = 0;
+                if (mailslot_pop_msg_locked(c, pr.len, payload, &st))
+                    batch.push_back({ pr, std::move(payload), st });
+            }
+            if (!batch.empty()) {
+                c->completing.begin();
+            } else if (c->pending_reads.empty()) {
+                c->watcher_running = false;
+                stop = true;
+            } else {
+                seen_seq = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
+            }
+        }
+        mailslot_file_unlock(c);
+        pthread_mutex_unlock(&c->mu);
+
+        if (!batch.empty()) {
+            for (auto &dr : batch) {
+                NTSTATUS pst = dr.st;
+                ULONG_PTR pinfo = (pst == 0) ? dr.data.size() : 0;
+                if (pst == 0 && !dr.data.empty() && (!dr.pr.buf || !tt_poke_copy(dr.pr.buf, dr.data.data(), dr.data.size()))) {
+                    pst = (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+                    pinfo = 0;
+                }
+                mailslot_complete_pending(dr.pr, pst, pinfo);
+            }
+            pthread_mutex_lock(&c->mu);
+            c->completing.end(&c->cv);
+            pthread_mutex_unlock(&c->mu);
+            if (stop) break;
+            continue;
+        }
+        if (stop) break;
+        syscall(SYS_futex, &c->hdr->seq, FUTEX_WAIT_BITSET, seen_seq, nullptr, nullptr, FUTEX_BITSET_MATCH_ANY);
+    }
+    mailslot_core_release(c);
+    return nullptr;
+}
+
+static void mailslot_ensure_watcher_locked(mailslot_core *c)
+{
+    if (c->watcher_running || !c->hdr) return;
+    mailslot_core_ref(c);
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 256 << 10);
+    if (pthread_create(&t, &a, mailslot_async_watcher, c) == 0)
+        c->watcher_running = true;
+    else
+        mailslot_core_release(c);
+    pthread_attr_destroy(&a);
+}
+
+static mailslot_core *mailslot_attach_core(int io_fd, mailslot_shm_hdr *hdr, const mailslot_file_id &id,
+                                           const std::string &key, const std::string &shm_path)
+{
+    tt::ScopedLock lk(g_mailslot_lock);
+    auto it = g_mailslots_by_id.find(id);
+    if (it != g_mailslots_by_id.end()) {
+        mailslot_core *existing = it->second;
+        mailslot_core_ref(existing);
+        munmap(hdr, 4096);
+        close(io_fd);
+        return existing;
+    }
+    auto *c = new (std::nothrow) mailslot_core();
+    if (!c) { munmap(hdr, 4096); close(io_fd); return nullptr; }
+    c->id = id;
+    c->key = key;
+    c->shm_path = shm_path;
+    c->io_fd = io_fd;
+    c->hdr = hdr;
+    g_mailslots_by_id[id] = c;
+    return c;
+}
+
 } // namespace
 
 bool tt_mailslot_any(void)
@@ -2121,39 +2403,58 @@ bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
                 any = true;
             }
         }
-        if (any) pthread_cond_broadcast(&c->cv);
     }
+    if (any || !hit.empty()) mailslot_wake(c);
     mailslot_finish_cancelled(c, hit);
     mailslot_core_release(c);
     return any || !hit.empty();
+}
+
+static void mailslot_close_server_handle(tt_object *o, mailslot_handle *mh, mailslot_core *c)
+{
+    std::deque<mailslot_pending> cancelled;
+    pthread_mutex_lock(&c->mu);
+    mailslot_file_lock(c);
+    if (mh->srv_lock_fd >= 0) {
+        close(mh->srv_lock_fd);
+        mh->srv_lock_fd = -1;
+    }
+    bool alive = mailslot_server_alive_fd(c->io_fd);
+    if (!alive && c->io_fd >= 0 && !c->shm_path.empty()) {
+        struct stat fst = {}, pst = {};
+        if (fstat(c->io_fd, &fst) == 0 && stat(c->shm_path.c_str(), &pst) == 0 &&
+            fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino)
+            unlink(c->shm_path.c_str());
+    }
+    mailslot_file_unlock(c);
+    for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
+        if (!alive || it->slot_obj == o) {
+            cancelled.push_back(*it);
+            it = c->pending_reads.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (mailslot_sync_wait *sw : c->sync_waits)
+        if (!alive || sw->slot_obj == o) sw->cancelled = true;
+    mailslot_wake(c);
+    mailslot_finish_cancelled(c, cancelled);
 }
 
 void tt_mailslot_last_close(tt_object *o)
 {
     if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return;
     mailslot_core *c = nullptr;
-    bool is_srv = false;
+    mailslot_handle *mh = nullptr;
     {
         tt::ScopedLock lk(g_mailslot_lock);
         auto it = g_mailslot_objs.find(o);
         if (it == g_mailslot_objs.end()) return;
-        is_srv = it->second->is_server;
-        c = it->second->core;
+        mh = it->second;
+        c = mh->core;
         if (c) mailslot_core_ref(c);
-        if (is_srv && c) {
-            auto nit = g_mailslots.find(c->key);
-            if (nit != g_mailslots.end() && nit->second == c) g_mailslots.erase(nit);
-        }
     }
-    if (is_srv && c) {
-        std::deque<mailslot_pending> cancelled;
-        pthread_mutex_lock(&c->mu);
-        c->server_alive = false;
-        cancelled.swap(c->pending_reads);
-        for (mailslot_sync_wait *sw : c->sync_waits) sw->cancelled = true;
-        pthread_cond_broadcast(&c->cv);
-        mailslot_finish_cancelled(c, cancelled);
-    }
+    if (mh->is_server && c) mailslot_close_server_handle(o, mh, c);
     mailslot_core_release(c);
 }
 
@@ -2178,7 +2479,7 @@ bool tt_mailslot_cancel_sync(uint64_t serial)
         for (mailslot_sync_wait *sw : c->sync_waits) {
             if (sw->issuer == serial && !sw->cancelled) { sw->cancelled = true; hit = true; }
         }
-        if (hit) { pthread_cond_broadcast(&c->cv); any = true; }
+        if (hit) { mailslot_wake(c); any = true; }
         pthread_mutex_unlock(&c->mu);
         mailslot_core_release(c);
     }
@@ -2215,6 +2516,7 @@ void tt_mailslot_thread_gone(tt_thread *t)
                 ++it;
             }
         }
+        if (!hit.empty()) mailslot_wake(c);
         mailslot_finish_cancelled(c, hit);
         mailslot_core_release(c);
     }
@@ -2231,24 +2533,92 @@ void tt_mailslot_destroy_obj(tt_object *o)
         mh = it->second;
         g_mailslot_objs.erase(it);
         __atomic_sub_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
-        if (mh->is_server && mh->core) {
-            auto nit = g_mailslots.find(mh->core->key);
-            if (nit != g_mailslots.end() && nit->second == mh->core) g_mailslots.erase(nit);
-        }
     }
-    if (mh->is_server && mh->core) {
-        mailslot_core *c = mh->core;
-        std::deque<mailslot_pending> cancelled;
-        pthread_mutex_lock(&c->mu);
-        c->server_alive = false;
-        cancelled.swap(c->pending_reads);
-        for (mailslot_sync_wait *sw : c->sync_waits) sw->cancelled = true;
-        pthread_cond_broadcast(&c->cv);
-        pthread_mutex_unlock(&c->mu);
-        for (auto &pr : cancelled) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
-    }
+    if (mh->is_server && mh->core) mailslot_close_server_handle(o, mh, mh->core);
+    if (mh->srv_lock_fd >= 0) close(mh->srv_lock_fd);
     mailslot_core_release(mh->core);
     delete mh;
+}
+
+bool tt_mailslot_export(tt_object *o, int *fd_out, std::string *path_out, uint32_t *flags_out)
+{
+    if (!o || !fd_out || !path_out || !flags_out) return false;
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh || !c) return false;
+    int src = mh->is_server ? mh->srv_lock_fd : c->io_fd;
+    if (src < 0 || !c->hdr) { mailslot_core_release(c); return false; }
+    *fd_out = src;
+    *path_out = c->shm_path;
+    uint32_t f = 0;
+    if (mh->is_server) f |= 64u;
+    if (mh->can_read) f |= 128u;
+    if (mh->can_write) f |= 256u;
+    if (mh->async_server) f |= 512u;
+    *flags_out = f;
+    mailslot_core_release(c);
+    return true;
+}
+
+tt_object *tt_mailslot_import(int fd, const char *path, uint32_t flags, DWORD access)
+{
+    if (fd < 0) return nullptr;
+    struct stat fst = {};
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 4096) { close(fd); return nullptr; }
+    bool is_srv = (flags & 64u) != 0;
+    bool can_read = (flags & 128u) != 0;
+    bool can_write = (flags & 256u) != 0;
+    bool async_srv = (flags & 512u) != 0;
+    std::string spath = path ? path : "";
+
+    /* Open a process-private OFD for byte-0 mutual exclusion (inherited fd shares parent's OFD!) */
+    int io_fd = -1;
+    if (!spath.empty()) {
+        int cand = open(spath.c_str(), O_RDWR | O_CLOEXEC);
+        struct stat pst = {};
+        if (cand >= 0 && fstat(cand, &pst) == 0 && pst.st_dev == fst.st_dev && pst.st_ino == fst.st_ino)
+            io_fd = cand;
+        else if (cand >= 0) close(cand);
+    }
+    if (io_fd < 0) {
+        char pbuf[64];
+        snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", fd);
+        int cand = open(pbuf, O_RDWR | O_CLOEXEC);
+        if (cand >= 0) io_fd = cand;
+    }
+    if (io_fd < 0) io_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (io_fd < 0) { close(fd); return nullptr; }
+
+    void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, io_fd, 0);
+    if (m == MAP_FAILED) { close(io_fd); close(fd); return nullptr; }
+    auto *hdr = (mailslot_shm_hdr *)m;
+    if (hdr->magic != MAILSLOT_SHM_MAGIC) { munmap(m, 4096); close(io_fd); close(fd); return nullptr; }
+    size_t klen = hdr->key_len <= sizeof(hdr->key_buf) ? hdr->key_len : sizeof(hdr->key_buf);
+    std::string key(hdr->key_buf, klen);
+
+    mailslot_file_id id = { fst.st_dev, fst.st_ino };
+    mailslot_core *c = mailslot_attach_core(io_fd, hdr, id, key, spath);
+    if (!c) { close(fd); return nullptr; }
+
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    auto *mh = new (std::nothrow) mailslot_handle{ c, is_srv ? fd : -1, is_srv, can_read, can_write, async_srv };
+    if (!o || !mh) {
+        delete mh;
+        if (o) tt_object_release(o);
+        close(fd);
+        mailslot_core_release(c);
+        return nullptr;
+    }
+    if (!is_srv) close(fd);
+    o->u.file.fd = -1;
+    o->u.file.overlapped = (flags & 1u) != 0;
+    o->u.file.access = access;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        g_mailslot_objs[o] = mh;
+        __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+    }
+    return o;
 }
 
 namespace {
@@ -2263,55 +2633,139 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         else tt_set_last_nt_error(st);
         return INVALID_HANDLE_VALUE;
     }
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
-    if (!o) {
+    std::string shm_path = mailslot_shm_path(key);
+    if (shm_path.empty()) {
+        if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
+        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    int io_fd = -1, srv_lock_fd = -1;
+    mailslot_shm_hdr *hdr = nullptr;
+    mailslot_file_id id = { 0, 0 };
+    bool dup = false;
+    bool ok_init = false;
+    for (int tries = 0; tries < 16; tries++) {
+        io_fd = open(shm_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (io_fd < 0) break;
+        tt_nosuspend_enter();
+        mailslot_ofd_lk(io_fd, F_OFD_SETLKW, F_WRLCK, 0);
+        struct stat fst = {}, pst = {};
+        if (fstat(io_fd, &fst) != 0 || stat(shm_path.c_str(), &pst) != 0 ||
+            fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino) {
+            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            continue;
+        }
+        if (mailslot_server_alive_fd(io_fd)) {
+            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            dup = true;
+            break;
+        }
+        if (fst.st_size > 0) {
+            /* Stale file left by a crashed server: unlink so old clients keep getting EOF on the old inode */
+            unlink(shm_path.c_str());
+            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            continue;
+        }
+        if (!tt_fd_fill(io_fd, 4096)) {
+            unlink(shm_path.c_str());
+            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            break;
+        }
+        if (!own_sd.empty() && !tt_pwrite_all(io_fd, own_sd.data(), own_sd.size(), MAILSLOT_SD_OFF)) {
+            unlink(shm_path.c_str());
+            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            break;
+        }
+        void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, io_fd, 0);
+        if (m == MAP_FAILED) {
+            unlink(shm_path.c_str());
+            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            break;
+        }
+        hdr = (mailslot_shm_hdr *)m;
+        memset(hdr, 0, sizeof(*hdr));
+        hdr->magic = MAILSLOT_SHM_MAGIC;
+        hdr->version = 1;
+        hdr->seq = 0;
+        hdr->max_msg_size = max_msg_size;
+        hdr->quota = quota;
+        hdr->msg_count = 0;
+        hdr->next_msg_size = 0xFFFFFFFFu;
+        hdr->flags = from_nt_write ? 1u : 0u;
+        hdr->read_timeout = read_timeout;
+        hdr->read_off = (uint64_t)MAILSLOT_MSG_BASE;
+        hdr->write_off = (uint64_t)MAILSLOT_MSG_BASE;
+        size_t klen = std::min(key.size(), sizeof(hdr->key_buf));
+        hdr->key_len = (uint32_t)klen;
+        if (klen) memcpy(hdr->key_buf, key.data(), klen);
+        hdr->sd_len = (uint32_t)own_sd.size();
+
+        srv_lock_fd = open(shm_path.c_str(), O_RDWR | O_CLOEXEC);
+        struct stat sst = {};
+        if (srv_lock_fd < 0 || fstat(srv_lock_fd, &sst) != 0 ||
+            sst.st_dev != fst.st_dev || sst.st_ino != fst.st_ino ||
+            !mailslot_ofd_try(srv_lock_fd, F_RDLCK, 1)) {
+            if (srv_lock_fd >= 0) { close(srv_lock_fd); srv_lock_fd = -1; }
+            munmap(hdr, 4096); hdr = nullptr;
+            unlink(shm_path.c_str());
+            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            break;
+        }
+        id = { fst.st_dev, fst.st_ino };
+        mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+        tt_nosuspend_leave();
+        ok_init = true;
+        break;
+    }
+
+    if (dup) {
+        if (nt_err) *nt_err = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+        else tt_set_last_error(ERROR_ALREADY_EXISTS);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!ok_init) {
         if (nt_err) *nt_err = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    mailslot_core *c = o ? mailslot_attach_core(io_fd, hdr, id, key, shm_path) : nullptr;
+    mailslot_handle *mh = c ? new (std::nothrow) mailslot_handle{ c, srv_lock_fd, true, true, false, async_server } : nullptr;
+    if (!o || !c || !mh) {
+        delete mh;
+        if (srv_lock_fd >= 0) close(srv_lock_fd);
+        if (!c) { munmap(hdr, 4096); close(io_fd); unlink(shm_path.c_str()); }
+        else mailslot_core_release(c);
+        if (o) tt_object_release(o);
+        if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
         else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
     o->u.file.fd = -1;
     o->u.file.overlapped = async_server;
-
-    mailslot_core *c = new (std::nothrow) mailslot_core();
-    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, true };
-    if (!c || !mh) {
-        delete mh;
-        delete c;
-        tt_object_release(o);
-        if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
-        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return INVALID_HANDLE_VALUE;
-    }
-    c->key = key;
-    c->max_msg_size = max_msg_size;
-    c->quota = quota;
-    c->read_timeout = read_timeout;
-    c->async_server = async_server;
-    c->from_nt_write = from_nt_write;
-    c->sd = std::move(own_sd);
-
-    bool dup = false;
-    {
-        tt::ScopedLock lk(g_mailslot_lock);
-        if (g_mailslots.count(key)) {
-            dup = true;
-        } else {
-            g_mailslots[key] = c;
-            g_mailslot_objs[o] = mh;
-            __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
-        }
-    }
-    if (dup) {
-        delete mh;
-        delete c;
-        tt_object_release(o);
-        if (nt_err) *nt_err = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
-        else tt_set_last_error(ERROR_ALREADY_EXISTS);
-        return INVALID_HANDLE_VALUE;
-    }
-
     DWORD mapped = access ? tt_file_access(access) : 0x00120089u /* FILE_GENERIC_READ */;
     o->u.file.access = mapped;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        g_mailslot_objs[o] = mh;
+        __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+    }
     HANDLE h = tt_handle_alloc_access(o, mapped | 0x00800000u);
     if (!h) {
         tt_object_release(o);
@@ -2350,8 +2804,14 @@ bool tt_mailslot_get_sd(tt_object *o, std::vector<BYTE> *out)
 {
     mailslot_core *c = nullptr;
     if (!mailslot_lookup(o, &c)) return false;
+    out->clear();
     pthread_mutex_lock(&c->mu);
-    *out = c->sd;
+    mailslot_file_lock(c);
+    if (c->hdr && c->hdr->sd_len > 0 && c->hdr->sd_len <= TT_SD_MAX) {
+        out->resize(c->hdr->sd_len);
+        if (!tt_pread_all(c->io_fd, out->data(), out->size(), MAILSLOT_SD_OFF)) out->clear();
+    }
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
     return true;
@@ -2361,7 +2821,12 @@ void tt_mailslot_set_sd(tt_object *o, const std::vector<BYTE> &sd)
     mailslot_core *c = nullptr;
     if (!mailslot_lookup(o, &c)) return;
     pthread_mutex_lock(&c->mu);
-    c->sd = sd;
+    mailslot_file_lock(c);
+    if (c->hdr && c->io_fd >= 0 && sd.size() <= TT_SD_MAX) {
+        if (sd.empty() || tt_pwrite_all(c->io_fd, sd.data(), sd.size(), MAILSLOT_SD_OFF))
+            c->hdr->sd_len = (uint32_t)sd.size();
+    }
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
 }
@@ -2386,13 +2851,13 @@ bool tt_mailslot_object_name(tt_object *o, std::u16string &out)
 
 HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
-    (void)disp; (void)flags;
+    (void)disp;
     if (!subname) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!*subname) {
         /* Opening \\.\mailslot root device (Win11 26100, ntdll:om:1982). */
         tt_object *o = tt_object_new(TT_OBJ_FILE);
         mailslot_core *c = new (std::nothrow) mailslot_core();
-        mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, false };
+        mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, -1, false, false, false, false };
         if (!o || !c || !mh) {
             delete mh; delete c; if (o) tt_object_release(o);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -2413,41 +2878,71 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         return h;
     }
     std::string key = to_lower_ascii(subname);
-    for (char &c : key) if (c == '/') c = '\\';
-    mailslot_core *c = nullptr;
-    {
-        tt::ScopedLock lk(g_mailslot_lock);
-        auto it = g_mailslots.find(key);
-        if (it != g_mailslots.end()) { c = it->second; mailslot_core_ref(c); }
-    }
-    if (!c) {
+    for (char &ch : key) if (ch == '/') ch = '\\';
+    std::string shm_path = mailslot_shm_path(key);
+    int fd = shm_path.empty() ? -1 : open(shm_path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("mailslot client open '%s' miss -> err=%u\n", subname, (unsigned)ERROR_FILE_NOT_FOUND);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    tt_nosuspend_enter();
+    mailslot_ofd_lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
+    struct stat fst = {};
+    bool ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 4096 && mailslot_server_alive_fd(fd));
+    mailslot_shm_hdr *hdr = nullptr;
+    std::vector<BYTE> sd;
+    if (ok) {
+        void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) {
+            ok = false;
+        } else {
+            hdr = (mailslot_shm_hdr *)m;
+            size_t klen = hdr->key_len <= sizeof(hdr->key_buf) ? hdr->key_len : sizeof(hdr->key_buf);
+            if (hdr->magic != MAILSLOT_SHM_MAGIC || klen != std::min(key.size(), sizeof(hdr->key_buf)) ||
+                (klen && memcmp(hdr->key_buf, key.data(), klen) != 0)) {
+                munmap(hdr, 4096); hdr = nullptr; ok = false;
+            } else if (hdr->sd_len > 0 && hdr->sd_len <= TT_SD_MAX) {
+                sd.resize(hdr->sd_len);
+                if (!tt_pread_all(fd, sd.data(), sd.size(), MAILSLOT_SD_OFF)) sd.clear();
+            }
+        }
+    }
+    mailslot_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+    tt_nosuspend_leave();
+    if (!ok) {
+        close(fd);
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("mailslot client open '%s' dead -> err=%u\n", subname, (unsigned)ERROR_FILE_NOT_FOUND);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
     if (!(share & 1u /* FILE_SHARE_READ */)) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("mailslot client open '%s' share=0x%x -> err=32\n", subname, (unsigned)share);
-        mailslot_core_release(c);
+        munmap(hdr, 4096);
+        close(fd);
         tt_set_last_error(32u /* ERROR_SHARING_VIOLATION */);
         return INVALID_HANDLE_VALUE;
     }
     DWORD mapped = acc ? tt_file_access(acc) : 0x00120116u;
-    pthread_mutex_lock(&c->mu);
-    std::vector<BYTE> sd = c->sd;
-    pthread_mutex_unlock(&c->mu);
     if (!sd.empty()) {
         DWORD granted = 0;
         if (DWORD e = tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, acc ? acc : mapped, &granted)) {
-            mailslot_core_release(c);
+            munmap(hdr, 4096);
+            close(fd);
             tt_set_last_error(e);
             return INVALID_HANDLE_VALUE;
         }
         if (acc & 0x02000000u /* MAXIMUM_ALLOWED */) mapped = granted & 0x001F01FFu;
     }
+    mailslot_file_id id = { fst.st_dev, fst.st_ino };
+    mailslot_core *c = mailslot_attach_core(fd, hdr, id, key, shm_path);
+    if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+
     tt_object *o = tt_object_new(TT_OBJ_FILE);
-    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, (mapped & 1u /* FILE_READ_DATA */) != 0, (mapped & 6u) != 0 };
+    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, -1, false, (mapped & 1u /* FILE_READ_DATA */) != 0, (mapped & 6u) != 0, false };
     if (!o || !mh) {
         delete mh;
         if (o) tt_object_release(o);
@@ -2481,116 +2976,170 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
 {
     /* a client is never read; Windows' access check comes first: a write-only client is ACCESS_DENIED (Win11) */
     if (!mh->is_server) return mh->can_read ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : (NTSTATUS)0xC0000022;
+    if (!c->hdr) return (NTSTATUS)0xC000000D;
     if (nt && ev) tt_event_reset(ev);
+
+    std::vector<BYTE> msg;
+    NTSTATUS pop_st = 0;
     pthread_mutex_lock(&c->mu);
-    if (c->msgs.empty()) {
-        bool async_pend = (nt && c->async_server) || (!nt && win32_ov && o->u.file.overlapped);
-        if (async_pend && c->server_alive) {
-            void *ov_target = nt ? iosb_ptr : win32_ov;
-            bool track_busy = nt ? (ev == nullptr) : true;
-            if (!nt && win32_ov) {
-                ULONG_PTR *w = (ULONG_PTR *)win32_ov;
-                if (!tt_poke(w + 1, (ULONG_PTR)0) || !tt_poke<true>(w, (ULONG_PTR)0x00000103u /* STATUS_PENDING */)) {
-                    pthread_mutex_unlock(&c->mu);
-                    return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
-                }
-                if (apc) {
-                    tt_thread_pin(apc_th);
-                    track_busy = false;
-                } else {
-                    void *hev = nullptr;
-                    tt_peek_ptr((const char *)win32_ov + (TT_64 ? 24 : 16), &hev);
-                    track_busy = (((uintptr_t)hev & ~(uintptr_t)1) == 0);
-                }
-            }
-            if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
-            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-            if (track_busy) __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
-            c->pending_reads.push_back({ buf, len, ov_target, ev, o, tt_issuer(), !nt, track_busy, apc, apc_th });
-            pthread_mutex_unlock(&c->mu);
-            return (NTSTATUS)0x00000103; /* STATUS_PENDING */
+    mailslot_file_lock(c);
+    if (mailslot_pop_msg_locked(c, len, msg, &pop_st)) {
+        mailslot_file_unlock(c);
+        pthread_mutex_unlock(&c->mu);
+        if (pop_st != 0) return pop_st;
+        if (!msg.empty()) memcpy(buf, msg.data(), msg.size());
+        if (done) *done = (DWORD)msg.size();
+        if (nt && iosb_ptr) {
+            tt_ov_store(iosb_ptr, 0, (ULONG_PTR)msg.size());
+            tt_ov_wake_if_needed(iosb_ptr);
+            if (ev) tt_event_set(ev);
         }
-        int64_t to = c->read_timeout;
-        mailslot_sync_wait sw = { tt_issuer(), false };
-        if (to != 0 && c->server_alive) {
-            c->sync_waits.push_back(&sw);
-            if (to == -1 || to == INT64_MIN) {
-                while (c->msgs.empty() && c->server_alive && !sw.cancelled)
-                    pthread_cond_wait(&c->cv, &c->mu);
+        return 0;
+    }
+
+    bool alive = mailslot_server_alive_fd(c->io_fd);
+    bool async_pend = (nt && mh->async_server) || (!nt && win32_ov && o->u.file.overlapped);
+    if (async_pend && alive) {
+        void *ov_target = nt ? iosb_ptr : win32_ov;
+        bool track_busy = nt ? (ev == nullptr) : true;
+        if (!nt && win32_ov) {
+            ULONG_PTR *w = (ULONG_PTR *)win32_ov;
+            if (!tt_poke(w + 1, (ULONG_PTR)0) || !tt_poke<true>(w, (ULONG_PTR)0x00000103u /* STATUS_PENDING */)) {
+                mailslot_file_unlock(c);
+                pthread_mutex_unlock(&c->mu);
+                return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+            }
+            if (apc) {
+                tt_thread_pin(apc_th);
+                track_busy = false;
             } else {
-                uint64_t mag_100ns = tt_due_100ns(to, to > 0 ? tt_now_ft100() : 0ull);
-                if (mag_100ns > 0) {
-                    uint64_t add_sec = mag_100ns / 10000000ull;
-                    uint64_t add_ns = (mag_100ns % 10000000ull) * 100ull;
-                    struct timespec dl;
-                    clock_gettime(CLOCK_MONOTONIC, &dl);
-                    uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
-                    add_sec += total_ns / 1000000000ull;
-                    uint64_t max_sec = (uint64_t)std::numeric_limits<time_t>::max();
-                    if ((uint64_t)dl.tv_sec >= max_sec || add_sec >= max_sec - (uint64_t)dl.tv_sec) {
-                        while (c->msgs.empty() && c->server_alive && !sw.cancelled)
-                            pthread_cond_wait(&c->cv, &c->mu);
-                    } else {
-                        dl.tv_sec = (time_t)((uint64_t)dl.tv_sec + add_sec);
-                        dl.tv_nsec = (long)(total_ns % 1000000000ull);
-                        while (c->msgs.empty() && c->server_alive && !sw.cancelled) {
-                            int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
-                            if (rc != 0 && rc != EINTR) break;
-                        }
-                    }
+                void *hev = nullptr;
+                tt_peek_ptr((const char *)win32_ov + (TT_64 ? 24 : 16), &hev);
+                track_busy = (((uintptr_t)hev & ~(uintptr_t)1) == 0);
+            }
+        }
+        if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        if (track_busy) __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
+        c->pending_reads.push_back({ buf, len, ov_target, ev, o, tt_issuer(), !nt, track_busy, apc, apc_th });
+        mailslot_ensure_watcher_locked(c);
+        mailslot_file_unlock(c);
+        pthread_mutex_unlock(&c->mu);
+        return (NTSTATUS)0x00000103; /* STATUS_PENDING */
+    }
+
+    int64_t to = c->hdr->read_timeout;
+    mailslot_sync_wait sw = { tt_issuer(), o, false };
+    bool have_msg = false;
+    if (to != 0 && alive) {
+        c->sync_waits.push_back(&sw);
+        bool inf = (to == -1 || to == INT64_MIN);
+        struct timespec dl = {};
+        bool has_dl = false;
+        if (!inf) {
+            uint64_t mag_100ns = tt_due_100ns(to, to > 0 ? tt_now_ft100() : 0ull);
+            if (mag_100ns == 0) {
+                /* Already expired */
+                inf = false;
+                has_dl = true;
+                clock_gettime(CLOCK_MONOTONIC, &dl);
+            } else {
+                uint64_t add_sec = mag_100ns / 10000000ull;
+                uint64_t add_ns = (mag_100ns % 10000000ull) * 100ull;
+                clock_gettime(CLOCK_MONOTONIC, &dl);
+                uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
+                add_sec += total_ns / 1000000000ull;
+                uint64_t max_sec = (uint64_t)std::numeric_limits<time_t>::max();
+                if ((uint64_t)dl.tv_sec >= max_sec || add_sec >= max_sec - (uint64_t)dl.tv_sec) {
+                    inf = true;
+                } else {
+                    dl.tv_sec = (time_t)((uint64_t)dl.tv_sec + add_sec);
+                    dl.tv_nsec = (long)(total_ns % 1000000000ull);
+                    has_dl = true;
                 }
             }
-            for (size_t i = 0; i < c->sync_waits.size(); i++) {
-                if (c->sync_waits[i] == &sw) { c->sync_waits.erase(c->sync_waits.begin() + (long)i); break; }
+        }
+        for (;;) {
+            if (mailslot_pop_msg_locked(c, len, msg, &pop_st)) { have_msg = true; break; }
+            alive = mailslot_server_alive_fd(c->io_fd);
+            if (!alive || sw.cancelled) break;
+            if (has_dl) {
+                struct timespec now = {};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (now.tv_sec > dl.tv_sec || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec)) break;
+            }
+            uint32_t seen_seq = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
+            mailslot_file_unlock(c);
+            pthread_mutex_unlock(&c->mu);
+            int frc;
+            {
+                tt_known_wait kw;
+                frc = (int)syscall(SYS_futex, &c->hdr->seq, FUTEX_WAIT_BITSET, seen_seq,
+                                   has_dl ? &dl : nullptr, nullptr, FUTEX_BITSET_MATCH_ANY);
+            }
+            int fe = errno;
+            pthread_mutex_lock(&c->mu);
+            mailslot_file_lock(c);
+            if (frc < 0 && fe == ETIMEDOUT) {
+                if (mailslot_pop_msg_locked(c, len, msg, &pop_st)) have_msg = true;
+                break;
             }
         }
-        if (sw.cancelled || !c->server_alive) {
-            pthread_mutex_unlock(&c->mu);
-            return (NTSTATUS)0xC0000120; /* STATUS_CANCELLED */
+        for (size_t i = 0; i < c->sync_waits.size(); i++) {
+            if (c->sync_waits[i] == &sw) { c->sync_waits.erase(c->sync_waits.begin() + (long)i); break; }
         }
     }
-    if (c->msgs.empty()) {
-        /* ReadFile without a time limit leaves STATUS_PENDING; after a limit its status stands there (sweep387 q1440.slot.timeout_0, _200;
-         * shortcut: Windows says 997 and lets it run out later, we wait in the call: OVA-6) */
-        if (win32_ov && !apc) tt_poke((ULONG_PTR *)win32_ov, (ULONG_PTR)(c->read_timeout ? 0xC00000B5u : 0x103u));
+    if (have_msg) {
+        mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
-        return (NTSTATUS)0xC00000B5; /* STATUS_IO_TIMEOUT */
+        if (pop_st != 0) return pop_st;
+        if (!msg.empty()) memcpy(buf, msg.data(), msg.size());
+        if (done) *done = (DWORD)msg.size();
+        if (nt && iosb_ptr) {
+            tt_ov_store(iosb_ptr, 0, (ULONG_PTR)msg.size());
+            tt_ov_wake_if_needed(iosb_ptr);
+            if (ev) tt_event_set(ev);
+        }
+        return 0;
     }
-    if (c->msgs.front().size() > len) {
+    if (sw.cancelled || !alive) {
+        mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
-        return (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+        return (NTSTATUS)0xC0000120; /* STATUS_CANCELLED */
     }
-    std::vector<BYTE> msg = std::move(c->msgs.front());
-    c->msgs.pop_front();
+    int64_t final_to = c->hdr->read_timeout;
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
-    if (!msg.empty()) memcpy(buf, msg.data(), msg.size());
-    if (done) *done = (DWORD)msg.size();
-    if (nt && iosb_ptr) {
-        tt_ov_store(iosb_ptr, 0, (ULONG_PTR)msg.size());
-        tt_ov_wake_if_needed(iosb_ptr);
-        if (ev) tt_event_set(ev);
-    }
-    return 0;
+    /* ReadFile without a time limit leaves STATUS_PENDING; after a limit its status stands there (sweep387 q1440.slot.timeout_0, _200;
+     * shortcut: Windows says 997 and lets it run out later, we wait in the call: OVA-6) */
+    if (win32_ov && !apc) tt_poke((ULONG_PTR *)win32_ov, (ULONG_PTR)(final_to ? 0xC00000B5u : 0x103u));
+    return (NTSTATUS)0xC00000B5; /* STATUS_IO_TIMEOUT */
 }
 
 static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const void *buf, ULONG len,
                                     DWORD *done, bool nt, void *iosb_ptr, tt_object *ev)
 {
     if (mh->is_server)
-        return c->from_nt_write ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */
-                                : (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */;
+        return (c->hdr && (c->hdr->flags & 1u)) ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */
+                                                : (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */;
     if (!mh->can_write) return (NTSTATUS)0xC0000022;   /* (bug: a handle for reading wrote too) */
+    if (!c->hdr) return (NTSTATUS)0xC0000011;
     pthread_mutex_lock(&c->mu);
-    if (!c->server_alive) {   /* the reader closed its end: the slot is at its end (Windows: ERROR_HANDLE_EOF) */
+    mailslot_file_lock(c);
+    if (!mailslot_server_alive_fd(c->io_fd)) {
+        mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
         return (NTSTATUS)0xC0000011; /* STATUS_END_OF_FILE */
     }
-    if (c->max_msg_size && len > c->max_msg_size) {
+    if (c->hdr->max_msg_size && len > c->hdr->max_msg_size) {
+        mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
         return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     }
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
-    /* Stage guest payload outside c->mu so a bad/concurrently-unmapped buffer never faults under lock */
+
+    /* Stage guest payload outside locks so a bad/concurrently-unmapped buffer never faults under lock */
     std::vector<BYTE> payload;
     if (len) {
         if (!buf || !tt_mem_readable(buf, len)) return (NTSTATUS)0xC00000E8; /* STATUS_INVALID_USER_BUFFER */
@@ -2599,23 +3148,27 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
     struct done_read { mailslot_pending pr; bool delivered; };
     std::vector<done_read> completed;
     bool delivered = false;
+    bool push_ok = true;
     pthread_mutex_lock(&c->mu);
-    if (!c->server_alive) {
+    mailslot_file_lock(c);
+    if (!mailslot_server_alive_fd(c->io_fd)) {
+        mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
         return (NTSTATUS)0xC0000011; /* STATUS_END_OF_FILE */
     }
-    while (!c->pending_reads.empty()) {
-        mailslot_pending pr = c->pending_reads.front();
-        c->pending_reads.pop_front();
-        bool fit = len <= pr.len;
-        completed.push_back({ pr, fit });
-        if (fit) { delivered = true; break; }
+    if (c->hdr->msg_count == 0) {
+        while (!c->pending_reads.empty()) {
+            mailslot_pending pr = c->pending_reads.front();
+            c->pending_reads.pop_front();
+            bool fit = len <= pr.len;
+            completed.push_back({ pr, fit });
+            if (fit) { delivered = true; break; }
+        }
     }
-    if (!delivered) {
-        c->msgs.push_back(std::move(payload));
-        pthread_cond_signal(&c->cv);
-    }
+    if (!delivered) push_ok = mailslot_push_msg_locked(c, payload.data(), len);
+    else if (c->watcher_running && c->pending_reads.empty()) mailslot_wake(c);
     if (!completed.empty()) c->completing.begin();
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     for (auto &dr : completed) {
         NTSTATUS pst = dr.delivered ? 0 : (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */;
@@ -2631,6 +3184,7 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         c->completing.end(&c->cv);
         pthread_mutex_unlock(&c->mu);
     }
+    if (!push_ok) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
     if (done) *done = len;
     if (nt && iosb_ptr) {
         tt_ov_store(iosb_ptr, 0, (ULONG_PTR)len);
@@ -2754,11 +3308,18 @@ NTSTATUS tt_mailslot_query_info(tt_object *o, void *buf, ULONG len, ULONG_PTR *i
     }
     FILE_MAILSLOT_QUERY_INFO_ qi = {};
     pthread_mutex_lock(&c->mu);
-    qi.MaximumMessageSize = c->max_msg_size;
-    qi.MailslotQuota = c->quota;
-    qi.NextMessageSize = c->msgs.empty() ? 0xFFFFFFFFu : (ULONG)c->msgs.front().size();
-    qi.MessagesAvailable = (ULONG)c->msgs.size();
-    qi.ReadTimeout = c->read_timeout;
+    mailslot_file_lock(c);
+    if (c->hdr) {
+        qi.MaximumMessageSize = c->hdr->max_msg_size;
+        qi.MailslotQuota = c->hdr->quota;
+        qi.NextMessageSize = c->hdr->msg_count ? c->hdr->next_msg_size : 0xFFFFFFFFu;
+        qi.MessagesAvailable = c->hdr->msg_count;
+        qi.ReadTimeout = c->hdr->read_timeout;
+    } else {
+        qi.NextMessageSize = 0xFFFFFFFFu;
+        qi.ReadTimeout = -1;
+    }
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
     memcpy(buf, &qi, sizeof qi);
@@ -2776,7 +3337,9 @@ NTSTATUS tt_mailslot_set_info(tt_object *o, const void *buf, ULONG len)
     int64_t to = 0;
     memcpy(&to, buf, sizeof to);
     pthread_mutex_lock(&c->mu);
-    c->read_timeout = to;
+    mailslot_file_lock(c);
+    if (c->hdr) c->hdr->read_timeout = to;
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
     return 0;
@@ -2831,11 +3394,16 @@ static WINAPI BOOL tt_GetMailslotInfo(HANDLE h, DWORD *max_msg, DWORD *next_size
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    DWORD v_max = 0, v_next = (DWORD)-1, v_cnt = 0, v_to = 0xFFFFFFFFu;
     pthread_mutex_lock(&c->mu);
-    DWORD v_max = c->max_msg_size;
-    DWORD v_next = c->msgs.empty() ? (DWORD)-1 /* MAILSLOT_NO_MESSAGE */ : (DWORD)c->msgs.front().size();
-    DWORD v_cnt = (DWORD)c->msgs.size();
-    DWORD v_to = nt_timeout_to_ms(c->read_timeout);
+    mailslot_file_lock(c);
+    if (c->hdr) {
+        v_max = c->hdr->max_msg_size;
+        v_next = c->hdr->msg_count ? c->hdr->next_msg_size : (DWORD)-1 /* MAILSLOT_NO_MESSAGE */;
+        v_cnt = c->hdr->msg_count;
+        v_to = nt_timeout_to_ms(c->hdr->read_timeout);
+    }
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
     if (max_msg) *max_msg = v_max;
@@ -2860,7 +3428,9 @@ static WINAPI BOOL tt_SetMailslotInfo(HANDLE h, DWORD timeout)
         return FALSE;
     }
     pthread_mutex_lock(&c->mu);
-    c->read_timeout = ms_to_nt_timeout(timeout);
+    mailslot_file_lock(c);
+    if (c->hdr) c->hdr->read_timeout = ms_to_nt_timeout(timeout);
+    mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
     return TRUE;
@@ -3316,17 +3886,216 @@ static WINAPI BOOL tt_ReadConsoleInputExA(HANDLE h, void *buf, DWORD len, DWORD 
     return pRCI ? pRCI(h, buf, len, read_out) : FALSE;
 }
 
-/* PseudoConsole (HPCON): real object storing duplicated input/output pipes and dimensions */
+/* PseudoConsole (HPCON): real object storing duplicated input/output pipes, dimensions,
+ * input pump (CTC-2: 0x03 -> CTRL_C_EVENT with ENABLE_PROCESSED_INPUT), and attached children (SCM-11) */
+struct PconChild {
+    pid_t pid;
+    int pidfd;
+};
 struct PseudoConsoleObj {
     DWORD magic;
     SHORT cols, rows;
     DWORD flags;
     HANDLE input;
     HANDLE output;
+    int in_fd = -1;
+    int child_in_r = -1;
+    int child_in_w = -1;
+    int stop_efd = -1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<PconChild> children;
+    int con_shm_fd = -1;
+    tt_console_shm *con_shm = nullptr;
+    bool pump_started = false;
+    pthread_t pump_tid = {};
+    ~PseudoConsoleObj()
+    {
+        if (con_shm) munmap(con_shm, sizeof(tt_console_shm));
+        if (con_shm_fd >= 0) close(con_shm_fd);
+        for (const PconChild &ch : children) if (ch.pidfd >= 0) close(ch.pidfd);
+        if (child_in_w >= 0) close(child_in_w);
+        if (child_in_r >= 0) close(child_in_r);
+        if (in_fd >= 0) close(in_fd);
+        if (stop_efd >= 0) close(stop_efd);
+        pthread_mutex_destroy(&mu);
+    }
 };
 static constexpr DWORD HPCON_MAGIC = 0x50434F4Eu;
 static pthread_mutex_t g_hpcon_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<PseudoConsoleObj *> g_hpcons;
+
+static void pcon_fetch_shm(PseudoConsoleObj *pc)
+{
+    std::vector<pid_t> pids;
+    {
+        tt::ScopedLock lk(pc->mu);
+        if (pc->con_shm) return;
+        pids.reserve(pc->children.size());
+        for (const PconChild &ch : pc->children) pids.push_back(ch.pid);
+    }
+    for (pid_t pid : pids) {
+        int fd = tt_hbroker_console_fd(pid, nullptr);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(tt_console_shm)) {
+            close(fd);
+            continue;
+        }
+        void *m = mmap(nullptr, sizeof(tt_console_shm), PROT_READ, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) { close(fd); continue; }
+        auto *shm = (tt_console_shm *)m;
+        if (shm->magic != TT_CONSOLE_SHM_MAGIC) {
+            munmap(m, sizeof(tt_console_shm));
+            close(fd);
+            continue;
+        }
+        tt::ScopedLock lk(pc->mu);
+        if (!pc->con_shm) {
+            pc->con_shm = shm;
+            pc->con_shm_fd = fd;
+        } else {
+            munmap(m, sizeof(tt_console_shm));
+            close(fd);
+        }
+        return;
+    }
+}
+
+static bool pcon_processed_input(PseudoConsoleObj *pc)
+{
+    pcon_fetch_shm(pc);
+    tt::ScopedLock lk(pc->mu);
+    if (!pc->con_shm) return true;   /* default console input mode (0x1F7) has ENABLE_PROCESSED_INPUT */
+    return (__atomic_load_n(&pc->con_shm->in_mode, __ATOMIC_ACQUIRE) & 1u) != 0;
+}
+
+static void pcon_signal_attached(PseudoConsoleObj *pc, int sig)
+{
+    pcon_fetch_shm(pc);
+    std::vector<PconChild> snap;
+    int shm_fd = -1;
+    std::vector<uint32_t> extra_pids;
+    {
+        tt::ScopedLock lk(pc->mu);
+        for (const PconChild &ch : pc->children) {
+            int d = ch.pidfd >= 0 ? fcntl(ch.pidfd, F_DUPFD_CLOEXEC, 3) : -1;
+            if (d >= 0) snap.push_back({ ch.pid, d });
+        }
+        if (pc->con_shm && pc->con_shm_fd >= 0) {
+            shm_fd = fcntl(pc->con_shm_fd, F_DUPFD_CLOEXEC, 3);
+            for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
+                uint32_t p = __atomic_load_n(&pc->con_shm->pids[i], __ATOMIC_ACQUIRE);
+                if (p && p != (uint32_t)getpid()) extra_pids.push_back(p);
+            }
+        }
+    }
+    siginfo_t si = {};
+    si.si_signo = sig;
+    si.si_code = SI_QUEUE;
+    si.si_pid = getpid();
+    si.si_uid = getuid();
+    si.si_value.sival_int = TT_CTRL_SIGVAL;
+    siginfo_t *sip = (sig == SIGINT) ? &si : nullptr;
+
+    std::vector<pid_t> signaled;
+    bool any_direct = false;
+    for (const PconChild &ch : snap) {
+        if (syscall(SYS_pidfd_send_signal, ch.pidfd, sig, sip, 0) == 0) {
+            any_direct = true;
+            signaled.push_back(ch.pid);
+        }
+        close(ch.pidfd);
+    }
+    struct stat base_st = {};
+    if (shm_fd >= 0 && (sig == SIGHUP || !any_direct) && !extra_pids.empty() && fstat(shm_fd, &base_st) == 0) {
+        for (uint32_t pid : extra_pids) {
+            if (std::find(signaled.begin(), signaled.end(), (pid_t)pid) != signaled.end()) continue;
+            int cfd = tt_hbroker_console_fd((pid_t)pid, nullptr);
+            if (cfd < 0) continue;
+            struct stat st2 = {};
+            bool same = (fstat(cfd, &st2) == 0 && st2.st_dev == base_st.st_dev && st2.st_ino == base_st.st_ino);
+            close(cfd);
+            if (!same) continue;
+            int opfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+            if (opfd >= 0) {
+                syscall(SYS_pidfd_send_signal, opfd, sig, sip, 0);
+                close(opfd);
+                signaled.push_back((pid_t)pid);
+            }
+        }
+    }
+    if (shm_fd >= 0) close(shm_fd);
+}
+
+static bool pcon_write_child_in(PseudoConsoleObj *pc, const char *data, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(pc->child_in_w, data + off, len - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pf[2] = { { pc->child_in_w, POLLOUT, 0 }, { pc->stop_efd, POLLIN, 0 } };
+            int pr = tt_poll_eintr(pf, 2, -1);
+            if (pr <= 0 || (pf[1].revents & POLLIN) || (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
+                return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static void *pcon_pump_main(void *arg)
+{
+    tt_own_thread own;
+    auto *pc = (PseudoConsoleObj *)arg;
+    char buf[4096];
+    for (;;) {
+        struct pollfd pf[2] = { { pc->in_fd, POLLIN, 0 }, { pc->stop_efd, POLLIN, 0 } };
+        int pr = tt_poll_eintr(pf, 2, -1);
+        if (pr <= 0 || (pf[1].revents & POLLIN)) break;
+        if (pf[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            bool eof = false;
+            for (;;) {
+                bool rest = false;
+                ssize_t n = ::tt_pipe_raw_read(pc->in_fd, buf, sizeof buf, &rest);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (n <= 0) { eof = true; break; }
+                const char *p = buf;
+                const char *end = buf + n;
+                const char *hit = (const char *)memchr(p, 0x03, (size_t)(end - p));
+                if (!hit) {
+                    if (!pcon_write_child_in(pc, p, (size_t)(end - p))) { eof = true; break; }
+                } else {
+                    while (p < end) {
+                        const char *c3 = (const char *)memchr(p, 0x03, (size_t)(end - p));
+                        if (!c3) {
+                            if (!pcon_write_child_in(pc, p, (size_t)(end - p))) { eof = true; break; }
+                            break;
+                        }
+                        if (c3 > p && !pcon_write_child_in(pc, p, (size_t)(c3 - p))) { eof = true; break; }
+                        if (pcon_processed_input(pc)) {
+                            pcon_signal_attached(pc, SIGINT);
+                        } else {
+                            char ch = 0x03;
+                            if (!pcon_write_child_in(pc, &ch, 1)) { eof = true; break; }
+                        }
+                        p = c3 + 1;
+                    }
+                    if (eof) break;
+                }
+                if (!rest) break;
+            }
+            if (eof) {
+                if (pc->child_in_w >= 0) { close(pc->child_in_w); pc->child_in_w = -1; }
+                break;
+            }
+        }
+    }
+    return nullptr;
+}
 
 static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HANDLE output, DWORD flags, void **out_hpcon)
 {
@@ -3358,11 +4127,39 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
         return (HRESULT)0x80070057;
     }
 
-    auto *pc = new (std::nothrow) PseudoConsoleObj{ HPCON_MAGIC, cols, rows, flags, din, dout };
+    auto *pc = new (std::nothrow) PseudoConsoleObj();
     if (!pc) {
         tt_handle_close(din);
         tt_handle_close(dout);
         return (HRESULT)0x8007000E;
+    }
+    pc->magic = HPCON_MAGIC;
+    pc->cols = cols;
+    pc->rows = rows;
+    pc->flags = flags;
+    pc->input = din;
+    pc->output = dout;
+
+    tt::Ref oin = tt::handle(din, TT_OBJ_FILE);
+    tt::Ref oout = tt::handle(dout, TT_OBJ_FILE);
+    if (oin && oin->u.file.pipe) ::tt_pipe_shared(oin.get());
+    if (oout && oout->u.file.pipe) ::tt_pipe_shared(oout.get());
+    if (oin && oin->u.file.fd >= 0) {
+        int cp[2] = { -1, -1 };
+        int dup_in = fcntl(oin->u.file.fd, F_DUPFD_CLOEXEC, 3);
+        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (dup_in >= 0 && efd >= 0 && pipe2(cp, O_CLOEXEC) == 0) {
+            fcntl(cp[1], F_SETFL, O_NONBLOCK);
+            pc->in_fd = dup_in;
+            pc->stop_efd = efd;
+            pc->child_in_r = cp[0];
+            pc->child_in_w = cp[1];
+        } else {
+            if (dup_in >= 0) close(dup_in);
+            if (efd >= 0) close(efd);
+            if (cp[0] >= 0) close(cp[0]);
+            if (cp[1] >= 0) close(cp[1]);
+        }
     }
     {
         tt::ScopedLock lk(g_hpcon_lock);
@@ -3394,10 +4191,20 @@ static WINAPI void tt_ClosePseudoConsole(void *hpcon)
         if (it == g_hpcons.end()) return;
         pc = *it;
         g_hpcons.erase(it);
+        pc->magic = 0;
+    }
+    if (pc->pump_started) {
+        if (pc->stop_efd >= 0) {
+            uint64_t one = 1;
+            ssize_t r;
+            do { r = write(pc->stop_efd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+        }
+        pthread_join(pc->pump_tid, nullptr);
     }
     if (pc->input) tt_handle_close(pc->input);
     if (pc->output) tt_handle_close(pc->output);
-    pc->magic = 0;
+    /* SCM-11: deliver CTRL_CLOSE_EVENT (SIGHUP) to all processes attached to the closed pseudo-console */
+    pcon_signal_attached(pc, SIGHUP);
     delete pc;
 }
 
@@ -3418,6 +4225,7 @@ bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_
     if (out_fd_out) *out_fd_out = -1;
     if (!hpcon) return false;
     tt::Ref oin, oout;
+    int child_in_r = -1;
     {
         tt::ScopedLock lk(g_hpcon_lock);
         auto *pc = (PseudoConsoleObj *)hpcon;
@@ -3426,15 +4234,41 @@ bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_
         if (rows) *rows = pc->rows;
         oin = tt::handle(pc->input, TT_OBJ_FILE);
         oout = tt::handle(pc->output, TT_OBJ_FILE);
+        if (pc->child_in_r >= 0) child_in_r = fcntl(pc->child_in_r, F_DUPFD_CLOEXEC, 3);
     }
     extern void tt_pipe_shared(tt_object *o);
     if (oin && oin->u.file.pipe) tt_pipe_shared(oin.get());
     if (oout && oout->u.file.pipe) tt_pipe_shared(oout.get());
-    if (in_fd_out && oin && oin->u.file.fd >= 0)
-        *in_fd_out = fcntl(oin->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    if (in_fd_out) {
+        if (child_in_r >= 0) *in_fd_out = child_in_r;
+        else if (oin && oin->u.file.fd >= 0) *in_fd_out = fcntl(oin->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    } else if (child_in_r >= 0) {
+        close(child_in_r);
+    }
     if (out_fd_out && oout && oout->u.file.fd >= 0)
         *out_fd_out = fcntl(oout->u.file.fd, F_DUPFD_CLOEXEC, 3);
     return true;
+}
+void tt_pseudoconsole_attach_child(void *hpcon, pid_t child_pid, int child_pidfd)
+{
+    if (!hpcon || child_pid <= 0 || child_pidfd < 0) return;
+    tt::ScopedLock lk(g_hpcon_lock);
+    auto *pc = (PseudoConsoleObj *)hpcon;
+    if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return;
+    int dup_pfd = fcntl(child_pidfd, F_DUPFD_CLOEXEC, 3);
+    if (dup_pfd < 0) return;
+    {
+        tt::ScopedLock cl(pc->mu);
+        pc->children.push_back({ child_pid, dup_pfd });
+    }
+    if (!pc->pump_started && pc->in_fd >= 0 && pc->child_in_w >= 0 && pc->stop_efd >= 0) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 256 << 10);
+        if (pthread_create(&pc->pump_tid, &attr, pcon_pump_main, pc) == 0)
+            pc->pump_started = true;
+        pthread_attr_destroy(&attr);
+    }
 }
 namespace {
 

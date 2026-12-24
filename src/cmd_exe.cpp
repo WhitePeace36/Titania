@@ -1246,7 +1246,7 @@ int b_set(const ws &rest, const IO &io, bool batch)
         x = ltrim(x.substr(2));
         if (!x.empty() && x[0] == '"') { size_t e = x.find_last_of(u'"'); x = e > 0 ? x.substr(1, e - 1) : x.substr(1); }
         size_t eq = x.find(u'=');
-        if (eq == ws::npos || !eq) return syntax_error(io);
+        if (eq == ws::npos) return syntax_error(io);
         say(io, x.substr(eq + 1));
         ws line;
         DWORD m;
@@ -1254,7 +1254,7 @@ int b_set(const ws &rest, const IO &io, bool batch)
         bool ok;
         while (!(ok = read_line(io.in, line, true)) && pending() && console && can_answer()) take();   /* (Ctrl+C: it reads on, cmd.batch.set_p) */
         if (!ok || line.empty()) return 1;
-        setenv_w(x.substr(0, eq), &line);
+        if (eq) setenv_w(x.substr(0, eq), &line);
         return 0;
     }
     if (a.size() >= 2 && a[0] == '/') return syntax_error(io);
@@ -1513,7 +1513,10 @@ DWORD read_all(const ws &path, std::string &data)
 
 int b_copy(const ws &rest, const IO &io, bool batch, bool move)
 {
-    bool yes = batch;
+    DWORD cm;
+    /* NCI-1: non-console stdin (pipe/NUL) overwrites without prompting unless /-y is given (Win11 run24 sweep370) */
+    bool yes = batch || !GetConsoleMode_()(io.in, &cm);
+    if (env(u"COPYCMD").size() && ieq(trim(env(u"COPYCMD")), u"/y")) yes = true;
     /* Per-source /a or /b flag tracking (Windows copy: default ASCII for +, binary for single file) */
     struct CopyTok { ws text; int mode; }; /* mode: 0=default, 1=ascii(/a), 2=binary(/b) */
     std::vector<CopyTok> toks;
@@ -1526,7 +1529,6 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         else if (!move && (sw(w, u"v") || sw(w, u"z") || sw(w, u"l") || sw(w, u"d") || sw(w, u"n"))) {}
         else toks.push_back({ w, cur_mode });
     }
-    if (env(u"COPYCMD").size() && ieq(trim(env(u"COPYCMD")), u"/y")) yes = true;
     if (toks.empty()) return syntax_error(io);
     /* sources joined with + (copy a+b c), the last group is the destination */
     std::vector<std::vector<CopyTok>> groups;

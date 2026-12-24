@@ -1242,6 +1242,7 @@ WINAPI DWORD ctrl_service_thread(void *)
         ssize_t n = read(ctrl_pipe[0], &ev, 1);
         /* a generated event reaches the whole group: a parent that waits (cmd.exe) does not end by it (bug: its program never got it) */
         if (n == 1 && ev < 2) tt_spawn_ctrl_signal(tt_console_ctrl_group(), ev ? SIGQUIT : SIGINT);
+        else if (n == 1 && (ev & 3) == 2) tt_spawn_ctrl_signal(0, SIGHUP);
         if (n == 1) ctrl_raise((DWORD)ev);
         else if (n < 0 && errno != EINTR) return 0;
     }
