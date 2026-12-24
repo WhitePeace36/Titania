@@ -1438,8 +1438,8 @@ static void ensure_thread_dtor(void *p)
     { extern void tt_fls_thread_free(tt_thread *t); tt_fls_thread_free(t); }
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
     { extern void tt_actctx_thread_exit(void); tt_actctx_thread_exit(); }
-    thread_let_go(t, THREAD_ENDS);
     if (t->msgq) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
+    thread_let_go(t, THREAD_ENDS);
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
     thread_list_remove(t);
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);

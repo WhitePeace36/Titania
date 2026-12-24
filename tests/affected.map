@@ -10742,4 +10742,6 @@ src/process_suspend.cpp        ^test_thread_end_1440\b
 src/sync.cpp                   ^test_thread_end_1440\b
 src/registry.cpp               ^test_thread_end_1440 notify\b
 src/iocp.cpp                   ^test_thread_end_1440 attach\b
+src/ntdll.cpp                  ^test_thread_end_1440 notify\b
+src/misc.cpp                   ^unixcall\b
 tests/test_thread_end_1440.c   ^test_thread_end_1440\b

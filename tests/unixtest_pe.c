@@ -48,6 +48,17 @@ static NTSTATUS WINAPI cb_com(void *args, ULONG len)
     (void)args; (void)len;
     return init(NULL, 0 /* COINIT_MULTITHREADED */) == S_OK && co_type(&type, &how) == S_OK && type == 1 /* APTTYPE_MTA */ ? 0x3456 : 0x3457;
 }
+/* enters an STA and keeps the thread's context object */
+static IUnknown *sta_ctx;
+static NTSTATUS WINAPI cb_sta(void *args, ULONG len)
+{
+    static const GUID iid = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };   /* IUnknown */
+    HMODULE ole = GetModuleHandleA("ole32.dll");
+    HRESULT (WINAPI *init)(void *, DWORD) = (void *)GetProcAddress(ole, "CoInitializeEx");
+    HRESULT (WINAPI *context)(const GUID *, void **) = (void *)GetProcAddress(ole, "CoGetObjectContext");
+    (void)args; (void)len;
+    return init(NULL, 2 /* COINIT_APARTMENTTHREADED */) == S_OK && context(&iid, (void **)&sta_ctx) == S_OK && sta_ctx ? 0x4567 : 0x4568;
+}
 /* a callback that does not return: a longjmp, which unwinds, or one nobody reports. NtCallbackReturn after it has no
  * callback to end (bug: it went to the frame of the one that was left) */
 static jmp_buf jump_buf;
@@ -204,6 +215,15 @@ __declspec(dllexport) int run_unix_tests(void)
         CHECK(co_type(&type, &how) == (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */);
         CHECK(dispatch(handle, 11, &com) == 0 && com == 0x3456);
         CHECK(co_type(&type, &how) == (HRESULT)0x800401F0);
+        /* an STA: the thread gives its context object back once, the program's reference stays (TER-1; bug: twice, and it was freed) */
+        stack_table[3] = (void *)cb_sta;
+        CHECK(dispatch(handle, 11, &com) == 0 && com == 0x4567);
+        if (sta_ctx) {
+            ULONG more = sta_ctx->lpVtbl->AddRef(sta_ctx), less = sta_ctx->lpVtbl->Release(sta_ctx);
+            if (more != 2 || less != 1) printf("context object of a thread that ended in an STA: AddRef %lu, Release %lu\n", more, less);
+            CHECK(more == 2 && less == 1);
+            CHECK(sta_ctx->lpVtbl->Release(sta_ctx) == 0);
+        }
     }
     static void *jump_table[2] = { (void *)cb_jump, (void *)cb_plain };
     for (jump_quiet = 0; jump_quiet < 2; jump_quiet++) {

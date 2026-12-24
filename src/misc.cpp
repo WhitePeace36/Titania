@@ -1066,7 +1066,8 @@ struct StaContextSlot {
     ComContext *ctx = nullptr;
     ComContext *get() { if (!ctx) ctx = new ComContext(tt_com_apartment()); return ctx; }
     void reset() { if (ctx) { ctx->leave_slot(); ctx = nullptr; } }
-    ~StaContextSlot() { reset(); }
+    /* GCC drops the store of nullptr, dead at the end of the object, but the pthread key's destructor (ensure_thread_dtor) looks again */
+    ~StaContextSlot() { reset(); __asm__ volatile("" : : "m"(ctx)); }
 };
 thread_local StaContextSlot sta_context;
 void reset_sta_context() { sta_context.reset(); }
