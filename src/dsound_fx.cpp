@@ -1,5 +1,6 @@
 /* dsound_fx.cpp: the standard effects and the effect DMOs (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include "ole32_storage.h"
 #include "util/com_alloc.h"
 #include "util/unwind_lock.h"
 #include <atomic>
@@ -350,7 +351,7 @@ struct I3DL2Core final : FxCore {
                in(q.flReflectionsDelay, 0, 0.3f) && q.lReverb >= -10000 && q.lReverb <= 2000 && in(q.flReverbDelay, 0, 0.1f) &&
                in(q.flDiffusion, 0, 100) && in(q.flDensity, 0, 100) && in(q.flHFReference, 20, 20000);
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; t.init(r, c, p.flDensity / 100); pre.init((unsigned)((uint64_t)r * 41 / 100 + 8), c); update(); }
+    void configure(unsigned r, unsigned c) override { rate = r; ch = c; t.init(r, c, p.flDensity / 100); pre.init((unsigned)((uint64_t)r * 57 / 100 + 16), c);   /* the last early reflection: 0.3 s * 1.89 */ update(); }
     void update()
     {
         t.set(rate, p.flDecayTime, p.flDecayHFRatio, p.flDiffusion / 100);
@@ -1082,8 +1083,27 @@ public:
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
-    HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+    /* the parameters as the DSFX structure has them (how dsdmo.dll writes them is not recorded) */
+    HRESULT WINAPI Load(void *pStm) override
+    {
+        if (!pStm) return E_INVALIDARG;
+        uint32_t w[16];
+        ULONG n = 0, size = st->nparams * 4;
+        HRESULT hr = ((tt_stg::IStream *)pStm)->Read(w, size, &n);
+        if (hr < 0) return hr;
+        if (n != size) return E_FAIL;
+        tt::ScopedLock l(st->pm);
+        return st->set(st->owner, w);
+    }
+    HRESULT WINAPI Save(void *pStm, BOOL) override
+    {
+        if (!pStm) return E_INVALIDARG;
+        uint32_t w[16];
+        ULONG n = 0, size = st->nparams * 4;
+        { tt::ScopedLock l(st->pm); st->get(st->owner, w); }
+        HRESULT hr = ((tt_stg::IStream *)pStm)->Write(w, size, &n);
+        return hr < 0 ? hr : n == size ? S_OK : E_FAIL;
+    }
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
     {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;

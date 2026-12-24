@@ -214,7 +214,7 @@ HRESULT WINAPI Listener3D::CommitDeferredSettings()
     for (Buffer *b : d->buffers) {
         if (!(b->flags & DSBCAPS_CTRL3D)) continue;
         if (b->dirty3d) { b->cur3d = b->pend3d; b->dirty3d = false; b->recalc(); }
-        else if (all) b->recalc();
+        else if (all) b->stale3d = true;
     }
     return DS_OK_;
 }
@@ -369,6 +369,7 @@ HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoun
         b->pan = s->pan;
         b->cur3d = s->cur3d;
         b->pend3d = s->pend3d;
+        b->dirty3d = s->dirty3d;
         b->lost = s->lost;
         b->recalc();
         dev->buffers.push_back(b);

@@ -10884,3 +10884,8 @@ src/audio.cpp                  ^test_sound_clock_1440\b
 src/audio_be.h                 ^test_sound_clock_1440\b
 src/audio_pw.cpp               ^test_sound_clock_1440\b
 tests/test_sound_clock_1440.c  ^test_sound_clock_1440\b
+src/dsound.cpp                 ^test_dsound_pos_1440\b
+src/dsound_ds.cpp              ^test_dsound_pos_1440\b
+src/dsound_fx.cpp              ^test_dsound_pos_1440\b
+src/dsound_internal.h          ^test_dsound_pos_1440\b
+tests/test_dsound_pos_1440.c   ^test_dsound_pos_1440\b

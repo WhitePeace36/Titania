@@ -439,6 +439,7 @@ struct Device {
     HANDLE pend[64];                 /* notification events to signal after the lock is dropped */
     unsigned npend = 0;
     UINT64 mixed = 0;                /* device frames mixed */
+    UINT64 play_at = 0, play_time = 0;   /* lag(): the frame that was played at a time (QPC), and on from there by the clock */
     std::vector<FxJob> fx_jobs;      /* reserved by SetFX (one per buffer with application effects), never grown by the mixer */
     uint32_t fx_inflight = 0;        /* atomic/futex, set under the lock: the mixer uses fx_jobs, mix_jobs and their buffers' fx/fxdata unlocked; 2: and SetFX waits for it */
     Buffer *mix_jobs = nullptr;      /* the buffers of the pass (Buffer::mix_next), pinned until drop_jobs: the mixer's */
@@ -455,6 +456,8 @@ struct Device {
         if (client->GetCurrentPadding(&pad) == S_OK) held = pad;
         return held;
     }
+    uint64_t lag(UINT32 *pad);        /* frames mixed, but not yet played (lock held); pad: padding() */
+    void tell();                      /* lock held; dropped while it signals: position notifications the play cursors have reached */
     void renew(bool lost, UINT32 left);   /* the mixer thread, unlocked; left: held */
     void shutdown();
     void mix_pass(float *out, UINT32 frames);   /* lock held; dropped while it mixes */
@@ -613,6 +616,8 @@ public:
     bool acquired = false;   /* DSBCAPS_LOCDEFER: resources taken by AcquireResources or Play (kept until release) */
     uint64_t pos = 0, step = ONE;   /* mix position and per-device-frame advance, 32.32 source frames */
     UINT32 dev_mixed = 0;           /* device frames mixed since Play/SetCurrentPosition (caps the play cursor's lag) */
+    struct { uint64_t frames, step; } steps[8] = {};   /* with which step the last device frames were mixed, newest first */
+    uint64_t untold = 0;            /* frames before pos whose position notifications have not come yet */
     float mat[MAX_CH][MAX_CH];      /* [device channel][source channel] */
     uint32_t cur_gen = 0;           /* bumped when the program stops or moves the buffer: a pass under way leaves its cursor alone */
     Buffer *mix_next = nullptr;     /* Device::mix_jobs */
@@ -622,6 +627,7 @@ public:
     float doppler = 1.0f;
     DS3DBUFFER cur3d = default_3d, pend3d = default_3d;
     bool dirty3d = false;
+    bool stale3d = false;           /* the listener changed: recalc before the next pass */
     std::vector<DSBPOSITIONNOTIFY> notifies;   /* sorted, DSBPN_OFFSETSTOP first */
     std::vector<FxSlot> fx;
     std::vector<BYTE> fxdata;          /* application effects: the processed copy of the data the mixer reads */
@@ -666,7 +672,11 @@ public:
     uint64_t app_fx_want(uint64_t need);          /* device lock held */
     bool app_fx_queue(uint64_t need, FxJob &j);   /* device lock held */
     void app_fx_trim(DWORD off, DWORD bytes);     /* device lock held */
+    int64_t play_locked();               /* device lock held: the play position, 32.32, by what is still to be played before 0 */
     DWORD play_cursor_locked();
+    bool tells_late() const;
+    void tell(uint64_t at, uint64_t ahead);
+    void tell_reached();                 /* device lock held: up to the frame the play cursor is at */
     DWORD write_cursor_locked() const;
     void stop_locked(bool to_play_cursor);
     bool mix_begin(UINT32 frames);                /* device lock held */
