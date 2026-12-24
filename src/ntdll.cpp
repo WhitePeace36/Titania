@@ -65,6 +65,7 @@
 #include <sys/uio.h>
 #include <sys/random.h>
 #include <time.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <memory>
 #include <wctype.h>
@@ -8118,7 +8119,8 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
     if (event) {
         tt::Ref ev_ref;
         if (NTSTATUS_ est = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return est;
-    } else if (apc && !count && (filter & 0x10000000u)) return ST_INVALID_PARAMETER;   /* (q1440.notify.agnostic.apc; with an event: not recorded) */
+    }
+    if ((filter & 0x10000000u) && (apc || !event)) return ST_INVALID_PARAMETER;   /* (Win11 26100, q1440.notify.*.thread_agnostic.<nothing|APC|event_and_APC>.*) */
     HANDLE sub = NULL;   /* a second key that completes the same call */
     if (count) if (NTSTATUS_ st = nt_open_key_ex_impl(&sub, 0x10 /* KEY_NOTIFY */, subs, 0, false, true)) return st;
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);   /* registry.cpp */
@@ -8191,8 +8193,8 @@ static WINAPI NTSTATUS_ tt_NtLoadKey2(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES
     HANDLE root; std::u16string sub, path;
     NTSTATUS_ st = hive_target(key, &root, sub);
     if (st || (st = nt_to_win32(file, path))) return st;
-    FN(rlk, "advapi32", RegLoadKeyW, LONG (WINAPI *RegLoadKeyW_t)(HANDLE, const WCHAR *, const WCHAR *));
-    return reg_status(rlk(root, (const WCHAR *)sub.c_str(), (const WCHAR *)path.c_str()));
+    extern LONG tt_reg_nt_load(HANDLE root, const char16_t *sub, const char16_t *file);   /* registry.cpp */
+    return reg_status(tt_reg_nt_load(root, sub.c_str(), path.c_str()));
 }
 static WINAPI NTSTATUS_ tt_NtLoadKey(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file) { return tt_NtLoadKey2(key, file, 0); }
 static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file, ULONG flags, HANDLE trust, HANDLE event, DWORD access, HANDLE *out, IOSB *io)
@@ -8265,23 +8267,6 @@ static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, O
     FN(rrk, "advapi32", RegReplaceKeyW, LONG (WINAPI *RegReplaceKeyW_t)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *));
     return reg_status(rrk(k, NULL, (const WCHAR *)np.c_str(), (const WCHAR *)op.c_str()));
 }
-/* NtRestoreKey works on an open file: through a temporary hive file */
-static std::u16string temp_hive(void)
-{
-    FN(gtp, "kernel32", GetTempPathW, DWORD (WINAPI *GetTempPathW_t)(DWORD, WCHAR *));
-    FN(gtf, "kernel32", GetTempFileNameW, UINT (WINAPI *GetTempFileNameW_t)(const WCHAR *, const WCHAR *, UINT, WCHAR *));
-    WCHAR dir[260], name[260];
-    if (!gtp(260, dir) || !gtf(dir, (const WCHAR *)u"reg", 0, name)) return std::u16string();
-    return std::u16string((const char16_t *)name);
-}
-static NTSTATUS_ copy_file_data(HANDLE from, HANDLE to)
-{
-    FN(rf, "kernel32", ReadFile, BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *));
-    FN(wf, "kernel32", WriteFile, BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *));
-    std::vector<char> b(65536); DWORD got, put;
-    while (rf(from, b.data(), b.size(), &got, NULL) && got) if (!wf(to, b.data(), got, &put, NULL) || put != got) return win32_to_status(tt_get_last_error());
-    return ST_SUCCESS;
-}
 static NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
 {
     if (NTSTATUS_ st = key_ref(k)) return st;
@@ -8311,20 +8296,24 @@ static WINAPI NTSTATUS_ tt_NtRestoreKey(HANDLE k, HANDLE file, ULONG flags)
     if (NTSTATUS_ st = key_ref(k)) return st;
     tt::Ref fref;
     if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
-    FN(rrk, "advapi32", RegRestoreKeyW, LONG (WINAPI *RegRestoreKeyW_t)(HANDLE, const WCHAR *, DWORD));
-    FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-    FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
+    FN(rf, "kernel32", ReadFile, BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *));
     FN(sfp, "kernel32", SetFilePointer, DWORD (WINAPI *SetFilePointer_t)(HANDLE, LONG, LONG *, DWORD));
-    std::u16string tmp = temp_hive();
-    if (tmp.empty()) return ST_UNSUCCESSFUL;
-    HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x40000000 /* GENERIC_WRITE */, 0, NULL, 2 /* CREATE_ALWAYS */, 0, NULL);
-    if (h == (HANDLE)(LONG_PTR)-1) return ST_UNSUCCESSFUL;
+    /* (bug: through a file in the prefix's temp folder, so not on a full or read-only prefix) */
+    extern LONG tt_reg_restore_fd(HANDLE h, int fd, DWORD flags);   /* registry.cpp */
+    int fd = memfd_create("hive", MFD_CLOEXEC);
+    if (fd < 0) return ST_NO_MEMORY;
     sfp(file, 0, NULL, 0 /* FILE_BEGIN */);
-    NTSTATUS_ st = copy_file_data(file, h);
-    tt_handle_close(h);
-    if (!st) st = reg_status(rrk(k, (const WCHAR *)tmp.c_str(), flags));
-    df((const WCHAR *)tmp.c_str());
-    return st;
+    std::vector<char> b(65536);
+    DWORD got;
+    LONG e = 0;
+    for (bool some = false; !e; some = true) {
+        if (!rf(file, b.data(), (DWORD)b.size(), &got, NULL)) { if (some) e = (LONG)tt_get_last_error(); break; }   /* (bug: half a file replaced the key) */
+        if (!got) break;
+        if (!tt_write_all_fd(fd, b.data(), got)) e = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    }
+    if (!e) e = tt_reg_restore_fd(k, fd, flags);
+    close(fd);
+    return reg_status(e);
 }
 
 static WINAPI NTSTATUS_ tt_RtlFormatCurrentUserKeyPath(UNICODE_STRING *out)

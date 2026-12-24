@@ -16,8 +16,8 @@ struct tt_sa_copy {
     bool sacl = false;   /* check() found a SACL with more than mandatory labels, or a NULL one, privilege or not */
     /* 0 (NULL stays NULL) or the error, as tt_sa_check (security_objects.cpp). empty_sacl: for a thread, process, job,
      * token or console buffer, which Windows makes with an empty SACL without SeSecurityPrivilege (sweep182,
-     * q1440.sacl.*); the copy then has none */
-    DWORD check(const void *&sa, bool empty_sacl = false);
+     * q1440.sacl.*); the copy then has none. null_sacl: the same for a NULL one */
+    DWORD check(const void *&sa, bool empty_sacl = false, bool null_sacl = false);
 };
 /* e, from check() or tt_sa_check, is about an empty SACL: it refuses a new object, but one that exists is opened
  * (sweep190, q1440.exists.*; a NULL SACL refuses both). The caller answers e where it would make one. */

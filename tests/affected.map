@@ -11049,3 +11049,7 @@ src/actctx.cpp                 ^test_pool_dll_1440 context\b
 src/loader_api.cpp             ^test_pool_dll_1440 (library|detach)\b
 src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
 tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
+# test_registry_answers_1440: recorded answers of the registry (notifications, hive files in use, NULL SACL), when the hive file is written
+src/registry.cpp                 ^test_registry_answers_1440\b
+src/util/sa_copy.h               ^test_registry_answers_1440\b
+tests/test_registry_answers_1440.c ^test_registry_answers_1440\b
