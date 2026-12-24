@@ -941,10 +941,6 @@ static void wait_finishing()
 }
 void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
 
-static const int ws2_test_delay_ms = [] {
-    const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_WS2_DELAY_FIRST_MS");
-    return h && !strcmp(h, "1") && d ? atoi(d) : 0;
-}();
 static uint32_t ws2_test_delay_used;
 static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> &done, std::vector<afd_poll *> &pdone)
 {
@@ -961,11 +957,15 @@ static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> 
         if (!s->closed && s->armed) process(s, ev, done, pdone);
         bool has_done = !done.empty();
         if (has_done) finishing_begin();   /* (under s->m: whoever finds the queue empty sees it) */
-        if (!has_done && !s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
+        if (!has_done && pdone.empty() && !s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
         pthread_mutex_unlock(&s->m);
         if (has_done) {
-            if (__builtin_expect(ws2_test_delay_ms > 0, 0) && !__atomic_exchange_n(&ws2_test_delay_used, 1u, __ATOMIC_ACQ_REL)) {
-                struct timespec ts = { ws2_test_delay_ms / 1000, (long)(ws2_test_delay_ms % 1000) * 1000000L };
+            static const int delay_ms = [] {
+                const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_WS2_DELAY_FIRST_MS");
+                return h && !strcmp(h, "1") && d ? atoi(d) : 0;
+            }();
+            if (__builtin_expect(delay_ms > 0, 0) && !__atomic_exchange_n(&ws2_test_delay_used, 1u, __ATOMIC_ACQ_REL)) {
+                struct timespec ts = { delay_ms / 1000, (long)(delay_ms % 1000) * 1000000L };
                 nanosleep(&ts, nullptr);
             }
             for (done_op &d : done) finish(d.op, d.status, false);

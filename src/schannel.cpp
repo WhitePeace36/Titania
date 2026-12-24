@@ -1174,11 +1174,12 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
             return SEC_E_UNSUPPORTED_FUNCTION;
         }
-        if (wdig && !auth) return SEC_E_NO_CREDENTIALS;   /* Win11 q1440.ident.WDigest.*.none */
+        bool wdig_out = wdig && (use & 2u /* SECPKG_CRED_OUTBOUND */);
+        if (wdig_out && !auth) return SEC_E_NO_CREDENTIALS;   /* Win11 q1440.ident.WDigest.{OUTBOUND,BOTH}.none */
         std::string parsed_user;
         bool empty_user = false;
         int auth_rc = 0;
-        if (auth) {
+        if (auth && (!wdig || wdig_out)) {
             auth_rc = parse_winnt_auth_id(auth, &parsed_user, &empty_user);
             if (auth_rc < 0) return is_negotiate(package) ? SEC_E_NO_CREDENTIALS : SEC_E_INVALID_TOKEN;   /* Win11 q1440.ident.*.all_zero */
         }
@@ -2765,8 +2766,8 @@ SECURITY_STATUS tls_encrypt(const SecHandle &h, SecBufferDesc *d, const tls_look
         /* Read data before size check so bad/NULL data raises AV even with mismatched header/trailer sizes (q1440.enc.*.data_NULL) */
         tt_guest_read(rec, db.pvBuffer, db.cbBuffer);
     }
-    /* Win11 26100 q1440.enc.*: header and trailer must match SECPKG_ATTR_STREAM_SIZES exactly (else SEC_E_ENCRYPT_FAILURE) */
-    if (hb.cbBuffer != t.hdr || tb.cbBuffer != t.trl) return SEC_E_ENCRYPT_FAILURE;
+    /* Win11 26100 q1440.enc.* & q1440.order.EncryptMessage: header must match exactly; trailer must be >= t.trl (shrunk on output) */
+    if (hb.cbBuffer != t.hdr || tb.cbBuffer < t.trl) return SEC_E_ENCRYPT_FAILURE;
     ULONG hdr = 0, trl = 0;
     if (db.cbBuffer) {
         hdr = t.hdr;

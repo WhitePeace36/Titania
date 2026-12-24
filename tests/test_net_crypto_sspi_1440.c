@@ -11,8 +11,21 @@
 #include <aclapi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include "raises.h"
+
+typedef LONG NCS_NTSTATUS;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } NCS_UNICODE_STRING;
+typedef struct { ULONG Length; HANDLE RootDirectory; NCS_UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; } NCS_OBJECT_ATTRIBUTES;
+typedef struct { union { NCS_NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } NCS_IO_STATUS_BLOCK;
+#pragma pack(push, 4)
+typedef struct { SOCKET s; int flags, status; } NCS_AFD_ENT;
+typedef struct { LONGLONG timeout; ULONG count; BOOLEAN exclusive; BYTE pad[3]; NCS_AFD_ENT e[4]; } NCS_AFD_POLL_BUF;
+#pragma pack(pop)
+#define NCS_AFD_PSIZE(n) ((ULONG)(offsetof(NCS_AFD_POLL_BUF, e) + (size_t)(n) * sizeof(NCS_AFD_ENT)))
+typedef NCS_NTSTATUS (NTAPI *pfn_NtOpenFile)(HANDLE *, ACCESS_MASK, NCS_OBJECT_ATTRIBUTES *, NCS_IO_STATUS_BLOCK *, ULONG, ULONG);
+typedef NCS_NTSTATUS (NTAPI *pfn_NtDeviceIoControlFile)(HANDLE, HANDLE, void *, void *, NCS_IO_STATUS_BLOCK *, ULONG, void *, ULONG, void *, ULONG);
 
 static int g_fail;
 #define CHECK(c, ...) do { \
@@ -232,6 +245,57 @@ static void test_scale10(void)
         CHECK(WaitForSingleObject(th, 3000) == WAIT_OBJECT_0, "thread exit cancel finished");
         CloseHandle(th);
         closesocket(rx);
+    }
+
+    /* 4. IOCTL_AFD_POLL completion with zero overlapped WSARecv/WSASend ops on that socket (must finish immediately & release finishing slot) */
+    {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        pfn_NtOpenFile pOpen = (pfn_NtOpenFile)(void *)GetProcAddress(ntdll, "NtOpenFile");
+        pfn_NtDeviceIoControlFile pIoctl = (pfn_NtDeviceIoControlFile)(void *)GetProcAddress(ntdll, "NtDeviceIoControlFile");
+        CHECK(pOpen && pIoctl, "resolve NtOpenFile/NtDeviceIoControlFile");
+        static const WCHAR afd_name[] = L"\\Device\\Afd\\Wepoll";
+        NCS_UNICODE_STRING us = { (USHORT)(sizeof(afd_name) - 2), (USHORT)sizeof(afd_name), (WCHAR *)afd_name };
+        NCS_OBJECT_ATTRIBUTES oa;
+        memset(&oa, 0, sizeof oa);
+        oa.Length = sizeof oa;
+        oa.ObjectName = &us;
+        NCS_IO_STATUS_BLOCK io;
+        HANDLE afd = NULL;
+        CHECK(pOpen && pOpen(&afd, SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) == 0 && afd, "open \\Device\\Afd\\Wepoll");
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (afd && ev) {
+            for (int r = 0; r < 8; r++) {
+                SOCKET rx = WSASocketA(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED);
+                SOCKET tx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                struct sockaddr_in addr;
+                memset(&addr, 0, sizeof addr);
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                bind(rx, (struct sockaddr *)&addr, sizeof addr);
+                int alen = sizeof addr;
+                getsockname(rx, (struct sockaddr *)&addr, &alen);
+                NCS_AFD_POLL_BUF in, out;
+                memset(&in, 0, sizeof in);
+                in.timeout = -50000000LL; /* 5s relative */
+                in.count = 1;
+                in.e[0].s = rx;
+                in.e[0].flags = 1 /* POLL_READ */;
+                memset(&out, 0, sizeof out);
+                memset(&io, 0, sizeof io);
+                ResetEvent(ev);
+                NCS_NTSTATUS st = pIoctl(afd, ev, NULL, NULL, &io, 0x00012024u /* IOCTL_AFD_POLL */,
+                                         &in, NCS_AFD_PSIZE(1), &out, NCS_AFD_PSIZE(1));
+                CHECK(st == 0x00000103 /* STATUS_PENDING */, "AFD poll round %d pending (st=%#lx)", r, (unsigned long)st);
+                sendto(tx, "poll", 4, 0, (struct sockaddr *)&addr, sizeof addr);
+                CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 && io.Status == 0 && out.count == 1 && (out.e[0].flags & 1),
+                      "AFD poll round %d completed immediately (io=%#lx cnt=%lu fl=%d)", r, (unsigned long)io.Status, (unsigned long)out.count, out.e[0].flags);
+                /* Closing rx exercises wait_finishing(); must not hang on leaked finishing slot */
+                closesocket(rx);
+                closesocket(tx);
+            }
+        }
+        if (ev) CloseHandle(ev);
+        if (afd) CloseHandle(afd);
     }
 
     WSACleanup();
@@ -643,13 +707,14 @@ static void test_sp2(void)
         CHECK(QueryContextAttributesW(&t.s, SECPKG_ATTR_NEGOTIATED_TLS_EXTENSIONS, &ext) == SEC_E_OK, "finished server 0x24");
         if (ext.Extensions) FreeContextBuffer(ext.Extensions);
 
-        /* 3. EncryptMessage exact header/trailer size check (q1440.enc.*) & 16385-byte check */
+        /* 3. EncryptMessage header/trailer size checks (q1440.enc.* & q1440.order.EncryptMessage) & 16385-byte check */
         {
-            BYTE hdr[64], dat[16400], trl[64];
+            BYTE hdr[64], dat[16400], trl[128];
             memset(dat, 'A', sizeof dat);
-            ULONG bad_h[] = { 64, t.sz.cbHeader + 1, t.sz.cbHeader - 1, 0 };
-            ULONG bad_t[] = { 64, t.sz.cbTrailer + 1, t.sz.cbTrailer - 1, 0 };
-            for (int k = 0; k < 4; k++) {
+            /* Mismatched header (any != cbHeader) or short trailer (< cbTrailer) -> 80090329 */
+            ULONG bad_h[] = { 64, t.sz.cbHeader + 1, t.sz.cbHeader - 1, 0, t.sz.cbHeader, t.sz.cbHeader };
+            ULONG bad_t[] = { 64, t.sz.cbTrailer + 1, t.sz.cbTrailer - 1, 0, t.sz.cbTrailer - 1, 0 };
+            for (int k = 0; k < 6; k++) {
                 SecBuffer eb[4] = {
                     { bad_h[k], SECBUFFER_STREAM_HEADER, hdr },
                     { 16, SECBUFFER_DATA, dat },
@@ -670,6 +735,26 @@ static void test_sp2(void)
             };
             SecBufferDesc bigd = { SECBUFFER_VERSION, 4, bigb };
             CHECK(EncryptMessage(&t.c, 0, &bigd, 0) == (SECURITY_STATUS)0x80090329, "EncryptMessage 16385 -> 80090329");
+
+            /* Exact header + larger trailer (100 > cbTrailer) succeeds and shrinks trailer to cbTrailer (q1440.order.EncryptMessage) */
+            {
+                BYTE bigrec[256];
+                memcpy(bigrec + t.sz.cbHeader, "bigtrl-sp2", 10);
+                SecBuffer eb[4] = {
+                    { t.sz.cbHeader, SECBUFFER_STREAM_HEADER, bigrec },
+                    { 10, SECBUFFER_DATA, bigrec + t.sz.cbHeader },
+                    { 100, SECBUFFER_STREAM_TRAILER, bigrec + t.sz.cbHeader + 10 },
+                    { 0, SECBUFFER_EMPTY, NULL }
+                };
+                SecBufferDesc ed = { SECBUFFER_VERSION, 4, eb };
+                CHECK(EncryptMessage(&t.c, 0, &ed, 0) == SEC_E_OK && eb[0].cbBuffer == t.sz.cbHeader && eb[2].cbBuffer == t.sz.cbTrailer,
+                      "EncryptMessage exact hdr + larger trl=100 shrinks trl to %lu (got %lu)", t.sz.cbTrailer, eb[2].cbBuffer);
+                ULONG blen = eb[0].cbBuffer + eb[1].cbBuffer + eb[2].cbBuffer;
+                SecBuffer db[4] = { { blen, SECBUFFER_DATA, bigrec }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL } };
+                SecBufferDesc dd = { SECBUFFER_VERSION, 4, db };
+                CHECK(DecryptMessage(&t.s, &dd, 0, NULL) == SEC_E_OK && db[1].cbBuffer == 10 && !memcmp(db[1].pvBuffer, "bigtrl-sp2", 10),
+                      "EncryptMessage larger trl record decrypts cleanly");
+            }
 
             /* Connection still works after refused bad-size EncryptMessage + verify SCN-3 incomplete record */
             BYTE rec[256];
@@ -806,19 +891,32 @@ static void test_sp2(void)
             if (cn.sUserName) FreeContextBuffer(cn.sUserName);
             FreeCredentialsHandle(&ch);
         }
-        /* WDigest */
+        /* WDigest OUTBOUND vs INBOUND (q1440.ident.WDigest.*) */
         CHECK(AcquireCredentialsHandleW(NULL, (WCHAR *)L"WDigest", SECPKG_CRED_OUTBOUND, NULL, NULL, NULL, NULL, &ch, &ttl) == SEC_E_NO_CREDENTIALS,
-              "WDigest none -> 8009030E");
+              "WDigest OUTBOUND none -> 8009030E");
         CHECK(AcquireCredentialsHandleW(NULL, (WCHAR *)L"WDigest", SECPKG_CRED_OUTBOUND, NULL, &id_zero, NULL, NULL, &ch, &ttl) == SEC_E_INVALID_TOKEN,
-              "WDigest all_zero -> 80090308");
+              "WDigest OUTBOUND all_zero -> 80090308");
         SEC_WINNT_AUTH_IDENTITY_W id_flag = { NULL, 0, NULL, 0, NULL, 0, SEC_WINNT_AUTH_IDENTITY_UNICODE };
         CHECK(AcquireCredentialsHandleW(NULL, (WCHAR *)L"WDigest", SECPKG_CRED_OUTBOUND, NULL, &id_flag, NULL, NULL, &ch, &ttl) == SEC_E_OK,
-              "WDigest UNICODE flag -> OK");
+              "WDigest OUTBOUND UNICODE flag -> OK");
         SecPkgCredentials_NamesW wcn = { NULL };
         CHECK(QueryCredentialsAttributesW(&ch, SECPKG_CRED_ATTR_NAMES, &wcn) == SEC_E_OK && wcn.sUserName && wcn.sUserName[0] == 0,
-              "WDigest empty name");
+              "WDigest OUTBOUND empty name");
         if (wcn.sUserName) FreeContextBuffer(wcn.sUserName);
         FreeCredentialsHandle(&ch);
+        /* WDigest INBOUND: none, all_zero, user_only all return SEC_E_OK with empty NAMES */
+        WCHAR wuser[] = L"alice";
+        SEC_WINNT_AUTH_IDENTITY_W id_user = { (USHORT *)wuser, 5, NULL, 0, NULL, 0, SEC_WINNT_AUTH_IDENTITY_UNICODE };
+        void *wdig_in_auths[3] = { NULL, &id_zero, &id_user };
+        for (int k = 0; k < 3; k++) {
+            CHECK(AcquireCredentialsHandleW(NULL, (WCHAR *)L"WDigest", SECPKG_CRED_INBOUND, NULL, wdig_in_auths[k], NULL, NULL, &ch, &ttl) == SEC_E_OK,
+                  "WDigest INBOUND case %d -> OK", k);
+            wcn.sUserName = NULL;
+            CHECK(QueryCredentialsAttributesW(&ch, SECPKG_CRED_ATTR_NAMES, &wcn) == SEC_E_OK && wcn.sUserName && wcn.sUserName[0] == 0,
+                  "WDigest INBOUND case %d empty name", k);
+            if (wcn.sUserName) FreeContextBuffer(wcn.sUserName);
+            FreeCredentialsHandle(&ch);
+        }
     }
 
     /* 8. Unfinished & finished NTLM context order & NULL descriptor parity (q1440.order.*) */
