@@ -1901,7 +1901,11 @@ static bool gl_read_back_rgba(int w, int h, gl_rgba_buf *out)
     if (!is_es && get_iv && read_buf) {
         get_iv(GL_READ_BUFFER, &prev_rb);
         GLboolean drv_dbl = GL_FALSE;
+        GLint draw_fbo = 0;
+        get_iv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+        if (draw_fbo && bind_fb) bind_fb(GL_DRAW_FRAMEBUFFER, 0);   /* (the answer is the drawn framebuffer's) */
         if (get_bv) get_bv(GL_DOUBLEBUFFER, &drv_dbl);
+        if (draw_fbo && bind_fb) bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fbo);
         want_rb = drv_dbl ? GL_BACK : GL_FRONT;
         if ((GLenum)prev_rb != want_rb) read_buf(want_rb);
     }

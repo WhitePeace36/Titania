@@ -1,6 +1,8 @@
 /* wglMakeCurrent, wglCreateContext and other threads; with LD_PRELOAD=gl_watch.so, which counts and holds the driver's calls.
  *   test_gl_current_1440.exe single [wayland]   wglMakeCurrent of the only context, current already, reads no picture (bug: the whole
  *                                     one each time); a second thread's context still gets and leaves the right picture
+ *   test_gl_current_1440.exe object [wayland]   wglMakeCurrent with a framebuffer object bound saves the window's back buffer
+ *                                     (bug: the front buffer)
  *   test_gl_current_1440.exe create   while the driver creates a context, the other threads draw, delete and share
  *                                     (bug: they all waited for it)
  *   test_gl_current_1440.exe type     wglChoosePixelFormatARB: WGL_PIXEL_TYPE_ARB is matched exactly */
@@ -233,6 +235,34 @@ static void single(void)
     DestroyWindow(w); DestroyWindow(w2);
     visits();
 }
+static void object(void)
+{
+    HWND w;
+    HDC dc = window(&w);
+    HGLRC rc = wglCreateContext(dc), second = wglCreateContext(dc);
+    CHECK(rc && second && wglMakeCurrent(dc, rc), "%lu", GetLastError());
+    void (APIENTRY *gen)(GLsizei, GLuint *) = (void *)wglGetProcAddress("glGenFramebuffers"), (APIENTRY *bind)(GLenum, GLuint) = (void *)wglGetProcAddress("glBindFramebuffer");
+    CHECK(gen && bind, "no framebuffer objects");
+    if (fails) return;
+    if (wayland) on_screen(dc);
+    paint(BLUE);
+    SwapBuffers(dc);
+    paint(RED);
+    GLuint fb = 0;
+    GLint d = 0, r = 0, buffer = 0;
+    glGetIntegerv(GL_READ_BUFFER, &buffer);
+    gen(1, &fb); bind(0x8D40 /* GL_FRAMEBUFFER */, fb);
+    CHECK(wglMakeCurrent(dc, rc), "%lu", GetLastError());
+    glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &d); glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &r);
+    CHECK(d == (GLint)fb && r == (GLint)fb, "%d %d, not %u", d, r, fb);
+    bind(0x8D40, 0);
+    glGetIntegerv(GL_READ_BUFFER, &r);
+    CHECK(r == buffer && glGetError() == 0, "%x, it was %x", r, buffer);
+    guest_went(guest_comes(dc, second, 0, 0), "framebuffer object");
+    SAW(RED, "framebuffer object");
+    CHECK(wglMakeCurrent(NULL, NULL) && wglDeleteContext(second) && wglDeleteContext(rc), "%lu", GetLastError());
+    DestroyWindow(w);
+}
 
 /* ---- a thread stands in eglCreateContext */
 static struct { HDC dc; HGLRC share, rc; BOOL lists; } job;
@@ -381,6 +411,7 @@ int main(int argc, char **argv)
     const char *m = argc > 1 ? argv[1] : "";
     wayland = argc > 2;
     if (!strcmp(m, "single")) single();
+    else if (!strcmp(m, "object")) object();
     else if (!strcmp(m, "create")) create();
     else if (!strcmp(m, "type")) type();
     else return 2;
