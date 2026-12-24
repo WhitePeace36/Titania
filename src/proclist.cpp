@@ -644,57 +644,72 @@ DWORD tt_process_session(DWORD pid)
 }
 namespace {
 struct rt_entry { dev_t dev; ino_t ino; char path[PATH_MAX]; };
-rt_entry proclist_rt[8];
-int proclist_n_rt;
-pthread_once_t proclist_rt_once = PTHREAD_ONCE_INIT;
+rt_entry rt_list[8];
+int rt_count;
+pthread_once_t rt_once = PTHREAD_ONCE_INIT;
 
-void proclist_rt_init(void)
+void rt_list_init(void)
 {
     auto add = [](const char *p, bool is_link) {
-        if (proclist_n_rt >= 8 || !p[0]) return;
+        if (rt_count >= 8 || !p[0]) return;
         struct stat st;
         if (stat(p, &st) != 0) return;
-        rt_entry &r = proclist_rt[proclist_n_rt++];
+        rt_entry &r = rt_list[rt_count++];
         r.dev = st.st_dev; r.ino = st.st_ino; r.path[0] = '\0';
         if (is_link) { if (!tt_exe_link_path(p, r.path)) r.path[0] = '\0'; }
         else if (!realpath(p, r.path)) r.path[0] = '\0';
     };
     add("/proc/self/exe", true);
-    static char cand[4][PATH_MAX], own[3][PATH_MAX];
-    if (proclist_n_rt && proclist_rt[0].path[0]) {
-        const char *sl = strrchr(proclist_rt[0].path, '/');
-        int dl = sl ? (int)(sl - proclist_rt[0].path) : 0;
-        snprintf(own[0], PATH_MAX, "%.*s/titania", dl, proclist_rt[0].path);
-        snprintf(own[1], PATH_MAX, "%.*s/%s", dl, proclist_rt[0].path, TT_64 ? "wine64-preloader" : "wine-preloader");
+    /* Heap-allocate temporary PATH_MAX buffers once so listener/caller stacks stay small
+     * and zero static BSS is retained after pthread_once finishes (UNF-14). */
+    struct tmp_paths { char cand[4][PATH_MAX]; char own[3][PATH_MAX]; };
+    tmp_paths *tmp = (tmp_paths *)malloc(sizeof *tmp);
+    if (!tmp) return;
+    if (rt_count && rt_list[0].path[0]) {
+        const char *sl = strrchr(rt_list[0].path, '/');
+        int dl = sl ? (int)(sl - rt_list[0].path) : 0;
+        snprintf(tmp->own[0], PATH_MAX, "%.*s/titania", dl, rt_list[0].path);
+        snprintf(tmp->own[1], PATH_MAX, "%.*s/%s", dl, rt_list[0].path, TT_64 ? "wine64-preloader" : "wine-preloader");
         int pl = dl;
-        while (pl > 0 && proclist_rt[0].path[pl - 1] != '/') pl--;
-        snprintf(own[2], PATH_MAX, "%.*s%s", pl, proclist_rt[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
-        for (char *o : { own[0], own[1], own[2] }) {
-            if (!strcmp(o, proclist_rt[0].path) || proclist_n_rt >= 8) continue;
-            rt_entry &r = proclist_rt[proclist_n_rt++];
+        while (pl > 0 && rt_list[0].path[pl - 1] != '/') pl--;
+        snprintf(tmp->own[2], PATH_MAX, "%.*s%s", pl, rt_list[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
+        for (char *o : { tmp->own[0], tmp->own[1], tmp->own[2] }) {
+            if (!strcmp(o, rt_list[0].path) || rt_count >= 8) continue;
+            rt_entry &r = rt_list[rt_count++];
             snprintf(r.path, PATH_MAX, "%s", o);
             r.dev = (dev_t)-1; r.ino = (ino_t)-1;
         }
     }
-    if (tt_other_runtime_candidates(cand)) for (auto &c : cand) add(c, false);
+    if (tt_other_runtime_candidates(tmp->cand)) for (auto &c : tmp->cand) add(c, false);
+    free(tmp);
 }
 } // namespace
+
+void tt_runtime_exe_init(void) { pthread_once(&rt_once, rt_list_init); }
+
+int tt_pid_is_runtime_exe(pid_t pid, char *out_path)
+{
+    tt_runtime_exe_init();
+    if (out_path && !rt_count) return -1;
+    char proc_exe[48], local_path[PATH_MAX];
+    snprintf(proc_exe, sizeof proc_exe, "/proc/%d/exe", (int)pid);
+    struct stat st;
+    if (stat(proc_exe, &st) != 0) return -1;
+    for (int i = 0; i < rt_count; i++)
+        if (rt_list[i].dev == st.st_dev && rt_list[i].ino == st.st_ino) return 1;
+    char *dst = out_path ? out_path : local_path;
+    if (!tt_exe_link_path(proc_exe, dst)) return out_path ? -1 : 0;
+    for (int i = 0; i < rt_count; i++)
+        if (rt_list[i].path[0] && !strcmp(rt_list[i].path, dst)) return 1;
+    return 0;
+}
 
 /* the Windows-style path (Z:\...) of the executable of the host process that started this top-level process, or
  * NULL: never a Titania runtime binary (same-arch, cross-arch titania32/preloader, or unlinked/upgraded) */
 static WCHAR *host_parent_image(DWORD pid)
 {
-    pthread_once(&proclist_rt_once, proclist_rt_init);
-    if (!proclist_n_rt) return nullptr;
-    char proc_exe[64], target[PATH_MAX];
-    snprintf(proc_exe, sizeof proc_exe, "/proc/%u/exe", (unsigned)pid);
-    struct stat tgt_st;
-    if (stat(proc_exe, &tgt_st) != 0) return nullptr;
-    for (int i = 0; i < proclist_n_rt; i++)
-        if (proclist_rt[i].dev == tgt_st.st_dev && proclist_rt[i].ino == tgt_st.st_ino) return nullptr;
-    if (!tt_exe_link_path(proc_exe, target)) return nullptr;
-    for (int i = 0; i < proclist_n_rt; i++)
-        if (proclist_rt[i].path[0] && !strcmp(proclist_rt[i].path, target)) return nullptr;
+    char target[PATH_MAX];
+    if (tt_pid_is_runtime_exe((pid_t)pid, target) != 0) return nullptr;
     char *win = tt_unix_to_win(target);
     if (!win) return nullptr;
     WCHAR *w = tt_u2w(win, -1);

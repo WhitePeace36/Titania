@@ -3,6 +3,7 @@
  * runs on names the old file with the mark " (deleted)" behind it. */
 #include <limits.h>
 #include <string.h>
+#include <sys/types.h>
 #include <unistd.h>
 /* out: PATH_MAX bytes, the path without the mark; *replaced: the file that runs is no longer there (another one may be) */
 static inline bool tt_exe_link_path(const char *link, char *out, bool *replaced = nullptr)
@@ -24,3 +25,9 @@ static inline const char *tt_runtime_exec(char *buf)
     bool replaced;
     return tt_exe_link_path("/proc/self/exe", buf, &replaced) && !replaced ? buf : "/proc/self/exe";
 }
+/* Shared Titania runtime-executable allowlist (same arch, other arch, preloaders, and upgraded
+ * "(deleted)" paths), implemented in src/proclist.cpp (UNF-14). */
+void tt_runtime_exe_init(void);
+/* 1: /proc/<pid>/exe matches a Titania runtime; 0: readable and not ours (writes link path into
+ * out_path[PATH_MAX] if non-null); -1: stat failed (or readlink failed / empty list when out_path != NULL). */
+int tt_pid_is_runtime_exe(pid_t pid, char *out_path = nullptr);

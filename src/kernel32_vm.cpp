@@ -84,8 +84,16 @@ static inline void mem_lock_enter(void)
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
+static uint64_t *vm_gen_page;   /* atomic; bumped on every address-space change once a peer asks (tt_vm_gen_fd) */
+static int vm_gen_memfd = -1;
+static inline void vm_changed(void)
+{
+    if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE); __builtin_expect(g != nullptr, 0))
+        __atomic_add_fetch(g, 1, __ATOMIC_RELEASE);
+}
 static inline void mem_lock_release(void)
 {
+    vm_changed();
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock);
@@ -202,12 +210,6 @@ static void vm_busy_remove_locked(uintptr_t lo, uintptr_t hi)
     }
 }
 static int vm_guards;         /* atomic, stays set: PAGE_GUARD was used, the fault handlers ask tt_vm_fault */
-/* the VM generation other processes see (WriteProcessMemory's cache of our writable ranges, kernel32_ext.cpp): a shared
- * page (proc_page.h) counted from when a process first asks (tt_vm_gen_fd, through the broker), bumped after every change that may take
- * access away (VirtualFree, VirtualProtect, a commit over committed pages, an unmap) */
-static uint64_t *vm_gen_page;   /* atomic */
-static int vm_gen_memfd = -1;
-static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
 /* a thread, a heap and a write watch take some each; what is not used costs no memory (own_small_pages). (Bug: 8192, and VirtualQuery showed the
  * runtime's memory behind that as the program's.) shortcut: what comes after these is not hidden; a table that grows if a program has so many threads */
@@ -310,6 +312,7 @@ void tt_vm_hide_range(const void *base, size_t size)
         if (!hidden_publish_one_locked(l, { lo, hi }, true)) hidden_publish_locked();
     }
     pthread_mutex_unlock(&hidden_lock);
+    vm_changed();
 }
 void tt_vm_unhide_range(const void *base, size_t size)
 {
@@ -330,6 +333,7 @@ void tt_vm_unhide_range(const void *base, size_t size)
         if (!hidden_publish_one_locked(l, { lo, hi }, false)) hidden_publish_locked();
     }
     pthread_mutex_unlock(&hidden_lock);
+    vm_changed();
 }
 static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 {
@@ -3197,8 +3201,9 @@ static uintptr_t vm_start = 0x10000;                       /* where bottom-up pl
 #ifdef __x86_64__
 static uintptr_t vm_place_max = 0x7FFFFFFEFFFFull;
 static constexpr uintptr_t VM_BELOW_2G = 0x7FFEFFFF;
-/* For such a program, left out of the pools: where tt_vm_mmap_user puts TEBs, the PEB and the like, whose owners give them back with munmap */
-static constexpr uintptr_t VM_SMALL_LO = 0x70000000, VM_SMALL_HI = 0x7FFE0000;
+/* For such a program, left out of the pools: where tt_vm_mmap_user puts TEBs, the PEB and the like, whose owners give them back with munmap.
+ * Placed below 0x78000000 so [0x78000000, 0x7FFE0000) stays in vm_pool[] for MEM_TOP_DOWN and VirtualAlloc2(LowestStartingAddress=0x7F000000). */
+static constexpr uintptr_t VM_SMALL_LO = 0x68000000, VM_SMALL_HI = 0x78000000;
 #endif
 uint64_t tt_k32::vm_free_bytes;                             /* atomic: reserved and not allocated */
 bool tt_vm_low;                                            /* pools are in use: program memory lies below 8 TB */
@@ -3703,8 +3708,8 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
             }
         } else {
             uintptr_t max = tt_max_app_address();
-            if (!hi) hi = tt_vm_place_top();
-            else if (hi >= max) hi = lo ? max : tt_vm_place_top();
+            if (!hi || hi >= max) hi = tt_vm_place_top();
+            if (lo > hi || (lo && align > 0x10000 && (lo & (align - 1)))) { errno = EINVAL; return NULL; }
             if (!bounded && !top_down) a = vm_place(span, vm_start, hi, align, false, &fn);   /* below the start only when all above is taken */
             if (!a) a = vm_place(span, lo > 0x10000 ? lo : 0x10000, hi, align, top_down, &fn);
             if (!a) { errno = ENOMEM; return NULL; }
@@ -7491,6 +7496,58 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     }
     return sizeof *mbi;
 }
+/* Batched sequential VirtualQuery for cross-process TT_VM_QUERY (ANTI-13): fills up to max_n consecutive
+ * regions starting at addr, tagged with a consistent vm_gen snapshot (0 if vm_gen changed mid-walk or
+ * unavailable, in which case only entry 0 is returned). */
+uint32_t tt_virtual_query_batch(const void *addr, tt_vm_mbi *out, uint32_t max_n, uint32_t *priv_mask, uint64_t *gen_out, DWORD *err)
+{
+    if (!out || !max_n) { if (err) *err = ERROR_INVALID_PARAMETER; return 0; }
+    if (!__atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) tt_vm_gen_fd();
+    uint64_t *gp = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE);
+    uint64_t g0 = gp ? __atomic_load_n(gp, __ATOMIC_ACQUIRE) : 0;
+    MEMORY_BASIC_INFORMATION mb;
+    DWORD e0 = 0;
+    if (!tt_virtual_query(addr, &mb, sizeof mb, &e0)) {
+        if (err) *err = e0 ? e0 : ERROR_INVALID_PARAMETER;
+        return 0;
+    }
+    auto store_mbi = [](tt_vm_mbi &dst, const MEMORY_BASIC_INFORMATION &s) {
+        dst.base = (uintptr_t)s.BaseAddress;
+        dst.alloc_base = (uintptr_t)s.AllocationBase;
+        dst.size = s.RegionSize;
+        dst.alloc_prot = s.AllocationProtect;
+        dst.state = s.State;
+        dst.protect = s.Protect;
+        dst.type = s.Type;
+    };
+    store_mbi(out[0], mb);
+    uint32_t pmask = tt_vm_page_is_private(addr) ? 1u : 0u;
+    uint32_t n = 1;
+    if (g0 && max_n > 1) {
+        const uintptr_t max_addr = tt_max_app_address();
+        const bool has_rviews = __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) > 0;
+        while (n < max_n) {
+            uintptr_t b = (uintptr_t)mb.BaseAddress;
+            SIZE_T sz = mb.RegionSize;
+            if (!sz || sz > ~(uintptr_t)0 - b) break;
+            uintptr_t next = b + sz;
+            if (next > max_addr) break;
+            DWORD e2 = 0;
+            if (!tt_virtual_query((const void *)next, &mb, sizeof mb, &e2)) break;
+            if (has_rviews && mb.Type == 0x40000 /* MEM_MAPPED */) break;   /* external SEC_RESERVE commit may not bump our vm_gen */
+            store_mbi(out[n], mb);
+            if (n < 32 && tt_vm_page_is_private((const void *)next)) pmask |= 1u << n;
+            n++;
+        }
+        if (__atomic_load_n(gp, __ATOMIC_ACQUIRE) != g0) {
+            n = 1;
+            g0 = 0;
+        }
+    }
+    if (priv_mask) *priv_mask = pmask;
+    if (gen_out) *gen_out = g0;
+    return n;
+}
 /* Single-pass AVL walk + vm_region_gen-validated thread_local cache for the whole allocation
  * containing addr (NtQueryVirtualMemory cls=3/5/6 and hbroker TT_VM_REGION).
  * Returns: 1 = found, 0 = MEM_FREE (STATUS_INVALID_ADDRESS), -1 = invalid/out-of-range (STATUS_INVALID_PARAMETER). */
@@ -8101,9 +8158,12 @@ static __attribute__((noinline, cold)) void *mmap_below_2g(size_t size, int prot
 }
 void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off)
 {
+    void *p = MAP_FAILED;
     if (__builtin_expect(vm_place_max == VM_BELOW_2G, 0))
-        if (void *p = mmap_below_2g(size, prot, flags, fd, off); p != MAP_FAILED) return p;
-    return mmap(NULL, size, prot, flags, fd, off);
+        p = mmap_below_2g(size, prot, flags, fd, off);
+    if (p == MAP_FAILED) p = mmap(NULL, size, prot, flags, fd, off);
+    if (p != MAP_FAILED) vm_changed();
+    return p;
 }
 static bool beyond_user_space(const void *a) { return (uintptr_t)a > tt_max_app_address(); }   /* the host has nothing of the program's up there */
 /* the initial thread's stack grows on demand, and only into free address space: let it grow now */
@@ -8199,7 +8259,9 @@ void tt_address_space_init(const char *exe, char **argv)
     /* a free range, cut at the layout's borders: pool | KUSER_SHARED_DATA | pool | host | pool | beyond user space */
     auto gap = [&](uintptr_t a, uintptr_t e) {
         const struct { uintptr_t lo, hi; int kind; } part[] = {
-            { min_addr, below_2g ? VM_SMALL_LO : kuser, 1 }, { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, VM_HOST_LO, 1 }, { VM_HOST_HI, top, 1 }, { top, ~(uintptr_t)0, 0 } };
+            { min_addr, below_2g ? VM_SMALL_LO : kuser, 1 },
+            { below_2g ? VM_SMALL_HI : kuser, kuser, 1 },
+            { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, VM_HOST_LO, 1 }, { VM_HOST_HI, top, 1 }, { top, ~(uintptr_t)0, 0 } };
         for (auto &pt : part) {
             uintptr_t lo = a > pt.lo ? a : pt.lo, hi = e < pt.hi ? e : pt.hi;
             if (lo >= hi) continue;
@@ -8571,14 +8633,17 @@ static void seal_high_mapping(void *p, size_t map_len)
 }
 void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off)
 {
-    if (user_limit >= 0xFFFEFFFFu || !size)
-        return mmap(NULL, size, prot, flags, fd, off);
+    if (user_limit >= 0xFFFEFFFFu || !size) {
+        void *p = mmap(NULL, size, prot, flags, fd, off);
+        if (p != MAP_FAILED) vm_changed();
+        return p;
+    }
     size_t map_len = (size + 0xFFFu) & ~(size_t)0xFFFu;
     if (map_len < size) { errno = ENOMEM; return MAP_FAILED; }
     for (int attempt = 0; attempt < 16; attempt++) {
         void *p = mmap(NULL, size, prot, flags, fd, off);
         if (p == MAP_FAILED) return MAP_FAILED;
-        if (!beyond_limit(p, map_len)) return p;
+        if (!beyond_limit(p, map_len)) { vm_changed(); return p; }
         /* A host library or thread unmapped a hole above user_limit: seal this range in place (never
          * munmap it back into a hole), sweep all remaining high gaps, and retry. */
         seal_high_mapping(p, map_len);

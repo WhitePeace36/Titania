@@ -6055,6 +6055,12 @@ w(f"{root}/card0-HEADLESS-1/edid", bytes(e)); w(f"{root}/card0-HEADLESS-1/status
 w(f"{root}/card1-HEADLESS-1/edid", bytes(e)); w(f"{root}/card1-HEADLESS-1/status", "connected\n")
 PY
 env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$d" ../titania test_core_h7_cleanup_1440.exe tmr9 "$d"'
+if [ -e "$_other/tests/test_vm_hbroker_p2p3_1440.exe" ]; then
+    run "test_vm_hbroker_p2p3_1440 xthread (W19-189: cross-bitness CreateRemoteThread/Ex, NtCreateThreadEx, RtlCreateUserThread, GetThreadContext)" "TEST_VM_HBROKER_P2P3_1440 XTHREAD OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe xthread "Z:$PWD/$_other/tests/test_vm_hbroker_p2p3_1440.exe"
+fi
+run "test_vm_hbroker_p2p3_1440 nonlaa (W11-3g: non-LAA VirtualAlloc2 LowestStartingAddress stays below 2 GiB and boundary 0x7FFF0000)" "TEST_VM_HBROKER_P2P3_1440 NONLAA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe nonlaa
+run "test_vm_hbroker_p2p3_1440 vqbatch (ANTI-13: batched cross-process VirtualQueryEx coherence and RPC speedup)" "TEST_VM_HBROKER_P2P3_1440 VQBATCH OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe vqbatch
+run "test_vm_hbroker_p2p3_1440 turn (LPF-9: hbroker turn_enter/turn_leave waiter-gated condvar stress)" "TEST_VM_HBROKER_P2P3_1440 TURN OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe turn
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
