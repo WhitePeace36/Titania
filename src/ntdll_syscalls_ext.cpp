@@ -35,6 +35,7 @@
 #include "util/str_conv.h"
 #include "util/xattr_copy.h"
 #include "util/win_id.h"
+#include "util/nosuspend.h"
 #include "nt_due.h"
 #include "nt_internal.h"
 #include "nt_io.h"
@@ -44,6 +45,7 @@
 #include "etw_int.h"
 #include "codepage.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <deque>
@@ -66,6 +68,7 @@
 #include <new>
 #include "iocp_post.h"
 
+extern bool tt_wl_available(void);
 extern void tt_wl_idle_inhibit(bool on);
 extern void tt_portal_idle_inhibit(bool display, bool system);
 extern bool tt_privilege_enabled(DWORD luid);
@@ -2777,6 +2780,60 @@ static void exec_thread_end(void *val)
 }
 static void exec_key_init(void) { pthread_key_create(&exec_key, exec_thread_end); }
 
+/* A request without ES_CONTINUOUS resets the idle timers once (documented), and programs repeat it, some in every frame. The
+ * desktops have no call for that: awake for a minute from the last request, given back by a thread that lives as long. Within
+ * the first sixth of a minute further requests only read the clock. */
+static pthread_mutex_t pulse_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::atomic<uint64_t> pulse_renew[2];   /* system, display: a request before this tick (ms) changes nothing */
+static uint64_t pulse_end[2];                  /* 0: not held */
+static bool pulse_thread;
+static void *pulse_main(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-idle-hold");
+    for (;;) {
+        uint64_t next = UINT64_MAX;
+        {
+            tt::ScopedLock l(pulse_lock);
+            const uint64_t now = tt_tick_ms();
+            int off[2] = {};
+            for (int i = 0; i < 2; i++) {
+                if (pulse_end[i] && pulse_end[i] <= now) { off[i] = -1; pulse_end[i] = 0; pulse_renew[i].store(0, std::memory_order_relaxed); }
+                else if (pulse_end[i]) next = std::min(next, pulse_end[i] - now);
+            }
+            if (off[0] || off[1]) tt_power_hold(off[1], off[0]);
+            if (next == UINT64_MAX) { pulse_thread = false; return nullptr; }
+        }
+        struct timespec ts = { (time_t)(next / 1000), (long)(next % 1000) * 1000000 };
+        nanosleep(&ts, nullptr);   /* (interrupted: looks again) */
+    }
+}
+static __attribute__((noinline, cold)) void pulse_slow(ULONG bits, uint64_t now)
+{
+    /* TITANIA_TEST_IDLE_HOLD_DIV=N (with the test hooks): an Nth of the minute */
+    static const uint64_t minute = [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TITANIA_TEST_IDLE_HOLD_DIV");
+        const int n = h && h[0] == '1' && d ? atoi(d) : 1;
+        return (uint64_t)(60000 / (n > 0 ? n : 1));
+    }();
+    tt_wl_available();   /* (the first call connects: not inside the region) */
+    tt::NoSuspend region;
+    tt::ScopedLock l(pulse_lock);
+    if (!pulse_thread) {
+        pthread_t t; pthread_attr_t a;
+        pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
+        pulse_thread = pthread_create(&t, &a, pulse_main, nullptr) == 0;
+        pthread_attr_destroy(&a);
+        if (!pulse_thread) return;   /* nobody would give it back */
+    }
+    int on[2] = {};
+    for (int i = 0; i < 2; i++) if (bits & (1u << i)) {
+        on[i] = !pulse_end[i];
+        pulse_end[i] = now + minute;
+        pulse_renew[i].store(now + minute / 6, std::memory_order_relaxed);
+    }
+    if (on[0] || on[1]) tt_power_hold(on[1], on[0]);
+}
+
 static WINAPI NTSTATUS tt_NtSetThreadExecutionState(ULONG new_state, ULONG *old_state)
 {
     NTSTATUS st = 0;
@@ -2786,7 +2843,11 @@ static WINAPI NTSTATUS tt_NtSetThreadExecutionState(ULONG new_state, ULONG *old_
     if ((new_state & ~0x80000043u) || (new_state & 0x80000040u) == 0x40u) return ST_INVALID_PARAMETER;
     ULONG prev = tls_exec_state;
     memcpy(old_state, &prev, sizeof prev);
-    if (new_state & 0x80000000u) {   /* a one-shot request (no ES_CONTINUOUS) leaves the state alone */
+    if (!(new_state & 0x80000000u)) {   /* a request for once leaves the state alone */
+        const uint64_t now = tt_tick_ms();
+        for (int i = 0; i < 2; i++)
+            if ((new_state & (1u << i)) && now >= pulse_renew[i].load(std::memory_order_relaxed)) { pulse_slow(new_state, now); break; }
+    } else {
         tls_exec_state = new_state;
         bool was_sys = (prev & 1u) != 0, now_sys = (new_state & 1u) != 0;
         bool was_disp = (prev & 2u) != 0, now_disp = (new_state & 2u) != 0;

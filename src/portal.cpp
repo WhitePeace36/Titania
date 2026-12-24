@@ -273,6 +273,7 @@ static void dbus_load_once()
     sym(tt_dbus.new_signal, "dbus_message_new_signal"); sym(tt_dbus.new_method_return, "dbus_message_new_method_return");
     sym(tt_dbus.new_error, "dbus_message_new_error"); sym(tt_dbus.send, "dbus_connection_send"); sym(tt_dbus.flush, "dbus_connection_flush");
     sym(tt_dbus.is_method_call, "dbus_message_is_method_call"); sym(tt_dbus.get_member, "dbus_message_get_member");
+    sym(tt_dbus.get_sender, "dbus_message_get_sender");
     sym(tt_dbus.get_interface, "dbus_message_get_interface"); sym(tt_dbus.get_type, "dbus_message_get_type");
     sym(tt_dbus.get_reply_serial, "dbus_message_get_reply_serial"); sym(tt_dbus.validate_utf8, "dbus_validate_utf8");
     tt_dbus.ok = all;
@@ -625,117 +626,172 @@ void *gs_worker(void *)
     return nullptr;
 }
 
-/* ---- Idle / Sleep Inhibit worker ---- */
+/* ---- Idle / Sleep Inhibit worker ----
+ * A thread with a connection of its own while something keeps the PC awake and 10 s longer (programs that ask again and again).
+ * The bus starts the portal for the first request. Without one, or when it goes, the thread makes the request that is held as soon
+ * as its name has an owner again; without a bus it ends and a later request tries once more. What a process that ended still held,
+ * both services give back themselves: its connection is gone. */
 pthread_mutex_t inh_lock = PTHREAD_MUTEX_INITIALIZER;
 bool inh_want_disp = false, inh_want_sys = false, inh_started = false;
 int inh_wake_fd = -1;
-int inh_unavailable = 0;
+uint64_t inh_retry_100ns = 0;   /* no bus: not asked again before */
+constexpr char PORTAL_NAME[] = "org.freedesktop.portal.Desktop", SAVER_NAME[] = "org.freedesktop.ScreenSaver";
 
-void *inh_worker(void *)
-{
-    if (!tt_dbus_load()) { __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE); return nullptr; }
-    DBusError_ err;
-    dbus.error_init(&err);
-    DBusConnection *c = dbus.bus_get_private(TT_DBUS_SESSION, &err);
-    if (!c) { dbus.error_free(&err); __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE); return nullptr; }
-    dbus.set_exit_on_disconnect(c, 0);
-    bool use_portal = dbus_has_owner(c, "org.freedesktop.portal.Desktop");
-    bool use_ss = !use_portal && dbus_has_owner(c, "org.freedesktop.ScreenSaver");
-    if (!use_portal && !use_ss) {
-        dbus.connection_close(c); dbus.connection_unref(c);
-        __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE);
-        return nullptr;
+struct Inhibitor {
+    DBusConnection *c;
+    std::string holder, path;   /* the unique name of the service that holds, its Request object ("": the screen saver holds) */
+    uint32_t cookie = 0;
+    bool use_portal = true;     /* until it refuses or goes; again for a new request and when its name has a new owner */
+
+    void send_off(DBusMessage *m)
+    {
+        dbus.set_auto_start(m, 0);
+        dbus.send(c, m, nullptr);
+        dbus.message_unref(m);
+        dbus.flush(c);
     }
-
-    unsigned cur_flags = 0;
-    std::string req_path;
-    uint32_t ss_cookie = 0;
-
-    auto release_hold = [&]() {
-        if (!req_path.empty()) {
-            if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", req_path.c_str(), "org.freedesktop.portal.Request", "Close")) {
-                dbus.send(c, m, nullptr);
-                dbus.message_unref(m);
-                dbus.flush(c);
-            }
-            req_path.clear();
-        }
-        if (ss_cookie) {
-            if (DBusMessage *m = dbus.new_method_call("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "UnInhibit")) {
+    void release()
+    {
+        if (!path.empty()) {
+            if (DBusMessage *m = dbus.new_method_call(PORTAL_NAME, path.c_str(), "org.freedesktop.portal.Request", "Close")) send_off(m);
+        } else if (!holder.empty()) {
+            if (DBusMessage *m = dbus.new_method_call(SAVER_NAME, "/org/freedesktop/ScreenSaver", SAVER_NAME, "UnInhibit")) {
                 DBusMessageIter_ it;
                 dbus.iter_init_append(m, &it);
-                dbus.iter_append_basic(&it, T_UINT32, &ss_cookie);
-                dbus.send(c, m, nullptr);
-                dbus.message_unref(m);
-                dbus.flush(c);
+                dbus.iter_append_basic(&it, T_UINT32, &cookie);
+                send_off(m);
             }
-            ss_cookie = 0;
         }
-    };
-
-    for (;;) {
-        if (!dbus.connection_get_is_connected(c)) break;
-        pthread_mutex_lock(&inh_lock);
-        bool wd = inh_want_disp, ws = inh_want_sys;
-        pthread_mutex_unlock(&inh_lock);
-        unsigned flags = (ws ? 4u /* Suspend */ : 0u) | (wd ? 8u /* Idle */ : 0u);
-        if (flags != cur_flags) {
-            release_hold();
-            if (flags && use_portal) {
-                if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Inhibit", "Inhibit")) {
-                    DBusMessageIter_ it, arr;
-                    dbus.iter_init_append(m, &it);
-                    tt_dbus_append_str(&it, "");
-                    dbus.iter_append_basic(&it, T_UINT32, &flags);
-                    dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
-                    Dict d{ &arr, {}, {} };
-                    d.str("reason", "Windows application active");
-                    dbus.iter_close_container(&it, &arr);
-                    DBusMessage *r = dbus.send_with_reply_and_block(c, m, 1000, &err);
-                    dbus.message_unref(m);
-                    if (dbus.error_is_set(&err)) {
-                        dbus.error_free(&err);
-                        use_portal = false;
-                        use_ss = dbus_has_owner(c, "org.freedesktop.ScreenSaver");
-                    }
-                    if (r) {
-                        DBusMessageIter_ ri;
-                        const char *p = nullptr;
-                        if (dbus.iter_init(r, &ri) && dbus.iter_get_arg_type(&ri) == 'o') {
-                            dbus.iter_get_basic(&ri, &p);
-                            if (p && *p) req_path = p;
-                        }
-                        dbus.message_unref(r);
-                    }
-                }
-            }
-            if (wd && !use_portal && use_ss && req_path.empty()) {
-                if (DBusMessage *m = dbus.new_method_call("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "Inhibit")) {
-                    DBusMessageIter_ it;
-                    dbus.iter_init_append(m, &it);
-                    tt_dbus_append_str(&it, "Titania");
-                    tt_dbus_append_str(&it, "Windows application active");
-                    DBusMessage *r = dbus.send_with_reply_and_block(c, m, 1000, &err);
-                    dbus.message_unref(m);
-                    if (dbus.error_is_set(&err)) { dbus.error_free(&err); use_ss = false; }
-                    if (r) {
-                        DBusMessageIter_ ri;
-                        if (dbus.iter_init(r, &ri) && dbus.iter_get_arg_type(&ri) == T_UINT32)
-                            dbus.iter_get_basic(&ri, &ss_cookie);
-                        dbus.message_unref(r);
-                    }
-                }
-            }
-            cur_flags = flags;
-            if (!use_portal && !use_ss) { __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE); break; }
-        }
-        struct pollfd pfd = { inh_wake_fd, POLLIN, 0 };
-        if (tt_poll_eintr(&pfd, 1, -1) < 0) break;
-        if (pfd.revents & POLLIN) { uint64_t v; (void)read(inh_wake_fd, &v, sizeof v); }
+        forget();
     }
-    release_hold();
-    dbus.connection_close(c);
-    dbus.connection_unref(c);
+    void forget() { holder.clear(); path.clear(); }
+    /* the answer's only argument, of `type` */
+    bool call(DBusMessage *m, int timeout_ms, int type, void *out, DBusMessage **reply)
+    {
+        DBusError_ err;
+        dbus.error_init(&err);
+        *reply = dbus.send_with_reply_and_block(c, m, timeout_ms, &err);
+        dbus.message_unref(m);
+        if (dbus.error_is_set(&err)) { TT_TRACE("inhibit: %s\n", err.message ? err.message : "?"); dbus.error_free(&err); }
+        DBusMessageIter_ it;
+        if (!*reply || !dbus.iter_init(*reply, &it) || dbus.iter_get_arg_type(&it) != type) return false;
+        dbus.iter_get_basic(&it, out);
+        const char *who = dbus.get_sender(*reply);
+        holder = who ? who : "?";
+        return true;
+    }
+    void inhibit(uint32_t flags)
+    {
+        DBusMessage *r = nullptr;
+        if (use_portal) {
+            const char *p = nullptr;
+            use_portal = false;
+            if (DBusMessage *m = dbus.new_method_call(PORTAL_NAME, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Inhibit", "Inhibit")) {
+                DBusMessageIter_ it, arr;
+                dbus.iter_init_append(m, &it);
+                tt_dbus_append_str(&it, "");
+                dbus.iter_append_basic(&it, T_UINT32, &flags);
+                dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
+                Dict d{ &arr, {}, {} };
+                d.str("reason", "Windows application active");
+                dbus.iter_close_container(&it, &arr);
+                /* (the bus may have to start it: libdbus' own limit, 25 s) */
+                if (call(m, -1, 'o', &p, &r)) { path = p; use_portal = true; }
+                if (r) dbus.message_unref(r);
+            }
+        }
+        if (use_portal || !(flags & 8u)) return;
+        if (DBusMessage *m = dbus.new_method_call(SAVER_NAME, "/org/freedesktop/ScreenSaver", SAVER_NAME, "Inhibit")) {
+            DBusMessageIter_ it;
+            dbus.set_auto_start(m, 0);
+            dbus.iter_init_append(m, &it);
+            tt_dbus_append_str(&it, "Titania");
+            tt_dbus_append_str(&it, "Windows application active");
+            call(m, 1000, T_UINT32, &cookie, &r);
+            if (r) dbus.message_unref(r);
+        }
+    }
+    /* NameOwnerChanged (name, old owner, new owner); true: what is wanted is not held and there is somebody to ask */
+    bool owner_changed(DBusMessage *m)
+    {
+        const char *v[3] = {};
+        DBusMessageIter_ it;
+        if (!dbus.iter_init(m, &it)) return false;
+        for (int i = 0; i < 3; i++, dbus.iter_next(&it)) {
+            if (dbus.iter_get_arg_type(&it) != T_STRING) return false;
+            dbus.iter_get_basic(&it, &v[i]);
+        }
+        const bool lost = *v[1] && holder == v[1];
+        if (lost) { forget(); use_portal = false; }   /* (not started again from here: it may have crashed at the request) */
+        const bool here = *v[2] && dbus_has_owner(c, v[0]);   /* (the signals of one that crashes at each request come late) */
+        if (here && !strcmp(v[0], PORTAL_NAME)) use_portal = true;
+        return (here || lost) && holder.empty();
+    }
+};
+
+/* until the bus goes (true) or nothing was wanted for 10 s (false, inh_started is off) */
+bool inh_serve(DBusConnection *c)
+{
+    int bus_fd = -1;
+    for (const char *name : { PORTAL_NAME, SAVER_NAME }) {
+        const std::string rule = std::string("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='") + name + "'";
+        DBusError_ err;
+        dbus.error_init(&err);
+        dbus.bus_add_match(c, rule.c_str(), &err);
+        if (dbus.error_is_set(&err)) dbus.error_free(&err);
+    }
+    if (!dbus.get_unix_fd(c, &bus_fd)) return true;
+    Inhibitor inh{ c, {}, {} };
+    uint32_t cur = 0, wanted = 0;
+    for (;;) {
+        const bool up = dbus.read_write(c, 0);
+        while (DBusMessage *m = dbus.pop_message(c)) {
+            if (dbus.is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged") && inh.owner_changed(m)) cur = 0;
+            dbus.message_unref(m);
+        }
+        if (!up) return true;
+        pthread_mutex_lock(&inh_lock);
+        const uint32_t flags = (inh_want_sys ? 4u /* Suspend */ : 0u) | (inh_want_disp ? 8u /* Idle */ : 0u);
+        pthread_mutex_unlock(&inh_lock);
+        if (flags && !wanted) inh.use_portal = true;   /* a new request tries, and starts, the portal again */
+        wanted = flags;
+        if (flags != cur) {
+            inh.release();
+            if (flags) inh.inhibit(flags);
+            cur = flags;
+            continue;   /* (signals that came during the calls are in libdbus, not in the socket) */
+        }
+        struct pollfd pfd[2] = { { bus_fd, POLLIN, 0 }, { inh_wake_fd, POLLIN, 0 } };
+        const int n = tt_poll_eintr(pfd, 2, cur ? -1 : 10000);
+        if (n < 0) return true;
+        if (pfd[1].revents & POLLIN) { uint64_t v; (void)read(inh_wake_fd, &v, sizeof v); }
+        if (n == 0) {
+            pthread_mutex_lock(&inh_lock);
+            const bool idle = !inh_want_disp && !inh_want_sys;
+            if (idle) inh_started = false;
+            pthread_mutex_unlock(&inh_lock);
+            if (idle) return false;
+        }
+    }
+}
+void *inh_worker(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-inhibit");
+    while (tt_dbus_load()) {
+        DBusError_ err;
+        dbus.error_init(&err);
+        DBusConnection *c = dbus.bus_get_private(TT_DBUS_SESSION, &err);
+        if (!c) { dbus.error_free(&err); break; }
+        dbus.set_exit_on_disconnect(c, 0);
+        const bool again = inh_serve(c);   /* the bus was restarted: once more, for what is held */
+        dbus.connection_close(c);
+        dbus.connection_unref(c);
+        if (!again) return nullptr;
+    }
+    pthread_mutex_lock(&inh_lock);
+    inh_retry_100ns = tt_monotonic_100ns() + 50000000;
+    inh_started = false;
+    pthread_mutex_unlock(&inh_lock);
     return nullptr;
 }
 
@@ -768,18 +824,17 @@ void tt_portal_shortcuts_sync(uint64_t gen, const std::vector<tt_portal_shortcut
 
 void tt_portal_idle_inhibit(bool display, bool system)
 {
-    if (__atomic_load_n(&inh_unavailable, __ATOMIC_ACQUIRE) || !dbus_desktop_ready()) return;
+    if (!dbus_desktop_ready()) return;
     pthread_mutex_lock(&inh_lock);
     inh_want_disp = display;
     inh_want_sys = system;
     if (!inh_started) {
-        if (!display && !system) { pthread_mutex_unlock(&inh_lock); return; }
-        inh_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if ((!display && !system) || tt_monotonic_100ns() < inh_retry_100ns) { pthread_mutex_unlock(&inh_lock); return; }
+        if (inh_wake_fd < 0) inh_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (inh_wake_fd >= 0) {
             pthread_t t; pthread_attr_t a;
             pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-            if (pthread_create(&t, &a, inh_worker, nullptr) == 0) inh_started = true;
-            else { close(inh_wake_fd); inh_wake_fd = -1; }
+            inh_started = pthread_create(&t, &a, inh_worker, nullptr) == 0;
             pthread_attr_destroy(&a);
         }
     }
