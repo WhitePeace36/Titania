@@ -4741,15 +4741,19 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     }
     const bool gamma_takes = vk_gamma_takes(ci), gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) && gamma_takes;
     bool gamma = false;
-    if (gamma_on && slot && wsi_gamma_possible(dev, ci)) {
-        if (pass_ci == ci) local_ci = *ci;
-        local_ci.imageUsage |= VK_GAMMA_USAGE;
-        pass_ci = &local_ci;
-        gamma = true;
+    if (gamma_on && slot) {
+        vk_nosuspend ns;
+        if (wsi_gamma_possible(dev, ci)) {
+            if (pass_ci == ci) local_ci = *ci;
+            local_ci.imageUsage |= VK_GAMMA_USAGE;
+            pass_ci = &local_ci;
+            gamma = true;
+        }
     }
     VkResult r;
     { vk_nosuspend ns; r = real_cs(dev, pass_ci, NULL, out); }
-    vk_gamma *ramp = gamma && r == VK_SUCCESS ? wsi_gamma_new(dev, pass_ci, *out) : NULL;
+    vk_gamma *ramp = NULL;
+    if (gamma && r == VK_SUCCESS) { vk_nosuspend ns; ramp = wsi_gamma_new(dev, pass_ci, *out); }
     if (slot) {
         tt::ScopedLock l(wsi_lock);
         slot->gamma = ramp;
@@ -6617,16 +6621,20 @@ static __attribute__((noinline, cold)) VkResult wsi_gamma_present(VkQueue q, con
     VkPresentInfoKHR p = pi;
     if (n) { p.pSwapchains = scs; p.pImageIndices = idx; }
     if (pi.waitSemaphoreCount) p.pWaitSemaphores = waits;
+    wsi_present_guard present_guard;
     uint64_t renew = 0;
     uint32_t ndone = 0;
     for (uint32_t i = 0; i < n; i++) {
         vk_gamma *g = NULL;
         {
             tt::ScopedLock l(wsi_lock);
-            for (const auto &c : wsi_chains) if (c.sc == scs[i]) { g = c.gamma; if (!g && !c.gamma_no) renew |= 1ull << i; break; }
+            for (const auto &c : wsi_chains) if (c.sc == scs[i]) { g = c.gamma; if (g) vk_gamma_ref(g); else if (!c.gamma_no) renew |= 1ull << i; break; }
         }
-        vk_nosuspend ns;   /* the first one takes the program's semaphores: what is submitted later comes after them too */
-        if (g && vk_gamma_draw(g, q, idx[i], ndone ? 0 : pi.waitSemaphoreCount, waits, &done[ndone])) ndone++;
+        if (g) {
+            vk_nosuspend ns;   /* the first one takes the program's semaphores: what is submitted later comes after them too */
+            if (vk_gamma_draw(g, q, idx[i], ndone ? 0 : pi.waitSemaphoreCount, waits, &done[ndone])) ndone++;
+            vk_gamma_unref(g);
+        }
     }
     if (ndone) { p.waitSemaphoreCount = ndone; p.pWaitSemaphores = done; }
     VkResult r = wsi_queue_present(q, &p, p);

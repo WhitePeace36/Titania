@@ -16,4 +16,7 @@ vk_gamma *vk_gamma_new(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa, const VkPhysi
                        const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc);
 /* the image through the ramp of now, after `waits`; *done is what its present waits for. false: nothing was submitted */
 bool vk_gamma_draw(vk_gamma *g, VkQueue q, uint32_t image, uint32_t nwaits, const VkSemaphore *waits, VkSemaphore *done);
+void vk_gamma_ref(vk_gamma *g);
+void vk_gamma_unref(vk_gamma *g);
+/* retires GPU objects synchronously under lock, then drops the caller's ref */
 void vk_gamma_free(vk_gamma *g);

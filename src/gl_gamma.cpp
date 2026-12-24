@@ -14,7 +14,7 @@
     X(UseProgram) X(GetUniformLocation) X(Uniform1i) X(ActiveTexture) \
     X(GenTextures) X(BindTexture) X(TexParameteri) X(TexImage2D) X(TexSubImage2D) X(DeleteTextures) \
     X(GenFramebuffers) X(BindFramebuffer) X(FramebufferTexture2D) X(CheckFramebufferStatus) \
-    X(BlitFramebuffer) X(DeleteFramebuffers) X(Disable) X(Viewport) X(DrawArrays) X(PixelStorei)
+    X(BlitFramebuffer) X(DeleteFramebuffers) X(Disable) X(Viewport) X(DrawArrays) X(PixelStorei) X(GetError)
 
 struct gl_gamma {
     bool ready = false, broken = false;
@@ -106,11 +106,13 @@ void tt_gl_gamma_draw(gl_gamma **gp, void *(*get_proc)(const char *), int w, int
         if (!g->ready) { g->broken = true; tt_log("opengl: no gamma ramp on this surface\n"); return; }
     }
     if (w != g->w || h != g->h) {
+        for (int n = 0; n < 16 && g->GetError() != GL_NO_ERROR; n++) {}
         g->ActiveTexture(GL_TEXTURE0); g->BindTexture(GL_TEXTURE_2D, g->pic);
         g->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        const GLenum err = g->GetError();
         g->BindFramebuffer(GL_DRAW_FRAMEBUFFER, g->fbo);
         g->FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->pic, 0);
-        const bool ok = g->CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        const bool ok = err == GL_NO_ERROR && g->CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         g->BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         if (!ok) { g->w = g->h = 0; return; }
         g->Viewport(0, 0, w, h);

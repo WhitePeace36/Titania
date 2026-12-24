@@ -303,6 +303,15 @@ static void shows(int line, VkFormat fmt, VkColorSpaceKHR space, DWORD want, VkR
     DWORD p = left(&A, fmt);
     if (!near_to(p, want)) { printf("FAIL line %d: format %d space %d: %06lx, not %06lx\n", line, fmt, space, p, (DWORD)want); fails++; }
 }
+struct vk_kill_ctx { HWND w; HANDLE go; };
+static DWORD WINAPI vk_destroy_killer(void *p)
+{
+    struct vk_kill_ctx *c = p;
+    WaitForSingleObject(c->go, 2000);
+    Sleep(10);
+    DestroyWindow(c->w);
+    return 0;
+}
 static int test_vk(int still)
 {
     if (!device()) return 0;
@@ -351,6 +360,42 @@ static int test_vk(int still)
     new_chain(&B, want[0], sdr);
     for (uint32_t i = 0; i < 2 * max(A.n, B.n) && !fails; i++) CHECK(frame(&A, &B, want[0], res) == VK_SUCCESS && res[0] == VK_SUCCESS && res[1] == VK_SUCCESS);
     if (!fails) { DWORD a = left(&A, want[0]), b = left(&B, want[0]); if (!near_to(a, FIRST) || !near_to(b, FIRST)) { printf("FAIL line %d: %06lx %06lx\n", __LINE__, a, b); fails++; } }
+    /* Finding 1 stress: concurrent DestroyWindow while presenting with gamma active */
+    {
+        struct chain C = {};
+        C.win = window(0, 160, 120);
+        pump(50);
+        surface_of(&C);
+        D(CreateSemaphore);
+        VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        for (int i = 0; i < 8; i++) VK(CreateSemaphore(dev, &si, NULL, &C.drawn[i]));
+        new_chain(&C, want[0], sdr);
+        struct vk_kill_ctx ctx = { C.win, CreateEventW(NULL, TRUE, FALSE, NULL) };
+        HANDLE th = CreateThread(NULL, 0, vk_destroy_killer, &ctx, 0, NULL);
+        SetEvent(ctx.go);
+        for (int i = 0; i < 30; i++) {
+            D(AcquireNextImageKHR); D(WaitForFences); D(ResetFences); D(BeginCommandBuffer); D(CmdClearColorImage); D(QueuePresentKHR);
+            uint32_t idx = 0;
+            VkResult ar = AcquireNextImageKHR(dev, C.sc, 200000000ull, VK_NULL_HANDLE, fence, &idx);
+            if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) break;
+            WaitForFences(dev, 1, &fence, VK_TRUE, 1000000000ull); ResetFences(dev, 1, &fence);
+            VkClearColorValue v = { { linear(SHOWN >> 16, want[0]), linear(SHOWN >> 8 & 255, want[0]), linear(SHOWN & 255, want[0]), 1 } };
+            VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            BeginCommandBuffer(cb, &once);
+            barrier(C.imgs[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            CmdClearColorImage(cb, C.imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
+            barrier(C.imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            run_cb(C.drawn[idx]);
+            VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &C.drawn[idx], 1, &C.sc, &idx, NULL };
+            VkResult pr = QueuePresentKHR(queue, &pi);
+            if (pr < 0) break;
+        }
+        WaitForSingleObject(th, 5000); CloseHandle(th); CloseHandle(ctx.go);
+        D(DeviceWaitIdle); D(DestroySwapchainKHR); I(DestroySurfaceKHR);
+        DeviceWaitIdle(dev);
+        DestroySwapchainKHR(dev, C.sc, NULL);
+        DestroySurfaceKHR(inst, C.surface, NULL);
+    }
     D(DestroySwapchainKHR); D(DeviceWaitIdle);
     DeviceWaitIdle(dev);
     DestroySwapchainKHR(dev, A.sc, NULL); DestroySwapchainKHR(dev, B.sc, NULL);
@@ -491,6 +536,32 @@ static int test_gl(void)
     wglDeleteContext(rc);
     ReleaseDC(w, gl_dc);
     DestroyWindow(w);
+    /* Finding 2: single-buffered GL window with gamma on must preserve un-ramped guest pixels across glFlush() */
+    HWND sw = window(0, 160, 120);
+    HDC sdc = GetDC(sw);
+    PIXELFORMATDESCRIPTOR spfd = { sizeof spfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, 32 };
+    int sfmt = ChoosePixelFormat(sdc, &spfd);
+    CHECK(sfmt && SetPixelFormat(sdc, sfmt, &spfd));
+    HGLRC src = wglCreateContext(sdc);
+    CHECK(src && wglMakeCurrent(sdc, src));
+    if (src) {
+        glClearColor((SHOWN >> 16) / 255.0f, (SHOWN >> 8 & 255) / 255.0f, (SHOWN & 255) / 255.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glFlush();
+        pump(50);
+        CHECK(set_ramp(FIRST));
+        glFlush(); glFinish();
+        glFlush(); glFinish();
+        unsigned char px[4] = {};
+        glReadPixels(50, 50, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        DWORD got = (DWORD)px[0] << 16 | (DWORD)px[1] << 8 | (DWORD)px[2];
+        if (!near_to(got, SHOWN)) { printf("FAIL single-buf glReadPixels %06lx, not %06lx\n", got, (DWORD)SHOWN); fails++; }
+        CHECK(set_ramp(SHOWN));
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(src);
+    }
+    ReleaseDC(sw, sdc);
+    DestroyWindow(sw);
     return 1;
 }
 

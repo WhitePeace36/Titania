@@ -20,6 +20,9 @@ struct gamma_image {
     unsigned ramp;           /* the number of the ramp in its table */
 };
 struct vk_gamma {
+    int refs = 1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool dead = false;
     VkDevice dev; PFN_vkGetDeviceProcAddr gdpa; VkPhysicalDeviceMemoryProperties mem; std::vector<vk_queue_family> families;
     VkSwapchainKHR sc; VkFormat format; VkExtent2D extent;
     VkQueue queue; uint32_t family;
@@ -182,7 +185,8 @@ static bool make(vk_gamma *g, VkQueue q)
 }
 bool vk_gamma_draw(vk_gamma *g, VkQueue q, uint32_t image, uint32_t nwaits, const VkSemaphore *waits, VkSemaphore *done)
 {
-    if (g->broken) return false;
+    tt::ScopedLock l(g->mu);
+    if (g->dead || g->broken) return false;
     if (!g->ready) {
         g->ready = make(g, q);
         if (!g->ready) {
@@ -215,9 +219,21 @@ bool vk_gamma_draw(vk_gamma *g, VkQueue q, uint32_t image, uint32_t nwaits, cons
     *done = m.done;
     return true;
 }
+void vk_gamma_ref(vk_gamma *g) { if (g) __atomic_add_fetch(&g->refs, 1, __ATOMIC_RELAXED); }
+void vk_gamma_unref(vk_gamma *g)
+{
+    if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_mutex_destroy(&g->mu);
+        delete g;
+    }
+}
 void vk_gamma_free(vk_gamma *g)
 {
     if (!g) return;
-    vk_gamma_release_gpu(g);
-    delete g;
+    {
+        tt::ScopedLock l(g->mu);
+        g->dead = true;
+        vk_gamma_release_gpu(g);
+    }
+    vk_gamma_unref(g);
 }
