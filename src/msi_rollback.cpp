@@ -487,10 +487,8 @@ static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &pay
 void rb_note_registered(Journal *j)
 {
     if (!j) j = journal;
-    if (!j) return;
-    Journal *o = outermost(j);
-    if (o->lock < 0) return;
-    int fd = openat(o->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (!j || j->parent || j->lock < 0) return;
+    int fd = openat(j->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) close(fd);
 }
 
@@ -586,19 +584,27 @@ struct MuReader {
         pos += sz;
         return true;
     }
-    bool tree(RegTree &t, int depth = 0) {
-        if (depth > 512) return false;
+    bool tree(RegTree &t, size_t &budget, int depth = 0) {
+        if (depth > 512 || !budget) return false;
+        budget--;
         uint8_t lnk = 0; uint32_t nv = 0, ns = 0;
-        if (!u8(lnk) || !u32(nv) || nv > 65536) return false;
+        if (!u8(lnk) || !u32(nv) || nv > 65536 || nv > (n - pos) / 12 || nv > budget) return false;
         t.link = lnk != 0;
-        t.values.resize(nv);
+        t.values.clear();
         for (uint32_t i = 0; i < nv; i++) {
-            if (!u16s(t.values[i].name) || !u32(t.values[i].type) || !bytes(t.values[i].data)) return false;
+            if (!budget) return false;
+            budget--;
+            RegValue v;
+            if (!u16s(v.name) || !u32(v.type) || !bytes(v.data)) return false;
+            t.values.push_back(std::move(v));
         }
-        if (!u32(ns) || ns > 65536) return false;
-        t.subkeys.resize(ns);
+        if (!u32(ns) || ns > 65536 || ns > (n - pos) / 13 || ns > budget) return false;
+        t.subkeys.clear();
         for (uint32_t i = 0; i < ns; i++) {
-            if (!u16s(t.subkeys[i].first) || !tree(t.subkeys[i].second, depth + 1)) return false;
+            ustr sub;
+            RegTree child;
+            if (!u16s(sub) || !tree(child, budget, depth + 1)) return false;
+            t.subkeys.emplace_back(std::move(sub), std::move(child));
         }
         return true;
     }
@@ -687,7 +693,8 @@ static void replay_meta_undo(int dir_fd)
         }
         case MU_REG_TREE: {
             uint32_t r = 0, view = 0, mw = 0; ustr key; RegTree t; HKEY_ root = nullptr;
-            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u16s(key) && rd.tree(t) && valid_predef_root(r, root)) {
+            size_t budget = 65536;
+            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u16s(key) && rd.tree(t, budget) && valid_predef_root(r, root)) {
                 MachineWrites w((int)mw);
                 reg_delete_tree(root, key, view);
                 write_tree(root, key, t, view);
@@ -734,13 +741,18 @@ static void replay_meta_undo(int dir_fd)
                       rd.u16s(cmd) && rd.u16s(group) && rd.u16s(deps) && rd.u16s(user) &&
                       rd.u16s(display) && rd.u16s(desc) && rd.u8(mask);
             for (int i = 0; ok && i < 8; i++) ok = rd.u32(dw[i]);
-            ok = ok && rd.u32(reset) && rd.u16s(reboot) && rd.u16s(command) && rd.u32(nact) && nact <= 1024;
+            ok = ok && rd.u32(reset) && rd.u16s(reboot) && rd.u16s(command) && rd.u32(nact) && nact <= 1024 && nact <= (rd.n - rd.pos) / 4;
             if (ok) {
-                actions.resize(nact);
-                for (uint32_t i = 0; ok && i < nact; i++) ok = rd.u32(actions[i]);
+                for (uint32_t i = 0; ok && i < nact; i++) {
+                    uint32_t a = 0;
+                    ok = rd.u32(a);
+                    if (ok) actions.push_back(a);
+                }
                 ok = ok && rd.u16s(privs) && rd.bytes(sd);
             }
             if (ok) {
+                if (deps.empty() || deps.back() != u'\0') deps.push_back(u'\0');
+                if (privs.empty() || privs.back() != u'\0') privs.push_back(u'\0');
                 HANDLE scm = api<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 0xF003Fu);
                 if (scm) {
                     const WCHAR *g = wc(group), *u = user.empty() ? nullptr : wc(user), *dn = display.empty() ? nullptr : wc(display);
@@ -779,6 +791,10 @@ static void replay_meta_undo(int dir_fd)
             if (rd.u16s(lnk) && rd.bytes(data)) {
                 std::string u = unix_path(lnk);
                 if (!u.empty()) {
+                    for (size_t sl = u.find('/', 1); sl != std::string::npos; sl = u.find('/', sl + 1)) {
+                        std::string dir = u.substr(0, sl);
+                        mkdir(dir.c_str(), 0755);
+                    }
                     std::string tmp = u + ".tt-sc-rb";
                     unlink(tmp.c_str());
                     int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
@@ -799,9 +815,9 @@ static void replay_meta_undo(int dir_fd)
 
 /* ------------------------------------------------------------------ an installation that died */
 
-/* Its process is gone (fd, its folder, was locked by it and is ours now). None of its files is touched: what it did to the registry stays,
- * and old files beside that are neither the old state nor the new one. What it saved is kept in Config.Msi itself, with the list beside it.
- * shortcut: nothing is undone, until files, registry, services and shortcuts of such an installation are undone together (IND-1) */
+/* Its process is gone (fd, its folder, was locked by it and is ours now). If it died before committing or registering
+ * its product, replay_meta_undo() undoes its registry, service, and shortcut changes; saved file backups are kept in
+ * Config.Msi itself, with the list beside it. */
 static void keep_backups(int fd, const std::string &dir)
 {
     struct stat st;

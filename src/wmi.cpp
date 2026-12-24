@@ -850,7 +850,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         struct timespec now = {};
         clock_gettime(CLOCK_REALTIME, &now);
         add_s(o, "LocalDateTime", cim_time_local((long long)now.tv_sec, now.tv_nsec / 1000), CIM_DATETIME);
-        { time_t t = now.tv_sec; struct tm tm = {}; add_i(o, "CurrentTimeZone", localtime_r(&t, &tm) ? tm.tm_gmtoff / 60 : 0, CIM_SINT16); }
+        add_i(o, "CurrentTimeZone", tt_local_offset((int64_t)now.tv_sec) / 60, CIM_SINT16);
         add_i(o, "NumberOfProcesses", (long long)tt_visible_pids().size());
         add_i(o, "MaxNumberOfProcesses", 0xFFFFFFFFll);
         add_i(o, "NumberOfUsers", 1);
@@ -1390,20 +1390,26 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Status", "OK");
         out.push_back(o);
     } else if (ieq(cls, "Win32_LocalTime")) {
-        time_t now = time(nullptr);
-        struct tm tm = {};
-        localtime_r(&now, &tm);
+        struct timespec ts = {};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        int64_t now = (int64_t)ts.tv_sec;
+        int64_t lsec = now + (int64_t)tt_local_offset(now);
+        int64_t days = lsec >= 0 ? lsec / 86400LL : (lsec - 86399LL) / 86400LL;
+        int64_t sod = lsec - days * 86400LL;
+        int64_t y = 1970; int m = 1, d = 1;
+        tt_civil_from_days(days, &y, &m, &d);
+        int wday = (int)((days % 7 + 11) % 7);
         object o; o.cls = "Win32_LocalTime";
-        add_i(o, "Day", tm.tm_mday, CIM_UINT32);
-        add_i(o, "DayOfWeek", tm.tm_wday, CIM_UINT32);
-        add_i(o, "Hour", tm.tm_hour, CIM_UINT32);
+        add_i(o, "Day", d, CIM_UINT32);
+        add_i(o, "DayOfWeek", wday, CIM_UINT32);
+        add_i(o, "Hour", (int)(sod / 3600LL), CIM_UINT32);
         add_i(o, "Milliseconds", 0, CIM_UINT32);
-        add_i(o, "Minute", tm.tm_min, CIM_UINT32);
-        add_i(o, "Month", tm.tm_mon + 1, CIM_UINT32);
-        add_i(o, "Quarter", tm.tm_mon / 3 + 1, CIM_UINT32);
-        add_i(o, "Second", tm.tm_sec, CIM_UINT32);
-        add_i(o, "WeekInMonth", (tm.tm_mday - 1) / 7 + 1, CIM_UINT32);
-        add_i(o, "Year", tm.tm_year + 1900, CIM_UINT32);
+        add_i(o, "Minute", (int)((sod % 3600LL) / 60LL), CIM_UINT32);
+        add_i(o, "Month", m, CIM_UINT32);
+        add_i(o, "Quarter", (m - 1) / 3 + 1, CIM_UINT32);
+        add_i(o, "Second", (int)(sod % 60LL), CIM_UINT32);
+        add_i(o, "WeekInMonth", (d - 1) / 7 + 1, CIM_UINT32);
+        add_i(o, "Year", (int)y, CIM_UINT32);
         out.push_back(o);
     } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_SystemDriver")) {
         const bool is_driver = ieq(cls, "Win32_SystemDriver");
@@ -2758,20 +2764,32 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         if (!(v->vt & VT_ARRAY) || !v->parray) return done(false);
         SAFEARRAY *sa = v->parray;
         typedef UINT (WINAPI *dim_t)(SAFEARRAY *);
+        typedef UINT (WINAPI *esz_t)(SAFEARRAY *);
+        typedef HRESULT (WINAPI *vt_t)(SAFEARRAY *, VARTYPE *);
         typedef HRESULT (WINAPI *bnd_t)(SAFEARRAY *, UINT, LONG *);
         typedef HRESULT (WINAPI *get_t)(SAFEARRAY *, LONG *, void *);
         auto pDim = (dim_t)tt_builtin_lookup("oleaut32", "SafeArrayGetDim");
+        auto pEsz = (esz_t)tt_builtin_lookup("oleaut32", "SafeArrayGetElemsize");
+        auto pVt  = (vt_t)tt_builtin_lookup("oleaut32", "SafeArrayGetVartype");
         auto pLb  = (bnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetLBound");
         auto pUb  = (bnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetUBound");
         auto pGet = (get_t)tt_builtin_lookup("oleaut32", "SafeArrayGetElement");
-        if (!pDim || !pLb || !pUb || !pGet || pDim(sa) != 1) return done(false);
+        if (!pDim || !pEsz || !pVt || !pLb || !pUb || !pGet || pDim(sa) != 1) return done(false);
+        VARTYPE savt = VT_EMPTY;
+        if (FAILED(pVt(sa, &savt)) || savt == VT_RECORD) return done(false);
+        USHORT evt = v->vt & ~VT_ARRAY;
+        if (savt != evt) return done(false);
+        UINT want_esz = (evt == VT_UI1) ? 1u
+                      : (evt == VT_I4 || evt == VT_UI4) ? 4u
+                      : (evt == VT_BSTR) ? (UINT)sizeof(BSTR)
+                      : (evt == VT_VARIANT) ? (UINT)sizeof(VARIANT) : 0u;
+        if (!want_esz || pEsz(sa) != want_esz) return done(false);
         LONG lb = 0, ub = -1;
         if (FAILED(pLb(sa, 1, &lb)) || FAILED(pUb(sa, 1, &ub))) return done(false);
-        LONG cnt = (ub >= lb) ? (ub - lb + 1) : 0;
+        int64_t cnt = (ub >= lb) ? (int64_t)ub - (int64_t)lb + 1 : 0;
         if (cnt < 0 || cnt > (1 << 20)) return done(false);
-        USHORT evt = v->vt & ~VT_ARRAY;
-        for (LONG i = 0; i < cnt; i++) {
-            LONG idx = lb + i;
+        for (int64_t i = 0; i < cnt; i++) {
+            LONG idx = (LONG)((int64_t)lb + i);
             if (target_cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
                 BYTE bval = 0;
                 if (evt == VT_UI1) {

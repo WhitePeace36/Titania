@@ -294,6 +294,179 @@ static void test_ind1(void)
     char lnkbuf[64] = "";
     CHECK(read_text("C:\\w1440ind1\\Keep.lnk", lnkbuf, sizeof lnkbuf) > 0 && !strcmp(lnkbuf, "ORIG_SHORTCUT_BYTES"), "IND-1 Keep.lnk='%s'", lnkbuf);
 
+    /* IND-1 review #4 & #6: nested RemoveExistingProducts must NOT suppress outer meta-undo,
+     * and MU_SC_PUT must recreate deleted parent dir of a removed shortcut */
+    {
+        MSIHANDLE dbo = 0;
+        CHECK(!MsiOpenDatabaseA("C:\\w1440ind1_src\\old.msi", MSIDBOPEN_CREATEDIRECT, &dbo));
+        static const char *const q_old[] = {
+            "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{11111111-1440-4000-8000-000000000001}')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('UpgradeCode', '{11111111-1440-4000-8000-000000000099}')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'W1440Old')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'W1440')",
+            "CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)",
+            "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')",
+            "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('SCDIR', 'TARGETDIR', 'w1440sc')",
+            "CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)",
+            "INSERT INTO `Feature` (`Feature`, `Level`, `Attributes`) VALUES ('F1', 1, 0)",
+            "CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)",
+            "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('C1', '{11111111-1440-4000-8000-000000000011}', 'TARGETDIR', 0)",
+            "CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)",
+            "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F1', 'C1')",
+            "CREATE TABLE `Shortcut` (`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255), `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72) PRIMARY KEY `Shortcut`)",
+            "INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`) VALUES ('scold', 'SCDIR', 'Gone', 'C1', 'C:\\w1440ind1_src\\svc.exe')",
+            "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('CostInitialize', 800)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('FileCost', 900)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('CostFinalize', 1000)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallInitialize', 1500)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('ProcessComponents', 1600)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RemoveShortcuts', 3200)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('CreateShortcuts', 4500)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RegisterProduct', 6100)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishFeatures', 6300)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishProduct', 6400)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallFinalize', 6600)"
+        };
+        for (size_t i = 0; i < ARRAYSIZE(q_old); i++) sql(dbo, q_old[i]);
+        CHECK(!MsiDatabaseCommit(dbo));
+        MsiCloseHandle(dbo);
+
+        CHECK(!MsiInstallProductA("C:\\w1440ind1_src\\old.msi", ""));
+        put_text("C:\\w1440sc\\Gone.lnk", "OLD_SUBDIR_LNK");
+
+        MSIHANDLE dbu = 0;
+        CHECK(!MsiOpenDatabaseA("C:\\w1440ind1_src\\upg.msi", MSIDBOPEN_CREATEDIRECT, &dbu));
+        static const char *const q_upg[] = {
+            "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{11111111-1440-4000-8000-000000000002}')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('UpgradeCode', '{11111111-1440-4000-8000-000000000099}')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'W1440New')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '2.0.0')",
+            "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'W1440')",
+            "CREATE TABLE `Upgrade` (`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` LONG NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`)",
+            "INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Attributes`, `ActionProperty`) VALUES ('{11111111-1440-4000-8000-000000000099}', '0.0.1', '2.0.0', 0, 'OLDPROD')",
+            "CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)",
+            "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')",
+            "CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)",
+            "INSERT INTO `Feature` (`Feature`, `Level`, `Attributes`) VALUES ('F1', 1, 0)",
+            "CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)",
+            "INSERT INTO `Component` (`Component`, `Directory_`, `Attributes`) VALUES ('C1', 'TARGETDIR', 0)",
+            "CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)",
+            "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F1', 'C1')",
+            "CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Value` LONGCHAR, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)",
+            "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('ru', 1, 'Software\\W1440Ind1\\AfterRep', 'v', 'outer_val', 'C1')",
+            "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)",
+            "INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES ('PauseHere', 19, 'paused')",
+            "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('FindRelatedProducts', 400)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('CostInitialize', 800)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('FileCost', 900)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('CostFinalize', 1000)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallInitialize', 1500)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RemoveExistingProducts', 1525)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('WriteRegistryValues', 5000)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallExecute', 6000)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PauseHere', 6050)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RegisterProduct', 6100)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishFeatures', 6300)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishProduct', 6400)",
+            "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallFinalize', 6600)"
+        };
+        for (size_t i = 0; i < ARRAYSIZE(q_upg); i++) sql(dbu, q_upg[i]);
+        CHECK(!MsiDatabaseCommit(dbu));
+        MsiCloseHandle(dbu);
+
+        HANDLE ev2 = CreateEventA(NULL, FALSE, FALSE, "w1440_ind1_ready");
+        snprintf(cmd, sizeof cmd, "\"%s\" ind1_rep_child", me);
+        memset(&si, 0, sizeof si); si.cb = sizeof si;
+        memset(&pi, 0, sizeof pi);
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "spawn ind1_rep_child err=%lu", GLE);
+        HANDLE wh2[2] = { ev2, pi.hProcess };
+        CHECK(WaitForMultipleObjects(2, wh2, FALSE, 15000) == WAIT_OBJECT_0, "ind1_rep_child did not pause");
+        CHECK(TerminateProcess(pi.hProcess, 9) && WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ev2);
+
+        /* Confirm nested RemoveExistingProducts removed w1440sc+Gone.lnk and outer wrote AfterRep */
+        CHECK(GONEA("C:\\w1440sc\\Gone.lnk") && GONEA("C:\\w1440sc"), "pre-sweep w1440sc/Gone.lnk still present");
+        vsz = sizeof vbuf; vbuf[0] = 0;
+        CHECK(!RegGetValueA(HKEY_CURRENT_USER, "Software\\W1440Ind1\\AfterRep", "v", RRF_RT_REG_SZ, NULL, vbuf, &vsz) && !strcmp(vbuf, "outer_val"), "pre-sweep AfterRep='%s'", vbuf);
+
+        /* Next install sweeps and must undo outer AfterRep AND recreate w1440sc\Gone.lnk */
+        CHECK(!MsiInstallProductA("C:\\w1440ind1\\noop.msi", ""));
+        CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\W1440Ind1\\AfterRep", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "IND-1 nested RemoveExistingProducts suppressed outer meta-undo");
+        if (k) { RegCloseKey(k); k = NULL; }
+        lnkbuf[0] = 0;
+        CHECK(read_text("C:\\w1440sc\\Gone.lnk", lnkbuf, sizeof lnkbuf) > 0 && !strcmp(lnkbuf, "OLD_SUBDIR_LNK"), "IND-1 MU_SC_PUT missing parent dir='%s'", lnkbuf);
+        /* Clean up old.msi registration */
+        MsiInstallProductA("C:\\w1440ind1_src\\old.msi", "REMOVE=ALL");
+    }
+
+    /* IND-1 review #2 & #3: corrupt meta-undo (OOM tree amplification, truncated nact, non-double-NUL deps/privs) */
+    {
+        CreateDirectoryA("C:\\Config.Msi", NULL);
+        CreateDirectoryA("C:\\Config.Msi\\ttCORR01", NULL);
+        uint8_t mu[8192];
+        size_t p = 0;
+        /* Frame 1: MU_REG_TREE (tag 4) with 400 nested levels each claiming ns=65536 */
+        size_t f1 = p;
+        uint32_t m_mund = 0x444E554Du, m_endr = 0x52444E45u;
+        memcpy(mu + p, &m_mund, 4); p += 8; mu[p++] = 4; /* MU_REG_TREE */
+        uint32_t root = 0x80000001u, z = 0, big = 65536u;
+        memcpy(mu + p, &root, 4); p += 4;
+        memcpy(mu + p, &z, 4); p += 4;
+        memcpy(mu + p, &z, 4); p += 4;
+        memcpy(mu + p, &z, 4); p += 4; /* key="" */
+        for (int d = 0; d < 400; d++) {
+            mu[p++] = 0; /* link */
+            memcpy(mu + p, &z, 4); p += 4;   /* nv=0 */
+            memcpy(mu + p, &big, 4); p += 4; /* ns=65536 */
+            memcpy(mu + p, &z, 4); p += 4;   /* subkey name="" */
+        }
+        uint32_t pl1 = (uint32_t)(p - (f1 + 9));
+        memcpy(mu + f1 + 4, &pl1, 4);
+        memcpy(mu + p, &m_endr, 4); p += 4;
+
+        /* Frame 2: MU_SVC_CFG (tag 7) with non-NUL-terminated deps & privs */
+        size_t f2 = p;
+        memcpy(mu + p, &m_mund, 4); p += 8; mu[p++] = 7; /* MU_SVC_CFG */
+        const WCHAR *svcn = L"W1440CorrSvc", *svcc = L"C:\\dummy.exe", *svcd = L"NoNullDep", *svcp = L"NoNullPriv";
+        uint32_t l_n = (uint32_t)(wcslen(svcn) * 2), l_c = (uint32_t)(wcslen(svcc) * 2);
+        uint32_t l_d = (uint32_t)(wcslen(svcd) * 2), l_p = (uint32_t)(wcslen(svcp) * 2);
+        uint32_t ty = 16, st = 3, ec = 1;
+        memcpy(mu + p, &l_n, 4); p += 4; memcpy(mu + p, svcn, l_n); p += l_n;
+        memcpy(mu + p, &ty, 4); p += 4; memcpy(mu + p, &st, 4); p += 4; memcpy(mu + p, &ec, 4); p += 4;
+        memcpy(mu + p, &l_c, 4); p += 4; memcpy(mu + p, svcc, l_c); p += l_c;
+        memcpy(mu + p, &z, 4); p += 4; /* group */
+        memcpy(mu + p, &l_d, 4); p += 4; memcpy(mu + p, svcd, l_d); p += l_d; /* deps without trailing NUL */
+        memcpy(mu + p, &z, 4); p += 4; /* user */
+        memcpy(mu + p, &z, 4); p += 4; /* display */
+        memcpy(mu + p, &z, 4); p += 4; /* desc */
+        mu[p++] = (uint8_t)(1u << 6);  /* mask: privs */
+        for (int i = 0; i < 8; i++) { memcpy(mu + p, &z, 4); p += 4; }
+        memcpy(mu + p, &z, 4); p += 4; /* reset */
+        memcpy(mu + p, &z, 4); p += 4; /* reboot */
+        memcpy(mu + p, &z, 4); p += 4; /* command */
+        memcpy(mu + p, &z, 4); p += 4; /* nact=0 */
+        memcpy(mu + p, &l_p, 4); p += 4; memcpy(mu + p, svcp, l_p); p += l_p; /* privs without trailing NUL */
+        memcpy(mu + p, &z, 4); p += 4; /* sd */
+        uint32_t pl2 = (uint32_t)(p - (f2 + 9));
+        memcpy(mu + f2 + 4, &pl2, 4);
+        memcpy(mu + p, &m_endr, 4); p += 4;
+
+        put_bytes("C:\\Config.Msi\\ttCORR01\\meta-undo", mu, (DWORD)p);
+        CHECK(!MsiInstallProductA("C:\\w1440ind1\\noop.msi", ""));
+        CHECK(GONEA("C:\\Config.Msi\\ttCORR01"), "IND-1 corrupt ttCORR01 not swept");
+        SC_HANDLE scm2 = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+        if (scm2) {
+            SC_HANDLE cs = OpenServiceA(scm2, "W1440CorrSvc", SERVICE_ALL_ACCESS);
+            if (cs) { DeleteService(cs); CloseServiceHandle(cs); }
+            CloseServiceHandle(scm2);
+        }
+    }
+
     RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\W1440Ind1");
 }
 
@@ -736,6 +909,38 @@ static void test_wmi_reg_disp(void)
     wcb = sizeof wbuf;
     CHECK(RegGetValueW(HKEY_CURRENT_USER, SUB, L"s1", RRF_RT_REG_SZ, NULL, wbuf, &wcb) == ERROR_FILE_NOT_FOUND);
 
+    /* Review #1: prop_from_variant SAFEARRAY vartype/elemsize mismatch must fail cleanly with WBEM_E_TYPE_MISMATCH */
+    {
+        IWbemClassObject *in_bin = NULL, *arg_bin = NULL, *in_ms = NULL, *arg_ms = NULL;
+        CHECK(IWbemClassObject_GetMethod(cls, L"SetBinaryValue", 0, &in_bin, NULL) == S_OK && in_bin);
+        CHECK(IWbemClassObject_GetMethod(cls, L"SetMultiStringValue", 0, &in_ms, NULL) == S_OK && in_ms);
+        if (in_bin && IWbemClassObject_SpawnInstance(in_bin, 0, &arg_bin) == S_OK) {
+            SAFEARRAYBOUND sb1 = { 1, 0 };
+            SAFEARRAY *sa_var = SafeArrayCreate(VT_VARIANT, 1, &sb1);
+            LONG z = 0; VARIANT el; V_VT(&el) = VT_I4; V_I4(&el) = 42;
+            SafeArrayPutElement(sa_var, &z, &el);
+            VARIANT bad; V_VT(&bad) = VT_ARRAY | VT_UI1; V_ARRAY(&bad) = sa_var;
+            HRESULT hr = IWbemClassObject_Put(arg_bin, L"uValue", 0, &bad, 0);
+            CHECK(hr == (HRESULT)WBEM_E_TYPE_MISMATCH, "mismatched VT_VARIANT/VT_UI1 hr=0x%08lx", (unsigned long)hr);
+            /* Valid VT_ARRAY | VT_VARIANT still succeeds */
+            V_VT(&bad) = VT_ARRAY | VT_VARIANT;
+            CHECK(IWbemClassObject_Put(arg_bin, L"uValue", 0, &bad, 0) == S_OK, "valid VT_ARRAY|VT_VARIANT failed");
+            SafeArrayDestroy(sa_var);
+            IWbemClassObject_Release(arg_bin);
+        }
+        if (in_ms && IWbemClassObject_SpawnInstance(in_ms, 0, &arg_ms) == S_OK) {
+            SAFEARRAYBOUND sb1 = { 1, 0 };
+            SAFEARRAY *sa_u8 = SafeArrayCreate(VT_UI8, 1, &sb1);
+            VARIANT bad; V_VT(&bad) = VT_ARRAY | VT_BSTR; V_ARRAY(&bad) = sa_u8;
+            HRESULT hr = IWbemClassObject_Put(arg_ms, L"sValue", 0, &bad, 0);
+            CHECK(hr == (HRESULT)WBEM_E_TYPE_MISMATCH, "mismatched VT_UI8/VT_BSTR hr=0x%08lx", (unsigned long)hr);
+            SafeArrayDestroy(sa_u8);
+            IWbemClassObject_Release(arg_ms);
+        }
+        if (in_bin) IWbemClassObject_Release(in_bin);
+        if (in_ms) IWbemClassObject_Release(in_ms);
+    }
+
     IWbemClassObject_Release(cls);
     IWbemServices_Release(svc);
 
@@ -1044,7 +1249,7 @@ static void test_y2038(const char *pfx)
         FreeLibrary(hw);
     }
 
-    /* (b) WMI Win32_OperatingSystem.InstallDate (>2038) & LocalDateTime (SetTimeZoneInformation / offset format) */
+    /* (b) WMI Win32_OperatingSystem.InstallDate (>2038), LocalDateTime, CurrentTimeZone & Win32_LocalTime with SetTimeZoneInformation */
     HKEY hk = NULL;
     DWORD orig_id = 0, had_id = 0, sz = sizeof orig_id;
     CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &hk));
@@ -1054,10 +1259,16 @@ static void test_y2038(const char *pfx)
         CHECK(!RegSetValueExW(hk, L"InstallDate", 0, REG_DWORD, (const BYTE *)&y2046, 4));
     }
 
+    TIME_ZONE_INFORMATION orig_tzi = { 0 }, custom_tzi = { 0 };
+    DWORD had_tzi = GetTimeZoneInformation(&orig_tzi);
+    custom_tzi.Bias = 330; /* UTC-05:30 -> -330 minutes east */
+    wcscpy(custom_tzi.StandardName, L"W1440TestZone");
+    CHECK(SetTimeZoneInformation(&custom_tzi), "SetTimeZoneInformation err=%lu", GLE);
+
     IWbemServices *svc = connect_wmi(L"root\\cimv2");
     if (svc) {
         IEnumWbemClassObject *en = NULL;
-        BSTR bwql = SysAllocString(L"WQL"), bq = SysAllocString(L"SELECT InstallDate, LocalDateTime FROM Win32_OperatingSystem");
+        BSTR bwql = SysAllocString(L"WQL"), bq = SysAllocString(L"SELECT InstallDate, LocalDateTime, CurrentTimeZone FROM Win32_OperatingSystem");
         CHECK(IWbemServices_ExecQuery(svc, bwql, bq, WBEM_FLAG_FORWARD_ONLY, NULL, &en) == S_OK && en);
         if (en) {
             IWbemClassObject *obj = NULL; ULONG got = 0;
@@ -1071,10 +1282,39 @@ static void test_y2038(const char *pfx)
                 CHECK(IWbemClassObject_Get(obj, L"LocalDateTime", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_BSTR && wcslen(V_BSTR(&v)) == 25,
                       "UNF-7 LocalDateTime='%ls'", V_VT(&v) == VT_BSTR ? V_BSTR(&v) : L"(null)");
                 if (V_VT(&v) == VT_BSTR && wcslen(V_BSTR(&v)) == 25) {
-                    int yr = (V_BSTR(&v)[0] - L'0') * 1000 + (V_BSTR(&v)[1] - L'0') * 100 + (V_BSTR(&v)[2] - L'0') * 10 + (V_BSTR(&v)[3] - L'0');
-                    CHECK(yr >= 2024 && yr < 2100 && (V_BSTR(&v)[21] == L'+' || V_BSTR(&v)[21] == L'-'), "UNF-7 LocalDateTime='%ls'", V_BSTR(&v));
+                    CHECK(!wcscmp(V_BSTR(&v) + 21, L"-330"), "UNF-7 LocalDateTime suffix='%ls' want -330", V_BSTR(&v) + 21);
                 }
                 VariantClear(&v);
+                CHECK(IWbemClassObject_Get(obj, L"CurrentTimeZone", 0, &v, NULL, NULL) == S_OK && V_I2(&v) == -330,
+                      "UNF-7 CurrentTimeZone=%d want -330", (int)V_I2(&v));
+                VariantClear(&v);
+                IWbemClassObject_Release(obj);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(bq);
+
+        /* Review #5: Win32_LocalTime must reflect SetTimeZoneInformation override too */
+        SYSTEMTIME utc = { 0 };
+        GetSystemTime(&utc);
+        int want_min = (utc.wHour * 60 + utc.wMinute + 1440 - 330) % 1440;
+        en = NULL;
+        bq = SysAllocString(L"SELECT Hour, Minute, DayOfWeek FROM Win32_LocalTime");
+        CHECK(IWbemServices_ExecQuery(svc, bwql, bq, WBEM_FLAG_FORWARD_ONLY, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *obj = NULL; ULONG got = 0;
+            CHECK(IEnumWbemClassObject_Next(en, 5000, 1, &obj, &got) == S_OK && got == 1 && obj);
+            if (obj) {
+                VARIANT vh, vm, vdw; VariantInit(&vh); VariantInit(&vm); VariantInit(&vdw);
+                CHECK(IWbemClassObject_Get(obj, L"Hour", 0, &vh, NULL, NULL) == S_OK);
+                CHECK(IWbemClassObject_Get(obj, L"Minute", 0, &vm, NULL, NULL) == S_OK);
+                CHECK(IWbemClassObject_Get(obj, L"DayOfWeek", 0, &vdw, NULL, NULL) == S_OK && V_I4(&vdw) >= 0 && V_I4(&vdw) <= 6);
+                int got_min = (int)V_I4(&vh) * 60 + (int)V_I4(&vm);
+                int diff = (got_min - want_min + 1440) % 1440;
+                if (diff > 720) diff = 1440 - diff;
+                CHECK(diff <= 1, "UNF-7 Win32_LocalTime %02ld:%02ld vs want %02d:%02d",
+                      (long)V_I4(&vh), (long)V_I4(&vm), want_min / 60, want_min % 60);
+                VariantClear(&vh); VariantClear(&vm); VariantClear(&vdw);
                 IWbemClassObject_Release(obj);
             }
             IEnumWbemClassObject_Release(en);
@@ -1082,6 +1322,8 @@ static void test_y2038(const char *pfx)
         SysFreeString(bwql); SysFreeString(bq);
         IWbemServices_Release(svc);
     }
+
+    if (had_tzi != TIME_ZONE_ID_INVALID) SetTimeZoneInformation(&orig_tzi);
 
     if (hk) {
         if (had_id) RegSetValueExW(hk, L"InstallDate", 0, REG_DWORD, (const BYTE *)&orig_id, 4);
@@ -1098,6 +1340,12 @@ int main(int argc, char **argv)
         MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
         MsiSetExternalUIA(ind1_stop_cb, INSTALLLOGMODE_ACTIONSTART, NULL);
         MsiInstallProductA("C:\\w1440ind1_src\\ind1.msi", "TARGETDIR=\"C:\\w1440ind1\" REINSTALLMODE=amus");
+        return 3;
+    }
+    if (!strcmp(part, "ind1_rep_child")) {
+        MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+        MsiSetExternalUIA(ind1_stop_cb, INSTALLLOGMODE_ACTIONSTART, NULL);
+        MsiInstallProductA("C:\\w1440ind1_src\\upg.msi", "TARGETDIR=\"C:\\w1440ind1\"");
         return 3;
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
