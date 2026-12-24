@@ -19,6 +19,7 @@
  * on these. Strings are UTF-16 inside; the A functions convert with the ANSI code page.
  */
 #include "titania.h"
+#include "util/acp_cut.h"
 #include "util/ascii.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
@@ -2301,37 +2302,54 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
     typedef LONG (WINAPI *delv_t)(HKEY, const WCHAR *);
     typedef LONG (WINAPI *close_t)(HKEY);
     WCHAR b[MAX_STRING_LEN + 1];
-    if (!tt_SetupGetStringFieldW(c, 1, b, MAX_STRING_LEN, nullptr)) return TRUE;
+    if (!tt_SetupGetStringFieldW(c, 1, b, MAX_STRING_LEN, nullptr)) { set_error(1010 /* ERROR_BADKEY */); return FALSE; }
     HKEY root = root_key(wz(b), def_root);
-    if (!root) return TRUE;   /* an unknown root: the line is ignored */
+    if (!root) { set_error(1010 /* ERROR_BADKEY */); return FALSE; }
     ustr sub, value;
     bool have_value = false;
     if (tt_SetupGetStringFieldW(c, 2, b, MAX_STRING_LEN, nullptr)) sub = wz(b);
     if (tt_SetupGetStringFieldW(c, 3, b, MAX_STRING_LEN, nullptr)) { value = wz(b); have_value = true; }
     INT flags = 0;
     if (!tt_SetupGetIntField(c, 4, &flags)) flags = 0;
-    const DWORD KEY_ALL = 0xF003F | flg_view(flags);
+    const DWORD view = flg_view(flags);
+    const DWORD KEY_WR = 0x2001Fu /* KEY_READ | KEY_WRITE */ | view;
     if (del) {
         /* no subkey: the key would be the root itself (HKCU, HKLM, or the caller's HKR key). Windows'
          * setupapi deletes the opened key (NtDeleteKey), which fails on a predefined root; Titania
          * deletes no key at all here, so one malformed line ("HKCU", "HKLM,,") cannot empty a hive.
          * A value named on such a line is deleted from the root, as on Windows. */
         if (sub.empty() && (!have_value || value.empty() || (flags & FLG_DELREG_KEYONLY_COMMON))) return TRUE;
-        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub, flg_view(flags)); return TRUE; }
+        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) {
+            LONG e = tt_reg_delete_tree(root, sub, view);
+            if (e && e != ERR_FILE_NOT_FOUND && e != ERR_PATH_NOT_FOUND) { set_error((DWORD)e); return FALSE; }
+            return TRUE;
+        }
         HKEY k;
-        if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
-        adv<delv_t>("RegDeleteValueW")(k, wc(value));
+        LONG e = adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, 0x20006u /* KEY_WRITE */ | view, &k);
+        if (e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) return TRUE;
+        if (e) { set_error((DWORD)e); return FALSE; }
+        e = adv<delv_t>("RegDeleteValueW")(k, wc(value));
         adv<close_t>("RegCloseKey")(k);
+        if (e && e != ERR_FILE_NOT_FOUND && e != ERR_PATH_NOT_FOUND) { set_error((DWORD)e); return FALSE; }
         return TRUE;
     }
     HKEY k;
     if (flags & (FLG_ADDREG_OVERWRITEONLY | FLG_ADDREG_DELVAL)) {
-        if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
-    } else if (adv<create_t>("RegCreateKeyExW")(root, wc(sub), 0, nullptr, 0, KEY_ALL, nullptr, &k, nullptr)) return TRUE;
+        LONG e = adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_WR, &k);
+        if (e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) return TRUE;
+        if (e) { set_error((DWORD)e); return FALSE; }
+    } else {
+        DWORD sam = (flags & FLG_ADDREG_KEYONLY) ? (0x4u /* KEY_CREATE_SUB_KEY */ | view) : KEY_WR;
+        LONG e = adv<create_t>("RegCreateKeyExW")(root, wc(sub), 0, nullptr, 0, sam, nullptr, &k, nullptr);
+        if (e) { set_error((DWORD)e); return FALSE; }
+    }
     BOOL ok = TRUE;
     const WCHAR *vn = have_value ? wc(value) : nullptr;
-    if (flags & FLG_ADDREG_DELVAL) adv<delv_t>("RegDeleteValueW")(k, vn);
-    else if (!(flags & FLG_ADDREG_KEYONLY) && (have_value || tt_SetupGetFieldCount(c) >= 5)) {
+    auto check_reg = [&](LONG e) { if (e) { set_error((DWORD)e); ok = FALSE; } };
+    if (flags & FLG_ADDREG_DELVAL) {
+        LONG e = adv<delv_t>("RegDeleteValueW")(k, vn);
+        if (e && e != ERR_FILE_NOT_FOUND && e != ERR_PATH_NOT_FOUND) check_reg(e);
+    } else if (!(flags & FLG_ADDREG_KEYONLY) && (have_value || tt_SetupGetFieldCount(c) >= 5)) {
         DWORD ty, sz = 0;
         bool present = !adv<qv_t>("RegQueryValueExW")(k, vn, nullptr, &ty, nullptr, &sz);
         if ((flags & FLG_ADDREG_NOCLOBBER) && present) goto out;
@@ -2341,7 +2359,7 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
             INT v = 0;
             tt_SetupGetIntField(c, 5, &v);
             DWORD d = (DWORD)v;
-            adv<setv_t>("RegSetValueExW")(k, vn, 0, 4, (const BYTE *)&d, 4);
+            check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, 4, (const BYTE *)&d, 4));
         } else if (tf == FLG_ADDREG_TYPE_MULTI_SZ) {
             DWORD need = 0;
             if (!tt_SetupGetMultiSzFieldW(c, 5, nullptr, 0, &need)) need = 0;
@@ -2361,24 +2379,24 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
                         if (!dup) { all += wz(p); all += u'\0'; }
                     }
                     all += u'\0';
-                    adv<setv_t>("RegSetValueExW")(k, vn, 0, 7, (const BYTE *)all.data(), (DWORD)all.size() * 2);
+                    check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, 7, (const BYTE *)all.data(), (DWORD)all.size() * 2));
                     goto out;
                 }
             }
-            adv<setv_t>("RegSetValueExW")(k, vn, 0, 7, (const BYTE *)m.data(), (DWORD)m.size() * 2);
+            check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, 7, (const BYTE *)m.data(), (DWORD)m.size() * 2));
         } else if (!(tf & FLG_ADDREG_BINVALUETYPE)) {   /* strings: SZ, EXPAND_SZ */
             ustr s;
             if (tt_SetupGetStringFieldW(c, 5, b, MAX_STRING_LEN, nullptr)) s = wz(b);
             DWORD t = tf == FLG_ADDREG_TYPE_EXPAND_SZ ? 2 : 1;
             if (tf == FLG_ADDREG_TYPE_NONE) t = 0;
-            adv<setv_t>("RegSetValueExW")(k, vn, 0, t, (const BYTE *)s.c_str(), (DWORD)(s.size() + 1) * 2);
+            check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, t, (const BYTE *)s.c_str(), (DWORD)(s.size() + 1) * 2));
         } else {   /* binary data, with the type in the high word */
             DWORD need = 0;
             tt_SetupGetBinaryField(c, 5, nullptr, 0, &need);
             std::vector<BYTE> d(need);
             if (need && !tt_SetupGetBinaryField(c, 5, d.data(), need, nullptr)) { ok = TRUE; goto out; }
             DWORD t = tf == FLG_ADDREG_BINVALUETYPE ? 3 : (DWORD)tf >> 16;
-            adv<setv_t>("RegSetValueExW")(k, vn, 0, t, d.data(), need);
+            check_reg(adv<setv_t>("RegSetValueExW")(k, vn, 0, t, d.data(), need));
         }
     }
 out:
@@ -2951,6 +2969,28 @@ static bool is_oem_inf_filename(const char *fn, int *num_out = nullptr)
     return true;
 }
 
+static bool find_inf_catalog_name(void *h, ustr &out)
+{
+    ustr arch_key = TT_64 ? u"CatalogFile.NTamd64" : u"CatalogFile.NTx86";
+    ustr best_arch, best_nt, best_plain, best_any;
+    each_line(inf_of(h).get(), u"Version", [&](INFCONTEXT *c) {
+        ustr k = inf_field(c, 0);
+        size_t dot = k.find(u'.');
+        if (!ieq(k.substr(0, dot), u"CatalogFile")) return;
+        ustr v = inf_field(c, 1);
+        if (v.empty()) return;
+        if (ieq(k, arch_key) && best_arch.empty()) best_arch = v;
+        else if (ieq(k, u"CatalogFile.NT") && best_nt.empty()) best_nt = v;
+        else if (ieq(k, u"CatalogFile") && best_plain.empty()) best_plain = v;
+        else if (best_any.empty()) best_any = v;
+    });
+    if (!best_arch.empty()) out = best_arch;
+    else if (!best_nt.empty()) out = best_nt;
+    else if (!best_plain.empty()) out = best_plain;
+    else out = best_any;
+    return !out.empty();
+}
+
 /* %windir%\inf\oem<n>.inf: an identical file already there is reused, else the first free number;
  * the catalog the INF names goes to catroot under the same name (caller holds g_driver_store_mu) */
 [[nodiscard]] static BOOL copy_oem_inf_locked(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest, bool stage_driver_store)
@@ -2971,11 +3011,9 @@ static bool is_oem_inf_filename(const char *fn, int *num_out = nullptr)
         void *h = open_inf(src, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
         if (h != (void *)-1) {
             is_inf = true;
-            INFCONTEXT c;
-            ustr key = u"CatalogFile";
-            WCHAR b[MAX_PATH_] = {};
-            if (find_first(h, u"Version", &key, &c) && tt_SetupGetStringFieldW(&c, 1, b, MAX_PATH_, nullptr) && *b) {
-                cat_src_path = join(dir_of(src), wz(b));
+            ustr cat_name;
+            if (find_inf_catalog_name(h, cat_name)) {
+                cat_src_path = join(dir_of(src), cat_name);
                 if (!exists(cat_src_path)) {
                     tt_SetupCloseInfFile(h);
                     set_error(0xE000022Fu /* ERROR_NO_CATALOG_FOR_OEM_INF */);
@@ -8838,8 +8876,8 @@ static WINAPI BOOL tt_SetupUninstallNewlyCopiedInfs(void *q, DWORD flags, void *
     return TRUE;
 }
 /* Recorded (win26100 sweep117): a missing file 2, a directory E0000003, no INF E0000100, one without a catalog 87.
- * shortcut: the catalog an INF names is not looked at, when the store of SetupCopyOEMInf's catalogs is searched (SWR-8) */
-static BOOL verify_inf(const ustr &name)
+ * SWR-8: locate catalog in system32\catroot\{F750E6C3-...}\oemN.cat for INFs in %windir%\inf, else next to the INF. */
+static BOOL verify_inf(const ustr &name, void *signer_out, bool wide)
 {
     if (name.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     void *h = open_inf(name, INF_STYLE_WIN4, nullptr);
@@ -8849,25 +8887,64 @@ static BOOL verify_inf(const ustr &name)
                   e == E_BAD_SECTION_NAME_LINE ? E_WRONG_INF_STYLE /* recorded: a file of "[Vers" */ : e);
         return FALSE;
     }
-    bool catalog = false;   /* CatalogFile, or for one system: CatalogFile.NTamd64 */
-    each_line(inf_of(h).get(), u"Version", [&](INFCONTEXT *c) { ustr k = inf_field(c, 0); catalog |= ieq(k.substr(0, k.find(u'.')), u"CatalogFile"); });
+    ustr cat_name;
+    bool has_cat = find_inf_catalog_name(h, cat_name);
     tt_SetupCloseInfFile(h);
-    set_error(catalog ? 0 : ERR_INVALID_PARAMETER);
-    return catalog;
+    if (!has_cat) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+
+    ustr inf_full = full_path(name);
+    ustr idir = dir_of(inf_full);
+    ustr infdir = windows_dir() + u"\\inf";
+    ustr resolved;
+    if (ieq(idir, infdir)) {
+        ustr base = base_of(inf_full);
+        size_t dot = base.find_last_of(u'.');
+        ustr stem = (dot != ustr::npos) ? base.substr(0, dot) : base;
+        ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\" + stem + u".cat";
+        if (exists(cr)) resolved = cr;
+    }
+    if (resolved.empty()) {
+        ustr local = join(idir, cat_name);
+        if (exists(local)) resolved = local;
+    }
+    if (resolved.empty()) {
+        set_error(ERR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    if (signer_out) {
+        DWORD cb = 0;
+        if (!tt_probe_read_val((const DWORD *)signer_out, &cb)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        constexpr DWORD kV1W = 4u + 3u * MAX_PATH_ * 2u, kV2W = kV1W + 4u;
+        constexpr DWORD kV1A = 4u + 3u * MAX_PATH_,      kV2A = kV1A + 4u;
+        DWORD ok1 = wide ? kV1W : kV1A, ok2 = wide ? kV2W : kV2A;
+        if ((cb != ok1 && cb != ok2) || !tt_mem_writable(signer_out, cb)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        memset((uint8_t *)signer_out + 4, 0, cb - 4);
+        if (wide) {
+            WCHAR *dst = (WCHAR *)((uint8_t *)signer_out + 4);
+            size_t n = std::min<size_t>(resolved.size(), MAX_PATH_ - 1);
+            memcpy(dst, resolved.data(), n * sizeof(WCHAR));
+            dst[n] = 0;
+        } else {
+            char *dst = (char *)((uint8_t *)signer_out + 4);
+            tt_utf16_to_acp_cut((const WCHAR *)resolved.c_str(), resolved.size(), dst, MAX_PATH_);
+        }
+    }
+    set_error(0);
+    return TRUE;
 }
 static WINAPI BOOL tt_SetupVerifyInfFileW(const WCHAR *inf, void *alt, void *signer_out)
 {
-    (void)alt; (void)signer_out;
+    (void)alt;
     ustr s;
     if (!inf || !probe_wstr_in(inf, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return verify_inf(s);
+    return verify_inf(s, signer_out, true);
 }
 static WINAPI BOOL tt_SetupVerifyInfFileA(const char *inf, void *alt, void *signer_out)
 {
-    (void)alt; (void)signer_out;
+    (void)alt;
     ustr s;
     if (!inf || !probe_astr_in(inf, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return verify_inf(s);
+    return verify_inf(s, signer_out, false);
 }
 
 /* PnP driver-protection helpers (5 exports; Win11 26100 DRP semantics) */

@@ -1458,6 +1458,19 @@ static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
     return true;
 }
 
+/* Persistent meta-undo hooks for killed installations (defined in src/msi_rollback.cpp, IND-1) */
+void rb_note_shortcut(const ustr &lnk);
+void rb_note_svc_new(const ustr &name);
+void rb_note_svc_config(const ustr &name, DWORD type, DWORD start, DWORD errctl,
+                        const ustr &cmd, const ustr &group, const ustr &deps,
+                        const ustr &user, const ustr &display, const ustr &desc,
+                        const DWORD dw[8], const bool have[8], DWORD reset,
+                        const ustr &reboot, const ustr &command,
+                        const std::vector<DWORD> &actions, const ustr &privs,
+                        const std::vector<uint64_t> &sd);
+void rb_note_svc_state(const ustr &name, bool start);
+void rb_note_registered(Journal *j);
+
 namespace {
 struct InstallJob { int media = -1; ustr cabinet, label, prompt; std::vector<size_t> files; };
 }
@@ -1712,7 +1725,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             ustr tmp_w = staged_name(f0.target);
             std::string tmp_u = unix_path(tmp_w);
             rb_file(tmp_w);
-            if (tmp_u.empty() || rename(ao.tmp.c_str(), tmp_u.c_str())) { p->log("cannot write %s: %s", tmp_u.c_str(), strerror(errno)); return false; }
+            if (rb_refused() || tmp_u.empty() || rename(ao.tmp.c_str(), tmp_u.c_str())) { p->log("cannot write %s: %s", tmp_u.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
             copy_src = tmp_u;
             if (!schedule_pending_rename(p, tmp_w, f0.target)) { p->log("cannot replace %s at the next start", u8(f0.target).c_str()); return false; }
@@ -1728,6 +1741,18 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         for (size_t ti = 1; ti < targets[idx].size(); ti++) {
             const File &f = p->files[targets[idx][ti]];
             make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
+            if (target_in_use(f.target)) {
+                ustr tmp_w = staged_name(f.target);
+                std::string tmp_u = unix_path(tmp_w);
+                rb_file(tmp_w);
+                if (rb_refused() || tmp_u.empty() || !copy_file_atomic(copy_src, tmp_u) ||
+                    !schedule_pending_rename(p, tmp_w, f.target)) {
+                    p->log("cannot replace %s at the next start", u8(f.target).c_str());
+                    return false;
+                }
+                p->log("File: %s in use, scheduled pending rename from %s", u8(f.target).c_str(), u8(tmp_w).c_str());
+                continue;
+            }
             std::string u = unix_path(f.target);
             drop_staged(f.target);
             rb_file(f.target);
@@ -2390,6 +2415,8 @@ static HANDLE svc_open(HANDLE scm, const ustr &name) { return adv<HANDLE (WINAPI
 /* undo: the service as it was configured (recreated when it is gone) */
 static void rb_service_config(const ustr &name, const SvcConfig &c)
 {
+    rb_note_svc_config(name, c.type, c.start, c.errctl, c.cmd, c.group, c.deps, c.user, c.display, c.desc,
+                       c.dw, c.have, c.reset, c.reboot, c.command, c.actions, c.privs, c.sd);
     rb_push([name, c]() {
         HANDLE scm = scm_open();
         if (!scm) return;
@@ -2410,6 +2437,7 @@ static void rb_service_config(const ustr &name, const SvcConfig &c)
 /* undo: started again (it ran before the installation stopped it) or stopped (the installation started it) */
 static void rb_service_state(const ustr &name, bool start)
 {
+    rb_note_svc_state(name, start);
     rb_push([name, start]() {
         HANDLE scm = scm_open();
         HANDLE svc = scm ? svc_open(scm, name) : nullptr;
@@ -2453,6 +2481,7 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
     HANDLE svc = adv<create_t>("CreateServiceW")(scm, wc(name), dn, 0xF01FF /* SERVICE_ALL_ACCESS */, type, start, errctl, wc(cmd), g, nullptr, d, u, pw);
     DWORD err = svc ? 0 : last_error();
     if (svc) {   /* a failed install deletes it again */
+        rb_note_svc_new(name);
         rb_push([name]() { control_service(nullptr, name, 2, ustr(), true); control_service(nullptr, name, 8, ustr(), false); });
     }
     if (!svc && err == ERROR_SERVICE_EXISTS_) {
@@ -3240,6 +3269,7 @@ static UINT act_shortcuts(Package *p, bool remove)
         }
         if (remove) {
             if (really_remove(p, c->second)) schedule(p, [p, lnk, dir]() {
+                rb_note_shortcut(lnk);
                 if (!rb_file(lnk)) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(lnk));
                 remove_empty_dirs(p, dir);
                 return (UINT)ERROR_SUCCESS;
@@ -3262,6 +3292,7 @@ static UINT act_shortcuts(Package *p, bool remove)
         schedule(p, [pp, lnk, dir, target, args, desc, wk, icon, idx, show, hot]() {
             make_dirs(dir);
             ustr ic = extract_icon(pp, icon);
+            rb_note_shortcut(lnk);
             rb_file(lnk);
             if (!save_shortcut(lnk, target, args, desc, wk, ic, idx == NULLINT ? 0 : idx, show == NULLINT ? 0 : show, hot == NULLINT ? 0 : (WORD)hot))
                 pp->log("Shortcut: could not save %s", u8(lnk).c_str());
@@ -3706,6 +3737,20 @@ static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ig
     return E_INSTALL_FAILURE;
 }
 
+static ustr msi_temp_dir()
+{
+    auto gtp = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetTempPathW");
+    if (!gtp) return ustr();
+    std::vector<WCHAR> tmp(1024, 0);
+    DWORD n = gtp((DWORD)tmp.size(), tmp.data());
+    if (n >= tmp.size()) {
+        tmp.assign((size_t)n + 1, 0);
+        n = gtp((DWORD)tmp.size(), tmp.data());
+    }
+    if (!n || n >= tmp.size()) return ustr();
+    return with_bs(ustr((const char16_t *)tmp.data(), n));
+}
+
 /* the Binary table stream of key as a temporary file */
 static ustr binary_to_temp(Package *p, const ustr &key, const char *ext)
 {
@@ -3719,12 +3764,12 @@ static ustr binary_to_temp(Package *p, const ustr &key, const char *ext)
         b = rows[0]->f[1].blob;
     }
     if (!b) return ustr();
-    WCHAR tmp[1024];
-    k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetTempPathW")(1024, tmp);
+    ustr td = msi_temp_dir();
+    if (td.empty()) return ustr();
     static std::atomic<int> seq{0};
     char n[64];
     snprintf(n, sizeof n, "MSI%x%04x.%s", (unsigned)getpid(), (unsigned)seq.fetch_add(1) & 0xFFFF, ext);
-    ustr path = wz(tmp) + S(n);
+    ustr path = td + S(n);
     std::string u = unix_path(path);
     if (u.empty() || !write_whole(u, b->data.data(), b->data.size())) return ustr();
     return path;
@@ -4656,10 +4701,10 @@ static UINT act_register_user(Package *p)
 static UINT act_register_product(Package *p)
 {
     if (all_features_gone(p)) {
-        schedule(p, [p]() { unregister_product(p); return (UINT)ERROR_SUCCESS; });
+        schedule(p, [p]() { unregister_product(p); rb_note_registered(&p->rb); return (UINT)ERROR_SUCCESS; });
         return ERROR_SUCCESS;
     }
-    schedule(p, [p]() { register_product(p); return (UINT)ERROR_SUCCESS; });
+    schedule(p, [p]() { register_product(p); rb_note_registered(&p->rb); return (UINT)ERROR_SUCCESS; });
     return ERROR_SUCCESS;
 }
 static UINT act_publish_features(Package *p)
@@ -5287,9 +5332,8 @@ static void system_properties(Package *p)
     set("SystemFolder", u"C:\\windows\\SysWOW64\\"); set("System64Folder", u"C:\\windows\\system32\\");
     set("ProgramFilesFolder", u"C:\\Program Files (x86)\\"); set("ProgramFiles64Folder", u"C:\\Program Files\\");
     set("CommonFilesFolder", u"C:\\Program Files (x86)\\Common Files\\"); set("CommonFiles64Folder", u"C:\\Program Files\\Common Files\\");
-    WCHAR tmp[1024] = {};
-    k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetTempPathW")(1024, tmp);
-    set("TempFolder", with_bs(wz(tmp)));
+    ustr td = msi_temp_dir();
+    set("TempFolder", td.empty() ? ustr(u"\\") : td);
     set("AppDataFolder", folder(0x1A)); set("LocalAppDataFolder", folder(0x1C)); set("CommonAppDataFolder", folder(0x23));
     set("PersonalFolder", folder(0x05)); set("FavoritesFolder", folder(0x06)); set("FontsFolder", folder(0x14)); set("SendToFolder", folder(0x09));
     set("RecentFolder", folder(0x08)); set("NetHoodFolder", folder(0x13)); set("PrintHoodFolder", folder(0x1B)); set("MyPicturesFolder", folder(0x27));

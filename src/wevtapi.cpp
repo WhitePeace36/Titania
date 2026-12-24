@@ -1672,13 +1672,15 @@ std::u16string format_filetime_iso8601(uint64_t ft)
         unix_sec = rem / TT_FT_TICKS_PER_SEC;
         sub_100ns = (uint32_t)(rem % TT_FT_TICKS_PER_SEC);
     }
-    time_t t = (time_t)unix_sec;
-    struct tm g = {};
-    gmtime_r(&t, &g);
+    int64_t days = (int64_t)(unix_sec / 86400ULL);
+    uint32_t sod = (uint32_t)(unix_sec % 86400ULL);
+    int64_t y = 1970; int m = 1, d = 1;
+    tt_civil_from_days(days, &y, &m, &d);
     char buf[64];
-    snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d.%07uZ",
-             g.tm_year + 1900, g.tm_mon + 1, g.tm_mday,
-             g.tm_hour, g.tm_min, g.tm_sec, (unsigned)sub_100ns);
+    snprintf(buf, sizeof buf, "%04lld-%02d-%02dT%02u:%02u:%02u.%07uZ",
+             (long long)y, m, d,
+             (unsigned)(sod / 3600u), (unsigned)((sod % 3600u) / 60u), (unsigned)(sod % 60u),
+             (unsigned)sub_100ns);
     return ascii_to_u16(buf);
 }
 

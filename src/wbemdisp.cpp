@@ -1976,6 +1976,15 @@ public:
             return WBEM_E_METHOD_NOT_IMPLEMENTED;
         }
         switch (id) {
+        case 13: {
+            BSTR method = nullptr; bool om = false;
+            if (!disp_arg_bstr(p, 0, &method, &om) || !method) { if (om) tt_SysFreeString(method); return DISP_E_TYPEMISMATCH; }
+            ISWbemObject *o = nullptr;
+            HRESULT hr = ExecMethod_(method, disp_arg_disp(p, 1), disp_arg_long(p, 2, 0), disp_arg_disp(p, 3), &o);
+            if (om) tt_SysFreeString(method);
+            if (SUCCEEDED(hr)) set_result_disp(res, o);
+            return hr;
+        }
         case 15: { ISWbemObject *c = nullptr; HRESULT hr = Clone_(&c); if (SUCCEEDED(hr)) set_result_disp(res, c); return hr; }
         case 16: { BSTR t = nullptr; HRESULT hr = GetObjectText_(disp_arg_long(p, 0, 0), &t); if (SUCCEEDED(hr)) set_result_bstr(res, t); return hr; }
         case 17: { ISWbemObject *c = nullptr; HRESULT hr = SpawnDerivedClass_(disp_arg_long(p, 0, 0), &c); if (SUCCEEDED(hr)) set_result_disp(res, c); return hr; }
@@ -2002,7 +2011,7 @@ public:
     HRESULT WINAPI AssociatorsAsync_(IDispatch *sink, BSTR a, BSTR rc, BSTR rr, BSTR r, VARIANT_BOOL co, VARIANT_BOOL so, BSTR raq, BSTR rq, LONG flags, IDispatch *nvs, IDispatch *ctx) override;
     HRESULT WINAPI References_(BSTR rc, BSTR r, VARIANT_BOOL co, VARIANT_BOOL so, BSTR rq, LONG flags, IDispatch *nvs, ISWbemObjectSet **s) override;
     HRESULT WINAPI ReferencesAsync_(IDispatch *sink, BSTR rc, BSTR r, VARIANT_BOOL co, VARIANT_BOOL so, BSTR rq, LONG flags, IDispatch *nvs, IDispatch *ctx) override;
-    HRESULT WINAPI ExecMethod_(BSTR, IDispatch *, LONG, IDispatch *, ISWbemObject **o) override { if (o && tt_mem_writable(o, sizeof(void *))) *o = nullptr; return WBEM_E_METHOD_NOT_IMPLEMENTED; }
+    HRESULT WINAPI ExecMethod_(BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, ISWbemObject **o) override;
     HRESULT WINAPI ExecMethodAsync_(IDispatch *sink, BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, IDispatch *ctx) override;
     HRESULT WINAPI Clone_(ISWbemObject **out) override
     {
@@ -2671,7 +2680,34 @@ public:
         br->Release();
         return hr;
     }
-    HRESULT WINAPI ExecMethod(BSTR, BSTR, IDispatch *, LONG, IDispatch *, ISWbemObject **o) override { if (o) *o = nullptr; return WBEM_E_METHOD_NOT_IMPLEMENTED; }
+    HRESULT WINAPI ExecMethod(BSTR path, BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, ISWbemObject **out) override
+    {
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+        }
+        std::u16string sp, sm;
+        if (!path || !method || !probe_bstr_copy(path, &sp) || !probe_bstr_copy(method, &sm) || sp.empty() || sm.empty())
+            return WBEM_E_INVALID_PARAMETER;
+        BSTR p_safe = tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size());
+        BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
+        if (!p_safe || !m_safe) { tt_SysFreeString(p_safe); tt_SysFreeString(m_safe); return E_OUTOFMEMORY; }
+        IWbemContext *ctx = ctx_from_disp(nvs);
+        IWbemClassObject *in_co = nullptr;
+        tt::ComPtr<SWbemObject> in_obj = SWbemObject::acquire(in);
+        if (in_obj) in_co = in_obj->inner();
+        IWbemClassObject *out_co = nullptr;
+        HRESULT hr = svc_->ExecMethod(p_safe, m_safe, flags, ctx, in_co, out ? &out_co : nullptr, nullptr);
+        if (ctx) ctx->Release();
+        tt_SysFreeString(p_safe);
+        tt_SysFreeString(m_safe);
+        if (SUCCEEDED(hr) && out && out_co) {
+            *out = SWbemObject::create(out_co, svc_);
+            if (!*out) hr = E_OUTOFMEMORY;
+        }
+        if (out_co) out_co->Release();
+        return hr;
+    }
     HRESULT WINAPI ExecMethodAsync(IDispatch *sink, BSTR path, BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
         std::u16string sp, sm;
@@ -3012,6 +3048,36 @@ HRESULT WINAPI SWbemObject::ReferencesAsync_(IDispatch *sink, BSTR rc, BSTR r, V
     tt_SysFreeString(wql);
     tt_SysFreeString(q);
     br->Release();
+    return hr;
+}
+
+HRESULT WINAPI SWbemObject::ExecMethod_(BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, ISWbemObject **out)
+{
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+    }
+    std::u16string sm;
+    if (!method || !probe_bstr_copy(method, &sm) || sm.empty()) return WBEM_E_INVALID_PARAMETER;
+    if (!svc_) return WBEM_E_METHOD_NOT_IMPLEMENTED;
+    BSTR p = self_path_or_class();
+    if (!p) return WBEM_E_FAILED;
+    BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
+    if (!m_safe) { tt_SysFreeString(p); return E_OUTOFMEMORY; }
+    IWbemContext *ctx = ctx_from_disp(nvs);
+    IWbemClassObject *in_co = nullptr;
+    tt::ComPtr<SWbemObject> in_obj = SWbemObject::acquire(in);
+    if (in_obj) in_co = in_obj->inner();
+    IWbemClassObject *out_co = nullptr;
+    HRESULT hr = svc_->ExecMethod(p, m_safe, flags, ctx, in_co, out ? &out_co : nullptr, nullptr);
+    if (ctx) ctx->Release();
+    tt_SysFreeString(m_safe);
+    tt_SysFreeString(p);
+    if (SUCCEEDED(hr) && out && out_co) {
+        *out = SWbemObject::create(out_co, svc_);
+        if (!*out) hr = E_OUTOFMEMORY;
+    }
+    if (out_co) out_co->Release();
     return hr;
 }
 

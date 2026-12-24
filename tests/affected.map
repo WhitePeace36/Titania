@@ -11891,3 +11891,14 @@ src/p2_web_script_classes.cpp     ^test_launcher_web_mf_1440 mshtml\b
 src/p4_com_classes.cpp            ^test_launcher_web_mf_1440 stats\b
 src/shlwapi_url.cpp               ^test_launcher_web_mf_1440 cp932\b
 tests/test_launcher_web_mf_1440.c ^test_launcher_web_mf_1440\b
+# test_installers_wmi_1440: DL-4, IND-1, SW-1, SWR-8, SWR-4, SW-9, IV-6, TMR-6, UNF-7, H7S-6
+src/msi_package.cpp               ^test_installers_wmi_1440 msi\b
+src/msi_rollback.cpp              ^test_installers_wmi_1440 msi\b
+src/msi_product.cpp               ^test_installers_wmi_1440 msi\b
+src/p4_tail_w4.cpp                ^test_installers_wmi_1440 msi\b
+src/setupapi_inf.cpp              ^test_installers_wmi_1440 setup_wmi_ver\b
+src/wmi.cpp                       ^test_installers_wmi_1440 setup_wmi_ver\b
+src/wbemdisp.cpp                  ^test_installers_wmi_1440 setup_wmi_ver\b
+src/wevtapi.cpp                   ^test_installers_wmi_1440 setup_wmi_ver\b
+src/version.cpp                   ^test_installers_wmi_1440 setup_wmi_ver\b
+tests/test_installers_wmi_1440.c  ^test_installers_wmi_1440\b

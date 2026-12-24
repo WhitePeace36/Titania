@@ -1060,21 +1060,50 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
 
 bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls);
 
+struct VerInstallMeta {
+    uint32_t ms = 0, ls = 0, os = 0, type = 0, subtype = 0;
+    std::vector<uint32_t> langs;
+};
+static bool read_ver_install_meta(const char *unix_path, VerInstallMeta &out)
+{
+    std::vector<uint8_t> block;
+    if (!unix_path || !read_version_resource(unix_path, block) || block.size() < 6) return false;
+    const uint8_t *v = nullptr; UINT len = 0; bool text = false;
+    if (!query(block.data(), u"\\", &v, &len, &text) || !v || len < 44) return false;
+    uint32_t sig = 0; memcpy(&sig, v, 4);
+    if (sig != 0xFEEF04BDu) return false;
+    memcpy(&out.ms,      v + 8,  4);
+    memcpy(&out.ls,      v + 12, 4);
+    memcpy(&out.os,      v + 32, 4);
+    memcpy(&out.type,    v + 36, 4);
+    memcpy(&out.subtype, v + 40, 4);
+    const uint8_t *tr = nullptr; UINT tr_len = 0; bool tr_text = false;
+    if (query(block.data(), u"\\VarFileInfo\\Translation", &tr, &tr_len, &tr_text) && tr && tr_len >= 4) {
+        size_t cnt = tr_len / 4;
+        out.langs.resize(cnt);
+        memcpy(out.langs.data(), tr, cnt * 4);
+    }
+    return true;
+}
+
 static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCWSTR szDestFileName,
                                        LPCWSTR szSrcDir, LPCWSTR szDestDir, LPCWSTR szCurDir,
                                        LPWSTR szTmpFile, UINT *puTmpFileLen)
 {
-    (void)szCurDir;
-    constexpr DWORD VIF_TEMPFILE_      = 0x00000001u;
-    constexpr DWORD VIF_MISMATCH_      = 0x00000002u;
-    constexpr DWORD VIF_SRCOLD_        = 0x00000004u;
-    constexpr DWORD VIF_WRITEPROT_     = 0x00000040u;
-    constexpr DWORD VIF_FILEINUSE_     = 0x00000080u;
-    constexpr DWORD VIF_CANNOTCREATE_  = 0x00000800u;
-    constexpr DWORD VIF_CANNOTRENAME_  = 0x00002000u;
-    constexpr DWORD VIF_CANNOTREADSRC_ = 0x00010000u;
-    constexpr DWORD VIF_BUFFTOOSMALL_  = 0x00040000u;
-    constexpr DWORD VIFF_FORCEINSTALL_ = 0x00000001u;
+    constexpr DWORD VIF_TEMPFILE_        = 0x00000001u;
+    constexpr DWORD VIF_MISMATCH_        = 0x00000002u;
+    constexpr DWORD VIF_SRCOLD_          = 0x00000004u;
+    constexpr DWORD VIF_DIFFLANG_        = 0x00000008u;
+    constexpr DWORD VIF_DIFFTYPE_        = 0x00000020u;
+    constexpr DWORD VIF_WRITEPROT_       = 0x00000040u;
+    constexpr DWORD VIF_FILEINUSE_       = 0x00000080u;
+    constexpr DWORD VIF_CANNOTCREATE_    = 0x00000800u;
+    constexpr DWORD VIF_CANNOTRENAME_    = 0x00002000u;
+    constexpr DWORD VIF_CANNOTDELETECUR_ = 0x00004000u;
+    constexpr DWORD VIF_CANNOTREADSRC_   = 0x00010000u;
+    constexpr DWORD VIF_BUFFTOOSMALL_    = 0x00040000u;
+    constexpr DWORD VIFF_FORCEINSTALL_   = 0x00000001u;
+    constexpr DWORD VIFF_DONTDELETEOLD_  = 0x00000002u;
 
     if (!szSrcFileName || !szDestFileName || !szSrcDir || !szDestDir) {
         tt_set_last_error(0);
@@ -1167,15 +1196,27 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
             HANDLE h = ((create_t)tt_builtin_lookup("kernel32", "CreateFileW"))(dst_w.c_str(), access, share, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
             return h != INVALID_HANDLE_VALUE && ((close_t)tt_builtin_lookup("kernel32", "CloseHandle"))(h);
         };
-        uint32_t sms = 0, sls = 0, dms = 0, dls = 0;
+        VerInstallMeta sm, dm;
         /* (the version of a file held without sharing cannot be read) */
-        if (tt_pe_file_version(tmp_u, &sms, &sls) && opens(0x80000000u /* GENERIC_READ */, 7) && tt_pe_file_version(dst_u, &dms, &dls)) {
-            uint64_t sv = ((uint64_t)sms << 32) | sls;
-            uint64_t dv = ((uint64_t)dms << 32) | dls;
-            if (sv < dv) {
+        if (opens(0x80000000u /* GENERIC_READ */, 7) && read_ver_install_meta(dst_u, dm)) {
+            if (!read_ver_install_meta(tmp_u, sm)) {
                 ret |= VIF_SRCOLD_ | VIF_MISMATCH_;
-                if (!opens(0xC0000000u /* GENERIC_READ|GENERIC_WRITE */, 0) && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) ret |= VIF_FILEINUSE_;
+            } else {
+                uint64_t sv = ((uint64_t)sm.ms << 32) | sm.ls;
+                uint64_t dv = ((uint64_t)dm.ms << 32) | dm.ls;
+                if (sv < dv) ret |= VIF_SRCOLD_ | VIF_MISMATCH_;
+                if (sm.os != dm.os || sm.type != dm.type || sm.subtype != dm.subtype) ret |= VIF_DIFFTYPE_ | VIF_MISMATCH_;
+                if (!dm.langs.empty()) {
+                    bool lang_ok = false;
+                    for (uint32_t dl : dm.langs) {
+                        for (uint32_t sl : sm.langs) if (sl == dl) { lang_ok = true; break; }
+                        if (lang_ok) break;
+                    }
+                    if (!lang_ok) ret |= VIF_DIFFLANG_ | VIF_MISMATCH_;
+                }
             }
+            if (ret && !opens(0xC0000000u /* GENERIC_READ|GENERIC_WRITE */, 0) && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */)
+                ret |= VIF_FILEINUSE_;
         }
         tt_set_last_error(kept);
     }
@@ -1191,8 +1232,21 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
             if (e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */) ret = VIF_FILEINUSE_;
             else { unlink(tmp_u); ret = VIF_CANNOTRENAME_; }
         }
+        if (!ret && szCurDir && szCurDir[0] && !(uFlags & VIFF_DONTDELETEOLD_)) {
+            std::string cur_win = join_utf8(tt::U8(szCurDir).c_str(), dst_fn_u8);
+            char *cur_u = tt_win_to_unix(cur_win.c_str());
+            struct stat cst, dst_st;
+            if (cur_u && stat(cur_u, &cst) == 0 && S_ISREG(cst.st_mode) &&
+                (stat(dst_u, &dst_st) != 0 || cst.st_dev != dst_st.st_dev || cst.st_ino != dst_st.st_ino)) {
+                const tt::U16 cur_w(cur_win.c_str());
+                typedef BOOL (WINAPI *del_t)(LPCWSTR);
+                if (!((del_t)tt_builtin_lookup("kernel32", "DeleteFileW"))(cur_w.c_str()))
+                    ret = VIF_CANNOTDELETECUR_;
+            }
+            free(cur_u);
+        }
         tt_set_last_error(kept);
-        if (!ret || ret == VIF_CANNOTRENAME_) { free(src_u); free(dst_u); free(tmp_u); return no_temp(ret); }
+        if (!ret || ret == VIF_CANNOTRENAME_ || ret == VIF_CANNOTDELETECUR_) { free(src_u); free(dst_u); free(tmp_u); return no_temp(ret); }
     }
     /* the new file stays under a temporary name, so that an installer can put it in place at the next start of Windows */
     ret |= VIF_TEMPFILE_;

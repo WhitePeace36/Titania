@@ -15,6 +15,7 @@
  */
 #include "wmi_internal.h"
 #include "util/filetime.h"
+#include "util/time64.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
@@ -170,15 +171,32 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
             ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue") ||
             ieq(method, "GetDWORDValue") || ieq(method, "GetQWORDValue") ||
             ieq(method, "GetBinaryValue") || ieq(method, "GetMultiStringValue") ||
+            ieq(method, "SetStringValue") || ieq(method, "SetExpandedStringValue") ||
+            ieq(method, "SetDWORDValue") || ieq(method, "SetQWORDValue") ||
+            ieq(method, "SetBinaryValue") || ieq(method, "SetMultiStringValue") ||
+            ieq(method, "DeleteValue") || ieq(method, "CheckAccess") ||
             ieq(method, "EnumKey") || ieq(method, "EnumValues")) {
             in_obj = object{};
             in_obj.cls = "__PARAMETERS";
             in_obj.genus = WBEM_GENUS_CLASS;
             add_null(in_obj, "hDefKey", CIM_UINT32); add_id_qual(in_obj.props.back(), 0);
             add_null(in_obj, "sSubKeyName", CIM_STRING); add_id_qual(in_obj.props.back(), 1);
-            if (!ieq(method, "CreateKey") && !ieq(method, "DeleteKey") &&
-                !ieq(method, "EnumKey") && !ieq(method, "EnumValues")) {
+            if (ieq(method, "CheckAccess")) {
+                add_null(in_obj, "uRequired", CIM_UINT32); add_id_qual(in_obj.props.back(), 2);
+            } else if (!ieq(method, "CreateKey") && !ieq(method, "DeleteKey") &&
+                       !ieq(method, "EnumKey") && !ieq(method, "EnumValues")) {
                 add_null(in_obj, "sValueName", CIM_STRING); add_id_qual(in_obj.props.back(), 2);
+                if (ieq(method, "SetStringValue") || ieq(method, "SetExpandedStringValue")) {
+                    add_null(in_obj, "sValue", CIM_STRING); add_id_qual(in_obj.props.back(), 3);
+                } else if (ieq(method, "SetDWORDValue")) {
+                    add_null(in_obj, "uValue", CIM_UINT32); add_id_qual(in_obj.props.back(), 3);
+                } else if (ieq(method, "SetQWORDValue")) {
+                    add_null(in_obj, "uValue", CIM_UINT64); add_id_qual(in_obj.props.back(), 3);
+                } else if (ieq(method, "SetBinaryValue")) {
+                    add_null(in_obj, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY); add_id_qual(in_obj.props.back(), 3);
+                } else if (ieq(method, "SetMultiStringValue")) {
+                    add_null(in_obj, "sValue", CIM_STRING | CIM_FLAG_ARRAY); add_id_qual(in_obj.props.back(), 3);
+                }
             }
             has_in = true;
             if (ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue"))
@@ -196,6 +214,8 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
             else if (ieq(method, "EnumValues")) {
                 add_null(out_obj, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
                 add_null(out_obj, "Types", CIM_SINT32 | CIM_FLAG_ARRAY);
+            } else if (ieq(method, "CheckAccess")) {
+                add_null(out_obj, "bGranted", CIM_BOOLEAN);
             }
             add_null(out_obj, "ReturnValue", CIM_UINT32);
             has_out = true;
@@ -490,8 +510,13 @@ static long long boot_time()   /* /proc/stat btime */
 static std::string cim_time(long long unix_utc)   /* CIM datetime in UTC ("+000") */
 {
     if (unix_utc < 0) return "20200101000000.000000+000";
-    time_t t = (time_t)unix_utc; struct tm tm; gmtime_r(&t, &tm);
-    char b[40]; snprintf(b, sizeof b, "%04d%02d%02d%02d%02d%02d.000000+000", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    int64_t days = unix_utc / 86400LL;
+    int64_t sod = unix_utc % 86400LL;
+    int64_t y = 1970; int m = 1, d = 1;
+    tt_civil_from_days(days, &y, &m, &d);
+    char b[48];
+    snprintf(b, sizeof b, "%04lld%02d%02d%02lld%02lld%02lld.000000+000",
+             (long long)y, m, d, (long long)(sod / 3600LL), (long long)((sod % 3600LL) / 60LL), (long long)(sod % 60LL));
     return b;
 }
 static std::string cim_time_local(long long unix_sec, long long usec)   /* CIM DMTF datetime in local time ("YYYYMMDDHHMMSS.ffffff±OOO") */
@@ -499,16 +524,19 @@ static std::string cim_time_local(long long unix_sec, long long usec)   /* CIM D
     if (unix_sec < 0) { unix_sec = (long long)time(nullptr); usec = 0; }
     if (usec < 0) usec = 0;
     if (usec > 999999) usec = 999999;
-    time_t t = (time_t)unix_sec;
-    struct tm tm = {};
-    if (!localtime_r(&t, &tm)) return cim_time(unix_sec);
-    long off_min = tm.tm_gmtoff / 60;
+    int32_t off_sec = tt_local_offset((int64_t)unix_sec);
+    int64_t lsec = (int64_t)unix_sec + (int64_t)off_sec;
+    int64_t days = lsec >= 0 ? lsec / 86400LL : (lsec - 86399LL) / 86400LL;
+    int64_t sod = lsec - days * 86400LL;
+    int64_t y = 1970; int m = 1, d = 1;
+    tt_civil_from_days(days, &y, &m, &d);
+    long off_min = off_sec / 60;
     char sign = off_min < 0 ? '-' : '+';
     long abs_min = off_min < 0 ? -off_min : off_min;
     if (abs_min > 999) abs_min = 999;
-    char b[40];
-    snprintf(b, sizeof b, "%04d%02d%02d%02d%02d%02d.%06lld%c%03ld",
-             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+    char b[48];
+    snprintf(b, sizeof b, "%04lld%02d%02d%02lld%02lld%02lld.%06lld%c%03ld",
+             (long long)y, m, d, (long long)(sod / 3600LL), (long long)((sod % 3600LL) / 60LL), (long long)(sod % 60LL),
              usec, sign, abs_min);
     return b;
 }
@@ -2643,6 +2671,9 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         case VT_UI8:  target_cim = CIM_UINT64; break;
         case VT_R4:   target_cim = CIM_REAL32; break;
         case VT_R8:   target_cim = CIM_REAL64; break;
+        case VT_ARRAY | VT_UI1:  target_cim = CIM_UINT8 | CIM_FLAG_ARRAY; break;
+        case VT_ARRAY | VT_BSTR: target_cim = CIM_STRING | CIM_FLAG_ARRAY; break;
+        case VT_ARRAY | VT_I4:   target_cim = CIM_SINT32 | CIM_FLAG_ARRAY; break;
         default:      return done(false);
         }
     }
@@ -2718,6 +2749,81 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         long long sv = 0; unsigned long long uv = 0; bool iu = false;
         if (!read_int(sv, uv, iu)) return done(false);
         np.n = sv;
+        break;
+    }
+    case CIM_UINT8 | CIM_FLAG_ARRAY:
+    case CIM_STRING | CIM_FLAG_ARRAY:
+    case CIM_SINT32 | CIM_FLAG_ARRAY:
+    case CIM_UINT32 | CIM_FLAG_ARRAY: {
+        if (!(v->vt & VT_ARRAY) || !v->parray) return done(false);
+        SAFEARRAY *sa = v->parray;
+        typedef UINT (WINAPI *dim_t)(SAFEARRAY *);
+        typedef HRESULT (WINAPI *bnd_t)(SAFEARRAY *, UINT, LONG *);
+        typedef HRESULT (WINAPI *get_t)(SAFEARRAY *, LONG *, void *);
+        auto pDim = (dim_t)tt_builtin_lookup("oleaut32", "SafeArrayGetDim");
+        auto pLb  = (bnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetLBound");
+        auto pUb  = (bnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetUBound");
+        auto pGet = (get_t)tt_builtin_lookup("oleaut32", "SafeArrayGetElement");
+        if (!pDim || !pLb || !pUb || !pGet || pDim(sa) != 1) return done(false);
+        LONG lb = 0, ub = -1;
+        if (FAILED(pLb(sa, 1, &lb)) || FAILED(pUb(sa, 1, &ub))) return done(false);
+        LONG cnt = (ub >= lb) ? (ub - lb + 1) : 0;
+        if (cnt < 0 || cnt > (1 << 20)) return done(false);
+        USHORT evt = v->vt & ~VT_ARRAY;
+        for (LONG i = 0; i < cnt; i++) {
+            LONG idx = lb + i;
+            if (target_cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
+                BYTE bval = 0;
+                if (evt == VT_UI1) {
+                    if (FAILED(pGet(sa, &idx, &bval))) return done(false);
+                } else if (evt == VT_I4 || evt == VT_UI4) {
+                    LONG lv = 0; if (FAILED(pGet(sa, &idx, &lv))) return done(false);
+                    bval = (BYTE)lv;
+                } else if (evt == VT_VARIANT) {
+                    VARIANT ev; tt_VariantInit(&ev);
+                    if (FAILED(pGet(sa, &idx, &ev))) return done(false);
+                    bool ok_e = true;
+                    if (ev.vt == VT_UI1) bval = ev.bVal;
+                    else if (ev.vt == VT_I2) bval = (BYTE)ev.iVal;
+                    else if (ev.vt == VT_UI2) bval = (BYTE)ev.uiVal;
+                    else if (ev.vt == VT_I4 || ev.vt == VT_INT) bval = (BYTE)ev.lVal;
+                    else if (ev.vt == VT_UI4 || ev.vt == VT_UINT) bval = (BYTE)ev.ulVal;
+                    else ok_e = false;
+                    tt_VariantClear(&ev);
+                    if (!ok_e) return done(false);
+                } else return done(false);
+                np.bytes.push_back(bval);
+            } else if (target_cim == (CIM_STRING | CIM_FLAG_ARRAY)) {
+                if (evt == VT_BSTR) {
+                    BSTR bs = nullptr;
+                    if (FAILED(pGet(sa, &idx, &bs))) return done(false);
+                    np.strs.push_back(bs ? u8(bs) : std::string());
+                    tt_SysFreeString(bs);
+                } else if (evt == VT_VARIANT) {
+                    VARIANT ev; tt_VariantInit(&ev);
+                    if (FAILED(pGet(sa, &idx, &ev))) return done(false);
+                    bool ok_e = (ev.vt == VT_BSTR);
+                    if (ok_e) np.strs.push_back(ev.bstrVal ? u8(ev.bstrVal) : std::string());
+                    tt_VariantClear(&ev);
+                    if (!ok_e) return done(false);
+                } else return done(false);
+            } else {
+                int32_t iv = 0;
+                if (evt == VT_I4 || evt == VT_UI4) {
+                    if (FAILED(pGet(sa, &idx, &iv))) return done(false);
+                } else if (evt == VT_VARIANT) {
+                    VARIANT ev; tt_VariantInit(&ev);
+                    if (FAILED(pGet(sa, &idx, &ev))) return done(false);
+                    bool ok_e = (ev.vt == VT_I4 || ev.vt == VT_UI4 || ev.vt == VT_I2 || ev.vt == VT_UI2);
+                    if (ev.vt == VT_I4 || ev.vt == VT_UI4) iv = ev.lVal;
+                    else if (ev.vt == VT_I2) iv = ev.iVal;
+                    else if (ev.vt == VT_UI2) iv = (int32_t)ev.uiVal;
+                    tt_VariantClear(&ev);
+                    if (!ok_e) return done(false);
+                } else return done(false);
+                np.i32s.push_back(iv);
+            }
+        }
         break;
     }
     default:
@@ -4944,12 +5050,166 @@ public:
             using rdk_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD);
             using rok_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
             using rqv_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+            using rsv_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+            using rdv_t = LONG (WINAPI *)(HANDLE, const WCHAR *);
             using rcls_t = LONG (WINAPI *)(HANDLE);
             auto pRck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
             auto pRdk = (rdk_t)tt_builtin_lookup("advapi32", "RegDeleteKeyExW");
             auto pRok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
             auto pRqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+            auto pRsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+            auto pRdv = (rdv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
             auto pRcls = (rcls_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+            if (ieq(m, "SetStringValue") || ieq(m, "SetExpandedStringValue")) {
+                LONG rc = !valid_hdef ? 6 : 0;
+                std::u16string sval;
+                bool has_val = false;
+                if (rc == 0 && in_params) {
+                    VARIANT v; tt_VariantInit(&v);
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"sValue", 0, &v, nullptr, nullptr); }
+                    if (SUCCEEDED(ghr) && v.vt == VT_BSTR) {
+                        if (v.bstrVal) sval.assign((const char16_t *)v.bstrVal);
+                        has_val = true;
+                    }
+                    tt_VariantClear(&v);
+                }
+                if (rc == 0 && !has_val) rc = 87 /* ERROR_INVALID_PARAMETER */;
+                if (rc == 0) {
+                    HANDLE hk = nullptr;
+                    rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x2u /* KEY_SET_VALUE */ | view, &hk) : 1;
+                    if (rc == 0 && hk) {
+                        DWORD rty = ieq(m, "SetExpandedStringValue") ? 2u /* REG_EXPAND_SZ */ : 1u /* REG_SZ */;
+                        rc = pRsv ? pRsv(hk, (const WCHAR *)valname.c_str(), 0, rty, (const BYTE *)sval.c_str(), (DWORD)((sval.size() + 1) * sizeof(WCHAR))) : 1;
+                        if (pRcls) pRcls(hk);
+                    }
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "SetDWORDValue") || ieq(m, "SetQWORDValue")) {
+                const bool is_qw = ieq(m, "SetQWORDValue");
+                LONG rc = !valid_hdef ? 6 : 0;
+                uint64_t uv = 0;
+                bool has_val = false;
+                if (rc == 0 && in_params) {
+                    VARIANT v; tt_VariantInit(&v);
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"uValue", 0, &v, nullptr, nullptr); }
+                    if (SUCCEEDED(ghr)) {
+                        if (v.vt == VT_I4 || v.vt == VT_INT) { uv = (uint32_t)v.lVal; has_val = true; }
+                        else if (v.vt == VT_UI4 || v.vt == VT_UINT) { uv = (uint32_t)v.ulVal; has_val = true; }
+                        else if (v.vt == VT_I2) { uv = (uint16_t)v.iVal; has_val = true; }
+                        else if (v.vt == VT_UI2) { uv = v.uiVal; has_val = true; }
+                        else if (v.vt == VT_UI1) { uv = v.bVal; has_val = true; }
+                        else if (v.vt == VT_I8) { uv = (uint64_t)v.llVal; has_val = true; }
+                        else if (v.vt == VT_UI8) { uv = v.ullVal; has_val = true; }
+                        else if (v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
+                            std::string s = u8(v.bstrVal);
+                            char *end = nullptr; errno = 0;
+                            unsigned long long parsed = strtoull(s.c_str(), &end, 10);
+                            if (s[0] != '-' && end != s.c_str() && *end == '\0' && errno != ERANGE) {
+                                uv = (uint64_t)parsed; has_val = true;
+                            }
+                        }
+                    }
+                    tt_VariantClear(&v);
+                }
+                if (rc == 0 && !has_val) rc = 87;
+                if (rc == 0) {
+                    HANDLE hk = nullptr;
+                    rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x2u /* KEY_SET_VALUE */ | view, &hk) : 1;
+                    if (rc == 0 && hk) {
+                        if (is_qw) {
+                            rc = pRsv ? pRsv(hk, (const WCHAR *)valname.c_str(), 0, 11u /* REG_QWORD */, (const BYTE *)&uv, 8) : 1;
+                        } else {
+                            DWORD dv = (DWORD)uv;
+                            rc = pRsv ? pRsv(hk, (const WCHAR *)valname.c_str(), 0, 4u /* REG_DWORD */, (const BYTE *)&dv, 4) : 1;
+                        }
+                        if (pRcls) pRcls(hk);
+                    }
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "SetBinaryValue") || ieq(m, "SetMultiStringValue")) {
+                const bool is_bin = ieq(m, "SetBinaryValue");
+                LONG rc = !valid_hdef ? 6 : 0;
+                prop vp;
+                bool has_val = false;
+                if (rc == 0 && in_params) {
+                    VARIANT v; tt_VariantInit(&v);
+                    HRESULT ghr;
+                    const WCHAR *pn = is_bin ? (const WCHAR *)u"uValue" : (const WCHAR *)u"sValue";
+                    { tt::AppCall app; ghr = in_params->Get(pn, 0, &v, nullptr, nullptr); }
+                    if (SUCCEEDED(ghr) && (v.vt & VT_ARRAY) && v.parray) {
+                        LONG cim = is_bin ? (CIM_UINT8 | CIM_FLAG_ARRAY) : (CIM_STRING | CIM_FLAG_ARRAY);
+                        if (prop_from_variant(vp, &v, cim) && !vp.null) has_val = true;
+                    }
+                    tt_VariantClear(&v);
+                }
+                if (rc == 0 && !has_val) rc = 87;
+                if (rc == 0) {
+                    HANDLE hk = nullptr;
+                    rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x2u /* KEY_SET_VALUE */ | view, &hk) : 1;
+                    if (rc == 0 && hk) {
+                        if (is_bin) {
+                            rc = pRsv ? pRsv(hk, (const WCHAR *)valname.c_str(), 0, 3u /* REG_BINARY */, vp.bytes.data(), (DWORD)vp.bytes.size()) : 1;
+                        } else {
+                            std::vector<WCHAR> msz;
+                            for (const auto &s : vp.strs) {
+                                std::u16string ws = tt_utf8_to_u16(s);
+                                msz.insert(msz.end(), (const WCHAR *)ws.data(), (const WCHAR *)ws.data() + ws.size());
+                                msz.push_back(0);
+                            }
+                            if (msz.empty()) msz.push_back(0);
+                            msz.push_back(0);
+                            rc = pRsv ? pRsv(hk, (const WCHAR *)valname.c_str(), 0, 7u /* REG_MULTI_SZ */, (const BYTE *)msz.data(), (DWORD)(msz.size() * sizeof(WCHAR))) : 1;
+                        }
+                        if (pRcls) pRcls(hk);
+                    }
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "DeleteValue")) {
+                HANDLE hk = nullptr;
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x2u /* KEY_SET_VALUE */ | view, &hk) : 1);
+                if (rc == 0 && hk) {
+                    rc = pRdv ? pRdv(hk, (const WCHAR *)valname.c_str()) : 1;
+                    if (pRcls) pRcls(hk);
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "CheckAccess")) {
+                DWORD req = 3u /* KEY_QUERY_VALUE | KEY_SET_VALUE */;
+                if (in_params) {
+                    VARIANT v; tt_VariantInit(&v);
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"uRequired", 0, &v, nullptr, nullptr); }
+                    if (SUCCEEDED(ghr) && (v.vt == VT_I4 || v.vt == VT_UI4)) req = (DWORD)v.ulVal;
+                    tt_VariantClear(&v);
+                }
+                HANDLE hk = nullptr;
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, req | view, &hk) : 1);
+                bool granted = false;
+                if (rc == 0 && hk) {
+                    granted = true;
+                    if (pRcls) pRcls(hk);
+                } else if (rc == 5 /* ERROR_ACCESS_DENIED */) {
+                    rc = 0;
+                    granted = false;
+                }
+                add_b(out, "bGranted", granted);
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
             if (ieq(m, "CreateKey")) {
                 HANDLE hk = nullptr;
                 LONG rc = !valid_hdef ? 6 : (pRck ? pRck(root, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20019u /* KEY_READ */ | 0x20006u /* KEY_WRITE */ | view, nullptr, &hk, nullptr) : 1);

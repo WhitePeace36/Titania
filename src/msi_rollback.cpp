@@ -19,6 +19,7 @@
 #include "util/readdir.h"
 #include "util/xattr_copy.h"
 #include "util/reg_list.h"
+#include "util/endian.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +27,7 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 
 namespace msi {
@@ -102,6 +104,56 @@ static void delete_key_if_empty(HKEY_ root, const ustr &key, DWORD view)
     if (reg_key_empty(root, key, view)) reg_delete_key(root, key, view);
 }
 
+/* Forward declarations for persistent meta-undo log (IND-1) */
+static std::string backup_dir(Journal *j);
+static Journal *outermost(Journal *j);
+static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &payload);
+static void meta_close(Journal *j);
+
+enum : uint8_t {
+    MU_REG_DEL_KEY = 1,
+    MU_REG_SET_VAL = 2,
+    MU_REG_DEL_VAL = 3,
+    MU_REG_TREE    = 4,
+    MU_SVC_DEL     = 5,
+    MU_SVC_CFG     = 6,
+    MU_SVC_STATE   = 7,
+    MU_SC_DEL      = 8,
+    MU_SC_PUT      = 9,
+};
+static void mu_u32(std::vector<uint8_t> &b, uint32_t v)
+{
+    size_t p = b.size(); b.resize(p + 4); tt_wr32_le(b.data() + p, v);
+}
+static void mu_bytes(std::vector<uint8_t> &b, const void *d, size_t n)
+{
+    mu_u32(b, (uint32_t)n);
+    if (n) b.insert(b.end(), (const uint8_t *)d, (const uint8_t *)d + n);
+}
+static void mu_ustr(std::vector<uint8_t> &b, const ustr &s) { mu_bytes(b, s.data(), s.size() * 2); }
+static void mu_tree(std::vector<uint8_t> &b, const RegTree &t)
+{
+    b.push_back(t.link ? 1 : 0);
+    mu_u32(b, (uint32_t)t.values.size());
+    for (const auto &v : t.values) {
+        mu_ustr(b, v.name);
+        mu_u32(b, v.type);
+        mu_bytes(b, v.data.data(), v.data.size());
+    }
+    mu_u32(b, (uint32_t)t.subkeys.size());
+    for (const auto &s : t.subkeys) {
+        mu_ustr(b, s.first);
+        mu_tree(b, s.second);
+    }
+}
+
+static uint32_t predef_root_code(HKEY_ root)
+{
+    for (uint32_t c = 0x80000000u; c <= 0x80000005u; c++)
+        if (root == (HKEY_)(intptr_t)(int32_t)c) return c;
+    return 0;
+}
+
 /* an undo step writes with the rights the change was made with: a nested installation's (RemoveExistingProducts
  * of a per-machine product) are replayed by the outer one, maybe per-user (review 182 F6) */
 void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
@@ -117,10 +169,16 @@ void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
     }
     size_t first = levels.size();
     while (first > 0 && !reg_key_exists(root, levels[first - 1], view)) first--;
+    const uint32_t rcode = predef_root_code(root);
     for (size_t i = first; i < levels.size(); i++) {
         if (!j->seen.insert("k" + key_id(root, levels[i], view)).second && i + 1 < levels.size()) continue;
         ustr k = levels[i];
         int mw = machine_writes;
+        if (rcode) {
+            std::vector<uint8_t> pl;
+            mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw); mu_ustr(pl, k);
+            meta_record(j, MU_REG_DEL_KEY, pl);
+        }
         j->undo.push_back([root, k, view, mw]() { MachineWrites w(mw); delete_key_if_empty(root, k, view); });
     }
 }
@@ -139,11 +197,27 @@ bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
     if (e && !tt_reg_gone(e)) return false;
     j->seen.insert(std::move(id));
     int mw = machine_writes;
-    if (!e) j->undo.push_back([root, key, view, v, mw]() {
-        MachineWrites w(mw);
-        if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view)) rb_log("value %s\\%s could not be restored", u8(key).c_str(), u8(v.name).c_str());
-    });
-    else j->undo.push_back([root, key, name, view, mw]() { MachineWrites w(mw); reg_delete_value(root, key, name, view); });
+    const uint32_t rcode = predef_root_code(root);
+    if (!e) {
+        if (rcode) {
+            std::vector<uint8_t> pl;
+            mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw);
+            mu_u32(pl, v.type); mu_ustr(pl, key); mu_ustr(pl, v.name); mu_bytes(pl, v.data.data(), v.data.size());
+            meta_record(j, MU_REG_SET_VAL, pl);
+        }
+        j->undo.push_back([root, key, view, v, mw]() {
+            MachineWrites w(mw);
+            if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view)) rb_log("value %s\\%s could not be restored", u8(key).c_str(), u8(v.name).c_str());
+        });
+    } else {
+        if (rcode) {
+            std::vector<uint8_t> pl;
+            mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw);
+            mu_ustr(pl, key); mu_ustr(pl, name);
+            meta_record(j, MU_REG_DEL_VAL, pl);
+        }
+        j->undo.push_back([root, key, name, view, mw]() { MachineWrites w(mw); reg_delete_value(root, key, name, view); });
+    }
     return true;
 }
 bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
@@ -153,6 +227,12 @@ bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
     auto t = std::make_shared<RegTree>();
     if (LONG e = read_tree(root, key, view, *t)) return tt_reg_gone(e);
     int mw = machine_writes;
+    if (uint32_t rcode = predef_root_code(root)) {
+        std::vector<uint8_t> pl;
+        mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw); mu_ustr(pl, key);
+        mu_tree(pl, *t);
+        meta_record(j, MU_REG_TREE, pl);
+    }
     j->undo.push_back([root, key, view, t, mw]() { MachineWrites w(mw); reg_delete_tree(root, key, view); write_tree(root, key, *t, view); });
     return true;
 }
@@ -362,6 +442,361 @@ void rb_dir_wanted(Journal *j, const ustr &win)
 }
 void rb_push(std::function<void()> f) { if (journal) journal->undo.push_back(std::move(f)); }
 
+/* ------------------------------------------------------------------ persistent meta-undo (IND-1) */
+
+static pthread_mutex_t g_meta_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<Journal *, int> g_meta_fds;
+
+static void meta_close(Journal *j)
+{
+    tt::ScopedLock lk(g_meta_mu);
+    auto it = g_meta_fds.find(j);
+    if (it != g_meta_fds.end()) {
+        if (it->second >= 0) close(it->second);
+        g_meta_fds.erase(it);
+    }
+}
+
+static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &payload)
+{
+    if (!j) return;
+    Journal *o = outermost(j);
+    if (o->dir.empty() && backup_dir(o).empty()) return;
+    if (o->lock < 0) return;
+    int fd = -1;
+    {
+        tt::ScopedLock lk(g_meta_mu);
+        auto it = g_meta_fds.find(o);
+        if (it != g_meta_fds.end()) fd = it->second;
+        else {
+            fd = openat(o->lock, "meta-undo", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0) g_meta_fds[o] = fd;
+        }
+    }
+    if (fd < 0) return;
+    std::vector<uint8_t> frame(9 + payload.size() + 4);
+    tt_wr32_le(frame.data(), 0x444E554Du /* "MUND" */);
+    tt_wr32_le(frame.data() + 4, (uint32_t)payload.size());
+    frame[8] = tag;
+    if (!payload.empty()) memcpy(frame.data() + 9, payload.data(), payload.size());
+    tt_wr32_le(frame.data() + 9 + payload.size(), 0x52444E45u /* "ENDR" */);
+    const off_t end = lseek(fd, 0, SEEK_END);
+    if (end >= 0 && !tt_write_all_fd(fd, frame.data(), frame.size())) (void)!ftruncate(fd, end);
+}
+
+void rb_note_registered(Journal *j)
+{
+    if (!j) j = journal;
+    if (!j) return;
+    Journal *o = outermost(j);
+    if (o->lock < 0) return;
+    int fd = openat(o->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+}
+
+void rb_note_shortcut(const ustr &lnk)
+{
+    Journal *j = journal;
+    if (!j) return;
+    std::string u = unix_path(lnk);
+    if (u.empty() || !j->seen.insert("sc" + u).second) return;
+    struct stat st;
+    if (lstat(u.c_str(), &st)) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            std::vector<uint8_t> pl;
+            mu_ustr(pl, lnk);
+            meta_record(j, MU_SC_DEL, pl);
+        }
+        return;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (1 << 20)) return;
+    std::vector<uint8_t> data;
+    if (!tt_read_regular_file(u.c_str(), data, 1u << 20)) return;
+    std::vector<uint8_t> pl;
+    mu_ustr(pl, lnk);
+    mu_bytes(pl, data.data(), data.size());
+    meta_record(j, MU_SC_PUT, pl);
+}
+
+void rb_note_svc_new(const ustr &name)
+{
+    Journal *j = journal;
+    if (!j) return;
+    std::vector<uint8_t> pl;
+    mu_ustr(pl, name);
+    meta_record(j, MU_SVC_DEL, pl);
+}
+
+void rb_note_svc_state(const ustr &name, bool start)
+{
+    Journal *j = journal;
+    if (!j) return;
+    std::vector<uint8_t> pl;
+    pl.push_back(start ? 1 : 0);
+    mu_ustr(pl, name);
+    meta_record(j, MU_SVC_STATE, pl);
+}
+
+void rb_note_svc_config(const ustr &name, DWORD type, DWORD start, DWORD errctl,
+                        const ustr &cmd, const ustr &group, const ustr &deps,
+                        const ustr &user, const ustr &display, const ustr &desc,
+                        const DWORD dw[8], const bool have[8], DWORD reset,
+                        const ustr &reboot, const ustr &command,
+                        const std::vector<DWORD> &actions, const ustr &privs,
+                        const std::vector<uint64_t> &sd)
+{
+    Journal *j = journal;
+    if (!j) return;
+    std::vector<uint8_t> pl;
+    mu_ustr(pl, name);
+    mu_u32(pl, type); mu_u32(pl, start); mu_u32(pl, errctl);
+    mu_ustr(pl, cmd); mu_ustr(pl, group); mu_ustr(pl, deps);
+    mu_ustr(pl, user); mu_ustr(pl, display); mu_ustr(pl, desc);
+    uint8_t mask = 0;
+    for (int i = 0; i < 8; i++) if (have[i]) mask |= (uint8_t)(1u << i);
+    pl.push_back(mask);
+    for (int i = 0; i < 8; i++) mu_u32(pl, dw[i]);
+    mu_u32(pl, reset);
+    mu_ustr(pl, reboot); mu_ustr(pl, command);
+    mu_u32(pl, (uint32_t)actions.size());
+    for (DWORD a : actions) mu_u32(pl, a);
+    mu_ustr(pl, privs);
+    mu_bytes(pl, sd.data(), sd.size() * sizeof(uint64_t));
+    meta_record(j, MU_SVC_CFG, pl);
+}
+
+namespace {
+struct MuReader {
+    const uint8_t *p;
+    size_t n, pos = 0;
+    bool u8(uint8_t &v) { if (pos >= n) return false; v = p[pos++]; return true; }
+    bool u32(uint32_t &v) { if (n - pos < 4) return false; v = tt_rd32_le(p + pos); pos += 4; return true; }
+    bool bytes(std::vector<uint8_t> &out) {
+        uint32_t sz = 0;
+        if (!u32(sz) || sz > n - pos) return false;
+        out.assign(p + pos, p + pos + sz);
+        pos += sz;
+        return true;
+    }
+    bool u16s(ustr &out) {
+        uint32_t sz = 0;
+        if (!u32(sz) || (sz & 1u) || sz > n - pos) return false;
+        out.resize(sz / 2);
+        if (sz) memcpy(out.data(), p + pos, sz);
+        pos += sz;
+        return true;
+    }
+    bool tree(RegTree &t, int depth = 0) {
+        if (depth > 512) return false;
+        uint8_t lnk = 0; uint32_t nv = 0, ns = 0;
+        if (!u8(lnk) || !u32(nv) || nv > 65536) return false;
+        t.link = lnk != 0;
+        t.values.resize(nv);
+        for (uint32_t i = 0; i < nv; i++) {
+            if (!u16s(t.values[i].name) || !u32(t.values[i].type) || !bytes(t.values[i].data)) return false;
+        }
+        if (!u32(ns) || ns > 65536) return false;
+        t.subkeys.resize(ns);
+        for (uint32_t i = 0; i < ns; i++) {
+            if (!u16s(t.subkeys[i].first) || !tree(t.subkeys[i].second, depth + 1)) return false;
+        }
+        return true;
+    }
+};
+}  // namespace
+
+static bool valid_predef_root(uint32_t r, HKEY_ &out)
+{
+    if (r < 0x80000000u || r > 0x80000005u) return false;
+    out = (HKEY_)(intptr_t)(int32_t)r;
+    return true;
+}
+
+static void replay_meta_undo(int dir_fd)
+{
+    int fd = openat(dir_fd, "meta-undo", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (16 << 20)) {
+        close(fd);
+        return;
+    }
+    std::vector<uint8_t> buf((size_t)st.st_size);
+    size_t got = 0;
+    while (got < buf.size()) {
+        ssize_t r = read(fd, buf.data() + got, buf.size() - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    buf.resize(got);
+
+    struct Rec { uint8_t tag; size_t off, len; };
+    std::vector<Rec> recs;
+    size_t pos = 0;
+    while (pos + 13 <= buf.size()) {
+        if (tt_rd32_le(buf.data() + pos) != 0x444E554Du) break;
+        uint32_t plen = tt_rd32_le(buf.data() + pos + 4);
+        if ((size_t)plen > buf.size() - pos - 13) break;
+        if (tt_rd32_le(buf.data() + pos + 9 + plen) != 0x52444E45u) break;
+        recs.push_back({ buf[pos + 8], pos + 9, plen });
+        pos += 13 + (size_t)plen;
+    }
+    if (recs.empty()) return;
+
+    Journal *prev = journal;
+    journal = nullptr;
+    typedef HANDLE (WINAPI *open_scm_t)(const WCHAR *, const WCHAR *, DWORD);
+    typedef HANDLE (WINAPI *open_svc_t)(HANDLE, const WCHAR *, DWORD);
+    typedef BOOL (WINAPI *close_svc_t)(HANDLE);
+    typedef BOOL (WINAPI *del_svc_t)(HANDLE);
+    typedef BOOL (WINAPI *ctrl_svc_t)(HANDLE, DWORD, void *);
+    typedef BOOL (WINAPI *start_svc_t)(HANDLE, DWORD, const WCHAR **);
+    typedef HANDLE (WINAPI *create_svc_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *);
+    typedef BOOL (WINAPI *change_svc_t)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *);
+    typedef BOOL (WINAPI *change2_t)(HANDLE, DWORD, void *);
+    typedef BOOL (WINAPI *setsd_t)(HANDLE, DWORD, const void *);
+
+    for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+        MuReader rd{ buf.data() + it->off, it->len, 0 };
+        switch (it->tag) {
+        case MU_REG_DEL_KEY: {
+            uint32_t r = 0, view = 0, mw = 0; ustr key; HKEY_ root = nullptr;
+            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u16s(key) && valid_predef_root(r, root)) {
+                MachineWrites w((int)mw);
+                delete_key_if_empty(root, key, view);
+            }
+            break;
+        }
+        case MU_REG_SET_VAL: {
+            uint32_t r = 0, view = 0, mw = 0, ty = 0; ustr key, name; std::vector<uint8_t> data; HKEY_ root = nullptr;
+            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u32(ty) && rd.u16s(key) && rd.u16s(name) && rd.bytes(data) && valid_predef_root(r, root)) {
+                MachineWrites w((int)mw);
+                reg_set(root, key, name, ty, data.data(), (DWORD)data.size(), view);
+            }
+            break;
+        }
+        case MU_REG_DEL_VAL: {
+            uint32_t r = 0, view = 0, mw = 0; ustr key, name; HKEY_ root = nullptr;
+            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u16s(key) && rd.u16s(name) && valid_predef_root(r, root)) {
+                MachineWrites w((int)mw);
+                reg_delete_value(root, key, name, view);
+            }
+            break;
+        }
+        case MU_REG_TREE: {
+            uint32_t r = 0, view = 0, mw = 0; ustr key; RegTree t; HKEY_ root = nullptr;
+            if (rd.u32(r) && rd.u32(view) && rd.u32(mw) && rd.u16s(key) && rd.tree(t) && valid_predef_root(r, root)) {
+                MachineWrites w((int)mw);
+                reg_delete_tree(root, key, view);
+                write_tree(root, key, t, view);
+            }
+            break;
+        }
+        case MU_SVC_DEL: {
+            ustr name;
+            if (rd.u16s(name)) {
+                HANDLE scm = api<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 0xF003Fu);
+                HANDLE svc = scm ? api<open_svc_t>("advapi32", "OpenServiceW")(scm, wc(name), 0xF01FFu) : nullptr;
+                if (svc) {
+                    DWORD st_buf[7] = {};
+                    api<ctrl_svc_t>("advapi32", "ControlService")(svc, 1 /* STOP */, st_buf);
+                    api<del_svc_t>("advapi32", "DeleteService")(svc);
+                    api<close_svc_t>("advapi32", "CloseServiceHandle")(svc);
+                }
+                if (scm) api<close_svc_t>("advapi32", "CloseServiceHandle")(scm);
+            }
+            break;
+        }
+        case MU_SVC_STATE: {
+            uint8_t start = 0; ustr name;
+            if (rd.u8(start) && rd.u16s(name)) {
+                HANDLE scm = api<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 0xF003Fu);
+                HANDLE svc = scm ? api<open_svc_t>("advapi32", "OpenServiceW")(scm, wc(name), 0xF01FFu) : nullptr;
+                if (svc) {
+                    DWORD st_buf[7] = {};
+                    if (start) api<start_svc_t>("advapi32", "StartServiceW")(svc, 0, nullptr);
+                    else api<ctrl_svc_t>("advapi32", "ControlService")(svc, 1 /* STOP */, st_buf);
+                    api<close_svc_t>("advapi32", "CloseServiceHandle")(svc);
+                }
+                if (scm) api<close_svc_t>("advapi32", "CloseServiceHandle")(scm);
+            }
+            break;
+        }
+        case MU_SVC_CFG: {
+            ustr name, cmd, group, deps, user, display, desc, reboot, command, privs;
+            uint32_t type = 0, start = 0, errctl = 0, dw[8] = {}, reset = 0, nact = 0;
+            uint8_t mask = 0;
+            std::vector<DWORD> actions;
+            std::vector<uint8_t> sd;
+            bool ok = rd.u16s(name) && rd.u32(type) && rd.u32(start) && rd.u32(errctl) &&
+                      rd.u16s(cmd) && rd.u16s(group) && rd.u16s(deps) && rd.u16s(user) &&
+                      rd.u16s(display) && rd.u16s(desc) && rd.u8(mask);
+            for (int i = 0; ok && i < 8; i++) ok = rd.u32(dw[i]);
+            ok = ok && rd.u32(reset) && rd.u16s(reboot) && rd.u16s(command) && rd.u32(nact) && nact <= 1024;
+            if (ok) {
+                actions.resize(nact);
+                for (uint32_t i = 0; ok && i < nact; i++) ok = rd.u32(actions[i]);
+                ok = ok && rd.u16s(privs) && rd.bytes(sd);
+            }
+            if (ok) {
+                HANDLE scm = api<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 0xF003Fu);
+                if (scm) {
+                    const WCHAR *g = wc(group), *u = user.empty() ? nullptr : wc(user), *dn = display.empty() ? nullptr : wc(display);
+                    HANDLE svc = api<open_svc_t>("advapi32", "OpenServiceW")(scm, wc(name), 0xF01FFu);
+                    BOOL done = svc ? api<change_svc_t>("advapi32", "ChangeServiceConfigW")(svc, type, start, errctl, wc(cmd), g, nullptr, wc(deps), u, nullptr, dn)
+                                    : (svc = api<create_svc_t>("advapi32", "CreateServiceW")(scm, wc(name), dn, 0xF01FFu, type, start, errctl, wc(cmd), g, nullptr, wc(deps), u, nullptr)) != nullptr;
+                    if (done && svc) {
+                        auto c2 = api<change2_t>("advapi32", "ChangeServiceConfig2W");
+                        const WCHAR *dp = wc(desc); c2(svc, 1 /* DESCRIPTION */, &dp);
+                        for (DWORD l : { 3u, 4u, 5u, 7u }) if (mask & (1u << l)) { DWORD v = dw[l]; c2(svc, l, &v); }
+                        if (mask & (1u << 2)) {
+                            static const DWORD none[2] = {};
+                            struct FA { DWORD reset; const WCHAR *reboot, *command; DWORD n; const DWORD *actions; } f = {
+                                reset, wc(reboot), wc(command), (DWORD)(actions.size() / 2), actions.empty() ? none : actions.data() };
+                            c2(svc, 2, &f);
+                        }
+                        if (mask & (1u << 6)) { const WCHAR *pr = wc(privs); c2(svc, 6, &pr); }
+                        if (!sd.empty()) api<setsd_t>("advapi32", "SetServiceObjectSecurity")(svc, 4, sd.data());
+                    }
+                    if (svc) api<close_svc_t>("advapi32", "CloseServiceHandle")(svc);
+                    api<close_svc_t>("advapi32", "CloseServiceHandle")(scm);
+                }
+            }
+            break;
+        }
+        case MU_SC_DEL: {
+            ustr lnk;
+            if (rd.u16s(lnk)) {
+                std::string u = unix_path(lnk);
+                if (!u.empty()) unlink(u.c_str());
+            }
+            break;
+        }
+        case MU_SC_PUT: {
+            ustr lnk; std::vector<uint8_t> data;
+            if (rd.u16s(lnk) && rd.bytes(data)) {
+                std::string u = unix_path(lnk);
+                if (!u.empty()) {
+                    std::string tmp = u + ".tt-sc-rb";
+                    unlink(tmp.c_str());
+                    int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+                    if (wfd >= 0) {
+                        bool wok = data.empty() || tt_write_all_fd(wfd, data.data(), data.size());
+                        if (close(wfd) != 0) wok = false;
+                        if (!wok || rename(tmp.c_str(), u.c_str())) unlink(tmp.c_str());
+                    }
+                }
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+    journal = prev;
+}
+
 /* ------------------------------------------------------------------ an installation that died */
 
 /* Its process is gone (fd, its folder, was locked by it and is ours now). None of its files is touched: what it did to the registry stays,
@@ -371,6 +806,8 @@ static void keep_backups(int fd, const std::string &dir)
 {
     struct stat st;
     const bool committed = !fstatat(fd, "done", &st, AT_SYMLINK_NOFOLLOW);   /* it died while it deleted its backups */
+    const bool registered = !fstatat(fd, "reg", &st, AT_SYMLINK_NOFOLLOW);
+    if (!committed && !registered) replay_meta_undo(fd);
     const int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     DIR *in = dfd < 0 ? nullptr : fdopendir(dfd);
     if (!in) { if (dfd >= 0) close(dfd); return; }
@@ -416,11 +853,12 @@ void rb_sweep(Package *log)
 /* committed: the installation stands. The list is renamed first: from here on a death leaves only things to delete */
 static void clear(Journal &j, bool committed = false)
 {
+    meta_close(&j);
     const bool own = !j.dir.empty();
     if (own && committed) rename((j.dir + "/list").c_str(), (j.dir + "/done").c_str());
     for (auto &b : j.backups) unlink(b.c_str());   /* restored ones are gone already */
     if (own) {
-        for (const char *n : { "/list", "/done" }) unlink((j.dir + n).c_str());
+        for (const char *n : { "/list", "/done", "/meta-undo", "/reg" }) unlink((j.dir + n).c_str());
         rmdir(j.dir.c_str());
         rmdir(j.dir.substr(0, j.dir.rfind('/')).c_str());
     }

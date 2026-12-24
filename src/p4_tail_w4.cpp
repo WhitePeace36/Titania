@@ -6161,11 +6161,22 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
         }
         if (tt_probe_com_iface(body, 3)) { tt::AppCall app; body->Release(); }
     }
-    WCHAR tmpdir[260] = {0};
     typedef DWORD (WINAPI *gtp_t)(DWORD, LPWSTR);
     auto gtp = w4_api<gtp_t>("kernel32", "GetTempPathW");
     std::u16string full;
-    if (gtp && gtp(260, tmpdir) > 0) full.assign((const char16_t *)tmpdir);
+    if (gtp) {
+        std::vector<WCHAR> tmpdir(260, 0);
+        DWORD tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
+        if (tn >= tmpdir.size()) {
+            tmpdir.assign((size_t)tn + 1, 0);
+            tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
+        }
+        if (tn > 0 && tn < tmpdir.size()) {
+            full.assign((const char16_t *)tmpdir.data(), tn);
+            if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
+        }
+    }
+    if (full.empty()) return E_FAIL;
     full += fname;
     typedef HANDLE (WINAPI *cfw_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);

@@ -438,18 +438,29 @@ static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
     DWORD status = 200, sz = sizeof status;
     if (h && q && url.size() > 4 && ieq(url.substr(0, 4), u"http")) q(h, 19 | 0x20000000 /* HTTP_QUERY_STATUS_CODE | NUMBER */, &status, &sz, nullptr);
     if (h && status == 200) {
-        WCHAR tmp[1024], file[1024];
-        api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW")(1024, tmp);
-        if (api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW")(tmp, (const WCHAR *)u"msi", 0, file)) {
-            std::string u = unix_path(wz(file));
-            int fd = -1;
-            if (!u.empty()) {
-                do { fd = open(u.c_str(), O_WRONLY | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-                struct stat st;
-                if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
-                if (fd >= 0) { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-            }
-            bool ok = fd >= 0;
+        auto gtp = api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+        std::vector<WCHAR> tmp(1024, 0);
+        DWORD tn = gtp ? gtp((DWORD)tmp.size(), tmp.data()) : 0;
+        if (tn >= tmp.size()) {
+            tmp.assign((size_t)tn + 1, 0);
+            tn = gtp((DWORD)tmp.size(), tmp.data());
+        }
+        ustr tdir = (tn > 0 && tn < tmp.size()) ? ustr((const char16_t *)tmp.data(), tn) : ustr();
+        if (!tdir.empty() && tdir.back() != u'\\' && tdir.back() != u'/') tdir.push_back(u'\\');
+        static std::atomic<uint32_t> dl_seq{0};
+        ustr file_w;
+        int fd = -1;
+        for (int attempt = 0; !tdir.empty() && attempt < 32 && fd < 0; attempt++) {
+            char nm[48];
+            snprintf(nm, sizeof nm, "msi%x%04x.tmp", (unsigned)getpid(), (unsigned)dl_seq.fetch_add(1, std::memory_order_relaxed) & 0xFFFFu);
+            file_w = tdir + u16(nm);
+            std::string u = unix_path(file_w);
+            if (u.empty()) break;
+            do { fd = open(u.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+            if (fd < 0 && errno != EEXIST) break;
+        }
+        if (fd >= 0) {
+            bool ok = true;
             std::vector<char> buf(65536);
             DWORD n = 0;
             while (ok && rd(h, buf.data(), buf.size(), &n) && n) {
@@ -461,8 +472,8 @@ static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
                     off += (size_t)w;
                 }
             }
-            if (fd >= 0) close(fd);
-            if (ok) { out = wz(file); downloaded = true; } else delete_file_w(wz(file));
+            if (close(fd) != 0) ok = false;
+            if (ok) { out = file_w; downloaded = true; } else delete_file_w(file_w);
         }
     }
     if (h) cl(h);
