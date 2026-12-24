@@ -692,25 +692,38 @@ static void t_rounds(const struct rounds *r)
 }
 
 /* ---- one layout, three threads that measure it without a pause: the fourth gets its turn (TERM-LOCKS-1: who gave the lock back had
- * it again before the thread it woke, so that one waited for hundreds of measurements). Counted in turns, not in time */
+ * it again before the thread it woke, so that one waited for hundreds of measurements). A measurement asks the program's inline object,
+ * which sleeps for 1 ms under the lock: every wait is long enough that the lock is kept for the waiting, on a PC of any speed. Then
+ * whoever waits is behind the one that has the lock and the others that came before it: 4 turns, and 1 for a late wake */
 static volatile LONG g_turns;
-static DWORD WINAPI turns_thread(void *p) { (void)p; for (int i = 1; !g_quit; i++) { rd_work(i); InterlockedIncrement(&g_turns); } return 0; }
+static HRESULT turn(int i)
+{
+    DWRITE_TEXT_METRICS m; DWRITE_TEXT_RANGE r = { 0, 3 };
+    HRESULT hr = IDWriteTextLayout_SetFontSize(g_lay, (FLOAT)(9 + i % 9), r);
+    return hr ? hr : IDWriteTextLayout_GetMetrics(g_lay, &m);
+}
+static DWORD WINAPI turns_thread(void *p) { (void)p; for (int i = 1; !g_quit; i++) { turn(i); InterlockedIncrement(&g_turns); } return 0; }
 static void t_turns(void)
 {
-    HANDLE c[3]; enum { MINE = 20 };
-    rd_open();
-    g_quit = 0;
+    HANDLE c[3]; enum { MINE = 20, WAITS = 2 };   /* the lock is taken twice in a turn */
+    LONG held = g_prog;
+    dw_open();
+    g_block = 0; g_quit = 0;
+    ULONGLONG t0 = GetTickCount64();
+    for (int i = 0; i < 4; i++) turn(i);
+    t0 = GetTickCount64() - t0;
+    CHECK(g_prog - held >= 4, "turns: %ld of 4 measurements asked the inline object", g_prog - held);
     for (int k = 0; k < N(c); k++) CHECK(c[k] = CreateThread(NULL, 0, turns_thread, NULL, 0, NULL), "turns: thread");
     while (g_turns < 3) Sleep(1);
     LONG at = g_turns;
-    for (int i = 0; i < MINE; i++) CHECK(!rd_work(i), "turns: %d", i);
+    for (int i = 0; i < MINE; i++) CHECK(!turn(i), "turns: %d", i);
     at = g_turns - at;
     g_quit = 1;
     CHECK(WaitForMultipleObjects(N(c), c, TRUE, 10000) == WAIT_OBJECT_0, "turns: a thread hangs");
     for (int k = 0; k < N(c); k++) CloseHandle(c[k]);
-    printf("turns: %ld of three threads during %d of a fourth\n", at, MINE);
-    CHECK(at <= 15 * MINE, "turns: %ld of the others for %d: the lock goes to who had it last", at, MINE);
-    rd_close();
+    printf("turns: %ld of three threads during %d of a fourth, a turn alone takes %.1f ms\n", at, MINE, t0 / 4.0);
+    CHECK(at <= (N(c) + 2) * WAITS * MINE, "turns: %ld of the others for %d: the lock goes to who had it last", at, MINE);
+    IDWriteTextLayout_Release(g_lay);
 }
 
 /* ---- ended in the program's ILockBytes, under the locks of 12 documents, each in a stream of the one before: none stays
