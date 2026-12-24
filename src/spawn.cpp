@@ -4365,7 +4365,7 @@ static void jobs_process_exited(tt_object *o, DWORD code, const job_usage &u, bo
     }
 }
 /* The job calls work on NTSTATUS (ntdll's Nt*JobObject); kernel32's are thin wrappers. Named jobs
- * live in this process's namespace index (tt_named_register): CreateJobObject/OpenJobObject of a
+ * live in this process's namespace index (tt_named_insert): CreateJobObject/OpenJobObject of a
  * name find them in this process, not in other processes. */
 extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
 namespace {
@@ -4750,9 +4750,14 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
     } else if (!init_sd.empty()) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     if (name) {
         o->name = cn ? cn : strdup(name);
+        const bool made = shm && !cross_existed;
         if (tt_object *ex = tt_named_insert(o)) {   /* atomic: two creators get one job */
             tt_object_release(o);
-            return open_existing(ex);
+            if (!made || !is_job(ex)) return open_existing(ex);
+            /* we made the job, a thread that opened it was here first (bug: both were told that it exists) */
+            tt::ScopedLock l(job_lock);
+            ((job *)ex->u.custom.data)->opened = false;
+            o = ex;
         }
     }
     HANDLE h = job_handle(o, inherit, access, tracked, name != NULL);

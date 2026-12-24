@@ -447,7 +447,7 @@ static HANDLE alloc_handle_sa_access(tt_object *o, const void *sa, DWORD access)
     return h;
 }
 static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known = nullptr, tt_share **early = nullptr);   /* known: the stat of fd; early: its mark, taken over */
-/* the caller's handle is counted (util/named_object.h) */
+/* the caller's handle is counted (util/named_object.h); NULL: the last error is set */
 static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, const void *sa = nullptr, bool track_file = false)
 {
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
@@ -456,12 +456,14 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
         if (s.hold >= 0) { tt_named_section_unhold(s.hold, s.slot, name); close(s.hold); }
         else if (name) tt_named_section_release(s.fd, name);
         close(s.fd); free(name);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
     o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = prot;
     if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
     if (track_file || s.hold >= 0 || (prot & 0x1000000u)) file_map_track(o, s.fd, prot);
-    o->name = name; tt_named_register(o);
+    o->name = name;
+    if (!(o = tt_named_publish(o))) tt_set_last_error(ERROR_INVALID_HANDLE);   /* the name belongs to another kind of object */
     return o;
 }
 /* Active file-backed section objects: enforces Win11 CreateFile share/truncate/delete rules while a
@@ -614,7 +616,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     tt_named_sec s; DWORD err = 0;
     if (!tt_named_section_open(nm, file_fd, size, prot, !refused, &s, &err, sa)) { free(pn); tt_set_last_error(refused && err == ERROR_FILE_NOT_FOUND ? refused : err); return NULL; }
     tt_object *o = section_object(s, s.existed ? s.prot : prot, pn ? pn : strdup(nm), sa, file_fd >= 0);
-    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!o) return NULL;
     DWORD eff = (from_cfm && s.existed) ? prot_to_section_access(o->u.mapping.prot) : (access | (raw_access & 0x01000000u));
     if (s.existed) {
         if (tt_nt_create_no_openif) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
@@ -815,7 +817,7 @@ static HANDLE open_section_u8(DWORD raw_access, bool inherit, LPCSTR name)
         tt_named_sec s;
         if (!tt_named_section_open(nm, -1, 0, 0, false, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
         o = section_object(s, s.prot, pn ? pn : strdup(name), nullptr, s.hold >= 0);
-        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        if (!o) return NULL;
     }
     if (!raw_access) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
