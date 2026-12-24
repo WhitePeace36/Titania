@@ -208,7 +208,7 @@ struct alignas(64) tt_sock {
     uint32_t afd_mute = 0;                     /* AFD epoll bits that completed no poll: masked in update_interest (m) */
     int peek_err = 0;                          /* host errno consumed by an internal MSG_PEEK, returned once by recv/SO_ERROR (m) */
     int connect_err = 0;                       /* host errno from last connect attempt, preserved across repeated connect_result_locked (m) */
-    bool err_told = false;                     /* ConnectEx or a non-blocking AF_UNIX connect() gave errs[4] to its caller: SO_ERROR stays 0 (Win11 26100) (m) */
+    bool err_told = false;                     /* ConnectEx, a blocking connect() or one of AF_UNIX gave errs[4] to its caller: SO_ERROR stays 0 (Win11 26100) (m) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
     uint32_t rq_waiting = 0, wq_waiting = 0;   /* 1: somebody may sleep until rq_len/wq_len is 0 or rd_shut/wr_shut is set (Dekker-paired, wait_queue, qlen_wake) */
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that

@@ -567,7 +567,7 @@ static void test_connect_refused(void)
         CHECK(connect(c, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAECONNREFUSED);
         CHECK(!WaitForSingleObject(ev, 5000) && !io.Status && out.count == 1 && out.e[0].flags == POLL_CONNECT_ERR && out.e[0].status == (int)0xC0000236);
         so_err = 0; el = sizeof so_err;
-        CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+        CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == 0);   /* connect() gave the error to its caller, SO_ERROR has none (Win11 26100, sweep279 soerror.blocking_connect.*) */
         closesocket(c);
     }
     closesocket(closed); CloseHandle(ev); CloseHandle(afd);
