@@ -25,6 +25,7 @@
 #include "titania.h"
 #include "prefix_tools.h"
 #include "remote_thread.h"
+#include "util/exit_code.h"
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
 extern bool tt_vm_page_is_private(const void *va);
@@ -757,7 +758,10 @@ int serve(int c, bool need_pidfd)
         break;
     }
     case HB_JOB:   /* a member of one of our jobs created a process (spawn.cpp checks the sender is a member, its parent) */
-        if (m.flags == JOB_LIFELINE) return SV_CLOSE;   /* fd stays open for as long as we live */
+        if (m.flags == JOB_LIFELINE) {   /* fd stays open for as long as we live */
+            if (fd >= 0 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) tt_own_exit_by_job();   /* (else: job_keep_members') */
+            return SV_CLOSE;
+        }
         if (fd >= 0) close(fd);
         fd = -1;
         r.status = (int32_t)tt_job_serve(m.handle, m.flags, (pid_t)m.access, sender, &r.handle, &out_fd);

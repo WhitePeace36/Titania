@@ -102,7 +102,7 @@ static int helper(HANDLE map, HANDLE ready, int child)
     Sleep(8000);
     return 3;
 }
-/* what: x exit, t TerminateProcess, c crash, w waits, opts: k the flag, l the flag after the assignment, r taken back, s silent
+/* what: x exit, t TerminateProcess, c crash, w waits, h closes the job's handle; opts: k the flag, l the flag after the assignment, r taken back, s silent
  * breakaway (the helper's child is not in the job), N a named job, A assigned by the CreateProcess of a job member (this process is in),
  * M the job is the first process's, inherited */
 static int holder(HANDLE map, HANDLE ready, HANDLE go, const char *what, const char *opts)
@@ -132,6 +132,7 @@ static int holder(HANDLE map, HANDLE ready, HANDLE go, const char *what, const c
     if (*what == 'x') ExitProcess(0x2A);
     if (*what == 'c') crash();
     if (*what == 't') TerminateProcess(GetCurrentProcess(), 0x2A);
+    if (*what == 'h') CloseHandle(job);
     Sleep(8000);
     return 18;
 }
@@ -165,6 +166,8 @@ static void job_case(const char *name, const char *exe, const char *what, const 
     }
     if (*what == 'w') TerminateProcess(h, 5);
     CHECK(WaitForSingleObject(h, 5000) == 0, "%s: the holder runs on", name);
+    DWORD c = ended(h), hc = *what == 'w' ? 5 : *what == 'c' ? 0xC0000005 : *what == 'h' ? 0 : 0x2A;
+    CHECK(c == hc, "%s: the holder's exit code is %lx, not %lx", name, c, hc);
     if (want & TAKE_BACK_LATE) {
         li.BasicLimitInformation.LimitFlags = 0;
         CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li), "%s: %lu", name, GetLastError());
@@ -173,6 +176,8 @@ static void job_case(const char *name, const char *exe, const char *what, const 
         const int lives = (want & (KEEP_ALL | SECOND_HANDLE | SECOND_NAMED | MADE_HERE)) || (i && (want & KEEP_CHILD));
         const DWORD r = m[i] ? WaitForSingleObject(m[i], lives ? 150 : 2000) : 0;
         CHECK(r == (lives ? WAIT_TIMEOUT : 0), "%s: the %s %s", name, i ? "helper's child" : "helper", lives ? "was ended" : "lives on");
+        /* Windows 11 26100 (run 22, q1440.exit.*): a member that the last handle ended has 0, however the holder went */
+        if (!lives && m[i]) CHECK(!(c = ended(m[i])), "%s: the exit code of the %s is %lx, not 0", name, i ? "helper's child" : "helper", c);
     }
     if (job) {   /* the last handle, by CloseHandle */
         CloseHandle(job);
@@ -180,6 +185,7 @@ static void job_case(const char *name, const char *exe, const char *what, const 
         for (int i = 0; i < 2; i++)
             CHECK(WaitForSingleObject(m[i], lives ? 150 : 2000) == (lives ? WAIT_TIMEOUT : 0), "%s: the %s %s", name, i ? "helper's child" : "helper",
                   lives ? "was ended by the last CloseHandle" : "lives on after the last CloseHandle");
+        for (int i = 0; i < 2 && !lives; i++) CHECK(!(c = ended(m[i])), "%s: the exit code of the %s is %lx, not 0", name, i ? "helper's child" : "helper", c);
     }
     for (int i = 0; i < 2; i++) if (m[i]) { TerminateProcess(m[i], 0); CloseHandle(m[i]); }
     CloseHandle(h); CloseHandle(ready); CloseHandle(go);
@@ -391,6 +397,8 @@ int main(int argc, char **argv)
             job_case("ended by another", self, "w", "k", END_ALL);
             job_case("the flag set last", self, "w", "l", END_ALL);
             job_case("the holder in its own job", self, "w", "kA", END_ALL);
+            job_case("the holder in its own job, by ExitProcess", self, "x", "kA", END_ALL);
+            job_case("the holder in its own job closes the handle", self, "h", "kA", END_ALL);
             job_case("a named job", self, "w", "kN", END_ALL);
             if (other[0]) job_case("a holder of the other architecture", other, "w", "k", END_ALL);
         } else if (!strcmp(mode, "stays")) {

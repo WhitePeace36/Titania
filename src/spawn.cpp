@@ -1362,7 +1362,7 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si, const
 {
     uint32_t code;
     if (shared_exit_code(o, &code) || (at && tt_exit_read(at.get(), &code))) return code;
-    if (!have_si) return at ? 1 : 0;   /* 1: ended from outside, as SIGKILL below; 0: nothing is known of it */
+    if (!have_si) return at ? at->code : 0;   /* (0: nothing is known of it) */
     if (si->si_code == CLD_EXITED) return (DWORD)si->si_status;
     switch (si->si_status) {
     case SIGSEGV: case SIGBUS: return 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
@@ -1370,6 +1370,7 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si, const
     case SIGFPE: return 0xC0000094;                 /* STATUS_INTEGER_DIVIDE_BY_ZERO */
     case SIGABRT: return 3;                         /* abort() */
     case SIGINT: return 0xC000013A;                 /* STATUS_CONTROL_C_EXIT */
+    case SIGKILL: return at ? at->code : 1;         /* by a job or from outside (util/exit_code.h) */
     default: return 1;
     }
 }
@@ -3823,8 +3824,10 @@ bool job_ofd_held(int fd, off_t off);
 void job_destroy(void *p)
 {
     job *j = (job *)p;
+    bool self;
     {
         tt::ScopedLock l(job_lock);
+        self = j->has_self && (j->limit_flags & 0x2000);
         for (size_t i = 0; i < all_jobs.size(); i++) if (all_jobs[i] == j) { all_jobs[i] = all_jobs.back(); all_jobs.pop_back(); break; }
         if (j->parent_id) for (job *c : all_jobs) if (c->parent_id == j->id) c->parent_id = j->parent_id;
         for (size_t i = 0; i < self_jobs.size(); i++) if (self_jobs[i] == j) { self_jobs.erase(self_jobs.begin() + (ptrdiff_t)i); break; }
@@ -3840,16 +3843,21 @@ void job_destroy(void *p)
         j->hold_fd = -1;
     }
     if (j->shm) { munmap(j->shm, sizeof(job_shm)); j->shm = nullptr; }
-    if (last_holder && (j->limit_flags & 0x2000) && !j->lines.empty()) {
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
+    const int look = last_holder && (j->limit_flags & 0x2000) && j->life >= 0 ? open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+    if (look < 0) self = false;   /* (in doubt nobody is ended) */
+    else {
         /* the pipe knows every holder (one has a duplicated handle, one opened the name): silent while we look, so that the
          * members end with our code. A holder that goes while we switch it on again is seen by the second look */
-        const auto closed = [j] { pollfd x = { j->lines[0].fd, 0, 0 }; return poll(&x, 1, 0) > 0 && (x.revents & POLLHUP); };
+        const auto closed = [look] { pollfd x = { look, 0, 0 }; return poll(&x, 1, 0) > 0 && (x.revents & POLLHUP); };
         for (const job::line &l : j->lines) fcntl(l.fd, F_SETFL, O_NONBLOCK);
-        if (j->life >= 0) { close(j->life); j->life = -1; }
+        close(j->life); j->life = -1;
         if (!closed()) {
             for (const job::line &l : j->lines) fcntl(l.fd, F_SETFL, O_NONBLOCK | O_ASYNC);
             last_holder = closed();
         }
+        close(look);
     }
     for (tt_object *o : j->procs) {
         if (last_holder && (j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE))
@@ -3863,6 +3871,9 @@ void job_destroy(void *p)
     tt_job_iorate_destroy(j);
     tt_win32u_job_destroyed(j);
     delete j;
+    /* we are a member ourselves (Windows 11 26100: ends as the others). By a signal, as they do: this may be the broker's thread
+     * (no TEB). One that is ending has its code already */
+    if (self && last_holder && tt_own_exit_claim(0)) { tt_console_exit(); kill(getpid(), SIGKILL); }
 }
 }
 /* (job_lock) the job's life pipe; false: it has none */
