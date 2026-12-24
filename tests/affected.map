@@ -10839,3 +10839,11 @@ src/formatmsg.cpp              ^test_ini_long_1440 others\b
 src/snmp_net_ext.cpp           ^test_ini_long_1440 others\b
 src/rpcrt4_ext.cpp             ^test_ini_long_1440 others\b
 tests/test_ini_long_1440.c     ^test_ini_long_1440\b
+# test_pipe_whole_1440: messages between processes arrive whole, reads that wait are woken
+src/pipe.cpp                   ^test_pipe_whole_1440\b
+src/iocp.cpp                   ^test_pipe_whole_1440\b
+src/spawn.cpp                  ^test_pipe_whole_1440 (given|mixed)
+src/console_input.cpp          ^test_pipe_ends_1440 raw
+src/crt_c99.cpp                ^test_pipe_ends_1440 raw
+src/kernel32_p3_ext.cpp        ^test_pipe_ends_1440 raw
+tests/test_pipe_whole_1440.c   ^test_pipe_whole_1440\b
