@@ -26,7 +26,8 @@ static struct crt {
     int (__cdecl *seek)(FILE *, long, int), (__cdecl *seek64)(FILE *, __int64, int), (__cdecl *getpos)(FILE *, __int64 *), (__cdecl *setpos)(FILE *, const __int64 *),
         (__cdecl *lread)(int, void *, unsigned), (__cdecl *setvbuf_)(FILE *, char *, int, size_t), (__cdecl *flush)(FILE *), (__cdecl *close_)(FILE *),
         (__cdecl *err)(FILE *), (__cdecl *eof)(FILE *), (__cdecl *no)(FILE *), (__cdecl *setmode_)(int, int), *(__cdecl *errno_)(void),
-        (__cdecl *getc_)(FILE *), (__cdecl *ungetc_)(int, FILE *);
+        (__cdecl *getc_)(FILE *), (__cdecl *ungetc_)(int, FILE *), (__cdecl *getw_)(FILE *);
+    char *(__cdecl *gets_)(char *, int, FILE *);
     long (__cdecl *lseek_)(int, long, int), (__cdecl *tell_)(int), (__cdecl *ftell_)(FILE *);
     void (__cdecl *rewind_)(FILE *), (__cdecl *clearerr_)(FILE *);
     wchar_t *(__cdecl *getws)(wchar_t *, int, FILE *);
@@ -39,7 +40,7 @@ static void load(struct crt *r, const char *dll)
     G(open_, "fopen"); G(read_, "fread"); G(write_, "fwrite"); G(seek, "fseek"); G(seek64, "_fseeki64"); G(getpos, "fgetpos"); G(setpos, "fsetpos");
     G(lread, "_read"); G(setvbuf_, "setvbuf"); G(flush, "fflush"); G(close_, "fclose"); G(err, "ferror"); G(eof, "feof"); G(no, "_fileno");
     G(setmode_, "_setmode"); G(errno_, "_errno"); G(getc_, "fgetc"); G(ungetc_, "ungetc"); G(lseek_, "_lseek"); G(tell_, "_tell"); G(ftell_, "ftell");
-    G(rewind_, "rewind"); G(clearerr_, "clearerr"); G(getws, "fgetws");
+    G(rewind_, "rewind"); G(clearerr_, "clearerr"); G(getws, "fgetws"); G(gets_, "fgets"); G(getw_, "_getw");
 }
 
 /* ================================================================== rows */
@@ -195,6 +196,55 @@ static void more(void)
         CHECK(*c->errno_() == 0, "%s: errno %d after a good %s", c->name, *c->errno_(), k ? "fgetws" : "fgetc");
         c->close_(f);
     }
+    /* ftell of text in the 512 bytes that are read after an fseek: also when _setmode came after them (CBR-8), and when a character
+     * is pushed back behind the last of them */
+    f = c->open_(name_, "rb");
+    long at;
+    c->read_(b, 1, 8, f); c->seek(f, 9000, 0); c->read_(b, 1, 8, f); c->setmode_(c->no(f), 0x4000);
+    at = c->ftell_(f);
+    CHECK(at == 9009 && !c->seek(f, 4, 1) && c->read_(b, 1, 8, f) == 8 && !memcmp(b, "0\n002338", 8), "%s: ftell after fseek, fread and _setmode: %ld, then %.8s", c->name, at, b);
+    c->close_(f);
+    for (int k = 0; k < 2; k++) {   /* 1: binary first */
+        f = c->open_(name_, k ? "rb" : "rt");
+        c->read_(b, 1, 8, f); c->seek(f, 9000, 0);
+        for (int i = 0; i < (k ? 512 : 448); i++) c->getc_(f);
+        CHECK(c->tell_(c->no(f)) == 9512 && c->ungetc_('\n', f) == '\n', "%s: 512 bytes after fseek", c->name);
+        if (k) c->setmode_(c->no(f), 0x4000);
+        at = c->ftell_(f);
+        CHECK(at == (k ? 9511 + 63 : 9510), "%s %d: ftell with the last of 512 bytes pushed back: %ld", c->name, k, at);
+        c->close_(f);
+    }
+    /* what was written goes to the file before the buffer is read into, however the reading begins (CBR-9) */
+    for (int m = 0; m < 5; m++) for (int how = 0; how < 7; how++) {
+        static const char *const md[] = { "w+b", "r+b", "a+b", "r+", "a+" };
+        static char got[20000];
+        const int small = how == 1, before = m ? 16 : 0, at0 = m == 2 || m == 4 ? before : 0;   /* 500 times 8: the reading begins in the buffer */
+        const unsigned n = small ? 500 : 512;
+        wchar_t w[9];
+        int v = 0;
+        HANDLE h = file(GENERIC_WRITE, CREATE_ALWAYS);
+        DWORD done = 0;
+        WriteFile(h, "0123456789ABCDEF", (DWORD)before, &done, NULL);
+        CloseHandle(h);
+        f = c->open_(name_, md[m]);
+        for (unsigned i = 0; i < n; i++) v += (int)c->write_(image + 8 * i, 1, 6, f) + (int)c->write_("..", 1, 2, f);
+        CHECK(v == (int)n * 8, "%s %s: fwrite", c->name, md[m]);
+        if (how == 0) c->read_(b, 1, 8, f);
+        else if (how == 1) { v = (int)c->read_(b, 1, 200, f); CHECK(v == 96, "%s %s: fread at the end of what was written: %d", c->name, md[m], v); }
+        else if (how == 2) c->getc_(f);
+        else if (how == 3) c->gets_(b, 9, f);
+        else if (how == 4) c->getws(w, 9, f);
+        else if (how == 5) c->getw_(f);
+        else c->read_(b, 1, 5000, f);
+        CHECK(!c->close_(f), "%s %s %d: fclose", c->name, md[m], how);
+        h = file(GENERIC_READ, OPEN_EXISTING);
+        ReadFile(h, got, sizeof got, &done, NULL);
+        CloseHandle(h);
+        v = done == (DWORD)(at0 + 4096) && !memcmp(got, "0123456789ABCDEF", (size_t)at0);
+        for (unsigned i = 0; v && i < n; i++) v = !memcmp(got + at0 + 8 * i, image + 8 * i, 6) && !memcmp(got + at0 + 8 * i + 6, "..", 2);
+        CHECK(v, "%s %s: %u bytes written, reading %d, fclose: %lu bytes in the file", c->name, md[m], n * 8, how, done);
+    }
+    make_file();
     /* Ctrl-Z in the first buffer of a longer text: it ends the text, for _read too, until something asks for the place (sweep369
      * text.*.ctrl_z.fgetc, .fread__read, .fread_fflush_fread; what ftell says at the very end is 1 less there: CFS-3) */
     static char z[5000];

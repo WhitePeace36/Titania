@@ -1452,8 +1452,8 @@ CDECL int flush_buffer(const FView &f)   /* (CDECL: no xmm6-15 spill in the call
 }
 /* _charbuf of a stream whose buffer is the runtime's own (else the character of an unbuffered one lies there): what the buffer
  * holds. BUF_BYTES: the bytes of the file before the descriptor's place; BUF_NEW: it was never filled; BUF_SEEK: emptied by an
- * fseek; BUF_SMALL: text out of SMALL_BUFSIZ bytes; BUF_OTHER: other text, or bytes of an earlier place */
-enum { BUF_BYTES, BUF_NEW, BUF_SEEK, BUF_SMALL, BUF_OTHER };
+ * fseek; BUF_OTHER: text, or bytes of an earlier place. With BUF_SMALL: out of SMALL_BUFSIZ bytes, which ftell of a text needs */
+enum { BUF_BYTES, BUF_NEW, BUF_SEEK, BUF_OTHER, BUF_SMALL = 4 };
 [[gnu::always_inline]] inline bool own_buffer(const FView &f) { return (f.flag() & (f.fl_mybuf() | f.fl_setvbuf())) == f.fl_mybuf(); }
 /* Reads the next bytes into the buffer, for a call that wants so many. After an fseek in a stream for reading 512 bytes, once
  * (Win11 26100, sweep357 c.*, e.*); not for a call that wants as much or more (not recorded, and it would be two reads) */
@@ -1461,11 +1461,11 @@ enum { BUF_BYTES, BUF_NEW, BUF_SEEK, BUF_SMALL, BUF_OTHER };
 {
     const bool own = own_buffer(f), small = own && f.charbuf() == BUF_SEEK && want < SMALL_BUFSIZ;
     int r = tt__read(f.file(), f.base(), small ? (unsigned)SMALL_BUFSIZ : (unsigned)f.bufsiz());
-    if (own) f.charbuf() = r <= 0 ? BUF_OTHER : get_fd_at(f.file()) >= 0 ? BUF_BYTES : small ? BUF_SMALL : BUF_OTHER;
+    if (own) f.charbuf() = r <= 0 ? BUF_OTHER | (f.charbuf() & BUF_SMALL) : (get_fd_at(f.file()) >= 0 ? BUF_BYTES : BUF_OTHER) | (small ? BUF_SMALL : 0);
     return r;
 }
 /* what the buffer holds is no longer what lies before the descriptor's place */
-void buffer_passed(const FView &f) { if (own_buffer(f) && f.charbuf() != BUF_NEW) f.charbuf() = BUF_OTHER; }
+void buffer_passed(const FView &f) { if (own_buffer(f) && f.charbuf() != BUF_NEW) f.charbuf() = BUF_OTHER | (f.charbuf() & BUF_SMALL); }
 /* a buffer for the stream; stdout on a terminal stays unbuffered, as stderr does on a terminal
  * (msvcrt.dll) or always (the UCRT) */
 bool alloc_buffer(const FView &f)
@@ -1508,6 +1508,7 @@ static CDECL int tt__filbuf(void *fp)
     if (f.flag() & f.fl_strg()) return EOF_;
     if (!buffered(f)) alloc_buffer(f);
     if (!(f.flag() & f.fl_read())) {
+        if ((f.flag() & f.fl_wrt()) && (f.flag() & f.fl_rw()) && flush_buffer(f)) return EOF_;   /* (bug: read over what was written) */
         if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
         else { f.flag() |= f.fl_err(); return EOF_; }        /* (Win11 26100, sweep315 close.*.a_read_error_before) */
     }
@@ -1624,9 +1625,11 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
         f.cnt() -= (int)k; f.ptr() += k;
         got += k; left -= k; d += k;
         if (!left) return n;
-    } else if (!(f.flag() & f.fl_read())) {
+    }
+    if (!(f.flag() & f.fl_read())) {
+        if ((f.flag() & f.fl_wrt()) && (f.flag() & f.fl_rw()) && flush_buffer(f)) return got / size;   /* as in _filbuf */
         if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
-        else { f.flag() |= f.fl_err(); return 0; }   /* (Win11 26100, sweep341 none.*) */
+        else { f.flag() |= f.fl_err(); return got / size; }   /* (Win11 26100, sweep341 none.*) */
     }
     if (!buffered(f)) alloc_buffer(f);
     while (left) {
@@ -2037,7 +2040,7 @@ static CDECL int64_t tt__ftelli64_nolock(void *fp)
             pos -= f.cnt();
             for (int k = 0; k + step <= f.cnt(); k += step) if (is_nl(f.ptr() + k)) pos -= step;
         } else {
-            pos -= own_buffer(f) && f.charbuf() == BUF_SMALL ? SMALL_BUFSIZ : f.bufsiz();
+            pos -= own_buffer(f) && (f.charbuf() & BUF_SMALL) ? SMALL_BUFSIZ : f.bufsiz();
             pos += f.ptr() - f.base();
             if (fdinfo(f)->wxflag & WX_READNL) pos -= step;
             for (char *p = f.base(); p + step <= f.ptr(); p += step) if (is_nl(p)) pos += step;
@@ -2058,7 +2061,7 @@ namespace {
  * the file has changed since. Where the buffer lies is worked out from where the descriptor is now (Win11 26100, sweep357 c.*, e.*) */
 [[gnu::always_inline]] inline bool seek_in_buffer(FILEu *f, int64_t off, int whence)
 {
-    if (whence == 2 || f->_cnt <= 0 || (f->_flag & (UIOREAD | UIOWRT | UIORW | UIOMYBUF | UIOSETVBUF)) != (UIOREAD | UIOMYBUF) || f->_charbuf != BUF_BYTES) return false;
+    if (whence == 2 || f->_cnt <= 0 || (f->_flag & (UIOREAD | UIOWRT | UIORW | UIOMYBUF | UIOSETVBUF)) != (UIOREAD | UIOMYBUF) || (f->_charbuf & ~BUF_SMALL) != BUF_BYTES) return false;
     int64_t first = f->_base - f->_ptr, last = f->_cnt;   /* the buffer, from here */
     if (whence == 1 ? off < first || off > last : off < 0) return false;
     if (int64_t at = get_fd_at(f->_file); whence == 0 && at > 0 && (off > at - 1 || off < at - 1 - (last - first))) return false;
