@@ -468,8 +468,12 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     HMODULE last = nullptr;
     if (__builtin_expect(in.at_end, 0)) {
         run_instance_actions(in);
-        if (in.held) last = race_give(in.held);
-        if (in.finalization_cb && !last) ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
+        const int given = in.held ? tt_module_hold(in.held, -1) : 1;
+        if (given != 1) last = in.held;
+        if (in.finalization_cb && (!last || given == -2)) {   /* (-2: not known; the waiters rely on it: before they are woken) */
+            ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
+            in.finalization_cb = nullptr;
+        }
     }
     if (in.disassociated) {
         if (df.g) {
@@ -902,7 +906,8 @@ void apply_env(item_owner *o, const callback_env *env)
         o->race_dll = env->RaceDll;   /* (no module, or one that goes right now: not called, as recorded) */
         if (tt_mem_readable(env, ENV_V1_FIN)) { o->finalization_cb = env->FinalizationCallback; actctx = env->ActivationContext; }
     }
-    o->actctx = tt_actctx_hold(actctx);   /* sweep413 where.*: NULL: the one that is active now; -1 (TpSetCallbackNoActivationContext): none */
+    /* sweep413 where.*: NULL: the one that is active now (not for I/O: not recorded, PLD-4); -1 (TpSetCallbackNoActivationContext): none */
+    if (actctx || o->kind != 'I') o->actctx = tt_actctx_hold(actctx);
     if (o->race_dll || o->actctx || o->finalization_cb) { o->run_bare = o->run; o->run = run_env; }
     group_add(o);   /* last: from here on another thread may close it */
 }
@@ -1558,9 +1563,9 @@ static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = m
 namespace {
 void left_behind(item_owner *o, tt_thread *t)
 {
-    /* what a callback left active stays for the next one after work and simple callbacks, not after QueueUserWorkItem (sweep413
-     * where.left_active_by_a_callback.*); nor after the other kinds, which were not recorded */
-    if (tt_actctx_used && !(o && (o == &simple_owner || o->kind == 'W' || o->kind == 'P'))) tt_actctx_leave(0);
+    /* what a callback left active stays for the next one, not after QueueUserWorkItem (sweep413 where.left_active_by_a_callback.*:
+     * work, simple; the other kinds as always here, not recorded: PLD-4) */
+    if (tt_actctx_used && o == &legacy_owner) tt_actctx_leave(0);
     bool ours = o && !tp_in_waiter && (o == &simple_owner || ((o->kind == 'W' || o->kind == 'T' || o->kind == 'P') && !o->free_legacy));
     if (t->imp_token) {
         tt_token_thread_exit(t);
@@ -2866,7 +2871,9 @@ static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULON
     if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread() */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };
     if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
+    callback_env none = {};
+    none.Version = 1; none.ActivationContext = (void *)(LONG_PTR)-1;
+    l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, flags & 0x4 /* WT_EXECUTEINWAITTHREAD: not recorded, PLD-4 */ ? &none : nullptr);
     if (!l->w) { delete l; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { tp_unreg(p, TP_KIND_LWAIT); delete (legacy_wait *)p; };
     l->w->repeat = !(flags & 0x8 /* WT_EXECUTEONLYONCE */); l->w->repeat_ms = ms;   /* before it is armed: no lock */
