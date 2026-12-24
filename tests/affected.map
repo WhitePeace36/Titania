@@ -10719,3 +10719,7 @@ src/seh32.cpp                  ^test_page_race_1440\b
 tests/test_page_race_1440.c    ^test_page_race_1440\b
 src/kernel32_ext.cpp           ^test_page_race_1440 calls\b
 src/ws2_32.cpp                 ^test_page_race_1440 calls\b
+src/msvcrt_io.cpp              ^test_crt_buffer_1440\b
+src/file.cpp                   ^test_crt_buffer_1440\b
+tests/test_crt_buffer_1440.c   ^test_crt_buffer_1440\b
+tests/crt_buffer_1440.h        ^test_crt_buffer_1440\b

@@ -192,15 +192,18 @@ static void test_seek(const struct crt *c)
                 pos += n;
                 break;
             case 3: if (c->fgetc_(f) != (unsigned char)big[pos]) bad++; pos++; break;
-            case 4:   /* pushed back: read again as it was pushed, gone after a seek */
+            case 4:   /* pushed back: read again as it was pushed; gone after a seek, but in a buffer that ucrtbase.dll keeps it stays
+                       * (sweep357 ucrtbase.i.ungetc_fseek_0, ucrtbase.i.ungetc_fseek_cur_0) */
                 n = m || (rnd() & 1);   /* "r+b" has to read first */
                 if (n) { if (c->fgetc_(f) != (unsigned char)big[pos]) bad++; pos++; }
                 if (!pos) break;
-                if (c->ungetc_((rnd() & 1) ? (unsigned char)big[pos - 1] : 'U', f) == EOF) { bad += n; break; }   /* no room before a buffer's first byte */
+                int ch = (rnd() & 1) ? (unsigned char)big[pos - 1] : 'U', kept = c->ucrt && !m && !vbuf && c->lseek_(c->fileno_(f), 0, SEEK_CUR) != pos;
+                if (c->ungetc_(ch, f) == EOF) { bad += n; break; }   /* no room before a buffer's first byte */
                 if (c->ftell_(f) != pos - 1) bad++;
-                if (rnd() & 1) { c->fgetc_(f); if (c->fseek_(f, -1, SEEK_CUR)) bad++; }
+                if (rnd() & 1) { c->fgetc_(f); if (c->lseek_(c->fileno_(f), 0, SEEK_CUR) == pos) kept = 0; /* nothing left in it */ if (c->fseek_(f, -1, SEEK_CUR)) bad++; }
                 else if (c->fseek_(f, 0, SEEK_CUR)) bad++;
                 pos--;
+                if (kept && ch != (unsigned char)big[pos] && (c->fgetc_(f) != ch || c->ungetc_((unsigned char)big[pos], f) == EOF)) bad++;   /* the file's own again, for the steps to come */
                 break;
             case 5: case 6: case 7:
                 to = pos + (long)(rnd() % 400) - 200;
