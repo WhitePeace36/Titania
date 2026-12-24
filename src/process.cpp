@@ -3444,6 +3444,8 @@ static void leave_system_pid(void)
 
 int main(int argc, char **argv)
 {
+    /* signals the starter had blocked stay blocked over exec (bug: SuspendThread hung, a blocked SIGSYS or SIGSEGV killed the start) */
+    { sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr); }
     leave_system_pid();
     argc = wine_cli_drop_loader(argc, argv);
     if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
