@@ -1015,12 +1015,12 @@ static void t_xaudio2(void)
     }
     TerminateProcess(GetCurrentProcess(), g_fail != 0);   /* (the engine is not taken down: not what is tested) */
 }
-static void all(void)
+static void all(int which)   /* 1: the users, 2: the rounds and the rest, 3: both */
 {
     HANDLE h[4]; struct job *at[4]; int n = 0, next = 0;
-    for (int i = 0; i < N(rounds); i++) job("rounds", rounds[i].name);
-    for (int i = 0; i < N(users); i++) { job("user", users[i].name); job("x", users[i].name)->exits = &users[i]; if (i < 6) job("waiter", users[i].name); }
-    job("turns", NULL); job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL); job("gdi", NULL); job("acm", NULL); job("xaudio2", NULL);
+    if (which & 2) for (int i = 0; i < N(rounds); i++) job("rounds", rounds[i].name);
+    if (which & 1) for (int i = 0; i < N(users); i++) { job("user", users[i].name); job("x", users[i].name)->exits = &users[i]; if (i < 6) job("waiter", users[i].name); }
+    if (which & 2) { job("turns", NULL); job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL); job("gdi", NULL); job("acm", NULL); job("xaudio2", NULL); }
     while (n || next < g_njobs) {
         while (n < N(h) && next < g_njobs) {
             struct job *j = &g_jobs[next++];
@@ -1042,6 +1042,7 @@ static void all(void)
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : NULL, *only = argc > 2 ? argv[2] : NULL;
+    const int which = !part ? 3 : !strcmp(part, "all1") ? 1 : !strcmp(part, "all2") ? 2 : 0;   /* the whole test, or one of its two entries */
     setvbuf(stdout, NULL, _IONBF, 0);
     g_big = VirtualAlloc(NULL, BIG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(g_big, "memory");
@@ -1059,7 +1060,7 @@ int main(int argc, char **argv)
         return 0;
     }
     memset(g_big, 1, BIG);
-    if (!part) { all(); goto done; }
+    if (which) { all(which); goto done; }
     if (!strcmp(part, "waiter")) for (int i = 0; i < 6; i++) if (!only || !strcmp(only, users[i].name)) t_waiter(&users[i]);
     if (!strcmp(part, "rounds")) for (int i = 0; i < N(rounds); i++) if (!only || !strcmp(only, rounds[i].name)) t_rounds(&rounds[i]);
     if (!strcmp(part, "turns")) t_turns();
@@ -1089,6 +1090,6 @@ int main(int argc, char **argv)
     }
 done:
     if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d): %s: %s\n", g_fail, part ? part : "all", g_why); return 1; }
-    if (!part) printf("TEST_TERM_LOCKS_1440 OK\n");   /* (a child's word is not the whole test's) */
+    if (which) printf("TEST_TERM_LOCKS_1440 OK\n");   /* (a child's word is not the whole test's) */
     return 0;
 }

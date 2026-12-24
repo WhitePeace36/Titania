@@ -800,7 +800,7 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
     size_t off = 0;
     bool lost = false;
     std::unordered_map<uint32_t, inotify_event *> moved_to;   /* by cookie: other threads' events may lie between a pair */
-    for (size_t o = 0; o < n;) {
+    for (size_t o = w->found; o < n;) {   /* (no moves before it) */
         auto *e = (inotify_event *)(buf + o);
         o += sizeof *e + e->len;
         if (e->mask & IN_MOVED_TO) moved_to[e->cookie] = e;
@@ -1055,7 +1055,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush, 
             if (!w->held.empty()) lost = handle_events(w, &comps, &dirs);
             if (dirs.empty()) end = 0;   /* no barriers this time: a rename in the rest has not ended by the next round */
             more = !w->held.empty();
-            if (!lister && w->held_pos >= goal) more = false;   /* later events: the watcher's */
+            if (!lister && (int64_t)(w->held_pos - goal) >= 0) more = false;   /* later events: the watcher's (held_pos: wrapped while some of found is left) */
             idle = !lost && w->held.empty() && w->to_watch.empty() && w->to_list.empty();
             if (idle) w->behind = false; else wroot = w->at;
             if (lost && w->subtree) for (const auto &kv : w->wds) if (kv.second.empty()) scan.push_back({ "", 0, kv.first });
