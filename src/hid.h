@@ -43,6 +43,17 @@ inline bool tt_hid_present(const tt_hid_dev *d) { return d && __atomic_load_n(&d
 bool tt_hid_copy_node(int i, char *out, size_t out_sz, bool *present = nullptr);
 /* the dev/coll a CreateFile path names ("\\?\hid#..."); implemented by devenum.cpp */
 bool tt_hid_path_lookup(const char *path, int *dev, int *coll);
+/* devenum.cpp: a controller's HID device (index) and its game collection; false: it has none */
+struct tt_joy_info;
+bool tt_joy_hid_coll(const tt_joy_info *j, int *dev, int *coll);
+/* the collection of a report descriptor made for a controller without one (out->pp: malloc) */
+bool tt_hid_describe(const uint8_t *desc, size_t len, tt_hid_coll *out);
+/* the input reports of a device beside the handles (raw input): opens its node for reading (-1: errno); then, whenever it can be
+ * read, one report of the collection as ReadFile gives it, c.len[0] bytes into buf (TT_HID_REPORT_MAX bytes). 0: another
+ * collection's report, -1: unplugged */
+#define TT_HID_REPORT_MAX (65536 + 1)
+int tt_hid_open_node(int dev);
+int tt_hid_read_node(int fd, int dev, const tt_hid_coll &c, uint8_t *buf);
 /* directory watched for hotplug (the /dev of the HID root) */
 const char *tt_hid_dev_dir(void);
 

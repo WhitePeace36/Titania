@@ -93,6 +93,19 @@ tools) talks to `/dev/hidraw*`.
   Pipe policies are stored, not used: every bulk transfer ends after 5 s.
 - The HID node of a pad that XInput serves carries `&IG_00`, as xinputhid's does, so programs that use both skip the HID view of it.
 
+**Raw input** (`src/user32_rawpads.cpp`, `src/user32_rawinput.cpp`): `WM_INPUT` with `RAWHID` blocks for the usages 4, 5 and 8 of the
+generic desktop page.
+- A pad whose hidraw node may be read is described (`RIDI_PREPARSEDDATA`, `RIDI_DEVICEINFO`) and read as hid.dll does it: the same
+  preparsed data, one report per block, the report ID first (0 without IDs), `InputReportByteLength` bytes.
+- Every other pad (xpad, Steam's virtual pads, a node without permission) has a descriptor made of its evdev controls in the numbering of
+  `tt_joy_layout_of` and sends a block when its state changes. Sony and Nintendo pads without permission on the node have it too, so
+  programs that know their own reports get nothing they understand: the udev rules of Steam give the permission.
+- The thread `tt-rawpads` and the open nodes exist only while such a usage is registered. evdev pads are followed by a listener on the
+  input thread. The list is the joystick layer's, so what Steam hides is hidden here too; pads that XInput serves have `&IG_00` in the name.
+- Pads take half of a queue's places for input at most (5000 `WM_INPUT`): then the newest state of a pad replaces the one before it, so a
+  program that does not read still gets the mouse and the keyboard.
+- Not yet: `RIDEV_EXINPUTSINK` does not ask whether the program in front has registered the usage; it gets the input in any case.
+
 ## GameInput (`src/gameinput.cpp`, `src/wnf.cpp`; redist entry `gameinput`)
 
 Microsoft's own GameInput runs: the redistributable (`titania --install-redist gameinput`, or a program's missing

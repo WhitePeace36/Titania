@@ -1,6 +1,7 @@
 /* user32_events.cpp: DefWindowProc, moving and sizing toplevels, backend events (Wayland thread), hot keys (split from user32.cpp) */
 #include "user32_internal.h"
 #include "portal.h"
+#include "user32_rawpads.h"
 
 /* ------------------------------------------------------------------ DefWindowProc */
 
@@ -1109,6 +1110,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
  * one flooded thread cannot overwrite its own queued events. */
 RAWINPUT tt_user32::raw_ring[RAW_RING];
 uint32_t tt_user32::raw_tag[RAW_RING];                          /* the entry's sequence number; 0: free or taken */
+uint8_t *tt_user32::raw_hid[RAW_RING];
 static uint32_t raw_next = 1;
 pthread_mutex_t tt_user32::raw_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread double raw_acc_x, raw_acc_y;   /* the sub-count remainder of the thread delivering the motion */
@@ -1117,7 +1119,7 @@ __thread bool tt_user32::in_system_cursor_move;                 /* SetCursorPos 
 __thread uint32_t tt_user32::cur_input_src_device;              /* per-thread GetCurrentInputMessageSource deviceType */
 __thread uint32_t tt_user32::cur_input_src_origin;              /* per-thread GetCurrentInputMessageSource originId */
 
-static HANDLE raw_push_locked(const RAWINPUT *ri)           /* raw_lock held */
+static inline __attribute__((always_inline)) HANDLE raw_push_locked(const RAWINPUT *ri)   /* raw_lock held */
 {
     uint32_t seq = raw_next++ & 0xFFFFFF;
     if (!seq) seq = raw_next++ & 0xFFFFFF;
@@ -1224,8 +1226,10 @@ void tt_user_input_batch_end(void)
  * first, so every event the full queue dropped overwrote the data of a queued one, and after a long UI
  * stall every queued WM_INPUT had lost its data, button and key events included). What comes to a full
  * queue is lost, moves too (recorded on Windows 11 26100, q1440.raw.12000_moves_of_1: 9987 messages, each
- * with its own move, their sum 9987). Lock order: queue, then ring. */
-static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_injected = false, LPARAM remote_extra = 0)
+ * with its own move, their sum 9987). Lock order: queue, then ring.
+ * Pad: with p's report (*hid, malloc'ed: what is to be freed comes back in it). */
+template <bool Pad = false>
+static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_injected = false, LPARAM remote_extra = 0, raw_pad *p = nullptr, uint8_t **hid = nullptr)
 {
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
@@ -1233,8 +1237,22 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     const uint16_t qs = QS_RAWINPUT_;
     const bool inj = in_send_input || remote_injected;
     const LPARAM ext = in_send_input ? (LPARAM)injected_extra : (remote_injected ? remote_extra : 0);
-    const uint16_t raw_src = input_src_pack(ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, inj ? IMO_INJECTED_ : IMO_HARDWARE_);
+    const uint16_t raw_src = input_src_pack(Pad ? IMDT_UNAVAILABLE_ : ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, inj ? IMO_INJECTED_ : IMO_HARDWARE_);
     msgq_lock(q);
+    if constexpr (Pad)
+        /* pads report up to 1000 times a second whether or not anything moves: of a program that does not read they get half of the
+         * places at most, the rest is left to the mouse and the keyboard, and the newest state replaces the one before it */
+        if (msgq_n(q, QS_RAWINPUT_) >= QINPUT_MAX / 2) {
+            int e = q->tail;                 /* its newest one, if the program has not taken it out yet */
+            do e = e == q->head ? -1 : (e - 1) & q->mask; while (e >= 0 && (q->e[e].msg.message != WM_INPUT || q->e[e].msg.lParam != (LPARAM)p->last));
+            if (e >= 0) {
+                pthread_mutex_lock(&raw_lock);
+                int i = raw_index_locked((uintptr_t)p->last);
+                if (i >= 0) std::swap(raw_hid[i], *hid);
+                pthread_mutex_unlock(&raw_lock);
+                if (i >= 0) { msgq_unlock(q); return true; }
+            }
+        }
     if (!msgq_room(q, qs)) {
         msgq_unlock(q);
         TT_FIXME("message queue overflow: raw input dropped\n");
@@ -1242,6 +1260,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     }
     pthread_mutex_lock(&raw_lock);
     HANDLE hr = raw_push_locked(ri);
+    if constexpr (Pad) { p->last = hr; std::swap(raw_hid[raw_index_locked((uintptr_t)hr)], *hid); }
     pthread_mutex_unlock(&raw_lock);
     q->e[q->tail].msg = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos_get() };
     q->e[q->tail].hw = false;
@@ -1261,19 +1280,24 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
 /* WM_INPUT to the registration's target (the focus window without one). A process without the
  * foreground gets raw input only with RIDEV_(EX)INPUTSINK, as RIM_INPUTSINK (bug: one target for every
  * device, the last one registered, and always RIM_INPUT) */
-void tt_user32::post_raw(RAWINPUT *ri, bool remote_fg_consumed)
+static inline __attribute__((always_inline)) tt_window *raw_receiver(const raw_route &rt, bool remote_fg_consumed, bool *in_front)
 {
-    raw_route rt = raw_route_get(ri->dwType == 0 ? raw_mouse_rt : raw_kbd_rt);
-    if (!rt.on) return;
-    bool fg = raw_foreground();
+    if (!rt.on) return NULL;
+    bool fg = *in_front = raw_foreground();
     if (!fg) {
-        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
-        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && remote_fg_consumed) return;
+        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return NULL;
+        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && remote_fg_consumed) return NULL;
     }
     tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
     if (!t) t = tt_window_get(focus_hwnd);
     if (!t) t = tt_window_get(active_hwnd);
     if (!t) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));   /* the focus event waits for a low-level hook */
+    return t;
+}
+void tt_user32::post_raw(RAWINPUT *ri, bool remote_fg_consumed)
+{
+    bool fg;
+    tt_window *t = raw_receiver(raw_route_get(ri->dwType == 0 ? raw_mouse_rt : raw_kbd_rt), remote_fg_consumed, &fg);
     if (!t) return;
     ri->wParam = fg ? 0 /* RIM_INPUT */ : 1 /* RIM_INPUTSINK */;
     if (in_send_input) {
@@ -1282,6 +1306,22 @@ void tt_user32::post_raw(RAWINPUT *ri, bool remote_fg_consumed)
         else ri->d.kb.ExtraInformation = (ULONG)injected_extra;
     }
     queue_raw(t->thread, t->hwnd, ri);
+}
+/* a controller's input report, p.coll->len[0] bytes with the report ID first (user32_rawpads.cpp). shortcut: RIDEV_EXINPUTSINK in the
+ * background always gets it: the foreground process is not asked whether it has registered the usage (as for the keyboard) */
+void tt_user32::post_raw_hid(const raw_route &rt, raw_pad &p, const uint8_t *report)
+{
+    bool fg;
+    tt_window *t = raw_receiver(rt, false, &fg);
+    if (!t) return;
+    const raw_hid_head head = { p.coll->len[0], 1 };
+    uint8_t *b = (uint8_t *)malloc(head.dwSizeHid);
+    if (!b) return;
+    memcpy(b, report, head.dwSizeHid);
+    RAWINPUT ri = { 2 /* RIM_TYPEHID */, 0, (HANDLE)(RAW_JOY_BASE + p.id), fg ? 0u : 1u, { 0 } };
+    memcpy(&ri.d, &head, sizeof head);
+    queue_raw<true>(t->thread, t->hwnd, &ri, false, 0, &p, &b);
+    free(b);
 }
 bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {

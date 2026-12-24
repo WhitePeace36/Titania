@@ -2389,6 +2389,13 @@ static tt_hid_dev *pad_hid(const tt_joy_info *j)
     tt_hid_dev *d = di >= 0 ? tt_hid_get(di) : nullptr;
     return d && d->ncoll > 0 ? d : nullptr;
 }
+bool tt_joy_hid_coll(const tt_joy_info *j, int *dev, int *coll)
+{
+    tt_hid_dev *d = pad_hid(j);
+    if (!d || (*coll = game_coll(d)) < 0) return false;
+    *dev = hid_of_input(j->syspath, tt_hid_count());
+    return tt_hid_get(*dev) == d;
+}
 /* the interface path of the pad's HID game collection, the one SetupDi lists (DIPROP_GUIDANDPATH, RIDI_DEVICENAME);
  * a pad without hidraw device gets the same form, named after its physical position */
 void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n)

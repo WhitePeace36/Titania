@@ -8,6 +8,11 @@
   unplug NODE
   read MS                          after MS ms take all reports of the HID pad; their numbers go to <dir>/got
   drop                             the HID pad's connections break
+  hidpad N KIND [MODE]             a USB game controller with hidraw node N; SYSDIR @N of plug is an input device below it
+  report N HEX [COUNT]             it sends that report so many times
+  conns N                          how many have its node open; to <dir>/got
+  unhid N
+  mode N MODE                      permissions of its node
   quit
 Usage: python3 -I tests/fake_dinput.py <dir> [timeout-seconds]
 """
@@ -20,6 +25,8 @@ KINDS = {   # name, id, bus, keys, axes, force feedback
     "stick":    ("Test Stick", "046d c215", 3, range(0x120, 0x124), "0 1 5 6", True),
     "wheel":    ("Test Wheel", "046d c24f", 3, range(0x120, 0x124), "0 9 10", False),
     "gaspad":   ("Test BT Pad", "045e 0b13", 5, range(0x130, 0x13f), "0 1 2 5 9 10", False),
+    "xbox":     ("Microsoft X-Box 360 pad", "045e 028e", 3, range(0x130, 0x13f), "0 1 2 3 4 5 16 17", False),
+    "sony":     ("Test Sony Pad", "054c 0ce6", 3, range(0x130, 0x13f), "0 1 2 3 4 5 16 17", False),
     "receiver": ("Test Receiver Pad", "045e 0719", 3, range(0x130, 0x13f), "0 1 2 3 4 5", False),
     "bluetooth": ("Test Wireless Pad", "054c 09cc", 5, range(0x130, 0x13f), "0 1 2 3 4 5", False),
     # the kernel's gamepad specification: a D-pad of buttons, HAT1 for the upper triggers
@@ -39,9 +46,10 @@ class Pad:
         h = f"TITANIA-PAD 1\nname {name}\nid {ids}\nbus {bus}\nkey {' '.join(map(hex, keys))}\n"
         h += "".join(f"abs {a} 0 65535\n" for a in axes.split())
         if sysdir:
-            os.makedirs(f"{d}/sys/{sysdir}", exist_ok=True)
-            if uniq: write(f"{d}/sys/{sysdir}/uniq", uniq + "\n")
-            h += f"sys {d}/sys/{sysdir}\n"
+            sysdir = f"{hidpads[sysdir[1:]].dev}/input/input1" if sysdir[0] == "@" else f"{d}/sys/{sysdir}"
+            os.makedirs(sysdir, exist_ok=True)
+            if uniq: write(f"{sysdir}/uniq", uniq + "\n")
+            h += f"sys {sysdir}\n"
         self.hdr = (h + ("ff\n" if ff else "") + "end\n").encode()
         self.path, self.conns = f"{d}/input/{node}", []
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -55,6 +63,39 @@ class Pad:
     def unplug(self):
         for c in self.conns: c.close()
         self.s.close(); os.unlink(self.path)
+
+# game controllers with a hidraw node: vendor and product, report descriptor
+GAME = {
+    # as Sony's: numbered reports, sticks on X Y Z Rz, triggers on Rx Ry, hat, 14 buttons, vendor bits; then a second top-level
+    # collection (consumer control, report 2)
+    "sony": ("054c 0ce6", "05010905a1018501" "09300931093209350933093415 0026ff0075089506 8102".replace(" ", "") +
+             "150025073500463b0165147504950109398142" "6500" "05091901290e150025017501950e8102" "0600ff0920750695018102"
+             "c0" "050c0901a1018502" "09e909ea15002501750195028102" "750695018101" "c0"),
+    # a joystick without report IDs: X Y, 8 buttons
+    "stick": ("0079 0006", "05010904a101" "0930093115 0026ff00750895028102".replace(" ", "") + "05091901290815002501750195088102" "c0"),
+}
+class HidPad:
+    def __init__(self, n, kind, mode="600"):
+        self.n, (ids, desc) = n, GAME[kind]
+        vid, pid = ids.split()
+        u = f"{d}/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-{n}"
+        for f, v in (("idVendor", vid), ("idProduct", pid), ("bNumInterfaces", " 1"), ("bcdDevice", "0102"), ("manufacturer", "Test"), ("product", "Pad"),
+                     ("1-0:1.0/bInterfaceNumber", "00"), ("1-0:1.0/bInterfaceClass", "03"), ("1-0:1.0/bInterfaceSubClass", "00"), ("1-0:1.0/bInterfaceProtocol", "00")):
+            write(f"{u}/{f}", v + "\n")
+        self.dev, self.cls, self.node = f"{u}/1-0:1.0/0003:{vid}:{pid}.000{n}", f"{d}/hid/sys/class/hidraw/hidraw{n}", f"{d}/hid/dev/hidraw{n}"
+        write(f"{self.dev}/uevent", f"DRIVER=hid-generic\nHID_ID=0003:0000{vid}:0000{pid}\nHID_NAME=Test {kind}\nHID_PHYS=usb-{n}/input0\nHID_UNIQ=\n")
+        write(f"{self.dev}/report_descriptor", bytes.fromhex(desc))
+        os.makedirs(self.cls)
+        if not os.path.islink(f"{self.cls}/device"): os.symlink(self.dev, f"{self.cls}/device")
+        self.conns, self.s = [], socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.s.bind(self.node); os.chmod(self.node, int(mode, 8)); self.s.listen(8); self.s.setblocking(False)
+    def live(self):
+        for c in list(self.conns):
+            if select.select([c], [], [], 0)[0] and not c.recv(64): self.conns.remove(c); c.close()
+        return self.conns
+    def unplug(self):
+        for c in self.conns: c.close()
+        self.s.close(); os.unlink(self.node); os.unlink(f"{self.cls}/device"); os.rmdir(self.cls)
 
 # the HID pad: a USB device (interface 0) with 8 bytes in and 4096 out (few fill
 # the socket), no report IDs
@@ -70,7 +111,7 @@ os.makedirs(f"{d}/hid/sys/class/hidraw/hidraw0"); os.symlink(dev, f"{d}/hid/sys/
 os.makedirs(f"{d}/hid/dev"); os.makedirs(f"{d}/input")
 hidraw = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hidraw.bind(f"{d}/hid/dev/hidraw0"); hidraw.listen(8); hidraw.setblocking(False)
 write(f"{d}/sys/usb/1-7/idVendor", "045e\n")
-hid_conns, pads, got = [], {}, []
+hid_conns, pads, got, hidpads = [], {}, [], {}
 
 def read_reports():
     for c in hid_conns:
@@ -83,8 +124,10 @@ def read_reports():
 cmd = f"{d}/cmd"
 print("FAKE DINPUT READY", flush=True)
 while time.time() < end:
-    for s in select.select([hidraw] + [p.s for p in pads.values()], [], [], 0.003)[0]:
+    for s in select.select([hidraw] + [p.s for p in [*pads.values(), *hidpads.values()]], [], [], 0.003)[0]:
+        h = next((h for h in hidpads.values() if h.s is s), None)
         if s is hidraw: hid_conns.append(s.accept()[0])
+        elif h: h.conns.append(s.accept()[0])
         else: next(p for p in pads.values() if p.s is s).accept()
     if not os.path.exists(cmd): continue
     a = open(cmd).read().split()
@@ -100,5 +143,12 @@ while time.time() < end:
     elif a[0] == "drop":
         for c in hid_conns: c.shutdown(socket.SHUT_RDWR)    # closed with reports in it, it would say ECONNRESET, which hidraw never does
         dropped, hid_conns = hid_conns, []
+    elif a[0] == "hidpad": hidpads[a[1]] = HidPad(*a[1:])
+    elif a[0] == "report":
+        for c in hidpads[a[1]].live():
+            for i in range(int(a[3]) if len(a) > 3 else 1): c.send(bytes.fromhex(a[2]))
+    elif a[0] == "conns": write(f"{d}/got", f"{len(hidpads[a[1]].live())}\n")
+    elif a[0] == "mode": os.chmod(hidpads[a[1]].node, int(a[2], 8))
+    elif a[0] == "unhid": hidpads.pop(a[1]).unplug()
     os.unlink(cmd)
     if a[0] == "quit": break
