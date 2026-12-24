@@ -9249,7 +9249,7 @@ void tt_tls_free_thread(tt_thread *t)
     }
     pthread_mutex_unlock(&tls_lock);
     if (blocks) {
-        for (int i = 0; i < count; i++) tls_free_block(blocks[i]);
+        for (int i = 0; i < count; i++) if (blocks[i]) tls_free_block(blocks[i]);
         tt_heap_free(blocks);
     }
     for (void **old_arr : retired) tt_heap_free(old_arr);

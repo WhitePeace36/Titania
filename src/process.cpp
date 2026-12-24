@@ -889,13 +889,20 @@ static void process_params_fill(void)
 struct dead_tid_entry { DWORD tid, code; };
 static dead_tid_entry dead_tid_ring[256];
 static unsigned dead_tid_pos;
+static uint16_t dead_tid_at[1024];   /* how many of them have an id with this remainder: nearly always 0 for a thread that starts or ends, and nothing is searched */
 static pthread_mutex_t dead_tid_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: never nest with tt_threads_lock */
 
+/* (dead_tid_lock) */
+static dead_tid_entry *dead_tid_find(DWORD tid)
+{
+    if (dead_tid_at[tid & 1023u]) for (auto &e : dead_tid_ring) if (e.tid == tid) return &e;
+    return nullptr;
+}
 static void dead_tid_clear(DWORD tid)
 {
     if (!tid) return;
     pthread_mutex_lock(&dead_tid_lock);
-    for (auto &e : dead_tid_ring) if (e.tid == tid) { e.tid = 0; break; }
+    if (dead_tid_entry *e = dead_tid_find(tid)) { e->tid = 0; dead_tid_at[tid & 1023u]--; }
     pthread_mutex_unlock(&dead_tid_lock);
 }
 
@@ -903,11 +910,12 @@ static void dead_tid_record(DWORD tid, DWORD code)
 {
     if (!tid) return;
     pthread_mutex_lock(&dead_tid_lock);
-    bool found = false;
-    for (auto &e : dead_tid_ring) if (e.tid == tid) { e.code = code; found = true; break; }
-    if (!found) {
-        dead_tid_ring[dead_tid_pos & 255u] = { tid, code };
-        dead_tid_pos++;
+    if (dead_tid_entry *e = dead_tid_find(tid)) e->code = code;
+    else {
+        e = &dead_tid_ring[dead_tid_pos++ & 255u];
+        if (e->tid) dead_tid_at[e->tid & 1023u]--;
+        *e = { tid, code };
+        dead_tid_at[tid & 1023u]++;
     }
     pthread_mutex_unlock(&dead_tid_lock);
 }
@@ -978,13 +986,11 @@ void tt_process::thread_list_remove(tt_thread *t)
 bool tt_process::tt_thread_dead_exit_code(DWORD tid, DWORD *code)
 {
     if (!tid) return false;
-    bool ok = false;
     pthread_mutex_lock(&dead_tid_lock);
-    for (const auto &e : dead_tid_ring) {
-        if (e.tid == tid) { if (code) *code = e.code; ok = true; break; }
-    }
+    const dead_tid_entry *e = dead_tid_find(tid);
+    if (e && code) *code = e->code;
     pthread_mutex_unlock(&dead_tid_lock);
-    return ok;
+    return e;
 }
 /* The tt_thread itself: recycled when the last reference goes -- the host thread's (dropped once reap_threads has
  * joined it: threads ended by TerminateThread or ExitProcess, the main thread and adopted host threads keep theirs)
@@ -2124,12 +2130,17 @@ void tt_stopped_stack_free(tt_thread *t)
 }
 /* A stack for the program (tt_vm_stack_alloc), with room below it for the host's code: as much as the main thread of a Linux
  * program has. Below 4 GiB (i386, and x64 without the large-address-aware flag) the threads share that room with the program's
- * memory: with their stack 2 MB. */
+ * memory: with their stack 2 MB, and 1.25 MB once a program has more than 32 (bug: 100 to 300 threads took nearly twice the
+ * addresses that Windows gives them, recorded: 1280 KB each). Mesa's shader compiler was measured with 40 KB, and 320 KB for
+ * 150 nested loops. */
 uintptr_t tt_vm_place_top(void);   /* kernel32_vm.cpp */
 static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR zero_bits, bool initial = false)
 {
     SIZE_T room = 8u << 20;
-    if (!initial && tt_vm_place_top() <= 0xFFFFFFFFu) room = rsv < (2u << 20) - TT_STACK_ROOM_LEAST ? (2u << 20) - rsv : TT_STACK_ROOM_LEAST;
+    if (!initial && tt_vm_place_top() <= 0xFFFFFFFFu) {
+        const SIZE_T all = __atomic_load_n(&live_threads, __ATOMIC_RELAXED) <= 32 ? 0x200000u : 0x140000u;
+        room = rsv < all - TT_STACK_ROOM_LEAST ? all - rsv : TT_STACK_ROOM_LEAST;
+    }
     NTSTATUS st = tt_vm_stack_alloc(base, rsv, com, zero_bits, room);
     return st && room > TT_STACK_ROOM_LEAST ? tt_vm_stack_alloc(base, rsv, com, zero_bits, TT_STACK_ROOM_LEAST) : st;
 }
