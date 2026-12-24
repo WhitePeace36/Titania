@@ -1,4 +1,5 @@
 /* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
+#include "crt_refuse.h"
 #include "msvcrt_internal.h"
 #include "util/dos_device.h"
 #include "util/file_stamp.h"
@@ -23,22 +24,27 @@ CRT_K32(DeleteFileW, BOOL, (const WCHAR *))
 CRT_K32(GetFileAttributesW, DWORD, (const WCHAR *))
 constexpr DWORD NO_ATTRS = 0xFFFFFFFF, ATTR_DIRECTORY = 0x10;   /* INVALID_FILE_ATTRIBUTES, FILE_ATTRIBUTE_DIRECTORY */
 /* a NULL path: the invalid-parameter handler, then EINVAL, as the CRT's _VALIDATE_RETURN (with no handler set Titania
- * goes on instead of ending the process). _access's mode bits beyond 2|4 stay accepted (the UCRT: EINVAL): POSIX
- * ports pass X_OK. */
-static int crt_null() { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+ * goes on instead of ending the process where Windows was not asked). _access's mode bits beyond 2|4: ucrtbase.dll refuses
+ * them, msvcrt.dll takes them (Win11 26100, sweep324 p3._access m9). */
+template <crt_dll D = CRT_SHARED> static int crt_null() { crt_refuse<D>(); return -1; }
+/* a NULL name for these is one that does not exist, without the handler (Win11 26100, sweep324 p3._mkdir NULL, _rmdir, _unlink, rename) */
+static int crt_no_name() { errno = ENOENT; return -1; }
 static int crt_win32(BOOL ok) { return ok ? 0 : crt_dosmaperr(tt_get_last_error()); }
 /* MOVEFILE_COPY_ALLOWED: a file on another drive (file system) is copied and deleted, as the UCRT asks for; a
  * directory there is EXDEV (MoveFileEx: ERROR_NOT_SAME_DEVICE). msvcrt.dll's rename is MoveFile, which refuses a file
  * across volumes as well (EXDEV); both CRTs share this one, the more permissive (known divergence, harmless). */
 static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b)
 {
-    if (!a || !b) return crt_null();
+    if (!a) return crt_no_name();
+    if (!b) return crt_null();   /* not asked about */
     return crt_win32(MoveFileExW_k()(a, b, 2 /* MOVEFILE_COPY_ALLOWED */));
 }
-static CDECL int tt__wmkdir(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(CreateDirectoryW_k()(p, nullptr)); }
-static CDECL int tt__wrmdir(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(RemoveDirectoryW_k()(p)); }
+static CDECL int tt__wmkdir(const WCHAR *p) { if (!p) return crt_no_name(); return crt_win32(CreateDirectoryW_k()(p, nullptr)); }
+static CDECL int tt__wrmdir(const WCHAR *p) { if (!p) return crt_no_name(); return crt_win32(RemoveDirectoryW_k()(p)); }
+static CDECL int tt__wunlink(const WCHAR *p) { if (!p) return crt_no_name(); return crt_win32(DeleteFileW_k()(p)); }
 static CDECL int tt__wremove(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(DeleteFileW_k()(p)); }
 static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); WCHAR *w = crt_path_to_w(p); int r = tt__wremove(w); free(w); return r; }
+static CDECL int tt__unlink(const char *p) { return p ? tt_remove(p) : crt_no_name(); }
 /* _access: existence, and for mode 2 (write) a file without the read-only attribute (GetFileAttributes' view) in one
  * stat: _access sits in asset-probe loops (review 221 M1: through GetFileAttributesW it cost two more conversions, a
  * user.DOSATTRIB read on every hit and a parent stat on every miss). A missing name is ERROR_FILE_NOT_FOUND, also when
@@ -50,7 +56,6 @@ static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); WCHAR *w 
  * GetFileAttributesEx (Windows 11 26100, run18 sweep222 crt). */
 static int u8_access(const char *p, int m, bool ucrt)
 {
-    if (!p) return crt_null();
     int saved = errno;
     char dev[8];
     if (int k = tt_path_device(p, dev)) return ucrt || k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(tt_device_error(p, TT_DEV_QUERY)) : 0;
@@ -73,16 +78,15 @@ static int u8_access(const char *p, int m, bool ucrt)
     errno = saved;   /* getxattr ENODATA must not leak into CRT errno on success */
     return 0;
 }
-template <bool ucrt> static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p) return crt_null(); char *a = tt_w2u(p, -1); int r = u8_access(a, m, ucrt); free(a); return r; }
-template <bool ucrt> static CDECL int tt__access(const char *p, int m) { return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m, ucrt) : u8_access(tt::AU(p), m, ucrt); }
+#define ACCESS_BAD (__builtin_expect(!p || (ucrt && (m & ~6)), 0))
+template <bool ucrt> static CDECL int tt__waccess(const WCHAR *p, int m) { if (ACCESS_BAD) return crt_null<ucrt ? CRT_UCRT : CRT_MSVCRT>(); char *a = tt_w2u(p, -1); int r = u8_access(a, m, ucrt); free(a); return r; }
+template <bool ucrt> static CDECL int tt__access(const char *p, int m) { if (ACCESS_BAD) return crt_null<ucrt ? CRT_UCRT : CRT_MSVCRT>(); return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m, ucrt) : u8_access(tt::AU(p), m, ucrt); }
 template <bool ucrt> static CDECL int tt__access_s(const char *p, int m)
 {
-    if (!p || (m & ~6) != 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     return tt__access<ucrt>(p, m) == 0 ? 0 : errno;
 }
 template <bool ucrt> static CDECL int tt__waccess_s(const WCHAR *p, int m)
 {
-    if (!p || (m & ~6) != 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     return tt__waccess<ucrt>(p, m) == 0 ? 0 : errno;
 }
 static CDECL int tt__chdrive(int drive)
@@ -94,10 +98,10 @@ static CDECL int tt__chdrive(int drive)
     if (!scd || !scd(buf)) { errno = EACCES; return -1; }
     return 0;
 }
-static CDECL char *tt__getdcwd(int drive, char *buf, int size)
+template <crt_dll D> static CDECL char *tt__getdcwd(int drive, char *buf, int size)
 {
-    if (drive < 0 || drive > 26) { tt_crt_invalid_parameter(); errno = EACCES; return NULL; }
-    if ((buf && size <= 0) || (!buf && size < 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if (drive < 0 || drive > 26) { crt_invalid<D>(); crt_refuse<D>(EACCES); return NULL; }   /* the handler is called twice (sweep324 p3._getdcwd 99) */
+    if ((buf && size <= 0) || (!buf && size < 0)) { crt_refuse<D>(); return NULL; }
     typedef WCHAR *(CDECL *wgetdcwd_t)(int, WCHAR *, int);
     static wgetdcwd_t wg = (wgetdcwd_t)tt_builtin_lookup("msvcrt", "_wgetdcwd");
     WCHAR *w = wg ? wg(drive, NULL, 0) : NULL;
@@ -140,7 +144,7 @@ static CDECL unsigned tt__getdiskfree(unsigned disk, ms_diskfree_t *d)
     return err;
 }
 /* the narrow forms: paths in the active CRT code page (ACP or UTF-8) */
-template <class F> static int crt_acp1(const char *p, F f) { if (!p) return crt_null(); WCHAR *w = crt_path_to_w(p); int r = f(w); free(w); return r; }
+template <class F> static int crt_acp1(const char *p, F f) { if (!p) return crt_no_name(); WCHAR *w = crt_path_to_w(p); int r = f(w); free(w); return r; }
 static CDECL int tt__rmdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wrmdir(w); }); }
 /* As the Windows CRT: after the change, a drive-letter directory is also recorded in the "=X:" variable, which
  * RtlGetFullPathName_U reads for "X:foo" once another drive is current (SetCurrentDirectory itself does not set it,
@@ -173,14 +177,15 @@ CDECL char *tt_crt::u8_getcwd(char *b, int n) { char *w = tt_cwd_get(); if (!w) 
 /* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
 static CDECL int tt_rename(const char *a, const char *b)
 {
-    if (!a || !b) return crt_null();
+    if (!a) return crt_no_name();
+    if (!b) return crt_null();   /* not asked about */
     WCHAR *x = crt_path_to_w(a), *y = crt_path_to_w(b); int r = tt__wrename(x, y); free(x); free(y); return r;
 }
 static CDECL int tt__mkdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wmkdir(w); }); }
-static CDECL int tt__chdir(const char *p) { return crt_ctype_cp(nullptr) == 65001 ? u8_chdir(p) : u8_chdir(tt::AU(p)); }
-static CDECL char *tt__getcwd(char *b, int n)
+template <crt_dll D> static CDECL int tt__chdir(const char *p) { if (!p) return crt_null<D>(); return crt_ctype_cp(nullptr) == 65001 ? u8_chdir(p) : u8_chdir(tt::AU(p)); }
+template <crt_dll D> static CDECL char *tt__getcwd(char *b, int n)
 {
-    if ((b && n <= 0) || (!b && n < 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if ((b && n <= 0) || (!b && n < 0)) { crt_refuse<D>(D == CRT_MSVCRT && !n ? ERANGE : EINVAL); return NULL; }
     char *u = u8_getcwd(NULL, 0);
     if (!u) return NULL;
     char *a = crt_ctype_cp(nullptr) == 65001 ? u : tt_u2a(u, -1, tt_acp);
@@ -195,7 +200,7 @@ static CDECL char *tt__getcwd(char *b, int n)
         free(a);
         return r;
     }
-    if ((size_t)n < need) { free(a); errno = ERANGE; return NULL; }
+    if ((size_t)n < need) { free(a); if (D == CRT_UCRT) b[0] = 0; errno = ERANGE; return NULL; }
     memcpy(b, a, need); free(a);
     return b;
 }
@@ -212,8 +217,8 @@ static CDECL int u8_chmod(const char *path, int mode)
     free(u);
     return r;
 }
-static CDECL int tt__chmod(const char *path, int mode) { return crt_ctype_cp(nullptr) == 65001 ? u8_chmod(path, mode) : u8_chmod(tt::AU(path), mode); }
-static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
+template <crt_dll D> static CDECL int tt__chmod(const char *path, int mode) { if (!path) return crt_null<D>(); return crt_ctype_cp(nullptr) == 65001 ? u8_chmod(path, mode) : u8_chmod(tt::AU(path), mode); }
+template <crt_dll D> static CDECL int tt__wchmod(const WCHAR *path, int mode) { if (!path) return crt_null<D>(); char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
 /* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2: the UCRT's abort fast-fails, msvcrt.cpp) */
 unsigned crt_abort_flags = 3;
 static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask)
@@ -617,11 +622,11 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     m->st_atime_ = tt_atime(s, birth).tv_sec; m->st_mtime_ = tt_mtime(s, birth).tv_sec; m->st_ctime_ = birth.tv_sec;   /* MS st_ctime: creation */
     return 0;
 }
-static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
+static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { if (!m || !p) return crt_null<CRT_MSVCRT>(); ms_stat64 s; int r = tt_crt_stat_path(p, &s, false); if (!r) *m = s; return r; }   /* a failure leaves *m alone (sweep324 p3._stat64 none) */
 static CDECL int tt__stat64(const char *p, ms_stat64 *m)
 {
-    if (!m || !p) { if (m) memset(m, 0, sizeof *m); crt_einval(); return -1; }
-    WCHAR *w = crt_path_to_w(p); int r = tt_crt_stat_path(w, m, false); free(w); return r;
+    if (!m || !p) return crt_null<CRT_MSVCRT>();
+    WCHAR *w = crt_path_to_w(p); ms_stat64 s; int r = tt_crt_stat_path(w, &s, false); free(w); if (!r) *m = s; return r;
 }
 CDECL int tt_crt::tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
 /* _fstat32i64: 32-bit times, 64-bit size */
@@ -640,12 +645,13 @@ static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
 }
 
 TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 }, TT_X(remove), TT_X(_wremove),
-    { "_unlink", (void *)tt_remove }, { "_wunlink", (void *)tt__wremove }, TT_X(rename), TT_X(_wrename), { "_access", (void *)tt__access<false> }, { "_waccess", (void *)tt__waccess<false> },
-    { "_access_s", (void *)tt__access_s<false> }, { "_waccess_s", (void *)tt__waccess_s<false> }, TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_X(_chdir), TT_X(_chdrive),
-    TT_X(_getcwd), TT_X(_getdcwd), TT_X(_getdiskfree), TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
+    TT_X(_unlink), TT_X(_wunlink), TT_X(rename), TT_X(_wrename), { "_access", (void *)tt__access<false> }, { "_waccess", (void *)tt__waccess<false> },
+    { "_access_s", (void *)tt__access_s<false> }, { "_waccess_s", (void *)tt__waccess_s<false> }, TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_MSVCRT(_chdir), TT_X(_chdrive),
+    TT_MSVCRT(_getcwd), TT_MSVCRT(_getdcwd), TT_X(_getdiskfree), TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
     TT_X(_wspawnvpe), TT_X(_spawnv), TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnle), TT_X(_spawnlp), TT_X(_spawnlpe), TT_X(_wspawnl), TT_X(_wspawnle), TT_X(_wspawnlp), TT_X(_wspawnlpe), TT_X(_cwait), TT_X(_wsystem),
     TT_X(_popen), TT_X(_wpopen), TT_X(_pclose), TT_X(_execv), TT_X(_execve), TT_X(_execvp), TT_X(_execvpe), TT_X(_wexecv), TT_X(_wexecve),
     TT_X(_wexecvp), TT_X(_wexecvpe), TT_X(_execl), TT_X(_execle), TT_X(_execlp), TT_X(_execlpe), TT_X(_wexecl), TT_X(_wexecle), TT_X(_wexeclp),
-    TT_X(_wexeclpe), TT_X(_chmod), TT_X(_wchmod), TT_X(system))
+    TT_X(_wexeclpe), TT_MSVCRT(_chmod), TT_MSVCRT(_wchmod), TT_X(system))
 TT_EXPORTS("ucrtbase", ucrt_access, { "_access", (void *)tt__access<true> }, { "_waccess", (void *)tt__waccess<true> },
-    { "_access_s", (void *)tt__access_s<true> }, { "_waccess_s", (void *)tt__waccess_s<true> })
+    { "_access_s", (void *)tt__access_s<true> }, { "_waccess_s", (void *)tt__waccess_s<true> },
+    TT_UCRT(_chdir), TT_UCRT(_getcwd), TT_UCRT(_getdcwd), TT_UCRT(_chmod), TT_UCRT(_wchmod))

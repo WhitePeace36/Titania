@@ -529,7 +529,7 @@ static void test_msvcrt_hotpaths(void)
             p_free(b);
         }
     }
-    CHECK(p_msize(NULL) == 0, "_msize(NULL) == 0");
+    CHECK(p_msize(NULL) == (size_t)-1, "_msize(NULL) == -1");   /* (sweep324 p3._msize NULL, both DLLs) */
     CHECK(p_msize((void *)(uintptr_t)0x1234) == (size_t)-1, "_msize(bad) == -1");
 
     /* strnlen: unaligned offsets, exact bounds, NULL with n=0, long strings */

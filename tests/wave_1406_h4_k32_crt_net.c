@@ -260,7 +260,7 @@ static void test_crt(void)
         CHECK(p_wmemmove_s(wdst + 2, 62, wdst, 10) == 0);
         CHECK(p_wmemmove_s(wdst, 4, wsrc, 10) == ERANGE);
     }
-    CHECK(g_ip_hits >= 5);
+    CHECK(g_ip_hits == 0);   /* msvcrt.dll never calls the handler set in ucrtbase.dll (sweep324 p3.memcpy_s short and dNULL, p3.memmove_s, strcpy_s, wcscpy_s short) */
     if (p_set_ip) p_set_ip(old_ip);
 
     if (p_lock_file && p_unlock_file && p_tmpfile && p_fclose) {

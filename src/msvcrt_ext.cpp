@@ -5,6 +5,7 @@
  *   - Heap diagnostics: _heapwalk, _heapadd, _heapset, _get_sbh_threshold, _set_sbh_threshold
  */
 #include "msvcrt_internal.h"
+#include "crt_refuse.h"
 #include "util/decimal_digits.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,18 +59,18 @@ std::string cvt_digits(double mag, int count, bool places, int *e10, int *before
     return s;
 }
 
-int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign)
+template <crt_dll D = CRT_SHARED> int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
-        tt_crt_invalid_parameter();
+        crt_invalid<D>();
         errno = EINVAL;
         return EINVAL;
     }
     /* Windows _ecvt_s requires ndigits < (int)bufsz (leaves room for NUL; bufsz == 1 is valid when ndigits <= 0) */
     int want = ndigits < 0 ? 0 : ndigits;
     if ((size_t)want >= bufsz) {
-        buf[0] = 0;
-        tt_crt_invalid_parameter();
+        buf[0] = 0; if (bufsz > 1) buf[1] = 0;               /* (sweep324 p3._ecvt_s short) */
+        crt_invalid<D>();
         errno = ERANGE;
         return ERANGE;
     }
@@ -91,7 +92,7 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         if (!ep) ep = strchr(ebuf, 'E');
         int exp_val = ep ? atoi(ep + 1) : 0;
         *decpt = exp_val + 1 + (ebuf[0] >= '5' ? 1 : 0);
-        buf[0] = 0;
+        buf[0] = 0; if (bufsz > 1) buf[1] = 0;               /* (sweep324 p3._ecvt_s neg) */
         return 0;
     }
     /* limit internal snprintf precision to avoid absurd allocations while preserving exact requested digits */
@@ -106,15 +107,15 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     return 0;
 }
 
-int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign, bool secure)
+template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign, bool secure)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
         if (buf && bufsz) buf[0] = 0;
-        tt_crt_invalid_parameter();
+        crt_invalid<D>();
         errno = EINVAL;
         return EINVAL;
     }
-    *sign = signbit(number) ? 1 : 0;
+    if (!secure || !isfinite(number)) *sign = signbit(number) ? 1 : 0;
     if (!isfinite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
     double mag = fabs(number);
     int frac = ndigits > 350 ? 350 : ndigits < -350 ? -350 : ndigits;   /* below 0: tens, hundreds ... (Win11 26100: 25 at -1 is "3", 2) */
@@ -129,9 +130,9 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     if (out.size() >= bufsz) {
         if (secure) {
             buf[0] = 0;
-            tt_crt_invalid_parameter();
+            crt_invalid<D>();
             errno = ERANGE;
-            return ERANGE;
+            return ERANGE;                                   /* *sign stays (sweep324 p3._fcvt_s short) */
         }
         memcpy(buf, out.data(), bufsz - 1);
         buf[bufsz - 1] = 0;
@@ -139,6 +140,7 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         return 0;
     }
     memcpy(buf, out.data(), out.size() + 1);
+    *sign = signbit(number) ? 1 : 0;
     *decpt = dp;
     return 0;
 }
@@ -159,9 +161,9 @@ static efcvt_tls *efcvt_get(void)
     }
     return t;
 }
-static CDECL int tt__ecvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
+template <crt_dll D> static CDECL int tt__ecvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
 {
-    return ecvt_impl(buf, size, number, ndigits, decpt, sign);
+    return ecvt_impl<D>(buf, size, number, ndigits, decpt, sign);
 }
 static CDECL char *tt__ecvt(double number, int ndigits, int *decpt, int *sign)
 {
@@ -173,9 +175,9 @@ static CDECL char *tt__ecvt(double number, int ndigits, int *decpt, int *sign)
     if (ecvt_impl(t->e, sizeof t->e, number, clamped, decpt, sign) != 0) return nullptr;
     return t->e;
 }
-static CDECL int tt__fcvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
+template <crt_dll D> static CDECL int tt__fcvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
 {
-    return fcvt_impl(buf, size, number, ndigits, decpt, sign, true);
+    return fcvt_impl<D>(buf, size, number, ndigits, decpt, sign, true);
 }
 static CDECL char *tt__fcvt(double number, int ndigits, int *decpt, int *sign)
 {
@@ -229,7 +231,7 @@ extern "C" void tt_crt_invalid_or_end(void);   /* msvcrt.cpp */
 static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_room)(void))
 {
     if (!buf || size == 0) {
-        tt_crt_invalid_parameter();
+        no_room();
         errno = EINVAL;
         return EINVAL;
     }
@@ -252,7 +254,7 @@ static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_r
     memcpy(buf, text.c_str(), text.size() < size ? text.size() + 1 : size);   /* (Windows writes one byte behind that size 7) */
     return 0;
 }
-static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_parameter); }
+static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, crt_invalid<CRT_MSVCRT>); }
 static CDECL int ucrt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_or_end); }
 static CDECL char *tt__gcvt(double number, int digits, char *buf)
 {
@@ -717,13 +719,13 @@ static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)
 }
 
 TT_EXPORTS("ucrtbase", ucrt_conio_ext,
-    { "_gcvt_s", (void *)ucrt__gcvt_s },
+    { "_gcvt_s", (void *)ucrt__gcvt_s }, TT_UCRT(_ecvt_s), TT_UCRT(_fcvt_s),
     { "_o__cgets_s", (void *)tt__cgets_s },
     { "_o__cgetws", (void *)tt_cgetws_fwd },
     { "_o__cgetws_s", (void *)tt__cgetws_s })
 
 TT_EXPORTS("msvcrt", msvcrt_ext,
-    TT_X(_ecvt), TT_X(_ecvt_s), TT_X(_fcvt), TT_X(_fcvt_s), TT_X(_gcvt), TT_X(_gcvt_s),
+    TT_X(_ecvt), TT_MSVCRT(_ecvt_s), TT_X(_fcvt), TT_MSVCRT(_fcvt_s), TT_X(_gcvt), TT_X(_gcvt_s),
     { "$I10_OUTPUT", (void *)tt_I10_OUTPUT },
     TT_X(_loaddll), TT_X(_unloaddll), TT_X(_getdllprocaddr),
     TT_X(_heapwalk), TT_X(_heapset), TT_X(_heapadd), TT_X(_get_sbh_threshold), TT_X(_set_sbh_threshold),

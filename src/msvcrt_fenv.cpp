@@ -11,6 +11,7 @@
  * they differ). Unmasked exceptions trap as on Windows (SIGFPE becomes the STATUS_FLOAT_* exception).
  */
 #include "titania.h"
+#include "crt_refuse.h"
 #include "crt_x87.h"
 #include <math.h>
 
@@ -151,12 +152,12 @@ static CDECL void tt__set_controlfp(unsigned nw, unsigned mask) { control87(nw, 
 /* _controlfp_s: setting an invalid bit (and precision/infinity control on x64) is an invalid parameter; *cur
  * gets the word in any case. Only bits both masked and set count: (0, 0x00F00000) is fine (Windows 26100,
  * oracle p13.crt.controlfp.bad_mask) */
-static CDECL int tt__controlfp_s(unsigned *cur, unsigned nw, unsigned mask)
+template <crt_dll D> static CDECL int tt__controlfp_s(unsigned *cur, unsigned nw, unsigned mask)
 {
     unsigned valid = MCW_EM | MCW_RC | MCW_DN | (TT_64 ? 0 : MCW_PC | MCW_IC);
     if (nw & mask & ~valid & ~EM_DENORMAL) {
         if (cur) { unsigned v = tt__controlfp(0, 0); memcpy(cur, &v, sizeof v); }
-        tt_crt_invalid_parameter();
+        crt_invalid<D>();
         *((int *(CDECL *)(void))tt_builtin_lookup("msvcrt", "_errno"))() = 22;
         return 22;
     }
@@ -727,7 +728,7 @@ static CDECL short tt__fdunscale(short *pex, float *px)
 }
 
 /* <fenv.h> is the UCRT's: msvcrt.dll exports none of it (Win11 26100; Wine's msvcrt.spec) */
-TT_EXPORTS("ucrtbase", ucrt_fenv,
+TT_EXPORTS("ucrtbase", ucrt_fenv, TT_UCRT(_controlfp_s),
     TT_X(_except1),
     TT_X(fegetround), TT_X(fesetround), TT_X(fetestexcept), TT_X(feclearexcept), TT_X(feraiseexcept),
     { "fegetenv", (void *)ucrt_fegetenv }, { "fesetenv", (void *)ucrt_fesetenv }, { "fegetexceptflag", (void *)ucrt_fegetexceptflag },
@@ -748,7 +749,7 @@ TT_EXPORTS("ucrtbase", ucrt_fenv,
     { "_o__ldunscale", (void *)tt__dunscale })
 
 TT_EXPORTS("msvcrt", crt_fenv,
-    TT_X(_control87), TT_X(_controlfp), TT_X(_set_controlfp), TT_X(_controlfp_s), TT_X(_statusfp), TT_X(_clearfp), TT_X(_fpreset),
+    TT_X(_control87), TT_X(_controlfp), TT_X(_set_controlfp), TT_MSVCRT(_controlfp_s), TT_X(_statusfp), TT_X(_clearfp), TT_X(_fpreset),
     TT_X(_fpieee_flt)
 #ifndef __x86_64__
     , TT_X(__control87_2), TT_X(_statusfp2)

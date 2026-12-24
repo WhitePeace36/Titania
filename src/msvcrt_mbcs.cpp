@@ -8,6 +8,7 @@
  * locales do not carry one).
  */
 #include "titania.h"
+#include "crt_refuse.h"
 #include "crt_locale.h"
 #include "nls.h"
 #include "codepage.h"
@@ -38,7 +39,7 @@ namespace {
 int mb_cp;            /* the multibyte code page */
 bool mb_dbcs;         /* it has lead bytes */
 pthread_mutex_t mb_lock = PTHREAD_MUTEX_INITIALIZER;
-void *fail_null(int e) { tt_crt_invalid_parameter(); errno = e; return nullptr; }
+template <crt_dll D = CRT_SHARED> void *fail_null(int e) { crt_refuse<D>(e); return nullptr; }
 
 unsigned char ctype(unsigned c) { return tt_crt_mbctype[(c & 0xff) + 1]; }
 bool lead(unsigned c) { return ctype(c) & M_M1; }
@@ -501,27 +502,27 @@ static CDECL unsigned char *tt__mbstok_s_l(unsigned char *s, const unsigned char
 /* ---- copying */
 static CDECL unsigned char *tt__mbscpy(unsigned char *d, const unsigned char *s) { if (!d || !s) return (unsigned char *)fail_null(EINVAL_); return (unsigned char *)strcpy((char *)d, (const char *)s); }
 static CDECL unsigned char *tt__mbscat(unsigned char *d, const unsigned char *s) { if (!d || !s) return (unsigned char *)fail_null(EINVAL_); return (unsigned char *)strcat((char *)d, (const char *)s); }
-static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t size, const unsigned char *s, size_t n);
-static CDECL int tt__mbscpy_s(unsigned char *d, size_t n, const unsigned char *s) { return tt__mbsnbcpy_s(d, n, s, (size_t)-2); }
+template <crt_dll D> static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t size, const unsigned char *s, size_t n);
+template <crt_dll D> static CDECL int tt__mbscpy_s(unsigned char *d, size_t n, const unsigned char *s) { return tt__mbsnbcpy_s<D>(d, n, s, (size_t)-2); }
 /* _mbscat_s: a lead byte alone at the end of d or of s is dropped and the result says EILSEQ; too long
  * a result empties d after copying what fits (msvcrt.dll leaves the bytes behind the first NUL) */
-static CDECL int tt__mbscat_s(unsigned char *d, size_t n, const unsigned char *s)
+template <crt_dll D> static CDECL int tt__mbscat_s(unsigned char *d, size_t n, const unsigned char *s)
 {
-    if (!d || !n) { fail_null(EINVAL_); return EINVAL_; }
-    if (!s) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
+    if (!d || !n) { fail_null<D>(EINVAL_); return EINVAL_; }
+    if (!s) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     size_t i = strnlen((const char *)d, n), j;
-    if (i == n) { *d = 0; fail_null(EINVAL_); return EINVAL_; }   /* not terminated */
+    if (i == n) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }   /* not terminated */
     int r = 0;
     if (i && lead(d[i - 1])) { r = EILSEQ_; i--; }
     for (j = 0; s[j] && i + j < n; j++) d[i + j] = s[j];
-    if (i + j == n) { *d = 0; fail_null(ERANGE_); return ERANGE_; }
+    if (i + j == n) { *d = 0; fail_null<D>(ERANGE_); return ERANGE_; }
     if (j && lead(s[j - 1])) { r = EILSEQ_; j--; }
     d[i + j] = 0;
     if (r) errno = r;
     return r;
 }
-static CDECL int tt__mbscpy_s_l(unsigned char *d, size_t n, const unsigned char *s, void *) { return tt__mbscpy_s(d, n, s); }
-static CDECL int tt__mbscat_s_l(unsigned char *d, size_t n, const unsigned char *s, void *) { return tt__mbscat_s(d, n, s); }
+static CDECL int tt__mbscpy_s_l(unsigned char *d, size_t n, const unsigned char *s, void *) { return tt__mbscpy_s<CRT_SHARED>(d, n, s); }
+static CDECL int tt__mbscat_s_l(unsigned char *d, size_t n, const unsigned char *s, void *) { return tt__mbscat_s<CRT_SHARED>(d, n, s); }
 static CDECL unsigned char *tt__mbsdup(const unsigned char *s)
 {
     if (!s) return nullptr;
@@ -569,12 +570,12 @@ static CDECL unsigned char *tt__mbsnbcpy(unsigned char *d, const unsigned char *
 static CDECL unsigned char *tt__mbsncpy_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsncpy(d, s, n); }
 static CDECL unsigned char *tt__mbsnbcpy_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsnbcpy(d, s, n); }
 /* _mbsncpy_s / _mbsncpy_s_l: copies at most n multibyte characters into d[maxsize], with _TRUNCATE support */
-static int mbsncpy_s_impl(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n, void *loc)
+template <crt_dll D> static int mbsncpy_s_impl(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n, void *loc)
 {
     if (!d && !maxsize && !n) return 0;
-    if (!d || !maxsize) { fail_null(EINVAL_); return EINVAL_; }
-    if (!s) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
-    if (!n) { *d = 0; return 0; }
+    if (!d || !maxsize) { fail_null<D>(EINVAL_); return EINVAL_; }
+    if (!n) { *d = 0; return 0; }                            /* s may be NULL (sweep324 p3._mbsncpy_s sNULLn0) */
+    if (!s) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     bool trunc = (n == (size_t)-1);
     unsigned cp = loc ? crt_ctype_cp(loc) : (unsigned)mb_cp;
     auto is_lead_b = [&](unsigned char ch) { return loc ? tt_crt_cp_lead(cp, ch) : lead(ch); };
@@ -605,7 +606,8 @@ static int mbsncpy_s_impl(unsigned char *d, size_t maxsize, const unsigned char 
                 d[pos] = 0;
                 return 80 /* STRUNCATE */;
             }
-            *d = 0; fail_null(ERANGE_); return ERANGE_;
+            if (!lb) d[pos] = s[pos];                        /* what fits is written before d is emptied */
+            *d = 0; fail_null<D>(ERANGE_); return ERANGE_;
         }
         d[pos] = s[pos];
         if (lb) d[pos + 1] = s[pos + 1];
@@ -615,31 +617,31 @@ static int mbsncpy_s_impl(unsigned char *d, size_t maxsize, const unsigned char 
     d[pos] = 0;
     return 0;
 }
-static CDECL int tt__mbsncpy_s(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n)
+template <crt_dll D> static CDECL int tt__mbsncpy_s(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n)
 {
-    return mbsncpy_s_impl(d, maxsize, s, n, nullptr);
+    return mbsncpy_s_impl<D>(d, maxsize, s, n, nullptr);
 }
 static CDECL int tt__mbsncpy_s_l(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n, void *loc)
 {
-    return mbsncpy_s_impl(d, maxsize, s, n, loc);
+    return mbsncpy_s_impl<CRT_SHARED>(d, maxsize, s, n, loc);
 }
 /* _mbsnbcpy_s: up to n bytes; no room for the terminator empties d after copying what fits (the
  * bytes after d[0] stay, as in msvcrt.dll); a lead byte the count or the string end cuts is dropped.
  * _TRUNCATE copies what fits and says STRUNCATE when it cut. (bug: ERANGE stopped one byte early and
  * _mbscpy_s cleared nothing but d[0] without copying) */
-static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t size, const unsigned char *s, size_t n)
+template <crt_dll D> static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t size, const unsigned char *s, size_t n)
 {
     if (!n && !d && !size) return 0;
-    if (!d || !size) { fail_null(EINVAL_); return EINVAL_; }
+    if (!d || !size) { fail_null<D>(EINVAL_); return EINVAL_; }
     if (!n) { *d = 0; return 0; }
-    if (!s) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
+    if (!s) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     bool trunc = n == (size_t)-1;   /* _TRUNCATE; _mbscpy_s passes -2: everything */
     size_t pos = 0;
     bool was_lead = false;
     while (s[pos] && (trunc || n == (size_t)-2 || pos < n)) {
         if (pos == (trunc ? size - 1 : size)) {
             if (trunc) break;
-            *d = 0; fail_null(ERANGE_); return ERANGE_;
+            *d = 0; fail_null<D>(ERANGE_); return ERANGE_;
         }
         was_lead = !was_lead && lead(s[pos]);
         d[pos] = s[pos];
@@ -647,11 +649,11 @@ static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t size, const unsigned ch
     }
     bool cut = trunc && s[pos];
     if (was_lead) pos--;   /* a lead byte without its trail */
-    else if (pos == size) { *d = 0; fail_null(ERANGE_); return ERANGE_; }   /* no room for the terminator */
+    else if (pos == size) { *d = 0; fail_null<D>(ERANGE_); return ERANGE_; }   /* no room for the terminator */
     d[pos] = 0;
     return cut ? 80 /* STRUNCATE */ : 0;
 }
-static CDECL int tt__mbsnbcpy_s_l(unsigned char *d, size_t sz, const unsigned char *s, size_t n, void *) { return tt__mbsnbcpy_s(d, sz, s, n); }
+static CDECL int tt__mbsnbcpy_s_l(unsigned char *d, size_t sz, const unsigned char *s, size_t n, void *) { return tt__mbsnbcpy_s<CRT_SHARED>(d, sz, s, n); }
 static CDECL unsigned char *tt__mbsncat(unsigned char *d, const unsigned char *s, size_t n)
 {
     if (!n) return d;
@@ -681,25 +683,27 @@ static CDECL unsigned char *tt__mbsnbcat(unsigned char *d, const unsigned char *
 }
 static CDECL unsigned char *tt__mbsncat_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsncat(d, s, n); }
 static CDECL unsigned char *tt__mbsnbcat_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat(d, s, n); }
-static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t size, const unsigned char *s, size_t n)
+template <crt_dll D> static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t size, const unsigned char *s, size_t n)
 {
     if (!d && !size && !s && !n) return 0;
-    if (!d || !size) { fail_null(EINVAL_); return EINVAL_; }
-    if (!s) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
+    if (!d || !size) { fail_null<D>(EINVAL_); return EINVAL_; }
+    if (!s && n) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     size_t a = strnlen((const char *)d, size);
-    if (a == size) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
-    size_t l = strnlen((const char *)s, n);
-    if (l >= size - a) {
+    if (a == size) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
+    if (!n) return 0;
+    size_t l = strnlen((const char *)s, n), room = size - a - 1;
+    if (l > room && n == (size_t)-1) { mbsnbcat_at(d, d + a, s, room, room); return 80 /* STRUNCATE */; }
+    if (l > room) {
         /* MSVC copies bytes up to buffer full before clearing d[0] on ERANGE */
         memcpy(d + a, s, size - a);
         *d = 0;
-        fail_null(ERANGE_);
+        fail_null<D>(ERANGE_);
         return ERANGE_;
     }
-    if (n) mbsnbcat_at(d, d + a, s, n, l);
+    mbsnbcat_at(d, d + a, s, n, l);
     return 0;
 }
-static CDECL int tt__mbsnbcat_s_l(unsigned char *d, size_t sz, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat_s(d, sz, s, n); }
+static CDECL int tt__mbsnbcat_s_l(unsigned char *d, size_t sz, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat_s<CRT_SHARED>(d, sz, s, n); }
 
 /* ---- in place */
 namespace {
@@ -718,24 +722,24 @@ static CDECL unsigned char *tt__mbslwr(unsigned char *s) { if (!s) return (unsig
 static CDECL unsigned char *tt__mbsupr(unsigned char *s) { if (!s) return (unsigned char *)fail_null(EINVAL_); map_case(s, true); return s; }
 static CDECL unsigned char *tt__mbslwr_l(unsigned char *s, void *) { return tt__mbslwr(s); }
 static CDECL unsigned char *tt__mbsupr_l(unsigned char *s, void *) { return tt__mbsupr(s); }
-static CDECL int tt__mbslwr_s(unsigned char *s, size_t n)
+template <crt_dll D> static CDECL int tt__mbslwr_s(unsigned char *s, size_t n)
 {
     if (!s && !n) return 0;
-    if (!s || !n) { fail_null(EINVAL_); return EINVAL_; }
-    if (strnlen((const char *)s, n) == n) { *s = 0; fail_null(EINVAL_); return EINVAL_; }
+    if (!s || !n) { fail_null<D>(EINVAL_); return EINVAL_; }
+    if (strnlen((const char *)s, n) == n) { *s = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     tt__mbslwr(s);
     return 0;
 }
-static CDECL int tt__mbsupr_s(unsigned char *s, size_t n)
+template <crt_dll D> static CDECL int tt__mbsupr_s(unsigned char *s, size_t n)
 {
     if (!s && !n) return 0;
-    if (!s || !n) { fail_null(EINVAL_); return EINVAL_; }
-    if (strnlen((const char *)s, n) == n) { *s = 0; fail_null(EINVAL_); return EINVAL_; }
+    if (!s || !n) { fail_null<D>(EINVAL_); return EINVAL_; }
+    if (strnlen((const char *)s, n) == n) { *s = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     tt__mbsupr(s);
     return 0;
 }
-static CDECL int tt__mbslwr_s_l(unsigned char *s, size_t n, void *) { return tt__mbslwr_s(s, n); }
-static CDECL int tt__mbsupr_s_l(unsigned char *s, size_t n, void *) { return tt__mbsupr_s(s, n); }
+static CDECL int tt__mbslwr_s_l(unsigned char *s, size_t n, void *) { return tt__mbslwr_s<CRT_SHARED>(s, n); }
+static CDECL int tt__mbsupr_s_l(unsigned char *s, size_t n, void *) { return tt__mbsupr_s<CRT_SHARED>(s, n); }
 /* _mbsrev: the characters reversed, each double-byte character kept in order */
 static CDECL unsigned char *tt__mbsrev(unsigned char *s)
 {
@@ -896,10 +900,10 @@ TT_EXPORTS("msvcrt", crt_mbcs,
     TT_X(_mbsnbicoll), TT_X(_mbsnbicoll_l), TT_X(_mbscmp), TT_X(_mbsicmp), TT_X(_mbscmp_l), TT_X(_mbsicmp_l), TT_X(_mbscoll),
     TT_X(_mbsicoll), TT_X(_mbscoll_l), TT_X(_mbsicoll_l), TT_X(_mbschr), TT_X(_mbschr_l), TT_X(_mbsrchr), TT_X(_mbsrchr_l), TT_X(_mbsstr),
     TT_X(_mbsstr_l), TT_X(_mbscspn), TT_X(_mbsspn), TT_X(_mbsspnp), TT_X(_mbspbrk), TT_X(_mbscspn_l), TT_X(_mbsspn_l), TT_X(_mbsspnp_l),
-    TT_X(_mbspbrk_l), TT_X(_mbstok), TT_X(_mbstok_s), TT_X(_mbstok_l), TT_X(_mbstok_s_l), TT_X(_mbscpy), TT_X(_mbscat), TT_X(_mbscpy_s),
-    TT_X(_mbscat_s), TT_X(_mbscpy_s_l), TT_X(_mbscat_s_l), TT_X(_mbsdup), TT_X(_mbsncpy), TT_X(_mbsnbcpy), TT_X(_mbsncpy_l),
-    TT_X(_mbsnbcpy_l), TT_X(_mbsncpy_s), TT_X(_mbsncpy_s_l), TT_X(_mbsnbcpy_s), TT_X(_mbsnbcpy_s_l), TT_X(_mbsncat), TT_X(_mbsnbcat), TT_X(_mbsncat_l), TT_X(_mbsnbcat_l),
-    TT_X(_mbsnbcat_s), TT_X(_mbsnbcat_s_l), TT_X(_mbslwr), TT_X(_mbsupr), TT_X(_mbslwr_l), TT_X(_mbsupr_l), TT_X(_mbslwr_s), TT_X(_mbsupr_s),
+    TT_X(_mbspbrk_l), TT_X(_mbstok), TT_X(_mbstok_s), TT_X(_mbstok_l), TT_X(_mbstok_s_l), TT_X(_mbscpy), TT_X(_mbscat), TT_MSVCRT(_mbscpy_s),
+    TT_MSVCRT(_mbscat_s), TT_X(_mbscpy_s_l), TT_X(_mbscat_s_l), TT_X(_mbsdup), TT_X(_mbsncpy), TT_X(_mbsnbcpy), TT_X(_mbsncpy_l),
+    TT_X(_mbsnbcpy_l), TT_MSVCRT(_mbsncpy_s), TT_X(_mbsncpy_s_l), TT_MSVCRT(_mbsnbcpy_s), TT_X(_mbsnbcpy_s_l), TT_X(_mbsncat), TT_X(_mbsnbcat), TT_X(_mbsncat_l), TT_X(_mbsnbcat_l),
+    TT_MSVCRT(_mbsnbcat_s), TT_X(_mbsnbcat_s_l), TT_X(_mbslwr), TT_X(_mbsupr), TT_X(_mbslwr_l), TT_X(_mbsupr_l), TT_MSVCRT(_mbslwr_s), TT_MSVCRT(_mbsupr_s),
     TT_X(_mbslwr_s_l), TT_X(_mbsupr_s_l), TT_X(_mbsrev), TT_X(_mbsrev_l), TT_X(_mbsset), TT_X(_mbsnset), TT_X(_mbsnbset), TT_X(_mbsset_l),
     TT_X(_mbsnset_l), TT_X(_mbsnbset_l), TT_X(_ismbcalpha), TT_X(_ismbcalpha_l), TT_X(_ismbcdigit), TT_X(_ismbcdigit_l), TT_X(_ismbcupper),
     TT_X(_ismbcupper_l), TT_X(_ismbclower), TT_X(_ismbclower_l), TT_X(_ismbcalnum), TT_X(_ismbcalnum_l), TT_X(_ismbcspace),
@@ -910,5 +914,8 @@ TT_EXPORTS("msvcrt", crt_mbcs,
     TT_X(_mbctohira), TT_X(_mbctokata), TT_X(_mbctohira_l), TT_X(_mbctokata_l), TT_X(_mbbtombc), TT_X(_mbctombb), TT_X(_mbbtombc_l),
     TT_X(_mbctombb_l))
 
+/* ends a program without a handler where Windows was recorded doing so */
+TT_EXPORTS("ucrtbase", ucrt_mbcs_end,
+    TT_UCRT(_mbscpy_s), TT_UCRT(_mbscat_s), TT_UCRT(_mbsncpy_s), TT_UCRT(_mbsnbcpy_s), TT_UCRT(_mbsnbcat_s), TT_UCRT(_mbslwr_s), TT_UCRT(_mbsupr_s))
 TT_EXPORTS("ucrtbase", ucrt_mbcs_o,
     { "_o_mbsnbcmp_l", (void *)tt__mbsnbcmp_l })

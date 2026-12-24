@@ -5,6 +5,7 @@
  * aligned-offset allocator, conio's echo/unget/wide calls, and the UCRT's "_o_" aliases (see
  * src/loader.cpp: _o_X resolves to X).
  */
+#include "crt_refuse.h"
 #include "titania.h"
 #include "crt_x87.h"
 #include <complex>
@@ -29,6 +30,7 @@ int *crt_errno() { static auto f = crt<int *(CDECL *)(void)>("_errno"); return f
 int fail(int e) { *crt_errno() = e; return e; }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EDOM_ = 33;
 /* a forbidden argument: ucrtbase.dll calls the program's handler, msvcrt.dll has none (Win11 26100, sweep324 p3.*) */
+template <bool ucrt> constexpr crt_dll ENDS = ucrt ? CRT_UCRT : CRT_MSVCRT;   /* ends a program without a handler: only the recorded calls (sweep324 bare.*) */
 template <bool ucrt> int invalid() { return ucrt ? crt_einval() : fail(EINVAL_); }
 /* domain and range errors set the CRT's errno as the UCRT does */
 template <class T> T checked(T r, T x)
@@ -139,46 +141,51 @@ static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b)
 }
 static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return crt<long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoi64")(s, e, b); }
 static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return crt<unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoui64")(s, e, b); }
-extern "C" CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n);
+template <crt_dll D> CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n);
 extern "C" void tt_crt_invalid_parameter(void);
-static CDECL __attribute__((noinline, cold)) int wmemcpy_s_overflow_ms(WCHAR *d, size_t dn, int e)
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int wmemcpy_s_overflow_ms(WCHAR *d, size_t dn, int e)
 {
     if (d && dn && dn <= (size_t)-1 / sizeof(WCHAR)) memset(d, 0, dn * sizeof(WCHAR));
-    tt_crt_invalid_parameter();
-    return fail(e);
+    return crt_refuse<D>(e);
 }
-static CDECL __attribute__((no_stack_protector)) int tt_wmemcpy_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
+template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt_wmemcpy_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;
     constexpr size_t MAX_W = (size_t)-1 / sizeof(WCHAR);
     if (__builtin_expect((dn | n) > MAX_W, 0)) {
-        if (!d || !s) return wmemcpy_s_overflow_ms(d, dn, EINVAL_);
-        if (n > dn || n > MAX_W) return wmemcpy_s_overflow_ms(d, dn, ERANGE_);
-        return tt_memcpy_s(d, (size_t)-1, s, n * sizeof(WCHAR));
+        if (!d || !s) return wmemcpy_s_overflow_ms<D>(d, dn, EINVAL_);
+        if (n > dn || n > MAX_W) return wmemcpy_s_overflow_ms<D>(d, dn, ERANGE_);
+        return tt_memcpy_s<D>(d, (size_t)-1, s, n * sizeof(WCHAR));
     }
-    return tt_memcpy_s(d, dn * sizeof(WCHAR), s, n * sizeof(WCHAR));
+    return tt_memcpy_s<D>(d, dn * sizeof(WCHAR), s, n * sizeof(WCHAR));
 }
 
 /* ------------------------------------------------------------------ errors and time as text */
 template <bool ucrt> static CDECL int tt__wcserror_s(WCHAR *buf, size_t n, int e)
 {
-    if (!buf || !n) return invalid<ucrt>();
+    if (!buf || !n) return crt_refuse<ENDS<ucrt>>();
     const WCHAR *m = crt<WCHAR *(CDECL *)(int)>("_wcserror")(e);
     size_t l = tt_wcslen(m);
     if (l >= n) l = n - 1;                                   /* truncates, as strerror_s does */
     memcpy(buf, m, l * sizeof(WCHAR)); buf[l] = 0;
     return 0;
 }
-/* __wcserror_s: "prefix: message\n" (the user's text first, as _wperror prints it) */
+/* __wcserror_s: "prefix: message", without a line end (sweep324 p3.__wcserror_s ok) */
 template <bool ucrt> static CDECL int tt___wcserror_s(WCHAR *buf, size_t n, const WCHAR *prefix)
 {
-    if (!buf || !n) return invalid<ucrt>();
+    if (!buf || !n) return crt_refuse<ENDS<ucrt>>();
     const WCHAR *m = crt<WCHAR *(CDECL *)(int)>("_wcserror")(*crt_errno());
+    /* as _strerror_s (sweep357 err.*.__wcserror_s_mess.size_*) */
+    if (prefix && *prefix) {
+        size_t with = tt_wcslen(prefix) + 2;
+        if (ucrt && n <= with) tt_exit_process(0xC0000409);
+        if (n > with && n < with + 6) prefix = nullptr;
+    }
     size_t o = 0;
     auto put = [&](const WCHAR *s) { for (; s && *s && o + 1 < n; s++) buf[o++] = *s; };
-    static const WCHAR sep[] = { ':', ' ', 0 }, nl[] = { '\n', 0 };
+    static const WCHAR sep[] = { ':', ' ', 0 };
     if (prefix && *prefix) { put(prefix); put(sep); }
-    put(m); put(nl);
+    put(m);
     buf[o] = 0;
     return 0;
 }
@@ -242,14 +249,14 @@ template <bool ucrt> static CDECL void *tt__aligned_offset_recalloc(void *p, siz
     if (q && n > old) memset((uint8_t *)q + old, 0, n - old);
     return q;
 }
-template <bool ucrt> static CDECL void *tt__aligned_malloc(size_t n, size_t al) { return tt__aligned_offset_malloc<ucrt>(n, al, 0); }
+template <bool ucrt> static CDECL void *tt__aligned_malloc(size_t n, size_t al) { if (bad_align(al)) { crt_refuse<ENDS<ucrt>>(); return nullptr; } return tt__aligned_offset_malloc<ucrt>(n, al, 0); }
 template <bool ucrt> static CDECL void *tt__aligned_realloc(void *p, size_t n, size_t al) { return tt__aligned_offset_realloc<ucrt>(p, n, al, 0); }
 template <bool ucrt> static CDECL void *tt__aligned_recalloc(void *p, size_t cnt, size_t sz, size_t al) { return tt__aligned_offset_recalloc<ucrt>(p, cnt, sz, al, 0); }
 /* _aligned_msize: the size asked for; NULL or a bad alignment is EINVAL, -1 */
 template <bool ucrt> static CDECL size_t tt__aligned_msize(void *p, size_t al, size_t off)
 {
     (void)off;
-    if (!p || bad_align(al)) { invalid<ucrt>(); return (size_t)-1; }
+    if (!p || bad_align(al)) { crt_refuse<ENDS<ucrt>>(); return (size_t)-1; }
     return aligned_meta_size(p);
 }
 /* _heapmin: give free memory back to the system */
@@ -676,12 +683,12 @@ TT_EXPORTS("ucrtbase", ucrt_c99_math,
     { "_aligned_realloc", (void *)tt__aligned_realloc<ucrt> }, { "_aligned_recalloc", (void *)tt__aligned_recalloc<ucrt> },        \
     { "_aligned_msize", (void *)tt__aligned_msize<ucrt> },                                                                         \
     { "_cputs", (void *)tt__cputs<ucrt> }, { "_cputws", (void *)tt__cputws<ucrt> }, { "_cgets", (void *)tt__cgets<ucrt> }
-TT_EXPORTS("ucrtbase", ucrt_c99_refusing, REFUSING(true))
+TT_EXPORTS("ucrtbase", ucrt_c99_refusing, REFUSING(true), TT_UCRT(wmemcpy_s))
 TT_EXPORTS("msvcrt", crt_c99,
     TT_X(_isnanf), TT_X(_finitef), TT_X(_copysignf), TT_X(_nextafterf), TT_X(_logbf), TT_X(_chgsignf), TT_X(_chgsignl),
     TT_X(_copysignl),
     TT_X(lldiv), TT_X(imaxdiv), TT_X(imaxabs), TT_X(strtoimax), TT_X(strtoumax), TT_X(wcstoimax), TT_X(wcstoumax),
-    TT_X(wmemcpy_s),
+    TT_MSVCRT(wmemcpy_s),
     TT_X(_timespec32_get),
     REFUSING(false), TT_X(_heapmin), TT_X(_aligned_free),
     TT_X(_kbhit), { "_getch", (void *)tt__getch_conio }, TT_X(_ungetch), TT_X(_ungetwch), TT_X(_getwch), TT_X(_putch), TT_X(_putwch), TT_X(_getche), TT_X(_getwche),

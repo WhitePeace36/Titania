@@ -169,7 +169,8 @@ static void test_time(void)
     a.tm_year = 79;
     char ab[26]; wchar_t wb[26];
     CHECK(asctime_s(ab, sizeof ab, &a) == 0 && !strcmp(ab, "Wed Feb 28 02:58:41 1979\n"));
-    CHECK(asctime_s(ab, 25, &a) == ERANGE && !ab[0]);
+    errno = 0;
+    CHECK(asctime_s(ab, 25, &a) == EINVAL && errno == EINVAL && !ab[0]);        /* (Win11 26100, sweep324 p3.asctime_s short) */
     CHECK(_wasctime_s(wb, 26, &a) == 0 && !wcscmp(wb, L"Wed Feb 28 02:58:41 1979\n"));
     CHECK(!wcscmp(_wasctime(&a), L"Wed Feb 28 02:58:41 1979\n"));
     CHECK(_ctime64_s(ab, sizeof ab, &y2100) == 0 && strlen(ab) == 25 && ab[24] == '\n');
@@ -765,7 +766,7 @@ static void test_env(void)
     CHECK(ms_putenv("tt587_cat=") == 0);                        /* deleting what is not there */
     CHECK(ms_putenv("=") == -1 && ms_putenv("=dog") == -1 && ms_putenv("nodog") == -1);
     ip_calls = 0; errno = 0;
-    CHECK(ms_putenv(NULL) == -1 && ms_wputenv(NULL) == -1 && ip_calls == 2 && errno == EINVAL);   /* bug: strchr(NULL) */
+    CHECK(ms_putenv(NULL) == -1 && ms_wputenv(NULL) == -1 && ip_calls == 0 && errno == EINVAL);   /* (sweep324 p3._putenv NULL, p3._wputenv NULL) */   /* bug: strchr(NULL) */
     unsigned n = env_count(*penv);
     CHECK(ms_putenv("tt587_cat=mew") == 0 && *initenv != *penv);   /* the first change copies the table */
     CHECK(env_count(*initenv) <= n);                          /* and leaves the initial one alone */
@@ -787,7 +788,7 @@ static void test_env(void)
     buf[0] = 'x';
     CHECK(ms_getenv_s(&len, buf, 3, "tt587_dog") == ERANGE && len == 5 && !buf[0]);
     CHECK(ms_getenv_s(&len, NULL, 0, "tt587_dog") == 0 && len == 5);
-    CHECK(ms_getenv_s(NULL, buf, sizeof buf, "tt587_dog") == EINVAL && ms_getenv_s(&len, NULL, 4, "tt587_dog") == EINVAL && ms_getenv_s(&len, buf, 0, "tt587_dog") == EINVAL && ip_calls == 3);
+    CHECK(ms_getenv_s(NULL, buf, sizeof buf, "tt587_dog") == EINVAL && ms_getenv_s(&len, NULL, 4, "tt587_dog") == EINVAL && ms_getenv_s(&len, buf, 0, "tt587_dog") == EINVAL && ip_calls == 1);   /* 0, 0 (sweep324 p3.getenv_s NULLlen, NULL,5) and 1 */
     len = 7; wbuf[0] = 'x';
     CHECK(ms_wgetenv_s(&len, wbuf, 8, NULL) == 0 && len == 0 && !wbuf[0]);
     CHECK(ms_wgetenv_s(&len, wbuf, 8, L"tt587_dog") == 0 && len == 5 && !wcscmp(wbuf, L"bark"));
@@ -799,7 +800,7 @@ static void test_env(void)
     CHECK(ms_dupenv_s(&dup, &len, NULL) == EINVAL && ms_dupenv_s(NULL, &len, "x") == EINVAL && ip_calls == 2);
     CHECK(ms_putenv_s("tt587_dog", "") == 0 && ms_getenv("tt587_dog") == NULL);
     ip_calls = 0;
-    CHECK(ms_putenv_s(NULL, "x") == EINVAL && ms_putenv_s("x", NULL) == EINVAL && ms_wputenv_s(NULL, L"x") == EINVAL && ms_wputenv_s(L"x", NULL) == EINVAL && ip_calls == 4);
+    CHECK(ms_putenv_s(NULL, "x") == EINVAL && ms_putenv_s("x", NULL) == EINVAL && ms_wputenv_s(NULL, L"x") == EINVAL && ms_wputenv_s(L"x", NULL) == EINVAL && ip_calls == 0);   /* (sweep324 p3._putenv_s, p3._wputenv_s NULLn, NULLv) */
 
     /* the wide table: what the ANSI code page cannot hold survives, both tables follow a change */
     CHECK(ms_wputenv(L"tt587_\x263a=\x03b2") == 0 && *pwenv != NULL);
@@ -826,7 +827,7 @@ static void test_strnset_s(void)
     char b[5] = "bbb"; WCHAR w[] = L"text";
     CHECK(sn(NULL, 0, 'a', 0) == 0 && sn(b, sizeof b, 'a', 2) == 0 && !strcmp(b, "aab"));
     ip_calls = 0;
-    CHECK(sn(b, 0, 'a', 0) == EINVAL && sn(NULL, 0, 'a', 1) == EINVAL && ip_calls == 2);
+    CHECK(sn(b, 0, 'a', 0) == EINVAL && sn(NULL, 0, 'a', 1) == EINVAL && ip_calls == 1);   /* the second: 0 (sweep324 p3._strnset_s NULL) */
     b[3] = 'b';
     CHECK(sn(b, 4, 'c', 2) == EINVAL && !b[0] && b[1] == 'c' && b[2] == 'b');
     CHECK(wn(w, 2, 'a', 3) == EINVAL && !w[0] && w[1] == 'e');
@@ -1005,19 +1006,21 @@ static void test_invalid_params(void)
     int (__cdecl *makepath_s)(char *, size_t, const char *, const char *, const char *, const char *) = (void *)crt("_makepath_s");
     void *old = set_handler(count_invalid);
     char b[32]; struct tm t; long long zero = 0, neg = -43201;
+    /* msvcrt.dll never calls ucrtbase.dll's handler: 0 calls where Windows was asked (sweep324 p3.*), 1 as before where it was not */
+    #define REFUSED(call, ret, e) do { ip_calls = 0; errno = 0; CHECK((call) == (ret) && ip_calls == 0 && errno == (e)); } while (0)
     #define INVALID(call, ret, e) do { ip_calls = 0; errno = 0; CHECK((call) == (ret) && ip_calls == 1 && errno == (e)); } while (0)
     ip_calls = 0; errno = 7;
-    CHECK(get_errno(NULL) == EINVAL && ip_calls == 1 && errno == 7);   /* errno is kept */
+    CHECK(get_errno(NULL) == EINVAL && ip_calls == 0 && errno == 7);   /* errno is kept */
     INVALID(get_tz(NULL), EINVAL, EINVAL); INVALID(get_dl(NULL), EINVAL, EINVAL); INVALID(get_bias(NULL), EINVAL, EINVAL);
     size_t len;
     INVALID(get_name(NULL, b, sizeof b, 0), EINVAL, EINVAL); INVALID(get_name(&len, NULL, 4, 0), EINVAL, EINVAL); INVALID(get_name(&len, b, sizeof b, 2), EINVAL, EINVAL);
-    INVALID(strdate_s(NULL, 9), EINVAL, EINVAL); INVALID(strdate_s(b, 8), ERANGE, ERANGE);
-    INVALID(asctime_s_(NULL, 26, &t), EINVAL, EINVAL); INVALID(asctime_s_(b, 25, &t), ERANGE, ERANGE); INVALID(asctime_s_(b, 26, NULL), EINVAL, EINVAL);
-    INVALID(ctime_s_(NULL, 26, &zero), EINVAL, EINVAL); INVALID(ctime_s_(b, 26, NULL), EINVAL, EINVAL);
+    REFUSED(strdate_s(NULL, 9), EINVAL, EINVAL); REFUSED(strdate_s(b, 8), ERANGE, ERANGE);
+    REFUSED(asctime_s_(NULL, 26, &t), EINVAL, EINVAL); REFUSED(asctime_s_(b, 25, &t), EINVAL, EINVAL); REFUSED(asctime_s_(b, 26, NULL), EINVAL, EINVAL);
+    REFUSED(ctime_s_(NULL, 26, &zero), EINVAL, EINVAL); REFUSED(ctime_s_(b, 26, NULL), EINVAL, EINVAL);
     INVALID(lt_s(NULL, &zero), EINVAL, EINVAL); INVALID(lt_s(&t, NULL), EINVAL, EINVAL);
     ip_calls = 0;
     CHECK(lt_s(&t, &neg) == EINVAL && t.tm_year == -1 && ip_calls == 0);   /* a time out of range is no invalid parameter */
-    INVALID(makepath_s(NULL, 9, "c", "x", "y", "z"), EINVAL, EINVAL); INVALID(makepath_s(b, 4, "c", "x", "y", "z"), ERANGE, ERANGE);
+    REFUSED(makepath_s(NULL, 9, "c", "x", "y", "z"), EINVAL, EINVAL); INVALID(makepath_s(b, 4, "c", "x", "y", "z"), ERANGE, ERANGE);
     char *(__cdecl *itoa_)(int, char *, int) = (void *)crt("_itoa");
     double (__cdecl *difft)(long long, long long) = (void *)crt("_difftime64");
     INVALID((intptr_t)itoa_(1, NULL, 10), 0, EINVAL);

@@ -1,0 +1,21 @@
+/* crt_refuse.h: a forbidden argument of a C runtime function (Win11 26100, run 21 and 22: sweep324 p3.*, bare.*, sweep341).
+ * msvcrt.dll has no invalid parameter handler: errno, and the call goes on. ucrtbase.dll calls the program's handler and goes
+ * on, and without one ends the program with C0000409. */
+#pragma once
+#include <errno.h>
+
+extern "C" void tt_crt_invalid_parameter(void);   /* msvcrt.cpp: the handler, if there is one */
+extern "C" void tt_crt_invalid_or_end(void);      /* msvcrt.cpp: the handler, or the end */
+
+/* the DLL a body answers for. SHARED: one body for both, or a call Windows was not asked about: the handler, never the end */
+enum crt_dll { CRT_SHARED, CRT_MSVCRT, CRT_UCRT };
+template <crt_dll D> static inline void crt_invalid(void)
+{
+    if constexpr (D == CRT_UCRT) tt_crt_invalid_or_end();
+    else if constexpr (D == CRT_SHARED) tt_crt_invalid_parameter();
+}
+template <crt_dll D> static inline int crt_refuse(int e = EINVAL) { crt_invalid<D>(); errno = e; return e; }
+/* TT_X for a function of both DLLs that knows for which one it answers */
+static inline void crt_invalid(crt_dll d) { if (d == CRT_UCRT) tt_crt_invalid_or_end(); else if (d == CRT_SHARED) tt_crt_invalid_parameter(); }
+#define TT_MSVCRT(name) { #name, (void *)tt_##name<CRT_MSVCRT> }
+#define TT_UCRT(name) { #name, (void *)tt_##name<CRT_UCRT> }
