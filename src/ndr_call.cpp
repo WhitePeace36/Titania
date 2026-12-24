@@ -793,7 +793,7 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
                                 bool varargs, void **state_out, tt_rpc_async_conn *conn_out)
 {
     *state_out = nullptr;
-    if (!desc || !f || !frame) return RPC_S_INTERNAL_ERROR;
+    if (!desc || !f || !frame || !tt_mem_readable(desc, sizeof(*desc))) return RPC_S_INVALID_ARG;
     auto *as = new (std::nothrow) AsyncNdrState;
     if (!as) return RPC_S_OUT_OF_MEMORY;
     as->cp = new (std::nothrow) Call;
@@ -805,6 +805,7 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     Proc &pr = c.pr;
     if (pr.oi_flags & OI_OBJECT) { delete as->cp; delete as; return RPC_S_CANNOT_SUPPORT; }
     size_t fbytes = pr.stack ? (size_t)pr.stack : sizeof(void *);
+    if (pr.handle && (size_t)u16(pr.handle + 2) + sizeof(void *) > fbytes) { delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
     if (!tt_mem_readable(frame, fbytes)) { delete as->cp; delete as; return RPC_S_INVALID_ARG; }
     as->frame_copy.resize(fbytes);
     memcpy(as->frame_copy.data(), frame, fbytes);
@@ -934,7 +935,11 @@ DWORD tt_ndr_async_client_finish(void *state_ptr, DWORD wire_st, DWORD fault, ui
         const COMM_FAULT_OFFSETS_ &o = c.desc.CommFaultOffsets[pr.procnum];
         short where = is_fault ? o.FaultOffset : o.CommOffset;
         if (where == -2) { retslot = st; st = 0; }
-        else if (where >= 0) { DWORD *ps = *(DWORD **)(c.frame + where); if (ps && tt_mem_writable(ps, sizeof(DWORD))) *ps = st; st = 0; }
+        else if (where >= 0 && (size_t)where + sizeof(void *) <= as->frame_copy.size()) {
+            DWORD *ps = *(DWORD **)(c.frame + where);
+            if (ps && tt_mem_writable(ps, sizeof(DWORD))) *ps = st;
+            st = 0;
+        }
     }
     if (!st && reply_out && as->has_ret) {
         if (!tt_mem_writable(reply_out, as->ret_size)) st = RPC_S_INVALID_ARG;

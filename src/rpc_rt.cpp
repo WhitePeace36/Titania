@@ -459,7 +459,8 @@ bool read_all_cancellable(int fd, int cancel_rd, void *p, size_t n, bool *cancel
         pollfd pfs[2] = { { fd, POLLIN, 0 }, { cancel_rd, POLLIN, 0 } };
         int pr = poll(pfs, 2, -1);
         if (pr < 0) { if (errno == EINTR) continue; return false; }
-        if (pfs[1].revents & (POLLIN | POLLHUP | POLLERR)) { if (cancelled) *cancelled = true; return false; }
+        if (pfs[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) { if (cancelled) *cancelled = true; return false; }
+        if (pfs[0].revents & POLLNVAL) return false;
         if (pfs[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t k = recv(fd, b, n, MSG_DONTWAIT);
             if (k < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return false; }
@@ -753,10 +754,12 @@ DWORD WINAPI conn_thread(void *p)
         }
         if (h.type == T_TOKEN && h.len >= sizeof h && h.len <= sizeof h + (1u << 20)) {
             uint32_t tlen = h.len - (uint32_t)sizeof h;
-            std::vector<uint8_t> blob(tlen);
-            if (tlen && !read_all(fd, blob.data(), tlen)) break;
+            uint8_t *blob = tlen ? (uint8_t *)tt_heap_alloc(tlen, false) : nullptr;
+            if (tlen && !blob) break;
+            if (tlen && !read_all(fd, blob, tlen)) { tt_heap_free(blob); break; }
             uint32_t imp = h.flags & 3u;
-            void *ntok = tlen ? tt_sec_pipe_token_from_blob(blob.data(), tlen, (int)imp) : nullptr;
+            void *ntok = tlen ? tt_sec_pipe_token_from_blob(blob, tlen, (int)imp) : nullptr;
+            if (blob) tt_heap_free(blob);
             if (!ntok) break;
             tt_sec_release_pipe_token(conn_tok);
             conn_tok = ntok;
@@ -1022,7 +1025,7 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, IdleConn 
         endpoint = b->endpoint;
         *object = b->object;
         *auth = b->has_auth ? (b->auth_level & 0xFF) | (b->auth_svc & 0xFFFF) << 8 : 0;
-        if (want_imp) *want_imp = b->has_auth ? rpc_to_sec_imp_level(b->qos_impersonation) : 2u;
+        if (want_imp) *want_imp = b->qos_impersonation ? rpc_to_sec_imp_level(b->qos_impersonation) : 2u;
         assoc = b->assoc;
     }
     if (!local_address(addr)) { if (conn_out->fd >= 0) { close(conn_out->fd); conn_out->fd = -1; } return RPC_S_SERVER_UNAVAILABLE; }
@@ -1256,6 +1259,13 @@ void tt_rpc_set_dont_serialize_ctx(void)
 {
     g_dont_serialize_ctx.store(true, std::memory_order_release);
 }
+static int call_shared_count_locked(const ServerCall *call, const SCtx *s)
+{
+    int n = 0;
+    for (const CallCtx &e : call->ctxs)
+        if (!e.released && e.s == s && e.hold == HOLD_SHARED) n++;
+    return n;
+}
 /* server context handles of the current call's association */
 NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *status, uint32_t flags)
 {
@@ -1269,8 +1279,11 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
         SCtx *s = new (std::nothrow) SCtx{};
         if (!s) { *status = RPC_S_OUT_OF_MEMORY; return nullptr; }
         s->users = 1;
-        { tt::ScopedLock l(srv_lock); g_live_sctx.insert(&s->h); }
-        call->ctxs.push_back({ s, HOLD_NONE, false });
+        {
+            tt::ScopedLock l(srv_lock);
+            g_live_sctx.insert(&s->h);
+            call->ctxs.push_back({ s, HOLD_NONE, false });
+        }
         return &s->h;
     }
     (void)in;
@@ -1283,16 +1296,27 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
         if (it == call->assoc->ctxs.end()) { *status = RPC_X_SS_CONTEXT_MISMATCH; return nullptr; }
         SCtx *x = it->second;
         if (!noserialize) {
-            if ((x->excl && !pthread_equal(x->owner, self)) || x->shared) { pthread_cond_wait(&srv_cond, &srv_lock); continue; }
+            int own_sh = call_shared_count_locked(call, x);
+            if ((x->excl && !pthread_equal(x->owner, self)) || x->shared > own_sh) { pthread_cond_wait(&srv_cond, &srv_lock); continue; }
+            if (own_sh > 0) {
+                for (CallCtx &e : call->ctxs)
+                    if (!e.released && e.s == x && e.hold == HOLD_SHARED) { e.hold = HOLD_EXCL; x->shared--; x->excl++; }
+            }
             x->excl++;
             x->owner = self;
             x->users++;
             call->ctxs.push_back({ x, HOLD_EXCL, false });
         } else {
             if (x->excl && !pthread_equal(x->owner, self)) { pthread_cond_wait(&srv_cond, &srv_lock); continue; }
-            x->shared++;
-            x->users++;
-            call->ctxs.push_back({ x, HOLD_SHARED, false });
+            if (x->excl > 0) {
+                x->excl++;
+                x->users++;
+                call->ctxs.push_back({ x, HOLD_EXCL, false });
+            } else {
+                x->shared++;
+                x->users++;
+                call->ctxs.push_back({ x, HOLD_SHARED, false });
+            }
         }
         return &x->h;
     }
@@ -1344,9 +1368,11 @@ void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)
         if (g_live_sctx.find(h) == g_live_sctx.end()) return;
         CtxHold hold = HOLD_NONE;
         if (call) {
+            bool found = false;
             for (CallCtx &e : call->ctxs) {
-                if (!e.released && e.s == s) { e.released = true; hold = e.hold; break; }
+                if (!e.released && e.s == s) { e.released = true; hold = e.hold; found = true; break; }
             }
+            if (!found) return;   /* already marshalled, released, or foreign SCtx */
         }
         if (!s->h.userContext) {   /* closed: no longer the association's */
             if (s->registered && call) {
@@ -1973,28 +1999,43 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
     if (!c) return binding ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     pthread_t self = pthread_self();
     tt::ScopedLock l(srv_lock);
-    for (CallCtx &e : c->ctxs) {
-        if (e.released || e.s->h.userContext != user_ctx) continue;
-        SCtx *s = e.s;
-        if (e.hold == HOLD_NONE) return 0;
-        if (exclusive) {
-            if (e.hold == HOLD_EXCL) return 0;
-            if (s->shared > 0) --s->shared;
-            while (s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self)))
-                pthread_cond_wait(&srv_cond, &srv_lock);
-            s->excl++;
-            s->owner = self;
-            e.hold = HOLD_EXCL;
-        } else {
-            if (e.hold == HOLD_SHARED) return 0;
-            if (s->excl > 0) --s->excl;
-            s->shared++;
-            e.hold = HOLD_SHARED;
-            pthread_cond_broadcast(&srv_cond);
-        }
-        return 0;
+    SCtx *s = nullptr;
+    for (size_t i = 0; i < c->ctxs.size(); i++) {
+        if (!c->ctxs[i].released && c->ctxs[i].s->h.userContext == user_ctx) { s = c->ctxs[i].s; break; }
     }
-    return RPC_X_SS_CONTEXT_MISMATCH;
+    if (!s) return RPC_X_SS_CONTEXT_MISMATCH;
+    if (exclusive) {
+        std::vector<size_t> idxs;
+        for (size_t i = 0; i < c->ctxs.size(); i++)
+            if (!c->ctxs[i].released && c->ctxs[i].s == s && c->ctxs[i].hold == HOLD_SHARED) idxs.push_back(i);
+        if (idxs.empty()) return 0;   /* already exclusive or HOLD_NONE */
+        for (size_t idx : idxs) {
+            c->ctxs[idx].hold = HOLD_NONE;
+            if (s->shared > 0) --s->shared;
+        }
+        if (s->shared == 0) pthread_cond_broadcast(&srv_cond);
+        while (s->shared > 0 || (s->excl > 0 && !pthread_equal(s->owner, self)))
+            pthread_cond_wait(&srv_cond, &srv_lock);
+        for (size_t idx : idxs) {
+            if (idx < c->ctxs.size() && !c->ctxs[idx].released && c->ctxs[idx].s == s) {
+                c->ctxs[idx].hold = HOLD_EXCL;
+                s->excl++;
+            }
+        }
+        if (s->excl > 0) s->owner = self;
+    } else {
+        bool any = false;
+        for (size_t i = 0; i < c->ctxs.size(); i++) {
+            if (!c->ctxs[i].released && c->ctxs[i].s == s && c->ctxs[i].hold == HOLD_EXCL) {
+                if (s->excl > 0) --s->excl;
+                s->shared++;
+                c->ctxs[i].hold = HOLD_SHARED;
+                any = true;
+            }
+        }
+        if (any) pthread_cond_broadcast(&srv_cond);
+    }
+    return 0;
 }
 static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
 {

@@ -102,26 +102,33 @@ struct RPC_ASYNC_STATE_ {
 constexpr ULONG RPC_ASYNC_SIG = 0x43595341u; /* 'ASYC' */
 constexpr LONG_PTR ASYNC_ST_PENDING = (LONG_PTR)RPC_S_ASYNC_CALL_PENDING_;
 
-void async_notify(RPC_ASYNC_STATE_ *as, HANDLE apc_thread = nullptr)
+void async_notify_snap(RPC_ASYNC_STATE_ *as, int notif_type, const decltype(RPC_ASYNC_STATE_::u) &u, int ev, HANDLE apc_thread)
 {
-    if (!as) return;
-    if (as->NotificationType == 1 /* RpcNotificationTypeEvent */ && as->u.hEvent) {
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(as->u.hEvent);
-    } else if (as->NotificationType == 2 /* RpcNotificationTypeApc */ && as->u.APC.NotificationRoutine) {
-        HANDLE th = apc_thread ? apc_thread : (as->u.APC.hThread ? as->u.APC.hThread : (HANDLE)(LONG_PTR)-2);
+    if (notif_type == 1 /* RpcNotificationTypeEvent */ && u.hEvent) {
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(u.hEvent);
+    } else if (notif_type == 2 /* RpcNotificationTypeApc */ && u.APC.NotificationRoutine) {
+        HANDLE th = apc_thread ? apc_thread : (u.APC.hThread ? u.APC.hThread : (HANDLE)(LONG_PTR)-2);
         auto qa = api<NTSTATUS (WINAPI *)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR)>("ntdll", "NtQueueApcThread");
-        if (qa) qa(th, as->u.APC.NotificationRoutine, (ULONG_PTR)as, 0, (ULONG_PTR)as->Event);
-    } else if (as->NotificationType == 3 /* RpcNotificationTypeIoc */ && as->u.IOC.hIOPort) {
+        if (qa) qa(th, u.APC.NotificationRoutine, (ULONG_PTR)as, 0, (ULONG_PTR)ev);
+    } else if (notif_type == 3 /* RpcNotificationTypeIoc */ && u.IOC.hIOPort) {
         api<BOOL (WINAPI *)(HANDLE, DWORD, ULONG_PTR, void *)>("kernel32", "PostQueuedCompletionStatus")(
-            as->u.IOC.hIOPort, as->u.IOC.dwNumberOfBytesTransferred, as->u.IOC.dwCompletionKey, as->u.IOC.lpOverlapped);
-    } else if (as->NotificationType == 4 /* RpcNotificationTypeHwnd */ && as->u.Hwnd.hWnd) {
-        api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(as->u.Hwnd.hWnd, as->u.Hwnd.Msg, 0, (LPARAM)as);
-    } else if (as->NotificationType == 5 /* RpcNotificationTypeCallback */ && as->u.NotificationRoutine) {
+            u.IOC.hIOPort, u.IOC.dwNumberOfBytesTransferred, u.IOC.dwCompletionKey, u.IOC.lpOverlapped);
+    } else if (notif_type == 4 /* RpcNotificationTypeHwnd */ && u.Hwnd.hWnd) {
+        api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(u.Hwnd.hWnd, u.Hwnd.Msg, 0, (LPARAM)as);
+    } else if (notif_type == 5 /* RpcNotificationTypeCallback */ && u.NotificationRoutine) {
         struct CbArg { void (WINAPI *fn)(RPC_ASYNC_STATE_ *, void *, int); RPC_ASYNC_STATE_ *as; int ev; };
-        CbArg ca = { (void (WINAPI *)(RPC_ASYNC_STATE_ *, void *, int))as->u.NotificationRoutine, as, as->Event };
+        CbArg ca = { (void (WINAPI *)(RPC_ASYNC_STATE_ *, void *, int))u.NotificationRoutine, as, ev };
         DWORD code = 0;
         tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; a->fn(a->as, nullptr, a->ev); }, &ca, nullptr, nullptr, &code);
     }
+}
+void async_notify(RPC_ASYNC_STATE_ *as, HANDLE apc_thread = nullptr)
+{
+    if (!as || !tt_mem_readable(as, sizeof(*as))) return;
+    int nt = as->NotificationType;
+    auto u = as->u;
+    int ev = as->Event;
+    async_notify_snap(as, nt, u, ev, apc_thread);
 }
 
 struct AsyncCall {
@@ -129,6 +136,8 @@ struct AsyncCall {
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     int refs = 2;   /* 1 for g_async_calls / CompleteCall, 1 for worker thread */
     RPC_ASYNC_STATE_ *as = nullptr;
+    int notif_type = 0;
+    decltype(RPC_ASYNC_STATE_::u) notif_u = {};
     tt_rpc_async_conn conn = { nullptr, -1, 0, 2, false };
     int cancel_fd[2] = { -1, -1 };
     HANDLE apc_thread = nullptr;
@@ -173,7 +182,10 @@ DWORD WINAPI async_recv_worker(void *p)
     DWORD fault = 0;
     DWORD wst = tt_rpc_async_recv(&ac->conn, ac->cancel_fd[0], &rbuf, &rlen, &fault);
     RPC_ASYNC_STATE_ *as = nullptr;
+    int ntype = 0;
+    decltype(RPC_ASYNC_STATE_::u) nu = {};
     HANDLE apc_th = nullptr;
+    DWORD final_st = 0;
     {
         tt::ScopedLock l(ac->lock);
         if (ac->abort_cancel) {
@@ -186,16 +198,21 @@ DWORD WINAPI async_recv_worker(void *p)
             ac->reply_buf = rbuf;
             ac->reply_len = rlen;
         }
-        DWORD final_st = ac->wire_st ? ac->wire_st : ac->fault;
-        ac->as->Event = 0; /* RpcCallComplete */
-        ac->as->Reserved[1] = (LONG_PTR)final_st;
+        final_st = ac->wire_st ? ac->wire_st : ac->fault;
         ac->worker_done = true;
         ac->notifying = true;
         ac->notify_tid = pthread_self();
         as = ac->as;
+        ntype = ac->notif_type;
+        nu = ac->notif_u;
         apc_th = ac->apc_thread;
     }
-    async_notify(as, apc_th);
+    /* Write guest RPC_ASYNC_STATE off-lock under probe while ac->notifying fences CompleteCall */
+    if (as && tt_mem_writable(as, sizeof(*as))) {
+        as->Event = 0; /* RpcCallComplete */
+        as->Reserved[1] = (LONG_PTR)final_st;
+    }
+    async_notify_snap(as, ntype, nu, 0, apc_th);
     {
         tt::ScopedLock l(ac->lock);
         ac->notifying = false;
@@ -381,7 +398,11 @@ void tt_rpc_async_notify(void *as) { async_notify((RPC_ASYNC_STATE_ *)as); }
 DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs)
 {
     RPC_ASYNC_STATE_ *as = (RPC_ASYNC_STATE_ *)as_raw;
-    if (!as || !desc || !f) return RPC_S_INVALID_ARG;
+    if (!as || !desc || !f || !tt_mem_writable(as, sizeof(*as)) || !tt_mem_readable(f, 2)) return RPC_S_INVALID_ARG;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        if (g_async_calls.count(as)) return RPC_S_INVALID_ASYNC_HANDLE;
+    }
     if (f[1] & 4 /* OI_OBJECT */) {
         uint64_t r = tt_ndr_client_entry(desc, types, f, frame, varargs);
         as->Lock = 0;
@@ -394,10 +415,12 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     }
     auto *ac = new (std::nothrow) AsyncCall;
     if (!ac) return RPC_S_OUT_OF_MEMORY_;
+    ac->notif_type = as->NotificationType;
+    ac->notif_u = as->u;
     if (pipe2(ac->cancel_fd, O_CLOEXEC | O_NONBLOCK) != 0) { delete ac; return RPC_S_OUT_OF_MEMORY_; }
-    if (as->NotificationType == 2 /* RpcNotificationTypeApc */ && as->u.APC.NotificationRoutine) {
+    if (ac->notif_type == 2 /* RpcNotificationTypeApc */ && ac->notif_u.APC.NotificationRoutine) {
         HANDLE h_proc = (HANDLE)(LONG_PTR)-1;
-        HANDLE src = as->u.APC.hThread ? as->u.APC.hThread : (HANDLE)(LONG_PTR)-2;
+        HANDLE src = ac->notif_u.APC.hThread ? ac->notif_u.APC.hThread : (HANDLE)(LONG_PTR)-2;
         auto dup_fn = api<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("kernel32", "DuplicateHandle");
         if (!dup_fn || !dup_fn(h_proc, src, h_proc, &ac->apc_thread, 0x0010 /* THREAD_SET_CONTEXT */, FALSE, 0)) {
             delete ac;
@@ -407,16 +430,23 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     DWORD st = ndr::tt_ndr_async_client_start(desc, types, f, frame, varargs, &ac->ndr_state, &ac->conn);
     if (st) { delete ac; return st; }
     ac->as = as;
+    bool inserted = false;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        inserted = g_async_calls.emplace(as, ac).second;
+    }
+    if (!inserted) {
+        ndr::tt_ndr_async_client_finish(ac->ndr_state, RPC_S_INVALID_ASYNC_HANDLE, 0, nullptr, 0, nullptr);
+        ac->ndr_state = nullptr;
+        delete ac;
+        return RPC_S_INVALID_ASYNC_HANDLE;
+    }
     as->Lock = 0;
     as->Event = 0;
     as->RuntimeInfo = ac;
     as->Reserved[0] = 0;
     as->Reserved[1] = ASYNC_ST_PENDING;
     as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
-    {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        g_async_calls[as] = ac;
-    }
     DWORD err = 0;
     HANDLE th = tt_thread_create_internal(128 << 10, async_recv_worker, ac, 0, nullptr, &err);
     if (!th) {
@@ -466,7 +496,9 @@ static WINAPI LONG tt_RpcAsyncGetCallStatus(RPC_ASYNC_STATE_ *as)
         LONG st;
         {
             tt::ScopedLock l(ac->lock);
-            st = ac->worker_done ? (LONG)(ac->wire_st ? ac->wire_st : ac->fault) : (LONG)RPC_S_ASYNC_CALL_PENDING_;
+            st = ac->worker_done ? (LONG)(ac->wire_st ? ac->wire_st : ac->fault)
+                 : ac->abort_cancel ? (LONG)(ac->cancel_code ? ac->cancel_code : RPC_S_CALL_CANCELLED_)
+                 : (LONG)RPC_S_ASYNC_CALL_PENDING_;
         }
         async_call_unref(ac);
         return st;
@@ -2028,42 +2060,24 @@ static WINAPI LONG tt_RpcServerUseProtseqExW(WCHAR *protseq, unsigned int max_ca
     auto fn = api<LONG (WINAPI *)(WCHAR *, unsigned int, void *)>("rpcrt4", "RpcServerUseProtseqW");
     return fn ? fn(protseq, max_calls, sd) : RPC_S_OK_LOCAL;
 }
-static LONG use_protseq_if_a(const char *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)
+static bool rpc_policy_valid(const void *policy)
 {
-    if (policy && (!tt_mem_readable(policy, 12) || *(const unsigned *)policy != 12u)) return 1734 /* RPC_S_INVALID_BOUND */;
-    if (!protseq) return RPC_S_INVALID_RPC_PROTSEQ;
-    size_t plen = 0;
-    if (!tt_safe_cstrnlen(protseq, 4096, &plen)) return RPC_S_INVALID_ARG;
-    if (!if_spec || !tt_mem_readable(if_spec, sizeof(RPC_INTERFACE_))) return RPC_S_INVALID_ARG;
-    RPC_INTERFACE_ sp;
-    memcpy(&sp, if_spec, sizeof sp);
-    if (sp.Length != sizeof(sp)) return RPC_S_UNKNOWN_IF;
-    if (!sp.RpcProtseqEndpointCount || !sp.RpcProtseqEndpoint) return RPC_S_PROTSEQ_NOT_SUPPORTED;
-    if (sp.RpcProtseqEndpointCount > 65536u ||
-        !tt_mem_readable(sp.RpcProtseqEndpoint, (size_t)sp.RpcProtseqEndpointCount * sizeof(RPC_PROTSEQ_ENDPOINT_)))
-        return RPC_S_INVALID_ARG;
-    std::string want = rpc_lower(std::string(protseq, plen));
-    bool matched = false;
-    for (unsigned i = 0; i < sp.RpcProtseqEndpointCount; i++) {
-        RPC_PROTSEQ_ENDPOINT_ pe;
-        memcpy(&pe, &sp.RpcProtseqEndpoint[i], sizeof pe);
-        if (!pe.RpcProtocolSequence || !pe.Endpoint) continue;
-        size_t slen = 0, elen = 0;
-        if (!tt_safe_cstrnlen((const char *)pe.RpcProtocolSequence, 4096, &slen) ||
-            !tt_safe_cstrnlen((const char *)pe.Endpoint, 4096, &elen))
-            return RPC_S_INVALID_ARG;
-        if (rpc_lower(std::string((const char *)pe.RpcProtocolSequence, slen)) != want) continue;
-        matched = true;
-        std::string ps_s((const char *)pe.RpcProtocolSequence, slen);
-        std::string ep_s((const char *)pe.Endpoint, elen);
-        LONG st = tt_RpcServerUseProtseqEpExA(ps_s.c_str(), max_calls, ep_s.c_str(), sd, policy);
-        if (st) return st;
-    }
-    return matched ? RPC_S_OK_LOCAL : RPC_S_PROTSEQ_NOT_SUPPORTED;
+    if (!policy) return true;
+    if (!tt_mem_readable(policy, 12)) return false;
+    unsigned len = 0;
+    memcpy(&len, policy, sizeof len);
+    return len == 12u;
 }
-static LONG use_all_protseqs_if(unsigned int max_calls, void *if_spec, void *sd, void *policy)
+/* protseq != nullptr: register matching interface endpoints; nullptr: register all supported interface endpoints */
+static LONG use_protseq_if_impl(const char *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)
 {
-    if (policy && (!tt_mem_readable(policy, 12) || *(const unsigned *)policy != 12u)) return 1734 /* RPC_S_INVALID_BOUND */;
+    if (!rpc_policy_valid(policy)) return 1734 /* RPC_S_INVALID_BOUND */;
+    std::string want;
+    if (protseq) {
+        size_t plen = 0;
+        if (!tt_safe_cstrnlen(protseq, 4096, &plen)) return RPC_S_INVALID_ARG;
+        want = rpc_lower(std::string(protseq, plen));
+    }
     if (!if_spec || !tt_mem_readable(if_spec, sizeof(RPC_INTERFACE_))) return RPC_S_INVALID_ARG;
     RPC_INTERFACE_ sp;
     memcpy(&sp, if_spec, sizeof sp);
@@ -2083,38 +2097,42 @@ static LONG use_all_protseqs_if(unsigned int max_calls, void *if_spec, void *sd,
             !tt_safe_cstrnlen((const char *)pe.Endpoint, 4096, &elen))
             return RPC_S_INVALID_ARG;
         std::string ps_s((const char *)pe.RpcProtocolSequence, slen);
+        if (protseq && rpc_lower(ps_s) != want) continue;
         std::string ep_s((const char *)pe.Endpoint, elen);
         LONG st = tt_RpcServerUseProtseqEpExA(ps_s.c_str(), max_calls, ep_s.c_str(), sd, policy);
         if (!st) any_ok = true;
-        else if (st != RPC_S_PROTSEQ_NOT_SUPPORTED) return st;
+        else if (protseq || st != RPC_S_PROTSEQ_NOT_SUPPORTED) return st;
         else last_err = st;
     }
     return any_ok ? RPC_S_OK_LOCAL : last_err;
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfA(char *protseq, unsigned int max_calls, void *if_spec, void *sd)
 {
-    return use_protseq_if_a(protseq, max_calls, if_spec, sd, nullptr);
+    if (!protseq) return RPC_S_INVALID_RPC_PROTSEQ;
+    return use_protseq_if_impl(protseq, max_calls, if_spec, sd, nullptr);
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfW(WCHAR *protseq, unsigned int max_calls, void *if_spec, void *sd)
 {
     if (!protseq) return RPC_S_INVALID_RPC_PROTSEQ;
     size_t wlen = 0;
-    if (!tt_safe_wcsnlen(protseq, 4096, &wlen)) return RPC_S_INVALID_ARG;
+    if (!tt_safe_cwcsnlen(protseq, 4096, &wlen)) return RPC_S_INVALID_ARG;
     std::string ps = rpc_from_w(protseq);
-    return use_protseq_if_a(ps.c_str(), max_calls, if_spec, sd, nullptr);
+    return use_protseq_if_impl(ps.c_str(), max_calls, if_spec, sd, nullptr);
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfExA(char *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)
 {
-    return use_protseq_if_a(protseq, max_calls, if_spec, sd, policy);
+    if (!rpc_policy_valid(policy)) return 1734 /* RPC_S_INVALID_BOUND */;
+    if (!protseq) return RPC_S_INVALID_RPC_PROTSEQ;
+    return use_protseq_if_impl(protseq, max_calls, if_spec, sd, policy);
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfExW(WCHAR *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)
 {
-    if (policy && (!tt_mem_readable(policy, 12) || *(const unsigned *)policy != 12u)) return 1734 /* RPC_S_INVALID_BOUND */;
+    if (!rpc_policy_valid(policy)) return 1734 /* RPC_S_INVALID_BOUND */;
     if (!protseq) return RPC_S_INVALID_RPC_PROTSEQ;
     size_t wlen = 0;
-    if (!tt_safe_wcsnlen(protseq, 4096, &wlen)) return RPC_S_INVALID_ARG;
+    if (!tt_safe_cwcsnlen(protseq, 4096, &wlen)) return RPC_S_INVALID_ARG;
     std::string ps = rpc_from_w(protseq);
-    return use_protseq_if_a(ps.c_str(), max_calls, if_spec, sd, policy);
+    return use_protseq_if_impl(ps.c_str(), max_calls, if_spec, sd, policy);
 }
 static WINAPI LONG tt_RpcServerUseAllProtseqs(unsigned int max_calls, void *sd)
 {
@@ -2128,11 +2146,11 @@ static WINAPI LONG tt_RpcServerUseAllProtseqsEx(unsigned int max_calls, void *sd
 }
 static WINAPI LONG tt_RpcServerUseAllProtseqsIf(unsigned int max_calls, void *if_spec, void *sd)
 {
-    return use_all_protseqs_if(max_calls, if_spec, sd, nullptr);
+    return use_protseq_if_impl(nullptr, max_calls, if_spec, sd, nullptr);
 }
 static WINAPI LONG tt_RpcServerUseAllProtseqsIfEx(unsigned int max_calls, void *if_spec, void *sd, void *policy)
 {
-    return use_all_protseqs_if(max_calls, if_spec, sd, policy);
+    return use_protseq_if_impl(nullptr, max_calls, if_spec, sd, policy);
 }
 
 /* ---- Mes & Ndr missing exports (NdrHardStruct, NdrType, NdrMes, NdrDcomAsync, NdrServer, NdrPartialIgnoreClient live in src/ndr_ext.cpp) ---- */

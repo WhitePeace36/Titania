@@ -12,10 +12,22 @@
 #include <rpcndr.h>
 #include <rpcasync.h>
 #include <sddl.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+static jmp_buf g_exc_jmp;
+static volatile DWORD g_exc_code;
+static volatile LONG g_exc_catch;
+static LONG CALLBACK rpc_veh(PEXCEPTION_POINTERS ep)
+{
+    if (InterlockedCompareExchange(&g_exc_catch, 0, 1) == 1) {
+        g_exc_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_exc_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
 #define IS(call, want) do { LONG got_ = (LONG)(call), want_ = (want); CHECK(got_ == want_, "%s = %ld, not %ld", #call, got_, want_); } while (0)
@@ -79,15 +91,22 @@ static void __RPC_STUB stub_quick(PRPC_MESSAGE m)
  *   bit 1 (2): OpenThreadToken succeeded
  *   bit 2 (4): CheckTokenMembership(BUILTIN\Users) == TRUE
  *   bit 3 (8): TokenUser == LocalService (S-1-5-19)
- *   bit 4 (16): RpcRevertToSelf succeeded */
+ *   bit 4 (16): RpcRevertToSelf succeeded
+ *   bits 8..11: (impersonation_level + 1) when OpenThreadToken succeeded
+ *   bits 16..31: RpcImpersonateClient status code (when failed) */
 static void __RPC_STUB stub_imp_probe(PRPC_MESSAGE m)
 {
     DWORD mask = 0;
-    if (RpcImpersonateClient(m->Handle) == RPC_S_OK) {
+    RPC_STATUS ist = RpcImpersonateClient(m->Handle);
+    if (ist == RPC_S_OK) {
         mask |= 1u;
         HANDLE tok = NULL;
         if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok)) {
             mask |= 2u;
+            SECURITY_IMPERSONATION_LEVEL il = SecurityAnonymous;
+            DWORD il_need = 0;
+            if (GetTokenInformation(tok, TokenImpersonationLevel, &il, sizeof il, &il_need))
+                mask |= (((DWORD)il + 1u) & 0xFu) << 8;
             SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
             PSID users = NULL, ls = NULL;
             if (AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &users)) {
@@ -107,6 +126,8 @@ static void __RPC_STUB stub_imp_probe(PRPC_MESSAGE m)
             CloseHandle(tok);
         }
         if (RpcRevertToSelf() == RPC_S_OK) mask |= 16u;
+    } else {
+        mask |= ((DWORD)ist & 0xFFFFu) << 16;
     }
     m->BufferLength = 4;
     if (!I_RpcGetBuffer(m)) *(DWORD *)m->Buffer = mask;
@@ -257,6 +278,21 @@ static void test_rpcs1(void)
     IS(RpcServerUseProtseqIfExW((RPC_WSTR)L"ncalrpc", 10, &srv_empty, NULL, &pol), RPC_S_PROTSEQ_NOT_SUPPORTED);
     IS(RpcServerUseProtseqIfExA((RPC_CSTR)"ncalrpc", 10, &srv1, NULL, &bad_pol), RPC_S_INVALID_BOUND);
     IS(RpcServerUseProtseqIfExW((RPC_WSTR)L"ncalrpc", 10, &srv1, NULL, &bad_pol), RPC_S_INVALID_BOUND);
+
+    /* Review #4: unterminated 4096-WCHAR protseq ending at guard page must return RPC_S_INVALID_ARG, not SIGSEGV */
+    {
+        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 12288, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pg != NULL, "VirtualAlloc 3 pages failed");
+        if (pg) {
+            DWORD oldp = 0;
+            VirtualProtect(pg + 8192, 4096, PAGE_NOACCESS, &oldp);
+            WCHAR *wp = (WCHAR *)pg;
+            for (int i = 0; i < 4096; i++) wp[i] = L'a';
+            IS(RpcServerUseProtseqIfW((RPC_WSTR)wp, 10, &srv1, NULL), RPC_S_INVALID_ARG);
+            IS(RpcServerUseProtseqIfExW((RPC_WSTR)wp, 10, &srv1, NULL, &pol), RPC_S_INVALID_ARG);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
+    }
 
     /* Register via UseProtseqIfA/W and UseProtseqIfExA/W */
     IS(RpcServerUseProtseqIfA((RPC_CSTR)"ncalrpc", 10, &srv1, NULL), RPC_S_OK);
@@ -410,6 +446,29 @@ static void test_rpcs2(const char *sb)
     IS(raw_call_on_binding(h, &kIfImp, &mask), RPC_S_OK);
     CHECK((mask & 4u) != 0, "reused binding call 3 (reverted) expected Users=1, mask=0x%lx", mask);
     RpcBindingFree(&h);
+
+    /* Review #6: QoS ImpersonationType (ANONYMOUS & IDENTIFY) honored even with RPC_C_AUTHN_LEVEL_NONE */
+    {
+        RPC_BINDING_HANDLE qa = NULL, qi = NULL;
+        RPC_SECURITY_QOS qos = { RPC_C_SECURITY_QOS_VERSION, RPC_C_QOS_CAPABILITIES_DEFAULT, RPC_C_QOS_IDENTITY_DYNAMIC, RPC_C_IMP_LEVEL_ANONYMOUS };
+        IS(RpcBindingFromStringBindingA((RPC_CSTR)sb, &qa), RPC_S_OK);
+        IS(RpcBindingSetAuthInfoExA(qa, NULL, RPC_C_AUTHN_LEVEL_NONE, RPC_C_AUTHN_WINNT, NULL, 0, &qos), RPC_S_OK);
+        mask = 0;
+        IS(raw_call_on_binding(qa, &kIfImp, &mask), RPC_S_OK);
+        CHECK(!(mask & 1u) && (mask >> 16) == RPC_S_ACCESS_DENIED,
+              "ANONYMOUS QoS expected RpcImpersonateClient=5, mask=0x%lx", mask);
+        IS(raw_call_on_binding(qa, &kIfSdUsers, &mask), RPC_S_ACCESS_DENIED);
+        RpcBindingFree(&qa);
+
+        qos.ImpersonationType = RPC_C_IMP_LEVEL_IDENTIFY;
+        IS(RpcBindingFromStringBindingA((RPC_CSTR)sb, &qi), RPC_S_OK);
+        IS(RpcBindingSetAuthInfoExA(qi, NULL, RPC_C_AUTHN_LEVEL_NONE, RPC_C_AUTHN_WINNT, NULL, 0, &qos), RPC_S_OK);
+        mask = 0;
+        IS(raw_call_on_binding(qi, &kIfImp, &mask), RPC_S_OK);
+        CHECK((mask & 3u) == 3u && ((mask >> 8) & 0xFu) == ((DWORD)SecurityIdentification + 1u),
+              "IDENTIFY QoS expected SecurityIdentification(1), mask=0x%lx", mask);
+        RpcBindingFree(&qi);
+    }
     CloseHandle(res_tok);
 }
 
@@ -471,6 +530,34 @@ static LONG __cdecl srv_close_ctx(void **ctx)
     }
     return 99;
 }
+/* Review #7: safe concurrent-close wait (does not touch freed userContext after unblock) */
+static LONG __cdecl srv_wait_noser_safe(void *ctx)
+{
+    if (!ctx) return -1;
+    SetEvent(g_ctx_entered);
+    return WaitForSingleObject(g_ctx_unblock, 1500) == WAIT_OBJECT_0 ? 78 : -2;
+}
+/* Review #3/#7: RpcSsContextLockExclusive / LockShared on a 2-param duplicate non-serialized context handle */
+static HANDLE g_lock_entered, g_lock_release;
+static volatile LONG g_lock_excl_active;
+static LONG __cdecl srv_lock_excl_dup(void *c1, void *c2)
+{
+    if (!c1 || c1 != c2) return -1;
+    RPC_STATUS st = RpcSsContextLockExclusive(NULL, c1);
+    if (st) return -(LONG)st;
+    InterlockedExchange(&g_lock_excl_active, 1);
+    SetEvent(g_lock_entered);
+    WaitForSingleObject(g_lock_release, 1500);
+    InterlockedExchange(&g_lock_excl_active, 0);
+    st = RpcSsContextLockShared(NULL, c1);
+    if (st) return -(LONG)st;
+    return 55;
+}
+static LONG __cdecl srv_check_not_excl(void *ctx)
+{
+    if (!ctx) return -1;
+    return InterlockedCompareExchange(&g_lock_excl_active, 0, 0) ? -99 : 66;
+}
 
 static const unsigned char kCtxTypeFmt[] = {
     0x00, 0x00,
@@ -522,8 +609,30 @@ static const unsigned char kCtxProcFmt[] = {
     0x00, 0x00, 0x00, 0x00, 0x04, 0x02,
     U16(0x0118), U16(0),        U16(14),
     U16(0x0070), U16(1 * P_SZ), 0x08, 0x00,
+
+    /* proc 6 (off 178): LONG WaitNoSerSafe([in] ctx_t c) -- 30 bytes */
+    0x00, 0x00, U16(6), U16(1 * P_SZ),
+    0x30, 0x44, U16(0), 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x02,
+    U16(0x0008), U16(0),        U16(6),
+    U16(0x0070), U16(1 * P_SZ), 0x08, 0x00,
+
+    /* proc 7 (off 208): LONG LockExclDup([in] ctx_t c1, [in] ctx_t c2) -- 36 bytes */
+    0x00, 0x00, U16(7), U16(2 * P_SZ),
+    0x30, 0x44, U16(0), 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x03,
+    U16(0x0008), U16(0),        U16(6),
+    U16(0x0008), U16(1 * P_SZ), U16(6),
+    U16(0x0070), U16(2 * P_SZ), 0x08, 0x00,
+
+    /* proc 8 (off 244): LONG CheckNotExcl([in] ctx_t c) -- 30 bytes */
+    0x00, 0x00, U16(8), U16(1 * P_SZ),
+    0x30, 0x44, U16(0), 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x04, 0x02,
+    U16(0x0008), U16(0),        U16(6),
+    U16(0x0070), U16(1 * P_SZ), 0x08, 0x00,
 };
-static const unsigned short kCtxOffsets[] = { 0, 28, 58, 88, 118, 148 };
+static const unsigned short kCtxOffsets[] = { 0, 28, 58, 88, 118, 148, 178, 208, 244 };
 static const NDR_RUNDOWN kCtxRundowns[] = { ctx12_rundown };
 static const SERVER_ROUTINE kCtxRoutines[] = {
     (SERVER_ROUTINE)srv_open_ctx,
@@ -532,11 +641,15 @@ static const SERVER_ROUTINE kCtxRoutines[] = {
     (SERVER_ROUTINE)srv_wait_plain,
     (SERVER_ROUTINE)srv_signal_plain,
     (SERVER_ROUTINE)srv_close_ctx,
+    (SERVER_ROUTINE)srv_wait_noser_safe,
+    (SERVER_ROUTINE)srv_lock_excl_dup,
+    (SERVER_ROUTINE)srv_check_not_excl,
 };
 static RPC_DISPATCH_FUNCTION kCtxDispatchFns[] = {
-    NdrServerCall2, NdrServerCall2, NdrServerCall2, NdrServerCall2, NdrServerCall2, NdrServerCall2
+    NdrServerCall2, NdrServerCall2, NdrServerCall2, NdrServerCall2, NdrServerCall2, NdrServerCall2,
+    NdrServerCall2, NdrServerCall2, NdrServerCall2
 };
-static RPC_DISPATCH_TABLE kCtxDispatch = { 6, kCtxDispatchFns, 0 };
+static RPC_DISPATCH_TABLE kCtxDispatch = { 9, kCtxDispatchFns, 0 };
 static RPC_SERVER_INTERFACE kCtxSrvIf;
 static RPC_CLIENT_INTERFACE kCtxCliIf;
 static MIDL_STUB_DESC kCtxSrvDesc, kCtxCliDesc;
@@ -591,11 +704,21 @@ static LONG cli_ctx_call(int proc, void *arg)
 #endif
 }
 
-struct ctx_wait_arg { int proc; void *ctx; LONG res; };
+static LONG cli_ctx_call2(int proc, void *a1, void *a2)
+{
+#ifdef _WIN64
+    return (LONG)NdrClientCall2(&kCtxCliDesc, &kCtxProcFmt[kCtxOffsets[proc]], a1, a2).Simple;
+#else
+    void *frame[2] = { a1, a2 };
+    return (LONG)NdrClientCall2(&kCtxCliDesc, &kCtxProcFmt[kCtxOffsets[proc]], frame).Simple;
+#endif
+}
+
+struct ctx_wait_arg { int proc; void *ctx; void *ctx2; LONG res; };
 static DWORD WINAPI ctx_wait_thr(void *p)
 {
     struct ctx_wait_arg *a = (struct ctx_wait_arg *)p;
-    a->res = cli_ctx_call(a->proc, a->ctx);
+    a->res = a->ctx2 ? cli_ctx_call2(a->proc, a->ctx, a->ctx2) : cli_ctx_call(a->proc, a->ctx);
     return 0;
 }
 
@@ -615,7 +738,7 @@ static void test_rcm12(const char *sb)
     /* 1. [context_handle_noserialize] (0x04): SignalNoSer unblocks WaitNoSer concurrently */
     ResetEvent(g_ctx_entered);
     ResetEvent(g_ctx_unblock);
-    struct ctx_wait_arg wa = { 1, ctx, 0 };
+    struct ctx_wait_arg wa = { 1, ctx, NULL, 0 };
     HANDLE t = CreateThread(NULL, 0, ctx_wait_thr, &wa, 0, NULL);
     CHECK(WaitForSingleObject(g_ctx_entered, 2000) == WAIT_OBJECT_0, "WaitNoSer did not enter");
     DWORD t0 = GetTickCount();
@@ -626,20 +749,38 @@ static void test_rcm12(const char *sb)
     CHECK(elapsed < 1000, "WaitNoSer/SignalNoSer took %lu ms (serialized!)", elapsed);
     CloseHandle(t);
 
-    /* 2. Concurrent Close while a non-serialized call is running must NOT UAF/crash */
+    /* 1b. Review #3/#7: RpcSsContextLockExclusive on duplicate 2-param noserialize handle must not self-deadlock
+     * and must exclude a concurrent non-serialized call until LockShared/return */
+    g_lock_entered = CreateEventA(NULL, FALSE, FALSE, NULL);
+    g_lock_release = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_lock_excl_active = 0;
+    struct ctx_wait_arg la = { 7, ctx, ctx, 0 };
+    HANDLE tl = CreateThread(NULL, 0, ctx_wait_thr, &la, 0, NULL);
+    CHECK(WaitForSingleObject(g_lock_entered, 2000) == WAIT_OBJECT_0,
+          "Review #3: LockExclDup deadlocked or did not enter!");
+    struct ctx_wait_arg ca = { 8, ctx, NULL, 0 };
+    HANDLE tc = CreateThread(NULL, 0, ctx_wait_thr, &ca, 0, NULL);
+    CHECK(WaitForSingleObject(tc, 40) == WAIT_TIMEOUT, "CheckNotExcl bypassed LockExclusive!");
+    SetEvent(g_lock_release);
+    CHECK(WaitForSingleObject(tl, 2000) == WAIT_OBJECT_0 && la.res == 55, "LockExclDup res=%ld", la.res);
+    CHECK(WaitForSingleObject(tc, 2000) == WAIT_OBJECT_0 && ca.res == 66, "CheckNotExcl res=%ld", ca.res);
+    CloseHandle(tl);
+    CloseHandle(tc);
+
+    /* 2. Review #7: TRUE concurrent CloseCtx while WaitNoSerSafe is STILL active on the server */
     ResetEvent(g_ctx_entered);
     ResetEvent(g_ctx_unblock);
-    wa.proc = 1; wa.ctx = ctx; wa.res = 0;
+    wa.proc = 6; wa.ctx = ctx; wa.ctx2 = NULL; wa.res = 0;
     t = CreateThread(NULL, 0, ctx_wait_thr, &wa, 0, NULL);
-    CHECK(WaitForSingleObject(g_ctx_entered, 2000) == WAIT_OBJECT_0, "WaitNoSer(2) did not enter");
-    /* Close while WaitNoSer is still waiting; then unblock WaitNoSer */
+    CHECK(WaitForSingleObject(g_ctx_entered, 2000) == WAIT_OBJECT_0, "WaitNoSerSafe did not enter");
+    /* CloseCtx runs WHILE WaitNoSerSafe is blocked inside the server! */
     void *ctx_to_close = ctx;
-    /* Note: srv_close_ctx frees userContext; keep WaitNoSer from dereferencing freed memory by only unblocking */
-    SetEvent(g_ctx_unblock);
-    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && wa.res == 77, "WaitNoSer(2) res=%ld", wa.res);
-    CloseHandle(t);
     IS(cli_ctx_call(5, &ctx_to_close), 99);
     CHECK(ctx_to_close == NULL, "CloseCtx did not clear client handle");
+    /* Now unblock WaitNoSerSafe — SCtx must still be alive until WaitNoSerSafe finishes (zero UAF)! */
+    SetEvent(g_ctx_unblock);
+    CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 && wa.res == 78, "WaitNoSerSafe res=%ld", wa.res);
+    CloseHandle(t);
     RpcBindingFree(&h);
 
     /* 3. RpcSsDontSerializeContext in a child process (so global switch doesn't affect other tests) */
@@ -674,7 +815,7 @@ static int child_dont_serialize(void)
     void *ctx = NULL;
     IS(cli_open_ctx(h, &ctx), 1);
     /* WaitPlain / SignalPlain have flag 0x40 (NOT 0x04), relying on RpcSsDontSerializeContext() */
-    struct ctx_wait_arg wa = { 3, ctx, 0 };
+    struct ctx_wait_arg wa = { 3, ctx, NULL, 0 };
     HANDLE t = CreateThread(NULL, 0, ctx_wait_thr, &wa, 0, NULL);
     CHECK(WaitForSingleObject(g_ctx_entered, 2000) == WAIT_OBJECT_0, "WaitPlain did not enter");
     DWORD t0 = GetTickCount();
@@ -746,6 +887,18 @@ static void __RPC_STUB os_stub_close(PRPC_MESSAGE m)
     NdrServerContextNewMarshall(&sm, s, NULL, &kCtxTypeFmt[14]);
     m->BufferLength = (unsigned int)(sm.Buffer - (unsigned char *)m->Buffer);
 }
+/* Review #2: double NDRSContextMarshall in one call must not underflow SCtx::users */
+static void __RPC_STUB os_stub_dbl_marshal(PRPC_MESSAGE m)
+{
+    MIDL_STUB_MESSAGE sm;
+    NdrServerInitializeNew(m, &sm, &kOsDesc);
+    NDR_SCONTEXT s = NdrServerContextNewUnmarshall(&sm, &kCtxTypeFmt[6]);
+    BYTE wire1[20], wire2[20];
+    NDRSContextMarshall(s, wire1, NULL);
+    NDRSContextMarshall(s, wire2, NULL);   /* second marshal on already-released entry must be a no-op */
+    m->BufferLength = 4;
+    if (!I_RpcGetBuffer(m)) *(DWORD *)m->Buffer = 777u;
+}
 
 static RPC_CLIENT_INTERFACE kOsCliIf;
 
@@ -809,8 +962,8 @@ static DWORD WINAPI os_use_thr(void *p)
 
 static void test_rcm22(const char *sb)
 {
-    static RPC_DISPATCH_FUNCTION fns[] = { os_stub_open, os_stub_use, os_stub_hold, os_stub_close };
-    static RPC_DISPATCH_TABLE dt = { 4, fns, 0 };
+    static RPC_DISPATCH_FUNCTION fns[] = { os_stub_open, os_stub_use, os_stub_hold, os_stub_close, os_stub_dbl_marshal };
+    static RPC_DISPATCH_TABLE dt = { 5, fns, 0 };
     kOsSrvIf.Length = sizeof kOsSrvIf;
     kOsSrvIf.InterfaceId.SyntaxGUID = kIfCtxOs;
     kOsSrvIf.InterfaceId.SyntaxVersion.MajorVersion = 1;
@@ -851,6 +1004,17 @@ static void test_rcm22(const char *sb)
     if (wr == WAIT_OBJECT_0) {
         CHECK(ua.st == RPC_S_OK && ua.val == 123u, "os_cli_use(2) st=%ld val=%lu", ua.st, ua.val);
         CloseHandle(tu);
+        /* Review #2: double NDRSContextMarshall must not corrupt SCtx refcount before close */
+        {
+            RPC_BINDING_HANDLE hb = NDRCContextBinding(ctx);
+            RPC_MESSAGE m = { 0 };
+            m.Handle = hb; m.RpcInterfaceInformation = &kOsCliIf; m.ProcNum = 4; m.BufferLength = 20;
+            IS(I_RpcGetBuffer(&m), RPC_S_OK);
+            NDRCContextMarshall(ctx, m.Buffer);
+            IS(I_RpcSendReceive(&m), RPC_S_OK);
+            CHECK(m.BufferLength >= 4 && *(DWORD *)m.Buffer == 777u, "os_stub_dbl_marshal failed");
+            I_RpcFreeBuffer(&m);
+        }
         /* Close on connection 2 while connection 1 is still held */
         IS(os_cli_close(&ctx), RPC_S_OK);
         CHECK(ctx == NULL, "os_cli_close did not null ctx");
@@ -1009,6 +1173,23 @@ static void test_scm13(const char *sb)
         struct { LONG ret; DWORD canary; } rbox = { 0, 0xA5A55A5Au };
         IS(RpcAsyncCompleteCall(&as, &rbox.ret), RPC_S_ASYNC_CALL_PENDING);
 
+        /* Review #5: double-dispatch on an already-active RPC_ASYNC_STATE must raise RPC_S_INVALID_ASYNC_HANDLE (1914) */
+        {
+            PVOID veh = AddVectoredExceptionHandler(1, rpc_veh);
+            DWORD exc = 0;
+            LONG dup_sum = 0;
+            g_exc_code = 0;
+            if (setjmp(g_exc_jmp) == 0) {
+                InterlockedExchange(&g_exc_catch, 1);
+                cli_async_slow_add(&as, h, 1, 1, &dup_sum);
+                InterlockedExchange(&g_exc_catch, 0);
+            } else {
+                exc = g_exc_code;
+            }
+            RemoveVectoredExceptionHandler(veh);
+            CHECK(exc == RPC_S_INVALID_ASYNC_HANDLE, "Review #5: double-dispatch exc=%lu (expected 1914)", exc);
+        }
+
         /* Unblock server FROM THE SAME THREAD that started the async call! */
         SetEvent(g_async_srv_go);
         CHECK(WaitForSingleObject(as.u.hEvent, 2000) == WAIT_OBJECT_0, "async Event notification did not fire");
@@ -1040,6 +1221,8 @@ static void test_scm13(const char *sb)
 
         DWORD t0 = GetTickCount();
         IS(RpcAsyncCancelCall(&as, TRUE), RPC_S_OK);
+        /* Review #6: RpcAsyncGetCallStatus immediately after abortive cancel must report CANCELLED, not PENDING */
+        IS(RpcAsyncGetCallStatus(&as), RPC_S_CALL_CANCELLED);
         CHECK(WaitForSingleObject(as.u.hEvent, 2000) == WAIT_OBJECT_0, "cancel did not signal event");
         DWORD cancel_ms = GetTickCount() - t0;
         CHECK(cancel_ms < 1000, "RpcAsyncCancelCall took %lu ms (waited for server!)", cancel_ms);
