@@ -12,6 +12,7 @@
  */
 #include "ws2_32_internal.h"
 #include "util/filetime.h"
+#include "nt_due.h"
 #include "nt_io.h"
 #include <poll.h>
 
@@ -38,6 +39,7 @@ struct tt_ws2::afd_poll {
     uint8_t done_mode;                     /* 0: normal, 1: IOCP-only cancel (keep IOSB), 2: silent abandon */
     DWORD status; afd_poll *next, *prev;
     size_t heap_idx;                       /* index in timed_heap, SIZE_MAX if untimed/unlinked */
+    afd_ent inline_ent;                    /* inline entry when n == 1 (avoids 2nd heap alloc) */
 };
 namespace {
 pthread_mutex_t afd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -202,7 +204,7 @@ static void free_poll(afd_poll *p)
 {
     for (size_t i = 0; i < p->n; i++) if (p->e[i].o) tt_object_release(p->e[i].o);
     tt_object_release(p->owner);
-    free(p->e);
+    if (p->e != &p->inline_ent) free(p->e);
     delete p;
 }
 /* any thread, no lock held */
@@ -358,50 +360,85 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     if (inl < sizeof h + sizeof(poll_sock) || outl < inl) return STATUS_INVALID_PARAMETER;
     memcpy(&h, in, sizeof h);
     if (!h.count || h.count > MAX_POLL_SOCKS || (inl - sizeof h) / sizeof(poll_sock) < h.count) return STATUS_INVALID_PARAMETER;
-    afd_ent *e = (afd_ent *)calloc(h.count, sizeof *e);
-    if (!e) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
-    bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
-    uint64_t issuer = tt_issuer();
-    bool cancel_on_exit = !keep_on_exit && issuer != 0;
-    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, e, false, cancel_on_exit, 0, 0, nullptr, nullptr, SIZE_MAX };
-    if (!p) { free(e); return (NTSTATUS)0xC000009A; }
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    if (!reactor_ensure()) { free_poll(p); return (NTSTATUS)0xC000009A; }   /* (its timeout needs the reactor too) */
+    struct probe_item { tt_object *o; ULONG_PTR h; int mask, flags, status, init_f; };
+    constexpr ULONG SBO_N = 16;
+    probe_item sbo[SBO_N];
+    probe_item *items = h.count <= SBO_N ? sbo : (probe_item *)malloc(h.count * sizeof *items);
+    if (!items) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+    struct probe_guard {
+        probe_item *items, *sbo; ULONG probed = 0;
+        ~probe_guard() {
+            for (ULONG i = 0; i < probed; i++) if (items[i].o) tt_object_release(items[i].o);
+            if (items != sbo) free(items);
+        }
+    } guard{ items, sbo, 0 };
     bool any = false;
-    struct arm_item { tt_object *o; int init_f; };
-    std::vector<arm_item> arm;
-    arm.reserve(h.count);
     for (ULONG i = 0; i < h.count; i++) {
         poll_sock x;
         memcpy(&x, (const char *)in + sizeof h + i * sizeof x, sizeof x);
-        e[i].p = p; e[i].h = x.socket; e[i].mask = x.flags | P_CLOSE;   /* (always reported) */
         tt_object *so = tt_handle_get((HANDLE)x.socket, TT_OBJ_FILE);
-        e[i].o = so;
-        tt_sock *s = so ? so->u.file.sock ? so->u.file.sock : adopt(so) : nullptr;
+        items[i] = { so, x.socket, x.flags | P_CLOSE, 0, 0, 0 };
+        guard.probed = i + 1;
+        tt_sock *s = so ? __atomic_load_n(&so->u.file.sock, __ATOMIC_ACQUIRE) : nullptr;
+        if (so && !s) s = adopt(so);
         if (!s || !s->type || s->closed) {
-            free_poll(p);
-            tt::Ref any;
-            NTSTATUS st = so ? 0 : tt_nt_ref((HANDLE)x.socket, TT_OBJ_FILE, any);   /* another type of handle: STATUS_OBJECT_TYPE_MISMATCH (Win11 26100) */
+            tt::Ref any_obj;
+            NTSTATUS st = so ? 0 : tt_nt_ref((HANDLE)x.socket, TT_OBJ_FILE, any_obj);   /* another type of handle: STATUS_OBJECT_TYPE_MISMATCH (Win11 26100) */
             return st ? st : (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
         }
         pthread_mutex_lock(&s->m);
-        int f_raw = afd_flags(s, &e[i].status);
+        int f_raw = afd_flags(s, &items[i].status);
         pthread_mutex_unlock(&s->m);
-        int f = f_raw & e[i].mask;
-        if ((e[i].flags = f)) any = true; else e[i].status = 0;
-        arm.push_back({ so, f_raw });
+        int f = f_raw & items[i].mask;
+        items[i].init_f = f_raw;
+        if ((items[i].flags = f)) any = true; else items[i].status = 0;
     }
-    if (any || !h.timeout) { complete(p, true); *err = 0; return 0; }
+    uint64_t rel = 0;
+    bool immediate = any || h.timeout == 0;
+    if (!immediate && h.timeout != INT64_MAX) {
+        rel = h.timeout < 0 ? tt_due_100ns(h.timeout, 0) : tt_kuser_until_100ns((uint64_t)h.timeout);
+        if (rel == 0) immediate = true;
+    }
+    if (immediate) {
+        ULONG k = 0;
+        poll_sock *os = (poll_sock *)((poll_params *)out + 1);
+        for (ULONG i = 0; i < h.count; i++) k += items[i].flags != 0;
+        ULONG_PTR len = sizeof(poll_params) + k * sizeof(poll_sock);
+        poll_params oh = h; oh.count = k;
+        if (tt_poke_copy(out, &oh, sizeof oh)) {
+            for (ULONG i = 0; i < h.count; i++)
+                if (items[i].flags) {
+                    poll_sock x = { items[i].h, items[i].flags, items[i].status };
+                    if (!tt_poke_copy(os++, &x, sizeof x)) break;
+                }
+        }
+        tt_overlapped_complete(o, &r->ov, 0, len, true);
+        *err = 0;
+        return 0;
+    }
+    if (!reactor_ensure()) return (NTSTATUS)0xC000009A;   /* (its timeout needs the reactor too) */
+    bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
+    uint64_t issuer = tt_issuer();
+    bool cancel_on_exit = !keep_on_exit && issuer != 0;
+    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, nullptr, false, cancel_on_exit, 0, 0, nullptr, nullptr, SIZE_MAX, {} };
+    if (!p) return (NTSTATUS)0xC000009A;
+    if (h.count == 1) {
+        p->e = &p->inline_ent;
+    } else {
+        p->e = (afd_ent *)calloc(h.count, sizeof *p->e);
+        if (!p->e) { delete p; return (NTSTATUS)0xC000009A; }
+    }
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    for (ULONG i = 0; i < h.count; i++) {
+        p->e[i] = { p, items[i].o, items[i].h, items[i].mask, 0, 0, nullptr };
+        __atomic_add_fetch(&items[i].o->refs, 1, __ATOMIC_ACQ_REL);   /* 2nd ref: p->e[i] owns 1, arm loop below owns 1 */
+    }
     if (h.timeout != INT64_MAX) {
-        int64_t rel = h.timeout;   /* 100 ns: negative is relative, else absolute (the system time) */
-        if (rel < 0) rel = rel == INT64_MIN ? INT64_MAX : -rel;
-        else { rel -= (int64_t)tt_now_ft100(); if (rel < 1) rel = 1; }
-        if (rel > INT64_MAX / 400) rel = INT64_MAX / 400;
-        p->deadline = mono_ns() + (uint64_t)rel * 100;
+        uint64_t capped = rel > (uint64_t)(INT64_MAX / 400) ? (uint64_t)(INT64_MAX / 400) : rel;
+        p->deadline = mono_ns() + capped * 100;
     }
     std::vector<afd_poll *> done;
     bool wake = false;
-    for (arm_item &ai : arm) __atomic_add_fetch(&ai.o->refs, 1, __ATOMIC_ACQ_REL);   /* own references: the poll may be over, and freed, as soon as it is linked */
     __atomic_store_n(&r->ov.Internal, (ULONG_PTR)0x103 /* STATUS_PENDING */, __ATOMIC_RELEASE);
     {
         tt::ScopedLock l(afd_lock);
@@ -409,11 +446,11 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         p->next = polls; if (polls) polls->prev = p;
         __atomic_store_n(&polls, p, __ATOMIC_RELEASE);
         for (ULONG i = 0; i < h.count; i++) {
-            tt_sock *s = e[i].o->u.file.sock;
+            tt_sock *s = p->e[i].o->u.file.sock;
             /* a socket's first exclusive poll ends when the next exclusive one comes */
             if (s->afd_main && s->afd_main != p && s->afd_main->head.exclusive && h.exclusive) take_locked(s->afd_main, 0, done);
             if (!s->afd_main) s->afd_main = p;
-            e[i].next = s->afd_polls; s->afd_polls = &e[i];
+            p->e[i].next = s->afd_polls; s->afd_polls = &p->e[i];
             want_locked(s);
         }
         if (p->cancel_on_exit) __atomic_add_fetch(&afd_exit_watch, 1, __ATOMIC_ACQ_REL);
@@ -424,8 +461,8 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         }
     }
     /* (level-triggered from here: what happened since the look above arrives as soon as the fd is armed) */
-    for (const arm_item &ai : arm) {
-        tt_object *so = ai.o;
+    for (ULONG i = 0; i < h.count; i++) {
+        tt_object *so = items[i].o;
         tt_sock *s = so->u.file.sock;
         pthread_mutex_lock(&s->m);
         if (s->closed) {
@@ -436,9 +473,10 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
             s->afd_mute = 0;
             int st = 0, rev = 0;
             int f = afd_flags(s, &st, &rev);
-            if (f & ~ai.init_f) afd_ready_flags(s, f, st, rev, 0, done);
+            if (f & ~items[i].init_f) afd_ready_flags(s, f, st, rev, 0, done);
             arm_unlock(s);
         }
+        items[i].o = nullptr;
         tt_object_release(so);
     }
     /* if \Device\Afd's last handle closed concurrently while linking, cancel the poll now */
@@ -563,7 +601,7 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
                   void *out, ULONG outl, NTSTATUS *res)
 {
     if (o->type != TT_OBJ_FILE || (code & ~0xFFFu) != AFD_BASE) return false;
-    if (!o->u.file.sock && !adopt(o)) return false;
+    if (!__atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE) && !adopt(o)) return false;
     ULONG fn = code - AFD_BASE;
     if (apc && o->port) { *res = STATUS_INVALID_PARAMETER; return true; }
     if (fn != A_POLL && !o->u.file.sock->type) {

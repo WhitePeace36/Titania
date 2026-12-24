@@ -11766,3 +11766,10 @@ src/proclist.cpp               ^test_services_startup_1440 scm\b
 src/eat_grouped_sat.cpp        ^test_services_startup_1440 sv\b
 src/taskschd_engine.cpp        ^test_services_startup_1440 (scm|sv)\b
 tests/test_services_startup_1440.c ^test_services_startup_1440\b
+# test_h7_net_sock_1440: LPF-3, HPP-3, TMR-5, TMR-12, LPF-10
+src/ws2_32_internal.h           ^test_h7_net_sock_1440 core\b
+src/ws2_32.cpp                  ^test_h7_net_sock_1440 core\b
+src/ws2_32_sock.cpp             ^test_h7_net_sock_1440 core\b
+src/ws2_32_afd.cpp              ^test_h7_net_sock_1440 core\b
+src/ws2_32_dns.cpp              ^test_h7_net_sock_1440 dns\b
+tests/test_h7_net_sock_1440.c   ^test_h7_net_sock_1440\b

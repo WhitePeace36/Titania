@@ -251,11 +251,6 @@ static inline bool may_wait(const msghdr *m)
  * when one is bad: 10014 for a datagram, which stays (a guard page takes it), and the end of a stream, 10053 here and in every
  * later call, a reset for the peer. That is for the start of a call (at_once): a receive that waited or was queued, and whose page went
  * away meanwhile, ends alone with 10014, the data stays; so does one with MSG_WAITALL (not recorded). EAGAIN: nothing waits (may_wait). */
-extern int tt_ws2_udp_peek_socks;   /* ws2_32_sock.cpp: atomic count of UDP sockets with SO_PEEK_OFF enabled */
-extern bool tt_ws2_udp_peek_tracked(const tt_sock *s);
-extern void tt_ws2_udp_peek_before_msgpeek(tt_sock *s, int fd);
-extern void tt_ws2_udp_peek_after_recv(tt_sock *s, ssize_t n, bool trunc);
-extern void tt_ws2_udp_peek_drop(tt_sock *s, int fd, bool reset_opt);
 extern void tt_ws2_notify_on_recv(tt_sock *s, int fd, bool locked);   /* ws2_32_ext.cpp */
 extern void tt_ws2_notify_on_eagain_send(tt_sock *s, bool locked);    /* ws2_32_ext.cpp */
 
@@ -266,7 +261,11 @@ static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int f
     if (look && first_bad(m, total, false) != ALL_GOOD) { errno = EFAULT; return -1; }
     for (ssize_t seen = -1; ; ) {
         if (!look && !(flags & MSG_OOB)) {
-            if (!stream && __atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE)) tt_ws2_udp_peek_before_msgpeek(s, fd);
+            if (!stream && __atomic_load_n(&s->udp_peek_tracked, __ATOMIC_ACQUIRE)) {
+                if (!locked) pthread_mutex_lock(&s->m);
+                udp_peek_before_msgpeek_locked(s, fd);
+                if (!locked) pthread_mutex_unlock(&s->m);
+            }
             ssize_t k; char c; int n;   /* k: how many bytes wait (a stream: at least 1, a datagram: its length) */
             bool local = s->family == AF_UNIX;   /* (MSG_TRUNC on a stream leaves the bytes out with TCP only) */
             do k = recv(fd, local ? &c : nullptr, stream ? local ? 1 : total : 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
@@ -304,19 +303,19 @@ static inline __attribute__((always_inline)) ssize_t recv_user_raw(tt_sock *s, i
 }
 static __attribute__((noinline, cold)) ssize_t recv_user_udp_peek(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
-    if (!tt_ws2_udp_peek_tracked(s)) return recv_user_raw(s, fd, m, flags, at_once, locked);
     if (!locked) pthread_mutex_lock(&s->m);
-    if (flags & MSG_PEEK) tt_ws2_udp_peek_before_msgpeek(s, fd);
+    bool tracked = __atomic_load_n(&s->udp_peek_tracked, __ATOMIC_RELAXED) != 0;
+    if (tracked && (flags & MSG_PEEK)) udp_peek_before_msgpeek_locked(s, fd);
     ssize_t r = recv_user_raw(s, fd, m, flags, at_once, true);
     int e = errno;
-    if (r >= 0 && !(flags & MSG_PEEK)) tt_ws2_udp_peek_after_recv(s, r, (m->msg_flags & MSG_TRUNC) != 0);
+    if (tracked && r >= 0 && !(flags & MSG_PEEK)) udp_peek_after_recv_locked(s, r, (m->msg_flags & MSG_TRUNC) != 0);
     if (!locked) pthread_mutex_unlock(&s->m);
     errno = e;
     return r;
 }
 static inline __attribute__((always_inline)) ssize_t recv_user(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
-    if (__builtin_expect(s->type == SOCK_DGRAM && __atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE) != 0, 0))
+    if (__builtin_expect(__atomic_load_n(&s->udp_peek_tracked, __ATOMIC_ACQUIRE) != 0, 0))
         return recv_user_udp_peek(s, fd, m, flags, at_once, locked);
     return recv_user_raw(s, fd, m, flags, at_once, locked);
 }
@@ -331,8 +330,8 @@ static __attribute__((noinline, cold)) ssize_t recv_lost_pages(tt_sock *s, int f
     total = std::min(total, std::max((size_t)waits, (size_t)1));
     std::unique_ptr<char, void (*)(void *)> own((char *)malloc(total), free);
     if (!own) { errno = EFAULT; return -1; }
-    bool udp_pk = (s->type == SOCK_DGRAM && __atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE) != 0);
-    if (udp_pk) tt_ws2_udp_peek_before_msgpeek(s, fd);
+    bool udp_pk = __atomic_load_n(&s->udp_peek_tracked, __ATOMIC_RELAXED) != 0;
+    if (udp_pk) udp_peek_before_msgpeek_locked(s, fd);
     iovec v = { own.get(), total };
     msghdr peek = {};
     peek.msg_iov = &v; peek.msg_iovlen = 1;
@@ -361,7 +360,7 @@ static __attribute__((noinline, cold)) ssize_t recv_lost_pages(tt_sock *s, int f
     v = { own.get(), (size_t)std::max(n, (ssize_t)1) };
     take.msg_iov = &v; take.msg_iovlen = 1;
     do n = recvmsg(fd, &take, flags); while (n < 0 && errno == EINTR);
-    if (udp_pk && n >= 0) tt_ws2_udp_peek_after_recv(s, n, (take.msg_flags & MSG_TRUNC) != 0);
+    if (udp_pk && n >= 0) udp_peek_after_recv_locked(s, n, (take.msg_flags & MSG_TRUNC) != 0);
     m->msg_namelen = take.msg_namelen; m->msg_controllen = take.msg_controllen; m->msg_flags = take.msg_flags;
     return n;
 }
@@ -1441,7 +1440,7 @@ static void swap_fd_locked(tt_sock *s, int nfd)
     int old = s->o->u.file.fd;
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; s->fd_swapped = true; defer_release(s->o); }
     ev_et_remove_locked(s, old);
-    tt_ws2_udp_peek_drop(s, old, false);
+    udp_peek_drop_locked(s, old, false);
     __atomic_store_n(&s->bound_fd, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
     if (s->notify) notify_refd_locked(s, old, nfd);
@@ -3079,21 +3078,24 @@ __thread FARPROC tt_ws2::blocking_hook;
 __thread bool tt_ws2::in_blocking, tt_ws2::cancel_blocking;
 bool tt_ws2::winsock2_caller() { return (BYTE)__atomic_load_n(&wsa_version, __ATOMIC_RELAXED) >= 2; }
 static pthread_mutex_t adopt_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t next_sock_serial()
+{
+    static uint64_t serials;
+    return __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+}
 tt_sock *tt_ws2::sock_new(tt_object *o, int family, int type, int proto)
 {
     tt_sock *s = new tt_sock();
-    static uint64_t serials;
     s->o = o; s->family = family; s->type = type; s->proto = proto;
-    s->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+    s->serial = next_sock_serial();
     o->u.file.sock = s; o->u.file.overlapped = true;
     return s;
 }
 /* a file handle holding a host socket (inherited, _get_osfhandle): give it Winsock state */
 tt_sock *tt_ws2::adopt(tt_object *o)
 {
-    tt::ScopedLock lk(adopt_lock);
-    if (o->u.file.sock) return o->u.file.sock;
-    int fd = o->u.file.fd;
+    if (tt_sock *ex = __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE)) return ex;
+    int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return nullptr;
     int type = 0, proto = 0, acc = 0; socklen_t l = sizeof type;
@@ -3113,15 +3115,17 @@ tt_sock *tt_ws2::adopt(tt_object *o)
         else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = ((const sockaddr_in6 *)&ss)->sin6_port != 0;
         else if (family == AF_UNIX && sl > sizeof(sa_family_t)) is_bound = true;
     }
-    int fl = fcntl(fd, F_GETFL);
-    if (fl >= 0 && !(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    bool was_ov = o->u.file.overlapped;
-    tt_sock *s = sock_new(o, family, type, proto);
-    o->u.file.overlapped = was_ov;
-    s->sync_io = !was_ov;
-    __atomic_store_n(&s->dup_other_proc, true, __ATOMIC_RELEASE);
-    if (is_bound) __atomic_store_n(&s->bound_fd, fd, __ATOMIC_RELEASE);
-    /* Restore kernel-persisted socket options and timeouts */
+    if (!__atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE)) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && !(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    /* Probe kernel-persisted socket state off adopt_lock so concurrent adoptions do not serialize on syscalls
+     * and readers never observe a half-initialized tt_sock. */
+    tt_sock *s = new tt_sock();
+    s->o = o; s->family = family; s->type = type; s->proto = proto;
+    s->sync_io = !o->u.file.overlapped;
+    __atomic_store_n(&s->dup_other_proc, true, __ATOMIC_RELAXED);
+    if (is_bound) __atomic_store_n(&s->bound_fd, fd, __ATOMIC_RELAXED);
     struct timeval tv{}; l = sizeof tv;
     if (!getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &l) && (tv.tv_sec > 0 || tv.tv_usec > 0))
         s->rcv_ms = (DWORD)((uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u);
@@ -3159,10 +3163,21 @@ tt_sock *tt_ws2::adopt(tt_object *o)
         if (type == SOCK_STREAM) {
             struct pollfd pfd = { fd, 0, 0 };
             if (poll(&pfd, 1, 0) >= 0 && !(pfd.revents & POLLERR) && send(fd, "", 0, MSG_NOSIGNAL) < 0 && errno == EPIPE)
-                __atomic_store_n(&s->wr_shut, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&s->wr_shut, true, __ATOMIC_RELAXED);
         }
     } else s->state = ST_FRESH;
-    return s;
+    tt_sock *winner;
+    {
+        tt::ScopedLock lk(adopt_lock);
+        winner = o->u.file.sock;
+        if (!winner) {
+            s->serial = next_sock_serial();
+            __atomic_store_n(&o->u.file.sock, s, __ATOMIC_RELEASE);
+            return s;
+        }
+    }
+    delete s;
+    return winner;
 }
 tt_thread *tt_ws2::tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }
 /* the calling thread's tt_thread, remembered per host thread (tt_thread_has_teb makes two system
@@ -4112,7 +4127,7 @@ void tt_sock_mark_shared(tt_object *o)
     bool held = r.hold();
     pthread_mutex_lock(&r.s->m);
     __atomic_store_n(&r.s->dup_other_proc, true, __ATOMIC_RELEASE);
-    tt_ws2_udp_peek_drop(r.s, r.fd, true);
+    udp_peek_drop_locked(r.s, r.fd, true);
     bool has_tail = (held && r.fd >= 0 && !r.s->closed && r.s->snd_buf != nullptr);
     if (has_tail) setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &r.s->snd_linger, sizeof r.s->snd_linger);   /* the other process reads and closes with the program's own */
     if (has_tail && drain_snd_buf_locked(r.s, r.fd)) has_tail = false;

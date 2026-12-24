@@ -161,6 +161,7 @@ struct alignas(64) tt_sock {
     uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
     int bound_fd = -1;                         /* atomic: fd once bound/autobound; -1 fresh/reused; -2 sticky after AF_UNSPEC */
     bool in_excl_binds = false;                /* atomic: present in ws2_32_sock.cpp excl_binds table */
+    uint8_t udp_peek_tracked = 0;              /* atomic: SO_PEEK_OFF=0 active on this UDP socket (NETST-1, LPF-3) */
 
     /* Isolated cache line for atomic sref fd pinning (contended across concurrent TX/RX threads) */
     alignas(64) int inflight = 0;              /* srefs using the fd now (atomic) */
@@ -193,6 +194,9 @@ struct alignas(64) tt_sock {
     uint32_t ev_last_in = 0;                   /* last observed listen backlog / FIONREAD for et_fd growth check (m) */
     bool fd_swapped = false;                   /* fd replaced while in epoll: discard any stale event from the old fd (m) */
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
+    bool udp_peek_dirty = false;               /* SO_PEEK_OFF needs reset to 0 before next FIONREAD recvmmsg (m) */
+    bool udp_peek_maybe_empty = false;         /* a 0-byte UDP datagram may wait in skb queue (m) */
+    size_t udp_peek_single_len = 0;            /* single-pkt FIONREAD length for 1-pkt recv sync (m) */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     bool rd_shut = false;                      /* shutdown(SD_RECEIVE) */
     bool ctx_stale = false;                    /* atomic: AcceptEx/ConnectEx connected it and SO_UPDATE_*_CONTEXT was not set yet:
@@ -316,6 +320,39 @@ uint32_t link_local_zone(const in6_addr &a, uint32_t want);   /* 0: no interface
 int host_connect(int fd, const sockaddr *a, socklen_t n);
 int sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n);
 tt_sock *adopt(tt_object *o);
+inline void udp_peek_before_msgpeek_locked(tt_sock *s, int fd)
+{
+    if (!__atomic_load_n(&s->udp_peek_tracked, __ATOMIC_RELAXED)) return;
+    s->udp_peek_dirty = true;
+    s->udp_peek_maybe_empty = true;
+    s->udp_peek_single_len = 0;
+    if (fd >= 0) {
+        int off = -1;
+        setsockopt(fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
+    }
+}
+inline void udp_peek_after_recv_locked(tt_sock *s, ssize_t n, bool trunc)
+{
+    if (!__atomic_load_n(&s->udp_peek_tracked, __ATOMIC_RELAXED)) return;
+    if (s->udp_peek_dirty && !trunc && n > 0 && s->udp_peek_single_len == (size_t)n) {
+        s->udp_peek_dirty = false;
+        s->udp_peek_single_len = 0;
+    } else if (s->udp_peek_dirty) {
+        s->udp_peek_single_len = 0;
+    }
+}
+inline void udp_peek_drop_locked(tt_sock *s, int fd, bool reset_opt)
+{
+    if (!__atomic_load_n(&s->udp_peek_tracked, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&s->udp_peek_tracked, (uint8_t)0, __ATOMIC_RELEASE);
+    s->udp_peek_dirty = false;
+    s->udp_peek_maybe_empty = false;
+    s->udp_peek_single_len = 0;
+    if (reset_opt && fd >= 0) {
+        int off = -1;
+        setsockopt(fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
+    }
+}
 WINAPI void apc_tramp(ULONG_PTR p);
 void complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD bytes, bool file_ex = false);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
@@ -562,7 +599,7 @@ struct sref {
         if (in_blocking) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
         o = tt::handle((HANDLE)h, TT_OBJ_FILE);
         if (o) {
-            if (o->u.file.sock) s = o->u.file.sock;
+            if (tt_sock *ex = __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE)) s = ex;
             else if ((s = adopt(o.get())) != nullptr) wsa_handle_register(h);
         }
         if (!s || !hold()) { set_wsa(WSAENOTSOCK); return false; }

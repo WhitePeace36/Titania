@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "iphlpapi_shared.h"
 #include "rpc_server_flag.h"
+#include "util/host_clock.h"
 #include "util/idn.h"
 #include "util/rwlock.h"
 #include <array>
@@ -280,12 +281,23 @@ static const char *unbracket(const char *node, char *buf, size_t cap)
  * names). FIFO of 256; flushed by DnsFlushResolverCache* and by adapter, address or route changes (iphlpapi.cpp).
  * shortcut: fixed lifetimes (the host resolver does not report record TTLs), use the records' TTL if one ever does */
 namespace {
-constexpr uint64_t DNS_POSITIVE_MS = 30000, DNS_NEGATIVE_MS = 2000;
+constexpr uint64_t DNS_POSITIVE_MS = 30000, DNS_NEGATIVE_MS = 2000, DNS_RESOLV_CHECK_MS = 100;
 struct dns_entry { std::string key; uint64_t expires; int err; ws_addrinfo *res; };
+struct resolv_stamp {
+    bool valid, exists;
+    dev_t dev; ino_t ino; off_t size; int64_t mtime_sec; long mtime_nsec;
+    bool eq(const resolv_stamp &o) const {
+        return exists == o.exists && dev == o.dev && ino == o.ino && size == o.size &&
+               mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec;
+    }
+};
 pthread_rwlock_t dns_lock = PTHREAD_RWLOCK_INITIALIZER;
 dns_entry dns_cache[256];
 unsigned dns_next, dns_gen;   /* dns_gen: bumped by every flush, so a lookup that raced one is not stored */
+resolv_stamp dns_resolv_stamp;
+uint64_t dns_resolv_checked_ms;
 }
+static inline uint64_t dns_now_ms() { return tt_host_boottime_100ns() / 10000; }
 /* a copy of a result list in convert_ai's layout (node + sockaddr + canonical name in one block): tt_freeaddrinfo
  * frees it; false: out of memory */
 static bool clone_ai(const ws_addrinfo *src, ws_addrinfo **out)
@@ -306,12 +318,42 @@ static bool clone_ai(const ws_addrinfo *src, ws_addrinfo **out)
     return true;
 }
 static void dns_drop(dns_entry &e) { tt_freeaddrinfo(e.res); e.res = nullptr; e.key.clear(); e.expires = 0; }
+static void dns_check_resolv(uint64_t now)
+{
+    uint64_t last = __atomic_load_n(&dns_resolv_checked_ms, __ATOMIC_ACQUIRE);
+    if (last && (int64_t)(now - last) >= 0 && now - last < DNS_RESOLV_CHECK_MS) return;
+    struct stat st;
+    resolv_stamp cur = {};
+    cur.valid = true;
+    if (stat("/etc/resolv.conf", &st) == 0) {
+        cur.exists = true; cur.dev = st.st_dev; cur.ino = st.st_ino; cur.size = st.st_size;
+        cur.mtime_sec = (int64_t)st.st_mtim.tv_sec; cur.mtime_nsec = st.st_mtim.tv_nsec;
+    }
+    uint64_t stamp_ms = now ? now : 1;
+    {
+        tt::ScopedRdLock l(dns_lock);
+        if (dns_resolv_stamp.valid && dns_resolv_stamp.eq(cur)) {
+            uint64_t expected = last;
+            __atomic_compare_exchange_n(&dns_resolv_checked_ms, &expected, stamp_ms, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    tt::ScopedWrLock l(dns_lock);
+    if (__atomic_load_n(&dns_resolv_checked_ms, __ATOMIC_RELAXED) != last) return;
+    if (dns_resolv_stamp.valid && !dns_resolv_stamp.eq(cur)) {
+        dns_gen++;
+        for (dns_entry &e : dns_cache) if (!e.key.empty()) dns_drop(e);
+    }
+    dns_resolv_stamp = cur;
+    __atomic_store_n(&dns_resolv_checked_ms, stamp_ms, __ATOMIC_RELEASE);
+}
 /* -1: not cached (or out of memory), else the cached result (0 with *out a copy, or the error) */
 static int dns_lookup(const std::string &key, ws_addrinfo **out, unsigned *gen)
 {
+    uint64_t now = dns_now_ms();
+    dns_check_resolv(now);
     tt::ScopedRdLock l(dns_lock);
     *gen = dns_gen;
-    uint64_t now = mono_ms();
     for (dns_entry &e : dns_cache) {
         if (e.key != key) continue;
         if (now >= e.expires) return -1;
@@ -324,6 +366,8 @@ static void dns_store(const std::string &key, int err, const ws_addrinfo *res, u
 {
     ws_addrinfo *copy = nullptr;
     if (!err && !clone_ai(res, &copy)) return;
+    uint64_t now = dns_now_ms();
+    dns_check_resolv(now);
     tt::ScopedWrLock l(dns_lock);
     if (gen != dns_gen) { tt_freeaddrinfo(copy); return; }   /* flushed while it was looked up */
     dns_entry *slot = nullptr;
@@ -331,7 +375,7 @@ static void dns_store(const std::string &key, int err, const ws_addrinfo *res, u
     if (!slot) slot = &dns_cache[dns_next++ % 256];
     dns_drop(*slot);
     slot->key = key; slot->err = err; slot->res = copy;
-    slot->expires = mono_ms() + (err ? DNS_NEGATIVE_MS : DNS_POSITIVE_MS);
+    slot->expires = now + (err ? DNS_NEGATIVE_MS : DNS_POSITIVE_MS);
 }
 void tt_dns_cache_flush(const char *host)
 {

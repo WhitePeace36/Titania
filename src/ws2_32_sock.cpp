@@ -618,61 +618,6 @@ static void snd_rest_start(const snd_rest &r)
 extern int tt_ws2_un_err_map(const sockaddr_storage &ss, int e, bool is_bind);   /* ws2_32.cpp */
 extern void tt_ws2_notify_closed(tt_sock *s, sock_notify *n);   /* ws2_32_ext.cpp */
 
-/* NETST-1: lazy per-socket SO_PEEK_OFF = 0 state for UDP FIONREAD (1-syscall fast path on empty and 1-pkt loops) */
-struct udp_peek_ent { bool dirty, maybe_empty; size_t single_len; };
-static pthread_mutex_t udp_peek_m = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<const tt_sock *, udp_peek_ent> udp_peek_map;
-int tt_ws2_udp_peek_socks = 0;
-
-bool tt_ws2_udp_peek_tracked(const tt_sock *s)
-{
-    tt::ScopedLock pl(udp_peek_m);
-    return udp_peek_map.find(s) != udp_peek_map.end();
-}
-void tt_ws2_udp_peek_before_msgpeek(tt_sock *s, int fd)
-{
-    bool tracked = false;
-    {
-        tt::ScopedLock pl(udp_peek_m);
-        auto it = udp_peek_map.find(s);
-        if (it != udp_peek_map.end()) {
-            tracked = true;
-            it->second.dirty = true;
-            it->second.maybe_empty = true;
-            it->second.single_len = 0;
-        }
-    }
-    if (tracked && fd >= 0) {
-        int off = -1;
-        setsockopt(fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
-    }
-}
-void tt_ws2_udp_peek_after_recv(tt_sock *s, ssize_t n, bool trunc)
-{
-    tt::ScopedLock pl(udp_peek_m);
-    auto it = udp_peek_map.find(s);
-    if (it == udp_peek_map.end()) return;
-    if (it->second.dirty && !trunc && n > 0 && it->second.single_len == (size_t)n) {
-        it->second.dirty = false;
-        it->second.single_len = 0;
-    } else if (it->second.dirty) {
-        it->second.single_len = 0;
-    }
-}
-void tt_ws2_udp_peek_drop(tt_sock *s, int fd, bool reset_opt)
-{
-    if (!__atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE)) return;
-    bool erased = false;
-    {
-        tt::ScopedLock pl(udp_peek_m);
-        if (udp_peek_map.erase(s)) { __atomic_sub_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE); erased = true; }
-    }
-    if (erased && reset_opt && fd >= 0) {
-        int off = -1;
-        setsockopt(fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
-    }
-}
-
 /* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
 static void sock_teardown(tt_object *o)
 {
@@ -715,7 +660,7 @@ static void sock_teardown(tt_object *o)
     }
     tt_object *ev = ev_bind_set_locked(s, nullptr); __atomic_store_n(&s->mask, (LONG)0, __ATOMIC_RELAXED); s->hwnd = nullptr;
     sock_notify *nr = notify_take_locked(s, fd);
-    tt_ws2_udp_peek_drop(s, fd, false);
+    udp_peek_drop_locked(s, fd, false);
     /* nothing in flight (fd -1 is published): this thread owns the fd and closes it after unlocking,
      * the only close a linger may block (a blocking socket's closesocket, as on Windows) */
     bool own = !__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST), may_block = !s->nonblock;
@@ -2319,14 +2264,10 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
                 }
                 n = k < 0 ? 0 : k ? (int)k : 1;
             } else {
-                bool tracked = false, dirty = false, maybe_empty = false, saw_empty = false;
-                if (__atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE)) {
-                    tt::ScopedLock pl(udp_peek_m);
-                    auto it = udp_peek_map.find(r.s);
-                    if (it != udp_peek_map.end()) {
-                        tracked = true; dirty = it->second.dirty; maybe_empty = it->second.maybe_empty;
-                    }
-                }
+                bool tracked = __atomic_load_n(&r.s->udp_peek_tracked, __ATOMIC_RELAXED) != 0;
+                bool dirty = tracked ? r.s->udp_peek_dirty : false;
+                bool maybe_empty = tracked ? r.s->udp_peek_maybe_empty : false;
+                bool saw_empty = false;
                 if (!tracked) {
                     ssize_t k;
                     while ((k = recv(r.fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)) < 0 && errno != EAGAIN) {
@@ -2338,24 +2279,19 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
                         n = 0;
                     } else {
                         saw_empty = (k == 0);
-                        /* Register before setsockopt(SO_PEEK_OFF, 0) so concurrent recv(MSG_PEEK) cannot observe
-                         * SO_PEEK_OFF=0 while tt_ws2_udp_peek_tracked() is still false. */
-                        bool inserted = false;
-                        {
-                            tt::ScopedLock pl(udp_peek_m);
-                            inserted = udp_peek_map.emplace(r.s, udp_peek_ent{ false, saw_empty, 0 }).second;
-                            if (inserted) __atomic_add_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE);
-                        }
+                        /* Publish udp_peek_tracked before setsockopt(SO_PEEK_OFF, 0) so concurrent recv(MSG_PEEK)
+                         * cannot observe SO_PEEK_OFF=0 while udp_peek_tracked is still 0. */
+                        r.s->udp_peek_dirty = false;
+                        r.s->udp_peek_maybe_empty = saw_empty;
+                        r.s->udp_peek_single_len = 0;
+                        __atomic_store_n(&r.s->udp_peek_tracked, (uint8_t)1, __ATOMIC_RELEASE);
                         int zero = 0;
                         if (!setsockopt(r.fd, SOL_SOCKET, SO_PEEK_OFF, &zero, sizeof zero)) {
                             tracked = true;
                             dirty = false;
                             maybe_empty = saw_empty;
                         } else {
-                            if (inserted) {
-                                tt::ScopedLock pl(udp_peek_m);
-                                if (udp_peek_map.erase(r.s)) __atomic_sub_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE);
-                            }
+                            __atomic_store_n(&r.s->udp_peek_tracked, (uint8_t)0, __ATOMIC_RELEASE);
                             n = k ? (int)k : 1;
                         }
                     }
@@ -2407,15 +2343,9 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
                     } else {
                         n = 0;
                     }
-                    {
-                        tt::ScopedLock pl(udp_peek_m);
-                        auto it = udp_peek_map.find(r.s);
-                        if (it != udp_peek_map.end()) {
-                            it->second.dirty = next_dirty;
-                            it->second.maybe_empty = next_maybe_empty;
-                            it->second.single_len = (pkts == 1 && sum > 0 && !next_maybe_empty) ? (size_t)sum : 0;
-                        }
-                    }
+                    r.s->udp_peek_dirty = next_dirty;
+                    r.s->udp_peek_maybe_empty = next_maybe_empty;
+                    r.s->udp_peek_single_len = (pkts == 1 && sum > 0 && !next_maybe_empty) ? (size_t)sum : 0;
                 }
             }
         } else if (ioctl(r.fd, FIONREAD, &n)) return fail();
