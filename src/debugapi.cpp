@@ -552,13 +552,14 @@ bool attach_events(void)
      * stopped holding it (DllMain, TLS callbacks, LdrLockLoaderLock). Bug: frozen first, a thread stopped in a DllMain
      * deadlocked the attach (review 157 H1). Released before the debugger's round trips. A program that keeps it, in a
      * DllMain that hangs, is debugged all the same (bug: the attach waited for it), but a load under way is waited for (bug:
-     * its LOAD_DLL came twice) */
+     * its LOAD_DLL came twice), 3 s at most: a DLL notification callback need not return, and its thread can have been ended
+     * in it. shortcut: a load that takes longer and then goes on reports its DLL twice; leave such DLLs out here if that is seen */
     bool loader;
-    for (unsigned ms = 200;; ms = 1000) {
-        loader = !tt_mutex_lock_for(&tt_loader_lock, ms);
+    for (unsigned n = 0;; n++) {
+        loader = !tt_mutex_lock_for(&tt_loader_lock, n ? 1000 : 200);
         ev_lock();
         tt_freeze_others();
-        if (loader || !load_under_way()) break;
+        if (loader || n == 3 || !load_under_way()) break;
         tt_unfreeze();
         ev_unlock();
     }

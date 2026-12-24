@@ -5,6 +5,8 @@
  *   suspend: NtSuspendProcess first, then the same, then NtResumeProcess; and a target that stays CREATE_SUSPENDED
  *   attach:  DebugActiveProcess: the events in order, the program's own exit code
  *   load:    DebugActiveProcess while the program is in a slow LoadLibrary: each DLL once (RMR-2)
+ *   hang:    the same when the callback in the LoadLibrary does not return; a second debugger after the first (RMU-1)
+ *   ended:   the same when its thread was ended by TerminateThread
  *   exit:    a debugged process ends while its threads end: EXIT_PROCESS comes, nothing hangs (RMT-1, RMT-2)
  *   lock:    DebugActiveProcess of a program that holds its loader lock (a DllMain that hangs)
  *   busy:    with TITANIA_TEST_HB_WORK_DELAY=600: five thread calls at once do not hold up everybody else's
@@ -23,7 +25,7 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
 
-struct shared { volatile LONG pid, ran, quit, loaded, locked, unlock, code, tid[5], count, tls; void *volatile base[2]; };
+struct shared { volatile LONG pid, ran, quit, loaded, locked, unlock, code, tid[5], count, tls, regions, detach_regions; void *volatile base[2]; };
 static struct shared *sh;
 static char self[MAX_PATH], map_name[64];
 enum { CODE = 37 };
@@ -44,11 +46,18 @@ static HANDLE start(const char *role, const char *how, DWORD flags, HANDLE *thre
 }
 
 /* ---- the target */
+/* how many no-suspend regions the calling thread is in, 1 more (0: nobody has looked); TITANIA_TEST_HOOKS=1 */
+static LONG regions(void)
+{
+    LONGLONG (WINAPI *hook)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    return hook ? 1 + (LONG)hook(0, 0) : -99;
+}
 /* the first code of the program: before main, before the entry point */
 static void WINAPI tls_first(void *base, DWORD reason, void *r)
 {
     const char *c = strstr(GetCommandLineA(), " target ");
     (void)base; (void)r;
+    if (reason == DLL_PROCESS_DETACH && c && sh) sh->detach_regions = regions();
     if (reason != DLL_PROCESS_ATTACH || !c) return;
     char name[64] = "";
     sscanf(c + 8, "%63s", name);
@@ -66,6 +75,23 @@ static void CALLBACK slow_import(ULONG reason, const struct notified *d, void *c
     sh->locked = 1;
     Sleep(1000);
     sh->locked = 0;
+}
+/* as slow_import, but it returns only when it is told to */
+static void CALLBACK hung_import(ULONG reason, const struct notified *d, void *ctx)
+{
+    (void)ctx;
+    if (reason != 1 || d->name->len < 20 || _wcsnicmp(d->name->s, L"unload_dep", 10)) return;
+    sh->locked = 1;
+    while (!sh->unlock) Sleep(1);
+}
+static DWORD WINAPI loads(void *arg)
+{
+    LONG (WINAPI *notify)(ULONG, void *, void *, void **) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrRegisterDllNotification");
+    void *cookie;
+    (void)arg;
+    notify(0, hung_import, NULL, &cookie);
+    sh->base[0] = LoadLibraryA("unload_dll.dll");
+    return 0;
 }
 static DWORD WINAPI hold_lock(void *arg)
 {
@@ -104,9 +130,18 @@ static int target(const char *how)
     }
     if (!strcmp(how, "lock")) CloseHandle(CreateThread(NULL, 0, hold_lock, NULL, 0, NULL));
     if (!strcmp(how, "threads")) for (INT_PTR i = 0; i < 5; i++) CloseHandle(CreateThread(NULL, 0, counter, (void *)i, 0, NULL));
+    if (!strcmp(how, "hang") || !strcmp(how, "ended")) {
+        HANDLE t = CreateThread(NULL, 0, loads, NULL, 0, NULL);
+        until(&sh->locked, 5000);
+        if (*how == 'e') TerminateThread(t, 0);
+        CloseHandle(t);
+        sh->ran = 1;
+        for (ULONGLONG end = GetTickCount64() + 8000; !sh->quit && GetTickCount64() < end; Sleep(1)) InterlockedIncrement(&sh->count);
+    }
     sh->ran = 1;
     until(&sh->quit, 8000);
     sh->loaded = GetModuleHandleA("version.dll") != NULL;
+    sh->regions = regions();
     return CODE;
 }
 /* ---- its creator */
@@ -160,6 +195,7 @@ static void finish(HANDLE h, BOOL loaded)
     CHECK(GetExitCodeProcess(launcher, &code) && code == 0);
     CHECK(sh->code == CODE && sh->ran);
     CHECK(sh->loaded == loaded);
+    if (getenv("TITANIA_TEST_HOOKS")) CHECK(sh->regions == 1 && sh->detach_regions == 1);   /* its main thread is in none (RMU-3) */
     CloseHandle(h); CloseHandle(launcher);
 }
 static HANDLE inject(HANDLE h)
@@ -280,6 +316,42 @@ static void test_load(void)
     CHECK(twice == 0);
     CHECK(there[0] == 1 && there[1] == 1);
     debugged(h);
+}
+static HANDLE hung;
+static volatile LONG attached;
+static DWORD WINAPI debugs_hung(void *arg)
+{
+    CHECK(DebugActiveProcess((DWORD)sh->pid));
+    attached = 1;
+    events(0, 100, NULL);   /* (no break: the break-in needs the loader lock) */
+    CHECK(ev.process == 1 && ev.dlls >= 3 && !ev.exits && !ev.other);
+    const LONG was = sh->count;
+    Sleep(50);
+    CHECK(sh->count != was);   /* the program goes on */
+    CHECK(DebugActiveProcessStop((DWORD)sh->pid));
+    if (arg) return 0;
+    sh->unlock = 1;
+    for (int i = 0; i < 200 && !sh->base[0]; i++) Sleep(10);
+    CHECK(sh->base[0]);
+    memset(&ev, 0, sizeof ev);
+    CHECK(DebugActiveProcess((DWORD)sh->pid));   /* the port is free again */
+    events(1000, 1000, go_on);
+    CHECK(ev.process == 1 && ev.dlls_at_break >= 3 && !ev.other && ev.exits == 1 && ev.code == CODE);
+    return 0;
+}
+static void test_hung(const char *how)
+{
+    hung = find(how, FALSE);
+    memset(&ev, 0, sizeof ev);
+    until(&sh->ran, 5000);
+    CHECK(sh->ran && sh->locked);
+    HANDLE t = CreateThread(NULL, 0, debugs_hung, *how == 'e' ? (void *)how : NULL, 0, NULL);   /* (a debugger is a thread) */
+    until(&attached, 4100);
+    CHECK(attached);
+    if (!attached) { TerminateProcess(hung, 1); TerminateProcess(launcher, 1); ExitProcess(1); }
+    CHECK(WaitForSingleObject(t, 4000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    finish(hung, FALSE);
 }
 static void test_exit(void)
 {
@@ -405,6 +477,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "attach")) test_attach();
     else if (!strcmp(argv[1], "exit")) test_exit();
     else if (!strcmp(argv[1], "load")) test_load();
+    else if (!strcmp(argv[1], "hang") || !strcmp(argv[1], "ended")) test_hung(argv[1]);
     else if (!strcmp(argv[1], "lock")) test_lock();
     else if (!strcmp(argv[1], "busy")) test_busy();
     else if (!strcmp(argv[1], "keep")) test_keep();
