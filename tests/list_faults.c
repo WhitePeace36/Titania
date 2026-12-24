@@ -26,12 +26,13 @@ static const char *path_of(int fd, char *b, size_t n)
     return b;
 }
 /* a server that takes the last data at the close and has no room for it: closing a descriptor that wrote a file with "tt_quota" (or $TT_QUOTA_IN) in its path says
- * EDQUOT (test_file_close_1440, and the same row of test_bits_1440 and test_wininet_1440) */
+ * EDQUOT (test_file_close_1440, and the same row of test_bits_1440 and test_wininet_1440). With $TT_QUOTA_CUT the data is gone, as it is there */
 int close(int fd)
 {
     char p[4096]; const int e = errno, mode = fcntl(fd, F_GETFL);
     const char *in = getenv("TT_QUOTA_IN");
     const int full = mode >= 0 && (mode & O_ACCMODE) != O_RDONLY && strstr(path_of(fd, p, sizeof p), in ? in : "tt_quota");
+    if (full && getenv("TT_QUOTA_CUT") && ftruncate(fd, 0)) abort();
     errno = e;
     const int r = (int)syscall(SYS_close, fd);
     if (r || !full) return r;
@@ -51,6 +52,14 @@ void *mmap64(void *at, size_t n, int prot, int flags, int fd, off64_t off)
 #endif
 }
 void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) { return mmap64(at, n, prot, flags, fd, off); }
+
+/* a folder with "tt_far" in its path is on another file system */
+int rename(const char *from, const char *to)
+{
+    NEXT(rename);
+    if (!strstr(from, "tt_far") != !strstr(to, "tt_far")) { errno = EXDEV; return -1; }
+    return next(from, to);
+}
 
 DIR *opendir(const char *path)
 {

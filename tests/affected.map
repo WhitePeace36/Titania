@@ -10687,6 +10687,7 @@ src/lzexpand.cpp                      ^test_file_close_1440\b
 src/urlmon.cpp                        ^test_file_close_1440\b
 src/file_map.cpp                      ^test_file_close_1440\b
 src/process_env.cpp                   ^test_file_close_1440\b
+src/msi_rollback.cpp                  ^test_file_close_1440 (rollback|backup)\b
 tests/list_faults.c                   ^test_file_close_1440\b
 tests/folder_during.c                 ^test_file_close_1440\b
 tests/list_faults.c                   ^test_bits_1440 full at the close

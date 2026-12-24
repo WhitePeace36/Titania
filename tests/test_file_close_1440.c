@@ -4,15 +4,27 @@
  *            take the last data only then. A copy, a move to another file system and a shell move are no success; the source stays, no cut copy does
  *   save     the same for an .ini file (its old content stays), a download, and files out of a cabinet or a packed file
  *   map      with list_faults.so: a file with "tt_direct" in its path has no shared pages, as on FUSE with direct_io: it can be mapped for reading
+ *   writers  the same for certificate stores, shader blobs, metafiles, font resources, regedit, rich text, PRI files, media files, drivers out of a cabinet
+ *   cmd      the same for cmd.exe's copy a+b, copy /a, > and >>
+ *   rollback a package deletes a file in a folder on another file system ("tt_far") and fails. The place refuses the file at its close, has no room, or
+ *            takes it: it is in its place or in C:\Config.Msi, whole, and the next installation leaves it there. $TT_QUOTA_CUT
+ *   backup   the same where C:\Config.Msi refuses what is copied there ($TT_QUOTA_IN), also for an .ini file that the package changes
  *   through  with folder_during.so and $TT_SYNC_LOG: MOVEFILE_WRITE_THROUGH returns when the folders are on the disk, too; nothing is synced without it
  */
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <initguid.h>
 #include <lzexpand.h>
+#include <msi.h>
+#include <msiquery.h>
+#include <ole2.h>
+#include <richedit.h>
 #include <setupapi.h>
 #include <shellapi.h>
 #include <urlmon.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -148,6 +160,227 @@ static void save(void)
     }
 }
 
+DEFINE_GUID(IID_Doc, 0x8CC497C0, 0xA1DF, 0x11CE, 0x80, 0x98, 0x00, 0xAA, 0x00, 0x47, 0xBE, 0x5D);
+DEFINE_GUID(IID_WmAdv2, 0xae14a945, 0xb90c, 0x4d0d, 0x91, 0x27, 0x80, 0xd6, 0x65, 0xf7, 0xd7, 0x3e);
+#define CALL(p, slot, ...) ((HRESULT (WINAPI *)(void *, ##__VA_ARGS__))(*(void ***)(p))[slot])
+static void *proc(const char *dll, const char *fn) { void *p = (void *)GetProcAddress(LoadLibraryA(dll), fn); CHECK(p, "%s!%s", dll, fn); return p; }
+static DWORD run(char *c)
+{
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD e = ~0u;
+    CHECK(CreateProcessA(NULL, c, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "%s: %lu", c, GLE);
+    WaitForSingleObject(pi.hProcess, 10000); GetExitCodeProcess(pi.hProcess, &e);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return e;
+}
+/* IWMReaderAdvanced2::SaveFileAs: a copy of the file a reader has open */
+typedef struct { const void *const *v; HANDLE opened; } WmCb;
+static HRESULT WINAPI wm_qi(WmCb *c, REFIID r, void **o) { *o = c; return S_OK; }
+static ULONG WINAPI wm_ref(WmCb *c) { return 2; }
+static HRESULT WINAPI wm_status(WmCb *c, int st, HRESULT hr, int type, BYTE *v, void *ctx) { if (st == 1 /* WMT_OPENED */) SetEvent(c->opened); return S_OK; }
+static HRESULT WINAPI wm_sample(WmCb *c, DWORD n, ULONGLONG t, ULONGLONG d, DWORD f, IUnknown *s, void *ctx) { return S_OK; }
+static void media(const char *full, const char *good)
+{
+    static const void *const vt[] = { wm_qi, wm_ref, wm_ref, wm_status, wm_sample };
+    static BYTE wav[44 + 4000]; WmCb cb = { vt, CreateEventW(NULL, TRUE, FALSE, NULL) }; void *r = NULL, *a = NULL; HRESULT hr;
+    memcpy(wav, "RIFF", 4); *(DWORD *)(wav + 4) = sizeof wav - 8; memcpy(wav + 8, "WAVEfmt ", 8); wav[16] = 16; wav[20] = wav[22] = 1;
+    *(DWORD *)(wav + 24) = 8000; *(DWORD *)(wav + 28) = 16000; wav[32] = 2; wav[34] = 16; memcpy(wav + 36, "data", 4); *(DWORD *)(wav + 40) = 4000;
+    put(at("in.wav"), wav, sizeof wav);
+    CHECK(!((HRESULT (WINAPI *)(void *, DWORD, void **))proc("wmvcore", "WMCreateReader"))(NULL, 0, &r));
+    if (!r) return;
+    CHECK(!CALL(r, 3, LPCWSTR, void *, void *)(r, w(at("in.wav")), &cb, NULL) && !WaitForSingleObject(cb.opened, 5000));
+    CHECK(!IUnknown_QueryInterface((IUnknown *)r, &IID_WmAdv2, &a));
+    if (a) {
+        hr = CALL(a, 28, LPCWSTR)(a, w(full)); CHECK(FAILED(hr), "SaveFileAs %08lx", hr);
+        hr = CALL(a, 28, LPCWSTR)(a, w(good)); CHECK(!hr, "SaveFileAs %08lx", hr);
+        IUnknown_Release((IUnknown *)a);
+    }
+    CALL(r, 4)(r); IUnknown_Release((IUnknown *)r);
+}
+static void drivers(void)
+{
+    static BYTE cab[512] __attribute__((aligned(4))); SYSTEM_INFO si; GetSystemInfo(&si);
+    LONG (WINAPI *add)(const WCHAR *, void *, void *, WORD, WCHAR *, DWORD *) = proc("setupapi.dll", "DriverStoreAddDriverPackageW");
+    for (int good = 0; good < 2; good++) {
+        const char *sys = good ? "good.sys" : "tt_quota.sys"; char b[700], inf[MAX_PATH], c[MAX_PATH]; WCHAR to[MAX_PATH]; DWORD n = MAX_PATH;
+        snprintf(b, sizeof b, "[Version]\nSignature=\"$Chicago$\"\nClass=System\nClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}\n[Manufacturer]\nm=mm\n[mm]\nd=dev,ttfc_hwid\n"
+            "[dev]\nCopyFiles=files\n[files]\n%s\n[SourceDisksFiles]\n%s=1\n[SourceDisksNames]\n1=d,ttfc%d.cab\n[DestinationDirs]\nDefaultDestDir=12\n", sys, sys, good);
+        snprintf(c, sizeof c, "ttfc%d.cab", good); put(at(c), cab, cabinet(cab, sys, "a driver"));
+        strcpy(inf, at(good ? "ttfc1.inf" : "ttfc0.inf")); put(inf, b, (DWORD)strlen(b));
+        const LONG e = add(w(inf), NULL, NULL, si.wProcessorArchitecture, to, &n);
+        CHECK(good ? !e : e == HRESULT_FROM_WIN32(ERROR_DISK_FULL), "%s: DriverStoreAddDriverPackage %08lx", sys, e);
+        if (good && !e) SetupUninstallOEMInfW(wcsrchr(to, '\\') + 1, SUOI_FORCEDELETE, NULL);
+    }
+}
+static void writers(void)
+{
+    char full[MAX_PATH], good[MAX_PATH], c[3 * MAX_PATH]; HRESULT hr;
+    CoInitialize(NULL);
+    strcpy(full, at("tt_quota")); strcpy(good, at("good"));
+    HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    IUnknown *blob = NULL;
+    CHECK(!((HRESULT (WINAPI *)(SIZE_T, void *))proc("d3dcompiler_47", "D3DCreateBlob"))(16, &blob));
+    HWND edit = LoadLibraryA("msftedit.dll") ? CreateWindowA("RICHEDIT50W", "some text", WS_POPUP | ES_MULTILINE, 0, 0, 100, 100, NULL, NULL, NULL, NULL) : NULL;
+    IUnknown *ole = NULL; void *doc = NULL;
+    CHECK(SendMessageA(edit, EM_GETOLEINTERFACE, 0, (LPARAM)&ole) && ole && !IUnknown_QueryInterface(ole, &IID_Doc, &doc));
+    for (int ok = 0; ok < 2; ok++) {
+        const char *p = ok ? good : full;
+        HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        SetLastError(0);
+        BOOL r = CertSaveStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, CERT_STORE_SAVE_AS_STORE, CERT_STORE_SAVE_TO_FILE, h, 0);
+        CHECK(ok ? r : !r && GLE == ERROR_DISK_FULL, "%d: CertSaveStore %d, %lu", ok, r, GLE);
+        CloseHandle(h);
+        hr = ((HRESULT (WINAPI *)(void *, LPCWSTR, BOOL))proc("d3dcompiler_47", "D3DWriteBlobToFile"))(blob, w(p), TRUE);
+        CHECK(hr == (ok ? S_OK : HRESULT_FROM_WIN32(ERROR_DISK_FULL)), "%d: D3DWriteBlobToFile %08lx", ok, hr);
+        HENHMETAFILE m = CloseEnhMetaFile(CreateEnhMetaFileA(NULL, p, NULL, NULL));
+        CHECK(!m == !ok, "%d: CloseEnhMetaFile %p", ok, m);
+        if (m) DeleteEnhMetaFile(m);
+        HMETAFILE wm = CloseMetaFile(CreateMetaFileA(p));
+        CHECK(!wm == !ok, "%d: CloseMetaFile %p", ok, wm);
+        if (wm) DeleteMetaFile(wm);
+        hr = ((HRESULT (WINAPI *)(LPCWSTR, LPCWSTR))proc("AppXDeploymentClient", "CreateCanonicalPriFile"))(w(D), w(p));
+        CHECK(hr == (ok ? S_OK : HRESULT_FROM_WIN32(ERROR_DISK_FULL)), "%d: CreateCanonicalPriFile %08lx", ok, hr);
+        snprintf(c, sizeof c, "C:\\windows\\%sregedit.exe /s /e \"%s\" HKEY_CURRENT_USER\\Environment", sizeof(void *) == 4 ? "SysWOW64\\" : "", p);   /* (of this architecture, as list_faults.so) */
+        DWORD e = run(c); CHECK(e == !ok, "%d: regedit /e: %lu", ok, e);
+        DeleteFileA(p); put(at("font.ttf"), "x", 1);
+        SetLastError(0); r = CreateScalableFontResourceA(0, p, at("font.ttf"), NULL);
+        CHECK(ok ? r : !r && GLE == ERROR_DISK_FULL, "%d: CreateScalableFontResource %d, %lu", ok, r, GLE);
+        DeleteFileA(p);
+        VARIANT v; v.vt = VT_BSTR; v.bstrVal = SysAllocString(w(p));
+        hr = doc ? CALL(doc, 17, VARIANT *, LONG, LONG)(doc, &v, 0x12 /* tomCreateNew | tomText */, 0) : E_FAIL;
+        CHECK(hr == (ok ? S_OK : HRESULT_FROM_WIN32(ERROR_DISK_FULL)), "%d: ITextDocument::Save %08lx", ok, hr);
+        VariantClear(&v);
+    }
+    if (doc) IUnknown_Release((IUnknown *)doc);
+    if (ole) IUnknown_Release(ole);
+    DestroyWindow(edit); IUnknown_Release(blob); CertCloseStore(store, 0);
+    media(full, good);
+    drivers();
+}
+
+static char said[2000];
+static DWORD cmd(const char *fmt)   /* @: the folder. What it said is in said */
+{
+    char c[2 * MAX_PATH + 100]; int n = sprintf(c, "cmd.exe /c "); DWORD got = 0;
+    for (const char *p = fmt; *p; p++) n += *p == '@' ? sprintf(c + n, "%s", D) : (c[n] = *p, c[n + 1] = 0, 1);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE h = CreateFileA(at("said"), GENERIC_READ | GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, 0, NULL);
+    SetStdHandle(STD_OUTPUT_HANDLE, h); SetStdHandle(STD_ERROR_HANDLE, h);
+    const DWORD e = run(c);
+    SetFilePointer(h, 0, NULL, FILE_BEGIN); ReadFile(h, said, sizeof said - 1, &got, NULL); said[got] = 0;
+    CloseHandle(h);
+    return e;
+}
+static void shell(void)
+{
+    static const char full[] = "There is not enough space on the disk.";
+    static const char *const c[] = { "copy /y /b @\\a+@\\b @\\tt_quota", "copy /y /a @\\a @\\tt_quota /a", "echo x >@\\tt_quota", "echo x >>@\\tt_quota", "type @\\a >@\\tt_quota",
+        "cmd /c echo x >@\\tt_quota", "(echo x & echo y) >@\\tt_quota" };
+    put(at("a"), "one", 3); put(at("b"), "two", 3);
+    for (int i = 0; i < 7; i++) {
+        const DWORD e = cmd(c[i]); const char *t = strstr(said, full);
+        CHECK(e == 1 && t && !strstr(t + 1, full) && !strstr(said, "1 file(s)"), "%s: %lu, %s", c[i], e, said);
+    }
+    DWORD e = cmd("echo x >@\\tt_quota && echo done"); CHECK(e == 1 && !strstr(said, "done"), "%lu, %s", e, said);
+    e = cmd("cmd /c exit 5 >@\\tt_quota"); CHECK(e == 5, "%lu, %s", e, said);
+    e = cmd("copy /b @\\a+@\\b @\\good"); CHECK(!e && strstr(said, "1 file(s) copied.") && holds(at("good"), "onetwo"), "%lu, %s", e, said);
+    e = cmd("type @\\a >@\\good"); CHECK(!e && !*said && holds(at("good"), "one"), "%lu, %s", e, said);
+}
+
+static void sql(MSIHANDLE db, const char *q)
+{
+    MSIHANDLE v = 0; UINT r = MsiDatabaseOpenViewA(db, q, &v);
+    if (!r) { r = MsiViewExecute(v, 0); MsiViewClose(v); MsiCloseHandle(v); }
+    CHECK(!r, "%s: %u", q, r);
+}
+/* a package that deletes *.txt in dir and changes app.ini there, and then fails, or does not */
+static void install(const char *dir, BOOL fails)
+{
+    static const char *const q[] = {
+        "CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)",
+        "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')",
+        "CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)",
+        "INSERT INTO `Feature` (`Feature`, `Level`, `Attributes`) VALUES ('F1', 1, 0)",
+        "CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)",
+        "INSERT INTO `Component` (`Component`, `Directory_`, `Attributes`) VALUES ('C1', 'TARGETDIR', 0)",
+        "CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)",
+        "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F1', 'C1')",
+        "CREATE TABLE `RemoveFile` (`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255), `DirProperty` CHAR(72) NOT NULL, `InstallMode` SHORT NOT NULL PRIMARY KEY `FileKey`)",
+        "INSERT INTO `RemoveFile` (`FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode`) VALUES ('r', 'C1', '*.txt', 'WHERE', 1)",
+        "CREATE TABLE `IniFile` (`IniFile` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `DirProperty` CHAR(72), `Section` CHAR(96) NOT NULL, `Key` CHAR(128) NOT NULL, `Value` CHAR(255) NOT NULL, `Action` SHORT NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `IniFile`)",
+        "INSERT INTO `IniFile` (`IniFile`, `FileName`, `DirProperty`, `Section`, `Key`, `Value`, `Action`, `Component_`) VALUES ('i', 'app.ini', 'WHERE', 'a', 'key', 'new', 0, 'C1')",
+        "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)",
+        "INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES ('Fail', 19, 'fails')",
+        "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)" };
+    static const char *const seq[] = { "'CostInitialize', 800", "'CostFinalize', 1000", "'InstallInitialize', 1500", "'RemoveFiles', 3500", "'WriteIniValues', 5100",
+        "'InstallExecute', 6400", "'InstallFinalize', 6600", "'Fail', 6500" };
+    MSIHANDLE db = 0; char p[MAX_PATH], c[MAX_PATH + 40]; UINT r;
+    strcpy(p, at("p.msi"));
+    CHECK(!MsiOpenDatabaseA(p, MSIDBOPEN_CREATEDIRECT, &db));
+    for (int i = 0; i < 15; i++) sql(db, q[i]);
+    for (int i = 0; i < 7 + fails; i++) { snprintf(c, sizeof c, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (%s)", seq[i]); sql(db, c); }
+    CHECK(!MsiDatabaseCommit(db)); MsiCloseHandle(db);
+    snprintf(c, sizeof c, "WHERE=\"%s\"", dir);
+    r = MsiInstallProductA(p, c);
+    CHECK(r == (fails ? ERROR_INSTALL_FAILURE : 0), "%s: %u", dir, r);
+}
+/* how many files of dir\mask hold text (NULL: whatever they hold); the name of the last one is in found */
+static char found[MAX_PATH];
+static int with(const char *dir, const char *mask, const char *text)
+{
+    WIN32_FIND_DATAA f; int n = 0; HANDLE h = FindFirstFileA(in(dir, mask), &f);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do if (!text || holds(in(dir, f.cFileName), text)) { n++; strcpy(found, f.cFileName); } while (FindNextFileA(h, &f));
+    FindClose(h);
+    return n;
+}
+#define SAVED "C:\\Config.Msi"
+static void package(const char *dir, const char *text)   /* dir with a.txt and app.ini; the files are written before dir has its name */
+{
+    char t[MAX_PATH]; strcpy(t, at("tt_far_new"));
+    CHECK(CreateDirectoryA(t, NULL), "%lu", GLE);
+    put(in(t, "a.txt"), text, (DWORD)strlen(text)); put(in(t, "app.ini"), "[a]\r\nkey=old\r\n", 14);
+    CHECK(MoveFileA(t, dir), "%s: %lu", dir, GLE);
+}
+static void rollback(void)
+{
+    static const char *const d[] = { "tt_far", "tt_far_tt_quota", "tt_far_tt_full" };
+    static char log[200000]; char dir[MAX_PATH], text[40], l[MAX_PATH], name[MAX_PATH]; DWORD n = 0;
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    for (int i = 0; i < 3; i++) {
+        strcpy(dir, at(d[i])); strcpy(l, at("log")); snprintf(text, sizeof text, "the only one of %s", d[i]);
+        package(dir, text);
+        HANDLE held = i == 2 ? CreateFileA(in(dir, "a.txt"), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL) : NULL;   /* (in use, too) */
+        CHECK(!MsiEnableLogA(INSTALLLOGMODE_VERBOSE, l, 0));
+        install(dir, TRUE);
+        MsiEnableLogA(0, NULL, 0);
+        if (held) CloseHandle(held);
+        if (!i) { CHECK(holds(in(dir, "a.txt"), text) && !with(SAVED, "*.rbf", NULL)); continue; }
+        CHECK(with(SAVED, "*.rbf", text) == 1 && GONE(in(dir, "a.txt")), "%s: the file is lost", d[i]);
+        strcpy(name, found);
+        HANDLE h = CreateFileA(l, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL); ReadFile(h, log, sizeof log - 1, &n, NULL); CloseHandle(h);
+        if (n > 1 && (BYTE)log[0] == 0xFF) { for (DWORD k = 0; k < n / 2; k++) log[k] = (char)((WCHAR *)log)[k]; n /= 2; }
+        log[n] = 0;
+        const char *told = strstr(log, name); CHECK(*name && told && !strstr(told + 1, name), "%s: the log names %s once", d[i], name);
+        install(at("none"), FALSE);
+        CHECK(with(SAVED, "*.rbf", text) == 1, "%s: the next installation deletes it", d[i]);
+        for (WIN32_FIND_DATAA f; (h = FindFirstFileA(SAVED "\\*.rbf", &f)) != INVALID_HANDLE_VALUE; ) { FindClose(h); if (!DeleteFileA(in(SAVED, f.cFileName))) break; }
+    }
+}
+static void backup(void)
+{
+    static const char ini[] = "[a]\r\nkey=old\r\n"; char dir[MAX_PATH];
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    strcpy(dir, at("tt_far"));
+    package(dir, "the only one");
+    install(dir, TRUE);
+    CHECK(holds(in(dir, "a.txt"), "the only one"), "the file is lost");
+    CHECK(holds(in(dir, "app.ini"), ini), "the .ini file is not as before");
+    CHECK(!with(dir, "*.rbf", NULL) && !with(SAVED, "*.rbf", NULL), "%s is left", found);
+    install(dir, FALSE);
+    CHECK(GONE(in(dir, "a.txt")) && holds(in(dir, "app.ini"), "[a]\r\nkey=new\r\n"));
+    CHECK(!with(dir, "*.rbf", NULL), "%s is left", found);
+}
+
 static void map(void)
 {
     static char text[70000];
@@ -259,13 +492,14 @@ static void through(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } t[] = { { "copy", copy }, { "save", save }, { "map", map }, { "through", through } };
+    static const struct { const char *name; void (*f)(void); } t[] = { { "copy", copy }, { "save", save }, { "map", map }, { "through", through }, { "writers", writers }, { "cmd", shell },
+        { "rollback", rollback }, { "backup", backup } };
     int ran = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
-    snprintf(D, sizeof D, "Z:\\tmp\\ttfc-%lu", (unsigned long)GetCurrentProcessId());
+    snprintf(D, sizeof D, "%s\\ttfc-%lu", argc == 2 && strstr("rollback backup", argv[1]) ? "C:" : "Z:\\tmp", (unsigned long)GetCurrentProcessId());   /* (the installer deletes files of C: only) */
     snprintf(O, sizeof O, "Z:\\dev\\shm\\ttfc-%lu", (unsigned long)GetCurrentProcessId());
     CHECK(CreateDirectoryA(D, NULL) && CreateDirectoryA(O, NULL), "%lu", GLE);
-    for (int i = 0; i < 4; i++) if (argc == 2 && !strcmp(argv[1], t[i].name)) { t[i].f(); ran++; }
+    for (int i = 0; i < 8; i++) if (argc == 2 && !strcmp(argv[1], t[i].name)) { t[i].f(); ran++; }
     CHECK(ran == 1, "which part?");
     for (int i = 0; i < 2; i++) {
         SHFILEOPSTRUCTA op = { NULL, FO_DELETE, in(i ? O : D, ""), NULL, FOF_NO_UI };

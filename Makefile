@@ -816,7 +816,7 @@ $(BUILD)/tests/test_folders_1440.exe: | $(BUILD)/tests/dir_reads.so $(BUILD)/tes
 $(BUILD)/tests/test_file_dates_1440.exe: | $(BUILD)/tests/name_race.so
 $(BUILD)/tests/test_lists_1440.exe: TEST_LIBS += -lrasapi32 -lmsi
 $(BUILD)/tests/test_lists_1440.exe: | $(BUILD)/tests/list_faults.so
-$(BUILD)/tests/test_file_close_1440.exe: TEST_LIBS += -lsetupapi -lshell32 -lurlmon -llz32
+$(BUILD)/tests/test_file_close_1440.exe: TEST_LIBS += -lsetupapi -lshell32 -lurlmon -llz32 -lmsi -lcrypt32 -lgdi32 -lole32 -loleaut32
 $(BUILD)/tests/test_file_close_1440.exe: | $(BUILD)/tests/list_faults.so $(BUILD)/tests/folder_during.so
 $(BUILD)/tests/test_bits_1440.exe $(BUILD)/tests/test_wininet_1440.exe: | $(BUILD)/tests/list_faults.so
 $(BUILD)/tests/one_dirent.so $(BUILD)/tests/folder_faults.so $(BUILD)/tests/list_faults.so $(BUILD)/tests/file_calls.so $(BUILD)/tests/name_race.so $(BUILD)/tests/folder_during.so $(BUILD)/tests/env_start_faults.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
