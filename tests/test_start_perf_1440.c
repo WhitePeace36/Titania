@@ -299,11 +299,46 @@ static SIZE_T private_bytes(void)
     return 0;
 }
 
+struct RaceCtx { volatile LONG stop; int hkcr; };
+static DWORD WINAPI leak6_race_opener(void *p)
+{
+    struct RaceCtx *c = (struct RaceCtx *)p;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        HKEY k = NULL;
+        if (!c->hkcr) {
+            if (!RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaLeak6\\Race", 0, KEY_READ, &k))
+                RegCloseKey(k);
+        } else {
+            if (!RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaLeak6CrRace", 0, KEY_READ, &k))
+                RegCloseKey(k);
+        }
+    }
+    return 0;
+}
+
 static void test_leak6(void)
 {
     HKEY root = NULL;
     CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaLeak6", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &root, NULL) == 0, "create leak6 root");
     if (!root) return;
+
+    /* Concurrent open/close vs delete on normal key & HKCR key (pins refcount double-free & HKCR UAF) */
+    struct RaceCtx rc_cu = { 0, 0 }, rc_cr = { 0, 1 };
+    HANDLE t1 = CreateThread(NULL, 0, leak6_race_opener, &rc_cu, 0, NULL);
+    HANDLE t2 = CreateThread(NULL, 0, leak6_race_opener, &rc_cr, 0, NULL);
+    for (int i = 0; i < 400; i++) {
+        HKEY k = NULL;
+        if (!RegCreateKeyExA(root, "Race", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) RegCloseKey(k);
+        RegDeleteKeyA(root, "Race");
+        if (!RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaLeak6CrRace", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) RegCloseKey(k);
+        if (!RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaLeak6CrRace", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) RegCloseKey(k);
+        RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaLeak6CrRace");
+        RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaLeak6CrRace");
+    }
+    InterlockedExchange(&rc_cu.stop, 1);
+    InterlockedExchange(&rc_cr.stop, 1);
+    WaitForSingleObject(t1, 10000); CloseHandle(t1);
+    WaitForSingleObject(t2, 10000); CloseHandle(t2);
 
     /* Verify open handle to deleted key still returns ERROR_KEY_DELETED safely */
     HKEY held = NULL;
@@ -477,6 +512,47 @@ int main(int argc, char **argv)
         RegSetValueExA(k, "Version", 0, REG_SZ, (const BYTE *)"4.8.03761", 10);
         RegCloseKey(k);
         return 0;
+    }
+    if (!strcmp(argv[1], "lazy-dup-check")) {
+        /* Pins review #133 #3: duplicate/case-variant [Key] sections + NUL + HKCR RegDeleteTree(h, NULL) */
+        HKEY k = NULL;
+        char b[64] = ""; DWORD t = 0, cb = sizeof b;
+        CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaDup", 0, KEY_READ, &k) == 0, "open TitaniaDup");
+        if (k) {
+            cb = sizeof b;
+            CHECK(RegQueryValueExA(k, "a", NULL, &t, (BYTE *)b, &cb) == 0 && t == REG_SZ && !strcmp(b, "from_first"),
+                  "TitaniaDup.a='%s'", b);
+            cb = sizeof b;
+            CHECK(RegQueryValueExA(k, "b", NULL, &t, (BYTE *)b, &cb) == 0 && t == REG_SZ && !strcmp(b, "from_second"),
+                  "TitaniaDup.b='%s'", b);
+            cb = sizeof b;
+            CHECK(RegQueryValueExA(k, "m", NULL, &t, (BYTE *)b, &cb) == ERROR_FILE_NOT_FOUND,
+                  "TitaniaDup.m leaked from intervening section!");
+            RegCloseKey(k);
+        }
+        k = NULL;
+        CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaMiddle", 0, KEY_READ, &k) == 0, "open TitaniaMiddle");
+        if (k) {
+            cb = sizeof b;
+            CHECK(RegQueryValueExA(k, "m", NULL, &t, (BYTE *)b, &cb) == 0 && t == REG_SZ && !strcmp(b, "must_not_leak"),
+                  "TitaniaMiddle.m='%s'", b);
+            RegCloseKey(k);
+        }
+        /* RegDeleteTree(h, NULL) on HKCR key whose HKLM machine half has unmaterialized values */
+        k = NULL;
+        CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaLazyCrDel", 0, KEY_ALL_ACCESS, &k) == 0, "open HKCR TitaniaLazyCrDel");
+        if (k) {
+            CHECK(RegDeleteTreeA(k, NULL) == 0, "RegDeleteTree(HKCR\\TitaniaLazyCrDel, NULL)");
+            RegCloseKey(k);
+        }
+        k = NULL;
+        if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\TitaniaLazyCrDel", 0, KEY_READ, &k)) {
+            cb = sizeof b;
+            CHECK(RegQueryValueExA(k, "mv", NULL, &t, (BYTE *)b, &cb) == ERROR_FILE_NOT_FOUND,
+                  "HKLM TitaniaLazyCrDel.mv survived unmaterialized RegDeleteTree(h, NULL)!");
+            RegCloseKey(k);
+        }
+        return fails != 0;
     }
     if (!strcmp(argv[1], "eng2-write-stale")) {
         HKEY k = NULL;

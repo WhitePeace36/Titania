@@ -25,11 +25,14 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
+#include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/drive_links.h"
 #include "util/display_guid.h"
+#include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
+#include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/host_move.h"
@@ -275,7 +278,7 @@ struct Key {
     mutable TrackedMap<Value> values;    /* by lowercase name ("" = default value) */
     mutable RawText *raw_buf = nullptr;  /* ST2-1/STF-6: unparsed value lines in the hive text buffer */
     mutable uint32_t raw_off = 0, raw_len = 0;
-    uint32_t refs = 0;                   /* LEAK-6: handles, watches, mounts, overrides, and live children */
+    uint32_t refs = 1;                   /* LEAK-6: +1 owning tree ref, plus handles, watches, mounts, overrides, and live children */
     uint64_t write_time = 0;
     uint32_t user_flags = 0;
     bool deleted = false;
@@ -681,7 +684,7 @@ inline void key_ref(Key *k) { if (k) __atomic_add_fetch(&k->refs, 1, __ATOMIC_RE
 inline void key_unref_wl_held(Key *k)
 {
     if (!k) return;
-    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&k->deleted, __ATOMIC_ACQUIRE)) {
+    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         deferred_free.push_back(k);
         __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
     }
@@ -689,7 +692,7 @@ inline void key_unref_wl_held(Key *k)
 inline void key_unref_deferred(Key *k)
 {
     if (!k) return;
-    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&k->deleted, __ATOMIC_ACQUIRE)) {
+    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         tt::ScopedLock wl(watches_lock);
         deferred_free.push_back(k);
         __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
@@ -706,10 +709,9 @@ void drain_deferred_free()
     }
     for (size_t i = 0; i < todo.size(); i++) {
         Key *k = todo[i];
-        if (__atomic_load_n(&k->refs, __ATOMIC_ACQUIRE) != 0) continue;
         Key *p = k->parent;
         delete k;
-        if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&p->deleted, __ATOMIC_ACQUIRE))
+        if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0)
             todo.push_back(p);
     }
 }
@@ -853,11 +855,11 @@ void free_tree(Key *k)
     k->cls.clear(); k->cls.shrink_to_fit();
     k->sd.clear(); k->sd.shrink_to_fit();
     __atomic_store_n(&k->deleted, true, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&k->refs, __ATOMIC_ACQUIRE) == 0) {
+    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         if (__atomic_load_n(&reg_lock_drops, __ATOMIC_ACQUIRE) == 0) {
             Key *p = k->parent;
             delete k;
-            if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0 && __atomic_load_n(&p->deleted, __ATOMIC_ACQUIRE)) {
+            if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 tt::ScopedLock wl(watches_lock);
                 deferred_free.push_back(p);
                 __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
@@ -1213,7 +1215,7 @@ void apply(Key *root, const Op &op, bool live)
         p->children.erase(lower(k->name));
         p->write_time = op.time;
         if (live) { free_tree(k); notify(p, NOTIFY_NAME); }
-        else { destroy_children(k); delete k; }
+        else { destroy_children(k); __atomic_sub_fetch(&p->refs, 1, __ATOMIC_RELAXED); delete k; }
         break;
     }
     case OP_RENAME: {
@@ -1315,12 +1317,10 @@ static RawText *read_file_raw(FILE *f, int *err)
         RawText *rt = raw_text_alloc(sz);
         if (!rt) { if (err) *err = ENOMEM; return nullptr; }
         size_t off = 0;
-        while (off < sz) {
-            ssize_t r;
-            do { r = read(fd, rt->data + off, sz - off); } while (r < 0 && errno == EINTR);
-            if (r < 0) { if (err) *err = errno; raw_text_unref(rt); return nullptr; }
-            if (r == 0) break;
-            off += (size_t)r;
+        if (!tt_read_all_fd(fd, rt->data, sz, &off)) {
+            if (err) *err = errno;
+            raw_text_unref(rt);
+            return nullptr;
         }
         rt->len = off;
         rt->data[off] = 0;
@@ -1346,7 +1346,7 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
     fclose(f);
     if (!rt) return 0;
 
-    Key *cur = nullptr;
+    Key *cur = nullptr, *prev_raw_key = nullptr;
     /* a key's path mostly begins as the one before it: its walk goes on at the last key both have */
     char16_t last_buf[512];
     size_t last_len = 0;
@@ -1395,27 +1395,31 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
             const char *val_start = p;
             bool cont = p[llen - 1] == '\\';
             if (lazy && cur && !cur->link) {
-                if (cont) {
-                    p = next_p;
-                    while (p < end) {
-                        const char *nl2 = (const char *)memchr(p, '\n', (size_t)(end - p));
-                        const char *le2 = nl2 ? nl2 : end;
-                        const char *t2 = le2;
-                        while (t2 > p && (t2[-1] == '\r' || t2[-1] == '\n')) t2--;
-                        bool more = t2 > p && t2[-1] == '\\';
-                        p = nl2 ? nl2 + 1 : end;
-                        if (!more) break;
+                if (cur->raw_buf && prev_raw_key != cur) materialize_values(cur);
+                if (cur->values.empty() && (!cur->raw_buf || prev_raw_key == cur)) {
+                    if (cont) {
+                        p = next_p;
+                        while (p < end) {
+                            const char *nl2 = (const char *)memchr(p, '\n', (size_t)(end - p));
+                            const char *le2 = nl2 ? nl2 : end;
+                            const char *t2 = le2;
+                            while (t2 > p && (t2[-1] == '\r' || t2[-1] == '\n')) t2--;
+                            bool more = t2 > p && t2[-1] == '\\';
+                            p = nl2 ? nl2 + 1 : end;
+                            if (!more) break;
+                        }
+                    } else {
+                        p = next_p;
                     }
-                } else {
-                    p = next_p;
+                    if (!cur->raw_buf) {
+                        raw_text_ref(rt);
+                        cur->raw_buf = rt;
+                        cur->raw_off = (uint32_t)(val_start - rt->data);
+                    }
+                    cur->raw_len = (uint32_t)(p - (rt->data + cur->raw_off));
+                    prev_raw_key = cur;
+                    continue;
                 }
-                if (!cur->raw_buf) {
-                    raw_text_ref(rt);
-                    cur->raw_buf = rt;
-                    cur->raw_off = (uint32_t)(val_start - rt->data);
-                }
-                cur->raw_len = (uint32_t)(p - (rt->data + cur->raw_off));
-                continue;
             }
             const char *line;
             if (cont) {
@@ -1451,6 +1455,7 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
         }
         p = next_p;
         if (c0 == '[') {
+            prev_raw_key = nullptr;
             const char *rb = trim;
             while (rb > (trim - llen) && rb[-1] != ']') rb--;
             if (rb == trim - llen) continue;
@@ -1467,7 +1472,7 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
                     ch = *++s;
                     if (ch != '\\' && ch != '"') { fast = false; break; }
                 }
-                if ((signed char)ch < 0 || pn == 512) { fast = false; break; }
+                if ((signed char)ch <= 0 || pn == 512) { fast = false; break; }
                 pbuf[pn++] = (char16_t)ch;
             }
             if (fast) {
@@ -1598,7 +1603,7 @@ std::string read_from(int fd, off_t off, int *err = nullptr)
 void prune_volatile(Key *k)
 {
     for (auto it = k->children.begin(); it != k->children.end();) {
-        if (it->second->vol) { Key *c = it->second; it = k->children.erase(it); destroy_children(c); delete c; }
+        if (it->second->vol) { Key *c = it->second; it = k->children.erase(it); destroy_children(c); __atomic_sub_fetch(&k->refs, 1, __ATOMIC_RELAXED); delete c; }
         else { prune_volatile(it->second); ++it; }
     }
 }
@@ -2001,9 +2006,10 @@ Key *hive_root(int hive) { return hive == 0 ? &reg.machine : reg.current_user; }
 void sync_machine(Key *fresh)
 {
     Key none, *priv = walk(fresh, PRIVATE_KEY, false), *users = priv ? child(priv, u"Users", false) : nullptr;
-    if (users) priv->children.erase(u"users"); else users = &none;
+    if (users) { priv->children.erase(u"users"); __atomic_sub_fetch(&priv->refs, 1, __ATOMIC_RELAXED); }
+    else users = &none;
     for (Key *own : { reg.current_user, reg.s18_link, reg.user_classes_link })   /* not kept there, whatever a file says */
-        if (auto c = users->children.take(lower(own->name))) { destroy_children(*c); delete *c; }
+        if (auto c = users->children.take(lower(own->name))) { destroy_children(*c); __atomic_sub_fetch(&users->refs, 1, __ATOMIC_RELAXED); delete *c; }
     sync(&reg.machine, fresh);
     sync(&reg.users, users);
     destroy_children(users);
@@ -2080,13 +2086,11 @@ void map_gen()
      * another user process is still alive in the prefix (service hosts do not hold it so shell tests
      * and Lutris see compacted hives as soon as the last user process exits). */
     if (!is_service_host()) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        int ferr = 0;
-        while (flock(fd, LOCK_SH) != 0) { if (errno != EINTR) { ferr = errno; break; } }
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-        if (!ferr) { if (reg.gen_fd >= 0) close(reg.gen_fd); reg.gen_fd = fd; fd = -1; }
+        if (tt_flock_eintr_blocked(fd, LOCK_SH) == 0) {
+            if (reg.gen_fd >= 0) close(reg.gen_fd);
+            reg.gen_fd = fd;
+            fd = -1;
+        }
     }
     if (fd >= 0) close(fd);
     __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
@@ -2970,8 +2974,7 @@ void seed_volatile(Key *m)
             uint8_t rev = rev_s.empty() ? 0 : (uint8_t)strtoul(rev_s.c_str(), nullptr, 16);
             tt_display_adapter da = {};
             da.pci = true; da.ven = ven; da.dev = did; da.sven = sven; da.sdev = sdev; da.rev = rev;
-            std::string match_id = tt_display_adapter_hwid(da);
-            for (char &ch : match_id) ch = (char)tolower((unsigned char)ch);
+            std::string match_id = tt_ascii_lower_str(tt_display_adapter_hwid(da));
             video_entry ve{
                 tt_display_video_guid_str(tt_display_sysfs_hash(key.c_str()), ven, did, sven, sdev, rev),
                 "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter",
@@ -2995,8 +2998,7 @@ void seed_volatile(Key *m)
         if (r.videos.empty()) {
             tt_display_adapter da = {};
             da.pci = false; da.ven = TT_DISPLAY_FALLBACK_VEN; da.dev = TT_DISPLAY_FALLBACK_DEV;
-            std::string match_id = tt_display_adapter_hwid(da);
-            for (char &ch : match_id) ch = (char)tolower((unsigned char)ch);
+            std::string match_id = tt_ascii_lower_str(tt_display_adapter_hwid(da));
             r.videos.push_back({
                 tt_display_video_guid_str(TT_DISPLAY_FALLBACK_HASH, TT_DISPLAY_FALLBACK_VEN, TT_DISPLAY_FALLBACK_DEV, 0, 0, 0),
                 "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter",
@@ -3918,7 +3920,7 @@ void ensure_loaded()
     }
     reg.machine.name = u"MACHINE"; reg.machine.hive = 0;
     reg.users.name = u"USER"; reg.users.depth = USERS_DEPTH;
-    reg.machine.refs = 1; reg.users.refs = 1;   /* static roots: never freed */
+    /* static roots already start with refs = 1 */
     make_top();
     u16 user_sid_w = utf16(tt_fp::user_sid_string());
     reg.loading = true;
@@ -4115,20 +4117,32 @@ void mount_handle_acquire(tt_object *o, Key *k)
     if (!k || !k->mounted) return;
     Key *top = k;
     while (top->parent && top->parent->mounted) top = top->parent;
-    tt::ScopedLock wl(watches_lock);
-    for (auto &mh : mount_hrefs) {
-        if (mh.root == top) {
-            mh.refs++;
-            o->u.key.watched = true;
-            o->u.key.notify |= 0x20u;
-            return;
+    {
+        tt::ScopedLock wl(watches_lock);
+        for (auto &mh : mount_hrefs) {
+            if (mh.root == top) {
+                mh.refs++;
+                o->u.key.watched = true;
+                o->u.key.notify |= 0x20u;
+                return;
+            }
         }
     }
     int lfd = -1;
     std::string lp = mount_hold_lock_path(top);
     if (!lp.empty()) {
         lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
-        if (lfd >= 0 && flock(lfd, LOCK_SH | LOCK_NB) != 0) { close(lfd); lfd = -1; }
+        if (lfd >= 0 && tt_flock_eintr_blocked(lfd, LOCK_SH) != 0) { close(lfd); lfd = -1; }
+    }
+    tt::ScopedLock wl(watches_lock);
+    for (auto &mh : mount_hrefs) {
+        if (mh.root == top) {
+            if (lfd >= 0) close(lfd);
+            mh.refs++;
+            o->u.key.watched = true;
+            o->u.key.notify |= 0x20u;
+            return;
+        }
     }
     key_ref(top);
     mount_hrefs.push_back({ top, 1, lfd });
@@ -4803,7 +4817,7 @@ void drop_closed(Key *tree)
     if (test_hooks()) return;
     for (const char *n : { "security", "sam" }) {
         auto it = tree->children.find(u16(n, n + strlen(n)));
-        if (it != tree->children.end()) { Key *c = it->second; tree->children.erase(it); destroy(c); }
+        if (it != tree->children.end()) { Key *c = it->second; tree->children.erase(it); __atomic_sub_fetch(&tree->refs, 1, __ATOMIC_RELAXED); destroy(c); }
     }
 }
 /* ---- access checks ---------------------------------------------------------------------------
@@ -4883,7 +4897,7 @@ static Key *const FOUND_UNSET = (Key *)(uintptr_t)1;
 void make_top()
 {
     top_key.name = u"REGISTRY";
-    top_key.refs = 1;
+    /* top_key starts with refs = 1 */
     top_key.children.set(u"machine", &reg.machine);
     top_key.children.set(u"user", &reg.users);
 }
@@ -5154,8 +5168,9 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             if (LONG e = grant(u ? u : m, false, &g)) { *out = nullptr; return e; }
             if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
             uint32_t kb = key_births;
-            if (mounts.empty()) l.unlock();
-            *out = new_cr_handle(u, m, view, g, kb);
+            key_ref(u); key_ref(m);
+            if (mounts.empty() && !(u && u->mounted) && !(m && m->mounted)) l.unlock();
+            *out = new_cr_handle(u, m, view, g, kb, true);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
@@ -6131,7 +6146,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
             if (own) { if (some) *some = false; return ERROR_ACCESS_DENIED; }   /* (reg.exe says "Access is denied.", not "partially completed") */
         }
         if (some && !named) return ERROR_SUCCESS;
-        if (m && !named && !m->values.empty()) { if (LONG r = need_key(m, KEY_SET)) return r; if (LONG r = clear_key(m, *tm)) return r; }
+        if (m && !named) { ensure_values(m); if (!m->values.empty()) { if (LONG r = need_key(m, KEY_SET)) return r; if (LONG r = clear_key(m, *tm)) return r; } }
     }
     if (tree && !named) return clear_key(k, w);   /* RegDeleteTree(h, NULL): delete contents, keep key */
     if (!k->parent || is_builtin_user_hive(k)) return ERROR_ACCESS_DENIED;
@@ -6750,7 +6765,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     if (std::string lp = app_file_lock_path(path); !lp.empty()) {
         int lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
         if (lfd >= 0) {
-            int busy = flock(lfd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+            int busy = tt_flock_eintr_blocked(lfd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
             close(lfd);
             if (busy) return 32 /* ERROR_SHARING_VIOLATION */;
         }
@@ -6826,7 +6841,7 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         if (std::string lp = mount_hold_lock_path(k); !lp.empty()) {
             int lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
             if (lfd >= 0) {
-                bool held = flock(lfd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+                bool held = tt_flock_eintr_blocked(lfd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
                 close(lfd);
                 if (held) {
                     if (live_handle) *live_handle = true;
@@ -6912,7 +6927,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     int file_lfd = -1;
     if (std::string lp = app_file_lock_path(path); !lp.empty()) {
         file_lfd = (int)TEMP_FAILURE_RETRY(open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
-        if (file_lfd >= 0 && flock(file_lfd, (want_excl ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
+        if (file_lfd >= 0 && tt_flock_eintr_blocked(file_lfd, (want_excl ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
             int e = errno;
             close(file_lfd);
             file_lfd = -1;
@@ -7759,12 +7774,7 @@ void tt_registry_save(void)
         flock(reg.gen_fd, LOCK_UN);
         bool any_deferred = need_compact[0] || __atomic_load_n(&reg.gen[11], __ATOMIC_SEQ_CST) != 0;
         if (any_deferred) {
-            int err = 0;
-            while (flock(reg.gen_fd, LOCK_EX | LOCK_NB) != 0) {
-                if (errno == EINTR) continue;
-                err = errno;
-                break;
-            }
+            int err = tt_flock_eintr_blocked(reg.gen_fd, LOCK_EX | LOCK_NB) != 0 ? errno : 0;
             if (err == EWOULDBLOCK) {
                 last_proc = false;
             } else {
@@ -7804,10 +7814,16 @@ tt_reg_hklm_snap *tt_reg_hklm_open(const std::string &prefix)
         s->live = true;
         return s;
     }
-    /* Offline prefix (or before ensure_loaded): read system.reg + active system.reg.log / .new */
+    /* Offline prefix (or before ensure_loaded): take LOCK_SH on system.reg.lock across snapshot + log read */
     int err = 0;
     uint64_t epoch = 0;
     std::string sp = prefix + "/system.reg";
+    std::string lockp = sp + ".lock";
+    int lfd = (int)TEMP_FAILURE_RETRY(open(lockp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+    if (lfd < 0 && (errno == EACCES || errno == EROFS))
+        lfd = (int)TEMP_FAILURE_RETRY(open(lockp.c_str(), O_RDONLY | O_CLOEXEC));
+    tt::ScopedFlockFd lk(lfd);
+    if (lfd >= 0) lk.lock_for(LOCK_SH, 5000);
     if (FILE *f = open_read(sp)) epoch = load_text(&s->root, f, false, nullptr, nullptr, &err, true);
     else if (errno != ENOENT) err = errno;
     if (!err) {

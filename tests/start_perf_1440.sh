@@ -93,11 +93,27 @@ case_eng2_stale() {
     ck "ENG-2 stale: DriverDesc refreshed on next process start" '[ $? -eq 0 ]'
 }
 
+case_lazy_dup() {
+    P="$T/lazydup"
+    mkdir -p "$P"
+    # Seed prefix hives first
+    TITANIA_PREFIX="$P" "$R" "$EXE" eng2 >/dev/null 2>&1 || true
+    # Append duplicate/case-variant [Key] sections + embedded-NUL section header to user.reg,
+    # and an unmaterialized HKCR pair across system.reg + user.reg
+    printf '\n[Software\\\\TitaniaDup] 131000000000000000\n"a"="from_first"\n\n[Software\\\\TitaniaMiddle] 131000000000000000\n"m"="must_not_leak"\n\n[software\\\\titaniadup] 131000000000000000\n"b"="from_second"\n\n[Software\\\\TitaniaNul\000Tail] 131000000000000000\n"x"="ignored"\n\n[Software\\\\Classes\\\\TitaniaLazyCrDel] 131000000000000000\n"uv"="user_only"\n' >>"$P/user.reg"
+    printf '\n[Software\\\\Classes\\\\TitaniaLazyCrDel] 131000000000000000\n"mv"="mach_only"\n' >>"$P/system.reg"
+    # Remove any logs so the fresh process reads the modified snapshots directly via lazy load_text
+    command rm -f "$P/user.reg.log" "$P/system.reg.log"
+    TITANIA_PREFIX="$P" "$R" "$EXE" lazy-dup-check
+    ck "ST2-1/STF-6: duplicate/case-variant sections, NUL header, and unmaterialized HKCR delete_key" '[ $? -eq 0 ]'
+}
+
 case "$CASE" in
     regsp1) case_regsp1 ;;
     env20) case_env20 ;;
     eng2-stale) case_eng2_stale ;;
-    all) case_regsp1; case_env20; case_eng2_stale ;;
+    lazy-dup) case_lazy_dup ;;
+    all) case_regsp1; case_env20; case_eng2_stale; case_lazy_dup ;;
     *) echo "FAIL: unknown case $CASE"; fails=1 ;;
 esac
 

@@ -5661,6 +5661,7 @@ run "test_start_perf_1440 lazy (ST2-1, STF-6: lazy registry value materializatio
 run "test_start_perf_1440 regsp1 (REGSP-1: skip full hive rewrite on non-last exit, redist sees logged HKLM, last process compacts)" "START PERF SH OK" sh ../../tests/start_perf_1440.sh ../titania test_start_perf_1440.exe regsp1
 run "test_start_perf_1440 env20 (ENV-20: copied prefix with lost .titania-proton-dlls-* re-adopts matching staged DLLs)" "START PERF SH OK" sh ../../tests/start_perf_1440.sh ../titania test_start_perf_1440.exe env20
 run "test_start_perf_1440 eng2-stale (ENG-2: stale DriverDesc refreshed on next process start)" "START PERF SH OK" sh ../../tests/start_perf_1440.sh ../titania test_start_perf_1440.exe eng2-stale
+run "test_start_perf_1440 lazy-dup (ST2-1, STF-6: duplicate/case-variant sections, NUL header, unmaterialized HKCR delete_key)" "START PERF SH OK" sh ../../tests/start_perf_1440.sh ../titania test_start_perf_1440.exe lazy-dup
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

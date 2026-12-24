@@ -56,6 +56,7 @@
  */
 #include "titania.h"
 #include "amd_gpu.h"
+#include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/stale_temp.h"
@@ -512,33 +513,20 @@ static bool files_equal_at(int dirfd, const char *dst_name, const char *src_path
     if (dfd < 0) return false;
     int sfd = (int)TEMP_FAILURE_RETRY(open(src_path, O_RDONLY | O_CLOEXEC));
     if (sfd < 0) { close(dfd); return false; }
-    uint8_t a[32768], b[32768];
+    uint8_t a[4096], b[4096];
     uint64_t left = size;
     bool eq = true;
     while (left > 0) {
         size_t chunk = left < sizeof a ? (size_t)left : sizeof a;
-        size_t got_a = 0, got_b = 0;
-        while (got_a < chunk) {
-            ssize_t r;
-            do { r = read(dfd, a + got_a, chunk - got_a); } while (r < 0 && errno == EINTR);
-            if (r <= 0) { eq = false; break; }
-            got_a += (size_t)r;
+        if (!tt_read_all_fd(dfd, a, chunk) || !tt_read_all_fd(sfd, b, chunk) || memcmp(a, b, chunk) != 0) {
+            eq = false;
+            break;
         }
-        while (eq && got_b < chunk) {
-            ssize_t r;
-            do { r = read(sfd, b + got_b, chunk - got_b); } while (r < 0 && errno == EINTR);
-            if (r <= 0) { eq = false; break; }
-            got_b += (size_t)r;
-        }
-        if (!eq || memcmp(a, b, chunk) != 0) { eq = false; break; }
         left -= chunk;
     }
     if (eq) {
         uint8_t extra;
-        ssize_t ra, rb;
-        do { ra = read(dfd, &extra, 1); } while (ra < 0 && errno == EINTR);
-        do { rb = read(sfd, &extra, 1); } while (rb < 0 && errno == EINTR);
-        if (ra != 0 || rb != 0) eq = false;
+        if (tt_read_some_fd(dfd, &extra, 1) != 0 || tt_read_some_fd(sfd, &extra, 1) != 0) eq = false;
     }
     close(sfd);
     close(dfd);

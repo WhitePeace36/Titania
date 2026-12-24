@@ -11523,9 +11523,9 @@ src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
 
-src/registry.cpp              ^test_start_perf_1440 (eng2|tdr7|rg4|leak6|lazy|regsp1|eng2-stale)\b
+src/registry.cpp              ^test_start_perf_1440 (eng2|tdr7|rg4|leak6|lazy|regsp1|eng2-stale|lazy-dup)\b
 src/regedit.cpp               ^test_start_perf_1440 tdr7\b
 src/redist.cpp                ^test_start_perf_1440 regsp1\b
 src/proton.cpp                ^test_start_perf_1440 env20\b
 tests/test_start_perf_1440.c  ^test_start_perf_1440\b
-tests/start_perf_1440.sh      ^test_start_perf_1440 (regsp1|env20|eng2-stale)\b
+tests/start_perf_1440.sh      ^test_start_perf_1440 (regsp1|env20|eng2-stale|lazy-dup)\b
