@@ -130,11 +130,6 @@ void *relay_main(void *arg)
     }
     return NULL;
 }
-void group_changed(reg_group *g)
-{
-    __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &g->ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-}
 /* all signals blocked: process-directed signals go to Windows threads, never to a relay */
 size_t static_tls;   /* the PT_TLS sizes of the objects loaded at start (under groups_lock) */
 int add_tls(struct dl_phdr_info *info, size_t, void *)
@@ -183,12 +178,15 @@ void reg_add(tt_object *o, tt_shobj *s)
             else { groups->push_back(g); groups_unstarted++; }
         }
     }
-    tt::ScopedLock l(g->lock);
-    unsigned i = g->n;
-    g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
-    s->group = g; s->slot = i;
-    __atomic_store_n(&g->n, i + 1, __ATOMIC_RELAXED);
-    group_changed(g);
+    {
+        tt::ScopedLock l(g->lock);
+        unsigned i = g->n;
+        g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
+        s->group = g; s->slot = i;
+        __atomic_store_n(&g->n, i + 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
+    }
+    syscall(SYS_futex, &g->ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);   /* after the lock: the relay takes it first (a group is never freed) */
 }
 void reg_remove(tt_shobj *s)
 {

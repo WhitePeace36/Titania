@@ -58,6 +58,10 @@ c_calls() {
     [ $fails = 0 ] && [ "${1:-99}" -le 4 ] && [ "${2:-99}" -le 19 ] || awk '/o[.]tt-mark-begin/ { t = $1 } $1 == t && !/resumed>/ { sub(/[(].*/, "", $2); print $2 }' "$T/log" | command sort | uniq -c | command sort -rn | head -20
     [ "${1:-99}" -le 4 ] || bad "OpenEvent of a missing name: $1 system calls, not 4"
     [ "${2:-99}" -le 19 ] || bad "a new event and its end: $2 system calls, not 19"
+    # the relay thread is woken when the lock it needs is free: otherwise it sleeps again, and who holds the lock wakes it twice
+    m=$(awk '/futex_waitv/ { r[$1] } /FUTEX_WAIT_PRIVATE/ && $1 in r { n++ } END { print n + 0 }' "$T/log")
+    echo "the relay met a lock $m times in 100 events"
+    [ "$m" -le 10 ] || bad "the relay met a lock $m times in 100 events, not 10 at most"
 }
 c_race() { "$R" $EXE race 2>&1 | tr -d '\r' >"$T/out"; grep -q '^= race 0' "$T/out" || bad "$(head -20 "$T/out")"; grep '^the name' "$T/out"; }
 # a dangling link in place of the name: nothing to open, but the name is taken; every round of CreateMutex is a lost one. Ten links of
