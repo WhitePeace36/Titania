@@ -637,6 +637,23 @@ static void part_names(void)
         CloseHandle(h2);
         DeleteFileW(t);
     }
+
+    /* #125: child holds DOC on u (u+t), parent POSIX-deletes u, recreates u via CreateHardLink(u, t), child exits without closing -> recreated u MUST stay! */
+    make_pair(L"p125", u, t);
+    {
+        swprintf(args, 3 * MAX_PATH, L"hold %d 0 \"%ls\"", W_EXIT, u);
+        HANDLE c = start_child(args, FALSE);
+        CHECK(c && came(c), "125 child");
+        HANDLE hp = open_f(u, 0, FALSE);
+        CHECK(hp != INVALID_HANDLE_VALUE && set_disp_ex(hp, 3), "125 Ex(3)");
+        CloseHandle(hp);
+        CHECK(!on_disk(u) && there(t), "125 after POSIX unlink");
+        CHECK(CreateHardLinkW(u, t, NULL) && there(u), "125 relink u");
+        SetEvent(g_go);
+        run_end(c, W_EXIT);
+        CHECK(there(u) && there(t), "125: stale doc_rec deleted recreated u! u=%d t=%d", there(u), there(t));
+        DeleteFileW(u); DeleteFileW(t);
+    }
 }
 
 /* ---- Child modes ---- */

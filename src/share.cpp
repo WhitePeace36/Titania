@@ -727,15 +727,18 @@ void lnk_tombstone_prelink(entry *e)
         lnk_write(e->dev, e->ino, tb);
     }
 }
-/* drop an unlinked name's lnk record; write "//" tombstone BEFORE dropping if it carried LNK_PRELINK
+/* drop an unlinked name's lnk and doc records; write "//" tombstone BEFORE dropping if it carried LNK_PRELINK
  * while B_PLAIN1 is still held so h->prelinks never dips 1->0->1 across concurrent opens. */
-void lnk_unlink_drop(entry *e, const std::string &path, bool may_keep_tombstone, int excl_plain1_here = 0)
+void lnk_unlink_drop(entry *e, const std::string &path, int excl_plain1_here = 0)
 {
     lnk_rec old;
-    if (lnk_read(e->dev, e->ino, path, &old) && (old.pend & LNK_PRELINK) &&
-        may_keep_tombstone && plain1_held(e, excl_plain1_here))
+    if (lnk_read(e->dev, e->ino, path, &old) && (old.pend & LNK_PRELINK) && plain1_held(e, excl_plain1_here))
         lnk_tombstone_prelink(e);
     lnk_drop(e->dev, e->ino, path);
+    for (uint64_t oid : doc_ids_of(e->dev, e->ino)) {
+        doc_rec dr;
+        if (doc_read(e->dev, e->ino, oid, &dr) && dr.path == path) doc_drop(e->dev, e->ino, oid);
+    }
 }
 bool has_any_pending_lnk(entry *e)
 {
@@ -1279,7 +1282,7 @@ void tt_share_close(tt_object *o)
             if (is_posix) {
                 const int r = named ? remove_name(name.c_str(), e->dev, e->ino) : ENOENT;
                 if (!r || r == ENOENT) {
-                    lnk_unlink_drop(e, name, true, excl_p1);
+                    lnk_unlink_drop(e, name, excl_p1);
                 } else if (name_open) {
                     lr.pend &= LNK_PRELINK; lr.posix_obj = 0; lr.pid = 0; lr.start = 0; lr.birth = 0; lr.changed = 0;
                     lnk_write(e->dev, e->ino, lr);
@@ -1859,13 +1862,7 @@ DWORD tt_share_delete_path(const char *path, bool dir)
     else {
         int r = remove_name(path, st.st_dev, st.st_ino);
         err = r == ENOTEMPTY || r == EEXIST ? ERROR_DIR_NOT_EMPTY : r ? tt_errno_to_win(r) : 0;
-        if (!err && e && have_canon) {
-            lnk_unlink_drop(e, canon_p, st.st_nlink > 1, 0);
-            for (uint64_t oid : doc_ids_of(e->dev, e->ino)) {
-                doc_rec dr;
-                if (doc_read(e->dev, e->ino, oid, &dr) && dr.path == canon_p) doc_drop(e->dev, e->ino, oid);
-            }
-        }
+        if (!err && e && have_canon) lnk_unlink_drop(e, canon_p);
     }
     if (e) release(e);
     return err;
@@ -2104,11 +2101,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             const char *newp = name ? name->c_str() : dst;
             if (es && have_csrc) {
                 if (one_file && !same) {
-                    lnk_unlink_drop(es, canon_src, true, 0);
-                    for (uint64_t oid : doc_ids_of(es->dev, es->ino)) {
-                        doc_rec dr;
-                        if (doc_read(es->dev, es->ino, oid, &dr) && dr.path == canon_src) doc_drop(es->dev, es->ino, oid);
-                    }
+                    lnk_unlink_drop(es, canon_src);
                 } else if (canon_path_of(newp, &canon_dst) && canon_dst != canon_src) {
                     struct statx ax; uint64_t ab = 0, post_ctime = 0;
                     const bool have_post = file_statx(AT_FDCWD, canon_dst.c_str(), 0, &ax, &ab, &post_ctime);
@@ -2130,13 +2123,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                     }
                 }
             }
-            if (ed && have_cdst_old) {
-                lnk_unlink_drop(ed, canon_dst_old, ds.st_nlink > 1, 0);
-                for (uint64_t oid : doc_ids_of(ed->dev, ed->ino)) {
-                    doc_rec dr;
-                    if (doc_read(ed->dev, ed->ino, oid, &dr) && dr.path == canon_dst_old) doc_drop(ed->dev, ed->ino, oid);
-                }
-            }
+            if (ed && have_cdst_old) lnk_unlink_drop(ed, canon_dst_old);
         }
     }
     if (ed) release(ed);
@@ -2190,13 +2177,7 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
             tt_ci_cache_invalidate_dir(dst);
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             tt_shortcuts_changed_unix(dst);
-            if (ed && have_cdst_old) {
-                lnk_unlink_drop(ed, canon_dst_old, ds.st_nlink > 1, 0);
-                for (uint64_t oid : doc_ids_of(ed->dev, ed->ino)) {
-                    doc_rec dr;
-                    if (doc_read(ed->dev, ed->ino, oid, &dr) && dr.path == canon_dst_old) doc_drop(ed->dev, ed->ino, oid);
-                }
-            }
+            if (ed && have_cdst_old) lnk_unlink_drop(ed, canon_dst_old);
         }
     }
     if (ed) release(ed);
