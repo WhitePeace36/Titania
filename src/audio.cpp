@@ -517,7 +517,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
 void post_volume_event(Device *d, const GUID &ctx);
 void wake_pinned_clients(Device *removed);
 void rebind_default_clients(int flow, Device *new_def);
-void lose_default_clients(int flow);
+void stand_in_follows_default(Device *stand_in);
 
 /* applies a report ignored during an own request's window once the window has closed (vlock held) */
 bool reconcile_locked(Device *d)
@@ -626,7 +626,10 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         /* the first sink of the server ends the stand-in endpoint: its name would only play silence from now on */
         if (flow == eRender && *name && be.impl && be.impl->online())
             for (Device *x : be.devs[flow]) if (x->name.empty() && __atomic_load_n(&x->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) stand_in = x;
-        if (stand_in) __atomic_store_n(&stand_in->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
+        if (stand_in) {
+            stand_in_follows_default(stand_in);   /* before the state: see AudioClient::gone */
+            __atomic_store_n(&stand_in->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
+        }
         pick_defaults_locked();
         tell = tell_default_locked(flow);
         if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
@@ -665,10 +668,7 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     }
     if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
     if (revived) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
-    if (stand_in) {
-        wake_pinned_clients(stand_in);
-        post_device_event(1, stand_in->id, DEVICE_STATE_NOTPRESENT, flow);
-    }
+    if (stand_in) post_device_event(1, stand_in->id, DEVICE_STATE_NOTPRESENT, flow);
     if (new_def) rebind_default_clients(flow, new_def);
     if (tell) post_device_event(2, def_id, 0, flow);
     if (fmt_changed) post_device_event(3, id, 0, flow);
@@ -697,7 +697,6 @@ void be_device_removed(int flow, uint32_t index)
     if (removed_dev) {
         wake_pinned_clients(removed_dev);
         if (new_def) rebind_default_clients(flow, new_def);
-        else if (flow == eCapture) lose_default_clients(flow);   /* (render: AudioClient::gone) */
     }
     if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
     if (tell) post_device_event(2, def_id, 0, flow);
@@ -746,6 +745,8 @@ struct MockAudioStats {
     uint32_t last_writable = 0;
     uint32_t last_low_latency = 0;
     bool no_mic = false;      /* the microphone is gone: nothing more is recorded */
+    bool refuse = false;      /* the server refuses every stream that is opened without waiting */
+    uint32_t late_opens = 0;  /* streams asked for without waiting */
 } mock_audio;
 
 class MockAudioStream final : public tt_audio_be::Stream {
@@ -759,6 +760,8 @@ public:
     uint32_t flush_seq_ = 0, flush_done_ = 0;
     uint32_t wake_seq_ = 0, rt_seq_ = 0, underrun_seq_ = 0, waiters_ = 0;
     BYTE silence_;
+    bool refused_ = false;
+    bool is_invalidated() const override { return refused_; }
     pthread_mutex_t mu_;
     pthread_cond_t cv_;
     pthread_t th_;
@@ -1059,11 +1062,14 @@ public:
         return true;
     }
     tt_audio_be::Stream *open(const std::string &, int flow, bool, bool loopback, const tt_audio_be::StreamFormat &f,
-                              uint32_t period_frames, const char *, bool low_latency, bool) override
+                              uint32_t period_frames, const char *, bool low_latency, bool wait) override
     {
+        if (!wait && __atomic_add_fetch(&mock_audio.late_opens, 1, __ATOMIC_ACQ_REL) == 1) return nullptr;   /* the sink is told, the connection is not complete */
         __atomic_store_n(&mock_audio.last_low_latency, low_latency ? 1u : 0u, __ATOMIC_RELEASE);
         uint32_t q = __atomic_load_n(&mock_audio.quantum, __ATOMIC_ACQUIRE);
-        return new MockAudioStream(loopback || flow == 1, f, period_frames, q);
+        auto *s = new MockAudioStream(loopback || flow == 1, f, period_frames, q);
+        s->refused_ = !wait && __atomic_load_n(&mock_audio.refuse, __ATOMIC_ACQUIRE);
+        return s;
     }
     void set_volume(const std::string &, int, const tt_audio_be::Volume &) override {}
     void set_mute(const std::string &, int, bool) override {}
@@ -1121,7 +1127,8 @@ void backend_init()
  * 2 brings that endpoint back,
  * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
  * 5 a headset comes and is the default, 6 another sink is the default again, 7 the headset goes, 8 its rate changes,
- * 9 two sinks more, 22 the server names the second of them the default, 20 that one goes, 19 the mock's microphone goes,
+ * 9 two sinks more, 22 the server names the second of them the default, 20 that one goes, 19 the mock's microphone goes, 25 it is back,
+ * 23 how many streams the mock was asked for without waiting (the first gets none), 24 it refuses them from now on,
  * 21 the next thread of a stream or of the callbacks cannot be started,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
  * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
@@ -1197,6 +1204,13 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
     if (what == 19) {
         __atomic_store_n(&mock_audio.no_mic, true, __ATOMIC_RELEASE);
         be_device_removed(eCapture, 2);
+        return 0;
+    }
+    if (what == 23) return __atomic_load_n(&mock_audio.late_opens, __ATOMIC_ACQUIRE);
+    if (what == 24) { __atomic_store_n(&mock_audio.refuse, true, __ATOMIC_RELEASE); return 0; }
+    if (what == 25) {
+        __atomic_store_n(&mock_audio.no_mic, false, __ATOMIC_RELEASE);
+        be_device_update(eCapture, "mock_source", "Titania Mock Microphone", 2, 48000, 2, 0x3, nullptr, -1);
         return 0;
     }
     if (what == 20) { be_device_removed(eRender, 9003); return 0; }
@@ -1401,8 +1415,9 @@ public:
     }
     Device *device() const { return __atomic_load_n(&dev_, __ATOMIC_ACQUIRE); }
     int flow() const { return flow_; }
-    bool follow_default() const { return follow_default_; }
-    void rebind_device(Device *d) { if (follow_default_ && d) __atomic_store_n(&dev_, d, __ATOMIC_RELEASE); }
+    bool follow_default() const { return __atomic_load_n(&follow_default_, __ATOMIC_ACQUIRE); }
+    void set_follow_default() { __atomic_store_n(&follow_default_, true, __ATOMIC_RELEASE); }
+    void rebind_device(Device *d) { if (follow_default() && d) __atomic_store_n(&dev_, d, __ATOMIC_RELEASE); }
     /* Called under g_clients_lock (leaf lock, zero nested locks): immediately invalidates and wakes a pinned client */
     void wake_for_invalidation()
     {
@@ -1965,7 +1980,7 @@ private:
             amb_ch_ = f.channels; amb_mask_ = f.mask;
         }
         Device *d = device();
-        return be.impl->open(d->name, d->flow, follow_default_, loopback_, f, period_frames_, app_name(), low_latency_, wait);
+        return be.impl->open(d->name, d->flow, follow_default(), loopback_, f, period_frames_, app_name(), low_latency_, wait);
     }
     void open_stream()
     {
@@ -1983,10 +1998,15 @@ private:
             Device *d = device();
             if (!be.impl || d->name.empty() || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE ||
                 (now = now_100ns()) < late_next_) return;
-            late_next_ = now + 10000000;   /* at most one try a second */
-            if (!(late_ = open_server(false))) return;
+            if (!(late_ = open_server(false))) { late_next_ = now + 200000; return; }   /* the sink is told, the connection is complete in some ms */
         }
-        if (late_->is_invalidated()) { delete late_; late_ = nullptr; return; }
+        if (late_->is_invalidated()) {   /* refused: again after 1 s, 2 s, 4 s ..., 60 s at most */
+            delete late_;
+            late_ = nullptr;
+            late_next_ = now_100ns() + late_pause_;
+            late_pause_ = std::min<UINT64>(late_pause_ * 2, 600000000);
+            return;
+        }
         if (!late_->ready()) return;
         __atomic_store_n(&stream_, late_, __ATOMIC_RELEASE);
         late_ = nullptr;
@@ -2668,13 +2688,14 @@ private:
             __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
             return true;
         }
-        if (follow_default_) {
-            /* no sink is left: lost, as documented (AUDCLNT_E_DEVICE_INVALIDATED, "Recovering from an Invalid-Device Error").
-             * Not at once: a Bluetooth headset that changes its profile is away for a second or two, and the server moves the
-             * stream back by itself. A microphone's streams end in be_device_removed: their event comes only with data */
-            uint64_t since = flow_ == eRender ? __atomic_load_n(&be.no_def_since[eRender], __ATOMIC_ACQUIRE) : 0;
+        bool active = __atomic_load_n(&device()->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE;   /* first: stand_in_follows_default */
+        if (follow_default()) {
+            /* no device of this direction is left: lost, as documented (AUDCLNT_E_DEVICE_INVALIDATED, "Recovering from an
+             * Invalid-Device Error"). Not at once: a Bluetooth headset that changes its profile is away for a second or two, and
+             * the server moves the stream back by itself. The stream thread looks every period and sets the event. */
+            uint64_t since = __atomic_load_n(&be.no_def_since[flow_], __ATOMIC_ACQUIRE);
             if (!since || now_100ns() - since < 30000000) return false;
-        } else if (__atomic_load_n(&device()->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) return false;
+        } else if (active) return false;
         __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
         return true;
     }
@@ -2707,7 +2728,7 @@ private:
     tt_object *event_ = nullptr;
     tt_audio_be::Stream *stream_ = nullptr;
     tt_audio_be::Stream *late_ = nullptr;   /* stream thread: opened, the server has not answered yet (open_late) */
-    UINT64 late_next_ = 0;
+    UINT64 late_next_ = 0, late_pause_ = 10000000;
     std::vector<BYTE> staging2_;   /* period-thread scratch: never the buffer handed to the application */
     Session *session_ = nullptr;
 
@@ -3391,14 +3412,16 @@ void wake_pinned_clients(Device *removed)
             c->wake_for_invalidation();
 }
 
-/* no device of this direction is left */
-void lose_default_clients(int flow)
+/* be.lock held: a sink takes the place of the stand-in endpoint. A program that opened that one by its ID or number found it in a
+ * list with nothing else in it: its streams go on on the default endpoint as the others do */
+void stand_in_follows_default(Device *stand_in)
 {
     tt::ScopedLock cl(g_clients_lock);
-    for (AudioClient *c : g_clients)
-        if (c->follow_default() && c->flow() == flow)
-            c->wake_for_invalidation();
+    for (AudioClient *c : g_clients) if (c->device() == stand_in) c->set_follow_default();
 }
+/* be.lock held: and what such a program opens later through that endpoint is for the default one */
+bool means_default_locked(const Device *d)
+{ return d->name.empty() && __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE && be.def[d->flow]; }
 
 void rebind_default_clients(int flow, Device *new_def)
 {
@@ -4351,7 +4374,7 @@ class SpatialAudioClient final : public tt::Com<SpatialAudioClient, ISpatialAudi
     bool follow_default_;
     Device *resolve_device_locked() const
     {
-        if (follow_default_ && be.def[flow_]) return be.def[flow_];
+        if ((follow_default_ || means_default_locked(d_)) && be.def[flow_]) return be.def[flow_];
         return d_;
     }
     unsigned endpoint_rate() const
@@ -4471,8 +4494,12 @@ public:
             if (!vt || !tt_mem_readable(vt, sizeof(void *) * 4)) return E_POINTER;
         }
         Device *target_dev = d_;
-        { tt::ScopedLock l(be.lock); target_dev = resolve_device_locked(); }
-        auto *ac = new (std::nothrow) AudioClient(target_dev, follow_default_);
+        AudioClient *ac;
+        {
+            tt::ScopedLock l(be.lock);
+            target_dev = resolve_device_locked();
+            ac = new (std::nothrow) AudioClient(target_dev, follow_default_ || means_default_locked(d_));
+        }
         if (!ac) return E_OUTOFMEMORY;
         WAVEFORMATEX *mix = nullptr;
         HRESULT hr = ac->GetMixFormat(&mix);
@@ -4697,7 +4724,11 @@ public:
         if (!piid) return E_POINTER;
         const GUID &riid = *piid;
         tt::IUnknown *o = nullptr;
-        if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) o = new (std::nothrow) AudioClient(d_, follow_default_);
+        if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) {
+            tt::ScopedLock l(be.lock);   /* a sink that comes now finds the client in g_clients, or is seen here */
+            bool def = means_default_locked(d_);
+            o = new (std::nothrow) AudioClient(def ? be.def[d_->flow] : d_, def || follow_default_);
+        }
         else if (riid == IID_ISpatialAudioClient || riid == IID_ISpatialAudioClient2) {
             if (d_->flow != eRender) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
             o = new (std::nothrow) SpatialAudioClient(d_, follow_default_);

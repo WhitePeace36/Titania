@@ -2,9 +2,10 @@
  * Sound and microphone survive what happens around a running program (PLUG-6, 7, 8, 20, 21). The Windows machines that record have no
  * sound device, so the expected values are Microsoft's documentation: "Recovering from an Invalid-Device Error", "Stream Routing",
  * IMMNotificationClient::OnDefaultDeviceChanged, IAudioClient::Initialize.
- *   late     a stream opened before there is a sink plays on the sink that comes; one on the stand-in endpoint by name is lost
- *   mic      the only microphone goes: AUDCLNT_E_DEVICE_INVALIDATED and the event, at once
- *   sink     the only sink goes: a stream on the default endpoint waits 3 s for another one, then the same
+ *   late     a stream opened before there is a sink plays on the sink that comes, also one that chose the stand-in endpoint
+ *   refused  a server that refuses the stream is asked again after 1 s, 2 s, 4 s ..., the program's stream goes on
+ *   mic      the only microphone goes: back within 3 s the stream goes on, then AUDCLNT_E_DEVICE_INVALIDATED and the event
+ *   sink     the only sink goes: the same
  *   default  the default sink goes: one OnDefaultDeviceChanged, with the endpoint the server names
  *   thread   no thread for the stream or the callbacks: E_OUTOFMEMORY
  *   server   (test_sound_back_1440.sh) a server that starts after the program, ends and starts again
@@ -133,7 +134,6 @@ static void test_late(void)
     Stream s, named;
     IMMDevice *d = NULL;
     LPWSTR id = NULL;
-    UINT32 pad;
     listen_all();
     CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d) == S_OK, "no stand-in endpoint");
     if (!d) return;
@@ -151,32 +151,66 @@ static void test_late(void)
     CHECK(wait_ge(&n_default, 1, 1000) && !wcscmp(last_default, last_active), "default event: %ls", last_default);
     CHECK(active_sinks() == 1, "%u active sinks", active_sinks());
     CHECK(wait_ge(&n_gone, 1, 1000), "no event for the stand-in endpoint");
-    CHECK(IAudioClient_GetCurrentPadding(named.ac, &pad) == AUDCLNT_E_DEVICE_INVALIDATED, "stream on the stand-in endpoint by name");
+    /* a program that took the stand-in from a list: nothing else was there */
+    LONGLONG quanta = hook(13);
+    UINT64 at = position(&named);
+    CHECK(play(&named, 150, NULL, 0) == S_OK, "stream on the stand-in endpoint by its ID");
+    CHECK(position(&named) > at && hook(13) > quanta, "it does not go on on the sink");
+    close_stream(&named);
+    /* and what it opens later with that ID, after a loss for example */
+    CHECK(init_stream(&named, eRender, id) == S_OK, "a new stream by the ID of the stand-in endpoint");
     close_stream(&named);
     close_stream(&s);
     CoTaskMemFree(id);
 }
 
-static void test_mic(void)
+static void test_refused(void)
 {
     Stream s;
+    if (!open_stream(&s, eRender, NULL)) return;
+    CHECK(hook(24) == 0 && hook(5) == 0, "the sink comes, the server refuses the stream");
+    /* at once: not connected yet; then refused after 0.02, 1.02 and 3.02 s */
+    static const struct { DWORD ms; LONGLONG asked; } at[] = { { 500, 2 }, { 1000, 3 }, { 1100, 3 }, { 800, 4 } };
+    for (int i = 0; i < 4; i++) {
+        CHECK(play(&s, at[i].ms, NULL, 0) == S_OK, "on the stand-in endpoint");
+        CHECK(hook(23) == at[i].asked, "%d: asked %ld times", i, (long)hook(23));
+    }
+    close_stream(&s);
+}
+
+/* what a voice thread does: waits for the event, then reads all there is; the first error, or S_OK with frames read */
+static HRESULT record(Stream *s, DWORD ms, UINT32 *got)
+{
     UINT32 n = 0, fr;
     BYTE *p;
     DWORD fl;
     HRESULT hr;
+    *got = 0;
+    if (WaitForSingleObject(s->ev, ms)) return S_FALSE;
+    while (!(hr = IAudioCaptureClient_GetNextPacketSize(s->cc, &n)) && n) {
+        if ((hr = IAudioCaptureClient_GetBuffer(s->cc, &p, &fr, &fl, NULL, NULL))) break;
+        *got += fr;
+        IAudioCaptureClient_ReleaseBuffer(s->cc, fr);
+    }
+    return hr;
+}
+static void test_mic(void)
+{
+    Stream s;
+    UINT32 got;
+    HRESULT hr;
     if (!open_stream(&s, eCapture, NULL)) return;
-    CHECK(WaitForSingleObject(s.ev, 1000) == WAIT_OBJECT_0, "nothing is recorded");
+    CHECK(record(&s, 1000, &got) == S_OK && got, "nothing is recorded");
     CHECK(hook(19) == 0, "the microphone goes");
-    /* a voice thread: waits for the event, then reads all there is */
+    for (int i = 0; i < 3; i++) CHECK(SUCCEEDED(hr = record(&s, 100, &got)), "a headset that changes its profile: %#lx", hr);
+    CHECK(hook(25) == 0, "the microphone is back");
+    for (int i = 0; i < 3; i++) CHECK((hr = record(&s, 1000, &got)) == S_OK && got, "with the microphone again: %#lx, %u frames", hr, got);
+    CHECK(hook(19) == 0, "the microphone goes for good");
     DWORD t0 = GetTickCount();
-    do {
-        CHECK(WaitForSingleObject(s.ev, 250) == WAIT_OBJECT_0, "the voice thread hangs");
-        while (!(hr = IAudioCaptureClient_GetNextPacketSize(s.cc, &n)) && n) {
-            if (IAudioCaptureClient_GetBuffer(s.cc, &p, &fr, &fl, NULL, NULL)) break;
-            IAudioCaptureClient_ReleaseBuffer(s.cc, fr);
-        }
-    } while (!hr && GetTickCount() - t0 < 500);
+    do CHECK((hr = record(&s, 3600, &got)) != S_FALSE, "the voice thread hangs"); while (hr == S_OK && GetTickCount() - t0 < 3600);
+    t0 = GetTickCount() - t0;
     CHECK(hr == AUDCLNT_E_DEVICE_INVALIDATED, "GetNextPacketSize: %#lx", hr);
+    CHECK(t0 >= 2900 && t0 < 3500, "after %lu ms", t0);
     CHECK(IAudioClient_Stop(s.ac) == AUDCLNT_E_DEVICE_INVALIDATED, "Stop");
     close_stream(&s);
     CHECK(init_stream(&s, eCapture, NULL) == E_NOTFOUND, "a default microphone that is not there");
@@ -208,7 +242,6 @@ static void test_default(void)
     CHECK(hook(5) == 0 && hook(9) == 0, "three sinks more, the first is the default");
     listen_all();
     CHECK(hook(7) == 0, "the default sink goes");
-    Sleep(50);   /* the server's session manager takes its time */
     CHECK(hook(22) == 0, "the server names the third");
     CHECK(wait_ge(&n_default, 1, 1000), "no default event");
     Sleep(250);
@@ -280,7 +313,7 @@ static void test_server(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } t[] = { { "late", test_late }, { "mic", test_mic }, { "sink", test_sink },
+    static const struct { const char *name; void (*f)(void); } t[] = { { "late", test_late }, { "refused", test_refused }, { "mic", test_mic }, { "sink", test_sink },
         { "default", test_default }, { "thread", test_thread }, { "server", test_server } };
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) { printf("FAIL: no enumerator\n"); return 1; }
