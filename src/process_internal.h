@@ -62,6 +62,16 @@ void tt_syscall_pc_set(uintptr_t pc);
 namespace tt_process {
 /* defined in one file of the process.cpp group and used by the others */
 void apply_pending(tt_thread *t);
+/* around a call that starts a thread or a process (process_thread.cpp): Linux gives it the processors of the calling thread, Windows never does */
+struct start_mask {
+    explicit start_mask(bool process);
+    ~start_mask() { if (pid) restore(); }
+private:
+    void restore();
+    tt_thread *t = nullptr;
+    pid_t pid = 0;   /* ours, when the calling thread runs on other processors now */
+    const bool process;
+};
 extern __thread tt_thread *bound_thread;
 extern int create_fail_ms;
 void drop_live(tt_thread *t, DWORD code);

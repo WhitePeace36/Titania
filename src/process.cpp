@@ -1392,6 +1392,7 @@ tt_thread *tt_thread_setup(void *, void *)
     t->resume_futex = START_RUNNING;   /* foreign/main threads never run thread_trampoline */
     thread_bind(t, 0);
     tt_thread_list_add(t);
+    apply_pending(t);   /* (a process mask from before the main thread, or before a host thread became one of the program's) */
     tt_tls_alloc_for_thread(t);
     tt_fls_thread_init(t);
     return t;
@@ -1854,6 +1855,7 @@ TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
     if (!real_fork) { errno = ENOSYS; return -1; }
     touch_stack(1);   /* (below) */
+    start_mask cpus(true);
     return real_fork();
 }
 TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
@@ -1943,22 +1945,27 @@ static __attribute__((noinline)) void touch_stack(int pages)
         tt_touch_write_byte(at);
     }
 }
-#define TT_BLOCKED_CALLS(X) \
+#define TT_THREAD_CALLS(X) \
     X(int, pthread_create, (pthread_t *th, const pthread_attr_t *at, void *(*fn)(void *), void *arg), (th, at, fn, arg), noexcept) \
-    X(int, pthread_cancel, (pthread_t th), (th), ) \
+    X(int, thrd_create, (thrd_t *th, thrd_start_t fn, void *arg), (th, fn, arg), )
+#define TT_PROCESS_CALLS(X) \
     X(int, posix_spawn, (pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *at, char *const argv[], char *const env[]), (pid, path, fa, at, argv, env), ) \
     X(int, posix_spawnp, (pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *at, char *const argv[], char *const env[]), (pid, file, fa, at, argv, env), ) \
     X(FILE *, popen, (const char *command, const char *mode), (command, mode), ) \
     X(int, system, (const char *command), (command), ) \
-    X(int, thrd_create, (thrd_t *th, thrd_start_t fn, void *arg), (th, fn, arg), ) \
+    TT_ARCH_PROCESS_CALLS(X)
+#define TT_BLOCKED_CALLS(X) \
+    X(int, pthread_cancel, (pthread_t th), (th), ) \
     X(__attribute__((visibility("hidden"))) int, pthread_kill, (pthread_t th, int sig), (th, sig), noexcept) \
     TT_ARCH_CALLS(X) \
     X(int, isatty, (int fd), (fd), noexcept) \
     X(int, tcgetattr, (int fd, struct termios *t), (fd, t), noexcept) \
     X(int, tcsetattr, (int fd, int when, const struct termios *t), (fd, when, t), noexcept)
 #ifdef __x86_64__
-#define TT_ARCH_CALLS(X) X(pid_t, fork, (void), (), noexcept)   /* (sigaction: syscall.cpp, whose first call touches the stack) */
+#define TT_ARCH_PROCESS_CALLS(X) X(pid_t, fork, (void), (), noexcept)
+#define TT_ARCH_CALLS(X)   /* (sigaction: syscall.cpp, whose first call touches the stack) */
 #else   /* (fork: above, with the alignment). For SIGABRT they block every signal */
+#define TT_ARCH_PROCESS_CALLS(X)
 #define TT_ARCH_CALLS(X) \
     X(int, sigaction, (int sig, const struct sigaction *act, struct sigaction *old), (sig, act, old), noexcept) \
     X(sighandler_t, signal, (int sig, sighandler_t h), (sig, h), noexcept)
@@ -1971,6 +1978,8 @@ static __attribute__((noinline)) void touch_stack(int pages)
  * start threads like that, and Mesa). The touch is for the sigaction that often follows: a small frame, too */
 #define TT_MASK_CALLS(X) X(pthread_sigmask) X(sigprocmask)
 #define X(ret, name, params, args, ex) static decltype(&::name) next_##name;
+TT_THREAD_CALLS(X)
+TT_PROCESS_CALLS(X)
 TT_BLOCKED_CALLS(X)
 TT_PAGE_CALLS(X)
 #undef X
@@ -1981,6 +1990,8 @@ TT_MASK_CALLS(X)
 __attribute__((constructor)) static void load_blocked_calls(void)
 {
 #define X(ret, name, params, args, ex) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
+    TT_THREAD_CALLS(X)
+    TT_PROCESS_CALLS(X)
     TT_BLOCKED_CALLS(X)
     TT_PAGE_CALLS(X)
 #undef X
@@ -1991,6 +2002,15 @@ __attribute__((constructor)) static void load_blocked_calls(void)
 #define X(ret, name, params, args, ex) \
     extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); return next_##name args; }
 TT_BLOCKED_CALLS(X)
+#undef X
+/* every thread and every process of the runtime and of the host libraries starts here */
+#define X(ret, name, params, args, ex) \
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(false); return next_##name args; }
+TT_THREAD_CALLS(X)
+#undef X
+#define X(ret, name, params, args, ex) \
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(true); return next_##name args; }
+TT_PROCESS_CALLS(X)
 #undef X
 #define X(ret, name, params, args, ex) \
     extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(2); return next_##name args; }
@@ -2655,7 +2675,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     }
     t->arg = arg;
     { extern void tt_actctx_thread_prepare(uint64_t serial); tt_actctx_thread_prepare(t->serial); }
-    /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
+    /* the new one starts with the process's processors (start_mask); its own (CPU sets, a process mask) are set when it runs */
     tt_thread *const cur = tt_thread_has_teb() ? tt_current() : nullptr;
     if (cur) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */

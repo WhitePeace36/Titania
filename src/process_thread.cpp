@@ -159,6 +159,29 @@ LONG tt_thread_get_nt_priority(tt_thread *t)
  * hard affinity (thread mask within the process mask) but never widen it, and when they share no CPU with it
  * the hard affinity wins, as on Windows */
 uint64_t tt_proc_cpu_sets;
+static uint64_t thread_mask(const tt_thread *t)
+{
+    uint64_t m = __atomic_load_n(&t->affinity, __ATOMIC_RELAXED);
+    m = m ? m & process_mask() : process_mask();
+    uint64_t soft = __atomic_load_n(&t->cpu_sets, __ATOMIC_RELAXED);
+    if (!soft) soft = __atomic_load_n(&tt_proc_cpu_sets, __ATOMIC_RELAXED);
+    return m & soft ? m & soft : m;
+}
+/* the Linux processors of a Windows mask; every processor of the system: the whole startup set (also CPUs beyond the
+ * 64 / 32 a processor group shows) */
+static bool mask_cpus(uint64_t m, cpu_set_t *set)
+{
+    extern const cpu_set_t *tt_startup_affinity(void);
+    if (m == system_mask()) {
+        const cpu_set_t *all = tt_startup_affinity();
+        if (all) *set = *all;
+        return all;
+    }
+    CPU_ZERO(set);
+    for (; m; m &= m - 1) { int c = tt_topo_cpu_id(__builtin_ctzll(m)); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, set); }
+    return CPU_COUNT(set);
+}
+static bool ever_pinned;   /* some thread's processors were narrowed: until then start_mask looks at nothing */
 static void apply_thread(tt_thread *t)
 {
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
@@ -166,23 +189,56 @@ static void apply_thread(tt_thread *t)
     /* Windows priority/class/background/I/O-priority calls intentionally do not touch Linux nice/ioprio;
      * leave host scheduling policy to the OS / ananicy-cpp / scx_elara. */
     /* the Linux affinity is Titania's only while a Windows mask or CPU set narrows the thread: otherwise it is
-     * left alone (taskset, gamemode pinning), and a thread Titania pinned goes back to the whole startup set
-     * (including CPUs beyond the 64 / 32 a processor group shows), not to the CPUs the mask can name */
-    uint64_t sys = system_mask();
-    uint64_t m = t->affinity ? t->affinity & process_mask() : process_mask();
-    uint64_t soft = __atomic_load_n(&t->cpu_sets, __ATOMIC_RELAXED);
-    if (!soft) soft = __atomic_load_n(&tt_proc_cpu_sets, __ATOMIC_RELAXED);
-    if (m & soft) m &= soft;
-    if (m && m != sys) {
-        cpu_set_t set; CPU_ZERO(&set);
-        for (unsigned i = 0; i < 64; i++)
-            if (m >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set); }
-        if (CPU_COUNT(&set) && !sched_setaffinity(tid, sizeof set, &set)) __atomic_store_n(&t->affinity_applied, true, __ATOMIC_RELAXED);
-    } else if (__atomic_load_n(&t->affinity_applied, __ATOMIC_RELAXED)) {
-        extern const cpu_set_t *tt_startup_affinity(void);
-        if (const cpu_set_t *all = tt_startup_affinity()) sched_setaffinity(tid, sizeof *all, all);
-        __atomic_store_n(&t->affinity_applied, false, __ATOMIC_RELAXED);
+     * left alone (taskset, gamemode pinning), and a thread Titania pinned goes back to the whole startup set */
+    const uint64_t sys = system_mask();
+    for (uint64_t m = thread_mask(t), now; ; m = now) {
+        cpu_set_t set;
+        const bool narrow = m && m != sys;
+        if ((narrow || __atomic_load_n(&t->affinity_applied, __ATOMIC_RELAXED)) && mask_cpus(narrow ? m : sys, &set)) {
+            if (narrow) __atomic_store_n(&ever_pinned, true, __ATOMIC_RELAXED);
+            if (!sched_setaffinity(tid, sizeof set, &set)) __atomic_store_n(&t->affinity_applied, narrow, __ATOMIC_RELAXED);
+            /* its cpuset has shrunk, or the processor went offline: the thread runs where it ran. shortcut: the caller is not told, until
+             * somebody knows what Windows says of a processor that is gone */
+            else TT_TRACE("affinity: Linux refuses mask %#llx for thread %d: %s\n", (unsigned long long)m, tid, strerror(errno));
+        }
+        if ((now = thread_mask(t)) == m) return;   /* (else somebody changed it meanwhile, and ours may have been the later call) */
     }
+}
+/* The calling thread takes the processors its new thread (those of the process) or process (all: the process mask goes to it
+ * in its start data) shall start with, for the time of the call: so they are right from the first instruction, whoever starts
+ * it, and whoever sets a mask for it then (a driver, by attribute or right after) has the last word. Bug: the first program
+ * thread that needed the sound, a timer or the thread pool was a pinned one, and Titania's thread for it stayed on its busy
+ * core for good. Without a pinned thread: no system call.
+ * shortcut: another thread that sets this one's or the process's mask during the call can give the new one its old or narrow
+ * set, as before; program threads put that right when they run (apply_pending) */
+tt_process::start_mask::start_mask(bool to_process) : process(to_process)
+{
+    if (__builtin_expect(!__atomic_load_n(&ever_pinned, __ATOMIC_RELAXED), 1)) return;
+    t = tt_thread_has_teb() ? tt_current() : nullptr;
+    const uint64_t want = process ? system_mask() : process_mask();
+    if (t ? !__atomic_load_n(&t->affinity_applied, __ATOMIC_RELAXED) || thread_mask(t) == want : process_mask() == want) return;
+    const int e = errno;
+    cpu_set_t set, own;
+    /* a host thread has the processors of the process; one with others chose them itself (a driver's): left alone */
+    if ((t || (!sched_getaffinity(0, sizeof own, &own) && mask_cpus(process_mask(), &set) && CPU_EQUAL(&own, &set))) &&
+        mask_cpus(want, &set) && !sched_setaffinity(0, sizeof set, &set)) pid = getpid();
+    errno = e;   /* (refused: it starts where the calling thread runs) */
+}
+void tt_process::start_mask::restore()
+{
+    const int e = errno;
+    if (process && getpid() != pid) return;   /* fork's child: it keeps them */
+    if (t) {
+        __atomic_store_n(&t->affinity_applied, true, __ATOMIC_RELAXED);
+        apply_thread(t);
+    } else {
+        cpu_set_t set;
+        for (uint64_t m = process_mask(), now; ; m = now) {
+            if (mask_cpus(m, &set)) sched_setaffinity(0, sizeof set, &set);
+            if ((now = process_mask()) == m) break;
+        }
+    }
+    errno = e;
 }
 void tt_thread_apply_affinity(tt_thread *t) { apply_thread(t); }
 /* The process affinity mask covers every thread of the process: the Linux threads that are not Windows threads
@@ -250,20 +306,18 @@ static void set_affinity(DWORD_PTR m)
     {
         tt::ScopedWrLock wlk(tt_threads_lock);
         set_process_mask(m);
+        had = host_affinity_applied;
         for (tt_thread *t = tt_threads; t; t = t->next) {
             t->affinity = m;
+            if (had) __atomic_store_n(&t->affinity_applied, true, __ATOMIC_RELAXED);   /* (also one that is just starting, with the old set) */
             apply_thread(t);   /* Windows: every thread gets the mask */
             pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
             if (tid > 0) win_tids.push_back(tid);
         }
         uint64_t pm = process_mask();
-        had = host_affinity_applied;
         last = host_set;
         if (pm != system_mask()) {
-            CPU_ZERO(&use);
-            for (unsigned i = 0; i < 64; i++)
-                if (pm >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &use); }
-            if (CPU_COUNT(&use)) { host_affinity_applied = true; host_set = use; do_host = true; }
+            if (mask_cpus(pm, &use)) { __atomic_store_n(&ever_pinned, true, __ATOMIC_RELAXED); host_affinity_applied = true; host_set = use; do_host = true; }
         } else if (had && startup) {
             use = *startup;
             host_affinity_applied = false;
