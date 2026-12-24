@@ -6,6 +6,7 @@
  *       errors    a move that the host refuses gives the Windows error of its reason
  *       inherit   an inherited handle keeps its file busy from CreateProcess on, whatever the parent closes, and no longer
  *                 than the child has it; a program file cannot be deleted or written from CreateProcess on
+ *       undo      who takes a deletion back: two handles, in one and in two processes, as recorded (sweep309 q1440.undo.*)
  *       child ... the other process */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -251,6 +252,83 @@ static void inherit(void)
     CHECK(DeleteFileW(exe), "the program file after its processes have ended");
 }
 
+/* ---- undo. The second handle, here or in the other process */
+enum { OPEN, SET_TRUE, SET_FALSE, EX_0, EX_DELETE, EX_POSIX, PENDING, CLOSE, QUIT };
+struct order { int op; WCHAR path[MAX_PATH]; int r; };
+static BOOL set(HANDLE h, int op)
+{
+    BOOLEAN on = op == SET_TRUE;
+    DWORD ex = op == EX_DELETE ? 1 : op == EX_POSIX ? 3 : 0;
+    return op <= SET_FALSE ? SetFileInformationByHandle(h, FileDispositionInfo, &on, sizeof on)
+                           : SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21 /* FileDispositionInfoEx */, &ex, sizeof ex);
+}
+static void perform(struct order *o)
+{
+    static HANDLE h;
+    FILE_STANDARD_INFO si = { 0 };
+    if (o->op == OPEN) o->r = (h = CreateFileW(o->path, GENERIC_READ | DELETE, 7, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE;
+    else if (o->op == PENDING) o->r = GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) ? si.DeletePending : -1;
+    else o->r = o->op == CLOSE ? CloseHandle(h) : set(h, o->op);
+}
+static struct order *g_order;
+static HANDLE g_up, g_go, g_other;   /* g_other NULL: this process does it */
+static int second(int op)
+{
+    g_order->op = op;
+    if (!g_other) perform(g_order);
+    else { SetEvent(g_go); if (op != QUIT) CHECK(came(g_up, g_other), "the other process"); }
+    return g_order->r;
+}
+static int there(const WCHAR *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+static HANDLE first_of_two(const WCHAR *p, int del)   /* the second handle is open too then */
+{
+    HANDLE h = CreateFileW(p, GENERIC_READ | GENERIC_WRITE | DELETE, 7, NULL, CREATE_ALWAYS, del ? 0 : FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "%ls", p);
+    wcscpy(g_order->path, p);
+    CHECK(second(OPEN), "%ls again", p);
+    if (del) CHECK(set(h, del), "deletion %d", del);
+    return h;
+}
+static void undo(void)
+{
+    static const int del[4] = { SET_TRUE, EX_DELETE, EX_POSIX, 0 /* FILE_FLAG_DELETE_ON_CLOSE */ };
+    static const char *const then[6] = { "nothing", "second FALSE", "second Ex 0", "first FALSE", "first Ex 0", "second Ex DELETE then FALSE" };
+    WCHAR p[MAX_PATH], args[64], n[32];
+    HANDLE m, h;
+    g_up = event(L"up"); g_go = event(L"go");
+    swprintf(n, 32, L"tt_fshare_%lu", GetCurrentProcessId());
+    m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof *g_order, n);
+    g_order = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
+    swprintf(args, 64, L"orders %lu", GetCurrentProcessId());
+    for (int two = 0; two < 2; two++) {
+        if (two) g_other = start(g_self, args, FALSE, 0);
+        for (int i = 0; i < 4; i++) for (int k = 0; k < 6; k++) for (int c = 0; c < 2; c++) {
+            swprintf(n, 32, L"u%d%d%d%d", two, i, k, c);
+            h = first_of_two(in_dir(p, n), del[i]);
+            CHECK(k == 0 || (k == 1 ? second(SET_FALSE) : k == 2 ? second(EX_0) : k == 3 ? set(h, SET_FALSE) : k == 4 ? set(h, EX_0)
+                             : second(EX_DELETE) && second(SET_FALSE)), "%ls: %s", n, then[k]);
+            const int goes = i < 3 && !k, one = i < 3 ? !goes : c, both = i < 3 && !goes;   /* DELETE_ON_CLOSE cannot be taken back */
+            const int pending = second(PENDING), e = (int)try_open(p, GENERIC_READ, 7);
+            if (c) second(CLOSE); else CloseHandle(h);
+            const int after_one = there(p);
+            if (c) CloseHandle(h); else second(CLOSE);
+            CHECK(pending == goes && e == (goes ? 5 : 0) && after_one == one && there(p) == both,
+                  "%s, deletion %d, then %s, the %s closes first: DeletePending %d, a new open %d, there %d and %d; not %d, %d, %d and %d", two ? "two processes" : "one process",
+                  i, then[k], c ? "second" : "first", pending, e, after_one, there(p), goes, goes ? 5 : 0, one, both);
+        }
+        /* the state is the file's: what was taken back does not come again with a later deletion, nor after the first handle is gone
+         * (no recording for these orders; they follow from the rows above) */
+        h = first_of_two(in_dir(p, two ? L"later1" : L"later0"), EX_POSIX);
+        CHECK(second(SET_FALSE) && second(SET_TRUE) && CloseHandle(h) && second(SET_FALSE) && second(CLOSE), "POSIX, FALSE, TRUE, the first closes, FALSE: %lu", GetLastError());
+        CHECK(there(p), "%d: POSIX, FALSE, TRUE, the first closes, FALSE: the file is gone", two);
+        h = first_of_two(in_dir(p, two ? L"closed1" : L"closed0"), 0);
+        CHECK(CloseHandle(h) && second(SET_FALSE) && second(CLOSE), "DELETE_ON_CLOSE closed, FALSE: %lu", GetLastError());
+        CHECK(there(p), "%d: DELETE_ON_CLOSE closed, FALSE: the file is gone", two);
+    }
+    second(QUIT);
+    ends(g_other, 0);
+}
+
 static int child(int argc, WCHAR **argv)
 {
     if (argc < 4) return 0;
@@ -265,6 +343,18 @@ static int child(int argc, WCHAR **argv)
     if (!wcscmp(argv[2], L"wait")) {
         SetEvent(up);
         return WaitForSingleObject(go, 20000) ? 51 : 0;
+    }
+    if (!wcscmp(argv[2], L"orders")) {
+        WCHAR n[32];
+        swprintf(n, 32, L"tt_fshare_%ls", argv[3]);
+        struct order *o = MapViewOfFile(OpenFileMappingW(FILE_MAP_WRITE, FALSE, n), FILE_MAP_WRITE, 0, 0, 0);
+        while (o) {
+            if (WaitForSingleObject(go, 20000)) return 57;
+            if (o->op == QUIT) return 0;
+            perform(o);
+            SetEvent(up);
+        }
+        return 58;
     }
     if (!wcscmp(argv[2], L"modes")) {
         for (int i = 0; i <= 64; i++) {
@@ -291,7 +381,7 @@ int wmain(int argc, WCHAR **argv)
     WCHAR t[MAX_PATH], p[MAX_PATH];
     GetModuleFileNameW(NULL, g_self, MAX_PATH);
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
-    static const struct { const WCHAR *name; void (*run)(void); } PARTS[] = { { L"calls", calls }, { L"rules", rules }, { L"errors", errors }, { L"inherit", inherit } };
+    static const struct { const WCHAR *name; void (*run)(void); } PARTS[] = { { L"calls", calls }, { L"rules", rules }, { L"errors", errors }, { L"inherit", inherit }, { L"undo", undo } };
     GetTempPathW(MAX_PATH, t);
     swprintf(g_dir, MAX_PATH, L"%lstt_fshare_%lu", t, GetCurrentProcessId());
     if (!CreateDirectoryW(g_dir, NULL)) return 2;
