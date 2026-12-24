@@ -11400,3 +11400,4 @@ tests/count_instructions.py     ^test_start_cost_1440 (early|cost)\b
 src/crypto.cpp                  ^test_start_cost_1440 cost\b
 src/fingerprint.cpp             ^test_start_cost_1440 cost\b
 src/registry.cpp                ^test_start_cost_1440 cost\b
+src/process_suspend.cpp         ^test_start_cost_1440 cost\b

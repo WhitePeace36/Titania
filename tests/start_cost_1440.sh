@@ -49,7 +49,7 @@ cost)
     done
     sleep 0.12; "$R" $P >/dev/null 2>&1   # (the comparison of the system32 files is over: start_files_1440.sh)
     export COUNT_NO_CHILDREN=1
-    max=116500000; [ $all = 1 ] && max=78500000   # (before 124.8 and 85.0 million)
+    max=113000000; [ $all = 1 ] && max=75000000   # (now 110.9 and 73.1, before 124.8 and 85.0 million)
     most "a warm start" $max "$R" $P ;;
 *) exit 1 ;;
 esac
