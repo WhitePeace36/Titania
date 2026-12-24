@@ -2354,7 +2354,7 @@ static int fclose_nolock(void *fp, bool keep_reserved)
     int flag = f.flag();
     char *tmpname = f.tmpfname();
     f.tmpfname() = nullptr;
-    int flushed = f.flag() & f.fl_wrt() ? tt__fflush_nolock(fp) : 0;   /* (bug: a full disk that showed up here only was a success) */
+    int flushed = f.flag() & f.fl_wrt() ? flush_buffer(f) : 0;   /* no commit, as the UCRT (bug: a full disk that showed up here only was a success) */
     if (f.flag() & f.fl_mybuf()) free(f.base());
     f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be used (no buffer) and closed again */
     f.ptr() = f.base() = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */

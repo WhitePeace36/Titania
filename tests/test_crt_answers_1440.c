@@ -68,6 +68,31 @@ static void test_disk(void)
     }
 }
 
+/* fclose of a stream opened with "c" writes, but does not commit: a reader that leaves with the text unread is no error of it */
+static DWORD WINAPI leaving_reader(void *pipe)
+{
+    DWORD there = 0;
+    while (PeekNamedPipe(pipe, NULL, 0, NULL, &there, NULL) && !there) Sleep(1);
+    return CloseHandle(pipe) && there;
+}
+static void test_commit(void)
+{
+    for (int d = 0; d < 2; d++) {
+        int (__cdecl *fd_of)(intptr_t, int) = SYM(d, "_open_osfhandle"), (__cdecl *puts_)(const char *, FILE *) = SYM(d, "fputs"), (__cdecl *close_)(FILE *) = SYM(d, "fclose");
+        FILE *(__cdecl *fdopen_)(int, const char *) = SYM(d, "_fdopen"); HANDLE r, w, t; DWORD left = 0;
+        char name[64];
+        sprintf(name, "\\\\.\\pipe\\crt_answers_%lu_%d", GetCurrentProcessId(), d);
+        w = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, 0, 1, 4096, 4096, 0, NULL);
+        r = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(w != INVALID_HANDLE_VALUE && r != INVALID_HANDLE_VALUE, "a named pipe");
+        FILE *f = fdopen_(fd_of((intptr_t)w, 0), "wbc");
+        CHECK(f && puts_("x", f) >= 0 && (t = CreateThread(NULL, 0, leaving_reader, r, 0, NULL)), "%s: a stream on a pipe", dll_name[d]);
+        int closed = close_(f);
+        WaitForSingleObject(t, 3000); GetExitCodeThread(t, &left); CloseHandle(t);
+        CHECK(!closed && left == 1, "%s: fclose of a \"c\" stream whose reader left: %d, %lu", dll_name[d], closed, left);
+    }
+}
+
 /* ================================================================== Ctrl+C and Ctrl+Break */
 static HANDLE event_came;
 static volatile LONG base_calls, crt_calls, crt_sig;
@@ -137,12 +162,14 @@ static void test_collate(void)
 }
 
 /* ================================================================== numbers */
-static void set_modes(int m)                             /* 0 to 3: nearest, down, up, cut */
+static void set_words(int x87, int sse)                  /* 0 to 3: nearest, down, up, cut */
 {
     unsigned short w; unsigned c;
-    __asm__ volatile("fnstcw %0" : "=m"(w)); w = (unsigned short)((w & ~0xC00) | m << 10); __asm__ volatile("fldcw %0" : : "m"(w));
-    __asm__ volatile("stmxcsr %0" : "=m"(c)); c = (c & ~0x6000u) | (unsigned)m << 13; __asm__ volatile("ldmxcsr %0" : : "m"(c));
+    __asm__ volatile("fnstcw %0" : "=m"(w)); w = (unsigned short)((w & ~0xC00) | x87 << 10); __asm__ volatile("fldcw %0" : : "m"(w));
+    __asm__ volatile("stmxcsr %0" : "=m"(c)); c = (c & ~0x6000u) | (unsigned)sse << 13; __asm__ volatile("ldmxcsr %0" : : "m"(c));
 }
+static void set_modes(int m) { set_words(m, m); }
+static void set_recorded(int m) { set_words(sizeof(void *) == 8 ? 0 : m, m); }   /* what _controlfp sets: MXCSR alone in a 64-bit program, both in a 32-bit one */
 static int (__cdecl *vsprintf_u)(uint64_t, char *, size_t, const char *, void *, va_list);
 static int print_u(uint64_t o, char *b, const char *f, ...) { va_list a; va_start(a, f); int r = vsprintf_u(o, b, 64, f, NULL, a); va_end(a); return r; }
 static void test_text_of_numbers(void)
@@ -201,7 +228,7 @@ static void test_text_of_numbers(void)
         if (set_invalid) set_invalid(was);
     }
 }
-/* round.<dll>._atodbl_and_others.* */
+/* round.<dll>._atodbl_and_others.*, the mode set with _controlfp */
 static void test_atodbl(void)
 {
     static const struct { const char *text; uint64_t v[4]; uint32_t f[4]; uint64_t ld; WORD exp; int over; } num[] = {
@@ -214,7 +241,7 @@ static void test_atodbl(void)
         int (__cdecl *to)(double *, const char *) = SYM(d, "_atodbl"), (__cdecl *tof)(float *, const char *) = SYM(d, "_atoflt"), (__cdecl *told)(void *, const char *) = SYM(d, "_atoldbl"),
             (__cdecl *str)(void *, const char **, const char *, int) = SYM(d, "__STRINGTOLD");
         double v = -1; float f = -1; struct { uint64_t m; WORD e; } ld = { 0, 0 }, ls = { 0, 0 }; const char *end;
-        set_modes(m);
+        set_recorded(m);
         int r = to(&v, num[i].text), rf = !d ? tof(&f, num[i].text) : 0, rl = told(&ld, num[i].text);
         if (d) str(&ls, &end, num[i].text, 0);
         set_modes(0);
@@ -317,6 +344,7 @@ int main(void)
     if (!dll[0] || !dll[1]) { printf("FAIL: no C runtime\n"); return 1; }
     setvbuf(stdout, NULL, _IONBF, 0);
     test_disk();
+    test_commit();
     test_signal();
     test_collate();
     test_atodbl();

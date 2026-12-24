@@ -53,7 +53,7 @@ struct __attribute__((unused)) X87ReadRounding {
 #endif
         return sse;
     }
-    /* ucrtbase.dll's _atodbl: as recorded where the words agree (sweep280); where they do not, which is not
+    /* ucrtbase.dll's _atodbl: as recorded (sweep280) where _controlfp has set the mode; for other pairs of words, which are not
      * recorded, what the host's strtod does: in a 64-bit program MXCSR's mode if that is not "nearest", else the x87 word's */
     static unsigned host()
     {
@@ -61,6 +61,17 @@ struct __attribute__((unused)) X87ReadRounding {
         if (unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13) return sse;
 #endif
         return word();
+    }
+    /* msvcrt.dll's _atodbl, _atoldbl, __STRINGTOLD and ucrtbase.dll's _atoldbl: nearest where recorded (sweep280, set by _controlfp:
+     * MXCSR alone in a 64-bit program, both words alike in a 32-bit one), host()'s for every other pair of words */
+    static unsigned unmoved()
+    {
+        unsigned x87 = word();
+#ifdef __x86_64__
+        return x87 ? host() : 0;
+#else
+        return x87 == (_mm_getcsr() & _MM_ROUND_MASK) >> 13 ? 0 : x87;
+#endif
     }
     X87ReadRounding(unsigned mode)
     {

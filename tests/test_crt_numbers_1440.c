@@ -723,21 +723,23 @@ static void check_read_modes(void)
         for (int k = 0; k < 6; k++) CHECK(bits(v[k]) == num[i].v[in], "%s, rounding mode %d (%d): reader %d of %s: %016llx, expected %016llx", dll_name[d], m, how, k, t, (unsigned long long)bits(v[k]), (unsigned long long)num[i].v[in]);
         for (int k = 0; k < 4; k++) { int w4 = k < 2 ? in_ucrt : in; CHECK(bitsf(f[k]) == num[i].f[w4], "%s, rounding mode %d (%d): float reader %d of %s: %08x, expected %08x", dll_name[d], m, how, k, t, bitsf(f[k]), num[i].f[w4]); }   /* (strtof is ucrtbase's) */
     }
-    /* msvcrt.dll's _atodbl, _atoldbl and __STRINGTOLD never follow the mode, ucrtbase.dll's _atodbl and _atoflt do, its _atoldbl does
-     * not (sweep280 round.<dll>._atodbl_and_others.*, the two words alike). Words that differ are not recorded, as Titania always had
-     * it: MXCSR in a 64-bit program if that is not set to nearest, else the x87 word; _atoflt MXCSR */
-    static const uint64_t wide[3] = { 0xCCCCCCCCCCCCCCCDull, 0x999999999999999Aull, 0xCCCCCCCCCCCCCCCDull };
+    /* msvcrt.dll's _atodbl, _atoldbl and __STRINGTOLD and ucrtbase.dll's _atoldbl do not follow the mode that _controlfp sets (never:
+     * MXCSR alone in a 64-bit program, both words alike in a 32-bit one), ucrtbase.dll's _atodbl and _atoflt do (sweep280
+     * round.<dll>._atodbl_and_others.*). Every other pair is not recorded, as Titania always had it: MXCSR in a 64-bit program if that
+     * is not set to nearest, else the x87 word; _atoflt MXCSR */
+    static const uint64_t wide[3][4] = { { 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCCull, 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCCull },
+        { 0x999999999999999Aull, 0x9999999999999999ull, 0x999999999999999Aull, 0x9999999999999999ull }, { 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCDull, 0xCCCCCCCCCCCCCCCCull, 0xCCCCCCCCCCCCCCCCull } };
     for (int d = 0; d < 2; d++) for (int i = 0; i < 3; i++) for (int x87 = 0; x87 < 4; x87++) for (int sse = 0; sse < 4; sse++) {
-        int m = sizeof(void *) == 8 && sse ? sse : x87;
+        int m = sizeof(void *) == 8 && sse ? sse : x87, never = (sizeof(void *) == 8 ? !x87 : x87 == sse) ? 0 : m;
         int (__cdecl *ato[4])(void *, const char *, void *) = { SYM(d, "_atodbl"), SYM(d, "_atodbl_l"), SYM(d, "_atoflt"), SYM(d, "_atoflt_l") };
         int (__cdecl *ld)(void *, const char *) = SYM(d, "_atoldbl"), (__cdecl *str)(void *, char **, const char *, int) = SYM(d, "__STRINGTOLD");
         uint64_t v[4] = { 0 }, x[2][2] = { { 0 } }; char *end;
-        for (int k = 0; k < 4; k++) if (ato[k]) { set_words(x87, sse); ato[k](&v[k], num[i].text, NULL); set_words(0, 0); uint64_t w = k < 2 ? num[i].v[d ? 0 : m] : num[i].f[sse]; CHECK(v[k] == w, "%s, rounding modes %d and %d: %s of %s: %016llx, expected %016llx", dll_name[d], x87, sse, k < 2 ? "_atodbl" : "_atoflt", num[i].text, (unsigned long long)v[k], (unsigned long long)w); }
+        for (int k = 0; k < 4; k++) if (ato[k]) { set_words(x87, sse); ato[k](&v[k], num[i].text, NULL); set_words(0, 0); uint64_t w = k < 2 ? num[i].v[d ? never : m] : num[i].f[sse]; CHECK(v[k] == w, "%s, rounding modes %d and %d: %s of %s: %016llx, expected %016llx", dll_name[d], x87, sse, k < 2 ? "_atodbl" : "_atoflt", num[i].text, (unsigned long long)v[k], (unsigned long long)w); }
         set_words(x87, sse);
         if (ld) ld(x[0], num[i].text);
         if (str) str(x[1], &end, num[i].text, 0);
         set_words(0, 0);
-        CHECK((!ld || x[0][0] == wide[i]) && (!str || x[1][0] == wide[i]), "%s, rounding modes %d and %d: _atoldbl of %s: %016llx, __STRINGTOLD %016llx", dll_name[d], x87, sse, num[i].text, (unsigned long long)x[0][0], (unsigned long long)x[1][0]);
+        CHECK((!ld || x[0][0] == wide[i][never]) && (!str || x[1][0] == wide[i][never]), "%s, rounding modes %d and %d: _atoldbl of %s: %016llx, __STRINGTOLD %016llx", dll_name[d], x87, sse, num[i].text, (unsigned long long)x[0][0], (unsigned long long)x[1][0]);
     }
     /* _gcvt, _ecvt and _fcvt never follow it, and a tie goes away from zero (the same rows) */
     static const struct { double v; int digits; const char *gcvt, *ecvt, *fcvt; int point_e, point_f; } tie[] = {
