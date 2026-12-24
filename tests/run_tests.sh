@@ -4918,6 +4918,15 @@ run "test_loader_2_1440 cost (LOAD-5: start and end of a thread cost the same fo
         [ $n -lt $([ -n "$w" ] && echo 900 || echo 1800) ] || exit 1
     done
     echo "LOADER 2 COUNTED"'
+run "test_sound_back_1440 late (streams opened before there is a sink go on, heard, on the sink that comes, also by the ID of the stand-in endpoint, which goes)" "SOUND BACK late OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 TITANIA_TEST_AUDIO_MOCK_LATE=1 TITANIA_STRICT=1 ../titania test_sound_back_1440.exe late
+run "test_sound_back_1440 refused (a server that refuses the stream is asked again after 1 s, 2 s, 4 s, or when the sinks change: the stream goes on without it)" "SOUND BACK refused OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 TITANIA_TEST_AUDIO_MOCK_LATE=1 TITANIA_STRICT=1 ../titania test_sound_back_1440.exe refused
+run "test_sound_back_1440 mic (the only microphone goes: back within 3 s the stream goes on, after that the event and AUDCLNT_E_DEVICE_INVALIDATED)" "SOUND BACK mic OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 TITANIA_TEST_AUDIO_MOCK_MIC=1 TITANIA_STRICT=1 ../titania test_sound_back_1440.exe mic
+run "test_sound_back_1440 sink (the only sink goes: back within 3 s the stream goes on, after that it is lost)" "SOUND BACK sink OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 TITANIA_STRICT=1 ../titania test_sound_back_1440.exe sink
+run "test_sound_back_1440 default (the default sink goes: one OnDefaultDeviceChanged, with the endpoint the server names)" "SOUND BACK default OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 TITANIA_STRICT=1 ../titania test_sound_back_1440.exe default
+run "test_sound_back_1440 thread (no thread for a stream or for the callbacks: E_OUTOFMEMORY)" "SOUND BACK thread OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 TITANIA_STRICT=1 ../titania test_sound_back_1440.exe thread
+if command -v pipewire >/dev/null && command -v pw-cli >/dev/null; then
+    run "test_sound_back_1440 server (a PipeWire server that starts after the program, ends and starts again: devices, events and streams come without a call of the program)" "SOUND BACK server OK" sh ../../tests/test_sound_back_1440.sh ../titania
+else skip "test_sound_back_1440 server" "pipewire or pw-cli missing"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

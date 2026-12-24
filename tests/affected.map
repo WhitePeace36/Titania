@@ -10651,3 +10651,8 @@ src/loader*.cpp                ^test_loader_2_1440\b
 src/loader_internal.h          ^test_loader_2_1440\b
 include/module_lookup.h        ^test_loader_2_1440 names\b
 tests/test_loader_2_*          ^test_loader_2_1440\b
+src/audio.cpp                  ^test_sound_back_1440\b
+src/audio_be.h                 ^test_sound_back_1440\b
+src/audio_pw.cpp               ^test_sound_back_1440 server\b
+tests/test_sound_back_1440.c   ^test_sound_back_1440\b
+tests/test_sound_back_1440.sh  ^test_sound_back_1440 server\b
