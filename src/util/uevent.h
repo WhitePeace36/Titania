@@ -17,20 +17,20 @@ static inline int tt_uevent_open()
     if (fd >= 0 && bind(fd, (struct sockaddr *)&nl, sizeof nl) < 0) { close(fd); fd = -1; }
     return fd;
 }
-/* takes the events that are there; true: one was of a subsystem of the list ("SUBSYSTEM=usb"), or some were lost. After an error the
- * socket is closed and *fd is -1 */
-static inline bool tt_uevent_read(int *fd, std::initializer_list<const char *> subsystems)
+/* takes the events that are there. Bit i: one was of name i of the list ("SUBSYSTEM=usb"); every bit when some were lost. After an
+ * error the socket is closed and *fd is -1 */
+static inline unsigned tt_uevent_read(int *fd, std::initializer_list<const char *> subsystems)
 {
-    bool hit = false;
+    unsigned hit = 0;
     char buf[4096];
     for (;;) {
         ssize_t n = recv(*fd, buf, sizeof buf - 1, MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno == ENOBUFS) { hit = true; continue; }
+        if (n < 0 && errno == ENOBUFS) { hit = ~0u; continue; }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return hit;
         if (n <= 0) { close(*fd); *fd = -1; return hit; }
         buf[n] = 0;
         for (const char *kv = buf; kv < buf + n; kv += strlen(kv) + 1)
-            for (const char *s : subsystems) hit |= !strcmp(kv, s);
+            for (size_t i = 0; i < subsystems.size(); i++) if (!strcmp(kv, subsystems.begin()[i])) hit |= 1u << i;
     }
 }

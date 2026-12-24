@@ -5,6 +5,9 @@
  *   late    HPL-7: a request made while there is no portal is made when one comes, and again when the portal was restarted
  *   demand  HPL-7: the portal is started by the bus for the first request
  *   sleep   WAIT-3: the events of logind's PrepareForSleep for windows and callbacks; the PC waits for them
+ *   itself  PWS-3: callbacks that end their own registration before that has returned
+ *   nobus   PWS-2: the system bus goes: nothing waits for the sleep of the PC any more, and a later registration connects again
+ *   suspended  PWS-4: a thread suspended while it reads the batteries holds nobody else up
  *   slow    WAIT-3: for a callback that takes too long the PC waits 2 s
  *   supply  HPL-6: mains and battery level, told when they change; W19-164: callbacks get the present value soon after the
  *           registration (recorded on Windows 11 10.0.26100, sweep363 q1440.power.*); CPU2-13: SystemBatteryState */
@@ -55,41 +58,56 @@ static BOOL until_logged(const char *what, int n, DWORD ms)
     for (ULONGLONG t0 = GetTickCount64(); logged(what, NULL) < n; pump(5)) if (GetTickCount64() - t0 > ms) return FALSE;
     return TRUE;
 }
-static BOOL thread_named(const char *name)
+static int thread_named(const char *name)   /* its id; 0: none */
 {
     WIN32_FIND_DATAA fd;
-    BOOL found = FALSE;
+    int found = 0;
     HANDLE h = FindFirstFileA("Z:\\proc\\self\\task\\*", &fd);
     CHECK(h != INVALID_HANDLE_VALUE, "no list of threads");
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    if (h == INVALID_HANDLE_VALUE) return 0;
     do {
         char path[128], comm[32] = "";
         snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%.32s\\comm", fd.cFileName);
         FILE *f = fopen(path, "r");
-        if (f) { if (fgets(comm, sizeof comm, f)) { comm[strcspn(comm, "\n")] = 0; found |= !strcmp(comm, name); } fclose(f); }
+        if (f) { if (fgets(comm, sizeof comm, f)) { comm[strcspn(comm, "\n")] = 0; if (!strcmp(comm, name)) found = atoi(fd.cFileName); } fclose(f); }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     return found;
 }
 
+static char thread_state(int tid)   /* R, S, D ...; 0: it is gone */
+{
+    char path[64], line[256], *e = NULL;
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%d\\stat", tid);
+    FILE *f = fopen(path, "r");
+    if (f) { if (fgets(line, sizeof line, f)) e = strrchr(line, ')'); fclose(f); }
+    return e ? e[2] : 0;
+}
+
 /* ---- idle, late, demand */
 static void idle(void)
 {
-    int flags = 0, calls = 0;
-    ULONGLONG end;
-    for (end = GetTickCount64() + 1200; GetTickCount64() < end; Sleep(10), calls++)
+    int flags = 0, calls = 0, looks = 0, waits = 0;
+    char state;
+    ULONGLONG end, last = 0;
+    for (end = GetTickCount64() + 1200; GetTickCount64() < end; Sleep(10), calls++) {
+        last = GetTickCount64();
         CHECK(SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) == ES_CONTINUOUS, "call %d", calls);
-    end = GetTickCount64();
+    }
     CHECK(logged("INHIBIT", &flags) == 1 && flags == 12, "%d requests for %d calls, flags %d", logged("INHIBIT", NULL), calls, flags);
     CHECK(logged("CLOSE", NULL) == 0, "given back while the program goes on calling");
-    CHECK(until_logged("CLOSE", 1, 3000), "never given back");
-    end = GetTickCount64() - end;
-    CHECK(end >= 450 && end <= 1500, "a minute is %llu00 ms", end);
-    /* the portal hears it from another thread than the one that ends here: one that stayed would sleep 600 ms or for ever */
-    for (end = GetTickCount64(); thread_named("tt-idle-hold") && GetTickCount64() - end < 300; ) Sleep(1);
-    end = GetTickCount64() - end;
-    printf("the thread was gone after %llu ms\n", end);
-    CHECK(end < 300, "a thread stays behind");
+    const int hold = thread_named("tt-idle-hold");
+    CHECK(hold, "nobody holds");
+    while (GetTickCount64() - last < 450) pump(5);
+    while (logged("CLOSE", NULL) < 1 && GetTickCount64() - last < 3000) {}
+    end = GetTickCount64() - last;
+    CHECK(logged("CLOSE", NULL) == 1, "never given back");
+    CHECK(end >= 500 && end <= 1500, "a minute is %llu00 ms", end);   /* (the last calls of a sixth of a minute renew nothing) */
+    /* the thread that gave it back does not wait for anything any more: it runs until it is gone */
+    end = GetTickCount64();
+    do { state = thread_state(hold); looks++; waits += state == 'S' || state == 'D'; } while (state && GetTickCount64() - end < 300);
+    CHECK(!waits, "the thread waits after the end: %d of %d looks", waits, looks);
+    CHECK(!state && !thread_named("tt-idle-hold"), "a thread stays behind: %c", state);
     CHECK(SetThreadExecutionState(ES_CONTINUOUS) == ES_CONTINUOUS, "the state was changed");
     CHECK(logged("INHIBIT", NULL) == 1, "asked again");
     CHECK(SetThreadExecutionState(ES_DISPLAY_REQUIRED) == ES_CONTINUOUS, "display");
@@ -239,7 +257,8 @@ static void slow(void)
     callback_ms = 2300;
     tell("sleep");
     CHECK(until_heard(&top, 1, 1000) && top.type[0] == PBT_APMSUSPEND, SHOW(top));
-    CHECK(until_logged("UNLOCK", 1, 3000) && logged("UNLOCK", &ms) == 1 && ms >= 1800 && ms <= 2250, "the PC waited %d ms", ms);
+    CHECK(until_logged("UNLOCK", 1, 3000) && cb_user.n == 0, "the PC waited for the callback: %ld", cb_user.n);
+    CHECK(logged("UNLOCK", &ms) == 1 && ms >= 2000, "the PC waited %d ms", ms);
     tell("wake");
     callback_ms = 200;
     CHECK(until_heard(&cb_user, 1, 1500), SHOW(cb_user));
@@ -255,11 +274,57 @@ static void slow(void)
     CHECK(cb_user.n == 2 && !cb_powr.n, "told after the unregistration: %ld %ld", cb_user.n, cb_powr.n);
     DestroyWindow(w); DestroyWindow(o);
 }
-
 DEFINE_GUID(g_display, 0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
 DEFINE_GUID(g_ac, 0x5d3e9a59, 0xe9d5, 0x4b00, 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48);
 DEFINE_GUID(g_level, 0xa7ad8041, 0xb45a, 0x4cae, 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1);
 DEFINE_GUID(g_unknown, 0x12345678, 0x1234, 0x1234, 1, 2, 3, 4, 5, 6, 7, 8);
+/* PWS-3: callbacks that come before their registration has returned and end it themselves */
+enum { SELVES = 8 };
+static struct self { struct heard h; HANDLE volatile handle; DWORD ended; } selves[SELVES];
+static DWORD (WINAPI *reg_setting)(const GUID *, DWORD, HANDLE, HANDLE *);
+static ULONG CALLBACK called_self(void *ctx, ULONG type, void *setting)
+{
+    struct self *s = ctx;
+    if (!s->h.n) s->ended = unreg(s->handle);
+    return called(&s->h, type, setting);
+}
+static DWORD WINAPI register_self(void *arg)
+{
+    subscribe_t s = { called_self, arg };
+    return reg_setting(&g_ac, DEVICE_NOTIFY_CALLBACK, &s, (HANDLE *)&((struct self *)arg)->handle);
+}
+static void itself(void)
+{
+    int early = 0;
+    HMODULE powr = LoadLibraryA("powrprof.dll");
+    reg_setting = (DWORD (WINAPI *)(const GUID *, DWORD, HANDLE, HANDLE *))GetProcAddress(powr, "PowerSettingRegisterNotification");
+    unreg = (unreg_t)GetProcAddress(powr, "PowerSettingUnregisterNotification");
+    subscribe_t a = { called, &cb_ac };
+    HANDLE ha = NULL;
+    CHECK(reg_setting(&g_ac, DEVICE_NOTIFY_CALLBACK, &a, &ha) == ERROR_SUCCESS && until_heard(&cb_ac, 1, 1000), "PowerSettingRegisterNotification");
+    for (int i = 0; i < SELVES; i++) {
+        struct self *s = &selves[i];
+        DWORD code = 99;
+        s->ended = 99;
+        HANDLE t = CreateThread(NULL, 0, register_self, s, 0, NULL);
+        for (ULONGLONG t0 = GetTickCount64(); !s->handle && GetTickCount64() - t0 < 1000; ) {}
+        SuspendThread(t);   /* somewhere behind the handle: mostly where the teller was started */
+        until_heard(&s->h, 1, 40);
+        early += s->h.n && WaitForSingleObject(t, 0);
+        ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 1000) == 0 && GetExitCodeThread(t, &code) && code == ERROR_SUCCESS, "the registration: %lu", code);
+        CloseHandle(t);
+        CHECK(until_heard(&s->h, 1, 1000), "%d: no first value", i);
+    }
+    printf("%d of %d came before the return\n", early, SELVES);
+    tell("supply 0 42 Discharging 21000000 12000000");
+    CHECK(until_heard(&cb_ac, 2, 1500) && cb_ac.value[1] == 1, "mains: %ld, %ld", cb_ac.n, cb_ac.value[1]);
+    pump(50);
+    for (int i = 0; i < SELVES; i++) {
+        CHECK(selves[i].ended == ERROR_SUCCESS && selves[i].h.n == 1, "%d: ended with %lu, called %ld times", i, selves[i].ended, selves[i].h.n);
+        CHECK(unreg(selves[i].handle) != ERROR_SUCCESS, "%d: ended twice", i);
+    }
+}
 static void supply(void)
 {
     typedef DWORD (WINAPI *reg_t)(const GUID *, DWORD, HANDLE, HANDLE *);
@@ -299,13 +364,60 @@ static void supply(void)
     CHECK(until_heard(&cb_level, 3, 1000) && cb_level.value[2] == 41, "level: %ld, %ld", cb_level.n, cb_level.value[2]);
     pump(50);
     CHECK(cb_ac.n == 2 && top.n == 1 && only.n == 5 && cb_display.n == 1 && !cb_unknown.n, "told without a change: %ld %ld %ld %ld %ld", cb_ac.n, top.n, only.n, cb_display.n, cb_unknown.n);
+    /* PWS-9: a battery that counts in uAh and knows only its present voltage, or none */
+    tell("charge 10000000");
+    CHECK(until_logged("CHARGE", 1, 1000) && info(5, NULL, 0, &b, sizeof b) == 0 && b.MaxCapacity == 50000 && b.RemainingCapacity == 20000, "uAh: %lu of %lu mWh", b.RemainingCapacity, b.MaxCapacity);
+    tell("charge");
+    CHECK(until_logged("CHARGE", 2, 1000) && info(5, NULL, 0, &b, sizeof b) == 0 && b.MaxCapacity == 5000 && b.RemainingCapacity == 2000, "no voltage: %lu of %lu", b.RemainingCapacity, b.MaxCapacity);
     CHECK(UnregisterPowerSettingNotification(hl) && UnregisterPowerSettingNotification(hd) && UnregisterPowerSettingNotification(wa) && UnregisterPowerSettingNotification(wl), "unregister");
     DestroyWindow(w); DestroyWindow(o);
+}
+/* PWS-2: the system bus goes while the thread stays for the mains */
+static void nobus(void)
+{
+    w = window(NULL, &top); o = window(HWND_MESSAGE, &only);
+    CHECK(RegisterPowerSettingNotification(w, &g_ac, DEVICE_NOTIFY_WINDOW_HANDLE) != NULL, "RegisterPowerSettingNotification");
+    CHECK(until_logged("LOCK", 1, 1500), "logind is not asked to wait");
+    tell("nobus");
+    CHECK(until_logged("UNLOCK", 1, 1000), "the lock is held without a bus: every sleep waits for it");
+    CHECK(thread_named("tt-wts"), "nobody listens to the mains any more");
+    tell("bus");
+    CHECK(until_logged("BUS", 2, 3000), "tests/fake_power.py: no bus");
+    CHECK(RegisterSuspendResumeNotification(o, DEVICE_NOTIFY_WINDOW_HANDLE) != NULL, "RegisterSuspendResumeNotification");
+    CHECK(until_logged("LOCK", 2, 1500), "a later registration does not connect");
+    tell("sleep");
+    CHECK(until_heard(&only, 1, 1000) && only.type[0] == PBT_APMSUSPEND, SHOW(only));
+    CHECK(until_logged("UNLOCK", 2, 1000), "the PC does not sleep");
+    DestroyWindow(w); DestroyWindow(o);
+}
+
+/* PWS-4: a thread that is suspended while it reads the batteries (the file of the mains is a pipe) holds nobody else up */
+static LONG (WINAPI *power_info)(int, void *, ULONG, void *, ULONG);
+static DWORD WINAPI read_status(void *arg) { SYSTEM_POWER_STATUS s; return GetSystemPowerStatus(&s); }
+static DWORD WINAPI read_state(void *arg) { SYSTEM_BATTERY_STATE b; return power_info(5, NULL, 0, &b, sizeof b) == 0; }
+static void suspended(void)
+{
+    static const LPTHREAD_START_ROUTINE readers[2] = { read_status, read_state };
+    power_info = (LONG (WINAPI *)(int, void *, ULONG, void *, ULONG))GetProcAddress(LoadLibraryA("powrprof.dll"), "CallNtPowerInformation");
+    for (int i = 0; i < 2; i++) {
+        tell("pipe");
+        CHECK(until_logged("PIPE", i + 1, 1000), "no pipe");
+        HANDLE t = CreateThread(NULL, 0, readers[i], NULL, 0, NULL);
+        CHECK(until_logged("READER", i + 1, 1000), "%d: nobody reads", i);
+        tell("feed 200");
+        CHECK(SuspendThread(t) == 0, "SuspendThread");
+        CHECK(until_logged("FED", i + 1, 1000), "not fed");
+        HANDLE u = CreateThread(NULL, 0, read_state, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(u, 1000) == 0, "%d: SystemBatteryState waits for a suspended thread", i);
+        ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 1000) == 0 && WaitForSingleObject(u, 1000) == 0, "%d: a thread hangs", i);
+        CloseHandle(t); CloseHandle(u);
+    }
 }
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } modes[] = { { "idle", idle }, { "request", request }, { "late", late }, { "demand", demand }, { "sleep", sleeping }, { "slow", slow }, { "supply", supply } };
+    static const struct { const char *name; void (*run)(void); } modes[] = { { "idle", idle }, { "request", request }, { "late", late }, { "demand", demand }, { "sleep", sleeping }, { "slow", slow }, { "itself", itself }, { "supply", supply }, { "nobus", nobus }, { "suspended", suspended } };
     if (argc < 3) return 2;
     log_path = argv[2];
     CHECK(until_logged("READY", 1, 10000), "tests/fake_power.py did not start");

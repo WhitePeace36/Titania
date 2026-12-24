@@ -11046,8 +11046,8 @@ src/proclist.h          ^test_processes_1440\b
 src/power_events.cpp         ^test_power_1440\b
 src/power_events.h           ^test_power_1440\b
 src/kernel32_ext.cpp         ^(test_power_1440|user32 resources)\b
-src/powrprof.cpp             ^test_power_1440 (sleep|slow|supply)\b
-src/session.cpp              ^(test_power_1440 (sleep|slow|supply)|wtsapi)\b
+src/powrprof.cpp             ^test_power_1440 (sleep|slow|supply|itself|suspended)\b
+src/session.cpp              ^(test_power_1440 (sleep|slow|supply|itself|nobus)|wtsapi)\b
 src/portal.cpp               ^test_power_1440 (idle|request|late|demand)\b
 src/ntdll_syscalls_ext.cpp   ^test_power_1440 idle\b
 src/util/uevent.h            ^(test_power_1440 supply|setupapi)\b

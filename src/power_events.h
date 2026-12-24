@@ -10,9 +10,11 @@ struct tt_power_setting { uint8_t guid[16]; DWORD len; BYTE data[16]; };   /* PO
 struct tt_power_subscribe { ULONG (WINAPI *cb)(void *ctx, ULONG type, void *setting); void *ctx; };   /* DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS */
 
 /* A recipient of sleep and wake-up (setting NULL) or of the setting's changes: a window (`slot` stays allocated: posted messages point
- * to it) or a callback, which also gets the setting's present value soon after the return. 0: no memory. The end waits for a
- * callback that is running, 2 s at most: one that waits for the caller would never come back. */
-uint32_t tt_power_listen(const void *setting, HWND hwnd, tt_power_setting *slot, const tt_power_subscribe *sub);
+ * to it) or a callback, which also gets the setting's present value soon after the return. The caller keeps the new id before it
+ * calls tt_power_listen: a callback may come, and end the registration, before that returns. The end waits for a callback that is
+ * running, 2 s at most: one that waits for the caller would never come back. */
+uint32_t tt_power_new_id();
+void tt_power_listen(uint32_t id, const void *setting, HWND hwnd, tt_power_setting *slot, const tt_power_subscribe *sub);
 void tt_power_unlisten(uint32_t id);
 
 /* session.cpp: starts its thread, or lets it be */

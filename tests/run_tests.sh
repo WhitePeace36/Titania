@@ -5228,6 +5228,9 @@ run "test_power_1440 demand (HPL-7: the bus starts the portal for the first requ
 run "test_power_1440 sleep (WAIT-3: PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC and PBT_APMRESUMESUSPEND from a stand-in for logind, to windows and callbacks; the PC waits for them; a program with only a window has no thread for it)" "POWER sleep OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/power.sh ../titania sleep
 run "test_power_1440 slow (WAIT-3: for a callback that takes too long the PC waits 2 s, and the end of a registration waits for its callback)" "POWER slow OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/power.sh ../titania slow
 run "test_power_1440 supply (HPL-6: mains and battery level, told when they change; W19-164: callbacks get the present value soon after the registration, as recorded; CPU2-13: SystemBatteryState)" "POWER supply OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/power.sh ../titania supply
+run "test_power_1440 itself (PWS-3: a callback that comes before its registration has returned may end that registration)" "POWER itself OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/power.sh ../titania itself
+run "test_power_1440 nobus (PWS-2: when the system bus goes nothing holds the sleep of the PC up any more, and a later registration connects again)" "POWER nobus OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/power.sh ../titania nobus
+run "test_power_1440 suspended (PWS-4: a thread that is suspended while it reads the batteries holds no other thread up)" "POWER suspended OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/power.sh ../titania suspended
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

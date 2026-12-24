@@ -847,12 +847,15 @@ static WINAPI LONG tt_LsaUnregisterPolicyChangeNotification(int cls, HANDLE evt)
 #include "power_events.h"
 #include "util/poll_eintr.h"
 #include "util/uevent.h"
+#include <sys/eventfd.h>
 namespace {
 enum { WTS_CONSOLE_CONNECT_ = 1, WTS_CONSOLE_DISCONNECT_ = 2, WTS_SESSION_LOCK_ = 7, WTS_SESSION_UNLOCK_ = 8, WM_WTSSESSION_CHANGE_ = 0x02B1 };
 struct wts_reg { HWND h; int count; };
 std::vector<wts_reg> wts_regs;
 pthread_mutex_t wts_lock = PTHREAD_MUTEX_INITIALIZER;
-bool wts_started;
+bool wts_started, wts_bus;    /* the thread runs; it has a bus, or was told to connect */
+int wts_kick = -1;            /* eventfd: the thread, which runs without a bus, connects again */
+uint64_t wts_last_start;      /* a bus that is not there is asked again at most every 5 s */
 int wts_locked = -1, wts_active = -1;   /* -1: not known yet */
 void wts_post(unsigned code)
 {
@@ -996,13 +999,21 @@ DBusConnection *wts_connect()
     if ((v = wts_get(c, path, "Active")) >= 0 && wts_active < 0) wts_active = v;
     return c;
 }
+void wts_no_bus(bool lost)
+{
+    tt::ScopedLock l(wts_lock);
+    wts_bus = false;
+    if (lost) wts_last_start = 0;   /* the next registration asks at once */
+    if (wts_kick < 0) wts_kick = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
 void *wts_thread(void *)
 {
     pthread_setname_np(pthread_self(), "tt-wts");
     int events = tt_uevent_open(), lock = -1, bus = -1;
     tt_power_supply_check();   /* (after subscribing: what changed since a registration) */
-    DBusConnection *c = wts_connect();
-    if (c) { lock = sleep_lock(c); wdbus.get_unix_fd(c, &bus); }
+    DBusConnection *c = nullptr;
+    auto connect = [&] { c = wts_connect(); if (c) { lock = sleep_lock(c); wdbus.get_unix_fd(c, &bus); } else wts_no_bus(false); };
+    connect();
     for (;;) {
         if (c) {
             const bool up = wdbus.read_write(c, 0);
@@ -1013,14 +1024,19 @@ void *wts_thread(void *)
                 else if (wdbus.is_signal(m, "org.freedesktop.login1.Manager", "PrepareForSleep")) prepare_for_sleep(c, m, &lock);
                 wdbus.message_unref(m);
             }
-            if (!up) { wdbus.connection_close(c); wdbus.connection_unref(c); c = nullptr; bus = -1; }
+            if (!up) {   /* nobody could answer the next PrepareForSleep: the lock goes too */
+                wdbus.connection_close(c); wdbus.connection_unref(c); c = nullptr; bus = -1;
+                if (lock >= 0) { close(lock); lock = -1; }
+                wts_no_bus(true);
+            }
         }
-        if (!c) {   /* no bus, or it went: only the mains and the batteries are left. A later registration may start the thread again */
+        if (!c) {   /* only the mains and the batteries are left. A later registration connects, or starts the thread, again */
             tt::ScopedLock l(wts_lock);
-            if (events < 0 || !tt_power_supply_wanted()) { wts_started = false; break; }
+            if (!wts_bus && (events < 0 || !tt_power_supply_wanted())) { wts_started = false; break; }
         }
-        struct pollfd p[2] = { { bus, POLLIN, 0 }, { events, POLLIN, 0 } };
-        if (tt_poll_eintr(p, 2, -1) < 0) continue;
+        struct pollfd p[3] = { { bus, POLLIN, 0 }, { events, POLLIN, 0 }, { c ? -1 : wts_kick, POLLIN, 0 } };
+        if (tt_poll_eintr(p, 3, -1) < 0) continue;
+        if (p[2].revents) { eventfd_t v; eventfd_read(wts_kick, &v); connect(); }
         if (p[1].revents && tt_uevent_read(&events, { "SUBSYSTEM=power_supply" })) tt_power_supply_check();
     }
     if (events >= 0) close(events);
@@ -1031,12 +1047,16 @@ void *wts_thread(void *)
 void tt_session_watch(bool supply)
 {
     tt::ScopedLock l(wts_lock);
-    static uint64_t last_start;   /* (under wts_lock) a bus that is not there is asked again at most every 5 s */
-    if (wts_started || (!supply && last_start && tt_tick_ms() - last_start < 5000)) return;
-    last_start = tt_tick_ms();
+    if (wts_started && wts_bus) return;
+    if ((wts_started || !supply) && wts_last_start && tt_tick_ms() - wts_last_start < 5000) return;
+    wts_last_start = tt_tick_ms();
+    if (wts_started) {
+        wts_bus = eventfd_write(wts_kick, 1) == 0;
+        return;
+    }
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
-    wts_started = pthread_create(&t, &at, wts_thread, nullptr) == 0;
+    wts_started = wts_bus = pthread_create(&t, &at, wts_thread, nullptr) == 0;
     pthread_attr_destroy(&at);
 }
 /* NOTIFY_FOR_THIS_SESSION (0) or NOTIFY_FOR_ALL_SESSIONS (1): one session either way. Registering twice

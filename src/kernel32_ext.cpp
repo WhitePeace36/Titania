@@ -5904,10 +5904,11 @@ static uint32_t power_status_read(tt_battery_state *more)
             batteries++;
             std::string c = rd("capacity"), s = rd("status"), f = rd("energy_full");
             charging |= s == "Charging"; full |= s == "Full";
-            if (more) {   /* uWh and uW, or uAh and uA at the design voltage */
+            if (more) {   /* uWh and uW, or uAh and uA at the design voltage, else the present one, else 1 V: the levels are right to each other (and no 0) */
                 auto num = [&](const char *name) { return llabs(strtoll(rd(name).c_str(), nullptr, 10)); };   /* (a rate has a sign with some drivers) */
                 const bool energy = !rd("energy_full").empty();
-                const double volt = energy ? 1 : (double)num("voltage_min_design") / 1e6;
+                const long long design = energy ? 1000000 : num("voltage_min_design"), uv = design ? design : num("voltage_now");
+                const double volt = uv ? (double)uv / 1e6 : 1;
                 more->full_uwh += (uint64_t)((double)num(energy ? "energy_full" : "charge_full") * volt);
                 more->now_uwh += (uint64_t)((double)num(energy ? "energy_now" : "charge_now") * volt);
                 more->rate_uw += (uint64_t)((double)num(energy ? "power_now" : "current_now") * volt);
@@ -6018,7 +6019,8 @@ HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_sub
         power_regs[i].used = true; power_regs[i].suspend = !setting;
     }
     *slot = &power_regs[i].setting;
-    power_regs[i].listener = recipient ? tt_power_listen(setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub) : 0;
+    power_regs[i].listener = recipient ? tt_power_new_id() : 0;
+    if (recipient) tt_power_listen(power_regs[i].listener, setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub);
     return (HANDLE)(power_base + (uintptr_t)i * 4);
 }
 BOOL power_unregister(HANDLE h, bool suspend)

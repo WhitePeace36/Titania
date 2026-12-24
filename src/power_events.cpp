@@ -19,7 +19,7 @@ pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 std::vector<Listener> listeners;
 std::vector<Event> events;
 bool teller_on;
-uint32_t last_id, last_number, told;   /* events up to `told` were handled */
+uint32_t last_number, told;   /* events up to `told` were handled */
 uint32_t running;                      /* the listener whose callback runs */
 tt_thread *teller;
 std::atomic<uint64_t> supply_known{0};   /* the status that was told last: 1 << 32 | tt_power_status_refresh() */
@@ -130,16 +130,20 @@ bool is_supply(const void *guid) { return !memcmp(guid, ACDC, 16) || !memcmp(gui
 uint64_t supply_read() { return 1ull << 32 | tt_power_status_refresh(); }
 }
 
-uint32_t tt_power_listen(const void *setting, HWND hwnd, tt_power_setting *slot, const tt_power_subscribe *sub)
+uint32_t tt_power_new_id()
 {
-    Listener e = { 0, !setting, {}, hwnd, slot, sub ? *sub : tt_power_subscribe{} };
+    static std::atomic<uint32_t> last{0};
+    const uint32_t id = last.fetch_add(1, std::memory_order_relaxed) + 1;
+    return id ? id : tt_power_new_id();   /* (0: no listener) */
+}
+void tt_power_listen(uint32_t id, const void *setting, HWND hwnd, tt_power_setting *slot, const tt_power_subscribe *sub)
+{
+    Listener e = { id, !setting, {}, hwnd, slot, sub ? *sub : tt_power_subscribe{} };
     if (setting) memcpy(e.guid, setting, 16);
     const bool supply = setting && is_supply(setting);
     {
         tt::NoSuspend region;
         tt::ScopedLock l(lock);
-        if (!++last_id) last_id = 1;
-        e.id = last_id;
         listeners.push_back(e);
     }
     if (supply && !supply_known.load()) {   /* what this registration tells: the thread compares with it when it listens */
@@ -147,8 +151,7 @@ uint32_t tt_power_listen(const void *setting, HWND hwnd, tt_power_setting *slot,
         supply_known.compare_exchange_strong(none, supply_read());
     }
     if (!setting || supply) tt_session_watch(supply);
-    if (setting && e.sub.cb) queue(TT_PBT_SETTING_CHANGE, e.id, nullptr);
-    return e.id;
+    if (setting && e.sub.cb) queue(TT_PBT_SETTING_CHANGE, id, nullptr);
 }
 void tt_power_unlisten(uint32_t id)
 {

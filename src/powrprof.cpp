@@ -1086,14 +1086,15 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
         memcpy(&sub, recipient, sizeof sub);
         if (!sub.cb) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, 0 };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id() };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lk(g_pwr_lock);
         g_live_pwr_notify.insert(e);
     }
-    *reg_handle = (HANDLE)e;   /* (before the callback can come) */
-    e->listener = tt_power_listen(nullptr, flags == 0 ? (HWND)recipient : nullptr, nullptr, flags == 2 ? &sub : nullptr);
+    const uint32_t id = e->listener;
+    *reg_handle = (HANDLE)e;   /* (before the callback can come, which may end the registration: `e` is not used from here on) */
+    tt_power_listen(id, nullptr, flags == 0 ? (HWND)recipient : nullptr, nullptr, flags == 2 ? &sub : nullptr);
     return ERROR_SUCCESS;
 }
 
@@ -1127,14 +1128,15 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         memcpy(&sub, recipient, sizeof sub);
         if (!sub.cb) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, 0 };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id() };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lk(g_pwr_lock);
         g_live_pwr_notify.insert(e);
     }
-    *reg_handle = (HANDLE)e;   /* (before the callback can come) */
-    if (flags == 2) e->listener = tt_power_listen(setting, nullptr, nullptr, &sub);
+    const uint32_t id = e->listener;
+    *reg_handle = (HANDLE)e;   /* (`e` is not used from here on, as above) */
+    if (flags == 2) tt_power_listen(id, setting, nullptr, nullptr, &sub);
     return ERROR_SUCCESS;
 }
 
