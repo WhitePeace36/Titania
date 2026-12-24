@@ -10225,7 +10225,7 @@ tests/folders.sh               ^test_folders_1440\b
 tests/one_dirent.c             ^test_folders_1440\b
 
 # test_named_objects_1440: names shared by processes, what they and the start of a program cost, sort rules, launching a COM server
-src/shobj.cpp                  ^test_named_objects_1440 (calls|dirs|errors)\b
+src/shobj.cpp                  ^test_named_objects_1440 (calls|race|dirs|errors)\b
 src/orpc.cpp                   ^test_named_objects_1440 (calls|dirs|start|launch|export)\b
 src/nls.cpp                    ^test_named_objects_1440 (start|sort|first|locales)\b
 src/util/cache_file.h          ^test_named_objects_1440 (sort|first)\b

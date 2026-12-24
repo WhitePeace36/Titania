@@ -338,7 +338,10 @@ static DWORD ns_error(int e)
 int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool (*ready)(int fd))
 {
     *fresh = false;
-    for (int attempt = 0; attempt < 16; attempt++) {
+    /* A round is lost when others made or removed the name meanwhile. That is no error, and it can happen many times in a row: a
+     * thread that creates and closes the name in a loop is faster than we wake up (bug: after 16 rounds CreateMutex failed with
+     * "access denied", which a program takes for a copy of itself with higher rights). The end is for a file that nobody can remove. */
+    for (int attempt = 0; attempt < 10000; attempt++) {
         int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0 && errno == ENOENT) {
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }

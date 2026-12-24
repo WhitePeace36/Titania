@@ -8,6 +8,7 @@
  *   service N                         a service installed and deleted
  *   launch                            CoCreateInstance of a LocalServer32
  * start | script | sort | locales N   nothing; the script of the user's locale; sort keys of a table; N EnumSystemLocales
+ * race                                two processes with eight threads each make, take and close one named mutex: it is always one
  * export                              a thread ended in the AddRef of an object that is exported */
 #define COBJMACROS
 #include <windows.h>
@@ -97,6 +98,58 @@ static BOOL CALLBACK on_w(LPWSTR s) { count++; add(s, wcslen(s) * 2); return cou
 static BOOL CALLBACK on_a(LPSTR s) { count++; add(s, strlen(s)); return TRUE; }
 static BOOL CALLBACK on_ex(LPWSTR s, DWORD fl, LPARAM lp) { count++; add(s, wcslen(s) * 2); add(&fl, 4); return count != stop_at; }
 
+/* ---- race: the name comes and goes all the time. Whoever has a handle holds the one object of the name: two objects at once
+ * would let two threads into the locked part. No wait may miss a release of the other process either. */
+static volatile LONG *inside, race_bad;
+static DWORD WINAPI racer(void *a)
+{
+    int found = 0;
+    for (int i = 0; i < 400; i++) {
+        SetLastError(0);
+        HANDLE h = CreateMutexA(NULL, FALSE, "tt-race"), o;
+        const DWORD e = GetLastError();
+        found += e == ERROR_ALREADY_EXISTS;
+        if (!h || (e && e != ERROR_ALREADY_EXISTS)) { printf("FAIL: CreateMutex: %p, error %lu\n", h, e); InterlockedIncrement(&race_bad); continue; }
+        if (WaitForSingleObject(h, 3000)) { printf("FAIL: nobody releases the mutex\n"); InterlockedIncrement(&race_bad); }
+        else {
+            if (InterlockedIncrement(inside) != 1) { printf("FAIL: two threads in the locked part\n"); InterlockedIncrement(&race_bad); }
+            if (!(o = OpenMutexA(SYNCHRONIZE, FALSE, "tt-race"))) { printf("FAIL: OpenMutex of a name in use: error %lu\n", GetLastError()); InterlockedIncrement(&race_bad); }
+            else CloseHandle(o);
+            InterlockedDecrement(inside);
+            ReleaseMutex(h);
+        }
+        CloseHandle(h);
+    }
+    InterlockedExchangeAdd(inside + 1, found);
+    for (int i = 0; i < 8000; i++) {   /* and nothing between: the name goes and comes under everybody's hands */
+        SetLastError(0);
+        HANDLE h = CreateMutexA(NULL, FALSE, "tt-race-2");
+        if (h) CloseHandle(h);
+        else { printf("FAIL: CreateMutex of a name that comes and goes: error %lu\n", GetLastError()); InterlockedIncrement(&race_bad); }
+    }
+    return 0;
+}
+static int race(int child)
+{
+    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "tt-race-page"), t[8], go = CreateEventA(NULL, TRUE, FALSE, "tt-race-go");
+    PROCESS_INFORMATION pi = { 0 }; STARTUPINFOA si = { sizeof si }; char cmd[MAX_PATH + 30] = "\""; DWORD code = 0;
+    inside = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (child) SetEvent(go);
+    else {
+        GetModuleFileNameA(NULL, cmd + 1, MAX_PATH); strcat(cmd, "\" race child");
+        if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) || WaitForSingleObject(go, 10000)) { printf("FAIL: the second process\n"); return 1; }
+    }
+    for (int i = 0; i < 8; i++) t[i] = CreateThread(NULL, 0, racer, NULL, 0, NULL);
+    WaitForMultipleObjects(8, t, TRUE, INFINITE);
+    if (child) return race_bad != 0;
+    WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code);
+    if (OpenMutexA(SYNCHRONIZE, FALSE, "tt-race") || GetLastError() != ERROR_FILE_NOT_FOUND) { printf("FAIL: the name is still there\n"); race_bad++; }
+    printf("the name was there %ld times of 6400\n", inside[1]);
+    if (!inside[1] || inside[1] >= 6400) { printf("FAIL: the name did not come and go\n"); race_bad++; }
+    if (!race_bad && !code) printf("= race 0\n");
+    return race_bad || code;
+}
+
 /* ---- export: an object whose AddRef stops one thread */
 static DWORD stops; static HANDLE in_addref;
 static LONG refs = 1;
@@ -151,6 +204,7 @@ int main(int argc, char **argv)
     const char *m = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(m, "start")) { printf("= start\n"); return 0; }
+    if (!strcmp(m, "race")) return race(argc > 2);
     if (!strcmp(m, "script")) {
         WCHAR s[64] = L"", p[86] = L"";
         int a = GetLocaleInfoEx(NULL, LOCALE_SSCRIPTS, s, 64), b = GetLocaleInfoEx(NULL, LOCALE_SPARENT, p, 86);

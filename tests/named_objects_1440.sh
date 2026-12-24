@@ -1,6 +1,7 @@
 #!/bin/sh
 # named_objects_1440.sh RUNTIME CASE...   run in build*/tests (tests/run_tests.sh has an entry for each case)
 #   calls    PERF-13: what the host is asked for OpenEvent of a name that does not exist, and for a new event (strace)
+#   race     PERF-13-1: ... and that one name is one object while two processes with eight threads each make and close it all the time
 #   dirs     ... and that the directory of the names is still made again when it is gone, and never used when it is a link, open to
 #            others or below a directory others may change
 #   errors   E-G: a host without free descriptors is ERROR_TOO_MANY_OPEN_FILES, not "access denied"
@@ -14,7 +15,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 R=$1; shift
 H=$(cd "$(dirname "$0")" && pwd) EXE=test_named_objects_1440.exe
-CASES="calls dirs errors services start sort first locales launch export"
+CASES="calls race dirs errors services start sort first locales launch export"
 T=$(mktemp -d "$PWD/named-objects.XXXXXX") || exit 1
 P=
 trap 'exec 3>&-; [ -z "$P" ] || wait $P; rm_prefixes "$R" "$T"' EXIT
@@ -57,6 +58,7 @@ c_calls() {
     [ "${1:-99}" -le 4 ] || bad "OpenEvent of a missing name: $1 system calls, not 4"
     [ "${2:-99}" -le 22 ] || bad "a new event and its end: $2 system calls, not 22"
 }
+c_race() { "$R" $EXE race 2>&1 | tr -d '\r' >"$T/out"; grep -q '^= race 0' "$T/out" || bad "$(head -20 "$T/out")"; grep '^the name' "$T/out"; }
 c_dirs() {
     talk; say create a 0
     D=$(ls -d "$T"/run/titania-????????-*); [ -f "$D/o.a" ] || bad "no $D/o.a"
