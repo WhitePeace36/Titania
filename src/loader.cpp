@@ -9617,6 +9617,7 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
     ck.pop_back();
     loader_mirror_leave();
     tt_mutex_unlock_plain(&tt_loader_lock);
+    refs_left_check();
     return 0;
 }
 void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loader_lock_mirror(); }
@@ -9800,6 +9801,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     tl_snap_top = sf.prev;
     release_snapshot(snap, rel0);
     pthread_mutex_unlock(&tt_loader_lock);
+    refs_left_check();
     if (reason == DLL_THREAD_DETACH) tt_actctx_thread_exit();
 }
 

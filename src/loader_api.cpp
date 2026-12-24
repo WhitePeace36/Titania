@@ -164,6 +164,7 @@ again:
         if (m->refcount > 0) tt_free_library((HMODULE)m->base);
         else unload_freed_in_load();   /* (it had freed itself) */
         pthread_mutex_unlock(&tt_loader_lock);
+        refs_left_check();
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
         tt_diag_note_fail("dll", name, 0xC0000142u, caller ? caller : __builtin_return_address(0));
         tt_set_last_nt_error((NTSTATUS)0xC0000142);
@@ -172,6 +173,7 @@ again:
     HMODULE h = (HMODULE)m->base;
     if (__builtin_expect(freed_in_load, 0)) unload_freed_in_load();   /* (one that freed itself: its handle all the same, as recorded in run 24) */
     pthread_mutex_unlock(&tt_loader_lock);
+    refs_left_check();
     return h;
 }
 static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibrary(s, nullptr, 0, __builtin_return_address(0)); free(s); return h; }
@@ -723,9 +725,9 @@ static bool collectable(const tt_module *m)   /* not while a load still initiali
     return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching;
 }
 static bool collecting;   /* collect_cycle decides which DLLs go: no reference is added meanwhile (tt_module_hold) */
-static void collect_cycle(tt_module *m)
+static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
 {
-    if (!collectable(m)) return;
+    if (!collectable(m)) return false;
     std::vector<tt_module *> set{ m };
     std::vector<std::vector<int>> edges;   /* edges[i]: indexes in set of the references set[i] holds */
     std::vector<int> inner{ 0 };           /* references each member gets from inside the set */
@@ -741,8 +743,8 @@ static void collect_cycle(tt_module *m)
             edges[i].push_back((int)j);
         }
     }
-    if (!inner[0]) return;   /* nothing m reaches holds m: no cycle through it */
-    if (m->refcount != inner[0]) return;   /* held from outside as well */
+    if (!inner[0]) return false;   /* nothing m reaches holds m: no cycle through it */
+    if (m->refcount != inner[0]) return false;   /* held from outside as well */
     /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
     __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     tt_nosuspend_enter();   /* tt_module_hold waits for the end of it */
@@ -769,6 +771,7 @@ static void collect_cycle(tt_module *m)
         unload_unit(unit);
     }
     __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    return !unit.empty();
 }
 /* a reference given back by FreeLibrary, an unload or a snapshot: the module goes at 0, or with the cycle that alone still holds it */
 void tt_loader::release_and_collect(tt_module *m)
@@ -920,6 +923,43 @@ int tt_module_hold(HMODULE h, int d)
     pthread_mutex_unlock(&tt_loader_lock);
     return r;
 }
+/* The other half of tt_module_hold(h, -1) when that could not do it, with the waiters of the callback woken. While others hold the DLL, or its
+ * own load that another thread is in, it does not wait for the loader lock: the DllMain that has it may wait for the next callback of this
+ * thread (PCV-1). What has to go goes here when the lock is free, else with the one who has it (refs_left_check). The last reference on a
+ * DLL that is loaded is FreeLibrary's, lock and all: DETACH comes in this thread, as recorded (sweep393). */
+void tt_module_free(HMODULE h)
+{
+    bool look = false;
+    {
+        tt::ModListRead rd;
+        tt_module *m = tt::find_module_by_addr_locked(h);
+        if (m && m->base == (uint8_t *)h && !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m)) {
+            look = module_ref_above_0(m, -1);
+            /* the program has freed the DLL inside its load: it goes with that, as in tt_free_library */
+            int one = 1;
+            if (!look && !__atomic_load_n(&m->initialized, __ATOMIC_ACQUIRE) && !m->init_failed)
+                look = __atomic_compare_exchange_n(&m->refcount, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);
+            if (look) ldr_sync_refs(m);
+        }
+    }
+    if (!look) { tt_free_library(h); return; }
+    __atomic_store_n(&refs_left, true, __ATOMIC_SEQ_CST);
+    refs_left_go();
+}
+bool tt_loader::refs_left;
+void tt_loader::refs_left_go(void)
+{
+    while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST) && !pthread_mutex_trylock(&tt_loader_lock)) {
+        const bool inside = tt_loader_lock.__data.__count > 1;   /* (a DllMain that loads or frees: after the outermost one) */
+        if (!inside) {
+            __atomic_store_n(&refs_left, false, __ATOMIC_SEQ_CST);
+            unload_freed_in_load();
+            for (tt_module *x = tt_modules; x; ) x = collect_cycle(x) ? tt_modules : x->next;
+        }
+        pthread_mutex_unlock(&tt_loader_lock);
+        if (inside) return;
+    }
+}
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
 BOOL tt_free_library(HMODULE h)
 {
@@ -941,6 +981,7 @@ BOOL tt_free_library(HMODULE h)
     }
     release_and_collect(m);
     pthread_mutex_unlock(&tt_loader_lock);
+    refs_left_check();
     return TRUE;
 }
 static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h)

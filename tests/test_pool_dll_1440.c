@@ -14,7 +14,7 @@
  *    TITANIA_TEST_TP_REAP=1: a thread of the pool stays 200 ms where the waiters are woken. PLD-2 (sweep440 dll.*): a wait for work returns
  *    before the finalization callback, which the close of a cleanup group still waits for.
  *  - ends (POOL-1; recorded: sweep197, 198, 201, 393): ExitThread, FreeLibraryAndExitThread and RtlExitUserThread in a thread of the
- *    pool end the process with C000071C, NtTerminateThread(-2) with C0000409 (sweep440 dll.*, also after
+ *    pool end the process with C000071C, NtTerminateThread(-2) in a simple callback with C0000409 (sweep440 dll.*, also after
  *    DisassociateCurrentThreadFromCallback). Bug: the thread ended, waits for its callback hung.
  */
 #define _WIN32_WINNT 0x0A00
@@ -347,9 +347,21 @@ static DWORD WINAPI holds_lock(void *c)
     return 0;
 }
 static int attach_kind, attach_ran;
+static HMODULE itself;
+static void CALLBACK second_cb(PTP_CALLBACK_INSTANCE i, void *c) { (void)i; (void)c; InterlockedIncrement(&calls); SetEvent(ran); }
+static void waits_for_second(void)   /* PCV-1: the only thread of the pool must get past the first callback while DllMain has the loader lock */
+{
+    ResetEvent(ran);
+    TrySubmitThreadpoolCallback(simple_cb, NULL, &env);
+    if (attach_kind == 5) { ARRIVES(inside); FreeLibrary(itself); SetThreadpoolCallbackLibrary(&env, NULL); }   /* the first one holds the last reference */
+    SetEvent(go);
+    TrySubmitThreadpoolCallback(second_cb, NULL, &env);
+    attach_ran = ARRIVES(ran);
+}
 static void note_attach(int id, DWORD reason)
 {
     if (reason != DLL_PROCESS_ATTACH) { note(id, reason); return; }
+    if (attach_kind > 2) { waits_for_second(); return; }
     if (attach_kind == 1) SetThreadpoolTimer(CreateThreadpoolTimer(timer_cb, NULL, &env), &now_ft, 0, 0);
     else TrySubmitThreadpoolCallback(simple_cb, NULL, &env);
     attach_ran = ARRIVES(inside);   /* the callback runs before DllMain is over */
@@ -360,8 +372,10 @@ static void CALLBACK on_load(ULONG reason, const struct loaded *d, void *c)   /*
     (void)c;
     void *at = reason == 1 ? (void *)GetProcAddress(d->dll, "l2_note") : NULL;
     if (!at) return;
-    raced = d->dll;
     *(void (**)(int, DWORD))at = note_attach;
+    itself = d->dll;
+    if (attach_kind == 4) return;   /* its callbacks are for the DLL that was there before */
+    raced = d->dll;
     *(BOOL *)(void *)GetProcAddress(d->dll, "l2_fails") = attach_kind == 2;
     new_env(); SetThreadpoolCallbackLibrary(&env, raced);
 }
@@ -393,6 +407,33 @@ static void started_in_attach(const char *after)   /* NCH-1 */
         new_env(); one(0);   /* the only thread is through */
         CHECK(!there(), "%s%s: still loaded", what, after);
     }
+}
+static void waited_for_in_attach(const char *after)
+{
+    static const char *const whats[] = { "for its own DLL", "for a DLL loaded before", "for a DLL that has freed itself" };
+    LONG (NTAPI *reg)(ULONG, void *, void *, void **) = (LONG (NTAPI *)(ULONG, void *, void *, void **))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrRegisterDllNotification");
+    LONG (NTAPI *unreg)(void *) = (LONG (NTAPI *)(void *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrUnregisterDllNotification");
+    char f[MAX_PATH + 20], f2[MAX_PATH + 20]; snprintf(f, sizeof f, "%s\\pd_race.dll", dir); snprintf(f2, sizeof f2, "%s\\pd_other.dll", dir);
+    CopyFileA(f, f2, FALSE);
+    for (attach_kind = 3; attach_kind < 6; attach_kind++) {
+        const char *what = whats[attach_kind - 3];
+        void *k = NULL;
+        if (attach_kind == 4) race_dll();
+        ResetEvent(go); ResetEvent(inside); ResetEvent(detached);
+        calls = attach_ran = 0; in_detach = NULL; free_after = NULL;
+        reg(0, (void *)on_load, NULL, &k);
+        HMODULE h = LoadLibraryA(attach_kind == 4 ? f2 : f);
+        unreg(k);
+        CHECK(h, "%s%s: %lu", what, after, GetLastError());
+        CHECK(attach_ran && calls == 2, "DllMain waits for the second callback, %s%s: %ld calls", what, after, calls);
+        new_env(); one(0);   /* the only thread is through */
+        if (attach_kind == 5) CHECK(!there() && !gone(0), "%s%s: loaded %d, DETACH %d", what, after, there(), gone(0));   /* freed in its own load: no DETACH (RUN24 u.dll.free_in_*) */
+        else {
+            if (attach_kind == 4) { *(void (**)(int, DWORD))(void *)GetProcAddress(h, "l2_note") = NULL; CHECK(FreeLibrary(h), "%lu", GetLastError()); }
+            free_it(what, FALSE);
+        }
+    }
+    DeleteFileA(f2);
 }
 static void submitted_behind_the_lock(void)   /* PLX-4, PLD-3: with an import cycle, too, the submit takes the reference (sweep353 race.library.*) */
 {
@@ -490,11 +531,13 @@ static void library(void)
     unloaded(1);
     unloaded(0);
     started_in_attach("");
+    waited_for_in_attach("");
     HMODULE cyc = LoadLibraryA("unload_cyc_a.dll");   /* DLLs that import each other: from now on references change under the loader lock */
     CHECK(cyc, "%lu", GetLastError());
     runs(" with an import cycle");
     submitted_behind_the_lock();
     started_in_attach(" with an import cycle");
+    waited_for_in_attach(" with an import cycle");
     FreeLibrary(cyc);
 }
 static PTP_TIMER timer;
@@ -617,7 +660,7 @@ static void detach(void)
 }
 
 /* ---- ends ---- */
-static const char *const ends[] = { "ExitThread", "FreeLibraryAndExitThread", "RtlExitUserThread", "wait_thread", "apc", "NtTerminateThread", "Let go, NtTerminateThread" };
+static const char *const ends[] = { "ExitThread", "FreeLibraryAndExitThread", "RtlExitUserThread", "wait_thread", "apc", "NtTerminateThread", "Let go, NtTerminateThread", "work item, NtTerminateThread" };
 static HANDLE worker;
 static void end_it(const char *how)
 {
@@ -631,6 +674,8 @@ static DWORD WINAPI e_item(void *how) { end_it(how); return 0; }
 static void CALLBACK e_wait(void *how, BOOLEAN f) { (void)f; end_it(how); }
 static DWORD WINAPI e_tells(void *c) { (void)c; DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &worker, 0, FALSE, DUPLICATE_SAME_ACCESS); SetEvent(ran); return 0; }
 static void CALLBACK e_simple(PTP_CALLBACK_INSTANCE i, void *c) { (void)i; e_tells(c); }
+static void CALLBACK e_direct(PTP_CALLBACK_INSTANCE i, void *how) { (void)i; end_it(how); }
+static DWORD WINAPI e_tells_first(void *how) { e_tells(how); end_it(how); return 0; }
 static void CALLBACK e_lets_go(PTP_CALLBACK_INSTANCE i, void *how) { DisassociateCurrentThreadFromCallback(i); end_it(how); }
 static void CALLBACK e_apc(ULONG_PTR how) { end_it((const char *)how); }
 static int child(const char *how)
@@ -640,18 +685,23 @@ static int child(const char *how)
     if (!strcmp(how, "wait_thread")) { RegisterWaitForSingleObject(&r, CreateEventA(NULL, FALSE, TRUE, NULL), e_wait, (void *)how, INFINITE, WT_EXECUTEINWAITTHREAD); }
     else if (!strcmp(how, "apc")) { QueueUserWorkItem(e_tells, NULL, 0); ARRIVES(ran); Sleep(50); QueueUserAPC(e_apc, worker, (ULONG_PTR)how); }
     else if (!strncmp(how, "Let go", 6)) TrySubmitThreadpoolCallback(e_lets_go, (void *)how, NULL);
-    else QueueUserWorkItem(e_item, (void *)how, 0);
+    else if (!strncmp(how, "Nt", 2)) TrySubmitThreadpoolCallback(e_direct, (void *)how, NULL);
+    else if (!strncmp(how, "work item", 9)) {   /* not recorded: the thread ends, the process goes on, as before */
+        DWORD code = 0;
+        QueueUserWorkItem(e_tells_first, (void *)how, 0);
+        return ARRIVES(ran) && ARRIVES(worker) && GetExitCodeThread(worker, &code) && code == 7 ? 27 : 2;
+    } else QueueUserWorkItem(e_item, (void *)how, 0);
     Sleep(2000);
     return 1;
 }
 static void test_ends(const char *exe)
 {
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         char cmd[MAX_PATH + 40]; STARTUPINFOA si; PROCESS_INFORMATION pi; DWORD code = 0;
         memset(&si, 0, sizeof si); si.cb = sizeof si;
         snprintf(cmd, sizeof cmd, "\"%s\" child \"%s\"", exe, ends[i]);
         if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "CreateProcess: %lu", GetLastError()); return; }
-        CHECK(ARRIVES(pi.hProcess) && GetExitCodeProcess(pi.hProcess, &code) && code == (i < 5 ? 0xC000071C : 0xC0000409), "%s: the process ended with %lX", ends[i], code);
+        CHECK(ARRIVES(pi.hProcess) && GetExitCodeProcess(pi.hProcess, &code) && code == (i < 5 ? 0xC000071C : i < 7 ? 0xC0000409 : 27), "%s: the process ended with %lX", ends[i], code);
         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     }
     for (int n = 0; n < 4; n++) {   /* a thread of the program's own ends as before */

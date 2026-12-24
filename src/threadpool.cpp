@@ -33,6 +33,8 @@ void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread i
 void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread in-image thunk */
 void tt_token_thread_exit(tt_thread *t);   /* security.cpp: takes its impersonation token off */
 int tt_module_hold(HMODULE h, int d);   /* loader_api.cpp: a reference on a DLL, without the loader lock */
+void tt_module_free(HMODULE h);
+bool tt_tp_runs_own_callback(void);
 extern __thread bool tt_actctx_used;   /* actctx.cpp */
 void *tt_actctx_hold(void *h);
 void tt_actctx_unhold(void *c);
@@ -241,6 +243,7 @@ struct item_owner {
     bool auto_close = false;                                  /* 'P': reap on completion when not claimed by group */
     bool simple_ran = false;                                  /* 'P': callback actually ran (do not fire cancel_cb) */
     bool due = false;                                         /* 'T' (atomic): it expired and its callback has not begun: who takes this runs it or has cancelled it */
+    bool ctx_unasked = false;                                 /* a timer queue's or registered wait's flags are none of those of sweep439 */
     bool actctx_made = false;                                 /* actctx is the one that was active when the object was made */
     tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
     void (*destroy)(item_owner *) = nullptr;                  /* unregisters + cleans up (Close*) */
@@ -426,17 +429,18 @@ __attribute__((noinline, cold)) HMODULE race_take(HMODULE h)
 }
 /* -> h when it may be the last reference: race_free it once the waiters are woken */
 __attribute__((noinline, cold)) HMODULE race_give(HMODULE h) { return tt_module_hold(h, -1) == 1 ? nullptr : h; }
-__attribute__((noinline, cold)) void race_free(HMODULE h, int n = 1) { while (n-- > 0) tt_free_library(h); }
+__attribute__((noinline, cold)) void race_free(HMODULE h, int n = 1) { while (n-- > 0) tt_module_free(h); }
 inline HMODULE race_of_job(const item_owner *o, void *arg) { return __builtin_expect(o->race_dll != nullptr, 0) && race_queued(o) ? (HMODULE)arg : nullptr; }
 /* A callback is over that ran with the context ctx, above `depth` others that callbacks before it left. As recorded (RUN28 JS 1, 4; sweep439
- * left.*, many.*) it must be on top, once, or the process ends. all: not I/O and the wait thread, which were asked only with another one on
- * top (sweep423 left.*); above others only that was asked, too. made: the object was made with ctx */
-void ctx_end(void *ctx, int depth, bool all, bool made)
+ * left.*, many.*) it must be on top, once, or the process ends. all: not I/O, the wait thread and the old functions with flags, which were asked
+ * only with another one on top (sweep423 left.*), nor our own callbacks, which are not asked (PCV-2); above others only that was asked, too, and
+ * only for work. made: the object was made with ctx */
+void ctx_end(void *ctx, int depth, bool all, bool made, bool work)
 {
     if (!tt_actctx_alone(depth, ctx)) {
         void *const top = tt_actctx_active();
         if ((all && !depth) || (made && top && top != ctx))
-            raise_status(all && depth ? (NTSTATUS)0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */ : (NTSTATUS)0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */);
+            raise_status(all && depth && work ? (NTSTATUS)0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */ : (NTSTATUS)0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */);
     }
     tt_actctx_leave(depth);
 }
@@ -453,9 +457,9 @@ __attribute__((cold)) void run_env(item_owner *o, instance *in, void *arg)
     in->at_end = true;
     void *const ctx = o->actctx;
     const int depth = ctx ? tt_actctx_enter(ctx) : -1;
-    const bool all = o->kind != 'I' && !tp_in_waiter, made = o->actctx_made;
+    const bool all = o->kind != 'I' && !tp_in_waiter && !o->ctx_unasked && !tt_tp_runs_own_callback(), made = o->actctx_made, work = o->kind == 'W';
     o->run_bare(o, in, arg);   /* (o may be gone) */
-    if (depth >= 0) ctx_end(ctx, depth, all, made);
+    if (depth >= 0) ctx_end(ctx, depth, all, made, work);
 }
 
 /* what a callback left on its thread (sweep199, 200 state.*). Other state (priority, affinity, MXCSR, TLS, locks) stays for the
@@ -466,7 +470,7 @@ inline bool leaves_state(const tt_thread *t)
     return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_lock.__data.__owner == t->tid || in_transaction() || tt_thread_nlangs || tt_actctx_used;
 }
 void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
-__thread bool tp_let_go;   /* DisassociateCurrentThreadFromCallback ran in the callback on this thread (tp_current is null then) */
+__thread bool tp_let_go;   /* DisassociateCurrentThreadFromCallback ran in the simple callback on this thread (tp_current is null then) */
 WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in);
 
 /* one callback of o counted queued already, on this thread (a worker's, or for WT_EXECUTEINWAITTHREAD its waiter's);
@@ -1653,20 +1657,21 @@ static void run_simple(item_owner *, instance *in, void *arg)
     simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; free(q); tp_shared_fn = (void *)f; f(in, c);
 }
 static __thread bool tp_old_left;   /* the contexts active on this thread were left by a callback of a timer queue or a registered wait */
-static __attribute__((noinline, cold)) void run_legacy_ctx(LPTHREAD_START f, void *c, void *actctx)
+static __attribute__((noinline, cold)) void run_legacy_ctx(LPTHREAD_START f, void *c, void *actctx, ULONG fl)
 {
-    if (tp_old_left) tt_actctx_leave(0);   /* as recorded: a work item after it has none (sweep439 left_old.*.no_context.*) */
+    const bool asked = !fl && !tt_code_is_titania((void *)f);   /* (others, and our own work items: not recorded) */
+    if (asked && tp_old_left) tt_actctx_leave(0);   /* as recorded: a work item after it has none (sweep439 left_old.*.no_context.*) */
     const int depth = actctx ? tt_actctx_enter(actctx) : -1;
     if (actctx) tt_actctx_unhold(actctx);
     tt_call_entry(f, c, TT_ENTRY_WORKITEM);
-    if (depth >= 0) ctx_end(actctx, depth, true, false);
+    if (depth >= 0) ctx_end(actctx, depth, asked, false, false);
 }
 static void run_legacy(item_owner *, instance *in, void *arg)
 {
     simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx, *actctx = q->actctx; ULONG fl = q->flags; free(q);
     tp_shared_fn = (void *)f;
     if (fl & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);   /* may block: callbacks queued behind it get workers */
-    if (__builtin_expect(actctx || tt_actctx_used, 0)) { run_legacy_ctx(f, c, actctx); return; }
+    if (__builtin_expect(actctx || tt_actctx_used, 0)) { run_legacy_ctx(f, c, actctx, fl); return; }
     tt_call_entry(f, c, TT_ENTRY_WORKITEM);
 }
 static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
@@ -1679,8 +1684,9 @@ bool tt_tp_runs_own_callback(void)
     if (!o || o->free_legacy) return false;
     return tt_code_is_titania(o == &simple_owner || o == &legacy_owner ? tp_shared_fn : o->cb);
 }
-/* ... or a callback of the program in a worker: NtTerminateThread (ntdll_thread.cpp) */
-bool tt_tp_in_callback(void) { return !tp_in_waiter && (tp_current ? !tt_tp_runs_own_callback() : tp_let_go); }
+inline bool is_simple(const item_owner *o) { return o == &simple_owner || o->kind == 'P'; }
+/* ... or a simple callback of the program: NtTerminateThread (ntdll_thread.cpp); the others are not recorded */
+bool tt_tp_in_simple_callback(void) { return tp_current ? is_simple(tp_current) && !tt_tp_runs_own_callback() : tp_let_go; }
 /* Every kind loses the token. The rest only for the kinds that were recorded: work, timer, simple callbacks and work items;
  * nothing else happens in the wait thread. Waits, I/O and timer queues were not. o null: the callback let go of its object. */
 namespace {
@@ -1689,7 +1695,7 @@ void left_behind(item_owner *o, tt_thread *t)
     /* what a callback left active stays for the next one, not after QueueUserWorkItem (sweep413 where.left_active_by_a_callback.*,
      * sweep423 left.*.made_while_none; made with a context: run_env) */
     if (tt_actctx_used) {
-        tp_old_left = o && o->free_legacy && !tp_in_waiter;
+        tp_old_left = o && o->free_legacy && !tp_in_waiter && !o->ctx_unasked;
         if (o == &legacy_owner) tt_actctx_leave(0);
     }
     bool ours = o && !tp_in_waiter && (o == &simple_owner || ((o->kind == 'W' || o->kind == 'T' || o->kind == 'P') && !o->free_legacy));
@@ -1791,7 +1797,7 @@ WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
     in->disassociated = true;
     item_owner *o = in->owner;
     in->owner = nullptr;
-    if (tp_current == o) { tp_current = nullptr; tp_let_go = true; }
+    if (tp_current == o) { tp_let_go = is_simple(o); tp_current = nullptr; }
     /* Win11: TpReleaseCleanupGroupMembers still waits for active disassociated callbacks,
      * while WaitForThreadpool*Callbacks returns immediately on owner_done(DONE_RUNNING). */
     if (o->owner_group) {
@@ -2810,7 +2816,7 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
         close_async(&l->tp->owner); delete l; tq_unref(q);
         tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
     }
-    l->tp->owner.legacy = l; l->tp->owner.free_legacy = legacy_timer_free;
+    l->tp->owner.legacy = l; l->tp->owner.free_legacy = legacy_timer_free; l->tp->owner.ctx_unasked = flags & ~0x8u /* WT_EXECUTEONLYONCE */;
     tq_list_push_back(q, l);
     tp_reg(l, TP_KIND_LTIMER);
     /* the handle first: a due time of 0 runs the callback at once, and one that deletes its timer through the
@@ -3009,6 +3015,7 @@ static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULON
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
     if (!l->w) { delete l; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { tp_unreg(p, TP_KIND_LWAIT); delete (legacy_wait *)p; };
+    l->w->owner.ctx_unasked = flags & ~0x8u;
     l->w->repeat = !(flags & 0x8 /* WT_EXECUTEONLYONCE */); l->w->repeat_ms = ms;   /* before it is armed: no lock */
     l->w->in_waiter = flags & 0x4 /* WT_EXECUTEINWAITTHREAD */;
     tp_reg(l, TP_KIND_LWAIT);

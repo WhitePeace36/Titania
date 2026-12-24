@@ -236,6 +236,10 @@ extern bool import_cycles;
 void forwarder_edge(const tt_module *owner, tt_module *t);   /* before t joins owner->fwd_deps: does that close a cycle? */
 bool ref_unlocked(tt_module *m, int d);   /* one reference more (1) or less (-1) without the lock, in a read section; false: not possible */
 void refs_settle(void);                   /* after it, outside the read section */
+extern bool refs_left;                    /* tt_module_free gave a reference back while another thread had the loader lock: DLLs may have to go */
+void refs_left_go(void);
+/* after an unlock of the loader lock: whoever found it taken has set the flag before */
+static inline void refs_left_check(void) { if (__builtin_expect(__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST), 0)) refs_left_go(); }
 /* the loader entry's counts after m->refcount or m->pinned changed (pinned: -1 for good). A builtin's LoadCount says
  * nothing about its references, as Windows' system DLLs' (module_link): only its LDR_DDAG_NODE's follows them. Written
  * again until they are the count: another thread may have changed it and written its own first. */
