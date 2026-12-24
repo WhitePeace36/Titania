@@ -92,6 +92,7 @@ static DWORD WINAPI one_client(void *p)
     sscanf(buf, "%*s %255s", target);
     if (!strncmp(target, "http://", 7)) InterlockedIncrement(&proxied);
     if (strstr(target, "/ws")) { upgrade(c, buf); until_data(c); Sleep(INFINITE); }
+    else if (strstr(target, "/out")) sprintf(out, "HTTP/1.1 302 Found\r\nLocation: http://titania.invalid:%u/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", port);
     else if (strstr(target, "/go")) sprintf(out, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", other);
     else if (strstr(target, "/hang")) { static const char part[] = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst"; send(c, part, sizeof part - 1, 0); Sleep(INFINITE); }
     else if (strstr(target, "/ask-proxy")) strcpy(out, *seen_proxy_auth ? "" : "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -312,8 +313,9 @@ static void exceptions(HINTERNET direct, HINTERNET named, const char *p)
     int w;
     /* WNET-4: this computer unless <-loopback>, and the hosts of the list */
     static const struct { const char *bypass, *host; int way; } t[] = {
-        { "", "127.0.0.1", 0 }, { "", "localhost", 0 }, { "", "titania.invalid", 1 }, { "<-loopback>", "127.0.0.1", 1 }, { "<-loopback>;127.*", "127.0.0.1", 0 }, { "<local>", "titania", 0 },
-        { "<local>", "titania.invalid", 1 }, { "*.invalid", "titania.invalid", 0 }, { "10.0.0.1 Titania.*", "titania.invalid", 0 }, { "*.valid", "titania.invalid", 1 } };
+        { "", "127.0.0.1", 0 }, { "", "localhost", 0 }, { "", "titania.invalid", 1 }, { "<-loopback>", "127.0.0.1", 1 }, { "<-loopback>;127.*", "127.0.0.1", 0 }, { "<-loopback>;<local>", "localhost", 0 },
+        { "<local>", "titania.invalid", 1 }, { "*.invalid", "titania.invalid", 0 }, { "10.0.0.1 Titania.*", "titania.invalid", 0 }, { "*.valid", "titania.invalid", 1 },
+        { "", "127.0.0.2", 1 }, { "<-loopback>", "loopback", 1 } };   /* (Microsoft names localhost, loopback, 127.0.0.1 and [::1]; "loopback" without a proxy would be looked up outside) */
     for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
         CHECK(set_conn(direct, PROXY_TYPE_PROXY, p, t[i].bypass, i & 1) && (w = way_to(direct, t[i].host)) == t[i].way, "exception row %d, 75: %d", i, w);
         HINTERNET s = InternetOpenA("t", INTERNET_OPEN_TYPE_PROXY, p, t[i].bypass, 0);
@@ -328,6 +330,12 @@ static void exceptions(HINTERNET direct, HINTERNET named, const char *p)
     HINTERNET r = InternetOpenUrlA(direct, url, NULL, 0, INTERNET_FLAG_RELOAD, 0);
     CHECK(r && proxied == 1 && at_other == 1, "redirect to this computer: %lu, %ld through the proxy, %ld directly", GetLastError(), proxied, at_other);
     InternetCloseHandle(r);
+    /* WNET-12: "*" is for the redirect, too */
+    sprintf(url, "http://127.0.0.1:%u/out", port);
+    CHECK(set_conn(direct, PROXY_TYPE_PROXY, p, "*", FALSE), "set %lu", GetLastError());
+    proxied = requests = 0;
+    InternetCloseHandle(InternetOpenUrlA(direct, url, NULL, 0, INTERNET_FLAG_RELOAD, 0));
+    CHECK(requests == 1 && !proxied, "redirect with the list *: %ld requests, %ld through the proxy", requests, proxied);
     /* WNET-5: flags without PROXY_TYPE_PROXY */
     static const DWORD off[] = { PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT, PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL };
     for (int i = 0; i < 2; i++) {

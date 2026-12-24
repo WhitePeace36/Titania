@@ -555,13 +555,6 @@ struct GlobalPerConn_ : PerConn_ {
 static GlobalPerConn_ g_per_conn;
 constexpr DWORD ACCESS_AS_OPENED = ~0u;   /* inet::access: what InternetOpen got */
 
-/* localhost, 127.*, ::1 */
-bool this_computer(const std::string &host)
-{
-    in_addr a4; in6_addr a6;
-    return !strcasecmp(host.c_str(), "localhost") || (inet_pton(AF_INET, host.c_str(), &a4) == 1 && ntohl(a4.s_addr) >> 24 == 127) ||
-           (inet_pton(AF_INET6, host.c_str(), &a6) == 1 && IN6_IS_ADDR_LOOPBACK(&a6));
-}
 /* the proxy of a session for a transfer: r->proxy "": the host's settings, "-": none
  * shortcut: the script of PROXY_TYPE_AUTO_PROXY_URL is only given back (WNET-1), such a session stays as it was opened */
 void pick_proxy(inet *s, tt_http_req *r, bool secure)
@@ -584,15 +577,15 @@ void pick_proxy(inet *s, tt_http_req *r, bool secure)
     if (r->proxy.empty()) r->proxy = list;   /* only another scheme: fails in libcurl. Going out directly would pass the proxy by */
     /* libcurl knows neither <local> nor "*" inside a name: this host is decided here. It asks the list again for a redirect */
     for (char &c : bypass) if (c == ';' || c == ' ') c = ',';
-    bool loopback = !strcasestr(bypass.c_str(), "<-loopback>");
     size_t a = r->url.find("://"), e;
     a = a == std::string::npos ? 0 : a + 3;
     if (a < r->url.size() && r->url[a] == '[') e = r->url.find(']', ++a);
     else e = r->url.find_first_of(":/?#", a);
     std::string host = r->url.substr(a, e == std::string::npos ? e : e - a);
     r->noproxy = bypass;
-    if (loopback) r->noproxy += ",localhost,127.0.0.1,::1";
-    if ((loopback && this_computer(host)) || tt_proxy_bypassed(host, bypass, true)) r->noproxy += "," + host;
+    if (bypass == "*") return;   /* (libcurl takes it only as the whole list) */
+    if (!strcasestr(bypass.c_str(), "<-loopback>")) r->noproxy += ",localhost,loopback,127.0.0.1,::1";
+    if (tt_proxy_bypassed(host, bypass, true)) r->noproxy += "," + host;
 }
 /* name and password for server and proxy: the request's own, else the connection's */
 void pick_credentials(inet *h, tt_http_req *r)
