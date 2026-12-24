@@ -11902,3 +11902,15 @@ src/wbemdisp.cpp                  ^test_installers_wmi_1440 setup_wmi_ver\b
 src/wevtapi.cpp                   ^test_installers_wmi_1440 setup_wmi_ver\b
 src/version.cpp                   ^test_installers_wmi_1440 setup_wmi_ver\b
 tests/test_installers_wmi_1440.c  ^test_installers_wmi_1440\b
+# test_loader_actctx_nls_1440: H7P-15, ACX-2, ACX-12, KL-28, KL-29, NLS2-2, NLS2-3, NLS2-4, GFX-22
+src/actctx.cpp                  ^test_loader_actctx_nls_1440\b
+src/loader.cpp                  ^test_loader_actctx_nls_1440\b
+src/loader_api.cpp              ^test_loader_actctx_nls_1440\b
+src/ntdll_ldr.cpp               ^test_loader_actctx_nls_1440\b
+src/unixlib.cpp                 ^test_loader_actctx_nls_1440\b
+src/proton_ntdll.cpp            ^test_loader_actctx_nls_1440\b
+src/codepage.cpp                ^test_loader_actctx_nls_1440\b
+src/kernelbase_p3_ext.cpp       ^test_loader_actctx_nls_1440\b
+src/kernel32_ext.cpp            ^test_loader_actctx_nls_1440\b
+src/nls.cpp                     ^test_loader_actctx_nls_1440\b
+tests/test_loader_actctx_nls_1440.c ^test_loader_actctx_nls_1440\b

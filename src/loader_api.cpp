@@ -2668,6 +2668,51 @@ static __attribute__((noinline, cold)) void trace_findres_fail(HMODULE h, LPCWST
              h, loc.found ? loc.name : (h ? "?" : "(main)"), (unsigned long)(uintptr_t)type, (unsigned long)(uintptr_t)name,
              (unsigned)lang, (unsigned)st, (unsigned)err, c);
 }
+/* NLS2-2: check whether a module has a valid "MUI" (#1) RC_CONFIG resource (signature 0xFECDFECD). */
+static bool res_has_mui_config(const res_ctx &c, WCHAR *fallback_buf = nullptr, size_t fallback_cap = 0)
+{
+    static const WCHAR kMui[] = { 'M', 'U', 'I', 0 };
+    void *r = NULL;
+    if (res_locate(&c, kMui, (LPCWSTR)(uintptr_t)1, 0, 3, false, &r) != 0 || !r) return false;
+    const RES_DATA *d = (const RES_DATA *)r;
+    if (d->Size < 0x80u) return false;
+    size_t off = d->OffsetToData;
+    if (c.raw_file) {
+        if (!res_rva_to_off(c.base, c.size, d->OffsetToData, d->Size, &off)) return false;
+    } else if (!rva_in(c.size, d->OffsetToData, d->Size)) return false;
+    const uint8_t *p = c.base + off;
+    uint32_t sig = 0;
+    if (!tt_peek_u32(p, &sig) || sig != 0xFECDFECDu) return false;
+    if (fallback_buf && fallback_cap > 0) {
+        fallback_buf[0] = 0;
+        uint32_t loff = 0, llen = 0;
+        /* Check dwUltimateFallbackOffset (+0x7C) then dwLanguageOffset (+0x74) */
+        for (size_t fld : { (size_t)0x7Cu, (size_t)0x74u }) {
+            if (tt_peek_u32(p + fld, &loff) && tt_peek_u32(p + fld + 4, &llen) &&
+                llen >= 4 && loff < d->Size && llen <= d->Size - loff) {
+                size_t chars = llen / 2;
+                if (chars >= fallback_cap) chars = fallback_cap - 1;
+                size_t out = 0;
+                for (; out < chars; out++) {
+                    uint16_t ch = 0;
+                    if (!tt_peek_u16(p + loff + out * 2, &ch) || !ch) break;
+                    fallback_buf[out] = ch;
+                }
+                fallback_buf[out] = 0;
+                if (out > 0) break;
+            }
+        }
+    }
+    return true;
+}
+extern "C" bool tt_res_mui_config(HMODULE h, WCHAR *fallback_buf, size_t fallback_cap)
+{
+    res_ctx c;
+    return res_root(h, &c) && res_has_mui_config(c, fallback_buf, fallback_cap);
+}
+extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DWORD *out_err);   /* ntdll_ldr.cpp */
+extern "C" bool tt_alt_res_find_entry(HMODULE h, const void *res, uint8_t **out_base, size_t *out_size, bool *out_raw);
+
 static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
 {
     void *r = NULL;
@@ -2675,6 +2720,19 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
     bool have = res_root(h, &c);
     NTSTATUS st = res_locate(have ? &c : NULL, type, name, lang, 3, false, &r);
     if (!st) return r;
+    if (have && st != (NTSTATUS)0xC0000005 && st != (NTSTATUS)0xC000000D && res_has_mui_config(c)) {
+        HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
+        HMODULE alt = NULL;
+        DWORD mui_err = 0;
+        if (tt_alt_res_resolve(real_h, lang, &alt, &mui_err) && alt) {
+            res_ctx ac;
+            if (res_root(alt, &ac) && res_locate(&ac, type, name, lang, 3, false, &r) == 0)
+                return r;
+        } else if (mui_err) {
+            tt_set_last_error(mui_err);
+            return NULL;
+        }
+    }
     DWORD err;
     switch (st) {
     case (NTSTATUS)0xC0000005: err = 998 /* ERROR_NOACCESS */; break;
@@ -2705,7 +2763,22 @@ static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level,
     LPCWSTR name = level > 1 ? (LPCWSTR)info->Name : NULL;
     WORD lang = level > 2 ? (WORD)info->Language : 0;
     res_ctx c;
-    return res_locate(res_root(h, &c) ? &c : NULL, type, name, lang, level, dir, out);
+    bool have = res_root(h, &c);
+    NTSTATUS st = res_locate(have ? &c : NULL, type, name, lang, level, dir, out);
+    if (st && have && level == 3 && !dir && st != (NTSTATUS)0xC0000005 && st != (NTSTATUS)0xC000000D && res_has_mui_config(c)) {
+        HMODULE alt = NULL;
+        DWORD mui_err = 0;
+        if (tt_alt_res_resolve(h, lang, &alt, &mui_err) && alt) {
+            res_ctx ac;
+            if (res_root(alt, &ac) && res_locate(&ac, type, name, lang, level, dir, out) == 0)
+                return 0;
+        } else if (mui_err == 15100u) {
+            return (NTSTATUS)0xC00B0001u; /* STATUS_MUI_FILE_NOT_FOUND */
+        } else if (mui_err == 15105u) {
+            return (NTSTATUS)0xC00B0006u; /* STATUS_MUI_FILE_NOT_LOADED */
+        }
+    }
+    return st;
 }
 static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry)
 {
@@ -2732,8 +2805,13 @@ static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, vo
     size_t img_size = 0;
     uint8_t *base = h ? res_image(h, &img_size) : NULL;
     if (!base) return RES_DATA_NOT_FOUND;
+    bool raw_file = (((uintptr_t)h & 3u) == 1u);
+    if ((uintptr_t)entry < (uintptr_t)base || (uintptr_t)entry - (uintptr_t)base >= img_size) {
+        uint8_t *ab = nullptr; size_t asz = 0; bool araw = false;
+        if (tt_alt_res_find_entry(h, entry, &ab, &asz, &araw)) { base = ab; img_size = asz; raw_file = araw; }
+    }
     size_t data_off = ent.OffsetToData;
-    if (((uintptr_t)h & 3u) == 1u) {
+    if (raw_file) {
         if (!res_rva_to_off(base, img_size, ent.OffsetToData, ent.Size, &data_off)) return RES_DATA_NOT_FOUND;
     } else if (!rva_in(img_size, ent.OffsetToData, ent.Size)) return RES_DATA_NOT_FOUND;
     if (ptr) *ptr = base + data_off;
@@ -2769,8 +2847,14 @@ static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     const RES_DATA *d = (const RES_DATA *)res;
+    bool raw_file = (((uintptr_t)h & 3u) == 1u);
+    if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= size) {
+        HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
+        uint8_t *ab = nullptr; size_t asz = 0; bool araw = false;
+        if (tt_alt_res_find_entry(real_h, res, &ab, &asz, &araw)) { base = ab; size = asz; raw_file = araw; }
+    }
     size_t data_off = d->OffsetToData;
-    if (((uintptr_t)h & 3u) == 1u) {
+    if (raw_file) {
         if (!res_rva_to_off(base, size, d->OffsetToData, d->Size, &data_off)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     } else if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     return base + data_off;
@@ -2925,7 +3009,13 @@ static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     const RES_DATA *d = (const RES_DATA *)res;
-    if (((uintptr_t)h & 3u) == 1u) {
+    bool raw_file = (((uintptr_t)h & 3u) == 1u);
+    if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= img_size) {
+        HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
+        uint8_t *ab = nullptr; size_t asz = 0; bool araw = false;
+        if (tt_alt_res_find_entry(real_h, res, &ab, &asz, &araw)) { base = ab; img_size = asz; raw_file = araw; }
+    }
+    if (raw_file) {
         if (!res_rva_to_off(base, img_size, d->OffsetToData, d->Size, nullptr)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
     } else if (!rva_in(img_size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
     return d->Size;

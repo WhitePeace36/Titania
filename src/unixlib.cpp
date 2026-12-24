@@ -408,6 +408,7 @@ HOST void *NtCurrentTeb(void) { tt_ensure_thread(); return tt_teb(); }
 extern NTSTATUS tt_utf8_to_utf16_n(WCHAR *, ULONG, ULONG *, const char *, ULONG);
 extern NTSTATUS tt_utf16_to_utf8_n(char *, ULONG, ULONG *, const WCHAR *, ULONG);
 extern NTSTATUS tt_nt_to_unix_path(const WCHAR *nt, UINT disposition, std::string &out);
+extern std::string tt_host_to_nt_path(const std::string &host);
 HOST DWORD ntdll_umbstowcs(const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen)
 {
     ULONG r = 0;
@@ -446,12 +447,8 @@ HOST NTSTATUS ntdll_get_dos_file_name(const char *unix_name, WCHAR **dos, UINT d
     (void)disposition;
     if (!unix_name || !dos) return ST_INVALID_PARAMETER;
     *dos = nullptr;
-    std::string p = unix_name;
-    if (p.empty() || p[0] != '/') { char cwd[4096]; if (!getcwd(cwd, sizeof cwd)) return (NTSTATUS)0xC000003A; p = std::string(cwd) + "/" + p; }
-    char *w = tt_unix_to_win(p.c_str());
-    if (!w) return (NTSTATUS)0xC000003A;                                   /* STATUS_OBJECT_PATH_NOT_FOUND */
-    std::string nt = std::string("\\??\\") + w;
-    free(w);
+    std::string nt = tt_host_to_nt_path(unix_name);
+    if (nt.empty()) return (NTSTATUS)0xC000003A;                            /* STATUS_OBJECT_PATH_NOT_FOUND */
     ULONG r = 0;
     tt_utf8_to_utf16_n(nullptr, 0, &r, nt.c_str(), (ULONG)nt.size());
     WCHAR *out = (WCHAR *)malloc(r + 2);

@@ -116,6 +116,7 @@ static void modtab_update(tt_module *m, bool add)
 }
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
+static bool dcomp_attach_pending; /* GFX-22: dcomp.dll was imported at load time before processes_attached */
 static bool loading_exe_imports;
 /* why a DLL cannot be loaded: always while the program starts, later only with TITANIA_DEBUG (a program may try it again and again) */
 #define LOAD_LOG(...) do { if (__builtin_expect(tt_debug || !__atomic_load_n(&processes_attached, __ATOMIC_RELAXED), 0)) tt_log(__VA_ARGS__); } while (0)
@@ -6757,6 +6758,56 @@ static bool lacks_load_config(tt_module *m)
     return !config.VirtualAddress && !config.Size && !pe_dir(m->base, 14)->VirtualAddress;
 }
 
+/* ACX-12 (Win11 26100 RUN27 JD 4): <program>.exe.local (file or folder), active ONLY when the main program
+ * has no manifest. Redirects non-KnownDLL loads (including full paths & version.dll) to <exe>.local\<base>
+ * (when directory) else <exe_dir>\<base>. Probed once after tt_main_module is set; 0-cost flag check when absent. */
+static int g_exe_local_mode = -1; /* -1 unprobed, 0 off, 1 file, 2 dir */
+static char g_exe_local_dir[4096];
+static char g_exe_app_dir[4096];
+static bool check_exe_local_redirect(const char *name, bool known, bool from_apiset, char *out, size_t outsz)
+{
+    if (known || from_apiset || !tt_main_module || !tt_main_module->unix_path) return false;
+    int mode = __atomic_load_n(&g_exe_local_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(mode == 0, 1)) return false;
+    if (mode < 0) {
+        int m = 0;
+        extern bool tt_main_has_manifest(void);   /* src/actctx.cpp */
+        if (!tt_main_has_manifest()) {
+            const char *up = tt_main_module->unix_path;
+            const char *sl = strrchr(up, '/');
+            if (sl && sl > up) {
+                size_t dlen = (size_t)(sl - up);
+                if (dlen < sizeof g_exe_app_dir) {
+                    memcpy(g_exe_app_dir, up, dlen);
+                    g_exe_app_dir[dlen] = 0;
+                    char want[512];
+                    snprintf(want, sizeof want, "%s.local", sl + 1);
+                    char found[4096];
+                    if (file_exists_ci(g_exe_app_dir, want, found, sizeof found)) {
+                        struct stat st;
+                        if (stat(found, &st) == 0) {
+                            if (S_ISDIR(st.st_mode)) {
+                                snprintf(g_exe_local_dir, sizeof g_exe_local_dir, "%s", found);
+                                m = 2;
+                            } else {
+                                m = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&g_exe_local_mode, m, __ATOMIC_RELEASE);
+        mode = m;
+        if (!mode) return false;
+    }
+    char bn[tt::module_name_max];
+    base_name_lower(name, bn, sizeof bn, false);
+    if (!bn[0]) return false;
+    if (mode == 2 && file_exists_ci(g_exe_local_dir, bn, out, outsz)) return true;
+    return file_exists_ci(g_exe_app_dir, bn, out, outsz);
+}
+
 static void d3d_without_device(tt_module *m);   /* below, at steam_redirect */
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)
 {
@@ -6899,7 +6950,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     };
     if (!only_builtin) {
         bool sys_path = false;
-        if (by_path && !restrict_rel) {
+        /* ACX-12: <program>.exe.local overrides both full paths and bare names (non-KnownDLLs, no manifest) */
+        if (check_exe_local_redirect(name, known, from_apiset, path, sizeof path)) {
+            have_file = true;
+            if (tt_module *o = from_file()) return take(o);
+        }
+        if (!have_file && by_path && !restrict_rel) {
             char *up = dll_unix_path(name, true);
             sys_path = up && in_system_dir(up);
             if (up && (access(up, R_OK) == 0 || (errno == EACCES && !sys_path))) { snprintf(path, sizeof path, "%s", up); have_file = true; }   /* (map_pe says why one that may not be read fails) */
@@ -7203,9 +7259,19 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         tt_richedit_attach(lname);
     }
     /* dcomp.dll loaded by a running program: composition swapchains are ours from now on (Godot makes its swapchain
-     * before its DComp device: review 107 R-L7). A load-time import (or a load from a DllMain at process start: this
-     * runs inside the start's pthread_once, LoadLibrary would wait for it): at its first DComp device. */
-    if (new_builtin && !strcmp(lname, "dcomp") && __atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE)) { extern void tt_dcomp_attach(void); tt_dcomp_attach(); }
+     * before its DComp device: review 107 R-L7). For a load-time import (before processes_attached), defer until
+     * tt_process_attach_all finishes and releases tt_loader_lock (GFX-22). */
+    if (new_builtin && !strcmp(lname, "dcomp")) {
+        extern void tt_dcomp_attach(void);
+        if (__atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE)) {
+            tt_dcomp_attach();
+        } else {
+            __atomic_store_n(&dcomp_attach_pending, true, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE) &&
+                __atomic_exchange_n(&dcomp_attach_pending, false, __ATOMIC_ACQ_REL))
+                tt_dcomp_attach();
+        }
+    }
     /* builtin_programs.cpp. After this load's unlock, but tt_loader_lock is recursive: a nested load (an import) still
      * runs this under the outer load's lock; a fast check for nearly every builtin (image_dlls, the cached stamp) */
     if (sys_file) { extern void tt_builtin_image_ensure(const char *lname); tt_builtin_image_ensure(lname); }
@@ -10032,7 +10098,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitializing, __ATOMIC_RELEASE);
         if (m != tt_main_module && !m->exe_as_library)
             __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_CALLED, __ATOMIC_RELEASE);
-        if (m != tt_main_module && !m->ldr->EntryPointActivationContext && pe_dir(m->base, 2)->Size && (tt_module_entry(m) || tls_callbacks(m)))
+        if (m != tt_main_module && !m->builtin && !m->ldr->EntryPointActivationContext && pe_dir(m->base, 2)->Size)
             m->ldr->EntryPointActivationContext = tt_actctx_of_dll((HMODULE)m->base);
     }
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
@@ -10262,6 +10328,11 @@ void tt_process_attach_all(void)
     release_snapshot(snap, rel0);
     __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
+    /* GFX-22: if dcomp.dll was imported at load time, install the DXGI composition swapchain hook now (off loader lock) */
+    if (__builtin_expect(__atomic_exchange_n(&dcomp_attach_pending, false, __ATOMIC_ACQ_REL), 0)) {
+        extern void tt_dcomp_attach(void);
+        tt_dcomp_attach();
+    }
     /* Windows LdrpInitializeProcess invokes PEB->PostProcessInitRoutine outside the loader lock,
      * without clearing the pointer, while ProcessInitializing is still set, then clears the flag. */
     if (tt_peb) {

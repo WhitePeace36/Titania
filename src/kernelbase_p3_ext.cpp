@@ -24,6 +24,7 @@
 #include "codepage.h"
 #include "fingerprint.h"
 #include "module_lookup.h"
+#include "nls.h"
 #include "timezones.h"
 #include "user.h"
 
@@ -2648,12 +2649,86 @@ static WINAPI BOOL tt_GetFileMUIPath(DWORD flags, const WCHAR *path, WCHAR *lang
 
 static pthread_mutex_t g_locale_ov_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, std::u16string> g_locale_overrides;
-static bool g_locale_overridden;   /* SetLocaleInfo was used: every date and number is formatted without the lock until then */
+static int g_locale_ov_state;   /* 0 = registry not loaded yet, 1 = loaded (no overrides), 2 = has overrides */
 static std::unordered_map<uint64_t, std::u16string> g_calendar_overrides;
+
+struct IntlRegEntry { DWORD lctype; const char16_t *name; };
+static const IntlRegEntry kIntlRegMap[] = {
+    { 0x000Cu, u"sList" },            { 0x000Du, u"iMeasure" },       { 0x000Eu, u"sDecimal" },
+    { 0x000Fu, u"sThousand" },        { 0x0010u, u"sGrouping" },      { 0x0011u, u"iDigits" },
+    { 0x0012u, u"iLZero" },           { 0x0013u, u"sNativeDigits" },  { 0x0014u, u"sCurrency" },
+    { 0x0015u, u"sIntlSymbol" },      { 0x0016u, u"sMonDecimalSep" }, { 0x0017u, u"sMonThousandSep" },
+    { 0x0018u, u"sMonGrouping" },     { 0x0019u, u"iCurrDigits" },    { 0x001Bu, u"iCurrency" },
+    { 0x001Cu, u"iNegCurr" },         { 0x001Du, u"sDate" },          { 0x001Eu, u"sTime" },
+    { 0x001Fu, u"sShortDate" },       { 0x0020u, u"sLongDate" },      { 0x0023u, u"iTime" },
+    { 0x0028u, u"s1159" },            { 0x0029u, u"s2359" },          { 0x0050u, u"sPositiveSign" },
+    { 0x0051u, u"sNegativeSign" },    { 0x0079u, u"sShortTime" },     { 0x1003u, u"sTimeFormat" },
+    { 0x1006u, u"sYearMonth" },       { 0x1009u, u"iCalendarType" },  { 0x100Au, u"iPaperSize" },
+    { 0x100Cu, u"iFirstDayOfWeek" },  { 0x100Du, u"iFirstWeekOfYear" },
+    { 0x1010u, u"iNegNumber" },       { 0x1014u, u"NumShape" },
+};
+
+static const char16_t *intl_reg_name(DWORD lctype)
+{
+    for (const auto &e : kIntlRegMap) if (e.lctype == lctype) return e.name;
+    return nullptr;
+}
+
+static void load_intl_reg_overrides_once(void)
+{
+    static __thread bool in_load;
+    if (in_load || !tt_main_module) return;
+    in_load = true;
+    DWORD saved_err = tt_get_last_error();
+    typedef LONG (WINAPI *open_t)(HKEY, LPCWSTR, DWORD, DWORD, HKEY *);
+    typedef LONG (WINAPI *query_t)(HKEY, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HKEY);
+    static open_t pOpen = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    static query_t pQuery = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    static close_t pClose = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    std::vector<std::pair<DWORD, std::u16string>> found;
+    if (pOpen && pQuery && pClose) {
+        HKEY hk = nullptr;
+        if (pOpen((HKEY)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */,
+                  (LPCWSTR)u"Control Panel\\International", 0, 0x20019u /* KEY_READ */, &hk) == 0 && hk) {
+            const tt_nls_locale *user = tt_nls_user();
+            for (const auto &e : kIntlRegMap) {
+                WCHAR val[256];
+                DWORD cb = sizeof val, type = 0;
+                if (pQuery(hk, (LPCWSTR)e.name, nullptr, &type, (BYTE *)val, &cb) == 0 &&
+                    type == 1 /* REG_SZ */ && cb >= 2) {
+                    size_t n = cb / 2;
+                    while (n > 0 && val[n - 1] == 0) n--;
+                    const WCHAR *def = tt_nls_str(user, e.lctype);
+                    size_t dn = def ? tt_wcslen(def) : 0;
+                    if (n != dn || (n && memcmp(val, def, n * sizeof(WCHAR)) != 0))
+                        found.emplace_back(e.lctype, std::u16string((const char16_t *)val, n));
+                }
+            }
+            pClose(hk);
+        }
+    }
+    {
+        tt::ScopedLock lk(g_locale_ov_lock);
+        for (auto &kv : found) {
+            uint64_t key = ((uint64_t)0x0400u << 32) | (uint64_t)(kv.first & 0xFFFFu);
+            g_locale_overrides.try_emplace(key, std::move(kv.second));
+        }
+        int next = g_locale_overrides.empty() ? 1 : 2;
+        __atomic_store_n(&g_locale_ov_state, next, __ATOMIC_RELEASE);
+    }
+    tt_set_last_error(saved_err);
+    in_load = false;
+}
 
 extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lctype, WCHAR *buf, int cap)
 {
-    if (!__atomic_load_n(&g_locale_overridden, __ATOMIC_ACQUIRE)) return -1;
+    int st = __atomic_load_n(&g_locale_ov_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st == 0, 0)) {
+        load_intl_reg_overrides_once();
+        st = __atomic_load_n(&g_locale_ov_state, __ATOMIC_ACQUIRE);
+    }
+    if (st < 2) return -1;
     tt::ScopedLock lk(g_locale_ov_lock);
     auto it = g_locale_overrides.find(((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu));
     if (it == g_locale_overrides.end() && lcid == user_lcid)
@@ -2670,45 +2745,31 @@ extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lct
 
 static bool is_mutable_lctype(DWORD lctype)
 {
-    switch (lctype) {
-    case 0x000Cu: /* LOCALE_SLIST */
-    case 0x000Du: /* LOCALE_IMEASURE */
-    case 0x000Eu: /* LOCALE_SDECIMAL */
-    case 0x000Fu: /* LOCALE_STHOUSAND */
-    case 0x0010u: /* LOCALE_SGROUPING */
-    case 0x0011u: /* LOCALE_IDIGITS */
-    case 0x0012u: /* LOCALE_ILZERO */
-    case 0x0013u: /* LOCALE_SNATIVEDIGITS */
-    case 0x0014u: /* LOCALE_SCURRENCY */
-    case 0x0015u: /* LOCALE_SINTLSYMBOL */
-    case 0x0016u: /* LOCALE_SMONDECIMALSEP */
-    case 0x0017u: /* LOCALE_SMONTHOUSANDSEP */
-    case 0x0018u: /* LOCALE_SMONGROUPING */
-    case 0x0019u: /* LOCALE_ICURRDIGITS */
-    case 0x001Bu: /* LOCALE_ICURRENCY */
-    case 0x001Cu: /* LOCALE_INEGCURR */
-    case 0x001Du: /* LOCALE_SDATE */
-    case 0x001Eu: /* LOCALE_STIME */
-    case 0x001Fu: /* LOCALE_SSHORTDATE */
-    case 0x0020u: /* LOCALE_SLONGDATE */
-    case 0x0023u: /* LOCALE_ITIME */
-    case 0x0028u: /* LOCALE_S1159 */
-    case 0x0029u: /* LOCALE_S2359 */
-    case 0x0050u: /* LOCALE_SPOSITIVESIGN */
-    case 0x0051u: /* LOCALE_SNEGATIVESIGN */
-    case 0x0079u: /* LOCALE_SSHORTTIME */
-    case 0x1003u: /* LOCALE_STIMEFORMAT */
-    case 0x1006u: /* LOCALE_SYEARMONTH */
-    case 0x1009u: /* LOCALE_ICALENDARTYPE */
-    case 0x100Au: /* LOCALE_IPAPERSIZE */
-    case 0x100Cu: /* LOCALE_IFIRSTDAYOFWEEK */
-    case 0x100Du: /* LOCALE_IFIRSTWEEKOFYEAR */
-    case 0x1010u: /* LOCALE_INEGNUMBER */
-    case 0x1014u: /* LOCALE_IDIGITSUBSTITUTION */
-        return true;
-    default:
-        return false;
+    return intl_reg_name(lctype) != nullptr;
+}
+
+static void write_intl_reg_override(DWORD lctype, const std::u16string &val)
+{
+    const char16_t *rname = intl_reg_name(lctype);
+    if (!rname || !tt_main_module) return;
+    DWORD saved_err = tt_get_last_error();
+    typedef LONG (WINAPI *create_t)(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HKEY *, DWORD *);
+    typedef LONG (WINAPI *set_t)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *close_t)(HKEY);
+    static create_t pCreate = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    static set_t pSet = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    static close_t pClose = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (pCreate && pSet && pClose) {
+        HKEY hk = nullptr;
+        if (pCreate((HKEY)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */,
+                    (LPCWSTR)u"Control Panel\\International", 0, nullptr, 0,
+                    0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
+            pSet(hk, (LPCWSTR)rname, 0, 1 /* REG_SZ */,
+                 (const BYTE *)val.c_str(), (DWORD)((val.size() + 1) * sizeof(WCHAR)));
+            pClose(hk);
+        }
     }
+    tt_set_last_error(saved_err);
 }
 
 static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
@@ -2723,10 +2784,22 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
         tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
     }
-    tt::ScopedLock lk(g_locale_ov_lock);
-    uint64_t key = ((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu);
-    g_locale_overrides[key] = std::move(wdata);
-    __atomic_store_n(&g_locale_overridden, true, __ATOMIC_RELEASE);
+    /* Ensure registry overrides are loaded before storing so we don't clobber or miss siblings */
+    if (__atomic_load_n(&g_locale_ov_state, __ATOMIC_ACQUIRE) == 0)
+        load_intl_reg_overrides_once();
+    DWORD ulcid = tt_nls_lcid(tt_nls_user());
+    bool is_user = (lcid == 0 || lcid == 0x0400u || lcid == ulcid);
+    {
+        tt::ScopedLock lk(g_locale_ov_lock);
+        uint64_t key = ((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu);
+        g_locale_overrides[key] = wdata;
+        if (is_user && lcid != 0x0400u)
+            g_locale_overrides[((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu)] = wdata;
+        if (is_user && lcid != ulcid)
+            g_locale_overrides[((uint64_t)ulcid << 32) | (uint64_t)(lctype & 0xFFFFu)] = wdata;
+        __atomic_store_n(&g_locale_ov_state, 2, __ATOMIC_RELEASE);
+    }
+    if (is_user) write_intl_reg_override(lctype, wdata);
     return TRUE;
 }
 

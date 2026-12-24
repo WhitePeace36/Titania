@@ -3768,7 +3768,7 @@ static bool next_tok_is_day_num(const WCHAR *p)
     return false;
 }
 /* picture strings: runs of the same letter, quoted literals with '' for a quote; names from the locale */
-static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYSTEMTIME_ &st, bool date, wbuf &out)
+static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYSTEMTIME_ &st, bool date, wbuf &out, DWORD no_ov = 0)
 {
     bool prev_was_day_num = false;
     for (const WCHAR *p = fmt; *p;) {
@@ -3795,7 +3795,7 @@ static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYS
         else if (!date && (c == 'h' || c == 'H')) { int h = c == 'h' ? (st.wHour % 12 ? st.wHour % 12 : 12) : st.wHour; out.num(h, run >= 2 ? 2 : 1); }
         else if (!date && c == 'm') out.num(st.wMinute, run >= 2 ? 2 : 1);
         else if (!date && c == 's') out.num(st.wSecond, run >= 2 ? 2 : 1);
-        else if (!date && c == 't') { const WCHAR *m = tt_nls_str(loc, st.wHour < 12 ? 0x28 : 0x29); out.adds(m, run == 1 ? 1 : 512); }
+        else if (!date && c == 't') { WCHAR ampm[64]; const WCHAR *m = tt_nls_info(loc, (st.wHour < 12 ? 0x28u : 0x29u) | no_ov, ampm, 64) > 0 ? ampm : tt_nls_str(loc, st.wHour < 12 ? 0x28 : 0x29); out.adds(m, run == 1 ? 1 : 512); }
         else for (int i = 0; i < run; i++) out.addw(c);
         p += run;
     }
@@ -3817,8 +3817,12 @@ static bool date_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMT
     SYSTEMTIME_ st;
     if (date) { st = *date; if (!valid_date(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; } }
     else now_local(&st);
-    if (!fmt) fmt = tt_nls_str(loc, (flags & 0x2) ? 0x20 : (flags & 0x8) ? 0x1006 : (flags & 0x80) ? 0x78 : 0x1F);   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
-    format_picture(loc, fmt, st, true, out);
+    WCHAR ov_fmt[256];
+    if (!fmt) {
+        DWORD lt = (flags & 0x2) ? 0x20u : (flags & 0x8) ? 0x1006u : (flags & 0x80) ? 0x78u : 0x1Fu;   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
+        fmt = tt_nls_info(loc, lt | (flags & 0x80000000u), ov_fmt, 256) > 0 ? ov_fmt : tt_nls_str(loc, lt);
+    }
+    format_picture(loc, fmt, st, true, out, flags & 0x80000000u);
     return true;
 }
 static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
@@ -3841,7 +3845,8 @@ static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMT
     SYSTEMTIME_ st;
     if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; } }
     else now_local(&st);
-    if (!fmt) fmt = tt_nls_str(loc, 0x1003);    /* LOCALE_STIMEFORMAT */
+    WCHAR ov_fmt[256];
+    if (!fmt) fmt = tt_nls_info(loc, 0x1003u | (flags & 0x80000000u), ov_fmt, 256) > 0 ? ov_fmt : tt_nls_str(loc, 0x1003);    /* LOCALE_STIMEFORMAT */
     WCHAR trimmed[256];
     if (flags & (0x1 | 0x2 | 0x4 | 0x8)) {
         auto is_tspec = [](WCHAR c) { return c == 'h' || c == 'H' || c == 'm' || c == 's' || c == 't'; };
@@ -3882,7 +3887,7 @@ static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMT
         memmove(trimmed, trimmed + start, (o - start) * sizeof(WCHAR)); o -= start;
         trimmed[o] = 0; fmt = trimmed;
     }
-    format_picture(loc, fmt, st, false, out);
+    format_picture(loc, fmt, st, false, out, flags & 0x80000000u);
     return true;
 }
 static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)

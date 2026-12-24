@@ -2821,6 +2821,11 @@ template <class F> BOOL enum_formats(const tt_nls_locale *L, bool proc, bool tim
         if (flags & ~(TIME_NOSECONDS | USE_CP_ACP)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
         lt = (flags & TIME_NOSECONDS) ? 0x79 : 0x1003;
     } else if (!date_format_type(flags, &lt)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    WCHAR ov[256];
+    if (tt_nls_info(L, lt, ov, 256) > 0) {
+        fn(ov);
+        return TRUE;
+    }
     const WCHAR *v = info_value(L, lt, false);
     if (!v) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     size_t n = tt_wcslen(v);

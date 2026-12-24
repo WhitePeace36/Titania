@@ -18,6 +18,7 @@
 #include "proclist.h"
 #include "util/handle_rights.h"
 #include "util/guest_copy.h"
+#include "util/host_name.h"
 #include "util/traced.h"
 #include "util/win_id.h"
 #include <errno.h>
@@ -152,7 +153,7 @@ std::string narrow(const WCHAR *w, size_t n)
 NTSTATUS nt_to_unix(const std::string &nt_in, UINT disposition, std::string &out)
 {
     std::string p = nt_in;
-    bool had_nt = false, is_unix = false;
+    bool had_nt = false;
     for (int depth = 0; depth < 8; depth++) {
         bool stripped = false;
         for (const char *pre : { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\GLOBAL??\\" })
@@ -166,12 +167,12 @@ NTSTATUS nt_to_unix(const std::string &nt_in, UINT disposition, std::string &out
         }
         break;
     }
-    if (had_nt && !strncasecmp(p.c_str(), "unix", 4) && (p.size() == 4 || p[4] == '\\' || p[4] == '/'))
-        is_unix = true;
-    else if (p.size() < 2 || p[1] != ':' || !isalpha((unsigned char)p[0]))
+    bool is_unix = had_nt && !strncasecmp(p.c_str(), "unix", 4) && (p.size() == 4 || p[4] == '\\' || p[4] == '/');
+    if (!is_unix && (p.size() < 2 || p[1] != ':' || !isalpha((unsigned char)p[0])))
         return ST_OBJECT_NAME_INVALID;   /* drive or \??\unix paths only */
     if (p.find('*') != std::string::npos || p.find('?') != std::string::npos) return ST_OBJECT_NAME_INVALID;
-    if (is_unix) p = std::string("\\\\?\\") + p;
+    /* Preserve verbatim \\?\ semantics for NT/\\?\ paths so trailing dots/spaces (e.g. R.E.M.) are not stripped */
+    if (had_nt) p = std::string("\\\\?\\") + p;
     char *u = tt_win_to_unix(p.c_str());
     if (!u) return ST_OBJECT_PATH_NOT_FOUND;
     out = u;
@@ -186,6 +187,49 @@ NTSTATUS nt_to_unix(const std::string &nt_in, UINT disposition, std::string &out
 }
 
 } // namespace
+
+/* Host Linux path -> Windows path that re-opens the exact same file (KL-28/KL-29):
+ * uses Sysnative on i386 when C:\windows\system32 would redirect to SysWOW64, and \\?\ when
+ * plain DOS normalization would strip trailing dots/spaces (e.g. "R.E.M."). */
+static std::string host_to_win_u8(const std::string &host, bool nt_form)
+{
+    std::string p = host;
+    if (p.empty() || p[0] != '/') {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof cwd)) return {};
+        p = std::string(cwd) + "/" + p;
+    }
+    char *w = tt_unix_to_win(p.c_str());
+    if (!w) return {};
+    std::string plain = w;
+    free(w);
+    auto leads_back = [&](const std::string &cand) -> bool {
+        char *back = tt_win_to_unix(cand.c_str());
+        bool same = back && tt_host_same_file(back, p);
+        free(back);
+        return same;
+    };
+    /* On i386, C:\windows\system32 redirects to SysWOW64 unless addressed via Sysnative (exempt dirs stay). */
+    if (!TT_64 && plain.size() >= 19 &&
+        !strncasecmp(plain.c_str() + 1, ":\\windows\\system32", 18) &&
+        (plain.size() == 19 || plain[19] == '\\')) {
+        std::string sysnat = plain.substr(0, 11) + "Sysnative" + plain.substr(19);
+        if (!leads_back(plain) && (leads_back(sysnat) || leads_back("\\\\?\\" + sysnat)))
+            plain = std::move(sysnat);
+    }
+    if (nt_form) return std::string("\\??\\") + plain;
+    if (leads_back(plain)) return plain;
+    std::string verb = std::string("\\\\?\\") + plain;
+    if (leads_back(verb)) return verb;
+    /* Fallback when parent directory does not yet exist: use \\?\ if any segment ends in '.' or ' ' */
+    for (size_t i = 0; i < plain.size(); i++) {
+        if ((plain[i] == '.' || plain[i] == ' ') && (i + 1 == plain.size() || plain[i + 1] == '\\'))
+            return verb;
+    }
+    return plain;
+}
+std::string tt_host_to_dos_path(const std::string &host) { return host_to_win_u8(host, false); }
+std::string tt_host_to_nt_path(const std::string &host) { return host_to_win_u8(host, true); }
 
 /* SysV helpers for unixlib.cpp (the Wine unix-library host functions) */
 NTSTATUS tt_utf8_to_utf16_n(WCHAR *d, ULONG db, ULONG *r, const char *s, ULONG sl) { return utf8_to_utf16(d, db, r, s, sl); }
@@ -318,15 +362,8 @@ static WINAPI NTSTATUS tt_wine_unix_to_nt_file_name(const char *name, WCHAR *buf
         p.push_back((char)ch);
     }
     if (p.empty()) return ST_INVALID_PARAMETER;
-    if (p[0] != '/') {
-        char cwd[4096];
-        if (!getcwd(cwd, sizeof cwd)) return ST_OBJECT_PATH_NOT_FOUND;
-        p = std::string(cwd) + "/" + p;
-    }
-    char *w = tt_unix_to_win(p.c_str());
-    if (!w) return ST_OBJECT_PATH_NOT_FOUND;
-    std::string nt = std::string("\\??\\") + w;
-    free(w);
+    std::string nt = tt_host_to_nt_path(p);
+    if (nt.empty()) return ST_OBJECT_PATH_NOT_FOUND;
     ULONG bytes = 0;
     utf8_to_utf16(nullptr, 0, &bytes, nt.c_str(), (ULONG)nt.size());
     size_t len_wchars = bytes / 2;
@@ -400,11 +437,17 @@ static CDECL char *tt_wine_get_unix_file_name(const WCHAR *dos)
         if (!ch) break;
         wdos.push_back((char16_t)ch);
     }
-    WCHAR full[1024];
-    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")((const WCHAR *)wdos.c_str(), 1024, full, nullptr);
-    if (!n || n >= 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::string dos_u8;
+    if (wdos.size() >= 4 && wdos[0] == u'\\' && wdos[1] == u'\\' && wdos[2] == u'?' && wdos[3] == u'\\') {
+        dos_u8 = narrow((const WCHAR *)wdos.c_str(), wdos.size());
+    } else {
+        WCHAR full[1024];
+        DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")((const WCHAR *)wdos.c_str(), 1024, full, nullptr);
+        if (!n || n >= 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        dos_u8 = narrow(full, n);
+    }
     std::string out;
-    NTSTATUS st = nt_to_unix(narrow(full, n), 3 /* FILE_OPEN_IF */, out);
+    NTSTATUS st = nt_to_unix(dos_u8, 3 /* FILE_OPEN_IF */, out);
     if (st && st != ST_NO_SUCH_FILE) { tt_set_last_error(st == ST_OBJECT_PATH_NOT_FOUND ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return nullptr; }
     char *r = (char *)tt_heap_alloc(out.size() + 1, false);
     if (r) memcpy(r, out.c_str(), out.size() + 1);
@@ -418,13 +461,11 @@ static CDECL WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
     if (!tt_safe_cstrnlen(unix_name, 32768, &ulen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
     if (!ulen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string p(unix_name, ulen);
-    if (p[0] != '/') { char cwd[4096]; if (!getcwd(cwd, sizeof cwd)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; } p = std::string(cwd) + "/" + p; }
-    char *w = tt_unix_to_win(p.c_str());
-    if (!w) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; }
-    int n = tt_utf8_to_utf16(w, -1, nullptr, 0);
+    std::string dos = tt_host_to_dos_path(p);
+    if (dos.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; }
+    int n = tt_utf8_to_utf16(dos.c_str(), -1, nullptr, 0);
     WCHAR *r = n > 0 ? (WCHAR *)tt_heap_alloc((size_t)n * 2, false) : nullptr;
-    if (r) tt_utf8_to_utf16(w, -1, r, n);
-    free(w);
+    if (r) tt_utf8_to_utf16(dos.c_str(), -1, r, n);
     return r;
 }
 

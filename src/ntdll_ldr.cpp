@@ -16,6 +16,7 @@
 #include "util/unwind_undo.h"
 #include "console_session.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 #include "util/res_lang.h"
 #include "util/unwind_lock.h"
@@ -358,10 +359,11 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
         if (eff & kUserDir) {
             /* AddDllDirectory's (newest first), then SetDllDirectory's: search_dll's order */
             std::vector<std::u16string> seen_user;
+            extern std::string tt_host_to_dos_path(const std::string &host);   /* proton_ntdll.cpp */
             for (const std::string &u : tt_dll_dirs_copy()) {
-                char *wp = tt_unix_to_win(u.c_str());
-                if (wp) {
-                    WCHAR *w16 = tt_u2w(wp, -1);
+                std::string wp = tt_host_to_dos_path(u);
+                if (!wp.empty()) {
+                    WCHAR *w16 = tt_u2w(wp.c_str(), -1);
                     if (w16) {
                         std::u16string cand((const char16_t *)w16);
                         bool dup = false;
@@ -369,7 +371,6 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
                         if (!dup) { append_search_dir(result, cand); seen_user.push_back(cand); }
                         free(w16);
                     }
-                    free(wp);
                 }
             }
             if (dll_n) {
@@ -627,14 +628,14 @@ extern bool tt_loader_lock_held(void); /* src/loader.cpp */
 namespace {
 
 struct MappedRegularFile {
+    uint8_t *owned = nullptr;
     const uint8_t *data = nullptr;
     size_t size = 0;
-    bool mapped = false;
-    ~MappedRegularFile() {
-        if (mapped && data && size) munmap((void *)data, size);
-    }
+    ~MappedRegularFile() { free(owned); }
 };
 
+/* H7P-15: Read regular PE files into a bounded fallible heap buffer via pread (never live disk mmap)
+ * so concurrent SetEndOfFile/ftruncate cannot kill the process with SIGBUS. Preserves fd seek offset. */
 NTSTATUS map_regular_file_handle(HANDLE file, MappedRegularFile *out)
 {
     LONG_PTR v = (LONG_PTR)file;
@@ -647,12 +648,17 @@ NTSTATUS map_regular_file_handle(HANDLE file, MappedRegularFile *out)
     struct stat st = {};
     if (fstat(obj->u.file.fd, &st) != 0 || !S_ISREG(st.st_mode)) return ST_INVALID_IMAGE_FORMAT;
     if (st.st_size < 0x40 || (uint64_t)st.st_size > 0xFFFFFFFFull) return ST_INVALID_IMAGE_FORMAT;
+    constexpr size_t kMaxPeRead = TT_64 ? (256u * 1024u * 1024u) : (64u * 1024u * 1024u);
     size_t sz = (size_t)st.st_size;
-    void *m = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, obj->u.file.fd, 0);
-    if (m == MAP_FAILED) return ST_NO_MEMORY;
-    out->data = (const uint8_t *)m;
-    out->size = sz;
-    out->mapped = true;
+    if (sz > kMaxPeRead) return ST_NO_MEMORY;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) return ST_NO_MEMORY;
+    ssize_t got = tt_pread_some(obj->u.file.fd, buf, sz, 0);
+    if (got < 0 || (size_t)got < 0x40u) { free(buf); return ST_INVALID_IMAGE_FORMAT; }
+    free(out->owned);
+    out->owned = buf;
+    out->data = buf;
+    out->size = (size_t)got;
     return ST_SUCCESS;
 }
 
@@ -1331,13 +1337,22 @@ namespace {
 
 struct AltResEntry {
     HMODULE alt_mod;
+    const uint8_t *base;
     SIZE_T size;
+    bool raw_file;
     USHORT lang_id;
     ULONG flags;
 };
 
+struct AltResModState {
+    std::unordered_map<USHORT, AltResEntry> loaded;   /* lang_id (0 = auto/preferred) -> loaded satellite */
+    std::unordered_set<USHORT> missed;                /* primary lang (or 0 for auto) already probed & missing */
+};
+
 pthread_mutex_t g_alt_res_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<HMODULE, AltResEntry> g_alt_res_map;
+std::unordered_map<HMODULE, AltResModState> g_alt_res_map;
+
+extern "C" bool tt_res_mui_config(HMODULE h, WCHAR *fallback_buf, size_t fallback_cap);   /* loader_api.cpp */
 
 void free_alt_mod(HMODULE alt)
 {
@@ -1345,6 +1360,75 @@ void free_alt_mod(HMODULE alt)
     KeepLastError keep;
     API(fl, "kernel32", FreeLibrary, BOOL (WINAPI *FreeLibrary_t)(HMODULE));
     if (fl) fl(alt);
+}
+
+std::u16string langid_to_folder(USHORT lid)
+{
+    if (const tt_nls_locale *loc = tt_nls_from_lcid(lid)) {
+        const WCHAR *nm = tt_nls_name(loc);
+        if (nm && nm[0]) return std::u16string((const char16_t *)nm);
+    }
+    return {};
+}
+
+HMODULE try_load_mui_candidates(HMODULE h, USHORT lang_id, ULONG flags, bool require_mui_res,
+                                const uint8_t **out_img_base, SIZE_T *out_img_size, bool *out_raw)
+{
+    std::u16string mod_path;
+    tt::with_module_by_addr(h, [h, &mod_path](tt_module *m) {
+        if (m && m->base == (uint8_t *)h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) && m->win_path)
+            mod_path.assign((const char16_t *)m->win_path);
+    });
+    if (mod_path.empty()) return nullptr;
+
+    size_t slash = mod_path.find_last_of(u"\\/");
+    std::u16string dir = (slash == std::u16string::npos) ? std::u16string() : mod_path.substr(0, slash + 1);
+    std::u16string fname = (slash == std::u16string::npos) ? mod_path : mod_path.substr(slash + 1);
+    bool mun_mode = (flags & 0x01000000u) != 0; /* LDR_LOAD_ALT_RESOURCE_MUN_MODE */
+    std::vector<std::u16string> candidates;
+    auto push_unique = [&](const std::u16string &cand) {
+        for (const auto &c : candidates) if (c == cand) return;
+        candidates.push_back(cand);
+    };
+    if (mun_mode) {
+        push_unique(dir + fname + u".mun");
+    } else if (lang_id & 0x3FFu) {
+        std::u16string folder = langid_to_folder(lang_id);
+        if (!folder.empty()) push_unique(dir + folder + u"\\" + fname + u".mui");
+    } else {
+        const WORD *ui = nullptr;
+        int k = tt_ui_languages(&ui);
+        for (int i = 0; i < k; i++) {
+            std::u16string folder = langid_to_folder(ui[i]);
+            if (!folder.empty()) push_unique(dir + folder + u"\\" + fname + u".mui");
+        }
+        WCHAR fb[64] = {};
+        if (tt_res_mui_config(h, fb, 64) && fb[0])
+            push_unique(dir + std::u16string((const char16_t *)fb) + u"\\" + fname + u".mui");
+        push_unique(dir + u"en-US\\" + fname + u".mui");
+        if (!require_mui_res) push_unique(dir + fname + u".mui");
+    }
+
+    KeepLastError keep;
+    API(lle, "kernel32", LoadLibraryExW, HMODULE (WINAPI *LoadLibraryExW_t)(const WCHAR *, HANDLE, DWORD));
+    if (!lle) return nullptr;
+
+    for (const auto &cand : candidates) {
+        HMODULE alt = lle((const WCHAR *)cand.c_str(), nullptr, 0x00000022u /* LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE */);
+        if (!alt) continue;
+        if (require_mui_res && !tt_res_mui_config(alt, nullptr, 0)) {
+            free_alt_mod(alt);
+            continue;
+        }
+        const uint8_t *b = nullptr;
+        size_t sz = 0;
+        resolve_module_image(alt, &b, &sz);
+        if (out_img_base) *out_img_base = b;
+        if (out_img_size) *out_img_size = sz;
+        if (out_raw) *out_raw = (((uintptr_t)alt & 3u) == 1u);
+        return alt;
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -1355,16 +1439,92 @@ extern "C" void tt_alt_res_unload(HMODULE h)
 {
     if (!h) return;
     tt_cursoricon_module_gone(h);
-    HMODULE alt = nullptr;
+    std::vector<HMODULE> to_free;
     {
         tt::ScopedLock l(g_alt_res_lock);
         auto it = g_alt_res_map.find(h);
         if (it != g_alt_res_map.end()) {
-            alt = it->second.alt_mod;
+            for (const auto &kv : it->second.loaded) to_free.push_back(kv.second.alt_mod);
             g_alt_res_map.erase(it);
         }
     }
-    if (alt) free_alt_mod(alt);
+    for (HMODULE alt : to_free) free_alt_mod(alt);
+}
+
+/* NLS2-2 (Win11 26100 RUN23 GI 4): resolve MUI satellite for resource lookup on a module with a MUI config.
+ * Returns true with *out_alt on hit; false with *out_err = 15100 (first miss) or 15105 (cached miss). */
+extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DWORD *out_err)
+{
+    if (out_alt) *out_alt = nullptr;
+    if (out_err) *out_err = 0;
+    if (!h) return false;
+    USHORT key = (lang_id & 0x3FFu) ? lang_id : 0u;
+    USHORT miss_key = (lang_id & 0x3FFu) ? (USHORT)(lang_id & 0x3FFu) : 0u;
+    {
+        tt::ScopedLock l(g_alt_res_lock);
+        auto it = g_alt_res_map.find(h);
+        if (it != g_alt_res_map.end()) {
+            auto lit = it->second.loaded.find(key);
+            if (lit != it->second.loaded.end()) {
+                if (out_alt) *out_alt = lit->second.alt_mod;
+                return true;
+            }
+            if (it->second.missed.count(miss_key)) {
+                if (out_err) *out_err = 15105u /* ERROR_MUI_FILE_NOT_LOADED */;
+                return false;
+            }
+        }
+    }
+    const uint8_t *b = nullptr;
+    SIZE_T sz = 0;
+    bool raw = false;
+    HMODULE alt = try_load_mui_candidates(h, key, 0, true, &b, &sz, &raw);
+    if (!alt) {
+        bool already_missed = false;
+        {
+            tt::ScopedLock l(g_alt_res_lock);
+            auto &st = g_alt_res_map[h];
+            already_missed = !st.missed.insert(miss_key).second;
+        }
+        if (out_err) *out_err = already_missed ? 15105u : 15100u /* ERROR_MUI_FILE_NOT_FOUND */;
+        return false;
+    }
+    HMODULE dup = nullptr;
+    HMODULE res_mod = alt;
+    {
+        tt::ScopedLock l(g_alt_res_lock);
+        auto &st = g_alt_res_map[h];
+        auto lit = st.loaded.find(key);
+        if (lit != st.loaded.end()) {
+            dup = alt;
+            res_mod = lit->second.alt_mod;
+        } else {
+            st.loaded[key] = { alt, b, sz, raw, key, 0 };
+        }
+    }
+    if (dup) free_alt_mod(dup);
+    if (out_alt) *out_alt = res_mod;
+    return true;
+}
+
+/* NLS2-2: check if a resource data entry pointer `res` belongs to one of `h`'s loaded MUI satellites. */
+extern "C" bool tt_alt_res_find_entry(HMODULE h, const void *res, uint8_t **out_base, size_t *out_size, bool *out_raw)
+{
+    if (!h || !res) return false;
+    uintptr_t p = (uintptr_t)res;
+    tt::ScopedLock l(g_alt_res_lock);
+    auto it = g_alt_res_map.find(h);
+    if (it == g_alt_res_map.end()) return false;
+    for (const auto &kv : it->second.loaded) {
+        uintptr_t lo = (uintptr_t)kv.second.base;
+        if (lo && kv.second.size && p >= lo && p - lo < kv.second.size) {
+            if (out_base) *out_base = (uint8_t *)kv.second.base;
+            if (out_size) *out_size = kv.second.size;
+            if (out_raw) *out_raw = kv.second.raw_file;
+            return true;
+        }
+    }
+    return false;
 }
 
 static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lang_id, void **out_base, SIZE_T *out_size, ULONG flags)
@@ -1377,6 +1537,7 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
     *out_base = nullptr;
     if (out_size) *out_size = 0;
 
+    USHORT key = (lang_id & 0x3FFu) ? lang_id : 0u;
     /* Check cache first */
     {
         void *hit_base = nullptr;
@@ -1385,10 +1546,15 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
         {
             tt::ScopedLock l(g_alt_res_lock);
             auto it = g_alt_res_map.find(h);
-            if (it != g_alt_res_map.end() && (lang_id == 0 || it->second.lang_id == lang_id)) {
-                hit_base = (void *)it->second.alt_mod;
-                hit_size = it->second.size;
-                hit = true;
+            if (it != g_alt_res_map.end()) {
+                auto lit = it->second.loaded.find(key);
+                if (lit == it->second.loaded.end() && key == 0 && !it->second.loaded.empty())
+                    lit = it->second.loaded.begin();
+                if (lit != it->second.loaded.end()) {
+                    hit_base = (void *)lit->second.alt_mod;
+                    hit_size = lit->second.size;
+                    hit = true;
+                }
             }
         }
         if (hit) {
@@ -1398,59 +1564,33 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
         }
     }
 
-    /* Locate module's on-disk path and probe companion .mui/.mun file */
-    std::u16string mod_path;
-    tt::with_module_by_addr(h, [h, &mod_path](tt_module *m) {
-        if (m && m->base == (uint8_t *)h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) && m->win_path)
-            mod_path.assign((const char16_t *)m->win_path);
-    });
-    if (mod_path.empty()) return ST_MUI_FILE_NOT_FOUND;
+    const uint8_t *b = nullptr;
+    SIZE_T sz = 0;
+    bool raw = false;
+    HMODULE alt = try_load_mui_candidates(h, key, flags, false, &b, &sz, &raw);
+    if (!alt) return ST_MUI_FILE_NOT_FOUND;
 
-    size_t slash = mod_path.find_last_of(u"\\/");
-    std::u16string dir = (slash == std::u16string::npos) ? std::u16string() : mod_path.substr(0, slash + 1);
-    std::u16string fname = (slash == std::u16string::npos) ? mod_path : mod_path.substr(slash + 1);
-    bool mun_mode = (flags & 0x01000000u) != 0; /* LDR_LOAD_ALT_RESOURCE_MUN_MODE */
-    std::vector<std::u16string> candidates;
-    if (mun_mode) {
-        candidates.push_back(dir + fname + u".mun");
-    } else {
-        candidates.push_back(dir + u"en-US\\" + fname + u".mui");
-        candidates.push_back(dir + fname + u".mui");
-    }
-
-    KeepLastError keep;
-    API(lle, "kernel32", LoadLibraryExW, HMODULE (WINAPI *LoadLibraryExW_t)(const WCHAR *, HANDLE, DWORD));
-    if (!lle) return ST_MUI_FILE_NOT_FOUND;
-
-    for (const auto &cand : candidates) {
-        HMODULE alt = lle((const WCHAR *)cand.c_str(), nullptr, 0x00000022u /* LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE */);
-        if (alt) {
-            const uint8_t *b = nullptr;
-            size_t sz = 0;
-            resolve_module_image(alt, &b, &sz);
-            HMODULE duplicate_to_free = nullptr;
-            void *res_base = nullptr;
-            SIZE_T res_size = 0;
-            {
-                tt::ScopedLock l(g_alt_res_lock);
-                auto it = g_alt_res_map.find(h);
-                if (it != g_alt_res_map.end()) {
-                    duplicate_to_free = alt;
-                    res_base = (void *)it->second.alt_mod;
-                    res_size = it->second.size;
-                } else {
-                    g_alt_res_map[h] = { alt, sz, lang_id, flags };
-                    res_base = (void *)alt;
-                    res_size = sz;
-                }
-            }
-            *out_base = res_base;
-            if (out_size) *out_size = res_size;
-            if (duplicate_to_free) free_alt_mod(duplicate_to_free);
-            return ST_SUCCESS;
+    HMODULE duplicate_to_free = nullptr;
+    void *res_base = nullptr;
+    SIZE_T res_size = 0;
+    {
+        tt::ScopedLock l(g_alt_res_lock);
+        auto &st = g_alt_res_map[h];
+        auto lit = st.loaded.find(key);
+        if (lit != st.loaded.end()) {
+            duplicate_to_free = alt;
+            res_base = (void *)lit->second.alt_mod;
+            res_size = lit->second.size;
+        } else {
+            st.loaded[key] = { alt, b, sz, raw, key, flags };
+            res_base = (void *)alt;
+            res_size = sz;
         }
     }
-    return ST_MUI_FILE_NOT_FOUND;
+    *out_base = res_base;
+    if (out_size) *out_size = res_size;
+    if (duplicate_to_free) free_alt_mod(duplicate_to_free);
+    return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModule(HMODULE h, void **out_base, SIZE_T *out_size, ULONG flags)
@@ -1462,15 +1602,15 @@ static WINAPI BOOLEAN tt_LdrUnloadAlternateResourceModuleEx(HMODULE h, ULONG fla
 {
     (void)flags;
     if (!h) return FALSE;
-    HMODULE to_free = nullptr;
+    std::vector<HMODULE> to_free;
     {
         tt::ScopedLock l(g_alt_res_lock);
         auto it = g_alt_res_map.find(h);
-        if (it == g_alt_res_map.end()) return FALSE;
-        to_free = it->second.alt_mod;
+        if (it == g_alt_res_map.end() || it->second.loaded.empty()) return FALSE;
+        for (const auto &kv : it->second.loaded) to_free.push_back(kv.second.alt_mod);
         g_alt_res_map.erase(it);
     }
-    free_alt_mod(to_free);
+    for (HMODULE m : to_free) free_alt_mod(m);
     return TRUE;
 }
 
@@ -1484,8 +1624,8 @@ static WINAPI BOOLEAN tt_LdrFlushAlternateResourceModules(void)
     std::vector<HMODULE> mods;
     {
         tt::ScopedLock l(g_alt_res_lock);
-        mods.reserve(g_alt_res_map.size());
-        for (const auto &kv : g_alt_res_map) mods.push_back(kv.second.alt_mod);
+        for (const auto &kv : g_alt_res_map)
+            for (const auto &skv : kv.second.loaded) mods.push_back(skv.second.alt_mod);
         g_alt_res_map.clear();
     }
     for (HMODULE m : mods) free_alt_mod(m);
@@ -1702,15 +1842,16 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         static_assert(sizeof(KEYED_DATA_ASM_META_) == (TT_64 ? 40 : 20), "ACTCTX_SECTION_KEYED_DATA_ASSEMBLY_METADATA ABI");
         static_assert(sizeof(ACTCTX_SECTION_KEYED_DATA_) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
         {
+            extern std::string tt_host_to_dos_path(const std::string &host);   /* proton_ntdll.cpp */
             char *q8 = tt_w2u((const WCHAR *)query.c_str(), -1);
             char unix_out[4096];
             if (q8 && tt_sxs_find_dll(nullptr, q8, unix_out, sizeof unix_out, nullptr)) {
-                if (char *wp = tt_unix_to_win(unix_out)) {
-                    if (WCHAR *ww = tt_u2w(wp, -1)) {
+                std::string wp = tt_host_to_dos_path(unix_out);
+                if (!wp.empty()) {
+                    if (WCHAR *ww = tt_u2w(wp.c_str(), -1)) {
                         redirected.assign((const char16_t *)ww);
                         free(ww);
                     }
-                    free(wp);
                 }
             }
             free(q8);

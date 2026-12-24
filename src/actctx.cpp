@@ -1467,14 +1467,12 @@ static std::string win_dir_of(const std::string &win_path)
     return win_path.substr(0, sl + 1);
 }
 
+extern std::string tt_host_to_dos_path(const std::string &host);   /* proton_ntdll.cpp */
+
 static std::string unix_to_win_str(const std::string &u)
 {
     if (u.empty()) return "";
-    char *w = tt_unix_to_win(u.c_str());
-    if (!w) return "";
-    std::string out = w;
-    free(w);
-    return out;
+    return tt_host_to_dos_path(u);
 }
 
 /* a manifest's COM/CLR/windowClass elements and assembly metadata; dir: where its files are */
@@ -2294,7 +2292,12 @@ bool tt_sxs_com_class(const GUID &clsid, tt_sxs_class *out)
 {
     if (!act_depth && __atomic_load_n(&sxs_proc_has_classes, __ATOMIC_ACQUIRE) == 0)
         return false;
-    return sxs_search_locked([&](const sxs_set &set) { const sxs_class *c = find_class(set, clsid); if (c) *out = c->info; return c != nullptr; });
+    bool ok = sxs_search_locked([&](const sxs_set &set) { const sxs_class *c = find_class(set, clsid); if (c) *out = c->info; return c != nullptr; });
+    if (ok && !out->file.empty() && out->file[0] == '/') {
+        std::string w = tt_host_to_dos_path(out->file);
+        if (!w.empty()) out->file = std::move(w);
+    }
+    return ok;
 }
 bool tt_sxs_com_progid(const char *progid, GUID *clsid)
 {
@@ -2317,6 +2320,8 @@ typedef struct { ULONG cbSize; DWORD dwFlags; LPCSTR lpSource; USHORT wProcessor
 /* the full path, however long (bug: from 1024 characters on a relative one stayed relative, the name of a module was cut); as it is when that fails */
 static std::u16string full_path(const WCHAR *path)
 {
+    if (path && path[0] == '\\' && path[1] == '\\' && path[2] == '?' && path[3] == '\\')
+        return std::u16string((const char16_t *)path, tt_wcslen(path));
     typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
     static const gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
     std::u16string r;
@@ -2420,6 +2425,12 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     ctx_publish(c);
     tt_set_last_error(0);
     return (HANDLE)c;
+}
+/* loader.cpp: true when the main program has an embedded (res 1) or external (<exe>.manifest) manifest (ACX-12) */
+bool tt_main_has_manifest(void)
+{
+    size_t len = 0;
+    return default_manifest(&len) != nullptr;
 }
 /* loader.cpp: a DLL's own context, from its manifest resource 2; NULL: it has none, or Windows would not make one of it */
 void *tt_actctx_of_dll(HMODULE dll)
@@ -2733,12 +2744,15 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    HMODULE mod_target = nullptr;
     if (is_hmod) {
         auto loc = tt::locate_module_by_addr(h);
         if (!loc.found || loc.base != h) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+        mod_target = (HMODULE)loc.base;
     } else if (is_addr) {
         auto loc = tt::locate_module_by_addr(h);
         if (!loc.found) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+        mod_target = (HMODULE)loc.base;
     }
     /* the fixed-size classes check the buffer before the handle, as Windows */
     if ((cls == 1 || cls == 5) && (!buf || size < (cls == 1 ? 2 * sizeof(void *) : 3 * sizeof(DWORD)))) {
@@ -2750,7 +2764,33 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
     if (use_active) {
         c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
         if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe */
-    } else if (!(is_hmod || is_addr)) {
+    } else if (is_hmod || is_addr) {
+        /* ACX-2 (Win11 26100 RUN26 IS 3): only a non-builtin DLL with manifest resource 2 has a context */
+        void *ep = nullptr;
+        bool need_lazy = false;
+        tt::with_module_by_addr(mod_target, [&](tt_module *m) {
+            if (!m || m == tt_main_module || m->builtin || !m->ldr) return;
+            ep = __atomic_load_n(&m->ldr->EntryPointActivationContext, __ATOMIC_ACQUIRE);
+            if (!ep) need_lazy = true;
+        });
+        if (!ep && need_lazy) {
+            if (void *fresh = tt_actctx_of_dll(mod_target)) {
+                bool installed = false;
+                tt::with_module_by_addr(mod_target, [&](tt_module *m) {
+                    if (!m || !m->ldr) return;
+                    void *expected = nullptr;
+                    if (__atomic_compare_exchange_n(&m->ldr->EntryPointActivationContext, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        ep = fresh;
+                        installed = true;
+                    } else {
+                        ep = expected;
+                    }
+                });
+                if (!installed) tt_actctx_release(fresh);
+            }
+        }
+        if (ep) c = ctx_ref((HANDLE)ep);
+    } else {
         c = ctx_ref(h);
         if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
@@ -2763,10 +2803,11 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         free(w);
         return v;
     };
+    const bool allow_proc = !c && !(is_hmod || is_addr) && h != INVALID_HANDLE_VALUE;
     if (cls == 2) {
         std::string rm, ad;
         ULONG asm_count = 0;
-        with_sxs_sets(c, !c, [&](const sxs_set *cs, const sxs_set *ps) {
+        with_sxs_sets(c, allow_proc, [&](const sxs_set *cs, const sxs_set *ps) {
             const sxs_set *set = cs ? cs : ps;
             if (set && (c || !set->asm_infos.empty() || !set->root_manifest_win.empty())) {
                 rm = set->root_manifest_win;
@@ -2816,7 +2857,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         memcpy(&idx, sub, sizeof idx);
         sxs_asm_info ai;
         bool ok = false;
-        with_sxs_sets(c, !c, [&](const sxs_set *cs, const sxs_set *ps) {
+        with_sxs_sets(c, allow_proc, [&](const sxs_set *cs, const sxs_set *ps) {
             const sxs_set *set = cs ? cs : ps;
             if (set && idx >= 1 && idx <= set->asm_infos.size()) {
                 ai = set->asm_infos[idx - 1];
@@ -2869,7 +2910,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         memcpy(&q, sub, sizeof q);
         std::string fname;
         bool ok = false;
-        with_sxs_sets(c, !c, [&](const sxs_set *cs, const sxs_set *ps) {
+        with_sxs_sets(c, allow_proc, [&](const sxs_set *cs, const sxs_set *ps) {
             const sxs_set *set = cs ? cs : ps;
             if (set && q.asm_idx < set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx].files.size()) {
                 fname = set->asm_infos[q.asm_idx].files[q.file_idx];
