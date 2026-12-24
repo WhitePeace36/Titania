@@ -1023,7 +1023,7 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
             eff = m64 & pm;
             if (!eff) return bad;
         } else {
-            if ((m64 & ~pm) && m64 == 0xFFFFFFFFull) m64 = pm;   /* Vista+: low 32 bits all-ones */
+            if ((m64 & ~pm) && (m64 == 0xFFFFFFFFull || m64 == ~0ull)) m64 = pm;   /* Vista+: all-ones (32- or 64-bit) */
             if (!m64 || (m64 & ~pm)) return bad;
             eff = m64;
         }

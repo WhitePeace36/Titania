@@ -475,6 +475,8 @@ static void test_anti1_and_wm3b(const WCHAR *self_exe)
         ga_new.Mask = prev_aff;
         CHECK(SetThreadGroupAffinity(pi.hThread, &ga_new, &ga_prev) && ga_prev.Mask == 1,
               "remote SetThreadGroupAffinity prev=%#Ix err=%lu", (size_t)ga_prev.Mask, GetLastError());
+        CHECK(SetThreadAffinityMask(pi.hThread, ~(DWORD_PTR)0) != 0,
+              "remote SetThreadAffinityMask(~0) err=%lu", GetLastError());
 
         /* Finding 1 (WM-3b): NtSetInformationThread(4) intersects with process mask (unlike SetThreadAffinityMask) */
         if (prev_aff > 1) {
