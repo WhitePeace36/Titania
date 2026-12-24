@@ -9295,6 +9295,7 @@ src/kernel32_vm.cpp            ^test_vm_free_unlocked_1440\b
 src/ntdll_vm.cpp               ^test_vm_free_unlocked_1440\b
 tests/test_addresses_1440.c    ^test_addresses_1440\b
 src/kernel32_vm.cpp            ^test_addresses_1440\b
+src/loader_image.cpp           ^test_addresses_1440\b
 tests/test_first_write_1440.c  ^test_first_write_1440\b
 src/kernel32_vm.cpp            ^test_first_write_1440\b
 src/writewatch.cpp             ^test_first_write_1440\b

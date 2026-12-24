@@ -546,13 +546,16 @@ static NTSTATUS not_pe_status(const uint8_t *f, size_t n)
 __thread NTSTATUS tt_loader::image_status;
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
+/* no file at the path: ERROR_MOD_NOT_FOUND; no right to read it, no memory, no descriptor left: that */
+static DWORD map_errno(int e) { return e == ENOENT || e == ENOTDIR ? (DWORD)ERROR_MOD_NOT_FOUND : tt_errno_to_win(e); }
 {
     image_status = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
+    if (fd < 0) { *err = map_errno(errno); return NULL; }
     if (!::tt_share_image_can_map(path)) { close(fd); *err = 32 /* ERROR_SHARING_VIOLATION */; return NULL; }
     struct stat st; fstat(fd, &st);
     /* only the headers and the sections' raw data are mapped, not data appended after them (an installer's
+    if (S_ISDIR(st.st_mode)) { close(fd); *err = ERROR_ACCESS_DENIED; return NULL; }
      * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
      * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */
     st.st_size = pe_mapped_length(fd, st.st_size);
@@ -564,7 +567,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     }
     uint8_t *file = ((uint8_t*)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
     struct FdClose { int fd; ~FdClose() { close(fd); } } fd_guard{ fd };   /* open until the headers are mapped from it */
-    if (file == MAP_FAILED) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
+    if (file == MAP_FAILED) { *err = map_errno(errno); return NULL; }
     struct Unmap { uint8_t *p; size_t n; ~Unmap() { munmap(p, n); } } file_guard{ file, (size_t)st.st_size };
     auto bad = [err](NTSTATUS s = (NTSTATUS)0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */) -> tt_module * {
         *err = 193; /* ERROR_BAD_EXE_FORMAT */ image_status = s; return NULL;

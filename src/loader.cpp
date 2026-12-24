@@ -6249,7 +6249,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
         if (by_path && !restrict_rel) {
             char *up = dll_unix_path(name);
             sys_path = up && in_system_dir(up);
-            if (up && access(up, R_OK) == 0) { snprintf(path, sizeof path, "%s", up); have_file = true; }
+            if (up && (access(up, R_OK) == 0 || (errno == EACCES && !sys_path))) { snprintf(path, sizeof path, "%s", up); have_file = true; }   /* (map_pe says why one that may not be read fails) */
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
             free(up);
             if (have_file && sys_path && tt_builtin_stub_file(path)) have_file = false;
