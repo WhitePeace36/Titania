@@ -2039,7 +2039,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
     for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-        if (term_take(t, ucv, pe ? &pw : NULL)) { cond_out.w = NULL; return; }   /* (declared terminated while it was inside a region, or stopped with locks) */
+        if (term_take(t, ucv, pe ? &pw : NULL)) { if (UC_PC(ucv) == (uintptr_t)term_deferred_entry) cond_out.w = NULL; return; }   /* (declared terminated while it was inside a region, or stopped with locks) */
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
         if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0) break;   /* (resumed: nobody waits for its stop) */
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
