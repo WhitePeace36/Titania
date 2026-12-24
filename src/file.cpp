@@ -21,6 +21,8 @@
 #include "util/sd_tail.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
+#include "util/dos_attrib.h"
+#include "util/volume.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include <sys/uio.h>
@@ -590,12 +592,13 @@ static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file
  * attr.CreateFileW.*): HIDDEN and SYSTEM of the file have to be named by CREATE_ALWAYS (bug: hidden settings were overwritten),
  * which then sets the ones it names; ARCHIVE is set by both */
 static constexpr DWORD NEW_CONTENTS_REFUSED = ~0u;
-static bool parse_dosattrib_val(const char *v, ssize_t n, DWORD *out);
-static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags)
+static const DWORD DOSATTRIB_READ = tt_file::DOSATTRIB_STORED | 0x1 /* READONLY: folders, and files where the mode cannot say it */ | 0x200 /* SPARSE_FILE: FSCTL_SET_SPARSE */;
+static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags, uint64_t *created)
 {
-    char v[32];
-    DWORD old = FILE_ATTRIBUTE_ARCHIVE;
-    parse_dosattrib_val(v, fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1), &old);
+    tt_dos_attrib d{ FILE_ATTRIBUTE_ARCHIVE };
+    if (tt_dos_attrib_get(fd, &d)) d.attrs &= DOSATTRIB_READ;
+    const DWORD old = d.attrs;
+    *created = d.created;
     if (create && (old & 6 /* HIDDEN | SYSTEM */ & ~flags)) return NEW_CONTENTS_REFUSED;
     const DWORD now = old | FILE_ATTRIBUTE_ARCHIVE | (create ? flags & 0x106 /* HIDDEN | SYSTEM | TEMPORARY */ : 0);
     return now != old ? now : 0;
@@ -1174,15 +1177,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         bn = bn ? bn + 1 : up;
         bool is_dotfile = bn[0] == '.' && strcmp(bn, ".") != 0 && strcmp(bn, "..") != 0;
         if (dos || (is_dotfile && (flags & 0x80u /* FILE_ATTRIBUTE_NORMAL */))) {
-            char v[20];
-            int vl = snprintf(v, sizeof v, "0x%x", (unsigned)dos);
-            if (vl > 0) fsetxattr(fd, "user.DOSATTRIB", v, (size_t)vl, 0);
+            tt_dos_attrib_set(fd, { dos });
         }
         if (is_ads) {   /* ours (tt_ads_sidecar_ours); a rename or delete of the file takes it along */
             tt_set_mark(fd, "user.titania.ads");
             if (base_up) tt_mark_streams(base_up);
         }
-        if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
+        if (flags & FILE_ATTRIBUTE_READONLY) { fchmod(fd, 0444); tt_readonly_attr(fd, true); }
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
         if (have_fst) tt_reparse_raw_del(fst.st_dev, fst.st_ino);
@@ -1200,7 +1201,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
         tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
-    const DWORD dos = attrs && existed && truncate && !is_ads && have_fst && S_ISREG(fst.st_mode) ? attrs_of_new_contents(fd, disp == CREATE_ALWAYS, flags) : 0;
+    uint64_t created = 0;
+    const DWORD dos = attrs && existed && truncate && !is_ads && have_fst && S_ISREG(fst.st_mode) ? attrs_of_new_contents(fd, disp == CREATE_ALWAYS, flags, &created) : 0;
     if (dos == NEW_CONTENTS_REFUSED) { tt_object_release(o); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     /* a file this call created is empty already: no change event for it */
     truncate = truncate && have_fst && fst.st_size;
@@ -1225,11 +1227,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.delete_on_close = false;
         tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
-    if (dos) {   /* (before the mode: user.* attributes need write permission) */
-        char v[20];
-        fsetxattr(fd, "user.DOSATTRIB", v, (size_t)snprintf(v, sizeof v, "0x%x", (unsigned)dos), 0);
-    }
-    if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
+    if (dos) tt_dos_attrib_set(fd, { dos, created });   /* (before the mode: user.* attributes need write permission) */
+    if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) { fchmod(fd, 0444); tt_readonly_attr(fd, true); }
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
@@ -2362,10 +2361,12 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
             free(wp);
         }
     }
-    if (fs && fl < 5) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }   /* "NTFS" does not fit: nothing filled (Win11) */
+    const char16_t *fat = tt_fat_name(fd), *kind = fat ? fat : u"NTFS";
+    const DWORD kl = fat ? 6 : 5;
+    if (fs && fl < kl) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }   /* "NTFS" does not fit: nothing filled (Win11) */
     if (name && (size_t)nl < lbl.size() + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
     if (name && !tt_mem_writable(name, (lbl.size() + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (fs && !tt_mem_writable(fs, 5 * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (fs && !tt_mem_writable(fs, kl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (maxc && !tt_mem_writable(maxc, sizeof *maxc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -2375,8 +2376,8 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     }
     if (serial) *serial = tt_fp::volume_serial(st.st_dev, fd, fp);
     if (maxc) *maxc = 255;
-    if (flags) *flags = 0x014500CFu;   /* NTFS flags (as GetVolumeInformationW / FileFsAttributeInformation: object IDs + open-by-FileId for Go ReadDir) */
-    if (fs) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
+    if (flags) *flags = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;   /* (as GetVolumeInformationW / FileFsAttributeInformation: object IDs + open-by-FileId for Go ReadDir) */
+    if (fs) memcpy(fs, kind, kl * sizeof(WCHAR));
     return TRUE;
 }
 /* NtReadFile/NtWriteFile: Rust's std does all handle I/O through them (stdout, stderr, files,
@@ -3176,21 +3177,10 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_bt
     return 0;
 }
 /* DOS attributes beyond what the mode bits say live in the "user.DOSATTRIB" extended attribute as
- * "0x%x", where Wine and Samba keep them, so prefixes stay interchangeable */
+ * "0x%x", where Wine and Samba keep them, so prefixes stay interchangeable (util/dos_attrib.h) */
 const DWORD tt_file::DOSATTRIB_STORED = 0x2 /* HIDDEN */ | 0x4 /* SYSTEM */ | 0x20 /* ARCHIVE */ | 0x100 /* TEMPORARY */ |
                                       0x1000 /* OFFLINE */ | 0x2000 /* NOT_CONTENT_INDEXED */;
-static bool parse_dosattrib_val(const char *v, ssize_t n, DWORD *out)
-{
-    if (n <= 0) return false;
-    char buf[32];
-    if ((size_t)n >= sizeof buf) n = sizeof buf - 1;
-    memcpy(buf, v, (size_t)n);
-    buf[n] = 0;
-    unsigned long x = strtoul(buf, nullptr, 0);
-    *out = (DWORD)x & (DOSATTRIB_STORED | 0x1 /* READONLY, for directories */ | 0x200 /* SPARSE_FILE: FSCTL_SET_SPARSE */);
-    return true;
-}
-static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out)
+static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, tt_btime *birth)
 {
     if (!path) return false;
     if (st) {
@@ -3207,46 +3197,49 @@ static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out)
         if (!lstat(path, &ls) && S_ISLNK(ls.st_mode))
             return tt_link_attrs_get(path, &ls, out);
     }
-    char v[32];
-    ssize_t n = getxattr(path, "user.DOSATTRIB", v, sizeof v - 1);
-    return parse_dosattrib_val(v, n, out);
+    tt_dos_attrib d;
+    if (!tt_dos_attrib_get(path, &d)) return false;
+    *out = d.attrs & DOSATTRIB_READ;
+    tt_dos_created(d, birth);
+    return true;
 }
-static DWORD attrs_from_stat_fd(int fd, tt_object *o, const struct stat *st, const char *fp_hint)
+/* birth: takes the creation time a program set */
+static DWORD attrs_from_stat_fd(int fd, tt_object *o, const struct stat *st, const char *fp_hint, tt_btime *birth = nullptr)
 {
     bool dir = S_ISDIR(st->st_mode);
     DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored = 0;
     bool has_dos = false;
     if (fd >= 0 && (!o || o->u.file.link != TT_FILE_LINK) && !S_ISLNK(st->st_mode)) {
-        char v[32];
-        ssize_t n = fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1);
-        if (n > 0) has_dos = parse_dosattrib_val(v, n, &stored);
-        else if (n < 0 && errno == EBADF) {
+        tt_dos_attrib d;
+        errno = 0;
+        if (tt_dos_attrib_get(fd, &d)) { has_dos = true; stored = d.attrs & DOSATTRIB_READ; tt_dos_created(d, birth); }
+        else if (errno == EBADF) {
             /* O_PATH fd: fgetxattr returns EBADF, fall back to path lookup */
             tt::Malloc<char> fp(fp_hint ? nullptr : tt_file_path_dup(o));
-            has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored);
+            has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored, birth);
         }
     } else {
         tt::Malloc<char> fp(fp_hint ? nullptr : tt_file_path_dup(o));
-        has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored);
+        has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored, birth);
     }
     if (has_dos) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
     if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
     if (S_ISSOCK(st->st_mode)) a |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
     return a ? a : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
 }
-DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const char *full)
+__attribute__((no_stack_protector)) DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const char *full, tt_btime *birth)   /* (no buffer here; every listed name comes through) */
 {
     bool dir = S_ISDIR(st->st_mode);
     DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored;
-    bool has_dos = read_dosattrib(full ? full : name, st, &stored);
+    bool has_dos = read_dosattrib(full ? full : name, st, &stored, birth);
     if (has_dos) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
     if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
     if (S_ISSOCK(st->st_mode)) a |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
     return a ? a : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
 }
-extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path)
+extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth)
 {
-    return tt_file::attrs_from_stat(st, path, path);
+    return tt_file::attrs_from_stat(st, path, path, birth);
 }
 
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow; } BY_HANDLE_FILE_INFORMATION;
@@ -3307,7 +3300,7 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
     if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself */
-    fi->dwFileAttributes = attrs_from_stat_fd(fd, o.get(), &st, fp) | rp;
+    fi->dwFileAttributes = attrs_from_stat_fd(fd, o.get(), &st, fp, &birth) | rp;
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&tt_atime(st, birth), &fi->ftLastAccessTime); unix_to_ft(&tt_mtime(st, birth), &fi->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
@@ -3357,13 +3350,12 @@ static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (c) unix_to_ft(&birth, c);
+    if (c) { attrs_from_stat_fd(fd, o.get(), &st, nullptr, &birth); unix_to_ft(&birth, c); }
     if (a) unix_to_ft(&tt_atime(st, birth), a);
     if (w) unix_to_ft(&tt_mtime(st, birth), w);
     return TRUE;
 }
-/* NULL, 0 and 0xFFFFFFFF'FFFFFFFF leave a time unchanged; Linux has no settable creation time, so that one
- * is accepted without effect */
+/* NULL, 0 and 0xFFFFFFFF'FFFFFFFF leave a time unchanged */
 static bool ft_to_ftime(const FILETIME *f, tt_ftime *t)
 {
     uint64_t v = f ? tt_filetime_to_ft100(*f) : 0;
@@ -3387,7 +3379,6 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
 {
     static void *s_sif;
     if (void *fn = tt_ntdll_hooked(&s_sif, "NtSetInformationFile")) return set_ftime_via_nt(fn, h, c, a, w);
-    (void)c;
     tt::Ref o = file_handle(h);
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD ha = tt_handle_access(h);
@@ -3404,6 +3395,7 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
             if (tt_handle_name(o.get(), &cur)) {
                 if (!tt_set_ftimes(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0)) {
                     if (is_lnk) tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
+                    if (c) tt_fd_created_set(o->u.file.fd, tt_filetime_to_ft100(*c));
                     return TRUE;
                 }
                 e = errno;
@@ -3412,6 +3404,7 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
         tt_set_last_error(tt_errno_to_win(e));
         return FALSE;
     }
+    if (c) tt_fd_created_set(o->u.file.fd, tt_filetime_to_ft100(*c));
     return TRUE;
 }
 static __attribute__((noinline)) WINAPI BOOL get_finfo_ex_via_nt(void *fn, HANDLE h, int cls, void *buf, DWORD size)
@@ -3508,10 +3501,10 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
+        tt_wr32_le(b + 32, attrs_from_stat_fd(fd, o.get(), &st, nullptr, &birth) | rp);
         unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&tt_atime(st, birth), &ft); memcpy(b + 8, &ft, 8);
         unix_to_ft(&tt_mtime(st, birth), &ft); memcpy(b + 16, &ft, 8);
         unix_to_ft(&tt_ctime(st, birth), &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
-        tt_wr32_le(b + 32, attrs_from_stat_fd(fd, o.get(), &st, nullptr) | rp);
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
         nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* a removed directory: DeletePending (libuv fs-event) */

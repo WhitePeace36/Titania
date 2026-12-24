@@ -5,6 +5,7 @@
 #include "nls.h"
 #include "util/ctime_proof.h"
 #include "util/dir_sort.h"
+#include "util/dos_attrib.h"
 #include "util/dos_wild.h"
 #include "util/close_error.h"
 #include "util/fd_sync.h"
@@ -14,10 +15,12 @@
 #include "util/nosuspend.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
+#include "util/volume.h"
 #include "util/win_path.h"
 #include "util/xattr_copy.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <linux/magic.h>
 #include <set>
 #include <unordered_map>
 #include <new>
@@ -227,17 +230,15 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
     }
 
     std::string base_w(wpath, (size_t)(c1 - wpath));
-    if (sname.empty()) {
-        /* Explicit default stream "file::$DATA" -> resolves to base file */
-        if (out_unix) {
-            *out_unix = tt_win_to_unix(base_w.c_str());
-            if (!*out_unix) return ERROR_PATH_NOT_FOUND;
-        }
-        return 0;
-    }
-
     char *bu = tt_win_to_unix(base_w.c_str());
     if (!bu) return ERROR_PATH_NOT_FOUND;
+    const char *sl = strrchr(bu, '/');   /* exFAT and FAT have no streams, the unnamed one's long name neither (run24 p51_sweep375) */
+    if (tt_fat_name(sl ? std::string(bu, (size_t)(sl + 1 - bu)).c_str() : ".")) { free(bu); return 123 /* ERROR_INVALID_NAME */; }
+    if (sname.empty()) {
+        /* Explicit default stream "file::$DATA" -> resolves to base file */
+        if (out_unix) *out_unix = bu; else free(bu);
+        return 0;
+    }
     if (!*bu || bu[strlen(bu) - 1] == '/' || tt_drive_root_path(bu)) { free(bu); return 123 /* ERROR_INVALID_NAME */; }
     std::string resolved;
     each_stream(bu, [&](const std::string &path, const char *stream) {
@@ -796,6 +797,39 @@ DWORD tt_file_get_attrs_w(const WCHAR *p)
     return r;
 }
 static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_w(p); }
+/* READONLY of a file, after the chmod: where that does nothing and says yes (ntfs-3g without "permissions") it is kept with the other attributes */
+void tt_readonly_attr(const char *u, bool ro)
+{
+    struct stat st;
+    tt_dos_attrib d{ FILE_ATTRIBUTE_ARCHIVE };
+    if (stat(u, &st) || !S_ISREG(st.st_mode) || (ro && !(st.st_mode & S_IWUSR))) return;
+    tt_dos_attrib_get(u, &d);
+    if (ro == (bool)(d.attrs & FILE_ATTRIBUTE_READONLY)) return;
+    d.attrs ^= FILE_ATTRIBUTE_READONLY;
+    tt_dos_attrib_set(u, d);
+}
+void tt_readonly_attr(int fd, bool ro)
+{
+    char p[32];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    tt_readonly_attr(p, ro);
+}
+/* The creation time of a file or folder that a program sets: 0 and -1 leave it. shortcut: where nothing keeps it (no extended attributes, a link
+ * itself, a full disk) it is dropped as ever and the call says yes, until that hurts */
+void tt_fd_created_set(int fd, uint64_t ft)
+{
+    char p[32];
+    struct stat st;
+    if (!ft || ft > INT64_MAX || fstat(fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    tt_dos_attrib d{ S_ISDIR(st.st_mode) ? 0u : (DWORD)FILE_ATTRIBUTE_ARCHIVE };
+    tt_dos_attrib_get(p, &d);
+    d.created = ft;
+    const bool unlock = !(st.st_mode & S_IWUSR);   /* user.* attributes need write permission */
+    if (unlock && chmod(p, (st.st_mode | S_IWUSR) & 07777)) return;
+    tt_dos_attrib_set(p, d);
+    if (unlock) chmod(p, st.st_mode & 07777);
+}
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
  * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. u: the host path (st: its stat), 0 or the Win32 error */
 static DWORD set_host_attrs(const char *u, const struct stat &st, DWORD a)
@@ -806,13 +840,12 @@ static DWORD set_host_attrs(const char *u, const struct stat &st, DWORD a)
     mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
     bool unlock = !dir && !(st.st_mode & S_IWUSR);
     if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) return tt_errno_to_win(errno);
-    DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
-    char v[16];
-    ssize_t on = getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);   /* SPARSE_FILE stays: only FSCTL_SET_SPARSE changes it */
-    if (on > 0) { v[on] = 0; keep |= (DWORD)strtoul(v, nullptr, 0) & 0x200; }
-    int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
-    int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
+    tt_dos_attrib d;   /* SPARSE_FILE stays: only FSCTL_SET_SPARSE changes it. The creation time too */
+    tt_dos_attrib_get(u, &d);
+    d.attrs = (d.attrs & 0x200) | (a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0)));
+    int xe = tt_dos_attrib_set(u, d) ? errno : 0;
     if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) return tt_errno_to_win(errno);
+    if (!dir && (a & FILE_ATTRIBUTE_READONLY)) tt_readonly_attr(u, true);
     if (xe && xe != ENOTSUP && xe != EPERM) return tt_errno_to_win(xe);   /* no xattrs: mode bits only */
     return 0;
 }
@@ -893,7 +926,7 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
     if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free_u(); return FALSE; }
     if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
     if (!d || !tt_mem_writable(d, sizeof(*d))) { free_u(); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free_u();
+    d->dwFileAttributes = attrs_from_stat(&st, u, nullptr, &birth) | rp; free_u();
     unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&tt_atime(st, birth), &d->ftLastAccessTime); unix_to_ft(&tt_mtime(st, birth), &d->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     d->nFileSizeHigh = (DWORD)(sz >> 32); d->nFileSizeLow = (DWORD)sz;
@@ -1003,18 +1036,19 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 2 /* MOVEFILE_COPY_ALLOWED: a file may go to another drive, as documented */); }
-/* the stored attributes of from, or none; from may be on a file system without them */
-static bool dosattrib_copy(int from, int to)
-{
-    char v[32];
-    const ssize_t n = fgetxattr(from, "user.DOSATTRIB", v, sizeof v);
-    return !(n > 0 ? fsetxattr(to, "user.DOSATTRIB", v, (size_t)n, 0) : fremovexattr(to, "user.DOSATTRIB")) || errno == ENODATA || errno == ENOTSUP;
-}
-/* the descriptor and the attributes of the replaced file stay. shortcut: its creation time does not, Linux sets none (FILE-DATES) */
+/* the creation time that the file shows, as what is kept */
+static uint64_t created_of(const tt_dos_attrib &d, const tt_btime &birth) { return d.created ? d.created : (uint64_t)tt_unix_ft64(&birth); }
+/* the descriptor, the attributes (with ARCHIVE: run26 p57_sweep410 q1440.over.*) and the creation time of the replaced file stay */
 static bool keep_merged(HANDLE from, HANDLE to)
 {
     tt::Ref f = tt::handle(from, TT_OBJ_FILE), t = tt::handle(to, TT_OBJ_FILE);
-    return f && t && !tt_sd_file_copy(f->u.file.fd, t->u.file.fd) && dosattrib_copy(f->u.file.fd, t->u.file.fd);
+    struct stat st; tt_btime birth;
+    if (!f || !t || tt_sd_file_copy(f->u.file.fd, t->u.file.fd) || tt_stat_birth(f->u.file.fd, "", AT_EMPTY_PATH, &st, &birth)) return false;
+    tt_dos_attrib d;
+    const bool stored = tt_dos_attrib_get(f->u.file.fd, &d);
+    d.attrs |= FILE_ATTRIBUTE_ARCHIVE;
+    d.created = created_of(d, birth);
+    return !tt_dos_attrib_set(t->u.file.fd, d) || errno == ENOTSUP || !stored;   /* (a full disk: the time alone is no reason to fail) */
 }
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 /* an older backup that is open or read-only stays, as for a rename over it (sweep113 link.ReplaceFile.backup_open; bug: it was replaced).
@@ -1131,6 +1165,8 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
         else {
             if (had_streams) setxattr(ud, TT_STREAMS_XATTR, "1", 1, 0);   /* they stay under the name */
             tt_streams_move(us, ud, true);
+            tt_dos_attrib d;
+            if (ub && tt_dos_attrib_get(ub, &d) && !(d.attrs & FILE_ATTRIBUTE_ARCHIVE)) { d.attrs |= FILE_ATTRIBUTE_ARCHIVE; tt_dos_attrib_set(ub, d); }   /* (q1440.over.*) */
             ok = TRUE;
         }
         tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub);
@@ -1157,7 +1193,7 @@ static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWST
 typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ done, LARGE_INTEGER_ stream_size, LARGE_INTEGER_ stream_done,
                                         DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
 typedef int (WINAPI *copy2_progress_t)(const void *message, void *data);   /* 0 to 3 as PROGRESS_*, 4 pause */
-struct copy_calls { copy_progress_t ex; copy2_progress_t two; void *data; BOOL *cancel; bool sync; /* the source is deleted next: the copy has to be on the disk (NFS, FUSE and quotas refuse it only then) */ };
+struct copy_calls { copy_progress_t ex; copy2_progress_t two; void *data; BOOL *cancel; bool over; /* tt_copy_file_over */ bool sync; /* the source is deleted next: the copy has to be on the disk (NFS, FUSE and quotas refuse it only then) */ };
 enum { C2_CHUNK_STARTED = 1, C2_CHUNK_FINISHED, C2_STREAM_STARTED, C2_STREAM_FINISHED, C2_ERROR = 6 };
 /* COPYFILE2_MESSAGE: v is (chunk, its size,) stream size (, stream done), total (, total done) */
 struct copy2_message { DWORD type, pad, stream, flags; HANDLE src, dst; alignas(8) uint64_t v[6]; };
@@ -1196,6 +1232,11 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     const bool there = ubp && !stat(ubp, &ds);
     if (there && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) { tt_handle_close_if(h1, s.get()); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
     if (call.sync && there && !S_ISREG(ds.st_mode)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* a device keeps nothing: the source would be lost */
+    tt_dos_attrib from{ FILE_ATTRIBUTE_ARCHIVE }, old{ FILE_ATTRIBUTE_ARCHIVE };
+    const bool stored = tt_dos_attrib_get(s->u.file.fd, &from);
+    if (there) tt_dos_attrib_get(ubp, &old);
+    /* the source has to have the target's HIDDEN and SYSTEM (run26 p57_sweep410 q1440.over.*; bug: hidden settings were overwritten); a move does not mind */
+    if (there && S_ISREG(ds.st_mode) && !(flags & 1) && !call.over && !call.sync && (old.attrs & 6 & ~from.attrs)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     const bool old_streams = there && !to_stream && has_streams(ubp, true);
     /* the source is a stream of the target (or nobody can say): it goes neither with the target's old streams nor with a target that failed (bug, DATA LOSS) */
     bool own = false;
@@ -1313,12 +1354,14 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     if (keep) {   /* the source's last-write time and attributes */
         const tt_ftime ts[2] = { tt_atime(ss, sb), tt_mtime(ss, sb) };
         tt_set_ftimes(out, nullptr, ts);
-        if (there) dosattrib_copy(s->u.file.fd, out);
-        else {
-            char v[32]; ssize_t xl = fgetxattr(s->u.file.fd, "user.DOSATTRIB", v, sizeof v);
-            if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
-        }
-        if (!(ss.st_mode & S_IWUSR)) fchmod(out, ss.st_mode & 0555 & 07777);
+        /* A copy is a new file, one onto a file keeps that one's creation time and, if it is no move, some attributes (q1440.over.*); a moved file keeps its own time */
+        const bool ro = !(ss.st_mode & S_IWUSR) || (from.attrs & FILE_ATTRIBUTE_READONLY);
+        tt_dos_attrib d{ from.attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY, call.sync ? created_of(from, sb) : old.created };
+        /* (recorded for sources with READONLY, HIDDEN and ARCHIVE; with others the target gets the source's as they are, until Windows is asked: FAT-1) */
+        if (there && !call.sync && !(from.attrs & ~0x23u)) d.attrs |= FILE_ATTRIBUTE_ARCHIVE | (old.attrs & 0x2100 /* NOT_CONTENT_INDEXED | TEMPORARY */);
+        if (stored || d.created || d.attrs != FILE_ATTRIBUTE_ARCHIVE) tt_dos_attrib_set(out, d);
+        else if (there) fremovexattr(out, TT_DOSATTRIB);
+        if (ro) { fchmod(out, ss.st_mode & 0555 & 07777); tt_readonly_attr(out, true); }
         if (int e = call.sync ? tt_fd_sync(out, false) : 0) { err = tt_errno_to_win(e); keep = false; }
     }
     if (!keep && can_delete_dst) {   /* also a target that was there: sweep113 volume.full.CopyFile.over_existing, sweep117 cancel_at_*.over_existing */
@@ -1331,7 +1374,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     tt_set_last_error(0);
     return TRUE;
 }
-static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync) { return copy_file(a, b, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, sync }); }
+static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync) { return copy_file(a, b, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, false, sync }); }
+WINAPI BOOL tt_copy_file_over(const WCHAR *a, const WCHAR *b, BOOL fail) { tt::U8 x(a), y(b); return copy_file(x, y, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, true, false }); }
 static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, {}); }
 static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
 { if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::U8 x(a), y(b); return copy_file(x, y, f, { p, nullptr, d, c }); }
@@ -2015,7 +2059,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG
     if (p && !p[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = a ? tt_win_to_unix(a) : nullptr; free(a);
     if (!u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    struct statvfs s; struct stat st; int r = statvfs(u, &s);
+    struct statvfs s; struct stat st; int r = tt_statvfs(u, &s);
     bool dir = !r && !stat(u, &st) && S_ISDIR(st.st_mode);
     free(u);
     if (r) { tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno)); return FALSE; }
@@ -2050,7 +2094,7 @@ static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION
         free(a);
     }
     struct statvfs s;
-    int r = u ? statvfs(u, &s) : (errno = ENOENT, -1);
+    int r = u ? tt_statvfs(u, &s) : (errno = ENOENT, -1);
     DWORD err = r ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
     free(u);
     if (err) {
@@ -2190,10 +2234,14 @@ static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DW
     char root_key[4] = { (char)('a' + d), ':', '\\', 0 };
     std::u16string lbl;
     tt_lookup_custom_vol_label(root_key, lbl);
-    if (fs && fl < 5) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    char *u = tt_win_to_unix(std::string({ (char)('A' + d), ':', '\\' }).c_str());
+    const char16_t *fat = u ? tt_fat_name(u) : nullptr, *kind = fat ? fat : u"NTFS";
+    free(u);
+    const DWORD kl = fat ? 6 : 5;
+    if (fs && fl < kl) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
     if (name && (size_t)nl < lbl.size() + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
     if (name && !tt_mem_writable(name, (lbl.size() + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (fs && !tt_mem_writable(fs, 5 * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (fs && !tt_mem_writable(fs, kl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (maxc && !tt_mem_writable(maxc, sizeof *maxc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -2204,8 +2252,8 @@ static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DW
     if (serial) *serial = drive_serial(d);
     /* NTFS volume flags: CASE_SENSITIVE_SEARCH | CASE_PRESERVED_NAMES | UNICODE_ON_DISK | PERSISTENT_ACLS |
      * SUPPORTS_SPARSE_FILES | SUPPORTS_REPARSE_POINTS | SUPPORTS_OBJECT_IDS | NAMED_STREAMS | SUPPORTS_HARD_LINKS | SUPPORTS_OPEN_BY_FILE_ID */
-    if (maxc) *maxc = 255; if (flags) *flags = 0x014500CFu;
-    if (fs) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
+    if (maxc) *maxc = 255; if (flags) *flags = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;
+    if (fs) memcpy(fs, kind, kl * sizeof(WCHAR));
     return TRUE;
 }
 
@@ -2242,9 +2290,17 @@ bool tt_dir_case_alias(const char *dir, const struct dirent *e)
 }
 /* An entry that no listing shows: a case alias; a stream of a file beside it, or of one that went while the folder was read and took it along (bug:
  * a program that deletes what it lists got "old:s" after "old"; NtQueryDirectoryFile showed every stream). Not a file that a Linux program named
- * "Movie: Part 2.mkv" (bug: no listing had it when there was a "Movie"). */
+ * "Movie: Part 2.mkv" (bug: no listing had it when there was a "Movie"). And what is left of a deleted file that is still open: NFS and libfuse
+ * rename it (".nfs" and 24, ".fuse_hidden" and 16 or more hexadecimal digits) until it is closed. */
 bool tt_dir_hides(const char *dir, const struct dirent *e)
 {
+    if (e->d_name[0] == '.' && (e->d_name[1] == 'n' || e->d_name[1] == 'f')) {
+        const bool nfs = !strncmp(e->d_name, ".nfs", 4);
+        const char *digits = nfs ? e->d_name + 4 : !strncmp(e->d_name, ".fuse_hidden", 12) ? e->d_name + 12 : "";
+        const size_t n = strspn(digits, "0123456789abcdef");
+        struct statfs fs;
+        if (n >= (nfs ? 24 : 16) && !digits[n] && !statfs(dir, &fs) && (uint32_t)fs.f_type == (nfs ? NFS_SUPER_MAGIC : FUSE_SUPER_MAGIC)) return true;
+    }
     if (const char *c = strchr(e->d_name, ':'); c && c > e->d_name && c[1] && (e->d_type == DT_REG || e->d_type == DT_UNKNOWN)) {
         const std::string p = std::string(dir) + "/", full = p + e->d_name;
         struct stat st;
@@ -2764,7 +2820,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
     }
     return false;
 }
-static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st, const find_meta &m)
+static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st, find_meta &m)
 {
     memset(fd, 0, sizeof *fd);
     if (m.is_pipe) {
@@ -2772,20 +2828,20 @@ static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct 
         fd->nFileSizeLow = (DWORD)st->st_size;
         return;
     }
-    fd->dwFileAttributes = attrs_from_stat(st, name, m.full_path.c_str());
+    fd->dwFileAttributes = attrs_from_stat(st, name, m.full_path.c_str(), &m.birth);
     if (!m.full_path.empty() && m.tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = m.tag; }
     unix_to_ft(&m.birth, &fd->ftCreationTime); unix_to_ft(&tt_atime(*st, m.birth), &fd->ftLastAccessTime); unix_to_ft(&tt_mtime(*st, m.birth), &fd->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
     fd->nFileSizeHigh = (DWORD)(sz >> 32); fd->nFileSizeLow = (DWORD)sz;
 }
 /* the name in the file functions' code page (characters it lacks become best fit or '?', as on Windows) */
-static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st, const find_meta &m)
+static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st, find_meta &m)
 {
     fill_find_meta(fd, name, st, m);
     if (tt_cp_is_utf8(tt_file_cp())) snprintf(fd->cFileName, MAX_PATH, "%s", name);
     else { tt::A16 w(name, -1, 65001); int k = tt_utf16_to_mb(tt_file_cp(), w, -1, fd->cFileName, MAX_PATH); if (k < 0) fd->cFileName[MAX_PATH - 1] = 0; }
 }
-static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct stat *st, const find_meta &m)
+static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct stat *st, find_meta &m)
 {
     WIN32_FIND_DATAA a; fill_find_meta(&a, name, st, m);
     memset(fd, 0, sizeof *fd);
@@ -2950,10 +3006,18 @@ static tt_object *find_open(const char *wpat)
     o->u.find.dir = l; o->u.find.dirpath = ud;
     o->u.find.pattern = strdup(q.c_str());
     if (!o->u.find.pattern) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (d && literal && !known && tt_dir_case_exact(dirfd(d))) {
-        if (plain_dir) exact_dir_keep(ds, dirfd(d));
-        settled = find_literal(wpat, ud, pat, found);
+    if (d && literal && !known) {
+        const bool exact = tt_dir_case_exact(dirfd(d));
+        if (exact && plain_dir) exact_dir_keep(ds, dirfd(d));
+        char is[NAME_MAX + 1];
+        extern int tt_dir_spelling(const char *dir_path, int fd, const std::string &comp, char out[NAME_MAX + 1]);   /* process_env.cpp */
+        /* where the file system ignores the case, the kept list knows how the name is written (bug: each search read the whole folder) */
+        const int spelled = exact ? 1 : tt_dir_spelling(ud, dirfd(d), pat, is);
+        settled = spelled >= 0 && find_literal(wpat, ud, pat, found);
+        if (!exact && settled && found.empty() == (spelled == 1)) settled = false;   /* it came or went just now */
+        else if (!exact && settled && spelled == 1) found = is;
         if (settled) { closedir(d); l->dir = nullptr; }
+        else found.clear();
     }
     if (!found.empty()) l->names.push_back(std::move(found));   /* none: ERROR_FILE_NOT_FOUND */
     if (l->dir && !is_drive_root_dir(ud)) for (const char *dot : { ".", ".." }) if (find_match_dos(ud, o->u.find.pattern, dot)) l->names.push_back(dot);
@@ -3170,8 +3234,10 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
     std::sort(items.begin() + !S_ISDIR(st.st_mode), items.end(), [](const auto &a, const auto &b) {
         return std::lexicographical_compare(a.second.begin(), a.second.end(), b.second.begin(), b.second.end(), [](char16_t x, char16_t y) { return tt_upcase16(x) < tt_upcase16(y); });
     });
+    const bool fat = tt_fat_name(u);
     free(u);
 
+    if (fat) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (items.empty()) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }

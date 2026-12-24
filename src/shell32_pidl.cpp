@@ -9,6 +9,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/k32_alloc.h"
+#include "util/copy_over.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -865,7 +866,7 @@ public:
         if (nm.find('\\') != wstr::npos || nm.find('/') != wstr::npos) return E_INVALIDARG;
         wstr dst = join_path(dst_dir, nm);
         auto hl = TT_BUILTIN_FN("kernel32", CreateHardLinkW, BOOL, const WCHAR *, const WCHAR *, void *);
-        auto cf = TT_BUILTIN_FN("kernel32", CopyFileW, BOOL, const WCHAR *, const WCHAR *, BOOL);
+        auto cf = tt_copy_file_over;
         BOOL ok = (hl && hl(dst.c_str(), src.c_str(), nullptr));
         if (!ok && cf) ok = cf(src.c_str(), dst.c_str(), (flags & 0x2u) ? FALSE : TRUE);
         if (!ok) return last_err_hr();

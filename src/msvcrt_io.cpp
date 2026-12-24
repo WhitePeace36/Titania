@@ -17,6 +17,7 @@
 #include "util/file_times.h"
 #include "util/filetime.h"
 #include "crt_locale.h"
+#include "util/dos_attrib.h"
 #include "util/win_id.h"
 #include "util/unwind_lock.h"
 #include <errno.h>
@@ -1101,7 +1102,7 @@ extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, tt_btime *birth, int
     tt_object *o = tt_handle_get(i->handle, TT_OBJ_FILE);
     if (!o) { errno = EBADF_; return -1; }
     int r;
-    { KeepErrno k; r = o->u.file.fd >= 0 ? tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, st, birth) : -1; }
+    { KeepErrno k; r = o->u.file.fd >= 0 ? tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, st, birth) : -1; tt_dos_attrib d; if (!r && tt_dos_attrib_get(o->u.file.fd, &d)) tt_dos_created(d, birth); }
     tt_object_release(o);
     if (r) { errno = EBADF_; return -1; }
     *kind = 1;

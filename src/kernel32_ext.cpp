@@ -28,6 +28,7 @@
 #include "module_lookup.h"
 #include "proc_page.h"
 #include "fingerprint.h"
+#include "util/volume.h"
 #include <fcntl.h>
 #include <poll.h>
 #include "nls.h"
@@ -383,7 +384,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     }
     if (t_dir) { free(l); free(t); return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
     if (w_has_trailing_sep(target)) { free(l); free(t); return set_error_ret(267 /* ERROR_DIRECTORY */, FALSE); }
-    DWORD e = !::link(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_path_error(l, errno);
+    DWORD e = !::link(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == EPERM && tt_fat_name(t) ? ERROR_INVALID_FUNCTION : tt_path_error(l, errno);
     if (!e) tt_ci_cache_invalidate_dir(l);
     free(l); free(t);
     return e ? set_error_ret(e, FALSE) : TRUE;
@@ -485,7 +486,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
         }
     }
     if (!t) { free(l); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    DWORD e = !symlink(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_path_error(l, errno);
+    DWORD e = !symlink(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == EPERM && tt_fat_name(std::string(l, (size_t)(strrchr(l, '/') + 1 - l)).c_str()) ? ERROR_INVALID_FUNCTION : tt_path_error(l, errno);
     if (!e) {
         tt_ci_cache_invalidate_dir(l);
         tt_link_mark_set(l, TT_REPARSE_TAG_SYMLINK, flags & 1);

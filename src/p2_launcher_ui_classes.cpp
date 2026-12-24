@@ -48,6 +48,7 @@
 #include "winrt.h"
 #include "oleauto.h"
 #include "fingerprint.h"
+#include "util/copy_over.h"
 extern uint8_t *tt_current_peb(void);
 
 #include <pthread.h>
@@ -11676,7 +11677,7 @@ static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst)
 {
     std::vector<KfItem> items;
     if (tt_host_protected((const WCHAR *)src.c_str()) || tt_host_protected((const WCHAR *)dst.c_str()) || kf_nested(src, dst)) return false;
-    auto cfw = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    auto cfw = tt_copy_file_over;
     if (!cfw || !kf_list_tree(src, dst, {}, items)) return false;
     kf_ensure_dir(dst);
     if (!kf_dir_exists(dst)) return false;
@@ -13538,7 +13539,7 @@ public:
             if (mf((const WCHAR *)src.c_str(), (const WCHAR *)dst.c_str(), 1u | 2u /* REPLACE_EXISTING | COPY_ALLOWED */))
                 return S_OK;
         } else {
-            auto cf = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+            auto cf = tt_copy_file_over;
             if (!cf) return E_FAIL;
             if (cf((const WCHAR *)src.c_str(), (const WCHAR *)dst.c_str(), FALSE))
                 return S_OK;

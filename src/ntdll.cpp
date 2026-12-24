@@ -50,6 +50,7 @@
 #include "display.h"
 #include "hid.h"
 #include "nls.h"
+#include "util/volume.h"
 #include <dirent.h>
 #include <signal.h>
 #include <poll.h>
@@ -84,7 +85,7 @@ time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
 ULONG tt_link_tag(const char *path);   /* file_path.cpp: a reparse link's tag (Windows-made: its own) */
 ULONG tt_file_link_tag(tt_object *o);   /* file.cpp: a TT_FILE_LINK handle's tag, by the link's name now */
 DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct stat *st, ULONG *tag);   /* file_path.cpp */
-extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
+extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
 extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra);   /* file.cpp */
 extern bool tt_fd_path(int fd, std::string *out);   /* share.cpp */
@@ -367,9 +368,10 @@ static __attribute__((noinline)) uint32_t vol_serial(HANDLE h, const file_info &
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     return tt_fp::volume_serial(fi.st.st_dev, o ? o->u.file.fd : -1, fi.path.empty() ? nullptr : fi.path.c_str());
 }
-DWORD attrs_of(const struct stat &st, const std::string &path)
+/* birth: takes the creation time a program set */
+DWORD attrs_of(const struct stat &st, const std::string &path, tt_btime *birth = nullptr)
 {
-    return tt_file_attrs_from_stat(&st, path.c_str());
+    return tt_file_attrs_from_stat(&st, path.c_str(), birth);
 }
 std::u16string win_name(const std::string &unix_path)
 {
@@ -1271,11 +1273,11 @@ bool tt_ndis_ioctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *ou
 struct FBASIC { int64_t Creation, Access, Write, Change; ULONG Attributes; ULONG pad; };
 struct FSTANDARD { int64_t AllocationSize, EndOfFile; ULONG NumberOfLinks; BOOLEAN DeletePending, Directory; WORD pad; };
 static_assert(sizeof(FBASIC) == 40 && sizeof(FSTANDARD) == 24, "FILE_*_INFORMATION");
-static void fill_basic(const struct stat &st, const tt_btime &birth, const std::string &path, FBASIC *b)
+static void fill_basic(const struct stat &st, tt_btime &birth, const std::string &path, FBASIC *b)
 {
+    b->Attributes = attrs_of(st, path, &birth); b->pad = 0;
     /* the same creation time as GetFileTime (bug: the write time) */
     b->Creation = to_ft(birth); b->Access = to_ft(tt_atime(st, birth)); b->Write = to_ft(tt_mtime(st, birth)); b->Change = to_ft(tt_ctime(st, birth));
-    b->Attributes = attrs_of(st, path); b->pad = 0;
 }
 extern "C++" int64_t tt_file_allocated(int fd, const struct stat *st);   /* misc.cpp */
 /* NumberOfLinks: NTFS counts a directory's one name, not Unix's "." and subdirectory ".." links (Win11) */
@@ -2173,6 +2175,10 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                 if (DWORD e = tt_fd_attrs_set(o->u.file.fd, bi.Attributes & ~0x10u)) return io->Status = win32_to_status(e);
             }
         }
+        if (bi.Creation > 0 && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
+            extern void tt_fd_created_set(int fd, uint64_t ft);   /* file_path.cpp */
+            tt_fd_created_set(o->u.file.fd, (uint64_t)bi.Creation);
+        }
         break;
     }
     case 10: case 65: case 11: case 72: {                                                                                      /* FileRename/LinkInformation(Ex) */
@@ -2324,7 +2330,8 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     }
     file_info fi = stat_handle(h);
     struct statvfs vs;
-    if (!fi.ok || statvfs(fi.path.empty() ? "/" : fi.path.c_str(), &vs)) memset(&vs, 0, sizeof vs);
+    if (!fi.ok || tt_statvfs(fi.path.empty() ? "/" : fi.path.c_str(), &vs)) memset(&vs, 0, sizeof vs);
+    const char16_t *fat = (cls == 5 || cls == 11) && !is_pipe && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 ? tt_fat_name(o->u.file.fd) : nullptr;
     ULONG sector = 512, per = vs.f_frsize >= 512 ? (ULONG)(vs.f_frsize / 512) : 8;
     switch (cls) {
     case 1: {   /* FileFsVolumeInformation */
@@ -2360,9 +2367,9 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         return io->Status = ST_SUCCESS;
     }
     case 5: {   /* FileFsAttributeInformation: report NTFS-like semantics */
-        ((ULONG *)b)[0] = 0x014500CFu;   /* case-preserved/sensitive, unicode, ACLs, sparse, reparse, object IDs, named streams, hard links, open-by-FileId */
+        ((ULONG *)b)[0] = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;
         ((LONG *)b)[1] = 255;
-        std::u16string fsname = is_pipe ? u"NPFS" : u"NTFS";
+        std::u16string fsname = is_pipe ? u"NPFS" : fat ? fat : u"NTFS";
         ULONG w; NTSTATUS_ s = put_name(fsname, b + 12, len - 12, (ULONG *)(b + 8), &w);
         io->Information = 12 + w;
         return io->Status = s;
@@ -2370,7 +2377,8 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     case 6: memset(b, 0, 48); io->Information = 48; return io->Status = ST_SUCCESS;   /* FileFsControlInformation */
     case 8: memset(b, 0, 64); io->Information = 64; return io->Status = ST_SUCCESS;   /* FileFsObjectIdInformation */
     case 11: {   /* FileFsSectorSizeInformation (28B) */
-        ULONG v[7] = { sector, sector * per, sector * per, sector * per, 0, 0, 0 };
+        /* as FileStorageInfo, whatever the clusters (Win11 26100, run24 p51_sweep375 q1440.info.*; bug: clusters of 128 KiB were the disk's sectors, for unbuffered reads) */
+        ULONG v[7] = { sector, 4096, 4096, fat ? sector : 4096, 3 /* ALIGNED_DEVICE | PARTITION_ALIGNED_ON_DEVICE */, 0, 0 };
         memcpy(b, v, sizeof v);
         io->Information = 28;
         return io->Status = ST_SUCCESS;
@@ -2540,14 +2548,23 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                        cp->mask != u"." && cp->mask != u".." && !(lit = utf8(cp->mask)).empty() &&
                        [&] {
                            extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
+                           extern int tt_dir_spelling(const char *dir_path, int fd, const std::string &comp, char out[NAME_MAX + 1]);   /* process_env.cpp */
                            int dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
                            bool exact = tt_dir_case_exact(dfd);
-                           if (dfd >= 0) close(dfd);
                            struct stat ls;
-                           return exact && !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
-                /* a literal name that exists in this case (not a link: a case alias is left out of listings): the entry
-                 * itself, one stat instead of reading the whole directory; any other case takes the scan */
-                cp->names.push_back(lit);
+                           auto there = [&] { return !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); };
+                           bool ok = exact && there();
+                           if (!ok && dfd >= 0) {   /* there in another case, or not there: the kept list says so */
+                               char is[NAME_MAX + 1];
+                               const int spelled = tt_dir_spelling(dirp, dfd, lit, is);
+                               if (spelled == 1) { lit = is; ok = there(); }
+                               else if (!spelled) { lit.clear(); ok = true; }
+                           }
+                           if (dfd >= 0) close(dfd);
+                           return ok; }()) {
+                /* a literal name (not a link: a case alias is left out of listings): the entry itself, one stat instead of reading the whole
+                 * directory; what neither the file system nor the list tells takes the scan */
+                if (!lit.empty()) cp->names.push_back(lit);
             } else {
                 DIR *d = opendir(dirp);
                 const int no = d ? 0 : errno;

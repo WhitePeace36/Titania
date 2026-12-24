@@ -209,7 +209,9 @@ static CDECL int u8_chmod(const char *path, int mode)
     mode_t m = st.st_mode & 07777;
     m = (mode & 0x80 /* _S_IWRITE */) ? (m | S_IWUSR) : (m & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH));
     int r = chmod(u, m);
+    extern void tt_readonly_attr(const char *u, bool ro);   /* file_path.cpp */
     if (r) errno = crt_host_errno(errno);
+    else { const int e = errno; tt_readonly_attr(u, !(mode & 0x80)); errno = e; }
     free(u);
     return r;
 }

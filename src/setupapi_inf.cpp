@@ -33,6 +33,7 @@
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include "util/reg_list.h"
+#include "util/copy_over.h"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -1858,7 +1859,7 @@ BOOL do_copy(const ustr &src, const ustr &dst, DWORD style)
         uint64_t vs = file_version(src), vd = file_version(dst);
         if (vd && (vd > vs || ((style & SP_COPY_NEWER_ONLY) && vd == vs))) { set_error(0); return TRUE; }
     }
-    BOOL ok = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE);
+    BOOL ok = tt_copy_file_over(wc(src), wc(dst), FALSE);
     if (!ok) return FALSE;
     if (style & SP_COPY_DELETESOURCE) guarded_delete(src);   /* only SetupQueueCopy's own flag; INF copies never have it */
     set_error(0);
@@ -2883,7 +2884,7 @@ DWORD decompress_or_copy(const ustr &src, const ustr &dst, const UINT *type)
     }
     switch (t) {
     case 0:
-        return k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE) ? 0 : last_error();
+        return tt_copy_file_over(wc(src), wc(dst), FALSE) ? 0 : last_error();
     case 1: {
         struct { BYTE b[136]; } so = {}, dof = {};
         typedef int (WINAPI *of_t)(const WCHAR *, void *, WORD);
@@ -3018,7 +3019,7 @@ static bool is_oem_inf_filename(const char *fn, int *num_out = nullptr)
     int free_n = 0;
     while (used_nums.count(free_n)) free_n++;
     dest = infdir + u"\\oem" + msi::itos(free_n) + u".inf";
-    if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dest), TRUE)) return FALSE;
+    if (!tt_copy_file_over(wc(src), wc(dest), TRUE)) return FALSE;
     {
         tt::ScopedLock lk(g_oem_orig_mu);
         g_oem_orig_inf[u8(fold(base_of(dest)))] = base_of(src);
@@ -3030,7 +3031,7 @@ static bool is_oem_inf_filename(const char *fn, int *num_out = nullptr)
         ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
         ustr dn = base_of(dest);
         cat = cr + u"\\" + dn.substr(0, dn.size() - 4) + u".cat";
-        if (!make_dirs(cr) || !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src_path), wc(cat), FALSE))
+        if (!make_dirs(cr) || !tt_copy_file_over(wc(cat_src_path), wc(cat), FALSE))
             e = last_error() ? last_error() : ERR_ACCESS_DENIED;
     }
     if (!e && stage_driver_store) {
@@ -6701,7 +6702,7 @@ DWORD install_catalog_impl(const ustr &cat_in, const ustr *base_in, ustr &full_o
     ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
     if (!make_dirs(cr)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;
     ustr dst = cr + u"\\" + name;
-    if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE))
+    if (!tt_copy_file_over(wc(src), wc(dst), FALSE))
         return last_error();
     full_out = dst;
     return 0;
@@ -7174,7 +7175,7 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
         ustr d_full = rel.empty() ? join(pdir, sf) : join(join(pdir, rel), sf);
         if (exists(d_full)) continue;   /* the catalog is copied already, and may be read-only */
         if (exists(s_full)) {
-            if (!make_dirs(dir_of(d_full)) || !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(s_full), wc(d_full), FALSE))
+            if (!make_dirs(dir_of(d_full)) || !tt_copy_file_over(wc(s_full), wc(d_full), FALSE))
                 return last_error() ? last_error() : ERR_ACCESS_DENIED;
         } else if (disk_tag.size() > 4 && ieq(disk_tag.substr(disk_tag.size() - 4), u".cab") && safe_rel(disk_tag)) {
             ustr cab_p = rel.empty() ? join(src_dir, disk_tag) : join(join(src_dir, rel), disk_tag);
@@ -7203,7 +7204,7 @@ static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oe
             tt_SetupCloseInfFile(h);
             return HR_FROM_W32(e ? e : ERR_PATH_NOT_FOUND);
         }
-        if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE)) {
+        if (!tt_copy_file_over(wc(src), wc(dst), FALSE)) {
             DWORD e = last_error();
             tt_SetupCloseInfFile(h);
             remove_tree_under_repo(pdir);
@@ -7218,7 +7219,7 @@ static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oe
             ustr cat_base = base_of(wz(b));
             if (!cat_base.empty() && cat_base != u"." && cat_base != u".." && cat_base.find(u':') == ustr::npos) {
                 ustr cat_src = join(dir_of(src), wz(b));
-                if (exists(cat_src) && !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src), wc(pdir + u"\\" + cat_base), FALSE))
+                if (exists(cat_src) && !tt_copy_file_over(wc(cat_src), wc(pdir + u"\\" + cat_base), FALSE))
                     e = last_error() ? last_error() : ERR_ACCESS_DENIED;
             }
         }

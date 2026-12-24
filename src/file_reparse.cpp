@@ -8,6 +8,7 @@
 #include "file_internal.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
+#include "util/volume.h"
 #include <atomic>
 #include <map>
 #include <string>
@@ -677,7 +678,8 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     if (o->type == TT_OBJ_FILE && o->u.file.pipe)
         *st = ST_NOT_SUPPORTED;
     else if (o->type != TT_OBJ_FILE || o->u.file.fd < 0 || o->u.file.sock || o->u.file.hid || o->u.file.comm || o->u.file.xusb || o->u.file.disk
-        || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode) || (code == FSCTL_GET && S_ISSOCK(fs.st_mode))))   /* anonymous pipes, devices */
+        || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode) || (code == FSCTL_GET && S_ISSOCK(fs.st_mode)))
+        || tt_fat_name(o->u.file.fd))   /* anonymous pipes, devices, exFAT and FAT32 (run24 p51_sweep375 q1440.ops.*) */
         *st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
     else if ((in && inl && !tt_mem_readable(in, inl)) || (out && outl && !tt_mem_writable(out, outl)) ||
              (!copy.empty() && !tt_peek_copy(copy.data(), in, copy.size())))

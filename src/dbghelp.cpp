@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "com.h"
+#include "util/copy_over.h"
 #include <new>
 typedef uint32_t ULONG32;
 struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
@@ -7578,7 +7579,7 @@ static bool symsrv_store_file(const std::string &srv, const std::string &file, D
     if (flags & RETURNINDEX) { out = index; return true; }
 
     auto create_dir = api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
-    auto copy_file = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    auto copy_file = tt_copy_file_over;
     auto get_attrs = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     if (!create_dir || !copy_file || !get_attrs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
     size_t sep = file.find_last_of("\\/:");

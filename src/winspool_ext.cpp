@@ -15,6 +15,7 @@
 #include "nls.h"
 #include "ui.h"
 #include "util/guest_probe.h"
+#include "util/copy_over.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -4467,8 +4468,6 @@ static WINAPI BOOL lspl_SplCopyNumberOfFiles(DWORD cnt, LPCWSTR *files, LPCWSTR 
     if (sdir.empty() || ddir.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (sdir.back() != '\\' && sdir.back() != '/') sdir.push_back('\\');
     if (ddir.back() != '\\' && ddir.back() != '/') ddir.push_back('\\');
-    UI("kernel32", CopyFileW, BOOL (WINAPI *)(LPCWSTR, LPCWSTR, BOOL));
-    if (!CopyFileW_) { tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE; }
     for (DWORD i = 0; i < cnt; i++) {
         size_t flen = 0;
         LPCWSTR fname = files[i];
@@ -4478,7 +4477,7 @@ static WINAPI BOOL lspl_SplCopyNumberOfFiles(DWORD cnt, LPCWSTR *files, LPCWSTR 
         }
         tt_wstr sp = sdir + tt_wstr(fname, flen);
         tt_wstr dp = ddir + tt_wstr(fname, flen);
-        if (!CopyFileW_(sp.c_str(), dp.c_str(), FALSE)) return FALSE;
+        if (!tt_copy_file_over(sp.c_str(), dp.c_str(), FALSE)) return FALSE;
     }
     return TRUE;
 }

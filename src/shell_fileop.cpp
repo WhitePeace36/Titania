@@ -9,8 +9,10 @@
 #include "user.h"
 #include "util/find_end.h"
 #include "util/k32_alloc.h"
+#include "util/copy_over.h"
 #include "util/readdir.h"
 #include "util/url_pct.h"
+#include "util/volume.h"
 #include "util/win_path.h"
 #include <dirent.h>
 #include <unistd.h>
@@ -123,7 +125,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
     tt::U8 r(root ? root : (LPCWSTR)u"C:\\");
     char *u = tt_win_to_unix(r.c_str());
     struct statvfs st;
-    int rc = u ? statvfs(u, &st) : -1;
+    int rc = u ? tt_statvfs(u, &st) : -1;
     /* a missing name in an existing directory: ERROR_FILE_NOT_FOUND, a missing directory on the way ERROR_PATH_NOT_FOUND
      * (Windows 11; libuv fs_get_system_error; bug: always ERROR_PATH_NOT_FOUND) */
     DWORD err = rc ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
@@ -255,7 +257,6 @@ struct k32 {
     BOOL (WINAPI *DeleteFileW)(LPCWSTR);
     BOOL (WINAPI *RemoveDirectoryW)(LPCWSTR);
     BOOL (WINAPI *CreateDirectoryW)(LPCWSTR, void *);
-    BOOL (WINAPI *CopyFileExW)(LPCWSTR, LPCWSTR, void *, void *, BOOL *, DWORD);
     BOOL (WINAPI *MoveFileExW)(LPCWSTR, LPCWSTR, DWORD);
     HANDLE (WINAPI *FindFirstFileW)(LPCWSTR, find_data *);
     BOOL (WINAPI *FindNextFileW)(HANDLE, find_data *);
@@ -269,7 +270,6 @@ static const k32 &K()
         api<DWORD (WINAPI *)(LPCWSTR)>("kernel32", "GetFileAttributesW"), api<BOOL (WINAPI *)(LPCWSTR, DWORD)>("kernel32", "SetFileAttributesW"),
         api<BOOL (WINAPI *)(LPCWSTR)>("kernel32", "DeleteFileW"), api<BOOL (WINAPI *)(LPCWSTR)>("kernel32", "RemoveDirectoryW"),
         api<BOOL (WINAPI *)(LPCWSTR, void *)>("kernel32", "CreateDirectoryW"),
-        api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, void *, void *, BOOL *, DWORD)>("kernel32", "CopyFileExW"),
         api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD)>("kernel32", "MoveFileExW"),
         api<HANDLE (WINAPI *)(LPCWSTR, find_data *)>("kernel32", "FindFirstFileW"), api<BOOL (WINAPI *)(HANDLE, find_data *)>("kernel32", "FindNextFileW"),
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose"), api<DWORD (WINAPI *)(LPCWSTR, DWORD, LPWSTR, LPWSTR *)>("kernel32", "GetFullPathNameW"),
@@ -939,7 +939,7 @@ static DWORD copy_file(op_state &o, const ws &src, ws target)
             }
         }
     }
-    if (K().CopyFileExW(W(src), W(target), nullptr, nullptr, nullptr, 0)) return 0;
+    if (tt_copy_file_over(W(src), W(target), FALSE)) return 0;
     return fail(o, src, last_error());
 }
 static DWORD copy_item(op_state &o, const ws &src, DWORD a, ws target, bool top, bool follow_link)

@@ -66,7 +66,7 @@ DWORD tt_path_error(const char *unix_path, int e);
 
 namespace tt_file {
 /* defined in one file of the file.cpp group and used by the others */
-DWORD attrs_from_stat(const struct stat *st, const char *name, const char *full = nullptr);
+DWORD attrs_from_stat(const struct stat *st, const char *name, const char *full = nullptr, tt_btime *birth = nullptr);   /* birth: takes the creation time a program set */
 HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags);
 extern const DWORD DOSATTRIB_STORED;
 bool drive_present(int i);
@@ -81,6 +81,9 @@ void unix_to_ft(const tt_ftime *ts, FILETIME *ft);
 } // namespace tt_file
 /* stat with the file's creation time (statx btime, else the older of mtime and ctime); defined in file.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);
+void tt_fd_created_set(int fd, uint64_t ft);      /* file_path.cpp */
+void tt_readonly_attr(int fd, bool ro);
+void tt_readonly_attr(const char *u, bool ro);
 /* Windows-made links (CreateSymbolicLink, FSCTL_SET_REPARSE_POINT): their tag and kind, kept on the parent directory
  * (file_path.cpp, also used by share.cpp, ntdll.cpp, kernel32_ext.cpp, shell_fileop.cpp, which declare them) */
 ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);
