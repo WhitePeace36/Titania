@@ -1215,13 +1215,15 @@ static HANDLE gdip_bitmap_to_dib(void *bmp)
     v16 = (uint16_t)dbpp; memcpy(bi.hdr + 14, &v16, 2);
     v32 = ncol; memcpy(bi.hdr + 32, &v32, 4);      /* biClrUsed */
     memcpy(bi.hdr + 36, &v32, 4);                  /* biClrImportant */
+    uint64_t dstride64 = 0, total64 = 0;
+    if (!tt_dib_size(w, h, dbpp, &dstride64, &total64, SIZE_MAX)) return nullptr;
     Rect r = { 0, 0, (INT)w, (INT)h };
     LockData d = {};
     if (lock(bmp, &r, 1 /* ImageLockModeRead */, fmt, &d) || !d.scan0) return nullptr;
     void *bits = nullptr;
     HANDLE hbm = cds(nullptr, &bi, 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0);
     if (hbm && bits) {
-        size_t dstride = (((size_t)w * dbpp + 31) / 32) * 4;
+        size_t dstride = (size_t)dstride64;
         for (UINT y = 0; y < h; y++) {
             const uint8_t *src = (const uint8_t *)d.scan0 + (intptr_t)y * d.stride;
             uint8_t *dst = (uint8_t *)bits + (size_t)(h - 1 - y) * dstride;

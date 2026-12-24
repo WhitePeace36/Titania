@@ -18,6 +18,7 @@
 #include "util/exit_code.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
+#include "util/host_clock.h"
 #include "util/proc_id.h"
 #include "util/runtime_exe.h"
 #include "util/win_id.h"
@@ -877,16 +878,29 @@ bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_tab
 {
     /* one that has none after 10 s, or after a wait of ours, gets none (PCR-8: a list each second took 2 s) */
     if (tt_process_handle_table(p.pid, start, t, open)) return true;
-    if (tt_monotonic_100ns() >= until || (p.create_time && (int64_t)(tt_now_ft100() - p.create_time) > 100000000)) return false;
+    if (tt_monotonic_100ns() >= until) return false;
+    /* Measure process age on monotonic CLOCK_BOOTTIME (matches /proc/<pid>/stat starttime; immune to NTP steps). */
+    static const long hz = sysconf(_SC_CLK_TCK);
+    const uint64_t proc_start = tt_proc_ours() ? tt_proc_start((pid_t)p.pid) : 0;
+    if (proc_start >= 2 && hz > 0) {
+        const uint64_t ticks = proc_start - 2;
+        const uint64_t start_bt = ticks / (uint64_t)hz * 10000000ull + ticks % (uint64_t)hz * 10000000ull / (uint64_t)hz;
+        const tt_host_time bt = tt_host_clock(CLOCK_BOOTTIME);
+        const uint64_t now_bt = (uint64_t)bt.sec * 10000000ull + bt.nsec / 100u;
+        if (now_bt > start_bt && now_bt - start_bt > 100000000ull) return false;
+    } else if (tt_proc_ours()) {
+        return false;
+    }
+    const uint64_t tag = proc_start >= 2 ? proc_start : p.create_time;
     {
         tt::ScopedLock l(members_lock);
-        if (auto w = waited.find(p.pid); w != waited.end() && w->second == p.create_time) return false;
+        if (auto w = waited.find(p.pid); w != waited.end() && w->second == tag) return false;
     }
     if (tt_process_handle_table(p.pid, start, t, open, until)) return true;
     if (tt_monotonic_100ns() >= until) {
         tt::ScopedLock l(members_lock);
         if (waited.size() >= 64) waited.clear();
-        waited[p.pid] = p.create_time;
+        waited[p.pid] = tag;
     }
     return false;
 }

@@ -403,28 +403,29 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
     }
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     char buf[4096];
-    LONG total = 0;
+    uint64_t total = 0;
+    LONG err = 0;
     for (;;) {
         int n;
         if (is_lz) {
             LZLock g;
             lzstate *ls = state(src);
-            if (!ls || ls->gen != orig_gen) { total = LZERROR_BADINHANDLE; break; }
+            if (!ls || ls->gen != orig_gen) { err = LZERROR_BADINHANDLE; break; }
             n = lz_read(src, buf, sizeof buf);
             if (n == LZERROR_READ && (ls->at >= ls->length || ls->eof)) n = 0;   /* the end */
         } else {
             DWORD got = 0;
             n = read_all(H(src), buf, sizeof buf, &got) ? (int)got : LZERROR_READ;
         }
-        if (n < 0) { total = LZERROR_READ; break; }
+        if (n < 0) { err = LZERROR_READ; break; }
         if (!n) break;
         DWORD put = 0;
-        if (!api<wf_t>("WriteFile")(H(dst), buf, (DWORD)n, &put, nullptr)) { total = tt_get_last_error() == 6 ? LZERROR_BADOUTHANDLE : LZERROR_WRITE; break; }
-        if (put != (DWORD)n) { total = LZERROR_WRITE; break; }
-        total += n;
+        if (!api<wf_t>("WriteFile")(H(dst), buf, (DWORD)n, &put, nullptr)) { err = tt_get_last_error() == 6 ? LZERROR_BADOUTHANDLE : LZERROR_WRITE; break; }
+        if (put != (DWORD)n) { err = LZERROR_WRITE; break; }
+        total += (uint64_t)n;
     }
-    if (total >= 0 && tt_handle_close_error(H(dst))) total = LZERROR_WRITE;
-    if (total >= 0) {                                       /* the target gets the source's write time */
+    if (!err && tt_handle_close_error(H(dst))) err = LZERROR_WRITE;
+    if (!err) {                                             /* the target gets the source's write time */
         typedef BOOL (WINAPI *gft_t)(HANDLE, FT *, FT *, FT *);
         typedef BOOL (WINAPI *sft_t)(HANDLE, const FT *, const FT *, const FT *);
         FT ft;
@@ -435,7 +436,8 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         lzstate *ls = state(src);
         if (ls && ls->gen == orig_gen) lz_free(src, false); /* the caller's plain handle stays open */
     }
-    return total;
+    if (err) return err;
+    return total > (uint64_t)INT32_MAX ? (LONG)INT32_MAX : (LONG)total;
 }
 /* where the file part starts */
 static size_t name_base(const std::u16string &m) { return m.find_last_of(u"\\/:") + 1; }   /* (npos + 1 is 0) */

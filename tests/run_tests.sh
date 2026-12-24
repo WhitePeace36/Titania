@@ -5985,6 +5985,37 @@ run "test_window_perf_clip_1440 w19_180 (W19-180: WM_CANCELMODE + WM_CAPTURECHAN
 run "test_window_perf_clip_1440 w19_188 (W19-188: 150% DPI unit conversion for ClientToScreen, ScreenToClient, MapWindowPoints, WindowFromPoint, GetWindowPlacement, SetWindowPos)" "TEST_WINDOW_PERF_CLIP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_window_perf_clip_1440.exe w19_188
 run "test_window_perf_clip_1440 acx4 (ACX-4: window creation activation context around WndProc/Dialog/Timer/WM_DESTROY, hooks in caller ctx, C015000F/C0150010 mismatch)" "TEST_WINDOW_PERF_CLIP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_window_perf_clip_1440.exe acx4
 run "test_window_perf_clip_1440 w17_7 (W17-7: distinct A/W procs for user32 dual classes, A/W handles for non-dual RichEdit/comctl32, CallWindowProc dispatch by proc kind)" "TEST_WINDOW_PERF_CLIP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_window_perf_clip_1440.exe w17_7
+run "test_core_h7_cleanup_1440 core (MXV-2, UNF-7, H7S-7, UNF-5, H7P-17, H7P-19, TMR-10, TMR-11)" "TEST_CORE_H7_CLEANUP_1440 OK" sh -c 'd=$(mktemp -d /tmp/titania-h7c-XXXXXX); trap "command rm -rf \"$d\"" EXIT; command cp -f /usr/share/zoneinfo/UTC "$d/tz"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TZ=":$d/tz" ../titania test_core_h7_cleanup_1440.exe core ${XDG_RUNTIME_DIR:+--rundir "$XDG_RUNTIME_DIR"} --tzfile "$d/tz"'
+run "test_core_h7_cleanup_1440 h7p18 (H7P-18: LZCopy >2 GiB sparse stream does not overflow signed 32-bit LONG total)" "TEST_CORE_H7_CLEANUP_1440 H7P18 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_core_h7_cleanup_1440.exe h7p18
+run "test_core_h7_cleanup_1440 tmr9 (TMR-9: per-monitor HDR override keyed by stable monitor identity across hot-swap)" "TEST_CORE_H7_CLEANUP_1440 TMR9 OK" sh -c 'd=$(mktemp -d /tmp/titania-tmr9-XXXXXX); trap "command rm -rf \"$d\"" EXIT; python3 -I - "$d" <<'"'"'PY'"'"'
+import os, sys
+root = sys.argv[1]
+def w(p, data):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb" if isinstance(data, bytes) else "w") as f: f.write(data)
+e = bytearray(256)
+e[0:8] = bytes([0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0])
+mfg = (ord("T") - 64) << 10 | (ord("T") - 64) << 5 | (ord("A") - 64)
+e[8], e[9], e[10], e[11] = mfg >> 8, mfg & 0xff, 0x34, 0x12
+e[16:25] = bytes([1, 36, 1, 4, 0xb5, 60, 34, 0x78, 0x0a])
+e[38:54] = bytes([1, 1] * 8)
+e[54:72] = bytes([0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0x58, 0x54, 0x21, 0x00, 0x00, 0x1e])
+e[72:90] = bytes([0, 0, 0, 0xfc, 0]) + b"Titania HDR\n "
+e[126] = 1
+e[127] = (-sum(e[:127])) & 0xff
+# CTA-861 extension with HDR Static Metadata block (ext tag 0x06, eotf=0x04 ST 2084 PQ)
+e[128:132] = bytes([0x02, 0x03, 0x0b, 0x00])
+e[132:139] = bytes([(7 << 5) | 6, 0x06, 0x04, 0x01, 0x80, 0x60, 0x10])
+e[255] = (-sum(e[128:255])) & 0xff
+pci = f"{root}/devices/pci0000:00/0000:00:02.0"
+for k, v in (("vendor","0x1234"),("device","0x1111"),("subsystem_vendor","0x1af4"),("subsystem_device","0x1100"),("revision","0x02"),("class","0x030000")):
+    w(f"{pci}/{k}", v + "\n")
+os.makedirs(f"{root}/card0", exist_ok=True)
+os.symlink(pci, f"{root}/card0/device")
+w(f"{root}/card0-HEADLESS-1/edid", bytes(e)); w(f"{root}/card0-HEADLESS-1/status", "connected\n")
+w(f"{root}/card1-HEADLESS-1/edid", bytes(e)); w(f"{root}/card1-HEADLESS-1/status", "connected\n")
+PY
+env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$d" ../titania test_core_h7_cleanup_1440.exe tmr9 "$d"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -28,6 +28,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -4173,12 +4174,18 @@ static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszE
     if (!lpszFilename || !read_guest_astr(lpszFilename, SQL_NTS_, file) || file.empty()) return 0;
 
     std::u16string ws = a_to_u16(sect), we = a_to_u16(entry), wd = a_to_u16(defv), wf = a_to_u16(file);
-    std::vector<WCHAR> wbuf(static_cast<size_t>(cbRetBuffer) + 2, 0);
+    size_t max_wcap = std::max<size_t>(65536u, wd.size() + 2);
+    int wcap = static_cast<int>(std::min<size_t>(static_cast<size_t>(cbRetBuffer), max_wcap));
+    std::unique_ptr<WCHAR[]> wbuf(new (std::nothrow) WCHAR[static_cast<size_t>(wcap) + 2]);
+    if (!wbuf) return 0;
+    wbuf[0] = 0;
+    wbuf[static_cast<size_t>(wcap)] = 0;
+    wbuf[static_cast<size_t>(wcap) + 1] = 0;
     int wn = sql_get_private_profile_string_impl(
         lpszSection ? &ws : nullptr,
         lpszEntry ? &we : nullptr,
         lpszDefault ? &wd : nullptr,
-        wbuf.data(), cbRetBuffer, wf);
+        wbuf.get(), wcap, wf);
     if (wn <= 0) return 0;
 
     if (!lpszSection || !lpszEntry) {
@@ -4186,9 +4193,9 @@ static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszE
         int pos = 0;
         int wpos = 0;
         while (wpos < wn) {
-            size_t len = tt_wcslen(wbuf.data() + wpos);
+            size_t len = tt_wcslen(wbuf.get() + wpos);
             if (len == 0) break;
-            std::string item = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf.data() + wpos), len));
+            std::string item = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf.get() + wpos), len));
             int need = static_cast<int>(item.size()) + 1;
             if (pos + need + 1 > cbRetBuffer) break;
             memcpy(lpszRetBuffer + pos, item.data(), item.size());
@@ -4200,7 +4207,7 @@ static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszE
         return pos;
     }
 
-    std::string a = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf.data()), static_cast<size_t>(wn)));
+    std::string a = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf.get()), static_cast<size_t>(wn)));
     size_t copy = std::min<size_t>(a.size(), static_cast<size_t>(cbRetBuffer - 1));
     if (copy) memcpy(lpszRetBuffer, a.data(), copy);
     lpszRetBuffer[copy] = '\0';
