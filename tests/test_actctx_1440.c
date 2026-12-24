@@ -35,6 +35,7 @@ static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "unknown_attribute_foreign_namespace", 0, AS(" xmlns:z=\"urn:z\" z:foo=\"1\"", "") },
     { "unknown_attribute_v2", 0, AS(" xmlns:a=\"" V2 "\" a:foo=\"1\"", "") },
     { "unknown_attribute_v3", 0, AS(" xmlns:a=\"" V3 "\" a:foo=\"1\"", "") },
+    { "unknown_attribute_v1", 0, AS(" xmlns:a=\"" V1 "\" a:foo=\"1\"", "") },   /* sweep437 unknown_attribute.assembly */
     { "unknown_child_v1", 14001, AS("", "<foo/>") },
     { "unknown_child_v2", 14001, AS("", "<foo xmlns=\"" V2 "\"/>") },
     { "unknown_child_v3", 14001, AS("", "<foo xmlns=\"" V3 "\"/>") },
@@ -72,8 +73,17 @@ static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "dependency_with_a_token_missing", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.GdiPlus\" version=\"1.1.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>") },
     /* not recorded either (review 1): names that exist, dependencies of another kind than the recorded one */
     { "instrumentation", ~0u, AS("", "<instrumentation xmlns=\"" V3 "\"/>") },
-    { "registryKeys", ~0u, AS("", "<registryKeys xmlns=\"" V3 "\"/>") },
-    { "memberships", ~0u, AS("", "<memberships xmlns=\"" V3 "\"/>") },
+    /* sweep438 list_assembly, and with content sweep437 own and the manifests of Windows */
+    { "registryKeys", 0, AS("", "<registryKeys xmlns=\"" V3 "\"/>") },
+    { "memberships", 0, AS("", "<memberships xmlns=\"" V3 "\"/>") },
+    { "deployment", 0, AS("", "<deployment/>") },
+    { "entryPoint_v2", 0, AS("", "<entryPoint xmlns=\"" V2 "\"/>") },
+    { "publisherIdentity", 0, AS("", "<publisherIdentity/>") },
+    { "configuration_v3", 0, AS("", "<configuration xmlns=\"" V3 "\"/>") },
+    { "migration", 0, AS("", "<migration/>") },
+    { "feature", 0, AS("", "<feature/>") },
+    { "localization", 0, AS("", "<localization><resources culture=\"en-US\"><stringTable><string id=\"a\" value=\"b\"/></stringTable></resources></localization>") },
+    { "registryKeys_filled", 0, AS("", "<registryKeys xmlns=\"" V3 "\"><registryKey keyName=\"HKEY_LOCAL_MACHINE\\SOFTWARE\\Q28\"><registryValue name=\"a\" valueType=\"REG_SZ\" value=\"b\"/></registryKey></registryKeys>") },
     { "assembly_v3_with_attributes", ~0u, HD "<assembly xmlns=\"" V3 "\" manifestVersion=\"1.0\" company=\"c\" displayName=\"d\">" ID "</assembly>" },
     { "dependency_missing_version_1.0", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0\"/></dependentAssembly></dependency>") },
     { "dependency_v2_missing", ~0u, AS("", "<dependency xmlns=\"" V2 "\">" NONE "</dependency>") },
@@ -190,6 +200,16 @@ static ULONG assemblies(HANDLE h)
     SIZE_T n = 0;
     CHECK(QueryActCtxW(0, h, NULL, ActivationContextDetailedInformation, buf, sizeof buf, &n), "QueryActCtxW: %lu", GetLastError());
     return ((ACTIVATION_CONTEXT_DETAILED_INFORMATION *)buf)->ulAssemblyCount;
+}
+static const char *manifest_path(HANDLE h)   /* of the second assembly, below the test's folder */
+{
+    static char path[2 * MAX_PATH];
+    static ULONG_PTR buf[2048];
+    ULONG two = 2;
+    const ACTIVATION_CONTEXT_ASSEMBLY_DETAILED_INFORMATION *d = (void *)buf;
+    CHECK(QueryActCtxW(0, h, &two, AssemblyDetailedInformationInActivationContext, buf, sizeof buf, NULL), "QueryActCtxW: %lu", GetLastError());
+    WideCharToMultiByte(CP_ACP, 0, d->lpAssemblyManifestPath ? d->lpAssemblyManifestPath : L"", -1, path, sizeof path, NULL, NULL);
+    return strlen(path) > strlen(in_dir("")) ? path + strlen(in_dir("")) : path;
 }
 static ULONG roster(const WCHAR *dll)   /* 0: not found */
 {
@@ -330,29 +350,44 @@ static void files(void)
         ReleaseActCtx(h);
     }
 }
-/* not recorded, as before: a file that a manifest inside a DLL names is the one the program has loaded already */
+/* a <file> of a manifest inside a DLL (raw rows of sweep442, `res`): the one beside the DLL, whatever is loaded already */
 static void files_of_a_resource(void)
 {
-    static const char text[] = TOP("Q1440.R") "<file name=\"q_res.dll\"/>" END;
-    ULONG_PTR ck = 0;
-    CreateDirectoryA(in_dir("r"), NULL);
-    CreateDirectoryA(in_dir("u"), NULL);
-    dll_to("r\\q_host.dll");
-    dll_to("r\\q_res.dll");
-    dll_to("u\\q_res.dll");
-    HANDLE u = BeginUpdateResourceA(in_dir("r\\q_host.dll"), FALSE);
-    CHECK(u && UpdateResourceA(u, (char *)24, (char *)2, 0x409, (void *)text, sizeof text - 1) && EndUpdateResourceA(u, FALSE), "resource: %lu", GetLastError());
-    HMODULE host = LoadLibraryA(in_dir("r\\q_host.dll")), m = LoadLibraryA(in_dir("u\\q_res.dll"));
-    ACTCTXA a = { .cbSize = sizeof a, .dwFlags = ACTCTX_FLAG_HMODULE_VALID | ACTCTX_FLAG_RESOURCE_NAME_VALID, .hModule = host, .lpResourceName = (char *)2 };
-    HANDLE h = CreateActCtxA(&a);
-    CHECK(host && m && h != INVALID_HANDLE_VALUE && ActivateActCtx(h, &ck), "context of a DLL: %lu", GetLastError());
-    HMODULE got = GetModuleHandleA("q_res.dll"), got2 = LoadLibraryA("q_res.dll");
-    CHECK(got == m && got2 == m, "GetModuleHandle %p, LoadLibrary %p, as before %p", (void *)got, (void *)got2, (void *)m);
-    if (got2) FreeLibrary(got2);
-    DeactivateActCtx(0, ck);
-    ReleaseActCtx(h);
-    FreeLibrary(m);
-    FreeLibrary(host);
+    char leaf[40], name[20], beside[40], other[40];
+    for (int i = 0; i < 8; i++) {
+        const int id = 1 + (i & 1), by_path = i / 2 % 2, that_one = i / 4;   /* 0: another one is loaded (none beside the DLL then: ACB-1) */
+        char text[300];
+        ULONG_PTR ck = 0;
+        snprintf(name, sizeof name, "q_res%d.dll", i);
+        snprintf(beside, sizeof beside, "r%d\\%s", i, name);
+        snprintf(other, sizeof other, "u%d\\%s", i, name);
+        snprintf(leaf, sizeof leaf, "r%d", i);
+        CreateDirectoryA(in_dir(leaf), NULL);
+        leaf[0] = 'u';
+        CreateDirectoryA(in_dir(leaf), NULL);
+        snprintf(leaf, sizeof leaf, "r%d\\q_host.dll", i);
+        dll_to(leaf);
+        dll_to(beside);
+        dll_to(other);
+        snprintf(text, sizeof text, TOP("Q1440.R") "<file name=\"%s\"/>" END, name);
+        HANDLE u = BeginUpdateResourceA(in_dir(leaf), FALSE);
+        CHECK(u && UpdateResourceA(u, (char *)24, (char *)(INT_PTR)id, 0x409, text, (DWORD)strlen(text)) && EndUpdateResourceA(u, FALSE), "resource: %lu", GetLastError());
+        HMODULE host = LoadLibraryA(in_dir(leaf)), m = LoadLibraryA(in_dir(that_one ? beside : other));
+        ACTCTXA a = { .cbSize = sizeof a, .dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | (by_path ? 0 : ACTCTX_FLAG_HMODULE_VALID), .lpSource = by_path ? in_dir(leaf) : NULL,
+                      .hModule = by_path ? NULL : host, .lpResourceName = (char *)(INT_PTR)id };
+        HANDLE h = CreateActCtxA(&a);
+        CHECK(host && m && h != INVALID_HANDLE_VALUE && ActivateActCtx(h, &ck), "context of a DLL: %lu", GetLastError());
+        SetLastError(0);
+        HMODULE got = GetModuleHandleA(name);
+        CHECK(that_one ? got == m : !got && GetLastError() == ERROR_MOD_NOT_FOUND, "%d: GetModuleHandle %p %lu", i, (void *)got, GetLastError());
+        const char *from = loaded(name);
+        CHECK(!lstrcmpiA(from, beside), "%d: LoadLibrary %s, Windows %s", i, from, beside);
+        DeactivateActCtx(0, ck);
+        CHECK(GetModuleHandleA(name) == m, "%d: not active", i);
+        ReleaseActCtx(h);
+        FreeLibrary(m);
+        FreeLibrary(host);
+    }
 }
 /* where a private assembly is looked for (raw rows of sweep422, `order`) */
 static void order(void)
@@ -426,6 +461,11 @@ static void order(void)
         if (c[i].from) {
             const int with = !strcmp(c[i].from, "dll");
             char named[30];
+            /* (sweep422 order, sweep442 lang: the extension in capitals) */
+            snprintf(want, sizeof want, "%s", sub[0]);
+            if (!with) snprintf(want + strlen(want), sizeof want - strlen(want), c[i].from, i);
+            snprintf(want + strlen(want), sizeof want - strlen(want), "Q1440.S%d.%s", i, with ? "DLL" : "MANIFEST");
+            CHECK(!strcmp(manifest_path(h), want), "%s: the assembly's manifest %s, Windows %s", c[i].name, manifest_path(h), want);
             snprintf(want, sizeof want, "%s", sub[0]);
             if (!with) snprintf(want + strlen(want), sizeof want - strlen(want), c[i].from, i);
             snprintf(want + strlen(want), sizeof want - strlen(want), "%s", dll);
