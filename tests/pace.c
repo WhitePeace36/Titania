@@ -673,11 +673,30 @@ static DWORD WINAPI race_thread(void *p)
     ShowWindow(r->h, r->cmd);
     return 0;
 }
+/* The end of the other thread. When its ShowWindow comes second it sends this thread's window messages and waits for the
+ * answers, as on Windows: a plain wait here hangs both. At most 10 s for the round; TRUE: messages were taken meanwhile */
+static BOOL join_sender(HANDLE t)
+{
+    BOOL sent = FALSE;
+    LONGLONG end = qpc() + 10 * 10000000LL;
+    for (;;) {
+        LONGLONG left = end - qpc();
+        DWORD r = MsgWaitForMultipleObjects(1, &t, FALSE, left > 0 ? (DWORD)(left / 10000) : 0, QS_SENDMESSAGE);
+        if (r == WAIT_OBJECT_0) return sent;
+        if (r != WAIT_OBJECT_0 + 1 || left <= 0) {   /* (it still uses the caller's struct race: no way on) */
+            printf("FAIL line %d: show/hide race: the other thread's ShowWindow does not return (wait %#lx, error %lu)\n", __LINE__, r, GetLastError());
+            exit(1);
+        }
+        MSG m;
+        PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        sent = TRUE;
+    }
+}
 static void test_show_hide_race(UINT hz, int modes)
 {
     HWND h = make_window();
     LONGLONG p100 = period_100ns();
-    int shown_end = 0, hidden_end = 0;
+    int shown_end = 0, hidden_end = 0, second = 0;
     for (int it = 0; it < 100; it++) {
         int main_hides = !(it & 1);
         /* start state: shown and configured (main hides) or hidden (main shows) */
@@ -692,7 +711,7 @@ static void test_show_hide_race(UINT hz, int modes)
         while (!r.ready) YieldProcessor();
         InterlockedExchange(&r.go, 1);
         ShowWindow(h, main_hides ? SW_HIDE : SW_SHOWNORMAL);
-        WaitForSingleObject(t, INFINITE);
+        second += join_sender(t);
         CloseHandle(t);
         LONGLONG st = wl_state(h);
         if (st & 1) {
@@ -702,7 +721,7 @@ static void test_show_hide_race(UINT hz, int modes)
         } else { CHECK((st & 7) == 4); hidden_end++; }
         pump();
     }
-    printf("show/hide race: %d ended shown, %d hidden\n", shown_end, hidden_end);
+    printf("show/hide race: %d ended shown, %d hidden; %d times the other thread came second\n", shown_end, hidden_end, second);
     ShowWindow(h, SW_HIDE); ShowWindow(h, SW_SHOWNORMAL);
     check_mapped(h, modes);
     DestroyWindow(h);
