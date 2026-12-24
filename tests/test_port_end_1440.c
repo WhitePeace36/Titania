@@ -6,8 +6,9 @@
  *           the ended thread's stack). The same after ExitThread and SwitchToFiber in an APC, and after SetThreadContext.
  *  raw      (x64) a thread that waits by a "syscall" of its own is moved by SetThreadContext, waits again and ends (PTR2-2; bug: the
  *           wait it was taken out of stayed listed, the new one lay in its place and the end of the thread never came).
- *           Not recorded: that such a wait ends at once. Windows probably goes on waiting and takes the new context when the system
- *           call returns (PTR3-3; the question is on the list).
+ *           Windows goes on waiting: at the new place only when the wait is over, the event or packet used up (recorded on Win11 26100
+ *           x64, run29 sweep460 q1440.context.{NtWaitForSingleObject,NtRemoveIoCompletion}.own_syscall_instruction.set_once:
+ *           "after 0.2 s at the new place=0 | the wait is over: at the new place=1 ended=1 the event is still set=0").
  *           A thread moved on a fiber that an APC in such a wait has switched to: the wait goes on (PTR3-1; bug: it ended with 102h).
  *  packet   a thread is ended while it associates a wait completion packet with an object that is signalled: the packet can be
  *           cancelled and associated again (IOJ-12; bug: both calls never came back). A thread ended while its post wakes who
@@ -207,7 +208,7 @@ static void test_raw(void)
     static const char *const stacks[] = { "its own stack", "another stack" };
     CONTEXT __attribute__((aligned(16))) c;
     char *mem = VirtualAlloc(NULL, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    never = CreateEventA(NULL, TRUE, FALSE, NULL);
+    never = CreateEventA(NULL, FALSE, FALSE, NULL);
     for (int i = 0; i < 4; i++) {
         int object = i & 1;
         again = -1;
@@ -220,6 +221,8 @@ static void test_raw(void)
         c.Rsp = (i & 2 ? (ULONG_PTR)mem + 0x1F000 : (c.Rsp - 0x100) & ~(ULONG_PTR)15) - 8;
         CHECK(SetThreadContext(t, &c), "SetThreadContext: %lu", GetLastError());
         ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 60) == WAIT_TIMEOUT && again == -1, "%s, %s: the wait is over already", object ? "object" : "port", stacks[i >> 1]);
+        if (object) SetEvent(never); else post(15);
         CHECK(WaitForSingleObject(t, 1000) == WAIT_OBJECT_0, "%s, %s: the thread does not end", object ? "object" : "port", stacks[i >> 1]);
         CHECK(again == WAIT_TIMEOUT, "%s, %s: the wait at the new place: %lx", object ? "object" : "port", stacks[i >> 1], (unsigned long)again);
         CloseHandle(t);
