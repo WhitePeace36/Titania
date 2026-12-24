@@ -10352,3 +10352,12 @@ src/loader_api.cpp               ^test_loader_speed_1440\b
 src/loader_internal.h            ^test_loader_speed_1440\b
 src/ntdll_ldr.cpp                ^test_loader_speed_1440 last\b
 tests/test_loader_speed_1440.c   ^test_loader_speed_1440\b
+src/security_access.cpp        ^test_tokens_1440\b
+src/security.cpp               ^test_tokens_1440\b
+src/security_objects.cpp       ^test_tokens_1440\b
+src/security_sd.cpp            ^test_tokens_1440\b
+src/security_internal.h        ^test_tokens_1440\b
+src/ntdll_sec_ext.cpp          ^test_tokens_1440\b
+src/ntdll_sec_syscalls.cpp     ^test_tokens_1440\b
+src/wintrust_cat.cpp           ^test_tokens_1440\b
+tests/test_tokens_1440.c       ^test_tokens_1440\b

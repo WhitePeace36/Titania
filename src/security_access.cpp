@@ -21,7 +21,8 @@ bool tt_caller_is_system_service(void);   /* security_objects.cpp */
  * SeTakeOwnershipPrivilege (both are reported in the PRIVILEGE_SET), the owner gets READ_CONTROL
  * and WRITE_DAC unless an OWNER RIGHTS ACE says otherwise, no DACL grants everything, then the ACEs
  * in order (deny ACEs match deny-only groups too; inherit-only ACEs do not apply); a restricted
- * token is checked a second time against its restricting SIDs and gets what both passes grant;
+ * token is checked a second time against its restricting SIDs and gets what both passes grant
+ * (WRITE_RESTRICTED: of the rights to write);
  * a mandatory label above the token's integrity takes the write (read, execute) rights its policy
  * names. MAXIMUM_ALLOWED collects every right the descriptor grants. */
 #define ST_ACCESS_DENIED_ ((NTSTATUS_S)0xC0000022)
@@ -70,7 +71,7 @@ struct token_snap {
     DWORD kind = 0;
     uint32_t deny_only = 0;
     DWORD il = 0;
-    bool priv_sec = false, priv_take_own = false;
+    bool priv_sec = false, priv_take_own = false, write_restricted = false;
     sid_buf user;
     int ngroups = 0;
     group_def groups[MAX_GROUPS];
@@ -94,6 +95,7 @@ static token_snap snap_token(const token *tk)
     static_assert(MAX_GROUPS >= 16, "room for one more than the 10 base_groups() gives");
     if (sys) { s.groups[s.ngroups++] = { make_sid(5, { 18 }), 7 }; s.il = 16384; }
     if (tk->nrestrict) s.restrict_sids = tk->restrict_sids;
+    s.write_restricted = tk->write_restricted;
     return s;
 }
 static bool snap_has_sid(const token_snap &s, const void *sid, bool deny)
@@ -151,7 +153,7 @@ static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, boo
 }
 /* sd: a view of Titania's own memory whose parts are checked (view_sd, sd_copy) */
 static void access_check(const sd_view &sd, const token *tk, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                         const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false)
+                         const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false, DWORD wr_only = 0)
 {
     r = { 0, 0, 0, { 0, 0 } };
     token_snap snap = snap_token(tk);
@@ -164,11 +166,16 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     }
     if ((want & 0x00080000 /* WRITE_OWNER */) && snap.priv_take_own) { granted |= 0x00080000; r.used[r.nused++] = 9; }
     bool is_owner = owner && snap_has_sid(snap, owner, false);
+    /* WRITE_RESTRICTED: the restricting SIDs count for the rights to write only (sweep168, q1440.refused.token.write_restricted.*);
+     * w: the rights of the second pass. Without such a SID it refuses only what the caller says was recorded */
+    DWORD w = snap.restrict_sids.empty() ? 0 : ~0u;
+    if (snap.write_restricted)
+        w = w ? (map->GenericWrite & ~0x00120000u /* READ_CONTROL | SYNCHRONIZE */) | 0x000D0000 /* DELETE | WRITE_DAC | WRITE_OWNER */ : wr_only;
     const ACL_ *acl = (const ACL_ *)sd.part[3];
     if (!acl) granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
     else {
-        /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass
-         * the owner must be one of the restricting SIDs */
+        /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass (a write-restricted
+         * token: for both, recorded for keys and files) the owner must be one of the restricting SIDs */
         sid_buf ownr = make_sid(3, { 4 });
         bool has_ownr = false;
         const BYTE *p = (const BYTE *)(acl + 1);
@@ -184,15 +191,15 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
             p += sz;
         }
         DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
-        bool denied = false;
-        DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied, map_ace);
+        bool denied = false, r_owner = false;
+        for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
+        const bool implied = is_owner && (r_owner || !wr_only || !snap.write_restricted || snap.restrict_sids.empty());
+        DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (implied ? implicit : 0), &denied, map_ace);
         if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
-        if (!snap.restrict_sids.empty()) {
-            bool r_owner = false;
-            for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
-            DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied, map_ace);
+        if (w) {
+            DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want & w, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied, map_ace);
             if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
-            g1 &= g2;
+            g1 &= g2 | ~w;
         }
         granted = g1;
     }
@@ -313,7 +320,7 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
  * process primary), -5 (thread imp only: no-op if not impersonating), or -4 (process primary only: TEB-free,
  * safe on hbroker thread). Returns 0 with *granted, else ERROR_ACCESS_DENIED or ERROR_PRIVILEGE_NOT_HELD. */
 namespace tt_sec {
-DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace)
+DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace, DWORD wr_only)
 {
     *granted = 0;
     TokRef t((HANDLE)(LONG_PTR)tok_mode);
@@ -328,18 +335,18 @@ DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_
     }
     DWORD want = map_generic(desired & ~0x02000000u, map) | (desired & 0x02000000u);
     ac_out r;
-    access_check(sd, t.t, want, map, NULL, NULL, 0, r, map_ace);   /* (as nt_access_check: token_priv_enabled locks) */
+    access_check(sd, t.t, want, map, NULL, NULL, 0, r, map_ace, wr_only);   /* (as nt_access_check: token_priv_enabled locks) */
     if (r.status == ST_PRIVILEGE_NOT_HELD_) return 1314;
     if (r.status) return ERROR_ACCESS_DENIED;
     *granted = r.granted;
     return 0;
 }
 }
-DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted)
+DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, DWORD wr_only)
 {
     *granted = 0;
     sd_view v;
-    return view_sd(sd, (size_t)-1, v) ? object_access_tok(v, desired, map, granted, -6) : ERROR_ACCESS_DENIED;
+    return view_sd(sd, (size_t)-1, v) ? object_access_tok(v, desired, map, granted, -6, true, wr_only) : ERROR_ACCESS_DENIED;
 }
 DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted)
 {
@@ -541,7 +548,9 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
 {
     (void)rev;
     sid_buf sb;
-    if (!acl || !sid_valid(sid) || !sid_copy(sb, sid) || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS st = 0;
+    if (!acl || !sid || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!sid_copy(sb, sid, &st)) { tt_set_last_error(st ? 1337 /* ERROR_INVALID_SID: unreadable (sweep164) */ : ERROR_INVALID_PARAMETER); return FALSE; }
     char *u = tt_w2u(cnd, -1);
     if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::vector<BYTE> bin;
@@ -603,7 +612,9 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
-    n->filtered = true;
+    if (flags || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
+    if (flags & 8 /* WRITE_RESTRICTED */) n->write_restricted |= !n->nrestrict;   /* a token that is restricted for everything stays so: a sandbox must not give itself more to read */
+    else if (nres) n->write_restricted = false;   /* these SIDs count for reading too */
     for (const sid_buf &b : res_sids) {   /* bug: more than 8 failed with ERROR_INVALID_PARAMETER */
         if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         n->restrict_sids.push_back(b); n->nrestrict++;
@@ -899,7 +910,7 @@ constexpr uint32_t TOK_BLOB_MAGIC = 0x424B5454;   /* "TTKB" */
 static_assert(sizeof(tok_blob) == 124 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36 &&
               offsetof(tok_blob, id_lo) == 104 && offsetof(tok_blob, sd_len) == 112 &&
               offsetof(tok_blob, id_hi) == 116 && offsetof(tok_blob, mod_hi) == 120, "one layout for 32- and 64-bit processes (the spawn page)");
-enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
+enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_WRITE_RESTRICTED = 128, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
 static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *buf, uint32_t cap)
 {
     tt::ScopedLock l(t->lock);
@@ -912,7 +923,7 @@ static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *bu
     b.flags = (t->elevated ? TB_ELEVATED : 0) | (t->filtered ? TB_FILTERED : 0) |
               (t->owner_admins ? TB_OWNER_ADMINS : 0) | (t->dacl ? TB_DACL : 0) |
               (t->other_session ? TB_OTHER_SESSION : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0) |
-              (t->src_advapi ? TB_SRC_ADVAPI : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
+              (t->src_advapi ? TB_SRC_ADVAPI : 0) | (t->write_restricted ? TB_WRITE_RESTRICTED : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
     b.nprivs = (uint32_t)t->nprivs; b.nrestrict = (uint32_t)t->nrestrict; b.dacl_len = dl; b.il = t->il; b.group = t->group;
     b.id_lo = t->id.lo; b.id_hi = t->id.hi; b.mod_lo = t->modified.lo; b.mod_hi = t->modified.hi; b.sd_len = sl;
     uint8_t *p = buf;
@@ -943,7 +954,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     t->elevated = (b.flags & TB_ELEVATED) != 0; t->filtered = (b.flags & TB_FILTERED) != 0;
     t->owner_admins = (b.flags & TB_OWNER_ADMINS) != 0;
     t->other_session = (b.flags & TB_OTHER_SESSION) != 0; t->label_explicit = (b.flags & TB_LABEL_EXPLICIT) != 0;
-    t->src_advapi = (b.flags & TB_SRC_ADVAPI) != 0;
+    t->src_advapi = (b.flags & TB_SRC_ADVAPI) != 0; t->write_restricted = (b.flags & TB_WRITE_RESTRICTED) != 0;
     t->acct = (uint8_t)((b.flags & TB_ACCT_MASK) >> TB_ACCT_SHIFT);
     if (t->acct > TOK_ACCT_NETWORK_SERVICE) t->acct = TOK_ACCT_USER;
     if (b.id_lo || b.id_hi) t->id = { b.id_lo, b.id_hi };
@@ -1996,6 +2007,8 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (expire && !tt_probe_read_range(expire, sizeof *expire, &pst)) return (NTSTATUS_S)pst;
     if (owner && !tt_probe_read_range(owner, sizeof(void *), &pst)) return (NTSTATUS_S)pst;
     if (source && !tt_probe_read_range(source, 16, &pst)) return (NTSTATUS_S)pst;
+    /* no program holds SeCreateTokenPrivilege; WOW64 converts TOKEN_GROUPS before the system call. Open question: a service */
+    if (TT_64 && !tt_session0) return ST_PRIVILEGE_NOT_HELD_;
     if (groups) {
         if (!tt_probe_read_range(groups, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
         DWORD gcnt = 0;
@@ -2009,6 +2022,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
             return (NTSTATUS_S)0xC0000005;
         if (gcnt && !tt_probe_read_range(groups, gbytes, &pst)) return (NTSTATUS_S)pst;   /* a guard page keeps its status */
     }
+    if (!tt_session0) return ST_PRIVILEGE_NOT_HELD_;
     if (privs) {
         if (!tt_probe_read_range(privs, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
         DWORD pcnt = 0;

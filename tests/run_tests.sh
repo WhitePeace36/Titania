@@ -4624,6 +4624,13 @@ run "test_loader_speed_1440 log (a DLL that needs a missing one, five times: fiv
         [ "$n" = "$([ -n "$d" ] && echo 5 || echo 0)" ] || exit 1
     done
     echo "LOADER LOG CHECKED"'
+run "test_tokens_1440 write (35 rows of sweep168: what restricted and write-restricted tokens may do with keys and files; a child process, NtFilterToken; pipes, mailslots, folders)" "TOKENS write OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe write
+run "test_tokens_1440 delete (DELETE of files and folders whose own DACL refuses it: through links, with a DENY entry, with integrity levels, C:)" "TOKENS delete OK" sh -c 'd=$(mktemp -d); export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d/pfx"
+  ../titania test_tokens_1440.exe delete; rc=$?; ../titania --kill-prefix "$d/pfx" >/dev/null; rm -rf "$d"; exit $rc'
+run "test_tokens_1440 create (NtCreateToken and NtCreateTokenEx without SeCreateTokenPrivilege; in a service)" "TOKENS create OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe create
+run "test_tokens_1440 ace (AddAccessAllowedAce with damaged lists, as recorded)" "TOKENS ace OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe ace
+run "test_tokens_1440 sd (descriptors with damaged and unreadable parts, as recorded)" "TOKENS sd OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe sd
+run "test_tokens_1440 catalog (a missing catalog and a missing folder are both error 2)" "TOKENS catalog OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe catalog
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

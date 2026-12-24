@@ -311,7 +311,7 @@ static WINAPI NTSTATUS_S tt_NtCreateTokenEx(HANDLE *out, DWORD access, const voi
     if (!probe_sec_attrs_info_read(user_attrs, &pst)) return (NTSTATUS_S)pst;
     if (!probe_sec_attrs_info_read(dev_attrs, &pst)) return (NTSTATUS_S)pst;
     if (!probe_tok_groups_read(dev_groups, &pst)) return (NTSTATUS_S)pst;
-    if (mandatory_policy) {
+    if (mandatory_policy && tt_session0) {   /* others lack the privilege, which Windows asks for first */
         ULONG pol = 0;
         if (!tt_probe_read_val((const ULONG *)mandatory_policy, &pol, &pst)) return (NTSTATUS_S)pst;
         if (pol & ~0x3u /* TOKEN_MANDATORY_POLICY_VALID_MASK */) return ST_INVALID_PARAMETER;

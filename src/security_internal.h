@@ -161,6 +161,7 @@ struct token {
     int nrestrict;               /* restricting SIDs (any number: Chromium's sandbox restricts by every SID of its token) */
     std::vector<sid_buf> restrict_sids;
     bool filtered;               /* made by CreateRestrictedToken (TokenHasRestrictions) */
+    bool write_restricted;       /* WRITE_RESTRICTED: the restricting SIDs count for writing only */
     bool elevated;               /* the full administrator token (else UAC's filtered one): groups, integrity, elevation */
     bool owner_admins;           /* TokenOwner is BUILTIN\Administrators (SetTokenInformation), else the user */
     sid_buf group;               /* TokenPrimaryGroup */
@@ -254,7 +255,7 @@ bool acl_ok(const ACL_ *acl, ACL_ h);
 static inline bool acl_ok(const ACL_ *acl) { ACL_ h; tt_read_once(h, acl); return acl_ok(acl, h); }
 extern __thread bool acl_overflow;
 BYTE acl_rev(const ACL_ *a);
-BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0);
+BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0, bool whole = false);   /* whole: 1336 for a cut access allowed ACE before it */
 DWORD adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen, int64_t count_override = -1);
 int base_groups(group_def *out, bool elevated = tt_elevated);
 int token_base_groups(const token *t, group_def *out);
@@ -277,8 +278,9 @@ uint32_t machine_part(int i);
 std::vector<BYTE> make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev = 2);
 sid_buf make_sid(uint64_t auth, std::initializer_list<DWORD> subs);
 DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g);
-DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted);   /* a blob of Titania's own */
-DWORD object_access_tok(const sd_view &v, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace = true);
+/* wr_only: what a write-restricted token without a restricting SID is refused (recorded for files and keys; 0: not recorded) */
+DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, DWORD wr_only = 0);   /* a blob of Titania's own */
+DWORD object_access_tok(const sd_view &v, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace = true, DWORD wr_only = 0);
 std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
 std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given);
 uint32_t next_luid(void);
@@ -314,8 +316,9 @@ static inline bool acl_readable_ok(const ACL_ *a, ACL_ *hdr = nullptr)   /* hdr:
 bool sid_copy(sid_buf &out, const void *sid, NTSTATUS *st = nullptr);
 bool acl_copy(std::vector<BYTE> &out, const ACL_ *acl, NTSTATUS *st = nullptr);
 /* SD_ANY_SID: the owner and group with any revision and up to 255 sub-authorities. SD_ANY_PART: ACLs without their
- * SE_*_PRESENT bit and parts at odd offsets too (what the Rtl functions look at) */
-enum { SD_ANY_SID = 1, SD_ANY_PART = 2 };
+ * SE_*_PRESENT bit and parts at odd offsets too (what the Rtl functions look at). SD_ANY_OFFSET: only the latter.
+ * SD_UNCHECKED: parts at odd offsets, any revisions, any ACL of 4 bytes and more (RtlMakeSelfRelativeSD judges nothing) */
+enum { SD_ANY_SID = 1, SD_ANY_PART = 2, SD_ANY_OFFSET = 4, SD_UNCHECKED = 8 };
 bool sd_copy(sd_snap &out, const SD_ *sd, NTSTATUS *st = nullptr, bool *bad_acl = nullptr, unsigned any = 0);
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;

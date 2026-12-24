@@ -2677,7 +2677,7 @@ static void test_audit_acl_fixes(void)
         CHECK(GetAclInformation(a, &asi, sizeof asi, AclSizeInformation) && GetLastError() == 0xdeadbeef &&
               asi.AceCount == 1 && asi.AclBytesInUse == 8 && asi.AclBytesFree == sizeof bad - 8);   /* q1440.ace.GetAclInformation.AceSize_0 */
         SetLastError(0xdeadbeef);
-        CHECK(!AddAccessAllowedAce(a, ACL_REVISION, FILE_READ_DATA, wd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!AddAccessAllowedAce(a, ACL_REVISION, FILE_READ_DATA, wd) && GetLastError() == ERROR_INVALID_ACL);   /* q1440.ace.AddAccessAllowedAce.AceSize_0 */
     }
 
     /* 3. Conditional DENY ACE (0xA ACCESS_DENIED_CALLBACK_ACE) and object form (0xC) fail closed */
