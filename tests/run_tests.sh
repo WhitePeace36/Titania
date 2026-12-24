@@ -5075,6 +5075,13 @@ run "test_loader_3_1440 calls (LOAD-7: DisableThreadLibraryCalls has no effect o
 run "test_loader_3_1440 delay (W19-154: ResolveDelayLoadedAPI with a missing DLL, name and ordinal, with and without hooks, as recorded)" "LOADER 3 delay OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_3_1440.exe delay
 run "test_loader_3_1440 path (NCD-3: GetModuleHandle with the full path of a loaded DLL)" "LOADER 3 path OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_3_1440.exe path
 run "test_loader_3_1440 names (LOAD-11, LOAD-13: which file a relative name, a name without extension and C:x.dll lead to for LoadLibrary and for data files, as recorded)" "LOADER 3 names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_3_1440.exe names
+run "test_loader_search_1440 reads (R1: LoadLibrary reads a folder of its search once, and again only when it changed)" "LOADER SEARCH reads OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    t=$(mktemp) || exit 1; trap "rm -f $t" EXIT
+    TT_DIR_READS=$t LD_PRELOAD=$0/dir_reads.so ../titania test_loader_search_1440.exe reads' "$PWD/$T"
+run "test_loader_search_1440 fresh (R1: a DLL that this or another process has just written is found at once, one that is gone is not)" "LOADER SEARCH fresh OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_search_1440.exe fresh
+run "test_loader_search_1440 cost (LDRSP-11: LoadLibrary of a loaded DLL of the program, instructions counted)" "LOADER SEARCH cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_loader_search_1440.exe cost
+run "test_loader_search_1440 subsystem (DH-3: Subsystem in the headers of the system DLLs, as recorded)" "LOADER SEARCH subsystem OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_search_1440.exe subsystem
+run "test_loader_search_1440 start (R1, R2, BRK-7: a start reads no folder of DLLs twice, looks for the Proton and the graphics card once and reads one processor of /proc/cpuinfo)" "LOADER SEARCH start COUNTED" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/loader_search.sh ../titania
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

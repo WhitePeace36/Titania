@@ -10865,3 +10865,10 @@ src/proclist.cpp               ^test_exit_twice_1440\b
 src/seh.cpp                    ^test_exit_twice_1440 (crash|order|others)\b
 src/seh32.cpp                  ^test_exit_twice_1440 (crash|order|others)\b
 tests/test_exit_twice_1440.c   ^test_exit_twice_1440\b
+src/loader.cpp                 ^test_loader_search_1440\b
+src/process_env.cpp            ^test_loader_search_1440 (reads|fresh)\b
+src/proton.cpp                 ^test_loader_search_1440 start\b
+src/registry.cpp               ^test_loader_search_1440 start\b
+tests/test_loader_search_1440.c ^test_loader_search_1440\b
+tests/loader_search.sh         ^test_loader_search_1440 start\b
+src/loader_builtin.cpp         ^test_loader_search_1440 cost\b

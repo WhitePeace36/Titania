@@ -2357,6 +2357,7 @@ void seed_volatile(Key *m)
         if (FILE *f = fopen("/proc/cpuinfo", "re")) {
             char l[512];
             while (fgets(l, sizeof l, f)) {
+                if (*l == '\n' && r.model != "Unknown CPU") break;   /* the next processors say the same, the kernel asks each one */
                 char *col = strchr(l, ':');
                 if (!col) continue;
                 std::string v(col + 2); while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
