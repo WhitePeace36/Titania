@@ -293,13 +293,25 @@ struct KeepOld final : cfb::Backing {
     cfb::File &f;
     cfb::Backing *b;
     std::vector<Was> was;
-    uint64_t old_size = 0;
-    explicit KeepOld(cfb::File &x) : f(x), b(x.bk) { f.bk = this; }
-    static void end(void *p)
+    uint64_t old_size = 0;   /* 0: nothing is kept (a commit to new sectors) */
+    cfb::Overlay *ov;
+    bool *broken;            /* Doc::broken */
+    std::vector<uint32_t> gens = f.gens(), nodes = ov->saved();
+    KeepOld(cfb::File &x, cfb::Overlay *o, bool *br) : f(x), b(x.bk), ov(o), broken(br) { f.bk = this; }
+    /* the commit has failed: nothing half applied stays, the file holds the old version. Broken, everything is reverted, when
+     * it cannot be read, or when the program's ILockBytes leaves this with an exception too */
+    void undo()
+    {
+        *broken = true;
+        f.bk = b;
+        put_back();
+        if (f.reload(gens) >= 0) { ov->undo(nodes); *broken = false; }
+    }
+    static void left(void *p)   /* the program's ILockBytes leaves the commit with an exception */
     {
         auto *k = static_cast<KeepOld *>(p);
         if (!k || tt_unwind_ending) return;   /* (the thread ends in the program's ILockBytes: the document is broken) */
-        k->f.bk = k->b;
+        k->undo();
         delete k;
     }
     HRESULT keep(uint64_t off, uint64_t n)
@@ -1269,28 +1281,22 @@ public:
             std::vector<uint32_t> g(1, f.gens()[0]);
             if ((hr = f.reload(g)) < 0) { doc->broken = true; return hr; }
         }
-        std::vector<uint32_t> gens = f.gens(), b = ov->saved();
-        /* STGC_OVERWRITE needs no room, for it writes over the old version; that is kept until the commit is done */
-        if (flags & STGC_OVERWRITE) {
-            auto *old = new KeepOld(f);
-            tt::CallEntry u(KeepOld::end);   /* (the program's ILockBytes may leave with an exception) */
+        auto *old = new KeepOld(f, ov, &doc->broken);
+        {
+            tt::CallEntry u(KeepOld::left);   /* (the program's ILockBytes may leave with an exception) */
             u.held(old);
             /* as the Lock around it: a thread that is ended here finishes the commit first. (TerminateThread and ExitProcess wait 250 ms
              * for it. After ExitProcess nothing goes on: a longer commit can leave old and new mixed in the file) */
             u.mark();
-            if ((hr = f.bk->size(&old->old_size)) >= 0 && (hr = ov->apply()) >= 0) hr = f.flush();
-            if (hr < 0) old->put_back();
-            KeepOld::end(old);
-        } else {
-            f.begin_shadow();
-            if ((hr = ov->apply()) >= 0) hr = f.flush();
+            /* STGC_OVERWRITE needs no room, for it writes over the old version; that is kept until the commit is done */
+            if (flags & STGC_OVERWRITE) hr = f.bk->size(&old->old_size);
+            else { f.begin_shadow(); hr = S_OK; }
+            if (hr >= 0 && (hr = ov->apply()) >= 0) hr = f.flush();
+            f.bk = old->b;
+            if (hr < 0) old->undo();
         }
-        if (hr < 0) {
-            /* nothing half-applied stays: the file still holds the old version */
-            if (f.reload(gens) < 0) { doc->broken = true; return hr; }   /* unreadable: everything is reverted */
-            ov->undo(b);
-            return hr;
-        }
+        delete old;
+        if (hr < 0) return hr;
         ov->finish();
         return S_OK;
     }
