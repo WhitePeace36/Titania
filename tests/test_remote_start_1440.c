@@ -243,10 +243,9 @@ static void test_suspend(void)
     CHECK(!sh->ran && !sh->tls);   /* nothing of the program has run */
     t = inject(h);
     CHECK(sh->ran == ran);
-    Sleep(50);
-    CHECK(!sh->ran && !sh->tls);
-    CHECK(resume(h) == 0);
     injected(t);
+    CHECK(!sh->ran && sh->tls);   /* DBG-5 (Win11 26100 run27 sweep418 rows 3/15/27): remote thread runs process init (TLS), main stays suspended */
+    CHECK(resume(h) == 0);
     finish(h, TRUE);
 
     /* a program that its creator holds suspended for long answers everybody, and its creator */

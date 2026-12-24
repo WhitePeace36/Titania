@@ -11705,3 +11705,13 @@ src/dbghelp.cpp               ^test_crt_dbghelp_1440\b
 src/imagehlp.cpp              ^test_crt_dbghelp_1440 ansi\b
 src/cabinet.cpp               ^test_crt_dbghelp_1440 ansi\b
 tests/test_crt_dbghelp_1440.c ^test_crt_dbghelp_1440\b
+# test_spawn_life_1440: ANTI-1, WM-3b, W32-1, SNU-4, DBG-5, RH-26, KL-30
+src/spawn.cpp                      ^test_spawn_life_1440\b
+src/process.cpp                    ^test_spawn_life_1440 spawn\b
+src/process_thread.cpp             ^test_spawn_life_1440 prio\b
+src/process_env.cpp                ^test_spawn_life_1440 prio\b
+src/anticheat.cpp                  ^test_spawn_life_1440 spawn\b
+src/kernel32_ext.cpp               ^test_spawn_life_1440 prio\b
+src/ntdll.cpp                      ^test_spawn_life_1440 prio\b
+tests/test_spawn_life_1440.c       ^test_spawn_life_1440\b
+tests/test_spawn_life_dll_1440.c   ^test_spawn_life_1440 spawn\b

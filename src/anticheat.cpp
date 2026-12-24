@@ -45,6 +45,7 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/host_name.h"
 #include "util/win_id.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -87,14 +88,15 @@ const char *const arch_windows = TT_64 ? "x86_64-windows" : "i386-windows";
 bool is_file(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
 bool is_dir(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISDIR(st.st_mode); }
 /* the entry of dir whose name equals name without regard to case (the names come from Windows programs) */
-bool find_ci(const std::string &dir, const std::string &name, std::string &out)
+bool find_ci(const std::string &dir, const std::string &name, std::string &out, bool want_dir = false)
 {
     DIR *d = opendir(dir.c_str());
     if (!d) return false;
     bool hit = false;
     while (dirent *e = readdir(d)) if (!strcasecmp(e->d_name, name.c_str())) { out = dir + "/" + e->d_name; hit = true; break; }
     closedir(d);
-    return hit && is_file(out);
+    struct stat st;
+    return hit && (want_dir ? (!stat(out.c_str(), &st) && S_ISDIR(st.st_mode)) : is_file(out));
 }
 /* a PE image for this architecture (the runtimes hold both; a wrong one is not a candidate) */
 bool pe_for_this_arch(const std::string &path)
@@ -608,12 +610,22 @@ int tt_belauncher_main(void)
 {
     tt_in_belauncher = true;
     be_status(0x3);                                             /* starting */
-    std::string orig, dir, text;
+    std::string orig, orig_host, dir, host_dir, text;
     if (char *v = tt_env_get("PROTON_ORIG_LAUNCHER_NAME")) { orig = v; free(v); }
+    if (char *v = tt_env_get("TITANIA_ORIG_LAUNCHER_HOST")) { orig_host = v; free(v); }
+    else if (const char *hv = getenv("TITANIA_ORIG_LAUNCHER_HOST")) orig_host = hv;
     size_t sl = orig.find_last_of("\\/");
     if (sl != std::string::npos) dir = orig.substr(0, sl + 1);
-    /* BattlEye\BELauncher.ini next to the original launcher, else in the current directory */
-    bool have = false;
+    size_t hsl = orig_host.find_last_of('/');
+    if (hsl != std::string::npos) host_dir = orig_host.substr(0, hsl);
+    /* KL-30: prefer the raw host path directly so paths that do not round-trip through
+     * tt_unix_to_win/tt_win_to_unix (trailing dots/spaces, case collisions, symlinks) still resolve. */
+    bool have = false, from_host = false;
+    if (!host_dir.empty()) {
+        std::string be_dir, ini_path;
+        if (find_ci(host_dir, "battleye", be_dir, true) && find_ci(be_dir, "belauncher.ini", ini_path))
+            have = from_host = read_text(ini_path.c_str(), text);
+    }
     for (int pass = 0; pass < 2 && !have; pass++) {
         if (pass) dir.clear();
         char *u = tt_win_to_unix((dir + "Battleye\\BELauncher.ini").c_str());
@@ -639,11 +651,13 @@ int tt_belauncher_main(void)
     be_startup si = {}; si.cb = sizeof si;
     be_procinfo pi = {};
     HANDLE orig_process = nullptr;
-    if (!orig.empty()) {   /* the original launcher exists as a process while the game runs, suspended: it never runs */
-        std::u16string o = widen(orig);
-        if (!create((const WCHAR *)o.c_str(), nullptr, nullptr, nullptr, FALSE, 0x4 /* CREATE_SUSPENDED */, nullptr, nullptr, &si, &pi)) {
+    std::basic_string<WCHAR> orig_w = !orig_host.empty() ? tt_win_name_of_host(orig_host) : std::basic_string<WCHAR>();
+    if (orig_w.empty() && !orig.empty()) { std::u16string tmp = widen(orig); orig_w.assign((const WCHAR *)tmp.data(), tmp.size()); }
+    if (!orig_w.empty()) {   /* the original launcher exists as a process while the game runs, suspended: it never runs */
+        if (!create(orig_w.c_str(), nullptr, nullptr, nullptr, FALSE, 0x4 /* CREATE_SUSPENDED */, nullptr, nullptr, &si, &pi)) {
             DWORD err = last_error();
-            tt_log("belauncher: cannot start the original launcher %s: error %u\n", orig.c_str(), (unsigned)err);
+            tt::U8 ow(orig_w.c_str());
+            tt_log("belauncher: cannot start the original launcher %s: error %u\n", ow.c_str(), (unsigned)err);
             return (int)err;
         }
         close_handle(pi.thread);
@@ -652,7 +666,16 @@ int tt_belauncher_main(void)
     be_status(0x9);                                             /* launching the game */
     /* the game's command line: its path (relative to the launcher's directory), this program's arguments, BEArg */
     bool relative = !(game.size() > 1 && game[1] == ':') && game[0] != '\\' && game[0] != '/';
-    std::u16string cmd = u"\"" + widen((relative ? dir : std::string()) + game) + u"\"";
+    std::basic_string<WCHAR> game_w;
+    if (relative && from_host && !host_dir.empty()) {
+        std::string rel_u = game;
+        for (char &ch : rel_u) if (ch == '\\') ch = '/';
+        game_w = tt_win_name_of_host(host_dir + "/" + rel_u);
+    }
+    std::u16string cmd = u"\"";
+    if (!game_w.empty()) cmd.append((const char16_t *)game_w.data(), game_w.size());
+    else cmd += widen((relative ? dir : std::string()) + game);
+    cmd += u"\"";
     const char16_t *args = (const char16_t *)k32<const WCHAR *(WINAPI *)(void)>("GetCommandLineW")();
     if (args) {                                                 /* past this program's own name */
         if (*args == u'"') { for (args++; *args && *args != u'"'; args++) {} if (*args) args++; }

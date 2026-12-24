@@ -1693,19 +1693,45 @@ static inline uint16_t thread_same_teb_flags(const tt_thread *t)
     const uint16_t *sf = (const uint16_t *)(t->teb + TEB_SameTebFlags);
     return __atomic_load_n(sf, __ATOMIC_ACQUIRE);
 }
+/* DBG-5 (Win11 26100 RUN27 IZ 1-2): the first thread that runs initializes the process (imported DLLs + EXE TLS
+ * callbacks); later threads (including the main thread resumed after CreateRemoteThread) run DLL_THREAD_ATTACH instead.
+ * Atomic + futex so no host mutex is ever held across guest DllMain callbacks. */
+static uint32_t proc_init_state;   /* 0 = pending, 1 = running, 2 = done */
+static bool ensure_process_init(void)
+{
+    uint32_t st = __atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st == 2u, 1)) return false;
+    uint32_t exp = 0;
+    if (__atomic_compare_exchange_n(&proc_init_state, &exp, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_suspended_peb_restore();
+        tt_process_attach_all();
+        __atomic_store_n(&proc_init_state, 2u, __ATOMIC_RELEASE);
+        tt_futex_wake(&proc_init_state, INT32_MAX);
+        return true;
+    }
+    while (__atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE) == 1u)
+        tt_futex_wait(&proc_init_state, 1u, nullptr);
+    return false;
+}
 /* What a thread does before its start routine: TLS, pending priority and affinity, DLL_THREAD_ATTACH. */
 static void thread_attach_calls(void *p)
 {
     tt_thread *t = (tt_thread *)p;
     uint16_t sf = thread_same_teb_flags(t);
+    const bool own = is_host_titania_code((const void *)t->start);
+    const bool need_proc_init = !own && !(sf & TEB_STF_SKIP_LOADER_INIT) &&
+                                __atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE) != 2u;
     /* Win11 26100: SKIP_THREAD_ATTACH skips both static .tls allocation (TEB->ThreadLocalStoragePointer stays NULL)
-     * and DLL_THREAD_ATTACH notifications. */
-    if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT))) {
+     * and DLL_THREAD_ATTACH notifications, unless this thread runs initial process init (RUN27 IZ 2). */
+    if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)) || need_proc_init) {
         tt_tls_alloc_for_thread(t);
         tt_fls_thread_init(t);
     }
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
+    if (!own && !(sf & TEB_STF_SKIP_LOADER_INIT)) {
+        if (ensure_process_init()) return;
+    }
     if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)))
         tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
 }
@@ -2872,6 +2898,39 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err)
 /* ------------------------------------------------------------------ entry point */
 
 static const char *exe_path;
+/* RH-26: open fd of the program file handed over by CreateProcess so an immediate rename cannot break startup. */
+static int spawn_exe_fd = -1;
+static dev_t spawn_exe_dev;
+static ino_t spawn_exe_ino;
+static void adopt_spawn_exe_fd(void)
+{
+    const char *v = getenv("TITANIA_SPAWN_EXE_FD");
+    if (!v || !*v) return;
+    int fd = -1;
+    unsigned long long dev = 0, ino = 0;
+    if (sscanf(v, "%d:%llu:%llu", &fd, &dev, &ino) != 3 || fd < 3) return;
+    struct stat st;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && (unsigned long long)st.st_dev == dev && (unsigned long long)st.st_ino == ino) {
+        spawn_exe_fd = fd;
+        spawn_exe_dev = st.st_dev;
+        spawn_exe_ino = st.st_ino;
+    }
+}
+static const char *resolve_spawn_exe_path(const char *cur)
+{
+    if (spawn_exe_fd < 0) return cur;
+    struct stat st;
+    if (cur && !stat(cur, &st) && st.st_dev == spawn_exe_dev && st.st_ino == spawn_exe_ino) return cur;
+    char fd_link[64], target[PATH_MAX];
+    snprintf(fd_link, sizeof fd_link, "/proc/self/fd/%d", spawn_exe_fd);
+    ssize_t n = readlink(fd_link, target, sizeof target - 1);
+    if (n > 0) {
+        target[n] = 0;
+        if (!stat(target, &st) && st.st_dev == spawn_exe_dev && st.st_ino == spawn_exe_ino)
+            if (char *dup = strdup(target)) return dup;
+    }
+    return cur;
+}
 static int exit_status;
 static bool steam_launcher;
 static int steam_target_argc;
@@ -3093,7 +3152,17 @@ static void *win_main_thread(void *p)
         tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
         tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
     }
+    if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
+        if (char *d = tt_env_get("TT_TEST_LOAD_DELAY_MS")) { int ms = atoi(d); free(d); if (ms > 0 && ms <= 5000) usleep((useconds_t)ms * 1000); }
+    exe_path = resolve_spawn_exe_path(exe_path);
     tt_module *m = tt_load_exe(exe_path);
+    for (int tries = 0; !m && spawn_exe_fd >= 0 && tries < 3; tries++) {
+        const char *next = resolve_spawn_exe_path(exe_path);
+        if (next == exe_path) break;
+        exe_path = next;
+        m = tt_load_exe(exe_path);
+    }
+    if (spawn_exe_fd >= 0) { close(spawn_exe_fd); spawn_exe_fd = -1; }
     if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
         extern DWORD tt_exe_load_status;
         tt_log("failed to load %s\n", exe_path);
@@ -3188,7 +3257,8 @@ static void *win_main_thread(void *p)
         if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) ctx_set |= main_debug_start(m, &start_ctx);
         { extern void tt_vm_release_eos_page(void); tt_vm_release_eos_page(); }   /* release EOS syscall page after startup host mmaps, before guest entry */
         extern void tt_spawn_run_start_apcs(void);   /* early-bird APCs: after the DLL initialisation, before the entry point */
-        tt_process_attach_all();
+        if (!ensure_process_init())
+            tt_thread_attach_all(tt_current(), 2 /* DLL_THREAD_ATTACH */);
         tt_spawn_run_start_apcs();
         if (steam_launcher) {
             extern int tt_steam_launcher_main(int argc, char **argv);
@@ -3763,6 +3833,8 @@ int main(int argc, char **argv)
         return 2;
     }
     /* a program is a regular file: a FIFO or device by that name blocked the first open() forever (review 88 L5) */
+    adopt_spawn_exe_fd();
+    exe_path = resolve_spawn_exe_path(exe_path);
     {
         struct stat st;
         int err = 0;
@@ -3803,6 +3875,7 @@ int main(int argc, char **argv)
                 std::string orig = std::string("Z:") + real;
                 for (char &c : orig) if (c == '/') c = '\\';
                 setenv("PROTON_ORIG_LAUNCHER_NAME", orig.c_str(), 1);
+                setenv("TITANIA_ORIG_LAUNCHER_HOST", real, 1);
                 std::vector<char *> nargv;
                 nargv.push_back(argv[0]);
                 for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);   /* Titania's own options stay (review 88 L6) */
@@ -3811,10 +3884,13 @@ int main(int argc, char **argv)
                 nargv.push_back(nullptr);
                 char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
                 unsetenv("PROTON_ORIG_LAUNCHER_NAME");   /* could not start it: the game's launcher runs as it is */
+                unsetenv("TITANIA_ORIG_LAUNCHER_HOST");
             }
         }
     }
     run_in_other_runtime(argv, exe_path);
+    if (spawn_exe_fd >= 0) fcntl(spawn_exe_fd, F_SETFD, FD_CLOEXEC);
+    unsetenv("TITANIA_SPAWN_EXE_FD");
     if (launcher == 2) eos_bootstrapper_as_preloader(argv);   /* the image stays in this runtime */
     }
     /* Set Mesa/driver process name & MESA_PROCESS_NAME before any host library preload or worker thread */

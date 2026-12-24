@@ -85,7 +85,10 @@ namespace {
 struct tt_spawn_times { uint64_t created, main_created, main_ended, main_kernel, main_user, affinity /* the process mask it inherits, 0: all */; };
 /* and for one that waits until it is in its jobs: 1: their only holder is its creator, which ends them with its own end; the creator's page */
 struct tt_spawn_creator { uint32_t holds_job; int32_t page_fd; };
-static_assert(sizeof(tt_spawn_times) == 48 && sizeof(tt_spawn_creator) == 8 && sizeof(tt_spawn_shared) % 8 == 0, "tt_spawn_times: one layout for both runtimes");
+/* SNU-4: CreateProcess PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY / CHILD_PROCESS_POLICY carried to child's proc_mitigation[]. */
+struct tt_spawn_mitigation { uint64_t mit[2]; uint32_t child_policy, has_mit; };
+static_assert(sizeof(tt_spawn_times) == 48 && sizeof(tt_spawn_creator) == 8 && sizeof(tt_spawn_mitigation) == 24 && sizeof(tt_spawn_shared) % 8 == 0,
+              "tt_spawn_times: one layout for both runtimes");
 tt_spawn_times *spawn_times(tt_spawn_shared *sh)
 {
     return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) ? (tt_spawn_times *)(sh + 1) : nullptr;
@@ -93,6 +96,11 @@ tt_spawn_times *spawn_times(tt_spawn_shared *sh)
 tt_spawn_creator *spawn_creator(tt_spawn_shared *sh)
 {
     return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) ? (tt_spawn_creator *)(spawn_times(sh) + 1) : nullptr;
+}
+tt_spawn_mitigation *spawn_mitigation(tt_spawn_shared *sh)
+{
+    return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation)
+           ? (tt_spawn_mitigation *)(spawn_creator(sh) + 1) : nullptr;
 }
 }
 
@@ -1232,6 +1240,10 @@ void tt_spawn_child_init(void)
         uint8_t d[24] = {}; const uint32_t v = 1u << c; memcpy(d, &v, 4);
         tt_proc_page_info(tt_proc_page_self(), true, 18, d, ~0u);
     }
+    if (const tt_spawn_mitigation *sm = spawn_mitigation(tt_spawn_info); sm && sm->has_mit) {
+        extern void tt_mitigation_adopt(uint64_t mit0, uint64_t mit1, uint32_t child_policy);
+        tt_mitigation_adopt(sm->mit[0], sm->mit[1], sm->child_policy);
+    }
     if (tt_peb && __atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), PEB_CPF_IN_JOB, __ATOMIC_RELEASE);
 #if !TT_64
@@ -2192,6 +2204,9 @@ struct spawn_opts {
     bool has_handle_list = false;
     std::vector<HANDLE> handle_list;
     DWORD attr_ppid = 0;   /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process: the child's InheritedFromUniqueProcessId (0: us) */
+    uint64_t mit[2] = {};
+    uint32_t child_policy = 0;
+    bool has_mit = false;
     bool suspended = false;
     bool proc_suspended = false;
     bool job_hold = false;    /* its main thread waits for spawn_joined */
@@ -2400,6 +2415,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
      * again (review 88 L6: the inherited variable made it run the real launcher), the old value replaced */
     if (ac_launcher == 3) {
         static const char16_t var[] = u"PROTON_ORIG_LAUNCHER_NAME=";
+        static const char16_t host_var[] = u"TITANIA_ORIG_LAUNCHER_HOST=";
         extern bool tt_in_belauncher;
         char sb[PATH_MAX];
         std::string stub = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32/belauncher.exe");
@@ -2407,11 +2423,14 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         extern bool tt_belauncher_install(const char *prefix);   /* builtin_programs.cpp: the stub, only here */
         if (orig) tt_belauncher_install(tt_prefix);   /* its result is not the condition: another thread may be writing it */
         if (orig && is_pe(stub)) {
-            for (size_t at = 0; at < opt.envb.size() && opt.envb[at]; ) {   /* drop an inherited value */
+            for (size_t at = 0; at < opt.envb.size() && opt.envb[at]; ) {   /* drop inherited values */
                 size_t l = std::char_traits<char16_t>::length(opt.envb.c_str() + at) + 1;
-                if (!std::char_traits<char16_t>::compare(opt.envb.c_str() + at, var, sizeof var / 2 - 1)) opt.envb.erase(at, l); else at += l;
+                if (!std::char_traits<char16_t>::compare(opt.envb.c_str() + at, var, sizeof var / 2 - 1) ||
+                    !std::char_traits<char16_t>::compare(opt.envb.c_str() + at, host_var, sizeof host_var / 2 - 1))
+                    opt.envb.erase(at, l);
+                else at += l;
             }
-            opt.envb.insert(opt.envb.size() - 1, ws(var) + Wu(orig) + ws(1, u'\0'));
+            opt.envb.insert(opt.envb.size() - 1, ws(var) + Wu(orig) + ws(1, u'\0') + ws(host_var) + Wu(opt.exe.c_str()) + ws(1, u'\0'));
             if (opt.envb.size() > 1 && opt.envb[0] == u'\0') opt.envb.erase(0, 1);   /* the block was empty: no leading terminator */
             opt.exe = stub;
         }
@@ -2629,25 +2648,32 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             tt_share_hand_over(holds, hst, (e.flags >> 8) & 7, (e.flags >> 11) & 7, false);
             if (e.b && !(e.flags & (3u << 16))) tt_share_hand_over_obj(holds, inh_fds[e.fd_slot], hst, e.b);
         }
-    if (!stat(opt.exe.c_str(), &hst)) tt_share_hand_over(holds, hst, 0, 0, true);
+    /* RH-26: keep an open fd to opt.exe across posix_spawn so an immediate rename cannot stop the child from loading it. */
+    struct exe_fd_guard { int fd; ~exe_fd_guard() { if (fd >= 0) close(fd); } } exe_fg{ open(opt.exe.c_str(), O_RDONLY | O_CLOEXEC) };
+    struct stat exe_st = {};
+    bool has_exe_st = exe_fg.fd >= 0 && !fstat(exe_fg.fd, &exe_st) && S_ISREG(exe_st.st_mode);
+    if (!has_exe_st && exe_fg.fd >= 0) { close(exe_fg.fd); exe_fg.fd = -1; }
+    if (has_exe_st) tt_share_hand_over(holds, exe_st, 0, 0, true);
+    else if (!stat(opt.exe.c_str(), &hst)) tt_share_hand_over(holds, hst, 0, 0, true);
     for (const tt_share_hold &h : holds) {
         tt_inherit_entry e = {};
         e.type = TT_OBJ_FREE; e.flags = h.what; e.a = h.dev; e.b = h.ino; e.fd_slot = (uint32_t)inh_fds.size();
         inh_fds.push_back(h.fd);
         inh.push_back(e);
     }
-    /* the child's dup2s into 3.. (the page, then these, then the end pipe + pcon pipes) run in order: none of ours below them */
-    int fd_floor = 8 + (int)inh_fds.size();
+    /* the child's dup2s into 3.. (the page, then these, then the end pipe + pcon + page_fd + exe_fd) run in order: none of ours below them */
+    int fd_floor = 10 + (int)inh_fds.size();
     for (int &f : inh_fds)
         if (!fd_at_least(f, fd_floor)) {
             abort_inh();
             return ERROR_TOO_MANY_OPEN_FILES;
         }
+    if (exe_fg.fd >= 0 && !fd_at_least(exe_fg.fd, fd_floor)) { close(exe_fg.fd); exe_fg.fd = -1; }
     if (opt.pcon_in_fd >= 0 && !fd_at_least(opt.pcon_in_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
     if (opt.pcon_out_fd >= 0 && !fd_at_least(opt.pcon_out_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
 
     /* the shared page */
-    uint32_t hdr = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + 15) & ~15u;
+    uint32_t hdr = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + sizeof(tt_spawn_mitigation) + 15) & ~15u;
     uint32_t inh_off = (hdr + (uint32_t)(opt.cmd.size() + 1) * 2 + (uint32_t)opt.envb.size() * 2 + 7) & ~7u;
     uint32_t r2_size = opt.reserved2 && opt.reserved2_size ? opt.reserved2_size : 0;
     uint32_t size = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry)) + (uint32_t)inh_paths.size() + 1;
@@ -2834,6 +2860,16 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (page_fd >= 0 && !fd_at_least(page_fd, fd_floor)) { close(page_fd); page_fd = -1; }
     if (page_fd >= 0) posix_spawn_file_actions_adddup2(&fa, page_fd, spawn_creator(sh)->page_fd = next_fd++);
     spawn_creator(sh)->holds_job = opt.holds_job;
+    if (opt.has_mit) {
+        tt_spawn_mitigation *sm = spawn_mitigation(sh);
+        sm->mit[0] = opt.mit[0]; sm->mit[1] = opt.mit[1];
+        sm->child_policy = opt.child_policy; sm->has_mit = 1u;
+    }
+    int child_exe_fd = -1;
+    if (exe_fg.fd >= 0) {
+        child_exe_fd = next_fd++;
+        posix_spawn_file_actions_adddup2(&fa, exe_fg.fd, child_exe_fd);
+    }
     posix_spawn_file_actions_addclosefrom_np(&fa, next_fd);
     if (!opt.cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, opt.cwd.c_str());
 
@@ -2868,7 +2904,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         return false;
     };
     for (char **e = environ; *e; e++)
-        if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "TITANIA_LANDLOCK_INHERITED=", 27) &&
+        if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "TITANIA_SPAWN_EXE_FD=", 21) &&
+            strncmp(*e, "TITANIA_LANDLOCK_INHERITED=", 27) &&
             strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_replaced_var(*e)) envp.push_back(*e);
     for (std::string &v : synced) envp.push_back(v.data());
     static char landlock_inh[] = "TITANIA_LANDLOCK_INHERITED=1";
@@ -2878,10 +2915,16 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     char act_tok[21 + TT_WL_TOKEN_MAX] = "XDG_ACTIVATION_TOKEN=";
     if (!hidden_helper && tt_wl_child_token_end(act.h, act_tok + 21, TT_WL_TOKEN_MAX)) envp.push_back(act_tok);
     act.h = nullptr;
-    char spawn_fd[64];
+    char spawn_fd[64], spawn_exe_env[96];
     struct stat mst;
     snprintf(spawn_fd, sizeof spawn_fd, "TITANIA_SPAWN_FD=3:%llu", fstat(mfd, &mst) ? 0ull : (unsigned long long)mst.st_ino);
-    envp.push_back(spawn_fd); envp.push_back(NULL);
+    envp.push_back(spawn_fd);
+    if (child_exe_fd >= 0) {
+        snprintf(spawn_exe_env, sizeof spawn_exe_env, "TITANIA_SPAWN_EXE_FD=%d:%llu:%llu",
+                 child_exe_fd, (unsigned long long)exe_st.st_dev, (unsigned long long)exe_st.st_ino);
+        envp.push_back(spawn_exe_env);
+    }
+    envp.push_back(NULL);
     char self[PATH_MAX];
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
@@ -3116,6 +3159,18 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                         SIZE_T cnt = al->a[i].size / sizeof(HANDLE);
                         if (cnt && cnt <= 4096 && al->a[i].value && tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
                             for (SIZE_T k = 0; k < cnt; k++) job_list.push_back(((HANDLE *)al->a[i].value)[k]);
+                        }
+                    } else if (al->a[i].attr == 0x20007u /* PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY */) {
+                        if ((al->a[i].size == 4 || al->a[i].size == 8 || al->a[i].size == 16) &&
+                            al->a[i].value && tt_mem_readable(al->a[i].value, al->a[i].size)) {
+                            memset(opt.mit, 0, sizeof opt.mit);
+                            memcpy(opt.mit, al->a[i].value, al->a[i].size);
+                            opt.has_mit = true;
+                        }
+                    } else if (al->a[i].attr == 0x2000Eu /* PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY */) {
+                        if (al->a[i].size == sizeof(DWORD) && al->a[i].value && tt_mem_readable(al->a[i].value, sizeof(DWORD))) {
+                            memcpy(&opt.child_policy, al->a[i].value, sizeof(DWORD));
+                            opt.has_mit = true;
                         }
                     } else if (al->a[i].attr == 0x20016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */) {
                         void *hpcon = al->a[i].value;
