@@ -4,21 +4,26 @@ XInput reads evdev nodes directly. logind's `uaccess` rules give the seat user a
 joystick devices, so this needs no root and no compositor support. Steam Input's virtual
 pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same way.
 - **Discovery:** an initial scan plus inotify on `/dev/input`, including `IN_ATTRIB`,
-  because udev sets permissions after the node appears. A node counts as a gamepad if it
+  because udev sets permissions after the node appears. A node counts as a controller if it
   has `BTN_SOUTH` or `BTN_JOYSTICK` plus `ABS_X`, which filters out the motion and touchpad
-  sub-devices.
+  sub-devices. This is read from `capabilities/` in sysfs before the node is opened: closing an
+  evdev node waits for the kernel (RCU, 8 ms and more).
+- **XInput or not:** only a controller with `BTN_SOUTH` (`BTN_GAMEPAD`) becomes an XInput user. Flight sticks, wheels,
+  pedals and joysticks (`BTN_JOYSTICK`) stay with DirectInput, joy*, raw input and Windows.Gaming.Input, as on Windows.
 - **Mapping is positional,** which is what XInput games assume. xpad reports the left face
   button as 0x133, while Sony and Nintendo drivers follow the kernel gamepad spec, where
   0x133 is `BTN_NORTH` (top), so the vendor id selects the layout.
-- **Axes:** sticks are rescaled from their ABS ranges with Y inverted. Triggers come from
-  `ABS_Z`/`ABS_RZ` (or `ABS_HAT2*`); otherwise `BTN_TL2`/`TR2` give digital 0/255. The
-  d-pad comes from `HAT0` or `BTN_DPAD_*`. `SYN_DROPPED` triggers a resync with
+- **Axes:** sticks are rescaled from their ABS ranges with Y inverted. The right stick is
+  `ABS_RX`/`RY` and the triggers are `ABS_Z`/`ABS_RZ` (or `ABS_HAT2*`). Without `ABS_RX`/`RY` the right stick is
+  `ABS_Z`/`RZ` if the triggers are elsewhere: `ABS_BRAKE`/`GAS` (Android's layout, most Bluetooth pads) or
+  only buttons. Without an analog trigger `BTN_TL2`/`TR2` give digital 0/255 (`find_axes`). The
+  d-pad comes from `HAT0` or `BTN_DPAD_*`. After `SYN_DROPPED` the queue is thrown away and the state read with
   `EVIOCGKEY`/`EVIOCGABS`.
 - **Rumble** uses `FF_RUMBLE` (left motor = strong). It is re-armed while active, because
   XInput vibration lasts until changed. Writes are coalesced per pad (XInput, XUSB, WGI): a value the motors have is
   not sent again, and within 8 ms of the last write only the latest value goes out, from the input thread; a change
   after a quiet spell is written at once.
-- **User indices** are assigned on connect and kept until that pad disconnects.
+- **User indices** are assigned on connect and kept until that pad disconnects; then the first pad without one gets it.
 - **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
   `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`
   (#108, vendor/product ids). Builtin modules resolve ordinal imports through `"#N"`

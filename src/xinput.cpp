@@ -7,19 +7,20 @@
  * all show up here, so one backend covers them.
  *
  *  - discovery: initial scan + inotify on the directory (IN_ATTRIB too: udev fixes the
- *    permissions after the node appears); a node is a gamepad if it has BTN_SOUTH or
- *    BTN_JOYSTICK plus ABS_X, so the motion/touchpad sub-devices of a DualSense are skipped
+ *    permissions after the node appears); a node is a controller if it has BTN_SOUTH or
+ *    BTN_JOYSTICK plus ABS_X, so the motion/touchpad sub-devices of a DualSense are skipped.
+ *    Only one with BTN_SOUTH (BTN_GAMEPAD) is an XInput pad, the others are for DirectInput
  *  - mapping (positional, as XInput games expect): face buttons by position; xpad reports
  *    the left button as 0x133, while Sony/Nintendo drivers follow the kernel gamepad spec
  *    (0x133 = BTN_NORTH, top). Sticks are rescaled from their ABS ranges, Y inverted;
- *    analog triggers from ABS_Z/RZ (or HAT2), digital BTN_TL2/TR2 otherwise; the d-pad
+ *    right stick and analog triggers: find_axes(), digital BTN_TL2/TR2 otherwise; the d-pad
  *    from HAT0 or BTN_DPAD_*
  *  - rumble: FF_RUMBLE effect, left motor = strong (low frequency), right = weak. Requests are coalesced: a value the
  *    pad already has is not sent again, and one that comes within RUMBLE_MIN_MS of the last write waits for the
  *    input thread, which sends the latest such value then (games set the motors every frame, through XInput, XUSB
  *    and Windows.Gaming.Input; each write is an EVIOCSFF and an output report, on Bluetooth a radio packet). A
  *    change after a quiet spell goes out at once.
- *  - user indices 0..3 are assigned on connect and kept until that pad disconnects
+ *  - user indices 0..3 are assigned on connect and kept until that pad disconnects; then the first pad without one gets it
  *
  * The node is never grabbed, so Steam and the desktop keep seeing it. For testing,
  * TITANIA_INPUT_DIR points the scanner somewhere else and a FIFO (or a stream socket, which several processes
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -99,6 +101,7 @@ struct Pad {
     struct { int min = 0, max = 0; bool present = false; } abs[ABS_CNT];
     std::bitset<KEY_CNT> keys;
     bool ff = false, spec_layout = false, analog_lt = false, analog_rt = false;
+    bool right_z = false, gas_brake = false;     /* find_axes */
     int ff_id = -1;
     int ff_pins = 0;                 /* tt_joy_ff_* calls using fd outside xi.lock; closed: freed by the last one */
     bool closed = false, ff_gain_low = false;   /* ff_gain_low: FF_GAIN set below 0xFFFF */
@@ -110,7 +113,7 @@ struct Pad {
     bool ff_pend = false, ff_busy = false; /* ff_ps/ff_pw wait for the input thread (RUMBLE_MIN_MS or in-flight ioctl) */
     WORD ff_ps = 0, ff_pw = 0;
     int slot = -1;
-    int slot_prio = 0;               /* 2: Steam Virtual Gamepad, 1: BTN_GAMEPAD pad, 0: non-gamepad stick/wheel */
+    int slot_prio = 0;               /* 2: Steam Virtual Gamepad, 1: BTN_GAMEPAD pad, 0: stick, wheel or pedals, never a slot */
     /* staged by events, published at SYN_REPORT */
     XINPUT_GAMEPAD pend = {};
     WORD pend_btn = 0;
@@ -236,6 +239,21 @@ WORD key_bit(const Pad &p, int code)
     return 0;
 }
 
+/* Which axes are the right stick and the triggers. The kernel's gamepad specification has the stick on RX/RY and the
+ * triggers on HAT2 (most drivers: Z/RZ). A HID pad without a driver of its own has the stick on Z/RZ and its triggers are
+ * accelerator and brake (Android's layout, most Bluetooth pads) or only buttons (bug: both triggers were half pressed at
+ * rest). Without a Y axis it is no pad with sticks: a wheel's Z/RZ and GAS/BRAKE are pedals. */
+void find_axes(Pad &p)
+{
+    auto both = [&](int a, int b) { return p.abs[a].present && p.abs[b].present; };
+    bool y = p.abs[ABS_Y].present, pedals = y && both(ABS_GAS, ABS_BRAKE);
+    p.right_z = y && both(ABS_Z, ABS_RZ) && !both(ABS_RX, ABS_RY) && (pedals || (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2)));
+    p.analog_lt = (p.abs[ABS_Z].present && !p.right_z) || p.abs[ABS_HAT2Y].present;
+    p.analog_rt = (p.abs[ABS_RZ].present && !p.right_z) || p.abs[ABS_HAT2X].present;
+    p.gas_brake = pedals && !p.analog_lt && !p.analog_rt;
+    if (p.gas_brake) p.analog_lt = p.analog_rt = true;
+}
+
 void apply(Pad &p, int type, int code, int v)
 {
     if (type == EV_KEY && code >= 0 && code < KEY_CNT) p.down.set((size_t)code, v != 0);
@@ -254,8 +272,12 @@ void apply(Pad &p, int type, int code, int v)
         case ABS_Y: p.pend.sThumbLY = stick(p, code, v, true); break;
         case ABS_RX: p.pend.sThumbRX = stick(p, code, v, false); break;
         case ABS_RY: p.pend.sThumbRY = stick(p, code, v, true); break;
-        case ABS_Z: case ABS_HAT2Y: if (p.analog_lt) p.pend.bLeftTrigger = trigger(p, code, v); break;
-        case ABS_RZ: case ABS_HAT2X: if (p.analog_rt) p.pend.bRightTrigger = trigger(p, code, v); break;
+        case ABS_Z: if (p.right_z) { p.pend.sThumbRX = stick(p, code, v, false); break; } [[fallthrough]];
+        case ABS_HAT2Y: if (p.analog_lt) p.pend.bLeftTrigger = trigger(p, code, v); break;
+        case ABS_RZ: if (p.right_z) { p.pend.sThumbRY = stick(p, code, v, true); break; } [[fallthrough]];
+        case ABS_HAT2X: if (p.analog_rt) p.pend.bRightTrigger = trigger(p, code, v); break;
+        case ABS_BRAKE: if (p.gas_brake) p.pend.bLeftTrigger = trigger(p, code, v); break;
+        case ABS_GAS: if (p.gas_brake) p.pend.bRightTrigger = trigger(p, code, v); break;
         case ABS_HAT0X: p.hat_x = v < 0 ? -1 : v > 0; break;
         case ABS_HAT0Y: p.hat_y = v < 0 ? -1 : v > 0; break;
         }
@@ -450,6 +472,12 @@ bool probe_evdev(Pad &p)
 /* current state of an evdev node, so pads held at startup report correctly */
 void sync_evdev(Pad &p)
 {
+    if (p.synthetic) {   /* tests: lines "type code value" in <path>.state */
+        FILE *f = fopen((p.path + ".state").c_str(), "re");
+        for (int t, c, v; f && fscanf(f, "%d %d %d", &t, &c, &v) == 3;) apply(p, t, c, v);
+        if (f) fclose(f);
+        return;
+    }
     uint8_t keys[KEY_CNT / 8 + 1] = {};
     if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0)
         for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0);
@@ -503,6 +531,20 @@ bool probe_synthetic(Pad &p)
     return true;
 }
 
+std::string sysfs(const std::string &p);
+/* a capability bit (key, abs) of an input device as sysfs lists it: hexadecimal words of this process' long, the highest first;
+ * true if there is nothing to read */
+bool may_have(const std::string &dev, const char *what, unsigned bit, unsigned or_bit)
+{
+    FILE *f = fopen(sysfs("/sys/" + dev + "/device/capabilities/" + what).c_str(), "re");
+    if (!f) return true;
+    unsigned long w[KEY_CNT / LONG_BIT] = {};
+    unsigned n = 0;
+    while (n < KEY_CNT / LONG_BIT && fscanf(f, "%lx", &w[n]) == 1) n++;
+    fclose(f);
+    auto has = [&](unsigned b) { return b / LONG_BIT < n && (w[n - 1 - b / LONG_BIT] >> (b % LONG_BIT) & 1); };
+    return !n || has(bit) || has(or_bit);
+}
 void open_device(const std::string &path)
 {
     for (Pad *q : xi.pads) if (q->path == path) return;
@@ -511,6 +553,14 @@ void open_device(const std::string &path)
     Pad *p = new Pad();
     p->path = path;
     p->synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
+    /* keyboards and mice are not opened: the close of an evdev node waits for the kernel (RCU, 8 ms and more), here on the
+     * thread of the game's first call */
+    if (!p->synthetic || getenv("TITANIA_SYSFS")) {
+        /* by device number: a link or a container may give the node the name of another device */
+        std::string dev = p->synthetic ? "class/input/" + path.substr(path.rfind('/') + 1)
+                        : "dev/char/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
+        if (access(path.c_str(), R_OK) || !may_have(dev, "key", BTN_SOUTH, BTN_JOYSTICK) || !may_have(dev, "abs", ABS_X, ABS_X)) { delete p; return; }
+    }
     if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
         p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         struct sockaddr_un a = {}; a.sun_family = AF_UNIX;
@@ -539,13 +589,12 @@ void open_device(const std::string &path)
                  : p->keys.test(BTN_GAMEPAD) ? 1 : 0;
     /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
     p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
-    p->analog_lt = p->abs[ABS_Z].present || p->abs[ABS_HAT2Y].present;
-    p->analog_rt = p->abs[ABS_RZ].present || p->abs[ABS_HAT2X].present;
+    find_axes(*p);
     if (!p->synthetic) sync_evdev(*p);
     if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     pthread_mutex_lock(&xi.lock);
     if (xi.slot[0] && p->slot_prio > xi.slot[0]->slot_prio) {
-        /* Prioritize Steam Virtual Gamepad (and BTN_GAMEPAD pads) over non-gamepad HOTAS/wheels for slot 0. */
+        /* Steam's virtual gamepad is user 0 */
         int free_s = -1;
         for (int i = 1; i < 4; i++) if (!xi.slot[i]) { free_s = i; break; }
         Pad *prev = xi.slot[0];
@@ -560,7 +609,7 @@ void open_device(const std::string &path)
         xi.slot[0] = p;
         p->slot = 0;
         xi.keyq[0].clear();
-    } else {
+    } else if (p->slot_prio) {   /* XInput does not know DirectInput devices (Microsoft: "XInput and DirectInput Side by Side") */
         for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
     }
     p->id = ++xi.next_id;
@@ -594,7 +643,13 @@ Pad *close_device(Pad *p)   /* xi.lock held */
 {
     TT_TRACE("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
     notify(*p, -1, 0, 0);
-    if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); publish(p->slot); }
+    if (p->slot >= 0) {
+        xi.slot[p->slot] = nullptr;
+        xi.keyq[p->slot].clear();
+        for (Pad *q : xi.pads)
+            if (q->slot < 0 && q->slot_prio) { xi.slot[p->slot] = q; q->slot = p->slot; q->ks_down = 0; break; }   /* it came when all four were taken */
+        publish(p->slot);
+    }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
     p->closed = true;
     pthread_cond_broadcast(&xi.bat_cond);
@@ -703,7 +758,14 @@ void *input_thread(void *)
             for (ssize_t k = 0; k < r / (ssize_t)sizeof *evs; k++) {
                 const input_event &e = evs[k];
                 if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p);
-                else if (e.type == EV_SYN && e.code == SYN_DROPPED && !p->synthetic) sync_evdev(*p);
+                else if (e.type == EV_SYN && e.code == SYN_DROPPED) {
+                    /* the rest of the queue is older than the state read now, and EVIOCGKEY takes the newer key events out of
+                     * it: applied afterwards it left a button pressed */
+                    while (read(p->fd, evs, sizeof evs) > 0) {}
+                    sync_evdev(*p);
+                    commit(*p);
+                    break;
+                }
                 else apply(*p, e.type, e.code, e.value);
             }
             pthread_mutex_unlock(&xi.lock);

@@ -10506,3 +10506,6 @@ src/hbroker.cpp                ^test_jobs_1440 (ends|stays)\b
 src/util/exit_code.h           ^test_jobs_1440 (codes|top)\b
 src/util/runtime_exe.h         ^test_jobs_1440 update\b
 src/uri_handler.cpp            ^test_jobs_1440 update\b
+src/xinput.cpp               ^test_pads_1440\b
+tests/test_pads_1440.c       ^test_pads_1440\b
+tests/fake_controllers.py    ^test_pads_1440\b
