@@ -390,6 +390,8 @@ typedef struct { ULONG Reserved; ULONG TimerResolution; ULONG PageSize; ULONG Nu
     ULONG HighestPhysicalPageNumber; ULONG AllocationGranularity; ULONG_PTR MinimumUserModeAddress; ULONG_PTR MaximumUserModeAddress;
     ULONG_PTR ActiveProcessorsAffinityMask; CCHAR NumberOfProcessors; } SBI;
 static int close_to(ULONGLONG a, ULONGLONG b, ULONGLONG tol) { return a > b ? a - b <= tol : b - a <= tol; }
+/* v was read between a and b: what other programs take or give back meanwhile moves a and b too */
+static int between(ULONGLONG v, ULONGLONG a, ULONGLONG b, ULONGLONG tol) { return (v >= a && v <= b) || (v >= b && v <= a) || close_to(v, a, tol) || close_to(v, b, tol); }
 static void memory(void)
 {
     SYSTEM_INFO si; GetSystemInfo(&si);
@@ -406,15 +408,17 @@ static void memory(void)
         printf("FAIL: SBI %llu vs GlobalMemoryStatusEx %llu\n", (ULONGLONG)sbi.NumberOfPhysicalPages * sbi.PageSize, ms.ullTotalPhys);
     PERFORMANCE_INFORMATION pi = { sizeof pi };
     CHECK(GetPerformanceInfo(&pi, sizeof pi));
+    MEMORYSTATUSEX m1 = { sizeof m1 }, m2 = { sizeof m2 }; PERFORMANCE_INFORMATION p2 = { sizeof p2 };   /* the same again, behind each other source */
+    CHECK(GlobalMemoryStatusEx(&m1));
     CHECK(pi.PageSize == si.dwPageSize);
     CHECK((ULONGLONG)pi.PhysicalTotal * pi.PageSize == ms.ullTotalPhys);
     if ((ULONGLONG)pi.PhysicalTotal * pi.PageSize != ms.ullTotalPhys) printf("FAIL: PhysicalTotal %llu pages vs %llu\n", (ULONGLONG)pi.PhysicalTotal, ms.ullTotalPhys);
     CHECK((ULONGLONG)pi.CommitLimit * pi.PageSize == ms.ullTotalPageFile);
     if ((ULONGLONG)pi.CommitLimit * pi.PageSize != ms.ullTotalPageFile) printf("FAIL: CommitLimit %llu vs TotalPageFile %llu\n", (ULONGLONG)pi.CommitLimit * pi.PageSize, ms.ullTotalPageFile);
     const ULONGLONG tol = 256ull << 20;   /* other processes allocate between the calls */
-    CHECK(close_to((ULONGLONG)pi.PhysicalAvailable * pi.PageSize, ms.ullAvailPhys, tol));
-    CHECK(close_to((ULONGLONG)(pi.CommitLimit - pi.CommitTotal) * pi.PageSize, ms.ullAvailPageFile, tol));
-    if (!close_to((ULONGLONG)(pi.CommitLimit - pi.CommitTotal) * pi.PageSize, ms.ullAvailPageFile, tol))
+    CHECK(between((ULONGLONG)pi.PhysicalAvailable * pi.PageSize, ms.ullAvailPhys, m1.ullAvailPhys, tol));
+    CHECK(between((ULONGLONG)(pi.CommitLimit - pi.CommitTotal) * pi.PageSize, ms.ullAvailPageFile, m1.ullAvailPageFile, tol));
+    if (!between((ULONGLONG)(pi.CommitLimit - pi.CommitTotal) * pi.PageSize, ms.ullAvailPageFile, m1.ullAvailPageFile, tol))
         printf("FAIL: commit avail %llu vs AvailPageFile %llu\n", (ULONGLONG)(pi.CommitLimit - pi.CommitTotal) * pi.PageSize, ms.ullAvailPageFile);
     CHECK(pi.CommitPeak >= pi.CommitTotal && pi.CommitLimit >= pi.CommitTotal && pi.PhysicalTotal >= pi.PhysicalAvailable);
     CHECK(pi.ProcessCount >= 1 && pi.ThreadCount >= pi.ProcessCount && pi.HandleCount > 0);
@@ -424,12 +428,14 @@ static void memory(void)
     CHECK(ms.ullAvailVirtual <= ms.ullTotalVirtual && ms.ullAvailVirtual > 0);
     /* SystemPerformanceInformation (pages): commit limit/total as GetPerformanceInfo */
     BYTE sp[0x200]; got = 0;
+    CHECK(GetPerformanceInfo(&pi, sizeof pi) && GlobalMemoryStatusEx(&m1));
     CHECK(!qsi(2 /* SystemPerformanceInformation */, sp, sizeof sp, &got) && got >= 0x138);
     ULONG avail = *(ULONG *)(sp + 44), committed = *(ULONG *)(sp + 48), limit = *(ULONG *)(sp + 52);
     CHECK((SIZE_T)limit == pi.CommitLimit);
     if ((SIZE_T)limit != pi.CommitLimit) printf("FAIL: SPI limit %lu vs %lu\n", (unsigned long)limit, (unsigned long)pi.CommitLimit);
-    CHECK(close_to((ULONGLONG)committed * 4096, (ULONGLONG)pi.CommitTotal * 4096, tol));
-    CHECK(close_to((ULONGLONG)avail * 4096, ms.ullAvailPhys, tol));
+    CHECK(GetPerformanceInfo(&p2, sizeof p2) && GlobalMemoryStatusEx(&m2));
+    CHECK(between((ULONGLONG)committed * 4096, (ULONGLONG)pi.CommitTotal * 4096, (ULONGLONG)p2.CommitTotal * 4096, tol));
+    CHECK(between((ULONGLONG)avail * 4096, m1.ullAvailPhys, m2.ullAvailPhys, tol));
     /* KUSER_SHARED_DATA NumberOfPhysicalPages */
     CHECK(*(ULONG *)(0x7FFE0000 + 0x2E8) == sbi.NumberOfPhysicalPages);
     /* GetPhysicallyInstalledSystemMemory (KB): at least what the OS sees */
@@ -444,8 +450,10 @@ static void memory(void)
         wmi_one(L"Win32_OperatingSystem", L"TotalVisibleMemorySize", a, sizeof a);
         CHECK(_strtoui64(a, NULL, 10) == ms.ullTotalPhys / 1024);
         if (_strtoui64(a, NULL, 10) != ms.ullTotalPhys / 1024) printf("FAIL: WMI TotalVisibleMemorySize %s vs %llu\n", a, ms.ullTotalPhys / 1024);
+        CHECK(GlobalMemoryStatusEx(&m1));
         wmi_one(L"Win32_OperatingSystem", L"FreePhysicalMemory", a, sizeof a);
-        CHECK(close_to(_strtoui64(a, NULL, 10) * 1024, ms.ullAvailPhys, tol));
+        CHECK(GlobalMemoryStatusEx(&m2));
+        CHECK(between(_strtoui64(a, NULL, 10) * 1024, m1.ullAvailPhys, m2.ullAvailPhys, tol));
         wmi_one(L"Win32_OperatingSystem", L"TotalVirtualMemorySize", a, sizeof a);
         CHECK(_strtoui64(a, NULL, 10) == ms.ullTotalPageFile / 1024);
         if (_strtoui64(a, NULL, 10) != ms.ullTotalPageFile / 1024) printf("FAIL: WMI TotalVirtualMemorySize %s vs %llu\n", a, ms.ullTotalPageFile / 1024);
