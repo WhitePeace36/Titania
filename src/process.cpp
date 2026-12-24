@@ -1414,24 +1414,40 @@ static pthread_once_t ensure_thread_key_once = PTHREAD_ONCE_INIT;
 extern void tt_stack_guard_disarm(tt_thread *t);
 extern void tt_loader_unlock_for_thread_exit(void);
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
+extern void tt_io_thread_exit(tt_thread *), tt_undo_thread_ended(tt_thread *), tt_port_thread_exit(tt_thread *);
+extern void tt_gl_thread_exit(void), tt_gdi_thread_exit(void);
+extern void tt_reg_thread_exit(tt_thread *), tt_afd_thread_exit(uint64_t);
+/* What the subsystems still know of a thread that ends: requests that would write into its memory, waits, locks and pins that
+ * others wait for. The one list for every way a thread ends (bug: five copies, and TerminateThread before the first function
+ * had half of one: the thread's reads wrote into its freed stack later). Before its stack is freed: what lies on it is told by
+ * its bounds (registry.cpp on_thread_stack), and before the thread counts as ended. */
+void tt_process::thread_let_go(tt_thread *t, thread_end how)
+{
+    tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
+    if (t->dr7 || how == THREAD_STOPPED) tt_dr_clear(t);   /* its hardware breakpoints */
+    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
+    tt_io_thread_exit(t);   /* IoCancelThreadIo (iocp/uring/sock/pipe/dirwatch/comm/flocks/http/hid/xusb) */
+    if (how == THREAD_PARKS) tt_undo_thread_ended(t);   /* no destructor runs its list */
+    if (how != THREAD_STOPPED) {
+        tt_gl_thread_exit();   /* opengl32: the context still current on it (no ERROR_BUSY for good) */
+        tt_gdi_thread_exit();
+    }
+    tt_port_thread_exit(t);   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
+    if (t->reg_watches) tt_reg_thread_exit(t);
+    tt_afd_thread_exit(t->serial);
+}
 static void ensure_thread_dtor(void *p)
 {
     tt_thread *t = (tt_thread *)p;
     if (!t || t == main_thread || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
     t->exit_code = 0;
     tt_nosuspend = tt_ns_blocked = 0;
+    { extern void tt_com_thread_exit(void); tt_com_thread_exit(); }   /* (bug: the MTA that a callback entered on it stayed for good) */
     { extern void tt_fls_thread_free(tt_thread *t); tt_fls_thread_free(t); }
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
     { extern void tt_actctx_thread_exit(void); tt_actctx_thread_exit(); }
-    tt_dbg_thread_teardown(t);
-    if (t->dr7) tt_dr_clear(t);
-    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
-    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
-    { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
-    { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
+    thread_let_go(t, THREAD_ENDS);
     if (t->msgq) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
-    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
     thread_list_remove(t);
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
@@ -2358,9 +2374,7 @@ static void *thread_trampoline(void *p)
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
         { extern void tt_fls_thread_free(tt_thread *); tt_fls_thread_free(t); }
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
-        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
-        { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
-        tt_dbg_thread_teardown(t);
+        thread_let_go(t, THREAD_ENDS);
         tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
@@ -2409,21 +2423,14 @@ static void *thread_trampoline(void *p)
             }
         }
     }
-    tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
-    if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
-    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
-    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
-    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }            /* IoCancelThreadIo (iocp/uring/sock/pipe/dirwatch/comm/flocks/http/hid) */
-    { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
-    { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
-    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
+    thread_let_go(t, THREAD_ENDS);
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
     thread_list_remove(t);
     /* no SuspendThread/TerminateThread stop from here on: a thread that counts as ended must really end, or
      * its memory would never be freed. A suspender waiting for it gives up when it sees it finished, which
-     * is certain to come: only object locks, the registry's (tt_reg_thread_exit) and the heaps' own (tt_heap_thread_end:
-     * never the one a HeapLock holds) are taken until then, and nobody is stopped holding one (the last two are
-     * no-suspend regions). (After the list removal: ExitProcess suspends the listed threads while it holds the list lock.) */
+     * is certain to come: only object locks and the heaps' own (tt_heap_thread_end: never the one a HeapLock holds) are
+     * taken until then, and nobody is stopped holding one (the heaps' are no-suspend regions). (After the list removal:
+     * ExitProcess suspends the listed threads while it holds the list lock.) */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
     if (tt_win_stack_of(t)->base) {
@@ -2463,7 +2470,6 @@ static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
     for (;;) pause();
 }
 
-extern void tt_undo_thread_ended(tt_thread *t);   /* seh_host_unwind.cpp */
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp)
 {
     thread_exit_frame *ef = (thread_exit_frame *)exit_jmp;
@@ -2482,9 +2488,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
         { extern void tt_fls_thread_free(tt_thread *); tt_fls_thread_free(t); }
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
-        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
-        { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
-        tt_dbg_thread_teardown(t);
+        thread_let_go(t, THREAD_PARKS);
         thread_list_remove(t);
     } else {
         t->exit_code = code;
@@ -2498,15 +2502,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
             { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
         } else { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }
         tt_teardown_exit_jmp = nullptr;
-        tt_dbg_thread_teardown(t);
-        if (t->dr7) tt_dr_clear(t);
-        if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
-        { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-        { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
-        tt_undo_thread_ended(t);   /* the host thread parks: no destructor runs its list */
-        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
-        { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
-        { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
+        thread_let_go(t, THREAD_PARKS);
         thread_list_remove(t);
     }
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);

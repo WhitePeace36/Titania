@@ -110,6 +110,20 @@ static NTSTATUS stack_call(void *args)
     pthread_join(t, NULL);
     return 0;
 }
+/* a callback on such a thread enters the MTA, and the thread ends in it */
+static void *com_main(void *arg)
+{
+    void *ret = NULL; uint32_t len = 0;
+    *(NTSTATUS *)arg = KeUserModeCallback(3, NULL, 0, &ret, &len);
+    return NULL;
+}
+static NTSTATUS com_call(void *args)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, com_main, args)) return 1;
+    pthread_join(t, NULL);
+    return 0;
+}
 /* A signal handler of the library on top of a blocking system call it makes itself (outside libc: on x86-64 the
  * runtime repeats it with the selector at ALLOW): 1, the handler leaves it by siglongjmp; 2, the handler longjmps
  * inside itself (libpng-style error handling) and returns, so the read goes on and gets the handler's byte. */
@@ -550,4 +564,4 @@ static int direct_fork(unsigned *fork_sp)
     return ok && pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 static NTSTATUS fork_fn(void *args) { ((struct fork_params *)args)->fn = direct_fork; return 0; }
-const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call, fork_fn, stack_call };
+const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call, fork_fn, stack_call, com_call };

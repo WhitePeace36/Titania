@@ -3499,12 +3499,8 @@ void tt_thread_finished(tt_thread *t)
     cancel_wait(t);
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
-    extern void tt_reg_thread_exit(tt_thread *t);   /* registry.cpp */
-    extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     extern void tt_heap_thread_end(void);   /* kernel32_heap.cpp */
     tt_heap_thread_end();
-    if (t->reg_watches) tt_reg_thread_exit(t);
-    tt_afd_thread_exit(t->serial);
     tt_apc_drain_free(t);
     if (!tt_thread_end_of(t)->exit_ft) tt_thread_end_self(t);
     tt_object *o = t->handle_obj;

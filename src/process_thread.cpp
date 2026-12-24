@@ -1277,15 +1277,12 @@ void tt_process::freeze_gate(tt_thread *t)
     t->dbg_gate = 0;
     pthread_mutex_unlock(&suspend_lock);
 }
-extern void tt_io_thread_exit(tt_thread *);
-extern void tt_reg_thread_exit(tt_thread *t);     /* registry.cpp */
 extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp */
 extern void tt_user_thread_terminated(tt_thread *t); /* user32_rawinput.cpp */
 extern void tt_console_thread_gone(tt_thread *t); /* console_input.cpp */
 /* what tt_thread_finished does for a thread that ends itself, for one stopped for good (off suspend_lock) */
 static void rundown_owned(tt_thread *t)
 {
-    if (t->reg_watches) tt_reg_thread_exit(t);
     tt_timer_rundown(t);
     tt_token_thread_exit(t);
 }
@@ -1295,10 +1292,10 @@ void tt_process::rundown_terminated(tt_thread *t)
 {
     ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
     ::tt_user_thread_terminated(t);   /* the senders of its messages */
-    thread_teardown_subsys(t);
+    thread_let_go(t, THREAD_STOPPED);
+    susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
     ::tt_console_thread_gone(t);
     ::tt_heap_thread_gone(t->serial);
-    ::tt_io_thread_exit(t);
     rundown_owned(t);
 }
 /* A stopped thread that holds locks of an interrupted call (susp_in 5) gives them back before it counts as ended
@@ -1444,14 +1441,6 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     if (h) tt_tp_check_terminate(h);   /* (NULL is no thread: FALSE, error 6) */
     return tt_thread_terminate(h, code);
 }
-extern void tt_xusb_thread_gone(uint64_t);
-void tt_process::thread_teardown_subsys(tt_thread *t)
-{
-    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
-    ::tt_xusb_thread_gone(t->serial);   /* its device waits (xusb.cpp) */
-    tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
-    susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
-}
 /* everything but the drop from the live threads (no TEB needed) */
 static void terminate_thread(tt_thread *t, DWORD code)
 {
@@ -1492,8 +1481,10 @@ static void terminate_thread(tt_thread *t, DWORD code)
     }
     pthread_mutex_unlock(&suspend_lock);
     if (teardown) rundown_terminated(t);
-    if (killed_running) tt_dbg_thread_teardown(t);
-    if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
+    else if (killed_running) {   /* (it does the rest itself, once it leaves its region) */
+        tt_dbg_thread_teardown(t);
+        extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t);
+    }
     if (teardown) { extern void tt_stopped_stack_free(tt_thread *); tt_stopped_stack_free(t); }
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }
     if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */

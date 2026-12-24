@@ -1539,7 +1539,6 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
         if (v & 1) {
             extern void tt_thread_teardown(tt_thread *t);
             tt_thread_teardown(t);
-            { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
             rundown_terminated(t);
             tt_apc_drain_free(t);
         }
@@ -2888,16 +2887,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     tt_spawn_main_ending(t, t->exit_code);
     tt_nosuspend_leave();
     { extern void tt_test_io_pause(int when); tt_test_io_pause(3); }
-    tt_dbg_thread_teardown(t);
-    if (t->dr7) tt_dr_clear(t);
-    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
-    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-    { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
-    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
-    { extern void tt_undo_thread_ended(tt_thread *); tt_undo_thread_ended(t); }   /* this pthread parks: no destructor runs its list */
-    { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
-    { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
-    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED (and its map entry) */
+    thread_let_go(t, THREAD_PARKS);
     DWORD ec = t->exit_code;
     /* If exiting while executing on a CreateFiber (or foreign) stack, pivot onto a dedicated scratch
      * stack before tt_fiber_thread_exiting / tt_thread_finished / pause() so unmapping that fiber stack

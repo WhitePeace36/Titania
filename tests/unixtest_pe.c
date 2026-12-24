@@ -40,6 +40,14 @@ static void cb_cleared(void)   /* the stack of the library's thread is cleared: 
     CloseHandle(th);
 }
 static NTSTATUS WINAPI cb_wipe(void *args, ULONG len) { (void)args; (void)len; CHECK(wipe_around(cb_cleared)); return 0x2345; }
+static HRESULT (WINAPI *co_type)(int *, int *);
+static NTSTATUS WINAPI cb_com(void *args, ULONG len)
+{
+    HRESULT (WINAPI *init)(void *, DWORD) = (void *)GetProcAddress(GetModuleHandleA("ole32.dll"), "CoInitializeEx");
+    int type = -1, how = -1;
+    (void)args; (void)len;
+    return init(NULL, 0 /* COINIT_MULTITHREADED */) == S_OK && co_type(&type, &how) == S_OK && type == 1 /* APTTYPE_MTA */ ? 0x3456 : 0x3457;
+}
 /* a callback that does not return: a longjmp, which unwinds, or one nobody reports. NtCallbackReturn after it has no
  * callback to end (bug: it went to the frame of the one that was left) */
 static jmp_buf jump_buf;
@@ -183,11 +191,20 @@ __declspec(dllexport) int run_unix_tests(void)
     CHECK(dispatch(handle, 2, &tp) == 0 && tp.teb && tp.teb != NtCurrentTeb() && tp.close_status == (NTSTATUS)0xC0000008);
     /* its stack, as the TEB names it, is the program's to clear (bug: libc's data for the thread lay in it) */
     struct { int apart; NTSTATUS cb_status; } st = { 0 };
-    static void *stack_table[3] = { (void *)cb_ping, (void *)cb_plain, (void *)cb_wipe };
+    static void *stack_table[4] = { (void *)cb_ping, (void *)cb_plain, (void *)cb_wipe, (void *)cb_com };
     *peb_table = stack_table;
     CHECK(dispatch(handle, 10, &st) == 0);
     if (st.apart != 1 || st.cb_status != 0x2345) printf("stack of a host thread: apart %d, callback %#lx\n", st.apart, (unsigned long)st.cb_status);
     CHECK(st.apart == 1 && st.cb_status == 0x2345);
+    /* its COM apartment goes with it (NEWB-9; bug: the process kept its MTA for good) */
+    {
+        int type = -1, how = -1;
+        NTSTATUS com = 0;
+        co_type = (void *)GetProcAddress(LoadLibraryA("ole32.dll"), "CoGetApartmentType");
+        CHECK(co_type(&type, &how) == (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */);
+        CHECK(dispatch(handle, 11, &com) == 0 && com == 0x3456);
+        CHECK(co_type(&type, &how) == (HRESULT)0x800401F0);
+    }
     static void *jump_table[2] = { (void *)cb_jump, (void *)cb_plain };
     for (jump_quiet = 0; jump_quiet < 2; jump_quiet++) {
         *peb_table = jump_table;

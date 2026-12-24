@@ -97,7 +97,8 @@ tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref);
 bool thread_from_handle_ok(HANDLE h);
 void thread_list_remove(tt_thread *t);
 void rundown_terminated(tt_thread *t);
-void thread_teardown_subsys(tt_thread *t);
+enum thread_end : uint8_t { THREAD_ENDS, THREAD_PARKS, THREAD_STOPPED };   /* t is the caller, whose host thread ends or stays; another thread, stopped for good */
+void thread_let_go(tt_thread *t, thread_end how);
 bool tt_thread_dead_exit_code(DWORD tid, DWORD *code);
 WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);
 int tt_log_fd(void);
