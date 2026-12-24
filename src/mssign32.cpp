@@ -904,6 +904,8 @@ static WINAPI INT_PTR pvk_prompt_dlgproc(HWND hDlg, UINT msg, WPARAM wp, LPARAM 
     }
     return FALSE;
 }
+TT_IMAGE_PROCS("user32", dlgproc_pvk_prompt_u32, (void *)pvk_prompt_dlgproc)
+TT_IMAGE_PROCS("mssign32", dlgproc_pvk_prompt, (void *)pvk_prompt_dlgproc)
 
 static bool pvk_prompt_blocked(HWND hwndOwner)
 {

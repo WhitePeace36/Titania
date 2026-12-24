@@ -12,8 +12,8 @@
 #include <string>
 #include <vector>
 
-/* WDDM 3.1 driver version packed as major.minor.build.rev (shared by D3DKMT and dxcore) */
-inline constexpr uint64_t TT_DISPLAY_DRIVER_VERSION = (31ULL << 48) | (0ULL << 32) | (100ULL << 16) | 0ULL;
+/* WDDM 3.2+ driver version packed as major.minor.build.rev (matches DXVK DXGI; shared by D3DKMT, dxcore, ddraw, devenum, registry, wmi) */
+inline constexpr uint64_t TT_DISPLAY_DRIVER_VERSION = (35ULL << 48) | (0ULL << 32) | (65535ULL << 16) | 65535ULL;
 
 struct tt_display_mon {
     bool edid_ok;                /* a valid EDID; otherwise a "Default_Monitor" (Windows' name for a monitor without one) */

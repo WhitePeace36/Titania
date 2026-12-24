@@ -518,6 +518,8 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     tt::AppCall app;
     return ((cpsui_dlgproc_t)orig)(hwnd, msg, wp, lp);
 }
+TT_IMAGE_PROCS("user32", dlgproc_cpsui_u32, (void *)cpsui_page_dlgproc)
+TT_IMAGE_PROCS("compstui", dlgproc_cpsui, (void *)cpsui_page_dlgproc)
 
 constexpr uint32_t CPSUI_NODE_MAGIC_ = 0x43505355u; /* "CPSU" */
 constexpr int CPSUI_MAX_INIT_DEPTH_ = 64;

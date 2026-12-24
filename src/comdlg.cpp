@@ -923,6 +923,7 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
     return def ? def(hwnd, msg, wp, lp) : 0;
 }
+TT_IMAGE_PROCS("user32", wndproc_ofn_headless_u32, (void *)ofn_headless_wndproc)
 TT_IMAGE_PROCS("comdlg32", wndproc_ofn_headless, (void *)ofn_headless_wndproc)
 
 wstr str_in(const void *p, bool wide) { if (!p) return wstr(); if (wide) return wstr((const WCHAR *)p); return to_wa((const char *)p); }
@@ -977,6 +978,7 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     typedef void (WINAPI *ou_t)(void);
     const WCHAR *cls = (const WCHAR *)u"TitaniaOfnHost";
     static bool regged = [&]() {
+        tt_load_library("comdlg32.dll", nullptr);
         struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
         wc.proc = (void *)ofn_headless_wndproc;
         wc.name = cls;
@@ -1512,9 +1514,13 @@ static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return def ? def(hwnd, msg, wp, lp) : 0;
 }
 TT_IMAGE_PROCS("comdlg32", wndproc_browse_headless, (void *)browse_dlg_wndproc)
+TT_IMAGE_PROCS("shell32", wndproc_browse_shell32, (void *)browse_dlg_wndproc)
 
 void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, bool wide)
 {
+    static bool sh32_loaded;
+    if (!__atomic_load_n(&sh32_loaded, __ATOMIC_ACQUIRE) && tt_load_library("shell32.dll", nullptr))
+        __atomic_store_n(&sh32_loaded, true, __ATOMIC_RELEASE);
     auto cw   = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))tt_builtin_lookup("user32", "CreateWindowExW");
     auto dw   = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
     auto swl  = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");

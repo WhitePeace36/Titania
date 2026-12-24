@@ -1237,6 +1237,11 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         be_device_update(eRender, "titania_hotplug_sink", "Titania Hotplug Headset (USB Audio)", 9001, 96000, 2, 0x3, nullptr, -1);
         return 0;
     }
+    if (what == 27) {
+        backend_init();
+        be_device_update(eRender, "titania_hotplug_sink", "Titania Hotplug Headset (USB Audio)", 9001, 192000, 2, 0x3, nullptr, -1);
+        return 0;
+    }
     if (what == 9) {
         backend_init();
         be_device_update(eRender, "titania_second_sink", "Titania Second Sink", 9002, 48000, 2, 0x3, nullptr, -1);
@@ -4574,12 +4579,9 @@ class SpatialAudioClient final : public tt::Com<SpatialAudioClient, ISpatialAudi
         if ((follow_default_ || means_default_locked(d_)) && be.def[flow_]) return be.def[flow_];
         return d_;
     }
-    unsigned endpoint_rate() const
-    {
-        tt::ScopedLock l(be.lock);
-        Device *d = resolve_device_locked();
-        return d->rate ? d->rate : 48000;
-    }
+    /* Win11 Windows Sonic / Spatial Audio operates at 48 kHz (480 frames / 10 ms), never at 96/192 kHz
+     * (1920 frames exceeds Wwise's 1024-sample frame buffer and triggers an open/close retry storm). */
+    static constexpr unsigned SPATIAL_RATE = 48000;
 public:
     SpatialAudioClient(Device *d, bool follow_default) : d_(d), flow_(d->flow), follow_default_(follow_default) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4612,7 +4614,7 @@ public:
     HRESULT WINAPI GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **enumerator) override
     {
         if (!enumerator || !tt_mem_writable(enumerator, sizeof(*enumerator))) return E_POINTER;
-        *enumerator = new (std::nothrow) AudioFormatEnumerator(endpoint_rate());
+        *enumerator = new (std::nothrow) AudioFormatEnumerator(SPATIAL_RATE);
         return *enumerator ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
@@ -4630,7 +4632,7 @@ public:
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
         }
         if (h.nChannels != 1 || h.wBitsPerSample != 32) return E_INVALIDARG;
-        if (h.nSamplesPerSec != endpoint_rate()) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (h.nSamplesPerSec != SPATIAL_RATE) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         return S_OK;
     }
     HRESULT WINAPI GetMaxFrameCount(const WAVEFORMATEX *wf, UINT32 *count) override
@@ -4638,7 +4640,7 @@ public:
         if (!wf || !count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
         HRESULT hr = IsAudioObjectFormatSupported(wf);
         if (hr != S_OK) return hr;
-        *count = endpoint_rate() / 100;
+        *count = SPATIAL_RATE / 100;
         return S_OK;
     }
     HRESULT WINAPI IsSpatialAudioStreamAvailable(const GUID &stream_uuid, const PROPVARIANT *info) override
@@ -4700,14 +4702,20 @@ public:
         if (!ac) return E_OUTOFMEMORY;
         WAVEFORMATEX *mix = nullptr;
         HRESULT hr = ac->GetMixFormat(&mix);
-        unsigned out_ch = 2, rate = endpoint_rate();
+        unsigned out_ch = 2;
         DWORD out_mask = 0x3;
         if (hr == S_OK && mix) {
             out_ch = mix->nChannels;
-            rate = mix->nSamplesPerSec;
             if (mix->wFormatTag == 0xFFFE && mix->cbSize >= 22)
                 out_mask = ((const WAVEFORMATEXTENSIBLE *)mix)->dwChannelMask;
-            hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, nullptr);
+            DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            if (mix->nSamplesPerSec != SPATIAL_RATE) {
+                mix->nSamplesPerSec = SPATIAL_RATE;
+                mix->nAvgBytesPerSec = SPATIAL_RATE * mix->nBlockAlign;
+                flags |= 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */
+                       | 0x08000000u /* AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY */;
+            }
+            hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, mix, nullptr);
         }
         if (mix) tt_CoTaskMemFree(mix);
         if (hr == S_OK) hr = ac->SetEventHandle(ap.EventHandle);
@@ -4716,7 +4724,7 @@ public:
         if (!st) { ac->Release(); return E_OUTOFMEMORY; }
         st->static_mask = ap.StaticObjectTypeMask;
         st->max_dyn = ap.MaxDynamicObjectCount;
-        st->max_frames = rate / 100;
+        st->max_frames = SPATIAL_RATE / 100;
         st->cur_frames = st->max_frames;
         st->out_ch = out_ch;
         st->out_mask = out_mask;

@@ -1389,9 +1389,12 @@ static void wb_unregister_hwnd(HWND hwnd)
 }
 
 static LRESULT WINAPI wb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+TT_IMAGE_PROCS("user32", wndproc_wb_u32, (void *)wb_wndproc)
+TT_IMAGE_PROCS("ieframe", wndproc_wb, (void *)wb_wndproc)
 
 static void register_wb_window_classes_once()
 {
+    tt_load_library("ieframe.dll", nullptr);
     typedef WORD (WINAPI *regclassw_fn)(const void *);
     static void *rc_s;
     auto reg = ie_fn<regclassw_fn>(&rc_s, "user32", "RegisterClassExW");

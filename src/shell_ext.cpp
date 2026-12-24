@@ -1929,6 +1929,7 @@ static DWORD WINAPI open_folder_thread(void *arg)
     static const WCHAR cls[] = { 'C','a','b','i','n','e','t','W','C','l','a','s','s',0 };
     static pthread_once_t reg_once = PTHREAD_ONCE_INIT;
     pthread_once(&reg_once, [] {
+        tt_load_library("shell32.dll", nullptr);
         struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
         wc.proc = (void *)cabinet_folder_wndproc;
         wc.name = cls;

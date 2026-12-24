@@ -580,6 +580,9 @@ static WINAPI LRESULT ime_default_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW");
     return defw ? defw(hwnd, msg, wp, lp) : 0;
 }
+/* LIFO: imm32 is checked first when loaded, falling back to user32 before imm32.dll loads */
+TT_IMAGE_PROCS("user32", wndproc_ime_u32, (void *)ime_default_wndproc)
+TT_IMAGE_PROCS("imm32", wndproc_ime, (void *)ime_default_wndproc)
 
 bool tt_imm_is_ime_window(HWND h)
 {

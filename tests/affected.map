@@ -11974,3 +11974,18 @@ tests/test_sec_acls_shell_1440.c   ^test_sec_acls_shell_1440\b
 src/qmgr.cpp                    ^test_bits_webservices_1440\b
 src/webservices_channel.cpp     ^test_bits_webservices_1440\b
 tests/test_bits_webservices_1440.c ^test_bits_webservices_1440\b
+# test_aion2_live_1440: AION2-DRV-1, AION2-SPATIAL-192K-1, AION2-IME-WNDPROC-1 (+ #607/#608 siblings)
+src/display.h                   ^test_aion2_live_1440\b
+src/registry.cpp                ^test_aion2_live_1440\b
+src/devenum.cpp                 ^test_aion2_live_1440\b
+src/audio.cpp                   ^test_aion2_live_1440\b
+src/imm.cpp                     ^test_aion2_live_1440\b
+src/ieframe_webbrowser.cpp      ^test_aion2_live_1440\b
+src/ui_satellites.cpp           ^test_aion2_live_1440\b
+src/mssign32.cpp                ^test_aion2_live_1440\b
+src/comdlg.cpp                  ^test_aion2_live_1440\b
+src/p2_launcher_ui_classes.cpp  ^test_aion2_live_1440\b
+src/mshtml_xhr.cpp              ^test_aion2_live_1440\b
+src/propsheet.cpp               ^test_aion2_live_1440\b
+src/shell_ext.cpp               ^test_aion2_live_1440\b
+tests/test_aion2_live_1440.c    ^test_aion2_live_1440\b
