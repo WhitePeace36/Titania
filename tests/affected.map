@@ -12019,3 +12019,18 @@ src/shell32_ui.cpp                   ^test_com_dataloss_1440 core\b
 src/p4_com_classes.cpp               ^test_com_dataloss_1440 core\b
 src/oleaut32.cpp                     ^test_com_dataloss_1440 core\b
 tests/test_com_dataloss_1440.c       ^test_com_dataloss_1440\b
+
+# test_gaming_sync_p3_1440: TIME-11, WS-27, WT-2b, NTA-7, SDU-3, SAV-4, LOCK-18, LIFE-3, CONF-14, PCR3-5
+src/vblank.cpp                       ^test_gaming_sync_p3_1440\b
+src/d3dkmt.cpp                       ^test_gaming_sync_p3_1440\b
+src/ddraw.cpp                        ^test_gaming_sync_p3_1440\b
+src/debugapi.cpp                     ^test_gaming_sync_p3_1440\b
+src/pipe.cpp                         ^test_gaming_sync_p3_1440\b
+src/process_suspend.cpp              ^test_gaming_sync_p3_1440\b
+src/iocp.cpp                         ^test_gaming_sync_p3_1440\b
+src/iphlpapi.cpp                     ^test_gaming_sync_p3_1440\b
+src/hid.cpp                          ^test_gaming_sync_p3_1440\b
+src/devenum.cpp                      ^test_gaming_sync_p3_1440\b
+src/user32_rawinput.cpp              ^test_gaming_sync_p3_1440\b
+src/crt_c99.cpp                      ^test_gaming_sync_p3_1440\b
+tests/test_gaming_sync_p3_1440.c     ^test_gaming_sync_p3_1440\b

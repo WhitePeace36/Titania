@@ -272,6 +272,7 @@ static CDECL int tt__heapmin(void) { tt_heap_compact_process(); tt_nosuspend_ent
  * comes from the terminal raw (no echo, no line buffering); _ungetch pushes one character back */
 extern int64_t tt_console_getch(bool wide, bool look);   /* console_input.cpp */
 extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);   /* pipe.cpp */
+extern ssize_t tt_pipe_raw_write(int fd, const void *buf, size_t n);        /* pipe.cpp */
 namespace {
 int pushed = -1;                               /* _ungetch, or the second code of a key without a character */
 int console_key(bool wide)                     /* -2: no console, the bytes of stdin instead */
@@ -302,7 +303,7 @@ void put_utf8(unsigned cp)
     else if (cp < 0x10000u) { b[0] = (char)(0xE0u | (cp >> 12)); b[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); b[2] = (char)(0x80u | (cp & 0x3Fu)); k = 3; }
     else { b[0] = (char)(0xF0u | (cp >> 18)); b[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu)); b[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); b[3] = (char)(0x80u | (cp & 0x3Fu)); k = 4; }
     ssize_t w;
-    do { w = write(con_out(), b, (size_t)k); } while (w < 0 && errno == EINTR);
+    do { w = tt_pipe_raw_write(con_out(), b, (size_t)k); } while (w < 0 && errno == EINTR);
 }
 }
 static CDECL int tt__ungetch(int c)
@@ -343,7 +344,7 @@ static CDECL int tt__putch(int c)
 {
     unsigned char b = (unsigned char)c;
     ssize_t w;
-    do { w = write(con_out(), &b, 1); } while (w < 0 && errno == EINTR);
+    do { w = tt_pipe_raw_write(con_out(), &b, 1); } while (w < 0 && errno == EINTR);
     return w == 1 ? (c & 0xFF) : -1;
 }
 static CDECL unsigned short tt__putwch(unsigned short c) { put_utf8(c); return c; }
@@ -355,7 +356,7 @@ template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__cputs(const ch
     size_t n = strlen(s), off = 0;
     int fd = con_out();
     while (off < n) {
-        ssize_t w = write(fd, s + off, n - off);
+        ssize_t w = tt_pipe_raw_write(fd, s + off, n - off);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         off += (size_t)w;

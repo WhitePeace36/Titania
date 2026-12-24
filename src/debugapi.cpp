@@ -40,6 +40,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "util/named_object.h"
 #include "util/nosuspend.h"
 #include "util/sa_copy.h"
 #include "util/exit_code.h"
@@ -2188,7 +2189,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                     if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
                     if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */)) return (NTSTATUS)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
                     if (!access) return DBG_ST_ACC_DENIED;
-                    if (!tt_object_try_ref(e.obj)) continue;
+                    if (!tt_object_handle_pin(e.obj)) continue;
                     existing_obj = e.obj;
                     break;
                 }
@@ -2217,17 +2218,16 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
         if (existing_obj) {
             extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
             DWORD req = map_dbg_access(access) & ~0x00800000u;
-            if (!req && !(access & 0x01000000u)) { tt_object_release(existing_obj); return DBG_ST_ACC_DENIED; }
+            if (!req && !(access & 0x01000000u)) { tt_object_handle_unpin(existing_obj); return DBG_ST_ACC_DENIED; }
             DWORD check_mask = (access & 0x02000000u) ? access : (req | (access & 0x0DE00000u) | (access & ~0x001F000Fu & 0x00FFFFFFu));
             DWORD granted_sd = 0;
             if (DWORD se = tt_object_access_check(existing_obj, check_mask, false, &granted_sd)) {
-                tt_object_release(existing_obj);
+                tt_object_handle_unpin(existing_obj);
                 return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061u : DBG_ST_ACC_DENIED;
             }
             DWORD ex_rights = ((access & 0x02000000u) && granted_sd) ? (granted_sd | 0x00800000u) : create_rights;
-            HANDLE h = tt_handle_alloc_access(existing_obj, ex_rights);
+            HANDLE h = tt_handle_alloc_counted(existing_obj, ex_rights, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) != 0, true);
             if (!h) { tt_object_release(existing_obj); return DBG_ST_NO_MEM; }
-            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
             res_h = h;
             res_st = (NTSTATUS)0x40000000u; /* STATUS_OBJECT_NAME_EXISTS */
         }

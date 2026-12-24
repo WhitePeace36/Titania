@@ -30,6 +30,7 @@
  * as the timer thread uses) or until new feedback or a mode change moves the grid; they never spin.
  */
 #include "user.h"
+#include "display.h"
 #include "frame_trace.h"
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -332,4 +333,55 @@ void tt_vblank_wait(int mon, int64_t after_ns)
     }
     __atomic_sub_fetch(&vblank_waiters, 1, __ATOMIC_RELEASE);
     if (slack > 1000) prctl(PR_SET_TIMERSLACK, (unsigned long)slack, 0, 0, 0);
+}
+
+/* Unified vertical timing + scanline computation (TIME-11: shared by D3DKMTGetScanLine and DirectDraw).
+ * The vblank grid's instant (v.last_ns, where tt_vblank_wait returns) is the start of vertical blank:
+ * lines [0..blank) of the period are in vertical blank (reported as vactive + pos), and [blank..vtotal)
+ * are the visible active lines [0..vactive). Packed timing cache: vactive 16 | vtotal 16 | mhz 20 | name hash 12. */
+static uint64_t vtiming_cache[16];
+static void vblank_vtiming(int mon, uint32_t vactive_override, uint32_t *vactive, uint32_t *vtotal)
+{
+    tt_monitor *m = tt_wl_monitor(mon);
+    int nh_mode = m->native_h > 0 ? m->native_h : 1080;
+    int h = vactive_override > 0 ? (int)vactive_override : nh_mode;
+    int mhz = sane_mhz(m->refresh_mhz);
+    bool native = (h == nh_mode);
+    uint32_t nh = 0;
+    for (const char *c = m->name; *c; c++) nh = nh * 31 + (uint8_t)*c;
+    uint64_t key = (uint64_t)(h & 0xffff) | (uint64_t)(mhz & 0xfffff) << 32 | (uint64_t)(nh & 0xfff) << 52;
+    const uint64_t key_mask = 0xffff | 0xfffffull << 32 | 0xfffull << 52;
+    uint64_t c = native && mon >= 0 && mon < 16 ? __atomic_load_n(&vtiming_cache[mon], __ATOMIC_RELAXED) : 0;
+    if (c && (c & key_mask) == key) { *vactive = (uint32_t)h; *vtotal = (uint32_t)(c >> 16 & 0xffff); return; }
+    uint64_t vt = 0;
+    if (native) {
+        tt_display_mon dm;
+        tt_display_monitor(mon, &dm);
+        if (dm.pref_w == m->native_w && dm.pref_h == h && dm.pref_pixel_rate && dm.pref_htotal > 0 && dm.pref_vtotal > h) {
+            uint64_t r = dm.pref_pixel_rate * 1000 / ((uint64_t)dm.pref_htotal * dm.pref_vtotal);
+            if (r * 200 >= (uint64_t)mhz * 199 && r * 200 <= (uint64_t)mhz * 201) vt = (uint64_t)dm.pref_vtotal;
+        }
+    }
+    if (!vt) {
+        int64_t frame_ns = 1000000000000LL / mhz, active_ns = frame_ns - 460000;
+        vt = active_ns > frame_ns / 4 ? (uint64_t)((h * frame_ns + active_ns - 1) / active_ns) : (uint64_t)h * 4 / 3;
+        if (vt < (uint64_t)h + 13) vt = (uint64_t)h + 13;
+    }
+    if (vt > 0xffff) vt = 0xffff;
+    *vactive = (uint32_t)h; *vtotal = (uint32_t)vt;
+    if (native && mon >= 0 && mon < 16) __atomic_store_n(&vtiming_cache[mon], key | vt << 16, __ATOMIC_RELAXED);
+}
+
+void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
+{
+    uint32_t vactive, vtotal;
+    vblank_vtiming(mon, vactive_override, &vactive, &vtotal);
+    tt_vblank_info v;
+    int64_t now = mono_ns();
+    tt_vblank_query(mon, now, &v);
+    uint64_t pos = v.period_ns > 0 ? (uint64_t)(now - v.last_ns) * vtotal / (uint64_t)v.period_ns : 0;
+    if (pos >= vtotal) pos = vtotal - 1;
+    uint32_t blank = vtotal - vactive;
+    if (pos < blank) { *in_vb = true; *line = vactive + (uint32_t)pos; }
+    else { *in_vb = false; *line = (uint32_t)pos - blank; }
 }

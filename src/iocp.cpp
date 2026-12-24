@@ -2523,12 +2523,71 @@ void tt_io_last_close(tt_object *o)
     tt_test_io_pause(2);
     tt_file_last_close(o);
 }
+/* LOCK-18: object reference released on TerminateThread / SEH unwind while a blocking cancel holds it */
+struct UnwindRef : tt_unwind_entry {
+    tt_object *p = nullptr;
+    static void drop(void *o) { if (o) tt_object_release((tt_object *)o); }
+    explicit UnwindRef(HANDLE h, int type = 0) : tt_unwind_entry(nullptr, drop) {
+        tt_nosuspend_enter();
+        p = tt::handle(h, type).release();
+        if (p && at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)
+            tt_unwind_locks.e[at].obj = p;
+        tt_nosuspend_leave();
+    }
+    ~UnwindRef() {
+        tt_nosuspend_enter();
+        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+        if (p) tt_object_release(p);
+        tt_nosuspend_leave();
+    }
+    UnwindRef(const UnwindRef &) = delete;
+    UnwindRef &operator=(const UnwindRef &) = delete;
+    tt_object *get() const { return p; }
+    tt_object *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+struct UnwindNtPins : tt_unwind_entry {
+    tt_nt_req *pins[32];
+    size_t idx = 0, count = 0;
+    static void drop(void *v) {
+        auto *s = (UnwindNtPins *)v;
+        if (!s) return;
+        for (size_t i = s->idx; i < s->count; i++)
+            if (s->pins[i]) { tt_nt_req *q = s->pins[i]; s->pins[i] = nullptr; tt_nt_req_unpin(q); }
+    }
+    explicit UnwindNtPins(void *key) : tt_unwind_entry(nullptr, drop) {
+        tt_nosuspend_enter();
+        count = tt_nt_req_find_pin_all(key, pins, 32);
+        if (count && at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)
+            tt_unwind_locks.e[at].obj = this;
+        tt_nosuspend_leave();
+    }
+    void unpin_next() {
+        tt_nosuspend_enter();
+        if (idx < count) {
+            tt_nt_req *q = pins[idx];
+            pins[idx++] = nullptr;
+            if (q) tt_nt_req_unpin(q);
+        }
+        tt_nosuspend_leave();
+    }
+    ~UnwindNtPins() {
+        tt_nosuspend_enter();
+        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+        drop(this);
+        tt_nosuspend_leave();
+    }
+    UnwindNtPins(const UnwindNtPins &) = delete;
+    UnwindNtPins &operator=(const UnwindNtPins &) = delete;
+};
+
 /* Windows IoCancelThreadIo: cancel and drain every pending async I/O issued by a dying thread
  * BEFORE its stack is unmapped / tt_thread_finished signals waiters (prevents guest OVERLAPPED/buffer UAF). */
 void tt_io_thread_exit(tt_thread *t)
 {
     if (!t || !t->serial) return;
     extern void tt_http_thread_gone(tt_thread *);
+    extern void tt_iphlp_thread_gone(uint64_t);
     extern void tt_hid_thread_gone(uint64_t);
     extern void tt_xusb_thread_gone(uint64_t);
     extern void tt_sock_cancel_thread(tt_thread *);
@@ -2551,6 +2610,7 @@ void tt_io_thread_exit(tt_thread *t)
     tt_mailslot_thread_gone(t);
     tt_flocks_thread_gone(t);
     tt_http_thread_gone(t);
+    tt_iphlp_thread_gone(t->serial);
     tt_hid_thread_gone(t->serial);
     tt_xusb_thread_gone(t->serial);
 }
@@ -2568,16 +2628,15 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
     static void *s_ntcioex;
     if (void *fn = tt_ntdll_hooked(&s_ntcioex, "NtCancelIoFileEx")) return cancel_io_via_nt(fn, h, ov, true);
-    tt::Ref o = tt::handle(h, 0);
+    UnwindRef o(h);
     if (!o || !cancelable(o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     bool any = false;
     if (ov) {
-        tt_nt_req *pins[32];
-        size_t np = tt_nt_req_find_pin_all(ov, pins, 32);
-        if (np) {
-            for (size_t i = 0; i < np; i++) {
-                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)pins[i], NULL)) any = true;
-                tt_nt_req_unpin(pins[i]);
+        UnwindNtPins up(ov);
+        if (up.count) {
+            for (size_t i = 0; i < up.count; i++) {
+                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)up.pins[i], NULL)) any = true;
+                up.unpin_next();
             }
         } else {
             any = cancel_all_kinds(o.get(), ov, NULL);
@@ -2594,7 +2653,7 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
 {
     static void *s_ntcio;
     if (void *fn = tt_ntdll_hooked(&s_ntcio, "NtCancelIoFile")) return cancel_io_via_nt(fn, h, nullptr, false);
-    tt::Ref o = tt::handle(h, 0);
+    UnwindRef o(h);
     if (!o || !cancelable(o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     cancel_all_kinds(o.get(), NULL, tt_current());
     return TRUE;
@@ -2902,14 +2961,13 @@ static bool sio_cancel_on(tt_object *o)
 /* STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED (no THREAD_TERMINATE), STATUS_NOT_FOUND (nothing synchronous pending), 0 */
 static NTSTATUS cancel_sync(HANDLE th, void *iosb)
 {
-    tt::Ref r;
+    UnwindRef r(th == (HANDLE)(LONG_PTR)-2 ? nullptr : th, TT_OBJ_THREAD);
     tt_thread *t;
     uint64_t serial;
     if (th == (HANDLE)(LONG_PTR)-2) {   /* the caller: never blocked, unless from an APC */
         t = tt_thread_has_teb() ? tt_current() : nullptr;
         serial = tt_issuer();
     } else {
-        r = tt::handle(th, TT_OBJ_THREAD);
         if (!r) return (NTSTATUS)0xC0000008;
         if (!tt_process_access_ok(th, 0x1 /* THREAD_TERMINATE */)) return (NTSTATUS)0xC0000022;
         t = r->u.thread.t;   /* (NULL: another process's thread; gap: its I/O is not reached) */
@@ -3167,7 +3225,7 @@ static DWORD map_iocp_access(DWORD a)
 static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 {
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref o = tt::handle(h, 0);
+    UnwindRef o(h);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (!cancelable(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     NTSTATUS pst = 0;
@@ -3181,19 +3239,18 @@ static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
 {
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref o = tt::handle(h, 0);
+    UnwindRef o(h);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (!cancelable(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     bool any = false;
     if (req) {
-        tt_nt_req *pins[32];
-        size_t np = tt_nt_req_find_pin_all(req, pins, 32);
-        if (np) {
-            for (size_t i = 0; i < np; i++) {
-                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)pins[i], NULL)) any = true;
-                tt_nt_req_unpin(pins[i]);
+        UnwindNtPins up(req);
+        if (up.count) {
+            for (size_t i = 0; i < up.count; i++) {
+                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)up.pins[i], NULL)) any = true;
+                up.unpin_next();
             }
         } else {
             any = cancel_all_kinds(o.get(), (OVERLAPPED_ *)req, NULL);

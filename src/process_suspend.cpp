@@ -1751,6 +1751,8 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
     tt_blocked_futex = 0;
     tt_unwind_guard = NULL;
+    extern __thread uint32_t *tt_cond_wait_word;
+    if (uint32_t *cw = tt_cond_wait_word) { tt_cond_wait_word = NULL; __atomic_sub_fetch(cw, 1u, __ATOMIC_SEQ_CST); }
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
     if (void *s = term_deferred_stk) { term_deferred_stk = NULL; tt_vm_hide_range(s, TERM_STK); }
@@ -1977,6 +1979,13 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         count_lock_out() : l(tt_nosuspend == 1 && tt_ns_blocked ? tt_count_lock_wait : NULL) { if (l) __atomic_sub_fetch(l, 2u, __ATOMIC_SEQ_CST); }
         ~count_lock_out() { if (l && tt_nosuspend == 1) __atomic_add_fetch(l, 2u, __ATOMIC_SEQ_CST); }   /* (0: it ends, term_deferred) */
     } count_out;
+    /* WT-2b: stopped asleep in tt_cond_clockwait: drop our waiter count while stopped so TerminateThread or SuspendThread leaves no stale wake */
+    extern __thread uint32_t *tt_cond_wait_word;
+    struct cond_waiter_out {
+        uint32_t *w;
+        cond_waiter_out() : w(tt_cond_wait_word) { if (w) { tt_cond_wait_word = NULL; __atomic_sub_fetch(w, 1u, __ATOMIC_SEQ_CST); } }
+        ~cond_waiter_out() { if (w) { __atomic_add_fetch(w, 1u, __ATOMIC_SEQ_CST); tt_cond_wait_word = w; } }
+    } cond_out;
     struct writer_out {
         uint32_t *n;
         writer_out() : n(tt_srw_writer) { if (n) __atomic_add_fetch(n, 1u, __ATOMIC_SEQ_CST); }
@@ -2030,7 +2039,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
     for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-        if (term_take(t, ucv, pe ? &pw : NULL)) return;   /* (declared terminated while it was inside a region, or stopped with locks) */
+        if (term_take(t, ucv, pe ? &pw : NULL)) { if (UC_PC(ucv) == (uintptr_t)term_deferred_entry) cond_out.w = NULL; return; }   /* (declared terminated while it was inside a region, or stopped with locks) */
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
         if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0) break;   /* (resumed: nobody waits for its stop) */
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
@@ -2095,8 +2104,17 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         }
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
-        /* (taken out of a walk of host frames: its guard is dead, the next fault must not jump there) */
-        if (UC_PC(ucv) != old_pc || UC_SP(ucv) != old_sp) tt_unwind_guard = NULL;
+        /* (taken out of a walk of host frames: its guard is dead, the next fault must not jump there;
+         * SDU-3 / WT-2b: also clear region-lock wait and cond waiter state so the moved thread keeps neither) */
+        if (UC_PC(ucv) != old_pc || UC_SP(ucv) != old_sp) {
+            tt_unwind_guard = NULL;
+            cond_out.w = NULL;
+            if (tt_nosuspend == 1 && tt_ns_blocked) {
+                tt_nosuspend = tt_ns_blocked = 0;
+                tt_count_lock_wait = NULL;
+                tt_blocked_futex = 0;
+            }
+        }
         /* a context written back with the program counter it was shown: the overflow is still to come */
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }
@@ -2109,6 +2127,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 }
 __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_in_fault_handler;
 __thread uint32_t *tt_count_lock_wait;
+__thread uint32_t *tt_cond_wait_word;
 void tt_nosuspend_leave_slow(void)
 {
     if (__builtin_expect(tt_in_fault_handler != 0, 0)) {
@@ -2217,21 +2236,27 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
 {
     uint32_t *w = (uint32_t *)c;
     uint32_t seq = __atomic_load_n(&w[0], __ATOMIC_ACQUIRE);
-    __atomic_add_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(m);
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
+    tt_cond_wait_word = &w[1];
+    tt_nosuspend_leave();
     /* the futex knows MONOTONIC and REALTIME only: any other clock is taken as REALTIME (callers pass these two) */
     int op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | (clock == CLOCK_MONOTONIC ? 0 : FUTEX_CLOCK_REALTIME);
     int e;
     { tt_known_wait known; e = syscall(SYS_futex, &w[0], op, seq, abs, NULL, 0xFFFFFFFFu) < 0 ? errno : 0; }
-    __atomic_sub_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
+    tt_nosuspend_enter();
+    tt_cond_wait_word = NULL;
+    __atomic_sub_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
     pthread_mutex_lock(m);
     return (e == ETIMEDOUT || e == EINVAL) ? e : 0;
 }
 void tt_cond_wake(pthread_cond_t *c, bool all)
 {
     uint32_t *w = (uint32_t *)c;
-    __atomic_add_fetch(&w[0], 1, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&w[1], __ATOMIC_ACQUIRE)) syscall(SYS_futex, &w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, NULL, NULL, 0);
+    __atomic_add_fetch(&w[0], 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&w[1], __ATOMIC_SEQ_CST)) syscall(SYS_futex, &w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, NULL, NULL, 0);
 }
 /* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
  * the function-table lock of the unwinder (a suspender walks its target's stack), the registry, the console */
@@ -2428,10 +2453,19 @@ bool tt_special_apc_ready(tt_thread *t)
     if (can && (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE))) { tt::ScopedLock l(suspend_lock); susp_alloc(t); }
     return can;   /* (a processor without XSAVE: at the end of its next wait) */
 }
+/* SAV-4: thread already parked in suspend_handler will check special_apcs on ResumeThread without needing another RT signal */
+static inline bool special_apc_parked_stopped(tt_thread *t)
+{
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0) return false;
+    int in = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
+    return in == 1 || in == 5;
+}
 /* t has a special APC to run: it is led there by the signal of SuspendThread, without a stop */
 void tt_special_apc_lead(tt_thread *t)
 {
-    if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && !suspend_signal(t)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (not started: at its start) */
+    if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+        !special_apc_parked_stopped(t) && !suspend_signal(t))
+        __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (not started: at its start) */
 }
 /* kuser.cpp's updater: threads that were met where they could not be led into it (a few instructions, or a call of libc) are asked again */
 void tt_special_apc_tick(void)
@@ -2439,7 +2473,10 @@ void tt_special_apc_tick(void)
     __atomic_store_n(&tt_apc_late, false, __ATOMIC_SEQ_CST);
     tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
-        if (__atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) suspend_signal(t);
+        if (__atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) &&
+            !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && !special_apc_parked_stopped(t) &&
+            !suspend_signal(t))
+            __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
 }
 #else
 bool tt_special_apc_ready(tt_thread *) { return false; }

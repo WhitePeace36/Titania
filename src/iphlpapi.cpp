@@ -1213,9 +1213,11 @@ DWORD hint_level(DWORD index)
 struct mib_sub { int kind; void *cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; DWORD level = 0; };
 pthread_mutex_t note_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t note_cond = PTHREAD_COND_INITIALIZER;
-std::vector<OV_ *> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRouteChange, one-shot */
-struct nsi_waiter { uint32_t mod_tag; uint32_t table; OV_ *ov; };
+struct ip_waiter { OV_ *ov; uint64_t issuer; };
+std::vector<ip_waiter> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRouteChange, one-shot */
+struct nsi_waiter { uint32_t mod_tag; uint32_t table; OV_ *ov; uint64_t issuer; };
 std::vector<nsi_waiter> nsi_waiters;
+uint32_t ip_waiters_active;   /* atomic: pending or completing NotifyAddr/Route/NSI requests (fast path for tt_iphlp_thread_gone) */
 tt_completing nsi_completing;   /* popped NSI waiters (note_lock) */
 tt_completing ip_completing;    /* popped NotifyAddr/RouteChange waiters (note_lock) */
 uint64_t nsi_gen = 0;
@@ -1412,7 +1414,7 @@ WINAPI DWORD monitor(void *arg)
         {
             tt::ScopedLock l(note_lock);
             if (change) {
-                ip_done.insert(ip_done.end(), addr_waiters.begin(), addr_waiters.end());
+                for (const ip_waiter &w : addr_waiters) ip_done.push_back(w.ov);
                 addr_waiters.clear();
                 hooks.swap(addr_hooks);
             }
@@ -1420,7 +1422,7 @@ WINAPI DWORD monitor(void *arg)
              * address (bug: a launcher started before the network stayed offline) */
             if (change || route) hooks.insert(hooks.end(), listeners.begin(), listeners.end());
             if (route) {
-                ip_done.insert(ip_done.end(), route_waiters.begin(), route_waiters.end());
+                for (const ip_waiter &w : route_waiters) ip_done.push_back(w.ov);
                 route_waiters.clear();
             }
             for (auto it = nsi_waiters.begin(); it != nsi_waiters.end(); ) {
@@ -1439,6 +1441,7 @@ WINAPI DWORD monitor(void *arg)
             tt::ScopedLock l(note_lock);
             if (!ip_done.empty()) ip_completing.end(&note_cond);
             if (!nsi_done.empty()) nsi_completing.end(&note_cond);
+            __atomic_sub_fetch(&ip_waiters_active, (uint32_t)(ip_done.size() + nsi_done.size()), __ATOMIC_RELEASE);
         }
         for (auto &hk : hooks) hk.first(hk.second);
         std::vector<ifc> list = interfaces();
@@ -1524,7 +1527,7 @@ HANDLE notify_handle()   /* the handle NotifyAddrChange hands out: a manual-rese
     }
     return note_handle;
 }
-DWORD notify(std::vector<OV_ *> &w, HANDLE *h, OV_ *ov)
+DWORD notify(std::vector<ip_waiter> &w, HANDLE *h, OV_ *ov)
 {
     start_monitor();
     if (!ov) {   /* synchronous: wait for the next change */
@@ -1537,7 +1540,11 @@ DWORD notify(std::vector<OV_ *> &w, HANDLE *h, OV_ *ov)
     tt_overlapped_start(ov);   /* the event is cleared as the request starts (bug: a set one stayed set) */
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103, __ATOMIC_RELEASE);
-    { tt::ScopedLock l(note_lock); w.push_back(ov); }
+    {
+        tt::ScopedLock l(note_lock);
+        __atomic_add_fetch(&ip_waiters_active, 1u, __ATOMIC_SEQ_CST);
+        w.push_back({ ov, tt_issuer() });
+    }
     tt_set_last_error(ERR_IO_PENDING);
     return ERR_IO_PENDING;
 }
@@ -1585,9 +1592,9 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
     {
         tt::ScopedLock l(note_lock);
         bool found = false;
-        for (std::vector<OV_ *> *w : { &addr_waiters, &route_waiters }) {
+        for (std::vector<ip_waiter> *w : { &addr_waiters, &route_waiters }) {
             for (size_t k = 0; k < w->size(); k++) {
-                if ((*w)[k] == ov) {
+                if ((*w)[k].ov == ov) {
                     w->erase(w->begin() + (long)k);
                     found = true;
                     break;
@@ -1610,8 +1617,48 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
     {
         tt::ScopedLock l(note_lock);
         ip_completing.end(&note_cond);
+        __atomic_sub_fetch(&ip_waiters_active, 1u, __ATOMIC_RELEASE);
     }
     return TRUE;
+}
+/* LIFE-3: cancel and drain pending NotifyAddrChange / NotifyRouteChange / NSI requests of a dying thread
+ * before its stack/OVERLAPPED can be freed (called from iocp.cpp tt_io_thread_exit). */
+void tt_iphlp_thread_gone(uint64_t serial)
+{
+    if (!serial || __builtin_expect(__atomic_load_n(&ip_waiters_active, __ATOMIC_ACQUIRE) == 0, 1)) return;
+    std::vector<OV_ *> ip_cancel, nsi_cancel;
+    {
+        tt::ScopedLock l(note_lock);
+        /* Drain any in-flight completions FIRST before removing waiters so no concurrent CancelIPChangeNotify /
+         * nsi_cancel_change can observe both "missing from list" and "under_way == 0" while our cancel is pending. */
+        static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
+            (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
+        if (!shutdown_in_progress || !shutdown_in_progress()) {
+            while (ip_completing.under_way || nsi_completing.under_way) {
+                if (ip_completing.under_way) ip_completing.wait(&note_cond, &note_lock);
+                if (nsi_completing.under_way) nsi_completing.wait(&note_cond, &note_lock);
+            }
+        }
+        for (std::vector<ip_waiter> *w : { &addr_waiters, &route_waiters }) {
+            for (auto it = w->begin(); it != w->end(); ) {
+                if (it->issuer == serial) { ip_cancel.push_back(it->ov); it = w->erase(it); }
+                else ++it;
+            }
+        }
+        for (auto it = nsi_waiters.begin(); it != nsi_waiters.end(); ) {
+            if (it->issuer == serial) { nsi_cancel.push_back(it->ov); it = nsi_waiters.erase(it); }
+            else ++it;
+        }
+        if (!ip_cancel.empty()) ip_completing.begin();
+        if (!nsi_cancel.empty()) nsi_completing.begin();
+    }
+    if (ip_cancel.empty() && nsi_cancel.empty()) return;
+    for (OV_ *ov : ip_cancel) tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
+    for (OV_ *ov : nsi_cancel) tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
+    tt::ScopedLock l(note_lock);
+    if (!ip_cancel.empty()) ip_completing.end(&note_cond);
+    if (!nsi_cancel.empty()) nsi_completing.end(&note_cond);
+    __atomic_sub_fetch(&ip_waiters_active, (uint32_t)(ip_cancel.size() + nsi_cancel.size()), __ATOMIC_RELEASE);
 }
 static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN initial, HANDLE *out)
 {
@@ -4135,7 +4182,8 @@ DWORD nsi_request_change(uint32_t mod_tag, uint32_t table, void *ovr_p, HANDLE *
             if (w.ov == ov) return ERR_INVALID_PARAMETER;
         tt_overlapped_start(&start);
         tt_ov_store(ov, 0x103, 0);
-        nsi_waiters.push_back({ mod_tag, table, ov });
+        __atomic_add_fetch(&ip_waiters_active, 1u, __ATOMIC_SEQ_CST);
+        nsi_waiters.push_back({ mod_tag, table, ov, tt_issuer() });
     }
     if (handle) *handle = notify_handle();
     return ERR_IO_PENDING;
@@ -4168,6 +4216,7 @@ DWORD nsi_cancel_change(void *ovr_p)
     {
         tt::ScopedLock l(note_lock);
         nsi_completing.end(&note_cond);
+        __atomic_sub_fetch(&ip_waiters_active, 1u, __ATOMIC_RELEASE);
     }
     return NO_ERROR_;
 }
