@@ -18,6 +18,7 @@
 #include "util/file_times.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
+#include "util/mem_block.h"
 #include "util/traced.h"
 #include "iocp_post.h"
 #include "util/fd_sync.h"
@@ -154,6 +155,18 @@ NTSTATUS_ win32_to_status(DWORD e)
     }
 }
 std::string utf8(const std::u16string &s) { char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size()); std::string r(u); free(u); return r; }
+static const char *w16_to_u8_sbo(const std::u16string &s, char *sbo, size_t cap, char **heap_out)
+{
+    *heap_out = nullptr;
+    if (s.empty()) { sbo[0] = '\0'; return sbo; }
+    if (s.size() < cap / 3) {
+        int n = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), sbo, (int)(cap - 1));
+        if (n >= 0 && (size_t)n < cap) { sbo[n] = '\0'; return sbo; }
+    }
+    char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size());
+    *heap_out = u;
+    return u ? u : "";
+}
 std::u16string wide(const std::string &s)
 {
     int n = tt_wtf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
@@ -374,9 +387,9 @@ static __attribute__((noinline)) uint32_t vol_serial(HANDLE h, const file_info &
     return tt_fp::volume_serial(fi.st.st_dev, o ? o->u.file.fd : -1, fi.path.empty() ? nullptr : fi.path.c_str());
 }
 /* birth: takes the creation time a program set */
-DWORD attrs_of(const struct stat &st, const std::string &path, tt_btime *birth = nullptr)
+DWORD attrs_of(const struct stat &st, const char *path, tt_btime *birth = nullptr)
 {
-    return tt_file_attrs_from_stat(&st, path.c_str(), birth);
+    return tt_file_attrs_from_stat(&st, path, birth);
 }
 std::u16string win_name(const std::string &unix_path)
 {
@@ -393,6 +406,8 @@ struct dir_cursor {
     size_t pos = 0;
     std::u16string mask;
     bool started = false;
+    uint8_t dos_mode = 0;   /* cached tt_dir_dosattrib_mode(o->u.file.fd): 1 skip getxattr */
+    bool dos_mode_init = false;
     NTSTATUS_ err = 0;   /* the error that broke off the reading: told behind the names (bug: told as the end) */
     ~dir_cursor() { pthread_mutex_destroy(&mu); }
 };
@@ -1279,9 +1294,18 @@ bool tt_ndis_ioctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *ou
 struct FBASIC { int64_t Creation, Access, Write, Change; ULONG Attributes; ULONG pad; };
 struct FSTANDARD { int64_t AllocationSize, EndOfFile; ULONG NumberOfLinks; BOOLEAN DeletePending, Directory; WORD pad; };
 static_assert(sizeof(FBASIC) == 40 && sizeof(FSTANDARD) == 24, "FILE_*_INFORMATION");
-static void fill_basic(const struct stat &st, tt_btime &birth, const std::string &path, FBASIC *b)
+static void fill_basic(const struct stat &st, tt_btime &birth, const char *path, FBASIC *b,
+                       const char *leaf = nullptr, uint8_t *dos_mode = nullptr)
 {
-    b->Attributes = attrs_of(st, path, &birth); b->pad = 0;
+    if (dos_mode) {
+        extern DWORD tt_file_attrs_from_stat_ex(const struct stat *st, const char *name, const char *full, tt_btime *birth, bool skip_dos_xattr, int *no_xattr_out);
+        int no_xattr = 0;
+        b->Attributes = tt_file_attrs_from_stat_ex(&st, leaf ? leaf : path, path, &birth, *dos_mode == 1, &no_xattr);
+        if (no_xattr) *dos_mode = 1;
+    } else {
+        b->Attributes = attrs_of(st, path, &birth);
+    }
+    b->pad = 0;
     /* the same creation time as GetFileTime (bug: the write time) */
     b->Creation = to_ft(birth); b->Access = to_ft(tt_atime(st, birth)); b->Write = to_ft(tt_mtime(st, birth)); b->Change = to_ft(tt_ctime(st, birth));
 }
@@ -1325,35 +1349,50 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
     std::u16string path;
     NTSTATUS_ st = nt_to_win32_oa(oac, path);
     if (st) return st;
-    std::string w8 = utf8(path);
+    char w8_sbo[512], *w8_heap = nullptr;
+    const char *w8 = w16_to_u8_sbo(path, w8_sbo, sizeof w8_sbo, &w8_heap);
     char dev[8];
     bool is_verbatim_local = istarts(path, "\\\\?\\") && !istarts(path, "\\\\?\\UNC\\") &&
                              !(istarts(path, "\\\\?\\Volume{") && path.size() == 48);
-    if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8.c_str(), dev)) {
-        extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
-        char *up = nullptr;
-        if (DWORD aerr = tt_ads_resolve_unix(w8.c_str(), &up, nullptr, nullptr))
+    if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8, dev)) {
+        extern DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, char **out_unix,
+                                            char **out_base_unix, bool *is_ads, struct stat *out_st, int *out_state);
+        char u_sbo[PATH_MAX], *up = nullptr;
+        struct stat sb;
+        int res_state = 0;
+        if (DWORD aerr = tt_ads_resolve_unix_ex(w8, u_sbo, sizeof u_sbo, &up, nullptr, nullptr, &sb, &res_state)) {
+            free(w8_heap);
             return win32_to_status(aerr);
-        if (!up) return ST_NO_MEMORY;
-        struct stat sb; tt_btime birth; DWORD rp;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
+        }
+        if (!up) { free(w8_heap); return ST_NO_MEMORY; }
+        auto free_bufs = [&]() { if (up != u_sbo) free(up); free(w8_heap); };
+        bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
+        if (res_state == -1 && !trailing) {
+            if (__builtin_expect(tt_debug, 0))
+                TT_TRACE("NtQuery%sAttributesFile(%s): %#x\n", cls == 34 ? "Full" : "", w8, (unsigned)ST_OBJECT_NAME_NOT_FOUND);
+            free_bufs();
+            return ST_OBJECT_NAME_NOT_FOUND;
+        }
+        tt_btime birth; DWORD rp;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
         if (tt_stat_win(up, &sb, &rp, birth)) {
             int e = errno;
             st = win32_to_status(tt_path_error(up, e));
-            free(up);
-            TT_TRACE("NtQuery%sAttributesFile(%s): %#x\n", cls == 34 ? "Full" : "", w8.c_str(), (unsigned)st);
+            if (__builtin_expect(tt_debug, 0))
+                TT_TRACE("NtQuery%sAttributesFile(%s): %#x\n", cls == 34 ? "Full" : "", w8, (unsigned)st);
+            free_bufs();
             return st;
         }
-        bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
-        if (trailing && !S_ISDIR(sb.st_mode)) { free(up); return ST_OBJECT_NAME_INVALID; }   /* "file\\" names no directory */
-        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino, up)) { free(up); return (NTSTATUS_)0xC0000056; }   /* STATUS_DELETE_PENDING */
+        if (trailing && !S_ISDIR(sb.st_mode)) { free_bufs(); return ST_OBJECT_NAME_INVALID; }   /* "file\\" names no directory */
+        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino, up)) { free_bufs(); return (NTSTATUS_)0xC0000056; }   /* STATUS_DELETE_PENDING */
         FBASIC bi; fill_basic(sb, birth, up, &bi);
         bi.Attributes |= rp;
-        free(up);
+        free_bufs();
         if (cls == 4) memcpy(b, &bi, 40);
         else fill_network_open(sb, -1, bi, b);
         memcpy(info, b, len);
         return ST_SUCCESS;
     }
+    free(w8_heap);
     HANDLE h; IOSB io = {};
     st = nt_create_file_impl(&h, 0x80 /* FILE_READ_ATTRIBUTES */, oa, &io, NULL, 0, 7, 1 /* FILE_OPEN */, 0x4000 /* FILE_OPEN_FOR_BACKUP_INTENT */, NULL, 0, false, false);
     if (st) { TT_TRACE("NtQuery%sAttributesFile: %#x\n", cls == 34 ? "Full" : "", (unsigned)st); return st; }
@@ -1396,30 +1435,38 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     std::u16string path;
     NTSTATUS_ st = nt_to_win32_oa(oac, path);
     if (st) return st;
-    std::string w8 = utf8(path);
+    char w8_sbo[512], *w8_heap = nullptr;
+    const char *w8 = w16_to_u8_sbo(path, w8_sbo, sizeof w8_sbo, &w8_heap);
     char dev[8];
     bool is_verbatim_local = istarts(path, "\\\\?\\") && !istarts(path, "\\\\?\\UNC\\") &&
                              !(istarts(path, "\\\\?\\Volume{") && path.size() == 48);
-    if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8.c_str(), dev)) {
-        extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
-        char *up = nullptr;
-        if (DWORD aerr = tt_ads_resolve_unix(w8.c_str(), &up, nullptr, nullptr))
+    if ((!istarts(path, "\\\\") || is_verbatim_local) && !tt_path_device(w8, dev)) {
+        extern DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, char **out_unix,
+                                            char **out_base_unix, bool *is_ads, struct stat *out_st, int *out_state);
+        char u_sbo[PATH_MAX], *up = nullptr;
+        struct stat sb;
+        int res_state = 0;
+        if (DWORD aerr = tt_ads_resolve_unix_ex(w8, u_sbo, sizeof u_sbo, &up, nullptr, nullptr, &sb, &res_state)) {
+            free(w8_heap);
             return win32_to_status(aerr);
-        if (!up) return ST_NO_MEMORY;
-        struct stat sb; tt_btime birth; DWORD rp;
+        }
+        if (!up) { free(w8_heap); return ST_NO_MEMORY; }
+        auto free_bufs = [&]() { if (up != u_sbo) free(up); free(w8_heap); };
+        bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
+        if (res_state == -1 && !trailing) { free_bufs(); return ST_OBJECT_NAME_NOT_FOUND; }
+        tt_btime birth; DWORD rp;
         if (tt_stat_win(up, &sb, &rp, birth)) {
             int e = errno;
             st = win32_to_status(tt_path_error(up, e));
-            free(up);
+            free_bufs();
             return st;
         }
-        bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
-        if (trailing && !S_ISDIR(sb.st_mode)) { free(up); return ST_OBJECT_NAME_INVALID; }
-        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino, up)) { free(up); return (NTSTATUS_)0xC0000056; }
+        if (trailing && !S_ISDIR(sb.st_mode)) { free_bufs(); return ST_OBJECT_NAME_INVALID; }
+        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino, up)) { free_bufs(); return (NTSTATUS_)0xC0000056; }
         FBASIC bi; fill_basic(sb, birth, up, &bi);
         bi.Attributes |= rp;
         ULONG tag = rp ? tt_link_tag(up) : S_ISSOCK(sb.st_mode) ? 0x80000023u : 0;
-        free(up);
+        free_bufs();
 
         if (cls == 4) {
             memcpy(info, &bi, 40);
@@ -1455,6 +1502,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
         io->Information = need;
         return ST_SUCCESS;
     }
+    free(w8_heap);
     HANDLE h; IOSB tmp_io = {};
     st = nt_create_file_impl(&h, 0x80 /* FILE_READ_ATTRIBUTES */, oa, &tmp_io, NULL, 0, 7, 1, 0x4000, NULL, 0, false, false);
     if (st) return st;
@@ -1758,7 +1806,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(40)) return io->Status;
         FBASIC bi;
         if (is_pipe) fill_pipe_basic(&bi);
-        else { fill_basic(fi.st, fi.birth, fi.path, &bi); bi.Attributes |= fi.reparse; }
+        else { fill_basic(fi.st, fi.birth, fi.path.c_str(), &bi); bi.Attributes |= fi.reparse; }
         memcpy(b, &bi, sizeof bi);
         break;
     }
@@ -1801,7 +1849,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         memset(b, 0, fixed);
         FBASIC bi; FSTANDARD fs;
         if (is_pipe) { fill_pipe_basic(&bi); fill_pipe_std(&fs); }
-        else { fill_basic(fi.st, fi.birth, fi.path, &bi); bi.Attributes |= fi.reparse; fill_standard(fi.st, o->u.file.fd, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs); tt_wr64_le(b + 64, (uint64_t)fi.st.st_ino); }
+        else { fill_basic(fi.st, fi.birth, fi.path.c_str(), &bi); bi.Attributes |= fi.reparse; fill_standard(fi.st, o->u.file.fd, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs); tt_wr64_le(b + 64, (uint64_t)fi.st.st_ino); }
         memcpy(b, &bi, sizeof bi);
         memcpy(b + 40, &fs, sizeof fs);
         tt_wr32_le(b + 76, handle_granted_access(rights, o.get()));
@@ -1840,14 +1888,14 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     }
     case 34: {                                                                                          /* FileNetworkOpenInformation */
         if (!need(56)) return io->Status;
-        FBASIC bi; fill_basic(fi.st, fi.birth, fi.path, &bi);
+        FBASIC bi; fill_basic(fi.st, fi.birth, fi.path.c_str(), &bi);
         bi.Attributes |= fi.reparse;
         fill_network_open(fi.st, o->u.file.fd, bi, b);
         break;
     }
     case 35: {                                                                                          /* FileAttributeTagInformation */
         if (!need(8)) return io->Status;
-        ULONG attrs = attrs_of(fi.st, fi.path) | fi.reparse;
+        ULONG attrs = attrs_of(fi.st, fi.path.c_str()) | fi.reparse;
         ULONG tag = (o->u.file.link == TT_FILE_LINK && fi.reparse) ? tt_file_link_tag(o.get()) : S_ISSOCK(fi.st.st_mode) ? 0x80000023u : 0;
         if (!tag && ::tt_reparse_custom_get(fi.st.st_dev, fi.st.st_ino, &tag))
             attrs |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
@@ -1926,7 +1974,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(sz)) return io->Status;
         memset(b, 0, sz);
         tt_wr64_le(b, (uint64_t)fi.st.st_ino);
-        FBASIC bi; fill_basic(fi.st, fi.birth, fi.path, &bi);
+        FBASIC bi; fill_basic(fi.st, fi.birth, fi.path.c_str(), &bi);
         tt_wr64_le(b + 8, (uint64_t)bi.Creation); tt_wr64_le(b + 16, (uint64_t)bi.Access);
         tt_wr64_le(b + 24, (uint64_t)bi.Write); tt_wr64_le(b + 32, (uint64_t)bi.Change);
         tt_wr64_le(b + 40, (uint64_t)((fi.st.st_size + 4095) & ~4095LL));
@@ -2602,7 +2650,16 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                     closedir(d);
                 }
             }
-            if (!is_pipe_dir) tt_dir_sort(cp->names);
+            if (!is_pipe_dir) {
+                tt_dir_sort(cp->names);
+                if (o->u.file.fd >= 0 && o->u.file.link != TT_FILE_LINK) {
+                    extern uint8_t tt_dir_dosattrib_mode(int dirfd);
+                    cp->dos_mode = tt_dir_dosattrib_mode(o->u.file.fd);
+                    cp->dos_mode_init = true;
+                } else {
+                    cp->dos_mode_init = false;
+                }
+            }
         }
         {
             dir_cursor &c = *cp;
@@ -2612,28 +2669,43 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 res_st = ST_NO_MORE_FILES;
                 return;
             }
+            const bool use_dfd = !is_pipe_dir && o->u.file.fd >= 0 && o->u.file.link != TT_FILE_LINK;
+            std::string full;
+            size_t dir_pfx = 0;
+            if (!is_pipe_dir && cls != 12) {
+                size_t dlen = strlen(dirp.get());
+                full.reserve(dlen + 1 + 256);
+                full.assign(dirp.get(), dlen);
+                full.push_back('/');
+                dir_pfx = full.size();
+            }
             ULONG used = 0, last_end = 0, prev = (ULONG)-1;
-            auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const std::u16string &wn, ULONG nbytes) {
+            auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const WCHAR *wn, ULONG nbytes) {
                 if (is_pipe_dir) {
-                    if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn.data(), nbytes); return; }
+                    if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn, nbytes); return; }
                     auto inst = idx < c.pipe_inst.size() ? c.pipe_inst[idx] : std::pair<uint32_t, uint32_t>{ 1, 1 };
                     tt_wr64_le(e + 40, (uint64_t)inst.first);      /* EndOfFile: current instances */
                     tt_wr64_le(e + 48, (uint64_t)inst.second);     /* AllocationSize: maximum instances */
                     tt_wr32_le(e + 56, 0x80u);                     /* FILE_ATTRIBUTE_NORMAL */
                     tt_wr32_le(e + 60, nbytes);
-                    memcpy(e + fixed, wn.data(), nbytes);
+                    memcpy(e + fixed, wn, nbytes);
                     return;
                 }
-                std::string full = std::string(dirp.get()) + "/" + name;
+                if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn, nbytes); return; }
+                full.resize(dir_pfx);
+                full.append(name);
                 struct stat st; tt_btime birth;
-                if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; if (name == "." || name == "..") st.st_mode = S_IFDIR; }
+                if (tt_stat_birth(use_dfd ? o->u.file.fd : AT_FDCWD, use_dfd ? name.c_str() : full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) {
+                    memset(&st, 0, sizeof st); birth = st.st_ctim;
+                    if (name == "." || name == "..") st.st_mode = S_IFDIR;
+                }
                 ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
                 extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
                 if (S_ISLNK(st.st_mode)) { struct stat ls = st; tt_btime lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, birth), &st, &tag); if (rp) birth = lbirth; }
                 else if (S_ISSOCK(st.st_mode)) { rp = 0x400u; tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */; }
                 else if (tt_reparse_custom_get(st.st_dev, st.st_ino, &tag)) { rp = 0x400u; }
-                if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn.data(), nbytes); return; }
-                FBASIC bi; fill_basic(st, birth, full, &bi);
+                FBASIC bi;
+                fill_basic(st, birth, full.c_str(), &bi, name.c_str(), c.dos_mode_init ? &c.dos_mode : nullptr);
                 tt_wr32_le(e + 4, 0);
                 memcpy(e + 8, &bi, 32);
                 tt_wr64_le(e + 40, S_ISDIR(st.st_mode) ? 0u : (uint64_t)st.st_size);
@@ -2657,13 +2729,25 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 }
                 if (cls == 37) tt_wr64_le(e + 96, (uint64_t)st.st_ino);    /* FileId after ShortName[12] */
                 if (cls == 38 || cls == 60) tt_wr64_le(e + 72, (uint64_t)st.st_ino);
-                memcpy(e + fixed, wn.data(), nbytes);
+                memcpy(e + fixed, wn, nbytes);
             };
             out_buf.reserve(len < 65536u ? len : 65536u);
+            WCHAR w_sbo[260];
             while (c.pos < c.names.size()) {
                 const std::string &name = c.names[c.pos];
-                std::u16string wn = wide(name);
-                ULONG nbytes = (ULONG)wn.size() * 2, size = fixed + nbytes, aligned = (size + 7) & ~7u;
+                std::u16string w_heap;
+                const WCHAR *wn = w_sbo;
+                ULONG nchars = 0;
+                if (name.size() < 260) {
+                    int wl = tt_wtf8_to_utf16(name.c_str(), (int)name.size(), w_sbo, 260);
+                    if (wl >= 0) nchars = (ULONG)wl;
+                    else { w_heap = wide(name); wn = (const WCHAR *)w_heap.data(); nchars = (ULONG)w_heap.size(); }
+                } else {
+                    w_heap = wide(name);
+                    wn = (const WCHAR *)w_heap.data();
+                    nchars = (ULONG)w_heap.size();
+                }
+                ULONG nbytes = nchars * 2, size = fixed + nbytes, aligned = (size + 7) & ~7u;
                 if (size > len - used) {
                     if (!used) {
                         /* First entry does not fit: write as much as fits with NextEntryOffset=0 and return STATUS_BUFFER_OVERFLOW */
@@ -7771,7 +7855,8 @@ __attribute__((noinline, cold)) void tt_trace_query_vm_ok(const char *api, HANDL
     TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=%d, len=%zu) -> 0 ret=%zu from %s\n",
              p, base, cls, (size_t)len, (size_t)rlen, c);
 }
-static TT_COLD_FN NTSTATUS_ traced_query_vm(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret, const void *ra)
+extern "C" WINAPI SIZE_T tt_virtual_query_ms(const void *addr, void *mbi, SIZE_T len, DWORD *err);   /* kernel32_vm.cpp */
+static WINAPI TT_COLD_FN NTSTATUS_ traced_query_vm(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret, const void *ra)
 {
     void tt_trace_builtin_probe(const char *, const void *, const void *);
     tt_trace_builtin_probe("NtQueryVirtualMemory", base, ra);
@@ -7780,10 +7865,31 @@ static TT_COLD_FN NTSTATUS_ traced_query_vm(HANDLE p, const void *base, int cls,
     else if (tt_debug >= 2 && st == 0) tt_trace_query_vm_ok("NtQueryVirtualMemory", p, base, cls, buf, len, ret, ra);
     return st;
 }
-static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_virtual_memory_slow(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
+{
+    return nt_query_virtual_memory(p, base, cls, buf, len, ret);
+}
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
     if (__builtin_expect(tt_syscall_record, 0)) return traced_query_vm(p, base, cls, buf, len, ret, __builtin_return_address(0));
-    return nt_query_virtual_memory(p, base, cls, buf, len, ret);
+#ifdef __x86_64__
+    if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1 && cls == 0, 1)) {
+        struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
+        NTSTATUS pst = 0;
+        if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
+        if (len < sizeof(MBI_)) return (NTSTATUS_)0xC0000004;
+        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        if ((uintptr_t)base > (uintptr_t)0x7FFFFFFEFFFFull) return ST_INVALID_PARAMETER;
+        MBI_ m;
+        DWORD e = 0;
+        SIZE_T n = tt_virtual_query_ms(base, &m, sizeof m, &e);
+        if (!n) return ST_INVALID_PARAMETER;
+        tt_block_move(buf, &m, sizeof m);
+        if (ret) tt_block_move(ret, &n, sizeof n);
+        return ST_SUCCESS;
+    }
+#endif
+    return nt_query_virtual_memory_slow(p, base, cls, buf, len, ret);
 }
 /* x86 keeps instruction caches coherent with stores, so there is nothing to flush: what is left are Windows' checks,
  * a process handle with PROCESS_VM_WRITE and a range that does not wrap around */

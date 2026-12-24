@@ -11753,3 +11753,8 @@ src/xaudio2.cpp                  ^test_h7_audio_stab_1440\b
 src/xaudio2_internal.h           ^test_h7_audio_stab_1440\b
 src/xaudio2_voice.cpp            ^test_h7_audio_stab_1440\b
 tests/test_h7_audio_stab_1440.c  ^test_h7_audio_stab_1440\b
+# test_h7_vm_perf_1440: LPF-1, LPF-2, HPP-4, H7S-1, HPP-7, HPP-8, H7P-11
+src/kernel32_vm.cpp           ^test_h7_vm_perf_1440 (lpf1|lpf2|hpp78)\b
+src/ntdll.cpp                 ^test_h7_vm_perf_1440 hpp78\b
+src/rtl_env.cpp               ^test_h7_vm_perf_1440 h7s1\b
+tests/test_h7_vm_perf_1440.c  ^test_h7_vm_perf_1440\b

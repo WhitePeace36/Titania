@@ -5859,6 +5859,10 @@ else
     skip "test_portal_ui_1440 screencast" "dbus-run-session or python3-dbus/gi missing"
 fi
 run "test_h7_audio_stab_1440 (DLS-1, HPP-1, DLS-6, HPP-12, H7S-10: AudioClient init-fail g_clients_lock UAF, SpatialAudio 0-alloc mix/compaction, XAudio2 off-lock teardown & AppCall, GetOutputMatrix SBO, PropertyStore Commit E_ACCESSDENIED)" "H7 AUDIO STAB 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=512 ../titania test_h7_audio_stab_1440.exe
+run "test_h7_vm_perf_1440 lpf1 (LPF-1: >=1 MiB VirtualAlloc/VirtualFree must not starve VirtualQuery; MEM_WRITE_WATCH and placeholder parity)" "H7_VM_PERF lpf1 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h7_vm_perf_1440.exe lpf1
+run "test_h7_vm_perf_1440 lpf2 (LPF-2: concurrent VirtualProtect/MEM_COMMIT/MEM_DECOMMIT must not starve VirtualQuery + race/rollback stress)" "H7_VM_PERF lpf2 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h7_vm_perf_1440.exe lpf2
+run "test_h7_vm_perf_1440 h7s1 (H7S-1: RtlQueryEnvironmentVariable_U guest value->Length TOCTOU race and parity)" "H7_VM_PERF h7s1 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h7_vm_perf_1440.exe h7s1
+run "test_h7_vm_perf_1440 hpp78 (HPP-4, HPP-7, HPP-8: VirtualQuery/NtQueryVirtualMemory XMM parity, NtQueryAttributesFile, NtQueryDirectoryFile)" "H7_VM_PERF hpp78 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h7_vm_perf_1440.exe hpp78
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

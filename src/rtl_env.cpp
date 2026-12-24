@@ -150,11 +150,12 @@ static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable_U(const WCHAR *env, const 
     bool bad_env = false;
     if (!find(env, nstr.data(), nstr.size(), v, &bad_env)) return bad_env ? ST_ACCESS_VIOLATION : ST_VARIABLE_NOT_FOUND;
     if (v.size() * 2 > 0xFFFF) return ST_BUFFER_TOO_SMALL;
-    value->Length = (USHORT)(v.size() * 2);
-    if (value->Length > vu.MaximumLength) return ST_BUFFER_TOO_SMALL;
-    if (value->Length && !tt_probe_write_range(vu.Buffer, value->Length, &pst)) return pst;
-    if (value->Length) memcpy(vu.Buffer, v.data(), v.size() * 2);
-    if (value->Length < vu.MaximumLength && tt_probe_write_range(vu.Buffer + v.size(), sizeof(WCHAR), &pst))
+    const USHORT need = (USHORT)(v.size() * 2);
+    value->Length = need;
+    if (need > vu.MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (need && !tt_probe_write_range(vu.Buffer, need, &pst)) return pst;
+    if (need) memcpy(vu.Buffer, v.data(), need);
+    if (need + sizeof(WCHAR) <= vu.MaximumLength && tt_probe_write_range(vu.Buffer + v.size(), sizeof(WCHAR), &pst))
         vu.Buffer[v.size()] = 0;
     return ST_SUCCESS;
 }
