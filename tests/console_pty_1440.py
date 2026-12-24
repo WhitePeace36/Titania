@@ -502,6 +502,23 @@ def jobs_case(name, arg):
             time.sleep(0.03)
             os.write(j.fd, b"1Rw\r")
         check(j.finish(8) == 0 and b"<Rxyzw>" in j.out, "it ended with %s, or keys are gone" % j.code)
+    elif name == "attach":                     # (the terminal's answer is the first row, as without one: 5 lines, then [new], however late it comes)
+        j = Job(run + ["attach"])
+        check(j.said(b"@ready"), "its child did not start")
+        j.sign()
+        check(j.finish(8) == 0, "it ended with %s" % j.code)
+        check(b"[old]" in j.out and re.search(rb"\x1b\[6;1H[^H]*\[new\]", j.out), "not on the terminal, or elsewhere: %r" % j.out)
+        check(j.out.count(b"\x1b[6n") == 1, "%d questions for the cursor position" % j.out.count(b"\x1b[6n"))
+    elif name == "children":                   # none of them asks the terminal, which would take what is typed for their parent
+        j = Job(run + ["children", arg])
+        if arg == "silent":
+            os.write(j.fd, b"ab\r")
+        check(j.finish(8) == 0, "it ended with %s" % j.code)
+        lines = list(re.finditer(rb"<\d+,\d+>", j.out))
+        check(len(lines) == 4, "%d lines of 4 children" % len(lines))
+        asked = j.out[:lines[-1].end() if lines else None].count(b"\x1b[6n")
+        check(asked == (arg == "go"), "%d questions for the cursor position" % asked)
+        check(arg == "go" or b"<ab>" in j.out, "what was typed for the parent is gone")
     elif name == "close":                      # SIGHUP and SIGTERM are CTRL_CLOSE_EVENT; every way ends the program by that signal
         sig, how = arg.split()
         # Of the 5 s that Windows gives, 0.5 are left for a handler that hangs. For the others it is 65 s: only a program that waits for it is still there after 8 s.
@@ -583,7 +600,7 @@ CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "r
 CASES += [("gone", how) for how in ("line", "getch", "wait", "race", "kill", "pipe", "pipe reads")] + [("echo", ""), ("echo", "2"), ("flush", ""), ("keys", "alt")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
-GROUPS = {"events": [("close", how) for how in ("HUP 1", "HUP 0", "TERM 1", "terminal 1", "terminal 0", "HUP hang", "TERM none")]}
+GROUPS = {"events": [("close", how) for how in ("HUP 1", "HUP 0", "TERM 1", "terminal 1", "terminal 0", "HUP hang", "TERM none")] + [("attach", ""), ("children", "go"), ("children", "silent")]}
 
 
 def jobs():
