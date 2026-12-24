@@ -121,6 +121,46 @@ static void answers(BOOL delete_only)
     }
     CloseHandle(own);
 }
+/* DELETE by the folder's right: the folder is the one the file lies in, not the one of a link to it, and a drive has none.
+ * One digit for each open. The last row and the drive are the answers from before the folder was asked (bugs.tsv TOKR-Q2) */
+static DWORD deletes(const WCHAR *p)
+{
+    HANDLE h = CreateFileW(p, DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    FILE_DISPOSITION_INFO del = { TRUE };
+    if (!(GetFileAttributesW(p) & FILE_ATTRIBUTE_DIRECTORY)) SetFileInformationByHandle(h, FileDispositionInfo, &del, sizeof del);
+    CloseHandle(h);
+    return 0;
+}
+static void links(void)
+{
+    WCHAR top[MAX_PATH], above[MAX_PATH], dir[MAX_PATH], file[MAX_PATH], to_dir[MAX_PATH], in_link[MAX_PATH], to_file[MAX_PATH];
+    static BYTE root[2000];
+    DWORD e;
+    GetTempPathW(MAX_PATH, top);
+    _snwprintf(above, MAX_PATH, L"%lstokens_dir", top);
+    _snwprintf(dir, MAX_PATH, L"%ls\\sub", above);
+    _snwprintf(file, MAX_PATH, L"%ls\\f.txt", dir);
+    _snwprintf(to_dir, MAX_PATH, L"%lstokens_to_dir", top);
+    _snwprintf(in_link, MAX_PATH, L"%ls\\f.txt", to_dir);
+    _snwprintf(to_file, MAX_PATH, L"%lstokens_to_file", top);
+    CHECK(CreateDirectoryW(above, with(L"D:P(A;OICI;0x1f01bf;;;WD)")) && CreateDirectoryW(dir, NULL), "CreateDirectoryW %lu", GetLastError());   /* all but FILE_DELETE_CHILD, inherited */
+    CloseHandle(CreateFileW(file, GENERIC_WRITE, 7, with(L"D:P(A;;0x1e01ff;;;WD)"), CREATE_NEW, 0, NULL));   /* all but DELETE */
+    CHECK(CreateSymbolicLinkW(to_dir, dir, SYMBOLIC_LINK_FLAG_DIRECTORY) && CreateSymbolicLinkW(to_file, file, 0), "CreateSymbolicLinkW %lu", GetLastError());
+    const WCHAR *const way[] = { file, in_link, to_file };
+    for (int i = 0; i < 3; i++) {
+        CHECK((e = deletes(way[i])) == 5, "DELETE of %ls: %lu, not 5", way[i], e);
+        CHECK(GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES, "%ls is deleted", way[i]);
+    }
+    RemoveDirectoryW(to_dir); DeleteFileW(to_file); DeleteFileW(file); RemoveDirectoryW(dir); RemoveDirectoryW(above);
+    CloseHandle(CreateFileW(to_file, GENERIC_WRITE, 7, with(L"D:P(D;;SD;;;WD)(A;;FA;;;WD)"), CREATE_ALWAYS, 0, NULL));
+    CHECK((e = deletes(to_file)) == 5, "DELETE of a file that denies it: %lu, not 5", e);
+    DeleteFileW(to_file);
+    CHECK(GetFileSecurityW(L"C:\\", DACL_SECURITY_INFORMATION, root, sizeof root, &e) &&
+          SetFileSecurityW(L"C:\\", DACL_SECURITY_INFORMATION, with(L"D:P(A;;0x1e01ff;;;WD)")->lpSecurityDescriptor), "the DACL of C:\\ %lu", GetLastError());
+    CHECK((e = deletes(L"C:\\")) == 5, "DELETE of C:\\: %lu, not 5", e);
+    CHECK(SetFileSecurityW(L"C:\\", DACL_SECURITY_INFORMATION, root), "the DACL of C:\\ %lu", GetLastError());
+}
 /* the flag stays with the token: in a child process, from NtFilterToken */
 #define KEY L"Software\\tokens1440_kept"
 static int opens(void)
@@ -353,7 +393,7 @@ int main(int argc, char **argv)
     if (!strcmp(w, "child")) return opens();
     pages();
     if (!strcmp(w, "write")) { answers(FALSE); kept(); }
-    else if (!strcmp(w, "delete")) answers(TRUE);
+    else if (!strcmp(w, "delete")) { answers(TRUE); links(); }
     else if (!strcmp(w, "create")) create();
     else if (!strcmp(w, "ace")) ace();
     else if (!strcmp(w, "sd")) { conditional(); relative(); }
