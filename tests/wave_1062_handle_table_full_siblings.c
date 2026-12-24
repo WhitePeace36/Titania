@@ -153,12 +153,7 @@ int main(void)
             HANDLE t = (HANDLE)0x1234;
             SetLastError(0xdead);
             BOOL ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
-#ifdef _WIN64
-            const HANDLE left = (HANDLE)0x1234;   /* a failing OpenThreadToken writes nothing on x64, NULL on x86 (Win11 26100, RUN16-ANSWERS 212) */
-#else
-            const HANDLE left = NULL;
-#endif
-            CHECK(!ok && t == left, "OpenThreadToken = %d, %p", ok, t); EXPECT_ERR("OpenThreadToken", ERROR_NOT_ENOUGH_MEMORY);
+            CHECK(!ok && t == NULL, "OpenThreadToken = %d, %p", ok, t); EXPECT_ERR("OpenThreadToken", ERROR_NOT_ENOUGH_MEMORY);
         }
         if (have_linked) {
             linked = NULL;
