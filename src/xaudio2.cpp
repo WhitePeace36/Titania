@@ -668,7 +668,7 @@ bool Engine::decode(Voice *v, UINT32 need)
         }
         bool eos = qb.b.Flags & XAUDIO2_END_OF_STREAM;
         v->q.pop_front();
-        v->cdata = nullptr;   /* the next buffer may reuse the memory: decode it afresh */
+        v->cdata = v->cached_data = nullptr;   /* the next buffer may reuse the memory: decode it afresh */
         voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnBufferEnd(ctx); });
         if (eos) {
             voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnStreamEnd(); });
