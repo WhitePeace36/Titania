@@ -35,6 +35,7 @@
 #include "nls.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
+#include "util/readdir.h"
 #include "util/share_hold.h"
 #include <dirent.h>
 #include <errno.h>
@@ -773,7 +774,8 @@ static bool spelled_otherwise(const std::string &p)
     DIR *d = opendir(leaf ? p.substr(0, leaf).c_str() : ".");
     if (!d) return false;
     bool there = false;
-    while (struct dirent *e = readdir(d)) if (!strcmp(e->d_name, p.c_str() + leaf)) { there = true; break; }
+    while (struct dirent *e = tt_readdir(d)) if (!strcmp(e->d_name, p.c_str() + leaf)) { there = true; break; }
+    if (errno) there = true;   /* not known: no rename */
     closedir(d);
     return !there;
 }

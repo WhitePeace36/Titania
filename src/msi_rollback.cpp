@@ -14,6 +14,7 @@
  */
 #include "msi.h"
 #include "util/random.h"
+#include "util/readdir.h"
 #include "util/xattr_copy.h"
 #include "util/reg_list.h"
 #include <dirent.h>
@@ -226,7 +227,7 @@ static std::string backup_dir(Journal *j)
         int dup_fd = fcntl(c_fd, F_DUPFD_CLOEXEC, 0);
         if (dup_fd >= 0) {
             if (DIR *cd = fdopendir(dup_fd)) {
-                while (struct dirent *e = readdir(cd)) {
+                while (struct dirent *e = tt_readdir(cd)) {
                     if (!strcasecmp(e->d_name, "Config.Msi")) { cfg_name = e->d_name; break; }
                 }
                 closedir(cd);
@@ -275,7 +276,7 @@ void rb_sweep()
     if (rdup < 0) { close(rfd); return; }
     DIR *d = fdopendir(rdup);
     if (!d) { close(rdup); close(rfd); return; }
-    while (struct dirent *e = readdir(d)) {
+    while (struct dirent *e = tt_readdir(d)) {
         if (strncmp(e->d_name, "tt", 2)) continue;
         int fd = openat(rfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
@@ -283,7 +284,7 @@ void rb_sweep()
             int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
             if (dfd >= 0) {
                 if (DIR *in = fdopendir(dfd)) {
-                    while (struct dirent *f = readdir(in)) if (f->d_type != DT_DIR) unlinkat(fd, f->d_name, 0);
+                    while (struct dirent *f = tt_readdir(in)) if (f->d_type != DT_DIR) unlinkat(fd, f->d_name, 0);
                     closedir(in);
                 } else {
                     close(dfd);
