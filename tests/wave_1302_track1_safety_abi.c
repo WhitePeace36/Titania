@@ -92,7 +92,7 @@ static void test_job_iorate_abi(void)
     CHECK(pSet(job, &in) != 0);
     JOB_IO_RATE_INFO_ *blocks = NULL;
     ULONG cnt = 0;
-    CHECK(pQuery(job, NULL, &blocks, &cnt) != 0 && cnt >= 1 && blocks != NULL);
+    CHECK(pQuery(job, NULL, &blocks, &cnt) == 0 && cnt == 0 && blocks == NULL);   /* Windows 11 26100: nothing comes back */
     if (blocks && cnt >= 1) {
         CHECK(blocks[0].MaxIops == 12345);
         CHECK(blocks[0].MaxBandwidth == 678901234LL);

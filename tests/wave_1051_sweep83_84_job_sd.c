@@ -48,14 +48,15 @@ static void test_limits(void)
     CHECK(set_basic(job, JOB_OBJECT_LIMIT_SCHEDULING_CLASS, 0, 3, 0, 0), "sc3 %lu", GetLastError());
     q = query(job);
     CHECK(q.BasicLimitInformation.SchedulingClass == 3 && q.BasicLimitInformation.LimitFlags == 0x80, "sc3 q %lu", q.BasicLimitInformation.SchedulingClass);
-    CHECK(set_basic(job, JOB_OBJECT_LIMIT_PROCESS_TIME, 0, 3, 0, 0), "pt %lu", GetLastError());
-    CHECK(query(job).BasicLimitInformation.SchedulingClass == 5, "sc reset");
+    CHECK(!set_basic(job, JOB_OBJECT_LIMIT_PROCESS_TIME, 0, 3, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "pt %lu", GetLastError());   /* the time is 0 */
+    CHECK(query(job).BasicLimitInformation.SchedulingClass == 3, "sc kept");
     CHECK(!set_basic(job, JOB_OBJECT_LIMIT_SCHEDULING_CLASS | JOB_OBJECT_LIMIT_PROCESS_TIME, 0, 9, 0, 0) &&
           GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "sc9 %lu", GetLastError());
     CHECK(!set_basic(job, JOB_OBJECT_LIMIT_SCHEDULING_CLASS, 0, 10, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "sc10 %lu", GetLastError());
     q = query(job);
-    CHECK(q.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_PROCESS_TIME, "failed set kept %lX", q.BasicLimitInformation.LimitFlags);
+    CHECK(q.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_SCHEDULING_CLASS, "failed set kept %lX", q.BasicLimitInformation.LimitFlags);
     CHECK(set_basic(job, 0, 0, 10, 0, 0), "sc10 without its flag %lu", GetLastError());
+    CHECK(query(job).BasicLimitInformation.SchedulingClass == 5, "sc reset");
 
     /* PriorityClass back to NORMAL without its flag; the working set stored with its flag only */
     CHECK(set_basic(job, JOB_OBJECT_LIMIT_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, 0, 0, 0), "pc %lu", GetLastError());
@@ -71,10 +72,10 @@ static void test_limits(void)
     q = query(job);
     CHECK(q.BasicLimitInformation.MinimumWorkingSetSize == 0 && q.BasicLimitInformation.MaximumWorkingSetSize == 0, "ws reset");
 
-    /* PRESERVE_JOB_TIME is not kept, it keeps the job-time limit; it cannot come with JOB_TIME */
+    /* PRESERVE_JOB_TIME is not kept, it keeps the job-time limit; it may come with JOB_TIME and a time */
     CHECK(set_basic(job, JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME | JOB_OBJECT_LIMIT_AFFINITY, 0, 0, 0, 0), "preserve %lu", GetLastError());
     CHECK(query(job).BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_AFFINITY, "preserve flag dropped");
-    CHECK(!set_basic(job, JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME | JOB_OBJECT_LIMIT_JOB_TIME, 0, 0, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(set_basic(job, JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME | JOB_OBJECT_LIMIT_JOB_TIME, 0, 0, 0, 0) && GetLastError() == 0,
           "preserve+jobtime %lu", GetLastError());
     CHECK(set_basic(job, JOB_OBJECT_LIMIT_JOB_TIME, 0, 0, 0, 0), "jobtime %lu", GetLastError());
     CHECK(set_basic(job, JOB_OBJECT_LIMIT_PRESERVE_JOB_TIME, 0, 0, 0, 0), "preserve again %lu", GetLastError());

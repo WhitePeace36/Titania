@@ -81,6 +81,8 @@ extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp 
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 void tt_dbg_answered(int op);                                                     /* debugapi.cpp */
 DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out, int *life);   /* spawn.cpp */
+bool tt_job_facts_serve(uint32_t id, uint32_t cls, uint32_t from, pid_t sender, void *out, size_t n);
+constexpr uint32_t JOB_FACTS = 0x80000005u;   /* HB_JOB: m.access the class | the first process << 8; the answer in path */
 constexpr uint32_t JOB_LIFELINE = 0x80000003u;   /* HB_JOB: the sender's job has us; fd is ours to keep (tt_hbroker_job_lifeline) */
 int tt_process_token_fd(void);   /* security_access.cpp */
 void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullptr);   /* process_thread.cpp */
@@ -834,6 +836,10 @@ int serve(int c, bool need_pidfd)
         }
         if (fd >= 0) close(fd);
         fd = -1;
+        if (m.flags == JOB_FACTS) {
+            if (!tt_job_facts_serve(m.handle, m.access & 0xFFu, m.access >> 8, sender, r.path, sizeof r.path)) r.status = ERROR_INVALID_HANDLE;
+            break;
+        }
         r.status = (int32_t)tt_job_serve(m.handle, m.flags, (pid_t)m.access, sender, &r.handle, &out_fd);
         break;
     case HB_VM: {
@@ -1916,6 +1922,16 @@ DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uin
     if (err) return err;
     *out = r.handle;
     return 0;
+}
+/* what the holder of our job says of it (spawn.cpp job_facts); false: nothing */
+bool tt_hbroker_job_facts(pid_t holder, uint32_t id, uint32_t cls, uint32_t from, void *out, size_t n)
+{
+    hb_msg m = {}; m.op = HB_JOB; m.handle = id; m.flags = JOB_FACTS; m.access = cls | from << 8;
+    hb_msg r; int rfd;
+    const bool ok = !call(holder, m, -1, &r, &rfd) && n <= sizeof r.path;
+    if (rfd >= 0) close(rfd);
+    if (ok) memcpy(out, r.path, n);
+    return ok;
 }
 /* the life pipe's end of a job for the process pid (spawn.cpp job_lifelines_locked, job_keep_members), which keeps it open. It
  * closes the connection once it has it; waited for, as it takes nothing from a sender that has ended (bug: the one that set

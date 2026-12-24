@@ -11252,3 +11252,7 @@ src/xwindow.cpp                 ^test_window_geom_1440\b
 src/hbroker.cpp                 ^test_window_geom_1440\b
 tests/test_window_geom_1440.c   ^test_window_geom_1440\b
 src/user32_geom.cpp             ^test_dinput_replug_1440 force\b
+src/hbroker.cpp                ^test_jobs_1440 (creating|joining|finished|member|used)
+src/proclist.cpp               ^test_jobs_1440 (creating|joining|finished)
+src/util/exit_code.h           ^test_jobs_1440 (creating|joining|finished)
+src/util/proc_numbers.h        ^test_jobs_1440 used\b

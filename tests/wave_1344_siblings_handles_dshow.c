@@ -525,7 +525,7 @@ static void test_d3dkmt_drm_job_console(void)
             void *blocks = NULL;
             ULONG count = 0;
             ok = pQryIo(job, NULL, &blocks, &count);
-            CHECK(ok != 0 && blocks != NULL && count == 1,
+            CHECK(ok == 0 && blocks == NULL && count == 0,   /* Windows 11 26100: nothing comes back */
                   "QueryIoRateControlInformationJobObject[%d] ok=%lu count=%lu", i, (unsigned long)ok, (unsigned long)count);
             if (blocks) {
                 JOB_IORATE_INFO *out = (JOB_IORATE_INFO *)blocks;
@@ -552,11 +552,11 @@ static void test_d3dkmt_drm_job_console(void)
             CHECK(j2 != NULL, "CreateJobObjectW ABA j2[%d] failed", i);
             void *blocks = (void *)(uintptr_t)0xDEAD;
             ULONG count = 99;
-            CHECK(pQryIo(j2, NULL, &blocks, &count) != 0, "QueryIoRate ABA j2[%d] failed", i);
-            CHECK(count == 0 && blocks == NULL,
+            CHECK(pQryIo(j2, NULL, &blocks, &count) == 0, "QueryIoRate ABA j2[%d] succeeded", i);
+            CHECK(count == 99 && blocks == (void *)(uintptr_t)0xDEAD,   /* Windows 11 26100: untouched */
                   "1-cycle Job IoRate ABA[%d]! fresh job inherited stale count=%lu blocks=%p",
                   i, (unsigned long)count, blocks);
-            if (blocks) pFreeJob(blocks);
+            if (blocks != (void *)(uintptr_t)0xDEAD) pFreeJob(blocks);
             CloseHandle(j2);
         }
     }
