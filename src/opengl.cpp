@@ -97,7 +97,7 @@ enum : DWORD {
 #define EGL_FUNCS(X) X(eglGetProcAddress) X(eglGetPlatformDisplay) X(eglInitialize) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
     X(eglGetConfigAttrib) X(eglCreateContext) X(eglDestroyContext) X(eglMakeCurrent) X(eglCreatePlatformWindowSurface) \
     X(eglCreatePbufferSurface) X(eglDestroySurface) X(eglSwapBuffers) X(eglSwapInterval) X(eglGetError) X(eglQueryString) \
-    X(eglSurfaceAttrib) X(eglQuerySurface)
+    X(eglSurfaceAttrib) X(eglQuerySurface) X(eglGetCurrentSurface)
 #define X(n) static decltype(&::n) h_##n;
 EGL_FUNCS(X)
 #undef X
@@ -1115,6 +1115,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     size_t peer_bytes = 0;
     int peer_w = 0, peer_h = 0;
     uint64_t peer_gen = 0;
+    bool had_peer = false;         /* a second thread has drawn here with a context of its own (gl_lock) */
 };
 static std::unordered_map<HWND, glsurf *> surfaces;
 
@@ -1929,6 +1930,7 @@ static void gl_flush_peer_to_surf()
 static void gl_snapshot_surf_for_peer()
 {
     if (!cur_ctx || cur_ctx->is_peer || cur_ctx->is_bitmap || !cur_draw) return;
+    gl_sync_peer_if_needed();   /* (bug: what the other thread drew was replaced by our old picture) */
     int w = 0, h = 0;
     pthread_mutex_lock(&gl_lock);
     w = cur_draw->w;
@@ -2339,6 +2341,24 @@ void tt_gl_thread_exit(void)
     release_current_locked();
     pthread_mutex_unlock(&gl_lock);
 }
+/* its first wglMakeCurrent may still give the context another EGL context, on a surface of its own */
+static bool can_be_peer(const glctx *c)
+{
+    return !c->is_bitmap && !c->is_peer && !c->used && !c->share && (!c->group || c->group.use_count() == 1);
+}
+/* gl_lock held: c, current on s, is made current again: does a second thread that comes to this window need s's picture?
+ * It cannot take it itself (the surface is ours) and reading it back stops for the card, so not each time: once for each
+ * size, and always when there was such a thread or a context that no thread has used yet.
+ * shortcut: a first such thread that makes its context after several of these calls sees the picture of the first one;
+ * upgrade when a program needs more (the thread that has the surface would have to be asked) */
+static bool peer_wants_picture_locked(const glctx *c, const glsurf *s)
+{
+    if (s->had_peer || s->peer_w != s->w || s->peer_h != s->h) return true;
+    if (contexts.size() > 1)
+        for (auto &[h, o] : contexts)
+            if (o != c && can_be_peer(o)) return true;
+    return false;
+}
 static bool valid_dc(HDC dc);
 static bool fmts_compatible(int fa, int fb)
 {
@@ -2431,7 +2451,7 @@ static void drop_current(void)
     EGLSurface dsurf = EGL_NO_SURFACE, rsurf = EGL_NO_SURFACE;
     EGLDisplay old_mig_edpy = EGL_NO_DISPLAY;
     EGLContext old_mig_ctx = EGL_NO_CONTEXT;
-    bool need_interval = false;
+    bool need_interval = false, picture = false;
     if (c->is_bitmap) {
         if (c->bmp_surf == EGL_NO_SURFACE) {
             const pixfmt &pf = fmts[dfmt - 1];
@@ -2507,11 +2527,20 @@ static void drop_current(void)
                 c->edpy = ds->edpy;
                 c->ctx = nc;
             }
-            glsurf_ref_locked(ds);
-            glsurf_ref_locked(rs);
             dsurf = egl_surf(ds);
             rsurf = egl_surf(rs);
             need_interval = ds->wayland && !ds->interval_applied;
+            picture = c == cur_ctx && ds == cur_draw && peer_wants_picture_locked(c, ds);
+            if (c == cur_ctx && ds == cur_draw && rs == cur_read && !need_interval &&
+                h_eglGetCurrentSurface(EGL_DRAW) == dsurf && h_eglGetCurrentSurface(EGL_READ) == rsurf) {   /* nothing changes */
+                cur_dc = draw_dc; cur_rdc = read_dc;
+                pthread_mutex_unlock(&gl_lock);
+                if (picture) gl_snapshot_surf_for_peer();
+                else gl_sync_peer_if_needed();
+                return true;
+            }
+            glsurf_ref_locked(ds);
+            glsurf_ref_locked(rs);
         }
     }
     /* Pin surfaces and reserve context ownership under gl_lock, then run eglMakeCurrent outside gl_lock. */
@@ -2534,16 +2563,14 @@ static void drop_current(void)
         h_eglMakeCurrent(prev_edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     } else if (cur_ctx && cur_ctx != c && cur_ctx->is_peer) {
         gl_flush_peer_to_surf();
-    } else if (cur_ctx && cur_ctx == c && cur_draw && cur_draw == ds && !c->is_peer && !c->is_bitmap) {
-        /* Same-context rebind on the window: snapshot backbuffer so a concurrent peer-thread context sees it. */
+    } else if (picture) {
         gl_snapshot_surf_for_peer();
     }
     h_eglBindAPI(api);
     bool ok = h_eglMakeCurrent(edpy, dsurf, rsurf, ectx) != 0;
     EGLint e = ok ? 0 : h_eglGetError();
     bool became_peer = false;
-    if (!ok && e == 0x3002 /* EGL_BAD_ACCESS */ && !c->is_bitmap && !c->is_peer && ds && !c->used && !c->share &&
-        (!c->group || c->group.use_count() == 1) && pbuf_dpy != EGL_NO_DISPLAY) {
+    if (!ok && e == 0x3002 /* EGL_BAD_ACCESS */ && ds && can_be_peer(c) && pbuf_dpy != EGL_NO_DISPLAY) {
         /* Another thread currently has ds->surf bound in EGL (EGL 1.5 forbids concurrent bind of one
          * EGLSurface). Recreate this unused context on a peer surfaceless pbuffer and write back on unbind. */
         pthread_mutex_lock(&gl_lock);
@@ -2558,6 +2585,7 @@ static void drop_current(void)
             c->edpy = pbuf_dpy;
             c->ctx = pc;
             c->is_peer = true;
+            ds->had_peer = true;
             c->peer_surf = ps;
             c->peer_w = ds->w; c->peer_h = ds->h;
             edpy = pbuf_dpy; ectx = pc; dsurf = rsurf = ps;

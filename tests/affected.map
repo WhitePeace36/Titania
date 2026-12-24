@@ -10770,3 +10770,7 @@ src/pipe.cpp                   ^test_uring_1440\b
 src/file.cpp                   ^test_uring_1440\b
 src/dirwatch.cpp               ^test_uring_1440\b
 tests/test_uring_1440.c        ^test_uring_1440\b
+# Wave 1440 GL-A (wglMakeCurrent, wglCreateContext and other threads)
+src/opengl.cpp                 ^test_gl_current_1440\b
+tests/test_gl_current_1440.c   ^test_gl_current_1440\b
+tests/gl_watch.c               ^test_gl_current_1440\b

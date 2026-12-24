@@ -130,6 +130,8 @@ PE-side GL would only add work.
   compatibility profile. `wglCreateContextAttribsARB` maps version, profile (core, compat,
   ES), debug, forward-compatible, robustness and no-error. `wglShareLists` recreates the
   second context sharing, which works only before its first use (EGL shares at creation).
+- EGL lets only one thread have a surface current. A second thread's new context on the same window gets a pbuffer of its own
+  and a copy of the picture, which the first thread's repeated `wglMakeCurrent` leaves (`peer_wants_picture_locked`).
 - Window surfaces live on the HWND's content subsurface (the one Vulkan uses, scaled by its
   viewport for mode emulation) through `wl_egl_window`; the size follows the client rect at
   `wglMakeCurrent` and `SwapBuffers`.
