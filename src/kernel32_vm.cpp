@@ -95,6 +95,17 @@ static inline void mem_lock_leave(void)
     if (__builtin_expect(mem_warn_kind != 0, 0)) mem_lock_leave_warn();
     else mem_lock_release();
 }
+/* In a long loop: whoever waits for mem_lock gets it now. Bug: let go and taken again at once, it stayed with the loop, which was
+ * faster than the thread it had just woken. 100 us at most: the waiter may have been ended, or get no processor. */
+static void mem_lock_give_turn(void)
+{
+    const bool waited = __atomic_load_n(&mem_lock.__data.__lock, __ATOMIC_RELAXED) > 1;
+    const unsigned left = vm_seq + 1;
+    mem_lock_leave();
+    if (waited)
+        for (const uint64_t end = tt_monotonic_100ns() + 1000; __atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == left && tt_monotonic_100ns() < end; ) __builtin_ia32_pause();
+    mem_lock_enter();
+}
 /* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a
  * change may see stale nodes, but nodes live in slabs that are never unmapped (and the walks are bounded), and the
  * result is thrown away. false: the tables were being changed throughout (or f gave up): take mem_lock. */
@@ -3919,7 +3930,7 @@ static void vm_reset(uint8_t *a, size_t size)
         if ((size_t)(e - cur) > 64 * 4096) e = cur + 64 * 4096;
         if (e > cur && reset_writable(n->r)) madvise(cur, (size_t)(e - cur), MADV_FREE);
         cur = e;
-        if (cur < end) { mem_lock_leave(); mem_lock_enter(); }
+        if (cur < end) mem_lock_give_turn();
     }
 }
 /* MEM_RESET_UNDO: success means every page kept its data. A page counts as kept when it holds a nonzero word that a
@@ -3948,7 +3959,7 @@ static DWORD vm_reset_undo(uint8_t *a, size_t size)
             if (!v || (!__atomic_compare_exchange_n(w, &v, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && !v)) return 170;
         }
         cur = e;
-        if (cur < end) { mem_lock_leave(); mem_lock_enter(); }
+        if (cur < end) mem_lock_give_turn();
     }
     return 0;
 }
