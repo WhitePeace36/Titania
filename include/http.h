@@ -120,7 +120,8 @@ inline void tt_http_end_upload(tt_http_req *r) { pthread_mutex_lock(&r->mu); r->
 bool tt_http_available(void);                          /* libcurl could be loaded */
 bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */
 /* A piece of the body. send_ms < 0: never waits, up to TT_HTTP_UPLOAD_MAX lie here. Else the call waits for the network, at most
- * send_ms while the server takes nothing (0: no limit). Once the server has answered nobody takes the rest: true, as if it were sent.
+ * send_ms while the server takes nothing (0: no limit). Once the server has answered with 300 or more the call does not
+ * wait: up to TT_HTTP_UPLOAD_MAX are kept until the transfer is over, only then the rest is dropped: true, as if it were sent.
  * false: *why, TT_HTTP_OK for no memory or a buffer that cannot be read */
 bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms = -1, tt_http_err *why = nullptr);
 bool tt_http_write_waits(tt_http_req *r, size_t n);    /* a write of n bytes would have to wait now */

@@ -498,7 +498,7 @@ static void monikers(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*f)(void); } t[] = { { "winhttp", winhttp }, { "wininet", inet }, { "answers", answers }, { "limit", limit }, { "cost", cost }, { "room", room }, { "monikers", monikers } };
-    WSADATA wd; struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }; int al = sizeof a, small_ = 256 << 10;
+    WSADATA wd; struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }; int al = sizeof a, small_ = 64 << 10;
     WSAStartup(0x202, &wd);
     for (int i = 0; i < MB; i++) piece[i] = (char)((i % PIECE) * 7 + ((i % PIECE) >> 8));
     read_now = CreateEventW(NULL, TRUE, FALSE, NULL); answered = CreateEventW(NULL, TRUE, FALSE, NULL);
