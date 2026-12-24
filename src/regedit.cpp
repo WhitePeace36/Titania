@@ -13,7 +13,7 @@
  * Without arguments Windows opens the editor window, which Titania does not have: a message and exit code 1.
  */
 #include "cli_internal.h"
-#include "util/close_error.h"
+#include "util/file_save.h"
 #include "util/reg_walk.h"
 #include <string.h>
 
@@ -109,8 +109,6 @@ bool read_text_file(const ws &path, ws &text, bool *unicode, UINT cp)
 
 bool write_text_file(const ws &path, const ws &text, bool unicode)
 {
-    HANDLE f = CreateFileW_()(W(path), 0x40000000 /* GENERIC_WRITE */, 1, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-    if (f == (HANDLE)(LONG_PTR)-1) return false;
     std::string b;
     if (unicode) { b = "\xFF\xFE"; b.append((const char *)text.data(), text.size() * 2); }
     else {
@@ -118,10 +116,7 @@ bool write_text_file(const ws &path, const ws &text, bool unicode)
         b.assign((size_t)len, '\0');
         if (len) WideCharToMultiByte_()(tt_acp, 0, W(text), (int)text.size(), &b[0], len, nullptr, nullptr);
     }
-    DWORD n = 0;
-    bool ok = WriteFile_()(f, b.data(), (DWORD)b.size(), &n, nullptr) && n == b.size() && !tt_handle_close_error(f);
-    CloseHandle_()(f);
-    return ok;
+    return !tt_save_file(W(path), b.data(), b.size(), 1, true);
 }
 
 bool reg_import(const ws &text, RegImport &opt)
@@ -188,7 +183,7 @@ bool reg_import(const ws &text, RegImport &opt)
                 ws leaf;
                 HANDLE p = open_parent(root, rest, opt.sam, leaf);
                 if (!p) continue;
-                tt_reg_delete_tree(p, leaf, opt.sam);
+                tt_reg_delete_tree(p, leaf, opt.sam, p == root);   /* (another p may be a link to HKEY_USERS) */
                 if (p != root) RegCloseKey_()(p);
             } else if (rest.empty()) key = root;
             else if (RegCreateKeyExW_()(root, W(rest), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &key, nullptr)) { key = nullptr; opt.keys_failed++; }

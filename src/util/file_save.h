@@ -171,8 +171,10 @@ static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, si
     }
     return e ? e : tt_save_over(h, readable ? old.data() : nullptr, (uint64_t)old_len, (const char *)data, len);
 }
-/* the file path (created if missing) holds data; 0 or the Win32 error. share: what others may do meanwhile; 7 denies them nothing */
-static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len, DWORD share = 7)
+/* the file path (created if missing) holds data; 0 or the Win32 error. share: what others may do meanwhile; 7 denies them nothing.
+ * anew: for a function that Windows gives CREATE_ALWAYS: a hidden, system or mapped file is refused, ARCHIVE is set */
+extern DWORD tt_file_anew(HANDLE h, DWORD *attrs);   /* file.cpp */
+static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len, DWORD share = 7, bool anew = false)
 {
     static void *s_open, *s_close;
     auto open = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
@@ -187,8 +189,11 @@ static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len
         h = open_with(0x40000000u /* GENERIC_WRITE */);
     }
     if (h == INVALID_HANDLE_VALUE) return tt_get_last_error();
-    DWORD e = tt_save_handle(h, readable, data, len);
+    DWORD attrs = 0, e = anew ? tt_file_anew(h, &attrs) : 0;
+    if (!e) e = tt_save_handle(h, readable, data, len);
+    if (!e && attrs) tt_file_anew(h, &attrs);
     close(h);
+    if (e) tt_set_last_error(e);   /* (183 of the open) */
     return e;
 }
 static inline DWORD tt_save_file(const char *utf8_path, const void *data, size_t len)

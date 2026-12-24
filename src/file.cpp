@@ -604,6 +604,27 @@ static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags, uint64_t *c
     const DWORD now = old | FILE_ATTRIBUTE_ARCHIVE | (create ? flags & 0x106 /* HIDDEN | SYSTEM | TEMPORARY */ : 0);
     return now != old ? now : 0;
 }
+/* what CREATE_ALWAYS with FILE_ATTRIBUTE_NORMAL does to a file besides emptying it, for savers that empty nothing first (tt_save_file). h is the open
+ * file; *attrs 0: may it get new contents (0 or the Win32 error), and the attributes to store afterwards; else: they are stored */
+DWORD tt_file_anew(HANDLE h, DWORD *attrs)
+{
+    extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    struct stat st;
+    if (!o || fstat(o->u.file.fd, &st) || !S_ISREG(st.st_mode)) return 0;
+    if (*attrs) {
+        tt_dos_attrib d;
+        tt_dos_attrib_get(o->u.file.fd, &d);   /* the creation date a program has set stays */
+        d.attrs = *attrs;
+        tt_dos_attrib_set(o->u.file.fd, d);
+        return 0;
+    }
+    uint64_t created;
+    const DWORD a = attrs_of_new_contents(o->u.file.fd, true, FILE_ATTRIBUTE_NORMAL, &created);
+    if (a == NEW_CONTENTS_REFUSED) return ERROR_ACCESS_DENIED;
+    *attrs = a;
+    return st.st_size && tt_vm_file_is_mapped(st.st_dev, st.st_ino) ? 1224 /* ERROR_USER_MAPPED_FILE */ : 0;
+}
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
  * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
  * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants

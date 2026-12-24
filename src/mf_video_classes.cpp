@@ -20,6 +20,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "util/guest_probe.h"
+#include "util/file_save.h"
 #include "mf_ext.h"
 #include "com_server.h"
 #include <ctype.h>
@@ -2270,29 +2271,7 @@ static WINAPI HRESULT tt_ASFWriteHeaderToFile(const WCHAR *filename, const BYTE 
     if (!tt_safe_wcsnlen(filename, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
     if (cbHeader < 30 || !tt_mem_readable(pHeader, cbHeader)) return ASF_E_INVALIDHEADER_v;
 
-    typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    cf_t cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    wf_t wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
-    ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!cf || !wf || !ch) return E_FAIL;
-
-    HANDLE h = cf(filename, 0x40000000u /* GENERIC_WRITE */, 0,
-                  nullptr, 2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return E_FAIL;
-    DWORD total_written = 0;
-    BOOL ok = TRUE;
-    while (total_written < cbHeader) {
-        DWORD written = 0;
-        if (!wf(h, pHeader + total_written, cbHeader - total_written, &written, nullptr) || written == 0) {
-            ok = FALSE;
-            break;
-        }
-        total_written += written;
-    }
-    ch(h);
-    return (ok && total_written == cbHeader) ? S_OK : E_FAIL;
+    return tt_save_file(filename, pHeader, cbHeader, 0, true) ? E_FAIL : S_OK;
 }
 
 /* ASF Presentation / Send Timestamp Conversion Math (100ns QWORD <-> ms DWORD) */

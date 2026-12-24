@@ -810,9 +810,10 @@ static WINAPI HRESULT tt_iertutil_GetPortFromUrlScheme(DWORD scheme, DWORD *port
     case 1 /* URL_SCHEME_FTP */:    *port = 21;  return S_OK;
     case 2 /* URL_SCHEME_HTTP */:   *port = 80;  return S_OK;
     case 3 /* URL_SCHEME_GOPHER */: *port = 70;  return S_OK;
-    case 5 /* URL_SCHEME_NNTP */:   *port = 119; return S_OK;
-    case 6 /* URL_SCHEME_TELNET */: *port = 23;  return S_OK;
-    case 7 /* URL_SCHEME_WAIS */:   *port = 210; return S_OK;
+    case 5 /* URL_SCHEME_NEWS */:
+    case 6 /* URL_SCHEME_NNTP */:   *port = 119; return S_OK;
+    case 7 /* URL_SCHEME_TELNET */: *port = 23;  return S_OK;
+    case 8 /* URL_SCHEME_WAIS */:   *port = 210; return S_OK;
     case 11 /* URL_SCHEME_HTTPS */: *port = 443; return S_OK;
     default: return S_FALSE;
     }
