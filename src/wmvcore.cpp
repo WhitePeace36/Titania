@@ -26,6 +26,7 @@
 #include "util/close_error.h"
 #include "util/com_box.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/unwind_lock.h"
@@ -4512,6 +4513,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
     HeaderInfo header_{ this, &core_, true };
     bool live_ = false;
     bool writing_ = false;
+    bool starting_ = false;
     DWORD sync_tol_ = 3000;
     QWORD sample_count_ = 0, byte_count_ = 0, last_ts_ = 0;
     std::vector<InputSetting> input_settings_;
@@ -4532,7 +4534,6 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         WORD stream_num = 0;
         AVCodecContext *enc = nullptr;
         SwsContext *sws = nullptr;
-        AVFrame *enc_fr = nullptr;
         int w = 0, h = 0;
         AVPixelFormat in_pix = AV_PIX_FMT_NONE;
         bool flip = false;
@@ -4581,7 +4582,6 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
                 if (av.av_write_trailer(mux_fmt_) < 0) mux_io_state_.err = true;
             }
             for (auto &ms : mux_streams_) {
-                if (ms.enc_fr) av.av_frame_free(&ms.enc_fr);
                 if (ms.sws) av.sws_freeContext(ms.sws);
                 if (ms.enc) av.avcodec_free_context(&ms.enc);
             }
@@ -4639,9 +4639,11 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
                 VIDEOINFOHEADER_ vh{};
                 memcpy(&vh, mt.fmt.data(), sizeof(vh));
                 if (vh.bmiHeader.biWidth > 0 && vh.bmiHeader.biWidth <= 8192) w = vh.bmiHeader.biWidth;
-                if (vh.bmiHeader.biHeight != 0 && abs(vh.bmiHeader.biHeight) <= 8192) {
-                    ms.flip = vh.bmiHeader.biHeight > 0;
-                    h = abs(vh.bmiHeader.biHeight);
+                int64_t bh = vh.bmiHeader.biHeight;
+                int64_t abh = bh < 0 ? -bh : bh;
+                if (abh > 0 && abh <= 8192) {
+                    ms.flip = bh > 0;
+                    h = (int)abh;
                 }
                 comp = vh.bmiHeader.biCompression;
                 bpp = vh.bmiHeader.biBitCount;
@@ -4651,7 +4653,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
             st->codecpar->width = w;
             st->codecpar->height = h;
-            st->codecpar->bit_rate = bitrate ? bitrate : 500000;
+            st->codecpar->bit_rate = bitrate ? (int64_t)bitrate : 500000;
             if (comp == 0 || comp == 3) {
                 ms.in_pix = (bpp == 32) ? AV_PIX_FMT_BGRA : AV_PIX_FMT_BGR24;
                 const AVCodec *enc = av.avcodec_find_encoder(AV_CODEC_ID_MPEG4);
@@ -4671,14 +4673,11 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
                     av.avcodec_free_context(&ms.enc);
                     return E_FAIL;
                 }
-                ms.enc_fr = av.av_frame_alloc();
-                if (!ms.enc_fr) { av.avcodec_free_context(&ms.enc); return E_OUTOFMEMORY; }
-                ms.enc_fr->format = AV_PIX_FMT_YUV420P;
-                ms.enc_fr->width = w; ms.enc_fr->height = h;
-                if (av.av_frame_get_buffer(ms.enc_fr, 32) < 0) {
-                    av.av_frame_free(&ms.enc_fr); av.avcodec_free_context(&ms.enc); return E_OUTOFMEMORY;
-                }
                 ms.sws = av.sws_getContext(w, h, ms.in_pix, w, h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                if (!ms.sws) {
+                    av.avcodec_free_context(&ms.enc);
+                    return E_FAIL;
+                }
             } else {
                 st->codecpar->codec_tag = comp;
                 if (comp == 0x31564D57u) st->codecpar->codec_id = AV_CODEC_ID_WMV1;
@@ -4697,7 +4696,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             av.av_channel_layout_default(&st->codecpar->ch_layout, std::clamp<int>(wfx.nChannels, 1, 8));
             st->codecpar->bits_per_coded_sample = wfx.wBitsPerSample;
             st->codecpar->block_align = wfx.nBlockAlign;
-            st->codecpar->bit_rate = bitrate ? bitrate : wfx.nAvgBytesPerSec * 8;
+            st->codecpar->bit_rate = bitrate ? (int64_t)bitrate : (int64_t)wfx.nAvgBytesPerSec * 8;
         }
         mux_streams_.push_back(ms);
         return S_OK;
@@ -4715,15 +4714,23 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         if (idx >= mux_streams_.size()) idx = 0;
         MuxStream &ms = mux_streams_[idx];
         AVStream *st = mux_fmt_->streams[ms.av_idx];
-        if (ms.enc && ms.sws && ms.enc_fr) {
+        if (ms.enc && ms.sws) {
             int bpp = (ms.in_pix == AV_PIX_FMT_BGRA) ? 4 : 3;
             int stride = (ms.w * bpp + 3) & ~3;
-            if ((size_t)stride * (size_t)ms.h > (size_t)len) return E_INVALIDARG;
+            if ((uint64_t)stride * (uint64_t)ms.h > (uint64_t)len) return E_INVALIDARG;
+            AVFrame *fr = av.av_frame_alloc();
+            if (!fr) return E_OUTOFMEMORY;
+            fr->format = AV_PIX_FMT_YUV420P;
+            fr->width = ms.w;
+            fr->height = ms.h;
+            if (av.av_frame_get_buffer(fr, 32) < 0) { av.av_frame_free(&fr); return E_OUTOFMEMORY; }
             const uint8_t *src[4] = { ms.flip ? (data + (size_t)stride * (size_t)(ms.h - 1)) : data, nullptr, nullptr, nullptr };
             int slines[4] = { ms.flip ? -stride : stride, 0, 0, 0 };
-            av.sws_scale(ms.sws, src, slines, 0, ms.h, ms.enc_fr->data, ms.enc_fr->linesize);
-            ms.enc_fr->pts = (int64_t)(ts / 10000ULL);
-            if (av.avcodec_send_frame(ms.enc, ms.enc_fr) < 0) return E_FAIL;
+            av.sws_scale(ms.sws, src, slines, 0, ms.h, fr->data, fr->linesize);
+            fr->pts = (int64_t)(ts / 10000ULL);
+            int sret = av.avcodec_send_frame(ms.enc, fr);
+            av.av_frame_free(&fr);
+            if (sret < 0) return E_FAIL;
             AVPacket *pkt = av.av_packet_alloc();
             if (!pkt) return E_OUTOFMEMORY;
             HRESULT hr = S_OK;
@@ -4779,6 +4786,14 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
 #endif
     }
 
+    static bool safe_copy_media_type(const WM_MEDIA_TYPE_ &m, MediaType &out)
+    {
+        if (m.cbFormat > 1048576u) return false;
+        if (m.cbFormat && (!m.pbFormat || !tt_mem_readable(m.pbFormat, m.cbFormat))) return false;
+        out.set(m);
+        return true;
+    }
+
     static bool read_stream_media_type(IWMStreamConfig_ *sc, MediaType &out, DWORD *bitrate, WORD *snum)
     {
         if (!sc) return false;
@@ -4796,7 +4811,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             if (hr >= 0 && sz >= sizeof(WM_MEDIA_TYPE_) && sz <= 1048576u) {
                 std::vector<BYTE> raw(sz, 0);
                 { tt::AppCall app; hr = mp->GetMediaType((WM_MEDIA_TYPE_ *)raw.data(), &sz); }
-                if (hr >= 0) out.set(*(const WM_MEDIA_TYPE_ *)raw.data());
+                if (hr >= 0) safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.data(), out);
             }
             tt::com_release_safe(mp);
         }
@@ -5103,6 +5118,7 @@ public:
         DWORD cnt = 0;
         { tt::AppCall app; p->ptr->GetStreamCount(&cnt); }
         p->unpin();
+        cnt = std::min<DWORD>(cnt, 63u);
         if (idx >= cnt) return E_INVALIDARG;
         if (!props) return S_OK;
         if (!tt_probe_com_iface(props, 6, true)) return E_INVALIDARG;
@@ -5114,7 +5130,7 @@ public:
         { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)raw.data(), &sz); }
         if (hr < 0) return hr;
         MediaType mt;
-        mt.set(*(const WM_MEDIA_TYPE_ *)raw.data());
+        if (!safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.data(), mt)) return E_INVALIDARG;
         tt::ScopedLock l(core_.lock);
         if (input_types_.size() <= idx) input_types_.resize(idx + 1);
         input_types_[idx] = std::move(mt);
@@ -5145,12 +5161,14 @@ public:
         std::vector<MediaType> overrides;
         {
             tt::ScopedLock l(core_.lock);
-            if (writing_) return NS_E_INVALID_REQUEST;
+            if (writing_ || starting_) return NS_E_INVALID_REQUEST;
+            starting_ = true;
             out_path = output_path_;
             prof = profile_;
             if (prof) prof->pin();
             overrides = input_types_;
         }
+        auto cancel_start = [&] { tt::ScopedLock l(core_.lock); starting_ = false; };
         struct StreamDesc { MediaType mt; DWORD bitrate = 0; WORD snum = 0; };
         std::vector<StreamDesc> descs;
         if (prof) {
@@ -5175,56 +5193,61 @@ public:
         }
         if (!out_path.empty()) {
             char *upath = tt_mf_unix_url((const WCHAR *)out_path.c_str());
-            if (!upath) return E_INVALIDARG;
+            if (!upath) { cancel_start(); return E_INVALIDARG; }
             int fd = open(upath, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
             int saved = errno;
             free(upath);
-            if (fd < 0) return (HRESULT)(0x80070000u | tt_errno_to_win(saved));
+            if (fd < 0) { cancel_start(); return (HRESULT)(0x80070000u | tt_errno_to_win(saved)); }
 #ifdef TT_HAVE_FFMPEG
-            if (!tt_av_load()) { close(fd); return E_FAIL; }
-            tt::ScopedLock ml(mux_lock_);
-            free_mux_locked(false, nullptr);
-            mux_io_state_.fd = fd;
-            mux_io_state_.err = false;
-            if (av.avformat_alloc_output_context2(&mux_fmt_, nullptr, "asf", nullptr) < 0 || !mux_fmt_) {
-                mux_fmt_ = nullptr;
+            if (!tt_av_load()) { close(fd); cancel_start(); return E_FAIL; }
+            HRESULT mhr = S_OK;
+            {
+                tt::ScopedLock ml(mux_lock_);
                 free_mux_locked(false, nullptr);
-                return E_FAIL;
+                mux_io_state_.fd = fd;
+                mux_io_state_.err = false;
+                if (av.avformat_alloc_output_context2(&mux_fmt_, nullptr, "asf", nullptr) < 0 || !mux_fmt_) {
+                    mux_fmt_ = nullptr;
+                    free_mux_locked(false, nullptr);
+                    mhr = E_FAIL;
+                }
+                if (mhr == S_OK) {
+                    unsigned char *iobuf = (unsigned char *)av.av_malloc(65536);
+                    if (!iobuf) { free_mux_locked(false, nullptr); mhr = E_OUTOFMEMORY; }
+                    else {
+                        mux_io_ = av.avio_alloc_context(iobuf, 65536, 1, &mux_io_state_, nullptr,
+                                                        (decltype(AVIOContext::write_packet))mux_write_cb, mux_seek_cb);
+                        if (!mux_io_) { av.av_free(iobuf); free_mux_locked(false, nullptr); mhr = E_OUTOFMEMORY; }
+                    }
+                }
+                if (mhr == S_OK) {
+                    mux_fmt_->pb = mux_io_;
+                    mux_fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
+                    if (descs.empty()) {
+                        StreamDesc def{};
+                        def.mt.mt.majortype = MFMediaType_Audio;
+                        def.snum = 1;
+                        descs.push_back(std::move(def));
+                    }
+                    for (const auto &sd : descs) {
+                        HRESULT shr = add_mux_stream_locked(sd.mt, sd.bitrate, sd.snum);
+                        if (shr < 0) { free_mux_locked(false, nullptr); mhr = shr; break; }
+                    }
+                }
+                if (mhr == S_OK && (av.avformat_write_header(mux_fmt_, nullptr) < 0 || mux_io_state_.err)) {
+                    free_mux_locked(false, nullptr);
+                    mhr = E_FAIL;
+                }
             }
-            unsigned char *iobuf = (unsigned char *)av.av_malloc(65536);
-            if (!iobuf) { free_mux_locked(false, nullptr); return E_OUTOFMEMORY; }
-            mux_io_ = av.avio_alloc_context(iobuf, 65536, 1, &mux_io_state_, nullptr,
-                                            (decltype(AVIOContext::write_packet))mux_write_cb, mux_seek_cb);
-            if (!mux_io_) { av.av_free(iobuf); free_mux_locked(false, nullptr); return E_OUTOFMEMORY; }
-            mux_fmt_->pb = mux_io_;
-            mux_fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
-            if (descs.empty()) {
-                StreamDesc def{};
-                def.mt.mt.majortype = MFMediaType_Audio;
-                def.snum = 1;
-                descs.push_back(std::move(def));
-            }
-            for (const auto &sd : descs) {
-                HRESULT shr = add_mux_stream_locked(sd.mt, sd.bitrate, sd.snum);
-                if (shr < 0) { free_mux_locked(false, nullptr); return shr; }
-            }
-            if (av.avformat_write_header(mux_fmt_, nullptr) < 0 || mux_io_state_.err) {
-                free_mux_locked(false, nullptr);
-                return E_FAIL;
-            }
+            if (mhr < 0) { cancel_start(); return mhr; }
 #else
             close(fd);
+            cancel_start();
             return E_NOTIMPL;
 #endif
         }
         tt::ScopedLock l(core_.lock);
-        if (writing_) {
-#ifdef TT_HAVE_FFMPEG
-            tt::ScopedLock ml(mux_lock_);
-            free_mux_locked(false, nullptr);
-#endif
-            return NS_E_INVALID_REQUEST;
-        }
+        starting_ = false;
         writing_ = true;
         sample_count_ = byte_count_ = last_ts_ = 0;
         return S_OK;
@@ -5278,10 +5301,11 @@ public:
     HRESULT WINAPI Flush() override
     {
         tt::ScopedLock ml(mux_lock_);
-        if (mux_io_state_.fd >= 0) {
-            if (fdatasync(mux_io_state_.fd) < 0 && errno != EINVAL && errno != EROFS) return E_FAIL;
-        }
-        return S_OK;
+#ifdef TT_HAVE_FFMPEG
+        if (mux_fmt_ && av.av_interleaved_write_frame(mux_fmt_, nullptr) < 0) return E_FAIL;
+#endif
+        if (mux_io_state_.fd >= 0 && tt_fd_sync(mux_io_state_.fd, true) != 0) return E_FAIL;
+        return mux_io_state_.err ? E_FAIL : S_OK;
     }
 };
 

@@ -129,7 +129,8 @@ WINAPI HRESULT tt_mdm_IsDeviceRegisteredWithManagement(BOOL *is_reg, DWORD cch_u
     if (!is_reg) return E_INVALIDARG;
     if (!tt_mem_writable(is_reg, sizeof(*is_reg))) return E_POINTER;
     if (upn && cch_upn) {
-        if (!tt_mem_writable(upn, (size_t)cch_upn * sizeof(WCHAR))) return E_POINTER;
+        if (cch_upn > SIZE_MAX / sizeof(WCHAR) || !tt_mem_writable(upn, (size_t)cch_upn * sizeof(WCHAR)))
+            return E_POINTER;
         upn[0] = 0;
     }
     *is_reg = FALSE;
@@ -214,7 +215,7 @@ WINAPI BOOL tt_ds_FindW(HANDLE h, const WCHAR *inf, WORD, const WCHAR *, DWORD, 
 {
     if (!ds_valid(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!inf || !tt_safe_cwcsnlen(inf, 32767, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (out && cch && !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (out && cch && (cch > SIZE_MAX / sizeof(WCHAR) || !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return FALSE;
 }

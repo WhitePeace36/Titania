@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/dib.h"
 #include "util/unwind_lock.h"
 #include "util/guest_raise.h"
 #include "winmm_int.h"
@@ -366,8 +367,8 @@ void draw_video_to_dc(HDC hdc, HWND hwnd, const std::shared_ptr<VideoSurface> &s
     if (dh <= 0) dh = fh;
     int sx = src.left >= 0 && src.left < fw ? src.left : 0;
     int sy = src.top >= 0 && src.top < fh ? src.top : 0;
-    int sw = src.right > 0 && sx + src.right <= fw ? src.right : (fw - sx);
-    int sh = src.bottom > 0 && sy + src.bottom <= fh ? src.bottom : (fh - sy);
+    int sw = src.right > 0 && src.right <= fw - sx ? src.right : (fw - sx);
+    int sh = src.bottom > 0 && src.bottom <= fh - sy ? src.bottom : (fh - sy);
     BITMAPINFOHEADER_ bih{};
     bih.biSize = sizeof(bih);
     bih.biWidth = fw;
@@ -484,7 +485,10 @@ struct VideoDec {
                 si = (int)i; w = cp->width; h = cp->height; break;
             }
         }
-        if (si < 0) return false;
+        if (si < 0 || w > 8192 || h > 8192) return false;
+        uint64_t stride = 0, frame_bytes = 0;
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, 64u * 1024u * 1024u) || frame_bytes == 0)
+            return false;
         AVCodecParameters *cp = fc->streams[si]->codecpar;
         if (tt_av_raw_format(cp) != AV_PIX_FMT_NONE) {
             raw_avi = true;
@@ -503,7 +507,7 @@ struct VideoDec {
             surf->w = w; surf->h = h;
             surf->src_rc = { 0, 0, w, h };
             surf->dest_rc = { 0, 0, w, h };
-            surf->bgra.assign((size_t)w * (size_t)h * 4u, 0);
+            surf->bgra.assign((size_t)frame_bytes, 0);
         }
         decode_at(0.0);
         return true;
@@ -511,7 +515,10 @@ struct VideoDec {
 
     void store_frame(AVFrame *f)
     {
-        if (!f || f->width <= 0 || f->height <= 0 || f->format < 0) return;
+        if (!f || f->width <= 0 || f->height <= 0 || f->width > 8192 || f->height > 8192 || f->format < 0) return;
+        uint64_t stride = 0, frame_bytes = 0;
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, 64u * 1024u * 1024u) || frame_bytes == 0)
+            return;
         if (!sws || sws_w != f->width || sws_h != f->height || sws_fmt != f->format) {
             if (sws) av.sws_freeContext(sws);
             sws = av.sws_getContext(f->width, f->height, (AVPixelFormat)f->format,
@@ -519,9 +526,9 @@ struct VideoDec {
             sws_w = f->width; sws_h = f->height; sws_fmt = f->format;
         }
         if (!sws) return;
-        std::vector<uint8_t> tmp((size_t)w * (size_t)h * 4u);
+        std::vector<uint8_t> tmp((size_t)frame_bytes);
         uint8_t *dst[4] = { tmp.data(), nullptr, nullptr, nullptr };
-        int dlines[4] = { w * 4, 0, 0, 0 };
+        int dlines[4] = { (int)stride, 0, 0, 0 };
         av.sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dlines);
         tt::ScopedLock l(surf->mu);
         surf->bgra.swap(tmp);
@@ -1548,6 +1555,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 if (cx.lk) pthread_mutex_unlock(cx.lk);
                 blit_video_hwnd(target, surf);
                 if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
             }
         }
 #endif
@@ -1783,6 +1792,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 }
                 if (target) blit_video_hwnd(target, surf);
                 if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
             }
 #endif
             break;
@@ -1801,6 +1812,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                     if (cx.lk) pthread_mutex_unlock(cx.lk);
                     blit_video_hwnd(target, surf);
                     if (cx.lk) pthread_mutex_lock(cx.lk);
+                    d = by_id(id);
+                    if (!d) return MCIERR_INVALID_DEVICE_ID;
                 }
             }
 #endif
@@ -1835,7 +1848,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 d = by_id(id);
                 if (!d) return MCIERR_INVALID_DEVICE_ID;
                 if (target != d->ext_hwnd) {
-                    HWND old_child = d->child_hwnd; d->child_hwnd = nullptr;
+                    HWND old_child = nullptr;
+                    { tt::ScopedLock l(d->lock); old_child = d->child_hwnd; d->child_hwnd = nullptr; }
                     HWND def_vh = d->video_hwnd;
                     int vw = d->video_w, vh_px = d->video_h;
                     static const WCHAR kEmpty[] = { 0 };
@@ -1979,6 +1993,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                     if (cx.lk) pthread_mutex_unlock(cx.lk);
                     blit_video_hwnd(target, surf);
                     if (cx.lk) pthread_mutex_lock(cx.lk);
+                    d = by_id(id);
+                    if (!d) return MCIERR_INVALID_DEVICE_ID;
                 }
             }
 #endif

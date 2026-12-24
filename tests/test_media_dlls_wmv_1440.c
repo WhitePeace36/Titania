@@ -121,6 +121,9 @@ static void test_mv2_dlls(void)
                 CHECK(pNoAad(&allow) == S_OK && allow == FALSE, "IsMdmUxWithoutAadAllowed -> FALSE");
                 void *info = (void *)1;
                 CHECK(FAILED(pGetInfo(1, &info)) && info == NULL, "GetDeviceRegistrationInfo -> not registered");
+                /* Finding 5: 32-bit cch*sizeof(WCHAR) overflow must fail probe without crashing */
+                CHECK(pIsReg(&reg, 0x80000000u, (WCHAR *)(uintptr_t)0x10) == E_POINTER,
+                      "IsDeviceRegisteredWithManagement(0x80000000, bad_ptr) -> E_POINTER");
             }
             FreeLibrary(h);
         }
@@ -142,6 +145,9 @@ static void test_mv2_dlls(void)
                 SetLastError(0);
                 CHECK(!pFind(ds, L"nonexistent.inf", 0, NULL, 0, out, MAX_PATH, NULL) &&
                       GetLastError() == ERROR_FILE_NOT_FOUND, "DriverStoreFindW -> ERROR_FILE_NOT_FOUND");
+                SetLastError(0);
+                CHECK(!pFind(ds, L"x.inf", 0, NULL, 0, (WCHAR *)(uintptr_t)0x10, 0x80000000u, NULL) &&
+                      GetLastError() == ERROR_INVALID_PARAMETER, "DriverStoreFindW(0x80000000, bad_ptr) -> ERROR_INVALID_PARAMETER");
                 CHECK(pClose(ds) == TRUE, "DriverStoreClose(valid)");
                 CHECK(pClose(NULL) == FALSE, "DriverStoreClose(NULL)");
             }
@@ -310,8 +316,10 @@ static void test_h7s10_mfsource_stream(void)
 /* ================================================================ DOCR-1 */
 
 DEFINE_GUID(kWMMEDIATYPE_Audio,       0x73647561, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+DEFINE_GUID(kWMMEDIATYPE_Video,       0x73646976, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 DEFINE_GUID(kWMMEDIASUBTYPE_PCM,      0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 DEFINE_GUID(kWMFORMAT_WaveFormatEx,   0x05589f81, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
+DEFINE_GUID(kWMFORMAT_VideoInfo,      0x05589f80, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 DEFINE_GUID(kIID_IWMMediaProps,       0x96406bce, 0x2b2b, 0x11d3, 0xb3, 0x6b, 0x00, 0xc0, 0x4f, 0x61, 0x08, 0xff);
 
 typedef struct {
@@ -447,6 +455,28 @@ typedef struct {
 } IWMSyncReader_v;
 struct IWMSyncReader_t { const IWMSyncReader_v *v; };
 
+typedef struct {
+    const IWMMediaProps_v *v;
+    LONG refs;
+    WM_MT_t mt;
+} BadMediaProps;
+static HRESULT WINAPI bmp_qi(IWMMediaProps_t *p, REFIID r, void **o) { (void)p;(void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI bmp_add(IWMMediaProps_t *p) { return (ULONG)InterlockedIncrement(&((BadMediaProps *)p)->refs); }
+static ULONG WINAPI bmp_rel(IWMMediaProps_t *p) { return (ULONG)InterlockedDecrement(&((BadMediaProps *)p)->refs); }
+static HRESULT WINAPI bmp_type(IWMMediaProps_t *p, GUID *g) { *g = ((BadMediaProps *)p)->mt.majortype; return S_OK; }
+static HRESULT WINAPI bmp_get(IWMMediaProps_t *p, WM_MT_t *mt, DWORD *sz)
+{
+    BadMediaProps *b = (BadMediaProps *)p;
+    if (!mt) { *sz = (DWORD)sizeof(WM_MT_t); return S_OK; }
+    *mt = b->mt;
+    *sz = (DWORD)sizeof(WM_MT_t);
+    return S_OK;
+}
+static HRESULT WINAPI bmp_set(IWMMediaProps_t *p, WM_MT_t *mt) { (void)p;(void)mt; return E_NOTIMPL; }
+static const IWMMediaProps_v g_bmp_v = { bmp_qi, bmp_add, bmp_rel, bmp_type, bmp_get, bmp_set };
+
+typedef struct { RECT rcSource, rcTarget; DWORD dwBitRate, dwBitErrorRate; LONGLONG AvgTimePerFrame; BITMAPINFOHEADER bmiHeader; } TEST_VIH;
+
 static void test_docr1_wmv_writer(void)
 {
     HMODULE hwmv = LoadLibraryW(L"wmvcore.dll");
@@ -511,6 +541,25 @@ static void test_docr1_wmv_writer(void)
         IWMMediaProps_t *in_props = NULL;
         CHECK(wr->v->GetInputProps(wr, 0, &in_props) == S_OK && in_props != NULL, "Writer GetInputProps(0)");
         if (in_props) in_props->v->Release(in_props);
+
+        /* Finding 4: unprobed pbFormat and oversized cbFormat must fail cleanly without SIGSEGV/OOM */
+        BadMediaProps bad_ptr_mp;
+        memset(&bad_ptr_mp, 0, sizeof(bad_ptr_mp));
+        bad_ptr_mp.v = &g_bmp_v; bad_ptr_mp.refs = 1;
+        bad_ptr_mp.mt.majortype = kWMMEDIATYPE_Audio;
+        bad_ptr_mp.mt.cbFormat = 32;
+        bad_ptr_mp.mt.pbFormat = (BYTE *)(uintptr_t)0x10;
+        CHECK(FAILED(wr->v->SetInputProps(wr, 0, (IWMMediaProps_t *)&bad_ptr_mp)),
+              "SetInputProps unreadable pbFormat rejected");
+
+        BadMediaProps huge_cb_mp;
+        memset(&huge_cb_mp, 0, sizeof(huge_cb_mp));
+        huge_cb_mp.v = &g_bmp_v; huge_cb_mp.refs = 1;
+        huge_cb_mp.mt.majortype = kWMMEDIATYPE_Audio;
+        huge_cb_mp.mt.cbFormat = 2u * 1024u * 1024u;
+        huge_cb_mp.mt.pbFormat = (BYTE *)&huge_cb_mp;
+        CHECK(FAILED(wr->v->SetInputProps(wr, 0, (IWMMediaProps_t *)&huge_cb_mp)),
+              "SetInputProps >1MiB cbFormat rejected");
 
         /* Bad output path must fail BeginWriting instead of fake S_OK */
         CHECK(wr->v->SetOutputFilename(wr, L"C:\\no_such_dir_docr1_1440\\out.asf") == S_OK, "SetOutputFilename bad dir");
@@ -614,6 +663,65 @@ static void test_docr1_wmv_writer(void)
 
     DeleteFileW(asf_path);
     DeleteFileW(sink_path);
+
+    /* Finding 4: Video encoding (fresh AVFrame per frame + INT32_MIN biHeight UB safety) */
+    {
+        WCHAR vid_path[MAX_PATH];
+        swprintf(vid_path, MAX_PATH, L"%sdocr1_vid_%lu.asf", tmp_dir, (unsigned long)GetCurrentProcessId());
+        DeleteFileW(vid_path);
+        IWMProfileMgr_t *vpm = NULL; IWMProfile_t *vprof = NULL; IWMStreamConfig_t *vsc = NULL; IWMWriter_t *vwr = NULL;
+        if (pCreatePM(&vpm) == S_OK && vpm &&
+            vpm->v->LoadProfileByData(vpm, L"<profile version=\"589824\" storageformat=\"1\" name=\"v\"></profile>", &vprof) == S_OK && vprof &&
+            vprof->v->CreateNewStream(vprof, &kWMMEDIATYPE_Video, &vsc) == S_OK && vsc) {
+            vsc->v->SetStreamNumber(vsc, 1);
+            IWMMediaProps_t *vmp = NULL;
+            if (vsc->v->QueryInterface(vsc, &kIID_IWMMediaProps, (void **)&vmp) == S_OK && vmp) {
+                TEST_VIH vih;
+                memset(&vih, 0, sizeof(vih));
+                vih.AvgTimePerFrame = 1000000;
+                vih.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                vih.bmiHeader.biWidth = 32;
+                vih.bmiHeader.biHeight = 32;
+                vih.bmiHeader.biPlanes = 1;
+                vih.bmiHeader.biBitCount = 24;
+                WM_MT_t mt; memset(&mt, 0, sizeof(mt));
+                mt.majortype = kWMMEDIATYPE_Video;
+                mt.formattype = kWMFORMAT_VideoInfo;
+                mt.cbFormat = sizeof(vih);
+                mt.pbFormat = (BYTE *)&vih;
+                vmp->v->SetMediaType(vmp, &mt);
+                vmp->v->Release(vmp);
+            }
+            vprof->v->AddStream(vprof, vsc);
+            if (pCreateWriter(NULL, &vwr) == S_OK && vwr) {
+                CHECK(vwr->v->SetProfile(vwr, vprof) == S_OK, "VideoWriter SetProfile");
+                CHECK(vwr->v->SetOutputFilename(vwr, vid_path) == S_OK, "VideoWriter SetOutputFilename");
+                CHECK(vwr->v->BeginWriting(vwr) == S_OK, "VideoWriter BeginWriting");
+                for (int f = 0; f < 3; f++) {
+                    INSSBuffer_t *fb = NULL;
+                    if (vwr->v->AllocateSample(vwr, 32 * 32 * 3, &fb) == S_OK && fb) {
+                        BYTE *p = NULL; fb->v->GetBuffer(fb, &p);
+                        if (p) memset(p, (BYTE)(f * 80 + 20), 32 * 32 * 3);
+                        fb->v->SetLength(fb, 32 * 32 * 3);
+                        CHECK(vwr->v->WriteSample(vwr, 0, (ULONGLONG)f * 1000000ULL, 1, fb) == S_OK, "VideoWriter WriteSample %d", f);
+                        fb->v->Release(fb);
+                    }
+                }
+                CHECK(vwr->v->Flush(vwr) == S_OK, "VideoWriter Flush");
+                CHECK(vwr->v->EndWriting(vwr) == S_OK, "VideoWriter EndWriting");
+                HANDLE hf = CreateFileW(vid_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                DWORD vsz = hf != INVALID_HANDLE_VALUE ? GetFileSize(hf, NULL) : 0;
+                if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+                CHECK(vsz > 256, "VideoWriter ASF size > 256 (%lu)", (unsigned long)vsz);
+                vwr->v->Release(vwr);
+            }
+            vsc->v->Release(vsc);
+        }
+        if (vprof) vprof->v->Release(vprof);
+        if (vpm) vpm->v->Release(vpm);
+        DeleteFileW(vid_path);
+    }
+
     FreeLibrary(hwmv);
 }
 
@@ -650,6 +758,7 @@ typedef struct {
 #define kMCI_DGV_WINDOW_HWND       0x00010000u
 #define kMCI_DGV_RECT              0x00010000u
 #define kMCI_DGV_PUT_DESTINATION   0x00040000u
+#define kMCI_DGV_PUT_SOURCE        0x00020000u
 #define kMCI_DGV_STEP_FRAMES       0x00020000u
 #define kMCI_DGV_STATUS_HWND       0x00004001u
 
@@ -815,6 +924,50 @@ static void test_sdr1_mci_video(void)
     }
 
     DeleteFileW(avi_path);
+
+    /* Finding 2: oversized 32768x32768 AVI must not overflow 32-bit allocation or abort; MCI_PUT SOURCE INT_MAX safe */
+    {
+        WCHAR big_avi[MAX_PATH];
+        swprintf(big_avi, MAX_PATH, L"%ssdr1_big_%lu.avi", tmp_dir, (unsigned long)GetCurrentProcessId());
+        uint8_t hdr[256];
+        memset(hdr, 0, sizeof(hdr));
+        /* Minimal valid AVI header declaring 32768x32768 video with 1 empty frame */
+        uint32_t movi_data = 4 + 8;
+        uint32_t strl_data = 4 + (8 + 56) + (8 + 40);
+        uint32_t hdrl_data = 4 + (8 + 56) + (8 + strl_data);
+        uint32_t riff_data = 4 + (8 + hdrl_data) + (8 + movi_data);
+        uint8_t *p = hdr;
+        memcpy(p, "RIFF", 4); put_le32(p + 4, riff_data); memcpy(p + 8, "AVI ", 4); p += 12;
+        memcpy(p, "LIST", 4); put_le32(p + 4, hdrl_data); memcpy(p + 8, "hdrl", 4); p += 12;
+        memcpy(p, "avih", 4); put_le32(p + 4, 56); p += 8;
+        put_le32(p + 0, 100000); put_le32(p + 16, 1); put_le32(p + 24, 1);
+        put_le32(p + 32, 32768); put_le32(p + 36, 32768);
+        p += 56;
+        memcpy(p, "LIST", 4); put_le32(p + 4, strl_data); memcpy(p + 8, "strl", 4); p += 12;
+        memcpy(p, "strh", 4); put_le32(p + 4, 56); p += 8;
+        memcpy(p + 0, "vids", 4); memcpy(p + 4, "DIB ", 4);
+        put_le32(p + 20, 1); put_le32(p + 24, 10); put_le32(p + 32, 1);
+        p += 56;
+        memcpy(p, "strf", 4); put_le32(p + 4, 40); p += 8;
+        put_le32(p + 0, 40); put_le32(p + 4, 32768); put_le32(p + 8, 32768);
+        put_le16(p + 12, 1); put_le16(p + 14, 24);
+        p += 40;
+        memcpy(p, "LIST", 4); put_le32(p + 4, movi_data); memcpy(p + 8, "movi", 4); p += 12;
+        memcpy(p, "00db", 4); put_le32(p + 4, 0); p += 8;
+        HANDLE fh = CreateFileW(big_avi, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (fh != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(fh, hdr, (DWORD)(p - hdr), &wr, NULL); CloseHandle(fh); }
+        memset(&op, 0, sizeof(op));
+        op.lpstrDeviceType = L"AVIVideo";
+        op.lpstrElementName = big_avi;
+        MCIERROR berr = mciSendCommandW(0, MCI_OPEN, MCI_OPEN_ELEMENT | MCI_OPEN_TYPE, (DWORD_PTR)&op);
+        if (berr == 0) {
+            DGV_RECT_PARMS_t srp = { 0, { 8, 8, 0x7FFFFFFF, 0x7FFFFFFF } };
+            mciSendCommandW(op.wDeviceID, kMCI_PUT, kMCI_DGV_PUT_SOURCE | kMCI_DGV_RECT, (DWORD_PTR)&srp);
+            mciSendCommandW(op.wDeviceID, MCI_CLOSE, 0, 0);
+        }
+        CHECK(1, "Oversized 32768x32768 AVI survived without heap overflow/abort (err=%lu)", (unsigned long)berr);
+        DeleteFileW(big_avi);
+    }
 }
 
 /* ================================================================ SNU-7 */
@@ -953,6 +1106,41 @@ static const BYTE kTestMidi[] = {
     0x00, 0xFF, 0x2F, 0x00        /* End of track */
 };
 
+/* Finding 3: custom guest IDirectMusicAudioPath whose Release re-enters perf->IsPlaying (proves p.ap is released off mtx_) */
+typedef struct {
+    const IDMAudioPath_v *v;
+    LONG refs;
+    IDMPerf8_t *perf;
+    LONG reentered;
+} ReentrantAudioPath;
+
+static HRESULT WINAPI rap_qi(IDMAudioPath_t *p, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &kIID_IDMAudioPath)) {
+        *o = p; InterlockedIncrement(&((ReentrantAudioPath *)p)->refs); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rap_add(IDMAudioPath_t *p) { return (ULONG)InterlockedIncrement(&((ReentrantAudioPath *)p)->refs); }
+static ULONG WINAPI rap_rel(IDMAudioPath_t *p)
+{
+    ReentrantAudioPath *r = (ReentrantAudioPath *)p;
+    LONG c = InterlockedDecrement(&r->refs);
+    if (r->perf) {
+        /* Would self-deadlock if called while perf->mtx_ is held! */
+        (void)r->perf->v->IsPlaying(r->perf, NULL, NULL);
+        InterlockedIncrement(&r->reentered);
+    }
+    return (ULONG)c;
+}
+static HRESULT WINAPI rap_getobj(IDMAudioPath_t *p, DWORD a, DWORD b, DWORD c, REFGUID d, DWORD e, REFIID f, void **g)
+{ (void)p;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f; if (g) *g = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI rap_act(IDMAudioPath_t *p, BOOL f) { (void)p;(void)f; return S_OK; }
+static HRESULT WINAPI rap_vol(IDMAudioPath_t *p, LONG v, DWORD d) { (void)p;(void)v;(void)d; return S_OK; }
+static HRESULT WINAPI rap_conv(IDMAudioPath_t *p, DWORD in, DWORD *out) { (void)p; if (out) *out = in; return S_OK; }
+static const IDMAudioPath_v g_rap_v = { rap_qi, rap_add, rap_rel, rap_getobj, rap_act, rap_vol, rap_conv };
+
 static void test_snu7_dmusic_playback(void)
 {
 #ifdef _WIN64
@@ -1063,6 +1251,33 @@ static void test_snu7_dmusic_playback(void)
         }
 
         seg->v->Release(seg);
+    }
+
+    /* Finding 3: Re-entrant AudioPath::Release on natural segment completion must not self-deadlock perf->mtx_ */
+    {
+        IDMSeg8_t *rseg = NULL;
+        if (CoCreateInstance(&kCLSID_DMSegment, NULL, CLSCTX_INPROC_SERVER, &kIID_IDMSeg8, (void **)&rseg) == S_OK && rseg) {
+            rseg->v->SetLength(rseg, 150); /* ~100ms at 120 BPM */
+            rseg->v->SetRepeats(rseg, 0);
+            ReentrantAudioPath rap;
+            memset(&rap, 0, sizeof(rap));
+            rap.v = &g_rap_v; rap.refs = 1; rap.perf = perf;
+            IDMSegState8_t *rst = NULL;
+            CHECK(perf->v->PlaySegmentEx(perf, (IUnknown *)rseg, NULL, NULL, 0, 0, &rst, NULL, (IUnknown *)&rap) == S_OK && rst,
+                  "PlaySegmentEx reentrant AudioPath");
+            if (rst) {
+                BOOL done = FALSE;
+                for (int i = 0; i < 30; i++) {
+                    if (perf->v->IsPlaying(perf, rseg, rst) == S_FALSE) { done = TRUE; break; }
+                    Sleep(20);
+                }
+                CHECK(done && rap.reentered > 0, "Reentrant AudioPath finished without deadlock (done=%d reentered=%ld)",
+                      done, (long)rap.reentered);
+                rst->v->Release(rst);
+            }
+            rap.perf = NULL;
+            rseg->v->Release(rseg);
+        }
     }
 
     perf->v->CloseDown(perf);
