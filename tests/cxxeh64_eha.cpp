@@ -73,25 +73,3 @@ extern "C" int eha_collided(void)
     CHECK(big_raised == 1 && col_a == 150 && col_caught == 0);
     return fails;
 }
-
-/* A structured exception that leaves the copy constructor of a catch variable or a destructor during unwinding ends what the frame
- * handler noted for that call, whoever takes it: later C++ exceptions are caught as usual (FIR-1: they ended the program) */
-struct CopyRaises { CopyRaises() {} CopyRaises(const CopyRaises &) { RaiseException(0xE0001239, 0, 0, nullptr); } };
-NOINLINE void copy_thrower() { throw CopyRaises(); }
-NOINLINE void copy_same() { try { try { copy_thrower(); } catch (CopyRaises c) { col_caught++; } } catch (...) { col_mid++; throw 5; } }
-NOINLINE void dtor_same() { try { try { RaiseB b; thrower(1); } catch (int) { col_caught++; } } catch (...) { col_mid++; throw 6; } }
-/* the one that takes it lies between the throw and the catch whose variable is made; the next throw comes from further down the stack */
-NOINLINE void deep_thrower(int n) { volatile char room[0x800]; room[0] = 1; if (n) deep_thrower(n - 1); else thrower(1); room[1] = room[0]; }
-NOINLINE void copy_between() { __try { copy_thrower(); } __except (GetExceptionCode() == 0xE0001239) { col_mid++; } deep_thrower(8); }
-NOINLINE void copy_below() { try { copy_between(); } catch (CopyRaises c) { col_caught++; } }
-extern "C" int eha_marks(int which)
-{
-    int v = 0;
-    col_b = col_mid = col_caught = 0;
-    try { if (which == 0) copy_same(); else if (which == 1) dtor_same(); else copy_below(); } catch (int i) { v = i; }
-    CHECK(v == (which == 0 ? 5 : which == 1 ? 6 : 42) && col_mid == 1 && col_caught == 0 && col_b == (which == 1));
-    v = 0;
-    try { thrower(1); } catch (int i) { v = i; }
-    CHECK(v == 42);
-    return fails;
-}

@@ -571,10 +571,13 @@ static WINAPI BOOL tt_IsThreadAFiber(void)
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
-    /* bug, EHR-1: the commit size was taken for the reserve, and the program's own reserve was never looked at.
-     * shortcut: a reserve below 256 KB becomes 1 MB, until EHR-2 is answered */
+    /* (bug, EHR-1: the commit size was taken for the reserve, and the program's own reserve was never looked at) */
     size_t size = reserve, first = commit;
-    if (!tt_stack_sizes(&size, &first, reserve >= (256u << 10) ? 0 : 1u << 20, 0) || size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (tt_program_stack_now(&size, &first)) { tt_set_last_error(193); return NULL; }   /* ERROR_BAD_EXE_FORMAT */
+    /* shortcut: below 256 KB it is 1 MB, not the size asked for (EHR-2), until a fiber's stack has the room for the host's code that a
+     * thread's has (stack_room.h): D3D11CreateDevice needs more than 64 KB and the overflow was the program's */
+    if (size < (256u << 10)) size = 1u << 20;
+    if (!tt_stack_sizes(&size, &first, 0x1000) || size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the guard on top of what the program asked for */
     uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }

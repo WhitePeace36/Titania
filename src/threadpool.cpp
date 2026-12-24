@@ -555,7 +555,7 @@ void start_workers(tp_pool *p, int n)
 {
     keep_last_error kle;
     pthread_mutex_lock(&p->lock);
-    SIZE_T stack = p->stack_reserve > p->stack_commit ? p->stack_reserve : p->stack_commit;
+    const SIZE_T reserve = p->stack_reserve, commit = p->stack_commit;   /* (0, the default pool: as the program was loaded) */
     pthread_mutex_unlock(&p->lock);
     typedef DWORD (WINAPI *start_fn)(void *);
     start_fn entry = (start_fn)tt_ntdll_tpp_worker_thread();
@@ -563,7 +563,7 @@ void start_workers(tp_pool *p, int n)
         /* (not CreateThread, which calls ntdll!NtCreateThreadEx and with it a program's hook: a completion in a no-suspend
          * region comes here. On Windows the kernel starts these threads, no hook sees them) */
         DWORD err;
-        HANDLE h = tt_thread_create_internal(stack, entry ? entry : worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
+        HANDLE h = tt_thread_create_ex(commit, reserve, 0, entry ? entry : worker_main, p, reserve ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
         if (h) tt_handle_close(h);
         else {
             int left = n - i;
@@ -2086,9 +2086,11 @@ static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION f
 static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
 {
     if (reserved) { raise_invalid_parameter(); tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* TpAllocPool raises */
+    SIZE_T reserve = 0, commit = 0;
+    if (tt_program_stack_now(&reserve, &commit)) { tt_set_last_error(193); return nullptr; }   /* ERROR_BAD_EXE_FORMAT */
     tp_pool *p = new (std::nothrow) tp_pool();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    p->stack_reserve = tt_program_stack_reserve; p->stack_commit = tt_program_stack_commit;   /* a new pool's workers get the program's stack sizes, as threads do */
+    p->stack_reserve = reserve; p->stack_commit = commit;   /* a new pool's workers get the program's stack sizes, as threads do */
     pthread_mutex_lock(&pools_lock);
     if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
     if (!live_pools) { pthread_mutex_unlock(&pools_lock); delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }

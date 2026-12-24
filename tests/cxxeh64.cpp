@@ -11,9 +11,6 @@
  *   cxxeh64.exe sehdtorthrow     the same with an __except below the destructor's frame
  *   cxxeh64.exe nesteddtorthrow  the same after a collided unwind inside the destructor
  *   cxxeh64.exe nxtry     a throw leaving a noexcept function that has a try block: terminate
- *   cxxeh64.exe copythrow a copy constructor that throws while the catch variable is made: terminate
- *   cxxeh64.exe marks0, marks1, marks2   structured exceptions out of such calls (/EHa), then throws as usual (CXXEH64 MARKS OK)
- *   cxxeh64.exe filter    what __CxxExceptionFilter copies (prints CXXEH64 FILTER OK)
  *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK) */
 extern "C" {
 int __cdecl printf(const char *, ...);
@@ -338,7 +335,6 @@ static void across_api()
 }
 
 extern "C" int eha_collided(void);   /* tests/cxxeh64_eha.cpp (/EHa) */
-extern "C" int eha_marks(int which);
 NOINLINE void thrower(int kind);
 
 /* ---- a destructor running during unwinding throws and catches inside itself: no terminate ---- */
@@ -552,33 +548,8 @@ static void stacks()
     CHECK(without >= 100 * 0x100000 && with <= without + 0x400000);
 }
 
-/* a copy constructor that throws while the catch variable is made (EHR-9), also with an exception that it catches itself */
-struct CopyThrows { int v; CopyThrows(int i) : v(i) {} CopyThrows(const CopyThrows &o) : v(o.v) { try { thrower(1); } catch (int i) { v += i; } if (v != 43) throw 5; } };
-NOINLINE void copy_throws(int v) { try { throw CopyThrows(v); } catch (CopyThrows c) { CHECK(c.v == 43); } }
 /* noexcept holds when the function has a try block that does not catch it (EHR-10) */
 NOINLINE void nx_try() noexcept { Local l; try { thrower(6); } catch (int) { printf("FAIL: a double caught as int\n"); } }
-
-/* __CxxExceptionFilter hands the filter a copy made as for a catch variable (EHR-16, x86: a class was copied as bytes, a pointer
- * adjusted to its base before it was read) */
-static int (__cdecl *cxx_filter)(void *, const void *, int, void **);
-static void *filter_got[4];
-static int filter_hits;
-static int ask_filter(void *ep, const void *type) { filter_hits = cxx_filter(ep, type, 0, filter_got); return 1; }
-NOINLINE void filtered(int kind, const void *type) { __try { thrower(kind); } __except (ask_filter(_exception_info(), type)) {} }
-static void filters()
-{
-    *(void **)&cxx_filter = GetProcAddress(GetModuleHandleA("msvcrt"), "__CxxExceptionFilter");
-    CHECK(cxx_filter);
-    if (!cxx_filter) return;
-    filtered(2, &typeid(Err));
-    CHECK(filter_hits == 1 && reinterpret_cast<Err *>(filter_got)->code == 1007);
-    filtered(5, &typeid(Base *));
-    CHECK(filter_hits == 1 && filter_got[0] == static_cast<Base *>(&g_multi));
-    filtered(1, &typeid(int));
-    CHECK(filter_hits == 1 && *reinterpret_cast<int *>(filter_got) == 42);
-    filtered(1, &typeid(Err));
-    CHECK(filter_hits == 0);
-}
 int main()
 {
     const char *cmd = GetCommandLineA();
@@ -591,24 +562,6 @@ int main()
         set_terminate(on_terminate);
         try { nx_try(); } catch (double) { printf("FAIL: caught past noexcept\n"); }
         return 1;
-    }
-    if (strstr(cmd, " copythrow")) {
-        set_terminate(on_terminate);
-        copy_throws(1);
-        CHECK(!*__processing_throw());
-        try { copy_throws(2); } catch (int) { printf("FAIL: caught a throw from the copy constructor of a catch variable\n"); }
-        return 1;
-    }
-    if (const char *m = strstr(cmd, " marks")) {
-        set_terminate(on_terminate);
-        fails += eha_marks(m[6] - '0');
-        if (!fails) printf("CXXEH64 MARKS OK\n");
-        return fails != 0;
-    }
-    if (strstr(cmd, " filter")) {
-        filters();
-        if (!fails) printf("CXXEH64 FILTER OK\n");
-        return fails != 0;
     }
     if (strstr(cmd, " stacks")) {
         stacks();

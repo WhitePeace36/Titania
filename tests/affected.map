@@ -10220,13 +10220,13 @@ src/seh.cpp                    ^test_fiber_switch_1440\b
 src/seh32.cpp                  ^test_fiber_switch_1440\b
 src/cxx_eh64.cpp               ^test_fiber_switch_1440\b
 src/actctx.cpp                 ^test_fiber_switch_1440 \(
-# EHR-1, 3, 4, 9, 10, 16, UNL-7: the sizes of stacks, C++ exceptions on more than one stack
+# EHR-1, 3, 4, 10, UNL-7, WWS2-3: the sizes of stacks, C++ exceptions on more than one stack
 tests/test_fiber_stack_1440.c  ^test_fiber_stack_1440\b
 src/fiber.cpp                  ^(test_fiber_stack_1440|cxxeh64)\b
 src/util/stack_sizes.h         ^(test_fiber_stack_1440|test_stack_layout_1440|test_conf_b_1440 stack)\b
 src/util/same_stack.h          ^cxxeh64\b
 src/process.cpp                ^test_fiber_stack_1440\b
-src/threadpool.cpp             ^test_fiber_stack_1440 (closed|zeroed)\b
+src/threadpool.cpp             ^test_fiber_stack_1440 header\b
 tests/cxxeh64.cpp              ^cxxeh64\b
 src/xembed.cpp                               ^test_embedded_windows_1440\b
 src/xwindow.cpp                              ^test_embedded_windows_1440\b

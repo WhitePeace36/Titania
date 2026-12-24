@@ -2,11 +2,16 @@
 #include "pe_view.h"
 #include <stddef.h>
 
-/* The sizes of a program's stacks: of its threads, its pools' workers and its fibers. */
+/* The sizes of a program's stacks: of its threads, its pools' workers and its fibers (recorded: sweep252, 364 and 365). */
 
-/* What the program's header said when it was loaded (tt_main_stack_start, process.cpp), for whoever is asked for no size. Never the
- * header in memory: a protection closes or wipes it (bug, UNL-7: the next thread ended the process, or got 1 MB instead of 8). */
+/* what the program's header said when it was loaded (tt_main_stack_start, process.cpp): for the default pool's workers and for
+ * threads that the runtime starts */
 extern size_t tt_program_stack_reserve, tt_program_stack_commit;
+
+/* What the header says now, for a size not given (0): for each thread, fiber and pool that the program makes, as on Windows. The
+ * program may have closed or wiped it (bug, UNL-7: the call ended the process): STATUS_ACCESS_VIOLATION, STATUS_GUARD_PAGE_VIOLATION
+ * or STATUS_INVALID_IMAGE_FORMAT, nothing written */
+NTSTATUS tt_program_stack_now(SIZE_T *rsv, SIZE_T *com);
 
 /* the reserve and commit sizes in an optional header with 88 readable bytes; false: it is none, nothing written */
 static inline bool tt_pe_stack_sizes(const uint8_t *opt, uint64_t *rsv, uint64_t *com)
@@ -17,17 +22,16 @@ static inline bool tt_pe_stack_sizes(const uint8_t *opt, uint64_t *rsv, uint64_t
     return false;
 }
 
-/* The sizes of a stack: those given (0: none), else the program's, in the steps Windows makes, at least least_rsv and least_com. A
- * commit size above the reserve: as much, up to the next MB. False: beyond all numbers */
-static inline bool tt_stack_sizes(size_t *rsv, size_t *com, size_t least_rsv, size_t least_com)
+/* The sizes of a stack in the steps Windows makes: the reserve 64 KB, but the next MB for a commit size that fills it. 0: the size
+ * kept above. least_com: what is committed at least. False: beyond all numbers */
+static inline bool tt_stack_sizes(size_t *rsv, size_t *com, size_t least_com)
 {
     if (!*rsv) *rsv = tt_program_stack_reserve;
     if (!*com) *com = tt_program_stack_commit;
-    if (*rsv < least_rsv) *rsv = least_rsv;
+    const bool whole = *com >= *rsv;
     if (*com < least_com) *com = least_com;
     if (*com > SIZE_MAX - 0xFFFFFu || *rsv > SIZE_MAX - 0xFFFFu) return false;
     *com = (*com + 0xFFFu) & ~(size_t)0xFFFu;
-    *rsv = (*rsv + 0xFFFFu) & ~(size_t)0xFFFFu;
-    if (*com > *rsv) *rsv = (*com + 0xFFFFFu) & ~(size_t)0xFFFFFu;
+    *rsv = whole ? (*com + 0xFFFFFu) & ~(size_t)0xFFFFFu : (*rsv + 0xFFFFu) & ~(size_t)0xFFFFu;
     return true;
 }

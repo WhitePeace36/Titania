@@ -856,11 +856,13 @@ int serve(int c, bool need_pidfd)
              * the caller resumes it via TT_MT_RESUME once tt_rthread_open_access succeeds. */
             DWORD tid = 0, cerr = 0;
             DWORD safe_flags = (q.type & 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */) | 4u /* CREATE_SUSPENDED */;
-            HANDLE th = tt_thread_create_internal((SIZE_T)q.hi, (DWORD (WINAPI *)(void *))(uintptr_t)q.addr,
-                                                  (void *)(uintptr_t)q.size, safe_flags, &tid, &cerr);
+            const bool reserve = safe_flags & 0x10000u;
+            NTSTATUS nst = 0;
+            HANDLE th = tt_thread_create_ex(reserve ? 0 : (SIZE_T)q.hi, reserve ? (SIZE_T)q.hi : 0, 0, (DWORD (WINAPI *)(void *))(uintptr_t)q.addr,
+                                            (void *)(uintptr_t)q.size, safe_flags, &tid, &cerr, &nst);
             if (!th) {
                 err = cerr ? cerr : ERROR_NOT_ENOUGH_MEMORY;
-                a.ntst = err == ERROR_ACCESS_DENIED ? 0xC0000022u : err == ERROR_INVALID_PARAMETER ? 0xC000000Du : 0xC0000017u;
+                a.ntst = nst ? (uint32_t)nst : err == ERROR_ACCESS_DENIED ? 0xC0000022u : err == ERROR_INVALID_PARAMETER ? 0xC000000Du : 0xC0000017u;
                 break;
             }
             tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
