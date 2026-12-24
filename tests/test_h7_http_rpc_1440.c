@@ -525,6 +525,29 @@ static void run_cache_child(int argc, char **argv)
         /* Commit when index.dat.lock is an unopenable directory; Commit itself updates memory,
          * but index.dat MUST NOT be written unlocked! */
         (void)cache_commit_url(argv[3], "unlocked-bad");
+    } else if (strcmp(op, "expect_miss") == 0) {
+        BYTE buf[4096];
+        DWORD cb = sizeof buf;
+        SetLastError(0);
+        BOOL ok = GetUrlCacheEntryInfoA(argv[3], (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb);
+        CHECK(!ok && GetLastError() == ERROR_FILE_NOT_FOUND,
+              "H7S-2 sync_cache_index_locked read index.dat with non-regular/dir lockfile (ok=%d gle=%lu)", ok, GetLastError());
+    } else if (strcmp(op, "corrupt_parent") == 0) {
+        BYTE buf[4096];
+        DWORD cb = sizeof buf;
+        /* Initial load observes corrupt 20-byte index.dat -> must not mark g_cache_idx_valid=true */
+        SetLastError(0);
+        BOOL ok = GetUrlCacheEntryInfoA("http://h7s2.test/corrupt_probe", (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb);
+        CHECK(!ok && GetLastError() == ERROR_FILE_NOT_FOUND, "corrupt_parent initial miss");
+        /* Peer commits -> append_cache_index ftruncates same inode to 0 and writes valid TTIC + TTID */
+        char sub[256];
+        snprintf(sub, sizeof sub, "cache_child commit %s payload-rec", argv[3]);
+        DWORD ec = 999;
+        CHECK(run_self(sub, NULL, NULL, NULL, NULL, &ec) && ec == 0, "corrupt_parent peer commit (ec=%lu)", ec);
+        /* Parent must do a full reload (not mid-record pread at offset 20) and see the peer's entry */
+        cb = sizeof buf;
+        ok = GetUrlCacheEntryInfoA(argv[3], (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb);
+        CHECK(ok, "H7S-2 parent missed entry after peer rewrote corrupt 20B index.dat in place (gle=%lu)", GetLastError());
     } else {
         g_fail++;
     }
@@ -617,6 +640,38 @@ static void test_cache_xproc(void)
 
     /* Clean up our lockdir */
     RemoveDirectoryA(lockdir);
+
+    /* Review #412 P1 #1: sync_cache_index_locked must refuse non-regular (directory) index.dat.lock */
+    char dir3[MAX_PATH], dir4[MAX_PATH];
+    snprintf(dir3, sizeof dir3, "%sh7s2_c_%lu", tmp, (unsigned long)pid);
+    snprintf(dir4, sizeof dir4, "%sh7s2_d_%lu", tmp, (unsigned long)pid);
+    CreateDirectoryA(dir3, NULL);
+    CreateDirectoryA(dir4, NULL);
+    CHECK(run_self("cache_child commit http://h7s2.test/dirlock_item payload-dl", "LOCALAPPDATA", dir3, NULL, NULL, &ec) && ec == 0,
+          "dir3 seed commit failed (ec=%lu)", ec);
+    snprintf(p3, sizeof p3, "%s\\Microsoft\\Windows\\INetCache", dir3);
+    snprintf(lockdir, sizeof lockdir, "%s\\index.dat.lock", p3);
+    DeleteFileA(lockdir);
+    CHECK(CreateDirectoryA(lockdir, NULL), "CreateDirectory dir3 index.dat.lock (%lu)", GetLastError());
+    CHECK(run_self("cache_child expect_miss http://h7s2.test/dirlock_item", "LOCALAPPDATA", dir3, NULL, NULL, &ec) && ec == 0,
+          "H7S-2 dir3 expect_miss failed (ec=%lu)", ec);
+    RemoveDirectoryA(lockdir);
+
+    /* Review #412 P1 #2: corrupt 20-byte index.dat rewritten in place (ftruncate(0) same inode) by peer */
+    snprintf(p1, sizeof p1, "%s\\Microsoft", dir4); CreateDirectoryA(p1, NULL);
+    snprintf(p2, sizeof p2, "%s\\Windows", p1);     CreateDirectoryA(p2, NULL);
+    snprintf(p3, sizeof p3, "%s\\INetCache", p2);   CreateDirectoryA(p3, NULL);
+    snprintf(idxfile, sizeof idxfile, "%s\\index.dat", p3);
+    HANDLE hf = CreateFileA(idxfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "create corrupt index.dat (%lu)", GetLastError());
+    if (hf != INVALID_HANDLE_VALUE) {
+        const char bad[20] = "GARBAGE_CORRUPT_HDR!";
+        DWORD wr = 0;
+        WriteFile(hf, bad, 20, &wr, NULL);
+        CloseHandle(hf);
+    }
+    CHECK(run_self("cache_child corrupt_parent http://h7s2.test/after_corrupt", "LOCALAPPDATA", dir4, NULL, NULL, &ec) && ec == 0,
+          "H7S-2 corrupt_parent failed (ec=%lu)", ec);
 }
 
 /* =========================================================================

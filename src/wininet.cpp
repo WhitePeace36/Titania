@@ -5859,6 +5859,7 @@ dev_t g_cache_idx_dev = 0;
 ino_t g_cache_idx_ino = 0;
 off_t g_cache_idx_size = 0;
 struct timespec g_cache_idx_mtim = {};
+struct timespec g_cache_idx_ctim = {};
 constexpr size_t MAX_CACHE_ENTRIES = 8192;
 constexpr uint64_t CACHE_COMPACT_MIN = 64 * 1024;
 
@@ -6033,7 +6034,8 @@ bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf)
     int lfd;
     do { lfd = open((idx + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644); } while (lfd < 0 && errno == EINTR);
     tt::ScopedFlockFd lk(lfd);
-    if (lk.fd() < 0 || lk.lock(LOCK_EX) != 0) return false;
+    struct stat lst;
+    if (lk.fd() < 0 || fstat(lk.fd(), &lst) != 0 || !S_ISREG(lst.st_mode) || lk.lock(LOCK_EX) != 0) return false;
     int fd;
     do { fd = open(idx.c_str(), O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
@@ -6148,19 +6150,25 @@ void sync_cache_index_locked(bool initial)
     std::string idx = g_cache_dir_unix + "/index.dat";
     struct stat st;
     if (stat(idx.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        g_cache_idx_valid = false;
         if (initial) __atomic_store_n(&g_cache_compact_at, CACHE_COMPACT_MIN, __ATOMIC_RELEASE);
         return;
     }
     if (!initial && g_cache_idx_valid &&
         st.st_dev == g_cache_idx_dev && st.st_ino == g_cache_idx_ino &&
         st.st_size == g_cache_idx_size &&
-        st.st_mtim.tv_sec == g_cache_idx_mtim.tv_sec && st.st_mtim.tv_nsec == g_cache_idx_mtim.tv_nsec) {
+        st.st_mtim.tv_sec == g_cache_idx_mtim.tv_sec && st.st_mtim.tv_nsec == g_cache_idx_mtim.tv_nsec &&
+        st.st_ctim.tv_sec == g_cache_idx_ctim.tv_sec && st.st_ctim.tv_nsec == g_cache_idx_ctim.tv_nsec) {
         return;
     }
     int lfd;
     do { lfd = open((idx + ".lock").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (lfd < 0 && errno == EINTR);
+    if (lfd < 0 && errno != ENOENT) return;
     tt::ScopedFlockFd lk(lfd);
-    if (lk.fd() >= 0 && lk.lock(LOCK_SH) != 0) return;
+    if (lk.fd() >= 0) {
+        struct stat lst;
+        if (fstat(lk.fd(), &lst) != 0 || !S_ISREG(lst.st_mode) || lk.lock(LOCK_SH) != 0) return;
+    }
     int fd;
     do { fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
@@ -6170,26 +6178,25 @@ void sync_cache_index_locked(bool initial)
     }
     bool same_file = !initial && g_cache_idx_valid && g_cache_idx_size >= 12 &&
                      st.st_dev == g_cache_idx_dev && st.st_ino == g_cache_idx_ino &&
-                     st.st_size >= g_cache_idx_size;
+                     st.st_size > g_cache_idx_size;
     if (same_file) {
         size_t delta = (size_t)(st.st_size - g_cache_idx_size);
-        if (delta > 0) {
-            std::vector<BYTE> tail(delta);
-            size_t got = 0;
-            while (got < delta) {
-                ssize_t r = pread(fd, tail.data() + got, delta - got, g_cache_idx_size + (off_t)got);
-                if (r < 0) { if (errno == EINTR) continue; close(fd); return; }
-                if (r == 0) break;
-                got += (size_t)r;
-            }
-            tail.resize(got);
-            apply_delta_stream_locked(tail, 0);
-            if (!g_cache_pending.empty()) apply_delta_stream_locked(g_cache_pending, 0);
+        std::vector<BYTE> tail(delta);
+        size_t got = 0;
+        while (got < delta) {
+            ssize_t r = pread(fd, tail.data() + got, delta - got, g_cache_idx_size + (off_t)got);
+            if (r < 0) { if (errno == EINTR) continue; close(fd); return; }
+            if (r == 0) break;
+            got += (size_t)r;
         }
+        tail.resize(got);
+        apply_delta_stream_locked(tail, 0);
+        if (!g_cache_pending.empty()) apply_delta_stream_locked(g_cache_pending, 0);
         close(fd);
         if (g_cache_pending.empty()) {
             g_cache_idx_size = st.st_size;
             g_cache_idx_mtim = st.st_mtim;
+            g_cache_idx_ctim = st.st_ctim;
         }
         return;
     }
@@ -6197,6 +6204,7 @@ void sync_cache_index_locked(bool initial)
     bool ok = read_all_fd(fd, raw);
     close(fd);
     if (!ok) return;
+    bool hdr_ok = raw.size() >= 12 && cache_header_ok(raw.data());
     auto disk = parse_cache_index(raw);
     if (!g_cache_pending.empty()) apply_cache_deltas(g_cache_pending, 0, disk);
     for (auto it = g_cache_entries->begin(); it != g_cache_entries->end();) {
@@ -6211,12 +6219,15 @@ void sync_cache_index_locked(bool initial)
         live += 100 + e.url.size() + e.local_file_win.size() + e.ext.size() + e.headers.size() + e.original_url.size();
         apply_disk_entry_locked(std::move(e));
     }
-    if (g_cache_pending.empty()) {
+    if (!hdr_ok) {
+        g_cache_idx_valid = false;
+    } else if (g_cache_pending.empty()) {
         g_cache_idx_valid = true;
         g_cache_idx_dev = st.st_dev;
         g_cache_idx_ino = st.st_ino;
         g_cache_idx_size = st.st_size;
         g_cache_idx_mtim = st.st_mtim;
+        g_cache_idx_ctim = st.st_ctim;
     }
     __atomic_store_n(&g_cache_compact_at, CACHE_COMPACT_MIN + 2 * live, __ATOMIC_RELEASE);
 }
