@@ -5019,6 +5019,18 @@ run "test_many_handles_1440 (H-1: a quarter of a million events; the handles at 
 run "test_many_handles_1440 threads (H-1: eight threads open and close at the edge of the first 65536 handles, a ninth looks at all of them meanwhile)" "MANY HANDLES threads OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_many_handles_1440.exe threads
 run "test_many_handles_1440 full (H-1: the end of a table of two blocks, what is closed can be had again)" "MANY HANDLES full OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TT_TEST_HANDLE_BLOCKS=2 TITANIA_STRICT=1 ../titania test_many_handles_1440.exe full 131072
 run "test_many_handles_1440 inherit (4300 inheritable handles reach a child, also one of PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)" "MANY HANDLES inherit OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_many_handles_1440.exe inherit
+run "test_view_others_1440 walk (ANTI-3, ANTI-7: VirtualQueryEx and NtQueryVirtualMemory from 0 to the end of a process of the other bitness end where Windows ends, and a 64-bit program finds every module of a 32-bit process)" "VIEW OTHERS walk OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_view_others_1440.exe walk
+run "test_view_others_1440 memory (ANTI-2: memory resource notifications and QueryMemoryResourceNotification follow the free memory)" "VIEW OTHERS memory OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 sh -c '
+    f=$(mktemp) || exit 1; trap "rm -f $f" EXIT; echo "MemTotal: 8388608 kB" >"$f"
+    TITANIA_TEST_MEMINFO="$f" ../titania test_view_others_1440.exe memory "Z:$f"'
+run "test_view_others_1440 pages (QueryWorkingSetEx: many pages at once answer as one at a time: closed, guarded, given back, never touched, backwards, views, no memory at all)" "VIEW OTHERS pages OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_view_others_1440.exe pages
+run "test_view_others_1440 count (ANTI-12: QueryWorkingSetEx of 4096 neighbouring pages does not ask Linux for each page)" "VIEW OTHERS COUNTED" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null || { echo "SKIP: no strace"; exit 0; }
+    t=$(mktemp) || exit 1; trap "rm -f $t" EXIT
+    ../titania test_view_others_1440.exe count >/dev/null 2>&1   # makes the prefix and starts the services, which strace would wait for
+    strace -f --seccomp-bpf -qq -e trace=mincore,ioctl -e signal=none -o "$t" ../titania test_view_others_1440.exe count 2>&1 | grep -q "VIEW OTHERS count OK" || exit 1
+    n=$(grep -c "mincore(" "$t"); echo "mincore: $n calls"
+    [ "$n" -gt 0 ] && [ "$n" -lt 20 ] && echo "VIEW OTHERS COUNTED"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

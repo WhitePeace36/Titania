@@ -2315,6 +2315,29 @@ static void psapi_normalize_wow64_dll_path(WCHAR *path)
     memcpy(path, rep, 20 * sizeof(WCHAR));
 }
 #endif
+/* VirtualQueryEx's question to another process: 0 or the Win32 error. A 32-bit one goes on above its own end for a 64-bit
+ * program (Win11 26100, RUN22 sweep346 other.*: reserved from there on, free behind the last module, the end at
+ * 7FFFFFFF0000): up to its 64-bit modules one reserved region (that it ends at the first one is inferred), then free
+ * regions between them. Bug: the walk ended at 7FFF0000, before the modules EnumProcessModulesEx lists */
+DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v)
+{
+    uint64_t beyond = 0;
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, a, 0, TT_64, 0, 0, &beyond, v)) return e;
+#ifdef __x86_64__
+    if (beyond != 2) return 0;
+    std::vector<remote_mod> mods;
+    psapi_wow64_host_mods((DWORD)pid, mods);
+    uint64_t next = v->base + v->size;
+    bool behind = false;
+    for (const remote_mod &m : mods) {
+        const uint64_t b = (uintptr_t)m.me.modBaseAddr;
+        if (b <= v->base) behind = true; else if (b < next) next = b;
+    }
+    v->size = next - v->base;
+    if (behind) { v->alloc_base = 0; v->alloc_prot = 0; v->state = 0x10000 /* MEM_FREE */; v->protect = 0x01; v->type = 0; }
+#endif
+    return 0;
+}
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     if (!psapi_check_proc(p)) return 0;
@@ -4493,30 +4516,67 @@ static WINAPI BOOL tt_QuirkIsEnabled(ULONG_PTR quirk)
 
 /* ------------------------------------------------------------------ memory resource notifications */
 
-/* LowMemoryResourceNotification (0) / HighMemoryResourceNotification (1): manual events reflecting
- * MemAvailable at creation (low < 6.25 %, high > 50 %, Windows' thresholds scale similarly) */
+/* 0 low (Microsoft: about 32 MB for 4 GB, at most 64 MB), 1 high, -1 neither. High is documented as three times low; more than
+ * half is what Titania's tests have pinned, not recorded on Windows */
 static int memory_state(void)
 {
     tt_mem mem; tt_mem_snapshot(&mem);   /* GlobalMemoryStatusEx's figures */
     unsigned long long total = mem.total, avail = mem.avail;
-    return avail * 16 < total ? 0 : avail * 2 > total ? 1 : -1;
+    return avail < std::min(total / 128, 64ull << 20) ? 0 : avail * 2 > total ? 1 : -1;
+}
+/* As on Windows one object for each kind and all handles, signaled while the condition holds. From the first one on a native
+ * thread looks once a second. (Linux' pressure notification says neither how much is free nor when it is over.) */
+static tt_object *mem_event[2];   /* atomic, stay */
+static void *mem_watch(void *)
+{
+    for (;;) {
+        const int now = memory_state();
+        for (int t = 0; t < 2; t++)
+            if (tt_object *o = __atomic_load_n(&mem_event[t], __ATOMIC_ACQUIRE)) { if (now == t) tt_event_set(o); else tt_event_reset(o); }
+        const struct timespec s = { 1, 0 };
+        nanosleep(&s, nullptr);
+    }
+    return nullptr;
+}
+static tt_object *mem_event_get(int type)   /* nullptr: no memory or no thread */
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static bool watched;
+    tt::ScopedLock l(lock);
+    if (!mem_event[type]) {
+        tt_object *o = tt_object_new(TT_OBJ_EVENT);
+        if (!o) return nullptr;
+        o->u.event.manual = true; o->u.event.signaled = memory_state() == type;
+        __atomic_store_n(&mem_event[type], o, __ATOMIC_RELEASE);
+    }
+    if (!watched) {
+        pthread_t th; pthread_attr_t a; sigset_t all, old;
+        pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
+        sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old);   /* process-directed signals go to Windows threads */
+        watched = !pthread_create(&th, &a, mem_watch, nullptr);
+        pthread_sigmask(SIG_SETMASK, &old, nullptr); pthread_attr_destroy(&a);
+    }
+    return watched ? mem_event[type] : nullptr;
 }
 static WINAPI HANDLE tt_CreateMemoryResourceNotification(int type)
 {
-    typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
-    static void *ce_slot_; ce_t const ce = (ce_t)tt_cached_builtin(&ce_slot_, "kernel32", "CreateEventW");
     if (type != 0 && type != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    DWORD saved = tt_get_last_error();
-    HANDLE h = ce(NULL, TRUE, memory_state() == type, NULL);
-    if (h) tt_set_last_error(saved);
+    tt_object *o = mem_event_get(type);
+    HANDLE h = NULL;
+    if (o && tt_object_try_ref(o) && !(h = tt_handle_alloc_access(o, 0x001F0003u | 0x00800000u))) tt_object_release(o);   /* (as CreateEvent) */
+    if (!h) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return h;
 }
 static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 {
     if (!h || !state) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (tt::Ref o = tt::handle(h, TT_OBJ_EVENT))
+        for (int t = 0; t < 2; t++) if (o.get() == __atomic_load_n(&mem_event[t], __ATOMIC_ACQUIRE)) { *state = memory_state() == t; return TRUE; }
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
     static void *w_slot_; wfso_t const w = (wfso_t)tt_cached_builtin(&w_slot_, "kernel32", "WaitForSingleObject");
-    *state = w(h, 0) == 0;
+    const DWORD r = w(h, 0);   /* (another process's object) */
+    if (r == 0xFFFFFFFFu) return FALSE;
+    *state = r == 0;
     return TRUE;
 }
 
@@ -5037,23 +5097,35 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
     entry *e = (entry *)buf;
     typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
     static void *vq_slot_; vq_t const vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
-    for (DWORD i = 0; i < size / sizeof *e; i++) {
-        unsigned char vec = 0;
-        void *page = (void *)((uintptr_t)e[i].va & ~(uintptr_t)4095);
+    const DWORD n = (DWORD)(size / sizeof *e);
+    struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
+    /* one question for each region and for each run of neighbouring pages in the list (bug: two for each page) */
+    uintptr_t rlo = 0, vlo = 0; SIZE_T rsize = 0, vsize = 0;   /* what mbi and vec are about */
+    unsigned char vec[1024];
+    for (DWORD i = 0; i < n; i++) {
         /* Valid, ShareCount 1 (only when Shared), Win32Protection (11 bits from bit 4), Shared for views and images.
          * A page that is not resident: all zero. */
-        struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
         extern bool tt_vm_page_ws_evicted(const void *va);
-        bool resident = !tt_vm_page_ws_evicted(page) && mincore(page, 4096, &vec) == 0 && (vec & 1);
-        if (vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */) {
-            extern bool tt_vm_page_is_private(const void *va);
-            bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);
-            if (resident && !(mbi.prot & 0x101) /* no access, guard */) {
-                e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
-            } else {
-                e[i].attrs = shared ? ((ULONG_PTR)1u << 15) : 0;
-            }
-        } else e[i].attrs = 0;
+        extern bool tt_vm_page_is_private(const void *va);
+        const uintptr_t at = (uintptr_t)e[i].va & ~(uintptr_t)4095;
+        void *page = (void *)at;
+        if (at - rlo >= rsize) {
+            vsize = 0; rlo = at;
+            rsize = vq(page, &mbi, sizeof mbi) ? mbi.size : 0;
+        }
+        if (!rsize || mbi.state != 0x1000 /* MEM_COMMIT */) { e[i].attrs = 0; continue; }
+        if (at - vlo >= vsize) {
+            SIZE_T k = 1;
+            while (k < sizeof vec && i + k < n && ((uintptr_t)e[i + k].va & ~(uintptr_t)4095) == at + k * 4096 && at + k * 4096 - rlo < rsize) k++;
+            vlo = at; vsize = k * 4096;
+            if (mincore(page, vsize, vec))   /* (one page without memory fails all) */
+                for (SIZE_T j = 0; j < k; j++) if (mincore((char *)page + j * 4096, 4096, &vec[j])) vec[j] = 0;
+        }
+        const bool resident = (vec[(at - vlo) / 4096] & 1) && !tt_vm_page_ws_evicted(page);
+        const bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);
+        if (resident && !(mbi.prot & 0x101) /* no access, guard */)
+            e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+        else e[i].attrs = shared ? ((ULONG_PTR)1u << 15) : 0;
     }
     tt_set_last_error(keep_err);
     return TRUE;

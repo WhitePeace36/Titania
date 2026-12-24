@@ -10804,3 +10804,9 @@ src/spawn.cpp                  ^test_many_handles_1440\b
 src/ws2_32.cpp                 ^test_many_handles_1440\b
 tests/test_many_handles_1440.c ^test_many_handles_1440\b
 src/handle_table.h             ^(wave_882|wave_965|wave_1062_handle_table_full_siblings|wave_1060_audit36_ntdll_reg|test_file_saves_1440)\b
+src/kernel32_vm.cpp            ^test_view_others_1440 walk\b
+src/ntdll.cpp                  ^test_view_others_1440 walk\b
+src/hbroker.cpp                ^test_view_others_1440 walk\b
+src/kernel32_ext.cpp           ^test_view_others_1440\b
+src/ntdll_sysinfo.cpp          ^test_view_others_1440 memory\b
+tests/test_view_others_1440.c  ^test_view_others_1440\b

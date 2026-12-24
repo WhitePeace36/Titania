@@ -7209,7 +7209,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             }
 #endif
             tt_vm_mbi v;
-            if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
+            extern DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v);   /* kernel32_ext.cpp */
+            if (NTSTATUS_ st = tt_vm_status(tt_vm_query_other(pid, (uintptr_t)base, &v), TT_VM_QUERY)) return st;
             MBI_ m;
             if (!tt_vm_mbi_native(v, &m)) return ST_INVALID_PARAMETER;
             if (!TT_64 && cls == 8) if (NTSTATUS_ pst = probe_out()) return pst;
