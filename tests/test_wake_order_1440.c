@@ -23,7 +23,9 @@ static volatile LONG fails;
 #define LONG_MS 10000
 static int (WINAPI *queued)(HANDLE);   /* TITANIA_TEST_HOOKS: wait-list entries of a thread */
 
-static SRWLOCK srw;
+static SRWLOCK locks[32] __attribute__((aligned(256)));   /* two of them, so far apart that the runtime tells them apart (sync.cpp stopped_writers_of) */
+#define srw locks[0]
+#define other_srw locks[16]
 static CRITICAL_SECTION cs;
 static CONDITION_VARIABLE cv;
 static HANDLE obj, never;
@@ -292,8 +294,10 @@ static void test_ended_in_call(void)
 /* a stopped thread that has nothing to do with the lock: a reader that comes back at once still lets a running writer go first
  * (SYOR-2: readers passed it, 4 to 50 times instead of once). Compared with the same without such a thread. */
 static volatile LONG reads, no_more;
-static DWORD WINAPI busy_reader(void *arg) { (void)arg; while (!no_more) { AcquireSRWLockShared(&srw); InterlockedIncrement(&reads); Sleep(1); ReleaseSRWLockShared(&srw); } return 0; }
-static DWORD WINAPI idle(void *arg) { (void)arg; going = 1; Sleep(INFINITE); return 0; }
+/* right after the release a writer that waits is not awake yet: it has the lock next all the same */
+static void try_again(void) { if (TryAcquireSRWLockShared(&srw)) { InterlockedIncrement(&reads); ReleaseSRWLockShared(&srw); } }
+static DWORD WINAPI busy_reader(void *arg) { (void)arg; while (!no_more) { AcquireSRWLockShared(&srw); InterlockedIncrement(&reads); Sleep(1); ReleaseSRWLockShared(&srw); try_again(); } return 0; }
+static DWORD WINAPI idle(void *arg) { going = 1; if (arg) AcquireSRWLockExclusive(&other_srw); else Sleep(INFINITE); return 0; }
 static LONG passed_by(void)   /* reads that begin while the writer waits, in 100 turns */
 {
     LONG sum = 0;
@@ -314,17 +318,21 @@ static LONG passed_by(void)   /* reads that begin while the writer waits, in 100
 static void test_running_writer(void)
 {
     LONG alone = passed_by(), with;
-    going = 0;
-    HANDLE t = start(idle, 0);
-    CHECK(sleeps(t), "the idle thread does not sleep");
-    stop(t);
-    with = passed_by();
-    CHECK(with <= 2 * alone + 50, "%ld readers passed a writer in 100 turns next to a suspended thread, %ld without it", with, alone);
-    TerminateThread(t, 0);
-    WaitForSingleObject(t, LONG_MS);
-    with = passed_by();
-    CHECK(with <= 2 * alone + 50, "%ld readers passed a writer in 100 turns after a suspended thread was ended, %ld before", with, alone);
-    CloseHandle(t);
+    AcquireSRWLockExclusive(&other_srw);
+    for (int waits = 0; waits < 2; waits++) {   /* it sleeps; it waits as a writer for another lock (SYO2-1) */
+        const char *who = waits ? "thread that waits for another lock" : "thread";
+        going = 0;
+        HANDLE t = start(idle, waits);
+        CHECK(sleeps(t), "the idle thread does not sleep");
+        stop(t);
+        with = passed_by();
+        CHECK(with <= 2 * alone + 50, "%ld readers passed a writer in 100 turns next to a suspended %s, %ld without it", with, who, alone);
+        TerminateThread(t, 0);
+        WaitForSingleObject(t, LONG_MS);
+        with = passed_by();
+        CHECK(with <= 2 * alone + 50, "%ld readers passed a writer in 100 turns after a suspended %s was ended, %ld before", with, who, alone);
+        CloseHandle(t);
+    }
 }
 
 /* ---- resumed ---- */
@@ -384,6 +392,7 @@ static DWORD WINAPI round_waiter(void *arg)
 static void test_resumed_early(void)
 {
     /* for certain: the second object of the wait is held, so it is in the list of the first one and no further */
+    if (!hold_object) { printf("FAIL: TitaniaTestHoldObject is missing\n"); exit(1); }
     obj = CreateMutexW(NULL, TRUE, NULL);
     never = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE h = start(object_holder, 0), t;
@@ -497,13 +506,13 @@ int main(int argc, char **argv)
     queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
     region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     hold_object = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestHoldObject");
-    if (!queued || !region || !hold_object) { printf("FAIL: a test hook is missing\n"); return 1; }
+    if (!queued || !region) { printf("FAIL: a test hook is missing\n"); return 1; }
 #define PART(n, call) do { if (!*part || !strcmp(part, n)) call; } while (0)
     PART("order", test_order());
     PART("turns", test_turns());
     PART("locks", test_suspended(FALSE));
-    PART("locks", test_ended_in_call());   /* (first: a writer that was ended counts for good) */
-    PART("locks", test_ended());
+    PART("locks", test_ended_in_call());
+    PART("ended", test_ended());   /* (a process of its own: a writer that was ended counts for good, for its lock) */
     PART("writer", test_running_writer());
     PART("mutex", test_suspended(TRUE));
     PART("resumed", test_resumed());

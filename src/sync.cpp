@@ -5559,12 +5559,15 @@ static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { TT_LEAF(); if (l) l->Ptr =
 /* Outlined contended SRWLOCK paths: ~400-iter (~4 us) spin before registering SRW_WWAIT_ONE /
  * SRW_SWAIT prevents short holds from triggering early writer sleeps that stall incoming readers,
  * while keeping uncontended AcquireSRWLockExclusive/Shared 3-instruction leaf fast paths (0 XMM spills). */
-/* the thread waits for a SRW lock as a writer: a stop in here counts in tt_stopped_writers (process_suspend.cpp) */
-__thread bool tt_srw_writer;
-static TT_AI uintptr_t srw_writer_done(void) { __atomic_store_n(&tt_srw_writer, false, __ATOMIC_RELEASE); return 0; }
+/* The threads stopped, some for good, while they wait for a SRW lock as a writer, by lock (two locks may share a place: then readers of
+ * one may pass its writers while a writer of the other is stopped). tt_srw_writer: the calling thread waits like that (process_suspend.cpp) */
+static uint32_t stopped_writers[256];
+static TT_AI uint32_t *stopped_writers_of(const uint32_t *s) { uintptr_t a = (uintptr_t)s; return &stopped_writers[(a >> 3 ^ a >> 11) & 255]; }
+__thread uint32_t *tt_srw_writer;
+static TT_AI uintptr_t srw_writer_done(void) { __atomic_store_n(&tt_srw_writer, (uint32_t *)NULL, __ATOMIC_RELEASE); return 0; }
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_t)
 {
-    __atomic_store_n(&tt_srw_writer, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&tt_srw_writer, stopped_writers_of((const uint32_t *)lp), __ATOMIC_RELAXED);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* before the lock word shows it */
     uint32_t *s = (uint32_t *)lp;
     bool barrier = false;
@@ -5606,11 +5609,10 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
     }
 }
 /* The lock is free, but a writer has asked for it and readers let it go first. It may be a suspended or ended one, which does not
- * come: while such a writer (of any lock) is stopped they go on (q1440.suspended.SRW.*; bug: they waited until ResumeThread). */
-extern uint32_t tt_stopped_writers;   /* process_suspend.cpp */
-static TT_AI bool srw_waiter_stopped(uint32_t v)
+ * come: while a writer of this lock is stopped they go on (q1440.suspended.SRW.*; bug: they waited until ResumeThread). */
+static TT_AI bool srw_waiter_stopped(const uint32_t *s, uint32_t v)
 {
-    return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(&tt_stopped_writers, __ATOMIC_ACQUIRE) != 0;
+    return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(stopped_writers_of(s), __ATOMIC_ACQUIRE) != 0;
 }
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintptr_t)
 {
@@ -5627,7 +5629,7 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
             continue;
         }
         if (spin < 400) { __builtin_ia32_pause(); continue; }
-        if (srw_waiter_stopped(v)) {
+        if (srw_waiter_stopped(s, v)) {
             if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
         }
@@ -5698,11 +5700,11 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
     return (v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0 &&
            __atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
-/* (a call: the address of tt_stopped_writers would cost the hot path of i386 four instructions) */
+/* (a call: the address of stopped_writers would cost the hot path of i386 four instructions) */
 TT_COLD_FN static uintptr_t cold_srw_try_shared_stopped(uintptr_t a, uintptr_t v0)
 {
-    uint32_t v = (uint32_t)v0;
-    return srw_waiter_stopped(v) && __atomic_compare_exchange_n((uint32_t *)a, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    uint32_t *s = (uint32_t *)a, v = (uint32_t)v0;
+    return srw_waiter_stopped(s, v) && __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static WINAPI TT_NOSP BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 {

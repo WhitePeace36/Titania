@@ -1630,8 +1630,7 @@ static bool in_finishing_call(void *ucv, const pe_walk *pw)
     tt_unwind_guard = outer;
     return !program;
 }
-extern __thread bool tt_srw_writer;   /* sync.cpp */
-uint32_t tt_stopped_writers;   /* threads stopped, some for good, while they wait for a SRW lock as a writer (sync.cpp srw_waiter_stopped) */
+extern __thread uint32_t *tt_srw_writer;   /* sync.cpp: the thread waits for a SRW lock as a writer; where its stop counts, NULL: no such wait */
 /* stopped, and told to end or to give back its locks (term_deferred): true, the handler returns */
 static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
 {
@@ -1641,7 +1640,7 @@ static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
     __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
     if (in_finishing_call(ucv, pw)) { tt_suspend_pending = 1; return true; }   /* on to its end (tt::CallEntry) */
-    if (tt_srw_writer) __atomic_add_fetch(&tt_stopped_writers, 1u, __ATOMIC_SEQ_CST);   /* for good: suspend_handler takes only its own back */
+    if (tt_srw_writer) __atomic_add_fetch(tt_srw_writer, 1u, __ATOMIC_SEQ_CST);   /* for good: suspend_handler takes only its own back */
     /* out of SIG_SUSPEND to normal context before anything is taken apart */
     ucontext_t *uc = (ucontext_t *)ucv;
     sigaddset(&uc->uc_sigmask, SIG_SUSPEND);
@@ -1740,9 +1739,9 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         ~count_lock_out() { if (l && tt_nosuspend == 1) __atomic_add_fetch(l, 2u, __ATOMIC_SEQ_CST); }   /* (0: it ends, term_deferred) */
     } count_out;
     struct writer_out {
-        bool on;
-        writer_out() : on(tt_srw_writer) { if (on) __atomic_add_fetch(&tt_stopped_writers, 1u, __ATOMIC_SEQ_CST); }
-        ~writer_out() { if (on) __atomic_sub_fetch(&tt_stopped_writers, 1u, __ATOMIC_SEQ_CST); }
+        uint32_t *n;
+        writer_out() : n(tt_srw_writer) { if (n) __atomic_add_fetch(n, 1u, __ATOMIC_SEQ_CST); }
+        ~writer_out() { if (n) __atomic_sub_fetch(n, 1u, __ATOMIC_SEQ_CST); }
     } writer_stopped;
     pe_walk pw;
     bool pe = pe_find(t, ucv, &pw);
