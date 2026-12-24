@@ -57,7 +57,7 @@ case $mode in
             { echo "FAIL: not the page faults of the thread"; exit 1; } ;;
     many) printf '%s\n' "$out" | iconv -f UTF-8 -t UTF-16 >/dev/null || { echo "FAIL: a name is cut within a character"; exit 1; }
         printf '%s\n' "$out" | grep -q '\]   in that frame: thread [0-9]* "PresentingName" ' || { echo "FAIL: the name that the kernel cut"; exit 1; }
-        printf '%s\n' "$out" | grep -q '; on the CPU in the last [0-9.]* ms: .*"LastThread[^"]*" not measured' || { echo "FAIL: the thread behind the 512th"; exit 1; }
+        printf '%s\n' "$out" | grep -q '; on the CPU in the last [0-9.]* ms: .*"LastThread[^"]\{20,\}" not measured' || { echo "FAIL: the thread behind the 512th"; exit 1; }
         printf '%s\n' "$out" | grep -q "waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for an event until its time limit at test_frame_trace_1440.exe+0x" || { echo "FAIL: the time limit"; exit 1; }
         [ "$(printf '%s\n' "$out" | grep -c '^OWN tt-frame')" = 2 ] || { echo "FAIL: the names of the trace's own threads"; exit 1; } ;;
     port) printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for a wake at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"PostThread\", which waited $ms for time at " || { echo "FAIL: no line for the thread that posted"; exit 1; } ;;

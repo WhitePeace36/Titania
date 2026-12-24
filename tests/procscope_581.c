@@ -689,8 +689,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < nE; i++) { HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, E[i]); if (h) { listed_open++; CloseHandle(h); } }
     CHECK(listed_open >= 2);   /* this process and the child */
     for (DWORD d = 1; d < 4096 && fails < 20; d++) {
-        const DWORD ids[3] = { 4 * d, self + 4 * d, self > 4 * d ? self - 4 * d : 0 };   /* (the others name the same processes: test_win_ids_1440) */
-        for (int i = 0; i < 3; i++) if (ids[i] && !has(E, nE, ids[i])) { probed++; held += check_unlisted(ids[i]); }
+        const DWORD ids[4] = { 4 * d + 4, self + 4 * d, self > 4 * d ? self - 4 * d : 0, d < 4 ? d : 0 };   /* (the others name the same processes: test_win_ids_1440) */
+        for (int i = 0; i < 4; i++) if (ids[i] && !has(E, nE, ids[i])) { probed++; held += check_unlisted(ids[i]); }
     }
     CHECK(probed > 8000 && held == probed);
     static DWORD host[4096];

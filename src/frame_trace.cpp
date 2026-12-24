@@ -14,6 +14,7 @@
 #include "util/fd_io.h"
 #include "util/own_symbols.h"
 #include "util/str_conv.h"
+#include "util/win_id.h"
 #include <algorithm>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -701,7 +702,7 @@ int put_name(char *out, size_t size, uint32_t id)
     char name[64] = "";
     if (tt_thread_has_teb() && open_thread && close && name_of && release) {
         DWORD e = tt_get_last_error();
-        if (HANDLE h = open_thread(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, id)) {
+        if (HANDLE h = open_thread(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tt_win_id(id))) {
             WCHAR *w = nullptr;
             if (name_of(h, &w) >= 0 && w) { snprintf(name, sizeof name, "%s", tt_u16_to_utf8(w, std::char_traits<char16_t>::length((const char16_t *)w)).c_str()); release(w); }
             close(h);

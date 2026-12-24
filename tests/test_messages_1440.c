@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static volatile LONG fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); InterlockedIncrement(&fails); } } while (0)
@@ -240,7 +241,7 @@ static int sleeps(void)
     char l[256];
     int n = -1;
     FILE *f;
-    sprintf(l, "Z:\\proc\\self\\task\\%lu\\status", GetCurrentThreadId());
+    sprintf(l, "Z:\\proc\\self\\task\\%lu\\status", linux_id(GetCurrentThreadId()));
     f = fopen(l, "r");
     while (f && fgets(l, sizeof l, f)) sscanf(l, "voluntary_ctxt_switches: %d", &n);
     if (f) fclose(f);

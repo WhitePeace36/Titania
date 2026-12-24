@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static volatile LONG fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); InterlockedIncrement(&fails); } } while (0)
@@ -43,7 +44,7 @@ static BOOL sleeps(HANDLE t)
     char path[64], line[128];
     for (DWORD t0 = GetTickCount(); GetTickCount() - t0 <= LONG_MS; Sleep(1)) {
         if (!going) continue;
-        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\status", GetThreadId(t));
+        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\status", linux_id(GetThreadId(t)));
         FILE *f = fopen(path, "rb");
         BOOL asleep = FALSE;
         while (f && !asleep && fgets(line, sizeof line, f)) asleep = !strncmp(line, "State:\tS", 8);
