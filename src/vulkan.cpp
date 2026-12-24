@@ -1127,22 +1127,29 @@ static int blt_hwnds_live = 0;
 extern int tt_window_glass(const tt_window *w);   /* user32_ext.cpp */
 extern bool tt_wl_glass_seen(void);               /* wayland_surface.cpp */
 extern void tt_dcomp_hook_glass_d3d(void);        /* dcomp.cpp */
+static void wsi_refresh_glass_blend(HWND h, bool blt_update, bool blt_val);
 void tt_vk_set_blt_hwnd(HWND h, bool blt)
 {
     if (!h) return;
-    tt::ScopedLock l(vk_lock);
-    int free_i = -1;
-    for (int i = 0; i < 64; i++) {
-        if (blt_hwnds[i] == h) {
-            if (!blt) { blt_hwnds[i] = NULL; __atomic_sub_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE); }
-            return;
+    bool changed = false;
+    {
+        tt::ScopedLock l(vk_lock);
+        int free_i = -1;
+        for (int i = 0; i < 64; i++) {
+            if (blt_hwnds[i] == h) {
+                if (!blt) { blt_hwnds[i] = NULL; __atomic_sub_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE); changed = true; }
+                goto done;
+            }
+            if (free_i < 0 && !blt_hwnds[i]) free_i = i;
         }
-        if (free_i < 0 && !blt_hwnds[i]) free_i = i;
+        if (blt && free_i >= 0) {
+            blt_hwnds[free_i] = h;
+            __atomic_add_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE);
+            changed = true;
+        }
     }
-    if (blt && free_i >= 0) {
-        blt_hwnds[free_i] = h;
-        __atomic_add_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE);
-    }
+done:
+    if (changed) wsi_refresh_glass_blend(h, true, blt);
 }
 static bool hwnd_is_blt(HWND h)
 {
@@ -4526,6 +4533,7 @@ static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface;
     uint64_t unseen_id;     /* the last present id that ended here */
     vk_gamma *gamma;        /* its ramp; NULL if created without gamma or HDR */
     bool gamma_no;          /* created with a ramp on, or HDR: a new swapchain would not get one either */
+    bool dcomp_blend;       /* DirectComposition explicit blend (overrides glass/blt rules) */
     bool blt;               /* D3D9/D3D11 bit-block swapchain (D9-1 glass alpha eligible) */
     bool blend;             /* created with VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR */
     bool glass_dirty;       /* window glass toggled after creation: trigger VK_SUBOPTIMAL_KHR */
@@ -4725,7 +4733,7 @@ static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateIn
 static bool wsi_gamma_possible(VkDevice dev, const VkSwapchainCreateInfoKHR *ci);   /* below: they need the device's record */
 static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc);
 /* vkCreateSwapchainKHR on a window of this process (both architectures) */
-static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller, bool blend, bool blt = false)
+static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller, bool blend, bool blt = false, bool dcomp_blend = false)
 {
     PFN_vkCreateSwapchainKHR real_cs = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE);
     void *wls = NULL; HWND hwnd = NULL; struct tt_wl_child *child = NULL;
@@ -4757,7 +4765,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         if (!slot)
             for (auto &c : wsi_chains)
                 if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; evicted = c.gamma; break; }
-        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, blt, blend, false };
+        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false };
         else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
     if (__builtin_expect(evicted != NULL, 0)) { vk_nosuspend ns; vk_gamma_free(evicted); }
@@ -4890,21 +4898,30 @@ static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR
     }
     wsi_ext_cache = { sc, matched_dev, hwnd, w, h, min_w, min_h, max_w, max_h, gen, presented, d3d, glass_dirty };
 }
-void tt_vk_glass_changed(HWND h)
+static void wsi_refresh_glass_blend(HWND h, bool blt_update, bool blt_val)
 {
-    if (!h || __atomic_load_n(&blt_hwnds_live, __ATOMIC_ACQUIRE) == 0) return;
+    if (!h) return;
+    if (!blt_update && __atomic_load_n(&blt_hwnds_live, __ATOMIC_ACQUIRE) == 0) return;
     tt_window *w = tt_window_get(h);
-    bool want = w && tt_window_glass(w) != 0;
+    bool glass = w && tt_window_glass(w) != 0;
     tt::ScopedLock l(wsi_lock);
     bool bumped = false;
     for (auto &c : wsi_chains) {
-        if (c.sc && c.sc != WSI_PENDING && !c.retired && c.hwnd == h && c.blt && c.blend != want) {
-            c.glass_dirty = true;
-            bumped = true;
+        if (c.sc && c.sc != WSI_PENDING && !c.retired && c.hwnd == h && !c.dcomp_blend) {
+            if (blt_update) c.blt = blt_val;
+            if (c.blt || blt_update) {
+                bool want = c.blt && glass;
+                bool dirty = (c.blend != want);
+                if (c.glass_dirty != dirty) {
+                    c.glass_dirty = dirty;
+                    bumped = true;
+                }
+            }
         }
     }
     if (bumped) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
 }
+void tt_vk_glass_changed(HWND h) { wsi_refresh_glass_blend(h, false, false); }
 /* 0 normal, 1 unseen (wsi_unseen_present), 2 destroyed (wsi_lost_present) */
 static __attribute__((noinline, cold)) int wsi_mark_presented_slow(const VkSwapchainKHR *scs, uint32_t n)
 {
@@ -6042,7 +6059,8 @@ bool sync_wait(rswap *r, int timeout_ms)
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
 {
     (void)a;
-    bool blend = surface_blends(ci->surface);
+    const bool dcomp_blend = surface_blends(ci->surface);
+    bool blend = dcomp_blend;
     bool blt = false;
     if (!blend) {
         HWND h = surface_hwnd(ci->surface);
@@ -6060,8 +6078,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
             blend = d && __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps) == VK_SUCCESS &&
                     (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
         }
-        if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller, blend, blt); }
-        return wsi_create_swapchain(dev, ci, out, caller, blend, blt);
+        if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller, blend, blt, dcomp_blend); }
+        return wsi_create_swapchain(dev, ci, out, caller, blend, blt, dcomp_blend);
     }
     if (ci->minImageCount > 64u) return VK_ERROR_OUT_OF_HOST_MEMORY;
     dev_ref d = dev_of(dev);

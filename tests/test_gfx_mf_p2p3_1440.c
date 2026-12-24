@@ -48,12 +48,17 @@ typedef struct {
     LONG ref;
     IMFMediaEventQueue *q;
     IMFMediaSession *reenter_sess;
+    IMFAsyncCallback *saved_cb;
     HANDLE ev_end_get;
+    HANDLE ev_b_in_begin;
+    HANDLE ev_b_release;
     volatile LONG shutdown_called;
     volatile LONG post_shutdown_begin_ev;
     volatile LONG reenter_done;
     HRESULT reenter_hr;
     int reenter_on_call;
+    int dual_mode;
+    volatile LONG dual_seq;
     volatile LONG begin_calls;
 } MockEvGen;
 
@@ -114,8 +119,30 @@ static HRESULT WINAPI eg_begin_ev(IMFMediaEventGenerator *self, IMFAsyncCallback
 {
     MockEvGen *g = (MockEvGen *)self;
     LONG n = InterlockedIncrement(&g->begin_calls);
+    if (cb && !g->saved_cb) {
+        g->saved_cb = cb;
+        IMFAsyncCallback_AddRef(cb);
+    }
     if (InterlockedCompareExchange(&g->shutdown_called, 0, 0))
         InterlockedIncrement(&g->post_shutdown_begin_ev);
+    if (g->dual_mode) {
+        LONG seq = InterlockedIncrement(&g->dual_seq);
+        if (seq == 1) {
+            /* Thread B: signal entry, wait until Thread A is also inside BeginGetEvent, then return */
+            SetEvent(g->ev_b_in_begin);
+            WaitForSingleObject(g->ev_b_release, 2000);
+            return MF_E_SHUTDOWN;
+        }
+        if (seq == 2) {
+            /* Thread A: release Thread B first (so rearming drops 2->1 while A still holds its pin), then call Shutdown */
+            SetEvent(g->ev_b_release);
+            Sleep(20);
+            g->reenter_hr = IMFMediaSession_Shutdown(g->reenter_sess);
+            InterlockedExchange(&g->reenter_done, 1);
+            return MF_E_SHUTDOWN;
+        }
+        return MF_E_SHUTDOWN;
+    }
     if (g->reenter_on_call && n == g->reenter_on_call && g->reenter_sess) {
         g->reenter_on_call = 0;
         g->reenter_hr = IMFMediaSession_Shutdown(g->reenter_sess);
@@ -127,6 +154,9 @@ static HRESULT WINAPI eg_begin_ev(IMFMediaEventGenerator *self, IMFAsyncCallback
 static HRESULT WINAPI eg_end_ev(IMFMediaEventGenerator *self, IMFAsyncResult *res, IMFMediaEvent **ev)
 {
     MockEvGen *g = (MockEvGen *)self;
+    if (g->dual_mode) {
+        return MFCreateMediaEvent(MEStreamSinkRequestSample, &kGUID_NULL, S_OK, NULL, ev);
+    }
     HRESULT hr = IMFMediaEventQueue_EndGetEvent(g->q, res, ev);
     if (g->ev_end_get && SUCCEEDED(hr)) SetEvent(g->ev_end_get);
     return hr;
@@ -273,6 +303,7 @@ static ULONG WINAPI sk_rel(IMFMediaSink *self)
     MockSink *sk = (MockSink *)self;
     ULONG r = (ULONG)InterlockedDecrement(&sk->ref);
     if (!r) {
+        if (sk->ss.eg.saved_cb) IMFAsyncCallback_Release(sk->ss.eg.saved_cb);
         if (sk->ss.eg.q) IMFMediaEventQueue_Release(sk->ss.eg.q);
         if (sk->ss.mt) IMFMediaType_Release(sk->ss.mt);
         free(sk);
@@ -447,6 +478,18 @@ static void setup_mock_session(IMFMediaType *mt, MockSource **out_src, MockSink 
     *out_src = src; *out_sink = sink; *out_sess = sess;
 }
 
+typedef struct {
+    IMFAsyncCallback *cb;
+    IMFAsyncResult *res;
+} DualInvokeArg;
+
+static DWORD WINAPI dual_invoke_thread(void *p)
+{
+    DualInvokeArg *a = (DualInvokeArg *)p;
+    IMFAsyncCallback_Invoke(a->cb, a->res);
+    return 0;
+}
+
 static void test_ply5_rearm_shutdown_race(void)
 {
     IMFMediaType *mt = NULL;
@@ -497,6 +540,43 @@ static void test_ply5_rearm_shutdown_race(void)
         CHECK(sink->ss.eg.reenter_done == 1 && sink->ss.eg.reenter_hr == S_OK,
               "PLY-5 1b same-thread reentrant Shutdown completed without deadlock (done=%ld hr=0x%08lx)",
               (long)sink->ss.eg.reenter_done, (unsigned long)sink->ss.eg.reenter_hr);
+        IMFMediaSession_Release(sess);
+        IMFMediaSource_Release(&src->iface);
+        IMFMediaSink_Release(&sink->iface);
+    }
+
+    /* 1c: Two-thread concurrent rearm on the same EventListener + reentrant Shutdown on Thread A
+     * after Thread B drops 2->1 must NOT deadlock (repro for rev-gfx-mf-p2p3 finding #1) */
+    {
+        MockSource *src = NULL; MockSink *sink = NULL; IMFMediaSession *sess = NULL;
+        setup_mock_session(mt, &src, &sink, &sess);
+        PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_sess_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000) == S_OK, "PLY-5 1c Started");
+        CHECK(sink->ss.eg.saved_cb != NULL, "PLY-5 1c captured listener callback");
+        if (sink->ss.eg.saved_cb) {
+            IMFAsyncResult *res1 = NULL, *res2 = NULL;
+            MFCreateAsyncResult(NULL, NULL, NULL, &res1);
+            MFCreateAsyncResult(NULL, NULL, NULL, &res2);
+            sink->ss.eg.ev_b_in_begin = CreateEventW(NULL, TRUE, FALSE, NULL);
+            sink->ss.eg.ev_b_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+            sink->ss.eg.reenter_sess = sess;
+            sink->ss.eg.reenter_hr = E_FAIL;
+            sink->ss.eg.dual_mode = 1;
+            DualInvokeArg argB = { sink->ss.eg.saved_cb, res1 };
+            DualInvokeArg argA = { sink->ss.eg.saved_cb, res2 };
+            HANDLE thB = CreateThread(NULL, 0, dual_invoke_thread, &argB, 0, NULL);
+            CHECK(WaitForSingleObject(sink->ss.eg.ev_b_in_begin, 2000) == WAIT_OBJECT_0, "PLY-5 1c thread B in BeginGetEvent");
+            HANDLE thA = CreateThread(NULL, 0, dual_invoke_thread, &argA, 0, NULL);
+            CHECK(WaitForSingleObject(thA, 3000) == WAIT_OBJECT_0, "PLY-5 1c thread A finished without deadlock");
+            CHECK(WaitForSingleObject(thB, 3000) == WAIT_OBJECT_0, "PLY-5 1c thread B finished");
+            CHECK(sink->ss.eg.reenter_done == 1 && sink->ss.eg.reenter_hr == S_OK,
+                  "PLY-5 1c dual-rearm reentrant Shutdown S_OK (done=%ld hr=0x%08lx)",
+                  (long)sink->ss.eg.reenter_done, (unsigned long)sink->ss.eg.reenter_hr);
+            CloseHandle(thA); CloseHandle(thB);
+            CloseHandle(sink->ss.eg.ev_b_in_begin); CloseHandle(sink->ss.eg.ev_b_release);
+            IMFAsyncResult_Release(res1); IMFAsyncResult_Release(res2);
+        }
         IMFMediaSession_Release(sess);
         IMFMediaSource_Release(&src->iface);
         IMFMediaSink_Release(&sink->iface);
@@ -826,6 +906,115 @@ static void run_d3d9_case(const char *tag, int glass_mode, D3DFORMAT fmt, D3DSWA
     DestroyWindow(h);
 }
 
+/* Finding #2a: D3D9 ResetEx with pp.hDeviceWindow == NULL falls back to focus window via GetCreationParameters */
+static void run_d3d9_reset_null_hwnd(void)
+{
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"GfxMfP2P3D9Rst";
+    RegisterClassW(&wc);
+
+    HMODULE hd9 = LoadLibraryA("d3d9.dll");
+    CHECK(hd9 != NULL, "d9_reset LoadLibrary d3d9.dll");
+    if (!hd9) return;
+    HWND h = make_win(wc.lpszClassName, WS_POPUP, 1);
+
+    typedef HRESULT (WINAPI *pfn_ex_t)(UINT, IDirect3D9Ex **);
+    pfn_ex_t fn = (pfn_ex_t)(void *)GetProcAddress(hd9, "Direct3DCreate9Ex");
+    IDirect3D9Ex *d3dex = NULL;
+    IDirect3DDevice9Ex *devex = NULL;
+    D3DPRESENT_PARAMETERS pp;
+    memset(&pp, 0, sizeof pp);
+    pp.BackBufferWidth = 200; pp.BackBufferHeight = 120;
+    pp.BackBufferFormat = D3DFMT_A8R8G8B8;
+    pp.BackBufferCount = 1;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = h;
+    pp.Windowed = TRUE;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+
+    HRESULT hr = (fn && SUCCEEDED(fn(D3D_SDK_VERSION, &d3dex)) && d3dex)
+        ? IDirect3D9Ex_CreateDeviceEx(d3dex, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, h,
+                                      D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, NULL, &devex)
+        : E_FAIL;
+    CHECK(SUCCEEDED(hr) && devex, "d9_reset CreateDeviceEx hr=0x%08lx", (unsigned long)hr);
+    if (devex) {
+        IDirect3DDevice9Ex_Clear(devex, 0, NULL, D3DCLEAR_TARGET, 0x80800000u, 1.0f, 0);
+        CHECK(SUCCEEDED(IDirect3DDevice9Ex_Present(devex, NULL, NULL, NULL, NULL)), "d9_reset Present 1 (DISCARD/alpha)");
+        Sleep(20);
+        /* ResetEx with hDeviceWindow == NULL switching to FLIPEX must update blt state to opaque */
+        pp.hDeviceWindow = NULL;
+        pp.BackBufferCount = 2;
+        pp.SwapEffect = D3DSWAPEFFECT_FLIPEX;
+        hr = IDirect3DDevice9Ex_ResetEx(devex, &pp, NULL);
+        CHECK(SUCCEEDED(hr), "d9_reset ResetEx(hDeviceWindow=NULL, FLIPEX) hr=0x%08lx", (unsigned long)hr);
+        for (int i = 0; i < 3; i++) {
+            IDirect3DDevice9Ex_Clear(devex, 0, NULL, D3DCLEAR_TARGET, 0x80800000u, 1.0f, 0);
+            CHECK(SUCCEEDED(IDirect3DDevice9Ex_Present(devex, NULL, NULL, NULL, NULL)), "d9_reset Present %d (FLIPEX/opaque)", i + 2);
+            Sleep(10);
+        }
+        IDirect3DDevice9Ex_Release(devex);
+    }
+    if (d3dex) IDirect3D9Ex_Release(d3dex);
+    DestroyWindow(h);
+}
+
+/* Finding #2b: dynamic glass toggle ON -> OFF -> ON (clears glass_dirty) -> OFF (triggers VK_SUBOPTIMAL_KHR -> opaque) */
+static void run_d3d9_glass_toggle(void)
+{
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"GfxMfP2P3D9Tog";
+    RegisterClassW(&wc);
+
+    HMODULE hd9 = LoadLibraryA("d3d9.dll");
+    CHECK(hd9 != NULL, "d9_toggle LoadLibrary d3d9.dll");
+    if (!hd9) return;
+    HWND h = make_win(wc.lpszClassName, WS_POPUP, 1);
+
+    typedef IDirect3D9 *(WINAPI *pfn_t)(UINT);
+    pfn_t fn = (pfn_t)(void *)GetProcAddress(hd9, "Direct3DCreate9");
+    IDirect3D9 *d3d = fn ? fn(D3D_SDK_VERSION) : NULL;
+    IDirect3DDevice9 *dev = NULL;
+    D3DPRESENT_PARAMETERS pp;
+    memset(&pp, 0, sizeof pp);
+    pp.BackBufferWidth = 200; pp.BackBufferHeight = 120;
+    pp.BackBufferFormat = D3DFMT_A8R8G8B8;
+    pp.BackBufferCount = 1;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = h;
+    pp.Windowed = TRUE;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+
+    HRESULT hr = d3d ? IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, h,
+                                               D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_NOWINDOWCHANGES, &pp, &dev) : E_FAIL;
+    CHECK(SUCCEEDED(hr) && dev, "d9_toggle CreateDevice hr=0x%08lx", (unsigned long)hr);
+    if (dev) {
+        MARGINS off = { 0, 0, 0, 0 }, on = { -1, -1, -1, -1 };
+        IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0x80800000u, 1.0f, 0);
+        CHECK(SUCCEEDED(IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL)), "d9_toggle Present 1 (alpha)");
+        Sleep(15);
+        /* OFF then immediately back ON before presenting: clears glass_dirty without recreating opaque */
+        CHECK(DwmExtendFrameIntoClientArea(h, &off) == S_OK, "d9_toggle glass OFF");
+        CHECK(DwmExtendFrameIntoClientArea(h, &on) == S_OK, "d9_toggle glass ON again");
+        IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0x80800000u, 1.0f, 0);
+        CHECK(SUCCEEDED(IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL)), "d9_toggle Present 2 (still alpha)");
+        Sleep(15);
+        /* Now toggle glass OFF and present -> suboptimal triggers recreate to opaque */
+        CHECK(DwmExtendFrameIntoClientArea(h, &off) == S_OK, "d9_toggle glass OFF final");
+        for (int i = 0; i < 3; i++) {
+            IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0x80800000u, 1.0f, 0);
+            CHECK(SUCCEEDED(IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL)), "d9_toggle Present off %d", i);
+            Sleep(10);
+        }
+        IDirect3DDevice9_Release(dev);
+    }
+    if (d3d) IDirect3D9_Release(d3d);
+    DestroyWindow(h);
+}
+
 static void run_d3d11_case(const char *tag, int glass_mode, DXGI_SWAP_EFFECT se)
 {
     WNDCLASSW wc = {0};
@@ -906,6 +1095,10 @@ int main(int argc, char **argv)
         run_d3d9_case(mode, 1, D3DFMT_A8R8G8B8, D3DSWAPEFFECT_FLIPEX, TRUE);
     } else if (!strcmp(mode, "d9_opaque_a8r8")) {
         run_d3d9_case(mode, 0, D3DFMT_A8R8G8B8, D3DSWAPEFFECT_DISCARD, FALSE);
+    } else if (!strcmp(mode, "d9_reset_null_hwnd")) {
+        run_d3d9_reset_null_hwnd();
+    } else if (!strcmp(mode, "d9_glass_toggle")) {
+        run_d3d9_glass_toggle();
     } else if (!strcmp(mode, "d11_glass_discard")) {
         run_d3d11_case(mode, 1, DXGI_SWAP_EFFECT_DISCARD);
     } else if (!strcmp(mode, "d11_glass_flip")) {

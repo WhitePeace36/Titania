@@ -1868,6 +1868,16 @@ wayland_tests() {  # compositor-label
                         END { if (n == 0 || bad > 0) { printf "FAIL %s: want=%s n=%d bad=%d\n", m, want, n, bad; exit 1 } }
                     '\'' || { printf "%s\n" "$out"; exit 1; }
                 done; echo "GFX GLASS WIRE OK"'
+            run "test_gfx_mf_p2p3_1440 glass_d9_dyn (D9-1/PIC-6: D3D9 ResetEx hDeviceWindow=NULL FLIPEX transition + dynamic glass ON->OFF->ON->OFF; WAYLAND_DEBUG)" "GFX GLASS DYN OK" \
+                sh -c 'for m in d9_reset_null_hwnd d9_glass_toggle; do
+                    out=$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_gfx_mf_p2p3_1440.exe "$m" 2>&1) || { printf "%s\n" "$out"; exit 1; }
+                    printf "%s\n" "$out" | grep -q "TEST_GFX_MF_P2P3_1440 OK" || { printf "%s\n" "$out"; exit 1; }
+                    printf "%s\n" "$out" | awk -v m="$m" '\''
+                        /mesa vk display queue/ && /create_buffer\(/ { split($0, a, ", "); if (a[3]+0 == 200 && a[4]+0 == 120) { f = a[6]+0; if (f==0 || f==875713089 || f==875708993) { if (!first_a) first_a=NR; last_a=NR; na++; } if (f==1 || f==875713112 || f==875709016) { if (!first_o) first_o=NR; no++; } } }
+                        /mesa vk display queue/ && /create_immed\(/ { if ($0 ~ /, 200, 120, /) { if ($0 ~ /875713089|875708993|0x34325241|0x34324241/) { if (!first_a) first_a=NR; last_a=NR; na++; } if ($0 ~ /875713112|875709016|0x34325258|0x34324258/) { if (!first_o) first_o=NR; no++; } } }
+                        END { if (na == 0 || no == 0 || first_o <= last_a) { printf "FAIL %s: na=%d no=%d first_a=%d last_a=%d first_o=%d\n", m, na, no, first_a, last_a, first_o; exit 1 } }
+                    '\'' || { printf "%s\n" "$out"; exit 1; }
+                done; echo "GFX GLASS DYN OK"'
         fi
         run "test_gfx_mf_p2p3_1440 glass_d11 (D9-1/PIC-6: D3D11 DISCARD glass alpha vs FLIP_DISCARD and non-glass opaque; WAYLAND_DEBUG)" "GFX GLASS WIRE OK" \
             sh -c 'for spec in "d11_glass_discard:alpha" "d11_glass_flip:opaque" "d11_opaque_bgra:opaque"; do

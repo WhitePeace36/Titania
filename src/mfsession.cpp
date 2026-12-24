@@ -2724,15 +2724,13 @@ static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) 
 namespace {
 class Session;
 
-class EventListener;
-
 /* Weak anchor shared between Session and its EventListeners so EventListener does not
  * form a COM refcount cycle with Session if released without Shutdown()/Close(). */
 struct SessionAnchor {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t rearm_cond;
     Session *session = nullptr;
-    EventListener *rearm_head = nullptr;   /* listeners between rearm decision and BeginGetEvent return */
+    int rearming = 0;   /* listeners between rearm decision and BeginGetEvent return */
     LONG refs = 1;
     explicit SessionAnchor(Session *s) : session(s)
     {
@@ -2747,7 +2745,6 @@ struct SessionAnchor {
         pthread_cond_destroy(&rearm_cond);
         pthread_mutex_destroy(&lock);
     }
-    bool has_other_rearming_locked() const;
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
 };
@@ -2761,15 +2758,10 @@ public:
     bool stopped = false; /* guarded by anchor->lock */
     bool dead = false;    /* guarded by anchor->lock: no BeginGetEvent pending */
     bool discarded = false; /* guarded by anchor->lock: session shutting down */
-    bool rearm_multi = false; /* guarded by anchor->lock: >1 distinct threads rearming */
-    int rearming = 0;     /* guarded by anchor->lock: active BeginGetEvent calls */
-    pthread_t rearm_tid = {}; /* guarded by anchor->lock: valid when rearming > 0 && !rearm_multi */
-    EventListener *rearm_next = nullptr; /* guarded by anchor->lock: link in anchor->rearm_head */
     uint64_t generation = 0; /* guarded by anchor->lock: incremented on park/reuse */
     std::deque<IMFMediaEvent_ *> parked_events; /* kind==2 sample requests buffered while parked */
     EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k);
     ~EventListener();
-    void end_rearm_locked();
     static void end_rearm_undo(void *p);
     void stop() { tt::ScopedLock lk(anchor->lock); stopped = true; generation++; }
     bool is_stopped_or_stale(uint64_t ev_gen) const { tt::ScopedLock lk(anchor->lock); return stopped || generation != ev_gen; }
@@ -3111,6 +3103,7 @@ public:
         teardown();
         std::vector<EventListener *> drop;
         std::deque<IMFMediaEvent_ *> drop_ev;
+        tt_undo_left();   /* flush any jumped-out rearm pins on this stack before taking anchor_->lock */
         {
             tt::ScopedLock lk(anchor_->lock);
             drop.swap(parked_);
@@ -3123,8 +3116,8 @@ public:
                 }
             }
             /* PLY-5 (MF-R): wait for any listener on another thread that already decided to rearm
-             * before shutting down sinks / returning from Shutdown, skipping self-thread to avoid deadlock. */
-            while (anchor_->has_other_rearming_locked() && !tt_process_in_exit_process())
+             * before shutting down sinks / returning from Shutdown, excluding this thread's own pins. */
+            while (anchor_->rearming > (int)tt_pin_count(anchor_) && !tt_process_in_exit_process())
                 pthread_cond_wait(&anchor_->rearm_cond, &anchor_->lock);
         }
         for (auto *pe : drop_ev) pe->Release();
@@ -4598,31 +4591,15 @@ public:
     }
 };
 
-bool SessionAnchor::has_other_rearming_locked() const
-{
-    pthread_t me = pthread_self();
-    for (EventListener *e = rearm_head; e; e = e->rearm_next)
-        if (e->rearm_multi || !pthread_equal(e->rearm_tid, me)) return true;
-    return false;
-}
-void EventListener::end_rearm_locked()
-{
-    if (rearming > 0 && --rearming == 0) {
-        rearm_multi = false;
-        EventListener **pp = &anchor->rearm_head;
-        while (*pp && *pp != this) pp = &(*pp)->rearm_next;
-        if (*pp == this) *pp = rearm_next;
-        rearm_next = nullptr;
-        pthread_cond_broadcast(&anchor->rearm_cond);
-    }
-}
 void EventListener::end_rearm_undo(void *p)
 {
     if (!p) return;
     EventListener *self = (EventListener *)p;
     tt::ScopedLock lk(self->anchor->lock);
     self->dead = true;
-    self->end_rearm_locked();
+    tt_pin_drop(self->anchor);
+    if (self->anchor->rearming > 0) self->anchor->rearming--;
+    pthread_cond_broadcast(&self->anchor->rearm_cond);
 }
 static int mf_rearm_gap_ms()
 {
@@ -4678,19 +4655,11 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
         {
             tt::ScopedLock lk(anchor->lock);
             rearm = (!stopped || parked_keep) && !dead && !discarded;
-            if (!rearm) {
+            if (!rearm || !tt_pin_add(anchor)) {
+                rearm = false;
                 dead = true;
             } else {
-                pthread_t me = pthread_self();
-                if (rearming == 0) {
-                    rearm_tid = me;
-                    rearm_multi = false;
-                    rearm_next = anchor->rearm_head;
-                    anchor->rearm_head = this;
-                } else if (!pthread_equal(rearm_tid, me)) {
-                    rearm_multi = true;
-                }
-                rearming++;
+                anchor->rearming++;
                 rearm_undo.held(this);
             }
         }
@@ -4700,7 +4669,9 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
             { tt::AppCall app; rhr = gen->BeginGetEvent(this, nullptr); }
             tt::ScopedLock lk(anchor->lock);
             if (rhr < 0) dead = true;
-            end_rearm_locked();
+            tt_pin_drop(anchor);
+            if (anchor->rearming > 0) anchor->rearming--;
+            pthread_cond_broadcast(&anchor->rearm_cond);
             rearm_undo.end();
         }
         if (s) {

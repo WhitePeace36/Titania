@@ -1238,18 +1238,25 @@ struct D3DPresentParams {
     DWORD flags;
     UINT rate, interval;
 };
+struct D3DCreationParams {
+    UINT adapter, dev_type;
+    HWND focus_window;
+    DWORD behavior;
+};
 #ifdef __x86_64__
 static_assert(sizeof(DxgiSwapDesc) == 72 && offsetof(DxgiSwapDesc, hwnd) == 48 && offsetof(DxgiSwapDesc, swap_effect) == 60);
 static_assert(sizeof(D3DPresentParams) == 64 && offsetof(D3DPresentParams, swap_effect) == 24 && offsetof(D3DPresentParams, device_window) == 32);
+static_assert(sizeof(D3DCreationParams) == 24 && offsetof(D3DCreationParams, focus_window) == 8);
 #else
 static_assert(sizeof(DxgiSwapDesc) == 60 && offsetof(DxgiSwapDesc, hwnd) == 44 && offsetof(DxgiSwapDesc, swap_effect) == 52);
 static_assert(sizeof(D3DPresentParams) == 56 && offsetof(D3DPresentParams, swap_effect) == 24 && offsetof(D3DPresentParams, device_window) == 28);
+static_assert(sizeof(D3DCreationParams) == 16 && offsetof(D3DCreationParams, focus_window) == 8);
 #endif
 
 enum {
     FAC_CreateSwapChain = 10,
     D3D9_CreateDevice = 16, D3D9EX_CreateDeviceEx = 20,
-    D3D9DEV_CreateAdditionalSwapChain = 13, D3D9DEV_Reset = 16, D3D9DEVEX_ResetEx = 132,
+    D3D9DEV_GetCreationParameters = 9, D3D9DEV_CreateAdditionalSwapChain = 13, D3D9DEV_Reset = 16, D3D9DEVEX_ResetEx = 132,
 };
 typedef HRESULT (WINAPI *dxgi_create_sc_t)(void *, void *, const DxgiSwapDesc *, void **);
 typedef HRESULT (WINAPI *dxgi_create_sc_hwnd_t)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **);
@@ -1287,11 +1294,16 @@ bool patch_dxvk_slot(void *ref_fn, void **vt, unsigned slot, void **orig_out, vo
     }
     return *orig_out != NULL;
 }
-void d3d9_record_pp(HWND focus, const D3DPresentParams *pp)
+void d3d9_record_pp(void *dev, HWND focus, const D3DPresentParams *pp)
 {
     D3DPresentParams p = {};
     if (!pp || !tt_peek_copy(&p, pp, sizeof p)) return;
     HWND h = p.device_window ? p.device_window : focus;
+    if (!h && dev) {
+        D3DCreationParams cp = {};
+        if (vf<HRESULT (WINAPI *)(void *, D3DCreationParams *)>(dev, D3D9DEV_GetCreationParameters)(dev, &cp) >= 0)
+            h = cp.focus_window;
+    }
     if (h) tt_vk_set_blt_hwnd(h, p.swap_effect >= 1 && p.swap_effect <= 3);   /* DISCARD(1), FLIP(2), COPY(3); not FLIPEX(5) */
 }
 HRESULT WINAPI hk_dxgi_create_sc(void *fac, void *dev, const DxgiSwapDesc *d, void **out)
@@ -1310,45 +1322,46 @@ HRESULT WINAPI hk_dxgi_create_sc_hwnd(void *fac, void *dev, HWND hwnd, const Swa
 }
 HRESULT WINAPI hk_d3d9_add_sc(void *dev, D3DPresentParams *pp, void **out)
 {
-    d3d9_record_pp(NULL, pp);
+    d3d9_record_pp(dev, NULL, pp);
     return dxvk_d3d9_add_sc(dev, pp, out);
 }
 HRESULT WINAPI hk_d3d9_reset(void *dev, D3DPresentParams *pp)
 {
-    d3d9_record_pp(NULL, pp);
+    d3d9_record_pp(dev, NULL, pp);
     return dxvk_d3d9_reset(dev, pp);
 }
 HRESULT WINAPI hk_d3d9_reset_ex(void *dev, D3DPresentParams *pp, void *dm)
 {
-    d3d9_record_pp(NULL, pp);
+    d3d9_record_pp(dev, NULL, pp);
     return dxvk_d3d9_reset_ex(dev, pp, dm);
 }
 void hook_d3d9_dev_vtable(void *dev, bool is_ex)
 {
-    if (!dev || !d3d9_ref_fn || __atomic_load_n(&d3d9_dev_hooked, __ATOMIC_ACQUIRE)) return;
+    void *ref = __atomic_load_n(&d3d9_ref_fn, __ATOMIC_ACQUIRE);
+    if (!dev || !ref || __atomic_load_n(&d3d9_dev_hooked, __ATOMIC_ACQUIRE)) return;
     void **vt = *(void ***)dev;
-    patch_dxvk_slot(d3d9_ref_fn, vt, D3D9DEV_CreateAdditionalSwapChain, (void **)&dxvk_d3d9_add_sc, (void *)hk_d3d9_add_sc);
-    patch_dxvk_slot(d3d9_ref_fn, vt, D3D9DEV_Reset, (void **)&dxvk_d3d9_reset, (void *)hk_d3d9_reset);
-    if (is_ex) patch_dxvk_slot(d3d9_ref_fn, vt, D3D9DEVEX_ResetEx, (void **)&dxvk_d3d9_reset_ex, (void *)hk_d3d9_reset_ex);
+    patch_dxvk_slot(ref, vt, D3D9DEV_CreateAdditionalSwapChain, (void **)&dxvk_d3d9_add_sc, (void *)hk_d3d9_add_sc);
+    patch_dxvk_slot(ref, vt, D3D9DEV_Reset, (void **)&dxvk_d3d9_reset, (void *)hk_d3d9_reset);
+    if (is_ex) patch_dxvk_slot(ref, vt, D3D9DEVEX_ResetEx, (void **)&dxvk_d3d9_reset_ex, (void *)hk_d3d9_reset_ex);
     if (is_ex && dxvk_d3d9_reset_ex) __atomic_store_n(&d3d9_dev_hooked, true, __ATOMIC_RELEASE);
 }
 HRESULT WINAPI hk_d3d9_create_dev(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void **out)
 {
-    d3d9_record_pp(focus, pp);
+    d3d9_record_pp(NULL, focus, pp);
     HRESULT hr = dxvk_d3d9_create_dev(d3d, ad, dt, focus, fl, pp, out);
     if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, false);
     return hr;
 }
 HRESULT WINAPI hk_d3d9_create_dev_base(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void **out)
 {
-    d3d9_record_pp(focus, pp);
+    d3d9_record_pp(NULL, focus, pp);
     HRESULT hr = dxvk_d3d9_create_dev_base(d3d, ad, dt, focus, fl, pp, out);
     if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, false);
     return hr;
 }
 HRESULT WINAPI hk_d3d9_create_dev_ex(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void *dm, void **out)
 {
-    d3d9_record_pp(focus, pp);
+    d3d9_record_pp(NULL, focus, pp);
     HRESULT hr = dxvk_d3d9_create_dev_ex(d3d, ad, dt, focus, fl, pp, dm, out);
     if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, true);
     return hr;
@@ -1382,7 +1395,7 @@ void hook_glass_d3d(void)
             void *c9 = gpa(m, "Direct3DCreate9");
             void **vt_ex = NULL;
             if (c9ex) {
-                d3d9_ref_fn = c9ex;
+                __atomic_store_n(&d3d9_ref_fn, c9ex, __ATOMIC_RELEASE);
                 void *d = NULL;
                 if (((HRESULT (WINAPI *)(UINT, void **))c9ex)(32, &d) >= 0 && d) {
                     vt_ex = *(void ***)d;
@@ -1392,7 +1405,7 @@ void hook_glass_d3d(void)
                 }
             }
             if (c9) {
-                if (!d3d9_ref_fn) d3d9_ref_fn = c9;
+                if (!__atomic_load_n(&d3d9_ref_fn, __ATOMIC_ACQUIRE)) __atomic_store_n(&d3d9_ref_fn, c9, __ATOMIC_RELEASE);
                 if (void *d = ((void *(WINAPI *)(UINT))c9)(32)) {
                     void **vt = *(void ***)d;
                     if (vt != vt_ex)
