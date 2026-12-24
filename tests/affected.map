@@ -11543,3 +11543,8 @@ src/prefix_tools.cpp          ^test_dcomp_gfx_1440 gfx18\b
 src/d3dcompiler.cpp           ^test_dcomp_gfx_1440 ansi1\b
 src/gdi_region.cpp            ^test_dcomp_gfx_1440 w5\b
 tests/test_dcomp_gfx_1440.c   ^test_dcomp_gfx_1440\b
+
+src/wayland_surface.cpp       ^test_monitors_1440\b
+src/wayland.cpp               ^test_monitors_1440\b
+src/user32_display.cpp        ^test_monitors_1440\b
+tests/test_monitors_1440.c    ^test_monitors_1440\b

@@ -2190,6 +2190,29 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "dwm on KWin with two outputs" "kwin_wayland not installed"
 fi
 #@ kwin2
+#@ kwinscale
+if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null && command -v kscreen-doctor >/dev/null && want kwinscale; then
+    KBUS=$(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null)
+    KBUS_ADDR=$(echo "$KBUS" | sed -n 1p); KBUS_PID=$(echo "$KBUS" | sed -n 2p); KWIN_BUSES="$KWIN_BUSES $KBUS_PID"
+    KPID= KCFG=
+    if [ -n "$KBUS_ADDR" ]; then
+        KCFG=$(mktemp -d); kwin_start titania-kwin-scale-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
+    fi
+    if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
+        WAYLAND_DISPLAY=titania-kwin-scale-$$ DBUS_SESSION_BUS_ADDRESS="$KBUS_ADDR" timeout 10 kscreen-doctor output.Virtual-0.scale.1.5 output.Virtual-1.scale.1 >/dev/null 2>&1
+        if command -v wayland-info >/dev/null; then
+            timeout 5 sh -c 'until WAYLAND_DISPLAY="$1" wayland-info 2>/dev/null | grep -q "logical_width: 853"; do sleep 0.05; done' - titania-kwin-scale-$$
+        else sleep 0.3; fi
+        run "test_monitors_1440 (WND-3: fractional-scale resizable client size without off-by-1 or extra WM_SIZE; WND-4: multi-monitor real Wayland output in window_monitor, GetDpiForWindow, MonitorFromWindow, initial WM_DPICHANGED)" "MONITORS 1440 OK" \
+            env WAYLAND_DISPLAY=titania-kwin-scale-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_monitors_1440.exe
+        kwin_lives "test_monitors_1440" titania-kwin-scale-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
+        kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
+    else kwin_missing "test_monitors_1440"; fi
+    [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
+    [ -n "$KCFG" ] && rm -rf -- "$KCFG"
+elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && want kwinscale; then skip "test_monitors_1440" "kwin_wayland or kscreen-doctor not installed"
+fi
+#@ kwinscale
 # swapchains on another process's window with explicit sync: KWin has linux-drm-syncobj-v1 (headless
 # Weston, above, does not), on its virtual backend and a private D-Bus
 #@ remote

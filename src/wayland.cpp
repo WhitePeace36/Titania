@@ -141,8 +141,10 @@ static void update_monitor_geom(wl_monitor *m)
         m->scale = (double)m->native_w / (double)m->logical_w;
         /* snap to exact 120ths when close (e.g. 125% = 150/120, 150% = 180/120, 175% = 210/120) */
         uint32_t s120 = (uint32_t)lround(m->scale * 120.0);
-        if (s120 >= 120 && fabs(m->scale - (double)s120 / 120.0) < 0.005) m->scale120 = s120;
-        else m->scale120 = 0;
+        if (s120 >= 120 && fabs(m->scale - (double)s120 / 120.0) < 0.005) {
+            m->scale120 = s120;
+            m->scale = (double)s120 / 120.0;
+        } else m->scale120 = 0;
     }
 }
 static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *make, const char *model, int32_t tr)
@@ -801,6 +803,38 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
 }
 
 /* which outputs the toplevel surface is on */
+extern void tt_user_on_window_monitor(HWND h, int mon_id);
+static void output_scale_changed_locked(struct tt_wl_window *ww, int oi, bool *need_flush, tt_window **notify_win, uint32_t *notify_dpi)
+{
+    if (ww->is_popup || ww->is_layer || !tt_user32::proc_dpi_aware()) return;
+    double ds = dpi_scale_locked(ww);
+    if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
+        int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
+        int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
+        if (nw != ww->surf_w || nh != ww->surf_h) {
+            ww->surf_w = nw; ww->surf_h = nh;
+            size_limits(ww);
+            if (ww->configured && ww->shown && ww->surface) {
+                prepare_background_locked(ww);
+                if (ww->configured && ww->shown && ww->surface) {
+                    update_vk_viewport(ww);
+                    attach_background(ww);
+                    update_constraint(ww);
+                    wl_surface_commit(ww->surface);
+                    *need_flush = true;
+                }
+            }
+        }
+    }
+    if (ww->win && ww->shown) {
+        tt_monitor *m = wl.monitors[oi];
+        uint32_t s120 = (m && m->scale120) ? m->scale120 : ww->scale120;
+        double ms = (m && m->scale > 0.0) ? m->scale : ds;
+        uint32_t dpi = s120 ? ((s120 * 4u + 2u) / 5u) : (uint32_t)lround(96.0 * ms);
+        *notify_dpi = dpi ? dpi : 96u;
+        *notify_win = ww->win;
+    }
+}
 static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
@@ -815,34 +849,9 @@ static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
         if (!seen && ww->nouts < 16) ww->outs[ww->nouts++] = o;
         struct wl_output *prev_out = ww->out_last;
         ww->out_last = o;
-        if (prev_out && prev_out != o && !ww->is_popup && !ww->is_layer && tt_user32::proc_dpi_aware()) {
-            double ds = dpi_scale_locked(ww);
-            if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
-                int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
-                int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
-                if (nw != ww->surf_w || nh != ww->surf_h) {
-                    ww->surf_w = nw; ww->surf_h = nh;
-                    size_limits(ww);
-                    if (ww->configured && ww->shown && ww->surface) {
-                        prepare_background_locked(ww);
-                        if (ww->configured && ww->shown && ww->surface) {
-                            update_vk_viewport(ww);
-                            attach_background(ww);
-                            update_constraint(ww);
-                            wl_surface_commit(ww->surface);
-                            need_flush = true;
-                        }
-                    }
-                }
-            }
-            if (ww->win) {
-                tt_monitor *m = wl.monitors[oi];
-                uint32_t s120 = ww->scale120 ? ww->scale120 : (m ? m->scale120 : 0);
-                notify_dpi = s120 ? ((s120 * 4u + 2u) / 5u) : (uint32_t)lround(96.0 * ds);
-                if (!notify_dpi) notify_dpi = 96;
-                notify_win = ww->win;
-            }
-        }
+        if (ww->win && ww->shown)
+            tt_user_on_window_monitor(ww->win->hwnd, (!ww->is_popup && !ww->is_layer) ? (int)wl.monitors[oi]->id : -1);
+        if (prev_out != o) output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
     }
     tt_wl_unlock();
     if (need_flush) wl_mark_flush();
@@ -851,15 +860,25 @@ static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
 static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
+    bool need_flush = false;
+    tt_window *notify_win = NULL;
+    uint32_t notify_dpi = 0;
     tt_wl_lock();
     if (!ww || s != ww->surface) { tt_wl_unlock(); return; }
     int w = 0;
     for (int k = 0; k < ww->nouts; k++)
         if (ww->outs[k] != o && output_index(ww->outs[k]) >= 0) ww->outs[w++] = ww->outs[k];
     ww->nouts = w;
+    struct wl_output *prev_out = ww->out_last;
     if (ww->out_last == o || (ww->out_last && output_index(ww->out_last) < 0))
         ww->out_last = ww->nouts > 0 ? ww->outs[0] : NULL;
+    int oi = ww->out_last ? output_index(ww->out_last) : -1;
+    if (ww->win && !ww->is_popup && !ww->is_layer)
+        tt_user_on_window_monitor(ww->win->hwnd, (oi >= 0 && ww->shown) ? (int)wl.monitors[oi]->id : -1);
+    if (oi >= 0 && ww->out_last != prev_out) output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
     tt_wl_unlock();
+    if (need_flush) wl_mark_flush();
+    if (notify_win && notify_dpi) tt_user_on_dpi_changed(notify_win, notify_dpi);
 }
 static void surf_scale(void *d, struct wl_surface *s, int32_t f) {}
 static void surf_transform(void *d, struct wl_surface *s, uint32_t t) {}

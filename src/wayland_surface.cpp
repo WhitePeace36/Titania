@@ -1936,9 +1936,12 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     if (!compositor_sized && !ww->cfg_fullscreen && has_pending_size) {
         /* compositor suggested a size for a floating window (e.g. interactive resize); xdg-shell 0 means keep own axis */
         if (ww->resizable && !deco_size) {
-            report_w = ww->pending_w > 0 ? (s > 1.0 ? std::max(1, (int)lround(pw * s)) : pw) : ww->app_w;
-            report_h = ww->pending_h > 0 ? (s > 1.0 ? std::max(1, (int)lround(ph * s)) : ph) : ww->app_h;
-            sized = true;
+            /* Keep app_w/app_h per axis when the compositor echoes our own rounded logical size (WND-3). */
+            bool w_chg = ww->pending_w > 0 && ww->pending_w != app_surf_w;
+            bool h_chg = ww->pending_h > 0 && ww->pending_h != app_surf_h;
+            report_w = w_chg ? (s > 1.0 ? std::max(1, (int)lround(pw * s)) : pw) : ww->app_w;
+            report_h = h_chg ? (s > 1.0 ? std::max(1, (int)lround(ph * s)) : ph) : ww->app_h;
+            sized = w_chg || h_chg;
         } else { ww->surf_w = app_surf_w; ww->surf_h = app_surf_h; }
     }
     ww->app_w = report_w; ww->app_h = report_h;
@@ -2006,7 +2009,6 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
     tt_wl_lock();
     if (f == ww->fscale) {
         double s = scale120 / 120.0;
-        bool had_scale = ww->scale120 != 0 || ww->scale > 0.0;
         if (ww->scale120 != scale120 || ww->scale != s) {
             ww->scale120 = scale120;
             ww->scale = s;
@@ -2031,7 +2033,7 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
                         }
                     }
                 }
-                if (had_scale && ww->win && ww->shown) {
+                if (ww->win && ww->shown && ww->out_last) {
                     uint32_t dpi = (scale120 * 4u + 2u) / 5u;
                     pending_dpi_notes.push_back({ ww->win, dpi ? dpi : 96u });
                     __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
@@ -2044,9 +2046,13 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
 }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 
+extern void tt_user_on_window_monitor(HWND h, int mon_id);
+
 void tt_wl::create_bare_surface(struct tt_wl_window *ww, bool with_pace)
 {
-    if (ww->surface || !wl.ok) return;
+    if (ww->surface) return;
+    if (ww->win) tt_user_on_window_monitor(ww->win->hwnd, -1);
+    if (!wl.ok) return;
     ww->surface = wl_compositor_create_surface(wl.compositor);
     static uint64_t serials;   /* under tt_wl_lock */
     ww->surf_serial = ++serials;
@@ -2110,6 +2116,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));
     if (!ww) return NULL;   /* out of memory: the window has no surface, as without a compositor */
     ww->win = w;
+    tt_user_on_window_monitor(w->hwnd, -1);
     ww->cached_title = wire_title(tt_user32_dup_title_utf8(w));
     ww->scale = 0.0;   /* 0: no fractional scale received yet (dpi_scale_locked falls back to monitor scale) */
     ww->gdi_last = -1;
