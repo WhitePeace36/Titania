@@ -11394,6 +11394,7 @@ src/seh.cpp                   ^test_stack_room_1440\b
 src/seh32.cpp                 ^test_stack_room_1440\b
 src/seh_host_unwind.cpp       ^test_stack_room_1440\b
 src/stack_room.h              ^test_stack_room_1440\b
-src/fiber.cpp                 ^test_stack_room_1440 fiber\b
+src/fiber.cpp                 ^test_stack_room_1440 (fiber|sizes|locked)\b
+src/user32_hooks.cpp           ^test_stack_room_1440 hook\b
 src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
 tests/test_stack_room_1440.c  ^test_stack_room_1440\b

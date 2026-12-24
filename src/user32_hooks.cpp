@@ -128,7 +128,12 @@ static hook_frame *ensure_frames(void)
     if (f) { frames = f; pthread_setspecific(hook_frames_key, f); }
     return f;
 }
-static bool on_stack(uintptr_t sp) { return sp >= tt_low_in_room(TEB_FIELD(uintptr_t, TEB_StackLimit)) && sp < TEB_FIELD(uintptr_t, TEB_StackBase); }
+/* (or in the room below it, where an overflow leaves hooks: bug, SKV-2) */
+static bool on_stack(uintptr_t sp)
+{
+    const uintptr_t lo = tt_stack_low(tt_teb());
+    return sp < TEB_FIELD(uintptr_t, TEB_StackBase) && (sp >= lo || sp >= tt_stack_room_low(lo, sp));
+}
 static void frame_drop(int i)   /* and the hook's hold */
 {
     tt_hook *h = frames[i].hook;

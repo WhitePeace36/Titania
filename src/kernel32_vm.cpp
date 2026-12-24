@@ -1250,8 +1250,8 @@ static uintptr_t stack_room(tt_thread *t, uintptr_t lo, uintptr_t hi, uintptr_t 
  * makes calls. It is not told again when the call returns (tt_stack_end_quiet) */
 static __thread bool stack_end_told;
 static __thread bool stack_end_lost;   /* used up by the runtime's code, but the return to the program was not found (code without CFI): it is not told */
-__thread uintptr_t tt_stack_room_of;             /* the stack whose room this thread is using (0 again at a fiber switch) */
-static __thread uintptr_t stack_room_floor;      /* and where that ends */
+__thread uintptr_t tt_stack_room_of;             /* the stack whose room this thread is using (a fiber switch sets both) */
+__thread uintptr_t tt_stack_room_floor;          /* and where that ends */
 /* (mem_lock) pages from the end of a stack or its room, closed until a call needs them again */
 static void stack_close_locked(uintptr_t from, uintptr_t to)
 {
@@ -1505,9 +1505,9 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
     }
     if (below) {
         /* (with the lock the table may be half changed: every room has at least TT_STACK_ROOM_LEAST) */
-        floor = !mine ? tt_vm_stack_floor(lo) : tt_stack_room_of == lo ? stack_room_floor : lo == (uintptr_t)tt_win_stack_of(t)->base ? lo - TT_STACK_ROOM_LEAST : lo;
+        floor = !mine ? tt_vm_stack_floor(lo) : tt_stack_room_of == lo ? tt_stack_room_floor : lo == (uintptr_t)tt_win_stack_of(t)->base ? lo - TT_STACK_ROOM_LEAST : lo;
         if (floor == lo || page < floor + 0x1000 || sp < floor || sp > hi) return 0;
-        if (!mine) { tt_stack_room_of = lo; stack_room_floor = floor; }
+        if (!mine) { tt_stack_room_of = lo; tt_stack_room_floor = floor; }
         const uintptr_t more = lo - page + 0xF000;
         last = floor + 0x1000 + TT_STACK_ROOM_LAST;
         touched = page;
@@ -1628,9 +1628,10 @@ extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot)
 /* The program is in the room and its overflow cannot wait (stack_room.h). Is the touch of `at` with the stack pointer there its own? */
 extern "C" bool tt_stack_room_told_at(tt_thread *t, uintptr_t at, uintptr_t sp)
 {
-    if (!t || !(t->so_slot || stack_end_lost) || stack_end_told || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
-    const uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), floor = at < lo + 0x1000 && sp < lo + 0x1000 ? tt_vm_stack_floor(lo) : lo;
-    return floor != lo && at >= floor && sp >= floor;
+    /* (the slot of a call that was left lies below. The probe of a frame larger than a page touches the room with sp still above it: bug, SKV-1) */
+    if (!t || !((uintptr_t)t->so_slot > sp || stack_end_lost) || stack_end_told || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    const uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), floor = at < lo + 0x1000 ? tt_vm_stack_floor(lo) : lo;
+    return floor != lo && at >= floor && sp >= floor && sp < *(uintptr_t *)(t->teb + TEB_StackBase);
 }
 /* it gets it now: the rest of the room is for the handlers */
 extern "C" void tt_stack_room_open(tt_thread *t)

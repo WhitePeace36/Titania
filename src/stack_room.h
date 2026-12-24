@@ -16,7 +16,7 @@ constexpr SIZE_T TT_STACK_ROOM_LAST = 0x20000u;
 NTSTATUS tt_vm_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR zero_bits, SIZE_T room);
 void tt_vm_stack_free(void *base);
 void tt_vm_stack_trim(uint8_t *lo, uint8_t *lim);
-extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_stack_room_of;   /* kernel32_vm.cpp */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_stack_room_of, tt_stack_room_floor;   /* kernel32_vm.cpp */
 /* The program's code runs in the room, called back by a call that had used up the stack: another call from there may never return, so
  * the overflow that is pending cannot wait for that. */
 extern "C" uintptr_t tt_stack_room_low(uintptr_t lo, uintptr_t here);

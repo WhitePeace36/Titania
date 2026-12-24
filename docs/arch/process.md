@@ -227,8 +227,9 @@ process and its children always see each other.
   2 MiB minus the stack on i386 (1.25 MiB minus the stack from a program's 33rd thread on, so that many threads take
   little more of the 4 GiB than on Windows; 256 KiB at least), without access. Only a fault in host code opens it
   (`tt_vm_stack_host`), in growing steps, so a call costs nothing; the program's own code faults there as below any
-  stack. When such a call returns, the guard pages go back in place if the program's own frames leave room for them; if not,
-  the program gets its `STATUS_STACK_OVERFLOW` there, once (`tt_stack_end_quiet`). The room's memory goes back with the thread.
+  stack, but while its overflow is pending (a callback that runs in the room) such a fault, or the use of the room's last 128 KiB, which open
+  page by page, is the `STATUS_STACK_OVERFLOW`. A fiber's room is that last part only.
+  When such a call returns, the guard pages go back in place if the program's own frames leave room for them; if not, the program gets its `STATUS_STACK_OVERFLOW` there, once (`tt_stack_end_quiet`). The room's memory goes back with the thread.
 - **A guard page under the runtime's own frames**: `VirtualProtect` runs on the program's stack, Windows' on the kernel's. A page
   that it takes from itself while it holds `mem_lock` is opened at once, and `mem_lock_leave` notes the guard as used up
   (`mem_stack_own`), as on Windows when the call returns to that page.

@@ -11,6 +11,10 @@
  *   reset      callback, but the program sets the guard pages itself, as the _resetstkoflw of the static C runtime does (BKT-1, BKT-3)
  *   fiber      callback and apc on the stack of a fiber (BKR-1); and callback with a wait at each level
  *              below the end of the stack: the overflow comes inside the wait, nothing of that is left at the event
+ *   sizes      callback with frames of 4 to 8 KB, on a thread and on a fiber: the program's own probe of a frame larger than a page is the
+ *              first touch below the stack, with the stack pointer still above that (SKV-1)
+ *   hook       callback, and below the end of the stack a window hook that the overflow leaves: later messages still call it (SKV-2)
+ *   locked     VirtualAlloc with 0.2 to 5 KB left on a fiber: its first touch below the stack is made under the runtime's lock (SKV-3)
  *   raise      RaiseException with 60 to 24 KB of stack left, also in an APC, reaches a frame's handler with its code (KR1R-2):
  *              recorded down to 24 KB, rows q1440.deep.*
  *   noreset    callback, without a reset the second overflow is no STATUS_STACK_OVERFLOW (RUN18-ANSWERS BX 2)
@@ -28,10 +32,10 @@ static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fflush(stdout); fails++; } } while (0)
 #define NI __attribute__((noinline))
 #define STACK_LOW() (*(ULONG_PTR *)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1478 : 0xE0C)))
-enum { CALLBACKS, APCS, MESSAGES, RPC, HANDLERS, WAITS, ROUNDS = 6 };
+enum { CALLBACKS, APCS, MESSAGES, RPC, HANDLERS, WAITS, HOOKS, ROUNDS = 6 };
 
 static __thread jmp_buf over_jb, *level_jb;
-static __thread int depth, round_, by_frame, over, kind;
+static __thread int depth, round_, by_frame, over, kind, wide, sent, going_on;
 static volatile LONG overflows;
 static volatile DWORD last_code;
 static int no_reset;
@@ -45,6 +49,7 @@ static LONG CALLBACK over_veh(EXCEPTION_POINTERS *ep)
     if (c == 0xE0001440 && level_jb) { jmp_buf *j = level_jb; level_jb = NULL; longjmp(*j, 1); }
     last_code = c;
     if (c != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    if (going_on) return EXCEPTION_CONTINUE_EXECUTION;
     if (InterlockedIncrement(&overflows) == 2 && no_reset) TerminateProcess(GetCurrentProcess(), 81);
     if (by_frame) return EXCEPTION_CONTINUE_SEARCH;
     longjmp(over_jb, 1);
@@ -83,7 +88,7 @@ static void level(volatile char *frame)
     if (v) VirtualFree(v, 0, MEM_RELEASE);
     HeapFree(GetProcessHeap(), 0, p);
 }
-#define FRAME() volatile char *frame = alloca(16 + 112 * (round_ % ROUNDS)); level(frame)
+#define FRAME() volatile char *frame = alloca(16 + 112 * (round_ % ROUNDS) + wide); level(frame)
 static BOOL CALLBACK deeper(LPWSTR name) { (void)name; FRAME(); EnumSystemCodePagesW(deeper, CP_INSTALLED); return frame[0] != 1; }
 static void CALLBACK deeper_apc(ULONG_PTR p)
 {
@@ -125,13 +130,30 @@ static BOOL CALLBACK deeper_handlers(LPWSTR name)
     EnumSystemCodePagesW(deeper_handlers, CP_INSTALLED);
     return frame[0] != 1;
 }
+static volatile LONG hook_calls;
+static LRESULT CALLBACK left_hook(int code, WPARAM w, LPARAM l)
+{
+    hook_calls++;
+    if (kind == HOOKS) EnumSystemCodePagesW(deeper, CP_INSTALLED);
+    return CallNextHookEx(NULL, code, w, l);
+}
+static BOOL CALLBACK deeper_hook(LPWSTR name)
+{
+    FRAME();
+    (void)name;
+    if ((ULONG_PTR)frame < STACK_LOW() && !sent++) SendMessageW(window, WM_NULL, 0, 0);
+    EnumSystemCodePagesW(deeper_hook, CP_INSTALLED);
+    return frame[0] != 1;
+}
 static void recurse(void)
 {
+    sent = 0;
     if (kind == CALLBACKS) deeper(NULL);
     else if (kind == APCS) deeper_apc(0);
     else if (kind == WAITS) deeper_wait(NULL);
     else if (kind == MESSAGES) SendMessageW(window, WM_APP, 0, 0);
     else if (kind == HANDLERS) deeper_handlers(NULL);
+    else if (kind == HOOKS) deeper_hook(NULL);
     else deeper_rpc();
 }
 
@@ -180,6 +202,58 @@ static void CALLBACK over_fiber(void *home)
     overflow_rounds("fiber, wait", WAITS, 0, 0);
     SwitchToFiber(home);
 }
+static void sizes(void)
+{
+    for (wide = 0x1000; wide < 0x2000; wide += 48) overflow_rounds(group, CALLBACKS, 0, 0);
+    wide = 0;
+}
+static void CALLBACK sizes_fiber(void *home) { sizes(); SwitchToFiber(home); }
+static __thread int left_bytes, came_back;
+static NI void call_at_end(void)
+{
+    going_on = 1;   /* (the program's own overflow, by the probe of this frame) */
+    volatile char *p = alloca((ULONG_PTR)__builtin_frame_address(0) - STACK_LOW() - 0x1000 - left_bytes);
+    p[0] = 1;
+    going_on = 0;
+    VirtualFree(VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), 0, MEM_RELEASE);
+}
+static void CALLBACK locked_fiber(void *home)
+{
+    if (!setjmp(over_jb)) call_at_end();
+    going_on = 0; came_back++;
+    SwitchToFiber(home);
+}
+static void locked(void)
+{
+    void *home = ConvertThreadToFiber(NULL);
+    int n = 0;
+    for (left_bytes = 208; left_bytes < 0x1400; left_bytes += 32, n++) {
+        void *f = CreateFiber(0x40000, locked_fiber, home);
+        CHECK(f != NULL, "CreateFiber: %lu", GetLastError());
+        if (!f) return;
+        SwitchToFiber(f);
+        DeleteFiber(f);
+    }
+    CHECK(came_back == n, "%d of %d", came_back, n);
+}
+static void make_window(WNDPROC proc)
+{
+    WNDCLASSW wc = { .lpfnWndProc = proc, .lpszClassName = L"stack_room_1440" };
+    RegisterClassW(&wc);
+    window = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    CHECK(window != NULL, "CreateWindowEx: %lu", GetLastError());
+}
+static void hook(void)
+{
+    make_window(DefWindowProcW);
+    HHOOK h = SetWindowsHookExW(WH_CALLWNDPROC, left_hook, NULL, GetCurrentThreadId());
+    CHECK(h != NULL, "SetWindowsHookEx: %lu", GetLastError());
+    for (int i = 0; i < 5; i++) overflow_rounds(group, HOOKS, 0, 0);
+    kind = CALLBACKS; hook_calls = 0;
+    SendMessageW(window, WM_NULL, 0, 0);
+    CHECK(hook_calls == 1, "%ld calls of the hook", hook_calls);
+    CHECK(UnhookWindowsHookEx(h), "UnhookWindowsHookEx: %lu", GetLastError());
+}
 static DWORD WINAPI over_thread(void *p)
 {
     (void)p;
@@ -190,16 +264,16 @@ static DWORD WINAPI over_thread(void *p)
     else if (!strcmp(group, "handlers")) overflow_rounds(group, HANDLERS, 0, 0);
     else if (!strcmp(group, "reset")) overflow_rounds(group, CALLBACKS, 0, 1);
     else if (!strcmp(group, "window")) {
-        WNDCLASSW wc = { .lpfnWndProc = deeper_proc, .lpszClassName = L"stack_room_1440" };
-        RegisterClassW(&wc);
-        window = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
-        CHECK(window != NULL, "CreateWindowEx: %lu", GetLastError());
+        make_window(deeper_proc);
         if (window) overflow_rounds(group, MESSAGES, 0, 0);
     } else if (!strcmp(group, "noreset")) {
         setjmp(over_jb);
         recurse();
-    } else {
-        void *f = CreateFiber(0x40000, over_fiber, ConvertThreadToFiber(NULL));
+    } else if (!strcmp(group, "hook")) hook();
+    else if (!strcmp(group, "locked")) locked();
+    else {
+        if (!strcmp(group, "sizes")) sizes();
+        void *f = CreateFiber(0x40000, !strcmp(group, "sizes") ? sizes_fiber : over_fiber, ConvertThreadToFiber(NULL));
         CHECK(f != NULL, "CreateFiber: %lu", GetLastError());
         SwitchToFiber(f);
         DeleteFiber(f);
@@ -249,12 +323,12 @@ int main(int argc, char **argv)
         CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess: %lu", GetLastError());
         CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == EXCEPTION_ACCESS_VIOLATION, "the process ends with %lx", code);
         TerminateProcess(pi.hProcess, 99);
-    } else if (strstr("callback frame apc window rpc handlers reset fiber noreset", group) && *group) {
+    } else if (strstr("callback frame apc window rpc handlers reset fiber sizes hook locked noreset", group) && *group) {
         no_reset = !strcmp(group, "noreset");
         AddVectoredExceptionHandler(1, over_veh);
         event = CreateEventW(NULL, FALSE, FALSE, NULL);
         on_thread(over_thread, NULL);
-    } else { printf("callback, frame, apc, window, rpc, handlers, reset, fiber, raise or noreset\n"); return 2; }
+    } else { printf("callback, frame, apc, window, rpc, handlers, reset, fiber, sizes, hook, locked, raise or noreset\n"); return 2; }
     if (!fails) printf("TEST_STACK_ROOM_1440 %s OK\n", group);
     return fails != 0;
 }
