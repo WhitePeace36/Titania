@@ -4,6 +4,7 @@
  */
 #include "user.h"
 #include "util/unwind_undo.h"
+#include "util/take_msg.h"
 #include "xwindow.h"
 #include "proclist.h"
 #include <sys/ioctl.h>
@@ -1137,13 +1138,12 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     if (!n) { *index = 0; return (LONG)0x80010120; }   /* RPC_E_NO_SYNC */
     auto wfmo = TT_BUILTIN_FN("kernel32", WaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, BOOL, DWORD, BOOL);
     auto mwfmo = TT_BUILTIN_FN("user32", MsgWaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, DWORD, DWORD, DWORD);
-    auto peek = TT_BUILTIN_FN("user32", PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT);
     auto dmsg = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
     bool all = flags & 1, alertable = flags & 2;
     bool implicit; int apt = current_apartment(&implicit);
     bool sta = apt == APT_STA || apt == APT_MAINSTA;
     DWORD r;
-    if (!sta || !mwfmo || !peek || n >= 64) r = wfmo(n, hs, all, ms, alertable);
+    if (!sta || !mwfmo || n >= 64) r = wfmo(n, hs, all, ms, alertable);
     else {
         /* Win11: check handles/APCs first so already-signaled handles or queued APCs return without pumping */
         r = wfmo(n, hs, all, 0, alertable);
@@ -1151,14 +1151,9 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
         if (r == WAIT_TIMEOUT && (flags & 0x10)) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED */
         /* Only COM's own calls and DDE messages are handled; everything else stays queued for the program, WM_QUIT too
          * (sweep169 CoWaitForMultipleHandles.*.two_DDE_and_WM_QUIT and WM_QUIT_and_WM_USER) */
-        bool quit = false;
-        WPARAM quit_code = 0;
         auto pump = [&](HWND h, UINT first, UINT last) {
             MSG m;
-            while (peek(&m, h, first, last, 1 /* PM_REMOVE */)) {
-                if (m.message == 0x0012 /* WM_QUIT */) { quit = true; quit_code = m.wParam; }   /* PeekMessage may give it for any range: put back below */
-                else dmsg(&m);
-            }
+            while (tt_user_take_msg(&m, h, first, last)) dmsg(&m);
         };
         uint64_t start = tt_monotonic_100ns();
         while (r == WAIT_TIMEOUT) {
@@ -1180,7 +1175,6 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
             if (r != WAIT_OBJECT_0 + n) break;
             r = WAIT_TIMEOUT;
         }
-        if (quit) TT_BUILTIN_FN("user32", PostQuitMessage, void, int)((int)quit_code);
     }
     if (r == WAIT_TIMEOUT) { if (!sta) *index = WAIT_TIMEOUT; return (LONG)0x80010115; }   /* RPC_S_CALLPENDING */
     if (r == WAIT_IO_COMPLETION) { *index = WAIT_IO_COMPLETION; return S_OK; }

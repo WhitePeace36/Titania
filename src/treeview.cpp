@@ -25,6 +25,7 @@
 #include "ui.h"
 #include "controls_ref.h"
 #include "merge_sort.h"
+#include "util/take_msg.h"
 #include <algorithm>
 #include <mutex>
 #include <new>
@@ -1403,10 +1404,9 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (t->dead) return 0;
         /* Modal click/drag detect if button-up is already queued (matches Windows capture-release before NM_CLICK/NM_RCLICK) */
         struct MSG_ { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; };
-        UI("user32", PeekMessageW, BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT, UINT));
         UINT up_msg = m == 0x0201 ? 0x0202u : 0x0205u;
         MSG_ qmsg = {};
-        if (PeekMessageW_(&qmsg, h, up_msg, up_msg, 1 /* PM_REMOVE */)) {
+        if (tt_user_take_msg(&qmsg, h, up_msg, up_msg)) {
             if (get_capture() == h) release_capture();
             if (t->dead) return 0;
             NMHDR_ nm = {};

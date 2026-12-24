@@ -30,6 +30,7 @@
 #include "controls_ref.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/take_msg.h"
 #include <vector>
 
 using namespace tt_ui;
@@ -939,7 +940,7 @@ void lbutton_down(toolbar *t, WPARAM wp, LPARAM lp)
                 if (b2.style & BTNS_WHOLEDROPDOWN) b2.state &= ~TBSTATE_PRESSED; else b2.dd_pressed = false;
                 invalidate_button(t, hit);
                 MSG m;   /* a toggle: drop the clicks queued meanwhile */
-                while (peek(&m, t->hwnd, 0x0201, 0x0201, 1) || peek(&m, t->hwnd, 0x0203, 0x0203, 1)) {}
+                while (tt_user_take_msg(&m, t->hwnd, 0x0201, 0x0201) || tt_user_take_msg(&m, t->hwnd, 0x0203, 0x0203)) {}
                 pressed_path = false;
             }
         }

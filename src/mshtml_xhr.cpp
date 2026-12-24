@@ -5,6 +5,7 @@
  */
 #include "mshtml_internal.h"
 #include "util/com_box.h"
+#include "util/take_msg.h"
 #include "http.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
@@ -324,26 +325,21 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0002u /* WM_DESTROY */) {
         if (get_thread_mshtml_wnd() == h) set_thread_mshtml_wnd(nullptr);
-        typedef BOOL (WINAPI *peek_fn)(MSG_x *, HWND, UINT, UINT, UINT);
-        static void *peek_slot_;
-        peek_fn const peek = (peek_fn)tt_cached_builtin(&peek_slot_, "user32", "PeekMessageW");
-        if (peek) {
-            MSG_x m{};
-            while (peek(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_TASK, 1 /* PM_REMOVE */)) {
-                if (!m.lParam) continue;
-                if (m.message == WM_MSHTML_DOC_READY || m.message == WM_MSHTML_UPDATE_UI)
-                    continue; /* weak token, no COM ref held */
-                else if (m.message == WM_MSHTML_XHR_STATE)
-                    release_xhr_obj(reinterpret_cast<HtmlXhrObj *>(m.lParam));
-                else if (m.message == WM_MSHTML_XDR_DONE)
-                    release_xdr_obj(reinterpret_cast<HtmlXdrObj *>(m.lParam));
-                else if (m.message == WM_MSHTML_POST_MSG)
-                    delete reinterpret_cast<MshtmlPostedMsg *>(m.lParam);
-                else if (m.message == WM_MSHTML_TASK) {
-                    auto *t = reinterpret_cast<MshtmlPostedTask *>(m.lParam);
-                    if (t->cancel) t->cancel(t->ctx);
-                    delete t;
-                }
+        MSG_x m{};
+        while (tt_user_take_msg(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_TASK)) {
+            if (!m.lParam) continue;
+            if (m.message == WM_MSHTML_DOC_READY || m.message == WM_MSHTML_UPDATE_UI)
+                continue; /* weak token, no COM ref held */
+            else if (m.message == WM_MSHTML_XHR_STATE)
+                release_xhr_obj(reinterpret_cast<HtmlXhrObj *>(m.lParam));
+            else if (m.message == WM_MSHTML_XDR_DONE)
+                release_xdr_obj(reinterpret_cast<HtmlXdrObj *>(m.lParam));
+            else if (m.message == WM_MSHTML_POST_MSG)
+                delete reinterpret_cast<MshtmlPostedMsg *>(m.lParam);
+            else if (m.message == WM_MSHTML_TASK) {
+                auto *t = reinterpret_cast<MshtmlPostedTask *>(m.lParam);
+                if (t->cancel) t->cancel(t->ctx);
+                delete t;
             }
         }
         return 0;

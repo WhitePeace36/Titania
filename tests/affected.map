@@ -10613,3 +10613,16 @@ src/util/muldiv64.h            ^muldiv64\b
 tests/muldiv64_unix.cpp        ^muldiv64\b
 tests/test_hot_calls_1440.c    ^test_hot_calls_1440\b
 tests/step_count.py            ^test_hot_calls_1440 (clock|walk|memory)\b
+src/user32_msg.cpp             ^test_messages_1440\b
+src/user32_hooks.cpp           ^test_messages_1440\b
+src/user32_more.cpp            ^test_messages_1440\b
+src/dde.cpp                    ^test_messages_1440\b
+src/ddraw.cpp                  ^test_messages_1440\b
+src/mshtml_xhr.cpp             ^test_messages_1440\b
+src/msxml_http.cpp             ^test_messages_1440\b
+src/toolbar.cpp                ^test_messages_1440\b
+src/treeview.cpp               ^test_messages_1440\b
+src/misc.cpp                   ^test_messages_1440\b
+src/util/take_msg.h            ^test_messages_1440\b
+src/util/futex_two.h           ^test_messages_1440\b
+tests/test_messages_1440.c     ^test_messages_1440\b

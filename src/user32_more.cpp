@@ -4,6 +4,7 @@
  * shutdown block reasons. They are built on the exported user32 calls.
  */
 #include "user.h"
+#include "util/take_msg.h"
 #include <map>
 #include <strings.h>
 #include <string>
@@ -42,14 +43,14 @@ static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
     BOOL result = FALSE;
     for (bool done = false; !done; ) {
         MSG m;
-        while (peek(&m, nullptr, 0x0200, 0x020E /* WM_MOUSEFIRST..WM_MOUSELAST */, 1 /* PM_REMOVE */)) {
+        while (tt_user_take_msg(&m, nullptr, 0x0200, 0x020E /* WM_MOUSEFIRST..WM_MOUSELAST */)) {
             if (m.message == 0x0202 /* WM_LBUTTONUP */ || m.message == 0x0205 /* WM_RBUTTONUP */) { done = true; break; }
             if (m.message == 0x0200 /* WM_MOUSEMOVE */) {
                 POINT p = { (short)(m.lParam & 0xFFFF), (short)((m.lParam >> 16) & 0xFFFF) };
                 if (p.x <= pt.x - dx || p.x >= pt.x + dx || p.y <= pt.y - dy || p.y >= pt.y + dy) { result = TRUE; done = true; break; }
             }
         }
-        if (done || get_capture() != h || !lbutton_down() || peek(&m, nullptr, 0x0012, 0x0012 /* WM_QUIT */, 0 /* PM_NOREMOVE */))
+        if (done || get_capture() != h || !lbutton_down() || tt_user_quit_pending() || peek(&m, nullptr, 0x0012, 0x0012 /* WM_QUIT */, 0 /* PM_NOREMOVE */))
             break;
         u32<BOOL (WINAPI *)(void)>("WaitMessage")();
     }

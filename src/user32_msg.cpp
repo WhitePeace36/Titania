@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/k32_alloc.h"
+#include "util/take_msg.h"
 #include <list>
 #include <new>
 #include <unordered_map>
@@ -741,7 +742,8 @@ extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
 static __thread bool quit_qs_sticky;
 
 enum : uint16_t { SRC_INTERNAL = 0xFFFF };   /* peek's in_src for Titania's own messages (no device and origin) */
-static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
+/* (quit_stays: tt_user_take_msg's, the WM_QUIT of PostQuitMessage stays in the queue) */
+static bool peek_queue(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     if (hw) *hw = false;
     *queued = false;
@@ -816,7 +818,8 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             msgq_unlock(q);
             return true;
         }
-        if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
+        /* PostQuitMessage's: whatever the window and the range are, but not while a posted message waits, matched or not (recorded, sweep287 quit.*) */
+        if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && !msgq_n(q, QS_POSTMESSAGE_) && !quit_stays) {
             *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
             if (remove) {
                 __atomic_store_n(&q->quit, false, __ATOMIC_RELEASE);
@@ -956,10 +959,10 @@ void tt_user_painted(void)
 {
     if (paint_batch && !paint_pending(my_queue())) { paint_batch = false; tt_gdi_defer(false); }
 }
-static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
+static bool peek(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     bool hwl = false;
-    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src, queued);
+    bool r = peek_queue(quit_stays, out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src, queued);
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
         if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
@@ -967,6 +970,20 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool 
     return r;
 }
 
+/* The soonest due time before `limit` of the timers `takes` accepts (limit: none). Under the lock; a node's children in the heap are never due before it */
+template <class F> static uint64_t timer_soonest_locked(const std::vector<tt_timer *> &heap, uint64_t limit, F takes)
+{
+    uint32_t stack[32], sp = 0, n = (uint32_t)heap.size();   /* (at most one entry per level and one more) */
+    if (n) stack[sp++] = 0;
+    while (sp) {
+        uint32_t i = stack[--sp];
+        if (heap[i]->due >= limit) continue;
+        if (takes(heap[i])) { limit = heap[i]->due; continue; }
+        if (2 * i + 2 < n) stack[sp++] = 2 * i + 2;
+        if (2 * i + 1 < n) stack[sp++] = 2 * i + 1;
+    }
+    return limit;
+}
 static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
 {
     struct tt_msgq *q = my_queue();
@@ -977,39 +994,11 @@ static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
     uint64_t now = now_100ns();
     if (!filter && want_t && want_s)
         return earliest > now ? (int64_t)((earliest - now + 9999ull) / 10000ull) : 0;
-    int64_t best = -1;
+    uint64_t best = ~0ull;
     msgq_lock(q);
-    if (q->timer_store) {
-        for (tt_timer *t : q->timer_store->heap) {
-            UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
-            if (!hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
-            int64_t d = t->due > now ? (int64_t)((t->due - now + 9999ull) / 10000ull) : 0;
-            if (best < 0 || d < best) best = d;
-        }
-    }
+    if (q->timer_store) best = timer_soonest_locked(q->timer_store->heap, best, [&](const tt_timer *t) { return (t->sys ? want_s : want_t) && hwnd_matches(filter, t->hwnd); });
     msgq_unlock(q);
-    return best;
-}
-
-static bool timers_any_fresh_due_locked(const std::vector<tt_timer *> &heap, uint64_t seen, uint64_t now)
-{
-    if (heap[0]->due >= seen) return true;
-    uint32_t stack[64];
-    std::vector<uint32_t> overflow;
-    uint32_t sp = 0, n = (uint32_t)heap.size();
-    stack[sp++] = 0;
-    while (sp > 0 || !overflow.empty()) {
-        uint32_t idx;
-        if (!overflow.empty()) { idx = overflow.back(); overflow.pop_back(); }
-        else idx = stack[--sp];
-        uint64_t d = heap[idx]->due;
-        if (d > now) continue;
-        if (d >= seen) return true;
-        uint32_t l = (idx << 1) + 1u, r = l + 1u;
-        if (r < n && heap[r]->due <= now) { if (sp < 64) stack[sp++] = r; else overflow.push_back(r); }
-        if (l < n && heap[l]->due <= now) { if (sp < 64) stack[sp++] = l; else overflow.push_back(l); }
-    }
-    return false;
+    return best == ~0ull ? -1 : best > now ? (int64_t)((best - now + 9999ull) / 10000ull) : 0;
 }
 
 /* the QS bits of what is in the queue now (GetQueueStatus' low word); a timer that came due since
@@ -1024,7 +1013,7 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
         uint64_t now = now_100ns();
         if (q->timer_store->heap[0]->due <= now) {
             b |= QS_TIMER_;
-            if (timers_any_fresh_due_locked(q->timer_store->heap, q->timers_seen, now))
+            if (timer_soonest_locked(q->timer_store->heap, now + 1, [q](const tt_timer *t) { return t->due >= q->timers_seen; }) <= now)   /* one not seen due yet */
                 __atomic_or_fetch(&q->changed, (uint32_t)QS_TIMER_, __ATOMIC_RELEASE);
         }
         q->timers_seen = now + 1;
@@ -1039,31 +1028,7 @@ static int64_t next_unseen_timer_ms(struct tt_msgq *q)
     if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
     uint64_t best_due = ~0ull, now = now_100ns();
     msgq_lock(q);
-    if (q->timer_store && !q->timer_store->heap.empty()) {
-        const auto &heap = q->timer_store->heap;
-        uint64_t seen = q->timers_seen;
-        if (heap[0]->due >= seen) {
-            best_due = heap[0]->due;
-        } else {
-            uint32_t stack[64];
-            std::vector<uint32_t> overflow;
-            uint32_t sp = 0, n = (uint32_t)heap.size();
-            stack[sp++] = 0;
-            while (sp > 0 || !overflow.empty()) {
-                uint32_t idx;
-                if (!overflow.empty()) { idx = overflow.back(); overflow.pop_back(); }
-                else idx = stack[--sp];
-                uint64_t d = heap[idx]->due;
-                if (d >= seen) {
-                    if (d < best_due) best_due = d;
-                    continue;   /* min-heap: descendants all have due >= d >= best_due */
-                }
-                uint32_t l = (idx << 1) + 1u, r = l + 1u;
-                if (r < n) { if (sp < 64) stack[sp++] = r; else overflow.push_back(r); }
-                if (l < n) { if (sp < 64) stack[sp++] = l; else overflow.push_back(l); }
-            }
-        }
-    }
+    if (q->timer_store) best_due = timer_soonest_locked(q->timer_store->heap, best_due, [seen = q->timers_seen](const tt_timer *t) { return t->due >= seen; });
     msgq_unlock(q);
     if (best_due == ~0ull) return -1;
     return best_due > now ? (int64_t)((best_due - now + 9999ull) / 10000ull) : 0;
@@ -1393,7 +1358,7 @@ static void run_internal(MSG *m)
     if (m->message == TT_WM_CONFIGURE) handle_internal(m);
     else ((void (*)(void *))m->wParam)((void *)m->lParam);
 }
-static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags)
+static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags, bool quit_stays)
 {
     if (__builtin_expect(h != NULL, 0) && !msg_hwnd_valid(h)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
@@ -1407,7 +1372,7 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         LPARAM extra = 0;
         uint16_t src = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
-        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) return FALSE;
+        if (!peek(quit_stays, m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) return FALSE;
         if (src == SRC_INTERNAL) { run_internal(m); continue; }
         MSG seen = *m;
         if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra, &seen, &queued)) {   /* nowhere to go, or a WH_MOUSE hook: dropped */
@@ -1443,6 +1408,11 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         return TRUE;
     }
 }
+bool tt_user_take_msg(void *m, HWND h, UINT first, UINT last)
+{
+    return peek_message_w_slow((MSG *)m, h, first, last, PM_REMOVE, true);
+}
+bool tt_user_quit_pending(void) { return __atomic_load_n(&my_queue()->quit, __ATOMIC_ACQUIRE); }
 WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
     tt_thread *me = tt_current();
@@ -1466,7 +1436,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
             }
         }
     }
-    return peek_message_w_slow(m, h, a, b, flags);
+    return peek_message_w_slow(m, h, a, b, flags, false);
 }
 static void msg_wait_left(void *msg_waiting) { __atomic_sub_fetch((uint32_t *)msg_waiting, 1, __ATOMIC_RELEASE); }
 static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, UINT a, UINT b)
@@ -1640,9 +1610,16 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         } else
             r = tt_wait_ex(n, hs, all, wait, alertable, msgwait_ready);
         if (r == WAIT_OBJECT_0 + n) {
-            if (msgq_n(q, QS_INTERNAL_) > 0 && (queue_wake_bits(q) & QS_INTERNAL_))
+            bool ready = false;
+            if (msgq_n(q, QS_INTERNAL_) > 0 && (queue_wake_bits(q) & QS_INTERNAL_)) {
+                /* a procedure called in there may look at the queue: what came before or meanwhile is then no longer new (bug: slept on) */
+                auto queued = [q] { return msgq_used(q) - msgq_n(q, QS_INTERNAL_) + q->quit; };
+                ready = msgwait_ready_ex(false);
+                int before = queued();
                 drain_internal(q);
-            if (!msgwait_ready_ex(false)) continue;   /* only Titania's own */
+                ready = ready || (queued() > before && (queue_wake_bits(q) & mw_mask));
+            }
+            if (!ready && !msgwait_ready_ex(false)) continue;   /* only Titania's own */
         }
         if (r == WAIT_TIMEOUT && timer_cut) continue;
         break;
