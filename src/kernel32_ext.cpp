@@ -5748,26 +5748,43 @@ static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority)
 static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { return tt_vm_reuse((void *)addr, size, true, false); }
 /* SYSTEM_POWER_STATUS bytes 0-3 from /sys/class/power_supply: AC line, battery level and charging state. Only
  * system supplies count: a "Device" scope supply is a peripheral's battery (headset, mouse, controller) whose HID
- * capacity read can block for seconds */
+ * capacity read can block for seconds. Several batteries count by what they hold when full (bug: the last one read), a
+ * USB supply that delivers is a line like Mains, and what charges or stays full has one (bug: "unknown" while charging by USB) */
 static uint32_t power_status_read()
 {
     BYTE st[4] = {};
-    int ac = -1, percent = -1; bool charging = false, battery = false;
-    DIR *d = opendir("/sys/class/power_supply");
+    int ac = -1, batteries = 0, levels = 0; bool charging = false, full = false, weighed = true;
+    unsigned long long sum = 0, weighted = 0, weight = 0;
+    const std::string dir = tt_fp::host_path("/sys/class/power_supply");
+    DIR *d = opendir(dir.c_str());
     for (struct dirent *e; d && (e = readdir(d));) {
         if (e->d_name[0] == '.') continue;
-        std::string base = std::string("/sys/class/power_supply/") + e->d_name + "/";
+        std::string base = dir + "/" + e->d_name + "/";
         auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "re"); char b[64]; if (fp) { if (fgets(b, sizeof b, fp)) v = b; fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
         if (rd("scope") == "Device") continue;
         std::string type = rd("type");
-        if (type == "Mains") { std::string o = rd("online"); if (!o.empty()) ac = (ac == 1) ? 1 : atoi(o.c_str()); }
-        else if (type == "Battery") { battery = true; std::string c = rd("capacity"); if (!c.empty()) percent = atoi(c.c_str()); charging = rd("status") == "Charging"; }
+        if (type == "Mains" || type == "USB") {
+            const std::string o = rd("online");
+            if (atoi(o.c_str()) > 0) ac = 1;
+            else if (type == "Mains" && !o.empty() && ac < 0) ac = 0;   /* (an unused USB-C port says nothing, desktops have them) */
+        }
+        else if (type == "Battery") {
+            batteries++;
+            std::string c = rd("capacity"), s = rd("status"), f = rd("energy_full");
+            charging |= s == "Charging"; full |= s == "Full";
+            if (c.empty()) continue;
+            if (f.empty()) f = rd("charge_full");
+            const unsigned long long pc = strtoull(c.c_str(), nullptr, 10), w = strtoull(f.c_str(), nullptr, 10);
+            levels++; sum += pc; weighted += pc * w; weight += w; weighed &= w != 0;
+        }
     }
     if (d) closedir(d);
-    st[0] = (BYTE)(ac < 0 ? (battery ? 255 : 1) : ac);                      /* ACLineStatus: no supply info on a desktop: online */
-    if (!battery) st[1] = 128;                                              /* BatteryFlag: no battery */
+    if (charging || (full && ac < 0)) ac = 1;
+    const int percent = !levels ? -1 : (int)(weighed ? weighted / weight : sum / (unsigned)levels);
+    st[0] = (BYTE)(ac < 0 ? (batteries ? 255 : 1) : ac);                    /* ACLineStatus: no supply info on a desktop: online */
+    if (!batteries) st[1] = 128;                                            /* BatteryFlag: no battery */
     else st[1] = (BYTE)((percent >= 66 ? 1 : percent < 33 ? (percent < 5 ? 4 : 2) : 0) | (charging ? 8 : 0));
-    st[2] = (BYTE)(battery && percent >= 0 ? percent : 255);                /* BatteryLifePercent */
+    st[2] = (BYTE)(percent >= 0 ? percent : 255);                           /* BatteryLifePercent */
     uint32_t v; memcpy(&v, st, 4);
     return v;
 }
