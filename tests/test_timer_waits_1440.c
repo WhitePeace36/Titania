@@ -5,6 +5,8 @@
  *    timer was set and again when it was due, and then it woke the waiter; a timer that was set and cancelled woke it too.
  *  - orders: what other threads and processes do to a timer meanwhile: set again (sooner, later), cancel, a second waiter, a waiter that is
  *    suspended or ended, a routine, other objects in the same wait, a time limit, a wait completion packet, a child process.
+ *  - query (TM-1b, KL-4; q1440.timer.*, sweep189, x64 = x86): the remaining time of a timer that does not run is minus the uptime.
+ *    Bug: 0 once it had been set. NtSetTimer and NtCancelTimer refuse a high-resolution timer with C000000D. Bug: C0000024.
  *
  * No check here needs a computer that is not busy: a time is only ever a lower limit, or 10 s for something that takes milliseconds.
  */
@@ -230,6 +232,48 @@ static void test_others(const char *exe)   /* those that wait for a timer withou
     CloseHandle(t); CloseHandle(ev);
 }
 
+static LONGLONG uptime(void) { ULONGLONG t; QueryUnbiasedInterruptTime(&t); return (LONGLONG)t; }
+#define MINUS_UPTIME(i) ((i).left.QuadPart < 0 && (i).left.QuadPart + uptime() > -10000000 && (i).left.QuadPart + uptime() < LONG_MS * 10000ll)
+static timer_info query(HANDLE t) { timer_info i; ULONG n = 0; memset(&i, 0xCC, sizeof i); NTSTATUS s = NtQueryTimer_(t, 0, &i, sizeof i, &n); CHECK(!s && n == 16, "NtQueryTimer: %#lx", s); return i; }
+static void test_query(void)
+{
+    NT(NTSTATUS, NtCreateTimer, (HANDLE *, ACCESS_MASK, void *, int));
+    for (int kind = 0; kind < 3; kind++) {   /* q1440.timer.NtCreateTimer_0, NtCreateTimer_1, CreateWaitableTimerExW_manual */
+        HANDLE t = NULL; BOOLEAN st = 0xCC; timer_info i;
+        LARGE_INTEGER soon = { .QuadPart = -50000 }, later = { .QuadPart = -100000000 };
+        if (kind == 2) t = timer(1, 0); else CHECK(!NtCreateTimer(&t, TIMER_ALL_ACCESS, NULL, kind), "create");
+#define STOPPED(what, sig) do { i = query(t); CHECK(MINUS_UPTIME(i) && i.on == (sig), "kind %d, %s: %lld, state %d", kind, what, i.left.QuadPart, i.on); } while (0)
+#define RUNS(what) do { i = query(t); CHECK(i.left.QuadPart > 0 && i.left.QuadPart <= 100000000 && !i.on, "kind %d, %s: %lld, state %d", kind, what, i.left.QuadPart, i.on); } while (0)
+        STOPPED("never set", 0);
+        CHECK(!NtCancelTimer_(t, &st) && st == 0, "kind %d", kind); STOPPED("never set, cancelled", 0);
+        for (int waits = 0; waits < 2; waits++) {
+            int left = !waits || kind != 1;   /* .fires: a wait takes the state of a synchronization timer */
+            CHECK(!NtSetTimer_(t, &soon, NULL, NULL, FALSE, 0, &st) && st == 0, "kind %d: before %d", kind, st);
+            if (waits) CHECK(WaitForSingleObject(t, LONG_MS) == 0, "kind %d", kind); else Sleep(15);
+            STOPPED(waits ? "after the wait" : "nobody waits", left);
+            CHECK(!NtSetTimer_(t, &later, NULL, NULL, FALSE, 0, &st) && st == left, "kind %d: before %d", kind, st);
+            RUNS("set again");
+            CHECK(!NtCancelTimer_(t, &st) && st == 0, "kind %d", kind); STOPPED("cancelled", 0);
+            CHECK(!NtCancelTimer_(t, &st) && st == 0, "kind %d", kind); STOPPED("cancelled twice", 0);
+        }
+        CHECK(!NtSetTimer_(t, &soon, NULL, NULL, FALSE, 0, NULL), "set"); Sleep(15);   /* sweep157 timer.NtCancelTimer.*.once.fired */
+        CHECK(!NtCancelTimer_(t, &st) && st == 1, "kind %d: cancelled after it was due, state %d", kind, st);
+        STOPPED("cancelled after it was due", 1); CHECK(WaitForSingleObject(t, 0) == 0, "kind %d", kind);
+        CHECK(!NtSetTimer_(t, &soon, NULL, NULL, FALSE, 500, NULL), "set"); Sleep(15);   /* .fires.nobody_waits.period_100: the time to the next tick */
+        i = query(t); CHECK(i.left.QuadPart > 0 && i.left.QuadPart <= 5000000 && i.on == 1, "kind %d, periodic: %lld, state %d", kind, i.left.QuadPart, i.on);
+        CloseHandle(t);
+    }
+    for (int manual = 0; manual < 2; manual++) {   /* q1440.timer.CreateWaitableTimerExW_high_resolution.* */
+        HANDLE t = timer(manual, 1); LARGE_INTEGER due = { .QuadPart = -10000 }; BOOLEAN st = 0xCC; BYTE q[16]; ULONG n = 77;
+        memset(q, 0xCC, sizeof q);
+        CHECK(NtSetTimer_(t, &due, NULL, NULL, FALSE, 0, &st) == (NTSTATUS)0xC000000D && st == 0xCC, "NtSetTimer, state %#x", st);
+        CHECK(WaitForSingleObject(t, 10) == WAIT_TIMEOUT, "it does not run");
+        CHECK(NtCancelTimer_(t, &st) == (NTSTATUS)0xC000000D && st == 0xCC, "NtCancelTimer, state %#x", st);
+        CHECK(NtQueryTimer_(t, 0, q, 16, &n) == (NTSTATUS)0xC0000024 && q[0] == 0xCC && q[8] == 0xCC, "NtQueryTimer");
+        CloseHandle(t);
+    }
+}
+
 /* "measure": how late a wait of 5 ms ends, and the instructions of the paths that must not change ("event", "address", "srw") */
 static HANDLE ping, pong;
 static DWORD WINAPI ponger(void *p) { for (int n = (int)(INT_PTR)p; n--;) { WaitForSingleObject(ping, INFINITE); SetEvent(pong); } return 0; }
@@ -274,6 +318,7 @@ int main(int argc, char **argv)
     PART("cost", test_cost());
     PART("orders", test_orders());
     PART("others", test_others(argv[0]));
+    PART("query", test_query());
     if (!fails) printf("TEST_TIMER_WAITS_1440 OK\n");
     return fails != 0;
 }

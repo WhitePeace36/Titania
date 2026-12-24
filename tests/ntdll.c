@@ -1189,10 +1189,10 @@ static void test_sync_objects(void)
     HANDLE k32t = pOpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, L"tt_nt_timer");
     CHECK(k32t != NULL);
     CHECK(WaitForSingleObject(k32t, 2000) == WAIT_OBJECT_0);
-    CHECK(pNtQueryTimer(h2, 0, &ti, sizeof ti, NULL) == 0 && ti.state && ti.left.QuadPart == 0);
+    CHECK(pNtQueryTimer(h2, 0, &ti, sizeof ti, NULL) == 0 && ti.state && ti.left.QuadPart < 0);   /* expired: 0 - interrupt time (Win11 26100, q1440.timer.NtCreateTimer_0.fires) */
     CHECK(pNtSetTimer(h, &due, NULL, NULL, FALSE, 0, &bprev) == 0 && bprev == TRUE);   /* set resets it */
     CHECK(pNtCancelTimer(h, &bprev) == 0 && bprev == FALSE);
-    CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, NULL) == 0 && ti.left.QuadPart == 0);
+    CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, NULL) == 0 && ti.left.QuadPart < 0);   /* cancelled: the same */
     CHECK(pNtSetTimer(h, &due, NULL, NULL, FALSE, -1, NULL) == ST_INVALID_PARAMETER);
     CHECK(pNtSetTimer(h, &due, NULL, NULL, TRUE, 0, NULL) == (NTSTATUS)0x40000025);     /* STATUS_TIMER_RESUME_IGNORED */
     CHECK(pNtQueryTimer(h, 0, &ti, 8, NULL) == ST_INFO_LENGTH_MISMATCH);

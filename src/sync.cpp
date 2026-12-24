@@ -4615,12 +4615,13 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inheri
     TRACE_OBJA("OpenWaitableTimerA", name, access, h, false);
     return h;
 }
+static HANDLE timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access, bool high_res);
 /* CREATE_WAITABLE_TIMER_MANUAL_RESET 1, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 2 (Win10/11 creates an IRTimer) */
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
 {
     HANDLE h = NULL;
     if (flags & ~3u) tt_set_last_error(ERROR_INVALID_PARAMETER);
-    else if (flags & 2u) h = tt_timer2_create(sa, (flags & 1u) != 0, name, access);
+    else if (flags & 2u) h = timer2_create(sa, (flags & 1u) != 0, name, access, true);
     else h = create_timer_w(sa, flags & 1, name, access);
     TRACE_OBJ("CreateWaitableTimerExW", name, access, h, true);
     return h;
@@ -4635,7 +4636,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name
 {
     if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    HANDLE h = (flags & 2u) ? tt_timer2_create(sa, (flags & 1u) != 0, w, access) : create_timer_w(sa, flags & 1, w, access);
+    HANDLE h = (flags & 2u) ? timer2_create(sa, (flags & 1u) != 0, w, access, true) : create_timer_w(sa, flags & 1, w, access);
     free(w);
     TRACE_OBJA("CreateWaitableTimerExA", name, access, h, true);
     return h;
@@ -4736,17 +4737,22 @@ static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 }
 
 /* ---- Timer2 / IRTimer helpers (ntdll_obj.cpp) ---- */
-HANDLE tt_timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access)
+static HANDLE timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access, bool high_res)
 {
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     o->u.timer.st.manual = manual;
+    o->u.timer.st.pad_ = high_res;   /* made with CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: tt_timer_no_nt */
     o->u.timer.is_ir_timer = true;
     char *n = tt_w2u(name, -1);
     HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa, timer_rights(access), access);
     free(n);
     return h;
 }
+HANDLE tt_timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access) { return timer2_create(sa, manual, name, access, false); }
+/* what NtSetTimer and NtCancelTimer say to an IRTimer: C000000D to a high-resolution one (q1440.timer.CreateWaitableTimerExW_
+ * high_resolution.*); the kinds that only NtCreateTimer2 and NtCreateIRTimer make are not recorded */
+NTSTATUS tt_timer_no_nt(tt_object *o) { return tt_tms(o)->pad_ ? (NTSTATUS)0xC000000D : (NTSTATUS)0xC0000024; }
 void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
 {
     uint32_t seq = tt_clock_set_seq();
