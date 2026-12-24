@@ -368,20 +368,61 @@ struct XSAVE_AREA_HEADER_ {
 };
 static_assert(sizeof(XSAVE_AREA_HEADER_) == 64, "XSAVE_AREA_HEADER ABI");
 
+enum { TT_XS_AVX512 = 4 };
+struct host_xstate_info {
+    uint32_t off[8];    /* standard XSAVE offsets from CPUID 0xD.n EBX (n = 2, 5, 6, 7) */
+    uint32_t sz[8];     /* component sizes from CPUID 0xD.n EAX (n = 2, 5, 6, 7) */
+    uint64_t aligned;   /* bit i set if CPUID 0xD.i ECX bit 1 is set (64-byte aligned in compacted XSAVE) */
+    uint64_t mask;      /* extended bits beyond x87/SSE: 0, 0x4, 0x64 (i386 AVX-512), or 0xE4 (x64 AVX-512) */
+    uint32_t std_xs;    /* standard XSTATE length after 512B FXSAVE */
+    uint32_t cmp_xs;    /* compacted XSTATE length after 512B FXSAVE */
+};
+static host_xstate_info g_xs_host;
+
+static inline ULONG xstate_feature_offset(const XSTATE_CONFIGURATION_ *cfg, ULONG64 comp_mask, ULONG feature_id)
+{
+    if (feature_id < 2 || feature_id >= 64) return 0xFFFFFFFFu;
+    if (comp_mask & (1ull << 63)) {
+        if (!(comp_mask & (1ull << feature_id))) return 0xFFFFFFFFu;
+        uint64_t off = sizeof(XSAVE_AREA_HEADER_);
+        for (ULONG j = 2; j < feature_id; j++) {
+            if (comp_mask & (1ull << j)) {
+                if (cfg->AlignedFeatures & (1ull << j)) off = (off + 63ull) & ~63ull;
+                ULONG fsz = cfg->AllFeatures[j] ? cfg->AllFeatures[j] : cfg->Features[j].Size;
+                off += fsz;
+                if (off > 0x7FFFFFFFull) return 0xFFFFFFFFu;
+            }
+        }
+        if (cfg->AlignedFeatures & (1ull << feature_id)) off = (off + 63ull) & ~63ull;
+        return off > 0x7FFFFFFFull ? 0xFFFFFFFFu : (ULONG)off;
+    }
+    if (cfg->Features[feature_id].Offset < 512u) return 0xFFFFFFFFu;
+    return cfg->Features[feature_id].Offset - 512u;
+}
+
 static const XSTATE_CONFIGURATION_ *default_xstate_config(void)
 {
     static XSTATE_CONFIGURATION_ cfg = []() {
+        uint8_t fl = tt_xstate_flags();
         XSTATE_CONFIGURATION_ c = {};
-        c.EnabledFeatures = (tt_xstate_flags() & TT_XS_AVX) ? 0x7ull : 0x3ull;   /* AVX when XCR0 has YMM, as Windows */
+        c.EnabledFeatures = 0x3ull | ((fl & TT_XS_AVX) ? g_xs_host.mask : 0ull);
         c.EnabledVolatileFeatures = c.EnabledFeatures;
-        c.Size = 512 + 64 + 256; /* FXSAVE + XSAVE_AREA_HEADER + YMM_Hi */
         c.Features[0] = { 0, 160 };
         c.Features[1] = { 160, 256 };
         c.Features[2] = { 576, 256 };
+        c.AllFeatures[0] = 160; c.AllFeatures[1] = 256; c.AllFeatures[2] = 256;
+        if (fl & TT_XS_AVX512) {
+            for (unsigned i : { 5u, 6u, 7u }) {
+                if (!(g_xs_host.mask & (1ull << i))) continue;
+                c.Features[i] = { g_xs_host.off[i], g_xs_host.sz[i] };
+                c.AllFeatures[i] = g_xs_host.sz[i];
+            }
+            c.AlignedFeatures = g_xs_host.aligned;
+        }
         unsigned a = 0, b = 0, cx = 0, d = 0;
         if (__get_cpuid_count(0xd, 1, &a, &b, &cx, &d)) c.ControlFlags = (a & 1) | (a & 2);   /* OptimizedSave (XSAVEOPT), CompactionEnabled (XSAVEC) */
+        c.Size = 512u + ((fl & TT_XS_AVX) ? ((fl & TT_XS_COMPACT) ? g_xs_host.cmp_xs : g_xs_host.std_xs) : (64u + 256u));
         c.AllFeatureSize = c.Size;
-        c.AllFeatures[0] = 160; c.AllFeatures[1] = 256; c.AllFeatures[2] = 256;
         return c;
     }();
     return &cfg;
@@ -391,6 +432,16 @@ static ULONG xstate_total_size(const XSTATE_CONFIGURATION_ *cfg, ULONG64 mask)
 {
     ULONG sz = (ULONG)sizeof(XSAVE_AREA_HEADER_);
     mask &= cfg->EnabledFeatures & ~3ull;
+    if (cfg->ControlFlags & 2u) {
+        for (int i = 2; i < 64; i++) {
+            if (mask & (1ull << i)) {
+                if (cfg->AlignedFeatures & (1ull << i)) sz = (sz + 63u) & ~63u;
+                ULONG fsz = cfg->AllFeatures[i] ? cfg->AllFeatures[i] : cfg->Features[i].Size;
+                sz += fsz;
+            }
+        }
+        return sz;
+    }
     for (int i = 2; i < 64; i++) {
         if (mask & (1ull << i)) {
             if (cfg->Features[i].Offset >= 512) {
@@ -1422,20 +1473,60 @@ uint8_t tt_xstate_avx;
 /* computed once on any thread (cpuid/xgetbv only: also from a signal handler); TT_XS_DONE marks it known */
 uint8_t tt_xstate_flags(void)
 {
-    uint8_t f = __atomic_load_n(&tt_xstate_avx, __ATOMIC_RELAXED);
+    uint8_t f = __atomic_load_n(&tt_xstate_avx, __ATOMIC_ACQUIRE);
     if (__builtin_expect(f, 1)) return f;
     unsigned a = 0, b = 0, c = 0, d = 0;
+    host_xstate_info hi = {};
     f = TT_XS_DONE;
     if (tt_processor_feature(39 /* PF_AVX_INSTRUCTIONS_AVAILABLE: AVX with YMM in XCR0 */)) {
         f |= TT_XS_AVX;
+        hi.off[2] = 576; hi.sz[2] = 256;
+        hi.mask = 4ull;
+        hi.std_xs = 64u + 256u;
+        hi.cmp_xs = 64u + 256u;
         if (__get_cpuid_count(0xd, 1, &a, &b, &c, &d) && (a & 2)) f |= TT_XS_COMPACT;
+        /* Detect AVX-512 OS-enabled XState components (5=opmask, 6=ZMM_Hi256, 7=Hi16_ZMM on x64). */
+        if (__get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 16))) {
+            uint32_t xlo = 0, xhi = 0;
+            __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+            uint64_t xcr0 = ((uint64_t)xhi << 32) | xlo;
+            if ((xcr0 & 0xE6ull) == 0xE6ull) {
+                bool ok512 = true;
+                const unsigned last_bit = TT_64 ? 7u : 6u;
+                constexpr uint32_t kMaxBuf = TT_64 ? 2688u : 1664u;
+                for (unsigned i = 5u; i <= last_bit; i++) {
+                    if (!__get_cpuid_count(0xd, i, &a, &b, &c, &d) || !a || b < 576u || a > kMaxBuf || b > kMaxBuf - a) { ok512 = false; break; }
+                    hi.off[i] = b; hi.sz[i] = a;
+                    if (c & 2u) hi.aligned |= (1ull << i);
+                }
+                if (ok512) {
+                    f |= TT_XS_AVX512;
+                    hi.mask = TT_64 ? 0xE4ull : 0x64ull;
+                    uint32_t std_end = 576u + 256u;
+                    uint32_t cmp_end = 64u + 256u;
+                    for (unsigned i = 5u; i <= last_bit; i++) {
+                        if (hi.off[i] + hi.sz[i] > std_end) std_end = hi.off[i] + hi.sz[i];
+                        if (hi.aligned & (1ull << i)) cmp_end = (cmp_end + 63u) & ~63u;
+                        cmp_end += hi.sz[i];
+                    }
+                    hi.std_xs = std_end - 512u;
+                    hi.cmp_xs = cmp_end;
+                }
+            }
+        }
     }
-    __atomic_store_n(&tt_xstate_avx, f, __ATOMIC_RELAXED);
+    g_xs_host = hi;
+    __atomic_store_n(&tt_xstate_avx, f, __ATOMIC_RELEASE);
     return f;
 }
 /* KUSER_SHARED_DATA.XState (kuser.cpp): what Windows' kernel publishes there, read by programs directly */
 void tt_xstate_config_to(uint8_t *dst) { memcpy(dst, default_xstate_config(), sizeof(XSTATE_CONFIGURATION_)); }
-static ULONG xs_max_len(void) { return xstate_total_size(default_xstate_config(), ~0ull); }
+static ULONG xs_max_len(void)
+{
+    (void)tt_xstate_flags();
+    uint32_t m = g_xs_host.std_xs > g_xs_host.cmp_xs ? g_xs_host.std_xs : g_xs_host.cmp_xs;
+    return m > kXsFull ? m : kXsFull;
+}
 
 /* the XSTATE of a CONTEXT_XSTATE context (behind its CONTEXT_EX), checked as the kernel checks it: NULL with *st set
  * when its XState is out of range, NULL with success when no CONTEXT_EX follows the CONTEXT (its XSTATE part is left
@@ -1568,6 +1659,132 @@ void tt_xstate_raise(CONTEXT *c, const uint8_t *ymmh)
 #endif
 #define TT_YMM_SAVE(n) "vextractf128 $1, %%ymm" #n ", " #n "*16(%0)\n"
 #define TT_YMM_LOAD(n) "vinsertf128 $1, " #n "*16(%0), %%ymm" #n ", %%ymm" #n "\n"
+/* ---- AVX-512 fault-frame & XRSTOR helpers (EXC2-4; zero overhead on non-AVX-512 CPUs) ---- */
+extern "C" uint32_t tt_xstate_fault_size(void)
+{
+    uint8_t fl = tt_xstate_flags();
+    if (!(fl & TT_XS_AVX512)) return kXsFull;
+    return (fl & TT_XS_COMPACT) ? g_xs_host.cmp_xs : g_xs_host.std_xs;
+}
+extern "C" void tt_xstate_fault_fx(CONTEXT *c, uint8_t *xs, const uint8_t *fx)
+{
+    uint8_t fl = tt_xstate_flags();
+    if (!(fl & TT_XS_AVX512)) {
+        tt_xstate_fault(c, xs, fx ? tt_fx_ymmh((uint8_t *)fx, false) : nullptr);
+        return;
+    }
+    const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
+    CONTEXT_EX_ *ex = (CONTEXT_EX_ *)(c + 1);
+    uint32_t xs_len = tt_xstate_fault_size();
+    uint64_t comp_mask = (fl & TT_XS_COMPACT) ? (kCompacted | g_xs_host.mask) : 0ull;
+    XSAVE_AREA_HEADER_ h = {};
+    h.CompactionMask = comp_mask;
+    uint32_t magic = 0, fsize = 0;
+    uint64_t feat = 0, bv = 0;
+    bool have_fx = false;
+    if (fx) {
+        memcpy(&magic, fx + 464, 4);
+        memcpy(&feat, fx + 472, 8);
+        memcpy(&fsize, fx + 480, 4);
+        if (magic == 0x46505853u /* FP_XSTATE_MAGIC1 */ && fsize >= 576u) {
+            memcpy(&bv, fx + 512, 8);
+            have_fx = true;
+        }
+    }
+    for (unsigned i : { 2u, 5u, 6u, 7u }) {
+        uint64_t bit = 1ull << i;
+        if (!(g_xs_host.mask & bit)) continue;
+        if (!have_fx || !(feat & bit) || !(bv & bit)) continue;
+        if (fsize < g_xs_host.off[i] + g_xs_host.sz[i]) continue;
+        ULONG dst_off = xstate_feature_offset(cfg, comp_mask, i);
+        if (dst_off != 0xFFFFFFFFu && dst_off + g_xs_host.sz[i] <= xs_len) {
+            memcpy(xs + dst_off, fx + g_xs_host.off[i], g_xs_host.sz[i]);
+            h.Mask |= bit;
+        }
+    }
+    memcpy(xs, &h, sizeof h);
+    ex->Legacy = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) };
+    ex->XState = { (LONG)(xs - (uint8_t *)ex), xs_len };
+    ex->All = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) + (ULONG)ex->XState.Offset + xs_len };
+    c->ContextFlags |= kXState;
+}
+extern "C" void tt_xstate_fault_from_live(CONTEXT *c, uint8_t *xs, const uint8_t *xsave_buf, uint64_t rfbm)
+{
+    uint8_t fl = tt_xstate_flags();
+    if (!(fl & TT_XS_AVX512)) {
+        tt_xstate_fault(c, xs, xsave_buf);
+        return;
+    }
+    const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
+    CONTEXT_EX_ *ex = (CONTEXT_EX_ *)(c + 1);
+    uint32_t xs_len = tt_xstate_fault_size();
+    uint64_t comp_mask = (fl & TT_XS_COMPACT) ? (kCompacted | g_xs_host.mask) : 0ull;
+    XSAVE_AREA_HEADER_ h = {};
+    h.CompactionMask = comp_mask;
+    uint64_t bv = 0;
+    if (xsave_buf && rfbm) memcpy(&bv, xsave_buf + 512, 8);
+    bv &= rfbm & g_xs_host.mask;
+    for (unsigned i : { 2u, 5u, 6u, 7u }) {
+        uint64_t bit = 1ull << i;
+        if (!(bv & bit)) continue;
+        ULONG dst_off = xstate_feature_offset(cfg, comp_mask, i);
+        if (dst_off != 0xFFFFFFFFu && dst_off + g_xs_host.sz[i] <= xs_len) {
+            memcpy(xs + dst_off, xsave_buf + g_xs_host.off[i], g_xs_host.sz[i]);
+            h.Mask |= bit;
+        }
+    }
+    memcpy(xs, &h, sizeof h);
+    ex->Legacy = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) };
+    ex->XState = { (LONG)(xs - (uint8_t *)ex), xs_len };
+    ex->All = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) + (ULONG)ex->XState.Offset + xs_len };
+    c->ContextFlags |= kXState;
+}
+extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t live_rfbm, NTSTATUS *st)
+{
+    *st = ST_SUCCESS;
+    if (!(tt_xstate_flags() & TT_XS_AVX512)) return 0;
+    DWORD f = 0;
+    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState) return live_rfbm;
+    ULONG len = 0;
+    const XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, st);
+    if (!xs) return *st ? 0 : live_rfbm;
+    XSAVE_AREA_HEADER_ h;
+    memcpy(&h, xs, sizeof h);
+    uint64_t covered = (h.CompactionMask & kCompacted) ? (h.CompactionMask & g_xs_host.mask) : g_xs_host.mask;
+    if (!covered) return live_rfbm;
+    const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
+    uint64_t live_bv = 0;
+    if (live_rfbm) memcpy(&live_bv, xsave_buf + 512, 8);
+    else memset(xsave_buf + 512, 0, 64);
+    uint64_t overlay = h.Mask & covered;
+    for (unsigned i : { 2u, 5u, 6u, 7u }) {
+        uint64_t bit = 1ull << i;
+        if (!(overlay & bit)) continue;
+        ULONG off = xstate_feature_offset(cfg, h.CompactionMask, i);
+        if (off == 0xFFFFFFFFu || off > len || g_xs_host.sz[i] > len - off) {
+            *st = ST_BUFFER_OVERFLOW;
+            return 0;
+        }
+        memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
+    }
+    uint64_t bv = (live_bv & ~covered) | overlay;
+    memcpy(xsave_buf + 512, &bv, 8);
+    return live_rfbm | covered;
+}
+extern "C" __attribute__((noinline)) uint64_t tt_xstate_save_live_avx512(uint8_t *xsave_buf)
+{
+    if (!(tt_xstate_flags() & TT_XS_AVX512)) return 0;
+    uint64_t rfbm = g_xs_host.mask;
+    memset(xsave_buf + 512, 0, 64);
+    uint32_t lo = (uint32_t)rfbm, hi = (uint32_t)(rfbm >> 32);
+    __asm__ volatile("xsave (%0)" : : "r"(xsave_buf), "a"(lo), "d"(hi) : "memory");
+    return rfbm;
+}
+extern "C" __attribute__((noinline)) void tt_xstate_load_avx512(const uint8_t *xsave_buf, uint64_t rfbm)
+{
+    uint32_t lo = (uint32_t)rfbm, hi = (uint32_t)(rfbm >> 32);
+    __asm__ volatile("xrstor (%0)" : : "r"(xsave_buf), "a"(lo), "d"(hi) : "memory");
+}
 __attribute__((noinline)) void tt_ymmh_save(uint8_t *p)
 {
     __asm__ volatile(TT_YMM_EACH(TT_YMM_SAVE) : : "r"(p) : "memory");
@@ -1691,14 +1908,18 @@ static WINAPI void *tt_RtlLocateExtendedFeature2(CONTEXT_EX_ *ex, ULONG feature_
     if (!ex || !cfg || feature_id < 2 || feature_id >= 64) return nullptr;
     if (!tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st)) return nullptr;
     if (!tt_probe_read_range(cfg, sizeof(XSTATE_CONFIGURATION_), &st)) return nullptr;
-    if (!ex->XState.Length) return nullptr;
+    if (ex->XState.Length < sizeof(XSAVE_AREA_HEADER_)) return nullptr;
     ULONG64 bit = 1ull << feature_id;
     if (!(cfg->EnabledFeatures & bit)) return nullptr;
-    if (len) tt_probe_write_val(len, cfg->Features[feature_id].Size, &st);
-    if (cfg->Features[feature_id].Offset < 512) return nullptr;
-    ULONG off = cfg->Features[feature_id].Offset - 512u;
-    if (off > ex->XState.Length || cfg->Features[feature_id].Size > ex->XState.Length - off) return nullptr;
-    return (BYTE *)ex + ex->XState.Offset + off;
+    XSAVE_AREA_HEADER_ hdr = {};
+    BYTE *xs = (BYTE *)ex + ex->XState.Offset;
+    if (!tt_probe_read_val((const XSAVE_AREA_HEADER_ *)xs, &hdr, &st)) return nullptr;
+    ULONG fsz = (hdr.CompactionMask & kCompacted) && cfg->AllFeatures[feature_id]
+        ? cfg->AllFeatures[feature_id] : cfg->Features[feature_id].Size;
+    if (len) tt_probe_write_val(len, fsz, &st);
+    ULONG off = xstate_feature_offset(cfg, hdr.CompactionMask, feature_id);
+    if (off == 0xFFFFFFFFu || !fsz || off > ex->XState.Length || fsz > ex->XState.Length - off) return nullptr;
+    return xs + off;
 }
 
 static WINAPI void *tt_RtlLocateExtendedFeature(CONTEXT_EX_ *ex, ULONG feature_id, ULONG *len)
@@ -1747,16 +1968,30 @@ static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, 
     const BYTE *sxs = (const BYTE *)src + src->XState.Offset;
     XSAVE_AREA_HEADER_ h = {};
     if (src->XState.Length >= kXsMin && !tt_probe_read_val((const XSAVE_AREA_HEADER_ *)sxs, &h, &st)) return st;
-    ULONG64 en = default_xstate_config()->EnabledFeatures;
-    bool avx = (h.Mask & 4) && src->XState.Length >= kXsFull && dst->XState.Length >= kXsFull;
+    const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
+    ULONG64 en = cfg->EnabledFeatures;
+    XSAVE_AREA_HEADER_ dh_cur = {};
+    if (!tt_probe_read_val((const XSAVE_AREA_HEADER_ *)dxs, &dh_cur, &st)) return st;
     XSAVE_AREA_HEADER_ d = {};
-    d.Mask = h.Mask & en & ~3ull & (avx ? ~0ull : ~4ull);
-    d.CompactionMask = (tt_xstate_flags() & TT_XS_COMPACT) ? kCompacted | (h.CompactionMask & en) : 0;
-    if (!tt_probe_write_val((XSAVE_AREA_HEADER_ *)dxs, d, &st)) return st;
-    if (avx) {
-        if (!tt_probe_read_range(sxs + kXsAvx, 256, &st) || !tt_probe_write_range(dxs + kXsAvx, 256, &st)) return st;
-        memmove(dxs + kXsAvx, sxs + kXsAvx, 256);
+    if (tt_xstate_flags() & TT_XS_COMPACT) {
+        if (dh_cur.CompactionMask & kCompacted) d.CompactionMask = kCompacted | (dh_cur.CompactionMask & en);
+        else if (h.CompactionMask & kCompacted) d.CompactionMask = kCompacted | (h.CompactionMask & en);
     }
+    ULONG64 copy_mask = h.Mask & en & ~3ull;
+    for (ULONG i = 2; i < 64; i++) {
+        ULONG64 bit = 1ull << i;
+        if (!(copy_mask & bit)) continue;
+        ULONG fsz = cfg->AllFeatures[i] ? cfg->AllFeatures[i] : cfg->Features[i].Size;
+        ULONG soff = xstate_feature_offset(cfg, h.CompactionMask, i);
+        ULONG doff = xstate_feature_offset(cfg, d.CompactionMask, i);
+        if (!fsz || soff == 0xFFFFFFFFu || doff == 0xFFFFFFFFu ||
+            soff > src->XState.Length || fsz > src->XState.Length - soff ||
+            doff > dst->XState.Length || fsz > dst->XState.Length - doff) continue;
+        if (!tt_probe_read_range(sxs + soff, fsz, &st) || !tt_probe_write_range(dxs + doff, fsz, &st)) return st;
+        memmove(dxs + doff, sxs + soff, fsz);
+        d.Mask |= bit;
+    }
+    if (!tt_probe_write_val((XSAVE_AREA_HEADER_ *)dxs, d, &st)) return st;
     return ST_SUCCESS;
 }
 

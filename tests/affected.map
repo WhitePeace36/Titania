@@ -12050,3 +12050,15 @@ src/mshtml_xhr.cpp              ^test_aion2_live_1440\b
 src/propsheet.cpp               ^test_aion2_live_1440\b
 src/shell_ext.cpp               ^test_aion2_live_1440\b
 tests/test_aion2_live_1440.c    ^test_aion2_live_1440\b
+
+
+# test_seh_avx512_1440: EXC2-4, TH-2, W19-147, SE-6b, CRTN-14, LEFT-7, UNF-10
+src/seh.cpp                          ^test_seh_avx512_1440\b
+src/seh32.cpp                        ^test_seh_avx512_1440\b
+src/seh_asm.S                        ^test_seh_avx512_1440\b
+src/ntdll_rtl_ext.cpp                ^test_seh_avx512_1440\b
+src/cxx_eh64.cpp                     ^test_seh_avx512_1440\b
+src/syscall.cpp                      ^test_seh_avx512_1440\b
+src/process.cpp                      ^test_seh_avx512_1440\b
+src/util/veh_common.h                ^test_seh_avx512_1440\b
+tests/test_seh_avx512_1440.c         ^test_seh_avx512_1440\b

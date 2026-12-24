@@ -575,13 +575,14 @@ A complete x64 SEH implementation:
 - **Traps by their vector, as Windows names them** (`seh_diag.h`): #DB (TF, ICEBP, a debug register) is a single
   step after the instruction, #BP a breakpoint one byte back; `int 2d` the debug service (STATUS_BREAKPOINT 3
   bytes on, context 2 bytes on, one parameter rax; in 64-bit code rax 1/3/4/5 raise nothing), `int 2c`
-  STATUS_ASSERTION_FAILURE, `int 29` fast fail, `int 2e` a system call, any other `int n` and #GP/#SS/#NP an
+  `int 2c` STATUS_ASSERTION_FAILURE, `int 29` fast fail, `int 2e` a system call, any other `int n`
+  (including `int 0x80` on both x64 and i386 via `PR_SET_SYSCALL_USER_DISPATCH`; raw 32-bit compat
+  `sysenter`/`syscall` rewrite `pt_regs->ip` to the vDSO landing pad inside Linux before SUD runs) and #GP/#SS/#NP an
   access violation { 0, -1 }; #OF STATUS_INTEGER_OVERFLOW, #BR STATUS_ARRAY_BOUNDS_EXCEEDED; #AC
   (an unaligned access with EFLAGS.AC): in 64-bit code the thread's first one is dispatched once with AC in the
   context (STATUS_DATATYPE_MISALIGNMENT, the code assumed), every later one and the runtime's own code just run
-  with AC cleared (Windows keeps AC in the program's flags, not done); 32-bit code: none, as on Windows. The
-  32-bit runtime does not intercept `int 0x80`. Not decoded: a bad LOCK prefix comes as
-  illegal instruction.
+  with AC cleared (Windows keeps AC in the program's flags, not done); 32-bit code: none, as on Windows. Not
+  decoded: a bad LOCK prefix comes as illegal instruction.
 - A handler's "continue execution" goes through ntdll's `NtContinue` stub (as `KiUserExceptionDispatcher`), so
   a program that rewrote the stub sees it.
 

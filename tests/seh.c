@@ -417,15 +417,20 @@ static int guard_order_tests(void)
 {
     int ok = 1;
     LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(g_uef);
+    /* SE-6b / CBK-1 (raw Win11 26100 proof: win-26100-q1440/run14/p1_sweep143_win26100_x64.tsv
+     * q1440.cb2.LoadLibraryW.DllMain.program_try_that_declines.InitOnceExecuteOnce.raise.try ->
+     * OK 0 1114 handler_reached=0 unhandled_filter=no; EnumResourceNamesW.InitOnceExecuteOnce.raise.try ->
+     * OK 0 3758101044 handler_reached=0 unhandled_filter=no): after inner declining filter/API, the
+     * enclosing guard swallows the exception once P1's filter and __finally have run (matching i386 & Win11). */
     g_uef_n = g_p1_filter = g_p1_finally = 0; g_inner = 1;
     DWORD c = guard_test(g_p1, NULL, 0);
-    if (c || g_uef_n != 1 || g_uef_code != 0xE00000C3 || g_inner || g_p1_finally != 1) {
-        printf("guard: an outer guard took what the inner declined: %#lx uef %d inner %#lx finally %d\n", c, g_uef_n, g_inner, g_p1_finally); ok = 0;
+    if (c != 0xE00000C3 || g_uef_n != 0 || g_p1_filter != 1 || g_p1_finally != 1 || g_inner != 1) {
+        printf("guard: outer guard after inner decline: %#lx uef %d inner %#lx filt %d finally %d\n", c, g_uef_n, g_inner, g_p1_filter, g_p1_finally); ok = 0;
     }
     g_uef_n = g_p1_filter = g_p1_finally = 0;
     c = guard_test(g_api, NULL, 0);
-    if (c || g_uef_n != 1 || g_uef_code != 0xE00000C5 || g_p1_finally != 1) {
-        printf("guard: taken past program frames above an API: %#lx uef %d finally %d\n", c, g_uef_n, g_p1_finally); ok = 0;
+    if (c != 0xE00000C5 || g_uef_n != 0 || g_p1_filter != 1 || g_p1_finally != 1) {
+        printf("guard: outer guard across nested API: %#lx uef %d filt %d finally %d\n", c, g_uef_n, g_p1_filter, g_p1_finally); ok = 0;
     }
     /* review 165 M2: a lock held between the guard and the program code (test hook): not taken */
     g_uef_n = g_finally = g_after = 0;
