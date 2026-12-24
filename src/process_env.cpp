@@ -855,23 +855,27 @@ static void normalize_win_path(char *p, bool rooted)
  * rest: the path after "C:\", normalised, '/'-separated, in a writable buffer: rewritten in place (never longer, so
  * no allocation that could fail). */
 __thread DWORD tt_wow64_fsredir_off;   /* the value itself is kept: RtlWow64EnableFsRedirectionEx returns it */
-static void wow64_redirect(char *rest)
+static bool wow64_redirect(char *rest)
 {
-    if (TT_64 || strncasecmp(rest, "windows/", 8)) return;
+    if (TT_64 || strncasecmp(rest, "windows/", 8)) return false;
     char *r = rest + 8;
     if (!strncasecmp(r, "sysnative", 9) && (!r[9] || r[9] == '/')) {
         memcpy(r, "system32", 8);
         memmove(r + 8, r + 9, strlen(r + 9) + 1);
-        return;
+        return false;
     }
-    if (tt_wow64_fsredir_off || strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return;
+    if (tt_wow64_fsredir_off) return false;
+    /* W32-1 (Win11 26100 RUN21 EG 1): 32-bit C:\windows\regedit.exe redirects to SysWOW64\regedit.exe (+9 chars). */
+    if (!strncasecmp(r, "regedit.exe", 11) && (!r[11] || r[11] == ':')) return true;
+    if (strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return false;
     const char *sub = r[8] ? r + 9 : "";
     static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
     for (const char *e : exempt) {
         size_t l = strlen(e);
-        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return;
+        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return false;
     }
     memcpy(r, "SysWOW64", 8);
+    return false;
 }
 
 /* The current directory of a 32-bit process as SetCurrentDirectory set it (Windows keeps the string:
@@ -1207,7 +1211,14 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
     size_t l = 0, keep = 0;
     auto map_drive = [&](char drive, char *rest, bool allow_redir = true) -> bool {
         if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
-        if (drive == 'c' && allow_redir) wow64_redirect(rest);
+        std::string reg_redir;
+        if (drive == 'c' && allow_redir && wow64_redirect(rest)) {
+            reg_redir.reserve(strlen(rest) + 9);
+            reg_redir.append(rest, 8);
+            reg_redir.append("SysWOW64/", 9);
+            reg_redir.append(rest + 8);
+            rest = reg_redir.data();
+        }
         size_t rlen = strlen(rest);
         if (drive == 'z') {
             if (tt_no_z_drive()) return false;
