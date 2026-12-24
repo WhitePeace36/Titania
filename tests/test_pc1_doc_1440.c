@@ -11,6 +11,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "linux_id.h"
+
+typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } USTR;
+typedef struct { ULONG Length; HANDLE RootDirectory; USTR *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; } OA;
+typedef LONG (WINAPI *pNtQueryAttributesFile)(OA *, void *);
+typedef LONG (WINAPI *pNtDeleteFile)(OA *);
+static pNtQueryAttributesFile g_nt_qattr;
+static pNtDeleteFile g_nt_del;
+
+static LONG nt_path_call(const WCHAR *winpath, int is_del)
+{
+    WCHAR nt[MAX_PATH + 16];
+    swprintf(nt, MAX_PATH + 16, L"\\??\\%ls", winpath);
+    USTR us = { (USHORT)(wcslen(nt) * 2), (USHORT)((wcslen(nt) + 1) * 2), nt };
+    OA oa = { sizeof oa, NULL, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
+    unsigned char buf[64] = { 0 };
+    return is_del ? g_nt_del(&oa) : g_nt_qattr(&oa, buf);
+}
 
 static int g_fail;
 #define CHECK(cond, fmt, ...) do { const int ok_ = !!(cond); const DWORD gle_ = GetLastError(); if (!ok_ && g_fail++ < 40) \
@@ -166,21 +184,22 @@ static void part_ends(void)
         DeleteFileW(q); RemoveDirectoryW(p);
     }
 
-    /* SHR-R5: inherited DELETE_ON_CLOSE, parent closes immediately, child ends without closing (return + kill) */
-    for (int i = 0; i < 2; i++) {
-        int way = i ? W_KILL : W_RETURN;
+    /* SHR-R5: inherited DELETE_ON_CLOSE, parent closes immediately, child ends without closing (return + kill, incl. child write) */
+    for (int i = 0; i < 3; i++) {
+        int way = i == 0 ? W_RETURN : W_KILL;
+        int do_wr = i == 2 ? 1 : 0;
         swprintf(q, MAX_PATH, L"shrr5_%d", i); in_dir(p, q);
         CHECK(put(p), "put shrr5");
         HANDLE h = open_f(p, FILE_FLAG_DELETE_ON_CLOSE, TRUE);
         CHECK(h != INVALID_HANDLE_VALUE, "open shrr5");
-        swprintf(args, 2 * MAX_PATH, L"inh_end %d %lu", way, (unsigned long)(ULONG_PTR)h);
+        swprintf(args, 2 * MAX_PATH, L"inh_end %d %lu %d", way, (unsigned long)(ULONG_PTR)h, do_wr);
         HANDLE c = start_child(args, TRUE);
         CloseHandle(h); /* parent closes immediately before child runs */
-        CHECK(c && came(c), "SHR-R5 %s child alive & read", W_NAME[way]);
-        CHECK(there(p), "SHR-R5 %s: parent close deleted file under child!", W_NAME[way]);
+        CHECK(c && came(c), "SHR-R5 %d child alive & read", i);
+        CHECK(there(p), "SHR-R5 %d: parent close deleted file under child!", i);
         SetEvent(g_go);
         run_end(c, way);
-        CHECK(!there(p), "SHR-R5 %s: file stayed after child ended", W_NAME[way]);
+        CHECK(!there(p), "SHR-R5 %d: file stayed after child ended", i);
     }
 
     /* DELR-3: inherited & DuplicateHandle with DELETE_ON_CLOSE and POSIX Ex(3), both close orders + take-back + late Ex(3) */
@@ -429,6 +448,112 @@ static void part_names(void)
         CHECK(!there(u) && there(t), "MPY-4 end: a=%d user=%d", there(u), there(t));
         DeleteFileW(t);
     }
+
+    /* F2: 1-link plain open h2 BEFORE CreateHardLink(t, u): DOC/disp on u stays pending until h2 closes; DOC on t goes at once */
+    for (int mode = 0; mode < 3; mode++) {
+        /* 0: DOC on u, 1: FileDispositionInfo(TRUE) on u, 2: DOC on t */
+        WCHAR n1[64], n2[64];
+        swprintf(n1, 64, L"f2_%d_u", mode); in_dir(u, n1);
+        swprintf(n2, 64, L"f2_%d_t", mode); in_dir(t, n2);
+        CHECK(put(u), "F2 %d put", mode);
+        HANDLE h2 = open_f(u, 0, FALSE);
+        CHECK(h2 != INVALID_HANDLE_VALUE && CreateHardLinkW(t, u, NULL), "F2 %d open+link", mode);
+        HANDLE h1 = open_f(mode == 2 ? t : u, mode == 1 ? 0 : FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE, "F2 %d open h1", mode);
+        if (mode == 1) CHECK(set_disp(h1, TRUE), "F2 %d disp TRUE", mode);
+        CloseHandle(h1);
+        if (mode < 2) {
+            CHECK(on_disk(u) && try_open(u) == ERROR_ACCESS_DENIED, "F2 %d: u unlinked prematurely under h2!", mode);
+            CHECK(try_open(t) == 0, "F2 %d: t blocked by u!", mode);
+            CloseHandle(h2);
+            CHECK(!on_disk(u) && there(t), "F2 %d after h2: u=%d t=%d", mode, on_disk(u), there(t));
+            DeleteFileW(t);
+        } else {
+            CHECK(!on_disk(t) && there(u), "F2 %d: t held up by u's plain handle! t=%d u=%d", mode, on_disk(t), there(u));
+            CloseHandle(h2);
+            CHECK(there(u), "F2 %d after h2: u gone!", mode);
+            DeleteFileW(u);
+        }
+    }
+
+    /* Finding 3: MoveFileExW(u, t, REPLACE) on 2 hard links of same inode drops u without touching t's DOC/pending state */
+    make_pair(L"f3a", u, t);
+    {
+        HANDLE h1 = open_f(u, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE, "F3a open u");
+        CHECK(MoveFileExW(u, t, MOVEFILE_REPLACE_EXISTING), "F3a MoveFileEx(u,t,REPLACE)");
+        CHECK(!on_disk(u) && there(t), "F3a after move: u=%d t=%d", on_disk(u), there(t));
+        CloseHandle(h1);
+        CHECK(there(t), "F3a: CloseHandle(u) deleted t!");
+        DeleteFileW(t);
+    }
+    make_pair(L"f3b", u, t);
+    {
+        swprintf(args, 3 * MAX_PATH, L"hold %d 0 \"%ls\"", W_KILL, u);
+        HANDLE c = start_child(args, FALSE);
+        CHECK(c && came(c), "F3b child");
+        CHECK(MoveFileExW(u, t, MOVEFILE_REPLACE_EXISTING), "F3b MoveFileEx(u,t,REPLACE)");
+        SetEvent(g_go);
+        run_end(c, W_KILL);
+        CHECK(!on_disk(u) && there(t), "F3b: TerminateProcess(u) deleted t!");
+        DeleteFileW(t);
+    }
+    make_pair(L"f3c", u, t);
+    {
+        HANDLE ht = open_f(t, 0, FALSE);
+        CHECK(ht != INVALID_HANDLE_VALUE && set_disp(ht, TRUE), "F3c set_disp t");
+        CHECK(MoveFileExW(u, t, MOVEFILE_REPLACE_EXISTING), "F3c MoveFileEx(u,t,REPLACE)");
+        CHECK(!on_disk(u) && on_disk(t) && try_open(t) == ERROR_ACCESS_DENIED, "F3c: t lost delete-pending!");
+        CloseHandle(ht);
+        CHECK(!on_disk(t), "F3c: t stayed after ht close!");
+    }
+
+    /* F4: 1=uD 5=u c1 k (promoted DOC->pending while child holds u, then TerminateProcess(child) deletes u, keeps t) + 1-link */
+    make_pair(L"f4_2", u, t);
+    {
+        HANDLE h1 = open_f(u, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        swprintf(args, 3 * MAX_PATH, L"open_kill \"%ls\"", u);
+        HANDLE c = start_child(args, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE && c && came(c), "F4 2-link setup");
+        CloseHandle(h1);
+        CHECK(on_disk(u) && try_open(u) == ERROR_ACCESS_DENIED && try_open(t) == 0, "F4 2-link pending");
+        run_end(c, W_KILL);
+        CHECK(!on_disk(u) && there(t), "F4 2-link after kill: u=%d t=%d", on_disk(u), there(t));
+        DeleteFileW(t);
+    }
+    in_dir(u, L"f4_1");
+    CHECK(put(u), "F4 1-link put");
+    {
+        HANDLE h1 = open_f(u, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        swprintf(args, 3 * MAX_PATH, L"open_kill \"%ls\"", u);
+        HANDLE c = start_child(args, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE && c && came(c), "F4 1-link setup");
+        CloseHandle(h1);
+        CHECK(on_disk(u) && try_open(u) == ERROR_ACCESS_DENIED, "F4 1-link pending");
+        run_end(c, W_KILL);
+        CHECK(!on_disk(u), "F4 1-link stayed after kill!");
+    }
+
+    /* F6: GetFileAttributesW/ExW, NtQueryAttributesFile, NtDeleteFile, DeleteFileW on 2-link delete-pending u vs t */
+    make_pair(L"f6", u, t);
+    {
+        HANDLE h1 = open_f(u, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        HANDLE h2 = open_f(u, 0, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE, "F6 open");
+        CloseHandle(h1);
+        CHECK(GetFileAttributesW(u) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_ACCESS_DENIED, "F6 GetFileAttributesW(u)");
+        CHECK(GetFileAttributesW(t) != INVALID_FILE_ATTRIBUTES, "F6 GetFileAttributesW(t)");
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        CHECK(!GetFileAttributesExW(u, GetFileExInfoStandard, &fad) && GetLastError() == ERROR_ACCESS_DENIED, "F6 GetFileAttributesExW(u)");
+        CHECK(GetFileAttributesExW(t, GetFileExInfoStandard, &fad), "F6 GetFileAttributesExW(t)");
+        CHECK(nt_path_call(u, 0) == (LONG)0xC0000056, "F6 NtQueryAttributesFile(u)=%#lx", (unsigned long)nt_path_call(u, 0));
+        CHECK(nt_path_call(t, 0) == 0, "F6 NtQueryAttributesFile(t)");
+        CHECK(nt_path_call(u, 1) == (LONG)0xC0000056, "F6 NtDeleteFile(u)=%#lx", (unsigned long)nt_path_call(u, 1));
+        CHECK(!DeleteFileW(u) && GetLastError() == ERROR_ACCESS_DENIED, "F6 DeleteFileW(u)");
+        CloseHandle(h2);
+        CHECK(!on_disk(u) && there(t), "F6 end: u=%d t=%d", on_disk(u), there(t));
+        DeleteFileW(t);
+    }
 }
 
 /* ---- Child modes ---- */
@@ -455,11 +580,21 @@ static int run_child(int argc, WCHAR **argv)
     if (!wcscmp(op, L"inh_end")) {
         int way = _wtoi(argv[4]);
         HANDLE h = (HANDLE)(ULONG_PTR)wcstoul(argv[5], NULL, 10);
+        int do_wr = argc > 6 ? _wtoi(argv[6]) : 0;
         char b[8]; DWORD n = 0;
         if (!ReadFile(h, b, 4, &n, NULL) || n != 4) return 62;
+        if (do_wr && (!WriteFile(h, "more", 4, &n, NULL) || n != 4)) return 62;
         SetEvent(g_up);
         WaitForSingleObject(g_go, 15000);
         return (int)end_way(way);
+    }
+    if (!wcscmp(op, L"open_kill")) {
+        HANDLE h = open_f(argv[4], 0, FALSE);
+        if (h == INVALID_HANDLE_VALUE) return 78;
+        SetEvent(g_up);
+        Sleep(20000);
+        CloseHandle(h);
+        return 0;
     }
     if (!wcscmp(op, L"inh_close")) {
         HANDLE h = (HANDLE)(ULONG_PTR)wcstoul(argv[4], NULL, 10);
@@ -555,7 +690,49 @@ static int run_linux(int argc, WCHAR **argv)
             HANDLE h = open_f(argv[i], FILE_FLAG_DELETE_ON_CLOSE, FALSE);
             if (h == INVALID_HANDLE_VALUE) return 80 + i;
         }
-        printf("ready\n"); fflush(stdout);
+        printf("ready %lu\n", (unsigned long)linux_id(GetCurrentProcessId())); fflush(stdout);
+        Sleep(60000);
+        return 0;
+    }
+    if (!wcscmp(cmd, L"doc_close")) {
+        HANDLE h = open_f(argv[3], FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        if (h == INVALID_HANDLE_VALUE) return 80;
+        CloseHandle(h);
+        return 0;
+    }
+    if (!wcscmp(cmd, L"f1_driver")) {
+        /* f1_driver FILE READY1 GO1: spawns P1 (f1_p1), waits READY1 (P1 spawned P2 and closed h), waits GO1 (script edited FILE), TerminateProcess(P1) */
+        WCHAR cmdl[3 * MAX_PATH];
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+        swprintf(cmdl, 3 * MAX_PATH, L"\"%ls\" linux f1_p1 \"%ls\" \"%ls\"", g_self, argv[3], argv[4]);
+        if (!CreateProcessW(g_self, cmdl, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 92;
+        CloseHandle(pi.hThread);
+        wait_flag(argv[4]);
+        wait_flag(argv[5]);
+        TerminateProcess(pi.hProcess, 7);
+        WaitForSingleObject(pi.hProcess, 15000);
+        CloseHandle(pi.hProcess);
+        return 0;
+    }
+    if (!wcscmp(cmd, L"f1_p1")) {
+        /* opens FILE DOC inheritable, spawns P2 (inh_hold_sig), waits P2 adopted, closes h, touches READY1, sleeps until terminated */
+        HANDLE h = open_f(argv[3], FILE_FLAG_DELETE_ON_CLOSE, TRUE);
+        if (h == INVALID_HANDLE_VALUE) return 93;
+        WCHAR cmdl[3 * MAX_PATH], p2r[MAX_PATH];
+        swprintf(p2r, MAX_PATH, L"%ls.p2", argv[4]);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+        swprintf(cmdl, 3 * MAX_PATH, L"\"%ls\" linux inh_hold_sig %lu \"%ls\"", g_self, (unsigned long)(ULONG_PTR)h, p2r);
+        if (!CreateProcessW(g_self, cmdl, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 94;
+        CloseHandle(pi.hThread);
+        wait_flag(p2r);
+        CloseHandle(h);
+        touch_flag(argv[4]);
+        Sleep(60000);
+        CloseHandle(pi.hProcess);
+        return 0;
+    }
+    if (!wcscmp(cmd, L"inh_hold_sig")) {
+        if (argc > 4 && argv[4][0]) touch_flag(argv[4]);
         Sleep(60000);
         return 0;
     }
@@ -649,6 +826,9 @@ int wmain(int argc, WCHAR **argv)
 {
     WCHAR t[MAX_PATH], p[MAX_PATH];
     GetModuleFileNameW(NULL, g_self, MAX_PATH);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    g_nt_qattr = (pNtQueryAttributesFile)GetProcAddress(nt, "NtQueryAttributesFile");
+    g_nt_del = (pNtDeleteFile)GetProcAddress(nt, "NtDeleteFile");
     if (argc > 1 && !wcscmp(argv[1], L"child")) return run_child(argc, argv);
     if (argc > 1 && !wcscmp(argv[1], L"linux")) return run_linux(argc, argv);
     GetTempPathW(MAX_PATH, t);

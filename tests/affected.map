@@ -11529,5 +11529,8 @@ src/spawn.cpp                 ^test_pc1_doc_1440\b
 src/process.cpp               ^test_pc1_doc_1440 (ends|linux)\b
 src/process_thread.cpp        ^test_pc1_doc_1440 ends\b
 src/kernel32_ext.cpp          ^test_pc1_doc_1440 names\b
+src/file.cpp                  ^test_pc1_doc_1440 names\b
+src/file_path.cpp             ^test_pc1_doc_1440 names\b
+src/kernel32_p3_ext.cpp       ^test_pc1_doc_1440 names\b
 tests/test_pc1_doc_1440.c     ^test_pc1_doc_1440\b
 tests/pc1_doc_linux.sh        ^test_pc1_doc_1440 linux\b

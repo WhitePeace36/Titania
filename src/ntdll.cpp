@@ -1308,7 +1308,7 @@ static WINAPI NTSTATUS_ tt_NtClose(HANDLE h);
 static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG len, int cls, bool probe_guest);
 static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls);
 DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
-extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);   /* share.cpp */
+extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);   /* share.cpp */
 /* NtQueryAttributesFile, NtQueryFullAttributesFile: a file's FILE_BASIC_INFORMATION (40 bytes) or
  * FILE_NETWORK_OPEN_INFORMATION (56 bytes) by name, without a handle for the caller (Windows opens the file with
  * FILE_READ_ATTRIBUTES, which no share mode refuses). Protectors and launchers test for files with them by the thousand
@@ -1345,7 +1345,7 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
         }
         bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
         if (trailing && !S_ISDIR(sb.st_mode)) { free(up); return ST_OBJECT_NAME_INVALID; }   /* "file\\" names no directory */
-        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino)) { free(up); return (NTSTATUS_)0xC0000056; }   /* STATUS_DELETE_PENDING */
+        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino, up)) { free(up); return (NTSTATUS_)0xC0000056; }   /* STATUS_DELETE_PENDING */
         FBASIC bi; fill_basic(sb, birth, up, &bi);
         bi.Attributes |= rp;
         free(up);
@@ -1415,7 +1415,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
         }
         bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
         if (trailing && !S_ISDIR(sb.st_mode)) { free(up); return ST_OBJECT_NAME_INVALID; }
-        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino)) { free(up); return (NTSTATUS_)0xC0000056; }
+        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino, up)) { free(up); return (NTSTATUS_)0xC0000056; }
         FBASIC bi; fill_basic(sb, birth, up, &bi);
         bi.Attributes |= rp;
         ULONG tag = rp ? tt_link_tag(up) : S_ISSOCK(sb.st_mode) ? 0x80000023u : 0;
@@ -1539,11 +1539,11 @@ static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
     extern DWORD tt_share_delete_path(const char *path, bool dir);
     DWORD err = tt_share_delete_path(del_path, is_dir);
     if (!err && oac.name.empty()) tt_tx_stage_gone(nullptr, del_path, 4, true);   /* the file of the handle in RootDirectory */
+    const bool pend = err == ERROR_ACCESS_DENIED && tt_share_path_delete_pending(sb.st_dev, sb.st_ino, del_path);
     free(up);
     if (!err) return ST_SUCCESS;
     if (is_dir && err == 145 /* ERROR_DIR_NOT_EMPTY */) return ST_SUCCESS;   /* Win11 NtDeleteFile opens DELETE_ON_CLOSE and closes */
-    if (err == ERROR_ACCESS_DENIED && tt_share_path_delete_pending(sb.st_dev, sb.st_ino))
-        return (NTSTATUS_)0xC0000056;   /* STATUS_DELETE_PENDING */
+    if (pend) return (NTSTATUS_)0xC0000056;   /* STATUS_DELETE_PENDING */
     return win32_to_status(err);
 }
 static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, void *len_field, ULONG *written)

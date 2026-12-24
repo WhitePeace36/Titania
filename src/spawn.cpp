@@ -1119,7 +1119,6 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
  * follow-up): the handle broker serves a request from one of our children with the lower of the level it claims
  * and this one, so a sandboxed child (Chromium's renderer) cannot claim more than it was started with. Keyed by pid
  * and start time (a reused pid is not the child). Not a boundary beyond our own children (see hbroker.cpp). */
-extern void tt_share_before_kill(pid_t pid, uint64_t start);   /* share.cpp */
 namespace {
 struct child_il_entry { uint64_t start; DWORD il; };
 std::unordered_map<pid_t, child_il_entry> child_ils;

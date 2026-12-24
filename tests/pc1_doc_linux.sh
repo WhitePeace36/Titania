@@ -93,7 +93,7 @@ wait "$p4" || fail "MPY-4 native ln helper failed"
 echo data >"$d/m5_a"
 env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux mpy5 "Z:$d/m5_a" >"$d/out5" & p5=$!
 wait_ready "$d/out5"
-c5=$(ours | grep -vx "$p5" | head -n 1)
+c5=$(awk '/^ready /{print $2; exit}' "$d/out5")
 [ -n "$c5" ] || fail "MPY-5: could not find child pid"
 kill -STOP "$p5"
 kill -9 "$c5"
@@ -103,6 +103,42 @@ echo mine >"$d/m5_a"
 kill -CONT "$p5"
 wait "$p5" 2>/dev/null || :
 [ "$(cat "$d/m5_a" 2>/dev/null)" = mine ] || fail "MPY-5 (stopped parent + kill + edit + resume): edited file deleted!"
+
+# 7. F1_NEW: P1 opens DOC, P2 inherits, P1 closes h, Linux edits a, TerminateProcess(P1), unseen SIGKILL of P2 -> edited a MUST STAY
+echo data >"$d/f1_a"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux f1_driver "Z:$d/f1_a" "Z:$d/f1.r1" "Z:$d/f1.g1" & pf1=$!
+wait_file "$d/f1.r1"
+echo mine >"$d/f1_a"
+: >"$d/f1.g1"
+wait "$pf1" 2>/dev/null || :
+kill_all
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux none >/dev/null 2>&1 || :
+[ "$(cat "$d/f1_a" 2>/dev/null)" = mine ] || fail "F1_NEW (P1 closed inherited DOC + edit + TerminateProcess(P1) + kill P2): edited file deleted!"
+
+# 8. F2 (native ln): 1-link plain open h2, native ln u t, DOC close on u -> u stays until h2 closes, then u goes and t stays
+echo data >"$d/f2_u"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux plain_hold "Z:$d/f2_u" "Z:$d/f2.r" "Z:$d/f2.g" & pf2=$!
+wait_file "$d/f2.r"
+ln "$d/f2_u" "$d/f2_t"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux doc_close "Z:$d/f2_u"
+[ -e "$d/f2_u" ] || fail "F2 native ln: u unlinked prematurely under open plain handle!"
+: >"$d/f2.g"
+wait "$pf2" 2>/dev/null || :
+[ ! -e "$d/f2_u" ] && [ -e "$d/f2_t" ] || fail "F2 native ln after plain close: u/t wrong state"
+
+# 9. F5: last plain close after unseen DOC SIGKILL (no settle in between): unmodified goes, edited stays (MPY-2)
+echo data >"$d/f5_gone"; echo data >"$d/f5_edit"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux plain_hold "Z:$d/f5_gone" "Z:$d/f5g.r" "Z:$d/f5g.g" & p5g=$!
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux plain_hold "Z:$d/f5_edit" "Z:$d/f5e.r" "Z:$d/f5e.g" & p5e=$!
+wait_file "$d/f5g.r"; wait_file "$d/f5e.r"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux hold "Z:$d/f5_gone" "Z:$d/f5_edit" >"$d/out9" & p5d=$!
+wait_ready "$d/out9"
+kill -9 "$p5d"; wait "$p5d" 2>/dev/null || :
+echo mine >"$d/f5_edit"
+: >"$d/f5g.g"; : >"$d/f5e.g"
+wait "$p5g" 2>/dev/null || :; wait "$p5e" 2>/dev/null || :
+[ ! -e "$d/f5_gone" ] || fail "F5a (unseen DOC SIGKILL + last plain close): unmodified file stayed!"
+[ "$(cat "$d/f5_edit" 2>/dev/null)" = mine ] || fail "F5b (unseen DOC SIGKILL + edit + last plain close): edited file deleted!"
 
 [ $bad = 0 ] && echo "PC1 DOC linux OK"
 exit $bad
