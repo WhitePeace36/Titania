@@ -1080,7 +1080,7 @@ static WINAPI BOOL tt_TitaniaWlTestCompose(HWND h, int x, int y, DWORD *argb, DW
 }
 /* test hook. 0: how often the calling thread counts as waiting for messages; 1: it gets no queue, as without memory; 2: how many
  * pictures of the top-level window h went to the compositor (also without one); 3: the next picture of a glass window loses its
- * negative margins on the way; 4: is that still to come */
+ * negative margins on the way; 4: is that still to come; 5: live glass_map entries */
 static WINAPI int tt_TitaniaTestMsg(int what, HWND h)
 {
     if (!test_hooks_on()) return -1;
@@ -1088,8 +1088,10 @@ static WINAPI int tt_TitaniaTestMsg(int what, HWND h)
     extern int tt_gdi_test_presents(HWND top);
     if (what == 2) return tt_gdi_test_presents(h);
     extern int tt_glass_test_off;
+    extern uint32_t tt_window_glass_map_count(void);
     if (what == 3) tt_glass_test_off = 1;
     if (what == 3 || what == 4) return tt_glass_test_off;
+    if (what == 5) return (int)tt_window_glass_map_count();
     if (what == 1) return __sync_bool_compare_and_swap(&me->msgq, NULL, &dead_queue);
     return (int)__atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED);
 }

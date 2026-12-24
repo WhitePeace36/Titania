@@ -359,11 +359,12 @@ static uint32_t glass_map_count;
 extern "C" {
 void tt_window_glass_destroyed(HWND h)
 {
-    if (!__atomic_load_n(&glass_map_count, __ATOMIC_RELAXED)) return;
+    if (!__atomic_load_n(&glass_map_count, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock lk(glass_lock);
-    if (glass_map.erase(h)) __atomic_sub_fetch(&glass_map_count, 1u, __ATOMIC_RELAXED);
+    if (glass_map.erase(h)) __atomic_sub_fetch(&glass_map_count, 1u, __ATOMIC_RELEASE);
 }
 }
+uint32_t tt_window_glass_map_count(void) { return __atomic_load_n(&glass_map_count, __ATOMIC_ACQUIRE); }
 int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb_out)
 {
     uint8_t f = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
@@ -371,7 +372,7 @@ int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb_out)
     if ((w->exstyle & WS_EX_LAYERED_) && __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2) return 0;
     if (f & W_F_BLUR) return 1;
     dwm_glass_state st;
-    if (__atomic_load_n(&glass_map_count, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&glass_map_count, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock lk(glass_lock);
         if (auto it = glass_map.find(w->hwnd); it != glass_map.end()) st = it->second;
     }
@@ -402,12 +403,13 @@ void tt_window_set_glass_margins(tt_window *w, const int32_t mg[4])
     bool any = (mg[0] | mg[1] | mg[2] | mg[3]) != 0, changed = false;
     {
         tt::ScopedLock lk(glass_lock);
+        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) return;
         auto it = glass_map.find(w->hwnd);
         if (it == glass_map.end()) {
             if (!any && !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_SHEET)) return;
             dwm_glass_state st; memcpy(st.m, mg, 16);
             glass_map.emplace(w->hwnd, st);
-            __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELEASE);
             changed = true;
         } else {
             if (memcmp(it->second.m, mg, 16) != 0) { memcpy(it->second.m, mg, 16); changed = true; }
@@ -420,6 +422,7 @@ void tt_window_set_glass_margins(tt_window *w, const int32_t mg[4])
 }
 void tt_window_set_glass_blur(tt_window *w, bool on)
 {
+    if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) return;
     uint8_t old = on ? __atomic_fetch_or(&w->ulw_flags, W_F_BLUR, __ATOMIC_ACQ_REL)
                      : __atomic_fetch_and(&w->ulw_flags, (uint8_t)~W_F_BLUR, __ATOMIC_ACQ_REL);
     if (((old & W_F_BLUR) != 0) != on) glass_apply(w);
@@ -429,6 +432,7 @@ void tt_window_set_glass_attr(tt_window *w, DWORD a, DWORD val)
     bool changed = false;
     {
         tt::ScopedLock lk(glass_lock);
+        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) return;
         auto it = glass_map.find(w->hwnd);
         dwm_glass_state st = it != glass_map.end() ? it->second : dwm_glass_state{};
         dwm_glass_state before = st;
@@ -442,7 +446,7 @@ void tt_window_set_glass_attr(tt_window *w, DWORD a, DWORD val)
         if (!(st == before)) {
             if (it == glass_map.end()) {
                 glass_map.emplace(w->hwnd, st);
-                __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELEASE);
             } else it->second = st;
             changed = true;
         }
@@ -489,7 +493,7 @@ void tt_layered_compose(tt_window *w)
         }
         if (!(uf & W_F_BLUR) && (uf & W_F_SHEET)) {
             int32_t m[4] = {};
-            if (__atomic_load_n(&glass_map_count, __ATOMIC_RELAXED)) {
+            if (__atomic_load_n(&glass_map_count, __ATOMIC_ACQUIRE)) {
                 tt::ScopedLock lk(glass_lock);
                 if (auto it = glass_map.find(w->hwnd); it != glass_map.end()) memcpy(m, it->second.m, sizeof m);
             }

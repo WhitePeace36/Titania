@@ -738,6 +738,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
                 __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
             sent_drop_to(w);
             implicit_attach_detach(w->hwnd);
+            tt_window_glass_destroyed(w->hwnd);
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             tt_menu_window_destroyed(w->hwnd, class_menu);
             pthread_mutex_lock(&win_lock);

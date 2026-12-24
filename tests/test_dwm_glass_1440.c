@@ -167,6 +167,37 @@ static HWND make_rule_win(DWORD ex, DWORD st, int how)
     if (!(ex & WS_EX_LAYERED)) { picture(h); pump(20); }
     return h;
 }
+static HWND cbt_cancelled_hwnd;
+static volatile LONG race_stop;
+static HWND volatile race_hwnd;
+static DWORD WINAPI glass_race_thread(LPVOID p)
+{
+    (void)p;
+    MARGINS m = { -1, -1, -1, -1 };
+    DWORD dark = 1;
+    while (!InterlockedCompareExchange(&race_stop, 0, 0)) {
+        HWND h = race_hwnd;
+        if (h) {
+            DwmSetWindowAttribute(h, 20, &dark, sizeof dark);
+            DwmExtendFrameIntoClientArea(h, &m);
+        }
+    }
+    return 0;
+}
+static LRESULT CALLBACK cbt_cancel_glass(int code, WPARAM w, LPARAM l)
+{
+    if (code == HCBT_CREATEWND) {
+        HWND h = (HWND)w;
+        DWORD dark = 1, col = RGB(0x20, 0x40, 0x80);
+        MARGINS m = { -1, -1, -1, -1 };
+        DwmSetWindowAttribute(h, 20, &dark, sizeof dark);
+        DwmSetWindowAttribute(h, 35, &col, sizeof col);
+        DwmExtendFrameIntoClientArea(h, &m);
+        cbt_cancelled_hwnd = h;
+        return 1;   /* cancel creation after populating glass_map */
+    }
+    return CallNextHookEx(NULL, code, w, l);
+}
 static void run_rules(void)
 {
     wl_compose = (wl_compose_t)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestCompose");
@@ -287,6 +318,44 @@ static void run_rules(void)
     bb.fEnable = TRUE; CHECK(DwmEnableBlurBehindWindow(h, &bb) == S_OK); pump(20);
     check_px("lay.frm.blur.ck.red", h, 10, 10, 0x00000000); check_px("lay.frm.blur.ck.h", h, 60, 10, 0xFF800000);
     DestroyWindow(h);
+    /* 6. CBT HCBT_CREATEWND cancel & destroy/recreate race: glass_map must not leak or poison reused HWND */
+    typedef int (WINAPI *msg_t)(int, HWND);
+    msg_t hook = (msg_t)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaTestMsg");
+    CHECK(hook && hook(5, NULL) == 0);
+    cbt_cancelled_hwnd = NULL;
+    HHOOK hk = SetWindowsHookExW(WH_CBT, cbt_cancel_glass, NULL, GetCurrentThreadId());
+    CHECK(hk != NULL);
+    HWND cancelled = CreateWindowExW(0, L"dwmglass", L"c", WS_POPUP | WS_CAPTION | WS_THICKFRAME, 40, 40, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(cancelled == NULL && cbt_cancelled_hwnd != NULL);
+    if (hk) UnhookWindowsHookEx(hk);
+    CHECK(hook && hook(5, NULL) == 0);   /* CBT cancel must clean up glass_map */
+    h = make_rule_win(0, WS_POPUP | WS_CAPTION | WS_THICKFRAME, NOTHING);
+    CHECK(DwmExtendFrameIntoClientArea(h, &m_all) == S_OK); pump(20);
+    check_px("cbt.reused.h", h, 60, 10, 0xFFFF7F7F); check_px("cbt.reused.z", h, 10, 60, 0xFFFFFFFF);
+    v = RGB(0x20, 0x40, 0x80); CHECK(DwmSetWindowAttribute(h, 35, &v, 4) == S_OK); pump(20);
+    check_px("reuse.before.z", h, 10, 60, 0xFF204080);
+    CHECK(hook && hook(5, NULL) == 1);
+    DestroyWindow(h);
+    CHECK(hook && hook(5, NULL) == 0);
+    h = make_rule_win(0, WS_POPUP | WS_CAPTION | WS_THICKFRAME, NOTHING);
+    CHECK(DwmExtendFrameIntoClientArea(h, &m_all) == S_OK); pump(20);
+    check_px("reuse.after.z", h, 10, 60, 0xFFFFFFFF);
+    DestroyWindow(h);
+    CHECK(hook && hook(5, NULL) == 0);
+    /* Concurrent destroy-vs-insert race: glass_map_count must return to 0 after all windows are destroyed */
+    race_stop = 0; race_hwnd = NULL;
+    HANDLE rt = CreateThread(NULL, 0, glass_race_thread, NULL, 0, NULL);
+    CHECK(rt != NULL);
+    for (int i = 0; i < 80; i++) {
+        HWND rh = CreateWindowExW(0, L"dwmglass", L"race", WS_POPUP, 0, 0, 60, 60, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        race_hwnd = rh;
+        Sleep(1);
+        DestroyWindow(rh);
+        race_hwnd = NULL;
+    }
+    InterlockedExchange(&race_stop, 1);
+    if (rt) { WaitForSingleObject(rt, 5000); CloseHandle(rt); }
+    CHECK(hook && hook(5, NULL) == 0);
 }
 int main(int argc, char **argv)
 {
