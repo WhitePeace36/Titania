@@ -11008,6 +11008,16 @@ src/kernel32_p3_ext.cpp        ^test_pipe_ends_1440 raw
 tests/test_pipe_whole_1440.c   ^test_pipe_whole_1440\b
 tests/pipe_old_peer.py         ^test_pipe_whole_1440 old
 src/util/fd_pass.h             ^test_pipe_whole_1440\b
+# test_pipe_bytes_1440: long writes to byte pipes, a full descriptor table, two readers, the recorded answers
+src/pipe.cpp                   ^test_pipe_bytes_1440\b
+src/file.cpp                   ^test_pipe_bytes_1440 state
+src/ntdll.cpp                  ^test_pipe_bytes_1440 state
+src/hbroker.cpp                ^test_pipe_bytes_1440 given
+src/crt_c99.cpp                ^test_pipe_bytes_1440 keys
+src/console_input.cpp          ^test_pipe_bytes_1440 keys
+src/util/fd_pass.h             ^test_pipe_bytes_1440\b
+tests/test_pipe_bytes_1440.c   ^test_pipe_bytes_1440\b
+tests/test_pipe_whole_1440.c   ^test_pipe_bytes_1440\b
 src/dsound.cpp                 ^test_dsound_pos_1440\b
 src/dsound_ds.cpp              ^test_dsound_pos_1440\b
 src/dsound_fx.cpp              ^test_dsound_pos_1440\b

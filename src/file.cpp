@@ -1788,6 +1788,7 @@ static uint8_t sync_waits(tt_object *o, int fd)
     return w;
 }
 extern int64_t tt_pipe_anon_io(tt_object *o, void *buf, DWORD n, bool write);   /* pipe.cpp */
+extern int tt_pipe_anon_mode(tt_object *o);   /* pipe.cpp */
 /* the last CloseHandle came between the look-up of the handle and the tt_sio_on it waits for: the call ends as with a broken
  * pipe, since nobody could end it any more (bug: a read of a pipe whose writer lives hung for ever) */
 static bool closed_before(tt_object *o) { return o->u.file.fd > 2 && __atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0; }
@@ -1893,7 +1894,10 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) r = tt_console_read_bytes(o.get(), buf, n, true);
     else if (const uint8_t w = sync_waits(o.get(), fd); w == 1) {
         tt_sio_on on(o.get()); tt::SyncIo sio;
-        r = closed_before(o.get()) ? 0 : sio.read(fd, buf, n, &o->u.file.waits);
+        /* 0 bytes of an anonymous pipe wait for data, and take none (26100, run 25 HM 2, HW 2) */
+        struct pollfd pf = { fd, POLLIN, 0 };
+        if (!n && tt_pipe_anon_mode(o.get()) >= 0) do r = closed_before(o.get()) ? 0 : std::min(sio.poll(&pf, 1, -1), 0); while (r < 0 && errno == EINTR);
+        else r = closed_before(o.get()) ? 0 : sio.read(fd, buf, n, &o->u.file.waits);
     }
     else if (__builtin_expect(w == 3, 0)) {
         r = tt_pipe_anon_io(o.get(), buf, n, false);

@@ -33,6 +33,7 @@
 #include <vector>
 #include <mutex>
 #include <string>
+extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);   /* pipe.cpp */
 
 extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' output, 0 not a console */
 extern DWORD tt_console_input_mode(void);
@@ -615,12 +616,13 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
         if (pf[0].revents & POLLIN) {
             char buf[4096];   /* (a line of a terminal is never longer) */
             for (;;) {
-                n = read(rfd, buf, sizeof buf);
+                bool rest;                     /* (of a message) */
+                n = tt_pipe_raw_read(rfd, buf, sizeof buf, &rest);
                 if (n < 0 && errno == EINTR) continue;
                 failed = n < 0 && errno != EAGAIN;
                 if (n <= 0) break;
                 chunk.append(buf, (size_t)n);
-                if ((!pcon && (!is_tty || line)) || !input_there(rfd)) break;
+                if (!rest && ((!pcon && (!is_tty || line)) || !input_there(rfd))) break;
             }
         }
         /* Ctrl+D typed before the read, which made the end of the input of it. A console has no such key: it is character 4
@@ -647,11 +649,16 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
         int ep = tt_poll_fd_eintr(rfd, POLLIN, 30, &erev);
         char buf[64];
         ssize_t n = 0;
+        std::string more;
         if (ep > 0 && (erev & POLLIN)) {
-            do { n = read(rfd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
+            bool rest = true;
+            while (rest) {
+                do { n = tt_pipe_raw_read(rfd, buf, sizeof buf, &rest); } while (n < 0 && errno == EINTR);
+                if (n > 0) more.append(buf, (size_t)n);
+            }
         }
         pthread_mutex_lock(&qlock);
-        if (n > 0) pending.append(buf, (size_t)n);
+        pending += more;
         if (n > 0 && !pcon) drop_answers(pending, 0);
     }
     if (!cancelled) take_pending(line, true);

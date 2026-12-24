@@ -2857,7 +2857,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         tt_set_last_error(saved);
         return (NTSTATUS_)rc;
     }
-    if (o->type == TT_OBJ_FILE && o->u.file.pipe && (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */) {
+    if (o->type == TT_OBJ_FILE && (o->u.file.pipe ? (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */ : code == 0x11400C /* FSCTL_PIPE_PEEK */ && tt_pipe_anon_mode(o.get()) >= 0)) {
         o = tt::Ref();
         DWORD saved = tt_get_last_error();
         ULONG_PTR info = 0;
