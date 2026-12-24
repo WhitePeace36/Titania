@@ -4708,6 +4708,9 @@ if bwrap --dev-bind / / true 2>/dev/null; then
 else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace here"; fi
 run "test_crt_answers_1440 (both C runtimes as recorded on Windows 11: fflush(NULL) on a full disk, Ctrl+C as SIGINT, strcoll in the code page of the locale, _fcvt, _gcvt, printf with fesetround, _atodbl, the digits strtod and scanf read, scanf %ls)" "TEST_CRT_ANSWERS_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_answers_1440.exe
 run "test_thread_memory_1440 (what threads leave of the address space: ended, never ran, ended by TerminateThread asleep, in a wait, in the program's code; the stack is free right after TerminateThread)" "TEST_THREAD_MEMORY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_memory_1440.exe
+run "test_file_dates_1440 race (CreateFile while another program makes or deletes the file: who made it, whose attributes and descriptor)" "TEST_FILE_DATES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_dates.sh "$PWD/$B/tests" race
+run "test_file_dates_1440 attrs (CREATE_ALWAYS, TRUNCATE_EXISTING and OPEN_ALWAYS on files with attributes; FlushFileBuffers of the standard input)" "TEST_FILE_DATES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_dates.sh "$PWD/$B/tests" attrs flush
+run "test_file_dates_1440 dates (file times after January 2038 through every function, and on the disk)" "TEST_FILE_DATES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_dates.sh "$PWD/$B/tests" dates
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

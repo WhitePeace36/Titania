@@ -586,10 +586,26 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
 }
 static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file_ntstatus(err)); }
 
+/* The attributes to store for a file that CREATE_ALWAYS or TRUNCATE_EXISTING empties, 0: they stay. As recorded (sweep208
+ * attr.CreateFileW.*): HIDDEN and SYSTEM of the file have to be named by CREATE_ALWAYS (bug: hidden settings were overwritten),
+ * which then sets the ones it names; ARCHIVE is set by both */
+static constexpr DWORD NEW_CONTENTS_REFUSED = ~0u;
+static bool parse_dosattrib_val(const char *v, ssize_t n, DWORD *out);
+static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags)
+{
+    char v[32];
+    DWORD old = FILE_ATTRIBUTE_ARCHIVE;
+    parse_dosattrib_val(v, fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1), &old);
+    if (create && (old & 6 /* HIDDEN | SYSTEM */ & ~flags)) return NEW_CONTENTS_REFUSED;
+    const DWORD now = old | FILE_ATTRIBUTE_ARCHIVE | (create ? flags & 0x106 /* HIDDEN | SYSTEM | TEMPORARY */ : 0);
+    return now != old ? now : 0;
+}
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
  * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
- * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr);
+ * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants
+ * attrs: CreateFile itself, whose attributes count for a file that is there too (attrs_of_new_contents)
+ * again: how often this call has already seen the name come or go between its look and the open */
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr, bool attrs = false, int again = 0);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     return create_file_impl(wpath, acc, share, disp, flags, true);
@@ -605,7 +621,7 @@ static bool local_name_is_file(const char *dn)
 }
 /* nofollow (OBJ_DONT_REPARSE): the last component is opened with O_NOFOLLOW, so a link swapped in after NtCreateFile's
  * check fails the open (STATUS_REPARSE_POINT_ENCOUNTERED) instead of being followed; Titania's own aliases still open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made)
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made, bool attrs, int again)
 {
     const bool no_new = refused && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING;
     auto not_made = [&](const char *path) {
@@ -1086,6 +1102,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     default: free(up); set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE;
     }
     if (no_new && disp != CREATE_NEW) of &= ~O_CREAT;   /* gone since: not made */
+    /* The host decides who makes the file (bug: two programs were both told they had made it, and the second one's attributes
+     * and descriptor replaced the first one's): a name that has come or gone since the look above is looked at again.
+     * shortcut: not for what a dangling link leads to, O_EXCL opens no link; when a program is found that needs it */
+    const bool decided = (of & O_CREAT) && disp != CREATE_NEW && again < 8 && (existed || link == TT_LINK_NONE);   /* (8: a name that changes for ever) */
+    if (decided) of ^= existed ? O_CREAT : O_EXCL;
     if (truncate && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
     /* DELETE_ON_CLOSE on a read-only file: STATUS_ACCESS_DENIED if write/truncate also requested, else STATUS_CANNOT_DELETE */
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && link == TT_LINK_NONE && !(st.st_mode & S_IWUSR)) {
@@ -1102,7 +1123,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow && !truncate) || S_ISSOCK(st.st_mode));
-    int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
+    int fd = existed && disp == CREATE_NEW ? (errno = EEXIST, -1) : open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
+    if (fd < 0 && decided && errno == (existed ? ENOENT : EEXIST)) {
+        extern void tt_ci_cache_invalidate_dir(const char *unix_path);
+        tt_ci_cache_invalidate_dir(up);
+        free(up);
+        return create_file_impl(wpath, acc, share, disp, flags, strict_trunc, nofollow, refused, made, attrs, again + 1);
+    }
     if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
         /* MAXIMUM_ALLOWED on a read-only file or ROFS: fall back from O_RDWR to O_RDONLY and drop write rights */
         fd = open(up, (of & ~(O_ACCMODE | O_CREAT)) | O_RDONLY, 0644);
@@ -1173,6 +1200,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
         tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
+    const DWORD dos = attrs && existed && truncate && !is_ads && have_fst && S_ISREG(fst.st_mode) ? attrs_of_new_contents(fd, disp == CREATE_ALWAYS, flags) : 0;
+    if (dos == NEW_CONTENTS_REFUSED) { tt_object_release(o); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     /* a file this call created is empty already: no change event for it */
     truncate = truncate && have_fst && fst.st_size;
     if (truncate) {
@@ -1196,6 +1225,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         DWORD e = tt_errno_to_win(errno);
         o->u.file.delete_on_close = false;
         tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+    }
+    if (dos) {   /* (before the mode: user.* attributes need write permission) */
+        char v[20];
+        fsetxattr(fd, "user.DOSATTRIB", v, (size_t)snprintf(v, sizeof v, "0x%x", (unsigned)dos), 0);
     }
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -1299,7 +1332,8 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
             refused = tt_sa_refuses_new(e, sa) ? 1 : 2;
         }
     }
-    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made);
+    /* (NtCreateFile comes with strict_trunc false: nothing of it is recorded) */
+    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made, strict_trunc);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
     if (h != INVALID_HANDLE_VALUE && (f & 0xA8000000u))   /* every kind of open (bug: regular files only) */
         if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) tt_file_note_open_flags(o.get(), f);
@@ -3014,7 +3048,7 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     extern BOOL tt_comm_flush(tt_object *o);
     if (o && o->u.file.comm) return tt_comm_flush(o.get());
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
-    if (fd > 2) {
+    if (fd > 2 || regular_fd(fd)) {   /* (bug: a file as the standard input was flushed) */
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -3088,11 +3122,11 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
 }
 /* a Unix time as a FILETIME: before 1601 (a file stamped with a huge negative mtime) is 0, after 30828 (tmpfs and
  * ext4 store 64-bit seconds) 0x7FFFFFFFFFFFFFFF, never a negative FILETIME (GW2 asserted on one) */
-int64_t tt_unix_ft64(const struct timespec *ts)
+int64_t tt_unix_ft64(const tt_ftime *ts)
 {
     return (int64_t)tt_file_stamp_ft100(*ts);
 }
-void tt_file::unix_to_ft(const struct timespec *ts, FILETIME *ft)
+void tt_file::unix_to_ft(const tt_ftime *ts, FILETIME *ft)
 {
     tt_ft100_store(tt_file_stamp_ft100(*ts), ft);
 }
@@ -3107,20 +3141,31 @@ time_t tt_time_sat(int64_t s)
     if (sizeof(time_t) < 8) return s > 0x7FFFFFFFLL ? (time_t)0x7FFFFFFFLL : s < -0x80000000LL ? (time_t)-0x80000000LL : (time_t)s;
     return (time_t)s;
 }
-int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth)
+int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth)
 {
     struct statx x;
+    auto oldest = [&] {   /* no birth time: the older of the two */
+        const tt_ftime &m = tt_mtime(*st, *birth), &c = tt_ctime(*st, *birth);
+        static_cast<tt_ftime &>(*birth) = m.tv_sec < c.tv_sec || (m.tv_sec == c.tv_sec && m.tv_nsec < c.tv_nsec) ? m : c;
+    };
     /* STATX_BTIME only when wanted: on FUSE a requested but uncached btime forces a round trip to the server */
     if (statx(dirfd, path, flags, birth ? STATX_BASIC_STATS | STATX_BTIME : STATX_BASIC_STATS, &x)) {
         if (errno != ENOSYS && errno != EPERM) return -1;   /* EPERM: old seccomp profiles (Docker < 18.04) deny statx */
         if (fstatat(dirfd, path, st, flags)) return -1;
-        if (birth) *birth = st->st_mtim.tv_sec < st->st_ctim.tv_sec || (st->st_mtim.tv_sec == st->st_ctim.tv_sec && st->st_mtim.tv_nsec < st->st_ctim.tv_nsec) ? st->st_mtim : st->st_ctim;
+        if (!birth) return 0;
+#if !TT_64
+        birth->a = st->st_atim; birth->m = st->st_mtim; birth->c = st->st_ctim;
+#endif
+        oldest();
         return 0;
     }
     tt_stat_from_statx(x, st);
     if (!birth) return 0;
-    if ((x.stx_mask & STATX_BTIME) && (x.stx_btime.tv_sec || x.stx_btime.tv_nsec)) { birth->tv_sec = tt_time_sat(x.stx_btime.tv_sec); birth->tv_nsec = x.stx_btime.tv_nsec; }
-    else *birth = st->st_mtim.tv_sec < st->st_ctim.tv_sec || (st->st_mtim.tv_sec == st->st_ctim.tv_sec && st->st_mtim.tv_nsec < st->st_ctim.tv_nsec) ? st->st_mtim : st->st_ctim;
+#if !TT_64
+    birth->a = { x.stx_atime.tv_sec, x.stx_atime.tv_nsec }; birth->m = { x.stx_mtime.tv_sec, x.stx_mtime.tv_nsec }; birth->c = { x.stx_ctime.tv_sec, x.stx_ctime.tv_nsec };
+#endif
+    if ((x.stx_mask & STATX_BTIME) && (x.stx_btime.tv_sec || x.stx_btime.tv_nsec)) { birth->tv_sec = x.stx_btime.tv_sec; birth->tv_nsec = x.stx_btime.tv_nsec; }
+    else oldest();
     return 0;
 }
 /* DOS attributes beyond what the mode bits say live in the "user.DOSATTRIB" extended attribute as
@@ -3250,13 +3295,13 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
         }
         return FALSE;
     }
-    struct stat st; struct timespec birth;
+    struct stat st; tt_btime birth;
     tt::Malloc<char> fp(tt_file_path_dup(o.get()));
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
     if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself */
     fi->dwFileAttributes = attrs_from_stat_fd(fd, o.get(), &st, fp) | rp;
-    unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
+    unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&tt_atime(st, birth), &fi->ftLastAccessTime); unix_to_ft(&tt_mtime(st, birth), &fi->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
     nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* NTFS: a directory has one name; 0 once removed */
@@ -3295,8 +3340,8 @@ static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *
         }
         return FALSE;
     }
-    struct stat st; struct timespec birth;
-    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, c ? &birth : nullptr)) {
+    struct stat st; tt_btime birth;
+    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, TT_64 && !c ? nullptr : &birth)) {
         tt::Malloc<char> fp(tt_file_path_dup(o.get()));
         tt_set_last_error(tt_path_error(fp, errno));
         return FALSE;
@@ -3306,17 +3351,17 @@ static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *
         return FALSE;
     }
     if (c) unix_to_ft(&birth, c);
-    if (a) unix_to_ft(&st.st_atim, a);
-    if (w) unix_to_ft(&st.st_mtim, w);
+    if (a) unix_to_ft(&tt_atime(st, birth), a);
+    if (w) unix_to_ft(&tt_mtime(st, birth), w);
     return TRUE;
 }
 /* NULL, 0 and 0xFFFFFFFF'FFFFFFFF leave a time unchanged; Linux has no settable creation time, so that one
  * is accepted without effect */
-static bool ft_to_timespec(const FILETIME *f, struct timespec *t)
+static bool ft_to_ftime(const FILETIME *f, tt_ftime *t)
 {
     uint64_t v = f ? tt_filetime_to_ft100(*f) : 0;
     if (!v || v == ~0ull) { t->tv_sec = 0; t->tv_nsec = UTIME_OMIT; return false; }
-    *t = tt_ft100_to_unix_timespec(v);
+    *t = tt_ft100_to_ftime(v);
     return true;
 }
 static __attribute__((noinline)) WINAPI BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)
@@ -3341,16 +3386,16 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
     DWORD ha = tt_handle_access(h);
     DWORD eff_acc = ha ? ha : o->u.file.access;
     if (!(eff_acc & 0x0100u /* FILE_WRITE_ATTRIBUTES */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    struct timespec ts[2];
-    bool any = ft_to_timespec(a, &ts[0]) | ft_to_timespec(w, &ts[1]);
-    if (any && futimens(o->u.file.fd, ts)) {
+    tt_ftime ts[2];
+    bool any = ft_to_ftime(a, &ts[0]) | ft_to_ftime(w, &ts[1]);
+    if (any && tt_set_ftimes(o->u.file.fd, nullptr, ts)) {
         int e = errno;
         if (e == EBADF) {
             std::string cur;
             struct stat old_ls;
             bool is_lnk = o->u.file.link == TT_FILE_LINK && !fstat(o->u.file.fd, &old_ls);
             if (tt_handle_name(o.get(), &cur)) {
-                if (!utimensat(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0)) {
+                if (!tt_set_ftimes(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0)) {
                     if (is_lnk) tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
                     return TRUE;
                 }
@@ -3447,7 +3492,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     }
     /* a known class with a buffer that is not there: ERROR_NOACCESS */
     if (min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    struct stat st; struct timespec birth;
+    struct stat st; tt_btime birth;
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, cls == 0 ? &birth : nullptr)) {
         tt::Malloc<char> fp(tt_file_path_dup(o.get()));
         tt_set_last_error(tt_path_error(fp, errno));
@@ -3456,9 +3501,9 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
-        unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
-        unix_to_ft(&st.st_mtim, &ft); memcpy(b + 16, &ft, 8);
-        unix_to_ft(&st.st_ctim, &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
+        unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&tt_atime(st, birth), &ft); memcpy(b + 8, &ft, 8);
+        unix_to_ft(&tt_mtime(st, birth), &ft); memcpy(b + 16, &ft, 8);
+        unix_to_ft(&tt_ctime(st, birth), &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
         tt_wr32_le(b + 32, attrs_from_stat_fd(fd, o.get(), &st, nullptr) | rp);
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);

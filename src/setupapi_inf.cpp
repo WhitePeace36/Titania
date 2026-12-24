@@ -2745,7 +2745,9 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         full_target[MAX_PATH_ - 1] = 0;
         target = wz(full_target);
         write_err = false;
-        out = k32<cf_t>("CreateFileW")(wc(target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+        /* HIDDEN | SYSTEM: CREATE_ALWAYS refuses a file that has one the call does not name (bug: a hidden member could be extracted only once).
+         * finish sets the member's own */
+        out = k32<cf_t>("CreateFileW")(wc(target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 6, nullptr);
         if (out == (HANDLE)-1) {
             FILEPATHS_W fp = { wc(target), wc(cabw), last_error(), 0 };
             UINT e = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
@@ -2821,7 +2823,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         if (last) { cur = (size_t)-1; if (!finish(idx)) return false; return drain(); }
         return true;
     });
-    if (out != (HANDLE)-1) k32<ch_t>("CloseHandle")(out);
+    if (out != (HANDLE)-1) { k32<ch_t>("CloseHandle")(out); k32<sfa_t>("SetFileAttributesW")(wc(target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
     close(fd);
     if (aborted) { set_error(abort_err ? abort_err : ERR_CANCELLED); return FALSE; }
     if (!ok) { set_error(ERR_INVALID_DATA); return FALSE; }

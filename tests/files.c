@@ -3126,24 +3126,17 @@ static int test_creation_time(void)
     return rfails != f0;
 }
 /* file times the host set out of FILETIME's range (tmpfs stores 64-bit seconds): after 30828 the maximum, before
- * 1601 zero, never negative (bug: past 30828 the FILETIME overflowed to a negative value, which GW2 asserts on) */
-#ifdef _WIN64
+ * 1601 zero, never negative (bug: past 30828 the FILETIME overflowed to a negative value, which GW2 asserts on). 32-bit programs see what
+ * 64-bit ones see (win26100 run20 p35_sweep316 q1440.times.file.7FFFFFFFFFFFFFFF.*, .30827.*, .1901.*, .one_tick.*: x86 = x64, all exact;
+ * bug: 2038-01-19 and 1901-12-13 there) */
 #define FT_EQ(a, b) ((a) == (b))
-#else
-#define FT_EQ(a, b) ((a) / 10000000ULL == (b) / 10000000ULL)
-#endif
 static int test_far_times(const char *dir)
 {
     int f0 = rfails;
     char p[MAX_PATH];
     typedef LONG (WINAPI *nqif_t2)(HANDLE, void *, void *, ULONG, int);
     nqif_t2 nqif = (nqif_t2)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
-#ifdef _WIN64
     static const struct { const char *name; ULONGLONG want; } f[] = { { "far", 0x7FFFFFFFFFFFFFFFULL }, { "edge", 0x7FFFFFFFFFFFFFFFULL }, { "old", 0 } };
-#else   /* the i386 host has a 32-bit time_t: saturated at 2038-01-19 03:14:07 and 1901-12-13 20:45:52 (whole seconds) */
-    static const struct { const char *name; ULONGLONG want; } f[] = { { "far", (0x7FFFFFFFULL + 11644473600ULL) * 10000000ULL },
-        { "edge", (0x7FFFFFFFULL + 11644473600ULL) * 10000000ULL }, { "old", (11644473600ULL - 0x80000000ULL) * 10000000ULL } };
-#endif
     for (int i = 0; i < 3; i++) {
         snprintf(p, sizeof p, "%s\\%s", dir, f[i].name);
         WIN32_FILE_ATTRIBUTE_DATA ad;
@@ -3157,11 +3150,7 @@ static int test_far_times(const char *dir)
         struct { LONGLONG c, a, w, chg; ULONG attr, pad; } nb; ULONG_PTR iosb[2];
         RCHECK(nqif && !nqif(h, iosb, &nb, sizeof nb, 4 /* FileBasicInformation */) && FT_EQ((ULONGLONG)nb.w, f[i].want));
         SYSTEMTIME st;
-#ifdef _WIN64
         RCHECK(FileTimeToSystemTime(&w, &st) && (f[i].want ? st.wYear == 30828 : st.wYear == 1601));
-#else
-        RCHECK(FileTimeToSystemTime(&w, &st) && (i < 2 ? st.wYear == 2038 : st.wYear == 1901));
-#endif
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
     return rfails != f0;

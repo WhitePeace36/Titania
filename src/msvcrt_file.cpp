@@ -2,6 +2,7 @@
 #include "msvcrt_internal.h"
 #include "util/dos_device.h"
 #include "util/file_stamp.h"
+#include "util/file_times.h"
 #include "util/filetime.h"
 #include <sys/xattr.h>
 
@@ -594,12 +595,12 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
 }
 /* _fstat on a descriptor: pipes are _S_IFIFO and character devices _S_IFCHR with the descriptor as
  * st_dev/st_rdev and no permission bits; files have st_dev 0 */
-extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *birth, int *kind, int64_t *avail);   /* msvcrt_io.cpp */
+extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, tt_btime *birth, int *kind, int64_t *avail);   /* msvcrt_io.cpp */
 extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
 {
     if (!m) { crt_einval(); return -1; }
     memset(m, 0, sizeof *m);
-    struct stat s; struct timespec birth;
+    struct stat s; tt_btime birth;
     int kind; int64_t avail;
     if (tt_crt_fd_host_stat(fd, &s, &birth, &kind, &avail)) return -1;
     m->st_nlink = 1;
@@ -613,7 +614,7 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     m->st_mode = win_mode(dir ? 0x4000 : 0x8000, !(s.st_mode & 0222), dir);
     m->st_size = dir ? 0 : s.st_size;
     tt_file_stamp_seen(s);   /* time() is not a second behind st_mtime */
-    m->st_atime_ = s.st_atime; m->st_mtime_ = s.st_mtime; m->st_ctime_ = birth.tv_sec;   /* MS st_ctime: creation */
+    m->st_atime_ = tt_atime(s, birth).tv_sec; m->st_mtime_ = tt_mtime(s, birth).tv_sec; m->st_ctime_ = birth.tv_sec;   /* MS st_ctime: creation */
     return 0;
 }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
