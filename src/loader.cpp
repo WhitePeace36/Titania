@@ -5515,17 +5515,9 @@ static bool file_exists_ci(const char *dir, const char *name, char *out, size_t 
 
 /* AddDllDirectory's and SetDllDirectory's directories (host paths, loader lock): searched right after the application
  * directory (search_dll), AddDllDirectory's newest first, then SetDllDirectory's (Windows; Wine's module tests) */
-static char *user_dll_dirs[32];
-static unsigned user_dll_seq[32], user_dll_next = 1;   /* when each was added */
+struct user_dll_dir { user_dll_dir *older; std::string path; };   /* its address is the program's cookie */
+static user_dll_dir *user_dll_dirs;                               /* the newest */
 static char *set_dll_dir;
-/* the slot of the newest directory added before seq `below` (UINT_MAX: any), -1 when there is none */
-static int user_dll_newest(unsigned below)
-{
-    int best = -1;
-    for (int i = 0; i < 32; i++)
-        if (user_dll_dirs[i] && user_dll_seq[i] < below && (best < 0 || user_dll_seq[i] > user_dll_seq[best])) best = i;
-    return best;
-}
 DWORD tt_default_dll_dirs(void);   /* kernel32_ext.cpp: SetDefaultDllDirectories' flags */
 void tt_dll_dir_set(const char *unix_dir)   /* NULL: none */
 {
@@ -5536,29 +5528,27 @@ void tt_dll_dir_set(const char *unix_dir)   /* NULL: none */
 }
 void *tt_dll_dir_add(const char *unix_dir)
 {
+    if (!unix_dir) return NULL;
     tt::ScopedLock l(tt_loader_lock);
-    for (int i = 0; i < 32; i++)
-        if (!user_dll_dirs[i]) {
-            if (!(user_dll_dirs[i] = strdup(unix_dir))) return NULL;
-            user_dll_seq[i] = user_dll_next++;
-            return &user_dll_dirs[i];
-        }
-    return NULL;
+    return user_dll_dirs = new user_dll_dir{ user_dll_dirs, unix_dir };
 }
 bool tt_dll_dir_remove(void *cookie)
 {
     tt::ScopedLock l(tt_loader_lock);
-    char **slot = (char **)cookie;
-    uintptr_t off = (uintptr_t)cookie - (uintptr_t)user_dll_dirs;   /* a cookie of ours: a slot, not a pointer into one */
-    if (off >= sizeof user_dll_dirs || off % sizeof *user_dll_dirs || !*slot) return false;
-    free(*slot); *slot = NULL;
-    return true;
+    for (user_dll_dir **p = &user_dll_dirs; *p; p = &(*p)->older)
+        if (*p == cookie) {
+            user_dll_dir *d = *p;
+            *p = d->older;
+            delete d;
+            return true;
+        }
+    return false;
 }
 std::vector<std::string> tt_dll_dirs_copy(void)
 {
     tt::ScopedLock l(tt_loader_lock);
     std::vector<std::string> out;
-    for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i])) out.emplace_back(user_dll_dirs[i]);
+    for (const user_dll_dir *d = user_dll_dirs; d; d = d->older) out.push_back(d->path);
     return out;
 }
 
@@ -5905,8 +5895,8 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         if (real_hit(file_exists_ci(dir, fname, out, outsz))) return true;
     }
     if (user_dirs)
-        for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i]))
-            if (real_hit(file_exists_ci(user_dll_dirs[i], fname, out, outsz))) return true;
+        for (const user_dll_dir *d = user_dll_dirs; d; d = d->older)
+            if (real_hit(file_exists_ci(d->path.c_str(), fname, out, outsz))) return true;
     if (set_dir && set_dll_dir && *set_dll_dir && real_hit(file_exists_ci(set_dll_dir, fname, out, outsz))) return true;
     if (!sys_dirs) return false;
     if (tt_dll_path) {
