@@ -13,8 +13,9 @@
  * process object when the child ends (tt_obj_lock + tt_obj_wake_locked: plain futex code, it has no TEB).
  *
  * Job objects keep their member processes; KILL_ON_JOB_CLOSE terminates them when the last job
- * handle closes; TerminateJobObject terminates them all. Resource limits are recorded, not enforced.
- * Named jobs are found within the process (not across processes).
+ * handle closes, also by the end of its process (job::life); TerminateJobObject terminates them all.
+ * Resource limits are recorded, not enforced.
+ * A named job is found by other processes, but members and limits are each process's own (MULTI-4).
  */
 #include "titania.h"
 #include "prefix_tools.h"
@@ -357,8 +358,9 @@ static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
 void tt_pipe_shared(tt_object *o);           /* pipe.cpp */
 void tt_sock_mark_shared(tt_object *o);      /* ws2_32_sock.cpp */
-static void job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out);
-static tt_object *job_import_state(uint64_t a, uint64_t b, int fd);
+static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out);
+static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life);
+static constexpr uint32_t JOB_EXPORT_FD = 0x80000000u, JOB_EXPORT_LIFE = 0x40000000u;   /* with 'J': the descriptor is the state; the state and the life pipe */
 extern bool tt_object_sd_export(tt_object *o, std::string *out);
 extern bool tt_object_sd_export(tt_object *o, std::string *out, size_t room);
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
@@ -631,15 +633,11 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
     case TT_OBJ_CUSTOM:
         if (o->u.custom.kind == 'J') {
             int jfd = -1;
-            job_export_state(o->u.custom.data, &e->a, &e->b, &jfd);
-            if (jfd >= 0) {
-                *fd_out = export_dup(jfd);
-                close(jfd);
-                if (*fd_out < 0) { *fd_out = -2; return false; }
-                e->flags = (uint32_t)'J' | 0x80000000u;
-            } else {
-                e->flags = (uint32_t)'J';
-            }
+            const bool ok = job_export_state(o->u.custom.data, &e->a, &e->b, &jfd);
+            *fd_out = ok ? export_dup(jfd) : -1;
+            if (jfd >= 0) close(jfd);
+            if (*fd_out < 0) { *fd_out = -2; return false; }   /* (a holder the others do not see: they would end its members) */
+            e->flags = (uint32_t)'J' | JOB_EXPORT_FD | JOB_EXPORT_LIFE;
             tt_object_sd_export(o, path);
             return true;
         }
@@ -1002,11 +1000,12 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         break;
     }
     case TT_OBJ_CUSTOM:
-        if (e->flags == (uint32_t)'J' || e->flags == ((uint32_t)'J' | 0x80000000u)) {
-            int jfd = (e->flags & 0x80000000u) ? fd : -1;
+        if ((e->flags & ~(JOB_EXPORT_FD | JOB_EXPORT_LIFE)) == (uint32_t)'J') {
+            int jfd = (e->flags & JOB_EXPORT_FD) ? fd : -1, life = -1;
             if (jfd < 0 && fd >= 0) close(fd);
             fd = -1;
-            o = job_import_state(e->a, e->b, jfd);
+            if ((e->flags & JOB_EXPORT_LIFE) && !fd2_unbundle(jfd, &jfd, &life)) break;
+            o = job_import_state(e->a, e->b, jfd, life);
             if (o && path && *path)
                 tt_object_sd_import(o, path);
         } else if (e->flags == (uint32_t)'K') {
@@ -2175,12 +2174,12 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (opt.inherit) {
         if (!opt.has_handle_list && opt.attr_ppid && opt.attr_ppid != (DWORD)getpid()) {
             /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS + bInheritHandles=TRUE inherits inheritable handles from attr_ppid. */
-            extern DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out);
+            extern DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life);
             extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
             uint32_t cursor = 0;
             for (uint32_t iter = 0; iter < 4096; iter++) {
                 uint32_t hv = 0;
-                if (tt_hbroker_job((pid_t)opt.attr_ppid, cursor, 0, 0x80000001u /* JOB_SERVE_ENUM_INH */, &hv) || hv <= cursor) break;
+                if (tt_hbroker_job((pid_t)opt.attr_ppid, cursor, 0, 0x80000001u /* JOB_SERVE_ENUM_INH */, &hv, nullptr) || hv <= cursor) break;
                 cursor = hv;
                 DWORD acc = 0, gerr = 0; uint8_t hflags = 0;
                 tt_object *ro = tt_hbroker_get((pid_t)opt.attr_ppid, hv, false, &acc, &gerr, &hflags);
@@ -3787,7 +3786,14 @@ struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; boo
              bool signaled = false;   /* waits see it: set by TerminateJobObject (Windows), under the object lock */
              int hold_fd = -1;        /* shared memfd with LOCK_SH across cross-process job handles (prevents premature KILL_ON_JOB_CLOSE) */
              int shm_fd = -1;         /* cross-process named job file holding F_OFD_SETLK F_RDLCK on byte 0 */
-             job_shm *shm = nullptr; };
+             job_shm *shm = nullptr;
+             /* KILL_ON_JOB_CLOSE when a holder ends. life: the write end of a pipe (a named job's: a FIFO beside its file) that
+              * every process with a handle has open; nobody writes. Each member has a read end of its own open, which makes the
+              * kernel send it SIGKILL once the last write end is closed, by CloseHandle or by the end of the process, however
+              * it ends. lines: ours of these read ends, to switch them off when the flag goes (one per member) */
+             int life = -1;
+             struct line { const tt_object *o; int fd; };
+             std::vector<line> lines; };
 struct job_wire_state {
     uint32_t magic, limit_flags, active_process_limit, ui, end_of_job_action;
     uint32_t priority_class, sched_class, cpu_flags, cpu_rate;
@@ -3807,6 +3813,7 @@ extern "C" {
 void tt_job_iorate_destroy(const void *job_data);
 void tt_win32u_job_destroyed(const void *job_data);
 }
+bool job_ofd_held(int fd, off_t off);
 void job_destroy(void *p)
 {
     job *j = (job *)p;
@@ -3818,6 +3825,7 @@ void job_destroy(void *p)
     }
     if (j->port) tt_object_release(j->port);
     bool last_holder = true;
+    if (j->shm_fd >= 0) last_holder = !job_ofd_held(j->shm_fd, 0);
     if (j->hold_fd >= 0) {
         /* If another process still holds LOCK_SH on hold_fd, do not prematurely fire KILL_ON_JOB_CLOSE. */
         if (flock(j->hold_fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN))
@@ -3826,25 +3834,88 @@ void job_destroy(void *p)
         j->hold_fd = -1;
     }
     if (j->shm) { munmap(j->shm, sizeof(job_shm)); j->shm = nullptr; }
-    if (j->shm_fd >= 0) { close(j->shm_fd); j->shm_fd = -1; }
+    if (last_holder && (j->limit_flags & 0x2000) && !j->lines.empty()) {
+        /* the pipe knows every holder (one has a duplicated handle, one opened the name): silent while we look, so that the
+         * members end with our code. A holder that goes while we switch it on again is seen by the second look */
+        const auto closed = [j] { pollfd x = { j->lines[0].fd, 0, 0 }; return poll(&x, 1, 0) > 0 && (x.revents & POLLHUP); };
+        for (const job::line &l : j->lines) fcntl(l.fd, F_SETFL, O_NONBLOCK);
+        if (j->life >= 0) { close(j->life); j->life = -1; }
+        if (!closed()) {
+            for (const job::line &l : j->lines) fcntl(l.fd, F_SETFL, O_NONBLOCK | O_ASYNC);
+            last_holder = closed();
+        }
+    }
     for (tt_object *o : j->procs) {
         if (last_holder && (j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE))
             end_process(o, 0);
         tt_object_release(o);
     }
+    /* (the members a holder that is gone had: the kernel ends them now, if we were the last one) */
+    if (j->life >= 0) close(j->life);
+    for (const job::line &l : j->lines) close(l.fd);
+    if (j->shm_fd >= 0) close(j->shm_fd);
     tt_job_iorate_destroy(j);
     tt_win32u_job_destroyed(j);
     delete j;
 }
 }
-static void job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out)
+/* (job_lock) the job's life pipe; false: it has none */
+static bool job_life_locked(job *j)
+{
+    int p[2];
+    if (j->life >= 0) return true;
+    if (j->shm || pipe2(p, O_CLOEXEC)) return false;   /* (a named job's is there from the start, or other holders do not have it) */
+    close(p[0]);
+    j->life = p[1];
+    return true;
+}
+/* (job_lock) the job's running members get their lifelines; flags_set: those that have one have it switched on or off.
+ * out: what to send once job_lock is dropped (job_lines_send) */
+struct job_send { pid_t pid; int fd; };
+static void job_lifelines_locked(job *j, std::vector<job_send> &out, bool flags_set = false)
+{
+    const bool on = j->limit_flags & 0x2000u /* KILL_ON_JOB_CLOSE */;
+    if (flags_set) for (const job::line &l : j->lines) fcntl(l.fd, F_SETFL, O_NONBLOCK | (on ? O_ASYNC : 0));
+    if (!on || !job_life_locked(j)) return;
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
+    for (tt_object *o : j->procs) {
+        if (std::any_of(j->lines.begin(), j->lines.end(), [o](const job::line &l) { return l.o == o; })) continue;
+        const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* (not a copy: the signal and whom it is for are the open file's) */
+        int copy = -1;
+        /* the kernel keeps the process, not its number; it was the member if that still runs afterwards */
+        if (fd >= 0 && !fcntl(fd, F_SETOWN, o->u.process.pid) && running(o) && !fcntl(fd, F_SETSIG, SIGKILL) &&
+            !fcntl(fd, F_SETFL, O_NONBLOCK | O_ASYNC) && (copy = export_dup(fd)) >= 0) {
+            j->lines.push_back({ o, fd });
+            out.push_back({ o->u.process.pid, copy });
+            continue;
+        }
+        if (fd >= 0) close(fd);
+    }
+}
+static void job_lines_send(const std::vector<job_send> &lines)   /* (no lock: a member that is just starting listens in a moment) */
+{
+    extern bool tt_hbroker_job_lifeline(pid_t pid, int fd);
+    for (const job_send &l : lines) {
+        if (!tt_hbroker_job_lifeline(l.pid, l.fd)) TT_TRACE("job: process %d does not end with its last handle\n", (int)l.pid);
+        close(l.fd);
+    }
+}
+static void job_line_drop_locked(job *j, const tt_object *o)
+{
+    for (job::line &l : j->lines) if (l.o == o) { close(l.fd); l = j->lines.back(); j->lines.pop_back(); return; }
+}
+/* false: other processes would not see the new holder */
+static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out)
 {
     job *j = const_cast<job *>((const job *)data);
     *fd_out = -1;
     job_wire_state ws = {};
-    int hfd = -1;
+    int hfd = -1, life;
     {
         tt::ScopedLock l(job_lock);
+        life = job_life_locked(j) ? export_dup(j->life) : -1;
+        if (life < 0) return false;
         *a = ((uint64_t)j->limit_flags << 32) | (uint64_t)j->active_process_limit;
         uint32_t owner = j->owner ? (uint32_t)j->owner : (uint32_t)getpid(), id = j->owner ? j->owner_id : j->id;
         *b = (uint64_t)(j->ui & 0x3FFu) << 54 | (uint64_t)(id & 0x3FFFFFu) << 32 | owner;
@@ -3883,18 +3954,20 @@ static void job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd
             snprintf(p, sizeof p, "/proc/self/fd/%d", hfd);
             int nh = open(p, O_RDWR | O_CLOEXEC);
             if (nh >= 0) {
-                if (flock(nh, LOCK_SH | LOCK_NB) == 0) *fd_out = nh;
-                else close(nh);
+                if (flock(nh, LOCK_SH | LOCK_NB) == 0) *fd_out = fd2_bundle(nh, life);
+                close(nh);
             }
         }
     }
+    close(life);
+    return *fd_out >= 0;
 }
-static tt_object *job_import_state(uint64_t a, uint64_t b, int fd)
+static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) { if (fd >= 0) close(fd); return NULL; }
-    job *j = new (std::nothrow) job();
-    if (!j) { if (fd >= 0) close(fd); tt_object_release(o); return NULL; }
+    job *j = o ? new (std::nothrow) job() : nullptr;
+    if (!j) { if (fd >= 0) close(fd); if (life >= 0) close(life); if (o) tt_object_release(o); return NULL; }
+    j->life = life;
     j->limit_flags = (DWORD)(a >> 32);
     j->active_process_limit = (DWORD)a;
     j->ui = (DWORD)(b >> 54);
@@ -3941,7 +4014,7 @@ static void jobs_process_exited(tt_object *o, DWORD code)
     for (job *j : all_jobs) {
         bool member = false; int alive = 0;
         for (size_t i = 0; i < j->procs.size(); )
-            if (j->procs[i] == o) { member = true; j->procs[i] = j->procs.back(); j->procs.pop_back(); tt_object_release(o); }   /* the monitor holds another */
+            if (j->procs[i] == o) { member = true; job_line_drop_locked(j, o); j->procs[i] = j->procs.back(); j->procs.pop_back(); tt_object_release(o); }   /* the monitor holds another */
             else { if (!__atomic_load_n(&j->procs[i]->u.process.exited, __ATOMIC_ACQUIRE)) alive++; i++; }
         if (!member) continue;
         bool killed = false;   /* Win11: a member TerminateJobObject ended sends no EXIT_PROCESS, only ACTIVE_PROCESS_ZERO */
@@ -4179,9 +4252,9 @@ bool job_ofd_held(int fd, off_t off)
     return r == 0 && fl.l_type != F_UNLCK;
 }
 /* sd: what the new job's file keeps of its creator's descriptor (create only) */
-NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vector<BYTE> &sd, int *fd_out, job_shm **shm_out, bool *existed_out)
+NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vector<BYTE> &sd, int *fd_out, job_shm **shm_out, bool *existed_out, int *life)
 {
-    *fd_out = -1; *shm_out = nullptr; *existed_out = false;
+    *life = -1; *fd_out = -1; *shm_out = nullptr; *existed_out = false;
     std::string path = job_shm_path(name);
     if (path.empty()) return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND;
     int fd = open(path.c_str(), create ? (O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW) : (O_RDWR | O_CLOEXEC | O_NOFOLLOW), 0600);
@@ -4239,7 +4312,12 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vec
         memset(shm, 0, sizeof *shm);
         __atomic_store_n(&shm->magic, JOB_SHM_MAGIC, __ATOMIC_RELEASE);
     }
-    if (!job_ofd_lk(fd, F_OFD_SETLK, F_RDLCK, 0)) {
+    /* the life pipe (job::life): a new one for a new job, members of an earlier one of this name have that one's */
+    const std::string pipe = path + ".life";
+    if (!alive) { unlink(pipe.c_str()); (void)!mkfifo(pipe.c_str(), 0600); }
+    *life = open(pipe.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);   /* (write only waits for a reader) */
+    if ((*life < 0 && errno != ENOENT) || !job_ofd_lk(fd, F_OFD_SETLK, F_RDLCK, 0)) {
+        if (*life >= 0) { close(*life); *life = -1; }
         munmap(m, sizeof(job_shm));
         ofd_guard.unlock();
         close(fd);
@@ -4291,7 +4369,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
         *out = h;
         return J_OBJECT_NAME_EXISTS;
     };
-    int sfd = -1; job_shm *shm = nullptr; bool cross_existed = false;
+    int sfd = -1, life = -1; job_shm *shm = nullptr; bool cross_existed = false;
     std::vector<BYTE> init_sd;
     if (sa) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, 'J', sa, &init_sd);
     if (name) {
@@ -4299,13 +4377,14 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
             free(cn);
             return open_existing(ex);
         }
-        NTSTATUS sst = job_shm_open(name, true, openif, init_sd, &sfd, &shm, &cross_existed);
+        NTSTATUS sst = job_shm_open(name, true, openif, init_sd, &sfd, &shm, &cross_existed, &life);
         if (sst) { free(cn); return sst; }
         if (cross_existed) {
             DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
             if (!req && !(access & 0x01000000u)) {
                 if (shm) munmap(shm, sizeof(job_shm));
                 if (sfd >= 0) close(sfd);
+                if (life >= 0) close(life);
                 free(cn);
                 return J_ACCESS_DENIED;
             }
@@ -4316,11 +4395,12 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
     if (!o || !j) {
         if (shm) munmap(shm, sizeof(job_shm));
         if (sfd >= 0) close(sfd);
+        if (life >= 0) close(life);
         if (o) tt_object_release(o);
         free(cn);
         return J_NO_MEMORY;
     }
-    j->shm_fd = sfd; j->shm = shm;
+    j->shm_fd = sfd; j->shm = shm; j->life = life;
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     {
         tt::ScopedLock l(job_lock);
@@ -4358,19 +4438,20 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
     const char *key = cn ? cn : name;
     tt_object *o = key && *key ? tt_named_lookup(key) : NULL;
     if (!o && key && *key) {
-        int sfd = -1; job_shm *shm = nullptr; bool existed = false;
-        NTSTATUS sst = job_shm_open(key, false, true, {}, &sfd, &shm, &existed);
+        int sfd = -1, life = -1; job_shm *shm = nullptr; bool existed = false;
+        NTSTATUS sst = job_shm_open(key, false, true, {}, &sfd, &shm, &existed, &life);
         if (sst) { free(cn); return sst; }
         tt_object *no = tt_object_new(TT_OBJ_CUSTOM);
         job *nj = no ? new (std::nothrow) job() : nullptr;
         if (!no || !nj) {
             if (shm) munmap(shm, sizeof(job_shm));
             if (sfd >= 0) close(sfd);
+            if (life >= 0) close(life);
             if (no) tt_object_release(no);
             free(cn);
             return J_NO_MEMORY;
         }
-        nj->shm_fd = sfd; nj->shm = shm;
+        nj->shm_fd = sfd; nj->shm = shm; nj->life = life;
         no->u.custom.kind = 'J'; no->u.custom.data = nj; no->u.custom.destroy = job_destroy;
         {
             tt::ScopedLock l(job_lock);
@@ -4572,7 +4653,10 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
         __atomic_store_n(&j->shm->parent_id, j->parent_id, __ATOMIC_RELEASE);
         __atomic_store_n(&j->shm->bound, 1u, __ATOMIC_RELEASE);
     }
-    for (job *aj : attach) job_attach_locked(aj, o);
+    std::vector<job_send> lines;
+    for (job *aj : attach) { job_attach_locked(aj, o); job_lifelines_locked(aj, lines); }
+    l.unlock();
+    job_lines_send(lines);
     return J_SUCCESS;
 }
 /* jh NULL: any job */
@@ -4725,6 +4809,10 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         j->ws[0] = (f & 0x1u) ? ws[0] : 0; j->ws[1] = (f & 0x1u) ? ws[1] : 0;
         if (f & 0x100u /* JOB_OBJECT_LIMIT_PROCESS_MEMORY */) j->proc_mem = pm & ~(ULONG_PTR)0xFFF;   /* kept in pages */
         if (f & 0x200u /* JOB_OBJECT_LIMIT_JOB_MEMORY */) j->job_mem = jm & ~(ULONG_PTR)0xFFF;
+        std::vector<job_send> lines;
+        job_lifelines_locked(j, lines, true);
+        l.unlock();
+        job_lines_send(lines);
         return J_SUCCESS;
     }
     case 4: {   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
@@ -5045,7 +5133,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, c
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
 { tt::A16 n(name); HANDLE h = open_job(access, inherit, n); TRACE_JOB("OpenJobObjectA", n, access, h, false); return h; }
 static DWORD spawn_job_error(NTSTATUS st) { return job_error(st); }
-DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out);   /* hbroker.cpp */
+DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life = nullptr);   /* hbroker.cpp */
 enum { JOB_IN, JOB_OUT, JOB_DENIED, JOB_QUOTA };   /* tt_job_serve's answers */
 constexpr uint32_t JOB_SERVE_IS_MEMBER = 0x80000002u;
 static bool job_live_member_locked(const job *j, pid_t pid)
@@ -5109,7 +5197,9 @@ static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool skipping, bo
         innermost = false;
         /* shortcut: any broker failure counts as "holder gone" (a stopped/stuck holder lets the child out of its job after
          * up to ~10 s); Windows' kernel never asks the holder. Upgrade: a pidfd-checked retry while the holder lives */
-        if (tt_hbroker_job((pid_t)sh->job_owner[i], sh->job_id[i], o->u.process.pid, fl, &out)) continue;   /* its holder is gone, the job with it */
+        int life = -1;
+        if (tt_hbroker_job((pid_t)sh->job_owner[i], sh->job_id[i], o->u.process.pid, fl, &out, &life)) continue;   /* its holder is gone, the job with it */
+        if (life >= 0) job_lines_send({ { o->u.process.pid, life } });   /* (we wait for our child, the holder does not) */
         if (out == JOB_DENIED) return J_ACCESS_DENIED;
         if (out == JOB_QUOTA) return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */;
         if (out != JOB_IN) continue;   /* broke away from it */
@@ -5123,6 +5213,7 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
 {
     tt::Ref proc_ref = tt::handle(hproc, TT_OBJ_PROCESS);
     bool skipping = true, innermost = true;
+    std::vector<job_send> lines;
     if (proc_ref) {
         tt_object *o = proc_ref.get();
         tt::ScopedLock l(job_lock);
@@ -5143,11 +5234,14 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
         /* Win11 posts JOB_OBJECT_MSG_NEW_PROCESS inner -> outer; keep sh->job_owner outer -> inner and o->job_id innermost. */
         for (size_t idx = 0; idx < keep; idx++)
             job_chain_add_locked(o, job_holder(self_jobs[idx]), job_hid(self_jobs[idx]));
-        for (size_t idx = keep; idx-- > 0;)
+        for (size_t idx = keep; idx-- > 0;) {
             job_attach_locked(self_jobs[idx], o);
+            job_lifelines_locked(self_jobs[idx], lines);
+        }
         if (keep > 0) o->u.process.job_id = self_jobs[keep - 1]->id;
         skipping = keep == 0;
     }
+    job_lines_send(lines);
     if (proc_ref) if (NTSTATUS st = held_jobs_assign(proc_ref.get(), breakaway, skipping, innermost, parent)) return st;
     for (HANDLE jh : job_list) {
         if (NTSTATUS st = job_assign(jh, hproc, false)) return st;
@@ -5180,8 +5274,9 @@ static tt_object *member_object(pid_t pid)
  * child exists (no child, no limit check); JOB_SERVE_IS_MEMBER: only whether `child` is in the job. *out: JOB_IN (it is in the job now),
  * JOB_OUT (it broke away, BREAKAWAY_OK / SILENT_BREAKAWAY_OK, or no such job or member: a job that ended keeps no one),
  * JOB_DENIED (CREATE_BREAKAWAY_FROM_JOB, no breakaway allowed), JOB_QUOTA (the active process limit,
- * JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT posted), as Windows decides at the child's creation. Always 0 (the answer is *out). */
-DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out)
+ * JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT posted), as Windows decides at the child's creation. Always 0 (the answer is *out).
+ * *life: the child's lifeline, for the sender to pass on */
+DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out, int *life)
 {
     *out = JOB_OUT;
     if (flags == 0x80000001u /* JOB_SERVE_ENUM_INH */) {
@@ -5213,7 +5308,12 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
         /* a member's own child, or one it gave a PARENT_PROCESS that is a member too (Windows: the parent's jobs) */
         if (j && (c->u.process.ppid == sender || job_live_member_locked(j, c->u.process.ppid))) {
             if (job_active_limit_hit_locked(j)) { job_post(j, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0); *out = JOB_QUOTA; }
-            else { job_attach_locked(j, c); *out = JOB_IN; }
+            else {
+                job_attach_locked(j, c); *out = JOB_IN;
+                std::vector<job_send> lines;   /* the child's, and nobody else's: the others have theirs */
+                job_lifelines_locked(j, lines);
+                for (const job_send &s : lines) if (s.pid == child && *life < 0) *life = s.fd; else close(s.fd);
+            }
         }
     }
     tt_object_release(c);

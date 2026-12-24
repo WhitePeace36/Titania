@@ -4629,6 +4629,8 @@ run "test_jobs_1440 update (the runtime file is replaced while a program runs: i
     ln ../titania "$rt" && TITANIA_REGISTER_URI_HANDLERS=1 TITANIA_PREFIX="$d/pfx" XDG_DATA_HOME="$d/data" XDG_CONFIG_HOME="$d/cfg" "$rt" test_jobs_1440.exe update "$rt" &&
     e=$(grep -h "^Exec=" "$d"/data/applications/titania-uri-*.desktop) && printf "%s\n" "$e" || exit 1
     case $e in *deleted*) exit 1;; *titania-upd-*) echo "JOBS update CHECKED";; esac'
+run "test_jobs_1440 ends (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: the holder of the last handle ends by ExitProcess, TerminateProcess, a crash, ended by another: its helper and the child of that end too)" "JOBS ends OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe ends
+run "test_jobs_1440 stays (... and nobody else: no flag, the flag taken back, a child that broke away, a duplicated handle or the opened name elsewhere, whose CloseHandle then ends them)" "JOBS stays OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe stays
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

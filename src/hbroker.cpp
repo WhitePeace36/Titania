@@ -76,7 +76,8 @@ extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 void tt_dbg_answered(int op);                                                     /* debugapi.cpp */
-DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out);   /* spawn.cpp */
+DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out, int *life);   /* spawn.cpp */
+constexpr uint32_t JOB_LIFELINE = 0x80000003u;   /* HB_JOB: the sender's job has us; fd is ours to keep (tt_hbroker_job_lifeline) */
 int tt_process_token_fd(void);   /* security_access.cpp */
 void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullptr);   /* process_thread.cpp */
 DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);   /* ntdll_thread.cpp */
@@ -583,7 +584,7 @@ int serve(int c, bool need_pidfd)
      * (review 145 F5; bug: only memory calls were dropped, a NtSuspendProcess that had failed still suspended us and a
      * DuplicateHandle that had failed still left a handle here). HB_VM below: not for its queries */
     if ((m.op == HB_PUT || m.op == HB_GET || m.op == HB_CLOSE || m.op == HB_THREAD || m.op == HB_TTHREAD || m.op == HB_DEBUG || m.op == HB_JOB) &&
-        !(m.op == HB_TTHREAD && ttx_anyway(m.handle)) && gave_up(c)) {
+        !(m.op == HB_TTHREAD && ttx_anyway(m.handle)) && !(m.op == HB_JOB && m.flags == JOB_LIFELINE) && gave_up(c)) {
         if (fd >= 0) close(fd);
         if (m.op == HB_PUT && m.path[0]) tt_object_sd_discard(m.path);
         return SV_CLOSE;
@@ -756,9 +757,10 @@ int serve(int c, bool need_pidfd)
         break;
     }
     case HB_JOB:   /* a member of one of our jobs created a process (spawn.cpp checks the sender is a member, its parent) */
+        if (m.flags == JOB_LIFELINE) return SV_CLOSE;   /* fd stays open for as long as we live */
         if (fd >= 0) close(fd);
         fd = -1;
-        r.status = (int32_t)tt_job_serve(m.handle, m.flags, (pid_t)m.access, sender, &r.handle);
+        r.status = (int32_t)tt_job_serve(m.handle, m.flags, (pid_t)m.access, sender, &r.handle, &out_fd);
         break;
     case HB_VM: {
         /* any Titania process of the user (its rights are checked on its side, by its process handle, as Windows checks
@@ -1151,7 +1153,7 @@ void idle_put(pid_t pid, uint64_t start, int fd)
     *to = { pid, getpid(), start, fd, ++idle_clock };
 }
 /* connects to a process's broker for a call on its threads: one that has just been started listens in a moment */
-bool connect_thread_op(int s, pid_t pid, bool once)
+bool connect_thread_op(int s, pid_t pid, bool once, int step = 10)
 {
     const uint64_t start = tt_proc_start(pid);
     sockaddr_un a; const socklen_t al = addr_of(pid, start, &a);
@@ -1159,9 +1161,9 @@ bool connect_thread_op(int s, pid_t pid, bool once)
     set_timeouts(s, once ? WAIT_STEP_MS : 5000);
     for (int ms = 0; connect(s, (sockaddr *)&a, al); ) {
         if (errno == EINTR) continue;
-        if (once || (errno != ECONNREFUSED && errno != ENOENT && errno != EAGAIN) || (ms += 10) > WAIT_MAX_MS || !peer_runs(pid, start)) return false;
+        if (once || (errno != ECONNREFUSED && errno != ENOENT && errno != EAGAIN) || (ms += step) > WAIT_MAX_MS || !peer_runs(pid, start)) return false;
         if (ms == 10) { pthread_once(&runtimes_once, runtimes_init); if (exe_matches_runtime(pid) != 1) return false; }
-        usleep(10000);
+        usleep((useconds_t)step * 1000);
     }
     return true;
 }
@@ -1785,16 +1787,28 @@ DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)
     return 0;
 }
 /* our new child `child` and the job `id` the process `holder` holds, which we are in (flags: spawn.cpp tt_job_serve): 0 and
- * *out 0 (in it) or 1 (broke away), else a Win32 error */
-DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out)
+ * *out 0 (in it) or 1 (broke away), else a Win32 error. life (-1 before): the child's lifeline of that job, to be passed on */
+DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life)
 {
     hb_msg m = {}; m.op = HB_JOB; m.handle = id; m.flags = flags; m.access = (uint32_t)child;
     hb_msg r; int rfd;
     DWORD err = (DWORD)call(holder, m, -1, &r, &rfd);
+    if (life && !err) { *life = rfd; rfd = -1; }
     if (rfd >= 0) close(rfd);
     if (err) return err;
     *out = r.handle;
     return 0;
+}
+/* the lifeline of a job for its member pid (spawn.cpp job_lifelines), which keeps it open. No answer is waited for: from
+ * now on it lies in a queue of the member, which counts as open there, also when the member is stopped */
+bool tt_hbroker_job_lifeline(pid_t pid, int fd)
+{
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (s < 0) return false;
+    hb_msg m = {}; m.op = HB_JOB; m.flags = JOB_LIFELINE;
+    const bool ok = connect_thread_op(s, pid, false, 1) && send_msg(s, m, fd);
+    close(s);
+    return ok;
 }
 /* our last handle to process pid is closed, or it ended */
 void tt_hbroker_forget(pid_t pid)
