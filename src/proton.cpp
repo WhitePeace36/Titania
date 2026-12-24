@@ -488,12 +488,13 @@ static void stage_done(int dirfd, const std::string &mp, const std::vector<Stage
     write_manifest(mp, recs);
 }
 
-/* the file we wrote, by what a copy of the prefix keeps: size and time, whole seconds in some archives. Not the inode (bug: in a
+/* the file we wrote, by what a copy of the prefix keeps: size and time, which an archive may round down. Not the inode (bug: in a
  * copied, moved or restored prefix all staged DLLs counted as the user's and stayed at their version for ever) */
 static bool rec_matches_dst(const StageRec &r, const struct stat &st)
 {
-    return S_ISREG(st.st_mode) && (uint64_t)st.st_size == r.dst_size &&
-           st.st_mtim.tv_sec == r.dst_sec && (st.st_mtim.tv_nsec == r.dst_nsec || !st.st_mtim.tv_nsec);
+    if (!S_ISREG(st.st_mode) || (uint64_t)st.st_size != r.dst_size || st.st_mtim.tv_sec != r.dst_sec) return false;
+    for (int64_t g = 1; g <= 1000000000; g *= 10) if (st.st_mtim.tv_nsec == r.dst_nsec / g * g) return true;   /* 7z, NTFS: 100 ns, exFAT: 10 ms */
+    return false;
 }
 static bool rec_matches_src(const StageRec &r, const char *src, const struct stat &st)
 {

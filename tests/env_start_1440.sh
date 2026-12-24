@@ -31,6 +31,8 @@ staged() {
     "$R" --clone-prefix "$T/a" "$T/c" >/dev/null || { echo "FAIL: --clone-prefix"; fails=$((fails+1)); }
     for f in d3d11 dxgi d3d9 d3d8; do f=$T/d/drive_c/windows/$SYS/$f.dll; touch -d "@$(stat -c %Y "$f")" "$f"; done   # an archive that knows whole seconds
     s=drive_c/windows/$SYS
+    cp -a "$T/a" "$T/e"; awk 'BEGIN { FS = OFS = "\t" } { $8 = 123456789 } 1' "$T/a/$LIST" >"$T/e/$LIST"   # an archive that knows 100 ns (7z, NTFS)
+    for f in d3d11 dxgi d3d9 d3d8; do touch -d "@$(stat -c %Y "$T/e/$s/$f.dll").1234567" "$T/e/$s/$f.dll"; done
     rm "$T/b/$s/d3d9.dll"; echo "d3d9 u" >"$T/b/$s/d3d9.dll"                                      # the user's own: another file
     echo "d3d9 u" >"$T/c/$s/d3d9.dll"                                                             # written over ours
     echo "d3d8 u" >"$T/u"; touch -d "2020-01-01 00:00:00" "$T/u"; cp -p "$T/u" "$T/a/$s/d3d8.dll"   # an old one with its date
@@ -40,6 +42,7 @@ staged() {
     start "$T/b"; has b "22u2 3" "a copy (cp -a)"
     start "$T/c"; has c "22u2 3" "a clone"
     start "$T/d"; has d "2222 4" "restored with whole seconds"
+    start "$T/e"; has e "2222 4" "restored with 100 ns"
     dxvk 3
     start "$T/b"; has b "33u3 3" "the copy once more"
     start "$T/b" PROTON_NO_D3D11=1; has b "-3u3 2" "PROTON_NO_D3D11 in the copy"
