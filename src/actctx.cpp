@@ -423,6 +423,34 @@ void tt_actctx_leave(int depth)   /* and what was activated since (0: all) */
     act_publish();
     if (!act_depth) tt_actctx_used = false;
 }
+/* loader.cpp, around a DLL's entry point: its own context (-> cookie, 0: none). It goes wherever it stands by then: what the DLL activated itself
+ * stays until the DLL gives it back (ACV-3; not recorded, as before) */
+ULONG_PTR tt_actctx_enter_own(void *h)
+{
+    actctx *c = ctx_ref((HANDLE)h);
+    return c ? act_push(c) : 0;
+}
+void tt_actctx_leave_own(ULONG_PTR cookie)
+{
+    act_state &s = act();
+    int i = s.depth - 1;
+    while (i >= 0 && s.stack[i].cookie != cookie) i--;
+    if (i < 0) return;
+    actctx *c = s.stack[i].ctx;
+    for (s.depth--; i < s.depth; i++) {   /* those above move down one */
+        act_frame &f = s.stack[i];
+        const bool callers = s.stack[i + 1].shown != &s.stack[i + 1].rtl;   /* (its Previous only if it still names the frame that was here) */
+        RTL_ACTCTX_FRAME_ *was = nullptr;
+        NTSTATUS st = 0;
+        f = s.stack[i + 1];
+        f.rtl.Previous = i ? s.stack[i - 1].shown : nullptr;
+        if (!callers) f.shown = &f.rtl;
+        else if (tt_probe_read_val(&f.shown->Previous, &was, &st) && was == &f.rtl) tt_probe_write_val(&f.shown->Previous, f.rtl.Previous, &st);
+    }
+    act_publish();
+    if (!s.depth) tt_actctx_used = false;
+    ctx_release(c);
+}
 /* loader.cpp, a thread that ends: what was activated on it goes, also the context of the DLL whose DllMain it ended in; the one it was made
  * with stays for the DLLs' detach calls (sweep422 inside, thread_that_leaves_A_active) */
 void tt_actctx_thread_ends(void)
@@ -2130,7 +2158,9 @@ template <class F> static bool with_sxs_sets(actctx *c, bool want_proc, F &&fn)
 /* The loader, before its ordinary search: the file an activation context redirects `name` (a bare
  * DLL name) to. Looked up in the importing module's own manifest (a DLL's resource 2), the calling
  * thread's active context, then the program's. Called with the loader lock held. */
-extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* free it; NULL: not redirected */
+extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *missing)   /* free it; NULL: not redirected */
+/* missing: set, and the path is where the file would be, when the active context's own manifest names it and no manifest's file is there: a loaded
+ * module of that name from elsewhere is not it (sweep442 res). NULL: not redirected then */
 {
     const bool want_imp = importer && importer != tt_main_module && !importer->builtin && importer->unix_path;
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
@@ -2141,7 +2171,7 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* fre
     }
     std::string lname = lower(name);
     if (lname.find('.') == std::string::npos) lname += ".dll";
-    std::string path;
+    std::string path, gone;
     std::vector<std::string> dirs;   /* of the importer's manifest first, then of the active context, then of the program */
     for (;;) {
         bool imp_ready = true;
@@ -2155,7 +2185,11 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* fre
             }
             if (imp_ready && (!c || ctx_sxs_ready(c)) && (!tt_main_module || process_sxs_ready())) {
                 if (imp_set) set_dirs(*imp_set, lname, dirs);
-                if (c) set_dirs(ctx_sxs_rd(c), lname, dirs);
+                if (c) {
+                    const sxs_set &set = ctx_sxs_rd(c);
+                    set_dirs(set, lname, dirs);
+                    if (missing && !set.own_dir.empty() && std::find(set.own_files.begin(), set.own_files.end(), lname) != set.own_files.end()) gone = set.own_dir + "/" + lname;
+                }
                 if (tt_main_module) set_dirs(process_sxs_rd(), lname, dirs);
                 break;
             }
@@ -2166,11 +2200,12 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* fre
     }
     const bool found = find_in_dirs(dirs, lname, &path);
     if (found) TT_TRACE("sxs: %s -> %s\n", name, path.c_str());
-    return found ? strdup(path.c_str()) : NULL;
+    else if (!gone.empty()) { *missing = true; path = gone; }
+    return found || !gone.empty() ? strdup(path.c_str()) : NULL;
 }
-extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz)
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz, bool *missing)
 {
-    char *path = tt_sxs_dll_path(importer, name);
+    char *path = tt_sxs_dll_path(importer, name, missing);
     if (path) snprintf(out, outsz, "%s", path);
     free(path);
     return path != NULL;

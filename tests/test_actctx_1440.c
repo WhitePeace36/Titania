@@ -354,39 +354,48 @@ static void files(void)
 static void files_of_a_resource(void)
 {
     char leaf[40], name[20], beside[40], other[40];
-    for (int i = 0; i < 8; i++) {
-        const int id = 1 + (i & 1), by_path = i / 2 % 2, that_one = i / 4;   /* 0: another one is loaded (none beside the DLL then: ACB-1) */
+    for (int i = 0; i < 16; i++) {
+        /* another one is loaded; the same and none beside the DLL; that one is loaded; none beside the DLL, one beside the program is loaded (not recorded, as before) */
+        const int id = 1 + (i & 1), by_path = i / 2 % 2, kind = i / 4;
         char text[300];
         ULONG_PTR ck = 0;
         snprintf(name, sizeof name, "q_res%d.dll", i);
         snprintf(beside, sizeof beside, "r%d\\%s", i, name);
-        snprintf(other, sizeof other, "u%d\\%s", i, name);
+        if (kind == 3) snprintf(other, sizeof other, "..\\%s", name);
+        else snprintf(other, sizeof other, "u%d\\%s", i, name);
         snprintf(leaf, sizeof leaf, "r%d", i);
         CreateDirectoryA(in_dir(leaf), NULL);
         leaf[0] = 'u';
         CreateDirectoryA(in_dir(leaf), NULL);
         snprintf(leaf, sizeof leaf, "r%d\\q_host.dll", i);
         dll_to(leaf);
-        dll_to(beside);
+        if (kind != 1 && kind != 3) dll_to(beside);
         dll_to(other);
         snprintf(text, sizeof text, TOP("Q1440.R") "<file name=\"%s\"/>" END, name);
         HANDLE u = BeginUpdateResourceA(in_dir(leaf), FALSE);
         CHECK(u && UpdateResourceA(u, (char *)24, (char *)(INT_PTR)id, 0x409, text, (DWORD)strlen(text)) && EndUpdateResourceA(u, FALSE), "resource: %lu", GetLastError());
-        HMODULE host = LoadLibraryA(in_dir(leaf)), m = LoadLibraryA(in_dir(that_one ? beside : other));
+        HMODULE host = LoadLibraryA(in_dir(leaf)), m = LoadLibraryA(in_dir(kind == 2 ? beside : other));
         ACTCTXA a = { .cbSize = sizeof a, .dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | (by_path ? 0 : ACTCTX_FLAG_HMODULE_VALID), .lpSource = by_path ? in_dir(leaf) : NULL,
                       .hModule = by_path ? NULL : host, .lpResourceName = (char *)(INT_PTR)id };
         HANDLE h = CreateActCtxA(&a);
         CHECK(host && m && h != INVALID_HANDLE_VALUE && ActivateActCtx(h, &ck), "context of a DLL: %lu", GetLastError());
         SetLastError(0);
         HMODULE got = GetModuleHandleA(name);
-        CHECK(that_one ? got == m : !got && GetLastError() == ERROR_MOD_NOT_FOUND, "%d: GetModuleHandle %p %lu", i, (void *)got, GetLastError());
-        const char *from = loaded(name);
-        CHECK(!lstrcmpiA(from, beside), "%d: LoadLibrary %s, Windows %s", i, from, beside);
+        CHECK(kind >= 2 ? got == m : !got && GetLastError() == ERROR_MOD_NOT_FOUND, "%d: GetModuleHandle %p %lu", i, (void *)got, GetLastError());
+        if (kind == 3) {
+            HMODULE again = LoadLibraryA(name);
+            CHECK(again == m, "%d: LoadLibrary %p, as before %p", i, (void *)again, (void *)m);
+            if (again) FreeLibrary(again);
+        } else {
+            const char *from = loaded(name), *want = kind == 1 ? "no" : beside;
+            CHECK(!lstrcmpiA(from, want), "%d: LoadLibrary %s, Windows %s", i, from, want);
+        }
         DeactivateActCtx(0, ck);
         CHECK(GetModuleHandleA(name) == m, "%d: not active", i);
         ReleaseActCtx(h);
         FreeLibrary(m);
         FreeLibrary(host);
+        if (kind == 3) DeleteFileA(in_dir(other));
     }
 }
 /* where a private assembly is looked for (raw rows of sweep422, `order`) */
@@ -515,6 +524,7 @@ static struct {
     const char *private_dll;
     BOOL side_by_side;                   /* no log: the context has the first four letters of the DLL's name */
     HANDLE a;
+    ULONG_PTR left[2];                   /* LEAVES_ONE_ACTIVE: their cookies */
     char log[2000];
 } own;
 static const char *const phase_name[] = { "detach", "attach", "thread_attach", "thread_detach", "call" };
@@ -544,11 +554,10 @@ __declspec(dllexport) BOOL own_note(HINSTANCE dll, BOOL tls, DWORD reason)
     own_log(" ");
     const int what = own.what;
     if (what == NOTES || own.when != reason || own.in_tls != tls || (own.who && (!leaf || lstrcmpiA(leaf + 1, own.who)))) return TRUE;
-    ULONG_PTR ck;
     own.what = NOTES;
     if (what == RAISES) RaiseException(0xE0001440, 0, 0, NULL);
     if (what == ENDS_THREAD) ExitThread(5);
-    if (what == LEAVES_ONE_ACTIVE) CHECK(ActivateActCtx(own.a, &ck), "activate: %lu", GetLastError());
+    if (what == LEAVES_ONE_ACTIVE) CHECK(ActivateActCtx(own.a, &own.left[0]) && ActivateActCtx(own.a, &own.left[1]), "activate: %lu", GetLastError());
     if (what == COMMON_CONTROLS) own_log(GetProcAddress(LoadLibraryA("comctl32.dll"), "TaskDialogIndirect") ? "version_6 " : "version_5 ");
     if (what == LOADS_AND_FREES) {
         HMODULE m = LoadLibraryA(in_dir("own_other.dll")), n = LoadLibraryA(in_dir("own_plain.dll"));
@@ -618,6 +627,13 @@ static DWORD WINAPI loads_often(void *path)
     return 0;
 }
 /* the context goes away again whatever DllMain does */
+static int frames(void)   /* of the contexts that the TEB shows, all of them own.a; -1: another one */
+{
+    struct frame { struct frame *prev; void *ctx; ULONG flags; } *f = **(struct frame ***)((char *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2c8 : 0x1a8));
+    int n = 0;
+    for (; f && n < 9; f = f->prev, n++) if (f->ctx != own.a) return -1;
+    return n;
+}
 static void inside_ends(void)
 {
 #define THREAD_AND_DETACH "TLS.thread_attach:Own thread_attach:Own TLS.thread_detach:Own thread_detach:Own TLS.detach:Own detach:Own "
@@ -648,6 +664,10 @@ static void inside_ends(void)
         snprintf(leaf, sizeof leaf, "end%d.dll", i);
         HMODULE m = copy_of(leaf, 2, v6, TRUE);
         CHECK(!m == (k == 0), "%s: LoadLibrary %p %lu", c[k].name, (void *)m, GetLastError());
+        if (c[k].what == LEAVES_ONE_ACTIVE) {   /* not recorded (question 51 b), as before: the DLL's own is gone, the two it activated stay until it gives them back */
+            CHECK(!strcmp(active(), "Q1440.A") && frames() == 2 + with_a, "%s: %s, %d frames", c[k].name, active(), frames());
+            CHECK(DeactivateActCtx(0, own.left[1]) && frames() == 1 + with_a && DeactivateActCtx(0, own.left[0]) && frames() == with_a, "%s: %d frames", c[k].name, frames());
+        }
         CHECK(!strcmp(active(), caller), "%s: after LoadLibrary %s", c[k].name, active());
         if (m) run_thread(activates, NULL);
         if (m) FreeLibrary(m);
