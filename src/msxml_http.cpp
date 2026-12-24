@@ -13,6 +13,7 @@
 #include "oleauto.h"
 #include "http.h"
 #include "util/guest_probe.h"
+#include "util/keep_quit.h"
 #include <string>
 #include <vector>
 #include <deque>
@@ -1248,15 +1249,10 @@ LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x0002 /* WM_DESTROY */) {
         struct MSG_ { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; LONG pt_x, pt_y; };
         static_assert(sizeof(MSG_) == (TT_64 ? 48 : 28), "MSG ABI");
-        typedef BOOL (WINAPI *peek_fn)(MSG_ *, HWND, UINT, UINT, UINT);
-        static void *peek_slot_;
-        peek_fn const peek = (peek_fn)tt_cached_builtin(&peek_slot_, "user32", "PeekMessageW");
-        if (peek) {
-            MSG_ m{};
-            while (peek(&m, h, WM_XHR_STATE, WM_XHR_STATE, 1 /* PM_REMOVE */)) {
-                HttpRequest *x = (HttpRequest *)m.lParam;
-                if (x) x->Release();
-            }
+        MSG_ m{};
+        for (tt::KeepQuit quit; quit.peek(&m, h, WM_XHR_STATE, WM_XHR_STATE); ) {
+            HttpRequest *x = (HttpRequest *)m.lParam;
+            if (x) x->Release();
         }
         return def_window_proc(h, msg, wp, lp);
     }

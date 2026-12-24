@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "util/dib.h"
 #include "util/guest_probe.h"
+#include "util/keep_quit.h"
 #include "module_lookup.h"
 #include "com.h"
 #include "user.h"
@@ -1359,7 +1360,7 @@ void deliver_or_drain_display_change(HWND h, bool send_sync, DWORD w, DWORD h_px
     struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; } msg{};
     if (w32.PeekMessageW && w32.GetWindowThreadProcessId && w32.GetCurrentThreadId &&
         w32.GetWindowThreadProcessId(h, nullptr) == w32.GetCurrentThreadId()) {
-        while (w32.PeekMessageW(&msg, h, 0x7E /* WM_DISPLAYCHANGE */, 0x7E, 1 /* PM_REMOVE */)) {}
+        for (tt::KeepQuit quit; quit.peek(&msg, h, 0x7E /* WM_DISPLAYCHANGE */, 0x7E); ) {}
     }
     if (send_sync && w32.SendMessageW)
         w32.SendMessageW(h, 0x7E /* WM_DISPLAYCHANGE */, (WPARAM)bpp, (LPARAM)((h_px << 16) | (w & 0xFFFF)));

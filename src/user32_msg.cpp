@@ -740,21 +740,34 @@ extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
  * until the next PeekMessage finds no posted/quit message (user32:msg:14493). */
 static __thread bool quit_qs_sticky;
 
+/* The classes a PeekMessage with PM_QS_* flags or a range looks at, and << 16 those whose "new" bits it clears. (Out of line: every
+ * other PeekMessage is a few instructions shorter) */
+static __attribute__((noinline)) uint32_t narrowed_masks(uint32_t qsmask, UINT fmin, UINT fmax)
+{
+    if (uint32_t m = qsmask & 0xFFFF) {
+        if (m & QS_POSTMESSAGE_) m |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
+        if (m & QS_RAWINPUT_) m |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;   /* Windows PeekMessage treats QS_RAWINPUT as covering hardware input */
+        return m | (m | QS_SENDMESSAGE_) << 16;
+    }
+    /* a timer or a paint the range leaves out stays new: a wait after it returns at once (recorded, sweep287 quit.*) */
+    uint32_t clear = 0xFFFF;
+    if (!range_matches(fmin, fmax, WM_TIMER) && !range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */)) clear &= ~(uint32_t)QS_TIMER_;
+    if (!range_matches(fmin, fmax, WM_PAINT)) clear &= ~(uint32_t)QS_PAINT_;
+    return 0xFFFF | clear << 16;
+}
 enum : uint16_t { SRC_INTERNAL = 0xFFFF };   /* peek's in_src for Titania's own messages (no device and origin) */
 static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     if (hw) *hw = false;
-    *queued = false;
     if (extra) *extra = 0;
     if (in_src) *in_src = 0;
     struct tt_msgq *q = my_queue();
-    uint32_t mask = qsmask ? qsmask : 0xFFFF;
-    if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
-    if (mask & QS_RAWINPUT_) mask |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;   /* Windows PeekMessage treats QS_RAWINPUT as covering hardware input */
+    uint32_t mask = 0xFFFF, clear_mask = 0xFFFF;
+    const uint32_t narrowed = fmin | fmax | qsmask;
+    if (__builtin_expect(narrowed, 0)) { uint32_t both = narrowed_masks(qsmask, fmin, fmax); mask = both & 0xFFFF; clear_mask = both >> 16; }
     /* the "new" bits go before the sent messages are handled: one sent meanwhile keeps its
      * QS_SENDMESSAGE (bug: cleared after, a message sent in between was neither handled nor new, and
      * MsgWaitForMultipleObjects slept while the sender waited) */
-    uint32_t clear_mask = (mask & 0xFFFF) | QS_SENDMESSAGE_;
     if (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) & clear_mask) __atomic_and_fetch(&q->changed, ~clear_mask, __ATOMIC_ACQ_REL);
     bool had_sent = __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) != nullptr;
     process_sent(q);
@@ -763,7 +776,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
      * a timer set that is not due) */
     uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_100ns() : 0;
     bool timer_due = due != ~0ull && tnow >= due;
-    if ((mask & QS_TIMER_) && timer_due) { msgq_lock(q); q->timers_seen = tnow + 1; msgq_unlock(q); }   /* timers due now were looked at */
+    if (timer_due && (!narrowed || (narrowed_masks(qsmask, fmin, fmax) >> 16 & QS_TIMER_))) { msgq_lock(q); q->timers_seen = tnow + 1; msgq_unlock(q); }   /* timers due now were looked at */
     int key_skipped;   /* ring position (from head) of the first key the filter skipped (below) */
     /* Empty-queue fast path: nothing posted, no quit -> skip the lock. A message posted
      * concurrently is seen on the next call; waiters read their wake sequence before peeking, so no
@@ -816,8 +829,10 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             msgq_unlock(q);
             return true;
         }
-        if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
+        /* PostQuitMessage's: whatever the window and the range are, but not while a posted message waits, matched or not (recorded, sweep287 quit.*) */
+        if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && !msgq_n(q, QS_POSTMESSAGE_)) {
             *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
+            *queued = false;
             if (remove) {
                 __atomic_store_n(&q->quit, false, __ATOMIC_RELEASE);
                 quit_qs_sticky = true;
@@ -829,6 +844,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
     }
     msgq_unlock(q);
 paint:
+    *queued = false;
     /* WM_PAINT for invalid windows of this thread (per-queue dirty list: O(1) per paint, parent-before-child).
      * The hint is cleared before the scan and set again on a hit, so a window invalidated meanwhile is never missed. */
     if ((mask & QS_PAINT_) && !thread_filter(filter) && range_matches(fmin, fmax, WM_PAINT) &&
