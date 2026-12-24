@@ -701,6 +701,58 @@ def selects(f):
 for f in 'ci_smoke.sh', 'crypt32_fixtures.sh', 'san/run_san.sh', 'win_oracle/run_oracle.py':
     r = selects('tests/' + f); assert r == 'FULL', f'{f}, which no run line uses, selects {r}'
 r = selects('tests/' + 'in_sandbox.sh'); assert all(n in r for n in ('prefix case', 'parallel test runner', 'comlocal: malformed messages')), f'in_sandbox.sh selects {r[:200]}'
+# --smoke: every pattern matches at least one run() entry and covers core subsystems
+def run_cli(*args):
+    sys.argv = ['affected.py', *args]; o = io.StringIO()
+    with contextlib.redirect_stdout(o), contextlib.redirect_stderr(io.StringIO()): a.main()
+    return o.getvalue().strip()
+for p in a.SMOKE_PATTERNS:
+    assert any(re.search(p, n) for n in names), f'SMOKE_PATTERNS entry matches no run() line: {p}'
+sm_re = run_cli('--smoke')
+assert sm_re not in ('', 'FULL', 'NONE') and re.compile(sm_re), f'bad --smoke regex: {sm_re[:120]}'
+sm_hits = [n for n in names if re.search(sm_re, n)]
+for want in ('vm (', 'addrspace (', 'hello (', 'seh (', 'seh32 (', 'sync (', 'ac_probes_527 (', 'vkinfo (', 'test_sound_clock_1440 (', 'comrt ('):
+    assert any(n.startswith(want) for n in sm_hits), f'--smoke missing {want}'
+# --diff-symbols: 1-hop static callers, file-scope vars, exports/CLSIDs, comment exclusion
+sample_cpp = '''
+static int my_flag = 1;
+static int leaf_helper(int x) {
+    /* tt_CommentOnlyApi */
+    return x + 1;
+}
+extern "C" {
+WINAPI int tt_MyUniqueApi(int x) { return leaf_helper(x); }
+WINAPI int tt_FlagUserApi(void) { return my_flag; }
+WINAPI int tt_UnrelatedApi(void) { return 0; }
+}
+TT_EXPORTS("foo", foo_tbl,
+    TT_X(MyUniqueApi),
+    { "FlagUserApi", (void *)tt_FlagUserApi },
+    { "UnrelatedApi", (void *)tt_UnrelatedApi }
+)
+TT_COM_CLASS(MyObj, CLSID_MyTestObj)
+'''
+s_leaf, _ = a.touched_in_text(sample_cpp, [5], {'MyUniqueApi', 'FlagUserApi', 'UnrelatedApi', 'CommentOnlyApi'})
+assert s_leaf == {'MyUniqueApi'}, f'1-hop static caller failed: {s_leaf}'
+s_flag, _ = a.touched_in_text(sample_cpp, [2], {'MyUniqueApi', 'FlagUserApi', 'UnrelatedApi'})
+assert s_flag == {'FlagUserApi'}, f'file-scope 1-hop failed: {s_flag}'
+s_cls, _ = a.touched_in_text(sample_cpp, [17], set())
+assert 'CLSID_MyTestObj' in s_cls, f'TT_COM_CLASS extraction failed: {s_cls}'
+s_ord, _ = a.touched_in_text('{ "dwmapi", 119, "DwmEnableBlurBehindWindow" },\n', [1], set())
+assert s_ord == {'DwmEnableBlurBehindWindow'}, f'ordinals.inc extraction failed: {s_ord}'
+# direct module test mapping (including suffix match kernel32_vm -> vm)
+assert any(n.startswith('vm (') for n in a.direct_module_tests(idx, 'src/kernel32_vm.cpp'))
+assert any(n.startswith('dcomp (') for n in a.direct_module_tests(idx, 'src/dcomp.cpp'))
+assert any(n.startswith('mfsession') for n in a.direct_module_tests(idx, 'src/mfsession.cpp'))
+# --diff-symbols never emits FULL even for core files (while default mode stays FULL)
+for core, mod in (('src/sync.cpp', 'sync ('), ('src/seh.cpp', 'seh ('), ('src/kernel32_vm.cpp', 'vm ('), ('src/ntdll.cpp', 'ntdll ('), ('include/titania.h', 'vm (')):
+    assert selects(core) == 'FULL', f'default mode regressed for {core}'
+    ds = run_cli('--diff-symbols', '--files', core)
+    assert ds not in ('', 'FULL', 'NONE'), f'--diff-symbols emitted {ds} for {core}'
+    ds_hits = [n for n in names if re.search(ds, n)]
+    assert any(n.startswith(mod) for n in ds_hits), f'--diff-symbols for {core} missing {mod}'
+    assert all(n in ds_hits for n in sm_hits), f'--diff-symbols for {core} missing smoke entries'
+assert run_cli('--diff-symbols', '--files', 'README.md') == 'NONE', '--diff-symbols for NONE file should be NONE'
 print(f'AFFECTED_OK count={len(ents)}')
 EOF
 )

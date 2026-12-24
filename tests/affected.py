@@ -2,10 +2,19 @@
 """Which run() tests of tests/run_tests.sh a change can reach (make check-affected).
 
 Usage: tests/affected.py [--base REF | --commit REV] [--explain] [--files FILE...]
+       tests/affected.py --smoke [--explain]
+       tests/affected.py --diff-symbols [--base REF | --commit REV] [--explain] [--files FILE...]
   changed files: git diff BASE...HEAD, uncommitted and untracked files (--commit: that commit alone)
   stdout: NONE (no test can see the change), FULL, or an ERE for TITANIA_TEST_ONLY
   stderr: "affected: N tests (files)" / "affected: FULL (file: why)" / "affected: none (...)";
           --explain (or AFFECTED_EXPLAIN=1) adds file -> tests
+
+Modes:
+  - default: full conservative mapping (tests/affected.map + automatic rules; used by make check-affected / Tier 2)
+  - --smoke: fast ~15-20s Core Smoke Pack ERE covering VM, loader, SEH, sync, anticheat, graphics, audio, COM
+  - --diff-symbols: fast Tier 1 mode — inspects changed hunks (git diff -U0) in src/ and include/ for touched
+    functions, exports, CLSID_/IID_ and 1-hop same-file callers, plus direct module tests, changed tests and
+    --smoke; never emits FULL.
 
 Rules, in this order for each changed file (tests/affected.map first, then the automatic ones):
   - tests/affected.map: FULL, NONE, or an ERE on run() names that adds to the automatic rules
@@ -23,6 +32,38 @@ import fnmatch, functools, os, re, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIDE = 12          # a header included by more source files than this is a core header: FULL
 MAX_RE = 100000    # longer selections run FULL (an environment string is at most 128 KiB)
+SYMBOL_MAX_HITS = 40  # --diff-symbols: skip ubiquitous scaffolding APIs (VirtualAlloc, WaitForSingleObject, ...)
+SMOKE_PATTERNS = (
+    # VM
+    r'^vm \(',
+    r'^addrspace \(',
+    # Loader / CRT
+    r'^hello \(',
+    r'^loader_reentrant \(',
+    r'^test_dll_headers_1440 ldr \(',
+    # SEH (x64 & i386)
+    r'^seh \(',
+    r'^seh32 \(',
+    # Sync
+    r'^sync \(',
+    r'^sync events \(',
+    # Anticheat
+    r'^ac_probes_527 \(',
+    r'^ac_syscalls_528 \(',
+    r'^wave_1154_anticheat_seh_ldr_vm_sec \(',
+    # Wayland / graphics (headless)
+    r'^vkinfo \(',
+    r'^display \(',
+    r'^window \(',
+    # Audio (headless / mock, outside #@ audio PipeWire setup)
+    r'^test_sound_clock_1440 \(',
+    r'^test_audio_fx_1440 \(',
+    # COM
+    r'^comrt \(',
+    r'^marshal \(',
+)
+_CTL = frozenset(('if', 'for', 'while', 'switch', 'catch', 'do', 'else', 'try', 'return',
+                  'sizeof', 'decltype', 'alignas', 'static_assert', 'TT_EXPORTS', 'TT_COM_CLASS'))
 CALLS = r'(?:^|[\s;&|(])(run|run_serial|run_dxvk|remote_test)\s+"((?:[^"\\]|\\.)*)"'
 SKIPS = r'(?:^|[\s;&|(])(?:skip|kwin_missing)\s+(?:"((?:[^"\\]|\\.)*)"|(\w+))'
 STOP = re.compile(r'\s*(run|run_serial|run_dxvk|remote_test|par_group|par_flush|par_defer|par_serial_begin|par_serial_end|skip|fi|done|else|elif|esac|if|for|while|#|\}|\w+=)')
@@ -341,9 +382,310 @@ def make_change(idx, rev_a, rev_b):
     return arts, None
 
 
+# ---- --smoke and --diff-symbols (fast Tier 1 mode) ----
+def smoke_names(idx):
+    out = set()
+    for p in SMOKE_PATTERNS:
+        rx = re.compile(p)
+        out.update(e['name'] for e in idx.entries if rx.search(e['name']))
+    return out
+
+
+def format_re(idx, selected):
+    def rx(name):
+        parts = re.split(r'\$(?:\{[^}]*\}|\([^)]*\)|\w+|\$)', name)
+        return '^' + '.*'.join(re.sub(r'([\\.\[\]()*+?{}|^$])', r'\\\1', p) for p in parts) + '$'
+    names = sorted(selected)
+    labels = sorted(l for l in idx.labels if any(n.startswith(l) for n in names))
+    return names, '|'.join(rx(n) for n in names + labels)
+
+
+def strip_comments(text):
+    """Remove // and /* */ comments while preserving string literals and exact line numbers."""
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|/\*.*?\*/|//[^\n]*',
+                  lambda m: m.group(0) if m.group(0)[0] in '"\'' else ('\n' * m.group(0).count('\n') or ' '),
+                  text, flags=re.S)
+
+
+def strip_code(text):
+    """Remove comments and string/char literals while preserving exact line numbers."""
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|/\*.*?\*/|//[^\n]*',
+                  lambda m: '\n' * m.group(0).count('\n') or ' ', text, flags=re.S)
+
+
+def _fn_name_from_hdr(hdr):
+    h = re.sub(r'__attribute__\s*\(\([^)]*\)\)|\[\[[^\]]*\]\]', ' ', hdr)
+    ang = 0
+    for i, ch in enumerate(h):
+        if ch == '<': ang += 1
+        elif ch == '>' and ang > 0: ang -= 1
+        elif ch == '(' and ang == 0:
+            before = h[:i]
+            if '=' in before: return None
+            m = re.search(r'([A-Za-z_]\w*)\s*$', before)
+            if not m or m.group(1) in _CTL: return None
+            return m.group(1)
+    return None
+
+
+def cpp_functions(text):
+    """Return [(start_line, end_line, name, is_api, stripped_body)] (1-based inclusive) for C/C++ functions."""
+    raw_lines = text.split('\n')
+    st_lines = strip_code(text).split('\n')
+    stack, fns = [], []
+    for i, sl in enumerate(st_lines):
+        for j, ch in enumerate(sl):
+            if ch == '{':
+                if not any(isinstance(x, tuple) for x in stack):
+                    hdr_parts = [sl[:j]]
+                    raw_parts = [raw_lines[i][:j] if j <= len(raw_lines[i]) else raw_lines[i]]
+                    k = i - 1
+                    while k >= 0 and i - k <= 8:
+                        prev = st_lines[k]
+                        if re.search(r'[;{}]', prev):
+                            tail = re.split(r'[;{}]', prev)[-1]
+                            if tail.strip() and not raw_lines[k].lstrip().startswith('#'):
+                                hdr_parts.append(tail); raw_parts.append(raw_lines[k])
+                            break
+                        if not raw_lines[k].lstrip().startswith('#'):
+                            hdr_parts.append(prev); raw_parts.append(raw_lines[k])
+                        k -= 1
+                    hdr = ' '.join(reversed(hdr_parts))
+                    raw_hdr = ' '.join(reversed(raw_parts))
+                    if re.search(r'\bextern\s+"C"\s*$', raw_hdr) or re.search(r'\bnamespace\b[^{;=()]*$', hdr):
+                        stack.append('ns')
+                    elif re.search(r'\b(?:struct|class|union|enum)\b[^{;=()]*$', hdr):
+                        stack.append('type')
+                    elif '(' in hdr and ')' in hdr:
+                        name = _fn_name_from_hdr(hdr)
+                        if name:
+                            is_api = bool(re.search(r'\b(?:WINAPI|STDMETHODCALLTYPE)\b', hdr))
+                            stack.append(('fn', name, i + 1, is_api))
+                        else:
+                            stack.append('blk')
+                    else:
+                        stack.append('blk')
+                else:
+                    stack.append('blk')
+            elif ch == '}':
+                if stack:
+                    top = stack.pop()
+                    if isinstance(top, tuple):
+                        _, name, start, is_api = top
+                        fns.append((start, i + 1, name, is_api, '\n'.join(st_lines[start - 1:i + 1])))
+    return fns
+
+
+def export_map(text):
+    """Map implementation function names -> exported Win32/NT symbol names from TT_EXPORTS blocks."""
+    mp, names = {}, set()
+    for m in re.finditer(r'TT_EXPORTS\(\s*"[^"]+"\s*,\s*\w+\s*,(.*?)\)\s*$', text, re.S | re.M):
+        for x in re.finditer(r'TT_X\((\w+)\)|\{\s*"([^"#][^"]*)"\s*,\s*(?:\([^)]*\)\s*)?(\w+)', m.group(1)):
+            if x.group(1):
+                mp.setdefault('tt_' + x.group(1), set()).add(x.group(1))
+                names.add(x.group(1))
+            else:
+                mp.setdefault(x.group(3), set()).add(x.group(2))
+                names.add(x.group(2))
+    names.update(re.findall(r'TT_COM_CLASS\(\s*\w+\s*,\s*(\w+)', text))
+    return mp, names
+
+
+def touched_in_text(text, nums, all_exports):
+    """From changed 1-based line numbers in C/C++/header/inc text, return (exported_syms, internal_ids)
+    including 1-hop same-file callers of touched functions and file-scope identifiers."""
+    if not text or not nums:
+        return set(), set()
+    nc_lines = strip_comments(text).split('\n')
+    fns = cpp_functions(text)
+    num_set = set(nums)
+    mp, file_exp = export_map(text)
+    known_exp = all_exports | file_exp
+    hit_fns, direct_syms, scope_ids = set(), set(), set()
+    for s, e, name, _, _ in fns:
+        if any(s <= n <= e for n in num_set):
+            hit_fns.add(name)
+    for n in nums:
+        if n < 1 or n > len(nc_lines): continue
+        l = nc_lines[n - 1]
+        for m in re.finditer(r'TT_X\((\w+)\)', l): direct_syms.add(m.group(1))
+        for m in re.finditer(r'\{\s*"[^"]+"\s*,\s*\d+\s*,\s*"([A-Za-z_]\w*)"', l): direct_syms.add(m.group(1))
+        for m in re.finditer(r'\{\s*"([A-Za-z_]\w*)"\s*,', l):
+            if m.group(1) in known_exp: direct_syms.add(m.group(1))
+        for m in re.finditer(r'TT_COM_CLASS\(\s*\w+\s*,\s*(\w+)', l): direct_syms.add(m.group(1))
+        direct_syms.update(re.findall(r'\b(?:CLSID|IID)_\w+', l))
+        for m in re.finditer(r'\btt_(\w+)', l):
+            if m.group(1) in known_exp: direct_syms.add(m.group(1))
+        if not any(s <= n <= e for s, e, _, _, _ in fns):
+            m = re.match(r'\s*#\s*define\s+([A-Za-z_]\w*)', l)
+            if m: scope_ids.add(m.group(1))
+            else:
+                for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:=|\[|;)', l): scope_ids.add(m.group(1))
+    # 1-hop same-file callers of touched functions or file-scope variables/macros
+    targets = {t for t in (hit_fns | scope_ids) if len(t) > 3}
+    all_fns = set(hit_fns)
+    fn_api = {name: is_api for _, _, name, is_api, _ in fns}
+    if targets:
+        rx = re.compile(r'\b(?:' + '|'.join(re.escape(t) for t in sorted(targets)) + r')\b')
+        for _, _, name, _, body in fns:
+            if name not in all_fns and rx.search(body):
+                all_fns.add(name)
+    syms = set(direct_syms)
+    for fn in all_fns:
+        if fn in mp: syms |= mp[fn]
+        if fn.startswith('tt_') and (fn[3:] in known_exp or fn_api.get(fn)): syms.add(fn[3:])
+        elif fn in known_exp: syms.add(fn)
+    syms = {s for s in syms if re.fullmatch(r'\w+', s) and len(s) > 3}
+    internal = {s for s in (all_fns | scope_ids) if len(s) > 3}
+    return syms, internal
+
+
+def direct_module_tests(idx, p):
+    """Direct module test program(s) named like file p (e.g. dcomp -> dcomp, kernel32_vm -> vm)."""
+    stem = re.sub(r'\.(?:cpp|c|h|inc|S)$', '', os.path.basename(p))
+    parts = stem.split('_')
+    arts = set(idx.art_users)
+    cands = set()
+    for k in range(len(parts), 0, -1):
+        c = {'_'.join(parts[:k]) + '.exe', ''.join(parts[:k]) + '.exe'} & arts
+        if c:
+            cands |= c
+            if k == len(parts): return {e['name'] for e in idx.by_artifacts(cands)}
+            break
+    if len(parts) > 1:
+        for k in range(len(parts) - 1, 0, -1):
+            c = {'_'.join(parts[-k:]) + '.exe', ''.join(parts[-k:]) + '.exe'} & arts
+            if c: cands |= c; break
+    return {e['name'] for e in idx.by_artifacts(cands)} if cands else set()
+
+
+def safe_show(rev, path):
+    if not rev: return read(path)
+    try: return git('show', f'{rev}:{path}')
+    except subprocess.CalledProcessError: return None
+
+
+def diff_symbols_select(idx, rules, files, rev_a, rev_b):
+    """Fast Tier 1 selection: hunk-touched symbols (+ 1-hop callers) + direct module tests + changed tests + smoke.
+    Never returns FULL."""
+    all_exports, common, tok_hits = None, set(), None
+
+    def ensure_exports():
+        nonlocal all_exports
+        if all_exports is not None: return
+        all_exports, exp_count = set(), {}
+        for q in os.listdir(os.path.join(ROOT, 'src')):
+            if not q.endswith('.cpp'): continue
+            _, ns = export_map(read('src/' + q) or '')
+            all_exports |= ns
+            for n_ in ns: exp_count[n_] = exp_count.get(n_, 0) + 1
+        common.update(n_ for n_, c in exp_count.items() if c > 3)
+
+    def ensure_tokens():
+        nonlocal tok_hits
+        if tok_hits is not None: return
+        tok_hits = {}
+        for e in idx.entries:
+            for t in idx.tokens(e):
+                tok_hits.setdefault(t, set()).add(e['name'])
+
+    selected, fallback, why, any_real = set(), set(), [], False
+    for f in files:
+        acts = [(a, n) for g, a, n in rules if fnmatch.fnmatch(f, g)]
+        if any(a == 'NONE' for a, _ in acts):
+            why.append((f, 'none')); continue
+        any_real = True
+        got = set()
+        if f == 'tests/run_tests.sh':
+            g, reason = runner_change(idx, rev_a, rev_b)
+            if g is None: why.append((f, f'smoke ({reason})')); continue
+            got |= g; fallback |= g
+        elif f == 'Makefile':
+            arts, reason = make_change(idx, rev_a, rev_b)
+            if arts is None: why.append((f, f'smoke ({reason})')); continue
+            g = {e['name'] for e in idx.by_artifacts(arts)}
+            got |= g; fallback |= g
+        elif f.startswith(('tests/', 'gen/')):
+            got |= {e['name'] for e in idx.by_file(f)}
+            if f.endswith('.h'):
+                got |= {e['name'] for e in idx.entries if f in e['srcs']}
+            if f.startswith('gen/'):
+                for a, _ in acts:
+                    if a not in ('FULL', 'NONE'):
+                        got |= {e['name'] for e in idx.entries if re.search(a.lstrip('+'), e['name'])}
+            fallback |= got
+        elif f.startswith(('src/', 'include/')) and f.endswith(('.cpp', '.c', '.h', '.inc', '.S')):
+            ensure_exports()
+            old_t, new_t = safe_show(rev_a, f), safe_show(rev_b, f)
+            old_n, new_n = hunks(rev_a, rev_b, f)
+            if not old_n and not new_n and old_t is None and new_t is not None:
+                new_n = list(range(1, len(new_t.split('\n')) + 1))
+            s1, i1 = touched_in_text(old_t, old_n, all_exports)
+            s2, i2 = touched_in_text(new_t, new_n, all_exports)
+            syms, internal = (s1 | s2) - common, i1 | i2
+            mod = direct_module_tests(idx, f)
+            got |= mod; fallback |= mod
+            if f.endswith(('.h', '.inc')):
+                inc = includers(f)
+                if len(inc) <= WIDE:
+                    rx_i = re.compile(r'\b(?:' + '|'.join(re.escape(x) for x in sorted(internal)) + r')\b') if internal else None
+                    for q in inc:
+                        qt = read(q) or ''
+                        if rx_i is None and not syms:
+                            qm = direct_module_tests(idx, q)
+                            got |= qm; fallback |= qm
+                        elif rx_i and rx_i.search(qt):
+                            qm = direct_module_tests(idx, q)
+                            got |= qm; fallback |= qm
+                            qmp, qexp = export_map(qt)
+                            known = all_exports | qexp
+                            for _, _, qname, qapi, qbody in cpp_functions(qt):
+                                if rx_i.search(qbody):
+                                    if qname in qmp: syms |= qmp[qname]
+                                    if qname.startswith('tt_') and (qname[3:] in known or qapi): syms.add(qname[3:])
+                                    elif qname in known: syms.add(qname)
+            syms -= common
+            if syms:
+                ensure_tokens()
+                for sym in syms:
+                    h = tok_hits.get(sym)
+                    if h and len(h) <= SYMBOL_MAX_HITS:
+                        got |= h
+        else:
+            for a, _ in acts:
+                if a not in ('FULL', 'NONE'):
+                    got |= {e['name'] for e in idx.entries if re.search(a.lstrip('+'), e['name'])}
+            fallback |= got
+        selected |= got
+        why.append((f, sorted(got) if got else 'smoke'))
+    if not any_real:
+        return set(), set(), why, False
+    sm = smoke_names(idx)
+    selected |= sm
+    fallback |= sm
+    why.append(('--smoke', sorted(sm)))
+    return selected, fallback, why, True
+
+
 def main():
     argv = sys.argv[1:]
     explain = '--explain' in argv or os.environ.get('AFFECTED_EXPLAIN', '0') not in ('', '0')
+    smoke_mode = '--smoke' in argv
+    diff_symbols = '--diff-symbols' in argv
+
+    def out(sel, line, why=()):
+        print(line, file=sys.stderr)
+        if explain:
+            for f, names in why:
+                print(f'  {f} -> ' + ('; '.join(n.split(' (')[0] for n in names) if not isinstance(names, str) else names),
+                      file=sys.stderr)
+        print(sel)
+
+    if smoke_mode:
+        idx = Index()
+        names, regex = format_re(idx, smoke_names(idx))
+        return out(regex, f'affected: {len(names)} smoke tests', [('--smoke', names)])
+
     base = 'origin/main'; commit = None
     if '--base' in argv: base = argv[argv.index('--base') + 1]
     if '--commit' in argv: commit = argv[argv.index('--commit') + 1]
@@ -360,15 +702,20 @@ def main():
         files |= set(git('ls-files', '--others', '--exclude-standard').split())
         files = sorted(files)
 
-    def out(sel, line, why=()):
-        print(line, file=sys.stderr)
-        if explain:
-            for f, names in why:
-                print(f'  {f} -> ' + ('; '.join(n.split(' (')[0] for n in names) if not isinstance(names, str) else names),
-                      file=sys.stderr)
-        print(sel)
-
     rules = load_map()
+    if diff_symbols:
+        idx = Index()
+        selected, fallback, why, any_real = diff_symbols_select(idx, rules, files, rev_a, rev_b)
+        if not any_real:
+            return out('NONE', f'affected: none ({len(files)} changed files reach no test)' if files else 'affected: none (no changes)', why)
+        names, regex = format_re(idx, selected)
+        if len(regex) > MAX_RE:
+            names, regex = format_re(idx, fallback)
+        if len(regex) > MAX_RE:
+            names, regex = format_re(idx, smoke_names(idx))
+        reached = [f for f, n in why if not isinstance(n, str)]
+        return out(regex, f'affected: {len(names)} tests (diff-symbols: {", ".join(reached[:4])}{", ..." if len(reached) > 4 else ""})', why)
+
     idx = None
     selected, why, full = set(), [], None
     srcidx, common = {}, set()
@@ -447,12 +794,7 @@ def main():
         return out('FULL', f'affected: FULL ({full[0]}: {full[1]})', why)
     if not selected:
         return out('NONE', f'affected: none ({len(files)} changed files reach no test)' if files else 'affected: none (no changes)', why)
-    def rx(name):
-        parts = re.split(r'\$(?:\{[^}]*\}|\([^)]*\)|\w+|\$)', name)
-        return '^' + '.*'.join(re.sub(r'([\\.\[\]()*+?{}|^$])', r'\\\1', p) for p in parts) + '$'
-    names = sorted(selected)
-    labels = sorted(l for l in idx.labels if any(n.startswith(l) for n in names))
-    regex = '|'.join(rx(n) for n in names + labels)
+    names, regex = format_re(idx, selected)
     if len(regex) > MAX_RE:
         return out('FULL', f'affected: FULL ({len(names)} tests: more than the selection can hold)', why)
     reached = [f for f, n in why if not isinstance(n, str)]
