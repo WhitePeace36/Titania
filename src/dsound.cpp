@@ -17,8 +17,8 @@
  * handed to the device and must not be rewritten); the play cursor trails it by what the device
  * still holds (Device::lag), converted back to buffer bytes. A stopped buffer reports play == write. Stop keeps
  * the position at the play cursor; a non-looping buffer that reaches its end stops and rewinds to
- * 0. Position notifications fire when the play cursor passes their offset (Buffer::tells_late: in a short
- * buffer when it is mixed); DSBPN_OFFSETSTOP fires on Stop and at the end of the buffer.
+ * 0. Position notifications fire when the mix position passes their offset (so the data before
+ * the offset is safe to overwrite); DSBPN_OFFSETSTOP fires on Stop and at the end of the buffer.
  *
  * 3D (IDirectSound3DBuffer/IDirectSound3DListener): inverse-distance rolloff between the minimum
  * and maximum distance (scaled by the rolloff factor; DSBCAPS_MUTE3DATMAXDISTANCE mutes beyond the
@@ -402,7 +402,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
             pthread_mutex_lock(&d->lock);
             UINT32 pad = 0;
             HRESULT hr = d->dead ? E_FAIL : d->client->GetCurrentPadding(&pad);
-            if (hr == S_OK) { d->held = pad; d->tell(); }
+            if (hr == S_OK) d->held = pad;
             if (hr == S_OK && pad < d->bufsize) {
                 UINT32 n = d->bufsize - pad;
                 for (Buffer *b : d->buffers) if (b->stale3d && b->playing) b->recalc();
@@ -577,40 +577,33 @@ void Device::recalc_3d_all()
     for (Buffer *b : buffers) if (b->flags & DSBCAPS_CTRL3D) b->stale3d = true;
 }
 
+/* The device's buffer empties in steps, a quantum of the sound server each (usually 1024 frames of 48 kHz, 21.3 ms). From each
+ * step on the play position goes forward by the clock, at most 22 ms and never beyond what is mixed: never less than what the
+ * server took, or a program that writes up to a lead before the play cursor would have less time. What the server and the card
+ * hold is not in it: many programs' buffers are too short for that. */
+uint64_t Device::lag()
+{
+    const uint64_t taken = mixed - std::min<uint64_t>(padding(), mixed), now = tt_qpc_fast_100ns();
+    if (taken != step_at) { step_at = taken; step_time = now; }
+    const uint64_t gone = now > step_time ? std::min<uint64_t>(now - step_time, 220000) * rate / 10000000 : 0;
+    played = std::max(played, std::min(taken + gone, mixed));
+    return mixed - played;
+}
+
 DWORD Buffer::play_cursor_locked()
 {
     if (!playing) return (DWORD)(pos >> 32);
-    int64_t p = play_locked();
-    const int64_t n = (int64_t)nframes() << 32;
-    if (p < 0) p = looping && n ? (p % n + n) % n : 0;
+    uint64_t left = std::min<uint64_t>(dev->lag(), dev_mixed), back = 0, n = (uint64_t)nframes() << 32;
+    for (size_t i = 0; left; i++) {   /* the way of the last mixed frames, with the steps they were mixed with */
+        const uint64_t k = i + 1 < std::size(steps) ? std::min(left, steps[i].frames) : left;
+        back += k * steps[i].step;
+        left -= k;
+    }
+    uint64_t p = pos;
+    if (back <= p) p -= back;
+    else if (looping && n) { back %= n; p = p + n - back; if (p >= n) p -= n; }
+    else p = 0;
     return (DWORD)(p >> 32);
-}
-
-/* The device's buffer empties in steps, a quantum of the sound server each (usually 1024 frames of 48 kHz, 21.3 ms). Between
- * them the play position goes on by the clock, never beyond what the server took and at most 22 ms behind it. What the server
- * and the card hold after that is not in it: many programs' buffers are too short for that. */
-uint64_t Device::lag(UINT32 *pad)
-{
-    *pad = padding();
-    const uint64_t taken = mixed - std::min<uint64_t>(*pad, mixed), low = taken - std::min<uint64_t>(rate * 22 / 1000, taken), now = tt_qpc_fast_100ns();
-    uint64_t p = play_at + (now > play_time ? (now - play_time) * rate / 10000000 : 0);
-    if (p < low || p > taken) { play_at = p = p < low ? low : taken; play_time = now; }
-    return mixed - p;
-}
-
-/* Every bound here only moves forward, so the cursor does too. A quarter of the buffer: a program that refills a short one
- * behind the play cursor needs the rest of the time (what the device's own buffer holds is always behind the write cursor). */
-int64_t Buffer::play_locked()
-{
-    auto back = [this](uint64_t frames) {   /* the way of the last mixed frames, with the steps they were mixed with */
-        uint64_t way = 0;
-        frames = std::min<uint64_t>(frames, dev_mixed);
-        for (const auto &s : steps) { const uint64_t k = std::min(frames, s.frames); way += k * s.step; frames -= k; }
-        return (int64_t)(way + frames * steps[std::size(steps) - 1].step);
-    };
-    UINT32 pad;
-    const uint64_t lag = dev->lag(&pad);
-    return (int64_t)pos - std::min(back(lag), std::max(back(pad), ((int64_t)nframes() << 32) / 4));
 }
 
 /* DSBPN_OFFSETSTOP notifications (they sort first) */
@@ -630,36 +623,9 @@ void fire_range(Device *d, const std::vector<DSBPOSITIONNOTIFY> &n, DWORD from, 
     }
 }
 
-/* Notifications come when the play cursor is there (documented). It is up to 52 ms behind the mixer and the mixer looks every
- * 10 ms: in a buffer shorter than 200 ms too little time would be left to refill what was played. */
-bool Buffer::tells_late() const { return (uint64_t)nframes() << 32 >= dev->rate / 5 * step; }
-
-void Buffer::tell_reached()
-{
-    const int64_t at = pos >> 32, ahead = tells_late() ? at - (play_locked() >> 32) : 0;
-    tell(at, ahead ? ahead - 1 : 0);
-}
-
-/* mixed up to frame `at`: the notifications up to `ahead` frames before it */
-void Buffer::tell(uint64_t at, uint64_t ahead)
-{
-    if (untold <= ahead) return;
-    const uint64_t n = nframes();
-    fire_range(dev, notifies, (DWORD)((at + n - untold % n) % n * fmt.block), (untold - ahead) * fmt.block, data->len);
-    untold = ahead;
-}
-
-void Device::tell()
-{
-    for (Buffer *b : buffers)   /* not of one that was released for good: the program may have closed the events */
-        if (b->playing && !b->notifies.empty() && __atomic_load_n(&b->ifaces_, __ATOMIC_ACQUIRE) > b->pins) b->tell_reached();
-    if (npend) flush_events();
-}
-
 void Buffer::stop_locked(bool to_play_cursor)
 {
     if (!playing) return;
-    tell_reached();
     if (to_play_cursor) pos = (uint64_t)play_cursor_locked() << 32;
     playing = false;
     cur_gen++;
@@ -878,16 +844,17 @@ void Buffer::mix_end(UINT32 frames)
     mx.running = false;
     if (!playing || cur_gen != mx.gen || __atomic_load_n(&ifaces_, __ATOMIC_ACQUIRE) <= pins) return;
     const uint64_t n = nframes(), start = mx.start, step = mx.step, endfp = n << 32;
+    const unsigned block = fmt.block;
+    const DWORD len = data->len;
     uint64_t p = mx.end;
-    auto over = [&] {   /* what is left to tell comes with the end */
-        untold += n - (start >> 32);
-        tell(n, 0);
+    auto over = [&] {
         pos = 0;
         if (looping && !mx.looping) { dev_mixed = 0; fx_count = 0; fx_gen++; }   /* Play(DSBPLAY_LOOPING) came during the pass: started again */
         else playing = false;
         fire_stop(dev, notifies);
     };
     if (mx.ended) {
+        fire_range(dev, notifies, (DWORD)((start >> 32) * block), (n - (start >> 32)) * block, len);
         over();
         return;
     }
@@ -896,9 +863,11 @@ void Buffer::mix_end(UINT32 frames)
      * notifications and the end come together, as on Windows (bug: GetStatus still said playing
      * when the notification at the last frames arrived, Wine's dsound.c notify test) */
     if (!mx.looping && p < endfp && endfp - p < step) {
+        fire_range(dev, notifies, (DWORD)((start >> 32) * block), (n - (start >> 32)) * block, len);
         over();
         return;
     }
+    fire_range(dev, notifies, (DWORD)((start >> 32) * block), mx.adv * block, len);
     if (p >= endfp && mx.looping) {
         uint32_t hi = (uint32_t)(p >> 32), nf = (uint32_t)n;
         hi = (hi - nf < nf) ? hi - nf : hi % nf;
@@ -909,8 +878,6 @@ void Buffer::mix_end(UINT32 frames)
         over();
         return;
     }
-    untold += mx.adv;
-    if (!tells_late()) tell((start >> 32) + mx.adv, 0);
     if (steps[0].step != step) {
         std::copy_backward(std::begin(steps), std::end(steps) - 1, std::end(steps));
         steps[0] = { 0, step };
@@ -996,8 +963,7 @@ HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
         if (primary && dev->level != DSSCL_WRITEPRIMARY) {
             /* the primary buffer as the device plays it: a ring of the primary format's size */
             DWORD len = data ? data->len : 4096, blk = fmt.block ? fmt.block : 1;
-            UINT32 pad;
-            const uint64_t lag = dev->lag(&pad);
+            const uint64_t lag = dev->lag();
             pc = (DWORD)(((dev->mixed - lag) * fmt.rate / dev->rate) * blk % len);
             wc = (DWORD)(((uint64_t)pc + lag * fmt.rate / dev->rate * blk) % len) / blk * blk;
         } else {
@@ -1170,7 +1136,8 @@ HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
             else {
                 looping = pflags & DSBPLAY_LOOPING;
                 if (!playing) {
-                    playing = true; dev_mixed = 0; untold = 0; fx_count = 0; fx_gen++;
+                    playing = true; dev_mixed = 0; fx_count = 0; fx_gen++;
+                    if (stale3d) recalc();
                     started = true;
                 }
                 acquired = true;
@@ -1200,11 +1167,9 @@ HRESULT WINAPI Buffer::SetCurrentPosition(DWORD p)
     if (primary) return DSERR_INVALIDCALL;
     tt::ScopedLock l(dev->lock);
     if (p >= data->len) return DSERR_INVALIDPARAM;
-    if (playing) tell_reached();
     pos = (uint64_t)(p / fmt.block) << 32;
     cur_gen++;
     dev_mixed = 0;
-    untold = 0;
     return DS_OK_;
 }
 

@@ -1,7 +1,9 @@
-/* DirectSound: cursors, position notifications and what is mixed (Wave 1440, DSOUND-POS). One argument runs one part, none all:
+/* DirectSound: cursors, position notifications and what is mixed (Wave 1440, DSOUND-POS). One argument runs one part, none all but the last two:
  * "smooth"  WAS-8: the play cursor goes on between two quanta of the server (golden: steps of 21 ms), never backwards
  * "freq"    SDR-5: SetFrequency does not move the play cursor
- * "notify"  CTL-109: at a position notification the play cursor is there; Stop: only what the cursor reached was told
+ * "release" DSR-3: no position notification is set after the last Release, also after SetCurrentPosition
+ * "refill"  DSR-1, DSR-2: programs that refill a ring at its notifications, or up to a lead before the play cursor, are never too
+ *           late. An entry of its own: on the mock's virtual clock, so a slow PC changes nothing
  * "inf"     SDR-4: a 3D sound goes on after SetVelocity with infinity
  * "primary" SDR-10: a primary format that cannot be mixed: the mixer stays inside the buffer; DSP-1: the cursor of a primary
  *           buffer the program writes never goes back
@@ -9,7 +11,7 @@
  * "copy"    SDR-18: CommitDeferredSettings reaches the settings a duplicate took over
  * "persist" SDR-19: Save and Load of an effect keep its parameters
  * "reflect" SDR-20: the last early reflection of the I3DL2 reverb comes at 1.89 times the longest delay
- * "cost"    not in "all", for `perf stat`, with "silent" or "loud": 32 loops; with "listener": 32 3D buffers and a moving listener */
+ * "cost"    for `perf stat`, with "silent" or "loud": 32 loops; with "listener": 32 3D buffers and a moving listener */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
@@ -73,7 +75,7 @@ static void part_smooth(void)
     printf("smooth: %lu reads in %lu ms, %lu moves, %lu ms played, write cursor at most %lu ms ahead\n", n, ms, moves, way, lead_max / 192);
     CHECK(moves > n * 3 / 4, "the play cursor moved in %lu of %lu reads", moves, n);
     CHECK(!back && !ahead, "%lu steps back, %lu times beyond the write cursor", back, ahead);
-    CHECK(lead_max <= 60 * 192, "the write cursor is %lu bytes ahead", lead_max);   /* the device's buffer, a quantum, and the reads between */
+    CHECK(lead_max <= 30 * 192, "the write cursor is %lu bytes ahead", lead_max);   /* the device's buffer, as before */
     CHECK(way + 25 >= ms && way <= ms + 45, "%lu ms played in %lu ms", way, ms);
     IDirectSoundBuffer_Release(b);
 }
@@ -102,42 +104,99 @@ static void part_freq(void)
     IDirectSoundBuffer_Release(b);
 }
 
-static void part_notify(void)
+static void part_release(void)
 {
-    enum { LEN = 38400, N = 100 };   /* 200 ms, the case of the row */
-    IDirectSoundBuffer *b = make(DSBCAPS_CTRLPOSITIONNOTIFY, 48000, 2, LEN);
-    IDirectSoundNotify *n = NULL;
-    DSBPOSITIONNOTIFY pn[N];
-    HANDLE ev[N];
-    IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&n);
-    for (int i = 0; i < 2; i++) { pn[i].dwOffset = i * LEN / 2; pn[i].hEventNotify = ev[i] = CreateEventW(NULL, FALSE, FALSE, NULL); }
-    CHECK(IDirectSoundNotify_SetNotificationPositions(n, 2, pn) == DS_OK, "SetNotificationPositions");
-    IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING);
-    for (DWORD i = 0; i < 6; i++) {
-        DWORD r = WaitForMultipleObjects(2, ev, FALSE, 1000), p = play_at(b);
-        CHECK(r == i % 2, "event %lu came, not %lu", r, i % 2);
-        CHECK(p / (LEN / 2) == r, "event at %lu, the play cursor is at %lu", r * LEN / 2, p);
+    enum { N = 100 };
+    int set = 0;
+    for (int k = 0; k < 10; k++) {
+        IDirectSoundBuffer *b = make(DSBCAPS_CTRLPOSITIONNOTIFY, 48000, 2, 48000 * 4);
+        IDirectSoundNotify *n = NULL;
+        DSBPOSITIONNOTIFY pn[N];
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&n);
+        for (int i = 0; i < N; i++) { pn[i].dwOffset = i * 1920; pn[i].hEventNotify = ev; }   /* one each 10 ms */
+        CHECK(IDirectSoundNotify_SetNotificationPositions(n, N, pn) == DS_OK, "SetNotificationPositions");
+        IDirectSoundNotify_Release(n);
+        IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING);
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "no notification");
+        Sleep(30 + k);
+        CHECK(IDirectSoundBuffer_SetCurrentPosition(b, 0) == DS_OK, "SetCurrentPosition");
+        CHECK(IDirectSoundBuffer_Release(b) == 0, "a reference is left");
+        ResetEvent(ev);
+        set += WaitForSingleObject(ev, 25) == WAIT_OBJECT_0;
+        CloseHandle(ev);
     }
-    IDirectSoundBuffer_Stop(b);
-    IDirectSoundNotify_Release(n);
-    IDirectSoundBuffer_Release(b);
-    CloseHandle(ev[0]); CloseHandle(ev[1]);
+    CHECK(!set, "notifications after the last Release in %d of 10", set);
+}
 
-    b = make(DSBCAPS_CTRLPOSITIONNOTIFY, 48000, 2, 48000 * 4);   /* one each 10 ms */
+static LONGLONG (WINAPI *hook)(int);
+static void step(IDirectSoundBuffer *b)   /* 1 ms on the mock's clock; the mixer gets up to 2 ms to answer each event of the stream */
+{
+    static int n;
+    const DWORD w = write_at(b);
+    CHECK(hook(0x40000 | 1000) == 0, "the stream's thread does not go back to sleep");
+    if (++n % 10) return;
+    for (LONGLONG end = us() + 2000; write_at(b) == w && us() < end; ) Sleep(0);
+}
+/* a ring of `parts` parts of ms: at the notification at the start of part i, `after` ms later, part i + ahead is written */
+static void refill(DWORD parts, DWORD ms, DWORD ahead, DWORD after)
+{
+    const DWORD part = ms * 192;
+    IDirectSoundBuffer *b = make(DSBCAPS_CTRLPOSITIONNOTIFY, 48000, 2, parts * part);
+    IDirectSoundNotify *n = NULL;
+    DSBPOSITIONNOTIFY pn[20];
+    LONGLONG due[20] = { 0 };
+    int writes = 0, late = 0;
     IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&n);
-    for (int i = 0; i < N; i++) { pn[i].dwOffset = i * 1920; pn[i].hEventNotify = ev[i] = CreateEventW(NULL, TRUE, FALSE, NULL); }
-    CHECK(IDirectSoundNotify_SetNotificationPositions(n, N, pn) == DS_OK, "SetNotificationPositions");
-    IDirectSoundBuffer_Play(b, 0, 0, 0);
-    CHECK(WaitForSingleObject(ev[10], 2000) == WAIT_OBJECT_0, "event 10");
-    IDirectSoundBuffer_Stop(b);
-    const DWORD stop = play_at(b);
-    for (int i = 0; i < N; i++) {
-        const BOOL told = WaitForSingleObject(ev[i], 0) == WAIT_OBJECT_0;
-        CHECK(told == (pn[i].dwOffset <= stop), "stopped at %lu, the event at %lu was%s set", stop, pn[i].dwOffset, told ? "" : " not");
-        CloseHandle(ev[i]);
-    }
+    for (DWORD i = 0; i < parts; i++) { pn[i].dwOffset = i * part; pn[i].hEventNotify = CreateEventW(NULL, FALSE, FALSE, NULL); }
+    CHECK(IDirectSoundNotify_SetNotificationPositions(n, parts, pn) == DS_OK, "SetNotificationPositions");
     IDirectSoundNotify_Release(n);
+    IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING);
+    const LONGLONG end = hook(17) / 1000000 + 1200;
+    for (LONGLONG now; (now = hook(17) / 1000000) < end; step(b))
+        for (DWORD i = 0; i < parts; i++) {
+            if (WaitForSingleObject(pn[i].hEventNotify, 0) == WAIT_OBJECT_0) due[i] = now + after;
+            if (!due[i] || due[i] > now) continue;
+            due[i] = 0;
+            writes++;
+            late += (write_at(b) / part + parts - i) % parts >= ahead;   /* the mixer reads it already */
+        }
+    printf("refill: %lu parts of %lu ms, %lu ahead, %lu ms after the event: %d of %d too late\n", parts, ms, ahead, after, late, writes);
+    CHECK(!late && writes > 5, "%d of %d too late", late, writes);
     IDirectSoundBuffer_Release(b);
+    for (DWORD i = 0; i < parts; i++) CloseHandle(pn[i].hEventNotify);
+}
+/* every `poll` ms the program has written up to `lead` ms behind the play cursor */
+static void refill_poll(DWORD poll, DWORD lead)
+{
+    enum { LEN = 48000 * 4 };
+    IDirectSoundBuffer *b = make(0, 48000, 2, LEN);
+    LONGLONG read = 0, written = lead * 192;   /* by the mixer, by the program */
+    DWORD w = 0, writes = 0, late = 0;
+    IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING);
+    const LONGLONG end = hook(17) / 1000000 + 1800;
+    for (LONGLONG now, next = 0; (now = hook(17) / 1000000) < end; step(b)) {
+        if (now < next) continue;
+        next = now + poll;
+        DWORD p, at;
+        IDirectSoundBuffer_GetCurrentPosition(b, &p, &at);
+        read += (at + LEN - w) % LEN;
+        w = at;
+        writes++;
+        late += read > written;
+        const LONGLONG to = read - (at + LEN - p) % LEN + lead * 192;
+        if (to > written) written = to;
+    }
+    printf("refill: every %lu ms up to %lu ms: %lu of %lu too late\n", poll, lead, late, writes);
+    CHECK(!late && read > 192 * 1000, "%lu of %lu too late, %lld bytes mixed", late, writes, read);
+    IDirectSoundBuffer_Release(b);
+}
+static void part_refill(void)
+{
+    static const struct { DWORD parts, ms, ahead, after; } t[] = { { 8, 50, 1, 0 }, { 10, 40, 1, 0 }, { 20, 20, 2, 0 }, { 16, 25, 2, 0 }, { 20, 10, 5, 0 }, { 2, 100, 1, 60 } };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) refill(t[i].parts, t[i].ms, t[i].ahead, t[i].after);
+    refill_poll(16, 60);
+    refill_poll(33, 80);
 }
 
 static void part_inf(void)
@@ -350,15 +409,20 @@ static void part_cost(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*f)(void); } parts[] = {
-        { "smooth", part_smooth }, { "freq", part_freq }, { "notify", part_notify }, { "inf", part_inf }, { "primary", part_primary },
-        { "silent", part_silent }, { "copy", part_copy }, { "persist", part_persist }, { "reflect", part_reflect }, { "cost", part_cost },
+        { "smooth", part_smooth }, { "freq", part_freq }, { "release", part_release }, { "inf", part_inf }, { "primary", part_primary },
+        { "silent", part_silent }, { "copy", part_copy }, { "persist", part_persist }, { "reflect", part_reflect }, { "cost", part_cost }, { "refill", part_refill },
     };
     if (argc > 2) cost = argv[2];
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (argc > 1 && !strcmp(argv[1], "refill")) {
+        hook = (LONGLONG (WINAPI *)(int))(void *)GetProcAddress(LoadLibraryA("mmdevapi.dll"), "TitaniaAudioTest");
+        if (!hook) { printf("no test hooks\n"); return 1; }
+        hook(0x30001);   /* the virtual clock */
+    }
     if (DirectSoundCreate8(NULL, &ds, NULL) != DS_OK) { printf("no DirectSound\n"); return 1; }
     IDirectSound8_SetCooperativeLevel(ds, GetDesktopWindow(), DSSCL_PRIORITY);
     for (size_t i = 0; i < sizeof parts / sizeof *parts; i++)
-        if (argc < 2 ? parts[i].f != part_cost : !strcmp(argv[1], parts[i].name)) { parts[i].f(); fflush(stdout); }
+        if (argc < 2 ? parts[i].f != part_cost && parts[i].f != part_refill : !strcmp(argv[1], parts[i].name)) { parts[i].f(); fflush(stdout); }
     CHECK(IDirectSound8_Release(ds) == 0, "a reference is left");
     CoUninitialize();
     if (!g_fail) printf("TEST_DSOUND_POS_1440 OK\n");

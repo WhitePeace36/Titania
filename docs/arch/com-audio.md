@@ -207,8 +207,8 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   equal rates) and adds with a per-buffer channel matrix from volume, pan and the 3D model; it never
   allocates and mixes with the device lock dropped (the lock covers taking down each buffer's state and,
   after the pass, moving the cursors), so a call of the program never waits for a mixing pass. The write cursor is the mix position, the play cursor
-  trails it by what the device still holds, and goes on by the clock between two quanta of the server (at most 52 ms behind);
-  notifications fire when the play cursor passes them, in buffers shorter than 200 ms when they are mixed,
+  trails it by what the device still holds, and goes on by the clock between two quanta of the server;
+  notifications fire when the mix position passes them,
   `DSBPN_OFFSETSTOP` on Stop and at the end of one-shot buffers. 3D: inverse-distance rolloff, cones,
   Doppler, head-relative/disabled modes, deferred settings, constant-power panning over the
   endpoint's speakers (HRTF algorithms answer `DS_NO_VIRTUALIZATION`, as on Windows since Vista). The
