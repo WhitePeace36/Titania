@@ -5615,6 +5615,7 @@ run "test_start_cost_1440 sqlite (R2: sqlite3_version of winsqlite3.dll says the
 run "test_start_cost_1440 early (R2: what runs before main() in every process, instructions counted)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania early
 run "test_start_cost_1440 cost (R2: a warm start of a small program, instructions counted)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania cost
 run "test_late_library_1440 (STV-1: nine calls that load ICU answer in a program that has used up its descriptors, they do not end it)" "LATE LIBRARY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/late_library_1440.sh ../titania
+run "test_faults_1440 view (F-T6: a page of a file view that cannot be read or written any more is STATUS_IN_PAGE_ERROR with three values, for a read, a write and inside an API, and the program goes on; access violations stay what they are)" "FAULTS 1440 view OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/faults_1440.sh ../titania view
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -11493,3 +11493,8 @@ src/fiber.cpp                 ^test_stack_room_1440 (fiber|sizes|locked)\b
 src/user32_hooks.cpp           ^test_stack_room_1440 hook\b
 src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
 tests/test_stack_room_1440.c  ^test_stack_room_1440\b
+src/seh.cpp                   ^test_faults_1440\b
+src/seh32.cpp                 ^test_faults_1440\b
+src/seh_diag.h                ^test_faults_1440 (view|lock|held)\b
+tests/test_faults_1440.cpp    ^test_faults_1440\b
+tests/faults_1440.sh          ^test_faults_1440 (view|lock|held)\b

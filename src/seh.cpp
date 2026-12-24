@@ -5164,6 +5164,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
                 rec->ExceptionCode = 0x80000002;
                 rec->NumberParameters = 0;
                 rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
+            } else if (sig == SIGBUS && tt_in_page_error(si)) {
+                rec->ExceptionCode = 0xC0000006;
+                rec->NumberParameters = 3;
+                rec->ExceptionInformation[2] = 0xC0000185;
             }
         }
         break;

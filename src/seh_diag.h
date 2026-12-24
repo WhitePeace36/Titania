@@ -707,6 +707,11 @@ static inline bool tt_program_fault(int sig, const siginfo_t *si)
 {
     return sig == SIGSEGV || sig == SIGBUS || (sig == SIGFPE && si->si_code >= FPE_FLTDIV && si->si_code <= FPE_FLTINV);
 }
+/* A page of a file view that the host cannot read or write (a disk error, a full disk, a file that became shorter): STATUS_IN_PAGE_ERROR, with
+ * a third value, "the NTSTATUS of the failed I/O" (Microsoft on EXCEPTION_RECORD). The kernel does not say which: always STATUS_IO_DEVICE_ERROR.
+ * What the program has not committed there, or this thread's own lock of the memory table held: an access violation, as before */
+extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp */
+static inline bool tt_in_page_error(const siginfo_t *si) { return si->si_code == BUS_ADRERR && tt_vm_program_prot(si->si_addr) > 1 /* PAGE_NOACCESS */; }
 /* Such a fault of host code on a program thread is the program's exception (a bad pointer handed to an API)
  * unless it can only be a bug of the runtime; then it stays fatal, with this reason in the log. sp: the stack pointer
  * at the fault. Async-signal-safe and lock-free (_dl_find_object is what the unwinder relies on).

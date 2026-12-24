@@ -2370,6 +2370,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             rec->NumberParameters = 0;
             rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
             if (g[REG_TRAPNO] == 4) rec->ExceptionAddress = (void *)(pc - 1);
+        } else if (sig == SIGBUS && tt_in_page_error(si)) {
+            rec->ExceptionCode = 0xC0000006u;
+            rec->NumberParameters = 3;
+            rec->ExceptionInformation[2] = 0xC0000185u;
         }
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;
