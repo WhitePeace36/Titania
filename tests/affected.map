@@ -11914,3 +11914,6 @@ src/kernelbase_p3_ext.cpp       ^test_loader_actctx_nls_1440\b
 src/kernel32_ext.cpp            ^test_loader_actctx_nls_1440\b
 src/nls.cpp                     ^test_loader_actctx_nls_1440\b
 tests/test_loader_actctx_nls_1440.c ^test_loader_actctx_nls_1440\b
+src/qmgr.cpp                    ^test_bits_webservices_1440\b
+src/webservices_channel.cpp     ^test_bits_webservices_1440\b
+tests/test_bits_webservices_1440.c ^test_bits_webservices_1440\b

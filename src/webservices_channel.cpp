@@ -5,10 +5,14 @@
  * of webservices.dll.
  */
 #include "webservices_internal.h"
+#include "util/ascii.h"
+#include "util/base64.h"
 #include "util/call_refs.h"
+#include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include "util/tls_out.h"
+#include "util/wipe.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -24,6 +28,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
@@ -31,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -39,6 +45,10 @@ bool tt_tls_has_disallowed(void);                                    /* src/cryp
 bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len); /* src/crypt32.cpp */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);       /* src/crypt_chain.cpp */
 void *tt_tls_get_x509_store(unsigned *out_gen);                      /* src/crypt32.cpp */
+namespace cr {
+EVP_PKEY *capi_prov_key(ULONG_PTR hprov, DWORD keyspec, bool *exportable = nullptr);
+EVP_PKEY *ncrypt_key_pkey(ULONG_PTR h);
+}
 
 namespace ws {
 
@@ -1557,8 +1567,43 @@ static const char *http_content_type_for(WS_ENVELOPE_VERSION env, WS_ENCODING en
  * Security descriptions (WS_SECURITY_DESCRIPTION)
  * ========================================================================= */
 
+/* Microsoft webservices.h credential & callback ABI types */
+using WS_CERTIFICATE_VALIDATION_CALLBACK = HRESULT (WINAPI *)(const void *certContext, void *state);
+struct WS_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT {
+    WS_CERTIFICATE_VALIDATION_CALLBACK callback;
+    void *state;
+};
+using WS_GET_CERT_CALLBACK = HRESULT (WINAPI *)(void *state, const WS_ENDPOINT_ADDRESS *targetAddress,
+                                                const WS_STRING *viaUri, const void **cert, WS_ERROR *error);
+struct WS_STORE_CERT_CREDENTIAL {
+    WS_CERT_CREDENTIAL credential; /* 1=subject name, 2=thumbprint */
+    ULONG storeLocation;
+    WS_STRING storeName;
+    WS_STRING value;
+};
+struct WS_CUSTOM_CERT_CREDENTIAL {
+    WS_CERT_CREDENTIAL credential; /* 3=custom */
+    WS_GET_CERT_CALLBACK getCertCallback;
+    void *getCertCallbackState;
+    void *certIssuerListNotificationCallback;
+    void *certIssuerListNotificationCallbackState;
+};
+struct WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL {
+    ULONG credentialType; /* 1=string, 2=default, 3=opaque */
+    WS_STRING username;
+    WS_STRING password;
+    WS_STRING domain;
+};
+
 /* what a channel has to do for its security description */
 struct ChannelSecurity {
+    struct HttpAuthCred {
+        bool enabled = false;
+        bool defaultCred = false;
+        ULONG schemes = 0;
+        std::u16string user, pass, domain;
+        ~HttpAuthCred() { tt_wipe(pass); }
+    };
     bool bound = false;           /* it has a binding: a client's channel, never one for WsAcceptChannel */
     bool ssl = false;             /* only over https */
     bool missing = false;         /* it asks for something that is not there yet: does not open */
@@ -1567,6 +1612,14 @@ struct ChannelSecurity {
     ULONG certIgnore = 16;        /* WS_CERT_FAILURE_*: 1 name, 2 date, 4 root, 8 usage, 16 a revocation list that cannot be had */
     ULONG tlsOff = 0;             /* WS_SECURE_PROTOCOL_*: 1 SSL 2, 2 SSL 3, 4 TLS 1.0, 8 1.1, 16 1.2 */
     WS_PROTECTION_LEVEL level = WS_PROTECTION_LEVEL_NONE;
+    WS_CERTIFICATE_VALIDATION_CALLBACK certValCb = nullptr;
+    void *certValState = nullptr;
+    ULONG clientCertType = 0;     /* 0 none, 1 subject, 2 thumbprint, 3 custom */
+    ULONG clientCertStoreLoc = 0;
+    std::u16string clientCertStoreName, clientCertValue;
+    WS_GET_CERT_CALLBACK getCertCb = nullptr;
+    void *getCertState = nullptr;
+    HttpAuthCred serviceAuth, proxyAuth;
 };
 
 template <typename P> static bool security_ulong(const P &p, ULONG *v) {
@@ -1598,13 +1651,42 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
         seen |= 1u << b.bindingType;
         out->bound = true;
         out->ssl |= ssl;
-        /* shortcut: a client does not log on with its HTTP header binding; it gets the server's 401 as an error */
         if (server || !(ssl || auth)) out->missing = true;
+        WS_CERT_CREDENTIAL *credential = nullptr;
         if (ssl || auth || sspi) {   /* (all three have this layout) */
-            WS_CERT_CREDENTIAL *credential = nullptr;
             if (!ws_take(&((const WS_SSL_TRANSPORT_SECURITY_BINDING *)at)->localCertCredential, &credential)) return E_INVALIDARG;
-            if (ssl) out->missing |= credential != nullptr;
-            else bad |= server ? auth && credential : !credential;   /* (it is a client's) */
+            if (ssl) {
+                if (credential && !server) {
+                    WS_CERT_CREDENTIAL cc{};
+                    if (!ws_take(credential, &cc)) return E_INVALIDARG;
+                    if (cc.credentialType == 1 || cc.credentialType == 2) {
+                        WS_STORE_CERT_CREDENTIAL sc{};
+                        if (!ws_take((const WS_STORE_CERT_CREDENTIAL *)credential, &sc) ||
+                            !probe_ws_string(&sc.storeName) || !probe_ws_string(&sc.value) ||
+                            sc.storeName.length == 0 || sc.value.length == 0)
+                            bad = true;
+                        else {
+                            out->clientCertType = cc.credentialType;
+                            out->clientCertStoreLoc = sc.storeLocation;
+                            out->clientCertStoreName.assign((const char16_t *)sc.storeName.chars, sc.storeName.length);
+                            out->clientCertValue.assign((const char16_t *)sc.value.chars, sc.value.length);
+                        }
+                    } else if (cc.credentialType == 3) {
+                        WS_CUSTOM_CERT_CREDENTIAL cust{};
+                        if (!ws_take((const WS_CUSTOM_CERT_CREDENTIAL *)credential, &cust) || !cust.getCertCallback)
+                            bad = true;
+                        else {
+                            out->clientCertType = 3;
+                            out->getCertCb = cust.getCertCallback;
+                            out->getCertState = cust.getCertCallbackState;
+                        }
+                    } else {
+                        bad = true;
+                    }
+                }
+            } else {
+                bad |= server ? auth && credential : !credential;   /* (it is a client's) */
+            }
         } else if (server && b.bindingType == WS_USERNAME_MESSAGE_SECURITY_BINDING_TYPE) {
             void *validator = nullptr;
             if (!ws_take(&((const WS_USERNAME_MESSAGE_SECURITY_BINDING *)at)->passwordValidator, &validator)) return E_INVALIDARG;
@@ -1627,7 +1709,16 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
                     if ((out->tlsOff & 31) == 31) out->tlsOff = 0;
                     break;
                 case WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK: bad |= !security_ulong(p, &v); out->noRevocation = v; break;
-                case WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT: out->missing = true; break;
+                case WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT: {
+                    WS_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT cb{};
+                    if (p.valueSize != sizeof(cb) || !p.value || !ws_take((const WS_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT *)p.value, &cb)) {
+                        bad = true;
+                        break;
+                    }
+                    out->certValCb = cb.callback;
+                    out->certValState = cb.state;
+                    break;
+                }
                 default: bad = true;   /* (a client certificate is a server's to require) */
             }
         }
@@ -1635,6 +1726,31 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
             const bool one = !(scheme & (scheme - 1)) && scheme != 1 && scheme != 32;
             bad |= !scheme || scheme > 32 || (target != 1 && (target != 2 || !one)) || (authTargets & target);
             authTargets |= target;
+            if (!bad && credential) {
+                ChannelSecurity::HttpAuthCred &dst = (target == 2) ? out->proxyAuth : out->serviceAuth;
+                WS_CERT_CREDENTIAL base{};
+                if (!ws_take(credential, &base)) return E_INVALIDARG;
+                if (base.credentialType == 1 /* WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL_TYPE */) {
+                    WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL wc{};
+                    if (!ws_take((const WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL *)credential, &wc) ||
+                        !probe_ws_string(&wc.username) || !probe_ws_string(&wc.password) || !probe_ws_string(&wc.domain)) {
+                        bad = true;
+                    } else {
+                        dst.enabled = true;
+                        dst.defaultCred = false;
+                        dst.schemes = scheme;
+                        if (wc.username.chars && wc.username.length) dst.user.assign((const char16_t *)wc.username.chars, wc.username.length);
+                        if (wc.password.chars && wc.password.length) dst.pass.assign((const char16_t *)wc.password.chars, wc.password.length);
+                        if (wc.domain.chars && wc.domain.length) dst.domain.assign((const char16_t *)wc.domain.chars, wc.domain.length);
+                    }
+                } else if (base.credentialType == 2 /* DEFAULT */ || base.credentialType == 3 /* OPAQUE */) {
+                    dst.enabled = true;
+                    dst.defaultCred = true;
+                    dst.schemes = scheme;
+                } else {
+                    bad = true;
+                }
+            }
         }
     }
     constexpr ULONG kTransport = 1u << WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE | 1u << WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE |
@@ -1728,12 +1844,19 @@ struct WS_CHANNEL {
     int connectFd = -1;                /* a connect or handshake in progress (channel_set_connect_fd) */
     SSL_CTX *sslCtx = nullptr;
     WsTls *tls = nullptr;
+    X509 *clientCert = nullptr;
+    EVP_PKEY *clientKey = nullptr;
     struct sockaddr_storage udpPeer{};
     socklen_t udpPeerLen = 0;
 
     /* Buffered send/receive staging */
     std::vector<uint8_t> recvPayload;       /* used within a read turn only: reader and writer belong to the message */
     std::string recvRest;                   /* HTTP: what came in one piece with the last message, the start of the next */
+    std::vector<uint8_t> lastHttpPayload;   /* cached POST body for idle-close reconnect retry (WS-36) & 401 auth retry (CLR-22) */
+    std::string lastHttpAction;
+    std::vector<MappedHeaderEntry> lastHttpHeaders;
+    bool lastHttpReused = false;
+    bool httpBasicAuthorized = false;
     bool nmfPreambleDone = false;
     std::deque<std::string> sessionDictStorage;
     std::vector<WS_XML_STRING> sessionDictEntries;
@@ -1750,6 +1873,8 @@ struct WS_CHANNEL {
     ~WS_CHANNEL() {
         delete tls;
         if (sslCtx) SSL_CTX_free(sslCtx);
+        if (clientCert) X509_free(clientCert);
+        if (clientKey) EVP_PKEY_free(clientKey);
         if (sockFd >= 0) close(sockFd);
         if (wakeFd >= 0) close(wakeFd);
         pthread_cond_destroy(&cond);
@@ -2337,6 +2462,13 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     channel_forget_messages_locked(channel);
     channel->isSessionShutDown = FALSE;
     channel->recvPayload.clear();
+    channel->lastHttpPayload.clear();
+    channel->lastHttpAction.clear();
+    channel->lastHttpHeaders.clear();
+    channel->lastHttpReused = false;
+    channel->httpBasicAuthorized = false;
+    if (channel->clientCert) { X509_free(channel->clientCert); channel->clientCert = nullptr; }
+    if (channel->clientKey) { EVP_PKEY_free(channel->clientKey); channel->clientKey = nullptr; }
     channel->sessionDictStorage.clear();
     channel->sessionDictEntries.clear();
     channel->sessionDict = {};
@@ -2533,6 +2665,14 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
         else
             SSL_CTX_set_default_verify_paths(ctx);
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ws_tls_verify_cb);
+        if (ch->clientCert && ch->clientKey) {
+            if (SSL_CTX_use_certificate(ctx, ch->clientCert) != 1 ||
+                SSL_CTX_use_PrivateKey(ctx, ch->clientKey) != 1) {
+                ERR_clear_error();
+                cleanup_local();
+                return WS_E_SECURITY_SYSTEM_FAILURE;
+            }
+        }
         static constexpr uint64_t kOff[] = { SSL_OP_NO_SSLv2, SSL_OP_NO_SSLv3, SSL_OP_NO_TLSv1, SSL_OP_NO_TLSv1_1, SSL_OP_NO_TLSv1_2 };
         for (unsigned i = 0; i < std::size(kOff); ++i)
             if (ch->security.tlsOff >> i & 1) SSL_CTX_set_options(ctx, kOff[i]);
@@ -2561,8 +2701,31 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
             cleanup_local();
             return hr;
         }
-        const HRESULT hr = ch->security.noRevocation ? S_OK : ws_tls_revocation(ssl, ch->security.certIgnore & 16);
+        HRESULT hr = ch->security.noRevocation ? S_OK : ws_tls_revocation(ssl, ch->security.certIgnore & 16);
         if (FAILED(hr)) { cleanup_local(); return hr; }
+        if (ch->security.certValCb) {
+            X509 *peer = SSL_get1_peer_certificate(ssl);
+            if (!peer) { cleanup_local(); return WS_E_SECURITY_VERIFICATION_FAILURE; }
+            unsigned char *der = nullptr;
+            int derLen = i2d_X509(peer, &der);
+            X509_free(peer);
+            if (derLen <= 0 || !der) {
+                OPENSSL_free(der);
+                cleanup_local();
+                return WS_E_SECURITY_SYSTEM_FAILURE;
+            }
+            auto createCert = (const void *(WINAPI *)(DWORD, const BYTE *, DWORD))tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
+            const void *certCtx = createCert ? createCert(1 /* X509_ASN_ENCODING */, der, (DWORD)derLen) : nullptr;
+            OPENSSL_free(der);
+            if (!certCtx) { cleanup_local(); return WS_E_SECURITY_SYSTEM_FAILURE; }
+            /* MSDN: WsCertificateValidationCallback owns certCtx and calls CertFreeCertificateContext */
+            HRESULT cbHr;
+            {
+                tt::AppCall app;
+                cbHr = ch->security.certValCb(certCtx, ch->security.certValState);
+            }
+            if (FAILED(cbHr)) { cleanup_local(); return cbHr; }
+        }
     }
 
     bool nmfDone = false;
@@ -2604,6 +2767,98 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
     return S_OK;
 }
 
+static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_PKEY **outKey) {
+    struct CertCtxPrefix { DWORD enc; const BYTE *der; DWORD der_len; };
+    CertCtxPrefix cp{};
+    if (!certCtx || !ws_take((const CertCtxPrefix *)certCtx, &cp) ||
+        !cp.der || !cp.der_len || cp.der_len > 1024u * 1024u || !probe_read(cp.der, cp.der_len))
+        return WS_E_SECURITY_SYSTEM_FAILURE;
+    const unsigned char *p = cp.der;
+    X509 *x = d2i_X509(nullptr, &p, (long)cp.der_len);
+    if (!x) return WS_E_SECURITY_SYSTEM_FAILURE;
+    auto acpk = (BOOL (WINAPI *)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *))
+        tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto crc = (BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext");
+    auto nfo = (LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+    ULONG_PTR hkey = 0;
+    DWORD key_spec = 0;
+    BOOL free_key = FALSE;
+    if (!acpk || !acpk(certCtx, 0x00010000u /* CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG */, nullptr, &hkey, &key_spec, &free_key)) {
+        X509_free(x);
+        return WS_E_SECURITY_SYSTEM_FAILURE;
+    }
+    EVP_PKEY *pk = (key_spec == 0xFFFFFFFFu /* CERT_NCRYPT_KEY_SPEC */)
+        ? cr::ncrypt_key_pkey(hkey)
+        : cr::capi_prov_key(hkey, key_spec ? key_spec : 1u);
+    if (!pk && key_spec != 0xFFFFFFFFu && key_spec != 2u)
+        pk = cr::capi_prov_key(hkey, 2u);
+    if (free_key && hkey) {
+        if (key_spec == 0xFFFFFFFFu) { if (nfo) nfo(hkey); }
+        else { if (crc) crc(hkey, 0); }
+    }
+    if (!pk) { X509_free(x); return WS_E_SECURITY_SYSTEM_FAILURE; }
+    *outCert = x;
+    *outKey = pk;
+    return S_OK;
+}
+
+static HRESULT ws_resolve_client_cert(WS_CHANNEL *ch, const WS_ENDPOINT_ADDRESS *ep, WS_ERROR *error) {
+    if (!ch->security.clientCertType) return S_OK;
+    auto freeCert = (BOOL (WINAPI *)(const void *))tt_builtin_lookup("crypt32", "CertFreeCertificateContext");
+    const void *certCtx = nullptr;
+    if (ch->security.clientCertType == 3 /* CUSTOM */) {
+        if (!ch->security.getCertCb) return E_INVALIDARG;
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = ch->security.getCertCb(ch->security.getCertState, ep, nullptr, &certCtx, error);
+        }
+        if (FAILED(hr)) return hr;
+        if (!certCtx) return WS_E_SECURITY_SYSTEM_FAILURE;
+    } else {
+        auto openStore = (void *(WINAPI *)(const void *, DWORD, ULONG_PTR, DWORD, const void *))
+            tt_builtin_lookup("crypt32", "CertOpenStore");
+        auto findCert = (const void *(WINAPI *)(void *, DWORD, DWORD, DWORD, const void *, const void *))
+            tt_builtin_lookup("crypt32", "CertFindCertificateInStore");
+        auto closeStore = (BOOL (WINAPI *)(void *, DWORD))tt_builtin_lookup("crypt32", "CertCloseStore");
+        if (!openStore || !findCert || !closeStore) return WS_E_SECURITY_SYSTEM_FAILURE;
+        void *store = openStore((const void *)(uintptr_t)10 /* CERT_STORE_PROV_SYSTEM_W */, 0, 0,
+                                ch->security.clientCertStoreLoc | 0x8000u /* CERT_STORE_READONLY_FLAG */,
+                                ch->security.clientCertStoreName.c_str());
+        if (!store) return WS_E_SECURITY_SYSTEM_FAILURE;
+        if (ch->security.clientCertType == 1 /* SUBJECT_NAME */) {
+            certCtx = findCert(store, 0x00010001u, 0, 0x00080007u /* CERT_FIND_SUBJECT_STR_W */,
+                               ch->security.clientCertValue.c_str(), nullptr);
+        } else {
+            BYTE hash[64];
+            DWORD hlen = 0;
+            int hi = -1;
+            for (char16_t c : ch->security.clientCertValue) {
+                if (c == u' ' || c == u':' || c == u'-') continue;
+                int v = tt_hex_val((unsigned char)c);
+                if (v < 0 || hlen >= sizeof(hash)) { hlen = 0; break; }
+                if (hi < 0) hi = v;
+                else { hash[hlen++] = (BYTE)((hi << 4) | v); hi = -1; }
+            }
+            struct { DWORD cbData; BYTE *pbData; } blob{ hlen, hash };
+            if (hlen > 0 && hi < 0)
+                certCtx = findCert(store, 0x00010001u, 0, 0x00010000u /* CERT_FIND_SHA1_HASH */, &blob, nullptr);
+        }
+        closeStore(store, 0);
+        if (!certCtx) return (HRESULT)0x80092004u /* CRYPT_E_NOT_FOUND */;
+    }
+    X509 *x = nullptr;
+    EVP_PKEY *pk = nullptr;
+    HRESULT hr = ws_extract_cert_and_key(certCtx, &x, &pk);
+    if (freeCert) freeCert(certCtx);
+    if (FAILED(hr)) return hr;
+    if (ch->clientCert) X509_free(ch->clientCert);
+    if (ch->clientKey) EVP_PKEY_free(ch->clientKey);
+    ch->clientCert = x;
+    ch->clientKey = pk;
+    return S_OK;
+}
+
 /* The end of WsOpenChannel, WsAcceptChannel, unless an abort or a close came first */
 static HRESULT channel_opened(WS_CHANNEL *ch) {
     tt::ScopedLock l(ch->lock);
@@ -2638,6 +2893,8 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
             return WS_E_INVALID_ENDPOINT_URL;
         if (channel->security.ssl != (channel->scheme == WS_URL_HTTPS_SCHEME_TYPE)) return WS_E_INVALID_ENDPOINT_URL;
         if (channel->security.missing) return WS_E_NOT_SUPPORTED;
+        hr = ws_resolve_client_cert(channel, endpointAddress, error);
+        if (FAILED(hr)) return hr;
         /* HTTP connects lazily per request (or keeps socket open); validate host/port */
         return channel_opened(channel);
     }
@@ -2867,7 +3124,10 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         pos = next + 2;
     }
 
-    if (chunked) {
+    if (isResponse && (statusCode == 204 || statusCode == 304)) {
+        ch->recvPayload.clear();
+        ch->recvRest = std::move(body);
+    } else if (chunked) {
         std::string decoded;
         bool trailers = false;   /* after the last chunk: header lines up to an empty one */
         size_t trailerBytes = 0;
@@ -2953,11 +3213,334 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
 
     *closeAfterOut = connClose && isResponse;
     if (isResponse && statusCode == 404) return WS_E_ENDPOINT_NOT_FOUND;
-    if (isResponse && statusCode == 401) return WS_E_SERVER_REQUIRES_BASIC_AUTH;
+    if (isResponse && statusCode == 401) {
+        ULONG offered = 0;
+        for (const auto &mh : msg->mappedHeaders) {
+            if (strcasecmp(mh.name.c_str(), "WWW-Authenticate") != 0) continue;
+            const std::string &v = mh.value;
+            size_t p = 0;
+            while (p < v.size()) {
+                while (p < v.size() && (v[p] == ' ' || v[p] == '\t' || v[p] == ',')) ++p;
+                size_t s = p;
+                while (p < v.size() && v[p] != ' ' && v[p] != '\t' && v[p] != ',' && v[p] != '=') ++p;
+                std::string tok = v.substr(s, p - s);
+                if (strcasecmp(tok.c_str(), "Basic") == 0) offered |= 2u;
+                else if (strcasecmp(tok.c_str(), "Digest") == 0) offered |= 4u;
+                else if (strcasecmp(tok.c_str(), "NTLM") == 0) offered |= 8u;
+                else if (strcasecmp(tok.c_str(), "Negotiate") == 0) offered |= 16u;
+                size_t comma = v.find(',', p);
+                if (comma == std::string::npos) break;
+                p = comma + 1;
+            }
+        }
+        if (offered & 16u) return WS_E_SERVER_REQUIRES_NEGOTIATE_AUTH;
+        if (offered & 8u)  return WS_E_SERVER_REQUIRES_NTLM_AUTH;
+        if (offered & 4u)  return WS_E_SERVER_REQUIRES_DIGEST_AUTH;
+        return WS_E_SERVER_REQUIRES_BASIC_AUTH;
+    }
     if (isResponse && statusCode == 403) return WS_E_ENDPOINT_ACCESS_DENIED;
     if (isResponse && statusCode == 503) return WS_E_ENDPOINT_NOT_AVAILABLE;
     if (isResponse && statusCode >= 400 && statusCode != 500) return WS_E_ENDPOINT_FAILURE;
     return S_OK;
+}
+
+/* WS-36: check if a kept HTTP connection has already been closed by the peer (FIN / close_notify / error) */
+static bool http_kept_conn_dead(WS_CHANNEL *ch) {
+    if (ch->sockFd < 0) return true;
+    if (!ch->recvRest.empty()) return false;
+    struct pollfd pfd{};
+    pfd.fd = ch->sockFd;
+    pfd.events = POLLIN | POLLHUP | POLLERR | POLLRDHUP;
+    int rc = poll(&pfd, 1, 0);
+    if (rc <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLRDHUP)) {
+        if (!ch->tls) {
+            char b = 0;
+            ssize_t r = recv(ch->sockFd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+            return r <= 0;
+        }
+    }
+    if (ch->tls) {
+        tt::ScopedLock l(ch->tls->lock);
+        ERR_clear_error();
+        char b = 0;
+        int n = SSL_peek(ch->tls->ssl, &b, 1);
+        if (n > 0) return false;
+        int err = SSL_get_error(ch->tls->ssl, n);
+        ERR_clear_error();
+        return err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE;
+    }
+    char b = 0;
+    ssize_t r = recv(ch->sockFd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+static bool http_send_post_raw(WS_CHANNEL *channel, const std::string &action,
+                               const std::vector<MappedHeaderEntry> &mappedHdrs,
+                               const BYTE *payload, ULONG payloadLen,
+                               const std::string &authHeader, int64_t deadline) {
+    std::string req = "POST " + channel->path + " HTTP/1.1\r\n";
+    req += "Host: " + channel->host;
+    if ((channel->scheme == WS_URL_HTTP_SCHEME_TYPE && channel->port != 80) ||
+        (channel->scheme == WS_URL_HTTPS_SCHEME_TYPE && channel->port != 443)) {
+        char pbuf[16]; snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)channel->port);
+        req += pbuf;
+    }
+    req += "\r\nContent-Type: ";
+    req += http_content_type_for(channel->envelopeVersion, channel->encoding);
+    req += "\r\n";
+    if (!action.empty())
+        req += "SOAPAction: \"" + action + "\"\r\n";
+    if (!authHeader.empty())
+        req += "Authorization: " + authHeader + "\r\n";
+    for (const auto &mh : mappedHdrs)
+        req += mh.name + ": " + mh.value + "\r\n";
+    char clbuf[64];
+    snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
+    req += clbuf;
+    return sock_write_all(channel->sockFd, channel->tls, (const BYTE *)req.data(), req.size(), deadline) &&
+           (payloadLen == 0 || sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, deadline));
+}
+
+static std::string http_basic_auth_header(const ChannelSecurity::HttpAuthCred &cred) {
+    std::string user = utf16_to_utf8((const WCHAR *)cred.user.data(), (ULONG)cred.user.size());
+    std::string pass = utf16_to_utf8((const WCHAR *)cred.pass.data(), (ULONG)cred.pass.size());
+    std::string dom = utf16_to_utf8((const WCHAR *)cred.domain.data(), (ULONG)cred.domain.size());
+    std::string raw = dom.empty() ? (user + ":" + pass) : (dom + "\\" + user + ":" + pass);
+    std::string b64 = tt_base64_encode((const uint8_t *)raw.data(), raw.size());
+    tt_wipe(pass);
+    tt_wipe(raw);
+    return "Basic " + b64;
+}
+
+static std::string http_md5_hex(const std::string &s) {
+    unsigned char d[16];
+    unsigned int dl = 0;
+    if (!EVP_Digest(s.data(), s.size(), d, &dl, EVP_md5(), nullptr) || dl != 16) return {};
+    static const char H[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (int i = 0; i < 16; ++i) { out[i * 2] = H[d[i] >> 4]; out[i * 2 + 1] = H[d[i] & 0xF]; }
+    return out;
+}
+
+static std::string http_digest_param(const std::string &hdr, const char *key) {
+    size_t klen = strlen(key);
+    for (size_t i = 0; i + klen + 1 < hdr.size(); ++i) {
+        if ((i == 0 || hdr[i - 1] == ' ' || hdr[i - 1] == ',' || hdr[i - 1] == '\t') &&
+            strncasecmp(hdr.c_str() + i, key, klen) == 0 && hdr[i + klen] == '=') {
+            size_t v = i + klen + 1;
+            if (v < hdr.size() && hdr[v] == '"') {
+                size_t e = hdr.find('"', v + 1);
+                return e == std::string::npos ? hdr.substr(v + 1) : hdr.substr(v + 1, e - v - 1);
+            }
+            size_t e = hdr.find_first_of(", \t", v);
+            return e == std::string::npos ? hdr.substr(v) : hdr.substr(v, e - v);
+        }
+    }
+    return {};
+}
+
+static std::string http_digest_auth_header(const ChannelSecurity::HttpAuthCred &cred, const std::string &chal,
+                                           const std::string &uri) {
+    std::string realm = http_digest_param(chal, "realm");
+    std::string nonce = http_digest_param(chal, "nonce");
+    std::string qop = http_digest_param(chal, "qop");
+    std::string opaque = http_digest_param(chal, "opaque");
+    if (nonce.empty()) return {};
+    std::string user = utf16_to_utf8((const WCHAR *)cred.user.data(), (ULONG)cred.user.size());
+    std::string pass = utf16_to_utf8((const WCHAR *)cred.pass.data(), (ULONG)cred.pass.size());
+    std::string ha1 = http_md5_hex(user + ":" + realm + ":" + pass);
+    tt_wipe(pass);
+    std::string ha2 = http_md5_hex("POST:" + uri);
+    std::string resp, extra;
+    if (qop.find("auth") != std::string::npos) {
+        const std::string nc = "00000001";
+        const std::string cnonce = "7f3a91c2b4e8d015";
+        resp = http_md5_hex(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2);
+        extra = ", qop=auth, nc=" + nc + ", cnonce=\"" + cnonce + "\"";
+    } else {
+        resp = http_md5_hex(ha1 + ":" + nonce + ":" + ha2);
+    }
+    std::string out = "Digest username=\"" + user + "\", realm=\"" + realm + "\", nonce=\"" + nonce +
+                      "\", uri=\"" + uri + "\", response=\"" + resp + "\"" + extra;
+    if (!opaque.empty()) out += ", opaque=\"" + opaque + "\"";
+    return out;
+}
+
+/* CLR-22 + WS-36: read HTTP response with idle-close retry and HTTP header auth challenge-response */
+static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE *msg, bool *overOut, WS_ERROR *error) {
+    auto reconnect_locked_safe = [&](bool checkWrite) -> HRESULT {
+        {
+            tt::ScopedLock l(ch->lock);
+            if (ch->aborted || ch->closeWhenIdle || ch->state != WS_CHANNEL_STATE_OPEN)
+                return WS_E_ENDPOINT_DISCONNECTED;
+            if (checkWrite && ch->onWire[ChannelCall::WRITE])
+                return WS_E_ENDPOINT_DISCONNECTED;
+            channel_close_socket_locked(ch);
+        }
+        return channel_tcp_connect_and_preamble(ch, error);
+    };
+
+    bool over = false;
+    HRESULT hr = channel_http_read_message(ch, msg, true, &over, error);
+    /* WS-36: if server closed an idle kept connection right as we sent, reconnect once and resend */
+    if ((hr == WS_S_END || hr == WS_E_ENDPOINT_DISCONNECTED) && ch->lastHttpReused && msg->mappedHeaders.empty()) {
+        ch->lastHttpReused = false;
+        HRESULT rhr = reconnect_locked_safe(true);
+        if (SUCCEEDED(rhr)) {
+            int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->sendTimeout) : -1;
+            std::string auth;
+            if (ch->httpBasicAuthorized && ch->security.serviceAuth.enabled && (ch->security.serviceAuth.schemes & 2u))
+                auth = http_basic_auth_header(ch->security.serviceAuth);
+            if (http_send_post_raw(ch, ch->lastHttpAction, ch->lastHttpHeaders,
+                                   ch->lastHttpPayload.data(), (ULONG)ch->lastHttpPayload.size(),
+                                   auth, ws_deadline_ns(timeout))) {
+                msg->mappedHeaders.clear();
+                ch->recvPayload.clear();
+                hr = channel_http_read_message(ch, msg, true, &over, error);
+            } else {
+                over = true;
+                hr = WS_E_ENDPOINT_DISCONNECTED;
+            }
+        }
+    }
+    ch->lastHttpReused = false;
+
+    /* CLR-22: 401 challenge-response (Negotiate, NTLM, Digest, Basic) */
+    auto is_401_hr = [](HRESULT h) {
+        return h == WS_E_SERVER_REQUIRES_BASIC_AUTH || h == WS_E_SERVER_REQUIRES_DIGEST_AUTH ||
+               h == WS_E_SERVER_REQUIRES_NTLM_AUTH || h == WS_E_SERVER_REQUIRES_NEGOTIATE_AUTH;
+    };
+    if (is_401_hr(hr) && ch->security.serviceAuth.enabled) {
+        struct SecHandle_ { ULONG_PTR dwLower, dwUpper; };
+        struct SecBuf_ { DWORD cbBuffer, BufferType; void *pvBuffer; };
+        struct SecBufDesc_ { DWORD ulVersion, cBuffers; SecBuf_ *pBuffers; };
+        struct AuthIdW_ { const WCHAR *User; DWORD UserLength; const WCHAR *Domain; DWORD DomainLength; const WCHAR *Password; DWORD PasswordLength; DWORD Flags; };
+        auto acq = (LONG (WINAPI *)(const WCHAR *, const WCHAR *, ULONG, void *, void *, void *, void *, SecHandle_ *, int64_t *))
+            tt_builtin_lookup("secur32", "AcquireCredentialsHandleW");
+        auto isc = (LONG (WINAPI *)(SecHandle_ *, SecHandle_ *, const WCHAR *, ULONG, ULONG, ULONG, SecBufDesc_ *, ULONG, SecHandle_ *, SecBufDesc_ *, ULONG *, int64_t *))
+            tt_builtin_lookup("secur32", "InitializeSecurityContextW");
+        auto delCtx = (LONG (WINAPI *)(SecHandle_ *))tt_builtin_lookup("secur32", "DeleteSecurityContext");
+        auto freeCred = (LONG (WINAPI *)(SecHandle_ *))tt_builtin_lookup("secur32", "FreeCredentialsHandle");
+
+        SecHandle_ sspiCred{}, sspiCtx{};
+        bool haveCred = false, haveCtx = false;
+        struct SspiGuard {
+            SecHandle_ *c, *x; bool *hc, *hx;
+            LONG (WINAPI *dc)(SecHandle_ *); LONG (WINAPI *fc)(SecHandle_ *);
+            ~SspiGuard() { if (*hx && dc) dc(x); if (*hc && fc) fc(c); }
+        } sspiGuard{ &sspiCred, &sspiCtx, &haveCred, &haveCtx, delCtx, freeCred };
+
+        const auto &cred = ch->security.serviceAuth;
+        ULONG triedMask = 0;
+        ULONG activeSspi = 0; /* 8=NTLM, 16=Negotiate */
+        std::u16string targetSpn = u"HTTP/" + utf8_to_utf16(ch->host.data(), ch->host.size());
+
+        for (int round = 0; round < 3 && is_401_hr(hr); ++round) {
+            std::string basicChal, digestChal, ntlmTok, negoTok;
+            bool hasBasic = false, hasDigest = false, hasNtlm = false, hasNego = false;
+            for (const auto &mh : msg->mappedHeaders) {
+                if (strcasecmp(mh.name.c_str(), "WWW-Authenticate") != 0) continue;
+                const std::string &v = mh.value;
+                if (strncasecmp(v.c_str(), "Negotiate", 9) == 0 && (v.size() == 9 || v[9] == ' ')) {
+                    hasNego = true;
+                    if (v.size() > 10) negoTok = v.substr(10);
+                } else if (strncasecmp(v.c_str(), "NTLM", 4) == 0 && (v.size() == 4 || v[4] == ' ')) {
+                    hasNtlm = true;
+                    if (v.size() > 5) ntlmTok = v.substr(5);
+                } else if (strncasecmp(v.c_str(), "Digest", 6) == 0 && (v.size() == 6 || v[6] == ' ')) {
+                    hasDigest = true; digestChal = v;
+                } else if (strncasecmp(v.c_str(), "Basic", 5) == 0 && (v.size() == 5 || v[5] == ' ')) {
+                    hasBasic = true; basicChal = v;
+                }
+            }
+
+            ULONG pick = 0;
+            if (activeSspi == 16u && hasNego && !negoTok.empty()) pick = 16u;
+            else if (activeSspi == 8u && hasNtlm && !ntlmTok.empty()) pick = 8u;
+            else if (!activeSspi) {
+                if (hasNego && (cred.schemes & 16u) && !(triedMask & 16u)) pick = 16u;
+                else if (hasNtlm && (cred.schemes & 8u) && !(triedMask & 8u)) pick = 8u;
+                else if (hasDigest && (cred.schemes & 4u) && !(triedMask & 4u)) pick = 4u;
+                else if (hasBasic && (cred.schemes & 2u) && !(triedMask & 2u)) pick = 2u;
+            }
+            if (!pick) break;
+
+            std::string authHdr;
+            if (pick == 2u) {
+                triedMask |= 2u;
+                if (cred.defaultCred) break;
+                authHdr = http_basic_auth_header(cred);
+            } else if (pick == 4u) {
+                triedMask |= 4u;
+                if (cred.defaultCred) break;
+                authHdr = http_digest_auth_header(cred, digestChal, ch->path);
+            } else if ((pick == 8u || pick == 16u) && acq && isc) {
+                const char16_t *pkg = (pick == 16u) ? u"Negotiate" : u"NTLM";
+                const char *prefix = (pick == 16u) ? "Negotiate " : "NTLM ";
+                if (!haveCred) {
+                    AuthIdW_ aid{};
+                    void *authPtr = nullptr;
+                    if (!cred.defaultCred && !cred.user.empty()) {
+                        aid.User = (const WCHAR *)cred.user.c_str();
+                        aid.UserLength = (DWORD)cred.user.size();
+                        aid.Domain = (const WCHAR *)cred.domain.c_str();
+                        aid.DomainLength = (DWORD)cred.domain.size();
+                        aid.Password = (const WCHAR *)cred.pass.c_str();
+                        aid.PasswordLength = (DWORD)cred.pass.size();
+                        aid.Flags = 2 /* SEC_WINNT_AUTH_IDENTITY_UNICODE */;
+                        authPtr = &aid;
+                    }
+                    int64_t exp = 0;
+                    if (acq(nullptr, (const WCHAR *)pkg, 2 /* SECPKG_CRED_OUTBOUND */, nullptr, authPtr, nullptr, nullptr, &sspiCred, &exp) != 0)
+                        break;
+                    haveCred = true;
+                    activeSspi = pick;
+                }
+                std::vector<uint8_t> inTok;
+                const std::string &srvB64 = (pick == 16u) ? negoTok : ntlmTok;
+                if (haveCtx) {
+                    if (srvB64.empty() || !tt_base64_decode(srvB64.data(), srvB64.size(), inTok, TT_B64_SKIP_WS) || inTok.empty()) break;
+                }
+                SecBuf_ inBuf{ (DWORD)inTok.size(), 2 /* SECBUFFER_TOKEN */, inTok.empty() ? nullptr : inTok.data() };
+                SecBufDesc_ inDesc{ 0 /* SECBUFFER_VERSION */, 1, &inBuf };
+                std::vector<uint8_t> outTok(16384);
+                SecBuf_ outBuf{ (DWORD)outTok.size(), 2 /* SECBUFFER_TOKEN */, outTok.data() };
+                SecBufDesc_ outDesc{ 0, 1, &outBuf };
+                ULONG attr = 0;
+                int64_t exp = 0;
+                LONG sst = isc(&sspiCred, haveCtx ? &sspiCtx : nullptr, (const WCHAR *)targetSpn.c_str(),
+                               0x800u /* ISC_REQ_CONNECTION */, 0, 0x10u /* SECURITY_NATIVE_DREP */,
+                               haveCtx ? &inDesc : nullptr, 0, &sspiCtx, &outDesc, &attr, &exp);
+                if (sst != 0 && sst != 0x00090312L /* SEC_I_CONTINUE_NEEDED */) break;
+                haveCtx = true;
+                if (sst == 0) { triedMask |= pick; activeSspi = 0; }
+                if (outBuf.cbBuffer == 0) break;
+                authHdr = prefix + tt_base64_encode(outTok.data(), outBuf.cbBuffer);
+            }
+            if (authHdr.empty()) break;
+            if (over || ch->sockFd < 0 || http_kept_conn_dead(ch)) {
+                HRESULT rhr = reconnect_locked_safe(true);
+                if (FAILED(rhr)) { hr = rhr; over = true; break; }
+                over = false;
+            }
+            int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->sendTimeout) : -1;
+            if (!http_send_post_raw(ch, ch->lastHttpAction, ch->lastHttpHeaders,
+                                    ch->lastHttpPayload.data(), (ULONG)ch->lastHttpPayload.size(),
+                                    authHdr, ws_deadline_ns(timeout))) {
+                over = true;
+                hr = WS_E_ENDPOINT_DISCONNECTED;
+                break;
+            }
+            msg->mappedHeaders.clear();
+            ch->recvPayload.clear();
+            hr = channel_http_read_message(ch, msg, true, &over, error);
+            if (SUCCEEDED(hr) && pick == 2u) ch->httpBasicAuthorized = true;
+        }
+    }
+
+    *overOut = over;
+    return hr;
 }
 
 /* As write_message_start; io: that call */
@@ -2978,30 +3561,60 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
 
     if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
         if (!channel->isServerSide) {
+            /* WS-36: only probe/replace a kept HTTP connection when no concurrent reader is active on it */
+            bool hasReader = false;
+            {
+                tt::ScopedLock l(channel->lock);
+                hasReader = channel->onWire[ChannelCall::READ];
+            }
+            if (io.connected && !hasReader && http_kept_conn_dead(channel)) {
+                tt::ScopedLock l(channel->lock);
+                if (!channel->onWire[ChannelCall::READ]) {
+                    channel_close_socket_locked(channel);
+                    io.connected = false;
+                }
+            }
+            bool reused = io.connected && !hasReader;
             if (!io.connected) {
                 hr = channel_tcp_connect_and_preamble(channel, error);
                 if (FAILED(hr)) return hr;
                 deadline = ws_deadline_ns(timeout);
             }
-            std::string req = "POST " + channel->path + " HTTP/1.1\r\n";
-            req += "Host: " + channel->host;
-            if ((channel->scheme == WS_URL_HTTP_SCHEME_TYPE && channel->port != 80) ||
-                (channel->scheme == WS_URL_HTTPS_SCHEME_TYPE && channel->port != 443)) {
-                char pbuf[16]; snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)channel->port);
-                req += pbuf;
+            if (!hasReader && (reused || channel->security.serviceAuth.enabled)) {
+                channel->lastHttpPayload.assign(payload, payload + payloadLen);
+                channel->lastHttpAction = message->transportAction;
+                channel->lastHttpHeaders = message->mappedHeaders;
+                channel->lastHttpReused = reused;
+            } else {
+                channel->lastHttpReused = false;
             }
-            req += "\r\nContent-Type: ";
-            req += http_content_type_for(channel->envelopeVersion, channel->encoding);
-            req += "\r\n";
-            if (!message->transportAction.empty())
-                req += "SOAPAction: \"" + message->transportAction + "\"\r\n";
-            for (const auto &mh : message->mappedHeaders)
-                req += mh.name + ": " + mh.value + "\r\n";
-            char clbuf[64];
-            snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
-            req += clbuf;
-            if (!sock_write_all(channel->sockFd, channel->tls, (const BYTE *)req.data(), req.size(), deadline) ||
-                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, deadline))) {
+            std::string auth;
+            if (channel->httpBasicAuthorized && channel->security.serviceAuth.enabled &&
+                (channel->security.serviceAuth.schemes & 2u))
+                auth = http_basic_auth_header(channel->security.serviceAuth);
+            if (!http_send_post_raw(channel, message->transportAction, message->mappedHeaders,
+                                    payload, payloadLen, auth, deadline)) {
+                if (reused && ws_remaining_ms(deadline) != 0) {
+                    bool closed = false;
+                    {
+                        tt::ScopedLock l(channel->lock);
+                        if (!channel->aborted && !channel->closeWhenIdle && !channel->onWire[ChannelCall::READ]) {
+                            channel_close_socket_locked(channel);
+                            closed = true;
+                        }
+                    }
+                    if (closed) {
+                        hr = channel_tcp_connect_and_preamble(channel, error);
+                        if (SUCCEEDED(hr)) {
+                            channel->lastHttpReused = false;
+                            deadline = ws_deadline_ns(timeout);
+                            if (http_send_post_raw(channel, message->transportAction, message->mappedHeaders,
+                                                   payload, payloadLen, auth, deadline))
+                                return S_OK;
+                        }
+                    }
+                }
+                channel->lastHttpReused = false;
                 io.closeAfter = true;
                 return WS_E_ENDPOINT_DISCONNECTED;
             }
@@ -3090,7 +3703,9 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
         if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
             bool over = false;
-            HRESULT hr = channel_http_read_message(channel, message, !channel->isServerSide, &over, error);
+            HRESULT hr = !channel->isServerSide
+                ? channel_http_read_with_auth_and_retry(channel, message, &over, error)
+                : channel_http_read_message(channel, message, false, &over, error);
             if (!channel->isServerSide) io.closeAfter = over;
             else if (over) channel->readBroken = true;   /* (the program may still answer with an error) */
             if (hr == WS_S_END || FAILED(hr)) return hr;
@@ -4339,19 +4954,38 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
      * More than one connection (or matching the answers by their RelatesTo) when a program needs that. */
     ChannelIoScope out, in;
     const int64_t wait = ws_deadline_ns(callTimeout);
-    if (SUCCEEDED(hr) && operation->outputMessageDescription) hr = WsCreateMessageForChannel(channel, nullptr, 0, &repMsg, error);
+    const bool oneWayHttp = !operation->outputMessageDescription && !channel->isCustom &&
+                            channel->binding == WS_HTTP_CHANNEL_BINDING && !channel->isServerSide;
+    if (SUCCEEDED(hr) && (operation->outputMessageDescription || oneWayHttp))
+        hr = WsCreateMessageForChannel(channel, nullptr, 0, &repMsg, error);
     if (repMsg) messages.hold(repMsg, free_message);
     /* (before its turn: a callback of the program that writes the body may make a call itself) */
     if (SUCCEEDED(hr) && operation->inputMessageDescription)
         hr = send_message_body(does_whole_itself(channel, ChannelCall::WRITE), channel, reqMsg, WS_BLANK_MESSAGE, nullptr, inDesc,
                                WS_WRITE_REQUIRED_VALUE, inBodyPtr, inBodySz, error);
     if (SUCCEEDED(hr) && operation->inputMessageDescription) hr = claim_whole(*out, channel, ChannelCall::WRITE, reqMsg, wait, &*stay);
-    if (SUCCEEDED(hr) && operation->outputMessageDescription) hr = claim_whole(*in, channel, ChannelCall::READ, repMsg, wait, &*stay);
+    if (SUCCEEDED(hr) && (operation->outputMessageDescription || oneWayHttp)) hr = claim_whole(*in, channel, ChannelCall::READ, repMsg, wait, &*stay);
     if (SUCCEEDED(hr) && operation->inputMessageDescription) {
         hr = send_message_end(*out, channel, reqMsg, error);
         /* until read_message_start takes over: a call that ends here leaves an answer on its way, and the next one would get it */
         if (SUCCEEDED(hr) && channel->binding != WS_UDP_CHANNEL_BINDING) in->closeAfter = true;
         out->end();
+    }
+
+    /* WS-35: drain 202 Accepted / 204 No Content response on one-way HTTP WsCall so next call stays in sync */
+    if (SUCCEEDED(hr) && oneWayHttp) {
+        hr = in->io();
+        if (SUCCEEDED(hr)) {
+            if (!in->connected) {
+                hr = WS_E_ENDPOINT_DISCONNECTED;
+            } else {
+                bool over = false;
+                hr = channel_http_read_with_auth_and_retry(channel, repMsg, &over, error);
+                in->closeAfter = over;
+                if (hr == WS_S_END) hr = WS_E_ENDPOINT_DISCONNECTED;
+            }
+        }
+        in->end();
     }
 
     if (SUCCEEDED(hr) && operation->outputMessageDescription) {
@@ -4560,6 +5194,206 @@ struct ServiceHostWorkerArg {
     WS_SERVICE_HOST::EndpointEntry *entry;
 };
 
+static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_HOST::EndpointEntry *entry,
+                                              WS_CHANNEL *ch, WS_MESSAGE *inMsg, WS_MESSAGE *outMsg,
+                                              WS_HEAP *opHeap, WS_OPERATION_CONTEXT *ctx, bool *handled) {
+    *handled = false;
+    if (!entry->hasContract || !entry->contractCopy.contractDescription) return S_OK;
+    WS_CONTRACT_DESCRIPTION cd{};
+    if (!ws_take(entry->contractCopy.contractDescription, &cd) || !cd.operationCount || !cd.operations)
+        return S_OK;
+
+    WS_XML_STRING actionWs{};
+    bool hasAction = SUCCEEDED(WsGetHeader(inMsg, WS_ACTION_HEADER, WS_XML_STRING_TYPE,
+                                           WS_READ_REQUIRED_VALUE, opHeap, &actionWs, sizeof(actionWs), nullptr));
+
+    ULONG matchedIdx = 0;
+    bool found = false;
+    WS_OPERATION_DESCRIPTION op{};
+    WS_MESSAGE_DESCRIPTION inDesc{}, outDesc{};
+    for (ULONG i = 0; i < cd.operationCount; ++i) {
+        WS_OPERATION_DESCRIPTION *opPtr = nullptr;
+        WS_OPERATION_DESCRIPTION cand{};
+        if (!ws_take(cd.operations + i, &opPtr) || !ws_take(opPtr, &cand)) continue;
+        WS_MESSAGE_DESCRIPTION id{};
+        if (cand.inputMessageDescription && ws_take(cand.inputMessageDescription, &id)) {
+            WS_XML_STRING actCopy{};
+            if (id.action && ws_take(id.action, &actCopy) &&
+                (actCopy.length == 0 || (actCopy.bytes && probe_read(actCopy.bytes, actCopy.length)))) {
+                if (hasAction && xml_str_eq(&actionWs, &actCopy)) {
+                    matchedIdx = i;
+                    op = cand;
+                    inDesc = id;
+                    found = true;
+                    break;
+                }
+            } else if (!found && !id.action) {
+                matchedIdx = i;
+                op = cand;
+                inDesc = id;
+                found = true;
+            }
+        }
+    }
+    if (!found || !op.stubCallback) return S_OK;
+    *handled = true;
+
+    bool hasOutDesc = false;
+    if (op.outputMessageDescription && ws_take(op.outputMessageDescription, &outDesc))
+        hasOutDesc = true;
+
+    constexpr ULONG maxBody = 64u * 1024u * 1024u;
+    WS_ERROR *opErr = nullptr;
+    WsCreateError(nullptr, 0, &opErr);
+    struct ErrGuard { WS_ERROR *e; ~ErrGuard() { if (e) WsFreeError(e); } } errGuard{ opErr };
+
+    /* Unmarshal input body */
+    WS_ELEMENT_DESCRIPTION inBed{};
+    WS_STRUCT_DESCRIPTION inSd{};
+    bool hasInSd = false;
+    std::vector<uint8_t> inBodyBuf;
+    uint8_t inZeroDummy = 0;
+    void *inBodyPtr = nullptr;
+    HRESULT hr = S_OK;
+    if (inDesc.bodyElementDescription) {
+        if (!ws_take(inDesc.bodyElementDescription, &inBed)) {
+            hr = E_INVALIDARG;
+        } else if (inBed.type == WS_STRUCT_TYPE) {
+            if (!ws_take((const WS_STRUCT_DESCRIPTION *)inBed.typeDescription, &inSd) || inSd.size > maxBody)
+                hr = E_INVALIDARG;
+            else if (inSd.fieldCount > 0 && (!inSd.fields || !probe_read_t(inSd.fields, inSd.fieldCount)))
+                hr = E_INVALIDARG;
+            else {
+                hasInSd = true;
+                inBodyBuf.resize(inSd.size, 0);
+                inBodyPtr = inBodyBuf.empty() ? &inZeroDummy : inBodyBuf.data();
+                hr = WsReadBody(inMsg, &inBed, WS_READ_REQUIRED_VALUE, opHeap, inBodyPtr, (ULONG)inBodyBuf.size(), opErr);
+            }
+        } else if (inBed.type != WS_VOID_TYPE) {
+            ULONG sz = ws_type_size(inBed.type, inBed.typeDescription);
+            if (sz > maxBody) hr = E_OUTOFMEMORY;
+            else if (sz > 0) {
+                inBodyBuf.resize(sz, 0);
+                inBodyPtr = inBodyBuf.data();
+                hr = WsReadBody(inMsg, &inBed, WS_READ_REQUIRED_VALUE, opHeap, inBodyPtr, sz, opErr);
+            }
+        }
+    }
+    if (inMsg->state == WS_MESSAGE_STATE_READING)
+        WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
+
+    /* Prepare output body buffer */
+    WS_ELEMENT_DESCRIPTION outBed{};
+    WS_STRUCT_DESCRIPTION outSd{};
+    bool hasOutSd = false;
+    std::vector<uint8_t> outBodyBuf;
+    uint8_t outZeroDummy = 0;
+    void *outBodyPtr = nullptr;
+    ULONG outBodySz = 0;
+    if (SUCCEEDED(hr) && hasOutDesc && outDesc.bodyElementDescription) {
+        if (!ws_take(outDesc.bodyElementDescription, &outBed)) {
+            hr = E_INVALIDARG;
+        } else if (outBed.type == WS_STRUCT_TYPE) {
+            if (!ws_take((const WS_STRUCT_DESCRIPTION *)outBed.typeDescription, &outSd) || outSd.size > maxBody)
+                hr = E_INVALIDARG;
+            else if (outSd.fieldCount > 0 && (!outSd.fields || !probe_read_t(outSd.fields, outSd.fieldCount)))
+                hr = E_INVALIDARG;
+            else {
+                hasOutSd = true;
+                outBodyBuf.resize(outSd.size, 0);
+                outBodyPtr = outBodyBuf.empty() ? &outZeroDummy : outBodyBuf.data();
+                outBodySz = (ULONG)outBodyBuf.size();
+            }
+        } else if (outBed.type != WS_VOID_TYPE) {
+            ULONG sz = ws_type_size(outBed.type, outBed.typeDescription);
+            if (sz > maxBody) hr = E_OUTOFMEMORY;
+            else if (sz > 0) {
+                outBodyBuf.resize(sz, 0);
+                outBodyPtr = outBodyBuf.data();
+                outBodySz = sz;
+            }
+        }
+    }
+
+    /* Build wsutil parameter frame: array of pointers to each parameter slot */
+    std::vector<void *> frame(op.parameterCount, nullptr);
+    if (SUCCEEDED(hr) && op.parameterCount > 0) {
+        if (!op.parameterDescription || !probe_read_t(op.parameterDescription, op.parameterCount)) {
+            hr = E_INVALIDARG;
+        } else {
+            for (USHORT i = 0; i < op.parameterCount; ++i) {
+                WS_PARAMETER_DESCRIPTION pd{};
+                if (!ws_take(op.parameterDescription + i, &pd)) { hr = E_INVALIDARG; break; }
+                if (pd.parameterType == WS_PARAMETER_TYPE_MESSAGES) {
+                    frame[i] = (pd.inputMessageIndex != 0xFFFF) ? (void *)inMsg : (void *)outMsg;
+                    continue;
+                }
+                const bool isIn = pd.inputMessageIndex != 0xFFFF;
+                const bool isOut = pd.outputMessageIndex != 0xFFFF;
+                if (isOut && hasOutSd && pd.outputMessageIndex < outSd.fieldCount) {
+                    WS_FIELD_DESCRIPTION of{};
+                    if (!ws_take_at(outSd.fields, pd.outputMessageIndex, &of)) { hr = E_INVALIDARG; break; }
+                    size_t off = (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) ? of.countOffset : of.offset;
+                    if (isIn && hasInSd && pd.inputMessageIndex < inSd.fieldCount) {
+                        WS_FIELD_DESCRIPTION inf{};
+                        if (ws_take_at(inSd.fields, pd.inputMessageIndex, &inf)) {
+                            size_t ioff = (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) ? inf.countOffset : inf.offset;
+                            ULONG sz = (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) ? (ULONG)sizeof(ULONG) :
+                                       (pd.parameterType == WS_PARAMETER_TYPE_ARRAY || (inf.options & WS_FIELD_POINTER)) ? (ULONG)sizeof(void *) :
+                                       ws_type_size(inf.type, inf.typeDescription);
+                            size_t iend = 0, oend = 0;
+                            if (sz > 0 && tt::checked_add(ioff, (size_t)sz, &iend) && iend <= inBodyBuf.size() &&
+                                tt::checked_add(off, (size_t)sz, &oend) && oend <= outBodyBuf.size())
+                                memcpy(outBodyBuf.data() + off, inBodyBuf.data() + ioff, sz);
+                        }
+                    }
+                    if (off < outBodyBuf.size()) frame[i] = outBodyBuf.data() + off;
+                } else if (isIn && hasInSd && pd.inputMessageIndex < inSd.fieldCount) {
+                    WS_FIELD_DESCRIPTION inf{};
+                    if (!ws_take_at(inSd.fields, pd.inputMessageIndex, &inf)) { hr = E_INVALIDARG; break; }
+                    size_t ioff = (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) ? inf.countOffset : inf.offset;
+                    if (ioff < inBodyBuf.size()) frame[i] = inBodyBuf.data() + ioff;
+                } else if (isOut && !hasOutSd && !outBodyBuf.empty()) {
+                    if (isIn && !hasInSd && inBodyBuf.size() == outBodyBuf.size())
+                        memcpy(outBodyBuf.data(), inBodyBuf.data(), outBodyBuf.size());
+                    frame[i] = outBodyBuf.data();
+                } else if (isIn && !hasInSd && !inBodyBuf.empty()) {
+                    frame[i] = inBodyBuf.data();
+                }
+            }
+        }
+    }
+
+    const void *methodCb = nullptr;
+    if (SUCCEEDED(hr) && entry->contractCopy.methodTable) {
+        if (!ws_take((const void *const *)entry->contractCopy.methodTable + matchedIdx, &methodCb))
+            hr = E_INVALIDARG;
+    }
+
+    if (SUCCEEDED(hr)) {
+        tt::AppCall app;
+        hr = op.stubCallback(ctx, frame.empty() ? nullptr : frame.data(), methodCb, nullptr, opErr);
+    }
+
+    if (SUCCEEDED(hr)) {
+        if (hasOutDesc) {
+            WsSendReplyMessage(ch, outMsg, &outDesc, WS_WRITE_REQUIRED_VALUE, outBodyPtr, outBodySz, inMsg, nullptr, nullptr);
+        } else if (ch->binding == WS_HTTP_CHANNEL_BINDING) {
+            /* One-way HTTP operation: send 202 Accepted so client proxy can reuse the connection */
+            static const char k202[] = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+            ChannelIoScope wio;
+            if (SUCCEEDED(wio->claim(ch, ChannelCall::WRITE, ChannelCall::SHUT, nullptr)) && wio->connected) {
+                int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->sendTimeout) : -1;
+                if (!sock_write_all(ch->sockFd, ch->tls, (const BYTE *)k202, sizeof(k202) - 1, ws_deadline_ns(timeout)))
+                    wio->closeAfter = true;
+            }
+        }
+    } else {
+        WsSendFaultMessageForError(ch, outMsg, opErr, hr, host->faultDisclosure, inMsg, nullptr, nullptr);
+    }
+    return S_OK;
+}
+
 static void *service_host_accept_thread(void *arg) {
     ::tt_ensure_thread();
     auto *wa = (ServiceHostWorkerArg *)arg;
@@ -4588,14 +5422,16 @@ static void *service_host_accept_thread(void *arg) {
         entry->activeChannel = ch;
         pthread_mutex_unlock(&host->lock);
 
-        /* Handle single request/reply on accepted channel */
+        /* Handle request/reply loop on accepted channel (keep-alive HTTP and duplex session net.tcp) */
         WS_MESSAGE *inMsg = nullptr, *outMsg = nullptr;
         WS_HEAP *opHeap = nullptr;
         WsCreateMessageForChannel(ch, nullptr, 0, &inMsg, nullptr);
         WsCreateMessageForChannel(ch, nullptr, 0, &outMsg, nullptr);
         WsCreateHeap(1024 * 1024, 0, nullptr, 0, &opHeap, nullptr);
 
-        if (inMsg && outMsg && opHeap && WsReadMessageStart(ch, inMsg, nullptr, nullptr) == S_OK) {
+        while (inMsg && outMsg && opHeap && !host->stopFlag.load(std::memory_order_acquire)) {
+            if (WsReadMessageStart(ch, inMsg, nullptr, nullptr) != S_OK) break;
+
             WS_OPERATION_CONTEXT ctx{};
             ctx.channel = ch;
             ctx.contractDescription = entry->hasContract ? entry->contractCopy.contractDescription : nullptr;
@@ -4610,12 +5446,26 @@ static void *service_host_accept_thread(void *arg) {
             BOOL authorized = !entry->ep.authorizationCallback;
             if (!authorized && entry->ep.authorizationCallback(&ctx, &authorized, nullptr) != S_OK) authorized = FALSE;
             if (!authorized) {
+                if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
                 WsSendFaultMessageForError(ch, outMsg, nullptr, (HRESULT)0x80070005 /* E_ACCESSDENIED */, WS_MINIMAL_FAULT_DISCLOSURE, inMsg, nullptr, nullptr);
-            } else if (entry->hasContract && entry->contractCopy.defaultMessageHandlerCallback) {
-                entry->contractCopy.defaultMessageHandlerCallback(&ctx, nullptr, nullptr);
+            } else {
+                bool handled = false;
+                service_host_dispatch_contract(host, entry, ch, inMsg, outMsg, opHeap, &ctx, &handled);
+                if (!handled && entry->hasContract && entry->contractCopy.defaultMessageHandlerCallback) {
+                    entry->contractCopy.defaultMessageHandlerCallback(&ctx, nullptr, nullptr);
+                } else if (!handled) {
+                    if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
+                    WsSendFaultMessageForError(ch, outMsg, nullptr, WS_E_ENDPOINT_ACTION_NOT_SUPPORTED, host->faultDisclosure, inMsg, nullptr, nullptr);
+                }
             }
             if (ctx.freeStateCb) ctx.freeStateCb(ctx.cancelUserState);
             pthread_mutex_destroy(&ctx.cancelLock);
+
+            if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
+            if (ch->readBroken || ch->state != WS_CHANNEL_STATE_OPEN) break;
+            WsResetMessage(inMsg, nullptr);
+            WsResetMessage(outMsg, nullptr);
+            WsResetHeap(opHeap, nullptr);
         }
 
         if (opHeap) WsFreeHeap(opHeap);
@@ -4805,6 +5655,8 @@ struct WS_POLICY {
     struct Alternative {
         WS_CHANNEL_BINDING binding = WS_HTTP_CHANNEL_BINDING;
         WS_ENCODING encoding = WS_ENCODING_XML_UTF8;
+        uint32_t securityBindingsMask = 0; /* bitmask of (1u << WS_SECURITY_BINDING_CONSTRAINT_TYPE) */
+        ULONG httpAuthSchemes = 0;         /* bitmask: 2 Basic, 4 Digest, 8 NTLM, 16 Negotiate */
     };
     std::vector<Alternative> alternatives;
 };
@@ -4902,8 +5754,57 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
     if (!valid_metadata(metadata) || !valid_reader(reader)) return E_INVALIDARG;
     if (url && !probe_ws_string(url)) return E_INVALIDARG;
 
-    /* Walk WSDL/XML nodes looking for <port>/<address location="..."> or <EndpointReference> */
-    std::string curService, curPort, curBinding;
+    struct PolAlt {
+        uint32_t secMask = 0;
+        ULONG httpSchemes = 0;
+    };
+    struct ParsedEndpoint {
+        size_t epIdx = 0;
+        std::string bindingName;
+        std::vector<std::string> refs;
+        std::vector<PolAlt> inlineAlts;
+    };
+    struct ElemCtx {
+        int kind = 0; /* 1=Policy, 2=ExactlyOne, 3=All, 4=binding, 5=port */
+        std::string name;
+    };
+    auto strip_prefix = [](const std::string &q) -> std::string {
+        size_t c = q.find(':');
+        return c == std::string::npos ? q : q.substr(c + 1);
+    };
+
+    std::unordered_map<std::string, std::vector<PolAlt>> namedPolicies;
+    std::unordered_map<std::string, std::vector<std::string>> bindingRefs;
+    std::unordered_map<std::string, std::vector<PolAlt>> bindingInline;
+    std::vector<ParsedEndpoint> parsedEps;
+
+    std::vector<ElemCtx> stack;
+    std::string curService, curPort, curBinding, curDefBinding;
+    std::vector<std::string> curPortRefs;
+    std::vector<PolAlt> curPortInline;
+    int topPolicyDepth = -1;
+    std::string topPolicyId;
+    std::vector<PolAlt> curPolicyAlts;
+    int exactlyOneDepth = -1;
+    int allAltIndex = -1;
+
+    auto finish_top_policy = [&]() {
+        if (curPolicyAlts.empty()) curPolicyAlts.push_back(PolAlt{});
+        if (!topPolicyId.empty()) {
+            namedPolicies[topPolicyId] = curPolicyAlts;
+        } else if (!curPort.empty()) {
+            curPortInline.insert(curPortInline.end(), curPolicyAlts.begin(), curPolicyAlts.end());
+        } else if (!curDefBinding.empty()) {
+            auto &v = bindingInline[curDefBinding];
+            v.insert(v.end(), curPolicyAlts.begin(), curPolicyAlts.end());
+        }
+        topPolicyDepth = -1;
+        topPolicyId.clear();
+        curPolicyAlts.clear();
+        exactlyOneDepth = -1;
+        allAltIndex = -1;
+    };
+
     while (true) {
         const WS_XML_NODE *node = nullptr;
         HRESULT hr = WsGetReaderNode(reader, &node, error);
@@ -4912,23 +5813,57 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
         if (node->nodeType == WS_XML_NODE_TYPE_ELEMENT) {
             const auto *el = (const WS_XML_ELEMENT_NODE *)node;
             auto get_attr = [&](const char *aname) -> std::string {
-                WS_XML_STRING loc{ (ULONG)strlen(aname), (BYTE *)aname, nullptr, 0 };
-                WS_XML_STRING eNs{ 0, nullptr, nullptr, 0 };
-                ULONG idx = 0;
-                if (WsFindAttribute(reader, &loc, &eNs, FALSE, &idx, nullptr) == S_OK &&
-                    SUCCEEDED(WsReadStartAttribute(reader, idx, nullptr))) {
-                    BYTE buf[1024]; ULONG got = 0;
-                    WsReadCharsUtf8(reader, buf, sizeof(buf), &got, nullptr);
-                    WsReadEndAttribute(reader, nullptr);
-                    return std::string((const char *)buf, got);
+                for (ULONG ai = 0; ai < el->attributeCount; ++ai) {
+                    const WS_XML_ATTRIBUTE *a = el->attributes[ai];
+                    if (a && !a->isXmlNs && a->localName && xml_str_eq_lit(a->localName, aname)) {
+                        if (SUCCEEDED(WsReadStartAttribute(reader, ai, nullptr))) {
+                            BYTE buf[1024]; ULONG got = 0;
+                            WsReadCharsUtf8(reader, buf, sizeof(buf), &got, nullptr);
+                            WsReadEndAttribute(reader, nullptr);
+                            return std::string((const char *)buf, got);
+                        }
+                    }
                 }
                 return {};
             };
-            if (xml_str_eq_lit(el->localName, "service")) {
+            const int depth = (int)stack.size();
+            ElemCtx ctx{};
+            if (xml_str_eq_lit(el->localName, "Policy")) {
+                ctx.kind = 1;
+                if (topPolicyDepth < 0) {
+                    topPolicyDepth = depth;
+                    topPolicyId = get_attr("Id");
+                    curPolicyAlts.clear();
+                    exactlyOneDepth = -1;
+                    allAltIndex = -1;
+                }
+            } else if (xml_str_eq_lit(el->localName, "ExactlyOne")) {
+                ctx.kind = 2;
+                if (topPolicyDepth >= 0 && exactlyOneDepth < 0) exactlyOneDepth = depth;
+            } else if (xml_str_eq_lit(el->localName, "All")) {
+                ctx.kind = 3;
+                if (topPolicyDepth >= 0 && (exactlyOneDepth < 0 || depth == exactlyOneDepth + 1)) {
+                    curPolicyAlts.push_back(PolAlt{});
+                    allAltIndex = (int)curPolicyAlts.size() - 1;
+                }
+            } else if (xml_str_eq_lit(el->localName, "PolicyReference")) {
+                std::string uri = get_attr("URI");
+                if (!uri.empty() && uri[0] == '#') uri.erase(0, 1);
+                if (!uri.empty()) {
+                    if (!curPort.empty()) curPortRefs.push_back(uri);
+                    else if (!curDefBinding.empty()) bindingRefs[curDefBinding].push_back(uri);
+                }
+            } else if (xml_str_eq_lit(el->localName, "binding")) {
+                ctx.kind = 4;
+                curDefBinding = get_attr("name");
+            } else if (xml_str_eq_lit(el->localName, "service")) {
                 curService = get_attr("name");
             } else if (xml_str_eq_lit(el->localName, "port")) {
+                ctx.kind = 5;
                 curPort = get_attr("name");
-                curBinding = get_attr("binding");
+                curBinding = strip_prefix(get_attr("binding"));
+                curPortRefs.clear();
+                curPortInline.clear();
             } else if (xml_str_eq_lit(el->localName, "address")) {
                 std::string loc = get_attr("location");
                 if (!loc.empty()) {
@@ -4954,7 +5889,13 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
                         ep.serviceName = (WS_XML_STRING *)heap_alloc_zero(metadata->heap, sizeof(WS_XML_STRING));
                         if (ep.serviceName) { WS_XML_STRING v = make_xml_string_view(curService); heap_dup_xml_string(metadata->heap, v, ep.serviceName); }
                     }
+                    ParsedEndpoint pe{};
+                    pe.epIdx = metadata->endpoints.size();
+                    pe.bindingName = curBinding;
+                    pe.refs = curPortRefs;
+                    pe.inlineAlts = curPortInline;
                     metadata->endpoints.push_back(ep);
+                    parsedEps.push_back(std::move(pe));
                 }
             } else if (xml_str_eq_lit(el->localName, "import")) {
                 std::string loc = get_attr("location");
@@ -4968,10 +5909,101 @@ HRESULT WINAPI WsReadMetadata(WS_METADATA *metadata, WS_XML_READER *reader,
                         metadata->missingDocs.push_back(addr);
                     }
                 }
+            } else if (topPolicyDepth >= 0) {
+                auto add_sec = [&](uint32_t bit, ULONG scheme = 0) {
+                    if (curPolicyAlts.empty()) { curPolicyAlts.push_back(PolAlt{}); allAltIndex = 0; }
+                    size_t idx = (allAltIndex >= 0 && (size_t)allAltIndex < curPolicyAlts.size()) ? (size_t)allAltIndex : 0;
+                    curPolicyAlts[idx].secMask |= bit;
+                    curPolicyAlts[idx].httpSchemes |= scheme;
+                };
+                if (xml_str_eq_lit(el->localName, "HttpsToken") || xml_str_eq_lit(el->localName, "SslTransportSecurity"))
+                    add_sec(1u << WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE);
+                else if (xml_str_eq_lit(el->localName, "WindowsTransportSecurity"))
+                    add_sec(1u << WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE);
+                else if (xml_str_eq_lit(el->localName, "BasicAuthentication"))
+                    add_sec(1u << WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE, 2u);
+                else if (xml_str_eq_lit(el->localName, "DigestAuthentication"))
+                    add_sec(1u << WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE, 4u);
+                else if (xml_str_eq_lit(el->localName, "NtlmAuthentication"))
+                    add_sec(1u << WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE, 8u);
+                else if (xml_str_eq_lit(el->localName, "NegotiateAuthentication"))
+                    add_sec(1u << WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE, 16u);
+                else if (xml_str_eq_lit(el->localName, "UsernameToken"))
+                    add_sec(1u << WS_USERNAME_MESSAGE_SECURITY_BINDING_TYPE);
+                else if (xml_str_eq_lit(el->localName, "KerberosToken"))
+                    add_sec(1u << WS_KERBEROS_APREQ_MESSAGE_SECURITY_BINDING_TYPE);
+                else if (xml_str_eq_lit(el->localName, "IssuedToken"))
+                    add_sec(1u << 6);
+                else if (xml_str_eq_lit(el->localName, "X509Token"))
+                    add_sec(1u << 7);
+                else if (xml_str_eq_lit(el->localName, "SecureConversationToken"))
+                    add_sec(1u << 8);
+            }
+            stack.push_back(std::move(ctx));
+        } else if (node->nodeType == WS_XML_NODE_TYPE_END_ELEMENT && !stack.empty()) {
+            const int depth = (int)stack.size() - 1;
+            const int kind = stack.back().kind;
+            stack.pop_back();
+            if (kind == 1 && depth == topPolicyDepth) finish_top_policy();
+            else if (kind == 2 && depth == exactlyOneDepth) exactlyOneDepth = -1;
+            else if (kind == 4) curDefBinding.clear();
+            else if (kind == 5) {
+                /* attach port-level refs/inline policies that appeared after <soap:address> */
+                for (auto &pe : parsedEps) {
+                    if (pe.bindingName == curBinding && pe.epIdx == metadata->endpoints.size() - 1) {
+                        pe.refs = curPortRefs;
+                        pe.inlineAlts = curPortInline;
+                    }
+                }
+                curPort.clear();
+                curBinding.clear();
+                curPortRefs.clear();
+                curPortInline.clear();
             }
         }
         hr = WsReadNode(reader, error);
         if (FAILED(hr)) return hr;
+    }
+
+    /* Resolve policy references from bindings & ports into endpoint WS_POLICY alternatives */
+    auto merge_alts = [](std::vector<PolAlt> &acc, const std::vector<PolAlt> &add) {
+        if (add.empty()) return;
+        if (acc.empty()) { acc = add; return; }
+        std::vector<PolAlt> next;
+        for (const auto &a : acc)
+            for (const auto &b : add)
+                next.push_back(PolAlt{ a.secMask | b.secMask, a.httpSchemes | b.httpSchemes });
+        acc = std::move(next);
+    };
+    for (const auto &pe : parsedEps) {
+        if (pe.epIdx >= metadata->endpoints.size()) continue;
+        WS_POLICY *pol = metadata->endpoints[pe.epIdx].endpointPolicy;
+        if (!pol || pol->alternatives.empty()) continue;
+        const WS_CHANNEL_BINDING chBind = pol->alternatives[0].binding;
+        std::vector<PolAlt> combined;
+        if (!pe.bindingName.empty()) {
+            if (auto it = bindingRefs.find(pe.bindingName); it != bindingRefs.end())
+                for (const auto &ref : it->second)
+                    if (auto pit = namedPolicies.find(ref); pit != namedPolicies.end())
+                        merge_alts(combined, pit->second);
+            if (auto it = bindingInline.find(pe.bindingName); it != bindingInline.end())
+                merge_alts(combined, it->second);
+        }
+        for (const auto &ref : pe.refs)
+            if (auto pit = namedPolicies.find(ref); pit != namedPolicies.end())
+                merge_alts(combined, pit->second);
+        merge_alts(combined, pe.inlineAlts);
+        if (!combined.empty()) {
+            pol->alternatives.clear();
+            for (const auto &pa : combined) {
+                if (pol->alternatives.size() >= pol->maxAlternatives) break;
+                WS_POLICY::Alternative alt{};
+                alt.binding = chBind;
+                alt.securityBindingsMask = pa.secMask;
+                alt.httpAuthSchemes = pa.httpSchemes;
+                pol->alternatives.push_back(alt);
+            }
+        }
     }
 
     metadata->state = WS_METADATA_STATE_RESOLVED;
@@ -5034,10 +6066,29 @@ HRESULT WINAPI WsMatchPolicyAlternative(WS_POLICY *policy, ULONG alternativeInde
         return E_INVALIDARG;
     if (alternativeIndex >= policy->alternatives.size()) return E_INVALIDARG;
     const auto &alt = policy->alternatives[alternativeIndex];
-    /* shortcut: the policies in a WSDL are not read, so no alternative can promise security; read them to match one */
     const WS_SECURITY_CONSTRAINTS *sec = policyConstraints->securityConstraints;
     if (sec && !probe_read_t(sec)) return E_INVALIDARG;
-    bool matched = policyConstraints->channelBinding == alt.binding && !(sec && sec->securityBindingConstraintCount);
+
+    struct SecBindConstraint {
+        ULONG type;
+        void *propertyConstraints;
+        ULONG propertyConstraintCount;
+    };
+    uint32_t wantMask = 0;
+    if (sec && sec->securityBindingConstraintCount > 0) {
+        if (!sec->securityBindingConstraints || !probe_read_t(sec->securityBindingConstraints, sec->securityBindingConstraintCount))
+            return E_INVALIDARG;
+        for (ULONG i = 0; i < sec->securityBindingConstraintCount; ++i) {
+            void *cptr = nullptr;
+            SecBindConstraint bc{};
+            if (!ws_take(sec->securityBindingConstraints + i, &cptr) || !ws_take((const SecBindConstraint *)cptr, &bc))
+                return E_INVALIDARG;
+            if (!bc.type || bc.type > 9) return E_INVALIDARG;
+            wantMask |= (1u << bc.type);
+        }
+    }
+
+    bool matched = (policyConstraints->channelBinding == alt.binding) && (wantMask == alt.securityBindingsMask);
     if (matched) return S_OK;
     return matchRequired ? WS_E_INVALID_FORMAT : S_FALSE;
 }
