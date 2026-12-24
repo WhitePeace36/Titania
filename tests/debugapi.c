@@ -119,20 +119,32 @@ static volatile LONG reattach_up;
 static DWORD WINAPI reattach_thread(void *p) { (void)p; InterlockedIncrement(&reattach_up); Sleep(INFINITE); return 0; }
 static int child_reattach(int threads)
 {
-    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "dbgtest_reattach");
-    if (!ready || dbgtest(9, 0, NULL) != 1) return 100;
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "dbgtest_reattach"), go = OpenEventA(SYNCHRONIZE, FALSE, "dbgtest_reattach_go");
+    if (!ready || !go || dbgtest(9, 0, NULL) != 1) return 100;
     for (int i = 0; i < threads; i++) CloseHandle(CreateThread(NULL, 0, reattach_thread, NULL, 0, NULL));
     while (reattach_up < threads) Sleep(1);
     SetEvent(ready);
-    Sleep(300);
-    return 7;
+    return WaitForSingleObject(go, 10000) == WAIT_OBJECT_0 ? 7 : 101;
 }
 static LONG CALLBACK step_veh(EXCEPTION_POINTERS *ep) { return ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
-/* the program raises the code of a single step itself */
-static int child_raisestep(void)
+/* the program raises the code of a single step itself, 0: and handles it, else (RaiseException, RtlRaiseException, NtRaiseException with a CONTEXT
+ * without the debug registers) it ends by the second chance */
+static int child_raisestep(int how)
 {
-    AddVectoredExceptionHandler(1, step_veh);
-    RaiseException(EXCEPTION_SINGLE_STEP, 0, 0, NULL);
+    EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_SINGLE_STEP, .ExceptionAddress = (void *)child_raisestep };
+    if (how <= 1) {
+        if (!how) AddVectoredExceptionHandler(1, step_veh);
+        RaiseException(EXCEPTION_SINGLE_STEP, 0, 0, NULL);
+    } else if (how == 2) {
+        void (WINAPI *raise)(EXCEPTION_RECORD *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRaiseException");
+        raise(&rec);
+    } else {
+        LONG (WINAPI *raise)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtRaiseException");
+        CONTEXT c;
+        RtlCaptureContext(&c);
+        c.ContextFlags = CONTEXT_FULL;
+        raise(&rec, &c, TRUE);
+    }
     return 6;
 }
 static int child_sleep(void) { Sleep(1500); return 7; }
@@ -908,20 +920,27 @@ static DWORD raisestep_ev(DEBUG_EVENT *ev, void *p)
 {
     int *seen = p;
     if (ev->dwDebugEventCode != EXCEPTION_DEBUG_EVENT) return 0;
-    if (ev->u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) seen[0]++;
+    if (ev->u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) seen[ev->u.Exception.dwFirstChance ? 0 : 2]++;
     if (ev->u.Exception.ExceptionRecord.ExceptionCode == 0x4000001Eu) seen[1]++;
     return ev->u.Exception.ExceptionRecord.ExceptionCode == 0x4000001Fu ? DBG_CONTINUE : 0;
 }
-/* 80000004 that a 32-bit program raises itself keeps its code for a 64-bit debugger; only the processor's becomes 4000001E (row DCR-2, not recorded) */
+/* 80000004 that a 32-bit program raises itself keeps its code for a 64-bit debugger; only the processor's becomes 4000001E (rows DCR-2, DCS-1,
+ * not recorded). seen: 80000004 at the first chance, 4000001E, 80000004 at the second chance */
 static void test_cross_raised_step(void)
 {
-    PROCESS_INFORMATION pi;
-    int seen[2] = { 0 };
-    CHECK(start_other("child raisestep", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
-    if (!pi.hProcess) return;
-    CHECK(debug_loop(&pi, raisestep_ev, seen) == 6);
-    CHECK(seen[0] == 1 && seen[1] == 0);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    for (int how = 0; how < 4; how++) {
+        PROCESS_INFORMATION pi;
+        int seen[3] = { 0 };
+        char child[32];
+        snprintf(child, sizeof child, "child raisestep %d", how);
+        CHECK(start_other(child, DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+        if (!pi.hProcess) return;
+        const DWORD code = debug_loop(&pi, raisestep_ev, seen);
+        CHECK(code == (how ? EXCEPTION_SINGLE_STEP : 6));
+        CHECK(seen[0] == 1 && seen[1] == 0 && seen[2] == !!how);
+        if (seen[0] != 1 || seen[1] || seen[2] != !!how) printf("raisestep %d: first chance %d, second %d, 4000001E %d, exit %lx\n", how, seen[0], seen[2], seen[1], code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
 }
 #endif
 static BOOL is_ods(DEBUG_EVENT *ev, const char *want)
@@ -1068,12 +1087,13 @@ static void test_low_attach(void)
 static void test_reattach_with(const char *child)
 {
     PROCESS_INFORMATION pi;
-    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach");
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach"), go = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach_go");
     CHECK(start_child(child, 0, &pi) != NULL);
     if (!pi.hProcess) return;
     CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
     CHECK(DebugActiveProcess(pi.dwProcessId) && DebugActiveProcessStop(pi.dwProcessId));
     CHECK(DebugActiveProcess(pi.dwProcessId));
+    SetEvent(go);
     DEBUG_EVENT ev;
     DWORD code = 0;
     while (!code && WaitForDebugEvent(&ev, 2000)) {
@@ -1084,7 +1104,8 @@ static void test_reattach_with(const char *child)
     }
     CHECK(code == 7);
     TerminateProcess(pi.hProcess, 1);   /* (when it hangs) */
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready);
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);   /* (the next child uses the same names) */
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
 }
 static void test_reattach(void) { test_reattach_with("child reattach 1"); test_reattach_with("child reattach 2"); }
 
@@ -1903,7 +1924,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "basic")) return child_basic();
         if (!strcmp(argv[2], "attach")) return child_attach();
         if (!strcmp(argv[2], "sleep")) return child_sleep();
-        if (!strcmp(argv[2], "raisestep")) return child_raisestep();
+        if (!strcmp(argv[2], "raisestep")) return child_raisestep(argc >= 4 ? atoi(argv[3]) : 0);
         if (!strcmp(argv[2], "reattach") && argc >= 4) return child_reattach(atoi(argv[3]));
         if (!strcmp(argv[2], "wideout")) return child_wideout();
         if (!strcmp(argv[2], "holdlock")) return child_holdlock();

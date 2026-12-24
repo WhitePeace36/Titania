@@ -147,7 +147,7 @@ namespace {
 /* the port's records, the same in both runtimes */
 enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME };
 struct dbg_msg {
-    uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance, 2: by RaiseException (from a 32-bit program); CONTINUE: code the status */
+    uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance, 2: no first chance of a trap of the processor (from a 32-bit program); CONTINUE: code the status */
     uint64_t a[8];                      /* per event (fill_* below) */
     uint32_t exc_code, exc_flags, exc_nparams, pad;
     uint64_t exc_rec, exc_addr, exc_info[15];
@@ -921,7 +921,8 @@ bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3
     m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 1; m.flags = first ? 1 : 0;   /* EXCEPTION_DEBUG_EVENT */
     m.pad = given;   /* (for send_event, and with bit 1 of flags for wait_dbg_obj: no trap of the processor) */
 #if !TT_64
-    if (rec->ExceptionAddress == (void *)__atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE)) m.flags |= 2;   /* RaiseException */
+    /* (a trap of the processor always has 10h, tt_dr_trap; the address: RaiseException. A second chance: not recorded, the code stays) */
+    if (!first || !(ctx->ContextFlags & 0x10u) || rec->ExceptionAddress == (void *)__atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE)) m.flags |= 2;
 #endif
     /* a program's own DBG_PRINTEXCEPTION_C/_WIDE_C is an OUTPUT_DEBUG_STRING_EVENT, as Windows makes of them */
     if (first && rec->ExceptionCode == 0x40010006u && rec->NumberParameters >= 2) {
