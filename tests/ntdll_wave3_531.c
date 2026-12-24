@@ -161,7 +161,11 @@ static const struct { const char *name; DWORD num; int nargs; } table[] = {
     { "AllocateUserPhysicalPagesEx", 0x0076, 5 },
     { "FreeUserPhysicalPages", 0x00f6, 3 },
     { "MapUserPhysicalPages", 0x011d, 3 },
+#ifdef _WIN64
     { "CreatePartition", 0x00bd, 5 },
+#else
+    { "CreatePartition", 0x00bd, 4 },   /* Windows 11 26100 x86: `ntdll.dll NtCreatePartition stub 16` (run29 p71_sweep447_pops_x86.tsv) */
+#endif
     { "OpenPartition", 0x0131, 3 },
     { "ManagePartition", 0x011b, 5 },
     { "ReplacePartitionUnit", 0x0184, 3 },
@@ -586,7 +590,13 @@ static void test_vm_awe_partition_pss(void)
     typedef NTSTATUS (WINAPI *free_awe_t)(HANDLE, ULONG_PTR *, const ULONG_PTR *);
     typedef NTSTATUS (WINAPI *map_awe_t)(void *, ULONG_PTR, const ULONG_PTR *);
     typedef NTSTATUS (WINAPI *map_scat_t)(void *const *, ULONG_PTR, const ULONG_PTR *);
+#ifdef _WIN64
     typedef NTSTATUS (WINAPI *cpart_t)(HANDLE, HANDLE *, ACCESS_MASK, const OA_ *, ULONG);
+#define CPART_NODE , 0
+#else
+    typedef NTSTATUS (WINAPI *cpart_t)(HANDLE, HANDLE *, ACCESS_MASK, const OA_ *);   /* (16 bytes, as in the table) */
+#define CPART_NODE
+#endif
     typedef NTSTATUS (WINAPI *opart_t)(HANDLE *, ACCESS_MASK, const OA_ *);
     typedef NTSTATUS (WINAPI *mpart_t)(HANDLE, HANDLE, ULONG, void *, ULONG);
     typedef NTSTATUS (WINAPI *rpart_t)(const US_ *, const US_ *, ULONG);
@@ -657,11 +667,11 @@ static void test_vm_awe_partition_pss(void)
     INIT_OA(poa);
     poa.ObjectName = &pname;
     poa.Attributes = 0x40 /* OBJ_CASE_INSENSITIVE */;
-    CHECKX(f_cpart(NULL, &hp1, 0xF0003, &poa, 0), ST_SUCCESS);
+    CHECKX(f_cpart(NULL, &hp1, 0xF0003, &poa CPART_NODE), ST_SUCCESS);
     CHECK(hp1 != NULL);
-    CHECKX(f_cpart(NULL, &hp2, 0xF0003, &poa, 0), ST_OBJECT_NAME_COLLISION);
+    CHECKX(f_cpart(NULL, &hp2, 0xF0003, &poa CPART_NODE), ST_OBJECT_NAME_COLLISION);
     poa.Attributes |= 0x80 /* OBJ_OPENIF */;
-    CHECKX(f_cpart(NULL, &hp2, 0xF0003, &poa, 0), ST_OBJECT_NAME_EXISTS);
+    CHECKX(f_cpart(NULL, &hp2, 0xF0003, &poa CPART_NODE), ST_OBJECT_NAME_EXISTS);
     CloseHandle(hp2);
 
     OA_ open_oa;
