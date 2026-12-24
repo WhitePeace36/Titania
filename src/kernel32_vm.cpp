@@ -1920,6 +1920,10 @@ static bool cow_candidate(const region &r)
     return r.state == MEM_COMMIT && !(r.prot & 0x100) && (acc == 0x08 || acc == 0x80) && (r.type == 0x40000 /* MEM_MAPPED */ || r.type == MEM_IMAGE);
 }
 static DWORD cow_own_prot(DWORD prot) { return (prot & ~0xFFu) | ((prot & 0xFF) == 0x80 ? 0x40u : 0x04u); }
+static bool cow_already_private(const region &r)
+{
+    return r.type == MEM_IMAGE || ((r.alloc_prot & 0xFF) == 0x08 || (r.alloc_prot & 0xFF) == 0x80);
+}
 /* addr's page, or, where the pages are the process's own already, all of the region up to end */
 static bool cow_fault_locked(void *addr, uintptr_t end = 0)
 {
@@ -1927,8 +1931,7 @@ static bool cow_fault_locked(void *addr, uintptr_t end = 0)
     if (!n || !cow_candidate(n->r)) return false;
     uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
     DWORD np = cow_own_prot(n->r.prot);
-    bool already_private = (n->r.type == MEM_IMAGE) ||
-                           ((n->r.alloc_prot & 0xFF) == 0x08 || (n->r.alloc_prot & 0xFF) == 0x80);
+    bool already_private = cow_already_private(n->r);
     if (__builtin_expect(__atomic_load_n(&vm_ws_evicted, __ATOMIC_RELAXED) != 0, 0) &&
         ws_evict_find((uintptr_t)page) >= 0) {
         ws_evict_remove_locked((uintptr_t)page, (uintptr_t)page + 4096);
@@ -2033,7 +2036,7 @@ static void cow_ahead_locked(uint8_t *page)
     const size_t run = (size_t)(page + 4096 - n->r.base) >> 12;
     region_node *next = region_next(n);
     if (run < COW_RUN || !next || next->r.base != page + 4096 || next->r.alloc_base != n->r.alloc_base ||
-        !cow_candidate(next->r) || cow_open(next->r) || next->r.type != MEM_IMAGE) return;
+        !cow_candidate(next->r) || cow_open(next->r) || !cow_already_private(next->r)) return;
     const uintptr_t a = (uintptr_t)next->r.base;
     const size_t len = std::min(std::min(run, COW_MOST) << 12, next->r.size);
     const DWORD prot = next->r.prot;
@@ -2935,12 +2938,19 @@ static bool rview_materialize(uintptr_t lo, uintptr_t hi)
         if (rview_fault((void *)at, 0)) any = true;
     }
 }
+static void cow_disarm_alloc_locked(uint8_t *ab)
+{
+    if (!cow_ever_open()) return;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; n = region_next(n))
+        if (cow_open(n->r)) page_state.disarm((uintptr_t)n->r.base, n->r.size);
+}
 void tt_memory_unregister(void *base)
 {
     vm_change changed_;   /* (when it returns) */
     tt_map_hold mark;
     mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
+    cow_disarm_alloc_locked(ab);
     vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
@@ -3828,6 +3838,7 @@ void tt_memory_unregister_unmap(void *base, size_t size)
     tt_map_hold mark;
     mem_lock_enter();
     uint8_t *ab = (uint8_t *)base;
+    cow_disarm_alloc_locked(ab);
     away.take(ab, (size + 0xFFF) & ~(size_t)0xFFF);
     vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
@@ -3879,6 +3890,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
         mem_lock_leave();
         return false;
     }
+    cow_disarm_alloc_locked(ab);
     if (!is_image) away.take(ab, total);
     vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
@@ -3965,6 +3977,7 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
         return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY: the view stays */
     }
     vm_mapped_view_remove(ab, mark);
+    cow_disarm_alloc_locked(ab);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) { region_node *nxt = region_next(n); region_erase(n); n = nxt; }
     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
@@ -4548,6 +4561,11 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
                 return NULL;
             }
             goto commit_again;
+        }
+        if (n->r.type == 0x40000 /* MEM_MAPPED */ && cow_ever_open()) {
+            cow_close_locked((uintptr_t)a, (uintptr_t)a + size);
+            n = region_find(a);
+            if (!n) { mem_lock_leave(); *err = 487; return NULL; }
         }
         if (type & MEM_RESET) { vm_reset(a, size); res = a; }
         else if (type & 0x01000000u /* MEM_RESET_UNDO */) {
@@ -6152,7 +6170,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         return refuse(0xC00000F2);   /* STATUS_INVALID_PARAMETER_4 */
     if (n->r.type == 0x40000 /* MEM_MAPPED */ && mapped_prot_exceeds(n->r.alloc_prot, prot))
         return refuse(0xC000004E);   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
-    if (rtype == MEM_IMAGE && cow_ever_open()) { cow_close_locked((uintptr_t)a, (uintptr_t)a + len); n = region_find(a); single_reg = n->r.base + n->r.size >= a + len; }
+    if ((rtype == MEM_IMAGE || rtype == 0x40000 /* MEM_MAPPED */) && cow_ever_open()) { cow_close_locked((uintptr_t)a, (uintptr_t)a + len); n = region_find(a); single_reg = n->r.base + n->r.size >= a + len; }
     DWORD old_prot = n->r.prot;   /* (written to the caller's pointer once mem_lock is dropped) */
     bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
     bool want_vp_trace = false;
