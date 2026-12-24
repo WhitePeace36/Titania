@@ -23,6 +23,7 @@
 #include "iphlpapi_shared.h"
 #include "util/proc_table.h"
 #include "util/dump_union.h"
+#include "util/nl_dump.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -2006,60 +2007,6 @@ static WINAPI DWORD tt_GetBestRoute(DWORD dst, DWORD src, FWDROW *row)
     return NO_ERROR_;
 }
 
-/* one netlink dump (RTM_GETROUTE / RTM_GETNEIGH), every message to fn; *msgs: in how many parts its rows came, *changed: the
- * kernel says that the list changed meanwhile */
-template <class F> static bool nl_dump_once(int type, int family, F fn, int *msgs, bool *changed)
-{
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return false;
-    struct { nlmsghdr h; rtmsg r; } req = {};
-    req.h.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg)); req.h.nlmsg_type = (unsigned short)type;
-    req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP; req.h.nlmsg_seq = 1;
-    req.r.rtm_family = (unsigned char)family;
-    sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
-    timeval tv = { 2, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    bool ok = sendto(fd, &req, req.h.nlmsg_len, 0, (sockaddr *)&sa, sizeof sa) >= 0, done = false;
-    std::vector<uint64_t> mem(32768 / 8); char *buf = (char *)mem.data();   /* aligned for nlmsghdr */
-    while (ok && !done) {
-        ssize_t n = recv(fd, buf, 32768, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = false; break; }
-        bool rows = false;
-        for (nlmsghdr *h = (nlmsghdr *)buf; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
-            if (h->nlmsg_flags & NLM_F_DUMP_INTR) *changed = true;
-            if (h->nlmsg_type == NLMSG_DONE) { done = true; break; }
-            if (h->nlmsg_type == NLMSG_ERROR) { ok = false; break; }
-            rows = true;
-            fn(h);
-        }
-        *msgs += rows;
-    }
-    close(fd);
-    return ok;
-}
-/* The whole list, rows put into its vector by fn: again when the kernel says that it changed while it was read, and
- * (neighbours: no such sign) when it came in several parts, until two readings have the
- * same rows. The rows of all readings are united: a list that never holds still misses nothing that was there all the time */
-template <class T, class K, class F> static void nl_dump(int type, int family, std::vector<T> &out, K key, F fn)
-{
-    std::set<std::string> seen, last, now;
-    std::vector<T> rows;
-    for (int i = 0; i < 6; i++) {
-        int msgs = 0; bool changed = false;
-        rows.clear();
-        bool ok = nl_dump_once(type, family, [&](nlmsghdr *h) { fn(h, rows); }, &msgs, &changed);
-        bool by_key = type == RTM_GETROUTE && family == AF_INET;   /* (the kernel finds its place by the address: nothing is missed) */
-        if (!i && (!ok || by_key || (!changed && msgs <= 1))) { out.swap(rows); return; }
-        now.clear();
-        for (const T &r : rows) {
-            std::string k = key(r);
-            if (seen.insert(k).second) out.push_back(r);
-            now.insert(std::move(k));
-        }
-        if (!ok || (!changed && (msgs <= 1 || now == last))) return;
-        last.swap(now);
-    }
-}
 template <class T> static DWORD mib_table(const std::vector<T> &rows, void **out)
 {
     char *t = (char *)calloc(1, 8 + rows.size() * sizeof(T));
@@ -2074,14 +2021,15 @@ template <class T> static DWORD mib_table(const std::vector<T> &rows, void **out
 static bool family_arg(ULONG f) { return f == 0 || f == AF_INET || f == WS_AF_INET6; }
 std::vector<route_row> tt_net::list_routes(int fam)
 {
-    std::vector<route_row> out;
+    struct kernel_route : route_row { uint16_t table, tos; };
+    static_assert(sizeof(kernel_route) == 52, "no padding: the bytes are the key");
+    std::vector<kernel_route> all;
     int alen = fam == AF_INET ? 4 : 16;
-    nl_dump(RTM_GETROUTE, fam, out, [](const route_row &r) { return std::string((const char *)&r, sizeof r); }, [&](nlmsghdr *h, std::vector<route_row> &rows) {
+    tt_nl_dump(RTM_GETROUTE, fam, all, [](const kernel_route &r) { return std::string((const char *)&r, sizeof r); }, [&](nlmsghdr *h, std::vector<kernel_route> &rows) {
         if (h->nlmsg_type != RTM_NEWROUTE) return;
         rtmsg *r = (rtmsg *)NLMSG_DATA(h);
-        if (r->rtm_table != RT_TABLE_MAIN && r->rtm_table != RT_TABLE_LOCAL) return;
-        if (r->rtm_type != RTN_UNICAST && r->rtm_type != RTN_LOCAL && r->rtm_type != RTN_BROADCAST && r->rtm_type != RTN_MULTICAST) return;
-        route_row rr = {};
+        kernel_route rr = {};
+        rr.table = r->rtm_table; rr.tos = r->rtm_tos;
         rr.fam = fam;
         rr.dst_len = r->rtm_dst_len;
         rr.type = r->rtm_type;
@@ -2096,6 +2044,9 @@ std::vector<route_row> tt_net::list_routes(int fam)
         }
         rows.push_back(rr);
     });
+    std::vector<route_row> out;
+    for (const kernel_route &r : all)
+        if ((r.table == RT_TABLE_MAIN || r.table == RT_TABLE_LOCAL) && (r.type == RTN_UNICAST || r.type == RTN_LOCAL || r.type == RTN_BROADCAST || r.type == RTN_MULTICAST)) out.push_back(r);
     return out;
 }
 static void fill_fwdrow2(IPFORWARD_ROW2 *w, const ifc &i, const route_row &rr)
@@ -2199,13 +2150,14 @@ static_assert(sizeof(NETROW2) == 88 && alignof(NETROW2) == 8 && offsetof(NETROW2
 /* noarp: also those without address resolution (multicast) or state, which /proc/net/arp leaves out */
 static std::vector<neigh_row> kernel_neighbors(int fam, bool noarp)
 {
-    std::vector<neigh_row> out;
+    struct kernel_neigh : neigh_row { bool arp; };
+    std::vector<kernel_neigh> all;
     int alen = fam == AF_INET ? 4 : 16;
-    nl_dump(RTM_GETNEIGH, fam, out, [](const neigh_row &r) { return std::string((const char *)&r.ifindex, sizeof r.ifindex).append((const char *)r.addr, 16); }, [&](nlmsghdr *h, std::vector<neigh_row> &rows) {
+    tt_nl_dump(RTM_GETNEIGH, fam, all, [](const kernel_neigh &r) { return std::string((const char *)&r.ifindex, sizeof r.ifindex).append((const char *)r.addr, 16); }, [&](nlmsghdr *h, std::vector<kernel_neigh> &rows) {
         if (h->nlmsg_type != RTM_NEWNEIGH || h->nlmsg_len < NLMSG_LENGTH(sizeof(ndmsg))) return;
         ndmsg *nd = (ndmsg *)NLMSG_DATA(h);
         if (nd->ndm_ifindex <= 0) return;
-        neigh_row nr = {};
+        kernel_neigh nr = {};
         nr.fam = fam;
         nr.ifindex = (unsigned)nd->ndm_ifindex;
         int len = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof *nd));
@@ -2219,8 +2171,11 @@ static std::vector<neigh_row> kernel_neighbors(int fam, bool noarp)
         unsigned st = nd->ndm_state;   /* NlnsUnreachable 0, Incomplete 1, Probe 2, Delay 3, Stale 4, Reachable 5, Permanent 6 */
         nr.state = (st & NUD_PERMANENT) || (st & NUD_NOARP) ? 6 : (st & NUD_REACHABLE) ? 5 : (st & NUD_STALE) ? 4 : (st & NUD_DELAY) ? 3 : (st & NUD_PROBE) ? 2 : (st & NUD_INCOMPLETE) ? 1 : 0;
         nr.is_router = (nd->ndm_flags & NTF_ROUTER) != 0;
-        if (noarp || (st & ~(unsigned)NUD_NOARP)) rows.push_back(nr);
+        nr.arp = st & ~(unsigned)NUD_NOARP;
+        rows.push_back(nr);
     });
+    std::vector<neigh_row> out;
+    for (const kernel_neigh &r : all) if (noarp || r.arp) out.push_back(r);
     return out;
 }
 std::vector<neigh_row> tt_net::list_neighbors(int fam)

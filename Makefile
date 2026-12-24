@@ -720,10 +720,12 @@ $(BUILD)/tests/dump_union: tests/dump_union_unix.cpp src/util/dump_union.h | $(B
 	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $<
 $(BUILD)/tests/proc_table: tests/proc_table_unix.cpp src/util/proc_table.h | $(BUILD)/tests
 	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $<
+$(BUILD)/tests/nl_dump: tests/nl_dump_unix.cpp src/util/nl_dump.h | $(BUILD)/tests
+	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $<
 # the PE checksum of src/util/pe_view.h against the loop it replaced, in a host program
 $(BUILD)/tests/pe_checksum: tests/pe_checksum_unix.cpp src/util/pe_view.h | $(BUILD)/tests
 	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $<
-$(BUILD)/tests/test_live_lists_1440.exe: | $(BUILD)/tests/task_children $(BUILD)/tests/dump_union $(BUILD)/tests/proc_table
+$(BUILD)/tests/test_live_lists_1440.exe: | $(BUILD)/tests/task_children $(BUILD)/tests/dump_union $(BUILD)/tests/proc_table $(BUILD)/tests/nl_dump
 $(BUILD)/tests/test_start_files_1440.exe: | $(BUILD)/tests/pe_checksum
 # DllMain, a TLS callback, the entry point and main clear the main thread's stack (64 MB, its header says)
 $(BUILD)/tests/main_stack_dll.dll: tests/test_main_stack_1440.c tests/stack_wipe.h | $(BUILD)/tests
