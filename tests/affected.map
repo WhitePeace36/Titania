@@ -10626,6 +10626,9 @@ src/proclist.cpp               ^test_jobs_1440 (codes|top)\b
 src/util/exit_code.h           ^test_jobs_1440 (codes|top)\b
 src/util/runtime_exe.h         ^test_jobs_1440 update\b
 src/uri_handler.cpp            ^test_jobs_1440 update\b
+src/xinput.cpp                 ^test_xinput_batch_1440\b
+tests/test_xinput_batch_1440.c ^test_xinput_batch_1440\b
+tests/fake_xinput_batch_1440.py ^test_xinput_batch_1440\b
 src/xinput.cpp               ^test_pads_1440\b
 tests/test_pads_1440.c       ^test_pads_1440\b
 tests/fake_controllers.py    ^test_pads_1440\b
