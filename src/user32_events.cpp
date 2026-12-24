@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "user_focus.h"
 #include "portal.h"
+#include "util/win_id.h"
 
 /* ------------------------------------------------------------------ DefWindowProc */
 
@@ -972,8 +973,8 @@ static void cbt_focus_note(void *h)
 static tt_window *alive(tt_window *w) { return w && !__atomic_load_n(&w->destroyed, __ATOMIC_SEQ_CST) ? w : NULL; }
 /* The messages of a change of the active window that the compositor made: sent, as on Windows, so on the thread of the
  * window (the compositor's thread never waits for a window procedure). Order: win-26100-q1440/run24/p51_diff_381.txt,
- * capture.active_window. */
-enum : uint8_t { APP_NONE, APP_WINDOW /* another thread of the program */, APP_THREAD /* every visible top-level window of the thread */ };   /* who gets WM_ACTIVATEAPP */
+ * capture.active_window; run25/p54_sweep389_win26100_x64.tsv, focus.* */
+enum : uint8_t { APP_NONE, APP_WINDOW /* another thread of the program */, APP_THREAD /* every top-level window of the thread, hidden ones too */ };   /* who gets WM_ACTIVATEAPP */
 struct activation {
     HWND hwnd;                 /* becomes active (on) or stops being it */
     HWND other;                /* the one before or after it, of the same thread */
@@ -995,10 +996,10 @@ static void activation_run(void *p)
         if (a.app == APP_THREAD) {
             tt::ScopedLock l(win_lock);
             FOR_WINDOWS(w)
-                if (w->visible && !w->destroyed && !w->message_only && w->thread == tt_current() && !tt_is_child(w)) to.push_back({ w->zorder, w->hwnd });
+                if (!w->destroyed && !w->message_only && w->thread == tt_current() && !tt_is_child(w)) to.push_back({ w->zorder, w->hwnd });
             std::sort(to.begin(), to.end());
         } else if (a.app) to.push_back({ 0, a.hwnd });
-        for (auto &t : to) tell(t.second, WM_ACTIVATEAPP, a.on, (LPARAM)a.other_tid);
+        for (auto &t : to) tell(t.second, WM_ACTIVATEAPP, a.on, (LPARAM)tt_win_id(a.other_tid));
     };
     if (a.on) app();
     if (a.activate) {
@@ -1093,7 +1094,15 @@ static void focus_event(tt_window *w, bool focused)
             bool same = ptid && ptid == tid, same_q = ptid && tid && same_input_queue(ptid, tid);
             HWND of = f && f->hwnd != keep ? f->hwnd : NULL;
             uint8_t app = same_q ? APP_NONE : pw ? APP_WINDOW : APP_THREAD;
-            if (pw) post_activation(pw->thread, { pw->hwnd, same ? w->hwnd : NULL, same ? NULL : of, NULL, keep, tid, pw->minimized ? 0x10000u : 0u, false, app, true });
+            /* a capture in another input queue would go on taking the mouse from the new window */
+            HWND cap = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+            tt_window *cw = pw && !same_q ? tt_window_get(cap) : NULL;
+            if (cw && cw->thread && !same_input_queue((DWORD)cw->thread->tid, tid) &&
+                __atomic_compare_exchange_n(&capture_hwnd, &cap, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, cw);
+                queue_post(cw->thread, cw->hwnd, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+            }
+            if (pw) post_activation(pw->thread, { pw->hwnd, same ? w->hwnd : NULL, same ? NULL : of, NULL, same ? keep : NULL, tid, pw->minimized ? 0x10000u : 0u, false, app, true });
             post_activation(w->thread, { w->hwnd, same ? prev_act : NULL, same || !pw ? of : NULL, back ? NULL : keep, keep, ptid,
                                          w->minimized && !w->restore_on_focus ? 0x10001u : 1u /* HIWORD: fMinimized */, true, app, true });
         }
@@ -1107,24 +1116,7 @@ static void focus_event(tt_window *w, bool focused)
         keys_lost(alive(w), true);
         HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         bool was = act == w->hwnd;
-        /* any window's capture ends with the program's activation (bug: only w's; a popup stayed open and took the next click) */
-        HWND cur_c = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
-        tt_window *cw = cur_c ? tt_window_get(cur_c) : nullptr;
-        if (cw && (was || !act || cw == w || is_descendant(cw, w->hwnd))) tt_post_thread_call(cw->thread, capture_lost_run, cur_c);
-        HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-        tt_window *fw = cur_f ? tt_window_get(cur_f) : nullptr;
-        bool focus_in_w = fw && (fw == w || is_descendant(fw, w->hwnd));
-        if (focus_in_w) {
-            HWND exp_f = cur_f;
-            __atomic_compare_exchange_n(&focus_hwnd, &exp_f, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        }
-        /* nothing for a window the program deactivated itself (bug: the messages came again), but for one that is minimized its
-         * WM_ACTIVATE, as before (tests/wlhints.c; what Windows sends then is not recorded: windows-questions-25.md) */
-        bool min = w->minimized;
-        if (was || focus_in_w || min)
-            post_activation(w->thread, { w->hwnd, NULL, focus_in_w && alive(fw) ? cur_f : NULL, NULL, NULL, 0, min ? 0x10000u : 0u /* HIWORD: fMinimized */,
-                                         false, was ? APP_THREAD : APP_NONE, was || min });
-        if (min && alive(w)) w->restore_on_focus = true;   /* it had the focus minimized: the next focus is the user's */
+        /* the state first, then the messages: a program that asks for the foreground window in one must not find its own */
         clear_q_active(w, w->hwnd);
         HWND exp_a = w->hwnd;
         if (__atomic_compare_exchange_n(&active_hwnd, &exp_a, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || !exp_a) {   /* no active window (left): also when the program gave it up before */
@@ -1136,6 +1128,24 @@ static void focus_event(tt_window *w, bool focused)
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
         }
+        HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *fw = cur_f ? tt_window_get(cur_f) : nullptr;
+        bool focus_in_w = fw && (fw == w || is_descendant(fw, w->hwnd));
+        if (focus_in_w) {
+            HWND exp_f = cur_f;
+            __atomic_compare_exchange_n(&focus_hwnd, &exp_f, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
+        /* any window's capture ends with the program's activation (bug: only w's; a popup stayed open and took the next click) */
+        HWND cur_c = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *cw = cur_c ? tt_window_get(cur_c) : nullptr;
+        if (cw && (was || !act || cw == w || is_descendant(cw, w->hwnd))) tt_post_thread_call(cw->thread, capture_lost_run, cur_c);
+        /* nothing for a window the program deactivated itself (bug: the messages came again), but for one that is minimized its
+         * WM_ACTIVATE, as before (tests/wlhints.c; Windows sends none, focus.own_SW_MINIMIZE.then_another_program: row FOA-3) */
+        bool min = w->minimized;
+        if (was || focus_in_w || min)
+            post_activation(w->thread, { w->hwnd, NULL, focus_in_w && alive(fw) ? cur_f : NULL, NULL, NULL, 0, min ? 0x10000u : 0u /* HIWORD: fMinimized */,
+                                         false, was ? APP_THREAD : APP_NONE, was || min });
+        if (min && alive(w)) w->restore_on_focus = true;   /* it had the focus minimized: the next focus is the user's */
         /* an embedded child of another process under it loses the focus and the capture (it is told) */
         if (HWND gone = tt_xembed_activate(w->hwnd, false)) {
             HWND exp_g = gone;
@@ -1190,7 +1200,7 @@ bool tt_user_on_focus_unasked(tt_window *w)
 {
     tt_window *a = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE));
     if (!a || a == w || !alive(a) || !a->visible || a->minimized) return false;
-    raw_focus(a, true);
+    raw_focus(w, true);   /* w has the compositor's keyboard, also when a ends (bug: no raw input after a splash) */
     return true;
 }
 void tt_user_on_focus(tt_window *w, bool focused)

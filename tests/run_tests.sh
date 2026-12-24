@@ -2129,8 +2129,10 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
         done
         run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
-        run "test_activation_1440 layer on KWin (WND-10: windows shown without activation leave the full-screen program the keyboard; a click activates one)" "ACTIVATION layer OK" \
+        run "test_activation_1440 layer on KWin (WND-10: windows a full-screen program shows without activation leave it the keyboard; one it activates; menus)" "ACTIVATION layer OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe layer
+        run "test_activation_1440 program on KWin (WND-10: the same for windows of another program; a click activates one)" "ACTIVATION program OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe program
         if have_dbus; then
             run "tray_activation_517 on KWin (ProvideXdgActivationToken + zwlr_layer_shell_v1 positioned tray popup + SetWindowPos + Activate restore)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- \
                 sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517wl-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe wayland; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"

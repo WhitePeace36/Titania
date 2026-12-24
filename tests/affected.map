@@ -10774,8 +10774,8 @@ tests/test_uring_1440.c        ^test_uring_1440\b
 src/user32_events.cpp          ^test_activation_1440\b
 src/user32_geom.cpp            ^test_activation_1440\b
 src/user32_window.cpp          ^test_activation_1440\b
-src/user32_misc.cpp            ^test_activation_1440 layer\b
-src/wayland_input.cpp          ^test_activation_1440 (seat|layer)\b
-src/wayland_popup.cpp          ^test_activation_1440 (seat|layer)\b
-src/wayland_surface.cpp        ^test_activation_1440 (seat|layer)\b
+src/user32_misc.cpp            ^test_activation_1440 (layer|program)\b
+src/wayland_input.cpp          ^test_activation_1440 (seat|layer|program)\b
+src/wayland_popup.cpp          ^test_activation_1440 (seat|layer|program)\b
+src/wayland_surface.cpp        ^test_activation_1440 (seat|layer|program)\b
 tests/test_activation_1440.c   ^test_activation_1440\b

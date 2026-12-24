@@ -957,7 +957,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     tt_window *win = (!back && ww) ? ww->win : NULL;
     tt_wl_unlock();
     clip_set_pending(serial);   /* a selection set without the focus */
-    if (lost_win) tt_user_on_focus(lost_win, false);
+    if (lost_win) { if (win) tt_user_on_keys_lost(lost_win, true); else tt_user_on_focus(lost_win, false); }
     if (lost_prev) update_inhibit(lost_prev);
     update_inhibit(ww);
     if (left) tt_user_on_keys_lost(left, true);

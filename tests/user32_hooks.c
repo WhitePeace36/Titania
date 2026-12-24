@@ -74,10 +74,11 @@ static LRESULT CALLBACK cbt_proc(int c, WPARAM w, LPARAM l)
     return CallNextHookEx(NULL, c, w, l);
 }
 
-static WPARAM got_wp; static int app_calls;
+static WPARAM got_wp; static int app_calls, kill_sent;
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_APP + 1) { app_calls++; got_wp = w; return 1234; }
+    if (m == WM_KILLFOCUS) kill_sent++;
     return DefWindowProcW(h, m, w, l);
 }
 static HWND win, child;
@@ -404,6 +405,7 @@ static void test_deferred(void)
 
     /* a focus-out from one of the program's threads (ShowWindow) does not overtake a key: the key would stick */
     hold_next(IN_KEY, 30, 1);
+    kill_sent = 0;
     CHECK(wlfocus(win, FALSE));
     let_go();
     CHECK(!(GetAsyncKeyState('A') & 0x8000));
@@ -413,7 +415,8 @@ static void test_deferred(void)
         if (m.message == WM_KILLFOCUS) kill++;
         if (m.message == WM_PAINT) DispatchMessageW(&m);
     }
-    CHECK(down == 1 && kill == 1);
+    /* sent inside the PeekMessage call, never returned by it: Windows 11 26100, p54_sweep389 (x64, x86), focus.PeekMessage_all.no_dispatch */
+    CHECK(down == 1 && kill_sent == 1 && kill == 0);
     CHECK(wlfocus(win, TRUE)); drain();
 
     /* raw input does not wait for the hook */

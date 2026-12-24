@@ -734,20 +734,21 @@ void tt_wl_set_passive(struct tt_wl_window *ww, bool passive)
     if (!ww->shown) { ww->passive = passive; ww->note_keys = false; if (passive) ww->passive_ns = mono_ns(); }
     tt_wl_unlock();
 }
-/* ww's window became the active one. A note may have the keyboard then: by the user's click, or when we have the right to ask for
- * it (a compositor may give it at once). Without that right it becomes a toplevel, and the compositor decides, as for any window. */
+/* ww's window became the active one. A note may have the keyboard then: by the user's click, or, for a tool window, when we have
+ * the right to ask for it (a compositor may give it at once). Else it becomes a toplevel: it may be the program's main window, which
+ * belongs in the task bar, and without that right the compositor decides, as for any window. */
 void tt_wl_note_activated(struct tt_wl_window *ww, bool click)
 {
     if (!ww || !ww->layer_note) return;
     tt_wl_lock();
     bool on = ww->layer_note && ww->is_layer && ww->layer_surf && ww->shown && !ww->note_keys;
-    bool keys = on && (click || focus_request(ww) || startup_activate(ww));
+    bool keys = on && (click || ((ww->win->exstyle & 0x08000080u /* NOACTIVATE, TOOLWINDOW */) && (focus_request(ww) || startup_activate(ww))));
     if (keys) {
         ww->note_keys = true;
         if (zwlr_layer_surface_v1_get_version(ww->layer_surf) >= ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION)
             zwlr_layer_surface_v1_set_keyboard_interactivity(ww->layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
         if (ww->configured) wl_surface_commit(ww->surface);
-    } else if (on) ww->passive = false;
+    } else if (on) { ww->passive = false; ww->want_focus = true; }   /* asked for when the toplevel is mapped */
     tt_wl_unlock();
     if (keys) flush();
     else if (on) { tt_wl_show(ww, false); tt_wl_show(ww, true); }
