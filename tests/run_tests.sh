@@ -710,7 +710,7 @@ par_group ""
 run "eventlog (RegisterEventSource/ReportEvent/OpenEventLog/ReadEventLog/ClearEventLog: the prefix store, A/W, another process, threads)" "EVENTLOG OK" env TITANIA_STRICT=1 ../titania eventlog.exe
 run "etw (ETW providers, real sessions/controllers/consumers via advapi32+sechost, EventAccess, tdh.dll, ntdll Etw*)" "ETW OK" env TITANIA_STRICT=1 ../titania etw.exe
 run "debugapi (the debugger API: DEBUG_PROCESS, attach/detach, events, first/second chance, initial breakpoint, thread contexts, single step, hardware breakpoints, kill-on-exit, debug port queries, MiniDumpWriteDump of another process)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=rest
-run "debugapi attach (DebugActiveProcess, detach, kill-on-exit on and off, a reply later while suspended)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=test_attach,kill_on_exit,keep_on_exit,test_reply_later_suspended
+run "debugapi attach (DebugActiveProcess, detach, attach again, kill-on-exit on and off, a reply later while suspended)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=test_attach,kill_on_exit,keep_on_exit,test_reply_later_suspended,test_reattach
 run "debugapi loader lock (attach to a process that holds its loader lock, that denies rights, whose breakin fails)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=test_attach_loader_lock,test_low_attach,test_breakin_fails
 run "debugapi hostile (a debuggee that works against its debugger; frozen threads; waits while single-stepping)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=test_hostile,test_freeze,test_wait_single_step
 # printing: only "Microsoft Print to PDF" (never the host's CUPS queues) and no portal (its save dialog: cancelled)
@@ -4631,6 +4631,9 @@ run "test_tokens_1440 create (NtCreateToken and NtCreateTokenEx without SeCreate
 run "test_tokens_1440 ace (AddAccessAllowedAce with damaged lists, as recorded)" "TOKENS ace OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe ace
 run "test_tokens_1440 sd (descriptors with damaged and unreadable parts, as recorded)" "TOKENS sd OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe sd
 run "test_tokens_1440 catalog (a missing catalog and a missing folder are both error 2)" "TOKENS catalog OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe catalog
+run "test_ww_answers_1440 changes (the trap flag and the instruction pointer a debugger sets at CREATE_PROCESS, the first DLL, the first breakpoint, a new thread and a string count; not at the end of a thread, and nothing at a first-chance exception that it does not handle)" "WW ANSWERS changes OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe changes"
+WSP=$PWD/$B/ww-sched-prefix; rm -rf "$WSP"; mkdir -p "$WSP/tasksched"   # the scheduler ends with this prefix's processes
+run "test_ww_answers_1440 scheduler (a program whose debugger set the trap flag at CREATE_PROCESS still starts the Task Scheduler)" "WW ANSWERS scheduler OK" env TITANIA_PREFIX="$WSP" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe scheduler "$WSP/tasksched"
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

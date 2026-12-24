@@ -2975,6 +2975,15 @@ void tt_main_stack_start(void)
     teb_set_stack(t, lo, (uint8_t *)lo + rsv - com, (uint8_t *)lo + rsv);
     t->init_sp = stack_entry_sp((uintptr_t)lo + rsv);
 }
+/* Created by a debugger: the events. true: the debugger changed the context the thread starts with (recorded q1440.change.*.at_CREATE_PROCESS,
+ * .at_first_LOAD_DLL) */
+static __attribute__((noinline, cold)) bool main_debug_start(tt_module *m, CONTEXT *start_ctx)
+{
+    extern bool tt_dbg_process_start(tt_module *m, CONTEXT *start_ctx);
+    if (!start_ctx->ContextFlags) initial_context_at(start_ctx, tt_current()->init_sp, tt_module_entry(m), tt_peb);
+    start_ctx->ContextFlags &= ~0x10u;   /* (the debug registers are the thread's own by then: written again they would go over the debugger's) */
+    return tt_dbg_process_start(m, start_ctx);
+}
 static void *win_main_thread(void *p)
 {
     (void)p;
@@ -3081,7 +3090,7 @@ static void *win_main_thread(void *p)
      * the thread goes on after the DLL initialisation, which then runs below its stack pointer. */
     alignas(16) static CONTEXT start_ctx;   /* (not on this stack: thread_start_at pushes below the new stack pointer) */
     const uintptr_t init_sp = t->init_sp;
-    bool ctx_set = false;
+    static bool ctx_set;
 #ifndef __x86_64__
     first_frames_build(t, (uintptr_t)t->stack_base);   /* (before the parent sees the stack pointer: it may write there) */
 #endif
@@ -3105,7 +3114,7 @@ static void *win_main_thread(void *p)
         tt_module *m = (tt_module *)p;
         /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,
          * before any DllMain or TLS callback runs (ntdll's LdrpDoDebuggerBreak) */
-        if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }
+        if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) ctx_set |= main_debug_start(m, &start_ctx);
         { extern void tt_vm_release_eos_page(void); tt_vm_release_eos_page(); }   /* release EOS syscall page after startup host mmaps, before guest entry */
         extern void tt_spawn_run_start_apcs(void);   /* early-bird APCs: after the DLL initialisation, before the entry point */
         tt_process_attach_all();
@@ -3140,7 +3149,7 @@ static void *win_main_thread(void *p)
     reset_win_fpu();
     int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))main_ep);
     void *entry_arg = tt_peb;
-    if (ctx_set) {   /* the parent changed the initial context */
+    if (ctx_set) {   /* the parent or the debugger changed the initial context */
         const CONTEXT *ic = &start_ctx;
 #ifdef __x86_64__
         bool moved = ic->Rip != (DWORD64)(uintptr_t)rtl_user_thread_start_addr() || ic->Rsp != init_sp;

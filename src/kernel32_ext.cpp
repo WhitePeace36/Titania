@@ -4485,7 +4485,7 @@ static void copy_context_fields(CONTEXT *d, const CONTEXT *s, DWORD f)
     if (f & 0x10) {
         d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7;
 #ifdef __x86_64__
-        d->DebugControl = s->DebugControl;
+        /* (not DebugControl: recorded q1440.copy.*, and GetThreadContext leaves the caller's) */
         d->LastBranchToRip = s->LastBranchToRip;
         d->LastBranchFromRip = s->LastBranchFromRip;
         d->LastExceptionToRip = s->LastExceptionToRip;
@@ -4596,13 +4596,7 @@ void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags)
 {
     if (!d || !s || (flags & CONTEXT_ARCH) != CONTEXT_ARCH || (s->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return;
     DWORD eff = flags & s->ContextFlags & (TT_64 ? 0x1Fu : 0x3Fu);
-#ifdef __x86_64__
-    const DWORD64 debug_control = d->DebugControl;
     copy_context_fields(d, s, eff);
-    d->DebugControl = debug_control;   /* GetThreadContext leaves the caller's (recorded; CopyContext: not asked yet) */
-#else
-    copy_context_fields(d, s, eff);
-#endif
 #ifdef __x86_64__
     /* Sync FltSave.MxCsr with CONTEXT::MxCsr (Win11 x64 Set/GetThreadContext) and zero FXSAVE Reserved4 (464..511). */
     if (eff & 8) {

@@ -32,8 +32,11 @@
  * with sigtrap: no ptrace, no privileges beyond perf_event_paranoid <= 2); a hit is EXCEPTION_SINGLE_STEP with Dr6.
  * Where the kernel refuses them the registers are kept and reported but never hit (logged once).
  *
- * Not done: DBG_REPLY_LATER for an attach's synthetic events; the context a debugger changes at an event other than
- * an exception (it is reported, changes are dropped); single-stepping into the runtime's own code (a step that
+ * A context changed at an event that is no exception: the debug registers count (send_event), and where it is recorded (q1440.change.*)
+ * the trap flag and the instruction pointer: at CREATE_PROCESS, the first LOAD_DLL (trap flag), CREATE_THREAD (start_taken), at the
+ * loader's breakpoint and a string (event_changed). Everything else changed there is dropped, and all of it at EXIT_THREAD.
+ *
+ * Not done: DBG_REPLY_LATER for an attach's synthetic events; single-stepping into the runtime's own code (a step that
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
@@ -70,7 +73,11 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 
 #ifndef __x86_64__
 extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
+extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *c, const uint8_t *ymmh);
+extern uintptr_t tt_raise_return_pc32;   /* seh32.cpp */
 #endif
+extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx);   /* seh.cpp, seh32.cpp */
+extern "C" WINAPI void tt_capture_context_self(CONTEXT *c) __attribute__((returns_twice));   /* (event_step goes back to where it was called) */
 
 /* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
 static inline __attribute__((always_inline)) bool dbg_touch_read_byte(const void *a)
@@ -109,6 +116,12 @@ static inline bool dbg_pseudo_handle(HANDLE h, bool include_process)
 }
 
 volatile int tt_dbg_on;
+__thread bool tt_dbg_ctx_given;   /* NtRaiseException: the event's debug registers are those of the program's CONTEXT, not the live ones */
+extern void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh);   /* ntdll_rtl_ext.cpp */
+/* x86: what is left of a Dr7 when the thread runs with it: no reserved and global bits; nothing armed: 100h (recorded q1440.own.*, .never.*) */
+#ifndef __x86_64__
+static inline uint32_t dr7_kept(uint32_t dr7) { return dr7 & 0x55u ? dr7 & ~0xFCAAu : 0x100u; }
+#endif
 DWORD tt_main_thread_id(void);   /* process.cpp */
 HANDLE tt_spawn_open(DWORD pid);   /* spawn.cpp */
 DWORD tt_spawn_pid(HANDLE h);
@@ -134,7 +147,7 @@ namespace {
 /* the port's records, the same in both runtimes */
 enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME };
 struct dbg_msg {
-    uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance; CONTINUE: code the status */
+    uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance, 2: no first chance of a trap of the processor (from a 32-bit program); CONTINUE: code the status */
     uint64_t a[8];                      /* per event (fill_* below) */
     uint32_t exc_code, exc_flags, exc_nparams, pad;
     uint64_t exc_rec, exc_addr, exc_info[15];
@@ -230,6 +243,7 @@ bool attach_answered = true;   /* the debugger was told that it has us */
 bool no_inherit;            /* DEBUG_ONLY_THIS_PROCESS: our children are not debugged with us */
 pthread_t port_thread;
 bool port_thread_set;
+bool detach_hold;             /* test hook (TitaniaDebugTest 9): after a detach the old port thread waits for the next port (2 s at most) */
 uint64_t port_stall_until;   /* test hook (TitaniaDebugTest 3): the port thread reads nothing until then (100 ns) */
 
 /* the event lock: 0 free, 1 held, 2 held with waiters (a futex mutex that the port thread releases for the event's
@@ -506,7 +520,8 @@ static bool is_ntdll_mod(const mod_info &i)
     const char *base = sl && (!sl2 || sl > sl2) ? sl + 1 : sl2 ? sl2 + 1 : s;
     return !strcasecmp(base, "ntdll.dll") || !strcasecmp(base, "ntdll");
 }
-void attach_events(void)
+/* false: detached, this port thread ends */
+bool attach_events(void)
 {
     /* the loader lock first (notify_dll's order: it holds it and takes the event lock), then the freeze: no thread is
      * stopped holding it (DllMain, TLS callbacks, LdrLockLoaderLock). Bug: frozen first, a thread stopped in a DllMain
@@ -614,18 +629,24 @@ void attach_events(void)
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);   /* the program's own events from now on */
     tt_unfreeze();
     ev_unlock();
-    if (got_detach) { detach(); return; }
+    if (got_detach) {
+        const uint32_t gen = __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE);
+        detach();
+        for (int i = 0; __builtin_expect(detach_hold, 0) && i < 20000 && __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE) == gen; i++) usleep(100);
+        return false;
+    }
     bool do_break = false;
     pthread_mutex_lock(&state_lock);
     attach_pending = 0;
     if (pending_breakin) { pending_breakin = 0; do_break = true; }
     pthread_mutex_unlock(&state_lock);
     if (ok && do_break) breakin();
+    return true;
 }
 void *port_main(void *arg)
 {
     pthread_setname_np(pthread_self(), "tt-dbgport");
-    if (arg) attach_events();
+    if (arg && !attach_events()) return NULL;   /* (port_fd can be the next debugger's by now: this thread would swallow the answers to its events) */
     for (;;) {
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
         if (fd < 0) return NULL;
@@ -639,6 +660,23 @@ void *port_main(void *arg)
     }
 }
 
+/* An exception's context waits for its turn: debug registers set meanwhile (at another thread's event) count, those it was captured with
+ * would go back over them. Dr6 stays, it tells the hit */
+void dr_refresh(tt_thread *t, CONTEXT *c)
+{
+    const auto dr6 = c->Dr6;
+    tt_dr_get(t, c);
+    if (dr6 && c->Dr7) c->Dr6 = dr6;
+}
+/* test hook (TitaniaDebugTest 7, 8): Dr0 set from outside right after an event, once */
+uintptr_t late_dr0;
+__attribute__((noinline, cold)) void late_set(tt_thread *t)
+{
+    alignas(16) CONTEXT d = {};
+    d.Dr0 = late_dr0; d.Dr7 = 1;
+    late_dr0 = 0;
+    tt_dr_set(t, &d);
+}
 /* An event from the calling thread: sent, then the thread waits for the debugger's answer. ctx: the thread's context
  * at the event (GetThreadContext shows it; SetThreadContext changes it). The status, or what goes without a
  * debugger. */
@@ -647,6 +685,7 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
     struct img_close { int fd; ~img_close() { if (fd >= 0) close(fd); } } img_owner = { img_fd };   /* (sent with every try) */
     tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
     uint32_t none = m->code == 1 ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_;
+    const bool raised = m->code == 1;
     if (self && __atomic_load_n(&self->dbg_hidden, __ATOMIC_ACQUIRE)) return none;   /* ThreadHideFromDebugger */
     if (port_thread_set && pthread_equal(pthread_self(), port_thread)) return none;   /* (not from the port thread itself) */
     /* a created process: nothing before its CREATE_PROCESS (the port arrives while its imports load; those DLLs are
@@ -676,7 +715,12 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
         if (fd < 0) { ev_unlock(); return none; }
         ev_wait w = {}; w.exc = m->code == 1;
-        if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, ctx, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
+        if (self && ctx) {
+            pthread_mutex_lock(&state_lock);
+            if (raised && (m->flags & 1) && !m->pad && (ctx->ContextFlags & 0x10u)) dr_refresh(self, ctx);
+            __atomic_store_n(&self->dbg_ctx, ctx, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&state_lock);
+        }
         tt_freeze_others(); w.frozen = w.locked = true;
         __atomic_store_n(&ev_current, &w, __ATOMIC_RELEASE);
         __atomic_add_fetch(&ev_serial, 1, __ATOMIC_ACQ_REL);
@@ -686,13 +730,20 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         if (sent) while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
         if (sent && delivered) *delivered = true;
         if (alarm_left) alarm(alarm_left);
-        if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, (CONTEXT *)NULL, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
-        if (w.status != DBG_REPLY_LATER_) {
-            /* the caller drops ctx, but not the debug registers a debugger set at an event that is no exception (recorded q1440.event.*; an
-             * exception goes on with its context, the loader's breakpoint without) */
-            if (m->code != 1 && ctx && (ctx->ContextFlags & 0x10u)) tt_dr_restore(ctx);
-            return w.status;
+        const bool later = w.status == DBG_REPLY_LATER_;
+        if (self && ctx) {
+            /* The debug registers of ctx become the thread's under the lock: a set from outside comes before (into ctx) or after, and stays:
+             * the flag goes where ctx is used again. DBG_EXCEPTION_NOT_HANDLED: tt_dbg_exception */
+            pthread_mutex_lock(&state_lock);
+            __atomic_store_n(&self->dbg_ctx, (CONTEXT *)NULL, __ATOMIC_RELEASE);
+            if ((ctx->ContextFlags & 0x10u) && !(raised && w.status == DBG_EXCEPTION_NOT_HANDLED_)) {
+                tt_dr_restore(ctx);
+                if (raised ? !later : later) ctx->ContextFlags &= ~0x10u;
+            }
+            pthread_mutex_unlock(&state_lock);
         }
+        if (__builtin_expect(late_dr0 != 0, 0)) late_set(self);
+        if (!later) return w.status;
         /* DBG_REPLY_LATER: the others went on and the lock is free; threads waiting with events of their own go first */
         if (__atomic_load_n(&ev_lock_word, __ATOMIC_ACQUIRE) == 2) {
             uint32_t s = __atomic_load_n(&ev_serial, __ATOMIC_ACQUIRE);
@@ -720,17 +771,54 @@ static void *ntdll_export(const char *name)
     }
     return tt_builtin_lookup("ntdll", name);
 }
+/* a single step of the calling thread, here: as the trap would come (the debugger, then the program's handlers), then it returns */
+__attribute__((noinline, cold)) void event_step(void)
+{
+    alignas(16) CONTEXT c = {};
+    volatile bool told = false;
+    tt_capture_context_self(&c);
+    if (told) return;
+    told = true;
+    siginfo_t si = {};
+    si.si_code = TRAP_TRACE;
+    tt_dr_trap(&c, &si);
+    EXCEPTION_RECORD rec = {};
+    rec.ExceptionCode = 0x80000004; rec.ExceptionAddress = (void *)get_pc(&c);
+    tt_dispatch_signal(&rec, &c);
+}
+/* The loader's breakpoint and a string: the trap flag a debugger set in c counts, on x86 the instruction pointer (it was pc), too (recorded
+ * q1440.change.*; x64: an access violation there that is not explained, so it is dropped as before). Not with a lock of the runtime held */
+void event_changed(CONTEXT *c, [[maybe_unused]] uintptr_t pc)
+{
+    if (tt_nosuspend) return;
+#ifndef __x86_64__
+    if (get_pc(c) != pc) tt_restore_context_self32(c, NULL);
+#endif
+    if (c->EFlags & 0x100u) event_step();
+}
+/* the start of a thread: what a debugger changed in c goes into the context the thread starts with; pc: it was that, 0: does not count */
+bool start_taken(CONTEXT *start, const CONTEXT *c, uintptr_t pc)
+{
+    const bool moved = pc && get_pc(c) != pc, step = c->EFlags & 0x100u;
+    if (moved) set_pc(start, get_pc(c));
+    if (step) start->EFlags |= 0x100u;
+    return moved || step;
+}
+const CONTEXT *loader_bp;   /* the context of the loader's breakpoint, while it is reported */
 /* the initial breakpoint and a break-in's: an int3 in DbgBreakPoint as the debugger sees it; nothing happens either
  * way (LdrpDoDebuggerBreak and DbgUiRemoteBreakin catch it) */
 void report_breakpoint(bool initial = false)
 {
     alignas(16) CONTEXT c;
     capture(&c);
+    if (initial) __atomic_store_n(&loader_bp, &c, __ATOMIC_RELEASE);
     uintptr_t bp = (uintptr_t)ntdll_export(initial ? "DbgUserBreakPoint" : "DbgBreakPoint");
     EXCEPTION_RECORD rec = {};
     rec.ExceptionCode = 0x80000003; rec.ExceptionAddress = (void *)bp; rec.NumberParameters = 1;
     set_pc(&c, bp + 1);
-    tt_dbg_exception(&rec, &c, true, false);
+    const bool go_on = tt_dbg_exception(&rec, &c, true, false);
+    if (initial) __atomic_store_n(&loader_bp, (const CONTEXT *)NULL, __ATOMIC_RELEASE);
+    if (initial && go_on) event_changed(&c, bp + 1);
 }
 /* the break-in thread; 0 or a Win32 error. Also from the port's and the broker's threads, which have no TEB: the
  * thread start that writes no last error (bug: CreateThread's failure wrote it through the TEB and crashed us,
@@ -826,9 +914,16 @@ void tt_dbg_ods_swap(const void *&a, const void *&w)
 }
 bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3)
 {
+    const bool given = tt_dbg_ctx_given;
+    tt_dbg_ctx_given = false;
     if (!tt_dbg_on) return false;
     dbg_msg m = {};
     m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 1; m.flags = first ? 1 : 0;   /* EXCEPTION_DEBUG_EVENT */
+    m.pad = given;   /* (for send_event, and with bit 1 of flags for wait_dbg_obj: no trap of the processor) */
+#if !TT_64
+    /* (a trap of the processor always has 10h, tt_dr_trap; the address: RaiseException. A second chance: not recorded, the code stays) */
+    if (!first || !(ctx->ContextFlags & 0x10u) || rec->ExceptionAddress == (void *)__atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE)) m.flags |= 2;
+#endif
     /* a program's own DBG_PRINTEXCEPTION_C/_WIDE_C is an OUTPUT_DEBUG_STRING_EVENT, as Windows makes of them */
     if (first && rec->ExceptionCode == 0x40010006u && rec->NumberParameters >= 2) {
         if (ods_skip_a && rec->ExceptionInformation[1] == (ULONG_PTR)ods_skip_a) { ods_skip_a = nullptr; return false; }
@@ -852,10 +947,26 @@ bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3
     }
     if (int3) set_pc(ctx, get_pc(ctx) + 1);   /* the debugger sees the instruction after the int3, as on Windows */
     uint64_t expected_pc = int3 ? get_pc(ctx) : 0;
+    /* RaiseException with a code of the program (customer bit: never a fault) and DBG_EXCEPTION_NOT_HANDLED: the handlers get the context of the
+     * exception, whatever the debugger set (recorded q1440.event.*, .change.*.at_first_chance_exception; a fault: not recorded) */
+    const bool own = first && (rec->ExceptionCode & 0x20000000u);
+    alignas(16) CONTEXT was;
+    alignas(16) uint8_t ymmh[256];
+    NTSTATUS xst = 0;
+    const uint8_t *y = NULL;
+    if (own) { was = *ctx; y = tt_xstate_ymm_in(ctx, ymmh, &xst); }
     uint32_t st = send_event(&m, ctx);
     if (m.code == 8) return st != DBG_EXCEPTION_NOT_HANDLED_;
     if (st == DBG_CONTINUE_ || st == DBG_EXCEPTION_HANDLED_) return true;
     if (int3 && get_pc(ctx) == expected_pc) set_pc(ctx, expected_pc - 1);
+    if (!own) return false;
+    [[maybe_unused]] const bool step = ctx->EFlags & ~was.EFlags & 0x100u;
+    *ctx = was;
+    if (y) tt_xstate_ymm_set(ctx, y);
+    if (!given && (ctx->ContextFlags & 0x10u) && tt_thread_has_teb()) dr_refresh(tt_current(), ctx);
+#ifndef __x86_64__
+    if (step) event_step();   /* (at KiUserExceptionDispatcher, which starts without the flag on x64 only; recorded) */
+#endif
     return false;
 }
 void tt_dbg_thread_start(tt_thread *t)
@@ -865,10 +976,16 @@ void tt_dbg_thread_start(tt_thread *t)
     m.op = DBGM_EVENT; m.tid = (DWORD)t->tid; m.code = 2;   /* CREATE_THREAD_DEBUG_EVENT */
     void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
     m.a[1] = (uint64_t)(uintptr_t)t->teb; m.a[2] = (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start);
-    alignas(16) CONTEXT c;
-    tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (only changed debug registers are taken) */
+    alignas(16) CONTEXT c, start;
+    tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it */
     c.ContextFlags &= ~0x10u;           /* (as capture()) */
+    start = c;
+    /* (SetThreadContext made the debug registers of a context set before the start the thread's own: written again at the start they would
+     * go over those set at this event; recorded q1440.change.write_A_watch.thread_created_suspended_and_context_set) */
+    if (t->init_ctx) t->init_ctx->ContextFlags &= ~0x10u;
     send_event(&m, &c);
+    if (!start_taken(t->init_ctx ? t->init_ctx : &start, &c, get_pc(&start)) || t->init_ctx) return;
+    if ((t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) *t->init_ctx = start;
 }
 void tt_dbg_thread_exit(tt_thread *t, DWORD code)
 {
@@ -961,6 +1078,7 @@ bool tt_dbg_output(const char *a, const WCHAR *w)
     m.a[0] = (uint64_t)(uintptr_t)a; m.a[1] = strlen(a) + 1;
     if (w) { m.a[2] = (uint64_t)(uintptr_t)w; size_t n = 0; while (w[n]) n++; m.a[3] = n + 1; }
     alignas(16) CONTEXT c; capture(&c);
+    const uintptr_t pc = get_pc(&c);
     ods_skip_a = ods_skip_w = nullptr;
     bool sent = false;   /* (a hidden thread or no port: no debugger took it, the string is raised) */
     uint32_t st = send_event(&m, &c, -1, &sent);
@@ -971,11 +1089,13 @@ bool tt_dbg_output(const char *a, const WCHAR *w)
         else ods_skip_a = a;
         return false;
     }
+    event_changed(&c, pc);
     return true;
 }
-/* the start of a process created with DEBUG_PROCESS (before any DllMain): the port, then the events */
+/* the start of a process created with DEBUG_PROCESS (before any DllMain): the port, then the events. start_ctx: the context the thread
+ * starts with; true: the debugger changed it */
 extern "C" void tt_heap_apply_debug_flags(void);
-void tt_dbg_process_start(tt_module *main)
+bool tt_dbg_process_start(tt_module *main, CONTEXT *start_ctx)
 {
     /* the creator hands the port over right after CreateProcess; wait on port_gen==0 (not port_fd<0) against a
      * fixed CLOCK_MONOTONIC deadline so an early kill_on_exit=false detach or EINTR never stalls/kills us */
@@ -994,7 +1114,7 @@ void tt_dbg_process_start(tt_module *main)
         struct timespec ts = { 0, (long)rem_ns };
         tt_futex_wait(&port_gen, g, &ts);
     }
-    if (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&port_created, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&port_created, __ATOMIC_ACQUIRE)) return false;
     /* a process created by a debugger has the debug heap flags (FLG_HEAP_ENABLE_TAIL_CHECK | FREE_CHECK |
      * VALIDATE_PARAMETERS), as on Windows, unless _NO_DEBUG_HEAP=1 */
     char *nd = tt_env_get("_NO_DEBUG_HEAP");
@@ -1012,7 +1132,9 @@ void tt_dbg_process_start(tt_module *main)
     fill_process(&m, (DWORD)self->tid, (uint64_t)(uintptr_t)self->teb, (uint64_t)(uintptr_t)main->entry, &img);
     alignas(16) CONTEXT c, start; capture(&c);
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);
+    const uintptr_t pc = get_pc(&c);
     send_event(&m, &c, img);
+    bool changed = start_taken(start_ctx, &c, pc);
     /* After its breakpoint the loader goes on with the context of the thread's start: debug registers that a debugger set after the first DLL
      * (ntdll), at a later one or at the breakpoint, are gone (recorded q1440.event.at_first_breakpoint, q1440.change.write_A_watch) */
     capture(&start);
@@ -1020,12 +1142,14 @@ void tt_dbg_process_start(tt_module *main)
     for (const mod_info &i : modules_now(true)) {
         fill_dll(&m, i, (DWORD)self->tid);
         send_event(&m, &c, image_fd(i));   /* (the first one: the thread has not run since CREATE_PROCESS) */
+        if (first) changed |= start_taken(start_ctx, &c, 0);
         capture(&c);
         if (first) start = c;
         first = false;
     }
     report_breakpoint(true);
     tt_dr_restore(&start);
+    return changed;
 }
 bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
@@ -1033,7 +1157,6 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
     CONTEXT *d = __atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE);
     if (d) {
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
-        extern void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh);
         extern void tt_dr_sanitize(CONTEXT *c);
         DWORD f = c->ContextFlags;
         const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
@@ -1049,6 +1172,11 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
             d->ContextFlags = all | sf;
 #ifdef __x86_64__
             if (sf & 0x10u) tt_dr_sanitize(d);   /* read back at the event as Windows keeps them (recorded) */
+#else
+            if ((sf & 0x10u) && d == __atomic_load_n(&loader_bp, __ATOMIC_ACQUIRE)) {   /* (at any other event: as set; all 0: not recorded) */
+                d->Dr6 = 0;
+                if (d->Dr0 | d->Dr1 | d->Dr2 | d->Dr3 | d->Dr7) d->Dr7 = dr7_kept(d->Dr7);
+            }
 #endif
             if ((f & 0x40) && ymm && ymm->state) tt_xstate_ymm_set(d, ymm->h);
         }
@@ -1732,6 +1860,8 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 if (m.code == 3 && !t->wow64_mods_queued) {
                     t->wow64_mods_queued = true;
                     append_wow64_host_dll_events(t->pid, m.tid, t->attach_q);
+                } else if (m.code == 1 && m.exc_code == 0x80000004u && !m.pad && !(m.flags & 2)) {
+                    m.exc_code = 0x4000001Eu;   /* STATUS_WX86_SINGLE_STEP: trap flag and breakpoints (recorded q1440.wow.*), not what the program raises */
                 } else if (m.code == 1 && m.exc_code == 0x80000003u && (m.flags & 1) &&
                            !t->is_attach && !t->wow64_init_bp_done) {
                     t->wow64_init_bp_done = true;
@@ -1740,6 +1870,7 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                     q.m.exc_code = 0x4000001Fu;   /* STATUS_WX86_BREAKPOINT */
                     q.fd = -1;
                     t->attach_q.push_back(q);
+                    m.exc_addr = (uint64_t)(uintptr_t)ntdll_export("DbgBreakPoint");   /* the first one is the 64-bit ntdll's (at the base its LOAD_DLL told) */
                 }
             }
 #endif
@@ -2796,19 +2927,19 @@ static bool fs_place_free(tt_thread *t)   /* one, for the program's breakpoint. 
     (void)t;
     return false;
 }
+#ifdef __x86_64__
 /* What Windows keeps of the debug registers of a SetThreadContext: no address above the program's, no reserved Dr7 bits (10..15
  * incl. GD=0x2000), no global enable bits (1, 3, 5, 7). x64, recorded on 26100: Dr6 is not taken over, and with nothing left in Dr7
- * all of them are 0; bits 8 and 9 (300h) count as something. (x86, the WOW64 context: the addresses stay.) */
+ * all of them are 0; bits 8 and 9 (300h) count as something. (x86, the WOW64 context: tt_dr_ran.) */
 static void dr_sanitize(uint64_t dr[4], uint32_t *dr6, uint32_t *dr7)
 {
     const uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
     *dr7 &= ~0xFCAAu;
-    const bool armed = *dr7 & (TT_64 ? 0x355u : 0x55u);
-    *dr6 &= TT_64 || !armed ? 0 : 0xF00Fu;
+    const bool armed = *dr7 & 0x355u;
+    *dr6 = 0;
     if (!armed) *dr7 = 0;
-    for (int i = 0; i < 4; i++) if (dr[i] > max_user || (TT_64 && !armed)) dr[i] = 0;
+    for (int i = 0; i < 4; i++) if (dr[i] > max_user || !armed) dr[i] = 0;
 }
-#ifdef __x86_64__
 void tt_dr_sanitize(CONTEXT *c)
 {
     uint64_t dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
@@ -2818,26 +2949,47 @@ void tt_dr_sanitize(CONTEXT *c)
 }
 #endif
 /* Bit 10 of the CPU's Dr7 is always set. Windows' x64 contexts (GetThreadContext, an exception's) show it once the thread has run with the
- * value, and both architectures Dr6 as FFFF0FF0; before that they say what was set (recorded). It is kept in tt_thread::dr7. */
+ * value, and both architectures Dr6 as FFFF0FF0; before that they say what was set (recorded). It is kept in tt_thread::dr7.
+ * x86: tt_thread has just what was set until the thread runs with it (tt_dr_ran); there DR7_RAN alone means set, with Dr7 = 0 */
 static constexpr uint32_t DR7_RAN = 0x400, DR6_NONE = 0xFFFF0FF0u;
 void tt_dr_ran(tt_thread *t)   /* t goes on */
 {
+#ifdef __x86_64__
     if (__atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE)) __atomic_or_fetch(&t->dr7, DR7_RAN, __ATOMIC_ACQ_REL);
+#else
+    uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
+    if (dr7 && __atomic_compare_exchange_n(&t->dr7, &dr7, dr7_kept(dr7), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))   /* (else: set again meanwhile) */
+        __atomic_store_n(&t->dr6, DR6_NONE, __ATOMIC_RELEASE);
+#endif
 }
-/* after tt_dr_get in a 32-bit process, for a 64-bit program's GetThreadContext */
-void tt_dr_show_ran(const tt_thread *t, CONTEXT *c)
+/* after tt_dr_get in a 32-bit process, for a 64-bit program's GetThreadContext (recorded q1440.wow.Wow64SetThreadContext.*) */
+void tt_dr_show_ran([[maybe_unused]] const tt_thread *t, [[maybe_unused]] CONTEXT *c)
 {
-    if ((c->ContextFlags & 0x10u) && (c->Dr7 & 0x55u)) c->Dr7 |= __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & DR7_RAN;
+#ifndef __x86_64__
+    const uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
+    if (!(c->ContextFlags & 0x10u) || !dr7) return;
+    c->Dr7 = dr7_kept(dr7);
+    if (__atomic_load_n(&t->dr6, __ATOMIC_RELAXED) == DR6_NONE) c->Dr7 |= DR7_RAN;
+    else c->Dr6 = 0;
+#endif
 }
 /* the debug registers of a context for thread t (set: Dr0-3/Dr7 become its breakpoints) */
 void tt_dr_set(tt_thread *t, const CONTEXT *c)
 {
     uint64_t dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
     uint32_t dr6 = (uint32_t)c->Dr6, dr7 = (uint32_t)c->Dr7;
+#ifdef __x86_64__
     dr_sanitize(dr, &dr6, &dr7);
+#else
+    if (!dr7 && (dr[0] | dr[1] | dr[2] | dr[3] | dr6)) dr7 = DR7_RAN;
+    const uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
+#endif
     tt::ScopedLock l(dr_lock);
     for (int i = 0; i < 4; i++) {
         bool on = (dr7 >> (2 * i)) & 1;
+#ifndef __x86_64__
+        if (dr[i] > max_user) on = false;   /* (shown, but nothing of the program's is there) */
+#endif
         unsigned rw = (dr7 >> (16 + 4 * i)) & 3, len = (dr7 >> (18 + 4 * i)) & 3;
         uint32_t old7 = __atomic_load_n(&t->dr7, __ATOMIC_RELAXED);
         bool was = (old7 >> (2 * i)) & 1;
@@ -2869,18 +3021,24 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
 void tt_dr_get(tt_thread *t, CONTEXT *c)
 {
     uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
+#ifdef __x86_64__
     if (!(dr7 & ~DR7_RAN)) dr7 = 0;   /* (0 set while tt_dr_ran added it) */
+#endif
     c->Dr0 = __atomic_load_n(&t->dr[0], __ATOMIC_RELAXED);
     c->Dr1 = __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED);
     c->Dr2 = __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED);
     c->Dr3 = __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED);
+#ifndef __x86_64__
+    c->Dr6 = __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
+    c->Dr7 = dr7 == DR7_RAN ? 0 : dr7;
+#else
     if (dr7) {   /* (dr_sanitize: 0 with nothing armed) */
         c->Dr6 = dr7 & DR7_RAN ? DR6_NONE : __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
-        c->Dr7 = TT_64 ? dr7 : dr7 & ~DR7_RAN;
+        c->Dr7 = dr7;
     } else {
         c->Dr6 = 0; c->Dr7 = 0;
     }
-#ifdef __x86_64__   /* (DebugControl stays the caller's: recorded) */
+    /* (DebugControl stays the caller's: recorded) */
     c->LastBranchToRip = 0;
     c->LastBranchFromRip = 0;
     c->LastExceptionToRip = 0;
@@ -2907,7 +3065,7 @@ void tt_dr_trap(CONTEXT *c, const void *siginfo)
     } else dr6 |= 0x4000;   /* BS */
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     /* Windows' kernel hands the debug registers to a context only while one is armed (DebugActive): a trap-flag step
-     * of a thread without breakpoints reports Dr6 0, no BS (oracle). GetThreadContext does not show the hit (recorded, q1440.hit.*) */
+     * of a thread without breakpoints reports Dr6 0, no BS (oracle; x86 once they were set: Dr7 100h, and BS). GetThreadContext does not show the hit (recorded, q1440.hit.*) */
     if (t) { tt_dr_get(t, c); if (c->Dr7) c->Dr6 = dr6; }
     else {
         c->Dr6 = dr6;
@@ -2943,7 +3101,8 @@ void tt_dr_restore(const CONTEXT *c)
  * 1 NEWCHILD for process a (a socket of ours as its port), 2 LOAD_DLL at base a with path s whose image is a FIFO made
  * there, 3 the port thread stops reading for a ms, 4 an exception (code a) claiming 0xFFFFFFFF parameters; 5 Dr0 = a, set
  * between an event's capture and its turn (another thread's event): is it still there after the event?, 6 the Dr7 that a set of 0
- * leaves when the thread goes on meanwhile (tt_dr_ran) */
+ * leaves when the thread goes on meanwhile (tt_dr_ran); 7 as 5 for an exception (code 80000003) that shows its debug registers,
+ * 8 the program's string with Dr0 = a set from outside right after its (first) event (late_set), 9 detach_hold */
 static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -2990,7 +3149,32 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
         tt_dr_get(tt_current(), &d);
         return d.Dr0 == a && (d.Dr7 & 1);
     }
-    case 6: __atomic_store_n(&tt_current()->dr7, DR7_RAN, __ATOMIC_RELEASE); return 1;
+    case 6:
+#ifdef __x86_64__
+        __atomic_store_n(&tt_current()->dr7, DR7_RAN, __ATOMIC_RELEASE);
+#else
+        tt_dr_ran(tt_current());
+#endif
+        return 1;
+    case 7: {
+        alignas(16) CONTEXT c, d = {}; capture(&c);
+        c.ContextFlags |= 0x10u;
+        EXCEPTION_RECORD rec = {};
+        rec.ExceptionCode = 0x80000003; rec.NumberParameters = 1;
+        d.Dr0 = a; d.Dr7 = 1;
+        tt_dr_set(tt_current(), &d);
+        if (tt_dbg_exception(&rec, &c, true, false) && (c.ContextFlags & 0x10u)) tt_dr_restore(&c);   /* (as the thread goes on) */
+        tt_dr_get(tt_current(), &d);
+        return d.Dr0 == a && (d.Dr7 & 1);
+    }
+    case 9: detach_hold = true; return 1;
+    case 8: {
+        alignas(16) CONTEXT d;
+        late_dr0 = a;
+        tt_dbg_output("late", NULL);
+        tt_dr_get(tt_current(), &d);
+        return d.Dr0 == a && (d.Dr7 & 1);
+    }
     }
     return -1;
 }

@@ -115,6 +115,38 @@ static int child_attach(void)
     while (WaitForSingleObject(go, 5) == WAIT_TIMEOUT) if (IsDebuggerPresent()) seen = 1;
     return seen | (IsDebuggerPresent() ? 0 : 2);
 }
+static volatile LONG reattach_up;
+static DWORD WINAPI reattach_thread(void *p) { (void)p; InterlockedIncrement(&reattach_up); Sleep(INFINITE); return 0; }
+static int child_reattach(int threads)
+{
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "dbgtest_reattach"), go = OpenEventA(SYNCHRONIZE, FALSE, "dbgtest_reattach_go");
+    if (!ready || !go || dbgtest(9, 0, NULL) != 1) return 100;
+    for (int i = 0; i < threads; i++) CloseHandle(CreateThread(NULL, 0, reattach_thread, NULL, 0, NULL));
+    while (reattach_up < threads) Sleep(1);
+    SetEvent(ready);
+    return WaitForSingleObject(go, 10000) == WAIT_OBJECT_0 ? 7 : 101;
+}
+static LONG CALLBACK step_veh(EXCEPTION_POINTERS *ep) { return ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
+/* the program raises the code of a single step itself, 0: and handles it, else (RaiseException, RtlRaiseException, NtRaiseException with a CONTEXT
+ * without the debug registers) it ends by the second chance */
+static int child_raisestep(int how)
+{
+    EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_SINGLE_STEP, .ExceptionAddress = (void *)child_raisestep };
+    if (how <= 1) {
+        if (!how) AddVectoredExceptionHandler(1, step_veh);
+        RaiseException(EXCEPTION_SINGLE_STEP, 0, 0, NULL);
+    } else if (how == 2) {
+        void (WINAPI *raise)(EXCEPTION_RECORD *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRaiseException");
+        raise(&rec);
+    } else {
+        LONG (WINAPI *raise)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtRaiseException");
+        CONTEXT c;
+        RtlCaptureContext(&c);
+        c.ContextFlags = CONTEXT_FULL;
+        raise(&rec, &c, TRUE);
+    }
+    return 6;
+}
 static int child_sleep(void) { Sleep(1500); return 7; }
 static int child_wideout(void)
 {
@@ -172,7 +204,14 @@ static int child_lowattach(DWORD target)
     }
     return 79;
 }
-static int child_drqueue(void) { return dbgtest(5, (ULONG_PTR)self_path, NULL) == 1 ? 6 : 1; }
+static int child_drqueue(void)
+{
+    if (dbgtest(5, (ULONG_PTR)self_path, NULL) != 1) return 1;
+    if (dbgtest(7, (ULONG_PTR)self_path + 8, NULL) != 1) return 2;    /* the same for an exception (row WWF-2) */
+    if (dbgtest(8, (ULONG_PTR)self_path + 16, NULL) != 1) return 3;   /* set from outside after the debugger let the thread go */
+    if (dbgtest(8, (ULONG_PTR)self_path + 24, NULL) != 1) return 4;   /* the same, and the debugger answers DBG_REPLY_LATER first */
+    return 6;
+}
 static int child_breakfail(void)
 {
     LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
@@ -758,7 +797,7 @@ static void test_cross(void)
     BOOL wow = FALSE;
     CHECK(IsWow64Process(pi.hProcess, &wow) && wow);
     DEBUG_EVENT ev;
-    int n = 0, bps = 0, ods = 0;
+    int n = 0, bps = 0, ods = 0, wx86_bps = 0, wx86_steps = 0;
     BOOL exited = FALSE, created = FALSE, k32 = FALSE;
     while (!exited && n++ < 400) {
         BOOL got = WaitForDebugEvent(&ev, 10000);
@@ -798,11 +837,27 @@ static void test_cross(void)
                 CHECK(th && Wow64GetThreadContext(th, &c));
                 CHECK(c.Eip == (DWORD)(ULONG_PTR)r->ExceptionAddress + 1 && (c.Eax & 0xFFFF) == 0x1111);
                 c.Eax = 0x2222;
+                c.ContextFlags |= WOW64_CONTEXT_DEBUG_REGISTERS;
+                c.Dr0 = (c.Esp - 4) & ~3u; c.Dr1 = c.Dr2 = c.Dr3 = c.Dr6 = 0; c.Dr7 = 0xD0001;   /* and a write watch where the next call puts its return address */
                 CHECK(Wow64SetThreadContext(th, &c));
                 if (th) CloseHandle(th);
             } else if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {
                 CHECK(k32);   /* the initial breakpoint: after the static imports */
-            } else if (r->ExceptionCode != EXCEPTION_SINGLE_STEP) status = DBG_EXCEPTION_NOT_HANDLED;
+                CHECK((ULONG_PTR)r->ExceptionAddress > 0xFFFFFFFFu);   /* in the 64-bit ntdll (p29_sweep282 q1440.wow.*) */
+            } else if (r->ExceptionCode == 0x4000001Fu || r->ExceptionCode == 0x4000001Eu) {
+                /* then the 32-bit ntdll's, where the trap flag is set: that step and the hit above are STATUS_WX86_SINGLE_STEP */
+                HANDLE th = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);
+                WOW64_CONTEXT c = { 0 };
+                c.ContextFlags = WOW64_CONTEXT_CONTROL | WOW64_CONTEXT_DEBUG_REGISTERS;
+                CHECK(th && Wow64GetThreadContext(th, &c));
+                CHECK((ULONG_PTR)r->ExceptionAddress <= 0xFFFFFFFFu && r->NumberParameters == (r->ExceptionCode == 0x4000001Fu));
+                CHECK(c.Eip == (DWORD)(ULONG_PTR)r->ExceptionAddress + (r->ExceptionCode == 0x4000001Fu));
+                CHECK(c.Dr6 == (r->ExceptionCode == 0x4000001Eu && wx86_steps ? 0xFFFF0FF1u : 0));
+                if (r->ExceptionCode == 0x4000001Fu) { wx86_bps++; c.ContextFlags = WOW64_CONTEXT_CONTROL; c.EFlags |= 0x100; }
+                else { wx86_steps++; c.Dr7 = 0; }
+                CHECK(Wow64SetThreadContext(th, &c));
+                if (th) CloseHandle(th);
+            } else status = DBG_EXCEPTION_NOT_HANDLED;
             break;
         }
         case OUTPUT_DEBUG_STRING_EVENT: {
@@ -820,6 +875,7 @@ static void test_cross(void)
         CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status));
     }
     CHECK(created && exited && bps == 2 && ods == 5);
+    CHECK(wx86_bps == 1 && wx86_steps == 2);
     CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
@@ -859,6 +915,34 @@ static DWORD debug_loop(PROCESS_INFORMATION *pi, ev_fn fn, void *ctx)
     }
     return code;
 }
+#ifdef _WIN64
+static DWORD raisestep_ev(DEBUG_EVENT *ev, void *p)
+{
+    int *seen = p;
+    if (ev->dwDebugEventCode != EXCEPTION_DEBUG_EVENT) return 0;
+    if (ev->u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) seen[ev->u.Exception.dwFirstChance ? 0 : 2]++;
+    if (ev->u.Exception.ExceptionRecord.ExceptionCode == 0x4000001Eu) seen[1]++;
+    return ev->u.Exception.ExceptionRecord.ExceptionCode == 0x4000001Fu ? DBG_CONTINUE : 0;
+}
+/* 80000004 that a 32-bit program raises itself keeps its code for a 64-bit debugger; only the processor's becomes 4000001E (rows DCR-2, DCS-1,
+ * not recorded). seen: 80000004 at the first chance, 4000001E, 80000004 at the second chance */
+static void test_cross_raised_step(void)
+{
+    for (int how = 0; how < 4; how++) {
+        PROCESS_INFORMATION pi;
+        int seen[3] = { 0 };
+        char child[32];
+        snprintf(child, sizeof child, "child raisestep %d", how);
+        CHECK(start_other(child, DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+        if (!pi.hProcess) return;
+        const DWORD code = debug_loop(&pi, raisestep_ev, seen);
+        CHECK(code == (how ? EXCEPTION_SINGLE_STEP : 6));
+        CHECK(seen[0] == 1 && seen[1] == 0 && seen[2] == !!how);
+        if (seen[0] != 1 || seen[1] || seen[2] != !!how) printf("raisestep %d: first chance %d, second %d, 4000001E %d, exit %lx\n", how, seen[0], seen[2], seen[1], code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+}
+#endif
 static BOOL is_ods(DEBUG_EVENT *ev, const char *want)
 {
     char buf[64] = { 0 };
@@ -997,6 +1081,34 @@ static void test_low_attach(void)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(lt); CloseHandle(rt); CloseHandle(pt);
 }
 
+/* Attach, detach before the first answer, attach again: the second attach goes on (row DCX-4: the port thread of the first one read the second one's
+ * port and swallowed its answer; no event any more, the program frozen). Two threads that read a port take turns and only the last answer counts,
+ * one for each thread of the program comes before it: with an even and an odd number of threads */
+static void test_reattach_with(const char *child)
+{
+    PROCESS_INFORMATION pi;
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach"), go = CreateEventA(NULL, TRUE, FALSE, "dbgtest_reattach_go");
+    CHECK(start_child(child, 0, &pi) != NULL);
+    if (!pi.hProcess) return;
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    CHECK(DebugActiveProcess(pi.dwProcessId) && DebugActiveProcessStop(pi.dwProcessId));
+    CHECK(DebugActiveProcess(pi.dwProcessId));
+    SetEvent(go);
+    DEBUG_EVENT ev;
+    DWORD code = 0;
+    while (!code && WaitForDebugEvent(&ev, 2000)) {
+        if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+        if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT && ev.dwProcessId == pi.dwProcessId) code = ev.u.ExitProcess.dwExitCode;
+        CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE));
+    }
+    CHECK(code == 7);
+    TerminateProcess(pi.hProcess, 1);   /* (when it hangs) */
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);   /* (the next child uses the same names) */
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
+}
+static void test_reattach(void) { test_reattach_with("child reattach 1"); test_reattach_with("child reattach 2"); }
+
 /* L5: DebugBreakProcess whose break-in thread cannot start (the debuggee's broker starts it, a thread without a TEB):
  * an error, the debuggee goes on (bug: the failure's last error went through the missing TEB: it crashed) */
 static DWORD breakfail_ev(DEBUG_EVENT *ev, void *p)
@@ -1026,8 +1138,21 @@ static void test_breakin_fails(void)
  * event wrote back the registers from before) */
 static DWORD drqueue_ev(DEBUG_EVENT *ev, void *p)
 {
-    if (ev->dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT && !ev->u.UnloadDll.lpBaseOfDll) ++*(int *)p;
-    return 0;
+    int *seen = p;
+    if (ev->dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT && !ev->u.UnloadDll.lpBaseOfDll) ++*seen;
+    if (!is_ods(ev, "late")) return 0;
+    if (++*seen > 3) {   /* it comes again: not with what was set here before, but with what was set since */
+        CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS };
+        HANDLE t = OpenThread(THREAD_ALL_ACCESS, FALSE, ev->dwThreadId);
+        CHECK(GetThreadContext(t, &c) && (c.Dr0 & 0xFFF) != 0x123 && c.Dr0 && (c.Dr7 & 1));
+        CloseHandle(t);
+        return DBG_CONTINUE;
+    }
+    CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS, .Dr0 = 0x10123, .Dr7 = 1 };
+    HANDLE t = OpenThread(THREAD_ALL_ACCESS, FALSE, ev->dwThreadId);
+    CHECK(SetThreadContext(t, &c));
+    CloseHandle(t);
+    return *seen == 3 ? DBG_REPLY_LATER : DBG_CONTINUE;
 }
 static void test_dr_set_before_event(void)
 {
@@ -1036,7 +1161,7 @@ static void test_dr_set_before_event(void)
     CHECK(start_child("child drqueue", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
     if (!pi.hProcess) return;
     DWORD code = debug_loop(&pi, drqueue_ev, &seen);
-    CHECK(seen == 1);
+    CHECK(seen == 4);   /* the DLL's, a string, a string twice */
     CHECK(code == 6);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
@@ -1298,8 +1423,13 @@ static LONG CALLBACK hw_veh(EXCEPTION_POINTERS *ep)
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
     if ((c->Dr6 & 1) && (void *)PC(*c) == hw_target) { hw_hits++; c->EFlags |= 0x10000; return EXCEPTION_CONTINUE_EXECUTION; }   /* RF: run it once */
     if (c->Dr6 & 2) { data_hits++; return EXCEPTION_CONTINUE_EXECUTION; }
-    /* the trap flag with no breakpoint armed: Windows reports the debug registers 0 (no BS; oracle p7.exc.tf_single_step) */
-    if (!(c->Dr7 & 0xFF)) { tf_hits++; CHECK(!(c->EFlags & 0x100) && c->Dr6 == 0); return EXCEPTION_CONTINUE_EXECUTION; }
+    /* the trap flag with no breakpoint armed: Windows reports the debug registers 0 (no BS; oracle p7.exc.tf_single_step). x86, once they were
+     * set: FFFE4FF0 (this very line on 26100, own-tests run5; FFFF4FF0 in p28_sweep277 q1440.hit.*: bit 16 is the processor's) */
+    if (!(c->Dr7 & 0xFF)) {
+        tf_hits++;
+        CHECK(!(c->EFlags & 0x100) && (sizeof(void *) == 8 ? c->Dr6 == 0 : (c->Dr6 | 0x10000) == 0xFFFF4FF0u && c->Dr7 == 0x100));
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static int __attribute__((noinline)) hw_fn(int x) { __asm__ volatile(""); return x + 1; }
@@ -1349,7 +1479,8 @@ static void test_hw_breakpoints(void)
     CHECK(SetThreadContext(GetCurrentThread(), &c));
     /* Dr7 = 0 set while the thread is resumed: nothing is armed, so nothing shows (bug: x64 Dr7 400h, Dr6 FFFF0FF0) */
     CHECK(dbgtest(6, 0, NULL) == 1);
-    CHECK(GetThreadContext(GetCurrentThread(), &g) && !g.Dr6 && !g.Dr7);
+    /* x86, once the registers were set: Dr7 100h, Dr6 FFFF0FF0 (p28_sweep277 q1440.own.set_by_itself.nothing_0) */
+    CHECK(GetThreadContext(GetCurrentThread(), &g) && g.Dr6 == (sizeof(void *) == 8 ? 0 : 0xFFFF0FF0u) && g.Dr7 == (sizeof(void *) == 8 ? 0 : 0x100));
     CHECK(SetThreadContext(GetCurrentThread(), &c));
     /* the trap flag: EXCEPTION_SINGLE_STEP after the next instruction, TF cleared */
 #ifdef _WIN64
@@ -1793,6 +1924,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "basic")) return child_basic();
         if (!strcmp(argv[2], "attach")) return child_attach();
         if (!strcmp(argv[2], "sleep")) return child_sleep();
+        if (!strcmp(argv[2], "raisestep")) return child_raisestep(argc >= 4 ? atoi(argv[3]) : 0);
+        if (!strcmp(argv[2], "reattach") && argc >= 4) return child_reattach(atoi(argv[3]));
         if (!strcmp(argv[2], "wideout")) return child_wideout();
         if (!strcmp(argv[2], "holdlock")) return child_holdlock();
         if (!strcmp(argv[2], "hostile") && argc >= 5) return child_hostile((DWORD)atoi(argv[3]), argv[4]);
@@ -1809,8 +1942,8 @@ int main(int argc, char **argv)
     static const struct part side[] = { PART(test_attach), PART(kill_on_exit), PART(keep_on_exit),
                                         PART(test_attach_loader_lock), PART(test_hostile), PART(test_low_attach),
                                         PART(test_breakin_fails), PART(test_reply_later_suspended), PART(test_freeze),
-                                        PART(test_wait_single_step) };
-    if (!parts(side, 10, &fails)) { if (!fails) printf("DEBUGAPI OK\n"); return fails; }
+                                        PART(test_wait_single_step), PART(test_reattach) };
+    if (!parts(side, 11, &fails)) { if (!fails) printf("DEBUGAPI OK\n"); return fails; }
     test_not_debugged();
     test_dbgprint();
     test_hw_breakpoints();
@@ -1818,7 +1951,12 @@ int main(int argc, char **argv)
     test_dr_set_before_event();
     test_open_thread_access();
     test_dbgui();
-    if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
+    if (find_other()) {
+        test_cross();
+#ifdef _WIN64
+        test_cross_raised_step();
+#endif
+    } else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
     CHECK(!IsDebuggerPresent());
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("DEBUGAPI OK\n");

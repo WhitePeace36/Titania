@@ -1525,6 +1525,7 @@ static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *r
         dbg_ff.ex[3] = (LONG)sizeof(CONTEXT);
         tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
         const FLOATING_SAVE_AREA orig_fp = dbg_ff.ctx.FloatSave;
+        { extern __thread bool tt_dbg_ctx_given; tt_dbg_ctx_given = ctx->ContextFlags & 0x10u; }   /* (NtRaiseException: the CONTEXT names its own; RtlRaiseException's looks the same here) */
         if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, true, false)) {
             alignas(16) uint8_t dbg_ymmh_buf[256];
             NTSTATUS xst = 0;

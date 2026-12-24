@@ -685,7 +685,7 @@ static void test_suspended_dr_without_dr7(const char *self_exe)
     memset(&chk, 0xcc, sizeof chk);
     chk.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     CHECK(GetThreadContext(pi.hThread, &chk), "dr_no_dr7 GetThreadContext failed err=%lu", GetLastError());
-    CHECK(chk.Dr0 == (sizeof(void *) == 8 ? 0 : 0x12340000) && chk.Dr1 == (sizeof(void *) == 8 ? 0 : 0x12340004) && chk.Dr7 == 0,
+    CHECK(chk.Dr0 == (sizeof(void *) == 8 ? 0 : 0x12340000) && chk.Dr1 == (sizeof(void *) == 8 ? 0 : 0x12340004) && chk.Dr7 == (sizeof(void *) == 8 ? 0 : 0x100),   /* x86: 100h (this line on 26100, own-tests run5) */
           "dr_no_dr7 after resume got Dr0=0x%Ix Dr1=0x%Ix Dr7=0x%Ix",
           (ULONG_PTR)chk.Dr0, (ULONG_PTR)chk.Dr1, (ULONG_PTR)chk.Dr7);
 
