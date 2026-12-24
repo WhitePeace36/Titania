@@ -774,7 +774,7 @@ static __attribute__((noinline)) CDECL void *alloc_failed(void *old, size_t n, b
      * returns nonzero turned malloc(-1) into an endless loop) */
     const size_t heap_maxreq = (size_t)-1 & ~(size_t)0x1F;
     while (n <= heap_maxreq && __atomic_load_n(&new_mode, __ATOMIC_RELAXED) && tt__callnewh(n)) {
-        void *p = old ? tt_heap_realloc(old, n, false) : tt_heap_alloc(n ? n : 1, zero);
+        void *p = old ? tt_heap_realloc(old, n, zero) : tt_heap_alloc(n ? n : 1, zero);
         if (p) return p;
     }
     errno = ENOMEM;
@@ -817,7 +817,9 @@ static CDECL __attribute__((no_stack_protector)) void *tt__recalloc(void *p, siz
 {
     size_t n;
     if (__builtin_expect(__builtin_mul_overflow(a, b, &n), 0)) return alloc_enomem_ms();
-    return tt_heap_realloc_ms(p, n ? n : 1, true);
+    if (__builtin_expect(!n && p, 0)) { tt_heap_free_ms(p); return NULL; }
+    void *q = tt_heap_realloc_ms(p, n ? n : 1, true);
+    return __builtin_expect(q != NULL, 1) ? q : alloc_failed_ms(p, n, true);
 }
 static CDECL __attribute__((no_stack_protector)) void *tt__expand(void *p, size_t n) { size_t s = tt_heap_size_ms(p); return s != (size_t)-1 && n <= s ? p : NULL; }
 /* operator new: the new handler until it gives up, then NULL (msvcrt.dll does not throw); the cold path off the fast one */
