@@ -602,11 +602,9 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02X", a.sha1[i]);
         {
             uint64_t off_until = 0;
-            auto_resolv_stamp off_resolv;
             {
                 tt::ScopedLock l(auto_lock);
                 off_until = auto_offline_until;
-                off_resolv = auto_offline_resolv;
                 if (off_until && boottime_ms() >= off_until) { auto_offline_until = 0; off_until = 0; }
                 if (!off_until && auto_failed && std::find(auto_failed->begin(), auto_failed->end(), hex) != auto_failed->end()) continue;
             }
@@ -614,7 +612,7 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                 auto_resolv_stamp cur = stat_auto_resolv();
                 tt::ScopedLock l(auto_lock);
                 if (auto_offline_until) {
-                    if (boottime_ms() >= auto_offline_until || (off_resolv.valid && !off_resolv.eq(cur))) {
+                    if (boottime_ms() >= auto_offline_until || (auto_offline_resolv.valid && !auto_offline_resolv.eq(cur))) {
                         auto_offline_until = 0;
                     } else {
                         return added;
@@ -626,12 +624,12 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         if (++tries > 3 || mono_ms() >= deadline) break;
         if (base.empty()) base = root_dir_url();
         std::string url = base + "/" + hex + ".crt";
+        auto_resolv_stamp pre_resolv = stat_auto_resolv();
         fetch_result fr = fetch_root_file(url, deadline, der);
         if (fr == FETCH_OK && authroot_match(der.data(), der.size(), &a)) { auto_install(der.data(), der.size(), &a); added = true; continue; }
         TT_TRACE("crypt32: automatic root update: %s not retrieved or not the listed certificate\n", url.c_str());
-        auto_resolv_stamp cur_resolv = (fr == FETCH_UNREACHABLE) ? stat_auto_resolv() : auto_resolv_stamp{};
         tt::ScopedLock l(auto_lock);
-        if (fr == FETCH_UNREACHABLE) { auto_offline_until = boottime_ms() + 5 * 60 * 1000; auto_offline_resolv = cur_resolv; break; }
+        if (fr == FETCH_UNREACHABLE) { auto_offline_until = boottime_ms() + 5 * 60 * 1000; auto_offline_resolv = pre_resolv; break; }
         if (!auto_failed) auto_failed = new std::vector<std::string>();
         auto_failed->push_back(hex);
     }

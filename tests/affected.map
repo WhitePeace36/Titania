@@ -11872,6 +11872,7 @@ tests/test_h7_susp_sec_misc_1440.c ^test_h7_susp_sec_misc_1440\b
 # test_proton_crypto_1440: PIDS-4, RH-36, CT-8, TMR-5, H7S-8, ENV-6, ENG-3, OVL-4
 packaging/steam/proton            ^test_proton_crypto_1440 pids4\b
 src/prefix_tools.cpp              ^test_proton_crypto_1440 (rh36|pids4)\b
+src/util/xattr_copy.h             ^test_proton_crypto_1440 rh36\b
 src/crypt32.cpp                   ^test_proton_crypto_1440 ct8\b
 src/crypt_chain.cpp               ^test_proton_crypto_1440 (ct8|tmr5)\b
 src/crypto_capi_rsa.inc           ^test_proton_crypto_1440 h7s8\b

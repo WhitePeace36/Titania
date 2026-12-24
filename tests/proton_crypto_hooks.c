@@ -14,6 +14,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 /* ---- H7S-8: inject ENOSPC on write() or close() of CAPI long-container name file ---- */
@@ -266,6 +267,7 @@ int ioctl(int fd, unsigned long req, ...)
             else if (!(u->endpoint & 0x80)) quick = 1;
         } else if (u->type == USBDEVFS_URB_TYPE_CONTROL && u->buffer && u->buffer_length >= 8) {
             unsigned char bReq = ((unsigned char *)u->buffer)[1];
+            if (bReq == 0xEE) { errno = EPIPE; return -1; }
             if (bReq == 0xAA || bReq == 0xCC) quick = 1;
         }
         pthread_mutex_lock(&usb_mu);
@@ -293,6 +295,18 @@ int ioctl(int fd, unsigned long req, ...)
         for (int i = 0; i < usb_pending_n; i++) {
             if (usb_pending[i] == u) {
                 usb_pending[i] = usb_pending[--usb_pending_n];
+                if (u->type == USBDEVFS_URB_TYPE_CONTROL && u->buffer && u->buffer_length >= 12 &&
+                    ((unsigned char *)u->buffer)[1] == 0xDD) {
+                    /* Simulate URB completing cleanly in kernel right before DISCARDURB ran */
+                    memcpy((unsigned char *)u->buffer + 8, "DONE", 4);
+                    u->status = 0;
+                    u->actual_length = 4;
+                    if (usb_done_n < 32) usb_done[usb_done_n++] = u;
+                    usb_signal_locked();
+                    pthread_mutex_unlock(&usb_mu);
+                    errno = EINVAL;
+                    return -1;
+                }
                 u->status = -ENOENT;
                 u->actual_length = 0;
                 if (usb_done_n < 32) usb_done[usb_done_n++] = u;
@@ -322,5 +336,57 @@ int ioctl(int fd, unsigned long req, ...)
         return 0;
     }
     errno = ENOTTY;
+    return -1;
+}
+
+/* ---- RH-36 #4: xattr errno preservation across security.* EPERM and user.* ENOSPC/EOPNOTSUPP ---- */
+static int xattr_mode(void)
+{
+    const char *m = getenv("TT_XATTR_MODE");
+    if (!m || !*m) return 0;
+    if (!strcmp(m, "notsup_perm")) return 1;
+    if (!strcmp(m, "nospc_notsup")) return 2;
+    return 0;
+}
+
+ssize_t flistxattr(int fd, char *list, size_t size)
+{
+    static ssize_t (*next)(int, char *, size_t);
+    if (!next) next = (ssize_t (*)(int, char *, size_t))dlsym(RTLD_NEXT, "flistxattr");
+    int xm = xattr_mode();
+    if (!xm) return next(fd, list, size);
+    static const char fake1[] = "user.DOSATTRIB\0security.selinux\0";
+    static const char fake2[] = "user.DOSATTRIB\0user.titania.sd\0";
+    const char *src = xm == 1 ? fake1 : fake2;
+    size_t len = xm == 1 ? sizeof(fake1) - 1 : sizeof(fake2) - 1;
+    if (size == 0) return (ssize_t)len;
+    if (size < len) { errno = ERANGE; return -1; }
+    memcpy(list, src, len);
+    return (ssize_t)len;
+}
+
+ssize_t fgetxattr(int fd, const char *name, void *value, size_t size)
+{
+    static ssize_t (*next)(int, const char *, void *, size_t);
+    if (!next) next = (ssize_t (*)(int, const char *, void *, size_t))dlsym(RTLD_NEXT, "fgetxattr");
+    if (!xattr_mode()) return next(fd, name, value, size);
+    static const char v[] = "val";
+    if (size == 0) return 3;
+    if (size < 3) { errno = ERANGE; return -1; }
+    memcpy(value, v, 3);
+    return 3;
+}
+
+int fsetxattr(int fd, const char *name, const void *value, size_t size, int flags)
+{
+    static int (*next)(int, const char *, const void *, size_t, int);
+    if (!next) next = (int (*)(int, const char *, const void *, size_t, int))dlsym(RTLD_NEXT, "fsetxattr");
+    int xm = xattr_mode();
+    if (!xm) return next(fd, name, value, size, flags);
+    if (xm == 1) {
+        errno = !strncmp(name, "security.", 9) ? EPERM : EOPNOTSUPP;
+        return -1;
+    }
+    errno = !strcmp(name, "user.DOSATTRIB") ? ENOSPC : EOPNOTSUPP;
     return -1;
 }

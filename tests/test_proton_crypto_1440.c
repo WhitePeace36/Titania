@@ -524,6 +524,38 @@ static void test_ovl4(void)
     got = 0;
     CHECK(WinUsb_GetOverlappedResult(iface, &ov, &got, TRUE) && got == 4, "ControlTransfer OUT got=%lu", (unsigned long)got);
 
+    /* 3b. Failing USBDEVFS_SUBMITURB must NOT leave ov.Internal stuck at STATUS_PENDING (review #1) */
+    WINUSB_SETUP_PACKET sp_fail = { 0xC0, 0xEE, 0, 0, 8 };
+    ResetEvent(ov.hEvent);
+    ov.Internal = 0;
+    SetLastError(0);
+    ok = WinUsb_ControlTransfer(iface, sp_fail, cbuf, 8, NULL, &ov);
+    CHECK(!ok && GetLastError() != ERROR_IO_PENDING, "failing SUBMITURB must fail immediately (ok=%d gle=%lu)", ok, (unsigned long)GetLastError());
+    CHECK(ov.Internal != (ULONG_PTR)0x103u, "failing SUBMITURB left ov.Internal=STATUS_PENDING (%#lx)", (unsigned long)ov.Internal);
+    got = 99;
+    CHECK(!WinUsb_GetOverlappedResult(iface, &ov, &got, FALSE) && GetLastError() != ERROR_IO_INCOMPLETE,
+          "failing SUBMITURB GetOverlappedResult still pending (gle=%lu)", (unsigned long)GetLastError());
+
+    /* 3c. Oversized transfer (> INT_MAX) rejected cleanly with ERROR_INVALID_PARAMETER (review #2) */
+    SetLastError(0);
+    ok = WinUsb_ReadPipe(iface, 0x81, rbuf, 0x80000001u, NULL, &ov);
+    CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER, "buf_len > INT_MAX expected 87 (ok=%d gle=%lu)", ok, (unsigned long)GetLastError());
+
+    /* 3d. Timeout vs completion race: URB completing with status=0 on DISCARDURB must succeed (review #5) */
+    ULONG to_ms = 30;
+    CHECK(WinUsb_SetPipePolicy(iface, 0, 3 /* PIPE_TRANSFER_TIMEOUT */, sizeof to_ms, &to_ms), "SetPipePolicy ep0 timeout");
+    WINUSB_SETUP_PACKET sp_race = { 0xC0, 0xDD, 0, 0, 4 };
+    memset(cbuf, 0, sizeof cbuf);
+    ResetEvent(ov.hEvent);
+    SetLastError(0);
+    ok = WinUsb_ControlTransfer(iface, sp_race, cbuf, 4, NULL, &ov);
+    CHECK(!ok && GetLastError() == ERROR_IO_PENDING, "timeout-race ControlTransfer expected 997 (ok=%d gle=%lu)", ok, (unsigned long)GetLastError());
+    got = 0;
+    CHECK(WinUsb_GetOverlappedResult(iface, &ov, &got, TRUE) && got == 4 && !memcmp(cbuf, "DONE", 4),
+          "timeout-race completed URB must not be discarded (got=%lu gle=%lu)", (unsigned long)got, (unsigned long)GetLastError());
+    to_ms = 0;
+    CHECK(WinUsb_SetPipePolicy(iface, 0, 3 /* PIPE_TRANSFER_TIMEOUT */, sizeof to_ms, &to_ms), "clear ep0 timeout");
+
     /* 4. Held ReadPipe (64B) cancelled by WinUsb_AbortPipe -> 995 */
     ResetEvent(ov.hEvent);
     SetLastError(0);

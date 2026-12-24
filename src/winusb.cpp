@@ -20,6 +20,7 @@
 #include "util/steam_input_filter.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/usbdevice_fs.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -75,7 +76,8 @@ struct WinUsbOp {
     void *ov = nullptr;
     UCHAR *guest_buf = nullptr;
     ULONG guest_len = 0;
-    std::vector<uint8_t> data;
+    std::unique_ptr<uint8_t, decltype(&free)> data{ nullptr, &free };
+    size_t data_len = 0;
     struct usbdevfs_urb urb{};
 };
 
@@ -165,7 +167,7 @@ void complete_done_locked(WinUsbAsync *a)
         ULONG bytes = 0;
         if (op->cancelled) {
             st = 0xC0000120u; /* STATUS_CANCELLED */
-        } else if (op->timed_out) {
+        } else if (op->timed_out && op->urb.status != 0) {
             st = 0xC00000B5u; /* STATUS_IO_TIMEOUT */
         } else if (op->urb.status == 0) {
             int act = op->urb.actual_length;
@@ -173,8 +175,8 @@ void complete_done_locked(WinUsbAsync *a)
             bytes = (ULONG)std::min<uint64_t>((uint64_t)act, (uint64_t)op->guest_len);
             if (op->is_in && bytes > 0) {
                 size_t off = op->is_ctrl ? 8 : 0;
-                if (off + bytes > op->data.size()) bytes = op->data.size() > off ? (ULONG)(op->data.size() - off) : 0;
-                if (bytes > 0 && !tt_poke_copy(op->guest_buf, op->data.data() + off, bytes)) {
+                if (off + bytes > op->data_len) bytes = op->data_len > off ? (ULONG)(op->data_len - off) : 0;
+                if (bytes > 0 && (!op->data || !tt_poke_copy(op->guest_buf, op->data.get() + off, bytes))) {
                     st = 0xC0000005u;
                     bytes = 0;
                 }
@@ -369,6 +371,10 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
     if (is_ctrl) {
         if (buf_len > 0xFFFFu) { tt_object_release(pin); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         xfer_len = std::min<ULONG>(pkt->Length, buf_len);
+    } else if (xfer_len > (ULONG)INT_MAX) {
+        tt_object_release(pin);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     WinUsbOp *op = new (std::nothrow) WinUsbOp();
     if (!op) { tt_object_release(pin); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -382,24 +388,31 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
     op->issuer = tt_issuer();
     if (timeout_ms > 0) op->deadline_ns = winusb_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
 
+    size_t alloc_len = is_ctrl ? (size_t)8 + xfer_len : (size_t)xfer_len;
+    if (alloc_len > 0) {
+        uint8_t *raw = (uint8_t *)malloc(alloc_len);
+        if (!raw) { delete op; tt_object_release(pin); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        op->data.reset(raw);
+        op->data_len = alloc_len;
+    }
     if (is_ctrl) {
-        op->data.resize(8 + xfer_len);
-        op->data[0] = pkt->RequestType;
-        op->data[1] = pkt->Request;
+        uint8_t *d = op->data.get();
+        d[0] = pkt->RequestType;
+        d[1] = pkt->Request;
         uint16_t val = pkt->Value, idx = pkt->Index, len16 = (uint16_t)xfer_len;
-        memcpy(&op->data[2], &val, 2);
-        memcpy(&op->data[4], &idx, 2);
-        memcpy(&op->data[6], &len16, 2);
-        if (!is_in && xfer_len) memcpy(&op->data[8], buf, xfer_len);
-    } else if (is_in) {
-        op->data.resize(xfer_len);
-    } else if (xfer_len) {
-        op->data.assign(buf, buf + xfer_len);
+        memcpy(d + 2, &val, 2);
+        memcpy(d + 4, &idx, 2);
+        memcpy(d + 6, &len16, 2);
+        if (!is_in && xfer_len && !tt_peek_copy(d + 8, buf, xfer_len)) {
+            delete op; tt_object_release(pin); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+    } else if (!is_in && xfer_len && !tt_peek_copy(op->data.get(), buf, xfer_len)) {
+        delete op; tt_object_release(pin); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     op->urb.type = urb_type;
     op->urb.endpoint = is_ctrl ? 0u : pipe_id;
-    op->urb.buffer = op->data.empty() ? nullptr : op->data.data();
-    op->urb.buffer_length = (int)op->data.size();
+    op->urb.buffer = op->data.get();
+    op->urb.buffer_length = (int)op->data_len;
     op->urb.usercontext = op;
 
     tt_overlapped_start(ov);
@@ -433,7 +446,9 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
         for (size_t i = 0; i < async->ops.size(); i++) {
             if (async->ops[i] == op) { async->ops.erase(async->ops.begin() + (ptrdiff_t)i); break; }
         }
+        (void)tt_poke<true>(&ovp->Internal, (ULONG_PTR)0xC0000001u);
         pthread_mutex_unlock(&async->mu);
+        tt_ov_wake_if_needed(ov);
         delete op;
         tt_object_release(pin);
         tt_set_last_error(tt_errno_to_win(e));

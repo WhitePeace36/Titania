@@ -22,12 +22,21 @@ template <class F> static inline ssize_t tt_xattr_names(std::vector<char> &names
 static inline bool tt_copy_xattrs(int from, int to)
 {
     bool all = true;
+    int err = 0;
     std::vector<char> names, v(65536 /* XATTR_SIZE_MAX */);
     const ssize_t len = tt_xattr_names(names, [&](char *l, size_t n) { return flistxattr(from, l, n); });
     if (len < 0 && errno != ENOTSUP) return false;
     for (ssize_t i = 0; i < len; i += (ssize_t)strlen(names.data() + i) + 1) {
-        ssize_t n = fgetxattr(from, names.data() + i, v.data(), v.size());
-        if (n < 0 || fsetxattr(to, names.data() + i, v.data(), (size_t)n, 0)) all = all && !strncmp(names.data() + i, "security.", 9);
+        const char *nm = names.data() + i;
+        ssize_t n = fgetxattr(from, nm, v.data(), v.size());
+        if (n < 0 || fsetxattr(to, nm, v.data(), (size_t)n, 0)) {
+            int e = errno;
+            if (strncmp(nm, "security.", 9)) {
+                all = false;
+                if (!err || ((err == ENOTSUP || err == EOPNOTSUPP) && e != ENOTSUP && e != EOPNOTSUPP)) err = e;
+            }
+        }
     }
+    if (err) errno = err;
     return all;
 }
