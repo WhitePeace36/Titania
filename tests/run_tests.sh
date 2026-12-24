@@ -398,6 +398,9 @@ for f in fh3 fh4 fh4sep; do
     run "cxxeh64 $f nesteddtorthrow (also after a collided unwind inside the destructor)" "CXXEH64 TERMINATE 2" rc=3 env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe nesteddtorthrow
     run "cxxeh64 $f nxtry (EHR-10: noexcept holds in a function with a try block)" "CXXEH64 TERMINATE 0" rc=3 env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe nxtry
     run "cxxeh64 $f copythrow (EHR-9: a copy constructor that throws while the catch variable is made terminates)" "CXXEH64 TERMINATE 2" rc=3 env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe copythrow
+    for m in "marks0 (FIR-1: a structured exception out of the copy constructor of a catch variable, taken by the same function" "marks1 (out of a destructor during unwinding, taken by the same function" "marks2 (out of a copy constructor, taken by an __except below the catch"; do
+        run "cxxeh64 $f $m: later throws are caught)" "CXXEH64 MARKS OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe ${m%% *}
+    done
     run "cxxeh64 $f filter (EHR-16: what __CxxExceptionFilter copies: a class, a pointer to a base, a number)" "CXXEH64 FILTER OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe filter
     run "cxxeh64 $f stacks (EHR-3, FSB-1: catch blocks on fibers and on stacks switched by hand keep their objects; each fiber its own translator and current exception)" "CXXEH64 STACKS OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe stacks
 done

@@ -207,7 +207,7 @@ void check_translator_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
  * destructor that runs while an exception unwinds terminates (bug: it was caught by the next catch further
  * out). While a frame handler unwinds its frame, [handler's host frame, establisher frame] is marked; a
  * C++ exception searched for in a frame above the mark left the destructor (the destructor's own frames lie
- * below it and catch their exceptions as usual). An unwind reaching the marked frame (an SEH exception
+ * below it and catch their exceptions as usual). An unwind reaching a frame above lo (an SEH exception
  * left the destructor and is caught further out: a collided unwind) ends the mark and restores the one of
  * an unwind further out (a destructor's own unwind nests a mark; bug: the collision cleared them all).
  * __except frames (__C_specific_handler) check the marks too, as every frame of /EHs functions does. */
@@ -218,7 +218,7 @@ void check_unwind_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
 {
     if (!umark_n || frame <= umarks[umark_n - 1].lo) return;
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
-        while (umark_n && frame >= umarks[umark_n - 1].hi) umark_n--;
+        while (umark_n && frame > umarks[umark_n - 1].lo) umark_n--;   /* (bug: from hi on only: an __except between them left it) */
         return;
     }
     if (rec->ExceptionCode != CXX_EXCEPTION) return;
@@ -995,8 +995,11 @@ static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fib
 {
     if (!slot) slot = (cxx_eh_fiber_state *)calloc(1, sizeof *slot);
     auto swap = [](cxx_eh_fiber_state *s) __attribute__((always_inline)) {
-        std::swap(s->cstack, cstack);
-        std::swap(s->cdepth, cdepth);
+        if (cdepth || s->cdepth) {   /* (bug, FIR-2: with a translator set every fiber that caught once kept 6 MB of addresses of its own) */
+            std::swap(s->cstack, cstack);
+            std::swap(s->cdepth, cdepth);
+            pthread_setspecific(cstack_key, cstack);
+        }
         std::swap(s->eh_tls, eh_tls);
         std::swap(s->tmark, tmark);
         for (unsigned i = std::max(umark_n, s->umark_n); i--;) std::swap(s->umarks[i], umarks[i]);
@@ -1005,7 +1008,6 @@ static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fib
     };
     if (slot) { swap(slot); slot->used = used; }
     else { cxx_eh_fiber_state lost = {}; swap(&lost); }   /* no memory */
-    pthread_setspecific(cstack_key, cstack);
     return slot;
 }
 extern "C" void *tt_cxx_eh_fiber_swap(void *to)   /* as tt_seh_fiber_swap (seh.cpp) */

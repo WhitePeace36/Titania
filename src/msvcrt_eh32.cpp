@@ -162,6 +162,7 @@ static void local_unwind(seh_frame *f, const scope_entry *table, int stop, int t
     *chain_slot() = m.r.Next;
 }
 extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec);
+static void unwind_marks_left(uintptr_t frame);
 /* eh4: _except_handler4 destroys a C++ exception object before it unwinds to an __except; _except_handler3 does not */
 static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CONTEXT *ctx, const scope_entry *table, int top, bool eh4)
 {
@@ -187,6 +188,7 @@ static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CO
         if (r < 0) return ExceptionContinueExecution;   /* EXCEPTION_CONTINUE_EXECUTION */
         if (r > 0) {                                    /* EXCEPTION_EXECUTE_HANDLER */
             if (eh4) tt_cxx_destroy_thrown(rec);
+            unwind_marks_left((uintptr_t)f);
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
             local_unwind(f, table, level, top);
             f->trylevel = e->prev;
@@ -433,6 +435,10 @@ static void check_unwind_mark(const EXCEPTION_RECORD *rec, uintptr_t frame)
     umark = NULL;
     crt_terminate();
 }
+/* frame takes an exception: the calls marked below it are left. RtlUnwind asks no handler of the frame it stops at (bug, FIR-1: the
+ * mark stayed when a structured exception out of a destructor or copy constructor was taken there, and the next C++ exception
+ * ended the program) */
+static void unwind_marks_left(uintptr_t frame) { while (umark && umark->lo < frame) umark = umark->prev; }
 static void __attribute__((noinline)) unwind_marked(cxx_frame *f, const cxx_function_descr *d, int last)
 {
     unwind_mark m = { (uintptr_t)__builtin_frame_address(0), (uintptr_t)f, umark };
@@ -512,6 +518,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             void *object = cxx ? (void *)rec->ExceptionInformation[1] : NULL;
             if (cxx) copy_marked(object, f, cb, t);
             if (tmark_hi && (uintptr_t)f >= tmark_hi) tmark_hi = 0;   /* caught at or above the translator's frame */
+            unwind_marks_left((uintptr_t)f);
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
             unwind_marked(f, d, tb->start_level);
             f->trylevel = tb->end_level + 1;
@@ -586,14 +593,16 @@ static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fib
 {
     cxx_eh_fiber_state lost = {};   /* no memory */
     cxx_eh_fiber_state *s = slot ? slot : (slot = (cxx_eh_fiber_state *)calloc(1, sizeof *slot)) ? slot : &lost;
-    std::swap(s->cstack, cstack);
-    std::swap(s->cdepth, cdepth);
+    if (cdepth || s->cdepth) {   /* (bug, FIR-2: with a translator set every fiber that caught once kept 448 KB of its own) */
+        std::swap(s->cstack, cstack);
+        std::swap(s->cdepth, cdepth);
+        pthread_setspecific(cstack_key, cstack);
+    }
     std::swap(s->eh_tls, eh_tls);
     std::swap(s->tmark_lo, tmark_lo);
     std::swap(s->tmark_hi, tmark_hi);
     std::swap(s->umark, umark);
     s->used = used;
-    pthread_setspecific(cstack_key, cstack);
     return slot;
 }
 extern "C" void *tt_cxx_eh_fiber_swap(void *to)

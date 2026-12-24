@@ -12,6 +12,7 @@
  *   cxxeh64.exe nesteddtorthrow  the same after a collided unwind inside the destructor
  *   cxxeh64.exe nxtry     a throw leaving a noexcept function that has a try block: terminate
  *   cxxeh64.exe copythrow a copy constructor that throws while the catch variable is made: terminate
+ *   cxxeh64.exe marks0, marks1, marks2   structured exceptions out of such calls (/EHa), then throws as usual (CXXEH64 MARKS OK)
  *   cxxeh64.exe filter    what __CxxExceptionFilter copies (prints CXXEH64 FILTER OK)
  *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK) */
 extern "C" {
@@ -337,6 +338,7 @@ static void across_api()
 }
 
 extern "C" int eha_collided(void);   /* tests/cxxeh64_eha.cpp (/EHa) */
+extern "C" int eha_marks(int which);
 NOINLINE void thrower(int kind);
 
 /* ---- a destructor running during unwinding throws and catches inside itself: no terminate ---- */
@@ -500,6 +502,25 @@ static void two_stacks(int first, int ends)
     CHECK(err_live == 0 && steps[!ends] == 3);
     if (!by_hand) for (int k = 0; k < 2; k++) DeleteFiber(on[k].fib);
 }
+/* What fibers that caught something once take from the address space: no more with a translator set on the thread's own fiber
+ * (FIR-2: each got a table of catch blocks of its own, x86 448 KB, x64 6 MB) */
+extern "C" __declspec(dllimport) int __stdcall GlobalMemoryStatusEx(void *);
+static unsigned long long room_left()
+{
+    struct { unsigned long size, load; unsigned long long n[7]; } m = { sizeof m, 0, {} };
+    CHECK(GlobalMemoryStatusEx(&m));
+    return m.n[5];                                            /* ullAvailVirtual */
+}
+static void __stdcall catch_once(void *) { int v = 0; try { thrower(1); } catch (int i) { v = i; } CHECK(v == 42); for (;;) SwitchToFiber(on_main.fib); }
+static unsigned long long taken_by_fibers()
+{
+    void *f[100];
+    unsigned long long before = room_left(), after;
+    for (void *&p : f) { p = CreateFiber(0, catch_once, nullptr); CHECK(p); if (p) SwitchToFiber(p); }
+    after = room_left();
+    for (void *p : f) if (p) DeleteFiber(p);
+    return before - after;
+}
 static void stacks()
 {
     translator = (translator_fn)GetProcAddress(GetModuleHandleA("msvcrt"), sizeof(void *) == 8 ? "?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z"
@@ -522,6 +543,13 @@ static void stacks()
     int v = 0;
     try { try { throw 3; } catch (int) { throw; } } catch (int i) { v = i; }
     CHECK(v == 3);
+    taken_by_fibers();
+    unsigned long long without = taken_by_fibers();
+    translator((void *)0x2222);
+    unsigned long long with = taken_by_fibers();
+    CHECK(translator(nullptr) == (void *)0x2222);
+    if (without < 100 * 0x100000 || with > without + 0x400000) printf("100 fibers: %llu KB, with a translator %llu KB\n", without >> 10, with >> 10);
+    CHECK(without >= 100 * 0x100000 && with <= without + 0x400000);
 }
 
 /* a copy constructor that throws while the catch variable is made (EHR-9), also with an exception that it catches itself */
@@ -570,6 +598,12 @@ int main()
         CHECK(!*__processing_throw());
         try { copy_throws(2); } catch (int) { printf("FAIL: caught a throw from the copy constructor of a catch variable\n"); }
         return 1;
+    }
+    if (const char *m = strstr(cmd, " marks")) {
+        set_terminate(on_terminate);
+        fails += eha_marks(m[6] - '0');
+        if (!fails) printf("CXXEH64 MARKS OK\n");
+        return fails != 0;
     }
     if (strstr(cmd, " filter")) {
         filters();
