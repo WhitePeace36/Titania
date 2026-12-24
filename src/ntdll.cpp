@@ -2243,10 +2243,18 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         char *ux = nullptr;
         std::u16string dst;
         if (!root && !n.empty() && n[0] != u'\\') {   /* a relative name without a root: the file's own directory */
-            std::string dir = src.substr(0, src.rfind('/'));
-            std::string rel = utf8(n);
-            for (char &c : rel) if (c == '\\') c = '/';
-            dst = win_name(dir + "/" + rel);
+            /* (bug, DATA LOSS: made a plain Windows name of the folder "R.E.M.", the file went to "R.E.M" and replaced the one there) */
+            const size_t sl = src.rfind('/');
+            dst = exact_win_name(sl ? src.substr(0, sl).c_str() : "/");
+            if (dst.empty()) return io->Status = ST_NO_MEMORY;
+            if (dst.back() == u'\\') dst.pop_back();
+            for (size_t i = 0, e; i < n.size(); i = e + 1) {   /* "\\?\" takes no "." and "..", so they are done here, as Win32 does */
+                e = std::min(n.find_first_of(u"\\/", i), n.size());
+                const std::u16string part = n.substr(i, e - i);
+                if (part == u"..") { if (const size_t up = dst.rfind(u'\\'); up > 3) dst.resize(up); }
+                else if (!part.empty() && part != u".") dst += u'\\' + part;
+            }
+            if (dst.back() == u':') dst += u'\\';
         } else {
             if (root) {
                 std::u16string dp;
