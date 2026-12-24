@@ -1149,8 +1149,8 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
      * program) is the default end, not the handlers (bug: a game's crash reporter took it for a crash) */
     if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) && __atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) {
         int *const counts = __atomic_load_n(&ctrl_counts, __ATOMIC_ACQUIRE);
-        if (counts) { ctrl_be_late(1); __atomic_fetch_add(&counts[(int)ev], 1, __ATOMIC_SEQ_CST); }
-        if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0 && (ev || !counts)) ctrl_default_end();   /* escalation */
+        if (counts) { ctrl_be_late(1); __atomic_fetch_add(counts, 1, __ATOMIC_SEQ_CST); }
+        if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0 && !counts) ctrl_default_end();   /* escalation */
         if (!generated) ev |= CTRL_EV_COUNTED;
         ssize_t w;
         do { w = write(ctrl_pipe[1], &ev, 1); } while (w < 0 && errno == EINTR);
@@ -1266,8 +1266,8 @@ bool ctrl_start_locked(void)
 }
 } // namespace
 
-/* cmd_exe.cpp: from now on each Ctrl+C is added to counts[0], each Ctrl+Break to counts[1], in the signal handler, before anybody
- * else hears of it. A second Ctrl+C is then no reason to end the process while the first one is being handled */
+/* cmd_exe.cpp: from now on each Ctrl+C and Ctrl+Break is added to *counts in the signal handler, before anybody
+ * else hears of it. A second one is then no reason to end the process while the first one is being handled */
 void tt_ctrl_count_in(int *counts) { __atomic_store_n(&ctrl_counts, counts, __ATOMIC_RELEASE); }
 /* cmd_exe.cpp, after its program has ended: every signal that was sent to this process before this call is counted when it returns.
  * A terminal gives Ctrl+C to all its processes before one of them can end, but the kernel hands ours to the process's first thread

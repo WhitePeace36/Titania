@@ -597,6 +597,8 @@ static void end(const char *how)
     Sleep(5000);
 }
 static BOOL WINAPI on_ctrl(DWORD ev) { say(ev == CTRL_C_EVENT ? "@again\n" : "FAIL event\n", ""); return TRUE; }
+static volatile LONG hit;
+static BOOL WINAPI on_hit(DWORD ev) { (void)ev; hit = 1; return TRUE; }
 /* saves for 200 ms (the file savedEVENT in %SIGNS%), or never ends */
 static const char *closing;
 static BOOL WINAPI on_close(DWORD ev)
@@ -673,38 +675,42 @@ static int jobs(const char *what, const char *arg)
         null = CreateFileA("NUL", GENERIC_READ, 0, &sa, OPEN_EXISTING, 0, NULL);
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdOutput = si.hStdError = GetStdHandle(STD_OUTPUT_HANDLE);
-        for (; *arg; arg++) {                  /* n: NUL, w: the same with CREATE_NO_WINDOW, c: a console without a terminal, p: a pipe that stays open */
+        for (; *arg; arg++) {                  /* n: NUL, w: the same with CREATE_NO_WINDOW, c: a console without a terminal, p: a pipe that stays open, which it waits for (cmd.c.input_pipe_empty_then_y) */
             si.hStdInput = null;
             if (*arg == 'c') si.hStdInput = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
             if (*arg == 'c') CHECK(GetConsoleMode(si.hStdInput, &m));
             if (*arg == 'p') { CHECK(CreatePipe(&si.hStdInput, &end, &sa, 0)); SetHandleInformation(end, HANDLE_FLAG_INHERIT, 0); }
             CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, *arg == 'w' ? CREATE_NO_WINDOW : 0, NULL, NULL, &si, &pi));
+            if (*arg == 'p') CHECK(WaitForSingleObject(pi.hProcess, 500) == WAIT_TIMEOUT && WriteFile(end, "n\r\n", 3, &n, NULL));
             const DWORD w = WaitForSingleObject(pi.hProcess, 3000);
             GetExitCodeProcess(pi.hProcess, &m);
             if (w || m != 3) { sprintf(b, "FAIL input %c: wait %lu, exit %lx\n", *arg, w, m); say("%s", b); fails++; }
             TerminateProcess(pi.hProcess, 1);
         }
-    } else if (!strcmp(what, "sleep")) {       /* writes R, and L when nothing ended it */
+    } else if (!strcmp(what, "sleep")) {       /* writes R, and L when nothing ended it. arg: it takes the event, writes H after 200 ms and ends with that code */
+        const int code = atoi(arg);
+        if (code) CHECK(SetConsoleCtrlHandler(on_hit, TRUE));
         CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "R", 1, &n, NULL));
-        Sleep(8000);
+        for (int i = 0; i < 400 && !hit; i++) Sleep(20);
+        if (hit) { Sleep(200); CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "H", 1, &n, NULL)); return fails ? 99 : code; }
         CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "L", 1, &n, NULL));
-    } else if (!strcmp(what, "group")) {       /* a generated event for the group of cmd /c PROGRAM ends both. arg: break, to a group of its own; c, to all. The same for a batch file (%BAT%): stop; nul, which goes on */
+    } else if (!strcmp(what, "group")) {       /* a generated event for the group of cmd /c PROGRAM ends both. arg: break, to a group of its own; c, to all. The same for a batch file (%BAT%), which goes on: stop; nul */
         STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; HANDLE r, w; char me[MAX_PATH], line[MAX_PATH + 60]; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-        const BOOL own = *arg == 'b' || *arg == 's', goes_on = *arg == 'n';
+        const BOOL own = *arg == 'b' || *arg == 's', goes_on = *arg == 'n' || *arg == 's';
         CHECK(SetConsoleCtrlHandler(on_ctrl, TRUE) && CreatePipe(&r, &w, &sa, 0) && SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0));
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = CreateFileA("NUL", GENERIC_READ, 0, &sa, OPEN_EXISTING, 0, NULL);
         si.hStdOutput = w; si.hStdError = w;
         GetModuleFileNameA(NULL, me, MAX_PATH);
-        sprintf(line, *arg == 's' || goes_on ? "cmd.exe /c %s" : "cmd.exe /c \"%s\" jobs sleep", *arg == 's' || goes_on ? getenv("BAT") : me);
+        sprintf(line, goes_on ? "cmd.exe /c %s" : "cmd.exe /c \"%s\" jobs sleep", goes_on ? getenv("BAT") : me);
         CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, own ? CREATE_NEW_PROCESS_GROUP : 0, NULL, NULL, &si, &pi));
         CloseHandle(w);
         CHECK(ReadFile(r, b, 1, &n, NULL) && n == 1 && b[0] == 'R');
         CHECK(GenerateConsoleCtrlEvent(own ? CTRL_BREAK_EVENT : CTRL_C_EVENT, own ? pi.dwProcessId : 0));
         CHECK(WaitForSingleObject(pi.hProcess, 4000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &m) && m == (goes_on ? 3 : 0xC000013A));
-        static char text[1000]; DWORD len = 0; /* cmd.batch.program.input_is_NUL; else the end at once: nobody has the other side any more */
+        static char text[1000]; DWORD len = 0; /* cmd.batch.program.input_is_NUL, cmd.break.batch.input_is_NUL; else cmd.c.cmd_c.program, the end at once: nobody has the other side any more */
         while (len < 990 && ReadFile(r, text + len, 990 - len, &n, NULL) && n) len += n;
-        if (strcmp(text, goes_on ? "^CTerminate batch job (Y/N)? \r\n[after] [-1073741510]\r\n" : "")) { say("FAIL output: %s\n", text); fails++; }
+        if (strcmp(text, goes_on ? "^CTerminate batch job (Y/N)? \r\n[after] [-1073741510]\r\n" : "^C")) { say("FAIL output: %s\n", text); fails++; }
         TerminateProcess(pi.hProcess, 1);
     } else if (!strcmp(what, "cursor")) {
         CONSOLE_SCREEN_BUFFER_INFO i = { { 0 } };

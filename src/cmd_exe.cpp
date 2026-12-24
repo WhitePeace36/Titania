@@ -35,6 +35,7 @@ extern BOOL tt_console_flush_input(HANDLE h);
 extern int tt_console_tty_kind(HANDLE h);     /* kernel32.cpp: 'i': the terminal on stdin */
 extern int tt_pcon_in_fd(void);
 extern bool tt_tty_fg(void);                  /* console_tty.cpp */
+extern bool tt_console_attached(void);        /* kernel32.cpp */
 extern void tt_ctrl_count_in(int *counts);    /* kernel32_more.cpp */
 extern void tt_ctrl_settle(void);
 
@@ -80,6 +81,7 @@ struct Local { std::vector<ws> env; ws cwd; bool delayed; bool ext_on; };
 enum Ctrl { NONE, GOTO, EXIT_CTX, EXIT_PROC };
 Ctrl ctrl = NONE;
 int errorlevel = 0, exit_code = 0;
+bool of_program = false;   /* errorlevel is a program's exit code: cmd /c does not end with it when the line goes on (cmd.c.cmd_c.program_handles_it_and_echo) */
 bool echo_on = true, delayed = false, ext_on = true;
 std::vector<Ctx> ctxs;
 std::vector<Local> locals;
@@ -156,12 +158,11 @@ bool is_dir(const ws &p) { DWORD a = attrs(p); return a != 0xFFFFFFFF && (a & 0x
 bool has_wild(const ws &s) { return s.find_first_of(u"*?") != ws::npos; }
 ws dir_of(const ws &p) { size_t s = p.find_last_of(u"\\/:"); return s == ws::npos ? ws() : p.substr(0, s + 1); }
 
-/* Ctrl+C ends the command, not cmd.exe; a batch file asks whether it goes on, also after a program that took Ctrl+C itself, or
- * that ended with its exit code for another reason (sweep301 to 303 cmd.batch.*).
- * The one rule: events[0] is counted by the signal handler, before a program can have ended by the same Ctrl+C (tt_ctrl_settle),
+/* Ctrl+C and Ctrl+Break end the command, never cmd.exe; a batch file asks whether it goes on, also after a program that took the
+ * event itself, or that ended with its exit code for another reason, whatever input and output are (sweep301 to 303, 452 to 457 cmd.*).
+ * The one rule: `events` is counted by the signal handler, before a program can have ended by the same event (tt_ctrl_settle),
  * and only the main thread takes it. on_ctrl, on a thread that starts at any time later, decides nothing: it only wakes the main
- * thread, while the event is still there (bug: the program's end was compared with what that thread had or had not said yet).
- * Not recorded, so as before: Ctrl+Break, and Ctrl+C where nobody can answer, end cmd.exe (recorded: a batch file with NUL as input goes on) */
+ * thread, while the event is still there (bug: the program's end was compared with what that thread had or had not said yet) */
 CLI_API(kernel32, SetConsoleCtrlHandler, BOOL, (BOOL (WINAPI *)(DWORD), BOOL))
 CLI_API(kernel32, CancelIoEx, BOOL, (HANDLE, void *))
 CLI_API(kernel32, Sleep, void, (DWORD))
@@ -171,47 +172,36 @@ CLI_API(kernel32, WaitForMultipleObjects, DWORD, (DWORD, const HANDLE *, BOOL, D
 CLI_API(kernel32, GetFileType, DWORD, (HANDLE))
 CLI_API(kernel32, CopyFileExW, BOOL, (const WCHAR *, const WCHAR *, void *, void *, BOOL *, DWORD))
 constexpr DWORD CONTROL_C_EXIT = 0xC000013A;
-int events[2];                                 /* Ctrl+C that nobody has taken yet, Ctrl+Break */
+int events;                                    /* Ctrl+C and Ctrl+Break that nobody has taken yet */
 std::atomic<HANDLE> reading, wake;             /* the main thread reads this input; an event that ends its wait for a key */
-std::atomic<int> batches;                      /* run_batch */
-bool by_code = false;                          /* no event, but the program ended with that exit code */
-bool caught = false;                           /* the program did not end by it: no ^C before the question */
+bool by_code = false;                          /* the program ended with that exit code, by an event or not */
+bool caught = false;                           /* it did not end by the event, or ^C is written already: none before the question */
 bool came = false;                             /* this cmd took one */
 bool aborted = false;                          /* EXIT_PROC only as far as the prompt */
-bool pending() { return __atomic_load_n(&events[0], __ATOMIC_SEQ_CST) != 0; }
-bool broke_in() { return __atomic_load_n(&events[1], __ATOMIC_SEQ_CST) != 0; }
-bool stopped() { return pending() || broke_in(); }   /* a long command ends */
-void take() { if (__atomic_exchange_n(&events[0], 0, __ATOMIC_SEQ_CST)) came = true; }
+bool pending() { return __atomic_load_n(&events, __ATOMIC_SEQ_CST) != 0; }
+void take() { if (__atomic_exchange_n(&events, 0, __ATOMIC_SEQ_CST)) came = true; }
 struct Reading { explicit Reading(HANDLE h) { reading = h; } ~Reading() { reading = nullptr; } };
-/* a terminal or pseudo console for input and output */
-bool has_user()
+/* events are typed here: a terminal shows them itself */
+bool typed_here() { return tt_pcon_in_fd() >= 0 || tt_tty_fg(); }
+/* a terminal or pseudo console as input */
+bool can_answer()
 {
     DWORD m;
     HANDLE in = GetStdHandle_()((DWORD)-10);
-    return GetConsoleMode_()(in, &m) && GetConsoleMode_()(GetStdHandle_()((DWORD)-11), &m) && (tt_pcon_in_fd() >= 0 || tt_console_tty_kind(in) == 'i');
-}
-bool can_answer() { return has_user() && (tt_pcon_in_fd() >= 0 || tt_tty_fg()); }
-bool input_is_nul()
-{
-    DWORD m;
-    HANDLE in = GetStdHandle_()((DWORD)-10);
-    return GetFileType_()(in) == 2 /* FILE_TYPE_CHAR */ && !GetConsoleMode_()(in, &m);
+    return GetConsoleMode_()(in, &m) && (tt_pcon_in_fd() >= 0 || tt_console_tty_kind(in) == 'i') && typed_here();
 }
 WINAPI BOOL on_ctrl(DWORD ev)
 {
-    if (ev) return FALSE;
-    const bool lives = can_answer() || (batches && input_is_nul());
-    if (!pending()) return TRUE;               /* taken already (asked after `batches`: the batch file may have ended since) */
-    if (!lives) return FALSE;
-    if (HANDLE h = wake) SetEvent_()(h);
+    if (ev > 1) return FALSE;
+    if (HANDLE h = wake; h && pending()) SetEvent_()(h);
     for (HANDLE h; pending() && (h = reading); Sleep_()(5)) CancelIoEx_()(h, nullptr);   /* (again: the read may only be about to wait) */
     return TRUE;
 }
-/* a program that cmd waited for ended. Its exit code alone counts only for a user, who can say that the batch file goes on */
+/* a program that cmd waited for ended */
 void program_ended(DWORD code)
 {
-    caught = pending() && code != CONTROL_C_EXIT;
-    by_code = !pending() && code == CONTROL_C_EXIT && can_answer();
+    by_code = code == CONTROL_C_EXIT;
+    caught = pending() && !by_code;
 }
 /* the names matching a pattern (FindFirstFile), without . and .., and without host names Windows cannot have: as a
  * Win32 path "x." is x, and one with a backslash leads out of the folder (del, rd /s).
@@ -1350,7 +1340,7 @@ DWORD remove_tree(const ws &d, const ws &shown, const IO &io)
     if (tt_host_protected(W(d))) return 5;
     bool ok = true, told_one = false;
     for (const FindData &f : find(d + u"\\*")) {
-        if (stopped()) return TOLD;
+        if (pending()) return TOLD;
         ws p = d + u"\\" + ws((const char16_t *)f.name);
         if ((f.attr & 0x10) && !(f.attr & 0x400)) {
             const ws ps = shown + p.substr(d.size());
@@ -1432,7 +1422,7 @@ int del_in(const ws &dir, const ws &pat, bool sub, bool force, const IO &io, int
     if ((sub || pat.find_first_not_of(u"*?.") == ws::npos) && tt_host_protected(W(dir))) { fail(io, u"Access is denied - " + dir + u"\n"); return 0; }
     DWORD broke;
     for (const FindData &f : find(dir + pat, &broke)) {
-        if (stopped()) return 0;
+        if (pending()) return 0;
         if (f.attr & 0x10) continue;
         ws p = dir + ws((const char16_t *)f.name);
         if ((f.attr & 0x01) && !force) { fail(io, u"Access is denied - " + p + u"\n"); continue; }
@@ -1450,7 +1440,7 @@ int del_in(const ws &dir, const ws &pat, bool sub, bool force, const IO &io, int
     if (broke && broke != 5) fail(io, dir + pat + u"\n" + sys_text(broke));   /* 5: nothing is said (q1440.prog.del_s_q.subfolder_denied_with_a_file) */
     if (sub)
         for (const FindData &f : find(dir + u"*"))
-            if (!stopped() && (f.attr & 0x10) && !(f.attr & 0x400)) del_in(dir + ws((const char16_t *)f.name) + u"\\", pat, true, force, io, deleted);   /* links: not entered */
+            if (!pending() && (f.attr & 0x10) && !(f.attr & 0x400)) del_in(dir + ws((const char16_t *)f.name) + u"\\", pat, true, force, io, deleted);   /* links: not entered */
     return 0;
 }
 int b_del(const ws &rest, const IO &io)
@@ -1626,7 +1616,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
             bool ascii = files[k].mode != 2; /* default for + is ASCII (/a) */
             if (!files[k].shown.empty()) say(io, files[k].shown + u"\n");
             std::string chunk;
-            if (const DWORD e = read_all(files[k].path, chunk)) { if (stopped()) return 1; fail(io, sys_text(e)); say(io, u"        0 file(s) copied.\n"); return 1; }
+            if (const DWORD e = read_all(files[k].path, chunk)) { if (pending()) return 1; fail(io, sys_text(e)); say(io, u"        0 file(s) copied.\n"); return 1; }
             if (ascii) { size_t z = chunk.find('\x1a'); if (z != std::string::npos) chunk.resize(z); }
             data.append(chunk);
         }
@@ -1643,7 +1633,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
     int rc = 0;
     bool all = yes;
     for (const CopySrc &fs : files) {
-        if (stopped()) return 1;
+        if (pending()) return 1;
         const ws &f = fs.path;
         ws target = ddir ? dfull + (dfull.back() == '\\' ? u"" : u"\\") + f.substr(f.find_last_of(u'\\') + 1) : dfull;
         if (!ieq(f, u"nul") && ieq(full_path(target), f)) {
@@ -1680,11 +1670,11 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
                 if (hd != BAD) CloseHandle_()(hd);
             }
         } else {
-            ok = move ? MoveFileExW_()(W(f), W(target), 3 /* REPLACE_EXISTING | COPY_ALLOWED */) : CopyFileExW_()(W(f), W(target), nullptr, nullptr, &events[0], 0);
+            ok = move ? MoveFileExW_()(W(f), W(target), 3 /* REPLACE_EXISTING | COPY_ALLOWED */) : CopyFileExW_()(W(f), W(target), nullptr, nullptr, &events, 0);
         }
         if (!ok && !e) e = why();
         if (ok) { done++; if (!move && !fs.shown.empty()) say(io, fs.shown + u"\n"); }
-        else if (stopped()) return 1;
+        else if (pending()) return 1;
         else { fail(io, sys_text(e)); rc = 1; }
     }
     if (broke) { fail(io, sys_text(broke)); rc = 1; }   /* what was seen went; there is more */
@@ -1799,7 +1789,7 @@ int b_type(const ws &rest, const IO &io)
         for (const ws &f : files) {
             std::string data;
             const DWORD e = read_all(f, data);
-            if (stopped()) return 1;
+            if (pending()) return 1;
             if (e && data.empty()) {
                 fail(io, sys_text(e == 3 ? 2 : e));
                 rc = 1;
@@ -1811,7 +1801,7 @@ int b_type(const ws &rest, const IO &io)
                 note(write_to(io.out, ws((const char16_t *)(data.data() + 2), (data.size() - 2) / 2), true));
             else if (io.out && io.out != BAD) {
                 bool ok = true;
-                for (size_t at = 0; ok && at < data.size() && !stopped(); at += 1 << 20) note(ok = write_all(io.out, data.substr(at, 1 << 20)));
+                for (size_t at = 0; ok && at < data.size() && !pending(); at += 1 << 20) note(ok = write_all(io.out, data.substr(at, 1 << 20)));
             }
             if (e) { fail(io, sys_text(e)); rc = 1; }
         }
@@ -1913,7 +1903,7 @@ int b_dir(const ws &rest, const IO &io)
         }
         std::vector<ws> todo{ dir };
         while (!todo.empty()) {
-            if (stopped()) return 1;
+            if (pending()) return 1;
             ws d = todo.back(); todo.pop_back();
             unsigned long long df = 0, db = 0;
             bool shown = false;
@@ -1949,7 +1939,7 @@ int b_dir(const ws &rest, const IO &io)
                 return na < nb;
             });
             for (const FindData &e : entries) {
-                if (stopped()) return 1;
+                if (pending()) return 1;
                 ws n((const char16_t *)e.name);
                 bool isd = e.attr & 0x10;
                 any = true;
@@ -2195,7 +2185,8 @@ int run_simple(ws text, IO io, int &el_policy)
             say(io, u"Press any key to continue . . . ");
             char16_t c;
             const bool ok = read_key(io.in, &c);
-            say(io, pending() ? u"^C\n" : u"\n");
+            caught = pending() && !ctxs.empty();
+            say(io, caught ? u"^C\n" : u"\n");   /* (cmd.c.cmd_c.pause: none) */
             return ok || pending() ? 0 : 1;    /* (cmd.batch.pause.n.key) */
         }
         if (name == u"path") {
@@ -2448,7 +2439,7 @@ int run_simple(ws text, IO io, int &el_policy)
         in_call = saved;
         return rc;
     }
-    if (ieq(path, self_path) && inproc_depth < 32) return cmd_run_inproc(text, io);
+    if (ieq(path, self_path) && inproc_depth < 32) { const int rc = cmd_run_inproc(text, io); of_program = true; return rc; }
     DWORD err_code = 0;
     if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode);
     HANDLE p = spawn(W(path), text, io, &err_code);
@@ -2459,6 +2450,7 @@ int run_simple(ws text, IO io, int &el_policy)
         return 1;
     }
     int rc = wait_exit(p);
+    of_program = true;
     if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode | CMD_CON_OUT_MODE);
     return rc;
 }
@@ -2949,25 +2941,26 @@ ws pipe_cmd_text(Node *n, const ws &src, bool in_block, int depth = 0)
     }
 }
 
-/* between two commands: did Ctrl+C come? A batch file asks whether it goes on. NUL as input answers nothing: it goes on
- * (cmd.batch.program.input_is_NUL). true: nothing of this command line or batch file runs any more */
+/* between two commands: did an event come, or did a program end as by one? A batch file asks whether it goes on. The end of the
+ * input is a no (cmd.c.input_pipe_closed, input_is_NUL). true: nothing of this command line or batch file runs any more */
 bool interrupted()
 {
-    const bool event = pending();
-    if (!event && !by_code && !broke_in()) return false;
+    const bool event = pending(), program = by_code || caught;
+    if (!event && !by_code) return false;
     const IO con = { GetStdHandle_()((DWORD)-10), GetStdHandle_()((DWORD)-11), GetStdHandle_()((DWORD)-12) };
-    const bool user = can_answer(), quiet = caught || (event && user);   /* (a terminal shows the user's ^C itself) */
-    DWORD code = CONTROL_C_EXIT;
+    DWORD code = CONTROL_C_EXIT, m;
+    if (!caught && (by_code || !ctxs.empty()) && !(event && typed_here() && GetConsoleMode_()(con.err, &m))) fail(con, u"^C");
     by_code = caught = false;
     take();
-    if (!broke_in() && !ctxs.empty() && (user || input_is_nul())) {
-        if (!quiet) say(con, u"^C");
+    if (ctxs.empty() && program && (!event || for_vars.empty())) return false;   /* the rest of the line runs (cmd.c.prompt.program_and_echo) */
+    if (!ctxs.empty()) {
+        const bool console = GetConsoleMode_()(con.in, &m), user = can_answer();
         for (;;) {
             say(con, u"Terminate batch job (Y/N)? ");
             ws line;
-            bool ok;
-            while (!(ok = read_line(con.in, line, true)) && pending() && !broke_in()) take();   /* (Ctrl+C: the question stays) */
-            if (!ok && !user) say(con, u"\n");
+            bool ok = false;
+            if (user || !console) while (!(ok = read_line(con.in, line, true)) && pending()) take();   /* (Ctrl+C: the question stays) */
+            if (!user) say(con, line + u"\n");     /* (only a console shows what it reads) */
             line = ltrim(line);
             const char16_t c = line.empty() ? u'\0' : lc(line[0]);
             if (ok ? c == 'n' : !user) return false;
@@ -2975,7 +2968,7 @@ bool interrupted()
             if (c == 'y') { code = 0xFF; break; }
         }
     }
-    aborted = user && !broke_in();
+    aborted = true;
     ctrl = EXIT_PROC; exit_code = (int)code;
     return true;
 }
@@ -3087,7 +3080,11 @@ int exec(Node *n, const ws &src, IO io)
     } else if (n->kind == Node::FOR) rc = exec_for(n, rio);
     else {
         int el_policy = 0;
+        const int el = errorlevel;
+        const bool was = of_program;
+        of_program = false;
         rc = run_simple(n->text, rio, el_policy);
+        if (!rc && errorlevel == el) of_program = was;
         if (ctrl != EXIT_PROC) {
             if (el_policy == 0) errorlevel = rc;
             else if (el_policy == 1 && (rc || is_cmd_file())) errorlevel = rc;
@@ -3127,7 +3124,9 @@ int run_text(const ws &text, IO io, bool batch_line)
         ws lt = ltrim(text);
         say(io, u"\n" + prompt_text() + lt + (lt.find_first_of(u" \t") != ws::npos ? u" \n" : u"\n"));
     }
-    return exec(n.get(), text, io);
+    const int rc = exec(n.get(), text, io);
+    if (!batch_line && ctrl == NONE && (by_code || caught)) interrupted();   /* the ^C of the last program */
+    return rc;
 }
 
 void batch_args_of(Ctx &c, const ws &invoked, const ws &args)
@@ -3178,7 +3177,6 @@ int run_batch(const ws &file, const ws &invoked, const ws &args, IO io, const ws
         c.pos = at;
     } else if (!load_batch(c, file, invoked, args, io)) return 1;
     ctxs.push_back(std::move(c));
-    batches++;
     const bool s_echo = echo_on;
     int last_rc = 0;
     for (;;) {
@@ -3229,7 +3227,6 @@ int run_batch(const ws &file, const ws &invoked, const ws &args, IO io, const ws
     }
     chain_req.pending = false;
     ctxs.pop_back();
-    batches--;
     if (ctxs.empty()) echo_on = s_echo;        /* (bug: no prompt any more after a batch file with echo off) */
     return last_rc ? last_rc : errorlevel;
 }
@@ -3287,7 +3284,7 @@ int cmd_exec_cmdline(const ws &s, IO io)
         int rc = run_text(expand_percent(c), io, false);
         const bool ends = ctrl == EXIT_PROC && (mode == 'c' || !aborted);
         aborted = false;
-        if (mode == 'c' || ends) return ends ? exit_code : (rc ? rc : errorlevel);
+        if (mode == 'c' || ends) return ends ? exit_code : (rc || of_program ? rc : errorlevel);
         ctrl = NONE;
     }
     /* commands from standard input */
@@ -3295,13 +3292,13 @@ int cmd_exec_cmdline(const ws &s, IO io)
     bool console = GetConsoleMode_()(io.in, &cm);
     if (console && !mode) say(io, version_text() + u"\n(c) Microsoft Corporation. All rights reserved.\n");
     for (;;) {
-        if (broke_in() || (pending() && !(console && can_answer()))) return (int)CONTROL_C_EXIT;   /* (the cmd that started this one asks) */
-        take(); by_code = caught = false;      /* a new prompt is what Ctrl+C gives here */
+        take(); by_code = caught = false;      /* a new prompt, or the next line, is what Ctrl+C gives here */
         if (console && echo_on) say(io, u"\n" + prompt_text());
         ws line;
-        if (!read_line(io.in, line, true)) { if (stopped()) continue; return 0; }
+        if (!read_line(io.in, line, true)) { if (pending()) continue; return 0; }
+        take();                                /* (it came before this line) */
         run_text(expand_percent(line), io, false);
-        const bool back = aborted && console;
+        const bool back = aborted;
         aborted = false;
         if (ctrl == EXIT_PROC && !back) return exit_code;
         ctrl = NONE;
@@ -3330,7 +3327,7 @@ int cmd_run_inproc(const ws &cmdline, IO io)
     const bool s_came = came;
     came = false;
     int rc = cmd_exec_cmdline(cmdline, io);
-    if (came) __atomic_fetch_add(&events[0], 1, __ATOMIC_SEQ_CST);   /* it came to both, as to two processes */
+    if (came) __atomic_fetch_add(&events, 1, __ATOMIC_SEQ_CST);   /* it came to both, as to two processes */
     came = s_came;
     program_ended((DWORD)rc);                  /* as wait_exit */
     inproc_depth--;
@@ -3353,10 +3350,9 @@ int cmd_main()
     DWORD ml = GetModuleFileNameW_()(nullptr, mod, 1024);
     self_path = full_path(ws((const char16_t *)mod, ml < 1024 ? ml : 0));
     IO io = { GetStdHandle_()((DWORD)-10), GetStdHandle_()((DWORD)-11), GetStdHandle_()((DWORD)-12) };
-    if (has_user() || input_is_nul()) { tt_ctrl_count_in(events); SetConsoleCtrlHandler_()(on_ctrl, TRUE); }   /* else Ctrl+C ends it, as any program */
+    if (tt_console_attached()) { tt_ctrl_count_in(&events); SetConsoleCtrlHandler_()(on_ctrl, TRUE); }
     int rc = cmd_exec_cmdline(ws(cl), io);
-    if (broke_in() || (pending() && !can_answer())) rc = (int)CONTROL_C_EXIT;   /* (on_ctrl says so too, sooner or later) */
-    if ((DWORD)rc == CONTROL_C_EXIT && (came || stopped())) tt_exit_signal = SIGINT;   /* so that the script of a host shell ends too */
+    if ((DWORD)rc == CONTROL_C_EXIT && came) tt_exit_signal = SIGINT;   /* so that the script of a host shell ends too */
     return rc;
 }
 

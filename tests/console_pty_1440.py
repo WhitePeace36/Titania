@@ -543,19 +543,21 @@ def jobs_case(name, arg):
         if sig == "terminal":
             j.kill()
             return bad
-    elif name == "cmd":                        # Ctrl+C and cmd.exe: sweep301 to 303 cmd.*, with nobody to answer as before that
+    elif name == "cmd":                        # Ctrl+C, Ctrl+Break and cmd.exe: sweep301 to 303, 452 to 454, 456, 457 cmd.*
         cmd, z = [sys.argv[-2], "C:\\windows\\system32\\cmd.exe"], lambda p: "Z:" + os.path.abspath(p).replace("/", "\\")
         child = '"%s" jobs ' % z(sys.argv[-1])
         late = {"child late": "thread", "set late": "thread", "twice": "thread", "own late": "signal", "nul late": "signal"}.get(arg)
         if late:                               # cmd.exe hears of it 0.3 s later: in its signal handler, or on the thread of its control handler
             os.environ.update(TITANIA_TEST_HOOKS="1", TITANIA_TEST_CTRL_LATE=late)
         arg = arg.replace(" late", "")
+        key = b"\x1c" if arg[:6] == "break " else b"\x03"
+        arg = arg.replace("break ", "")
         def ctrl_c(ready):
             check(j.said(ready), "no " + ready.decode())
             if arg[:4] != "loop":
-                check(j.until(lambda: (waits if arg == "pause" else reads)(j), 3), "it does not read")
+                check(j.until(lambda: (waits if arg[:5] == "pause" else reads)(j), 3), "it does not read")
             time.sleep(0.05)
-            os.write(j.fd, b"\x03")
+            os.write(j.fd, key)
         def answer(line, after=0):
             check(j.until(lambda: j.out.count(b"Terminate batch job (Y/N)? ") > after and reads(j), 3), "no question %d" % after)
             os.write(j.fd, line + b"\r")
@@ -569,21 +571,85 @@ def jobs_case(name, arg):
             r = subprocess.run(run + [what] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
             check(r.returncode == 0, "%s ended with %d: %r" % (what, r.returncode, r.stdout))
             return r.stdout
-        if arg == "nobody":                    # nobody can answer: that exit code alone ends no batch file
+        if arg == "nobody":                    # that exit code alone brings the question: cmd.no_event.batch.program_ends_C000013A.input_is_NUL
+            r = subprocess.run(cmd + "/q /c for %i in (1 2) do echo x%i&cmd /c exit -1073741510".split(" "), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            check(r.stdout == b"x1\r\nx2\r\n", "that exit code without an event ended a loop: %r" % r.stdout)
             batch("cmd /c exit -1073741510")
             out = without("nobody", "nwcp")
             j = Job(run + ["nobody", "nwp"])   # the same with a terminal, which is not cmd's input
             check(j.finish(5) == 0, "it ended with %s" % j.code)
             for o, n in (out, 4), (j.out, 3):
-                check(o.count(b"[after] [-1073741510]") == n and b"Terminate" not in o, "%r" % o)
+                check(o.count(b"[after] [-1073741510]") == o.count(b"^CTerminate batch job (Y/N)? ") == o.count(b"Terminate") == n, "%r" % o)
+                check(o.count(b"^CTerminate batch job (Y/N)? n\r") == 1, "the answer from the pipe: %r" % o)
             return bad
-        if arg[:3] == "nul":                   # a signal to both: cmd.batch.program.input_is_NUL. Ctrl+Break ends it, as before that
-            p = subprocess.Popen(cmd + ["/c", batch(child + "sleep")], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+        if arg in RECORDED:
+            line, sig, given, out, err, code = RECORDED[arg]
+            line = line.replace("SLEEP", child.replace('"', "") + "sleep")
+            what = ["/c"] + ([batch(line[4:])] if line[:4] == "bat " else line.split(" ")) if line else []
+            if isinstance(given, str):         # a file
+                with open(os.environ["SIGNS"] + "line", "w+b") as f:
+                    f.write(given.encode())
+                source = open(os.environ["SIGNS"] + "line", "rb")
+            else:
+                source = subprocess.DEVNULL if given is None else subprocess.PIPE
+            p = subprocess.Popen(cmd + what, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if err is None else subprocess.PIPE,
+                                 start_new_session=True, preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGQUIT)])
+            if source == subprocess.PIPE and arg != "pipe empty":
+                p.stdin.write(given.replace(b"SLEEP", child.encode() + b"sleep"))
+                p.stdin.close()
+            got = p.stdout.read(1)
+            check(got == b"R", "it did not start: %r" % got)
+            time.sleep(0.05)
+            os.killpg(p.pid, sig)
+            if arg == "pipe empty":            # it waits for the answer
+                while not got.endswith(b"? ") and (c := p.stdout.read(1)):
+                    got += c
+                time.sleep(0.3)
+                check(p.poll() is None and not select.select([p.stdout], [], [], 0)[0], "it does not wait")
+                p.stdin.write(given)
+                p.stdin.close()
+            got += p.stdout.read()
+            if arg[:8] == "commands":          # (without the prompts and the commands themselves, which Windows shows)
+                check(got.startswith(b"R^C") and got.endswith(b"after\r\n"), "%r" % got)
+            else:
+                check(got == out.replace("QUESTION", "Terminate batch job (Y/N)? ").encode(), "%r" % got)
+            check(err is None or p.stderr.read() == err, "the error output")
+            check(p.wait(5) == code, "it ended with %s" % p.returncode)
+            return bad
+        if arg == "prompt line":               # cmd.c.prompt.program_and_echo
+            j = Job(cmd)
+            check(j.until(lambda: b">" in j.out and reads(j), 4), "no prompt")
+            os.write(j.fd, child.encode() + b"read line & echo [sec^ond]\r")
+            ctrl_c(b"@ready")
+            check(j.said(b"[second]", 3) and j.until(lambda: j.out.count(b">") >= 2 and reads(j), 4), "the rest of the line")
+            os.write(j.fd, b"echo [%errorlevel%]\rexit 5\r")
+            check(j.finish(5) == 5 and b"[-1073741510]" in j.out, "it ended with %s" % j.code)
+            return bad
+        if arg == "half line":                 # an event, no key: cmd.break.prompt.text_typed (with the key the terminal itself throws the text away)
+            j = Job(cmd)
+            check(j.until(lambda: b">" in j.out and reads(j), 4), "no prompt")
+            os.write(j.fd, b"echo lost")
+            time.sleep(0.05)
+            os.killpg(j.pid, signal.SIGQUIT)
+            time.sleep(0.2)
+            os.write(j.fd, b"echo [%errorlevel%]\r")
+            check(j.said(b"\nlostecho [0]", 3), "the line")
+            os.write(j.fd, b"exit 5\r")
+            check(j.finish(5) == 5, "it ended with %s" % j.code)
+            return bad
+        if arg == "pause alone":               # cmd.c.cmd_c.pause
+            j = Job(cmd + ["/c", "pause"])
+            j.asked = 1                        # (MARK: no key for this one)
+            ctrl_c(b"Press any key")
+            check(j.finish(5) == 0 and b"^C" not in j.out, "it ended with %s" % j.code)
+            return bad
+        if arg[:3] == "nul":                   # a signal to both: cmd.batch.program.input_is_NUL, cmd.break.batch.input_is_NUL
+            p = subprocess.Popen(cmd + ["/c", batch(child + "sleep")], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,   # (^C: cmd.c.output_file_error_console)
                                  preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGQUIT)])
             check(p.stdout.read(1) == b"R", "it did not start")
             os.killpg(p.pid, signal.SIGQUIT if arg == "nul break" else signal.SIGINT)
             got = p.stdout.read(), p.wait(5)
-            check(got == ((b"", -signal.SIGINT) if arg == "nul break" else (b"^CTerminate batch job (Y/N)? \r\n[after] [-1073741510]\r\n", 3)), "%r" % (got,))
+            check(got == (b"^CTerminate batch job (Y/N)? \r\n[after] [-1073741510]\r\n", 3), "%r" % (got,))
             return bad
         if arg == "type":                      # Ctrl+C ends a long output
             with open(os.environ["SIGNS"] + "big", "wb") as f:
@@ -622,21 +688,15 @@ def jobs_case(name, arg):
                 answer(b"y" if i == 4 else b"n", i)
             check(j.finish(5) == 255 and b"[lost]" not in j.out and b"[after]" not in j.out, "it ended with %s, or v kept its old value" % j.code)
             return bad
-        if arg == "commands":                  # the same for a cmd whose commands come from a file: it ends, and the batch file asks
+        if arg == "commands":                  # a cmd whose commands come from a file goes on (cmd.c.commands_from_a_pipe), then the batch file asks: it got the event too
             with open(os.environ["SIGNS"] + "line", "w", newline="") as f:
-                f.write(child + "sleep\r\necho [n^ext]\r\n")   # (sleep does not read the file)
+                f.write(child + "sleep\r\necho [n^ext]\r\nexit 5\r\n")   # (sleep does not read the file)
             j = Job(cmd + ["/c", batch("cmd <" + z(os.environ["SIGNS"] + "line"))])
             check(j.said(b"R"), "it did not start")
             time.sleep(0.05)
             os.write(j.fd, b"\x03")
             answer(b"n")
-            check(j.finish(5) == 3 and b"[after] [-1073741510]" in j.out and b"[next]" not in j.out, "it ended with %s, or went on" % j.code)
-            return bad
-        if arg == "break":                     # Ctrl+Break is not recorded: it ends cmd.exe, as before that
-            j = Job(cmd)
-            check(j.until(lambda: b">" in j.out and reads(j), 4), "no prompt")
-            os.write(j.fd, b"\x1c")
-            check(j.finish(5) == -signal.SIGINT, "it ended with %s" % j.code)
+            check(j.finish(5) == 3 and b"[after] [5]" in j.out and b"[next]" in j.out, "it ended with %s, or did not go on" % j.code)
             return bad
         if arg[:5] == "group":
             batch(child + "sleep")
@@ -692,7 +752,7 @@ def jobs_case(name, arg):
                 time.sleep(0.05)
                 answer(b"n")
             elif arg == "set":                 # no question: n is what it reads
-                check(j.until(lambda: b"^C" in j.out and reads(j), 3), "it does not read on")
+                check(j.until(lambda: (b"^C" if key == b"\x03" else b"^\\") in j.out and reads(j), 3), "it does not read on")
                 os.write(j.fd, b"n\r")
             else:                              # alone: Ctrl+C in the question, which stays
                 answer(b"y" if arg == "yes" or arg[:4] == "loop" else b"n")
@@ -763,7 +823,30 @@ CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoader
 GROUPS = {"events": [("close", how) for how in ("HUP 1", "HUP 0", "TERM 1", "terminal 1", "terminal 0", "HUP hang", "TERM none")] + [("attach", ""), ("children", "go"), ("children", "silent")],
           "cmd": [("cmd", how) for how in ("prompt", "child", "yes", "no", "alone", "set", "pause", "loop", "loop 0", "loop one", "loop wrap", "own", "walk")],
           "nobody": [("cmd", how) for how in ("nobody", "group break", "group c", "group stop", "group nul", "nul", "nul break")],
-          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break", "prompt n", "prompt y", "input nul", "input file", "commands")]}
+          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break prompt", "prompt n", "prompt y", "input nul", "input file", "commands")]}
+# cmd.exe without a terminal: its command line (bat: that line in a batch file), the event, its input (None: NUL, bytes: a pipe, a string: a file),
+# its output, its error output if that goes elsewhere, its exit code. As recorded: win-26100-q1440 run29, sweep452 to 454, 456, 457
+ENDED, INT, BREAK = "R^CQUESTION%s\r\n[after] [-1073741510]\r\n", signal.SIGINT, signal.SIGQUIT
+RECORDED = {
+    "pipe n": ("bat SLEEP", INT, b"n\r\n", ENDED % "n", None, 3),
+    "pipe y": ("bat SLEEP", INT, b"y\r\n", "R^CQUESTIONy\r\n", None, 255),
+    "pipe x n": ("bat SLEEP", INT, b"x\r\nn\r\n", ENDED % "x\r\nQUESTIONn", None, 3),
+    "pipe empty": ("bat SLEEP", INT, b"y\r\n", "R^CQUESTIONy\r\n", None, 255),
+    "pipe closed": ("bat SLEEP", INT, b"", ENDED % "", None, 3),
+    "file n": ("bat SLEEP", INT, "n\r\n", ENDED % "n", None, 3),
+    "file y": ("bat SLEEP", INT, "y\r\n", "R^CQUESTIONy\r\n", None, 255),
+    "two outputs": ("bat SLEEP", INT, None, "RQUESTION\r\n[after] [-1073741510]\r\n", b"^C", 3),
+    "handled": ("bat SLEEP 130", INT, b"y\r\n", "RHQUESTIONy\r\n", None, 255),
+    "handled by Break": ("bat SLEEP 130", BREAK, b"n\r\n", "RHQUESTIONn\r\n[after] [130]\r\n", None, 3),
+    "another cmd": ("bat cmd /d /c SLEEP", INT, b"y\r\n", "R^C^CQUESTIONy\r\n", None, 255),
+    "/c handled": ("SLEEP 7", INT, None, "RH", None, 7),
+    "/c handled by Break": ("SLEEP 7", BREAK, None, "RH", None, 7),
+    "/c handled & echo": ("SLEEP 7 & echo second", INT, None, "RHsecond\r\n", None, 0),
+    "/c ended": ("SLEEP", INT, None, "R^C", None, -INT),
+    "commands from a pipe": ("", INT, b"SLEEP\r\necho after\r\nexit 5\r\n", "", None, 5),
+    "commands and Break": ("", BREAK, b"SLEEP\r\necho after\r\nexit 5\r\n", "", None, 5),
+}
+GROUPS["recorded"] = [("cmd", how) for how in list(RECORDED) + ["prompt line", "half line", "pause alone", "break child", "break set", "break pause", "break yes", "break loop wrap"]]
 
 
 def jobs():
@@ -780,7 +863,7 @@ def jobs():
     which = sys.argv[2] if len(sys.argv) > 4 else "1/1"   # a name, or K/N: one part of N
     part = re.fullmatch(r"(\d+)/(\d+)", which)
     todo = CASES[int(part[1]) - 1::int(part[2])] if part else GROUPS.get(which) or [c for c in CASES if c[0] == which]
-    if which in ("cmd", "nobody", "late"):                       # (makes the prefix with cmd.exe in it, if it is new)
+    if which in ("cmd", "nobody", "late", "recorded"):                       # (makes the prefix with cmd.exe in it, if it is new)
         subprocess.run([sys.argv[-2], sys.argv[-1], "jobs", "none"], stdin=subprocess.DEVNULL)
     failed, running, total = 0, 0, len(todo)
     while todo or running:
