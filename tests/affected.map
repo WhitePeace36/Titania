@@ -11581,3 +11581,11 @@ src/xaudio2.cpp               ^test_audio_fx_1440\b
 src/xaudio2_fx.cpp            ^test_audio_fx_1440\b
 src/audio.cpp                 ^test_audio_fx_1440\b
 tests/test_audio_fx_1440.c    ^test_audio_fx_1440\b
+
+src/dinput.cpp                ^test_dinput_hid_1440\b
+src/winmm_joy.cpp             ^test_dinput_hid_1440\b
+src/hid.cpp                   ^test_dinput_hid_1440\b
+src/user32_rawpads.cpp        ^test_dinput_hid_1440\b
+src/util/pad_layout.h         ^test_dinput_hid_1440\b
+src/util/hid_pad_report.h     ^test_dinput_hid_1440\b
+tests/test_dinput_hid_1440.c  ^test_dinput_hid_1440\b

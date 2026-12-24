@@ -195,6 +195,8 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/sa_copy.h` | The `SECURITY_ATTRIBUTES` of a creation call: a checked copy for a function that makes more than one object from it (two calls that read the program's memory can see two descriptors), the `NTSTATUS` of an error of `tt_sa_check`, and whether that error still lets the call open an object that exists | `tt_sa_copy`, `tt_sa_status`, `tt_sa_refuses_new` |
 | `include/module_lookup.h` | A loaded module by address or name inside a read section, and its whole lowercase base name: `tt_module::name` holds only 63 bytes, compare names with `tt::module_full_name` in buffers of `tt::module_name_max` | `tt::with_module_by_addr`, `tt::with_module_by_name`, `tt::module_full_name`, `tt::module_name_max` |
 | `src/loader_internal.h` | Makes a `tt_module` with its name (a long one stands in full behind the struct); never `calloc` one | `tt_loader::module_alloc` |
+| `src/util/pad_layout.h` | Windows DirectInput and winmm Xbox-class gamepad layout (5 axes with shared Z = LT - RT resting at center, 10 buttons without Guide), shared by `src/dinput.cpp` and `src/winmm_joy.cpp` | `TT_PAD_COMBINED_Z`, `tt_pad_layout`, `tt_pad_layout_of`, `tt_pad_combined_z` |
+| `src/util/hid_pad_report.h` | Synthetic HID input report encoder matching `tt_hid_describe_pad`, shared by `src/user32_rawpads.cpp` and `src/hid.cpp` | `TT_HID_PAD_REPORT_MAX`, `tt_hid_pad_report` |
 
 ## Adding New Helpers
 - Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.
