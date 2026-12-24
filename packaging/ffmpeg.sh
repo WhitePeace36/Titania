@@ -22,11 +22,11 @@
 # and muxers it maps, as the 64-bit system FFmpeg has them: H.264 through libx264, FFmpeg's own AAC,
 # AC-3, FLAC, MP2, MPEG-1/2/4, MJPEG, WMA 1/2 and PCM, and the MP4/MOV/3GP/ASF/MP3/ADTS/WAVE/AVI/FLAC/AC-3
 # muxers.
-# i386 is C only by default: inline asm addresses tables absolutely on i386, i.e. text relocations in a
-# shared library (h264_cabac, swscale), and the build fails if any are left. FFMPEG_X86ASM=1 adds the nasm
-# SIMD code (much faster H.264/HEVC/VP9 decoding; needs nasm, and must pass the same check). x86_64 code
-# is position-independent: inline asm always, the nasm SIMD code when nasm is on PATH (FFMPEG_X86ASM=0:
-# never); FFmpeg and x264 dropped yasm.
+# i386 is C only: the inline asm and the nasm SIMD code both address their tables absolutely on i386, i.e.
+# text relocations in a shared library, and the build fails if any are left. FFMPEG_X86ASM=1 tries the nasm
+# code anyway and fails that check with FFmpeg 9.1 and x264 165 (the H.264, HEVC, VP9 and swscale code; -DPIC
+# does not help): only for testing a later release. x86_64 code is position-independent: inline asm always, the
+# nasm SIMD code when nasm is on PATH (FFMPEG_X86ASM=0: never); FFmpeg and x264 dropped yasm.
 set -euf   # -f: the decoder lists hold patterns for configure (pcm_*), not file globs
 src=$1
 out=$2

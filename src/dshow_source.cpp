@@ -1109,7 +1109,7 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
         planes[0] = p; lines[0] = s;
         planes[1] = yv12 ? b : a; planes[2] = yv12 ? a : b; lines[1] = lines[2] = cs;
     }
-    av.sws_scale(sws_, f->data, f->linesize, 0, f->height, planes, lines);
+    tt_av_scale(sws_, f->data, f->linesize, f->height, of_->pix, (int)ow_, (int)oh_, planes, lines);
     smp->SetActualDataLength(need);
     REFERENCE_TIME st = (REFERENCE_TIME)((t - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((t + dur - s_->start_) / s_->rate_);
     smp->SetTime(&st, &en);
