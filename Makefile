@@ -861,7 +861,7 @@ $(BUILD)/tests/test_install_data_1440.exe: TEST_LIBS += -lmsi
 $(BUILD)/tests/test_links_1440.exe: | $(BUILD)/tests/list_faults.so
 $(BUILD)/tests/test_install_data_1440.exe: | $(BUILD)/tests/list_faults.so $(BUILD)/tests/msi.exe
 $(BUILD)/tests/test_bits_1440.exe $(BUILD)/tests/test_wininet_1440.exe: | $(BUILD)/tests/list_faults.so
-$(BUILD)/tests/one_dirent.so $(BUILD)/tests/folder_faults.so $(BUILD)/tests/list_faults.so $(BUILD)/tests/file_calls.so $(BUILD)/tests/name_race.so $(BUILD)/tests/fs_faces.so $(BUILD)/tests/folder_during.so $(BUILD)/tests/env_start_faults.so $(BUILD)/tests/affinity_faults.so $(BUILD)/tests/fake_evdev.so $(BUILD)/tests/cwd_race.so $(BUILD)/tests/gl_watch.so $(BUILD)/tests/slow_open.so $(BUILD)/tests/view_cut_hooks.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
+$(BUILD)/tests/one_dirent.so $(BUILD)/tests/folder_faults.so $(BUILD)/tests/list_faults.so $(BUILD)/tests/file_calls.so $(BUILD)/tests/name_race.so $(BUILD)/tests/fs_faces.so $(BUILD)/tests/folder_during.so $(BUILD)/tests/env_start_faults.so $(BUILD)/tests/affinity_faults.so $(BUILD)/tests/fake_evdev.so $(BUILD)/tests/cwd_race.so $(BUILD)/tests/gl_watch.so $(BUILD)/tests/no_fifo.so $(BUILD)/tests/slow_open.so $(BUILD)/tests/view_cut_hooks.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/held_sync.so: tests/held_sync.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
@@ -1599,7 +1599,7 @@ $(BUILD)/tests/dcomp.exe: tests/dcomp.cpp tests/test_hooks.h tests/parts.h | $(B
 	$(MINGWXX) -O2 -static -o $@ $< -ldcomp -ld3d11 -ldxgi -luser32 -luuid
 $(BUILD)/tests/test_dcomp_alpha_1440.exe: tests/test_dcomp_alpha_1440.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $< -ldcomp -ld3d11 -ldxgi -lopengl32 -lgdi32 -luser32 -luuid
-$(BUILD)/tests/test_present_unseen_1440.exe: tests/test_present_unseen_1440.cpp | $(BUILD)/tests
+$(BUILD)/tests/test_present_unseen_1440.exe: tests/test_present_unseen_1440.cpp | $(BUILD)/tests $(BUILD)/tests/no_fifo.so
 	$(MINGWXX) -O2 -static -o $@ $< -ld3d11 -ld3d12 -ldxgi -lgdi32 -luser32 -luuid
 $(BUILD)/tests/cxx.exe $(BUILD)/tests/test_split_unwind_1440.exe: $(BUILD)/tests/%.exe: tests/%.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $<
