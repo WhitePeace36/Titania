@@ -645,6 +645,7 @@ static void client_size(tt_window *w, int *cw, int *ch)
     *cw = std::max<LONG>(0, c.right - c.left);
     *ch = std::max<LONG>(0, c.bottom - c.top);
 }
+int tt_window_glass(const tt_window *w);   /* user32_ext.cpp */
 /* exact: UpdateLayeredWindow was given the size */
 static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
 {
@@ -675,8 +676,8 @@ static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
     if (!b) b = new_bitmap(1, 1, 32);   /* a window too big for a surface: drawing is clipped away */
     b->window_surface = true; b->stock = true; b->owned = false;
     std::shared_ptr<uint8_t> bk(b->mem, free);
-    uint32_t *px = (uint32_t *)b->top;
-    for (long i = 0; i < (long)b->w * b->h; i++) px[i] = 0xFFFFFF;   /* a new window is white until painted (the 1x1 fallback too: review 87 R1) */
+    uint32_t *px = (uint32_t *)b->top, fresh = tt_window_glass(top) == 1 ? 0 : 0xFFFFFF;
+    for (long i = 0; i < (long)b->w * b->h; i++) px[i] = fresh;   /* a new window is white until painted (the 1x1 fallback too: review 87 R1), one of glass is empty */
     auto [it, ins] = surfaces.emplace(top->hwnd, gdi_surface_entry{ top->hwnd, b, std::move(bk), {}, false, 0, 0, false });
     b->surface_entry = &it->second;
     return b;
@@ -841,6 +842,7 @@ struct pending_present {
     RECT damage;
     bool has_damage;
     uint64_t seq;
+    bool layers;   /* what shows depends on where the children are: tt_layered_compose first */
 };
 static void collect_surface_locked(gdi_surface_entry &e, std::vector<pending_present> &out)
 {
@@ -850,7 +852,8 @@ static void collect_surface_locked(gdi_surface_entry &e, std::vector<pending_pre
     if (!top) return;
     gdi_bitmap *b = e.bmp;
     e.seq++;
-    out.push_back({ top->hwnd, top->wl, e.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, e.pending, true, e.seq });
+    out.push_back({ top->hwnd, top->wl, e.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, e.pending, true, e.seq,
+                    (top->exstyle & 0x280000u /* WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP */) || (top->ulw_flags & 0xC0 /* W_F_SHEET | W_F_BLUR */) });
 }
 static void dispatch_presents(const std::vector<pending_present> &jobs)
 {
@@ -866,8 +869,8 @@ static void dispatch_presents(const std::vector<pending_present> &jobs)
             if (tt_trace_budget(&present_n, "GDI present"))
                 TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", j.hwnd, j.w, j.h, (long)dmg->left, (long)dmg->top, (long)dmg->right, (long)dmg->bottom);
         }
-        /* only its layered children show: where they are now */
-        if (tt_window *t = tt_window_get(j.hwnd); t && (t->exstyle & 0x280000u /* WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP */) && tt_window_hidden_layer(t, false, NULL)) tt_layered_compose(t);
+        /* only its layered children show, or they are what is opaque on glass: where they are now */
+        if (j.layers) if (tt_window *t = tt_window_get(j.hwnd); t && (tt_window_hidden_layer(t, false, NULL) || (t->ulw_flags & 0xC0))) tt_layered_compose(t);
         tt_wl_present_surface(j.wl, j.px, j.w, j.h, j.pitch, dmg, j.seq);
     }
 }
@@ -903,6 +906,25 @@ void tt_gdi_embed_reflush(HWND e)
         }
     }
     if (found) tt_xembed_present(job.hwnd, job.px, job.w, job.h, job.pitch, NULL);
+}
+/* A window became glass or opaque again: its picture goes to the compositor once more. Nothing drawn yet: Windows shows
+ * what is behind such a window, not white (sweep180, q1440.tree.top_level.*.window_does_not_paint) */
+void tt_gdi_window_glass(HWND h, bool see_through)
+{
+    std::vector<pending_present> jobs;
+    {
+        gdi_guard g;
+        auto it = surfaces.find(h);
+        if (it == surfaces.end()) return;
+        gdi_surface_entry &e = it->second;
+        gdi_bitmap *b = e.bmp;
+        if (!e.drawn) { std::fill_n((uint32_t *)b->top, (size_t)b->w * b->h, see_through ? 0u : 0xFFFFFFu); return; }   /* (as window_surface) */
+        e.pending = { 0, 0, b->w, b->h };
+        if (!e.has_pending) { e.has_pending = true; e.since = mono_ms(); }
+        if (defer_depth > 0) return;   /* (goes out with the batch) */
+        collect_surface_locked(e, jobs);
+    }
+    dispatch_presents(jobs);
 }
 void tt_gdi_flush(void)
 {

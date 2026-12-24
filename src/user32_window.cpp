@@ -839,7 +839,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup) {
         struct tt_wl_window *wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
         __atomic_store_n(&w->wl, wl, __ATOMIC_RELEASE);
-        if (wl) tt_devnotify_ensure_watcher();
+        if (wl) {
+            tt_layered_compose(w);   /* what WM_CREATE set: layered attributes, a region, a sheet of glass */
+            tt_devnotify_ensure_watcher();
+        }
     }
     window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before the size messages and before it is shown (Windows' order) */
     if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);

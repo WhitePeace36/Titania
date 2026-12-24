@@ -238,7 +238,9 @@ static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
 #define ULW_OPAQUE_ 4
 #define ULW_EX_NORESIZE_ 8
 /* Bits of tt_window::ulw_flags above the ULW_* flags */
-enum : uint8_t { ULW_F_DRAWN = 0x10 /* UpdateLayeredWindow has drawn */, W_F_LATE = 0x20 /* WS_EX_LAYERED came after creation */ };
+enum : uint8_t { ULW_F_DRAWN = 0x10 /* UpdateLayeredWindow has drawn */, W_F_LATE = 0x20 /* WS_EX_LAYERED came after creation */,
+                 W_F_FRAME = 0x08 /* its frame is not plain white */, W_F_SHEET = 0x40 /* DwmExtendFrameIntoClientArea(-1) */,
+                 W_F_BLUR = 0x80 /* DwmEnableBlurBehindWindow; both: gdi_region.cpp collect_surface_locked knows them too */ };
 /* Which windows have a bitmap to draw into, and whether the screen shows it: as recorded on Windows 11 26100 (sweep121,
  * rows q1440.top.* and q1440.child.aware.*). A top-level and a layered window have one of their own, other children use
  * their parent's. WS_EX_NOREDIRECTIONBITMAP (0x200000) takes it away from a window with one of its own, except from
@@ -333,6 +335,32 @@ void tt_layered_sync_input_region(tt_window *w)
     tt_wl_set_input_region(wl, has ? &in : nullptr);
     if (has) pixman_region32_fini(&in);
 }
+/* Does the alpha of a window's pixels count? 0: no, it is opaque; 1: yes, what is behind the window shows; 2: yes, over the
+ * white frame, the window stays opaque. As recorded (Windows 11 26100, sweep180, rows q1440.glass.*): blur behind any window
+ * and a sheet of glass without a frame are 1, a sheet of glass with a frame is 2. What is not recorded stays opaque. */
+int tt_window_glass(const tt_window *w)
+{
+    uint8_t f = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
+    if (!(f & (W_F_SHEET | W_F_BLUR)) || tt_is_child(w)) return 0;
+    if ((w->exstyle & WS_EX_LAYERED_) && (__atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) != 1 || (__atomic_load_n(&w->lw_flags, __ATOMIC_ACQUIRE) & LWA_COLORKEY_))) return 0;
+    if (!(f & W_F_SHEET) || !(w->style & 0x00C40000u /* WS_CAPTION | WS_THICKFRAME */)) return 1;
+    return (w->style & 0x00C40000u) == 0x00C40000u && !(f & (W_F_BLUR | W_F_FRAME)) ? 2 : 0;
+}
+void tt_gdi_window_glass(HWND h, bool see_through);   /* gdi_region.cpp */
+void tt_wl_set_glass(struct tt_wl_window *ww, int glass, const pixman_region32_t *solid);   /* wayland_surface.cpp */
+/* what: 0 the colour of the frame, 1 the sheet of glass, 2 blur behind */
+void tt_window_set_glass(tt_window *w, int what, bool on)
+{
+    int before = tt_window_glass(w);
+    uint8_t bit = what == 0 ? W_F_FRAME : what == 1 ? W_F_SHEET : W_F_BLUR;
+    if (on) __atomic_or_fetch(&w->ulw_flags, bit, __ATOMIC_RELEASE);
+    else __atomic_and_fetch(&w->ulw_flags, (uint8_t)~bit, __ATOMIC_RELEASE);
+    int now = tt_window_glass(w);
+    if (now == before) return;
+    if (!now) tt_wl_set_glass(__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE), 0, nullptr);
+    tt_layered_compose(w);
+    tt_gdi_window_glass(w->hwnd, now == 1);
+}
 void tt_layered_compose(tt_window *w)
 {
     if (!w) return;
@@ -349,6 +377,14 @@ void tt_layered_compose(tt_window *w)
             if (w->ulw_flags & ULW_ALPHA_) { a = w->ulw_alpha; pa = w->ulw_pixel_alpha; }
             if (w->ulw_flags & ULW_COLORKEY_) key = w->ulw_key & 0xFFFFFF;
         }
+    }
+    if (w->ulw_flags & (W_F_SHEET | W_F_BLUR)) {
+        int glass = tt_window_glass(w);
+        pixman_region32_t solid;   /* its layered children are opaque, their alpha means nothing */
+        pixman_region32_init(&solid);
+        if (glass) layers_below(w, false, 0, &solid);
+        tt_wl_set_glass(wl, glass, &solid);
+        pixman_region32_fini(&solid);
     }
     pixman_region32_t clip;
     bool has = region_in_buffer(w, &clip);
@@ -455,7 +491,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
         }
     }
     bool drawn = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2;
-    __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | W_F_FRAME | W_F_SHEET | W_F_BLUR | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
     __atomic_or_fetch(&w->ulw_flags, (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_)), __ATOMIC_RELEASE);
     w->ulw_key = key;
     w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */

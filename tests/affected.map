@@ -11095,3 +11095,11 @@ src/util/run_dir.h             ^test_env_rundir_1440 (left|nodir)\b
 src/spawn.cpp                  ^test_env_rundir_1440 nopidfd\b
 tests/test_env_rundir_1440.c   ^test_env_rundir_1440\b
 tests/env_rundir_1440.sh       ^test_env_rundir_1440\b
+src/misc.cpp                   ^test_dwm_glass_1440\b
+src/user32_ext.cpp             ^test_dwm_glass_1440\b
+src/user32_window.cpp          ^test_dwm_glass_1440\b
+src/gdi_region.cpp             ^test_dwm_glass_1440\b
+src/wayland_surface.cpp        ^test_dwm_glass_1440\b
+src/wayland_popup.cpp          ^test_dwm_glass_1440\b
+tests/test_dwm_glass_1440.c    ^test_dwm_glass_1440\b
+tests/glass_wire.awk           ^test_dwm_glass_1440\b

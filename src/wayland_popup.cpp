@@ -961,8 +961,9 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->amod) wp_alpha_modifier_surface_v1_destroy(ww->amod);
     ww->amod = NULL; ww->amod_for = NULL; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;
     if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
+    if (ww->c_solid_on) pixman_region32_fini(&ww->c_solid);
     if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
-    ww->c_clip_on = ww->in_on = false;
+    ww->c_clip_on = ww->c_solid_on = ww->in_on = false;
     pace_detach(ww);
     free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
     free(ww->cached_title); ww->cached_title = NULL;
