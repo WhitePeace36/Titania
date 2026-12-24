@@ -367,7 +367,7 @@ static void test_win32u_user(HMODULE w32)
     ULONG (WINAPI *pGetAtomName)(ATOM, W32_US *) = (void *)GetProcAddress(w32, "NtUserGetAtomName");
     ATOM (WINAPI *pRegMsg)(W32_US *) = (void *)GetProcAddress(w32, "NtUserRegisterWindowMessage");
     BOOL (WINAPI *pPostMsg)(HWND, UINT, WPARAM, LPARAM) = (void *)GetProcAddress(w32, "NtUserPostMessage");
-    BOOL (WINAPI *pPeekMsg)(MSG *, HWND, UINT, UINT, UINT) = (void *)GetProcAddress(w32, "NtUserPeekMessage");
+    BOOL (WINAPI *pPeekMsg)(MSG *, HWND, UINT, UINT, UINT, UINT) = (void *)GetProcAddress(w32, "NtUserPeekMessage");
     BOOL (WINAPI *pTransMsg)(const MSG *, UINT) = (void *)GetProcAddress(w32, "NtUserTranslateMessage");
     LRESULT (WINAPI *pDispMsg)(const MSG *) = (void *)GetProcAddress(w32, "NtUserDispatchMessage");
     LRESULT (WINAPI *pMsgCall)(HWND, UINT, WPARAM, LPARAM, void *, DWORD, BOOL) = (void *)GetProcAddress(w32, "NtUserMessageCall");
@@ -384,10 +384,10 @@ static void test_win32u_user(HMODULE w32)
         (void *)GetProcAddress(w32, "NtUserThunkedMenuItemInfo");
     BOOL (WINAPI *pSetMenu)(HWND, HMENU, BOOL) = (void *)GetProcAddress(w32, "NtUserSetMenu");
     HWND (WINAPI *pWinFromPt)(LONG, LONG) = (void *)GetProcAddress(w32, "NtUserWindowFromPoint");
-    BOOL (WINAPI *pGetCurPos)(POINT *) = (void *)GetProcAddress(w32, "NtUserGetCursorPos");
+    BOOL (WINAPI *pGetCurPos)(POINT *, UINT) = (void *)GetProcAddress(w32, "NtUserGetCursorPos");
     BOOL (WINAPI *pGetKbdName)(WCHAR *) = (void *)GetProcAddress(w32, "NtUserGetKeyboardLayoutName");
-    UINT (WINAPI *pMapVK)(UINT, UINT, HKL) = (void *)GetProcAddress(w32, "NtUserMapVirtualKeyEx");
-    WORD (WINAPI *pVkScan)(WCHAR, HKL) = (void *)GetProcAddress(w32, "NtUserVkKeyScanEx");
+    UINT (WINAPI *pMapVK)(UINT, UINT, HKL, UINT) = (void *)GetProcAddress(w32, "NtUserMapVirtualKeyEx");
+    WORD (WINAPI *pVkScan)(WCHAR, HKL, UINT) = (void *)GetProcAddress(w32, "NtUserVkKeyScanEx");
     BOOL (WINAPI *pEnMipThread)(void) = (void *)GetProcAddress(w32, "NtUserEnableMouseInPointerForThread");
     BOOL (WINAPI *pRegTP)(BOOL) = (void *)GetProcAddress(w32, "NtUserRegisterTouchPadCapable");
     BOOL (WINAPI *pModStartup)(DWORD, DWORD) = (void *)GetProcAddress(w32, "NtUserModifyUserStartupInfoFlags");
@@ -513,7 +513,7 @@ static void test_win32u_user(HMODULE w32)
     CHECK(pPostMsg(hw, WM_USER + 7, 111, 222));
     MSG msg;
     memset(&msg, 0, sizeof msg);
-    CHECK(pPeekMsg(&msg, hw, WM_USER + 7, WM_USER + 7, PM_REMOVE) && msg.wParam == 111 && msg.lParam == 222);
+    CHECK(pPeekMsg(&msg, hw, WM_USER + 7, WM_USER + 7, PM_REMOVE, 0) && msg.wParam == 111 && msg.lParam == 222);
     pTransMsg(&msg, 0);
     pDispMsg(&msg);
     CHECK(pMsgCall(hw, WM_NULL, 0, 0, NULL, 0x02b1 /* SendMessage */, FALSE) == 0);
@@ -553,12 +553,12 @@ static void test_win32u_user(HMODULE w32)
 
     /* Input, Keyboard, DPI, SysParams, StartupFlags */
     POINT cpt = { -1, -1 };
-    CHECK(pGetCurPos(&cpt));
+    CHECK(pGetCurPos(&cpt, 0));
     (void)pWinFromPt(0, 0);
     WCHAR kbd[16] = { 0 };
     CHECK(pGetKbdName(kbd) && kbd[0] != 0);
-    CHECK(pMapVK('A', MAPVK_VK_TO_CHAR, NULL) == 'A');
-    CHECK((pVkScan(L'a', NULL) & 0xFF) == 'A');
+    CHECK(pMapVK('A', MAPVK_VK_TO_CHAR, NULL, 0) == 'A');
+    CHECK((pVkScan(L'a', NULL, 0) & 0xFF) == 'A');
     CHECK(pEnMipThread());
     CHECK(pRegTP(TRUE));
     CHECK(pModStartup(0x1, 0x1));
@@ -623,10 +623,10 @@ static void test_win32u_user(HMODULE w32)
     CHECK(pDestroyCur(cur, 0));
 
     /* Bad-pointer safety (must not fault) */
-    CHECK(!pGetCurPos((POINT *)(ULONG_PTR)0x1234));
+    CHECK(!pGetCurPos((POINT *)(ULONG_PTR)0x1234, 0));
     CHECK(!pGetAtomName(1, (W32_US *)(ULONG_PTR)0x1234));
     CHECK(!pGetClsName(hw, FALSE, (W32_US *)(ULONG_PTR)0x1234));
-    CHECK(!pPeekMsg((MSG *)(ULONG_PTR)0x1234, hw, 0, 0, 0));
+    CHECK(!pPeekMsg((MSG *)(ULONG_PTR)0x1234, hw, 0, 0, 0, 0));
     CHECK(pBuildProps(hw, 1, (W32_PROP_LIST *)(ULONG_PTR)0x1234, &pcnt) != 0);
     CHECK(pBuildNames(NULL, 64, (W32_NAME_LIST *)(ULONG_PTR)0x1234, &nret) != 0);
     CHECK(pBuildHimc(0, 1, (HANDLE *)(ULONG_PTR)0x1234, &hcnt) != 0);
@@ -658,7 +658,12 @@ static void test_round2_regressions(HMODULE w32)
     NTSTATUS (WINAPI *pSetClip)(UINT, HANDLE, W32_SET_CLIP *) = (void *)GetProcAddress(w32, "NtUserSetClipboardData");
     NTSTATUS (WINAPI *pEnumDispDev)(W32_US *, DWORD, void *, DWORD) = (void *)GetProcAddress(w32, "NtUserEnumDisplayDevices");
     BOOL (WINAPI *pEnumDispSet)(W32_US *, DWORD, void *, DWORD) = (void *)GetProcAddress(w32, "NtUserEnumDisplaySettings");
-    LONG (WINAPI *pQueryDispCfg)(UINT32, UINT32 *, void *, UINT32 *, void *, UINT32 *) =
+#ifdef _WIN64
+#define QDC_TOPOLOGY(...) , __VA_ARGS__
+#else   /* x86: 20 bytes (tests/conformance/windows-26100-i386-pops.tsv) */
+#define QDC_TOPOLOGY(...)
+#endif
+    LONG (WINAPI *pQueryDispCfg)(UINT32, UINT32 *, void *, UINT32 *, void * QDC_TOPOLOGY(UINT32 *)) =
         (void *)GetProcAddress(w32, "NtUserQueryDisplayConfig");
     UINT (WINAPI *pThunkMenuItem)(HMENU, UINT, UINT, UINT, MENUITEMINFOW *, W32_US *) =
         (void *)GetProcAddress(w32, "NtUserThunkedMenuItemInfo");
@@ -770,7 +775,7 @@ static void test_round2_regressions(HMODULE w32)
     CHECK(pEnumDispDev(NULL, 0, (void *)(ULONG_PTR)0x1234, 0) != 0);
     CHECK(!pEnumDispSet(NULL, ENUM_CURRENT_SETTINGS, (void *)(ULONG_PTR)0x1234, 0));
     UINT32 qnp = 1, qnm = 2;
-    CHECK(pQueryDispCfg(1, &qnp, (void *)(ULONG_PTR)0x1234, &qnm, (void *)(ULONG_PTR)0x5678, NULL) != 0);
+    CHECK(pQueryDispCfg(1, &qnp, (void *)(ULONG_PTR)0x1234, &qnm, (void *)(ULONG_PTR)0x5678 QDC_TOPOLOGY(NULL)) != 0);
     struct { int bar; void *info; } gsp = { SB_VERT, (void *)(ULONG_PTR)0x1234 };
     CHECK(pCallHwndP(GetDesktopWindow(), (ULONG_PTR)&gsp, 7 /* GetScrollInfo */) == 0);
     DWORD bad_mon_cb = 12;

@@ -3,6 +3,7 @@
  * MIL content attachment, transport/graphics-stream queries, composition toggle, touch contacts).
  */
 #include "titania.h"
+#include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
 #include "user.h"
 #include "xwindow.h"
@@ -533,7 +534,7 @@ static WINAPI LONG tt_DwmpFreeSecurityDescriptor(void *pSD)
 
 /* Undocumented -noname ordinal Dwmp* exports (mapped in src/ordinals.inc) */
 static WINAPI LONG tt_DwmpRestartComposition(void) { return DWM_S_OK; }
-static WINAPI LONG tt_DwmpSetColorizationColor(DWORD color, BOOL opaque)
+static WINAPI LONG tt_DwmpSetColorizationColor(DWORD color, BOOL opaque, ULONG /* unknown */)
 {
     tt::ScopedLock l(dwm_lock);
     g_dwm_color_params.clrColor = color;
@@ -541,7 +542,7 @@ static WINAPI LONG tt_DwmpSetColorizationColor(DWORD color, BOOL opaque)
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpStartOrStopFlip3D(void) { return (LONG)E_NOTIMPL; }
-static WINAPI LONG tt_DwmpIsCompositionCapable(BOOL *pfCapable)
+static WINAPI LONG tt_DwmpIsCompositionCapable(BOOL *pfCapable, ULONG /* unknown */)
 {
     if (!pfCapable || !tt_mem_writable(pfCapable, sizeof(BOOL))) return DWM_E_INVALIDARG;
     *pfCapable = TRUE;
@@ -561,7 +562,7 @@ static WINAPI LONG tt_DwmpSetGraphicsStreamTransformHint(UINT idx, const MilMatr
     (void)idx; (void)m;
     return DWM_E_COMPOSITIONDISABLED;
 }
-static WINAPI LONG tt_DwmpActivateLivePreview(BOOL a1, HWND a2, HWND a3, DWORD a4) { (void)a1; (void)a2; (void)a3; (void)a4; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpActivateLivePreview(BOOL a1, HWND a2, HWND a3, DWORD a4, ULONG_PTR /* unknown */) { (void)a1; (void)a2; (void)a3; (void)a4; return DWM_S_OK; }
 static WINAPI LONG tt_DwmpQueryThumbnailType(HANDLE h, DWORD *pType)
 {
     if (!pType || !tt_mem_writable(pType, sizeof(DWORD))) return DWM_E_INVALIDARG;
@@ -598,7 +599,7 @@ static WINAPI LONG tt_DwmpIsSessionDWM(BOOL *pfIsDwm)
     *pfIsDwm = TRUE;
     return DWM_S_OK;
 }
-static WINAPI LONG tt_DwmpRegisterThumbnail(HWND dst, HWND src, HANDLE *out)
+static WINAPI LONG tt_DwmpRegisterThumbnail(HWND dst, HWND src, HANDLE *out, ULONG_PTR, ULONG_PTR /* unknown */)
 { return tt_DwmRegisterThumbnail(dst, src, out); }
 static WINAPI LONG tt_DwmpDxgiDisableRedirection(void) { return DWM_S_OK; }
 static WINAPI LONG tt_DwmpDxgiEnableRedirection(void) { return DWM_S_OK; }
@@ -702,22 +703,22 @@ TT_EXPORTS("dwmapi", dwmapi_ext,
     TT_X(DllGetClassObject),
     TT_X(DwmGetUnmetTabRequirements),
     TT_X(DwmpUpdateProxyWindowForCapture),
-    { "#138", (void *)tt_dwmapi_ord_stub }, { "#139", (void *)tt_dwmapi_ord_stub }, { "#140", (void *)tt_dwmapi_ord_stub },
-    { "#141", (void *)tt_dwmapi_ord_stub }, { "#142", (void *)tt_dwmapi_ord_stub }, { "#144", (void *)tt_dwmapi_ord_stub },
-    { "#145", (void *)tt_dwmapi_ord_stub }, { "#147", (void *)tt_dwmapi_ord_stub }, { "#148", (void *)tt_dwmapi_ord_stub },
-    { "#150", (void *)tt_dwmapi_ord_stub }, { "#151", (void *)tt_dwmapi_ord_stub }, { "#152", (void *)tt_dwmapi_ord_stub },
-    { "#153", (void *)tt_dwmapi_ord_stub }, { "#154", (void *)tt_dwmapi_ord_stub }, { "#155", (void *)tt_dwmapi_ord_stub },
-    { "#157", (void *)tt_dwmapi_ord_stub }, { "#158", (void *)tt_dwmapi_ord_stub }, { "#159", (void *)tt_dwmapi_ord_stub },
-    { "#160", (void *)tt_dwmapi_ord_stub }, { "#161", (void *)tt_dwmapi_ord_stub }, { "#162", (void *)tt_dwmapi_ord_stub },
-    { "#163", (void *)tt_dwmapi_ord_stub }, { "#164", (void *)tt_dwmapi_ord_stub }, { "#165", (void *)tt_dwmapi_ord_stub },
-    { "#166", (void *)tt_dwmapi_ord_stub }, { "#167", (void *)tt_dwmapi_ord_stub }, { "#168", (void *)tt_dwmapi_ord_stub },
-    { "#169", (void *)tt_dwmapi_ord_stub }, { "#170", (void *)tt_dwmapi_ord_stub }, { "#171", (void *)tt_dwmapi_ord_stub },
-    { "#172", (void *)tt_dwmapi_ord_stub }, { "#173", (void *)tt_dwmapi_ord_stub }, { "#174", (void *)tt_dwmapi_ord_stub },
-    { "#175", (void *)tt_dwmapi_ord_stub }, { "#176", (void *)tt_dwmapi_ord_stub }, { "#177", (void *)tt_dwmapi_ord_stub },
-    { "#178", (void *)tt_dwmapi_ord_stub }, { "#179", (void *)tt_dwmapi_ord_stub }, { "#180", (void *)tt_dwmapi_ord_stub },
-    { "#181", (void *)tt_dwmapi_ord_stub }, { "#182", (void *)tt_dwmapi_ord_stub }, { "#184", (void *)tt_dwmapi_ord_stub },
-    { "#185", (void *)tt_dwmapi_ord_stub }, { "#186", (void *)tt_dwmapi_ord_stub }, { "#187", (void *)tt_dwmapi_ord_stub },
-    { "#188", (void *)tt_dwmapi_ord_stub }, { "#189", (void *)tt_dwmapi_ord_stub }, { "#190", (void *)tt_dwmapi_ord_stub },
-    { "#191", (void *)tt_dwmapi_ord_stub }, { "#192", (void *)tt_dwmapi_ord_stub }, { "#193", (void *)tt_dwmapi_ord_stub },
-    { "#194", (void *)tt_dwmapi_ord_stub }, { "#195", (void *)tt_dwmapi_ord_stub }, { "#196", (void *)tt_dwmapi_ord_stub },
-    { "#197", (void *)tt_dwmapi_ord_stub })
+    { "#138", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) }, { "#139", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#140", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) },
+    { "#141", (void *)TT_TAKES(tt_dwmapi_ord_stub, 7) }, { "#142", (void *)TT_TAKES(tt_dwmapi_ord_stub, 11) }, { "#144", (void *)TT_TAKES(tt_dwmapi_ord_stub, 5) },
+    { "#145", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#147", (void *)TT_TAKES(tt_dwmapi_ord_stub, 7) }, { "#148", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#150", (void *)TT_TAKES(tt_dwmapi_ord_stub, 5) }, { "#151", (void *)TT_TAKES(tt_dwmapi_ord_stub, 5) }, { "#152", (void *)TT_TAKES(tt_dwmapi_ord_stub, 4) },
+    { "#153", (void *)TT_TAKES(tt_dwmapi_ord_stub, 6) }, { "#154", (void *)TT_TAKES(tt_dwmapi_ord_stub, 6) }, { "#155", (void *)TT_TAKES(tt_dwmapi_ord_stub, 5) },
+    { "#157", (void *)TT_TAKES(tt_dwmapi_ord_stub, 5) }, { "#158", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#159", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) },
+    { "#160", (void *)TT_TAKES(tt_dwmapi_ord_stub, 4) }, { "#161", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) }, { "#162", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#163", (void *)TT_TAKES(tt_dwmapi_ord_stub, 4) }, { "#164", (void *)TT_TAKES(tt_dwmapi_ord_stub, 8) }, { "#165", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) },
+    { "#166", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) }, { "#167", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) }, { "#168", (void *)tt_dwmapi_ord_stub },
+    { "#169", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) }, { "#170", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#171", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#172", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#173", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) }, { "#174", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#175", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) }, { "#176", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#177", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) },
+    { "#178", (void *)TT_TAKES(tt_dwmapi_ord_stub, 5) }, { "#179", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#180", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#181", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) }, { "#182", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#184", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#185", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) }, { "#186", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#187", (void *)TT_TAKES(tt_dwmapi_ord_stub, 6) },
+    { "#188", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) }, { "#189", (void *)TT_TAKES(tt_dwmapi_ord_stub, 1) }, { "#190", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#191", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) }, { "#192", (void *)TT_TAKES(tt_dwmapi_ord_stub, 4) }, { "#193", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#194", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) }, { "#195", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) }, { "#196", (void *)TT_TAKES(tt_dwmapi_ord_stub, 3) },
+    { "#197", (void *)TT_TAKES(tt_dwmapi_ord_stub, 2) })

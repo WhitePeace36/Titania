@@ -11361,3 +11361,24 @@ src/sync.cpp               ^test_remote_wait_1440\b
 src/loader_api.cpp         ^test_remote_wait_1440\b
 tests/no_thread_pidfd.py   ^test_remote_wait_1440\b
 tests/test_remote_wait_1440.c ^test_remote_wait_1440\b
+
+# how many bytes the x86 exports take off the stack (SBY-1..3)
+src/util/stdcall_takes.h        ^test_stack_bytes_1440\b
+src/win32u_table.inc            ^test_stack_bytes_1440\b
+src/win32u_ext.cpp              ^test_stack_bytes_1440\b
+src/syscall_table.inc           ^test_stack_bytes_1440\b
+src/ordinals_win26100.cpp       ^test_stack_bytes_1440\b
+src/shcore_ext.cpp              ^test_stack_bytes_1440\b
+src/shlwapi_misc.cpp            ^test_stack_bytes_1440\b
+src/dwmapi_ext.cpp              ^test_stack_bytes_1440\b
+src/uxtheme_ext.cpp             ^test_stack_bytes_1440\b
+src/mmdevapi.cpp                ^test_stack_bytes_1440\b
+src/kernel32_p3_ext.cpp         ^test_stack_bytes_1440\b
+src/wininet.cpp                 ^test_stack_bytes_1440\b
+src/comdlg_extra.cpp            ^test_stack_bytes_1440\b
+src/comctl32.cpp                ^test_stack_bytes_1440\b
+src/xinput.cpp                  ^test_stack_bytes_1440\b
+tests/test_stack_bytes_1440.c   ^test_stack_bytes_1440\b
+tests/stack_bytes_table.h       ^test_stack_bytes_1440\b
+tests/conformance/windows-26100-i386-pops.tsv ^test_stack_bytes_1440\b
+gen/gen_stack_bytes.py          ^test_stack_bytes_1440\b
