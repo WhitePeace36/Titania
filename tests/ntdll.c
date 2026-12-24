@@ -2423,7 +2423,9 @@ static DWORD WINAPI chkstk_fiber_worker(void *arg)
     (void)arg;
     chkstk_main_fiber = ConvertThreadToFiber(NULL);
     if (!chkstk_main_fiber) return 3;
-    void *f = CreateFiber(256 * 1024, chkstk_fiber_proc, NULL);
+    /* (CreateFiber(256 KB) has the reserve of the program's header, 2 MB here, and 512 KB fit: recorded on Windows 11 26100, sweep365
+     * q1440.fiber.linked_with_*.CreateFiber(256K) and CreateFiberEx(4K,256K): reserve 40000) */
+    void *f = CreateFiberEx(4096, 256 * 1024, 0, chkstk_fiber_proc, NULL);
     if (!f) { ConvertFiberToThread(); return 4; }
     SwitchToFiber(f);
     DeleteFiber(f);
