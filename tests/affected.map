@@ -10810,3 +10810,5 @@ src/hbroker.cpp                ^test_view_others_1440 walk\b
 src/kernel32_ext.cpp           ^test_view_others_1440\b
 src/ntdll_sysinfo.cpp          ^test_view_others_1440 memory\b
 tests/test_view_others_1440.c  ^test_view_others_1440\b
+src/orpc.cpp                   ^test_com_sent_1440\b
+tests/test_com_sent_1440.c     ^test_com_sent_1440\b
