@@ -11612,3 +11612,6 @@ src/wayland_surface.cpp        ^test_kwin_surface_1440\b
 src/user32_events.cpp          ^test_kwin_surface_1440 minearly\b
 tests/test_kwin_surface_1440.c ^test_kwin_surface_1440\b
 tests/kwin_surface_wire.awk    ^test_kwin_surface_1440 (state|glassbars)\b
+
+src/kernel32_vm.cpp           ^test_aion2_vm_1440\b
+tests/test_aion2_vm_1440.c    ^test_aion2_vm_1440\b

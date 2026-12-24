@@ -42,6 +42,7 @@ static constexpr uint16_t REG_F_SECURED = 0x200u;   /* a DIB section's bits */
 static constexpr uint16_t REG_F_STACK_ROOM = 0x400u;   /* below a thread's stack (tt_vm_stack_alloc) */
 static constexpr uint16_t REG_F_COW_OPEN = 0x800u;   /* copy-on-write pages that are writable already: the kernel knows which were written (cow_ahead_locked) */
 static constexpr uint16_t REG_F_HUGE_HINT = 0x1000u; /* VMA had MADV_NOHUGEPAGE/MADV_HUGEPAGE applied: release via mmap(MAP_FIXED) to reset flags */
+static constexpr uint16_t REG_F_RVIEW = 0x2000u;     /* region belongs to a SEC_RESERVE view in rviews[] */
 static constexpr size_t HUGE_SIZE = 2u << 20, HUGE_MIN = 1u << 20;
 static int pagemap_fd = -1;   /* atomic: -1 not open yet, -2 no PAGEMAP_SCAN (Linux < 6.7) */
 static int pagemap_open(void);
@@ -84,8 +85,8 @@ static inline void mem_lock_enter(void)
 }
 static inline void mem_lock_release(void)
 {
-    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock);
 }
 static void __attribute__((noinline, cold)) mem_lock_leave_warn(void)
@@ -122,7 +123,13 @@ template <class F> static bool vm_read(F &&f)
 {
     for (int i = 0; i < 4; i++) {
         unsigned s0 = __atomic_load_n(&vm_seq, __ATOMIC_ACQUIRE);
-        if (s0 & 1) continue;
+        if (s0 & 1) {
+            for (int spin = 0; spin < 64 && (s0 & 1); spin++) {
+                __builtin_ia32_pause();
+                s0 = __atomic_load_n(&vm_seq, __ATOMIC_ACQUIRE);
+            }
+            if (s0 & 1) return false;
+        }
         bool ok = f();
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == s0) return ok;
@@ -2215,12 +2222,54 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
  * a view, an executable heap's segments), -1 when it is none of that. The positive test for "the program's
  * code" without a JIT table: Titania's thunk pools and host JITs (llvmpipe) are not in the table. -1 too when
  * this thread holds the table's lock (a fault inside VirtualAlloc & co.): that code is the runtime's. */
+struct vm_prot_cache_t { uint64_t gen; uintptr_t lo, hi; int prot; bool busy; };
+static __thread vm_prot_cache_t vm_prot_cache;
 extern "C" int tt_vm_program_prot(const void *addr)
 {
     if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return -1;
+    const uintptr_t a = (uintptr_t)addr;
+    const uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(g0 & 1) && !vm_prot_cache.busy, 1)) {
+        vm_prot_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const bool hit = vm_prot_cache.gen == g0 && a >= vm_prot_cache.lo && a < vm_prot_cache.hi;
+        const int p = vm_prot_cache.prot;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.busy = false;
+        if (__builtin_expect(hit, 1)) return p;
+    }
     int prot = -1;
-    auto look = [&] { region_node *n = region_find(addr); prot = n && rget(n->r.state) == MEM_COMMIT ? (int)rget(n->r.prot) : n ? 0x01 : -1; return true; };
-    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+    uintptr_t lo = 0, hi = 0;
+    uint64_t g_snap = 0;
+    auto look = [&] {
+        g_snap = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+        region_node *n = region_find(addr);
+        if (n) {
+            lo = (uintptr_t)rget(n->r.base);
+            hi = lo + rget(n->r.size);
+            prot = rget(n->r.state) == MEM_COMMIT ? (int)rget(n->r.prot) : 0x01;
+        } else {
+            lo = hi = 0;
+            prot = -1;
+        }
+        return true;
+    };
+    bool lockless = vm_read(look);
+    if (!lockless) { mem_lock_enter(); look(); mem_lock_leave(); }
+    if (lockless && !(g_snap & 1) && lo < hi && a >= lo && a < hi &&
+        __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE) == g_snap && !vm_prot_cache.busy) {
+        vm_prot_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        vm_prot_cache.gen = 0;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.lo = lo;
+        vm_prot_cache.hi = hi;
+        vm_prot_cache.prot = prot;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.gen = g_snap;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_prot_cache.busy = false;
+    }
     return prot;
 }
 /* The address lies in memory of the program's own or in its view of a section (MEM_PRIVATE, MEM_MAPPED): no image, thunk or code of the runtime */
@@ -2792,7 +2841,7 @@ static void rview_sync(int k)
 static void rsec_cover_file(rsec *s);
 static region_node *rview_sync_at(const void *a, region_node *n)
 {
-    if (!n || n->r.type != 0x40000 /* MEM_MAPPED */ || !nrviews) return n;
+    if (!n || !(n->r.flags & REG_F_RVIEW) || !nrviews) return n;
     int k = rview_find(a);
     /* a file view sees the file's growth here too, not only at a touch (Win11: NtExtendSection's pages committed) */
     if (k >= 0 && rviews[k].sec->fd >= 0) rsec_cover_file(rviews[k].sec);
@@ -2850,12 +2899,13 @@ static DWORD rview_grow_file(int fd, uint64_t want)
 static void register_reserved_locked(void *base, size_t size, DWORD prot, void *sec, uint64_t off, uint8_t flags)
 {
     region_carve((uint8_t *)base, size);
-    region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE, flags });
     rsec *s = (rsec *)sec;
     if (nrviews == caprviews) {
         int cap = caprviews ? caprviews * 2 : 64;
         if (void *nv = vm_table_grow(rviews, (size_t)caprviews, (size_t)cap, sizeof(reserve_view))) { rviews = (reserve_view *)nv; caprviews = cap; }
     }
+    uint16_t rflags = (uint16_t)flags | (nrviews < caprviews ? REG_F_RVIEW : 0u);
+    region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE, rflags });
     if (nrviews < caprviews) {
         s->refs++;
         rviews[nrviews] = (reserve_view){ (uint8_t *)base, size, off, prot, s, s->gen };
@@ -2934,7 +2984,7 @@ static bool rview_materialize(uintptr_t lo, uintptr_t hi)
                 region r = rload(n->r);
                 uintptr_t b = (uintptr_t)r.base, e = b + r.size;
                 if (b >= hi || e <= q) break;
-                if (r.state == MEM_RESERVE && r.type == 0x40000 /* MEM_MAPPED */) { at = std::max(b, q); break; }
+                if (r.state == MEM_RESERVE && (r.flags & REG_F_RVIEW)) { at = std::max(b, q); break; }
                 q = e;
             }
             return true;
@@ -3408,6 +3458,7 @@ static uintptr_t vm_low_place(size_t span, bool look, vm_free_node **n)
     }
     return 0;
 }
+static inline void vm_low_freed(uintptr_t lo, uintptr_t hi);
 static void *map_low(size_t size, int prot)
 {
     const uintptr_t span = up64k(size), top = vm_low_top();
@@ -3416,10 +3467,16 @@ static void *map_low(size_t size, int prot)
         vm_free_node *n;
         const uintptr_t a = vm_low_place(span, tries || size != span, &n);   /* (the mapping itself tells whether all of its units are free) */
         if (!a) return NULL;
+        if (!vm_cut(n, a, a + span)) return NULL;
+        tt_nosuspend_enter();
+        mem_lock_leave();
         void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
-        if (p == (void *)a) { vm_cut(n, a, a + span); return p; }
-        if (p != MAP_FAILED) { munmap(p, size); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
-        if (errno != EEXIST) return NULL;
+        int e = errno;
+        mem_lock_enter();
+        tt_nosuspend_leave();
+        if (p == (void *)a) return p;
+        if (p != MAP_FAILED) { munmap(p, size); vm_low_freed(a, a + span); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
+        if (e != EEXIST) { vm_low_freed(a, a + span); return NULL; }
     }
     return NULL;
 }
@@ -3507,9 +3564,18 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
         if (fn) {
             if (!vm_cut(fn, a, a + span)) { errno = ENOMEM; return NULL; }
             /* a free range of a pool is a fresh reservation (never touched, no access: tt_address_space_init and
-             * vm_unmap_locked map it so): a reservation costs no system call, a commit one mprotect. (Mapping
-             * over it measured 0.4-1 us more per VirtualAlloc/VirtualFree pair than the kernel's own placement.) */
-            if (prot != PROT_NONE && mprotect((void *)a, size, prot) != 0) { int e = errno; vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
+             * vm_unmap_locked map it so): a reservation costs no system call, a commit one mprotect. Drop mem_lock
+             * across mprotect so concurrent vm_read readers are not starved while [a, a + span) stays cut from
+             * vm_free under tt_nosuspend. */
+            if (prot != PROT_NONE) {
+                tt_nosuspend_enter();
+                mem_lock_leave();
+                int r = mprotect((void *)a, size, prot);
+                int e = errno;
+                mem_lock_enter();
+                tt_nosuspend_leave();
+                if (r != 0) { vm_give(a, a + span); errno = e == EEXIST ? ENOMEM : e; return NULL; }
+            }
             return (void *)a;
         }
     }
@@ -4171,7 +4237,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             if (huge_req == 0x10000) {
                 /* Watched or sparse-mode block: prevent accidental THP (also on i386 where adjacent blocks merge) so sparse blocks waste zero RAM. */
                 if (madvise(res, size, MADV_NOHUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
-                if (watch) { watch->watched = (uint8_t *)res; watch->age = 0; }
+                if (watch && watch->size == size) { watch->watched = (uint8_t *)res; watch->age = 0; }
             } else if (__atomic_load_n(&thp_madvise_state, __ATOMIC_ACQUIRE) > 0) {
                 if (madvise(res, size, MADV_HUGEPAGE) == 0) huge_flag = REG_F_HUGE_HINT;
             }
@@ -4561,7 +4627,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         if (n->r.type == 0x40000 /* MEM_MAPPED */ && !is_reset && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
-        int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !is_reset ? rview_find(a) : -1;
+        int k = (n->r.flags & REG_F_RVIEW) && !is_reset ? rview_find(a) : -1;
         if (k >= 0 && rviews[k].sec->fd >= 0 && !rsec_file_reaches(rviews[k].sec, rview_file_want(k, a + size))) {
             /* the file grows with mem_lock dropped (a slow disk would stall every fault handler and VM call), the
              * section kept by a reference; then everything is checked again (the view may be gone or changed) */
@@ -4847,20 +4913,40 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
             uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
             if (vm_npool && !(rflags & ~(REG_F_SECURED | REG_F_STACK_ROOM)) && !__builtin_expect(vm_test_remap_fail, 0) &&
                 vm_pool_of(u_lo, u_hi) >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
-                /* Pool VA [u_lo, u_hi): mprotect(PROT_NONE) first revokes access atomically (blocking concurrent stale
-                 * writers and merging split VMAs), then MADV_DONTNEED drops pages cleanly; VirtualLock/mlock falls back
-                 * to mmap(MAP_FIXED). Untouched MEM_RESERVE allocations need zero syscalls. */
-                vm_low_freed(lo, hi);
-                bool ok = true;
-                if (had_commit) {
-                    ok = (mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0) ||
-                         mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+                /* Pool VA [u_lo, u_hi): untouched MEM_RESERVE needs zero syscalls. Otherwise drop mem_lock
+                 * across single-syscall mmap(MAP_FIXED, PROT_NONE) (1 TLB shootdown vs mprotect+madvise's 2)
+                 * while withholding [u_lo, u_hi) from vm_give under tt_nosuspend. */
+                if (!had_commit) {
+                    vm_low_freed(lo, hi);
+                    vm_give(u_lo, u_hi);
+                    return;
                 }
-                if (ok) vm_give(u_lo, u_hi);
-                else {
-                    mprotect(ab, total, PROT_NONE);
+                vm_unmap_gen++;
+                vm_changed();
+                tt_nosuspend_enter();
+                mem_lock_leave();
+                bool ok = mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED ||
+                          (mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0);
+                if (!ok) mprotect(ab, total, PROT_NONE);
+                mem_lock_enter();
+                tt_nosuspend_leave();
+                if (ok) {
+                    vm_low_freed(lo, hi);
+                    vm_give(u_lo, u_hi);
+                } else {
                     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
                 }
+                return;
+            }
+            if (!vm_npool) {
+                vm_unmap_gen++;
+                vm_changed();
+                tt_nosuspend_enter();
+                mem_lock_leave();
+                munmap(ab, total);
+                mem_lock_enter();
+                tt_nosuspend_leave();
+                vm_low_freed(lo, hi);
                 return;
             }
             vm_release_subrange_locked(ab, total, (rflags & 2) == 0);
@@ -6784,24 +6870,57 @@ bool tt_vm_page_is_private(const void *va)
     return priv;
 }
 
+struct vm_vq_cache_t {
+    uint64_t gen;
+    uintptr_t lo, hi;
+    void *alloc_base;
+    DWORD alloc_prot, state, prot, type;
+    bool busy;
+};
+static __thread vm_vq_cache_t vm_vq_cache;
 SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 {
     MEMORY_BASIC_INFORMATION *mbi = (MEMORY_BASIC_INFORMATION *)mbi_;
     *err = 0;
     if (len < sizeof *mbi) { *err = (24 /* ERROR_BAD_LENGTH: STATUS_INFO_LENGTH_MISMATCH (bug: ERROR_INSUFFICIENT_BUFFER) */); return 0; }
     if (!mbi) { *err = ERROR_NOACCESS; return 0; }
+    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF;
+    const uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(g0 & 1) && !vm_vq_cache.busy, 1)) {
+        vm_vq_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const bool hit = vm_vq_cache.gen == g0 && page >= vm_vq_cache.lo && page < vm_vq_cache.hi;
+        MEMORY_BASIC_INFORMATION q = {};
+        if (__builtin_expect(hit, 1)) {
+            q.BaseAddress = (void *)page;
+            q.AllocationBase = vm_vq_cache.alloc_base;
+            q.AllocationProtect = vm_vq_cache.alloc_prot;
+            q.RegionSize = (SIZE_T)(vm_vq_cache.hi - page);
+            q.State = vm_vq_cache.state;
+            q.Protect = vm_vq_cache.prot;
+            q.Type = vm_vq_cache.type;
+        }
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_vq_cache.busy = false;
+        if (__builtin_expect(hit, 1)) {
+            memcpy(mbi, &q, sizeof q);
+            return sizeof *mbi;
+        }
+    }
     memset(mbi, 0, sizeof *mbi);
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
-    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF;
     /* the table's answer, without mem_lock unless a reserve view must catch up: 1 a region, 2 a freed tombstone,
      * 3 a pool's free range (pool_e: its end, hit_reg: a region ends it), 0 none (next_reg: the next region above) */
     int kind = 0; uintptr_t next_reg = ~(uintptr_t)0, pool_e = 0; bool hit_reg = false;
+    uintptr_t cache_lo = 0, cache_hi = 0; uint64_t g_snap = 0; bool cache_ok = false;
     MEMORY_BASIC_INFORMATION q;   /* filled under mem_lock, copied to the caller's buffer after it (a fault there must not hold the lock) */
     auto look = [&](bool locked) -> bool {
     again:
         q = {};   /* (a retried vm_read may have filled it) */
+        cache_ok = false;
+        if (!locked) g_snap = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
         region_node *n = region_find(addr);
-        if (n && !locked && rget(n->r.type) == 0x40000 /* MEM_MAPPED */ && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return false;
+        if (n && !locked && (rget(n->r.flags) & REG_F_RVIEW)) return false;
         if (locked) n = rview_sync_at(addr, n);   /* pages of a SEC_RESERVE view that another view committed since: committed here too */
         if (n) {
             /* Windows: from the page asked about to the end of the run of pages with the same attributes in this
@@ -6821,7 +6940,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
                 return true;
             }
             /* a SEC_COMMIT file's reserve view whose section has not changed: its reserved pages read committed */
-            int rk = locked && r.type == 0x40000 /* MEM_MAPPED */ ? rview_find(addr) : -1;
+            int rk = locked && (r.flags & REG_F_RVIEW) ? rview_find(addr) : -1;
             bool tail = rk >= 0 && rviews[rk].sec->tail_gen && rviews[rk].sec->gen == rviews[rk].sec->tail_gen;
             auto st_of = [&](const region &x) -> DWORD { return tail && x.state == MEM_RESERVE ? (DWORD)MEM_COMMIT : x.state; };
             auto pr_of = [&](const region &x) -> DWORD { return tail && x.state == MEM_RESERVE ? rviews[rk].prot : x.prot; };
@@ -6839,6 +6958,11 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
             }
             q.AllocationBase = r.alloc_base; q.AllocationProtect = r.alloc_prot;
             q.RegionSize = (SIZE_T)(end - (uint8_t *)page); q.State = st_of(r); q.Protect = q.State == MEM_COMMIT ? pr_of(r) : 0; q.Type = r.type;
+            if (!locked && !(r.flags & REG_F_RVIEW) && !(r.type == MEM_IMAGE && (r.flags & 4)) && steps < 4096) {
+                cache_lo = (uintptr_t)r.base;
+                cache_hi = (uintptr_t)end;
+                cache_ok = true;
+            }
             kind = 1;
             return true;
         }
@@ -6861,6 +6985,24 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         return true;
     };
     if (!vm_read([&] { return look(false); })) { mem_lock_enter(); look(true); mem_lock_leave(); }
+    if (kind == 1 && cache_ok && !(g_snap & 1) && cache_lo <= page && page < cache_hi &&
+        __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE) == g_snap && !vm_vq_cache.busy) {
+        vm_vq_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        vm_vq_cache.gen = 0;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_vq_cache.lo = cache_lo;
+        vm_vq_cache.hi = cache_hi;
+        vm_vq_cache.alloc_base = q.AllocationBase;
+        vm_vq_cache.alloc_prot = q.AllocationProtect;
+        vm_vq_cache.state = q.State;
+        vm_vq_cache.prot = q.Protect;
+        vm_vq_cache.type = q.Type;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_vq_cache.gen = g_snap;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_vq_cache.busy = false;
+    }
     memcpy(mbi, &q, sizeof q);
     if (kind == 1) query_from_page(addr, mbi);
     if (kind == 1 || kind == 2) return sizeof *mbi;
@@ -6929,18 +7071,27 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 int tt_virtual_query_region(const void *addr, void **alloc_base, DWORD *alloc_prot,
                             DWORD *type, SIZE_T *region_size, SIZE_T *commit_size)
 {
-    struct reg_cache_t { uint64_t gen; uintptr_t ab; SIZE_T size, commit; DWORD ap, tp; };
-    static thread_local reg_cache_t cache = {};
+    struct reg_cache_t { uint64_t gen; uintptr_t ab; SIZE_T size, commit; DWORD ap, tp; bool busy; };
+    static __thread reg_cache_t cache;
     uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
     uintptr_t a = (uintptr_t)addr;
-    if (!(g0 & 1) && cache.gen == g0 && a >= cache.ab && a - cache.ab < cache.size &&
-        !(cache.tp == MEM_MAPPED && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE))) {
-        if (alloc_base) *alloc_base = (void *)cache.ab;
-        if (alloc_prot) *alloc_prot = cache.ap;
-        if (type) *type = cache.tp;
-        if (region_size) *region_size = cache.size;
-        if (commit_size) *commit_size = cache.commit;
-        return 1;
+    if (__builtin_expect(!(g0 & 1) && !cache.busy, 1)) {
+        cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const bool hit = cache.gen == g0 && a >= cache.ab && a - cache.ab < cache.size;
+        const uintptr_t cab = cache.ab;
+        const SIZE_T csz_r = cache.size, csz_c = cache.commit;
+        const DWORD cap = cache.ap, ctp = cache.tp;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        cache.busy = false;
+        if (hit) {
+            if (alloc_base) *alloc_base = (void *)cab;
+            if (alloc_prot) *alloc_prot = cap;
+            if (type) *type = ctp;
+            if (region_size) *region_size = csz_r;
+            if (commit_size) *commit_size = csz_c;
+            return 1;
+        }
     }
     int kind = 0;   /* 1: AVL region, 2: tombstone (MEM_FREE), 0: host/free/rview fallback */
     void *ab = nullptr; DWORD ap = 0, tp = 0; SIZE_T rsz = 0, csz = 0;
@@ -6952,7 +7103,7 @@ int tt_virtual_query_region(const void *addr, void **alloc_base, DWORD *alloc_pr
         if (!n) return true;
         region nr = rload(n->r);
         if (nr.flags & 16) { kind = 2; return true; }
-        if (nr.type == MEM_MAPPED && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return true;
+        if (nr.flags & REG_F_RVIEW) return true;
         ab = nr.alloc_base; ap = nr.alloc_prot; tp = nr.type;
         region_node *k = (nr.base == (uint8_t *)ab) ? n : region_find(ab);
         uint8_t *cur = (uint8_t *)ab;
@@ -6979,8 +7130,22 @@ int tt_virtual_query_region(const void *addr, void **alloc_base, DWORD *alloc_pr
     }
     if (kind == 2) return 0;
     if (kind == 1) {
-        if (!(g_snap & 1) && rsz && a >= (uintptr_t)ab && a - (uintptr_t)ab < rsz)
-            cache = { g_snap, (uintptr_t)ab, rsz, csz, ap, tp };
+        if (!(g_snap & 1) && rsz && a >= (uintptr_t)ab && a - (uintptr_t)ab < rsz &&
+            __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE) == g_snap && !cache.busy) {
+            cache.busy = true;
+            __atomic_signal_fence(__ATOMIC_ACQ_REL);
+            cache.gen = 0;
+            __atomic_signal_fence(__ATOMIC_RELEASE);
+            cache.ab = (uintptr_t)ab;
+            cache.size = rsz;
+            cache.commit = csz;
+            cache.ap = ap;
+            cache.tp = tp;
+            __atomic_signal_fence(__ATOMIC_RELEASE);
+            cache.gen = g_snap;
+            __atomic_signal_fence(__ATOMIC_RELEASE);
+            cache.busy = false;
+        }
         if (alloc_base) *alloc_base = ab;
         if (alloc_prot) *alloc_prot = ap;
         if (type) *type = tp;
