@@ -29,6 +29,7 @@
 #include "util/com_alloc.h"
 #include "util/flock_ns.h"
 #include "util/io_threads.h"
+#include "util/memory_fault.h"
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sent_messages.h"
@@ -520,7 +521,6 @@ int32_t &refs_of(Export *e, DWORD pid)
     e->refs.push_back({ pid, 0 });
     return e->refs.back().second;
 }
-bool av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
 void release_thunk(void *arg) { tt::AppCall app; static_cast<tt::IUnknown *>(arg)->Release(); }
 void disconnect_thunk(void *arg)
 {
@@ -533,13 +533,13 @@ void safe_release(tt::IUnknown *u)
 {
     if (!u) return;
     DWORD code = 0;
-    tt_seh_guard(release_thunk, u, av_filter, nullptr, &code);
+    tt_seh_guard(release_thunk, u, tt::memory_fault, nullptr, &code);
 }
 void safe_disconnect(tt::IUnknown *s)
 {
     if (!s) return;
     DWORD code = 0;
-    tt_seh_guard(disconnect_thunk, s, av_filter, nullptr, &code);
+    tt_seh_guard(disconnect_thunk, s, tt::memory_fault, nullptr, &code);
 }
 
 struct Drop { Export *e; };

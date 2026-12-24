@@ -517,8 +517,9 @@ A complete x64 SEH implementation:
   exceptions. The handler runs on the alternate stack, builds `EXCEPTION_RECORD`+`CONTEXT`
   on the faulting thread's stack, and redirects the thread into the dispatcher.
 - **Memory faults in host code on a program thread** (`SIGSEGV`/`SIGBUS`: a bad pointer handed to an
-  API, a bad callback Titania called) are the program's access violation too, as Windows raises it
-  inside the system DLL: dispatched with the real context (a handler that repairs the memory continues
+  API, a bad callback Titania called) are the program's exception too, an access violation, or an in-page
+  error (`C0000006`, `tt_in_page_error`) where the host cannot read or write a page of a file view, as
+  Windows raises it inside the system DLL: dispatched with the real context (a handler that repairs the memory continues
   the host code; the frame lies below the host code's red zone). On x64 the walk goes on at the
   innermost program frame above the fault: `src/seh_host_unwind.cpp` steps the host frames with their
   DWARF CFI in the signal handler (libgcc for the integer registers, the FDEs' rules for xmm6-xmm15)
@@ -536,8 +537,9 @@ A complete x64 SEH implementation:
   expected faults and hid the crash after them). Host frames are left without cleanup, so a fault that can only be a
   bug of the runtime stays fatal, with that line and the reason (`tt_host_fault_fatal`, `seh_diag.h`):
   inside a no-suspend region (`tt_nosuspend > 0`: a lock of the runtime is held, a handler would hang
-  on it; code that holds a lock while it touches program memory must probe first, `tt_probe_*`), with
-  the stack pointer on the alternate signal stack (inside one of the runtime's handlers), or at a
+  on it), unless each lock held has an entry in the call's frames that an unwind gives back
+  (`tt_regions_undone`: GDI's, DirectDraw's and every `tt::UnwindLock`; other code that holds a lock
+  while it touches program memory must probe first, `tt_probe_*`), with the stack pointer on the alternate signal stack (inside one of the runtime's handlers), or at a
   fault address inside a host ELF object (`_dl_find_object`: the runtime's or libc's own data, never
   a program's pointer). Unhandled,
   the log names the host object and offset. Other faults in host code (`SIGILL`, `SIGFPE`, `SIGABRT`,

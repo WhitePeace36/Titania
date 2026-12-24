@@ -13,6 +13,7 @@
  *   cxxeh64.exe nxtry     a throw leaving a noexcept function that has a try block: terminate
  *   cxxeh64.exe copythrow a copy constructor that throws while the catch variable is made: terminate
  *   cxxeh64.exe left      catch blocks left by a structured exception or a longjmp (prints CXXEH64 LEFT OK)
+ *   cxxeh64.exe used      what a throw and its catch use of the stack (x64, prints CXXEH64 USED OK)
  *   cxxeh64.exe jumps     destructors and copy constructors left without a return, stacks switched in them (prints CXXEH64 JUMPS OK)
  *   cxxeh64.exe ends      what ends the process, each in a process of its own (prints CXXEH64 ENDS OK)
  *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK) */
@@ -698,6 +699,27 @@ static void jumps()
     as_usual(5);
 }
 
+#ifdef _WIN64
+/* SE-4: a mark on the stack below, downwards as its guard page asks, and how much of it a throw writes over */
+typedef unsigned long long addr_t;   /* (addresses as numbers: clang drops what goes outside an object) */
+__declspec(noinline) static void mark(void)
+{
+    const addr_t top = (addr_t)__builtin_frame_address(0) - 512;
+    for (addr_t p = top; p > top - 100000; p--) *(volatile unsigned char *)p = 0xA5;
+}
+static addr_t used_from;
+__declspec(noinline) static void throw_here(void) { used_from = (addr_t)__builtin_frame_address(0); throw 1; }
+__declspec(noinline) static int stack_used(void)
+{
+    int got = 0;
+    mark();
+    addr_t p = (addr_t)__builtin_frame_address(0) - 90000;
+    try { throw_here(); } catch (int v) { got = v; }
+    while (*(volatile unsigned char *)p == 0xA5) p++;
+    return got == 1 ? (int)(used_from - p) : 0;
+}
+#endif
+
 /* ---- what ends the process: with msvcrt.dll exit code 3, after the program's terminate handler if it has one (recorded on Windows 11
  * 26100: run27, sweep416, rows q1440.eh*.*_msvcrt of copy_raises_E0001239, copy_faults, copy_throws_5 and
  * longjmp_to_a_setjmp_in_the_catch_block; EMR-2, EMR-3, EMR-8) ---- */
@@ -765,6 +787,16 @@ int main()
         try { copy_throws(2); } catch (int) { printf("FAIL: caught a throw from the copy constructor of a catch variable\n"); }
         return 1;
     }
+#ifdef _WIN64
+    if (strstr(cmd, " used")) {
+        stack_used();   /* (what is looked up once is known the second time) */
+        const int n = stack_used();
+        printf("a throw and its catch take %d bytes of stack\n", n);
+        CHECK(n > 500 && n <= 17500);   /* (before SE-4: 22 KB; each CONTEXT more on the way is 1.2 KB) */
+        if (!fails) printf("CXXEH64 USED OK\n");
+        return fails != 0;
+    }
+#endif
     if (strstr(cmd, " left")) {
         left();
         if (!fails) printf("CXXEH64 LEFT OK\n");

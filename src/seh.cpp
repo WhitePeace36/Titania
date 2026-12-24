@@ -3362,13 +3362,10 @@ extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_ds
     ddepth = g->prev_ddepth;
     nt_continue_apc_ctx = g->prev_continue_ctx;
 }
-static __attribute__((noinline)) WINAPI void raise_exception(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+/* caller: room for the program's frame when the runtime called (host_raise_caller), else NULL: a raise of the program does not have it on its stack */
+static inline __attribute__((always_inline)) void raise_exception(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx, const uint8_t *ymmh, CONTEXT *caller)
 {
-    alignas(16) uint8_t ymmh_buf[256];
-    const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
-    pe_look();   /* (before the walk through host frames) */
-    real_rip(ctx);
-    CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(code, ctx, &caller) ? &caller : NULL;
+    CONTEXT *resume = caller && host_raise_caller(code, ctx, caller) ? caller : NULL;
     tt_xstate_raise(ctx, ymmh);   /* no debug registers: Win11 x64 hands a raise's context over without them */
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's "ret"
      * with the return address on the stack (bug: ExceptionAddress was the caller's, and the .NET Framework took a
@@ -3380,7 +3377,18 @@ static __attribute__((noinline)) WINAPI void raise_exception(DWORD code, DWORD f
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
     dispatch_exception(&rec, ctx, false, false, resume);
 }
-extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_step_raise(); tt_tls_pointer_check(); raise_exception(code, flags, nargs, args, ctx); }
+static __attribute__((noinline)) WINAPI void raise_program(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx, const uint8_t *ymmh) { raise_exception(code, flags, nargs, args, ctx, ymmh, NULL); }
+static __attribute__((noinline)) WINAPI void raise_host(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx, const uint8_t *ymmh) { CONTEXT caller; raise_exception(code, flags, nargs, args, ctx, ymmh, &caller); }
+extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+{
+    tt_step_raise(); tt_tls_pointer_check();
+    alignas(16) uint8_t ymmh_buf[256];
+    const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
+    pe_look();   /* (before the walk through host frames) */
+    real_rip(ctx);
+    if (host_exec_code(ctx->Rip)) raise_host(code, flags, nargs, args, ctx, ymmh);
+    else raise_program(code, flags, nargs, args, ctx, ymmh);
+}
 
 /* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
  * returns if a handler returns EXCEPTION_CONTINUE_EXECUTION without redirecting Rip/Rsp so the
@@ -3437,8 +3445,9 @@ static void __attribute__((noreturn)) unwind_raise(DWORD code, EXCEPTION_RECORD 
 }
 extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx_param, void *history, CONTEXT *captured)
 {
+    /* (each CONTEXT here is 1.2 KB of the program's stack, which a C++ throw needs beside the dispatcher's: no copy that is not needed) */
     EXCEPTION_RECORD local_rec;
-    CONTEXT local_ctx, *context = ctx_param ? ctx_param : &local_ctx;
+    CONTEXT *context = ctx_param ? ctx_param : captured;
     real_rip(captured);
     if (!rec) {
         memset(&local_rec, 0, sizeof local_rec);
@@ -3446,7 +3455,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         rec = &local_rec;
     }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end_frame ? 0 : EXCEPTION_EXIT_UNWIND);
-    *context = *captured;
+    if (ctx_param) *context = *captured;
     int level = ddepth = dstack_live(ddepth, captured->Rsp, true);
     DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */
     bool reached = false;
@@ -3519,9 +3528,9 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
                  * ContextRecord; as Windows, its unwind handler runs now (EXCEPTION_COLLIDED_UNWIND set) and the
                  * unwind goes on from its caller. Bug: the disposition was ignored and the unwind went on through
                  * the .NET Framework's redirect stub, whose registers the catch then resumed with. */
-                CONTEXT cur = *dc.ContextRecord;
-                cur.Rip = dc.ControlPc;
-                *context = cur; next = cur;
+                if (dc.ContextRecord != context) *context = *dc.ContextRecord;
+                context->Rip = dc.ControlPc;
+                next = *context;
                 void *hd = NULL;
                 /* the handler's EstablisherFrame stays, as Windows' RtlUnwindEx keeps it (bug: the unwound one replaced it) */
                 DWORD64 fr;
@@ -3529,13 +3538,13 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
                     bool ok = false;
                     virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr, NULL, NULL, &ok);
                     if (!ok) {
-                        tt_log("RtlUnwindEx: collided frame unwind failed at pc %#llx rsp %#llx\n", (unsigned long long)dc.ControlPc, (unsigned long long)cur.Rsp);
+                        tt_log("RtlUnwindEx: collided frame unwind failed at pc %#llx rsp %#llx\n", (unsigned long long)dc.ControlPc, (unsigned long long)context->Rsp);
                         unwind_raise(0xC0000028u /* STATUS_BAD_STACK */, rec);
                     }
                 } else {
                     DWORD64 ret;
-                    if (!peek_ret(cur.Rsp, &ret)) {   /* (bug: the unwind ended at the target with these registers) */
-                        tt_log("RtlUnwindEx: collided frame's stack %#llx is not readable\n", (unsigned long long)cur.Rsp);
+                    if (!peek_ret(context->Rsp, &ret)) {   /* (bug: the unwind ended at the target with these registers) */
+                        tt_log("RtlUnwindEx: collided frame's stack %#llx is not readable\n", (unsigned long long)context->Rsp);
                         unwind_raise(0xC0000028u /* STATUS_BAD_STACK */, rec);
                     }
                     next.Rip = ret; next.Rsp += 8;
@@ -4056,7 +4065,8 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret
         p = crash_append_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x48));   /* TEB.ClientId.UniqueThread */
         p = crash_append_str(buf, sizeof buf, p, " addr=0x");
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)si->si_addr);
-        p = crash_append_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" : ": dispatched to the program as its access violation");
+        p = crash_append_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" :
+                                     sig == SIGBUS && tt_in_page_error(si) ? ": dispatched to the program as its in-page error" : ": dispatched to the program as its access violation");
         if (fatal) p = crash_append_str(buf, sizeof buf, p, fatal);
     }
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p, /*dup_stderr=*/true);
@@ -4954,7 +4964,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     /* never silent, also when a handler of the program takes it; a fault that can only be the runtime's bug stays fatal
      * (seh_diag.h; bug: it was dispatched with the runtime's locks held, or on the signal stack) */
     if (host_fault) {
-        const char *fatal = tt_host_fault_fatal(si, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
+        const char *fatal = tt_host_fault_fatal(si, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP], [&] { return program_return_slot(tt_current(), (DWORD64)uc->uc_mcontext.gregs[REG_RSP]); });
         if (!leaves || fatal) log_host_fault(sig, si, pc, (DWORD64)host_ret, fatal);
         if (fatal) {
             log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
@@ -5164,6 +5174,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
                 rec->ExceptionCode = 0x80000002;
                 rec->NumberParameters = 0;
                 rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
+            } else if (sig == SIGBUS && tt_in_page_error(si)) {
+                rec->ExceptionCode = 0xC0000006;
+                rec->NumberParameters = 3;
+                rec->ExceptionInformation[2] = tt_in_page_status(rec->ExceptionInformation[0]);
             }
         }
         break;

@@ -1963,7 +1963,8 @@ static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const c
         p = crash32_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x24));   /* TEB.ClientId.UniqueThread */
         p = crash32_str(buf, sizeof buf, p, " addr=0x");
         p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
-        p = crash32_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" : ": dispatched to the program as its access violation");
+        p = crash32_str(buf, sizeof buf, p, fatal ? ": fatal, " : sig == SIGFPE ? ": dispatched to the program as its floating-point exception" :
+                                     sig == SIGBUS && tt_in_page_error(si) ? ": dispatched to the program as its in-page error" : ": dispatched to the program as its access violation");
         if (fatal) p = crash32_str(buf, sizeof buf, p, fatal);
     }
     p = crash32_str(buf, sizeof buf, p, "\n");
@@ -2197,7 +2198,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
          * signal, silently. Anything else in host code is the end: never silent, then the default action. */
         exit_fault_park();
         const bool theirs = pe_thread && tt_program_fault(sig, si);
-        const char *fatal = theirs ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP]) : NULL;
+        const char *fatal = theirs ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP], [&] { return program_return_slot(tt_current(), (uintptr_t)g[REG_ESP]); }) : NULL;
         if (theirs && (!leaves || fatal)) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
         if (!theirs || fatal) {
             log_host_crash32(sig, si, uc, pe_thread, /*phase2=*/true);
@@ -2370,6 +2371,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             rec->NumberParameters = 0;
             rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
             if (g[REG_TRAPNO] == 4) rec->ExceptionAddress = (void *)(pc - 1);
+        } else if (sig == SIGBUS && tt_in_page_error(si)) {
+            rec->ExceptionCode = 0xC0000006u;
+            rec->NumberParameters = 3;
+            rec->ExceptionInformation[2] = tt_in_page_status(rec->ExceptionInformation[0]);
         }
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;

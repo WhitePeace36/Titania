@@ -28,6 +28,7 @@
 #include <new>
 #include <pthread.h>
 #include <string>
+#include "util/memory_fault.h"
 #include "util/random.h"
 #include "util/io_threads.h"
 #include "util/win_id.h"
@@ -416,14 +417,13 @@ struct RemoteData { DWORD magic; orpc::ObjRef ref; };
 constexpr size_t kRemoteWireBytes = (sizeof(RemoteData) + 1) & ~size_t(1);
 bool cross_process(DWORD ctx) { return ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX; }
 
-bool av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
 void release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
 /* Windows XP+ catches STATUS_ACCESS_VIOLATION from broken object destructors during stub teardown (marshal.c:2007) */
 void safe_release(tt::IUnknown *u)
 {
     if (!u) return;
     DWORD code = 0;
-    tt_seh_guard(release_thunk, u, av_filter, nullptr, &code);
+    tt_seh_guard(release_thunk, u, tt::memory_fault, nullptr, &code);
 }
 bool valid_vtbl_match(tt::IUnknown *u, void *orig_vtbl)
 {
@@ -458,7 +458,7 @@ void invoke_extconn(tt::IUnknown *identity, void *orig_vtbl, bool add, bool last
     if (!valid_vtbl_match(identity, orig_vtbl)) return;
     EcCallArg arg = { identity, last_closes ? TRUE : FALSE, add };
     DWORD code = 0;
-    tt_seh_guard(extconn_call_thunk, &arg, av_filter, nullptr, &code);
+    tt_seh_guard(extconn_call_thunk, &arg, tt::memory_fault, nullptr, &code);
 }
 
 /* ---- unified COM stub manager + in-process marshal table ---- */
