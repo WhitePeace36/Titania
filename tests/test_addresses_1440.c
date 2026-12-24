@@ -93,8 +93,8 @@ static void group_low(void)
     LOW("HeapAlloc 4 MB", HeapAlloc(GetProcessHeap(), 0, 4 * MB));
     /* it needs its address space itself: little room for a block that grows, and none is kept for one made much smaller */
     MEMORY_BASIC_INFORMATION m;
-    BYTE *big = HeapReAlloc(GetProcessHeap(), 0, HeapAlloc(GetProcessHeap(), 0, 64 * MB), 64 * MB + 4096);
-    CHECK(big && VirtualQuery(big + 65 * MB, &m, sizeof m) && m.State == MEM_RESERVE && m.RegionSize < 16 * MB);
+    BYTE *big = HeapReAlloc(GetProcessHeap(), 0, HeapAlloc(GetProcessHeap(), 0, 64 * MB), 65 * MB);   /* (more than its last 64 KB: it moves) */
+    CHECK(big && VirtualQuery(big + 66 * MB, &m, sizeof m) && m.State == MEM_RESERVE && m.RegionSize < 16 * MB);
     CHECK(big && HeapReAlloc(GetProcessHeap(), 0, big, 20000) && VirtualQuery(big + 32 * MB, &m, sizeof m) && m.State == MEM_FREE);
     HANDLE hp = HeapCreate(0, 0, 0);
     LOW("HeapCreate", hp);

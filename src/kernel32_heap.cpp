@@ -222,10 +222,10 @@ struct xheap {
     size_t sig;
     pthread_mutex_t lock;
     pthread_t owner; unsigned locks;   /* HeapLock: the holder and its count */
+    BYTE walk_seg_idx;
     pthread_mutex_t inner;             /* while a thread holds the heap by HeapLock: its calls and the ones that pass it (heap_noser) */
     xheap *next_heap, *prev_heap;      /* every private heap, oldest first (GetProcessHeaps), under heaps_lock */
-    xseg *walk_seg;                    /* cached segment for O(1) HeapWalk stepping (cleared on xseg add/unlink) */
-    BYTE walk_seg_idx;
+    xseg *walk_seg;                    /* cached segment for O(1) HeapWalk stepping (cleared on xseg add/unlink), with walk_seg_idx */
     lfh_state *lfh;                    /* non-NULL on the process heap: Windows LFH segregated small-size-class slabs */
     unsigned gen;                      /* this heap's number: a thread cache of a heap gone before is dropped */
     DWORD flags;
@@ -243,13 +243,13 @@ struct xheap {
     ssize_t fast_room, fast_max;       /* the fast lists hold fast_max - fast_room bytes. fast_max 0: they take no more (xh_fast_full) */
     size_t fast_limit, fast_again;     /* fast_max otherwise; the bytes of small blocks allocated since they were full */
     unsigned waits;                    /* times a call had to wait for the lock, up to XTB_WAITS */
+    unsigned none_bin;
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     xseg_at *segs;                     /* the extra segments by address, in the runtime's memory */
     unsigned nsegs, segs_cap;
     xseg *spare;
     xseg *roomy;                       /* the segments with pages that are only reserved, by next_roomy, oldest first; no big block's */
     size_t none_size;                  /* no chunk in bin none_bin is that large (0: not known of any) */
-    unsigned none_bin;
     uint64_t map[XMAPW];
     xchunk *bins[XNBINS];
     xchunk *fast[64];                  /* freed small chunks by size (16-byte classes): still "in use", magic 0 */
@@ -286,6 +286,7 @@ static_assert(offsetof(xheap, hdr) == 0 && sizeof(xvblk) + XW <= XVBLK_OFF && si
               ((XHEAP_HDR + XHDR) & (XALIGN - 1)) == 0 && ((XSEG + XHDR) & (XALIGN - 1)) == 0 &&
               ((XVBLK_OFF + XHDR) & (8 * sizeof(void *) - 1)) == 0 && ((XVBLK_OFF + XHDR) & (8 * sizeof(void *))) != 0,
               "segment layout");
+static_assert(XHEAP_HDR + XFENCE + 2 * XHDR <= 0x400 + 0x100 * sizeof(void *), "a fixed heap has room for the block that fits on Windows (wave_1237)");
 static inline size_t xheap_magic(const void *user) { return heap_magic(user) ^ (size_t)0x58484541ul; }
 static inline size_t xheap_sig(const xheap *h) { return (size_t)0x5054484541504853ull ^ (size_t)(uintptr_t)h; }
 static inline xchunk *xh_chunk(const void *user) { return (xchunk *)((uint8_t *)user - XHDR); }
