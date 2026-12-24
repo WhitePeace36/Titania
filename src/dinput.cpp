@@ -405,11 +405,12 @@ dev_desc desc_mouse()
     d.type8 = DI8DEVTYPE_MOUSE | (1 /* UNKNOWN */ << 8); d.type7 = DIDEVTYPE_MOUSE | (1 << 8); d.page = 0; d.usage = 0;
     return d;
 }
+DWORD joy_product(const tt_joy_info &j) { return (DWORD)j.vendor | ((DWORD)j.product << 16); }
 dev_desc desc_joy(const tt_joy_info &j)
 {
     dev_desc d; d.kind = JOY; d.joy_id = j.id; d.info = j;
     d.instance = joy_instance_guid(j);
-    d.product = GUID{ (DWORD)j.vendor | ((DWORD)j.product << 16), 0, 0, { 0, 0, 'P', 'I', 'D', 'V', 'I', 'D' } };
+    d.product = GUID{ joy_product(j), 0, 0, { 0, 0, 'P', 'I', 'D', 'V', 'I', 'D' } };
     d.inst_name = d.prod_name = j.name[0] ? j.name : "Game Controller";
     d.ff = j.ff_effects > 0 && (tt_joy_bit(j.ff_bits, FF_CONSTANT) || tt_joy_bit(j.ff_bits, FF_PERIODIC) || tt_joy_bit(j.ff_bits, FF_SPRING));
     bool gamepad = tt_joy_bit(j.keys, BTN_GAMEPAD);
@@ -423,7 +424,6 @@ dev_desc desc_joy(const tt_joy_info &j)
     d.type8 |= DIDEVTYPE_HID; d.type7 |= DIDEVTYPE_HID; d.page = 1;
     return d;
 }
-DWORD joy_product(const tt_joy_info &j) { return (DWORD)j.vendor | ((DWORD)j.product << 16); }
 /* where a controller is, the same each time it is plugged in: its USB port and interface ("/sys/.../1-2:1.0" and what is
  * below, without the numbers that count connections), or its Bluetooth address. "": unknown, it is never found again */
 std::string joy_place(const tt_joy_info &j)
@@ -845,7 +845,7 @@ HRESULT Device::handle_input_lost()
     HRESULT hr = DI_OK;
     pthread_mutex_lock(&di_lock);
     pthread_mutex_lock(&lock);
-    if (lost) {                                           /* unplugged, or ff_focus_lost: reported once, then not acquired */
+    if (lost) {                                           /* unplugged, or tt_dinput_ff_focus_lost: reported once, then not acquired */
         __atomic_store_n(&lost, false, __ATOMIC_RELEASE);
         stops = unacquire_locked();
         hr = DIERR_INPUTLOST;
@@ -998,8 +998,9 @@ static void release_held(bool keys)
 }
 /* "If foreground access is granted, the device is automatically unacquired when the associated window moves to the background"
  * (learn.microsoft.com, IDirectInputDevice8::SetCooperativeLevel). A device that can play effects at once, not at the
- * program's next call, which may not come before it is in the foreground again: the wheel pulled until then */
-static void ff_focus_lost()
+ * program's next call, which may not come before it is in the foreground again: the wheel pulled until then.
+ * focus_event calls it once the active window is gone; the focus can also leave another window of the program */
+void tt_dinput_ff_focus_lost(void)
 {
     std::vector<ff_stops> stops;
     pthread_mutex_lock(&di_lock);
@@ -1007,7 +1008,7 @@ static void ff_focus_lost()
         Device *dv = acquired[i];
         if (!dv->d.ff) continue;
         pthread_mutex_lock(&dv->lock);
-        if ((dv->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) {
+        if ((dv->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND) && !dv->foreground_ok()) {
             stops.push_back(dv->unacquire_locked());
             __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
         }
@@ -1016,7 +1017,7 @@ static void ff_focus_lost()
     pthread_mutex_unlock(&di_lock);
     for (const ff_stops &s : stops) s.run();
 }
-void tt_dinput_focus_lost(void) { release_held(true); release_held(false); ff_focus_lost(); }
+void tt_dinput_focus_lost(void) { release_held(true); release_held(false); }
 void tt_dinput_mouse_buttons_lost(void) { release_held(false); }
 void tt_dinput_mouse_move(double dx, double dy)
 {
@@ -1239,7 +1240,7 @@ public:
                 else if (id == DIPROP_AUTOCENTER) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else out_dw = dv->autocenter ? DIPROPAUTOCENTER_ON : DIPROPAUTOCENTER_OFF; }
                 else if (id == DIPROP_CALIBRATIONMODE) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = dv->raw_cal ? 1 : 0; }
                 else if (id == DIPROP_JOYSTICKID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { out_dw = dv->number; joy = dv->d.joy_id; } }
-                else if (id == DIPROP_VIDPID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = (DWORD)dv->d.info.vendor | ((DWORD)dv->d.info.product << 16); }
+                else if (id == DIPROP_VIDPID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = joy_product(dv->d.info); }
                 else if (id == DIPROP_FFLOAD) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else if (!(dv->is_acquired && (dv->coop & DISCL_EXCLUSIVE))) hr = DIERR_NOTEXCLUSIVEACQUIRED; else out_dw = 0; }
                 else if (id == DIPROP_GRANULARITY) {
                     if (dv->d.kind == KBD || (!o && dv->d.kind != JOY)) hr = DIERR_UNSUPPORTED;

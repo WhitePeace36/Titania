@@ -10408,6 +10408,7 @@ src/crt_x87.h                  ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
 src/dinput.cpp                 ^test_dinput_replug_1440\b
+src/user32_events.cpp          ^test_dinput_replug_1440\b
 src/winmm_joy.cpp              ^test_dinput_replug_1440\b
 src/hid.cpp                    ^test_dinput_replug_1440\b
 src/xinput.cpp                 ^test_dinput_replug_1440\b

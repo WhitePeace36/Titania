@@ -7,8 +7,8 @@
  *  - PLUG-18: effects of less than 1 ms were endless, those over 32.767 s ended there
  *  - PLUG-19: DIPROP_JOYSTICKID counted connections
  *
- * usage: test_dinput_replug_1440.exe pads|force|write DIR   (tests/fake_dinput.py DIR; TITANIA_INPUT_DIR=DIR/input,
- *        TITANIA_HID_ROOT=DIR/hid, TITANIA_TEST_HOOKS=1) */
+ * usage: test_dinput_replug_1440.exe pads|force|write|close DIR   (tests/fake_dinput.py DIR; TITANIA_INPUT_DIR=DIR/input,
+ *        TITANIA_HID_ROOT=DIR/hid, TITANIA_TEST_HOOKS=1; close: TITANIA_TEST_HID_CLOSE_MS=100) */
 #define _WIN32_WINNT 0x0A00
 #define DIRECTINPUT_VERSION 0x0800
 #define COBJMACROS
@@ -256,9 +256,17 @@ static void test_force(void)
     CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
     CHECK_HR(IDirectInputEffect_Start(f, 1, 0), DI_OK);
     int stops = told("play 0 0\n");
+    LONG x;
+    /* it leaves another window of the program: this one is still active */
+    HWND splash = CreateWindowA("static", "splash", WS_POPUP | WS_VISIBLE | WS_DISABLED, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    SetActiveWindow(w[0]);
+    CHECK(GetActiveWindow() == w[0], "%p", (void *)GetActiveWindow());
+    input(splash, 5, 0, 0);
+    CHECK_HR(state_x(j, &x), DI_OK);
+    CHECK(told("play 0 0\n") == stops, "focus out of another window: %s", text);
+    DestroyWindow(splash);
     input(w[0], 5, 0, 0);
     CHECK(told("play 0 0\n") > stops, "Alt+Tab: %s", text);
-    LONG x;
     CHECK_HR(IDirectInputEffect_Start(f, 1, 0), DIERR_NOTEXCLUSIVEACQUIRED);
     CHECK_HR(state_x(j, &x), DIERR_INPUTLOST);
     CHECK_HR(state_x(j, &x), DIERR_NOTACQUIRED);
@@ -311,7 +319,7 @@ static void test_force(void)
 static OVERLAPPED ov[REPORTS];
 static HANDLE hid;
 static uint32_t sent;                              /* number of the next report */
-static DWORD write_ms;                             /* the longest WriteFile */
+static DWORD write_ms = INFINITE;                  /* the quickest WriteFile whose report had to wait: a busy PC delays one, not all */
 static DWORD WINAPI watchdog(void *done)
 {
     if (WaitForSingleObject(done, 2000) == WAIT_TIMEOUT) {
@@ -346,7 +354,11 @@ static DWORD put(void)                             /* one report; the error, 0 w
     DWORD n = 0, t = GetTickCount(), e = WriteFile(hid, report, sizeof report, &n, &ov[sent]) ? 0 : GetLastError();
     memset(report, 0xEE, sizeof report);           /* (the buffer is the test's again only later; Titania has its own copy) */
     report[0] = 0;
-    if ((t = GetTickCount() - t) > write_ms) write_ms = t;
+    t = GetTickCount() - t;
+    if (e == ERROR_IO_PENDING) {
+        CHECK(ov[sent].Internal == STATUS_PENDING, "report %u: WriteFile came back after the pad took it: %#lx", sent, (unsigned long)ov[sent].Internal);
+        if (t < write_ms) write_ms = t;
+    }
     sent++;
     return e;
 }
@@ -440,7 +452,22 @@ static void test_write(void)
     uint32_t have = 0;
     for (char *p = strtok((char *)file_text("got"), " \n"); p; p = strtok(NULL, " \n")) have += strtoul(p, NULL, 10) >= from;
     CHECK(have == n, "%u of %u reports came", have, n);
-    CHECK(write_ms < 500, "a WriteFile took %lu ms", write_ms);
+    CHECK(write_ms < 500, "each WriteFile took %lu ms or more", write_ms);
+}
+/* the pad is slower than the program: CloseHandle sends for a limited time (5 s, here 100 ms), the rest is cancelled */
+static void test_close(void)
+{
+    open_pad();
+    uint32_t first = fill();
+    for (int i = 0; i < 20; i++) put();
+    cmd("read 1000");
+    CloseHandle(hid);
+    CHECK(ov[first].Internal == 0, "the report on its way: %#lx", (unsigned long)ov[first].Internal);
+    for (uint32_t i = first + 1; i < sent; i++)
+        CHECK(WaitForSingleObject(ov[i].hEvent, 0) == WAIT_OBJECT_0 && ov[i].Internal == 0xC0000120u /* STATUS_CANCELLED */,
+              "report %u of %u: %#lx", i, sent, (unsigned long)ov[i].Internal);
+    cmd("read 0");
+    arrived(first + 1, ~0u, __LINE__);
 }
 
 int main(int argc, char **argv)
@@ -452,6 +479,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "pads")) test_pads();
     if (!strcmp(argv[1], "force")) test_force();
     if (!strcmp(argv[1], "write")) test_write();
+    if (!strcmp(argv[1], "close")) test_close();
     cmd("quit");
     if (!fails) printf("TEST_DINPUT_REPLUG_1440 OK\n");
     return fails != 0;

@@ -1532,6 +1532,7 @@ struct tt_hidh {
     pthread_cond_t wc;
     pthread_t wth;
     bool wth_started, wstop;
+    uint64_t wend;                   /* with wstop: tt_monotonic_100ns() from which no further report is sent */
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
     std::vector<sync *> syncs;
     bool dead, stop;
@@ -1641,7 +1642,9 @@ static void *writer(void *arg)
         pthread_mutex_unlock(&h->m);
         ssize_t r;
         do r = write(h->fd, data.data(), data.size()); while (r < 0 && errno == EINTR);
-        DWORD e = r < 0 ? xfer_errno(errno) : 0;
+        int er = r < 0 ? errno : 0;
+        if (er) TT_TRACE("hid: write: %s\n", strerror(er));
+        DWORD e = er ? xfer_errno(er) : 0;
         DWORD st = !e ? 0 : e == 1167 ? ST_NOT_CONNECTED : e == 121 ? 0xC00000B5u /* STATUS_IO_TIMEOUT */ : 0xC0000001u /* STATUS_UNSUCCESSFUL */;
         pthread_mutex_lock(&h->m);
         if (!h->writes.empty() && h->writes.front().seq == seq) {   /* else cancelled meanwhile */
@@ -1653,24 +1656,34 @@ static void *writer(void *arg)
             pthread_mutex_lock(&h->m);
             h->completing.end(&h->c);
         }
-        if (e && h->wstop) break;   /* closing: what is left would wait for the same dead device */
+        if (h->wstop && (e || tt_monotonic_100ns() >= h->wend)) break;   /* closing: a dead device, or one slower than the program */
     }
     pthread_mutex_unlock(&h->m);
     return NULL;
 }
-/* the last CloseHandle: the reports written before still go out (they had, before the writer), then their OVERLAPPEDs are the program's again */
+/* how long the last CloseHandle goes on sending: 5 s, what the kernel gives one transfer. TITANIA_TEST_HID_CLOSE_MS (with
+ * TITANIA_TEST_HOOKS=1): so many ms */
+static uint64_t close_send_100ns()
+{
+    static const uint64_t t = [] {
+        const char *hooks = getenv("TITANIA_TEST_HOOKS"), *ms = getenv("TITANIA_TEST_HID_CLOSE_MS");
+        return (hooks && !strcmp(hooks, "1") && ms ? strtoull(ms, NULL, 10) : 5000ull) * 10000u;
+    }();
+    return t;
+}
+/* the last CloseHandle: the reports written before still go out (they had, before the writer), as far as the time allows.
+ * What is left in h->writes is the caller's to end */
 static void hid_stop_writer(tt_hidh *h)
 {
     pthread_mutex_lock(&h->m);
     bool runs = h->wth_started;
     h->wstop = true;
+    h->wend = tt_monotonic_100ns() + close_send_100ns();
     pthread_cond_signal(&h->wc);
     pthread_mutex_unlock(&h->m);
     if (!runs) return;
     pthread_join(h->wth, NULL);
     h->wth_started = false;
-    for (auto &p : h->writes) hid_finish_pend(h->obj, p, ST_CANCELLED, 0);
-    h->writes.clear();
 }
 
 static int open_node(const char *node, int mode)
@@ -1793,7 +1806,8 @@ void tt_hid_release(tt_object *o)
         pthread_join(h->th, NULL);
     }
     hid_stop_writer(h);
-    for (auto &p : h->pending) hid_finish_pend(o, p, ST_CANCELLED, 0);
+    for (auto *q : { &h->pending, &h->writes })
+        for (auto &p : *q) hid_finish_pend(o, p, ST_CANCELLED, 0);
     if (h->stop_fd >= 0) close(h->stop_fd);
     free(h->ring);
     pthread_mutex_destroy(&h->m);
