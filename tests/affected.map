@@ -9359,6 +9359,10 @@ src/writewatch.cpp             ^test_first_write_1440\b
 src/iocp.cpp                   ^test_frame_trace_1440\b
 src/ntdll_obj.cpp              ^test_frame_trace_1440\b
 src/process.cpp                ^test_frame_trace_1440\b
+src/dcomp.cpp                  ^test_present_unseen_1440\b
+src/vulkan.cpp                 ^test_present_unseen_1440\b
+src/vblank.cpp                 ^test_present_unseen_1440\b
+tests/test_present_unseen_1440.cpp ^test_present_unseen_1440\b
 src/dcomp.cpp                  ^test_dcomp_alpha_1440\b
 src/dcomp_animator.inc         ^test_dcomp_alpha_1440\b
 src/vulkan.cpp                 ^test_dcomp_alpha_1440\b

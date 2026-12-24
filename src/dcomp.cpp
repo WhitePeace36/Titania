@@ -620,7 +620,8 @@ constexpr HRESULT DXGI_ERROR_NOT_FOUND_ = (HRESULT)0x887A0002;
 constexpr HRESULT DXGI_ERROR_FRAME_STATISTICS_DISJOINT_ = (HRESULT)0x887A000B;
 constexpr HRESULT DXGI_ERROR_WAS_STILL_DRAWING_ = (HRESULT)0x887A000A;
 struct SwapChain;
-void compose_showing(SwapChain *sc, UINT sync, bool nowait);
+bool compose_showing(SwapChain *sc, UINT sync, bool nowait);
+int clock_monitor();
 /* a composition swapchain of a D3D12 command queue (VKD3D-Proton): its buffers are resources of ours on the
  * queue's device; a present copies the current one, on the program's queue, into a window swapchain (made through
  * dxgi.dll for that queue: VKD3D-Proton's) on the window of the target that shows it, at the visual's offset
@@ -663,6 +664,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     M3x2 matrix = { 1, 0, 0, 1, 0, 0 };
     RGBA bg = { 0, 0, 0, 0 };
     HANDLE waitable = NULL;   /* the frame latency semaphore (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) */
+    int64_t gone[3] = {}; UINT unseen = 0;   /* under lock: the refreshes that take the last three presents no window showed */
     D12 *d12 = NULL;          /* made with a D3D12 command queue (dev, back, front: NULL) */
     struct PrivBox {
         LONG refs = 1;
@@ -802,6 +804,31 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI GetParent(const GUID &iid, void **out) override { if (!out) return E_INVALIDARG; return qi(factory, iid, out); }
     HRESULT WINAPI GetDevice(const GUID &iid, void **out) override { if (!out) return E_INVALIDARG; return qi(d12 ? d12->queue : dev, iid, out); }   /* (D3D12: the queue, as DXGI answers) */
+    /* DO_NOT_WAIT: three presents are queued. Never with a waitable object: the program has taken its count for this frame,
+     * and it comes back only with the present (that one waits below, for a refresh at most) */
+    bool queue_full(UINT flags)
+    {
+        if (!(flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */) || waitable) return false;
+        Lock l;
+        return gone[unseen % 3] > tt_vblank_now();
+    }
+    /* A present that no window showed (no target, minimized, empty) takes its refreshes all the same, three of them are
+     * queued (Windows 11 26100, q1440.pace11c and pace12c.*.composition_without_a_target). */
+    void pace_unseen(UINT sync, UINT flags)
+    {
+        if (!sync) return;
+        const int mon = std::max(clock_monitor(), 0);
+        tt_vblank_info v;
+        int64_t oldest;
+        {
+            Lock l;
+            tt_vblank_query(mon, std::max(tt_vblank_now(), gone[(unseen + 2) % 3]), &v);
+            oldest = gone[unseen % 3] - v.period_ns / 2;   /* (half: the grid may have moved a little since) */
+            gone[unseen++ % 3] = v.last_ns + sync * v.period_ns;
+        }
+        if ((flags & 8) && !waitable) return;
+        for (int64_t now; (now = tt_vblank_now()) < oldest;) tt_vblank_wait(mon, now);
+    }
     HRESULT present(UINT sync, UINT flags, const PresentParams *p)
     {
         if (sync > 4) return DXGI_ERROR_INVALID_CALL_;
@@ -818,6 +845,7 @@ struct SwapChain final : IDXGISwapChain4_ {
                 if (!dcomp_copy_in(dirty.data(), pp.dirty, (size_t)cnt * sizeof(RECT))) return E_INVALIDARG;
             }
         }
+        if (queue_full(flags)) return DXGI_ERROR_WAS_STILL_DRAWING_;
         if (d12) return d12_present(this, sync, flags);
         bool nowait = flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */;
         if (nowait && shown_busy(this)) return DXGI_ERROR_WAS_STILL_DRAWING_;   /* a window it is shown in is being presented by another thread: it would wait */
@@ -838,7 +866,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             } else vf<void (WINAPI *)(void *, void *, void *)>(ctx, CTX_CopyResource)(ctx, front, back);
             presents++;
         }
-        compose_showing(this, sync, nowait);   /* (a target that turned busy since the check above: composed by its presenter) */
+        if (!compose_showing(this, sync, nowait)) pace_unseen(sync, flags);   /* (a target that turned busy since the check above: composed by its presenter) */
         if (waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(waitable, 1, NULL);
         return S_OK;
     }
@@ -1173,7 +1201,6 @@ void core_release(Core *c);
 HRESULT core_qi(Core *c, const GUID &iid, void **out);
 HRESULT core_commit(Core *c);
 HRESULT core_stats(FrameStats *s);
-int clock_monitor();
 int64_t next_frame();
 HRESULT core_visual(Core *c, IDCompVisual **out);
 HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out);   /* d3d: its rendering device */
@@ -2570,7 +2597,7 @@ template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, boo
                     t->presented = t->frame;
                 }
                 if (!other && dev && t->scene.next != never && !t->dead) animate(t, dev, c, &old_adev);
-            } else if (late || t->switching || (a.nowait && !t->by_animator)) { t->pending = true; if (left) *left = t->switching; }
+            } else if (late || t->switching || (a.nowait && !t->by_animator)) { t->pending = true; if (left) *left = t->switching || a.nowait; }
             else *busy = true;
         }
         rel(old_adev);
@@ -2579,7 +2606,8 @@ template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, boo
         dev = other;
     }
 }
-/* t, held, composed and presented; a compose that was left to this thread meanwhile too. false: nothing presented */
+/* t, held, composed and presented; a compose that was left to this thread meanwhile too. false: nothing presented, by
+ * nobody it was left to either */
 template <class P> bool show(Target *t, P pick, const Ask &a)
 {
     void *chain = NULL;
@@ -2605,8 +2633,8 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
         chain = compose(t, dev, pick, a, late, &busy, &left);
     }
     if (!chain) {   /* left to the animator, which replaces the chain: the program's sync interval waits all the same */
-        for (UINT i = 0; left && i < a.sync && i < 4; i++) { int mon = clock_monitor(); if (mon >= 0) tt_vblank_wait(mon, tt_vblank_now()); else usleep(16667); }
-        return false;
+        for (UINT i = 0; left && !a.nowait && i < a.sync && i < 4; i++) { int mon = clock_monitor(); if (mon >= 0) tt_vblank_wait(mon, tt_vblank_now()); else usleep(16667); }
+        return left;
     }
     for (int n = 0; chain; n++) {
         present_chain(t, chain, n ? 0 : a.sync);
@@ -2630,12 +2658,13 @@ void *pin_wanted; bool animator_wanted;
 void start_animator();
 /* the targets pick() chooses (asked under the lock), the program's sync interval for the first only (one wait for a
  * refresh, review 107 R-L8) */
-template <class P> void show_targets(P pick, Ask a)
+template <class P> bool show_targets(P pick, Ask a)
 {
+    bool shown = false;
     std::vector<Target *> v;
     { Lock l; for (Target *t : targets) if (pick(t)) { t->holds++; v.push_back(t); } }
     for (Target *t : v) {
-        if (show(t, pick, a)) a.sync = 0;
+        if (show(t, pick, a)) { shown = true; a.sync = 0; }
         TargetJunk junk;
         Target *del = NULL;
         { Lock l; del = t->drop(&junk); }
@@ -2643,9 +2672,10 @@ template <class P> void show_targets(P pick, Ask a)
         delete del;
     }
     if (__atomic_load_n(&animator_wanted, __ATOMIC_RELAXED)) start_animator();
+    return shown;
 }
 #include "dcomp_animator.inc"
-/* a composition swapchain presented: the targets showing it, with its sync interval; nowait (DXGI_PRESENT_DO_NOT_WAIT):
+/* a composition swapchain presented: the targets showing it, with its sync interval (false: none does); nowait (DXGI_PRESENT_DO_NOT_WAIT):
  * false when one of them is being presented by another thread (nothing done: DXGI_ERROR_WAS_STILL_DRAWING) */
 bool shown_busy(SwapChain *sc)
 {
@@ -2654,10 +2684,10 @@ bool shown_busy(SwapChain *sc)
     for (Target *t : targets) if ((t->presenting || t->claims) && t->scene.shows(me)) return true;   /* (claims: another thread comes first) */
     return false;
 }
-void compose_showing(SwapChain *sc, UINT sync, bool nowait)
+bool compose_showing(SwapChain *sc, UINT sync, bool nowait)
 {
     tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
-    show_targets([me](Target *t) { return t->scene.shows(me); }, { sync, nowait, true });
+    return show_targets([me](Target *t) { return t->scene.shows(me); }, { sync, nowait, true });
 }
 /* the client size of t's window differs from its chain's (resized with an unchanged tree: review 107 R-L6) */
 bool resized(Target *t)
@@ -2704,7 +2734,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         rel_chain(win); rel(src);
         return DXGI_ERROR_WAS_STILL_DRAWING_;
     }
-    if (!cw || !ch) h = NULL;
+    const bool empty = !cw || !ch;   /* minimized: nothing to present, but the window's swapchain stays for the restore */
     if (win && (cur_hwnd != h || wfmt != sd.format)) {   /* (shown elsewhere, or nowhere, or the format changed: a copy needs the same format) */
         d12_wait(d, cur_fv);
         void *old_win = NULL;
@@ -2716,7 +2746,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         rel_chain(win);
         win = NULL; cur_hwnd = NULL;
     }
-    if (h && !win) {
+    if (h && !win && !empty) {
         SwapDesc1 wd = { cw, ch, sd.format, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, std::max(2u, std::min(sd.buffers, 3u)), 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, sd.flags & 0x800 /* ALLOW_TEARING */ };
         void *nw = NULL;
         tt_vk_blend_next(sd.alpha == 1 /* PREMULTIPLIED */ ? h : NULL);
@@ -2739,7 +2769,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED);
             TT_TRACE("dcomp: D3D12 composition swapchain %p shown in window %p (%ux%u)\n", (void *)sc, h, cw, ch);
         }
-    } else if (h && win && (cw != ww || ch != wh)) {
+    } else if (h && win && !empty && (cw != ww || ch != wh)) {
         d12_wait(d, cur_fv);
         if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(win, SC_ResizeBuffers)(win, 0, cw, ch, 0, sd.flags & 0x800) >= 0) {
             Lock l;
@@ -2747,7 +2777,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             ww = cw; wh = ch;
         }
     }
-    if (h && win) {
+    if (h && win && !empty) {
         bool send_cs = false, send_hdr = false;
         UINT cs_want = 0, ht_want = 0, hs_want = 0;
         uint8_t hm_want[72] = {};
@@ -2781,7 +2811,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     }
     HRESULT hr = S_OK;
     void *dst = NULL;
-    if (h && win) {
+    if (h && win && !empty) {
         void *sc3 = NULL;
         UINT bi = 0;
         if (qi(win, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) { bi = vf<UINT (WINAPI *)(void *)>(sc3, SC3_GetCurrentBackBufferIndex)(sc3); rel(sc3); }
@@ -2819,6 +2849,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         hr = vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(win, SC_Present)(win, sync, flags & 0x200 /* ALLOW_TEARING */);
         __atomic_add_fetch(&composed, 1, __ATOMIC_RELAXED);
     }
+    if (!dst) sc->pace_unseen(sync, flags);
     rel_chain(win);
     rel(src);
     {

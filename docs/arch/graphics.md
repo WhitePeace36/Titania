@@ -106,6 +106,17 @@ animation lost no frame in any mode. Both test compositors are poor stand-ins fo
 re-phases its refresh to the client when idle, KWin's virtual output stalls for 20 periods and
 more); the figures on a real output are still to be measured.
 
+### Windows that nobody sees
+
+A composition swapchain that no window shows (no target, minimized, empty) is paced by `SwapChain::pace_unseen`
+(`src/dcomp.cpp`) on the vblank grid, with three frames queued, as on Windows 11.
+
+A swapchain on a minimized or empty window is not paced yet. Its surface's extent is 0x0, for which DXVK and VKD3D-Proton answer
+`DXGI_STATUS_OCCLUDED` at once. Windows 11 does that for the blt model only; for the flip model it answers `S_OK` and takes one
+refresh for each `Present(1, 0)`. Keeping the extent is not enough: the frames then depend on the compositor, which gives a
+minimized window no frame callback, so FIFO without `wp_fifo_v1` stands still for ever, and KWin's virtual backend lets 20 a
+second through.
+
 ## OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
 
 Chosen for performance: GL calls go straight into the host driver. GL-on-Vulkan (Zink) or a

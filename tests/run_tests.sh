@@ -1891,7 +1891,17 @@ wayland_tests() {  # compositor-label
     if [ -f deps/dxvk/$dxa/d3d11.dll ]; then
         run_dxvk "d3d11clear (Titania's own DXVK, the default)" "D3D11 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
         run "TITANIA_BUNDLED=0 hides Titania's own DXVK" "cannot load dependency d3d11.dll" rc=53 env -u TITANIA_DLL_PATH TITANIA_BUNDLED=0 ../titania d3d11clear.exe 10
+        for m in blt comp shown waitable; do
+            run "test_present_unseen_1440 $m (Present for a window nobody sees: Direct3D 11 blt model, composition swapchains)" "PRESENT UNSEEN OK" ${NO_VK:+skip="PRESENT UNSEEN SKIP"} \
+                env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_LEVEL=none TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_present_unseen_1440.exe $m
+        done
     else skip "d3d11clear (Titania's own DXVK)" "make deps"; fi
+    if [ -f deps/vkd3d-proton/$vka/d3d12.dll ] && [ -f deps/dxvk/$dxa/dxgi.dll ]; then
+        for m in comp12 shown12; do   # (flip, flip12 and early12 are red: GFX-20, GFX-1, not listed)
+            run "test_present_unseen_1440 $m (Present for a window nobody sees: Direct3D 12 composition swapchains)" "PRESENT UNSEEN OK" ${NO_VK:+skip="PRESENT UNSEEN SKIP"} \
+                env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_LEVEL=none TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_present_unseen_1440.exe $m
+        done
+    else skip "test_present_unseen_1440 (Direct3D 12)" "make deps"; fi
     if [ -f deps/vkd3d-proton/$vka/d3d12.dll ] && [ -f deps/dxvk/$dxa/dxgi.dll ] && [ "$B" = build ]; then
         run "d3d12clear (Titania's own VKD3D-Proton, the default)" "D3D12 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED ../titania d3d12clear.exe 120
     fi
