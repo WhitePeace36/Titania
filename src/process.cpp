@@ -2688,7 +2688,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         if (void *svc = tt_ntdll_svc_thread_start()) t->win32_start = svc;
     }
     t->arg = arg;
-    { extern void tt_actctx_thread_prepare(uint64_t serial); tt_actctx_thread_prepare(t->serial); }
+    { extern void tt_actctx_thread_prepare(const tt_thread *t); tt_actctx_thread_prepare(t); }
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     tt_thread *const cur = tt_thread_has_teb() ? tt_current() : nullptr;
     const bool inherited = cur && __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
