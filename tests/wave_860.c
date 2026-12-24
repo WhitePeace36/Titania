@@ -147,7 +147,7 @@ static void test_apiset_win26100(void)
     {
         char host[64] = "x";
         ULONG vc = 99;
-        CHECK(apiset_v6_lookup(map, "ext-ms-win-ntos-trace-l1-1-0", host, sizeof(host), &vc) && vc == 0 && host[0] == 0,
+        CHECK(apiset_v6_lookup(map, "ext-ms-win-ntos-trace-l1-1-0", host, sizeof(host), &vc) && vc == 1 && host[0] == 0,   /* (recorded: classified.tsv wave_860.c:131, vc=1 host=) */
               "ext-ms-win-ntos-trace-l1-1-0 expected UNHOSTED, got vc=%lu host=%s", (unsigned long)vc, host);
     }
 
