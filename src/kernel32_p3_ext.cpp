@@ -295,7 +295,10 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
     close(in_fd);
     const tt_ftime times[2] = { tt_atime(st, birth), tt_mtime(st, birth) };
     if (ok && data) tt_set_ftimes(out_fd, nullptr, times);
-    if (ok && fchmod(out_fd, mode)) { copy_err = errno; ok = false; }
+    if (ok && !(mode & 0200u)) {   /* a FAT or NTFS drive whose files are root's refuses it, and the copy goes on */
+        (void)!fchmod(out_fd, mode);
+        tt_readonly_attr(out_fd, true);
+    }
     if (close(out_fd) != 0) { if (!copy_err) copy_err = errno; ok = false; }
     if (!ok) {
         (void)unlink(dst);
