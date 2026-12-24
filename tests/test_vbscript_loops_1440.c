@@ -37,13 +37,17 @@ static HRESULT WINAPI h_info(IDispatch *d, UINT i, LCID l, ITypeInfo **t) { (voi
 static HRESULT WINAPI h_names(IDispatch *d, REFIID iid, LPOLESTR *w, UINT n, LCID l, DISPID *id)
 {
     (void)d; (void)iid; (void)n; (void)l;
-    *id = !lstrcmpiW(*w, L"reenter") ? 1 : DISPID_UNKNOWN;
+    *id = !lstrcmpiW(*w, L"reenter") ? 1
+        : !lstrcmpiW(*w, L"reenterProp") ? 2
+        : !lstrcmpiW(*w, L"reenterJs") ? 3 : DISPID_UNKNOWN;
     return *id == DISPID_UNKNOWN ? DISP_E_UNKNOWNNAME : S_OK;
 }
 static HRESULT WINAPI h_invoke(IDispatch *d, DISPID id, REFIID iid, LCID l, WORD fl, DISPPARAMS *p, VARIANT *r, EXCEPINFO *x, UINT *a)
 {
     (void)d; (void)iid; (void)l; (void)fl; (void)p; (void)r; (void)x; (void)a;
     if (id == 1) return g_parse->lpVtbl->ParseScriptText(g_parse, L"host.reenter", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+    if (id == 2) return g_parse->lpVtbl->ParseScriptText(g_parse, L"host.reenterProp = 1", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+    if (id == 3) return g_parse->lpVtbl->ParseScriptText(g_parse, L"host.reenterJs();", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
     return DISP_E_MEMBERNOTFOUND;
 }
 static IDispatchVtbl g_host_vtbl = { h_qi, h_ref, h_ref, h_count, h_info, h_names, h_invoke };
@@ -308,7 +312,8 @@ static DWORD WINAPI test_rsl2_6_thread(void *unused)
         { "ExecuteGlobal",   "Sub d2\n ExecuteGlobal \"d2\"\nEnd Sub\nd2" },
         { "DefaultPropGet",  "Class C1\n Public Default Property Get P\n  P = Me\n End Property\nEnd Class\nDim o1, x1\nSet o1 = New C1\nx1 = o1" },
         { "DefaultFunc",     "Class C2\n Public Default Function F\n  F = Me()\n End Function\nEnd Class\nDim o2, x2\nSet o2 = New C2\nx2 = o2()" },
-        { "ReentrantParse",  "host.reenter" }
+        { "ReentrantParse",  "host.reenter" },
+        { "ReentrantProp",   "host.reenterProp = 1" }
     };
     (void)unused;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -316,11 +321,22 @@ static DWORD WINAPI test_rsl2_6_thread(void *unused)
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         g_errors = 0; g_err_code = 0;
         HRESULT hr = run_code(cases[i].code);
-        CHECK(FAILED(hr) && g_errors >= 1 && g_err_code == (HRESULT)0x800A001Cu,
+        CHECK(FAILED(hr) && g_errors == 1 && g_err_code == (HRESULT)0x800A001Cu,
               "RSL2-6 %s: hr=%08lx errors=%d err_code=%08lx",
               cases[i].label, (unsigned long)hr, g_errors, (unsigned long)g_err_code);
         /* Engine stays usable after stack overflow */
         IS("Dim ok_after : ok_after = 7", "ok_after", "7");
+    }
+    stop_engine();
+
+    start_engine(FALSE);
+    g_errors = 0; g_err_code = 0;
+    {
+        HRESULT hr = run_code("host.reenterJs();");
+        CHECK(FAILED(hr) && g_errors == 1 && g_err_code == (HRESULT)0x800A001Cu,
+              "RSL2-6 JsReentrantParse: hr=%08lx errors=%d err_code=%08lx",
+              (unsigned long)hr, g_errors, (unsigned long)g_err_code);
+        IS("var ok_js = 9;", "ok_js", "9");
     }
     stop_engine();
     CoUninitialize();

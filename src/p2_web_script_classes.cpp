@@ -22756,7 +22756,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                             if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                             if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-                            if (FAILED(hr) && st && st->is_vbscript) {
+                            if (FAILED(hr) && hr != (HRESULT)0x80020101u && st && st->is_vbscript) {
                                 HRESULT mapped = vbs_map_host_hr(hr);
                                 bool is_vb = ((uint32_t)mapped & 0xFFFF0000u) == 0x800A0000u;
                                 hr = script_raise_error(st, mapped, u"Microsoft VBScript runtime error", is_vb,
@@ -27306,7 +27306,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 }
                 VARIANT *eval_out = (rt_->is_vbscript || is_expr) ? pvarResult : nullptr;
                 hr = script_eval_block(gd->ptr, rt_, rt_->is_vbscript ? c : js_src, is_expr, eval_out, 0);
-                if (FAILED(hr) && !rt_->is_vbscript) {
+                if (FAILED(hr) && hr != (HRESULT)0x80020101u && !rt_->is_vbscript) {
                     pthread_mutex_lock(&rt_->mu);
                     bool already_raised = (rt_->errors_raised != raised_before);
                     pthread_mutex_unlock(&rt_->mu);
