@@ -25,7 +25,7 @@
  *        SHGetKnownFolderPath, IShellLinkW+IPersistFile .lnk round-trip,
  *        REG_EXPAND_SZ + ExpandEnvironmentStringsW, GetDiskFreeSpaceExW,
  *        SHFileOperationW recursive copy/delete, CreateSymbolicLinkW + NTFS junction,
- *        GetVersionExW + RtlGetVersion Win11 10.0.26100 identity.
+ *        GetVersionExW 6.2.9200 (no manifest) + RtlGetVersion Win11 10.0.26100 identity.
  *   D. Cold-start latency & handle-leak sanity (GetProcessHandleCount delta across 16 cycles).
  */
 
@@ -2225,13 +2225,14 @@ static void test_installers(void)
         RemoveDirectoryW(jt_dir);
     }
 
-    /* --- C8: GetVersionExW & RtlGetVersion Win11 10.0.26100 identity --- */
+    /* --- C8: GetVersionExW tells a program without a manifest 6.2.9200 (own-tests presentation.c:326, wave_1372:158, x64 and x86);
+     * RtlGetVersion 10.0.26100 --- */
     {
         OSVERSIONINFOEXW vi;
         memset(&vi, 0, sizeof(vi));
         vi.dwOSVersionInfoSize = sizeof(vi);
         CHECK(GetVersionExW((OSVERSIONINFOW *)&vi) &&
-              vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0 && vi.dwBuildNumber == 26100 &&
+              vi.dwMajorVersion == 6 && vi.dwMinorVersion == 2 && vi.dwBuildNumber == 9200 &&
               vi.dwPlatformId == VER_PLATFORM_WIN32_NT,
               "GetVersionExW = %lu.%lu.%lu",
               (unsigned long)vi.dwMajorVersion, (unsigned long)vi.dwMinorVersion, (unsigned long)vi.dwBuildNumber);

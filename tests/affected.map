@@ -10350,9 +10350,9 @@ src/ws2_32_sock.cpp               ^test_loaded_modules_1440 \(
 src/proton_ntdll.cpp              ^test_loaded_modules_1440 trace\b
 src/version.cpp                   ^test_loaded_modules_1440 trace\b
 tests/test_loaded_modules_1440.c  ^test_loaded_modules_1440\b
-# test_told_version_1440: the Windows version told to a program with and without a manifest for Windows 10
-src/actctx.cpp                    ^test_told_version_1440\b
-src/kernel32_sysinfo.cpp          ^(test_told_version_1440|presentation version|wave_906|wave_1372_peb_ac_toctou_backlog|wave_1374b_nt_k32_sec_dbg)\b
+# test_told_version_1440: the Windows version told to a program, by its manifest and PE header
+src/actctx.cpp                    ^(test_told_version_1440|test_p7m_realworld_matrix_1440)\b
+src/kernel32_sysinfo.cpp          ^(test_told_version_1440|test_p7m_realworld_matrix_1440|presentation version|wave_906|wave_1372_peb_ac_toctou_backlog|wave_1374b_nt_k32_sec_dbg)\b
 src/msvcrt.cpp                    ^test_told_version_1440\b
 src/crt_legacy.cpp                ^(test_told_version_1440|p3_legacy_crt_461)\b
 src/util/told_version.h           ^test_told_version_1440\b

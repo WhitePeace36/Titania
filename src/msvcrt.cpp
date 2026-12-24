@@ -306,8 +306,8 @@ static CDECL int tt__initialize_wide_environment(void) { env_init(true); return 
 static CDECL char **tt__get_initial_narrow_environment(void) { env_init(false); return crt_initenv; }
 static CDECL WCHAR **tt__get_initial_wide_environment(void) { env_init(true); return crt_winitenv; }
 int tt_crt::mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
-/* the program's path (GetModuleFileName of the exe) and the Windows version Titania reports
- * (kernel32's GetVersionEx: 10.0.19045): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
+/* the program's path (GetModuleFileName of the exe) and the Windows version the program is told
+ * (as kernel32's GetVersionEx: tt_crt_told_version): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
  * _winminor, _osver, _osplatform and their i386 __p__ accessors */
 extern "C" void tt_crt_invalid_parameter(void);
 static char *crt_pgmptr; static WCHAR *crt_wpgmptr;

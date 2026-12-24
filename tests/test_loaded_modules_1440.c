@@ -108,7 +108,9 @@ static void expect(const char *want, const char *more, int from)
     *o = 0;
     if (!same(have, w)) { fail_(__LINE__, "module list"); put("  have "); put(have); put("\n  want "); put(w); put("\n"); }
 }
-static void row(int r)
+static list_t first;
+/* own_dirs: the program's search rules leave system32 out before the first socket */
+static void row(int r, BOOL own_dirs)
 {
     lists_agree();
     expect("ntdll.dll KERNEL32.DLL KERNELBASE.dll ", "", 1);
@@ -121,6 +123,7 @@ static void row(int r)
     CHECK(m == (HMODULE)load.base[from]);
     CHECK(from < other.n && find(&other, load.name[from + 1]) < find(&other, load.name[from]));   /* what it needs is initialised first */
     if (same(rows[r].dll, "ws2_32.dll")) {
+        if (own_dirs) CHECK(SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR));
         const int n = load.n;
         WSADATA wd;
         int (WSAAPI *start)(WORD, WSADATA *) = (void *)GetProcAddress(m, "WSAStartup");
@@ -136,6 +139,7 @@ static void row(int r)
         CHECK(load.n == n + 1);
     }
     if (same(rows[r].dll, "advapi32.dll")) {   /* LoadLibrary: "the system unloads" what nothing references any more; a second load brings it again */
+        first = other;
         HMODULE held = LoadLibraryA("sechost.dll");
         CHECK(held == GetModuleHandleA("sechost.dll"));
         CHECK(FreeLibrary(m));
@@ -147,6 +151,7 @@ static void row(int r)
         CHECK(LoadLibraryA("advapi32.dll") != NULL);
         lists_agree();
         expect(rows[r].with, "", from);
+        for (int i = 0; i < first.n; i++) CHECK(same(other.name[i], first.name[i]));   /* initialised in the same order as the first time */
     }
 }
 /* the check of wave_1395_h3_deadlock_vk_leaks (#535) for a program that has no win32u yet: the index of module addresses, built
@@ -186,7 +191,7 @@ static int all(void)
 {
     char self[MAX_PATH], cmd[MAX_PATH + 16];
     CHECK(GetModuleFileNameA(NULL, self, MAX_PATH) != 0);
-    for (int r = 0; r <= ROWS; r++) {   /* (the last: address_index) */
+    for (int r = 0; r <= ROWS + 1; r++) {   /* (the last two: address_index, the first socket without system32 in the search rules) */
         char *c = cmd;
         *c++ = '"';
         for (const char *p = self; *p;) *c++ = *p++;
@@ -213,8 +218,9 @@ __attribute__((force_align_arg_pointer)) void entry(void)
     else while (*c && *c != ' ') c++;
     while (*c == ' ') c++;
     const char *done;
-    if (*c >= '0' && *c < '0' + ROWS) { row(*c - '0'); done = rows[*c - '0'].dll; }
+    if (*c >= '0' && *c < '0' + ROWS) { row(*c - '0', FALSE); done = rows[*c - '0'].dll; }
     else if (*c == '0' + ROWS) { address_index(); done = "address index"; }
+    else if (*c == '1' + ROWS) { row(1, TRUE); done = "ws2_32.dll without system32 in the search rules"; }
     else if (*c == 't') { trace(); done = "trace"; }
     else { all(); done = "all"; }
     put(fails ? "LOADED MODULES FAILED " : "LOADED MODULES OK "); put(done); put("\n");

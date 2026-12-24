@@ -33,7 +33,8 @@ static int socket_triple(int *af, int *type, int *proto)
 static bool provider_loaded;
 static __attribute__((noinline, cold)) void provider_load(void)
 {
-    if (tt_thread_has_teb() && !__atomic_exchange_n(&provider_loaded, true, __ATOMIC_ACQ_REL)) tt_load_library("mswsock.dll", nullptr);
+    /* by its path, not under the program's search rules (SetDefaultDllDirectories) */
+    if (tt_thread_has_teb() && !__atomic_exchange_n(&provider_loaded, true, __ATOMIC_ACQ_REL)) tt_load_library("C:\\windows\\system32\\mswsock.dll", nullptr);
 }
 static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
