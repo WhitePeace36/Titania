@@ -11401,3 +11401,10 @@ src/crypto.cpp                  ^test_start_cost_1440 cost\b
 src/fingerprint.cpp             ^test_start_cost_1440 cost\b
 src/registry.cpp                ^test_start_cost_1440 cost\b
 src/process_suspend.cpp         ^test_start_cost_1440 cost\b
+
+# test_late_library_1440: ICU loaded for the first time by a program without a free descriptor
+src/hostlibs.cpp                ^test_late_library_1440\b
+src/process.cpp                 ^test_late_library_1440\b
+src/nls.cpp                     ^test_late_library_1440\b
+tests/test_late_library_1440.c  ^test_late_library_1440\b
+tests/late_library_1440.sh      ^test_late_library_1440\b

@@ -3495,7 +3495,9 @@ int main(int argc, char **argv)
     /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's
      * soft limit of 1024 is far below that (host programs Titania starts inherit the raised limit) */
     if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl)) {
-        if (rl.rlim_cur < rl.rlim_max) { rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl); }
+        /* (all but 16, which hostlibs.cpp uses to load ICU: without a descriptor for it the program would end there) */
+        const rlim_t most = rl.rlim_max > 64 ? rl.rlim_max - 16 : rl.rlim_max;
+        if (rl.rlim_cur != most) { rl.rlim_cur = most; setrlimit(RLIMIT_NOFILE, &rl); }
         /* the kernel's table grows to 4096 (33 KB) now, before the first thread. Bug: with threads whoever opens a file that does not
          * fit waits for all processors, 3 to 11 ms at each doubling: a stutter while a game opened its files */
         if (const int any = open("/", O_PATH | O_CLOEXEC); any >= 0) {

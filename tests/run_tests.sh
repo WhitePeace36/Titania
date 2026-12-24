@@ -5482,6 +5482,7 @@ run "test_start_cost_1440 locales (R2: the user's locale of the start is the one
 run "test_start_cost_1440 sqlite (R2: sqlite3_version of winsqlite3.dll says the version of the library before its first call)" "START COST 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_start_cost_1440.exe sqlite
 run "test_start_cost_1440 early (R2: what runs before main() in every process, instructions counted)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania early
 run "test_start_cost_1440 cost (R2: a warm start of a small program, instructions counted)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania cost
+run "test_late_library_1440 (STV-1: nine calls that load ICU answer in a program that has used up its descriptors, they do not end it)" "LATE LIBRARY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/late_library_1440.sh ../titania
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
