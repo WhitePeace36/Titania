@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "util/close_error.h"
 #include "util/lru_map.h"
 
 namespace {
@@ -453,10 +454,11 @@ static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszF
     /* Minimal MZ/FOT header referencing font file path */
     uint8_t hdr[64] = { 'M', 'Z', (uint8_t)(fdwHidden ? 1 : 0), 0, 'F', 'O', 'T', 0 };
     DWORD written = 0;
-    pWf(h, hdr, sizeof hdr, &written, nullptr);
-    pWf(h, src_u8.c_str(), (DWORD)strlen(src_u8.c_str()) + 1, &written, nullptr);
+    const bool ok = pWf(h, hdr, sizeof hdr, &written, nullptr) && pWf(h, src_u8.c_str(), (DWORD)strlen(src_u8.c_str()) + 1, &written, nullptr);
+    const DWORD e = ok ? tt_handle_close_error(h) : tt_get_last_error();
     pCh(h);
-    return TRUE;
+    if (e) tt_set_last_error(e);
+    return ok && !e;
 }
 
 static WINAPI BOOL tt_CreateScalableFontResourceA(DWORD fdwHidden, LPCSTR lpszFontRes, LPCSTR lpszFontFile, LPCSTR lpszCurrentPath)

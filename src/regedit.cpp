@@ -13,6 +13,7 @@
  * Without arguments Windows opens the editor window, which Titania does not have: a message and exit code 1.
  */
 #include "cli_internal.h"
+#include "util/close_error.h"
 #include "util/reg_walk.h"
 #include <string.h>
 
@@ -118,7 +119,7 @@ bool write_text_file(const ws &path, const ws &text, bool unicode)
         if (len) WideCharToMultiByte_()(tt_acp, 0, W(text), (int)text.size(), &b[0], len, nullptr, nullptr);
     }
     DWORD n = 0;
-    bool ok = WriteFile_()(f, b.data(), (DWORD)b.size(), &n, nullptr) && n == b.size();
+    bool ok = WriteFile_()(f, b.data(), (DWORD)b.size(), &n, nullptr) && n == b.size() && !tt_handle_close_error(f);
     CloseHandle_()(f);
     return ok;
 }

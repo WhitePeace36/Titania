@@ -22532,9 +22532,9 @@ static WINAPI HRESULT tt_appx_CreateCanonicalPriFile(const WCHAR *packageRoot, c
     };
     DWORD written = 0;
     BOOL ok = writef(hf, kPriHdr, (DWORD)sizeof(kPriHdr), &written, nullptr);
-    DWORD err = ok ? 0u : tt_get_last_error();
+    DWORD err = ok ? tt_handle_close_error(hf) : tt_get_last_error();
     closeh(hf);
-    if (!ok) return tt_winrt_ext::hr_from_win32_ext(err ? err : 29u /* ERROR_WRITE_FAULT */);
+    if (!ok || err) return tt_winrt_ext::hr_from_win32_ext(err ? err : 29u /* ERROR_WRITE_FAULT */);
     if (written != (DWORD)sizeof(kPriHdr)) return tt_winrt_ext::hr_from_win32_ext(29u);
     return S_OK;
 }

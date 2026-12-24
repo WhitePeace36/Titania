@@ -10689,6 +10689,14 @@ src/file_map.cpp                      ^test_file_close_1440\b
 src/process_env.cpp                   ^test_file_close_1440\b
 src/msi_rollback.cpp                  ^test_file_close_1440 (rollback|backup)\b
 src/cmd_exe.cpp                       ^test_file_close_1440 cmd\b
+src/richedit.cpp                      ^test_file_close_1440 writers\b
+src/wmvcore.cpp                       ^test_file_close_1440 writers\b
+src/crypt32.cpp                       ^test_file_close_1440 writers\b
+src/regedit.cpp                       ^test_file_close_1440 writers\b
+src/d3dcompiler.cpp                   ^test_file_close_1440 writers\b
+src/metafile.cpp                      ^test_file_close_1440 writers\b
+src/gdi_ext.cpp                       ^test_file_close_1440 writers\b
+src/winrt_classes_ext.cpp             ^test_file_close_1440 writers\b
 tests/list_faults.c                   ^test_file_close_1440\b
 tests/folder_during.c                 ^test_file_close_1440\b
 tests/list_faults.c                   ^test_bits_1440 full at the close
