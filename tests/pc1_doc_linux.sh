@@ -143,5 +143,17 @@ wait "$p5g" 2>/dev/null || :; wait "$p5e" 2>/dev/null || :
 [ ! -e "$d/f5_gone" ] || fail "F5a (unseen DOC SIGKILL + last plain close): unmodified file stayed!"
 [ "$(cat "$d/f5_edit" 2>/dev/null)" = mine ] || fail "F5b (unseen DOC SIGKILL + edit + last plain close): edited file deleted!"
 
+# 10. #102.4: killed B_PLAIN1 holder with LNK_PRELINK tombstone cleaned up by settle(false) (keep peer alive so clear_old_files doesn't run)
+echo data >"$d/p102_u"; echo keep >"$d/p102_peer"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux plain_hold "Z:$d/p102_peer" "Z:$d/p102p.r" "Z:$d/p102p.g" & pkp=$!
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux plain_hold "Z:$d/p102_u" "Z:$d/p102.r" "Z:$d/p102.g" & pp=$!
+wait_file "$d/p102p.r"; wait_file "$d/p102.r"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux link_del "Z:$d/p102_u" "Z:$d/p102_t"
+[ -n "$(ls -A "$d/run/titania-share/lnk" 2>/dev/null)" ] || fail "#102.4: expected LNK_PRELINK tombstone before kill!"
+kill -9 "$pp"; wait "$pp" 2>/dev/null || :
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux none >/dev/null 2>&1 || :
+[ -z "$(ls -A "$d/run/titania-share/lnk" 2>/dev/null)" ] || fail "#102.4: stale LNK_PRELINK tombstone leaked after SIGKILL + settle(false)!"
+: >"$d/p102p.g"; wait "$pkp" 2>/dev/null || :
+
 [ $bad = 0 ] && echo "PC1 DOC linux OK"
 exit $bad

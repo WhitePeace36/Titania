@@ -568,9 +568,9 @@ bool lnk_write(dev_t dev, ino_t ino, const lnk_rec &r)
     if (!now_pl && was_pl) prelink_adj(false);
     return true;
 }
-bool lnk_drop_ret_prelink(dev_t dev, ino_t ino, const std::string &path)
+void lnk_drop(dev_t dev, ino_t ino, const std::string &path)
 {
-    if (path.empty()) return false;
+    if (path.empty()) return;
     lock_name fp;
     lnk_file_path(fp, dev, ino, path);
     lnk_rec old;
@@ -578,11 +578,8 @@ bool lnk_drop_ret_prelink(dev_t dev, ino_t ino, const std::string &path)
     if (had && !unlink(fp)) {
         if (old.pend & PEND_MASK) pending_adj(false);
         if (old.pend & LNK_PRELINK) prelink_adj(false);
-        return (old.pend & LNK_PRELINK) != 0;
     }
-    return false;
 }
-void lnk_drop(dev_t dev, ino_t ino, const std::string &path) { (void)lnk_drop_ret_prelink(dev, ino, path); }
 bool lnk_ensure(dev_t dev, ino_t ino, const std::string &path, lnk_rec *out)
 {
     if (lnk_read(dev, ino, path, out)) return true;
@@ -729,6 +726,16 @@ void lnk_tombstone_prelink(entry *e)
         tb.pend |= LNK_PRELINK;
         lnk_write(e->dev, e->ino, tb);
     }
+}
+/* drop an unlinked name's lnk record; write "//" tombstone BEFORE dropping if it carried LNK_PRELINK
+ * while B_PLAIN1 is still held so h->prelinks never dips 1->0->1 across concurrent opens. */
+void lnk_unlink_drop(entry *e, const std::string &path, bool may_keep_tombstone, int excl_plain1_here = 0)
+{
+    lnk_rec old;
+    if (lnk_read(e->dev, e->ino, path, &old) && (old.pend & LNK_PRELINK) &&
+        may_keep_tombstone && plain1_held(e, excl_plain1_here))
+        lnk_tombstone_prelink(e);
+    lnk_drop(e->dev, e->ino, path);
 }
 bool has_any_pending_lnk(entry *e)
 {
@@ -1021,16 +1028,17 @@ DWORD tt_share_open_st(tt_object *o, DWORD access, DWORD share, bool delete_on_c
     }
     if (!(S_ISREG(st->st_mode) || S_ISDIR(st->st_mode))) return 0;
     const bool multi_link = S_ISREG(st->st_mode) && st->st_nlink > 1;
-    const bool want_lnk = !o->u.file.link && (multi_link || delete_on_close || any_prelink());
-    const bool plain1 = !o->u.file.link && !want_lnk;
+    const bool check_pl = !o->u.file.link && S_ISREG(st->st_mode) && !multi_link && !delete_on_close && any_prelink();
     uint8_t acc = acc_bits(access), deny = acc ? (uint8_t)(~share & 7) : 0;
-    const uint16_t mask = open_bytes(acc, deny, plain1);
+    const uint16_t mask = open_bytes(acc, deny, !o->u.file.link && !multi_link && !delete_on_close);
     entry *e = enter(st->st_dev, st->st_ino);
     if (!e) return 0;
     /* Every byte of it is held here already: the others were asked for that open, and whoever came later has met these locks */
-    bool known = !delete_on_close && !multi_link && !any_pending() && !any_prelink() && !doc_maybe(st->st_dev, st->st_ino);
+    bool known = !delete_on_close && !multi_link && !any_pending() && !check_pl && !doc_maybe(st->st_dev, st->st_ino);
     for (int b = 0; b < NB; b++) if ((mask >> b & 1) && !e->cnt[b]) known = false;
     if (!known) claim(e);
+    const bool want_lnk = !o->u.file.link && (multi_link || delete_on_close || (check_pl && any_prelink_other(e, "")));
+    const bool plain1 = !o->u.file.link && !want_lnk;
     const bool other = !known && others(e, bit(B_OPEN));   /* (the usual answer is no: one question) */
     std::string name;
     bool named = false;
@@ -1163,7 +1171,8 @@ void tt_share_adopt_ex(tt_object *o, uint8_t acc, uint8_t deny, uint64_t obj_id)
     if (!e) return;
     if (!__atomic_load_n(&o->u.file.share, __ATOMIC_ACQUIRE)) {
         const bool multi_link = S_ISREG(st.st_mode) && st.st_nlink > 1;
-        const bool want_lnk = !o->u.file.link && (obj_id || multi_link || o->u.file.delete_on_close || o->u.file.posix_delete || any_prelink());
+        const bool want_lnk = !o->u.file.link && (obj_id || multi_link || o->u.file.delete_on_close || o->u.file.posix_delete ||
+                                                  (S_ISREG(st.st_mode) && any_prelink_other(e, "")));
         const bool plain1 = !o->u.file.link && !want_lnk;
         register_open(e, o, acc, deny, plain1);
         if (want_lnk) {
@@ -1233,6 +1242,7 @@ void tt_share_close(tt_object *o)
             return;
         }
         guard(e);
+        const bool had_doc = doc_maybe(e->dev, e->ino);
         promote_dead_docs(e, true);
         const handle_tag tag = tag_pop(e, o);
         if (tag.obj_id) id_out(OBJ_DEV, tag.obj_id);
@@ -1240,7 +1250,7 @@ void tt_share_close(tt_object *o)
         const bool here = e->cnt[B_OPEN] > 1;
         const int excl_p1 = had_plain1 ? 1 : 0;
         const bool need_check = tag.obj_id || tag.link_id || o->u.file.delete_on_close || o->u.file.posix_delete ||
-                                any_pending() || doc_maybe(e->dev, e->ino) ||
+                                any_pending() || had_doc ||
                                 (had_plain1 && e->cnt[B_PLAIN1] == 1 && any_prelink());
         if (need_check) {
             const bool obj_more = tag.obj_id && id_held(OBJ_DEV, tag.obj_id);
@@ -1267,8 +1277,10 @@ void tt_share_close(tt_object *o)
             const uint64_t lid = tag.link_id ? tag.link_id : (have_lnk ? lr.link_id : 0);
             const bool name_open = name_held(e, lid, have_lnk ? lr.pend : 0, name, excl_p1);
             if (is_posix) {
-                if (named) remove_name(name.c_str(), e->dev, e->ino);
-                if (name_open) {
+                const int r = named ? remove_name(name.c_str(), e->dev, e->ino) : ENOENT;
+                if (!r || r == ENOENT) {
+                    lnk_unlink_drop(e, name, true, excl_p1);
+                } else if (name_open) {
                     lr.pend &= LNK_PRELINK; lr.posix_obj = 0; lr.pid = 0; lr.start = 0; lr.birth = 0; lr.changed = 0;
                     lnk_write(e->dev, e->ino, lr);
                 } else {
@@ -1577,7 +1589,7 @@ void tt_share_two_names(const struct stat &st, const char *existing_path)
     if (!e) return;
     if (held(e, B_PLAIN1)) {
         std::string cp;
-        if (canon_path_of(existing_path, &cp)) {
+        if (canon_path_of(existing_path, &cp) && !any_prelink_other(e, cp)) {
             lnk_rec lr;
             if (lnk_ensure(e->dev, e->ino, cp, &lr) && !(lr.pend & LNK_PRELINK)) {
                 lr.pend |= LNK_PRELINK;
@@ -1659,7 +1671,7 @@ void tt_share_settle(bool own)
     share_hint *h = get_hint();
     if (!h || (!__atomic_load_n(&h->docs, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE) &&
-               !(own && __atomic_load_n(&h->prelinks, __ATOMIC_ACQUIRE))))
+               !__atomic_load_n(&h->prelinks, __ATOMIC_ACQUIRE)))
         return;
     tt_nosuspend_enter();
     if (own) {
@@ -1785,25 +1797,33 @@ void tt_share_settle(bool own)
             release(e);
         }
     }
-    if (__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&h->prelinks, __ATOMIC_ACQUIRE)) {
         std::vector<std::pair<dev_ino, std::string>> list;
-        for_each_lnk(false, 0, 0, [&](dev_t d, ino_t i, const lnk_rec &lr) { if (lr.pend & PEND_MASK) list.push_back({ { d, i }, lr.path }); });
+        for_each_lnk(false, 0, 0, [&](dev_t d, ino_t i, const lnk_rec &lr) {
+            if ((lr.pend & PEND_MASK) || (lr.pend & LNK_PRELINK)) list.push_back({ { d, i }, lr.path });
+        });
         for (const auto &[di, path] : list) {
             entry *e = enter(di.dev, di.ino);
             if (!e) continue;
             guard(e);
             lnk_rec lr;
-            if (lnk_read(di.dev, di.ino, path, &lr) && (lr.pend & PEND_MASK)) {
-                int folder = -1;
-                const bool ok = doc_same(di.dev, di.ino, lr.path, lr.birth, lr.changed, true, false, nullptr, &folder);
-                if (!name_held(e, lr.link_id, lr.pend, lr.path, 0)) {
-                    if (ok) remove_at_verified(folder, lr.path, di.dev, di.ino);
-                    lnk_drop(di.dev, di.ino, lr.path);
+            if (lnk_read(di.dev, di.ino, path, &lr)) {
+                if (lr.pend & PEND_MASK) {
+                    int folder = -1;
+                    const bool ok = doc_same(di.dev, di.ino, lr.path, lr.birth, lr.changed, true, false, nullptr, &folder);
+                    if (!name_held(e, lr.link_id, lr.pend, lr.path, 0)) {
+                        if (ok) remove_at_verified(folder, lr.path, di.dev, di.ino);
+                        lnk_drop(di.dev, di.ino, lr.path);
+                    } else if ((lr.pend & LNK_PRELINK) && !plain1_held(e, 0)) {
+                        lr.pend &= (unsigned)~LNK_PRELINK;
+                        lnk_write(di.dev, di.ino, lr);
+                    }
+                    if (folder >= 0) close(folder);
                 } else if ((lr.pend & LNK_PRELINK) && !plain1_held(e, 0)) {
                     lr.pend &= (unsigned)~LNK_PRELINK;
-                    lnk_write(di.dev, di.ino, lr);
+                    if (id_held(LNK_DEV, lr.link_id)) lnk_write(di.dev, di.ino, lr);
+                    else lnk_drop(di.dev, di.ino, lr.path);
                 }
-                if (folder >= 0) close(folder);
             }
             release(e);
         }
@@ -1840,8 +1860,7 @@ DWORD tt_share_delete_path(const char *path, bool dir)
         int r = remove_name(path, st.st_dev, st.st_ino);
         err = r == ENOTEMPTY || r == EEXIST ? ERROR_DIR_NOT_EMPTY : r ? tt_errno_to_win(r) : 0;
         if (!err && e && have_canon) {
-            if (lnk_drop_ret_prelink(e->dev, e->ino, canon_p) && st.st_nlink > 1 && plain1_held(e, 0))
-                lnk_tombstone_prelink(e);
+            lnk_unlink_drop(e, canon_p, st.st_nlink > 1, 0);
             for (uint64_t oid : doc_ids_of(e->dev, e->ino)) {
                 doc_rec dr;
                 if (doc_read(e->dev, e->ino, oid, &dr) && dr.path == canon_p) doc_drop(e->dev, e->ino, oid);
@@ -2085,8 +2104,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             const char *newp = name ? name->c_str() : dst;
             if (es && have_csrc) {
                 if (one_file && !same) {
-                    if (lnk_drop_ret_prelink(es->dev, es->ino, canon_src) && plain1_held(es, 0))
-                        lnk_tombstone_prelink(es);
+                    lnk_unlink_drop(es, canon_src, true, 0);
                     for (uint64_t oid : doc_ids_of(es->dev, es->ino)) {
                         doc_rec dr;
                         if (doc_read(es->dev, es->ino, oid, &dr) && dr.path == canon_src) doc_drop(es->dev, es->ino, oid);
@@ -2096,11 +2114,11 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                     const bool have_post = file_statx(AT_FDCWD, canon_dst.c_str(), 0, &ax, &ab, &post_ctime);
                     lnk_rec lr;
                     if (lnk_read(es->dev, es->ino, canon_src, &lr)) {
-                        lnk_drop(es->dev, es->ino, canon_src);
                         const bool unt = have_pre && have_post && lr.changed && pre_ctime == lr.changed;
                         lr.path = canon_dst;
                         lr.changed = unt ? post_ctime : 0;
-                        lnk_write(es->dev, es->ino, lr);
+                        lnk_write(es->dev, es->ino, lr);   /* write dst before dropping src so hint counts never dip */
+                        lnk_drop(es->dev, es->ino, canon_src);
                     }
                     for (uint64_t oid : doc_ids_of(es->dev, es->ino)) {
                         doc_rec dr;
@@ -2113,8 +2131,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                 }
             }
             if (ed && have_cdst_old) {
-                if (lnk_drop_ret_prelink(ed->dev, ed->ino, canon_dst_old) && ds.st_nlink > 1 && plain1_held(ed, 0))
-                    lnk_tombstone_prelink(ed);
+                lnk_unlink_drop(ed, canon_dst_old, ds.st_nlink > 1, 0);
                 for (uint64_t oid : doc_ids_of(ed->dev, ed->ino)) {
                     doc_rec dr;
                     if (doc_read(ed->dev, ed->ino, oid, &dr) && dr.path == canon_dst_old) doc_drop(ed->dev, ed->ino, oid);
@@ -2173,8 +2190,13 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
             tt_ci_cache_invalidate_dir(dst);
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             tt_shortcuts_changed_unix(dst);
-            if (ed && have_cdst_old && lnk_drop_ret_prelink(ed->dev, ed->ino, canon_dst_old) && ds.st_nlink > 1 && plain1_held(ed, 0))
-                lnk_tombstone_prelink(ed);
+            if (ed && have_cdst_old) {
+                lnk_unlink_drop(ed, canon_dst_old, ds.st_nlink > 1, 0);
+                for (uint64_t oid : doc_ids_of(ed->dev, ed->ino)) {
+                    doc_rec dr;
+                    if (doc_read(ed->dev, ed->ino, oid, &dr) && dr.path == canon_dst_old) doc_drop(ed->dev, ed->ino, oid);
+                }
+            }
         }
     }
     if (ed) release(ed);

@@ -596,6 +596,47 @@ static void part_names(void)
         CHECK(!on_disk(u) && there(t), "B4 after kill: u=%d t=%d", on_disk(u), there(t));
         DeleteFileW(t);
     }
+
+    /* #102.1 (3-link CreateHardLink): plain h2 on u, CreateHardLink(t, u), (optional DeleteFile(u)), CreateHardLink(w, t), DOC close on t -> t goes! */
+    for (int del_u = 0; del_u < 2; del_u++) {
+        WCHAR n1[64], n2[64], n3[64], w[MAX_PATH];
+        swprintf(n1, 64, L"p102_%d_u", del_u); in_dir(u, n1);
+        swprintf(n2, 64, L"p102_%d_t", del_u); in_dir(t, n2);
+        swprintf(n3, 64, L"p102_%d_w", del_u); in_dir(w, n3);
+        CHECK(put(u), "102.1 %d put", del_u);
+        HANDLE h2 = open_f(u, 0, FALSE);
+        CHECK(h2 != INVALID_HANDLE_VALUE && CreateHardLinkW(t, u, NULL), "102.1 %d link t", del_u);
+        if (del_u) CHECK(DeleteFileW(u), "102.1 %d del u", del_u);
+        CHECK(CreateHardLinkW(w, t, NULL), "102.1 %d link w", del_u);
+        HANDLE h1 = open_f(t, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE, "102.1 %d open t DOC", del_u);
+        CloseHandle(h1);
+        CHECK(!on_disk(t) && there(w), "102.1 %d: t stayed after DOC close! t=%d w=%d", del_u, on_disk(t), there(w));
+        CloseHandle(h2);
+        DeleteFileW(u); DeleteFileW(w);
+    }
+
+    /* #102.2 (POSIX delete + recreate link): h2 (B_PLAIN1 or LNK_DEV) on u (u+t), POSIX Ex(3)+close unlinks u, CreateHardLink(u, t), DOC close on new u -> u goes! */
+    for (int lnk_dev = 0; lnk_dev < 2; lnk_dev++) {
+        WCHAR n1[64], n2[64];
+        swprintf(n1, 64, L"p102p_%d_u", lnk_dev); in_dir(u, n1);
+        swprintf(n2, 64, L"p102p_%d_t", lnk_dev); in_dir(t, n2);
+        CHECK(put(u), "102.2 %d put", lnk_dev);
+        if (lnk_dev) CHECK(CreateHardLinkW(t, u, NULL), "102.2 %d link before open", lnk_dev);
+        HANDLE h2 = open_f(u, 0, FALSE);
+        if (!lnk_dev) CHECK(CreateHardLinkW(t, u, NULL), "102.2 %d link after open", lnk_dev);
+        HANDLE hp = open_f(u, 0, FALSE);
+        CHECK(h2 != INVALID_HANDLE_VALUE && hp != INVALID_HANDLE_VALUE && set_disp_ex(hp, 3), "102.2 %d Ex(3)", lnk_dev);
+        CloseHandle(hp);
+        CHECK(!on_disk(u) && there(t), "102.2 %d after POSIX unlink", lnk_dev);
+        CHECK(CreateHardLinkW(u, t, NULL), "102.2 %d recreate u", lnk_dev);
+        HANDLE h1 = open_f(u, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE, "102.2 %d open new u DOC", lnk_dev);
+        CloseHandle(h1);
+        CHECK(!on_disk(u) && there(t), "102.2 %d: recreated u stayed after DOC close! u=%d t=%d", lnk_dev, on_disk(u), there(t));
+        CloseHandle(h2);
+        DeleteFileW(t);
+    }
 }
 
 /* ---- Child modes ---- */
@@ -783,6 +824,7 @@ static int run_linux(int argc, WCHAR **argv)
     }
     if (!wcscmp(cmd, L"move")) return MoveFileW(argv[3], argv[4]) ? 0 : 81;
     if (!wcscmp(cmd, L"del")) return DeleteFileW(argv[3]) ? 0 : 82;
+    if (!wcscmp(cmd, L"link_del")) return (CreateHardLinkW(argv[4], argv[3], NULL) && DeleteFileW(argv[3])) ? 0 : 82;
     if (!wcscmp(cmd, L"rename_handle")) {
         HANDLE h = open_f(argv[3], 0, FALSE);
         if (h == INVALID_HANDLE_VALUE) return 83;
