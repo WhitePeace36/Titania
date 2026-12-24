@@ -73,8 +73,17 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
         f.inplace = fl & (XAPO_FLAG_INPLACE_SUPPORTED | XAPO_FLAG_INPLACE_REQUIRED);
         f.enabled = d.InitialState;
         f.out_ch = d.OutputChannels;
-        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(IID_IXAPOParameters, (void **)&f.params); }
-        if (qhr != S_OK) f.params = nullptr;
+        IXAPOParameters *raw_params = nullptr;
+        { tt_program_call prog; tt::AppCall app; qhr = d.pEffect->QueryInterface(IID_IXAPOParameters, (void **)&raw_params); }
+        if (qhr == S_OK && raw_params) {
+            f.params = new (std::nothrow) FxParamsBox(raw_params);
+            if (!f.params) {
+                { tt_program_call prog; tt::AppCall app; raw_params->Release(); }
+                { tt_program_call prog; tt::AppCall app; f.xapo->Release(); }
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+        }
         nfx.push_back(f);
         ch = d.OutputChannels;
     }
@@ -281,7 +290,7 @@ public:
             if (size <= sizeof sbuf) memcpy(sbuf, p, size);
             else lbig.assign((const BYTE *)p, (const BYTE *)p + size);
         }
-        IXAPOParameters *params = nullptr;
+        FxParamsBox *params = nullptr;
         {
             EngineHold l(e()->lock);
             if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
@@ -293,24 +302,24 @@ public:
                 return S_OK;
             }
             params = v_->fx[i].params;
-            { tt_program_call prog; tt::AppCall app; params->AddRef(); }
+            params->pin();
         }
-        { tt_program_call prog; tt::AppCall app; params->SetParameters(p, size); }
-        { tt_program_call prog; tt::AppCall app; params->Release(); }
+        FxParamsPin pin(params);
+        { tt_program_call prog; tt::AppCall app; params->p->SetParameters(p, size); }
         return S_OK;
     }
     HRESULT WINAPI GetEffectParameters(UINT32 i, void *p, UINT32 size) override
     {
         if (!p || (size && !tt_mem_writable(p, size))) return XAUDIO2_E_INVALID_CALL;
-        IXAPOParameters *params = nullptr;
+        FxParamsBox *params = nullptr;
         {
             EngineHold l(e()->lock);
             if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
             params = v_->fx[i].params;
-            { tt_program_call prog; tt::AppCall app; params->AddRef(); }
+            params->pin();
         }
-        { tt_program_call prog; tt::AppCall app; params->GetParameters(p, size); }
-        { tt_program_call prog; tt::AppCall app; params->Release(); }
+        FxParamsPin pin(params);
+        { tt_program_call prog; tt::AppCall app; params->p->GetParameters(p, size); }
         return S_OK;
     }
     HRESULT WINAPI SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override

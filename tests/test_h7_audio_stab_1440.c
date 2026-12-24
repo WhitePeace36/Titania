@@ -372,6 +372,7 @@ typedef struct TestXapo {
     const IXAPOVtbl *xapo_vtbl;
     const IXAPOParametersVtbl *params_vtbl;
     volatile LONG refs;
+    volatile LONG params_addref_calls;
     volatile LONG unlocked;
     volatile LONG set_calls;
     volatile LONG get_calls;
@@ -382,19 +383,18 @@ typedef struct TestXapo {
     volatile LONG spin_cnt;
     volatile LONG ran_while_suspended;
     volatile LONG check_lock_free;
-    volatile LONG probe_addref;
     volatile LONG probe_setparams;
-    volatile LONG probe_release;
+    volatile LONG probe_getparams;
     volatile LONG probe_unlock;
     volatile LONG probe_xapo_release;
     volatile LONG probe_timed_out;
-    /* Re-entrant CommitChanges (lock.depth > 1) */
+    /* Re-entrant CommitChanges from inside SetParameters */
     volatile LONG recurse_commit;
     IXAudio2 *xa;
     IXAudio2SourceVoice *sv;
     /* Fault injection */
-    volatile LONG fault_addref;
     volatile LONG fault_setparams;
+    volatile LONG fault_getparams;
 } TestXapo;
 
 static TestXapo *xapo_from_params(IXAPOParameters *p)
@@ -500,31 +500,12 @@ static HRESULT WINAPI tp_qi(IXAPOParameters *This, REFIID iid, void **out)
 static ULONG WINAPI tp_addref(IXAPOParameters *This)
 {
     TestXapo *x = xapo_from_params(This);
-    ULONG r = (ULONG)InterlockedIncrement(&x->refs);
-    if (InterlockedCompareExchange(&x->probe_addref, 0, 1) == 1) {
-        /* Engine::lock is held during AddRef, so test SuspendThread only (not GetPerformanceData) */
-        trigger_suspend_probe(x, 0);
-    }
-    if (InterlockedCompareExchange(&x->recurse_commit, 0, 1) == 1) {
-        /* Re-enter CommitChanges while outer Engine::lock is held (lock.depth == 2!) */
-        LONG v = 777;
-        IXAudio2SourceVoice_SetEffectParameters(x->sv, 0, &v, sizeof v, 2);
-        InterlockedExchange(&x->probe_setparams, 1);
-        InterlockedExchange(&x->probe_release, 1);
-        IXAudio2_CommitChanges(x->xa, 2);
-    }
-    if (InterlockedCompareExchange(&x->fault_addref, 0, 1) == 1) {
-        trigger_av_now();
-    }
-    return r;
+    InterlockedIncrement(&x->params_addref_calls);
+    return (ULONG)InterlockedIncrement(&x->refs);
 }
 static ULONG WINAPI tp_release(IXAPOParameters *This)
 {
     TestXapo *x = xapo_from_params(This);
-    if (InterlockedCompareExchange(&x->probe_release, 0, 1) == 1) {
-        /* Inside recursive commit lock.depth>1, Engine::lock may still be held; only probe SuspendThread */
-        trigger_suspend_probe(x, 0);
-    }
     return (ULONG)InterlockedDecrement(&x->refs);
 }
 static void WINAPI tp_set(IXAPOParameters *This, const void *p, UINT32 sz)
@@ -533,8 +514,14 @@ static void WINAPI tp_set(IXAPOParameters *This, const void *p, UINT32 sz)
     InterlockedIncrement(&x->set_calls);
     if (p && sz >= sizeof(LONG)) InterlockedExchange(&x->last_param, *(const LONG *)p);
     if (InterlockedCompareExchange(&x->probe_setparams, 0, 1) == 1) {
-        /* If called from recurse_commit (depth>1), lock is held; caller chooses check_lock_free */
-        trigger_suspend_probe(x, InterlockedCompareExchange(&x->check_lock_free, 0, 0));
+        trigger_suspend_probe(x, 1);
+    }
+    if (InterlockedCompareExchange(&x->recurse_commit, 0, 1) == 1) {
+        /* Re-enter CommitChanges from inside SetParameters (Engine::lock was dropped!) */
+        LONG v = 777;
+        IXAudio2SourceVoice_SetEffectParameters(x->sv, 0, &v, sizeof v, 2);
+        InterlockedExchange(&x->probe_setparams, 1);
+        IXAudio2_CommitChanges(x->xa, 2);
     }
     if (InterlockedCompareExchange(&x->fault_setparams, 0, 1) == 1) {
         trigger_av_now();
@@ -545,6 +532,12 @@ static void WINAPI tp_get(IXAPOParameters *This, void *p, UINT32 sz)
     TestXapo *x = xapo_from_params(This);
     InterlockedIncrement(&x->get_calls);
     if (p && sz >= sizeof(LONG)) *(LONG *)p = InterlockedCompareExchange(&x->last_param, 0, 0);
+    if (InterlockedCompareExchange(&x->probe_getparams, 0, 1) == 1) {
+        trigger_suspend_probe(x, 1);
+    }
+    if (InterlockedCompareExchange(&x->fault_getparams, 0, 1) == 1) {
+        trigger_av_now();
+    }
 }
 
 static const IXAPOVtbl g_tx_vtbl = {
@@ -680,83 +673,87 @@ static void test_dls6_xaudio2_lock_appcall_and_teardown(xa2_create_t xa2_create)
     tx.sv = sv;
 
     if (sv) {
-        /* 4a-1: CommitChanges(OP_FX_PARAMS) -> params->AddRef() must allow SuspendThread (AppCall) */
+        /* 4a-1: Review #1 pin — FxParamsBox does ZERO guest IXAPOParameters::AddRef under Engine::lock
+         * across CommitChanges(OP_FX_PARAMS), SetEffectParameters(COMMIT_NOW), and GetEffectParameters,
+         * and runs SetParameters/GetParameters completely OFF Engine::lock (concurrent GetPerformanceData + SuspendThread). */
+        InterlockedExchange(&tx.params_addref_calls, 0);
+
         LONG val = 111;
+        LONG perf0 = pctx.perf_ok;
         CHECK(IXAudio2SourceVoice_SetEffectParameters(sv, 0, &val, sizeof val, 1) == S_OK, "Queue OP_FX_PARAMS");
-        InterlockedExchange(&tx.probe_addref, 1);
+        InterlockedExchange(&tx.probe_setparams, 1);
         CHECK(IXAudio2_CommitChanges(xa, 1) == S_OK, "CommitChanges(1)");
         CHECK(tx.probe_timed_out == 0 && tx.ran_while_suspended == 0,
-              "DLS-6: CommitChanges OP_FX_PARAMS AddRef not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
-        InterlockedExchange(&tx.ran_while_suspended, 0);
+              "DLS-6: CommitChanges SetParameters off-lock/suspend failed (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
+        CHECK(pctx.perf_ok > perf0, "DLS-6: GetPerformanceData ran concurrently during CommitChanges SetParameters");
         CHECK(tx.last_param == 111, "CommitChanges(1) applied param=%ld", (long)tx.last_param);
 
-        /* 4a-2: CommitChanges(OP_FX_PARAMS, depth==1) -> SetParameters runs OFF Engine::lock & allows SuspendThread */
-        val = 222;
-        CHECK(IXAudio2SourceVoice_SetEffectParameters(sv, 0, &val, sizeof val, 1) == S_OK, "Queue OP_FX_PARAMS 2");
-        InterlockedExchange(&tx.check_lock_free, 1);
-        InterlockedExchange(&tx.probe_setparams, 1);
-        LONG perf0 = pctx.perf_ok;
-        CHECK(IXAudio2_CommitChanges(xa, 1) == S_OK, "CommitChanges(1) off-lock SetParameters");
-        CHECK(tx.probe_timed_out == 0 && tx.ran_while_suspended == 0,
-              "DLS-6: SetParameters off-lock/SuspendThread failed (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
-        InterlockedExchange(&tx.ran_while_suspended, 0);
-        CHECK(pctx.perf_ok > perf0, "DLS-6: GetPerformanceData ran concurrently during SetParameters");
-
-        /* 4a-3: SetEffectParameters(COMMIT_NOW) & GetEffectParameters -> AddRef must allow SuspendThread (AppCall) */
+        /* 4a-2: Immediate SetEffectParameters & GetEffectParameters run OFF Engine::lock & allow SuspendThread */
         val = 333;
-        InterlockedExchange(&tx.probe_addref, 1);
+        perf0 = pctx.perf_ok;
+        InterlockedExchange(&tx.probe_setparams, 1);
         CHECK(IXAudio2SourceVoice_SetEffectParameters(sv, 0, &val, sizeof val, XAUDIO2_COMMIT_NOW) == S_OK, "SetEffectParameters COMMIT_NOW");
         CHECK(tx.probe_timed_out == 0 && tx.ran_while_suspended == 0,
-              "DLS-6: SetEffectParameters(COMMIT_NOW) AddRef not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
-        InterlockedExchange(&tx.ran_while_suspended, 0);
+              "DLS-6: SetEffectParameters(COMMIT_NOW) not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
+        CHECK(pctx.perf_ok > perf0, "DLS-6: GetPerformanceData ran concurrently during SetEffectParameters");
 
         LONG got = 0;
-        InterlockedExchange(&tx.probe_addref, 1);
+        perf0 = pctx.perf_ok;
+        InterlockedExchange(&tx.probe_getparams, 1);
         CHECK(IXAudio2SourceVoice_GetEffectParameters(sv, 0, &got, sizeof got) == S_OK && got == 333, "GetEffectParameters got=%ld", (long)got);
         CHECK(tx.probe_timed_out == 0 && tx.ran_while_suspended == 0,
-              "DLS-6: GetEffectParameters AddRef not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
-        InterlockedExchange(&tx.ran_while_suspended, 0);
+              "DLS-6: GetEffectParameters not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
+        CHECK(pctx.perf_ok > perf0, "DLS-6: GetPerformanceData ran concurrently during GetEffectParameters");
 
-        /* 4a-4: Recursive CommitChanges (lock.depth == 2 from inside AddRef) -> inner SetParameters & Release must use AppCall */
+        /* 4a-3: Re-entrant CommitChanges from inside SetParameters runs inner SetParameters OFF Engine::lock too */
         val = 444;
+        perf0 = pctx.perf_ok;
         CHECK(IXAudio2SourceVoice_SetEffectParameters(sv, 0, &val, sizeof val, 1) == S_OK, "Queue outer OP_FX_PARAMS");
-        InterlockedExchange(&tx.check_lock_free, 0);
         InterlockedExchange(&tx.recurse_commit, 1);
-        CHECK(IXAudio2_CommitChanges(xa, 1) == S_OK, "Recursive CommitChanges");
+        CHECK(IXAudio2_CommitChanges(xa, 1) == S_OK, "Re-entrant CommitChanges");
         CHECK(tx.probe_timed_out == 0 && tx.ran_while_suspended == 0,
-              "DLS-6: recursive CommitChanges (lock.depth>1) SetParameters/Release not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
-        InterlockedExchange(&tx.ran_while_suspended, 0);
+              "DLS-6: re-entrant CommitChanges SetParameters not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
+        CHECK(pctx.perf_ok > perf0, "DLS-6: GetPerformanceData ran concurrently during re-entrant CommitChanges");
+        CHECK(tx.last_param == 777, "Re-entrant CommitChanges applied inner param=%ld", (long)tx.last_param);
 
-        /* 4b: Guest AV inside params->AddRef() and SetParameters() must unwind cleanly without leaving Engine::lock held */
+        CHECK(tx.params_addref_calls == 0, "DLS-6: expected 0 guest IXAPOParameters::AddRef calls under Engine::lock, got %ld", (long)tx.params_addref_calls);
+
+        /* 4b: Review #2 pin — Guest AV + longjmp out of SetEffectParameters(COMMIT_NOW), GetEffectParameters,
+         * and CommitChanges(OP_FX_PARAMS) must unwind cleanly with ZERO leaked Engine::lock and ZERO leaked COM refs! */
         g_av_tid = GetCurrentThreadId();
         void *vh = AddVectoredExceptionHandler(1, dls6_veh);
+        int caught;
+
+        /* 4b-1: Immediate SetEffectParameters AV */
         val = 555;
-        CHECK(IXAudio2SourceVoice_SetEffectParameters(sv, 0, &val, sizeof val, 3) == S_OK, "Queue AV AddRef");
-        InterlockedExchange(&tx.fault_addref, 1);
-        int caught = 0;
-        if (!setjmp(g_jb)) { g_av_armed = 1; IXAudio2_CommitChanges(xa, 3); } else caught = 1;
+        InterlockedExchange(&tx.fault_setparams, 1);
+        caught = 0;
+        if (!setjmp(g_jb)) { g_av_armed = 1; IXAudio2SourceVoice_SetEffectParameters(sv, 0, &val, sizeof val, XAUDIO2_COMMIT_NOW); } else caught = 1;
         g_av_armed = 0;
-        CHECK(caught == 1, "DLS-6: guest AV in OP_FX_PARAMS AddRef caught by VEH");
+        CHECK(caught == 1, "DLS-6: guest AV in SetEffectParameters(COMMIT_NOW) caught by VEH");
 
-        /* Verify Engine::lock was unwound and is not stuck */
-        HANDLE chk1 = CreateThread(NULL, 0, perf_check_thread, xa, 0, NULL);
-        CHECK(WaitForSingleObject(chk1, 2000) == WAIT_OBJECT_0, "DLS-6: Engine::lock held after AddRef AV!");
-        CloseHandle(chk1);
+        /* 4b-2: Immediate GetEffectParameters AV */
+        InterlockedExchange(&tx.fault_getparams, 1);
+        caught = 0;
+        if (!setjmp(g_jb)) { g_av_armed = 1; IXAudio2SourceVoice_GetEffectParameters(sv, 0, &got, sizeof got); } else caught = 1;
+        g_av_armed = 0;
+        CHECK(caught == 1, "DLS-6: guest AV in GetEffectParameters caught by VEH");
 
+        /* 4b-3: CommitChanges(OP_FX_PARAMS) AV */
         val = 666;
         CHECK(IXAudio2SourceVoice_SetEffectParameters(sv, 0, &val, sizeof val, 4) == S_OK, "Queue AV SetParameters");
         InterlockedExchange(&tx.fault_setparams, 1);
         caught = 0;
         if (!setjmp(g_jb)) { g_av_armed = 1; IXAudio2_CommitChanges(xa, 4); } else caught = 1;
         g_av_armed = 0;
-        CHECK(caught == 1, "DLS-6: guest AV in OP_FX_PARAMS SetParameters caught by VEH");
+        CHECK(caught == 1, "DLS-6: guest AV in CommitChanges OP_FX_PARAMS SetParameters caught by VEH");
 
-        HANDLE chk2 = CreateThread(NULL, 0, perf_check_thread, xa, 0, NULL);
-        CHECK(WaitForSingleObject(chk2, 2000) == WAIT_OBJECT_0, "DLS-6: Engine::lock held after SetParameters AV!");
-        CloseHandle(chk2);
+        HANDLE chk = CreateThread(NULL, 0, perf_check_thread, xa, 0, NULL);
+        CHECK(WaitForSingleObject(chk, 2000) == WAIT_OBJECT_0, "DLS-6: Engine::lock held after XAPO AV unwind!");
+        CloseHandle(chk);
         RemoveVectoredExceptionHandler(vh);
 
-        /* 4c-1: DestroyVoice runs UnlockForProcess & Release OFF Engine::lock */
+        /* 4c-1: DestroyVoice runs UnlockForProcess & Release OFF Engine::lock AND drops COM refs back to 1 (0 leaks!) */
         InterlockedExchange(&tx.probe_unlock, 1);
         InterlockedExchange(&tx.probe_xapo_release, 1);
         perf0 = pctx.perf_ok;
@@ -765,6 +762,7 @@ static void test_dls6_xaudio2_lock_appcall_and_teardown(xa2_create_t xa2_create)
               "DLS-6: DestroyVoice UnlockForProcess/Release not suspendable (timeouts=%ld ran=%ld)", (long)tx.probe_timed_out, (long)tx.ran_while_suspended);
         CHECK(pctx.perf_ok >= perf0 + 2, "DLS-6: DestroyVoice ran UnlockForProcess & Release off Engine::lock (perf_ok delta=%ld)", (long)(pctx.perf_ok - perf0));
         CHECK(tx.unlocked >= 1, "DLS-6: UnlockForProcess called");
+        CHECK(tx.refs == 1, "DLS-6: zero leaked COM refs after 3 SEH unwinds + DestroyVoice (expected refs==1, got %ld)", (long)tx.refs);
     }
 
     /* Stop probe thread for main thread before testing drain_doomed on engine thread */

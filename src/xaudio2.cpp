@@ -299,7 +299,7 @@ void release_fx_list(std::vector<Fx> &list)
     tt_program_call prog;
     for (Fx &f : list) {
         if (f.locked) { { tt::AppCall app; f.xapo->UnlockForProcess(); } f.locked = false; }
-        if (f.params) { tt::AppCall app; f.params->Release(); }
+        if (f.params) { f.params->unpin(); f.params = nullptr; }
         if (f.xapo) { tt::AppCall app; f.xapo->Release(); }
     }
     list.clear();
@@ -391,6 +391,7 @@ void Engine::free_voice_mem(Voice *v)
 
 void Engine::drain_doomed()
 {
+    if (lock.depth != 1) return;
     while (!doomed.empty()) {
         std::vector<Voice *> d;
         d.swap(doomed);
@@ -401,12 +402,10 @@ void Engine::drain_doomed()
             free_voice_mem(v);
         }
         if (!clients.empty() || !fx.empty()) {
-            auto drop = [&]() {
+            callout([&]() {
                 for (MasterClient &mc : clients) release_master_client(mc);
                 release_fx_list(fx);
-            };
-            if (lock.depth == 1) callout(drop);
-            else drop();
+            });
         }
     }
 }

@@ -325,9 +325,38 @@ struct Send {
     std::vector<float> was_m;             /* while the voice is HELD (empty: a send made since) */
     XAUDIO2_FILTER_PARAMETERS was_filt = {};
 };
+/* Host-side atomic pin for IXAPOParameters: pinning under Engine::lock does zero guest COM calls,
+ * and unpinning off-lock runs guest Release() under AppCall (skipping guest calls on tt_unwind_ending). */
+struct FxParamsBox {
+    LONG refs = 1;
+    IXAPOParameters *p;
+    explicit FxParamsBox(IXAPOParameters *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin(bool allow_appcall = true)
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            IXAPOParameters *u = p;
+            delete this;
+            if (u && !tt_unwind_ending) {
+                tt_program_call prog;
+                if (allow_appcall) { tt::AppCall app; u->Release(); }
+                else u->Release();
+            }
+        }
+    }
+};
+/* Unwind-safe off-lock pin for FxParamsBox (must be used without Engine::lock held). */
+struct FxParamsPin {
+    struct Release { FxParamsBox *b; ~Release() { b->unpin(); } } rel;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) explicit FxParamsPin(FxParamsBox *box)
+        : rel{ box }, on_unwind(box, [](void *p) { static_cast<FxParamsBox *>(p)->unpin(); }) {}
+    FxParamsPin(const FxParamsPin &) = delete;
+    FxParamsPin &operator=(const FxParamsPin &) = delete;
+};
 struct Fx {
     IXAPO *xapo;
-    IXAPOParameters *params;
+    FxParamsBox *params;
     bool enabled, inplace, locked;
     UINT32 out_ch;
     int8_t was = -1;   /* enabled while the voice is HELD (-1: an effect set since) */
@@ -633,17 +662,21 @@ public:
         switch (p.op) {
         case OP_FX_PARAMS:
             if (p.idx < v->fx.size() && v->fx[p.idx].params) {
-                IXAPOParameters *params = v->fx[p.idx].params;
-                { tt_program_call prog; tt::AppCall app; params->AddRef(); }
+                FxParamsBox *params = v->fx[p.idx].params;
+                params->pin();
                 const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : p.bbig.data();
                 UINT32 sz = p.size;
-                auto apply = [&]() {
-                    tt_program_call prog;
-                    { tt::AppCall app; params->SetParameters(data, sz); }
-                    { tt::AppCall app; params->Release(); }
-                };
-                if (lock.depth == 1) callout(apply);
-                else apply();
+                if (lock.depth == 1) {
+                    callout([&]() {
+                        FxParamsPin pin(params);
+                        tt_program_call prog;
+                        tt::AppCall app;
+                        params->p->SetParameters(data, sz);
+                    });
+                } else {
+                    params->p->SetParameters(data, sz);
+                    params->unpin(false);
+                }
             }
             break;
         case OP_FILTER: v->filt = p.filt; break;
