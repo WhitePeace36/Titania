@@ -2270,12 +2270,11 @@ typedef struct { UINT fd_count; SOCKET fd_array[1]; } WS_FD_SET;
  * gone[i] reports that socket (bug: the pin dropped right after the fd was copied, so poll slept on a
  * dead descriptor or reported a reused one's readiness for the closed socket). A UDP error that is
  * nothing on Windows (udp_poll_err) is no readiness, and the wait goes on for the rest of the timeout
- * when nothing else is ready. */
-static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, bool *gone)
+ * when nothing else is ready. end: 0, or when a wait that goes on is over (set here) */
+static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, bool *gone, int64_t &end)
 {
     auto sk = [&](size_t i) -> tt_sock * { return refs[i].s; };
-    int64_t end = 0;
-    if (timeout_ns > 0) {
+    if (timeout_ns > 0 && !end) {
         int64_t now0 = mono_ns();
         end = timeout_ns > INT64_MAX - now0 ? INT64_MAX : now0 + timeout_ns;
     }
@@ -2472,7 +2471,10 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
             if (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) timeout_ns = 0;
         }
     }
-    if (poll_sockets(pfd, refs.p, cnt, timeout_ns, gone) < 0) return fail();
+    int64_t end = 0;
+again:
+    int woke = poll_sockets(pfd, refs.p, cnt, timeout_ns, gone, end);
+    if (woke < 0) return fail();
     /* a socket closed during the select: readable when it is in the read set, else the select fails
        with WSAENOTSOCK and clears the sets (Windows, Wine sock.c test_select) */
     for (size_t i = 0; i < cnt; i++)
@@ -2493,17 +2495,23 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         if (st == ST_CONNECTING && (pfd[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
             if (finish_connecting(s, (uint32_t)pfd[i].revents)) {
                 owner[i] &= 4;
-                pfd[i].revents = (owner[i] & 4) ? POLLERR : 0;
+                pfd[i].fd = -1; pfd[i].events = 0;
+                pfd[i].revents = (owner[i] & 4) ? POLLPRI : 0;
                 continue;
             }
             st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
         }
         if (st == ST_FRESH) {
             owner[i] &= 4;
-            pfd[i].revents = (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) ? POLLERR : 0;
-        } else if (pfd[i].revents & POLLPRI) {
+            pfd[i].fd = -1; pfd[i].events = 0;
+            pfd[i].revents = (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) ? POLLPRI : 0;
+            continue;
+        }
+        /* a reset: readable and writable, no except condition (run 24 q1440.select.reset_by_the_peer.*) */
+        if ((pfd[i].revents & POLLERR) && s->family != AF_UNIX) pfd[i].revents = (short)((pfd[i].revents & ~POLLERR) | POLLIN);
+        if (pfd[i].revents & POLLPRI) {
             int inl = 0; socklen_t il = sizeof inl;
-            if (!getsockopt(pfd[i].fd, SOL_SOCKET, SO_OOBINLINE, &inl, &il) && inl) pfd[i].revents &= ~POLLPRI;
+            if (!getsockopt(pfd[i].fd, SOL_SOCKET, SO_OOBINLINE, &inl, &il) && inl) { pfd[i].revents &= ~POLLPRI; pfd[i].events &= ~POLLPRI; }
         }
     }
     int total = 0;
@@ -2524,6 +2532,13 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     rebuild_set(rs);
     if (ws != rs) rebuild_set(ws);
     if (es != rs && es != ws) rebuild_set(es);
+    if (!total && woke > 0 && timeout_ns) {
+        /* woken by something that is in none of the sets asked for (a hangup, a refused connect): such a socket is left out, and the
+         * wait goes on for the rest of its time (bug: 0 at once, a loop around select ran without a pause) */
+        for (size_t i = 0; i < cnt; i++) if (pfd[i].revents) { pfd[i].fd = -1; pfd[i].events = pfd[i].revents = 0; }
+        if (timeout_ns > 0) timeout_ns = std::max<int64_t>(end - mono_ns(), 0);
+        goto again;
+    }
     return wsa_ok(total);
 }
 static WINAPI int tt___WSAFDIsSet(SOCKET s, WS_FD_SET *set)
@@ -2580,7 +2595,8 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         return SOCKET_ERROR;
     }
     int64_t timeout_ns = timeout < 0 ? -1 : (int64_t)timeout * 1000000LL;
-    int r = poll_sockets(p, refs.p, n, timeout_ns, gone);
+    int64_t end = 0;
+    int r = poll_sockets(p, refs.p, n, timeout_ns, gone, end);
     if (r < 0) return fail();
     r = 0;
     for (ULONG i = 0; i < n; i++) {
