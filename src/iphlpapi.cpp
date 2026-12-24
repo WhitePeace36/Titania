@@ -12,6 +12,8 @@
  */
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "util/guest_copy.h"
+#include "util/read_once.h"
 #include "nt_io.h"
 #include "util/guid.h"
 #include "util/completing.h"
@@ -49,6 +51,7 @@
 #include <string>
 #include <vector>
 
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
 #define NO_ERROR_ 0
@@ -421,7 +424,8 @@ static size_t layout_adapters(char *base, ULONG family, ULONG flags, const std::
                     bool ll = u.a.ss_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&((const sockaddr_in6 *)&u.a)->sin6_addr);
                     n->Length = sizeof *n; n->Flags = i.iftype == 24 ? 0 : 1;   /* IP_ADAPTER_ADDRESS_DNS_ELIGIBLE */
                     n->Address = r;
-                    n->PrefixOrigin = ll ? 2 /* WellKnown */ : 1 /* Manual */; n->SuffixOrigin = ll ? 4 /* LinkLayerAddress */ : 1;
+                    const bool lo = i.iftype == 24;
+                    n->PrefixOrigin = ll || lo ? 2 /* WellKnown */ : 1 /* Manual */; n->SuffixOrigin = ll ? 4 /* LinkLayerAddress */ : lo ? 2 /* WellKnown */ : 1;
                     n->DadState = 4;   /* IpDadStatePreferred */
                     n->ValidLifetime = n->PreferredLifetime = n->LeaseLifetime = 0xFFFFFFFF;
                     n->OnLinkPrefixLength = (uint8_t)u.prefix;
@@ -1176,9 +1180,19 @@ namespace {
 typedef struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } OV_;
 typedef void (WINAPI *mib_cb)(void *ctx, void *row, int type);
 typedef void (WINAPI *teredo_cb)(void *ctx, USHORT port, int type);
-/* kind 0 interface, 1 unicast address, 2 route, 3 teredo port. refs: the list's and each caller's about to call it; running: its
+struct ConnectivityHint_ { DWORD level, cost; BYTE lower_cost, roaming, approaching_limit, over_limit; };
+typedef void (WINAPI *hint_cb)(void *ctx, ConnectivityHint_ hint);
+/* NL_NETWORK_CONNECTIVITY_LEVEL_HINT of all adapters (index 0) or of one */
+DWORD hint_level(DWORD index)
+{
+    if (!index && (internet_oif(AF_INET) || internet_oif(AF_INET6))) return 3;   /* also through one that is not in the list (is_container_if: br-lan) */
+    unsigned c = 0;
+    for (const tt_netlist_if &i : tt_netlist_connected()) if (!index || i.index == index) c |= i.connectivity;
+    return !c ? 1 /* None */ : c & TT_NLM_INTERNET ? 3 /* InternetAccess */ : 2 /* LocalAccess */;
+}
+/* kind 0 interface, 1 unicast address, 2 route, 3 teredo port, 4 connectivity hint (level: the last one the monitor saw). refs: the list's and each caller's about to call it; running: its
  * callbacks in progress (CancelMibChangeNotify2 waits for them, except its own when called from one) (note_lock) */
-struct mib_sub { int kind; void *cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; };
+struct mib_sub { int kind; void *cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; DWORD level = 0; };
 pthread_mutex_t note_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t note_cond = PTHREAD_COND_INITIALIZER;
 std::vector<OV_ *> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRouteChange, one-shot */
@@ -1208,6 +1222,7 @@ void sub_call(mib_sub *s, void *row, int type)
         running_unwind.held(s);
     }
     if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
+    else if (s->kind == 4) ((hint_cb)s->cb)(s->ctx, ConnectivityHint_{ s->level, 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 });
     else ((mib_cb)s->cb)(s->ctx, row, type);
     tt::ScopedLock l(note_lock);
     done(s);
@@ -1218,9 +1233,11 @@ void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = 
 {
     std::vector<mib_sub *> now;
     { tt::ScopedLock l(note_lock); for (mib_sub *s : subs) if (s->kind == kind) { s->refs++; now.push_back(s); } }
+    const DWORD level = kind == 4 && !now.empty() ? hint_level(0) : 0;
     alignas(8) uint8_t row[256];   /* MIB_IPINTERFACE_ROW / MIB_UNICASTIPADDRESS_ROW / MIB_IPFORWARD_ROW2: the identifying fields */
     for (mib_sub *sp : now) {
         const mib_sub &s = *sp;   /* kind, family: fixed at subscription */
+        if (kind == 4) { if (s.level == level) continue; sp->level = level; }   /* (only this thread changes it) */
         if (addr && !family_ok(s.family, addr->ss_family)) continue;   /* an AF_INET subscriber hears no IPv6 address */
         memset(row, 0, sizeof row);
         if (i) {
@@ -1262,18 +1279,33 @@ void known_addrs(const std::vector<ifc> &l, std::set<std::string> &known)
  * An address message counts only when an address appears or goes: the kernel repeats RTM_NEWADDR for every
  * IPv6 lifetime refresh (each router advertisement) and DAD flag change (bug: each one completed
  * NotifyAddrChange and SIO_ADDRESS_LIST_CHANGE, and Chromium flushed its host cache and idle sockets). */
-struct monitor_start { int fd; std::vector<ifc> list; };   /* what start_monitor hands to the thread */
+struct monitor_start {   /* start_monitor hands it to the thread, and one that the program ended to its successor */
+    int fd; std::vector<ifc> list;
+    std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
+    std::set<std::string> known;            /* addr_key of every address */
+};
+WINAPI DWORD monitor(void *arg);
+/* the program ended the monitor, by ExitThread in a callback or TerminateThread (bug: no notification came any more) */
+void monitor_ended(void *p)
+{
+    if (tt_process_is_terminating()) return;
+    DWORD err;
+    if (HANDLE th = tt_thread_create_internal(64 << 10, monitor, p, 0, nullptr, &err)) { tt_handle_close(th); return; }
+    close(((monitor_start *)p)->fd);
+    delete (monitor_start *)p;
+    tt::ScopedLock l(note_lock);
+    monitor_state = 0;   /* the next caller tries again */
+    pthread_cond_broadcast(&note_cond);
+}
 WINAPI DWORD monitor(void *arg)
 {
+    tt::UnwindUndo replaced(arg, monitor_ended, true);
     monitor_start *ms = (monitor_start *)arg;
-    int fd = ms->fd;
-    std::vector<ifc> prev = std::move(ms->list);
-    delete ms;
+    const int fd = ms->fd;
+    std::vector<ifc> &prev = ms->list;
+    std::map<unsigned, unsigned> &state = ms->state;
+    std::set<std::string> &known = ms->known;
     const unsigned mask = IFF_UP | IFF_RUNNING;
-    std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
-    for (const ifc &i : prev) state[i.index] = i.flags & mask;
-    std::set<std::string> known;            /* addr_key of every address */
-    known_addrs(prev, known);
     char buf[16384];
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof buf, 0);
@@ -1282,6 +1314,7 @@ WINAPI DWORD monitor(void *arg)
             if (errno != ENOBUFS) break;
             n = 0;   /* messages lost: treat as a change of everything */
         }
+        tt_nosuspend_enter();   /* a successor takes state and known over: whole ones */
         bool lost = n == 0, addr = lost, route = lost, addr4 = lost, addr6 = lost, route4 = lost, route6 = lost;
         if (lost) ifc_cache_invalidate();
         struct link_change { unsigned index; int type; };
@@ -1333,6 +1366,7 @@ WINAPI DWORD monitor(void *arg)
                 else { route4 = route6 = true; }
             }
         }
+        tt_nosuspend_leave();
         bool change = addr || !links.empty();
         if (!change && !route) {
             if (!refreshed.empty())
@@ -1401,11 +1435,21 @@ WINAPI DWORD monitor(void *arg)
             call_subs(1, c.type, i, &c.a);
         }
         for (const addr_change &c : refreshed) if (const ifc *i = find_index(list, c.index)) call_subs(1, 0, i, &c.a);
-        if (lost) { state.clear(); for (const ifc &i : list) state[i.index] = i.flags & mask; known_addrs(list, known); call_subs(0, 0, any); call_subs(1, 0, any); }
+        if (lost) {
+            tt_nosuspend_enter();
+            state.clear(); for (const ifc &i : list) state[i.index] = i.flags & mask; known_addrs(list, known);
+            tt_nosuspend_leave();
+            call_subs(0, 0, any); call_subs(1, 0, any);
+        }
         if (route) call_subs(2, 0, any);
+        call_subs(4, 0, nullptr);
+        tt_nosuspend_enter();
         prev.swap(list);
+        tt_nosuspend_leave();
     }
+    replaced.end();
     close(fd);
+    delete ms;
     tt::ScopedLock l(note_lock);
     while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
     monitor_state = 0;   /* the next caller starts another (bug: notifications stopped for good) */
@@ -1426,20 +1470,22 @@ void start_monitor()
     /* On the caller's thread: a change after the caller returns is in the socket's queue, whenever the thread gets to run
      * (bug: the thread did this, so a change before it was never reported). Nothing waits for the thread: the caller may
      * hold the loader lock, which a new thread needs. */
-    monitor_start *ms = new monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {} };
+    monitor_start *ms = new monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {}, {}, {} };
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
     sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
     bool bound = ms->fd >= 0 && !bind(ms->fd, (sockaddr *)&sa, sizeof sa);
     if (bound) {
         ifc_cache_invalidate();      /* not a snapshot from before the bind */
         ms->list = interfaces();     /* after bind: no change is lost between the two */
+        for (const ifc &i : ms->list) ms->state[i.index] = i.flags & (IFF_UP | IFF_RUNNING);
+        known_addrs(ms->list, ms->known);
     }
     DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
     HANDLE th = bound ? tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err) : NULL;
     if (th) {
         tt_handle_close(th);
         tt::ScopedLock l(note_lock);
-        monitor_state = 2;
+        if (monitor_state == 1) monitor_state = 2;   /* (0: ended already, no successor) */
         pthread_cond_broadcast(&note_cond);
     } else {
         if (ms->fd >= 0) close(ms->fd);
@@ -1554,6 +1600,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     if (!cb || !out) return ERR_INVALID_PARAMETER;
     if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
     mib_sub *s = new mib_sub{ kind, cb, ctx, family, initial != 0 };
+    if (kind == 4) s->level = hint_level(0);   /* before the monitor knows it: no change is lost */
     tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); } }, true);
     {
         tt::ScopedLock l(note_lock);
@@ -2290,8 +2337,8 @@ static void fill_unirow(UNIROW *w, const ifc &i, const uaddr &u)
     put_inet(&w->Address, v6 ? AF_INET6 : AF_INET, v6 ? a6->sin6_addr.s6_addr : (const uint8_t *)&((const sockaddr_in *)&u.a)->sin_addr, ll ? i.index : 0);
     w->InterfaceLuid = luid_of(i); w->InterfaceIndex = i.index;
     bool lo = i.iftype == 24;
-    w->PrefixOrigin = lo || ll ? 1 /* IpPrefixOriginWellKnown */ : 3 /* IpPrefixOriginDhcp */;
-    w->SuffixOrigin = lo ? 1 : ll ? 4 /* IpSuffixOriginLinkLayerAddress */ : 3 /* IpSuffixOriginDhcp */;
+    w->PrefixOrigin = lo || ll ? 2 /* IpPrefixOriginWellKnown */ : 3 /* IpPrefixOriginDhcp */;
+    w->SuffixOrigin = lo ? 2 /* IpSuffixOriginWellKnown */ : ll ? 4 /* IpSuffixOriginLinkLayerAddress */ : 3 /* IpSuffixOriginDhcp */;
     w->ValidLifetime = w->PreferredLifetime = 0xFFFFFFFF;
     w->OnLinkPrefixLength = (BYTE)u.prefix;
     w->DadState = 4;   /* IpDadStatePreferred */
@@ -4059,12 +4106,9 @@ static DWORD g_pf_log_entries = 0;
 static WINAPI DWORD tt_GetTeredoPort(USHORT *port)
 {
     if (!port || !tt_mem_writable(port, sizeof(USHORT))) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    if (g_teredo_port != 0) {
-        *port = g_teredo_port;
-        return NO_ERROR_;
-    }
-    *port = 0;   /* MIB_INVALID_TEREDO_PORT_NUMBER */
+    const USHORT p = __atomic_load_n(&g_teredo_port, __ATOMIC_RELAXED);
+    *port = p;   /* 0: MIB_INVALID_TEREDO_PORT_NUMBER */
+    if (p) return NO_ERROR_;
     return 21;   /* ERROR_NOT_READY: Teredo client is not active */
 }
 
@@ -4172,6 +4216,7 @@ DWORD create_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHO
     }
     uint64_t tok = next_port_res_token++;
     tbl.push_back({ tok, (uint16_t)start, count, 0 });
+    l.unlock();
     memcpy(token_out, &tok, sizeof tok);
     return NO_ERROR_;
 }
@@ -4181,16 +4226,14 @@ DWORD lookup_port_res(const std::vector<port_reservation> &tbl, USHORT start_net
     if (!token_out || !tt_mem_writable(token_out, sizeof *token_out)) return ERR_INVALID_PARAMETER;
     uint32_t start = ntohs(start_net);
     if (start == 0 || count == 0 || start + (uint32_t)count > 65536u) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(port_res_lock);
-    for (const port_reservation &r : tbl) {
-        if (r.start_host == (uint16_t)start && r.count == count) {
-            memcpy(token_out, &r.token, sizeof r.token);
-            return NO_ERROR_;
-        }
+    uint64_t tok = 0;
+    {
+        tt::ScopedLock l(port_res_lock);
+        for (const port_reservation &r : tbl)
+            if (r.start_host == (uint16_t)start && r.count == count) { tok = r.token; break; }
     }
-    uint64_t zero = 0;
-    memcpy(token_out, &zero, sizeof zero);
-    return ERR_NOT_FOUND;
+    memcpy(token_out, &tok, sizeof tok);
+    return tok ? NO_ERROR_ : ERR_NOT_FOUND;
 }
 
 DWORD delete_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHORT count)
@@ -5017,10 +5060,10 @@ static WINAPI DWORD tt_PfSetLogBuffer(BYTE *buf, DWORD sz, DWORD thresh, DWORD e
     if (logged && !tt_mem_writable(logged, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
     if (lost && !tt_mem_writable(lost, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
     if (used && !tt_mem_writable(used, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
     if (logged) *logged = 0;
     if (lost) *lost = 0;
     if (used) *used = 0;
+    tt::ScopedLock l(g_iphlp_extra_lock);
     g_pf_log_buf = buf;
     g_pf_log_sz = sz;
     g_pf_log_thresh = thresh;
@@ -5086,14 +5129,6 @@ struct alignas(8) UdpStats2_ {
     DWORD _pad0;
 };
 static_assert(sizeof(UdpStats2_) == 32, "MIB_UDPSTATS2 size");
-struct ConnectivityHint_ {
-    DWORD level;
-    DWORD cost;
-    BYTE lower_cost;
-    BYTE roaming;
-    BYTE approaching_limit;
-    BYTE over_limit;
-};
 struct alignas(8) NlBandwidthInfo_ {
     alignas(8) uint64_t bps;
     alignas(8) uint64_t instability;
@@ -5110,7 +5145,6 @@ std::map<DWORD, IpCompartmentObj> *g_compartments;
 std::set<uintptr_t> *g_comp_handles;
 std::set<uintptr_t> *g_comp_notify_handles;
 std::set<uintptr_t> *g_ts_notify_handles;
-std::set<uintptr_t> *g_conn_hint_handles;
 std::set<uintptr_t> *g_phys_if_handles;
 std::map<uint64_t, FlVirtIfEntry> *g_fl_vifs;
 uintptr_t g_iph26_next = 0x82000;
@@ -5183,14 +5217,15 @@ static WINAPI DWORD tt_ConvertCompartmentGuidToId(const IP_GUID *guid, DWORD *id
 {
     if (!guid || !tt_mem_readable(guid, sizeof *guid) || !id || !tt_mem_writable(id, sizeof *id))
         return ERR_INVALID_PARAMETER;
-    if (memcmp(guid, &k_primary_comp_guid, sizeof(IP_GUID)) == 0) { *id = 1; return NO_ERROR_; }
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    if (g_compartments) {
-        for (const auto &kv : *g_compartments) {
-            if (memcmp(&kv.second.guid, guid, sizeof(IP_GUID)) == 0) { *id = kv.first; return NO_ERROR_; }
-        }
+    IP_GUID g;
+    tt_read_once(g, guid);
+    DWORD found = 1;   /* (k_primary_comp_guid, and any that is not known) */
+    if (memcmp(&g, &k_primary_comp_guid, sizeof g) != 0) {
+        tt::ScopedLock l(g_iphlp_extra_lock);
+        if (g_compartments)
+            for (const auto &kv : *g_compartments) if (memcmp(&kv.second.guid, &g, sizeof g) == 0) { found = kv.first; break; }
     }
-    *id = 1;
+    *id = found;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertCompartmentIdToGuid(DWORD id, IP_GUID *guid)
@@ -5200,7 +5235,7 @@ static WINAPI DWORD tt_ConvertCompartmentIdToGuid(DWORD id, IP_GUID *guid)
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (g_compartments) {
         auto it = g_compartments->find(id);
-        if (it != g_compartments->end()) { *guid = it->second.guid; return NO_ERROR_; }
+        if (it != g_compartments->end()) { const IP_GUID g = it->second.guid; l.unlock(); *guid = g; return NO_ERROR_; }
     }
     return 1168u /* ERROR_NOT_FOUND */;
 }
@@ -5244,6 +5279,7 @@ static WINAPI DWORD tt_OpenCompartment(const IP_GUID *guid, HANDLE *out)
     if (!g_comp_handles) return ERROR_NOT_ENOUGH_MEMORY;
     uintptr_t h = g_iph26_next++;
     g_comp_handles->insert(h);
+    l.unlock();
     *out = (HANDLE)h;
     return NO_ERROR_;
 }
@@ -5257,7 +5293,6 @@ static bool iph26_cancel_notify(HANDLE h)
 {
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (g_comp_notify_handles && g_comp_notify_handles->erase((uintptr_t)h) > 0) return true;
-    if (g_conn_hint_handles && g_conn_hint_handles->erase((uintptr_t)h) > 0) return true;
     return false;
 }
 
@@ -5271,6 +5306,7 @@ static WINAPI DWORD tt_NotifyCompartmentChange(void (WINAPI *cb)(void *, void *,
     if (!g_comp_notify_handles) return ERROR_NOT_ENOUGH_MEMORY;
     uintptr_t h = g_iph26_next++;
     g_comp_notify_handles->insert(h);
+    l.unlock();
     *nh = (HANDLE)h;
     return NO_ERROR_;
 }
@@ -5303,6 +5339,7 @@ static WINAPI DWORD tt_RegisterInterfaceTimestampConfigChange(void (WINAPI *cb)(
     if (!g_ts_notify_handles) return ERROR_NOT_ENOUGH_MEMORY;
     uintptr_t h = g_iph26_next++;
     g_ts_notify_handles->insert(h);
+    l.unlock();
     *nh = (HANDLE)h;
     return NO_ERROR_;
 }
@@ -5340,11 +5377,12 @@ static WINAPI DWORD tt_SetDnsSettings(const DnsSettings_ *s)
     std::string host, dom, srch;
     if (!iph_read_wstr(s->hostname, host) || !iph_read_wstr(s->domain, dom) || !iph_read_wstr(s->searchlist, srch))
         return ERR_INVALID_PARAMETER;
+    const uint64_t flags = s->flags;   /* (not under the lock) */
     tt::ScopedLock l(g_iphlp_extra_lock);
     g_dns_cfg_host = std::move(host);
     g_dns_cfg_domain = std::move(dom);
     g_dns_cfg_search = std::move(srch);
-    g_dns_cfg_flags = s->flags;
+    g_dns_cfg_flags = flags;
     return NO_ERROR_;
 }
 static WINAPI void tt_FreeDnsSettings(DnsSettings_ *s)
@@ -5382,35 +5420,19 @@ static WINAPI void tt_FreeInterfaceDnsSettings(DnsInterfaceSettings_ *s)
 static WINAPI DWORD tt_GetNetworkConnectivityHint(ConnectivityHint_ *hint)
 {
     if (!hint || !tt_mem_writable(hint, sizeof *hint)) return ERR_INVALID_PARAMETER;
-    memset(hint, 0, sizeof *hint);
-    hint->level = 3 /* NetworkConnectivityLevelHintInternetAccess */;
-    hint->cost = 1 /* NetworkConnectivityCostHintUnrestricted */;
+    *hint = { hint_level(0), 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 };
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetNetworkConnectivityHintForInterface(DWORD idx, ConnectivityHint_ *hint)
 {
-    (void)idx;
-    return tt_GetNetworkConnectivityHint(hint);
-}
-static WINAPI DWORD tt_NotifyNetworkConnectivityHintChange(void (WINAPI *cb)(void *, ConnectivityHint_), void *ctx, BOOL init, HANDLE *nh)
-{
-    if (!cb || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
-    *nh = nullptr;
-    uintptr_t h = 0;
-    {
-        tt::ScopedLock l(g_iphlp_extra_lock);
-        if (!g_conn_hint_handles) g_conn_hint_handles = new (std::nothrow) std::set<uintptr_t>;
-        if (!g_conn_hint_handles) return ERROR_NOT_ENOUGH_MEMORY;
-        h = g_iph26_next++;
-        g_conn_hint_handles->insert(h);
-    }
-    *nh = (HANDLE)h;
-    if (init) {
-        ConnectivityHint_ hint = {};
-        tt_GetNetworkConnectivityHint(&hint);
-        cb(ctx, hint);
-    }
+    if (!hint || !tt_mem_writable(hint, sizeof *hint)) return ERR_INVALID_PARAMETER;
+    *hint = { hint_level(find_index(interfaces(), idx) ? idx : 0), 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 };
     return NO_ERROR_;
+}
+static WINAPI DWORD tt_NotifyNetworkConnectivityHintChange(hint_cb cb, void *ctx, BOOLEAN init, HANDLE *nh)
+{
+    if (!nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
+    return subscribe(4, AF_UNSPEC, (void *)cb, ctx, init, nh);
 }
 static WINAPI DWORD tt_GetIpNetworkConnectionBandwidthEstimates(DWORD idx, DWORD af, BandwidthEst_ *est)
 {
@@ -5457,11 +5479,11 @@ static WINAPI void tt_InitializeFlVirtualInterfaceEntry(void *row)
 static WINAPI DWORD tt_CreateFlVirtualInterface(const void *row)
 {
     if (!row || !tt_mem_readable(row, 64)) return ERR_INVALID_PARAMETER;
-    uint64_t luid = 0; memcpy(&luid, row, 8);
+    std::vector<BYTE> raw((const BYTE *)row, (const BYTE *)row + 64);
+    uint64_t luid = 0; memcpy(&luid, raw.data(), 8);
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (!g_fl_vifs) g_fl_vifs = new (std::nothrow) std::map<uint64_t, FlVirtIfEntry>;
     if (!g_fl_vifs) return ERROR_NOT_ENOUGH_MEMORY;
-    std::vector<BYTE> raw((const BYTE *)row, (const BYTE *)row + 64);
     (*g_fl_vifs)[luid] = FlVirtIfEntry{ luid, std::move(raw) };
     return NO_ERROR_;
 }
@@ -5481,12 +5503,14 @@ static WINAPI DWORD tt_GetFlVirtualInterface(void *row)
     if (!g_fl_vifs) return 1168u;
     auto it = g_fl_vifs->find(luid);
     if (it == g_fl_vifs->end()) return 1168u;
-    memcpy(row, it->second.raw.data(), std::min<size_t>(64, it->second.raw.size()));
+    const std::vector<BYTE> raw = it->second.raw;
+    l.unlock();
+    memcpy(row, raw.data(), std::min<size_t>(64, raw.size()));
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_GetFlVirtualInterfaceTable(void **tbl)
+static WINAPI DWORD tt_GetFlVirtualInterfaceTable(USHORT family, void **tbl)
 {
-    if (!tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
+    if (!family_arg(family) || !tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
     *tbl = nullptr;
     DWORD *out = (DWORD *)tt_heap_alloc(16, true);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
@@ -5548,6 +5572,7 @@ static WINAPI DWORD tt_InternalGetIPPhysicalInterfaceForDestination(const void *
         if (!g_phys_if_handles) return ERROR_NOT_ENOUGH_MEMORY;
         uintptr_t h = g_iph26_next++;
         g_phys_if_handles->insert(h);
+        l.unlock();
         *handle = (void *)h;
     }
     return NO_ERROR_;

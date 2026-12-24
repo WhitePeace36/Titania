@@ -1551,7 +1551,7 @@ static void test_work_items(void)
     /* MFScheduleWorkItemEx without a key */
     IMFAsyncResult *r = NULL;
     MFCreateAsyncResult(NULL, &callback, NULL, &r);
-    CHECK(MFScheduleWorkItemEx(NULL, -10, NULL) == E_INVALIDARG);
+    CHECK(MFScheduleWorkItemEx(NULL, -10, NULL) == E_POINTER);
     CHECK(MFScheduleWorkItemEx(r, -20, NULL) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
     /* MFPutWorkItemEx2 */
     CHECK(MFPutWorkItemEx2(0x00019999, 0, r) == MF_E_INVALID_WORKQUEUE);

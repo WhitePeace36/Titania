@@ -18,11 +18,15 @@
 #include "com_server.h"
 #include "util/guest_probe.h"
 #include "util/sent_messages.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <limits.h>
 #include <deque>
 #include <unordered_set>
 #include <vector>
+
+extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);
 
 void tt_threadpool_wait_quiet(void *w, HANDLE h);   /* threadpool.cpp */
 
@@ -161,6 +165,16 @@ WINAPI DWORD work_thunk(void *p)
     w->fn(w->ctx);
     delete w;
     return 0;
+}
+
+bool queue_work(void (*fn)(void *), void *ctx)
+{
+    typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(void *), void *, ULONG);
+    static const quwi_t quwi = (quwi_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
+    Work *w = new Work{ fn, ctx };
+    if (quwi && quwi(work_thunk, w, 0)) return true;
+    delete w;
+    return false;
 }
 
 void invoke_result(void *p)
@@ -502,8 +516,20 @@ DWORD publish_queue(UserQueue *q)
     return q->id;
 }
 
-void call_item(UserQueue *q, IMFAsyncResult_ *r)
+/* runs r, or q's next item (r null); false: there was none, or the queue is gone. The callback may end its thread (bug: the
+ * queue then counted it as running for ever, and what destroys the queue waited for it) */
+bool call_item(UserQueue *q, IMFAsyncResult_ *r)
 {
+    static constexpr auto done = [](UserQueue *p) { p->running--; if (p->dead) pthread_cond_broadcast(&p->idle); };   /* p->m held */
+    tt::UnwindUndo ended(nullptr, [](void *p) { if (p) { tt::ScopedLock l(((UserQueue *)p)->m); done((UserQueue *)p); } }, true);
+    {
+        tt::ScopedLock l(q->m);
+        if (!r && (q->dead || q->items.empty())) { q->draining = false; return false; }
+        if (q->dead) return false;
+        if (!r) { r = q->items.front().r; q->items.pop_front(); }
+        q->running++;
+        ended.held(q);
+    }
     MmcssInfo info;
     void *mmcss_tok = snapshot_queue_mmcss(q, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
     ActiveQueueFrame frame{ q, active_queues };
@@ -512,8 +538,9 @@ void call_item(UserQueue *q, IMFAsyncResult_ *r)
     active_queues = frame.prev;
     if (mmcss_tok) tt_mmcss_end(mmcss_tok);
     tt::ScopedLock l(q->m);
-    q->running--;
-    if (q->dead) pthread_cond_broadcast(&q->idle);
+    done(q);
+    ended.end();
+    return true;
 }
 
 struct SysItem { DWORD queue; IMFAsyncResult_ *r; };
@@ -536,45 +563,32 @@ void run_mt(void *p)
     UserQueue *q = it->q;
     IMFAsyncResult_ *r = it->r;
     delete it;
-    bool dead;
-    {
-        tt::ScopedLock l(q->m);
-        dead = q->dead;
-        if (!dead) q->running++;
-    }
-    if (dead) r->Release(); else call_item(q, r);
+    tt::UnwindUndo ended(q, [](void *p) { unref_queue((UserQueue *)p); }, true);
+    if (!call_item(q, r)) r->Release();
+    ended.end();
     unref_queue(q);
-}
-
-bool run_one(UserQueue *q)
-{
-    IMFAsyncResult_ *r;
-    {
-        tt::ScopedLock l(q->m);
-        if (q->dead || q->items.empty()) { q->draining = false; return false; }
-        r = q->items.front().r;
-        q->items.pop_front();
-        q->running++;
-    }
-    call_item(q, r);
-    return true;
 }
 
 void drain_queue(void *p)
 {
     UserQueue *q = (UserQueue *)p;
-    while (run_one(q)) {}
+    /* a callback ended the thread: another one runs the other items, with this one's reference */
+    tt::UnwindUndo ended(q, [](void *o) { if (!tt_process_is_terminating()) queue_work(drain_queue, o); }, true);
+    while (call_item(q, nullptr)) {}
+    ended.end();
     unref_queue(q);
 }
 
+bool start_window_thread(UserQueue *q);
 void window_queue(void *p)
 {
     UserQueue *q = (UserQueue *)p;
+    tt::UnwindUndo ended(q, [](void *o) { if (!tt_process_is_terminating()) start_window_thread((UserQueue *)o); }, true);   /* (as drain_queue) */
     const Win32 &w = w32();
     alignas(8) unsigned char msg[64];   /* MSG */
     w.PeekMessageW(msg, nullptr, 0, 0, 0);
     for (;;) {
-        while (run_one(q)) {}
+        while (call_item(q, nullptr)) {}
         {
             tt::ScopedLock l(q->m);
             if (q->dead || (q->closing && q->items.empty())) break;
@@ -582,11 +596,41 @@ void window_queue(void *p)
         w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
         while (w.PeekMessageW(msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg); w.DispatchMessageW(msg); }
     }
+    ended.end();
     unref_queue(q);
+}
+WINAPI DWORD window_thread(void *q) { window_queue(q); return 0; }
+bool start_window_thread(UserQueue *q)
+{
+    DWORD err;
+    HANDLE t = tt_thread_create_internal(0, window_thread, q, 0, nullptr, &err);
+    if (t) tt_handle_close(t);
+    return t != nullptr;
 }
 
 HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority = 0);
 void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority);
+/* an item of the serial queue sq is over: the next one's turn. ended: ends with the count, under the lock */
+void serial_done(UserQueue *sq, tt::UnwindUndo *ended)
+{
+    WorkEntry next = { nullptr, 0 };
+    {
+        tt::ScopedLock l(sq->m);
+        sq->running--;
+        if (sq->dead) {
+            sq->draining = false;
+            pthread_cond_broadcast(&sq->idle);
+        } else if (!sq->items.empty()) {
+            next = sq->items.front();
+            sq->items.pop_front();
+            __atomic_add_fetch(&sq->refs, 1, __ATOMIC_ACQ_REL);
+        } else {
+            sq->draining = false;
+        }
+        if (ended) ended->end();
+    }
+    if (next.r) dispatch_serial_item(sq, next.r, next.priority);
+}
 
 /* Serial-queue bridge: executes one serial item on the serial queue's target queue, then
  * advances to the next queued item in priority-then-FIFO order. Holds a reference on `sq` and
@@ -622,11 +666,17 @@ public:
         IMFAsyncResult_ *inner = inner_;
         inner_ = nullptr;
         if (!inner) return S_OK;
+        /* the callback ended the thread: nobody releases this object and its reference to the queue any more */
+        tt::UnwindUndo ended(nullptr, [](void *p) {
+            if (!p) return;
+            if (!tt_process_is_terminating()) serial_done((UserQueue *)p, nullptr);
+            unref_queue((UserQueue *)p);
+        }, true);
         bool dead;
         {
             tt::ScopedLock l(sq_->m);
             dead = sq_->dead;
-            if (!dead) sq_->running++;
+            if (!dead) { sq_->running++; ended.held(sq_); }
             else { sq_->draining = false; pthread_cond_broadcast(&sq_->idle); }
         }
         if (dead) {
@@ -640,23 +690,7 @@ public:
         invoke_result(inner);
         active_queues = frame.prev;
         if (mmcss_tok) tt_mmcss_end(mmcss_tok);
-
-        WorkEntry next = { nullptr, 0 };
-        {
-            tt::ScopedLock l(sq_->m);
-            sq_->running--;
-            if (sq_->dead) {
-                sq_->draining = false;
-                pthread_cond_broadcast(&sq_->idle);
-            } else if (!sq_->items.empty()) {
-                next = sq_->items.front();
-                sq_->items.pop_front();
-                __atomic_add_fetch(&sq_->refs, 1, __ATOMIC_ACQ_REL);
-            } else {
-                sq_->draining = false;
-            }
-        }
-        if (next.r) dispatch_serial_item(sq_, next.r, next.priority);
+        serial_done(sq_, &ended);
         return S_OK;
     }
 };
@@ -747,7 +781,7 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
     for (WorkEntry &e : dropped) e.r->Release();
     {
         tt::ScopedLock l(q->m);
-        while (q->running > (is_current_queue(q) ? 1 : 0))
+        while (q->running > (is_current_queue(q) ? 1 : 0) && !tt_process_is_shutting_down())
             tt::cond_wait_answering(&q->idle, &q->m);
     }
     unref_queue(q);
@@ -883,10 +917,18 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
 {
     DWORD k = (DWORD)(uintptr_t)ctx;
     TimedItem *it = nullptr;
+    /* the callback ended the thread (bug: RtwqShutdown waited for it for ever). A removed item stays: freeing it calls the program */
+    tt::UnwindUndo ended(nullptr, [](void *p) {
+        if (!p) return;
+        tt::ScopedLock l(timed_lock);
+        --((TimedItem *)p)->refs;
+        --active_periodic;
+        pthread_cond_broadcast(&periodic_idle);
+    }, true);
     {
         tt::ScopedLock l(timed_lock);
         for (TimedItem *t : timed_items)
-            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) { it = t; it->refs++; active_periodic++; break; }
+            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) { it = t; it->refs++; active_periodic++; ended.held(it); break; }
     }
     if (!it) return;
     PeriodicFrame frame{ it, periodic_frames };
@@ -896,6 +938,7 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     {
         tt::ScopedLock l(timed_lock);
         free_now = (--it->refs == 0);
+        ended.end();
     }
     /* Release it->ctx before signaling RtwqShutdown() so callers can inspect/free ctx immediately after Shutdown. */
     if (free_now) free_item(it);
@@ -968,7 +1011,7 @@ void cancel_all_timed_items(void)
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
     int mine = current_thread_periodic_depth();
     tt::ScopedLock l(timed_lock);
-    while (active_periodic > mine) tt::cond_wait_answering(&periodic_idle, &timed_lock);
+    while (active_periodic > mine && !tt_process_is_shutting_down()) tt::cond_wait_answering(&periodic_idle, &timed_lock);
 }
 
 /* ================================================================== join & deadline tables */
@@ -1006,13 +1049,7 @@ using namespace tt_rtworkq;
 
 /* ================================================================== internal C++ API */
 
-void tt_mf_queue_work(void (*fn)(void *), void *ctx)
-{
-    typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(void *), void *, ULONG);
-    static const quwi_t quwi = (quwi_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
-    Work *w = new Work{ fn, ctx };
-    if (!quwi || !quwi(work_thunk, w, 0)) { fn(ctx); delete w; }
-}
+void tt_mf_queue_work(void (*fn)(void *), void *ctx) { if (!queue_work(fn, ctx)) fn(ctx); }
 
 bool tt_rtwq_started(void) { return platform_active(); }
 
@@ -1023,7 +1060,7 @@ HRESULT tt_rtwq_startup(void)
     {
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition) {
-            while (platform_shutting_down) tt::cond_wait_answering(&platform_cv, &platform_lock_m);
+            while (platform_shutting_down && !tt_process_is_shutting_down()) tt::cond_wait_answering(&platform_cv, &platform_lock_m);
         }
         int prev = startup_count++;
         if (prev == 0) {
@@ -1060,7 +1097,7 @@ HRESULT tt_rtwq_shutdown(void)
     {
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition) {
-            while (platform_shutting_down || (platform_starting_up && startup_count == 1))
+            while ((platform_shutting_down || (platform_starting_up && startup_count == 1)) && !tt_process_is_shutting_down())
                 tt::cond_wait_answering(&platform_cv, &platform_lock_m);
         }
         if (startup_count <= 0) return S_OK;
@@ -1215,7 +1252,7 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
     if (type == WQ_WINDOW) {
         q->wake = w32().CreateEventW(nullptr, FALSE, FALSE, nullptr);
         q->refs++;   /* the window thread's reference */
-        if (!q->wake || !tt_mf_thread(window_queue, q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
+        if (!q->wake || !start_window_thread(q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
     }
     *queue = publish_queue(q);
     return S_OK;
@@ -1224,7 +1261,7 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
 HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!queue) return E_INVALIDARG;
+    if (!queue) return E_POINTER;
     HRESULT hr = tt_rtwq_lock_work_queue(target_queue);
     if (hr < 0) return hr;
     UserQueue *q = new UserQueue;
@@ -1308,7 +1345,7 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
 HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!result) return E_INVALIDARG;
+    if (!result) return E_POINTER;
     const ULONGLONG k = KEY_SCHEDULED | alloc_timed_seq();
     if (key) *key = k;   /* before anything is made: a bad pointer raises here */
     TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0 };
@@ -1709,7 +1746,7 @@ HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
 
 HRESULT tt_rtwq_unregister_platform_events(IRtwqPlatformEvents_ *events)
 {
-    if (!events) return E_INVALIDARG;
+    if (!events) return E_POINTER;
     PlatformEvBox *drop = nullptr;
     {
         tt::ScopedLock l(platform_lock_m);
