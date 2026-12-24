@@ -596,7 +596,7 @@ static bool file_of_windows(LPCWSTR file)
         "cabinet.dll", "chakra.dll", "comsvcs.dll", "crtdll.dll", "difxapi.dll", "dxtrans.dll", "iccvid.dll", "icu.dll", "icuin.dll", "icuuc.dll", "ieproxy.dll",
         "inetcpl.cpl", "inseng.dll", "jsproxy.dll", "l3codeca.acm", "lz32.dll", "mapi32.dll", "mapistub.dll", "msdelta.dll", "msiexec.exe", "msisip.dll",
         "msls31.dll", "mspatcha.dll", "msscript.ocx", "msvcirt.dll", "msvcrt20.dll", "mtxdm.dll", "newdev.dll", "oleacc.dll", "opencl.dll", "propsys.dll",
-        "qasf.dll", "qmgr.dll", "riched20.dll", "rometadata.dll", "uiautomationcore.dll", "url.dll", "vulkan-1.dll",
+        "qasf.dll", "qmgr.dll", "riched20.dll", "rometadata.dll", "searchindexer.exe", "uiautomationcore.dll", "url.dll", "vulkan-1.dll",
         "winsqlite3.dll", "wuapi.dll", "wuaueng.dll", "xolehlp.dll",
     };
     typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);

@@ -184,6 +184,9 @@ static void files(void)
     static const WCHAR *const same[] = {
         L"C:\\Windows\\System32\\dpnet.dll", L"C:\\Windows\\System32\\dpnhupnp.dll", L"C:\\Windows\\System32\\atl.dll",
         L"C:\\Windows\\System32\\vulkan-1.dll", L"C:\\Windows\\System32\\opencl.dll", L"C:\\Windows\\System32\\msiexec.exe",
+#ifdef _WIN64
+        L"C:\\Windows\\System32\\SearchIndexer.exe",   /* (32-bit Titania has none) */
+#endif
     };
     for (unsigned i = 0; i < sizeof same / sizeof *same; i++) file_version(same[i], MAKELONG(0, 10));
     file_version(L"C:\\Windows\\System32\\jscript.dll", MAKELONG(2, 6));
