@@ -370,7 +370,8 @@ void Engine::drain_doomed()
 
 /* XAPO effect chain: in place when the effect allows it and keeps the channel count. Process runs
  * without the lock (application XAPOs may wait for the application); fx_busy keeps the chain itself
- * (and the voice) until the whole chain is done. Stops after the final Release. */
+ * (and the voice) until the whole chain is done. Stops after the final Release. A silent buffer may hold anything: it is cleared. The next effect gets silence as samples: whether it has a
+ * tail is not known. */
 void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch)
 {
     if (v->fx.empty()) return;
@@ -387,7 +388,11 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
         IXAPO *x = f.xapo;
         BOOL en = v->walk & Voice::HELD && f.was >= 0 ? f.was : f.enabled;
         UINT32 och = f.out_ch;
-        callout([&]() { tt::AppCall app; x->Process(1, &in, 1, &out, en); });
+        void *out_buf = out.pBuffer;
+        callout([&]() {
+            { tt::AppCall app; x->Process(1, &in, 1, &out, en); }
+            if (out.BufferFlags == 0 /* XAPO_BUFFER_SILENT */) memset(out_buf, 0, (size_t)frames * och * sizeof(float));
+        });
         if (out.pBuffer != in.pBuffer) buf = outb;
         *ch = och;
     }
