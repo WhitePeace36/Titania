@@ -1624,9 +1624,21 @@ void tt_hbroker_stop(void)
 }
 
 /* set when tt_hbroker_put/get/close failed because the peer process is dead/exiting/unreachable (transport error,
- * distinct from a live peer's reply such as ERROR_INVALID_HANDLE); also used by tt_NtDuplicateObject for
- * STATUS_PROCESS_IS_TERMINATING (0xC000010A) */
+ * distinct from a live peer's reply such as ERROR_INVALID_HANDLE or a live foreign/cross-version peer whose
+ * connector_ok refused us); also used by tt_NtDuplicateObject for STATUS_PROCESS_IS_TERMINATING (0xC000010A) */
 __thread bool tt_hb_peer_dead;
+/* Transport error on a live foreign/host/cross-version process (exe_matches_runtime == 0) is an access refusal,
+ * not process termination: keep tt_hb_peer_dead false so NtDuplicateObject returns STATUS_ACCESS_DENIED
+ * immediately without stalling 1000 ms in tt_spawn_sync_exited(h, true). */
+static bool peer_dead_on_err(pid_t pid, bool transport_err)
+{
+    if (!transport_err) return false;
+    int saved_errno = errno;
+    pthread_once(&runtimes_once, runtimes_init);
+    bool dead = exe_matches_runtime(pid) != 0;
+    errno = saved_errno;
+    return dead;
+}
 /* one of our handles into another process; the new value there, or 0 with *err.
  * When hflags & 0x04 (HB_PUT_CHECK_ACCESS), target validates check_desired against its primary token;
  * with 0x08 (HB_PUT_MAX_ALLOWED), access carries source have|have_sacl and max_imp_cap carries caller imp cap. */
@@ -1651,10 +1663,11 @@ uint32_t tt_hbroker_put_checked(pid_t pid, HANDLE h, DWORD access, uint8_t hflag
         if (hflags & 0x08u) m.e.handle = (max_imp_cap & 0x001FFFFFu) | 0x80000000u;
     }
     snprintf(m.path, sizeof m.path, "%s", path.c_str());
-    hb_msg r; int rfd; bool dead = false;
-    *err = (DWORD)call(pid, m, fd, &r, &rfd, NULL, &dead);
+    hb_msg r; int rfd; bool terr = false;
+    *err = (DWORD)call(pid, m, fd, &r, &rfd, NULL, &terr);
+    bool dead = peer_dead_on_err(pid, terr);
     tt_hb_peer_dead = dead;
-    if (dead) *err = ERROR_ACCESS_DENIED;
+    if (terr) *err = ERROR_ACCESS_DENIED;
     int saved_errno = errno;
     if (*err && !path.empty()) tt_object_sd_discard(path.c_str());
     if (fd >= 0) close(fd);
@@ -1678,10 +1691,11 @@ tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *
 {
     tt_hb_peer_dead = false;
     hb_msg m = {}; m.op = HB_GET; m.handle = handle; m.flags = close_source ? 2 : 0;
-    hb_msg r; int fd; bool dead = false;
-    *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &dead);
+    hb_msg r; int fd; bool terr = false;
+    *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &terr);
+    bool dead = peer_dead_on_err(pid, terr);
     tt_hb_peer_dead = dead;
-    if (dead) *err = ERROR_ACCESS_DENIED;
+    if (terr) *err = ERROR_ACCESS_DENIED;
     if (*err) {
         int saved_errno = errno;
         if (fd >= 0) close(fd);
@@ -1708,10 +1722,11 @@ bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
 {
     tt_hb_peer_dead = false;
     hb_msg m = {}; m.op = HB_CLOSE; m.handle = handle;
-    hb_msg r; int fd; bool dead = false;
-    *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &dead);
+    hb_msg r; int fd; bool terr = false;
+    *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &terr);
+    bool dead = peer_dead_on_err(pid, terr);
     tt_hb_peer_dead = dead;
-    if (dead) *err = ERROR_ACCESS_DENIED;
+    if (terr) *err = ERROR_ACCESS_DENIED;
     int saved_errno = errno;
     if (fd >= 0) close(fd);
     if (__builtin_expect(*err != 0 && tt_debug >= 2, 0)) {
