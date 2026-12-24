@@ -2,6 +2,8 @@
  * process it starts, Windows does not):
  *   threads   Titania's own threads and new threads that a pinned thread is the first to need run on all processors
  *   programs  a program started by a pinned thread or process sees the whole computer and inherits only the process mask
+ *   creator   (with affinity_faults.so, which names each time a thread sets its own processors) CreateThread by a pinned thread, and by one
+ *             that another thread pins meanwhile
  *   refused   (with affinity_faults.so) the kernel refuses a mask: threads start all the same
  *   spin      (under step_count.py) a wait of a process on one processor, for an object or a completion port, does not spin
  * With one processor there is nothing to tell apart: the same calls, equal masks. */
@@ -75,7 +77,13 @@ static LONG running;
 static HANDLE go;
 static VOID CALLBACK pool_item(PTP_CALLBACK_INSTANCE i, PVOID p, PTP_WORK w) { (void)i; (void)p; (void)w; InterlockedIncrement(&running); WaitForSingleObject(go, 10000); }
 static VOID CALLBACK queue_timer(PVOID p, BOOLEAN b) { (void)b; SetEvent(p); }
-static DWORD WINAPI waits(void *p) { WaitForSingleObject(p, 10000); return 0; }
+static HANDLE runs;   /* set by a new thread: it has its processors by then */
+static DWORD WINAPI waits(void *p) { SetEvent(runs); WaitForSingleObject(p, 10000); return 0; }
+static void host_thread(void)   /* the first timer of a queue needs a thread of Titania's own */
+{
+    HANDLE queued = CreateEventA(NULL, FALSE, FALSE, NULL), qt = NULL;
+    CK(CreateTimerQueueTimer(&qt, NULL, queue_timer, queued, 1, 0, 0) && !WaitForSingleObject(queued, 5000));
+}
 static DWORD WINAPI returns7(void *p) { (void)p; return 7; }
 
 /* everything here needs a thread of Titania's own, or is one of the program's */
@@ -132,7 +140,7 @@ static void threads(void)
     CK((ReadFile(f, quiet, 512, NULL, &ov) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(f, &ov, &got, TRUE) && got == 512);
 
     HANDLE th = CreateThread(NULL, 0, waits, go, 0, NULL);
-    CK(th != NULL);
+    CK(th && !WaitForSingleObject(runs, 5000));
     int now = tasks_on(all, &wrong);
     CK(now >= before + items + 1 + 3 && !wrong);   /* the workers, the thread, and at least timers, pool and sound */
     on_list(GetCurrentThreadId(), mine);
@@ -236,6 +244,8 @@ static void narrow(DWORD_PTR pm, const char *list)
     LARGE_INTEGER due; due.QuadPart = -10000;
     CK(SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) && !WaitForSingleObject(timer, 5000));
     HANDLE th = CreateThread(NULL, 0, waits, stop, 0, NULL);
+    CK(th && !WaitForSingleObject(runs, 5000));
+    host_thread();
     CK(tasks_on(list, &wrong) >= 3 && !wrong);   /* the mask of the process, not that of its creator */
     child_ok(run("child", pm, list, NULL, NULL), __LINE__);
     CK(SetProcessAffinityMask(GetCurrentProcess(), sys_mask));
@@ -243,6 +253,50 @@ static void narrow(DWORD_PTR pm, const char *list)
     on_list(GetCurrentThreadId(), mine);
     CK(!strcmp(mine, all));
     child_ok(run("child", sys_mask, all, NULL, NULL), __LINE__);
+    SetEvent(stop);
+    WaitForSingleObject(th, 5000);
+}
+static HANDLE main_thread, begin;
+static DWORD WINAPI pins_main(void *p)
+{
+    (void)p;
+    WaitForSingleObject(begin, 5000);
+    Sleep(100);
+    CK(SetThreadAffinityMask(main_thread, one()) == sys_mask);
+    return 0;
+}
+static void creator(void)
+{
+    LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    HANDLE th, stop = CreateEventA(NULL, TRUE, FALSE, NULL);
+    DWORD tid;
+    char l[256];
+    if (processors < 2) puts("one processor");
+    CK(SetThreadAffinityMask(GetCurrentThread(), one()) == sys_mask);
+    puts("TEN THREADS");
+    for (int i = 0; i < 10; i++) {
+        th = CreateThread(NULL, 0, returns7, NULL, 0, NULL);
+        CK(th && !WaitForSingleObject(th, 5000));
+        CloseHandle(th);
+    }
+    puts("TEN DONE");
+    host_thread();   /* here this one does set its own */
+    puts("TIMER DONE");
+    CK(SetThreadAffinityMask(GetCurrentThread(), sys_mask) == one());
+
+    CK(region != NULL);
+    begin = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    HANDLE pins = CreateThread(NULL, 0, pins_main, NULL, 0, NULL);
+    if (!region || !pins) return;
+    region(21, 400);   /* the next CreateThread stops for 400 ms before the start */
+    SetEvent(begin);
+    th = CreateThread(NULL, 0, waits, stop, 0, &tid);
+    CK(!WaitForSingleObject(pins, 5000) && th && !WaitForSingleObject(runs, 5000));
+    on_list(tid, l);
+    if (strcmp(l, all)) { printf("FAIL: pinned during its CreateThread: the new thread runs on %s, not on %s\n", l, all); fails++; }
+    on_list(GetCurrentThreadId(), l);
+    CK(processors < 2 || strcmp(l, all));
     SetEvent(stop);
     WaitForSingleObject(th, 5000);
 }
@@ -323,6 +377,7 @@ int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
+    runs = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (argc == 8) {   /* a child of ours: mode, processors, system mask, process mask, its list, the list of all, a handle */
         DWORD_PTR pm = (DWORD_PTR)_strtoui64(argv[4], NULL, 16);
         processors = atoi(argv[2]);
@@ -342,9 +397,10 @@ int main(int argc, char **argv)
     CK(all[0] && processors > 0);
     if (!strcmp(mode, "threads")) threads();
     else if (!strcmp(mode, "programs")) programs();
+    else if (!strcmp(mode, "creator")) creator();
     else if (!strcmp(mode, "refused")) refused();
     else if (!strcmp(mode, "spin")) spin();
-    else { puts("threads, programs, refused or spin"); return 2; }
+    else { puts("threads, programs, creator, refused or spin"); return 2; }
     printf(fails ? "AFFINITY %s: %d failures\n" : "AFFINITY %s OK\n", mode, fails);
     return fails != 0;
 }

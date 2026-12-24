@@ -4861,6 +4861,12 @@ run "test_told_version_1440 forms (35 forms of a manifest that names Windows 10,
 run "test_conf_b_1440 stack (a stack with one page left below its committed part has a guard page there)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe stack
 run "test_affinity_1440 threads (CPU2-4, CPU2-5: timers, thread pool, sound, sockets, file watchers and new threads that a thread pinned to one processor needs first run on all processors)" "AFFINITY threads OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_affinity_1440.exe threads
 run "test_affinity_1440 programs (CPU2-3: a program started by a pinned thread or process sees all processors and gets only the process mask, of the process it is started for)" "AFFINITY programs OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_affinity_1440.exe programs
+run "test_affinity_1440 creator (AFR-1, AFR-2: CreateThread by a pinned thread leaves that one's processors alone; a thread whose creator another thread pins meanwhile runs on all)" "AFFINITY CREATOR OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 AFFINITY_CALLS=1 sh -c '
+    out=$(LD_PRELOAD=./affinity_faults.so ../titania test_affinity_1440.exe creator 2>&1 | tr -d "\r"); printf "%s\n" "$out" | grep -a "FAIL\|AFFINITY"
+    n() { printf "%s\n" "$out" | sed -n "/^$1/,/^$2/p" | grep -ac "OWN PROCESSORS"; }
+    a=$(n "TEN THREADS" "TEN DONE") b=$(n "TEN DONE" "TIMER DONE"); echo "a pinned thread set its own processors $a times in 10 CreateThread, $b times for a timer"
+    case $out in *"one processor"*) b=1 ;; esac
+    case $out in *"AFFINITY creator OK"*) [ "$a" = 0 ] && [ "$b" -ge 1 ] && echo AFFINITY CREATOR OK ;; esac'
 run "test_affinity_1440 refused (CPU2-18: Linux refuses a mask: threads start all the same, the log says so)" "AFFINITY REFUSED OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DEBUG=1 sh -c '
     out=$(LD_PRELOAD=./affinity_faults.so ../titania test_affinity_1440.exe refused 2>&1); printf "%s\n" "$out" | grep -a "FAIL\|AFFINITY\|refuses"
     case $out in *"Linux refuses"*"AFFINITY refused OK"*) echo AFFINITY REFUSED OK ;; esac'

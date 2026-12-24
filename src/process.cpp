@@ -2647,6 +2647,9 @@ void tt_suspended_peb_restore(void)
     pthread_mutex_unlock(&susp_peb.lock);
 }
 
+/* as pthread_create, but without start_mask: the thread sets its processors itself (apply_pending), and its creator, often a pinned
+ * render or job thread, pays nothing for it (bug: two system calls more, twice the time) */
+static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); return next_pthread_create(th, a, thread_trampoline, t); }
 /* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5) */
 HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err)
 {
@@ -2675,9 +2678,10 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     }
     t->arg = arg;
     { extern void tt_actctx_thread_prepare(uint64_t serial); tt_actctx_thread_prepare(t->serial); }
-    /* the new one starts with the process's processors (start_mask); its own (CPU sets, a process mask) are set when it runs */
+    /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     tt_thread *const cur = tt_thread_has_teb() ? tt_current() : nullptr;
-    if (cur) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
+    const bool inherited = cur && __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
+    t->affinity_applied = inherited;
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
     t->resume_futex = t->suspended ? START_SUSPENDED : START_GO;
     tt_object *o = tt_thread_object_new(t);
@@ -2759,14 +2763,14 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
                 t->owned_stack = stk;
                 t->owned_stack_size = total;
                 r = pthread_attr_setstack(&a, (uint8_t *)stk + 0x1000u, ss);
-                if (!r) r = fail_ms ? EAGAIN : pthread_create(&cth, &a, thread_trampoline, t);
+                if (!r) r = fail_ms ? EAGAIN : start_trampoline(&cth, &a, t);
             }
         }
     } else
 #endif
     if (!r) {
         pthread_attr_setstacksize(&a, ss);
-        r = fail_ms ? EAGAIN : pthread_create(&cth, &a, thread_trampoline, t);   /* joinable: reap_threads (thread_bind sets t->pthread) */
+        r = fail_ms ? EAGAIN : start_trampoline(&cth, &a, t);   /* joinable: reap_threads (thread_bind sets t->pthread) */
     }
     pthread_attr_destroy(&a);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(TT_CALL_THREAD);
@@ -2791,6 +2795,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         tt_nosuspend_leave();
         return fail(r == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY, stack_ntst);
     }
+    if (cur && !inherited) thread_started(t, cur);
     if (!(flags & 4 /* CREATE_SUSPENDED */)) tt_suspended_peb_restore();
     tt_nosuspend_leave();
     if (tid) *tid = tt_thread_id(t);

@@ -209,19 +209,26 @@ static void apply_thread(tt_thread *t)
  * it, and whoever sets a mask for it then (a driver, by attribute or right after) has the last word. Bug: the first program
  * thread that needed the sound, a timer or the thread pool was a pinned one, and Titania's thread for it stayed on its busy
  * core for good. Without a pinned thread: no system call.
- * shortcut: another thread that sets this one's or the process's mask during the call can give the new one its old or narrow
- * set, as before; program threads put that right when they run (apply_pending) */
+ * CreateThread does without: a program thread sets its own when it runs (apply_pending).
+ * shortcut: a SetThreadAffinityMask for the calling thread by another one during the call reaches the new thread, too, as before;
+ * to be sure of it takes a lock around every thread start */
 tt_process::start_mask::start_mask(bool to_process) : process(to_process)
 {
     if (__builtin_expect(!__atomic_load_n(&ever_pinned, __ATOMIC_RELAXED), 1)) return;
     t = tt_thread_has_teb() ? tt_current() : nullptr;
-    const uint64_t want = process ? system_mask() : process_mask();
+    uint64_t want = process ? system_mask() : process_mask();
     if (t ? !__atomic_load_n(&t->affinity_applied, __ATOMIC_RELAXED) || thread_mask(t) == want : process_mask() == want) return;
     const int e = errno;
     cpu_set_t set, own;
     /* a host thread has the processors of the process; one with others chose them itself (a driver's): left alone */
-    if ((t || (!sched_getaffinity(0, sizeof own, &own) && mask_cpus(process_mask(), &set) && CPU_EQUAL(&own, &set))) &&
-        mask_cpus(want, &set) && !sched_setaffinity(0, sizeof set, &set)) pid = getpid();
+    if (t || (!sched_getaffinity(0, sizeof own, &own) && mask_cpus(process_mask(), &set) && CPU_EQUAL(&own, &set)))
+        while (mask_cpus(want, &set) && !sched_setaffinity(0, sizeof set, &set)) {
+            pid = getpid();
+            /* the process mask may have changed since it was read: set_affinity stores it first and looks for host threads last */
+            const uint64_t now = process ? want : process_mask();
+            if (now == want) break;
+            want = now;
+        }
     errno = e;   /* (refused: it starts where the calling thread runs) */
 }
 void tt_process::start_mask::restore()
@@ -328,6 +335,15 @@ static void set_affinity(DWORD_PTR m)
     pthread_mutex_unlock(&host_affinity_lock);
 }
 void tt_process::apply_pending(tt_thread *t) { if (t->affinity || t->cpu_sets || t->affinity_applied || proc_affinity || tt_proc_cpu_sets) apply_thread(t); }
+/* t was started by creator, which had all processors when t was made. Another thread may have pinned it since, and t inherited that
+ * (bug: it stayed on that one processor for good) */
+void tt_process::thread_started(tt_thread *t, const tt_thread *creator)
+{
+    if (__builtin_expect(!__atomic_load_n(&ever_pinned, __ATOMIC_RELAXED), 1)) return;
+    if (!__atomic_load_n(&creator->affinity_applied, __ATOMIC_RELAXED) && thread_mask(creator) == system_mask()) return;
+    __atomic_store_n(&t->affinity_applied, true, __ATOMIC_SEQ_CST);   /* before the look at its id: either it sees this or we see the id */
+    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
+}
 static const DWORD nt_classes[7] = { 0, 0x40, 0x20, 0x80, 0x100, 0x4000, 0x8000 };   /* PROCESS_PRIORITY_CLASS_* */
 BOOL tt_set_thread_priority_local(HANDLE h, int p)
 {
