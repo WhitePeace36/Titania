@@ -669,6 +669,7 @@ static bool nt_probe_sd(const void *sd, NTSTATUS *st);
 extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov = nullptr);
 extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
+extern int tt_pipe_anon_mode(tt_object *o);
 namespace {
 /* true when oa names a pipe (or the pipe directory: *name empty) */
 bool nt_pipe_name_oa(const tt_oa &oa_in, std::string *name, bool *is_dir, bool *no_slash = nullptr)
@@ -1696,6 +1697,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         }
         ULONG sz = cls == 23 ? 8u : 40u;
         memset(buf, 0, sz);
+        if (cls == 23 && tt_pipe_anon_mode(o.get()) == 1) ((ULONG *)buf)[1] = 1;   /* CompletionMode: PIPE_NOWAIT */
         io->Information = sz;
         return io->Status = ST_SUCCESS;
     }
@@ -2072,7 +2074,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             return st;
         }
     }
-    if (o->u.file.pipe && cls == 23) return io->Status = tt_pipe_set_info(o.get(), cls, (void *)buf, len);   /* FilePipeInformation */
+    if (cls == 23 && (o->u.file.pipe || (o->type == TT_OBJ_FILE && tt_pipe_anon_mode(o.get()) >= 0))) return io->Status = tt_pipe_set_info(o.get(), cls, (void *)buf, len);   /* FilePipeInformation */
     const uint8_t *b = (const uint8_t *)buf;
     switch (cls) {
     case 13: case 64: {                                                                                                        /* FileDispositionInformation(Ex) */

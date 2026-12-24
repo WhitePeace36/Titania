@@ -1912,6 +1912,23 @@ static ssize_t sio_nb_rw(int fd, void *buf, size_t n, bool write)
     errno = e;
     return r;
 }
+/* PIPE_NOWAIT on an anonymous pipe (pipe.cpp tt_pipe_anon_io): one try, whatever mode the descriptor is in, which Linux
+ * programs may hold too; EAGAIN: nothing there, or no room */
+ssize_t tt_pipe_try_io(int fd, void *buf, size_t n, bool write)
+{
+    for (bool cow_retried = false;;) {
+        iovec v = { buf, n };
+        ssize_t r = write ? pwritev2(fd, &v, 1, -1, RWF_NOWAIT) : preadv2(fd, &v, 1, -1, RWF_NOWAIT);
+        if (r >= 0) return r;
+        if (errno == EINTR) continue;
+        if (errno == EFAULT && !write && !cow_retried) {
+            cow_retried = true;
+            if (tt_vm_cow_materialize(buf, n)) continue;
+        }
+        if (errno != EOPNOTSUPP && errno != EINVAL && errno != ENOSYS) return -1;
+        return sio_nb_rw(fd, buf, n, write);
+    }
+}
 ssize_t tt::SyncIo::read(int fd, void *buf, size_t n, uint8_t *hint)
 {
     bool nowait = !hint || !(__atomic_load_n(hint, __ATOMIC_RELAXED) & NO_NOWAIT);
@@ -2014,7 +2031,7 @@ static void sio_close_wait(tt_object *o)
     if (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & TT_PORT_ELSEWHERE) return;
     if (o->u.file.pipe ? tt_pipe_is_shared(o) : !__atomic_load_n(&o->u.file.locks, __ATOMIC_ACQUIRE)) {
         struct stat st;
-        if (o->u.file.pipe || o->u.file.fd <= 2 || (__atomic_load_n(&o->u.file.waits, __ATOMIC_SEQ_CST) & 3) != 1 /* sync_waits */ || fstat(o->u.file.fd, &st) || !S_ISFIFO(st.st_mode)) return;
+        if (o->u.file.pipe || o->u.file.fd <= 2 || !(__atomic_load_n(&o->u.file.waits, __ATOMIC_SEQ_CST) & 1) /* sync_waits */ || fstat(o->u.file.fd, &st) || !S_ISFIFO(st.st_mode)) return;
     }
     tt_sio_wait_out(o);
 }
