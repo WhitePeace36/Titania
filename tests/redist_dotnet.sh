@@ -133,8 +133,9 @@ if [ $HAVE32 = 1 ] && [ -x build32/titania ]; then
     ck "a 32-bit CLR host loads the 32-bit shim" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, redist_clr.exe$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
     fwd_checks 32-bit
 fi
+# (redist_clr.exe has no manifest: Windows tells it 6.2 as the file version of system files, RUN18 CE b6)
 out=$(runp "$T/t1" ../redist_clr.exe file); rc=$?
-ck "with the framework, loading system32\\mscoree.dll by its path gets the builtin shim" '[ $rc -eq 0 ] && has "^mscoree file 10.0$" && has "^mscoree path loaded$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+ck "with the framework, loading system32\\mscoree.dll by its path gets the builtin shim" '[ $rc -eq 0 ] && has "^mscoree file 6.2$" && has "^mscoree path loaded$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
 }
 missing() { cache
 P=$T/t2; oldp "$P"
@@ -149,7 +150,7 @@ ck "TITANIA_VCREDIST=0: LoadLibrary(mscoree.dll) fails with ERROR_MOD_NOT_FOUND"
 # system32\mscoree.dll is a file with a version (an OS file on Windows; the NGEN step of the framework's package checks it),
 # but never mapped as code: without the framework, loading it by its path fails as the bare name does
 out=$(TITANIA_VCREDIST=0 runp "$P" ../redist_clr.exe file); rc=$?
-ck "system32\\mscoree.dll has a version >= 4 and is not loaded as a native DLL without the framework" '[ $rc -eq 0 ] && has "^mscoree file 10.0$" && has "^mscoree path missing 126$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+ck "system32\\mscoree.dll has a version >= 4 and is not loaded as a native DLL without the framework" '[ $rc -eq 0 ] && has "^mscoree file 6.2$" && has "^mscoree path missing 126$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
 }
 failed_start() { cache
 P=$T/t3; oldp "$P"

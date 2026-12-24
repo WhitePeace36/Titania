@@ -256,8 +256,7 @@ static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
     DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
     DWORD fill_sz = sz == sizeof *v ? sz : base;
     if (!tt_mem_writable(v, fill_sz)) return (NTSTATUS)0xC0000005;
-    static const tt_version3 real = { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD };
-    fill_version(v, fill_sz, base, tt_peb_version_told ? &real : nullptr);
+    fill_version(v, fill_sz, base, nullptr);
     v->dwOSVersionInfoSize = sz;
     return 0;
 }
@@ -281,7 +280,7 @@ static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD types, BYTE co
     for (int i = 0; i < 8; i++) if (types >> i & 1) { m &= ~(7ull << (3 * i)); m |= (ULONGLONG)(cond & 7) << (3 * i); }
     return m | 1ull << 63;
 }
-/* VerifyVersionInfo against what Titania reports: Windows 10.0.19045, no service pack, workstation.
+/* VerifyVersionInfo against the PEB's version (told: the one GetVersionEx tells the program), no service pack, workstation.
  * Major/minor/service pack form one ordered tuple compared with the condition of its most significant
  * named part, as Windows does; build, platform, product type and suite are compared on their own. */
 struct OSVERSIONINFOEXW_ { DWORD size, major, minor, build, platform; WCHAR csd[128]; WORD sp_major, sp_minor, suite; BYTE product, reserved; };
@@ -302,7 +301,7 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
     uint8_t *peb = live_peb();
     const uint64_t have_major = told ? told->major : peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (uint64_t)TT_WIN_MAJOR;
     const uint64_t have_minor = told ? told->minor : peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (uint64_t)TT_WIN_MINOR;
-    const uint64_t have_build = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (uint64_t)TT_WIN_BUILD;
+    const uint64_t have_build = told ? told->build : peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (uint64_t)TT_WIN_BUILD;
     const uint64_t have_platform = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
     const USHORT have_csd = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */) : 0u;
     const uint64_t have_sp_major = (have_csd >> 8) & 0xFFu;
@@ -349,7 +348,6 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
 static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
 {
     if (v && types && !mask) { tt_set_last_error(1150 /* ERROR_OLD_WIN_VERSION */); return FALSE; }
-    /* (the build stays the real one: what Windows compares it with is not recorded) */
     NTSTATUS st = verify_version(v, types, mask, tt_told_version.major ? &tt_told_version : nullptr);
     if (st) {
         tt_set_last_error(st == (NTSTATUS)0xC0000059 ? 1150 /* ERROR_OLD_WIN_VERSION */

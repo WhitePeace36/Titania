@@ -12,7 +12,7 @@
 #include <vector>
 
 /* The real Windows version (RtlGetVersion, KUSER_SHARED_DATA, PEB, the registry, WMI, minidumps; GetVersionEx and msvcrt
- * tell a program without a manifest 6.2.9200: util/told_version.h). Anti-tamper hashes it: change it only deliberately, all at once
+ * tell a program not made for Windows 10 6.2 or 6.3: util/told_version.h). Anti-tamper hashes it: change it only deliberately, all at once
  * (docs/arch/identity.md), never as a side effect of a release. A feature-release bump changes the strings too. */
 #define TT_WIN_MAJOR 10
 #define TT_WIN_MINOR 0

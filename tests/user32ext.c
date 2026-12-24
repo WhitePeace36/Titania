@@ -3288,10 +3288,11 @@ int main(void)
     CHECK(vs > 0);
     vb = malloc(vs);
     CHECK(GetFileVersionInfoW(L"kernel32.dll", 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl) &&
-          ffi->dwFileVersionMS == MAKELONG(2, 6) && ffi->dwProductVersionMS == MAKELONG(0, 10));   /* no manifest: RUN18 CE b6 */
+          ffi->dwFileVersionMS == MAKELONG(0, 10) && ffi->dwProductVersionMS == MAKELONG(0, 10));   /* a bare name: q1440vers no_manifest.kernel32.by_name */
     free(vb);
     {   /* the system32 files of the base DLLs by full path (review 216 L2: answered without reading the 2 MB file), and
-         * one of a header page: the same block as by name */
+         * one of a header page: the same block as by name, but this program without a manifest is told 6.2 as the file version (q1440vers
+         * no_manifest.kernel32.dll.full_path) */
         static const WCHAR *const names[] = { L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll", L"wtsapi32.dll" };
         for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
             WCHAR full[MAX_PATH];
@@ -3300,7 +3301,11 @@ int main(void)
             DWORD h2 = 1, n1 = GetFileVersionInfoSizeW(full, &h2), n2 = GetFileVersionInfoSizeW(names[i], NULL);
             CHECK(n1 > 0 && n1 == n2 && h2 == 0);
             void *b1 = n1 ? malloc(n1) : NULL, *b2 = n2 ? malloc(n2) : NULL;
-            CHECK(b1 && b2 && GetFileVersionInfoW(full, 0, n1, b1) && GetFileVersionInfoW(names[i], 0, n2, b2) && !memcmp(b1, b2, n1));
+            CHECK(b1 && b2 && GetFileVersionInfoW(full, 0, n1, b1) && GetFileVersionInfoW(names[i], 0, n2, b2));
+            VS_FIXEDFILEINFO *f1 = NULL;
+            CHECK(VerQueryValueW(b1, L"\\", (void **)&f1, &fl) && f1 && f1->dwFileVersionMS == MAKELONG(2, 6));
+            if (f1) f1->dwFileVersionMS = MAKELONG(0, 10);
+            CHECK(!memcmp(b1, b2, n1));
             free(b1); free(b2);
         }
     }
@@ -3318,8 +3323,8 @@ int main(void)
             CHECK(vs > 0);
             vb = calloc(1, vs);
             CHECK(GetFileVersionInfoW(sys[i].file, 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl));
-            /* (no manifest: the file version's first half is 6.2, everything else the real one: RUN18 CE b6) */
-            CHECK(ffi->dwFileVersionMS == MAKELONG(2, 6) && HIWORD(ffi->dwFileVersionLS) == ov.dwBuildNumber &&
+            /* (a bare name: the real file version, also without a manifest: q1440vers no_manifest.kernel32.by_name) */
+            CHECK(ffi->dwFileVersionMS == MAKELONG(ov.dwMinorVersion, ov.dwMajorVersion) && HIWORD(ffi->dwFileVersionLS) == ov.dwBuildNumber &&
                   ffi->dwProductVersionMS == MAKELONG(ov.dwMinorVersion, ov.dwMajorVersion) && ffi->dwProductVersionLS == ffi->dwFileVersionLS && ffi->dwFileType == VFT_DLL);
             WCHAR want[64]; swprintf(want, 64, L"%lu.%lu.%lu.%u", (unsigned long)ov.dwMajorVersion, (unsigned long)ov.dwMinorVersion,
                                      (unsigned long)ov.dwBuildNumber, LOWORD(ffi->dwFileVersionLS));

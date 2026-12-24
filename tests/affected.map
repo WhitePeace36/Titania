@@ -10356,6 +10356,6 @@ src/kernel32_sysinfo.cpp          ^(test_told_version_1440|test_p7m_realworld_ma
 src/msvcrt.cpp                    ^test_told_version_1440\b
 src/crt_legacy.cpp                ^(test_told_version_1440|p3_legacy_crt_461)\b
 src/util/told_version.h           ^test_told_version_1440\b
-src/version.cpp                   ^(test_told_version_1440|user32 resources|presentation leak)\b
+src/version.cpp                   ^(test_told_version_1440|user32 resources|presentation leak|redist dotnet48 (programs|missing))\b
 tests/test_told_version_1440.c    ^test_told_version_1440\b
 tests/windows10_manifest.rc       ^(test_told_version_1440|kernelext|wave_906)\b

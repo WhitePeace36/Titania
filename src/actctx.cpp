@@ -2459,10 +2459,9 @@ static bool parse_maxver_id(const std::string &s, uint64_t *out)
     return true;
 }
 
-static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t len, bool *has_compat = nullptr)
+static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t len)
 {
     std::vector<COMPAT_ELEM_> out;
-    if (has_compat) *has_compat = false;
     if (!xml || !len || len > INT32_MAX) return out;
     xmlDocPtr d = xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
     if (!d) return out;
@@ -2470,7 +2469,6 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
     for (xmlNode *c = root ? root->children : nullptr; c && out.size() < 4096; c = c->next) {
         if (c->type != XML_ELEMENT_NODE || strcmp((const char *)c->name, "compatibility")) continue;
         if (c->ns && c->ns->href && strcmp((const char *)c->ns->href, "urn:schemas-microsoft-com:compatibility.v1")) continue;
-        if (has_compat) *has_compat = true;
         for (xmlNode *app = c->children; app && out.size() < 4096; app = app->next) {
             if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application")) continue;
             for (xmlNode *e = app->children; e && out.size() < 4096; e = e->next) {
@@ -2500,10 +2498,8 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
 }
 
 tt_version3 tt_told_version;
-bool tt_peb_version_told;
-/* The version the program is told. No manifest: 6.2.9200, the PEB keeps the real one (recorded, wave_1372 and presentation), but
- * not for a file made for Windows 8.1 or later by its PE header (Titania's own programs say 10.0). A <compatibility> section:
- * from it and the header into the PEB. A manifest without one: the real version (what Windows does there is not recorded). */
+/* The version the program is told (recorded: q1440vers, run21): the highest one its manifest names, older ones and unknown ones
+ * are 6.2.9200; without any name the PE header's OS version counts the same way. The PEB keeps the real version. */
 void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
 {
     if (!tt_peb) return;
@@ -2511,43 +2507,23 @@ void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
     with_sxs_sets(nullptr, true, [](const sxs_set *, const sxs_set *) { return true; });
     size_t len = 0;
     const char *xml = default_manifest(&len);
-    if (!xml || !len) {
-        if (pe_major > 6 || (pe_major == 6 && pe_minor >= 3)) return;
-        tt_told_version = { 6, 2, 9200 };
-        extern void tt_crt_told_version(unsigned major, unsigned minor, unsigned build);   /* msvcrt.cpp */
-        tt_crt_told_version(6, 2, 9200);
-        return;
-    }
-    bool has_compat = false;
-    std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(xml, len, &has_compat);
-    if (!has_compat) return;
     static const GUID g_win81 = { 0x1f676c76u, 0x80e1, 0x4239, { 0x95, 0xbb, 0x83, 0xd0, 0xf6, 0xd0, 0xda, 0x78 } };
     static const GUID g_win10 = { 0x8e0f7a12u, 0xbfb3, 0x4fe8, { 0xb9, 0xa5, 0x48, 0xfd, 0x50, 0xa1, 0x5a, 0x9a } };
     bool any_os = false, has_81 = false, has_10 = false;
-    for (const auto &e : elems) {
+    for (const COMPAT_ELEM_ &e : manifest_compat_elems(xml, len)) {
         if (e.Type != 1) continue;
         any_os = true;
         if (!memcmp(&e.Id, &g_win10, sizeof(GUID))) has_10 = true;
         else if (!memcmp(&e.Id, &g_win81, sizeof(GUID))) has_81 = true;
     }
-    ULONG maj = 6, min = 2;
-    USHORT bld = 9200;
-    if (any_os) {
-        if (has_10) { maj = 10; min = 0; bld = *(USHORT *)(tt_peb + PEB_OSBuildNumber); }
-        else if (has_81) { maj = 6; min = 3; bld = 9600; }
-    } else {
-        if (pe_major >= 10) { maj = 10; min = 0; bld = *(USHORT *)(tt_peb + PEB_OSBuildNumber); }
-        else if (pe_major > 6 || (pe_major == 6 && pe_minor >= 3)) { maj = 6; min = 3; bld = 9600; }
+    if (!any_os) {
+        has_10 = pe_major >= 10;
+        has_81 = pe_major > 6 || (pe_major == 6 && pe_minor >= 3);
     }
-    tt_peb_version_told = maj != 10;
-    *(ULONG *)(tt_peb + PEB_OSMajorVersion) = maj;
-    *(ULONG *)(tt_peb + PEB_OSMinorVersion) = min;
-    *(USHORT *)(tt_peb + PEB_OSBuildNumber) = bld;
-#if !TT_64
-    tt_peb64_store_u32(PEB64_OSMajorVersion, maj);
-    tt_peb64_store_u32(PEB64_OSMinorVersion, min);
-    tt_peb64_store_u16(PEB64_OSBuildNumber, bld);
-#endif
+    if (has_10) return;
+    tt_told_version = has_81 ? tt_version3{ 6, 3, 9600 } : tt_version3{ 6, 2, 9200 };
+    extern void tt_crt_told_version(unsigned major, unsigned minor, unsigned build);   /* msvcrt.cpp */
+    tt_crt_told_version(tt_told_version.major, tt_told_version.minor, tt_told_version.build);
 }
 
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)

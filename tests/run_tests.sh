@@ -4631,6 +4631,7 @@ run "test_loaded_modules_1440 trace (a line for NtOpenProcess and each version q
     echo "LOADED MODULES TRACE CHECKED"'
 run "test_told_version_1440 (a program without a manifest is told Windows 6.2.9200 and 6.2 file versions of system DLLs, ntdll and the PEB say 10.0, as recorded on Windows)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version_1440.exe
 run "test_told_version_1440 manifest (the same program with a manifest for Windows 10: 10.0.26100)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version10_1440.exe 10
+run "test_told_version_1440 cases (copies with other manifests and OS versions in the PE header, as recorded on Windows: 6.2.9200, 6.3.9600 or 10.0.26100; copies of system files and an active context change nothing)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version_1440.exe cases
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

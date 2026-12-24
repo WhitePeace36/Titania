@@ -196,10 +196,14 @@ static int run_child_mode(const char *mode)
         if (!read_mem64(rvm64, GetCurrentProcess(), peb64 + 0x118, &maj64, 4)) return 30;
         if (!read_mem64(rvm64, GetCurrentProcess(), peb64 + 0x11C, &min64, 4)) return 31;
         if (!read_mem64(rvm64, GetCurrentProcess(), peb64 + 0x120, &bld64, 2)) return 32;
-        if (maj64 != 6 || min64 != 3 || bld64 != 9600) {
+        /* the manifest changes what GetVersionEx tells, not the PEB (recorded: q1440vers m.win81.PEB, m.win81.GetVersionExW) */
+        if (maj64 != 10 || min64 != 0 || bld64 != 26100 || *(const uint32_t *)(peb32 + 0x0A4) != 10 ||
+            *(const uint32_t *)(peb32 + 0x0A8) != 0 || *(const uint16_t *)(peb32 + 0x0AC) != 26100) {
             fprintf(stderr, "child-manifest mismatch: os=%u.%u.%u\n", maj64, min64, bld64);
             return 35;
         }
+        OSVERSIONINFOW told = { sizeof told, 0, 0, 0, 0, { 0 } };
+        if (!GetVersionExW(&told) || told.dwMajorVersion != 6 || told.dwMinorVersion != 3 || told.dwBuildNumber != 9600) return 36;
         return 0;
     }
     if (!strcmp(mode, "--check-env")) {
@@ -594,7 +598,7 @@ static void test_wow64_peb64_teb64(void)
     CHK(spawn_self("--child-session0", 0, "TITANIA_SERVICE", "peb64test", NULL) == 0, "child-session0");
     CHK(spawn_self("--child-shutdown", 0, NULL, NULL, NULL) == 0, "child-shutdown");
 
-    /* Manifest child: Win8.1 compat OS version (6.3.9600) + UTF-8 activeCodePage (65001) */
+    /* Manifest child: Win8.1 compat OS version (6.3.9600 told, 10.0 in the PEB) + UTF-8 activeCodePage (65001) */
     {
         char self_exe[MAX_PATH], tdir[MAX_PATH], tmp_exe[MAX_PATH], tmp_man[MAX_PATH], mcmd[MAX_PATH + 64];
         GetModuleFileNameA(NULL, self_exe, sizeof(self_exe));

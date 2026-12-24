@@ -259,12 +259,9 @@ std::vector<uint8_t> synth(const std::string &file)
     return o;
 }
 
-/* the version block of a file, or false with the error set; *windows: it is one of Windows' own files */
-bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true, bool *windows = nullptr)
+/* the version block of a file, or false with the error set */
+bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
 {
-    bool own;
-    if (!windows) windows = &own;
-    *windows = false;
     if (!file || !*file) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return false; }
     tt::U8 name(file);
     std::string n = name.c_str();
@@ -307,13 +304,7 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true,
                 ok = true;
             }
             if (fl) fl(hm);
-            if (ok) {
-                char *lu = tt_win_to_unix(n.c_str());
-                *windows = lu && tt_loader::in_system_dir(lu);
-                free(lu);
-                tt_set_last_error(0);
-                return true;
-            }
+            if (ok) { tt_set_last_error(0); return true; }
         }
     }
 #endif
@@ -321,10 +312,9 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true,
     char *u = tt_win_to_unix(n.c_str());
     /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
      * the synthesised block without reading it */
-    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); *windows = true; out = synth(base); tt_set_last_error(0); return true; }
+    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); tt_set_last_error(0); return true; }
     bool have_file = false, no_type = false;
     bool have_res = u && read_version_resource(u, out, &have_file, &no_type);
-    *windows = u && tt_loader::in_system_dir(u);
     free(u);
     if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
         typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
@@ -332,7 +322,6 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true,
         if (((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(nullptr, file, nullptr, 1024, full, nullptr)) {
             tt::U8 fu(full); char *uu = tt_win_to_unix(fu.c_str());
             have_res = uu && read_version_resource(uu, out, &have_file, &no_type);
-            *windows = uu && tt_loader::in_system_dir(uu);
             free(uu);
         }
     }
@@ -340,7 +329,7 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true,
     /* a game's amd_ags DLL the builtin stands in for (src/amd_ags.cpp) is the game's file: without a version
      * resource (AGS 4.0.3, 6.0) it has none, as on Windows (bug: it got Titania's synthesised block) */
     bool ags_file = have_file && (stem == "amd_ags_x64" || stem == "amd_ags_x86");
-    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { *windows = true; out = synth(base); tt_set_last_error(0); return true; }
+    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { out = synth(base); tt_set_last_error(0); return true; }
     tt_set_last_error(!have_file ? 2 : no_type ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
     return false;
 }
@@ -572,7 +561,7 @@ static DWORD version_info_size(LPCWSTR file, DWORD *handle)
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle) { return TT_TRACED(version_info_size, trace_version_size, file, handle); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
-/* 10.0 as the file version becomes the told one; build, product version and strings stay (RUN18 CE b6, RUN16) */
+/* 10.0 as the file version becomes the told one; build, product version and strings stay (RUN18 CE b6, RUN16, q1440vers) */
 static void told_file_version(std::vector<uint8_t> &b, const tt_version3 *told)
 {
     const uint8_t *val = nullptr;
@@ -587,6 +576,18 @@ static void told_file_version(std::vector<uint8_t> &b, const tt_version3 *told)
     ms = told->major << 16 | told->minor;
     memcpy(&b[at], &ms, sizeof ms);
 }
+/* a full path to one of Windows' own files: a bare name and a copy in another folder tell the real version (recorded: q1440vers) */
+static bool file_of_windows(LPCWSTR file)
+{
+    tt::U8 name(file);
+    const char *colon = strchr(name.c_str(), ':');
+    if (!colon || (colon[1] != '\\' && colon[1] != '/')) return false;
+    char *u = tt_win_to_unix(name.c_str());
+    const std::string win = std::string(tt_prefix) + "/drive_c/windows/";   /* explorer.exe, regedit.exe, ... */
+    const bool yes = u && (tt_loader::in_system_dir(u) || (!strncasecmp(u, win.c_str(), win.size()) && !strchr(u + win.size(), '/')));
+    free(u);
+    return yes;
+}
 static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *told)
 {
     if (n < 92 /* sizeof(VERHEAD) */ || !data) {
@@ -594,9 +595,8 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *t
         return FALSE;
     }
     std::vector<uint8_t> b;
-    bool windows;
-    if (!block_of(file, b, true, &windows)) return FALSE;
-    if (told && windows) told_file_version(b, told);
+    if (!block_of(file, b)) return FALSE;
+    if (told && file_of_windows(file)) told_file_version(b, told);
     memset(data, 0, n);
     size_t raw = version_raw_len(b);
     size_t copied = std::min<size_t>(n, std::min(b.size(), raw));
