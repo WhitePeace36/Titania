@@ -615,6 +615,64 @@ static void snd_rest_start(const snd_rest &r)
     }
     free(r.buf); close(r.fd);
 }
+extern int tt_ws2_un_err_map(const sockaddr_storage &ss, int e, bool is_bind);   /* ws2_32.cpp */
+extern void tt_ws2_notify_closed(tt_sock *s, sock_notify *n);   /* ws2_32_ext.cpp */
+
+/* NETST-1: lazy per-socket SO_PEEK_OFF = 0 state for UDP FIONREAD (1-syscall fast path on empty and 1-pkt loops) */
+struct udp_peek_ent { bool dirty, maybe_empty; size_t single_len; };
+static pthread_mutex_t udp_peek_m = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const tt_sock *, udp_peek_ent> udp_peek_map;
+int tt_ws2_udp_peek_socks = 0;
+
+bool tt_ws2_udp_peek_tracked(const tt_sock *s)
+{
+    tt::ScopedLock pl(udp_peek_m);
+    return udp_peek_map.find(s) != udp_peek_map.end();
+}
+void tt_ws2_udp_peek_before_msgpeek(tt_sock *s, int fd)
+{
+    bool tracked = false;
+    {
+        tt::ScopedLock pl(udp_peek_m);
+        auto it = udp_peek_map.find(s);
+        if (it != udp_peek_map.end()) {
+            tracked = true;
+            it->second.dirty = true;
+            it->second.maybe_empty = true;
+            it->second.single_len = 0;
+        }
+    }
+    if (tracked && fd >= 0) {
+        int off = -1;
+        setsockopt(fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
+    }
+}
+void tt_ws2_udp_peek_after_recv(tt_sock *s, ssize_t n, bool trunc)
+{
+    tt::ScopedLock pl(udp_peek_m);
+    auto it = udp_peek_map.find(s);
+    if (it == udp_peek_map.end()) return;
+    if (it->second.dirty && !trunc && n > 0 && it->second.single_len == (size_t)n) {
+        it->second.dirty = false;
+        it->second.single_len = 0;
+    } else if (it->second.dirty) {
+        it->second.single_len = 0;
+    }
+}
+void tt_ws2_udp_peek_drop(tt_sock *s, int fd, bool reset_opt)
+{
+    if (!__atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE)) return;
+    bool erased = false;
+    {
+        tt::ScopedLock pl(udp_peek_m);
+        if (udp_peek_map.erase(s)) { __atomic_sub_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE); erased = true; }
+    }
+    if (erased && reset_opt && fd >= 0) {
+        int off = -1;
+        setsockopt(fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
+    }
+}
+
 /* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
 static void sock_teardown(tt_object *o)
 {
@@ -657,6 +715,7 @@ static void sock_teardown(tt_object *o)
     }
     tt_object *ev = ev_bind_set_locked(s, nullptr); __atomic_store_n(&s->mask, (LONG)0, __ATOMIC_RELAXED); s->hwnd = nullptr;
     sock_notify *nr = notify_take_locked(s, fd);
+    tt_ws2_udp_peek_drop(s, fd, false);
     /* nothing in flight (fd -1 is published): this thread owns the fd and closes it after unlocking,
      * the only close a linger may block (a blocking socket's closesocket, as on Windows) */
     bool own = !__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST), may_block = !s->nonblock;
@@ -720,7 +779,7 @@ static void sock_teardown(tt_object *o)
         tt_object_release(acc_ls);
     }
     afd_finish(pc);
-    if (nr) notify_removed(s, nr);   /* the closed socket's registration ends with SOCK_NOTIFY_EVENT_REMOVE */
+    if (nr) tt_ws2_notify_closed(s, nr);   /* Win11 26100 (sweep382): closesocket queues nothing and wakes nobody */
     if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
     wait_reactor_finishing();
     if (own) close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
@@ -807,8 +866,11 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     un_host uh;
     if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
-    /* 255.255.255.255 is no local address (Win11 26100; Linux binds to it); a bound socket: WSAEINVAL first */
-    if (ss.ss_family == AF_INET && ((sockaddr_in *)&ss)->sin_addr.s_addr == INADDR_BROADCAST && unbound(r.s, r.fd)) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
+    /* 255.255.255.255, 127.255.255.255 and multicast (224.0.0.0/4) are no local addresses (Win11 26100 sweep114); a bound socket: WSAEINVAL first */
+    if (ss.ss_family == AF_INET && unbound(r.s, r.fd)) {
+        uint32_t ha = ntohl(((sockaddr_in *)&ss)->sin_addr.s_addr);
+        if (ha == 0xFFFFFFFFu || ha == 0x7FFFFFFFu || IN_MULTICAST(ha)) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
+    }
     if (ss.ss_family == AF_INET6) {
         auto *a6 = (sockaddr_in6 *)&ss;
         if (a6->sin6_scope_id && !IN6_IS_ADDR_LINKLOCAL(&a6->sin6_addr) && a6->sin6_addr.s6_addr[0] != 0xFF) {
@@ -945,6 +1007,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
         }
         if (e) {
             if (is_ip_bind) excl_bind_remove(r.s);
+            if (ss.ss_family == AF_UNIX) e = tt_ws2_un_err_map(ss, e, true);
             errno = e;
             return fail();
         }
@@ -1198,7 +1261,13 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING && connectex_pending(r.s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* (a second connect() is WSAEALREADY) */
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     un_host uh;
-    if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
+    if (ss.ss_family == AF_UNIX) {
+        const auto *ua = (const sockaddr_un *)&ss;
+        if (n <= (socklen_t)offsetof(sockaddr_un, sun_path) || (!ua->sun_path[0] && (n <= (socklen_t)offsetof(sockaddr_un, sun_path) + 1 || !ua->sun_path[1]))) {
+            set_wsa(WSAEINVAL); return SOCKET_ERROR;
+        }
+        if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
+    }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
         __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0; r.s->err_told = ss.ss_family == AF_UNIX || !r.s->nonblock;   /* (Win11 26100 sweep162 connect.refused, sweep279 soerror.blocking_connect.*: also with an AFD poll waiting) */
@@ -1216,6 +1285,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     }
     if (errno != EINPROGRESS) {
         int e = errno;
+        if (ss.ss_family == AF_UNIX) e = tt_ws2_un_err_map(ss, e, false);
         if (e == EISCONN) complete_connecting(r.s);
         else if (e != EALREADY && r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
             pthread_mutex_lock(&r.s->m);
@@ -1961,10 +2031,19 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         ip_mreqn m = {}; ip_iface((uint32_t)v, &m);
         return sso(s, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m);
     }
-    case 12: case 13: {   /* ip_mreq { multiaddr, interface } */
+    case 12: case 13: {   /* ip_mreq { multiaddr, interface } (Win11 26100 sweep114) */
         if (len < 8) return fault();
-        ip_mreqn m = {}; memcpy(&m.imr_multiaddr, val, 4); uint32_t ifa; memcpy(&ifa, val + 4, 4); ip_iface(ifa, &m);
-        return sso(s, IPPROTO_IP, ho, &m, sizeof m);
+        ip_mreqn m = {}; memcpy(&m.imr_multiaddr, val, 4); uint32_t ifa; memcpy(&ifa, val + 4, 4);
+        if (!IN_MULTICAST(ntohl(m.imr_multiaddr.s_addr))) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
+        if (ifa == INADDR_BROADCAST) ifa = 0;   /* Win11: 255.255.255.255 selects default interface */
+        ip_iface(ifa, &m);
+        if (setsockopt(s, IPPROTO_IP, ho, &m, sizeof m)) {
+            int e = errno;
+            if (e == ENODEV || e == EINVAL) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
+            if (opt == 12 && e == EADDRINUSE) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+            errno = e; return fail();
+        }
+        return 0;
     }
     case 15: case 16: case 17: case 18: {   /* Windows' ip_mreq_source is { multiaddr, sourceaddr, interface }; Linux swaps the last two */
         if (len < 12) return fault();
@@ -2229,14 +2308,109 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
             urg_at_zero = r.s->oob_urg_in_skb && r.s->oob_urg_pos == 0;
         }
         if (r.s->type == SOCK_DGRAM) {   /* one call also when nothing waits: games ask every frame */
-            ssize_t k;
-            while ((k = recv(r.fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)) < 0 && errno != EAGAIN) {
-                if (errno == EINTR) continue;
-                if (!is_udp(r.s)) return fail();
-                int e = errno;   /* looking took the socket's error: a reset waits for the next receive */
-                udp_note(r.s, udp_errq_take(r.fd, e).cls | (e == ECONNREFUSED ? UE_RESET : 0));
+            tt::ScopedLock lk(r.s->m);
+            if (!is_udp(r.s) || __atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE)) {
+                ssize_t k;
+                while ((k = recv(r.fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)) < 0 && errno != EAGAIN) {
+                    if (errno == EINTR) continue;
+                    if (!is_udp(r.s)) return fail();
+                    int e = errno;
+                    udp_note(r.s, udp_errq_take(r.fd, e).cls | (e == ECONNREFUSED ? UE_RESET : 0));
+                }
+                n = k < 0 ? 0 : k ? (int)k : 1;
+            } else {
+                bool tracked = false, dirty = false, maybe_empty = false, saw_empty = false;
+                if (__atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE)) {
+                    tt::ScopedLock pl(udp_peek_m);
+                    auto it = udp_peek_map.find(r.s);
+                    if (it != udp_peek_map.end()) {
+                        tracked = true; dirty = it->second.dirty; maybe_empty = it->second.maybe_empty;
+                    }
+                }
+                if (!tracked) {
+                    ssize_t k;
+                    while ((k = recv(r.fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)) < 0 && errno != EAGAIN) {
+                        if (errno == EINTR) continue;
+                        int e = errno;   /* looking took the socket's error: a reset waits for the next receive */
+                        udp_note(r.s, udp_errq_take(r.fd, e).cls | (e == ECONNREFUSED ? UE_RESET : 0));
+                    }
+                    if (k < 0) {
+                        n = 0;
+                    } else {
+                        saw_empty = (k == 0);
+                        int zero = 0;
+                        if (!setsockopt(r.fd, SOL_SOCKET, SO_PEEK_OFF, &zero, sizeof zero)) {
+                            {
+                                tt::ScopedLock pl(udp_peek_m);
+                                if (udp_peek_map.emplace(r.s, udp_peek_ent{ false, saw_empty, 0 }).second)
+                                    __atomic_add_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE);
+                            }
+                            tracked = true;
+                            dirty = false;
+                            maybe_empty = saw_empty;
+                        } else {
+                            n = k ? (int)k : 1;
+                        }
+                    }
+                }
+                if (tracked) {
+                    if (dirty) {
+                        int zero = 0;
+                        setsockopt(r.fd, SOL_SOCKET, SO_PEEK_OFF, &zero, sizeof zero);
+                    }
+                    mmsghdr v[64];
+                    int sum = 0, pkts = 0;
+                    for (int round = 0; round < 64; round++) {
+                        memset(v, 0, sizeof v);
+                        int got;
+                        while ((got = recvmmsg(r.fd, v, 64, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, nullptr)) < 0 && errno != EAGAIN) {
+                            if (errno == EINTR) continue;
+                            int e = errno;
+                            udp_note(r.s, udp_errq_take(r.fd, e).cls | (e == ECONNREFUSED ? UE_RESET : 0));
+                        }
+                        if (got <= 0) break;
+                        pkts += got;
+                        for (int i = 0; i < got; i++) {
+                            if (v[i].msg_len == 0) saw_empty = true;
+                            if (sum > INT_MAX - (int)v[i].msg_len) { sum = INT_MAX; break; }
+                            sum += (int)v[i].msg_len;
+                        }
+                        if (got < 64 || sum == INT_MAX) break;
+                    }
+                    bool next_dirty = (pkts > 1) || (pkts == 1 && sum > 0);
+                    bool next_maybe_empty = maybe_empty || saw_empty;
+                    if (pkts > 0) {
+                        n = sum ? sum : 1;
+                    } else if (saw_empty) {
+                        /* Linux SO_PEEK_OFF=0 skips an already-peeked 0-byte skb (skb->peeked);
+                         * !tracked recv(MSG_PEEK) above already confirmed a 0-byte datagram waits. */
+                        n = 1;
+                    } else if (maybe_empty) {
+                        int off = -1;
+                        setsockopt(r.fd, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
+                        ssize_t k;
+                        while ((k = recv(r.fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)) < 0 && errno != EAGAIN) {
+                            if (errno == EINTR) continue;
+                            int e = errno;
+                            udp_note(r.s, udp_errq_take(r.fd, e).cls | (e == ECONNREFUSED ? UE_RESET : 0));
+                        }
+                        next_dirty = true;
+                        next_maybe_empty = (k == 0);
+                        n = k < 0 ? 0 : (k ? (int)k : 1);
+                    } else {
+                        n = 0;
+                    }
+                    {
+                        tt::ScopedLock pl(udp_peek_m);
+                        auto it = udp_peek_map.find(r.s);
+                        if (it != udp_peek_map.end()) {
+                            it->second.dirty = next_dirty;
+                            it->second.maybe_empty = next_maybe_empty;
+                            it->second.single_len = (pkts == 1 && sum > 0 && !next_maybe_empty) ? (size_t)sum : 0;
+                        }
+                    }
+                }
             }
-            n = k < 0 ? 0 : k ? (int)k : 1;   /* an empty datagram counts as 1: a loop that reads while there is something would never read past it */
         } else if (ioctl(r.fd, FIONREAD, &n)) return fail();
         if (n == 0 && urg_at_zero) {
             /* Linux SIOCINQ returns urg_seq - copied_seq (= 0) while TCP_URG_READ sits at offset 0

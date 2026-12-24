@@ -255,7 +255,8 @@ static void part_fionread(void)
     CHECK(avail(u) == 0, "nothing sent yet");
     CHECK(sendto(t, "", 0, 0, (struct sockaddr *)&a, sizeof a) == 0 && sendto(t, "xyz", 3, 0, (struct sockaddr *)&a, sizeof a) == 3, "sendto");
     CHECK(poll_now(u, 1000, POLLRDNORM) == POLLRDNORM, "no datagram");
-    CHECK(avail(u) == 1, "an empty datagram waits: %lu", avail(u));
+    /* Win11 26100 (sweep279 SOCK-Q1): FIONREAD sums queued UDP datagrams: [0, 3] -> 3 (lone [0] -> 1 below) */
+    CHECK(avail(u) == 3, "empty + 3-byte datagrams wait: %lu", avail(u));
     while (reads < 5 && avail(u)) { int n = recv(u, b, sizeof b, 0); CHECK(n >= 0, "recv"); reads++; bytes += n; }
     CHECK(reads == 2 && bytes == 3, "%d datagrams, %d bytes", reads, bytes);
     CHECK(avail(u) == 0, "all read");

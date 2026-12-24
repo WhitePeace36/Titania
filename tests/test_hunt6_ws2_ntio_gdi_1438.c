@@ -256,10 +256,19 @@ static void test_process_socket_notifications(void)
     reg.completion_key = (void *)(uintptr_t)0x1234;
     reg.event_filter = 0x01 /* IN */ | 0x02 /* OUT */;
     reg.operation = 0x01 /* ENABLE */;
-    reg.trigger_flags = 0x01 /* ONESHOT */;
+    reg.trigger_flags = 0x01 /* ONESHOT */ | 0x04 /* LEVEL */;   /* Win11 26100 (RUN24 GT.7, sweep382): ONESHOT alone is WSAEINVAL */
 
     OVERLAPPED_ENTRY ents[4];
     UINT32 got = 0;
+#ifndef _WIN64
+    /* Win11 26100 WoW64 (RUN24 GT.5, sweep373/382): every ENABLE returns registrationResult 10022; REMOVE queues 0x80 */
+    DWORD st = psn(iocp, 1, &reg, 0, 0, NULL, NULL);
+    CHECK(st == 0 && reg.registration_result == WSAEINVAL, "PSN x86 ENABLE st=%lu res=%lu", (unsigned long)st, (unsigned long)reg.registration_result);
+    reg.operation = 0x04 /* REMOVE */;
+    st = psn(iocp, 1, &reg, 1000, 4, ents, &got);
+    CHECK(st == 0 && reg.registration_result == 0 && got == 1 && (ents[0].dwNumberOfBytesTransferred & 0x80),
+          "PSN x86 REMOVE st=%lu res=%lu got=%u ev=%#lx", (unsigned long)st, (unsigned long)reg.registration_result, got, got ? (unsigned long)ents[0].dwNumberOfBytesTransferred : 0ul);
+#else
     DWORD st = psn(iocp, 1, &reg, 1000, 4, ents, &got);
     CHECK(st == 0 && reg.registration_result == 0 && got >= 1 && (ents[0].dwNumberOfBytesTransferred & 0x02),
           "PSN initial OUT st=%lu res=%lu got=%u ev=%#lx",
@@ -276,7 +285,7 @@ static void test_process_socket_notifications(void)
         CHECK(send(as, &tx, 1, 0) == 1, "PSN send round %d", round);
         reg.event_filter = 0x01 /* IN */;
         reg.operation = 0x01 /* ENABLE */;
-        reg.trigger_flags = 0x01 /* ONESHOT */;
+        reg.trigger_flags = 0x01 /* ONESHOT */ | 0x04 /* LEVEL */;
         got = 0;
         st = psn(iocp, 1, &reg, 1000, 4, ents, &got);
         CHECK(st == 0 && reg.registration_result == 0 && got == 1 && (ents[0].dwNumberOfBytesTransferred & 0x01),
@@ -287,7 +296,7 @@ static void test_process_socket_notifications(void)
     }
 
     /* ENABLE then DISABLE before sending: must not notify until re-enabled */
-    reg.event_filter = 0x01; reg.operation = 0x01; reg.trigger_flags = 0x01;
+    reg.event_filter = 0x01; reg.operation = 0x01; reg.trigger_flags = 0x01 | 0x04;
     CHECK(psn(iocp, 1, &reg, 0, 0, NULL, NULL) == 0 && reg.registration_result == 0, "PSN pre-disable enable");
     reg.operation = 0x02 /* DISABLE */;
     CHECK(psn(iocp, 1, &reg, 0, 0, NULL, NULL) == 0 && reg.registration_result == 0, "PSN disable");
@@ -298,7 +307,7 @@ static void test_process_socket_notifications(void)
     CHECK(st == WAIT_TIMEOUT && got == 0, "PSN disabled stayed quiet st=%lu got=%u", (unsigned long)st, got);
 
     /* Re-enable picks up queued byte */
-    reg.operation = 0x01; reg.event_filter = 0x01; reg.trigger_flags = 0x01;
+    reg.operation = 0x01; reg.event_filter = 0x01; reg.trigger_flags = 0x01 | 0x04;
     got = 0;
     st = psn(iocp, 1, &reg, 1000, 4, ents, &got);
     CHECK(st == 0 && got == 1 && (ents[0].dwNumberOfBytesTransferred & 0x01), "PSN re-enable after disable");
@@ -311,6 +320,7 @@ static void test_process_socket_notifications(void)
     st = psn(iocp, 1, &reg, 1000, 4, ents, &got);
     CHECK(st == 0 && reg.registration_result == 0 && got == 1 && (ents[0].dwNumberOfBytesTransferred & 0x80),
           "PSN remove st=%lu got=%u ev=%#lx", (unsigned long)st, got, got ? (unsigned long)ents[0].dwNumberOfBytesTransferred : 0ul);
+#endif
 
     CloseHandle(iocp);
     closesocket(cs);
