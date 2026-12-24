@@ -2046,6 +2046,11 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     } else if (!buf) {
         return ST_ACCESS_VIOLATION;
     }
+    ULONG nl = 0;
+    if (cls == 10 || cls == 65 || cls == 11 || cls == 72) {   /* the length of the new name is looked at first and leaves io alone (RUN18 CU 1) */
+        memcpy(&nl, (const uint8_t *)buf + 2 * sizeof(void *), 4);
+        if (!nl || (nl & 1u) || nl > len - (2 * sizeof(void *) + 4)) return ST_INVALID_PARAMETER;
+    }
     if (cls == 30) {   /* FileCompletionInformation { port, key }: what CreateIoCompletionPort does. Only a success writes io */
         struct { HANDLE port; ULONG_PTR key; } ci;
         memcpy(&ci, buf, sizeof ci);
@@ -2221,19 +2226,15 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     case 10: case 65: case 11: case 72: {                                                                                      /* FileRename/LinkInformation(Ex) */
         const size_t P = sizeof(void *);   /* FILE_RENAME_INFORMATION: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
         const size_t hdr = 2 * P + 4;
-        if (len < hdr) return io->Status = ST_INFO_LENGTH_MISMATCH;
         if (o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) return io->Status = ST_INVALID_PARAMETER;
-        ULONG flags = 0, nl = 0;
+        ULONG flags = 0;
         if (cls == 65 || cls == 72) memcpy(&flags, b, 4);
         else flags = b[0] ? 1u : 0u;
-        memcpy(&nl, b + 2 * P, 4);
-        if ((size_t)nl > (size_t)len - hdr) return io->Status = ST_INFO_LENGTH_MISMATCH;
-        if (!nl || (nl & 1u)) return io->Status = ST_INVALID_PARAMETER;
         extern bool tt_handle_name(tt_object *o, std::string *out);   /* share.cpp: a link the handle came through moves, not its target */
         std::string src;
         if (!tt_handle_name(o.get(), &src)) return io->Status = o->u.file.link ? (NTSTATUS_)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : ST_INVALID_PARAMETER;
         std::u16string n(nl / 2, u'\0');
-        if (nl) memcpy(n.data(), b + hdr, nl);
+        memcpy(n.data(), b + hdr, nl);
         if (n.find(u'\0') != std::u16string::npos) return io->Status = ST_OBJECT_NAME_INVALID;   /* sweep194 rename.* (bug: "there<NUL>ev" replaced the file "there") */
         HANDLE root = NULL; memcpy(&root, b + P, sizeof root);
         const bool link = cls == 11 || cls == 72;   /* FileLinkInformation(Ex): another name, the handle stays where it is */

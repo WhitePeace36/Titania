@@ -274,8 +274,8 @@ static void test_rename_overflow(void)
         ren.FileNameLength = bad_lens[i];
         NTSTATUS s1 = pNtSetInformationFile(f, &io, &ren, sizeof ren, 10 /* FileRenameInformation */);
         NTSTATUS s2 = pNtSetInformationFile(f, &io, &ren, sizeof ren, 65 /* FileRenameInformationEx */);
-        CHECK(s1 == ST_INFO_LENGTH_MISMATCH, "cls=10 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s1);
-        CHECK(s2 == ST_INFO_LENGTH_MISMATCH, "cls=65 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s2);
+        CHECK(s1 == ST_INVALID_PARAMETER, "cls=10 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s1);
+        CHECK(s2 == ST_INVALID_PARAMETER, "cls=65 nl=%#lx got %#lx", (unsigned long)bad_lens[i], (unsigned long)s2);
     }
     /* Odd byte length -> STATUS_INVALID_PARAMETER */
     ren.FileNameLength = 3;
