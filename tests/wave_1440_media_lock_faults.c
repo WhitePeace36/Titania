@@ -1454,14 +1454,15 @@ static void part_queue_timer(void)
     CloseHandle(ev);
 }
 /* (mingw-w64 leaves CALLBACK out of MFPERIODICCALLBACK) */
-static void CALLBACK periodic(IUnknown *p) { (void)p; InterlockedIncrement(&g_cb.calls); }
+static HANDLE g_ticked;
+static void CALLBACK periodic(IUnknown *p) { (void)p; InterlockedIncrement(&g_cb.calls); SetEvent(g_ticked); }
 static void part_queue_periodic(void)
 {
     g_cb.calls = 0;
+    g_ticked = CreateEventW(NULL, FALSE, FALSE, NULL);
     RAISES(MFAddPeriodicCallback((MFPERIODICCALLBACK)(void *)periodic, NULL, BAD(DWORD)));
     THROUGH(timer_ok, NULL);
-    Sleep(30);
-    CHECK(g_cb.calls, "a periodic callback whose call raised does not run");   /* L700 */
+    CHECK(WaitForSingleObject(g_ticked, 10000) == WAIT_OBJECT_0 && g_cb.calls, "a periodic callback whose call raised does not run");   /* L700 */
 }
 
 /* a call that raises keeps nothing: the item, its result, the context of a periodic callback */
