@@ -8109,7 +8109,7 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
     if (event) {
         tt::Ref ev_ref;
         if (NTSTATUS_ est = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return est;
-    }
+    } else if (apc && !count && (filter & 0x10000000u)) return ST_INVALID_PARAMETER;   /* (q1440.notify.agnostic.apc; with an event: not recorded) */
     HANDLE sub = NULL;   /* a second key that completes the same call */
     if (count) if (NTSTATUS_ st = nt_open_key_ex_impl(&sub, 0x10 /* KEY_NOTIFY */, subs, 0, false, true)) return st;
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);   /* registry.cpp */

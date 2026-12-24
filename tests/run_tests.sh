@@ -4983,6 +4983,10 @@ run "test_xaudio_engine_1440 (XAudio2 pass by pass: an operation set committed i
 if have_av; then
     run "test_xaudio_engine_1440 broken (xWMA and XMA2 buffers that cannot be decoded, looped for ever or submitted again and again: the engine goes on)" "TEST_XAUDIO_ENGINE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=480 ../titania test_xaudio_engine_1440.exe broken
 else skip "test_xaudio_engine_1440 broken" "no FFmpeg for this runtime"; fi
+run "test_thread_end_1440 fls (LIFE-2: FlsFree waits for the callback that still runs in an ending thread, also in a DLL that is unloaded; not for one that was left, and not at the process's end)" "THREAD END fls OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_end_1440.exe fls
+run "test_thread_end_1440 notify (NEW-1: NtNotifyChangeKey and the end of its thread, as recorded: 10Bh and the event, a thread agnostic one leaves the IO_STATUS_BLOCK alone; nothing is written where the stack was)" "THREAD END notify OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_end_1440.exe notify
+run "test_thread_end_1440 fault (UNL-3: at the process's end an FLS callback handles a fault inside an API call it makes, and the DLLs get DLL_PROCESS_DETACH)" "THREAD END fault OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_end_1440.exe fault
+run "test_thread_end_1440 attach (NEW-2: TerminateThread on a thread in DLL_THREAD_ATTACH: its read is cancelled, the data stays in the pipe)" "THREAD END attach OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_end_1440.exe attach
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

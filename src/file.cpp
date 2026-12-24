@@ -1206,8 +1206,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     truncate = truncate && have_fst && fst.st_size;
     if (truncate) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
-        extern bool tt_file_map_has_section(dev_t dev, ino_t ino);
-        if (tt_vm_file_is_mapped(fst.st_dev, fst.st_ino) || tt_file_map_has_section(fst.st_dev, fst.st_ino)) {
+        if (tt_vm_file_is_mapped(fst.st_dev, fst.st_ino)) {   /* (or has a section) */
             tt_object_release(o); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* fd stays this file's until it is cut */

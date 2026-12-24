@@ -155,7 +155,8 @@ while the registry lock (and, in a write, the hive's flock) is held: names and d
 
 Change notifications (`add_watch`): the first one of a handle fixes filter and subtree for the later ones; the event is
 reset; a change, the last close of the handle, or the end of the calling thread (not with
-`REG_NOTIFY_THREAD_AGNOSTIC`) completes one, with `NtNotifyChangeKey`'s IO_STATUS_BLOCK and APC.
+`REG_NOTIFY_THREAD_AGNOSTIC`) completes one, with `NtNotifyChangeKey`'s IO_STATUS_BLOCK and APC (at the thread's end 10Bh
+and no APC). A thread agnostic one with an event never touches the IO_STATUS_BLOCK, one with an APC alone is refused.
 
 ## Security
 

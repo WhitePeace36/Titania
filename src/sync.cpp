@@ -17,6 +17,7 @@
 #include "util/leaf.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
+#include "util/unwind_undo.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -3524,12 +3525,8 @@ void tt_thread_finished(tt_thread *t)
     cancel_wait(t);
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
-    extern void tt_reg_thread_exit(tt_thread *t);   /* registry.cpp */
-    extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     extern void tt_heap_thread_end(void);   /* kernel32_heap.cpp */
     tt_heap_thread_end();
-    if (t->reg_watches) tt_reg_thread_exit(t);
-    tt_afd_thread_exit(t->serial);
     tt_apc_drain_free(t);
     if (!tt_thread_end_of(t)->exit_ft) tt_thread_end_self(t);
     tt_object *o = t->handle_obj;
@@ -6750,6 +6747,42 @@ static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
     }
 }
 static constexpr ULONG_PTR FLS_CB_FREEING_ = ~(ULONG_PTR)1;
+/* The callbacks in progress of ending threads and deleted fibers (tls_lock): FlsFree waits for those of its slot (recorded,
+ * q1440.fls.while_the_callback_runs.*; bug: a DLL unloaded right after its FlsFree was executed after its unmap) */
+struct fls_run { DWORD slot; uint64_t thread; };
+static std::vector<fls_run> fls_runs;
+static uint32_t fls_runs_n, fls_waits;
+static pthread_cond_t fls_cond = PTHREAD_COND_INITIALIZER;
+static void fls_run_begin(DWORD slot)
+{
+    fls_runs.push_back({ slot, tt_current()->serial });
+    __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
+}
+static void fls_run_end(uint64_t thread, bool all)   /* the thread's newest, or all */
+{
+    for (size_t k = fls_runs.size(); k--; )
+        if (fls_runs[k].thread == thread) { fls_runs.erase(fls_runs.begin() + (ptrdiff_t)k); if (!all) break; }
+    __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
+    if (fls_waits) pthread_cond_broadcast(&fls_cond);
+}
+void tt_fls_thread_gone(tt_thread *t)   /* it ended, perhaps in a callback */
+{
+    if (__builtin_expect(!__atomic_load_n(&fls_runs_n, __ATOMIC_ACQUIRE), 1)) return;
+    tt::ScopedLock l(tls_lock);
+    fls_run_end(t->serial, true);
+}
+/* not for the thread's own (a callback that frees its slot), and not at the process's end: the threads are stopped then */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
+static void fls_wait_runs(DWORD slot)
+{
+    const uint64_t me = tt_current()->serial;
+    auto runs = [&] { for (const fls_run &r : fls_runs) if (r.slot == slot && r.thread != me) return true; return false; };
+    while (runs() && !tt_process_is_terminating()) {
+        fls_waits++;
+        pthread_cond_wait(&fls_cond, &tls_lock);
+        fls_waits--;
+    }
+}
 /* the slot's callback runs (on this thread) for every non-NULL value of every thread and fiber;
  * keep the slot reserved (FLS_CB_FREEING_) until callbacks finish so FlsAlloc cannot reuse it mid-callback */
 static WINAPI BOOL tt_FlsFree(DWORD i)
@@ -6778,6 +6811,7 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
         vals[n++] = v;
     }
     pthread_mutex_unlock(&fls_list_lock);
+    fls_wait_runs(i);
     pthread_mutex_unlock(&tls_lock);
     for (size_t k = 0; k < n; k++) cb(vals[k]);
     free(vals);
@@ -6857,6 +6891,34 @@ static void fls_unlink_locked(TEB_FLS_DATA_ *d)
         }
     }
 }
+static void fls_run_callbacks(TEB_FLS_DATA_ *d)
+{
+    pthread_mutex_lock(&tls_lock);
+    /* one pass upwards, each slot read at its turn: a value a callback sets in a higher slot gets its callback too, one in
+     * a lower slot does not (26100: q1440.fls.callback_sets_other_slot.*). Unlinked only after it: an FlsFree meanwhile
+     * must find the values that are still to come, or the slot's next owner gets them (wave_847) */
+    for (unsigned c = 0; c < FLS_CHUNKS; c++) {
+        void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
+        if (!dc) continue;
+        FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
+        for (unsigned j = c == 0, sz = fls_chunk_size(c); j < sz; j++) {
+            void *v = dc[j + 1];
+            if (!v) continue;
+            dc[j + 1] = NULL;
+            void *cb = ch ? ch->callbacks[j].callback : NULL;
+            if (!cb || cb == (void *)~(ULONG_PTR)0 || cb == (void *)FLS_CB_FREEING_) continue;
+            fls_run_begin((0x10u << c) - 0x10u + j);
+            pthread_mutex_unlock(&tls_lock);
+            { tt::AppCall app; ((fls_cb_t)cb)(v); }   /* (at the process's end the loader lock is held: a fault it handles was fatal) */
+            pthread_mutex_lock(&tls_lock);
+            fls_run_end(tt_current()->serial, false);
+        }
+    }
+    pthread_mutex_lock(&fls_list_lock);
+    fls_unlink_locked(d);
+    pthread_mutex_unlock(&fls_list_lock);
+    pthread_mutex_unlock(&tls_lock);
+}
 /* RtlProcessFlsData(teb_fls_data, flags): bit 0 = run FLS callbacks and unlink from global list
  * (preserving entry Flink/Blink); bit 1 = unlink (if still linked) and free data chunks and TEB_FLS_DATA. */
 static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
@@ -6864,29 +6926,9 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)teb_fls_data;
     if (!d) return;
     if (flags & 1) {
-        pthread_mutex_lock(&tls_lock);
-        /* one pass upwards, each slot read at its turn: a value a callback sets in a higher slot gets its callback too, one in
-         * a lower slot does not (26100: q1440.fls.callback_sets_other_slot.*). Unlinked only after it: an FlsFree meanwhile
-         * must find the values that are still to come, or the slot's next owner gets them (wave_847) */
-        for (unsigned c = 0; c < FLS_CHUNKS; c++) {
-            void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
-            if (!dc) continue;
-            FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
-            for (unsigned j = c == 0, sz = fls_chunk_size(c); j < sz; j++) {
-                void *v = dc[j + 1];
-                if (!v) continue;
-                dc[j + 1] = NULL;
-                void *cb = ch ? ch->callbacks[j].callback : NULL;
-                if (!cb || cb == (void *)~(ULONG_PTR)0 || cb == (void *)FLS_CB_FREEING_) continue;
-                pthread_mutex_unlock(&tls_lock);
-                ((fls_cb_t)cb)(v);
-                pthread_mutex_lock(&tls_lock);
-            }
-        }
-        pthread_mutex_lock(&fls_list_lock);
-        fls_unlink_locked(d);
-        pthread_mutex_unlock(&fls_list_lock);
-        pthread_mutex_unlock(&tls_lock);
+        /* an exception or a jump out of a callback: that one is over (at a thread's end none leaves it: tt_fls_thread_callbacks) */
+        tt::UnwindUndo left(nullptr, [](void *) { tt::ScopedLock l(tls_lock); fls_run_end(tt_current()->serial, false); });
+        fls_run_callbacks(d);
     }
     if (flags & 2) {
         pthread_mutex_lock(&fls_list_lock);
@@ -6921,7 +6963,7 @@ void tt_fls_thread_init(tt_thread *t)
 void tt_fls_thread_callbacks(tt_thread *t)
 {
     (void)t;
-    if (TEB_FLS_DATA_ *d = fls_cur_get()) tt_RtlProcessFlsData(d, 1);
+    if (TEB_FLS_DATA_ *d = fls_cur_get()) fls_run_callbacks(d);
 }
 
 void tt_fls_thread_free(tt_thread *t)

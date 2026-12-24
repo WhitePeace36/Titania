@@ -2657,11 +2657,11 @@ static void test_keys_588b(void)
         }
     }
 
-    /* notifications: an ended thread's IO_STATUS_BLOCK stays; a synchronous call's event is set; an agnostic one's APC comes */
+    /* notifications: an ended thread's IO_STATUS_BLOCK gets 10Bh (recorded: q1440.notify.event); a synchronous call's event is set; an agnostic one's APC comes */
     static LONG_PTR io[2]; HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL), t;
     w588b.k = k; w588b.ev = ev; w588b.io = io; w588b.async = TRUE; w588b.flags = 0; w588b.apc = FALSE; w588b.exit_now = FALSE; w588b.stack_io = FALSE; io[0] = 0x55;
     t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
-    CHECK(w588b.r == 0x103 && (LONG)io[0] == 0x103 && WaitForSingleObject(ev, 0) == 0, "thread ended %lx %lx", w588b.r, (LONG)io[0]);
+    CHECK(w588b.r == 0x103 && (LONG)io[0] == 0x10B && WaitForSingleObject(ev, 0) == 0, "thread ended %lx %lx", w588b.r, (LONG)io[0]);
     io[0] = 0x55; w588b.async = FALSE;
     t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "waits");
     RegCreateKeyW(k, L"n1", &k2); RegCloseKey(k2);
