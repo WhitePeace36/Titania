@@ -1509,12 +1509,27 @@ void tt_ws2::udp_recverr(int fd, int family, bool on)
     if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &v, sizeof v);
     if (!on) udp_errq_take(fd, 0);
 }
+/* a send took the reset that receives wait for: the kernel wakes nobody for it any more. locked: s->m held */
+static __attribute__((noinline, cold)) void udp_reset_wake(tt_sock *s, bool locked)
+{
+    const int err = errno;
+    { tt::ScopedLock l(s->wm); for (sock_waiter *w = s->waiters; w; w = w->next) syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE); }
+    if (!locked) pthread_mutex_lock(&s->m);
+    if (!s->closed && s->in_epoll && (s->armed & EPOLLIN)) {   /* the reactor looks after the queue: a datagram socket is writable (process) */
+        epoll_event e = {}; e.data.ptr = s; e.events = s->armed | EPOLLOUT | EPOLLONESHOT;
+        epoll_ctl(ep_fd, EPOLL_CTL_MOD, s->o->u.file.fd, &e);
+    }
+    if (!locked) pthread_mutex_unlock(&s->m);
+    errno = err;
+}
 /* a send failed with err: true to send again (an ICMP error the call took, the datagram was not sent) */
-static bool udp_icmp_send(tt_sock *s, int fd, int err)
+static bool udp_icmp_send(tt_sock *s, int fd, int err, bool locked)
 {
     if (!is_udp(s) || err == EAGAIN || err == EINTR) return false;
     udp_errs u = udp_errq_take(fd, err);
+    const bool known = udp_readable_pending(s);
     udp_note(s, u.cls);
+    if (!known && udp_readable_pending(s)) udp_reset_wake(s, locked);
     return err == ECONNREFUSED || (u.icmp_match && !u.local_match);
 }
 /* before a receive: true with errno ECONNRESET when a reset is to be reported now */
@@ -1921,7 +1936,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
             if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
             if (!op->ctl.empty()) { m.msg_control = op->ctl.data(); m.msg_controllen = op->ctl.size(); }
             ssize_t r;
-            do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno));
+            do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno, true));
             if (r < 0 && errno == EAGAIN) { reenable_locked(s, WS_FD_WRITE, true, false); return 0; }
             if (r < 0) {   /* a datagram too big: STATUS_INVALID_BUFFER_SIZE, not the receive side's BUFFER_OVERFLOW warning */
                 int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e);
@@ -2068,6 +2083,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     }
     int fd = s->o->u.file.fd;
     if ((e & EPOLLERR) && is_udp(s)) { e &= ~(uint32_t)EPOLLERR; if (udp_poll_err(s, fd)) e |= EPOLLIN; }   /* drained: a reset to report, or no event (and no reason to go quiet) */
+    if ((e & EPOLLOUT) && s->type == SOCK_DGRAM) { if (udp_readable_pending(s)) e |= EPOLLIN; e &= s->armed | ~(uint32_t)EPOLLOUT; }   /* (udp_reset_wake) */
     bool was_connecting = s->state == ST_CONNECTING;
     bool had_accept_op = (s->state == ST_LISTENING && !s->rq.empty());
     if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, &s->rq_waiting, out);
@@ -2407,7 +2423,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (tolen) { m.msg_name = (void *)to; m.msg_namelen = tolen; }
         if (ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
         ssize_t r;
-        do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno));
+        do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno, false));
         if (r >= 0) {
             mark_bound(s, fd);
             if (bytes) *bytes = (DWORD)r;
@@ -2454,7 +2470,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (tolen) { m.msg_name = (void *)to; m.msg_namelen = tolen; }
             if (ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
             ssize_t r;
-            do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno));
+            do r = sendmsg_user(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && udp_icmp_send(s, fd, errno, true));
             if (r < 0 && errno == EAGAIN) break;
             if (r < 0) {
                 if (errno == EMSGSIZE && s->type == SOCK_DGRAM) {
@@ -3587,7 +3603,11 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
     sock_waiter w = { nullptr, sockwake_tid, false, s, nullptr, sock_thread(), q ? q->waiting : nullptr };
     /* registered: does the wait for the queue still have a reason (the flag before the look: qlen_wake) */
     auto queue_over = [&] {
-        if (!q) return false;
+        if (!q) {   /* a reset that a send took meanwhile (udp_reset_wake) */
+            if (!(ev & POLLIN) || !udp_readable_pending(s)) return false;
+            waiter_remove(s, &w);
+            return true;
+        }
         __atomic_store_n(q->waiting, 1u, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(q->len, __ATOMIC_SEQ_CST) && !(q->shut && __atomic_load_n(q->shut, __ATOMIC_SEQ_CST))) return false;
         waiter_remove(s, &w);
@@ -3930,7 +3950,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
             if (!force_block && r.s->nonblock && vn <= TT_IOV_MAX) break;
             continue;
         }
-        if (udp_icmp_send(r.s, r.fd, errno)) continue;
+        if (udp_icmp_send(r.s, r.fd, errno, false)) continue;
         if (errno == EAGAIN) {
             if (!force_block && r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE, true); errno = EAGAIN; return -1; }
             if (!wait_fd(r, POLLOUT, r.s->snd_ms, alertable)) { if (sent) break; return -1; }

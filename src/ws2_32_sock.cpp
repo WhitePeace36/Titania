@@ -2333,8 +2333,14 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
                 break;
             }
             size_t k = 0;
-            for (; k < n; k++) if (tt_sock *s = sk(k)) { w[k] = { nullptr, sockwake_tid, false, s, nullptr, me }; if (waiter_add(s, &w[k], refs[k].fd) < 0) break; }
+            for (; k < n; k++)
+                if (tt_sock *s = sk(k)) {
+                    w[k] = { nullptr, sockwake_tid, false, s, nullptr, me };
+                    if (waiter_add(s, &w[k], refs[k].fd) < 0) break;
+                    if ((p[k].events & POLLIN) && udp_readable_pending(s)) pend = true;   /* a send took a reset meanwhile (udp_reset_wake) */
+                }
             if (k < n) { unregister(k); r = 0; break; }   /* closed meanwhile: gone below */
+            if (pend) { unregister(n); r = 0; break; }
             timespec ts;
             timespec *tp = rem_ts(ts);
             __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
