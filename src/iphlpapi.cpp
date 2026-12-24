@@ -1629,6 +1629,16 @@ void tt_iphlp_thread_gone(uint64_t serial)
     std::vector<OV_ *> ip_cancel, nsi_cancel;
     {
         tt::ScopedLock l(note_lock);
+        /* Drain any in-flight completions FIRST before removing waiters so no concurrent CancelIPChangeNotify /
+         * nsi_cancel_change can observe both "missing from list" and "under_way == 0" while our cancel is pending. */
+        static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
+            (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
+        if (!shutdown_in_progress || !shutdown_in_progress()) {
+            while (ip_completing.under_way || nsi_completing.under_way) {
+                if (ip_completing.under_way) ip_completing.wait(&note_cond, &note_lock);
+                if (nsi_completing.under_way) nsi_completing.wait(&note_cond, &note_lock);
+            }
+        }
         for (std::vector<ip_waiter> *w : { &addr_waiters, &route_waiters }) {
             for (auto it = w->begin(); it != w->end(); ) {
                 if (it->issuer == serial) { ip_cancel.push_back(it->ov); it = w->erase(it); }
@@ -1638,12 +1648,6 @@ void tt_iphlp_thread_gone(uint64_t serial)
         for (auto it = nsi_waiters.begin(); it != nsi_waiters.end(); ) {
             if (it->issuer == serial) { nsi_cancel.push_back(it->ov); it = nsi_waiters.erase(it); }
             else ++it;
-        }
-        static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
-            (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
-        if (!shutdown_in_progress || !shutdown_in_progress()) {
-            ip_completing.wait(&note_cond, &note_lock);
-            nsi_completing.wait(&note_cond, &note_lock);
         }
         if (!ip_cancel.empty()) ip_completing.begin();
         if (!nsi_cancel.empty()) nsi_completing.begin();

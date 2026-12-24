@@ -850,6 +850,35 @@ static void test_life3(void)
     CloseHandle(ovs[0].hEvent);
     CloseHandle(ovs[1].hEvent);
     VirtualFree(ovs, 0, MEM_RELEASE);
+
+    /* Concurrent CancelIPChangeNotify vs exiting-thread race (review finding 2):
+     * once CancelIPChangeNotify returns FALSE or TRUE and the thread has exited, no stale write may hit freed OVERLAPPED. */
+    for (int iter = 0; iter < 32; iter++) {
+        OVERLAPPED *page = (OVERLAPPED *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!page) { CHECK(0, "VirtualAlloc race"); break; }
+        memset(page, 0, 2 * sizeof(OVERLAPPED));
+        page[0].hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        page[1].hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        /* Keep a sibling request active so CancelIPChangeNotify exercises ip_completing alongside tt_iphlp_thread_gone */
+        HANDLE h_sib = NULL;
+        OVERLAPPED ov_sib;
+        memset(&ov_sib, 0, sizeof ov_sib);
+        ov_sib.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        pAddr(&h_sib, &ov_sib);
+        life3_args ra = { pAddr, pRoute, &page[0], &page[1], 0, 0 };
+        HANDLE rt = CreateThread(NULL, 0, life3_worker, &ra, 0, NULL);
+        pCancel(&ov_sib);
+        pCancel(&page[0]);
+        pCancel(&page[1]);
+        CHECK(WaitForSingleObject(rt, 3000) == WAIT_OBJECT_0, "life3 race worker exit %d", iter);
+        CloseHandle(rt);
+        CHECK((DWORD)page[0].Internal == 0xC0000120u && (DWORD)page[1].Internal == 0xC0000120u,
+              "LIFE-3 race %d: Internal=%#lx/%#lx", iter, (unsigned long)page[0].Internal, (unsigned long)page[1].Internal);
+        CloseHandle(page[0].hEvent);
+        CloseHandle(page[1].hEvent);
+        CloseHandle(ov_sib.hEvent);
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
 }
 
 /* ================================================================== 9. CONF-14 */
@@ -999,6 +1028,102 @@ static void test_pcr3_5(const char *exe_path)
     CloseHandle(srv);
 }
 
+/* Regression test for review finding 1 (CONF-14 hid_list.open balance):
+ * open & close a virtual RawInput mouse node, then open a real HID gamepad (fake_hid.py),
+ * start an overlapped ReadFile on a short-lived thread, and verify tt_hid_thread_gone cancels it. */
+typedef struct { HANDLE pad; OVERLAPPED *ov; char buf[64]; } hid_bal_args;
+static DWORD WINAPI hid_bal_reader(void *arg)
+{
+    hid_bal_args *a = (hid_bal_args *)arg;
+    DWORD nr = 0;
+    ReadFile(a->pad, a->buf, sizeof a->buf, &nr, a->ov);
+    return 0; /* exit with overlapped read pending */
+}
+
+static void test_hid_balance(void)
+{
+    HMODULE hid = LoadLibraryA("hid.dll");
+    HMODULE setup = LoadLibraryA("setupapi.dll");
+    CHECK(hid && setup, "load hid/setupapi");
+    if (!hid || !setup) return;
+    void (WINAPI *pGetHidGuid)(GUID *) = (void *)GetProcAddress(hid, "HidD_GetHidGuid");
+    BOOLEAN (WINAPI *pGetAttr)(HANDLE, HIDD_ATTR_ *) = (void *)GetProcAddress(hid, "HidD_GetAttributes");
+    typedef struct { DWORD cbSize; GUID InterfaceClassGuid; DWORD Flags; ULONG_PTR Reserved; } SP_IF_DATA_;
+    typedef struct { DWORD cbSize; WCHAR DevicePath[512]; } SP_IF_DETAIL_W_;
+    HANDLE (WINAPI *pGetClassDevs)(const GUID *, const WCHAR *, HWND, DWORD) = (void *)GetProcAddress(setup, "SetupDiGetClassDevsW");
+    BOOL (WINAPI *pEnumIf)(HANDLE, void *, const GUID *, DWORD, SP_IF_DATA_ *) = (void *)GetProcAddress(setup, "SetupDiEnumDeviceInterfaces");
+    BOOL (WINAPI *pGetDetail)(HANDLE, SP_IF_DATA_ *, SP_IF_DETAIL_W_ *, DWORD, DWORD *, void *) = (void *)GetProcAddress(setup, "SetupDiGetDeviceInterfaceDetailW");
+    BOOL (WINAPI *pDestroy)(HANDLE) = (void *)GetProcAddress(setup, "SetupDiDestroyDeviceInfoList");
+    CHECK(pGetHidGuid && pGetAttr && pGetClassDevs && pEnumIf && pGetDetail && pDestroy, "setupapi/hid exports");
+    if (!pGetHidGuid || !pGetAttr || !pGetClassDevs || !pEnumIf || !pGetDetail || !pDestroy) return;
+
+    /* Step 1: open & close the virtual RawInput mouse handle once (previously underflowed hid_list.open to -1!) */
+    UINT n = 0;
+    CHECK(GetRawInputDeviceList(NULL, &n, sizeof(RAWINPUTDEVICELIST)) == 0 && n >= 2, "RawInput list");
+    RAWINPUTDEVICELIST list[32];
+    if (n > 32) n = 32;
+    UINT got = GetRawInputDeviceList(list, &n, sizeof(RAWINPUTDEVICELIST));
+    int opened_mouse = 0;
+    for (UINT i = 0; i < got; i++) {
+        if (list[i].dwType != RIM_TYPEMOUSE) continue;
+        WCHAR name[256]; UINT sz = 256;
+        if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, name, &sz) != (UINT)-1) {
+            HANDLE mh = CreateFileW(name, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(mh != INVALID_HANDLE_VALUE, "open virtual mouse err=%lu", (unsigned long)GetLastError());
+            if (mh != INVALID_HANDLE_VALUE) { CloseHandle(mh); opened_mouse = 1; }
+        }
+        break;
+    }
+    CHECK(opened_mouse, "opened & closed virtual mouse");
+
+    /* Step 2: open the real fake_hid.py gamepad (VID 054C) with GENERIC_READ | FILE_FLAG_OVERLAPPED.
+     * If hid_list.open underflowed to -1 in Step 1, opening this real pad brought it back to 0! */
+    GUID hg;
+    pGetHidGuid(&hg);
+    HANDLE set = pGetClassDevs(&hg, NULL, NULL, 0x12 /* DIGCF_PRESENT | DIGCF_DEVICEINTERFACE */);
+    HANDLE pad = INVALID_HANDLE_VALUE;
+    if (set != INVALID_HANDLE_VALUE) {
+        for (DWORD i = 0; i < 16; i++) {
+            SP_IF_DATA_ ifd; memset(&ifd, 0, sizeof ifd); ifd.cbSize = sizeof ifd;
+            if (!pEnumIf(set, NULL, &hg, i, &ifd)) break;
+            SP_IF_DETAIL_W_ det; memset(&det, 0, sizeof det);
+            det.cbSize = sizeof(DWORD) + sizeof(WCHAR);
+#ifdef _WIN64
+            det.cbSize = 8;
+#else
+            det.cbSize = 6;
+#endif
+            if (!pGetDetail(set, &ifd, &det, sizeof det, NULL, NULL)) continue;
+            HANDLE h = CreateFileW(det.DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            HIDD_ATTR_ a = { sizeof a, 0, 0, 0 };
+            if (pGetAttr(h, &a) && a.VendorID == 0x054C) { pad = h; break; }
+            CloseHandle(h);
+        }
+        pDestroy(set);
+    }
+    CHECK(pad != INVALID_HANDLE_VALUE, "opened fake_hid.py gamepad 054C");
+    if (pad == INVALID_HANDLE_VALUE) return;
+
+    /* Step 3: thread starts overlapped ReadFile on pad and exits -> tt_hid_thread_gone MUST cancel it! */
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    hid_bal_args a;
+    memset(&a, 0, sizeof a);
+    a.pad = pad; a.ov = &ov;
+    HANDLE th = CreateThread(NULL, 0, hid_bal_reader, &a, 0, NULL);
+    CHECK(WaitForSingleObject(th, 3000) == WAIT_OBJECT_0, "hid_bal_reader exit");
+    CloseHandle(th);
+    CHECK((DWORD)ov.Internal == 0xC0000120u,
+          "CONF-14 hid_list.open balance: pad ReadFile Internal=%#lx (want STATUS_CANCELLED, 0x103 means hid_list.open underflowed!)",
+          (unsigned long)ov.Internal);
+    CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0, "pad ReadFile event signaled on thread exit");
+    CancelIoEx(pad, NULL);
+    CloseHandle(ov.hEvent);
+    CloseHandle(pad);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1019,6 +1144,9 @@ int main(int argc, char **argv)
         test_life3();
         test_conf14();
         test_pcr3_5(argv[0]);
+    }
+    if (!strcmp(mode, "hid_balance")) {
+        test_hid_balance();
     }
     if (fails) {
         printf("TEST_GAMING_SYNC_P3_1440 %s: %d failed\n", mode, fails);

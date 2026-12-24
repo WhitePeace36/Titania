@@ -2408,7 +2408,19 @@ bool tt_hid_path_lookup(const char *path, int *dev, int *coll)
         want_xusb(&GUID_DEVINTERFACE_HID);
         ni = find_iface(lookup, true);
     }
-    if (ni < 0 || node_copy(ni).kind != K_HID) return false;
+    if (ni < 0 || node_copy(ni).kind != K_HID) {
+        /* Fallback virtual mouse/keyboard paths emitted by user32_rawinput.cpp when no real mouse/kbd exists
+         * (including under TITANIA_HID_ROOT where synthetic K_HID nodes are not seeded into SetupDi). */
+        if (!strcasecmp(path, "\\\\?\\HID#VID_045E&PID_00CB#6&1a2b3c4d&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}") ||
+            !strcasecmp(path, "\\\\.\\HID#VID_045E&PID_00CB#6&1a2b3c4d&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}")) {
+            *dev = -1; *coll = 1; return true;
+        }
+        if (!strcasecmp(path, "\\\\?\\HID#VID_045E&PID_0750#6&1a2b3c4d&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}") ||
+            !strcasecmp(path, "\\\\.\\HID#VID_045E&PID_0750#6&1a2b3c4d&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}")) {
+            *dev = -1; *coll = 2; return true;
+        }
+        return false;
+    }
     Node n = node_copy(ni);
     if (!n.present) return false;
     *dev = n.dev; *coll = n.coll;

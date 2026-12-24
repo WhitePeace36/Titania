@@ -3290,7 +3290,7 @@ static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<
         tt::ScopedLock l(st->sync_lock);
         for (const auto &a : dead_alives) if (a) __atomic_store_n(a.get(), false, __ATOMIC_RELEASE);
         if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
-        if (st->sync_waiters > 0) pthread_cond_broadcast(&st->sync_cond);
+        if (__atomic_load_n(&st->sync_waiters, __ATOMIC_ACQUIRE) > 0) pthread_cond_broadcast(&st->sync_cond);
     }
     for (const auto &o : dead_objs) if (o) kmt_sync_wake_single(o.get());
     for (tt_object *ev : to_signal) {
@@ -3899,7 +3899,7 @@ static WINAPI NTSTATUS tt_D3DKMTSignalSynchronizationObjectFromCpu(void *p)
             while (values[i] > cur && !__atomic_compare_exchange_n(fv, &cur, values[i], false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
         }
         if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
-        if (st->sync_waiters > 0) pthread_cond_broadcast(&st->sync_cond);
+        if (__atomic_load_n(&st->sync_waiters, __ATOMIC_ACQUIRE) > 0) pthread_cond_broadcast(&st->sync_cond);
     }
     for (size_t i = 0; i < count; i++) {
         kmt_sync_wake_single(objs[i].get());

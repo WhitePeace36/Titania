@@ -1936,96 +1936,78 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     if (!tt_hid_path_lookup(path, &di, &ci)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     bool rd = access & (GENERIC_READ | GENERIC_ALL | 1), wr = access & (GENERIC_WRITE | GENERIC_ALL | 2);
     bool raw_sys = is_rawinput_sys_hid(path);
+    tt_hid_dev *d = nullptr;
+    tt_hid_coll *c = nullptr;
+    uint32_t ev_joy_id = 0;
+    tt_joy_info ev_ji = {};
+    int fd = -1;
     if (di < 0) {
         /* CONF-14 (Win11 26100 RUN21 EJ 6): mouse/keyboard rawinput HID nodes open with access 0,
          * 0x80 (FILE_READ_ATTRIBUTES) or GENERIC_WRITE, while GENERIC_READ fails with ERROR_ACCESS_DENIED. */
-        tt_hid_dev *vd = virtual_hid_dev(ci);
-        if (!vd || rd) {
+        d = virtual_hid_dev(ci);
+        if (!d || rd) {
             tt_set_last_error((rd || wr) ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
-        tt_hid_coll *vc = &vd->coll[0];
-        uint8_t *ring = (uint8_t *)calloc(32, vc->len[0] ? vc->len[0] : 1);
-        if (!ring) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        tt_object *o = tt_object_new(TT_OBJ_FILE);
-        if (!o) { free(ring); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        tt_hidh *h = new tt_hidh();
-        h->dev = -1; h->coll = ci; h->fd = -1; h->numbered = false;
-        memcpy(h->len, vc->len, sizeof h->len);
-        memcpy(h->ids, vc->ids, sizeof h->ids);
-        pthread_mutex_init(&h->m, NULL);
-        pthread_cond_init(&h->c, NULL);
-        pthread_cond_init(&h->wc, NULL);
-        h->nbuf = 32; h->ring = ring; h->stop_fd = -1;
-        o->u.file.fd = -1;
-        o->u.file.path = strdup(path);
-        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
-        o->u.file.hid = h;
-        h->obj = o;
-        HANDLE ret = tt_handle_alloc_access(o, access);
-        if (!ret) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        tt_set_last_error(0);
-        return ret;
-    }
-    if (raw_sys && rd) {
-        /* Win11 26100: kernel owns mouse/keyboard exclusively; GENERIC_READ fails with ERROR_ACCESS_DENIED. */
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return INVALID_HANDLE_VALUE;
-    }
-    tt_hid_dev *d = tt_hid_get(di);
-    char node[512];
-    bool present = false;
-    if (!d || !tt_hid_copy_node(di, node, sizeof node, &present) || !present ||
-        tt_si_device_hidden(TT_SI_HIDRAW, d->vid, d->pid, d->name, hid_is_game_controller(d)) ||
-        (!d->evdev && !raw_sys && ::access(node, F_OK))) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
-        return INVALID_HANDLE_VALUE;
-    }
-    uint32_t ev_joy_id = 0;
-    tt_joy_info ev_ji = {};
-    if (d->evdev && (rd || wr) && !raw_sys) {
-        {
-            tt::ScopedLock l(devs_lock);
-            auto it = evdev_joy_ids.find(di);
-            if (it != evdev_joy_ids.end()) ev_joy_id = it->second;
+        c = &d->coll[0];
+    } else {
+        if (raw_sys && rd) {
+            /* Win11 26100: kernel owns mouse/keyboard exclusively; GENERIC_READ fails with ERROR_ACCESS_DENIED. */
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
         }
-        if (!ev_joy_id || !tt_joy_info_of(ev_joy_id, &ev_ji)) {
-            /* Replug on the same port without a new SetupDi scan leaves evdev_joy_ids[di] stale:
-             * rescan live joysticks off-lock and match by HID path (ignoring \\?\ vs \\.\ prefix). */
-            ev_joy_id = 0;
-            tt_joy_info js[16];
-            int nj = std::min(tt_joy_list(js, 16), 16);
-            for (int i = 0; i < nj; i++) {
-                char jp[512];
-                tt_joy_hid_path(&js[i], jp, sizeof jp);
-                if (strlen(jp) > 4 && !strcasecmp(jp + 4, path + 4)) {
-                    ev_ji = js[i];
-                    ev_joy_id = js[i].id;
-                    tt::ScopedLock l(devs_lock);
-                    evdev_joy_ids[di] = ev_joy_id;
-                    break;
-                }
-            }
-        }
-        if (!ev_joy_id) {
+        d = tt_hid_get(di);
+        char node[512];
+        bool present = false;
+        if (!d || !tt_hid_copy_node(di, node, sizeof node, &present) || !present ||
+            tt_si_device_hidden(TT_SI_HIDRAW, d->vid, d->pid, d->name, hid_is_game_controller(d)) ||
+            (!d->evdev && !raw_sys && ::access(node, F_OK))) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
-    }
-    int fd = -1;
-    if (!d->evdev && (rd || wr) && !raw_sys) {
-        fd = open_node(node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
-        if (fd < 0) {
-            int err = errno;
-            bool is_perm = err == EACCES || err == EPERM;
-            DWORD e = is_perm ? ERROR_ACCESS_DENIED : err == ENOENT || err == ENODEV ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(err);
-            if (__builtin_expect(tt_debug, 0) && (!is_perm || tt_debug >= 3 || !__atomic_exchange_n(&d->eacces_logged, true, __ATOMIC_RELAXED)))
-                TT_TRACE("hid: open %s: %s\n", node, strerror(err));
-            tt_set_last_error(e);
-            return INVALID_HANDLE_VALUE;
+        if (d->evdev && (rd || wr) && !raw_sys) {
+            {
+                tt::ScopedLock l(devs_lock);
+                auto it = evdev_joy_ids.find(di);
+                if (it != evdev_joy_ids.end()) ev_joy_id = it->second;
+            }
+            if (!ev_joy_id || !tt_joy_info_of(ev_joy_id, &ev_ji)) {
+                /* Replug on the same port without a new SetupDi scan leaves evdev_joy_ids[di] stale:
+                 * rescan live joysticks off-lock and match by HID path (ignoring \\?\ vs \\.\ prefix). */
+                ev_joy_id = 0;
+                tt_joy_info js[16];
+                int nj = std::min(tt_joy_list(js, 16), 16);
+                for (int i = 0; i < nj; i++) {
+                    char jp[512];
+                    tt_joy_hid_path(&js[i], jp, sizeof jp);
+                    if (strlen(jp) > 4 && !strcasecmp(jp + 4, path + 4)) {
+                        ev_ji = js[i];
+                        ev_joy_id = js[i].id;
+                        tt::ScopedLock l(devs_lock);
+                        evdev_joy_ids[di] = ev_joy_id;
+                        break;
+                    }
+                }
+            }
+            if (!ev_joy_id) {
+                tt_set_last_error(ERROR_FILE_NOT_FOUND);
+                return INVALID_HANDLE_VALUE;
+            }
         }
+        if (!d->evdev && (rd || wr) && !raw_sys) {
+            fd = open_node(node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
+            if (fd < 0) {
+                int err = errno;
+                bool is_perm = err == EACCES || err == EPERM;
+                DWORD e = is_perm ? ERROR_ACCESS_DENIED : err == ENOENT || err == ENODEV ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(err);
+                if (__builtin_expect(tt_debug, 0) && (!is_perm || tt_debug >= 3 || !__atomic_exchange_n(&d->eacces_logged, true, __ATOMIC_RELAXED)))
+                    TT_TRACE("hid: open %s: %s\n", node, strerror(err));
+                tt_set_last_error(e);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+        c = &d->coll[ci];
     }
-    tt_hid_coll *c = &d->coll[ci];
     uint8_t *ring = (uint8_t *)calloc(32, c->len[0] ? c->len[0] : 1);   /* (the reader thread writes into it) */
     if (!ring) {
         if (fd >= 0) close(fd);
@@ -2122,10 +2104,13 @@ void tt_hid_release(tt_object *o)
     if (!h) return;
     {
         tt::ScopedLock l(hid_list.lock);
+        bool erased = false;
         for (size_t i = 0; i < hid_list.handles.size(); i++)
-            if (hid_list.handles[i] == h) { hid_list.handles.erase(hid_list.handles.begin() + (long)i); break; }
-        __atomic_sub_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
-        if (h->ev) __atomic_sub_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
+            if (hid_list.handles[i] == h) { hid_list.handles.erase(hid_list.handles.begin() + (long)i); erased = true; break; }
+        if (erased) {
+            __atomic_sub_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
+            if (h->ev) __atomic_sub_fetch(&hid_list.ev_open, 1, __ATOMIC_RELAXED);
+        }
     }
     if (h->ev) hid_drain_in_flight(h);
     if (h->th_started) {
