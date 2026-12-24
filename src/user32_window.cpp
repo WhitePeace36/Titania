@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+#include "user_focus.h"
 #include "util/rwlock.h"
 #include "util/win_id.h"
 #include <unordered_map>
@@ -353,6 +354,7 @@ void tt_user32::set_active(tt_window *w)
     }
     if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) != h && w) {
         if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
+        tt_wl_note_activated(w->wl, false);
         window_event(EVENT_SYSTEM_FOREGROUND_, w);
     }
 }
@@ -365,6 +367,7 @@ bool tt_user32::set_active_cas(tt_window *w, HWND expected)
     if (w) {
         __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
         xproc_fg_clear();
+        tt_wl_note_activated(w->wl, false);
     }
     return true;
 }
@@ -2088,6 +2091,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             if (show) {
                 if (sync_backend(w) && size_needed_out) *size_needed_out = true;
                 tt_wlhints_before_show(w);
+                if (!was) tt_wl_set_passive(w->wl, cmd == 8 /* SWP_NOACTIVATE */);
             }
             tt_wl_show(w->wl, show);
         }

@@ -1,5 +1,6 @@
 /* user32_misc.cpp: message box policy, atoms, window stations, properties, hit-testing, children embedded across processes, character functions, DeferWindowPos and thread info (split from user32.cpp) */
 #include "user32_internal.h"
+#include "user_focus.h"
 #include "nls.h"
 #include "proclist.h"
 #include "security_internal.h"
@@ -2240,6 +2241,7 @@ static bool mouse_activate(tt_window *top)   /* false: a WH_CBT hook refused it 
     HWND th = top->hwnd;
     if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == th) return true;
     if (hooked(WH_CBT_) && (cbt_refuses_activation(th, true) || top->destroyed)) return false;
+    tt_wl_note_activated(top->wl, true);
     activate_change(top, true);
     if (tt_window *t2 = tt_window_get(th); t2 && !t2->destroyed && t2->wl) tt_wl_activate(t2->wl);
     return true;

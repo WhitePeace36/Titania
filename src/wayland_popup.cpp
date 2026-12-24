@@ -1,5 +1,6 @@
 /* wayland_popup.cpp: popups (menus and tooltips), content-type-v1 (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include "user_focus.h"
 
 /* ------------------------------------------------------------------ popups: menus and tooltips
  *
@@ -461,7 +462,7 @@ static void layer_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t 
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
     ww->configured = true;
-    bool activated_now = mapped_now && tt_wl_has_runtime_token() && startup_activate(ww);
+    bool activated_now = mapped_now && !ww->layer_note && tt_wl_has_runtime_token() && startup_activate(ww);
     tt_wl_unlock();
     wl_mark_flush();
     if (activated_now) flush();
@@ -522,7 +523,9 @@ static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_o
             best = i;
         }
     }
-    if (best < 0 || (!pt_in_any && best_area <= 0)) return false;
+    bool note = ww->layer_note;
+    if (note && best < 0) best = tt_user32::monitor_from_rect(&sr, nullptr);   /* it slides in from outside */
+    else if (best < 0 || (!pt_in_any && best_area <= 0)) return false;
     tt_monitor *m = tt_wl_monitor(best);
     RECT mr = tt_user_monitor_rect(best);
     int mr_w = mr.right - mr.left, mr_h = mr.bottom - mr.top;
@@ -535,8 +538,10 @@ static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_o
     int ly = (int)lround((sr.top - mr.top) * sy);
     int max_x = std::max(0, m->logical_w - lw);
     int max_y = std::max(0, m->logical_h - lh);
-    lx = std::clamp(lx, 0, max_x);
-    ly = std::clamp(ly, 0, max_y);
+    if (!note) {
+        lx = std::clamp(lx, 0, max_x);
+        ly = std::clamp(ly, 0, max_y);
+    }
     if (out_out) *out_out = (struct wl_output *)m->output;
     if (mon_out) *mon_out = best;
     if (lx_out) *lx_out = lx;
@@ -546,20 +551,31 @@ static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_o
     return true;
 }
 
-/* under the lock: true when ww qualifies to be mapped as a positioned zwlr_layer_surface_v1 tray popup */
+/* under the lock: may ww be a note: a frameless window shown without activation (a launcher's message, an overlay)? As a
+ * toplevel it would get the keyboard from the compositor and the program in front would lose it (bug: full-screen games paused);
+ * a layer surface without the keyboard does not. Not what may be a program's main window: with a task bar entry, buttons, a
+ * sizing border, or over the whole monitor (but for WS_EX_NOACTIVATE: an overlay). */
+static bool note_fits(struct tt_wl_window *ww)
+{
+    DWORD style = ww->win->style, ex = ww->win->exstyle;
+    if (!(style & 0x80000000u /* WS_POPUP */) || (style & 0x40470000u /* WS_CHILD, DLGFRAME, THICKFRAME, MINIMIZEBOX, MAXIMIZEBOX */) ||
+        (ex & 0x00040000u /* WS_EX_APPWINDOW */) || !(ex & 0x08000088u /* NOACTIVATE, TOOLWINDOW, TOPMOST */) || ww->win->minimized || ww->win->maximized) return false;
+    RECT r = tt_rect_load(&ww->win->rect), m = tt_user_monitor_rect(tt_user32::monitor_from_rect(&r, nullptr));
+    return (ex & 0x08000000u /* NOACTIVATE */) || r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom;
+}
+/* under the lock: true when ww qualifies to be mapped as a positioned zwlr_layer_surface_v1: a tray popup, or a note */
 static bool should_use_layer(struct tt_wl_window *ww, struct wl_output **out_out, int *mon_out, int *lx_out, int *ly_out, int *lw_out, int *lh_out)
 {
     if (!wl.layer_shell || !ww || !ww->win || ww->is_popup) return false;
-    if (ww->win->minimized || ww->win->fullscreen || ww->fullscreen) return false;
-    if (!tray_menu_pending() && nlayer == 0) return false;
+    ww->layer_note = false;
     DWORD style = ww->win->style, ex = ww->win->exstyle;
     /* unowned (no visible/mapped Wayland owner) borderless tool popup: WS_POPUP, !WS_CHILD, !WS_DLGFRAME/WS_CAPTION, WS_EX_TOOLWINDOW */
-    if (!(style & 0x80000000u /* WS_POPUP */)) return false;
-    if (style & 0x40000000u /* WS_CHILD */) return false;
-    if (style & 0x00400000u /* WS_DLGFRAME (covers WS_CAPTION) */) return false;
-    if (!(ex & 0x00000080u /* WS_EX_TOOLWINDOW */)) return false;
-    if (toplevel_mapped(ww->owner_ww)) return false;
-    return compute_layer_geom(ww, out_out, mon_out, lx_out, ly_out, lw_out, lh_out);
+    bool tray = (tray_menu_pending() || nlayer) && (style & 0x80000000u /* WS_POPUP */) && !(style & 0x40400000u /* WS_CHILD, WS_DLGFRAME (covers WS_CAPTION) */) &&
+                (ex & 0x00000080u /* WS_EX_TOOLWINDOW */) && !ww->win->minimized && !ww->win->fullscreen && !ww->fullscreen;
+    if (tray) ww->passive = false;   /* the user's click on the icon opened it: it takes the keyboard, however it is shown */
+    else if (!(ww->layer_note = ww->passive && note_fits(ww))) return false;
+    if (!toplevel_mapped(ww->owner_ww) && compute_layer_geom(ww, out_out, mon_out, lx_out, ly_out, lw_out, lh_out)) return true;
+    return ww->layer_note = false;
 }
 
 /* under the lock: attach a zwlr_layer_surface_v1 role to ww->surface (surf_role must be 0 or 2) */
@@ -573,17 +589,18 @@ static void create_layer_role(struct tt_wl_window *ww, struct wl_output *target_
     ww->surf_w = lw; ww->surf_h = lh;
     if (ww->in_on) send_input_region(ww);
     ww->layer_surf = zwlr_layer_shell_v1_get_layer_surface(wl.layer_shell, ww->surface, target_out,
-                                                           ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "titania-tray-menu");
+                                                           ww->layer_note && !(ww->win->exstyle & 0x8u /* WS_EX_TOPMOST */) ? ZWLR_LAYER_SHELL_V1_LAYER_TOP : ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+                                                           ww->layer_note ? "titania-notification" : "titania-tray-menu");
     zwlr_layer_surface_v1_add_listener(ww->layer_surf, &layer_surface_listener, ww);
     zwlr_layer_surface_v1_set_size(ww->layer_surf, (uint32_t)lw, (uint32_t)lh);
     zwlr_layer_surface_v1_set_anchor(ww->layer_surf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
     zwlr_layer_surface_v1_set_exclusive_zone(ww->layer_surf, -1);
     zwlr_layer_surface_v1_set_margin(ww->layer_surf, ly, 0, 0, lx);
-    uint32_t ki = zwlr_layer_surface_v1_get_version(ww->layer_surf) >= ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION
+    uint32_t ki = (!ww->layer_note || ww->note_keys) && zwlr_layer_surface_v1_get_version(ww->layer_surf) >= ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION
                   ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
                   : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
     zwlr_layer_surface_v1_set_keyboard_interactivity(ww->layer_surf, ki);
-    layer_add(ww);
+    if (!ww->layer_note) layer_add(ww);
     TT_TRACE("wayland: layer_surface hwnd=%p pos=(%d,%d) size=%dx%d mon=%d\n", ww->win ? ww->win->hwnd : NULL, lx, ly, lw, lh, mon_idx);
 }
 
@@ -662,6 +679,12 @@ bool tt_wl_layer_update(struct tt_wl_window *ww)
     tt_window *win = NULL;
     bool sent = false;
     tt_wl_lock();
+    if (ww->is_layer && ww->layer_note && ww->shown && ww->win && !note_fits(ww)) {   /* it became a window that only a toplevel can be */
+        ww->passive = false;
+        tt_wl_unlock();
+        tt_wl_show(ww, false); tt_wl_show(ww, true);
+        return false;
+    }
     bool handled = layer_update_locked(ww, &lost, &win, &sent);
     tt_wl_unlock();
     if (!handled) return false;
@@ -704,6 +727,31 @@ int tt_wl_test_layer(struct tt_wl_window *ww, int what)
     return r;
 }
 
+/* whether the coming show of ww is one without activation */
+void tt_wl_set_passive(struct tt_wl_window *ww, bool passive)
+{
+    tt_wl_lock();
+    if (!ww->shown) { ww->passive = passive; ww->note_keys = false; if (passive) ww->passive_ns = mono_ns(); }
+    tt_wl_unlock();
+}
+/* ww's window became the active one. A note may have the keyboard then: by the user's click, or when we have the right to ask for
+ * it (a compositor may give it at once). Without that right it becomes a toplevel, and the compositor decides, as for any window. */
+void tt_wl_note_activated(struct tt_wl_window *ww, bool click)
+{
+    if (!ww || !ww->layer_note) return;
+    tt_wl_lock();
+    bool on = ww->layer_note && ww->is_layer && ww->layer_surf && ww->shown && !ww->note_keys;
+    bool keys = on && (click || focus_request(ww) || startup_activate(ww));
+    if (keys) {
+        ww->note_keys = true;
+        if (zwlr_layer_surface_v1_get_version(ww->layer_surf) >= ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION)
+            zwlr_layer_surface_v1_set_keyboard_interactivity(ww->layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+        if (ww->configured) wl_surface_commit(ww->surface);
+    } else if (on) ww->passive = false;
+    tt_wl_unlock();
+    if (keys) flush();
+    else if (on) { tt_wl_show(ww, false); tt_wl_show(ww, true); }
+}
 void tt_wl_show(struct tt_wl_window *ww, bool show)
 {
     if (!ww || !wl.ok) return;

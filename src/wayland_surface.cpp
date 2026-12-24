@@ -1,5 +1,6 @@
 /* wayland_surface.cpp: the shm background buffer, keyboard-shortcuts-inhibit, xdg-toplevel-icon, owned windows (xdg parent, xdg-dialog), attention, the xdg shell (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include "user_focus.h"
 
 /* ------------------------------------------------------------------ shm background buffer */
 
@@ -1576,7 +1577,7 @@ bool tt_wl::startup_activate(struct tt_wl_window *ww)
 }
 /* under the lock: a token for ww made with the serial of our last input on the focused surface; false: we do not
  * have the keyboard focus (or the compositor cannot do it) */
-static bool focus_request(struct tt_wl_window *ww)
+bool tt_wl::focus_request(struct tt_wl_window *ww)
 {
     struct tt_wl_window *f = wl.keyboard_focus;
     if (!wl.activation || !wl.seat || !f || !f->surface || !ww->surface) return false;
@@ -1607,7 +1608,7 @@ static bool activate_mapped(struct tt_wl_window *ww)
      * focused the window instead, and the focus restored it) */
     if (ww->win && ww->win->minimized) { xdg_toplevel_set_minimized(ww->top); return false; }
     bool rt_tok = tt_wl_has_runtime_token();
-    if (ww->win && ((ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) || tt_window_is_click_through(ww->win)) && !want && !rt_tok) return false;
+    if (ww->win && ((ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) || ww->passive || tt_window_is_click_through(ww->win)) && !want && !rt_tok) return false;
     if (wl.keyboard_focus == ww) return false;
     /* (a WS_EX_NOACTIVATE or click-through window the compositor focused anyway is not one: on Windows it never steals focus on map) */
     struct tt_wl_window *f = wl.keyboard_focus;
@@ -1622,7 +1623,8 @@ int tt_wl_activate(struct tt_wl_window *ww)
     if (!ww || !wl.ok) return 1;   /* no compositor to ask: the window is in front */
     tt_wl_lock();
     int r = 1;
-    if (!ww->top || ww->is_popup || wl.keyboard_focus == ww) {}   /* nothing to ask for */
+    if (ww->layer_note && ww->is_layer) r = wl.keyboard_focus || !wl.focus_away || have_startup_token();   /* tt_wl_note_activated asks, once it is the active window */
+    else if (!ww->top || ww->is_popup || wl.keyboard_focus == ww) {}   /* nothing to ask for */
     else if (!ww->configured) {                                   /* asked for when it is mapped */
         ww->want_focus = true;
         if (wl.focus_away && !have_startup_token()) r = 0;        /* nothing will be able to ask (review 241 L3) */
