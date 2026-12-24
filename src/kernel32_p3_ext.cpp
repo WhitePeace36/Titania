@@ -62,6 +62,8 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include <vector>
 DWORD tt_file_get_attrs_w(const WCHAR *p);   /* file_path.cpp */
 ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
+bool tt_fd_path(int fd, std::string *out);                     /* share.cpp */
+bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
 
 extern int tt_console_kind(HANDLE h);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
@@ -714,25 +716,39 @@ bool tt_tx_name_taken(const char *unix_path)
     }
     return false;
 }
-/* The program deletes a file through its handle or gives it another name (path; NULL: the handle's): if that is a staged file, it
+static bool stage_leaf(const char *p) { const char *s = p ? strrchr(p, '/') : nullptr; return s && !strncmp(s, "/.tt_ktm_", 9); }
+/* the file of a handle that was opened as a staged one has its place: the transaction has ended, and with it the handle's
+ * DELETE_ON_CLOSE (sweep309 q1440.stage.*.closed_after_the_commit: the file stays) */
+bool tt_tx_stage_placed(int fd, const char *opened)
+{
+    std::string now;
+    return stage_leaf(opened) && tt_fd_path(fd, &now) && !stage_leaf(now.c_str());
+}
+/* The program deletes a file through its handle or gives it another name (path; NULL: the handle's): is that a staged file? It
  * may be gone at the commit (bug: ERROR_FILE_NOT_FOUND and none of the other files). how: TxStagedFile::own_delete; gone false:
  * the file stays after all.
  * shortcut: only in this process; where a child deletes the file through an inherited handle the commit fails */
-void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone)
+bool tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone)
 {
-    if (s_tx_stage_seq.load(std::memory_order_relaxed) == 1) return;   /* no staged files here */
-    tt::Malloc<char> own(path ? nullptr : tt_file_path_dup(o));
-    const char *p = path ? path : own.get(), *name = p ? strrchr(p, '/') : nullptr;
-    if (!name || strncmp(name, "/.tt_ktm_", 9)) return;
+    if (s_tx_stage_seq.load(std::memory_order_relaxed) == 1) return false;   /* no staged files here */
+    std::string now;   /* its name now: MoveFileTransacted gives it another one */
+    tt::Malloc<char> own(path || tt_fd_path(o->u.file.fd, &now) ? nullptr : tt_file_path_dup(o));
+    const char *p = path ? path : own ? own.get() : now.c_str();
+    if (!stage_leaf(p)) return false;
+    const char *name = strrchr(p, '/');
+    bool found = false;
     auto &reg = tt_ktm::ktm_reg();
     tt::ScopedLock lk(reg.mu);
     for (auto &kv : reg.txs)
         for (auto &f : ((tt_ktm::tx_state *)kv.second->u.custom.data)->staged_files) {
             const std::string &stage = f.second.stage_unix;
             size_t at = stage.rfind('/');   /* the names are unique, the folder may be reached another way */
-            if (at != std::string::npos && !stage.compare(at, std::string::npos, name))
+            if (at != std::string::npos && !stage.compare(at, std::string::npos, name)) {
                 f.second.own_delete = (uint8_t)(gone ? f.second.own_delete | how : f.second.own_delete & ~how);
+                found = true;
+            }
         }
+    return found;
 }
 
 DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, void *ctx), void *ctx)
@@ -989,6 +1005,12 @@ static WINAPI BOOL tt_CreateDirectoryTransactedA(const char *templ, const char *
     return pCD ? pCD(dir, sa) : FALSE;
 }
 
+/* the handle's name is looked up while it is the staged one: tt_tx_stage_placed */
+static HANDLE stage_opened(HANDLE h)
+{
+    if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) tt::Malloc<char> name(tt_file_path_dup(o.get()));
+    return h;
+}
 static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, void *sa,
                                DWORD disp, DWORD flags, HANDLE templ, HANDLE tx)
 {
@@ -1089,7 +1111,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                     continue;
                 }
             }
-            return hf;
+            return stage_opened(hf);
         }
 
         bool exists = false;
@@ -1159,7 +1181,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                         old_stage = std::move(it->second.stage_unix);
                     bool noreplace = (!was_deleted && disp == DISP_CREATE_NEW);
                     if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
-                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace, (uint8_t)((flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) != 0) };
+                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace, (uint8_t)((flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) != 0), {}, need_copy };
                 }
             }
         }
@@ -1177,7 +1199,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
         if (!old_stage.empty()) (void)unlink(old_stage.c_str());
         if (!was_deleted && exists && (disp == DISP_CREATE_ALWAYS || disp == DISP_OPEN_ALWAYS))
             tt_set_last_error(ERROR_ALREADY_EXISTS);
-        return hf;
+        return stage_opened(hf);
     }
     tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
     return INVALID_HANDLE_VALUE;
@@ -1402,6 +1424,11 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
             }
             if (same && src_name == dst_name) return TRUE;
 
+            struct stat stage_st{};
+            if (src_is_staged && !lstat(src_stage.c_str(), &stage_st) && tt_share_path_delete_pending(stage_st.st_dev, stage_st.st_ino)) {
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
             struct stat dst_st{};
             bool dst_exists = dst_staged || (!dst_deleted && lstat(dst_unix.c_str(), &dst_st) == 0);
             if (dst_exists && !same && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */)) {
@@ -1411,7 +1438,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
 
             std::string new_stage_unix;
             std::u16string new_stage_win;
-            bool placed = false;
+            bool placed = false, linked = false;
             for (int tries = 0; tries < 8; tries++) {
                 if (!tx_make_stage_path(dst_unix, tx_seq, tx_next_stage_seq(), new_stage_unix, new_stage_win)) {
                     tt_set_last_error(ERROR_PATH_NOT_FOUND);
@@ -1419,7 +1446,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                 }
                 if (src_is_staged) {
                     if (link(src_stage.c_str(), new_stage_unix.c_str()) == 0) {
-                        placed = true;
+                        placed = linked = true;
                         break;
                     }
                     int le = errno;
@@ -1451,6 +1478,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
 
             std::string old_dst_stage;
             bool tx_inactive = false, stale = false;
+            uint8_t own_delete = 0;
             {
                 auto &reg = tt_ktm::ktm_reg();
                 tt::ScopedLock lk(reg.mu);
@@ -1461,6 +1489,11 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                     if (src_is_staged) {
                         if (sit == t->staged_files.end() || sit->second.deleted || sit->second.stage_unix != src_stage)
                             stale = true;
+                        else if (linked) {   /* an open handle follows a rename, not a link: its DELETE_ON_CLOSE deletes the moved file */
+                            (void)unlink(new_stage_unix.c_str());
+                            if (rename(src_stage.c_str(), new_stage_unix.c_str())) stale = true;   /* gone meanwhile */
+                            else own_delete = sit->second.own_delete;
+                        }
                     } else if (sit != t->staged_files.end()) {
                         stale = true;
                     }
@@ -1475,7 +1508,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                         sent.deleted = true;
                         bool noreplace = same ? src_noreplace : (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
                         if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
-                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace, 0, dst_name };
+                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace, own_delete, dst_name };
                     }
                 }
             }

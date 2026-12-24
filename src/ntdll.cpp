@@ -1489,7 +1489,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     tt_NtClose(h);
     return st;
 }
-extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);   /* kernel32_p3_ext.cpp */
+extern bool tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);   /* kernel32_p3_ext.cpp */
 static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
 {
     NTSTATUS pst = 0;
@@ -2121,6 +2121,8 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             if (!fstat(o->u.file.fd, &st) && S_ISREG(st.st_mode) && ::tt_vm_file_is_mapped(st.st_dev, st.st_ino))
                 return io->Status = ST_CANNOT_DELETE;
         }
+        if ((dflags & 3u) == 3u && tt_tx_stage_gone(o.get(), nullptr, 0, true))
+            return io->Status = (NTSTATUS_)0xC0190001;   /* STATUS_TRANSACTIONAL_CONFLICT (sweep309 q1440.stage.*.handle_Ex_POSIX.*) */
         extern NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags);
         NTSTATUS_ s = tt_file_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;

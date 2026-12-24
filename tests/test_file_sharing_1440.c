@@ -7,6 +7,7 @@
  *       inherit   an inherited handle keeps its file busy from CreateProcess on, whatever the parent closes, and no longer
  *                 than the child has it; a program file cannot be deleted or written from CreateProcess on
  *       undo      who takes a deletion back: two handles, in one and in two processes, as recorded (sweep309 q1440.undo.*)
+ *       stage     a file of a transaction that an open handle is to delete, as recorded (sweep309 q1440.stage.*)
  *       child ... the other process */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -329,6 +330,44 @@ static void undo(void)
     ends(g_other, 0);
 }
 
+/* ---- stage: DELETE of a transacted handle, MoveFileTransacted, and the end of both in either order */
+static void stage(void)
+{
+    HMODULE ktm = LoadLibraryW(L"ktmw32.dll"), k32 = GetModuleHandleW(L"kernel32.dll");
+    HANDLE (WINAPI *create)(void *, void *, DWORD, DWORD, DWORD, DWORD, LPWSTR) = (void *)GetProcAddress(ktm, "CreateTransaction");
+    BOOL (WINAPI *commit)(HANDLE) = (void *)GetProcAddress(ktm, "CommitTransaction"), (WINAPI *rollback)(HANDLE) = (void *)GetProcAddress(ktm, "RollbackTransaction");
+    HANDLE (WINAPI *open)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE, HANDLE, void *, void *) = (void *)GetProcAddress(k32, "CreateFileTransactedW");
+    BOOL (WINAPI *move)(LPCWSTR, LPCWSTR, void *, void *, DWORD, HANDLE) = (void *)GetProcAddress(k32, "MoveFileTransactedW");
+    BOOL (WINAPI *attrs)(LPCWSTR, int, void *, HANDLE) = (void *)GetProcAddress(k32, "GetFileAttributesTransactedW");
+    static const char *const how[4] = { "nothing open", "DELETE_ON_CLOSE", "FileDispositionInfo", "Ex POSIX" }, *const end[3] = { "closed, commit", "commit, closed", "closed, rollback" };
+    /* inside after the move, inside after the close, outside after the end, outside after the close: 1 the old name, 2 the new one, - not asked */
+    static const char *const want[2][4][3] = {
+        { { "2-2-", "2-2-", "2-0-" }, { "200-", "2-22", "200-" }, { "000-", "0-11", "000-" }, { "222-", "2-22", "220-" } },
+        { { "2-2-", "2-2-", "2-1-" }, { "200-", "2-22", "201-" }, { "000-", "0-11", "001-" }, { "222-", "2-22", "221-" } } };
+    WCHAR a[MAX_PATH], b[MAX_PATH];
+    in_dir(a, L"sa"); in_dir(b, L"sb");
+    for (int made = 0; made < 2; made++) for (int i = 0; i < 4; i++) for (int c = 0; c < 3; c++) {
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        char got[5] = "----";
+        if (made) CHECK(put(a), "%ls", a);
+        HANDLE t = create(NULL, NULL, 0, 0, 0, 0, NULL), h = open(a, GENERIC_READ | GENERIC_WRITE | DELETE, 7, NULL, OPEN_ALWAYS, i == 1 ? FILE_FLAG_DELETE_ON_CLOSE : 0, NULL, t, NULL, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "CreateFileTransactedW");
+        if (!i) { CloseHandle(h); h = NULL; }
+        if (i == 2) CHECK(set(h, SET_TRUE), "FileDispositionInfo");
+        if (i == 3) CHECK(!set(h, EX_POSIX) && GetLastError() == 6800 /* ERROR_TRANSACTIONAL_CONFLICT */, "FileDispositionInfoEx with POSIX semantics");
+        SetLastError(0);
+        BOOL ok = move(a, b, NULL, NULL, 0, t);
+        CHECK(ok == (i != 2) && (ok || GetLastError() == 5), "%d %s, %s: MoveFileTransacted %d", made, how[i], end[c], ok);
+        got[0] = (char)('0' + attrs(a, 0, &d, t) + 2 * attrs(b, 0, &d, t));
+        if (h && c != 1) { CHECK(CloseHandle(h), "CloseHandle"); h = NULL; got[1] = (char)('0' + attrs(a, 0, &d, t) + 2 * attrs(b, 0, &d, t)); }
+        CHECK(c == 2 ? rollback(t) : commit(t), "%d %s, %s: the end of the transaction", made, how[i], end[c]);
+        got[2] = (char)('0' + there(a) + 2 * there(b));
+        if (h) { CHECK(CloseHandle(h), "CloseHandle"); got[3] = (char)('0' + there(a) + 2 * there(b)); }
+        CHECK(!strcmp(got, want[made][i][c]), "%d %s, %s: %s, not %s", made, how[i], end[c], got, want[made][i][c]);
+        CloseHandle(t); DeleteFileW(a); DeleteFileW(b);
+    }
+}
+
 static int child(int argc, WCHAR **argv)
 {
     if (argc < 4) return 0;
@@ -381,7 +420,7 @@ int wmain(int argc, WCHAR **argv)
     WCHAR t[MAX_PATH], p[MAX_PATH];
     GetModuleFileNameW(NULL, g_self, MAX_PATH);
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
-    static const struct { const WCHAR *name; void (*run)(void); } PARTS[] = { { L"calls", calls }, { L"rules", rules }, { L"errors", errors }, { L"inherit", inherit }, { L"undo", undo } };
+    static const struct { const WCHAR *name; void (*run)(void); } PARTS[] = { { L"calls", calls }, { L"rules", rules }, { L"errors", errors }, { L"inherit", inherit }, { L"undo", undo }, { L"stage", stage } };
     GetTempPathW(MAX_PATH, t);
     swprintf(g_dir, MAX_PATH, L"%lstt_fshare_%lu", t, GetCurrentProcessId());
     if (!CreateDirectoryW(g_dir, NULL)) return 2;

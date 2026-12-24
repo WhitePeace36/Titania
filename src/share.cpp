@@ -711,6 +711,13 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
     entry_unlock(e);
     return st_mark;
 }
+/* the file stays: a transaction puts it in its place, what its handles asked for ended with that */
+void tt_share_keep(dev_t dev, ino_t ino)
+{
+    if (!any_pending()) return;
+    if (entry *e = attach(dev, ino)) { set_pending(e, false); release(e); }
+}
+
 /* DeleteFile / RemoveDirectory (dir): what Windows does with an open for DELETE (sharing everything)
  * and a POSIX disposition: ERROR_SHARING_VIOLATION when an open does not share delete,
  * ERROR_ACCESS_DENIED when the file is delete-pending; the name goes at once */

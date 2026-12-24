@@ -45,6 +45,7 @@
 
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
+void tt_share_keep(dev_t dev, ino_t ino);   /* share.cpp */
 extern NTSTATUS tt_obj_resolve_name(const void *oa_ptr, std::u16string &out, bool need_name, ULONG *attrs_out);
 
 namespace {
@@ -601,10 +602,13 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
     int err = 0;
     /* all new content is on the disk before the first name changes: after a power cut a file is the old or the new one */
     for (auto it = staged.begin(); it != staged.end() && !err; ++it) {
-        const TxStagedFile &sf = it->second;
+        TxStagedFile &sf = it->second;
         if (sf.target_unix.empty()) continue;
-        (sf.deleted ? last : todo).push_back({ it, named(sf.deleted ? sf.target_unix : sf.stage_unix).st_ino });
+        struct stat st = named(sf.deleted ? sf.target_unix : sf.stage_unix);
+        if (!sf.deleted && !st.st_ino && sf.of_file && (sf.own_delete & 2)) { sf.deleted = true; st = named(sf.target_unix); }   /* (sweep309 q1440.stage.file_there_before.*) */
+        (sf.deleted ? last : todo).push_back({ it, st.st_ino });
         if (sf.deleted) continue;
+        if (st.st_ino) tt_share_keep(st.st_dev, st.st_ino);   /* a handle that is still open to delete it does not any more (sweep309 q1440.stage.*) */
         err = sync_file(sf.stage_unix);
         if (err == ENOENT && sf.own_delete) err = 0;
     }

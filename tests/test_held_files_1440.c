@@ -734,6 +734,7 @@ static void test_stages(void)
             ok = (k = ReOpenFile(h, DELETE, 7, 0)) != INVALID_HANDLE_VALUE && SetFileInformationByHandle(h, FileRenameInfo, &to, sizeof to)
                  && SetFileInformationByHandle(k, (FILE_INFO_BY_HANDLE_CLASS)21, &keep, sizeof keep) && CloseHandle(k);
         }
+        else if (i == 2) ok = !SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, (void *)&ex[i], sizeof ex[i]) && GetLastError() == 6800;   /* sweep309 q1440.stage.*.handle_Ex_POSIX.* */
         else if (i < 4) ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21 /* FileDispositionInfoEx */, (void *)&ex[i], sizeof ex[i]);
         else if (i == 4) ok = !nt_set(h, io, &yes, sizeof yes, 13 /* FileDispositionInformation */);
         else if (i == 5) ok = (k = ReOpenFile(h, DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE)) != INVALID_HANDLE_VALUE && CloseHandle(k);
@@ -748,7 +749,7 @@ static void test_stages(void)
         CHECK(ok && CloseHandle(h), "%s", ways[i]);
         CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "another file");
         ok = commit(t);
-        CHECK(ok && !there(f[0]) && holds(f[1], "NEW", 3) && there(f[2]) == (i == 7 || i == 13), "%s, then a commit: %d, there %d, the other one %d, the new name %d",
+        CHECK(ok && there(f[0]) == (i == 2) && holds(f[1], "NEW", 3) && there(f[2]) == (i == 7 || i == 13), "%s, then a commit: %d, there %d, the other one %d, the new name %d",
               ways[i], ok, there(f[0]), there(f[1]), there(f[2]));
         CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]); DeleteFileW(f[2]);
     }
