@@ -362,17 +362,18 @@ static void test_messages(void)
     }
     if (di) IDirectInput8_Release(di);
     /* on a compositor, raw input follows its keyboard focus, not the program's active window: after
-     * SetActiveWindow(NULL) the focused process still gets WM_INPUT (bug: active_hwnd decided, so all
+     * SetForegroundWindow(desktop) the focused process still gets WM_INPUT (bug: active_hwnd decided, so all
      * raw input without RIDEV_INPUTSINK stopped until the next focus change) */
     char wd[64] = "";   /* (tests/run_tests.sh runs headless with WAYLAND_DISPLAY=titania-none-<pid>) */
     if (GetEnvironmentVariableA("WAYLAND_DISPLAY", wd, sizeof wd) && strncmp(wd, "titania-none-", 13)) {
         pump();
-        SetActiveWindow(NULL);
+        SetForegroundWindow(GetDesktopWindow());   /* (SetActiveWindow(NULL) changes nothing) */
+        CHECK(GetActiveWindow() == NULL);
         nraw = 0;
         tap(K_A);
         pump();
         CHECK(nraw == 2 && raw_[0].Flags == RI_KEY_MAKE && raw_[1].Flags == RI_KEY_BREAK);
-        SetActiveWindow(top);
+        SetForegroundWindow(top);
         pump();
     }
     rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
