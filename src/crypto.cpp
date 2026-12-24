@@ -17,6 +17,7 @@
 #include "crypt_int.h"
 #include "nls.h"
 #include <openssl/evp.h>
+#include <openssl/sha.h>
 #include <openssl/core_names.h>
 #include <openssl/rand.h>
 #include <openssl/hmac.h>
@@ -3702,6 +3703,11 @@ TT_EXPORTS("rsabase", rsabase_csp,
 /* SHA-256 for other subsystems (AppContainer SIDs) */
 bool tt_sha256(const void *data, size_t n, uint8_t out[32])
 {
-    unsigned int len = 32;
-    return EVP_Digest(data, n, out, &len, EVP_sha256(), NULL) == 1 && len == 32;
+    /* not EVP_Digest: each program start hashes the names of the network cards, and the first digest through EVP
+     * sets up OpenSSL's provider and its list of names for it (4 million instructions) */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    SHA256_CTX c;
+    return SHA256_Init(&c) && SHA256_Update(&c, data, n) && SHA256_Final(out, &c);
+#pragma GCC diagnostic pop
 }
