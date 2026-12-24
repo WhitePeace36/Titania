@@ -926,6 +926,18 @@ static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
     set_thread_token(thr, k);
     return TRUE;
 }
+namespace tt_sec { bool token_unblob(token *t, const uint8_t *buf, uint32_t size); }
+extern "C++" uint64_t tt_sec_effective_token_serial(void)
+{
+    token *src = tt_thread_has_teb() ? thread_token(tt_current()) : nullptr;
+    if (src) {
+        uint64_t s = __atomic_load_n(&src->serial, __ATOMIC_ACQUIRE);
+        token_unref(src);
+        return s;
+    }
+    token *p = process_token();
+    return __atomic_load_n(&p->serial, __ATOMIC_ACQUIRE);
+}
 extern "C++" void *tt_sec_capture_pipe_token(int level, bool effective_only)
 {
     token *src = thread_token(tt_current());
@@ -942,6 +954,29 @@ extern "C++" void *tt_sec_capture_pipe_token(int level, bool effective_only)
     }
     return t;
 }
+extern "C++" std::vector<uint8_t> tt_sec_pipe_token_blob(void *tok)
+{
+    if (!tok) return {};
+    token *t = (token *)tok;
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t sz = token_blob(t, nullptr, 0);
+        if (!sz) return {};
+        std::vector<uint8_t> out(sz);
+        if (token_blob(t, out.data(), sz) == sz) return out;
+    }
+    return {};
+}
+extern "C++" void *tt_sec_pipe_token_from_blob(const uint8_t *buf, size_t size, int level)
+{
+    if (!buf || size < 12 || size > (1u << 20)) return nullptr;
+    uint32_t raw_kind = 0;
+    memcpy(&raw_kind, buf + 8, 4);   /* offsetof(tok_blob, kind) == 8 */
+    DWORD kind = imp_kind(level) | (raw_kind & IMP_ANONYMOUS);
+    token *t = token_new(kind);
+    if (!token_unblob(t, buf, (uint32_t)size)) { token_unref(t); return nullptr; }
+    t->kind = kind;
+    return t;
+}
 extern "C++" void tt_sec_ref_pipe_token(void *tok) { if (tok) token_ref((token *)tok); }
 extern "C++" void tt_sec_release_pipe_token(void *tok) { token_unref((token *)tok); }
 /* the client of a named pipe runs as the same user: its token is captured at open (static) or write (dynamic)
@@ -953,16 +988,14 @@ static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
     extern int tt_pipe_client_imp_level(tt_object *o, void **tok_out);
     void *ctok = nullptr;
     int level = tt_pipe_client_imp_level(r.get(), &ctok);
-    if (level < 0) { tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */); return FALSE; }
-    if (ctok) {
-        token *t = token_copy((token *)ctok, ((token *)ctok)->kind);
-        token_unref((token *)ctok);
-        set_thread_token(tt_current(), t);
-    } else {
-        token *t = token_copy(process_token(), imp_kind(level));
-        token_of_user(t);   /* TKS-2: cross-process client token does not inherit service's SeDebugPrivilege */
-        set_thread_token(tt_current(), t);
+    if (level < 0 || !ctok) {
+        if (ctok) token_unref((token *)ctok);
+        tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */);
+        return FALSE;
     }
+    token *t = token_copy((token *)ctok, ((token *)ctok)->kind);
+    token_unref((token *)ctok);
+    set_thread_token(tt_current(), t);
     return TRUE;
 }
 /* the default DACL of a token: the user (or its owner) and SYSTEM full access, the logon session read
