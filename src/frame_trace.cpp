@@ -2,7 +2,7 @@
  * Frame times: why a game stutters, from its log (TITANIA_DEBUG, or TITANIA_FRAME_TRACE=1 for these lines alone).
  *
  * One line for each hitch (a frame, from one present's return to the next one's, of at least 2.5 times the usual
- * length) with where its time went, and one summary per swapchain every 10 s. Everything a program presents passes
+ * length, or 100 ms) with where its time went, and one summary and one usual frame's line per swapchain every 10 s. Everything a program presents passes
  * here: Vulkan's thunks (DXVK, VKD3D-Proton, native games, windows of other processes) and eglSwapBuffers.
  * The timed functions replace the plain ones when they are looked up; without tracing this file does nothing.
  */
@@ -61,7 +61,8 @@ namespace {
 constexpr uint64_t MS = 1000000, PERIOD = 10000 * MS;
 constexpr uint64_t HITCH_MIN = 10 * MS;   /* a shorter frame is no hitch, however short the usual one (a menu at 1000 fps) */
 constexpr unsigned USUAL = 32, WARM_UP = 16;   /* the usual length: the median of the last USUAL frames, once there are WARM_UP */
-constexpr unsigned LINES = 10;   /* hitch lines per swapchain and period; one of 100 ms or longer than all before it is always written, the rest are counted */
+constexpr uint64_t ALWAYS = 100 * MS;   /* a frame of this length is a hitch, however long the usual one */
+constexpr unsigned LINES = 10, MOST_LINES = 100;   /* hitch lines per swapchain and period; one of ALWAYS or longer than all before it is written up to MOST_LINES, the rest are counted */
 constexpr unsigned CHAINS = 16, STEPS = 1000;
 constexpr uint64_t LATE_MIN = 5 * MS, LONG_WAIT = 5 * MS;
 constexpr unsigned THREADS = 512, SLOTS = 1024;
@@ -79,11 +80,13 @@ struct chain {
     uint32_t usual[USUAL], usual_cpu[USUAL], frames;   /* microseconds; of all threads */
     uint32_t frame_calls[TT_CALLS];   /* the counters at its start */
     uint64_t watched;   /* the frame (its `last`) whose threads the watcher has looked at */
+    uint64_t usual_frame, usual_at;   /* the last one that it looked at from its start on, late or not; when there was a line of such a one */
     char line[1300], more[200], summary[1300];   /* of the frame that has just ended, until all swapchains of its present are done */
     uint64_t line_from;   /* the frame of `line`, until its threads have been read */
+    bool line_usual;   /* it was no hitch */
     /* the current period */
     uint64_t start, longest, hitch_ns, hitch_longest;
-    uint32_t n, hitches, changes, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
+    uint32_t n, hitches, lines, changes, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
     spent hitch[TT_FRAME_CAUSES];
     uint32_t calls[TT_CALLS];   /* the counters at its start */
 };
@@ -109,7 +112,10 @@ used at_end[THREADS];   /* the same at the end of the frame */
 constexpr uint64_t SAMPLE_FOR = 1000 * MS;   /* of one frame: what the rings hold, and the end for a program that does not present any more */
 constexpr uint64_t LEAST = 3 * MS, SOME = 50000;   /* the CPU time (samples) and the bytes read that a line is written about */
 constexpr size_t PAGE = 4096, RING = 4 * PAGE;
-struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended) */
+struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; uint32_t looks, handling, together; uint64_t head; uintptr_t block; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended); handling: at how many looks its tt_exc_bt
+ * had an exception; together: at how many another thread had the same `block`, where its newest sample since the last look was (0: in a module) */
+/* threads that have raised exceptions, by thread ID: how many it handles now (its tt_exc_bt.n; that stays when a handler jumps out) */
+struct alignas(64) raiser { uint32_t tid; const int *depth; } raisers[SLOTS];
 int no_samples;   /* why the kernel gave none of a thread, or 0 */
 int refused = -1;   /* why the kernel does not let us (errno); -1: not known yet */
 pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;   /* late, at_end, samples, no_samples */
@@ -205,7 +211,7 @@ void put_summary(char *out, size_t size, chain &c, uint64_t t)
     put_calls(out + n, size - (size_t)n, c.calls);
     c.start = t;
     c.longest = c.hitch_ns = c.hitch_longest = 0;
-    c.n = c.hitches = c.changes = 0;
+    c.n = c.hitches = c.lines = c.changes = 0;
     memset(c.tenths, 0, sizeof c.tenths);
     memset(c.hitch, 0, sizeof c.hitch);
 }
@@ -219,7 +225,7 @@ chain &claim(uint64_t key, const char *api, bool d3d, HWND hwnd, uint64_t t)
         if (c.last < best->last) best = &c;
     }
     memset(best, 0, sizeof *best);
-    best->key = key; best->api = api; best->d3d = d3d; best->hwnd = hwnd; best->start = best->last = t;
+    best->key = key; best->api = api; best->d3d = d3d; best->hwnd = hwnd; best->start = best->last = best->usual_at = t;
     for (int i = 0; i < TT_CALLS; i++) best->calls[i] = best->frame_calls[i] = __atomic_load_n(&call_counts[i].n, __ATOMIC_RELAXED);
     return *best;
 }
@@ -278,6 +284,17 @@ int open_samples(uint32_t id, bool off)   /* id 0: this thread */
     a.disabled = off;
     return (int)syscall(SYS_perf_event_open, &a, id, -1, -1, PERF_FLAG_FD_CLOEXEC);
 }
+__attribute__((format(printf, 4, 5))) void append(char *out, size_t size, size_t &n, const char *format, ...)
+{
+    va_list v;
+    va_start(v, format);
+    if (n < size) n += (size_t)vsnprintf(out + n, size - n, format, v);
+    va_end(v);
+}
+/* Where a thread is asleep, looked at as often as sample_busy runs: a wait shorter than LONG_WAIT, or one that Titania does not know, is
+ * not in `waits`. call_at: the innermost return address into the program or its DLLs on its stack (0: none), and where that lies there */
+struct nap { uintptr_t slot, call_at; int nr; uint32_t n; char in[40]; };
+struct napping { uint32_t tid, looks, asleep; nap at[3]; } naps[24];   /* late_mu; the watcher alone writes them. tid 0: free */
 void forget_samples(void)
 {
     for (sampled &s : samples) {
@@ -289,6 +306,95 @@ void forget_samples(void)
     }
     tt::ScopedLock l(late_mu);
     no_samples = 0;
+    memset(naps, 0, sizeof naps);
+}
+/* what the kernel says about a thread; false: it runs */
+struct kernel_place { char in[64]; int nr; uintptr_t sp, pc; };   /* in: the kernel's function, "0": it does not sleep */
+bool kernel_place_of(uint32_t id, kernel_place &k)
+{
+    char path[64], regs[256];
+    auto get = [&](const char *what, char *out, int size) {
+        snprintf(path, sizeof path, "/proc/self/task/%u/%s", id, what);
+        out[0] = 0;
+        if (FILE *f = fopen(path, "re")) { if (!fgets(out, size, f)) out[0] = 0; fclose(f); }
+        out[strcspn(out, "\n")] = 0;
+    };
+    get("wchan", k.in, sizeof k.in);
+    get("syscall", regs, sizeof regs);   /* "202 0x.. (6 arguments) sp pc", "-1 sp pc" (a page fault) or "running" */
+    char *pc = strrchr(regs, ' ');
+    if (!pc) return false;
+    *pc = 0;
+    const char *sp = strrchr(regs, ' ');
+    k.nr = atoi(regs);
+    k.sp = sp ? (uintptr_t)strtoull(sp, NULL, 16) : 0;
+    k.pc = (uintptr_t)strtoull(pc + 1, NULL, 16);
+    return true;
+}
+bool is_return_address(uintptr_t a) { uint8_t b[7]; return tt_seh_safe_read(a - 7, b, 7) && tt::call_before(b + 7); }
+/* the watcher: the threads that have used CPU time since the last look (`ran`), the busiest first, from then on until the frame is over */
+void look_at_naps(const used *ran, unsigned n)
+{
+    static uintptr_t stack[1024];
+    for (napping &s : naps) {
+        uint32_t id = s.tid;
+        if (!id) {
+            const used *top = nullptr;
+            for (const used *u = ran; u < ran + n; u++)
+                if (u->ns && (!top || u->ns > top->ns) && u->tid != tid() &&
+                    std::none_of(std::begin(naps), std::end(naps), [u](const napping &x) { return x.tid == u->tid; })) top = u;
+            if (!top) break;
+            id = top->tid;
+        }
+        kernel_place k;
+        nap found = {}, *same = nullptr;
+        const bool asleep = kernel_place_of(id, k) && strcmp(k.in, "0");
+        if (asleep) {
+            k.in[sizeof found.in - 1] = 0;
+            for (nap &x : s.at) {   /* (the walk is needed once for a place) */
+                uintptr_t now_there = 0;
+                if (x.n && x.nr == k.nr && !strcmp(x.in, k.in) && (x.call_at ? x.slot >= k.sp && tt_seh_safe_read(x.slot, &now_there, sizeof now_there) && now_there == x.call_at : x.slot == k.sp)) { same = &x; break; }
+            }
+            if (!same) {
+                found.slot = k.sp; found.nr = k.nr; strcpy(found.in, k.in);
+                size_t have = 0;   /* (a page at a time: the stack may end before) */
+                for (size_t part; have < sizeof stack; have += part) {
+                    part = std::min(sizeof stack - have, PAGE - (k.sp + have) % PAGE);
+                    if (!tt_seh_safe_read(k.sp + have, (char *)stack + have, part)) break;
+                }
+                const size_t words = have / sizeof *stack;
+                for (size_t i = 0; i < words; i++) {
+                    if (stack[i] < 0x10000 || tt_code_is_titania((void *)stack[i])) continue;
+                    if (const tt::module_loc m = tt::locate_module_by_addr((void *)stack[i]); !m.found || m.builtin || !is_return_address(stack[i])) continue;
+                    found.call_at = stack[i]; found.slot = k.sp + i * sizeof *stack;
+                    break;
+                }
+            }
+        }
+        tt::ScopedLock l(late_mu);
+        s.tid = id;
+        s.looks++;
+        s.asleep += asleep;
+        if (asleep && !same)
+            for (nap &x : s.at) if (!x.n) { x = found; same = &x; break; }
+        if (same) same->n++;
+    }
+}
+/* " (asleep at 19 of 23 looks: futex_do_wait (system call 202), perhaps game.exe+0x5a58 18 x, ...)" */
+int put_naps(char *out, size_t size, napping &s)
+{
+    std::sort(std::begin(s.at), std::end(s.at), [](const nap &x, const nap &y) { return x.n > y.n; });
+    size_t n = 0;
+    append(out, size, n, " (asleep at %u of %u looks", s.asleep, s.looks);
+    const char *sep = ": ";
+    for (const nap &x : s.at) {
+        if (!x.n) break;
+        char at[96] = "";
+        if (x.call_at) tt_code_name((void *)x.call_at, at, sizeof at);
+        append(out, size, n, "%s%s (system call %d)%s%s %u x", sep, x.in, x.nr, at[0] ? ", perhaps " : "", at, x.n);
+        sep = ", ";
+    }
+    append(out, size, n, ")");
+    return (int)std::min(n, size - 1);
 }
 /* the page faults of a thread so far: of memory, and from the disk. false: it has ended */
 bool page_faults(uint32_t id, uint64_t (&n)[2])
@@ -321,13 +427,38 @@ void stop_sampling(sampled &s)
 used seen[THREADS];
 unsigned n_seen;
 uint64_t seen_at;
+bool library(uintptr_t a, dl_find_object *lib);
 void sample_busy(void)
 {
     static used all[THREADS], busy[THREADS];
+    for (sampled &s : samples) {
+        s.block = 0;
+        if (!s.ring || s.to) continue;
+        struct { perf_event_header h; uint64_t pc; } e = {};
+        const uint64_t head = __atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE);
+        if (head != s.head && head >= sizeof e && head <= RING) memcpy(&e, (const char *)s.ring + PAGE + head - sizeof e, sizeof e);
+        s.head = head;
+        dl_find_object lib;
+        const uintptr_t pc = (uintptr_t)e.pc;
+        if (e.h.type == PERF_RECORD_SAMPLE && e.h.size == sizeof e && !tt_code_is_titania((void *)pc) && !tt::locate_module_by_addr((void *)pc).found && !library(pc, &lib)) s.block = pc / 0x200;
+    }
+    for (sampled &s : samples) {
+        if (!s.ring || s.to) continue;
+        const bool together = s.block && std::any_of(std::begin(samples), std::end(samples), [&s](const sampled &x) { return &x != &s && x.block == s.block; });
+        const raiser &x = raisers[s.tid % SLOTS];
+        const int *at = __atomic_load_n(&x.depth, __ATOMIC_RELAXED);
+        int depth = 0;
+        if (__atomic_load_n(&x.tid, __ATOMIC_ACQUIRE) != s.tid || !tt_seh_safe_read((uintptr_t)at, &depth, sizeof depth)) depth = 0;   /* (it may have ended) */
+        tt::ScopedLock l(late_mu);
+        s.looks++;
+        s.handling += depth > 0;
+        s.together += together;
+    }
     const uint64_t t = now(), span = t - seen_at;
     const unsigned n = read_clocks(all);
     memcpy(busy, all, n * sizeof *all);
     since(busy, n, seen, n_seen);
+    look_at_naps(busy, n);
     for (sampled &s : samples) {
         if (s.ring) continue;
         used *top = nullptr;
@@ -335,7 +466,7 @@ void sample_busy(void)
             if (u->ns * 20 >= span && (!top || u->ns > top->ns) && u->tid != tid() &&
                 std::none_of(std::begin(samples), std::end(samples), [u](const sampled &x) { return x.tid == u->tid; })) top = u;
         if (!top) break;
-        sampled fresh = { top->tid, 0, open_samples(top->tid, false), nullptr, now(), 0, {} };
+        sampled fresh = { top->tid, 0, open_samples(top->tid, false), nullptr, now(), 0, {}, 0, 0, 0, 0, 0 };
         top->ns = 0;
         void *ring = fresh.fd < 0 ? MAP_FAILED : mmap(NULL, PAGE + RING, PROT_READ | PROT_WRITE, MAP_SHARED, fresh.fd, 0);
         const int error = errno;
@@ -397,32 +528,23 @@ const char *library_name(const dl_find_object &lib, char (&path)[1024])
 bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* false: it did not sleep, look again */
 {
     static uintptr_t stack[8192];
-    char path[64], in[64] = "", regs[256] = "", text[sizeof stuck.text];
-    auto get = [&](const char *what, char *out, int size) {
-        snprintf(path, sizeof path, "/proc/self/task/%u/%s", id, what);
-        if (FILE *f = fopen(path, "re")) { if (!fgets(out, size, f)) out[0] = 0; fclose(f); }
-        out[strcspn(out, "\n")] = 0;
-    };
-    get("wchan", in, sizeof in);         /* "0": not asleep */
-    get("syscall", regs, sizeof regs);   /* "202 0x.. (6 arguments) sp pc", "-1 sp pc" (a page fault) or "running" */
+    char text[sizeof stuck.text];
+    kernel_place k;
+    const bool in_kernel = kernel_place_of(id, k);
     const double at = (double)(now() - from) / MS;
-    char *pc = strrchr(regs, ' ');
-    if (!pc) snprintf(text, sizeof text, "  %.1f ms into the present: running", at);
+    if (!in_kernel) snprintf(text, sizeof text, "  %.1f ms into the present: running", at);
     else {
-        *pc = 0;
-        const char *sp = strrchr(regs, ' ');
-        const uintptr_t top = sp ? (uintptr_t)strtoull(sp, NULL, 16) : 0;
-        uintptr_t ip = (uintptr_t)strtoull(pc + 1, NULL, 16);
+        const uintptr_t top = k.sp;
+        uintptr_t ip = k.pc;
         size_t words = frame > top ? (frame - top) / sizeof *stack : 0;
         bool whole = words && words <= std::size(stack);   /* the list reaches the present */
         words = std::min(words, std::size(stack));
         if (words && !tt_seh_safe_read(top, stack, words * sizeof *stack)) { words = 0; whole = false; }
-        int n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, in, atoi(regs));
+        int n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, k.in, k.nr);
         const link_map *passed[16];
         unsigned have = 0, printed = 0;   /* (at most 80 bytes each) */
         dl_find_object lib;
         char file[1024];
-        auto calls = [&](uintptr_t a) { uint8_t b[7]; return tt_seh_safe_read(a - 7, b, 7) && tt::call_before(b + 7); };
         auto put = [&](const char *before, uintptr_t a) {
             n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", before, library_name(lib, file), (unsigned long)(a - (uintptr_t)lib.dlfo_map_start));
             passed[have++] = lib.dlfo_link_map;
@@ -434,13 +556,13 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
 #else
         if (uint8_t after; library(ip, &lib) && !strncmp(library_name(lib, file), "linux-", 6) && tt_seh_safe_read(ip, &after, 1)) {
             const size_t caller = (size_t)tt::vsyscall_pushed(after);
-            if (caller < words && calls(stack[caller])) ip = stack[caller];
+            if (caller < words && is_return_address(stack[caller])) ip = stack[caller];
         }
 #endif
         if (library(ip, &lib)) put(" from ", ip);
         else n += snprintf(text + n, sizeof text - (size_t)n, " from %s", tt_code_is_titania((void *)ip) ? "titania" : "?");
         for (size_t i = 0; i < words; i++) {
-            if (!library(stack[i], &lib) || std::find(passed, passed + have, lib.dlfo_link_map) != passed + have || !calls(stack[i])) continue;
+            if (!library(stack[i], &lib) || std::find(passed, passed + have, lib.dlfo_link_map) != passed + have || !is_return_address(stack[i])) continue;
             const char *name = library_name(lib, file);
             if (have < std::size(passed) && (!strncmp(name, "libc.so", 7) || !strncmp(name, "linux-", 6))) { passed[have++] = lib.dlfo_link_map; continue; }   /* (libc waits for others; the vDSO calls nothing) */
             if (printed == 12 || have == std::size(passed)) { whole = false; break; }
@@ -453,15 +575,15 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
         stuck.from = from;
         memcpy(stuck.text, text, sizeof text);
     }
-    return pc && strcmp(in, "0");
+    return in_kernel && strcmp(k.in, "0");
 }
 /* what the late part of the frame [frame, end) was spent on, copied out of the rings */
 struct late_part {
     uint64_t frame, end;
-    uint32_t tid, zero_sleeps;   /* the busiest thread; 0: nobody computed */
+    uint32_t tid, zero_sleeps, looks, handling, together;   /* the busiest thread; 0: nobody computed */
     char name[160];
     int error;   /* why there are no samples, or 0 */
-    bool in_chain, sampled, gaps;   /* gaps: the kernel left samples out (its limit per second, a full ring) */
+    bool usual, in_chain, sampled, gaps;   /* usual: the frame was not late; gaps: the kernel left samples out (its limit per second, a full ring) */
     uint64_t from, to, cpu, faults[2];   /* when it was looked at, and how long it was on the CPU in there; page faults: all but the disk's, the disk's; all ones: not known */
     std::vector<uintptr_t> pc;   /* one for each ms of that outside the kernel */
     uint64_t read[2];
@@ -483,6 +605,9 @@ void copy_samples(const sampled &s, late_part &b)
         else b.faults[0] = UINT64_MAX;
     }
     b.zero_sleeps = __atomic_load_n(&s.zero_sleeps, __ATOMIC_RELAXED);
+    b.looks = s.looks;
+    b.handling = s.handling;
+    b.together = s.together;
     const char *data = (const char *)s.ring + PAGE;
     const uint64_t end = std::min<uint64_t>(__atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE), RING);
     struct { perf_event_header h; uint64_t pc; } e;
@@ -496,25 +621,75 @@ void copy_samples(const sampled &s, late_part &b)
     b.gaps |= end + sizeof e > RING;
     b.sampled = true;
 }
-__attribute__((format(printf, 4, 5))) void append(char *out, size_t size, size_t &n, const char *format, ...)
+/* " (+0x3e0e600 40 %, +0x299800 12 %)": the three blocks of 512 bytes, about the size of a function, with the most of these `count` sorted
+ * samples, as shares of `all`. */
+unsigned percent_of(size_t part, size_t all) { return (unsigned)((part * 100 + all / 2) / all); }
+void put_blocks(char *out, size_t size, size_t &n, const uintptr_t *pc, size_t count, uintptr_t start, size_t all)
 {
-    va_list v;
-    va_start(v, format);
-    if (n < size) n += (size_t)vsnprintf(out + n, size - n, format, v);
-    va_end(v);
+    constexpr uintptr_t BLOCK = 0x200;
+    struct place { uintptr_t at; size_t n; } top[4] = {};   /* (the last one is for the sort) */
+    for (size_t k = 0; k < count;) {
+        place p = { (pc[k] - start) & ~(BLOCK - 1), 0 };
+        for (; k < count && pc[k] - start - p.at < BLOCK; k++) p.n++;
+        top[3] = p;
+        std::stable_sort(top, top + 4, [](const place &u, const place &v) { return u.n > v.n; });
+    }
+    const char *open = " (";
+    for (size_t k = 0; k < 3 && percent_of(top[k].n, all) > 1; k++, open = ", ") append(out, size, n, "%s+%#lx %u %%", open, (unsigned long)top[k].at, percent_of(top[k].n, all));
+    if (open[0] == ',') append(out, size, n, ")");
+}
+/* "code in no module: 97 % of it in one place (0x1faa8230404, 5 different addresses); in an exception, or gone from its handler by a
+ * jump, at 14 of 19 looks; another thread in the same 512 bytes at 0 of 19 looks; private memory 0x1faa8230000, 64 KB, protection 0x40: 100 % (+0x400 97 %, +0x0 3 %)": the shares are of these samples. One place: 64 bytes, as a small loop has, waiting or computing;
+ * the three allocations with the most of them are named */
+void put_made(char *out, size_t size, const late_part &b, const std::vector<uintptr_t> &pc)
+{
+    struct memory { uintptr_t start, end; DWORD type, protect; size_t first, n; } m[16];
+    size_t n = 0, have = 0, most = 0, at = 0;
+    for (size_t i = 0, k = 0; k < pc.size(); k++) {
+        while (pc[k] - pc[i] >= 64) i++;
+        if (k - i + 1 > most) { most = k - i + 1; at = i; }
+    }
+    size_t different = 1;
+    for (size_t k = at + 1; k < at + most; k++) different += pc[k] != pc[k - 1];
+    append(out, size, n, "code in no module: %u %% of it in one place (%#lx, %zu different addresses)", percent_of(most, pc.size()), (unsigned long)pc[at], different);
+    if (b.looks) append(out, size, n, "; in an exception, or gone from its handler by a jump, at %u of %u looks; another thread in the same 512 bytes at %u of %u looks",
+                        b.handling, b.looks, b.together, b.looks);
+    for (size_t i = 0; i < pc.size() && have < std::size(m);) {
+        struct { void *base, *allocation; DWORD allocation_protect; SIZE_T size; DWORD state, protect, type; } q;   /* MEMORY_BASIC_INFORMATION */
+        constexpr DWORD FREE = 0x10000;
+        DWORD e;
+        memory x = { pc[i] & ~(uintptr_t)(PAGE - 1), 0, 0, 0, i, 0 };
+        if (tt_virtual_query((void *)pc[i], &q, sizeof q, &e) && q.state != FREE) {
+            x.type = q.type; x.protect = q.protect;
+            const void *const allocation = q.allocation;
+            if (allocation) x.start = (uintptr_t)allocation;
+            x.end = (uintptr_t)q.base + q.size;
+            for (int k = 0; k < 256 && tt_virtual_query((void *)x.end, &q, sizeof q, &e) && q.state != FREE && q.allocation == allocation && q.size; k++) x.end += q.size;
+        }
+        x.end = std::max(x.end, pc[i] + 1);   /* (free again: each on its own) */
+        i = (size_t)(std::lower_bound(pc.begin(), pc.end(), x.end) - pc.begin());
+        x.n = i - x.first;
+        m[have++] = x;
+    }
+    std::sort(m, m + have, [](const memory &x, const memory &y) { return x.n > y.n; });
+    for (size_t i = 0; i < std::min<size_t>(have, 3); i++) {
+        const memory &x = m[i];
+        append(out, size, n, "; %s memory %#lx", !x.type ? "freed, or Titania's," : x.type == 0x20000 ? "private" : x.type == 0x1000000 ? "image" : "mapped", (unsigned long)x.start);
+        if (x.type) append(out, size, n, ", %lu KB, protection %#x", (unsigned long)((x.end - x.start) >> 10), (unsigned)x.protect);
+        append(out, size, n, ": %u %%", percent_of(x.n, pc.size()));
+        put_blocks(out, size, n, pc.data() + x.first, x.n, x.start, pc.size());
+    }
 }
 /* "82968 "Logic" from 14.1 to 60.1 ms into the frame of 60.1 ms (44.8 ms on the CPU) was in: game.exe 71 % (+0x3e0e600 40 %, ...), Titania 9 %
  * (tt_HeapAlloc 6 %), kernel 8 %; SleepEx(0) 0 x; the process read 12.3 MB, 8.1 MB from the disk". Of a program's module the
- * three places with the most samples are named, by block of 512 bytes, about the size of a function; of Titania the functions */
-__attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &b)
+ * three blocks with the most samples are named; of Titania the functions; made: the samples in no module */
+__attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &b, std::vector<uintptr_t> &made)
 {
-    constexpr uintptr_t BLOCK = 0x200;
     struct group { char name[64]; uintptr_t start; size_t first, n; } g[24];   /* first: of its samples */
-    struct place { uintptr_t at; size_t n; };
     const size_t all = std::max<size_t>(b.pc.size(), (size_t)((b.cpu + MS / 2) / MS));
     size_t n = 0, groups = 0, others = 0;
     out[0] = 0;
-    auto percent = [all](size_t part) { return (unsigned)((part * 100 + all / 2) / all); };
+    auto percent = [all](size_t part) { return percent_of(part, all); };
     if (b.tid && __atomic_load_n(&refused, __ATOMIC_RELAXED) <= 0) {
         append(out, size, n, "%s", b.name);
         if (!b.in_chain) append(out, size, n, " (not in the chain above)");
@@ -532,6 +707,7 @@ __attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &
             if (tt_code_is_titania((void *)pc)) { strcpy(x.name, "Titania"); x.start = (uintptr_t)__executable_start; end = (uintptr_t)etext; }
             else if (const tt::module_loc m = tt::locate_module_by_addr((void *)pc); m.found) { snprintf(x.name, sizeof x.name, "%s%.50s", m.builtin ? "Titania's " : "", m.name); x.start = (uintptr_t)m.base; end = x.start + m.size; }
             else if (library(pc, &lib)) { snprintf(x.name, sizeof x.name, "%.50s", library_name(lib, text)); end = (uintptr_t)lib.dlfo_map_end; }
+            else made.insert(made.end(), b.pc.begin() + (ptrdiff_t)i, std::upper_bound(b.pc.begin() + (ptrdiff_t)i, b.pc.end(), pc));
             const size_t to = std::max(i + 1, (size_t)(std::lower_bound(b.pc.begin(), b.pc.end(), end) - b.pc.begin()));
             x.n = to - i;
             i = to;
@@ -545,8 +721,8 @@ __attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &
             if (b.gaps) strcpy(g[groups - 1].name, "kernel, or not sampled");
         }
         std::sort(g, g + groups, [](const group &x, const group &y) { return x.n > y.n; });
-        append(out, size, n, " from %.1f to %.1f ms into the frame of %.1f ms (%.1f ms on the CPU) was in: ",
-               (double)(b.from - b.frame) / MS, (double)(b.to - b.frame) / MS, (double)(b.end - b.frame) / MS, (double)b.cpu / MS);
+        append(out, size, n, " from %.1f to %.1f ms into the %sframe of %.1f ms (%.1f ms on the CPU) was in: ",
+               (double)(b.from - b.frame) / MS, (double)(b.to - b.frame) / MS, b.usual ? "usual " : "", (double)(b.end - b.frame) / MS, (double)b.cpu / MS);
         const char *sep = "";
         for (size_t i = 0; i < groups; i++) {
             const group &x = g[i];
@@ -559,16 +735,7 @@ __attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &
             tt::own_function f[3];
             const size_t functions = x.start == (uintptr_t)__executable_start ? tt::own_functions(pc, x.n, f, std::size(f)) : 0;
             for (size_t k = 0; k < functions && percent(f[k].count) > 1; k++, open = ", ") append(out, size, n, "%s%s %u %%", open, f[k].name, percent(f[k].count));
-            if (!functions) {
-                place top[4] = {};   /* (the last one is for the sort) */
-                for (size_t k = 0; k < x.n;) {
-                    place p = { (pc[k] - x.start) & ~(BLOCK - 1), 0 };
-                    for (; k < x.n && pc[k] - x.start - p.at < BLOCK; k++) p.n++;
-                    top[3] = p;
-                    std::stable_sort(top, top + 4, [](const place &u, const place &v) { return u.n > v.n; });
-                }
-                for (size_t k = 0; k < 3 && percent(top[k].n) > 1; k++, open = ", ") append(out, size, n, "%s+%#lx %u %%", open, (unsigned long)top[k].at, percent(top[k].n));
-            }
+            if (!functions) put_blocks(out, size, n, pc, x.n, x.start, all);
             if (open[0] == ',') append(out, size, n, ")");
         }
         if (percent(others)) append(out, size, n, "%sothers %u %%", sep, percent(others));
@@ -590,9 +757,11 @@ void write_late_parts(void)
             to_write = b->next;
         }
         char line[1000];
+        std::vector<uintptr_t> made;
         if (testing("slow")) usleep(300000);
-        put_late_part(line, sizeof line, *b);
+        put_late_part(line, sizeof line, *b, made);
         if (line[0]) tt_log("  %s\n", line);
+        if (made.size() >= LEAST / MS) { put_made(line, sizeof line, *b, made); tt_log("  %s\n", line); }
         delete b;
     }
 }
@@ -610,6 +779,7 @@ void *write_lines_later(void *)
 void *watch(void *)
 {
     uint64_t looked = 0, look_again = 0;
+    const uint64_t period = testing("usual") ? 100 * MS : PERIOD;
     for (;;) {
         uint64_t t = now(), next = t + LATE_MIN, frame = 0;
         if (uint64_t p = __atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE)) {
@@ -625,7 +795,12 @@ void *watch(void *)
             for (chain &c : chains) {
                 if (late.frame && (c.last == late.frame || c.line_from == late.frame)) over = false;
                 if (!c.key || c.frames < WARM_UP || c.watched == c.last) continue;
-                uint64_t due = c.last + std::max(LATE_MIN, median(c.usual, c.frames) * 1500);
+                const uint64_t usual = median(c.usual, c.frames) * 1000;
+                uint64_t due = c.last + std::min(std::max(LATE_MIN, usual * 3 / 2), ALWAYS);
+                if (!late.frame && t >= c.usual_at + period) {   /* one frame of each period from its start on, late or not: what does a program do that is slow all the time? */
+                    if (t < c.last + 2 * MS) { due = t; c.usual_frame = c.last; c.usual_at = t - period * 9 / 10; }   /* (if it is not a usual one: again after a tenth of that) */
+                    else next = std::min(next, std::max(t + MS, c.last + usual));
+                }
                 if (due > t) { next = std::min(next, due); continue; }
                 c.watched = c.last;
                 if (c.last != late.frame) frame = c.last;   /* (else another swapchain of the same presents) */
@@ -729,9 +904,9 @@ int put_wait(char *out, size_t size, const waited &w)
  * those and of the three busiest */
 void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t to, late_part &busiest)
 {
-    struct { uint32_t tid; bool has, measured; waited w; uint64_t cpu; } t[8] = {};
+    struct { uint32_t tid; bool has, measured; waited w; uint64_t cpu; napping naps; } t[8] = {};
     unsigned chained = 0, all;
-    uint64_t span = 0, before = to;
+    uint64_t span = 0, before = to, looked_from = 0;
     for (uint32_t id = who; id && chained < 5; chained++) {
         auto &x = t[chained];
         x.tid = id;
@@ -745,6 +920,7 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
         if (late.frame == from) {
             unsigned n = read_clocks(at_end);
             span = now() - late.at;
+            looked_from = late.at;
             read_bytes(busiest.read);
             for (int i = 0; i < 2; i++) busiest.read[i] -= std::min(busiest.read[i], late.read[i]);
             since(at_end, n, late.t, late.n);
@@ -757,6 +933,7 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
                 for (used &b : top) if (u.ns > b.ns) std::swap(b, u);
             }
             for (const used &b : top) if (b.tid) { t[all].tid = b.tid; t[all].cpu = b.ns; t[all].measured = true; t[all].has = wait_of(b.tid, from, to, &t[all].w); all++; }
+            for (unsigned i = 0; i < all; i++) for (const napping &x : naps) if (x.tid == t[i].tid) t[i].naps = x;
             /* the one of the chain that computed, unless that was nothing to speak of: then the busiest of all */
             unsigned most = 0;
             for (unsigned i = 0; i < all; i++) if (t[i].cpu > t[most].cpu && (i < chained || t[most].cpu * 4 < span)) most = i;
@@ -788,10 +965,14 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
         n += (size_t)put_name(out + n, size - n, t[i].tid);
         if (t[i].measured) n += (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS);
         else n += (size_t)snprintf(out + n, size - n, gone(t[i].tid) ? " (ended)" : " not measured");   /* (behind the THREADS that are read) */
-        if (i < chained || !t[i].has) continue;
-        n += (size_t)snprintf(out + n, size - n, " (");
-        n += (size_t)put_wait(out + n, size - n, t[i].w);
-        n += (size_t)snprintf(out + n, size - n, ")");
+        if (i >= chained && t[i].has) {
+            n += (size_t)snprintf(out + n, size - n, " (");
+            n += (size_t)put_wait(out + n, size - n, t[i].w);
+            n += (size_t)snprintf(out + n, size - n, ")");
+        }
+        /* neither the CPU nor the wait that is shown (for half of it) accounts for it: where it was asleep (the last of an entry: longer than ENTRY, and cut at the end) */
+        const uint64_t shown = t[i].cpu + (t[i].has ? t[i].w.to - std::min(t[i].w.to, std::max(t[i].w.from, looked_from)) : 0);
+        if (t[i].naps.asleep && shown + std::max(LONG_WAIT, t[i].has ? span / 2 : 0) <= span) n += (size_t)put_naps(out + n, size - n, t[i].naps);
     }
 }
 
@@ -839,9 +1020,11 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
     chain &c = found ? *found : claim(key, !vk ? "OpenGL" : d3d ? "Direct3D" : "Vulkan", d3d, hwnd, t);
     if (uint64_t len = t > c.last ? t - c.last : 0) {
         add(c, TT_FRAME_PRESENT, from, t, who);
-        const uint64_t usual = c.frames >= WARM_UP && len >= HITCH_MIN ? median(c.usual, c.frames) * 1000 : 0;
+        const bool whole = c.usual_frame == c.last;
+        const uint64_t usual = c.frames >= WARM_UP && (len >= HITCH_MIN || whole) ? median(c.usual, c.frames) * 1000 : 0;
         const double all_cpu = cpu(all, c.all);
-        if (usual && len * 2 > usual * 5) {
+        const bool hitch = usual && len >= HITCH_MIN && (len * 2 > usual * 5 || len >= ALWAYS), sample = !hitch && usual && whole && len * 2 <= usual * 3 && usual * 2 <= len * 3;
+        if (hitch) {
             c.hitches++;
             c.hitch_ns += len;
             for (int i = 0; i < TT_FRAME_CAUSES; i++) {
@@ -850,21 +1033,26 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
                 b.here += a.here; b.others += a.others; b.n += a.n;
                 if (a.longest > b.longest) { b.longest = a.longest; b.tid = a.tid; }
             }
-            if (c.hitches <= LINES || len >= 100 * MS || len > c.hitch_longest) {
+        }
+        if (sample) c.usual_at = t;
+        if (hitch || sample) {
+            if (sample || c.hitches <= LINES || (c.lines < MOST_LINES && (len >= ALWAYS || len > c.hitch_longest))) {
+                c.lines += hitch;
                 char causes[900], thread[160], where[48];
                 put_causes(causes, sizeof causes, c.frame, len, c.d3d);
                 thread[0] = 0;
                 if (c.tid == who)
                     snprintf(thread, sizeof thread, "; this thread: %.1f ms on the CPU, %ld page faults + %ld from the disk, preempted %ld x",
                              cpu(ru, c.ru), ru.ru_minflt - c.ru.ru_minflt, ru.ru_majflt - c.ru.ru_majflt, ru.ru_nivcsw - c.ru.ru_nivcsw);
-                snprintf(c.line, sizeof c.line, "frame hitch: %.1f ms, usually %.1f ms (%s): %s%s; all threads: %.1f ms on the CPU, %ld page faults + %ld from the disk\n",
-                         (double)len / MS, (double)usual / MS, shown(c, where), causes, thread,
+                snprintf(c.line, sizeof c.line, "%s: %.1f ms, usually %.1f ms (%s): %s%s; all threads: %.1f ms on the CPU, %ld page faults + %ld from the disk\n",
+                         hitch ? "frame hitch" : "usual frame", (double)len / MS, (double)usual / MS, shown(c, where), causes, thread,
                          all_cpu, all.ru_minflt - c.all.ru_minflt, all.ru_majflt - c.all.ru_majflt);
                 int n = snprintf(c.more, sizeof c.more, "; all threads: %.1f ms, usually %.1f ms per frame", all_cpu, (double)median(c.usual_cpu, c.frames) / 1000);
                 put_calls(c.more + n, sizeof c.more - (size_t)n, c.frame_calls);
                 c.line_from = c.last;
+                c.line_usual = sample;
             }
-            if (len > c.hitch_longest) c.hitch_longest = len;
+            if (hitch && len > c.hitch_longest) c.hitch_longest = len;
         }
         uint64_t us = len / 1000, step = us / 100, before = c.frames ? c.usual[(c.frames - 1) % USUAL] : us;
         /* a monitor with a variable refresh rate flickers when frame times alternate (4 ms, 9 ms), which is no hitch */
@@ -889,20 +1077,22 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
 void write_lines(uint64_t t, uint64_t present)
 {
     for (chain &c : chains) {
-        char line[1300], more[200], summary[1300], threads[1500], in[sizeof stuck.text] = "";
+        char line[1300], more[200], summary[1300], threads[1750], in[sizeof stuck.text] = "";
         uint32_t who = tid();
         uint64_t from;
+        bool usual;
         {
             tt::ScopedLock l(mu);
             if (c.tid != who || (!c.line[0] && !c.summary[0])) continue;
             memcpy(line, c.line, sizeof line); memcpy(more, c.more, sizeof more); memcpy(summary, c.summary, sizeof summary);
             from = c.line_from;
+            usual = c.line_usual;
             c.line[0] = c.summary[0] = 0;
         }
         if (line[0]) {
             threads[0] = 0;
             late_part *busiest = new late_part {};
-            busiest->frame = from; busiest->end = t;
+            busiest->frame = from; busiest->end = t; busiest->usual = usual;
             put_threads(threads, sizeof threads, who, from, t, *busiest);   /* (first: a slow log must not delay it) */
             { tt::ScopedLock l(mu); c.line_from = 0; }
             if (busiest->tid) put_name(busiest->name, sizeof busiest->name, busiest->tid);
@@ -1104,7 +1294,15 @@ template <size_t N> void *swapped(const swap (&swaps)[N], const char *name, void
 }
 }
 
-__attribute__((noinline, cold)) void tt_frame_count(tt_frame_call what) { __atomic_fetch_add(&call_counts[what].n, 1, __ATOMIC_RELAXED); }
+__attribute__((noinline, cold)) void tt_frame_count(tt_frame_call what)
+{
+    __atomic_fetch_add(&call_counts[what].n, 1, __ATOMIC_RELAXED);
+    if (what != TT_CALL_EXCEPTION) return;
+    raiser &x = raisers[tid() % SLOTS];
+    if (__atomic_load_n(&x.tid, __ATOMIC_RELAXED) == tid()) return;
+    __atomic_store_n(&x.depth, &tt_exc_bt.n, __ATOMIC_RELAXED);
+    __atomic_store_n(&x.tid, tid(), __ATOMIC_RELEASE);
+}
 __attribute__((noinline, cold)) void tt_frame_zero_sleep(void)
 {
     const uint32_t id = tid();

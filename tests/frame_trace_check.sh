@@ -20,7 +20,7 @@ if [ "$FRAME_TRACE_WANT" = none ]; then
     printf '%s\n' "$out" | grep -q '\] frames: \|\] frame hitch: ' && { echo "FAIL: frame lines without tracing"; exit 1; }
     echo "FRAME TRACE CHECKED"; exit 0
 fi
-[ "$n" -ge "${own%-*}" ] && [ "$n" -le "${own#*-}" ] && { [ "$n" -ge 1 ] || [ "$mode" = uneven ]; } || { echo "FAIL: $n hitch lines"; exit 1; }
+[ "$n" -ge "${own%-*}" ] && [ "$n" -le "${own#*-}" ] && { [ "$n" -ge 1 ] || [ "$mode" = uneven ] || [ "$mode" = usual ]; } || { echo "FAIL: $n hitch lines"; exit 1; }
 ms='[0-9]*\.[0-9] ms'
 printf '%s\n' "$out" | grep ' for time at [^,;]*, woken by ' && { echo "FAIL: a wait that another thread ended was not for time"; exit 1; }
 case $mode in
@@ -63,7 +63,21 @@ case $mode in
         printf '%s\n' "$out" | grep -q '; on the CPU in the last [0-9.]* ms: .*"LastThread[^"]\{20,\}" not measured' || { echo "FAIL: the thread behind the 512th"; exit 1; }
         printf '%s\n' "$out" | grep -q "waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for an event until its time limit at test_frame_trace_1440.exe+0x" || { echo "FAIL: the time limit"; exit 1; }
         [ "$(printf '%s\n' "$out" | grep -c '^OWN tt-frame')" = 2 ] || { echo "FAIL: the names of the trace's own threads"; exit 1; } ;;
-    port) printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for a wake at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"PostThread\", which waited $ms for time at " || { echo "FAIL: no line for the thread that posted"; exit 1; } ;;
+    port) printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for a completion port at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"PostThread\", which waited $ms for time at " || { echo "FAIL: no line for the thread that posted"; exit 1; } ;;
+    made) at=$(printf '%s\n' "$out" | sed -n 's/^MADE //p')
+        printf '%s\n' "$out" | grep -q "\]   [0-9]* \"MadeCode\" from [0-9.]* to [0-9.]* ms into the frame of .* was in: code in no module \([6-9][0-9]\|100\) %" || { echo "FAIL: not the code in no module"; exit 1; }
+        made=$(printf '%s\n' "$out" | sed -n "s/.*\]   code in no module: \(9[0-9]\|100\) % of it in one place (0x[0-9a-f]*, [1-9][0-9]* different addresses); in an exception, or gone from its handler by a jump, at \([0-9]*\) of \([0-9]*\) looks; another thread in the same 512 bytes at \([0-9]*\) of \3 looks; private memory $at, 64 KB, protection 0x40: \(9[0-9]\|100\) % (+0x400 \(9[0-9]\|100\) %)\$/\2 \3 \4/p")
+        # (looks in an exception, looks, looks with another thread: a plain one with a second thread, one in a handler, one that has left its handler by a jump)
+        printf '%s\n' "$made" | awk 'NR == 1 { ok += $1 == 0 && $2 >= 3 && $3 >= 1 && $3 <= $2 } NR == 2 { ok += $1 >= 3 && $1 * 10 >= $2 * 7 && $1 <= $2 && $3 == 0 }
+            NR == 3 { ok += $1 >= 3 && $1 <= $2 && $3 == 0 } END { exit !(NR == 3 && ok == 3) }' || { echo "FAIL: not the memory, the block and the looks: $made"; exit 1; } ;;
+    usual) one=$(printf '%s\n' "$out" | grep -A1 '\] usual frame: [2-9][0-9]\.[0-9] ms, usually [2-9][0-9]\.[0-9] ms (Vulkan, window 0x[0-9a-f]*): .*; this thread: ')
+        printf '%s\n' "$one" | grep -q '\]   in that frame: thread [0-9]* "[^"]*" without a long wait; on the CPU in the last [1-9][0-9.]* ms: .*; calls: 5 exceptions$' || { echo "FAIL: no lines for a usual frame"; exit 1; }
+        printf '%s\n' "$out" | grep -q '\]   [0-9]* "[^"]*" from [0-9]\.[0-9] to [0-9.]* ms into the usual frame of [0-9.]* ms ([0-9.]* ms on the CPU) was in: test_frame_trace_1440.exe [4-9][0-9] % (+0x' || { echo "FAIL: not where the thread was in a usual frame"; exit 1; } ;;
+    naps) printf '%s\n' "$out" | grep '\]   in that frame: .*, woken by [0-9]* "Napper" without a long wait; on the CPU ' |
+            sed -n 's/.* "Napper" [0-9.]* ms (asleep at \([0-9]*\) of \([0-9]*\) looks: [a-z_0-9.]* (system call [0-9]*), perhaps test_frame_trace_1440.exe+0x[0-9a-f]* \([0-9]*\) x.*/\1 \2 \3/p' |
+            awk '{ ok = $1 >= 10 && $3 >= 10 && $1 <= $2 } END { exit !ok }' || { echo "FAIL: not the call that it slept in"; exit 1; } ;;
+    loading) printf '%s\n' "$hitches" | grep -q 'frame hitch: 1[3-9][0-9]\.[0-9] ms, usually [89][0-9]\.[0-9] ms' || { echo "FAIL: no line for the frame of 130 ms"; exit 1; }
+        printf '%s\n' "$out" | sed -n 's/.*\]   [0-9]* "[^"]*" from \([0-9]*\)\.[0-9] to .* ms into the frame of 1[3-9][0-9]\.[0-9] ms (.*/\1/p' | awk '{ ok = $1 >= 100 && $1 < 118 } END { exit !ok }' || { echo "FAIL: not looked at after 100 ms"; exit 1; } ;;
     own) printf '%s\n' "$out" | grep -A2 "\] frame hitch: .*present \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms" | grep "\]   $ms into the present: [a-z_0-9.]* (system call [0-9]*) from own_wait.so+0x[0-9a-f]*[ ,]" || { echo "FAIL: not the library that waits"; exit 1; } ;;
     shown) printf '%s\n' "$hitches" | grep -q "present waits \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the present wait"; exit 1; } ;;
     vblank) printf '%s\n' "$hitches" | grep -q "other waits \(1[4-9][0-9]\|[2-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
