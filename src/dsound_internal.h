@@ -4,6 +4,7 @@
 #include "wasapi_com.h"
 #include "mmcss.h"
 #include "util/audio_keep.h"
+#include "util/known_wait.h"
 #include <math.h>
 #include <mutex>
 #include <string>
@@ -375,6 +376,7 @@ struct FxBox {
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             if (core && core->dmo) dmo_detach(core->dmo);
+            tt_program_call prog;
             if (inplace) inplace->Release();
             if (obj) obj->Release();
             delete this;
@@ -420,6 +422,11 @@ struct Device {
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;
     tt::AudioKeep keep;              /* when the device goes away */
+    bool rests = false;              /* lock: nothing has played for 2 s, the mixer writes no silence any more; Play sets event */
+    bool lead_in = false;            /* the mixer's: after a rest silence first, until the server has as much ahead as a mixer that never rested keeps there:
+                                      * the cursors run as always, and the first quantum of the sound is whole */
+    bool watched = false;            /* lock: a program read the cursor of the stopped primary buffer, which runs with the mixer: no rest for 2 s more */
+    UINT32 silent = 0;               /* the mixer's: frames mixed since something played */
     UINT32 held = 0;                 /* the last padding(): what the device had when it went away */
     HANDLE event = nullptr, quit = nullptr, thread = nullptr;
     UINT32 bufsize = 0, rate = 48000, ch = 2;
@@ -460,6 +467,7 @@ struct Device {
     void renew(bool lost, UINT32 left);   /* the mixer thread, unlocked; left: held */
     void shutdown();
     void mix_pass(float *out, UINT32 frames);   /* lock held; dropped while it mixes */
+    bool sounds() const;              /* lock held: does a buffer play? */
     void run_app_fx(UINT32 frames);   /* lock held; dropped while the DMOs run */
     void drop_jobs();                 /* unlocked: the pass is over */
     void queue_event(HANDLE h)

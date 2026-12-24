@@ -128,6 +128,10 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   3 s (a Bluetooth headset that changes its profile is back by then). A default that the server has not named
   yet is told after 200 ms (`tell_default_locked`), so that `OnDefaultDeviceChanged` comes once, with the right endpoint.
 - winmm's waveOut/waveIn devices are the active endpoints; PlaySound plays through waveOut.
+- Sound that does not play wakes nobody. A program's own event-driven client gives its event each period while stopped too, as on
+  Windows; the clients of winmm, DirectSound and XAudio2 rest (`tt_audio_client_rests`): no events while the stream is stopped,
+  or after 5 of them with nothing queued, until the owner writes or starts, or the device goes. Their workers then wait
+  without a timeout. The server's stream of a started client goes on, so the first sound after a rest is not later.
 
 ## MIDI and MCI
 
@@ -208,6 +212,7 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   allocates and mixes with the device lock dropped (the lock covers taking down each buffer's state and,
   after the pass, moving the cursors), so a call of the program never waits for a mixing pass. The write cursor is the mix position, the play cursor
   trails it by what the device still holds, and goes on by the clock between two quanta of the server;
+  2 s after the last buffer stopped the mixer rests, until `Play` or a look at the primary buffer's cursor;
   notifications fire when the mix position passes them,
   `DSBPN_OFFSETSTOP` on Stop and at the end of one-shot buffers. 3D: inverse-distance rolloff, cones,
   Doppler, head-relative/disabled modes, deferred settings, constant-power panning over the

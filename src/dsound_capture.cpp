@@ -88,8 +88,9 @@ public:
     void run()
     {
         HANDLE hs[2] = { quit, event };
-        for (;;) {
-            if (k32().WaitForMultipleObjects(2, hs, FALSE, keep.active() ? 10 : 100) == 0) break;
+        bool rests = true;   /* until Start, the last Release or the end of the device */
+        for (tt_own_thread own;;) {
+            if (k32().WaitForMultipleObjects(2, hs, FALSE, keep.active() ? 10 : rests ? INFINITE : 100) == 0) break;
             bool need_stop = false, lost = false;
             HANDLE hs_out[64];
             unsigned n_out = 0;
@@ -107,6 +108,7 @@ public:
                 if (!capturing && running) { need_stop = true; break; }
             }
             if (!need_stop) n_out = take_pend_locked(hs_out);
+            rests = !running;
             pthread_mutex_unlock(&lock);
             if (need_stop) {
                 tt::ScopedLock cl_guard(ctrl_lock);
@@ -374,6 +376,7 @@ public:
         tt::AudioSpec &spec = b->keep.spec;
         spec.flow = 1;
         spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
+        spec.rests = true;
         spec.dur = 200000;
         memcpy(&spec.fmt, wf.data(), std::min(wf.size(), sizeof spec.fmt));
         spec.event = b->event;

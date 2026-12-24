@@ -521,6 +521,7 @@ void post_volume_event(Device *d, const GUID &ctx);
 void wake_pinned_clients(Device *removed);
 void rebind_default_clients(int flow, Device *new_def);
 void lose_all_clients();
+void wake_clients(int flow);
 void stand_in_follows_default(Device *stand_in);
 
 /* applies a report ignored during an own request's window once the window has closed (vlock held) */
@@ -543,7 +544,7 @@ void pick_defaults_locked()
         if (!def) for (Device *d : be.devs[f]) if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) { def = d; break; }
         be.def[f] = def;
         if (def) __atomic_store_n(&be.no_def_since[f], 0, __ATOMIC_RELEASE);
-        else if (!be.no_def_since[f]) __atomic_store_n(&be.no_def_since[f], now_100ns(), __ATOMIC_RELEASE);
+        else if (!be.no_def_since[f]) { __atomic_store_n(&be.no_def_since[f], now_100ns(), __ATOMIC_RELEASE); wake_clients(f); }
     }
     __atomic_add_fetch(&be.def_gen, 1, __ATOMIC_RELEASE);
 }
@@ -768,6 +769,7 @@ public:
     uint64_t w_ = 0, r_ = 0, drop_to_ = 0;
     uint32_t flush_seq_ = 0, flush_done_ = 0;
     uint32_t wake_seq_ = 0, rt_seq_ = 0, underrun_seq_ = 0, waiters_ = 0;
+    bool rest_ = false;
     BYTE silence_;
     bool refused_ = false;
     bool is_invalidated() const override { return refused_; }
@@ -834,6 +836,7 @@ public:
     }
     void notify_waiter(bool from_rt)
     {
+        if (from_rt && __atomic_load_n(&rest_, __ATOMIC_RELAXED)) return;
         if (virt_ && !from_rt) pthread_mutex_lock(&mu_);   /* (a quantum comes from virtual_step) */
         if (from_rt) __atomic_add_fetch(&rt_seq_, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&wake_seq_, 1, __ATOMIC_SEQ_CST);
@@ -1032,6 +1035,7 @@ public:
     uint32_t quantum_frames() override { return __atomic_load_n(&quantum_, __ATOMIC_RELAXED); }
     uint32_t wake_seq() const override { return __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE); }
     void wake() override { notify_waiter(false); }
+    void rest(bool on) override { __atomic_store_n(&rest_, on, __ATOMIC_RELAXED); }
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
         if (virt_) {
@@ -1466,6 +1470,8 @@ public:
         pthread_cond_signal(&cond_);
         if (tt_object *ev = __atomic_load_n(&event_, __ATOMIC_ACQUIRE)) tt_event_set(ev);
     }
+    void wake() { if (tt_audio_be::Stream *s = __atomic_load_n(&stream_, __ATOMIC_ACQUIRE)) s->wake(); }   /* under g_clients_lock */
+    void set_rests() { tt::ScopedLock l(lock_); rests_ = true; pthread_cond_signal(&cond_); }   /* tt_audio_client_rests */
 
     /* IAudioClockAdjustment is an interface of the client itself on Windows (one reference count) */
     class ClockAdjust final : public IAudioClockAdjustment {
@@ -1595,6 +1601,7 @@ public:
             if (event_mode_ && !event_) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
             started_ = true;
             start_gen_++;
+            empty_ticks_ = 0;
             if (capture_ && !was_started_) discont_ = true;   /* Windows flags the first packet a stream ever records */
             was_started_ = true;
             /* Pump pre-filled render frames into the server ring before uncorking so the first
@@ -1775,7 +1782,8 @@ public:
         }
         wpos_ = (wpos_ + n) % bufsize_;
         held_ += n;
-        if (started_ && !capture_ && stream_ && stream_->writable() > 0) stream_->wake();
+        if (started_ && !capture_ && stream_ && (resting() || stream_->writable() > 0)) stream_->wake();
+        empty_ticks_ = 0;
         return S_OK;
     }
 
@@ -2576,6 +2584,22 @@ private:
                 if (consumed_ > c0) mark_drained();
             }
         };
+        /* nothing to do until the owner calls (tt_audio_client_rests) or the device goes; lock_ held */
+        auto rest = [&]() {
+            uint32_t wseq = stream_->wake_seq();   /* first: who ends the rest changes something and wakes then */
+            if (gone()) return;
+            uint64_t since = __atomic_load_n(&be.no_def_since[flow_], __ATOMIC_ACQUIRE), gone_for = since ? now_100ns() - since : 0;
+            struct timespec until;
+            clock_now(&until);
+            until = ts_add_ns(until, since && gone_for < NO_DEFAULT_TIME ? (int64_t)(NO_DEFAULT_TIME - gone_for) * 100 + 1000000 : 3600000000000LL);
+            stream_->rest(true);
+            pthread_mutex_unlock(&lock_);
+            stream_->wait_event(rt_seq, wseq, &until);
+            pthread_mutex_lock(&lock_);
+            stream_->rest(false);
+            clock_now(&next);
+            rem_acc = 0;
+        };
         pthread_mutex_lock(&lock_);
         while (!quit_) {
             if (gone()) {
@@ -2586,6 +2610,7 @@ private:
             if (!started_) {
                 ev_pending = false;
                 if (draining_ && !stream_->queued_frames()) { draining_ = false; cork(true); }
+                if (rests_ && !draining_ && stream_) { rest(); continue; }
                 /* an event-driven stream that ran once keeps signalling its event every period while
                  * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
                 if (!(was_started_ && event_mode_ && event_) && !draining_) {
@@ -2602,7 +2627,7 @@ private:
                     pthread_mutex_lock(&lock_);
                 } else rc = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
                 if (rc == ETIMEDOUT) {
-                    if (event_mode_ && event_) signal_event();
+                    if (event_mode_ && event_ && !rests_) signal_event();
                     advance_next(next);
                     struct timespec now;
                     clock_now(&now);
@@ -2616,7 +2641,8 @@ private:
             }
             if (!stream_) {
                 /* Null endpoint (headless/bwrap/TITANIA_AUDIO=null): monotonic period cadence */
-                tick(true);
+                tick(!resting());
+                count_empty();
                 advance_next(next);
                 struct timespec now;
                 clock_now(&now);
@@ -2639,6 +2665,11 @@ private:
              * On under-primed startup or after an RT underrun (e.g. PipeWire quantum > WASAPI buffer),
              * deliver 1-2 handshake-paced priming wakeups so a 1-period-per-event app rebuilds the
              * cushion instead of locking into permanent per-quantum underruns. */
+            if (resting()) {
+                rest();
+                if (held_) seen_start_gen = start_gen_ - 1;   /* goes on as after Start */
+                continue;
+            }
             if (seen_start_gen != start_gen_) {
                 seen_start_gen = start_gen_;
                 clock_now(&next);
@@ -2662,7 +2693,7 @@ private:
 
             struct timespec now;
             clock_now(&now);
-            bool overdue = false;
+            bool overdue = false, give = false;   /* the event: once lock_ is free (bug: who woke up for it slept again at lock_) */
             if (ts_diff_ns(now, next) >= 0) {
                 if (capture_) {
                     tick(true, true);
@@ -2678,7 +2709,8 @@ private:
                             ev_pending = false;
                             render_in_flight = true;
                             prime_grace = false;
-                            signal_event();
+                            give = true;
+                            count_empty();
                         }
                     }
                 }
@@ -2691,7 +2723,7 @@ private:
                 if (event_mode_ && event_) {
                     render_in_flight = true;
                     prime_grace = false;
-                    signal_event();
+                    give = true;
                 }
             }
             bool waiting_prime_grace = false;
@@ -2709,7 +2741,7 @@ private:
                         render_in_flight = true;
                         prime_grace = false;
                         ev_pending = false;
-                        signal_event();
+                        give = true;
                     }
                 }
             }
@@ -2718,6 +2750,7 @@ private:
             struct timespec wait_dl = overdue ? ts_add_ns(now, period_ns / 4) : next;
             if (waiting_prime_grace && ts_diff_ns(wait_dl, prime_ready_at) > 0) wait_dl = prime_ready_at;
             pthread_mutex_unlock(&lock_);
+            if (give) signal_event();
             int w = stream_->wait_event(rt_seq, wseq, &wait_dl);
             pthread_mutex_lock(&lock_);
             if (quit_) break;
@@ -2782,11 +2815,19 @@ private:
              * Invalid-Device Error"). Not at once: a Bluetooth headset that changes its profile is away for a second or two, and
              * the server moves the stream back by itself. The stream thread looks every period and sets the event. */
             uint64_t since = __atomic_load_n(&be.no_def_since[flow_], __ATOMIC_ACQUIRE);
-            if (!since || now_100ns() - since < 30000000) return false;
+            if (!since || now_100ns() - since < NO_DEFAULT_TIME) return false;
         } else if (active) return false;
         __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
         return true;
     }
+    static constexpr uint64_t NO_DEFAULT_TIME = 30000000;   /* 3 s */
+    /* rests_: tt_audio_client_rests. The stream runs, but was empty when each of the last events was given, and nothing came:
+     * the owner knows, there is nothing to tell it until it writes */
+    static constexpr uint8_t REST_TICKS = 5;
+    bool rests_ = false;
+    uint8_t empty_ticks_ = 0;   /* events given with nothing held, since the last ReleaseBuffer or Start */
+    void count_empty() { empty_ticks_ = held_ ? 0 : std::min<uint8_t>(empty_ticks_ + 1, REST_TICKS); }
+    bool resting() const { return rests_ && !capture_ && !held_ && empty_ticks_ >= REST_TICKS; }
     bool stall_on_ = false;
     uint64_t stall_start_ms_ = 0, stall_end_ms_ = 0;
     bool null_stalled() const
@@ -3511,6 +3552,12 @@ void lose_all_clients()
     tt::ScopedLock cl(g_clients_lock);
     for (AudioClient *c : g_clients) c->wake_for_invalidation();
 }
+/* be.lock held: a stream that rests looks when it is lost (AudioClient::gone) */
+void wake_clients(int flow)
+{
+    tt::ScopedLock cl(g_clients_lock);
+    for (AudioClient *c : g_clients) if (c->flow() == flow) c->wake();
+}
 /* be.lock held: a sink takes the place of the stand-in endpoint. A program that opened that one by its ID or number found it in a
  * list with nothing else in it: its streams go on on the default endpoint as the others do */
 void stand_in_follows_default(Device *stand_in)
@@ -3530,6 +3577,18 @@ void rebind_default_clients(int flow, Device *new_def)
         if (c->follow_default() && c->flow() == flow)
             c->rebind_device(new_def);
 }
+
+} // namespace
+void tt_audio_client_rests(IAudioClient *client)
+{
+    AudioClient *c = nullptr;   /* (the caller has a reference) */
+    {
+        tt::ScopedLock cl(g_clients_lock);
+        for (AudioClient *x : g_clients) if (static_cast<IAudioClient *>(x) == client) c = x;
+    }
+    if (c) c->set_rests();
+}
+namespace {
 
 constexpr HRESULT CHANGED = 2;
 

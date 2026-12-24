@@ -3,6 +3,7 @@
 
 #include "wasapi_com.h"
 #include "mmcss.h"
+#include "util/known_wait.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
 #include <deque>
@@ -632,7 +633,7 @@ public:
                 const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : p.bbig.data();
                 UINT32 sz = p.size;
                 if (lock.depth == 1) {
-                    callout([&]() { params->SetParameters(data, sz); params->Release(); });
+                    callout([&]() { tt_program_call prog; params->SetParameters(data, sz); params->Release(); });
                 } else {
                     params->SetParameters(data, sz);
                     params->Release();
@@ -775,7 +776,7 @@ public:
         if (!v->cb || v->dead || quit) return;
         IXAudio2VoiceCallback *cb = v->cb;
         set_busy(&cb_busy, v);
-        callout([&]() { f(cb); });
+        callout([&]() { tt_program_call prog; f(cb); });
         clear_busy(&cb_busy);
     }
     /* any thread but the engine's: returns (locked) once the engine thread

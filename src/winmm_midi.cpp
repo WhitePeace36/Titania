@@ -251,6 +251,7 @@ HRESULT open_session(Session &ss, bool first)
         hr = ss.client->Initialize(0, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 1500000 /* 150 ms */, 0, &fmt, nullptr);
     }
     if (hr == S_OK) hr = ss.client->SetEventHandle(g.event);
+    if (hr == S_OK) tt_audio_client_rests(ss.client);
     if (hr == S_OK) hr = ss.client->GetBufferSize(&ss.bufsize);
     if (hr == S_OK) hr = ss.client->GetService(IID_IAudioRenderClient_, (void **)&ss.render);
     if (dev) dev->Release();
