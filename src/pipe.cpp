@@ -101,7 +101,8 @@ constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled priv
 constexpr uint32_t FLUSH_OF = 0x10000,     /* a FlushFileBuffers of that end waits for the other's reads */
                    SHARED_END = 0x40000,   /* another process got that end */
                    HOLDS_REST = 0x100000,  /* a read of that end left a part of a message, which is no longer in the socket */
-                   TOOK_BACK = 0x400000;   /* that end took back a long message: its empty packet may still be there (long_msg) */
+                   TOOK_BACK = 0x400000,   /* that end took back a long message: its empty packet may still be there (long_msg) */
+                   MANY = 0x2000000;       /* the limit of that end's socket is raised for many small pieces (quota_send) */
 /* The packets of long messages (long_msg) are younger than the page: an end that knows them says so where a program of an older Titania,
  * which may have the other end, writes anew: the client in c_sqos, the server in sock_id (in the name of its socket, too; no process id
  * has this bit). */
@@ -666,7 +667,6 @@ struct tt_pipe {
     xpw_op *xpw = nullptr;                           /* active cross-process pending write / drainer op (guarded by fd_lock) */
     std::deque<xpw_deferred *> xpw_q;                /* FIFO deferred writes behind active xpw / migrated pipe_pw (guarded by fd_lock) */
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
-    bool many = false;                               /* atomic: quota_send raised the limit of this end's socket */
     size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
     int remote_iocp_fd = -1;                         /* cross-process SOCK_SEQPACKET relay to owning process's IOCP */
     ~tt_pipe() { left_drop(); delete[] over; if (rest_fd >= 0) close(rest_fd); pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
@@ -843,18 +843,28 @@ bool quota_fits(tt_pipe *p, size_t n)
 /* `put` sends n bytes and does not wait. Linux charges 768 bytes and more for the smallest piece, Windows counts what is in it (26100, run 25
  * HO 2: 256 writes of 16 bytes go into 4096; bug: 43, and a program that writes first and reads later hung). A piece that the socket
  * refuses and the quota has room for raises the socket's limit; from then on the quota is the limit, until a piece does not fit in it: the
- * old limit is back before anybody waits for room (POLLOUT) or a large write finds megabytes free.
+ * old limit is back before anybody waits for room (POLLOUT) or a large write finds megabytes free. MANY says so in the page, as the socket
+ * can belong to several processes (bug: kept in each; a large write of the second one did not wait). A process killed at any step leaves the
+ * mark, which the next piece that does not fit takes away; both sides do their first step again, in case the other one came in between.
  * shortcut: 64 MB, 65536 pieces and more, or twice net.core.wmem_max where that is less: beyond that a write waits early, as before */
 template <class F> [[gnu::always_inline]] inline ssize_t quota_send(tt_pipe *p, int fd, size_t n, F put)
 {
     ssize_t r;
-    if (__builtin_expect(__atomic_load_n(&p->many, __ATOMIC_ACQUIRE), 0) && !quota_fits(p, n) && __atomic_exchange_n(&p->many, false, __ATOMIC_ACQ_REL))
-        pipe_apply_bufsize(fd, p->message, p->server ? slot_of(p)->out_size : slot_of(p)->in_size);
+    ns_slot *sl = slot_of(p);
+    const uint32_t many = end_bit(MANY, p->server);
+    if (sl && __builtin_expect(__atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE) & many, 0) &&
+        (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen) && !quota_fits(p, n)) {
+        const uint32_t q = p->server ? sl->out_size : sl->in_size;
+        pipe_apply_bufsize(fd, p->message, q);
+        __atomic_and_fetch(&sl->c_sqos, ~many, __ATOMIC_SEQ_CST);
+        pipe_apply_bufsize(fd, p->message, q);
+    }
     do r = put(); while (r < 0 && errno == EINTR);
     if (r >= 0 || errno != EAGAIN || !quota_fits(p, n)) return r;
     const int most = 32 << 20;   /* (the kernel doubles it) */
+    __atomic_or_fetch(&sl->c_sqos, many, __ATOMIC_SEQ_CST);
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &most, sizeof most);
-    __atomic_store_n(&p->many, true, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&sl->c_sqos, many, __ATOMIC_SEQ_CST);
     do r = put(); while (r < 0 && errno == EINTR);
     return r;
 }

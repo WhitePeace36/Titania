@@ -3,7 +3,7 @@
  *
  *  pieces   PCP-8, ASV-3: small writes that nobody reads fill the quota by their bytes (run 25 HO 2; bug: 43 of 16 bytes into 4096, the next one
  *           waited, and a program that writes first and reads later hung), in one process and between two, bytes and messages. All of it
- *           arrives in order, and a large write waits all the same.
+ *           arrives in order, and a large write waits all the same, also when another process has the same end (PAO-1; bug: done at once).
  *  rights   PIPE-CPI-1: what a client is asked for (run 20 DM 3; bug: GENERIC_WRITE refused where the descriptor leaves out the right 4).
  *  create   PCP-7: NamedPipeType 2 and 3, instance limits above 255 (run 25 HO 1; bug: C000000D).
  */
@@ -25,7 +25,7 @@ static void ustr(UNICODE_STRING *u, WCHAR *s) { u->Buffer = s; u->Length = (USHO
 static BYTE at(DWORD i) { return (BYTE)(i * 7 + (i >> 8) * 31 + (i >> 16) * 13); }
 static BOOL host_allows(DWORD pieces)   /* one that the host lets a socket hold (net.core.wmem_max) */
 {
-    char l[40] = ""; FILE *f = fopen("Z:\\proc\\sys\\net\\core\\wmem_max", "r");
+    char l[40] = "212992";   /* (an older kernel does not show it here) */ FILE *f = fopen("Z:\\proc\\sys\\net\\core\\wmem_max", "r");
     if (f) { fgets(l, sizeof l, f); fclose(f); }
     return strtoul(l, NULL, 10) / 512 >= pieces;
 }
@@ -65,7 +65,7 @@ static void one_process(void)
 {
     for (int i = 0; i < 6; i++) for (int from_client = 0; from_client < 2; from_client++) {
         const DWORD size = piece[i].size, want = piece[i].quota / size; char t[100]; DWORD n; OVERLAPPED o = { 0 };
-        if (!host_allows(want)) { printf("the host holds less than %lu pieces: left out\n", want); continue; }
+        if (!host_allows(want)) { printf("no verdict: the host holds less than %lu pieces: left out\n", want); continue; }
         if (i == 5 && from_client) continue;
         sprintf(t, "%s, %lu into %lu, the %s writes", piece[i].messages ? "messages" : "bytes", size, piece[i].quota, from_client ? "client" : "server");
         HANDLE s = server("fill", FILE_FLAG_OVERLAPPED * !from_client, piece[i].messages, piece[i].quota, FALSE), c = client("fill", from_client ? FILE_FLAG_OVERLAPPED : 0, piece[i].messages, FALSE);
@@ -129,7 +129,7 @@ static int child_pieces(int i)
 static void two_processes(int i)
 {
     const DWORD size = piece[i].size, want = piece[i].quota / size; char args[40]; HANDLE filled = event("filled");
-    if (!host_allows(want)) { printf("the host holds less than %lu pieces: left out\n", want); return; }
+    if (!host_allows(want)) { printf("no verdict: the host holds less than %lu pieces: left out\n", want); return; }
     HANDLE s = server("two", 0, piece[i].messages, piece[i].quota, FALSE), s2 = server("two_sync", 0, piece[i].messages, piece[i].quota, FALSE), event_or_end[2];
     sprintf(args, "child_pieces %d", i);
     event_or_end[0] = filled; event_or_end[1] = run(args, NULL);
@@ -143,6 +143,39 @@ static void two_processes(int i)
     tell("read");
     ended(event_or_end[1], "pieces");
     CloseHandle(s2); CloseHandle(filled);
+}
+/* one client end in two processes, as a standard output that is passed on: the first writes small pieces and ends */
+static int child_small(HANDLE h)
+{
+    DWORD n;
+    for (int k = 0; k < 100; k++) {
+        for (int i = 0; i < 16; i++) big[i] = at(k * 16 + i);
+        CHECK(WriteFile(h, big, 16, &n, NULL), "small write %d: %lu", k, GetLastError());
+    }
+    return fails;
+}
+static int child_large(HANDLE h)
+{
+    call a;
+    for (DWORD i = 0; i < 600000; i++) big[i] = at(1600 + i);
+    start(&a, h, WRITE, big, 600000);
+    CHECK(!over(&a, 0), "600000 bytes after the small pieces of another process do not wait");
+    tell("filled");
+    CHECK(over(&a, 5000) && a.ok && a.n == 600000, "the large write: %d, %lu, %lu", a.ok, a.err, a.n);
+    return fails;
+}
+static void one_end(void)
+{
+    char args[60]; HANDLE large;
+    HANDLE s = server("one_end", 0, FALSE, 4096, FALSE), c = client("one_end", 0, FALSE, TRUE);
+    connected(s);
+    sprintf(args, "child_small %llu", (unsigned long long)(ULONG_PTR)c); ended(run(args, NULL), "small pieces");
+    sprintf(args, "child_large %llu", (unsigned long long)(ULONG_PTR)c); large = run(args, NULL);
+    CloseHandle(c);
+    await("filled");
+    take_all("one end, two processes", s, 16, 1600 + 600000, FALSE);
+    ended(large, "a large write");
+    CloseHandle(s);
 }
 
 /* ---- rights: run 20, p34_sweep309 pipe.descriptor_*, x64 and x86 alike */
@@ -261,10 +294,12 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     CreateThread(NULL, 0, too_long, NULL, 0, NULL);
     DWORD t0 = GetTickCount();
-    if (!strcmp(what, "pieces")) { one_process(); for (int i = 0; i < 5; i++) two_processes(i); }
+    if (!strcmp(what, "pieces")) { one_process(); for (int i = 0; i < 5; i++) two_processes(i); one_end(); }
     else if (!strcmp(what, "rights")) test_rights();
     else if (!strcmp(what, "create")) test_create();
     else if (!strcmp(what, "child_pieces")) child_pieces(atoi(argv[2]));
+    else if (!strcmp(what, "child_small")) child_small((HANDLE)(ULONG_PTR)_strtoui64(argv[2], NULL, 10));
+    else if (!strcmp(what, "child_large")) child_large((HANDLE)(ULONG_PTR)_strtoui64(argv[2], NULL, 10));
     else fails = printf("which test?\n");
     if (!child) printf("%s: %lu ms\n", what, GetTickCount() - t0);
     if (!child) printf(fails ? "PIPE ANSWERS FAIL (%d)\n" : "PIPE ANSWERS OK\n", fails);
