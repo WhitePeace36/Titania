@@ -14,6 +14,7 @@
  *   undo    a change that cannot be completed is taken back, the registry's part too
  *   list    a list of services (of a group) read in pieces, and by net, sc, tasklist and WMI, while services come and go
  *   parent  PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the child has the token of the process it names, not its session, nor our jobs
+ *   expand  a command line with %variables% runs, expanded with the system's environment, not the caller's
  *   tasks   a task's program: its session, by its principal, and its job; stays: the session lasts as long as such a program runs
  * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
  * is 1073; full volume: writes and RegSetValueEx fail with 112. run9 sweep130 q1440.service.*: display names, exit codes
@@ -1347,6 +1348,44 @@ static void part_undo(int step)
     }
 }
 
+/* ---- %variables% in the command line ---- */
+/* CreateService page: lpBinaryPathName is stored as ImagePath, REG_EXPAND_SZ; services.exe expands it with its own environment,
+ * the system's, of a 64-bit program */
+static void expands(const WCHAR *name, const WCHAR *exe, DWORD want)
+{
+    WCHAR cmd[3 * MAX_PATH], txt[3 * MAX_PATH]; static BYTE b[8192]; DWORD n;
+    swprintf(cmd, 3 * MAX_PATH, L"%ls svc run %ls", exe, dir);
+    SC_HANDLE h = CreateServiceW(scm, name, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    CHECK(h, "create %ls", name);
+    if (want) FAILS(StartServiceW(h, 0, NULL), want);
+    else {
+        BOOL ok = StartServiceW(h, 0, NULL);
+        CHECK(ok, "start %ls", exe);
+        if (ok && reach(h, SERVICE_RUNNING)) stop(h);
+    }
+    CHECK(QueryServiceConfigW(h, (QUERY_SERVICE_CONFIGW *)b, sizeof b, &n) && !wcscmp(((QUERY_SERVICE_CONFIGW *)b)->lpBinaryPathName, cmd), "the configuration keeps its text");
+    CHECK(reg_text(name, L"ImagePath", txt, sizeof txt), "ImagePath");
+    CloseServiceHandle(h);
+}
+static void part_expand(void)
+{
+    HKEY k; WCHAR v[] = L"%ProgramData%\\Tfs";
+    limit(20000);
+    CreateDirectoryW(L"C:\\windows\\temp", NULL);
+    CHECK(CreateDirectoryW(L"C:\\Program Files\\Tfs Exp", NULL) && CreateDirectoryW(L"C:\\ProgramData\\Tfs", NULL), "directories");
+    CHECK(CopyFileW(self, L"C:\\windows\\temp\\tfsexp.exe", FALSE) && CopyFileW(self, L"C:\\Program Files\\Tfs Exp\\tfsexp.exe", FALSE) &&
+          CopyFileW(self, L"C:\\ProgramData\\Tfs\\tfsexp.exe", FALSE), "copies");
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", 0, KEY_SET_VALUE, &k) &&
+          !RegSetValueExW(k, L"TfsDir", 0, REG_EXPAND_SZ, (BYTE *)v, sizeof v), "a variable of the system");
+    expands(L"TfsExp1", L"%SystemRoot%\\temp\\tfsexp.exe", 0);
+    expands(L"TfsExp2", L"\"%ProgramFiles%\\Tfs Exp\\tfsexp.exe\"", 0);   /* (of a 32-bit caller too) */
+    expands(L"TfsExp3", L"%tfsdir%\\tfsexp.exe", 0);
+    /* the caller's environment does not choose the program */
+    SetEnvironmentVariableW(L"SystemRoot", L"C:\\nowhere"); SetEnvironmentVariableW(L"TfsMine", L"C:\\windows\\temp");
+    expands(L"TfsExp4", L"%systemroot%\\temp\\tfsexp.exe", 0);
+    expands(L"TfsExp5", L"%TfsMine%\\tfsexp.exe", ERROR_FILE_NOT_FOUND);
+}
+
 int main(void)
 {
     int argc;
@@ -1358,7 +1397,8 @@ int main(void)
         SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)L"", service_main }, { NULL, NULL } };
         what = argv[2];
         wcscpy(dir, argv[3]);
-        return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+        BOOL ran = StartServiceCtrlDispatcherW(table);
+        return ran ? 0 : 1;
     }
     wcscpy(dir, argv[2]);
     if (!wcscmp(argv[1], L"failcmd")) {
@@ -1412,6 +1452,7 @@ int main(void)
     else if (!wcscmp(argv[1], L"parent")) part_parent();
     else if (!wcscmp(argv[1], L"tasks")) part_tasks();
     else if (!wcscmp(argv[1], L"stays")) part_stays();
+    else if (!wcscmp(argv[1], L"expand")) part_expand();
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"sched")) { SC_HANDLE h = OpenServiceW(scm, L"Schedule", SERVICE_START); CHECK(h && StartServiceW(h, 0, NULL), "start"); }

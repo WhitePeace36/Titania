@@ -875,6 +875,40 @@ void registry_delete(const std::string &name)
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + name).c_str());
     del(HKLM, path.c_str());
 }
+/* %NAME% in a stored command line, as services.exe expands it: with the system's environment, never the caller's (who may start
+ * a service would choose its program, review 162 M4), and of a 64-bit program for a 32-bit caller too. What is not here is one of
+ * HKLM's variables, whose value can name others; an unknown name stays as it is written */
+std::string system_expand(const std::string &in, bool nested = false)
+{
+    static const struct { const char *name, *value; } fixed[] = {   /* (process_env.cpp gives programs the same) */
+        { "SystemRoot", "C:\\windows" }, { "windir", "C:\\windows" }, { "SystemDrive", "C:" }, { "ComSpec", "C:\\windows\\system32\\cmd.exe" },
+        { "ProgramFiles", "C:\\Program Files" }, { "ProgramW6432", "C:\\Program Files" }, { "ProgramFiles(x86)", "C:\\Program Files (x86)" },
+        { "CommonProgramFiles", "C:\\Program Files\\Common Files" }, { "CommonProgramW6432", "C:\\Program Files\\Common Files" },
+        { "CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files" }, { "ProgramData", "C:\\ProgramData" },
+        { "ALLUSERSPROFILE", "C:\\ProgramData" }, { "PUBLIC", "C:\\users\\Public" }, { "TEMP", "C:\\windows\\TEMP" }, { "TMP", "C:\\windows\\TEMP" },
+    };
+    std::string out;
+    for (size_t i = 0; i < in.size();) {
+        const size_t e = in[i] == '%' ? in.find('%', i + 1) : std::string::npos;
+        if (e == std::string::npos || e == i + 1) { out += in[i++]; continue; }
+        const std::string n = in.substr(i + 1, e - i - 1);
+        const char *known = nullptr;
+        for (auto &f : fixed) if (!strcasecmp(f.name, n.c_str())) known = f.value;
+        if (known) out += known;
+        else {
+            tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
+            std::vector<WCHAR> v(32768);   /* (the longest there is) */
+            DWORD cb = (DWORD)(v.size() * sizeof(WCHAR));
+            auto get = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("RegGetValueW");
+            if (!nested && get && !get(HKLM, (const WCHAR *)u"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", tt::U16(n.c_str()).c_str(),
+                                       0x10000006 /* RRF_NOEXPAND, REG_SZ or REG_EXPAND_SZ */, nullptr, v.data(), &cb))
+                out += system_expand(w8(v.data()), true);
+            else out += in.substr(i, e - i + 1);
+        }
+        i = e + 1;
+    }
+    return out;
+}
 /* Stores c (and the registry's copy, registry_write's level) or changes nothing; old: what is stored now, NULL for a
  * new service. 0 or the Windows error: a full disk is ERROR_DISK_FULL (bug: not looked at, CreateService succeeded and
  * the next program found no service). The file is written whole under another name first, so when the registry fails the
@@ -2565,7 +2599,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     tt::U16 mark(("TITANIA_SERVICE=" + v.name).c_str());
     std::vector<WCHAR> block(mark.c_str(), mark.c_str() + tt_wcslen(mark.c_str()) + 1);
     block.push_back(0);
-    tt::U16 cmd(v.binary.c_str());
+    tt::U16 cmd(system_expand(v.binary).c_str());
     std::vector<WCHAR> cmdline(cmd.c_str(), cmd.c_str() + tt_wcslen(cmd.c_str()) + 1);
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
