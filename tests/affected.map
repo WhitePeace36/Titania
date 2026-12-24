@@ -11231,3 +11231,12 @@ src/syscall.cpp                ^test_nt_answers_1440\b
 src/util/wow64_out.h           ^test_nt_answers_1440\b
 src/security.cpp               ^msi:
 src/security_access.cpp        ^msi:
+# test_window_geom_1440: flashing, WM_ACTIVATEAPP, focus and place of a child in another process's window
+src/user32_geom.cpp             ^test_window_geom_1440\b
+src/user32_events.cpp           ^test_window_geom_1440\b
+src/user32_msg.cpp              ^test_window_geom_1440\b
+src/xembed.cpp                  ^test_window_geom_1440\b
+src/xwindow.cpp                 ^test_window_geom_1440\b
+src/hbroker.cpp                 ^test_window_geom_1440\b
+tests/test_window_geom_1440.c   ^test_window_geom_1440\b
+src/user32_geom.cpp             ^test_dinput_replug_1440 force\b

@@ -40,6 +40,16 @@
 
 extern bool tt_window_draws_nowhere(tt_window *w);   /* user32_ext.cpp */
 int tt_xembed_test_place;   /* test hook (TitaniaXembedTest -9): ms the next relayout_one waits before its lock, -1: it did */
+/* test hook (TitaniaXembedTest -11): a child's XE_FOCUS waits 1 before it is taken, 2 before it is applied, 3 after the answer; 4 a flash of
+ * FlashWindowEx's timer waits; negative: it does */
+int tt_xembed_test_focus;
+void tt_test_focus_hold(int at)
+{
+    int v = at;
+    if (__builtin_expect(__atomic_load_n(&tt_xembed_test_focus, __ATOMIC_RELAXED) != at, 1)) return;
+    if (!__atomic_compare_exchange_n(&tt_xembed_test_focus, &v, -at, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    for (int i = 0; i < 10000 && __atomic_load_n(&tt_xembed_test_focus, __ATOMIC_ACQUIRE) == -at; i++) usleep(1000);
+}
 extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern bool tt_hbroker_embed_asked(pid_t pid, uint64_t start, uint32_t child, uint32_t parent);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
@@ -1278,6 +1288,7 @@ bool embed_message(channel *c, const tt_xp_msg &m)
     case XE_FOCUS: {
         HWND f = (HWND)(uintptr_t)(uint32_t)m.modifier;
         if (m.id && tt_xwin_owner(f, NULL) != e->pid) f = e->child;   /* only a window of that process */
+        if (m.id) tt_test_focus_hold(1);
         tt_wl_lock();
         bool was = kbd == e;
         /* taken only by a child that is on screen, not clipped away, and whose toplevel is our active
@@ -1286,23 +1297,26 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         bool take = m.id && e->focusable();
         if (take) {
             /* an embed of another process had it: it is told (review 104b R4) */
-            if (kbd && kbd != e) { kbd->focus = false; embed_post(kbd, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)f); }
-            kbd = e; e->focus = true; e->focus_win = f; e->focus_pending = true; e->refocus = NULL;
+            if (kbd && kbd != e) { kbd->focus = false; kbd->refocus = NULL; embed_post(kbd, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)f); }
+            /* refocus: an activation from here on gives it the focus, whatever is answered below (review WGR-2). A child that
+             * focuses itself when it is made, before the compositor activated us, is refused only for that: kept, as Windows
+             * keeps the thread's focus (review 104b R3) */
+            kbd = e; e->focus = true; e->focus_win = e->refocus = f; e->focus_pending = true;
         }
         else if (kbd == e) { kbd = NULL; e->focus = false; e->focus_pending = false; }
         /* the child gave the focus up by itself (not the answer to our deactivation): nothing to give back */
         if (!m.id) { if (e->deact_kill) e->deact_kill = false; else e->refocus = NULL; }
         HWND hp = root_of(e)->parent;   /* our window the (nested) child is under */
         tt_wl_unlock();
+        if (take) tt_test_focus_hold(2);
         int ok = take ? tt_user_xembed_focus_changed(hp, f) : 0;
+        if (take) tt_test_focus_hold(3);
         tt_wl_lock();
         e->focus_pending = false;
+        if (take && ok < 0 && kbd == e && !e->refocus) ok = 1;   /* activated after the answer: tt_xembed_activate gave it the focus */
+        if (take && ok >= 0 && kbd == e) e->refocus = NULL;
         if (take && ok <= 0) { if (kbd == e) kbd = NULL; e->focus = false; }
-        /* refused only because our toplevel is not active yet (a child that focuses itself when it is
-         * made, before the compositor activated us): kept and given on activation, as Windows keeps the
-         * thread's focus (review 104b R3) */
-        if (take && ok < 0) e->refocus = f;
-        else if (m.id && !ok) embed_post(e, XE_KILLFOCUS, 0, 0, 0);
+        if (m.id && !ok) embed_post(e, XE_KILLFOCUS, 0, 0, 0);
         tt_wl_unlock();
         if ((!m.id || ok <= 0) && was) tt_user_xembed_focus_changed(hp, NULL);
         return true;
@@ -1961,7 +1975,7 @@ bool tt_xembed_take_focus(HWND focus)
     tt_wl_lock();
     embed *t = kbd;
     kbd = NULL;
-    if (t) { t->focus = false; embed_post(t, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)focus); }
+    if (t) { t->focus = false; t->refocus = NULL; embed_post(t, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)focus); }
     tt_wl_unlock();
     return t != NULL;
 }

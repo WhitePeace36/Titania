@@ -33,6 +33,7 @@ int tt_xembed_test_delay;   /* test hook (TitaniaXembedTest -8): ms our side wai
 extern int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
+extern uint32_t tt_hbroker_window_focus(pid_t pid, uint32_t hwnd);
 
 namespace {
 struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; bool req; bool argb; };   /* req: asked for, no answer yet */
@@ -499,6 +500,14 @@ void tt_xembed_focus(HWND e, HWND focus, bool on)
 {
     if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return;
     if (client *c = find(e)) say(c, XE_FOCUS, on, (uint64_t)(uintptr_t)focus);
+}
+/* the window of the parent's process that has the focus; e: our embedded window */
+HWND tt_xembed_host_focus(HWND e)
+{
+    client *c = find(e);
+    pid_t pid = c ? tt_xwin_owner(c->parent, NULL) : 0;
+    HWND f = pid ? (HWND)(uintptr_t)tt_hbroker_window_focus(pid, (uint32_t)(uintptr_t)c->parent) : NULL;
+    return tt_window_get(f) ? NULL : f;   /* ours: it has not heard yet that we gave the focus up */
 }
 void tt_xembed_capture(HWND e, bool on)
 {

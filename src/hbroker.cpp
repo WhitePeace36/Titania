@@ -60,6 +60,7 @@ extern DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t w
 extern tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags);
 extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
+extern uint32_t tt_user_queue_focus(uint32_t hwnd);   /* user32_geom.cpp */
 extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
 extern bool tt_xwin_serve_messages(int sock);
 extern bool tt_xwin_msg_admit(int sock);
@@ -761,6 +762,7 @@ int serve(int c, bool need_pidfd)
     }
     case HB_WININFO:   /* one of our windows, for another process (xwindow.cpp) */
         r.status = tt_xwin_serve_info(m.handle, r.path, sizeof r.path) ? 0 : 1400 /* ERROR_INVALID_WINDOW_HANDLE */;
+        r.handle = tt_user_queue_focus(m.handle);
         break;
     case HB_WINPRESENT:   /* another process presents into one of our windows: the connection becomes its channel */
         if (fd >= 0) close(fd);
@@ -1738,15 +1740,25 @@ int tt_hbroker_console_fd(pid_t pid, DWORD *err_out)
     return fd;
 }
 
+static bool window_info(pid_t pid, uint32_t hwnd, hb_msg *r, bool brief)
+{
+    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd; m.flags = brief ? 1 : 0;
+    int fd, err = call(pid, m, -1, r, &fd);
+    if (fd >= 0) close(fd);
+    return !err;
+}
 bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n)
 {
-    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd;
-    hb_msg r; int fd;
-    int err = call(pid, m, -1, &r, &fd);
-    if (fd >= 0) close(fd);
-    if (err) return false;
+    hb_msg r;
+    if (!window_info(pid, hwnd, &r, false)) return false;
     memcpy(out, r.path, n < sizeof r.path ? n : sizeof r.path);
     return true;
+}
+/* the focus window of hwnd's input queue, 0: none, or no answer in 200 ms (SetFocus waits for it) */
+uint32_t tt_hbroker_window_focus(pid_t pid, uint32_t hwnd)
+{
+    hb_msg r;
+    return window_info(pid, hwnd, &r, true) ? r.handle : 0;
 }
 int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n)
 {
