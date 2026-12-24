@@ -9658,9 +9658,11 @@ void tt_process_attach_all(void)
     }
 }
 
+/* DisableThreadLibraryCalls (no_thread_calls) has no effect on a DLL with a TLS directory, though it says TRUE (recorded,
+ * RUN23 FW 3); the flag that the program sets itself has */
 static bool wants_thread_calls(const tt_module *m)
 {
-    return !m->no_thread_calls && !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS) && tt_module_entry(m);
+    return (m->no_thread_calls ? m->tls_dir != 0 : !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS)) && tt_module_entry(m);
 }
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {

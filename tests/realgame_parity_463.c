@@ -286,10 +286,13 @@ static void test_ldr_live_truth(void)
               "DisableThreadLibraryCalls sets LDRP_DONT_CALL_FOR_THREADS in ldr->Flags");
         g_order_count = 0;
         spawn_and_join_thread();
-        CHECK(g_order_count == 2 &&
-              g_order_events[0] == ((2 << 8) | DLL_THREAD_ATTACH) &&
-              g_order_events[1] == ((2 << 8) | DLL_THREAD_DETACH),
-              "after DisableThreadLibraryCalls(h_o1), only h_o2 gets thread calls (n=%d)", g_order_count);
+        /* recorded (RUN23 FW 3, sweep353 dtl): no effect on a DLL with a TLS directory, as MinGW gives every DLL */
+        CHECK(g_order_count == 4 &&
+              g_order_events[0] == ((1 << 8) | DLL_THREAD_ATTACH) &&
+              g_order_events[1] == ((2 << 8) | DLL_THREAD_ATTACH) &&
+              g_order_events[2] == ((2 << 8) | DLL_THREAD_DETACH) &&
+              g_order_events[3] == ((1 << 8) | DLL_THREAD_DETACH),
+              "after DisableThreadLibraryCalls(h_o1) both, with a TLS directory, still get thread calls (n=%d)", g_order_count);
         if (cb1) cb1(NULL, 0);
         if (cb2) cb2(NULL, 0);
         FreeLibrary(h_o2);
