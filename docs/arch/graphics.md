@@ -108,12 +108,14 @@ more); the figures on a real output are still to be measured.
 
 ### Windows that nobody sees
 
-Windows 11 goes on with a flip-model swapchain of a minimized or empty window: `S_OK`, one frame for each refresh, the size kept.
-For the blt model it answers `DXGI_STATUS_OCCLUDED` at once. DXVK and VKD3D-Proton give that answer for both when the
-surface's extent is 0x0. `wsi_unseen_extent` (`src/vulkan.cpp`) therefore keeps the extent of a Direct3D 12 surface (always flip
-model), so the frames go to the compositor and are paced by it, as those of a hidden window. A Direct3D 11 surface keeps 0x0:
-nothing DXVK asks Titania tells the two models apart. A composition swapchain that no window shows is paced by
-`SwapChain::pace_unseen` (`src/dcomp.cpp`) on the vblank grid, with three frames queued.
+A composition swapchain that no window shows (no target, minimized, empty) is paced by `SwapChain::pace_unseen`
+(`src/dcomp.cpp`) on the vblank grid, with three frames queued, as on Windows 11.
+
+A swapchain on a minimized or empty window is not paced yet. Its surface's extent is 0x0, for which DXVK and VKD3D-Proton answer
+`DXGI_STATUS_OCCLUDED` at once. Windows 11 does that for the blt model only; for the flip model it answers `S_OK` and takes one
+refresh for each `Present(1, 0)`. Keeping the extent is not enough: the frames then depend on the compositor, which gives a
+minimized window no frame callback, so FIFO without `wp_fifo_v1` stands still for ever, and KWin's virtual backend lets 20 a
+second through.
 
 ## OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
 

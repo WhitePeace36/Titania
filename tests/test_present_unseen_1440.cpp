@@ -9,8 +9,9 @@
  *   q1440.pace11b.D3D11.DISCARD.minimized: DXGI_STATUS_OCCLUDED at once, PRESENT_TEST too
  *   q1440.pace11c/pace12c.*.composition_without_a_target.alone: S_OK, one refresh for each, DO_NOT_WAIT three times S_OK,
  *       then DXGI_ERROR_WAS_STILL_DRAWING at once
- *   flip12 | early12 | blt | comp | comp12
- *   flip            the same for Direct3D 11: still red (GFX-1 in the list of bugs), not in tests/run_tests.sh
+ *   blt | comp | comp12
+ *   flip | flip12 | early12   RED and therefore not in tests/run_tests.sh: a minimized flip-model window of Direct3D 11 (GFX-20
+ *                   in the list of bugs) or 12 (GFX-1, PRE-1, PRE-2) still gets DXGI_STATUS_OCCLUDED at once
  *   shown | shown12 a composition swapchain in a window that is minimized and restored: paced, and the window's own D3D12
  *                   swapchain is the same afterwards (test hook)
  *   waitable        DO_NOT_WAIT with a frame latency waitable object, waited for before each present: never refused, paced
