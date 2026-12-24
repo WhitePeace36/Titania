@@ -106,6 +106,15 @@ animation lost no frame in any mode. Both test compositors are poor stand-ins fo
 re-phases its refresh to the client when idle, KWin's virtual output stalls for 20 periods and
 more); the figures on a real output are still to be measured.
 
+### Windows that nobody sees
+
+Windows 11 goes on with a flip-model swapchain of a minimized or empty window: `S_OK`, one frame for each refresh, the size kept.
+For the blt model it answers `DXGI_STATUS_OCCLUDED` at once. DXVK and VKD3D-Proton give that answer for both when the
+surface's extent is 0x0. `wsi_unseen_extent` (`src/vulkan.cpp`) therefore keeps the extent of a Direct3D 12 surface (always flip
+model), so the frames go to the compositor and are paced by it, as those of a hidden window. A Direct3D 11 surface keeps 0x0:
+nothing DXVK asks Titania tells the two models apart. A composition swapchain that no window shows is paced by
+`SwapChain::pace_unseen` (`src/dcomp.cpp`) on the vblank grid, with three frames queued.
+
 ## OpenGL (`src/opengl.cpp`, `gen/gen_opengl.py`)
 
 Chosen for performance: GL calls go straight into the host driver. GL-on-Vulkan (Zink) or a
