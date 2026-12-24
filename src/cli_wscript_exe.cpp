@@ -7,6 +7,7 @@
 #include "com.h"
 #include "oaidl.h"
 #include "util/oleaut_decl.h"
+#include <algorithm>
 #include <atomic>
 #include <new>
 #include <stdio.h>
@@ -31,6 +32,10 @@ CLI_API(ole32, CLSIDFromProgID, HRESULT, (const WCHAR *, GUID *))
 CLI_API(oleaut32, VariantChangeType, HRESULT, (VARIANT *, const VARIANT *, USHORT, VARTYPE))
 CLI_API(kernel32, Sleep, void, (DWORD))
 CLI_API(kernel32, ExitProcess, void, (UINT))
+CLI_API(kernel32, CreateThread, HANDLE, (void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *))
+CLI_API(kernel32, CreateEventW, HANDLE, (void *, BOOL, BOOL, const WCHAR *))
+CLI_API(kernel32, SetEvent, BOOL, (HANDLE))
+CLI_API(kernel32, GetTickCount64, uint64_t, (void))
 
 static const GUID IID_IDispatch_         = { 0x00020400, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 static const GUID CLSID_VBScript_        = { 0xB54F3741, 0x5B07, 0x11CF, { 0xA4, 0xB0, 0x00, 0xAA, 0x00, 0x4A, 0x55, 0xE8 } };
@@ -273,11 +278,16 @@ struct WshHostObj : IDispatch {
     std::atomic<LONG> refs{1};
     bool is_cscript;
     bool interactive;
-    LONG timeout_sec;
+    std::atomic<LONG> timeout_sec;
     ws full_name, host_path, script_name, script_full;
     WshArguments *arguments;
     bool quitted = false;
     int quit_code = 0;
+    /* //T:n and WScript.Timeout: a thread that is there once there is a limit, counted from the start of the script */
+    WshActiveScript *engine = nullptr;
+    uint64_t started = 0;
+    HANDLE watch = nullptr, watch_wake = nullptr, exceeded = nullptr;
+    std::atomic<bool> script_over{false}, timed_out{false};
 
     WshHostObj(bool csc, bool inter, LONG tmo, ws fn, ws hp, ws sn, ws sf, std::vector<ws> sargs)
         : is_cscript(csc), interactive(inter), timeout_sec(tmo),
@@ -285,6 +295,38 @@ struct WshHostObj : IDispatch {
           script_name(std::move(sn)), script_full(std::move(sf)),
           arguments(new (std::nothrow) WshArguments(std::move(sargs))) {}
     virtual ~WshHostObj() { if (arguments) arguments->Release(); }
+
+    static DWORD WINAPI watch_main(void *self)
+    {
+        auto *h = static_cast<WshHostObj *>(self);
+        while (!h->script_over) {
+            const uint64_t ran = GetTickCount64_()() - h->started, limit = (uint64_t)h->timeout_sec * 1000;
+            if (!limit) { cli::WaitForSingleObject_()(h->watch_wake, 0xFFFFFFFFu); continue; }
+            if (ran < limit) { cli::WaitForSingleObject_()(h->watch_wake, (DWORD)std::min<uint64_t>(limit - ran, 0x7FFFFFFF)); continue; }
+            h->timed_out = true;
+            /* the engine first: a Sleep that ends finds the script stopped (bug: its next statements ran). Test hook: a pause in between */
+            h->engine->InterruptScriptThread((DWORD)-2 /* SCRIPTTHREADID_BASE */, nullptr, 0);
+            if (const char *t = getenv("TITANIA_TEST_HOOKS"); t && !strcmp(t, "1") && getenv("TITANIA_TEST_SCRIPT_GAP")) cli::WaitForSingleObject_()(h->watch_wake, 100);
+            SetEvent_()(h->exceeded);   /* WScript.Sleep ends */
+            cli::WaitForSingleObject_()(h->watch_wake, 100);   /* (again, should the engine still have been at its text) */
+        }
+        return 0;
+    }
+    void limit_time()   /* on the script's thread, after a change of timeout_sec */
+    {
+        if (watch) { SetEvent_()(watch_wake); return; }
+        if (!timeout_sec || !engine) return;
+        if (!watch_wake) watch_wake = CreateEventW_()(nullptr, FALSE, FALSE, nullptr);
+        if (!exceeded) exceeded = CreateEventW_()(nullptr, TRUE, FALSE, nullptr);
+        if (watch_wake && exceeded) watch = CreateThread_()(nullptr, 0, watch_main, this, 0, nullptr);
+    }
+    void end_of_script()
+    {
+        script_over = true;
+        if (watch) { SetEvent_()(watch_wake); cli::WaitForSingleObject_()(watch, 0xFFFFFFFFu); }
+        for (HANDLE *h : { &watch, &watch_wake, &exceeded }) if (*h) { cli::CloseHandle_()(*h); *h = nullptr; }
+        engine = nullptr;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
@@ -352,6 +394,7 @@ struct WshHostObj : IDispatch {
                 if (!var_to_i4(dp->rgvarg[0], v)) return DISP_E_TYPEMISMATCH;
                 if (v < 0) return (HRESULT)0x800A0005u /* CTL_E_ILLEGALFUNCTIONCALL (VBScript Err 5) */;
                 timeout_sec = v;
+                limit_time();
                 return S_OK;
             }
             if (res) { res->vt = VT_I4; res->lVal = timeout_sec; }
@@ -384,7 +427,8 @@ struct WshHostObj : IDispatch {
             LONG ms = 0;
             if (!var_to_i4(dp->rgvarg[0], ms)) return DISP_E_TYPEMISMATCH;
             if (ms < 0) return E_INVALIDARG;
-            if (ms > 0) Sleep_()((DWORD)ms);
+            if (ms > 0 && exceeded) cli::WaitForSingleObject_()(exceeded, (DWORD)ms);
+            else if (ms > 0) Sleep_()((DWORD)ms);
             if (res) res->vt = VT_EMPTY;
             return S_OK;
         }
@@ -450,7 +494,7 @@ struct WshSite : WshActiveScriptSite {
     HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) override { return S_OK; }
     HRESULT WINAPI OnStateChange(LONG) override { return S_OK; }
     HRESULT WINAPI OnScriptError(IUnknown *punk) override {
-        if (host && host->quitted) return S_OK;
+        if (host && (host->quitted || host->timed_out)) return S_OK;   /* (the end of the time has a message of its own) */
         ULONG line = 0; LONG col = 0;
         ws src, desc;
         if (punk) {
@@ -677,6 +721,9 @@ static int wsh_main(bool is_cscript)
                 if (hr >= 0) hr = as->AddNamedItem((const WCHAR *)u"WScript", 2 /* SCRIPTITEM_ISVISIBLE */);
                 if (hr >= 0) hr = as->AddNamedItem((const WCHAR *)u"WSH", 2 /* SCRIPTITEM_ISVISIBLE */);
                 if (hr >= 0) {
+                    host->engine = as;
+                    host->started = GetTickCount64_()();
+                    host->limit_time();
                     EXCEPINFO ei = {};
                     hr = asp->ParseScriptText(W(code), nullptr, nullptr, nullptr, 0, 0, 0, nullptr, &ei);
                     if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
@@ -686,6 +733,9 @@ static int wsh_main(bool is_cscript)
                 if (hr >= 0 && !host->quitted) {
                     as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */);
                 }
+                host->end_of_script();
+                if (host->timed_out && is_cscript)
+                    err(u"Script execution time was exceeded on script \"" + script_full + u"\".\nScript execution was terminated.\n");
                 if (host->quitted) exit_code = host->quit_code;
                 as->Close();
             } else {

@@ -4788,6 +4788,30 @@ run "test_jobs_1440 update (the runtime file is replaced while a program runs: i
     ln ../titania "$rt" && TITANIA_REGISTER_URI_HANDLERS=1 TITANIA_PREFIX="$d/pfx" XDG_DATA_HOME="$d/data" XDG_CONFIG_HOME="$d/cfg" "$rt" test_jobs_1440.exe update "$rt" &&
     e=$(grep -h "^Exec=" "$d"/data/applications/titania-uri-*.desktop) && printf "%s\n" "$e" || exit 1
     case $e in *deleted*) exit 1;; *titania-upd-*) echo "JOBS update CHECKED";; esac'
+run "test_script_limits_1440 turns (SSPD-1: while, do and for of JScript run 100,002 turns; an empty body)" "SCRIPT LIMITS turns OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe turns
+run "test_script_limits_1440 arrays (SSPD-6 to SSPD-8: every Array function, String.match and replace with more elements than they stopped at, sort with a function that is no order, long arrays with few elements, 34 groups, apply with 300 arguments, a text without an end is error 7)" "SCRIPT LIMITS arrays OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe arrays
+run "test_script_limits_1440 json (JSON with 8,193 elements, 60 levels, an object in itself (5034), too many levels (28); a list of 20,000 objects goes at once)" "SCRIPT LIMITS json OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe json
+run "test_script_limits_1440 expr (SSPD-2, SSPD-3: 2,048 parts with + - * || and &&, 100 parentheses, 60 else if, 8,000 levels are error 28; a++ + b, a---b)" "SCRIPT LIMITS expr OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe expr
+run "test_script_limits_1440 vbs (2,048 parts, texts, For Each, Dim and ReDim above their old limits, 10 dimensions, RSSP-1: [mod], RSSP-2: ReDim Preserve without memory is error 7 and the array stays)" "SCRIPT LIMITS vbs OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe vbs
+run "test_script_limits_1440 cells (SSPD-5: a(i) = x in the array itself; a copy, For Each, ByVal, nested arrays and objects stay as they were)" "SCRIPT LIMITS cells OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe cells
+run "test_script_limits_1440 stop (a loop without an end stops with InterruptScriptThread and Close, try does not catch that, the next script runs)" "SCRIPT LIMITS stop OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe stop
+run "test_script_limits_1440 place (SSPD-4: line and column of an error in the blocks of loops, if, try, switch and functions)" "SCRIPT LIMITS place OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe place
+run "test_script_limits_1440 levels (RSLM-1: 126 levels of a function that calls itself, 80 of a VBScript Function on x64, in a thread of 1 MB, without an end error 28)" "SCRIPT LIMITS levels OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe levels
+run "test_script_limits_1440 memory (RSLM-3: a + b, a += b and join without memory for the text are error 7; prlimit: the test takes all of the address space it may have)" "SCRIPT LIMITS memory OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --as=$([ $B = build32 ] && echo 4000000000 || echo 68719476736) ../titania test_script_limits_1440.exe memory
+run "test_script_limits_1440 recursion (RSLM-4: a VBScript Function and Property Get calls itself, the bare name is its result)" "SCRIPT LIMITS recursion OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe recursion
+run "test_script_limits_1440 timeout js (RSLM-5: cscript //T:1 and WScript.Timeout end a script, 0 is no limit)" "SCRIPT LIMITS timeout OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe timeout js
+run "test_script_limits_1440 timeout vbs (RSLM-5: the same in VBScript with On Error Resume Next and in WScript.Sleep)" "SCRIPT LIMITS timeout OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_limits_1440.exe timeout vbs
+run "test_script_limits_1440 timeout one cpu (RSL2-1: WScript.Sleep on one processor, the script does not go on for some statements)" "SCRIPT LIMITS timeout OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SCRIPT_GAP=1 taskset -c 0 ../titania test_script_limits_1440.exe timeout t4
+run "test_script_limits_1440 cost (SSPD-5: a(i) = x and x = a(i) cost the same in an array of 1,000 and of 21,000 elements)" "SCRIPT LIMITS COUNTED" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    count() { python3 -I ../../tests/count_instructions.py ../titania test_script_limits_1440.exe cost $1 $2 2>&1 | tr -d "\r"; }
+    count put 1000 >/dev/null   # (the first start makes the prefix)
+    for w in put get; do
+        a=$(count $w 1000) b=$(count $w 21000)
+        case $a in *SKIP:*) echo "$a" | grep SKIP:; exit 0 ;; *"cost OK"*) ;; *) echo "$a"; exit 1 ;; esac
+        n=$(( (${b##*INSTRUCTIONS } - ${a##*INSTRUCTIONS }) / 20000 )) || exit 1
+        echo "$w: $n instructions for each element that is not used, limit 1000"; [ $n -lt 1000 ] || exit 1   # were 55542 and 27917, on i386 more
+    done
+    echo "SCRIPT LIMITS COUNTED"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
