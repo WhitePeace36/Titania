@@ -11567,3 +11567,9 @@ src/msvcrt_extra.cpp          ^test_one_copy_1440\b
 src/msvcrt_str.cpp            ^test_one_copy_1440\b
 src/msvcrt_time.cpp           ^test_one_copy_1440\b
 tests/test_one_copy_1440.c    ^test_one_copy_1440\b
+
+src/marshal.cpp               ^test_com_marshal_1440\b
+src/orpc.cpp                  ^test_com_marshal_1440\b
+src/com_runtime.cpp           ^test_com_marshal_1440\b
+src/misc.cpp                  ^test_com_marshal_1440\b
+tests/test_com_marshal_1440.c ^test_com_marshal_1440\b

@@ -869,10 +869,13 @@ static WINAPI LONG tt_CoInitialize(void *reserved) { return tt_CoInitializeEx(re
 void tt_com_revoke_apartment(long apt);                   /* com_runtime.cpp */
 /* the calling thread's apartment for class registrations: its STA (the thread id), the MTA (0, also
  * implicitly while any thread keeps the MTA alive) or none (-1) */
+static __thread bool orpc_dispatcher_mta;
+void tt_com_set_dispatcher_mta(bool on) { orpc_dispatcher_mta = on; }
+bool tt_com_mta_alive(void) { return __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) > 0; }
 long tt_com_apartment(void)
 {
     if (com_init && com_apt != APT_MTA) return (long)syscall(SYS_gettid);
-    return com_init || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
+    return com_init || orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
 }
 static __thread bool ro_mta_ref;
 static __thread bool ole_dd_init;   /* drag-drop stays registered on mismatched CoUninitialize() until OleUninitialize() */
@@ -921,6 +924,7 @@ void tt_com_thread_exit(void)
 {
     imm_apt = 0;
     ole_dd_init = false;
+    orpc_dispatcher_mta = false;
     if (com_init) { com_init = 1; leave_apartment(); }
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
     {
@@ -957,7 +961,7 @@ static int current_apartment(bool *implicit)
 {
     *implicit = false;
     if (com_init) return com_apt;
-    if (__atomic_load_n(&mta_users, __ATOMIC_ACQUIRE)) { *implicit = true; return APT_MTA; }
+    if (orpc_dispatcher_mta || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE)) { *implicit = true; return APT_MTA; }
     return -1;
 }
 static WINAPI LONG tt_CoGetApartmentType(int *type, int *qualifier)

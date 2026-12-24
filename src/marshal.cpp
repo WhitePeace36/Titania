@@ -37,6 +37,99 @@
 #include <unordered_set>
 #include <vector>
 
+extern bool tt_com_seh_filter(const EXCEPTION_RECORD *rec, void *);
+extern HRESULT tt_com_seh_hresult(DWORD code);
+extern void tt_orpc_disconnect_object(tt::IUnknown *identity, long apt);
+/* Synthetic host-STA apartment ID (> PID_MAX_LIMIT, positive on both 32-bit and 64-bit long) */
+static constexpr long kSyntheticHostStaApt = 0x7FFFFFFFl;
+
+namespace {
+void marshal_release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
+void safe_release(tt::IUnknown *u)
+{
+    if (!u) return;
+    DWORD code = 0;
+    tt_seh_guard(marshal_release_thunk, u, tt::memory_fault, nullptr, &code);
+}
+tt::IUnknown *marshal_ei_take(void)
+{
+    typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
+    static gei_t gei;
+    if (!gei) gei = (gei_t)tt_builtin_lookup("ole32", "GetErrorInfo");
+    tt::IUnknown *ei = nullptr;
+    if (gei) gei(0, &ei);
+    return ei;
+}
+void marshal_ei_set(tt::IUnknown *ei)
+{
+    typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
+    static sei_t sei;
+    if (!sei) sei = (sei_t)tt_builtin_lookup("ole32", "SetErrorInfo");
+    if (sei) sei(0, ei);
+}
+bool marshal_in_input_sync_call(void)
+{
+    typedef DWORD (WINAPI *isme_t)(void *);
+    static isme_t isme;
+    if (!isme) isme = (isme_t)tt_builtin_lookup("user32", "InSendMessageEx");
+    return isme && (isme(nullptr) & 0x9u) == 0x1u;
+}
+void marshal_release_on_apt(tt::IUnknown *u, long apt)
+{
+    if (!u) return;
+    if (apt > 0 && apt != kSyntheticHostStaApt && apt != tt_com_apartment()) {
+        if (orpc::call_sta(apt, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); }, u) < 0)
+            safe_release(u);
+    } else {
+        safe_release(u);
+    }
+}
+template <typename Fn>
+HRESULT marshal_apt_invoke(long target_apt, Fn &&fn)
+{
+    struct CallBox { Fn *fn; HRESULT hr; tt::IUnknown *ei; };
+    CallBox box = { &fn, S_OK, nullptr };
+    auto run = [](void *p) {
+        auto *b = static_cast<CallBox *>(p);
+        tt::IUnknown *saved = marshal_ei_take();
+        DWORD code = 0;
+        bool ok = tt_seh_guard([](void *q) { auto *x = static_cast<CallBox *>(q); x->hr = (*x->fn)(); },
+                               b, tt_com_seh_filter, nullptr, &code);
+        b->ei = marshal_ei_take();
+        marshal_ei_set(saved);
+        if (saved) safe_release(saved);
+        if (!ok) {
+            if (b->ei) { safe_release(b->ei); b->ei = nullptr; }
+            b->hr = tt_com_seh_hresult(code);
+        }
+    };
+    long cur = tt_com_apartment();
+    HRESULT chr = S_OK;
+    if (target_apt >= 0 && target_apt != kSyntheticHostStaApt && cur != target_apt)
+        chr = orpc::call_sta(target_apt, run, &box);
+    else
+        run(&box);
+    if (chr < 0) {
+        marshal_ei_set(nullptr);
+        if (box.ei) safe_release(box.ei);
+        return chr;
+    }
+    marshal_ei_set(box.ei);
+    if (box.ei) safe_release(box.ei);
+    return box.hr;
+}
+HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void **out);
+HRESULT marshal_proxy_qi(tt::IUnknown *target, long src_apt, const GUID &g, void **out)
+{
+    tt::IUnknown *raw = nullptr;
+    HRESULT hr = marshal_apt_invoke(src_apt, [&]() { return target->QueryInterface(g, (void **)&raw); });
+    if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
+    if (src_apt != tt_com_apartment()) return wrap_iface_proxy(raw, src_apt, g, out);
+    *out = raw;
+    return S_OK;
+}
+}
+
 TT_GUID(IID_IMarshal_,        0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMarshal2_m,      0x000001CF, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IAgileObject_m,   0x94EA2B94, 0xE9CC, 0x49E0, 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90);
@@ -119,9 +212,10 @@ namespace tt_marshal_ps {
 class DBPropertiesProxy final : public IDBProperties_m {
     LONG refs_ = 1;
     IDBProperties_m *target_;
+    long src_apt_;
 public:
-    explicit DBPropertiesProxy(IDBProperties_m *owned) : target_(owned) {}
-    ~DBPropertiesProxy() { if (target_) target_->Release(); }
+    explicit DBPropertiesProxy(IDBProperties_m *owned, long src_apt = 0) : target_(owned), src_apt_(src_apt) {}
+    ~DBPropertiesProxy() { marshal_release_on_apt(target_, src_apt_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -133,7 +227,8 @@ public:
             *out = static_cast<IDBProperties_m *>(this);
             return S_OK;
         }
-        return target_->QueryInterface(*p, out);
+        GUID g = *p;
+        return marshal_proxy_qi(target_, src_apt_, g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -150,7 +245,9 @@ public:
             return E_POINTER;
         *pcPropertySets = 0;
         *prgPropertySets = nullptr;
-        return target_->GetProperties(cPropertyIDSets, rgPropertyIDSets, pcPropertySets, prgPropertySets);
+        return marshal_apt_invoke(src_apt_, [&]() {
+            return target_->GetProperties(cPropertyIDSets, rgPropertyIDSets, pcPropertySets, prgPropertySets);
+        });
     }
     HRESULT WINAPI GetPropertyInfo(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
                                    ULONG *pcPropertyInfoSets, void **prgPropertyInfoSets,
@@ -159,20 +256,23 @@ public:
         if (pcPropertyInfoSets && tt_mem_writable(pcPropertyInfoSets, sizeof(ULONG))) *pcPropertyInfoSets = 0;
         if (prgPropertyInfoSets && tt_mem_writable(prgPropertyInfoSets, sizeof(void *))) *prgPropertyInfoSets = nullptr;
         if (ppDescBuffer && tt_mem_writable(ppDescBuffer, sizeof(WCHAR *))) *ppDescBuffer = nullptr;
-        return target_->GetPropertyInfo(cPropertyIDSets, rgPropertyIDSets, pcPropertyInfoSets, prgPropertyInfoSets, ppDescBuffer);
+        return marshal_apt_invoke(src_apt_, [&]() {
+            return target_->GetPropertyInfo(cPropertyIDSets, rgPropertyIDSets, pcPropertyInfoSets, prgPropertyInfoSets, ppDescBuffer);
+        });
     }
     HRESULT WINAPI SetProperties(ULONG cPropertySets, void *rgPropertySets) override
     {
-        return target_->SetProperties(cPropertySets, rgPropertySets);
+        return marshal_apt_invoke(src_apt_, [&]() { return target_->SetProperties(cPropertySets, rgPropertySets); });
     }
 };
 
 class DispatchExProxy final : public IDispatchEx_m {
     LONG refs_ = 1;
     IDispatchEx_m *target_;
+    long src_apt_;
 public:
-    explicit DispatchExProxy(IDispatchEx_m *owned) : target_(owned) {}
-    ~DispatchExProxy() { if (target_) target_->Release(); }
+    explicit DispatchExProxy(IDispatchEx_m *owned, long src_apt = 0) : target_(owned), src_apt_(src_apt) {}
+    ~DispatchExProxy() { marshal_release_on_apt(target_, src_apt_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -184,7 +284,8 @@ public:
             *out = static_cast<IDispatchEx_m *>(this);
             return S_OK;
         }
-        return target_->QueryInterface(*p, out);
+        GUID g = *p;
+        return marshal_proxy_qi(target_, src_apt_, g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -193,20 +294,24 @@ public:
         if (!r) delete this;
         return (ULONG)r;
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return target_->GetTypeInfoCount(n); }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID lcid, ITypeInfo **ti) override { return target_->GetTypeInfo(i, lcid, ti); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetTypeInfoCount(n); }); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID lcid, ITypeInfo **ti) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetTypeInfo(i, lcid, ti); }); }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override
     {
-        return target_->GetIDsOfNames(iid, names, n, lcid, ids);
+        const GUID *p = tt_refiid_ptr(iid);
+        GUID g = (p && tt_mem_readable(p, sizeof(GUID))) ? *p : GUID{};
+        return marshal_apt_invoke(src_apt_, [&]() { return target_->GetIDsOfNames(g, names, n, lcid, ids); });
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p,
                           VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
-        return target_->Invoke(id, iid, lcid, flags, p, res, ei, argerr);
+        const GUID *pg = tt_refiid_ptr(iid);
+        GUID g = (pg && tt_mem_readable(pg, sizeof(GUID))) ? *pg : GUID{};
+        return marshal_apt_invoke(src_apt_, [&]() { return target_->Invoke(id, g, lcid, flags, p, res, ei, argerr); });
     }
     HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) override
     {
-        return target_->GetDispID(bstrName, grfdex, pid);
+        return marshal_apt_invoke(src_apt_, [&]() { return target_->GetDispID(bstrName, grfdex, pid); });
     }
     HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
                             VARIANT *pvarRes, EXCEPINFO *pei, tt::IUnknown *pspCaller) override
@@ -252,8 +357,10 @@ public:
                 local_dp.rgvarg = args_copy.data();
             }
         }
-        HRESULT hr = target_->InvokeEx(id, lcid, (WORD)(wFlags & 0x0Fu),
-                                       pdp ? &local_dp : nullptr, pvarRes, pei, pspCaller);
+        HRESULT hr = marshal_apt_invoke(src_apt_, [&]() {
+            return target_->InvokeEx(id, lcid, (WORD)(wFlags & 0x0Fu),
+                                     pdp ? &local_dp : nullptr, pvarRes, pei, pspCaller);
+        });
         bool bad_callee = false;
         if (pdp && !orig_vts.empty()) {
             for (size_t i = 0; i < orig_vts.size(); i++) {
@@ -275,12 +382,12 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) override { return target_->DeleteMemberByName(bstrName, grfdex); }
-    HRESULT WINAPI DeleteMemberByDispID(DISPID id) override { return target_->DeleteMemberByDispID(id); }
-    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) override { return target_->GetMemberProperties(id, grfdexFetch, pgrfdex); }
-    HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) override { return target_->GetMemberName(id, pbstrName); }
-    HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override { return target_->GetNextDispID(grfdex, id, pid); }
-    HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) override { return target_->GetNameSpaceParent(ppunk); }
+    HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->DeleteMemberByName(bstrName, grfdex); }); }
+    HRESULT WINAPI DeleteMemberByDispID(DISPID id) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->DeleteMemberByDispID(id); }); }
+    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetMemberProperties(id, grfdexFetch, pgrfdex); }); }
+    HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetMemberName(id, pbstrName); }); }
+    HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetNextDispID(grfdex, id, pid); }); }
+    HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetNameSpaceParent(ppunk); }); }
 };
 
 struct IPSFactoryBuffer_m : tt::IUnknown {
@@ -318,9 +425,10 @@ TT_GUID(IID_IDataObject_m, 0x0000010E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0
 class DataObjectProxy final : public IDataObject_m {
     LONG refs_ = 1;
     IDataObject_m *target_;
+    long src_apt_;
 public:
-    explicit DataObjectProxy(IDataObject_m *owned) : target_(owned) {}
-    ~DataObjectProxy() { if (target_) target_->Release(); }
+    explicit DataObjectProxy(IDataObject_m *owned, long src_apt = 0) : target_(owned), src_apt_(src_apt) {}
+    ~DataObjectProxy() { marshal_release_on_apt(target_, src_apt_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -332,7 +440,8 @@ public:
             *out = static_cast<IDataObject_m *>(this);
             return S_OK;
         }
-        return target_->QueryInterface(*p, out);
+        GUID g = *p;
+        return marshal_proxy_qi(target_, src_apt_, g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -341,7 +450,7 @@ public:
         if (!r) delete this;
         return (ULONG)r;
     }
-    HRESULT WINAPI GetData(FORMATETC_m *f, STGMEDIUM_m *m) override { return target_->GetData(f, m); }
+    HRESULT WINAPI GetData(FORMATETC_m *f, STGMEDIUM_m *m) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetData(f, m); }); }
     HRESULT WINAPI GetDataHere(FORMATETC_m *f, STGMEDIUM_m *m) override
     {
         if (!f || !m) return E_INVALIDARG;
@@ -351,17 +460,17 @@ public:
         STGMEDIUM_m local = *m;
         local.pUnkForRelease = nullptr;
         if ((ty == 4u || ty == 8u) && local.u) local.u->AddRef();
-        HRESULT hr = target_->GetDataHere(f, &local);
+        HRESULT hr = marshal_apt_invoke(src_apt_, [&]() { return target_->GetDataHere(f, &local); });
         if ((ty == 4u || ty == 8u) && local.u) local.u->Release();
         return hr;
     }
-    HRESULT WINAPI QueryGetData(FORMATETC_m *f) override { return target_->QueryGetData(f); }
-    HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_m *in, FORMATETC_m *out) override { return target_->GetCanonicalFormatEtc(in, out); }
-    HRESULT WINAPI SetData(FORMATETC_m *f, STGMEDIUM_m *m, BOOL rel) override { return target_->SetData(f, m, rel); }
-    HRESULT WINAPI EnumFormatEtc(DWORD dir, void **out) override { return target_->EnumFormatEtc(dir, out); }
-    HRESULT WINAPI DAdvise(FORMATETC_m *f, DWORD advf, void *sink, DWORD *conn) override { return target_->DAdvise(f, advf, sink, conn); }
-    HRESULT WINAPI DUnadvise(DWORD conn) override { return target_->DUnadvise(conn); }
-    HRESULT WINAPI EnumDAdvise(void **out) override { return target_->EnumDAdvise(out); }
+    HRESULT WINAPI QueryGetData(FORMATETC_m *f) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->QueryGetData(f); }); }
+    HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_m *in, FORMATETC_m *out) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetCanonicalFormatEtc(in, out); }); }
+    HRESULT WINAPI SetData(FORMATETC_m *f, STGMEDIUM_m *m, BOOL rel) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->SetData(f, m, rel); }); }
+    HRESULT WINAPI EnumFormatEtc(DWORD dir, void **out) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->EnumFormatEtc(dir, out); }); }
+    HRESULT WINAPI DAdvise(FORMATETC_m *f, DWORD advf, void *sink, DWORD *conn) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->DAdvise(f, advf, sink, conn); }); }
+    HRESULT WINAPI DUnadvise(DWORD conn) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->DUnadvise(conn); }); }
+    HRESULT WINAPI EnumDAdvise(void **out) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->EnumDAdvise(out); }); }
 };
 
 }   // namespace tt_marshal_ps
@@ -376,8 +485,6 @@ constexpr HRESULT CO_E_OBJNOTCONNECTED = (HRESULT)0x800401FD, CO_E_OBJNOTREG = (
                   REGDB_E_IIDNOTREG = (HRESULT)0x80040155, STG_E_READFAULT = (HRESULT)0x8003001E;
 constexpr DWORD OBJREF_SIGNATURE = 0x574f454d /* 'MEOW' */, OBJREF_STANDARD = 1, OBJREF_HANDLER = 2, OBJREF_CUSTOM = 4;
 constexpr ULONG kSizeofObjref = 88; /* sizeof(OBJREF) on Windows (header 24 + u_handler 64) */
-/* Synthetic host-STA apartment ID (> PID_MAX_LIMIT, positive on both 32-bit and 64-bit long) */
-constexpr long kSyntheticHostStaApt = 0x7FFFFFFFl;
 
 #pragma pack(push, 4)
 struct ObjrefHeader { DWORD signature, flags; GUID iid; };
@@ -416,15 +523,6 @@ struct RemoteData { DWORD magic; orpc::ObjRef ref; };
 #pragma pack(pop)
 constexpr size_t kRemoteWireBytes = (sizeof(RemoteData) + 1) & ~size_t(1);
 bool cross_process(DWORD ctx) { return ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX; }
-
-void release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
-/* Windows XP+ catches STATUS_ACCESS_VIOLATION from broken object destructors during stub teardown (marshal.c:2007) */
-void safe_release(tt::IUnknown *u)
-{
-    if (!u) return;
-    DWORD code = 0;
-    tt_seh_guard(release_thunk, u, tt::memory_fault, nullptr, &code);
-}
 bool valid_vtbl_match(tt::IUnknown *u, void *orig_vtbl)
 {
     if (!u) return false;
@@ -596,13 +694,37 @@ static StubTeardown stub_detach_locked(StubMgr *sm)
     sm->ifaces.clear();
     return td;
 }
-static void stub_finish_teardown(StubTeardown &td)
+static void stub_finish_teardown_now(StubTeardown *td)
+{
+    bool vtbl_ok = valid_vtbl_match(td->identity, td->orig_vtbl);
+    if (vtbl_ok) {
+        for (tt::IUnknown *p : td->ifaces) safe_release(p);
+        safe_release(td->identity);
+    }
+}
+static void stub_finish_teardown(StubTeardown &td, bool async_sta = false)
 {
     if (!td.sm) return;
-    bool vtbl_ok = valid_vtbl_match(td.identity, td.orig_vtbl);
-    if (vtbl_ok) {
-        for (tt::IUnknown *p : td.ifaces) safe_release(p);
-        safe_release(td.identity);
+    long apt = td.sm->apt;
+    if (apt > 0 && apt != kSyntheticHostStaApt && apt != tt_com_apartment()) {
+        if (async_sta) {
+            StubTeardown *heap_td = new (std::nothrow) StubTeardown(std::move(td));
+            td.sm = nullptr;
+            if (heap_td) {
+                auto run = [](void *p) {
+                    auto *t = static_cast<StubTeardown *>(p);
+                    stub_finish_teardown_now(t);
+                    t->sm->release_cpp();
+                    delete t;
+                };
+                if (!orpc::apartment_run_async(apt, run, heap_td)) run(heap_td);
+                return;
+            }
+        }
+        if (orpc::call_sta(apt, [](void *p) { stub_finish_teardown_now(static_cast<StubTeardown *>(p)); }, &td) < 0)
+            stub_finish_teardown_now(&td);
+    } else {
+        stub_finish_teardown_now(&td);
     }
     td.sm->release_cpp();
     td.sm = nullptr;
@@ -686,7 +808,7 @@ static void stub_unpin_locked(StubMgr *sm)
     pthread_cond_broadcast(&table_cv);
 }
 
-static void stub_release_strong(StubMgr *sm, bool last_release_closes)
+static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool async_teardown = false)
 {
     if (!sm) return;
     bool call_ec = false;
@@ -715,7 +837,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes)
         }
     }
     if (call_ec) invoke_extconn(id, vtbl, false, last_release_closes);
-    stub_finish_teardown(td);
+    stub_finish_teardown(td, async_teardown);
     sm->release_cpp();
 }
 
@@ -871,15 +993,8 @@ bool tt_marshal_lookup_registered_ps(const GUID &iid, GUID *clsid);
 void tt_marshal_clear_registered_ps(long apt);
 extern HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
 extern HRESULT tt_urlmon_wrap_bsc_proxy(tt::IUnknown *itf, const GUID &iid, void **out);
-static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid);
 namespace {
-bool is_typelib_ps(const GUID &iid)
-{
-    static const GUID CLSID_PSOAInterface_m = { 0x00020424, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-    static const GUID CLSID_PSDispatch_m    = { 0x00020420, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-    GUID ps{};
-    return tt_CoGetPSClsid(&iid, &ps) >= 0 && (ps == CLSID_PSOAInterface_m || ps == CLSID_PSDispatch_m);
-}
+HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void **out);
 HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, const GUID &iid, const GUID *handler_clsid, void **out);
 HRESULT make_disconnected_proxy(long src_apt, const GUID &iid, void **out);
 
@@ -888,12 +1003,14 @@ class InprocChannelBuffer final : public IRpcChannelBuffer_ {
     LONG refs_ = 1;
     tt_marshal_ps::IRpcStubBuffer_m *stub_;
     long stub_apt_;
+    bool disconnected_ = false;
 public:
     InprocChannelBuffer(tt_marshal_ps::IRpcStubBuffer_m *stub, long stub_apt) : stub_(stub), stub_apt_(stub_apt)
     {
         if (stub_) stub_->AddRef();
     }
-    ~InprocChannelBuffer() { if (stub_) stub_->Release(); }
+    ~InprocChannelBuffer() { marshal_release_on_apt(stub_, stub_apt_); }
+    void mark_disconnected() { __atomic_store_n(&disconnected_, true, __ATOMIC_RELEASE); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -917,17 +1034,11 @@ public:
     {
         if (!msg || !stub_) return RPC_E_DISCONNECTED_M;
         if (status) *status = 0;
+        if (__atomic_load_n(&disconnected_, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED;
         long cur = tt_com_apartment();
-        if (stub_apt_ > 0 && stub_apt_ != kSyntheticHostStaApt && cur != stub_apt_) {
-            struct Args { tt_marshal_ps::IRpcStubBuffer_m *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *ch; HRESULT hr; };
-            Args a = { stub_, msg, this, S_OK };
-            HRESULT chr = orpc::call_sta(stub_apt_, [](void *p) {
-                auto *x = static_cast<Args *>(p);
-                x->hr = x->stub->Invoke(x->msg, x->ch);
-            }, &a);
-            return chr < 0 ? chr : a.hr;
-        }
-        return stub_->Invoke(msg, this);
+        if (cur > 0 && stub_apt_ != cur && marshal_in_input_sync_call())
+            return RPC_E_CANTCALLOUT_ININPUTSYNCCALL_M;
+        return marshal_apt_invoke(stub_apt_, [&]() { return stub_->Invoke(msg, this); });
     }
     HRESULT WINAPI FreeBuffer(RPCOLEMESSAGE_ *msg) override
     {
@@ -940,7 +1051,7 @@ public:
         if (pv) *pv = nullptr;
         return S_OK;
     }
-    HRESULT WINAPI IsConnected() override { return stub_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI IsConnected() override { return (stub_ && !__atomic_load_n(&disconnected_, __ATOMIC_ACQUIRE)) ? S_OK : S_FALSE; }
 };
 
 static void *g_stdmarshal_vtbl = nullptr;
@@ -1371,7 +1482,7 @@ struct InprocProxyManager {
         {
             long cur = tt_com_apartment();
             if (m->src_apt <= 0 || m->src_apt == kSyntheticHostStaApt || cur == m->src_apt)
-                return fn(cf_t);
+                return marshal_apt_invoke((long)m->src_apt, [&]() { return fn(cf_t); });
             DWORD caller_tid = tt_win_id(cur > 0 ? (uint32_t)cur : 0);
             DWORD callee_tid = tt_win_id((uint32_t)m->src_apt);
             uint64_t t0 = tt_monotonic_100ns();
@@ -1383,8 +1494,9 @@ struct InprocProxyManager {
                     Fn *fn;
                     DWORD servercall;
                     HRESULT hr;
+                    tt::IUnknown *ei;
                 };
-                CallCtx ctx = { cf_t, method, caller_tid, &fn, 0 /* SERVERCALL_ISHANDLED */, S_OK };
+                CallCtx ctx = { cf_t, method, caller_tid, &fn, 0 /* SERVERCALL_ISHANDLED */, S_OK, nullptr };
                 HRESULT chr = orpc::call_sta(m->src_apt, [](void *p) {
                     auto *c = static_cast<CallCtx *>(p);
                     if (tt::IUnknown *mf_u = tt_com_current_message_filter()) {
@@ -1396,10 +1508,29 @@ struct InprocProxyManager {
                             return;
                         }
                     }
-                    c->hr = (*c->fn)(c->cf);
+                    tt::IUnknown *saved = marshal_ei_take();
+                    DWORD code = 0;
+                    bool ok = tt_seh_guard([](void *q) { auto *x = static_cast<CallCtx *>(q); x->hr = (*x->fn)(x->cf); },
+                                           c, tt_com_seh_filter, nullptr, &code);
+                    c->ei = marshal_ei_take();
+                    marshal_ei_set(saved);
+                    if (saved) safe_release(saved);
+                    if (!ok) {
+                        if (c->ei) { safe_release(c->ei); c->ei = nullptr; }
+                        c->hr = tt_com_seh_hresult(code);
+                    }
                 }, &ctx);
-                if (chr < 0) return chr;
-                if (ctx.servercall == 0) return ctx.hr;
+                if (chr < 0) {
+                    marshal_ei_set(nullptr);
+                    if (ctx.ei) safe_release(ctx.ei);
+                    return chr;
+                }
+                if (ctx.servercall == 0) {
+                    marshal_ei_set(ctx.ei);
+                    if (ctx.ei) safe_release(ctx.ei);
+                    return ctx.hr;
+                }
+                if (ctx.ei) safe_release(ctx.ei);
                 DWORD elapsed = (DWORD)((tt_monotonic_100ns() - t0) / 10000);
                 if (tt::IUnknown *cmf_u = tt_com_current_message_filter()) {
                     auto *cmf = static_cast<IMessageFilter_m *>(cmf_u);
@@ -1713,6 +1844,7 @@ struct InprocProxyManager {
             if (local_iid == IID_IClassFactory_m) { *out = &cf; addref(); return S_OK; }
             return RPC_E_DISCONNECTED_M;
         }
+        if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED;
         if (local_iid == IID_IClassFactory_m) {
             tt::IUnknown *raw = nullptr;
             HRESULT hr = stub_ensure_iface(stub, IID_IClassFactory_m, &raw);
@@ -1782,6 +1914,12 @@ struct InprocProxyManager {
         tt::IUnknown *owned = nullptr;
         HRESULT hr = stub_ensure_iface(stub, local_iid, &owned);
         if (hr < 0 || !owned) return hr < 0 ? hr : E_NOINTERFACE;
+        if (src_apt != dst_apt) {
+            HRESULT whr = wrap_iface_proxy(owned, (long)src_apt, local_iid, out);
+            if (whr >= 0) return whr;
+            safe_release(owned);
+            return whr;
+        }
         *out = owned;
         return S_OK;
     }
@@ -1802,6 +1940,47 @@ HRESULT make_disconnected_proxy(long src_apt, const GUID &iid, void **out)
     HRESULT hr = pm->qi(iid, out);
     pm->release();
     return hr;
+}
+
+HRESULT wrap_iface_proxy(tt::IUnknown *raw, long src_apt, const GUID &iid, void **out)
+{
+    if (iid == tt_marshal_ps::IID_IDataObject_m) {
+        auto *px = new (std::nothrow) tt_marshal_ps::DataObjectProxy(static_cast<tt_marshal_ps::IDataObject_m *>(raw), src_apt);
+        if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
+        *out = static_cast<tt_marshal_ps::IDataObject_m *>(px);
+        return S_OK;
+    }
+    if (iid == IID_IDBProperties_m) {
+        auto *px = new (std::nothrow) tt_marshal_ps::DBPropertiesProxy(static_cast<IDBProperties_m *>(raw), src_apt);
+        if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
+        *out = static_cast<IDBProperties_m *>(px);
+        return S_OK;
+    }
+    if (iid == IID_IDispatchEx_m) {
+        auto *px = new (std::nothrow) tt_marshal_ps::DispatchExProxy(static_cast<IDispatchEx_m *>(raw), src_apt);
+        if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
+        *out = static_cast<IDispatchEx_m *>(px);
+        return S_OK;
+    }
+    {
+        HRESULT bhr = ::tt_urlmon_wrap_bsc_proxy(raw, iid, out);
+        if (bhr != E_NOINTERFACE) {
+            safe_release(raw);
+            return bhr;
+        }
+    }
+    /* RCM-1: wrap every interface that orpc::lookup can marshal (builtin, typelib, or PS DLL) via ORPC proxy
+     * so STA methods run on the owning STA and MTA methods called from STA run on an MTA thread (COMW-2). */
+    {
+        long orpc_apt = (src_apt == kSyntheticHostStaApt) ? 0 : src_apt;
+        HRESULT phr = tt_orpc_wrap_inproc(raw, orpc_apt, iid, out);
+        if (phr >= 0) {
+            safe_release(raw);
+            return phr;
+        }
+    }
+    *out = raw;
+    return S_OK;
 }
 
 HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, const GUID &iid, const GUID *handler_clsid, void **out)
@@ -1839,47 +2018,9 @@ HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, 
     tt::IUnknown *raw = nullptr;
     HRESULT hr = stub_ensure_iface(sm, iid, &raw);
     if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
-    if (iid == tt_marshal_ps::IID_IDataObject_m) {
-        auto *px = new (std::nothrow) tt_marshal_ps::DataObjectProxy(static_cast<tt_marshal_ps::IDataObject_m *>(raw));
-        if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
-        *out = static_cast<tt_marshal_ps::IDataObject_m *>(px);
-        if (adopt_strong) stub_release_strong(sm, false);
-        return S_OK;
-    }
-    if (iid == IID_IDBProperties_m) {
-        auto *px = new (std::nothrow) tt_marshal_ps::DBPropertiesProxy(static_cast<IDBProperties_m *>(raw));
-        if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
-        *out = static_cast<IDBProperties_m *>(px);
-        if (adopt_strong) stub_release_strong(sm, false);
-        return S_OK;
-    }
-    if (iid == IID_IDispatchEx_m) {
-        auto *px = new (std::nothrow) tt_marshal_ps::DispatchExProxy(static_cast<IDispatchEx_m *>(raw));
-        if (!px) { safe_release(raw); return E_OUTOFMEMORY; }
-        *out = static_cast<IDispatchEx_m *>(px);
-        if (adopt_strong) stub_release_strong(sm, false);
-        return S_OK;
-    }
-    {
-        HRESULT bhr = ::tt_urlmon_wrap_bsc_proxy(raw, iid, out);
-        if (bhr != E_NOINTERFACE) {
-            safe_release(raw);
-            if (bhr >= 0 && adopt_strong) stub_release_strong(sm, false);
-            return bhr;
-        }
-    }
-    if (is_typelib_ps(iid)) {
-        long orpc_apt = (src_apt == kSyntheticHostStaApt) ? 0 : src_apt;
-        HRESULT phr = tt_orpc_wrap_inproc(raw, orpc_apt, iid, out);
-        if (phr >= 0) {
-            safe_release(raw);
-            if (adopt_strong) stub_release_strong(sm, false);
-            return phr;
-        }
-    }
-    *out = raw;
-    if (adopt_strong) stub_release_strong(sm, false);
-    return S_OK;
+    hr = wrap_iface_proxy(raw, src_apt, iid, out);
+    if (hr >= 0 && adopt_strong) stub_release_strong(sm, false, true);
+    return hr;
 }
 
 /* drops the stub of `identity` (CoDisconnectObject, IMarshal::DisconnectObject) WITHOUT calling ReleaseConnection (marshal.c:2489-2490, 2600-2601).
@@ -1912,6 +2053,7 @@ void disconnect(tt::IUnknown *identity)
         }
     }
     stub_finish_teardown(td);
+    tt_orpc_disconnect_object(identity, apt);
 }
 }   /* namespace */
 
@@ -1924,6 +2066,9 @@ void tt_marshal_revoke_apartment(long apt)
         for (InprocProxyManager *pm : active_proxies) {
             if (pm->dst_apt == apt) {
                 __atomic_store_n(&pm->disconnected, true, __ATOMIC_RELEASE);
+                pthread_mutex_lock(&pm->lock);
+                for (const auto &b : pm->ps_bindings) if (b.chan) b.chan->mark_disconnected();
+                pthread_mutex_unlock(&pm->lock);
                 if (pm->stub_strong_held && pm->stub) {
                     pm->stub_strong_held = false;
                     pm->stub->addref_cpp();

@@ -27,9 +27,12 @@
 #include "orpc.h"
 #include "ndr.h"
 #include "util/com_alloc.h"
+#include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/io_threads.h"
 #include "util/memory_fault.h"
+#include "util/oleaut_decl.h"
+#include "util/pe_view.h"
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sent_messages.h"
@@ -49,10 +52,34 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <deque>
 #include <vector>
 #include "util/fnv1a.h"
 #include "util/known_wait.h"
+
+extern void tt_com_set_dispatcher_mta(bool on);
+extern bool tt_com_mta_alive(void);
+extern bool tt_com_seh_filter(const EXCEPTION_RECORD *rec, void *);
+extern HRESULT tt_com_seh_hresult(DWORD code);
+extern bool tt_com_class_value_view(const GUID &clsid, const char *sub, DWORD rrf_view, WCHAR *out, DWORD bytes);
+
+namespace tt_orpc_ei {
+struct IErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetGUID(GUID *pguid) = 0;
+    virtual HRESULT WINAPI GetSource(WCHAR **out) = 0;
+    virtual HRESULT WINAPI GetDescription(WCHAR **out) = 0;
+    virtual HRESULT WINAPI GetHelpFile(WCHAR **out) = 0;
+    virtual HRESULT WINAPI GetHelpContext(DWORD *out) = 0;
+};
+struct ICreateErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetGUID(const GUID *rguid) = 0;
+    virtual HRESULT WINAPI SetSource(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI SetDescription(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI SetHelpFile(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI SetHelpContext(DWORD ctx) = 0;
+};
+}
 #include "util/win_id.h"
 
 using namespace orpc;
@@ -499,7 +526,19 @@ pthread_cond_t exp_cv = PTHREAD_COND_INITIALIZER;
 std::vector<ExpPinner> exp_pinners;
 std::unordered_map<uint64_t, Export *> *exports;
 std::unordered_map<tt::IUnknown *, uint64_t> *by_identity;
+std::unordered_set<uint64_t> disc_oids;
+std::deque<uint64_t> disc_oids_q;
 uint64_t next_oid;   /* starts at a random value: a stale reference (pid reuse) does not find another process's object */
+void record_disc_oid_locked(uint64_t oid)
+{
+    if (disc_oids.insert(oid).second) {
+        disc_oids_q.push_back(oid);
+        while (disc_oids_q.size() > 4096) {
+            disc_oids.erase(disc_oids_q.front());
+            disc_oids_q.pop_front();
+        }
+    }
+}
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
 void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self, tt_thread_has_teb() ? tt_current()->tid : 0 }); }
 void unpin_export(Export *e, pthread_t self)
@@ -731,11 +770,11 @@ DWORD WINAPI dispatcher_thread(void *p)
 {
     ConnArg a = *(ConnArg *)p;
     delete (ConnArg *)p;
-    HRESULT hr = fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
+    tt_com_set_dispatcher_mta(true);
     Conn c; c.fd = a.fd;
     serve(c, a.pid);
     close(a.fd);
-    if (hr >= 0) fn<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+    tt_com_set_dispatcher_mta(false);
     return 0;
 }
 DWORD WINAPI listener_thread(void *)
@@ -860,6 +899,115 @@ void conn_release(TConn *c)
     if (!t) return;
     for (TConn *o : t->v) if (o != c && o->pid == c->pid && !o->busy) { conn_drop(c); return; }
 }
+struct ConnGuard {
+    TConn *c = nullptr;
+    ~ConnGuard() { conn_release(c); }
+    void release() { conn_release(c); c = nullptr; }
+};
+bool in_input_sync_call(void)
+{
+    typedef DWORD (WINAPI *isme_t)(void *);
+    static isme_t isme;
+    if (!isme) isme = fn<isme_t>("user32", "InSendMessageEx");
+    return isme && (isme(nullptr) & 0x9u) == 0x1u /* ISMEX_SEND && !ISMEX_REPLIED */;
+}
+TT_GUID(IID_IErrorInfo_orpc, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+tt::IUnknown *ei_take_thread(void)
+{
+    typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
+    static gei_t gei;
+    if (!gei) gei = fn<gei_t>("ole32", "GetErrorInfo");
+    tt::IUnknown *ei = nullptr;
+    if (gei) gei(0, &ei);
+    return ei;
+}
+void ei_set_thread(tt::IUnknown *ei)
+{
+    typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
+    static sei_t sei;
+    if (!sei) sei = fn<sei_t>("ole32", "SetErrorInfo");
+    if (sei) sei(0, ei);
+}
+void ei_put_bstr(Wr &w, WCHAR *b)
+{
+    if (!b) { w.v<int32_t>(-1); return; }
+    uint32_t n = tt_SysStringLen(b);
+    if (n > 0x100000u) n = 0x100000u;
+    w.v<int32_t>((int32_t)n);
+    if (n) w.put(b, (size_t)n * sizeof(WCHAR));
+}
+bool ei_get_wstr(Rd &r, std::u16string &out, bool &present)
+{
+    int32_t n = r.v<int32_t>();
+    if (r.err < 0) return false;
+    if (n < 0) { present = false; out.clear(); return true; }
+    if ((uint32_t)n > 0x100000u || (size_t)(r.e - r.p) < (size_t)n * sizeof(WCHAR)) { r.err = (HRESULT)0x800706F7; return false; }
+    present = true;
+    out.resize((size_t)n);
+    if (n) r.get(out.data(), (size_t)n * sizeof(WCHAR));
+    return r.err >= 0;
+}
+void ei_write_wire(Wr &w, tt::IUnknown *u)
+{
+    if (!u) { w.v<uint8_t>(0); return; }
+    tt_orpc_ei::IErrorInfo_ *ei = nullptr;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = u->QueryInterface(IID_IErrorInfo_orpc, (void **)&ei); }
+    if (qhr < 0 || !ei) { w.v<uint8_t>(0); return; }
+    GUID g{};
+    WCHAR *src = nullptr, *desc = nullptr, *help = nullptr;
+    DWORD ctx = 0;
+    {
+        tt::AppCall app;
+        ei->GetGUID(&g);
+        ei->GetSource(&src);
+        ei->GetDescription(&desc);
+        ei->GetHelpFile(&help);
+        ei->GetHelpContext(&ctx);
+    }
+    safe_release(ei);
+    w.v<uint8_t>(1);
+    w.v(g);
+    w.v(ctx);
+    ei_put_bstr(w, src);
+    ei_put_bstr(w, desc);
+    ei_put_bstr(w, help);
+    if (src) tt_SysFreeString(src);
+    if (desc) tt_SysFreeString(desc);
+    if (help) tt_SysFreeString(help);
+}
+void ei_read_and_set(Rd &r)
+{
+    if (r.e - r.p < 1) { ei_set_thread(nullptr); return; }
+    uint8_t has = r.v<uint8_t>();
+    if (!has || r.err < 0) { ei_set_thread(nullptr); return; }
+    GUID g = r.v<GUID>();
+    DWORD ctx = r.v<DWORD>();
+    std::u16string src, desc, help;
+    bool has_src = false, has_desc = false, has_help = false;
+    if (r.err < 0 || !ei_get_wstr(r, src, has_src) || !ei_get_wstr(r, desc, has_desc) || !ei_get_wstr(r, help, has_help)) {
+        ei_set_thread(nullptr);
+        return;
+    }
+    typedef HRESULT (WINAPI *cei_t)(void **);
+    static cei_t cei_fn;
+    if (!cei_fn) cei_fn = fn<cei_t>("oleaut32", "CreateErrorInfo");
+    tt_orpc_ei::ICreateErrorInfo_ *cei = nullptr;
+    if (!cei_fn || cei_fn((void **)&cei) < 0 || !cei) { ei_set_thread(nullptr); return; }
+    cei->SetGUID(&g);
+    if (has_src) cei->SetSource((const WCHAR *)src.c_str());
+    if (has_desc) cei->SetDescription((const WCHAR *)desc.c_str());
+    if (has_help) cei->SetHelpFile((const WCHAR *)help.c_str());
+    cei->SetHelpContext(ctx);
+    tt::IUnknown *ei = nullptr;
+    if (cei->QueryInterface(IID_IErrorInfo_orpc, (void **)&ei) >= 0 && ei) {
+        ei_set_thread(ei);
+        safe_release(ei);
+    } else {
+        ei_set_thread(nullptr);
+    }
+    safe_release(cei);
+}
 /* the messages other threads sent to this one (PeekMessage with PM_QS_SENDMESSAGE handles only those) */
 void pump_sent(void)
 {
@@ -875,6 +1023,8 @@ Apt *sta_for_wait(void) { return my_apt || tt_nosuspend || !tt::can_get_sent_mes
 /* a request and its reply; an STA thread runs calls into its apartment while it waits */
 HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint32_t method, uint32_t aux, Hdr *rh, Rd *rr, TConn **used)
 {
+    if ((type == M_CALL || type == M_GETCLASS || type == M_QI) && in_input_sync_call())
+        return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     TConn *c = conn_to(pid);
     if (!c) return RPC_S_SERVER_UNAVAILABLE_;
     c->busy = true;
@@ -904,7 +1054,10 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
     }
     if (!read_msg(c->c, rh, rr)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
     if (used && rh->status >= 0) *used = c;
-    else conn_release(c);
+    else {
+        conn_release(c);
+        if (rr) rr->p = rr->e = nullptr;
+    }
     return rh->status;
 }
 void oneway(DWORD pid, uint32_t type, uint64_t oid, uint32_t method, uint32_t aux)
@@ -918,9 +1071,10 @@ void oneway(DWORD pid, uint32_t type, uint64_t oid, uint32_t method, uint32_t au
 /* ------------------------------------------------------------------ proxies */
 
 struct ProxyMgr;
+struct ClientChannel;
 /* an interface of a proxy/stub DLL: ndr_itf is the DLL's proxy (aggregated by the manager), ndr_buf its IRpcProxyBuffer */
-struct ProxyItf { void **vtbl; ProxyMgr *mgr; const Iface *desc; GUID iid; void *ndr_itf = nullptr; tt::IUnknown *ndr_buf = nullptr; };
-struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; long apt; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; };
+struct ProxyItf { void **vtbl; ProxyMgr *mgr; const Iface *desc; GUID iid; void *ndr_itf = nullptr; tt::IUnknown *ndr_buf = nullptr; ClientChannel *chan = nullptr; };
+struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; long apt; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; bool disconnected = false; bool remote_released = false; };
 struct ProxyKey {
     DWORD pid;
     uint64_t oid;
@@ -976,12 +1130,13 @@ ULONG mgr_release(ProxyMgr *m)
             if (p->ndr_itf) live_proxy_ptrs.erase(p->ndr_itf);
         }
     }
-    {
+    if (!__atomic_exchange_n(&m->remote_released, true, __ATOMIC_ACQ_REL)) {
         Wr w; msg_start(w); Hdr rh; Rd rr;
         rpc(m->pid, w, M_RELEASE_SYNC, m->oid, IID_IUnknown, (DWORD)getpid(), 1, &rh, &rr, nullptr);
     }
     for (ProxyItf *p : m->itfs) {
         if (p->ndr_buf) { safe_disconnect(p->ndr_buf); safe_release(p->ndr_buf); }   /* Disconnect */
+        if (p->chan) safe_release(reinterpret_cast<tt::IUnknown *>(p->chan));
         delete p;
     }
     pthread_mutex_destroy(&m->lock);
@@ -1061,6 +1216,7 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     const GUID g = *piid;
     if (g == IID_IUnknown) { mgr_addref(m); *out = m; return S_OK; }
+    if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
     {
         tt::ScopedLock l(m->lock);
         for (ProxyItf *p : m->itfs) if (p->iid == g) { mgr_addref(m); *out = p->ndr_itf ? p->ndr_itf : (void *)p; return S_OK; }
@@ -1114,6 +1270,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     if (idx >= d->nmethods) return (uintptr_t)RPC_S_PROCNUM_OUT_OF_RANGE_;
     const Method &m = d->m[idx];
     *pop = m.stack;   /* described or not (review 103 F2); the vtable has no slot whose size is unknown */
+    if (__atomic_load_n(&self->mgr->disconnected, __ATOMIC_ACQUIRE)) return (uintptr_t)(intptr_t)CO_E_OBJNOTCONNECTED_;
     /* ITypeInfo::ReleaseTypeAttr (slot 19) is [local]: free the client proxy's CoTaskMemAlloc'd TYPEATTR locally */
     if (self->iid == IID_ITypeInfo_orpc && idx == 19) {
         void *p = *(void **)(args + sizeof(void *));
@@ -1143,13 +1300,14 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         err = w.err;
     }
     Hdr h; Rd r; r.peer = self->mgr->pid;
-    TConn *used_conn = nullptr;
+    ConnGuard used_conn;
     HRESULT st = err;
     if (err < 0)   /* never sent: the references of our objects exported for it go again (review 103 F11) */
         for (const ObjRef &ref : exported) unexport_ref(ref, self->mgr->pid);
-    else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, &used_conn);
+    else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, &used_conn.c);
     if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
     if (st < 0) {
+        ei_set_thread(nullptr);
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
             const Param &p = m.p[i];
             if (!p.in && p.out && p.t->kind == K_PTR && p.t->sub && *(void **)(args + p.off) &&
@@ -1201,7 +1359,9 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         if (r.err >= 0 && ptr && *(void **)ptr && eval(p.t->sub->size_is, c) != k.second) r.err = (HRESULT)0x800706F7;
         if (r.err < 0 && ptr) release(p.t->sub, ptr);   /* the program never sees a short array */
     }
-    conn_release(used_conn);
+    if (r.err >= 0) ei_read_and_set(r);
+    else ei_set_thread(nullptr);
+    used_conn.release();
     if (r.err < 0) return (uintptr_t)(intptr_t)r.err;
     return (uintptr_t)(intptr_t)ret;
 }
@@ -1223,7 +1383,7 @@ __attribute__((cdecl, used)) uint32_t tt_orpc_proxy_call32(uint32_t idx, uint8_t
 /* ------------------------------------------------------------------ calls: the server half */
 
 namespace {
-struct CallJob { Export *e; const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; };
+struct CallJob { Export *e; const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; uint32_t reply_aux; };
 void exec_ndr(CallJob &j);
 void exec_call(void *arg)
 {
@@ -1231,13 +1391,25 @@ void exec_call(void *arg)
     const Iface *d = j.x->desc;
     if (d->ps) { exec_ndr(j); return; }
     if (j.idx >= d->nmethods || j.idx < 3 || !d->m[j.idx].ok) { j.st = RPC_S_PROCNUM_OUT_OF_RANGE_; return; }
+    tt::IUnknown *call_itf = nullptr;
+    pthread_t self_thr = pthread_self();
+    {
+        tt::ScopedLock l(exp_lock);
+        if (!j.e->disconnected && j.x->itf) {
+            call_itf = j.x->itf;
+            pin_export_locked(j.e, self_thr);
+        }
+    }
+    if (!call_itf) { j.st = RPC_E_DISCONNECTED_; return; }
+    { tt::AppCall app; call_itf->AddRef(); }
+    unpin_export(j.e, self_thr);
     const Method &m = d->m[j.idx];
     size_t fsize = ((size_t)m.stack + 15) & ~(size_t)7;
     uint8_t stackbuf[512];
     uint8_t *frame = fsize <= sizeof stackbuf ? stackbuf : (uint8_t *)tt_heap_alloc(fsize, true);
-    if (!frame) { j.st = E_OUTOFMEMORY; return; }
+    if (!frame) { safe_release(call_itf); j.st = E_OUTOFMEMORY; return; }
     memset(frame, 0, fsize);
-    *(tt::IUnknown **)frame = j.x->itf;
+    *(tt::IUnknown **)frame = call_itf;
     Ctx c; c.frame = frame; c.m = &m;
     Rd &r = *j.in;
     r.peer = j.client;
@@ -1298,19 +1470,24 @@ void exec_call(void *arg)
     std::vector<ObjRef> exported;
     w.exported = &exported;
     if (r.err >= 0) {
-        void *f = (*(void ***)j.x->itf)[j.idx];
+        void *f = (*(void ***)call_itf)[j.idx];
         DWORD outer = tt_com_call_client;
         bool outer_imp = tt_com_call_impersonating;
         tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
         tt_com_call_impersonating = false;
+        tt::IUnknown *saved_ei = ei_take_thread();
         struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
         OrpcInvokeArg oia = { f, frame, TT_64 ? fsize / 8 : m.stack / 4, S_OK };
         DWORD code = 0;
-        bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, nullptr, nullptr, &code);
+        bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, tt_com_seh_filter, nullptr, &code);
+        tt::IUnknown *call_ei = ei_take_thread();
+        ei_set_thread(saved_ei);
+        if (saved_ei) safe_release(saved_ei);
         tt_com_call_client = outer;
         tt_com_call_impersonating = outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
         if (!ok) {
-            j.st = code ? ((LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF))) : (HRESULT)0x80010105 /* RPC_E_SERVERFAULT */;
+            if (call_ei) safe_release(call_ei);
+            j.st = tt_com_seh_hresult(code);
         } else {
             HRESULT ret = oia.ret;
             w.v<int32_t>(ret);
@@ -1328,6 +1505,8 @@ void exec_call(void *arg)
                     for (uint32_t k = 0; k < n; k++) put(w, p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem, c);
                 }
             }
+            if (w.err >= 0) ei_write_wire(w, call_ei);
+            if (call_ei) safe_release(call_ei);
             j.st = w.err;
             /* a reply that failed part way is not sent: the references it took go again (review 149) */
             if (j.st < 0) for (const ObjRef &ref : exported) unexport_ref(ref, j.client);
@@ -1346,8 +1525,8 @@ void exec_call(void *arg)
                 if (ptr) {
                     void *ta_ptr = *(void **)ptr;
                     if (ta_ptr) {
-                        auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))(*(void ***)j.x->itf)[19];
-                        if (rel_ta) rel_ta(j.x->itf, ta_ptr);
+                        auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))(*(void ***)call_itf)[19];
+                        if (rel_ta) rel_ta(call_itf, ta_ptr);
                     }
                     tt_heap_free(ptr);
                 }
@@ -1368,6 +1547,7 @@ void exec_call(void *arg)
     }
     for (void *s : indirect) tt_heap_free(s);
     if (frame != stackbuf) tt_heap_free(frame);
+    safe_release(call_itf);
 }
 }
 
@@ -1419,6 +1599,7 @@ struct ChannelBase : IRpcChannelBuffer_ {
 /* the client's channel: one per proxy interface */
 struct ClientChannel final : ChannelBase {
     DWORD pid; uint64_t oid; GUID iid;
+    bool disconnected = false;
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
@@ -1429,6 +1610,7 @@ struct ClientChannel final : ChannelBase {
     {
         if (status) *status = 0;
         if (!msg) return E_INVALIDARG;
+        if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
         Wr w;
         msg_start(w);
         w.put(msg->Buffer, msg->BufferLength);
@@ -1436,11 +1618,28 @@ struct ClientChannel final : ChannelBase {
         msg->Buffer = nullptr;
         msg->BufferLength = 0;
         Hdr h; Rd r;
-        HRESULT hr = rpc(pid, w, M_CALL, oid, iid, msg->ProcNum & ~0x8000u /* RPC_FLAGS_VALID_BIT of /Os proxies */, AUX_NDR, &h, &r, nullptr);
-        if (hr < 0) return hr;
+        ConnGuard used_conn;
+        HRESULT hr = rpc(pid, w, M_CALL, oid, iid, msg->ProcNum & ~0x8000u /* RPC_FLAGS_VALID_BIT of /Os proxies */, AUX_NDR, &h, &r, &used_conn.c);
+        if (hr < 0) { ei_set_thread(nullptr); return hr; }
         int32_t fault = r.v<int32_t>();
-        r.v<int32_t>();
-        if (r.err < 0) return RPC_E_INVALID_DATA_;
+        uint32_t ndr_len = r.v<uint32_t>();
+        if (r.err < 0) { ei_set_thread(nullptr); return RPC_E_INVALID_DATA_; }
+        if (h.aux & 1u) {
+            if ((size_t)(r.e - r.p) < ndr_len) { ei_set_thread(nullptr); return RPC_E_INVALID_DATA_; }
+            if (!fault) {
+                void *b = ndr_buffer(ndr_len);
+                if (!b) { ei_set_thread(nullptr); return E_OUTOFMEMORY; }
+                if (ndr_len) memcpy(b, r.p, ndr_len);
+                msg->Buffer = b;
+                msg->BufferLength = (ULONG)ndr_len;
+                msg->DataRepresentation = 0x10;
+            }
+            r.p += ndr_len;
+            ei_read_and_set(r);
+            if (fault) { if (status) *status = (ULONG)fault; return RPC_E_FAULT_; }
+            return S_OK;
+        }
+        ei_set_thread(nullptr);
         if (fault) { if (status) *status = (ULONG)fault; return RPC_E_FAULT_; }
         size_t n = (size_t)(r.e - r.p);
         void *b = ndr_buffer(n);
@@ -1451,7 +1650,7 @@ struct ClientChannel final : ChannelBase {
         msg->DataRepresentation = 0x10;
         return S_OK;
     }
-    HRESULT WINAPI IsConnected() override { return S_OK; }
+    HRESULT WINAPI IsConnected() override { return __atomic_load_n(&disconnected, __ATOMIC_ACQUIRE) ? S_FALSE : S_OK; }
 };
 /* the server's channel of one call (on the stack) */
 struct ServerChannel final : ChannelBase {
@@ -1474,9 +1673,9 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     mgr_release(m);   /* the proxy's reference on its outer unknown: the manager owns the proxy (no cycle) */
     ClientChannel *ch = new ClientChannel;
     ch->pid = m->pid; ch->oid = m->oid; ch->iid = iid;
+    if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE)) ch->disconnected = true;
     { tt::AppCall app; hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch); }   /* IRpcProxyBuffer::Connect */
-    ch->Release();
-    if (hr < 0) { { tt::AppCall app; buf->Release(); } return hr; }
+    if (hr < 0) { ch->Release(); { tt::AppCall app; buf->Release(); } return hr; }
     void *existing_itf = nullptr;
     {
         tt::ScopedLock l(m->lock);
@@ -1487,7 +1686,9 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
                 break;
             }
         if (!existing_itf) {
-            ProxyItf *p = new ProxyItf{ nullptr, m, d, iid, itf, buf };
+            if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
+                __atomic_store_n(&ch->disconnected, true, __ATOMIC_RELEASE);
+            ProxyItf *p = new ProxyItf{ nullptr, m, d, iid, itf, buf, ch };
             m->itfs.push_back(p);
             {
                 tt::ScopedLock pl(proxy_ptr_lock);
@@ -1498,6 +1699,7 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
             return S_OK;
         }
     }
+    ch->Release();
     { tt::AppCall app; ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf); buf->Release(); }
     *out = existing_itf;
     return S_OK;
@@ -1577,26 +1779,34 @@ void exec_ndr(CallJob &j)
     bool outer_imp = tt_com_call_impersonating;
     tt_com_call_client = j.client;   /* CoGetCallContext in the callee: the caller's process */
     tt_com_call_impersonating = false;
+    tt::IUnknown *saved_ei = ei_take_thread();
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
     NdrInvokeArg nia = { (invoke_t)(*(void ***)stub)[5], stub, &msg, &chan, S_OK };
     DWORD code = 0;
-    if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; tt::AppCall app; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, nullptr, nullptr, &code))
-        nia.hr = code ? ((LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF))) : (HRESULT)0x80010105 /* RPC_E_SERVERFAULT */;
+    if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; tt::AppCall app; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, tt_com_seh_filter, nullptr, &code))
+        nia.hr = tt_com_seh_hresult(code);
     HRESULT hr = nia.hr;
+    tt::IUnknown *call_ei = ei_take_thread();
+    ei_set_thread(saved_ei);
+    if (saved_ei) safe_release(saved_ei);
     tt_com_call_client = outer;
     tt_com_call_impersonating = outer_imp;
     if (disconnect_stub) safe_disconnect(stub);
     safe_release(stub);
     w.peer = j.client;
     if (hr >= 0) {
-        w.v<int32_t>(0); w.v<int32_t>(0);
-        if (msg.Buffer != req && msg.BufferLength) w.put(msg.Buffer, msg.BufferLength);
+        uint32_t out_len = (msg.Buffer != req && msg.BufferLength) ? (uint32_t)msg.BufferLength : 0u;
+        w.v<int32_t>(0); w.v<uint32_t>(out_len);
+        if (out_len) w.put(msg.Buffer, out_len);
     } else {
-        w.v<int32_t>(hr == RPC_E_FAULT_ ? (int32_t)0x800706F7 : (int32_t)hr); w.v<int32_t>(0);
+        w.v<int32_t>(hr == RPC_E_FAULT_ ? (int32_t)0x800706F7 : (int32_t)hr); w.v<uint32_t>(0);
     }
+    ei_write_wire(w, call_ei);
+    if (call_ei) safe_release(call_ei);
     if (msg.Buffer && msg.Buffer != req) tt_heap_free(msg.Buffer);
     tt_heap_free(req);
+    j.reply_aux = 1;
     j.st = S_OK;
 }
 }
@@ -1609,8 +1819,8 @@ void call_and_reply(void *arg)
 {
     CallJob &j = *(CallJob *)arg;
     exec_call(arg);
-    if (j.st < 0) msg_start(*j.out);
-    send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, 0, j.st);
+    if (j.st < 0) { msg_start(*j.out); j.reply_aux = 0; }
+    send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, j.reply_aux, j.st);
     j.replied = true;
 }
 /* a queued call whose apartment ended: never run, answered by the apartment's thread */
@@ -1663,16 +1873,17 @@ void serve(Conn &c, DWORD client)
             const ExportItf *x = nullptr;
             if (e) for (ExportItf *i : e->itfs) if (i->iid == h.iid) x = i;
             long apt = e ? e->apt : 0;
+            bool was_disc = !e && disc_oids.count(h.oid) != 0;
             if (e) hold_locked(e);   /* kept for the call */
             pthread_mutex_unlock(&exp_lock);
             bool replied = false;
             if (x && (x->desc->ps != nullptr) != (h.aux == 1 /* AUX_NDR */)) st = (HRESULT)0x8001000F;   /* RPC_E_INVALID_DATA: the peer marshals otherwise */
             else if (x) {
-                CallJob j{ e, x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false };
+                CallJob j{ e, x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false, 0 };
                 HRESULT hr = run_in(apt, call_and_reply, &j, disconnect_and_reply);
                 st = hr < 0 ? hr : j.st;
                 replied = j.replied;
-            } else st = CO_E_OBJNOTCONNECTED_;
+            } else st = was_disc ? RPC_E_DISCONNECTED_ : CO_E_OBJNOTCONNECTED_;
             if (!replied) {
                 if (st < 0) msg_start(w);
                 send_msg(c.fd, w, M_REPLY, h.oid, h.iid, h.method, 0, st);
@@ -1707,16 +1918,26 @@ void serve(Conn &c, DWORD client)
         case M_QI: {
             pthread_mutex_lock(&exp_lock);
             Export *e = find_export_locked(h.oid);
-            if (!e) { pthread_mutex_unlock(&exp_lock); st = CO_E_OBJNOTCONNECTED_; }
-            else {
-                hold_locked(e);
-                long apt = e->apt;
+            if (!e) {
+                bool was_disc = disc_oids.count(h.oid) != 0;
                 pthread_mutex_unlock(&exp_lock);
-                QiJob q{ e, h.iid, S_OK };
-                HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
-                st = hr < 0 ? hr : q.hr;
-                pthread_mutex_lock(&exp_lock);
-                unhold_locked(e);
+                st = was_disc ? RPC_E_DISCONNECTED_ : CO_E_OBJNOTCONNECTED_;
+            } else {
+                bool already = false;
+                for (ExportItf *x : e->itfs) if (x->iid == h.iid && x->extconn) { already = true; break; }
+                if (already) {
+                    pthread_mutex_unlock(&exp_lock);
+                    st = S_OK;
+                } else {
+                    hold_locked(e);
+                    long apt = e->apt;
+                    pthread_mutex_unlock(&exp_lock);
+                    QiJob q{ e, h.iid, S_OK };
+                    HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
+                    st = hr < 0 ? hr : q.hr;
+                    pthread_mutex_lock(&exp_lock);
+                    unhold_locked(e);
+                }
             }
             send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st < 0 ? st : S_OK);
             break;
@@ -1940,10 +2161,13 @@ HRESULT ask_class(DWORD pid, const GUID &clsid, const GUID &iid, void **out)
 {
     Wr w; msg_start(w); w.v(iid);
     Hdr h; Rd r;
-    HRESULT hr = rpc(pid, w, M_GETCLASS, 0, clsid, 0, 0, &h, &r, nullptr);
+    ConnGuard used_conn;
+    HRESULT hr = rpc(pid, w, M_GETCLASS, 0, clsid, 0, 0, &h, &r, &used_conn.c);
     if (hr < 0) return hr;
     ObjRef ref = r.v<ObjRef>();
-    if (r.err < 0) return r.err;
+    HRESULT rerr = r.err;
+    used_conn.release();
+    if (rerr < 0) return rerr;
     return import_itf(ref, iid, out);
 }
 /* a running server's class object; *hr is the last answer when none served */
@@ -1982,7 +2206,12 @@ bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
         tt_utf8_to_utf16(k.c_str(), -1, key, 160);
         tt_utf8_to_utf16(v, -1, name, 32);
         DWORD n = size;
-        return !fn<rgv_t>("advapi32", "RegGetValueW")((void *)(intptr_t)(LONG)0x80000002 /* HKLM */, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0];
+        rgv_t rgv = fn<rgv_t>("advapi32", "RegGetValueW");
+        void *hklm = (void *)(intptr_t)(LONG)0x80000002 /* HKLM */;
+        if (!rgv(hklm, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0]) return true;
+        n = size;
+        DWORD alt = TT_64 ? 0x00020000u /* RRF_SUBKEY_WOW6432KEY */ : 0x00010000u /* RRF_SUBKEY_WOW6464KEY */;
+        return !rgv(hklm, key, name, 2u | alt, nullptr, buf, &n) && buf[0];
     };
     char g[40]; guid_str(clsid, g);
     WCHAR appid[64];
@@ -1992,6 +2221,53 @@ bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
     for (; appid[i] && i < 63; i++) a8[i] = (char)appid[i];
     a8[i] = 0;
     return get(std::string("Software\\Classes\\AppID\\") + a8, "LocalService", out, bytes);
+}
+/* Checks whether the PE executable named in a LocalServer32 command line matches the requested 32/64-bit server flag.
+ * Returns 0 if unreadable/unknown, 32 for i386 (0x014C), 64 for x86-64 (0x8664). */
+int local_server_pe_bits(const WCHAR *cmd)
+{
+    if (!cmd || !*cmd) return 0;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    WCHAR exe[1024];
+    size_t n = 0;
+    if (*cmd == '"') {
+        cmd++;
+        while (*cmd && *cmd != '"' && n + 1 < 1024) exe[n++] = *cmd++;
+    } else {
+        while (*cmd && *cmd != ' ' && *cmd != '\t' && n + 1 < 1024) exe[n++] = *cmd++;
+    }
+    exe[n] = 0;
+    if (!n) return 0;
+    char exe8[2048];
+    if (tt_utf16_to_utf8(exe, -1, exe8, (int)sizeof exe8) <= 0) return 0;
+    char *unix_path = tt_win_to_unix(exe8);
+    if (!unix_path) return 0;
+    uint8_t hdr[4096];
+    int fd = tt_open_regular_ro(unix_path, nullptr);
+    free(unix_path);
+    if (fd < 0) return 0;
+    ssize_t r = tt_read_some_fd(fd, hdr, sizeof hdr);
+    close(fd);
+    if (r < 64) return 0;
+    tt_pe_view pv{};
+    if (!tt_pe_parse(hdr, (size_t)r, &pv, false)) return 0;
+    return pv.is_pe64 ? 64 : 32;
+}
+bool pick_local_server_cmd(const GUID &clsid, DWORD ctx, WCHAR *cmd, DWORD bytes)
+{
+    bool want32 = (ctx & 0x40000u /* CLSCTX_ACTIVATE_32_BIT_SERVER */) != 0;
+    bool want64 = (ctx & 0x80000u /* CLSCTX_ACTIVATE_64_BIT_SERVER */) != 0;
+    int req_bits = (want32 && !want64) ? 32 : (want64 && !want32) ? 64 : 0;
+    DWORD v1 = (req_bits == 32) ? 0x00020000u : (req_bits == 64) ? 0x00010000u : (TT_64 ? 0x00010000u : 0x00020000u);
+    DWORD v2 = (v1 == 0x00010000u) ? 0x00020000u : 0x00010000u;
+    DWORD views[2] = { v1, v2 };
+    for (DWORD v : views) {
+        if (!tt_com_class_value_view(clsid, "\\LocalServer32", v, cmd, bytes)) continue;
+        if (!req_bits) return true;
+        int bits = local_server_pe_bits(cmd);
+        if (bits == req_bits || bits == 0) return true;
+    }
+    return false;
 }
 /* a class served by a Windows service (LocalService): start the service through the SCM unless it runs,
  * then wait for it to publish the class (CoRegisterClassObject), as long as it does not stop; two minutes
@@ -2037,8 +2313,9 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
 }
 
 extern __thread bool tt_spawn_deelevate, tt_spawn_no_job;
-HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
+HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
 {
+    if (in_input_sync_call()) return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     if (!com_ok()) return CO_E_SERVER_EXEC_FAILURE_;   /* no private directory to meet servers in */
     std::string cp = class_path(clsid);
     HRESULT hr;
@@ -2046,10 +2323,10 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     /* a service named by the class's AppID (LocalService) serves it before any LocalServer32, as on Windows */
     WCHAR svc[256];
     if (local_service(clsid, svc, sizeof svc)) return service_class_object(clsid, svc, iid, out);
-    /* the server's command line: LocalServer32, else Titania's builtin Explorer for its shell classes */
+    /* the server's command line: LocalServer32 (checking both 64/32 views & ACTIVATE_32/64_BIT_SERVER), else Explorer */
     WCHAR cmd[2048];
     bool explorer = false;
-    if (!tt_com_class_value(clsid, "\\LocalServer32", cmd, sizeof cmd - 40)) {
+    if (!pick_local_server_cmd(clsid, ctx, cmd, sizeof cmd - 40)) {
         if (!(clsid == CLSID_ShellWindows_)) return REGDB_E_CLASSNOTREG;
         const char *e = "C:\\windows\\explorer.exe";
         tt_utf8_to_utf16(e, -1, cmd, 64);
@@ -2109,6 +2386,10 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     }
     return hr;
 }
+HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
+{
+    return tt_orpc_local_class_object_ctx(clsid, 0, iid, out);
+}
 
 bool orpc::sta_ready(void) { return sta_here() != nullptr; }
 HWND orpc::sta_window(void) { return my_apt ? my_apt->hwnd : nullptr; }
@@ -2124,10 +2405,36 @@ namespace {
 struct StaCall { void (*f)(void *); void *arg; HANDLE done; HRESULT hr; };
 void sta_call_run(void *p) { StaCall *c = (StaCall *)p; c->f(c->arg); fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
 void sta_call_fail(void *p) { StaCall *c = (StaCall *)p; c->hr = RPC_E_DISCONNECTED_; fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
+struct MtaCall { void (*f)(void *); void *arg; HANDLE done; };
+DWORD WINAPI mta_call_thread(void *p)
+{
+    MtaCall *c = (MtaCall *)p;
+    HANDLE done = c->done;
+    tt_com_set_dispatcher_mta(true);
+    c->f(c->arg);
+    tt_com_set_dispatcher_mta(false);
+    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(done);
+    return 0;
+}
 }
 HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 {
     long here = tt_com_apartment();
+    if (apt == 0 && here > 0) {
+        /* COMW-2: STA calling an MTA object in the same process runs on an MTA thread while the STA pumps via CoWaitForMultipleHandles */
+        if (!tt_com_mta_alive()) return RPC_E_DISCONNECTED_;
+        MtaCall c = { f, arg, fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr) };
+        if (!c.done) return E_OUTOFMEMORY;
+        DWORD err = 0;
+        HANDLE t = tt_thread_create_internal(256 << 10, mta_call_thread, &c, 0, nullptr, &err);
+        if (!t) { fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(c.done); return E_OUTOFMEMORY; }
+        tt_handle_close(t);
+        DWORD index;
+        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c.done, &index) < 0)
+            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c.done, INFINITE);
+        fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(c.done);
+        return S_OK;
+    }
     if (here <= 0 || here == apt) return run_in(apt, f, arg);
     StaCall c = { f, arg, fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr), S_OK };
     if (!c.done) return E_OUTOFMEMORY;
@@ -2140,46 +2447,11 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
     return c.hr;
 }
 
-void orpc::apartment_ended(long apt)
+namespace {
+void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
 {
-    if (apt <= 0) return;
-    Apt *a = nullptr;
-    {
-        tt::ScopedLock l(apts_lock);
-        for (size_t i = 0; i < apts.size(); i++) if (apts[i]->id == apt && apts[i] == my_apt) { a = apts[i]; apts[i] = apts.back(); apts.pop_back(); break; }
-    }
-    if (!a) return;
-    /* posted releases of this apartment's objects run now, on its thread; the queued calls fail with
-     * RPC_E_DISCONNECTED: they never run. Those calls are answered here, before CoUninitialize returns (a
-     * server that exits right after it cut off the answer its dispatcher was still to send) */
-    for (;;) {
-        Job *j = nullptr;
-        pthread_mutex_lock(&a->lock);
-        if (!a->q.empty()) { j = a->q.front(); a->q.pop_front(); }
-        else { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
-        pthread_mutex_unlock(&a->lock);
-        if (!j) break;
-        if (j->async) { (j->fail ? j->fail : j->fn)(j->arg); j->unref(); continue; }
-        if (j->fail) { j->fail(j->arg); j->complete(1); }
-        else j->complete(2);
-        j->unref();
-    }
-    /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
-     * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
-    std::vector<Export *> gone;
-    pthread_mutex_lock(&exp_lock);
-    if (exports)
-        for (auto it = exports->begin(); it != exports->end();) {
-            Export *e = it->second;
-            if (e->apt != apt) { ++it; continue; }
-            by_identity->erase(e->identity);
-            it = exports->erase(it);
-            e->disconnected = true;
-            gone.push_back(e);
-        }
-    pthread_mutex_unlock(&exp_lock);
     pthread_t self = pthread_self();
-    for (Export *e : gone) {   /* released here, on the apartment's thread, as Windows does */
+    for (Export *e : gone) {
         std::vector<tt::IUnknown *> drop, drop_stubs;
         std::vector<std::pair<tt::IUnknown *, GUID>> drop_ec;
         {
@@ -2189,7 +2461,7 @@ void orpc::apartment_ended(long apt)
                 for (size_t i = 0; i < exp_pinners.size();) {
                     const ExpPinner &p = exp_pinners[i];
                     const bool other = p.e == e && !pthread_equal(p.thread, self);
-                    if (other && tt_thread_tid_stopped(p.tid, false)) { exp_pinners.erase(exp_pinners.begin() + (ptrdiff_t)i); continue; }   /* terminated in AddRef */
+                    if (other && tt_thread_tid_stopped(p.tid, false)) { exp_pinners.erase(exp_pinners.begin() + (ptrdiff_t)i); continue; }
                     wait_pin |= other;
                     i++;
                 }
@@ -2197,7 +2469,10 @@ void orpc::apartment_ended(long apt)
                 tt_cond_wait_look(&exp_cv, &exp_lock);
             }
             for (ExportItf *x : e->itfs) {
-                if (x->extconn && e->identity) { drop_ec.push_back({ e->identity, x->iid }); x->extconn = false; }
+                if (x->extconn && e->identity) {
+                    if (release_extconn) drop_ec.push_back({ e->identity, x->iid });
+                    x->extconn = false;
+                }
                 if (x->stub) drop_stubs.push_back(x->stub);
                 x->stub = nullptr;
                 if (x->itf && x->owns_itf) drop.push_back(x->itf);
@@ -2218,12 +2493,112 @@ void orpc::apartment_ended(long apt)
     for (Export *e : gone) { e->released = true; if (!e->holds) unheld.push_back(e); }
     pthread_mutex_unlock(&exp_lock);
     for (Export *e : unheld) free_export(e);
-    fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
-    my_apt = nullptr;
-    tt_thread *me = tt_current();
-    if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
-    if (a->waits) { a->free_pending = true; return; }   /* inside an incoming call: the outer rpc() wait frees it */
-    apt_free(a);
+}
+}
+
+void tt_orpc_disconnect_object(tt::IUnknown *identity, long apt)
+{
+    if (!identity) return;
+    std::vector<Export *> gone;
+    {
+        tt::ScopedLock l(exp_lock);
+        if (exports && by_identity) {
+            auto bit = by_identity->find(identity);
+            if (bit != by_identity->end()) {
+                auto eit = exports->find(bit->second);
+                if (eit != exports->end() && eit->second->apt == apt) {
+                    Export *e = eit->second;
+                    by_identity->erase(bit);
+                    exports->erase(eit);
+                    e->disconnected = true;
+                    record_disc_oid_locked(e->oid);
+                    gone.push_back(e);
+                }
+            }
+        }
+    }
+    if (!gone.empty()) teardown_exports(gone, false);
+}
+
+void orpc::apartment_ended(long apt)
+{
+    if (apt < 0) return;
+    /* RCM-5: disconnect all client proxies belonging to this apartment (both STA and MTA) and return server refs */
+    std::vector<ProxyMgr *> disc_proxies;
+    {
+        tt::ScopedLock l(prox_lock);
+        for (auto it = proxies.begin(); it != proxies.end();) {
+            ProxyMgr *m = it->second;
+            if (m->apt == apt) {
+                if (mgr_try_addref(m)) {
+                    __atomic_store_n(&m->disconnected, true, __ATOMIC_RELEASE);
+                    disc_proxies.push_back(m);
+                }
+                it = proxies.erase(it);
+            } else ++it;
+        }
+    }
+    for (ProxyMgr *m : disc_proxies) {
+        {
+            tt::ScopedLock l(m->lock);
+            for (ProxyItf *p : m->itfs)
+                if (p->chan) __atomic_store_n(&p->chan->disconnected, true, __ATOMIC_RELEASE);
+        }
+        if (!__atomic_exchange_n(&m->remote_released, true, __ATOMIC_ACQ_REL)) {
+            Wr w; msg_start(w); Hdr rh; Rd rr;
+            rpc(m->pid, w, M_RELEASE_SYNC, m->oid, IID_IUnknown, (DWORD)getpid(), 1, &rh, &rr, nullptr);
+        }
+        mgr_release(m);
+    }
+
+    Apt *a = nullptr;
+    if (apt > 0) {
+        {
+            tt::ScopedLock l(apts_lock);
+            for (size_t i = 0; i < apts.size(); i++) if (apts[i]->id == apt && apts[i] == my_apt) { a = apts[i]; apts[i] = apts.back(); apts.pop_back(); break; }
+        }
+        if (a) {
+            /* posted releases of this apartment's objects run now, on its thread; the queued calls fail with
+             * RPC_E_DISCONNECTED: they never run. Those calls are answered here, before CoUninitialize returns (a
+             * server that exits right after it cut off the answer its dispatcher was still to send) */
+            for (;;) {
+                Job *j = nullptr;
+                pthread_mutex_lock(&a->lock);
+                if (!a->q.empty()) { j = a->q.front(); a->q.pop_front(); }
+                else { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
+                pthread_mutex_unlock(&a->lock);
+                if (!j) break;
+                if (j->async) { (j->fail ? j->fail : j->fn)(j->arg); j->unref(); continue; }
+                if (j->fail) { j->fail(j->arg); j->complete(1); }
+                else j->complete(2);
+                j->unref();
+            }
+        }
+    }
+    /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
+     * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
+    std::vector<Export *> gone;
+    pthread_mutex_lock(&exp_lock);
+    if (exports)
+        for (auto it = exports->begin(); it != exports->end();) {
+            Export *e = it->second;
+            if (e->apt != apt) { ++it; continue; }
+            by_identity->erase(e->identity);
+            record_disc_oid_locked(e->oid);
+            it = exports->erase(it);
+            e->disconnected = true;
+            gone.push_back(e);
+        }
+    pthread_mutex_unlock(&exp_lock);
+    if (!gone.empty()) teardown_exports(gone, true);
+    if (a) {
+        fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
+        my_apt = nullptr;
+        tt_thread *me = tt_current();
+        if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+        if (a->waits) { a->free_pending = true; return; }   /* inside an incoming call: the outer rpc() wait frees it */
+        apt_free(a);
+    }
 }
 
 void orpc::prepare_apartment(void) { sta_here(); }
