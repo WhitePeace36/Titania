@@ -532,25 +532,29 @@ static int forbidden(int d, int n)
     case 2: case 3: case 4: case 5: return two(NULL, NULL) == 0;
     case 6: return g(tight, 7, 0.01, 5) == ERANGE;          /* the text has no room, */
     case 7: return g(tight, 3, 1.5, 5) == ERANGE;           /* the digits have none */
+    case 8: case 9: case 10: {                               /* (run 22, sweep341 none.ucrtbase.*, sweep324 bare.ucrtbase.*) */
+        static const char *const name[] = { "strtold", "_strtod_l", "_wcstod_l" };
+        double (__cdecl *three)(const void *, void *, void *) = SYM(0, name[n - 8]);
+        return three(NULL, NULL, NULL) == 0; }
     default: {                                               /* not recorded: these go on */
-        static const char *const name[] = { "strtold", "wcstold", "_strtod_l", "_strtold_l", "_wcstod_l", "_wcstold_l" };
-        for (int i = 0; i < 6; i++) { double (__cdecl *three)(const void *, void *, void *) = SYM(0, name[i]); if (three(NULL, NULL, NULL) != 0) return 0; }
+        static const char *const name[] = { "wcstold", "_strtold_l", "_wcstold_l" };
+        for (int i = 0; i < 3; i++) { double (__cdecl *three)(const void *, void *, void *) = SYM(0, name[i]); if (three(NULL, NULL, NULL) != 0) return 0; }
         return 1; }
     }
 }
 static void test_end(const char *self)
 {
     void *(__cdecl *set_invalid)(void *) = SYM(0, "_set_invalid_parameter_handler");
-    for (int n = 0; n < 9; n++) {
+    for (int n = 0; n < 12; n++) {
         char line[MAX_PATH + 20]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0;
         void *was = set_invalid((void *)on_invalid); invalid_calls = 0;
         CHECK(forbidden(n < 8, n), "msvcrt: forbidden call %d", n); invalid_calls = 0;
-        CHECK(forbidden(0, n) && invalid_calls == (n < 8 ? 1 : 6), "ucrtbase: forbidden call %d with a handler: called %d times", n, invalid_calls);
+        CHECK(forbidden(0, n) && invalid_calls == (n < 11 ? 1 : 3), "ucrtbase: forbidden call %d with a handler: called %d times", n, invalid_calls);
         set_invalid(was);
         sprintf(line, "\"%s\" end %d", self, n);
         CHECK(CreateProcessA(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code), "the child for call %d", n);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        CHECK(code == (n < 8 ? 0xC0000409 : 1), "ucrtbase: forbidden call %d without a handler: the program ends with %08lx, on Windows %s", n, code, n < 8 ? "C0000409" : "not recorded");
+        CHECK(code == (n < 11 ? 0xC0000409 : 1), "ucrtbase: forbidden call %d without a handler: the program ends with %08lx, on Windows %s", n, code, n < 11 ? "C0000409" : "not recorded");
     }
 }
 

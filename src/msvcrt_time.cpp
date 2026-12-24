@@ -1,5 +1,6 @@
 /* msvcrt_time.cpp: time, time zones, strftime (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include "crt_refuse.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
 #include "util/muldiv64.h"
@@ -125,6 +126,7 @@ struct tz_snap {
 static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
 {
     if (__builtin_expect(!__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE), 0)) {
+        const int saved = errno;                             /* reading the zone is not the caller's failure (sweep369 text.*.day._ctime64) */
         tt::ScopedWrLock wl(crt_tz_lock);
         if (!__atomic_load_n(&crt_tz_ready, __ATOMIC_RELAXED)) {
             extern uint32_t tt_zone_changes;   /* kernel32.cpp */
@@ -134,6 +136,7 @@ static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
             /* changed meanwhile: the next conversion reads it again (bug: the old names stayed) */
             if (__atomic_load_n(&tt_zone_changes, __ATOMIC_SEQ_CST) != changes && !crt_tz_env) __atomic_store_n(&crt_tz_ready, 0, __ATOMIC_RELEASE);
         }
+        errno = saved;
     }
     tt::ScopedRdLock rl(crt_tz_lock);
     tz_snap s;
@@ -231,7 +234,9 @@ static bool local_breakdown(int64_t t, ms_tm *o)
         if (s.daylight && tz_us_isindst(o, s.dstbias)) { gm_breakdown(t - s.timezone - s.dstbias, o); o->tm_isdst = 1; }
         return true;
     }
+    const int saved = errno;
     int dst, off = host_offset(t, &dst);
+    errno = saved;
     gm_breakdown(t + off, o);
     o->tm_isdst = dst;
     return true;
@@ -273,10 +278,10 @@ ms_tm *tt_crt::crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out)
     if (local) local_breakdown(t, out); else gm_breakdown(t, out);
     return out;
 }
-static int crt_time_conv_s(ms_tm *o, const int64_t *t, int64_t min_t, int64_t max, bool local, bool ucrt_gm = false)
+template <crt_dll D> static int crt_time_conv_s(ms_tm *o, const int64_t *t, int64_t min_t, int64_t max, bool local, bool ucrt_gm = false)
 {
-    if (!o) return crt_einval();
-    if (!t) { memset(o, 0xFF, sizeof *o); return crt_einval(); }
+    if (!o) return crt_refuse<D>();
+    if (!t) { memset(o, 0xFF, sizeof *o); return crt_refuse<D>(); }
     if (*t < min_t || *t > max) { memset(o, 0xFF, sizeof *o); errno = EINVAL; return CRT_EINVAL; }
     if (local) local_breakdown(*t, o);
     else {
@@ -296,14 +301,15 @@ static ms_tm *crt_gmtime_range(int64_t t, int64_t min_t, int64_t max, ms_tm *out
 static const int64_t UCRT_GMTIME_MIN = -43200LL;
 static const int64_t MSVCRT_GMTIME64_MAX = 0x793406FFFLL + 46800LL;   /* 32535291599LL: 3001-01-01 20:59:59 UTC */
 static const int64_t UCRT_GMTIME64_MAX = 0x793406FFFLL + 1605600LL;
+template <crt_dll D> static CDECL ms_tm *localtime64_(const int64_t *t) { if (!t) { crt_refuse<D>(); return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
 CDECL ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
 /* gmtime takes times from -43200 (12 hours before 1970) in msvcrt.dll as in the UCRT on Win11 26100 (Wine's msvcrt
  * time.c 186 and 258 expect XP's NULL/EINVAL); msvcrt.dll caps at _MAX__TIME64_T + 46800 (time.c 319-335) */
-static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, &tm_buf, true); }
-static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, false, true); }
+template <crt_dll D> static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_refuse<D>(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, &tm_buf, true); }
+template <crt_dll D> static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s<D>(o, t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, false, true); }
 CDECL ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
-static CDECL ms_tm *ucrt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf, true); }
-static CDECL int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false, true); }
+template <crt_dll D> static CDECL ms_tm *ucrt__gmtime64(const int64_t *t) { if (!t) { crt_refuse<D>(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf, true); }
+template <crt_dll D> static CDECL int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s<D>(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false, true); }
 /* msvcrt.dll's and the UCRT's alike */
 static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t)
 {
@@ -331,9 +337,9 @@ static int64_t fields_to_utc(const ms_tm *t)
 }
 /* mktime: local fields to a time, the caller's struct normalised in place. tm_isdst > 0 says the fields
  * are summer time, 0 standard time, < 0 "find out". Results before 1970 or past max are -1. */
-static int64_t crt_mktime(ms_tm *t, int64_t max, bool local)
+template <crt_dll D> static int64_t crt_mktime(ms_tm *t, int64_t max, bool local)
 {
-    if (!t) { crt_einval(); return -1; }
+    if (!t) { crt_refuse<D>(); return -1; }
     int64_t f = fields_to_utc(t), r = f;
     tz_snap s = {};
     if (local) s = tz_snapshot();
@@ -357,14 +363,14 @@ static int64_t crt_mktime(ms_tm *t, int64_t max, bool local)
     *t = n;
     return r;
 }
-static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, true); }
-static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, true); }
-static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, false); }
-static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, false); }
+template <crt_dll D> static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime<D>(t, MAX_TIME64, true); }
+static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime<CRT_SHARED>(t, MAX_TIME32, true); }
+static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime<CRT_SHARED>(t, MAX_TIME64, false); }
+static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime<CRT_SHARED>(t, MAX_TIME32, false); }
 /* the UCRT's common_mktime fails out-of-range dates with errno EINVAL, the fields untouched (Win11) */
-static CDECL int64_t ucrt__mktime64(ms_tm *t)
+template <crt_dll D> static CDECL int64_t ucrt__mktime64(ms_tm *t)
 {
-    int64_t r = crt_mktime(t, UCRT_GMTIME64_MAX, true);
+    int64_t r = crt_mktime<D>(t, UCRT_GMTIME64_MAX, true);
     if (r == -1) errno = EINVAL;
     return r;
 }
@@ -380,27 +386,28 @@ static CDECL int64_t ucrt__mkgmtime64(ms_tm *t)
     return r < 0 ? -1 : r;
 }
 /* strftime with the LC_TIME names and pictures of td (NULL: the current locale's) as UTF-8; c99: the UCRT */
-static bool format_time(std::string &out, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, bool own)
+static bool format_time(std::string &out, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, bool own, crt_dll dll = CRT_SHARED, bool narrow = false)
 {
     char tz_buf[64];
     struct tm h; if (t) tm_from_ms(t, &h, true, tz_buf);
-    return crt_format_time(out, f, t ? &h : nullptr, td, c99, own);
+    return crt_format_time(out, f, t ? &h : nullptr, td, c99, own, dll, narrow);
 }
 /* buffer, size and format: the UCRT calls the invalid-parameter handler (Wine's source; Windows value
  * unverified), msvcrt.dll only sets errno (Wine's msvcrt time test) */
-static bool time_args_ok(bool args, bool c99)
+static bool time_args_ok(bool args, bool c99, crt_dll dll = CRT_SHARED)
 {
     if (args) return true;
-    if (c99) crt_einval(); else errno = EINVAL;
+    if (c99) crt_invalid(dll);
+    errno = EINVAL;
     return false;
 }
 static bool is_ascii(const char *s, size_t n) { unsigned char x = 0; for (size_t i = 0; i < n; i++) x |= (unsigned char)s[i]; return x < 0x80; }
 /* the narrow forms: format and result in LC_TIME's code page (the engine works in UTF-8) */
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);
-static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, void *loc, bool own = true)
+static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, void *loc, bool own = true, crt_dll dll = CRT_SHARED)
 {
     if (b && n) b[0] = 0;
-    if (!time_args_ok(b && n && f, c99)) return 0;
+    if (!time_args_ok(b && n && f && (t || dll != CRT_UCRT), c99, dll)) return 0;   /* no tm: also for a text without a conversion, not in wcsftime (sweep368) */
     unsigned cp = crt_time_cp(loc);
     std::string out;
     if (cp == 932 || cp == 936 || cp == 949 || cp == 950) {
@@ -421,7 +428,7 @@ static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, c
             else if (c99 && (*p == 'E' || *p == 'O') && p[1]) p++;
             if (*p) p++;
             std::string tok(s, (size_t)(p - s)), piece;
-            if (!format_time(piece, tok.c_str(), t, td, c99, own)) return 0;
+            if (!format_time(piece, tok.c_str(), t, td, c99, own, dll, true)) return 0;
             if (!is_ascii(piece.data(), piece.size())) {
                 std::u16string wo((size_t)tt_utf8_to_utf16(piece.data(), (int)piece.size(), nullptr, 0), u'\0');
                 if (!wo.empty()) tt_utf8_to_utf16(piece.data(), (int)piece.size(), (WCHAR *)wo.data(), (int)wo.size());
@@ -441,7 +448,7 @@ static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, c
         free(u);
         f = fu.c_str();
     }
-    if (!format_time(out, f, t, td, c99, own)) return 0;
+    if (!format_time(out, f, t, td, c99, own, dll, true)) return 0;
     if (cp != 65001 && !is_ascii(out.data(), out.size())) {
         std::u16string wo((size_t)tt_utf8_to_utf16(out.data(), (int)out.size(), nullptr, 0), u'\0');
         if (!wo.empty()) tt_utf8_to_utf16(out.data(), (int)out.size(), (WCHAR *)wo.data(), (int)wo.size());
@@ -452,39 +459,38 @@ static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, c
     return out.size();
 }
 /* cp: the code page of td's narrow strings (65001: the locale's own block; a _Gettnames copy: LC_TIME's) */
-static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, unsigned cp = 65001, bool own = true)
+static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, unsigned cp = 65001, bool own = true, crt_dll dll = CRT_SHARED)
 {
     if (b && n) memset(b, 0, 2);
-    if (!time_args_ok(b && n && f, c99)) return 0;
+    if (!time_args_ok(b && n && f, c99, dll)) return 0;
     std::string fa = crt_to_narrow(cp, f, tt_wcslen(f)), out;
-    if (!format_time(out, fa.c_str(), t, td, c99, own)) return 0;
+    if (!format_time(out, fa.c_str(), t, td, c99, own, dll)) return 0;
     std::u16string w = crt_to_wide(cp, out.data(), out.size());
     if (w.size() + 1 > n) { errno = ERANGE; return 0; }
     memcpy(b, w.data(), w.size() * 2);
     memset(b + w.size(), 0, 2);
     return w.size();
 }
-static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time_cp(b, n, f, t, nullptr, false, nullptr); }
-static CDECL size_t tt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, false); }
+static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time_cp(b, n, f, t, nullptr, false, nullptr, true, CRT_MSVCRT); }
+static CDECL size_t tt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, false, 65001, true, CRT_MSVCRT); }
 static CDECL size_t tt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time_cp(b, n, f, t, crt_time_data(l), false, l); }
 static CDECL size_t tt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), false); }
 /* the UCRT's: C99 conversions (table "ucrtbase") */
-static CDECL size_t ucrt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time_cp(b, n, f, t, nullptr, true, nullptr); }
-static CDECL size_t ucrt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, true); }
+template <crt_dll D> static CDECL size_t ucrt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time_cp(b, n, f, t, nullptr, true, nullptr, true, D); }
+template <crt_dll D> static CDECL size_t ucrt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, true, 65001, true, D); }
 static CDECL size_t ucrt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time_cp(b, n, f, t, crt_time_data(l), true, l); }
 static CDECL size_t ucrt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), true); }
-TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (void *)ucrt__wtoi }, { "_wtoi64", (void *)ucrt__wtoi64 },
-    { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi }, { "_atoi64", (void *)tt_atoll },
-    { "strtoul", (void *)ucrt_strtoul }, { "strtoull", (void *)ucrt_strtoull }, { "_strtoui64", (void *)ucrt_strtoull },
-    { "wcstoul", (void *)ucrt_wcstoul }, { "wcstoull", (void *)ucrt_wcstoull }, { "_wcstoui64", (void *)ucrt_wcstoull },
+TT_EXPORTS("ucrtbase", ucrt_ato, { "strtoull", (void *)ucrt_strtoull }, { "wcstoull", (void *)ucrt_wcstoull }, { "_wcstoui64", (void *)ucrt_wcstoull },
     { "_strtoul_l", (void *)ucrt_strtoul_l }, { "_strtoull_l", (void *)ucrt_strtoull_l }, { "_strtoui64_l", (void *)ucrt_strtoull_l },
     { "_wcstoul_l", (void *)ucrt_wcstoul_l }, { "_wcstoull_l", (void *)ucrt_wcstoull_l }, { "_wcstoui64_l", (void *)ucrt_wcstoull_l },
     { "strtoumax", (void *)ucrt_strtoull }, { "wcstoumax", (void *)ucrt_wcstoull },
     { "_strtoumax_l", (void *)ucrt_strtoull_l }, { "_wcstoumax_l", (void *)ucrt_wcstoull_l })
-TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
+TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime<CRT_UCRT> }, { "wcsftime", (void *)ucrt_wcsftime<CRT_UCRT> },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp },
-    { "_gmtime64", (void *)ucrt__gmtime64 }, { "_gmtime64_s", (void *)ucrt__gmtime64_s },
-    { "_mktime64", (void *)ucrt__mktime64 }, { "_mkgmtime64", (void *)ucrt__mkgmtime64 })
+    { "_localtime64", (void *)localtime64_<CRT_UCRT> }, { "_gmtime64", (void *)ucrt__gmtime64<CRT_UCRT> }, { "_gmtime64_s", (void *)ucrt__gmtime64_s<CRT_UCRT> },
+    { "_mktime64", (void *)ucrt__mktime64<CRT_UCRT> }, { "_mkgmtime64", (void *)ucrt__mkgmtime64 },
+    { "_o_strftime", (void *)ucrt_strftime<CRT_SHARED> }, { "_o_wcsftime", (void *)ucrt_wcsftime<CRT_SHARED> }, { "_o__localtime64", (void *)localtime64_<CRT_SHARED> },
+    { "_o__gmtime64", (void *)ucrt__gmtime64<CRT_SHARED> }, { "_o__gmtime64_s", (void *)ucrt__gmtime64_s<CRT_SHARED> }, { "_o__mktime64", (void *)ucrt__mktime64<CRT_SHARED> })
 
 /* _Strftime/_Wcsftime: the C++ library passes the time names it got from _Gettnames, or a block of its own. The
    UCRT formats in wide characters and reads only the block's wide strings (a caller may leave the narrow ones NULL):
@@ -554,9 +560,9 @@ TT_EXPORTS("ucrtbase", ucrt_Strftime, { "_Strftime", (void *)ucrt__Strftime }, {
 /* msvcrt.dll's names without a size take 32-bit times on x86 (bug: they were the 64-bit functions
  * there, and time(&t32) wrote 8 bytes) */
 TT_EXPORTS("msvcrt", crt_time, TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_strftime_l), TT_X(_wcsftime_l), TT_X(_time64), TT_X(_time32),
-    { "time", TT_64 ? (void *)tt__time64 : (void *)tt__time32 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64), TT_X(_gmtime64_s),
+    { "time", TT_64 ? (void *)tt__time64 : (void *)tt__time32 }, TT_X(clock), { "_localtime64", (void *)localtime64_<CRT_MSVCRT> }, TT_MSVCRT(_gmtime64), TT_MSVCRT(_gmtime64_s),
     TT_X(_localtime32), { "localtime", TT_64 ? (void *)tt__localtime64 : (void *)tt__localtime32 },
-    { "gmtime", TT_64 ? (void *)tt__gmtime64 : (void *)tt__gmtime32 }, { "gmtime_s", TT_64 ? (void *)tt__gmtime64_s : (void *)tt__gmtime32_s },
-    TT_X(_gmtime32), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_X(_mktime64),
-    { "mktime", TT_64 ? (void *)tt__mktime64 : (void *)tt__mktime32 }, TT_X(_mkgmtime64),
+    { "gmtime", TT_64 ? (void *)tt__gmtime64<CRT_SHARED> : (void *)tt__gmtime32 }, { "gmtime_s", TT_64 ? (void *)tt__gmtime64_s<CRT_SHARED> : (void *)tt__gmtime32_s },
+    TT_X(_gmtime32), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_MSVCRT(_mktime64),
+    { "mktime", TT_64 ? (void *)tt__mktime64<CRT_SHARED> : (void *)tt__mktime32 }, TT_X(_mkgmtime64),
     { "_mkgmtime", TT_64 ? (void *)tt__mkgmtime64 : (void *)tt__mkgmtime32 }, TT_X(strftime), TT_X(_tzset))

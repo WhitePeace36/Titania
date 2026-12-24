@@ -227,6 +227,12 @@ static void test_crt(void)
     CHECK(p_nt_toupper('m') == 'M' && p_nt_toupper('1') == '1');
 
     void *old_ip = p_set_ip ? p_set_ip((void *)test_ip_handler) : NULL;
+    if (p_set_ip) {                                          /* the handler is there: ucrtbase.dll calls it */
+        int (__cdecl *u_strcpy_s)(char *, size_t, const char *) = (void *)GetProcAddress(GetModuleHandleA("ucrtbase.dll"), "strcpy_s");
+        char d[4];
+        g_ip_hits = 0;
+        CHECK(u_strcpy_s && u_strcpy_s(NULL, 4, "a") == EINVAL && u_strcpy_s(d, 4, "a") == 0 && g_ip_hits == 1);
+    }
     g_ip_hits = 0;
 
     char dst[160], src[160];
@@ -260,7 +266,7 @@ static void test_crt(void)
         CHECK(p_wmemmove_s(wdst + 2, 62, wdst, 10) == 0);
         CHECK(p_wmemmove_s(wdst, 4, wsrc, 10) == ERANGE);
     }
-    CHECK(g_ip_hits >= 5);
+    CHECK(g_ip_hits == 0);   /* msvcrt.dll never calls the handler set in ucrtbase.dll (sweep324 p3.memcpy_s short and dNULL, p3.memmove_s, strcpy_s, wcscpy_s short) */
     if (p_set_ip) p_set_ip(old_ip);
 
     if (p_lock_file && p_unlock_file && p_tmpfile && p_fclose) {

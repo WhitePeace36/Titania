@@ -1,5 +1,6 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "crt_locale.h"
+#include "crt_refuse.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
@@ -36,7 +37,7 @@ static CDECL TT_SCAN_FN size_t tt_strnlen(const char *s, size_t n) { TT_LEAF(); 
  * that is A-Z only, which is glibc's strcasecmp in the host's "C" locale.
  * NULL: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: it crashed). */
 constexpr int NLSCMPERROR = 2147483647;
-static __attribute__((noinline)) CDECL int stricmp_null(void) { tt_crt_invalid_parameter(); errno = EINVAL; return NLSCMPERROR; }
+template <crt_dll D> static __attribute__((noinline)) CDECL int stricmp_null(void) { crt_refuse<D>(EINVAL); return NLSCMPERROR; }
 static int strnicmp_map(const char *a, const char *b, size_t n, const unsigned char *m)
 {
     for (size_t i = 0; i < n; i++) {
@@ -45,20 +46,20 @@ static int strnicmp_map(const char *a, const char *b, size_t n, const unsigned c
     }
     return 0;
 }
-static CDECL int tt__stricmp_l(const char *a, const char *b, void *l)
+template <crt_dll D> static CDECL int tt__stricmp_l(const char *a, const char *b, void *l)
 {
-    if (__builtin_expect(!a || !b, 0)) return stricmp_null();
+    if (__builtin_expect(!a || !b, 0)) return stricmp_null<D>();
     const unsigned char *m = l ? crt_case_of(l, false) : crt_lower_cur();
     return m == crt_lower_ascii ? strcasecmp(a, b) : strnicmp_map(a, b, (size_t)-1, m);
 }
-static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l)
+template <crt_dll D> static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l)
 {
-    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX, 0)) return stricmp_null();
+    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX, 0)) return stricmp_null<D>();
     const unsigned char *m = l ? crt_case_of(l, false) : crt_lower_cur();
     return m == crt_lower_ascii ? strncasecmp(a, b, n) : strnicmp_map(a, b, n, m);
 }
-static CDECL int tt__stricmp(const char *a, const char *b) { return tt__stricmp_l(a, b, NULL); }
-static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { return tt__strnicmp_l(a, b, n, NULL); }
+template <crt_dll D> static CDECL int tt__stricmp(const char *a, const char *b) { return tt__stricmp_l<D>(a, b, NULL); }
+template <crt_dll D> static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { return tt__strnicmp_l<D>(a, b, n, NULL); }
 /* long blocks go to glibc through functions of their own: only those save xmm6-15 */
 TT_BLOCK_LONG void crt_memmove_large_ms(void *d, const void *s, size_t n) { memmove(d, s, n); }
 TT_BLOCK_LONG void crt_memset_large_ms(void *d, int c, size_t n) { memset(d, c, n); }
@@ -151,7 +152,7 @@ static CDECL char *tt_strtok(char *s, const char *d) { static __thread char *sav
 /* strtok_s and wcstok_s: what Microsoft documents as invalid (bug: read through NULL); ucrtbase.dll calls the program's handler,
  * msvcrt.dll has none (Win11 26100, sweep324 p3.strtok_s) */
 #define TOK_INVALID(s, d, ctx) __builtin_expect(!(ctx) || !(d) || (!(s) && !*(ctx)), 0)
-template <bool ucrt> static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { if (TOK_INVALID(s, d, ctx)) { if (ucrt) crt_einval(); else errno = EINVAL; return NULL; } return strtok_r(s, d, ctx); }
+template <crt_dll D> static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { if (TOK_INVALID(s, d, ctx)) { crt_refuse<D>(); return NULL; } return strtok_r(s, d, ctx); }
 static CDECL char *tt__strdup(const char *s)
 {
     if (!s) return NULL;
@@ -189,30 +190,30 @@ static CDECL char *tt__strlwr_l(char *s, void *l) { if (!s) { tt_crt_invalid_par
 static CDECL char *tt__strupr_l(char *s, void *l) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } str_case(s, (size_t)-1, true, l); return s; }
 static CDECL char *tt__strlwr(char *s) { return tt__strlwr_l(s, NULL); }
 static CDECL char *tt__strupr(char *s) { return tt__strupr_l(s, NULL); }
-static int str_case_s(char *s, size_t n, bool upper, void *l)
+template <crt_dll D> static int str_case_s(char *s, size_t n, bool upper, void *l)
 {
-    if (!s || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    if (strnlen(s, n) == n) { s[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!s || (D == CRT_SHARED && !n)) return crt_refuse<D>();
+    if (strnlen(s, n) == n) { s[0] = 0; return crt_refuse<D>(); }   /* size 0 too (sweep324 p3._strlwr_s size0) */
     str_case(s, n, upper, l);
     return 0;
 }
-static CDECL int tt__strlwr_s(char *s, size_t n) { return str_case_s(s, n, false, NULL); }
-static CDECL int tt__strupr_s(char *s, size_t n) { return str_case_s(s, n, true, NULL); }
-static CDECL int tt__strlwr_s_l(char *s, size_t n, void *l) { return str_case_s(s, n, false, l); }
-static CDECL int tt__strupr_s_l(char *s, size_t n, void *l) { return str_case_s(s, n, true, l); }
+template <crt_dll D> static CDECL int tt__strlwr_s(char *s, size_t n) { return str_case_s<D>(s, n, false, NULL); }
+template <crt_dll D> static CDECL int tt__strupr_s(char *s, size_t n) { return str_case_s<D>(s, n, true, NULL); }
+static CDECL int tt__strlwr_s_l(char *s, size_t n, void *l) { return str_case_s<CRT_SHARED>(s, n, false, l); }
+static CDECL int tt__strupr_s_l(char *s, size_t n, void *l) { return str_case_s<CRT_SHARED>(s, n, true, l); }
 static CDECL char *tt__strrev(char *s) { size_t n = strlen(s); for (size_t i = 0; i < n / 2; i++) { char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; } return s; }
 /* the CRT's messages for Windows' errno numbers (msvcrt.cpp's _sys_errlist), not the host's text */
 static CDECL char *tt_strerror(int e) { return (char *)crt_strerror(e); }
-static int strerror_s_(char *b, size_t n, int e, bool ucrt)
+template <crt_dll D> static int strerror_s_(char *b, size_t n, int e, bool ucrt)
 {
-    if (!b || !n) { tt_crt_invalid_parameter(); errno = 22 /* EINVAL */; return 22; }
+    if (!b || !n) { crt_invalid<D>(); errno = 22 /* EINVAL */; return 22; }
     snprintf(b, n, "%s", crt_strerror(e, ucrt));            /* truncates */
     return 0;
 }
-static CDECL int tt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b, n, e, false); }
+template <crt_dll D> static CDECL int tt_strerror_s(char *b, size_t n, int e) { return strerror_s_<D>(b, n, e, false); }
 /* ucrtbase's: also the POSIX supplement's texts (100-140) */
 static CDECL char *ucrt_strerror(int e) { return (char *)crt_strerror(e, true); }
-static CDECL int ucrt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b, n, e, true); }
+template <crt_dll D> static CDECL int ucrt_strerror_s(char *b, size_t n, int e) { return strerror_s_<D>(b, n, e, true); }
 static pthread_key_t strerror_key;
 static pthread_once_t strerror_key_once = PTHREAD_ONCE_INIT;
 static void strerror_key_init(void) { pthread_key_create(&strerror_key, free); }
@@ -369,9 +370,9 @@ static CDECL uint64_t tt_ldiv(LONG a, LONG b) { return tt_div(a, b); }
 static __thread uint32_t rand_state = 1;   /* per thread, as the CRT's _holdrand: each thread's sequence starts at seed 1 */
 static CDECL void tt_srand(unsigned s) { rand_state = s; }
 static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; return (rand_state >> 16) & 0x7FFF; }
-static CDECL int tt_rand_s(unsigned *v)
+template <crt_dll D> static CDECL int tt_rand_s(unsigned *v)
 {
-    if (!v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!v) { return crt_refuse<D>(EINVAL); }
     int saved = errno;
     unsigned r = 0;
     long got;
@@ -598,6 +599,7 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
 {
     const char *eq = strchr(s, '=');
     if (!eq || eq == s) { errno = EINVAL; return -1; }
+    int saved = errno;                                       /* a call that works leaves it alone (sweep324 p3._putenv) */
     char *name = strndup(s, (size_t)(eq - s));
     if (!name) { errno = ENOMEM; return -1; }
     bool ok, bad;
@@ -619,8 +621,8 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
         if (bad) tt_raise_guest_fault(false);   /* a handler that goes on has made the memory readable */
     } while (bad);
     free(name);
-    if (!ok) { errno = ENOMEM; return -1; }
-    return 0;
+    errno = ok ? saved : ENOMEM;
+    return ok ? 0 : -1;
 }
 /* the value of name: the pointer into the table (dup false, getenv) or a malloc'd copy made under the lock
    (the _s forms: another thread's _putenv frees the entry). The name is measured before the lock is taken, so a
@@ -676,9 +678,9 @@ WCHAR *tt_crt::env_dup_for(const WCHAR *name, bool wide)
     free(n); free(v);
     return w;
 }
-static CDECL char *tt_getenv(const char *n)
+template <crt_dll D> static CDECL char *tt_getenv(const char *n)
 {
-    if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    if (!n) { crt_refuse<D>(EINVAL); return nullptr; }
     char *v = env_value<false>(env_a, n);
     if (__builtin_expect(tt_debug, 0)) tt_trace_env("getenv", n, __builtin_return_address(0), v);
     return v;
@@ -693,11 +695,12 @@ CDECL WCHAR *tt_crt::tt__wgetenv(const WCHAR *n)
 /* getenv_s (UCRT common_getenv_s): a NULL length, or a buffer/size pair that disagrees, is an invalid parameter;
    a NULL or unknown name is "not set" (0, *len = 0, errno untouched); a buffer that is too small gets "" and ERANGE
    with the needed size in *len. */
-template <class C> static int getenv_s_impl(size_t *len, C *buf, size_t n, const C *name, C *(*get)(const C *))
+template <crt_dll D, class C> static int getenv_s_impl(size_t *len, C *buf, size_t n, const C *name, C *(*get)(const C *))
 {
-    if (!len) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!len) { return crt_refuse<D>(EINVAL); }
     *len = 0;
-    if ((buf != nullptr) != (n != 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (buf && !n && sizeof(C) == 2) return crt_refuse<D>();   /* (sweep396 misc.*._wgetenv_s(&r,b,0,name)) */
+    if ((buf != nullptr) != (n != 0)) { return crt_refuse<D>(); }
     if (buf) buf[0] = 0;
     C *v = get(name);
     if (!v) return 0;
@@ -706,14 +709,14 @@ template <class C> static int getenv_s_impl(size_t *len, C *buf, size_t n, const
     if (n >= *len) memcpy(buf, v, *len * sizeof(C)); else if (n) r = ERANGE;
     free(v); return r;
 }
-static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { return getenv_s_impl<char>(len, buf, n, name, tt_crt::env_dup_a); }
-static CDECL int tt__wgetenv_s(size_t *len, WCHAR *buf, size_t n, const WCHAR *name) { return getenv_s_impl<WCHAR>(len, buf, n, name, tt_crt::env_dup_w); }
+template <crt_dll D> static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { return getenv_s_impl<D>(len, buf, n, name, tt_crt::env_dup_a); }
+template <crt_dll D> static CDECL int tt__wgetenv_s(size_t *len, WCHAR *buf, size_t n, const WCHAR *name) { return getenv_s_impl<D>(len, buf, n, name, tt_crt::env_dup_w); }
 /* _dupenv_s: a copy from the CRT heap the program frees; an unset variable is NULL, 0 and success */
-template <class C> static int dupenv_s_impl(C **out, size_t *len, const C *name, C *(*get)(const C *))
+template <crt_dll D, class C> static int dupenv_s_impl(C **out, size_t *len, const C *name, C *(*get)(const C *))
 {
     if (out) *out = nullptr;
     if (len) *len = 0;
-    if (!out || !name) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!out || !name) return crt_refuse<D>();
     C *v = get(name);
     if (!v) return 0;
     size_t l = env_len(v) + 1;
@@ -724,49 +727,48 @@ template <class C> static int dupenv_s_impl(C **out, size_t *len, const C *name,
     if (len) *len = l;
     return 0;
 }
-static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { return dupenv_s_impl<char>(out, len, name, tt_crt::env_dup_a); }
-static CDECL int tt__wdupenv_s(WCHAR **out, size_t *len, const WCHAR *name) { return dupenv_s_impl<WCHAR>(out, len, name, tt_crt::env_dup_w); }
+template <crt_dll D> static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { return dupenv_s_impl<D, char>(out, len, name, tt_crt::env_dup_a); }
+static CDECL int tt__wdupenv_s(WCHAR **out, size_t *len, const WCHAR *name) { return dupenv_s_impl<CRT_SHARED, WCHAR>(out, len, name, tt_crt::env_dup_w); }
 /* _putenv_s: "name=value" as _putenv takes it; an empty value deletes */
-static int putenv_s_u8(const char *n, const char *v, bool wide, bool ucrt, bool raw_narrow = false)
+template <crt_dll D> static int putenv_s_u8(const char *n, const char *v, bool wide, bool raw_narrow = false)
 {
-    if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!n || !v) { return crt_refuse<D>(EINVAL); }
     size_t nl = strlen(n), vl = strlen(v);
     char *s = (char *)malloc(nl + vl + 2);
     if (!s) { errno = ENOMEM; return ENOMEM; }
     memcpy(s, n, nl); s[nl] = '='; tt_copy_measured(s + nl + 1, v, vl);
-    int r = env_put_u8(s, wide, ucrt, raw_narrow);
+    int r = env_put_u8(s, wide, D != CRT_MSVCRT, raw_narrow);
     int e = r ? errno : 0;
     free(s);
     if (e) errno = e;
     return e;
 }
-template <bool UCRT> static CDECL int tt__putenv(const char *s)
+template <crt_dll D> static CDECL int tt__putenv(const char *s)
 {
-    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
-    return crt_ctype_cp(nullptr) == 65001 ? env_put_u8(s, false, UCRT, true) : env_put_u8(tt::AU(s), false, UCRT);
+    if (!s) { crt_refuse<D>(EINVAL); return -1; }
+    return crt_ctype_cp(nullptr) == 65001 ? env_put_u8(s, false, D != CRT_MSVCRT, true) : env_put_u8(tt::AU(s), false, D != CRT_MSVCRT);
 }
-template <bool UCRT> static CDECL int tt__putenv_s(const char *n, const char *v)
+template <crt_dll D> static CDECL int tt__putenv_s(const char *n, const char *v)
 {
-    if (crt_ctype_cp(nullptr) == 65001) return putenv_s_u8(n, v, false, UCRT, true);
+    if (crt_ctype_cp(nullptr) == 65001) return putenv_s_u8<D>(n, v, false, true);
     tt::AU a(n), b(v);
-    return putenv_s_u8(a, b, false, UCRT);
+    return putenv_s_u8<D>(a, b, false);
 }
-template <bool UCRT> static CDECL int tt__wputenv(const WCHAR *s)
+template <crt_dll D> static CDECL int tt__wputenv(const WCHAR *s)
 {
-    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+    if (!s) { crt_refuse<D>(EINVAL); return -1; }
     char *a = tt_w2u(s, -1);
     if (!a) { errno = ENOMEM; return -1; }
-    int r = env_put_u8(a, true, UCRT); free(a); return r;
+    int r = env_put_u8(a, true, D != CRT_MSVCRT); free(a); return r;
 }
-template <bool UCRT> static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
+template <crt_dll D> static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
 {
-    if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!n || !v) { return crt_refuse<D>(EINVAL); }
     char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
-    int r = a && b ? putenv_s_u8(a, b, true, UCRT) : (errno = ENOMEM);
+    int r = a && b ? putenv_s_u8<D>(a, b, true) : (errno = ENOMEM);
     free(a); free(b);
     return r;
 }
-#define PUTENV_EXPORTS(U) { "_putenv", (void *)tt__putenv<U> }, { "_putenv_s", (void *)tt__putenv_s<U> }, { "_wputenv", (void *)tt__wputenv<U> }, { "_wputenv_s", (void *)tt__wputenv_s<U> }
 
 /* qsort/bsearch with ms_abi comparators */
 typedef int (CDECL *cmp_fn)(const void *, const void *);
@@ -825,20 +827,24 @@ template <class Cmp> static inline void qs_sort(char *base, size_t n, size_t sz,
         lo = stack[depth].lo; hi = stack[depth].hi;
     }
 }
-static bool qs_args_ok(const void *b, size_t n, size_t sz, bool f)
+template <crt_dll D> static __attribute__((always_inline)) inline bool qs_args_ok(const void *b, size_t n, size_t sz, bool f)
 {
     if ((b || !n) && sz && f) return true;
-    crt_einval();
+    crt_refuse<D>();
     return false;
 }
 TT_SEH_PASS_API(void, tt_qsort, (void *b, size_t n, size_t sz, cmp_fn f))
 {
-    if (qs_args_ok(b, n, sz, f)) qs_sort((char *)b, n, sz, [f](const void *x, const void *y) { return f(x, y); });
+    if (qs_args_ok<CRT_MSVCRT>(b, n, sz, f)) qs_sort((char *)b, n, sz, [f](const void *x, const void *y) { return f(x, y); });
 }
+template <crt_dll D> static CDECL void ucrt_qsort(void *b, size_t n, size_t sz, cmp_fn f) { if (qs_args_ok<D>(b, n, sz, f)) tt_qsort(b, n, sz, f); }
+/* the "_o_" one refuses a width of 0 in silence (sweep368 *.ucrtbase._o_qsort(p,3,0,compare)); the rest: no recording */
+static CDECL void o_qsort(void *b, size_t n, size_t sz, cmp_fn f) { if (sz || !b || !n || !f) ucrt_qsort<CRT_SHARED>(b, n, sz, f); }
 TT_SEH_PASS_API(void, tt_qsort_s, (void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx))
 {
-    if (qs_args_ok(b, n, sz, f)) qs_sort((char *)b, n, sz, [f, ctx](const void *x, const void *y) { return f(ctx, x, y); });
+    if (b || !n ? qs_args_ok<CRT_MSVCRT>(b, n, sz, f) : qs_args_ok<CRT_SHARED>(b, n, sz, f)) qs_sort((char *)b, n, sz, [f, ctx](const void *x, const void *y) { return f(ctx, x, y); });
 }
+template <crt_dll D> static CDECL void ucrt_qsort_s(void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx) { if (b || !n ? qs_args_ok<D>(b, n, sz, f) : qs_args_ok<CRT_SHARED>(b, n, sz, f)) tt_qsort_s(b, n, sz, f, ctx); }   /* no array: no recording */
 TT_SEH_PASS_API(void *, tt_bsearch, (const void *k, const void *b, size_t n, size_t sz, cmp_fn f))
 {
     /* the UCRT's halves: which of several equal elements is found, and the comparisons made, are what programs see */
@@ -853,6 +859,11 @@ TT_SEH_PASS_API(void *, tt_bsearch, (const void *k, const void *b, size_t n, siz
     }
     return NULL;
 }
+template <crt_dll D> static CDECL void *bsearch_(const void *k, const void *b, size_t n, size_t sz, cmp_fn f)
+{
+    if (__builtin_expect(!f || !sz || (n && !b), 0)) { crt_refuse<D>(); return NULL; }
+    return tt_bsearch(k, b, n, sz, f);
+}
 
 /* ------------------------------------------------------------------ wide strings (UTF-16) */
 
@@ -863,46 +874,46 @@ static CDECL TT_SCAN_FN size_t tt_wcsnlen(const WCHAR *s, size_t m) { TT_LEAF();
  * parameter (EINVAL, nothing written), no source empties the destination (EINVAL), too long empties it
  * (ERANGE), _TRUNCATE cuts and says STRUNCATE (bug: NULL pointers were dereferenced and a size of 0
  * was ERANGE) */
-static CDECL __attribute__((noinline, cold)) int sec_einval_ms(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
-template <class C> static CDECL __attribute__((noinline, cold)) int sec_fail_ms(C *d, int e) { if (d) wr_ch(d, (C)0); tt_crt_invalid_parameter(); errno = e; return e; }
-template <class C> static inline __attribute__((always_inline)) int sec_cpy(C *d, size_t n, const C *s)
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int sec_einval_ms(int e) { return crt_refuse<D>(e); }
+template <crt_dll D, class C> static CDECL __attribute__((noinline, cold)) int sec_fail_ms(C *d, int e) { if (d) wr_ch(d, (C)0); return crt_refuse<D>(e); }
+template <crt_dll D, class C> static inline __attribute__((always_inline)) int sec_cpy(C *d, size_t n, const C *s)
 {
-    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
-    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
+    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms<D>(EINVAL);
+    if (__builtin_expect(!s, 0)) return sec_fail_ms<D>(d, EINVAL);
     for (size_t i = 0; i < n; i++) { C c = rd_ch(s + i); wr_ch(d + i, c); if (!c) return 0; }
-    return sec_fail_ms(d, ERANGE);
+    return sec_fail_ms<D>(d, ERANGE);
 }
-template <class C> static inline __attribute__((always_inline)) int sec_cat(C *d, size_t n, const C *s)
+template <crt_dll D, class C> static inline __attribute__((always_inline)) int sec_cat(C *d, size_t n, const C *s)
 {
-    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
-    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
+    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms<D>(EINVAL);
+    if (__builtin_expect(!s, 0)) return sec_fail_ms<D>(d, EINVAL);
     size_t i = 0;
     while (i < n && rd_ch(d + i)) i++;
-    if (__builtin_expect(i == n, 0)) return sec_fail_ms(d, EINVAL);   /* not terminated */
+    if (__builtin_expect(i == n, 0)) return sec_fail_ms<D>(d, EINVAL);   /* not terminated */
     for (size_t j = 0; i + j < n; j++) { C c = rd_ch(s + j); wr_ch(d + i + j, c); if (!c) return 0; }
-    return sec_fail_ms(d, ERANGE);
+    return sec_fail_ms<D>(d, ERANGE);
 }
-template <class C> static inline __attribute__((always_inline)) int sec_ncpy(C *d, size_t n, const C *s, size_t count)
+template <crt_dll D, class C> static inline __attribute__((always_inline)) int sec_ncpy(C *d, size_t n, const C *s, size_t count)
 {
     if (!count) { if (d && n) wr_ch(d, (C)0); return 0; }
-    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
-    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
+    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms<D>(EINVAL);
+    if (__builtin_expect(!s, 0)) return sec_fail_ms<D>(d, EINVAL);
     bool trunc = count == (size_t)-1;
     C *p = d;
     while (n && count) { C c = rd_ch(s); if (!c) break; wr_ch(p++, c); s++; n--; count--; }
     if (!n && trunc) { wr_ch(p - 1, (C)0); return 80; /* STRUNCATE */ }
-    if (__builtin_expect(!n, 0)) return sec_fail_ms(d, ERANGE);
+    if (__builtin_expect(!n, 0)) return sec_fail_ms<D>(d, ERANGE);
     wr_ch(p, (C)0);
     return 0;
 }
-template <class C> static inline __attribute__((always_inline)) int sec_ncat(C *d, size_t n, const C *s, size_t count)
+template <crt_dll D, class C> static inline __attribute__((always_inline)) int sec_ncat(C *d, size_t n, const C *s, size_t count)
 {
-    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
-    if (!count) return 0;
-    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
+    if (__builtin_expect(!d || !n, 0)) return D == CRT_SHARED || d || n || count ? sec_einval_ms<D>(EINVAL) : 0;
+    if (D == CRT_SHARED && !count) return 0;
+    if (__builtin_expect(!s && count, 0)) return sec_fail_ms<D>(d, EINVAL);
     size_t i = 0;
     while (i < n && rd_ch(d + i)) i++;
-    if (__builtin_expect(i == n, 0)) return sec_fail_ms(d, EINVAL);
+    if (__builtin_expect(i == n, 0)) return sec_fail_ms<D>(d, EINVAL);
     for (size_t j = 0; i + j < n; j++) {
         if (count == (size_t)-1 && i + j == n - 1) { wr_ch(d + i + j, (C)0); return 80; }
         if (j == count) { wr_ch(d + i + j, (C)0); return 0; }
@@ -910,40 +921,45 @@ template <class C> static inline __attribute__((always_inline)) int sec_ncat(C *
         wr_ch(d + i + j, c);
         if (!c) return 0;
     }
-    return sec_fail_ms(d, ERANGE);
+    return sec_fail_ms<D>(d, ERANGE);
 }
-static CDECL TT_NOSP int tt_strcpy_s(char *d, size_t n, const char *s) { return sec_cpy(d, n, s); }
-static CDECL TT_NOSP int tt_strcat_s(char *d, size_t n, const char *s) { return sec_cat(d, n, s); }
-static CDECL TT_NOSP int tt_strncpy_s(char *d, size_t n, const char *s, size_t c) { return sec_ncpy(d, n, s, c); }
-static CDECL TT_NOSP int tt_strncat_s(char *d, size_t n, const char *s, size_t c) { return sec_ncat(d, n, s, c); }
-static CDECL TT_NOSP int tt_wcscpy_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cpy(d, n, s); }
-static CDECL TT_NOSP int tt_wcscat_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cat(d, n, s); }
-static CDECL TT_NOSP int tt_wcsncpy_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncpy(d, n, s, c); }
-static CDECL TT_NOSP int tt_wcsncat_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncat(d, n, s, c); }
-static CDECL __attribute__((noinline, cold)) int memcpy_s_clear_fail_ms(void *d, size_t dn, int e)
+template <crt_dll D> static CDECL TT_NOSP int tt_strcpy_s(char *d, size_t n, const char *s) { return sec_cpy<D>(d, n, s); }
+template <crt_dll D> static CDECL TT_NOSP int tt_strcat_s(char *d, size_t n, const char *s) { return sec_cat<D>(d, n, s); }
+/* the "_o_" one refuses a NULL destination in silence (sweep368 *.ucrtbase._o_strcat_s(NULL,10,a)); the rest: no recording */
+static CDECL TT_NOSP int o_strcat_s(char *d, size_t n, const char *s) { return !d && n && s ? EINVAL : tt_strcat_s<CRT_SHARED>(d, n, s); }
+template <crt_dll D> static CDECL TT_NOSP int tt_strncpy_s(char *d, size_t n, const char *s, size_t c) { return sec_ncpy<D>(d, n, s, c); }
+template <crt_dll D> static CDECL TT_NOSP int tt_strncat_s(char *d, size_t n, const char *s, size_t c) { return sec_ncat<D>(d, n, s, c); }
+template <crt_dll D> static CDECL TT_NOSP int tt_wcscpy_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cpy<D>(d, n, s); }
+template <crt_dll D> static CDECL TT_NOSP int tt_wcscat_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cat<D>(d, n, s); }
+template <crt_dll D> static CDECL TT_NOSP int tt_wcsncpy_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncpy<D>(d, n, s, c); }
+template <crt_dll D> static CDECL TT_NOSP int tt_wcsncat_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncat<D>(d, n, s, c); }
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int memcpy_s_clear_fail_ms(void *d, size_t dn, int e)
 {
     if (d && dn) memset(d, 0, dn);
-    tt_crt_invalid_parameter();
-    errno = e;
-    return e;
+    return crt_refuse<D>(e);
 }
 /* memcpy_s clears the destination when it refuses; memmove_s leaves it */
-extern "C" CDECL TT_NOSP int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n)
+template <crt_dll D> CDECL TT_NOSP int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n)
 {
     if (!n) return 0;
-    if (__builtin_expect(!d, 0)) return sec_einval_ms(EINVAL);
-    if (__builtin_expect(!s || n > dn, 0)) return memcpy_s_clear_fail_ms(d, dn, s ? ERANGE : EINVAL);
+    if (__builtin_expect(!d, 0)) return sec_einval_ms<D>(EINVAL);
+    if (__builtin_expect(!s || n > dn, 0)) return memcpy_s_clear_fail_ms<D>(d, dn, s ? ERANGE : EINVAL);
     crt_move(d, s, n);
     return 0;
 }
-extern "C" CDECL TT_NOSP int tt_memmove_s(void *d, size_t dn, const void *s, size_t n)
+template <crt_dll D> CDECL TT_NOSP int tt_memmove_s(void *d, size_t dn, const void *s, size_t n)
 {
     if (!n) return 0;
-    if (__builtin_expect(!d || !s, 0)) return sec_einval_ms(EINVAL);
-    if (__builtin_expect(n > dn, 0)) return sec_einval_ms(ERANGE);
+    if (__builtin_expect(!d || !s, 0)) return sec_einval_ms<D>(EINVAL);
+    if (__builtin_expect(n > dn, 0)) return sec_einval_ms<D>(ERANGE);
     crt_move(d, s, n);
     return 0;
 }
+template CDECL int tt_memcpy_s<CRT_MSVCRT>(void *, size_t, const void *, size_t);   /* (wmemcpy_s and wmemmove_s) */
+template CDECL int tt_memcpy_s<CRT_UCRT>(void *, size_t, const void *, size_t);
+template CDECL int tt_memmove_s<CRT_SHARED>(void *, size_t, const void *, size_t);
+template CDECL int tt_memmove_s<CRT_MSVCRT>(void *, size_t, const void *, size_t);
+template CDECL int tt_memmove_s<CRT_UCRT>(void *, size_t, const void *, size_t);
 /* strcmp says -1/0/1; strncmp too on x64 and in ucrtbase.dll, the byte difference in 32-bit msvcrt.dll */
 static CDECL TT_SCAN_FN int tt_strcmp(const char *a, const char *b)
 {
@@ -983,11 +999,16 @@ static CDECL TT_SCAN_FN int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n)
     return (x > y) - (x < y);
 }
 /* _wcsicmp/_wcsnicmp: the "C" locale's case rule, A-Z */
+template <crt_dll D> static CDECL TT_SCAN_FN int wcsicmp_(const WCHAR *a, const WCHAR *b)
+{
+    if (__builtin_expect(!a || !b, 0)) return stricmp_null<D>();
+    return tt_scan_wcsnicmp(a, b, SIZE_MAX);
+}
 CDECL TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b) { return tt_scan_wcsnicmp(a, b, SIZE_MAX); }
 CDECL TT_SCAN_FN int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
     if (!n) return 0;
-    if (__builtin_expect(!a || !b, 0)) return stricmp_null();
+    if (__builtin_expect(!a || !b, 0)) return stricmp_null<CRT_SHARED>();
     return tt_scan_wcsnicmp(a, b, n);
 }
 static CDECL TT_SCAN_FN WCHAR *tt_wcscpy(WCHAR *d, const WCHAR *s) { TT_LEAF(); str_copy(d, s); return d; }
@@ -1044,7 +1065,7 @@ static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 /* msvcrt.dll's wcstok takes 2 arguments (thread-local state); ucrtbase's takes 3 (ctx may be NULL) */
 static CDECL WCHAR *tt_wcstok(WCHAR *s, const WCHAR *d) { return wcstok_impl(s, d, &wcstok_tls); }
 static CDECL WCHAR *ucrt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return wcstok_impl(s, d, ctx ? ctx : &wcstok_tls); }
-template <bool ucrt> static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { if (TOK_INVALID(s, d, ctx)) { if (ucrt) crt_einval(); else errno = EINVAL; return NULL; } return wcstok_impl(s, d, ctx); }
+template <crt_dll D> static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { if (TOK_INVALID(s, d, ctx)) { crt_refuse<D>(); return NULL; } return wcstok_impl(s, d, ctx); }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
 static CDECL WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) wr16(d + i, c); return d; }
@@ -1147,11 +1168,11 @@ struct wparse { uint64_t mag; bool neg, over; };
  * "-0x" ends at '-'). NULL string or a base other than 0 and 2..36: the invalid-parameter handler and
  * EINVAL (bug: the narrow ones used glibc's strtoll: "-0x" ended after the 0, NULL crashed, and the
  * unsigned forms did not wrap negative overflow to 1) */
-template <bool Ntdll = false, class C> static wparse wparse_int(const C *s, C **end, int base)
+template <bool Ntdll = false, crt_dll D = CRT_SHARED, class C> static wparse wparse_int(const C *s, C **end, int base)
 {
     wparse r = { 0, false, false };
     if (end) *end = (C *)s;
-    if (!s || base < 0 || base == 1 || base > 36) { tt_crt_invalid_parameter(); errno = EINVAL; return r; }
+    if (!s || base < 0 || base == 1 || base > 36) { crt_refuse<D>(); return r; }
     const C *p = s;
     if constexpr (Ntdll && sizeof(C) == 2) { while (ntdll_wspace(rd_ch(p))) p++; }
     else { while (is_space(rd_ch(p))) p++; }
@@ -1168,16 +1189,16 @@ template <bool Ntdll = false, class C> static wparse wparse_int(const C *s, C **
 }
 /* signed results clamp to the type's range; unsigned ones to its maximum, then the sign applies (msvcrt.dll:
  * wcstoul("-4294967296") is 1); ERANGE on overflow */
-template <class T, bool Ntdll = false, class C> static T wto_signed(const C *s, std::type_identity_t<C> **e, int b)
+template <class T, bool Ntdll = false, crt_dll D = CRT_SHARED, class C> static T wto_signed(const C *s, std::type_identity_t<C> **e, int b)
 {
-    wparse r = wparse_int<Ntdll>(s, e, b);
+    wparse r = wparse_int<Ntdll, D>(s, e, b);
     uint64_t lim = r.neg ? (uint64_t)std::numeric_limits<T>::max() + 1 : (uint64_t)std::numeric_limits<T>::max();
     if (r.over || r.mag > lim) { errno = ERANGE; return r.neg ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max(); }
     return r.neg ? (T)(0 - r.mag) : (T)r.mag;
 }
-template <class T, bool Ntdll = false, class C> static T wto_unsigned(const C *s, std::type_identity_t<C> **e, int b)
+template <class T, bool Ntdll = false, crt_dll D = CRT_SHARED, class C> static T wto_unsigned(const C *s, std::type_identity_t<C> **e, int b)
 {
-    wparse r = wparse_int<Ntdll>(s, e, b);
+    wparse r = wparse_int<Ntdll, D>(s, e, b);
     T v = (T)r.mag;
     if (r.over || r.mag > std::numeric_limits<T>::max()) { errno = ERANGE; v = std::numeric_limits<T>::max(); }
     return r.neg ? (T)(0 - v) : v;
@@ -1190,8 +1211,8 @@ CDECL LONG tt_crt::tt_strtol(const char *s, char **e, int b) { return wto_signed
 CDECL ULONG tt_crt::tt_strtoul(const char *s, char **e, int b) { return wto_unsigned<uint32_t>(s, e, b); }
 /* msvcrt.dll's exports clear errno first (W2K8 and later; Wine's msvcrt string.c 1833-1850 expect it kept). The
  * UCRT's strtol keeps it (the ucrtbase table below) and its strtoul is ucrt_strtoul. */
-static CDECL LONG msvcrt_strtol(const char *s, char **e, int b) { errno = 0; return tt_crt::tt_strtol(s, e, b); }
-static CDECL ULONG msvcrt_strtoul(const char *s, char **e, int b) { errno = 0; return tt_crt::tt_strtoul(s, e, b); }
+static CDECL LONG msvcrt_strtol(const char *s, char **e, int b) { errno = 0; return wto_signed<int32_t, false, CRT_MSVCRT>(s, e, b); }
+static CDECL ULONG msvcrt_strtoul(const char *s, char **e, int b) { errno = 0; return wto_unsigned<uint32_t, false, CRT_MSVCRT>(s, e, b); }
 CDECL int64_t tt_crt::tt__strtoi64(const char *s, char **e, int b) { return wto_signed<int64_t>(s, e, b); }
 CDECL uint64_t tt_crt::tt__strtoui64(const char *s, char **e, int b) { return wto_unsigned<uint64_t>(s, e, b); }
 static CDECL long long tt_strtoll(const char *s, char **e, int b) { return wto_signed<int64_t>(s, e, b); }
@@ -1199,12 +1220,38 @@ static CDECL unsigned long long tt_strtoull(const char *s, char **e, int b) { re
 /* The UCRT's unsigned forms differ on negative overflow: its parse_integer stores the maximum with ERANGE
  * and negates only a value that fits, so strtoul("-4294967296") is ULONG_MAX there and 1 in msvcrt.dll
  * (whose strtoxl clamps, then negates; Wine's msvcrt tests). From the UCRT source (corecrt_internal_strtox.h). */
-template <class T, class C> static T ucrt_unsigned(const C *s, std::type_identity_t<C> **e, int b)
+template <class T, crt_dll D = CRT_SHARED, class C> static T ucrt_unsigned(const C *s, std::type_identity_t<C> **e, int b)
 {
-    wparse r = wparse_int(s, e, b);
+    wparse r = wparse_int<false, D>(s, e, b);
     if (r.over || r.mag > std::numeric_limits<T>::max()) { errno = ERANGE; return std::numeric_limits<T>::max(); }
     return r.neg ? (T)(0 - (T)r.mag) : (T)r.mag;
 }
+/* the ones Windows was asked about without a handler (sweep324 bare.*, sweep341 and sweep368 none.*) */
+template <crt_dll D> static CDECL int64_t strtoi64_(const char *s, char **e, int b) { return wto_signed<int64_t, false, D>(s, e, b); }
+template <crt_dll D> static CDECL int64_t wcstoi64_(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int64_t, false, D>(s, e, b); }
+template <crt_dll D> static CDECL uint64_t strtoui64_(const char *s, char **e, int b)
+{
+    if constexpr (D == CRT_UCRT) return ucrt_unsigned<uint64_t, D>(s, e, b);
+    else return wto_unsigned<uint64_t, false, D>(s, e, b);
+}
+template <crt_dll D> static CDECL ULONG wcstoul_(const WCHAR *s, WCHAR **e, int b)
+{
+    if constexpr (D == CRT_UCRT) return ucrt_unsigned<uint32_t, D>(s, e, b);
+    else return wto_unsigned<uint32_t, false, D>(s, e, b);
+}
+template <crt_dll D> static CDECL LONG wcstol_(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int32_t, false, D>(s, e, b); }
+static CDECL LONG end_strtol(const char *s, char **e, int b) { return wto_signed<int32_t, false, CRT_UCRT>(s, e, b); }
+static CDECL ULONG end_strtoul(const char *s, char **e, int b) { return ucrt_unsigned<uint32_t, CRT_UCRT>(s, e, b); }
+/* the bodies of the "_o_" names */
+static CDECL LONG strtol_o(const char *s, char **e, int b) { return wto_signed<int32_t>(s, e, b); }
+template <class R, class T, class C> static CDECL R strtou_o(const C *s, C **e, int b) { return ucrt_unsigned<T>(s, e, b); }
+template <class R, class T, class C> static CDECL R ato_o(const C *s) { return wto_signed<T>(s, nullptr, 10); }
+/* out of line: atoi(text) stays as short as it was */
+static __attribute__((noinline, cold)) CDECL int ato_refused(void) { crt_refuse<CRT_UCRT>(); return 0; }
+static CDECL int end_atoi(const char *s) { if (__builtin_expect(!s, 0)) return ato_refused(); return tt_crt::tt_strtol(s, nullptr, 10); }
+static CDECL int64_t end_atoi64(const char *s) { return wto_signed<int64_t, false, CRT_UCRT>(s, nullptr, 10); }
+static CDECL int end_wtoi(const WCHAR *s) { return wto_signed<int32_t, false, CRT_UCRT>(s, nullptr, 10); }
+static CDECL int64_t end_wtoi64(const WCHAR *s) { return wto_signed<int64_t, false, CRT_UCRT>(s, nullptr, 10); }
 CDECL ULONG tt_crt::ucrt_strtoul(const char *s, char **e, int b) { return ucrt_unsigned<uint32_t>(s, e, b); }
 CDECL uint64_t tt_crt::ucrt_strtoull(const char *s, char **e, int b) { return ucrt_unsigned<uint64_t>(s, e, b); }
 CDECL ULONG tt_crt::ucrt_wcstoul(const WCHAR *s, WCHAR **e, int b) { return ucrt_unsigned<uint32_t>(s, e, b); }
@@ -1213,8 +1260,8 @@ CDECL ULONG tt_crt::ucrt_strtoul_l(const char *s, char **e, int b, void *) { ret
 CDECL uint64_t tt_crt::ucrt_strtoull_l(const char *s, char **e, int b, void *) { return ucrt_unsigned<uint64_t>(s, e, b); }
 CDECL ULONG tt_crt::ucrt_wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *) { return ucrt_unsigned<uint32_t>(s, e, b); }
 CDECL uint64_t tt_crt::ucrt_wcstoull_l(const WCHAR *s, WCHAR **e, int b, void *) { return ucrt_unsigned<uint64_t>(s, e, b); }
-/* msvcrt.dll's _wtoi/_wtol/_wtoi64 (and atoi/atol): no range check, the value wraps, errno is not touched;
- * the UCRT's (and the _l forms) clamp with ERANGE */
+/* msvcrt.dll's _wtoi/_wtol (and atoi/atol): no range check, the value wraps and errno becomes 0, NULL is 0 and leaves errno
+ * alone (Win11 26100, sweep369 text.msvcrt.*); the UCRT's (and the _l forms) clamp with ERANGE */
 template <class T, bool Ntdll = false> static T wto_wrap(const WCHAR *s)
 {
     if (!s) { crt_einval(); return 0; }
@@ -1227,9 +1274,9 @@ template <class T, bool Ntdll = false> static T wto_wrap(const WCHAR *s)
     for (int d; (d = wdigit(rd16(s))) < 10; s++) v = v * 10 + (uint64_t)d;
     return (T)(neg ? 0 - v : v);
 }
-static CDECL int tt__wtoi(const WCHAR *s) { return wto_wrap<int32_t>(s); }
-static CDECL LONG tt__wtol(const WCHAR *s) { return wto_wrap<int32_t>(s); }
-static CDECL int64_t tt__wtoi64(const WCHAR *s) { return wto_wrap<int64_t>(s); }
+static CDECL int tt__wtoi(const WCHAR *s) { if (!s) return 0; *tt__errno() = 0; return wto_wrap<int32_t>(s); }
+static CDECL LONG tt__wtol(const WCHAR *s) { return tt__wtoi(s); }
+static CDECL int64_t tt__wtoi64(const WCHAR *s) { return s ? wto_signed<int64_t>(s, nullptr, 10) : 0; }
 /* ntdll wide-integer parsers: same Unicode digits as msvcrt, but Latin-1 whitespace only (matching ntdll!iswspace) */
 static CDECL LONG ntdll_wcstol(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int32_t, true>(s, e, b); }
 static CDECL ULONG ntdll_wcstoul(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint32_t, true>(s, e, b); }
@@ -1258,10 +1305,17 @@ template <class T> static inline __attribute__((always_inline)) T ato_wrap(const
     for (; *s >= '0' && *s <= '9'; s++) v = (U)(v * 10 + (U)(*s - '0'));
     return (T)(neg ? (U)(0 - v) : v);
 }
-static CDECL int tt_atoi(const char *s) { return ato_wrap<int32_t>(s); }
-static CDECL LONG tt_atol(const char *s) { return ato_wrap<int32_t>(s); }
-/* msvcrt.dll's _atoi64 wraps like its atoi and _wtoi64; atoll, the _l forms and the UCRT's clamp (ERANGE) */
-static CDECL int64_t tt__atoi64(const char *s) { return ato_wrap<int64_t>(s); }
+static CDECL int tt_atoi(const char *s);
+static __attribute__((noipa, cold)) CDECL int ato_cold(const char *s) { if (!s) return 0; tt__errno(); return tt_atoi(s); }   /* NULL, or this thread's first use of errno; noipa: folded away, GCC gives tt_atoi a stack frame */
+static CDECL int tt_atoi(const char *s)
+{
+    int *e = tls_errno;
+    if (__builtin_expect(!s || !e, 0)) return ato_cold(s);
+    *e = 0;
+    return ato_wrap<int32_t>(s);
+}
+/* msvcrt.dll's _atoi64 clamps (ERANGE), but NULL is 0 there (sweep369 text.msvcrt._atoi64) */
+static CDECL int64_t tt__atoi64(const char *s) { return s ? wto_signed<int64_t>(s, nullptr, 10) : 0; }
 CDECL long long tt_crt::tt_atoll(const char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; } return wto_signed<int64_t>(s, nullptr, 10); }
 CDECL int tt_crt::ucrt_atoi(const char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; } return tt_strtol(s, nullptr, 10); }
 static CDECL int tt__atoi_l(const char *s, void *l) { (void)l; return ucrt_atoi(s); }
@@ -1270,9 +1324,9 @@ static CDECL int tt__atoi_l(const char *s, void *l) { (void)l; return ucrt_atoi(
  * the "C" locale's bytes; bug: always UTF-8 while argv, fopen and the A functions use the ANSI code page).
  * A character the encoding has not: EILSEQ, -1. With a destination at most n units, whole characters.
  * In the "C" locale with d == NULL, msvcrt.dll returns wcslen(s) without EILSEQ, whereas UCRT validates. */
-static size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc, bool ucrt)
+template <crt_dll D> static size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc, bool ucrt)
 {
-    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    if (!s) { crt_refuse<D>(EINVAL); return (size_t)-1; }
     unsigned cp = crt_ctype_cp(loc);
     if (!d && !cp && !ucrt) return tt_wcslen_impl(s);
     if (cp == 65001) { int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
@@ -1299,9 +1353,9 @@ static int utf8_seq(const char *s, size_t n)
     for (int i = 1; i <= more; i++) { if ((p[i] & 0xC0) != 0x80) return -1; v = v << 6 | (p[i] & 0x3F); }
     return (more == 2 && v < 0x800) || (more == 3 && v < 0x10000) || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) ? -1 : more + 1;
 }
-static size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
+template <crt_dll D> static size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
 {
-    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    if (!s) { if (D != CRT_SHARED && d && n) wr16(d, 0); crt_refuse<D>(); return (size_t)-1; }
     unsigned cp = crt_ctype_cp(loc);
     size_t k = 0;
     if (cp == 65001) {   /* the first invalid sequence before the end (or a full destination) fails it all (bug: U+FFFD) */
@@ -1324,9 +1378,11 @@ static size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
         k++; p += l;
     }
 }
-CDECL size_t tt_crt::tt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs(d, s, n, nullptr, false); }
-static CDECL size_t ucrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs(d, s, n, nullptr, true); }
-CDECL size_t tt_crt::tt_mbstowcs(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs(d, s, n, nullptr); }
+CDECL size_t tt_crt::tt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<CRT_SHARED>(d, s, n, nullptr, false); }
+template <crt_dll D> static CDECL size_t ucrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<D>(d, s, n, nullptr, true); }
+template <crt_dll D> static CDECL size_t mbstowcs_(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs<D>(d, s, n, nullptr); }
+static CDECL size_t msvcrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<CRT_MSVCRT>(d, s, n, nullptr, false); }
+CDECL size_t tt_crt::tt_mbstowcs(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs<CRT_SHARED>(d, s, n, nullptr); }
 static int utf8_mbtowc(WCHAR *d, const char *s, size_t n);
 static const cp_table *mb_table(void *loc);
 static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt);
@@ -1462,16 +1518,16 @@ static CDECL int tt__mbtowc_l(WCHAR *d, const char *s, size_t n, void *loc)
     return utf8_mbtowc(d, s, n);
 }
 static CDECL int tt__mblen_l(const char *s, size_t n, void *loc) { return tt__mbtowc_l(NULL, s, n, loc); }
-static CDECL size_t tt__mbstowcs_l(WCHAR *d, const char *s, size_t n, void *loc) { return mbs_to_wcs(d, s, n, loc); }
-static CDECL size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs(d, s, n, loc, false); }
-static CDECL size_t ucrt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs(d, s, n, loc, true); }
+static CDECL size_t tt__mbstowcs_l(WCHAR *d, const char *s, size_t n, void *loc) { return mbs_to_wcs<CRT_SHARED>(d, s, n, loc); }
+static CDECL size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs<CRT_SHARED>(d, s, n, loc, false); }
+static CDECL size_t ucrt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs<CRT_SHARED>(d, s, n, loc, true); }
 static CDECL int tt__wctomb_l(char *d, WCHAR c, void *loc) { return wctomb_l(d, c, loc); }
 /* mbsrtowcs/wcsrtombs (UTF-8): with a destination, as many whole characters as fit; *s then points
  * at the first one not converted, or is NULL once the terminator was stored. No source is an invalid
  * parameter (EINVAL, -1). (bug: *s was always set to NULL, and a NULL s was dereferenced) */
-static size_t mbsrtowcs_impl(WCHAR *d, const char **s, size_t n, void *st, bool ucrt)
+static size_t mbsrtowcs_impl(WCHAR *d, const char **s, size_t n, void *st, bool ucrt, crt_dll dll = CRT_SHARED)
 {
-    if (!s || !*s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    if (!s || !*s) { crt_invalid(s ? CRT_SHARED : dll); errno = EINVAL; return (size_t)-1; }   /* (no recording of a NULL *s) */
     if (!d) return tt_mbstowcs(nullptr, *s, 0);
     const char *p = *s;
     size_t k = 0;
@@ -1504,13 +1560,14 @@ static size_t mbsrtowcs_impl(WCHAR *d, const char **s, size_t n, void *st, bool 
     *s = p;
     return k;
 }
-static CDECL size_t tt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, false); }
-static CDECL size_t ucrt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, true); }
-static CDECL size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st)
+static CDECL size_t tt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, false, CRT_MSVCRT); }
+template <crt_dll D> static CDECL size_t ucrt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, true, D); }
+template <crt_dll D> static CDECL size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st)
 {
-    if (!s || !*s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    if (!s) { crt_refuse<D>(); return (size_t)-1; }
+    if (!*s) { crt_refuse<CRT_SHARED>(); return (size_t)-1; }   /* no recording */
     if (st) *(uint32_t *)st = 0;
-    if (!d) return wcs_to_mbs(nullptr, *s, 0, nullptr, true);
+    if (!d) return wcs_to_mbs<CRT_SHARED>(nullptr, *s, 0, nullptr, true);
     const WCHAR *p = *s;
     size_t k = 0;
     if (unsigned cp = crt_ctype_cp(nullptr); cp != 65001) {
@@ -1552,25 +1609,23 @@ static CDECL WCHAR tt_btowc(int c)
 static CDECL int tt_wctob(WCHAR c) { char b[4]; return crt_wc_char(crt_ctype_cp(nullptr), c, b) == 1 ? (int)(signed char)b[0] : -1; }
 static CDECL int ucrt_wctob(WCHAR c) { char b[4]; return crt_wc_char(crt_ctype_cp(nullptr), c, b) == 1 ? (unsigned char)b[0] : -1; }
 
-static CDECL int tt__wctomb_s_l(int *ret, char *dst, size_t size, WCHAR wc, void *loc)
+template <crt_dll D> static CDECL int tt__wctomb_s_l(int *ret, char *dst, size_t size, WCHAR wc, void *loc)
 {
     if (ret) *ret = -1;
-    if ((!dst && size > 0) || size > INT_MAX) {
-        tt_crt_invalid_parameter();
-        errno = EINVAL;
-        return EINVAL;
-    }
+    if (!dst && D != CRT_SHARED) { if (ret) *ret = !size; return 0; }   /* (sweep324 p3.wctomb_s NULL5, NULL0; _wctomb_s_l was not asked about) */
+    if (!dst && size) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     if (!dst) { if (ret) *ret = 0; return 0; }
+    if (size > INT_MAX) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     unsigned cp = crt_ctype_cp(loc);
     char b[4];
     int k = crt_wc_char(cp, wc, b);
-    if (k < 0) { errno = 42 /* EILSEQ */; return 42; }
-    if ((size_t)k > size) { tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
-    memcpy(dst, b, (size_t)k);
+    if (k < 0) { if (D != CRT_SHARED && dst) memset(dst, 0, size); errno = 42 /* EILSEQ */; return 42; }
+    if (dst && (size_t)k > size) return crt_refuse<D>(ERANGE);
+    if (dst) memcpy(dst, b, (size_t)k);
     if (ret) *ret = k;
     return 0;
 }
-static CDECL int tt_wctomb_s(int *ret, char *dst, size_t size, WCHAR wc) { return tt__wctomb_s_l(ret, dst, size, wc, nullptr); }
+template <crt_dll D> static CDECL int tt_wctomb_s(int *ret, char *dst, size_t size, WCHAR wc) { return tt__wctomb_s_l<D>(ret, dst, size, wc, nullptr); }
 static int mbsrtowcs_s_impl(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st, bool ucrt)
 {
     if (ret) *ret = (size_t)-1;
@@ -1638,7 +1693,7 @@ static CDECL int tt_wcsrtombs_s(size_t *ret, char *dst, size_t size, const WCHAR
         return EINVAL;
     }
     if (!dst) {
-        size_t need = tt_wcsrtombs(nullptr, src, 0, st);
+        size_t need = tt_wcsrtombs<CRT_SHARED>(nullptr, src, 0, st);
         if (need == (size_t)-1) return errno;
         if (ret) *ret = need + 1;
         return 0;
@@ -1646,7 +1701,7 @@ static CDECL int tt_wcsrtombs_s(size_t *ret, char *dst, size_t size, const WCHAR
     bool trunc = (count == (size_t)-1);
     size_t max_bytes = trunc ? (size - 1) : (count < size ? count : size);
     const WCHAR *orig = *src;
-    size_t n = tt_wcsrtombs(dst, src, max_bytes, st);
+    size_t n = tt_wcsrtombs<CRT_SHARED>(dst, src, max_bytes, st);
     if (n == (size_t)-1) { dst[0] = 0; return errno; }
     if (*src == nullptr) {
         if (ret) *ret = n + 1;
@@ -1676,34 +1731,57 @@ static CDECL int tt_wcsrtombs_s(size_t *ret, char *dst, size_t size, const WCHAR
     return ERANGE;
 }
 
-TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwctype), TT_X(__pwctype_func),
-    { "_ctype", (void *)ctype_tab }, { "_wctype", (void *)wctype_tab }, TT_X(memcpy_s), TT_X(memmove_s), TT_X(strlen), TT_X(strnlen),
-    TT_X(strcmp), TT_X(strncmp), TT_X(_stricmp), TT_X(_strnicmp), TT_X(_stricmp_l), TT_X(_strnicmp_l), { "_strcmpi", (void *)tt__stricmp },
-    { "stricmp", (void *)tt__stricmp }, { "strcasecmp", (void *)tt__stricmp }, { "strncasecmp", (void *)tt__strnicmp }, TT_X(strcpy), TT_X(strncpy),
-    TT_X(strcat), TT_X(strncat), TT_X(strcpy_s), TT_X(strcat_s), TT_X(strncpy_s), TT_X(strncat_s), TT_X(strchr), TT_X(strrchr), TT_X(strstr),
-    TT_X(strpbrk), TT_X(strspn), TT_X(strcspn), TT_X(strtok), { "strtok_s", (void *)tt_strtok_s<false> }, TT_X(_strdup), { "strdup", (void *)tt__strdup }, TT_X(_strlwr),
-    TT_X(_strupr), TT_X(_strlwr_s), TT_X(_strupr_s), TT_X(_strlwr_s_l), TT_X(_strupr_s_l), TT_X(_strlwr_l), TT_X(_strupr_l), TT_X(_strrev),
-    TT_X(strerror), TT_X(strerror_s), TT_X(_strerror), TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum),
+TT_EXPORTS("msvcrt", crt_str, TT_MSVCRT(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwctype), TT_X(__pwctype_func),
+    { "_ctype", (void *)ctype_tab }, { "_wctype", (void *)wctype_tab }, TT_MSVCRT(memcpy_s), TT_MSVCRT(memmove_s), TT_X(strlen), TT_X(strnlen),
+    TT_X(strcmp), TT_X(strncmp), TT_MSVCRT(_stricmp), TT_MSVCRT(_strnicmp), { "_stricmp_l", (void *)tt__stricmp_l<CRT_SHARED> }, { "_strnicmp_l", (void *)tt__strnicmp_l<CRT_SHARED> }, { "_strcmpi", (void *)tt__stricmp<CRT_SHARED> },
+    { "stricmp", (void *)tt__stricmp<CRT_SHARED> }, { "strcasecmp", (void *)tt__stricmp<CRT_SHARED> }, { "strncasecmp", (void *)tt__strnicmp<CRT_SHARED> }, TT_X(strcpy), TT_X(strncpy),
+    TT_X(strcat), TT_X(strncat), TT_MSVCRT(strcpy_s), TT_MSVCRT(strcat_s), TT_MSVCRT(strncpy_s), TT_MSVCRT(strncat_s), TT_X(strchr), TT_X(strrchr), TT_X(strstr),
+    TT_X(strpbrk), TT_X(strspn), TT_X(strcspn), TT_X(strtok), { "strtok_s", (void *)tt_strtok_s<CRT_MSVCRT> }, TT_X(_strdup), { "strdup", (void *)tt__strdup }, TT_X(_strlwr),
+    TT_X(_strupr), TT_MSVCRT(_strlwr_s), TT_MSVCRT(_strupr_s), TT_X(_strlwr_s_l), TT_X(_strupr_s_l), TT_X(_strlwr_l), TT_X(_strupr_l), TT_X(_strrev),
+    TT_X(strerror), TT_MSVCRT(strerror_s), TT_X(_strerror), TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum),
     TT_X(isspace), TT_X(isupper), TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(_ispunct_l), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isblank_l),
-    TT_X(_isctype), { "strtol", (void *)msvcrt_strtol }, { "strtoul", (void *)msvcrt_strtoul }, TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull), TT_X(atoi), TT_X(atol),
-    TT_X(atoll), TT_X(_atoi64), TT_X(abs), TT_X(labs), TT_X(llabs), TT_X(_abs64), TT_X(div), TT_X(ldiv), TT_X(srand), TT_X(rand), TT_X(rand_s),
-    TT_X(_isctype_l), TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), PUTENV_EXPORTS(false), TT_X(_wgetenv), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
-    { "wcslen", (void *)tt_crt_wcslen }, TT_X(wcsnlen), TT_X(wcscmp), TT_X(wcsncmp), TT_X(_wcsicmp), TT_X(_wcsnicmp), TT_X(wcscpy), TT_X(wcsncpy),
-    TT_X(wcscat), TT_X(wcsncat), TT_X(wcscpy_s), TT_X(wcscat_s), TT_X(wcsncpy_s), TT_X(wcschr), TT_X(wcsrchr), TT_X(wcsstr), TT_X(wcspbrk),
-    TT_X(wcsspn), TT_X(wcscspn), TT_X(_wcsdup), TT_X(wcstok), { "wcstok_s", (void *)tt_wcstok_s<false> }, TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp),
+    TT_X(_isctype), { "strtol", (void *)msvcrt_strtol }, { "strtoul", (void *)msvcrt_strtoul }, { "_strtoi64", (void *)strtoi64_<CRT_MSVCRT> }, { "_strtoui64", (void *)strtoui64_<CRT_MSVCRT> }, TT_X(strtoll), TT_X(strtoull), TT_X(atoi), { "atol", (void *)tt_atoi },
+    TT_X(atoll), TT_X(_atoi64), TT_X(abs), TT_X(labs), TT_X(llabs), TT_X(_abs64), TT_X(div), TT_X(ldiv), TT_X(srand), TT_X(rand), TT_MSVCRT(rand_s),
+    TT_X(_isctype_l), TT_MSVCRT(getenv), TT_MSVCRT(getenv_s), { "_dupenv_s", (void *)tt__dupenv_s<CRT_SHARED> }, TT_MSVCRT(_wgetenv_s), TT_X(_wdupenv_s), TT_MSVCRT(_wputenv), TT_MSVCRT(_wputenv_s), TT_X(_wgetenv), TT_MSVCRT(_putenv), TT_MSVCRT(_putenv_s), TT_X(qsort), TT_X(qsort_s), { "bsearch", (void *)bsearch_<CRT_MSVCRT> },
+    { "wcslen", (void *)tt_crt_wcslen }, TT_X(wcsnlen), TT_X(wcscmp), TT_X(wcsncmp), { "_wcsicmp", (void *)wcsicmp_<CRT_MSVCRT> }, TT_X(_wcsnicmp), TT_X(wcscpy), TT_X(wcsncpy),
+    TT_X(wcscat), TT_X(wcsncat), TT_MSVCRT(wcscpy_s), TT_MSVCRT(wcscat_s), TT_MSVCRT(wcsncpy_s), TT_X(wcschr), TT_X(wcsrchr), TT_X(wcsstr), TT_X(wcspbrk),
+    TT_X(wcsspn), TT_X(wcscspn), TT_X(_wcsdup), TT_X(wcstok), { "wcstok_s", (void *)tt_wcstok_s<CRT_MSVCRT> }, TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp),
     TT_X(wmemchr), TT_X(iswspace), TT_X(iswdigit), TT_X(iswalpha), TT_X(iswalnum), TT_X(iswupper), TT_X(iswlower), TT_X(iswxdigit), TT_X(iswpunct),
     TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(_iswblank_l), TT_X(__iswcsym), TT_X(__iswcsymf), TT_X(wctrans), TT_X(towctrans), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii },
-    TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(_wtoi), TT_X(_wtol), TT_X(wcstombs),
-    TT_X(mbstowcs), TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_X(wctomb_s), TT_X(_wctomb_s_l), TT_X(mbrtowc),
-    TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs), TT_X(mbsrtowcs_s), TT_X(wcsrtombs), TT_X(wcsrtombs_s), TT_X(btowc), TT_X(wctob))
+    TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), { "wcstol", (void *)wcstol_<CRT_MSVCRT> }, { "wcstoul", (void *)wcstoul_<CRT_MSVCRT> }, { "_wcstoi64", (void *)wcstoi64_<CRT_MSVCRT> }, TT_X(_wtoi), TT_X(_wtol), { "wcstombs", (void *)msvcrt_wcstombs },
+    { "mbstowcs", (void *)mbstowcs_<CRT_MSVCRT> }, TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_MSVCRT(wctomb_s), { "_wctomb_s_l", (void *)tt__wctomb_s_l<CRT_SHARED> }, TT_X(mbrtowc),
+    TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs), TT_X(mbsrtowcs_s), TT_MSVCRT(wcsrtombs), TT_X(wcsrtombs_s), TT_X(btowc), TT_X(wctob))
 
 TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
-TT_EXPORTS("ucrtbase", ucrt_str, PUTENV_EXPORTS(true), { "strtok_s", (void *)tt_strtok_s<true> }, { "wcstok_s", (void *)tt_wcstok_s<true> }, { "strtol", (void *)tt_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
+TT_EXPORTS("ucrtbase", ucrt_str, { "strtok_s", (void *)tt_strtok_s<CRT_UCRT> }, { "wcstok_s", (void *)tt_wcstok_s<CRT_UCRT> }, { "strtol", (void *)end_strtol }, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s<CRT_UCRT> },
     { "_strerror", (void *)ucrt__strerror }, { "wcstok", (void *)ucrt_wcstok },
     { "mbrtowc", (void *)ucrt_mbrtowc }, { "mbrlen", (void *)ucrt_mbrlen }, { "wcrtomb", (void *)ucrt_wcrtomb },
-    { "mbsrtowcs", (void *)ucrt_mbsrtowcs }, { "mbsrtowcs_s", (void *)ucrt_mbsrtowcs_s }, { "wctob", (void *)ucrt_wctob },
-    { "wcstombs", (void *)ucrt_wcstombs }, { "_wcstombs_l", (void *)ucrt__wcstombs_l })
+    { "mbsrtowcs", (void *)ucrt_mbsrtowcs<CRT_UCRT> }, { "mbsrtowcs_s", (void *)ucrt_mbsrtowcs_s }, { "wctob", (void *)ucrt_wctob },
+    { "wcstombs", (void *)ucrt_wcstombs<CRT_UCRT> }, { "_wcstombs_l", (void *)ucrt__wcstombs_l })
+/* ends a program without a handler where Windows was recorded doing so */
+TT_EXPORTS("ucrtbase", ucrt_str_end,
+    TT_UCRT(wcsncat_s), TT_UCRT(memcpy_s), TT_UCRT(memmove_s), TT_UCRT(_stricmp), TT_UCRT(_strnicmp), TT_UCRT(strcpy_s), TT_UCRT(strcat_s),
+    TT_UCRT(strncpy_s), TT_UCRT(strncat_s), TT_UCRT(_strlwr_s), TT_UCRT(_strupr_s), TT_UCRT(rand_s), TT_UCRT(getenv), TT_UCRT(getenv_s),
+    TT_UCRT(_wgetenv_s), TT_UCRT(_wputenv), TT_UCRT(_wputenv_s), TT_UCRT(_putenv), TT_UCRT(_putenv_s), TT_UCRT(wcscpy_s), TT_UCRT(wcscat_s),
+    TT_UCRT(wcsncpy_s), TT_UCRT(wctomb_s),
+    { "_wcsicmp", (void *)wcsicmp_<CRT_UCRT> }, { "_strtoi64", (void *)strtoi64_<CRT_UCRT> }, { "wcstol", (void *)wcstol_<CRT_UCRT> }, { "strtoul", (void *)end_strtoul },
+    { "atoi", (void *)end_atoi }, { "_atoi64", (void *)end_atoi64 }, { "_wtoi", (void *)end_wtoi }, { "mbstowcs", (void *)mbstowcs_<CRT_UCRT> },
+    { "qsort", (void *)ucrt_qsort<CRT_UCRT> }, { "bsearch", (void *)bsearch_<CRT_UCRT> }, { "qsort_s", (void *)ucrt_qsort_s<CRT_UCRT> }, TT_UCRT(_dupenv_s), TT_UCRT(wcsrtombs),
+    { "atol", (void *)end_atoi }, { "_wtol", (void *)end_wtoi }, { "_wtoi64", (void *)end_wtoi64 }, { "_strtoui64", (void *)strtoui64_<CRT_UCRT> },
+    { "wcstoul", (void *)wcstoul_<CRT_UCRT> }, { "_wcstoi64", (void *)wcstoi64_<CRT_UCRT> },
+    /* the "_o_" names: no recording, so the handler and never the end; but for the calls of sweep368 */
+    { "_o_strtok_s", (void *)tt_strtok_s<CRT_SHARED> }, { "_o_wcstok_s", (void *)tt_wcstok_s<CRT_SHARED> }, { "_o_strerror_s", (void *)ucrt_strerror_s<CRT_SHARED> },
+    { "_o_wcstombs", (void *)ucrt_wcstombs<CRT_SHARED> }, { "_o_mbstowcs", (void *)mbstowcs_<CRT_SHARED> }, { "_o_mbsrtowcs", (void *)ucrt_mbsrtowcs<CRT_SHARED> },
+    { "_o__wcsicmp", (void *)tt_crt::tt__wcsicmp }, { "_o_qsort", (void *)o_qsort }, { "_o_qsort_s", (void *)ucrt_qsort_s<CRT_SHARED> }, { "_o_bsearch", (void *)tt_bsearch },
+    { "_o_strtol", (void *)strtol_o }, { "_o_strtoul", (void *)strtou_o<ULONG, uint32_t, char> }, { "_o__strtoi64", (void *)strtoi64_<CRT_SHARED> },
+    { "_o__strtoui64", (void *)strtou_o<uint64_t, uint64_t, char> }, { "_o_wcstol", (void *)wcstol_<CRT_SHARED> }, { "_o_wcstoul", (void *)strtou_o<ULONG, uint32_t, WCHAR> },
+    { "_o__wcstoi64", (void *)wcstoi64_<CRT_SHARED> }, { "_o_atoi", (void *)ato_o<int, int32_t, char> }, { "_o_atol", (void *)ato_o<int, int32_t, char> },
+    { "_o__atoi64", (void *)ato_o<int64_t, int64_t, char> }, { "_o__wtoi", (void *)ato_o<int, int32_t, WCHAR> }, { "_o__wtol", (void *)ato_o<int, int32_t, WCHAR> },
+    { "_o__wtoi64", (void *)ato_o<int64_t, int64_t, WCHAR> },
+    TT_O(wcsncat_s), TT_O(memcpy_s), TT_O(_stricmp), TT_O(_strnicmp), TT_O(strcpy_s), { "_o_strcat_s", (void *)o_strcat_s }, TT_O(strncpy_s),
+    TT_O(strncat_s), TT_O(_strlwr_s), TT_O(_strupr_s), TT_O(rand_s), TT_O(getenv), TT_O(getenv_s), TT_O(_wgetenv_s), TT_O(_wputenv), TT_O(_wputenv_s),
+    TT_O(_putenv), TT_O(_putenv_s), TT_O(wcscpy_s), TT_O(wcscat_s), TT_O(wcsncpy_s), TT_O(wctomb_s), TT_O(_dupenv_s), TT_O(wcsrtombs))
 TT_EXPORTS("ntdll", ntdll_str_conv,
     { "wcstol", (void *)ntdll_wcstol }, { "wcstoul", (void *)ntdll_wcstoul },
     { "_wcstoi64", (void *)ntdll__wcstoi64 }, { "_wcstoui64", (void *)ntdll__wcstoui64 },

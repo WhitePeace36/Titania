@@ -726,13 +726,13 @@ int main(int argc, char **argv)
         int wlen = 0; char mb[8] = {0};
         CHECK(p_wctomb_s(&wlen, mb, sizeof mb, L'Z') == 0 && wlen == 1 && mb[0] == 'Z', "wctomb_s");
         CHECK(p_wctomb_s_l(&wlen, mb, sizeof mb, L'A', NULL) == 0 && wlen == 1 && mb[0] == 'A', "_wctomb_s_l");
-        /* H2: wctomb_s(NULL, size > 0) -> EINVAL; (NULL, 0) -> 0 */
+        /* H2: wctomb_s(NULL, 4) -> 0 and length 0, (NULL, 0) -> 0 and length 1 (sweep324 p3.wctomb_s NULL5, NULL0); the _l form was not asked */
         wlen = 99;
-        CHECK(p_wctomb_s(&wlen, NULL, 4, L'A') == EINVAL && wlen == -1, "H2 wctomb_s(NULL, 4) -> EINVAL");
+        CHECK(p_wctomb_s(&wlen, NULL, 4, L'A') == 0 && wlen == 0, "H2 wctomb_s(NULL, 4) -> 0");
         wlen = 99;
         CHECK(p_wctomb_s_l(&wlen, NULL, 4, L'A', NULL) == EINVAL && wlen == -1, "H2 _wctomb_s_l(NULL, 4) -> EINVAL");
         wlen = 99;
-        CHECK(p_wctomb_s(&wlen, NULL, 0, L'A') == 0 && wlen == 0, "H2 wctomb_s(NULL, 0) -> 0");
+        CHECK(p_wctomb_s(&wlen, NULL, 0, L'A') == 0 && wlen == 1, "H2 wctomb_s(NULL, 0) -> 0");
 
         const char *msrc = "hello";
         wchar_t wdst[16];

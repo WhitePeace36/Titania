@@ -493,6 +493,8 @@ EXPORT_TOMBSTONE_ALLOWLIST: Set[Tuple[str, str, str]] = {
     # header-inline in the UCRT, no export (Windows 26100 golden p13.crt.export.*)
     ("src/msvcrt_printf.cpp", "ucrtbase", "_snprintf_s"),
     ("src/msvcrt_printf.cpp", "ucrtbase", "_snwprintf_s"),
+    # msvcrt.dll-only (Win11 26100 export tables, win-26100-q1440 run1 and run13 q1440_exports_{x64,x86}.tsv)
+    ("src/msvcrt.cpp", "ucrtbase", "_fmode"),
 }
 
 

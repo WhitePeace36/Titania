@@ -273,9 +273,9 @@ static void test_c99(void)
     errno_t (__cdecl *ctime64_s_)(char *, size_t, const __time64_t *) = (errno_t (__cdecl *)(char *, size_t, const __time64_t *))ucrt("_ctime64_s");
     if (ctime64_s_) {
         char b[32]; __time64_t t = 86400 * 365LL;
-        char *ref = _ctime64(&t);
-        CHECK(ctime64_s_(b, sizeof b, &t) == 0 && ref && !strcmp(b, ref) && strlen(b) == 25 && b[24] == '\n');
-        CHECK(ctime64_s_(b, 10, &t) == ERANGE && b[0] == 0);
+        char *ref = ((char *(__cdecl *)(const __time64_t *))ucrt("_ctime64"))(&t);
+        CHECK(ctime64_s_(b, sizeof b, &t) == 0 && ref && !strcmp(b, ref) && b[8] == ' ' && strlen(b) == 25 && b[24] == '\n');   /* "Jan  1" in ucrtbase.dll (sweep369 text.ucrtbase.day._ctime64 and _ctime64_s) */
+        CHECK(ctime64_s_(b, 10, &t) == EINVAL && b[0] == 0);   /* (sweep324 p3._ctime64_s short) */
         t = -1;
         CHECK(ctime64_s_(b, sizeof b, &t) == EINVAL);
     }
@@ -1041,9 +1041,11 @@ static void test_textmode(void)
         while (k < 4 && (ch = (--m->_cnt >= 0 ? 0xff & *m->_ptr++ : ms_filbuf(m))) != EOF) got[k++] = ch;
         CHECK(k == 3 && got[0] == 'a' && got[1] == 'b' && got[2] == '\n' && (m->_flag & 0x10 /* _IOEOF */));
         ms_fclose(m);
-        /* msvcrt.dll ignores "x"; the UCRT's fopen refuses an existing file */
+        /* msvcrt.dll refuses "x" itself (sweep369 modes.msvcrt."wx": NULL errno=22 handler=0); the UCRT's fopen refuses an existing file */
+        int *ms_err = ((int *(__cdecl *)(void))crt("_errno"))();
+        *ms_err = 0;
         MSFILE *mx = ms_fopen("tm.txt", "wx");
-        CHECK(mx != NULL);
+        CHECK(mx == NULL && *ms_err == EINVAL);
         if (mx) ms_fclose(mx);
         errno = 0;
         CHECK(fopen("tm.txt", "wx") == NULL && errno == EEXIST);
@@ -1232,8 +1234,10 @@ static void test_mbcs(void)
     /* NULL pointers: the handler, EINVAL, and the documented result */
     ip_calls = 0; errno = 0;
     CHECK(_mbsinc(NULL) == NULL && errno == EINVAL && ip_calls == 1);
-    CHECK(_mbslen(NULL) == (size_t)-1 && _mbscmp(NULL, s) == 0x7fffffff && _mbsicmp(s, NULL) == 0x7fffffff && _mbschr(NULL, 'a') == NULL);
-    CHECK(_mbsdec(NULL, s) == NULL && _mbsstr(s, NULL) == NULL && _mbsupr(NULL) == NULL && ip_calls == 8);
+    CHECK(_mbslen(NULL) == (size_t)-1 && ip_calls == 2);
+    CHECK(_mbscmp(NULL, s) == 0x7fffffff && _mbsicmp(s, NULL) == 0x7fffffff && ip_calls == 2);   /* (sweep368 none.msvcrt._mbscmp(NULL,a), _mbsicmp(a,NULL): 2147483647 errno=22 handler=0) */
+    CHECK(_mbschr(NULL, 'a') == NULL && ip_calls == 3);
+    CHECK(_mbsdec(NULL, s) == NULL && _mbsstr(s, NULL) == NULL && _mbsupr(NULL) == NULL && ip_calls == 6);
 
     /* comparing and searching by whole characters */
     CHECK(_mbscmp(s, s) == 0 && _mbscmp((const uc *)"\x82\xa0", (const uc *)"\x82\xa1") < 0 && _mbscmp((const uc *)"b", (const uc *)"\x82\xa0") < 0);
@@ -1333,12 +1337,12 @@ static void test_secure_copy(void)
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     char d[8]; wchar_t w[8];
     ip_calls = 0; errno = 0;
-    CHECK(strcpy_s(NULL, 8, "a") == EINVAL && errno == EINVAL && ip_calls == 1);
+    CHECK(strcpy_s(NULL, 8, "a") == EINVAL && errno == EINVAL && ip_calls == 0);   /* msvcrt.dll never calls ucrtbase.dll's handler (sweep324 p3.strcpy_s dNULL, size0, sNULL, short) */
     strcpy(d, "zz"); errno = 0;
     CHECK(strcpy_s(d, 0, "a") == EINVAL && d[0] == 'z' && errno == EINVAL);     /* size 0: nothing written */
     CHECK(strcpy_s(d, 8, NULL) == EINVAL && d[0] == 0);                       /* no source: emptied */
     errno = 0;
-    CHECK(strcpy_s(d, 3, "abc") == ERANGE && d[0] == 0 && errno == ERANGE && ip_calls == 4);
+    CHECK(strcpy_s(d, 3, "abc") == ERANGE && d[0] == 0 && errno == ERANGE && ip_calls == 0);
     CHECK(strcpy_s(d, 4, "abc") == 0 && !strcmp(d, "abc"));
     CHECK(strcat_s(d, 6, "de") == 0 && !strcmp(d, "abcde") && strcat_s(d, 6, "f") == ERANGE && d[0] == 0);
     memset(d, 'x', sizeof d);
@@ -1426,9 +1430,9 @@ static void test_strtod_split(void)
     CHECK(strtof("1.5d1x", &e) == 15.0f && *e == 'x' && atof("3.25") == 3.25 && atof("inf") == 0);
     /* NULL: the handler, EINVAL, 0 and a NULL end */
     ip_calls = 0; errno = 0; e = (char *)1;
-    CHECK(strtod(NULL, &e) == 0 && errno == EINVAL && e == NULL && ip_calls == 1);
+    CHECK(strtod(NULL, &e) == 0 && errno == EINVAL && e == NULL && ip_calls == 0);   /* (sweep368 none.msvcrt.strtod(NULL): 0 end NULL errno=22 handler=0) */
     errno = 0;
-    CHECK(_strtod_l(NULL, NULL, NULL) == 0 && errno == EINVAL && u_strtod(NULL, NULL) == 0 && wcstod(NULL, NULL) == 0 && ip_calls == 4);
+    CHECK(_strtod_l(NULL, NULL, NULL) == 0 && errno == EINVAL && u_strtod(NULL, NULL) == 0 && wcstod(NULL, NULL) == 0 && ip_calls == 3);
     /* the decimal point of the locale */
     _locale_t de = _create_locale(LC_NUMERIC, "German");
     if (de) {
@@ -1506,9 +1510,10 @@ static void test_conv_case(void)
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     wchar_t w[8]; char a[16]; size_t r = 0;
     ip_calls = 0; errno = 0;
-    CHECK(mbstowcs(w, NULL, 4) == (size_t)-1 && errno == EINVAL && ip_calls == 1);
+    CHECK(mbstowcs(w, NULL, 4) == (size_t)-1 && errno == EINVAL && ip_calls == 0);   /* (sweep324 p3.mbstowcs NULLs, p3.wcstombs NULLs) */
     errno = 0;
-    CHECK(wcstombs(a, NULL, 4) == (size_t)-1 && errno == EINVAL && mbsrtowcs(w, NULL, 4, NULL) == (size_t)-1 && wcsrtombs(a, NULL, 4, NULL) == (size_t)-1 && ip_calls == 4);
+    CHECK(wcstombs(a, NULL, 4) == (size_t)-1 && errno == EINVAL && ip_calls == 0);
+    CHECK(mbsrtowcs(w, NULL, 4, NULL) == (size_t)-1 && ip_calls == 0 && wcsrtombs(a, NULL, 4, NULL) == (size_t)-1 && ip_calls == 0);   /* (sweep368 none.msvcrt.mbsrtowcs(u,NULL,1,NULL), wcsrtombs(b,NULL,1,NULL): -1 errno=22 handler=0) */
     setlocale(LC_ALL, ".utf8");   /* UCRT UTF-8 (msvcrt.dll rejects .utf8 on Win11) */
     const char *src = "h\xC3\xA9llo", *p = src;
     CHECK(mbsrtowcs(NULL, &p, 0, NULL) == 5 && p == src);
@@ -1555,7 +1560,7 @@ static void test_conv_case(void)
     strcpy(a, "MiXed\xC3\x89");
     CHECK(!strcmp(_strlwr(a), "mixed\xC3\x89") && !strcmp(_strupr(a), "MIXED\xC3\x89") && _strlwr(NULL) == NULL);
     errno = 0;
-    CHECK(_strlwr_s(NULL, 4) == EINVAL && errno == EINVAL && _strlwr_s(a, 0) == EINVAL && a[0] == 'M');
+    CHECK(_strlwr_s(NULL, 4) == EINVAL && errno == EINVAL && _strlwr_s(a, 0) == EINVAL && !a[0] && a[1] == 'I');   /* size 0: emptied (Win11 26100, sweep324 p3._strlwr_s size0) */
     strcpy(a, "GoRrIsTeR");
     CHECK(_strlwr_s(a, 5) == EINVAL && !memcmp(a, "\0oRrIsTeR", 10));                     /* unterminated within the size: emptied */
     strcpy(a, "GoRrIsTeR");
@@ -2144,16 +2149,16 @@ static void test_wide_ints(void)
     errno = 0; CHECK(wtoi64_(str, NULL, -2) == 0 && errno == EINVAL);
     errno = 0; CHECK(wtoul_(NULL, NULL, 10) == 0 && errno == EINVAL);
     errno = 0; CHECK(wtoui64_(NULL, &end, 10) == 0 && errno == EINVAL && end == NULL);
-    /* _wtoi & co.: msvcrt.dll wraps without errno, the UCRT and the _l forms clamp with ERANGE */
+    /* _wtoi and _wtol: msvcrt.dll wraps, errno 0 (_wtoi64 clamps), the UCRT and the _l forms clamp with ERANGE */
     errno = 0; CHECK(wtoi(L"4294967296") == 0 && wtol(L"4294967297") == 1 && wtoi(L"2147483648") == INT_MIN && errno == 0);
     CHECK(wtoi(L"\x3000-\x0e51\x0e52x") == -12 && wtoi(L"\xff11\xff10") == 10 && wtoi(L"+") == 0 && wtoi(L"0x10") == 0);
-    CHECK(wtoi64(L"18446744073709551617") == 1 && wtoi64(L"-9223372036854775808") == LLONG_MIN);
+    CHECK(wtoi64(L"-9223372036854775808") == LLONG_MIN && errno == 0 && wtoi64(L"18446744073709551617") == LLONG_MAX && errno == ERANGE);   /* (sweep369 text.msvcrt._wtoi64(99999999999999999999999): 9223372036854775807 errno=34) */
     errno = 0; CHECK(wtoi_l(L"4294967296", NULL) == INT_MAX && errno == ERANGE);
     errno = 0; CHECK(wtoll(L"-99999999999999999999") == LLONG_MIN && errno == ERANGE);
     errno = 0; CHECK(uwtoi(L"4294967296") == INT_MAX && errno == ERANGE);
     errno = 0; CHECK(uwtoi(L"\x0664\x0662") == 42 && errno == 0);
     errno = 0; CHECK(uwtoi64(L"9223372036854775808") == LLONG_MAX && errno == ERANGE);
-    errno = 0; CHECK(wtoi(NULL) == 0 && errno == EINVAL);
+    errno = 0; CHECK(wtoi(NULL) == 0 && errno == 0);   /* (sweep324 p3._wtoi NULL) */
     /* wide ctype where glibc differs: other scripts' digits are digits, not letters; no-break spaces are spaces */
     {
         int (__cdecl *isd)(wint_t) = (int (__cdecl *)(wint_t))crt("iswdigit"), (__cdecl *iss)(wint_t) = (int (__cdecl *)(wint_t))crt("iswspace");
@@ -2262,14 +2267,14 @@ static void test_narrow_ints(void)
     /* misuse: bad bases and NULL: the invalid-parameter handler, EINVAL, 0 (bug: NULL crashed) */
     str = "12";
     ip_calls = 0;
-    *perr = 0; end = (char *)1; CHECK(strtol(str, &end, 1) == 0 && *perr == EINVAL && end == str && ip_calls == 1);
-    *perr = 0; CHECK(strtoul(str, NULL, 37) == 0 && *perr == EINVAL && ip_calls == 2);
-    *perr = 0; CHECK(_strtoi64(str, NULL, -2) == 0 && *perr == EINVAL && ip_calls == 3);
-    *perr = 0; CHECK(strtol(NULL, NULL, 10) == 0 && *perr == EINVAL && ip_calls == 4);
-    *perr = 0; CHECK(_strtoui64(NULL, &end, 10) == 0 && *perr == EINVAL && end == NULL && ip_calls == 5);
-    *perr = 0; CHECK(_strtoi64_l(NULL, NULL, 10, NULL) == 0 && *perr == EINVAL && ip_calls == 6);
-    /* _atoi64: msvcrt.dll wraps like atoi and _wtoi64 (bug: clamped with ERANGE); _atoi64_l and the UCRT's clamp */
-    *perr = 0; CHECK(_atoi64("18446744073709551617") == 1 && _atoi64("-9223372036854775808") == LLONG_MIN && *perr == 0);
+    *perr = 0; end = (char *)1; CHECK(strtol(str, &end, 1) == 0 && *perr == EINVAL && end == str && ip_calls == 0);   /* (sweep324 p3.strtol base1, p3.strtol NULL) */
+    *perr = 0; CHECK(strtoul(str, NULL, 37) == 0 && *perr == EINVAL && ip_calls == 0);   /* (sweep368 none.msvcrt.strtoul(12,&e,37): 0 errno=22 handler=0) */
+    *perr = 0; CHECK(_strtoi64(str, NULL, -2) == 0 && *perr == EINVAL && ip_calls == 0);   /* (sweep368 none.msvcrt._strtoi64(12,&e,-1): 0 errno=22 handler=0) */
+    *perr = 0; CHECK(strtol(NULL, NULL, 10) == 0 && *perr == EINVAL && ip_calls == 0);
+    *perr = 0; CHECK(_strtoui64(NULL, &end, 10) == 0 && *perr == EINVAL && end == NULL && ip_calls == 0);   /* (sweep368 none.msvcrt._strtoui64(NULL,&e,10): 0 end NULL errno=22 handler=0) */
+    *perr = 0; CHECK(_strtoi64_l(NULL, NULL, 10, NULL) == 0 && *perr == EINVAL && ip_calls == 1);
+    /* _atoi64 clamps with ERANGE in both DLLs, as _wtoi64 (sweep369 text.msvcrt._atoi64(99999999999999999999999): 9223372036854775807 errno=34) */
+    *perr = 0; CHECK(_atoi64("-9223372036854775808") == LLONG_MIN && *perr == 0 && _atoi64("18446744073709551617") == LLONG_MAX && *perr == ERANGE);
     CHECK(_atoi64(" \t+42x") == 42 && _atoi64("0x10") == 0 && _atoi64("-") == 0);
     *perr = 0; CHECK(_atoi64_l("99999999999999999999", NULL) == LLONG_MAX && *perr == ERANGE);
     *perr = 0; CHECK(u_atoi64("9223372036854775808") == LLONG_MAX && *perr == ERANGE);
@@ -2348,10 +2353,10 @@ static void test_mbr_stricmp(void)
     setlocale(LC_ALL, "C");
     /* misuse: NULL strings: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: crashed) */
     ip_calls = 0;
-    *perr = 0; CHECK(_stricmp(NULL, "a") == 2147483647 && *perr == EINVAL && ip_calls == 1);
-    *perr = 0; CHECK(_stricmp("a", NULL) == 2147483647 && *perr == EINVAL && ip_calls == 2);
-    *perr = 0; CHECK(_strnicmp(NULL, "a", 3) == 2147483647 && *perr == EINVAL && ip_calls == 3);
-    *perr = 0; CHECK(_strnicmp_l("a", NULL, 3, NULL) == 2147483647 && ip_calls == 4);
+    *perr = 0; CHECK(_stricmp(NULL, "a") == 2147483647 && *perr == EINVAL && ip_calls == 0);   /* (sweep324 p3._stricmp NULL, p3._strnicmp NULL) */
+    *perr = 0; CHECK(_stricmp("a", NULL) == 2147483647 && *perr == EINVAL && ip_calls == 0);   /* (sweep368 none.msvcrt._stricmp(a,NULL): 2147483647 errno=22 handler=0) */
+    *perr = 0; CHECK(_strnicmp(NULL, "a", 3) == 2147483647 && *perr == EINVAL && ip_calls == 0);
+    *perr = 0; CHECK(_strnicmp_l("a", NULL, 3, NULL) == 2147483647 && ip_calls == 1);
     _set_invalid_parameter_handler(old_ip);
 }
 
@@ -2771,8 +2776,8 @@ static void test_small_exports(void)
     wchar_t w2[8] = L"abc"; CHECK(_wcsset_s(w2, 8, L'm') == 0 && !wcscmp(w2, L"mmm"));
     ip_calls = 0;
     CHECK(_strnset_s(NULL, 0, 'a', 0) == 0 && ip_calls == 0);                       /* nothing to do */
-    *perr = 0; CHECK(_strnset_s(NULL, 4, 'a', 1) == EINVAL && *perr == EINVAL && ip_calls == 1);
-    char s4[3] = { 'a', 'b', 'c' }; *perr = 0; CHECK(_strnset_s(s4, 3, 'x', 1) == EINVAL && s4[0] == 0 && ip_calls == 2);   /* not terminated */
+    *perr = 0; CHECK(_strnset_s(NULL, 4, 'a', 1) == EINVAL && *perr == EINVAL && ip_calls == 0);   /* (sweep324 p3._strnset_s NULL, untermn1) */
+    char s4[3] = { 'a', 'b', 'c' }; *perr = 0; CHECK(_strnset_s(s4, 3, 'x', 1) == EINVAL && s4[0] == 0 && ip_calls == 0);   /* not terminated */
     CHECK(_lrotl(0x80000001ul, 1) == 3 && _lrotr(3, 1) == 0x80000001ul && _rotr64(1, 1) == 0x8000000000000000ull && _rotr64(5, 64) == 5);
     struct _complex z = { 3, 4 }; CHECK(_cabs(z) == 5.0);
     { double j = _j0(0); CHECK(j == 1.0); }
@@ -2930,10 +2935,12 @@ static void test_aligned_edges(const char *dll, void *(*get)(const char *))
     /* bug 9.1: alignments that are not a power of two gave misaligned blocks instead of EINVAL */
     size_t bad[] = { 3, 24, 48, 0x80000001u, (size_t)-1 };
     for (int i = 0; i < 5; i++) { *err() = 0; CHECK(am(64, bad[i]) == NULL && *err() == EINVAL); }
-    /* 0 and 1 count as powers of two (the CRT's IS_2_POW_N): pointer alignment */
+    /* 0 (msvcrt.dll) and 1 count as powers of two (the CRT's IS_2_POW_N): pointer alignment */
     size_t good[] = { 0, 1, 2, 4, 8, 16, 64, 4096 };
     for (int i = 0; i < 8; i++) {
+        *err() = 0;
         char *p = am(100, good[i]);
+        if (!good[i] && get == ucrt) { CHECK(!p && *err() == EINVAL); continue; }     /* (sweep368 handler.ucrtbase._aligned_malloc(10,0): NULL errno=22 handler=1) */
         size_t al = good[i] < sizeof(void *) ? sizeof(void *) : good[i];
         CHECK(p && ((uintptr_t)p & (al - 1)) == 0);
         if (p) { memset(p, 0x33, 100); CHECK(ams(p, good[i], 0) == 100); af(p); }
@@ -3046,9 +3053,9 @@ static void test_heap_fs(const char *self)
         CHECK(ren("d", "e") == 0 && GetFileAttributesA("e") == FILE_ATTRIBUTE_DIRECTORY);              /* a directory */
         *err() = 0; *doserr() = 0; CHECK(ren("missing.tmp", "x.tmp") == -1 && *err() == ENOENT && *doserr() == ERROR_FILE_NOT_FOUND);
         *err() = 0; CHECK(ren("a.tmp", "nodir\\x.tmp") == -1 && *err() == ENOENT && file_is("a.tmp", "A"));
-        *err() = 0; CHECK(ren(NULL, "x.tmp") == -1 && *err() == EINVAL);
-        *err() = 0; CHECK(ren("a.tmp", NULL) == -1 && *err() == EINVAL && file_is("a.tmp", "A"));
-        *err() = 0; CHECK(wren(NULL, L"x.tmp") == -1 && *err() == EINVAL);
+        *err() = 0; CHECK(ren(NULL, "x.tmp") == -1 && *err() == ENOENT);   /* (sweep324 p3.rename NULL, p3._wrename NULL) */
+        *err() = 0; CHECK(ren("a.tmp", NULL) == -1 && *err() == (pass ? ENOENT : EINVAL) && file_is("a.tmp", "A"));   /* (sweep368 none.ucrtbase.rename(ab,NULL): -1 errno=2; msvcrt.dll faults there) */
+        *err() = 0; CHECK(wren(NULL, L"x.tmp") == -1 && *err() == ENOENT);
         /* bug 6.2: errno kept Linux's numbers: _rmdir on a non-empty directory said 39, Windows' ENOTEMPTY is 41 */
         put_file("e\\f.tmp", "F");
         *err() = 0; *doserr() = 0;
@@ -3057,13 +3064,13 @@ static void test_heap_fs(const char *self)
         *err() = 0; CHECK(rmd("missing") == -1 && *err() == ENOENT);
         *err() = 0; CHECK(rmd("a.tmp") == -1 && *err() == EINVAL && file_is("a.tmp", "A"));      /* a file: ERROR_DIRECTORY -> EINVAL */
         *err() = 0; CHECK(rmd("C:\\") == -1 && *err() == EACCES);                              /* a drive root */
-        *err() = 0; CHECK(rmd(NULL) == -1 && *err() == EINVAL);
-        *err() = 0; CHECK(wrmd(NULL) == -1 && *err() == EINVAL);
+        *err() = 0; CHECK(rmd(NULL) == -1 && *err() == ENOENT);   /* (sweep324 p3._rmdir NULL, p3._wrmdir NULL) */
+        *err() = 0; CHECK(wrmd(NULL) == -1 && *err() == ENOENT);
         *err() = 0; CHECK(mkd("e") == -1 && *err() == EEXIST && *doserr() == ERROR_ALREADY_EXISTS);
         char longname[300]; memset(longname, 'n', 299); longname[299] = 0;
         *err() = 0; CHECK(mkd(longname) == -1 && *err() == ENOENT);                           /* not Linux's ENAMETOOLONG 36 */
         *err() = 0; CHECK(acc(longname, 0) == -1 && *err() == ENOENT);
-        *err() = 0; CHECK(mkd(NULL) == -1 && *err() == EINVAL);
+        *err() = 0; CHECK(mkd(NULL) == -1 && *err() == ENOENT);   /* (sweep324 p3._mkdir NULL) */
         CHECK(acc("e", 2) == 0 && acc("a.tmp", 6) == 0);
         SetFileAttributesA("a.tmp", FILE_ATTRIBUTE_READONLY);
         *err() = 0; *doserr() = 0; CHECK(acc("a.tmp", 2) == -1 && *err() == EACCES && *doserr() == ERROR_ACCESS_DENIED && acc("a.tmp", 4) == 0);
@@ -3107,7 +3114,7 @@ static void test_heap_fs(const char *self)
         *err() = 0; *doserr() = 0; CHECK(rmf("missing.tmp") == -1 && *err() == ENOENT && *doserr() == ERROR_FILE_NOT_FOUND);
         *err() = 0; CHECK(rmf("nodir\\x.tmp") == -1 && *err() == ENOENT);
         *err() = 0; *doserr() = 0; CHECK(rmf("NUL") == -1 && *err() == EINVAL && *doserr() == ERROR_INVALID_PARAMETER);   /* run18 sweep222 crt.{msvcrt,ucrtbase}.remove.NUL */
-        *err() = 0; CHECK(rmf(NULL) == -1 && *err() == EINVAL && wrmf(NULL) == -1 && unl(NULL) == -1 && wunl(NULL) == -1);
+        *err() = 0; CHECK(rmf(NULL) == -1 && *err() == ENOENT && wrmf(NULL) == -1 && unl(NULL) == -1 && wunl(NULL) == -1);   /* (sweep368 none.msvcrt.remove(NULL), none.ucrtbase.remove(NULL): -1 errno=2) */
         put_file("held.tmp", "H");
         HANDLE hh = CreateFileA("held.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(hh != INVALID_HANDLE_VALUE);
@@ -3405,7 +3412,7 @@ int main(int argc, char **argv)
     {
         int (*split_s)(const char *, char *, size_t, char *, size_t, char *, size_t, char *, size_t) = crt("_splitpath_s");
         void (*split)(const char *, char *, char *, char *, char *) = crt("_splitpath");
-        void *(__cdecl *set_ip)(void *) = ucrt("_set_invalid_parameter_handler");   /* msvcrt.dll has none; one handler for both */
+        void *(__cdecl *set_ip)(void *) = ucrt("_set_invalid_parameter_handler");   /* msvcrt.dll has none and does not call this one (sweep324, sweep341) */
         int (__cdecl *setmbcp)(int) = crt("_setmbcp");
         int (__cdecl *getmbcp)(void) = crt("_getmbcp");
         if (split_s && split && set_ip && setmbcp && getmbcp) {
@@ -3415,7 +3422,7 @@ int main(int argc, char **argv)
             CHECK(!strcmp(b.d, "C:") && !strcmp(b.dir, "\\d\\") && !strcmp(b.f, "file") && !strcmp(b.e, ".txt"));
             memset(&b, 'Z', sizeof b);
             ip_calls = 0; errno = 0;
-            CHECK(split_s("C:\\d\\averyverylongname.txt", b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == ERANGE && errno == ERANGE && ip_calls == 1);
+            CHECK(split_s("C:\\d\\averyverylongname.txt", b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == ERANGE && errno == ERANGE && ip_calls == 0);   /* (sweep341 handler.msvcrt._splitpath_s(short): the name) */
             CHECK(!b.d[0] && !b.dir[0] && !b.f[0] && !b.e[0]);
             int intact = 1;
             for (size_t i = 0; i < sizeof b.canary; i++) intact &= b.canary[i] == 'Z';
@@ -3424,7 +3431,7 @@ int main(int argc, char **argv)
             CHECK(split_s("C:\\a_long_directory\\x", b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == ERANGE && !b.dir[0]);
             CHECK(split_s("C:x", b.d, 2, b.dir, 16, b.f, 8, b.e, 8) == ERANGE && !b.f[0]);
             ip_calls = 0; errno = 0;
-            CHECK(split_s(NULL, b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == EINVAL && errno == EINVAL && ip_calls == 1 && !b.d[0]);
+            CHECK(split_s(NULL, b.d, 3, b.dir, 16, b.f, 8, b.e, 8) == EINVAL && errno == EINVAL && ip_calls == 0 && !b.d[0]);   /* (sweep324 p3._splitpath_s NULL) */
             CHECK(split_s("x.y", NULL, 3, b.dir, 16, b.f, 8, b.e, 8) == EINVAL);           /* NULL buffer, non-zero size */
             CHECK(split_s("x.y", b.d, 3, b.dir, 16, b.f, 0, b.e, 8) == EINVAL);            /* buffer with size 0 */
             CHECK(split_s("C:\\d\\n.e", NULL, 0, NULL, 0, b.f, 8, NULL, 0) == 0 && !strcmp(b.f, "n"));

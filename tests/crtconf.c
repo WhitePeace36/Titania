@@ -43,7 +43,8 @@ static const void *type_info_vt(void)
     void **ti = rtti && exc[0] ? rtti(exc) : NULL;
     return ti ? *ti : NULL;
 }
-/* msvcrt.dll exports no _set_invalid_parameter_handler (Win11); Titania's msvcrt reports to ucrtbase's handler */
+/* msvcrt.dll exports no _set_invalid_parameter_handler and never calls ucrtbase.dll's handler (Win11 26100, sweep324 p3.*); Titania's
+ * msvcrt.dll still does so for the calls without a recording */
 static void *set_ip_fn(void) { return (void *)GetProcAddress(LoadLibraryA("ucrtbase.dll"), "_set_invalid_parameter_handler"); }
 
 /* ---- builtin export tables: each DLL's own table wins over its group host's ---- */
@@ -169,7 +170,8 @@ static void test_time(void)
     a.tm_year = 79;
     char ab[26]; wchar_t wb[26];
     CHECK(asctime_s(ab, sizeof ab, &a) == 0 && !strcmp(ab, "Wed Feb 28 02:58:41 1979\n"));
-    CHECK(asctime_s(ab, 25, &a) == ERANGE && !ab[0]);
+    errno = 0;
+    CHECK(asctime_s(ab, 25, &a) == EINVAL && errno == EINVAL && !ab[0]);        /* (Win11 26100, sweep324 p3.asctime_s short) */
     CHECK(_wasctime_s(wb, 26, &a) == 0 && !wcscmp(wb, L"Wed Feb 28 02:58:41 1979\n"));
     CHECK(!wcscmp(_wasctime(&a), L"Wed Feb 28 02:58:41 1979\n"));
     CHECK(_ctime64_s(ab, sizeof ab, &y2100) == 0 && strlen(ab) == 25 && ab[24] == '\n');
@@ -765,7 +767,7 @@ static void test_env(void)
     CHECK(ms_putenv("tt587_cat=") == 0);                        /* deleting what is not there */
     CHECK(ms_putenv("=") == -1 && ms_putenv("=dog") == -1 && ms_putenv("nodog") == -1);
     ip_calls = 0; errno = 0;
-    CHECK(ms_putenv(NULL) == -1 && ms_wputenv(NULL) == -1 && ip_calls == 2 && errno == EINVAL);   /* bug: strchr(NULL) */
+    CHECK(ms_putenv(NULL) == -1 && ms_wputenv(NULL) == -1 && ip_calls == 0 && errno == EINVAL);   /* (sweep324 p3._putenv NULL, p3._wputenv NULL) */   /* bug: strchr(NULL) */
     unsigned n = env_count(*penv);
     CHECK(ms_putenv("tt587_cat=mew") == 0 && *initenv != *penv);   /* the first change copies the table */
     CHECK(env_count(*initenv) <= n);                          /* and leaves the initial one alone */
@@ -787,7 +789,7 @@ static void test_env(void)
     buf[0] = 'x';
     CHECK(ms_getenv_s(&len, buf, 3, "tt587_dog") == ERANGE && len == 5 && !buf[0]);
     CHECK(ms_getenv_s(&len, NULL, 0, "tt587_dog") == 0 && len == 5);
-    CHECK(ms_getenv_s(NULL, buf, sizeof buf, "tt587_dog") == EINVAL && ms_getenv_s(&len, NULL, 4, "tt587_dog") == EINVAL && ms_getenv_s(&len, buf, 0, "tt587_dog") == EINVAL && ip_calls == 3);
+    CHECK(ms_getenv_s(NULL, buf, sizeof buf, "tt587_dog") == EINVAL && ms_getenv_s(&len, NULL, 4, "tt587_dog") == EINVAL && ms_getenv_s(&len, buf, 0, "tt587_dog") == EINVAL && ip_calls == 0);   /* (sweep324 p3.getenv_s NULLlen, NULL,5; sweep368 none.msvcrt.getenv_s(&r,b,0,PATH): 22 errno=22 handler=0) */
     len = 7; wbuf[0] = 'x';
     CHECK(ms_wgetenv_s(&len, wbuf, 8, NULL) == 0 && len == 0 && !wbuf[0]);
     CHECK(ms_wgetenv_s(&len, wbuf, 8, L"tt587_dog") == 0 && len == 5 && !wcscmp(wbuf, L"bark"));
@@ -799,7 +801,7 @@ static void test_env(void)
     CHECK(ms_dupenv_s(&dup, &len, NULL) == EINVAL && ms_dupenv_s(NULL, &len, "x") == EINVAL && ip_calls == 2);
     CHECK(ms_putenv_s("tt587_dog", "") == 0 && ms_getenv("tt587_dog") == NULL);
     ip_calls = 0;
-    CHECK(ms_putenv_s(NULL, "x") == EINVAL && ms_putenv_s("x", NULL) == EINVAL && ms_wputenv_s(NULL, L"x") == EINVAL && ms_wputenv_s(L"x", NULL) == EINVAL && ip_calls == 4);
+    CHECK(ms_putenv_s(NULL, "x") == EINVAL && ms_putenv_s("x", NULL) == EINVAL && ms_wputenv_s(NULL, L"x") == EINVAL && ms_wputenv_s(L"x", NULL) == EINVAL && ip_calls == 0);   /* (sweep324 p3._putenv_s, p3._wputenv_s NULLn, NULLv) */
 
     /* the wide table: what the ANSI code page cannot hold survives, both tables follow a change */
     CHECK(ms_wputenv(L"tt587_\x263a=\x03b2") == 0 && *pwenv != NULL);
@@ -855,7 +857,9 @@ static void test_strftime_ranges(void)
         struct tm t = { 5, 4, 3, 2, 0, 103, 4, 1, 0 };
         ((int *)&t)[bad[i].field] = bad[i].bad;
         ip_calls = 0; errno = 0; b[0] = 'x';
-        if (!(u(b, sizeof b, bad[i].f, &t) == 0 && ip_calls == 1 && errno == EINVAL && !b[0])) { printf("FAIL strftime range %s field %d: \"%s\" calls %d\n", bad[i].f, bad[i].field, b, ip_calls); fails++; }
+        /* 2 calls for the letters of sweep396 time.handler.ucrtbase.strftime.%a.wday=-1 and so on (each value above has its row): errno=22 handler=2 */
+        int want = strchr("aAbBdHIjmMSwUyYp", bad[i].f[1]) ? 2 : 1;
+        if (!(u(b, sizeof b, bad[i].f, &t) == 0 && ip_calls == want && errno == EINVAL && !b[0])) { printf("FAIL strftime range %s field %d: \"%s\" calls %d\n", bad[i].f, bad[i].field, b, ip_calls); fails++; }
     }
     struct tm t = { 5, 4, 14, 2, 0, 103, 4, 1, 0 };   /* Thu 2003-01-02 14:04:05 */
     CHECK(u(b, sizeof b, "%c", &t) && !strcmp(b, "Thu Jan  2 14:04:05 2003"));
@@ -864,16 +868,18 @@ static void test_strftime_ranges(void)
     t.tm_sec = 60;
     CHECK(u(b, sizeof b, "%S", &t) == 2 && !strcmp(b, "60"));          /* the UCRT knows the leap second */
     ip_calls = 0;
-    CHECK(ms(b, sizeof b, "%S", &t) == 0 && ip_calls == 1);             /* msvcrt.dll does not */
+    CHECK(ms(b, sizeof b, "%S", &t) == 0 && ip_calls == 0);             /* msvcrt.dll does not (sweep368 none.msvcrt.strftime(%S,tm_sec=60): 0 '' errno=22 handler=0) */
     /* every conversion needs the struct (bug: %%, %n and %t read through NULL); without one it is not looked at */
     static const char *const no_tm[] = { "%%", "%n", "%t", "%Y" };
     for (unsigned i = 0; i < 4; i++) {
         ip_calls = 0; errno = 0; b[0] = 'x';
         CHECK(u(b, sizeof b, no_tm[i], NULL) == 0 && ip_calls == 1 && errno == EINVAL && !b[0]);
         ip_calls = 0; b[0] = 'x';
-        CHECK(ms(b, sizeof b, no_tm[i], NULL) == 0 && ip_calls == 1 && !b[0]);
+        CHECK(ms(b, sizeof b, no_tm[i], NULL) == 0 && ip_calls == 0 && !b[0]);   /* (sweep368 none.msvcrt.strftime(b,10,%Y,NULL): 0 errno=22 handler=0) */
     }
-    CHECK(u(b, sizeof b, "copy", NULL) == 4 && !strcmp(b, "copy"));
+    ip_calls = 0; errno = 0; b[0] = 'x';
+    CHECK(u(b, sizeof b, "copy", NULL) == 0 && !b[0] && ip_calls == 1 && errno == EINVAL);   /* (sweep368 handler.ucrtbase.strftime(b,10,text,NULL): 0 [006200] errno=22 handler=1) */
+    CHECK(ms(b, sizeof b, "copy", NULL) == 4 && !strcmp(b, "copy"));                         /* (sweep368 none.msvcrt.strftime(b,10,text,NULL): 2 [787900] errno=77) */
     ip_calls = 0; errno = 0;
     CHECK(u(NULL, 4, "%Y", &t) == 0 && u(b, 0, "%Y", &t) == 0 && u(b, 4, NULL, &t) == 0 && ip_calls == 3 && errno == EINVAL);
     ip_calls = 0; errno = 0;
@@ -883,9 +889,9 @@ static void test_strftime_ranges(void)
     {   /* hostile fields */
         struct tm w = { 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff };
         static const char *const all[] = { "%Y", "%y", "%C", "%V", "%G", "%g", "%U", "%W", "%c", "%x", "%X", "%D", "%F", "%T", "%R", "%r", "%h", "%e", "%m", "%j" };
-        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == 1); }
+        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == (strchr("YyUWmj", all[i][1]) ? 2 : 1)); }   /* 2: sweep396 time.handler.ucrtbase.strftime.%Y.year=2147483647 and -2147483648, %y, %U, %W, %m, %j: errno=22 handler=2 */
         for (int *p = (int *)&w; p < (int *)&w + 9; p++) *p = (int)0x80000000;
-        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == 1); }
+        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == (strchr("YyUWmj", all[i][1]) ? 2 : 1)); }   /* 2: sweep396 time.handler.ucrtbase.strftime.%Y.year=2147483647 and -2147483648, %y, %U, %W, %m, %j: errno=22 handler=2 */
     }
     {   /* a result over 4 KB */
         static char fmt[6001], big[6001];
@@ -1005,19 +1011,21 @@ static void test_invalid_params(void)
     int (__cdecl *makepath_s)(char *, size_t, const char *, const char *, const char *, const char *) = (void *)crt("_makepath_s");
     void *old = set_handler(count_invalid);
     char b[32]; struct tm t; long long zero = 0, neg = -43201;
+    /* msvcrt.dll never calls ucrtbase.dll's handler: 0 calls where Windows was asked (sweep324 p3.*, sweep368), 1 as before where it was not */
+    #define REFUSED(call, ret, e) do { ip_calls = 0; errno = 0; CHECK((call) == (ret) && ip_calls == 0 && errno == (e)); } while (0)
     #define INVALID(call, ret, e) do { ip_calls = 0; errno = 0; CHECK((call) == (ret) && ip_calls == 1 && errno == (e)); } while (0)
     ip_calls = 0; errno = 7;
-    CHECK(get_errno(NULL) == EINVAL && ip_calls == 1 && errno == 7);   /* errno is kept */
+    CHECK(get_errno(NULL) == EINVAL && ip_calls == 0 && errno == 7);   /* errno is kept */
     INVALID(get_tz(NULL), EINVAL, EINVAL); INVALID(get_dl(NULL), EINVAL, EINVAL); INVALID(get_bias(NULL), EINVAL, EINVAL);
     size_t len;
     INVALID(get_name(NULL, b, sizeof b, 0), EINVAL, EINVAL); INVALID(get_name(&len, NULL, 4, 0), EINVAL, EINVAL); INVALID(get_name(&len, b, sizeof b, 2), EINVAL, EINVAL);
-    INVALID(strdate_s(NULL, 9), EINVAL, EINVAL); INVALID(strdate_s(b, 8), ERANGE, ERANGE);
-    INVALID(asctime_s_(NULL, 26, &t), EINVAL, EINVAL); INVALID(asctime_s_(b, 25, &t), ERANGE, ERANGE); INVALID(asctime_s_(b, 26, NULL), EINVAL, EINVAL);
-    INVALID(ctime_s_(NULL, 26, &zero), EINVAL, EINVAL); INVALID(ctime_s_(b, 26, NULL), EINVAL, EINVAL);
-    INVALID(lt_s(NULL, &zero), EINVAL, EINVAL); INVALID(lt_s(&t, NULL), EINVAL, EINVAL);
+    REFUSED(strdate_s(NULL, 9), EINVAL, EINVAL); REFUSED(strdate_s(b, 8), ERANGE, ERANGE);
+    REFUSED(asctime_s_(NULL, 26, &t), EINVAL, EINVAL); REFUSED(asctime_s_(b, 25, &t), EINVAL, EINVAL); REFUSED(asctime_s_(b, 26, NULL), EINVAL, EINVAL);
+    REFUSED(ctime_s_(NULL, 26, &zero), EINVAL, EINVAL); REFUSED(ctime_s_(b, 26, NULL), EINVAL, EINVAL);
+    REFUSED(lt_s(NULL, &zero), EINVAL, EINVAL); REFUSED(lt_s(&t, NULL), EINVAL, EINVAL);   /* (sweep368 none.msvcrt._localtime64_s(NULL,t0) and (&t,NULL): 22 errno=22 handler=0) */
     ip_calls = 0;
     CHECK(lt_s(&t, &neg) == EINVAL && t.tm_year == -1 && ip_calls == 0);   /* a time out of range is no invalid parameter */
-    INVALID(makepath_s(NULL, 9, "c", "x", "y", "z"), EINVAL, EINVAL); INVALID(makepath_s(b, 4, "c", "x", "y", "z"), ERANGE, ERANGE);
+    REFUSED(makepath_s(NULL, 9, "c", "x", "y", "z"), EINVAL, EINVAL); REFUSED(makepath_s(b, 4, "c", "x", "y", "z"), ERANGE, ERANGE);   /* (sweep368 none.msvcrt._makepath_s(b,3,C,x,y,z): 34 errno=34 handler=0) */
     char *(__cdecl *itoa_)(int, char *, int) = (void *)crt("_itoa");
     double (__cdecl *difft)(long long, long long) = (void *)crt("_difftime64");
     INVALID((intptr_t)itoa_(1, NULL, 10), 0, EINVAL);
