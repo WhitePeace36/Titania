@@ -210,6 +210,12 @@ recurring across new code:
        that is off costs nothing. Work it out behind the switch.
        Not seen: arguments that the compiler keeps over a call for the line behind it (test
        the switch first, src/util/traced.h), sums kept in a struct, a switch of its own.
+ 47. split-return-address:
+       A function that asks for its caller (`__builtin_return_address`, also through a macro)
+       and that GCC has split behind its early returns (symbol `name.part.N`, x86_64 or i386):
+       the split part takes Titania itself for the caller. Mark it `__attribute__((noipa))`,
+       or read the address in its first statement.
+       Not seen: tt::KernelCallback, which wants the return address of its own frame.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -902,6 +908,45 @@ def check_vk32_rep(obj_dir: str) -> Tuple[List[Finding], List[str]]:
     out = [Finding(check, path, 0, f"{f}:missing", f"`{f}` not found in `{path}` (renamed or inlined?)") for f in VK32_CONVERTERS if f not in found]
     out += [Finding(check, path, 0, f, f"`{f}` has {n} `rep movs`/`rep stos` (use vk32_copy/vk32_clear)") for f, n in sorted(found.items()) if n]
     return out, []
+
+
+# ---------------------------------------------------------------------------
+# Check 47: a function that asks for its caller is not split, both arches
+# ---------------------------------------------------------------------------
+
+_RA_FIRST_RE = re.compile(r"[^;]*\b(?:__builtin_return_address|TT_REG_CALL)\b[^;]*;")
+_RA_MACRO_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)((?:.*\\\n)*.*)", re.M)
+_PART_SYM_RE = re.compile(r"(\w+)(?:\(.*\)(?: const)?)? \[clone \.part\.\d+\]$", re.M)
+
+
+def check_split_return_address(obj_dir: str, files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    asks = {"__builtin_return_address"}
+    seen = 0
+    while seen != len(asks):   # (a macro of a macro)
+        seen = len(asks)
+        word = re.compile(r"\b(?:%s)\b" % "|".join(sorted(asks)))
+        for rel, _ in files:
+            if any(a in cache.raw(rel) for a in asks):   # (plain text first: the regex over all files took 4.6 s)
+                asks |= {m.group(1) for m in _RA_MACRO_RE.finditer(cache.stripped_no_strings(rel)) if word.search(m.group(2))}
+    nm = shutil.which("nm")
+    findings: List[Finding] = []
+    for rel, _ in files if nm else []:
+        if not rel.endswith(".cpp") or not any(a in cache.raw(rel) for a in asks):
+            continue
+        code = cache.stripped_no_strings(rel)
+        fns = [f for f in cache.functions(rel) if word.search(code, f.body_start, f.body_end)
+               and not _RA_FIRST_RE.match(code, f.body_start + 1)]
+        for d in (os.path.normpath(obj_dir), os.path.normpath(obj_dir) + "32"):
+            path = os.path.join(d, os.path.basename(rel)[:-4] + ".o")
+            if not fns or not os.path.isfile(path):
+                continue
+            syms = subprocess.run([nm, "-C", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", check=False).stdout
+            split = set(_PART_SYM_RE.findall(syms))
+            for f in fns:
+                if f.name.split("::")[-1] in split:
+                    findings.append(Finding("split-return-address", rel, f.start_line, f"{os.path.basename(d)}:{f.name}",
+                                            f"`{f.name}` asks for its caller and is split in `{path}`: mark it noipa"))
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -5134,6 +5179,7 @@ def run_audit(
         all_findings.extend(rep_findings)
         notes.extend(rep_notes)
         all_findings.extend(check_hot_clock_path(obj_dir))
+        all_findings.extend(check_split_return_address(obj_dir, files, cache))
 
     all_findings.extend(check_cond_monotonic(files, cache))
     all_findings.extend(check_hot_process_vm_probe(files, cache))
@@ -6503,6 +6549,21 @@ def run_self_test() -> int:
             expect(keys == ["vk32_conv_to_win:missing", "vk32_conv_in", "vk32_conv_out"], f"check 42 finds rep movs/stos in vk32_* and a missing converter (got: {keys})")
         else:
             print("  [SKIP] check 42 (as/objdump unavailable)")
+
+        # 3c. Check 47: a split function that asks for its caller behind an early return, not one that asks first or is not split
+        if as32 and shutil.which("nm"):
+            ra_root = os.path.join(tmp, "ra")
+            _write(ra_root, "src/syn_ra.cpp", "#define ASK(x) \\\n    note(x, __builtin_return_address(0))\n"
+                   "static int tt_Late(int a)\n{\n    if (a) return 1;\n    return use(__builtin_return_address(0));\n}\n"
+                   "static int tt_Macro(int a)\n{\n    if (a) return 1;\n    ASK(a);\n    return 0;\n}\n"
+                   "static int tt_First(int a)\n{\n    const void *ra = __builtin_return_address(0);\n    if (a) return 1;\n    return use(ra);\n}\n"
+                   "static int tt_Whole(int a)\n{\n    if (a) return 1;\n    return use(__builtin_return_address(0));\n}\n")
+            _write(ra_root, "syn_ra.s", "_ZL7tt_Latei.part.0:\n_ZL8tt_Macroi.part.0:\n_ZL8tt_Firsti.part.0:\n_ZL8tt_Wholei:\n ret\n")
+            os.makedirs(os.path.join(ra_root, "obj32"), exist_ok=True)
+            subprocess.run([as32, "--32", os.path.join(ra_root, "syn_ra.s"), "-o", os.path.join(ra_root, "obj32", "syn_ra.o")], check=False)
+            ra_files = collect_source_files(ra_root)
+            keys = [f.key for f in check_split_return_address(os.path.join(ra_root, "obj"), ra_files, CodeCache(ra_files))]
+            expect(keys == ["obj32:tt_Late", "obj32:tt_Macro"], f"check 47 finds split functions that ask for their caller late (got: {keys})")
 
         # 4. Regression tests for Wave 665 tool fixes (#2, #7, #8, #9, #10, #11)
         reg_root = os.path.join(tmp, "reg665")

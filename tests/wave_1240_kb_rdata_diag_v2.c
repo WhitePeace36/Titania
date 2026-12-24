@@ -363,6 +363,10 @@ static void run_diag_mode(void)
     HKEY hk = NULL;
     if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wave1240NoSuchKey", 0, KEY_READ, &hk) == ERROR_SUCCESS && hk)
         RegCloseKey(hk);
+    /* 1c. Failing RegQueryValueExW/A too (bug: their caller was taken for Titania and nothing recorded) */
+    DWORD vt, vn = 0;
+    RegQueryValueExW(HKEY_CURRENT_USER, L"Wave1240NoValueW", NULL, &vt, NULL, &vn);
+    RegQueryValueExA(HKEY_CURRENT_USER, "Wave1240NoValueA", NULL, &vt, NULL, &vn);
 
     /* 2. VirtualProtect RW -> RWX on heap/private buffer with recognizable 0x200-byte payload */
     BYTE *vbuf = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

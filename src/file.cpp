@@ -1259,16 +1259,16 @@ static bool is_dos_device_wpath(const WCHAR *w)
     free(u);
     return is_dev;
 }
-static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, const WCHAR *wpath, DWORD acc, DWORD share, void *sa, DWORD disp, DWORD flags, bool strict_trunc)
+static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, const WCHAR *wpath, DWORD acc, DWORD share, void *sa, DWORD disp, DWORD flags)
 {
     if (is_dos_device_wpath(wpath)) {
         char *p = tt_w2u(wpath, -1);
-        HANDLE h = create_file_sa(p, acc, share, sa, disp, flags, strict_trunc);
+        HANDLE h = create_file_sa(p, acc, share, sa, disp, flags);
         free(p);
         return h;
     }
-    if (disp == TRUNCATE_EXISTING && strict_trunc && !(acc & (GENERIC_WRITE | GENERIC_ALL | 2u /* FILE_WRITE_DATA */))) {
-        set_file_win_err(ERROR_ACCESS_DENIED);
+    if (disp == TRUNCATE_EXISTING && !(acc & GENERIC_WRITE)) {   /* as in create_file_impl */
+        set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
         return INVALID_HANDLE_VALUE;
     }
     struct oa_t { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
@@ -1282,7 +1282,7 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
     auto fus = (fus_t)tt_cached_builtin(&s_fus, "ntdll", "RtlFreeUnicodeString");
     if (!d2n || !fus) {
         char *p = tt_w2u(wpath, -1);
-        HANDLE h = create_file_sa(p, acc, share, sa, disp, flags, strict_trunc);
+        HANDLE h = create_file_sa(p, acc, share, sa, disp, flags);
         free(p);
         return h;
     }
@@ -1490,7 +1490,7 @@ static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD 
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile")) {
         WCHAR *w = tt_a2w(n, -1, tt_file_cp());
-        HANDLE h = w ? create_file_via_nt(fn, w, a, s, sa, d, f, true) : INVALID_HANDLE_VALUE;
+        HANDLE h = w ? create_file_via_nt(fn, w, a, s, sa, d, f) : INVALID_HANDLE_VALUE;
         free(w);
         return h;
     }
@@ -1612,15 +1612,14 @@ void tt_diag_dump_open_files(const char *reason)
         }
     }
 }
-static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)
+static WINAPI __attribute__((noipa)) HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)   /* noipa: split in two by GCC every call runs both prologues */
 {
     (void)t;
     if (d < 1 || d > 5) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
     if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    bool strict_trunc = (d == TRUNCATE_EXISTING) ? !tt_code_is_titania(tt_ntb_caller(__builtin_return_address(0))) : true;
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile")) {
-        HANDLE h = create_file_via_nt(fn, n, a, s, sa, d, f, strict_trunc);
+        HANDLE h = create_file_via_nt(fn, n, a, s, sa, d, f);
         if (__builtin_expect(tt_debug, 0)) {
             DWORD saved = tt_get_last_error();
             char *p = tt_w2u(n, -1);
@@ -1635,7 +1634,7 @@ static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD
     char ubuf[512];
     char *heap = nullptr;
     const char *p = (tt_utf16_to_utf8(n, -1, ubuf, (int)sizeof ubuf) > 0) ? ubuf : (heap = tt_w2u(n, -1));
-    HANDLE h = create_file_sa(p, a, s, sa, d, f, strict_trunc);
+    HANDLE h = create_file_sa(p, a, s, sa, d, f);
     if (__builtin_expect(tt_debug && p, 0)) {
         DWORD saved = tt_get_last_error();
         tt_diag_note_activity(h != INVALID_HANDLE_VALUE ? "open" : "open-err", p, a, d, h != INVALID_HANDLE_VALUE ? 0u : (uint32_t)saved);
@@ -1656,7 +1655,7 @@ static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATE
     DWORD eff_flags = ep ? ((ep->dwFileFlags & 0xFFF00000u) | (ep->dwFileAttributes & 0x00007FFFu) | (ep->dwSecurityQosFlags & 0x000F0000u)) : 0;
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile"))
-        return create_file_via_nt(fn, n, a, s, ep ? ep->lpSecurityAttributes : NULL, d, eff_flags, true);
+        return create_file_via_nt(fn, n, a, s, ep ? ep->lpSecurityAttributes : NULL, d, eff_flags);
     char *p = tt_w2u(n, -1);
     HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, eff_flags);
     free(p);

@@ -53,7 +53,7 @@ static bool hooked_builtin_drop(tt_module *m)
     return false;
 }
 static void builtin_release_deps(tt_module *m);
-static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
+static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
 {
     load_init_status = 0;
     if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
