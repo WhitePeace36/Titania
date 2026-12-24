@@ -24,6 +24,7 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/time64.h"
+#include "util/win_id.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -371,7 +372,7 @@ bool start_action(Inst *in)
         fn<BOOL (WINAPI *)(HANDLE, DWORD)>("kernel32", "SetPriorityClass")(pi.process, classes[prio > 10 ? 7 : prio]);
         fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "ResumeThread")(pi.thread);
         close_handle(pi.thread);
-        in->proc = pi.process; in->pid = pi.pid;
+        in->proc = pi.process; in->pid = tt_linux_id(pi.pid);
         TT_TRACE("task %s: action %zu is pid %u: %s\n", in->path.c_str(), in->action + 1, pi.pid, line.c_str());
         record(in);
         return true;
@@ -1359,7 +1360,7 @@ WINAPI void rpc_SchRpcGetInstanceInfo(RPC_MESSAGE_ *msg)
         w.unique_wstring(&inst.action);
         w.unique_wstring(&empty);
         w.u32(1); w.u32(w.new_ref()); w.u32(1); w.guid(want);
-        w.u32(inst.pid);
+        w.u32(tt_win_id(inst.pid));
         w.u32((uint32_t)S_OK);
     }
     rpc_send_reply(msg, w);

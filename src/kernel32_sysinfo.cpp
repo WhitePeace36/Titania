@@ -4,6 +4,7 @@
 #include "util/clock_sync.h"
 #include "util/endian.h"
 #include "util/secureboot.h"
+#include "util/win_id.h"
 #include "nt_hook_call.h"
 #include "thread_times.h"
 #include <limits.h>
@@ -926,7 +927,7 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_io_via_nt(fn, h, io);
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
     static gpi_t gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
-    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? tt_self_pid() : gpi(h);
+    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? tt_self_pid() : (DWORD)tt_linux_id(gpi(h));
     if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!io) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);

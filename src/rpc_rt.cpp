@@ -25,6 +25,7 @@
 #include "util/url_pct.h"
 #include "util/flock_ns.h"
 #include "util/sd_tail.h"
+#include "util/win_id.h"
 #include "ntdll_alpc_internal.h"
 #include "orpc.h"
 #include "rpc_server_flag.h"
@@ -1686,7 +1687,7 @@ static WINAPI LONG tt_I_RpcBindingInqLocalClientPID(void *h, ULONG *pid)
     ServerCall *c = call_of(h, ref);
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     if (lower(c->binding.protseq) != "ncalrpc") return RPC_S_INVALID_BINDING;
-    *pid = c->client_pid;
+    *pid = tt_win_id(c->client_pid);
     return 0;
 }
 /* this user's account name, DOMAIN\user: every client's (one user) and the server's principal */

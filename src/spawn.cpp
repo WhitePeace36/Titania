@@ -36,6 +36,7 @@
 #include "thread_times.h"
 #include "util/sa_copy.h"
 #include "util/share_hold.h"
+#include "util/win_id.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 bool tt_proc_ours(void);   /* hbroker.cpp */
 #include <errno.h>
@@ -2689,8 +2690,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     }
     pi->hProcess = hproc;
     pi->hThread = hthr;
-    pi->dwProcessId = (DWORD)pid;
-    pi->dwThreadId = t->u.thread.tid;
+    pi->dwProcessId = tt_win_id(pid);
+    pi->dwThreadId = tt_win_id(t->u.thread.tid);
     if (proc_out) *proc_out = std::move(o_hold);
     if (thr_out) *thr_out = std::move(t_hold);
     return 0;
@@ -3771,8 +3772,8 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
     if (!scope) {
         if (fd >= 0) close(fd);
         if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max);   /* it has ended, its object is still there */
-        /* Windows PID 4 is the System kernel process: non-privileged opens fail with STATUS_ACCESS_DENIED */
-        tt_set_last_nt_error(pid == 4 ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
+        /* System, a kernel process: non-privileged opens fail with STATUS_ACCESS_DENIED */
+        tt_set_last_nt_error((pid_t)pid == TT_SYSTEM_ID ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
         return NULL;
     }
     tt_object *o = process_object((pid_t)pid);
@@ -3829,7 +3830,7 @@ std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> 
 uint32_t job_serial;           /* under job_lock */
 pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 enum { JOB_MSG_ACTIVE_PROCESS_LIMIT = 3, JOB_MSG_ACTIVE_PROCESS_ZERO = 4, JOB_MSG_NEW_PROCESS = 6, JOB_MSG_EXIT_PROCESS = 7, JOB_MSG_ABNORMAL_EXIT_PROCESS = 8 };
-void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->port, j->key, (void *)pid, 0, msg); }
+void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->port, j->key, (void *)(ULONG_PTR)tt_win_id((uint32_t)pid), 0, msg); }
 extern "C" {
 void tt_job_iorate_destroy(const void *job_data);
 void tt_win32u_job_destroyed(const void *job_data);
@@ -4878,8 +4879,8 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
         pc = j->priority_class; sc = j->sched_class; ws[0] = j->ws[0]; ws[1] = j->ws[1]; cpu[0] = j->cpu_flags; cpu[1] = j->cpu_rate; mem[0] = j->proc_mem; mem[1] = j->job_mem;
         pt = j->proc_time; jt = j->job_time;
         if (cls == 3) {
-            if (j->has_self) pids.push_back((ULONG_PTR)getpid());
-            for (tt_object *o : j->procs) pids.push_back((ULONG_PTR)o->u.process.pid);
+            if (j->has_self) pids.push_back(tt_win_id(getpid()));
+            for (tt_object *o : j->procs) pids.push_back(tt_win_id(o->u.process.pid));
         }
     }
     NTSTATUS st;
@@ -6247,7 +6248,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         }
     }
 
-    uint64_t peb = tt_spawn_peb(pi.hProcess, pi.dwProcessId);
+    uint64_t peb = tt_spawn_peb(pi.hProcess, tt_linux_id(pi.dwProcessId));
     memset(&ci, 0, sizeof ci);
     ci.Size = sizeof(PS_CREATE_INFO_);
     ci.State = PsCreateSuccess;

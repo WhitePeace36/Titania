@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <vector>
 #include "util/lru_map.h"
+#include "util/win_id.h"
 
 extern uint64_t tt_cursoricon_gen(HCURSOR c); /* src/cursoricon.cpp */
 
@@ -414,7 +415,7 @@ static uint64_t find_live_thread_serial(DWORD tid)
     uint64_t ser = 0;
     tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
-        if ((DWORD)t->tid == tid && !t->finished) {
+        if (t->tid == tt_linux_id(tid) && !t->finished) {
             ser = t->serial;
             break;
         }

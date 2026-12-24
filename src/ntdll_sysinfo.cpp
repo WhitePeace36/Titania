@@ -33,6 +33,7 @@
 #include "util/pe_view.h"
 #include "util/proc_numbers.h"
 #include "util/secureboot.h"
+#include "util/win_id.h"
 extern int tt_process_is_32bit(HANDLE h);
 extern bool tt_privilege_enabled(DWORD luid);
 #include <cpuid.h>
@@ -373,7 +374,7 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     PII pi;
     memcpy(&pi, buf, sizeof pi);
     if (pi.ImageName.Length != 0) return ST_INVALID_PARAMETER;
-    DWORD pid = (DWORD)(ULONG_PTR)pi.ProcessId;
+    DWORD pid = tt_linux_id((DWORD)(ULONG_PTR)pi.ProcessId);
     if (tt_system_process(pid)) {   /* System has no image file: success, empty name, MaximumLength/Buffer preserved */
         if (ret) memcpy(ret, &sz, sizeof sz);
         return ST_SUCCESS;

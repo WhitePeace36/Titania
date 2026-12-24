@@ -25,6 +25,7 @@
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/service_profile.h"
+#include "util/win_id.h"
 #include <initializer_list>
 #include <algorithm>
 #include <unistd.h>
@@ -735,7 +736,7 @@ OleTls *ole_tls(bool make)
 {
     OleTls *o = TEB_FIELD(OleTls *, TEB_ReservedForOle);
     if (!o && make && (o = (OleTls *)tt_heap_alloc(sizeof *o, true))) {
-        o->apartment_id = (DWORD)syscall(SYS_gettid);
+        o->apartment_id = tt_win_id((uint32_t)syscall(SYS_gettid));
         TEB_FIELD(OleTls *, TEB_ReservedForOle) = o;
     }
     return o;
@@ -1700,7 +1701,7 @@ HRESULT WINAPI CallingProcess::OpenCallerProcessHandle(DWORD access, HANDLE *out
     if (!out) return E_POINTER;
     *out = nullptr;
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
-    HANDLE h = ((op_t)tt_builtin_lookup("kernel32", "OpenProcess"))(access, FALSE, outer->pid);
+    HANDLE h = ((op_t)tt_builtin_lookup("kernel32", "OpenProcess"))(access, FALSE, tt_win_id(outer->pid));
     if (!h) {
         DWORD e = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))();
         return (HRESULT)(0x80070000u | (e & 0xFFFF));
@@ -2740,14 +2741,15 @@ static __attribute__((noinline, cold)) void trace_open_fail(DWORD pid, DWORD a)
     bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned n[64];
     if (tt_trace_budget(&n[tt_get_last_error() % 64], "OpenProcess failures"))
-        TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(), (int)tt_process_scope(pid));
+        TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(), (int)tt_process_scope(tt_linux_id(pid)));
 }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
-    auto fail = [&]() -> HANDLE {
-        if (tt_debug >= 2) trace_open_fail(pid, a);
+    auto fail = [a, asked = pid]() -> HANDLE {
+        if (tt_debug >= 2) trace_open_fail(asked, a);
         return NULL;
     };
+    pid = tt_linux_id(pid);
     extern bool tt_privilege_enabled(DWORD luid);
     if ((a & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
@@ -2796,9 +2798,10 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 /* (bug, topic 581: any number was a process of session 1; Windows: ERROR_INVALID_PARAMETER for no process's id) */
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s)
 {
+    const pid_t id = tt_linux_id(pid);
     /* (System, pid 4, listed: its open is denied, spawn.cpp, so Windows' NtOpenProcess in here fails the same way) */
-    if (!s || !tt_process_scope(pid)) { tt_set_last_error(s && pid == 4 ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return FALSE; }
-    *s = tt_process_session(pid);
+    if (!s || !tt_process_scope(id)) { tt_set_last_error(s && id == TT_SYSTEM_ID ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return FALSE; }
+    *s = tt_process_session(id);
     return TRUE;
 }
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { if (!luid) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }

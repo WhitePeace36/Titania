@@ -17,6 +17,7 @@
 #include "util/exit_code.h"
 #include "util/filetime.h"
 #include "util/runtime_exe.h"
+#include "util/win_id.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -576,17 +577,15 @@ tt_scope tt_process_scope(DWORD pid)
     if (pid == tt_self_pid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
     return host_process(pid, nullptr) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
 }
-/* Windows' two kernel processes, which every enumeration lists first: Idle (pid 0) and System (pid 4). No host process
- * is behind them: nothing reads a /proc of theirs, nothing opens them (OpenProcess: 0 ERROR_INVALID_PARAMETER, 4
+/* Windows' two kernel processes, which every enumeration lists first: Idle (0) and System (TT_SYSTEM_ID, a program's 4). No host process
+ * is behind them: nothing reads a /proc of theirs, nothing opens them (OpenProcess: 0 ERROR_INVALID_PARAMETER, System
  * ERROR_ACCESS_DENIED as for a standard user, spawn.cpp). Each has a thread per CPU: Idle's have id 0, as on Windows;
- * System's ids lie above Linux's PID_MAX_LIMIT, so no host or Titania thread ever has one. System is left out while
- * a process of ours has pid 4 (the small pids of a pid namespace): no id is listed twice. */
-constexpr DWORD SYSTEM_PID = 4, SYSTEM_TID_BASE = 0x400000;   /* PID_MAX_LIMIT (64-bit kernels) */
-static bool system_listed(void) { return tt_process_scope(SYSTEM_PID) == TT_SCOPE_NONE; }
-bool tt_system_process(DWORD pid) { return pid == SYSTEM_PID && system_listed(); }
+ * System's ids lie above Linux's PID_MAX_LIMIT, so no host or Titania thread ever has one. */
+constexpr DWORD SYSTEM_PID = TT_SYSTEM_ID, SYSTEM_TID_BASE = 0x400000;   /* PID_MAX_LIMIT (64-bit kernels) */
+bool tt_system_process(DWORD pid) { return pid == SYSTEM_PID; }
 static bool system_tid(DWORD tid)
 {
-    return tid > SYSTEM_TID_BASE && !(tid & 3) && tid <= SYSTEM_TID_BASE + 4u * (DWORD)tt_ncpus() && system_listed();
+    return tid > SYSTEM_TID_BASE && !(tid & 3) && tid <= SYSTEM_TID_BASE + 4u * (DWORD)tt_ncpus();
 }
 static void add_kernel_processes(std::vector<tt_procinfo> &r)
 {
@@ -594,9 +593,8 @@ static void add_kernel_processes(std::vector<tt_procinfo> &r)
     idle.session = sys.session = 0;
     idle.kernel = sys.kernel = true;
     sys.create_time = host_boot_ft();   /* (Idle's: 0, as on Windows) */
-    bool with_system = system_listed();
-    r.insert(r.begin(), with_system ? 2 : 1, idle);
-    if (with_system) r[1] = std::move(sys);
+    r.insert(r.begin(), 2, idle);
+    r[1] = std::move(sys);
 }
 /* the process a thread id belongs to (its Tgid), 0: none */
 static pid_t thread_group(DWORD tid)
@@ -672,9 +670,8 @@ std::vector<DWORD> tt_visible_pids(void)
         for (DWORD p : r) listed = listed || p == pid;
         if (!listed && host_process(pid, nullptr)) r.push_back(pid);
     }
-    bool with_system = system_listed();   /* Idle and System first, as add_kernel_processes */
-    r.insert(r.begin(), with_system ? 2 : 1, 0);
-    if (with_system) r[1] = SYSTEM_PID;
+    r.insert(r.begin(), 2, 0);   /* Idle and System first, as add_kernel_processes */
+    r[1] = SYSTEM_PID;
     return r;
 }
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)

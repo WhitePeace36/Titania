@@ -17,6 +17,7 @@
 #include "util/file_times.h"
 #include "util/filetime.h"
 #include "crt_locale.h"
+#include "util/win_id.h"
 #include "util/unwind_lock.h"
 #include <errno.h>
 #include <limits.h>
@@ -2160,7 +2161,7 @@ bool exit_lock_cs(uint64_t deadline, cs_t *cs)
 {
     return exit_lock(deadline, [cs](pid_t *owner) {
         if (KCALL(TryEnterCriticalSection, cs)) return true;
-        *owner = (pid_t)(uintptr_t)__atomic_load_n(&cs->owner, __ATOMIC_RELAXED);
+        *owner = tt_linux_id((uint32_t)(uintptr_t)__atomic_load_n(&cs->owner, __ATOMIC_RELAXED));
         return false;
     });
 }

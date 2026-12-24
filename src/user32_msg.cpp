@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/k32_alloc.h"
+#include "util/win_id.h"
 #include <list>
 #include <new>
 #include <unordered_map>
@@ -250,7 +251,7 @@ static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
     auto open = (HANDLE (WINAPI *)(DWORD, BOOL, DWORD))tt_builtin_lookup("kernel32", "OpenProcess");
     auto terminate = (BOOL (WINAPI *)(HANDLE, UINT))tt_builtin_lookup("kernel32", "TerminateProcess");
     auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
-    HANDLE p = open(1 /* PROCESS_TERMINATE */, FALSE, (DWORD)pid);
+    HANDLE p = open(1 /* PROCESS_TERMINATE */, FALSE, tt_win_id(pid));
     if (!p) return FALSE;
     /* asked again with the process open: the id may have been reused since the window's owner was read */
     BOOL ok = tt_xwin_owner(h, NULL) != pid || terminate(p, 1);
@@ -549,9 +550,9 @@ static WINAPI TT_NOSP BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, L
 {
     if (__builtin_expect(post_refused(m, wp, lp), 0)) return refuse_message(m);
     tt_thread *me = tt_current();
-    if (__builtin_expect(me != NULL && (DWORD)me->tid == tid, 1))
+    if (__builtin_expect(me != NULL && me->tid == tt_linux_id(tid), 1))
         return queue_post_fast_ms(me, NULL, m, wp, lp);
-    return post_thread_message_slow(tid, m, wp, lp);
+    return post_thread_message_slow(tt_linux_id(tid), m, wp, lp);
 }
 WINAPI void tt_user32::tt_PostQuitMessage(int code)
 {

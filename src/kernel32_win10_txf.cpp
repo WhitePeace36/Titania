@@ -22,6 +22,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/win_id.h"
 #include "codepage.h"
 
 #include <algorithm>
@@ -136,7 +137,7 @@ static bool resolve_thread_tid(HANDLE h, DWORD req_access, DWORD *tid_out, DWORD
         *err_out = ERR_INVALID_HANDLE;
         return false;
     }
-    *tid_out = tid;
+    *tid_out = tt_win_id(tid);
     return true;
 }
 

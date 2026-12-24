@@ -63,6 +63,7 @@ extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.
 #include <unordered_map>
 #include <vector>
 #include "util/fnv1a.h"
+#include "util/win_id.h"
 #include "frame_trace.h"
 
 extern bool tt_async_accept(HANDLE h, tt_object *o, void *ov, int listen_fd);
@@ -4828,8 +4829,14 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
     }
     return TRUE;
 }
-static WINAPI BOOL tt_GetNamedPipeClientProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, true); }
-static WINAPI BOOL tt_GetNamedPipeServerProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, false); }
+static BOOL client_server_pid(HANDLE h, ULONG *pid, bool client)
+{
+    if (!pipe_pid(h, pid, client)) return FALSE;
+    *pid = tt_win_id(*pid);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNamedPipeClientProcessId(HANDLE h, ULONG *pid) { return client_server_pid(h, pid, true); }
+static WINAPI BOOL tt_GetNamedPipeServerProcessId(HANDLE h, ULONG *pid) { return client_server_pid(h, pid, false); }
 static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id)
 {
     if (id && !tt_mem_writable(id, sizeof *id)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -5872,7 +5879,7 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         if (outl < sizeof(ULONG_PTR)) return (NTSTATUS)0xC0000023;
         ULONG pid = 0;
         if (!pipe_pid(h, &pid, true)) return fail();
-        *(ULONG_PTR *)out = pid; *info = sizeof(ULONG_PTR);
+        *(ULONG_PTR *)out = tt_win_id(pid); *info = sizeof(ULONG_PTR);
         return 0;
     }
     case 0x110030:   /* FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE */

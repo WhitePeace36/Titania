@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
+#include "util/win_id.h"
 #include "nt_internal.h"
 #include "stack_room.h"
 #include "nls.h"
@@ -2084,8 +2085,8 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     std::vector<HANDLE> copy(tids, tids + count);
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
-        for (ULONG i = 0; i < count; i++) {
-            pid_t want = (pid_t)(ULONG_PTR)copy[i];
+        for (HANDLE tid : copy) {
+            pid_t want = tt_linux_id((DWORD)(ULONG_PTR)tid);
             bool found = false;
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->tid == want && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { found = true; break; }

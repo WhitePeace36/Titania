@@ -28,6 +28,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/win_id.h"
 #include "com.h"
 #include "mmcss.h"
 #include "acm.h"
@@ -1905,7 +1906,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     if (!t) { play(p); return TRUE; }
     {   /* ExitProcess may end it before it gets to run */
         tt::ScopedLock l(ps_lock);
-        if (ps_current == p && p->tid == me) p->tid = (pid_t)tid;
+        if (ps_current == p && p->tid == me) p->tid = tt_linux_id(tid);
     }
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
     return TRUE;

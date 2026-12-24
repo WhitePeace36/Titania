@@ -13,6 +13,7 @@
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
 #include "user32_internal.h"
 #include "util/rwlock.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include <deque>
 #include <optional>
@@ -355,6 +356,7 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     if (id == 0 /* WH_JOURNALRECORD */ || id == 1 /* WH_JOURNALPLAYBACK */) return hook_fail(ERROR_ACCESS_DENIED);   /* only for UI Access programs */
     if (!fn) return hook_fail(1427 /* ERROR_INVALID_FILTER_PROC */);
     bool global_only = is_ll(id) || id == WH_SYSMSGFILTER_;
+    tid = tt_linux_id(tid);
     tt_thread *target = NULL;
     if (tid && !(target = thread_by_id(tid, !global_only))) return hook_fail(tt_thread_foreign(tid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
     if (tid && global_only) return hook_fail(1429 /* ERROR_GLOBAL_ONLY_HOOK */);

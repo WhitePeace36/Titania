@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "util/sd_tail.h"
 #include "util/io_threads.h"
+#include "util/win_id.h"
 #include "nt_due.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -323,7 +324,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_c
             out.bi.InfiniteWaitGoal = wf->infinite_wait_goal;
             out.bi.StartRoutine = wf->start_routine;
             out.bi.StartParameter = wf->start_parameter;
-            out.bi.ProcessId = (HANDLE)(uintptr_t)wf->process_id;
+            out.bi.ProcessId = (HANDLE)(uintptr_t)tt_win_id(wf->process_id);
             out.bi.StackReserve = wf->stack_reserve;
             out.bi.StackCommit = wf->stack_commit;
             out.bi.LastThreadCreationStatus = wf->last_thread_creation_status;

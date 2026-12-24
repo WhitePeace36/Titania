@@ -56,6 +56,7 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include <string>
 #include <strings.h>
 #include "util/random.h"
+#include "util/win_id.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -4218,7 +4219,7 @@ static WINAPI void tt_UninitializeCriticalSection(void *cs)
 static std::atomic<DWORD> g_service_proc_type{0};
 static WINAPI DWORD tt_RegisterServiceProcess(DWORD pid, DWORD type)
 {
-    if (pid && pid != (DWORD)getpid()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (pid && tt_linux_id(pid) != getpid()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     g_service_proc_type.store(type, std::memory_order_relaxed);
     return 1;
 }

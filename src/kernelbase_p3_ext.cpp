@@ -20,6 +20,7 @@
 #include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/win_id.h"
 #include "codepage.h"
 #include "fingerprint.h"
 #include "module_lookup.h"
@@ -2816,7 +2817,7 @@ static WINAPI BOOL tt_CreateProcessInternalA(HANDLE user_token, const char *app,
 
 static WINAPI DWORD tt_GetProcessVersion(DWORD pid)
 {
-    if (pid == 0 || pid == (DWORD)getpid()) {
+    if (pid == 0 || tt_linux_id(pid) == getpid()) {
         uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
         if (peb && tt_mem_readable(peb + PEB_OSMajorVersion + 0x14, 8)) {
             ULONG maj = *(const volatile ULONG *)(peb + PEB_OSMajorVersion + 0x14);
@@ -2836,7 +2837,7 @@ static WINAPI DWORD tt_GetProcessVersion(DWORD pid)
 
 static WINAPI DWORD tt_GetProcessFlags(DWORD pid)
 {
-    if (pid == 0 || pid == (DWORD)getpid()) return 0;
+    if (pid == 0 || tt_linux_id(pid) == getpid()) return 0;
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return 0;
 }

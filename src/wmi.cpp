@@ -19,6 +19,7 @@
 #include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "util/tpm.h"
+#include "util/win_id.h"
 #include "com_server.h"
 #include "proclist.h"
 #include "user.h"
@@ -1230,7 +1231,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             std::string name = p.image.substr(p.image.find_last_of("\\/") == std::string::npos ? 0 : p.image.find_last_of("\\/") + 1);
             if (p.kernel && !p.pid) name = "System Idle Process";
             DWORD handles;
-            add_i(o, "ProcessId", p.pid); add_i(o, "ParentProcessId", p.ppid); add_s(o, "Handle", std::to_string(p.pid));
+            add_i(o, "ProcessId", tt_win_id(p.pid)); add_i(o, "ParentProcessId", tt_win_id(p.ppid)); add_s(o, "Handle", std::to_string(tt_win_id(p.pid)));
             add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "Description", name);
             if (p.kernel) {   /* Idle and System: no image file, no command line; Idle no creation time either */
                 add_null(o, "ExecutablePath", CIM_STRING); add_null(o, "CommandLine", CIM_STRING);
@@ -4832,7 +4833,7 @@ public:
     static bool owner_denied(ClassObject *target)
     {
         DWORD pid = process_id_of(target);
-        return !pid || tt_system_process(pid);
+        return !pid || tt_system_process(tt_linux_id(pid));
     }
     HRESULT exec_method_impl(BSTR path, BSTR method, IWbemContext *ctx, IWbemClassObject *in_params, ClassObject **out_co)
     {

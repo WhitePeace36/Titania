@@ -45,6 +45,7 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/win_id.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/prctl.h>
@@ -446,7 +447,7 @@ bool tt_anticheat_eos_process(void)
  * writes at process start: /tmp/eac_wine_pid_<Linux pid, %X>, holding the Windows pid as a 4-byte DWORD, removed
  * when the process exits (Valve's Wine, dlls/ntdll/unix/server.c create_eac_wine_pid). With the Windows pid the
  * bootstrapper opens the game (OpenProcess) and reads its image path; without the file it ends with "Failed to get
- * the process' path" (launcher code 208). Titania's Windows pid is the Linux pid, so the record is getpid() twice.
+ * the process' path" (launcher code 208).
  * Only with the switch on and only in a process started that way (EAC_LAUNCHERDIR set), as under Proton. */
 static char eac_pid_file[40];
 void tt_anticheat_process_start(void)
@@ -461,7 +462,7 @@ void tt_anticheat_process_start(void)
     unlink(path);
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) { tt_log("anticheat: cannot create %s (%s)\n", path, strerror(errno)); return; }
-    DWORD pid = (DWORD)getpid();
+    DWORD pid = tt_win_id(getpid());
     bool ok = tt_write_all_fd(fd, &pid, sizeof pid);
     close(fd);
     if (!ok) { unlink(path); return; }

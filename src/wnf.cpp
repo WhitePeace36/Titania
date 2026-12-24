@@ -19,6 +19,7 @@
 #include "nt_io.h"
 #include "xwindow.h"
 #include "util/unwind_undo.h"
+#include "util/win_id.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -170,6 +171,7 @@ void foreground(uint32_t *stamp, uint32_t *pid)
     *stamp = (uint32_t)(w >> 32);
     *pid = (uint32_t)w;
     if (*pid && *pid != tt_self_pid() && !tt_pid_alive((pid_t)*pid)) *pid = 0;
+    *pid = tt_win_id(*pid);
 }
 
 /* ---- subscriptions ---- */

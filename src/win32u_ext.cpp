@@ -12,6 +12,7 @@
 #include "util/endian.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
+#include "util/win_id.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -1812,6 +1813,7 @@ extern "C" {
 void tt_win32u_thread_exit(DWORD tid)
 {
     if (!tid) return;
+    tid = tt_win_id(tid);   /* (kept as GetCurrentThreadId gives it) */
     std::vector<HANDLE> dead_handles;
     std::vector<HANDLE> real_himcs;
     pthread_mutex_lock(&w32_state_lock);

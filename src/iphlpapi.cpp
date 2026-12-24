@@ -26,6 +26,7 @@
 #include "util/proc_table.h"
 #include "util/dump_union.h"
 #include "util/nl_dump.h"
+#include "util/win_id.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -1893,13 +1894,13 @@ void put32(BYTE *p, size_t off, uint32_t v) { memcpy(p + off, &v, 4); }
 /* MIB_TCPROW(_OWNER_PID/_OWNER_MODULE): state, local addr, local port, remote addr, remote port, pid */
 /* (the basic rows end before the pid: bug: it was written past them, 4 bytes beyond an exactly sized table) */
 void tcp4_basic(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 4); put32(p, 8, c.lport); memcpy(p + 12, c.raddr, 4); put32(p, 16, c.rport); }
-void tcp4_row(const conn &c, BYTE *p) { tcp4_basic(c, p); put32(p, 20, c.pid); }
+void tcp4_row(const conn &c, BYTE *p) { tcp4_basic(c, p); put32(p, 20, tt_win_id(c.pid)); }
 /* MIB_TCP6ROW_OWNER_PID: local addr, scope, port, remote addr, scope, port, state, pid */
-void tcp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, c.pid); }
+void tcp6_row(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, tt_win_id(c.pid)); }
 void udp4_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 4); put32(p, 4, c.lport); }
-void udp4_row(const conn &c, BYTE *p) { udp4_basic(c, p); put32(p, 8, c.pid); }
+void udp4_row(const conn &c, BYTE *p) { udp4_basic(c, p); put32(p, 8, tt_win_id(c.pid)); }
 void udp6_basic(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); }
-void udp6_row(const conn &c, BYTE *p) { udp6_basic(c, p); put32(p, 24, c.pid); }
+void udp6_row(const conn &c, BYTE *p) { udp6_basic(c, p); put32(p, 24, tt_win_id(c.pid)); }
 } // namespace
 
 static WINAPI DWORD tt_GetExtendedTcpTable(void *buf, DWORD *size, BOOL order, ULONG af, int cls, ULONG reserved)
@@ -2578,7 +2579,7 @@ static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /*
 /* ---- more connection tables */
 
 static void tcp6_basic(const conn &c, BYTE *p) { put32(p, 0, c.state); memcpy(p + 4, c.laddr, 16); put32(p, 20, c.scope); put32(p, 24, c.lport); memcpy(p + 28, c.raddr, 16); put32(p, 44, 0); put32(p, 48, c.rport); }
-static void tcp6_row2(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 40, 0); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, c.pid); put32(p, 56, 0 /* TcpConnectionOffloadStateInHost */); }
+static void tcp6_row2(const conn &c, BYTE *p) { memcpy(p, c.laddr, 16); put32(p, 16, c.scope); put32(p, 20, c.lport); memcpy(p + 24, c.raddr, 16); put32(p, 40, 0); put32(p, 44, c.rport); put32(p, 48, c.state); put32(p, 52, tt_win_id(c.pid)); put32(p, 56, 0 /* TcpConnectionOffloadStateInHost */); }
 static void tcp4_row2(const conn &c, BYTE *p) { tcp4_row(c, p); put32(p, 24, 0); }
 static WINAPI DWORD tt_GetTcp6Table(void *buf, DWORD *size, BOOL order)
 {
@@ -2607,6 +2608,7 @@ static WINAPI DWORD tt_GetUdp6Table(void *buf, DWORD *size, BOOL order)
 /* TCPIP_OWNER_MODULE_BASIC_INFO { WCHAR *pModuleName, *pModulePath } + strings: the owner's executable */
 static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
 {
+    pid = tt_linux_id(pid);
     if (!buf && !size) return ERR_INVALID_PARAMETER;
     if (!size || cls != 0 /* TCPIP_OWNER_MODULE_INFO_BASIC */) return ERR_INVALID_PARAMETER;
     std::string path;
