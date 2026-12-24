@@ -1922,6 +1922,13 @@ HWND tt_xembed_activate(HWND top, bool active)
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED) || !top) return NULL;
     HWND r = NULL;
     tt_wl_lock();
+    /* from another toplevel of ours without a deactivation of it (the keyboard stayed in the program): its child loses both here */
+    if (active && grab && grab->top != top) { grab->captured = false; grab = NULL; }
+    if (active && kbd && kbd->top != top) {
+        kbd->focus = false; kbd->refocus = kbd->focus_win; kbd->deact_kill = true;
+        embed_post(kbd, XE_KILLFOCUS, 0, 0, 0);
+        kbd = NULL;
+    }
     for (embed *e : embeds) {
         if (e->top != top) continue;
         if (!active) {   /* Windows: WM_KILLFOCUS to the focus window, the capture goes with the activation */
