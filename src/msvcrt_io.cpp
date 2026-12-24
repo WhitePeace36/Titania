@@ -1399,15 +1399,6 @@ void *alloc_fp(bool ucrt = false)
     }
     return nullptr;
 }
-/* What the read buffer of a UCRT stream holds, for fseek; in _charbuf, where only an unbuffered stream has a character */
-constexpr unsigned BUF_OTHER = 1u << 31;   /* not the file's bytes before the descriptor's position: ungetc put another one there, or fread went past the buffer */
-constexpr unsigned BUF_KNOWN = 1u << 30;   /* the bits below are the low ones of that position: a seek to elsewhere needs no query */
-void buf_moved(const FView &f, unsigned n, unsigned other)
-{
-    if (!f.u || (f.flag() & UIONBF)) return;
-    unsigned c = (unsigned)f.charbuf();
-    f.charbuf() = (int)((c & BUF_KNOWN ? BUF_KNOWN | ((c + n) & (BUF_KNOWN - 1)) : 0) | other);
-}
 int init_fp(void *fp, int fd, int flags)
 {
     if (!(get_ioinfo_nolock(fd)->wxflag & WX_OPEN)) { *tt_crt_doserrno() = 0; return fail(EBADF_); }
@@ -1417,7 +1408,6 @@ int init_fp(void *fp, int fd, int flags)
     f.file() = fd;
     f.flag() = f.mflags_to_native(flags);
     f.tmpfname() = nullptr;
-    f.charbuf() = 0;
     return 0;
 }
 ioinfo *fdinfo(const FView &f) { return get_ioinfo_nolock(f.file()); }
@@ -1494,7 +1484,6 @@ static CDECL int tt__filbuf(void *fp)
     unsigned rsz = (f.flag() & f.fl_nbf()) && get_textmode(fdinfo(f)) == TM_ANSI ? 1u : (unsigned)f.bufsiz();
     f.cnt() = tt__read(f.file(), f.base(), rsz);
     if (f.cnt() <= 0) { f.flag() |= f.cnt() == 0 ? f.fl_eof() : f.fl_err(); f.cnt() = 0; return EOF_; }
-    buf_moved(f, (unsigned)f.cnt(), 0);
     f.cnt()--;
     f.ptr() = f.base() + 1;
     return *(unsigned char *)f.base();
@@ -1606,17 +1595,15 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
     while (left) {
         int r;
         int bs = f.bufsiz() ? f.bufsiz() : INTERNAL_BUFSIZ;
-        bool past = f.cnt() || left >= (size_t)f.bufsiz() || !(f.flag() & (f.fl_mybuf() | f.fl_userbuf()));   /* not into the buffer */
-        if (!past) {
+        if (!f.cnt() && left < (size_t)f.bufsiz() && (f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) {
             r = tt__read(f.file(), f.base(), (unsigned)f.bufsiz());
             f.ptr() = f.base();
-            if (r > 0) { buf_moved(f, (unsigned)r, 0); f.cnt() = r; if ((size_t)r > left) r = (int)left; memcpy(d, f.ptr(), (size_t)r); f.cnt() -= r; f.ptr() += r; }
+            if (r > 0) { f.cnt() = r; if ((size_t)r > left) r = (int)left; memcpy(d, f.ptr(), (size_t)r); f.cnt() -= r; f.ptr() += r; }
         } else if (left > INT_MAX) r = tt__read(f.file(), d, INT_MAX);
         else if (left < (size_t)bs) r = tt__read(f.file(), d, (unsigned)left);
         else r = tt__read(f.file(), d, (unsigned)(left - left % (size_t)bs));
         /* what came before an error counts, and a stream that met its end reads on (Win11 26100, sweep344 grow.*.fread) */
         if (r < 1) { f.flag() |= r ? f.fl_err() : f.fl_eof(); break; }
-        if (past) buf_moved(f, (unsigned)r, BUF_OTHER);
         got += (size_t)r; left -= (size_t)r; d += r;
     }
     return got / size;
@@ -1626,15 +1613,11 @@ static CDECL int tt__ungetc_nolock(int c, void *fp)
     if (!fp) return fail_pmt(EINVAL_);
     FView f(fp);
     if (c == EOF_ || !((f.flag() & f.fl_read()) || (!f.u && (f.flag() & f.fl_rw()) && !(f.flag() & f.fl_wrt())))) return EOF_;
-    bool fresh = (!buffered(f) && alloc_buffer(f)) || (!f.cnt() && f.ptr() == f.base());
-    if (fresh) f.ptr()++;
+    if ((!buffered(f) && alloc_buffer(f)) || (!f.cnt() && f.ptr() == f.base())) f.ptr()++;
     if (f.ptr() > f.base()) {
         f.ptr()--;
         if (f.flag() & f.fl_strg()) { if (*f.ptr() != (char)c) { f.ptr()++; return EOF_; } }
-        else {
-            if (fresh || *f.ptr() != (char)c) buf_moved(f, 0, BUF_OTHER);
-            *f.ptr() = (char)c;
-        }
+        else *f.ptr() = (char)c;
         f.cnt()++;
         f.flag() &= ~(f.fl_err() | f.fl_eof());
         f.flag() |= f.fl_read();
@@ -2031,50 +2014,20 @@ static CDECL LONG tt__ftell_nolock(void *f)
     return (LONG)p;
 }
 static CDECL LONG tt_ftell(void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__ftell_nolock(f); }
-namespace {
-/* A binary stream of the UCRT that is open for reading only stays in its buffer, even if the file has changed since (its
- * published source). Not msvcrt.dll's, whose programs may count on a new read. */
-bool seek_in_buffer(const FView &f, int64_t off, int whence)
-{
-    if (!f.u || whence == 2 || f.cnt() <= 0 || (f.flag() & (UIOWRT | UIORW)) || !(f.flag() & (UIOMYBUF | UIOUSERBUF))) return false;
-    unsigned c = (unsigned)f.charbuf();
-    if (c & BUF_OTHER) return false;
-    int64_t first = f.base() - f.ptr(), last = f.cnt();   /* the buffer, from here */
-    if (whence == 0) {
-        int behind = (int)(((unsigned)off - c) << 2) >> 2;   /* the end of the buffer, 30 bits of it: surely elsewhere? */
-        if (off < 0 || ((c & BUF_KNOWN) && (behind > 0 || behind < first - last)) || is_text(f)) return false;
-        int64_t pos = tt__telli64(f.file());
-        if (pos < 0) return false;
-        off -= pos - last;
-    }
-    if (off < first || off > last || is_text(f)) return false;
-    f.ptr() += off; f.cnt() -= (int)off;
-    f.flag() &= ~UIOEOF;
-    return true;
-}
-int seek_file(const FView &f, int64_t off, int whence)
-{
-    flush_buffer(f);
-    if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
-    f.flag() &= ~f.fl_eof();
-    int64_t pos = tt__lseeki64(f.file(), off, whence);
-    if (pos == -1) return -1;
-    if (f.u && !(f.flag() & UIONBF)) f.charbuf() = (int)(BUF_KNOWN | ((unsigned)pos & (BUF_KNOWN - 1)));
-    return 0;
-}
-}
 static CDECL int tt__fseeki64_nolock(void *fp, int64_t off, int whence)
 {
     if (!fp || whence < 0 || whence > 2) return fail_pmt(EINVAL_);
     FView f(fp);
-    if (seek_in_buffer(f, off, whence)) return 0;
     if (whence == 1 && (f.flag() & f.fl_read())) {
         int64_t cur = tt__ftelli64_nolock(fp);
         if (cur < 0) return -1;
         whence = 0;
         off += cur;
     }
-    return seek_file(f, off, whence);
+    flush_buffer(f);
+    if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
+    f.flag() &= ~f.fl_eof();
+    return tt__lseeki64(f.file(), off, whence) == -1 ? -1 : 0;
 }
 static CDECL int tt__fseeki64(void *f, int64_t off, int whence) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__fseeki64_nolock(f, off, whence); }
 static CDECL int tt__fseek_nolock(void *f, LONG off, int whence) { return tt__fseeki64_nolock(f, off, whence); }
@@ -2084,7 +2037,7 @@ static CDECL void tt_rewind(void *fp)
     if (!fp) { fail_pmt(EINVAL_); return; }
     FView f(fp);
     FLock l(fp);
-    seek_file(f, 0, 0);   /* reads the file again, in the UCRT too */
+    tt__fseeki64_nolock(fp, 0, 0);
     f.flag() &= ~(f.fl_err() | f.fl_eof());
 }
 static CDECL int tt_fgetpos(void *f, int64_t *pos)
@@ -2096,8 +2049,8 @@ static CDECL int tt_fgetpos(void *f, int64_t *pos)
 static CDECL int tt_fsetpos(void *f, const int64_t *pos) { if (!f || !pos) return fail_pmt(EINVAL_); return tt__fseeki64(f, *pos, 0); }
 
 /* ---- state */
-static CDECL int tt_feof(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); return f.flag() & f.fl_eof(); }
-/* ucrtbase.dll: 1, msvcrt.dll the flag, 32 (Win11 26100, sweep315 close.*) */
+/* ucrtbase.dll: 1, msvcrt.dll the flag, 16 and 32 (Win11 26100, sweep341 none.*, sweep315 close.*) */
+static CDECL int tt_feof(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); int e = f.flag() & f.fl_eof(); return f.u ? e != 0 : e; }
 static CDECL int tt_ferror(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); int e = f.flag() & f.fl_err(); return f.u ? e != 0 : e; }
 namespace {
 /* clearerr also forgets the descriptor's end of file (FEOFLAG), as the CRT does: a program following a
@@ -2125,7 +2078,7 @@ static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
     if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
     if (f.flag() & f.fl_mybuf()) free(f.base());
     f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());
-    f.cnt() = f.charbuf() = 0;
+    f.cnt() = 0;
     if (mode == 4) { f.flag() |= f.fl_nbf(); f.base() = f.ptr() = (char *)&f.charbuf(); f.bufsiz() = 2; }
     else if (buf) { f.base() = f.ptr() = buf; f.flag() |= f.fl_userbuf(); f.bufsiz() = (int)size; }
     else {
@@ -2181,8 +2134,7 @@ static CDECL int tt__fflush_nolock(void *fp)
 {
     if (!fp) return flush_null();
     FView f(fp);
-    /* the UCRT's stream keeps what it has read ahead (documented: no effect when opened for reading), msvcrt.dll's drops it */
-    int r = f.u && (f.flag() & (UIOREAD | UIOWRT)) != UIOWRT ? 0 : flush_buffer(f);
+    int r = flush_buffer(f);
     if (!r && (f.flag() & f.fl_commit())) r = tt__commit(f.file()) ? EOF_ : 0;
     return r;
 }
@@ -2610,7 +2562,6 @@ TT_EXPORTS("msvcrt", crt_io,
     { "__pioinfo", (void *)tt_crt_pioinfo }, { "__badioinfo", (void *)&badioinfo }, { "_iob", (void *)iob },
     { "_fmode", (void *)&crt_fmode_ }, { "_commode", (void *)&crt_commode_ }, OPEN_EXPORTS(false),
     { "_sopen_s_nolock", (void *)tt__sopen_s_nolock<false> }, { "_wsopen_s_nolock", (void *)tt__wsopen_s_nolock<false> },
-    
     TT_X(_open_osfhandle), TT_X(_get_osfhandle), TT_X(_close),
     TT_X(_dup), TT_X(_dup2), TT_X(_lseek), TT_X(_lseeki64), TT_X(_tell), TT_X(_telli64), TT_X(_isatty), TT_X(_eof), TT_X(_setmode),
     TT_X(_read), TT_X(_write), TT_X(_commit), TT_X(_chsize), TT_X(_chsize_s), TT_X(_filelength), TT_X(_filelengthi64), TT_X(_locking),

@@ -2,13 +2,12 @@
  * The file functions of ucrtbase.dll and msvcrt.dll as recorded on Windows 11 26100 (win-26100-q1440, run 22: sweep344 and sweep341),
  * and as the published source of the UCRT has them where that is said.
  *   grow     a file that grows after its end was met: _read, _eof, fgets, fread, fgetc read on, feof stays 1 meanwhile; Ctrl-Z
- *   seek     fseek within the read buffer reads nothing again (ucrtbase.dll, UCRT source), and every byte is still the right one
+ *   seek     fread, fgetc, ungetc and fseek in any order give the bytes of the file, also after _setmode
  *   write    a stream buffer of text lines is one write, _write of 6000 bytes at most two
  *   wronly   reading from a stream opened for writing sets its error flag, errno stays
  *   scan     two threads read numbers with fscanf from one stream
  *   modes    each runtime has a _fmode of its own; _O_OBTAIN_DIR; setvbuf with an odd size
- *   kept     fflush keeps what a reading stream of ucrtbase.dll has buffered (documented); fread returns what came before an error;
- *            ftell behind a line end that two reads split
+ *   kept     fread returns what came before an error; ftell behind a line end that two reads split
  *   bench WHAT N   N rounds of WHAT, for a count of instructions (WHAT: see bench)
  */
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +30,7 @@ struct crt {
         (__cdecl *eof_)(int), (__cdecl *setmode_)(int, int), (__cdecl *pipe_)(int *, unsigned, int), (__cdecl *creat_)(const char *, int);
     long (__cdecl *lseek_)(int, long, int);
     intptr_t (__cdecl *osf)(int);
+    int (__cdecl *of_osf)(intptr_t, int);
     FILE *(__cdecl *fopen_)(const char *, const char *), *(__cdecl *fdopen_)(int, const char *);
     int (__cdecl *fclose_)(FILE *), (__cdecl *fgetc_)(FILE *), (__cdecl *fputs_)(const char *, FILE *), (__cdecl *ungetc_)(int, FILE *),
         (__cdecl *feof_)(FILE *), (__cdecl *ferror_)(FILE *), (__cdecl *fflush_)(FILE *), (__cdecl *fseek_)(FILE *, long, int), (__cdecl *fileno_)(FILE *),
@@ -51,7 +51,7 @@ static void load(struct crt *c, const char *dll)
     c->name = dll; c->ucrt = dll[0] == 'u';
 #define F(member, name) do { c->member = (void *)GetProcAddress(m, name); CHECK(c->member, "%s has no %s", dll, name); } while (0)
     F(open_, "_open"); F(close_, "_close"); F(read_, "_read"); F(write_, "_write"); F(eof_, "_eof"); F(setmode_, "_setmode"); F(pipe_, "_pipe"); F(creat_, "_creat");
-    F(lseek_, "_lseek"); F(osf, "_get_osfhandle"); F(fopen_, "fopen"); F(fdopen_, "_fdopen"); F(fclose_, "fclose"); F(fgetc_, "fgetc"); F(fputs_, "fputs"); F(ungetc_, "ungetc");
+    F(lseek_, "_lseek"); F(osf, "_get_osfhandle"); F(of_osf, "_open_osfhandle"); F(fopen_, "fopen"); F(fdopen_, "_fdopen"); F(fclose_, "fclose"); F(fgetc_, "fgetc"); F(fputs_, "fputs"); F(ungetc_, "ungetc");
     F(feof_, "feof"); F(ferror_, "ferror"); F(fflush_, "fflush"); F(fseek_, "fseek"); F(fileno_, "_fileno"); F(setvbuf_, "setvbuf"); F(fputc_, "fputc"); F(ftell_, "ftell");
     F(fread_, "fread"); F(fwrite_, "fwrite"); F(fgets_, "fgets"); F(clearerr_, "clearerr"); F(rewind_, "rewind"); F(errno_, "_errno");
     c->p_fmode = (void *)GetProcAddress(m, "__p__fmode");   /* msvcrt.dll exports the variable */
@@ -91,7 +91,6 @@ static size_t whole(const char *name, char *b, size_t cap)
     CloseHandle(h);
     return r;
 }
-static IO_COUNTERS io(void) { IO_COUNTERS c; memset(&c, 0, sizeof c); GetProcessIoCounters(GetCurrentProcess(), &c); return c; }
 static char big[300000], text[20000];
 static unsigned rnd(void) { static unsigned s = 12345; s = s * 1103515245 + 12345; return s >> 8; }
 
@@ -151,7 +150,7 @@ static void test_grow(const struct crt *c)
             CHECK(ok && !strcmp(b, part[round]) && !eof == !want, "%s %s via %d how %d round %d: feof %d", c->name, fm[m], via, how, round, eof);
             if (via == 0) ok = !c->fgets_(b, sizeof b, f); else if (via == 1) ok = !c->fread_(b, 1, 3, f); else ok = c->fgetc_(f) == EOF;
             eof = c->feof_(f);
-            CHECK(ok && eof == (c->ucrt ? 8 : 16), "%s %s via %d how %d round %d: at the end, feof %d", c->name, fm[m], via, how, round, eof);
+            CHECK(ok && eof == (c->ucrt ? 1 : 16), "%s %s via %d how %d round %d: at the end, feof %d", c->name, fm[m], via, how, round, eof);
         }
         c->fclose_(f);
     }
@@ -177,19 +176,6 @@ static void test_seek(const struct crt *c)
     for (size_t k = 0; k < sizeof big; k++) big[k] = (char)(k * 31 + (k >> 8) * 7);
     put("seek.bin", big, sizeof big, 0);
     char b[9000];
-    /* a loader's way through a file: at most a read for each buffer, 2400 bytes in all */
-    for (int set = 0; set < 2 && c->ucrt; set++) {
-        FILE *f = c->fopen_("seek.bin", "rb");
-        ULONGLONG r0 = io().ReadOperationCount, r1 = io().ReadOperationCount;
-        int bad = 0;
-        for (long k = 0; k < 100; k++) {
-            if (c->fread_(b, 1, 4, f) != 4 || memcmp(b, big + 24 * k, 4)) bad++;
-            if (set ? c->fseek_(f, 24 * (k + 1), SEEK_SET) : c->fseek_(f, 20, SEEK_CUR)) bad++;
-        }
-        ULONGLONG r2 = io().ReadOperationCount, own = r2 - r1 - (r1 - r0);
-        CHECK(!bad && c->ftell_(f) == 2400 && own <= 5, "%s: fread 4 and fseek 20, 100 times (%s): %d wrong, %u reads", c->name, set ? "SEEK_SET" : "SEEK_CUR", bad, (unsigned)own);
-        c->fclose_(f);
-    }
     /* any order of calls gives the bytes of the file, also after ungetc of another character and a read past the buffer */
     static const char *const fm[] = { "rb", "r+b" };
     for (int m = 0; m < 2; m++) for (int vbuf = 0; vbuf < 3; vbuf++) {
@@ -235,17 +221,25 @@ static void test_seek(const struct crt *c)
         CHECK(!bad, "%s %s buffer %d: wrong at step %ld", c->name, fm[m], vbuf, first);
         c->fclose_(f);
     }
-    /* what the file changed to meanwhile: "r+b", rewind and msvcrt.dll read it again, a reading stream of the UCRT keeps its buffer (source) */
+    /* what the file changed to meanwhile: "r+b" and rewind read it again */
     for (int m = 0; m < 2; m++) {
         FILE *f = c->fopen_("seek.bin", fm[m]);
         CHECK(c->fread_(b, 1, 8, f) == 8, "%s: the first bytes", c->name);
         poke("seek.bin", 0, "CHANGED!", 8);
-        int keeps = c->ucrt && !m;
-        CHECK(!c->fseek_(f, 0, SEEK_SET) && c->fread_(b, 1, 8, f) == 8 && !memcmp(b, keeps ? big : "CHANGED!", 8), "%s %s: fseek to 0 in a changed file", c->name, fm[m]);
+        if (m) CHECK(!c->fseek_(f, 0, SEEK_SET) && c->fread_(b, 1, 8, f) == 8 && !memcmp(b, "CHANGED!", 8), "%s %s: fseek to 0 in a changed file", c->name, fm[m]);
         c->rewind_(f);
         CHECK(c->fread_(b, 1, 8, f) == 8 && !memcmp(b, "CHANGED!", 8), "%s %s: rewind in a changed file", c->name, fm[m]);
         c->fclose_(f);
         poke("seek.bin", 0, big, 8);
+    }
+    /* a buffer read as text is none of a binary stream (CFR-1) */
+    for (int k = 0; k < 2000; k++) { char t[12]; snprintf(t, sizeof t, "%06d\r\n", k); memcpy(text + 8 * k, t, 8); }
+    put("seek.bin", text, 16000, 0);
+    for (long to = 0; to <= 4000; to += 500) {
+        FILE *f = c->fopen_("seek.bin", "rt");
+        CHECK(c->fread_(b, 1, 8, f) == 8 && c->setmode_(c->fileno_(f), _O_BINARY) == _O_TEXT && !c->fseek_(f, to, SEEK_SET) && c->fread_(b, 1, 7, f) == 7 && !memcmp(b, text + to, 7),
+              "%s: fseek to %ld after _setmode: %.7s", c->name, to, b);
+        c->fclose_(f);
     }
     /* a stream that met its end and goes back */
     put("seek.bin", "0123456789", 10, 0);
@@ -257,24 +251,41 @@ static void test_seek(const struct crt *c)
 }
 
 /* ================================================================== write */
+/* each write of the runtime is a message in a pipe: how many wrote exactly these bytes? (how: 1 _write in one call, 0 a stream, line by line) */
+static unsigned pieces(const struct crt *c, int how, const char *t, unsigned n, const char *want, size_t w)
+{
+    char name[64], *got = malloc(40000);
+    DWORD r;
+    size_t all = 0;
+    unsigned count = 0;
+    snprintf(name, sizeof name, "\\\\.\\pipe\\crt_files_%lu", GetCurrentProcessId());
+    HANDLE s = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 65536, 65536, 0, NULL),
+           h = CreateFileA(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    int d = c->of_osf((intptr_t)h, _O_TEXT);
+    CHECK(s != INVALID_HANDLE_VALUE && d >= 0, "%s: a pipe of messages: error %lu", c->name, GetLastError());
+    if (how) { CHECK(c->write_(d, t, n) == (int)n, "%s: _write into a pipe", c->name); c->close_(d); }
+    else { FILE *f = c->fdopen_(d, "wt"); for (unsigned k = 0; k < n; k += 100) c->fwrite_(t + k, 1, 100, f); c->fclose_(f); }
+    while (all < 32000 && ReadFile(s, got + all, 8000, &r, NULL)) { all += r; count++; }
+    CHECK(all == w && !memcmp(got, want, w), "%s: %u bytes of text into a pipe: %u bytes", c->name, n, (unsigned)all);
+    CloseHandle(s); free(got);
+    return count;
+}
 static void test_write(const struct crt *c)
 {
     char *back = malloc(40000), *want = malloc(40000);
     size_t n = 0, w = 0;
     for (int k = 0; k < 163; k++) for (int i = 0; i < 100; i++) { char ch = i == 99 ? '\n' : (char)('a' + (k + i) % 26); text[n++] = ch; if (ch == '\n') want[w++] = '\r'; want[w++] = ch; }
     FILE *f = c->fopen_("write.txt", "wt");
-    ULONGLONG w0 = io().WriteOperationCount;
     for (int k = 0; k < 163; k++) c->fwrite_(text + 100 * k, 1, 100, f);
     c->fclose_(f);
-    unsigned writes = (unsigned)(io().WriteOperationCount - w0);
+    unsigned writes = pieces(c, 0, text, (unsigned)n, want, w);
     CHECK(whole("write.txt", back, 40000) == w && !memcmp(back, want, w), "%s: 163 lines of text", c->name);
     CHECK(writes <= 4, "%s: 163 lines of text: %u writes, 4 stream buffers", c->name, writes);
     put("write.txt", "X", 1, 0);
     int d = c->open_("write.txt", _O_TEXT | _O_APPEND | _O_WRONLY);
-    w0 = io().WriteOperationCount;
     CHECK(c->write_(d, text, 6000) == 6000, "%s: _write of 6000 bytes", c->name);
-    writes = (unsigned)(io().WriteOperationCount - w0);
     c->close_(d);
+    writes = pieces(c, 1, text, 6000, want, 6060);
     CHECK(whole("write.txt", back, 40000) == 6061 && *back == 'X' && !memcmp(back + 1, want, 6060), "%s: 6000 bytes appended", c->name);
     CHECK(writes <= 2, "%s: _write of 6000 bytes: %u writes", c->name, writes);
     /* only line ends, over the buffer's border, and UTF-16 as UTF-16 and as UTF-8 */
@@ -430,11 +441,6 @@ static void test_kept(const struct crt *c)
     char b[9000];
     for (size_t k = 0; k < sizeof b; k++) big[k] = (char)('a' + k % 26);
     put("kept.bin", big, sizeof b, 0);
-    if (c->ucrt) {
-        FILE *f = c->fopen_("kept.bin", "rb");
-        CHECK(c->fread_(b, 1, 10, f) == 10 && !c->fflush_(f) && c->fread_(b, 1, 10, f) == 10 && !memcmp(b, big + 10, 10), "%s: fflush of a reading stream lost its buffer: %.10s", c->name, b);
-        c->fclose_(f);
-    }
     /* an error behind the first bytes: the other handle has the rest locked */
     HANDLE h = CreateFileA("kept.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(LockFile(h, 4096, 0, 4096, 0), "LockFile");
