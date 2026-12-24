@@ -1202,7 +1202,7 @@ static bool guard_consume_locked(uintptr_t a)
 /* (mem_lock held, in a fault) The guard page at a was just lifted. When it lies in the thread's stack as its TEB
  * describes it (DeallocationStack..StackBase: also a stack the program reserved itself and switched to), Windows
  * grows the stack instead of raising STATUS_GUARD_PAGE_VIOLATION: the page below becomes the new guard whatever
- * it was (reserved, or committed: a program that re-arms a guard on its stack), StackLimit moves down, the access
+ * it was (reserved, or committed: a program that re-arms a guard on its stack; W19-25), StackLimit moves down, the access
  * is retried. (Bug: the exception was raised, and its frame could not be written to the uncommitted stack.)
  * 1: grown. 2: the guard reached the room the stack keeps for its overflow (stack_room): that is committed, all but
  * the lowest page, StackLimit moves there and the program gets STATUS_STACK_OVERFLOW. 0: not this thread's stack.
@@ -1223,6 +1223,9 @@ static uintptr_t stack_room(tt_thread *t, uintptr_t lo, uintptr_t hi, uintptr_t 
     if (room < want && want < hi - lo) room = want;
     return (room + 0xFFF) & ~(uintptr_t)0xFFF;
 }
+/* the runtime's code came below a stack that was used up before the call: the program has had its overflow and its handler
+ * makes calls. It is not told again when the call returns (tt_stack_end_quiet) */
+static __thread bool stack_end_told;
 static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
 {
     if (!t || !t->teb) return 0;
@@ -1262,13 +1265,13 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
         }
         *(uintptr_t *)(t->teb + TEB_StackLimit) = lo + 0x1000;
         __atomic_store_n(&t->stack_limit, (void *)(lo + 0x1000), __ATOMIC_RELEASE);
+        stack_end_told = false;   /* a guard page here was set anew, by the program itself perhaps (the static C runtime's _resetstkoflw; bug, BKT-1: C0000005) */
         return 2;
     }
     for (uintptr_t p = next; p >= lo + 0x1000 && p >= page - STACK_GUARD; p -= 0x1000) {
         region_node *n = region_find((void *)p);
         const bool committed = n && n->r.state == MEM_COMMIT;
-        if (committed && (n->r.prot & 0x100)) continue;
-        if (committed && p != next) break;   /* (the program's own pages) */
+        if (committed && (n->r.prot & 0x101)) continue;   /* (a guard page already, or PAGE_NOACCESS) */
         const DWORD prot = committed ? (n->r.prot & 0xFF) | 0x100 : 0x104 /* PAGE_READWRITE | PAGE_GUARD */;
         if (!n || (!committed && n->r.state != MEM_RESERVE) || mprotect((void *)p, 4096, win_to_prot(prot)) != 0) {
             if (p == next) return 0;
@@ -1354,9 +1357,6 @@ static void stack_wall_close(uintptr_t lo, bool whole)
     if (region_node *n = region_find(page); n && n->r.state == MEM_COMMIT && mprotect(page, 0x1000, PROT_NONE) == 0) region_set(page, 0x1000, 0, MEM_RESERVE);
     mem_lock_leave();
 }
-/* the runtime's code came below a stack that was used up before the call: the program has had its overflow and its handler
- * makes calls. It is not told again when the call returns (tt_stack_end_quiet) */
-static __thread bool stack_end_told;
 extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
 /* (mem_lock, or in vm_read) Where the committed part of a stack starts, from a reserved or guard page of it on. StackLimit may lie
  * higher, above a guard page of the program's (maybe_shrink_stack_limit; bugs: that guard page was opened with the rest; with it
@@ -2058,6 +2058,15 @@ extern "C" int tt_vm_program_prot(const void *addr)
     auto look = [&] { region_node *n = region_find(addr); prot = n && rget(n->r.state) == MEM_COMMIT ? (int)rget(n->r.prot) : n ? 0x01 : -1; return true; };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return prot;
+}
+/* The address lies in memory of the program's own (MEM_PRIVATE): no module, view, thunk or code of the runtime */
+bool tt_vm_program_private(const void *addr)
+{
+    if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    bool mine = false;
+    auto look = [&] { region_node *n = region_find(addr); mine = n && rget(n->r.type) == 0x20000 /* MEM_PRIVATE */; return true; };
+    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+    return mine;
 }
 __thread tt_vm_known tt_vm_last;
 /* (src/util/vm_known.h) without a touch or a lock */

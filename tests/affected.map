@@ -11115,3 +11115,7 @@ src/process_env.cpp            ^test_loader_search_1440 start\b
 src/regsvr32.cpp               ^test_loader_lock_1440 tools\b
 src/builtin_programs.cpp       ^test_loader_lock_1440 tools\b
 src/file_map.cpp               ^test_loader_lock_1440 links\b
+src/kernel32_vm.cpp            ^test_guard_page_1440 (stack|fiber|reset)\b
+src/fiber.cpp                  ^test_guard_page_1440 fiber\b
+src/seh32.cpp                  ^test_guard_page_1440 chain\b
+tests/test_guard_page_1440.c   ^test_guard_page_1440\b

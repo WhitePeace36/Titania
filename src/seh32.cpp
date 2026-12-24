@@ -1043,7 +1043,7 @@ static bool chain_cleared(uintptr_t live)
     return false;
 }
 static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
-struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
+struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; bool listed; };
 static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
 {
     (void)ctx;
@@ -1090,10 +1090,13 @@ extern "C" void *tt_seh_fiber_swap(void *to)   /* seh.cpp has the same */
 extern "C" void tt_seh_fiber_free(void *raw) { ((seh32_fiber_state *)raw)->undos.drop(); free(raw); }
 
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
- * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present. */
-static bool safeseh_valid(const void *handler)
+ * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present.
+ * listed: a table names it (or it is a builtin's). in_image: it lies in a module. */
+static bool safeseh_valid(const void *handler, bool *listed, bool *in_image)
 {
-    return tt::with_module_by_addr(handler, [handler](tt_module *m) -> bool {
+    return tt::with_module_by_addr(handler, [handler, listed, in_image](tt_module *m) -> bool {
+        *in_image = m != nullptr;
+        *listed = m && m->builtin;
         if (!m || m->builtin || !m->base || m->size < 0x100) return true;
         uint32_t lfanew = 0;
         if (!tt_peek_u32(m->base + 0x3C, &lfanew) || lfanew >= m->size || m->size - lfanew < 24u + 96u) return true;
@@ -1125,17 +1128,17 @@ static bool safeseh_valid(const void *handler)
             uint32_t mid = lo + (hi - lo) / 2u;
             uint32_t v = 0;
             if (!tt_peek_u32((const uint8_t *)(uintptr_t)tbl_va + mid * 4u, &v)) return false;
-            if (v == want) return true;
+            if (v == want) { *listed = true; return true; }
             if (v < want) lo = mid + 1u; else hi = mid;
         }
         return false;
     });
 }
 
-static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, const void *handler, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **dc)
+static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, const void *handler, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **dc, bool listed)
 {
     nest_record n;
-    n.r.Next = chain_head(); n.r.Handler = nested_handler; n.frame = f;
+    n.r.Next = chain_head(); n.r.Handler = nested_handler; n.frame = f; n.listed = listed;
     chain_set(&n.r);
     const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)dc };
     EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)tt_call_entry_n(handler, TT_ENTRY_SEH, 4, a);   /* esp = 0 mod 16, as Proton 11 (bug: 12) */
@@ -1160,7 +1163,11 @@ static __attribute__((noinline, cold)) void trace_veh_disp32(DWORD code, DWORD o
            (unsigned)ctx->Eax, (unsigned)ctx->Ecx, (unsigned)ctx->Edx, (unsigned)ctx->Ebx);
 }
 static __thread const EXCEPTION_RECORD *kued_dbg_done_rec;
-/* What the call of the first record's handler "returns" when no code can run there: fault_handler answers for it */
+/* What the call of a record's handler "returns" when no code can run there: fault_handler answers for it. In a program with DEP
+ * (recorded, q1440bks27: chain.*) nobody is asked about the fetch, also in an image without a table of handlers; in one without
+ * (chain_without_DEP.*) it is an access violation like any other, and so is the fetch of a handler in a table. */
+extern bool tt_program_nx;   /* process.cpp */
+bool tt_vm_program_private(const void *addr);   /* kernel32_vm.cpp */
 static constexpr DWORD HANDLER_IS_NO_CODE = 0x80E70BADu;
 static bool __attribute__((noinline, cold)) handler_no_code(uintptr_t pc, greg_t *g)   /* (in the fault handler) true: the call returns that */
 {
@@ -1168,10 +1175,8 @@ static bool __attribute__((noinline, cold)) handler_no_code(uintptr_t pc, greg_t
     const nest_record *n = (const nest_record *)chain_head();
     size_t frame = 0;
     void *handler = nullptr;
-    if (!(pc <= tt_max_app_address() && on_this_stack((uintptr_t)n) && (uintptr_t)n > esp && n->r.Handler == nested_handler && n->r.Next == n->frame &&
-           tt_peek_word((const size_t *)esp + 2, &frame) && frame == (uintptr_t)n->frame && tt_peek_ptr(&n->frame->Handler, &handler) && (uintptr_t)handler == pc)
-        /* (in an image: closed for now perhaps, a vectored handler opens it) */
-        || tt::with_module_by_addr_signal((void *)pc, [](tt_module *m) { return m != nullptr; })) return false;
+    if (!(tt_program_nx && pc <= tt_max_app_address() && on_this_stack((uintptr_t)n) && (uintptr_t)n > esp && n->r.Handler == nested_handler && !n->listed &&
+           tt_peek_word((const size_t *)esp + 2, &frame) && frame == (uintptr_t)n->frame && tt_peek_ptr(&n->frame->Handler, &handler) && (uintptr_t)handler == pc)) return false;
     g[REG_EIP] = *(const greg_t *)esp; g[REG_ESP] += 4; g[REG_EAX] = (greg_t)HANDLER_IS_NO_CODE;
     return true;
 }
@@ -1230,25 +1235,27 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     DWORD exit_code = 0;
     /* Windows looks at a record before it calls the handler. With a first one that is no good it calls neither that, nor the next one, nor the
      * filter: the process ends with the code of the exception, the processor's int3 as 4000001F (recorded: q1440.chain.*, .chain2.*; bug:
-     * address 0 was called, C0000005 whatever had been raised). Of a later record that is not recorded */
+     * address 0 was called, C0000005 whatever had been raised). The same for a later record whose handler is no code of an image,
+     * once the ones before it have been called (q1440bks27 chain.*.second_record); a misaligned one or one that is not in the table is not recorded there */
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
         const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
         if (u && undo_kernel(*u, live)) { exit_code = 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */; break; }
         live = std::max(live, (uintptr_t)f + 1);
         if (u) { f = (EXCEPTION_REGISTRATION_RECORD *)u->next; continue; }
+        bool listed = false, in_image = true, own = false;
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw) ||
-            !safeseh_valid(handler_raw)) {
+            !safeseh_valid(handler_raw, &listed, &in_image) || (!in_image && tt_program_nx && (own = tt_vm_program_private(handler_raw)))) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
-            /* (on the stack and readable: it is misaligned, or its handler is not in the table) */
-            if (f == chain_head() && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
+            /* (on the stack and readable: it is misaligned, or its handler is not in the table or in memory of the program: heap, stack, VirtualAlloc) */
+            if ((own || f == chain_head()) && frame_ok((EXCEPTION_REGISTRATION_RECORD *)((uintptr_t)f & ~(uintptr_t)3)) && tt_peek_ptr(&f->Handler, &handler_raw)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, int3 ? 0x4000001Fu : 0, TopFilter::Skip);
             break;
         }
         /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;
          * validate f->Next monotonicity only when advancing past f. */
         void *dispatcher = nullptr;
         dispatch_held = region.count;
-        EXCEPTION_DISPOSITION r = call_handler(f, handler_raw, rec, ctx, &dispatcher);
+        EXCEPTION_DISPOSITION r = call_handler(f, handler_raw, rec, ctx, &dispatcher, listed);
         if (f == nested) { rec->ExceptionFlags &= ~EXCEPTION_NESTED_CALL; nested = nullptr; }
         if (r == ExceptionNestedException) {
             rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
