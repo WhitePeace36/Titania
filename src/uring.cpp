@@ -78,6 +78,10 @@ struct op {
                                       * (it could start no thread for IOSQE_ASYNC, or the thread that submitted the poll has ended) */
     ring *r = nullptr;               /* the ring it was queued on: its cancel goes there too */
     op *next = nullptr, **link = nullptr;   /* by_obj (pending_lock) */
+    /* readiness requests of one object for the same events, in the order they were made: only the first (no `ahead`) polls, the
+     * next has its turn when it has ended (pending_lock). Bug: all polled, the kernel wakes the newest poll first, and so the
+     * second of two pending reads of a pipe got the first data. */
+    op *ahead = nullptr, *behind = nullptr;
 };
 /* The kernel runs a submission under the ring's own lock and one thread takes a ring's completions, so one ring did
  * not scale (8 threads read no faster than 1). A thread's file requests always use the same ring; each is set up at
@@ -121,11 +125,19 @@ void add_pending_locked(op *x)
     x->link = obj_list(x->o);
     if ((x->next = *x->link)) x->next->link = &x->next;
     *x->link = x;
+    if (x->ready)
+        for (op *p = x->next; p; p = p->next)
+            if (p->o == x->o && p->ready == x->ready && p->events == x->events) { x->ahead = p; p->behind = x; break; }
 }
-void erase_pending_locked(op *x)
+/* the readiness request whose turn it is now, for the caller to start (a cancelled one ends by itself: tt_uring_cancel) */
+op *erase_pending_locked(op *x)
 {
     pending.erase(x->id);
     if ((*x->link = x->next)) x->next->link = x->link;
+    if (x->ahead) x->ahead->behind = x->behind;
+    if (!x->behind) return nullptr;
+    x->behind->ahead = x->ahead;
+    return x->ahead || __atomic_load_n(&x->behind->cancelled, __ATOMIC_ACQUIRE) ? nullptr : x->behind;
 }
 /* f(request) for those in the object's list, which may hold others too (NULL: for all), until it returns true */
 template <typename F> bool any_pending_locked(const tt_object *o, F f)
@@ -419,10 +431,13 @@ void *tt_uring_reaper(void *arg)
                 ring &R;
                 ~finishing() { (void)__atomic_exchange_n(&R.fin_o, (tt_object *)nullptr, __ATOMIC_SEQ_CST); tt_cancel_wake(); }
             } fin{ R };
-            if (x->ready) {   /* a readiness request: transfer now, or poll again */
+            while (x && x->ready) {   /* a readiness request: transfer now, or poll again; then the same for the one behind it */
                 DWORD status = ST_CANCELLED, bytes = 0;
                 bool fin = true;
                 if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) status = __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED);   /* cancelled: no transfer */
+                /* 0: not from a poll, its turn has come. A pipe end tries at once, what is there may wake no poll any more (tt_pipe_has_xpw);
+                 * others poll first, as tt_async_io does */
+                else if (!c.res && !(x->o->type == TT_OBJ_FILE && x->o->u.file.pipe)) fin = false;
                 else if (c.res >= 0) fin = x->ready(x->ctx, c.res, &status, &bytes);
                 else if (c.res != -ECANCELED && c.res != -EINTR) status = 0xC0000185;   /* STATUS_IO_DEVICE_ERROR */
                 /* The kernel gives up a poll whose submitting task has ended as soon as its descriptor is ready. That is not always the
@@ -434,16 +449,17 @@ void *tt_uring_reaper(void *arg)
                     if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) status = __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED);
                     else {
                         submit_res sr = submit_locked(R, IORING_OP_POLL_ADD, x->fd, 0, 0, 0, x->id, (unsigned)x->events, x, &cqe_buf);
-                        if (sr == SUBMIT_OK) continue;
+                        if (sr == SUBMIT_OK) { x = nullptr; break; }
                         if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
                             TT_TRACE("uring: poll re-arm submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
                         status = sr == SUBMIT_CANCELLED ? __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED) : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
                     }
                 }
                 bool cancelled;
+                op *turn;
                 {
                     tt::ScopedLock l(pending_lock);
-                    erase_pending_locked(x);
+                    turn = erase_pending_locked(x);
                     if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                 }
                 tt_test_io_pause(0);
@@ -454,8 +470,13 @@ void *tt_uring_reaper(void *arg)
                 tt_test_io_pause(1);
                 tt_object_release(x->o);
                 delete x;
-                continue;
+                if ((x = turn)) {
+                    c.res = 0;
+                    tt::ScopedLock l(pending_lock);
+                    R.fin_ov = x->ov; R.fin_issuer = x->issuer;
+                }
             }
+            if (!x) continue;
             /* a short transfer that is not at the end of the file goes on from where it stopped: a file read or
              * write completes whole on Windows (bug: the program got part of the bytes it asked for and used
              * the rest of its buffer as file data; Polygon's pak chunks failed their checksums). A read that
@@ -720,7 +741,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     x->issuer_th = issuer_th ? issuer_th : (issuer_override ? nullptr : tt_current_or_null());
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     submit_res sr = SUBMIT_OK;
-    bool closed = false;
+    bool closed = false, waits = false;
     tt_nosuspend_enter();   /* listed, but not submitted: CloseHandle would wait for a thread stopped in between */
     {
         tt::ScopedLock l(pending_lock);
@@ -734,19 +755,27 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
             tt_cancel_finishing(true);
         } else {
             add_pending_locked(x);
+            waits = x->ahead;
         }
     }
-    if (!closed) {
+    if (!closed && !waits) {   /* (waits: x is the reaper's already) */
         {
             tt::ScopedLock l(R->sq_lock);
             sr = submit_locked(*R, IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
         }
         if (sr != SUBMIT_OK) {
-            tt::ScopedLock l(pending_lock);
-            erase_pending_locked(x);
-            if (sr == SUBMIT_CANCELLED || __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
-                sr = SUBMIT_CANCELLED;
-                tt_cancel_finishing(true);   /* cancelled during the SQ-full backoff: cancel_wait waits for it */
+            uint64_t turn = 0;
+            {
+                tt::ScopedLock l(pending_lock);
+                if (op *t = erase_pending_locked(x)) turn = t->id;
+                if (sr == SUBMIT_CANCELLED || __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+                    sr = SUBMIT_CANCELLED;
+                    tt_cancel_finishing(true);   /* cancelled during the SQ-full backoff: cancel_wait waits for it */
+                }
+            }
+            if (turn) {   /* the reaper goes on with the one behind it */
+                tt::ScopedLock l(R->sq_lock);
+                submit_locked(*R, IORING_OP_NOP, -1, 0, 0, 0, turn);
             }
         }
     }
@@ -796,21 +825,23 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
 {
     (void)h;
     if (__atomic_load_n(&rings[0].state, __ATOMIC_ACQUIRE) <= 0) return false;
-    std::vector<std::pair<ring *, uint64_t>> ids;
+    struct found { ring *r; uint64_t id; bool waits; };
+    std::vector<found> ids;
     {
         tt::ScopedLock l(pending_lock);
         any_pending_locked(o, [&](op *x) {
             if ((!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
                 __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
-                ids.push_back({ x->r, x->id });
+                ids.push_back({ x->r, x->id, x->ahead != nullptr });
             }
             return false;
         });
     }
-    for (auto &[R, id] : ids) {
+    for (auto &[R, id, waits] : ids) {
         tt::ScopedLock l(R->sq_lock);
-        submit_locked(*R, IORING_OP_ASYNC_CANCEL, -1, id, 0, 0, 0);
+        if (waits) submit_locked(*R, IORING_OP_NOP, -1, 0, 0, 0, id);   /* it has no poll yet: this wakes the reaper for it */
+        else submit_locked(*R, IORING_OP_ASYNC_CANCEL, -1, id, 0, 0, 0);
     }
     return !ids.empty();
 }
