@@ -11155,3 +11155,12 @@ src/util/guid_hash.h           ^test_actctx_1440\b
 tests/test_actctx_1440.c       ^test_actctx_1440\b
 tests/slow_open.c              ^test_actctx_1440\b
 src/spawn.cpp                  ^test_actctx_1440 start
+src/user32.cpp                 ^test_once_locks_1440 class\b
+src/user32_xlate.cpp           ^test_once_locks_1440 class\b
+src/dcomp.cpp                  ^test_once_locks_1440 (dcomp|again|left)\b
+src/shell32_ui.cpp             ^test_once_locks_1440 folder\b
+src/dde.cpp                    ^test_once_locks_1440 folder\b
+src/wgi.cpp                    ^test_cancel_stop_1440 hooks\b
+src/cxa_guard.cpp              ^test_once_locks_1440\b
+tests/test_once_locks_1440.c   ^test_once_locks_1440\b
+tests/test_once_locks_dll.c    ^test_once_locks_1440 (dcomp|again|left)\b

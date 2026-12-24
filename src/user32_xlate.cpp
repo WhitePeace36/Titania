@@ -27,18 +27,20 @@ bool tt_user32::value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 ||
 static const void *defproc_targets[2][4];   /* [0] ANSI, [1] Wide: DefWindowProc, DefDlgProc, DefMDIChildProc, DefFrameProc */
 static int defproc_targets_state;
 static pthread_mutex_t defprocs_lock = PTHREAD_MUTEX_INITIALIZER;
-static const char *const pe_defproc_names[4] = { "DefWindowProcA", "DefWindowProcW", "DefDlgProcA", "DefDlgProcW" };
+static const char *const pe_defproc_names[4] = { "NtdllDefWindowProc_A", "NtdllDefWindowProc_W", "NtdllDialogWndProc_A", "NtdllDialogWndProc_W" };
 static WNDPROC pe_defproc_cache[4];
-/* Return the PE-facing in-image thunk (matching GetProcAddress(user32.dll, name)) for a default window/dialog
- * procedure, falling back to the host ELF pointer only if user32.dll is not yet registered as a module. */
+/* Return the PE-facing in-image thunk (GetProcAddress(user32.dll, "DefWindowProcA") is the same address) for a default
+ * window/dialog procedure, falling back to the host ELF pointer. Asked of ntdll, where user32's forwarders lead: a forwarder
+ * takes tt_loader_lock, and the first RegisterClass is here inside a pthread_once (LLK-1: a DllMain that asked for a class
+ * waited for that once, which waited for the DllMain). */
 WNDPROC tt_user32::pe_defproc(int id, WNDPROC fallback)
 {
     WNDPROC cached = __atomic_load_n(&pe_defproc_cache[id], __ATOMIC_ACQUIRE);
     if (cached) return cached;
-    /* Builtin user32.dll is never unloaded; resolve outside ModListRead since tt_get_proc_address may take locks. */
-    tt_module *u32 = tt::with_module_by_name("user32.dll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
-    if (u32) {
-        if (void *fn = tt_get_proc_address(u32, pe_defproc_names[id], 0)) {
+    /* Builtin ntdll.dll is never unloaded; resolve outside ModListRead since tt_get_proc_address may take locks. */
+    tt_module *nt = tt::with_module_by_name("ntdll.dll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
+    if (nt) {
+        if (void *fn = tt_get_proc_address(nt, pe_defproc_names[id], 0)) {
             __atomic_store_n(&pe_defproc_cache[id], (WNDPROC)fn, __ATOMIC_RELEASE);
             return (WNDPROC)fn;
         }

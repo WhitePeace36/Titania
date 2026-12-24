@@ -4456,7 +4456,7 @@ struct ProgmanFindDataA {
 static_assert(sizeof(ProgmanFindDataA) == 320, "WIN32_FIND_DATAA layout");
 
 static pthread_mutex_t g_progman_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_progman_dde_init = 0;
+static int g_progman_dde_init = 0;   /* 1: being registered, 2: registered */
 static DWORD g_progman_dde_inst = 0;
 static std::string g_progman_cur_group;
 
@@ -4878,13 +4878,11 @@ static HANDLE WINAPI progman_dde_callback(UINT wType, UINT wFmt, HANDLE hConv, H
 extern "C" {
 void tt_progman_dde_ensure(void)
 {
-    if (__atomic_load_n(&g_progman_dde_init, __ATOMIC_ACQUIRE) == 2)
+    /* no lock and no waiting: hooks and DDE callbacks of the program run in here, and the folder's path does not need the server */
+    int none = 0;
+    if (__atomic_load_n(&g_progman_dde_init, __ATOMIC_ACQUIRE) ||
+        !__atomic_compare_exchange_n(&g_progman_dde_init, &none, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
-    pthread_mutex_lock(&g_progman_lock);
-    if (__atomic_load_n(&g_progman_dde_init, __ATOMIC_RELAXED) == 2) {
-        pthread_mutex_unlock(&g_progman_lock);
-        return;
-    }
     typedef UINT (WINAPI *di_t)(DWORD *, void *, DWORD, DWORD);
     typedef BOOL (WINAPI *du_t)(DWORD);
     typedef HANDLE (WINAPI *dcs_t)(DWORD, const char *, int);
@@ -4896,14 +4894,14 @@ void tt_progman_dde_ensure(void)
     auto dfs = (dfs_t)tt_builtin_lookup("user32", "DdeFreeStringHandle");
     auto dns = (dns_t)tt_builtin_lookup("user32", "DdeNameService");
     if (!di || !dcs || !dfs || !dns) {
-        pthread_mutex_unlock(&g_progman_lock);
+        __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
         return;
     }
     DWORD inst = 0;
     DWORD flags = 0x00000020u /* APPCMD_FILTERINITS */ | 0x00004000u /* CBF_FAIL_ADVISES */ |
                   0x00010000u /* CBF_FAIL_POKES */ | 0x003C0000u /* CBF_SKIP_ALLNOTIFICATIONS */;
     if (di(&inst, (void *)progman_dde_callback, flags, 0) != 0 || !inst) {
-        pthread_mutex_unlock(&g_progman_lock);
+        __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
         return;
     }
     __atomic_store_n(&g_progman_dde_inst, inst, __ATOMIC_RELEASE);
@@ -4916,11 +4914,10 @@ void tt_progman_dde_ensure(void)
     if (!ok) {
         __atomic_store_n(&g_progman_dde_inst, 0u, __ATOMIC_RELEASE);
         if (du) du(inst);
-        pthread_mutex_unlock(&g_progman_lock);
+        __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
         return;
     }
     __atomic_store_n(&g_progman_dde_init, 2, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g_progman_lock);
 }
 }
 
