@@ -8,13 +8,13 @@
  * entry point, 5 the entry point failed. A 32-bit DLL given to the 64-bit program: that of SysWOW64 does it. Without /s the result is a message box (headless Titania logs it).
  */
 #include "titania.h"
+#include "util/arg_quote.h"
 #include "util/ascii.h"
 #include "util/k32_alloc.h"
 #include <string>
 #include <vector>
 
 bool tt_run_in_syswow64(const char16_t *exe, const WCHAR *args, DWORD *code);   /* builtin_programs.cpp */
-void tt_append_arg(char **cl, size_t *len, const char *a);   /* process_env.cpp */
 
 namespace {
 

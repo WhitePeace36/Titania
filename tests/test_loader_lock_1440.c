@@ -370,18 +370,15 @@ static void stay(void)
     /* the 32-bit DLLs of Windows by their path */
     static const char *const names[] = { "ddraw.dll", "wbem\\wbemprox.dll", "user32.dll" };
     GetWindowsDirectoryA(dir, sizeof dir);
-    if (sizeof(void *) == 8) other("llk_wow.dll", 0);   /* (a new prefix has them only once a 32-bit program has run) */
-    for (int i = 0; i < 3 && sizeof(void *) == 8; i++) {
+    if (sizeof(void *) == 8) other("llk_wow.dll", 0);
+    for (int with_files = 0; with_files < 2; with_files++) for (int i = 0; i < 3; i++) {   /* a new prefix has the files only once a 32-bit program has run */
         snprintf(wow, sizeof wow, "%s\\SysWOW64\\%s", dir, names[i]);
-        CHECK(CopyFileA(at(&p, "llk_wow.dll"), wow, TRUE) || GetLastError() == ERROR_FILE_EXISTS, "%s: %lu", wow, GetLastError());
-    }
-    for (int i = 0; i < 3; i++) {
-        snprintf(wow, sizeof wow, "%s\\SysWOW64\\%s", dir, names[i]);
+        if (with_files && sizeof(void *) == 8) CHECK(CopyFileA(at(&p, "llk_wow.dll"), wow, TRUE), "%s was there before (this needs a new prefix): %lu", wow, GetLastError());
         SetLastError(77);
         m = LoadLibraryA(wow);
         const DWORD e = GetLastError();
-        if (sizeof(void *) == 8) CHECK(!m && e == ERROR_BAD_EXE_FORMAT && !GetModuleHandleA(wow), "%s: %p, error %lu, GetModuleHandle %p", wow, (void *)m, e, (void *)GetModuleHandleA(wow));
-        else CHECK(m && GetModuleHandleA(wow) == m, "%s: %p, error %lu", wow, (void *)m, e);
+        if (sizeof(void *) == 8) CHECK(!m && e == ERROR_BAD_EXE_FORMAT && !GetModuleHandleA(wow), "%d %s: %p, error %lu, GetModuleHandle %p", with_files, wow, (void *)m, e, (void *)GetModuleHandleA(wow));
+        else CHECK(m && GetModuleHandleA(wow) == m, "%d %s: %p, error %lu", with_files, wow, (void *)m, e);
         snprintf(p, sizeof p, "%s\\System32\\%s", dir, names[i]);
         HMODULE s = LoadLibraryA(p);
         CHECK(s && GetModuleHandleA(p) == s && (sizeof(void *) == 8 || s == m), "%s: %p, error %lu", p, (void *)s, GetLastError());
