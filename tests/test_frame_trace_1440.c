@@ -20,6 +20,12 @@
  *             at once: "IdleThread" has waited, but not in that frame
  *   where     in three frames in a row a thread holds the frame up by computing for 100 ms: "OwnCode" in this program, "InTitania" in CompareStringOrdinal (after
  *             40 ms in which nobody computes, and reading 8 MB), "Spinner" in SleepEx(0). It prints the number of those calls
+ *             (TITANIA_FRAME_TEST=full: another thread computes too, half as much)
+ *   touch     a thread that touches 5000 new pages, while the presenting thread has touched 8000; then one that computes for 1100 ms (it is
+ *             looked at for 1000) and touches them after that
+ *   many      520 threads that sleep, then "LastThread" (a name of 70 bytes), which computes: its CPU time is not known; in a later frame a
+ *             wait for an event that runs into its time limit. The presenting thread has only Linux's name, cut within a
+ *             character by the kernel. Prints the names of the trace's own threads
  *   port      GetQueuedCompletionStatus without a time limit: "PostThread" posts a packet after 100 ms
  *   own       own_wait.so (LD_PRELOAD; TITANIA_FRAME_TEST=own calls it in each present) waits for 100 ms in a system call of its own
  *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
@@ -167,12 +173,12 @@ static double cpu_ms(void)
     GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
     return (((double)k.dwHighDateTime + (double)u.dwHighDateTime) * 4294967296.0 + k.dwLowDateTime + u.dwLowDateTime) / 1e4;
 }
-static HANDLE pipe_end;
+static HANDLE pipe_end, reading;
 static DWORD WINAPI write_later(void *unused)
 {
     DWORD n;
     (void)unused;
-    for (int i = 0; i < 2; i++) { Sleep(60); if (!WriteFile(pipe_end, "x", 1, &n, NULL)) DIE("WriteFile"); }
+    for (int i = 0; i < 2; i++) { WaitForSingleObject(reading, 20000); Sleep(60); if (!WriteFile(pipe_end, "x", 1, &n, NULL)) DIE("WriteFile"); }
     return 0;
 }
 static void overlapped_reads(void)
@@ -181,12 +187,14 @@ static void overlapped_reads(void)
     HANDLE r = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, 0, 1, 64, 64, 0, NULL);
     pipe_end = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (r == INVALID_HANDLE_VALUE || pipe_end == INVALID_HANDLE_VALUE) DIE("pipe");
+    reading = CreateEventW(NULL, FALSE, FALSE, NULL);   /* (bug: under load the byte was there before the read) */
     HANDLE t = CreateThread(NULL, 0, write_later, NULL, 0, NULL);
     for (int i = 0; i < 2; i++) {
         OVERLAPPED ov = { 0 };
         char c;
         DWORD n = 0;
         if (ReadFile(r, &c, 1, NULL, &ov) || GetLastError() != ERROR_IO_PENDING) DIE("ReadFile");
+        SetEvent(reading);
         if (!(i ? GetOverlappedResultEx(r, &ov, &n, 20000, TRUE) : GetOverlappedResult(r, &ov, &n, TRUE)) || n != 1) DIE("GetOverlappedResult");
     }
     WaitForSingleObject(t, 20000);
@@ -266,6 +274,66 @@ static DWORD WINAPI worker(void *arg)
     ReleaseSemaphore(fed, 1, NULL);
     Sleep(INFINITE);   /* (a thread that has ended has no name) */
     return 0;
+}
+static void touch_pages(int n)
+{
+    for (int i = 0; i < n; i += 250) {   /* (1 MB at a time: no huge page) */
+        volatile char *p = VirtualAlloc(NULL, 0x100000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) DIE("VirtualAlloc");
+        for (int k = 0; k < 250; k++) p[k * 0x1000] = 1;
+        VirtualFree((void *)p, 0, MEM_RELEASE);
+    }
+}
+static DWORD WINAPI toucher(void *unused)
+{
+    (void)unused;
+    named(L"Toucher");
+    for (int i = 0; i < 2; i++) {
+        WaitForSingleObject(go[0], INFINITE);
+        compute(i ? 1100 : 60);   /* (from the 18th ms on the frame is late) */
+        touch_pages(5000);
+        ReleaseSemaphore(fed, 1, NULL);
+    }
+    Sleep(INFINITE);
+    return 0;
+}
+static DWORD WINAPI sleeper(void *unused) { (void)unused; Sleep(INFINITE); return 0; }
+static DWORD WINAPI last_thread(void *unused)
+{
+    (void)unused;
+    named(L"LastThread\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4\xe4");
+    WaitForSingleObject(go[0], INFINITE);
+    compute(100);
+    ReleaseSemaphore(fed, 1, NULL);
+    Sleep(INFINITE);
+    return 0;
+}
+static DWORD WINAPI less_busy(void *unused) { (void)unused; for (;;) { compute(1); Sleep(1); } }
+static void linux_name(const char *name)
+{
+    char path[64];
+    DWORD n;
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", (unsigned long)GetCurrentThreadId());
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE || !WriteFile(f, name, (DWORD)strlen(name), &n, NULL)) DIE("the name");
+    CloseHandle(f);
+}
+static void own_threads(void)
+{
+    WIN32_FIND_DATAA d;
+    HANDLE find = FindFirstFileA("Z:\\proc\\self\\task\\*", &d);
+    if (find == INVALID_HANDLE_VALUE) DIE("the threads");
+    do {
+        char path[MAX_PATH + 32], name[32] = "";
+        DWORD n = 0;
+        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%s\\comm", d.cFileName);
+        HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) continue;
+        ReadFile(f, name, sizeof name - 1, &n, NULL);
+        CloseHandle(f);
+        if (!strncmp(name, "tt-frame", 8)) printf("OWN %s", name);
+    } while (FindNextFileA(find, &d));
+    FindClose(find);
 }
 static HANDLE port;
 static DWORD WINAPI poster(void *unused)
@@ -460,11 +528,25 @@ static int frames_on_a_device(const char *mode, bool other)
     }
     const bool where = !strcmp(mode, "where");
     if (where) {
+        const char *test = getenv("TITANIA_FRAME_TEST");
+        if (test && !strcmp(test, "full")) CloseHandle(CreateThread(NULL, 0, less_busy, NULL, 0, NULL));
         fed = CreateSemaphoreW(NULL, 0, 1, NULL);
         for (int k = 0; k < 3; k++) {
             go[k] = CreateEventW(NULL, FALSE, FALSE, NULL);
             CloseHandle(CreateThread(NULL, 0, worker, (void *)(INT_PTR)k, 0, NULL));
         }
+    }
+    const bool touch = !strcmp(mode, "touch"), many = !strcmp(mode, "many");
+    if (many) linux_name("PresentingName\xc3\xa4");   /* (16 bytes, it keeps 15) */
+    if (touch || many) {
+        fed = CreateSemaphoreW(NULL, 0, 1, NULL);
+        go[0] = CreateEventW(NULL, FALSE, FALSE, NULL);
+        for (int i = 0; many && i < 520; i++) {
+            HANDLE t = CreateThread(NULL, 0x10000, sleeper, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            if (!t) DIE("thread %d", i);
+            CloseHandle(t);
+        }
+        CloseHandle(CreateThread(NULL, 0, touch ? toucher : last_thread, NULL, 0, NULL));
     }
     for (int f = 0; f < (other ? 6 : FRAMES); f++) {
         if (other) {
@@ -479,8 +561,13 @@ static int frames_on_a_device(const char *mode, bool other)
         else if (where && f >= WARM && f < WARM + 3) {
             if (!SetEvent(go[f - WARM]) || WaitForSingleObject(fed, 60000) != WAIT_OBJECT_0) DIE("the worker");
         }
+        else if ((touch && (f == WARM || f == WARM + 3)) || (many && f == WARM)) {
+            if (touch) touch_pages(8000);
+            if (!SetEvent(go[0]) || WaitForSingleObject(fed, INFINITE) != WAIT_OBJECT_0) DIE("the thread");
+        }
+        else if (many && f == WARM + 3) { if (WaitForSingleObject(go[0], 100) != WAIT_TIMEOUT) DIE("the event"); }
         else if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
-        else if (fed && !idle && !where) {
+        else if (fed && !idle && !where && !touch && !many) {
             if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder");
             if (f == WARM + 3) Sleep(25);   /* (both threads wait again before the frame ends: that must not hide the long wait) */
         }
@@ -489,7 +576,7 @@ static int frames_on_a_device(const char *mode, bool other)
             VkResult r = vkWaitForPresentKHR(dev, target[0].sc, 1000, 100000000);
             if (r != VK_TIMEOUT) DIE("vkWaitForPresentKHR -> %d", (int)r);
         }
-        else if (f == WARM && !waits_in_present && !where && strcmp(mode, "own")) long_frame(mode, dev);
+        else if (f == WARM && !waits_in_present && !where && strcmp(mode, "own") && !touch && !many) long_frame(mode, dev);
         else Sleep(12);
         uint32_t index[2];
         VkSwapchainKHR sc[2];
@@ -546,6 +633,7 @@ static int frames_on_a_device(const char *mode, bool other)
     }
     if (other) return 1;
     if (where) printf("SPUN %d\n", spun);
+    if (many) own_threads();
     if (feeding[0]) { stop_crunching = true; SetEvent(all_fed); WaitForMultipleObjects(2, feeding, TRUE, 20000); }
     VK(vkDeviceWaitIdle(dev));
     for (uint32_t k = 0; k < targets; k++) vkDestroySwapchainKHR(dev, target[k].sc, NULL);

@@ -41,6 +41,9 @@ case $mode in
         lines=$(printf '%s\n' "$out" | grep '\]   [0-9]* "[^"]*" .* was in: ')
         if [ "$TITANIA_FRAME_TEST" = refuse ]; then
             [ "$said" = 1 ] && [ -z "$lines" ] || { echo "FAIL: said $said times that the kernel refuses it"; exit 1; }
+        elif [ "$TITANIA_FRAME_TEST" = full ]; then
+            printf '%s\n' "$out" | grep -q '\]   [0-9]* "OwnCode" computed most, but the kernel gave no samples of it: Too many open files$' && [ "$said" = 0 ] && [ -z "$lines" ] ||
+                { echo "FAIL: not why there are no samples"; exit 1; }
         else
             [ "$said" = 0 ] || { echo "FAIL: the kernel refuses it here"; exit 1; }
             in='" from [0-9.]* to [0-9.]* ms into the frame of [0-9.]* ms (\([2-9]\|1[0-9]\)[0-9]\.[0-9] ms on the CPU) was in: '
@@ -49,6 +52,14 @@ case $mode in
             zero=$(printf '%s\n' "$lines" | sed -n "s/.*\"Spinner${in}\(kernel\|Titania\|libc.so.6\|linux-gate.so.1\) .*; SleepEx(0) \([0-9]*\) x.*/\3/p")
             [ "${zero:-0}" -ge 1000 ] && [ "$zero" -le "$(printf '%s\n' "$out" | sed -n 's/^SPUN //p')" ] || { echo "FAIL: ${zero:-no} sleeps of no time"; exit 1; }
         fi ;;
+    touch) printf '%s\n' "$out" | sed -n 's/.*\]   [0-9]* "Toucher" from .*; \([0-9]*\) page faults + [0-9]* from the disk; SleepEx(0) 0 x.*/\1/p' |
+            awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { print "its page faults: " a ", " b; exit !(NR == 2 && a >= 5000 && a < 8000 && b < 1000) }' ||
+            { echo "FAIL: not the page faults of the thread"; exit 1; } ;;
+    many) printf '%s\n' "$out" | iconv -f UTF-8 -t UTF-16 >/dev/null || { echo "FAIL: a name is cut within a character"; exit 1; }
+        printf '%s\n' "$out" | grep -q '\]   in that frame: thread [0-9]* "PresentingName" ' || { echo "FAIL: the name that the kernel cut"; exit 1; }
+        printf '%s\n' "$out" | grep -q '; on the CPU in the last [0-9.]* ms: .*"LastThread[^"]*" not measured' || { echo "FAIL: the thread behind the 512th"; exit 1; }
+        printf '%s\n' "$out" | grep -q "waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for an event until its time limit at test_frame_trace_1440.exe+0x" || { echo "FAIL: the time limit"; exit 1; }
+        [ "$(printf '%s\n' "$out" | grep -c '^OWN tt-frame')" = 2 ] || { echo "FAIL: the names of the trace's own threads"; exit 1; } ;;
     port) printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for a wake at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"PostThread\", which waited $ms for time at " || { echo "FAIL: no line for the thread that posted"; exit 1; } ;;
     own) printf '%s\n' "$out" | grep -A2 "\] frame hitch: .*present \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms" | grep "\]   $ms into the present: [a-z_0-9.]* (system call [0-9]*) from own_wait.so+0x[0-9a-f]*[ ,]" || { echo "FAIL: not the library that waits"; exit 1; } ;;
     shown) printf '%s\n' "$hitches" | grep -q "present waits \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the present wait"; exit 1; } ;;

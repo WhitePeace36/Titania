@@ -10161,7 +10161,7 @@ src/ole32_propset.cpp          ^test_disk_full_1440 (sets|full)
 src/cfb.cpp                    ^test_disk_full_1440 full
 src/propsys.cpp                ^test_disk_full_1440 sets
 src/setupapi_inf.cpp           ^test_disk_full_1440 drivers
-src/util/flock_ns.h            ^test_disk_full_1440 lock
+src/util/flock_ns.h            ^test_disk_full_1440 (lock|excl)
 tests/test_disk_full_1440.c    ^test_disk_full_1440\b
 tests/disk_full.sh             ^test_disk_full_1440\b
 tests/norename.c               ^test_disk_full_1440 excl
@@ -10459,3 +10459,9 @@ src/ws2_32_sock.cpp               ^test_loaded_modules_1440 \(
 src/proton_ntdll.cpp              ^test_loaded_modules_1440 trace\b
 src/version.cpp                   ^test_loaded_modules_1440 trace\b
 tests/test_loaded_modules_1440.c  ^test_loaded_modules_1440\b
+# test_wwm_log_1440 (tests/wwm_log_1440.sh): the table of descriptors at the start, how a game ended
+src/process.cpp                ^test_wwm_log_1440 table\b
+src/spawn.cpp                  ^test_wwm_log_1440 (ends|killed)\b
+src/steam.cpp                  ^test_wwm_log_1440 (ends|killed)\b
+tests/test_wwm_log_1440.c      ^test_wwm_log_1440\b
+tests/wwm_log_1440.sh          ^test_wwm_log_1440\b

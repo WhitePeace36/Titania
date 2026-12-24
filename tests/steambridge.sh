@@ -186,6 +186,11 @@ EOF
 np; out=$(cd "$T/alone523" && env -u TITANIA_PROTON HOME="$T/nosteam" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/sc523" TITANIA_PREFIX="$P" "$R" "$T/alone523/steambridge.exe" load-dll-dir "$SC" 2>"$T/err")
 ck "Proton multi-library discovery (STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfolders.vdf + lsteamclient preference + LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)" \
     'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+ck "the stubs of the redirected client are not in the default log" '! grep -q "unresolved, stubbing" "$T/err"'
+if [ "$SC" = steamclient64.dll ]; then
+    out=$(cd "$T/alone523" && env -u TITANIA_PROTON HOME="$T/nosteam" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/sc523" TITANIA_PREFIX="$P" TITANIA_DEBUG=1 "$R" "$T/alone523/steambridge.exe" load-dll-dir "$SC" 2>"$T/err")
+    ck "with TITANIA_DEBUG=1 they are" 'grep -q "tier0_s64.dll!Plat_DebugString unresolved, stubbing" "$T/err"'
+fi
 }
 
 parent() { steam_home

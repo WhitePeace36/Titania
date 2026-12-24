@@ -3469,7 +3469,16 @@ int main(int argc, char **argv)
     setenv("allow_glsl_extension_directive_midshader", "true", 0);
     /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's
      * soft limit of 1024 is far below that (host programs Titania starts inherit the raised limit) */
-    if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < rl.rlim_max) { rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl); }
+    if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl)) {
+        if (rl.rlim_cur < rl.rlim_max) { rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl); }
+        /* the kernel's table grows to 4096 (33 KB) now, before the first thread. Bug: with threads whoever opens a file that does not
+         * fit waits for all processors, 3 to 11 ms at each doubling: a stutter while a game opened its files */
+        if (const int any = open("/", O_PATH | O_CLOEXEC); any >= 0) {
+            const int high = fcntl(any, F_DUPFD_CLOEXEC, (int)std::min<rlim_t>(rl.rlim_cur, 4096) - 1);
+            if (high >= 0) close(high);
+            close(any);
+        }
+    }
     signal(SIGXFSZ, SIG_IGN);   /* a write past RLIMIT_FSIZE fails with an error (bug: it ended the process); host programs get the default back */
     int ai = 1;
     while (ai < argc && argv[ai][0] == '-') {
