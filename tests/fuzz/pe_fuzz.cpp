@@ -1,7 +1,7 @@
 /* PE images as the loader validates them (src/loader.cpp): map_pe's DOS/NT header checks and
  * pe_image_size; the image laid out as map_pe does (headers, then each section's raw data), relocated by
  * a delta (apply_relocations), the TLS directory (tls_dir_ok), exports (find_export by every name and
- * by ordinal; depth 9 so a forwarder is checked but not loaded), imports (import_dir_ok, then
+ * by ordinal; depth 32, the most, so a forwarder is checked but not loaded), imports (import_dir_ok, then
  * image_imports with the delay-load table), the resource tree (res_root_at, res_locate at every level
  * for common types, names and languages); and file_scan, the redistributable scan that reads imports
  * and the manifest from the file. Images bigger than 64 MiB are not laid out. */
@@ -23,12 +23,12 @@ static void exports(tt_module *m)
         const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(m->base + dd->VirtualAddress);
         const DWORD *names = (const DWORD *)(m->base + ed->AddressOfNames);
         for (DWORD i = 0; i < ed->NumberOfNames && i < 64; i++)
-            if (rva_str(m->base, m->size, names[i])) sink += (uintptr_t)find_export(m, (const char *)m->base + names[i], 0, 9);
-        for (DWORD o = ed->Base; o < ed->Base + 4 && o <= 0xFFFF; o++) sink += (uintptr_t)find_export(m, nullptr, (WORD)o, 9);
+            if (rva_str(m->base, m->size, names[i])) sink += (uintptr_t)find_export(m, (const char *)m->base + names[i], 0, 32);
+        for (DWORD o = ed->Base; o < ed->Base + 4 && o <= 0xFFFF; o++) sink += (uintptr_t)find_export(m, nullptr, (WORD)o, 32);
     }
-    sink += (uintptr_t)find_export(m, "DllMain", 0, 9);
-    sink += (uintptr_t)find_export(m, "zzzz", 0, 9);
-    sink += (uintptr_t)find_export(m, nullptr, 1, 9);
+    sink += (uintptr_t)find_export(m, "DllMain", 0, 32);
+    sink += (uintptr_t)find_export(m, "zzzz", 0, 32);
+    sink += (uintptr_t)find_export(m, nullptr, 1, 32);
 }
 
 static void resources(uint8_t *base, size_t size)
