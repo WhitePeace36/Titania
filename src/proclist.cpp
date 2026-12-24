@@ -466,6 +466,17 @@ void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, cons
     p.create_time = host ? session0_create_time(ct) : ct;
     if (!p.image.empty()) write_entry(f, ".ptmp", p, false);
 }
+void tt_proclist_register_light_host(pid_t pid, const char *unix_exe, const WCHAR *cmdline, DWORD parent, uint64_t peb, uint32_t wow64)
+{
+    std::string f = entry_file((DWORD)pid);
+    if (f.empty()) return;
+    tt_procinfo p{ (DWORD)pid, parent, image_path(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
+    p.peb = peb;
+    p.session = 0;
+    p.wow64 = wow64;
+    p.create_time = session0_create_time(creation_time(pid));
+    if (!p.image.empty()) write_entry(f, ".ptmp", p, false);
+}
 void tt_proclist_unregister(void)
 {
     if (!tt_main_module) return;

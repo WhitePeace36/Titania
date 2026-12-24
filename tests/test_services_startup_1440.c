@@ -89,6 +89,7 @@ static DWORD WINAPI slot_handler(DWORD code, DWORD ev, void *data, void *ctx)
         return NO_ERROR;
     }
     if (code == SERVICE_CONTROL_INTERROGATE) return NO_ERROR;
+    if (code == 128) { Sleep(700); return NO_ERROR; }
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
@@ -178,6 +179,14 @@ static int run_service_mode(int argc, WCHAR **argv)
     return 1;
 }
 
+/* Helper thread for SCM-6 wedged-dispatcher timeout check */
+static DWORD WINAPI send_wedge_ctrl(void *arg)
+{
+    SERVICE_STATUS st = {};
+    ControlService((SC_HANDLE)arg, 128, &st);
+    return 0;
+}
+
 /* ---------------- SCM-6: SERVICE_WIN32_SHARE_PROCESS ---------------- */
 static void test_scm6_share(const WCHAR *logdir)
 {
@@ -244,8 +253,41 @@ static void test_scm6_share(const WCHAR *logdir)
     CHECK(pidu != 0 && pidu != pid1, "SCM-6 OWN_PROCESS must spawn separate process (pid1=%lu pidu=%lu)",
           (unsigned long)pid1, (unsigned long)pidu);
 
-    /* Stopping TssShare1 must leave TssShare2 RUNNING in pid1 */
+    /* Stopping TssShare2 while TssShare1 runs, then wedging dispatcher on custom control 128:
+     * StartService(TssShare2) must time out with 1053 and NOT spawn a duplicate process! */
     SERVICE_STATUS st = {};
+    CHECK(ControlService(h2, SERVICE_CONTROL_STOP, &st), "SCM-6 stop TssShare2 (pre-wedge) err=%lu", GetLastError());
+    CHECK(wait_state(h2, SERVICE_STOPPED, 3000), "SCM-6 TssShare2 STOPPED (pre-wedge)");
+    {
+        HKEY ck = NULL;
+        DWORD old_to = 0, old_sz = sizeof old_to, old_ty = 0, had_to = 0;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control", 0, KEY_READ | KEY_WRITE, &ck) == 0) {
+            had_to = (RegQueryValueExW(ck, L"ServicesPipeTimeout", NULL, &old_ty, (BYTE *)&old_to, &old_sz) == 0);
+            DWORD to = 300;
+            RegSetValueExW(ck, L"ServicesPipeTimeout", 0, REG_DWORD, (const BYTE *)&to, sizeof to);
+            HANDLE wt = CreateThread(NULL, 0, send_wedge_ctrl, h1, 0, NULL);
+            Sleep(80);
+            SetLastError(0);
+            BOOL ok_w = StartServiceW(h2, 0, NULL);
+            DWORD err_w = GetLastError(), pid_w = 0;
+            DWORD st_w = query_state(h2, &pid_w, NULL);
+            CHECK(!ok_w && err_w == ERROR_SERVICE_REQUEST_TIMEOUT && st_w == SERVICE_STOPPED && pid_w == 0,
+                  "SCM-6 wedged share host: ok=%d err=%lu state=%lu pid=%lu (want 0/1053/1/0, no dup proc)",
+                  ok_w, (unsigned long)err_w, (unsigned long)st_w, (unsigned long)pid_w);
+            if (wt) { WaitForSingleObject(wt, 3000); CloseHandle(wt); }
+            if (had_to) RegSetValueExW(ck, L"ServicesPipeTimeout", 0, old_ty, (const BYTE *)&old_to, old_sz);
+            else RegDeleteValueW(ck, L"ServicesPipeTimeout");
+            RegCloseKey(ck);
+        }
+        /* After dispatcher unblocks, TssShare2 must still join pid1 cleanly */
+        CHECK(StartServiceW(h2, 0, NULL) && wait_state(h2, SERVICE_RUNNING, 3000), "SCM-6 restart TssShare2 after wedge");
+        DWORD pid2_re = 0;
+        query_state(h2, &pid2_re, NULL);
+        CHECK(pid2_re == pid1, "SCM-6 restart after wedge must still share pid1 (pid1=%lu pid2=%lu)",
+              (unsigned long)pid1, (unsigned long)pid2_re);
+    }
+
+    /* Stopping TssShare1 must leave TssShare2 RUNNING in pid1 */
     CHECK(ControlService(h1, SERVICE_CONTROL_STOP, &st), "SCM-6 stop TssShare1 err=%lu", GetLastError());
     CHECK(wait_state(h1, SERVICE_STOPPED, 3000), "SCM-6 TssShare1 STOPPED");
     DWORD pid2_after = 0;
@@ -510,17 +552,25 @@ static void test_sv3_notify_a(void)
 }
 
 /* ---------------- SV-2: Task Scheduler waits on pidfd (no 100ms / 1s polling while task runs) ---------------- */
+static unsigned long win_to_linux_pid(DWORD win_pid)
+{
+    /* src/util/win_id.h: tt_win_id(id) = 4 * id + 4 */
+    return win_pid > 4 ? (unsigned long)((win_pid - 4) / 4) : 0ul;
+}
+
 static unsigned long long proc_vol_switches(DWORD win_pid)
 {
     char pat[80], path[128], line[256];
-    snprintf(pat, sizeof pat, "Z:\\proc\\%lu\\task\\*", (unsigned long)(win_pid / 4));
+    unsigned long lpid = win_to_linux_pid(win_pid);
+    if (!lpid) return 0;
+    snprintf(pat, sizeof pat, "Z:\\proc\\%lu\\task\\*", lpid);
     WIN32_FIND_DATAA fd;
     HANDLE ff = FindFirstFileA(pat, &fd);
     if (ff == INVALID_HANDLE_VALUE) return 0;
     unsigned long long total = 0;
     do {
         if (fd.cFileName[0] < '0' || fd.cFileName[0] > '9') continue;
-        snprintf(path, sizeof path, "Z:\\proc\\%lu\\task\\%s\\status", (unsigned long)(win_pid / 4), fd.cFileName);
+        snprintf(path, sizeof path, "Z:\\proc\\%lu\\task\\%s\\status", lpid, fd.cFileName);
         FILE *f = fopen(path, "r");
         if (!f) continue;
         while (fgets(line, sizeof line, f)) {
@@ -534,12 +584,26 @@ static unsigned long long proc_vol_switches(DWORD win_pid)
 
 static void test_sv2_sched(const WCHAR *logdir)
 {
-    WCHAR cmd[2 * MAX_PATH];
+    WCHAR cmd[2 * MAX_PATH], xml_path[MAX_PATH];
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi = {};
-    swprintf(cmd, 2 * MAX_PATH,
-             L"schtasks.exe /create /f /tn TssSv2Sleep /sc once /st 23:59 /tr \"\\\"%ls\\\" sleep_task \\\"%ls\\\"\"",
-             self, logdir);
+    /* Use P106751991D (> INT64_MAX/1000 s) to also verify in->limit * 1000 does not overflow into busy-spin. */
+    swprintf(xml_path, MAX_PATH, L"%ls\\sv2_task.xml", logdir);
+    {
+        FILE *xf = _wfopen(xml_path, L"wb");
+        CHECK(xf != NULL, "SV-2 write task xml");
+        if (xf) {
+            fprintf(xf,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+                "  <Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>\n"
+                "  <Settings><ExecutionTimeLimit>P106751991D</ExecutionTimeLimit><Enabled>true</Enabled></Settings>\n"
+                "  <Actions><Exec><Command>%ls</Command><Arguments>sleep_task \"%ls\"</Arguments></Exec></Actions>\n"
+                "</Task>\n", self, logdir);
+            fclose(xf);
+        }
+    }
+    swprintf(cmd, 2 * MAX_PATH, L"schtasks.exe /create /f /tn TssSv2Sleep /xml \"%ls\"", xml_path);
     CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "SV-2 schtasks /create");
     if (pi.hProcess) { WaitForSingleObject(pi.hProcess, 5000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
 
@@ -584,14 +648,24 @@ static void test_sv2_sched(const WCHAR *logdir)
     CHECK(saw_done, "SV-2 sleep_task did not finish");
 }
 
-/* ---------------- PERF-4: Service hosts present with correct parent/session ---------------- */
+/* ---------------- PERF-4: Service hosts present with correct parent/session/PEB ---------------- */
+typedef LONG (NTAPI *pNtQueryInformationProcess)(HANDLE, ULONG, void *, ULONG, ULONG *);
+typedef struct {
+    PVOID Reserved1;
+    PVOID PebBaseAddress;
+    PVOID Reserved2[2];
+    ULONG_PTR UniqueProcessId;
+    PVOID Reserved3;
+} PBI_BASIC;
+
 static void test_perf4_hosts(void)
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     CHECK(snap != INVALID_HANDLE_VALUE, "PERF-4 snapshot");
     if (snap == INVALID_HANDLE_VALUE) return;
     DWORD svc_pid = 0, exp_pid = 0;
-    int svchosts = 0, bad_parent = 0;
+    int svchosts = 0, bad_parent = 0, checked_peb = 0;
+    pNtQueryInformationProcess qip = (pNtQueryInformationProcess)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
     PROCESSENTRY32W pe = { sizeof pe };
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
         if (!_wcsicmp(pe.szExeFile, L"services.exe")) svc_pid = pe.th32ProcessID;
@@ -607,10 +681,30 @@ static void test_perf4_hosts(void)
             DWORD sess = 99;
             CHECK(ProcessIdToSessionId(pe.th32ProcessID, &sess) && sess == 0,
                   "PERF-4 svchost %lu session %lu", (unsigned long)pe.th32ProcessID, (unsigned long)sess);
+#ifdef _WIN64
+            if (qip && !checked_peb) {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+                if (hp) {
+                    PBI_BASIC pbi = {};
+                    ULONG retl = 0;
+                    LONG st = qip(hp, 0, &pbi, sizeof pbi, &retl);
+                    BYTE buf[16] = {};
+                    SIZE_T got = 0;
+                    CHECK(st == 0 && pbi.PebBaseAddress != NULL && ReadProcessMemory(hp, pbi.PebBaseAddress, buf, sizeof buf, &got) && got == sizeof buf,
+                          "PERF-4 light svchost %lu PBI st=%#lx peb=%p rpm=%zu",
+                          (unsigned long)pe.th32ProcessID, (unsigned long)st, pbi.PebBaseAddress, (size_t)got);
+                    CloseHandle(hp);
+                    checked_peb = 1;
+                }
+            }
+#else
+            checked_peb = 1;
+#endif
         }
     }
     CloseHandle(snap);
-    CHECK(svchosts >= 7 && bad_parent == 0, "PERF-4 svchosts=%d bad_parent=%d", svchosts, bad_parent);
+    CHECK(svchosts >= 7 && bad_parent == 0 && checked_peb == 1,
+          "PERF-4 svchosts=%d bad_parent=%d checked_peb=%d", svchosts, bad_parent, checked_peb);
 }
 
 /* ---------------- SCM-3: Stopped service whose process lives on ---------------- */
@@ -642,13 +736,56 @@ static void test_scm3_linger(const WCHAR *logdir)
           (unsigned long)pid1, (unsigned long)pid2);
     CHECK(ControlService(h, SERVICE_CONTROL_STOP, &st) && wait_state(h, SERVICE_STOPPED, 3000), "SCM-3 second stop");
 
-    /* Write both Windows PIDs (Linux PID = win_pid / 4) for the shell wrapper to verify reaping after session ends */
+    /* Write both Linux PIDs (tt_win_id(id) = 4*id + 4) for the shell wrapper to verify reaping after session ends */
     char b[128];
-    snprintf(b, sizeof b, "%lu\n%lu\n", (unsigned long)(pid1 / 4), (unsigned long)(pid2 / 4));
+    snprintf(b, sizeof b, "%lu\n%lu\n", win_to_linux_pid(pid1), win_to_linux_pid(pid2));
     write_log(L"scm3_linux_pids", b);
 
     DeleteService(h);
     CloseServiceHandle(h);
+
+    /* PERF-4 DelayedAutoStart setup: leave one DelayedAutoStart-only service for the next session check */
+    delete_svc(L"TssDelayedOnly");
+    SC_HANDLE hd = CreateServiceW(scm, L"TssDelayedOnly", L"TssDelayedOnly", SERVICE_ALL_ACCESS,
+                                  SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                  cmd, NULL, NULL, NULL, NULL, NULL);
+    CHECK(hd != NULL, "PERF-4 DelayedAutoStart CreateService err=%lu", GetLastError());
+    if (hd) {
+        SERVICE_DELAYED_AUTO_START_INFO di = { TRUE };
+        CHECK(ChangeServiceConfig2W(hd, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &di),
+              "PERF-4 ChangeServiceConfig2 DelayedAutoStart err=%lu", GetLastError());
+        CloseServiceHandle(hd);
+    }
+}
+
+static void test_perf4_delayed_check(void)
+{
+    /* Winmgmt lives in the netsvcs group: with a DelayedAutoStart-only service installed, netsvcs must
+     * run full svchost.exe (TITANIA_SERVICE=netsvcs in /proc/<pid>/environ), not the passive light host. */
+    SC_HANDLE hs = OpenServiceW(scm, L"Winmgmt", SERVICE_QUERY_STATUS);
+    DWORD pid = 0;
+    CHECK(hs && query_state(hs, &pid, NULL) == SERVICE_RUNNING && pid != 0,
+          "PERF-4 delayed_check Winmgmt pid=%lu", (unsigned long)pid);
+    if (hs) CloseServiceHandle(hs);
+    int found_env = 0;
+    if (pid) {
+        char path[80];
+        snprintf(path, sizeof path, "Z:\\proc\\%lu\\environ", win_to_linux_pid(pid));
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+            for (size_t i = 0; i < n; ) {
+                size_t len = strlen(buf + i);
+                if (!strcmp(buf + i, "TITANIA_SERVICE=netsvcs")) { found_env = 1; break; }
+                i += len + 1;
+            }
+        }
+    }
+    CHECK(found_env, "PERF-4 DelayedAutoStart-only prefix must run full netsvcs svchost (win_pid=%lu)", (unsigned long)pid);
+    delete_svc(L"TssDelayedOnly");
 }
 
 int wmain(int argc, WCHAR **argv)
@@ -673,13 +810,14 @@ int wmain(int argc, WCHAR **argv)
     CHECK(scm != NULL, "OpenSCManagerW err=%lu", GetLastError());
     if (!scm) return 1;
 
-    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"perf4")) test_perf4_hosts();
-    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"scm6"))  test_scm6_share(logdir);
-    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"scm7"))  test_scm7_reg(logdir);
-    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"scm8"))  test_scm8_timeout(logdir);
-    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"sv3"))   test_sv3_notify_a();
-    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"sv2"))   test_sv2_sched(logdir);
+    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"scm") || !wcscmp(mode, L"perf4")) test_perf4_hosts();
+    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"scm") || !wcscmp(mode, L"scm6"))  test_scm6_share(logdir);
+    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"scm") || !wcscmp(mode, L"scm7"))  test_scm7_reg(logdir);
+    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"sv")  || !wcscmp(mode, L"scm8"))  test_scm8_timeout(logdir);
+    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"sv")  || !wcscmp(mode, L"sv3"))   test_sv3_notify_a();
+    if (!wcscmp(mode, L"all") || !wcscmp(mode, L"sv")  || !wcscmp(mode, L"sv2"))   test_sv2_sched(logdir);
     if (!wcscmp(mode, L"linger"))                         test_scm3_linger(logdir);
+    if (!wcscmp(mode, L"delayed_check"))                  test_perf4_delayed_check();
 
     CloseServiceHandle(scm);
     if (!fails) printf("SERVICES STARTUP 1440 OK (%ls)\n", mode);

@@ -1915,10 +1915,10 @@ static std::string state_clock(int fd)
     (void)futimens(fd, ts);
     return std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
 }
-/* the runtime running host_cmd (a Windows command line, its program's path without blanks) as service process svc: a new
- * session, the prefix's default environment, stdio on /dev/null, fd3 at 3, fd4 (if >= 0: a shared host's svchost.lock)
- * at 4. 0 or the posix_spawn error; *unix_exe: the program's Linux path (malloc'd) */
-static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, int fd4, pid_t *pid, char **unix_exe, bool boot = false)
+/* Common runtime-resolution, argv/env, stdio, cwd, and posix_spawn helper for service hosts and the lightweight
+ * passive svchost batch launcher (PERF-4). Returns 0 or posix_spawn error; *unix_exe is malloc'd on success. */
+static int spawn_host_exec(const char *host_cmd, const std::vector<std::string> &extra_env,
+                           const std::vector<int> &dup_fds, pid_t *pid, char **unix_exe)
 {
     std::vector<std::string> words;
     for (size_t i = 0, e; i < strlen(host_cmd); i = e + 1) {
@@ -1964,11 +1964,8 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     for (char **e = environ; *e; e++) if (keep_env(*e)) { if (!strncmp(*e, "TITANIA32=", 10)) has_tt32 = true; ev.push_back(*e); }
     if (!TT_64 && use_64 && !has_tt32 && !strstr(self_exe, "-preloader")) ev.push_back(std::string("TITANIA32=") + self_exe);
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
-    if (svc && *svc) ev.push_back(std::string("TITANIA_SERVICE=") + svc);
-    ev.push_back("TITANIA_SERVICE_LOCKFD=3");
     ev.push_back("TITANIA_SERVICES_ENV=1");   /* its children's, too (proton.cpp) */
-    if (boot) ev.push_back("TITANIA_BOOT_SERVICES=1");
-    if (svc && !strcmp(svc, "services")) ev.push_back("TITANIA_SESSION_START=" + state_clock(fd3));
+    ev.insert(ev.end(), extra_env.begin(), extra_env.end());
     std::vector<char *> argv, envp;
     for (auto &x : av) argv.push_back(x.data());
     for (auto &x : ev) envp.push_back(x.data());
@@ -1976,9 +1973,8 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
     bool quiet = !getenv("TITANIA_SCHED_STDERR");
     for (int i = 0; i < 3; i++) if (i < 2 || quiet) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&fa, fd3, 3);
-    if (fd4 >= 0) posix_spawn_file_actions_adddup2(&fa, fd4, 4);
-    posix_spawn_file_actions_addclosefrom_np(&fa, fd4 >= 0 ? 5 : 4);
+    for (size_t i = 0; i < dup_fds.size(); i++) posix_spawn_file_actions_adddup2(&fa, dup_fds[i], 3 + (int)i);
+    posix_spawn_file_actions_addclosefrom_np(&fa, 3 + (int)dup_fds.size());
     /* in system32, as Windows' services (bug: the directory of the program that started it, which it then kept from
      * being removed or renamed for as long as it runs) */
     char *cwd = tt_win_to_unix("C:\\windows\\system32");
@@ -1993,6 +1989,17 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     if (r) free(exe);
     else *unix_exe = exe;
     return r;
+}
+static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, int fd4, pid_t *pid, char **unix_exe, bool boot = false)
+{
+    std::vector<std::string> extra;
+    if (svc && *svc) extra.push_back(std::string("TITANIA_SERVICE=") + svc);
+    extra.push_back("TITANIA_SERVICE_LOCKFD=3");
+    if (boot) extra.push_back("TITANIA_BOOT_SERVICES=1");
+    if (svc && !strcmp(svc, "services")) extra.push_back("TITANIA_SESSION_START=" + state_clock(fd3));
+    std::vector<int> fds = { fd3 };
+    if (fd4 >= 0) fds.push_back(fd4);
+    return spawn_host_exec(host_cmd, extra, fds, pid, unix_exe);
 }
 static void reap_later(pid_t pid)
 {
@@ -2149,118 +2156,52 @@ static std::string host_name(int g)
     return std::string(k, strcspn(k, " "));
 }
 static DWORD host_listed(int g) { return listed(host_file(g, "")); }
-static bool autostart_installed(void);
+static bool any_autostart_installed(bool *immediate = nullptr);
+extern void tt_proclist_register_light_host(pid_t pid, const char *unix_exe, const WCHAR *cmdline, DWORD parent, uint64_t peb, uint32_t wow64);
 /* PERF-4: spawn all needed passive svchost.exe group hosts via ONE lightweight titania process (tt_svchost_light_main
- * forks the remaining groups before PE/registry/PEB/thread init, returning (group, pid) pairs over ready_pipe). */
+ * forks the remaining groups before PE/registry/PEB/thread init, returning (group, pid, peb, wow64) over ready pipe). */
 static void spawn_passive_svchost_batch(const std::vector<int> &groups, const std::vector<int> &lock_fds, DWORD parent,
                                         std::vector<DWORD> *out_pids, bool *failed)
 {
     if (out_pids) out_pids->assign(groups.size(), 0);
     if (groups.empty() || groups.size() != lock_fds.size()) return;
-    char runtime[PATH_MAX] = {}, self_exe[PATH_MAX] = {};
-    if (!tt_exe_link_path("/proc/self/exe", self_exe)) { if (failed) *failed = true; return; }
-    bool use_64 = TT_64;
-    if (!TT_64) {
-        extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);
-        char cand[4][PATH_MAX];
-        struct stat me;
-        bool have_me = !stat("/proc/self/exe", &me);
-        if (tt_other_runtime_candidates(cand)) {
-            for (const auto &c : cand) {
-                if (!c[0] || access(c, X_OK)) continue;
-                struct stat st;
-                if (have_me && !stat(c, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) continue;
-                snprintf(runtime, sizeof runtime, "%s", c);
-                use_64 = true;
-                break;
-            }
-        }
-    }
-    char exec[PATH_MAX];
-    const char *file = runtime[0] ? runtime : tt_runtime_exec(exec);
-    struct HostRedirGuard {
-        DWORD saved;
-        explicit HostRedirGuard(bool off) : saved(tt_wow64_fsredir_off) { if (off) tt_wow64_fsredir_off = true; }
-        ~HostRedirGuard() { tt_wow64_fsredir_off = saved; }
-    } redir_(use_64);
-    const char *first_cmd = host_cmd(groups[0]);
-    std::vector<std::string> words;
-    for (size_t i = 0, e; i < strlen(first_cmd); i = e + 1) {
-        e = i; while (first_cmd[e] && first_cmd[e] != ' ') e++;
-        words.emplace_back(first_cmd + i, e - i);
-        if (!first_cmd[e]) break;
-    }
-    char *exe = tt_win_to_unix(words[0].c_str());
-    if (!exe || access(exe, R_OK)) { free(exe); if (failed) *failed = true; return; }
     int all = open_lock("svchost.lock");
-    if (all < 0) { free(exe); return; }
+    if (all < 0) return;
     flock(all, LOCK_SH | LOCK_NB);
     int rp[2] = { -1, -1 };
-    if (pipe2(rp, O_CLOEXEC)) { close(all); free(exe); return; }
+    if (pipe2(rp, O_CLOEXEC)) { close(all); return; }
     /* Move source fds >= 24 so adddup2 to 3, 4, 5..5+k-1 can never collide with a later source fd */
-    auto dup_hi = [](int fd) -> int { int n = fcntl(fd, F_DUPFD_CLOEXEC, 24); return n; };
-    int hi_rp1 = dup_hi(rp[1]);
-    int hi_all = dup_hi(all);
-    std::vector<int> hi_locks;
-    hi_locks.reserve(lock_fds.size());
+    auto dup_hi = [](int fd) -> int { return fcntl(fd, F_DUPFD_CLOEXEC, 24); };
+    std::vector<int> hi_fds;
+    hi_fds.reserve(2 + lock_fds.size());
+    int hi_rp1 = dup_hi(rp[1]), hi_all = dup_hi(all);
+    close(rp[1]); close(all);
     bool fds_ok = hi_rp1 >= 0 && hi_all >= 0;
+    if (hi_rp1 >= 0) hi_fds.push_back(hi_rp1);
+    if (hi_all >= 0) hi_fds.push_back(hi_all);
     for (int fd : lock_fds) {
         int h = fds_ok ? dup_hi(fd) : -1;
         if (h < 0) fds_ok = false;
-        hi_locks.push_back(h);
+        else hi_fds.push_back(h);
     }
-    close(rp[1]); rp[1] = -1;
-    close(all); all = -1;
     if (!fds_ok) {
-        if (hi_rp1 >= 0) close(hi_rp1);
-        if (hi_all >= 0) close(hi_all);
-        for (int h : hi_locks) if (h >= 0) close(h);
+        for (int h : hi_fds) close(h);
         close(rp[0]);
-        free(exe);
         return;
     }
     std::string spec;
     for (size_t i = 0; i < groups.size(); i++) { if (i) spec += ','; spec += std::to_string(groups[i]); }
-    std::vector<std::string> av = { "titania", "--", exe };
-    av.insert(av.end(), words.begin() + 1, words.end());
-    extern char **environ;
-    std::vector<std::string> ev;
-    bool has_tt32 = false;
-    for (char **e = environ; *e; e++) if (keep_env(*e)) { if (!strncmp(*e, "TITANIA32=", 10)) has_tt32 = true; ev.push_back(*e); }
-    if (!TT_64 && use_64 && !has_tt32 && !strstr(self_exe, "-preloader")) ev.push_back(std::string("TITANIA32=") + self_exe);
-    ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
-    ev.push_back("TITANIA_SVCHOST_LIGHT=" + spec);
-    ev.push_back("TITANIA_SERVICES_ENV=1");
-    std::vector<char *> argv, envp;
-    for (auto &x : av) argv.push_back(x.data());
-    for (auto &x : ev) envp.push_back(x.data());
-    argv.push_back(nullptr); envp.push_back(nullptr);
-    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
-    bool quiet = !getenv("TITANIA_SCHED_STDERR");
-    for (int i = 0; i < 3; i++) if (i < 2 || quiet) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&fa, hi_rp1, 3);
-    posix_spawn_file_actions_adddup2(&fa, hi_all, 4);
-    for (size_t i = 0; i < hi_locks.size(); i++) posix_spawn_file_actions_adddup2(&fa, hi_locks[i], 5 + (int)i);
-    posix_spawn_file_actions_addclosefrom_np(&fa, 5 + (int)hi_locks.size());
-    char *cwd = tt_win_to_unix("C:\\windows\\system32");
-    if (cwd && !access(cwd, X_OK)) posix_spawn_file_actions_addchdir_np(&fa, cwd);
-    free(cwd);
-    posix_spawnattr_t at; posix_spawnattr_init(&at);
-    sigset_t none, all_sig; sigemptyset(&none); sigfillset(&all_sig);
-    posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all_sig);
-    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
     pid_t launcher = 0;
-    int r = posix_spawn(&launcher, file, &fa, &at, argv.data(), envp.data());
-    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
-    close(hi_rp1); close(hi_all);
-    for (int h : hi_locks) close(h);
+    char *exe = nullptr;
+    int r = spawn_host_exec(host_cmd(groups[0]), { "TITANIA_SVCHOST_LIGHT=" + spec }, hi_fds, &launcher, &exe);
+    for (int h : hi_fds) close(h);
     if (r) {
         tt_log("cannot start passive service hosts (%s)\n", strerror(r));
-        close(rp[0]); free(exe);
+        close(rp[0]);
         if (failed) *failed = true;
         return;
     }
-    struct light_rec { int32_t group; int32_t pid; };
+    struct light_rec { int32_t group; int32_t pid; uint64_t peb; uint32_t wow64; uint32_t pad; };
     std::vector<light_rec> recs(groups.size());
     size_t want = recs.size() * sizeof(light_rec), got = 0;
     uint8_t *dst = (uint8_t *)recs.data();
@@ -2277,7 +2218,7 @@ static void spawn_passive_svchost_batch(const std::vector<int> &groups, const st
         if (child <= 1) continue;
         const char *hc = host_cmd(g);
         tt::U16 cmd(hc);
-        tt_proclist_register_child(child, 0, exe, cmd.c_str(), true, parent);
+        tt_proclist_register_light_host(child, exe, cmd.c_str(), parent, recs[i].peb, recs[i].wow64);
         list_host(host_file(g, ""), child);
         if (out_pids) {
             for (size_t j = 0; j < groups.size(); j++) if (groups[j] == g) (*out_pids)[j] = (DWORD)child;
@@ -2294,8 +2235,11 @@ static DWORD start_host(int g, int fd, bool *failed)
     /* the boot's first program asks the netsvcs host for the auto-start services (taskschd_engine.cpp). Decided here, before
      * the program's code: the host comes up later, maybe after a short program's end, when nothing writes to the prefix */
     extern bool tt_boot_services_due(bool any);
-    bool boot = g >= 0 && !tt_service_name && !tt_session0 && host_name(g) == "netsvcs" && tt_boot_services_due(autostart_installed());
-    if (g >= 0 && !boot) {
+    bool imm_auto = false, any_auto = false;
+    const bool is_netsvcs = g >= 0 && host_name(g) == "netsvcs";
+    if (is_netsvcs) any_auto = any_autostart_installed(&imm_auto);
+    bool boot = is_netsvcs && !tt_service_name && !tt_session0 && tt_boot_services_due(imm_auto);
+    if (g >= 0 && !boot && !any_auto) {
         std::vector<DWORD> pids;
         spawn_passive_svchost_batch({ g }, { fd }, parent, &pids, failed);
         return pids.empty() ? 0 : pids[0];
@@ -2454,7 +2398,6 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
     }
     closedir(dp);
     const uint64_t my_cookie = tt_ns_cookie();
-    std::string keep_other_cookies;
     bool had_started = false;
     if (my_cookie) {
         if (FILE *sf = fopen(started_path().c_str(), "re")) {
@@ -2462,12 +2405,27 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
             for (std::string l; read_line(sf, l);) {   /* line-by-line (SVQ-4) */
                 unsigned long long c = 0, st_t = 0; unsigned pid = 0;
                 if (sscanf(l.c_str(), "%llu %u %llu", &c, &pid, &st_t) != 3 || !c || !pid || !st_t) continue;
-                if (c != my_cookie) { keep_other_cookies += l + "\n"; continue; }
+                if (c != my_cookie) continue;
                 (void)add_verified("a stopped service", (DWORD)pid, (uint64_t)st_t);
             }
             fclose(sf);
         }
     }
+    auto prune_started = [&] {
+        if (!had_started || !my_cookie) return;
+        db_lock lk;
+        if (!lk.ok) return;
+        FILE *sf = fopen(started_path().c_str(), "re");
+        if (!sf) return;
+        std::string keep;
+        for (std::string l; read_line(sf, l);) {
+            unsigned long long c = 0, st_t = 0; unsigned pid = 0;
+            if (sscanf(l.c_str(), "%llu %u %llu", &c, &pid, &st_t) == 3 && c && c != my_cookie) keep += l + "\n";
+        }
+        fclose(sf);
+        if (keep.empty()) unlink(started_path().c_str());
+        else (void)write_atomic(started_path(), keep);
+    };
     {
         tt::ScopedLock lk(g_fail_lock);
         for (const status &c : g_fail_commands) {
@@ -2477,10 +2435,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         }
     }
     if (live.empty()) {
-        if (had_started) {
-            if (keep_other_cookies.empty()) unlink(started_path().c_str());
-            else (void)write_atomic(started_path(), keep_other_cookies);
-        }
+        prune_started();
         return true;
     }
 
@@ -2506,10 +2461,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         for (target &t : live) if (still_alive(t)) pfds.push_back({ t.pidfd, POLLIN, 0 });
         if (pfds.empty()) {
             close_all();
-            if (had_started) {
-                if (keep_other_cookies.empty()) unlink(started_path().c_str());
-                else (void)write_atomic(started_path(), keep_other_cookies);
-            }
+            prune_started();
             return true;
         }
         if (session_alive()) { close_all(); return false; }
@@ -2550,10 +2502,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         }
     }
     close_all();
-    if (had_started) {
-        if (keep_other_cookies.empty()) unlink(started_path().c_str());
-        else (void)write_atomic(started_path(), keep_other_cookies);
-    }
+    prune_started();
     return true;
 }
 /* A program of the user's session that has not listed itself yet (it still loads, or is stopped): every such process
@@ -2815,12 +2764,14 @@ void tt_services_process_start(void)
         int fd = open_lock(host_file(g, ".lock"));
         if (fd < 0) continue;
         if (flock(fd, LOCK_EX | LOCK_NB)) { close(fd); continue; }   /* already running */
-        bool boot = host_name(g) == "netsvcs" && tt_boot_services_due(autostart_installed());
-        if (boot) {
+        bool imm = false, any_auto = false;
+        if (host_name(g) == "netsvcs") any_auto = any_autostart_installed(&imm);
+        if (any_auto) {
             bool failed = false;
             (void)start_host(g, fd, &failed);
             close(fd);
         } else {
+            if (host_name(g) == "netsvcs") (void)tt_boot_services_due(false);
             passive_g.push_back(g);
             passive_fd.push_back(fd);
         }
@@ -2930,6 +2881,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
         config c;
         if (!load_config(v.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }
         if (read_status(v.name).state != SVC_STOPPED) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
+        /* Preserve direct .conf rewrites made while waiting on scm.lock (fix_services_1440.sh deleted-again). */
         if (c.binary == pre_conf_binary) {
             bool key_missing = false;
             registry_overlay(v.name, c, nullptr, &key_missing);
@@ -2975,6 +2927,12 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
             status stopped; stopped.type = st.type; stopped.state = SVC_STOPPED;
             (void)write_status(v.name, stopped);
             tt_set_last_error(fail_err);
+            return FALSE;
+        }
+        if (cerr == ERROR_SERVICE_REQUEST_TIMEOUT) {
+            status stopped; stopped.type = st.type; stopped.state = SVC_STOPPED;
+            (void)write_status(v.name, stopped);
+            tt_set_last_error(ERROR_SERVICE_REQUEST_TIMEOUT);
             return FALSE;
         }
         /* Shared host exited in the race window: fall through to spawning a fresh process. */
@@ -3052,10 +3010,16 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     k32<BOOL (WINAPI *)(HANDLE, UINT)>("TerminateProcess")(pi.p, 0);
     k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.p, 2000);
     k32<ch_t>("CloseHandle")(pi.p);
-    if (cur.pid == pid && !cur.connected) {
-        status stopped; stopped.type = st.type; stopped.state = SVC_STOPPED;
-        (void)write_status(v.name, stopped);
-        remove_socket(v.name, cur);
+    {
+        db_lock lk;
+        if (lk.ok) {
+            status cur2 = raw_status(v.name);
+            if (cur2.pid == pid && (!cur2.has_start || cur2.start == proc_start) && !cur2.connected) {
+                status stopped; stopped.type = st.type; stopped.state = SVC_STOPPED;
+                (void)write_status(v.name, stopped);
+                remove_socket(v.name, cur2);
+            }
+        }
     }
     tt_set_last_error(ERROR_SERVICE_REQUEST_TIMEOUT);
     return FALSE;
@@ -3227,10 +3191,17 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
     m = ok ? AS_RUNNING : AS_FAILED;
     return ok;
 }
-static bool autostart_installed(void)
+static bool any_autostart_installed(bool *immediate)
 {
-    for (const std::string &n : installed()) if (config c; load_config(n, c) && c.start == 2 && !c.delayed) return true;
-    return false;
+    bool any = false;
+    if (immediate) *immediate = false;
+    for (const std::string &n : installed()) {
+        config c;
+        if (!load_config(n, c) || c.start != 2) continue;
+        any = true;
+        if (!c.delayed && immediate) *immediate = true;
+    }
+    return any;
 }
 /* the auto-start services (delayed: the DelayedAutoStart ones); called by the session's shared svchost.exe */
 void tt_services_autostart(bool delayed)
@@ -3529,7 +3500,6 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     d->wide = wide;
     d->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     for (const table_entry<C> *e = table; e->name || e->proc; e++) {
-        if (!e->name && !e->proc) break;
         std::string n = e->name ? (wide ? w8((const WCHAR *)e->name) : a8((const char *)e->name)) : "";
         d->table.emplace_back(std::move(n), e->proc);
     }
@@ -3575,6 +3545,8 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         if (n <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
         if (p[0].revents & ~POLLIN) { unlink(a.sun_path); ls = -1; }   /* closed under us: always "ready", and not ours to close any more */
         if (p[1].revents & ~POLLIN) __atomic_store_n(&d->stop_fd, -1, __ATOMIC_RELAXED);   /* the same: not ours to write to */
+        if (sfd >= 0 && (p[1].revents & POLLIN)) { uint64_t v; (void)tt_read_some_fd(sfd, &v, sizeof v); }
+        if (!has_active()) break;
         if (ls < 0 || !(p[0].revents & POLLIN)) continue;
         int c;
         do { c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
@@ -3593,6 +3565,10 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                 std::string op = tab == std::string::npos ? rest : rest.substr(0, tab);
                 std::string target = tab == std::string::npos ? "" : rest.substr(tab + 1);
                 if (op == "start" && !target.empty()) {
+                    /* If caller already timed out and closed the socket while we were busy, drop the stale start. */
+                    char peek = 0;
+                    ssize_t pr = recv(c, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { close(c); continue; }
                     config tc;
                     load_config(target, tc);
                     registry_overlay(target, tc, nullptr, nullptr);
@@ -3635,6 +3611,11 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         close(c);
     }
     if (ls >= 0) { unlink(a.sun_path); close(ls); }
+    {
+        int old_sfd = -1;
+        { tt::ScopedLock dl(d->lock); old_sfd = d->stop_fd; d->stop_fd = -1; }
+        if (old_sfd >= 0) close(old_sfd);
+    }
     TT_TRACE("service %s: stopped, dispatcher returns\n", me.c_str());
     return TRUE;
 }
@@ -3721,17 +3702,14 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
         finish_marked(r->name);   /* (before the dispatcher returns: the process can end then) */
         __atomic_store_n(&r->stopped, true, __ATOMIC_RELEASE);
         disp_state *d = __atomic_load_n(&g_disp, __ATOMIC_ACQUIRE);
-        bool all_stopped = false;
         if (d) {
             tt::ScopedLock dl(d->lock);
             auto it = std::find(d->active.begin(), d->active.end(), r);
             if (it != d->active.end()) { d->active.erase(it); d->retired.push_back(r); }
-            all_stopped = d->active.empty();
-        }
-        if (all_stopped && d) {
-            const uint64_t one = 1;
-            int sfd = __atomic_load_n(&d->stop_fd, __ATOMIC_RELAXED);
-            if (sfd >= 0) (void)tt_write_all_fd(sfd, &one, sizeof one);
+            if (d->active.empty() && d->stop_fd >= 0) {
+                const uint64_t one = 1;
+                (void)tt_write_all_fd(d->stop_fd, &one, sizeof one);
+            }
         }
     }
     if (err) { tt_set_last_error(err); return FALSE; }
