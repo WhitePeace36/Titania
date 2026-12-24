@@ -46,6 +46,7 @@ static const struct { uint64_t a, mul; uint32_t frac; uint64_t want; uint32_t le
     { 0xffffffffull, 0x1ffffffffull, 0xffffffffu, 0x1fffffffeull, 0x0u },
     { 0x123456789abcdefull, 0x3ull, 0x7u, 0x369d036ull, 0x9d0369d4u },
     { 0xffffffffffffffull, 0xffffffffull, 0xffffffffu, 0xffffffff000000ull, 0x0u },
+    { 0x123456789ull, 0x5a0000003ull, 0xffffffffu, 0x666666667ull, 0x9d0369au },   /* both at or above 2^32 */
 };
 static const struct { uint64_t n; uint32_t d; uint64_t want; uint32_t rem; } quot[] = {
     { 0x0ull, 100u, 0x0ull, 0u },

@@ -220,4 +220,5 @@ paths. Benchmarks need nice 0 (`sudo renice -n 0 -p $$` on the test VM) and alte
 
 Costs that must not depend on the load of the PC are counted, not timed: `tests/step_count.py` runs a program with ptrace and
 gives it the number of instructions and of locked writes between two marks (`tests/test_readers_1440.c`). Clock reads need
-`STEP_NO_VDSO=1`: the vDSO is not counted, and that of kvm-clock never ends when it is stepped.
+`STEP_NO_VDSO=1`: the vDSO is not counted, and that of kvm-clock never ends when it is stepped. In 64-bit programs libc is not
+counted then either: its functions differ with the processor and its version.

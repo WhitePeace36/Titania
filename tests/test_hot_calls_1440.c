@@ -2,9 +2,9 @@
  * What engines, profilers and crash handlers call thousands of times per second costs few instructions, with the right answers.
  * tests/step_count.py runs `clock`, `walk` and `memory` and counts the instructions, so no result depends on the load of the PC.
  *   clock   QueryPerformanceCounter and its like where the time stamp counter cannot be used (TITANIA_TEST_SUSPEND_OFFSET_MS):
- *           Titania's own instructions, without the vDSO (STEP_NO_VDSO=1)
+ *           Titania's own instructions, without the vDSO and, on x64, libc (STEP_NO_VDSO=1)
  *   walk    RtlCaptureStackBackTrace: no search for the module of a frame that lies in the last one's
- *   memory  GlobalMemoryStatusEx and GetProcessMemoryInfo
+ *   memory  GlobalMemoryStatusEx and GetProcessMemoryInfo, counted the same way
  *   frames  the walk through modules and code outside of any, also when a module is loaded and freed in the middle of it
  */
 #include <windows.h>
@@ -54,11 +54,11 @@ static void clock_cost(void)
 {
     p_timeGetTime = (void *)GetProcAddress(LoadLibraryA("winmm"), "timeGetTime");
     p_precise = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "GetSystemTimePreciseAsFileTime");
-    limit("QueryPerformanceCounter", steps(do_qpc), LIMIT(118, 165));
-    limit("GetTickCount", steps(do_tick), LIMIT(112, 170));
-    limit("GetTickCount64", steps(do_tick64), LIMIT(112, 173));
-    limit("timeGetTime", steps(do_tgt), LIMIT(118, 208));
-    limit("GetSystemTimePreciseAsFileTime", steps(do_precise), LIMIT(110, 130));
+    limit("QueryPerformanceCounter", steps(do_qpc), LIMIT(111, 165));
+    limit("GetTickCount", steps(do_tick), LIMIT(105, 170));
+    limit("GetTickCount64", steps(do_tick64), LIMIT(105, 173));
+    limit("timeGetTime", steps(do_tgt), LIMIT(111, 208));
+    limit("GetSystemTimePreciseAsFileTime", steps(do_precise), LIMIT(106, 130));
     FILETIME a, b;
     GetSystemTimeAsFileTime(&a); p_precise(&ft); Sleep(20); GetSystemTimeAsFileTime(&b);
     CHECK(CompareFileTime(&a, &ft) <= 0 && CompareFileTime(&ft, &b) <= 0, "%08lx%08lx, %08lx%08lx, %08lx%08lx", a.dwHighDateTime, a.dwLowDateTime,
@@ -74,8 +74,8 @@ static void do_counters(void) { CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(
 static void memory(void)
 {
     enum { MB = 1 << 20 };
-    limit("GlobalMemoryStatusEx", steps(do_memory), LIMIT(5200, 7900));
-    limit("GetProcessMemoryInfo", steps(do_counters), LIMIT(4300, 5600));
+    limit("GlobalMemoryStatusEx", steps(do_memory), LIMIT(3800, 7900));
+    limit("GetProcessMemoryInfo", steps(do_counters), LIMIT(3000, 5600));
     CHECK(ms.ullTotalPhys && ms.ullAvailPhys && ms.ullAvailPhys <= ms.ullTotalPhys && ms.ullTotalPageFile >= ms.ullTotalPhys, "%llu %llu %llu",
         ms.ullTotalPhys, ms.ullAvailPhys, ms.ullTotalPageFile);
     PROCESS_MEMORY_COUNTERS_EX before = pmc;

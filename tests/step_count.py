@@ -6,7 +6,8 @@
 # number in ecx: eax = the addresses that each of the last ecx parts wrote so, whatever thread they ran on: what threads
 # doing this at the same time would fight for. STEP_LOG=1 prints the instructions and their addresses.
 # STEP_NO_VDSO=1: the vDSO's functions run at full speed and are not counted: how long they are depends on the PC's clock source, and
-# those of kvm-clock never end when they are stepped (they begin again whenever the kernel has updated its clock meanwhile).
+# those of kvm-clock never end when they are stepped (they begin again whenever the kernel has updated its clock meanwhile). In a
+# 64-bit program the same holds for libc's functions, which differ with the processor and libc's version.
 # The exit code is CMD's. Used by test_readers_1440.
 import ctypes, os, signal, struct, sys
 
@@ -40,10 +41,11 @@ def operand(r, b, after):   # the memory address of instruction b (without prefi
     elif mod == 2 or base == 5 and mod == 0: at += struct.unpack_from("<i", b, i)[0]
     return at & (0xffffffffffffffff if r[CS] == 0x33 else 0xffffffff)
 
-def vdso(tid):   # its addresses
-    if not os.environ.get("STEP_NO_VDSO"): return range(0)
+def not_counted(tid):   # the addresses of what STEP_NO_VDSO leaves out
+    if not os.environ.get("STEP_NO_VDSO"): return []
+    names = ("[vdso]\n", "/libc.so.6\n") if regs[CS] == 0x33 else "[vdso]\n"
     with open("/proc/%d/maps" % tid) as f:
-        return next((range(*(int(x, 16) for x in l.split()[0].split("-"))) for l in f if l.endswith("[vdso]\n")), range(0))
+        return [range(*(int(x, 16) for x in l.split()[0].split("-"))) for l in f if l.endswith(names) and l.split()[1][2] == "x"]
 
 def run_to_return(tid, mem):   # tid has just entered a function; False: it ended meanwhile
     size = 8 if regs[CS] == 0x33 else 4
@@ -65,7 +67,7 @@ parts = []
 def count(tid):   # tid stands behind the first mark: steps until the second one, then answers in eax and edx
     steps = locked = sig = 0
     wrote, last = set(), None
-    mem, fast = os.open("/proc/%d/mem" % tid, os.O_RDONLY), vdso(tid)
+    mem, fast = os.open("/proc/%d/mem" % tid, os.O_RDONLY), not_counted(tid)
     while True:
         libc.ptrace(SINGLESTEP, tid, None, sig)
         _, st = os.waitpid(tid, WALL)
@@ -73,7 +75,7 @@ def count(tid):   # tid stands behind the first mark: steps until the second one
         sig = 0 if os.WSTOPSIG(st) == signal.SIGTRAP else os.WSTOPSIG(st)
         if sig: continue
         libc.ptrace(GETREGS, tid, None, regs)
-        if regs[RIP] in fast and not run_to_return(tid, mem): os.close(mem); return 0
+        if any(regs[RIP] in f for f in fast) and not run_to_return(tid, mem): os.close(mem); return 0
         pc = regs[RIP]
         if last:
             wrote.add(operand(*last, pc))
