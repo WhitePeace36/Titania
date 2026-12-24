@@ -1,6 +1,7 @@
 /* crt_x87.h: the x87 state the host needs around the CRT's calls into it: libm's precision (i386), strtod's rounding */
 #pragma once
 #include <xmmintrin.h>
+#include "util/fp_mask.h"
 #include <type_traits>
 #include <limits>
 #include <math.h>
@@ -48,8 +49,10 @@ private:
 /* The host's strtof, strtod and strtold round as the x87 control word says, Windows' readers do not: msvcrt.dll's round to
  * nearest whatever the program has set, as ucrtbase.dll's _atoldbl does; ucrtbase.dll's others follow MXCSR in a 64-bit program and
  * both words in a 32-bit one, which cuts where they disagree (Win11 26100, sweep250; every pair of words: sweep315). Hold one of
- * these around the call. No access to the program's memory meanwhile: a fault there would leave the word changed. */
+ * these around the call. No access to the program's memory meanwhile: a fault there would leave the word changed.
+ * The program's unmasked exceptions are masked meanwhile (bug: atof("1e400") ended a Delphi program). */
 struct __attribute__((unused)) X87ReadRounding {
+    tt_fp_mask mask;
     unsigned short cw;
     bool changed;
     static unsigned word() { unsigned short w; __asm__ volatile("fnstcw %0" : "=m"(w) : : "memory"); return w >> 10 & 3u; }
@@ -62,9 +65,15 @@ struct __attribute__((unused)) X87ReadRounding {
 #endif
         return sse;
     }
-    X87ReadRounding(unsigned mode)
+    /* the words need no change for that mode: the call may read the program's memory */
+    [[gnu::always_inline]] static bool as_it_is(unsigned mode)
     {
-        __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory");
+        unsigned short w; __asm__ volatile("fnstcw %0" : "=m"(w) : : "memory");
+        return (w >> 10 & 3u) == mode && !(~(w & _mm_getcsr() >> 7) & 0x3f);
+    }
+    [[gnu::always_inline]] X87ReadRounding(unsigned mode)
+    {
+        cw = __builtin_expect(mask.held, 0) ? mask.cw | 0x3f : mask.cw;
         changed = (cw >> 10 & 3u) != mode;
         if (__builtin_expect(!changed, 1)) return;
         unsigned short as_mode = (unsigned short)((cw & ~0xC00) | mode << 10);
@@ -80,6 +89,8 @@ struct __attribute__((unused)) X87ReadRounding {
  * text just above the half to the half, and for the half itself the host gives 0.) */
 template <class T> [[gnu::noinline, gnu::cold, maybe_unused]] static T crt_out_of_range(T r, const char *num, unsigned mode)
 {
+    tt_fp_mask mask;
+    r = mask.pin(r);
     if (r > 1 || r < -1) return copysign(std::numeric_limits<T>::infinity(), r);
     if constexpr (sizeof(T) <= 8) {
         constexpr T least = std::numeric_limits<T>::denorm_min();

@@ -10,39 +10,12 @@
  * space to FlatnessDefault (0.25 px) before rasterising.
  */
 #include "gdiplus_draw.h"
+#include "util/fp_mask.h"
 #include <new>
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
 
 using namespace gp;
 
 namespace {
-struct FpMaskGuard {
-#if defined(__SSE__)
-    unsigned int saved_;
-#if defined(__i386__)
-    uint16_t saved_fcw_;
-#endif
-    FpMaskGuard() : saved_(_mm_getcsr())
-    {
-        _mm_setcsr(saved_ | 0x1f80u);
-#if defined(__i386__)
-        __asm__ volatile("fnstcw %0" : "=m"(saved_fcw_));
-        uint16_t masked = (uint16_t)(saved_fcw_ | 0x003fu);
-        __asm__ volatile("fldcw %0" : : "m"(masked));
-#endif
-    }
-    ~FpMaskGuard()
-    {
-#if defined(__i386__)
-        if ((saved_fcw_ & 0x003fu) != 0x003fu) __asm__ volatile("fnclex");
-        __asm__ volatile("fldcw %0" : : "m"(saved_fcw_));
-#endif
-        _mm_setcsr(saved_);
-    }
-#endif
-};
 static inline REAL safe_flatness(REAL f) { return (f >= 0.01f) ? f : 0.01f; }
 struct GpPathData_ { INT Count; GpPointF *Points; BYTE *Types; };
 
@@ -162,7 +135,7 @@ void gp::arc_beziers(REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep, std
 
 void gp::flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly> &figs, std::vector<bool> *closed)
 {
-    FpMaskGuard fp_guard;
+    tt_fp_mask fp_guard;
     size_t n = p.pts.size();
     for (size_t i = 0; i < n;) {
         Poly f;
@@ -190,7 +163,7 @@ void gp::flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly>
 /* the bounds of the points; through m, the bounds of the transformed bounding box (Windows) */
 bool gp::path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r)
 {
-    FpMaskGuard fp_guard;
+    tt_fp_mask fp_guard;
     if (p.pts.empty()) { *r = {}; return false; }
     REAL x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
     for (const GpPointF &q : p.pts) { x0 = std::min(x0, q.X); y0 = std::min(y0, q.Y); x1 = std::max(x1, q.X); y1 = std::max(y1, q.Y); }
@@ -554,7 +527,7 @@ static WINAPI GpStatus tt_GdipTransformPath(GpPath *p, GpMatrix *m)
 {
     if (!m) return Ok;
     if (!gp_obj_valid(p, GP_KIND_PATH) || !gp_obj_valid(m, GP_KIND_MATRIX)) return InvalidParameter;
-    FpMaskGuard fp_guard;
+    tt_fp_mask fp_guard;
     for (GpPointF &q : p->pts) q = xf(*m, q.X, q.Y);
     return Ok;
 }
@@ -574,7 +547,7 @@ static WINAPI GpStatus tt_GdipFlattenPath(GpPath *p, GpMatrix *m, REAL flatness)
 {
     if (!p) return InvalidParameter;
     if (p->pts.empty()) return Ok;
-    FpMaskGuard fp_guard;
+    tt_fp_mask fp_guard;
     std::vector<Poly> figs;
     std::vector<bool> closed;
     flatten(*p, m ? *m : GpMatrix(), flatness > 0 ? safe_flatness(flatness) : 0.0f, figs, &closed);
@@ -807,7 +780,7 @@ static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL
     if (p->pts.empty()) return OutOfMemory;   /* Windows */
     GpMatrix inv;
     if (m && !invert(*m, inv)) return OutOfMemory;   /* Win11: a singular matrix fails and leaves the path */
-    FpMaskGuard fp_guard;
+    tt_fp_mask fp_guard;
     /* UnitPixel pens widen in device space (after m); UnitWorld pens widen in world space (before m) */
     bool world_pen = pen->unit != UnitPixel;
     GpMatrix pre_m;
@@ -874,7 +847,7 @@ static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL
 static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const GpMatrix *m, const GpPen *pen)
 {
     if (!p || !r) return InvalidParameter;
-    FpMaskGuard fp_guard;
+    tt_fp_mask fp_guard;
     if (p->pts.size() < 2) { *r = {}; return Ok; }   /* Windows: a single point has empty bounds, also with a pen */
     if (!path_bounds(*p, m, r)) return Ok;
     if (pen) {
@@ -1271,7 +1244,7 @@ static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *p
     if (!tt_mem_readable(pts, (size_t)(n == 4 ? 4 : 3) * sizeof(*pts))) return InvalidParameter;
     if (mode != 0 && mode != 1) return InvalidParameter;
     if (p->pts.empty()) return Ok;
-    FpMaskGuard fp_guard;
+    tt_fp_mask fp_guard;
     if (w == 0 || h == 0) return InvalidParameter;
     GpPointF q[4] = { pts[0], pts[1], pts[2], n == 4 ? pts[3] : GpPointF{ pts[1].X + pts[2].X - pts[0].X, pts[1].Y + pts[2].Y - pts[0].Y } };
     /* unit square -> quad (Heckbert): (0,0) q0, (1,0) q1, (0,1) q2, (1,1) q3 */

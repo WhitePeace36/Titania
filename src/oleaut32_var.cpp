@@ -12,6 +12,8 @@
 #include "oaidl.h"
 #include "nls.h"
 #include "util/guest_probe.h"
+#include "util/fp_mask.h"
+#include "util/decimal_digits.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -996,6 +998,7 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
     /* Build double value for R4/R8 fallback */
     auto to_dbl = [&]() -> double {
         if (is_zero) return neg ? -0.0 : 0.0;
+        tt_fp_mask mask;
         std::string s;
         if (neg) s += '-';
         int take = ndig < 24 ? ndig : 24;
@@ -1003,7 +1006,7 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
         double plain = 0;
         bool over9 = false;
         for (int i = 0; i < take; i++) { s += (char)('0' + rgbDig[i]); plain = plain * 10 + rgbDig[i]; over9 |= rgbDig[i] > 9; }
-        if (over9) return (neg ? -plain : plain) * pow(10, adj_pwr);
+        if (over9) return mask.pin((neg ? -plain : plain) * pow(10, adj_pwr));
         if (adj_pwr != 0) {
             char eb[32];
             snprintf(eb, sizeof eb, "e%d", adj_pwr);
@@ -1113,16 +1116,19 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
 
     if (dwVtBits & VTBIT_R4) {
         double dv = to_dbl();
-        if (isfinite(dv) && fabs(dv) <= 3.4028234663852886e+38) {
+        float fv = 0;
+        bool fits;
+        { tt_fp_mask mask; dv = mask.pin(dv); fits = mask.pin(fabs(dv) <= 3.4028234663852886e+38); if (fits) fv = mask.pin((float)dv); }
+        if (fits) {
             tt_VariantInit(pvar);
             pvar->vt = VT_R4;
-            pvar->fltVal = (float)dv;
+            pvar->fltVal = fv;
             return S_OK;
         }
     }
     if (dwVtBits & VTBIT_R8) {
         double dv = to_dbl();
-        if (isfinite(dv)) {
+        if (tt_fp_finite(dv)) {
             tt_VariantInit(pvar);
             pvar->vt = VT_R8;
             pvar->dblVal = dv;
