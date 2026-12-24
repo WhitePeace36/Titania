@@ -11,6 +11,7 @@
 #include "util/guest_probe.h"
 #include "proclist.h"
 #include "util/k32_alloc.h"
+#include "util/win_id.h"
 #include <cmath>
 #include <limits.h>
 #include <pthread.h>
@@ -336,7 +337,7 @@ static uint64_t find_live_thread_serial(DWORD tid)
     uint64_t ser = 0;
     tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
-        if ((DWORD)t->tid == tid && !t->finished) {
+        if (t->tid == tt_linux_id(tid) && !t->finished) {
             ser = t->serial;
             break;
         }
@@ -1178,7 +1179,7 @@ static WINAPI NTSTATUS tt_CheckProcessSession(DWORD dwProcessId)
     DWORD saved_err = tt_get_last_error();
     DWORD self = current_pid();
     if (dwProcessId != self) {
-        if (!tt_process_scope(dwProcessId)) {
+        if (!tt_process_scope(tt_linux_id(dwProcessId))) {
             tt_set_last_error(saved_err);
             return U32_STATUS_INVALID_CID;
         }
@@ -1231,7 +1232,7 @@ static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
     HANDLE win_desk = nullptr;
     ULONG_PTR id = 0, target_id = 0;
     if (!is_foreign && w && w->thread && w->thread->tid) {
-        win_desk = pGtd((DWORD)w->thread->tid);
+        win_desk = pGtd(tt_win_id(w->thread->tid));
         if (win_desk && win_desk != target_desk) tt_GetDesktopID(win_desk, &id);   /* each thread can have its own handle */
     }
     if (!win_desk) {

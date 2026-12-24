@@ -8,6 +8,7 @@
 #include "user32_internal.h"
 #include "display.h"
 #include "util/guest_probe.h"
+#include "util/win_id.h"
 #include <limits.h>
 #include <pthread.h>
 #include <unordered_map>
@@ -617,7 +618,7 @@ static WINAPI HANDLE tt_GetWindowProcessHandle(HWND hwnd, DWORD dwDesiredAccess)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return nullptr;
     }
-    DWORD pid = w ? current_pid() : (DWORD)tt_xwin_owner(hwnd, nullptr);
+    DWORD pid = w ? current_pid() : tt_win_id(tt_xwin_owner(hwnd, nullptr));
     if (!pid) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return nullptr;
@@ -1318,7 +1319,7 @@ static WINAPI BOOL tt_RegisterCloakedNotification(HWND hwnd, BOOL bRegister)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (w->thread && (DWORD)w->thread->tid != current_tid()) {
+    if (w->thread && tt_win_id(w->thread->tid) != current_tid()) {
         tt_set_last_error(U32_ERR_ACCESS_DENIED);
         return FALSE;
     }

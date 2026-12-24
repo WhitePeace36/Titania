@@ -258,14 +258,6 @@ static bool list_broke_off(const ws &dir)
     out(u"File read error - " + dir + u"\n");
     return true;
 }
-/* dir exists, but its descriptor or the host does not let us list it */
-static bool list_denied(const ws &dir)
-{
-    HANDLE h = CreateFileW_()(W(dir.empty() ? ws(u".") : dir), 1 /* FILE_LIST_DIRECTORY */, 7, nullptr, 3 /* OPEN_EXISTING */, 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
-    if (h == BAD_H) return GetLastError_()() == 5;
-    CloseHandle_()(h);
-    return false;
-}
 static void copied_line(int copied) { out(num((unsigned long long)copied) + u" File(s) copied\n"); }   /* (with /Q too: q1440.prog.xcopy_*) */
 static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const XcopyOpt &opt,
                       int &copied, bool &any_found, int depth = 0)

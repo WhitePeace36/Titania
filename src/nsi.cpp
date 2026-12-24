@@ -9,6 +9,7 @@
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "util/read_once.h"
+#include "util/win_id.h"
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <linux/rtnetlink.h>
@@ -804,7 +805,7 @@ void fill_tcp_conn(const conn &c, NSI_TCP_CONN_KEY *key, NSI_TCP_CONN_DYN *dyn, 
     }
     if (stat) {
         memset(stat, 0, sizeof *stat);
-        stat->pid = c.pid;
+        stat->pid = tt_win_id(c.pid);
     }
 }
 
@@ -817,7 +818,7 @@ void fill_udp_ep(const conn &c, NSI_UDP_EP_KEY *key, NSI_UDP_EP_STAT *stat)
     }
     if (stat) {
         memset(stat, 0, sizeof *stat);
-        stat->pid = c.pid;
+        stat->pid = tt_win_id(c.pid);
     }
 }
 

@@ -10,12 +10,13 @@
  *   avrt.exe refuse   rtkit refuses realtime: Titania falls back to MakeThreadHighPriority.
  *   avrt.exe xcpu     needs RLIMIT_RTPRIO > 0: a realtime thread that never sleeps is demoted by
  *                     Titania's SIGXCPU handler instead of the process being killed.
- * The thread's Linux state is read from /proc/self/task/<tid>/stat (Titania thread IDs are Linux TIDs). */
+ * The thread's Linux state is read from /proc/self/task/<Linux id>/stat (linux_id.h). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <avrt.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -40,7 +41,7 @@ static struct sched thread_sched(DWORD tid)
 {
     struct sched s = { -1, -1, 99 };
     char path[64], buf[1024];
-    snprintf(path, sizeof path, "/proc/self/task/%lu/stat", tid);
+    snprintf(path, sizeof path, "/proc/self/task/%lu/stat", linux_id(tid));
     if (read_text(path, buf, sizeof buf) <= 0) return s;
     char *p = strrchr(buf, ')');
     if (!p) return s;

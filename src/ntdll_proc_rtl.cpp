@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "util/wow64_mirror.h"
+#include "util/win_id.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include <algorithm>
@@ -1672,7 +1673,7 @@ static WINAPI ULONG tt_RtlGetActiveConsoleId(void)
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D8u, &v)) return v;
     return 1u;
 }
-static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return tt_self_pid(); }
+static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return tt_win_id(tt_self_pid()); }
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);
 static WINAPI TT_NOSP ULONG tt_RtlGetCurrentProcessorNumber(void) { return tt_current_cpu_rdtscp_ms(); }
 static WINAPI ULONG tt_RtlGetCurrentServiceSessionId(void) { return 0u; }

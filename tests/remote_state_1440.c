@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include "linux_id.h"
 
 typedef LONG NTSTATUS_;
 static volatile LONG fails;
@@ -667,7 +668,7 @@ static void test_dlls(void)
 }
 static char linux_state(DWORD pid)
 {
-    char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pid);
+    char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", linux_id(pid));
     FILE *f = fopen(path, "r"); if (!f) return 0;
     if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
     fclose(f);
@@ -676,7 +677,7 @@ static char linux_state(DWORD pid)
 }
 static void linux_stop(DWORD pid, BOOL on)
 {
-    printf("%s %lu\n", on ? "STOPME" : "CONTME", pid); fflush(stdout);
+    printf("%s %lu\n", on ? "STOPME" : "CONTME", linux_id(pid)); fflush(stdout);
     char s;   /* (0, Z: it is gone) */
     for (int i = 0; i < 30000 && (s = linux_state(pid)) && s != 'Z' && (s == 'T') != on; i++) Sleep(1);
 }
@@ -959,7 +960,7 @@ static void test_foreign(void)
 }
 static int linux_fds(DWORD pid)
 {
-    char path[64]; snprintf(path, sizeof path, "Z:\\proc\\%lu\\fd\\*", (unsigned long)pid);
+    char path[64]; snprintf(path, sizeof path, "Z:\\proc\\%lu\\fd\\*", linux_id(pid));
     WIN32_FIND_DATAA f; int n = 0; HANDLE h = FindFirstFileA(path, &f);
     if (h == INVALID_HANDLE_VALUE) return -1;
     do n++; while (FindNextFileA(h, &f));

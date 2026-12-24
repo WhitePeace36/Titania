@@ -20,6 +20,7 @@
 #include "util/ldr_walk.h"
 #include "util/proc_numbers.h"
 #include "util/win_path.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -155,7 +156,7 @@ static WINAPI WORD tt_GetActiveProcessorGroupCount(void) { return 1; }
 static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
 /* group 0 or ALL_PROCESSOR_GROUPS; another: 0 and ERROR_INVALID_PARAMETER */
 static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
-static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }   /* = RelationGroup (bug: the CPUs Linux could have) */
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp: 0-XMM rdtscp/sched_getcpu */
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
@@ -340,7 +341,9 @@ static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
     size_t bytes = 0;
     if (n > 0x10000000u || !tt::checked_mul((size_t)n, sizeof(DWORD), &bytes) || !tt_mem_writable(list, bytes))
         return set_error_ret(ERROR_NOACCESS, 0);
-    return tt_console_sess_get_pids(list, n);
+    const DWORD count = tt_console_sess_get_pids(list, n);
+    if (count <= n) for (DWORD i = 0; i < count; i++) list[i] = tt_win_id(list[i]);   /* (else none was written) */
+    return count;
 }
 
 /* ------------------------------------------------------------------ links, drives, search path */
@@ -1039,13 +1042,13 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     }
     s->proc.BasePriority = 8;
     s->proc.PriorityClass = 0x20; /* NORMAL_PRIORITY_CLASS */
-    s->proc.ProcessId = pid;
-    s->proc.ParentProcessId = is_self ? (DWORD)tt_parent_pid() : 0;
+    s->proc.ProcessId = tt_win_id(pid);
+    s->proc.ParentProcessId = is_self ? tt_win_id(tt_parent_pid()) : 0;
     if (!is_self) {
         tt::Ref pr = tt::handle(hp, TT_OBJ_PROCESS);
         if (pr) {
             tt_spawn_sync_obj(pr.get());
-            s->proc.ParentProcessId = (DWORD)pr->u.process.ppid;
+            s->proc.ParentProcessId = tt_win_id(pr->u.process.ppid);
             if (__atomic_load_n(&pr->u.process.exited, __ATOMIC_ACQUIRE)) s->proc.ExitStatus = pr->u.process.status;
         }
     }
@@ -1139,8 +1142,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 PSS_THREAD_ENTRY_ e = {};
                 e.ExitStatus = 259;
                 e.TebBaseAddress = ti.teb;
-                e.ProcessId = pid;
-                e.ThreadId = ti.tid;
+                e.ProcessId = tt_win_id(pid);
+                e.ThreadId = tt_win_id(ti.tid);
                 e.AffinityMask = ti.aff;
                 e.Priority = ti.prio;
                 e.BasePriority = 8;
@@ -1156,7 +1159,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                         tt_capture_context_self(&c);
                         ctx_ok = true;
                     } else if (ot && gtc) {
-                        HANDLE ht = ot(0x0008 /* THREAD_GET_CONTEXT */, FALSE, ti.tid);
+                        HANDLE ht = ot(0x0008 /* THREAD_GET_CONTEXT */, FALSE, tt_win_id(ti.tid));
                         if (ht) {
                             ctx_ok = gtc(ht, &c) != 0;
                             tt_handle_close(ht);
@@ -1178,8 +1181,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 for (DWORD tid : tt_process_threads(p, &handles)) {
                     PSS_THREAD_ENTRY_ e = {};
                     e.ExitStatus = 259;
-                    e.ProcessId = pid;
-                    e.ThreadId = tid;
+                    e.ProcessId = tt_win_id(pid);
+                    e.ThreadId = tt_win_id(tid);
                     e.AffinityMask = s->proc.AffinityMask;
                     e.BasePriority = 8;
                     e.CaptureTime = now;
@@ -1255,8 +1258,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                         tt_obj_lock(o.get());
                         e.Flags |= 0x08;
                         e.TypeSpecificInformation.Process.ExitStatus = o->u.process.exited ? o->u.process.status : 259;
-                        e.TypeSpecificInformation.Process.ProcessId = (DWORD)o->u.process.pid;
-                        e.TypeSpecificInformation.Process.ParentProcessId = (DWORD)o->u.process.ppid;
+                        e.TypeSpecificInformation.Process.ProcessId = tt_win_id(o->u.process.pid);
+                        e.TypeSpecificInformation.Process.ParentProcessId = tt_win_id(o->u.process.ppid);
                         e.TypeSpecificInformation.Process.BasePriority = 8;
                         tt_obj_unlock(o.get());
                         break;
@@ -1266,8 +1269,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                             bool fin = __atomic_load_n(&lt->finished, __ATOMIC_ACQUIRE) != 0;
                             e.TypeSpecificInformation.Thread.ExitStatus = fin ? lt->exit_code : 259;
                             e.TypeSpecificInformation.Thread.TebBaseAddress = fin ? nullptr : lt->teb;
-                            e.TypeSpecificInformation.Thread.ProcessId = pid;
-                            e.TypeSpecificInformation.Thread.ThreadId = tt_thread_id(lt);
+                            e.TypeSpecificInformation.Thread.ProcessId = tt_win_id(pid);
+                            e.TypeSpecificInformation.Thread.ThreadId = tt_win_id(tt_thread_id(lt));
                             e.TypeSpecificInformation.Thread.AffinityMask = lt->affinity ? lt->affinity : s->proc.AffinityMask;
                             e.TypeSpecificInformation.Thread.Priority = lt->priority;
                             e.TypeSpecificInformation.Thread.BasePriority = 8;
@@ -1278,8 +1281,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                             bool ended = tt_rthread_ended(o.get(), &ec);
                             e.TypeSpecificInformation.Thread.ExitStatus = ended ? ec : 259;
                             e.TypeSpecificInformation.Thread.TebBaseAddress = ended ? nullptr : tt_rthread_teb(o.get());
-                            e.TypeSpecificInformation.Thread.ProcessId = o->u.thread.proc ? (DWORD)o->u.thread.proc->u.process.pid : 0;
-                            e.TypeSpecificInformation.Thread.ThreadId = tt_rthread_tid(o.get());
+                            e.TypeSpecificInformation.Thread.ProcessId = o->u.thread.proc ? tt_win_id(o->u.thread.proc->u.process.pid) : 0;
+                            e.TypeSpecificInformation.Thread.ThreadId = tt_win_id(tt_rthread_tid(o.get()));
                             e.TypeSpecificInformation.Thread.BasePriority = 8;
                         }
                         break;
@@ -1289,8 +1292,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                         e.Flags |= 0x08;
                         e.TypeSpecificInformation.Mutant.CurrentCount = ms->owner ? 1 - (LONG)ms->recursion : 1;
                         e.TypeSpecificInformation.Mutant.Abandoned = ms->abandoned ? TRUE : FALSE;
-                        e.TypeSpecificInformation.Mutant.OwnerProcessId = ms->owner ? pid : 0;
-                        e.TypeSpecificInformation.Mutant.OwnerThreadId = (DWORD)ms->owner;
+                        e.TypeSpecificInformation.Mutant.OwnerProcessId = ms->owner ? tt_win_id(pid) : 0;
+                        e.TypeSpecificInformation.Mutant.OwnerThreadId = tt_win_id(ms->owner);
                         tt_shobj_unlock(o.get()); tt_obj_unlock(o.get());
                         break;
                     }
@@ -1585,7 +1588,7 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
             MODULEENTRY32W_ &m = rm.me;
             m.dwSize = sizeof m;
             m.th32ModuleID = 1;
-            m.th32ProcessID = pid;
+            m.th32ProcessID = tt_win_id(pid);
             m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
             m.modBaseAddr = (BYTE *)(uintptr_t)f.base;
             m.modBaseSize = f.size;
@@ -1704,7 +1707,7 @@ static bool collect_remote_modules(DWORD pid, DWORD flags, std::vector<MODULEENT
     K32(pOP, op_t, "OpenProcess");
     K32(pCH, ch_t, "CloseHandle");
     if (!pOP || !pCH) { *err_out = ERROR_ACCESS_DENIED; return false; }
-    HANDLE hp = pOP(0x0410u /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, FALSE, pid);
+    HANDLE hp = pOP(0x0410u /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, FALSE, tt_win_id(pid));
     if (!hp) { *err_out = tt_get_last_error(); if (!*err_out) *err_out = ERROR_ACCESS_DENIED; return false; }
     extern int tt_process_is_32bit(HANDLE h);
     int is32 = tt_process_is_32bit(hp);
@@ -1752,6 +1755,7 @@ static bool collect_remote_modules(DWORD pid, DWORD flags, std::vector<MODULEENT
 
 static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
 {
+    pid = tt_linux_id(pid);
     bool remote = pid && pid != tt_self_pid();
     if (remote && (flags & 0x1)) { tt_set_last_error(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
     std::vector<MODULEENTRY32W_> rmods;
@@ -1779,7 +1783,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
                     for (DWORD i = 0; i < got; i++) {
                         HEAPLIST32_ &e = s->heaps[s->nheaps++];
                         e.dwSize = sizeof e;
-                        e.th32ProcessID = tt_self_pid();
+                        e.th32ProcessID = tt_win_id(tt_self_pid());
                         e.th32HeapID = (ULONG_PTR)hs[i];
                         e.dwFlags = i == 0 ? 1u /* HF32_DEFAULT */ : 0u;
                     }
@@ -1789,15 +1793,15 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     }
     std::vector<tt_procinfo> others;
     if (flags & (0x2 | 0x4)) others = tt_visible_processes();   /* the one set every enumeration reports */
-    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: in tt_visible_processes' order ([System Process], System, this process, ...) */
+    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: in tt_visible_processes' order ([System Process], System, then the oldest first) */
         s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
         DWORD self_pid = tt_self_pid();
         for (const tt_procinfo &o : others) {
             if (!s->procs) break;
             PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
-            q.dwSize = sizeof q; q.th32ProcessID = o.pid; q.th32ParentProcessID = o.ppid; q.pcPriClassBase = o.kernel && !o.pid ? 0 : 8;
+            q.dwSize = sizeof q; q.th32ProcessID = tt_win_id(o.pid); q.th32ParentProcessID = tt_win_id(o.ppid); q.pcPriClassBase = o.kernel && !o.pid ? 0 : 8;
             if (o.pid == self_pid) {
-                q.th32ParentProcessID = (DWORD)tt_parent_pid();
+                q.th32ParentProcessID = tt_win_id(tt_parent_pid());
                 if (tt_main_module && tt_main_module->win_path) copy_wstr(q.szExeFile, base_name(tt_main_module->win_path), 260);
                 {
                     tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1825,7 +1829,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             for (tt_module *m = s->mods ? tt_modlist_first() : nullptr; m && s->nmods < n; m = tt_modlist_next(m)) {
                 if (m->builtin && m->refcount <= 0) continue;   /* freed */
                 MODULEENTRY32W_ &e = s->mods[s->nmods++];
-                e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = tt_self_pid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
+                e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = tt_win_id(tt_self_pid()); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
                 e.modBaseAddr = m->base; e.modBaseSize = tt_module_size(m); e.hModule = (HMODULE)m->base;
                 std::u16string ldr_full, ldr_base;
                 bool has_full = m->ldr && peek_ldr_ustr(&m->ldr->FullDllName, ldr_full);
@@ -1864,13 +1868,13 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->finished) continue;
                 THREADENTRY32_ &e = s->threads[s->nthreads++];
-                e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = tt_self_pid(); e.tpBasePri = 8;
+                e.dwSize = sizeof e; e.th32ThreadID = tt_win_id(tt_thread_id(t)); e.th32OwnerProcessID = tt_win_id(tt_self_pid()); e.tpBasePri = 8;
             }
         }
         std::reverse(s->threads, s->threads + s->nthreads);   /* tt_threads is LIFO; expose in creation order (main thread first) */
         for (auto &x : theirs) {
             THREADENTRY32_ &e = s->threads[s->nthreads++];
-            e.dwSize = sizeof e; e.th32ThreadID = x.first; e.th32OwnerProcessID = x.second; e.tpBasePri = x.second ? 8 : 0;   /* (Idle's: 0) */
+            e.dwSize = sizeof e; e.th32ThreadID = tt_win_id(x.first); e.th32OwnerProcessID = tt_win_id(x.second); e.tpBasePri = x.second ? 8 : 0;   /* (Idle's: 0) */
         }
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -1962,6 +1966,7 @@ struct TH32_PHE_ {
 static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool first)
 {
     if (!he || he->dwSize < sizeof *he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    pid = tt_linux_id(pid);
     if (pid && pid != (DWORD)getpid()) return set_error_ret(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER, FALSE);
     typedef BOOL (WINAPI *hw_t)(HANDLE, TH32_PHE_ *);
     K32(hw, hw_t, "HeapWalk");
@@ -1981,7 +1986,7 @@ static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool fir
         he->dwFlags = (pe.wFlags & 4 /* PROCESS_HEAP_ENTRY_BUSY */) ? 1u /* LF32_FIXED */ : 2u /* LF32_FREE */;
         he->dwLockCount = 0;
         he->dwResvd = 0;
-        he->th32ProcessID = (DWORD)getpid();
+        he->th32ProcessID = tt_win_id(getpid());
         he->th32HeapID = heap_id;
         return TRUE;
     }
@@ -2002,7 +2007,7 @@ static WINAPI BOOL tt_Toolhelp32ReadProcessMemory(DWORD pid, const void *base, v
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     K32(rpm, rpm_t, "ReadProcessMemory");
     if (!rpm) return set_error_ret(ERROR_INVALID_FUNCTION, FALSE);
-    if (!pid || pid == tt_self_pid()) return rpm((HANDLE)(LONG_PTR)-1, base, buf, size, nread);
+    if (!pid || (DWORD)tt_linux_id(pid) == tt_self_pid()) return rpm((HANDLE)(LONG_PTR)-1, base, buf, size, nread);
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
     K32(op, op_t, "OpenProcess");
     HANDLE hp = op ? op(0x0010 /* PROCESS_VM_READ */, FALSE, pid) : NULL;
@@ -2034,6 +2039,7 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max);
     extern bool tt_privilege_enabled(DWORD luid);
+    tid = tt_linux_id(tid);
     tt_object *obj = tt_thread_object_by_id(tid);
     if (!obj) {
         /* a thread of another Titania process (a debugger, a crash reporter's dump, an injector): the process its id
@@ -2137,7 +2143,7 @@ static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out, bool 
         MODULEENTRY32W_ &m = rm.me;
         m.dwSize = sizeof m;
         m.th32ModuleID = 1;
-        m.th32ProcessID = pid;
+        m.th32ProcessID = tt_win_id(pid);
         m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
         uintptr_t base = (i == 0 && nt_base) ? nt_base : (synth_base + i * UINT64_C(0x100000));
         if (i > 0 && base == nt_base) base += UINT64_C(0x1000000);
@@ -2647,6 +2653,7 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
         return FALSE;
     }
     std::vector<DWORD> ids = tt_visible_pids();
+    for (DWORD &id : ids) id = tt_win_id(id);
     DWORD n = std::min<DWORD>(cb / sizeof(DWORD), (DWORD)ids.size()), filled = n * (DWORD)sizeof(DWORD);
     if (filled && (!pids || !tt_mem_writable(pids, filled))) {
         tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */);
@@ -2796,7 +2803,7 @@ static size_t g_ws_watch_count = 0;
 void tt_ws_watch_record_range(void *pc, void *base, size_t pages)
 {
     if (!pages) return;
-    ULONG_PTR tid = tt_thread_has_teb() ? (ULONG_PTR)tt_thread_id(tt_current()) : 0;
+    ULONG_PTR tid = tt_thread_has_teb() ? (ULONG_PTR)tt_win_id(tt_thread_id(tt_current())) : 0;
     uintptr_t a = (uintptr_t)base;
     tt::ScopedLock l(g_ws_watch_lk);
     for (size_t i = 0; i < pages && g_ws_watch_count < 4096; i++) {
@@ -3117,7 +3124,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* kernel32_vm.cpp */
         size_t off = got > 0 ? (size_t)got : 0;
         size_t rem = n - off;
-        bool retry = false;
+        bool retry = self && (got >= 0 || saved_errno == EFAULT);   /* also when nothing is left to do here: another thread was faster */
         if (self) {
             if (tt_lazy_export_dir((const char *)addr + off, rem)) retry = true;
             if (tt_vm_ws_materialize((const char *)addr + off, rem)) retry = true;
@@ -3291,7 +3298,8 @@ static bool buf_readable(const void *buf, size_t w, size_t n)
     for (uintptr_t p = (uintptr_t)buf + w, end = (uintptr_t)buf + n; p < end && p >= (uintptr_t)buf; ) {
         char one; struct iovec l = { &one, 1 }, r = { (void *)p, 1 };
         if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) {
-            if (!tt_vm_ws_materialize((void *)p, 1) || process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
+            tt_vm_ws_materialize((void *)p, 1);   /* (or another thread did) */
+            if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
         }
         if (p > ~(uintptr_t)0 - 0xFFF) break;
         p = (p | 0xFFF) + 1;
@@ -3315,13 +3323,12 @@ static DWORD vm_write(void *addr, const void *buf, SIZE_T n, SIZE_T *done)
         } else {
             extern bool tt_vm_ws_materialize(const void *addr, size_t len);    /* kernel32_vm.cpp */
             extern bool tt_vm_cow_materialize(void *addr, size_t len);         /* kernel32_vm.cpp */
-            bool mat = tt_vm_ws_materialize((char *)addr + w, n - (size_t)w);
-            if (tt_vm_cow_materialize((char *)addr + w, n - (size_t)w)) mat = true;
-            if (mat) {
-                struct iovec l2 = { (char *)buf + w, n - (size_t)w }, r2 = { (char *)addr + w, n - (size_t)w };
-                ssize_t w2 = process_vm_writev(getpid(), &l2, 1, &r2, 1, 0);
-                if (w2 > 0) w += w2;
-            }
+            tt_vm_ws_materialize((char *)addr + w, n - (size_t)w);
+            tt_vm_cow_materialize((char *)addr + w, n - (size_t)w);
+            /* also when both found nothing to do: another thread was faster */
+            struct iovec l2 = { (char *)buf + w, n - (size_t)w }, r2 = { (char *)addr + w, n - (size_t)w };
+            ssize_t w2 = process_vm_writev(getpid(), &l2, 1, &r2, 1, 0);
+            if (w2 > 0) w += w2;
         }
     }
     if (done) *done = (SIZE_T)w;
@@ -4216,47 +4223,48 @@ static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
     return 0;   /* S_OK */
 }
 
-/* ------------------------------------------------------------------ NUMA: one node with every processor and all memory */
+/* ------------------------------------------------------------------ NUMA: the nodes of GetLogicalProcessorInformation(Ex) */
 
-static ULONGLONG all_cpus_mask(void) { int n = tt_ncpus(); return n >= 64 ? ~0ull : (1ull << n) - 1; }
-static WINAPI BOOL tt_GetNumaHighestNodeNumber(ULONG *n) { if (!n) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *n = 0; return TRUE; }
+extern ULONG tt_numa_highest(void);                /* kernel32_sysinfo.cpp */
+extern ULONGLONG tt_numa_mask(ULONG node), tt_numa_avail(ULONG node);
+static UCHAR node_of_cpu(int cpu) { for (ULONG n = tt_numa_highest(); n; n--) if (tt_numa_mask(n) >> cpu & 1) return (UCHAR)n; return 0; }
+static WINAPI BOOL tt_GetNumaHighestNodeNumber(ULONG *n) { if (!n) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *n = tt_numa_highest(); return TRUE; }
 static WINAPI BOOL tt_GetNumaProcessorNode(UCHAR cpu, UCHAR *node)
 {
     if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (cpu >= tt_ncpus()) { *node = 0xFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
-    *node = 0;
+    *node = node_of_cpu(cpu);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaProcessorNodeEx(PROCESSOR_NUMBER_ *p, USHORT *node)
 {
     if (!p || !node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (p->Group || p->Number >= tt_ncpus() || p->Reserved) { *node = 0xFFFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
-    *node = 0;
+    *node = node_of_cpu(p->Number);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaNodeProcessorMask(UCHAR node, ULONGLONG *mask)
 {
-    if (!mask || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!mask || node > tt_numa_highest()) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(mask, sizeof *mask)) return set_error_ret(ERROR_NOACCESS, FALSE);
-    ULONGLONG v = all_cpus_mask();
+    ULONGLONG v = tt_numa_mask(node);
     memcpy(mask, &v, sizeof v);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaNodeProcessorMaskEx(USHORT node, GROUP_AFFINITY_ *ga)
 {
-    if (!ga || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!ga || node > tt_numa_highest()) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(ga, sizeof *ga)) return set_error_ret(ERROR_NOACCESS, FALSE);
     GROUP_AFFINITY_ v = {};
-    v.Mask = (ULONG_PTR)all_cpus_mask();
+    v.Mask = (ULONG_PTR)tt_numa_mask(node);
     memcpy(ga, &v, sizeof v);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes)
 {
-    if (!bytes || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!bytes || node > tt_numa_highest()) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(bytes, sizeof *bytes)) return set_error_ret(ERROR_NOACCESS, FALSE);
-    tt_mem mem; tt_mem_snapshot(&mem);   /* the one node's: GlobalMemoryStatusEx's ullAvailPhys (bug: sysinfo's MemFree) */
-    ULONGLONG v = mem.avail;
+    ULONGLONG v = tt_numa_avail(node);   /* the only node's: GlobalMemoryStatusEx's ullAvailPhys (bug: sysinfo's MemFree) */
     memcpy(bytes, &v, sizeof v);
     return TRUE;
 }
@@ -4295,7 +4303,8 @@ static WINAPI BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
     *node = (UCHAR)n;
     return r;
 }
-/* the node of a file's or socket's device: node 0, the only one */
+/* the node of a file's or socket's device. shortcut: always node 0, which exists everywhere; the device's numa_node in
+ * sysfs when a program places its buffers by it */
 static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
 {
     tt::Ref o = h && h != INVALID_HANDLE_VALUE ? tt::handle(h, 0) : tt::Ref();
@@ -5746,26 +5755,43 @@ static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority)
 static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { return tt_vm_reuse((void *)addr, size, true, false); }
 /* SYSTEM_POWER_STATUS bytes 0-3 from /sys/class/power_supply: AC line, battery level and charging state. Only
  * system supplies count: a "Device" scope supply is a peripheral's battery (headset, mouse, controller) whose HID
- * capacity read can block for seconds */
+ * capacity read can block for seconds. Several batteries count by what they hold when full (bug: the last one read), a
+ * USB supply that delivers is a line like Mains, and what charges or stays full has one (bug: "unknown" while charging by USB) */
 static uint32_t power_status_read()
 {
     BYTE st[4] = {};
-    int ac = -1, percent = -1; bool charging = false, battery = false;
-    DIR *d = opendir("/sys/class/power_supply");
+    int ac = -1, batteries = 0, levels = 0; bool charging = false, full = false, weighed = true;
+    unsigned long long sum = 0, weighted = 0, weight = 0;
+    const std::string dir = tt_fp::host_path("/sys/class/power_supply");
+    DIR *d = opendir(dir.c_str());
     for (struct dirent *e; d && (e = readdir(d));) {
         if (e->d_name[0] == '.') continue;
-        std::string base = std::string("/sys/class/power_supply/") + e->d_name + "/";
+        std::string base = dir + "/" + e->d_name + "/";
         auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "re"); char b[64]; if (fp) { if (fgets(b, sizeof b, fp)) v = b; fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
         if (rd("scope") == "Device") continue;
         std::string type = rd("type");
-        if (type == "Mains") { std::string o = rd("online"); if (!o.empty()) ac = (ac == 1) ? 1 : atoi(o.c_str()); }
-        else if (type == "Battery") { battery = true; std::string c = rd("capacity"); if (!c.empty()) percent = atoi(c.c_str()); charging = rd("status") == "Charging"; }
+        if (type == "Mains" || type == "USB") {
+            const std::string o = rd("online");
+            if (atoi(o.c_str()) > 0) ac = 1;
+            else if (type == "Mains" && !o.empty() && ac < 0) ac = 0;   /* (an unused USB-C port says nothing, desktops have them) */
+        }
+        else if (type == "Battery") {
+            batteries++;
+            std::string c = rd("capacity"), s = rd("status"), f = rd("energy_full");
+            charging |= s == "Charging"; full |= s == "Full";
+            if (c.empty()) continue;
+            if (f.empty()) f = rd("charge_full");
+            const unsigned long long pc = strtoull(c.c_str(), nullptr, 10), w = strtoull(f.c_str(), nullptr, 10);
+            levels++; sum += pc; weighted += pc * w; weight += w; weighed &= w != 0;
+        }
     }
     if (d) closedir(d);
-    st[0] = (BYTE)(ac < 0 ? (battery ? 255 : 1) : ac);                      /* ACLineStatus: no supply info on a desktop: online */
-    if (!battery) st[1] = 128;                                              /* BatteryFlag: no battery */
+    if (charging || (full && ac < 0)) ac = 1;
+    const int percent = !levels ? -1 : (int)(weighed ? weighted / weight : sum / (unsigned)levels);
+    st[0] = (BYTE)(ac < 0 ? (batteries ? 255 : 1) : ac);                    /* ACLineStatus: no supply info on a desktop: online */
+    if (!batteries) st[1] = 128;                                            /* BatteryFlag: no battery */
     else st[1] = (BYTE)((percent >= 66 ? 1 : percent < 33 ? (percent < 5 ? 4 : 2) : 0) | (charging ? 8 : 0));
-    st[2] = (BYTE)(battery && percent >= 0 ? percent : 255);                /* BatteryLifePercent */
+    st[2] = (BYTE)(percent >= 0 ? percent : 255);                           /* BatteryLifePercent */
     uint32_t v; memcpy(&v, st, 4);
     return v;
 }

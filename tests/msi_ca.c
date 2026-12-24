@@ -3,6 +3,7 @@
  * server: every MSI call here then goes to the installer. The results go into properties. */
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <msi.h>
 #include <msiquery.h>
 #include <ctype.h>
@@ -220,6 +221,16 @@ UINT __stdcall CaNested(MSIHANDLE h)
     snprintf(buf, sizeof buf, "%u", r);
     MsiSetPropertyA(h, "CANESTEDRESULT", buf);
     return ERROR_SUCCESS;
+}
+/* tests/test_jobs_1440.c: starts the program JOBSEXE as WixShellExec does, and does not wait */
+UINT __stdcall CaShell(MSIHANDLE h)
+{
+    char exe[MAX_PATH];
+    DWORD n = MAX_PATH;
+    if (MsiGetPropertyA(h, "JOBSEXE", exe, &n) || !n) return ERROR_INSTALL_FAILURE;
+    SHELLEXECUTEINFOA se = { sizeof se };
+    se.fMask = SEE_MASK_FLAG_NO_UI; se.lpVerb = "open"; se.lpFile = exe; se.lpParameters = "outsider 7"; se.nShow = SW_HIDE;
+    return ShellExecuteExA(&se) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
 }
 
 BOOL WINAPI DllMain(HINSTANCE i, DWORD r, void *p) { (void)i; (void)r; (void)p; return TRUE; }

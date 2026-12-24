@@ -36,6 +36,7 @@
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 extern HWND tt_user_focus_window(void);
 extern char **environ;
@@ -441,9 +442,11 @@ static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, cons
     typedef BOOL (WINAPI *cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
     std::vector<WCHAR> buf(cmd.begin(), cmd.end()); buf.push_back(0);
     tt_spawn_elevate = ieq(verb, "runas");   /* UAC: the child runs elevated */
+    /* an elevated caller's is in its job (Win11 26100, q1440.start.ShellExecuteEx.runas.*); another caller's: not recorded (JOBT-1), in doubt nobody ends it */
+    tt_spawn_no_job = tt_spawn_elevate && !tt_elevated;
     const WCHAR *cwd = (e->lpDirectory && *e->lpDirectory && !a.dir.empty()) ? (const WCHAR *)a.dir.c_str() : nullptr;
     BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi);
-    tt_spawn_elevate = false;
+    tt_spawn_no_job = tt_spawn_elevate = false;
     if (!ok) return 2;
     k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
     if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);

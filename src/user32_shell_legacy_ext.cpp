@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <vector>
 #include "util/lru_map.h"
+#include "util/win_id.h"
 
 extern bool tt_dde_query_qos(HWND hwndClient, void *out_qos);          /* src/dde.cpp */
 extern bool tt_user_query_active_sent(MSG *out);                       /* src/user32_xlate.cpp */
@@ -306,7 +307,7 @@ static inline bool pid_is_live(DWORD pid)
 {
     if (pid == 0 || pid > (DWORD)INT_MAX) return false;
     if (pid == current_pid()) return true;
-    return tt_process_scope(pid) != 0;
+    return tt_process_scope(tt_linux_id(pid)) != 0;
 }
 
 static inline LONG clamp_i32(int64_t v)
@@ -1341,7 +1342,7 @@ static WINAPI HWND tt_GetSendMessageReceiver(DWORD dwThreadId)
             if (!t->finished) {
                 tt_thread_ref(t);
                 live_threads.push_back(t);
-                if ((DWORD)t->tid == tid) target = t;
+                if (t->tid == tt_linux_id(tid)) target = t;
             }
         }
     }
@@ -1384,7 +1385,7 @@ static WINAPI BOOL tt_IsThreadMessageQueueAttached(DWORD dwThreadId)
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (!t->finished && (DWORD)t->tid == tid) {
+            if (!t->finished && t->tid == tt_linux_id(tid)) {
                 found = true;
                 q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
                 break;

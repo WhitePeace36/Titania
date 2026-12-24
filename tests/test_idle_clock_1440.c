@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -30,13 +31,13 @@ static int fails;
 static ULONGLONG switches(DWORD pid)
 {
     WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256];
-    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", linux_id(pid));
     HANDLE f = FindFirstFileW(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/task", pid);
     if (f == INVALID_HANDLE_VALUE) return 0;
     do {
-        if (fd.cFileName[0] == '.' || wcstoul(fd.cFileName, NULL, 10) == GetCurrentThreadId()) continue;
-        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\status", pid, fd.cFileName);
+        if (fd.cFileName[0] == '.' || wcstoul(fd.cFileName, NULL, 10) == linux_id(GetCurrentThreadId())) continue;
+        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\status", linux_id(pid), fd.cFileName);
         FILE *s = _wfopen(p, L"r");
         while (s && fgets(l, sizeof l, s)) { char *v = strstr(l, "voluntary_ctxt_switches:"); if (v) sum += _strtoui64(v + 24, NULL, 10); }
         if (s) fclose(s);

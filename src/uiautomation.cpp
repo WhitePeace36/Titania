@@ -29,6 +29,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/sent_text.h"
+#include "util/win_id.h"
 extern HWND tt_user_focus_window(void);
 #include <math.h>
 #include <pthread.h>
@@ -725,7 +726,7 @@ static DWORD uia_current_pid()
     typedef DWORD (WINAPI *gcp_t)();
     static void *s_;
     auto fn = (gcp_t)tt_cached_builtin(&s_, "kernel32", "GetCurrentProcessId");
-    return fn ? fn() : (DWORD)getpid();
+    return fn ? fn() : tt_win_id(getpid());
 }
 
 static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc,
@@ -5788,7 +5789,7 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
             }
         }
         if (!sa) {
-            int ids[3] = { UiaAppendRuntimeId_, (int)getpid(), (int)(uid & 0x7FFFFFFFu) };
+            int ids[3] = { UiaAppendRuntimeId_, (int)tt_win_id(getpid()), (int)(uid & 0x7FFFFFFFu) };
             sa = make_int_safearray(ids, 3);
         }
         if (sa) { res.vt = (VARTYPE)(VT_ARRAY | VT_I4); res.parray = sa; }
@@ -5883,7 +5884,7 @@ static WINAPI HRESULT tt_UiaGetRuntimeId(void *huianode, SAFEARRAY **runtime_id)
         sa = make_int_safearray(ids, 2);
     }
     if (!sa) {
-        int ids[3] = { UiaAppendRuntimeId_, (int)getpid(), (int)(uid & 0x7FFFFFFFu) };
+        int ids[3] = { UiaAppendRuntimeId_, (int)tt_win_id(getpid()), (int)(uid & 0x7FFFFFFFu) };
         sa = make_int_safearray(ids, 3);
     }
     if (!sa) return E_OUTOFMEMORY;

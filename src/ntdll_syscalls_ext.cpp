@@ -34,6 +34,7 @@
 #include "util/driver_diag.h"
 #include "util/str_conv.h"
 #include "util/xattr_copy.h"
+#include "util/win_id.h"
 #include "nt_due.h"
 #include "nt_internal.h"
 #include "nt_io.h"
@@ -1118,7 +1119,7 @@ void tt_port_thread_exit(tt_thread *t)
         m.payload.resize(sizeof(LONGLONG));
         memcpy(m.payload.data(), &created, sizeof(LONGLONG));
         m.hdr.u2.s2.Type = LPC_CLIENT_DIED;
-        m.hdr.ClientId = { (HANDLE)(uintptr_t)getpid(), (HANDLE)(uintptr_t)t->tid };
+        m.hdr.ClientId = { (HANDLE)(uintptr_t)tt_win_id(getpid()), (HANDLE)(uintptr_t)tt_win_id(t->tid) };
         m.hdr.MessageId = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
         if (own_queue) { m.port_context = ctx; target = ch; }
         else {
@@ -3225,9 +3226,9 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
     int is32 = tt_process_is_32bit(h);
     if (is32 == 0) {   /* a 64-bit process: its PEB as NtQueryInformationProcess finds it (ntdll.cpp) */
         extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
-        uint64_t peb = tt_spawn_peb(h, b32.Pid);
-        o.PebBaseAddress = peb ? peb : tt_process_peb(b32.Pid);
-    } else if (b32.Pid == (DWORD)getpid()) {
+        uint64_t peb = tt_spawn_peb(h, tt_linux_id(b32.Pid));
+        o.PebBaseAddress = peb ? peb : tt_process_peb(tt_linux_id(b32.Pid));
+    } else if (tt_linux_id(b32.Pid) == getpid()) {
         extern uint8_t *tt_peb64_shadow;
         if (tt_peb64_shadow) {
             uint64_t peb64 = 0;
@@ -3240,8 +3241,8 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
         }
     } else if (is32 > 0) {
         extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
-        uint64_t peb = tt_spawn_peb(h, b32.Pid);
-        if (!peb) peb = tt_process_peb(b32.Pid);
+        uint64_t peb = tt_spawn_peb(h, tt_linux_id(b32.Pid));
+        if (!peb) peb = tt_process_peb(tt_linux_id(b32.Pid));
         if (peb >= 0x1000u) o.PebBaseAddress = peb - 0x1000u;   /* WoW64 PEB64 at PEB32 - 0x1000 */
     }
     memcpy(buf, &o, sizeof o);

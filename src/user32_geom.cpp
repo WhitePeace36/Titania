@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/traced.h"
+#include "util/win_id.h"
 #include <unordered_map>
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
@@ -1149,7 +1150,7 @@ static void async_fg_run(void *arg)
                 send_notify(h, WM_ACTIVATE, w->minimized ? 0x10000 : 0 /* WA_INACTIVE */, 0);
             w = tt_window_get(h);
             if (w && !w->destroyed)
-                send_notify(h, WM_ACTIVATEAPP, FALSE, (LPARAM)other_tid);
+                send_notify(h, WM_ACTIVATEAPP, FALSE, (LPARAM)tt_win_id(other_tid));
         }
         if (old_f) {
             if (tt_window *fw = tt_window_get(old_f); fw && !fw->destroyed)
@@ -1174,7 +1175,7 @@ static void async_fg_run(void *arg)
         /* Foreground was stolen again before we pumped (SET_1 | STEAL_2): still deliver
          * our activation sequence locally so the queued deactivation right behind it pairs up. */
         set_thread_active(w, h);
-        if (send_app) send_notify(h, WM_ACTIVATEAPP, TRUE, (LPARAM)other_tid);
+        if (send_app) send_notify(h, WM_ACTIVATEAPP, TRUE, (LPARAM)tt_win_id(other_tid));
         w = tt_window_get(h);
         if (!w || w->destroyed) return;
         send_notify(h, WM_NCACTIVATE, TRUE, 0);
@@ -1337,7 +1338,7 @@ retry:
         pw = prev ? tt_window_get(prev) : nullptr;
         if (pw && !pw->destroyed && !same_thread) {
             if (!nw) {
-                send_notify(prev, WM_ACTIVATEAPP, FALSE, (LPARAM)new_tid);
+                send_notify(prev, WM_ACTIVATEAPP, FALSE, (LPARAM)tt_win_id(new_tid));
             }
             HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
             if (fh && (!nh || focus_within(prev))) {
@@ -1397,7 +1398,7 @@ retry:
     }
 
     if (!same_q && !nw_prev_local_act && !nw->parent && !tt_is_child(nw)) {
-        send_notify(nh, WM_ACTIVATEAPP, TRUE, (LPARAM)prev_tid);
+        send_notify(nh, WM_ACTIVATEAPP, TRUE, (LPARAM)tt_win_id(prev_tid));
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
     }

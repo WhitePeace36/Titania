@@ -8,6 +8,7 @@
 #ifndef TT_DIR_RM_H
 #define TT_DIR_RM_H
 
+#include "readdir.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,7 +26,7 @@ static inline void tt_dir_remove_contents_fd(int dirfd, int depth = 0, int max_d
     DIR *d = fdopendir(dirfd);
     if (!d) { close(dirfd); return; }
     struct dirent *de;
-    while ((de = readdir(d)) != nullptr) {
+    while ((de = tt_readdir(d)) != nullptr) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         struct stat st;
         if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
@@ -80,7 +81,7 @@ static inline int64_t tt_dir_tree_size_fd(int dirfd, int depth = 0, int max_dept
     if (!d) { close(dirfd); return 0; }
     int64_t total = 0;
     struct dirent *de;
-    while ((de = readdir(d)) != nullptr) {
+    while ((de = tt_readdir(d)) != nullptr) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         struct stat st;
         if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;

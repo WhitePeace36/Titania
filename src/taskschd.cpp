@@ -20,6 +20,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/time64.h"
+#include "util/win_id.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1598,7 +1599,7 @@ struct RunningTask final : Disp<RunningTask, IRunningTask_> {
         return r.empty() ? SCHED_E_SERVICE_NOT_RUNNING : r.compare(0, 2, "ok") ? (HRESULT)strtoul(r.c_str() + 4, nullptr, 16) : S_OK;
     }
     HRESULT WINAPI Refresh() override { return live() ? S_OK : SCHED_E_TASK_NOT_RUNNING; }
-    HRESULT WINAPI get_EnginePID(DWORD *v) override { if (!v) return E_POINTER; *v = in.pid; return S_OK; }
+    HRESULT WINAPI get_EnginePID(DWORD *v) override { if (!v) return E_POINTER; *v = tt_win_id(in.pid); return S_OK; }
 };
 struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCollection_> {
     static const GUID &iid() { return IID_IRunningTaskCollection_; }

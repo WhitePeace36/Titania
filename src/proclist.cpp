@@ -17,6 +17,7 @@
 #include "util/exit_code.h"
 #include "util/filetime.h"
 #include "util/runtime_exe.h"
+#include "util/win_id.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -116,6 +117,7 @@ static void publish_page(const std::string &f)
     tt_proc_page *p = (tt_proc_page *)m;
     for (uint32_t t : first_page.tids) if (t) page_add(p, t);
     tt_handles_publish(&p->table, p->open);
+    p->exit.code = 1;
     __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&own_page, p, __ATOMIC_SEQ_CST);
     /* (a thread that came meanwhile; one that went meanwhile stays in the list: there is one thread this early) */
@@ -128,6 +130,12 @@ bool tt_own_exit_claim(uint32_t code)
     const bool first = tt_exit_claim(own, code);
     if (!first) tt_exit_read(own, &code);   /* (a TerminateProcess of another process: our creator hears its code) */
     return (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) && first;
+}
+
+void tt_own_exit_by_job(void)
+{
+    tt_exit_code *own = &__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)->exit, runs = { 1, 0 }, by_job = { 0, 0 };
+    __atomic_compare_exchange(own, &runs, &by_job, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   /* (as one: not over a code that is being written) */
 }
 
 /* before the process's id is told (process.cpp): who opens it finds the page */
@@ -576,17 +584,15 @@ tt_scope tt_process_scope(DWORD pid)
     if (pid == tt_self_pid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
     return host_process(pid, nullptr) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
 }
-/* Windows' two kernel processes, which every enumeration lists first: Idle (pid 0) and System (pid 4). No host process
- * is behind them: nothing reads a /proc of theirs, nothing opens them (OpenProcess: 0 ERROR_INVALID_PARAMETER, 4
+/* Windows' two kernel processes, which every enumeration lists first: Idle (0) and System (TT_SYSTEM_ID, a program's 4). No host process
+ * is behind them: nothing reads a /proc of theirs, nothing opens them (OpenProcess: 0 ERROR_INVALID_PARAMETER, System
  * ERROR_ACCESS_DENIED as for a standard user, spawn.cpp). Each has a thread per CPU: Idle's have id 0, as on Windows;
- * System's ids lie above Linux's PID_MAX_LIMIT, so no host or Titania thread ever has one. System is left out while
- * a process of ours has pid 4 (the small pids of a pid namespace): no id is listed twice. */
-constexpr DWORD SYSTEM_PID = 4, SYSTEM_TID_BASE = 0x400000;   /* PID_MAX_LIMIT (64-bit kernels) */
-static bool system_listed(void) { return tt_process_scope(SYSTEM_PID) == TT_SCOPE_NONE; }
-bool tt_system_process(DWORD pid) { return pid == SYSTEM_PID && system_listed(); }
+ * System's ids lie above Linux's PID_MAX_LIMIT, so no host or Titania thread ever has one. */
+constexpr DWORD SYSTEM_PID = TT_SYSTEM_ID, SYSTEM_TID_BASE = 0x400000;   /* PID_MAX_LIMIT (64-bit kernels) */
+bool tt_system_process(DWORD pid) { return pid == SYSTEM_PID; }
 static bool system_tid(DWORD tid)
 {
-    return tid > SYSTEM_TID_BASE && !(tid & 3) && tid <= SYSTEM_TID_BASE + 4u * (DWORD)tt_ncpus() && system_listed();
+    return tid > SYSTEM_TID_BASE && !(tid & 3) && tid <= SYSTEM_TID_BASE + 4u * (DWORD)tt_ncpus();
 }
 static void add_kernel_processes(std::vector<tt_procinfo> &r)
 {
@@ -594,9 +600,8 @@ static void add_kernel_processes(std::vector<tt_procinfo> &r)
     idle.session = sys.session = 0;
     idle.kernel = sys.kernel = true;
     sys.create_time = host_boot_ft();   /* (Idle's: 0, as on Windows) */
-    bool with_system = system_listed();
-    r.insert(r.begin(), with_system ? 2 : 1, idle);
-    if (with_system) r[1] = std::move(sys);
+    r.insert(r.begin(), 2, idle);
+    r[1] = std::move(sys);
 }
 /* the process a thread id belongs to (its Tgid), 0: none */
 static pid_t thread_group(DWORD tid)
@@ -644,12 +649,8 @@ bool tt_thread_foreign(DWORD tid)
 }
 std::vector<tt_procinfo> tt_visible_processes(void)
 {
-    DWORD self = (DWORD)getpid();
     std::vector<tt_procinfo> r = tt_proclist();
-    size_t at = 0;
-    while (at < r.size() && r[at].pid != self) at++;
-    if (at == r.size()) r.push_back(own_info());   /* (not registered yet) */
-    if (at) std::swap(r[0], r[at]);
+    if (std::none_of(r.begin(), r.end(), [](const tt_procinfo &p) { return p.pid == tt_self_pid(); })) r.push_back(own_info());   /* (not registered yet) */
     uint64_t start;
     for (DWORD pid : { tt_steam_presented_pid(0), (DWORD)tt_host_parent_pid(&start) }) {
         bool listed = !pid;
@@ -657,24 +658,15 @@ std::vector<tt_procinfo> tt_visible_processes(void)
         tt_procinfo hp;
         if (!listed && host_process(pid, &hp)) r.push_back(std::move(hp));
     }
+    /* the oldest first (one whose start is not known yet is the newest) */
+    std::sort(r.begin(), r.end(), [](const tt_procinfo &a, const tt_procinfo &b) { return std::pair(a.create_time - 1, a.pid) < std::pair(b.create_time - 1, b.pid); });
     add_kernel_processes(r);
     return r;
 }
 std::vector<DWORD> tt_visible_pids(void)
 {
-    DWORD self = (DWORD)getpid();
-    std::vector<DWORD> r = { self };
-    if (!each_member([&](DWORD pid) { if (pid != self) r.push_back(pid); }))
-        for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) r.push_back(p.pid);   /* (no descriptor left: the ones that are kept) */
-    uint64_t start;
-    for (DWORD pid : { tt_steam_presented_pid(0), (DWORD)tt_host_parent_pid(&start) }) {
-        bool listed = !pid;
-        for (DWORD p : r) listed = listed || p == pid;
-        if (!listed && host_process(pid, nullptr)) r.push_back(pid);
-    }
-    bool with_system = system_listed();   /* Idle and System first, as add_kernel_processes */
-    r.insert(r.begin(), with_system ? 2 : 1, 0);
-    if (with_system) r[1] = SYSTEM_PID;
+    std::vector<DWORD> r;
+    for (const tt_procinfo &p : tt_visible_processes()) r.push_back(p.pid);
     return r;
 }
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)

@@ -54,6 +54,8 @@
 #include "util/byte_lock.h"
 #include "util/driver_diag.h"
 #include "util/known_wait.h"
+#include "util/win_id.h"
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
 #define ERROR_INVALID_NAME_ 123
@@ -1076,7 +1078,7 @@ bool view_of(const svc_handle &h, view &v)
     return true;
 }
 /* SERVICE_STATUS_PROCESS.dwProcessId */
-DWORD status_pid(const view &v) { return v.st.state == SVC_STOPPED ? 0 : v.shared ? shared_host_pid(v.binary.c_str(), true) : v.st.pid; }
+DWORD status_pid(const view &v) { return v.st.state == SVC_STOPPED ? 0 : tt_win_id(v.shared ? shared_host_pid(v.binary.c_str(), true) : v.st.pid); }
 void fill_status(const status &s, DWORD *out)   /* SERVICE_STATUS */
 {
     out[0] = s.type; out[1] = s.state; out[2] = s.controls; out[3] = s.exit; out[4] = s.specific; out[5] = s.checkpoint; out[6] = s.wait;
@@ -2060,8 +2062,6 @@ static void start_explorer_host(void)
     }
     close(fd);
 }
-/* services.exe's parent: System, while the list has it (not when a sandbox's own pid 4 is a program) */
-static DWORD services_parent(void) { return tt_system_process(4) ? 4u : 0u; }
 static const char *host_cmd(int g) { return g < 0 ? SERVICES_EXE : shared_hosts().cmd[g]; }
 static std::string host_file(int g, const char *ext) { return (g < 0 ? std::string("services") : "svchost-" + std::to_string(g)) + ext; }
 /* the host's TITANIA_SERVICE: its group's name ("netsvcs"), services.exe's "services" */
@@ -2079,7 +2079,7 @@ static bool autostart_installed(void);
 static DWORD start_host(int g, int fd, bool *failed)
 {
     const char *hc = host_cmd(g);
-    DWORD parent = g < 0 ? services_parent() : host_pid(-1, true);   /* (before the host: it names its parent at its start) */
+    DWORD parent = g < 0 ? (DWORD)TT_SYSTEM_ID : host_pid(-1, true);   /* (before the host: it names its parent at its start) */
     int all = open_lock("svchost.lock");
     if (all < 0) return 0;
     /* (not blocking: held exclusively only by a waiter for the hosts' end; a host then just is not waited for) */
@@ -2160,7 +2160,7 @@ static DWORD shared_host_pid(const char *group_cmd, bool wait)
 DWORD tt_services_host_parent(void)
 {
     if (!tt_service_name || !tt_prefix) return 0;
-    return !strcmp(tt_service_name, "services") ? services_parent() : host_listed(-1);
+    return !strcmp(tt_service_name, "services") ? (DWORD)TT_SYSTEM_ID : host_listed(-1);
 }
 /* Send an SCM-originated control (SHUTDOWN/STOP/PRESHUTDOWN) to a running installed service with short timeouts so
  * a wedged handler cannot block session-end teardown in services.exe. */
@@ -2331,12 +2331,14 @@ struct failure_watch {
             si.flags = 0x100;   /* STARTF_USESTDHANDLES, none */
             struct { HANDLE p, t; DWORD pid, tid; } pi = {};
             typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+            tt_spawn_no_job = true;
             tt_spawn_elevate = true;   /* as the service itself: LocalSystem's token on Windows */
             BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, line.data(), nullptr, nullptr, FALSE, 0x08000000 /* CREATE_NO_WINDOW */, nullptr,
                                                   (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
             tt_spawn_elevate = false;
+            tt_spawn_no_job = false;
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
-            else started(pi.pid, tt_proc_start((pid_t)pi.pid));
+            else { const pid_t id = tt_linux_id(pi.pid); started((DWORD)id, tt_proc_start(id)); }
             for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
         } else {   /* a restart; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
@@ -2644,10 +2646,12 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
                          * pipe the caller reads `sc start` through would never see EOF while the service runs) */
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+    tt_spawn_no_job = true;
     tt_spawn_elevate = true;   /* a service runs with the service's token (LocalSystem's on Windows), whoever may start it */
     BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | 0x08000000 /* CREATE_NO_WINDOW */ | 4 /* CREATE_SUSPENDED */,
                                           block.data(), (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
     tt_spawn_elevate = false;
+    tt_spawn_no_job = false;
     st.connected = 0;
     if (!ok) {
         DWORD err = tt_get_last_error();
@@ -2660,7 +2664,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     /* the host PID: the state file's liveness check. Written before the process runs: from its first step on the file is
      * the service's (bug: written while it ran, so a quick service's "running" could be replaced by this "start pending") */
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    DWORD pid = k32<gpid_t>("GetProcessId")(pi.p);
+    DWORD pid = tt_linux_id(k32<gpid_t>("GetProcessId")(pi.p));
     st.pid = pid; (void)write_status(v.name, st);
     k32<DWORD (WINAPI *)(HANDLE)>("ResumeThread")(pi.t);
     k32<ch_t>("CloseHandle")(pi.t);

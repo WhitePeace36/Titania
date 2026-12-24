@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 struct thread_wakes { DWORD tid; char name[24], state; ULONGLONG n; };
 /* the other threads, how often each went to sleep so far (Linux' counts); not the clock's own thread */
@@ -24,7 +25,7 @@ static inline int thread_wakes_now(struct thread_wakes *t, int max)
             if (!strncmp(l, "voluntary_ctxt_switches:", 24)) t[k].n = _strtoui64(l + 24, NULL, 10);
         }
         if (s) fclose(s);
-        if (t[k].tid != GetCurrentThreadId() && strcmp(t[k].name, "tt-kuser")) k++;
+        if (t[k].tid != linux_id(GetCurrentThreadId()) && strcmp(t[k].name, "tt-kuser")) k++;
     } while (FindNextFileA(f, &fd));
     FindClose(f);
     return k;

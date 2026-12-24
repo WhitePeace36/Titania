@@ -6,6 +6,7 @@
 #include <malloc.h>
 #include "test_hooks.h"
 #include "parts.h"
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -701,7 +702,7 @@ static int child(int argc, wchar_t **argv)
     if (!wcscmp(mode, L"tid")) return (int)GetCurrentThreadId();
     if (!wcscmp(mode, L"brokerprobe") && argc > 3) {   /* a thread call into another process's broker, as a non-parent */
         LONG (WINAPI *rt)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
-        return rt ? (int)rt(30, (DWORD)_wtoi(argv[3])) : 98;
+        return rt ? (int)rt(30, linux_id((DWORD)_wtoi(argv[3]))) : 98;
     }   /* the parent compares it with dwThreadId */
     if (!wcscmp(mode, L"ctmainexit")) {   /* the primary thread ends first, the process later */
         CreateThread(NULL, 0, ct_late_exit, NULL, 0, NULL);
@@ -3012,7 +3013,7 @@ static int proclist_entry(DWORD pid, WCHAR *out)
             for (int once = 1; nested ? once : h2 != INVALID_HANDLE_VALUE; once = 0) {
                 WCHAR base[MAX_PATH], mine[MAX_PATH];
                 if (nested) wcscpy(base, dir); else swprintf(base, MAX_PATH, L"%ls\\%ls", dir, fd2.cFileName);
-                if (proclist_find(base, GetCurrentProcessId(), mine) && proclist_find(base, pid, out)) {
+                if (proclist_find(base, linux_id(GetCurrentProcessId()), mine) && proclist_find(base, pid, out)) {
                     if (h2 != INVALID_HANDLE_VALUE) FindClose(h2);
                     FindClose(h);
                     return 1;
@@ -3463,7 +3464,7 @@ static void test_ntqip_other(void)
      * overwrote or removed the entry). An entry with another start time is a dead process's: not used, and removed; one of
      * another namespace is neither used nor removed. */
     WCHAR ent[MAX_PATH], moved[MAX_PATH];
-    int have = proclist_entry(cp.dwProcessId, ent);
+    int have = proclist_entry(linux_id(cp.dwProcessId), ent);
     CHECK(have);
     if (have) {
         WCHAR *dash = wcsrchr(ent, L'-');   /* ...\<pid>-<ns>-<start> */
@@ -3710,7 +3711,7 @@ static void test_child_thread(void)
         PROCESS_INFORMATION a, b; WCHAR args[64];
         CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &a));
         Sleep(300);                                                                 /* (it runs: its main thread exists) */
-        LONG own = rt ? rt(30, a.dwProcessId) : -1;
+        LONG own = rt ? rt(30, linux_id(a.dwProcessId)) : -1;
         if (own) printf("the parent's thread call: %ld\n", own);
         CHECK(own == 0);                                                            /* the parent may */
         swprintf(args, 64, L"brokerprobe %lu", a.dwProcessId);
@@ -3912,7 +3913,7 @@ static int hb_hold(void)
     int before = count_handles();
     FILE *f = fopen("hbhold.tmp", "w");
     CHECK(f != NULL);
-    if (f) { fprintf(f, "%lu %lu %lu\n", GetCurrentProcessId(), (unsigned long)(ULONG_PTR)sec, (unsigned long)(ULONG_PTR)ev); fclose(f); }
+    if (f) { fprintf(f, "%lu %lu %lu\n", linux_id(GetCurrentProcessId()), (unsigned long)(ULONG_PTR)sec, (unsigned long)(ULONG_PTR)ev); fclose(f); }
     CHECK(MoveFileExA("hbhold.tmp", "hbhold.txt", MOVEFILE_REPLACE_EXISTING));
     int i;
     for (i = 0; i < 1200 && GetFileAttributesA("hbhold.done") == INVALID_FILE_ATTRIBUTES; i++) Sleep(50);
@@ -5418,7 +5419,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc > 1 && !wcscmp(argv[1], L"stubpage-reload")) return stub_reload();
     if (argc > 1 && !wcscmp(argv[1], L"hbhold")) return hb_hold();
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
-    if (argc > 3 && !wcscmp(argv[1], L"hbfetch")) return hb_fetch(wcstoul(argv[2], NULL, 0), wcstoul(argv[3], NULL, 0));
+    if (argc > 3 && !wcscmp(argv[1], L"hbfetch")) return hb_fetch(windows_id(wcstoul(argv[2], NULL, 0)), wcstoul(argv[3], NULL, 0));
     if (argc > 1 && !wcscmp(argv[1], L"robustchild")) return robust_child();
     GetModuleFileNameW(NULL, self, MAX_PATH);
     if (argc > 2 && !wcscmp(argv[1], L"remotevm-cross")) {   /* this test alone, argv[2]: the other architecture's process.exe */

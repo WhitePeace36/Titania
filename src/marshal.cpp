@@ -30,6 +30,7 @@
 #include <string>
 #include "util/random.h"
 #include "util/io_threads.h"
+#include "util/win_id.h"
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -1371,8 +1372,8 @@ struct InprocProxyManager {
             long cur = tt_com_apartment();
             if (m->src_apt <= 0 || m->src_apt == kSyntheticHostStaApt || cur == m->src_apt)
                 return fn(cf_t);
-            DWORD caller_tid = (DWORD)(cur > 0 ? cur : 0);
-            DWORD callee_tid = (DWORD)m->src_apt;
+            DWORD caller_tid = tt_win_id(cur > 0 ? (uint32_t)cur : 0);
+            DWORD callee_tid = tt_win_id((uint32_t)m->src_apt);
             uint64_t t0 = tt_monotonic_100ns();
             for (int attempt = 0; attempt < 64; attempt++) {
                 struct CallCtx {

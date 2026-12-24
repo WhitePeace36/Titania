@@ -1610,7 +1610,7 @@ static bool in_host_code(uintptr_t pc)
     struct dl_find_object o;
     return _dl_find_object((void *)pc, &o) == 0;   /* lock-free & async-signal-safe (never dladdr in SIGSEGV) */
 }
-extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp);   /* kernel32.cpp: guard pages, the end of the stack */
+extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
@@ -2065,7 +2065,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     }
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
-    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR && pc != (uintptr_t)tt_slist_pop_read ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]) : 0;
+    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR && pc != (uintptr_t)tt_slist_pop_read ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, g[REG_ERR] & 0x10 ? 8 : (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]) : 0;
     if (sig == SIGSEGV && (vm == 0 || vm == 3) && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
     if (vm == 3) return;
     bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */

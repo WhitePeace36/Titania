@@ -107,23 +107,33 @@ inline ws num(unsigned long long v, bool hex = false)
 }
 
 /* text to a standard handle: the console as UTF-16, a file or pipe in the console's output code page (as Windows'
- * console programs write); "\n" becomes "\r\n" unless raw */
-inline void write_to(HANDLE h, const ws &s, bool raw = false)
+ * console programs write); "\n" becomes "\r\n" unless raw. False: not written, GetLastError() tells why */
+inline bool write_to(HANDLE h, const ws &s, bool raw = false)
 {
-    if (!h || h == (HANDLE)(LONG_PTR)-1 || s.empty()) return;
+    if (!h || h == (HANDLE)(LONG_PTR)-1 || s.empty()) return true;
     ws t;
     if (raw) t = s;
     else for (char16_t c : s) { if (c == u'\n' && (t.empty() || t.back() != u'\r')) t += u'\r'; t += c; }
     DWORD mode, n;
-    if (GetConsoleMode_()(h, &mode)) { WriteConsoleW_()(h, W(t), (DWORD)t.size(), &n, nullptr); return; }
+    if (GetConsoleMode_()(h, &mode)) return WriteConsoleW_()(h, W(t), (DWORD)t.size(), &n, nullptr) != 0;
     UINT cp = GetConsoleOutputCP_()();
     int len = WideCharToMultiByte_()(cp, 0, W(t), (int)t.size(), nullptr, 0, nullptr, nullptr);
     std::string b((size_t)len, '\0');
     WideCharToMultiByte_()(cp, 0, W(t), (int)t.size(), &b[0], len, nullptr, nullptr);
-    WriteFile_()(h, b.data(), (DWORD)b.size(), &n, nullptr);
+    return WriteFile_()(h, b.data(), (DWORD)b.size(), &n, nullptr) != 0;
 }
 inline void out(const ws &s) { write_to(GetStdHandle_()((DWORD)-11), s); }
 inline void err(const ws &s) { write_to(GetStdHandle_()((DWORD)-12), s); }
+
+/* dir exists, but its descriptor or the host does not let us list it (FindFirstFile does not look at the descriptor: LST-1) */
+inline bool list_denied(const ws &dir)
+{
+    const ws d = dir.empty() || dir.back() == ':' ? dir + u"." : dir;   /* ("C:" alone would be the volume) */
+    HANDLE h = CreateFileW_()(W(d), 1 /* FILE_LIST_DIRECTORY */, 7, nullptr, 3 /* OPEN_EXISTING */, 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
+    if (h == (HANDLE)(LONG_PTR)-1) return GetLastError_()() == 5;
+    CloseHandle_()(h);
+    return false;
+}
 
 /* the whole file as text: UTF-16LE with a BOM, UTF-8 with a BOM, else the ANSI code page; false when it cannot be read */
 bool read_text_file(const ws &path, ws &text, bool *unicode = nullptr, UINT cp = 0 /* the ANSI code page */);

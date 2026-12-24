@@ -16,6 +16,7 @@
 #include "util/host_move.h"
 #include "util/wow64_mirror.h"
 #include "util/sig_entry.h"
+#include "util/win_id.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
@@ -1320,6 +1321,7 @@ static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (ev > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    group = tt_linux_id(group);
     bool self = !group || group == tt_console_ctrl_group();
     if (self) {
         tt::ScopedLock l(ctrl_lock);
