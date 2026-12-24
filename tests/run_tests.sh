@@ -4509,6 +4509,16 @@ run "test_registry_speed_1440 lock (RegFlushKey on a disk that refuses, a lock t
 run "test_cert_store_save_1440 (Wave 1440: certificate stores on a full disk, with a deleted key or directory or a read-only file fail and change nothing; links, modes; two threads that add the same; catalogs, SSO credentials, OID and key identifier registrations)" "CERT STORE SAVE OK" sh ../../tests/cert_store_save.sh ../titania test_cert_store_save_1440.exe
 run "test_cryptmsg_threads_1440 (Wave 1440: CryptMsgUpdate/GetParam/Control/Duplicate of one message from five threads, calls that wait for pfnStreamOutput, an exception out of it, CryptMsgUpdate and CryptMsgClose inside it)" "TEST_CRYPTMSG_THREADS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_cryptmsg_threads_1440.exe
 run "test_distrust_unreadable_1440 (Wave 1440: a Disallowed or Root store that cannot be read is not an empty one: CertGetCertificateChain, schannel, WinHTTP, wldap32, webservices, WinVerifyTrust; a passing read error; CertControlStore(RESYNC) keeps what programs hold; lists that another process changes while they are read; tokens given and taken meanwhile)" "TEST_DISTRUST_UNREADABLE_1440 OK" sh -c 'd=$(mktemp -d) || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_distrust_unreadable_1440.exe; rc=$?; rm -rf "$d"; exit $rc'
+run "test_distrust_unreadable_1440 hive (CT-9: a hive file that cannot be read when the program starts is no empty registry: no chain, no TLS certificate counts as good; files that are not there are none)" "DISTRUST HIVE OK" sh -c '
+  d=$(mktemp -d) || exit 1; trap "chmod -R u+rw $d; rm -rf $d" EXIT; exe="$PWD/test_distrust_unreadable_1440.exe"; t="$PWD/../titania"; cd "$d" || exit 1; rc=0
+  T() { echo "$1: $2 expected"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d/p" "$t" "$exe" hive "$2" >out 2>&1 && grep -q "^HIVE OK" out || { cat out; rc=1; }; }
+  T setup make
+  for f in user.reg:UTD user.reg.log:UTD system.reg:UUD; do
+    chmod 000 "p/${f%:*}"; T "${f%:*} cannot be read" "${f#*:}"; chmod 644 "p/${f%:*}"
+  done
+  T "all can be read" DTD
+  rm -f p/user.reg p/user.reg.log; T "no user.reg" TTT
+  [ $rc = 0 ] && echo DISTRUST HIVE OK; exit $rc'
 run "test_session_start_1440 depend (Wave 1440: StartService starts what a service depends on first, services and groups, with its errors)" "SESSION START SH OK" sh ../../tests/session_start_1440.sh depend
 run "test_session_start_1440 answers (Wave 1440: recorded answers of ChangeServiceConfig2, QueryServiceConfig2 and ControlService; a thread ended in a service notification)" "SESSION START SH OK" sh ../../tests/session_start_1440.sh answers
 if bwrap --dev-bind / / true 2>/dev/null; then

@@ -31,5 +31,8 @@ LONG tt_reg_delete_tree(HANDLE key, std::u16string_view sub, DWORD sam = 0);
 uint32_t tt_reg_key_flags(HANDLE key, uint32_t *user_flags);
 /* a hive's files could not be read: what is not found may be there */
 bool tt_reg_unread(void);
+/* the same for the hive of one key (a root key too): the Windows error, 0: it was read, or it has no files. Asked before a key is
+ * looked for: the hive may be read in between */
+LONG tt_reg_load_error(HANDLE key);
 /* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */
 inline bool tt_reg_gone(LONG err) { return (err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 1018 /* ERROR_KEY_DELETED */) && !tt_reg_unread(); }
