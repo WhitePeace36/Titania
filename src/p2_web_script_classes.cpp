@@ -6850,14 +6850,11 @@ class RegExpObj final : public IRegExp2_ {
         if (regcomp(&re, ere.c_str(), cflags) != 0) return (HRESULT)0x800A1399; /* JS/VBS invalid regex */
 
         size_t nsub = re.re_nsub;
-        if (nsub > 32) nsub = 32;
         std::vector<regmatch_t> pmatch(nsub + 1);
 
         size_t off = 0;
         size_t u16_byte = 0, u16_pos = 0;
-        size_t iter = 0;
-        const size_t kMaxMatches = 65536;
-        while (off <= src.size() && iter < kMaxMatches) {
+        while (off <= src.size()) {
             pmatch[0].rm_so = (regoff_t)off;
             pmatch[0].rm_eo = (regoff_t)src.size();
             int eflags = REG_STARTEND | ((off > 0 && !(ml && src[off - 1] == '\n')) ? REG_NOTBOL : 0);
@@ -6893,7 +6890,6 @@ class RegExpObj final : public IRegExp2_ {
             }
             out_matches->push_back(std::move(rec));
             if (out_byte_spans) out_byte_spans->push_back({ m_start, m_end });
-            iter++;
 
             if (!gl || stop_after_first) break;
             if (m_end > m_start) {
@@ -8575,6 +8571,7 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     bool enum_at_end_ = true;
     double date_ms_ = NAN;
     uint32_t js_tracked_ = 0;
+    ScriptDispatchObj *next_waiting_ = nullptr; /* of Release */
 
     ~ScriptDispatchObj()
     {
@@ -9222,7 +9219,7 @@ public:
     {
         if (!other) return false;
         ComBox<ScriptDispatchObj> cur = other->get_proto();
-        for (int hop = 0; cur && hop < 16; hop++) {
+        while (cur) {   /* (it ends: an object gets its prototype, which is older, when it is made) */
             if (cur->ptr == this) return true;
             cur = cur->ptr->get_proto();
         }
@@ -9418,23 +9415,33 @@ public:
         return g;
     }
 
-    bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false, int depth = 0)
+    /* the value of nm, here or in a prototype, as it is stored */
+    VarBox find_value(const std::u16string &nm, bool ci_override)
     {
-        if (depth > 8) return false;
-        bool ci = ci_override || is_vbs();
-        VarBox vb;
-        ComBox<ScriptDispatchObj> pr;
-        pthread_mutex_lock(&mu_);
-        int idx = find_prop_locked(nm, ci);
-        if (idx >= 0) vb = props_[(size_t)idx].val;
-        else pr = proto_;
-        pthread_mutex_unlock(&mu_);
-        if (vb) {
-            tt_VariantInit(out);
-            return tt_VariantCopy(out, &vb->v) >= 0;
+        ComBox<ScriptDispatchObj> cur, next;
+        for (ScriptDispatchObj *o = this; o; cur.swap(next), next.reset(), o = cur ? cur->ptr : nullptr) {
+            VarBox vb;
+            pthread_mutex_lock(&o->mu_);
+            int idx = o->find_prop_locked(nm, ci_override || o->is_vbs());
+            if (idx >= 0) vb = o->props_[(size_t)idx].val;
+            else next = o->proto_;
+            pthread_mutex_unlock(&o->mu_);
+            if (vb) return vb;
         }
-        if (pr) return pr->ptr->get_member(nm, out, ci_override, depth + 1);
-        return false;
+        return {};
+    }
+    bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false)
+    {
+        VarBox vb = find_value(nm, ci_override);
+        if (!vb) return false;
+        tt_VariantInit(out);
+        return tt_VariantCopy(out, &vb->v) >= 0;
+    }
+    /* The array in variable nm, for reading without a copy of it: put_element and grow_array leave it alone while someone has the box. */
+    VarBox array_box(const std::u16string &nm)
+    {
+        VarBox vb = find_value(nm, false);
+        return vb && (vb->v.vt & VT_ARRAY) ? vb : VarBox();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9453,8 +9460,26 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
+        /* The end of an object ends those that only it has: a list of any length goes here one in the other. Near the end of the stack
+         * the next one waits, with its last reference, for the outermost of these calls. */
+        static thread_local unsigned nested = 0;
+        static thread_local ScriptDispatchObj *waiting = nullptr;
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
+            if (nested > 1 && tt_stack_ends(SCRIPT_STACK_KEEP)) {
+                __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
+                next_waiting_ = waiting;
+                waiting = this;
+                return 0;
+            }
+            struct Outermost {
+                Outermost() { nested++; }
+                ~Outermost()
+                {
+                    while (nested == 1 && waiting) { ScriptDispatchObj *o = waiting; waiting = o->next_waiting_; o->Release(); }
+                    nested--;
+                }
+            } outermost;
             if (__atomic_load_n(&vbs_tracked_, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&vbs_terminated_, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
@@ -11866,7 +11891,7 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
         if (tt_mem_readable(reinterpret_cast<const uint8_t *>(v.bstrVal) - 4, 4)) {
             UINT blen = tt_SysStringLen(v.bstrVal);
             size_t bytes = 0;
-            if (blen <= kMaxGuestStr && tt::checked_mul((size_t)blen, sizeof(WCHAR), &bytes) &&
+            if (blen <= SCRIPT_STR_MAX && tt::checked_mul((size_t)blen, sizeof(WCHAR), &bytes) &&
                 (!bytes || tt_mem_readable(v.bstrVal, bytes))) {
                 return std::u16string(reinterpret_cast<const char16_t *>(v.bstrVal), blen);
             }
@@ -12510,7 +12535,30 @@ static bool script_parse_func_expr(const std::u16string &t, const std::shared_pt
     return true;
 }
 
-constexpr size_t SCRIPT_ARR_LOOP_CAP = 65536;
+constexpr size_t SCRIPT_APPLY_MAX = (size_t)1 << 20;  /* arguments of one call: more is "Out of stack space" */
+/* room for a text of n characters; false: Out of memory */
+static bool script_str_room(std::u16string *s, double n)
+{
+    if (n > (double)SCRIPT_STR_MAX) return false;
+    if (n < 65536) return true;
+    void *p = malloc((size_t)n * sizeof(char16_t) + 64);   /* (std::u16string has no way to say it) */
+    if (!p) return false;
+    free(p);
+    s->reserve((size_t)n);
+    return true;
+}
+/* *out = a & b */
+static HRESULT script_join_text(const std::shared_ptr<ScriptRuntimeState> &st, const VARIANT &a, const VARIANT &b, VARIANT *out)
+{
+    const bool vbs = st && st->is_vbscript;
+    std::u16string l = script_to_string(a, vbs);
+    const std::u16string r = script_to_string(b, vbs);
+    if (l.size() + r.size() > SCRIPT_STR_MAX) return script_out_of_memory(st);
+    l += r;
+    out->vt = VT_BSTR;
+    out->bstrVal = alloc_bstr(l);
+    return S_OK;
+}
 
 static size_t script_clamp_arr_len(double d)
 {
@@ -12540,6 +12588,55 @@ static void script_arr_set_len(ScriptDispatchObj *arr, size_t len)
     bool is_arr = (arr->kind() == u"Array");
     arr->set_member(u"length", lv, false, false, false, {}, !is_arr);
     if (is_arr) arr->set_member_flags(u"length", true, false);
+}
+
+/* The indices from `from` up to `to` that a method of Array has to look at, in order: each one, or of more than 65,536 those where
+ * there is an element, so that a length without elements costs nothing. Bug: the methods stopped after 65,536 (join after 10,000, sort
+ * after 4,096) elements, and the others were lost. */
+struct ScriptIndices {
+    size_t from, n;
+    bool each;
+    std::vector<size_t> there;
+    ScriptIndices(ScriptDispatchObj *a, size_t from_, size_t to) : from(from_), n(to > from_ ? to - from_ : 0), each(n <= 65536)
+    {
+        if (each) return;
+        for (const auto &k : a->list_enumerable_keys()) {
+            size_t v = 0, d = 0;
+            for (; d < k.size() && d < 10 && k[d] >= '0' && k[d] <= '9'; d++) v = v * 10 + (size_t)(k[d] - '0');
+            if (d && d == k.size() && (d == 1 || k[0] != '0') && v >= from && v < to) there.push_back(v);
+        }
+        std::sort(there.begin(), there.end());
+        n = there.size();
+    }
+    size_t size() const { return n; }
+    size_t operator[](size_t i) const { return each ? from + i : there[i]; }
+};
+static std::u16string script_index_name(size_t i)
+{
+    char b[24]; snprintf(b, sizeof b, "%zu", i);
+    return tt_ascii_to_u16(b);
+}
+/* Elements start to start + gone of the len of an array become the n of `ins`, and what follows moves. A hole stays a hole. */
+static void script_arr_replace(ScriptDispatchObj *a, size_t len, size_t start, size_t gone, const VARIANT *ins, size_t n)
+{
+    const size_t new_len = len - gone + n;
+    if (gone != n) {
+        const ScriptIndices rest(a, start + gone, len);
+        if (!rest.each) { const ScriptIndices old(a, start, start + gone); for (size_t k = 0; k < old.size(); k++) a->delete_member(script_index_name(old[k])); }
+        for (size_t k = 0; k < rest.size(); k++) {
+            const size_t i = rest[n < gone ? k : rest.size() - 1 - k];   /* (from the side they move to) */
+            const std::u16string from = script_index_name(i), to = script_index_name(i - gone + n);
+            VARIANT v; tt_VariantInit(&v);
+            if (a->get_member(from, &v)) a->set_member(to, v, false);
+            else a->delete_member(to);
+            tt_VariantClear(&v);
+            if (!rest.each) a->delete_member(from);
+        }
+        const ScriptIndices tail(a, new_len, len);
+        for (size_t k = 0; k < tail.size(); k++) a->delete_member(script_index_name(tail[k]));
+    }
+    for (size_t k = 0; k < n; k++) a->set_member(script_index_name(start + k), ins[k], false);
+    script_arr_set_len(a, new_len);
 }
 
 static double script_time_clip(double ms)
@@ -13062,7 +13159,7 @@ struct JsCompiledRe {
             regex_t r;
             if (regcomp(&r, ere.c_str(), cflags) != 0) return (HRESULT)0x800A1399u;
             re_.push_back(r);
-            nsub_ = r.re_nsub > 32 ? 32 : r.re_nsub;
+            nsub_ = r.re_nsub;
         } else {
             re_.reserve(alts.size());
             for (const auto &br : alts) {
@@ -13730,7 +13827,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     if (a->kind() == u"Array" || a->kind() == u"Arguments") {
                         valid_apply_arr = true;
                         size_t al = script_arr_len(a);
-                        for (size_t i = 0; i < al && i < 256; i++) {
+                        if (al > SCRIPT_APPLY_MAX) {
+                            a->Release();
+                            tt_VariantClear(&boxed_this);
+                            if (target) target->Release();
+                            return script_out_of_stack(st);
+                        }
+                        for (size_t i = 0; i < al; i++) {
                             char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
                             VARIANT ev; tt_VariantInit(&ev);
                             a->get_member(tt_ascii_to_u16(ib), &ev);
@@ -13819,19 +13922,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (len > 0) {
             if (out) a->get_member(u"0", out);
             const size_t seen = std::max<size_t>(1, a->shift_elements(len));
-            size_t lim = std::min(len, seen - 1 + SCRIPT_ARR_LOOP_CAP);
-            for (size_t i = seen; i < lim; i++) {
-                char ib1[32], ib0[32];
-                snprintf(ib1, sizeof ib1, "%zu", i);
-                snprintf(ib0, sizeof ib0, "%zu", i - 1);
-                VARIANT v; tt_VariantInit(&v);
-                if (a->get_member(tt_ascii_to_u16(ib1), &v)) a->set_member(tt_ascii_to_u16(ib0), v, false);
-                else a->delete_member(tt_ascii_to_u16(ib0));
-                tt_VariantClear(&v);
-            }
-            char ibl[32]; snprintf(ibl, sizeof ibl, "%zu", lim - 1);
-            a->delete_member(tt_ascii_to_u16(ibl));
-            script_arr_set_len(a, len - 1);
+            script_arr_replace(a, len, seen - 1, 1, nullptr, 0);
         }
         a->Release();
         return S_OK;
@@ -13840,20 +13931,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *a = get_this_sd();
         if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         size_t len = script_arr_len(a), add = args.size();
-        size_t lim = std::min(len, SCRIPT_ARR_LOOP_CAP);
-        for (size_t i = lim; i > 0; i--) {
-            char s1[32], s2[32];
-            snprintf(s1, sizeof s1, "%zu", i - 1);
-            snprintf(s2, sizeof s2, "%zu", i - 1 + add);
-            VARIANT v; tt_VariantInit(&v);
-            if (a->get_member(tt_ascii_to_u16(s1), &v)) a->set_member(tt_ascii_to_u16(s2), v, false);
-            tt_VariantClear(&v);
-        }
-        for (size_t i = 0; i < add; i++) {
-            char s2[32]; snprintf(s2, sizeof s2, "%zu", i);
-            a->set_member(tt_ascii_to_u16(s2), args[i], false);
-        }
-        script_arr_set_len(a, len + add);
+        script_arr_replace(a, len, 0, 0, args.data(), add);
         a->Release();
         uint32_t iv = st ? __atomic_load_n(&st->invoke_version, __ATOMIC_ACQUIRE) : 0u;
         if (out && iv >= 2) script_set_number(out, (double)(len + add));
@@ -13875,13 +13953,14 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 sep = std::u16string(reinterpret_cast<const char16_t *>(sb)) + u" ";
             }
         }
-        size_t len = script_arr_len(a);
+        size_t len = script_arr_len(a), seps = 0;
         std::u16string res;
-        for (size_t i = 0; i < len && i < 10000; i++) {
-            if (i > 0) res.append(sep);
-            char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
+        if (!script_str_room(&res, (double)len * (double)sep.size())) { a->Release(); return script_out_of_memory(st); }
+        const ScriptIndices idx(a, 0, len);
+        for (size_t n = 0; n < idx.size(); n++) {
+            for (; seps < idx[n]; seps++) res.append(sep);
             VARIANT v; tt_VariantInit(&v);
-            if (a->get_member(tt_ascii_to_u16(ib), &v) && v.vt != VT_EMPTY && v.vt != VT_NULL) {
+            if (a->get_member(script_index_name(idx[n]), &v) && v.vt != VT_EMPTY && v.vt != VT_NULL) {
                 bool got_ls = false;
                 if (v.vt == VT_DISPATCH && v.pdispVal && probe_com_vtable(v.pdispVal, 7)) {
                     void *raw = nullptr;
@@ -13965,7 +14044,9 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 if (!got_ls) res.append(script_to_string(v, false));
             }
             tt_VariantClear(&v);
+            if (res.size() > SCRIPT_STR_MAX) { a->Release(); return script_out_of_memory(st); }
         }
+        for (; seps + 1 < len; seps++) res.append(sep);
         a->Release();
         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(res);
         return S_OK;
@@ -13979,16 +14060,19 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         std::u16string sep = (bid == JSB_ARR_JOIN && !args.empty() && args[0].vt != VT_EMPTY) ? arg_str(0) : u",";
-        size_t len = script_arr_len(a);
+        size_t len = script_arr_len(a), seps = 0;
         std::u16string res;
-        for (size_t i = 0; i < len && i < 10000; i++) {
-            if (i > 0) res.append(sep);
-            char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
+        if (!script_str_room(&res, (double)len * (double)sep.size())) { a->Release(); return script_out_of_memory(st); }
+        const ScriptIndices idx(a, 0, len);
+        for (size_t n = 0; n < idx.size(); n++) {
+            for (; seps < idx[n]; seps++) res.append(sep);
             VARIANT v; tt_VariantInit(&v);
-            if (a->get_member(tt_ascii_to_u16(ib), &v) && v.vt != VT_EMPTY && v.vt != VT_NULL)
+            if (a->get_member(script_index_name(idx[n]), &v) && v.vt != VT_EMPTY && v.vt != VT_NULL)
                 res.append(script_to_string(v, false));
             tt_VariantClear(&v);
+            if (res.size() > SCRIPT_STR_MAX) { a->Release(); return script_out_of_memory(st); }
         }
+        for (; seps + 1 < len; seps++) res.append(sep);
         a->Release();
         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(res);
         return S_OK;
@@ -14005,14 +14089,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (e < 0) e = std::max<int64_t>(0, (int64_t)len + e);
         if (s > (int64_t)len) s = (int64_t)len;
         if (e > (int64_t)len) e = (int64_t)len;
-        size_t n = 0;
-        for (int64_t i = s; i < e && a && n < SCRIPT_ARR_LOOP_CAP; i++) {
-            char sk[32], dk[32]; snprintf(sk, sizeof sk, "%lld", (long long)i); snprintf(dk, sizeof dk, "%zu", n++);
+        const ScriptIndices idx(a, (size_t)s, (size_t)std::max(s, e));
+        for (size_t k = 0; k < idx.size(); k++) {
             VARIANT v; tt_VariantInit(&v);
-            if (a->get_member(tt_ascii_to_u16(sk), &v)) r->set_member(tt_ascii_to_u16(dk), v, false);
+            if (a->get_member(script_index_name(idx[k]), &v)) r->set_member(script_index_name(idx[k] - (size_t)s), v, false);
             tt_VariantClear(&v);
         }
-        script_arr_set_len(r, n);
+        script_arr_set_len(r, (size_t)(std::max(s, e) - s));
         if (a) a->Release();
         out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(r);
         return S_OK;
@@ -14021,14 +14104,17 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *a = get_this_sd();
         if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         size_t len = script_arr_len(a);
-        size_t half = std::min(len / 2, SCRIPT_ARR_LOOP_CAP);
-        for (size_t i = 0; i < half; i++) {
-            char k1[32], k2[32]; snprintf(k1, sizeof k1, "%zu", i); snprintf(k2, sizeof k2, "%zu", len - 1 - i);
+        const ScriptIndices idx(a, 0, len);
+        for (size_t k = 0; k < idx.size(); k++) {
+            const size_t i = idx[k], j = len - 1 - i;
+            if (i == j || (i > j && idx.each)) break;
+            const std::u16string k1 = script_index_name(i), k2 = script_index_name(j);
+            if (i > j && a->has_own_member(k2)) continue;   /* that pair is done */
             VARIANT v1, v2; tt_VariantInit(&v1); tt_VariantInit(&v2);
-            bool h1 = a->get_member(tt_ascii_to_u16(k1), &v1);
-            bool h2 = a->get_member(tt_ascii_to_u16(k2), &v2);
-            if (h2) a->set_member(tt_ascii_to_u16(k1), v2, false); else a->delete_member(tt_ascii_to_u16(k1));
-            if (h1) a->set_member(tt_ascii_to_u16(k2), v1, false); else a->delete_member(tt_ascii_to_u16(k2));
+            bool h1 = a->get_member(k1, &v1);
+            bool h2 = a->get_member(k2, &v2);
+            if (h2) a->set_member(k1, v2, false); else a->delete_member(k1);
+            if (h1) a->set_member(k2, v1, false); else a->delete_member(k2);
             tt_VariantClear(&v1); tt_VariantClear(&v2);
         }
         if (out) { a->AddRef(); out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(a); }
@@ -14043,12 +14129,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         size_t n = 0;
         auto append_arr = [&](ScriptDispatchObj *src) {
             size_t sl = script_arr_len(src);
-            for (size_t i = 0; i < sl && n < SCRIPT_ARR_LOOP_CAP; i++) {
-                char sk[32], dk[32]; snprintf(sk, sizeof sk, "%zu", i); snprintf(dk, sizeof dk, "%zu", n++);
+            const ScriptIndices idx(src, 0, sl);
+            for (size_t k = 0; k < idx.size(); k++) {
                 VARIANT v; tt_VariantInit(&v);
-                if (src->get_member(tt_ascii_to_u16(sk), &v)) r->set_member(tt_ascii_to_u16(dk), v, false);
+                if (src->get_member(script_index_name(idx[k]), &v)) r->set_member(script_index_name(n + idx[k]), v, false);
                 tt_VariantClear(&v);
             }
+            n += sl;
         };
         if (a) { append_arr(a); a->Release(); }
         for (const auto &v : args) {
@@ -14089,16 +14176,16 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         size_t len = script_arr_len(a);
         struct SortElem { bool present; bool is_undef; std::u16string str; VARIANT v; };
         std::vector<SortElem> items;
-        items.reserve(std::min<size_t>(len, 4096));
-        for (size_t i = 0; i < len && i < 4096; i++) {
-            char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
+        const ScriptIndices idx(a, 0, len);
+        items.reserve(idx.size());
+        for (size_t i = 0; i < idx.size(); i++) {
             VARIANT v; tt_VariantInit(&v);
-            bool pres = a->get_member(tt_ascii_to_u16(sk), &v);
+            bool pres = a->get_member(script_index_name(idx[i]), &v);
             bool undef = (!pres || v.vt == VT_EMPTY);
             items.push_back({ pres, undef, undef ? u"" : script_to_string(v, false), v });
         }
         HRESULT sort_hr = S_OK;
-        std::stable_sort(items.begin(), items.end(), [&](const SortElem &x, const SortElem &y) {
+        auto before = [&](const SortElem &x, const SortElem &y) {
             if (FAILED(sort_hr)) return false;
             if (!x.present || !y.present) return x.present && !y.present;
             if (x.is_undef || y.is_undef) return !x.is_undef && y.is_undef;
@@ -14116,14 +14203,27 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 return std::isfinite(cd) && cd < 0.0;
             }
             return x.str < y.str;
-        });
+        };
+        /* A merge sort of its own: the script's function may answer differently each time (sort(function () { return 0.5 - Math.random(); })
+         * mixes an array), and std::stable_sort then runs past the ends of the items (crash). */
+        std::vector<size_t> order(items.size()), merged(items.size());
+        for (size_t i = 0; i < order.size(); i++) order[i] = i;
+        for (size_t run = 1; run < order.size() && SUCCEEDED(sort_hr); run *= 2) {
+            for (size_t lo = 0; lo < order.size(); lo += 2 * run) {
+                const size_t mid = std::min(lo + run, order.size()), hi = std::min(lo + 2 * run, order.size());
+                for (size_t l = lo, r = mid, to = lo; to < hi; to++)
+                    merged[to] = l < mid && (r >= hi || !before(items[order[r]], items[order[l]])) ? order[l++] : order[r++];
+            }
+            order.swap(merged);
+        }
         if (cmp_fn) cmp_fn->Release();
         if (SUCCEEDED(sort_hr)) {
             for (size_t i = 0; i < items.size(); i++) {
-                char dk[32]; snprintf(dk, sizeof dk, "%zu", i);
-                if (items[i].present) a->set_member(tt_ascii_to_u16(dk), items[i].v, false);
-                else a->delete_member(tt_ascii_to_u16(dk));
+                const SortElem &it = items[order[i]];
+                if (it.present) a->set_member(script_index_name(i), it.v, false);
+                else a->delete_member(script_index_name(i));
             }
+            for (size_t i = 0; i < idx.size(); i++) if (idx[i] >= items.size()) a->delete_member(script_index_name(idx[i]));
         }
         for (auto &it : items) tt_VariantClear(&it.v);
         if (FAILED(sort_hr)) { a->Release(); return sort_hr; }
@@ -14137,23 +14237,12 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *a = get_this_sd();
         LONG found = -1;
         if (a && !args.empty()) {
-            size_t len = std::min(script_arr_len(a), SCRIPT_ARR_LOOP_CAP);
-            if (bid == JSB_ARR_INDEXOF) {
-                for (size_t i = 0; i < len; i++) {
-                    char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
-                    VARIANT v; tt_VariantInit(&v);
-                    bool h = a->get_member(tt_ascii_to_u16(sk), &v);
-                    if (h && script_strict_eq(v, args[0])) { found = (LONG)i; tt_VariantClear(&v); break; }
-                    tt_VariantClear(&v);
-                }
-            } else {
-                for (size_t i = len; i > 0; i--) {
-                    char sk[32]; snprintf(sk, sizeof sk, "%zu", i - 1);
-                    VARIANT v; tt_VariantInit(&v);
-                    bool h = a->get_member(tt_ascii_to_u16(sk), &v);
-                    if (h && script_strict_eq(v, args[0])) { found = (LONG)(i - 1); tt_VariantClear(&v); break; }
-                    tt_VariantClear(&v);
-                }
+            const ScriptIndices idx(a, 0, script_arr_len(a));
+            for (size_t k = 0; k < idx.size() && found < 0; k++) {
+                const size_t i = idx[bid == JSB_ARR_INDEXOF ? k : idx.size() - 1 - k];
+                VARIANT v; tt_VariantInit(&v);
+                if (a->get_member(script_index_name(i), &v) && script_strict_eq(v, args[0])) found = (LONG)i;
+                tt_VariantClear(&v);
             }
         }
         if (a) a->Release();
@@ -14166,7 +14255,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *rem = script_make_js_obj(st, u"Array");
         if (!rem) { if (a) a->Release(); return E_OUTOFMEMORY; }
         if (a) {
-            size_t len = std::min(script_arr_len(a), SCRIPT_ARR_LOOP_CAP);
+            size_t len = script_arr_len(a);
             double sd = !args.empty() ? arg_num(0, 0.0) : 0.0;
             if (std::isnan(sd)) sd = 0.0; else sd = std::trunc(sd);
             int64_t start = 0;
@@ -14189,36 +14278,14 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 else rem->Release();
                 return S_OK;
             }
-            std::vector<VARIANT> tail;
-            for (int64_t i = 0; i < delc; i++) {
-                char sk[32], dk[32]; snprintf(sk, sizeof sk, "%lld", (long long)(start + i)); snprintf(dk, sizeof dk, "%lld", (long long)i);
+            const ScriptIndices idx(a, (size_t)start, (size_t)(start + delc));
+            for (size_t k = 0; k < idx.size(); k++) {
                 VARIANT v; tt_VariantInit(&v);
-                if (a->get_member(tt_ascii_to_u16(sk), &v)) rem->set_member(tt_ascii_to_u16(dk), v, false);
+                if (a->get_member(script_index_name(idx[k]), &v)) rem->set_member(script_index_name(idx[k] - (size_t)start), v, false);
                 tt_VariantClear(&v);
             }
             script_arr_set_len(rem, (size_t)delc);
-            for (size_t i = (size_t)(start + delc); i < len; i++) {
-                char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
-                VARIANT v; tt_VariantInit(&v);
-                a->get_member(tt_ascii_to_u16(sk), &v);
-                tail.push_back(v);
-            }
-            size_t ins = args.size() > 2 ? args.size() - 2 : 0;
-            size_t pos = (size_t)start;
-            for (size_t i = 0; i < ins; i++) {
-                char dk[32]; snprintf(dk, sizeof dk, "%zu", pos++);
-                a->set_member(tt_ascii_to_u16(dk), args[2 + i], false);
-            }
-            for (auto &tv : tail) {
-                char dk[32]; snprintf(dk, sizeof dk, "%zu", pos++);
-                a->set_member(tt_ascii_to_u16(dk), tv, false);
-                tt_VariantClear(&tv);
-            }
-            for (size_t i = pos; i < len; i++) {
-                char dk[32]; snprintf(dk, sizeof dk, "%zu", i);
-                a->delete_member(tt_ascii_to_u16(dk));
-            }
-            script_arr_set_len(a, pos);
+            script_arr_replace(a, len, (size_t)start, (size_t)delc, args.data() + 2, args.size() - 2);
             a->Release();
         }
         if (out) { out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(rem); }
@@ -14365,7 +14432,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                         JsReCursor cur(s);
                         size_t pos = 0, cnt = 0;
                         JsReMatchInfo last_m;
-                        while (pos <= s.size() && cnt < 65536) {
+                        while (pos <= s.size()) {
                             JsReMatchInfo mi;
                             HRESULT rhr = cre.exec_at(cur, pos, mi);
                             if (FAILED(rhr)) { a->Release(); rsd->Release(); return rhr; }
@@ -14641,17 +14708,22 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     std::u16string rpat; bool rg = false, ric = false, rml = false; int64_t rli = 0;
                     if (script_re_props(rsd, rpat, rg, ric, rml, rli)) {
                         std::u16string res_s;
-                        size_t pos = 0, search_pos = 0, iters = 0;
+                        size_t pos = 0, search_pos = 0;
                         JsReMatchInfo last_m;
                         JsCompiledRe cre;
                         if (SUCCEEDED(cre.compile(rpat, ric, rml))) {
                             JsReCursor cur(s);
-                            while (search_pos <= s.size() && iters++ < 65536) {
+                            while (search_pos <= s.size()) {
                                 JsReMatchInfo mi;
                                 if (FAILED(cre.exec_at(cur, search_pos, mi)) || !mi.matched) break;
                                 last_m = mi;
                                 res_s.append(s, pos, mi.start_u16 - pos);
                                 res_s += eval_rep(mi);
+                                if (res_s.size() > SCRIPT_STR_MAX) {
+                                    rsd->Release();
+                                    if (rep_fn) rep_fn->Release();
+                                    return script_out_of_memory(st);
+                                }
                                 pos = mi.end_u16;
                                 if (!rg) break;
                                 search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
@@ -15264,7 +15336,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             auto sgl = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
             auto sgu = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
             UINT dims = sgd ? sgd(sv.parray) : 0;
-            if (dims > 0 && dims <= 8 && sgl && sgu) {
+            if (dims > 0 && sgl && sgu) {
                 std::vector<LONG> lb(dims), ub(dims), cur(dims);
                 bool ok_b = true;
                 for (UINT d = 0; d < dims; d++) {
@@ -15273,7 +15345,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     }
                     cur[d] = lb[d];
                 }
-                while (ok_b && out_idx < 65536) {
+                while (ok_b) {
                     VARIANT el; tt_VariantInit(&el);
                     if (SUCCEEDED(script_sa_get_var(sv.parray, sv.vt, cur, &el))) {
                         char ib[32]; snprintf(ib, sizeof ib, "%zu", out_idx++);
@@ -15339,9 +15411,20 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             r.push_back('"');
             return r;
         };
-        std::function<bool(ScriptDispatchObj *, const std::u16string &, const VARIANT &, const std::u16string &, std::u16string &, int)> ser;
-        ser = [&](ScriptDispatchObj *holder, const std::u16string &key, const VARIANT &in_v, const std::u16string &indent, std::u16string &res, int depth) -> bool {
-            if (depth > 32) return false;
+        std::function<bool(ScriptDispatchObj *, const std::u16string &, const VARIANT &, const std::u16string &, std::u16string &)> ser;
+        HRESULT ser_hr = S_OK;                     /* ends all levels */
+        std::vector<ScriptDispatchObj *> holders;  /* the objects the value is in */
+        size_t made = 0;                           /* at least that much text (one object can be in it many times) */
+        auto enter = [&](ScriptDispatchObj *sd) -> bool {
+            if (std::find(holders.begin(), holders.end(), sd) != holders.end()) { ser_hr = (HRESULT)0x800A13AAu; return false; }
+            holders.push_back(sd);
+            return true;
+        };
+        ser = [&](ScriptDispatchObj *holder, const std::u16string &key, const VARIANT &in_v, const std::u16string &indent, std::u16string &res) -> bool {
+            made += 2 + key.size();
+            if (tt_stack_ends(SCRIPT_STACK_KEEP)) ser_hr = script_out_of_stack(st);
+            else if (made > SCRIPT_STR_MAX) ser_hr = script_out_of_memory(st);
+            if (FAILED(ser_hr)) return false;
             VARIANT v; tt_VariantInit(&v);
             if (replacer && holder) {
                 VARIANT hv, kv, cv; tt_VariantInit(&hv); tt_VariantInit(&kv); tt_VariantInit(&cv);
@@ -15368,6 +15451,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 res = std::isfinite(d) ? script_to_string(v, false) : u"null";
             } else if (v.vt == VT_BSTR) {
                 res = esc_json(script_to_string(v, false));
+                made += res.size();
             } else if (v.vt == VT_DISPATCH && v.pdispVal) {
                 void *raw = nullptr;
                 if ((raw = try_acquire_script_dispatch(v.pdispVal)) != nullptr) {
@@ -15382,17 +15466,20 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             else { double d = 0.0; script_to_number(pv, &d, false); res = std::isfinite(d) ? script_to_string(pv, false) : u"null"; }
                         } else ok = false;
                         tt_VariantClear(&pv);
+                    } else if (!enter(sd)) {
+                        ok = false;
                     } else if (sd->kind() == u"Array") {
                         size_t len = script_arr_len(sd);
+                        if (len > SCRIPT_STR_MAX / 2) ser_hr = script_out_of_memory(st);
                         std::u16string step = indent + gap;
                         std::vector<std::u16string> parts;
-                        for (size_t i = 0; i < len && i < 4096; i++) {
-                            char kb[32]; snprintf(kb, sizeof kb, "%zu", i);
-                            std::u16string ks = tt_ascii_to_u16(kb);
+                        for (size_t i = 0; i < len && SUCCEEDED(ser_hr); i++) {
+                            std::u16string ks = script_index_name(i);
                             VARIANT ev; tt_VariantInit(&ev);
                             sd->get_member(ks, &ev);
                             std::u16string er;
-                            if (!ser(sd, ks, ev, step, er, depth + 1)) er = u"null";
+                            if (!ser(sd, ks, ev, step, er)) er = u"null";
+                            made += step.size();
                             tt_VariantClear(&ev);
                             parts.push_back(std::move(er));
                         }
@@ -15409,15 +15496,18 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             }
                             res += u"\n" + indent + u"]";
                         }
+                        holders.pop_back();
                     } else {
                         auto keys = sd->list_enumerable_keys();
                         std::u16string step = indent + gap;
                         std::vector<std::u16string> parts;
                         for (const auto &k : keys) {
+                            if (FAILED(ser_hr)) break;
                             VARIANT ev; tt_VariantInit(&ev);
                             sd->get_member(k, &ev);
                             std::u16string er;
-                            if (ser(sd, k, ev, step, er, depth + 1)) {
+                            made += step.size();
+                            if (ser(sd, k, ev, step, er)) {
                                 parts.push_back(esc_json(k) + (gap.empty() ? u":" : u": ") + er);
                             }
                             tt_VariantClear(&ev);
@@ -15435,6 +15525,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             }
                             res += u"\n" + indent + u"}";
                         }
+                        holders.pop_back();
                     }
                     sd->Release();
                 } else {
@@ -15444,14 +15535,15 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 ok = false;
             }
             tt_VariantClear(&v);
-            return ok;
+            return ok && SUCCEEDED(ser_hr);
         };
         auto *wrapper = script_make_js_obj(st, u"Object");
         if (wrapper) wrapper->set_member(u"", args[0], false);
         std::u16string out_s;
-        bool ok = ser(wrapper, u"", args[0], u"", out_s, 0);
+        bool ok = ser(wrapper, u"", args[0], u"", out_s);
         if (wrapper) wrapper->Release();
         if (replacer) replacer->Release();
+        if (FAILED(ser_hr)) return ser_hr;
         if (ok) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(out_s); }
         return S_OK;
     }
@@ -15462,7 +15554,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto skip_ws = [&]() {
             while (pos < n && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) pos++;
         };
-        std::function<HRESULT(VARIANT *, int)> parse_val;
+        std::function<HRESULT(VARIANT *)> parse_val;
         auto parse_str = [&](std::u16string &s) -> HRESULT {
             if (pos >= n || src[pos] != '"') return (HRESULT)0x800A03EAu;
             pos++;
@@ -15509,8 +15601,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             pos++;
             return S_OK;
         };
-        parse_val = [&](VARIANT *v, int depth) -> HRESULT {
-            if (depth > 32) return (HRESULT)0x800A03EAu;
+        parse_val = [&](VARIANT *v) -> HRESULT {
+            if (tt_stack_ends(SCRIPT_STACK_KEEP)) return (HRESULT)0x800A001Cu;
             skip_ws();
             if (pos >= n) return (HRESULT)0x800A03EAu;
             char16_t c = src[pos];
@@ -15536,7 +15628,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     if (pos >= n || src[pos] != ':') { o->Release(); return (HRESULT)0x800A03EAu; }
                     pos++;
                     VARIANT ev; tt_VariantInit(&ev);
-                    hr = parse_val(&ev, depth + 1);
+                    hr = parse_val(&ev);
                     if (FAILED(hr)) { tt_VariantClear(&ev); o->Release(); return hr; }
                     o->set_member(k, ev, false);
                     tt_VariantClear(&ev);
@@ -15557,7 +15649,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 if (pos < n && src[pos] == ']') { pos++; script_arr_set_len(a, 0); v->vt = VT_DISPATCH; v->pdispVal = static_cast<IDispatch *>(a); return S_OK; }
                 for (;;) {
                     VARIANT ev; tt_VariantInit(&ev);
-                    HRESULT hr = parse_val(&ev, depth + 1);
+                    HRESULT hr = parse_val(&ev);
                     if (FAILED(hr)) { tt_VariantClear(&ev); a->Release(); return hr; }
                     char kb[32]; snprintf(kb, sizeof kb, "%zu", idx++);
                     a->set_member(tt_ascii_to_u16(kb), ev, false);
@@ -15592,17 +15684,17 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             return (HRESULT)0x800A03EAu;
         };
         VARIANT root; tt_VariantInit(&root);
-        HRESULT phr = parse_val(&root, 0);
+        HRESULT phr = parse_val(&root);
         skip_ws();
-        if (FAILED(phr) || pos != n) { tt_VariantClear(&root); return (HRESULT)0x800A03EAu; }
+        if (FAILED(phr) || pos != n) { tt_VariantClear(&root); return phr == (HRESULT)0x800A001Cu ? phr : (HRESULT)0x800A03EAu; }
         if (args.size() >= 2 && args[1].vt == VT_DISPATCH && args[1].pdispVal) {
             void *raw = nullptr;
             if ((raw = try_acquire_script_dispatch(args[1].pdispVal)) != nullptr) {
                 auto *rev = static_cast<ScriptDispatchObj *>(raw);
                 if (rev->kind() == u"Function") {
-                    std::function<HRESULT(ScriptDispatchObj *, const std::u16string &, VARIANT *, int)> walk;
-                    walk = [&](ScriptDispatchObj *holder, const std::u16string &name, VARIANT *res, int depth) -> HRESULT {
-                        if (depth > 32) return S_OK;
+                    std::function<HRESULT(ScriptDispatchObj *, const std::u16string &, VARIANT *)> walk;
+                    walk = [&](ScriptDispatchObj *holder, const std::u16string &name, VARIANT *res) -> HRESULT {
+                        if (tt_stack_ends(SCRIPT_STACK_KEEP)) return (HRESULT)0x800A001Cu;
                         VARIANT val; tt_VariantInit(&val);
                         holder->get_member(name, &val);
                         if (val.vt == VT_DISPATCH && val.pdispVal) {
@@ -15611,11 +15703,10 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                                 auto *sd = static_cast<ScriptDispatchObj *>(rw);
                                 if (sd->kind() == u"Array") {
                                     size_t len = script_arr_len(sd);
-                                    for (size_t i = 0; i < len && i < 4096; i++) {
-                                        char kb[32]; snprintf(kb, sizeof kb, "%zu", i);
-                                        std::u16string ks = tt_ascii_to_u16(kb);
+                                    for (size_t i = 0; i < len; i++) {
+                                        std::u16string ks = script_index_name(i);
                                         VARIANT nv; tt_VariantInit(&nv);
-                                        HRESULT whr = walk(sd, ks, &nv, depth + 1);
+                                        HRESULT whr = walk(sd, ks, &nv);
                                         if (FAILED(whr)) { tt_VariantClear(&nv); sd->Release(); tt_VariantClear(&val); return whr; }
                                         if (nv.vt == VT_EMPTY) sd->delete_member(ks);
                                         else sd->set_member(ks, nv, false);
@@ -15625,7 +15716,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                                     auto keys = sd->list_enumerable_keys();
                                     for (const auto &k : keys) {
                                         VARIANT nv; tt_VariantInit(&nv);
-                                        HRESULT whr = walk(sd, k, &nv, depth + 1);
+                                        HRESULT whr = walk(sd, k, &nv);
                                         if (FAILED(whr)) { tt_VariantClear(&nv); sd->Release(); tt_VariantClear(&val); return whr; }
                                         if (nv.vt == VT_EMPTY) sd->delete_member(k);
                                         else sd->set_member(k, nv, false);
@@ -15649,7 +15740,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     if (wrapper) {
                         wrapper->set_member(u"", root, false);
                         tt_VariantClear(&root);
-                        phr = walk(wrapper, u"", &root, 0);
+                        phr = walk(wrapper, u"", &root);
                         wrapper->Release();
                     }
                 }
@@ -16270,7 +16361,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         std::vector<std::u16string> matches;
         LONG lb = 0, ub = -1;
         if (saglb && sagub && sage && SUCCEEDED(saglb(sa, 1, &lb)) && SUCCEEDED(sagub(sa, 1, &ub))) {
-            for (int64_t k = lb; k <= ub && matches.size() < 65536; k++) {
+            for (int64_t k = lb; k <= ub; k++) {
                 LONG idx = (LONG)k;
                 VARIANT iv; tt_VariantInit(&iv);
                 if (SUCCEEDED(sage(sa, &idx, &iv))) {
@@ -16394,15 +16485,14 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (find_s.empty() || count == 0) return ret_bstr(sub);
         std::u16string hay = cmp == 1 ? script_ascii_lower(sub) : sub;
         std::u16string ndl = cmp == 1 ? script_ascii_lower(find_s) : find_s;
-        static constexpr size_t kMaxReplaceOut = 4u * 1024u * 1024u;
         std::u16string res;
         size_t pos = 0; LONG done = 0;
         while (pos < sub.size() && (count < 0 || done < count)) {
             size_t f = hay.find(ndl, pos);
             if (f == std::u16string::npos) break;
             size_t seg = f - pos;
-            if (seg > kMaxReplaceOut || res.size() > kMaxReplaceOut - seg ||
-                rep_s.size() > kMaxReplaceOut - (res.size() + seg))
+            if (seg > SCRIPT_STR_MAX || res.size() > SCRIPT_STR_MAX - seg ||
+                rep_s.size() > SCRIPT_STR_MAX - (res.size() + seg))
                 return vbs_err(7, u"Out of memory");
             res.append(sub, pos, seg);
             res.append(rep_s);
@@ -16410,7 +16500,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             done++;
         }
         size_t tail = sub.size() - pos;
-        if (tail > kMaxReplaceOut || res.size() > kMaxReplaceOut - tail)
+        if (tail > SCRIPT_STR_MAX || res.size() > SCRIPT_STR_MAX - tail)
             return vbs_err(7, u"Out of memory");
         res.append(sub, pos, tail);
         return ret_bstr(res);
@@ -16432,7 +16522,10 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         LONG n = 0; int ec = 0;
         if (!vbs_arg_long(0, &n, &ec)) return vbs_raise_code(ec);
         if (n < 0) return vbs_err(5, u"Invalid procedure call or argument");
-        return ret_bstr(std::u16string((size_t)std::min<LONG>(n, 65536), u' '));
+        std::u16string r;
+        if (!script_str_room(&r, n)) return vbs_err(7, u"Out of memory");
+        r.assign((size_t)n, u' ');
+        return ret_bstr(r);
     }
     if (script_ieq(name, u"string") && args.size() == 2) {
         LONG n = 0; int ec = 0;
@@ -16449,7 +16542,10 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             if (!vbs_arg_long(1, &cv, &ec)) return vbs_raise_code(ec);
             ch = (char16_t)((uint32_t)cv & 0xFFu);
         }
-        return ret_bstr(std::u16string((size_t)std::min<LONG>(n, 65536), ch));
+        std::u16string r;
+        if (!script_str_room(&r, n)) return vbs_err(7, u"Out of memory");
+        r.assign((size_t)n, ch);
+        return ret_bstr(r);
     }
     if (script_ieq(name, u"strreverse") && args.size() == 1) {
         if (args[0].vt == VT_NULL) return vbs_err(94, u"Invalid use of Null");
@@ -17100,8 +17196,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         LONG lb = 0, ub = -1;
         std::u16string res;
         if (saglb && sagub && sage && SUCCEEDED(saglb(args[0].parray, 1, &lb)) && SUCCEEDED(sagub(args[0].parray, 1, &ub))) {
-            size_t cnt = 0;
-            for (int64_t i = lb; i <= ub && cnt < 10000; i++, cnt++) {
+            for (int64_t i = lb; i <= ub; i++) {
                 if (i > lb) res.append(sep);
                 LONG idx = (LONG)i;
                 VARIANT v; tt_VariantInit(&v);
@@ -17113,6 +17208,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
                     res.append(script_to_string(v, true));
                 }
                 tt_VariantClear(&v);
+                if (res.size() > SCRIPT_STR_MAX) return vbs_err(7, u"Out of memory");
             }
         }
         return ret_bstr(res);
@@ -17950,7 +18046,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (!vbs && !scope->has_own_member(lhs)) {
                 /* Walk enclosing CallFrame closure chain BEFORE falling back to global scope */
                 ComBox<ScriptDispatchObj> cur = scope->get_proto();
-                for (int hop = 0; cur && cur->ptr->kind() == u"CallFrame" && hop < 16; hop++) {
+                while (cur && cur->ptr->kind() == u"CallFrame") {
                     if (cur->ptr->has_own_member(lhs)) { closure_hit = cur; dst = cur->ptr; break; }
                     cur = cur->ptr->get_proto();
                 }
@@ -25218,7 +25314,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                         } else {
                             UINT len = tt_SysStringLen(src.bstrVal);
                             size_t bytes = 0;
-                            if (len > kMaxGuestStr || !tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) ||
+                            if (len > SCRIPT_STR_MAX || !tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) ||
                                 (bytes && !tt_mem_readable(src.bstrVal, bytes))) {
                                 hr = E_INVALIDARG;
                             } else {
