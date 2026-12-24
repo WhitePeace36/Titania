@@ -461,7 +461,7 @@ static WINAPI void tt_ClusWorkerTerminate(CLUS_WORKER_ *lpWorker)
 static WINAPI WCHAR *tt_ResUtilDupString(const WCHAR *pszInString)
 {
     size_t len = 0;
-    if (!pszInString || !tt_safe_wcsnlen(pszInString, 65536, &len)) {
+    if (!pszInString || !tt_safe_cwcsnlen(pszInString, 0x3FFFFFFF, &len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -920,7 +920,7 @@ static WINAPI DWORD tt_ResUtilPropertyListFromParameterBlock(const RESUTIL_PROPE
             const WCHAR *s = nullptr;
             memcpy(&s, pInParams + it.Offset, sizeof(WCHAR *));
             size_t slen = 0;
-            if (s && !tt_safe_wcsnlen(s, 65536, &slen)) return ERROR_INVALID_PARAMETER;
+            if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &slen)) return ERROR_INVALID_PARAMETER;
             std::u16string tmp;
             if (s && slen) tmp.assign((const char16_t *)s, slen);
             tmp.push_back(0);
@@ -960,7 +960,7 @@ static WINAPI DWORD tt_ResUtilDupParameterBlock(BYTE *pOutParams, const BYTE *pI
             WCHAR *dup = nullptr;
             if (src) {
                 size_t len = 0;
-                if (!tt_safe_wcsnlen(src, 65536, &len)) return ERROR_INVALID_PARAMETER;
+                if (!tt_safe_cwcsnlen(src, 0x3FFFFFFF, &len)) return ERROR_INVALID_PARAMETER;
                 dup = resutil_dup_wstr(src, len);
                 if (!dup) return ERROR_NOT_ENOUGH_MEMORY;
             }
@@ -1121,7 +1121,7 @@ static DWORD set_sz_val_common(HKEY hkeyClusterKey, const WCHAR *pszValueName,
 {
     size_t nlen = 0, vlen = 0;
     if (!hkeyClusterKey || !pszValueName || !tt_safe_wcsnlen(pszValueName, 4096, &nlen) ||
-        !pszNewValue || !tt_safe_wcsnlen(pszNewValue, 65536, &vlen) ||
+        !pszNewValue || !tt_safe_cwcsnlen(pszNewValue, 0x3FFFFFFF, &vlen) ||
         (ppszOutString && !tt_mem_writable(ppszOutString, sizeof(*ppszOutString))))
         return ERROR_INVALID_PARAMETER;
     DWORD err = resutil_reg_set(hkeyClusterKey, pszValueName, regType,

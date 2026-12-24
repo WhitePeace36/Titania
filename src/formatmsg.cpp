@@ -842,7 +842,7 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     NTSTATUS pst = 0;
     if (!src) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(src, 65536, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    if (!tt_safe_cwcsnlen(src, 0x3FFFFFFF, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     std::u16string msg((const char16_t *)src, slen);
     DWORD fm_flags = (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
     args_t a = { nullptr, nullptr, {}, is_array != 0 };
