@@ -199,7 +199,7 @@ void reg_remove(tt_shobj *s)
     if (i != last) { g->e[i] = g->e[last]; g->e[i].s->slot = i; }   /* (entries carry the tt_shobj: o->sh may already be NULL) */
     __atomic_store_n(&g->n, last, __ATOMIC_RELAXED);
     s->group = NULL;
-    group_changed(g);
+    __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);   /* no wake: the relay makes its list anew when it wakes the next time */
 }
 
 /* ---- pages ---- */
@@ -376,15 +376,9 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
 void ns_release(int fd, const char *path)
 {
     tt_nosuspend_enter();
+    /* our shared hold becomes the exclusive one: we were the last holder. If another has a hold, ours is gone all the same */
+    if (path && !tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB) && ns_linked(fd)) unlink(path);
     while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
-    if (path) {
-        int r;
-        while ((r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
-        if (r == 0) {   /* we were the last holder */
-            if (ns_linked(fd)) unlink(path);
-            while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
-        }
-    }
     tt_nosuspend_leave();
 }
 }

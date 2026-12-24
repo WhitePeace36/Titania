@@ -54,9 +54,9 @@ c_calls() {
         on && $1 == t && $0 ~ q "end" { print int(n / 100); on = 0; next }
         on && $1 == t && !/resumed>/ { n++ }' "$T/log")
     echo "OpenEvent of a missing name: $1 system calls; a new event and its end: $2"
-    [ $fails = 0 ] && [ "${1:-99}" -le 4 ] && [ "${2:-99}" -le 22 ] || awk '/o[.]tt-mark-begin/ { t = $1 } $1 == t && !/resumed>/ { sub(/[(].*/, "", $2); print $2 }' "$T/log" | command sort | uniq -c | command sort -rn | head -20
+    [ $fails = 0 ] && [ "${1:-99}" -le 4 ] && [ "${2:-99}" -le 19 ] || awk '/o[.]tt-mark-begin/ { t = $1 } $1 == t && !/resumed>/ { sub(/[(].*/, "", $2); print $2 }' "$T/log" | command sort | uniq -c | command sort -rn | head -20
     [ "${1:-99}" -le 4 ] || bad "OpenEvent of a missing name: $1 system calls, not 4"
-    [ "${2:-99}" -le 22 ] || bad "a new event and its end: $2 system calls, not 22"
+    [ "${2:-99}" -le 19 ] || bad "a new event and its end: $2 system calls, not 19"
 }
 c_race() { "$R" $EXE race 2>&1 | tr -d '\r' >"$T/out"; grep -q '^= race 0' "$T/out" || bad "$(head -20 "$T/out")"; grep '^the name' "$T/out"; }
 c_dirs() {
