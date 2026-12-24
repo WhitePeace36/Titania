@@ -431,6 +431,12 @@ static void test_graph(void)
     f = (IBaseFilter *)1;
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), VFW_E_NOT_FOUND);   /* (Win11 26100) */
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"C:\\no such folder\\x.avi", L"src", &f), VFW_E_NOT_FOUND);
+    /* a missing file whose extension names a type (Win11 26100: quartz filtergraph.c:5471) */
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"doesnt_exist.mp3", L"src", &f), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"", L"src", &f), VFW_E_NOT_FOUND);   /* (sweep131 addsource.*.empty) */
+    /* a URL without a source filter for its protocol: as it was, Windows was not asked yet (RED3-16) */
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"http://127.0.0.1:9/x.avi", L"src", &f), HRESULT_FROM_WIN32(ERROR_INVALID_NAME));
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"mms://127.0.0.1/x", L"src", &f), HRESULT_FROM_WIN32(ERROR_INVALID_NAME));
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"C:\\bad|name.wav", L"src", &f), VFW_E_NOT_FOUND);
     CHECK_HR(IGraphBuilder_RenderFile(g, L"C:\\bad|name.wav", NULL), VFW_E_NOT_FOUND);
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"C:\\windows", L"src", &f), HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED));   /* a folder */
