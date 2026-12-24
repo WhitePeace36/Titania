@@ -24,6 +24,7 @@
 #include "util/code_ptr.h"
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 namespace {
 
@@ -92,6 +93,13 @@ const uint64_t *vm_gen_ptr()
     return ptr;
 }
 
+void call_timer(void *p) { MmTimer *t = (MmTimer *)p; ((timecb_t)t->func)(t->id, 0, t->user, 0, 0); }
+/* the callback's page went between the check and the call (a library unloaded): the jump itself faults. Any other fault is the program's */
+bool call_page_gone(const EXCEPTION_RECORD *r, void *t)
+{
+    return r->ExceptionCode == 0xC0000005 && r->NumberParameters >= 2 && r->ExceptionInformation[0] == 8 && r->ExceptionInformation[1] == (ULONG_PTR)((MmTimer *)t)->func;
+}
+
 DWORD WINAPI timer_thread(void *)
 {
     auto set_event = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"), pulse_event = k32<BOOL (WINAPI *)(HANDLE)>("PulseEvent");
@@ -99,6 +107,9 @@ DWORD WINAPI timer_thread(void *)
     pthread_once(&wake_once, init_wake);
     struct CbCache { UINT id = 0; void *func = nullptr; uint64_t gen = 0; bool ok = false; };
     CbCache cb_cache[MAX_TIMERS];
+    /* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TIMER_CALL_MS ms between the check of a callback and its call */
+    const char *hooks = getenv("TITANIA_TEST_HOOKS"), *hold = getenv("TITANIA_TEST_TIMER_CALL_MS");
+    const int hold_ms = hooks && hooks[0] == '1' && hold ? atoi(hold) : 0;
     pthread_mutex_lock(&lock);
     for (;;) {
         MmTimer *next = nullptr;
@@ -140,8 +151,8 @@ DWORD WINAPI timer_thread(void *)
                 exec_ok = tt_code_executable(t.func);
                 if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
             }
-            if (exec_ok) ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
-            else bad_cb = true;
+            if (__builtin_expect(hold_ms, 0)) usleep(hold_ms * 1000);
+            bad_cb = !exec_ok || !tt_seh_guard(call_timer, &t, call_page_gone, &t, nullptr);
         }
         pthread_mutex_lock(&lock);
         if (sync) { sync_id = 0; pthread_cond_broadcast(&sync_done); }

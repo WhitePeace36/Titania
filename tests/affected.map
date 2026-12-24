@@ -10187,6 +10187,8 @@ tests/name_server.sh                         ^test_name_server_1440\b
 tests/test_name_server_1440.c                ^test_name_server_1440\b
 src/threadpool.cpp             ^test_pool_1440\b
 tests/test_pool_1440.c         ^test_pool_1440\b
+src/threadpool.cpp             ^test_pool_close_1440\b
+tests/test_pool_close_1440.c   ^test_pool_close_1440\b
 src/process_thread.cpp         ^test_pool_1440\b
 # FSW-1, RRH-7: what a fiber switch costs, the end of a thread that is a fiber
 tests/test_fiber_switch_1440.c ^test_fiber_switch_1440\b
