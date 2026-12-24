@@ -395,7 +395,9 @@ struct Journal {
     std::string dir;                         /* the backup folder */
     int lock = -1, list = -1;                /* its lock (flock), held while the installation runs; its list of what belongs where */
     unsigned saved = 0;                      /* number of the next backup */
-    std::vector<std::function<void()>> late; /* after the commit: folders that only a backup kept from being removed */
+    typedef std::function<void(const std::set<std::string> &wanted)> Late;
+    std::vector<Late> late;                  /* after the commit: folders that only a backup kept from being removed */
+    std::set<std::string> wanted;            /* folders that CreateFolders made (the outermost installation's): late leaves them */
     std::vector<Ptr<Obj>> keep;              /* nested packages kept alive while outer journal owns their undo steps */
     Journal *parent = nullptr;               /* the installation this one runs in (RemoveExistingProducts) */
 };
@@ -418,7 +420,8 @@ bool rb_file(const ustr &win, bool keep = false);
 bool rb_refused();                           /* the last rb_file found no place for a copy of a file that is there: leave that file alone */
 void rb_dir_created(const ustr &win);
 void rb_dir_removed(const ustr &win);
-void rb_dir_retry(const ustr &win, std::function<void()> f);   /* a folder that is not empty: f after the commit when a backup is in it */
+void rb_dir_retry(const ustr &win, Journal::Late f);   /* a folder that is not empty: f after the commit when a backup is in it */
+void rb_dir_wanted(Journal *j, const ustr &win);
 void rb_push(std::function<void()> undo);
 void rb_replay(Journal &j, Package *log = nullptr);   /* undo everything, newest first (failures go to log's log) */
 void rb_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* from an undo step: the replaying package's log */

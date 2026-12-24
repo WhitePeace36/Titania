@@ -1789,14 +1789,14 @@ static bool protected_dir(Package *p, const ustr &dir)
     for (const char *n : props) if (upper(with_bs(p->props[S(n)])) == d) return true;
     return false;
 }
-static void remove_empty_dirs(Package *p, ustr dir)
+static void remove_empty_dirs(Package *p, ustr dir, const std::set<std::string> &wanted = {})
 {
     for (int i = 0; i < 16; i++) {
         while (ends_with_bs(dir)) dir.pop_back();
         if (dir.size() <= 3 || protected_dir(p, dir)) return;
         std::string u = unix_path(dir);
-        if (u.empty()) return;
-        if (rmdir(u.c_str())) { rb_dir_retry(dir, [p, dir]() { remove_empty_dirs(p, dir); }); return; }
+        if (u.empty() || wanted.count(u)) return;
+        if (rmdir(u.c_str())) { rb_dir_retry(dir, [p, dir](const std::set<std::string> &w) { remove_empty_dirs(p, dir, w); }); return; }
         rb_dir_removed(dir);
         p->log("Folder: %s removed", u8(dir).c_str());
         size_t s = dir.find_last_of(u'\\');
@@ -1821,6 +1821,7 @@ static void delete_file(Package *p, const ustr &path)
     if (u.empty()) return;
     drop_staged(path);
     if (rb_file(path) || (!rb_refused() && !unlink(u.c_str()))) p->log("File: %s removed", u8(path).c_str());
+    else if (rb_refused()) p->log("cannot save %s, it is left as it is", u8(path).c_str());
 }
 
 static UINT act_remove_files(Package *p)
@@ -2264,7 +2265,7 @@ static UINT act_create_folders(Package *p, bool remove)
         if (c == p->comps.end()) continue;
         ustr d = p->target_path(r->str(1));
         if (d.empty() || !under_drive_c(d)) continue;
-        if (!remove && c->second.action == IS_LOCAL) schedule(p, [d]() { make_dirs(d); return (UINT)ERROR_SUCCESS; });
+        if (!remove && c->second.action == IS_LOCAL) schedule(p, [p, d]() { make_dirs(d); rb_dir_wanted(&p->rb, d); return (UINT)ERROR_SUCCESS; });
         if (remove && really_remove(p, c->second)) schedule(p, [p, d]() { remove_empty_dirs(p, d); return (UINT)ERROR_SUCCESS; });
     }
     return ERROR_SUCCESS;

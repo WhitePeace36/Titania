@@ -348,11 +348,17 @@ void rb_dir_removed(const ustr &win)
     std::string u = unix_path(win);
     if (!u.empty()) journal->undo.push_back([u]() { mkdir(u.c_str(), 0755); });
 }
-void rb_dir_retry(const ustr &win, std::function<void()> f)
+void rb_dir_retry(const ustr &win, Journal::Late f)
 {
     if (!journal) return;
     const std::string u = unix_path(win) + "/";
     for (auto &b : journal->backups) if (!b.compare(0, u.size(), u)) { journal->late.push_back(std::move(f)); return; }
+}
+void rb_dir_wanted(Journal *j, const ustr &win)
+{
+    std::string u = unix_path(win);
+    while (!u.empty() && u.back() == '/') u.pop_back();
+    outermost(j)->wanted.insert(std::move(u));
 }
 void rb_push(std::function<void()> f) { if (journal) journal->undo.push_back(std::move(f)); }
 
@@ -453,13 +459,13 @@ void rb_commit(Journal &j, Package *owner)
             return;
         }
     }
-    std::vector<std::function<void()>> late;
+    std::vector<Journal::Late> late;
     late.swap(j.late);
     std::vector<Ptr<Obj>> keep;   /* (the packages that late belongs to) */
     keep.swap(j.keep);
     clear(j, true);
     JournalScope none(nullptr);
-    for (auto &f : late) f();
+    for (auto &f : late) f(j.wanted);
 }
 
 Package::~Package()
