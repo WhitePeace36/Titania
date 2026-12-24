@@ -361,11 +361,11 @@ static const char recorded[] =
     " _wchmod _wcsicmp _wcsicoll _wcsnset_s _wcstod_l _wcstoi64 _wctime64 _wfopen _wfopen_s _wfsopen _wfullpath _wgetcwd _wgetdcwd _wgetenv_s _wmkdir "
     " _wmktemp _wmktemp_s _wopen _wremove _wrename _write _wrmdir _wsopen_s _wstat64 _wtof _wtof_l _wtoi _wtoi64 _wtol _wunlink acos asctime asctime_s "
     " asin atanh atof atoi atol bsearch calloc cosh exp exp2 fclose feof fgetc fgets fgetws fmod fopen fopen_s fputc fputs fread_s freopen fseek getenv "
-    " getenv_s ldexp llround log log10 log1p lrint lround malloc mbsrtowcs mbstowcs mbstowcs_s memcpy_s pow puts qsort qsort_s rand_s remove rename "
+    " getenv_s ldexp llround log log10 log1p lrint lround malloc mbsrtowcs mbstowcs mbstowcs_s memcpy_s pow puts qsort qsort_s raise rand_s remove rename "
     " setlocale setvbuf sin sinh sqrt strcat_s strcoll strcpy_s strerror_s strftime strncat_s strtod strtof strtok_s strtol strtold strtoul tan tgamma "
     " tmpfile_s tmpnam_s ungetc wcscat_s wcscoll wcscpy_s wcsftime wcsncat_s wcsrtombs wcstod wcstof wcstol wcstombs wcstombs_s wcstoul wctomb_s ";
 /* these run the program's code, end the thread or the process, or raise; and memset's third argument is a size */
-static const char not_called[] = " _callnewh _cexit _endthread _endthreadex _execute_onexit_table _exit _purecall _seh_filter_dll _seh_filter_exe abort exit memset raise terminate set_terminate _lock_file _unlock_file ";
+static const char not_called[] = " _callnewh _cexit _endthread _endthreadex _execute_onexit_table _exit _purecall _seh_filter_dll _seh_filter_exe abort exit memset terminate set_terminate _lock_file _unlock_file ";
 static int in_list(const char *list, const char *n) { char key[80]; snprintf(key, sizeof key, " %s ", n); return strstr(list, key) != NULL; }
 static void *hurt[5]; static volatile int hurting;
 static LONG CALLBACK veh_hurt(EXCEPTION_POINTERS *p)
@@ -438,6 +438,10 @@ static void plain(void)
 #endif
     /* and VirtualAlloc of more than there is */
     *e_plain = 77; SAY("%d", VirtualAlloc(NULL, (SIZE_T)-1 / 4 * 3, MEM_RESERVE, PAGE_READWRITE) == NULL); SAY(" errno %d", *e_plain); check("VirtualAlloc of too much", "1 errno 77");
+    /* run22 sweep344 calls.ucrtbase.raise(99): -1 errno=22 handler=1; .raise(15).ignored: 0 errno=77 handler=0 */
+    setup(h_plain, h_o, NULL, NULL); SAY("%d", FN(int, "_o_raise", int)(99)); SAY(" errno %d %d", *e_plain, *e_o); say_calls(); check("_o_raise(99)", "-1 errno 77 22 calls 0 1 0");
+    FN(void *, "signal", int, void *)(15, (void *)1 /* SIG_IGN */);
+    setup(h_plain, h_o, NULL, NULL); SAY("%d", FN(int, "_o_raise", int)(15)); SAY(" errno %d %d", *e_plain, *e_o); say_calls(); check("_o_raise(15), ignored", "0 errno 77 88 calls 0 0 0");
     /* a byte with its sign, once a locale was set: EILSEQ, and that is the "_o_" one */
     setup(h_plain, h_o, NULL, NULL); const int low = FN(int, "_o_tolower", int)(-28); SAY("errno %d %d", *e_plain, *e_o);
     SAY(" %d", low == FN(int, "tolower", int)(-28)); check("_o_tolower(-28)", "errno 77 42 1");

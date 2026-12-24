@@ -4,11 +4,13 @@
  *   calls   _cwait of no process (CRS-3), _spawn* with a mode that is none (CRS-17), the sign of a NaN (CRS-15), _stat64 before 1970 and
  *           after 3000 (W19-113)
  *   cwait, modes, nans, times: one of them alone (without the repair _cwait waits for ever)
- *   exits   exit on two threads (CRTR-3), each case in a child: exit <dll> <how>
+ *   exits   exit on two threads (CRTR-3), each case in a child: exit <dll> <how>. The cases "lock_8", "ExitThread", "longjmp" and "full_pipe"
+ *           (CRW2-1 to 3) are not recorded: the program has to come to its end there, as it did before exit waited for another thread
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <math.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,11 +132,22 @@ static void times(void)
 /* ---- exit on two threads. The program's words go straight to standard output */
 static HANDLE in_a; static const char *how;
 static void say(const char *t) { DWORD n; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), t, (DWORD)strlen(t), &n, NULL); }
+static jmp_buf out_of_exit;
+/* msvcrt.dll's own lock, which its programs take too; exit of ucrtbase.dll has nothing to do with it */
+static DWORD WINAPI locks_8(void *p)
+{
+    (void)p; HMODULE m = LoadLibraryA("msvcrt");
+    ((void (__cdecl *)(int))(void *)GetProcAddress(m, "_lock"))(8); say("locked "); ((void (__cdecl *)(int))(void *)GetProcAddress(m, "_unlock"))(8);
+    return 0;
+}
 static void __cdecl fn_a(void)
 {
     say("A("); SetEvent(in_a);
     if (!strcmp(how, "inner_exit")) FN(void, "exit", int)(9);
     if (!strcmp(how, "inner__exit")) FN(void, "_exit", int)(9);
+    if (!strcmp(how, "ExitThread")) ExitThread(0);
+    if (!strcmp(how, "longjmp")) longjmp(out_of_exit, 1);
+    if (!strcmp(how, "lock_8")) WaitForSingleObject(CreateThread(NULL, 0, locks_8, NULL, 0, NULL), INFINITE);
     Sleep(150); say(")A ");
 }
 static void __cdecl fn_b(void) { say("B()B "); }
@@ -146,13 +159,37 @@ static DWORD WINAPI second(void *p)
     FN(void, how, int)(7);
     return 0;
 }
+/* exit on this thread, and a function of the program leaves it: the thread ends, or goes on elsewhere and lives */
+static DWORD WINAPI leaves_exit(void *p)
+{
+    if (!setjmp(out_of_exit)) FN(void, "exit", int)(3);
+    say("jumped "); SetEvent(p); Sleep(INFINITE);
+    return 0;
+}
+static DWORD WINAPI watchdog(void *p) { (void)p; WaitForSingleObject(in_a, INFINITE); Sleep(400); say("watchdog "); FN(void, "_exit", int)(7); return 0; }
 static int exits_child(const char *d, const char *h)
 {
     dll = LoadLibraryA(d); how = h; in_a = CreateEventA(NULL, FALSE, FALSE, NULL);
     typedef void (__cdecl *fn)(void);
+    /* MinGW's start code has fflush(NULL) as an exit function of every program. It is the program's, so _exit waits for it as for each function;
+     * here it is the runtime's flush, after the functions, that stands still */
+    if (!strcmp(h, "full_pipe")) FN(void, "_cexit", void)();
     if (!strcmp(d, "ucrtbase")) { FN(int, "_crt_atexit", fn)(fn_b); FN(int, "_crt_atexit", fn)(fn_a); }
     else { FN(fn, "_onexit", fn)(fn_b); FN(fn, "_onexit", fn)(fn_a); }
-    if (strncmp(h, "inner", 5)) CloseHandle(CreateThread(NULL, 0, second, NULL, 0, NULL));
+    if (!strcmp(h, "ExitThread") || !strcmp(h, "longjmp")) {
+        HANDLE w[2] = { CreateEventA(NULL, TRUE, FALSE, NULL) };
+        w[1] = CreateThread(NULL, 0, leaves_exit, w[0], 0, NULL);
+        WaitForMultipleObjects(2, w, FALSE, INFINITE);
+        FN(void, "exit", int)(7);
+    }
+    if (!strcmp(h, "full_pipe")) {   /* a stream with more in it than a pipe takes, and nobody reads */
+        HANDLE r, wr; CreatePipe(&r, &wr, NULL, 0);
+        void *f = FN(void *, "_fdopen", int, const char *)(FN(int, "_open_osfhandle", intptr_t, int)((intptr_t)wr, 0), "wb");
+        const size_t size = 8 << 20;
+        FN(int, "setvbuf", void *, char *, int, size_t)(f, NULL, 0 /* _IOFBF */, size);
+        if (FN(size_t, "fwrite", const void *, size_t, size_t, void *)(calloc(1, size), 1, size / 2, f) != size / 2) say("not written ");
+        CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
+    } else if (strncmp(h, "inner", 5) && strcmp(h, "lock_8")) CloseHandle(CreateThread(NULL, 0, second, NULL, 0, NULL));
     FN(void, "exit", int)(3);
     return 1;
 }
@@ -161,8 +198,9 @@ static void exits(void)
     /* the exit code: that of the one or the other, both were seen for two calls that end the program */
     static const struct { const char *how, *says; int code, or_code, msvcrt; } t[] = {
         { "exit", "A(second )A B()B ", 7, 3, 1 }, { "_exit", "A(second )A B()B ", 7, 3, 1 }, { "quick_exit", "A(second )A B()B ", 7, 3, 0 },
-        { "ExitProcess", "A(second ", 7, 7, 1 }, { "_cexit", "A(second )A B()B came back ", 3, 3, 1 }, { "inner_exit", "A(B()B ", 9, 9, 1 }, { "inner__exit", "A(", 9, 9, 1 } };
-    for (int i = 0; i < 7; i++) {
+        { "ExitProcess", "A(second ", 7, 7, 1 }, { "_cexit", "A(second )A B()B came back ", 3, 3, 1 }, { "inner_exit", "A(B()B ", 9, 9, 1 }, { "inner__exit", "A(", 9, 9, 1 },
+        { "lock_8", "A(locked )A B()B ", 3, 3, 0 }, { "ExitThread", "A(B()B ", 7, 7, 1 }, { "longjmp", "A(jumped B()B ", 7, 7, 1 }, { "full_pipe", "A()A B()B watchdog ", 7, 7, 1 } };
+    for (int i = 0; i < 11; i++) {
         if (ms && !t[i].msvcrt) continue;
         HANDLE r, w; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
         CreatePipe(&r, &w, &sa, 0); SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
@@ -171,6 +209,7 @@ static void exits(void)
         snprintf(cmd, sizeof cmd, "\"%s\" exit %s %s", me, dll_name, t[i].how);
         if (!CreateProcessA(me, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "no process: %lu", GetLastError()); return; }
         CloseHandle(w);
+        if (WaitForSingleObject(pi.hProcess, 3000)) { CHECK(0, "exit and %s comes to no end", t[i].how); TerminateProcess(pi.hProcess, 99); }
         while (all < sizeof got - 1 && ReadFile(r, got + all, (DWORD)sizeof got - 1 - all, &n, NULL) && n) all += n;
         got[all] = 0;
         WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code);

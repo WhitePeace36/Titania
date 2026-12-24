@@ -11039,6 +11039,8 @@ src/seh32.cpp                 ^test_crt_o_1440\b
 src/eat_shared_names.inc      ^test_crt_o_1440\b
 tests/test_crt_o_1440.c       ^test_crt_o_1440\b
 src/kernel32_vm.cpp           ^test_crt_o_1440\b
+src/util/keep_errno.h         ^test_crt_o_1440\b
+src/util/unwind_lock.h        ^test_crt_recorded_1440\b
 src/msvcrt.cpp                ^test_crt_recorded_1440\b
 src/msvcrt_file.cpp           ^test_crt_recorded_1440\b
 src/crt_c99.cpp               ^test_crt_recorded_1440\b

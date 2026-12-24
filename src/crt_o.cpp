@@ -229,9 +229,10 @@ template <size_t K> static CDECL uintptr_t call_back(uintptr_t a, uintptr_t b, u
 template <size_t... K> static void *call_back_at(size_t k, std::index_sequence<K...>) { void *const f[] = { (void *)call_back<K>... }; return f[k]; }
 
 /* The names that touch errno only when something is wrong and are called all the time: what is right goes straight on, the rest through the
- * stub as every other name. A failed attempt has changed nothing: HeapAlloc keeps errno. tolower and toupper: a byte only reads a table */
+ * stub as every other name. A failed attempt has changed nothing: HeapAlloc keeps errno. tolower and toupper: a byte only reads a table. raise: a signal's
+ * number runs the program's handler, which needs the plain state (sweep344 calls.ucrtbase.raise(99): errno 22 and the handler) */
 extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);   /* kernel32_heap.cpp */
-static const char *const quick[] = { "malloc", "_malloc_base", "calloc", "_calloc_base", "tolower", "toupper" };
+static const char *const quick[] = { "malloc", "_malloc_base", "calloc", "_calloc_base", "tolower", "toupper", "raise" };
 extern "C" { __attribute__((visibility("hidden"), used)) void *tt_crt_o_quick_stub[std::size(quick)], *tt_crt_o_quick_body[std::size(quick)]; }
 template <size_t K> static CDECL __attribute__((no_stack_protector)) void *o_malloc(size_t n)
 {
@@ -245,16 +246,16 @@ template <size_t K> static CDECL __attribute__((no_stack_protector)) void *o_cal
     void *p = tt_heap_alloc_ms(n ? n : 1, true);
     return __builtin_expect(p != nullptr, 1) ? p : ((void *(CDECL *)(size_t, size_t))tt_crt_o_quick_stub[K])(n, 1);
 }
-extern "C" { __attribute__((visibility("hidden"))) extern const char tt_crt_o_tolower[], tt_crt_o_toupper[]; }
+extern "C" { __attribute__((visibility("hidden"))) extern const char tt_crt_o_tolower[], tt_crt_o_toupper[], tt_crt_o_raise[]; }
 #ifdef __x86_64__   /* (GCC gives a function that only jumps on a stack frame) */
-#define O_CASE(name, at) __asm__(".text\n .balign 16\n .type " #name ", @function\n" #name ": cmpl $0xff, %ecx\n ja 1f\n" \
+#define O_CASE(name, at, most) __asm__(".text\n .balign 16\n .type " #name ", @function\n" #name ": cmpl $" #most ", %ecx\n ja 1f\n" \
     " jmp *tt_crt_o_quick_body+8*" #at "(%rip)\n1: jmp *tt_crt_o_quick_stub+8*" #at "(%rip)\n .size " #name ", .-" #name)
 #else
-#define O_CASE(name, at) __asm__(".text\n .balign 16\n .type " #name ", @function\n" #name ": call 5f\n5: popl %ecx\n cmpl $0xff, 4(%esp)\n ja 1f\n" \
+#define O_CASE(name, at, most) __asm__(".text\n .balign 16\n .type " #name ", @function\n" #name ": call 5f\n5: popl %ecx\n cmpl $" #most ", 4(%esp)\n ja 1f\n" \
     " jmp *tt_crt_o_quick_body+4*" #at "-5b(%ecx)\n1: jmp *tt_crt_o_quick_stub+4*" #at "-5b(%ecx)\n .size " #name ", .-" #name)
 #endif
-O_CASE(tt_crt_o_tolower, 4); O_CASE(tt_crt_o_toupper, 5);
-static const void *const quick_fn[] = { (void *)o_malloc<0>, (void *)o_malloc<1>, (void *)o_calloc<2>, (void *)o_calloc<3>, tt_crt_o_tolower, tt_crt_o_toupper };
+O_CASE(tt_crt_o_tolower, 4, 255); O_CASE(tt_crt_o_toupper, 5, 255); O_CASE(tt_crt_o_raise, 6, 31);
+static const void *const quick_fn[] = { (void *)o_malloc<0>, (void *)o_malloc<1>, (void *)o_calloc<2>, (void *)o_calloc<3>, tt_crt_o_tolower, tt_crt_o_toupper, tt_crt_o_raise };
 static_assert(std::size(quick_fn) == std::size(quick));
 
 /* no stub, so as fast as the plain name: bodies that touch neither errno nor a handler (test_crt_o_1440 plain calls each one with bad arguments, and
@@ -276,7 +277,7 @@ static const char *const plain[] = {
     "_towupper_l", "_unlock_file", "_wcsnset", "_wcsset", "_wmakepath", "abort", "ceil", "ceilf", "exit", "fabs", "floor", "floorf", "free",
     "is_wctype", "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "isleadbyte", "islower", "isprint", "ispunct", "isspace",
     "isupper", "iswalnum", "iswalpha", "iswascii", "iswblank", "iswcntrl", "iswctype", "iswdigit", "iswgraph", "iswlower", "iswprint", "iswpunct",
-    "iswspace", "iswupper", "iswxdigit", "isxdigit", "memset", "nearbyint", "nearbyintf", "nearbyintl", "raise", "rand", "rint", "rintf", "round",
+    "iswspace", "iswupper", "iswxdigit", "isxdigit", "memset", "nearbyint", "nearbyintf", "nearbyintl", "rand", "rint", "rintf", "round",
     "roundf", "set_terminate", "srand", "terminate", "towlower", "towupper", "wcscpy" };
 static bool less(const char *a, const char *b) { return strcmp(a, b) < 0; }
 extern "C" void *tt_crt_o_fn(const char *name, void *fn)
