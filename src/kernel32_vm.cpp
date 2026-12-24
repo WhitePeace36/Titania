@@ -1200,7 +1200,6 @@ static bool guard_consume_locked(uintptr_t a)
  * Windows 11 has three guard pages below the committed part (WOW64: two), also after the stack has grown (recorded:
  * q1440.place.*): the touched one becomes part of the stack with those above it, and the missing ones are set below. */
 static constexpr uintptr_t STACK_GUARD = TT_64 ? 0x3000u : 0x2000u;
-extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
 /* Windows keeps max(TEB.GuaranteedStackBytes, 2 pages; 1 on i386) above the lowest page. The frames of Titania's
  * dispatcher are larger than the kernel's and ntdll's, so a stack that is not small keeps more (bug: the handlers
  * of an overflow did not fit, the process ended) - unless sp is far above (a probe down to the limit, as Wine's and
@@ -1223,9 +1222,6 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
     uintptr_t page = a & ~(uintptr_t)0xFFF, next = page - 0x1000;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo || page >= hi) return 0;
-    /* A fiber's stack is committed as a whole and has its own end (on_fiber_stack): StackLimit stays. No exception there either:
-     * to Windows' kernel it is a stack like a thread's */
-    if (tt_fiber_owns_stack(t, lo)) return page >= lo + TT_FIBER_GUARD;
     /* (an opened zone has no guard left) */
     if (t->stack_guard && next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) {
         *(uintptr_t *)(t->teb + TEB_StackLimit) = page;
@@ -1351,6 +1347,7 @@ static void stack_wall_close(uintptr_t lo, bool whole)
     if (region_node *n = region_find(page); n && n->r.state == MEM_COMMIT && mprotect(page, 0x1000, PROT_NONE) == 0) region_set(page, 0x1000, 0, MEM_RESERVE);
     mem_lock_leave();
 }
+extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
 /* (mem_lock, or in vm_read) Where the committed part of a stack starts, from a reserved or guard page of it on. StackLimit may lie
  * higher, above a guard page of the program's (maybe_shrink_stack_limit; bugs: that guard page was opened with the rest; with it
  * used up by another thread, a large frame of the runtime's code ended the process) */

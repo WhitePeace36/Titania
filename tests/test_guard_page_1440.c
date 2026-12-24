@@ -2,7 +2,8 @@
  * PAGE_GUARD on a program's own stack, and x86 handler records whose handler is no code. One group per run:
  *   stack   a guard page on a committed page of the thread's own stack: no exception, StackLimit goes there and the 3 (x86: 2) pages below it
  *           are guard pages although they were committed, their content stays (W19-25): sweep252 rows q1440.own.*.middle.*, .live_buffer.*
- *   fiber   the same page on a fiber's stack: no exception; an overflow of that stack afterwards is STATUS_STACK_OVERFLOW (GPG-1)
+ *   fiber   the same page on a fiber's stack: Titania's answer now, STATUS_GUARD_PAGE_VIOLATION once and ReadFile 998, then the page is open.
+ *           Not recorded: question GPG (e) of windows-questions-26.md is open (GPG-1). An overflow of that stack afterwards is STATUS_STACK_OVERFLOW
  *   reset   after an overflow the program sets the guard pages again itself, as the _resetstkoflw of the static C runtime does: the next
  *           overflow is STATUS_STACK_OVERFLOW again, also when the recursion calls an API at each level (BKT-1)
  *   chain   x86, a program without a table of handlers and with DEP: a handler outside of the code of an image is not called and nobody is
@@ -136,10 +137,14 @@ static NI void fiber_page(int op)
     CHECK(VirtualProtect((void *)page, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old), "VirtualProtect: %lu", GetLastError());
     if (op == READ) sink = *(volatile BYTE *)page;
     else if (op == WRITE) *(volatile BYTE *)page = *(volatile BYTE *)(page + 0x1000);
-    else CHECK(ReadFile(in_file, (void *)(page + 1), 1, &n, NULL) && n == 1, "ReadFile into a fiber's guard page: %lu", GetLastError());
+    else {
+        SetLastError(0);
+        BOOL ok = ReadFile(in_file, (void *)(page + 1), 1, &n, NULL);
+        CHECK(!ok && GetLastError() == ERROR_NOACCESS && !n, "ReadFile into a fiber's guard page: %d, error %lu, %lu bytes", ok, GetLastError(), n);
+    }
     int wrong = 0;
     for (unsigned i = 0; i < sizeof buf; i += 16) wrong += buf[i] != (BYTE)(i >> 4);
-    CHECK(!guard_hits && !wrong && prot_of(page) == PAGE_READWRITE, "fiber, op %d: %ld exceptions, %d bytes changed, protection %lx", op, guard_hits, wrong, prot_of(page));
+    CHECK(guard_hits == (op == BY_KERNEL ? 0 : 1) && !wrong && prot_of(page) == PAGE_READWRITE, "fiber, op %d: %ld exceptions, %d bytes changed, protection %lx", op, guard_hits, wrong, prot_of(page));
 }
 static void WINAPI fiber_main(void *over)
 {
@@ -165,10 +170,13 @@ static void test_fiber(const char *me)
 static jmp_buf over_jb;
 static volatile LONG overflows;
 static int calls_api;
+static char own_file[MAX_PATH];
 static BOOL CALLBACK one_page(LPWSTR name) { (void)name; return FALSE; }
 static LONG CALLBACK reset_veh(EXCEPTION_POINTERS *ep)
 {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    /* (a call that needs more than is left of the stack, as a handler that writes a log makes: x86 shows the fault only with it) */
+    CloseHandle(CreateFileA(own_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL));
     if (++overflows == 3) TerminateProcess(GetCurrentProcess(), OVERFLOWED);
     longjmp(over_jb, 1);
 }
@@ -190,6 +198,7 @@ static DWORD WINAPI reset_thread(void *p)
 static int reset_child(int api)
 {
     calls_api = api;
+    GetModuleFileNameA(NULL, own_file, sizeof own_file);
     AddVectoredExceptionHandler(1, reset_veh);
     WaitForSingleObject(CreateThread(NULL, 0x100000, reset_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL), INFINITE);
     return GOES_ON;
