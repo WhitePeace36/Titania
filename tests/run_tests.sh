@@ -18,6 +18,10 @@
 #   sh tests/sandbox.sh -w "$PWD/build" [env VAR=VALUE...] sh tests/run_tests.sh
 #                                    in the sandbox it asks for; TITANIA_TEST_NO_SANDBOX=1: without one, only on a computer
 #                                    made for it (.github/ci/run-check.sh)
+# started with & by a non-interactive shell: SIGINT and SIGQUIT are ignored, for every test too. No shell can undo that, env can. (Windows
+# delivers Ctrl+Break to such a program all the same, Titania does not yet: row CTRL-BG-1)
+[ -n "$TT_SIGNALS" ] || [ $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) = 0 ] || TT_SIGNALS=1 exec env --default-signal=INT,QUIT sh "$0" "$@"
+unset TT_SIGNALS
 cd "$(dirname "$0")/.." || exit 1
 usage() { sed -n 's/^#  //p; /^cd /q' tests/run_tests.sh; }
 case $#:$1 in 0:) ;; 1:-h|1:--help) usage; exit 0 ;; *) { echo "run_tests.sh takes no arguments, only variables:"; usage; } >&2; exit 2 ;; esac
@@ -70,8 +74,8 @@ BUILT=$(built)
 # A test may end by a signal on purpose: no core dump of it (5 s each, and one of the user's older dumps goes). 1 byte: with 0
 # the kernel still starts a dump program (core_pattern "|..."). For a dump start the test's program yourself.
 prlimit --pid $$ --core=1: 2>/dev/null
-# SIGINT ignored on entry (a runner started with & by a non-interactive shell) reaches every test and cannot be
-# reset by a shell: the Ctrl+C and child exit code tests fail. Silent when all is well.
+# SIGINT still ignored (an env that cannot undo it, see the top) reaches every test: the Ctrl+C and child exit code
+# tests fail. Silent when all is well.
 case $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) in 0) ;; *) fail=$((fail+1))
     echo "  FAIL  the test runner started with SIGINT ignored (an async job of a non-interactive shell?): the Ctrl+C tests cannot pass";; esac
 # Proton discovery (src/proton.cpp) stays off except in the tests that ask for it
