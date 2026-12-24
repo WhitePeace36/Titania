@@ -5236,6 +5236,16 @@ run "test_file_attrs_1440 dates (SNU-9: the creation time of SetFileTime, SetFil
 run "test_file_attrs_1440 copies (FD-1: CopyFile onto files with attributes, as recorded; the installers go over hidden files)" "TEST_FILE_ATTRS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_attrs.sh "$PWD/$B/tests" copies
 run "test_file_attrs_1440 folders (FSR-1, FSR-2: new files and searches for one name on NTFS and exFAT do not read the folder each time and miss no change of another program)" "TEST_FILE_ATTRS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_attrs.sh "$PWD/$B/tests" folders
 run "test_file_attrs_1440 faces (FSR-6, 7, 8, 11, 12: a volume without a size, READONLY without modes, sector sizes, exFAT and FAT32, names of deleted files)" "TEST_FILE_ATTRS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_attrs.sh "$PWD/$B/tests" faces
+run "test_install_data_1440 dead (FCL-10: a killed installation: the next one changes no file of it, what it had moved away or changed stays in Config.Msi with a list)" "INSTALL DATA dead OK" sh ../../tests/install_data.sh dead
+run "test_install_data_1440 beside (FC2R-4: the same with backups beside the files; the folder that only a backup kept goes after the commit)" "INSTALL DATA dead OK" sh ../../tests/install_data.sh beside
+run "test_install_data_1440 late (IDR-1: killed when its product is registered: the new files stay, the old ones are kept in Config.Msi)" "INSTALL DATA late OK" sh ../../tests/install_data.sh late
+run "test_install_data_1440 cab (killed while it unpacks a cabinet: every file stays as it is, the old ones are kept in Config.Msi)" "INSTALL DATA cab OK" sh ../../tests/install_data.sh cab
+run "test_install_data_1440 killed (IDS-1, IDS-2: the same before the product is registered, after it with DisableRollback, and for a removal after the product is unregistered)" "INSTALL DATA killed OK" sh ../../tests/install_data.sh killed
+run "test_install_data_1440 refused (FCL-11: no copy of a file can be made: the installation fails and the file stays as it was)" "INSTALL DATA refused OK" sh ../../tests/install_data.sh refused
+run "test_install_data_1440 regs (FCL-8, FC2R-5, DFULL-1: a registry value saved by advpack that cannot be put back stays saved, E_FAIL)" "INSTALL DATA regs OK" sh ../../tests/install_data.sh regs
+run "test_install_data_1440 numbers (FCL-9: the backups of two programs under one base name)" "INSTALL DATA numbers OK" sh ../../tests/install_data.sh numbers
+run "test_install_data_1440 sound (DFULL-1: mmio calls and mmioClose on a full disk)" "INSTALL DATA sound OK" sh ../../tests/install_data.sh sound
+run "test_install_data_1440 tasks (DFULL-1: a task or folder of the scheduler whose state cannot be saved)" "INSTALL DATA tasks OK" sh ../../tests/install_data.sh tasks
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

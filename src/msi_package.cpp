@@ -1528,7 +1528,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         }
         drop_staged(f.target);
         rb_file(f.target);
-        if (!tt_copy_file_over(wc(src), wc(f.target), FALSE))
+        if (rb_refused() || !tt_copy_file_over(wc(src), wc(f.target), FALSE))
             return fail(p, u"Could not write the file " + f.target);
         p->log("File: %s installed from %s", u8(f.target).c_str(), u8(src).c_str());
     }
@@ -1720,6 +1720,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         } else {
             drop_staged(f0.target);
             rb_file(f0.target);
+            if (rb_refused()) { p->log("cannot save %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
             if (rename(ao.tmp.c_str(), ao.dst.c_str())) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
             p->log("File: %s installed (%llu bytes)", u8(f0.target).c_str(), (unsigned long long)ao.written);
@@ -1730,7 +1731,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             std::string u = unix_path(f.target);
             drop_staged(f.target);
             rb_file(f.target);
-            if (u.empty() || !copy_file_atomic(copy_src, u)) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
+            if (rb_refused() || u.empty() || !copy_file_atomic(copy_src, u)) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
             p->log("File: %s installed (%llu bytes)", u8(f.target).c_str(), (unsigned long long)ao.written);
         }
         active.erase(it);
@@ -1789,13 +1790,14 @@ static bool protected_dir(Package *p, const ustr &dir)
     for (const char *n : props) if (upper(with_bs(p->props[S(n)])) == d) return true;
     return false;
 }
-static void remove_empty_dirs(Package *p, ustr dir)
+static void remove_empty_dirs(Package *p, ustr dir, const std::set<std::string> &wanted = {})
 {
     for (int i = 0; i < 16; i++) {
         while (ends_with_bs(dir)) dir.pop_back();
         if (dir.size() <= 3 || protected_dir(p, dir)) return;
         std::string u = unix_path(dir);
-        if (u.empty() || rmdir(u.c_str())) return;
+        if (u.empty() || wanted.count(u)) return;
+        if (rmdir(u.c_str())) { rb_dir_retry(dir, [p, dir](const std::set<std::string> &w) { remove_empty_dirs(p, dir, w); }); return; }
         rb_dir_removed(dir);
         p->log("Folder: %s removed", u8(dir).c_str());
         size_t s = dir.find_last_of(u'\\');
@@ -1819,7 +1821,8 @@ static void delete_file(Package *p, const ustr &path)
     std::string u = unix_path(path);
     if (u.empty()) return;
     drop_staged(path);
-    if (rb_file(path) || !unlink(u.c_str())) p->log("File: %s removed", u8(path).c_str());
+    if (rb_file(path) || (!rb_refused() && !unlink(u.c_str()))) p->log("File: %s removed", u8(path).c_str());
+    else if (rb_refused()) p->log("cannot save %s, it is left as it is", u8(path).c_str());
 }
 
 static UINT act_remove_files(Package *p)
@@ -1911,6 +1914,7 @@ static UINT act_duplicate_files(Package *p, bool remove)
         else schedule(p, [p, src, to, dest]() {
             make_dirs(dest);
             rb_file(to);
+            if (rb_refused()) return fail(p, u"Could not save the file " + to);
             tt_copy_file_over(wc(src), wc(to), FALSE);
             return (UINT)ERROR_SUCCESS;
         });
@@ -2262,7 +2266,7 @@ static UINT act_create_folders(Package *p, bool remove)
         if (c == p->comps.end()) continue;
         ustr d = p->target_path(r->str(1));
         if (d.empty() || !under_drive_c(d)) continue;
-        if (!remove && c->second.action == IS_LOCAL) schedule(p, [d]() { make_dirs(d); return (UINT)ERROR_SUCCESS; });
+        if (!remove && c->second.action == IS_LOCAL) schedule(p, [p, d]() { make_dirs(d); rb_dir_wanted(&p->rb, d); return (UINT)ERROR_SUCCESS; });
         if (remove && really_remove(p, c->second)) schedule(p, [p, d]() { remove_empty_dirs(p, d); return (UINT)ERROR_SUCCESS; });
     }
     return ERROR_SUCCESS;
@@ -3046,8 +3050,9 @@ static UINT act_ini(Package *p, bool remove)
         for (unsigned char ch : data) if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { any_nonws = true; break; }
         if (!any_nonws) unlink(up.c_str());
     };
-    auto apply_ini_del = [clean_empty_ini](const ustr &file, const ustr &sec, const ustr &key, const ustr &val, int act) {
+    auto apply_ini_del = [p, clean_empty_ini](const ustr &file, const ustr &sec, const ustr &key, const ustr &val, int act) {
         rb_file(file, true);
+        if (rb_refused()) return p->log("cannot save %s, it is left as it is", u8(file).c_str());
         auto wpps = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW");
         if (act == 4 /* msidbIniFileActionRemoveTag */) {
             WCHAR buf[4096] = {};
@@ -3093,8 +3098,9 @@ static UINT act_ini(Package *p, bool remove)
                     return (UINT)ERROR_SUCCESS;
                 });
             } else {
-                schedule(p, [file, sec, key, val, act]() {
+                schedule(p, [p, file, sec, key, val, act]() {
                     rb_file(file, true);
+                    if (rb_refused()) return fail(p, u"Could not save the file " + file);
                     auto wpps = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW");
                     if (act == 1 /* create line if not present */) {
                         WCHAR buf[4] = {};
@@ -5580,7 +5586,7 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     p->ui_initialized = true;
     ui_owned = false;
     p->rb.parent = journal;   /* RemoveExistingProducts: the outer installation undoes this one too */
-    if (!journal) rb_sweep();   /* backups of an installation that died (Windows: its rollback at the next start) */
+    if (!journal) rb_sweep(p.get());   /* backups of an installation that died (Windows: its rollback at the next start) */
     ustr pc = p->prop(u"ProductCode");
     p->log("Installing %s (%s), command line: %s", u8(full).c_str(), u8(pc).c_str(), u8(cmdline).c_str());
     /* check case-insensitive REINSTALLMODE for 'v'/'V' (REINSTALLMODE_PACKAGE) */

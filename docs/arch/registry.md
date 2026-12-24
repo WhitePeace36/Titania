@@ -200,7 +200,10 @@ one, and `StartServices`/`StopServices`/`DeleteServices` run the `ServiceControl
 queue operations on a script that runs at `InstallFinalize`, interleaved with deferred custom
 actions. A failed or cancelled sequence (1603/1602) rolls back (`src/msi_rollback.cpp`): the registry helpers
 and file operations journal the previous state (files saved in `C:\Config.Msi`), replayed newest first together
-with the rollback custom actions the script reached; a nested `RemoveExistingProducts` run hands its journal to
+with the rollback custom actions the script reached. When an installation is killed, nothing is undone: the next one
+keeps the files it had replaced or removed in `C:\Config.Msi` as `ttXXXXXX-N.rbf`, and `ttXXXXXX-list` has a line for each,
+its name (`N.rbf`, or the whole path of one that lies beside its file) and the file it belongs to.
+A nested `RemoveExistingProducts` run hands its journal to
 the upgrade, so a failed major upgrade restores the old product. Not journalled: service deletion/stop, .NET/SxS
 assembly copies, deferred custom actions' own changes (their rollback actions undo those).
 `FindRelatedProducts` runs on first installs only. A missing external cabinet is looked for on a CD-ROM or

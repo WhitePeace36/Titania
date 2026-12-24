@@ -391,9 +391,13 @@ struct Journal {
     std::vector<std::function<void()>> undo;
     std::set<std::string> seen;              /* values, keys and files recorded already (their first state counts) */
     std::vector<std::string> backups;        /* unix paths of saved files (C:\\Config.Msi), deleted at the end */
-    std::string dir;                         /* this journal's backup folder */
-    std::vector<std::string> dirs;           /* backup folders handed over by nested installations */
-    std::vector<int> locks;                  /* the folders' locks (flock): held while the installation runs */
+    /* the outermost installation's, which nested ones use too: one folder and one list, so one step ends them */
+    std::string dir;                         /* the backup folder */
+    int lock = -1, list = -1;                /* its lock (flock), held while the installation runs; its list of what belongs where */
+    unsigned saved = 0;                      /* number of the next backup */
+    typedef std::function<void(const std::set<std::string> &wanted)> Late;
+    std::vector<Late> late;                  /* after the commit: folders that only a backup kept from being removed */
+    std::set<std::string> wanted;            /* folders that CreateFolders made (the outermost installation's): late leaves them */
     std::vector<Ptr<Obj>> keep;              /* nested packages kept alive while outer journal owns their undo steps */
     Journal *parent = nullptr;               /* the installation this one runs in (RemoveExistingProducts) */
 };
@@ -413,13 +417,16 @@ bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view);
 bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view);
 /* before a file is written or deleted: saved (keep: copied, else moved away; true when it was moved), or noted as new */
 bool rb_file(const ustr &win, bool keep = false);
+bool rb_refused();                           /* the last rb_file found no place for a copy of a file that is there: leave that file alone */
 void rb_dir_created(const ustr &win);
 void rb_dir_removed(const ustr &win);
+void rb_dir_retry(const ustr &win, Journal::Late f);   /* a folder that is not empty: f after the commit when a backup is in it */
+void rb_dir_wanted(Journal *j, const ustr &win);
 void rb_push(std::function<void()> undo);
 void rb_replay(Journal &j, Package *log = nullptr);   /* undo everything, newest first (failures go to log's log) */
 void rb_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* from an undo step: the replaying package's log */
 void rb_commit(Journal &j, Package *owner = nullptr);  /* keep everything (or hand it to the parent installation) */
-void rb_sweep();                             /* at an installation's start: backup folders of runs that died go */
+void rb_sweep(Package *log);                 /* at an installation's start: what installations that died had saved is kept */
 
 struct Package : Obj {
     Ptr<Database> db;
