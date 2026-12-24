@@ -1060,7 +1060,9 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
         return nullptr;
     }
     std::string v = verb && *verb ? u8(verb) : "GET";
-    if (v.find_first_of("\r\n ") != std::string::npos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* q1440.winhttp.OpenRequest.verb_*; the referrer goes out as it is */
+    size_t last = v.find_last_not_of(' ');
+    bool inner = last != std::string::npos && v.find(' ', v.find_first_not_of(' ')) < last;   /* (a blank at the start or the end: not recorded, accepted) */
+    if (inner || v.find_first_of("\r\n") != std::string::npos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* q1440.winhttp.OpenRequest.verb_*; the referrer goes out as it is */
     href h = create(K_REQUEST, ch.get());
     h->verb = std::move(v);
     h->secure = flags & 0x00800000;   /* WINHTTP_FLAG_SECURE */
