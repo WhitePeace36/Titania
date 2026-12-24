@@ -1765,6 +1765,7 @@ struct lfh_tcache {
     uint16_t want[LFH_NCLASSES];   /* how many slots it takes at once: 0 before its first block of the class, then 1, 2, 4 ... */
     uint16_t trim_n[LFH_NCLASSES];   /* slots in the class's magazines when lfh_trim was here last */
     unsigned trim_at;
+    uint64_t used;   /* the classes with a want: all others are as in a new cache */
     xheap *heap;
 };
 /* m is the class's magazine in use. The word before its first slot is NULL: that is how lfh_tc_pop finds it empty */
@@ -1807,6 +1808,8 @@ static bool lfh_tc_want(lfh_tcache *tc, unsigned ci, uint32_t n)
     if (n > tc->want[ci] && grown > LFH_TC_GROW) return false;
     lfh_tc_grown = grown;
     tc->want[ci] = (uint16_t)n;
+    const uint64_t bit = (uint64_t)1 << ci;
+    tc->used = n ? tc->used | bit : tc->used & ~bit;
     return true;
 }
 /* the thread had to take the class's lock: twice as many next time */
@@ -1815,16 +1818,11 @@ static void lfh_tc_grow(lfh_tcache *tc, unsigned ci)
     uint32_t w = tc->want[ci], n = w ? 2 * w : 1;
     lfh_tc_want(tc, ci, n < lfh_mag_max(ci) ? n : lfh_mag_max(ci));
 }
-/* the thread keeps nothing of the class: most of the 64 in most threads (bug: each thread that ended went through them all in full) */
-static inline bool lfh_tc_unused(const lfh_tcache *tc, unsigned ci)
-{
-    return tc->mag[ci] == &lfh_mag_none && tc->spare[ci] == &lfh_mag_none && tc->fresh[ci] == tc->fresh_end[ci];
-}
 /* an empty cache; what it holds is the heap's again or gone with it */
 static void lfh_tc_clear(lfh_tcache *tc)
 {
-    for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) {
-        if (!tc->want[ci] && lfh_tc_unused(tc, ci)) continue;
+    for (uint64_t left = tc->used; left; left &= left - 1) {
+        const unsigned ci = (unsigned)__builtin_ctzll(left);
         lfh_mag_free(tc->mag[ci]);
         if (tc->spare[ci] != tc->mag[ci]) lfh_mag_free(tc->spare[ci]);
         lfh_tc_use(tc, ci, tc->spare[ci] = &lfh_mag_none);
@@ -1865,18 +1863,25 @@ static void lfh_tc_thread_end(void *)
             free(r.tc);
         }
 }
-static void lfh_tc_key_init(void) { pthread_key_create(&lfh_tc_key, lfh_tc_thread_end); }
+static lfh_tcache lfh_tc_empty;                         /* what a new one looks like */
+static void lfh_tc_key_init(void)
+{
+    for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) lfh_tc_use(&lfh_tc_empty, ci, lfh_tc_empty.spare[ci] = &lfh_mag_none);
+    pthread_key_create(&lfh_tc_key, lfh_tc_thread_end);
+}
 static lfh_tcache *lfh_tc_new(void)
 {
-    lfh_tcache *tc = (lfh_tcache *)calloc(1, sizeof *tc);
-    if (!tc) return NULL;
-    for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) lfh_tc_use(tc, ci, tc->spare[ci] = &lfh_mag_none);
     pthread_once(&lfh_tc_once, lfh_tc_key_init);
+    lfh_tcache *tc = (lfh_tcache *)malloc(sizeof *tc);
+    if (!tc) return NULL;
+    memcpy(tc, &lfh_tc_empty, sizeof *tc);
     pthread_setspecific(lfh_tc_key, tc);   /* (any value: lfh_tc_thread_end takes all of the thread's caches) */
     return tc;
 }
 static __thread bool lfh_tc_over;   /* the thread has given its caches back and gets none any more */
-static WINAPI __attribute__((noinline, cold)) lfh_tcache *lfh_tc_init(void) { return lfh_tc_over ? NULL : (lfh_tc_p = lfh_tc_new()); }
+static __thread unsigned lfh_tc_calls;   /* calls for a small block of the process heap before the thread had a cache */
+/* (bug: a thread that has three blocks in its life, as each has, had a cache made and taken apart for them: a fifth of what it costs) */
+static WINAPI __attribute__((noinline, cold)) lfh_tcache *lfh_tc_init(void) { return lfh_tc_over || lfh_tc_calls++ < 8 ? NULL : (lfh_tc_p = lfh_tc_new()); }
 /* before the thread's handle is signalled. (Bug: the caches went back when the pthread ended: a program that had waited for its
  * thread and walked the heap then lost the slab it stood in, HeapWalk failed with ERROR_INVALID_PARAMETER) */
 void tt_heap_thread_end(void)
@@ -2203,8 +2208,8 @@ static inline uint32_t lfh_drop_live(void **slot, uint32_t n)
 static lfh_slab *lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool compact)
 {
     lfh_slab *dead = NULL;
-    for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) {
-        if (lfh_tc_unused(tc, ci)) continue;
+    for (uint64_t left = tc->used; left; left &= left - 1) {   /* (few of the 64 in most threads) */
+        const unsigned ci = (unsigned)__builtin_ctzll(left);
         lfh_class *c = &h->lfh->cls[ci];
         if (tc->fresh[ci] != tc->fresh_end[ci]) {
             pthread_mutex_lock(&c->lock);
