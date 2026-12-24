@@ -3687,6 +3687,11 @@ bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, D
  * the socket name, so no client can open it any more */
 static void release_instance(tt_pipe *p)
 {
+    if (ns_slot *sl = p->server ? nullptr : slot_of(p); sl && (__atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE) & 6u) == 2u) {   /* so of a killed server: its client closes */
+        guard(p->n);
+        if ((sl->pw_flags & 6u) == 2u && sl->gen == p->gen && !slot_alive(p->n, p->slot)) { unlink(pw_sidecar_path(p->n, p->slot, p->gen).c_str()); xpw_clear(p, sl); }
+        unguard(p->n);
+    }
     if (!p->server || !p->n || __atomic_load_n(&p->released, __ATOMIC_ACQUIRE)) return;
     guard(p->n);
     if (__atomic_exchange_n(&p->released, true, __ATOMIC_ACQ_REL)) { unguard(p->n); return; }
@@ -3695,6 +3700,7 @@ static void release_instance(tt_pipe *p)
     if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
         if (p->listen_fd >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
         ns_slot *s = &p->n->pg->slots[p->slot];
+        unlink(pw_sidecar_path(p->n, p->slot, s->gen).c_str());   /* what a killed client still had to write (bug: in memory until logout) */
         __atomic_store_n(&s->state, (uint32_t)S_FREE, __ATOMIC_RELEASE);   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
         if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
         bump(p->n);
