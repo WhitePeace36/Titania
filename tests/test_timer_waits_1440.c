@@ -9,6 +9,8 @@
  *    Bug: 0 once it had been set. NtSetTimer and NtCancelTimer refuse a high-resolution timer with C000000D. Bug: C0000024.
  *  - alert (R10): NtAlertThreadByThreadId reaches the thread with that id, however many there are, and never one that has ended.
  *    With "alert N M": N idle threads and M alerts for one of them, for tests/count_instructions.py. Bug: it walked the list of all threads.
+ *  - tls (REP-1): TlsAlloc gives the lowest free index, with holes, up to the last one.
+ *    With "refill N": for tests/count_instructions.py. Bug: it asked for every index in use by itself, with a guarded copy each.
  *
  * No check here needs a computer that is not busy: a time is only ever a lower limit, or 10 s for something that takes milliseconds.
  */
@@ -323,6 +325,26 @@ static void alert_steps(int threads, int n)
     while (n--) if (alert((HANDLE)(ULONG_PTR)first)) { CHECK(0, "alert"); return; }
 }
 
+static void test_tls(void)
+{
+    static DWORD got[1200]; int n = 0;
+    while (n < 1200 && (got[n] = TlsAlloc()) != TLS_OUT_OF_INDEXES) { CHECK(!n || got[n] > got[n - 1], "%lu after %lu", got[n], n ? got[n - 1] : 0); n++; }
+    CHECK(got[n] == TLS_OUT_OF_INDEXES && GetLastError() == ERROR_NO_MORE_ITEMS && n > 1000 && got[n - 1] == 1087, "%d indexes, error %lu", n, GetLastError());
+    static const int hole[] = { 3, 40, 70, 500, 900 };
+    for (int i = 4; i >= 0; i--) { CHECK(TlsSetValue(got[hole[i]], (void *)7), "set"); CHECK(TlsFree(got[hole[i]]), "free"); }
+    for (int i = 0; i < 5; i++) { DWORD x = TlsAlloc(); CHECK(x == got[hole[i]] && TlsGetValue(x) == NULL, "hole %d: %lu", hole[i], x); }
+    CHECK(TlsAlloc() == TLS_OUT_OF_INDEXES, "none left");
+    while (n) TlsFree(got[--n]);
+}
+
+/* "refill N": the last of 1000 indexes freed and allocated N times, for tests/count_instructions.py */
+static void test_refill(int n)
+{
+    DWORD last = 0;
+    for (int i = 0; i < 1000; i++) last = TlsAlloc();
+    while (n--) { TlsFree(last); if (TlsAlloc() != last) { CHECK(0, "another index"); return; } }
+}
+
 /* "measure": how late a wait of 5 ms ends, and the instructions of the paths that must not change ("event", "address", "srw") */
 static HANDLE ping, pong;
 static DWORD WINAPI ponger(void *p) { for (int n = (int)(INT_PTR)p; n--;) { WaitForSingleObject(ping, INFINITE); SetEvent(pong); } return 0; }
@@ -364,6 +386,7 @@ int main(int argc, char **argv)
     if (!strcmp(part, "child")) return argc < 3 || WaitForSingleObject((HANDLE)(size_t)strtoull(argv[2], NULL, 10), LONG_MS) != 0;
     if (!strcmp(part, "measure")) return measure(argc > 2 ? argv[2] : "", argc > 3 ? atoi(argv[3]) : 0);
     if (!strcmp(part, "alert") && argc == 4) { alert_steps(atoi(argv[2]), atoi(argv[3])); return fails != 0; }
+    if (!strcmp(part, "refill") && argc == 3) { test_refill(atoi(argv[2])); return fails != 0; }
     queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
     if (!queued) { printf("FAIL: TitaniaTestWaitQueued is missing\n"); return 1; }
 #define PART(n, call) do { if (!*part || !strcmp(part, n)) call; } while (0)
@@ -372,6 +395,7 @@ int main(int argc, char **argv)
     PART("others", test_others(argv[0]));
     PART("query", test_query());
     PART("alert", test_alert(20, 2000));
+    PART("tls", test_tls());
     if (!fails) printf("TEST_TIMER_WAITS_1440 OK\n");
     return fails != 0;
 }

@@ -6417,7 +6417,7 @@ static bool tls_bit_get(DWORD i)
     ULONG *w = tls_bitmap_words(peb, exp, &cap);
     if (!w || idx >= cap) return true;
     ULONG word = 0;
-    if (!tt_poke_copy(&word, &w[idx / 32], sizeof word)) return true;
+    if (!tt_peek_u32(&w[idx / 32], &word)) return true;
     return (word & (1u << (idx % 32))) != 0;
 }
 static void tls_bit_set_peb(uint8_t *peb, DWORD i, bool set)
@@ -6429,9 +6429,9 @@ static void tls_bit_set_peb(uint8_t *peb, DWORD i, bool set)
     ULONG *w = tls_bitmap_words(peb, exp, &cap);
     if (!w || idx >= cap) return;
     ULONG word = 0;
-    if (!tt_poke_copy(&word, &w[idx / 32], sizeof word)) return;
+    if (!tt_peek_u32(&w[idx / 32], &word)) return;
     if (set) word |= 1u << (idx % 32); else word &= ~(1u << (idx % 32));
-    tt_poke_copy(&w[idx / 32], &word, sizeof word);
+    tt_poke(&w[idx / 32], word);
 }
 static void tls_bit_set(DWORD i, bool set) { tls_bit_set_peb(tls_live_peb(), i, set); }
 /* ntdll!_errno lives in TLS slot 16 on Windows; slot 0 is reserved on WinXP SP2+ / Win11 */
@@ -6442,32 +6442,51 @@ void tt_tls_init_peb(void)
     tls_bit_set_peb(tt_peb, 16, true);
     pthread_mutex_unlock(&tls_lock);
 }
+static constexpr DWORD TLS_TOTAL = TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS;
+/* the first index that is not in use, 32 at a time (bug: each was asked for by itself, 1000 used ones cost 1000 guarded copies);
+ * TLS_TOTAL: none */
+static DWORD tls_first_free(void)
+{
+    uint8_t *peb = tls_live_peb();
+    if (!peb) {
+        const void *f = memchr(tls_used_fallback, 0, TLS_TOTAL);
+        return f ? (DWORD)((const uint8_t *)f - tls_used_fallback) : TLS_TOTAL;
+    }
+    for (DWORD base : { (DWORD)0, (DWORD)TLS_MINIMUM_AVAILABLE }) {
+        DWORD cap = 0;
+        ULONG *w = tls_bitmap_words(peb, base != 0, &cap), word;
+        for (DWORD i = 0; w && i < cap; i += 32) {
+            if (!tt_peek_u32(&w[i / 32], &word) || word == ~0u) continue;
+            DWORD bit = i + (DWORD)__builtin_ctz(~word);
+            if (bit < cap) return base + bit;
+        }
+    }
+    return TLS_TOTAL;
+}
 static WINAPI DWORD tt_TlsAlloc(void)
 {
-    constexpr DWORD TOTAL = TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS;
     pthread_mutex_lock(&tls_lock);
-    for (DWORD i = 0; i < TOTAL; i++)
-        if (!tls_bit_get(i)) {
-            tls_bit_set(i, true);
-            pthread_mutex_unlock(&tls_lock);
-            /* new slots start out zero in every thread */
-            {
-                tt::ScopedRdLock rlk(tt_threads_lock);
-                for (tt_thread *t = tt_threads; t; t = t->next) {
-                    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-                    if (!teb) continue;
-                    void *zero = NULL;
-                    if (i < TLS_MINIMUM_AVAILABLE) {
-                        tt_poke_copy((void **)(teb + TEB_TlsSlots) + i, &zero, sizeof zero);
-                    } else {
-                        void *exp = NULL;
-                        if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
-                            tt_poke_copy((void **)exp + (i - TLS_MINIMUM_AVAILABLE), &zero, sizeof zero);
-                    }
+    if (DWORD i = tls_first_free(); i < TLS_TOTAL) {
+        tls_bit_set(i, true);
+        pthread_mutex_unlock(&tls_lock);
+        /* new slots start out zero in every thread */
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                if (!teb) continue;
+                void *zero = NULL;
+                if (i < TLS_MINIMUM_AVAILABLE) {
+                    tt_poke((void **)(teb + TEB_TlsSlots) + i, zero);
+                } else {
+                    void *exp = NULL;
+                    if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
+                        tt_poke((void **)exp + (i - TLS_MINIMUM_AVAILABLE), zero);
                 }
             }
-            return i;
         }
+        return i;
+    }
     pthread_mutex_unlock(&tls_lock);
     tt_set_last_error(ERROR_NO_MORE_ITEMS);
     return 0xFFFFFFFF;
@@ -6475,9 +6494,8 @@ static WINAPI DWORD tt_TlsAlloc(void)
 /* an index that is not allocated (out of range, freed already): ERROR_INVALID_PARAMETER */
 static WINAPI BOOL tt_TlsFree(DWORD i)
 {
-    constexpr DWORD TOTAL = TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS;
     pthread_mutex_lock(&tls_lock);
-    bool ok = i < TOTAL && i != 16 && tls_bit_get(i);
+    bool ok = i < TLS_TOTAL && i != 16 && tls_bit_get(i);
     if (ok) tls_bit_set(i, false);
     pthread_mutex_unlock(&tls_lock);
     if (!ok) tt_set_last_error(ERROR_INVALID_PARAMETER);
