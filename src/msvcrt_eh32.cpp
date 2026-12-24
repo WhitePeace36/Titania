@@ -281,6 +281,27 @@ static const cxx_type_info *find_caught_type(const cxx_exception_type *exc, cons
     }
     return NULL;
 }
+static void __attribute__((noreturn)) crt_terminate(void);
+/* a C++ exception leaving a destructor that runs while an exception unwinds, or the copy constructor of a catch variable, terminates, as
+ * with vcruntime's guards around them (bugs: the next catch further out got it; EHR-9). The guard is a registration record in the
+ * stack frame of the call: the search for a handler meets it, and whoever leaves the call takes it off the chain (bugs, FIR-1, FIR-6,
+ * FIS-1: a list of the thread kept entries of calls left by a longjmp or a structured exception) */
+struct call_guard { EXCEPTION_REGISTRATION_RECORD r; bool over; };
+static EXCEPTION_DISPOSITION CDECL call_guard_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *, void *)
+{
+    call_guard *g = (call_guard *)frame;
+    if (rec->ExceptionCode != CXX_EXCEPTION || (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) || g->over) return ExceptionContinueSearch;
+    g->over = true;   /* once: what the terminate handler throws goes on */
+    tt_log("C++ exception thrown by a destructor during unwinding or by a catch variable's copy constructor: terminate\n");
+    crt_terminate();
+}
+template <class F> static inline void guarded(F call)
+{
+    call_guard g = { { *chain_slot(), call_guard_handler }, false };
+    *chain_slot() = &g.r;
+    call();
+    *chain_slot() = g.r.Next;   /* asked anew: the call may have switched fibers and gone on on another thread */
+}
 static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb, const cxx_type_info *t)
 {
     if (!cb->type_info || !cb->type_info->mangled[0] || !cb->offset) return;
@@ -291,8 +312,10 @@ static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb
         if (t->size == sizeof(void *)) *dest = get_this_pointer(&t->offsets, *dest);   /* a pointer: adjust to the base */
     } else if (t->copy_ctor) {
         void *src = get_this_pointer(&t->offsets, object);
-        if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((copy_ctor_vb_t)t->copy_ctor)(dest, src, 1);
-        else ((copy_ctor_t)t->copy_ctor)(dest, src);
+        guarded([=] {
+            if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((copy_ctor_vb_t)t->copy_ctor)(dest, src, 1);
+            else ((copy_ctor_t)t->copy_ctor)(dest, src);
+        });
     } else memmove(dest, get_this_pointer(&t->offsets, object), t->size);
 }
 /* the per-thread active catch blocks, innermost last (as src/cxx_eh64.cpp). The records are copies: the
@@ -388,6 +411,17 @@ static void catch_done(uintptr_t frame, int start_level)
     for (int i = cdepth - 1; i > mine; i--) if (tt_same_stack(frame, cstack[i].frame)) drop_entry(i);
     drop_entry(mine);
 }
+/* catches of this frame and deeper ones are left by an unwind that is no catch of this runtime (__except,
+ * longjmp, another runtime's catch), but not those around the state it goes on in (-1: none): their objects are destroyed now,
+ * while their frames are intact, as the __finally of Windows' CallCatchBlock (bug: the entries stayed, and the next catch destroyed the
+ * objects on dead stack). A catch further out of this frame keeps them: RtlUnwind never calls the target frame's handler. */
+static void catches_left(uintptr_t frame, int state)
+{
+    for (int i = cdepth - 1; i >= 0; i--) {
+        const catch_entry &e = cstack[i];
+        if (e.frame <= frame && !(e.frame == frame && state > e.end_level && state <= e.catch_level) && tt_same_stack(frame, e.frame)) drop_entry(i);
+    }
+}
 static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last)
 {
     /* destructors run by any unwind (C++ catch, catch(...) of a structured exception, __except, longjmp)
@@ -415,33 +449,7 @@ static void __attribute__((noreturn)) crt_terminate(void)
     if (t) t();
     tt_exit_process(3);
 }
-/* a C++ exception leaving a destructor that runs while an exception unwinds terminates, as vcruntime's
- * __FrameUnwindFilter (bug: the next catch further out caught it). While a frame handler unwinds its frame,
- * [handler's host frame, registration frame] is marked; a C++ exception searched for in a C++ frame above the
- * host frame left the destructor (the destructor's own frames lie below it and catch as usual). An unwind
- * reaching the marked frame (an SEH exception left the destructor and is caught further out) ends the mark and
- * brings back the one it was nested in (bug: it ended both, and a destructor whose own unwind had collided
- * then threw to a catch further out). The marks live in unwind_marked's frames, still intact when an unwind
- * reaches the marked frame. */
-struct unwind_mark { uintptr_t lo, hi; unwind_mark *prev; };
-static __thread unwind_mark *umark;
-static void check_unwind_mark(const EXCEPTION_RECORD *rec, uintptr_t frame)
-{
-    if (umark && (uintptr_t)umark < (uintptr_t)__builtin_frame_address(0)) umark = NULL;   /* its frame was left (longjmp) */
-    if (!umark || frame <= umark->lo) return;
-    if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) { if (frame >= umark->hi) umark = umark->prev; return; }
-    if (rec->ExceptionCode != CXX_EXCEPTION) return;
-    tt_log("C++ exception thrown by a destructor during unwinding: terminate\n");
-    umark = NULL;
-    crt_terminate();
-}
-static void __attribute__((noinline)) unwind_marked(cxx_frame *f, const cxx_function_descr *d, int last)
-{
-    unwind_mark m = { (uintptr_t)__builtin_frame_address(0), (uintptr_t)f, umark };
-    umark = &m;
-    cxx_local_unwind(f, d, last);
-    umark = m.prev;
-}
+static void __attribute__((noinline)) unwind_guarded(cxx_frame *f, const cxx_function_descr *d, int last) { guarded([=] { cxx_local_unwind(f, d, last); }); }
 
 extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_frame *f, CONTEXT *ctx, void *dispatch,
                                                    const cxx_function_descr *d)
@@ -457,15 +465,9 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             crt_terminate();
         }
     }
-    check_unwind_mark(rec, (uintptr_t)f);
     if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
-        /* catches of this frame and deeper ones are left by an unwind that is no catch of this runtime (__except,
-         * longjmp, another runtime's catch): their objects are destroyed now, while their frames are intact, as
-         * the __finally of Windows' CallCatchBlock (bug: the entries stayed, and the next catch destroyed the
-         * objects on dead stack). A catch further out of this frame keeps them: RtlUnwind never calls the
-         * target frame's handler. */
-        for (int i = cdepth - 1; i >= 0; i--) if (cstack[i].frame <= (uintptr_t)f && tt_same_stack((uintptr_t)f, cstack[i].frame)) drop_entry(i);
-        if (d->unwind_count) unwind_marked(f, d, -1);
+        if (cdepth) catches_left((uintptr_t)f, -1);
+        if (d->unwind_count) unwind_guarded(f, d, -1);
         return ExceptionContinueSearch;
     }
     bool cxx = is_cxx(rec);
@@ -505,7 +507,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             if (cxx) copy_exception(object, f, cb, t);
             if (tmark_hi && (uintptr_t)f >= tmark_hi) tmark_hi = 0;   /* caught at or above the translator's frame */
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
-            unwind_marked(f, d, tb->start_level);
+            unwind_guarded(f, d, tb->start_level);
             f->trylevel = tb->end_level + 1;
             /* catch funclets (clang's, MSVC's nested handling) store their own esp in the saved-esp slot; like
              * MSVC's CallCatchBlock, put the one of the catch's context back before continuing there. A catch of
@@ -575,7 +577,6 @@ struct cxx_eh_fiber_state {
     int cdepth;
     CrtEhTls32 eh_tls;
     uintptr_t tmark_lo, tmark_hi;
-    unwind_mark *umark;
 };
 static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fiber_state *slot, bool used)
 {
@@ -589,7 +590,6 @@ static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fib
     std::swap(s->eh_tls, eh_tls);
     std::swap(s->tmark_lo, tmark_lo);
     std::swap(s->tmark_hi, tmark_hi);
-    std::swap(s->umark, umark);
     s->used = used;
     return slot;
 }
@@ -597,7 +597,7 @@ extern "C" void *tt_cxx_eh_fiber_swap(void *to)
 {
     auto *slot = (cxx_eh_fiber_state *)to;
     /* (cur_rec and cur_ctx are written anew at each question) */
-    const bool used = cdepth || umark || tmark_hi || eh_tls.processing_throw || eh_tls.se_translator;
+    const bool used = cdepth || tmark_hi || eh_tls.processing_throw || eh_tls.se_translator;
     if (__builtin_expect(used || (slot && slot->used), 0)) slot = cxx_eh_swap_used(slot, used);
     return slot;
 }
@@ -649,6 +649,7 @@ constexpr DWORD JMP_COOKIE = 0x56433230;   /* "VC20" */
 static WINAPI void tt___CxxLongjmpUnwind(const jump_buffer32 *buf)
 {
     if (!buf || buf->Cookie != JMP_COOKIE || !buf->Registration || !buf->UnwindData[0]) return;
+    catches_left(buf->Registration, (int)buf->TryLevel);   /* (bug, EMK-1: a jump out of a catch block into its own function left it to the next catch) */
     cxx_local_unwind((cxx_frame *)buf->Registration, (const cxx_function_descr *)buf->UnwindData[0], (int)buf->TryLevel);
 }
 static WINAPI void tt__seh_longjmp_unwind(const jump_buffer32 *buf)
