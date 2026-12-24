@@ -218,6 +218,13 @@ uint32_t tt_joy_winmm_id(unsigned id)
     refresh();
     return slots[id].unplugged ? 0 : slots[id].id;
 }
+int tt_joy_winmm_index(uint32_t joy_id)
+{
+    tt::ScopedLock l(lock);
+    refresh();
+    for (unsigned i = 0; i < MAX_JOY; i++) if (slots[i].id == joy_id) return (int)i;
+    return -1;
+}
 
 static WINAPI UINT tt_joyGetNumDevs(void) { return MAX_JOY; }
 static WINAPI UINT tt_joyGetDevCapsW(UINT_PTR id, JOYCAPSW *c, UINT size) { return caps_w(id, c, size); }

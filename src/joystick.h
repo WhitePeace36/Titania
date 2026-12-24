@@ -42,6 +42,8 @@ void tt_joy_listen(tt_joy_listener fn, void *ctx);
 void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n);
 /* the controller behind winmm joystick id `id` (joyGetPosEx numbering, also IDirectInputJoyConfig8's), 0 if none */
 uint32_t tt_joy_winmm_id(unsigned id);
+/* the other way round: the winmm joystick id of a controller, also while it is unplugged; -1 if it has none */
+int tt_joy_winmm_index(uint32_t joy_id);
 /* devenum.cpp: a hash of the controller's physical position, vendor and product (stable across replugs and runs) */
 uint32_t tt_joy_identity(const tt_joy_info *j);
 

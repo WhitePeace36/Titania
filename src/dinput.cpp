@@ -542,6 +542,7 @@ struct Device {
     DWORD ff_gain = 10000; bool autocenter = true; bool actuators = true; bool paused = false;
     std::vector<Effect *> effects;            /* not referenced: effects remove themselves */
     std::string place; int nth = 0;           /* JOY: joy_place(), and how many like it there were before this one (constant) */
+    DWORD number = 0;                         /* JOY: DIPROP_JOYSTICKID as last seen */
     DeviceT<WCHAR> *w = nullptr; DeviceT<char> *a = nullptr;
 
     ~Device() { pthread_mutex_destroy(&lock); }
@@ -1218,6 +1219,7 @@ public:
         tt_joy_info gp_info = {};
         bool want_user = false;                                 /* read under di_lock after dv->lock (strict lock order) */
         DWORD out_dw = 0;
+        uint32_t joy = 0;
         LONG out_min = 0, out_max = 0, out_center = 0;
         std::string out_str;
         bool has_str = false;
@@ -1236,7 +1238,7 @@ public:
                 else if (id == DIPROP_FFGAIN) out_dw = dv->ff_gain;
                 else if (id == DIPROP_AUTOCENTER) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else out_dw = dv->autocenter ? DIPROPAUTOCENTER_ON : DIPROPAUTOCENTER_OFF; }
                 else if (id == DIPROP_CALIBRATIONMODE) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = dv->raw_cal ? 1 : 0; }
-                else if (id == DIPROP_JOYSTICKID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = dv->d.joy_id - 1; }
+                else if (id == DIPROP_JOYSTICKID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { out_dw = dv->number; joy = dv->d.joy_id; } }
                 else if (id == DIPROP_VIDPID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = (DWORD)dv->d.info.vendor | ((DWORD)dv->d.info.product << 16); }
                 else if (id == DIPROP_FFLOAD) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else if (!(dv->is_acquired && (dv->coop & DISCL_EXCLUSIVE))) hr = DIERR_NOTEXCLUSIVEACQUIRED; else out_dw = 0; }
                 else if (id == DIPROP_GRANULARITY) {
@@ -1310,6 +1312,11 @@ public:
             }
         }
         pthread_mutex_unlock(&dv->lock);
+        if (has_dw && id == DIPROP_JOYSTICKID) {                /* joyGetPosEx's number, also after a replug (takes joystick locks) */
+            tt_joy_info ji;
+            int n = tt_joy_winmm_index(dv->find_joy(&ji) ? ji.id : joy);
+            if (n >= 0) { out_dw = (DWORD)n; pthread_mutex_lock(&dv->lock); dv->number = out_dw; pthread_mutex_unlock(&dv->lock); }
+        }
         if (has_dw) ((DIPROPDWORD_ *)h)->dwData = out_dw;
         if (has_range) { DIPROPRANGE_ *r = (DIPROPRANGE_ *)h; r->lMin = out_min; r->lMax = out_max; }
         if (has_cal) { DIPROPCAL_ *c = (DIPROPCAL_ *)h; c->lMin = out_min; c->lMax = out_max; c->lCenter = out_center; }
@@ -2067,6 +2074,7 @@ Device *make_device(const dev_desc &d, DWORD version)
     v->d = d;
     v->version = version;
     v->build_objects();
+    v->number = d.joy_id - 1;
     if (d.kind == JOY && !(v->place = joy_place(d.info)).empty()) {
         tt_joy_info js[16];
         int n = std::min(tt_joy_list(js, 16), 16);
