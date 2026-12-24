@@ -10423,3 +10423,9 @@ tests/list_faults.c                   ^test_lists_1440\b
 src/cli_text_exe.cpp                  ^test_lists_1440\b
 src/util/find_end.h                   ^test_lists_1440\b
 src/util/readdir.h                    ^test_lists_1440\b
+src/cmd_exe.cpp                       ^test_lists_1440\b
+src/cli_internal.h                    ^test_lists_1440\b
+src/share.cpp                         ^test_lists_1440\b
+src/msi_rollback.cpp                  ^test_lists_1440\b
+src/util/dir_rm.h                     ^test_lists_1440\b
+src/messages.inc                      ^test_lists_1440\b

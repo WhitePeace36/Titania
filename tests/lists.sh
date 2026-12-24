@@ -5,7 +5,7 @@ B=$1; shift
 T=$B/../titania X=$B/test_lists_1440.exe
 C=$TITANIA_PREFIX/drive_c/ttl-$$ O=$(mktemp -d /dev/shm/ttl-XXXXXX) || exit 1
 D=$(mktemp -d /tmp/ttl-XXXXXX) || exit 1
-clean() { chmod -R u+rwx "$C" "$D" "$O" 2>/dev/null; rm -rf "$C" "$D" "$O"; }
+clean() { rm -f "$TITANIA_PREFIX/dosdevices/q:"; chmod -R u+rwx "$C" "$D" "$O" 2>/dev/null; rm -rf "$C" "$D" "$O"; }
 trap clean EXIT
 t() { LD_PRELOAD=$B/list_faults.so "$T" "$X" "$@" || fail=1; }
 win() { printf 'Z:%s' "$1" | tr / '\\'; }
@@ -32,6 +32,25 @@ print(sorted((n, os.getxattr(f, n)) for n in os.listxattr(f)))' "$@"; }
         before=$(attrs "$d/book.pbk" set) || fail=1
         t pbk "$w" two
         grep -q two "$d/book.pbk" && [ ${#before} -gt 4096 ] && [ "$(attrs "$d/book.pbk")" = "$before" ] || { echo "FAIL: the phonebook lost its attributes"; fail=1; };;
+    cmd)
+        for f in b_copy b_move b_ren b_del b_rd; do mkdir "$d/$f"; for x in tt_breaks x1 x2 x3; do : >"$d/$f/$x"; done; done
+        t cmd "$w";;
+    cmdfull)
+        printf first >"$d/tt_full_first"; printf abc >"$d/tt_unreadable"
+        t cmdfull "$w" "$(win "$O")"
+        [ "$(cat "$d/tt_full_first")" = first ] || { echo "FAIL: copy a+b a on a full disk lost a"; fail=1; };;
+    walks)
+        mkdir -p "$d/tt_first_held" "$d/sd" "$O/Trash/info" "$O/Trash/files/tt_eintr_gone" "$TITANIA_PREFIX/dosdevices"
+        for x in x1 x2 x3; do : >"$d/tt_first_held/$x"; : >"$d/sd/$x"; : >"$O/Trash/files/tt_eintr_gone/$x"; done
+        printf '[Trash Info]\nPath=%s\nDeletionDate=2026-01-02T03:04:05\n' "$TITANIA_PREFIX/drive_c/gone" >"$O/Trash/info/tt_eintr_gone.trashinfo"
+        ln -sfn "$O" "$TITANIA_PREFIX/dosdevices/q:"
+        TT_EINTR_IN=dosdevices XDG_DATA_HOME=$O t walks "$w"
+        [ ! -e "$O/Trash/files/tt_eintr_gone" ] || { echo "FAIL: left in the bin: $(ls "$O/Trash/files/tt_eintr_gone")"; fail=1; }
+        python3 -I -c 'import os, sys; left = [f for f in os.listdir(sys.argv[1]) if "user.wine.sd" in os.listxattr(sys.argv[1] + "/" + f)]; left and sys.exit("FAIL: descriptors stayed: %s" % left)' "$d/tt_eintr_sd" 2>&1 || fail=1;;
+    msi)
+        M=$TITANIA_PREFIX/drive_c/Config.Msi/ttSTALE1; mkdir -p "$M"; : >"$M/1"; : >"$M/2"   # (of an installation that died)
+        TT_EINTR_IN=Config.Msi t msi "$w"
+        [ ! -e "$M" ] || { echo "FAIL: left behind: $M"; rm -rf "$M"; fail=1; };;
     small)
         mkdir -p "$O/Trash/info" "$O/Trash/files"; : >"$O/Trash/info/tt_breaks"
         export XDG_DATA_HOME=$O; t small "$w";;
