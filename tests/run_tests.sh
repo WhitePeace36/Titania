@@ -1945,7 +1945,7 @@ wayland_tests() {  # compositor-label
         done
     else skip "d3d11clear (Titania's own DXVK)" "make deps"; fi
     if [ -f deps/vkd3d-proton/$vka/d3d12.dll ] && [ -f deps/dxvk/$dxa/dxgi.dll ]; then
-        for m in flip12 early12 comp12 shown12; do
+        for m in flip12 'early12 answered' comp12 shown12; do   # (early12 alone is red on KWin: P2W-2, not listed)
             run "test_present_unseen_1440 $m (Present for a window nobody sees: Direct3D 12, composition swapchains)" "PRESENT UNSEEN OK" ${NO_VK:+skip="PRESENT UNSEEN SKIP"} \
                 env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED DXVK_LOG_LEVEL=none TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_present_unseen_1440.exe $m
         done

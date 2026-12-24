@@ -12,6 +12,9 @@
  *       Present(0, 0): never paced, 17 to 109 ms for 60
  *   blt | comp | comp12
  *   flip | flip12 | early12   a minimized flip-model window of Direct3D 11 (GFX-20 in the list of bugs) or 12 (GFX-1)
+ *                   early12 is RED on KWin and therefore not in tests/run_tests.sh: the compositor's late answer to the first show
+ *                   ("activated") restores the window that was minimized directly after its creation (P2W-2)
+ *   early12 answered   the same, minimized when the compositor has answered the first show
  *   ... drained     for tests/no_fifo.c, a compositor without wp_fifo_v1: no present is under way when the window is minimized (one
  *                   that is stands still there, PRE-4), and it is not shown again (Weston lets no program do that: no frame callback)
  *   shown | shown12 a composition swapchain in a window that is minimized and restored: paced, and the window's own D3D12
@@ -71,11 +74,8 @@ int main(int argc, char **argv)
     WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"unseen";
     RegisterClassW(&wc);
     HWND w = CreateWindowExW(0, L"unseen", L"unseen", WS_OVERLAPPEDWINDOW | (comp ? 0 : WS_VISIBLE), 50, 50, 660, 400, NULL, NULL, wc.hInstance, NULL);
-    if (early) {
-        /* the compositor has answered the first show by then: its late "activated" restores a window that was minimized before it (P2W-2) */
-        for (double t0 = now(); now() - t0 < 200; Sleep(5)) pump();
-        ShowWindow(w, SW_MINIMIZE);
-    }
+    if (argc > 2 && !strcmp(argv[2], "answered")) for (double t0 = now(); now() - t0 < 200; Sleep(5)) pump();
+    if (early) ShowWindow(w, SW_MINIMIZE);
     pump();
 
     IDXGIFactory2 *fac = NULL; IDXGIAdapter1 *ad = NULL; IUnknown *on = NULL;

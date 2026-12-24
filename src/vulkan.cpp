@@ -4518,6 +4518,7 @@ static __attribute__((noinline, cold)) bool wsi_unseen_extent(VkPhysicalDevice p
     {
         tt::ScopedLock l(wsi_lock);
         wsi_chain *c = wsi_owner(s, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        if (c && !c->d3d) return false;   /* its device cannot give images back: its frames do not end here */
         if (c && c->w && c->h) { *cw = c->w; *ch = c->h; return true; }
     }
     RECT ins = {}, r = w->has_normal_rect ? w->normal_rect : w->rect;   /* no swapchain yet: the size it is restored to */
@@ -6531,11 +6532,7 @@ static VkResult wsi_local_wait_present(VkDevice dev, VkSwapchainKHR s, uint64_t 
     };
     if (wi) { timeout = wi->timeout; id = wi->presentId; }
     HWND hwnd = wsi_swapchain_hwnd(s, dev);
-    if (!hwnd) return call(timeout);
-    if (timeout == 0) {
-        VkResult r = call(0);
-        return r == VK_TIMEOUT && wsi_unseen_done(s, dev, id) ? VK_SUCCESS : r;
-    }
+    if (!hwnd || timeout == 0) return call(timeout);
     auto check_win = [&]() -> int {   /* 0 mapped, 1 unmapped or the frame has ended here, -1 destroyed */
         if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return -1;
         tt_window *w = tt_window_get(hwnd);
