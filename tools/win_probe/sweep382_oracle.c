@@ -1,0 +1,33 @@
+/*
+ * sweep382_oracle.c - suite "q1440sock7": what sweep373 left open about ProcessSocketNotifications.
+ *   kind   which sockets, ports and layouts a registration accepts (x86 refused all of sweep373), one trigger flag alone     life   closing, removing, connecting while a thread waits
+ */
+#define main main366
+#include "sweep366_oracle.c"
+#undef main
+#include <stddef.h>
+static void put_reg(Reg *r, SOCKET s, int f, int op, int tr) { memset(r, 0, sizeof *r); r->s = s; r->key = (void *)0x1440; r->filter = (UINT16)f; r->op = (UINT8)op; r->trigger = (UINT8)tr; r->result = 0x77; }
+static void grp_kind(int arg)
+{
+    static const char *const n[] = { "tcp.blocking", "tcp.nonblocking", "tcp.WSASocket_overlapped", "tcp.WSASocket_not_overlapped", "tcp.not_connected", "tcp.listening", "tcp.IPv6_not_connected", "udp.bound", "tcp.port_has_the_socket", "tcp.port_with_1_thread", "tcp.oneshot_only", "tcp.edge_only", "tcp.level_oneshot", "tcp.edge_oneshot", "tcp.edge_persistent", "tcp.two_registrations", "layout.key_of_8_bytes", "layout.socket_and_key_of_8_bytes", "layout.result_first" }; int i; (void)arg; start_(); psn = (void *)GET(GetModuleHandleW(L"ws2_32.dll"), "ProcessSocketNotifications");
+    for (i = 0; i < 19; i++) if (CASE("%s", n[i])) {
+        SOCKET s[2]; HANDLE p; Reg r[2]; OVERLAPPED_ENTRY e[8]; UINT32 c = 0; DWORD x; struct sockaddr_in a; int tr = i == 10 ? 1 : i == 11 ? 8 : i == 12 ? 5 : i == 13 ? 9 : i == 14 ? 10 : 6; BYTE raw[64]; if (!psn) { SKIPROW("no function"); continue; }
+        pair(s); send(s[1], "0123456789", 10, 0); Sleep(20); if (i == 1) nonblock(s[0]); if (i > 1 && i < 8 && i != 5) { closesocket(s[0]); s[0] = i == 2 ? WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED) : i == 3 ? WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, 0) : socket(i == 6 ? AF_INET6 : AF_INET, i == 7 ? SOCK_DGRAM : SOCK_STREAM, 0); }
+        if (i == 7) { memset(&a, 0, sizeof a); a.sin_family = AF_INET; bind(s[0], SA(&a), sizeof a); } if (i == 5) { closesocket(s[0]); s[0] = listener(&a); } p = i == 8 ? CreateIoCompletionPort((HANDLE)s[0], NULL, 5, 0) : CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, i == 9 ? 1 : 0);
+        put_reg(&r[0], s[0], 3, 1, tr); put_reg(&r[1], s[1], 3, 1, tr); o_[0] = 0;
+        if (i < 16) { x = psn(p, i == 15 ? 2 : 1, r, 0, 0, NULL, NULL); SAY("%lu, registrationResult %lu", x, r[0].result); if (i == 15) SAY(" %lu", r[1].result); }
+        else { ULONGLONG v = s[0], k = 0x1440; DWORD o; memset(raw, 0, sizeof raw); if (i == 16) { memcpy(raw, &s[0], sizeof(SOCKET)); memcpy(raw + 8, &k, 8); o = 16; } else if (i == 17) { memcpy(raw, &v, 8); memcpy(raw + 8, &k, 8); o = 16; } else { memcpy(raw + 8, &s[0], sizeof(SOCKET)); memcpy(raw + 8 + sizeof(SOCKET), &k, sizeof(SOCKET)); o = 0; } raw[o] = 3; raw[o + 2] = 1; raw[o + 3] = 6; memset(raw + o + 4, 0x77, 4); x = psn(p, 1, (Reg *)raw, 0, 0, NULL, NULL); memcpy(&o, raw + o + 4, 4); SAY("%lu, registrationResult %lu", x, o); }
+        memset(e, 0, sizeof e); x = psn(p, 0, NULL, 40, 8, e, &c); SAY("; then dequeue %lu,%u{%lX key %lX}", x, c, e[0].dwNumberOfBytesTransferred, (unsigned long)e[0].lpCompletionKey); if (!i) SAY("; size %u, filter at %u, result at %u", (unsigned)sizeof(Reg), (unsigned)offsetof(Reg, filter), (unsigned)offsetof(Reg, result)); put_row(); closesocket(s[0]); closesocket(s[1]); CloseHandle(p); }
+}
+static char wt[200]; static HANDLE wp_; static volatile LONG wt_at; static DWORD wt_ms = 700;
+static DWORD WINAPI waits(void *x) { OVERLAPPED_ENTRY e[8]; UINT32 c = 0; DWORD t = GetTickCount(), r; (void)x; wt_at = 1; memset(e, 0, sizeof e); r = psn(wp_, 0, NULL, wt_ms, 8, e, &c); t = GetTickCount() - t; snprintf(wt, sizeof wt, "%lu,%u{%lX key %lX} %s", r, c, e[0].dwNumberOfBytesTransferred, (unsigned long)e[0].lpCompletionKey, t > wt_ms - 150 ? "after the whole time" : "at once"); return 0; }
+static void grp_life(int arg)
+{
+    static const char *const w[] = { "closesocket", "REMOVE", "DISABLE", "peer_closes", "peer_resets", "shutdown_of_the_peer", "own_shutdown", "a_byte", "two_bytes_one_after_the_other_unread" }, *const fn[] = { "hangup", "in", "in_out_hangup" }; static const int f[] = { 4, 1, 7 }; int i, k, t; (void)arg; start_(); psn = (void *)GET(GetModuleHandleW(L"ws2_32.dll"), "ProcessSocketNotifications");
+    for (t = 0; t < 2; t++) for (k = 0; k < 3; k++) for (i = 0; i < 9; i++) if (CASE("%s.%s.%s", t ? "level_oneshot" : "edge_persistent", fn[k], w[i])) { SOCKET s[2]; Reg r; HANDLE h; struct linger l = { 1, 0 }; if (!psn) { SKIPROW("no function"); continue; } pair(s); wp_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0); put_reg(&r, s[0], f[k], 1, t ? 5 : 10); o_[0] = 0; { DWORD x = psn(wp_, 1, &r, 0, 0, NULL, NULL); SAY("register %lu/%lu;", x, r.result); } deq("before", wp_, NULL, 8); if (i == 8) { send(s[1], "a", 1, 0); Sleep(20); deq("first_byte", wp_, NULL, 8); }
+        wt_at = 0; h = CreateThread(NULL, 0, waits, NULL, 0, NULL); while (!wt_at) Sleep(1); Sleep(60); switch (i) { case 0: closesocket(s[0]); break; case 1: case 2: put_reg(&r, s[0], 0, i == 1 ? 4 : 2, 0); SAY(" call %lu", psn(wp_, 1, &r, 0, 0, NULL, NULL)); SAY("/%lu", r.result); break; case 3: closesocket(s[1]); break; case 4: setsockopt(s[1], SOL_SOCKET, SO_LINGER, (char *)&l, sizeof l); closesocket(s[1]); break; case 5: shutdown(s[1], 1); break; case 6: shutdown(s[0], 2); break; default: send(s[1], "b", 1, 0); }
+        WaitForSingleObject(h, 4000); CloseHandle(h); SAY(" the waiting thread: %s;", wt); deq("then", wp_, NULL, 8); put_row(); closesocket(s[0]); closesocket(s[1]); CloseHandle(wp_); }
+    for (k = 0; k < 3; k++) if (CASE("connect.%s", k == 0 ? "refused" : k == 1 ? "accepted" : "never_started")) { struct sockaddr_in a; SOCKET s = socket(AF_INET, SOCK_STREAM, 0), l = listener(&a); Reg r; HANDLE h; int c = 0; if (!psn) { SKIPROW("no function"); continue; } nonblock(s); wt_ms = 2600; if (k == 0) closesocket(l); wp_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0); put_reg(&r, s, 6, 1, 5); o_[0] = 0; { DWORD x = psn(wp_, 1, &r, 0, 0, NULL, NULL); SAY("register %lu/%lu;", x, r.result); } deq("before", wp_, NULL, 8); if (k < 2) c = connect(s, SA(&a), sizeof a); SAY(" connect=%d", c); wt_at = 0; h = CreateThread(NULL, 0, waits, NULL, 0, NULL); WaitForSingleObject(h, 4000); CloseHandle(h); SAY(" 2.6 s: %s;", wt); h = CreateThread(NULL, 0, waits, NULL, 0, NULL); WaitForSingleObject(h, 4000); CloseHandle(h); SAY(" next 2.6 s: %s;", wt); put_row(); closesocket(s); if (k) closesocket(l); CloseHandle(wp_); }
+}
+static const Group groups2[] = { { "kind", grp_kind, 0, 0, 14000 }, { "life", grp_life, 0, 0, 70000 } };
+int main(int argc, char **argv) { (void)main366; return frame_main(argc, argv, groups2, 2, "q1440sock7"); }
