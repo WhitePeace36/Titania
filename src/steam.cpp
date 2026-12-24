@@ -552,6 +552,8 @@ int tt_steam_launcher_main(int argc, char **argv)
     steam_startup si = {};
     si.cb = sizeof si;
     steam_procinfo pi = {};
+    extern bool tt_log_game_end;   /* spawn.cpp */
+    tt_log_game_end = true;
     if (!cpw(app_w, cmd_w, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         DWORD err = gle ? gle() : 2;
         tt_log("steam: CreateProcessW(%s) failed: error %u\n", exe_win.c_str(), (unsigned)err);
@@ -580,12 +582,19 @@ int tt_steam_launcher_main(int argc, char **argv)
     TT_TRACE("steam: launcher child pid=%u exited code=0x%x; waiting for descendants\n", (unsigned)pi.pid, (unsigned)code);
 
     signal(SIGCHLD, SIG_DFL);   /* ignored (as whoever started us may leave it), waitpid sleeps until the last child ends, a host too */
-    int wst = 0;
     unsigned reaped = 0;
     for (bool until_exit = false;;) {
-        pid_t w = waitpid(-1, &wst, until_exit ? 0 : WNOHANG);
+        siginfo_t end = {};
+        const int w = waitid(P_ALL, 0, &end, WEXITED | WNOWAIT | (until_exit ? 0 : WNOHANG));
         until_exit = false;
-        if (w > 0) { reaped++; continue; }
+        if (!w && end.si_pid > 0) {   /* still a zombie: its session is known. The game of a launcher that ended first; not a service host */
+            if (getsid(end.si_pid) == end.si_pid) {}
+            else if (end.si_code == CLD_EXITED) tt_log("steam: a program it left behind (pid %d) ended: the lowest byte of its exit code is %#x\n", (int)end.si_pid, (unsigned)end.si_status & 0xFF);
+            else tt_log("steam: a program it left behind (pid %d) ended: killed by signal %d (%s)\n", (int)end.si_pid, end.si_status, strsignal(end.si_status));
+            waitpid(end.si_pid, NULL, 0);
+            reaped++;
+            continue;
+        }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 || only_service_hosts_left(&until_exit)) break;
         if (!until_exit) usleep(100000);

@@ -1332,6 +1332,15 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si)
     default: return 1;
     }
 }
+/* in steam.exe (steam.cpp), whose one child is the game: how it ended, once, in the log of every game, where TITANIA_DEBUG is off */
+bool tt_log_game_end;
+static __attribute__((noinline, cold)) void log_game_end(const tt_object *o, DWORD code, int sig)
+{
+    char how[64];
+    if (sig) snprintf(how, sizeof how, "killed by signal %d (%s)", sig, strsignal(sig));
+    else strcpy(how, code >= 0xC0000000u ? "an error status: it crashed" : "it quit by itself");
+    tt_log("steam: the game (pid %d) ended: exit code %#x, %s\n", (int)o->u.process.pid, code, how);
+}
 static void jobs_process_exited(tt_object *o, DWORD code);
 /* ---- the primary thread of a child (a thread object without a tt_thread). It has ended when the child says so
  * through the shared page and its end pipe, or when the process ends (the pipe's other end closes): then its exit
@@ -1499,6 +1508,7 @@ static void process_finish(tt_object *o, bool from_monitor)
     if (have && si.si_code != CLD_EXITED)   /* waitid: si_status is WTERMSIG, CLD_DUMPED is WCOREDUMP */
         TT_TRACE("child %d ended: exit code %#x (signal %d, core dumped %d)\n", (int)o->u.process.pid, code, si.si_status, (int)(si.si_code == CLD_DUMPED));
     else TT_TRACE("child %d ended: exit code %#x\n", (int)o->u.process.pid, code);
+    if (tt_log_game_end) log_game_end(o, code, have && si.si_code != CLD_EXITED ? si.si_status : 0);
     jobs_process_exited(o, code);
     tt_obj_lock(o);
     __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
