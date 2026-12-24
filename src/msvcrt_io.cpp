@@ -644,7 +644,7 @@ int64_t lseek_locked(ioinfo *i, int64_t off, int whence)
         DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e);
         return -1;
     }
-    i->wxflag &= ~(WX_ATEOF | WX_READNL);
+    i->wxflag &= ~WX_ATEOF;   /* (bug: WX_READNL too, which ftell asks for after a query of the position) */
     return np;
 }
 }
@@ -677,10 +677,10 @@ static CDECL int tt__eof(int fd)
     IoLock l(fd);
     ioinfo *i = l.i;
     if (fd_closed(i)) return fail_fd(fd);
-    if (i->wxflag & WX_ATEOF) return 1;
     int64_t cur, end;
     if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &cur, (DWORD)1)) return fail(EBADF_);
     if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &end, (DWORD)2)) return fail(EBADF_);
+    i->wxflag &= ~WX_ATEOF;   /* as every seek: only the position counts, also after a Ctrl-Z (Win11 26100, sweep344 grow.*._read) */
     if (cur == end) return 1;
     KCALL(SetFilePointerEx, i->handle, cur, (int64_t *)nullptr, (DWORD)0);
     return 0;
@@ -702,10 +702,10 @@ static CDECL int tt__setmode(int fd, int mode)
 
 /* ------------------------------------------------------------------ _read */
 namespace {
-int read_fail(ioinfo *i)
+int read_fail(void)
 {
     DWORD e = GetLastError_p()();
-    if (e == 109 /* ERROR_BROKEN_PIPE */) { i->wxflag |= WX_ATEOF; return 0; }
+    if (e == 109 /* ERROR_BROKEN_PIPE */) return 0;
     set_errno_dos(e);
     if (e == 5 /* ERROR_ACCESS_DENIED: not opened for reading */) errno = EBADF_;
     return -1;
@@ -772,9 +772,9 @@ int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
     int64_t moved = 0;   /* how far this read moves the file pointer */
     for (int k = 0; k < 3 && i->lookahead[k] != '\n'; k++) { b[pos++] = i->lookahead[k]; i->lookahead[k] = '\n'; }
     if (!rf(h, b + pos, size - pos, &got)) {
-        if (!pos) return read_fail(i);
+        if (!pos) return read_fail();
         got = 0;
-    } else if (!pos && !got) { i->wxflag |= WX_ATEOF; return 0; }
+    } else if (!pos && !got) return 0;
     pos += got;
     moved = got;
     if (b[0] == '\n') i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
@@ -830,9 +830,9 @@ int read_i(ioinfo *i, void *vbuf, unsigned count)
         DWORD more;
         if (count > (unsigned)(1 + u16) && rf(i->handle, buf + 1 + u16, count - 1 - u16, &more)) n = more + 1 + u16;
         else n = 1 + u16;
-    } else if (!rf(i->handle, buf, count, &n)) return read_fail(i);
+    } else if (!rf(i->handle, buf, count, &n)) return read_fail();
     if (u16 && (n & 1)) n--;   /* msvcrt drops an odd trailing byte */
-    if (!n) { i->wxflag |= WX_ATEOF; return 0; }
+    if (!n) return 0;   /* WX_ATEOF is for Ctrl-Z only: the file may grow (bug: a program that follows a log read nothing more) */
     if (!(i->wxflag & WX_TEXT)) return (int)n;
     auto is = [&](DWORD p, char c) { return buf[p] == c && (!u16 || buf[p + 1] == 0); };
     if (is(0, '\n')) i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
@@ -1569,7 +1569,7 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
     if (!fp || !p) { fail_pmt(EINVAL_); return 0; }
     if (n > SIZE_MAX / size) { fail_pmt(EINVAL_); return 0; }
     FView f(fp);
-    size_t left = size * n, got = 0, pread = 0;
+    size_t left = size * n, got = 0;
     char *d = (char *)p;
     if (f.cnt() > 0) {
         size_t k = left > (size_t)f.cnt() ? (size_t)f.cnt() : left;
@@ -1587,19 +1587,14 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
         if (!f.cnt() && left < (size_t)f.bufsiz() && (f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) {
             r = tt__read(f.file(), f.base(), (unsigned)f.bufsiz());
             f.ptr() = f.base();
-            if (r != -1) { f.cnt() = r; if ((size_t)r > left) r = (int)left; }
-            /* the buffer reached the end but this read did not: not at EOF yet */
-            if (r > 0 && r < f.cnt()) { fdinfo(f)->wxflag &= ~WX_ATEOF; f.flag() &= ~f.fl_eof(); }
-            if (r > 0) { memcpy(d, f.ptr(), (size_t)r); f.cnt() -= r; f.ptr() += r; }
+            if (r > 0) { f.cnt() = r; if ((size_t)r > left) r = (int)left; memcpy(d, f.ptr(), (size_t)r); f.cnt() -= r; f.ptr() += r; }
         } else if (left > INT_MAX) r = tt__read(f.file(), d, INT_MAX);
         else if (left < (size_t)bs) r = tt__read(f.file(), d, (unsigned)left);
         else r = tt__read(f.file(), d, (unsigned)(left - left % (size_t)bs));
-        if (r > 0) { pread += (size_t)r; left -= (size_t)r; d += r; }
-        if (fdinfo(f)->wxflag & WX_ATEOF) f.flag() |= f.fl_eof();
-        else if (r == -1) { f.flag() |= f.fl_err(); pread = 0; left = 0; }
-        if (r < 1) break;
+        /* what came before an error counts, and a stream that met its end reads on (Win11 26100, sweep344 grow.*.fread) */
+        if (r < 1) { f.flag() |= r ? f.fl_err() : f.fl_eof(); break; }
+        got += (size_t)r; left -= (size_t)r; d += r;
     }
-    got += pread;
     return got / size;
 }
 static CDECL int tt__ungetc_nolock(int c, void *fp)
