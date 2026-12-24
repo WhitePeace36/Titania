@@ -285,20 +285,25 @@ static constexpr struct { const char *name; const char *group; } builtins[] = {
     { "windows.gaming.ui.gamebar", "windows.gaming.ui.gamebar" },
 };
 
-/* where a name stands in builtins[] (its first place), -1: nowhere. Sorted by the compiler: also asked in a fault handler */
+/* where a name stands in builtins[] (its first place), -1: nowhere. A table by hash (place + 1), made by the compiler: every
+ * LoadLibrary asks, also one of a loaded DLL, and a fault handler too */
 static int builtin_at(const char *lname)
 {
-    static constexpr auto order = [] {
-        std::array<uint16_t, std::size(builtins)> r{};
-        for (size_t i = 0; i < r.size(); i++) r[i] = (uint16_t)i;
-        std::sort(r.begin(), r.end(), [](uint16_t a, uint16_t b) {
-            const std::string_view x(builtins[a].name), y(builtins[b].name);
-            return x != y ? x < y : a < b;
-        });
+    static constexpr size_t size = 2048;   /* a power of 2 */
+    static constexpr auto hash = [](const char *n) { uint32_t h = 0; while (*n) h = (h ^ (uint8_t)*n++) * TT_FNV1A_32_PRIME; return (h ^ h >> 16) % size; };
+    static constexpr auto table = [] {
+        static_assert(std::size(builtins) < size * 3 / 4);
+        std::array<uint16_t, size> r{};
+        for (size_t i = 0; i < std::size(builtins); i++) {
+            size_t k = hash(builtins[i].name);
+            while (r[k]) k = (k + 1) % size;
+            r[k] = (uint16_t)(i + 1);
+        }
         return r;
     }();
-    auto i = std::lower_bound(order.begin(), order.end(), lname, [](uint16_t a, const char *n) { return strcmp(builtins[a].name, n) < 0; });
-    return i != order.end() && !strcmp(builtins[*i].name, lname) ? *i : -1;
+    for (size_t k = hash(lname); table[k]; k = (k + 1) % size)
+        if (!strcmp(builtins[table[k] - 1].name, lname)) return table[k] - 1;
+    return -1;
 }
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */
 bool tt_loader::is_builtin_only(const char *lname)
@@ -308,7 +313,8 @@ bool tt_loader::is_builtin_only(const char *lname)
 
 bool tt_loader::is_apiset_name(const char *lname)
 {
-    return lname && (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11) ||
+    return lname && (*lname == 'a' || *lname == 'e') &&   /* (most names end here, without the six comparisons) */
+                    (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11) ||
                      !strncmp(lname, "api-ms-onecore-", 15) || !strncmp(lname, "ext-ms-onecore-", 15) ||
                      !strncmp(lname, "api-ms-onecoreuap-", 18) || !strncmp(lname, "ext-ms-net-", 11));
 }
