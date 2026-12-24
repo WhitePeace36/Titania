@@ -121,6 +121,13 @@ static int target(const char *how)
         SetEvent(all);
         ExitProcess(CODE);
     }
+    if (!strcmp(how, "frozen")) {   /* ... while a thread has frozen the process for its event, which is not out yet */
+        LONG_PTR (WINAPI *hook)(int, ULONG_PTR, const char *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaDebugTest");
+        if (hook(10, 60, NULL) != 1) ExitProcess(1);
+        CloseHandle(CreateThread(NULL, 0, ends, GetCurrentProcess(), 0, NULL));
+        Sleep(20);
+        ExitProcess(CODE);
+    }
     if (!strcmp(how, "load")) {
         LONG (WINAPI *notify)(ULONG, void *, void *, void **) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrRegisterDllNotification");
         void *cookie;
@@ -355,8 +362,8 @@ static void test_hung(const char *how)
 }
 static void test_exit(void)
 {
-    for (int i = 0; i < 15 && !fails; i++) {
-        HANDLE h = start("target", "ends", DEBUG_ONLY_THIS_PROCESS, NULL);
+    for (int i = 0; i < 16 && !fails; i++) {
+        HANDLE h = start("target", i ? "ends" : "frozen", DEBUG_ONLY_THIS_PROCESS, NULL);
         CHECK(h);
         memset(&ev, 0, sizeof ev);
         events(2500, 2500, NULL);

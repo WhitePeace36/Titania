@@ -77,6 +77,8 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <time.h>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
+extern void tt_freeze_for_event(void);
+extern unsigned tt_freeze_pause;
 
 #ifndef __x86_64__
 extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
@@ -756,12 +758,13 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
             __atomic_store_n(&self->dbg_ctx, ctx, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&state_lock);
         }
-        tt_freeze_others(); w.frozen = w.locked = true;
+        tt_freeze_for_event(); w.frozen = w.locked = true;   /* (not ended or stopped before the event is out) */
         __atomic_store_n(&ev_current, &w, __ATOMIC_RELEASE);
         __atomic_add_fetch(&ev_serial, 1, __ATOMIC_ACQ_REL);
         unsigned alarm_left = alarm(0);   /* (ExitProcess's watchdog: the debugger's time is not the shutdown's) */
         bool sent = send_rec(fd, *m, img_fd);
         if (!sent && !complete(&w, none)) sent = true;   /* (a detach meanwhile ended it: its status) */
+        tt_nosuspend_leave();
         if (sent) while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
         if (sent && delivered) *delivered = true;
         if (alarm_left) alarm(alarm_left);
@@ -3183,7 +3186,8 @@ void tt_dr_restore(const CONTEXT *c)
  * there, 3 the port thread stops reading for a ms, 4 an exception (code a) claiming 0xFFFFFFFF parameters; 5 Dr0 = a, set
  * between an event's capture and its turn (another thread's event): is it still there after the event?, 6 the Dr7 that a set of 0
  * leaves when the thread goes on meanwhile (tt_dr_ran); 7 as 5 for an exception (code 80000003) that shows its debug registers,
- * 8 the program's string with Dr0 = a set from outside right after its (first) event (late_set), 9 detach_hold */
+ * 8 the program's string with Dr0 = a set from outside right after its (first) event (late_set), 9 detach_hold,
+ * 10 tt_freeze_pause = a */
 static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -3249,6 +3253,7 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
         return d.Dr0 == a && (d.Dr7 & 1);
     }
     case 9: detach_hold = true; return 1;
+    case 10: __atomic_store_n(&tt_freeze_pause, (unsigned)a, __ATOMIC_RELAXED); return 1;
     case 8: {
         alignas(16) CONTEXT d;
         late_dr0 = a;

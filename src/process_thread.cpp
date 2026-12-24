@@ -1273,7 +1273,10 @@ void tt_terminate_other_threads(UINT code)
  * the freeze was a SuspendThread of each thread: a debugger's SuspendThread during the event returned 1, and its
  * ResumeThread let the thread run while the process was frozen. One freeze at a time (the debug event lock). */
 static int dbg_freeze;   /* the process is frozen (suspend_lock) */
-void tt_freeze_others(void)
+unsigned tt_freeze_pause;   /* test hook (debugapi.cpp, TitaniaDebugTest 10): ms before and after a freeze for an event */
+/* event: the caller sends a debug event now; it is in a no-suspend region when it comes back and leaves it once the event is out. (Bug:
+ * ExitProcess ended the thread in between: nobody ended the freeze, which had caught the exiting thread too, and the process hung) */
+static void freeze_others(bool event)
 {
     tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
     struct pending_stop { tt_thread *t; uint32_t gen; };
@@ -1281,6 +1284,9 @@ void tt_freeze_others(void)
     pending_stop *stops = stack_stops;
     size_t cap = 64, k = 0;
     pthread_mutex_lock(&suspend_lock);
+    if (event) tt_nosuspend_enter();
+    const unsigned pause = event ? __atomic_load_n(&tt_freeze_pause, __ATOMIC_RELAXED) * 1000 : 0;
+    if (__builtin_expect(pause != 0, 0)) usleep(pause);
     uint64_t signalled;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1309,7 +1315,10 @@ void tt_freeze_others(void)
     }
     if (stops != stack_stops) free(stops);
     pthread_mutex_unlock(&suspend_lock);
+    if (__builtin_expect(pause != 0, 0)) usleep(pause);
 }
+void tt_freeze_others(void) { freeze_others(false); }
+void tt_freeze_for_event(void) { freeze_others(true); }
 void tt_unfreeze(void)
 {
     pthread_mutex_lock(&suspend_lock);
