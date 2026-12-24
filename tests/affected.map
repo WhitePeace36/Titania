@@ -8903,7 +8903,8 @@ src/file_lock.cpp              ^test_ports_1440_order\b
 src/xusb.cpp                   ^test_ports_1440_order\b
 tests/test_ports_1440.c        ^test_ports_1440
 src/iocp.cpp                   ^test_port_end_1440
-src/sync.cpp                   ^test_port_end_1440_(wait|packet)
+src/sync.cpp                   ^test_port_end_1440_(wait|raw|packet)
+src/process_suspend.cpp        ^test_port_end_1440_(wait|raw)\b
 src/ntdll_alpc_ext.cpp         ^test_port_end_1440_alpc\b
 src/ntdll_syscalls_ext.cpp     ^test_port_end_1440_alpc\b
 src/ntdll_alpc_internal.h      ^test_port_end_1440_alpc\b

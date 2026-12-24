@@ -619,7 +619,8 @@ static void test_alpc_iocp_access(HMODULE ntdll)
               "DuplicateHandle(IOCP RO) failed (%lu)", GetLastError());
         if (iocp_ro) {
             ALPC_ASSOC_CP_ acp = { (PVOID)(ULONG_PTR)0x1234, iocp_ro };
-            /* Win11 26100 (x64, own-tests/classified.tsv 21134, 21135): class 1 is not the association */
+            /* Win11 26100 (x64, 16 bytes, an unconnected connection port, own-tests/classified.tsv 21134, 21135): class 1 is not the
+             * association. Not recorded: x86 (8 bytes), and the answers of class 2 */
             NTSTATUS s0 = fnSet(port, 1 /* AlpcPortInformation */, &acp, sizeof acp);
             CHECK(s0 == (NTSTATUS)0xC0000004, "NtAlpcSetInformation(class 1, 16 bytes) st=%#lx want=0xC0000004", (unsigned long)s0);
             NTSTATUS s1 = fnSet(port, 2 /* AlpcAssociateCompletionPortInformation */, &acp, sizeof acp);

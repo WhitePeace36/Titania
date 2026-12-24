@@ -542,12 +542,14 @@ void tt_iocp_wait_cancel(void *block, void **outer)
     waiter *w = (waiter *)block;
     port *p = w->p;
     *outer = w->outer;
+    tt_nosuspend_enter();   /* (off the list and posted again, or neither) */
     port_lock(p);
     const uint32_t st = w->state;
     if (st == W_WAITING) unlink_waiter(p, w);
     w->state = W_GONE;
     port_unlock(p);
     if (st == W_PACKET) iocp_post_wcp_ms<false, true>(p->obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
+    tt_nosuspend_leave();
 }
 
 bool tt_iocp_post_wcp(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag)
@@ -716,13 +718,13 @@ void tt_iocp_last_close(tt_object *o)
         n = 0;
         if (!more) break;
     }
-    tt_nosuspend_leave();
     /* Threads waiting on the port object itself (WaitForSingleObject) return too: Windows signals a port whose
      * last handle is closed (bug: they slept for good, a worker that waits on its port never saw the shutdown). */
     tt_obj_lock(o);
     __atomic_or_fetch(&o->u.iocp.queued, PORT_CLOSED_BIT, __ATOMIC_RELEASE);
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
+    tt_nosuspend_leave();
 }
 
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)

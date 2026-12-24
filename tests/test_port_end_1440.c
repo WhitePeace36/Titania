@@ -4,11 +4,14 @@
  *  wait     a thread that waits in a port is ended: the next packet goes to the next waiting thread or into the queue, a packet
  *           the ended thread had been handed and had not taken goes back to the head of the queue (IOJ-2; bug: they went into
  *           the ended thread's stack). The same after ExitThread and SwitchToFiber in an APC, and after SetThreadContext.
+ *  raw      (x64) a thread that waits by a "syscall" of its own is moved by SetThreadContext, waits again and ends (PTR2-2; bug: the
+ *           wait it was taken out of stayed listed, the new one lay in its place and the end of the thread never came).
  *  packet   a thread is ended while it associates a wait completion packet with an object that is signalled: the packet can be
  *           cancelled and associated again (IOJ-12; bug: both calls never came back). A thread ended while its post wakes who
- *           waits for the port object: that one wakes up (bug: it slept on).
+ *           waits for the port object: that one wakes up (bug: it slept on). The same for the last CloseHandle (PTR2-1).
  *  alpc     a message for an ALPC port that is associated with a completion port posts a packet with the key (IOJ-13; bug: never)
- *           Class 1 of NtAlpcSetInformation is not the association (IOJ-15; Win11 26100: own-tests/classified.tsv 21134, 21135).
+ *           Class 1 of NtAlpcSetInformation is not the association (IOJ-15). Recorded on Win11 26100 (own-tests/classified.tsv 21134,
+ *           21135): only class 1 with 16 bytes on an unconnected connection port, x64. Not recorded: x86, and every answer of class 2.
  *  stop     TITANIA_TEST_IO_PAUSE place 12 (src/iocp.cpp): a thread is ended between handing a packet to a waiting thread and
  *           waking it: that one gets its packet all the same (PORTR-6; bug: it slept on). The same for the last CloseHandle.
  */
@@ -176,6 +179,53 @@ static void test_context(void)
         CloseHandle(a.t); CloseHandle(landed_event);
     }
 }
+#ifdef _WIN64
+/* system calls of the program's own (the numbers of 26100) */
+LONG raw_remove(HANDLE, ULONG_PTR *, void **, IO_STATUS_BLOCK *, LARGE_INTEGER *);
+LONG raw_wait(HANDLE, BOOLEAN, LARGE_INTEGER *);
+__asm__(".text\nraw_remove:\n movq %rcx, %r10\n movl $9, %eax\n syscall\n ret\n"
+        "raw_wait:\n movq %rcx, %r10\n movl $4, %eax\n syscall\n ret\n");
+static HANDLE never;
+static LONG again;
+static LONG raw(int object, LARGE_INTEGER *t)
+{
+    ULONG_PTR key; void *ctx; IO_STATUS_BLOCK io;
+    return object ? raw_wait(never, FALSE, t) : raw_remove(port, &key, &ctx, &io, t);
+}
+static DWORD WINAPI raw_waiting(void *p) { raw(p != NULL, NULL); return 0; }
+static void raw_landed(ULONG_PTR object)
+{
+    LARGE_INTEGER t; t.QuadPart = -200000;
+    again = raw((int)object, &t);
+    ExitThread(6);
+}
+static void test_raw(void)
+{
+    static const char *const stacks[] = { "its own stack", "another stack" };
+    CONTEXT __attribute__((aligned(16))) c;
+    char *mem = VirtualAlloc(NULL, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    never = CreateEventA(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 4; i++) {
+        int object = i & 1;
+        again = -1;
+        HANDLE t = CreateThread(NULL, 0, raw_waiting, object ? &never : NULL, 0, NULL);
+        until_waiting(t);
+        CHECK(SuspendThread(t) == 0, "SuspendThread: %lu", GetLastError());
+        memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+        CHECK(GetThreadContext(t, &c), "GetThreadContext: %lu", GetLastError());
+        c.Rip = (ULONG_PTR)raw_landed; c.Rcx = object;
+        c.Rsp = (i & 2 ? (ULONG_PTR)mem + 0x1F000 : (c.Rsp - 0x100) & ~(ULONG_PTR)15) - 8;
+        CHECK(SetThreadContext(t, &c), "SetThreadContext: %lu", GetLastError());
+        ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 1000) == WAIT_OBJECT_0, "%s, %s: the thread does not end", object ? "object" : "port", stacks[i >> 1]);
+        CHECK(again == WAIT_TIMEOUT, "%s, %s: the wait at the new place: %lx", object ? "object" : "port", stacks[i >> 1], (unsigned long)again);
+        CloseHandle(t);
+        post(14);
+        CHECK(get(0) == 14, "%s, %s: the packet after it", object ? "object" : "port", stacks[i >> 1]);
+    }
+    CloseHandle(never);
+}
+#endif
 
 /* ---- packet */
 static LONG (WINAPI *create_wcp)(HANDLE *, ACCESS_MASK, void *);
@@ -186,20 +236,29 @@ static LONG held, let_go;
 static DWORD WINAPI associating(void *p) { (void)p; BOOLEAN b; return (DWORD)associate(wcp, port, target, (void *)20, NULL, 0, 7, &b); }
 static DWORD WINAPI holding(void *p) { (void)p; return hold_object(port, &held, &let_go); }
 static DWORD WINAPI waiting_object(void *p) { (void)p; return WaitForSingleObject(port, INFINITE); }
+static DWORD WINAPI closing(void *p) { if (p) InterlockedExchange(p, 1); CloseHandle(port); return 0; }
 static DWORD WINAPI cancelling(void *p) { (void)p; return (DWORD)cancel_wcp(wcp, TRUE); }
-/* fn's packet makes the port signalled for a thread that waits for the port object, which needs that object's lock: there it is ended */
+/* fn's packet, or its close, makes the port signalled for a thread that waits for the port object, which needs that object's lock:
+ * there it is ended */
 static HANDLE ended_in(DWORD (WINAPI *fn)(void *))
 {
     held = let_go = 0;
     HANDLE w = CreateThread(NULL, 0, waiting_object, NULL, 0, NULL);
     until_waiting(w);
+    struct waiting g;
+    if (fn == closing) start(&g, GET);
     HANDLE h = CreateThread(NULL, 0, holding, NULL, 0, NULL);
     DWORD end = GetTickCount() + SOON;
     while (!*(volatile LONG *)&held && (int)(end - GetTickCount()) > 0) Sleep(1);
     CHECK(held, "TitaniaTestHoldObject");
     HANDLE a = CreateThread(NULL, 0, fn, NULL, 0, NULL);
-    while (queued(port) < 1 && (int)(end - GetTickCount()) > 0) Sleep(1);
-    CHECK(queued(port) >= 1, "nobody waits for the lock of the port");
+    if (fn == closing) {   /* (no handle to ask with; the close has let the waiting threads go: only the port object is left) */
+        CHECK(WaitForSingleObject(g.t, SOON) == WAIT_OBJECT_0 && g.err == ERROR_ABANDONED_WAIT_0, "the close: %lu", g.err);
+        CloseHandle(g.t);
+    } else {
+        while (queued(port) < 1 && (int)(end - GetTickCount()) > 0) Sleep(1);
+        CHECK(queued(port) >= 1, "nobody waits for the lock of the port");
+    }
     CHECK(TerminateThread(a, 3), "TerminateThread: %lu", GetLastError());
     InterlockedExchange(&let_go, 1);
     CHECK(WaitForSingleObject(a, SOON) == WAIT_OBJECT_0 && WaitForSingleObject(h, SOON) == WAIT_OBJECT_0, "the threads did not end");
@@ -224,6 +283,8 @@ static void test_packet(void)
     CHECK(st == 0 && b, "associated again: %lx, already signalled %d", (unsigned long)st, b);
     CHECK(get(0) == 21, "the packet of the second association");
     CloseHandle(a); CloseHandle(c); CloseHandle(wcp); CloseHandle(target);
+    CloseHandle(ended_in(closing));
+    port = NULL;
 }
 
 /* ---- alpc */
@@ -265,7 +326,6 @@ static void test_alpc(void)
 
 /* ---- stop */
 static LONG at_it;
-static DWORD WINAPI closing(void *p) { InterlockedExchange(p, 1); CloseHandle(port); return 0; }
 static void stop_in(DWORD (WINAPI *fn)(void *))
 {
     at_it = 0;
@@ -314,6 +374,9 @@ int main(int argc, char **argv)
     alpc_receive = (void *)GetProcAddress(n, "NtAlpcSendWaitReceivePort");
     port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     if (!strcmp(part, "wait")) { test_terminated(); test_apc(); test_context(); }
+#ifdef _WIN64
+    else if (!strcmp(part, "raw")) test_raw();
+#endif
     else if (!strcmp(part, "packet")) test_packet();
     else if (!strcmp(part, "alpc")) test_alpc();
     else if (!strcmp(part, "stop")) test_stop();

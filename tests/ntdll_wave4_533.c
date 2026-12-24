@@ -641,7 +641,8 @@ static void test_alpc_lpc(void)
 
     HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     ALPC_ASSOC_IOCP_ assoc = { (void *)(ULONG_PTR)0x77, iocp };
-    /* Win11 26100 (own-tests/classified.tsv 21134, 21135): class 1 is not the association, these 16 bytes are the wrong length for it */
+    /* Win11 26100 (x64, own-tests/classified.tsv 21134, 21135): class 1 is not the association, 16 bytes are the wrong length for it.
+     * Recorded on an unconnected connection port. Not recorded: a communication port as here, x86 (8 bytes), and the answers of class 2 */
     CHECKX(pASI(sctx.server_comm, 1 /* AlpcPortInformation */, &assoc, sizeof assoc), (NTSTATUS)0xC0000004);
     CHECKX(pASI(sctx.server_comm, 2 /* AlpcAssociateCompletionPortInformation */, &assoc, sizeof assoc), ST_SUCCESS);
     assoc.CompletionPort = NULL;
