@@ -225,6 +225,14 @@ static void test_focus(void)
     takes(e, NULL, "third process");
     takes(g, NULL, "third process, its child"); lost(e, g, "a child of a third process takes it");
     takes(e, NULL, "deactivated"); wlfocus(top, FALSE); lost(e, NULL, "the top-level is deactivated");
+    /* the compositor's keyboard goes to another window of the program and back, without a leave between them */
+    HWND b = CreateWindowExW(0, L"ew1440host", L"b", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 500, 50, 200, 100, NULL, NULL, NULL, NULL);
+    pump(); wlfocus(top, TRUE); pump();
+    takes(e, NULL, "another window"); wlfocus(b, TRUE); lost(e, NULL, "another window of the program is activated");
+    CHECK(GetFocus() == b, "the other window has not got the focus: %lx", N(GetFocus()));
+    wlfocus(top, TRUE); UNTIL(GetFocus() == e);
+    CHECK(GetFocus() == e, "back, but the child has not got the focus again: %lx", N(GetFocus()));
+    DestroyWindow(b);
     end(two, g);
     end(one, e);
 }

@@ -1988,6 +1988,8 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want clipsea
             env WAYLAND_DISPLAY=titania-clip-$$ ../../tests/clipnative.sh ../titania
         run "oledrag on a Wayland seat (injected offers, a drag the compositor refuses ends, the icon committed after start_drag: tests/dragicon.awk)" "OLEDRAG OK, icon" \
             sh -c "WAYLAND_DISPLAY=titania-clip-$$ WAYLAND_DEBUG=1 OLEDRAG_SEAT=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe 2>&1 | awk -f ../../tests/dragicon.awk"
+        run "test_activation_1440 seat (WND-1: one set of messages for the first show, no WM_ACTIVATEAPP between two windows of a program; WND-5: Enter and a button held while their window ends)" "ACTIVATION seat OK" \
+            env WAYLAND_DISPLAY=titania-clip-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe seat
         kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
     else cannot_run "clipboard with a native Wayland client" "weston --fake-seat failed to start"; fi
 fi
@@ -2130,6 +2132,10 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
         done
         run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
+        run "test_activation_1440 layer on KWin (WND-10: windows a full-screen program shows without activation leave it the keyboard; one it activates; menus)" "ACTIVATION layer OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe layer
+        run "test_activation_1440 program on KWin (WND-10: the same for windows of another program; a click activates one)" "ACTIVATION program OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe program
         if have_dbus; then
             run "tray_activation_517 on KWin (ProvideXdgActivationToken + zwlr_layer_shell_v1 positioned tray popup + SetWindowPos + Activate restore)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- \
                 sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517wl-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe wayland; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"
@@ -5111,6 +5117,7 @@ run "test_fp_unmasked_1440 recalloc (I32-6: _recalloc sets ENOMEM, asks the new 
 run "test_crt_env_1440 tables (W19-181, CRTR-8: getenv and _putenv use the table the program puts into _environ or _wenviron, also an emptied one or none; bad memory in it is the program's own exception; ucrtbase.dll and msvcrt.dll as recorded)" "CRT ENV tables OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_crt_env_1440.exe tables
 run "test_crt_env_1440 spawn (W19-182: the child of _spawnve and _execve has its list and SystemRoot, a CreateProcess child its block; errno stays)" "CRT ENV spawn OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_crt_env_1440.exe spawn
 run "test_crt_env_1440 cost (getenv and _wgetenv, instructions counted)" "CRT ENV cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_crt_env_1440.exe cost
+run "test_activation_1440 messages (WND-1, WND-2, SIB5-4, 5, 6: activation messages are sent, in Windows' order, once, and none for a change inside the program; the capture ends)" "ACTIVATION messages OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

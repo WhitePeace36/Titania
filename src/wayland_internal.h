@@ -168,6 +168,10 @@ struct tt_wl_window {
     /* zwlr_layer_surface_v1: unowned tray popup menus positioned at screen coordinates */
     struct zwlr_layer_surface_v1 *layer_surf;
     bool is_layer;
+    bool passive;              /* shown without activation (SW_SHOWNOACTIVATE, SWP_NOACTIVATE) and not activated since */
+    bool layer_note;           /* is_layer for such a window: no keyboard, no menu (a click elsewhere leaves it) */
+    bool note_keys;            /* it was activated since: it may have the keyboard */
+    int64_t passive_ns;        /* when it was shown */
     uint8_t surf_role;         /* 0 none, 1 xdg, 2 layer (a wl_surface's role is permanent in Wayland) */
     int layer_x, layer_y, layer_w, layer_h;
     int layer_mon;
@@ -444,6 +448,7 @@ void pace_detach(struct tt_wl_window *ww);
 extern const struct wl_pointer_listener pointer_listener;
 void flush_pointer_rel(void);
 void flush_layer_kb_leaves(void);
+bool focus_request(struct tt_wl_window *ww);
 void reset_pointer_frame(void);
 void pres_request(struct tt_wl_window *ww, bool content);
 void pres_defer_remove(struct tt_wl_window *ww);

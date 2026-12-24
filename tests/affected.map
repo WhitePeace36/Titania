@@ -10925,3 +10925,12 @@ src/process_env.cpp            ^(test_crt_env_1440 spawn|shelldefaults)\b
 src/kernel32_ext.cpp           ^test_crt_env_1440 spawn\b
 src/process.cpp                ^test_crt_env_1440 spawn\b
 tests/test_crt_env_1440.c      ^test_crt_env_1440\b
+# test_activation_1440: activation and keyboard focus as the compositor changes them, windows shown without activation
+src/user32_events.cpp          ^test_activation_1440\b
+src/user32_geom.cpp            ^test_activation_1440\b
+src/user32_window.cpp          ^test_activation_1440\b
+src/user32_misc.cpp            ^test_activation_1440 (layer|program)\b
+src/wayland_input.cpp          ^test_activation_1440 (seat|layer|program)\b
+src/wayland_popup.cpp          ^test_activation_1440 (seat|layer|program)\b
+src/wayland_surface.cpp        ^test_activation_1440 (seat|layer|program)\b
+tests/test_activation_1440.c   ^test_activation_1440\b
