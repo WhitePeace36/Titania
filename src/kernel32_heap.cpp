@@ -759,8 +759,13 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
                 }
             }
         } else {
+            /* a sixteenth of the segment at once, 1 MB at most (bug: nearly every larger block of a growing heap came here, under the
+             * lock); just the need where that much is refused */
             DWORD err = 0;
-            if (!tt_virtual_alloc(xh_seg_base(s, h) + s->size, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
+            uint8_t *end = xh_seg_base(s, h) + s->size;
+            const size_t more = std::min(avail, std::max(delta, std::min(s->reserved / 16, (size_t)1 << 20) & ~(size_t)0xFFF));
+            if (tt_virtual_alloc(end, more, MEM_COMMIT, xh_prot(h->flags), &err)) delta = more;
+            else if (more == delta || !tt_virtual_alloc(end, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
         }
         bool merged = tail && xh_unlink(h, tail);
         s->size += delta;
@@ -1116,7 +1121,7 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
         }
         if (xh_csize(x) >= need) return x;
     }
-    h->none_bin = b; h->none_size = need;
+    if (prev) { h->none_bin = b; h->none_size = need; }   /* (bug: an empty bin took the mark of a full one: with two sizes in turn that one was searched each time) */
     return NULL;
 }
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
@@ -1138,7 +1143,8 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     if (one_size && __builtin_expect(!h->fast_max, 0)) xh_fast_again(h, need);
 search:
     unsigned from_bin = b;
-    c = one_size ? h->bins[b] : xh_fit(h, b, need, 16);
+    c = h->bins[b];
+    if (c && !one_size) c = xh_fit(h, b, need, 16);
     if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
     if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
     if (!c && h->fast_room != h->fast_max) { xh_consolidate(h); goto search; }
@@ -1546,7 +1552,7 @@ struct alignas(64) lfh_class {
     lfh_slab *empty_spare;
     unsigned nlocks;       /* times a call took the lock (TitaniaHeapTest, lfh_trim) */
     uint32_t depot_slabs;  /* the slabs its magazines are from, counted once for each */
-    lfh_mag *depot;        /* magazines a thread had no use for: full, but the first may have given some to threads that want few */
+    lfh_mag *depot;        /* magazines a thread had no use for: full, but any may have given some to threads that want few (its slabs count in full until it is empty or taken) */
     unsigned trim_mark;    /* nlocks when lfh_trim was here last */
     uint32_t cap;
     uint32_t stride;
@@ -2048,34 +2054,49 @@ static __attribute__((noinline, cold)) bool xh_kept_drop(unsigned gen)
     xh_free_dead(out);
     return out != NULL;
 }
-/* no room in the address space: the freed small chunks of the private heaps are merged (they were only once the same heap found
- * nothing for a small block), what empties goes back to the system: whether anything did. Without waiting: a heap somebody is in
- * or holds by HeapLock is left out, and the caller may have one of these locks */
+static void lfh_drop_empty(xheap *h);
+/* no room in the address space: the freed small chunks of the heaps are merged (they were only once the same heap found
+ * nothing for a small block) and the magazines in the depots go back to their slabs. What empties goes back to the system or, slabs,
+ * into the reserve: whether anything did. Without waiting: a heap somebody is in or holds by HeapLock is left out, and the caller
+ * may have one of these locks */
 static __attribute__((noinline, cold)) bool xh_merge_all(void)
 {
     xseg *out = NULL;
+    lfh_slab *empty = NULL;
     if (pthread_mutex_trylock(&heaps_lock)) return false;
     if (xh_tcache *t = xtc_p; t && t->total) { xheap *h = xheap_lookup((HANDLE)t->h); xtc_empty(t, h && h->gen == t->gen ? h : NULL); }
-    for (xheap *h = heaps_first; h; h = h->next_heap) {
+    for (xheap *h = g_process_heap; h; h = h->is_process ? heaps_first : h->next_heap) {
         if (pthread_mutex_trylock(&h->lock)) continue;
+        if (h->lfh) lfh_drop_empty(h);
+        while (lfh_slab *s = h->dead_lfh_slabs) { h->dead_lfh_slabs = s->next_avail; s->next_avail = empty; empty = s; }
         xh_consolidate(h);
         while (xseg *s = h->dead_segs) { h->dead_segs = s->next; s->next = out; out = s; }
         pthread_mutex_unlock(&h->lock);
     }
     pthread_mutex_unlock(&heaps_lock);
     xh_free_dead(out);
-    return out != NULL;
+    lfh_free_slabs(empty);
+    return out || empty;
 }
 /* the program's own allocation finds no room (tt_vm_away_wait): whether something of the heaps went back to the system.
- * taken: the address it wants is in use; blocks of private heaps are not merged for that */
-bool tt_heap_give_room(bool taken) { return xh_kept_drop(0) | (!taken && xh_merge_all()); }
-/* memory for a heap; when there is no room the reserve goes first */
+ * taken: the address it wants is in use; blocks of private heaps are not merged for that. One heap's share of the empty slabs stays,
+ * so that a small block is still to be had when the program has filled its address space (bug: all four shares did, 8 MB) */
+bool tt_heap_give_room(bool taken)
+{
+    bool any = xh_kept_drop(0);
+    if (!taken) { any |= xh_merge_all(); any |= lfh_reserve_drop(LFH_RESERVE); }
+    return any;
+}
+/* memory for a heap; when there is no room what the heaps keep goes first, all of the reserve too */
 static void *xh_map(size_t size, DWORD type, DWORD prot)
 {
     DWORD err = 0;
     if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
-    void *p = tt_virtual_alloc(NULL, size, type, prot, &err);
-    return p || !(lfh_reserve_drop(0) | xh_kept_drop(0) | xh_merge_all()) ? p : tt_virtual_alloc(NULL, size, type, prot, &err);
+    if (void *p = tt_virtual_alloc(NULL, size, type, prot, &err)) return p;
+    bool any = xh_merge_all();
+    any |= lfh_reserve_drop(0);
+    any |= xh_kept_drop(0);
+    return any ? tt_virtual_alloc(NULL, size, type, prot, &err) : NULL;
 }
 static inline void lfh_queue_dead_locked(xheap *h, lfh_slab *dead)
 {
@@ -2365,11 +2386,13 @@ static WINAPI __attribute__((noinline, cold)) void *lfh_alloc_refill(lfh_tcache 
     int heap_locked = 0;   /* xh_held */
     uint32_t want = 1, room = 1, got = 0, run = 0;   /* room: in slots */
     void *one = NULL, **slots = &one;
+    bool own = false;   /* the depot's magazines are too large for what the thread may have */
     if (!tc && h->is_process && !lfh_tc_p) tc = lfh_tc_init();
+    if (tc) lfh_tc_grow(tc, ci);
+magazine:
     if (tc) {
-        lfh_tc_grow(tc, ci);
         want = tc->want[ci];
-        if (want > 1 && tc->mag[ci]->room != lfh_tc_magcap(tc, ci) && !(want >= lfh_mag_min(ci) && __atomic_load_n(&c->depot, __ATOMIC_RELAXED)))
+        if (want > 1 && tc->mag[ci]->room != lfh_tc_magcap(tc, ci) && (own || !(want >= lfh_mag_min(ci) && __atomic_load_n(&c->depot, __ATOMIC_RELAXED))))
             if (lfh_mag *m = lfh_mag_new(lfh_tc_magcap(tc, ci), ci)) { lfh_mag_free(tc->mag[ci]); lfh_tc_use(tc, ci, m); }
         if (want > 1 && tc->mag[ci]->room >= want) { room = want; slots = tc->mag[ci]->slot; }
     }
@@ -2391,6 +2414,11 @@ retry:
         void *p = m->slot[--m->n];
         lfh_tc_use(tc, ci, m);
         return lfh_hand_out(p, n, zero);
+    }
+    if (want > room && !own) {   /* (bug: no magazine was made because the depot has some, and each block took the lock) */
+        pthread_mutex_unlock(&c->lock);
+        own = true;
+        goto magazine;
     }
     if (!c->avail_head && c->empty_spare) {
         lfh_avail_push(c, c->empty_spare);
