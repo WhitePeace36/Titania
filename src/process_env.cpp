@@ -24,6 +24,7 @@
 #include <sys/inotify.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
+int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
 
 /* ------------------------------------------------------------------ paths */
 
@@ -3276,7 +3277,6 @@ static int pfr_sync_folder(const char *path)   /* 0 or errno */
     close(fd);
     return e;
 }
-int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
 /* usrc to another file system, on the disk with all it has but its streams. usrc stays. False: errno */
 static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
 {
