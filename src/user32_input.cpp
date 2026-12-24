@@ -834,13 +834,15 @@ static void shm_inp_init_once(void)
     __atomic_store_n(&shm_inp_ptr, t, __ATOMIC_RELEASE);
     if (!shm_exit_registered) { shm_exit_registered = true; atexit(shm_inp_atexit); }
 }
-static shm_input_state *shm_inp_get(void)
+static WINAPI __attribute__((noinline, cold)) shm_input_state *shm_inp_get_slow(void)
+{
+    pthread_once(&shm_inp_once, shm_inp_init_once);
+    return __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+}
+static WINAPI inline __attribute__((always_inline)) shm_input_state *shm_inp_get(void)
 {
     shm_input_state *t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!t, 0)) {
-        pthread_once(&shm_inp_once, shm_inp_init_once);
-        t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
-    }
+    if (__builtin_expect(!t, 0)) t = shm_inp_get_slow();
     return t == &shm_inp_fallback ? nullptr : t;
 }
 static void shm_clip_write(bool active, const RECT &r)
@@ -878,7 +880,7 @@ static void shm_clip_write(bool active, const RECT &r)
     }
     pthread_mutex_unlock(&shm_clip_write_lock);
 }
-static bool shm_clip_read(bool *out_active, RECT *out_rect)
+static WINAPI bool shm_clip_read(bool *out_active, RECT *out_rect)
 {
     shm_input_state *t = shm_inp_get();
     if (!t) return false;
@@ -1436,13 +1438,11 @@ void tt_user32::clip_cursor_reset(void)
     shm_clip_write(false, RECT{});
     if (had) update_pointer_mode();
 }
-static WINAPI BOOL tt_GetClipCursor(RECT *r)
+static WINAPI __attribute__((noinline)) BOOL get_clip_cursor_slow(RECT *r, bool have_shm)
 {
-    NTSTATUS pst = 0;
-    if (!r || !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     bool ca = false;
     RECT cr = {};
-    if (!shm_clip_read(&ca, &cr)) {
+    if (!have_shm) {
         pthread_mutex_lock(&input_state_lock);
         ca = clip_active;
         cr = clip_rect;
@@ -1450,6 +1450,19 @@ static WINAPI BOOL tt_GetClipCursor(RECT *r)
     }
     *r = ca ? cr : virtual_desktop_rect();
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetClipCursor(RECT *r)
+{
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!r || !tt_probe_write_range(r, sizeof *r, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    bool ca = false;
+    RECT cr = {};
+    bool have = shm_clip_read(&ca, &cr);
+    if (__builtin_expect(have && ca, 1)) {
+        *r = cr;
+        return TRUE;
+    }
+    return get_clip_cursor_slow(r, have);
 }
 bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *gen, int *w, int *h, int *hx, int *hy);   /* cursoricon.cpp */
 void tt_cursoricon_set_shape(int idc);

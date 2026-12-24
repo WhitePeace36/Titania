@@ -253,15 +253,21 @@ static UINT raw_data_size(const RAWINPUT &ri)   /* RAWMOUSE, RAWKEYBOARD, RAWHID
 /* bRawData of the controller's entry h, n bytes, to o (checked before) */
 static WINAPI __attribute__((noinline)) bool ms_raw_hid_bytes(HANDLE h, uint8_t *o, UINT n)
 {
-    std::vector<uint8_t> b(n);               /* (a fault in the program's buffer must not happen under the lock) */
+    uint8_t sbo[256];                        /* (a fault in the program's buffer must not happen under the lock) */
+    uint8_t *b = n <= sizeof sbo ? sbo : (uint8_t *)malloc(n);
+    if (!b) return false;
+    bool ok = false;
     {
         tt::ScopedLock l(raw_lock);
         int i = raw_index_locked((uintptr_t)h);
-        if (i < 0) return false;
-        memcpy(b.data(), raw_hid[i], n);
+        if (i >= 0 && raw_hid[i]) {
+            if (n) memcpy(b, raw_hid[i], n);
+            ok = true;
+        }
     }
-    memcpy(o, b.data(), n);
-    return true;
+    if (ok && n) memcpy(o, b, n);
+    if (b != sbo) free(b);
+    return ok;
 }
 static WINAPI __attribute__((noinline)) bool ms_raw_get(HANDLE h, RAWINPUT *out) { return raw_get(h, out); }
 static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
@@ -444,6 +450,7 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
     desktop_thread_exit(t);
     hooks_thread_exit(t);
     sent_frames_ended(t);
+    { extern void tt_user32_sent_tls_cleanup(void); tt_user32_sent_tls_cleanup(); }
     reap_retired();
     /* Remove attach edges after t->msgq becomes &dead_queue so no racing AttachThreadInput can insert a zombie edge */
     struct attach_exit_guard { DWORD tid; ~attach_exit_guard() { if (tid) attach_thread_exit(tid); } } ag{ t ? (DWORD)t->tid : 0 };

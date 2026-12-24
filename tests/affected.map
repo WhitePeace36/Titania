@@ -11849,3 +11849,13 @@ src/seh.cpp                     ^test_h7_core_p2_perf_1440 core\b
 src/loader_api.cpp              ^test_h7_core_p2_perf_1440 core\b
 src/kuser.cpp                   ^test_h7_core_p2_perf_1440 core\b
 tests/test_h7_core_p2_perf_1440.c ^test_h7_core_p2_perf_1440\b
+# test_h7_input_xmm_1440: HPP-2, HPP-5, DLS-8, DLS-9, HPP-10, LPF-8, HPP-11
+src/user32_events.cpp           ^test_h7_input_xmm_1440 hid\b
+src/user32_rawinput.cpp         ^test_h7_input_xmm_1440\b
+src/user32_geom.cpp             ^test_h7_input_xmm_1440 core\b
+src/user32_msg.cpp              ^test_h7_input_xmm_1440 core\b
+src/user32_input.cpp            ^test_h7_input_xmm_1440 core\b
+src/user32_xlate.cpp            ^test_h7_input_xmm_1440 core\b
+src/hbroker.cpp                 ^test_h7_input_xmm_1440 core\b
+src/sync.cpp                    ^test_h7_input_xmm_1440 core\b
+tests/test_h7_input_xmm_1440.c  ^test_h7_input_xmm_1440\b

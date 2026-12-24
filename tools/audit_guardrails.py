@@ -353,16 +353,23 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_HeapReAlloc",
         "tt_HeapSize",
     ),
+    "user32_geom.o": (
+        "tt_GetWindowRect",
+        "tt_ClientToScreen",
+        "tt_ScreenToClient",
+    ),
     "user32_input.o": (
         "tt_GetKeyState",
         "tt_GetAsyncKeyState",
         "tt_GetCursorPos",
+        "tt_GetClipCursor",
     ),
     "user32_msg.o": (
         "tt_MsgWaitForMultipleObjects",
         "tt_MsgWaitForMultipleObjectsEx",
         "tt_user32::tt_PeekMessageW",
         "tt_PeekMessageA",
+        "tt_GetInputState",
     ),
     "user32_rawinput.o": (
         "tt_GetRawInputBuffer",

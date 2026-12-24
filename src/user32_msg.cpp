@@ -1685,8 +1685,18 @@ static WINAPI TT_NOSP DWORD tt_GetQueueStatus(UINT f)
     }
     return get_queue_status_slow(f);
 }
+static WINAPI __attribute__((noinline, cold)) BOOL get_input_state_slow(void)
+{
+    return (queue_wake_bits(my_queue()) & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0;
+}
 /* keyboard or mouse-button input waiting (the input method's events count as keys; nothing runs here) */
-static WINAPI BOOL tt_GetInputState(void) { return (queue_wake_bits(my_queue()) & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0; }
+static WINAPI TT_NOSP BOOL tt_GetInputState(void)
+{
+    tt_thread *me = tt_current();
+    struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
+    if (__builtin_expect(!q || q == &dead_queue, 0)) return get_input_state_slow();
+    return (msgq_n(q, QS_KEY_) | msgq_n(q, QS_MOUSEBUTTON_)) != 0;
+}
 
 /* posts the characters of a key-down: those Titania worked out when the key came, or for a key
  * message the program made itself, what the layout gives for its virtual key now. Nonzero for every

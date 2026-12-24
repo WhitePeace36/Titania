@@ -31,6 +31,8 @@
 #include "util/proc_id.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+extern bool tt_handle_close_if_force(HANDLE h, tt_object *expect);
 #include <errno.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -577,8 +579,7 @@ void undo(const hb_msg &m, const hb_msg &r, tt::Ref &made, tt::Ref &moved, DWORD
 {
     if (made) {
         const HANDLE h = (HANDLE)(uintptr_t)r.handle;
-        tt_handle_set_flags(h, 2, 0);   /* (protected from close, as its source) */
-        tt_handle_close_if(h, made.get());
+        tt_handle_close_if_force(h, made.get());   /* clears PROTECT_FROM_CLOSE only if slot h still holds made */
     }
     if (moved) {
         const HANDLE h = (HANDLE)(uintptr_t)m.handle;
@@ -714,15 +715,16 @@ int serve(int c, bool need_pidfd)
             }
         }
         if (o->type == TT_OBJ_FILE && put_access) o->u.file.access = put_access & ~0x00800000u;
-        HANDLE h = tt_handle_alloc_access(o, put_access);
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        tt::Ref ref(o);   /* pin o before handle publication so undo() has the exact object without slot ABA */
+        HANDLE h = tt_handle_alloc_flags_access(o, (uint8_t)(m.flags & 3u), put_access);
         if (!h) {
             tt_object_release(o);
             if (m.path[0]) tt_object_sd_discard(m.path);
             r.status = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
-        if (m.flags & 3) tt_handle_set_flags(h, 3, (uint8_t)(m.flags & 3));
-        made = tt::handle(h, 0);
+        made = std::move(ref);
         r.handle = (uint32_t)(uintptr_t)h;
         break;
     }
@@ -1477,7 +1479,7 @@ bool proc_ours()
     return m > 0;
 }
 uint64_t start_of(pid_t pid, bool *unknown = nullptr) { return proc_ours() ? read_start(pid, unknown) : tt_pidfs_start(pid, unknown); }
-struct pcache { pid_t pid; uint64_t start; int pidfd; bool dead; };
+struct pcache { pid_t pid; uint64_t start; int pidfd; bool dead; bool dead_tag; };
 pcache pc[128];
 unsigned pc_next;
 pthread_mutex_t pc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1501,19 +1503,27 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
     if (pid <= 0 || !want) return false;
     if (want == (tag ? tt_proc_tag(TT_PROC_UNPROVEN) : TT_PROC_UNPROVEN) && !proc_ours()) return tt_pid_alive(pid);   /* (perhaps it: what it published stays) */
     auto same = [&](uint64_t st) { return st && (tag ? tt_proc_tag(st) == (uint32_t)want : st == want); };
+    auto match_entry = [&](const pcache &c) {
+        if (c.pid != pid) return false;
+        if (c.dead && c.dead_tag) return tag && (uint32_t)c.start == (uint32_t)want;
+        return same(c.start);
+    };
     if (pid == getpid()) return same(tt_proc_start(pid));
-    tt::ScopedLock l(pc_lock);
-    for (pcache &c : pc) {
-        if (c.pid != pid || !same(c.start)) continue;
-        if (c.dead) return false;
-        if (c.pidfd < 0) break;   /* no pidfd: ask /proc again */
-        pollfd p = { c.pidfd, POLLIN, 0 };
-        if (poll(&p, 1, 0) > 0) { close(c.pidfd); c.pidfd = -1; c.dead = true; return false; }   /* it exited */
-        return true;
+    int close_fd = -1;
+    {
+        tt::ScopedLock l(pc_lock);
+        for (pcache &c : pc) {
+            if (!match_entry(c)) continue;
+            if (c.dead) return false;
+            if (c.pidfd < 0) break;   /* no pidfd: ask /proc again */
+            pollfd p = { c.pidfd, POLLIN, 0 };
+            if (poll(&p, 1, 0) > 0) { close_fd = c.pidfd; c.pidfd = -1; c.dead = true; c.dead_tag = false; break; }   /* it exited */
+            return true;
+        }
     }
-    /* not known: alive, or a program short of descriptors clears away what its live neighbours published (their
-     * process list entries, broker sockets, window table slots), which they never publish again */
-    bool unknown;
+    if (close_fd >= 0) { close(close_fd); return false; }
+    /* Probe /proc/<pid>/stat and SYS_pidfd_open completely off pc_lock. */
+    bool unknown = false;
     uint64_t st = start_of(pid, &unknown);
     if (unknown) return true;
     bool alive = same(st);
@@ -1522,12 +1532,38 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
         fd = (int)syscall(SYS_pidfd_open, pid, 0);
         if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); if (start_of(pid, &unknown) != st) { close(fd); if (unknown) return true; fd = -1; alive = false; } }   /* the pid was reused meanwhile */
     }
-    if (!alive) return false;   /* (a dead identity is not cached: nothing to watch) */
-    pcache *slot = NULL;
-    for (pcache &c : pc) if (c.pid == pid && c.start == st) { slot = &c; break; }
-    if (!slot) { slot = &pc[pc_next++ % 128]; if (slot->pid && slot->pidfd >= 0) close(slot->pidfd); }
-    *slot = { pid, st, fd, false };
-    return true;
+    int drop_fd = -1;
+    bool ret = alive;
+    {
+        tt::ScopedLock l(pc_lock);
+        if (!alive) {
+            bool found = false;
+            for (pcache &c : pc) if (match_entry(c) && c.dead) { found = true; break; }
+            if (!found) {
+                pcache *slot = &pc[pc_next++ % 128];
+                if (slot->pid && slot->pidfd >= 0) drop_fd = slot->pidfd;
+                *slot = { pid, want, -1, true, tag };
+            }
+        } else {
+            pcache *slot = NULL;
+            for (pcache &c : pc) {
+                if (c.pid == pid && !c.dead_tag && c.start == st) {
+                    if (c.dead) { drop_fd = fd; ret = false; slot = &c; break; }
+                    if (c.pidfd >= 0) { drop_fd = fd; slot = &c; break; }
+                    c.pidfd = fd;
+                    slot = &c;
+                    break;
+                }
+            }
+            if (!slot) {
+                slot = &pc[pc_next++ % 128];
+                if (slot->pid && slot->pidfd >= 0) drop_fd = slot->pidfd;
+                *slot = { pid, st, fd, false, false };
+            }
+        }
+    }
+    if (drop_fd >= 0) close(drop_fd);
+    return ret;
 }
 bool tt_proc_alive(pid_t pid, uint64_t start) { return alive_as(pid, start, false); }
 bool tt_proc_alive_tag(pid_t pid, uint32_t tag) { return alive_as(pid, tag, true); }
@@ -1996,7 +2032,7 @@ void tt_hbroker_forget(pid_t pid)
         for (idle_conn &x : idle) if (x.pid == pid) idle_drop(x);
     }
     tt::ScopedLock l(pc_lock);   /* and what tt_proc_alive keeps to watch it: made again when someone asks */
-    for (pcache &c : pc) if (c.pid == pid) { if (c.pidfd >= 0) close(c.pidfd); c = { 0, 0, -1, false }; }
+    for (pcache &c : pc) if (c.pid == pid) { if (c.pidfd >= 0) close(c.pidfd); c = { 0, 0, -1, false, false }; }
 }
 /* a memory call in process pid (TT_VM_*, include/titania.h) */
 DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi, NTSTATUS *ntst_out, uint64_t *out_size)
@@ -2132,7 +2168,7 @@ NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr)
 tt_object *tt_hbroker_process_token(pid_t pid)
 {
     extern tt_object *tt_token_import_fd(int fd, uint32_t size);
-    hb_msg m = {}; m.op = HB_VM; m.handle = VM_TOKEN; m.flags = 4u /* fast connect */; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_msg m = {}; m.op = HB_VM; m.handle = VM_TOKEN; m.flags = 4u /* fast connect */ | HB_KEEP; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.il = tt_process_il();
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;
@@ -2143,7 +2179,7 @@ tt_object *tt_hbroker_process_token(pid_t pid)
 /* a process setting in process pid (TT_VM_PINFO) */
 LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.flags = 4u /* fast connect */; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.flags = 4u /* fast connect */ | (set ? 0u : HB_KEEP); m.access = TT_64 ? 0x8664u : 0x14Cu;
     /* stopped as a whole (from Linux, SIGSTOP): its broker cannot answer, not asked (review 248 R-M1; a stop that
      * comes after this costs one wait) */
     if (tt_proc_stopped(pid)) { *reached = false; return (LONG)0xC0000022; }
@@ -2162,7 +2198,7 @@ LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached
 __thread bool tt_hb_vm_noanswer;
 const uint64_t *tt_hbroker_vm_gen(pid_t pid)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.flags = 4u /* fast connect */; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.flags = 4u /* fast connect */ | HB_KEEP; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.il = tt_process_il();
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;

@@ -490,6 +490,7 @@ TT_BEHIND tt_object *href_behind(HANDLE h, int type)
     }
 }
 HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_flags_access(o, 0, access); }
+HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access) { return handle_alloc_flags_access(o, flags, access); }
 HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted) { return handle_alloc_flags_access(o, inherit ? 1 : 0, access, counted); }
 
 tt_object *tt_handle_get(HANDLE h, int type)
@@ -657,6 +658,7 @@ void tt_object_handle_unpin(tt_object *o)
     tt_object_release(o);
 }
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
+bool tt_handle_close_if_force(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect, true) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
 bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }
 extern bool tt_fd_path(int fd, std::string *out);

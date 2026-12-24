@@ -544,6 +544,26 @@ LRESULT tt_user32::send_same_thread(tt_window *w, UINT m, WPARAM wp, LPARAM lp, 
     input_src_scope scope(0);
     return send_call(w, m, wp, lp, from);
 }
+static __thread tt_sent *sent_free_head;
+static __thread uint8_t sent_free_n;
+static inline tt_sent *sent_alloc(void)
+{
+    if (tt_sent *s = sent_free_head) {
+        sent_free_head = s->next;
+        sent_free_n--;
+        memset(s, 0, sizeof *s);
+        return s;
+    }
+    return (tt_sent *)calloc(1, sizeof(tt_sent));
+}
+static inline void sent_recycle(tt_sent *s)
+{
+    if (sent_free_n < 4) {
+        s->next = sent_free_head;
+        sent_free_head = s;
+        sent_free_n++;
+    } else free(s);
+}
 /* SendMessage(Timeout). from: 0 Titania's own callers (no translation; Windows' kernel sends these), 1 an A function, 2 a W function
  * (A/W translation for the receiving procedure, on the receiver's thread). Another thread's window: the
  * message is queued to the owner and the sender waits, handling the messages sent to itself meanwhile
@@ -570,11 +590,11 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
         return true;
     }
     if ((flags & SMTO_ABORTIFHUNG_) && thread_hung(w->thread)) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
-    tt_sent *s = ((tt_sent*)calloc(1, sizeof *s));
+    tt_sent *s = sent_alloc();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT; s->from = from;
     tt_thread *const receiver = w->thread;
-    if (!queue_sent(receiver, s)) { free(s); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    if (!queue_sent(receiver, s)) { sent_recycle(s); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     uint64_t start = timeout != XM_NO_TIMEOUT ? awake_ms() : 0;
     int gave_up = 0;   /* abandoned (the receiver frees s): 1 timeout, 2 the receiver went away */
     int late = 0;      /* the same, but the receiver runs a pointer message already (done 5): wait for it, then fail */
@@ -657,12 +677,12 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
         return false;
     }
     if (d == 4) {   /* its window or the receiving thread went (sent_drop) */
-        free(s);
+        sent_recycle(s);
         tt_set_last_error(late == 1 ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
     *res = s->result;
-    free(s);
+    sent_recycle(s);
     if (late) {   /* answered only after the sender had given up: the result is not returned */
         *res = 0;
         tt_set_last_error(late == 1 ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_WINDOW_HANDLE);
@@ -708,6 +728,32 @@ struct sent_frame {   /* on the heap: a jump nobody reports (__builtin_longjmp) 
     bool run;      /* an operation of Titania's own (tt_sent.run): the program does not see it */
 };
 static __thread sent_frame *active_sent_frame;   /* the messages this thread is handling, the innermost first */
+static __thread sent_frame *frame_free_head;
+static __thread uint8_t frame_free_n;
+static inline sent_frame *frame_alloc(void)
+{
+    if (sent_frame *f = frame_free_head) {
+        frame_free_head = f->prev;
+        frame_free_n--;
+        return f;
+    }
+    return (sent_frame *)malloc(sizeof(sent_frame));
+}
+static inline void frame_recycle(sent_frame *f)
+{
+    if (frame_free_n < 4) {
+        f->prev = frame_free_head;
+        frame_free_head = f;
+        frame_free_n++;
+    } else free(f);
+}
+void tt_user32_sent_tls_cleanup(void)
+{
+    while (tt_sent *s = sent_free_head) { sent_free_head = s->next; free(s); }
+    sent_free_n = 0;
+    while (sent_frame *f = frame_free_head) { frame_free_head = f->prev; free(f); }
+    frame_free_n = 0;
+}
 static inline sent_frame *program_frame(void)
 {
     sent_frame *f = active_sent_frame;
@@ -783,7 +829,7 @@ static void sent_frame_done(sent_frame *f, LRESULT r)
     if (*p) *p = f->prev;
     tt_sent *s = f->s, *xs = f->xs;
     const bool replied = f->replied;
-    free(f);
+    frame_recycle(f);
     if (!replied) { s->result = r; sent_done(s); return; }
     /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND
      * we kept s alive across call_wndproc via xrefs so marshaled lParam stays valid until return. */
@@ -848,7 +894,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         DWORD ismex = s->kind == SENT_WAIT ? ISMEX_SEND_ :
                       s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
-        sent_frame *frame = (sent_frame *)malloc(sizeof *frame);
+        sent_frame *frame = frame_alloc();
         if (!frame) { s->result = 0; sent_done(s); continue; }
         *frame = { s, ismex, false, active_sent_frame, is_xproc ? s : nullptr, s->run != NULL };
         active_sent_frame = frame;

@@ -246,19 +246,32 @@ static WINAPI __attribute__((noinline, cold)) void add_foreign_parent_origin(con
 {
     foreign_parent_origin(w, x, y);
 }
-static inline void client_origin_fast(const tt_window *w, LONG *x, LONG *y)
+static inline __attribute__((always_inline)) bool geom_is_child(const tt_window *w)
 {
-    RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
+    return tt_is_child_style(w->style) || ((w->style & 0x40000000u /* WS_CHILD */) && w->parent);
+}
+static inline __attribute__((always_inline)) RECT geom_rect_load(const RECT *r)
+{
+    return RECT{
+        __atomic_load_n(&r->left, __ATOMIC_RELAXED),
+        __atomic_load_n(&r->top, __ATOMIC_RELAXED),
+        __atomic_load_n(&r->right, __ATOMIC_RELAXED),
+        __atomic_load_n(&r->bottom, __ATOMIC_RELAXED),
+    };
+}
+static WINAPI inline __attribute__((always_inline)) void client_origin_fast(const tt_window *w, LONG *x, LONG *y)
+{
+    RECT wr = geom_rect_load(&w->rect), wc = geom_rect_load(&w->client);
     LONG ox = wr.left + wc.left, oy = wr.top + wc.top;
     const tt_window *last = w;
     for (int d = 0; d < 64; d++) {
         if (!last->parent) break;
         const tt_window *p = tt_window_get(last->parent);
         if (!p) {
-            if (__builtin_expect(tt_is_child(last), 0)) add_foreign_parent_origin(last, &ox, &oy);
+            if (__builtin_expect(geom_is_child(last), 0)) add_foreign_parent_origin(last, &ox, &oy);
             break;
         }
-        RECT pr = tt_rect_load(&p->rect), pc = tt_rect_load(&p->client);
+        RECT pr = geom_rect_load(&p->rect), pc = geom_rect_load(&p->client);
         ox += pr.left + pc.left; oy += pr.top + pc.top;
         last = p;
     }
@@ -273,12 +286,12 @@ static WINAPI TT_NOSP BOOL tt_GetWindowRect(HWND h, RECT *r)
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w, 0)) return get_window_rect_cold(h, r);
     if (__builtin_expect(!geom_rect_out(r), 0)) return FALSE;
-    RECT rc = tt_rect_load(&w->rect);
+    RECT rc = geom_rect_load(&w->rect);
     if (w->parent) {
         if (tt_window *p = tt_window_get(w->parent)) {
             LONG x, y; client_origin_fast(p, &x, &y);
             rc.left += x; rc.top += y; rc.right += x; rc.bottom += y;
-        } else if (__builtin_expect(tt_is_child(w), 0)) {
+        } else if (__builtin_expect(geom_is_child(w), 0)) {
             LONG x = 0, y = 0; add_foreign_parent_origin(w, &x, &y);
             rc.left += x; rc.top += y; rc.right += x; rc.bottom += y;
         }
@@ -349,7 +362,7 @@ static WINAPI TT_NOSP BOOL tt_ClientToScreen(HWND h, POINT *p)
     if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
     LONG x, y; client_origin_fast(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
-        RECT wc = tt_rect_load(&w->client);
+        RECT wc = geom_rect_load(&w->client);
         p->x = x + (wc.right - wc.left) - p->x;
     }
     else p->x += x;
@@ -395,7 +408,7 @@ static WINAPI TT_NOSP BOOL tt_ScreenToClient(HWND h, POINT *p)
     if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
     LONG x, y; client_origin_fast(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
-        RECT wc = tt_rect_load(&w->client);
+        RECT wc = geom_rect_load(&w->client);
         p->x = x + (wc.right - wc.left) - p->x;
     }
     else p->x -= x;
@@ -484,7 +497,7 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
 }
 
 static void update_now(tt_window *w, UINT f, int depth = 0);
-static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr);
+static void placement_note_max_pos(tt_window *w, const RECT &wr, const RECT &mr);
 static bool foreground(tt_window *w, bool flash);
 static void set_paint_flags(tt_window *w, bool nc, bool ncd, bool erase, bool notify = false)
 {
@@ -814,7 +827,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         w->has_normal_rect = true;
     } else if (w->maximized && !w->minimized && !tt_is_child(w) && !(flags & 0x8000u /* SWP_STATECHANGED */) &&
                (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))) {
-        placement_note_max_pos(h, fin_r, monitor_rect(window_monitor(w)));
+        placement_note_max_pos(w, fin_r, monitor_rect(window_monitor(w)));
     }
     if (loc_changed) {
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
@@ -2602,10 +2615,12 @@ bool tt_user32::placement_get_min_pos(HWND h, POINT *pt)
     pthread_mutex_unlock(&placement_lock);
     return ok;
 }
-static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr)
+static void placement_note_max_pos(tt_window *w, const RECT &wr, const RECT &mr)
 {
+    if (!w) return;
     pthread_mutex_lock(&placement_lock);
-    placement_extra &st = placement_map[h];
+    if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&placement_lock); return; }
+    placement_extra &st = placement_map[w->hwnd];
     if (wr.left == mr.left && wr.top == mr.top && wr.right == mr.right && wr.bottom == mr.bottom) {
         st.has_max_pos = false;
     } else {
@@ -2626,6 +2641,7 @@ void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int 
 {
     if (!w) return;
     pthread_mutex_lock(&placement_lock);
+    if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&placement_lock); return; }
     auto it = placement_map.find(w->hwnd);
     if (w->minimized) {
         placement_extra &st = (it != placement_map.end()) ? it->second : placement_map[w->hwnd];
@@ -2681,33 +2697,38 @@ static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
     tt_xwin_info xi = {};
     if (!w && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!p || !tt_mem_writable(p, sizeof *p)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    p->length = sizeof *p; p->flags = 0;
-    p->ptMinPosition = (POINT){ -1, -1 }; p->ptMaxPosition = (POINT){ -1, -1 };
+    WINDOWPLACEMENT_ out = {};
+    out.length = sizeof out;
+    out.ptMinPosition = (POINT){ -1, -1 }; out.ptMaxPosition = (POINT){ -1, -1 };
     if (w) {
-        p->showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
-        p->rcNormalPosition = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
+        out.showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+        out.rcNormalPosition = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
+        placement_extra pe = {};
+        bool have_pe = false;
         pthread_mutex_lock(&placement_lock);
         auto it = placement_map.find(h);
-        if (it != placement_map.end()) {
-            p->flags = it->second.flags;
-            if (it->second.has_min_pos) p->ptMinPosition = it->second.min_pos;
-            if (((w->maximized && !w->minimized) || tt_is_child(w)) && it->second.has_max_pos) p->ptMaxPosition = it->second.max_pos;
-        }
+        if (it != placement_map.end()) { pe = it->second; have_pe = true; }
         pthread_mutex_unlock(&placement_lock);
+        if (have_pe) {
+            out.flags = pe.flags;
+            if (pe.has_min_pos) out.ptMinPosition = pe.min_pos;
+            if (((w->maximized && !w->minimized) || tt_is_child(w)) && pe.has_max_pos) out.ptMaxPosition = pe.max_pos;
+        }
     } else {
         xm_placement xp = {};
         if (xproc_get_placement(h, &xp)) {
-            p->flags = xp.flags;
-            p->showCmd = xp.showCmd;
-            p->ptMinPosition = (POINT){ (LONG)xp.min_x, (LONG)xp.min_y };
-            p->ptMaxPosition = (POINT){ (LONG)xp.max_x, (LONG)xp.max_y };
-            p->rcNormalPosition = (RECT){ (LONG)xp.norm_l, (LONG)xp.norm_t, (LONG)xp.norm_r, (LONG)xp.norm_b };
+            out.flags = xp.flags;
+            out.showCmd = xp.showCmd;
+            out.ptMinPosition = (POINT){ (LONG)xp.min_x, (LONG)xp.min_y };
+            out.ptMaxPosition = (POINT){ (LONG)xp.max_x, (LONG)xp.max_y };
+            out.rcNormalPosition = (RECT){ (LONG)xp.norm_l, (LONG)xp.norm_t, (LONG)xp.norm_r, (LONG)xp.norm_b };
         } else {
-            p->showCmd = xi.iconic ? 2 /* SW_SHOWMINIMIZED */ : xi.zoomed ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
-            if (xi.zoomed) p->flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
-            p->rcNormalPosition = xi.window;
+            out.showCmd = xi.iconic ? 2 /* SW_SHOWMINIMIZED */ : xi.zoomed ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+            if (xi.zoomed) out.flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
+            out.rcNormalPosition = xi.window;
         }
     }
+    *p = out;
     return TRUE;
 }
 static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
@@ -2718,28 +2739,34 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     WINDOWPLACEMENT_ wp = *p;
     if (wp.length != sizeof wp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool had_min_pos = false;
+    bool destroyed = false;
     {
         pthread_mutex_lock(&placement_lock);
-        placement_extra &st = placement_map[h];
-        had_min_pos = st.has_min_pos;
-        if (wp.flags & 1u /* WPF_SETMINPOSITION */) {
-            st.min_pos = wp.ptMinPosition;
-            st.has_min_pos = true;
-            if (tt_is_child(w)) st.flags |= 1u;
-            else st.flags &= ~1u;
+        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
+            destroyed = true;
         } else {
-            st.flags &= ~1u;
-            st.has_min_pos = false;
-        }
-        if (tt_is_child(w)) {
-            st.max_pos = wp.ptMaxPosition;
-            st.has_max_pos = true;
-        } else if (w->maximized && !w->minimized && wp.showCmd == 3 /* SW_SHOWMAXIMIZED */) {
-            st.max_pos = wp.ptMaxPosition;
-            st.has_max_pos = (wp.ptMaxPosition.x != -1 || wp.ptMaxPosition.y != -1);
+            placement_extra &st = placement_map[h];
+            had_min_pos = st.has_min_pos;
+            if (wp.flags & 1u /* WPF_SETMINPOSITION */) {
+                st.min_pos = wp.ptMinPosition;
+                st.has_min_pos = true;
+                if (tt_is_child(w)) st.flags |= 1u;
+                else st.flags &= ~1u;
+            } else {
+                st.flags &= ~1u;
+                st.has_min_pos = false;
+            }
+            if (tt_is_child(w)) {
+                st.max_pos = wp.ptMaxPosition;
+                st.has_max_pos = true;
+            } else if (w->maximized && !w->minimized && wp.showCmd == 3 /* SW_SHOWMAXIMIZED */) {
+                st.max_pos = wp.ptMaxPosition;
+                st.has_max_pos = (wp.ptMaxPosition.x != -1 || wp.ptMaxPosition.y != -1);
+            }
         }
         pthread_mutex_unlock(&placement_lock);
     }
+    if (destroyed) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     const RECT &r = wp.rcNormalPosition;
     if (!w->maximized && !w->minimized)
         tt_SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);

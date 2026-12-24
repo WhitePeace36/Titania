@@ -1265,6 +1265,22 @@ void tt_user_on_focus(tt_window *w, bool focused)
 RAWINPUT tt_user32::raw_ring[RAW_RING];
 uint32_t tt_user32::raw_tag[RAW_RING];                          /* the entry's sequence number; 0: free or taken */
 uint8_t *tt_user32::raw_hid[RAW_RING];
+static constexpr UINT RAW_HID_SBO = 128;
+static uint8_t raw_hid_sbo[RAW_RING][RAW_HID_SBO];
+/* Store HID report bytes into ring slot i (raw_lock held); returns any previous heap buffer to free off-lock. */
+static inline uint8_t *raw_hid_store_locked(int i, const uint8_t *report, UINT len, uint8_t *&heap_buf)
+{
+    uint8_t *old = raw_hid[i];
+    uint8_t *to_free = (old && old != raw_hid_sbo[i]) ? old : nullptr;
+    if (heap_buf) {
+        raw_hid[i] = heap_buf;
+        heap_buf = nullptr;
+    } else {
+        if (len) memcpy(raw_hid_sbo[i], report, len);
+        raw_hid[i] = raw_hid_sbo[i];
+    }
+    return to_free;
+}
 static uint32_t raw_next = 1;
 pthread_mutex_t tt_user32::raw_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread double raw_acc_x, raw_acc_y;   /* the sub-count remainder of the thread delivering the motion */
@@ -1383,7 +1399,7 @@ void tt_user_input_batch_end(void)
  * with its own move, their sum 9987). Lock order: queue, then ring.
  * Pad: with p's report (*hid, malloc'ed: what is to be freed comes back in it). */
 template <bool Pad = false>
-static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_injected = false, LPARAM remote_extra = 0, raw_pad *p = nullptr, uint8_t **hid = nullptr)
+static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_injected = false, LPARAM remote_extra = 0, raw_pad *p = nullptr, const uint8_t *hid_report = nullptr, UINT hid_len = 0, uint8_t **hid_heap = nullptr)
 {
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
@@ -1402,11 +1418,12 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
             if (((e - q->head) & q->mask) >= msgq_used(q) || !mine(e)) { e = q->tail; do e = e == q->head ? -1 : (e - 1) & q->mask; while (e >= 0 && !mine(e)); }
             if (e >= 0) {
                 p->last_at = e;
+                uint8_t *old_heap = nullptr;
                 pthread_mutex_lock(&raw_lock);
                 int i = raw_index_locked((uintptr_t)p->last);
-                if (i >= 0) std::swap(raw_hid[i], *hid);
+                if (i >= 0) old_heap = raw_hid_store_locked(i, hid_report, hid_len, *hid_heap);
                 pthread_mutex_unlock(&raw_lock);
-                if (i >= 0) { msgq_unlock(q); return true; }
+                if (i >= 0) { msgq_unlock(q); if (old_heap) free(old_heap); return true; }
             }
             p->last = nullptr;               /* not searched for again */
         }
@@ -1415,9 +1432,13 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
         TT_FIXME("message queue overflow: raw input dropped\n");
         return false;
     }
+    uint8_t *old_heap = nullptr;
     pthread_mutex_lock(&raw_lock);
     HANDLE hr = raw_push_locked(ri);
-    if constexpr (Pad) { p->last = hr; p->last_at = q->tail; std::swap(raw_hid[raw_index_locked((uintptr_t)hr)], *hid); }
+    if constexpr (Pad) {
+        p->last = hr; p->last_at = q->tail;
+        old_heap = raw_hid_store_locked(raw_index_locked((uintptr_t)hr), hid_report, hid_len, *hid_heap);
+    }
     pthread_mutex_unlock(&raw_lock);
     q->e[q->tail].msg = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos_get() };
     q->e[q->tail].hw = false;
@@ -1430,6 +1451,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     __atomic_store_n(&q->tail, (q->tail + 1) & q->mask, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     msgq_unlock(q);
+    if constexpr (Pad) if (old_heap) free(old_heap);
     wake_raw_target(t);
     return true;
 }
@@ -1472,13 +1494,16 @@ void tt_user32::post_raw_hid(const raw_route &rt, raw_pad &p, const uint8_t *rep
     tt_window *t = raw_receiver(rt, false, &fg);
     if (!t) return;
     const raw_hid_head head = { p.coll->len[0], 1 };
-    uint8_t *b = (uint8_t *)malloc(head.dwSizeHid);
-    if (!b) return;
-    memcpy(b, report, head.dwSizeHid);
+    uint8_t *heap = nullptr;
+    if (__builtin_expect(head.dwSizeHid > RAW_HID_SBO, 0)) {
+        heap = (uint8_t *)malloc(head.dwSizeHid);
+        if (!heap) return;
+        memcpy(heap, report, head.dwSizeHid);
+    }
     RAWINPUT ri = { 2 /* RIM_TYPEHID */, 0, (HANDLE)(RAW_JOY_BASE + p.id), fg ? 0u : 1u, { 0 } };
     memcpy(&ri.d, &head, sizeof head);
-    queue_raw<true>(t->thread, t->hwnd, &ri, false, 0, &p, &b);
-    free(b);
+    queue_raw<true>(t->thread, t->hwnd, &ri, false, 0, &p, report, head.dwSizeHid, &heap);
+    if (heap) free(heap);
 }
 static tt_window *raw_remote_target(const uint64_t &rt_word, bool fg_consumed, uint32_t sender_desk_hash, bool *out_fg)
 {
