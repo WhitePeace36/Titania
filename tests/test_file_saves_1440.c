@@ -963,7 +963,7 @@ static void test_console(void)
     }
     DeleteFileW(q);
 }
-/* no handle is left: a file is not emptied by an open that fails */
+/* no handle is left (tests/run_tests.sh ends the table at 65536: TT_TEST_HANDLE_BLOCKS=1): a file is not emptied by an open that fails */
 static void test_full_table(void)
 {
     static HANDLE h[70000]; WCHAR q[MAX_PATH]; int n = 0;
@@ -975,7 +975,7 @@ static void test_full_table(void)
     CloseHandle(a); CloseHandle(b);
     int all = n;
     while (n) CloseHandle(h[--n]);
-    CHECK(all == 70000 ? !refused : refused && holds(q, OLD, sizeof OLD - 1), "%d events, then CREATE_ALWAYS, TRUNCATE_EXISTING: %s, old content %s", all, refused ? "refused" : "done", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+    CHECK(all < 70000 && refused && holds(q, OLD, sizeof OLD - 1), "%d events, then CREATE_ALWAYS, TRUNCATE_EXISTING: %s, old content %s", all, refused ? "refused" : "done", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
     DeleteFileW(q);
 }
 /* the current folder is one Windows would name otherwise ("R.E.M." with the neighbour "R.E.M", "Who is it?"), at most 400 descriptors, and
