@@ -94,6 +94,7 @@ static_assert(sizeof(ns_slot) == 112 && offsetof(ns_slot, gen) == 16 && offsetof
 constexpr uint32_t NS_MAGIC = 0x54504E37;   /* "TPN7" */
 constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
 constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled privileges */
+constexpr uint32_t FLUSH_OF_SERVER = 0x10000, FLUSH_OF_CLIENT = 0x20000;   /* c_sqos: a FlushFileBuffers of that end waits for the other's reads */
 constexpr uint8_t TT_PORT_IO_CLOSED = 8u;         /* bit 3 of tt_object::port_flags: set by tt_io_last_close */
 constexpr DWORD ERROR_PIPE_BUSY_ = 231, ERROR_NO_DATA_ = 232, ERROR_PIPE_NOT_CONNECTED_ = 233, ERROR_PIPE_CONNECTED_ = 535,
                 ERROR_PIPE_LISTENING_ = 536, ERROR_BROKEN_PIPE_ = 109, ERROR_BAD_PIPE_ = 230, ERROR_SEM_TIMEOUT_ = 121,
@@ -1010,6 +1011,15 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         continue;
     }
 }
+/* p's end has read, and a FlushFileBuffers may wait for that: when nothing is unread any more it looks again; it watches the
+ * namespace file (SidecarWatch). Asked after the count went up, as the flush sets its flag before it looks at the count. */
+[[gnu::noinline, gnu::cold]] void wake_flush(tt_pipe *p, ns_slot *sl)
+{
+    if (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen) return;
+    const uint32_t flag = p->server ? FLUSH_OF_CLIENT : FLUSH_OF_SERVER;
+    if (__atomic_load_n(p->server ? &sl->s_rd : &sl->c_rd, __ATOMIC_SEQ_CST) < __atomic_load_n(p->server ? &sl->c_wr : &sl->s_wr, __ATOMIC_SEQ_CST)) return;
+    if (__atomic_fetch_and(&sl->c_sqos, ~flag, __ATOMIC_SEQ_CST) & flag) fchmod(p->n->fd, 0600);
+}
 NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
 {
     DWORD prev = *got;
@@ -1018,8 +1028,9 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         DWORD delta = *got > prev ? *got - prev : 0u;
         if (delta) {
             if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)
-                __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)delta, __ATOMIC_RELEASE);
+                __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)delta, __ATOMIC_SEQ_CST);
         }
+        if (__builtin_expect(__atomic_load_n(&sl->c_sqos, __ATOMIC_SEQ_CST) & (FLUSH_OF_SERVER | FLUSH_OF_CLIENT), 0)) wake_flush(p, sl);
         if (p->server && (st == 0 || st == ST_BUFFER_OVERFLOW))
             __atomic_store_n(&p->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     }
@@ -3635,6 +3646,14 @@ void tt_pipe_last_close(tt_object *o)
     if (tt_pipe *p = o->u.file.pipe) {
         __atomic_store_n(&p->closed, 1u, __ATOMIC_SEQ_CST);
         bool sh = __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE);
+        if (ns_slot *sl = sh ? slot_of(p) : nullptr) {   /* the rest of a message goes with this handle: no flush waits for it while another process has the end */
+            tt::ScopedLock l(p->rl);
+            if (p->left_size() && (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)) {
+                __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)p->left_size(), __ATOMIC_SEQ_CST);
+                wake_flush(p, sl);
+            }
+            p->left.clear(); p->loff = 0;
+        }
         if (pipe_conn *c = conn_acquire(o, p, true)) {
             {
                 ConnDone done(c);
@@ -4616,6 +4635,7 @@ BOOL tt_pipe_flush(tt_object *o)
     } flush_guard = { o, &marked_busy };
     auto undo = [&]() { if (marked_busy) tt_pipe_transfer_done(o); pin.release(); };
     std::optional<PipeHold<decltype(undo)>> hold;
+    SidecarWatch side;
     bool had_unread = false;
     int wait_ms = 1;
     for (;;) {
@@ -4636,7 +4656,15 @@ BOOL tt_pipe_flush(tt_object *o)
             return TRUE;
         }
         uint32_t conn_broken = 0;
-        if (q <= 0 && !conn_has_pending_writes(o, p, &conn_broken)) {
+        const bool queued = conn_has_pending_writes(o, p, &conn_broken);
+        /* The rest of a message that the other end has read a part of is in that process, no longer in the socket: only the counters
+         * know (bug: the flush came back, and the DisconnectNamedPipe after it threw the rest away). */
+        bool rest = false;
+        if (q <= 0 && !queued && slot_of(p) && !peer_read_all()) {
+            struct pollfd pf0 = { fd, POLLRDHUP, 0 };
+            rest = !(poll(&pf0, 1, 0) == 1 && (pf0.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL)));
+        }
+        if (q <= 0 && !queued && !rest) {
             if (had_unread && conn_broken) {
                 tt_set_last_error(conn_broken == 2u ? ERROR_PIPE_NOT_CONNECTED_ : ERROR_BROKEN_PIPE_);
                 return FALSE;
@@ -4656,13 +4684,24 @@ BOOL tt_pipe_flush(tt_object *o)
         if (!marked_busy) { tt_pipe_transfer_pends(o); marked_busy = true; }
         if (!hold) hold.emplace(undo);
         had_unread = true;
-        struct pollfd pf = { fd, POLLRDHUP, 0 };
-        int pr = pipe_sio_poll(sio, !o->u.file.overlapped && p->alertable, &pf, wait_ms);
+        /* The reader of the last byte tells us (wake_flush; bug: only looks here, up to 16 ms apart). Watch, flag, then another look: a
+         * read that did not see the flag is in that look. */
+        if (ns_slot *sl = slot_of(p)) {
+            const uint32_t flag = p->server ? FLUSH_OF_SERVER : FLUSH_OF_CLIENT;
+            const bool watched = side.fd >= 0 || !side.open(p);
+            if (!(__atomic_fetch_or(&sl->c_sqos, flag, __ATOMIC_SEQ_CST) & flag) || !watched) continue;
+        }
+        /* Nobody tells of a write that leaves this process' queue, nor of the last CloseHandle of an end that another process has too:
+         * looks as before. Else they are for a program of an older Titania at the other end, and become rare. */
+        const bool told = side.fd >= 0 && !queued && !__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE);
+        struct pollfd pfs[3] = { { fd, POLLRDHUP, 0 }, { side.fd, POLLIN, 0 }, { side.fd >= 0 ? side_ino : -1, POLLIN, 0 } }, &pf = pfs[0];
+        int pr = pipe_sio_poll_n(sio, !o->u.file.overlapped && p->alertable, pfs, 3, told ? 16 * wait_ms : std::min(wait_ms, 16));
         if (pr < 0) {
             if (errno == ECANCELED) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
             if (errno == EINTR) continue;
         }
-        if (pr == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
+        if (pr > 0 && (pfs[1].revents || pfs[2].revents)) side.woke(pfs[2].revents);
+        if (pr > 0 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
             bool local_gone = __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
                               __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
                               client_dropped(p);
@@ -4672,12 +4711,21 @@ BOOL tt_pipe_flush(tt_object *o)
             tt_set_last_error((local_gone || cb == 2u) ? ERROR_PIPE_NOT_CONNECTED_ : ERROR_BROKEN_PIPE_);
             return FALSE;
         }
-        if (wait_ms < 16) wait_ms *= 2;
+        if (wait_ms < 64) wait_ms *= 2;
     }
 }
 
 /* ================================================================== state and queries */
 
+/* PIPE_NOWAIT on an anonymous pipe is kind 3 of the object's u.file.waits (file.cpp sync_waits): a transfer in the usual mode asks
+ * nothing more for it. shortcut: another process gets the mode when it gets the handle, not a later change, until one needs that. */
+static bool anon_nowait(tt_object *o) { return (__atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED) & 3) == 3; }
+static void anon_set_nowait(tt_object *o, bool on)
+{
+    if (on) __atomic_or_fetch(&o->u.file.waits, (uint8_t)3, __ATOMIC_RELAXED);
+    else __atomic_and_fetch(&o->u.file.waits, (uint8_t)~2u, __ATOMIC_RELAXED);   /* (a pipe is 0, 1 or 3) */
+}
+int tt_pipe_anon_mode(tt_object *o) { return anon_pipe(o) ? anon_nowait(o) : -1; }   /* -1: no anonymous pipe */
 static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_coll, DWORD *timeout)
 {
     DWORD mv = 0;
@@ -4701,7 +4749,7 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
     if (mode) {
         /* anonymous pipes accept the call; a file or another device fails it as a query for pipe information (bug:
          * TRUE for a disk file, so libuv took a file for a pipe: pipe_connect_to_file) */
-        if (!p) { if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
+        if (!p) { if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } anon_set_nowait(ref.get(), mv & 1); return TRUE; }
         if ((mv & 2) && !p->message) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* message reads need a message pipe */
         p->read_mode = mv & 2;
         p->nowait = mv & 1;
@@ -4731,6 +4779,36 @@ static DWORD anon_pipe_size(tt_object *o)
     tt::ScopedLock lk(g_anon_sz_lock);
     auto it = g_anon_sz.find(o);
     return it != g_anon_sz.end() ? it->second : 4096;
+}
+/* a transfer on an anonymous pipe in PIPE_NOWAIT mode (bug: it waited, for ever in a program with one thread). Nothing there: EAGAIN.
+ * A write that does not fit in the pipe's size is not written at all and succeeds with 0 bytes, as for named pipes (pipe_send).
+ * shortcut: a read that waits at the other end does not make more room, and a pipe above Linux' 64 KiB takes what fits. */
+extern ssize_t tt_pipe_try_io(int fd, void *buf, size_t n, bool write);   /* iocp.cpp */
+int64_t tt_pipe_anon_io(tt_object *o, void *buf, DWORD n, bool write)
+{
+    const int fd = o->u.file.fd;
+    if (write) {
+        int used = 0;
+        if (ioctl(fd, FIONREAD, &used) < 0) used = 0;
+        if ((uint64_t)used + n > std::max<DWORD>(anon_pipe_size(o), 4096)) {   /* (Windows rounds the size up to a page) */
+            struct pollfd pf = { fd, 0, 0 };
+            if (poll(&pf, 1, 0) == 1 && (pf.revents & POLLERR)) { errno = EPIPE; return -1; }   /* nobody can read it */
+            return 0;
+        }
+    }
+    const ssize_t r = tt_pipe_try_io(fd, buf, n, write);
+    return r < 0 && write && errno == EAGAIN ? 0 : r;
+}
+/* what another process that gets the handle has to know (spawn.cpp): bit 0 PIPE_NOWAIT, the size in the upper half (0: 4096) */
+uint64_t tt_pipe_anon_export(tt_object *o)
+{
+    const DWORD sz = anon_pipe_size(o);
+    return (uint64_t)(sz == 4096 ? 0 : sz) << 32 | anon_nowait(o);
+}
+void tt_pipe_anon_import(tt_object *o, uint64_t state)
+{
+    if (state & 1) anon_set_nowait(o, true);
+    if (state >> 32) tt_pipe_set_anon_size(o, (DWORD)(state >> 32));
 }
 static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, DWORD *in_size, DWORD *max_inst)
 {
@@ -4774,7 +4852,7 @@ static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DW
     /* the collection count and timeout exist only for the client end of a remote pipe; the user
      * name only for a server end */
     if (max_coll || timeout || (want_user && !(p && p->server))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (state) *state = p ? (p->read_mode | (p->nowait ? 1 : 0)) : 0;
+    if (state) *state = p ? (p->read_mode | (p->nowait ? 1 : 0)) : anon_nowait(ref.get());
     if (cur) {
         *cur = 1;
         if (p && p->n) { guard(p->n); *cur = (DWORD)live_count(p->n); unguard(p->n); }
@@ -5951,13 +6029,14 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
 NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len)
 {
     tt_pipe *p = o->u.file.pipe;
-    if (!p || p->dir) return ST_INVALID_PARAMETER;
-    if (!p->server && client_dropped(p)) return ST_PIPE_DISCONNECTED;
+    if ((!p && !anon_pipe(o)) || (p && p->dir)) return ST_INVALID_PARAMETER;
+    if (p && !p->server && client_dropped(p)) return ST_PIPE_DISCONNECTED;
     if (cls != 23) return (NTSTATUS)0xC0000003;
     if (len < 8) return (NTSTATUS)0xC0000004;
     ULONG *b = (ULONG *)buf;
     if (b[0] > 1 || b[1] > 1) return ST_INVALID_PARAMETER;
-    if (b[0] && !p->message) return ST_INVALID_PARAMETER;
+    if (b[0] && !(p && p->message)) return ST_INVALID_PARAMETER;
+    if (!p) { anon_set_nowait(o, b[1]); return 0; }
     p->read_mode = b[0] ? 2 : 0;
     p->nowait = b[1];
     return 0;

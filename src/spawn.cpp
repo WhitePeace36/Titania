@@ -480,6 +480,8 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         }
         src = o->u.file.fd;
         e->flags |= (uint32_t)o->u.file.link << 16;   /* the receiver's deletes and renames act on the link too */
+        extern uint64_t tt_pipe_anon_export(tt_object *o);
+        e->b = tt_pipe_anon_export(o);   /* PIPE_NOWAIT and the size of an anonymous pipe */
         if (o->u.file.is_dir) e->flags |= (1u << 18);
         if (o->u.file.unbuffered) e->flags |= (1u << 19);
         if (o->u.file.delete_on_close) e->flags |= (1u << 20);
@@ -757,6 +759,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
         { uint8_t pf = (uint8_t)((e->flags >> 22) & 3u); __atomic_or_fetch(&o->port_flags, (uint8_t)(pf | TT_PORT_ELSEWHERE), __ATOMIC_RELEASE); }
         o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
+        if (e->b) { extern void tt_pipe_anon_import(tt_object *o, uint64_t state); tt_pipe_anon_import(o, e->b); }
         o->u.file.is_dir = (e->flags & (1u << 18)) != 0;
         o->u.file.unbuffered = (e->flags & (1u << 19)) != 0;
         o->u.file.delete_on_close = (e->flags & (1u << 20)) != 0;

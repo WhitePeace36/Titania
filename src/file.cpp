@@ -1771,18 +1771,20 @@ static __attribute__((noinline)) bool unbuffered_misaligned(int fd, const OVERLA
 }
 /* A synchronous handle's transfer that can wait (a pipe, FIFO, terminal or device: CreatePipe's ends, a FIFO or /dev
  * path opened with CreateFile) waits in tt::SyncIo, so CancelSynchronousIo ends it with ERROR_OPERATION_ABORTED. Known
- * per object after one fstat. Regular files never wait (and RWF_NOWAIT would cut their reads short). */
-static bool sync_waits(tt_object *o, int fd)
+ * per object after one fstat. Regular files never wait (and RWF_NOWAIT would cut their reads short).
+ * 1: it can wait, 2: never, 3: a pipe that SetNamedPipeHandleState made PIPE_NOWAIT (pipe.cpp anon_set_nowait), 0: overlapped */
+static uint8_t sync_waits(tt_object *o, int fd)
 {
-    if (o->u.file.overlapped) return false;   /* (an overlapped handle's wait is not synchronous I/O) */
+    if (o->u.file.overlapped) return 0;   /* (an overlapped handle's wait is not synchronous I/O) */
     uint8_t w = __atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED) & 3;
     if (__builtin_expect(!w, 0)) {
         struct stat st;
         w = !fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode) || S_ISSOCK(st.st_mode)) ? 1 : 2;
         __atomic_or_fetch(&o->u.file.waits, w, __ATOMIC_RELAXED);
     }
-    return w == 1;
+    return w;
 }
+extern int64_t tt_pipe_anon_io(tt_object *o, void *buf, DWORD n, bool write);   /* pipe.cpp */
 /* the last CloseHandle came between the look-up of the handle and the tt_sio_on it waits for: the call ends as with a broken
  * pipe, since nobody could end it any more (bug: a read of a pipe whose writer lives hung for ever) */
 static bool closed_before(tt_object *o) { return o->u.file.fd > 2 && __atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0; }
@@ -1886,9 +1888,18 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek) { do r = pread(fd, buf, first, at); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, at); }
     else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) r = tt_console_read_bytes(o.get(), buf, n, true);
-    else if (sync_waits(o.get(), fd)) {
+    else if (const uint8_t w = sync_waits(o.get(), fd); w == 1) {
         tt_sio_on on(o.get()); tt::SyncIo sio;
         r = closed_before(o.get()) ? 0 : sio.read(fd, buf, n, &o->u.file.waits);
+    }
+    else if (__builtin_expect(w == 3, 0)) {
+        r = tt_pipe_anon_io(o.get(), buf, n, false);
+        if (r < 0 && errno == EAGAIN) {
+            if (nread) *nread = 0;
+            if (ov) tt_overlapped_complete(o.get(), ov, 0xC00000D9 /* STATUS_PIPE_EMPTY */, 0, false);
+            set_file_err(232 /* ERROR_NO_DATA */, (NTSTATUS)0xC00000D9);
+            return FALSE;
+        }
     }
     else { do r = read(fd, buf, first); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, -1); }
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); set_file_win_err(e); if (nread) *nread = 0; return FALSE; }
@@ -2092,10 +2103,11 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
     else if (!ov && console_conv(fd)) r = console_write(fd, buf, n);
-    else if (!o->u.file.append && sync_waits(o.get(), fd)) {
+    else if (const uint8_t w = o->u.file.append ? 0 : sync_waits(o.get(), fd); w == 1) {
         tt_sio_on on(o.get()); tt::SyncIo sio;
         if (closed_before(o.get())) { r = -1; errno = ECONNRESET; } else r = sio.write(fd, buf, n, &o->u.file.waits);
     }   /* (never a regular file: first == n) */
+    else if (__builtin_expect(w == 3, 0)) r = tt_pipe_anon_io(o.get(), (void *)buf, n, true);
     else if (to_end) r = write_at_end(fd, buf, n, !o->u.file.overlapped);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
     else {
         do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
@@ -2654,6 +2666,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     NTSTATUS st = file_read(h, buf, len, &done, pov, key_val) ? STATUS_SUCCESS : nt_failed(pov, &done);
     tt_set_last_error(saved_err);
     if (st == STATUS_SUCCESS && !done && len) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
+    if (st == (NTSTATUS)0xC00000B1 && !fobj->u.file.pipe) st = (NTSTATUS)0xC00000D9;   /* 232 of a read: STATUS_PIPE_EMPTY (PIPE_NOWAIT) */
     IO_STATUS_BLOCK_ out = { st, done };
     memcpy(io, &out, sizeof out);
     nt_sync_done(st, eobj.get());
