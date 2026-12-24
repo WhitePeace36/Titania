@@ -51,6 +51,7 @@
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
 #include "util/guid.h"
+#include "util/home_dir.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -217,13 +218,6 @@ std::string cache_dir()
     if (x && *x) return std::string(x) + "/titania/redist";
     if (h && *h) return std::string(h) + "/.cache/titania/redist";
     return "";
-}
-std::string default_prefix()
-{
-    const char *p = getenv("TITANIA_PREFIX");
-    if (p && *p) return p;
-    const char *h = getenv("HOME");
-    return std::string(h ? h : "/tmp") + "/.local/share/titania/default";
 }
 std::string self_exe()
 {
@@ -2659,7 +2653,7 @@ int tt_vcredist_main(int argc, char **argv, int ai)
         return e ? install_entry(*e, arg, false) : 2;
     }
     if (!strcmp(argv[ai], "--list-redist")) {
-        std::string prefix = arg ? arg : default_prefix();
+        std::string prefix = arg ? arg : tt_default_prefix();
         for (const Entry &e : ENTRIES) {
             State s = load_state(e, prefix);
             printf("%-8s %s%s%s: %s%s%s\n", e.id, e.label, e.version ? " " : "", e.version ? e.version : "",
@@ -2737,8 +2731,8 @@ int tt_vcredist_main(int argc, char **argv, int ai)
             event({ "item", e->id, e->label, archs });
         }
         int rc = 0;
-        for (const Entry *e : order) rc |= install_entry(*e, arg2 ? arg2 : default_prefix(), true);
+        for (const Entry *e : order) rc |= install_entry(*e, arg2 ? arg2 : tt_default_prefix(), true);
         return rc;
     }
-    return install_entry(ENTRIES[0], arg ? arg : default_prefix(), true);
+    return install_entry(ENTRIES[0], arg ? arg : tt_default_prefix(), true);
 }

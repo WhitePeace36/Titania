@@ -18,6 +18,7 @@
 #include "util/known_wait.h"
 #include "util/fd_io.h"
 #include "util/host_stat.h"
+#include "util/home_dir.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
@@ -3455,6 +3456,7 @@ int main(int argc, char **argv)
      * - Mesa accepts "#extension" after code in a GLSL shader as Windows drivers do (Unigine Heaven/Valley) */
     setenv("RES_OPTIONS", "timeout:1 attempts:3", 0);
     setenv("allow_glsl_extension_directive_midshader", "true", 0);
+    tt_home_init();
     /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's
      * soft limit of 1024 is far below that (host programs Titania starts inherit the raised limit) */
     if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < rl.rlim_max) { rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl); }

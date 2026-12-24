@@ -10,6 +10,7 @@
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
+#include "util/home_dir.h"
 #include <list>
 #include <memory>
 #include <string_view>
@@ -1810,8 +1811,7 @@ const char *tt_process::prefix_path(char *buf, size_t n)
 {
     const char *p = getenv("TITANIA_PREFIX");
     if (p && *p) return p;
-    const char *h = getenv("HOME");
-    snprintf(buf, n, "%s/.local/share/titania/default", h ? h : "/tmp");
+    snprintf(buf, n, "%s", tt_default_prefix().c_str());
     return buf;
 }
 

@@ -28,6 +28,7 @@
 #include "lnk.h"
 #include "util/dib.h"
 #include "util/endian.h"
+#include "util/home_dir.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -93,18 +94,8 @@ uint64_t fnv1a(const std::string &s)
     for (unsigned char c : s) { h ^= c; h *= 0x100000001b3ull; }
     return h;
 }
-std::string data_home()
-{
-    const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
-    if (x && *x == '/') return x;
-    return std::string(h ? h : "/tmp") + "/.local/share";
-}
-std::string config_home()
-{
-    const char *x = getenv("XDG_CONFIG_HOME"), *h = getenv("HOME");
-    if (x && *x == '/') return x;
-    return std::string(h ? h : "/tmp") + "/.config";
-}
+std::string data_home() { return tt_xdg_dir("XDG_DATA_HOME", "/.local/share"); }
+std::string config_home() { return tt_xdg_dir("XDG_CONFIG_HOME", "/.config"); }
 std::string self_exe()
 {
     char b[4096];
@@ -225,8 +216,7 @@ bool find_prefix_of(const std::string &file, std::string &prefix)
 }
 std::string default_prefix()
 {
-    const char *p = getenv("TITANIA_PREFIX"), *h = getenv("HOME");
-    std::string d = p && *p ? p : std::string(h ? h : "/tmp") + "/.local/share/titania/default";
+    std::string d = tt_default_prefix();
     char *rp = realpath(d.c_str(), nullptr);
     if (rp) { d = rp; free(rp); }
     return d;
@@ -494,6 +484,7 @@ const char SWEEP_SH[] =
 
 void sweep_install(bool any)
 {
+    if (data_home().empty() || config_home().empty()) return;
     std::string sh = data_home() + "/titania/shortcut-sweep.sh", as = config_home() + "/autostart/titania-shortcut-sweep.desktop";
     if (!any) { unlink(as.c_str()); unlink(sh.c_str()); return; }
     mkdirs(data_home() + "/titania");
@@ -570,6 +561,10 @@ std::string entry_text(const Entry &e, const std::string &prefix, const std::str
 
 int sync_prefix(const std::string &prefix_in, bool verbose)
 {
+    if (data_home().empty()) {
+        if (verbose) fprintf(stderr, "titania: no folder for menu entries: neither HOME nor XDG_DATA_HOME is set\n");
+        return 1;
+    }
     Prefix px;
     char *rp = realpath(prefix_in.c_str(), nullptr);
     px.root = rp ? rp : prefix_in;

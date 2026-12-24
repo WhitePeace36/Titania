@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/fnv1a.h"
+#include "util/home_dir.h"
 #include "util/str_conv.h"
 #include <dirent.h>
 #include <errno.h>
@@ -46,19 +47,8 @@ template <class F> F adv(const char *n) { return (F)tt_builtin_lookup("advapi32"
 static inline HANDLE hkcr_handle() { return (HANDLE)(ULONG_PTR)0x80000000u; }
 #define HKCR_ hkcr_handle()
 
-std::string data_home()
-{
-    const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
-    if (x && *x == '/') return x;
-    return std::string(h ? h : "/tmp") + "/.local/share";
-}
-
-std::string config_home()
-{
-    const char *x = getenv("XDG_CONFIG_HOME"), *h = getenv("HOME");
-    if (x && *x == '/') return x;
-    return std::string(h ? h : "/tmp") + "/.config";
-}
+std::string data_home() { return tt_xdg_dir("XDG_DATA_HOME", "/.local/share"); }
+std::string config_home() { return tt_xdg_dir("XDG_CONFIG_HOME", "/.config"); }
 
 std::string apps_dir() { return data_home() + "/applications"; }
 
@@ -207,6 +197,7 @@ std::string join_semi(const std::vector<std::string> &toks)
 void update_mimeapps(const std::string &desktop_id, const std::vector<std::string> &schemes)
 {
     std::string cfg = config_home();
+    if (cfg.empty()) return;
     std::string path = cfg + "/mimeapps.list";
     std::string content;
     bool not_found = false;
@@ -418,7 +409,7 @@ bool tt_uri_validate(const char *uri, std::string *scheme_out)
 
 int tt_uri_sync_live(bool verbose)
 {
-    if (!tt_prefix || !*tt_prefix) return 1;
+    if (!tt_prefix || !*tt_prefix || data_home().empty()) return 1;
     char *rp = realpath(tt_prefix, nullptr);
     std::string root = rp ? rp : tt_prefix;
     free(rp);

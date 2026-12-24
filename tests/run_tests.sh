@@ -4691,6 +4691,9 @@ else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace
 run "test_crt_answers_1440 (both C runtimes as recorded on Windows 11: fflush(NULL) on a full disk, Ctrl+C as SIGINT, strcoll in the code page of the locale, _fcvt, _gcvt, printf with fesetround, _atodbl, the digits strtod and scanf read, scanf %ls)" "TEST_CRT_ANSWERS_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_answers_1440.exe
 run "test_env_start_1440 staged (ENV-2: a prefix that was copied, cloned or restored from an archive gets new DXVK DLLs; DLLs the user put there stay)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania staged
 run "test_env_start_1440 signals (ENV-16: a starter that has signals blocked: the program starts, SuspendThread comes back)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania signals
+if bwrap --dev-bind / / true 2>/dev/null; then
+    run "test_env_start_1440 home (ENV-8: without HOME the prefix is in the home folder of the user database, never in /tmp; without that a message and exit code 2)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania home
+else skip "test_env_start_1440 home" "bwrap is missing or cannot make a namespace here"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
