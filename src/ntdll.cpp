@@ -6150,8 +6150,12 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         ULONG_PTR m = 0;
         memcpy(&m, buf, sizeof m);
         if (remote) {
+            uint8_t req[12];
             uint64_t m64 = (uint64_t)m;
-            std::string s((const char *)&m64, sizeof m64);
+            uint32_t nt_mode = 1u;
+            memcpy(req, &m64, 8);
+            memcpy(req + 8, &nt_mode, 4);
+            std::string s((const char *)req, sizeof req);
             return (NTSTATUS_)tt_rthread_value(href.get(), true, 4, s);
         }
         extern LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m);

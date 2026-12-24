@@ -95,8 +95,33 @@ bool find_ci(const std::string &dir, const std::string &name, std::string &out, 
     bool hit = false;
     while (dirent *e = readdir(d)) if (!strcasecmp(e->d_name, name.c_str())) { out = dir + "/" + e->d_name; hit = true; break; }
     closedir(d);
-    struct stat st;
-    return hit && (want_dir ? (!stat(out.c_str(), &st) && S_ISDIR(st.st_mode)) : is_file(out));
+    return hit && (want_dir ? is_dir(out) : is_file(out));
+}
+/* Walk a '/'-separated relative path under base_dir case-insensitively to its real host path. */
+std::string resolve_rel_ci(const std::string &base_dir, const std::string &rel)
+{
+    std::string cur = base_dir;
+    size_t i = 0, n = rel.size();
+    while (i < n) {
+        while (i < n && rel[i] == '/') i++;
+        if (i >= n) break;
+        size_t j = rel.find('/', i);
+        if (j == std::string::npos) j = n;
+        std::string comp = rel.substr(i, j - i);
+        i = j;
+        if (comp == ".") continue;
+        if (comp == "..") {
+            size_t sl = cur.find_last_of('/');
+            if (sl != std::string::npos && sl > 0) cur.resize(sl);
+            continue;
+        }
+        bool more = false;
+        for (size_t k = i; k < n; k++) if (rel[k] != '/') { more = true; break; }
+        std::string next;
+        if (!find_ci(cur, comp, next, more)) return std::string();
+        cur = std::move(next);
+    }
+    return cur;
 }
 /* a PE image for this architecture (the runtimes hold both; a wrong one is not a candidate) */
 bool pe_for_this_arch(const std::string &path)
@@ -614,6 +639,8 @@ int tt_belauncher_main(void)
     if (char *v = tt_env_get("PROTON_ORIG_LAUNCHER_NAME")) { orig = v; free(v); }
     if (char *v = tt_env_get("TITANIA_ORIG_LAUNCHER_HOST")) { orig_host = v; free(v); }
     else if (const char *hv = getenv("TITANIA_ORIG_LAUNCHER_HOST")) orig_host = hv;
+    tt_env_set("TITANIA_ORIG_LAUNCHER_HOST", nullptr);
+    unsetenv("TITANIA_ORIG_LAUNCHER_HOST");
     size_t sl = orig.find_last_of("\\/");
     if (sl != std::string::npos) dir = orig.substr(0, sl + 1);
     size_t hsl = orig_host.find_last_of('/');
@@ -670,7 +697,8 @@ int tt_belauncher_main(void)
     if (relative && from_host && !host_dir.empty()) {
         std::string rel_u = game;
         for (char &ch : rel_u) if (ch == '\\') ch = '/';
-        game_w = tt_win_name_of_host(host_dir + "/" + rel_u);
+        std::string resolved = resolve_rel_ci(host_dir, rel_u);
+        game_w = tt_win_name_of_host(!resolved.empty() ? resolved : (host_dir + "/" + rel_u));
     }
     std::u16string cmd = u"\"";
     if (!game_w.empty()) cmd.append((const char16_t *)game_w.data(), game_w.size());

@@ -33,12 +33,31 @@ static void dbg5_log(const char *tag)
     CloseHandle(h);
 }
 
+static void WINAPI post_init_exit_thread(void)
+{
+    ExitThread(0);
+}
+
 static void NTAPI tls_cb(PVOID dll, DWORD reason, PVOID reserved)
 {
     (void)dll;
     (void)reserved;
-    if (reason == DLL_PROCESS_ATTACH) dbg5_log("TLS_PROC_ATTACH");
-    else if (reason == DLL_THREAD_ATTACH) dbg5_log("TLS_THREAD_ATTACH");
+    if (reason == DLL_PROCESS_ATTACH) {
+        dbg5_log("TLS_PROC_ATTACH");
+        char v[8];
+        if (GetEnvironmentVariableA("TT_DBG5_EXIT_IN_POSTINIT", v, sizeof v) && v[0] == '1') {
+            BYTE *peb = NULL;
+#ifdef _WIN64
+            __asm__ volatile("mov %%gs:0x60, %0" : "=r"(peb));
+            *(void **)(peb + 0x230) = (void *)post_init_exit_thread;
+#else
+            __asm__ volatile("mov %%fs:0x30, %0" : "=r"(peb));
+            *(void **)(peb + 0x14C) = (void *)post_init_exit_thread;
+#endif
+        }
+    } else if (reason == DLL_THREAD_ATTACH) {
+        dbg5_log("TLS_THREAD_ATTACH");
+    }
 }
 
 #ifdef _WIN64
@@ -379,6 +398,7 @@ static void test_anti1_and_wm3b(const WCHAR *self_exe)
                 while (pPssW(snap, 3 /* PSS_WALK_THREADS */, mk, &pthr, sizeof pthr) == 0) {
                     if (pthr.ThreadId == self_tid) {
                         CHECK(pthr.BasePriority == 14, "pss thr BasePriority=%d expected 14", pthr.BasePriority);
+                        CHECK(pthr.Priority == 14, "pss thr Priority=%d expected 14 (NT KPRIORITY parity)", pthr.Priority);
                         seen = 1;
                         break;
                     }
@@ -455,6 +475,20 @@ static void test_anti1_and_wm3b(const WCHAR *self_exe)
         ga_new.Mask = prev_aff;
         CHECK(SetThreadGroupAffinity(pi.hThread, &ga_new, &ga_prev) && ga_prev.Mask == 1,
               "remote SetThreadGroupAffinity prev=%#Ix err=%lu", (size_t)ga_prev.Mask, GetLastError());
+
+        /* Finding 1 (WM-3b): NtSetInformationThread(4) intersects with process mask (unlike SetThreadAffinityMask) */
+        if (prev_aff > 1) {
+            CHECK(SetProcessAffinityMask(pi.hProcess, 1), "SetProcessAffinityMask(1) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(SetThreadAffinityMask(pi.hThread, 3) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "SetThreadAffinityMask(3) with pm=1 must fail 87, got err=%lu", GetLastError());
+            ULONG_PTR m3 = 3;
+            st = pNtSIT(pi.hThread, 4 /* ThreadAffinityMask */, &m3, sizeof m3);
+            CHECK(st == 0, "remote NtSIT(4, mask=3) with pm=1 must intersect and succeed, st=%#lx", (unsigned long)st);
+            st = pNtQIT(pi.hThread, 0, &tbi, sizeof tbi, NULL);
+            CHECK(st == 0 && tbi.AffinityMask == 1, "remote NtSIT(4) intersected mask=%#Ix expected 1", (size_t)tbi.AffinityMask);
+            CHECK(SetProcessAffinityMask(pi.hProcess, prev_aff), "restore child process affinity");
+        }
 
         /* Ideal processor */
         DWORD prev_ideal = SetThreadIdealProcessor(pi.hThread, 0);
@@ -693,6 +727,29 @@ static void test_dbg5(const WCHAR *self_exe)
           dll_thr_idx, (unsigned long)dll_thr_tid, (unsigned long)pi.dwThreadId);
     CHECK(main_idx > dll_thr_idx && main_tid == pi.dwThreadId,
           "DBG-5 MAIN after DLL_THREAD_ATTACH: main_idx=%d dll_thr=%d", main_idx, dll_thr_idx);
+
+    /* Finding 3 (DBG-5): first thread exiting abnormally via ExitThread inside PostProcessInitRoutine must NOT deadlock resumed main */
+    SetEnvironmentVariableA("TT_DBG5_EXIT_IN_POSTINIT", "1");
+    PROCESS_INFORMATION pi2 = {};
+    STARTUPINFOW si2 = { sizeof si2 };
+    CHECK(CreateProcessW(self_exe, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si2, &pi2),
+          "DBG-5 postinit CreateProcessW err=%lu", GetLastError());
+    SetEnvironmentVariableA("TT_DBG5_EXIT_IN_POSTINIT", NULL);
+    if (pi2.hProcess) {
+        LPTHREAD_START_ROUTINE pSleep = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
+        HANDLE ht2 = CreateRemoteThread(pi2.hProcess, NULL, 0, pSleep, NULL, 0, NULL);
+        CHECK(ht2 != NULL, "DBG-5 postinit CreateRemoteThread err=%lu", GetLastError());
+        if (ht2) {
+            CHECK(WaitForSingleObject(ht2, 3000) == WAIT_OBJECT_0, "DBG-5 postinit wait remote");
+            CloseHandle(ht2);
+        }
+        CHECK(ResumeThread(pi2.hThread) == 1, "DBG-5 postinit ResumeThread");
+        DWORD wr = WaitForSingleObject(pi2.hProcess, 3000);
+        CHECK(wr == WAIT_OBJECT_0, "DBG-5 postinit resumed main deadlocked (wr=%lu)", (unsigned long)wr);
+        if (wr != WAIT_OBJECT_0) TerminateProcess(pi2.hProcess, 99);
+        CloseHandle(pi2.hThread);
+        CloseHandle(pi2.hProcess);
+    }
 }
 
 static void test_rh26(const WCHAR *self_exe)
@@ -710,8 +767,10 @@ static void test_rh26(const WCHAR *self_exe)
         STARTUPINFOW si = { sizeof si };
         PROCESS_INFORMATION pi = {};
         if (i == 0) SetEnvironmentVariableA("TT_TEST_LOAD_DELAY_MS", "60");
+        if (i == 1) SetEnvironmentVariableA("TT_TEST_PRE_STAT_DELAY_MS", "60");
         BOOL ok = CreateProcessW(src, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
         if (i == 0) SetEnvironmentVariableA("TT_TEST_LOAD_DELAY_MS", NULL);
+        if (i == 1) SetEnvironmentVariableA("TT_TEST_PRE_STAT_DELAY_MS", NULL);
         CHECK(ok, "RH-26 CreateProcessW i=%d err=%lu", i, GetLastError());
         if (ok) {
             /* Rename immediately after CreateProcessW returns, before child loads its image */
@@ -771,19 +830,21 @@ static void test_kl30(const WCHAR *self_exe)
     HANDLE h2 = CreateFileW(rt_dll32, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
 
-    WCHAR dot_dir[MAX_PATH], be_dir[MAX_PATH], ini_path[MAX_PATH], lnch_path[MAX_PATH], game_path[MAX_PATH];
+    WCHAR dot_dir[MAX_PATH], be_dir[MAX_PATH], bin_dir[MAX_PATH], ini_path[MAX_PATH], lnch_path[MAX_PATH], game_path[MAX_PATH];
     swprintf(dot_dir, MAX_PATH, L"\\\\?\\%ls\\kl30_dot_%lu.", tmp_dir, (unsigned long)GetCurrentProcessId());
     swprintf(be_dir, MAX_PATH, L"%ls\\BattlEye", dot_dir);
+    swprintf(bin_dir, MAX_PATH, L"%ls\\bin", dot_dir);
     swprintf(ini_path, MAX_PATH, L"%ls\\BELauncher.ini", be_dir);
     swprintf(lnch_path, MAX_PATH, L"%ls\\kl30_be.exe", dot_dir);
-    swprintf(game_path, MAX_PATH, L"%ls\\kl30_game.exe", dot_dir);
+    swprintf(game_path, MAX_PATH, L"%ls\\kl30_game.exe", bin_dir);
 
     CHECK(CreateDirectoryW(dot_dir, NULL), "KL-30 CreateDirectoryW dot_dir err=%lu", GetLastError());
     CHECK(CreateDirectoryW(be_dir, NULL), "KL-30 CreateDirectoryW BattlEye err=%lu", GetLastError());
+    CHECK(CreateDirectoryW(bin_dir, NULL), "KL-30 CreateDirectoryW bin err=%lu", GetLastError());
     CHECK(CopyFileW(be_src, lnch_path, FALSE), "KL-30 copy launcher err=%lu", GetLastError());
     CHECK(CopyFileW(self_exe, game_path, FALSE), "KL-30 copy game err=%lu", GetLastError());
 
-    const char *ini_txt = "32BitExe=kl30_game.exe\r\n64BitExe=kl30_game.exe\r\nBEArg=kl30_child\r\n";
+    const char *ini_txt = "32BitExe=BIN\\KL30_GAME.EXE\r\n64BitExe=BIN\\KL30_GAME.EXE\r\nBEArg=kl30_child\r\n";
     HANDLE hi = CreateFileW(ini_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(hi != INVALID_HANDLE_VALUE, "KL-30 create ini err=%lu", GetLastError());
     if (hi != INVALID_HANDLE_VALUE) {
@@ -817,6 +878,7 @@ static void test_kl30(const WCHAR *self_exe)
     RemoveDirectoryW(be_dir);
     DeleteFileW(lnch_path);
     DeleteFileW(game_path);
+    RemoveDirectoryW(bin_dir);
     RemoveDirectoryW(dot_dir);
     DeleteFileW(rt_dll64);
     DeleteFileW(rt_dll32);
@@ -834,7 +896,11 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "snu4_child")) return child_snu4_check();
     if (argc >= 2 && !strcmp(argv[1], "dbg5_child")) { dbg5_log("MAIN"); return 0; }
     if (argc >= 2 && !strcmp(argv[1], "rh26_child")) return 42;
-    if (argc >= 2 && !strcmp(argv[1], "kl30_child")) return 77;
+    if (argc >= 2 && !strcmp(argv[1], "kl30_child")) {
+        char leaked[64];
+        if (GetEnvironmentVariableA("TITANIA_ORIG_LAUNCHER_HOST", leaked, sizeof leaked) > 0) return 78;
+        return 77;
+    }
 
     WCHAR self_exe[MAX_PATH];
     GetModuleFileNameW(NULL, self_exe, MAX_PATH);

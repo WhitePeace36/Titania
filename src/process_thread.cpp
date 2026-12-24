@@ -178,8 +178,9 @@ LONG tt_thread_get_nt_priority(tt_thread *t)
     DWORD c = page_class(tt_proc_page_self());
     LONG bp = tt_process_get_base_priority();
     LONG lo = (c == 0x100 || bp >= 16) ? 16 : 1, hi = (c == 0x100 || bp >= 16) ? 31 : 15;
-    LONG p = bp + t->priority;
-    return t->priority == -15 || p < lo ? lo : t->priority == 15 || p > hi ? hi : p;
+    int tp = __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
+    LONG p = bp + tp;
+    return tp == -15 || p < lo ? lo : tp == 15 || p > hi ? hi : p;
 }
 /* CPU sets (SetProcessDefaultCpuSets as logical indexes, 0: none; ntdll_sysinfo.cpp) are soft: they narrow the
  * hard affinity (thread mask within the process mask) but never widen it, and when they share no CPU with it
@@ -396,7 +397,7 @@ BOOL tt_set_thread_priority_local(HANDLE h, int p)
         return TRUE;
     }
     if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    t->priority = p;
+    __atomic_store_n(&t->priority, p, __ATOMIC_RELAXED);
     tt_thread_clear_nt_priority(t);
     return TRUE;
 }
@@ -433,7 +434,7 @@ static WINAPI int tt_GetThreadPriority(HANDLE h)
         return 0x7FFFFFFF; /* THREAD_PRIORITY_ERROR_RETURN */
     }
     if (!thread_access_ok(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0x7FFFFFFF; }
-    return t->priority;
+    return __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
 }
 static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b)
 {
@@ -540,8 +541,9 @@ LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
     ULONG_PTR pm = process_mask();
     ULONG_PTR eff = m & pm;
     if (!eff) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
-    t->affinity = eff;
-    apply_thread(t);
+    tt::ScopedWrLock wlk(tt_threads_lock);
+    __atomic_store_n(&t->affinity, eff, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
     return 0;
 }
 ULONG_PTR tt_thread_get_affinity(const tt_thread *t)
@@ -585,9 +587,14 @@ static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
     DWORD_PTR pm = process_mask();
     if ((m & ~pm) && (uint32_t)m == ~0u) m = pm;   /* Vista+: low 32 bits all-ones requests all process CPUs */
     if (!m || (m & ~pm)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    DWORD_PTR prev = t->affinity ? t->affinity : pm;
-    t->affinity = m;
-    apply_thread(t);
+    DWORD_PTR prev = 0;
+    {
+        tt::ScopedWrLock wlk(tt_threads_lock);
+        DWORD_PTR cur = __atomic_load_n(&t->affinity, __ATOMIC_RELAXED);
+        prev = cur ? cur : pm;
+        __atomic_store_n(&t->affinity, m, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
+    }
     return prev;
 }
 /* one processor group (0) holds every CPU. Unlike SetThreadAffinityMask the mask may leave the process's: the
@@ -648,8 +655,8 @@ static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga
     {
         tt::ScopedWrLock wlk(tt_threads_lock);
         if (mask & ~process_mask()) set_process_mask(0);   /* every CPU of the group */
-        t->affinity = mask ? mask : process_mask();
-        apply_thread(t);
+        __atomic_store_n(&t->affinity, mask ? mask : process_mask(), __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
     }
     return TRUE;
 }
@@ -979,7 +986,7 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
         struct { uint64_t aff; int32_t prio, bp; } out = {};
         out.aff = (uint64_t)tt_thread_get_affinity(t);
         out.prio = (int32_t)tt_thread_get_nt_priority(t);
-        int inc = t->priority;
+        int inc = __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
         out.bp = inc == 15 ? 16 : inc == -15 ? -16 : inc;
         data.assign((const char *)&out, sizeof out);
         return 0;
@@ -994,28 +1001,40 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
     }
     case 3: {   /* ThreadBasePriority / Get/SetThreadPriority (Win32 increment: -15, -2..2, 15) */
         if (!set) {
-            int32_t v = t->priority;
+            int32_t v = __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
             data.assign((const char *)&v, sizeof v);
             return 0;
         }
         if (data.size() != sizeof(int32_t)) return bad;
         int32_t p = 0; memcpy(&p, data.data(), sizeof p);
         if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) return bad;
-        t->priority = p;
+        __atomic_store_n(&t->priority, p, __ATOMIC_RELAXED);
         tt_thread_clear_nt_priority(t);
         data.clear();
         return 0;
     }
-    case 4: {   /* ThreadAffinityMask */
-        if (!set || data.size() != sizeof(uint64_t)) return bad;
+    case 4: {   /* ThreadAffinityMask: 8B (SetThreadAffinityMask strict) or 12B { uint64_t mask; uint32_t nt_mode; } */
+        if (!set || (data.size() != sizeof(uint64_t) && data.size() != 12u)) return bad;
         uint64_t m64 = 0; memcpy(&m64, data.data(), sizeof m64);
-        DWORD_PTR pm = process_mask();
-        DWORD_PTR m = (DWORD_PTR)m64;
-        if ((m & ~pm) && (uint32_t)m64 == ~0u) m = pm;
-        if (!m || (m & ~pm)) return bad;
-        uint64_t prev = t->affinity ? (uint64_t)t->affinity : (uint64_t)pm;
-        t->affinity = m;
-        apply_thread(t);
+        uint32_t nt_mode = 0;
+        if (data.size() == 12u) memcpy(&nt_mode, data.data() + 8, sizeof nt_mode);
+        uint64_t pm = (uint64_t)process_mask(), eff = 0;
+        if (nt_mode) {
+            eff = m64 & pm;
+            if (!eff) return bad;
+        } else {
+            if ((m64 & ~pm) && m64 == 0xFFFFFFFFull) m64 = pm;   /* Vista+: low 32 bits all-ones */
+            if (!m64 || (m64 & ~pm)) return bad;
+            eff = m64;
+        }
+        uint64_t prev = 0;
+        {
+            tt::ScopedWrLock wlk(tt_threads_lock);
+            DWORD_PTR cur = __atomic_load_n(&t->affinity, __ATOMIC_RELAXED);
+            prev = cur ? (uint64_t)cur : pm;
+            __atomic_store_n(&t->affinity, (DWORD_PTR)eff, __ATOMIC_RELAXED);
+            if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
+        }
         data.assign((const char *)&prev, sizeof prev);
         return 0;
     }
@@ -1063,8 +1082,9 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
         DWORD c = page_class(tt_proc_page_self());
         LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15;
         if (!set) {
-            LONG p = class_base(c) + t->priority;
-            uint32_t v = (uint32_t)(t->priority == -15 || p < lo ? lo : t->priority == 15 || p > hi ? hi : p);
+            int tp = __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
+            LONG p = class_base(c) + tp;
+            uint32_t v = (uint32_t)(tp == -15 || p < lo ? lo : tp == 15 || p > hi ? hi : p);
             data.assign((const char *)&v, sizeof v);
             return 0;
         }
@@ -1072,7 +1092,7 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
         int32_t p = 0; memcpy(&p, data.data(), sizeof p);
         if (p < 1 || p > 31) return bad;
         p = p < lo ? lo : p > hi ? hi : p;
-        t->priority = p == lo ? -15 : p == hi ? 15 : p - class_base(c);
+        __atomic_store_n(&t->priority, p == lo ? -15 : p == hi ? 15 : p - class_base(c), __ATOMIC_RELAXED);
         tt_thread_clear_nt_priority(t);
         data.clear();
         return 0;
@@ -1089,9 +1109,9 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
         uint64_t prev = (uint64_t)tt_thread_get_affinity(t);
         {
             tt::ScopedWrLock wlk(tt_threads_lock);
-            if ((DWORD_PTR)m64 & ~process_mask()) set_process_mask(0);
-            t->affinity = m64 ? (DWORD_PTR)m64 : process_mask();
-            apply_thread(t);
+            if (m64 & ~(uint64_t)process_mask()) set_process_mask(0);
+            __atomic_store_n(&t->affinity, m64 ? (DWORD_PTR)m64 : process_mask(), __ATOMIC_RELAXED);
+            if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) apply_thread(t);
         }
         data.assign((const char *)&prev, sizeof prev);
         return 0;
@@ -2315,7 +2335,7 @@ static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD 
         DWORD c = page_class(tt_proc_page_self());
         LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15;
         p = p < lo ? lo : p > hi ? hi : p;
-        t->priority = p == lo ? -15 : p == hi ? 15 : p - class_base(c);   /* the ends are IDLE / TIME_CRITICAL */
+        __atomic_store_n(&t->priority, p == lo ? -15 : p == hi ? 15 : p - class_base(c), __ATOMIC_RELAXED);   /* the ends are IDLE / TIME_CRITICAL */
         tt_thread_clear_nt_priority(t);
         return TRUE;
     }
@@ -2362,8 +2382,9 @@ static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD 
     else if (cls == 2) v[0] = __atomic_load_n(&t->dyn_code_optout, __ATOMIC_RELAXED);
     else if (cls == 1) {
         DWORD c = page_class(tt_proc_page_self());
-        LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15, p = class_base(c) + t->priority;
-        v[0] = (ULONG)(t->priority == -15 || p < lo ? lo : t->priority == 15 || p > hi ? hi : p);
+        int tp = __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
+        LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15, p = class_base(c) + tp;
+        v[0] = (ULONG)(tp == -15 || p < lo ? lo : tp == 15 || p > hi ? hi : p);
     }
     else if (cls == 3) { v[0] = 1; v[1] = __atomic_load_n(&t->throttle[0], __ATOMIC_RELAXED); v[2] = __atomic_load_n(&t->throttle[1], __ATOMIC_RELAXED); }
     if (!tt_mem_writable(info, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }

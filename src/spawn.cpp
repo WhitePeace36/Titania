@@ -2905,6 +2905,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     };
     for (char **e = environ; *e; e++)
         if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "TITANIA_SPAWN_EXE_FD=", 21) &&
+            strncmp(*e, "TITANIA_ORIG_LAUNCHER_HOST=", 27) &&
             strncmp(*e, "TITANIA_LANDLOCK_INHERITED=", 27) &&
             strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_replaced_var(*e)) envp.push_back(*e);
     for (std::string &v : synced) envp.push_back(v.data());

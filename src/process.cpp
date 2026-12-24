@@ -28,6 +28,7 @@
 #include "util/guest_copy.h"
 #include "util/reg_list.h"
 #include "util/win_id.h"
+#include "util/unwind_undo.h"
 #include "proclist.h"
 #include "thread_times.h"
 #include "module_lookup.h"
@@ -1697,16 +1698,22 @@ static inline uint16_t thread_same_teb_flags(const tt_thread *t)
  * callbacks); later threads (including the main thread resumed after CreateRemoteThread) run DLL_THREAD_ATTACH instead.
  * Atomic + futex so no host mutex is ever held across guest DllMain callbacks. */
 static uint32_t proc_init_state;   /* 0 = pending, 1 = running, 2 = done */
+static void finish_process_init(void *)
+{
+    if (__atomic_exchange_n(&proc_init_state, 2u, __ATOMIC_RELEASE) != 2u)
+        tt_futex_wake(&proc_init_state, INT32_MAX);
+}
 static bool ensure_process_init(void)
 {
     uint32_t st = __atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE);
     if (__builtin_expect(st == 2u, 1)) return false;
     uint32_t exp = 0;
     if (__atomic_compare_exchange_n(&proc_init_state, &exp, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt::UnwindUndo guard((void *)1, finish_process_init, true /* at_end */);
         tt_suspended_peb_restore();
         tt_process_attach_all();
-        __atomic_store_n(&proc_init_state, 2u, __ATOMIC_RELEASE);
-        tt_futex_wake(&proc_init_state, INT32_MAX);
+        guard.end();
+        finish_process_init(nullptr);
         return true;
     }
     while (__atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE) == 1u)
@@ -3482,12 +3489,13 @@ bool tt_other_runtime_candidates(char cand[4][PATH_MAX])
 }
 static void run_in_other_runtime(char **argv, const char *exe)
 {
-    int fd = open(exe, O_RDONLY | O_CLOEXEC);
+    bool close_fd = spawn_exe_fd < 0;
+    int fd = close_fd ? open(exe, O_RDONLY | O_CLOEXEC) : spawn_exe_fd;
     if (fd < 0) return;
     uint8_t h[4096];
     ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
     tt_pe_view pv{};
-    if (n < 0x40 || !tt_pe_parse(h, (size_t)n, &pv, false)) { close(fd); return; }
+    if (n < 0x40 || !tt_pe_parse(h, (size_t)n, &pv, false)) { if (close_fd) close(fd); return; }
     uint16_t machine = pv.machine;
     /* an IL-only PE32 image (AnyCPU) runs as 64-bit; one that requires 32 bits (COMIMAGE_FLAGS_32BITREQUIRED,
      * also set for "prefer 32-bit") or has native code (no COMIMAGE_FLAGS_ILONLY) runs in the 32-bit runtime */
@@ -3504,7 +3512,7 @@ static void run_in_other_runtime(char **argv, const char *exe)
         }
         managed = (flags & 1u) && !(flags & 2u);
     }
-    close(fd);
+    if (close_fd) close(fd);
     /* in the 32-bit runtime an AnyCPU program goes to the 64-bit one, as on 64-bit Windows; without a 64-bit
      * runtime it stays (as on 32-bit Windows) */
     bool other = TT_64 ? (machine == 0x14C && !managed) : (machine == 0x8664 || managed);
@@ -3834,12 +3842,19 @@ int main(int argc, char **argv)
     }
     /* a program is a regular file: a FIFO or device by that name blocked the first open() forever (review 88 L5) */
     adopt_spawn_exe_fd();
+    if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
+        if (const char *d = getenv("TT_TEST_PRE_STAT_DELAY_MS"); d && *d) { int ms = atoi(d); if (ms > 0 && ms <= 5000) usleep((useconds_t)ms * 1000); }
     exe_path = resolve_spawn_exe_path(exe_path);
     {
         struct stat st;
         int err = 0;
-        if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) != 0) err = errno;
-        else if (!S_ISREG(st.st_mode)) err = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        if (spawn_exe_fd >= 0) {
+            if (fstat(spawn_exe_fd, &st) != 0) err = errno;
+            else if (!S_ISREG(st.st_mode)) err = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        } else {
+            if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) != 0) err = errno;
+            else if (!S_ISREG(st.st_mode)) err = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        }
         if (err) {
             fprintf(stderr, "titania: cannot read %s\n", exe_path);
             if (tt_process::tt_log_fd() >= 0) {

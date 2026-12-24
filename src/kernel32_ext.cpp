@@ -1051,7 +1051,6 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
         K32(gpa, gpa_t, "GetProcessAffinityMask");
         if (gpa && gpa(hp, &pa, &sa)) s->proc.AffinityMask = pa;
     }
-    extern LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class);
     extern LONG tt_proc_page_base_priority(const tt_proc_page *p, DWORD *out_class);
     extern LONG tt_thread_get_nt_priority(tt_thread *t);
     s->proc.BasePriority = 8;
@@ -1138,7 +1137,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     if (flags & PSS_CAPTURE_THREADS_) {
         uint64_t tt0 = tt_monotonic_100ns(), tc0 = pss_tsc();
         if (is_self) {
-            struct th_snap { DWORD tid; void *teb, *start; ULONG_PTR aff; int prio, base_prio; WORD susp; };
+            struct th_snap { DWORD tid; void *teb, *start; ULONG_PTR aff; int base_prio; WORD susp; };
             std::vector<th_snap> list;
             {
                 tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1147,7 +1146,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
                     WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
                     void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
-                    list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, (int)tt_thread_get_nt_priority(t), total_susp });
+                    list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, (int)tt_thread_get_nt_priority(t), total_susp });
                 }
             }
             std::reverse(list.begin(), list.end());   /* tt_threads is LIFO: creation order, as PssWalkSnapshot's */
@@ -1164,8 +1163,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 e.ProcessId = tt_win_id(pid);
                 e.ThreadId = tt_win_id(ti.tid);
                 e.AffinityMask = ti.aff;
-                e.Priority = ti.prio;
-                e.BasePriority = ti.base_prio;
+                e.Priority = e.BasePriority = ti.base_prio;
                 e.Win32StartAddress = ti.start;
                 e.CaptureTime = now;
                 e.SuspendCount = ti.susp;
@@ -1203,7 +1201,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     e.ProcessId = tt_win_id(pid);
                     e.ThreadId = tt_win_id(tid);
                     e.AffinityMask = s->proc.AffinityMask;
-                    e.BasePriority = (int)s->proc.BasePriority;
+                    e.Priority = e.BasePriority = (int)s->proc.BasePriority;
                     e.CaptureTime = now;
                     s->threads.push_back(e);
                 }
@@ -1296,8 +1294,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                             e.TypeSpecificInformation.Thread.ProcessId = tt_win_id(pid);
                             e.TypeSpecificInformation.Thread.ThreadId = tt_win_id(tt_thread_id(lt));
                             e.TypeSpecificInformation.Thread.AffinityMask = lt->affinity ? lt->affinity : s->proc.AffinityMask;
-                            e.TypeSpecificInformation.Thread.Priority = lt->priority;
-                            e.TypeSpecificInformation.Thread.BasePriority = (int)tt_thread_get_nt_priority(lt);
+                            e.TypeSpecificInformation.Thread.Priority = e.TypeSpecificInformation.Thread.BasePriority = (int)tt_thread_get_nt_priority(lt);
                             void *sa = __atomic_load_n(&lt->win32_start, __ATOMIC_ACQUIRE);
                             e.TypeSpecificInformation.Thread.Win32StartAddress = sa ? sa : (void *)lt->start;
                         } else {
@@ -1309,7 +1306,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                             e.TypeSpecificInformation.Thread.ThreadId = tt_win_id(tt_rthread_tid(o.get()));
                             tt_object *rp = o->u.thread.proc;
                             tt_proc_page *pg = !ended && rp && rp->u.process.pid > 0 ? tt_proc_page_of(rp, (int)rp->u.process.pid) : nullptr;
-                            e.TypeSpecificInformation.Thread.BasePriority = pg ? (int)tt_proc_page_base_priority(pg, nullptr) : 8;
+                            e.TypeSpecificInformation.Thread.Priority = e.TypeSpecificInformation.Thread.BasePriority = pg ? (int)tt_proc_page_base_priority(pg, nullptr) : 8;
                         }
                         break;
                     case TT_OBJ_MUTEX: {
