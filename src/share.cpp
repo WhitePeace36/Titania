@@ -43,6 +43,7 @@
 #include "util/readdir.h"
 #include "util/share_hold.h"
 #include "util/share_map.h"
+#include "util/keep_errno.h"
 #include "util/run_dir.h"
 #include "util/fnv1a.h"
 #include <dirent.h>
@@ -637,6 +638,7 @@ void tt_share_close(tt_object *o)
  * an unlock: a child between fork and exec has the same open file description and would keep the lock after a close (MPR-1) */
 tt_share *tt_share_map(dev_t dev, ino_t ino)
 {
+    tt::KeepErrno keep_errno;
     entry *e = enter(dev, ino);
     if (!e) return nullptr;
     if (!e->maps++) lock_wait(e, B_MAPPED, F_RDLCK);
@@ -654,6 +656,7 @@ void tt_share_unmap(tt_share *s)
 }
 DWORD tt_share_cut(int fd, const struct stat &st, off_t size)
 {
+    tt::KeepErrno keep_errno;
     entry *e = S_ISREG(st.st_mode) ? enter(st.st_dev, st.st_ino) : nullptr;
     const bool ask = e && !e->maps;
     /* (an error that is no refusal, as a file system without locks gives it, refuses nothing) */
