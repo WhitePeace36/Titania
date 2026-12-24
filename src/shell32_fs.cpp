@@ -1480,11 +1480,26 @@ static WINAPI DWORD tt_SheChangeDirExA(char *path) { return tt_SheChangeDirA(pat
 /* the current directory's drive, 0 for A: (SheSetCurDrive's numbering); -1 for a UNC current directory */
 static WINAPI int tt_SheGetCurDrive(void)
 {
-    WCHAR cwd[MAX_PATH + 1];
     auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
-    DWORD n = gcd ? gcd(MAX_PATH + 1, cwd) : 0;
-    if (n < 2 || n > MAX_PATH || cwd[1] != ':') return -1;
-    WCHAR c = cwd[0] >= 'a' && cwd[0] <= 'z' ? (WCHAR)(cwd[0] - 32) : cwd[0];
+    if (!gcd) return -1;
+    WCHAR stack[MAX_PATH + 1];
+    std::vector<WCHAR> heap;
+    WCHAR *cwd = stack;
+    DWORD cap = MAX_PATH + 1, n = 0;
+    for (int tries = 0; tries < 4; tries++) {
+        n = gcd(cap, cwd);
+        if (!n) return -1;
+        if (n < cap) break;
+        if (n > 32768u) return -1;
+        heap.resize((size_t)n + 1u);
+        cwd = heap.data();
+        cap = (DWORD)heap.size();
+    }
+    if (n >= cap) return -1;
+    const WCHAR *p = cwd;
+    if (n >= 6 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\' && p[5] == ':') { p += 4; n -= 4; }
+    if (n < 2 || p[1] != ':') return -1;
+    WCHAR c = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : p[0];
     return c >= 'A' && c <= 'Z' ? c - 'A' : -1;
 }
 /* SHInitRestricted (#244): starts SHRestricted over (Titania reads the policy keys on every call, nothing is

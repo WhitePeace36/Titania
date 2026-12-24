@@ -11914,3 +11914,13 @@ src/kernelbase_p3_ext.cpp       ^test_loader_actctx_nls_1440\b
 src/kernel32_ext.cpp            ^test_loader_actctx_nls_1440\b
 src/nls.cpp                     ^test_loader_actctx_nls_1440\b
 tests/test_loader_actctx_nls_1440.c ^test_loader_actctx_nls_1440\b
+# test_sec_acls_shell_1440: SY-OWNER-1, SW-10, LI-5, ANSI1-2, UNF-7, H7S-7, H7P-13
+src/security_objects.cpp           ^test_sec_acls_shell_1440 main\b
+src/netapi32.cpp                   ^test_sec_acls_shell_1440 main\b
+src/netapi32_ext.cpp               ^test_sec_acls_shell_1440 main\b
+src/shell32_fs.cpp                 ^test_sec_acls_shell_1440 main\b
+src/shell32_pidl.cpp               ^test_sec_acls_shell_1440 main\b
+src/ntdll_sysadmin_syscalls.cpp    ^test_sec_acls_shell_1440 main\b
+src/advapi32_lsa_efs_safer.cpp     ^test_sec_acls_shell_1440 ansi1_2\b
+src/samlib.cpp                     ^test_sec_acls_shell_1440 ansi1_2\b
+tests/test_sec_acls_shell_1440.c   ^test_sec_acls_shell_1440\b
