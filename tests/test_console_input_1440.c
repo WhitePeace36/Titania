@@ -580,7 +580,7 @@ static ULONGLONG queued(HANDLE f)              /* (one read, near to what is mea
     DWORD n;
     if (!ReadFile(f, s, sizeof s - 1, &n, NULL)) n = 0;
     s[n] = 0;
-    return sscanf(s, "%llu %llu", &ran, &wait) == 2 ? wait : 0;
+    return sscanf(s, "%llu %llu", &ran, &wait) == 2 && ran ? wait : ~0ull;   /* (0: it never waited; bug: that was taken for a failed read) */
 }
 static DWORD WINAPI typed_line(void *a) { (void)a; sign("asked"); type(L"ab\r"); read_line(NULL); return 0; }
 /* ends while a thread of it reads keys */
@@ -777,7 +777,7 @@ static int jobs(const char *what, const char *arg)
             look();
             QueryPerformanceCounter(&t[1]);
             const ULONGLONG q2 = queued(f);
-            CHECK(q && q2 >= q);
+            CHECK(~q && ~q2 && q2 >= q);
             const int others = (int)((q2 - q) / 1000);   /* (another program had the CPU) */
             if (i % 2) look();
             sprintf(b, "%d %d us", i, (int)((t[1].QuadPart - t[0].QuadPart) * 1000000 / hz.QuadPart) - others);
