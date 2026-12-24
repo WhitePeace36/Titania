@@ -3602,7 +3602,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         pthread_mutex_lock(&mu_);
         old = std::move(script_host_);
         pthread_mutex_unlock(&mu_);
-        if (old) old->close_all();
+        if (!old) return;
+        tt_mshtml::tt_mshtml_dom_drop_script(dom_tree_);
+        old->close_all();
     }
 
     void teardown_cycles()

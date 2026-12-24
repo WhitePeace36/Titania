@@ -11782,6 +11782,32 @@ void tt_mshtml_dom_close_activex(const std::shared_ptr<DomTree> &tree)
     }
 }
 
+static void take_script_links_locked(DomNode *cur, std::vector<std::shared_ptr<VariantBox>> &boxes,
+                                     std::vector<std::shared_ptr<EventTargetStore>> &stores, size_t depth = 0)
+{
+    if (!cur || depth > kMaxDomDepth) return;
+    stores.push_back(cur->ev_store_);
+    for (auto &e : cur->expandos_) {
+        if (!e.second || (e.second->v.vt != VT_DISPATCH && e.second->v.vt != VT_UNKNOWN)) continue;
+        if (DomAttr *a = cur->find_attr_locked(e.first)) boxes.push_back(a->set_value_locked(a->value_locked()));
+        boxes.push_back(std::move(e.second));
+    }
+    for (DomNode *ch : cur->children_) take_script_links_locked(ch, boxes, stores, depth + 1);
+}
+
+/* The page's scripts end: handlers and objects they gave its elements go (bug: a handler has its element among its variables and
+ * the element the handler, so neither was ever freed, nor the document's tree). An element the program holds goes on without them. */
+void tt_mshtml_dom_drop_script(const std::shared_ptr<DomTree> &tree)
+{
+    if (!tree) return;
+    std::vector<std::shared_ptr<VariantBox>> boxes;   /* released off-lock */
+    std::vector<std::shared_ptr<EventTargetStore>> stores;
+    pthread_mutex_lock(&tree->mu_);
+    take_script_links_locked(tree->root_, boxes, stores);
+    pthread_mutex_unlock(&tree->mu_);
+    for (const auto &st : stores) tt_mshtml_ev_drop_handlers(st);
+}
+
 static DomNode *find_node_by_id_or_name_locked(DomNode *cur, const std::u16string &nm, size_t depth = 0)
 {
     if (!cur || depth > kMaxDomDepth) return nullptr;

@@ -4,15 +4,18 @@
  *   test_script_limits_1440 levels | memory | recursion | timeout js|vbs
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py)
- * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1):
- *   test_script_limits_1440 names | variable | depth | lists */
+ * and calls and arguments (RSLM-10 to RSLM-14, SCRO-1), objects in cycles (LEAK-1):
+ *   test_script_limits_1440 names | variable | depth | lists | cycles | documents (LEAK-2)
+ *   test_script_limits_1440 cost calls N */
 #define COBJMACROS
 #include <windows.h>
+#include <psapi.h>
 #include <ole2.h>
 #include <oleauto.h>
 #include <activscp.h>
 #include <dispex.h>
 #include <ocidl.h>
+#include <mshtml.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -489,6 +492,156 @@ static void lists(void)
     }
 }
 
+/* LEAK-1: what only has itself is freed while the engine is open, what the program or the script has stays */
+static LONG probe_refs; static IDispatch *again; static int again_n;
+static ULONG WINAPI p_add(IDispatch *d) { (void)d; return ++probe_refs; }
+static ULONG WINAPI p_rel(IDispatch *d) { (void)d; return --probe_refs; }
+static HRESULT WINAPI p_qi(IDispatch *d, REFIID iid, void **out) { if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDispatch)) { probe_refs++; *out = d; return S_OK; } *out = NULL; return E_NOINTERFACE; }
+static HRESULT call(IDispatch *fn, VARIANT *res)
+{
+    DISPPARAMS none = { 0 };
+    return IDispatch_Invoke(fn, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &none, res, NULL, NULL);
+}
+static HRESULT WINAPI p_names(IDispatch *d, REFIID iid, LPOLESTR *w, UINT n, LCID l, DISPID *id) { (void)d; (void)iid; (void)w; (void)n; (void)l; *id = DISPID_UNKNOWN; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI p_invoke(IDispatch *d, DISPID id, REFIID iid, LCID l, WORD fl, DISPPARAMS *p, VARIANT *r, EXCEPINFO *x, UINT *a)   /* the program calls the script from within a script */
+{
+    (void)d; (void)id; (void)iid; (void)l; (void)fl; (void)p; (void)x; (void)a;
+    for (int i = 0; again && i < again_n; i++) call(again, NULL);
+    if (r) { V_VT(r) = VT_I4; V_I4(r) = 1; } return S_OK;
+}
+static IDispatchVtbl probe_vtbl = { p_qi, p_add, p_rel, h_count, h_info, p_names, p_invoke };
+static IDispatch probe = { &probe_vtbl };
+static IDispatch *function(const WCHAR *name)
+{
+    IDispatch *all = NULL; VARIANT v; DISPPARAMS none = { 0 }; DISPID id; LPOLESTR w = (LPOLESTR)name; VariantInit(&v);
+    HRESULT hr = IActiveScript_GetScriptDispatch(engine, NULL, &all);
+    if (hr == S_OK) hr = IDispatch_GetIDsOfNames(all, &IID_NULL, &w, 1, 0, &id);
+    if (hr == S_OK) hr = IDispatch_Invoke(all, id, &IID_NULL, 0, DISPATCH_PROPERTYGET, &none, &v, NULL, NULL);
+    if (hr != S_OK || V_VT(&v) != VT_DISPATCH) { printf("FAIL %ls is no function: %08lx\n", name, (unsigned long)hr); exit(1); }
+    IDispatch_Release(all); return V_DISPATCH(&v);
+}
+static size_t memory_used(void) { PROCESS_MEMORY_COUNTERS_EX m = { sizeof m }; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m); return m.PrivateUsage; }
+#define LOOP "function work() { var all = arguments, o = { a: 1 }, p = { o: o }; o.p = p; return (function () { return o.a + 1; })(); }"
+static void cycles(void)
+{
+    VARIANT v, res; IDispatch *fn, *held; HRESULT hr; size_t was;
+    start(FALSE);
+    IS(LOOP " var kept = { n: 7 }; kept.self = kept; kept.get = function () { return this.self.n; };"
+       "function counter() { var n = 0, o = {}; o.o = o; return function () { o.o.o.n = ++n; return o.n; }; } var c2 = counter(); c2(); var none = 0;", "none", "0");
+    again = function(L"work");
+    /* the program's own references: a function with its variables, an object of the script in the program's hands only */
+    fn = function(L"counter"); hr = call(fn, &res); CHECK(hr == S_OK && V_VT(&res) == VT_DISPATCH, "counter: %08lx", (unsigned long)hr);
+    IDispatch_Release(fn); held = V_DISPATCH(&res); hr = call(held, &res); CHECK(hr == S_OK && V_I4(&res) == 1, "%08lx, %ld", (unsigned long)hr, V_I4(&res));
+    /* what two objects of a cycle have in common, a prototype */
+    IDispatch *proto = NULL;
+    IS("function family() { function F() {} F.prototype.p = 5; var a = new F(), b = new F(); a.s = b; b.s = a; return F.prototype; } none = 0;", "none", "0");
+    fn = function(L"family"); hr = call(fn, &res); CHECK(hr == S_OK && V_VT(&res) == VT_DISPATCH, "family: %08lx", (unsigned long)hr);
+    IDispatch_Release(fn); proto = V_DISPATCH(&res);
+    /* an object of the program in a cycle */
+    IS("function take(p) { var o = { p: p }; o.o = o; } none = 1;", "none", "1");
+    fn = function(L"take"); V_VT(&v) = VT_DISPATCH; V_DISPATCH(&v) = &probe;
+    DISPPARAMS one = { &v, NULL, 1, 0 };
+    hr = IDispatch_Invoke(fn, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    CHECK(hr == S_OK && probe_refs == 1, "take: %08lx, %ld references", (unsigned long)hr, probe_refs);
+    for (int i = 0; i < 1000; i++) if ((hr = call(again, &res)) != S_OK || V_VT(&res) != VT_I4 || V_I4(&res) != 2) { CHECK(0, "call %d: %08lx, %ld", i, (unsigned long)hr, V_I4(&res)); break; }
+    was = memory_used();
+    for (int i = 0; i < 6000; i++) if ((hr = call(again, &res)) != S_OK || V_VT(&res) != VT_I4 || V_I4(&res) != 2) { CHECK(0, "call %d: %08lx, %ld", i, (unsigned long)hr, V_I4(&res)); break; }
+    was = memory_used() - was;
+    CHECK((SSIZE_T)was < 5 << 20, "6000 calls keep %ld KB", (long)((SSIZE_T)was / 1024));   /* (without a collection 36 MB, on i386 24 MB) */
+    CHECK(!probe_refs, "an object of the program in a cycle has %ld references", probe_refs);
+    V_VT(&v) = VT_DISPATCH; V_DISPATCH(&v) = proto;
+    IS("function p_of(o) { none = o.p; } none = 0;", "none", "0");
+    IDispatch *p_of = function(L"p_of"); hr = IDispatch_Invoke(p_of, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    IS("none += 0;", "none", "5"); IDispatch_Release(p_of); IDispatch_Release(proto); V_DISPATCH(&v) = &probe;
+    hr = call(held, &res); CHECK(hr == S_OK && V_VT(&res) == VT_I4 && V_I4(&res) == 2, "the held function: %08lx, %ld", (unsigned long)hr, V_I4(&res));
+    IS("none = kept.get() + ' ' + kept.self.self.n + ' ' + c2() + ' ' + work();", "none", "7 7 2 2");
+    /* calls of the program within an evaluation: what stands on the script's side of it stays */
+    again_n = 1500;
+    hr = IDispatch_Invoke(fn, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    IS("function within(p) { var a = [1, { b: 2 }]; a.push(a); return [{ c: 3 }, p(), a, (function () { var q = { q: 4 }; q.me = q; p(); return q; })()]; } none = 2;", "none", "2");
+    IDispatch *in = function(L"within");
+    hr = IDispatch_Invoke(in, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, &res, NULL, NULL);
+    CHECK(hr == S_OK && V_VT(&res) == VT_DISPATCH, "within: %08lx", (unsigned long)hr);
+    for (int i = 0; i < 1500; i++) call(again, NULL);
+    IS("function look(r) { none = r[0].c + r[2][1].b + r[2][2][2].length + r[3].me.me.q; }", "none", "2");
+    IDispatch *look = function(L"look"); one.rgvarg = &res;
+    hr = IDispatch_Invoke(look, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &one, NULL, NULL, NULL);
+    IS("none += 0;", "none", "12");
+    CHECK(hr == S_OK, "look: %08lx", (unsigned long)hr);
+    VariantClear(&res); IDispatch_Release(look); IDispatch_Release(in); IDispatch_Release(fn); IDispatch_Release(again); again = NULL;
+    stop();
+    CHECK(!probe_refs, "after the engine's end %ld references", probe_refs);
+    hr = call(held, &res); CHECK(FAILED(hr), "a function of a closed engine: %08lx", (unsigned long)hr);
+    IDispatch_Release(held);
+}
+/* LEAK-2: a page whose elements have handlers and properties of its script goes with its document; an element the program has stays */
+static IHTMLDocument3 *page(void)
+{
+    static const char text[] = "<html><body><div id=\"a\">one</div><div id=\"b\">two</div><script>var e = document.getElementById('a'), q = 5;"
+        "e.f = function () { e.className = 'hit' + q; }; e.x = e; e.y = { me: e }; e.n = 7;"
+        "(function () { var b = document.getElementById('b'); b.f = function () { b.className = 'hit'; }; b.other = e; e.other = b; })();"
+        "</script></body></html>";
+    static const GUID clsid = { 0x25336920, 0x03F9, 0x11CF, { 0x8F, 0xD0, 0x00, 0xAA, 0x00, 0x68, 0x6F, 0x13 } };
+    IPersistStreamInit *load = NULL; IStream *stm = NULL; IHTMLDocument3 *doc = NULL; MSG m; LARGE_INTEGER zero = { 0 };
+    HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistStreamInit, (void **)&load);
+    if (hr == S_OK) hr = CreateStreamOnHGlobal(NULL, TRUE, &stm);
+    if (hr == S_OK) hr = IStream_Write(stm, text, sizeof text - 1, NULL);
+    if (hr == S_OK) hr = IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+    if (hr == S_OK) hr = IPersistStreamInit_Load(load, stm);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    if (hr == S_OK) hr = IPersistStreamInit_QueryInterface(load, &IID_IHTMLDocument3, (void **)&doc);
+    if (hr != S_OK) { printf("FAIL no page: %08lx\n", (unsigned long)hr); exit(1); }
+    IStream_Release(stm); IPersistStreamInit_Release(load);
+    return doc;
+}
+static IHTMLElement *element(IHTMLDocument3 *doc, const WCHAR *id)
+{
+    IHTMLElement *e = NULL; BSTR b = SysAllocString(id); HRESULT hr = IHTMLDocument3_getElementById(doc, b, &e); SysFreeString(b);
+    if (hr != S_OK || !e) { printf("FAIL no element %ls: %08lx\n", id, (unsigned long)hr); exit(1); }
+    return e;
+}
+static void handler(IHTMLDocument3 *doc, const WCHAR *id)   /* its function f gets the clicks, as onclick and with attachEvent */
+{
+    IHTMLElement *e = element(doc, id); IHTMLElement2 *e2 = NULL; VARIANT f; VARIANT_BOOL ok = 0; BSTR n = SysAllocString(L"f"), ev = SysAllocString(L"onclick"); VariantInit(&f);
+    HRESULT hr = IHTMLElement_getAttribute(e, n, 0, &f);
+    if (hr == S_OK) hr = V_VT(&f) == VT_DISPATCH ? IHTMLElement_put_onclick(e, f) : E_FAIL;
+    if (hr == S_OK) hr = IHTMLElement_QueryInterface(e, &IID_IHTMLElement2, (void **)&e2);
+    if (hr == S_OK) { hr = IHTMLElement2_attachEvent(e2, ev, V_DISPATCH(&f), &ok); IHTMLElement2_Release(e2); }
+    if (hr != S_OK || !ok) { printf("FAIL no handler for %ls: %08lx\n", id, (unsigned long)hr); exit(1); }
+    VariantClear(&f); SysFreeString(n); SysFreeString(ev); IHTMLElement_Release(e);
+}
+static void class_is(IHTMLElement *e, const WCHAR *want)
+{
+    BSTR b = NULL; HRESULT hr = IHTMLElement_get_className(e, &b);
+    CHECK(hr == S_OK && !lstrcmpW(b ? b : L"", want), "the class is \"%ls\", not \"%ls\" (%08lx)", b ? b : L"", want, (unsigned long)hr); SysFreeString(b);
+}
+static void documents(void)
+{
+    IHTMLDocument3 *doc = page(); IHTMLElement *a = element(doc, L"a"), *b = element(doc, L"b"); BSTR text = NULL, name = SysAllocString(L"n"); VARIANT v; size_t was = 0;
+    handler(doc, L"a"); handler(doc, L"b"); class_is(a, L""); IHTMLElement_click(a); class_is(a, L"hit5"); IHTMLElement_click(b); class_is(b, L"hit");
+    IHTMLDocument3_Release(doc);
+    HRESULT hr = IHTMLElement_get_innerText(a, &text); CHECK(hr == S_OK && text && !lstrcmpW(text, L"one"), "the held element: %08lx, \"%ls\"", (unsigned long)hr, text ? text : L"none");
+    SysFreeString(text); text = SysAllocString(L"new"); CHECK((hr = IHTMLElement_put_className(a, text)) == S_OK, "%08lx", (unsigned long)hr); class_is(a, L"new");
+    VariantInit(&v); hr = IHTMLElement_getAttribute(a, name, 0, &v); CHECK(hr == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) == 7, "a number stays: %08lx, type %d", (unsigned long)hr, V_VT(&v));
+    IHTMLElement_click(a); class_is(a, L"new");
+    SysFreeString(name); SysFreeString(text); IHTMLElement_Release(a); IHTMLElement_Release(b);
+    for (int i = 0; i < 220; i++) { if (i == 20) was = memory_used(); doc = page(); handler(doc, L"a"); handler(doc, L"b"); IHTMLDocument3_Release(doc); }
+    was = memory_used() - was;
+    CHECK((SSIZE_T)was < 1 << 20, "200 documents keep %ld KB", (long)((SSIZE_T)was / 1024));
+}
+static void cost_calls(int n)   /* the program calls a function that makes one, n times */
+{
+    VARIANT res; int sum = 0;
+    start(FALSE);
+    CHECK(run(LOOP) == S_OK, "the function"); again = function(L"work");
+    LARGE_INTEGER t0, t1, f; size_t was = memory_used(); QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < n; i++) if (call(again, &res) == S_OK) sum += V_I4(&res);
+    QueryPerformanceCounter(&t1); was = memory_used() - was;
+    CHECK(sum == 2 * n, "%d calls give %d", n, sum);
+    printf("%d calls: %ld ms, %ld KB more\n", n, (long)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart), (long)((SSIZE_T)was / 1024));
+    IDispatch_Release(again); again = NULL; stop();
+}
+
 /* RSLM-5: cscript //T:n and WScript.Timeout end a script that runs longer */
 static void timeout(const char *kind)   /* js or vbs */
 {
@@ -544,6 +697,8 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "recursion")) recursion();
     else if (!strcmp(mode, "memory")) memory();
     else if (!strcmp(mode, "names")) names();
+    else if (!strcmp(mode, "cycles")) cycles();
+    else if (!strcmp(mode, "documents")) documents();
     else if (!strcmp(mode, "variable")) variable();
     else if (!strcmp(mode, "lists")) lists();
     else if (!strcmp(mode, "depth")) {
@@ -556,8 +711,9 @@ int main(int argc, char **argv)
         HANDLE t = CreateThread(NULL, 1 << 20, levels, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
+    else if (!strcmp(mode, "cost") && argc > 3 && !strcmp(argv[2], "calls")) cost_calls(atoi(argv[3]));
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | depth | lists | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | timeout js|vbs | names | variable | depth | lists | cycles | documents | cost put|get|calls N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;

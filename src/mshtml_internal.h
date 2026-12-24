@@ -299,6 +299,7 @@ HRESULT tt_mshtml_dom_elements_from_point(const std::shared_ptr<DomTree> &tree, 
 void tt_mshtml_dom_run_pending_scripts(const std::shared_ptr<DomTree> &tree);
 void tt_mshtml_dom_fire_body_onload(const std::shared_ptr<DomTree> &tree);
 void tt_mshtml_dom_close_activex(const std::shared_ptr<DomTree> &tree);
+void tt_mshtml_dom_drop_script(const std::shared_ptr<DomTree> &tree);
 HRESULT tt_mshtml_dom_bind_activex_event(const std::shared_ptr<DomTree> &tree, const std::u16string &target_id,
                                          const std::u16string &event_name, IDispatch *handler);
 HRESULT tt_mshtml_dom_get_named_element(const std::shared_ptr<DomTree> &tree, const std::u16string &name,
@@ -394,6 +395,7 @@ struct EventChainNode {
 };
 
 std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store();
+void tt_mshtml_ev_drop_handlers(const std::shared_ptr<EventTargetStore> &st);
 HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
                             const VARIANT &v, bool ie9);
 HRESULT tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,

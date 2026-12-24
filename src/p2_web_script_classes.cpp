@@ -8166,6 +8166,8 @@ struct ScriptRuntimeState {
     std::vector<VbsClassDef> vbs_classes;
     std::vector<ScriptDispatchObj *> vbs_live_instances; /* non-owning, guarded by mu; unregistered in ~ScriptDispatchObj */
     std::vector<ScriptDispatchObj *> js_live_objects; /* non-owning, guarded by mu; unregistered in ~ScriptDispatchObj */
+    LONG running = 0;            /* atomic: ScriptRunning, on every thread */
+    size_t js_collect_at = 1024; /* guarded by mu: so many live objects start the next collection (ScriptRunning) */
     std::vector<const std::unordered_map<std::u16string, VarBox> *> vbs_unit_consts_stack; /* guarded by mu */
     IVariantChangeType_ *vct = nullptr; /* non-owning, guarded by mu + try_addref_atomic(vct_refs) */
     LONG *vct_refs = nullptr;
@@ -8199,6 +8201,25 @@ struct ScriptRuntimeState {
         p0.reset(); p1.reset(); p2.reset(); p3.reset(); p4.reset();
         p5.reset(); p6.reset(); p7.reset(); p8.reset(); p9.reset(); p10.reset();
         pthread_mutex_destroy(&mu);
+    }
+};
+/* A call or a text of the program's is running, also a builtin. When the outermost one of the thread is over and the live objects
+ * have doubled, those that only have each other are freed (bug: they stayed until the engine was closed, and each call that makes
+ * a function is one). Never within an evaluation, which has pointers without a reference. */
+static thread_local int g_script_running = 0;
+static void script_run_unwound(void *running) { if (running) { g_script_running--; __atomic_sub_fetch((LONG *)running, 1, __ATOMIC_ACQ_REL); } }
+static void script_collect_grown(const std::shared_ptr<ScriptRuntimeState> &st);
+struct ScriptRunning {
+    std::shared_ptr<ScriptRuntimeState> st;
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) ScriptRunning(bool on, const std::shared_ptr<ScriptRuntimeState> &of)
+        : st(on ? of : nullptr), on_unwind(st ? &st->running : nullptr, script_run_unwound) { if (st) { g_script_running++; __atomic_add_fetch(&st->running, 1, __ATOMIC_ACQ_REL); } }
+    ~ScriptRunning()
+    {
+        on_unwind.end();
+        if (!st) return;
+        const LONG others = __atomic_sub_fetch(&st->running, 1, __ATOMIC_ACQ_REL);
+        if (--g_script_running == 0 && !others && !st->is_vbscript) script_collect_grown(st);
     }
 };
 static void script_exec_unwound(void *p)   /* an exception out of a script call: the runtime does not run a script any more */
@@ -8554,6 +8575,7 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     std::u16string custom_type_name_;
     std::u16string vbs_default_member_;
     uint8_t vbs_tracked_ = 0;
+    uint32_t live_place_ = 0; /* in the state's vbs_live_instances or js_live_objects; its lock */
     uint8_t vbs_terminated_ = 0;
     std::u16string context_item_;
     std::u16string proc_body_;
@@ -8582,6 +8604,14 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     ScriptDispatchObj *next_waiting_ = nullptr; /* of Release */
     ScriptDispatchObj *running_ = nullptr; /* of a CallFrame: the VBScript Function or Property Get it runs (proc_name_ is its name) */
 
+    void enter_live_locked(std::vector<ScriptDispatchObj *> &v) { live_place_ = (uint32_t)v.size(); v.push_back(this); }
+    void leave_live_locked(std::vector<ScriptDispatchObj *> &v)   /* (bug: a search from the front, slower with each object that lives) */
+    {
+        v[live_place_] = v.back();
+        v[live_place_]->live_place_ = live_place_;
+        v.pop_back();
+    }
+
     ~ScriptDispatchObj()
     {
         pthread_mutex_lock(&g_live_sd_mu);
@@ -8589,18 +8619,12 @@ class ScriptDispatchObj final : public IDispatchEx_ {
         pthread_mutex_unlock(&g_live_sd_mu);
         if (vbs_tracked_ && state_) {
             pthread_mutex_lock(&state_->mu);
-            auto &v = state_->vbs_live_instances;
-            for (size_t i = 0; i < v.size(); i++) {
-                if (v[i] == this) { v[i] = v.back(); v.pop_back(); break; }
-            }
+            leave_live_locked(state_->vbs_live_instances);
             pthread_mutex_unlock(&state_->mu);
         }
         if (js_tracked_ && state_) {
             pthread_mutex_lock(&state_->mu);
-            auto &v = state_->js_live_objects;
-            for (size_t i = 0; i < v.size(); i++) {
-                if (v[i] == this) { v[i] = v.back(); v.pop_back(); break; }
-            }
+            leave_live_locked(state_->js_live_objects);
             pthread_mutex_unlock(&state_->mu);
         }
         std::vector<Prop> trash;
@@ -8704,7 +8728,7 @@ public:
         pthread_mutex_unlock(&g_live_sd_mu);
         if (state_ && !state_->is_vbscript) {
             pthread_mutex_lock(&state_->mu);
-            state_->js_live_objects.push_back(this);
+            enter_live_locked(state_->js_live_objects);
             js_tracked_ = 1;
             pthread_mutex_unlock(&state_->mu);
         }
@@ -8943,7 +8967,7 @@ public:
         pthread_mutex_lock(&state_->mu);
         if (!__atomic_load_n(&vbs_tracked_, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&vbs_tracked_, 1, __ATOMIC_RELEASE);
-            state_->vbs_live_instances.push_back(this);
+            enter_live_locked(state_->vbs_live_instances);
         }
         pthread_mutex_unlock(&state_->mu);
     }
@@ -9675,6 +9699,7 @@ public:
     {
         if (pvarRes) tt_VariantInit(pvarRes);
         if (is_closed()) return E_UNEXPECTED_;
+        ScriptRunning running(enter_script, state_);
         if (tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(state_);
         if (builtin_id_ != JSB_NONE) {
             return script_invoke_builtin(this, builtin_id_, this_val, args, pvarRes, pspCaller);
@@ -11028,6 +11053,22 @@ static void script_collect_garbage(const std::shared_ptr<ScriptRuntimeState> &st
     for (size_t i = 0; i < nodes.size(); i++) {
         if (!alive[i]) nodes[i]->clear_props();
     }
+}
+
+static void script_collect_grown(const std::shared_ptr<ScriptRuntimeState> &st)
+{
+    pthread_mutex_lock(&st->mu);
+    const bool due = st->js_live_objects.size() >= st->js_collect_at;
+    pthread_mutex_unlock(&st->mu);
+    if (!due) return;
+    g_script_running++;   /* what the program does in a Release starts no other one */
+    tt::UnwindUndo on_unwind(&g_script_running, script_count_unwound);
+    script_collect_garbage(st);
+    on_unwind.end();
+    g_script_running--;
+    pthread_mutex_lock(&st->mu);
+    st->js_collect_at = std::max<size_t>(1024, st->js_live_objects.size() * 2);
+    pthread_mutex_unlock(&st->mu);
 }
 
 static HRESULT script_raise_interrupt(const std::shared_ptr<ScriptRuntimeState> &st, ULONG line_num)
@@ -27161,6 +27202,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                               DWORD flags, VARIANT *pvarResult,
                               DWORD src_ctx, ULONG start_line, bool detached = false)
     {
+        ScriptRunning running(true, rt_);
         ComBox<IActiveScriptSite_> site_ref;
         ComBox<ScriptDispatchObj> gd;
         if (detached) {
