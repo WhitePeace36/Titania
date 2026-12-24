@@ -1627,6 +1627,27 @@ wayland_tests() {  # compositor-label
         else cannot_run "GDI pixels on screen (WM_PAINT fill, GetDC drawing)" "weston-screenshooter failed"; fi
         rm -rf "$sd"
     fi
+    # windows made transparent with DwmExtendFrameIntoClientArea or DwmEnableBlurBehindWindow were black: one after the other over
+    # a green window, the program says which colours the compositor's picture must have
+    for dm in "0 2" "3 5" "6 7" "8 9" "10 12" "13 15"; do
+        dn="test_dwm_glass_1440 shots $dm (windows with a sheet of glass, margins of 0 and 1, blur: what is behind them, on screen)"
+        [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "$dn" || continue
+        sd=$(mktemp -d); k=${dm% *}; bad=
+        (cd $T && TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania test_dwm_glass_1440.exe shots "Z:$sd" $dm >"$sd/out" 2>&1) & gp=$!
+        while [ $k -le ${dm#* } ]; do
+            shown "DWM GLASS SHOWN $k "; mkdir "$sd/p$k"; (cd "$sd/p$k" && weston-screenshooter >/dev/null 2>&1); : >"$sd/$k"
+            want=$(sed -n "s/^DWM GLASS SHOWN $k \([^:]*\): *\(.*[0-9]\).*/\2/p" "$sd/out")
+            sed -n "s/^DWM GLASS SHOWN $k \([^:]*\):.*/shot $k, \1:/p" "$sd/out" | tr -d '\r\n' >>"$sd/res"
+            got=$(cd $T && python3 ../../gen/png_colors.py "$sd/p$k"/*.png $want 2>&1) && [ -n "$want" ] || bad="$bad $k"
+            echo "" $got >>"$sd/res"
+            k=$((k+1))
+        done
+        wait $gp || cannot_run "$dn" "its program ended with exit code $?"
+        run "$dn" "^ok" sh -c "cat '$sd/res'; grep FAIL '$sd/out'; [ -z '$bad' ] && grep -q 'DWM GLASS OK' '$sd/out' && echo ok || { echo 'FAIL: shots$bad'; exit 1; }"
+        rm -rf "$sd"
+    done
+    run "test_dwm_glass_1440 opaque (windows that stay opaque: buffers without alpha, opaque regions; WAYLAND_DEBUG)" "GLASS WIRE OK" \
+        sh -c "out=\$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_dwm_glass_1440.exe opaque 2>&1); rc=\$?; printf '%s\n' \"\$out\" | awk -f ../../tests/glass_wire.awk || exit 1; exit \$rc"
     # another process's child window in a host window: its pixels on screen (the compositor's screenshot)
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "embedded child of another process on screen (its red and blue halves)"; then
         sd=$(mktemp -d)

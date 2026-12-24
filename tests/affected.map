@@ -11278,3 +11278,11 @@ src/util/uevent.h            ^(test_power_1440 supply|setupapi)\b
 tests/test_power_1440.c      ^test_power_1440\b
 tests/power.sh               ^test_power_1440\b
 tests/fake_power.py          ^test_power_1440\b
+src/misc.cpp                   ^test_dwm_glass_1440\b
+src/user32_ext.cpp             ^test_dwm_glass_1440\b
+src/user32_window.cpp          ^test_dwm_glass_1440\b
+src/gdi_region.cpp             ^test_dwm_glass_1440\b
+src/wayland_surface.cpp        ^test_dwm_glass_1440\b
+src/wayland_popup.cpp          ^test_dwm_glass_1440\b
+tests/test_dwm_glass_1440.c    ^test_dwm_glass_1440\b
+tests/glass_wire.awk           ^test_dwm_glass_1440\b
