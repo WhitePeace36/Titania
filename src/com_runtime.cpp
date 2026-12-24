@@ -292,6 +292,7 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
 }
 
 void tt_winrt_apartment_ended(long apt);   /* src/winrt.cpp */
+static void com_unload_all_servers(void);
 void tt_com_revoke_apartment(long apt)
 {
     tt_winrt_apartment_ended(apt);
@@ -318,6 +319,8 @@ void tt_com_revoke_apartment(long apt)
     { extern void tt_marshal_revoke_apartment(long apt); tt_marshal_revoke_apartment(apt); }
     { extern void tt_oleclip_apartment_teardown(long apt); tt_oleclip_apartment_teardown(apt); }
     for (tt::IUnknown *o : drop) tt_com_safe_release(o);             /* outside the lock: Release may re-enter COM */
+    extern bool tt_com_has_any_apartment(void);
+    if (!tt_com_has_any_apartment()) com_unload_all_servers();
 }
 
 static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *obj, DWORD ctx, DWORD flags, DWORD *cookie)
@@ -415,7 +418,8 @@ static WINAPI HRESULT tt_CoSuspendClassObjects(void)
 /* ------------------------------------------------------------------ in-process servers from the registry */
 
 namespace {
-struct server_dll { HMODULE mod; bool probing = false; bool used = false; };
+enum : uint8_t { SRV_MOD_STA = 1, SRV_MOD_FREE = 2, SRV_MOD_BOTH = 4 };
+struct server_dll { HMODULE mod; bool probing = false; bool used = false; uint8_t models = 0; uint64_t ok_since_100ns = 0; };
 pthread_mutex_t servers_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<server_dll> servers;
 
@@ -428,7 +432,7 @@ void guid_key(const GUID &g, WCHAR *out, const char *prefix, const char *suffix)
 }
 typedef LONG (WINAPI *reggetvalue_t)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 /* the default value of HKCR\CLSID\{clsid}\<sub>: the merged view, per-user registrations first (src/registry.cpp) */
-bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
+bool class_value_view(const GUID &clsid, const char *sub, DWORD rrf_view, WCHAR *out, DWORD bytes)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     static reggetvalue_t rgv;
@@ -436,10 +440,33 @@ bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
     WCHAR key[160];
     guid_key(clsid, key, "CLSID\\", sub);
     DWORD n = bytes;
-    return !rgv((HKEY)(ULONG_PTR)0x80000000 /* HKCR */, key, nullptr, 0x2 /* RRF_RT_REG_SZ: REG_EXPAND_SZ comes back expanded */, nullptr, out, &n) && out[0];
+    return !rgv((HKEY)(ULONG_PTR)0x80000000 /* HKCR */, key, nullptr, 0x2u | rrf_view, nullptr, out, &n) && out[0];
+}
+bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
+{
+    return class_value_view(clsid, sub, 0, out, bytes);
+}
+}
+static bool wcs_ieq_ascii(const WCHAR *w, const char *a);
+namespace {
+uint8_t class_threading_model(const GUID &clsid)
+{
+    tt_reg_system reg_sys_;
+    static reggetvalue_t rgv;
+    if (!rgv) rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
+    WCHAR key[160], tm[32] = {};
+    guid_key(clsid, key, "CLSID\\", "\\InprocServer32");
+    DWORD n = sizeof tm;
+    if (rgv((HKEY)(ULONG_PTR)0x80000000 /* HKCR */, key, (const WCHAR *)u"ThreadingModel", 0x2u, nullptr, tm, &n) || !tm[0])
+        return SRV_MOD_STA;
+    if (wcs_ieq_ascii(tm, "free")) return SRV_MOD_FREE;
+    if (wcs_ieq_ascii(tm, "both") || wcs_ieq_ascii(tm, "neutral")) return SRV_MOD_BOTH;
+    return SRV_MOD_STA;
 }
 }
 bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes) { return class_value(clsid, sub, out, bytes); }
+bool tt_com_class_value_view(const GUID &clsid, const char *sub, DWORD rrf_view, WCHAR *out, DWORD bytes) { return class_value_view(clsid, sub, rrf_view, out, bytes); }
+extern HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID &iid, void **out);
 namespace {
 bool parse_guid(const WCHAR *s, GUID *g)
 {
@@ -457,7 +484,7 @@ GUID treat_as(const GUID &clsid)
     }
     return cur;
 }
-HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out);
+HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out, uint8_t model = SRV_MOD_BOTH);
 /* classes every Windows registers for its own system DLLs, served by Titania's builtin DLL or the native one that takes
  * its place (DirectDraw: d7vk, src/proton.cpp), so activation goes through the DLL search like Windows' registry path:
  * CLSID_DirectDraw, CLSID_DirectDraw7, CLSID_DirectDrawClipper; the CLR hosting classes of mscoree.dll (CorRuntimeHost,
@@ -530,7 +557,7 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
     }
     if (!found) {
         if (ctx & CLSCTX_LOCAL_SERVER) {
-            HRESULT hr = orpc::local_class_object(clsid, iid, out);
+            HRESULT hr = tt_orpc_local_class_object_ctx(clsid, ctx, iid, out);
             if (hr != REGDB_E_CLASSNOTREG) return hr;
         }
         if (tt_debug) {
@@ -541,7 +568,8 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
         }
         return REGDB_E_CLASSNOTREG;
     }
-    HRESULT hr = server_class_object(path, clsid, iid, out);
+    uint8_t model = from_handler ? (uint8_t)SRV_MOD_STA : class_threading_model(clsid);
+    HRESULT hr = server_class_object(path, clsid, iid, out, model);
     if (hr == (HRESULT)0x80040111 && from_handler && is_ole32_dll_path(path)) {
         DefaultHandlerFactory *f = new (std::nothrow) DefaultHandlerFactory(clsid);
         if (!f) return E_OUTOFMEMORY;
@@ -550,7 +578,7 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
     }
     return hr;
 }
-HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out)
+HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out, uint8_t model)
 {
     WCHAR *p = path;                                        /* "quoted path" */
     if (*p == '"') { p++; for (WCHAR *q = p; *q; q++) if (*q == '"') { *q = 0; break; } }
@@ -567,8 +595,8 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
     HRESULT hr = dgco(clsid, iid, out);
     bool dup = false;
     pthread_mutex_lock(&servers_lock);
-    for (server_dll &s : servers) if (s.mod == m) { s.used = true; dup = true; break; }
-    if (!dup) servers.push_back({ m, false, true });
+    for (server_dll &s : servers) if (s.mod == m) { s.used = true; s.models |= model; s.ok_since_100ns = 0; dup = true; break; }
+    if (!dup) servers.push_back({ m, false, true, model, 0 });
     pthread_mutex_unlock(&servers_lock);
     if (dup) api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);   /* one reference per server is enough */
     return hr;
@@ -798,6 +826,71 @@ HRESULT create_global_options(const GUID &iid, void **out)
     return hr;
 }
 TT_COM_CLASS(GlobalOptions, CLSID_GlobalOptions, create_global_options)
+}
+ULONG_PTR tt_com_exception_handling(void) { return __atomic_load_n(&global_options[0], __ATOMIC_RELAXED); }
+bool tt_com_seh_filter(const EXCEPTION_RECORD *rec, void *)
+{
+    if (!rec) return false;
+    DWORD code = rec->ExceptionCode;
+    ULONG_PTR mode = tt_com_exception_handling();
+    if (mode == 2 /* COMGLB_EXCEPTION_DONOT_HANDLE_ANY */) return false;
+    if (mode == 1 /* COMGLB_EXCEPTION_DONOT_HANDLE_FATAL */) {
+        switch (code) {
+        case 0xC0000005u: /* STATUS_ACCESS_VIOLATION */
+        case 0xC0000006u: /* STATUS_IN_PAGE_ERROR */
+        case 0xC000001Du: /* STATUS_ILLEGAL_INSTRUCTION */
+        case 0xC0000025u: /* STATUS_NONCONTINUABLE_EXCEPTION */
+        case 0xC00000FDu: /* STATUS_STACK_OVERFLOW */
+        case 0xC0000374u: /* STATUS_HEAP_CORRUPTION */
+        case 0xC0000409u: /* STATUS_STACK_BUFFER_OVERRUN */
+        case 0x80000003u: /* STATUS_BREAKPOINT */
+        case 0x80000004u: /* STATUS_SINGLE_STEP */
+            return false;
+        default:
+            return true;
+        }
+    }
+    return code != 0x80000003u && code != 0x80000004u;
+}
+HRESULT tt_com_seh_hresult(DWORD code)
+{
+    if (code && (LONG)code >= 0 && code <= 0xFFFFu) return (HRESULT)(0x80070000u | code);
+    return (HRESULT)0x80010105u; /* RPC_E_SERVERFAULT */
+}
+bool tt_com_in_input_sync_call(void)
+{
+    typedef DWORD (WINAPI *isme_t)(void *);
+    static isme_t isme;
+    isme_t fn_p = __atomic_load_n(&isme, __ATOMIC_ACQUIRE);
+    if (!fn_p) {
+        fn_p = (isme_t)tt_builtin_lookup("user32", "InSendMessageEx");
+        if (fn_p) __atomic_store_n(&isme, fn_p, __ATOMIC_RELEASE);
+    }
+    return fn_p && (fn_p(nullptr) & 0x9u) == 0x1u /* ISMEX_SEND && !ISMEX_REPLIED */;
+}
+tt::IUnknown *tt_com_ei_take(void)
+{
+    typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
+    static gei_t gei;
+    gei_t fn_p = __atomic_load_n(&gei, __ATOMIC_ACQUIRE);
+    if (!fn_p) {
+        fn_p = (gei_t)tt_builtin_lookup("ole32", "GetErrorInfo");
+        if (fn_p) __atomic_store_n(&gei, fn_p, __ATOMIC_RELEASE);
+    }
+    tt::IUnknown *ei = nullptr;
+    if (fn_p) fn_p(0, &ei);
+    return ei;
+}
+void tt_com_ei_set(tt::IUnknown *ei)
+{
+    typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
+    static sei_t sei;
+    sei_t fn_p = __atomic_load_n(&sei, __ATOMIC_ACQUIRE);
+    if (!fn_p) {
+        fn_p = (sei_t)tt_builtin_lookup("ole32", "SetErrorInfo");
+        if (fn_p) __atomic_store_n(&sei, fn_p, __ATOMIC_RELEASE);
+    }
+    if (fn_p) fn_p(0, ei);
 }
 /* a builtin DLL's DllGetClassObject: needs no apartment, unlike CoGetClassObject */
 HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out)
@@ -1110,16 +1203,37 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     obj->Release();
     return got == n ? S_OK : got ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
 }
+static void com_unload_all_servers(void)
+{
+    std::vector<HMODULE> unload;
+    pthread_mutex_lock(&servers_lock);
+    for (size_t i = 0; i < servers.size();) {
+        if (!servers[i].probing) {
+            unload.push_back(servers[i].mod);
+            servers.erase(servers.begin() + (long)i);
+        } else i++;
+    }
+    pthread_mutex_unlock(&servers_lock);
+    auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
+    for (HMODULE m : unload) fl(m);
+}
 static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
 {
-    (void)delay; (void)reserved;
-    if (tt_com_apartment() < 0) return;   /* Windows: no-op on threads where COM is not initialized */
+    (void)reserved;
+    long apt = tt_com_apartment();
+    if (apt < 0) return;   /* Windows: no-op on threads where COM is not initialized */
+    bool is_sta = apt > 0;
     typedef HRESULT (WINAPI *dcun_t)(void);
     std::vector<HMODULE> cand, ok_unload, unload;
-    /* Snapshot non-probing servers and mark them probing so no concurrent call frees them while we call DllCanUnloadNow unlocked. */
+    /* Snapshot all non-probing servers and mark them probing so no concurrent call frees them while we call
+     * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for
+     * non-matching ThreadingModel/apartment combinations). */
     pthread_mutex_lock(&servers_lock);
     for (server_dll &s : servers) {
-        if (!s.probing) { s.probing = true; s.used = false; cand.push_back(s.mod); }
+        if (s.probing) continue;
+        s.probing = true;
+        s.used = false;
+        cand.push_back(s.mod);
     }
     pthread_mutex_unlock(&servers_lock);
     if (cand.empty()) return;
@@ -1128,14 +1242,31 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         dcun_t can = (dcun_t)gpa(m, "DllCanUnloadNow");
         if (can && can() == S_OK) ok_unload.push_back(m);
     }
+    uint64_t now_100ns = tt_monotonic_100ns();
+    if (!now_100ns) now_100ns = 1;
+    uint64_t delay_100ns = (uint64_t)(delay == 0xFFFFFFFFu ? 600000u : delay) * 10000ull;
     pthread_mutex_lock(&servers_lock);
     for (HMODULE m : cand) {
         bool want = false;
         for (HMODULE u : ok_unload) if (u == m) { want = true; break; }
         for (size_t i = 0; i < servers.size(); i++) {
             if (servers[i].mod != m) continue;
-            if (want && !servers[i].used) { unload.push_back(m); servers.erase(servers.begin() + (long)i); }
-            else servers[i].probing = false;
+            bool eligible = is_sta ? ((servers[i].models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
+                                   : ((servers[i].models & (SRV_MOD_FREE | SRV_MOD_BOTH)) != 0);
+            if (want && !servers[i].used && eligible) {
+                bool immediate = is_sta && (servers[i].models == SRV_MOD_STA);
+                if (!servers[i].ok_since_100ns) servers[i].ok_since_100ns = now_100ns;
+                uint64_t need = immediate ? 0 : delay_100ns;
+                if (need == 0 || (now_100ns - servers[i].ok_since_100ns) >= need) {
+                    unload.push_back(m);
+                    servers.erase(servers.begin() + (long)i);
+                } else {
+                    servers[i].probing = false;
+                }
+            } else {
+                if (!want || servers[i].used) servers[i].ok_since_100ns = 0;
+                servers[i].probing = false;
+            }
             break;
         }
     }
@@ -1144,7 +1275,11 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     for (HMODULE m : unload) fl(m);
 }
 static WINAPI void tt_CoFreeUnusedLibraries(void) { tt_CoFreeUnusedLibrariesEx(0xFFFFFFFF, 0); }
-static WINAPI void tt_CoFreeAllLibraries(void) { tt_CoFreeUnusedLibrariesEx(0, 0); }
+static WINAPI void tt_CoFreeAllLibraries(void)
+{
+    if (tt_com_apartment() < 0) return;
+    com_unload_all_servers();
+}
 /* external references go through the standard stub manager (marshal.cpp) */
 extern HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases);
 static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases)
