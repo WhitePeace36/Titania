@@ -546,7 +546,7 @@ def jobs_case(name, arg):
     elif name == "cmd":                        # Ctrl+C, Ctrl+Break and cmd.exe: sweep301 to 303, 452 to 454, 456, 457 cmd.*
         cmd, z = [sys.argv[-2], "C:\\windows\\system32\\cmd.exe"], lambda p: "Z:" + os.path.abspath(p).replace("/", "\\")
         child = '"%s" jobs ' % z(sys.argv[-1])
-        late = {"child late": "thread", "set late": "thread", "twice": "thread", "own late": "signal", "nul late": "signal"}.get(arg)
+        late = {"child late": "thread", "set late": "thread", "twice": "thread", "own late": "signal", "nul late": "signal", "end TERM": "thread", "end HUP": "thread"}.get(arg)
         if late:                               # cmd.exe hears of it 0.3 s later: in its signal handler, or on the thread of its control handler
             os.environ.update(TITANIA_TEST_HOOKS="1", TITANIA_TEST_CTRL_LATE=late)
         arg = arg.replace(" late", "")
@@ -581,6 +581,45 @@ def jobs_case(name, arg):
             for o, n in (out, 4), (j.out, 3):
                 check(o.count(b"[after] [-1073741510]") == o.count(b"^CTerminate batch job (Y/N)? ") == o.count(b"Terminate") == n, "%r" % o)
                 check(o.count(b"^CTerminate batch job (Y/N)? n\r") == 1, "the answer from the pipe: %r" % o)
+            return bad
+        if arg[:4] == "end ":                  # the signal of a closed window ends the program first: nothing of the batch file runs after it
+            sig, ran = getattr(signal, "SIG" + arg[4:]), os.environ["SIGNS"] + "ran"
+            p = subprocess.Popen(cmd + ["/c", batch(child + "sleep\r\necho x>>" + z(ran))], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+                                 preexec_fn=lambda: signal.signal(sig, signal.SIG_DFL))
+            check(p.stdout.read(1) == b"R", "it did not start")
+            os.killpg(p.pid, sig)
+            got = p.stdout.read(), p.wait(5)
+            check(got == (b"", -sig) and not os.path.exists(ran), "%r, the next line ran: %s" % (got, os.path.exists(ran)))
+            return bad
+        if arg == "codes":                     # nobody presses anything
+            with open(os.environ["SIGNS"] + "w.bat", "w", newline="") as f:
+                f.write("@reg query HKCU\\nosuch 2>nul\r\n")
+            lines = "@echo off\r\ncd /d %s\r\n" % z(os.environ["SIGNS"]) + "".join('cmd /c "%s" >nul\r\necho %%errorlevel%%\r\n' % l for l, _ in CODES)
+            r = subprocess.run(cmd + ["/c", batch(lines)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            for (l, code), got in zip(CODES, r.stdout.decode().split("\r\n")):
+                check(got == str(code), "%s ended with %s, not %d" % (l, got, code))
+            check(r.returncode == 3, "it ended with %s" % r.returncode)
+            for more, out in ("", b""), (" & echo x", b"x\r\n"):   # no batch file, no event: that exit code says nothing and stays
+                r = subprocess.run(cmd + ("/c cmd /c exit -1073741510" + more).split(" "), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                check((r.stdout, r.stderr, r.returncode) == (out, b"", 0x3A), "%r" % (r,))
+            return bad
+        if arg in OUTPUTS:
+            line, to, line_end, said, code = OUTPUTS[arg]
+            name = os.environ["SIGNS"] + "out"
+            open(name, "w").close()
+            there = lambda: open(name, "rb").read()
+            j = Job(["sh", "-c", 'exec "$0" "$@" ' + to.replace("OUT", name)] + cmd + ["/c", batch(line.replace("SLEEP", child + "sleep").replace("OUT", z(name)))])
+            check(j.until(lambda: there()[:1] == b"R" or there()[-2:] == b". " and waits(j), 4), "it did not start")
+            time.sleep(0.05)
+            os.write(j.fd, b"\x03")
+            question = b"Terminate batch job (Y/N)? "
+            check(j.until(lambda: question in (there() if to else j.out) and reads(j), 3), "no question")
+            check(there() == said.encode(), "%r" % there())
+            os.write(j.fd, line_end + b"\r")
+            check(j.finish(5) == code, "it ended with %s" % j.code)
+            after = b"[after] [%d]\r\n" % (0 if line == "pause" else -1073741510) if code == 3 else b""
+            check(there() == said.encode() + (after if to else b"") and (to or after.strip() in j.out), "%r" % there())
+            check(j.out.count(b"^C") == (line != "pause") and j.out.count(question) == (not to), "the terminal")   # (its own ^C; pause turns its echo off)
             return bad
         if arg in RECORDED:
             line, sig, given, out, err, code = RECORDED[arg]
@@ -822,8 +861,8 @@ CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoader
 
 GROUPS = {"events": [("close", how) for how in ("HUP 1", "HUP 0", "TERM 1", "terminal 1", "terminal 0", "HUP hang", "TERM none")] + [("attach", ""), ("children", "go"), ("children", "silent")],
           "cmd": [("cmd", how) for how in ("prompt", "child", "yes", "no", "alone", "set", "pause", "loop", "loop 0", "loop one", "loop wrap", "own", "walk")],
-          "nobody": [("cmd", how) for how in ("nobody", "group break", "group c", "group stop", "group nul", "nul", "nul break")],
-          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break prompt", "prompt n", "prompt y", "input nul", "input file", "commands")]}
+          "nobody": [("cmd", how) for how in ("nobody", "group break", "group c", "group stop", "group nul", "nul", "nul break", "codes")],
+          "late": [("cmd", how) for how in ("child late", "set late", "own late", "nul late", "twice", "type", "break prompt", "prompt n", "prompt y", "input nul", "input file", "commands", "end TERM", "end HUP")]}
 # cmd.exe without a terminal: its command line (bat: that line in a batch file), the event, its input (None: NUL, bytes: a pipe, a string: a file),
 # its output, its error output if that goes elsewhere, its exit code. As recorded: win-26100-q1440 run29, sweep452 to 454, 456, 457
 ENDED, INT, BREAK = "R^CQUESTION%s\r\n[after] [-1073741510]\r\n", signal.SIGINT, signal.SIGQUIT
@@ -846,7 +885,20 @@ RECORDED = {
     "commands from a pipe": ("", INT, b"SLEEP\r\necho after\r\nexit 5\r\n", "", None, 5),
     "commands and Break": ("", BREAK, b"SLEEP\r\necho after\r\nexit 5\r\n", "", None, 5),
 }
-GROUPS["recorded"] = [("cmd", how) for how in list(RECORDED) + ["prompt line", "half line", "pause alone", "break child", "break set", "break pause", "break yes", "break loop wrap"]]
+# the same with a terminal: the line of the batch file, where cmd.exe's output goes, the answer, what is in that file at the question, the exit code
+OUTPUTS = {
+    "to a file n": ("SLEEP", ">OUT 2>&1", b"n", "R^CTerminate batch job (Y/N)? ", 3),
+    "to a file y": ("SLEEP", ">OUT 2>&1", b"y", "R^CTerminate batch job (Y/N)? ", 255),
+    "without errors": ("SLEEP", ">OUT", b"n", "RTerminate batch job (Y/N)? ", 3),
+    "pause to a file": ("pause", ">OUT 2>&1", b"n", "Press any key to continue . . . ^C\r\nTerminate batch job (Y/N)? ", 3),
+    "own redirection": ("SLEEP >OUT", "", b"n", "R", 3),
+}
+# exit codes of cmd /c without an event: not recorded, as before this topic (question 53)
+CODES = [(l, 7) for l in ("cmd /c exit 7 & echo a", "cmd /c exit 7 || echo a", "(cmd /c exit 7) & echo a", "cmd /c exit 7 & set v=1", "cmd /c exit 7 & rem", "cmd /c exit 7 & title a",
+                          "if 1==1 cmd /c exit 7 & echo a", "(cmd /c exit 7 & echo a)", "for %%i in (1) do cmd /c exit 7 & echo a", "call cmd /c exit 7 & echo a", "call cmd /c exit 7 || echo a")]
+CODES += [(l, 1) for l in ("reg query HKCU\\nosuch 2>nul & echo a", "reg query HKCU\\nosuch 2>nul || echo a", "reg query HKCU\\nosuch 2>nul & set v=1",
+                           "w.bat & echo a", "w.bat || echo a", "call w.bat & echo a", "(call w.bat) & echo a")]
+GROUPS["recorded"] = [("cmd", how) for how in list(RECORDED) + list(OUTPUTS) + ["prompt line", "half line", "pause alone", "break child", "break set", "break pause", "break yes", "break loop wrap"]]
 
 
 def jobs():

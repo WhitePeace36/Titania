@@ -1170,7 +1170,8 @@ void ctrl_close(int sig, siginfo_t *si, void *)
     const char ev = 2;
     const struct itimerspec at = { { 1, 0 }, { ctrl_limit_ms / 1000, ctrl_limit_ms % 1000 * 1000000L } };
     if (si && si->si_code == SI_TIMER) ctrl_default_end(__atomic_load_n(&ctrl_closing, __ATOMIC_ACQUIRE));
-    else if (!__atomic_load_n(&ctrl_any, __ATOMIC_ACQUIRE) || !__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) ctrl_default_end(sig);
+    /* cmd.exe (ctrl_counts) has nothing to save: at once, before its main thread runs the next line of a batch file */
+    else if (!__atomic_load_n(&ctrl_any, __ATOMIC_ACQUIRE) || !__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) || __atomic_load_n(&ctrl_counts, __ATOMIC_ACQUIRE)) ctrl_default_end(sig);
     /* (once: the shell and the kernel both send SIGHUP) */
     else if (__atomic_compare_exchange_n(&ctrl_closing, &none, sig, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         ssize_t w = -1;

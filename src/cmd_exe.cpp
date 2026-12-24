@@ -81,7 +81,7 @@ struct Local { std::vector<ws> env; ws cwd; bool delayed; bool ext_on; };
 enum Ctrl { NONE, GOTO, EXIT_CTX, EXIT_PROC };
 Ctrl ctrl = NONE;
 int errorlevel = 0, exit_code = 0;
-bool of_program = false;   /* errorlevel is a program's exit code: cmd /c does not end with it when the line goes on (cmd.c.cmd_c.program_handles_it_and_echo) */
+bool of_program = false;   /* errorlevel is a program's exit code: after an event cmd /c does not end with it when the line goes on (cmd.c.cmd_c.program_handles_it_and_echo) */
 bool echo_on = true, delayed = false, ext_on = true;
 std::vector<Ctx> ctxs;
 std::vector<Local> locals;
@@ -2947,12 +2947,13 @@ bool interrupted()
 {
     const bool event = pending(), program = by_code || caught;
     if (!event && !by_code) return false;
+    if (!event && ctxs.empty()) { by_code = false; return false; }   /* recorded without an event only in a batch file */
     const IO con = { GetStdHandle_()((DWORD)-10), GetStdHandle_()((DWORD)-11), GetStdHandle_()((DWORD)-12) };
     DWORD code = CONTROL_C_EXIT, m;
     if (!caught && (by_code || !ctxs.empty()) && !(event && typed_here() && GetConsoleMode_()(con.err, &m))) fail(con, u"^C");
     by_code = caught = false;
     take();
-    if (ctxs.empty() && program && (!event || for_vars.empty())) return false;   /* the rest of the line runs (cmd.c.prompt.program_and_echo) */
+    if (ctxs.empty() && program && for_vars.empty()) return false;   /* the rest of the line runs (cmd.c.prompt.program_and_echo) */
     if (!ctxs.empty()) {
         const bool console = GetConsoleMode_()(con.in, &m), user = can_answer();
         for (;;) {
@@ -3284,7 +3285,7 @@ int cmd_exec_cmdline(const ws &s, IO io)
         int rc = run_text(expand_percent(c), io, false);
         const bool ends = ctrl == EXIT_PROC && (mode == 'c' || !aborted);
         aborted = false;
-        if (mode == 'c' || ends) return ends ? exit_code : (rc || of_program ? rc : errorlevel);
+        if (mode == 'c' || ends) return ends ? exit_code : (rc || (of_program && came) ? rc : errorlevel);
         ctrl = NONE;
     }
     /* commands from standard input */
