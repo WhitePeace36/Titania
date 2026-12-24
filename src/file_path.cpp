@@ -1792,7 +1792,7 @@ static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short
                 char matched[NAME_MAX + 1];
                 if (tt_resolve_comp_in_dir(cur_unix.c_str(), comp.c_str(), cl, matched))
                     on_disk = matched;
-                else if (want_short) {   /* there without the points and blanks at its end, which Win32 ignores: Windows 11 leaves it as written */
+                else if (want_short) {   /* there without the points and blanks at its end, which Win32 ignores: Windows 11 leaves "f.txt." as written */
                     size_t tl = comp.find_last_not_of(". ") + 1;
                     as_written = tl && tl < cl && tt_resolve_comp_in_dir(cur_unix.c_str(), comp.c_str(), tl, matched);
                     if (as_written) on_disk = matched;
@@ -1800,9 +1800,8 @@ static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short
             }
             if (want_short) {
                 char sh[16];
-                if (as_written) out += comp;
-                else if (tt_dir_short_name(cur_unix.c_str(), on_disk.c_str(), sh)) out += sh;
-                else out += on_disk;
+                if (tt_dir_short_name(cur_unix.c_str(), on_disk.c_str(), sh)) out += sh;
+                else out += as_written ? comp : on_disk;
             } else {
                 /* Windows GetLongPathName resolves on-disk case/expansion for 8.3 components on every segment,
                  * while preserving caller case for already-long non-8.3 components (kernel32:path:829, Don't Starve). */
@@ -1961,6 +1960,8 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
     }
     WCHAR here[4];
     if (tt_win_path_is_prefixed_volume(r) && r[48] == '\\' && !r[49]) {   /* a volume's root (FindFirstVolume): its drive's */
+        extern int tt_kernel_info_caller(void);   /* security.cpp */
+        if (tt_kernel_info_caller() == 2) return 1;   /* the anonymous logon may not open it (recorded, sweep182) */
         here[0] = tt_fp::volume_letter(std::string(r + 10, r + 48)); here[1] = ':'; here[2] = '\\'; here[3] = 0;
         p = here;
     }

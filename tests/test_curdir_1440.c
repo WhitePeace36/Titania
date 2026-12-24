@@ -128,6 +128,10 @@ static void drive_types(void)
     CHECK(GetDriveTypeW(v) == DRIVE_FIXED, "%ls: %u", v, GetDriveTypeW(v));
     WideCharToMultiByte(CP_ACP, 0, v, -1, a, MAX_PATH, NULL, NULL);
     CHECK(GetDriveTypeA(a) == DRIVE_FIXED, "%s: %u", a, GetDriveTypeA(a));
+    /* the same files: q1440.volume.anonymous.GetDriveTypeW.volume_root OK 1 */
+    CHECK(ImpersonateAnonymousToken(GetCurrentThread()), "ImpersonateAnonymousToken");
+    const UINT anonymous = GetDriveTypeW(v);
+    CHECK(RevertToSelf() && anonymous == DRIVE_NO_ROOT_DIR && GetDriveTypeW(v) == DRIVE_FIXED, "anonymous: %u", anonymous);
     HANDLE h = FindFirstVolumeW(w, MAX_PATH);
     CHECK(h != INVALID_HANDLE_VALUE, "FindFirstVolumeW");
     do {
@@ -157,6 +161,15 @@ static void short_names(void)
         CHECK(GetFileAttributesExW(s, GetFileExInfoStandard, &d) && d.nFileSizeLow == 5, "\"%ls\": \"%ls\" leads nowhere", rows[i].name, s);
     }
     DeleteFileW(in(base, L"f.txt")); DeleteFileW(in(base, L"a long name.text"));
+    /* a name that has a short one gives it, whatever is written behind it (CDR-1) */
+    const WCHAR *folder = in(base, L"A long folder"), *file = in(folder, L"long file name");
+    CHECK(CreateDirectoryW(folder, NULL) && put(file, "12345"), "folder");
+    static const WCHAR *const both[] = { L"A long folder\\long file name", L"A long folder\\long file name.", L"A long folder\\long file name ", L"A long folder.\\long file name", L"A long folder.\\long file name." };
+    for (int i = 0; i < 5; i++) {
+        *s = 0;
+        CHECK(GetShortPathNameW(in(base, both[i]), s, MAX_PATH) && wcslen(s) > 17 && !wcscmp(s + wcslen(s) - 18, L"\\ALONGF~1\\LONGFI~1"), "\"%ls\": \"%ls\"", both[i], s);
+    }
+    CHECK(DeleteFileW(file) && RemoveDirectoryW(folder), "folder: left over");
     static const WCHAR *const same[] = { L"C:\\windows.", L"C:\\windows.\\system32", L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\windows",
         L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\windows\\system32" };
     for (int i = 0; i < 4; i++) {
