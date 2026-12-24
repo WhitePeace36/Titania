@@ -3528,7 +3528,7 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
     for (int round = 1;; round++) {
         const uint32_t seen = tt_vm_away_seen();
         void *p = vm_map_try(addr, size, prot, flags);
-        if (p || round == 8 || !tt_vm_away_wait(seen)) return p;
+        if (p || round == 8 || !vm_away_wait(seen, addr && errno == EEXIST)) return p;   /* (bug: a view refused at an address in use emptied what the heaps keep) */
     }
 }
 void tt_vm_unmap(void *addr, size_t size)
