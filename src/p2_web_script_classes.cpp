@@ -9089,12 +9089,13 @@ public:
     }
     /* Of a CallFrame: nm with n arguments is a call of the function that runs here (only its bare name is the variable for the
      * result; bug: the variable was read, fact(n - 1) in fact was empty), and *fn becomes that function. A result that is an array
-     * or an object and gets another number of arguments than the function has is asked for its element. */
-    bool calls_itself(const std::u16string &nm, size_t n, VARIANT *fn = nullptr)
+     * or an object already is asked for its element when it is read, and when it gets another number of arguments than the function
+     * has. (read: what Windows does with as many arguments as the function has is not recorded; the element, as before) */
+    bool calls_itself(const std::u16string &nm, size_t n, bool read, VARIANT *fn = nullptr)
     {
         if (!running_ || !script_ieq(proc_name_, nm)) return false;
-        if (n != running_->proc_params_copy().size())
-            if (VarBox vb = find_value(nm, false); vb && ((vb->v.vt & VT_ARRAY) || vb->v.vt == VT_DISPATCH)) return false;
+        if (read || n != running_->proc_params_copy().size())
+            if (VarBox vb = find_value(nm, false); vb && ((vb->v.vt & VT_ARRAY) || (vb->v.vt == VT_DISPATCH && vb->v.pdispVal))) return false;
         if (fn) { running_->AddRef(); fn->vt = VT_DISPATCH; fn->pdispVal = static_cast<IDispatch *>(running_); }
         return true;
     }
@@ -10642,7 +10643,7 @@ struct VbsHostRefs {
                 if (!inner.empty() && inner.find('(') == std::u16string::npos) {
                     std::vector<std::u16string> parts;
                     script_split_top(inner, ',', parts, true);
-                    if (scope->calls_itself(base, parts.size())) return;
+                    if (scope->calls_itself(base, parts.size(), true)) return;
                     for (const auto &p : parts) {
                         VARIANT iv; tt_VariantInit(&iv);
                         if (SUCCEEDED(script_eval_expr(scope, st, script_trim(p), &iv, 1))) {
@@ -14385,7 +14386,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (!is_str) return (HRESULT)0x800A138Du; /* TypeError: String expected */
         }
         if (!out) return S_OK;
-        std::u16string s = this_val ? script_to_string(*this_val, false) : u"";
+        std::u16string s, own;
+        if (this_val && !script_str_add(&s, script_text_of(*this_val, false, &own))) return script_out_of_memory(st);
         if (bid == JSB_STR_TOSTRING || bid == JSB_STR_VALUEOF) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s); return S_OK; }
         if (bid == JSB_STR_HTML) {
             std::u16string m = fn ? fn->proc_name_copy() : u"";
@@ -14702,7 +14704,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         if (bid == JSB_STR_TRIM) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_trim(s)); return S_OK; }
         if (bid == JSB_STR_CONCAT) {
-            for (size_t i = 0; i < args.size(); i++) if (!script_str_add(&s, arg_str(i))) return script_out_of_memory(st);
+            for (size_t i = 0; i < args.size(); i++) if (!script_str_add(&s, script_text_of(args[i], false, &own))) return script_out_of_memory(st);
             return script_give_text(st, s, {}, out);
         }
         if (bid == JSB_STR_REPLACE) {
@@ -20316,7 +20318,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             if (!handled_local && scope && callee_is_ident) {
                 VARIANT fn; tt_VariantInit(&fn);
-                const bool again = vbs && scope->calls_itself(callee, args.size(), &fn);
+                const bool again = vbs && scope->calls_itself(callee, args.size(), want_res, &fn);
                 const VarBox arr = vbs && !again ? scope->array_box(callee) : VarBox();   /* (bug: a copy of the array for each element read) */
                 bool got = again || arr || scope->get_member(callee, &fn);
                 if (!got && !vbs && st) {
@@ -22504,7 +22506,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     if (host_found) { if (FAILED(hr)) return hr; handled_call = true; }
                     else {
                         VARIANT fn; tt_VariantInit(&fn);
-                        if (scope->calls_itself(ce.substr(0, sp), 0, &fn) || scope->get_member(ce.substr(0, sp), &fn) ||
+                        if (scope->calls_itself(ce.substr(0, sp), 0, false, &fn) || scope->get_member(ce.substr(0, sp), &fn) ||
                             (st && [&]() { ComBox<ScriptDispatchObj> gs; pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu); return gs && gs->ptr->get_member(ce.substr(0, sp), &fn); }())) {
                             if (fn.vt == VT_DISPATCH && fn.pdispVal) {
                                 void *raw = nullptr;
@@ -23121,7 +23123,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 std::u16string ctx_item = scope->context_item();
                 VARIANT fn; tt_VariantInit(&fn);
                 bool called = false;
-                const bool again = scope->calls_itself(nm, args.size(), &fn);
+                const bool again = scope->calls_itself(nm, args.size(), false, &fn);
                 if ((again || scope->get_member(nm, &fn)) && fn.vt == VT_DISPATCH && fn.pdispVal) {
                     void *raw = nullptr;
                     if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {

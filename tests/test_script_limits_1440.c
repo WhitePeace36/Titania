@@ -343,7 +343,14 @@ static void recursion(void)   /* RSLM-4: in a Function its name with parentheses
     /* the bare name: its own value */
     IS("Function three\n three = 1\n three = three + 1\n If three = 2 Then three = three * 2 - 1\nEnd Function\nr = three() & three()", "r", "33");
     IS("Dim c\nFunction down()\n c = c - 1\n If c > 0 Then down = \"-\" & down() Else down = \".\"\nEnd Function\nc = 4\nr = down", "r", "---.");
-    IS("Function lst(n)\n lst = Array(n, n + 1)\n If n > 0 Then lst = lst(n - 1)\nEnd Function\nr = lst(3)(1) & UBound(lst(0))", "r", "11");   /* an array as the result, too */
+    /* RSL2-3, until Windows has been asked: a result that is an array or an object already is read, as before, also with as many arguments as the Function has */
+    IS("Function tbl(n)\n ReDim tbl(3)\n tbl(1) = 7\n q = tbl(1)\nEnd Function\nDim q\ntbl 1\nr = q & UBound(tbl(1))", "r", "73");
+    IS("Function dict(k)\n Set dict = CreateObject(\"Scripting.Dictionary\")\n dict.Add \"a\", 5\n q = dict(\"a\")\nEnd Function\ndict \"a\"\nr = q", "r", "5");
+    IS("Function lst(n)\n lst = Array(n + 5, n + 6)\n If n > 0 Then lst = lst(n - 1)\nEnd Function\nr = lst(2) & \" \" & UBound(lst(0))", "r", "8 1");
+    IS("Sub up(ByRef v)\n v = v + 1\nEnd Sub\nFunction ref(n)\n ReDim ref(3)\n ref(1) = 7\n up ref(1)\n q = ref(1)\nEnd Function\nref 1\nr = q", "r", "8");
+    /* a statement reads nothing: a call, whatever the result is; Nothing has no elements either */
+    IS("Function stm(n)\n stm = Array(1, 2, 3, 4)\n q = q & n\n If n > 1 Then stm n - 1\nEnd Function\nFunction cal(n)\n cal = Array(1, 2, 3, 4)\n q = q & n\n If n > 1 Then Call cal(n - 1)\nEnd Function\nq = \"\"\nstm 3\ncal 3\nr = q", "r", "321321");
+    IS("Class Found\n Public v\nEnd Class\nFunction fnd(n)\n Set fnd = Nothing\n If n > 0 Then\n  Set fnd = fnd(n - 1)\n Else\n  Set fnd = New Found\n  fnd.v = 9\n End If\nEnd Function\nr = fnd(3).v", "r", "9");
     IS("Function arr\n arr = Array(7, 8)\n arr = arr(1)\nEnd Function\nr = arr", "r", "8");   /* (a call with an argument cannot be meant) */
     IS("Function dic\n Set dic = CreateObject(\"Scripting.Dictionary\")\n dic.Add \"a\", 5\n c = dic(\"a\") + dic.Count\nEnd Function\nSet o = dic()\nr = c & o.Count", "r", "61");
     /* as a statement, with Call, by reference, in Eval */
@@ -354,7 +361,7 @@ static void recursion(void)   /* RSLM-4: in a Function its name with parentheses
     IS("Class Calc\n Public step\n Public Function Sum(n)\n  If n > 0 Then Sum = Sum(n - 1) + step Else Sum = 0\n End Function\n Public Property Get Fac(n)\n  If n < 2 Then Fac = 1 Else Fac = n * Fac(n - 1)\n End Property\n"
        " Public Property Get Own\n  Own = 4\n  Own = Own + step\n End Property\n Public Function Walk(n)\n  step = step + 1\n  If n > 0 Then Walk n - 1\n  Walk = step\n End Function\nEnd Class\n"
        "Set o = New Calc\no.step = 2\nr = o.Sum(5) & \" \" & o.Fac(5) & \" \" & o.Own & \" \" & o.Walk(3)", "r", "10 120 6 6");
-    IS("Class Node\n Public v\nEnd Class\nFunction chain(n)\n Set chain = New Node\n chain.v = n\n If n > 0 Then Set chain = chain(n - 1)\nEnd Function\nr = chain(3).v", "r", "0");
+    IS("Class Node\n Public v\nEnd Class\nFunction chain(n)\n Set chain = New Node\n chain.v = n\n If n > 0 Then Set chain = chain(n - 1)\nEnd Function\nr = chain(0).v\nOn Error Resume Next\nr = r & chain(3).v\nr = r & \" \" & Err.Number\nOn Error GoTo 0", "r", "0 424");   /* (an object without a default member) */
     stop();
 }
 
@@ -370,6 +377,11 @@ static void memory(void)   /* RSLM-3: no room for a text is error 7. The runner 
     IS(JS_ERROR("t = s + s;"), "r", "7");
     IS(JS_ERROR("t = s; t += s;"), "r", "7");
     IS(JS_ERROR("t = a.join('');"), "r", "7");
+    IS("t = 0;", "t", "0");
+    for (size_t i = 0; i < 2; i++) CHECK((held[i] = VirtualAlloc(NULL, 40 << 20, MEM_RESERVE, PAGE_NOACCESS)) != NULL, "piece %u: %lu", (unsigned)i, GetLastError());   /* room for one copy */
+    IS(JS_ERROR("t = s.concat(1);"), "r", "7");   /* RSL2-4 */
+    IS(JS_ERROR("t = s.replace(/y/, 1);"), "r", "7");
+    for (size_t i = 0; i < 2; i++) VirtualFree(held[i], 0, MEM_RELEASE);
     IS("r = ('a' + 1) + [1, 2].join('-');", "r", "a11-2");
     while (n > 3) VirtualFree(held[--n], 0, MEM_RELEASE);
     IS("r = (s + s).length + a.join('').length;", "r", "100663296");

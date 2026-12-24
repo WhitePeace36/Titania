@@ -304,8 +304,10 @@ struct WshHostObj : IDispatch {
             if (!limit) { cli::WaitForSingleObject_()(h->watch_wake, 0xFFFFFFFFu); continue; }
             if (ran < limit) { cli::WaitForSingleObject_()(h->watch_wake, (DWORD)std::min<uint64_t>(limit - ran, 0x7FFFFFFF)); continue; }
             h->timed_out = true;
-            SetEvent_()(h->exceeded);   /* WScript.Sleep ends */
+            /* the engine first: a Sleep that ends finds the script stopped (bug: its next statements ran). Test hook: a pause in between */
             h->engine->InterruptScriptThread((DWORD)-2 /* SCRIPTTHREADID_BASE */, nullptr, 0);
+            if (const char *t = getenv("TITANIA_TEST_HOOKS"); t && !strcmp(t, "1") && getenv("TITANIA_TEST_SCRIPT_GAP")) cli::WaitForSingleObject_()(h->watch_wake, 100);
+            SetEvent_()(h->exceeded);   /* WScript.Sleep ends */
             cli::WaitForSingleObject_()(h->watch_wake, 100);   /* (again, should the engine still have been at its text) */
         }
         return 0;
