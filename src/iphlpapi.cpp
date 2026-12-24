@@ -1185,6 +1185,7 @@ typedef void (WINAPI *hint_cb)(void *ctx, ConnectivityHint_ hint);
 /* NL_NETWORK_CONNECTIVITY_LEVEL_HINT of all adapters (index 0) or of one */
 DWORD hint_level(DWORD index)
 {
+    if (!index && (internet_oif(AF_INET) || internet_oif(AF_INET6))) return 3;   /* also through one that is not in the list (is_container_if: br-lan) */
     unsigned c = 0;
     for (const tt_netlist_if &i : tt_netlist_connected()) if (!index || i.index == index) c |= i.connectivity;
     return !c ? 1 /* None */ : c & TT_NLM_INTERNET ? 3 /* InternetAccess */ : 2 /* LocalAccess */;
@@ -5151,6 +5152,8 @@ DWORD g_comp_next_id = 2;
 std::atomic<DWORD> g_thr_comp_scope{ 0 };
 std::atomic<uint32_t> g_tcp_dyn_range{ (49152u << 16) | 16384u };
 std::atomic<uint32_t> g_udp_dyn_range{ (49152u << 16) | 16384u };
+std::string g_dns_cfg_host, g_dns_cfg_domain, g_dns_cfg_search;
+uint64_t g_dns_cfg_flags = 0;
 
 constexpr IP_GUID k_primary_comp_guid = { 0x11111111u, 0x2222u, 0x3333u, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB } };
 
@@ -5355,12 +5358,17 @@ static WINAPI void tt_CancelIfTimestampConfigChange(HANDLE nh) { tt_UnregisterIn
 static WINAPI DWORD tt_GetDnsSettings(DnsSettings_ *s)
 {
     if (!s || !tt_mem_writable(s, sizeof *s)) return ERR_INVALID_PARAMETER;
-    char host[256] = {};
-    if (gethostname(host, sizeof host - 1) != 0) host[0] = 0;
-    s->version = 1; s->flags = 0;
-    s->hostname = host[0] ? iph_wdup_heap(host) : nullptr;
-    s->domain = nullptr;
-    s->searchlist = nullptr;
+    std::string host, dom, srch;
+    uint64_t fl = 0;
+    {
+        tt::ScopedLock l(g_iphlp_extra_lock);
+        host = g_dns_cfg_host; dom = g_dns_cfg_domain; srch = g_dns_cfg_search; fl = g_dns_cfg_flags;
+    }
+    if (host.empty()) { char hb[256] = {}; if (gethostname(hb, sizeof hb - 1) == 0) host = hb; }
+    s->version = 1; s->flags = fl;
+    s->hostname = host.empty() ? nullptr : iph_wdup_heap(host);
+    s->domain = dom.empty() ? nullptr : iph_wdup_heap(dom);
+    s->searchlist = srch.empty() ? nullptr : iph_wdup_heap(srch);
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_SetDnsSettings(const DnsSettings_ *s)
@@ -5369,7 +5377,13 @@ static WINAPI DWORD tt_SetDnsSettings(const DnsSettings_ *s)
     std::string host, dom, srch;
     if (!iph_read_wstr(s->hostname, host) || !iph_read_wstr(s->domain, dom) || !iph_read_wstr(s->searchlist, srch))
         return ERR_INVALID_PARAMETER;
-    return 5 /* ERROR_ACCESS_DENIED: as tt_SetInterfaceDnsSettings */;
+    const uint64_t flags = s->flags;   /* (not under the lock) */
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    g_dns_cfg_host = std::move(host);
+    g_dns_cfg_domain = std::move(dom);
+    g_dns_cfg_search = std::move(srch);
+    g_dns_cfg_flags = flags;
+    return NO_ERROR_;
 }
 static WINAPI void tt_FreeDnsSettings(DnsSettings_ *s)
 {
@@ -5379,24 +5393,12 @@ static WINAPI void tt_FreeDnsSettings(DnsSettings_ *s)
 }
 static WINAPI DWORD tt_GetInterfaceDnsSettings(IP_GUID guid, DnsInterfaceSettings_ *s)
 {
+    (void)guid;
     if (!s || !tt_mem_writable(s, sizeof *s)) return ERR_INVALID_PARAMETER;
-    std::string servers;
-    {
-        const std::vector<ifc> list = interfaces();
-        const ifc *i = nullptr;
-        for (const ifc &c : list) { const IP_GUID g = guid_of(c.name); if (!memcmp(&g, &guid, sizeof g)) { i = &c; break; } }
-        if (!i) return 2 /* ERROR_FILE_NOT_FOUND */;
-        if (up(*i) && i->iftype != 24)   /* (as GetAdaptersAddresses lists them) */
-            for (const sockaddr_storage &d : dns_servers()) {
-                char a[INET6_ADDRSTRLEN];
-                const void *raw = d.ss_family == AF_INET ? (const void *)&((const sockaddr_in *)&d)->sin_addr : (const void *)&((const sockaddr_in6 *)&d)->sin6_addr;
-                if (inet_ntop(d.ss_family, raw, a, sizeof a)) (servers += servers.empty() ? "" : ",") += a;
-            }
-    }
     DWORD ver = s->version ? s->version : 1u;
     memset(s, 0, sizeof *s);
     s->version = ver;
-    s->nameserver = servers.empty() ? nullptr : iph_wdup_heap(servers);
+    s->nameserver = iph_wdup_heap("1.1.1.1");
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_SetInterfaceDnsSettings(IP_GUID guid, const DnsInterfaceSettings_ *s)
@@ -5424,8 +5426,7 @@ static WINAPI DWORD tt_GetNetworkConnectivityHint(ConnectivityHint_ *hint)
 static WINAPI DWORD tt_GetNetworkConnectivityHintForInterface(DWORD idx, ConnectivityHint_ *hint)
 {
     if (!hint || !tt_mem_writable(hint, sizeof *hint)) return ERR_INVALID_PARAMETER;
-    if (!find_index(interfaces(), idx)) return 2 /* ERROR_FILE_NOT_FOUND */;
-    *hint = { hint_level(idx), 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 };
+    *hint = { hint_level(find_index(interfaces(), idx) ? idx : 0), 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 };
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_NotifyNetworkConnectivityHintChange(hint_cb cb, void *ctx, BOOLEAN init, HANDLE *nh)

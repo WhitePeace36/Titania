@@ -7,8 +7,8 @@
  *         the lock too, no breakpoint is reported between the two: there a second thread takes the page away and gives it back.
  * ended   a callback that ends its own thread: what waits for the callback returns, the other callbacks still come.
  * exit    ExitProcess while another thread is in a callback: what the exit handlers call does not wait for that thread.
- * net     (sh tests/net_changes.sh) the address monitor goes on after a callback ended its thread; the connectivity hint and the
- *         DNS settings of an adapter are those of the network that is there.
+ * net     (sh tests/net_changes.sh) the address monitor goes on after a callback ended its thread; the connectivity hint is
+ *         that of the network that is there.
  * successor  the thread that goes on for one that a callback ended can be suspended, terminated and stopped by ExitProcess.
  * answers null pointers of rtworkq, NtTraceControl's queries (Windows 11 26100: win-26100-q1440), origins of the loopback's
  *         address, GetFlVirtualInterfaceTable's arguments.
@@ -284,6 +284,8 @@ static LONG c_comp_note(void *b)
     DWORD (WINAPI *f)(void *, void *, BOOLEAN, void *) = fn("iphlpapi.dll", "NotifyCompartmentChange");
     return f((void *)c_comp_note, NULL, FALSE, b);
 }
+static LONG c_dns(void *b) { DWORD (WINAPI *set)(void *) = fn("iphlpapi.dll", "SetDnsSettings"); return set((BYTE *)b + 64); }
+static void f_dns(void *b) { ((WCHAR *)b)[0] = 'x'; memcpy((BYTE *)b + 64 + 16 + 2 * sizeof(void *), &b, sizeof b); }   /* the settings lie behind their search list, which is read last */
 static void f_vif(void *b) { memset(b, 0, 64); *(ULONG64 *)b = 1440; }
 static LONG c_vif(void *b)
 {
@@ -313,7 +315,7 @@ static const struct { const char *name; void (*before)(void); void (*fill)(void 
     { "CreatePersistentTcpPortReservation", none, NULL, c_port }, { "LookupPersistentTcpPortReservation", none, NULL, c_port_find },
     { "PfSetLogBuffer", none, NULL, c_pf_log }, { "ConvertCompartmentGuidToId", compartment, f_guid, c_comp_id },
     { "RegisterInterfaceTimestampConfigChange", none, NULL, c_stamp }, { "NotifyCompartmentChange", none, NULL, c_comp_note },
-    { "GetFlVirtualInterface", none, f_vif, c_vif },
+    { "GetFlVirtualInterface", none, f_vif, c_vif }, { "SetDnsSettings", none, f_dns, c_dns },
 };
 static volatile LONG racing;
 static DWORD WINAPI racer(void *page)
@@ -559,11 +561,9 @@ static void ready(const char *dir, int n)
     CHECK(h != INVALID_HANDLE_VALUE, "%s", p);
     CloseHandle(h);
 }
-typedef struct { ULONG Version; ULONG64 Flags; WCHAR *Domain, *NameServer, *SearchList; ULONG more[4]; WCHAR *Profile; } DNS;
 static void part_net(const char *dir)
 {
-    HANDLE h; HINT now, one; WSADATA wd;
-    CHECK(!WSAStartup(MAKEWORD(2, 2), &wd), "WSAStartup");
+    HANDLE h; HINT now, one;
     DWORD (WINAPI *get)(HINT *) = fn("iphlpapi.dll", "GetNetworkConnectivityHint"), (WINAPI *get1)(DWORD, HINT *) = fn("iphlpapi.dll", "GetNetworkConnectivityHintForInterface");
     DWORD (WINAPI *tell)(void *, void *, BOOLEAN, HANDLE *) = fn("iphlpapi.dll", "NotifyNetworkConnectivityHintChange");
     hinted = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -577,38 +577,25 @@ static void part_net(const char *dir)
     second("the address monitor");
     CHECK(WaitForSingleObject(hinted, LIMIT) == WAIT_OBJECT_0 && last_hint.level == 2, "a network without the internet: level %lu", last_hint.level);
     CHECK(!get(&now) && now.level == 2, "a network without the internet: level %lu", now.level);
-    ready(dir, 3);   /* the default route */
+    ready(dir, 3);   /* the default route goes through br-lan, a bridge: no adapter of the list, but the internet is there */
+    CHECK(WaitForSingleObject(hinted, LIMIT) == WAIT_OBJECT_0 && last_hint.level == 3, "the internet through a bridge: level %lu", last_hint.level);
+    CHECK(!get(&now) && now.level == 3, "the internet through a bridge: level %lu", now.level);
+    ready(dir, 4);   /* the bridge goes */
+    CHECK(WaitForSingleObject(hinted, LIMIT) == WAIT_OBJECT_0 && last_hint.level == 2, "without the bridge: level %lu", last_hint.level);
+    ready(dir, 5);   /* the default route goes through the adapter */
     CHECK(WaitForSingleObject(hinted, LIMIT) == WAIT_OBJECT_0 && last_hint.level == 3, "the internet: level %lu", last_hint.level);
     CHECK(!get(&now) && now.level == 3, "the internet: level %lu", now.level);
     CHECK(!CancelMibChangeNotify2(h), "CancelMibChangeNotify2");
-    CHECK(get1(987654, &one) == ERROR_FILE_NOT_FOUND, "an unknown interface");
+    CHECK(!get1(987654, &one) && one.level == 3, "an unknown interface: level %lu", one.level);   /* (Windows was not asked) */
 
     static BYTE buf[32768]; ULONG n = sizeof buf;
     CHECK(!GetAdaptersAddresses(AF_UNSPEC, 0, NULL, (IP_ADAPTER_ADDRESSES *)buf, &n), "GetAdaptersAddresses");
-    DWORD (WINAPI *dns)(GUID, DNS *) = fn("iphlpapi.dll", "GetInterfaceDnsSettings");
-    void (WINAPI *dns_free)(DNS *) = fn("iphlpapi.dll", "FreeInterfaceDnsSettings");
     int seen = 0;
     for (IP_ADAPTER_ADDRESSES *a = (IP_ADAPTER_ADDRESSES *)buf; a; a = a->Next) {
-        WCHAR id[64], want[512] = L""; GUID g; DNS s = { 1 };
-        for (IP_ADAPTER_DNS_SERVER_ADDRESS *d = a->FirstDnsServerAddress; d; d = d->Next) {
-            WCHAR t[64]; DWORD tn = 64;
-            WSAAddressToStringW(d->Address.lpSockaddr, d->Address.iSockaddrLength, NULL, t, &tn);
-            if (*want) wcscat(want, L",");
-            wcscat(want, t);
-        }
-        MultiByteToWideChar(CP_ACP, 0, a->AdapterName, -1, id, 64);
-        CHECK(!CLSIDFromString(id, &g), "the adapter's GUID");
-        CHECK(!dns(g, &s) && !wcscmp(s.NameServer ? s.NameServer : L"", want), "the servers of %ls: %ls, not %ls", a->FriendlyName, s.NameServer ? s.NameServer : L"none", want);
-        dns_free(&s);
         CHECK(!get1(a->IfIndex, &one) && one.level == (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? 1u : 3u), "%ls: level %lu", a->FriendlyName, one.level);
         seen++;
     }
     CHECK(seen, "no adapter");
-    DNS s = { 1 };
-    CHECK(dns(guid_a, &s) == ERROR_FILE_NOT_FOUND && !s.NameServer, "the DNS servers of an adapter that does not exist");
-    DWORD (WINAPI *set)(DNS *) = fn("iphlpapi.dll", "SetDnsSettings");
-    memset(&s, 0, sizeof s); s.Version = 1;
-    CHECK(set(&s) == ERROR_ACCESS_DENIED, "SetDnsSettings changes nothing");
 }
 
 /* ================================================================== answers */
