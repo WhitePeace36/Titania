@@ -10852,3 +10852,10 @@ src/rtl_path.cpp               ^test_curdir_1440 race
 src/msvcrt_file.cpp            ^test_curdir_1440 race
 tests/test_curdir_1440.c       ^test_curdir_1440\b
 tests/cwd_race.c               ^test_curdir_1440 race
+# test_exit_twice_1440: a process that ends on two threads at once (NCD-1)
+src/process_thread.cpp         ^test_exit_twice_1440\b
+src/process_suspend.cpp        ^test_exit_twice_1440\b
+src/proclist.cpp               ^test_exit_twice_1440\b
+src/seh.cpp                    ^test_exit_twice_1440 (crash|order|others)\b
+src/seh32.cpp                  ^test_exit_twice_1440 (crash|order|others)\b
+tests/test_exit_twice_1440.c   ^test_exit_twice_1440\b

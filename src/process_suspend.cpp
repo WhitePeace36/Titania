@@ -2169,6 +2169,8 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
  * op 15: the size of that table.
  * op 16: from now on the end of the process stalls after the CRT streams were flushed (a registry save that never
  *       finishes): the watchdog ends it.
+ * op 18: an end of the process waits (arg & 0xFFFF) ms at the place arg >> 16 (process_thread.cpp exit_hold); op 19: the
+ *       places reached so far, as bits.
  * op 17: the flush of the CRT streams as exit() does it (arg 0) or as TerminateProcess, _exit and abort do (arg 1); 0.
  * op 20: the next thread that starts sleeps arg ms right after publishing its thread id (the window in which a
  *       SuspendThread signal must already find it bound); 0.
@@ -2401,7 +2403,8 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
     if (op >= 11 && op <= 14) return susp_test_spin(op, arg);
     if (op == 15) return nret_adm;
-    if (op == 16) { extern void tt_exit_stall_for_test(void); tt_exit_stall_for_test(); return 0; }
+    if (op == 16 || op == 18) { extern void tt_exit_hold_for_test(unsigned place, int ms); op == 16 ? tt_exit_hold_for_test(2, -1) : tt_exit_hold_for_test(arg >> 16, (int)(arg & 0xFFFF)); return 0; }
+    if (op == 19) { extern int tt_exit_held_for_test(void); return tt_exit_held_for_test(); }
     if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
     if (op == 20) { __atomic_store_n(&bind_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
     if (op == 21) { __atomic_store_n(&create_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
