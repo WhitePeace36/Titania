@@ -153,21 +153,27 @@ static void test_file_hotpaths(void)
 
 /* ---- 2. src/winmm_timer.cpp: VM-gen cached cb_executable + mid-timer VirtualProtect invalidation ---- */
 static volatile LONG g_timer_ticks = 0;
+static HANDLE g_fifth;
 static void CALLBACK periodic_cb(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2)
 {
     (void)id; (void)msg; (void)user; (void)dw1; (void)dw2;
-    InterlockedIncrement(&g_timer_ticks);
+    if (InterlockedIncrement(&g_timer_ticks) == 5) SetEvent(g_fifth);
 }
 
 static void test_winmm_timer_cache(void)
 {
+    LARGE_INTEGER f, t0, t1;
     g_timer_ticks = 0;
+    g_fifth = CreateEventW(NULL, FALSE, FALSE, NULL);
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
     UINT id = timeSetEvent(1, 1, periodic_cb, 0, TIME_PERIODIC | TIME_KILL_SYNCHRONOUS);
     CHECK(id != 0, "timeSetEvent periodic");
     if (id) {
-        Sleep(25);
+        CHECK(WaitForSingleObject(g_fifth, 5000) == WAIT_OBJECT_0, "the fifth tick of a periodic timer");   /* (bug of the test: it had to come within Sleep(25), also on a loaded PC) */
         CHECK(timeKillEvent(id) == TIMERR_NOERROR, "timeKillEvent periodic");
         CHECK(g_timer_ticks >= 5, "periodic timer fired >= 5 ticks on cached fast path");
+        QueryPerformanceCounter(&t1);
+        CHECK(g_timer_ticks <= (t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart, "no more than one tick a ms");
     }
 
     /* Dynamic executable callback page: start timer, let it fire, then remove execute permission mid-timer!
@@ -196,6 +202,78 @@ static void test_winmm_timer_cache(void)
         }
         VirtualFree(page, 0, MEM_RELEASE);
     }
+}
+
+/* (LIFE-1), run with TITANIA_TEST_TIMER_CALL_MS=100: timeKillEvent of a TIME_KILL_SYNCHRONOUS timer that signals an event returns
+ * after the signal. Bug: it came later, also to another event that had got the handle's value by then */
+static void test_kill_event_timer(void)
+{
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    UINT id = timeSetEvent(1, 1, (LPTIMECALLBACK)ev, 0, TIME_PERIODIC | TIME_CALLBACK_EVENT_SET | TIME_KILL_SYNCHRONOUS);
+    CHECK(id != 0, "timeSetEvent, periodic event");
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0, "the first signal");
+    Sleep(10);   /* the second one is due: on its way, held before the signal */
+    CHECK(timeKillEvent(id) == TIMERR_NOERROR, "timeKillEvent, periodic event");
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0, "the kill waits for the signal on its way");
+    CHECK(WaitForSingleObject(ev, 150) == WAIT_TIMEOUT, "no signal after the kill");
+    CloseHandle(ev);
+}
+
+/* "gone" (WM5-6), run with TITANIA_TEST_TIMER_CALL_MS=100: the callback's page loses its execute right after the timer thread
+ * has checked it and before the call. Bug: the process ended with C0000005. Any other fault is still the program's. */
+static BYTE *g_page, *g_other;
+static volatile LONG g_jumps;
+static LONG CALLBACK gone_veh(EXCEPTION_POINTERS *ep)
+{
+    const EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (r->ExceptionCode == STATUS_ACCESS_VIOLATION && r->ExceptionInformation[0] == 8 && r->ExceptionInformation[1] == (ULONG_PTR)g_page) InterlockedIncrement(&g_jumps);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI gone_filter(EXCEPTION_POINTERS *ep)
+{
+    const EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    CHECK(g_other && r->ExceptionCode == STATUS_ACCESS_VIOLATION && r->ExceptionInformation[0] == 8 && r->ExceptionInformation[1] == (ULONG_PTR)g_other,
+          "an unhandled exception that is not the callback's own");
+    if (!g_fail) printf("WAVE_1393_H3C_CORE_HOTPATH gone OK\n");
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), g_fail ? 1 : 0);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static void CALLBACK jumps_elsewhere(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR dw1, DWORD_PTR dw2)
+{
+    (void)id; (void)msg; (void)user; (void)dw1; (void)dw2;
+    ((void (*)(void))(void *)g_other)();
+}
+static int test_callback_gone(void)
+{
+#ifdef _WIN64
+    static const BYTE count[] = { 0xF0, 0x41, 0xFF, 0x00, 0xC3 };                                     /* lock inc dword [r8]; ret */
+#else
+    static const BYTE count[] = { 0x8B, 0x44, 0x24, 0x0C, 0xF0, 0xFF, 0x00, 0xC2, 0x14, 0x00 };       /* mov eax, [esp+12]; lock inc dword [eax]; ret 20 */
+#endif
+    volatile LONG ticks = 0;
+    DWORD old;
+    HANDLE next = CreateEventW(NULL, FALSE, FALSE, NULL);
+    AddVectoredExceptionHandler(1, gone_veh);
+    SetUnhandledExceptionFilter(gone_filter);
+    g_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    memcpy(g_page, count, sizeof count);
+    UINT id = timeSetEvent(1, 1, (LPTIMECALLBACK)(void *)g_page, (DWORD_PTR)&ticks, TIME_PERIODIC);
+    CHECK(id != 0, "timeSetEvent");
+    for (int i = 0; i < 5000 && !ticks; i++) Sleep(1);
+    CHECK(ticks == 1, "the first tick");
+    Sleep(10);   /* the second one is due: checked, held before the call */
+    CHECK(VirtualProtect(g_page, 4096, PAGE_READONLY, &old), "VirtualProtect");
+    CHECK(timeSetEvent(1, 1, (LPTIMECALLBACK)next, 0, TIME_ONESHOT | TIME_CALLBACK_EVENT_SET) != 0, "timeSetEvent, event");
+    CHECK(WaitForSingleObject(next, 5000) == WAIT_OBJECT_0, "the timer thread goes on");
+    CHECK(g_jumps == 1, "the call met the closed page");
+    CHECK(ticks == 1, "no tick after it");
+    CHECK(timeKillEvent(id) == TIMERR_NOCANDO, "the timer without a callback is gone");
+    g_other = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(timeSetEvent(1, 1, jumps_elsewhere, 0, TIME_ONESHOT) != 0, "timeSetEvent, a callback that faults");
+    Sleep(5000);   /* (gone_filter ends the process) */
+    CHECK(0, "the fault of a callback did not reach the program");
+    return 1;
 }
 
 /* ---- 3 & 4. kernel32_heap GetProcessHeap + kernel32_ext GetCurrentProcessorNumberEx ---- */
@@ -691,8 +769,9 @@ static void test_ldr_and_gmhex(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "gone")) { test_kill_event_timer(); return test_callback_gone(); }
     test_file_hotpaths();
     test_winmm_timer_cache();
     test_heap_and_cpuex();

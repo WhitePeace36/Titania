@@ -57,8 +57,14 @@ enum : uint8_t {
 };
 uint64_t g_tp_cookie = 0;
 pthread_once_t g_tp_cookie_once = PTHREAD_ONCE_INIT;
+/* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TP_REAP=1 holds the threads that meet at the end of an object in the
+ * order that once freed it twice (test_pool_close_1440). Read before the first object exists */
+bool tp_test_reap;
+inline void tp_test_hold(int ms) { if (__builtin_expect(tp_test_reap, 0)) usleep(ms * 1000); }
 void tp_cookie_init(void)
 {
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *r = getenv("TITANIA_TEST_TP_REAP");
+    tp_test_reap = h && h[0] == '1' && r && r[0] == '1';
     uint64_t v = 0;
     if (!tt_getrandom_full(&v, sizeof v, 0)) {
         struct timespec ts;
@@ -221,7 +227,7 @@ struct item_owner {
     int refs = 1;                                             /* owning refcount (1 = live; pinned under tp_reg_lock) */
     void (*free_legacy)(void *) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
     HANDLE done_event = nullptr;                              /* signalled when a deferred close frees it */
-    ~item_owner() { pthread_mutex_destroy(&lock); pthread_cond_destroy(&idle); }
+    ~item_owner();
 };
 inline void owner_ref(item_owner *o) { __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); }
 inline void owner_unref(item_owner *o) { if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0 && o->free_mem) o->free_mem(o); }
@@ -267,7 +273,7 @@ void owner_done(item_owner *o, int what)
         if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
             pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
         pthread_mutex_unlock(&o->lock);
-        if (reap) o->destroy(o);
+        if (reap) { tp_test_hold(200); o->destroy(o); }
         return;
     }
     pthread_mutex_lock(&o->lock);
@@ -278,7 +284,7 @@ void owner_done(item_owner *o, int what)
     {
         uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
         for (;;) {
-            if (st_started(cur) == 0) { after = cur; break; }
+            if (st_started(cur) == 0) { pthread_mutex_unlock(&o->lock); return; }   /* (bug: freed a closed idle one again) */
             if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
                 after = cur - ST_S_ONE;
                 break;
@@ -352,6 +358,8 @@ static void pool_unref(tp_pool *p, int n = 1)
     pthread_mutex_destroy(&p->lock);
     delete p;
 }
+/* (the pool goes with the memory, not in destroy: a thread that pinned the object can be about to lock it, cancel_queued) */
+inline item_owner::~item_owner() { if (pool) pool_unref(pool); pthread_mutex_destroy(&lock); pthread_cond_destroy(&idle); }
 /* workers a submit may start at once: max(4, CPUs), at least the minimum, at most the maximum */
 DWORD burst_cap(const tp_pool *p)
 {
@@ -672,6 +680,7 @@ bool cancel_queued(item_owner *o)
 {
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     int removed = 0;
+    tp_test_hold(500);
     pthread_mutex_lock(&p->lock);
     for (auto it = p->jobs.begin(); it != p->jobs.end();) {
         if (it->owner == o) {
@@ -706,7 +715,11 @@ bool wait_idle_keep(item_owner *o, bool cancel)
 {
     if (cancel && cancel_queued(o)) return false;
     if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) return false;
+    tp_test_hold(100);
     pthread_mutex_lock(&o->lock);
+    /* idle by now: whoever ended the last callback or closed o has decided under the lock whether it frees o (bug: both did,
+     * the late one hit the next object at that address, whose submit then did nothing) */
+    if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) { pthread_mutex_unlock(&o->lock); return false; }
     if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
     while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
     bool last = --o->idle_waiters == 0;
@@ -1384,7 +1397,6 @@ static void run_work(item_owner *o, instance *in, void *) { ((TP_WORK_CALLBACK)o
 static void destroy_common(item_owner *o)
 {
     group_remove(o);
-    if (o->pool) { tp_pool *p = o->pool; o->pool = nullptr; pool_unref(p); }
     if (o->free_legacy) o->free_legacy(o->legacy);
     if (o->done_event) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(o->done_event); }
 }
@@ -2017,6 +2029,7 @@ static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
         pthread_mutex_unlock(&o->lock);
     }
     if (need_erase) io_erase_if_drained(io);
+    tp_test_hold(200);
     owner_done(o, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
     if (drop_op_ref) owner_unref(o);
     owner_unref(o);
