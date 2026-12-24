@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "k32_names.h"
+#include "raises.h"
 
 static int g_fail;
 #define CHECK(cond, fmt, ...) do { \
@@ -51,6 +53,33 @@ static BYTE *dir_entry(HMODULE m, const char *name, const char **fwd)
     return NULL;
 }
 
+/* names of older Windows that neither DLL's recording has, and Titania's kernel32 had */
+static void test_foreign(HMODULE k32)
+{
+    static const char *const old[] = { "MapSL", "UnMapLS", "BaseCheckRunApp", "FlsSetValue2", "GetDaylightFlag", "HeapCreateTagsW", "PerfAddCounters",
+                                       "NlsWriteEtwEvent", "WerpStringLookup", "ConvertToGlobalHandle", "dprintf",
+#ifndef _WIN64
+        "uaw_wcsicmp", "CreateUmsCompletionList", "RtlRaiseException", "RtlCopyMemory",
+#endif
+    };
+    const char *f;
+    for (size_t i = 0; i < sizeof old / sizeof *old; i++) {
+        SetLastError(0);
+        CHECK(!GetProcAddress(k32, old[i]) && GetLastError() == ERROR_PROC_NOT_FOUND && !dir_entry(k32, old[i], &f), "kernel32!%s: Windows has no such export", old[i]);
+    }
+    /* the whole directory: nothing beside the recorded names but wine_* and __wine_* */
+    IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)((BYTE *)k32 + ((IMAGE_DOS_HEADER *)k32)->e_lfanew);
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)((BYTE *)k32 + h->OptionalHeader.DataDirectory[0].VirtualAddress);
+    const DWORD *names = (const DWORD *)((BYTE *)k32 + ed->AddressOfNames);
+    int wine = 0;
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+        const char *n = (const char *)k32 + names[i];
+        if (!strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7)) wine++;
+        else CHECK(k32_recorded(n), "kernel32 exports %s", n);
+    }
+    CHECK(wine == 2 && GetProcAddress(k32, "wine_get_unix_file_name"), "%d wine names", wine);
+}
+
 /* every recorded name is there; what only kernelbase exports is not in kernel32 */
 static void test_names(HMODULE k32, HMODULE kb)
 {
@@ -89,9 +118,8 @@ static void test_forwarders(HMODULE m, const char *dll, int bit)
         char lib[80];
         if (!(rows[i].who & bit)) continue;
         BYTE *at = dir_entry(m, n, &f);
-        /* functions of their own in Titania, whose ntdll twins answer differently (scans/bugs.tsv KEXP-1) */
-        BOOL own = bit == KB && (!strcmp(n, "EncodeRemotePointer") || !strcmp(n, "DecodeRemotePointer") ||
-                                 !strcmp(n, "GetFeatureToggleConfiguration") || !strcmp(n, "GetFeatureTogglesChangeToken"));
+        /* functions of their own in Titania, whose ntdll twins take other arguments (scans/bugs.tsv KEXP-1) */
+        BOOL own = bit == KB && (!strcmp(n, "GetFeatureToggleConfiguration") || !strcmp(n, "GetFeatureTogglesChangeToken"));
         if (!own) CHECK(want ? f && !strcmp(f, want) : !f, "%s!%s forwards to %s, Windows: %s", dll, n, f ? f : "-", want ? want : "-");
         if (!f || !(dot = strchr(f, '.'))) continue;
         fwds++;
@@ -128,17 +156,16 @@ static void test_calls(HMODULE k32, HMODULE kb)
     LARGE_INTEGER a = { { 0 } }, b = { { 0 } }, c = { { 0 } }, q = { { 0 } };
     CHECK(QueryPerformanceCounter(&a) && qpc(&b) == TRUE && QueryPerformanceCounter(&c) && a.QuadPart <= b.QuadPart && b.QuadPart <= c.QuadPart, "kernelbase!QueryPerformanceCounter");
     CHECK(qpf(&q) == TRUE && QueryPerformanceFrequency(&a) && a.QuadPart == q.QuadPart, "kernelbase!QueryPerformanceFrequency");
-    /* one function in all three DLLs: NULL gets one answer (Windows' own is not recorded) */
-    for (int i = 0; i < 2; i++) {
-        BOOL (WINAPI *k)(LARGE_INTEGER *) = i ? QueryPerformanceFrequency : QueryPerformanceCounter, (WINAPI *b1)(LARGE_INTEGER *) = i ? qpf : qpc;
-        SetLastError(0x1234);
-        BOOL r1 = k(NULL);
-        DWORD e1 = GetLastError();
-        SetLastError(0x1234);
-        BOOL r2 = b1(NULL);
-        DWORD e2 = GetLastError();
-        CHECK(r1 == r2 && e1 == e2, "QueryPerformance%s(NULL): kernel32 %d/%lu, kernelbase %d/%lu", i ? "Frequency" : "Counter", r1, e1, r2, e2);
+    /* a bad pointer raises an access violation in all three DLLs (recorded on Windows 26100: RUN18 CQ 6) */
+    void *ro = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY), *bad[] = { NULL, (void *)0x1000, ro };
+    static const char *const fn[2][2] = { { "QueryPerformanceCounter", "RtlQueryPerformanceCounter" }, { "QueryPerformanceFrequency", "RtlQueryPerformanceFrequency" } };
+    for (int i = 0; i < 18; i++) {
+        HMODULE m = i % 3 == 0 ? k32 : i % 3 == 1 ? kb : nt;
+        const char *name = fn[i / 9][i % 3 == 2];
+        BOOL (WINAPI *get)(void *) = (void *)GetProcAddress(m, name);
+        CHECK(get && RAISES_AV(get(bad[i / 3 % 3])), "%s(%p) of DLL %d raised nothing", name, bad[i / 3 % 3], i % 3);
     }
+    VirtualFree(ro, 0, MEM_RELEASE);
     BOOL (WINAPI *qui)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryUnbiasedInterruptTime");
     ULONGLONG u = 0, v = 0;
     CHECK(QueryUnbiasedInterruptTime(&u) && qui(&v) == TRUE && v >= u, "kernelbase!QueryUnbiasedInterruptTime");
@@ -190,6 +217,7 @@ int main(void)
 {
     HMODULE k32 = GetModuleHandleA("kernel32.dll"), kb = GetModuleHandleA("kernelbase.dll");
     test_names(k32, kb);
+    test_foreign(k32);
     test_imports(k32);
     test_forwarders(k32, "kernel32", K32);
     test_forwarders(kb, "kernelbase", KB);
