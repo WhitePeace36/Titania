@@ -36,6 +36,7 @@
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/secureboot.h"
+#include "stack_room.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "display.h"
@@ -7441,7 +7442,7 @@ void tt_reg_key_closed(tt_object *o)
     }
     if (need_drain) drain_app_unloads(true);
 }
-static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
+static bool on_thread_stack(tt_thread *t, const void *p, size_t n)   /* (before its stack is freed: thread_let_go) */
 {
     if (!p || !t) return false;
     uintptr_t a = (uintptr_t)p, b = a + n;
@@ -7451,10 +7452,12 @@ static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
     if (t->teb) memcpy(&lo, t->teb + TEB_DeallocationStack, sizeof lo);
     if (in(lo ? lo : (uintptr_t)t->stack_limit, (uintptr_t)t->stack_base)) return true;
     if (t->owned_stack && in((uintptr_t)t->owned_stack, (uintptr_t)t->owned_stack + t->owned_stack_size)) return true;
-    return false;
+    const tt_win_stack *ws = tt_win_stack_of(t);   /* (it may end on a fiber's) */
+    return in((uintptr_t)ws->base, (uintptr_t)ws->base + ws->size);
 }
-/* a thread with watches of its own ends (sync.cpp): non-agnostic ones complete without an APC;
- * agnostic ones stay armed without the ended thread's APC, dropping IO_STATUS_BLOCK only if it lay on its stack */
+/* a thread with watches of its own ends (thread_let_go): non-agnostic ones complete with 10Bh and the event, without an APC
+ * (recorded: q1440.notify.event, .apc; bug: the IO_STATUS_BLOCK stayed at 103h); agnostic ones with an APC and an event stay
+ * armed without the ended thread's APC. An IO_STATUS_BLOCK on its stack is not written any more */
 void tt_reg_thread_exit(tt_thread *t)
 {
     if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
@@ -7462,15 +7465,11 @@ void tt_reg_thread_exit(tt_thread *t)
     for (size_t i = 0; i < watches.size();)
         if (watches[i].thread == t) {
             watches[i].thread = nullptr;
-            if (watches[i].agnostic) {
-                watches[i].done.apc = nullptr;
-                if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
-                i++;
-            } else {
+            watches[i].done.apc = nullptr;
+            if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
+            if (watches[i].agnostic) i++;
+            else {
                 Watch fired = watches[i];
-                fired.done.apc = nullptr;
-                fired.done.ctx = nullptr;
-                fired.done.io = nullptr;   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
                 watches.erase(watches.begin() + (long)i);
                 fire_watch(fired, NOTIFY_CLEANUP);
             }
@@ -7517,6 +7516,9 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
             return win32 | ERROR_NOT_ENOUGH_MEMORY;
         }
     }
+    /* thread agnostic with an event only: Windows never touches the IO_STATUS_BLOCK (q1440.notify.agnostic.event*; bug: a
+     * later change was written to the stack of a thread that had ended) */
+    if ((filter & 0x10000000u) && !apc) io = nullptr;
     NotifyDone done = async ? NotifyDone{ apc, ctx, io, nullptr } : NotifyDone{ nullptr, nullptr, nullptr, sst };
     LONG e = add_watch(k, sub, subtree, filter, ev, done);
     if (e && sst) sync_watch_release(sst);   /* watch was not registered: drop Watch's ref */
