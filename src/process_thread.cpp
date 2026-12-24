@@ -1407,7 +1407,7 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
 }
 /* Another thread: stopped where it is (outside Titania's own locks, as SuspendThread stops it) and
  * parked for good; to the program it has ended: its handle is signalled with the exit code, its
- * mutexes are abandoned, no DLL detach runs and its stack is not freed (as on Windows). The process
+ * mutexes are abandoned, no DLL detach runs; its stack is freed (tt_stopped_stack_free). The process
  * ends when the remaining threads end. Bug: this was a stub that failed without an error code. */
 static void terminate_thread(tt_thread *t, DWORD code);
 BOOL tt_thread_terminate(HANDLE h, DWORD code)   /* NtTerminateThread (ntdll_thread.cpp) */
@@ -1494,6 +1494,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
     if (teardown) rundown_terminated(t);
     if (killed_running) tt_dbg_thread_teardown(t);
     if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
+    if (teardown) { extern void tt_stopped_stack_free(tt_thread *); tt_stopped_stack_free(t); }
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }
     if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */
 }

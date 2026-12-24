@@ -101,6 +101,10 @@ process and its children always see each other.
   to the check before its start routine, so `DLL_THREAD_ATTACH`/TLS callbacks already under way finish
   *after* `TerminateThread` returned (the alternative, parking it inside the loader lock, blocked every
   later thread start). A callback that blocks for good there still holds the loader lock.
+  One that runs is stopped and its host thread stays parked in the stop handler (about 280 KB of addresses). The program's stack
+  is freed at once, as on Windows, if it was stopped in the program's code or in a plain wait the program called (`Sleep`,
+  `WaitFor*`; `tt_wait_called`, `tt_stopped_stack_free`). In any other call of the runtime a frame may hold what another thread still writes to (a
+  job, a sent message): then it stays, as for threads with a message queue, fibers, and programs that patch ntdll.
   *Locks that are no region* (recursive mutexes, GDI+, DirectWrite: held while program memory is read or
   the program is called; each has a `tt_unwind_entry`) go with a thread that ends in the call. `ExitThread` and
   `ExitProcess` drop the caller's own entries first. A thread that `TerminateThread` or `ExitProcess` stopped with

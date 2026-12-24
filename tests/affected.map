@@ -10419,3 +10419,10 @@ src/crt_locale.cpp             ^test_crt_answers_1440\b
 src/crt_x87.h                  ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
+# test_thread_memory_1440: what threads leave of the address space
+src/process.cpp                ^test_thread_memory_1440\b
+src/process_thread.cpp         ^test_thread_memory_1440\b
+src/process_suspend.cpp        ^test_thread_memory_1440\b
+src/stack_room.h               ^test_thread_memory_1440\b
+src/sync.cpp                   ^test_thread_memory_1440\b
+tests/test_thread_memory_1440.c ^test_thread_memory_1440\b

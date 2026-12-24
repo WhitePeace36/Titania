@@ -565,6 +565,7 @@ static void run(const struct kase *k)
 
     quit = 0;
     HANDLE w = k->kill_only ? NULL : CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    CHECK(w || k->kill_only, "CreateThread");
     for (; w && hit < 40 && rounds < 4000; rounds++) {
         CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
         enter("the worker cancels");
@@ -590,7 +591,8 @@ static void run(const struct kase *k)
         in_cancel = 0;
         enter("the worker cancels");
         w = CreateThread(NULL, 0, worker, NULL, 0, NULL);
-        CHECK(w != NULL, "CreateThread");
+        CHECK(w != NULL, "CreateThread of round %d", ends_n);
+        if (!w) return;   /* (failed; bug: it then waited for a worker that was not there, and the watchdog reported a hang) */
         in_next_cancel();
         enter("TerminateThread of the cancelling thread");
         CHECK(TerminateThread(w, 7), "TerminateThread");

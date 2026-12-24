@@ -3296,6 +3296,17 @@ static WINAPI TT_NOSP NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONG
     return delay_wait(v, alertable != 0);
 }
 
+/* Is fn (a function's start), which called `called`, a wait of this file as the program calls it? Its frames hold nothing that
+ * another thread uses once cancel_wait has run (process.cpp tt_stopped_stack_free). (Sleep calls sleep_ex_slow from its cold
+ * part, which starts elsewhere.) In the stop handler. */
+bool tt_wait_called(uintptr_t fn, uintptr_t called)
+{
+    for (const void *f : { (void *)tt_WaitForSingleObject, (void *)tt_WaitForSingleObjectEx, (void *)tt_WaitForMultipleObjects, (void *)tt_WaitForMultipleObjectsEx,
+                           (void *)sleep_ex_slow, (void *)tt_NtDelayExecution, (void *)delay_wait })
+        if (fn == (uintptr_t)f) return true;
+    return called == (uintptr_t)sleep_ex_slow;
+}
+
 /* ------------------------------------------------------------------ thread objects */
 
 tt_object *tt_thread_object_new(tt_thread *t)

@@ -4,7 +4,7 @@
 #include "util/call_site.h"
 #include "util/count_lock.h"
 #include "util/unwind_lock.h"
-#include "thread_times.h"
+#include "stack_room.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
 #include <spawn.h>
@@ -958,7 +958,7 @@ static int cfi_enc_size(uint8_t enc)
 }
 #endif
 struct pe_walk {
-    uintptr_t pc, ra, *slot, host_ip, gr[16];
+    uintptr_t pc, ra, *slot, host_ip, host_fn, called, gr[16];   /* the start of the function of host_ip (1: stopped in the program's code), and of the one it called */
     bool started, pend;
     int frames, rec;
 #ifdef __x86_64__
@@ -1126,7 +1126,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
     if (++w->frames > 128 || !ip) return _URC_END_OF_STACK;
     if (!w->started) {   /* the handler's own frames, up to the interrupted one */
         if (ip != w->pc) return _URC_NO_REASON;
-        w->started = true; w->host_ip = ip;
+        w->started = true; w->host_ip = ip; w->host_fn = (uintptr_t)_Unwind_GetRegionStart(uc);
         /* SwitchToFiber: the program's frame may be on the stack it leaves; the host context is shown */
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
 #ifdef __x86_64__
@@ -1144,7 +1144,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
     if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
     if (!tt_pe_code_addr(ip)) {
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
-        w->host_ip = ip - 1;
+        w->host_ip = ip - 1; w->called = w->host_fn; w->host_fn = (uintptr_t)_Unwind_GetRegionStart(uc);
 #ifdef __x86_64__
         pe_xmm_frame(w, uc, ip, false);
 #endif
@@ -1160,7 +1160,9 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
 {
     (void)t;
     uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
-    if (!pe_walk_ok || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE) || !pc || tt_pe_code_addr(pc)) return false;
+    w->host_fn = 0;
+    if (!pe_walk_ok || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE) || !pc) return false;
+    if (tt_pe_code_addr(pc)) { w->host_fn = 1; return false; }
     const stack_t *ss = &((ucontext_t *)uc)->uc_stack;   /* interrupted on the signal stack: a handler's code */
     if (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) return false;
     memset(w, 0, sizeof *w);
@@ -1528,6 +1530,7 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     if (void *s = term_deferred_stk) { term_deferred_stk = NULL; tt_vm_hide_range(s, TERM_STK); }
     tt_thread *t = tt_current();
     tt_unwind_locks_end();
+    tt_win_stack_of(t)->idle = false;   /* (this may run on it) */
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t v = __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST);
@@ -1758,6 +1761,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             __atomic_add_fetch(&susp_host_entry_stops, 1, __ATOMIC_RELAXED);
     }
 #endif
+    { extern bool tt_wait_called(uintptr_t, uintptr_t); tt_win_stack_of(t)->idle = !tt_unwind_locks.n && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && (pe ? tt_wait_called(pw.host_fn, pw.called) : pw.host_fn == 1); }
     __atomic_store_n(&t->susp_in, tt_unwind_locks.n ? 5 : 1, __ATOMIC_SEQ_CST);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
@@ -1962,6 +1966,8 @@ DWORD tt_process::resume_thread(tt_thread *t)
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;   /* ended (or terminated by ExitProcess: it stays stopped) */
     {   /* SuspendThread on a running thread */
         pthread_mutex_lock(&suspend_lock);
+        /* TerminateThread may have ended it while this waited: its stop stays (bug: the ended thread ran on, on a freed stack) */
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return 0; }
         int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - t->dbg_frozen;   /* (a debugger's freeze is no suspension) */
         if (c > 0) {
             DWORD prev_all = (DWORD)c + (t->suspended ? 1 : 0);
