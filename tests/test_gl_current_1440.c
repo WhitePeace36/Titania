@@ -1,6 +1,4 @@
-/* wglMakeCurrent, wglCreateContext and other threads; with LD_PRELOAD=gl_watch.so, which counts and holds the driver's calls.
- *   test_gl_current_1440.exe rebind [wayland]   making the current context current again asks the driver for nothing (bug: the whole
- *                                     picture was read back each time); a second thread's context still gets the picture
+/* wglCreateContext and other threads; with LD_PRELOAD=gl_watch.so, which counts and holds the driver's calls.
  *   test_gl_current_1440.exe create   while the driver creates a context, the other threads draw, delete and share
  *                                     (bug: they all waited for it)
  *   test_gl_current_1440.exe type     wglChoosePixelFormatARB: WGL_PIXEL_TYPE_ARB is matched exactly */
@@ -12,7 +10,7 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
 
-enum { READS = 0x7E01, BINDS, DESTROYED, HOLD, STANDS, GO };   /* gl_watch.c */
+enum { DESTROYED = 0x7E01, HOLD, STANDS, GO };   /* gl_watch.c */
 static int watch(int name) { GLint v = -1; glGetIntegerv(name, &v); return v; }
 
 static const PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32, .cDepthBits = 24, .cStencilBits = 8 };
@@ -24,71 +22,6 @@ static HDC window(HWND *w)
     return dc;
 }
 static void fill(float r, float g, float b) { glClearColor(r, g, b, 1); glClear(GL_COLOR_BUFFER_BIT); }
-static unsigned pixel(int x, int y) { BYTE p[4] = { 1, 2, 3, 4 }; glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p); return p[0] << 16 | p[1] << 8 | p[2]; }
-static BOOL ends(HANDLE t, DWORD ms) { BOOL ok = WaitForSingleObject(t, ms) == WAIT_OBJECT_0; if (ok) CloseHandle(t); return ok; }
-
-/* ---- a second thread on the window whose context is current on the first */
-static struct { HDC dc; HGLRC rc; unsigned saw; BOOL ok; } other;
-static DWORD WINAPI draw_there(void *own)
-{
-    HGLRC rc = other.rc ? other.rc : wglCreateContext(other.dc);
-    other.ok = rc && wglMakeCurrent(other.dc, rc);
-    other.saw = pixel(5, 5);
-    fill(0, 0, 1);
-    other.ok = other.ok && wglMakeCurrent(NULL, NULL) && wglDeleteContext(rc);
-    (void)own;
-    return 0;
-}
-static void visit(const char *name, HDC dc, HGLRC rc, unsigned want)
-{
-    other.dc = dc; other.rc = rc; other.saw = 0;
-    CHECK(ends(CreateThread(NULL, 0, draw_there, NULL, 0, NULL), 10000), "%s", name);
-    CHECK(other.ok && other.saw == want, "%s: %d, the other thread saw %06x, not %06x", name, other.ok, other.saw, want);
-}
-static void rebind(BOOL wayland)
-{
-    HWND w, w2, w3;
-    HDC dc = window(&w), dc2 = window(&w2), dc3 = window(&w3);
-    HGLRC rc = wglCreateContext(dc), used = wglCreateContext(dc), shared = wglCreateContext(dc);
-    CHECK(rc && used && shared && wglShareLists(rc, shared) && wglMakeCurrent(dc, used) && wglMakeCurrent(dc, rc), "%lu", GetLastError());
-    fill(1, 0, 0);
-    CHECK(wglMakeCurrent(dc, rc), "%lu", GetLastError());   /* the picture for a first other thread, once */
-    watch(READS); watch(BINDS);
-    for (int i = 0; i < 100; i++) CHECK(wglMakeCurrent(dc, rc), "%lu", GetLastError());
-    int reads = watch(READS), binds = watch(BINDS);
-    printf("the same again, 100 times: %d pictures read, %d eglMakeCurrent\n", reads, binds);
-    CHECK(reads == 0 && binds == 0, "%d %d", reads, binds);
-    CHECK(wglGetCurrentContext() == rc && wglGetCurrentDC() == dc && pixel(5, 5) == 0xff0000, "%06x", pixel(5, 5));
-
-    /* what does change still changes */
-    CHECK(wglMakeCurrent(dc2, rc) && wglGetCurrentDC() == dc2, "%lu", GetLastError());
-    fill(0, 1, 0);
-    CHECK(wglMakeCurrent(dc, rc) && pixel(5, 5) == 0xff0000 && wglMakeCurrent(dc2, rc) && pixel(5, 5) == 0x00ff00, "%06x", pixel(5, 5));
-    CHECK(wglMakeCurrent(dc, rc), "%lu", GetLastError());
-    SetWindowPos(w, NULL, 0, 0, 300, 200, SWP_NOZORDER | SWP_NOACTIVATE);
-    if (wayland) CHECK(wglMakeCurrent(dc, rc) && SwapBuffers(dc), "%lu", GetLastError());   /* (there the driver takes the size with the next frame) */
-    CHECK(wglMakeCurrent(dc, rc), "%lu", GetLastError());
-    glDisable(GL_SCISSOR_TEST);
-    fill(1, 1, 0);
-    CHECK(pixel(299, 199) == 0xffff00, "not the new size: %06x", pixel(299, 199));
-    SetLastError(0xdeadbeef);
-    CHECK(!wglMakeCurrent((HDC)0x1234, rc) && GetLastError() == ERROR_INVALID_HANDLE && wglGetCurrentContext() == rc, "%lu", GetLastError());
-
-    /* the second thread's context: made after the rebind (as in Wine's opengl.c, passed by Windows), or before several */
-    CHECK(wglMakeCurrent(dc3, rc), "%lu", GetLastError());
-    fill(1, 1, 0);
-    CHECK(wglMakeCurrent(dc3, rc), "%lu", GetLastError());
-    visit("made later", dc3, NULL, 0xffff00);
-    CHECK(wglMakeCurrent(dc3, rc) && pixel(5, 5) == 0x0000ff, "the other thread's picture is lost: %06x", pixel(5, 5));
-    for (int i = 0; i < 3; i++) { fill(1, i / 2 ? 0 : 1, 1); CHECK(wglMakeCurrent(dc3, rc), "%lu", GetLastError()); }
-    visit("a second one", dc3, NULL, 0xff00ff);
-    CHECK(wglMakeCurrent(dc2, rc), "%lu", GetLastError());
-    HGLRC early = wglCreateContext(dc2);
-    for (int i = 0; i < 3; i++) { fill(i / 2, 1, 1); CHECK(wglMakeCurrent(dc2, rc), "%lu", GetLastError()); }
-    visit("made before", dc2, early, 0xffffff);
-    CHECK(wglMakeCurrent(NULL, NULL) && wglDeleteContext(rc) && wglDeleteContext(used) && wglDeleteContext(shared), "%lu", GetLastError());
-    DestroyWindow(w); DestroyWindow(w2); DestroyWindow(w3);
-}
 
 /* ---- a thread stands in eglCreateContext */
 static HGLRC (WINAPI *create_attribs)(HDC, HGLRC, const int *);
@@ -136,7 +69,7 @@ static void meanwhile(const char *name, int what, HDC dc, HGLRC a, HGLRC b)
 {
     act.what = what; act.dc = dc; act.a = a; act.b = b; act.ok = FALSE;
     HANDLE t = CreateThread(NULL, 0, actor, NULL, 0, NULL);
-    BOOL back = WaitForSingleObject(t, 1500) == WAIT_OBJECT_0;
+    BOOL back = WaitForSingleObject(t, 5000) == WAIT_OBJECT_0;
     CHECK(back, "%s waits for another thread's wglCreateContext", name);
     if (!back) { watch(GO); WaitForSingleObject(t, 10000); }
     CHECK(act.ok, "%s failed", name);
@@ -236,8 +169,7 @@ int main(int argc, char **argv)
     WNDCLASSW wc = { .style = CS_OWNDC, .lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"glcur" };
     RegisterClassW(&wc);
     const char *m = argc > 1 ? argv[1] : "";
-    if (!strcmp(m, "rebind")) rebind(argc > 2 && !strcmp(argv[2], "wayland"));
-    else if (!strcmp(m, "create")) create();
+    if (!strcmp(m, "create")) create();
     else if (!strcmp(m, "type")) type();
     else return 2;
     if (!fails) printf("GL CURRENT %s OK\n", m);

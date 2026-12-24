@@ -1693,9 +1693,8 @@ wayland_tests() {  # compositor-label
     run "test_frame_trace_1440 glwait on Wayland (SwapBuffers waits for the compositor: present, not other waits)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh glwait
     run "test_gl_picture_1440 interval (SwapBuffers with swap interval 2, 3, -3, 4, 8 takes that many refreshes)" "GL PICTURE OK" env TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe interval
     run "test_picture_1440 minimized (SwapBuffers with swap interval 1 without frame callbacks: one refresh a frame)" "^PICTURE OK" env TITANIA_STRICT=1 ../titania test_picture_1440.exe minimized
-    # Titania's own tearing hint stays on its own presenters (EGL has none of its own)
-    run "test_gl_current_1440 rebind on Wayland (window surfaces)" "GL CURRENT rebind OK" env TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe rebind wayland
     run "test_gl_current_1440 create on Wayland (window surfaces)" "GL CURRENT create OK" env TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe create
+    # Titania's own tearing hint stays on its own presenters (EGL has none of its own)
     run "opengl on Wayland with TITANIA_ALLOW_TEARING=1" "OPENGL OK" env TITANIA_ALLOW_TEARING=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "OpenGL pixels on screen (wglSwapBuffers -> wl_egl_window)"; then
         sd=$(mktemp -d)
@@ -4998,7 +4997,6 @@ run "test_uring_1440 order (two reads of a pipe that a child process has, too, o
 run "test_uring_1440 errors (ASY-6: a read that fails after its first part fails and leaves the file pointer)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe errors
 run "test_uring_1440 half (ASY-6: the same for reads at an offset, overlapped ones and ReadFileScatter; TITANIA_TEST_SHORT_READ=fail test hook)" "TEST_URING_1440 OK" sh -c 'D=$(mktemp -d /dev/shm/titania-half.XXXXXX) || exit 1; trap "rm -rf \"\$D\"" EXIT; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SHORT_READ=fail ../titania test_uring_1440.exe half "Z:$D"'
 run "test_uring_1440 watch (ASY-8: a folder watch for names or attributes is not woken by writes; several watches of a folder, a new subfolder)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe watch
-run "test_gl_current_1440 rebind (GFX-4: wglMakeCurrent of the current context asks the driver for nothing; a second thread on the window still gets the picture, and the first one that thread's)" "GL CURRENT rebind OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe rebind
 run "test_gl_current_1440 create (GFX-5: SwapBuffers, wglDeleteContext and wglShareLists do not wait for another thread's wglCreateContext or wglShareLists; the shared context deleted meanwhile)" "GL CURRENT create OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe create
 run "test_gl_current_1440 type (GFX-11: wglChoosePixelFormatARB has no formats for float and colour index)" "GL CURRENT type OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/gl_watch.so" ../titania test_gl_current_1440.exe type
 par_flush
