@@ -387,7 +387,7 @@ static void strip_sd(const std::string &u)
     __atomic_add_fetch(&tt_sec::sd_gen, 1, __ATOMIC_ACQ_REL);   /* (bug: what is inside kept showing the removed one for a second) */
     if (!S_ISDIR(st.st_mode)) return;
     if (DIR *d = opendir(u.c_str())) {
-        while (dirent *e = readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) strip_sd(u + "/" + e->d_name);
+        while (dirent *e = tt_readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) strip_sd(u + "/" + e->d_name);
         closedir(d);
     }
 }
