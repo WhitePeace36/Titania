@@ -20,7 +20,7 @@
  *    input thread, which sends the latest such value then (games set the motors every frame, through XInput, XUSB
  *    and Windows.Gaming.Input; each write is an EVIOCSFF and an output report, on Bluetooth a radio packet). A
  *    change after a quiet spell goes out at once.
- *  - user indices 0..3 are assigned on connect and kept until that pad disconnects
+ *  - user indices 0..3 are assigned on connect and kept until that pad disconnects; then the first pad without one gets it
  *
  * The node is never grabbed, so Steam and the desktop keep seeing it. For testing,
  * TITANIA_INPUT_DIR points the scanner somewhere else and a FIFO (or a stream socket, which several processes
@@ -614,7 +614,13 @@ Pad *close_device(Pad *p)   /* xi.lock held */
 {
     TT_TRACE("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
     notify(*p, -1, 0, 0);
-    if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); publish(p->slot); }
+    if (p->slot >= 0) {
+        xi.slot[p->slot] = nullptr;
+        xi.keyq[p->slot].clear();
+        for (Pad *q : xi.pads)
+            if (q->slot < 0 && q->slot_prio) { xi.slot[p->slot] = q; q->slot = p->slot; q->ks_down = 0; break; }   /* it came when all four were taken */
+        publish(p->slot);
+    }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
     p->closed = true;
     pthread_cond_broadcast(&xi.bat_cond);

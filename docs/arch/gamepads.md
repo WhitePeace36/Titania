@@ -23,7 +23,7 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   XInput vibration lasts until changed. Writes are coalesced per pad (XInput, XUSB, WGI): a value the motors have is
   not sent again, and within 8 ms of the last write only the latest value goes out, from the input thread; a change
   after a quiet spell is written at once.
-- **User indices** are assigned on connect and kept until that pad disconnects.
+- **User indices** are assigned on connect and kept until that pad disconnects; then the first pad without one gets it.
 - **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
   `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`
   (#108, vendor/product ids). Builtin modules resolve ordinal imports through `"#N"`
