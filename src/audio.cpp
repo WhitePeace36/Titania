@@ -1955,8 +1955,12 @@ private:
             if (event_mode_ || dur < period) dur = period;
         }
         UINT64 rate = fmt_.rate;
-        UINT64 pf64 = ((UINT64)period * rate + 9999999) / 10000000;
-        UINT64 bf64 = ((UINT64)dur * rate + 9999999) / 10000000;
+        /* Exclusive mode rounds to nearest frame so the documented Initialize formula (1e7/rate*frames + 0.5)
+         * round-trips to exact frame counts (e.g. 512@48k, 1056@44.1k, 1024@96k); shared mode keeps ceiling. */
+        UINT64 round = shared_ ? 9999999ULL : 5000000ULL;
+        UINT64 pf64 = ((UINT64)period * rate + round) / 10000000;
+        UINT64 bf64 = ((UINT64)dur * rate + round) / 10000000;
+        if (!pf64) pf64 = 1;
         if (bf64 < pf64) bf64 = pf64;
         UINT64 ring_bytes = bf64 * fmt_.block;
         if (!bf64 || bf64 > UINT32_MAX || (fmt_.block && ring_bytes / fmt_.block != bf64) || ring_bytes > (64ull << 20))
@@ -2106,15 +2110,30 @@ private:
         if (mute) { memset(p, silence(), (size_t)frames * fmt_.block); return; }
         bool unity = true;
         for (unsigned c = 0; c < ch && unity; c++) unity = g[c] == 1.0f;
-        if (unity) return;
+        if (unity) {
+            if (fmt_.fmt == tt_audio_be::FMT_F32) {
+                float *dst = (float *)p;
+                size_t total = (size_t)frames * ch;
+                for (size_t i = 0; i < total; i++) if (!isfinite(dst[i])) dst[i] = 0.0f;
+            }
+            return;
+        }
         switch (fmt_.fmt) {
         case tt_audio_be::FMT_F32: {
             float *dst = (float *)p;
             if (ch == 2) {
                 float g0 = g[0], g1 = g[1];
-                for (UINT32 f = 0; f < frames; f++) { dst[2 * f] *= g0; dst[2 * f + 1] *= g1; }
+                for (UINT32 f = 0; f < frames; f++) {
+                    float a = dst[2 * f] * g0, b = dst[2 * f + 1] * g1;
+                    dst[2 * f] = isfinite(a) ? a : 0.0f;
+                    dst[2 * f + 1] = isfinite(b) ? b : 0.0f;
+                }
             } else {
-                for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] *= g[c];
+                for (UINT32 f = 0; f < frames; f++, dst += ch)
+                    for (unsigned c = 0; c < ch; c++) {
+                        float v = dst[c] * g[c];
+                        dst[c] = isfinite(v) ? v : 0.0f;
+                    }
             }
             break;
         }
@@ -2285,10 +2304,13 @@ private:
         default: { const BYTE *b = f + c * 3; return (float)(int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) / 2147483648.0f; }
         }
     }
+    static inline float clamp_sample(float s)
+    {
+        return !(s >= -1.0f) ? (s < -1.0f ? -1.0f : 0.0f) : (s > 1.0f ? 1.0f : s);
+    }
     void sample_put(BYTE *f, unsigned c, float v) const
     {
-        if (v > 1.0f) v = 1.0f;
-        if (v < -1.0f) v = -1.0f;
+        v = clamp_sample(v);
         switch (fmt_.fmt) {
         case tt_audio_be::FMT_F32: ((float *)f)[c] = v; break;
         case tt_audio_be::FMT_S16: ((int16_t *)f)[c] = (int16_t)lrintf(v * 32767.0f); break;
@@ -2333,12 +2355,12 @@ private:
                     if (ch == 2) {
                         float v0 = a[0] + (b[0] - a[0]) * fr;
                         float v1 = a[1] + (b[1] - a[1]) * fr;
-                        o[0] = v0 > 1.0f ? 1.0f : v0 < -1.0f ? -1.0f : v0;
-                        o[1] = v1 > 1.0f ? 1.0f : v1 < -1.0f ? -1.0f : v1;
+                        o[0] = clamp_sample(v0);
+                        o[1] = clamp_sample(v1);
                     } else {
                         for (unsigned c = 0; c < ch; c++) {
                             float v = a[c] + (b[c] - a[c]) * fr;
-                            o[c] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+                            o[c] = clamp_sample(v);
                         }
                     }
                 }
@@ -4475,10 +4497,8 @@ public:
         }
         /* Clamp local mix buffer off-lock and submit to the underlying WASAPI AudioClient */
         if (any_audio) {
-            for (float &s : local_mix) {
-                if (s > 1.0f) s = 1.0f;
-                else if (s < -1.0f) s = -1.0f;
-            }
+            for (float &s : local_mix)
+                s = !(s >= -1.0f) ? (s < -1.0f ? -1.0f : 0.0f) : (s > 1.0f ? 1.0f : s);
         }
         UINT32 bufsize = 0, pad = 0;
         HRESULT phr = ac_->GetCurrentPadding(&pad);
