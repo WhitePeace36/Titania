@@ -182,6 +182,7 @@ struct alignas(64) tt_sock {
     size_t snd_len = 0, snd_off = 0;           /* length & read cursor in snd_buf (m) */
     size_t snd_buf_len = 0;                    /* atomic mirror of (snd_len - snd_off) for lock-free empty check */
     bool snd_shut_pending = false;             /* deferred shutdown(SHUT_WR) once snd_buf drains (m) */
+    linger snd_linger = {};                    /* while there is a snd_buf: SO_LINGER as the program set it, the host socket has {1, 0} (m) */
     bool dup_other_proc = false;               /* atomic: duplicated into another process (suppress local AFD_POLL_LOCAL_CLOSE) */
     int closing_by_closesocket = 0;            /* atomic: active closesocket() close count (suppress FD_CLOSE on closesocket) */
     bool dead = false;                         /* reset or error: no more readiness events */
@@ -320,6 +321,7 @@ int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);
 void close_sock_fd(int fd, bool may_block);
+int sock_linger(tt_sock *s, int fd, linger *l, bool set);
 void op_mark_busy(sock_op *op);
 void op_clear_busy(sock_op *op);
 void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin);

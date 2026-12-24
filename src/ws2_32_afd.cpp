@@ -638,7 +638,7 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             int f = df & 3;
             if (df & 4) {   /* AFD_DISCONNECT_ABORT: linger {1,0} + full disconnect */
                 struct linger lg = { 1, 0 };
-                setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+                sock_linger(r.s, r.fd, &lg, true);
                 f = 3;
             }
             st = !f ? 0 : !shut((SOCKET)h, f == 1 ? SHUT_WR : f == 2 ? SHUT_RD : SHUT_RDWR) ? 0 : (NTSTATUS)0xC000020C /* STATUS_CONNECTION_DISCONNECTED */;

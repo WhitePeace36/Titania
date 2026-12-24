@@ -1736,6 +1736,7 @@ static bool drain_snd_buf_locked(tt_sock *s, int fd)
         s->snd_shut_pending = false;
         return true;
     }
+    if (!__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) setsockopt(fd, SOL_SOCKET, SO_LINGER, &s->snd_linger, sizeof s->snd_linger);
     free(s->snd_buf); s->snd_buf = nullptr; s->snd_len = s->snd_off = 0;
     __atomic_store_n(&s->snd_buf_len, (size_t)0, __ATOMIC_RELEASE);
     if (s->snd_shut_pending && s->wq.empty()) {
@@ -3873,6 +3874,11 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                         r.s->snd_len = rem;
                         r.s->snd_off = 0;
                         __atomic_store_n(&r.s->snd_buf_len, rem, __ATOMIC_RELEASE);
+                        /* a process that ends with this unsent, in whatever way: the connection is reset, as on Windows (run 24
+                         * q1440.rest.*_alone; bug: the peer got a part and a clean end) */
+                        const linger reset = { 1, 0 }; socklen_t ll = sizeof r.s->snd_linger;
+                        if (getsockopt(r.fd, SOL_SOCKET, SO_LINGER, &r.s->snd_linger, &ll)) r.s->snd_linger = {};
+                        setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
                         update_interest(r.s);
                         sent = total;
                     } else {
@@ -3952,6 +3958,7 @@ void tt_sock_mark_shared(tt_object *o)
     pthread_mutex_lock(&r.s->m);
     __atomic_store_n(&r.s->dup_other_proc, true, __ATOMIC_RELEASE);
     bool has_tail = (held && r.fd >= 0 && !r.s->closed && r.s->snd_buf != nullptr);
+    if (has_tail) setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &r.s->snd_linger, sizeof r.s->snd_linger);   /* the other process reads and closes with the program's own */
     if (has_tail && drain_snd_buf_locked(r.s, r.fd)) has_tail = false;
     pthread_mutex_unlock(&r.s->m);
     if (has_tail) {
