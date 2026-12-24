@@ -18,6 +18,7 @@
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/http_verb.h"
 #include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
@@ -1368,9 +1369,10 @@ static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const 
 
 static href open_request_from(inet *ch, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
 {
-    if (has_crlf(verb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return {}; }   /* it would add headers of its own */
+    std::string v = verb;
+    if (!tt_http_verb(v, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return {}; }
     href h = create(K_REQUEST, ch, ctx);
-    h->verb = verb.empty() ? "GET" : verb;
+    h->verb = std::move(v);
     h->flags = flags;
     h->secure = flags & 0x00800000;   /* INTERNET_FLAG_SECURE */
     WORD port = ch->port ? ch->port : h->secure ? 443 : 80;

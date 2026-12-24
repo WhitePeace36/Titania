@@ -19,6 +19,7 @@
 #include "nt_io.h"
 #include "util/base64.h"
 #include "util/guest_probe.h"
+#include "util/http_verb.h"
 #include "util/io_threads.h"
 #include "util/proxy_list.h"
 #include "util/random.h"
@@ -1035,10 +1036,8 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
         tt_set_last_error(ERROR_WINHTTP(17) /* ERROR_WINHTTP_OPERATION_CANCELLED */);
         return nullptr;
     }
-    std::string v = verb && *verb ? u8(verb) : "GET";
-    size_t last = v.find_last_not_of(' ');
-    bool inner = last != std::string::npos && v.find(' ', v.find_first_not_of(' ')) < last;   /* (a blank at the start or the end: not recorded, accepted) */
-    if (inner || v.find_first_of("\r\n") != std::string::npos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* q1440.winhttp.OpenRequest.verb_*; the referrer goes out as it is */
+    std::string v = verb ? u8(verb) : "";
+    if (!tt_http_verb(v, true)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (the referrer goes out as it is) */
     href h = create(K_REQUEST, ch.get());
     h->verb = std::move(v);
     h->secure = flags & 0x00800000;   /* WINHTTP_FLAG_SECURE */
