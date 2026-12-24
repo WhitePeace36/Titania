@@ -11034,3 +11034,12 @@ src/msvcrt_io.cpp             ^test_crt_unasked_1440\b
 src/msvcrt_file.cpp           ^test_crt_unasked_1440\b
 include/crt_locale.h          ^test_crt_unasked_1440\b
 src/msvcrt_fenv.cpp          ^test_crt_unasked_1440\b
+src/spawn.cpp           ^test_processes_1440\b
+src/proclist.cpp        ^test_processes_1440\b
+src/process.cpp         ^test_processes_1440\b
+src/process_thread.cpp  ^test_processes_1440\b
+src/sync.cpp            ^test_processes_1440\b
+src/loader_image.cpp    ^test_processes_1440\b
+src/util/exit_code.h    ^test_processes_1440\b
+src/ntdll.cpp           ^test_processes_1440\b
+src/proclist.h          ^test_processes_1440\b

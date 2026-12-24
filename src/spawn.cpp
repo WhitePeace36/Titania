@@ -1321,8 +1321,11 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
         futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
     }
     bool tok = sh->flags & TT_SPAWN_HAS_TOKEN;
-    for (uint32_t s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE); s; s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE))
-        futex(&sh->suspended, FUTEX_WAIT, s);
+    for (uint32_t s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE); s; s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) {
+        const struct timespec look = { 0, 100000000 };
+        futex(&sh->suspended, FUTEX_WAIT, s, s & 4u ? &look : NULL);
+        if (s & 4u && getppid() != (pid_t)sh->parent_pid) __atomic_fetch_and(&sh->suspended, ~4u, __ATOMIC_ACQ_REL);   /* who would have put us into the job has ended */
+    }
     /* the impersonation token the parent put on this thread while it waited (Chromium's sandbox: its initial token) */
     uint32_t isz = tok ? __atomic_load_n(&sh->imp_size, __ATOMIC_ACQUIRE) : 0;
     if (isz && isz <= sh->imp_cap && (uint64_t)sh->imp_off + sh->imp_cap <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->imp_off, isz, true);
@@ -1425,6 +1428,12 @@ static void rthread_unlist(tt_object *t)
     tt::ScopedLock l(rthreads_lock);
     for (tt_object *&x : rthreads_live) if (x == t) { x = rthreads_live.back(); rthreads_live.pop_back(); break; }
 }
+/* the code of t, a thread of another process that has ended: what that process wrote down before it ended itself, else `other` */
+static DWORD rthread_code(const tt_object *t, DWORD other)
+{
+    DWORD code;
+    return t->u.thread.proc && tt_proclist_ended_thread(exit_code_at(t->u.thread.proc), t->u.thread.tid, &code) ? code : other;
+}
 /* asks a live process for the exit code of its thread t, which has ended, then signals t (its reference is ours). On a
  * thread of its own: the monitor serves every child and never waits for another process (bug: one process that was slow
  * to answer kept the ends of all children back) */
@@ -1437,6 +1446,7 @@ static void *rthread_code_worker(void *arg)
     else {   /* it may have ended meanwhile, its threads with it */
         tt_spawn_sync_obj(p);
         if (__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) code = p->u.process.status;
+        code = rthread_code(t, code);
     }
     rthread_signal(t, code);
     tt_object_release(t);
@@ -1463,7 +1473,7 @@ static void rthread_end_seen(tt_object *t)
             pthread_attr_destroy(&a);
             if (ok) return;
         }
-        rthread_signal(t, p && __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) ? p->u.process.status : t->u.thread.exit_code);
+        rthread_signal(t, rthread_code(t, p && __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) ? p->u.process.status : t->u.thread.exit_code));
         tt_object_release(t);
         return;
     }
@@ -1744,25 +1754,65 @@ static DWORD main_tid_wait(tt_object *p)
 
 /* ================================================================== CreateProcess */
 
+namespace tt_loader { bool pe_image_ok(const uint8_t *file, size_t fsize); }   /* loader_image.cpp */
+extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);   /* security_objects.cpp */
+extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 namespace {
 struct STARTUPINFOW_ { DWORD cb; WCHAR *lpReserved, *lpDesktop, *lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
                        WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; };
 struct PROCESS_INFORMATION_ { HANDLE hProcess, hThread; DWORD dwProcessId, dwThreadId; };
 TT_ASSERT64(sizeof(STARTUPINFOW_) == 104 && sizeof(PROCESS_INFORMATION_) == 24, "process structs");
 
-/* subsys: the optional header's Subsystem (2 GUI, 3 console; 0: no PE header) */
-bool is_pe(const std::string &unix_path, int *subsys = nullptr)
+bool is_pe(const std::string &unix_path)
 {
-    if (subsys) *subsys = 0;
     int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char mz[2] = {}; bool ok = tt_pread_all(fd, mz, 2, 0) && mz[0] == 'M' && mz[1] == 'Z';
-    uint32_t lfanew = 0, sig = 0; uint16_t ss = 0;
-    if (ok && subsys && tt_pread_all(fd, &lfanew, 4, 0x3C) && lfanew < 0x10000000u && tt_pread_all(fd, &sig, 4, lfanew) && sig == 0x4550
-        && tt_pread_all(fd, &ss, 2, (uint64_t)lfanew + 4 + 20 + 68 /* Subsystem: the same place in PE32 and PE32+ */))
-        *subsys = ss;
     close(fd);
     return ok;
+}
+/* 0, or why the program file cannot start, as recorded on Windows 11 26100 (sweep113, q1440.load.CreateProcess): nobody may
+ * read it, it is open without sharing, cut off, for another machine. subsys: the optional header's Subsystem (2 GUI, 3 console;
+ * 0: a program for DOS, about which the new process says so) */
+DWORD program_error(const std::string &unix_path, int *subsys)
+{
+    *subsys = 0;
+    const int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) { const DWORD e = tt_errno_to_win(errno); if (fd >= 0) close(fd); return e; }
+    struct closer { int fd; uint8_t *more; ~closer() { close(fd); free(more); } } c{ fd, nullptr };
+    /* one of the two rights is enough: only a file without both is recorded (5) */
+    if (tt_file_xattr_access_check(unix_path.c_str(), false, 0x20 /* FILE_EXECUTE */, nullptr))
+        if (DWORD e = tt_file_xattr_access_check(unix_path.c_str(), false, 1 /* FILE_READ_DATA */, nullptr)) return e;
+    if (tt_share_check(st.st_dev, st.st_ino, 0x20 /* FILE_EXECUTE */, 7) == 32) return 32 /* ERROR_SHARING_VIOLATION */;
+    uint8_t head[4096];
+    const uint8_t *f = head;
+    const uint64_t size = (uint64_t)st.st_size;
+    const ssize_t got = tt_pread_some(fd, head, sizeof head, 0);
+    if (got < 0) return tt_errno_to_win(errno);
+    if (got < 2 || head[0] != 'M' || head[1] != 'Z') {
+        const char *ext = unix_path.size() > 4 ? unix_path.c_str() + unix_path.size() - 4 : "";
+        return size && (!strcasecmp(ext, ".exe") || !strcasecmp(ext, ".com") || !strcasecmp(ext, ".pif")) ? 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */ : 193 /* ERROR_BAD_EXE_FORMAT */;
+    }
+    auto have = [&](uint64_t n) -> DWORD {   /* f: the first n bytes */
+        if (n > size || n > 0x10000000u) return 193;
+        if (f == head && n <= (uint64_t)got) return 0;
+        uint8_t *m = (uint8_t *)realloc(c.more, (size_t)n);
+        if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+        f = c.more = m;
+        return tt_pread_all(fd, m, (size_t)n, 0) ? 0 : 193;
+    };
+    if (DWORD e = have(0x40)) return e;
+    uint32_t pe; uint16_t machine, sections, opt_size, ss;
+    memcpy(&pe, f + 0x3C, 4);
+    if ((uint64_t)pe + 4 > size) return 0;   /* a program for DOS has bytes of its own there */
+    if (DWORD e = have((uint64_t)pe + 24 + 72)) return e;
+    if (memcmp(f + pe, "PE\0\0", 4)) return 0;
+    memcpy(&machine, f + pe + 4, 2); memcpy(&sections, f + pe + 6, 2); memcpy(&opt_size, f + pe + 20, 2); memcpy(&ss, f + pe + 24 + 68, 2);
+    if (machine != 0x8664 && machine != 0x14C) return TT_64 ? 193 : 216;
+    if (DWORD e = have((uint64_t)pe + 24 + std::max<uint32_t>(opt_size, 72) + 40u * sections)) return e;
+    *subsys = ss;
+    return tt_loader::pe_image_ok(f, (size_t)size) ? 0 : 193;
 }
 bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr)
 {
@@ -1819,14 +1869,14 @@ bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr, bool
 }
 /* the program from the command line: a quoted first token, or the shortest space-separated
  * prefix that names a file ("C:\Program Files\x.exe a" tries "C:\Program" first) */
-bool program_from_cmdline(const ws &cmd, std::string &unix_out)
+bool program_from_cmdline(const ws &cmd, std::string &unix_out, bool *is_dir)
 {
     size_t i = 0; while (i < cmd.size() && (cmd[i] == u' ' || cmd[i] == u'\t')) i++;
     if (i < cmd.size() && cmd[i] == u'"') {
         size_t e = cmd.find(u'"', i + 1);
         ws tok = cmd.substr(i + 1, e == ws::npos ? ws::npos : e - i - 1);
         while (!tok.empty() && tok.back() == u' ') tok.pop_back();
-        return find_exe(tok, unix_out);
+        return find_exe(tok, unix_out) || find_exe(tok, unix_out, nullptr, is_dir);   /* (first past a folder of that name: its .exe) */
     }
     for (size_t e = i; ; ) {
         e = cmd.find_first_of(u" \t", e);
@@ -1963,6 +2013,7 @@ struct spawn_opts {
     DWORD attr_ppid = 0;   /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process: the child's InheritedFromUniqueProcessId (0: us) */
     bool suspended = false;
     bool proc_suspended = false;
+    bool job_hold = false;    /* its main thread waits for spawn_joined */
     bool new_group = false;
     bool no_window_or_detached = false;
     bool detached = false;
@@ -2118,8 +2169,16 @@ static std::vector<HANDLE> inheritable_handles(void)
     v.resize((size_t)n);
     return v;
 }
+/* a handle of ours for PROC_THREAD_ATTRIBUTE_HANDLE_LIST: it must be open and inheritable */
+static DWORD listed_handle_error(HANDLE h)
+{
+    h = tt_handle_untag(h);
+    if (!tt::handle(h, 0)) return ERROR_INVALID_HANDLE;
+    return tt_handle_flags(h) & 1 /* HANDLE_FLAG_INHERIT */ ? 0 : ERROR_INVALID_PARAMETER;
+}
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *proc_out = nullptr, tt::Ref *thr_out = nullptr)
 {
+    if (opt.cmd.size() > 32766) return 206 /* ERROR_FILENAME_EXCED_RANGE */;   /* (recorded, sweep413 q1440.length; bug: the child got a part of it, or nothing) */
     if (opt.has_handle_list) {   /* a handle twice in PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ERROR_INVALID_PARAMETER (Win11 26100) */
         std::vector<HANDLE> l = opt.handle_list;
         for (HANDLE &h : l) h = tt_handle_untag(h);
@@ -2213,32 +2272,31 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         return false;
     };
     if (opt.inherit) {
-        if (!opt.has_handle_list && opt.attr_ppid && opt.attr_ppid != (DWORD)getpid()) {
-            /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS + bInheritHandles=TRUE inherits inheritable handles from attr_ppid. */
+        const bool other_parent = opt.attr_ppid && opt.attr_ppid != (DWORD)getpid();
+        /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the inheritable handles are that process's. 1: inherited; 0: it has none of that value; -1: no descriptor left */
+        auto from_parent = [&](uint32_t hv) -> int {
             extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
+            DWORD acc = 0, gerr = 0; uint8_t hflags = 0;
+            tt::Ref o(tt_hbroker_get((pid_t)opt.attr_ppid, hv, false, &acc, &gerr, &hflags));
+            if (!o || !(hflags & 1u)) return 0;   /* (closed and reused as non-inheritable) */
+            tt_inherit_entry e; int fd = -1; std::string path;
+            if (!object_export_obj((HANDLE)(uintptr_t)hv, o.get(), &e, &fd, &path)) return fd == -2 ? -1 : 1;   /* (1: a kind that cannot cross) */
+            if (o->type == TT_OBJ_FILE && o->u.file.sock) tt_sock_mark_shared(o.get());
+            e.handle = hv;
+            e.pad = acc;
+            e.type |= TT_INH_HFLAGS_PRESENT | ((hflags & 3u) << 24);
+            if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
+            if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
+            inh.push_back(e);
+            return 1;
+        };
+        if (!opt.has_handle_list && other_parent) {
             uint32_t cursor = 0;
             for (;;) {   /* (hv grows each time) */
                 uint32_t hv = 0;
                 if (tt_hbroker_job((pid_t)opt.attr_ppid, cursor, 0, 0x80000001u /* JOB_SERVE_ENUM_INH */, &hv) || hv <= cursor) break;
                 cursor = hv;
-                DWORD acc = 0, gerr = 0; uint8_t hflags = 0;
-                tt_object *ro = tt_hbroker_get((pid_t)opt.attr_ppid, hv, false, &acc, &gerr, &hflags);
-                if (!ro) continue;
-                tt::Ref remote_ref(ro);
-                if (!(hflags & 1u)) continue;   /* handle closed and reused as non-inheritable */
-                tt_inherit_entry e; int fd = -1; std::string path;
-                if (!object_export_obj((HANDLE)(uintptr_t)hv, remote_ref.get(), &e, &fd, &path)) {
-                    if (fd != -2) continue;
-                    abort_inh();
-                    return ERROR_TOO_MANY_OPEN_FILES;
-                }
-                if (remote_ref->type == TT_OBJ_FILE && remote_ref->u.file.sock) tt_sock_mark_shared(remote_ref.get());
-                e.handle = hv;
-                e.pad = acc;
-                e.type |= TT_INH_HFLAGS_PRESENT | ((hflags & 3u) << 24);
-                if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
-                if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
-                inh.push_back(e);
+                if (from_parent(hv) < 0) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
             }
         } else {
             std::vector<HANDLE> hs;
@@ -2251,6 +2309,12 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 tt_inherit_entry e; int fd; std::string path;
                 h = tt_handle_untag(h);   /* (bug: a tagged handle in PROC_THREAD_ATTRIBUTE_HANDLE_LIST was skipped) */
                 if ((intptr_t)h < 0) continue;
+                if (other_parent) {   /* never ours, as recorded (sweep413, q1440.parent) */
+                    const int got = from_parent((uint32_t)(uintptr_t)h);
+                    if (got > 0) continue;
+                    abort_inh();
+                    return got ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_PARAMETER;
+                }
                 tt_object *exp_raw = nullptr;
                 if (!tt_object_export_ref(h, &e, &fd, &path, &exp_raw)) {
                     if (fd != -2) continue;   /* a kind that cannot cross (threads...) */
@@ -2454,11 +2518,12 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         size = st_foot_off + (uint32_t)sizeof(tt_spawn_startup_footer);
     }
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
-    if (mfd < 0 || !fd_at_least(mfd, fd_floor) || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (mfd < 0 || !fd_at_least(mfd, fd_floor)) { const int e = errno; if (mfd >= 0) close(mfd); abort_inh(); return e == ENOMEM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_TOO_MANY_OPEN_FILES; }
+    if (!tt_fd_fill(mfd, size)) { close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     if (sh == MAP_FAILED) { close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     sh->magic = SPAWN_MAGIC; sh->size = size;
-    sh->suspended = (opt.suspended ? 1u : 0u) | (opt.proc_suspended ? 2u : 0u);
+    sh->suspended = (opt.suspended ? 1u : 0u) | (opt.proc_suspended ? 2u : 0u) | (opt.job_hold ? 4u : 0u);
     sh->cmdline_off = hdr; sh->cmdline_chars = (uint32_t)opt.cmd.size();
     memcpy((BYTE *)sh + hdr, opt.cmd.c_str(), (opt.cmd.size() + 1) * 2);
     sh->env_off = hdr + (uint32_t)(opt.cmd.size() + 1) * 2; sh->env_chars = (uint32_t)opt.envb.size();
@@ -2549,13 +2614,15 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     /* the end pipe of its primary thread, after the inherited ones: the child writes to it when that thread ends,
      * and it closes with the process */
     int end_pipe[2] = { -1, -1 };
-    if (!pipe2(end_pipe, O_CLOEXEC) && !fd_at_least(end_pipe[1], fd_floor)) { close(end_pipe[0]); close(end_pipe[1]); end_pipe[0] = end_pipe[1] = -1; }
-    int next_fd = 4 + (int)inh_fds.size();
-    if (end_pipe[1] >= 0) {
-        sh->main_end_fd = next_fd++;
-        sh->flags |= TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB;
-        posix_spawn_file_actions_adddup2(&fa, end_pipe[1], sh->main_end_fd);
+    auto close_end_pipe = [&end_pipe]() { for (int &f : end_pipe) if (f >= 0) { close(f); f = -1; } };
+    if (pipe2(end_pipe, O_CLOEXEC) || !fd_at_least(end_pipe[1], fd_floor)) {   /* (bug: started without one, and the thread id was 0) */
+        close_end_pipe(); posix_spawn_file_actions_destroy(&fa); close_std_tmp(); abort_inh(); close(mfd); munmap(sh, size);
+        return ERROR_TOO_MANY_OPEN_FILES;
     }
+    int next_fd = 4 + (int)inh_fds.size();
+    sh->main_end_fd = next_fd++;
+    sh->flags |= TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB;
+    posix_spawn_file_actions_adddup2(&fa, end_pipe[1], sh->main_end_fd);
     if (write_startup_ext && (opt.pcon_in_fd >= 0 || opt.pcon_out_fd >= 0)) {
         tt_spawn_startup_ext ext;
         memcpy(&ext, (const uint8_t *)sh + st_off, sizeof ext);
@@ -2618,7 +2685,6 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     snprintf(spawn_fd, sizeof spawn_fd, "TITANIA_SPAWN_FD=3:%llu", fstat(mfd, &mst) ? 0ull : (unsigned long long)mst.st_ino);
     envp.push_back(spawn_fd); envp.push_back(NULL);
     char self[PATH_MAX];
-    auto close_end_pipe = [&end_pipe]() { for (int &f : end_pipe) if (f >= 0) { close(f); f = -1; } };
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
     pid_t pid;
@@ -2635,7 +2701,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     posix_spawn_file_actions_destroy(&fa);
     close_std_tmp();
     close_inh_fds();
-    if (end_pipe[1] >= 0) { close(end_pipe[1]); end_pipe[1] = -1; }   /* only the child holds it */
+    close(end_pipe[1]); end_pipe[1] = -1;   /* only the child holds it */
     if (r) { discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, opt.exe.c_str());
     int pfd = pidfd_open(pid);
@@ -2672,7 +2738,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     o->u.process.main_thread = t;
     process_object_list(o);
     monitor_add(o);
-    if (t->u.thread.end_fd >= 0) monitor_add_thread(t);   /* (no pipe, out of descriptors: it ends with the process) */
+    monitor_add_thread(t);
     t->u.thread.tid = main_tid_wait(o);
     tt_proclist_register_child(pid, t->u.thread.tid, opt.exe.c_str(), (const WCHAR *)opt.cmd.c_str(), (sh->flags & TT_SPAWN_SESSION0) != 0,
                                opt.attr_ppid ? opt.attr_ppid : (DWORD)getpid());
@@ -2729,6 +2795,8 @@ extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent);
 static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent);
 static DWORD spawn_job_error(NTSTATUS st);
+static bool spawn_has_jobs(const std::vector<HANDLE> &job_list);
+static void spawn_joined(tt_object *o);
 
 namespace { bool job_probe_sd_read(const void *sd, NTSTATUS *status); }
 static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
@@ -2793,7 +2861,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         opt.cwd = x; free(x);
     }
     bool path_missing = false, is_dir = false;
-    if (app ? !find_exe(W(app), opt.exe, &path_missing, &is_dir) : !program_from_cmdline(opt.cmd, opt.exe)) {
+    if (app ? !find_exe(W(app), opt.exe, &path_missing, &is_dir) : !program_from_cmdline(opt.cmd, opt.exe, &is_dir)) {
         tt_set_last_nt_error(is_dir ? (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */ :
                              path_missing ? (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */ :
                              (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */);
@@ -2806,14 +2874,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         opt.exe = tt_prefix_path(b, sizeof b, NULL, TT_64 ? "drive_c/windows/system32/cmd.exe" : "drive_c/windows/SysWOW64/cmd.exe");
         opt.cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + opt.cmd + u"\"";
     }
-    if (!is_pe(opt.exe, &opt.subsys)) {
-        struct stat st;
-        const char *ext = opt.exe.size() > 4 ? opt.exe.c_str() + opt.exe.size() - 4 : "";
-        bool dos_ext = !strcasecmp(ext, ".exe") || !strcasecmp(ext, ".com") || !strcasecmp(ext, ".pif");
-        bool non_empty_dos = dos_ext && !stat(opt.exe.c_str(), &st) && st.st_size > 0;
-        tt_set_last_error(non_empty_dos ? 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */ : 193 /* ERROR_BAD_EXE_FORMAT */);
-        return FALSE;
-    }
+    if (DWORD e = program_error(opt.exe, &opt.subsys)) { tt_set_last_error(e); return FALSE; }
     if (tt_spawn_token_is_impersonation()) { tt_set_last_error(1349 /* ERROR_BAD_TOKEN_TYPE */); return FALSE; }
     opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
     opt.inherit = inherit != 0;
@@ -2839,16 +2900,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                             tt_set_last_error(ERROR_INVALID_PARAMETER);
                             return FALSE;
                         }
-                        for (SIZE_T k = 0; k < cnt; k++) {
-                            HANDLE lh = ((HANDLE *)al->a[i].value)[k];
-                            HANDLE uh = tt_handle_untag(lh);
-                            tt::Ref ho = tt::handle(uh, 0);
-                            if (!ho || !(tt_handle_flags(uh) & 1 /* HANDLE_FLAG_INHERIT */)) {
-                                tt_set_last_error(ERROR_INVALID_PARAMETER);
-                                return FALSE;
-                            }
-                            opt.handle_list.push_back(lh);
-                        }
+                        for (SIZE_T k = 0; k < cnt; k++) opt.handle_list.push_back(((HANDLE *)al->a[i].value)[k]);
                     } else if (al->a[i].attr == 0x20000 /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS */) {
                         HANDLE ph;
                         if (al->a[i].size != sizeof ph || !al->a[i].value || !tt_mem_readable(al->a[i].value, sizeof ph)) {
@@ -2880,6 +2932,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             }
         }
     }
+    if (!opt.attr_ppid || opt.attr_ppid == (DWORD)getpid())   /* (another parent's: spawn_child) */
+        for (HANDLE h : opt.handle_list) if (listed_handle_error(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool breakaway = (flags & 0x01000000 /* CREATE_BREAKAWAY_FROM_JOB */) != 0;
     if (NTSTATUS vst = spawn_validate_jobs(job_list, breakaway, opt.attr_ppid)) {
         tt_set_last_error(spawn_job_error(vst));
@@ -2948,6 +3002,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.thread_inherit = tattr && tattr_snap.inh != FALSE;
     PROCESS_INFORMATION_ local_pi = {};
     tt::Ref proc_hold, thr_hold;
+    opt.job_hold = spawn_has_jobs(job_list);
     DWORD err = spawn_child(opt, &local_pi, &proc_hold, &thr_hold);
     if (err) { tt_set_last_error(err); return FALSE; }
     if (NTSTATUS jst = spawn_assign_jobs(local_pi.hProcess, job_list, breakaway, opt.attr_ppid)) {
@@ -2957,6 +3012,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         tt_set_last_error(spawn_job_error(jst));
         return FALSE;
     }
+    if (opt.job_hold) spawn_joined(proc_hold.get());
     if (!tt_poke_copy(pi, &local_pi, sizeof local_pi)) {
         tt_spawn_terminate(local_pi.hProcess, 0);
         tt_handle_close_if(local_pi.hThread, thr_hold.get());
@@ -2971,7 +3027,13 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
 static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const char *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
-    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *c = cmdline ? tt_acp2w(cmdline, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
+    WCHAR *c = cmdline ? tt_acp2w(cmdline, -1) : NULL;
+    if (c && tt_wcslen(c) > 32766) {   /* recorded: 87 up to 40000 characters, 206 from 65535 (more than an ANSI_STRING holds) */
+        free(c);
+        tt_set_last_error(tt_safe_cstrnlen(cmdline, 0xFFFF, NULL) ? ERROR_INVALID_PARAMETER : 206 /* ERROR_FILENAME_EXCED_RANGE */);
+        return FALSE;
+    }
+    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
     struct STARTUPINFOEXW_local { STARTUPINFOW_ si; void *attr_list; };
     static_assert(offsetof(STARTUPINFOEXW_local, attr_list) == sizeof(STARTUPINFOW_), "STARTUPINFOEX layout");
     STARTUPINFOEXW_local siw_ex = {};
@@ -3065,7 +3127,7 @@ bool tt_rthread_ended(tt_object *t, DWORD *code)
     if (__atomic_load_n(&t->u.thread.ended, __ATOMIC_ACQUIRE)) { if (code) *code = t->u.thread.exit_code; return true; }
     tt_object *p = t->u.thread.proc;
     if (!__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) return false;
-    if (t->u.thread.byid) { if (code) *code = p->u.process.status; return true; }
+    if (t->u.thread.byid) { if (code) *code = rthread_code(t, p->u.process.status); return true; }
     if (code) {
         tt_spawn_shared *sh = p->u.process.shared;
         *code = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED ? sh->main_exit_code : p->u.process.status;
@@ -3184,6 +3246,7 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     tt_object *t = tt_object_new(TT_OBJ_THREAD);
     if (!t) { tt_handle_close_if(ph, po.get()); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     t->u.thread.proc = po.get(); __atomic_add_fetch(&po->refs, 1, __ATOMIC_ACQ_REL);
+    exit_code_at(po.get());   /* keeps the page with the thread's code: its file goes with the process */
     tt_handle_close_if(ph, po.get());
     t->u.thread.tid = tid; t->u.thread.byid = true;
     t->u.thread.machine = is32 > 0 ? 0x14C : is32 == 0 ? 0x8664 : (TT_64 ? 0x8664 : 0x14C);
@@ -5318,6 +5381,18 @@ static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool skipping, bo
     }
     return J_SUCCESS;
 }
+/* perhaps a job to put a new process into: it does not run before it is in there (bug: it ran, and started others, outside) */
+static bool spawn_has_jobs(const std::vector<HANDLE> &job_list)
+{
+    if (!job_list.empty() || (tt_spawn_info && __atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE))) return true;
+    tt::ScopedLock l(job_lock);
+    return !self_jobs.empty();
+}
+static void spawn_joined(tt_object *o)
+{
+    tt_spawn_shared *sh = o->u.process.shared;
+    if (__atomic_fetch_and(&sh->suspended, ~4u, __ATOMIC_ACQ_REL) == 4u) futex(&sh->suspended, FUTEX_WAKE, 1);
+}
 static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent)
 {
     tt::Ref proc_ref = tt::handle(hproc, TT_OBJ_PROCESS);
@@ -6005,6 +6080,7 @@ NTSTATUS win32_err_to_up_status(DWORD e)
     case 50 /* ERROR_NOT_SUPPORTED */: return UP_NOT_SUPPORTED;
     case ERROR_INVALID_PARAMETER: return UP_INVALID_PARAMETER;
     case 193 /* ERROR_BAD_EXE_FORMAT */: return UP_INVALID_IMAGE_FORMAT;
+    case 206 /* ERROR_FILENAME_EXCED_RANGE */: return (NTSTATUS)0xC0000106u /* STATUS_NAME_TOO_LONG */;
     case 267 /* ERROR_DIRECTORY */: return UP_NOT_A_DIRECTORY;
     default: return UP_UNSUCCESSFUL;
     }
@@ -6252,9 +6328,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         for (HANDLE lh : handle_list) {
             HANDLE uh = tt_handle_untag(lh);
             if (!uh || (intptr_t)uh < 0) return UP_INVALID_HANDLE;
-            tt::Ref hr = tt::handle(uh, 0);
-            if (!hr) return UP_INVALID_HANDLE;
-            if (!(tt_handle_flags(uh) & 1u /* HANDLE_FLAG_INHERIT */)) return UP_INVALID_PARAMETER;
+            if (parent_pid && parent_pid != (DWORD)getpid()) continue;   /* (spawn_child) */
+            if (DWORD e = listed_handle_error(uh)) return e == ERROR_INVALID_HANDLE ? UP_INVALID_HANDLE : UP_INVALID_PARAMETER;
         }
     }
     for (HANDLE jh : job_list) {
@@ -6402,6 +6477,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     }
     PROCESS_INFORMATION_ pi = {};
     tt::Ref proc_hold, thr_hold;
+    opt.job_hold = spawn_has_jobs(job_list);
     DWORD err = spawn_child(opt, &pi, &proc_hold, &thr_hold);
     tt_spawn_token_leave(tok_saved, tok_held);
     if (err) {
@@ -6417,6 +6493,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         tt_handle_close_if(pi.hProcess, proc_hold.get());
         return st;
     }
+    if (opt.job_hold) spawn_joined(proc_hold.get());
 
     /* 8. Write output attributes, CreateInfo->SuccessState, and process/thread handles */
     CLIENT_ID_ cid = { (HANDLE)(uintptr_t)pi.dwProcessId, (HANDLE)(uintptr_t)pi.dwThreadId };

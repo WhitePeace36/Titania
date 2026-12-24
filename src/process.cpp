@@ -809,7 +809,7 @@ static void process_params_fill(void)
         if (!has_ifeo) pp->Flags |= 0x4000u;   /* RTL_USER_PROC_PARAMS_IMAGE_KEY_MISSING */
     }
     pp->CommandLine.Buffer = tt_cmdline_w;
-    pp->CommandLine.Length = (USHORT)(tt_wcslen(tt_cmdline_w) * 2);
+    pp->CommandLine.Length = (USHORT)(std::min<size_t>(tt_wcslen(tt_cmdline_w), 32766) * 2);   /* (from a Linux shell it can be longer; bug: the 16 bits wrapped) */
     pp->CommandLine.MaximumLength = pp->CommandLine.Length + 2;
     WCHAR *ip = tt_u2w(tt_argv[0], -1);
     pp->ImagePathName.Buffer = ip;
@@ -3850,6 +3850,7 @@ int main(int argc, char **argv)
     tt_suspend_init();
     peb_init();
     tt_spawn_child_init();
+    { extern void tt_proclist_handles_ready(void); tt_proclist_handles_ready(); }
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     if (steam_launcher) {
         char *sargv[2] = { (char *)"C:\\Program Files (x86)\\Steam\\steam.exe", NULL };

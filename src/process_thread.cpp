@@ -1585,7 +1585,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
         tt_obj_wake_locked(o);
         tt_obj_unlock(o);
-        tt_proclist_thread_remove((DWORD)t->tid);
+        tt_proclist_thread_remove((DWORD)t->tid, code);
         tt_futex_wake(&t->resume_futex, 1);
         t->dbg_frozen = 0;
         if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);   /* SuspendThread or a freeze had stopped it on its way: let it get to its end */
