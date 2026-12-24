@@ -21,8 +21,10 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   `EVIOCGKEY`/`EVIOCGABS`.
 - **Rumble** uses `FF_RUMBLE` (left motor = strong). It is re-armed while active, because
   XInput vibration lasts until changed. Writes are coalesced per pad (XInput, XUSB, WGI): a value the motors have is
-  not sent again, and within 8 ms of the last write only the latest value goes out, from the input thread; a change
-  after a quiet spell is written at once.
+  not sent again, and within 8 ms of the last write only the latest value goes out; a change
+  after a quiet spell is written at once. The writes run on a thread of their own (`tt-motors`, started with the first
+  vibration), so a slow device holds up no input. The kernel keeps `FF_GAIN` after a program's end: a process sets it to
+  full before its first effect, unless it chose a gain itself.
 - **User indices** are assigned on connect and kept until that pad disconnects; then the first pad without one gets it.
 - **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
   `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`

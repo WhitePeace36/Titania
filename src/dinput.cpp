@@ -498,6 +498,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
     HRESULT build(struct ff_effect *fe);
     bool play(uint32_t joy, int id, DWORD n);           /* NO locks held */
+    bool still_playing_locked();                        /* dev->lock held: false once its time is over, too */
 };
 /* effects to stop once the locks are released */
 struct ff_stops {
@@ -537,7 +538,8 @@ struct Device {
     HWND hwnd = nullptr;
     tt_object *notify = nullptr;
     uint32_t overlay_seen = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & ~1u;   /* last closed generation */
-    int hat[4][2] = {};                       /* joystick hats: x, y in -1..1 */
+    int hat[5][2] = {};                       /* joystick hats: x, y in -1..1; [4]: the one made of BTN_DPAD_* */
+    uint32_t joy_events = 0;                  /* events of the controller seen while acquired (Acquire) */
     /* force feedback */
     DWORD ff_gain = 10000; bool autocenter = true; bool actuators = true; bool paused = false;
     std::vector<Effect *> effects;            /* not referenced: effects remove themselves */
@@ -865,14 +867,15 @@ HRESULT Device::handle_input_lost()
 
 /* joystick events from the input thread (joystick lock held; takes di_lock) */
 /* test hook (TITANIA_TEST_HOOKS=1, dinput.exe gap): a joystick Acquire between its controller read and di_lock sets
- * *gap to 1 and waits (at most 10 s) until the test sets 2, so the test can unplug the pad in that window */
+ * *gap to 1 and waits (at most 10 s) until the test sets 2, so the test can unplug the pad in that window.
+ * The same between its read of the positions and their use, if *gap is 10: 11, 12 (test_pads_feel_1440.exe acquire) */
 volatile LONG *test_gap;
-void test_acquire_gap()
+void test_acquire_gap(LONG at)
 {
     volatile LONG *g = __atomic_load_n(&test_gap, __ATOMIC_ACQUIRE);
-    if (!g) return;
-    __atomic_store_n(g, 1, __ATOMIC_RELEASE);
-    for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != 2; t++) usleep(1000);
+    if (!g || __atomic_load_n(g, __ATOMIC_ACQUIRE) != at) return;
+    __atomic_store_n(g, at + 1, __ATOMIC_RELEASE);
+    for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != at + 2; t++) usleep(1000);
 }
 void on_joy_event(void *, uint32_t id, int type, int code, int value)
 {
@@ -886,6 +889,7 @@ void on_joy_event(void *, uint32_t id, int type, int code, int value)
             pthread_mutex_unlock(&dv->lock);
             continue;
         }
+        dv->joy_events++;
         if (dv->foreground_ok()) {
             for (size_t i = 0; i < dv->objs.size(); i++) {
                 dobj &o = dv->objs[i];
@@ -895,7 +899,7 @@ void on_joy_event(void *, uint32_t id, int type, int code, int value)
                     if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
                     dv->put((int)i, dv->pov_value(o.src), false);
                 } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
-                    int pi = (int)instance_of(o.type);
+                    constexpr int pi = 4;
                     if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
                     if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
                     if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
@@ -1471,8 +1475,8 @@ public:
         tt_joy_info ji;                                        /* before di_lock: the lock order (see di_lock) */
         bool present = dv->d.kind != JOY || dv->find_joy(&ji), returned = false;
         uint32_t joy_id = 0;
-        int gain = 0; bool autocenter = true;
-        if (dv->d.kind == JOY) test_acquire_gap();
+        int gain = 0; bool autocenter = true, reset = false;
+        if (dv->d.kind == JOY) test_acquire_gap(0);
         pthread_mutex_lock(&di_lock);
         pthread_mutex_lock(&dv->lock);
         HRESULT hr = DI_OK;
@@ -1490,6 +1494,8 @@ public:
                 for (Device *o : acquired)
                     if (o != dv && (__atomic_load_n(&o->coop, __ATOMIC_ACQUIRE) & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
             if (!hr) {
+                /* Windows resets the device and sends the object's gain (recorded: dinput:force_feedback, expect_acquire) */
+                if ((reset = dv->d.ff && (dv->coop & DISCL_EXCLUSIVE))) { dv->paused = false; dv->actuators = true; }
                 dv->sync_state_locked();
                 __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);
                 __atomic_store_n(&dv->is_acquired, true, __ATOMIC_RELEASE);
@@ -1502,14 +1508,22 @@ public:
         bool excl_mouse = !hr && dv->d.kind == MOUSE && (dv->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND);
         pthread_mutex_unlock(&dv->lock);
         pthread_mutex_unlock(&di_lock);
-        if (returned && dv->d.ff) {                           /* the device properties belong to the object */
-            if (gain != 0xFFFF) tt_joy_ff_set(joy_id, FF_GAIN, gain);
-            if (!autocenter) tt_joy_ff_set(joy_id, FF_AUTOCENTER, 0);
-        }
+        /* the device properties belong to the object */
+        if (reset || (returned && dv->d.ff && gain != 0xFFFF)) tt_joy_ff_set(joy_id, FF_GAIN, gain);
+        if (returned && dv->d.ff && !autocenter) tt_joy_ff_set(joy_id, FF_AUTOCENTER, 0);
         if (joy) {                                            /* current positions and buttons */
             int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
-            if (tt_joy_state(joy_id, abs, keys)) {
+            pthread_mutex_lock(&dv->lock);
+            uint32_t seen;
+            bool there;
+            do {                                              /* read again if an event came meanwhile: it is newer */
+                seen = dv->joy_events;
+                pthread_mutex_unlock(&dv->lock);
+                there = tt_joy_state(joy_id, abs, keys);
+                test_acquire_gap(10);
                 pthread_mutex_lock(&dv->lock);
+            } while (there && seen != dv->joy_events);
+            if (there) {
                 DWORD bs = dv->buffer_size; __atomic_store_n(&dv->buffer_size, 0u, __ATOMIC_RELEASE);     /* the initial state is not a buffered event */
                 tt_object *n = dv->notify; dv->notify = nullptr;
                 for (size_t i = 0; i < dv->objs.size(); i++) {
@@ -1519,6 +1533,10 @@ public:
                         int x = abs[ABS_HAT0X + 2 * o.src], y = abs[ABS_HAT0Y + 2 * o.src];
                         dv->hat[o.src][0] = x < 0 ? -1 : x > 0; dv->hat[o.src][1] = y < 0 ? -1 : y > 0;
                         dv->put((int)i, dv->pov_value(o.src), false);
+                    } else if (o.type & DIDFT_POV) {
+                        dv->hat[4][0] = tt_joy_bit(keys, BTN_DPAD_LEFT) ? -1 : tt_joy_bit(keys, BTN_DPAD_RIGHT) ? 1 : 0;
+                        dv->hat[4][1] = tt_joy_bit(keys, BTN_DPAD_UP) ? -1 : tt_joy_bit(keys, BTN_DPAD_DOWN) ? 1 : 0;
+                        dv->put((int)i, dv->pov_value(4), false);
                     } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
                 }
                 __atomic_store_n(&dv->buffer_size, bs, __ATOMIC_RELEASE); dv->notify = n;
@@ -1528,7 +1546,6 @@ public:
                  * not listening. close_device notifies and removes the pad in one joystick-lock hold, so either this
                  * read fails or the notice came after the push and set lost. Reported like an unplug right after
                  * Acquire: DIERR_INPUTLOST once, then not acquired. */
-                pthread_mutex_lock(&dv->lock);
                 if (dv->is_acquired) {
                     __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
                     dv->publish_snap_locked();
@@ -2061,8 +2078,12 @@ void Device::release()
     was = is_acquired;
     excl_mouse = was && d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
     (void)unacquire_locked();                 /* (each effect holds a reference: there are none) */
+    /* the controller keeps its gain: full again for the next program, unless another device object works with it */
+    bool full_gain = d.kind == JOY && d.ff && (ff_gain != 10000 || paused || !actuators);
+    for (Device *o : acquired) if (o->d.kind == JOY && o->d.joy_id == d.joy_id) full_gain = false;
     pthread_mutex_unlock(&lock);
     pthread_mutex_unlock(&di_lock);
+    if (full_gain) tt_joy_ff_set(d.joy_id, FF_GAIN, 0xFFFF);
     if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
     if (was && version >= 0x800) update_raw_input_for(d.kind);
     if (notify) tt_object_release(notify);
@@ -2157,19 +2178,22 @@ Effect::~Effect()
     if (ff_id >= 0) { tt_joy_ff_play(ff_joy, ff_id, 0); tt_joy_ff_erase(ff_joy, ff_id); }
     dev->release();
 }
-/* DirectInput direction -> evdev (0 = from below / pushing up, 0x4000 = left, 0x8000 = up, 0xC000 = right) */
+/* DirectInput direction -> evdev. DirectInput's angle is where the force comes from (0 = north, 90 = east), linux/input.h's where
+ * it pushes to (0 = down, 0x4000 = left): the same number. (src/wgi_ff.cpp has the vector it pushes along, so half a turn more) */
 uint16_t ff_direction(const Effect &e)
 {
     double deg = 0;
-    if (!(e.set_flags & DIEP_DIRECTION) || !e.p.cAxes) return 0x4000;
+    const int o = e.p.cAxes == 1 ? e.dev->find_obj((e.p.dwFlags & DIEFF_OBJECTIDS) ? DIPH_BYID : DIPH_BYOFFSET, e.axes[0]) : -1;
+    const bool only_y = o >= 0 && e.dev->objs[(size_t)o].src == ABS_Y;
+    if (!(e.set_flags & DIEP_DIRECTION) || !e.p.cAxes) return only_y ? 0x8000 : 0x4000;
     if (e.p.dwFlags & DIEFF_POLAR) deg = e.dirs[0] / 100.0;
     else if (e.p.dwFlags & DIEFF_CARTESIAN) {
         double x = e.dirs[0], y = e.p.cAxes > 1 ? e.dirs[1] : 0;
         if (e.p.cAxes == 1) deg = x >= 0 ? 90 : 270;
         else deg = atan2(x, -y) * 180 / M_PI;
     } else deg = e.p.cAxes == 1 ? 90 : e.dirs[0] / 100.0 + 90;   /* spherical: from +x, counter-clockwise -> polar */
-    double lin = fmod(deg + 180 + 360 * 4, 360);                   /* evdev measures the force's origin from "down" */
-    return (uint16_t)(lin * 65536 / 360);
+    if (only_y) deg = 270 - deg;                                   /* +y is south (180), -y north (0) */
+    return (uint16_t)(int)floor(fmod(deg, 360) * 65536 / 360);
 }
 int16_t level(LONG v, DWORD gain)
 {
@@ -2386,6 +2410,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         }
     }
     /* apply */
+    bool was_playing = still_playing_locked();             /* with the duration it was started with */
     if (flags & DIEP_DURATION) p.dwDuration = in.dwDuration;
     if (flags & DIEP_SAMPLEPERIOD) p.dwSamplePeriod = in.dwSamplePeriod;
     if (flags & DIEP_GAIN) p.dwGain = in.dwGain;
@@ -2399,7 +2424,6 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     set_flags |= flags & DIEP_ALLPARAMS;
     bool nodl = (flags & DIEP_NODOWNLOAD) != 0;
     bool excl = !nodl && exclusive_acquired(dev);
-    bool was_playing = playing;
     pthread_mutex_unlock(&dev->lock);
     if (nodl || !excl) return DI_DOWNLOADSKIPPED;
     HRESULT hr = Download();
@@ -2498,6 +2522,14 @@ HRESULT Effect::Stop()
     if (id >= 0) tt_joy_ff_play(jid, id, 0);
     return DI_OK;
 }
+bool Effect::still_playing_locked()
+{
+    if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
+        uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
+        if (now_ms() - started >= total) playing = false;
+    }
+    return playing;
+}
 HRESULT Effect::GetEffectStatus(DWORD *s)
 {
     if (!s) return E_POINTER_;
@@ -2506,11 +2538,7 @@ HRESULT Effect::GetEffectStatus(DWORD *s)
     DWORD status = 0;
     pthread_mutex_lock(&dev->lock);
     if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&dev->lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
-    if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
-        uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
-        if (now_ms() - started >= total) playing = false;
-    }
-    status = playing ? (DWORD)DIEGES_PLAYING : 0u;
+    status = still_playing_locked() ? (DWORD)DIEGES_PLAYING : 0u;
     pthread_mutex_unlock(&dev->lock);
     *s = status;
     return DI_OK;
@@ -2576,7 +2604,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
     if (!exclusive_acquired(v_)) hr = DIERR_NOTEXCLUSIVEACQUIRED;
     else {
         bool any_dl = false, any_play = false;
-        for (Effect *e : v_->effects) { any_dl |= e->ff_id >= 0; any_play |= e->playing; }
+        for (Effect *e : v_->effects) { any_dl |= e->ff_id >= 0; any_play |= e->still_playing_locked(); }
         state = (any_dl ? 0u : (DWORD)DIGFFS_EMPTY) | (any_play ? 0u : (DWORD)DIGFFS_STOPPED) | (v_->paused ? (DWORD)DIGFFS_PAUSED : 0u) |
                 (v_->actuators ? DIGFFS_ACTUATORSON : DIGFFS_ACTUATORSOFF) | DIGFFS_POWERON;
     }
@@ -2607,10 +2635,10 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
     }
     pthread_mutex_unlock(&v_->lock);
     if (excl) {
-        if (cmd == DISFFC_RESET) for (Effect *e : list) e->Unload();
-        else if (cmd == DISFFC_STOPALL) stops.run();
+        for (Effect *e : list) e->Unload();                    /* DISFFC_RESET */
+        if (cmd == DISFFC_STOPALL) stops.run();
         else if (cmd == DISFFC_PAUSE || cmd == DISFFC_SETACTUATORSOFF) tt_joy_ff_set(id, FF_GAIN, 0);
-        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON) tt_joy_ff_set(id, FF_GAIN, (int)(gain * 0xFFFFull / 10000));
+        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON || cmd == DISFFC_RESET) tt_joy_ff_set(id, FF_GAIN, (int)(gain * 0xFFFFull / 10000));
     }
     for (Effect *e : list) e->Release();
     return excl ? DI_OK : DIERR_NOTEXCLUSIVEACQUIRED;

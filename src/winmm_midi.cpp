@@ -622,7 +622,8 @@ struct MidiPort {
     X(snd_seq_create_simple_port) X(snd_seq_connect_to) X(snd_seq_connect_from) \
     X(snd_seq_event_output_direct) X(snd_seq_event_input) X(snd_seq_poll_descriptors_count) \
     X(snd_seq_poll_descriptors) X(snd_midi_event_new) X(snd_midi_event_free) \
-    X(snd_midi_event_encode) X(snd_midi_event_decode) X(snd_midi_event_reset_encode) X(snd_midi_event_reset_decode)
+    X(snd_midi_event_encode) X(snd_midi_event_decode) X(snd_midi_event_reset_encode) X(snd_midi_event_reset_decode) \
+    X(snd_midi_event_no_status)
 #define ALSA_DECL(n) decltype(&::n) p_##n;
 struct AlsaApi {
     bool ok = false;
@@ -1482,8 +1483,11 @@ DWORD WINAPI alsa_in_thread(void *arg)
             if (n <= 0) continue;
             if (dec[0] == 0xF0) {
                 deliver_in_long_unlocked(m, dec, (DWORD)n);
-            } else if (n <= 3) {
-                DWORD msg = dec[0] | (n > 1 ? ((DWORD)dec[1] << 8) : 0) | (n > 2 ? ((DWORD)dec[2] << 16) : 0);
+                continue;
+            }
+            /* more than one message (bug: dropped): a 14 bit controller or an (N)RPN is up to four controller messages */
+            for (long i = 0; i < n; i += 3) {
+                DWORD msg = dec[i] | (n > i + 1 ? ((DWORD)dec[i + 1] << 8) : 0) | (n > i + 2 ? ((DWORD)dec[i + 2] << 16) : 0);
                 deliver_in_short_unlocked(m, msg, 0);
             }
         }
@@ -1842,6 +1846,8 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
             delete m;
             return MMSYSERR_NODRIVER;
         }
+        /* every message with its status byte as MIM_DATA has it (learn.microsoft.com: running status is disabled); ALSA leaves out one that repeats */
+        alsa.p_snd_midi_event_no_status(m->alsa_dec, 1);
         m->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
             nullptr, 0, alsa_in_thread, m, 0, &m->tid);
         if (!m->thread) {

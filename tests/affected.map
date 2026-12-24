@@ -10568,6 +10568,14 @@ src/xinput.cpp                 ^test_dinput_replug_1440\b
 src/joystick.h                 ^test_dinput_replug_1440\b
 tests/fake_dinput.py           ^test_dinput_replug_1440\b
 tests/test_dinput_replug_1440.c ^test_dinput_replug_1440\b
+src/dinput.cpp                 ^test_pads_feel_1440\b
+src/xinput.cpp                 ^test_pads_feel_1440\b
+src/winmm_midi.cpp             ^test_pads_feel_1440\b
+src/joystick.h                 ^test_pads_feel_1440\b
+tests/fake_dinput.py           ^test_pads_feel_1440\b
+tests/fake_evdev.c             ^test_pads_feel_1440\b
+tests/fake_asound.c            ^test_pads_feel_1440\b
+tests/test_pads_feel_1440.c    ^test_pads_feel_1440\b
 # names between UTF-16 and UTF-8, and the calls that take them
 src/util/utf16.h               ^(utf16|test_name_calls_1440|codepage)\b
 src/util/page_scan.h           ^utf16\b
