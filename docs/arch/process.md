@@ -67,6 +67,10 @@ process and its children always see each other.
 
 - **Stopping a thread** (`SuspendThread`, `TerminateThread`, `ExitProcess`) never happens inside one of
   Titania's own locks or one of libc's, as Windows stops a thread only on its way out of the kernel.
+  - *A thread asleep in a wait for objects* (`wait_core`) is not woken for it: `SuspendThread` marks its sleep word, and whatever ends
+    the sleep finds the mark first and stops the thread before anything of the program runs (`src/util/parked_stop.h`). It enters the
+    handler when its registers are asked for, and with it all others that were stopped this way: a garbage collector's 48 threads
+    stop side by side.
   - *Titania's locks*: a per-thread counter marks *no-suspend regions*; the stop signal's handler leaves a
     thread in a region alone and the thread stops itself when it leaves it. Every pthread mutex of the
     runtime is such a region (`titania.h` redirects `pthread_mutex_lock` & co.; uncontended cost: one

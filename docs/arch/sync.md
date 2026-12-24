@@ -42,7 +42,9 @@
     after that lock was taken; a look before it is a hint.
   - *Suspended waiters* take no event, semaphore, mutex or synchronization timer (`q1440.susp.*`): `wake_locked` passes over
     them, the signal goes to the next waiter or stays in the object, and the thread looks at its objects itself when it goes on
-    (`tt_stops`). Named objects: every process does this for its own threads.
+    (`tt_stops`). Named objects: every process does this for its own threads. An APC that came meanwhile goes first (`q1440.ways.*`).
+  - *PulseEvent of a shared event*: the other processes look at the page when the event is reset already, so the page counts the
+    pulses and a waiter notes the count when it starts to wait (`ev_page`, `pulses_look`).
   - *Spinning before sleeping* (beyond Windows): a waiter about to sleep first watches its wait
     block for up to 20 µs (`TITANIA_WAIT_SPIN_US`, 0 disables). When the object comes within
     that window (thread ping-pong, job queues, a short hand-off chain on a mutex) neither side

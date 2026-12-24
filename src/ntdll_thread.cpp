@@ -886,11 +886,10 @@ __attribute__((visibility("hidden"), used)) NTSTATUS tt_nt_get_context_entry32(H
         sc.Eip = (DWORD)ret_eip;
         sc.Esp = (DWORD)(uintptr_t)&regs[5];
     }
-    uint16_t cs_v = 0, ds_v = 0, es_v = 0, fs_v = 0, gs_v = 0, ss_v = 0;
-    __asm__ __volatile__("movw %%cs, %0; movw %%ds, %1; movw %%es, %2; movw %%fs, %3; movw %%gs, %4; movw %%ss, %5"
-                         : "=r"(cs_v), "=r"(ds_v), "=r"(es_v), "=r"(fs_v), "=r"(gs_v), "=r"(ss_v));
+    uint16_t cs_v = 0, ds_v = 0, es_v = 0, ss_v = 0;
+    __asm__ __volatile__("movw %%cs, %0; movw %%ds, %1; movw %%es, %2; movw %%ss, %3" : "=r"(cs_v), "=r"(ds_v), "=r"(es_v), "=r"(ss_v));
     sc.SegCs = cs_v; sc.SegDs = ds_v; sc.SegEs = es_v;
-    sc.SegFs = fs_v; sc.SegGs = gs_v; sc.SegSs = ss_v;
+    sc.SegFs = 0x53; sc.SegGs = 0x2b; sc.SegSs = ss_v;   /* (Linux has others: RtlCaptureContext) */
     tt_capture_fp_context32(&sc);
     if (tt_xstate_flags() & TT_XS_AVX) tt_ymmh_save(self.ymmh);
     return nt_get_context_thread_impl(h, ctx, true, &self);
