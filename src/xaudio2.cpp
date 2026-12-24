@@ -133,7 +133,10 @@ void run_filter(const XAUDIO2_FILTER_PARAMETERS &p, std::vector<Svf> &st, float 
 {
     if (st.size() < ch) st.resize(ch);
     if (p.Type == LowPassFilter && p.Frequency >= 1.0f) {   /* the default: no filtering. Closed later, the filter goes on from here */
-        if (frames) for (UINT32 c = 0; c < ch; c++) st[c] = { buf[(size_t)(frames - 1) * ch + c], 0 };
+        if (frames) for (UINT32 c = 0; c < ch; c++) {
+            float v = buf[(size_t)(frames - 1) * ch + c];
+            st[c] = { isfinite(v) ? v : 0.0f, 0.0f };
+        }
         return;
     }
     const float freq = p.Frequency, q = p.OneOverQ;
@@ -181,7 +184,8 @@ void run_filter(const XAUDIO2_FILTER_PARAMETERS &p, std::vector<Svf> &st, float 
             }
             break;
         }
-        s.low = low; s.band = band;
+        s.low = isfinite(low) ? low : 0.0f;
+        s.band = isfinite(band) ? band : 0.0f;
     }
 }
 bool filter_ok(const XAUDIO2_FILTER_PARAMETERS *p)
@@ -865,21 +869,24 @@ void Engine::process_source(Voice *v)
     if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
 }
 
+static inline float clamp_sample(float s)
+{
+    return !(s >= -1.0f) ? (s < -1.0f ? -1.0f : 0.0f) : (s > 1.0f ? 1.0f : s);
+}
+
 static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_ch, const std::vector<float> &buf, UINT32 m_och)
 {
     size_t total = (size_t)master_frames * in_ch;
     if (m_och == in_ch && total <= buf.size()) {
         const float *src = buf.data();
-        for (size_t i = 0; i < total; i++) {
-            float s = src[i];
-            master_out[i] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
-        }
+        for (size_t i = 0; i < total; i++)
+            master_out[i] = clamp_sample(src[i]);
         return;
     }
     for (UINT32 i = 0; i < master_frames; i++)
         for (UINT32 k = 0; k < in_ch; k++) {
             float s = k < m_och && (size_t)i * m_och + k < buf.size() ? buf[(size_t)i * m_och + k] : 0.0f;
-            master_out[(size_t)i * in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
+            master_out[(size_t)i * in_ch + k] = clamp_sample(s);
         }
 }
 

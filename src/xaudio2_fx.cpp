@@ -1,6 +1,7 @@
 /* xaudio2_fx.cpp: the builtin XAPOs, xapofx, X3DAudio and the exports (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
+#include <cfloat>
 #include <new>
 
 namespace tt_xa2 {
@@ -17,6 +18,13 @@ struct XAUDIO2FX_REVERB_PARAMETERS {
 };
 #pragma pack(pop)
 static_assert(sizeof(XAUDIO2FX_REVERB_PARAMETERS) == 57);
+static_assert(offsetof(XAUDIO2FX_REVERB_PARAMETERS, SideDelay) == 10);
+static_assert(offsetof(XAUDIO2FX_REVERB_PARAMETERS, PositionLeft) == 11);
+constexpr UINT32 REVERB_PARAMS_28_SIZE = sizeof(XAUDIO2FX_REVERB_PARAMETERS) - 1;   /* 56: XAudio2 2.8 (no SideDelay) */
+
+inline float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : v > hi ? hi : v; }
+inline float finite_in(float v) { return (v >= -1e6f && v <= 1e6f) ? v : (isfinite(v) ? (v > 0.0f ? 1e6f : -1e6f) : 0.0f); }
+inline size_t next_pow2(size_t n) { size_t p = 1; while (p < n && p < (SIZE_MAX >> 1)) p <<= 1; return p; }
 
 /* common XAPO base: registration, format checks, locking; Derived implements process() */
 template <class D> class XapoBase : public tt::Com<D, IXAPO> {
@@ -150,38 +158,156 @@ public:
     }
 };
 
-/* a Schroeder/Freeverb reverb: 8 damped combs and 4 allpasses per output side, tuned by the
- * documented parameters (decay time, room size, diffusion, high-frequency damping, gains, mix) */
+/* Schroeder/Freeverb reverb with documented XAudio2FX parameters: room HF shelf, pre-delay + early
+ * reflections (position/matrix/diffusion), optional late field (8 damped combs + 4 allpasses + 2-band
+ * shelving EQ + density/room-size read-tap scaling), and rear/side channel delays. All ring buffers
+ * are allocated once in locked() so set_params/tune/render never allocate or clear live tails. */
 class Reverb final : public XapoBase<Reverb> {
-    struct Line { std::vector<float> d; size_t i = 0; float store = 0; };
-    Line comb_[2][8], ap_[2][4];
+    struct Ring {
+        std::vector<float> d;
+        size_t mask = 0, w = 0, len = 1;
+        float store = 0.0f;
+        void alloc(size_t max_len)
+        {
+            size_t cap = next_pow2(max_len + 2);
+            d.assign(cap, 0.0f);
+            mask = cap - 1;
+            w = 0;
+            len = max_len ? max_len : 1;
+            store = 0.0f;
+        }
+    };
+    struct Shelf1 {
+        float b0 = 1.0f, b1 = 0.0f, a1 = 0.0f, z = 0.0f;
+        bool active = false;
+        void set_high(float fc, float db, float rate)
+        {
+            if (fabsf(db) < 1e-4f) { active = false; b0 = 1.0f; b1 = a1 = 0.0f; return; }
+            float f = clampf(fc, 20.0f, rate * 0.45f);
+            float t = tanf(3.14159265f * f / rate), g = powf(10.0f, db / 20.0f), a0 = 1.0f + t;
+            b0 = (g + t) / a0; b1 = (t - g) / a0; a1 = (t - 1.0f) / a0;
+            active = true;
+        }
+        void set_low(float fc, float db, float rate)
+        {
+            if (fabsf(db) < 1e-4f) { active = false; b0 = 1.0f; b1 = a1 = 0.0f; return; }
+            float f = clampf(fc, 20.0f, rate * 0.45f);
+            float t = tanf(3.14159265f * f / rate), g = powf(10.0f, db / 20.0f), a0 = 1.0f + t;
+            b0 = (1.0f + g * t) / a0; b1 = (g * t - 1.0f) / a0; a1 = (t - 1.0f) / a0;
+            active = true;
+        }
+        inline float step(float x)
+        {
+            float y = b0 * x + z;
+            z = b1 * x - a1 * y;
+            return y;
+        }
+    };
+    Ring pre_[2], early_ap_[2], comb_[2][8], ap_[2][4], out_d_[2];
+    Shelf1 rf_[2], low_eq_[2], high_eq_[2];
     XAUDIO2FX_REVERB_PARAMETERS p_;
-    float fb_[8] = {}, damp_ = 0.2f, wet_ = 0.0f, dry_ = 1.0f;
+    size_t er_tap_[2][4] = {}, late_delay_ = 0, rear_delay_ = 0, side_delay_ = 0;
+    float fb_[8] = {}, comb_w_[2] = { 1.0f, 1.0f }, damp_ = 0.0f, wet_late_ = 0.0f, dry_ = 1.0f;
+    float early_diff_ = 0.5f, late_ap_g_ = 0.4f;
+    float er_self_[2] = {}, er_cross_[2] = {}, late_in_gain_[2] = { 1.0f, 1.0f };
+    bool disable_late_ = false;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+
+    static void clamp_params(XAUDIO2FX_REVERB_PARAMETERS &p)
+    {
+        p.WetDryMix = clampf(p.WetDryMix, 0.0f, 100.0f);
+        if (p.ReflectionsDelay > 300) p.ReflectionsDelay = 300;
+        if (p.ReverbDelay > 85) p.ReverbDelay = 85;
+        if (p.RearDelay > 5) p.RearDelay = 5;
+        if (p.SideDelay > 5) p.SideDelay = 5;
+        if (p.PositionLeft > 30) p.PositionLeft = 30;
+        if (p.PositionRight > 30) p.PositionRight = 30;
+        if (p.PositionMatrixLeft > 30) p.PositionMatrixLeft = 30;
+        if (p.PositionMatrixRight > 30) p.PositionMatrixRight = 30;
+        if (p.EarlyDiffusion > 15) p.EarlyDiffusion = 15;
+        if (p.LateDiffusion > 15) p.LateDiffusion = 15;
+        if (p.LowEQGain > 12) p.LowEQGain = 12;
+        if (p.LowEQCutoff > 9) p.LowEQCutoff = 9;
+        if (p.HighEQGain > 8) p.HighEQGain = 8;
+        if (p.HighEQCutoff > 14) p.HighEQCutoff = 14;
+        p.RoomFilterFreq = clampf(p.RoomFilterFreq, 20.0f, 20000.0f);
+        p.RoomFilterMain = clampf(p.RoomFilterMain, -100.0f, 0.0f);
+        p.RoomFilterHF = clampf(p.RoomFilterHF, -100.0f, 0.0f);
+        p.ReflectionsGain = clampf(p.ReflectionsGain, -100.0f, 20.0f);
+        p.ReverbGain = clampf(p.ReverbGain, -100.0f, 20.0f);
+        p.DecayTime = clampf(p.DecayTime, 0.1f, FLT_MAX);
+        p.Density = clampf(p.Density, 0.0f, 100.0f);
+        p.RoomSize = clampf(p.RoomSize, 0.0f, 100.0f);
+    }
     void tune()
     {
-        float rs = 0.4f + 0.6f * (p_.RoomSize > 0 ? (p_.RoomSize > 100 ? 1.0f : p_.RoomSize / 100.0f) : 0.0f);
-        static const int lens[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 }, aps[4] = { 556, 441, 341, 225 };
-        float scale = rate_ ? rate_ / 44100.0f : 1.0f;
+        static const int lens[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+        static const int aps[4] = { 556, 441, 341, 225 };
+        static const float er_base_ms[4] = { 0.0f, 7.3f, 15.7f, 26.9f };
+        float rate = rate_ ? clampf((float)rate_, 1000.0f, 384000.0f) : 44100.0f;
+        float scale = rate / 44100.0f;
+        float rs = 0.4f + 0.6f * (p_.RoomSize / 100.0f);
+        float dens = p_.Density / 100.0f;
+        float ap_scale = 0.25f + 0.75f * dens;
         for (int s = 0; s < 2; s++) {
             for (int k = 0; k < 8; k++) {
                 size_t n = (size_t)((lens[k] + s * 23) * scale * rs) + 1;
-                if (comb_[s][k].d.size() != n) { comb_[s][k].d.assign(n, 0.0f); comb_[s][k].i = 0; }
+                if (comb_[s][k].mask && n > comb_[s][k].mask) n = comb_[s][k].mask;
+                comb_[s][k].len = n ? n : 1;
             }
             for (int k = 0; k < 4; k++) {
-                size_t n = (size_t)((aps[k] + s * 23) * scale) + 1;
-                if (ap_[s][k].d.size() != n) { ap_[s][k].d.assign(n, 0.0f); ap_[s][k].i = 0; }
+                size_t n = (size_t)((aps[k] + s * 23) * scale * ap_scale) + 1;
+                if (ap_[s][k].mask && n > ap_[s][k].mask) n = ap_[s][k].mask;
+                ap_[s][k].len = n ? n : 1;
             }
         }
-        float decay = p_.DecayTime < 0.1f ? 0.1f : p_.DecayTime;
-        for (int k = 0; k < 8; k++) fb_[k] = powf(10.0f, -3.0f * (float)comb_[0][k].d.size() / ((rate_ ? rate_ : 44100) * decay));
-        float hf = p_.RoomFilterHF < -100 ? -100 : p_.RoomFilterHF > 0 ? 0 : p_.RoomFilterHF;   /* dB at the room filter frequency */
-        damp_ = 1.0f - powf(10.0f, hf / 20.0f);
+        float decay = p_.DecayTime > 1000.0f ? 1000.0f : p_.DecayTime;
+        for (int k = 0; k < 8; k++) {
+            float f = powf(10.0f, -3.0f * (float)comb_[0][k].len / (rate * decay));
+            fb_[k] = f > 0.9999f ? 0.9999f : f;
+        }
+        comb_w_[0] = 1.0f + 0.85f * (1.0f - dens);
+        comb_w_[1] = 0.15f + 0.85f * dens;
+        damp_ = (1.0f - powf(10.0f, p_.RoomFilterHF / 20.0f)) * 0.5f;
         if (damp_ > 0.95f) damp_ = 0.95f;
-        float mix = p_.WetDryMix < 0 ? 0 : p_.WetDryMix > 100 ? 1.0f : p_.WetDryMix / 100.0f;
-        float level = powf(10.0f, (p_.RoomFilterMain + p_.ReverbGain) / 20.0f);
-        wet_ = mix * level * 0.06f;   /* the comb bank's gain is about 16 */
+        float mix = p_.WetDryMix / 100.0f;
+        float room_gain = powf(10.0f, p_.RoomFilterMain / 20.0f);
+        float rev_gain = powf(10.0f, p_.ReverbGain / 20.0f);
+        float ref_gain = powf(10.0f, p_.ReflectionsGain / 20.0f);
+        wet_late_ = mix * room_gain * rev_gain * 0.06f;
         dry_ = 1.0f - mix;
+        early_diff_ = (float)p_.EarlyDiffusion / 15.0f;
+        late_ap_g_ = 0.68f * ((float)p_.LateDiffusion / 15.0f);
+        disable_late_ = p_.DisableLateField != 0;
+
+        size_t ref_d = (size_t)((double)p_.ReflectionsDelay * rate / 1000.0 + 0.5);
+        size_t rev_d = (size_t)((double)(p_.ReflectionsDelay + p_.ReverbDelay) * rate / 1000.0 + 0.5);
+        size_t pre_cap = pre_[0].mask ? pre_[0].mask : 1;
+        late_delay_ = rev_d < pre_cap ? rev_d : pre_cap;
+        size_t out_cap = out_d_[0].mask ? out_d_[0].mask : 1;
+        size_t rd = (size_t)((double)p_.RearDelay * rate / 1000.0 + 0.5);
+        size_t sd = (size_t)((double)p_.SideDelay * rate / 1000.0 + 0.5);
+        rear_delay_ = rd < out_cap ? rd : out_cap;
+        side_delay_ = sd < out_cap ? sd : out_cap;
+
+        for (int s = 0; s < 2; s++) {
+            float pos = (float)(s == 0 ? p_.PositionLeft : p_.PositionRight) / 30.0f;
+            float pm = (float)(s == 0 ? p_.PositionMatrixLeft : p_.PositionMatrixRight) / 30.0f;
+            float pos_ms = pos * 8.0f;
+            float spread = 0.4f + 0.6f * pm;
+            for (int k = 0; k < 4; k++) {
+                size_t td = ref_d + (size_t)((double)(pos_ms + er_base_ms[k] * spread) * rate / 1000.0 + 0.5);
+                er_tap_[s][k] = td < pre_cap ? td : pre_cap;
+            }
+            float er_base = mix * room_gain * ref_gain * 0.25f * (1.2f - 0.7f * pos);
+            float cross = 0.45f * pm;
+            er_self_[s] = er_base * (1.0f - cross);
+            er_cross_[s] = er_base * cross;
+            late_in_gain_[s] = 0.6f + 0.4f * pos;
+            rf_[s].set_high(p_.RoomFilterFreq, p_.RoomFilterHF, rate);
+            low_eq_[s].set_low(50.0f + 50.0f * (float)p_.LowEQCutoff, (float)((int)p_.LowEQGain - 8), rate);
+            high_eq_[s].set_high(1000.0f + 500.0f * (float)p_.HighEQCutoff, (float)((int)p_.HighEQGain - 8), rate);
+        }
     }
 public:
     explicit Reverb(const GUID &clsid) : XapoBase(clsid, "AudioReverb", XAPO_FLAG_FRAMERATE_MUST_MATCH)
@@ -204,8 +330,21 @@ public:
     void locked()
     {
         tt::ScopedLock l(lock_);
-        for (auto &s : comb_) for (auto &c : s) { c.d.clear(); c.store = 0; }
-        for (auto &s : ap_) for (auto &c : s) c.d.clear();
+        static const int lens[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+        static const int aps[4] = { 556, 441, 341, 225 };
+        static const int eaps[2] = { 211, 251 };
+        float rate = rate_ ? clampf((float)rate_, 1000.0f, 384000.0f) : 44100.0f;
+        float scale = rate / 44100.0f;
+        size_t pre_max = (size_t)(rate * 0.45f) + 8;   /* 300ms ReflectionsDelay + 85ms ReverbDelay + early taps */
+        size_t out_max = (size_t)(rate * 0.006f) + 4;  /* 5ms RearDelay / SideDelay */
+        for (int s = 0; s < 2; s++) {
+            pre_[s].alloc(pre_max);
+            early_ap_[s].alloc((size_t)(eaps[s] * scale) + 1);
+            out_d_[s].alloc(out_max);
+            for (int k = 0; k < 8; k++) comb_[s][k].alloc((size_t)((lens[k] + s * 23) * scale) + 1);
+            for (int k = 0; k < 4; k++) ap_[s][k].alloc((size_t)((aps[k] + s * 23) * scale) + 1);
+            rf_[s].z = low_eq_[s].z = high_eq_[s].z = 0.0f;
+        }
         tune();
     }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
@@ -230,51 +369,126 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (!locked_ || comb_[0][0].d.empty()) return false;
+        static const float er_w[4] = { 0.45f, 0.30f, 0.18f, 0.12f };
         for (UINT32 i = 0; i < n; i++) {
-            float x[2] = { s[i * in_ch], s[i * in_ch + (in_ch > 1)] }, wet[2];
-            float mono = (x[0] + x[1]) * 0.5f;
+            float x0 = finite_in(s[i * in_ch]);
+            float x1 = in_ch > 1 ? finite_in(s[i * in_ch + 1]) : x0;
+            if (rf_[0].active) x0 = rf_[0].step(x0);
+            if (rf_[1].active) x1 = rf_[1].step(x1);
+            pre_[0].d[pre_[0].w] = x0;
+            pre_[1].d[pre_[1].w] = x1;
+
+            float er_raw[2];
             for (int side = 0; side < 2; side++) {
-                float acc = 0;
-                for (int k = 0; k < 8; k++) {
-                    Line &c = comb_[side][k];
-                    float y = c.d[c.i];
-                    c.store = y * (1 - damp_) + c.store * damp_;
-                    c.d[c.i] = mono + c.store * fb_[k];
-                    if (++c.i == c.d.size()) c.i = 0;
-                    acc += y;
+                const Ring &pr = pre_[side];
+                size_t w = pr.w, m = pr.mask;
+                float sum = pr.d[(w - er_tap_[side][0]) & m] * er_w[0]
+                          + pr.d[(w - er_tap_[side][1]) & m] * er_w[1]
+                          + pr.d[(w - er_tap_[side][2]) & m] * er_w[2]
+                          + pr.d[(w - er_tap_[side][3]) & m] * er_w[3];
+                if (early_diff_ > 0.0f) {
+                    Ring &ea = early_ap_[side];
+                    float b = ea.d[(ea.w - ea.len) & ea.mask];
+                    float v = sum + b * 0.65f;
+                    ea.d[ea.w] = v;
+                    ea.w = (ea.w + 1) & ea.mask;
+                    float ap_y = b - 0.65f * v;
+                    sum = sum * (1.0f - early_diff_) + ap_y * early_diff_;
                 }
-                for (int k = 0; k < 4; k++) {
-                    Line &a = ap_[side][k];
-                    float b = a.d[a.i];
-                    a.d[a.i] = acc + b * 0.5f;
-                    acc = b - acc;
-                    if (++a.i == a.d.size()) a.i = 0;
+                er_raw[side] = sum;
+            }
+            float wet[2] = {
+                er_raw[0] * er_self_[0] + er_raw[1] * er_cross_[1],
+                er_raw[1] * er_self_[1] + er_raw[0] * er_cross_[0],
+            };
+            if (!disable_late_) {
+                float ld0 = pre_[0].d[(pre_[0].w - late_delay_) & pre_[0].mask] * late_in_gain_[0];
+                float ld1 = pre_[1].d[(pre_[1].w - late_delay_) & pre_[1].mask] * late_in_gain_[1];
+                float mono = (ld0 + ld1) * 0.5f;
+                for (int side = 0; side < 2; side++) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < 8; k++) {
+                        Ring &c = comb_[side][k];
+                        float y = c.d[(c.w - c.len) & c.mask];
+                        c.store = y * (1.0f - damp_) + c.store * damp_;
+                        c.d[c.w] = mono + c.store * fb_[k];
+                        c.w = (c.w + 1) & c.mask;
+                        acc += y * comb_w_[k & 1];
+                    }
+                    for (int k = 0; k < 4; k++) {
+                        Ring &a = ap_[side][k];
+                        float b = a.d[(a.w - a.len) & a.mask];
+                        float v = acc + b * late_ap_g_;
+                        a.d[a.w] = v;
+                        a.w = (a.w + 1) & a.mask;
+                        acc = b - late_ap_g_ * v;
+                    }
+                    if (low_eq_[side].active) acc = low_eq_[side].step(acc);
+                    if (high_eq_[side].active) acc = high_eq_[side].step(acc);
+                    wet[side] += acc * wet_late_;
                 }
-                wet[side] = acc;
             }
-            for (UINT32 c = 0; c < out_ch; c++) {
-                float dry = c < in_ch ? s[i * in_ch + c] : 0.0f;
-                o[i * out_ch + c] = enabled ? dry * dry_ + wet[c & 1] * wet_ : dry;
+            pre_[0].w = (pre_[0].w + 1) & pre_[0].mask;
+            pre_[1].w = (pre_[1].w + 1) & pre_[1].mask;
+
+            if (out_ch > 4) {
+                out_d_[0].d[out_d_[0].w] = wet[0];
+                out_d_[1].d[out_d_[1].w] = wet[1];
+                for (UINT32 c = 0; c < out_ch; c++) {
+                    float dry = c < in_ch ? s[i * in_ch + c] : 0.0f;
+                    if (!enabled) { o[i * out_ch + c] = dry; continue; }
+                    size_t dly = (c == 4 || c == 5) ? rear_delay_ : (c == 6 || c == 7) ? side_delay_ : 0;
+                    const Ring &od = out_d_[c & 1];
+                    o[i * out_ch + c] = (dry_ != 0.0f ? dry * dry_ : 0.0f) + od.d[(od.w - dly) & od.mask];
+                }
+                out_d_[0].w = (out_d_[0].w + 1) & out_d_[0].mask;
+                out_d_[1].w = (out_d_[1].w + 1) & out_d_[1].mask;
+            } else {
+                for (UINT32 c = 0; c < out_ch; c++) {
+                    float dry = c < in_ch ? s[i * in_ch + c] : 0.0f;
+                    o[i * out_ch + c] = enabled ? ((dry_ != 0.0f ? dry * dry_ : 0.0f) + wet[c & 1]) : dry;
+                }
             }
+        }
+        for (int side = 0; side < 2; side++) {
+            if (!isfinite(rf_[side].z)) rf_[side].z = 0.0f;
+            if (!isfinite(low_eq_[side].z)) low_eq_[side].z = 0.0f;
+            if (!isfinite(high_eq_[side].z)) high_eq_[side].z = 0.0f;
+            for (int k = 0; k < 8; k++) if (!isfinite(comb_[side][k].store)) comb_[side][k].store = 0.0f;
         }
         return true;
     }
     void set_params(const void *p, UINT32 n)
     {
         if (!p || n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL)) return;
-        XAUDIO2FX_REVERB_PARAMETERS v;
-        n = n < sizeof v ? n : sizeof v;
-        memcpy(&v, p, n);
+        UINT32 cp = n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) ? n : (UINT32)sizeof(XAUDIO2FX_REVERB_PARAMETERS);
+        if (!tt_mem_readable(p, cp)) return;
+        BYTE raw[sizeof(XAUDIO2FX_REVERB_PARAMETERS)];
+        memcpy(raw, p, cp);
         tt::ScopedLock l(lock_);
-        memcpy(&p_, &v, n);
+        if (n == REVERB_PARAMS_28_SIZE) {
+            memcpy(&p_, raw, 10);
+            p_.SideDelay = 5;   /* XAUDIO2FX_REVERB_DEFAULT_7POINT1_SIDE_DELAY */
+            memcpy((BYTE *)&p_ + 11, raw + 10, sizeof(p_) - 11);
+        } else {
+            memcpy(&p_, raw, cp);
+        }
+        clamp_params(p_);
         tune();
     }
     void get_params(void *p, UINT32 n)
     {
-        if (!p) return;
+        if (!p || !n) return;
+        UINT32 cp = n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) ? n : (UINT32)sizeof(XAUDIO2FX_REVERB_PARAMETERS);
+        if (!tt_mem_writable(p, cp)) return;
         XAUDIO2FX_REVERB_PARAMETERS v;
         { tt::ScopedLock l(lock_); v = p_; }
-        memcpy(p, &v, n < sizeof v ? n : sizeof v);
+        if (n == REVERB_PARAMS_28_SIZE) {
+            memcpy(p, &v, 10);
+            memcpy((BYTE *)p + 10, (const BYTE *)&v + 11, sizeof(v) - 11);
+        } else {
+            memcpy(p, &v, cp);
+        }
     }
 };
 
@@ -291,8 +505,6 @@ TT_GUID(CLSID_FXEQ, 0xF5E01117, 0xD6C4, 0x485A, 0xA3, 0xF5, 0x69, 0x51, 0x96, 0x
 TT_GUID(CLSID_FXMasteringLimiter, 0xC4137916, 0x2BE1, 0x46FD, 0x85, 0x99, 0x44, 0x15, 0x36, 0xF4, 0x98, 0x56);
 TT_GUID(CLSID_FXReverb, 0x7D9ACA56, 0xCB68, 0x4807, 0xB6, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96);
 TT_GUID(CLSID_FXEcho, 0x5039D740, 0xF736, 0x449A, 0x84, 0xD3, 0xA5, 0x62, 0x02, 0x55, 0x7B, 0x87);
-
-inline float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : v > hi ? hi : v; }
 
 /* parameters behind a lock, the IXAPOParameters tear-off and in-place processing for the four effects */
 template <class D, class P> class FxXapo : public XapoBase<D> {
@@ -394,13 +606,15 @@ public:
     {
         for (Band &b : band_) {
             if (flat(b)) continue;
-            for (UINT32 c = 0; c < ch && c < b.z1.size(); c++)
+            for (UINT32 c = 0; c < ch && c < b.z1.size(); c++) {
                 for (UINT32 i = 0; i < n; i++) {
                     float v = x[i * ch + c], y = b.b0 * v + b.z1[c];
                     b.z1[c] = b.b1 * v - b.a1 * y + b.z2[c];
                     b.z2[c] = b.b2 * v - b.a2 * y;
                     x[i * ch + c] = y;
                 }
+                if (!isfinite(b.z1[c]) || !isfinite(b.z2[c])) { b.z1[c] = 0.0f; b.z2[c] = 0.0f; }
+            }
         }
     }
 };
@@ -435,7 +649,8 @@ public:
             size_t rd = (pos_ + len_ - d) % len_;
             for (UINT32 c = 0; c < ch; c++) {
                 float v = x[i * ch + c], e = line_[rd * ch + c];
-                line_[pos_ * ch + c] = v + fb * e;
+                float nxt = finite_in(v) + fb * e;
+                line_[pos_ * ch + c] = isfinite(nxt) ? nxt : 0.0f;
                 x[i * ch + c] = v * (1 - wet) + e * wet;
             }
             if (++pos_ == len_) pos_ = 0;
@@ -470,6 +685,7 @@ public:
             gr_ = want < gr_ ? want : want - (want - gr_) * rel_;
             for (UINT32 c = 0; c < ch; c++) x[i * ch + c] *= gain_ * gr_;
         }
+        if (!isfinite(gr_)) gr_ = 1.0f;
     }
 };
 
@@ -504,12 +720,12 @@ public:
         if (comb_.size() < 4 * ch) return;
         for (UINT32 i = 0; i < n; i++)
             for (UINT32 c = 0; c < ch; c++) {
-                float v = x[i * ch + c], acc = 0;
+                float v = x[i * ch + c], sv = finite_in(v), acc = 0;
                 for (int k = 0; k < 4; k++) {
                     Line &l = comb_[c * 4 + k];
                     float y = l.d[l.i];
                     l.lp = y * 0.8f + l.lp * 0.2f;
-                    l.d[l.i] = v + l.lp * fb_[k];
+                    l.d[l.i] = sv + l.lp * fb_[k];
                     if (++l.i == l.d.size()) l.i = 0;
                     acc += y;
                 }
@@ -523,6 +739,9 @@ public:
                 }
                 x[i * ch + c] = v + acc;
             }
+        for (UINT32 c = 0; c < ch; c++)
+            for (int k = 0; k < 4; k++)
+                if (!isfinite(comb_[c * 4 + k].lp)) comb_[c * 4 + k].lp = 0.0f;
     }
 };
 
@@ -723,19 +942,24 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
     if (flags & X3D_LPF_REVERB) dsp->LPFReverbCoefficient = curve(x3d_curve_ok(e->pLPFReverbCurve) ? e->pLPFReverbCurve : nullptr, nd, lpf_reverb, 2) * cone_lpf;
     if (flags & X3D_REVERB) dsp->ReverbLevel = curve(x3d_curve_ok(e->pReverbCurve) ? e->pReverbCurve : nullptr, nd, reverb, 2) * cone_rev;
     if (flags & X3D_DOPPLER) {
-        float c = h.speed_of_sound, ds = e->DopplerScaler > 0 ? e->DopplerScaler : 1.0f;
-        float ve = 0, vl = 0;
-        if (dist > 0) {
-            X3DVEC u = to_listener;   /* from the emitter towards the listener */
-            ve = dot(e->Velocity, u) * ds;
-            vl = dot(l->Velocity, u) * ds;
-            float lim = c * 0.5f;   /* keep the factor finite */
-            ve = fmaxf(-lim, fminf(lim, ve));
-            vl = fmaxf(-lim, fminf(lim, vl));
+        float c = h.speed_of_sound;
+        float ds = e->DopplerScaler >= 0.0f ? e->DopplerScaler : 0.0f;
+        float ve = 0.0f, vl = 0.0f;
+        if (dist > 0.0f) {
+            ve = dot(e->Velocity, to_listener);
+            vl = dot(l->Velocity, to_listener);
         }
         dsp->EmitterVelocityComponent = ve;
         dsp->ListenerVelocityComponent = vl;
-        dsp->DopplerFactor = (c - vl) / (c - ve);
+        if (ds == 0.0f || !isfinite(ds) || !(c > 0.0f)) {
+            dsp->DopplerFactor = 1.0f;
+        } else {
+            float c_lo = nextafterf(c, 0.0f);
+            float sve = ve * ds, svl = vl * ds;
+            sve = !isfinite(sve) ? (sve > 0.0f ? c_lo : sve < 0.0f ? -c : 0.0f) : fmaxf(-c, fminf(c_lo, sve));
+            svl = !isfinite(svl) ? (svl > 0.0f ? c : svl < 0.0f ? -c : 0.0f) : fmaxf(-c, fminf(c, svl));
+            dsp->DopplerFactor = (c - svl) / (c - sve);
+        }
     }
     if (flags & X3D_EMITTER_ANGLE) dsp->EmitterToListenerAngle = dist > 0 ? acosf(fmaxf(-1, fminf(1, dot(norm(e->OrientFront), to_listener)))) : 0;
 }
