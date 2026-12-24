@@ -1,6 +1,7 @@
 #!/bin/sh
 # test_loader_search_1440 start (R1, R2, BRK-7): the second start of a program in a prefix asks each thing once. In the tests directory: sh loader_search.sh TITANIA
 # A Proton of five small DLLs stands in for the real one; strace writes a file for each thread, so no line is torn.
+. "$(dirname "$0")/in_sandbox.sh"
 command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null || { echo "SKIP: no strace"; exit 0; }
 t=$(mktemp -d) || exit 1; t=$(realpath "$t"); trap 'rm -rf "$t"' EXIT
 for a in x86_64 i386; do
