@@ -176,6 +176,11 @@ static void nt(void)
     CHECK((ULONG)(s = query(h, L"none*", FALSE)) == 0xC0000185, "%08lX", (ULONG)s);
     CloseHandle(h);
     removed();
+    /* the handle of a deleted file is no empty folder (as main; Windows not asked) */
+    h = CreateFileA(at("gone.txt"), GENERIC_READ | DELETE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && DeleteFileA(at("gone.txt")), "%lu", GLE);
+    s = query(h, NULL, FALSE); CHECK((ULONG)s == 0xC0000103, "%08lX", (ULONG)s);
+    CloseHandle(h);
     /* a signal while the folder is read: every name is there */
     h = dir("tt_eintr");
     int n = count(h, 12); CHECK(n == 5, "%d names", n);
@@ -266,6 +271,7 @@ static void shell(const char *other)
     CreateDirectoryA(at("b2"), NULL);
     r = op(FO_COPY, at("broken\\*"), at("b2")); CHECK(r == ERROR_IO_DEVICE, "%X", r);
     r = op(FO_COPY, at("whole\\none*"), at("b2")); CHECK(!r, "a mask without a match: %X", r);
+    r = op(FO_COPY, at("loop\\*"), at("b2")); CHECK(!r, "a link that leads to itself: %X", r);
     r = op(FO_DELETE, at("broken_tree"), NULL); CHECK(r == ERROR_IO_DEVICE && GetFileAttributesA(at("broken_tree\\first.txt")) != INVALID_FILE_ATTRIBUTES, "%X", r);
     CoInitialize(NULL);
     hr = ifo(0, at("closed_tree"), at("b2"), &ab); CHECK(hr == S_OK && ab && !strcmp(tree(at("b2\\closed_tree")), " a.txt"), "ifo.CopyItem.subfolder_denied_with_a_file: %08lX %d%s", hr, ab, tree(at("b2\\closed_tree")));
@@ -364,6 +370,7 @@ static const struct { const char *key, *text; } rows_350[] = {
     { "prog.xcopy_E_I_star.top_folder_denied_with_files", "exit code=5 output:Access is denied.   ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: an empty folder" },
     { "prog.xcopy_E_I_star.nothing_denied", "exit code=0 output:4 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
     { "prog.xcopy_E_I_star.only_a_denied_empty_subfolder", "exit code=4 output:Access denied  Unable to create directory - p35_t\\m  0 File(s) copied  ; source: m; target: an empty folder" },
+    /* (rmdir_s_q.subfolder_denied_with_a_file and .top_folder_denied_with_files are red: LST-10, they come in with its repair) */
     { "prog.rmdir_s_q.subfolder_denied_and_empty", "exit code=0 output:; source: gone" },
     { "prog.rmdir_s_q.top_folder_denied_and_empty", "exit code=0 output:; source: gone" },
     { "prog.rmdir_s_q.nothing_denied", "exit code=0 output:; source: gone" },
@@ -466,22 +473,31 @@ static void script(void)
     IDispatch_Release(fso);
 }
 
-static DWORD xcopy(const char *from, const char *to)
+static DWORD xcopy_with(const char *from, const char *to, const char *more)
 {
     char cmd[2 * MAX_PATH + 40]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD c = 259;
-    snprintf(cmd, sizeof cmd, "xcopy.exe \"%s\" \"%s\" /E /I /Y /Q", from, to);
+    snprintf(cmd, sizeof cmd, "xcopy.exe \"%s\" \"%s\" /E /I /Y /Q%s", from, to, more);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "%lu", GLE);
     WaitForSingleObject(pi.hProcess, 10000);
     GetExitCodeProcess(pi.hProcess, &c);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return c;
 }
+static DWORD xcopy(const char *from, const char *to) { return xcopy_with(from, to, ""); }
 static void copies(void)
 {
     DWORD c;
     CHECK((c = xcopy(at("whole"), at("x1"))) == 0 && GetFileAttributesA(at("x1\\x3")) != INVALID_FILE_ATTRIBUTES, "%lu", c);
     CHECK((c = xcopy(at("broken_tree"), at("x2"))) == 5, "%lu", c);
     CHECK((c = xcopy(at("closed_tree"), at("x3"))) == 4, "prog.xcopy_E_I.subfolder_denied_with_a_file: %lu", c);
+    /* /L only lists: a folder that may not be listed ends nothing (as main; Windows not asked), whether the host or the descriptor denies it */
+    CHECK((c = xcopy_with(at("closed_tree"), at("x4"), " /L")) == 0, "%lu", c);
+    CHECK((c = xcopy_with(at("closed_tree\\*"), at("x4"), " /L")) == 0, "%lu", c);
+    make(at("denied"), 1);
+    CHECK((c = xcopy_with(at("denied"), at("x4"), " /L")) == 0, "%lu", c);
+    acl(at("denied"), NOLIST);
+    CHECK((c = xcopy_with(at("denied\\*"), at("x4"), " /L")) == 0, "%lu", c);
+    CHECK(GetFileAttributesA(at("x4")) == INVALID_FILE_ATTRIBUTES);
 }
 
 /* ---- SIB4-7 */
@@ -533,6 +549,8 @@ static void installer(void)
     CHECK((r = move_files(at("broken"), at("to"))) == ERROR_INSTALL_FAILURE, "%u", r);
     for (int i = 1; i < 4; i++) { char n[8]; snprintf(n, sizeof n, "x%d", i); CHECK(GetFileAttributesA(in(at("broken"), n)) != INVALID_FILE_ATTRIBUTES, "%s was moved by an installation that failed", n); }
     CHECK((r = move_files(at("tt_first"), at("to"))) == ERROR_INSTALL_FAILURE, "a listing that breaks off at the first name: %u", r);
+    static const char *const none[] = { "loop", "missing", "tt_empty" };   /* no folder, or nothing in it: no broken listing */
+    for (int i = 0; i < 3; i++) CHECK(!(r = move_files(at(none[i]), at("to"))), "%s: %u", none[i], r);
     CHECK(!(r = move_files(at("whole"), at("to"))), "%u", r);
     CHECK(GetFileAttributesA(at("to\\x3")) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(at("whole\\x3")) == INVALID_FILE_ATTRIBUTES);
 }

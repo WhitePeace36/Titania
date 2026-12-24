@@ -14,10 +14,10 @@ for part; do
     d=$D/$part w=
     [ $part != msi ] || { d=$C w='C:\ttl-'$$; }   # (the installer moves files of the prefix only)
     [ -n "$w" ] || w=$(win "$d")
-    mkdir -p "$d/whole" "$d/broken" "$d/closed" "$d/tt_emfile" "$d/tt_eacces" "$d/tt_first" "$d/tt_eintr" "$d/closed_ro" "$d/closed_tree/m" "$d/closed_empty/m" "$d/broken_tree/sub"
+    mkdir -p "$d/whole" "$d/broken" "$d/closed" "$d/tt_emfile" "$d/tt_eacces" "$d/tt_first" "$d/tt_eintr" "$d/closed_ro" "$d/tt_empty" "$d/closed_tree/m" "$d/closed_empty/m" "$d/broken_tree/sub"
     : >"$d/broken/tt_breaks"; : >"$d/broken_tree/sub/tt_breaks"   # (first: tmpfs lists the newest entry first)
     for f in whole broken tt_emfile tt_eacces tt_eintr; do : >"$d/$f/x1"; : >"$d/$f/x2"; : >"$d/$f/x3"; done
-    mkdir "$d/broken/d1"
+    mkdir "$d/broken/d1"; ln -s loop "$d/loop"
     : >"$d/closed_tree/a.txt"; : >"$d/closed_tree/m/in.txt"; : >"$d/broken_tree/first.txt"; : >"$d/broken_tree/sub/in.txt"
     chmod 0 "$d/closed" "$d/closed_tree/m" "$d/closed_empty/m"; chmod 311 "$d/closed_ro"
     case $part in
