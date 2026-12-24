@@ -172,7 +172,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     o->DataDirectory[9].VirtualAddress = o->DataDirectory[9].Size = 0;                      /* TLS */
     o->DataDirectory[12].VirtualAddress = o->DataDirectory[12].Size = 0;                    /* IAT */
     memcpy((uint8_t *)o + sizeof *o, sec, (size_t)fh->NumberOfSections * 40);              /* the section table follows */
-    tt_module *m = (tt_module *)calloc(1, sizeof *m);
+    tt_module *m = module_alloc(path);
     if (!m) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     m->base = base; m->size = size;
     m->unix_path = realpath(path, NULL);
@@ -180,13 +180,25 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     tt_share_image_add(base, m->unix_path);
     char *wp = module_win_path(path, m->unix_path);
     m->win_path = tt_ldr_dup_win_path(wp); free(wp);
-    base_name_lower(path, m->name, sizeof m->name, false);
     m->entry = NULL; m->tls_index = -1; m->refcount = 1;
     *err = 0;
     TT_TRACE("%s: IL-only 32-bit image mapped as PE32+ at %p\n", path, base);
     return m;
 }
 
+
+tt_module *tt_loader::module_alloc(const char *path)
+{
+    char full[tt::module_name_max];
+    base_name_lower(path, full, sizeof full, false);
+    size_t n = strlen(full) + 1;
+    constexpr size_t room = sizeof(tt_module::name);
+    tt_module *m = (tt_module *)calloc(1, sizeof *m + (n >= room ? n : 0));
+    if (!m) return NULL;
+    memcpy(m->name, full, n < room ? n : room - 1);
+    if (n >= room) memcpy((void *)(m + 1), full, n);
+    return m;
+}
 
 /* ------------------------------------------------------------------ image cache
  * Most PE files use a FileAlignment of 0x200, so a section's file offset and its address differ
@@ -690,7 +702,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
             return bad();
         }
     }
-    tt_module *m = ((tt_module*)calloc(1, sizeof *m));
+    tt_module *m = module_alloc(path);
     if (!m) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     m->base = base; m->size = size;
     m->original_base = (uintptr_t)oh->ImageBase;
@@ -699,7 +711,6 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     tt_share_image_add(base, m->unix_path);   /* a running image: no writing, no deleting (share.cpp) */
     char *wp = module_win_path(path, m->unix_path);
     m->win_path = tt_ldr_dup_win_path(wp); free(wp);
-    base_name_lower(path, m->name, sizeof m->name, false);
     m->entry = oh->AddressOfEntryPoint ? base + oh->AddressOfEntryPoint : NULL;
     m->tls_index = -1;
     m->refcount = 1;

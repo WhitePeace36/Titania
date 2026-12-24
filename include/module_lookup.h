@@ -37,6 +37,15 @@ static inline void module_lname_normalize(const char *in, char *out, size_t outs
         out[i - 4] = 0;
 }
 
+/* A name in UTF-8 with its 0: a file's name has at most 255 bytes, a longer one is no module's. */
+constexpr size_t module_name_max = 264;
+/* m's lowercase base name. One that fills tt_module::name (63 bytes and more) stands in full behind the struct
+ * (module_alloc, src/loader_image.cpp): names that differ only after that are different modules. */
+static inline const char *module_full_name(const tt_module *m)
+{
+    return __builtin_expect(m->name[sizeof m->name - 2], 0) ? (const char *)(m + 1) : m->name;
+}
+
 /* Raw lookup helpers: caller MUST already hold tt::ModListRead, tt::ModListSignalRead, or tt_loader_lock. */
 static inline tt_module *find_module_by_addr_locked(const void *addr)
 {
@@ -102,7 +111,7 @@ static inline tt_module *find_module_by_lname_locked(const char *want)
         for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
             tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
             if (!m) break;
-            if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) == h && module_lname_eq(m->name, want, wl)) {
+            if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) == h && module_lname_eq(module_full_name(m), want, wl)) {
                 hit = m;
                 break;
             }
@@ -111,14 +120,14 @@ static inline tt_module *find_module_by_lname_locked(const char *want)
         if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) return hit;
     }
     TT_FOR_EACH_MODULE(m) {   /* m->name is the lower-case base name already: normalized, it only loses ".dll" */
-        if (module_lname_eq(m->name, want, wl)) return m;
+        if (module_lname_eq(module_full_name(m), want, wl)) return m;
     }
     return NULL;
 }
 
 static inline tt_module *find_module_by_name_locked(const char *name)
 {
-    char want[64];
+    char want[module_name_max];
     module_lname_normalize(name, want, sizeof want);
     return find_module_by_lname_locked(want);
 }
@@ -136,7 +145,7 @@ static inline decltype(auto) with_module_by_addr(const void *addr, Fn &&fn)
 template <typename Fn>
 static inline decltype(auto) with_module_by_name(const char *name, Fn &&fn)
 {
-    char want[64];
+    char want[module_name_max];
     module_lname_normalize(name, want, sizeof want);
     ModListRead rd;
     return fn(find_module_by_lname_locked(want));

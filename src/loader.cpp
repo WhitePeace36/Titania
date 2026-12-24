@@ -53,10 +53,10 @@ static void modtab_fill_names(tt_modtab *t)
         __atomic_store_n(&slots[k].mod, (tt_module *)NULL, __ATOMIC_RELAXED);
     }
     unsigned inserted = 0;
-    char lname[64];
+    char lname[tt::module_name_max];
     TT_FOR_EACH_MODULE(x) {
         if (inserted + 1u >= hcap) break;   /* always keep at least one empty sentinel slot */
-        tt::module_lname_normalize(x->name, lname, sizeof lname);
+        tt::module_lname_normalize(tt::module_full_name(x), lname, sizeof lname);
         uint32_t h = tt::module_lname_hash(lname, strlen(lname));
         unsigned idx = h & mask;
         while (slots[idx].mod) idx = (idx + 1u) & mask;
@@ -698,7 +698,7 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected, bool sy
             tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
             if (!m) break;
             if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) != h) continue;
-            if (!tt::module_lname_eq(m->name, name, wl)) continue;
+            if (!tt::module_lname_eq(tt::module_full_name(m), name, wl)) continue;
             if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { saw_redir = true; continue; }
             if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
             if (sys_only && !m->builtin && !(m->unix_path && in_system_dir(m->unix_path))) continue;
@@ -713,7 +713,7 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected, bool sy
     }
     void *dying = NULL;
     TT_FOR_EACH_MODULE(m) {
-        if (!tt::module_lname_eq(m->name, name, wl)) continue;
+        if (!tt::module_lname_eq(tt::module_full_name(m), name, wl)) continue;
         if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { if (redirected) *redirected = true; continue; }   /* as find_live_module_by_name_locked */
         if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
         if (sys_only && !m->builtin && !(m->unix_path && in_system_dir(m->unix_path))) continue;
@@ -5068,8 +5068,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
     const char *mod_stem = eat_dll_stem(lname_noext);
-    tt_module *m = ((tt_module*)calloc(1, sizeof *m));
-    snprintf(m->name, sizeof m->name, "%s%s", mod_stem, lname_has_ext(mod_stem) ? "" : ".dll");
+    char mod_name[tt::module_name_max];
+    snprintf(mod_name, sizeof mod_name, "%s%s", mod_stem, lname_has_ext(mod_stem) ? "" : ".dll");
+    tt_module *m = module_alloc(mod_name);
     m->builtin = true;
     m->builtin_group = builtin_group(mod_stem);
     bool dir_slot = lazy_dir_count < (int)LAZY_DIR_MAX && strlen(lname_noext) < sizeof(lazy_dir::lname);
@@ -6071,7 +6072,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
     for (size_t i = 0; i < todo.size(); i++) {
         const std::string name = todo[i].first;
         const int from = todo[i].second;
-        char lname[64], low[128], found[4096];
+        char lname[64], low[tt::module_name_max], found[4096];
         base_name_lower(name.c_str(), lname, sizeof lname, true);
         if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) continue;
         DllOverride ovr = dll_override_mode(lname);
@@ -6124,7 +6125,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
 static int scan_cached(const char *name, char *path, size_t n)
 {
     if (!scan_hits || !sxs_importer || !sxs_importer->unix_path) return -1;
-    char low[128];
+    char low[tt::module_name_max];
     snprintf(low, sizeof low, "%s", name);
     for (char *c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
     for (const scan_hit &h : *scan_hits)
@@ -6339,7 +6340,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             }
         }
         if (!have_file) {   /* the scan's result where it searched this already (review 120 M3) */
-            char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+            char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
             if (sys_only_disk) {
                 have_file = allow_sys_builtin && search_dll(bn, path, sizeof path, true);
             } else {
@@ -6381,7 +6382,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 if (m && !module_dying(m)) return take(m);
                 m = NULL;
                 if (installed && !have_file) {
-                    char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+                    char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
                     have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
                                                : find_dll(name, path, sizeof path)) &&
                                 !(in_system_dir(path) && tt_builtin_stub_file(path));
@@ -6391,7 +6392,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         /* not found: the runtime that has it installs in the background (a nested load must not wait under the loader
          * lock), or an install this process did not wait for put it on the Path (1: search again) */
         if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports)) {
-            char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+            char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
             have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
                                        : find_dll(name, path, sizeof path)) &&
                         !(in_system_dir(path) && tt_builtin_stub_file(path));

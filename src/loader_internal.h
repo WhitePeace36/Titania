@@ -119,15 +119,14 @@ namespace tt_loader { bool in_system_dir(const char *unix_path); }
  * there is ERROR_MOD_NOT_FOUND, not the redirected module); a load under the context finds it by its file */
 static inline tt_module *find_live_module_by_name_locked(const char *name, bool sys_only = false)
 {
-    char want[64];
+    char want[tt::module_name_max];
     tt::module_lname_normalize(name, want, sizeof want);
     size_t wl = strlen(want);
     TT_FOR_EACH_MODULE(m) {
         if (module_dying(m) || (tt_module_ldr_flags(m) & LDRP_REDIRECTED)) continue;
         if (m->builtin && !m->pinned && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
         if (sys_only && !m->builtin && !(m->unix_path && tt_loader::in_system_dir(m->unix_path))) continue;
-        if (strncmp(m->name, want, wl)) continue;
-        if (!m->name[wl] || (wl && !strcmp(m->name + wl, ".dll"))) return m;
+        if (tt::module_lname_eq(tt::module_full_name(m), want, wl)) return m;
     }
     return NULL;
 }
@@ -176,6 +175,7 @@ void *make_stub(const char *dll, const char *func);
 void *make_delay_fail_stub(const char *dll, const char *func);
 #endif
 tt_module *map_pe(const char *path, DWORD *err);
+tt_module *module_alloc(const char *path);   /* zeroed, with its name (tt::module_full_name); NULL: no memory */
 extern __thread NTSTATUS image_status;   /* map_pe's NtCreateSection status when it failed with ERROR_BAD_EXE_FORMAT */
 bool pe_image_ok(const uint8_t *file, size_t fsize);
 void modlist_synchronize(void);

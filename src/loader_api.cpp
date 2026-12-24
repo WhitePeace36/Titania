@@ -884,7 +884,7 @@ static void *module_base_by_path(const char *name)
     }
     free(up);
     if (rp && sys && tt_builtin_stub_file(rp)) { free(rp); rp = NULL; }
-    char bn[128], lname[64];
+    char bn[tt::module_name_max], lname[64];
     base_name_lower(name, bn, sizeof bn, false);
     base_name_lower(name, lname, sizeof lname, true);
     if (!rp && sys) {
@@ -970,7 +970,7 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     if (!name) return peb_image_base();
     /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* / api-ms-onecore-* / ext-ms-onecore-*
      * to the real host DLL so callers and manual PE EAT walkers receive the host module's HMODULE. */
-    char lname[128];
+    char lname[tt::module_name_max];
     base_name_lower(name, lname, sizeof lname, true);
     bool by_path = strchr(name, '\\') || strchr(name, '/');
     bool from_apiset = false;
@@ -1000,7 +1000,7 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     }
     if (!h) h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(lname, &redirected, from_apiset));
     if (!h && redirected && !from_apiset) {
-        char bname[64];
+        char bname[tt::module_name_max];
         base_name_lower(name, bname, sizeof bname, false);
         h = (HMODULE)sxs_module_base(bname);
     }
