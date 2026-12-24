@@ -956,7 +956,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : new_name_status(errno);
     if (o && o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
     if (S_ISDIR(ss.st_mode) && tt_any_open_file_under(src)) return ST_ACCESS_DENIED;
-    if (tt_tx_name_taken(src) || tt_tx_name_taken(dst)) return (NTSTATUS)0xC0190001 /* TRANSACTIONAL_CONFLICT */;
+    if (tt_tx_name_taken(src)) return (NTSTATUS)0xC0190001 /* TRANSACTIONAL_CONFLICT */;
     bool target = !lstat(dst, &ds);
     bool one_file = target && one_inode(ss, ds);
     bool same = target && one_entry(src, ss, dst, ds);   /* a case change of one name */
@@ -964,6 +964,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
     }
+    if (tt_tx_name_taken(dst)) return (NTSTATUS)0xC0190001;
     const std::string replaced = target && !one_file ? tt_dirwatch_replacing(dst) : std::string();   /* (takes no lock of ours) */
     const bool old_streams = target && !one_file && S_ISREG(ds.st_mode) && ds.st_nlink == 1 && tt_has_streams(dst);   /* (as remove_name) */
     /* two entries: always locked & guarded in canonical (dev, ino) order, so concurrent renames cannot deadlock */

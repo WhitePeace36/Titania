@@ -3609,11 +3609,7 @@ void tt_prefix_boot_pending_renames(void)
     if (fd < 0) return;
     prefix_live_fd = fd;
     if (!tt_spawn_info && tt_prefix_live_try(fd)) {
-        if (!tt_prefix_live_session0(fd)) {
-            extern void tt_tx_recover(void);   /* ntdll_ktm_syscalls.cpp */
-            tt_tx_recover();
-            pfr_execute_all_locked();
-        }
+        if (!tt_prefix_live_session0(fd)) pfr_execute_all_locked();
         live_byte(fd, F_OFD_SETLK, F_UNLCK, 1);
         tt_flock_eintr_blocked(fd, LOCK_SH);
         tt_nosuspend_leave();

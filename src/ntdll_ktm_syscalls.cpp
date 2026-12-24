@@ -28,11 +28,8 @@
 #include "ktm_internal.h"
 #include "util/sd_tail.h"
 #include "nt_internal.h"
-#include "util/fd_io.h"
-#include "util/fd_sync.h"
 #include "util/host_move.h"
 #include "util/random.h"
-#include "util/readdir.h"
 #include "util/named_object.h"
 #include <algorithm>
 #include <cstddef>
@@ -42,8 +39,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
-#include <set>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -619,43 +614,7 @@ void tx_file_gone(tx_state *t, Staged it)
     f.deleted = true;
 }
 
-/* A commit of several files, written down before the first name changes, so that a program killed in the middle leaves nothing half
- * done: a file <prefix>/.titania-ktm/<number>.log, locked while its program lives. A line of numbers and three names, each with a NUL
- * behind it, for a file: deleted, noreplace, its inode, then the inode and change time of what has the target name
- * shortcut: a single file needs none; killed right behind its rename, the old content is left as a .tt_ktm file */
-static std::string journal_dir(void) { return std::string(tt_prefix ? tt_prefix : "") + "/.titania-ktm/"; }
-static int journal_write(const std::vector<std::pair<Staged, ino_t>> &todo, std::string &path)   /* its descriptor; -1: goes without one */
-{
-    std::string all;
-    uint64_t r;
-    if (!tt_prefix || todo.size() < 2 || !tt_getrandom_full(&r, sizeof r)) return -1;
-    for (const auto &[it, ino] : todo) {
-        const TxStagedFile &sf = it->second;
-        if (!ino) continue;
-        const struct stat old = named(sf.target_unix);
-        char n[128];
-        all.append(n, (size_t)snprintf(n, sizeof n, "%d %d %llu %llu %lld %ld", sf.deleted, sf.noreplace, (unsigned long long)ino, (unsigned long long)old.st_ino,
-                                       (long long)old.st_ctim.tv_sec, (long)old.st_ctim.tv_nsec) + 1);
-        for (const std::string *s : { &sf.target_unix, &sf.stage_unix, &sf.name_unix }) all.append(s->c_str(), s->size() + 1);
-    }
-    const std::string dir = journal_dir();
-    char name[32];
-    snprintf(name, sizeof name, "%016llx.log", (unsigned long long)r);
-    path = dir + name;
-    const std::string made = path + ".new";
-    if (mkdir(dir.c_str(), 0755) && errno != EEXIST) return -1;
-    const int fd = open(made.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return -1;
-    if (!flock(fd, LOCK_EX | LOCK_NB) && tt_write_all_fd(fd, all.data(), all.size()) && !tt_fd_sync(fd, false) && !rename(made.c_str(), path.c_str())) {
-        tt_sync_folder(path.c_str());
-        return fd;
-    }
-    unlink(made.c_str());
-    close(fd);
-    return -1;
-}
-
-int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged, bool journal)
+int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged)
 {
     /* what a file replaces and what is deleted waits under another name until everything has its place. What is deleted comes last, while it is still
      * the same file: in a host folder that ignores case its name can be that of a placed one (bug, DATA LOSS: "strasse" went with "stra\u00dfe") */
@@ -676,18 +635,7 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
         err = sync_file(sf.stage_unix);
         if (err == ENOENT && sf.own_delete) err = 0;
     }
-    for (auto &[it, ino] : last) {   /* where it goes until then */
-        const std::string &to = it->second.target_unix;
-        uint64_t r;
-        char name[40];
-        if (!tt_getrandom_full(&r, sizeof r)) { err = EIO; break; }
-        snprintf(name, sizeof name, ".tt_ktm_%016llx.tmp", (unsigned long long)r);
-        it->second.stage_unix = to.substr(0, to.rfind('/') + 1) + name;
-    }
     todo.insert(todo.end(), last.begin(), last.end());
-    std::string log;
-    const int log_fd = journal && !err ? journal_write(todo, log) : -1;
-    const auto end_journal = [&] { if (log_fd >= 0) { unlink(log.c_str()); close(log_fd); } };
     for (size_t i = 0; i < todo.size() && !err; i++) {
         const auto [it, ino] = todo[i];
         TxStagedFile &sf = it->second;
@@ -696,11 +644,17 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
         std::string old;
         int e;
         if (sf.deleted) {
+            uint64_t r;
+            char name[40];
             const struct stat now = named(sf.target_unix);
             if (S_ISDIR(now.st_mode) || now.st_ino != ino) continue;   /* the file is gone already */
+            if (!tt_getrandom_full(&r, sizeof r)) { err = EIO; break; }
+            snprintf(name, sizeof name, ".tt_ktm_%016llx.tmp", (unsigned long long)r);
+            std::string aside = sf.target_unix.substr(0, sf.target_unix.rfind('/') + 1) + name;
             how = REMOVED;
-            e = rename(to, sf.stage_unix.c_str()) ? errno : 0;
+            e = rename(to, aside.c_str()) ? errno : 0;
             if (e == ENOENT) continue;
+            if (!e) sf.stage_unix = aside;
         } else if (!ino) {
             if (sf.own_delete) continue;
             e = ENOENT;
@@ -730,22 +684,21 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             if (!back) { release_name(d.it); staged.erase(d.it); }
             else if (d.how == REMOVED) sf.stage_unix.clear();
         }
-        end_journal();
         tt::ScopedLock lk(ktm_reg().mu);
         t->staged_files = std::move(staged);
         t->state = 0;
         return err;
     }
-    std::set<std::string> folders;
+    const auto folder = [](const Done &d) { return d.it->second.target_unix.substr(0, d.it->second.target_unix.rfind('/') + 1); };
+    std::unordered_map<std::string, int> folders;
     for (const Done &d : done) {
         TxStagedFile &sf = d.it->second;
         if (d.how != REMOVED && !sf.name_unix.empty()) (void)tt_host_move(sf.target_unix.c_str(), sf.target_unix.c_str(), false, &sf.name_unix);
-        folders.insert(sf.target_unix.substr(0, sf.target_unix.rfind('/') + 1));
+        folders[folder(d)] = 0;
     }
-    /* the new names are on the disk before the old content goes and the program hears of it (all is done: no failure any more) */
-    for (const std::string &f : folders) (void)tt_sync_folder(f.c_str());
-    for (const Done &d : done) if (d.how != PLACED) (void)unlink(d.how == SWAPPED ? d.old.c_str() : d.it->second.stage_unix.c_str());
-    end_journal();
+    /* the new names are on the disk before the old content goes and the program hears of it; where they cannot be, it stays beside them */
+    for (auto &f : folders) f.second = tt_sync_folder(f.first.c_str());
+    for (const Done &d : done) if (d.how != PLACED && !folders[folder(d)]) (void)unlink(d.how == SWAPPED ? d.old.c_str() : d.it->second.stage_unix.c_str());
     for (Staged it = staged.begin(); it != staged.end(); ++it) release_name(it);
     staged.clear();
     return 0;
@@ -759,44 +712,6 @@ void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged)
     }
     for (Staged it = staged.begin(); it != staged.end(); ++it) release_name(it);
     staged.clear();
-}
-
-/* one journal: what is not done yet is done, unless somebody wrote to one of the files since */
-static bool carry_on(const std::vector<uint8_t> &log)
-{
-    struct Rec { int deleted, noreplace; unsigned long long ino, old; long long sec; long nsec; std::string target, stage, name; };
-    std::vector<Rec> recs;
-    for (size_t at = 0; at < log.size();) {
-        std::string f[4];
-        for (std::string &s : f) {
-            const void *nul = at < log.size() ? memchr(&log[at], 0, log.size() - at) : nullptr;
-            if (!nul) return true;   /* (none of ours) */
-            s.assign((const char *)&log[at]);
-            at += s.size() + 1;
-        }
-        Rec r{};
-        if (sscanf(f[0].c_str(), "%d %d %llu %llu %lld %ld", &r.deleted, &r.noreplace, &r.ino, &r.old, &r.sec, &r.nsec) != 6 ||
-            f[1].empty() || f[2].compare(f[2].rfind('/') + 1, 8, ".tt_ktm_")) return true;
-        r.target = f[1]; r.stage = f[2]; r.name = f[3];
-        recs.push_back(std::move(r));
-    }
-    std::unordered_map<std::string, TxStagedFile> rest;
-    for (const Rec &r : recs) {
-        const struct stat now = named(r.target);
-        const bool same = now.st_ino == r.old && (!r.old || (now.st_ctim.tv_sec == r.sec && now.st_ctim.tv_nsec == r.nsec));
-        if (r.deleted) { if (same && r.old) rest[r.target] = { r.target, {}, {}, true }; }
-        else if (named(r.stage).st_ino == r.ino) {
-            if (!same) return true;   /* everything stays as it is, the new content under its .tt_ktm name */
-            rest[r.target] = { r.target, r.stage, {}, false, r.noreplace != 0, 0, r.name };
-        }
-    }
-    tx_state t;
-    if (tx_apply_staged_commit(&t, rest, false)) return false;   /* the next one tries again */
-    for (Rec &r : recs) {
-        (void)unlink(r.stage.c_str());   /* old content */
-        if (!r.deleted && !r.name.empty() && named(r.target).st_ino == r.ino) (void)tt_host_move(r.target.c_str(), r.target.c_str(), false, &r.name);
-    }
-    return true;
 }
 
 void tx_destroy(void *p)
@@ -994,7 +909,6 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
     ULONG oa_attrs = 0;
     std::vector<BYTE> sd;
     if (NTSTATUS oast = resolve_ktm_oa((const OA_ *)oa, false, canon_name, &oa_attrs, &sd, KIND_TX)) return oast;
-    tt_tx_recover();
     KtmGuid id = make_guid();
     if (uow) {
         if (!read_guid((const KtmGuid *)uow, id, &st)) return st;
@@ -1100,25 +1014,6 @@ NTSTATUS nt_rollback_transaction(HANDLE h, BOOLEAN wait)
 }
 
 } // namespace tt_ktm
-
-void tt_tx_recover(void)
-{
-    const std::string dir = tt_ktm::journal_dir();
-    DIR *d = tt_prefix ? opendir(dir.c_str()) : nullptr;
-    if (!d) return;
-    std::vector<std::string> logs;
-    while (struct dirent *e = tt_readdir(d)) if (const char *ext = strrchr(e->d_name, '.'); ext && !strcmp(ext, ".log")) logs.push_back(dir + e->d_name);
-    closedir(d);
-    for (const std::string &p : logs) {
-        const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        struct stat st;
-        std::vector<uint8_t> log;
-        if (fd < 0) continue;
-        if (!flock(fd, LOCK_EX | LOCK_NB) && !fstat(fd, &st) && st.st_nlink /* another one did it */ && tt_read_regular_file(p.c_str(), log, 64u << 20) && tt_ktm::carry_on(log))
-            unlink(p.c_str());
-        close(fd);
-    }
-}
 
 /* ================================================================== TransactionManager (8) */
 

@@ -23,7 +23,6 @@
 /* ntdll_ktm_syscalls.cpp */
 bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out);
 DWORD tt_ktm_open_rights(tt_object *o, DWORD access, DWORD *rights);
-void tt_tx_recover(void);   /* the rest of what programs were committing when they were killed */
 
 namespace tt_ktm {
 
@@ -318,9 +317,8 @@ void tx_file_gone(tx_state *t, std::unordered_map<std::string, TxStagedFile>::it
 
 /* Apply or discard staged TxF files stolen from tx_state outside reg.mu.
  * Apply: 0, or the errno of a file that cannot take or leave its place. Then every file is again what it was before, and t
- * is active with all of staged: the program can commit again or roll back. journal: a killed program's commit is carried on
- * by tt_tx_recover. */
-int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged, bool journal = true);
+ * is active with all of staged: the program can commit again or roll back. */
+int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged);
 void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged);
 
 /* Direct NT implementations for the 3 existing TX syscalls (called from src/ntdll_syscalls_ext.cpp) */

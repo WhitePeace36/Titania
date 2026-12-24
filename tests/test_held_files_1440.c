@@ -679,6 +679,34 @@ static void test_stages(void)
         for (int k = 0; k < 3; k++) DeleteFileW(f[k]);
         CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
     }
+    /* a folder that cannot be synced, after the names have changed: what they replaced is kept beside them */
+    swprintf(g_dir, MAX_PATH, L"%ls\\badfolder", top);
+    in_dir(f[0], L"a.dat");
+    t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(CreateDirectoryW(g_dir, NULL) && put(f[0], "old", 3), "old file");
+    CHECK((h = open(f[0], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "staged file");
+    CHECK(commit(t) && holds(f[0], "NEW", 3), "the commit");
+    h = FindFirstFileW(in_dir(x, L".tt_ktm*"), &fd);
+    CHECK(h != INVALID_HANDLE_VALUE && FindClose(h) && holds(in_dir(x, fd.cFileName), "old", 3) && DeleteFileW(x), "the old content is kept");
+    CloseHandle(t); DeleteFileW(f[0]);
+    CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
+    /* a program that does not ask Titania takes the new name while the commit runs (held_sync.so, once for a file "arm"; for "free" it gives it back), as in test_ktm */
+    swprintf(g_dir, MAX_PATH, L"%ls\\taken", top);
+    CHECK(CreateDirectoryW(g_dir, NULL), "folder");
+    in_dir(f[0], L"tx.dat"); in_dir(f[1], L"gone.dat"); in_dir(f[2], L"arm");
+    for (int i = 0; i < 3; i++) {   /* a moved file; a new one; a moved one, and the transaction is given up */
+        t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+        if (i == 1) CHECK((h = open(f[0], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "the only copy", 13, &w, NULL) && CloseHandle(h), "a new file");
+        else CHECK(put(f[1], "the only copy", 13) && move(f[1], f[0], NULL, NULL, 0, t), "a moved file");
+        CHECK(put(f[2], "", 0), "the name will be taken");
+        CHECK(!commit(t) && !there(f[2]) && holds(f[0], "other", 5), "%d: the commit whose name was taken: %d", i, there(f[2]));
+        CHECK(i == 1 || holds(f[1], "the only copy", 13), "%d: the file after the failed commit", i);
+        if (i == 2) CHECK(rollback(t) && holds(f[1], "the only copy", 13) && holds(f[0], "other", 5) && DeleteFileW(f[0]), "RollbackTransaction");
+        else CHECK(put(in_dir(x, L"free"), "", 0) && commit(t) && holds(f[0], "the only copy", 13) && !there(f[1]), "%d: the second commit", i);
+        CloseHandle(t);
+        DeleteFileW(f[0]); DeleteFileW(f[1]);
+    }
+    CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
     wcscpy(g_dir, top);
     /* something else deleted the staged copy of a moved file */
     in_dir(f[0], L"a.dat"); in_dir(f[1], L"b.dat");
@@ -809,6 +837,12 @@ static int child_others(const WCHAR *f, const WCHAR *g)
     WCHAR o[MAX_PATH]; HANDLE h;
     swprintf(o, MAX_PATH, L"%ls.other", f);
     CHECK(put(o, "other", 5), "a file of its own");
+    if (*g != L'-') {   /* the source is still there: these answers are the ordinary ones (main's, not recorded) */
+        SetLastError(0);
+        CHECK(CreateFileW(g, GENERIC_WRITE, 7, NULL, CREATE_NEW, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS, "CREATE_NEW of the source: %lu", (unsigned long)GetLastError());
+        CHECK((h = CreateFileW(g, MAXIMUM_ALLOWED, 7, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "MAXIMUM_ALLOWED of the source: %lu", (unsigned long)GetLastError());
+        CHECK(!MoveFileExW(o, g, 0) && GetLastError() == ERROR_ALREADY_EXISTS, "a file moved to the source: %lu", (unsigned long)GetLastError());
+    }
 #define REFUSED(call, what) do { SetLastError(0); BOOL done_ = (call); DWORD e_ = GetLastError(); CHECK(!done_ && e_ == 6800, "%s: %d, error %lu", what, done_, (unsigned long)e_); } while (0)
     REFUSED((h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "CREATE_NEW of the target");
     REFUSED((h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "CREATE_ALWAYS of the target");
@@ -889,65 +923,6 @@ static void test_names(void)
     DeleteFileW(f); DeleteFileW(g); DeleteFileW(x);
     CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
     wcscpy(g_dir, top);
-}
-/* KTM-4: held_sync.so kills the program in the folder "die" while it commits: two of three new names are there */
-static const WCHAR *const die_names[] = { L"source.dat", L"moved.dat", L"changed.dat", L"new.dat", L"deleted.dat" };
-static int child_dies(const WCHAR *dir)
-{
-    WCHAR n[5][MAX_PATH];
-    wcscpy(g_dir, dir);
-    tx_procs();
-    for (int k = 0; k < 5; k++) in_dir(n[k], die_names[k]);
-    HANDLE t = tx_create(NULL, NULL, 0, 0, 0, 0, NULL);
-    CHECK(put(n[0], "moved", 5) && put(n[2], "old", 3) && put(n[4], "old", 3), "files");
-    CHECK(tx_move(n[0], n[1], NULL, NULL, 0, t) && tx_put(t, n[2], "new", CREATE_ALWAYS) && tx_put(t, n[3], "new", CREATE_NEW) && tx_del(n[4], t), "a transaction");
-    CHECK(tx_commit(t), "CommitTransaction");
-    printf("the commit went through\n");
-    return 7;
-}
-static int half_done(void)   /* 0: nothing or everything */
-{
-    WCHAR n[5][MAX_PATH]; int done = 0;
-    for (int k = 0; k < 5; k++) in_dir(n[k], die_names[k]);
-    done = !there(n[0]) + there(n[1]) + holds(n[2], "new", 3) + there(n[3]) + !there(n[4]);
-    return done == 5 ? 0 : done;
-}
-static void all_done(const char *when)
-{
-    WCHAR n[5][MAX_PATH], x[MAX_PATH];
-    for (int k = 0; k < 5; k++) in_dir(n[k], die_names[k]);
-    CHECK(holds(n[1], "moved", 5) && holds(n[2], "new", 3) && holds(n[3], "new", 3), "%s: the new files: %d %d %d", when, there(n[1]), holds(n[2], "new", 3), there(n[3]));
-    CHECK(!there(n[0]) && !there(n[4]), "%s: the files that go: %d %d", when, there(n[0]), there(n[4]));
-    CHECK(!names(in_dir(x, L".tt_ktm*")), "%s: %d files left beside them", when, names(x));
-    for (int k = 0; k < 5; k++) DeleteFileW(n[k]);
-}
-static void test_killed(int run)
-{
-    WCHAR a[MAX_PATH + 40], n[MAX_PATH]; HANDLE p, t; WIN32_FIND_DATAW fd;
-    wcscpy(g_dir, L"C:\\heldkilled\\die");
-    tx_procs();
-    if (run == 1) {
-        CreateDirectoryW(L"C:\\heldkilled", NULL);
-        CHECK(CreateDirectoryW(g_dir, NULL), "folder");
-        child_dies(g_dir);
-        CHECK(0, "the program lives");
-        return;
-    }
-    all_done("the next start");
-    swprintf(a, MAX_PATH + 40, L"dies %ls", g_dir);
-    for (int i = 0; i < 2; i++) {
-        p = spawn(a);
-        CHECK(WaitForSingleObject(p, 30000) == WAIT_OBJECT_0, "the program dies");
-        CloseHandle(p);
-        CHECK(half_done(), "it was killed in the middle: %d", half_done());
-        for (int k = 0; i && k < 5; k++) CHECK(put(in_dir(n, die_names[k]), "mine", 4), "the user goes on without it");
-        CloseHandle(t = tx_create(NULL, NULL, 0, 0, 0, 0, NULL));
-        if (!i) all_done("the next transaction");
-        for (int k = 0; i && k < 5; k++) CHECK(holds(in_dir(n, die_names[k]), "mine", 4) && DeleteFileW(n), "what was written after it stays: %d", k);
-    }
-    HANDLE h = FindFirstFileW(in_dir(n, L".tt_ktm*"), &fd);   /* (what had no place any more may be kept) */
-    if (h != INVALID_HANDLE_VALUE) { do DeleteFileW(in_dir(n, fd.cFileName)); while (FindNextFileW(h, &fd)); FindClose(h); }
-    CHECK(RemoveDirectoryW(g_dir) && RemoveDirectoryW(L"C:\\heldkilled"), "the folder is empty");
 }
 /* exports and transforms over a file another program has open (each is a save) */
 static void test_msi_savers(void)
@@ -1507,12 +1482,6 @@ int wmain(int argc, WCHAR **argv)
     if (argc > 3 && !wcscmp(argv[1], L"count")) return child_count(argv[2], _wtoi(argv[3]));
     if (argc > 3 && !wcscmp(argv[1], L"put")) { char t[80]; return !put(argv[2], t, sprintf(t, "%ls", argv[3])); }
     if (argc > 3 && !wcscmp(argv[1], L"others")) return child_others(argv[2], argv[3]);
-    if (argc > 2 && !wcscmp(argv[1], L"dies")) return child_dies(argv[2]);
-    if (argc > 2 && !wcscmp(argv[1], L"killed")) {
-        test_killed(_wtoi(argv[2]));
-        if (!g_fail) printf("TEST_HELD_FILES_1440 KILLED %ls OK\n", argv[2]);
-        return g_fail != 0;
-    }
     if (argc > 2 && !wcscmp(argv[1], L"pending")) {
         test_pending(_wtoi(argv[2]));
         if (!g_fail) printf("TEST_HELD_FILES_1440 PENDING %ls OK\n", argv[2]);

@@ -193,7 +193,6 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    tt_tx_recover();
     KtmGuid id = make_guid();
     if (uow) {
         if (!tt_mem_readable(uow, sizeof(KtmGuid))) {
