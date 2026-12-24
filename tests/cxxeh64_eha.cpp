@@ -182,6 +182,10 @@ NOINLINE void except_around(void (*f)()) { __try { f(); } __except (1) { col_mid
 NOINLINE void catch_around(void (*f)()) { try { f(); } catch (...) { col_mid++; } }
 extern "C" void eha_ends(int which)
 {
+    /* a, ah, b, bh: recorded on x64 and x86 (run27, push 64, sweep432): q1440.eh*.{clang_a,clang_sc,cl_*}_msvcrt.copy_raises.
+     * a: catch_all_in_the_same_function.alone "exit=3; copy", ah: .alone.terminate_handler "exit=3; copy terminate_handler"
+     * b: except_between_the_throw_and_the_catch.alone "exit=3; filter=E06D7363 copy", bh: .alone.terminate_handler "exit=3; filter=E06D7363 copy
+     * terminate_handler" */
     switch (which) {
     case 0: try { copy_same(); } catch (int) { col_mid++; } break;
     case 1: copy_below(); break;
