@@ -19,7 +19,6 @@
 #include "util/filetime.h"
 #include "util/fd_io.h"
 #include "util/traced.h"
-#include "util/host_clock.h"
 #include "iocp_post.h"
 #include "util/fd_sync.h"
 #include "util/fnv1a.h"
@@ -3825,7 +3824,7 @@ static LONG proc_debug_flags = -1;                                 /* ProcessDeb
  * the flags of each PROCESS_MITIGATION_POLICY 1-18. They are restrictions Titania does not enforce: validated, recorded
  * and read back; a policy once on cannot be turned off (STATUS_ACCESS_DENIED). Accepting them is deliberate:
  * Chromium-based launchers end a child process whose sandbox mitigations fail to apply. */
-static ULONG proc_mitigation[19] = { 0, TT_64 ? 5u : 1u /* ASLR: bottom-up, high entropy */, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x100 /* UserShadowStack */, 0, 0, 1 /* SEHOP */ };
+static ULONG proc_mitigation[19] = { 0, TT_64 ? 5u : 1u /* ASLR: bottom-up, high entropy */, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x100 /* UserShadowStack */ };
 static pthread_mutex_t proc_mitigation_lock = PTHREAD_MUTEX_INITIALIZER;
 ULONG tt_mitigation_flags(int policy)
 {
@@ -3835,10 +3834,11 @@ ULONG tt_mitigation_flags(int policy)
     pthread_mutex_unlock(&proc_mitigation_lock);
     return f;
 }
-/* What a value becomes when it is set (recorded, sweep240: 0, 1, 2, 4, 8, 10h, 3 and 80000000h each in a new process). The bits
- * 5 to 30 are not recorded and are taken as before. */
+/* What a value becomes when it is set (recorded, sweep240: 0, 1, 2, 4, 8, 10h, 3 and 80000000h each in a new process). Every
+ * other value is not recorded and is taken as it is. */
 static NTSTATUS_ mitigation_value(int pol, ULONG &f)
 {
+    if (f != 3 && ((f & (f - 1)) || (f > 0x10 && f != 0x80000000))) return ST_SUCCESS;
     /* always refused: bits, and for 12 (PayloadRestriction) every value */
     static const ULONG bad[19] = { 0, 0x80000010, 0x80000010, 0x8000001C, 0x80000010, 0, 0x8000001E, 0x80000000, 0x80000000, 0x8000001C, 0x80000000, 0, 0, 0x8000001C, 0x80000000, 0x80000000, 0x8000001C, 0, 0 };
     if ((f & bad[pol]) || pol == 12) return ST_INVALID_PARAMETER;
@@ -3846,10 +3846,9 @@ static NTSTATUS_ mitigation_value(int pol, ULONG &f)
     case 1: if (f & 1) f |= TT_64 ? 4 : 0; break;                          /* bottom-up alone does not take high entropy away */
     case 2: if (f == 2 || f == 4) return ST_INVALID_PARAMETER; break;      /* exceptions of nothing */
     case 3: if (f == 1 || f == 2) return ST_INVALID_PARAMETER; break;      /* both or none */
-    case 4: case 9: case 13: case 16: if (f & 1) f &= ~2u; break;          /* on: the audit bit goes */
     case 7: return f & 0x18 ? ST_NOT_SUPPORTED : ST_ACCESS_DENIED;         /* ControlFlowGuard, UserShadowStack: only at the start */
     case 8:
-        if ((f & 3) == 3) return ST_INVALID_PARAMETER;
+        if (f == 3) return ST_INVALID_PARAMETER;
         if (f & 2) return ST_ACCESS_DENIED;                                /* StoreSignedOnly */
         if (f & 0x19) f |= 4;                                              /* MitigationOptIn */
         break;
@@ -5108,6 +5107,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if (NTSTATUS_ s = mitigation_value(pol, f)) return s;
         pthread_mutex_lock(&proc_mitigation_lock);
         bool clears = (proc_mitigation[pol] & ~f) != 0;
+        if (f == 3 && (pol == 4 || pol == 9 || pol == 13 || pol == 16)) f = 1;   /* on: the audit bit goes; one that is set already stays (not recorded) */
         if (!clears) proc_mitigation[pol] |= f;
         pthread_mutex_unlock(&proc_mitigation_lock);
         return clears ? ST_ACCESS_DENIED : ST_SUCCESS;
@@ -6515,51 +6515,30 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     }
     return ST_SUCCESS;
 }
-/* The handles of the other processes for count_obj_types: some programs ask for the type of every handle they have, and to
- * read the tables takes 0.5 ms.
- * shortcut: looked at again after 1 ms, and read again when a process came or went or has another number of handles, else after
- * 0.1 s: another process that closed a handle and opened one of another type is counted that late. A count kept per type in
- * the handle tables would end this */
-static std::shared_ptr<const std::vector<hrec>> others_handles(void)
-{
-    struct proc { DWORD pid; uint64_t start; DWORD open; bool operator==(const proc &o) const { return pid == o.pid && start == o.start && open == o.open; } };
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static std::vector<proc> &of = *new std::vector<proc>;
-    static std::shared_ptr<const std::vector<hrec>> &kept = *new std::shared_ptr<const std::vector<hrec>>;
-    static uint64_t look, until;
-    uint64_t t = tt_host_monotonic_100ns();
-    { tt::ScopedLock l(lock); if (kept && t < look) return kept; }
-    std::vector<proc> now; std::vector<tt_handle_table> tabs;
-    for (const tt_procinfo &p : tt_proclist()) {   /* (the others that are listed have no table) */
-        proc c = { p.pid, 0, 0 }; tt_handle_table tab;
-        if (p.pid != (DWORD)tt_self_pid() && tt_process_handle_table(p.pid, &c.start, &tab, &c.open)) { now.push_back(c); tabs.push_back(tab); }
-    }
-    t = tt_host_monotonic_100ns();
-    {
-        tt::ScopedLock l(lock);
-        look = t + 10000;
-        if (kept && t < until && now == of) return kept;
-    }
-    auto r = std::make_shared<std::vector<hrec>>();
-    for (size_t i = 0; i < now.size(); i++) remote_handles(now[i].pid, now[i].start, tabs[i], true, *r);
-    tt::ScopedLock l(lock);
-    of = std::move(now); kept = r; until = t + 1000000;
-    return r;
-}
-/* The open handles and distinct objects of every process per NT object type (or one type when only_idx >= 0), as class 64 lists them
- * (bug: the caller's own only).
+/* Count live open handles and deduplicated kernel objects per NT object type (or one type when only_idx >= 0).
+ * Keeps tt::Ref alive for every seen object until scan end to prevent pointer-reuse ABA on concurrent close.
  * Floors Type >= NT_OBJECT_TYPE_COUNT, Process >= live processes (>= 1), and Thread >= live threads (>= 1). */
 static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[NT_OBJECT_TYPE_COUNT], int only_idx = -1)
 {
-    std::vector<hrec> live;
-    live_handles(true, live);
-    const auto others = others_handles();
-    std::unordered_set<uint64_t> seen;
-    for (const std::vector<hrec> *v : { (const std::vector<hrec> *)&live, others.get() }) for (const hrec &e : *v) {
-        const int idx = (int)e.type_idx - 2;
-        if (idx < 0 || (only_idx >= 0 && idx != only_idx)) continue;
-        hnd_cnt[idx]++;
-        if (seen.insert(e.obj).second) obj_cnt[idx]++;
+    int nh = tt_handle_enum(NULL, 0, false);
+    if (nh > 0) {
+        std::vector<HANDLE> hs((size_t)nh + 16);
+        int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
+        std::vector<tt::Ref> refs;
+        refs.reserve((size_t)got);
+        std::unordered_set<const tt_object *> seen;
+        seen.reserve((size_t)got);
+        for (int i = 0; i < got; i++) {
+            tt::Ref r = tt::handle(hs[i], 0);
+            if (!r) continue;
+            int idx = find_obj_type_index(object_type_name(r.get()));
+            if (idx < 0 || (only_idx >= 0 && idx != only_idx)) continue;
+            hnd_cnt[idx]++;
+            if (seen.insert(r.get()).second) {
+                obj_cnt[idx]++;
+                refs.push_back(std::move(r));
+            }
+        }
     }
     if (only_idx < 0 || only_idx == 0)
         obj_cnt[0] = std::max(obj_cnt[0], (ULONG)NT_OBJECT_TYPE_COUNT);

@@ -535,6 +535,8 @@ TT_EXPORTS("ntdll", instrcb, { "KiUserApcDispatcher", (void *)tt_KiUserApcDispat
 extern void tt_wow64_after_callback(bool on);   /* syscall.cpp */
 LONG tt_instr_set(void *cb)
 {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* (callback and flag belong together) */
+    tt::ScopedLock l(lock);
     __atomic_store_n(&tt_instr_callback, cb, __ATOMIC_RELEASE);
     tt_wow64_after_callback(cb);
     return 0;
