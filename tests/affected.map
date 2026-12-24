@@ -11715,3 +11715,9 @@ src/kernel32_ext.cpp               ^test_spawn_life_1440 prio\b
 src/ntdll.cpp                      ^test_spawn_life_1440 prio\b
 tests/test_spawn_life_1440.c       ^test_spawn_life_1440\b
 tests/test_spawn_life_dll_1440.c   ^test_spawn_life_1440 spawn\b
+# test_pipes_iocp_1440: SCALE-5, SUSW-2, PCP-6, PIB-3, PIP-2, URR-5, PRACE-2
+src/iocp.cpp                  ^test_pipes_iocp_1440 (scale5|misc)\b
+src/dirwatch.cpp              ^test_pipes_iocp_1440 misc\b
+src/pipe.cpp                  ^test_pipes_iocp_1440 (pcp6|pib3|misc)\b
+src/security.cpp              ^test_pipes_iocp_1440 pcp6\b
+tests/test_pipes_iocp_1440.c  ^test_pipes_iocp_1440\b

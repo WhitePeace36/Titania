@@ -39,10 +39,10 @@ static DWORD debug_state(HANDLE t)
 {
     DWORD b[512], n;
     TOKEN_PRIVILEGES *p = (void *)b;
-    if (GetTokenInformation(t, TokenPrivileges, b, sizeof b, &n))
-        for (n = 0; n < p->PrivilegeCount; n++)
-            if (p->Privileges[n].Luid.LowPart == 20) return p->Privileges[n].Attributes;
-    return 99;
+    if (!GetTokenInformation(t, TokenPrivileges, b, sizeof b, &n)) return 99;
+    for (n = 0; n < p->PrivilegeCount; n++)
+        if (p->Privileges[n].Luid.LowPart == 20) return p->Privileges[n].Attributes;
+    return 0x100;   /* privilege absent (stripped by SQOS_EFFECTIVE_ONLY; Win11 26100 RUN25 p53_sweep388:104) */
 }
 static void debug_privilege(BOOL on)
 {
