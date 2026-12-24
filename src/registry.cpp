@@ -449,9 +449,8 @@ struct Registry {
         off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
         off_t big = 0;                   /* the largest record since then whose value was not deleted: eight more fit (full) */
         off_t base = 0;                  /* the end of the log's head (volatile keys): records follow */
-        bool logged = false;             /* this process wrote since the last compaction, if only what is there already */
+        bool logged = false;             /* this process appended to the log since the last compaction */
         bool wrote = false;              /* ... something for the snapshot (folds_in) since then */
-        void note_write() { logged = true; wrote_dev = log_dev; wrote_ino = log_ino; }
         dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
         bool compacting = false;         /* true while compact() drops reg.lock for blocking fsync */
         bool flock_busy = false;         /* true while hive_lock/hive_unlock drops reg.lock for blocking flock */
@@ -1953,7 +1952,7 @@ LONG flush_pending(int hive)
     }
     if (at < 0) { if (saved) bump(hive); return ERROR_SUCCESS; }
     h.log_off = at + (off_t)recs.size();
-    h.note_write(); h.wrote |= folds;
+    h.logged = true; h.wrote |= folds; h.wrote_dev = h.log_dev; h.wrote_ino = h.log_ino;
     bump(hive);
     h.big = std::max(h.big, (off_t)recs.size());
     /* a compaction that fails loses nothing, the log has it all: tried again when it has grown as much again */
@@ -5108,12 +5107,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
     uint64_t was = k->write_time;
     const bool same = value_is(k, ln, type, v.data.data(), v.data.size());
-    if (same && k->values.find(ln)->second.name == v.name) {   /* nothing changes, nor the key's time (Win11 26100, q1440.lists.registry_write_time_of_the_parent.set_same_value) */
-        reg.hv[k->hive].note_write();
-        notify(k, NOTIFY_LAST_SET, true);
-        return ERROR_SUCCESS;
-    }
-    record(OP_SET, k, &v);
+    record(OP_SET, k, &v);   /* also when it is the same: memory can be older than the files (another tool wrote them, they cannot be read) */
     std::optional<Value> old = k->values.set(ln, std::move(v));
     touch(k);
     if (LONG e = t.commit()) { k->values.put_back(ln, std::move(old)); k->write_time = was; return e; }
@@ -7100,7 +7094,7 @@ void tt_registry_save(void)
         if (wrote && !stat(log_path(h).c_str(), &st) && st.st_size < COMPACT_AT &&
             (st.st_ino != reg.hv[h].wrote_ino || st.st_dev != reg.hv[h].wrote_dev)) continue;
         Txn t(h);
-        if (log_has_changes(h) || foreign) compact(h);
+        if (log_has_changes(h) || (foreign && !own_format(h))) compact(h);   /* (another process may have brought it back meanwhile) */
     }
 }
 

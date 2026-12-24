@@ -17,8 +17,8 @@ load; a writer applies the others' records before appending its own, so all proc
 order and no update is lost. RegNotifyChangeKeyValue sees other processes' changes through a
 native thread waiting on a futex word in the same page. A log over 1 MiB, and the changes left at
 process exit, are folded into a new snapshot (temp file + rename) with the next epoch (not when all that the process
-wrote is not for the snapshot: volatile keys, `folds_in`; the log holds up to 64 KB of that, as every start replays it. A value set
-to what it is makes no record and leaves the key's time (Windows 11 26100); but a snapshot that another tool rewrote is written in Titania's format again); a log whose
+wrote is not for the snapshot: volatile keys, values that were there already, `folds_in`; the log holds up to 64 KB of that, as every
+start replays it; but a snapshot that another tool rewrote is written in Titania's format again); a log whose
 epoch is older than its snapshot (a crash between the two renames) is ignored, and the one that belongs to the snapshot,
 still named `<log>.new`, is read instead; the next writer renames it (`finish_compaction`). Volatile keys
 (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which

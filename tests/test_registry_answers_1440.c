@@ -70,12 +70,10 @@ static void notified(void)
         }
         CHECK(RegDeleteValueA(k, "missing") == 2 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "delete_a_missing_value");
         CHECK(!RegDeleteValueA(k, "new") && !WaitForSingleObject(ev, 0), "delete_a_value");
-        /* sweep145, q1440.lists.registry_write_time_of_the_parent.set_same_value, .set_value */
+        /* sweep145, q1440.lists.registry_write_time_of_the_parent.set_value (.set_same_value: stays on Windows, moves here, RGT-3) */
         const ULONGLONG was = key_time(k); Sleep(20);
-        r = other ? (LONG)self("set", SUB "\\N", "", REG_DWORD, 5) : RegSetValueExA(k, 0, 0, REG_DWORD, (const BYTE *)&(DWORD){ 5 }, 4);
-        CHECK(!r && was && get(k, 0, 0) == 5 && key_time(k) == was, "%d: the key's time stays", other);
         r = other ? (LONG)self("set", SUB "\\N", "", REG_DWORD, 6) : RegSetValueExA(k, 0, 0, REG_DWORD, (const BYTE *)&(DWORD){ 6 }, 4);
-        CHECK(!r && get(k, 0, 0) == 6 && key_time(k) > was, "%d: the key's time moves", other);
+        CHECK(!r && was && get(k, 0, 0) == 6 && key_time(k) > was, "%d: the key's time moves", other);
         RegCloseKey(k);
     }
     /* not recorded: a call that waits returns also for the same data (RGR-3) */
@@ -233,7 +231,7 @@ static void hive_file(void)
     CHECK(get(CU, SUB "\\F", "v") == 1 && get(CU, SUB "\\Vol", "v") == 3, "both are there: %lx", get(CU, SUB "\\Vol", "v"));
     CHECK(!self("set", SUB "\\F", "v", REG_DWORD, 2) && file_id() != id && get(CU, SUB "\\F", "v") == 2 && get(CU, SUB "\\Vol", "v") == 3, "a change again");
 
-    /* what a start replays stays small: 12 runs that set 600 values again (nothing to record), 12 that change 600 volatile ones */
+    /* what a start replays stays small: 12 runs that set 600 values again, 12 that change 600 volatile ones */
     static const char *const step[] = { "same", "volatile" };
     for (int i = 0; i < 2; i++) {
         int bad = 0; for (int j = 0; j < 12; j++) bad += self("many", i ? SUB "\\ManyV" : SUB "\\Many", step[i], i, i ? 100 + (DWORD)j : 1) != 0;
