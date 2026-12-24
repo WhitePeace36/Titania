@@ -24,6 +24,8 @@
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/pe_view.h"
+#include "util/stack_sizes.h"
+#include "util/guest_copy.h"
 #include "util/reg_list.h"
 #include "util/win_id.h"
 #include "proclist.h"
@@ -2131,29 +2133,21 @@ static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR z
     NTSTATUS st = tt_vm_stack_alloc(base, rsv, com, zero_bits, room);
     return st && room > TT_STACK_ROOM_LEAST ? tt_vm_stack_alloc(base, rsv, com, zero_bits, TT_STACK_ROOM_LEAST) : st;
 }
-/* The sizes of a program thread's stack: those given (0: none), else those of the program's header, in the steps Windows
- * makes. A commit size that fills the reserve makes a stack that is committed as a whole, without a guard page. least: what is
- * committed when the thread's first function runs (all recorded: q1440.place.*). False: beyond all numbers */
-static bool win_stack_sizes(SIZE_T *rsv, SIZE_T *com, SIZE_T least)
+size_t tt_program_stack_reserve, tt_program_stack_commit;
+NTSTATUS tt_program_stack_now(SIZE_T *rsv, SIZE_T *com)
 {
-    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {
-        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
-        const size_t size = tt_main_module->size, oh = (size_t)tt_pe_rd32(mb + 0x3C) + 24u;
-        if (oh > 24u && oh < size && size - oh >= 88u) {
-            const bool pe64 = tt_pe_rd16(mb + oh) == 0x20Bu;
-            if (pe64 || tt_pe_rd16(mb + oh) == 0x10Bu) {
-                if (!*rsv) *rsv = pe64 ? (SIZE_T)tt_pe_rd64(mb + oh + 72) : tt_pe_rd32(mb + oh + 72);
-                if (!*com) *com = pe64 ? (SIZE_T)tt_pe_rd64(mb + oh + 80) : tt_pe_rd32(mb + oh + 76);
-            }
-        }
-    }
-    if (*rsv < 0x100000u) *rsv = 0x100000u;
-    if (*com < least) *com = least;
-    if (*com > SIZE_MAX - 0xFFFFFu || *rsv > SIZE_MAX - 0xFFFFu) return false;
-    *com = (*com + 0xFFFu) & ~(SIZE_T)0xFFFu;
-    *rsv = (*rsv + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
-    if (*com > *rsv) *rsv = (*com + 0xFFFFFu) & ~(SIZE_T)0xFFFFFu;
-    return true;
+    if (!tt_main_module || (*rsv && *com)) return 0;
+    const uint8_t *mb = (const uint8_t *)tt_main_module->base;
+    const size_t size = tt_main_module->size;
+    uint32_t pe = 0;
+    uint8_t opt[88];
+    uint64_t r, c;
+    if (!tt_peek_u32(mb + 0x3C, &pe) || (pe && pe < size && size - pe >= 24u + sizeof opt && !tt_peek_copy(opt, mb + pe + 24, sizeof opt)))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+    if (!pe || pe >= size || size - pe < 24u + sizeof opt || !tt_pe_stack_sizes(opt, &r, &c)) return (NTSTATUS)0xC000007B;
+    if (!*rsv) *rsv = (SIZE_T)r;
+    if (!*com) *com = (SIZE_T)c;
+    return 0;
 }
 /* Where a thread's initialisation runs (TLS callbacks, DllMain): below the lower of its first stack pointer and the one that
  * another thread or the parent has given it before it ran (ctx, or NULL), as Windows' LdrInitializeThunk runs below the
@@ -2645,6 +2639,9 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         if (err) *err = e; else tt_set_last_error(e);
         return (HANDLE)NULL;
     };
+    const bool own = is_host_titania_code((const void *)start);
+    /* (nt_err: started by the program, NtCreateThreadEx) */
+    if (NTSTATUS st = nt_err && !own ? tt_program_stack_now(&reserve_req, &commit_req) : 0) return fail(tt_ntstatus_to_dos_error(st), st);
     SIZE_T stack = (flags & 0x10000u) ? reserve_req : commit_req;
     /* The host side of a thread start (memory, object, handle; then the host thread) runs in no-suspend
      * regions: a thread that TerminateThread or ExitProcess stops for good must not be parked inside the heap,
@@ -2660,7 +2657,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     tt_thread *t = thread_alloc();
     if (!t) { TT_TRACE("CreateThread: thread_alloc failed (stack=%#zx)\n", (size_t)stack); tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     t->start = start; t->win32_start = (void *)start;
-    if (is_host_titania_code((const void *)start)) {
+    if (own) {
         if (void *svc = tt_ntdll_svc_thread_start()) t->win32_start = svc;
     }
     t->arg = arg;
@@ -2716,10 +2713,11 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     size_t ss;   /* the host thread's own stack */
     /* The program's code runs on a stack in the program's memory, as on Windows (once ntdll's start code is there); on the host
      * thread's stack only thread_trampoline does. Threads of the runtime's own stay on that one. */
-    if (!is_host_titania_code((const void *)start) && (!TT_64 || tt_ntdll_rtl_user_thread_start())) {
+    if (!own && (!TT_64 || tt_ntdll_rtl_user_thread_start())) {
         void *wbase;
         SIZE_T rsv = reserve_req, com = commit_req;
-        if (!win_stack_sizes(&rsv, &com, TT_64 ? 0x2000u : 0x1000u)) {
+        /* a commit size that fills the reserve: committed as a whole, no guard page (recorded: q1440.place.*) */
+        if (!tt_stack_sizes(&rsv, &com, TT_64 ? 0x2000u : 0x1000u)) {
             stack_ntst = (NTSTATUS)0xC000000Du;
             r = EINVAL;
         } else if ((stack_ntst = win_stack_alloc(&wbase, rsv, com, zero_bits))) {
@@ -2964,7 +2962,12 @@ void tt_main_stack_start(void)
     tt_thread *t = main_thread;
     void *lo;
     SIZE_T rsv = 0, com = 0;
-    if (!win_stack_sizes(&rsv, &com, 0x3000u) || win_stack_alloc(&lo, rsv, com, 0, true)) {   /* no room for that much: the usual size */
+    const uint8_t *mb = (const uint8_t *)tt_main_module->base;
+    const size_t size = tt_main_module->size, oh = size >= 0x40 ? (size_t)tt_pe_rd32(mb + 0x3C) + 24u : 0;
+    uint64_t r, c;
+    if (oh > 24u && oh < size && size - oh >= 88u && tt_pe_stack_sizes(mb + oh, &r, &c)) { tt_program_stack_reserve = (size_t)r; tt_program_stack_commit = (size_t)c; }
+    if (tt_program_stack_reserve < 0x100000u) rsv = 0x100000u;
+    if (!tt_stack_sizes(&rsv, &com, 0x3000u) || win_stack_alloc(&lo, rsv, com, 0, true)) {   /* no room for that much: the usual size */
         rsv = 0x100000u; com = 0x3000u;
         if (win_stack_alloc(&lo, rsv, com, 0, true)) { tt_log("no memory for the main thread of %s\n", exe_path); _exit(2); }
     }

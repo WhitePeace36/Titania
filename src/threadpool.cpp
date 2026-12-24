@@ -13,9 +13,9 @@
 #include "nt_due.h"
 #include "nt_io.h"
 #include "util/io_threads.h"
-#include "util/pe_view.h"
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/stack_sizes.h"
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
@@ -555,7 +555,7 @@ void start_workers(tp_pool *p, int n)
 {
     keep_last_error kle;
     pthread_mutex_lock(&p->lock);
-    SIZE_T stack = p->stack_reserve > p->stack_commit ? p->stack_reserve : p->stack_commit;
+    const SIZE_T reserve = p->stack_reserve, commit = p->stack_commit;   /* (0, the default pool: as the program was loaded) */
     pthread_mutex_unlock(&p->lock);
     typedef DWORD (WINAPI *start_fn)(void *);
     start_fn entry = (start_fn)tt_ntdll_tpp_worker_thread();
@@ -563,7 +563,7 @@ void start_workers(tp_pool *p, int n)
         /* (not CreateThread, which calls ntdll!NtCreateThreadEx and with it a program's hook: a completion in a no-suspend
          * region comes here. On Windows the kernel starts these threads, no hook sees them) */
         DWORD err;
-        HANDLE h = tt_thread_create_internal(stack, entry ? entry : worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
+        HANDLE h = tt_thread_create_ex(commit, reserve, 0, entry ? entry : worker_main, p, reserve ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
         if (h) tt_handle_close(h);
         else {
             int left = n - i;
@@ -2086,24 +2086,11 @@ static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION f
 static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
 {
     if (reserved) { raise_invalid_parameter(); tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* TpAllocPool raises */
+    SIZE_T reserve = 0, commit = 0;
+    if (tt_program_stack_now(&reserve, &commit)) { tt_set_last_error(193); return nullptr; }   /* ERROR_BAD_EXE_FORMAT */
     tp_pool *p = new (std::nothrow) tp_pool();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {   /* a new pool's workers get the program's stack sizes, as threads do */
-        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
-        uint32_t pe = tt_pe_rd32(mb + 0x3C);
-        size_t oh_off = 0;
-        if (pe && !__builtin_add_overflow((size_t)pe, (size_t)24u, &oh_off) && oh_off < tt_main_module->size) {
-            const uint8_t *oh = mb + oh_off;
-            size_t rem = tt_main_module->size - oh_off;
-            if (rem >= 88u && tt_pe_rd16(oh) == 0x20Bu) {
-                p->stack_reserve = (SIZE_T)tt_pe_rd64(oh + 72);
-                p->stack_commit = (SIZE_T)tt_pe_rd64(oh + 80);
-            } else if (rem >= 80u && tt_pe_rd16(oh) == 0x10Bu) {
-                p->stack_reserve = tt_pe_rd32(oh + 72);
-                p->stack_commit = tt_pe_rd32(oh + 76);
-            }
-        }
-    }
+    p->stack_reserve = reserve; p->stack_commit = commit;   /* a new pool's workers get the program's stack sizes, as threads do */
     pthread_mutex_lock(&pools_lock);
     if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
     if (!live_pools) { pthread_mutex_unlock(&pools_lock); delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -2354,7 +2341,7 @@ static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
     if (!out || reserved || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
     *out = tt_CreateThreadpool(reserved);
-    return *out ? 0 : STATUS_NO_MEMORY;
+    return *out ? 0 : tt_get_last_error() == 193 /* ERROR_BAD_EXE_FORMAT */ ? (NTSTATUS)0xC000007B : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {

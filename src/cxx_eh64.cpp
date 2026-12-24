@@ -24,6 +24,7 @@
 #include "titania.h"
 #include "com.h"
 #include "module_lookup.h"
+#include "util/same_stack.h"
 #include <sys/mman.h>
 
 namespace {
@@ -264,7 +265,7 @@ void drop_entry(int i)
     cdepth--;
 }
 /* a catch block begins in orig_frame for the try block [start, end] with the object obj: entries of frames that
- * are gone are dead. obj itself now belongs to the new catch: a dead entry's copy of it is not destroyed, and
+ * are gone are dead (on this stack: another one's may be suspended in its catch). obj itself now belongs to the new catch: a dead entry's copy of it is not destroyed, and
  * a live (outer) catch that rethrew it no longer counts as rethrowing, since the rethrow was caught again
  * (bug: "throw;" in a function called from a catch block, caught there, leaked the object; the usual
  * exception-to-error mapper `try { throw; } catch (E &) {...}`) */
@@ -274,11 +275,21 @@ void retire_dead(ULONG64 orig_frame, int start_level, ULONG_PTR obj)
         catch_entry &e = cstack[i];
         bool nested_in_it = e.orig_frame == orig_frame && start_level > e.end_level && start_level <= e.catch_level;
         bool mine = obj && e.rec.ExceptionInformation[1] == obj;
-        if (e.orig_frame < orig_frame || (e.orig_frame == orig_frame && !nested_in_it)) {
+        if (e.orig_frame < orig_frame ? tt_same_stack(orig_frame, e.orig_frame) : e.orig_frame == orig_frame && !nested_in_it) {
             if (mine) e.rethrown = true;
             drop_entry(i);
         } else if (mine) e.rethrown = false;
     }
+}
+/* the catch block of that try block in orig_frame completed: it and the entries above it on this stack (inner catches left by
+ * exceptions) are done. Not found by its place: a stack switched to by hand may have entered or ended catches since */
+void catch_done(ULONG64 orig_frame, int start_level)
+{
+    int mine = cdepth - 1;
+    while (mine >= 0 && (cstack[mine].orig_frame != orig_frame || cstack[mine].start_level != start_level)) mine--;
+    if (mine < 0) return;
+    for (int i = cdepth - 1; i > mine; i--) if (cstack[i].orig_frame == ~0ull || tt_same_stack(orig_frame, cstack[i].orig_frame)) drop_entry(i);
+    drop_entry(mine);
 }
 catch_entry *active_for(ULONG64 frame)
 {
@@ -366,12 +377,10 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     if (ctx) e.ctx = *ctx; else memset(&e.ctx, 0, sizeof e.ctx);
     e.orig_frame = frame; e.start_level = start; e.end_level = end; e.catch_level = catch_level;
     e.rethrown = false; e.fh4 = fh4;
-    int mine = cdepth - 1;
     set_current();
     eh_tls.processing_throw--;
     void *ret = tt_cxx_call_funclet((void *)rec->ExceptionInformation[5], frame, 0x100, tt_eh_low());
-    /* the catch completed: entries above ours (inner catches left by exceptions) and ours are done */
-    while (cdepth > mine) drop_entry(cdepth - 1);
+    catch_done(frame, start);
     set_current();
     if (fh4) {
         ULONG_PTR r0 = rec->ExceptionInformation[8], r1 = rec->ExceptionInformation[4];
@@ -570,14 +579,14 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         if (count) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
     }
-    if (!d->tryblock_count) {
-        if (orig_frame == frame && rec->ExceptionCode == CXX_EXCEPTION && d->magic >= MAGIC_VC8 && (d->flags & FUNC_DESCR_NOEXCEPT)) terminate_now();
-        return ExceptionContinueSearch;
+    if (d->tryblock_count) {
+        resolve_rethrow(rec);
+        call_se_translator(rec, ctx, frame);
+        const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
+        find_catch3(rec, ctx, frame, dc, d, d_guest, info, orig_frame, mod_sz);
     }
-    resolve_rethrow(rec);
-    call_se_translator(rec, ctx, frame);
-    const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
-    find_catch3(rec, ctx, frame, dc, d, d_guest, info, orig_frame, mod_sz);
+    /* nobody here catches it (bug, EHR-10: asked only in a function without a try block) */
+    if (orig_frame == frame && rec->ExceptionCode == CXX_EXCEPTION && d->magic >= MAGIC_VC8 && (d->flags & FUNC_DESCR_NOEXCEPT)) terminate_now();
     return ExceptionContinueSearch;
 }
 
@@ -981,8 +990,11 @@ static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fib
 {
     if (!slot) slot = (cxx_eh_fiber_state *)calloc(1, sizeof *slot);
     auto swap = [](cxx_eh_fiber_state *s) __attribute__((always_inline)) {
-        std::swap(s->cstack, cstack);
-        std::swap(s->cdepth, cdepth);
+        if (cdepth || s->cdepth) {   /* (bug, FIR-2: with a translator set every fiber that caught once kept 6 MB of addresses of its own) */
+            std::swap(s->cstack, cstack);
+            std::swap(s->cdepth, cdepth);
+            pthread_setspecific(cstack_key, cstack);
+        }
         std::swap(s->eh_tls, eh_tls);
         std::swap(s->tmark, tmark);
         for (unsigned i = std::max(umark_n, s->umark_n); i--;) std::swap(s->umarks[i], umarks[i]);
@@ -991,7 +1003,6 @@ static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fib
     };
     if (slot) { swap(slot); slot->used = used; }
     else { cxx_eh_fiber_state lost = {}; swap(&lost); }   /* no memory */
-    pthread_setspecific(cstack_key, cstack);
     return slot;
 }
 extern "C" void *tt_cxx_eh_fiber_swap(void *to)   /* as tt_seh_fiber_swap (seh.cpp) */

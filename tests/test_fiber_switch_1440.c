@@ -164,7 +164,7 @@ static void test_speed(void)
     raise_mark(raise_inner);
     CHECK(handled == 5 && !order_bad, "%d %d", handled, order_bad);
 
-#ifdef __x86_64__   /* each fiber its own exception translator (x86: the thread has one) and catch blocks */
+#ifdef __x86_64__   /* each fiber its own exception translator and catch blocks (x86, whose msvcrt lacks these helpers: tests/cxxeh64.cpp, stacks) */
     HMODULE crt = LoadLibraryA("msvcrt.dll");
     translator = (set_translator)(void *)GetProcAddress(crt, "?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z");
     hold = (BOOL (__cdecl *)(EXCEPTION_POINTERS *, void **))(void *)GetProcAddress(crt, "__CxxRegisterExceptionObject");

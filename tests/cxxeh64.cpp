@@ -9,7 +9,9 @@
  *   cxxeh64.exe noexcept  a throw leaving a noexcept function: terminate (prints CXXEH64 TERMINATE)
  *   cxxeh64.exe dtorthrow a C++ exception leaving a destructor during unwinding: terminate
  *   cxxeh64.exe sehdtorthrow     the same with an __except below the destructor's frame
- *   cxxeh64.exe nesteddtorthrow  the same after a collided unwind inside the destructor */
+ *   cxxeh64.exe nesteddtorthrow  the same after a collided unwind inside the destructor
+ *   cxxeh64.exe nxtry     a throw leaving a noexcept function that has a try block: terminate
+ *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK) */
 extern "C" {
 int __cdecl printf(const char *, ...);
 void __cdecl free(void *);
@@ -402,6 +404,152 @@ static void no_walks()
     try { EnumSystemLocalesEx(on_locale, 0, 1, nullptr); } catch (Err &) { n++; }
     CHECK(n == 5 && walks(nullptr, nullptr, 0x7E57000A) > before);
 }
+
+/* ---- catch blocks on more than one stack: fibers, and stacks a coroutine library switches itself with the TEB's bounds.
+ * What a catch block holds lives until that block ends, whatever other stacks throw, catch and finish meanwhile (EHR-3: a catch
+ * at a higher address, or one that ended, destroyed it); on a fiber "throw;" and the translator are that fiber's own (FSB-1) ---- */
+extern "C" {
+__declspec(dllimport) void *__stdcall ConvertThreadToFiber(void *);
+__declspec(dllimport) void *__stdcall CreateFiber(decltype(sizeof 0), void (__stdcall *)(void *), void *);
+__declspec(dllimport) void __stdcall SwitchToFiber(void *);
+__declspec(dllimport) void __stdcall DeleteFiber(void *);
+__declspec(dllimport) void *__stdcall VirtualAlloc(void *, decltype(sizeof 0), unsigned long, unsigned long);
+void __cdecl hand_switch(void **save, void *to);
+}
+#ifdef _WIN64
+#define TEB_AT(x64, x86) (*(void *__attribute__((address_space(256))) *)(x64))
+__asm__(".globl hand_switch\nhand_switch:\n"
+        "    pushq %rbp\n    pushq %rbx\n    pushq %rsi\n    pushq %rdi\n    pushq %r12\n    pushq %r13\n    pushq %r14\n    pushq %r15\n"
+        "    movq %rsp, (%rcx)\n    movq %rdx, %rsp\n"
+        "    popq %r15\n    popq %r14\n    popq %r13\n    popq %r12\n    popq %rdi\n    popq %rsi\n    popq %rbx\n    popq %rbp\n    retq\n");
+enum { SAVED_REGS = 8 };
+#else
+#define TEB_AT(x64, x86) (*(void *__attribute__((address_space(257))) *)(x86))
+__asm__(".globl _hand_switch\n_hand_switch:\n"
+        "    movl 4(%esp), %eax\n    movl 8(%esp), %edx\n    pushl %ebp\n    pushl %ebx\n    pushl %esi\n    pushl %edi\n"
+        "    movl %esp, (%eax)\n    movl %edx, %esp\n    popl %edi\n    popl %esi\n    popl %ebx\n    popl %ebp\n    retl\n");
+enum { SAVED_REGS = 4 };
+#endif
+struct Stack { void *sp, *base, *limit, *dealloc, *chain, *fib; };
+static Stack on_main, on[2];
+static bool by_hand;
+static int steps[2];
+static void go(Stack &from, Stack &to)
+{
+    if (!by_hand) { SwitchToFiber(to.fib); return; }
+    from.base = TEB_AT(8, 4); from.limit = TEB_AT(0x10, 8); from.dealloc = TEB_AT(0x1478, 0xE0C);
+    if (sizeof(void *) == 4) { from.chain = TEB_AT(0, 0); TEB_AT(0, 0) = to.chain; }
+    TEB_AT(8, 4) = to.base; TEB_AT(0x10, 8) = to.limit; TEB_AT(0x1478, 0xE0C) = to.dealloc;
+    hand_switch(&from.sp, to.sp);
+}
+typedef void *(__cdecl *translator_fn)(void *);
+static translator_fn translator;
+NOINLINE void hold(int k)
+{
+    try { throw Err(10 + k); } catch (Err &e) {
+        steps[k] = 1;
+        go(on[k], on_main);
+        CHECK(e.code == 10 + k);
+        if (!by_hand) {                                       /* (a stack switched by hand shares the thread's current exception) */
+            try { throw; } catch (Err &again) { CHECK(&again == &e && again.code == 10 + k); }
+            go(on[k], on_main);
+        }
+        steps[k] = 2;
+    }
+    steps[k] = 3;
+}
+static void __stdcall on_stack_of(void *p)
+{
+    int k = (int)(decltype(sizeof 0))p;
+    if (!by_hand) CHECK(!translator((void *)(decltype(sizeof 0))(0x1000 + k)));   /* a new fiber has none (recorded: sweep299) */
+    hold(k);
+    if (!by_hand) CHECK(translator(nullptr) == (void *)(decltype(sizeof 0))(0x1000 + k));
+    for (;;) go(on[k], on_main);
+}
+static void __cdecl hand_entry(void);
+static int entry_k;
+static void __cdecl hand_entry(void) { on_stack_of((void *)(decltype(sizeof 0))entry_k); }
+/* first: which one catches first (by hand: 0 has the lower address). The other one ends first or last */
+static void two_stacks(int first, int ends)
+{
+    enum { SIZE = 0x40000 };
+    static char *room;
+    int second = !first;
+    err_live = 0; steps[0] = steps[1] = 0;
+    if (by_hand && !room) room = (char *)VirtualAlloc(nullptr, 2 * SIZE, 0x3000, 4);
+    for (int k = 0; k < 2; k++) {
+        if (!by_hand) { on[k].fib = CreateFiber(0, on_stack_of, (void *)(decltype(sizeof 0))k); continue; }
+        void **sp = (void **)(room + (k + 1) * SIZE) - 16 + 1;   /* at the entry as after a call: 8 mod 16, 12 mod 16 */
+        if (sizeof(void *) == 4) sp += 2;
+        *--sp = (void *)hand_entry;
+        for (int i = 0; i < SAVED_REGS; i++) *--sp = nullptr;
+        on[k] = { sp, room + (k + 1) * SIZE, room + k * SIZE, room + k * SIZE, (void *)~(decltype(sizeof 0))0, nullptr };
+    }
+    entry_k = first; go(on_main, on[first]);
+    CHECK(err_live == 1 && steps[first] == 1);
+    entry_k = second; go(on_main, on[second]);
+    CHECK(err_live == 2 && steps[second] == 1);
+    try { throw 7; } catch (int i) { CHECK(i == 7 && err_live == 2); }
+    CHECK(err_live == 2);
+    if (!by_hand) { go(on_main, on[first]); go(on_main, on[second]); CHECK(err_live == 2); }   /* both have thrown theirs again */
+    go(on_main, on[ends]);
+    CHECK(err_live == 1 && steps[ends] == 3 && steps[!ends] == 1);
+    go(on_main, on[!ends]);
+    CHECK(err_live == 0 && steps[!ends] == 3);
+    if (!by_hand) for (int k = 0; k < 2; k++) DeleteFiber(on[k].fib);
+}
+/* What fibers that caught something once take from the address space: no more with a translator set on the thread's own fiber
+ * (FIR-2: each got a table of catch blocks of its own, x86 448 KB, x64 6 MB) */
+extern "C" __declspec(dllimport) int __stdcall GlobalMemoryStatusEx(void *);
+static unsigned long long room_left()
+{
+    struct { unsigned long size, load; unsigned long long n[7]; } m = { sizeof m, 0, {} };
+    CHECK(GlobalMemoryStatusEx(&m));
+    return m.n[5];                                            /* ullAvailVirtual */
+}
+static void __stdcall catch_once(void *) { int v = 0; try { thrower(1); } catch (int i) { v = i; } CHECK(v == 42); for (;;) SwitchToFiber(on_main.fib); }
+static unsigned long long taken_by_fibers()
+{
+    void *f[100];
+    unsigned long long before = room_left(), after;
+    for (void *&p : f) { p = CreateFiber(0, catch_once, nullptr); CHECK(p); if (p) SwitchToFiber(p); }
+    after = room_left();
+    for (void *p : f) if (p) DeleteFiber(p);
+    return before - after;
+}
+static void stacks()
+{
+    translator = (translator_fn)GetProcAddress(GetModuleHandleA("msvcrt"), sizeof(void *) == 8 ? "?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z"
+                                                                                             : "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z");
+    on_main.fib = ConvertThreadToFiber(nullptr);
+    CHECK(translator && on_main.fib);
+    if (!translator || !on_main.fib) return;
+    for (int i = 0; i < 4; i++) {
+        translator((void *)0x2222);
+        two_stacks(i & 1, i >> 1);
+        CHECK(translator(nullptr) == (void *)0x2222);
+    }
+    by_hand = true;
+    for (int i = 0; i < 4; i++) two_stacks(i & 1, i >> 1);
+    /* a fiber deleted inside its catch block leaves nothing on this one */
+    by_hand = false;
+    on[0].fib = CreateFiber(0, on_stack_of, nullptr);
+    go(on_main, on[0]);
+    DeleteFiber(on[0].fib);
+    int v = 0;
+    try { try { throw 3; } catch (int) { throw; } } catch (int i) { v = i; }
+    CHECK(v == 3);
+    taken_by_fibers();
+    unsigned long long without = taken_by_fibers();
+    translator((void *)0x2222);
+    unsigned long long with = taken_by_fibers();
+    CHECK(translator(nullptr) == (void *)0x2222);
+    if (without < 100 * 0x100000 || with > without + 0x400000) printf("100 fibers: %llu KB, with a translator %llu KB\n", without >> 10, with >> 10);
+    CHECK(without >= 100 * 0x100000 && with <= without + 0x400000);
+}
+
+/* noexcept holds when the function has a try block that does not catch it (EHR-10) */
+NOINLINE void nx_try() noexcept { Local l; try { thrower(6); } catch (int) { printf("FAIL: a double caught as int\n"); } }
 int main()
 {
     const char *cmd = GetCommandLineA();
@@ -409,6 +557,16 @@ int main()
         set_terminate(on_terminate);
         try { nx_leak(); } catch (int) { printf("FAIL: caught past noexcept\n"); }
         return 1;
+    }
+    if (strstr(cmd, " nxtry")) {
+        set_terminate(on_terminate);
+        try { nx_try(); } catch (double) { printf("FAIL: caught past noexcept\n"); }
+        return 1;
+    }
+    if (strstr(cmd, " stacks")) {
+        stacks();
+        if (!fails) printf("CXXEH64 STACKS OK\n");
+        return fails != 0;
     }
     if (strstr(cmd, " sehdtorthrow")) {
         set_terminate(on_terminate);

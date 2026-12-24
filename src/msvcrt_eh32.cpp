@@ -28,6 +28,7 @@
 #ifndef __x86_64__
 #include "titania.h"
 #include "com.h"
+#include "util/same_stack.h"
 #include <sys/mman.h>
 
 #define EH_NONCONTINUABLE 0x01
@@ -363,7 +364,7 @@ static void drop_entry(int i)
     if (!e.rethrown && !object_shared(-1, e.rec.ExceptionInformation[1])) destroy_object(&e.rec);
 }
 /* a catch block begins in frame for the try block starting at start_level with the object obj: entries of
- * frames that are gone are dead. obj now belongs to the new catch: a dead entry's copy of it is not destroyed,
+ * frames that are gone are dead (on this stack: another one's may be suspended in its catch). obj now belongs to the new catch: a dead entry's copy of it is not destroyed,
  * and a live (outer) catch that rethrew it owns it again, since the rethrow was caught again (bug: "throw;" in
  * a function called from a catch block and caught there leaked the object) */
 static void retire_dead(uintptr_t frame, int start_level, ULONG_PTR obj)
@@ -372,11 +373,20 @@ static void retire_dead(uintptr_t frame, int start_level, ULONG_PTR obj)
         catch_entry &e = cstack[i];
         bool nested_in_it = e.frame == frame && start_level > e.end_level && start_level <= e.catch_level;
         bool mine = obj && e.rec.ExceptionInformation[1] == obj;
-        if (e.frame < frame || (e.frame == frame && !nested_in_it)) {
+        if (e.frame < frame ? tt_same_stack(frame, e.frame) : e.frame == frame && !nested_in_it) {
             if (mine) e.rethrown = true;
             drop_entry(i);
         } else if (mine) e.rethrown = false;
     }
+}
+/* see src/cxx_eh64.cpp */
+static void catch_done(uintptr_t frame, int start_level)
+{
+    int mine = cdepth - 1;
+    while (mine >= 0 && (cstack[mine].frame != frame || cstack[mine].start_level != start_level)) mine--;
+    if (mine < 0) return;
+    for (int i = cdepth - 1; i > mine; i--) if (tt_same_stack(frame, cstack[i].frame)) drop_entry(i);
+    drop_entry(mine);
 }
 static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last)
 {
@@ -454,7 +464,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
          * the __finally of Windows' CallCatchBlock (bug: the entries stayed, and the next catch destroyed the
          * objects on dead stack). A catch further out of this frame keeps them: RtlUnwind never calls the
          * target frame's handler. */
-        for (int i = cdepth - 1; i >= 0; i--) if (cstack[i].frame <= (uintptr_t)f) drop_entry(i);
+        for (int i = cdepth - 1; i >= 0; i--) if (cstack[i].frame <= (uintptr_t)f && tt_same_stack((uintptr_t)f, cstack[i].frame)) drop_entry(i);
         if (d->unwind_count) unwind_marked(f, d, -1);
         return ExceptionContinueSearch;
     }
@@ -512,11 +522,9 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             catch_entry &e = cstack[cdepth++];
             e.rec = *rec; e.ctx = ctx; e.frame = (uintptr_t)f; e.d = d; e.rethrown = false; e.saved_esp = saved_esp;
             e.start_level = tb->start_level; e.end_level = tb->end_level; e.catch_level = tb->catch_level;
-            int mine = cdepth - 1;
             void *addr = (void *)(uintptr_t)call_ebp_func(cb->handler, &f->ebp);
             ((void **)f)[-1] = saved_esp;
-            /* the catch completed: entries above ours (inner catches left by exceptions) and ours are done */
-            while (cdepth > mine) drop_entry(cdepth - 1);
+            catch_done((uintptr_t)f, tb->start_level);
             continue_after_catch(f, addr);
         }
     }
@@ -558,6 +566,49 @@ static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ep, const type_info
         else memmove(copy, get_this_pointer(&t->offsets, obj), t->size);
     }
     return 1;   /* EXCEPTION_EXECUTE_HANDLER */
+}
+/* all of this belongs to the fiber (recorded for the translator: sweep299; bug, FSB-1 and EHR-3: it was the thread's, and a catch
+ * on another fiber destroyed the object of the catch block this one had been switched away in). As src/cxx_eh64.cpp */
+struct cxx_eh_fiber_state {
+    bool used;   /* false: no catch block, unwind or translator of the fiber's in progress or set; cstack may be there, empty */
+    catch_entry *cstack;
+    int cdepth;
+    CrtEhTls32 eh_tls;
+    uintptr_t tmark_lo, tmark_hi;
+    unwind_mark *umark;
+};
+static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fiber_state *slot, bool used)
+{
+    cxx_eh_fiber_state lost = {};   /* no memory */
+    cxx_eh_fiber_state *s = slot ? slot : (slot = (cxx_eh_fiber_state *)calloc(1, sizeof *slot)) ? slot : &lost;
+    if (cdepth || s->cdepth) {   /* (bug, FIR-2: with a translator set every fiber that caught once kept 448 KB of its own) */
+        std::swap(s->cstack, cstack);
+        std::swap(s->cdepth, cdepth);
+        pthread_setspecific(cstack_key, cstack);
+    }
+    std::swap(s->eh_tls, eh_tls);
+    std::swap(s->tmark_lo, tmark_lo);
+    std::swap(s->tmark_hi, tmark_hi);
+    std::swap(s->umark, umark);
+    s->used = used;
+    return slot;
+}
+extern "C" void *tt_cxx_eh_fiber_swap(void *to)
+{
+    auto *slot = (cxx_eh_fiber_state *)to;
+    /* (cur_rec and cur_ctx are written anew at each question) */
+    const bool used = cdepth || umark || tmark_hi || eh_tls.processing_throw || eh_tls.se_translator;
+    if (__builtin_expect(used || (slot && slot->used), 0)) slot = cxx_eh_swap_used(slot, used);
+    return slot;
+}
+extern "C" void tt_cxx_eh_fiber_free(void *raw)
+{
+    auto *s = (cxx_eh_fiber_state *)raw;
+    if (s->cstack) {
+        tt_vm_unhide_range(s->cstack, MAX_CATCH * sizeof(catch_entry));
+        munmap(s->cstack, MAX_CATCH * sizeof(catch_entry));
+    }
+    free(s);
 }
 static CDECL unsigned tt___CxxQueryExceptionSize(void) { return sizeof(EXCEPTION_RECORD) + sizeof(void *); }
 /* exceptions thrown and not yet caught: true while destructors run during unwinding (bug: always FALSE) */

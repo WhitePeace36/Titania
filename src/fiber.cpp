@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "nt_hook_call.h"
+#include "util/stack_sizes.h"
 #include <sys/mman.h>
 #include <unordered_set>
 #include <vector>
@@ -40,8 +41,8 @@ struct tt_fiber {
     void *rsp;                    /* saved stack pointer while not running */
     void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
     void *seh_state;              /* per-fiber SEH TLS (dstack/veh_calls/top_filter) while not running */
+    void *cxx_eh_state;           /* per-fiber C++ EH TLS while not running (cxx_eh64.cpp, msvcrt_eh32.cpp) */
 #ifdef __x86_64__
-    void *cxx_eh_state;           /* x64: per-fiber C++ EH TLS while not running (cxx_eh64.cpp) */
     void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
     tt_ntb_host_frame *ntb_host_rec; /* x64: its tt_ntb_host_rec while not running */
 #endif
@@ -348,10 +349,8 @@ extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp, void *save_fx, c
 extern "C" void tt_fiber_trampoline(void);
 extern "C" void *tt_seh_fiber_swap(void *to);
 extern "C" void tt_seh_fiber_free(void *state);
-#ifdef __x86_64__
 extern "C" void *tt_cxx_eh_fiber_swap(void *to);
 extern "C" void tt_cxx_eh_fiber_free(void *state);
-#endif
 extern void **tt_fls_swap(void **values);
 extern void tt_fls_destroy(void **values);
 extern void *tt_actctx_fiber_new(void), *tt_actctx_fiber_promote(void), *tt_actctx_fiber_switch(void *to);   /* actctx.cpp */
@@ -434,6 +433,8 @@ __asm__(
     "    fxrstor (%ebx)\n"
     "    jmp 3f\n"
     "2:\n"
+    "    testl %ecx, %ecx\n"           /* neither fiber has FIBER_FLAG_FLOAT_SWITCH: the two words are the thread's */
+    "    jz 3f\n"                      /* (recorded: q1440.back.SwitchToFiber.*, x86; bug: each fiber had its own, as on x64) */
     "    ldmxcsr (%esp)\n"
     "    fldcw 4(%esp)\n"
     "3:\n"
@@ -570,9 +571,13 @@ static WINAPI BOOL tt_IsThreadAFiber(void)
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
-    size_t size = reserve > commit ? reserve : commit;
-    if (size < (256u << 10)) size = 1u << 20;              /* the usual 1 MiB image default */
-    if (size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    /* (bug, EHR-1: the commit size was taken for the reserve, and the program's own reserve was never looked at) */
+    size_t size = reserve, first = commit;
+    if (tt_program_stack_now(&size, &first)) { tt_set_last_error(193); return NULL; }   /* ERROR_BAD_EXE_FORMAT */
+    /* shortcut: below 256 KB it is 1 MB, not the size asked for (EHR-2), until a fiber's stack has the room for the host's code that a
+     * thread's has (stack_room.h): D3D11CreateDevice needs more than 64 KB and the overflow was the program's */
+    if (size < (256u << 10)) size = 1u << 20;
+    if (!tt_stack_sizes(&size, &first, 0x1000) || size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the guard on top of what the program asked for */
     uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -623,10 +628,12 @@ static WINAPI void tt_SwitchToFiber(void *target)
 #ifndef __x86_64__   /* each fiber has its own SEH chain */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
     TEB_FIELD(void *, TEB_ExceptionList) = to->seh;
-#else                /* and its own C++ EH TLS */
+#else
     tt_fiber_reclaim_parked(t);       /* before swapping tt_ntb_host_rec so held/reclaim sees from's live frames */
-    from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);
+#endif
+    from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);   /* and its own C++ EH TLS */
     to->cxx_eh_state = NULL;
+#ifdef __x86_64__
     from->ntb_frame = tt_ntb_frame;   /* its tt_ntb_bridge records are on its own stack */
     tt_ntb_frame = to->ntb_frame;
     to->ntb_frame = NULL;
@@ -774,9 +781,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         pthread_mutex_unlock(&conv_fiber_lock);
     }
     if (f->seh_state) tt_seh_fiber_free(f->seh_state);
-#ifdef __x86_64__
     if (f->cxx_eh_state) tt_cxx_eh_fiber_free(f->cxx_eh_state);
-#endif
     if (f->actctx) tt_actctx_fiber_free(f->actctx);
     /* SetThreadContexts pending on its stack (process.cpp) */
     if (unmap_size) tt_pe_stack_gone(unmap_addr, (uint8_t *)unmap_addr + unmap_size);
