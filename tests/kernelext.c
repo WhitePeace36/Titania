@@ -7321,10 +7321,12 @@ int main(int argc, char **argv)
     }
 
 
-    /* VerSetConditionMask / VerifyVersionInfo against Windows 10.0.19045 */
+    /* VerSetConditionMask / VerifyVersionInfo against Windows 10.0; windows10_manifest.rc names Windows 10, so the program is told the
+     * real version */
     {
         OSVERSIONINFOEXW v = { sizeof v };
         ULONGLONG m = 0;
+        CHECK(GetVersionExW((OSVERSIONINFOW *)&v) && v.dwMajorVersion == 10 && v.dwMinorVersion == 0 && v.dwBuildNumber == 26100);
         CHECK(VerSetConditionMask(0, 0, VER_EQUAL) == 0);
         m = VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL);
         CHECK(m == ((ULONGLONG)VER_GREATER_EQUAL << 3 | 1ull << 63));   /* Win10+: bit 63 marks a set mask */

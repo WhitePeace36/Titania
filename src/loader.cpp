@@ -3677,7 +3677,7 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         items.push_back({ nullptr, 14 /* RT_GROUP_ICON */, 100, std::move(grp) });
     }
     std::string dll = std::string(dll_stem) + (lname_has_ext(dll_stem) ? "" : ".dll");
-    std::vector<uint8_t> ver = tt_version_synth(dll.c_str());
+    std::vector<uint8_t> ver = tt_version_synth(is_comctl32_v6_lname(lname) ? "comctl32_v6.dll" : dll.c_str());
     if (!ver.empty()) items.push_back({ nullptr, 16 /* RT_VERSION */, 1, std::move(ver) });
     if (items.empty()) return {};
 
@@ -5440,11 +5440,13 @@ static void builtin_load_deps(tt_module *m, const char *lname)
     tt_module **deps = (tt_module **)calloc((size_t)n, sizeof *deps);
     if (!deps) return;
     std::vector<tt_module *> made;
+    bool came = false;   /* one was made, or loaded again from 0 */
     for (int i = 0; i < n; i++) {
         char dl[64];
         base_name_lower(names[i], dl, sizeof dl, true);
         tt_module *t = find_live_module_by_name_locked(names[i]);
         if (!t || module_dying(t)) t = builtin_by_lname(dl);
+        came |= !t || t->refcount <= 0;
         if (t && t->builtin) builtin_ref(t, true);
         else if (t) { module_ref(t); ldr_sync_refs(t); }
         else {
@@ -5465,7 +5467,7 @@ static void builtin_load_deps(tt_module *m, const char *lname)
         if (tt_module *u32 = builtin_by_lname("user32"))
             if (void *fn = tt_get_proc_address(u32, "WaitForInputIdle", 0)) __atomic_store_n(&sh_wfii_resolved, fn, __ATOMIC_RELEASE);
     }
-    if (made.empty()) return;
+    if (!came) return;
     list_unlink(&m->ldr->InInitializationOrderLinks);   /* what a DLL needs is initialised before it */
     list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
 }
@@ -9755,7 +9757,8 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
-    { extern void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor); tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion); }
+    extern void tt_actctx_apply_exe_os_version(WORD os_major, WORD os_minor, WORD sub_major, WORD sub_minor);
+    tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion);
     { extern void tt_console_init_peb(void); tt_console_init_peb(); }
     return m;
 }

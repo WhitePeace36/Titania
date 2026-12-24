@@ -306,12 +306,18 @@ static CDECL int tt__initialize_wide_environment(void) { env_init(true); return 
 static CDECL char **tt__get_initial_narrow_environment(void) { env_init(false); return crt_initenv; }
 static CDECL WCHAR **tt__get_initial_wide_environment(void) { env_init(true); return crt_winitenv; }
 int tt_crt::mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
-/* the program's path (GetModuleFileName of the exe) and the Windows version Titania reports
- * (kernel32's GetVersionEx: 10.0.19045): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
+/* the program's path (GetModuleFileName of the exe) and the Windows version the program is told
+ * (as kernel32's GetVersionEx: tt_crt_told_version): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
  * _winminor, _osver, _osplatform and their i386 __p__ accessors */
 extern "C" void tt_crt_invalid_parameter(void);
 static char *crt_pgmptr; static WCHAR *crt_wpgmptr;
 static unsigned crt_winmajor = TT_WIN_MAJOR, crt_winminor = TT_WIN_MINOR, crt_winver = TT_WIN_MAJOR << 8 | TT_WIN_MINOR, crt_osver = TT_WIN_BUILD, crt_osplatform = 2;
+void tt_crt_told_version(unsigned major, unsigned minor, unsigned build)   /* as GetVersionEx (recorded: crtext.c:1149) */
+{
+    extern unsigned crtdll_basemajor, crtdll_baseminor;   /* crt_legacy.cpp: crtdll's halves of _osver */
+    crt_winmajor = major; crt_winminor = minor; crt_winver = major << 8 | minor; crt_osver = build;
+    crtdll_basemajor = build >> 8; crtdll_baseminor = build & 0xFF;
+}
 static void build_pgmptr(void)
 {
     if (__atomic_load_n(&crt_wpgmptr, __ATOMIC_ACQUIRE)) return;

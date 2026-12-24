@@ -10552,3 +10552,12 @@ src/loader.cpp                 ^test_name_calls_1440 (cost|names)\b
 src/file_path.cpp              ^test_name_calls_1440\b
 tests/utf16_unix.cpp           ^utf16\b
 tests/test_name_calls_1440.c   ^test_name_calls_1440\b
+# test_told_version_1440: the Windows version told to a program, by its manifest and PE header
+src/actctx.cpp                    ^(test_told_version_1440|test_p7m_realworld_matrix_1440)\b
+src/kernel32_sysinfo.cpp          ^(test_told_version_1440|test_p7m_realworld_matrix_1440|presentation version|wave_906|wave_1372_peb_ac_toctou_backlog|wave_1374b_nt_k32_sec_dbg)\b
+src/msvcrt.cpp                    ^test_told_version_1440\b
+src/crt_legacy.cpp                ^(test_told_version_1440|p3_legacy_crt_461)\b
+src/util/told_version.h           ^test_told_version_1440\b
+src/version.cpp                   ^(test_told_version_1440|user32 resources|presentation leak|redist dotnet48 (programs|missing))\b
+tests/test_told_version_1440.c    ^test_told_version_1440\b
+tests/windows10_manifest.rc       ^(test_told_version_1440|kernelext|wave_906)\b

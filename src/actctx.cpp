@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "util/wow64_mirror.h"
 #include "fingerprint.h"
+#include "util/told_version.h"
 #include "util/guid.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
@@ -443,6 +444,14 @@ static size_t process_manifest_len;
 static pthread_once_t process_manifest_once = PTHREAD_ONCE_INIT;
 static actctx *process_default_ctx;  /* atomic: set once by ACTCTX_FLAG_SET_PROCESS_DEFAULT */
 static xmlDocPtr parse_manifest(char *m, size_t *len);
+static std::string child_ci(const std::string &dir, const std::string &name);
+/* <exe>.manifest beside the program, in any case; "": none */
+static std::string external_manifest(void)
+{
+    const std::string exe = tt_main_module->unix_path;
+    const size_t slash = exe.rfind('/');
+    return child_ci(slash == std::string::npos ? "." : exe.substr(0, slash), exe.substr(slash + 1) + ".manifest");
+}
 static void load_process_manifest(void)
 {
     typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
@@ -450,7 +459,7 @@ static void load_process_manifest(void)
     size_t n = 0;
     char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
     if (!m && tt_main_module && tt_main_module->unix_path) {
-        std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
+        std::string mpath = external_manifest();
         struct stat st = {};
         int fd = open_reg_ro_nb(mpath.c_str(), &st);
         if (fd >= 0) {
@@ -1898,13 +1907,11 @@ static const sxs_set &process_sxs()
         const char *xml = default_manifest(&len);
         std::string mwin;
         if (xml && tt_main_module && tt_main_module->unix_path) {
-            std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
-            struct stat st;
             size_t mlen = 0;
             char *emb = module_manifest((HMODULE)tt_main_module->base, (LPCWSTR)(uintptr_t)1, &mlen);
-            bool ext = !emb && !stat(mpath.c_str(), &st);
+            const std::string ext = emb ? "" : external_manifest();
             free(emb);
-            mwin = unix_to_win_str(ext ? mpath : tt_main_module->unix_path);
+            mwin = unix_to_win_str(ext.empty() ? tt_main_module->unix_path : ext);
         }
         resolve_set(process_set, xml, len, tt_main_module ? dir_of(tt_main_module->unix_path) : "", mwin);
         process_set.generation = sxs_generation;
@@ -2458,22 +2465,22 @@ static bool parse_maxver_id(const std::string &s, uint64_t *out)
     return true;
 }
 
-static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t len, bool *has_compat = nullptr)
+/* an element of <compatibility> has its namespace: one in asm.v1 does not count (recorded: run21 q1440.manifest) */
+static bool compat_ns(const xmlNode *n) { return !n->ns || ns_is(n, "urn:schemas-microsoft-com:compatibility.v1"); }
+/* unread: it is not well-formed */
+static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t len, bool *unread = nullptr)
 {
     std::vector<COMPAT_ELEM_> out;
-    if (has_compat) *has_compat = false;
     if (!xml || !len || len > INT32_MAX) return out;
     xmlDocPtr d = xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
-    if (!d) return out;
+    if (!d) { if (unread) *unread = xml[0] != 0; return out; }   /* (a zero: an empty resource) */
     xmlNode *root = xmlDocGetRootElement(d);
     for (xmlNode *c = root ? root->children : nullptr; c && out.size() < 4096; c = c->next) {
-        if (c->type != XML_ELEMENT_NODE || strcmp((const char *)c->name, "compatibility")) continue;
-        if (c->ns && c->ns->href && strcmp((const char *)c->ns->href, "urn:schemas-microsoft-com:compatibility.v1")) continue;
-        if (has_compat) *has_compat = true;
+        if (c->type != XML_ELEMENT_NODE || strcmp((const char *)c->name, "compatibility") || !compat_ns(c)) continue;
         for (xmlNode *app = c->children; app && out.size() < 4096; app = app->next) {
-            if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application")) continue;
+            if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application") || !compat_ns(app)) continue;
             for (xmlNode *e = app->children; e && out.size() < 4096; e = e->next) {
-                if (e->type != XML_ELEMENT_NODE) continue;
+                if (e->type != XML_ELEMENT_NODE || !compat_ns(e)) continue;
                 if (!strcmp((const char *)e->name, "supportedOS")) {
                     GUID g = {};
                     if (guid_of(attr(e, "Id"), &g)) {
@@ -2498,45 +2505,37 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
     return out;
 }
 
-/* Win11 PEB OS version from main EXE's <compatibility> manifest & PE Major/MinorOperatingSystemVersion.
- * Applied only when the EXE ships a <compatibility> section so manifest-less builds keep native Win11 version. */
-void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
+tt_version3 tt_told_version;
+/* The version the program is told (recorded: q1440vers, run21): the highest one its manifest names, older ones and unknown ones
+ * are 6.2.9200; without any name the higher of the PE header's OS and subsystem version counts the same way. Subsystem 10.0 is
+ * 10.0 whatever the manifest names. The PEB keeps the real version.
+ * Windows does not start a program whose manifest is not well-formed; Titania does, and tells it the real one. */
+void tt_actctx_apply_exe_os_version(WORD os_major, WORD os_minor, WORD sub_major, WORD sub_minor)
 {
     if (!tt_peb) return;
     /* the program's context is complete before its first code, as on Windows; not on its stack, at the first GetModuleHandle */
     with_sxs_sets(nullptr, true, [](const sxs_set *, const sxs_set *) { return true; });
     size_t len = 0;
     const char *xml = default_manifest(&len);
-    if (!xml || !len) return;
-    bool has_compat = false;
-    std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(xml, len, &has_compat);
-    if (!has_compat) return;
     static const GUID g_win81 = { 0x1f676c76u, 0x80e1, 0x4239, { 0x95, 0xbb, 0x83, 0xd0, 0xf6, 0xd0, 0xda, 0x78 } };
     static const GUID g_win10 = { 0x8e0f7a12u, 0xbfb3, 0x4fe8, { 0xb9, 0xa5, 0x48, 0xfd, 0x50, 0xa1, 0x5a, 0x9a } };
-    bool any_os = false, has_81 = false, has_10 = false;
-    for (const auto &e : elems) {
+    bool any_os = false, has_81 = false, has_10 = false, unread = false;
+    for (const COMPAT_ELEM_ &e : manifest_compat_elems(xml, len, &unread)) {
         if (e.Type != 1) continue;
         any_os = true;
         if (!memcmp(&e.Id, &g_win10, sizeof(GUID))) has_10 = true;
         else if (!memcmp(&e.Id, &g_win81, sizeof(GUID))) has_81 = true;
     }
-    ULONG maj = 6, min = 2;
-    USHORT bld = 9200;
-    if (any_os) {
-        if (has_10) { maj = 10; min = 0; bld = *(USHORT *)(tt_peb + PEB_OSBuildNumber); }
-        else if (has_81) { maj = 6; min = 3; bld = 9600; }
-    } else {
-        if (pe_major >= 10) { maj = 10; min = 0; bld = *(USHORT *)(tt_peb + PEB_OSBuildNumber); }
-        else if (pe_major > 6 || (pe_major == 6 && pe_minor >= 3)) { maj = 6; min = 3; bld = 9600; }
+    if (!any_os) {
+        const uint32_t pe = std::max((uint32_t)os_major << 16 | os_minor, (uint32_t)sub_major << 16 | sub_minor);
+        has_10 = pe >= 10u << 16;
+        has_81 = pe >= (6u << 16 | 3);
     }
-    *(ULONG *)(tt_peb + PEB_OSMajorVersion) = maj;
-    *(ULONG *)(tt_peb + PEB_OSMinorVersion) = min;
-    *(USHORT *)(tt_peb + PEB_OSBuildNumber) = bld;
-#if !TT_64
-    tt_peb64_store_u32(PEB64_OSMajorVersion, maj);
-    tt_peb64_store_u32(PEB64_OSMinorVersion, min);
-    tt_peb64_store_u16(PEB64_OSBuildNumber, bld);
-#endif
+    if (sub_major >= 10) has_10 = true;
+    if (has_10 || (unread && !any_os)) return;
+    tt_told_version = has_81 ? tt_version3{ 6, 3, 9600 } : tt_version3{ 6, 2, 9200 };
+    extern void tt_crt_told_version(unsigned major, unsigned minor, unsigned build);   /* msvcrt.cpp */
+    tt_crt_told_version(tt_told_version.major, tt_told_version.minor, tt_told_version.build);
 }
 
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)

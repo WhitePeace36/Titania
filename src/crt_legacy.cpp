@@ -23,6 +23,10 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 
 extern "C" unsigned char tt_crt_mbctype[257];
 
+/* the halves of _baseversion_dll, which is msvcrt's _osver: tt_crt_told_version sets both */
+unsigned int crtdll_basemajor = TT_WIN_BUILD >> 8;
+unsigned int crtdll_baseminor = TT_WIN_BUILD & 0xffu;
+
 namespace {
 
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -88,8 +92,6 @@ int day_of_year(int year, int month1, int day1)
 
 /* ------------------------------------------------------------------ crtdll-specific data */
 
-unsigned int crtdll_basemajor = TT_WIN_BUILD >> 8;
-unsigned int crtdll_baseminor = TT_WIN_BUILD & 0xffu;
 unsigned int crtdll_baseversion = TT_WIN_BUILD;
 unsigned int crtdll_cpumode = 1;
 unsigned int crtdll_osmode = 1;

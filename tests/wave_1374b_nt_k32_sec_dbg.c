@@ -268,7 +268,7 @@ static void test_live_version(HMODULE ntdll)
     pRtlVerifyVersionInfo fnRtlVvi = (pRtlVerifyVersionInfo)GetProcAddress(ntdll, "RtlVerifyVersionInfo");
     NTSTATUS rv_st = fnRtlVvi ? fnRtlVvi(&wantw, types, mask) : -1;
 
-    /* RtlGetVersion keeps returning real OS (>= 10.0.26100) for wave_1372 parity */
+    /* RtlGetVersion reads the PEB; VerifyVersionInfo does not (both recorded for these lines on Windows 11 26100) */
     pRtlGetVersion fnRtlVer = (pRtlGetVersion)GetProcAddress(ntdll, "RtlGetVersion");
     OSVERSIONINFOEXW rvi;
     memset(&rvi, 0, sizeof rvi);
@@ -277,11 +277,11 @@ static void test_live_version(HMODULE ntdll)
 
     *maj = o_maj; *min = o_min; *bld = o_bld; *csd = o_csd; *plat = o_plat;
 
-    CHECK(vw_ok, "VerifyVersionInfoW did not match patched PEB 6.3.9600 SP2.1 (gle=%lu)", GetLastError());
-    CHECK(va_ok, "VerifyVersionInfoA did not match patched PEB 6.3.9600 SP2.1 (gle=%lu)", GetLastError());
+    CHECK(!vw_ok && GetLastError() == ERROR_OLD_WIN_VERSION, "VerifyVersionInfoW matched the patched PEB 6.3.9600 SP2.1 (gle=%lu)", GetLastError());
+    CHECK(!va_ok && GetLastError() == ERROR_OLD_WIN_VERSION, "VerifyVersionInfoA matched the patched PEB 6.3.9600 SP2.1 (gle=%lu)", GetLastError());
     CHECK(rv_st == 0, "RtlVerifyVersionInfo did not match patched PEB (st=%#lx)", (unsigned long)rv_st);
-    CHECK(rget_st == 0 && rvi.dwMajorVersion == 10 && rvi.dwBuildNumber >= 26100,
-          "RtlGetVersion real OS check failed (%#lx %lu.%lu.%lu)",
+    CHECK(rget_st == 0 && rvi.dwMajorVersion == 6 && rvi.dwMinorVersion == 3 && rvi.dwBuildNumber == 9600,
+          "RtlGetVersion does not read the patched PEB (%#lx %lu.%lu.%lu)",
           (unsigned long)rget_st, rvi.dwMajorVersion, rvi.dwMinorVersion, rvi.dwBuildNumber);
 
     /* Invalid pointer to VerifyVersionInfoW maps STATUS_ACCESS_VIOLATION -> ERROR_NOACCESS (998) */
