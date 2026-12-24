@@ -10407,3 +10407,16 @@ src/crt_locale.cpp             ^test_crt_answers_1440\b
 src/crt_x87.h                  ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
+src/debugapi.cpp               ^test_debug_answers_1440\b
+src/hbroker.cpp                ^test_debug_answers_1440\b
+src/instrcb.cpp                ^test_debug_answers_1440\b
+src/kernel32.cpp               ^test_debug_answers_1440\b
+src/ntdll_rtl_ext.cpp          ^test_debug_answers_1440\b
+src/ntdll_thread.cpp           ^test_debug_answers_1440\b
+src/process_suspend.cpp        ^test_debug_answers_1440\b
+src/process_thread.cpp         ^test_debug_answers_1440\b
+src/seh32.cpp                  ^test_debug_answers_1440\b
+src/spawn.cpp                  ^test_debug_answers_1440\b
+src/sync.cpp                   ^test_debug_answers_1440\b
+src/remote_thread.h            ^test_debug_answers_1440\b
+tests/test_debug_answers_1440.c ^test_debug_answers_1440\b
