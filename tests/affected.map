@@ -10412,3 +10412,4 @@ src/util/try_alloc.h           ^test_http_upload_1440\b
 src/http.cpp                   ^test_http_upload_1440\b
 src/winhttp.cpp                ^test_http_upload_1440\b
 src/wininet.cpp                ^test_http_upload_1440\b
+src/urlmon.cpp                 ^test_http_upload_1440\b

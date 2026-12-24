@@ -6468,6 +6468,7 @@ TT_GUID(IID_ICodeInstall_um, 0x79EAC9D1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA,
 TT_GUID(CLSID_HTMLDocument_um, 0x25336920, 0x03F9, 0x11CF, 0x8F, 0xD0, 0x00, 0xAA, 0x00, 0x68, 0x6F, 0x13);
 
 class NsBindSink;
+class SpillBody;
 static bool clsid_from_mime(const std::u16string &mime, GUID *out);
 
 class SimpleBinding final : public IBinding_ {
@@ -6478,8 +6479,7 @@ class SimpleBinding final : public IBinding_ {
     DWORD http_status_ = 0;
     GUID proto_clsid_ = {};
     DWORD result_ = 0;
-    bool has_cached_body_ = false;
-    std::vector<BYTE> cached_body_;
+    std::shared_ptr<SpillBody> cached_body_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<NsBindSink> active_sink_;
     std::shared_ptr<IInternetProtocol_um> proto_;
@@ -6523,9 +6523,8 @@ public:
     void enable_http_info() { __atomic_store_n(&allow_http_info_, 1, __ATOMIC_RELEASE); }
     void set_http_status(DWORD s) { __atomic_store_n(&http_status_, s, __ATOMIC_RELEASE); }
     void set_result(const GUID &clsid, DWORD res) { proto_clsid_ = clsid; result_ = res; }
-    void set_cached_body(std::vector<BYTE> &&b) { cached_body_ = std::move(b); has_cached_body_ = true; }
-    bool has_cached_body() const { return has_cached_body_; }
-    const std::vector<BYTE> &cached_body() const { return cached_body_; }
+    void set_cached_body(std::shared_ptr<SpillBody> b) { cached_body_ = std::move(b); }
+    SpillBody *cached_body() const { return cached_body_.get(); }
     void set_active_sink(NsBindSink *s);
     std::shared_ptr<NsBindSink> get_active_sink();
     void set_proto(IInternetProtocol_um *p);
@@ -6604,7 +6603,7 @@ static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const 
 static ULONG ulong_size(ULONGLONG n) { return (ULONG)std::min<ULONGLONG>(n, 0xFFFFFFFFu); }
 
 /* a read-only stream on a file, for bodies too big for memory; *size gets the file's size */
-static IStream_um *open_file_stream(const std::u16string &path, std::shared_ptr<SpillFile> spill, ULONGLONG *size)
+static IStream_um *open_file_stream(const std::u16string &path, std::shared_ptr<SpillFile> spill, ULONGLONG *size, const std::u16string &cache_name = {}, bool async_stream = false)
 {
     auto shc = api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, BOOL, IStream_um *, IStream_um **)>("shlwapi", "SHCreateStreamOnFileEx");
     IStream_um *raw = nullptr;
@@ -6613,7 +6612,7 @@ static IStream_um *open_file_stream(const std::u16string &path, std::shared_ptr<
     STATSTG_um st{};
     if (FAILED(raw->Stat(&st, 1 /* STATFLAG_NONAME */))) { raw->Release(); return nullptr; }
     *size = st.cbSize;
-    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, {}, std::move(spill));
+    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, cache_name, std::move(spill), async_stream);
     if (!stm) raw->Release();
     return stm;
 }
@@ -6674,12 +6673,12 @@ public:
         size_ += n;
         return true;
     }
-    IStream_um *make_stream()
+    /* what is here so far; append goes on afterwards */
+    IStream_um *make_stream(const std::u16string &cache_name = {}, bool async_stream = false)
     {
-        if (!file_) return build_stream_from_bytes(mem_);
-        close();
+        if (!file_) return build_stream_from_bytes(mem_, cache_name, async_stream);
         ULONGLONG sz = 0;
-        IStream_um *stm = open_file_stream(file_->path, file_, &sz);
+        IStream_um *stm = open_file_stream(file_->path, file_, &sz, cache_name, async_stream);
         if (stm && sz != size_) { stm->Release(); return nullptr; }
         return stm;
     }
@@ -6821,7 +6820,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     std::u16string mime_;
     std::u16string cache_file_;
     std::u16string redirect_url_;
-    std::vector<BYTE> body_;
+    std::shared_ptr<SpillBody> body_ = std::make_shared<SpillBody>();
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     std::deque<Task> q_;
@@ -7028,7 +7027,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     void deliver_data_to(IBindStatusCallback_ *target, DWORD bscf, ULONG maxp, bool is_last, bool sent_dl_progress = false)
     {
         if (!target) return;
-        DWORD sz = (DWORD)body_.size();
+        DWORD sz = ulong_size(body_->size());
         bool prev_cb = in_callback_;
         in_callback_ = true;
         if (want_file_ && !cache_file_.empty()) {
@@ -7095,7 +7094,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
             }
             if (is_last) {
-                DWORD sz = (DWORD)body_.size();
+                DWORD sz = ulong_size(body_->size());
                 bsc_->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
             }
         }
@@ -7186,19 +7185,18 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         bool overflow = false;
         bool prev_r = in_read_;
         in_read_ = true;
-        for (int iters = 0; iters < 16384 && proto_ && !stopped_; iters++) {
+        for (int iters = 0; (is_last || iters < 16384) && proto_ && !stopped_; iters++) {   /* (after the last report nobody comes back for a rest) */
             ULONG got = 0;
             rhr = proto_->Read(chunk, sizeof chunk, &got);
             if (got > 0 && got <= sizeof(chunk)) {
-                if (body_.size() > 0x4000000u - got) { overflow = true; break; }
-                body_.insert(body_.end(), chunk, chunk + got);
+                if (!body_->append(chunk, got)) { overflow = true; break; }
             }
             if (rhr == (HRESULT)0x8000000A /* E_PENDING */ || rhr == S_FALSE || FAILED(rhr) || got == 0 || got > sizeof(chunk))
                 break;
         }
         in_read_ = prev_r;
         if (stopped_) return;
-        if (overflow) {   /* the body is delivered whole from memory: past 64 MiB the bind fails, never a truncated success */
+        if (overflow) {   /* no room on the disk either: the bind fails, never a truncated success */
             if (proto_ && !aborted_) { aborted_ = true; proto_->Abort(E_OUTOFMEMORY_, 0); }
             if (!stopped_) exec_result(E_OUTOFMEMORY_, std::u16string());
             return;
@@ -7336,7 +7334,7 @@ public:
     }
     const std::u16string &mime() const { return mime_; }
     const std::u16string &cache_file() const { return cache_file_; }
-    std::vector<BYTE> take_body() { return std::move(body_); }
+    std::shared_ptr<SpillBody> take_body() { return body_; }
     ~NsBindSink()
     {
         if (obj_) obj_->Release();
@@ -7366,14 +7364,14 @@ public:
         std::vector<BYTE> file_bytes;
         if (!async_stm && !cache_file_.empty()) {
             /* a cache file over 64 MiB (a protocol may name any file, or it grew after the read) is not streamed:
-             * the complete in-memory body_ (exec_data caps it at 64 MiB) is returned instead */
+             * the complete body_ is returned instead */
             if (read_file_to_vec(cache_file_, file_bytes)) {
                 if (out_sz) *out_sz = (DWORD)file_bytes.size();
                 return build_stream_from_bytes(file_bytes, cache_file_, false);
             }
         }
-        if (out_sz) *out_sz = (DWORD)body_.size();
-        return build_stream_from_bytes(body_, cache_file_, async_stm);
+        if (out_sz) *out_sz = ulong_size(body_->size());
+        return body_->make_stream(cache_file_, async_stm);
     }
 
     void force_stop(HRESULT hr, HRESULT stop_cb_hr)
@@ -7788,7 +7786,7 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
 
     HRESULT hr = sink->result_hr();
     std::u16string mime = sink->mime();
-    std::vector<BYTE> body = sink->take_body();
+    std::shared_ptr<SpillBody> body = sink->take_body();
     sink->Release();
     proto->Release();
 
@@ -8075,7 +8073,7 @@ public:
         if (scheme == URL_SCHEME_FILE_ || scheme == URL_SCHEME_ABOUT_ ||
             scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
             std::u16string dos, mime = u"text/html";
-            std::vector<BYTE> body;
+            auto body = std::make_shared<SpillBody>();
             const GUID &proto_clsid = (scheme == URL_SCHEME_FILE_) ? CLSID_FileProtocol_um
                 : (scheme == URL_SCHEME_ABOUT_) ? CLSID_AboutProtocol_um
                 : (scheme == URL_SCHEME_HTTPS_) ? CLSID_HttpsProtocol_um : CLSID_HttpProtocol_um;
@@ -8206,8 +8204,7 @@ public:
                     DWORD got = 0;
                     if (!iread(hUrl, chunk, sizeof chunk, &got)) { read_err = true; break; }
                     if (got == 0) break;
-                    if (got > sizeof chunk || body.size() + got > 0x4000000u) { overflow = true; break; }
-                    body.insert(body.end(), chunk, chunk + got);
+                    if (got > sizeof chunk || !body->append(chunk, got)) { overflow = true; break; }
                 }
                 iclose(hUrl); iclose(hInet);
                 if (read_err || overflow) {
@@ -8217,7 +8214,7 @@ public:
                     return err;
                 }
                 if (bsc) {
-                    bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    bsc->OnProgress(ulong_size(body->size()), ulong_size(body->size()), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
                     if (bind->is_aborted()) {
                         bind->set_result(proto_clsid, (DWORD)0x80004004);
                         bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
@@ -8234,7 +8231,8 @@ public:
                     u2->Release();
                 }
                 dos = file_uri_to_dos_path(host, path);
-                if (!read_file_to_vec(dos, body)) {
+                std::vector<BYTE> bytes;
+                if (!read_file_to_vec(dos, bytes) || !body->append(bytes.data(), (DWORD)bytes.size())) {
                     if (bsc) {
                         bsc->OnStartBinding(0xff, bind);
                         bind->set_result(proto_clsid, (DWORD)INET_E_RESOURCE_NOT_FOUND_);
@@ -8255,7 +8253,7 @@ public:
                 }
                 WCHAR *found_mime = nullptr;
                 if (SUCCEEDED(tt_FindMimeFromData(nullptr, (const WCHAR *)url_str.c_str(),
-                                                  body.empty() ? nullptr : body.data(), (DWORD)body.size(),
+                                                  bytes.empty() ? nullptr : bytes.data(), (DWORD)bytes.size(),
                                                   nullptr, 0, &found_mime, 0)) && found_mime) {
                     std::u16string fm;
                     if (read_guest_wstr(found_mime, fm) && !fm.empty()) mime = fm;
@@ -8267,7 +8265,7 @@ public:
                 if (col != std::u16string::npos) after = url_str.substr(col + 1);
                 std::string lo = ascii_lower((const WCHAR *)after.c_str(), after.size());
                 std::string txt = (lo == "blank" || lo.empty()) ? "<HTML></HTML>" : std::string(after.begin(), after.end());
-                body.assign(txt.begin(), txt.end());
+                body->append((const BYTE *)txt.data(), (DWORD)txt.size());
             }
 
             if (bsc && (scheme == URL_SCHEME_FILE_ || scheme == URL_SCHEME_ABOUT_)) {
@@ -8283,7 +8281,7 @@ public:
                 if (scheme == URL_SCHEME_FILE_)
                     bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
                 bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
-                bsc->OnProgress(0, (ULONG)body.size(), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                bsc->OnProgress(0, ulong_size(body->size()), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
                 if (scheme == URL_SCHEME_FILE_ && !dos.empty())
                     bsc->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)dos.c_str());
             }
@@ -8426,11 +8424,11 @@ public:
                         *ppvObj = stm;
                         return S_OK;
                     }
-                    if (cb_bind->has_cached_body()) {
+                    if (SpillBody *cached = cb_bind->cached_body()) {
                         cb_unk->Release();
                         u->Release();
-                        IStream_um *stm = build_stream_from_bytes(cb_bind->cached_body());
-                        DWORD sz = (DWORD)cb_bind->cached_body().size();
+                        IStream_um *stm = cached->make_stream();
+                        DWORD sz = ulong_size(cached->size());
                         if (bsc) {
                             bsc->OnStartBinding(0xff, cb_bind);
                             bsc->OnProgress(0, sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
