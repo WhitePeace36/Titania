@@ -215,7 +215,7 @@ static HMODULE load_wow64_system32_datafile(const char *path, DWORD flags)
 #endif
 static HMODULE load_datafile(LPCSTR name, DWORD flags)
 {
-    bool bare = !strchr(name, '\\') && !strchr(name, '/');
+    bool bare = !strchr(name, '\\') && !strchr(name, '/') && !(name[0] && name[1] == ':');
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
@@ -238,7 +238,12 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         }
         if (ok) path = strdup(found);
     } else {
-        path = tt_win_to_unix(name);
+        /* a file without extension as it is named, else with ".dll"; a name that begins with a dot is one in the current folder only (RUN23 FW 5) */
+        struct stat st;
+        const char *bn = name;
+        for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/' || *q == ':') bn = q + 1;
+        if (!strchr(bn, '.')) path = tt_win_to_unix(name);
+        if (!path || stat(path, &st) || !S_ISREG(st.st_mode)) { free(path); path = dll_unix_path(name, name[0] == '.'); }
     }
     if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     {
@@ -369,6 +374,7 @@ static bool free_datafile(HMODULE h)
     delete d;
     return true;
 }
+DWORD tt_default_dll_dirs(void);   /* kernel32_ext.cpp */
 static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
     load_init_status = 0;
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
@@ -393,6 +399,12 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
     bool bare_loaded = !strpbrk(name, "\\/:") && is_loaded();   /* Windows checks loaded modules before search-path flags */
     if (!qualified && !bare_loaded &&
         (((flags & 8) && (flags & 0x1f00)) || (flags & 0x100))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *in_cur = nullptr;   /* ALTERED with "sub\x.dll" or ".\x.dll" (not "sub/x.dll"): the current folder's (RUN23 FW 5) */
+    if (!qualified && (flags & 8) && strchr(name, '\\') && !(tt_default_dll_dirs() & 0x1e00)) {
+        char *up = dll_unix_path(name, true);
+        if (up && !access(up, F_OK) && (in_cur = tt_unix_to_win(up))) name = in_cur;
+        free(up);
+    }
     char *dir = nullptr;
     if (qualified && (flags & 0x108)) {
         dir = tt_win_to_unix(name);
@@ -401,7 +413,9 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
         else { free(dir); dir = nullptr; }
     }
     /* (with DONT_RESOLVE_DLL_REFERENCES and REQUIRE_SIGNED_TARGET: tt_load_library) */
-    return u8_LoadLibrary(name, dir, flags & (dir ? 0x1f89 : 0x1f81), caller ? caller : __builtin_return_address(0));
+    HMODULE h = u8_LoadLibrary(name, dir, flags & (dir ? 0x1f89 : 0x1f81), caller ? caller : __builtin_return_address(0));
+    free(in_cur);
+    return h;
 }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags, __builtin_return_address(0)); free(s); return h; }
 /* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before

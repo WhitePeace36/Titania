@@ -752,9 +752,19 @@ static tt_module *builtin_by_lname(const char *lname)
 }
 /* the Unix path of a DLL named by path (malloc'd, NULL on failure): a file name without an extension gets ".dll"
  * (Windows; a trailing dot keeps it bare). The program's name decides: the path conversion drops a trailing dot.
- * LoadLibrary and GetModuleHandle both use it */
-char *tt_loader::dll_unix_path(const char *name)
+ * LoadLibrary and GetModuleHandle both use it. A relative path is looked for in the program's folder before the current
+ * one (Windows 26100, RUN23 FW 5) */
+char *tt_loader::dll_unix_path(const char *name, bool current_only)
 {
+    if (!current_only && name[0] && name[0] != '\\' && name[0] != '/' && name[1] != ':' && tt_main_module && tt_main_module->unix_path) {
+        char *exe = tt_unix_to_win(tt_main_module->unix_path);
+        std::string at = exe ? exe : "";
+        free(exe);
+        at.resize(at.rfind('\\') + 1);
+        char *up = at.empty() ? NULL : dll_unix_path((at + name).c_str());
+        if (up && !access(up, F_OK)) return up;
+        free(up);
+    }
     const char *bn = name;
     for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') bn = q + 1;
     std::string n = name;
