@@ -4537,7 +4537,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
                 return imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
             }
         }
-        if (want & (create ? 0x0CE0FC00u : 0x0CF0FC00u)) {   /* (SYNCHRONIZE: a key cannot be waited for; q1440.nowait.*, a create was not refused) */
+        if (want & 0x0CE0FC00u) {
             *out = nullptr;
             return ERROR_ACCESS_DENIED;
         }
@@ -4552,6 +4552,8 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         *g = 0;
         if (!made && !want && tt_reg_depth > 0 && tt_reg_app) return ERROR_ACCESS_DENIED;
         if (!app_checks()) {
+            /* no key grants SYNCHRONIZE (q1440.nowait.*); a missing one is not found, a new one is made */
+            if (!made && (want & 0x00100000u) && tt_reg_depth > 0 && tt_reg_app) return ERROR_ACCESS_DENIED;
             DWORD m = ((want & 0x02000000) ? 0xF003Fu : tt_key_map(want)) | (want & 0x01000000u);
             *g = m ? m : 0x00800000u;
             if (tt_reg_depth > 0 && tt_reg_app) *g |= KEY_TRACKED;
@@ -5937,9 +5939,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     u16 name = name_of(to);
     if (name.size() > 256) return ERROR_INVALID_PARAMETER;   /* the longest key name (find_key) */
     for (const char16_t *c = to; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;
-    bool mounted = false;
-    for (auto &m : mounts) mounted |= m.root == k;
-    if (!k->parent || k == &reg.machine || is_builtin_user_hive(k) || mounted) return ERROR_ACCESS_DENIED;
+    if (!k->parent || k == &reg.machine || is_builtin_user_hive(k) || hive_root(k)) return ERROR_ACCESS_DENIED;   /* (a hive another process loaded too) */
     Key *parent = k->parent;
     u16 from = lower(k->name), nl = lower(name);
     if (parent->children.count(nl)) return ERROR_ALREADY_EXISTS;   /* its own name too */
@@ -6063,7 +6063,8 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     if (!parent) return no_key();
     Txn t(parent->hive);
     drain_app_unloads_locked();
-    if (Key *there = parent == &reg.users ? walk(parent, sub, false) : nullptr; there && hive_root(there)) {
+    Key *there = walk(parent, sub, false);
+    if (parent == &reg.users && there && hive_root(there)) {
         std::string f;
         const FileId a = file_id(path), b = get_sz(mount_files(true), mount_name(there).c_str(), &f) ? file_id(f) : FileId{};
         return a.ino && a.ino == b.ino && a.dev == b.dev ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
@@ -6074,13 +6075,13 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     Key tree;
     bool saw_sd = false, saw_link = false;
     LONG r = load_tree(path, &tree, &saw_sd, &saw_link);
-    if (parent == &reg.users && !path.empty() && !bad_name(file) && (r == ERROR_FILE_NOT_FOUND || (r == 1009 /* ERROR_BADDB */ && id.ino && !id.size))) {
+    if (parent == &reg.users && !there && !path.empty() && !bad_name(file) && (r == ERROR_FILE_NOT_FOUND || (r == 1009 /* ERROR_BADDB */ && id.ino && !id.size))) {
         if (!save_tree(&tree, path, true)) return save_file_error(path, errno);   /* a new hive */
         id = file_id(path);
         r = ERROR_SUCCESS;
     }
     if (r) return r;
-    if (walk(parent, sub, false)) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
+    if (there) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
     Key *root = walk(parent, sub, true, nullptr, true, true, true);
     mounts.push_back({ root, path, false, false, id });

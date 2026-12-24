@@ -94,7 +94,9 @@ static void again(void)
 #define LOADED(root, name, f, want) do { LONG r_ = RegLoadKeyA(root, name, f); CHECK(r_ == (want), "%s: %ld", f, r_); } while (0)
 static void other_hive(const char *f)
 {
-    HKEY a; LONG r;
+    HKEY a; LONG r; LONG (WINAPI *rename_key)(HKEY, const WCHAR *, const WCHAR *);
+    *(FARPROC *)&rename_key = GetProcAddress(GetModuleHandleA("advapi32"), "RegRenameKey");
+    CHECK((r = rename_key(US, L"W1440Hive", L"W1440Renamed")) == 5, "the root of a hive this process did not load: %ld", r);   /* first: a write would list the hive here */
     CHECK(get(US, "W1440Hive\\Sub", "v") == 5 && !set(US, "W1440Hive\\Sub", "v", 6) && !set(US, "W1440Hive\\New", "v", 1), "%lx", get(US, "W1440Hive\\Sub", "v"));
     LOADED(US, "W1440Hive", f, 0); LOADED(US, "W1440Other", f, 32);
     CHECK((r = RegLoadAppKeyA(f, &a, KEY_READ, 0, 0)) == 32, "RegLoadAppKey: %ld", r);
@@ -122,6 +124,9 @@ static void hive(void)
     CloseHandle(CreateFileA(g, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0));
     LOADED(US, "W1440Hive", g, 0); CHECK(!RegUnLoadKeyA(US, "W1440Hive"), "an empty file");
     LOADED(US, "W1440Hive", f, 0); CHECK(get(US, "W1440Hive", "v") == 3 && !set(US, "W1440Hive", "Mine", 7), "stays loaded for the next run");
+    /* a key that is there is no place for a hive: no file is made for it */
+    GetTempPathA(200, g); strcat(g, "w1440u3.dat"); DeleteFileA(g);
+    LOADED(US, ".DEFAULT", g, 2); CHECK(GetFileAttributesA(g) == INVALID_FILE_ATTRIBUTES, "%s was left behind", g);
     /* names no file can have */
     static const char *const bad[] = { "n<.txt", "f.txt:", "w*.dat" };
     for (int i = 0; i < 3; i++) {
@@ -139,6 +144,14 @@ static void rights(void)
     u.Buffer = (WCHAR *)L"\\Registry\\Machine\\Software"; u.Length = (USHORT)(lstrlenW(u.Buffer) * 2); u.MaximumLength = (USHORT)(u.Length + 2);
     InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE, 0, 0);
     CHECK((r = open(&t, KEY_READ | SYNCHRONIZE, &oa)) == (LONG)0xC0000022, "NtOpenKey: %lx", r);
+    static const DWORD sam[] = { KEY_READ | SYNCHRONIZE, KEY_ALL_ACCESS | STANDARD_RIGHTS_ALL };
+    for (int i = 0; i < 2; i++) {   /* a key that is not there is not found */
+        CHECK((r = RegOpenKeyExA(CU, SUB "\\None", 0, sam[i], &k)) == 2, "missing, %lx: %ld", sam[i], r);
+        u.Buffer = (WCHAR *)L"\\Registry\\Machine\\Software\\W1440None"; u.Length = (USHORT)(lstrlenW(u.Buffer) * 2); u.MaximumLength = (USHORT)(u.Length + 2);
+        CHECK((r = open(&t, sam[i], &oa)) == (LONG)0xC0000034, "missing, NtOpenKey %lx: %lx", sam[i], r);
+        CHECK(!(r = RegOpenKeyExA(CU, 0, 0, sam[i], &k)), "HKEY_CURRENT_USER itself, %lx: %ld", sam[i], r);
+        CHECK((r = RegCreateKeyExA(CU, "Software", 0, 0, 0, sam[i], 0, &k, 0)) == 5, "RegCreateKeyEx, existing, %lx: %ld", sam[i], r);
+    }
     CHECK(!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | SYNCHRONIZE, &t) && GetLastError() == 5, "OpenProcessToken: %lu", GetLastError());
     CHECK(!(r = RegCreateKeyExA(CU, SUB "\\Sync", 0, 0, 0, KEY_READ | SYNCHRONIZE, 0, &k, 0)), "RegCreateKeyEx, new: %ld", r); RegCloseKey(k);
     ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;KA;;;WD)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, 0);
