@@ -149,6 +149,7 @@ static void CALLBACK g_simple(PTP_CALLBACK_INSTANCE i, void *c) { (void)i; (void
 static void CALLBACK g_work(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)w; g_simple(i, c); }
 static void CALLBACK g_timer(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER w) { (void)w; g_simple(i, c); }
 static void CALLBACK g_wait(PTP_CALLBACK_INSTANCE i, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { (void)w; (void)r; g_simple(i, c); }
+static void CALLBACK g_fires(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER w) { (void)i; (void)w; SetEvent(c); }
 static void CALLBACK g_io(PTP_CALLBACK_INSTANCE i, void *c, void *ov, ULONG e, ULONG_PTR n, PTP_IO io) { (void)ov; (void)e; (void)n; (void)io; g_simple(i, c); }
 static DWORD WINAPI lets_go(void *p) { (void)p; Sleep(20); SetEvent(go); return 0; }
 static void test_group(void)
@@ -184,9 +185,15 @@ static void test_group(void)
         }
         if (k == SIMPLE) TrySubmitThreadpoolCallback(g_simple, &its_ctx, &env);
         if (s == RAN) for (int w = 0; w < 5000 && !ran; w++) Sleep(1);
-        /* its thread has queued it: the timer is not set any more; the wait thread runs a callback of its own afterwards. (I/O:
+        /* its thread has queued it: a timer due later has fired, in another pool (IsThreadpoolTimerSet stays TRUE after the one call:
+         * wave_1307); the wait thread runs a callback of its own afterwards. (I/O:
          * the close waits for a started one, or drops it) */
-        if (s == QUEUED && k == TIMER) for (int w = 0; w < 5000 && IsThreadpoolTimerSet(timer); w++) Sleep(1);
+        if (s == QUEUED && k == TIMER) {
+            PTP_TIMER later = CreateThreadpoolTimer(g_fires, entered, NULL);
+            SetThreadpoolTimer(later, in_ms(&ft, 1), 0, 0);
+            CHECK(WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0, "the later timer");
+            WaitForThreadpoolTimerCallbacks(later, FALSE); CloseThreadpoolTimer(later);
+        }
         if (s == QUEUED && k == WAIT) {
             HANDLE r;
             CHECK(RegisterWaitForSingleObject(&r, ev, fires, entered, INFINITE, WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE) && WaitForSingleObject(entered, LONG_WAIT) == WAIT_OBJECT_0 && UnregisterWaitEx(r, INVALID_HANDLE_VALUE), "%lu", GetLastError());

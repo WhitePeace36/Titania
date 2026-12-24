@@ -49,6 +49,8 @@ old_prefix() {
     mkdir -p "$1" && if [ -d "$TITANIA_TEST_TEMPLATE" ]; then cp -a --reflink=auto "$TITANIA_TEST_TEMPLATE/." "$1/"; else : >"$1/system.reg"; fi || exit 1
     [ -n "$2" ] || alone "$1"
 }
+# fast_looks (before the first program of $TITANIA_PREFIX): the hosts of a session end 0.3 s after its last program, not 3 s
+fast_looks() { export TITANIA_TEST_HOOKS=1; mkdir -p "$TITANIA_PREFIX/tasksched"; : >"$TITANIA_PREFIX/tasksched/test-fast"; }
 # fixtures FILE...: $S, what the cases of a script share (signed installers and their test root): its function make_fixtures fills it once,
 # again when the script or a FILE has changed, and every day (the certificates live for two)
 fixtures() {

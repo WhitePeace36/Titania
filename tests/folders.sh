@@ -72,7 +72,9 @@ for part; do
         "$T" "$X" hostlink "C:\\ttlink-$$" || fail=1
         linux "$d/c:2024" "$d/d:2024" "$d/m:2024"
         rm "$TITANIA_PREFIX/drive_c/ttlink-$$";;
-    threads) LD_PRELOAD=$B/one_dirent.so "$T" "$X" threads "$(win "$d")" || fail=1;;
+    threads)
+        (cd "$d" && seq -f f%g 0 2999 | xargs touch)   # (a program that makes them reads the whole folder for each: B-1)
+        LD_PRELOAD=$B/one_dirent.so "$T" "$X" threads "$(win "$d")" || fail=1;;
     *)  "$T" "$X" "$part" "$(win "$d")" "$(win "$O")" || fail=1;;
     esac
 done

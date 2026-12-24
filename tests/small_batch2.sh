@@ -9,7 +9,9 @@
 #    Hosts started again change nothing in the prefix but the ids in their .pid files.
 # 3. A process stopped while it holds the lock of the D3DKMT records does not hold up the others,
 #    and their records go all the same.
-# Run from the tests directory: small_batch2.sh <titania> boot|kmt (1 and 2, or 3). Prints SMALL BATCH2 SH OK.
+# Run from the tests directory: small_batch2.sh <titania> CASE. Prints SMALL BATCH2 SH OK.
+# Each case has an entry in run_tests.sh (tests/par_runner_test.sh script_cases)
+CASES="boot held auto died query late hang kmt"
 . "$(dirname "$0")/in_sandbox.sh"
 T=$1; E=test_small_batch2_1440.exe
 P=$(mktemp -d "$PWD/small-batch2.XXXXXX") || exit 1
@@ -18,6 +20,18 @@ export TITANIA_PREFIX="$P" TITANIA_VCREDIST=0 TITANIA_TEST_HOOKS=1
 S=$P/tasksched; M=$S/autostart-booted; D=$P/drive_c/sb2-served
 fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
+# the state in which all but boot and kmt begin: a prefix whose boot's services are decided, no program and no host. From here on a
+# second of the looks for the session's end is a tenth of one
+booted() {
+    fast_looks
+    "$T" $E short || fail "short program: exit code $?"
+    hosts_end
+    mkfifo "$P/in" "$P/out"
+}
+install() {
+    TITANIA_NO_AUTOSTART_SERVICES=1 "$T" $E install || fail "CreateService: exit code $?"
+    hosts_end
+}
 hosts_end() { for l in "$P/services/services.lock" "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || fail "$l: its host does not end"; done; }
 
 # stops the host $K while each of its threads sleeps (poll, nanosleep, futex, ppoll, accept4), at the same place before and
@@ -58,24 +72,26 @@ done_() {
     exit
 }
 
-if [ "$2" = kmt ]; then
+case $2 in
+kmt)
+    fast_looks
     R=/tmp/titania-$(id -u); mkdir -p -m 700 "$R"
     flock "$R" sleep 20 & H=$!
     sleep 0.2
     "$T" $E kmt-held >"$P/k.txt" 2>&1 || { fail "a D3DKMT record while its lock is held: exit code $?"; cat "$P/k.txt"; }
     kill -0 $H 2>/dev/null || { fail "a D3DKMT record waited for the lock of a stopped process"; cat "$P/k.txt"; }
     pkill -P $H; wait $H 2>/dev/null
-    done_
-fi
+    done_ ;;
 
+boot)
 "$T" $E short || fail "short program: exit code $?"
 [ -e "$M" ] || fail "a new prefix: the boot's services are not decided when the first program has ended"
 for l in "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || fail "$l: its host does not end"; done
 flock -n "$P/services/services.lock" true && fail "svchost.exe ends with services.exe or after it"
-hosts_end
+done_ ;;
 
-# from here on a second of the looks for the session's end is a tenth of one (tasksched/test-fast, TITANIA_TEST_HOOKS)
-: >"$S/test-fast"; mkfifo "$P/in" "$P/out"
+held)
+booted
 # one svchost.exe is held up: its parent stays (the client: the hosts of a short program would be gone before the look)
 client
 set -- "$P"/services/svchost-*.pid; H=${1%.pid}.lock
@@ -88,17 +104,21 @@ flock -n "$H" true && fail "the stopped svchost.exe has ended"
 kill -CONT "$K"
 flock -w 20 "$P/services/services.lock" true || fail "services.exe does not end after a svchost.exe that was held up"
 flock -n "$H" true || fail "services.exe ends before a svchost.exe that was held up"
-hosts_end
+done_ ;;
 
-TITANIA_NO_AUTOSTART_SERVICES=1 "$T" $E install || fail "CreateService: exit code $?"
-hosts_end
+auto)
+booted; install
 [ -e "$D" ] && fail "auto-start with TITANIA_NO_AUTOSTART_SERVICES"
 rm -f "$M"; mkdir -p "$S"; : >"$S/test-late-host"
 "$T" $E short || fail "short program: exit code $?"
 hosts_end
 [ -e "$M" ] || fail "the boot's services are not decided when the hosts have ended"
 [ -e "$D" ] || fail "a program that ended before the host's first look: no auto-start"
-rm -f "$D" "$M"
+done_ ;;
+
+died)
+booted; install
+: >"$S/test-late-host"; rm -f "$D" "$M"
 "$T" $E short || fail "short program: exit code $?"
 K=
 for f in "$P"/services/svchost-*.pid; do
@@ -126,12 +146,19 @@ hosts_end
 kept >"$P/k2.txt"
 [ -z "$(find "$P/services" -type l)" ] || fail "a link in services/ (older versions refuse to write there: they do not list their hosts)"
 diff "$P/k1.txt" "$P/k2.txt" || fail "new hosts change the prefix (their .pid files are written in place, their times stay)"
+done_ ;;
 
+query)
+booted; install
 rm -f "$M"
 TITANIA_SERVICE=Sb2 "$T" $E query 500 >"$P/q.txt" 2>&1 || { fail "a service's status query: exit code $?"; cat "$P/q.txt"; }
 hosts_end
 [ -e "$M" ] || [ -e "$D" ] && fail "auto-start for a service's status query alone"
+done_ ;;
 
+late)
+booted; install
+rm -f "$M"
 # at the session's end a service that asks for another one's status (it starts an ended svchost.exe again) and a task of 1 s,
 # whose Schedule service stays until tasksched/test-late-end is removed: services.exe ends the service first, then waits for
 # its hosts (bug: the other way round it waited for hosts that the service started again; its limit of 10 s hides that)
@@ -175,7 +202,10 @@ flock -n "$S/engine.lock" true && fail "the Schedule service has ended: nothing 
 rm "$S/test-late-end"
 flock -w 10 "$S/engine.lock" true || fail "the Schedule service does not end after its socket is gone"
 flock -w 10 "$P/services/services.lock" true || fail "services.exe stays after the Schedule service"
+done_ ;;
 
+hang)
+booted
 # the Schedule service's svchost.exe hangs at the session's end: it answers no more, and services.exe, which asks whether it
 # runs, waits for its limit (tasksched/test-short-limit: a tenth of the 10 s) and no longer
 : >"$S/test-short-limit"
@@ -193,4 +223,7 @@ flock -n "$S/engine.lock" true && fail "the stopped Schedule host has ended"
 [ $t -ge 1000 ] && [ $t -lt 3000 ] || fail "not the limit of a second ended the wait for the Schedule host: $t ms"
 kill -CONT "$K"
 flock -w 20 "$S/engine.lock" true || fail "the Schedule host does not end after it went on"
-done_
+done_ ;;
+
+*) echo "FAIL: small_batch2.sh: no case '$2'"; exit 2 ;;
+esac

@@ -7,7 +7,8 @@
  * clock never runs backwards or stands, and an MFPlay callback arrives on the thread that made the player. A thread that
  * TerminateThread ends inside the program's object runs no Release and leaves nothing that others wait for.
  *
- * "wave_1440_media_lock_faults.exe <part>" runs one part only, "directshow" and "mediafoundation" one half.
+ * "wave_1440_media_lock_faults.exe <part>" runs one part only, <group> (g_groups) a group of them; each group has an entry in
+ * run_tests.sh.
  */
 #define COBJMACROS
 #define INITGUID
@@ -3255,44 +3256,51 @@ static void part_audio_late_marker(void)
 
 /* The parts, each in one half. "wave_1440_media_lock_faults.exe directshow" and "... mediafoundation" run one half each, for two
  * run lines side by side; without an argument all of them run. */
-enum { DIRECTSHOW = 1, MEDIAFOUNDATION = 2 };
-static const struct { const char *name; void (*fn)(void); int half; } g_parts[] = {
-#define DS(x) { #x, part_##x, DIRECTSHOW }
-#define MF(x) { #x, part_##x, MEDIAFOUNDATION }
+static const char *const g_groups[] = { "directshow", "run", "state", "mediafoundation", "mfplay", "clock", "rate" };
+static const struct { const char *name; void (*fn)(void); const char *group; } g_parts[] = {
+#define DS(x) { #x, part_##x, "directshow" }
+#define RUN(x) { #x, part_##x, "run" }
+#define STATE(x) { #x, part_##x, "state" }
+#define MF(x) { #x, part_##x, "mediafoundation" }
+#define PLAY(x) { #x, part_##x, "mfplay" }
+#define CLOCK(x) { #x, part_##x, "clock" }
+#define RATE(x) { #x, part_##x, "rate" }
     DS(filter), DS(vmr_config), DS(vmr_size), DS(vmr_position), DS(evr), DS(video_samples), DS(audio_samples), DS(grabber), DS(async_reader),
-    DS(graph_names), DS(run_stop), DS(run_stop_pausing), DS(pause_run_pausing), DS(graph_last_release), DS(run_pause), DS(run_stop_inside), DS(run_stop_window),
+    DS(graph_names), RUN(run_stop), RUN(run_stop_pausing), RUN(pause_run_pausing), RUN(graph_last_release), RUN(run_pause), RUN(run_stop_inside), RUN(run_stop_window),
     DS(render_window), DS(stop_inside_stop), DS(paused_state_window), DS(eos_clock_raises), DS(render_file), DS(event_window), DS(stream_thread_window), DS(stop_full_renderer), DS(seek_last_release), DS(notify_window),
-    DS(run_state_window), DS(run_state_reenter), DS(run_release_now), DS(run_release_loop), DS(filter_run_order), DS(filter_run_cueing), DS(seek_cueing),
+    STATE(run_state_window), STATE(run_state_reenter), STATE(run_release_now), STATE(run_release_loop), DS(filter_run_order), DS(filter_run_cueing), DS(seek_cueing),
     MF(queue_alloc), MF(queue_serial), MF(queue_shared), MF(queue_mmcss), MF(queue_timer), MF(queue_periodic), MF(queue_leaks), MF(queue_window),
     MF(stream_raises), MF(file_stream), MF(reader), MF(source_raises), MF(grabber_sink_raises), MF(sink_events), MF(sink_events_reenter), MF(file_sink_raises),
     MF(reader_raises), MF(source_pause_raises), MF(source_stop_raises), MF(source_position), MF(source_window), MF(resolver_window), MF(grabber_sink_window), MF(file_sink_leaks), MF(file_sink_window),
-    MF(sink_last_release), MF(clock_last_release), MF(audio_start_order), MF(audio_gap), MF(audio_pause_inside), DS(dmo_receive_raises), DS(dmo_stop_raises), DS(dmo_flush_raises), DS(dmo_stop_receive), DS(pin_connect_raises),
-    MF(ended), MF(mfplay_window), MF(mfplay_sta), MF(mfplay_modal), MF(engine_window), MF(engine_last_release), MF(event_queue_window), DS(render_small), MF(mf_render_small), MF(audio_rate), MF(audio_late), MF(audio_readers), MF(audio_late_marker),
+    MF(sink_last_release), MF(clock_last_release), MF(audio_start_order), MF(audio_gap), CLOCK(audio_pause_inside), DS(dmo_receive_raises), DS(dmo_stop_raises), DS(dmo_flush_raises), DS(dmo_stop_receive), DS(pin_connect_raises),
+    MF(ended), PLAY(mfplay_window), PLAY(mfplay_sta), PLAY(mfplay_modal), MF(engine_window), MF(engine_last_release), MF(event_queue_window), DS(render_small), MF(mf_render_small), RATE(audio_rate), RATE(audio_late), CLOCK(audio_readers), RATE(audio_late_marker),
 };
 
 int main(int argc, char **argv)
 {
     HRESULT hr;
     const char *only = argc > 1 ? argv[1] : NULL;
-    const int half = only && !strcmp(only, "directshow") ? DIRECTSHOW : only && !strcmp(only, "mediafoundation") ? MEDIAFOUNDATION : 0;
-    if (half) only = NULL;
-    for (size_t i = 0; i < sizeof g_parts / sizeof *g_parts; i++) {   /* a part in neither half would be lost, one in both (or twice in the table) runs twice */
-        int halves = g_parts[i].half;
-        for (size_t k = 0; k < i; k++) if (!strcmp(g_parts[k].name, g_parts[i].name)) halves = DIRECTSHOW | MEDIAFOUNDATION;
-        if (halves != DIRECTSHOW && halves != MEDIAFOUNDATION) { g_fail++; printf("FAIL: part %s is in %s\n", g_parts[i].name, halves ? "both halves" : "neither half"); }
+    const char *group = NULL;
+    for (size_t k = 0; only && k < sizeof g_groups / sizeof *g_groups; k++) if (!strcmp(only, g_groups[k])) group = g_groups[k];
+    if (group) only = NULL;
+    for (size_t i = 0; i < sizeof g_parts / sizeof *g_parts; i++) {   /* a part in no group would be lost, one twice in the table runs twice */
+        int groups = 0;
+        for (size_t k = 0; k < sizeof g_groups / sizeof *g_groups; k++) groups += !strcmp(g_groups[k], g_parts[i].group);
+        for (size_t k = 0; k < i; k++) groups += !strcmp(g_parts[k].name, g_parts[i].name);
+        if (groups != 1) { g_fail++; printf("FAIL: part %s is in %d groups\n", g_parts[i].name, groups); }
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-    if (half != DIRECTSHOW || hr != S_OK) CHECK(hr == S_OK, "MFStartup %#lx", hr);   /* counted in one half */
+    if (!group || !strcmp(group, "mediafoundation") || hr != S_OK) CHECK(hr == S_OK, "MFStartup %#lx", hr);   /* counted in one group */
     g_bad = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
     AddVectoredExceptionHandler(1, on_fault);
     g_sending = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (size_t i = 0; i < sizeof g_parts / sizeof *g_parts; i++) {
-        if ((only && strcmp(only, g_parts[i].name)) || (half && !(g_parts[i].half & half))) continue;
+        if ((only && strcmp(only, g_parts[i].name)) || (group && strcmp(group, g_parts[i].group))) continue;
         g_part = g_parts[i].name;
         g_parts[i].fn();
     }
-    if (half != MEDIAFOUNDATION || !*g_part) CHECK(*g_part, "no part '%s'", only ? only : "");
+    if (!group || !strcmp(group, "directshow") || !*g_part) CHECK(*g_part, "no part '%s'", only ? only : "");
     printf("%d passed, %d failed\n", g_pass, g_fail);
     if (!g_fail) printf("wave_1440_media_lock_faults OK\n");
     fflush(stdout);

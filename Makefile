@@ -763,7 +763,7 @@ $(BUILD)/tests/stubpage_dll.dll: tests/stubpage_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lstubpage -lstubpage_k32 -lstubpage_shell -lstubpage_nt -lstubpage_msi -lstubpage_apiset
 $(BUILD)/tests/stackalign.exe: tests/stackalign.h
 $(patsubst %,$(BUILD)/tests/%.exe,audio dpi dwm i386_user_limit_500 ime iocp msgqueue oledrag process repaint sync syscall test_kernel_loader_1440 test_p5d_pipewire_audio_1440 test_perf_storm_wayland_wsi_1440 test_ww_layered_noredir_1440 test_wwm_layered_clickthrough_1440 vkclear vkwsi wave_1123_reactos_font_regclass_imm wave_1147_ubsan_bughunt wave_1250_kbd_klid wave_1392_h3e_core_scale wave_999 wlhints xwindow): tests/test_hooks.h
-$(BUILD)/tests/dshow.exe $(BUILD)/tests/files.exe $(BUILD)/tests/debugapi.exe $(BUILD)/tests/sync.exe $(BUILD)/tests/process.exe: tests/parts.h
+$(BUILD)/tests/dshow.exe $(BUILD)/tests/files.exe $(BUILD)/tests/debugapi.exe $(BUILD)/tests/sync.exe $(BUILD)/tests/process.exe $(BUILD)/tests/test_small_batch2_1440.exe: tests/parts.h
 $(BUILD)/tests/wave_1012_audit15_18.exe: tests/wave_1012_fx_blobs.h
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)

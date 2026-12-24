@@ -18,7 +18,7 @@ Rules, in this order for each changed file (tests/affected.map first, then the a
   - a header or .inc: the selection of the files that include it (more than WIDE includers -> FULL)
   - anything that no rule reaches -> FULL (add a line to tests/affected.map)
 """
-import fnmatch, os, re, subprocess, sys
+import fnmatch, functools, os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIDE = 12          # a header included by more source files than this is a core header: FULL
@@ -115,14 +115,19 @@ def norm_ref(r):
     return r[6:] if r.startswith('../../') else r
 
 
+@functools.cache
+def own_refs(path):
+    """The names in a script's own text (searched once: hundreds of entries run the same scripts)."""
+    text = read(path) if path.endswith(('.sh', '.py')) else None
+    return {norm_ref(r) for r in REFS.findall(text or '') + ['tests/' + s for s in re.findall(r"""(?:^\. "\$\(dirname "\$0"\)/|'/(?=in_sandbox))([\w.-]+)""", text or '', re.M)]}
+
+
 def script_refs(path, seen):
     """Programs and files a tests/ or gen/ script (and the scripts it runs) uses."""
     if path in seen: return set()
     seen.add(path)
-    text = read(path) if path.endswith(('.sh', '.py')) else None
     out = set()
-    for r in REFS.findall(text or '') + ['tests/' + s for s in re.findall(r"""(?:^\. "\$\(dirname "\$0"\)/|'/(?=in_sandbox))([\w.-]+)""", text or '', re.M)]:
-        r = norm_ref(r)
+    for r in own_refs(path):
         if r == 'tests/run_tests.sh': continue   # a script that names the runner (in a comment) is not run by it
         out.add(r)
         if r.startswith(('tests/', 'gen/')): out |= script_refs(r, seen)
