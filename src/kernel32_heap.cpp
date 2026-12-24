@@ -24,6 +24,7 @@
 extern bool tt_proton_heap_zero, tt_proton_force_laa;
 static TT_AI size_t heap_magic(const void *user) { return (size_t)0x48434C4E5449544Eull ^ (size_t)(uintptr_t)user; }
 static inline void *heap_alloc(size_t n, bool zero, size_t room = 0);
+uintptr_t tt_vm_place_top(void);   /* kernel32_vm.cpp */
 static inline void heap_zero(void *p, size_t n)
 {
     if (!n) return;
@@ -187,7 +188,7 @@ static_assert(offsetof(nt_heap_hdr, FrontEndHeapType) == (TT_64 ? 0x1A2 : 0xEA),
 /* A segment. In the runtime's memory but for the heap's first (seg0, in the heap's header): blocks of the program lie on every page
  * of a segment, and it may write-protect them (bug: the next segment's link was written there under the heap's lock: the process
  * ended) */
-struct xseg { xseg *next, *prev; uint8_t *base; size_t size, reserved; unsigned hdr_off, gen; };   /* gen: its heap's number (xh_keep) */
+struct xseg { xseg *next, *prev, *next_roomy; uint8_t *base; size_t size, reserved; unsigned hdr_off, gen; };   /* gen: its heap's number (xh_keep) */
 struct xvblk { xheap *heap; size_t csize, n, magic; };   /* a big block's own segment starts with one */
 #ifdef __x86_64__
 /* Compact 8-byte x64 xchunk header [meta] at 8 mod 16 (user ptr p = c + 8 is 16B-aligned),
@@ -223,7 +224,6 @@ struct xheap {
     pthread_t owner; unsigned locks;   /* HeapLock: the holder and its count */
     pthread_mutex_t inner;             /* while a thread holds the heap by HeapLock: its calls and the ones that pass it (heap_noser) */
     xheap *next_heap, *prev_heap;      /* every private heap, oldest first (GetProcessHeaps), under heaps_lock */
-    xseg *spare;
     xseg *walk_seg;                    /* cached segment for O(1) HeapWalk stepping (cleared on xseg add/unlink) */
     BYTE walk_seg_idx;
     lfh_state *lfh;                    /* non-NULL on the process heap: Windows LFH segregated small-size-class slabs */
@@ -240,11 +240,14 @@ struct xheap {
     typedef NTSTATUS (WINAPI *commit_routine_t)(void *base, void **addr, SIZE_T *size);
     commit_routine_t commit_routine;   /* RtlCreateHeap RTL_HEAP_PARAMETERS.CommitRoutine */
     unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
-    unsigned nfast;                    /* chunks in the fast lists */
+    ssize_t fast_room, fast_max;       /* the fast lists hold fast_max - fast_room bytes. fast_max 0: they take no more (xh_fast_full) */
+    size_t fast_limit, fast_again;     /* fast_max otherwise; the bytes of small blocks allocated since they were full */
     unsigned waits;                    /* times a call had to wait for the lock, up to XTB_WAITS */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     xseg_at *segs;                     /* the extra segments by address, in the runtime's memory */
     unsigned nsegs, segs_cap;
+    xseg *spare;
+    xseg *roomy;                       /* the segments with pages that are only reserved, by next_roomy, oldest first; no big block's */
     size_t none_size;                  /* no chunk in bin none_bin is that large (0: not known of any) */
     unsigned none_bin;
     uint64_t map[XMAPW];
@@ -293,13 +296,16 @@ static inline size_t xchunk_tag(const xchunk *c) { return ((((uintptr_t)c * 0x9E
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (8 mod 16) */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
 static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[1]; }  /* fast/tcache/given: inside user area */
-static TT_AI size_t xh_csize(const xchunk *c)
+static TT_AI size_t xh_used_csize(const xchunk *c, size_t m)   /* m: its header, with XH_INUSE */
 {
-    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    if (!(m & XH_INUSE)) return m & ~XH_FLAGS;
     if (m & XH_VBLK) return xh_vblk(c)->csize;
     size_t d = m ^ xchunk_tag(c);
     return ((d >> 4) & 0x1FFFFu) << 4;
+}
+static TT_AI size_t xh_csize(const xchunk *c)
+{
+    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    return m & XH_INUSE ? xh_used_csize(c, m) : m & ~XH_FLAGS;
 }
 static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
 static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, (fl | XH_INUSE) ^ xchunk_tag(f)); }
@@ -387,13 +393,16 @@ static inline size_t xchunk_tag1(const xchunk *c) { return (((uintptr_t)c * 0x85
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (0 mod 8) */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
 static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[2]; }  /* fast/tcache/given: inside user area */
-static TT_AI size_t xh_csize(const xchunk *c)
+static TT_AI size_t xh_used_csize(const xchunk *c, size_t m)   /* m: its header, with XH_INUSE */
 {
-    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    if (!(m & XH_INUSE)) return m & ~(size_t)7u;
     if (m & XH_VBLK) return xh_vblk(c)->csize;
     size_t d = m ^ xchunk_tag0(c);
     return ((d >> 4) & 0x3FFFFu) << 3;
+}
+static TT_AI size_t xh_csize(const xchunk *c)
+{
+    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    return m & XH_INUSE ? xh_used_csize(c, m) : m & ~(size_t)7u;
 }
 static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
 static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, (fl | XH_INUSE) ^ xchunk_tag0(f)); }
@@ -481,6 +490,7 @@ static inline xheap *xh_chunk_heap_raw(const xchunk *c)
     return (xheap *)((d1 >> 16) << 16);
 }
 #endif
+static inline size_t xh_free_size(const xchunk *c) { return c->size & ~(XALIGN - 1); }   /* (one that lies in a bin) */
 static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
 static inline xchunk *xh_prev(xchunk *c) { return (xchunk *)((uint8_t *)c - ((size_t *)c)[-1]); }   /* when !PINUSE */
 static inline uint8_t *xh_seg_base(const xseg *s, const xheap *h) { return s == &h->seg0 ? (uint8_t *)h : s->base; }
@@ -540,6 +550,7 @@ static inline xh_held xh_enter(xheap *h)
     return XH_LOCK;
 }
 static __attribute__((noinline, cold)) void lfh_free_slabs(lfh_slab *dead);
+static unsigned xh_map_pause;   /* ms, TitaniaHeapTest: a mapping, and giving back the end of a big block, takes that long */
 static void *xh_map(size_t size, DWORD type, DWORD prot);
 static __attribute__((noinline, cold)) void xh_keep(xseg *dead);
 static xseg *xh_kept_take(const xheap *h, size_t size);
@@ -670,12 +681,17 @@ static xchunk *xh_format(xheap *h, xseg *s, size_t hdr, size_t area)
     return c;
 }
 static inline DWORD xh_prot(DWORD flags) { return flags & HEAP_CREATE_ENABLE_EXECUTE_ ? 0x40 /* PAGE_EXECUTE_READWRITE */ : 0x04 /* PAGE_READWRITE */; }
+static void xh_not_roomy(xheap *h, const xseg *s)
+{
+    for (xseg **at = &h->roomy; *at; at = &(*at)->next_roomy) if (*at == s) { *at = s->next_roomy; return; }
+}
 /* Extend committed pages of an existing lazily-committed private segment (lock held via *held). */
 static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
 {
     if (h->fixed || h->is_process || need > (size_t)-1 / 2) return NULL;
-    for (xseg *s = &h->seg0; s; s = s->next) {
-        if (s->size >= s->reserved || xh_seg_is_vblk(s, h)) continue;   /* (bug: blocks came to lie behind a big one, and lost their memory when that was made smaller) */
+    /* (no big block's segment: blocks came to lie behind one, and lost their memory when that was made smaller. Bug: it walked the
+     * list of all segments, big ones too) */
+    for (xseg *s = h->roomy; s; s = s->next_roomy) {
         xchunk *old_fence = xh_fence(s, h);
         xchunk *tail = NULL;
         size_t tail_sz = 0;
@@ -731,6 +747,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
         }
         bool merged = tail && xh_unlink(h, tail);
         s->size += delta;
+        if (s->size >= s->reserved) xh_not_roomy(h, s);
         if (s == &h->seg0)
             h->hdr.NumberOfUnCommittedPages = (ULONG)((s->reserved > s->size ? s->reserved - s->size : 0) / 0x1000u);
         xchunk *c;
@@ -747,9 +764,10 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
     }
     return NULL;
 }
-/* a new segment with room for a chunk of `need` bytes: its one free chunk (lock held). room: address space behind a big block
- * that it can grow into (xh_commit_more), if there is that much. fresh: its pages are zero */
-static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
+/* a new segment with room for a chunk of `need` bytes, not in the heap yet; NULL: none. Without the heap's lock (bug: every other
+ * thread waited while the system mapped it). room: address space behind a big block that it can grow into (xh_commit_more), if there
+ * is that much. fresh: its pages are zero */
+static __attribute__((noinline)) xseg *xh_map_seg(xheap *h, size_t need, bool *fresh, size_t room = 0)
 {
     if (need > (size_t)-1 / 2 || h->fixed || (h->external_base && !(h->flags & HEAP_GROWABLE_))) return NULL;
     static constexpr size_t XSEG_MAX_GROW = 0xFD0000;   /* Windows max subheap grow size */
@@ -758,15 +776,9 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
     bool vblk = need > XFIXED_MAX;
     size_t seg_hdr = vblk ? XVBLK_OFF : XSEG;
     size_t want = need + seg_hdr + XFENCE, min_sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
-    size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
+    size_t g = __atomic_load_n(&h->next_grow, __ATOMIC_RELAXED);
     size_t sz = vblk ? min_sz + (room & ~(size_t)0xFFFF) : min_sz >= g ? min_sz : g;
     DWORD err = 0;
-    if (h->nsegs == h->segs_cap) {
-        unsigned cap = h->segs_cap ? h->segs_cap * 2 : 16;
-        xseg_at *at = (xseg_at *)realloc(h->segs, cap * sizeof *at);
-        if (!at) return NULL;
-        h->segs = at; h->segs_cap = cap;
-    }
     const DWORD type = h->is_process && !(vblk && room) ? MEM_RESERVE | MEM_COMMIT : MEM_RESERVE;
     size_t commit_sz = 0x1000 + ((need + 0xFFFu) & ~(size_t)0xFFFu);
     if (commit_sz < ((want + 0xFFFu) & ~(size_t)0xFFFu)) commit_sz = (want + 0xFFFu) & ~(size_t)0xFFFu;
@@ -790,8 +802,20 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
         s->base = base; s->gen = h->gen;
         *fresh = true;
     }
-    if (*fresh && !h->is_process && !vblk && sz >= g) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
-    s->size = commit_sz; s->reserved = sz; s->hdr_off = seg_hdr;   /* append at tail so HeapWalk preserves creation order */
+    if (*fresh && !h->is_process && !vblk && sz >= g) __atomic_store_n(&h->next_grow, g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW, __ATOMIC_RELAXED);
+    s->size = commit_sz; s->reserved = sz; s->hdr_off = seg_hdr;
+    return s;
+}
+/* it becomes one of the heap's: its one free chunk (lock held) */
+static xchunk *xh_link_seg(xheap *h, xseg *s)
+{
+    if (h->nsegs == h->segs_cap) {
+        unsigned cap = h->segs_cap ? h->segs_cap * 2 : 16;
+        xseg_at *at = (xseg_at *)realloc(h->segs, cap * sizeof *at);
+        if (!at) { s->next = h->dead_segs; h->dead_segs = s; return NULL; }
+        h->segs = at; h->segs_cap = cap;
+    }
+    /* append at tail so HeapWalk preserves creation order */
     xseg *tail = h->seg0.prev ? h->seg0.prev : &h->seg0;
     s->prev = tail; s->next = NULL;
     tail->next = s;
@@ -800,7 +824,29 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
     memmove(h->segs + at + 1, h->segs + at, (h->nsegs++ - at) * sizeof *h->segs);
     h->segs[at] = { (uintptr_t)xh_seg_base(s, h), s };
     h->walk_seg = NULL;
-    return xh_format(h, s, seg_hdr, commit_sz - seg_hdr - XFENCE);
+    if (s->size < s->reserved && !xh_seg_is_vblk(s, h)) { xseg **at = &h->roomy; while (*at) at = &(*at)->next_roomy; *at = s; s->next_roomy = NULL; }
+    return xh_format(h, s, s->hdr_off, s->size - s->hdr_off - XFENCE);
+}
+static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks);
+/* the heap grows for a chunk of `need` bytes; its lock is let go meanwhile */
+static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
+{
+    const unsigned had = h->nsegs;
+    xh_leave(h, held);
+    xseg *s = xh_map_seg(h, need, fresh);
+    held = xh_enter(h);
+    if (h->nsegs != had) {   /* another thread was quicker: is there room now? (bug: 32 threads had a segment of up to 16 MB each) */
+        const unsigned b = xh_bin(need);
+        xchunk *c = need < XFAST_MAX ? h->bins[b] : xh_fit(h, b, need, (size_t)-1);
+        if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->bins[nb];
+        if (!c) c = xh_grow_commit(h, need, held);
+        if (c) {
+            if (s) { s->next = h->dead_segs; h->dead_segs = s; }
+            *fresh = false;
+            return c;
+        }
+    }
+    return s ? xh_link_seg(h, s) : NULL;
 }
 /* split a free or unsplit chunk `c` of total size `csz` into `need` + free remainder (if >= XMIN); returns final size of `c` */
 static size_t xh_split_raw(xheap *h, xchunk *c, size_t csz, size_t need)
@@ -838,6 +884,7 @@ static inline unsigned xtc_cap(size_t sz) { return sz < 256 ? 16 : sz < 1024 ? 4
  * (Review 114 R1: waiting for the heap's lock under heaps_lock deadlocked against a HeapLock holder that
  * called HeapCreate, or waited for this thread to end.) */
 static void xh_release(xheap *h, xchunk *c);
+static void xh_consolidate(xheap *h);
 static void xh_give(xheap *h, xchunk *head, xchunk *tail)
 {
     xchunk *old = __atomic_load_n(&h->given, __ATOMIC_RELAXED);
@@ -895,23 +942,25 @@ void tt_heap_thread_gone(uint64_t serial)
 {
     if (xh_tcache *t = serial ? xtb_leave(NULL, serial) : NULL) while (t->nbig) xtb_give(xtb_remove(t, 0));
 }
+static void xtc_empty(xh_tcache *t, xheap *h)   /* (h: it is there) */
+{
+    xchunk *head = NULL, *tail = NULL;
+    for (int i = 0; h && i < XTC_CLASSES; i++) {
+        if (!t->bin[i]) continue;
+        if (tail) xh_fast_next(tail) = t->bin[i]; else head = t->bin[i];
+        for (tail = t->bin[i]; xh_fast_next(tail); tail = xh_fast_next(tail)) {}
+    }
+    if (head) xh_give(h, head, tail);
+    memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n);
+    t->total = 0;
+}
 static void xtc_flush(xh_tcache *t)
 {
     if (!t->total) return;
     pthread_mutex_lock(&heaps_lock);
     xheap *h = xheap_lookup((HANDLE)t->h);
-    if (h && h->gen == t->gen) {
-        xchunk *head = NULL, *tail = NULL;
-        for (int i = 0; i < XTC_CLASSES; i++) {
-            if (!t->bin[i]) continue;
-            if (tail) xh_fast_next(tail) = t->bin[i]; else head = t->bin[i];
-            for (tail = t->bin[i]; xh_fast_next(tail); tail = xh_fast_next(tail)) {}
-        }
-        if (head) xh_give(h, head, tail);
-    }
+    xtc_empty(t, h && h->gen == t->gen ? h : NULL);
     pthread_mutex_unlock(&heaps_lock);
-    memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n);
-    t->total = 0;
 }
 static void xtc_thread_end(void *v) { xh_tcache *t = (xh_tcache *)v; xtc_flush(t); if (t->keeps) xtb_leave(t, 0); while (t->nbig) xtb_give(xtb_remove(t, 0)); xtc_p = NULL; free(t); }
 static void xtc_key_init(void) { pthread_key_create(&xtc_key, xtc_thread_end); }
@@ -931,12 +980,49 @@ __attribute__((noinline)) static xh_tcache *xtc_switch(xheap *h)
     if (!t && !(t = xtc_make())) return NULL;
     if (t->total && t->h == h && t->gen != h->gen) xtc_flush(t);   /* (a heap gone, another at its address) */
     if (t->total && ++t->misses < 64) return NULL;
+    if (!__atomic_load_n(&h->fast_max, __ATOMIC_RELAXED)) return NULL;   /* (xh_fast_full) */
     xtc_flush(t);
     t->h = h; t->gen = h->gen; t->misses = 0;
     return t;
 }
 static inline xh_tcache *xtc_for(xheap *h) { xh_tcache *t = xtc_p; return t && t->h == h && t->gen == h->gen ? t : NULL; }
 
+/* The fast lists hold XFAST_BYTES, then freed chunks are merged at once, and with each a few of the lists, so that no call has much
+ * to do (bug: 250 MB of freed small blocks stayed committed until an allocation found nothing). Merging and splitting the chunks of
+ * a program that frees and allocates them every frame costs up to twice as much, so once as much was allocated again as the lists held
+ * they are used again, for twice as much each time, up to XFAST_BYTES_MAX. The cache of a thread that comes here goes, too: 300 chunks
+ * in it, freed in any order, keep all segments of the heap (lock held) */
+static const size_t XFAST_BYTES = (size_t)4 << 20, XFAST_BYTES_MAX = (size_t)(TT_64 ? 1024 : 256) << 20;   /* (a 32-bit program needs the address space elsewhere) */
+static void xh_take_given(xheap *h);
+static __attribute__((noinline, cold)) void xh_fast_full(xheap *h, size_t sz)
+{
+    h->fast_room += sz;   /* (this chunk does not go there) */
+    if (h->fast_max) { h->fast_room -= h->fast_max; __atomic_store_n(&h->fast_max, 0, __ATOMIC_RELAXED); h->fast_again = 0; }
+    if (xh_tcache *t = xtc_for(h)) { t->h = NULL; xtc_empty(t, h); xh_take_given(h); }
+    for (unsigned i = 0, left = 8; i < 64 && left && h->fast_room; ) {
+        xchunk *c = h->fast[i];
+        if (!c) { i++; continue; }
+        if (!xh_find_seg(h, c) || !(c->size & XH_INUSE)) { xh_consolidate(h); return; }   /* (damaged) */
+        h->fast[i] = xh_fast_next(c); h->fast_room += xh_csize(c); left--;
+        xh_clear_inuse_for_release(c); xh_release(h, c);
+    }
+}
+static __attribute__((noinline, cold)) void xh_fast_again(xheap *h, size_t need)
+{
+    if ((h->fast_again += need) < h->fast_limit) return;
+    h->fast_limit = std::min(h->fast_limit * 2, XFAST_BYTES_MAX);
+    __atomic_store_n(&h->fast_max, h->fast_limit, __ATOMIC_RELAXED);
+    h->fast_room += h->fast_max;
+}
+/* a chunk nobody uses any more: into the fast lists or, merged, into the bins (lock held) */
+static TT_AI void xh_unused(xheap *h, xchunk *c, size_t sz)
+{
+    if (sz < XFAST_MAX && !(h->flags & 1)) {
+        if (__builtin_expect((h->fast_room -= sz) >= 0, 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; return; }
+        xh_fast_full(h, sz);
+    }
+    xh_clear_inuse_for_release(c); xh_release(h, c);
+}
 /* the chunks thread caches gave back, into the fast lists (or the bins, from 1 KiB) (lock held) */
 __attribute__((noinline)) static void xh_take_given(xheap *h)
 {
@@ -945,11 +1031,9 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
         if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_take_given", h, c); break; }
         n = xh_fast_next(c);
         size_t sz = xh_csize(c);
-        if (sz < XFAST_MAX) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
-        else { xh_clear_inuse_for_release(c); xh_release(h, c); }
+        xh_unused(h, c, sz);
     }
 }
-static void xh_consolidate(xheap *h);
 /* a larger chunk this thread freed, of just that size (only the header is touched); NULL: none */
 static __attribute__((noinline)) xchunk *xtb_take(xheap *h, size_t need, size_t n)
 {
@@ -1019,7 +1103,7 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
     return NULL;
 }
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
-__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out, size_t room)
+__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out)
 {
     unsigned b = xh_bin(need);
     xh_held taken = xh_enter(h);
@@ -1027,43 +1111,52 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     bool fresh = false;
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     if (need < XFAST_MAX && (c = h->fast[need >> XSHIFT])) {   /* a freed chunk of this size, as it was */
-        h->fast[need >> XSHIFT] = xh_fast_next(c); h->nfast--;
+        h->fast[need >> XSHIFT] = xh_fast_next(c); h->fast_room += need;
         xh_revive(c, n);
         xh_leave(h, taken);
         if (fresh_out) *fresh_out = false;
         return c;
     }
-    const bool want_vblk = (need > XFIXED_MAX && !h->fixed);
+    const bool one_size = need < XFAST_MAX;
+    if (one_size && __builtin_expect(!h->fast_max, 0)) xh_fast_again(h, need);
 search:
     unsigned from_bin = b;
-    if (want_vblk) {
-        c = xh_grow(h, need, &fresh, room); from_bin = XNBINS;
-    } else {
-        const bool one_size = need < XFAST_MAX;
-        c = one_size ? h->bins[b] : xh_fit(h, b, need, 16);
-        if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
-        if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
-        if (!c && h->nfast) { xh_consolidate(h); goto search; }
-        if (!c && xtb_drain(h)) goto search;
-        if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
-        if (!c) { c = xh_grow(h, need, &fresh); from_bin = XNBINS; }
-    }
+    c = one_size ? h->bins[b] : xh_fit(h, b, need, 16);
+    if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
+    if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
+    if (!c && h->fast_room != h->fast_max) { xh_consolidate(h); goto search; }
+    if (!c && xtb_drain(h)) goto search;
+    if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
+    if (!c) c = xh_grow(h, need, &fresh, taken);
     if (!c) { xh_leave(h, taken); return NULL; }
     if (!xh_unlink(h, c)) {
         if (from_bin < XNBINS) {
             h->bins[from_bin] = NULL;
             h->map[from_bin / 64] &= ~(1ull << (from_bin % 64));
         }
-        c = xh_grow(h, need, &fresh);
+        c = xh_grow(h, need, &fresh, taken);
         if (!c || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
-    size_t csz = xh_csize(c);
-    if (!want_vblk) csz = xh_split_raw(h, c, csz, need);
-    xh_set_inuse(c, csz, n, h, want_vblk);
+    size_t csz = xh_split_raw(h, c, xh_free_size(c), need);
+    xh_set_inuse(c, csz, n, h, false);
     xh_or_size((xchunk *)((uint8_t *)c + csz), XH_PINUSE);
     xh_leave(h, taken);
     if (fresh_out) *fresh_out = fresh;
+    return c;
+}
+/* a big block, in a segment of its own */
+static __attribute__((noinline)) xchunk *xh_take_big(xheap *h, size_t need, size_t n, bool *fresh, size_t room)
+{
+    xseg *s = xh_map_seg(h, need, fresh, room);
+    if (!s) return NULL;
+    xh_held taken = xh_enter(h);
+    xchunk *c = xh_link_seg(h, s);
+    if (c && xh_unlink(h, c)) {
+        xh_set_inuse(c, xh_free_size(c), n, h, true);
+        xh_or_size(xh_fence(s, h), XH_PINUSE);
+    } else c = NULL;
+    xh_leave(h, taken);
     return c;
 }
 static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
@@ -1079,10 +1172,10 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
         t->bin[need >> XSHIFT] = xh_fast_next(c); t->n[need >> XSHIFT]--; t->total--;
         p = (uint8_t *)c + XHDR;
         xh_revive(c, n);
-    } else if (need >= XTB_MIN && need <= XFIXED_MAX && __atomic_load_n(&h->waits, __ATOMIC_RELAXED) >= XTB_WAITS && (c = xtb_take(h, need, n))) {
-        p = (uint8_t *)c + XHDR;
     } else {
-        if (!(c = xh_take(h, need, n, &fresh, room))) return NULL;
+        if (need > XFIXED_MAX && !h->fixed) c = xh_take_big(h, need, n, &fresh, room);
+        else if (need < XTB_MIN || __atomic_load_n(&h->waits, __ATOMIC_RELAXED) < XTB_WAITS || !(c = xtb_take(h, need, n))) c = xh_take(h, need, n, &fresh);
+        if (!c) return NULL;
         p = (uint8_t *)c + XHDR;
     }
     if (zero || fresh) {
@@ -1147,6 +1240,7 @@ static void xh_release(xheap *h, xchunk *c)
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
     if (s && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
         h->walk_seg = NULL;
+        if (s->hdr_off == XSEG) xh_not_roomy(h, s);
         s->prev->next = s->next;
         (s->next ? s->next : &h->seg0)->prev = s->prev;
         unsigned at = xh_segs_upto(h, (uintptr_t)xh_seg_base(s, h));   /* (the one behind it) */
@@ -1163,13 +1257,13 @@ static void xh_release(xheap *h, xchunk *c)
 static void xh_consolidate(xheap *h)
 {
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
-    for (int i = 0; i < 64 && h->nfast; i++)
+    for (int i = 0; i < 64 && h->fast_room < h->fast_max; i++)
         for (xchunk *c = h->fast[i], *n; c; c = n) {
-            if (!xh_find_seg(h, c) || !(c->size & XH_INUSE) || !h->nfast) { xh_corrupt_log("xh_consolidate", h, c); break; }
-            n = xh_fast_next(c); h->nfast--; xh_clear_inuse_for_release(c); xh_release(h, c);
+            if (!xh_find_seg(h, c) || !(c->size & XH_INUSE) || h->fast_room >= h->fast_max) { xh_corrupt_log("xh_consolidate", h, c); break; }
+            n = xh_fast_next(c); h->fast_room += xh_csize(c); xh_clear_inuse_for_release(c); xh_release(h, c);
         }
     memset(h->fast, 0, sizeof h->fast);
-    h->nfast = 0;
+    h->fast_room = h->fast_max;
 }
 __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void *p)
 {
@@ -1179,9 +1273,7 @@ __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void 
         xh_leave(h, taken);
         return ERROR_INVALID_PARAMETER;
     }
-    size_t sz = xh_csize(c);
-    if (sz < XFAST_MAX && !(h->flags & 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
-    else { xh_clear_inuse_for_release(c); xh_release(h, c); }
+    xh_unused(h, c, xh_used_csize(c, c->size));
     xh_leave(h, taken);
     return 0;
 }
@@ -1282,7 +1374,7 @@ static inline bool xh_span_writable(void *p, size_t n)
 static size_t xh_room(size_t old, size_t n)
 {
     if (n <= old || xh_need(n) <= XFIXED_MAX) return 0;
-    if (tt_max_app_address() > 0xFFFFFFFFu) return n / 2;
+    if (tt_vm_place_top() > 0xFFFFFFFFu) return n / 2;
     return n - old > n / 8 ? 0 : n / 8;
 }
 /* a big block gets pages of its segment that were only reserved, 64 KiB at least (lock held) */
@@ -1323,7 +1415,7 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
                 for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_fast_next(*pp))
                     if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
             if (xh_csize(nx) >= XTB_MIN) xtb_drain(h);
-            if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->nfast || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
+            if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->fast_room != h->fast_max || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
             nx = xh_next(c);
             if (!xh_span_writable(nx, sizeof(xchunk))) { xh_leave(h, taken); return false; }
         }
@@ -1353,8 +1445,11 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
         if (n < xh_user_size(p) && new_commit < seg->size) {   /* (bug: also when it grew: the next step had no room and copied it) */
             uint8_t *base = xh_seg_base(seg, h);
             if (!xh_span_writable(base + new_commit - XFENCE, sizeof(xchunk))) { xh_leave(h, taken); return false; }
-            const size_t old_commit = seg->size;
+            const size_t old_commit = seg->size, old_reserved = seg->reserved;
             seg->size = new_commit;
+            /* a program with less than 4 GB needs the address space (bug: 64 MB made 20 KB kept all of it) */
+            if (const size_t units = (new_commit + 0xFFFF) & ~(size_t)0xFFFF; tt_vm_place_top() <= 0xFFFFFFFFu && units < old_reserved / 2) seg->reserved = units;
+            const size_t reserved = seg->reserved;
             size_t new_csz = new_commit - seg_hdr - XFENCE;
             xh_set_inuse(c, new_csz, n, h, true);
             xh_set_fence(xh_fence(seg, h), XH_PINUSE);
@@ -1362,7 +1457,9 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
              * wrongly frees or resizes the block meanwhile finds none here */
             __atomic_store_n(&xh_vblk(c)->magic, (size_t)0, __ATOMIC_RELEASE);
             xh_leave(h, taken);
-            tt_virtual_free(base + new_commit, old_commit - new_commit, MEM_DECOMMIT);
+            if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
+            if (reserved < old_reserved) tt_virtual_free(base + reserved, old_reserved - reserved, MEM_RELEASE);
+            if (const size_t end = std::min(old_commit, reserved); end > new_commit) tt_virtual_free(base + new_commit, end - new_commit, MEM_DECOMMIT);
             __atomic_store_n(&xh_vblk(c)->magic, xheap_magic(p), __ATOMIC_RELEASE);
             return true;
         }
@@ -1919,6 +2016,7 @@ bool tt_heap_give_room(void) { return xh_kept_drop(0); }
 static void *xh_map(size_t size, DWORD type, DWORD prot)
 {
     DWORD err = 0;
+    if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
     void *p = tt_virtual_alloc(NULL, size, type, prot, &err);
     return p || !(lfh_reserve_drop(0) | xh_kept_drop(0)) ? p : tt_virtual_alloc(NULL, size, type, prot, &err);
 }
@@ -2605,8 +2703,10 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     h->commit_routine = commit_fn;
     h->seg0.size = XHEAP_HDR + area + XFENCE;   /* (a fixed heap's segment may be mapped a little longer) */
     h->seg0.reserved = (h->fixed || is_process) ? h->seg0.size : sz;
+    if (h->seg0.size < h->seg0.reserved) h->roomy = &h->seg0;
     h->keep = sz < XSEG_MIN ? XSEG_MIN : sz;   /* retain up to at least 1 MiB as the spare segment */
     h->next_grow = XSEG_MIN;
+    h->fast_limit = h->fast_max = h->fast_room = XFAST_BYTES;
     if (is_process) {
         lfh_state *lfh = lfh_state_create();
         if (!lfh) {
@@ -3245,6 +3345,9 @@ static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE 
         heap_kind k = heap_classify(p);
         if (k == HEAP_BAD || k == HEAP_NOACCESS) { tt_set_last_error(heap_kind_error(k)); return NULL; }
         size_t old = k == HEAP_OURS ? ((const size_t *)p)[-2] : (k == HEAP_PRIVATE ? xh_user_size(p) : 0);
+        /* a big block ends with its last page, however much lies behind it. Windows has 60h bytes (x86: 20h) before the block */
+        const size_t before = TT_64 ? 0x60 : 0x20;
+        if (k == HEAP_PRIVATE && n > old && (xh_chunk(p)->size & XH_VBLK) && (n + before - 1) / 0x1000 != (old + before - 1) / 0x1000) { heap_no_memory(h, flags); return NULL; }
         if (tt_heap_resize_in_place(p, n)) { if (zero) heap_zero_grown(p, old, n); return p; }
         heap_no_memory(h, flags); return NULL;
     }
@@ -4553,6 +4656,8 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
     void *ret = NULL; DWORD err = 0;
     bool zero = f & LMEM_ZEROINIT_;
     if (mem_handle_shaped(h)) {
+        void *np = NULL;   /* the block it moves to, made for one that had np_for bytes */
+        size_t np_for = 0;
         for (;;) {
             void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
             bool do_resize = false, in_place = false;
@@ -4564,6 +4669,9 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             else if (n) {
                 in_place = m->lock && !(f & LMEM_MOVEABLE_);
                 old = m->ptr;
+                /* (a region: others wait until it is not busy any more, so SuspendThread and TerminateThread stop the thread after
+                 * that. So nothing in it touches the program's memory in a way that may fault, and no block is allocated in it) */
+                tt_nosuspend_enter();
                 m->flags |= MEM_BUSY;   /* pin entry across unlocked alloc/copy/zero against GlobalFree+GlobalAlloc ABA */
                 do_resize = true;
             } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
@@ -4576,8 +4684,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             if (!do_resize) break;
 
             bool z = zero || tt_proton_heap_zero;
-            void *np = NULL;
-            bool resized_in_place = false, need_alloc = false;
+            bool resized_in_place = false, need_alloc = false, moved = false;
             size_t old_sz = 0;
             NTSTATUS fault_st = 0;
             bool fault_write = false;
@@ -4655,20 +4762,12 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 size_t cp = old ? (old_sz < n ? old_sz : n) : 0;
                 if (cp && !mem_probe_fault(old, cp, false, &fault_st, &fault_addr))
                     fault_write = false;
-                if (!fault_st) {
-                    np = heap_alloc_moveable_backing(n, !old && zero, xh_room(old ? old_sz : n, n));
-                    if (!np) {
-                        err = ERROR_NOT_ENOUGH_MEMORY;
-                    } else if (old) {
-                        /* (another thread may have protected it since it was looked at: a fault of the program's) */
-                        size_t done = 0;
-                        tt_peek_fault_vm = 0;
-                        if (!tt_poke_copy(np, old, cp, &done)) {
-                            fault_st = mem_fault_status();
-                            fault_addr = (const uint8_t *)old + done;
-                            tt_heap_free(np); np = NULL;
-                        } else if (z) heap_zero_grown(np, old_sz, n);
-                    }
+                if (!fault_st && np && np_for == old_sz) {
+                    /* (another thread may have protected it since it was looked at: a fault of the program's) */
+                    size_t done = 0;
+                    tt_peek_fault_vm = 0;
+                    moved = !cp || tt_poke_copy(np, old, cp, &done);
+                    if (!moved) { fault_st = mem_fault_status(); fault_addr = (const uint8_t *)old + done; }
                 }
             }
 
@@ -4677,9 +4776,10 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             if (m) {
                 m->flags &= ~MEM_BUSY;
                 pthread_cond_broadcast(&mem_idle);
-                if (np) {
+                if (moved) {
                     if (old) { moved_from = old; moved_to = np; free_after = old; }
                     mem_set_ptr(m, np);
+                    np = NULL;
                     m->flags &= ~MEM_DISCARDED;
                     ret = h;
                 } else if (resized_in_place) {
@@ -4687,11 +4787,21 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                     ret = h;
                 }
             } else {
-                if (np) free_after = np;
+                moved = true;
                 if (!fault_st) err = ERROR_INVALID_HANDLE;
             }
             mem_handles_leave();
+            tt_nosuspend_leave();
 
+            if (np) { tt_heap_free(np); np = NULL; }
+            if (need_alloc && !fault_st && !moved) {   /* now that nobody waits for this thread: a block, zero where it has to be, and again */
+                np = heap_alloc_moveable_backing(n, !old && zero, xh_room(old ? old_sz : n, n));
+                np_for = old_sz;
+                if (np && old && z) heap_zero_grown(np, old_sz, n);
+                if (np) continue;
+                err = ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
             if (moved_from) heap_user_info_moved(moved_from, moved_to);
             if (free_after) tt_heap_free(free_after);
             if (fault_st) {
@@ -4701,6 +4811,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             }
             break;
         }
+        if (np) tt_heap_free(np);
     } else if (!mem_fixed_valid(h)) {
         size_t w;
         err = (mem_ptr_shaped(h) && ((uintptr_t)h < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)h - 1, &w)))
@@ -4926,13 +5037,15 @@ bool tt_global_owned_size(const void *p, size_t *n)
 /* test hook (TITANIA_TEST_HOOKS=1, test_heap_threads_1440.exe). 0: how often calls took a lock on the heap's small blocks
  * since it was made, 1: how often a thread gave up its cache of a private heap for another heap, 2: how often one looked
  * whether the heaps of its caches are still there (both from the first question on), 3: how many
- * larger chunks this thread keeps, 4: how often one had to wait for it (counted up to 64) */
+ * larger chunks this thread keeps, 4: how often one had to wait for it (counted up to 64), 5 and 6: from now on it takes
+ * 200 ms to map memory for a heap or to give back the end of a big block, or no longer */
 static WINAPI LONGLONG tt_TitaniaHeapTest(HANDLE h, int op)
 {
     xheap *x = xheap_lookup(h);
     LONGLONG n = 0;
     if (op == 1 || op == 2) lfh_tc_counts = true;
     if (op == 1 || op == 2) return __atomic_load_n(op == 1 ? &lfh_tc_evictions : &lfh_tc_looks, __ATOMIC_RELAXED);
+    if (op == 5 || op == 6) { xh_map_pause = op == 5 ? 200 : 0; return 0; }
     if (!x || (op && op != 3 && op != 4)) return -1;
     if (op == 3) return xtc_p ? xtc_p->nbig : 0;
     if (op == 4) return __atomic_load_n(&x->waits, __ATOMIC_RELAXED);

@@ -91,6 +91,11 @@ static void group_low(void)
     LOW("the process heap", GetProcessHeap());
     LOW("HeapAlloc 100", HeapAlloc(GetProcessHeap(), 0, 100));
     LOW("HeapAlloc 4 MB", HeapAlloc(GetProcessHeap(), 0, 4 * MB));
+    /* it needs its address space itself: little room for a block that grows, and none is kept for one made much smaller */
+    MEMORY_BASIC_INFORMATION m;
+    BYTE *big = HeapReAlloc(GetProcessHeap(), 0, HeapAlloc(GetProcessHeap(), 0, 64 * MB), 64 * MB + 4096);
+    CHECK(big && VirtualQuery(big + 65 * MB, &m, sizeof m) && m.State == MEM_RESERVE && m.RegionSize < 16 * MB);
+    CHECK(big && HeapReAlloc(GetProcessHeap(), 0, big, 20000) && VirtualQuery(big + 32 * MB, &m, sizeof m) && m.State == MEM_FREE);
     HANDLE hp = HeapCreate(0, 0, 0);
     LOW("HeapCreate", hp);
     for (int i = 0; i < 40; i++) { void *p = HeapAlloc(hp, 0, 100000); if (i == 39) LOW("a block of a grown heap", p); }
