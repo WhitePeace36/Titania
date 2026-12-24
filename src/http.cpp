@@ -22,6 +22,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 #include <poll.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <time.h>
@@ -890,11 +891,70 @@ namespace {
 struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
     bool full_in_mem = false, prereq_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
+    bool resolved = false;
+    uint64_t start_ms = 0, ul_ms = 0, ul_chk_ms = 0;
+    curl_off_t last_ul = 0, last_dl = 0;
     uint64_t acked = 0;   /* see quiet_ms */
     uint64_t up_acked = 0;   /* what the server had taken when a waiting writer asked last */
     std::string ck, app_ck_val, ck_url;   /* ck_url: cookie_url of this hop */
     curl_slist *hl = nullptr, *hop_hl = nullptr;   /* the request's headers; for a hop to another origin */
 };
+/* Per-origin active transfer limiter for INTERNET_OPTION_MAX_CONNS_PER_SERVER (SNU-16). */
+struct HostSlots {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::unordered_map<std::string, DWORD> active;
+    /* returns 1: acquired, 0: cancelled, -1: timed out */
+    int acquire(const std::string &origin, DWORD limit, tt_http_req *r, long wait_ms)
+    {
+        timespec dl{};
+        bool bounded = wait_ms > 0;
+        if (bounded) {
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            dl.tv_sec += wait_ms / 1000;
+            dl.tv_nsec += (wait_ms % 1000) * 1000000L;
+            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+        }
+        pthread_mutex_lock(&mu);
+        for (;;) {
+            pthread_mutex_lock(&r->mu);
+            bool c = r->cancel;
+            pthread_mutex_unlock(&r->mu);
+            if (c) { pthread_mutex_unlock(&mu); return 0; }
+            DWORD &cnt = active[origin];
+            if (cnt < limit) { cnt++; pthread_mutex_unlock(&mu); return 1; }
+            int wr = bounded ? pthread_cond_clockwait(&cv, &mu, CLOCK_MONOTONIC, &dl) : pthread_cond_wait(&cv, &mu);
+            if (wr == ETIMEDOUT) {
+                pthread_mutex_unlock(&mu);
+                pthread_mutex_lock(&r->mu);
+                r->timed_out = true;
+                pthread_mutex_unlock(&r->mu);
+                return -1;
+            }
+        }
+    }
+    void release(const std::string &origin)
+    {
+        pthread_mutex_lock(&mu);
+        auto it = active.find(origin);
+        if (it != active.end() && --it->second == 0) active.erase(it);
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+    }
+    void wake()
+    {
+        pthread_mutex_lock(&mu);
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+    }
+};
+HostSlots &host_slots() { static HostSlots *p = new HostSlots; return *p; }
+curl_socket_t on_opensocket(void *u, curlsocktype, struct curl_sockaddr *addr)
+{
+    xfer *x = (xfer *)u;
+    __atomic_store_n(&x->resolved, true, __ATOMIC_RELEASE);
+    return socket(addr->family, addr->socktype | SOCK_CLOEXEC, addr->protocol);
+}
 /* a name or IPv4 address that libcurl compares with cookies as it is */
 bool plain_host(const std::string &host)
 {
@@ -1049,6 +1109,9 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             cu.easy_setopt(x->h, CURLOPT_REQUEST_TARGET, nullptr);
             if (r->status == 303)
                 cu.easy_setopt(x->h, CURLOPT_CUSTOMREQUEST, nullptr);
+            /* Reset DNS/start timer so a redirect to a new host enforces resolve_ms fresh */
+            __atomic_store_n(&x->resolved, false, __ATOMIC_RELEASE);
+            x->start_ms = now_ms();
         } else if (!interim) {
             bool is_chunked = false, is_encoded = false;
             for (const auto &h : r->resp) {
@@ -1061,6 +1124,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
+            r->last_data_ms = now_ms();
             if (auth_wait) r->auth_wait = true;
             else { r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
         }
@@ -1185,18 +1249,56 @@ void look_at_upload(xfer *x)
     if (ti.tcpi_bytes_acked != x->up_acked) x->r->up_moved = now_ms();
     x->up_acked = ti.tcpi_bytes_acked;
 }
-int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+/* (r->mu) Check resolve, send/data-send, and receive/data-receive deadlines; called from on_progress and perform() */
+bool check_timeouts(xfer *x, uint64_t now, curl_off_t ultotal = 0, curl_off_t ulnow = 0)
+{
+    tt_http_req *r = x->r;
+    if (r->timed_out) return true;
+    if (!__atomic_load_n(&x->resolved, __ATOMIC_ACQUIRE) && r->resolve_ms > 0 && x->start_ms && now - x->start_ms >= (uint64_t)r->resolve_ms) {
+        r->timed_out = true;
+        return true;
+    }
+    long sm = (r->send_ms > 0 && r->data_send_ms > 0) ? std::min(r->send_ms, r->data_send_ms)
+            : (r->data_send_ms > 0 ? r->data_send_ms : r->send_ms);
+    bool uploading = x->full_in_mem && r->sent && !r->headers_done && r->upload_total > 0;
+    if (sm > 0 && uploading && x->ul_ms && now - x->ul_chk_ms >= 50) {
+        x->ul_chk_ms = now;
+        bool still_sending = (ultotal > 0 && ulnow < ultotal) || x->last_ul < (curl_off_t)r->upload_total;
+        if (!still_sending) {
+            int outq = 0;
+            curl_socket_t sfd = CURL_SOCKET_BAD;
+            if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &sfd) == CURLE_OK && sfd != CURL_SOCKET_BAD &&
+                !ioctl((int)sfd, TIOCOUTQ, &outq) && outq > 0)
+                still_sending = true;
+        }
+        if (still_sending) {
+            tcp_info ti{};
+            if (tcp_state(x, ti)) {
+                if (ti.tcpi_bytes_acked != x->acked) { x->acked = ti.tcpi_bytes_acked; x->ul_ms = now; r->last_data_ms = now; }
+                else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
+            } else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
+        }
+    }
+    long rm = (r->headers_done && r->data_recv_ms > 0)
+            ? (r->recv_ms > 0 ? std::min(r->recv_ms, r->data_recv_ms) : r->data_recv_ms)
+            : r->recv_ms;
+    if (rm > 0 && r->sent && !r->paused && r->last_data_ms && now - r->last_data_ms > (uint64_t)rm) {
+        if (uint64_t q = quiet_ms(x); q <= (uint64_t)rm) r->last_data_ms = now - q;
+        else { r->timed_out = true; return true; }
+    }
+    return false;
+}
+int on_progress(void *u, curl_off_t, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
+    uint64_t now = now_ms();
     pthread_mutex_lock(&r->mu);
     if (__builtin_expect(r->up_ask, 0)) look_at_upload(x);
     bool cancel = r->cancel, resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
-    if (resume) { r->paused = false; r->last_data_ms = now_ms(); }
-    bool stalled = r->recv_ms > 0 && r->sent && !r->paused && r->last_data_ms && now_ms() - r->last_data_ms > (uint64_t)r->recv_ms;
-    if (stalled)
-        if (uint64_t q = quiet_ms(x); q <= (uint64_t)r->recv_ms) { r->last_data_ms = now_ms() - q; stalled = false; }
-    if (stalled) r->timed_out = true;
-    stalled = r->timed_out;   /* also a writer whose limit is over (wait_for_room) */
+    if (resume) { r->paused = false; r->last_data_ms = now; }
+    if (ulnow > x->last_ul) x->last_ul = ulnow;   /* kernel buffer writes != peer ACK; peer progress is tracked via tcpi_bytes_acked */
+    if (dlnow > x->last_dl) { x->last_dl = dlnow; r->last_data_ms = now; }
+    bool stalled = check_timeouts(x, now, ultotal, ulnow);
     pthread_mutex_unlock(&r->mu);
     if (resume) cu.easy_pause(x->h, CURLPAUSE_CONT);
     return cancel || stalled;
@@ -1284,6 +1386,7 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
             return 1 /* CURL_PREREQFUNC_ABORT */;
         }
     }
+    __atomic_store_n(&x->resolved, true, __ATOMIC_RELEASE);   /* reused connections skip on_opensocket */
     pthread_mutex_lock(&r->mu);
     r->conn_info = std::move(ci);
     r->tls = std::move(t);   /* per request sent: after a redirect, the final server's */
@@ -1292,7 +1395,11 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
     pthread_cond_broadcast(&r->cv);
     while (r->hold_send && !r->send_go && !r->cancel) pthread_cond_wait(&r->cv, &r->mu);
     bool cancel = r->cancel;
-    r->last_data_ms = now_ms();   /* the stall timer starts when the request goes out, not during a slow callback */
+    uint64_t t0 = now_ms();
+    r->last_data_ms = t0;   /* the stall timer starts when the request goes out, not during a slow callback */
+    x->ul_ms = t0; x->ul_chk_ms = t0;
+    tcp_info ti0{};
+    if (tcp_state(x, ti0)) x->acked = ti0.tcpi_bytes_acked;
     pthread_mutex_unlock(&r->mu);
     return cancel ? 1 /* CURL_PREREQFUNC_ABORT */ : 0 /* CURL_PREREQFUNC_OK */;
 }
@@ -1448,14 +1555,26 @@ unsigned ossl_sync_trust()
  * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. */
 /* shortcut: a cancel during a WebSocket upgrade handshake waits for curl_easy_perform's progress poll (up to 1 s);
  * keep the multi handle alive past the transfer if that delay matters. */
-CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
+CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x)
 {
     size_t sch = r->url.find("://");
     std::string origin = r->url.substr(0, sch == std::string::npos ? sch : r->url.find_first_of("/?#", sch + 3));
+    bool slotted = r->max_conns > 0 && !origin.empty();
+    if (slotted) {
+        long wait_ms = (r->connect_ms > 0 && r->total_ms > 0) ? std::min(r->connect_ms, r->total_ms)
+                     : (r->connect_ms > 0 ? r->connect_ms : r->total_ms);
+        int aq = host_slots().acquire(origin, r->max_conns, r, wait_ms);
+        if (aq <= 0) return aq < 0 ? CURLE_OPERATION_TIMEDOUT : CURLE_ABORTED_BY_CALLBACK;
+    }
+    x->start_ms = now_ms();
     CURLM *m = nullptr;
     if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : multi_new();
     if (m && cu.multi_add_handle(m, h) != CURLM_OK) { cu.multi_cleanup(m); m = nullptr; }
-    if (!m) return cu.easy_perform(h);
+    if (!m) {
+        CURLcode ec = cu.easy_perform(h);
+        if (slotted) host_slots().release(origin);
+        return ec;
+    }
     pthread_mutex_lock(&r->mu);
     r->multi = m;
     pthread_mutex_unlock(&r->mu);
@@ -1465,14 +1584,24 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
         if (cu.multi_perform(m, &running) != CURLM_OK) break;
         if (CURLMsg *msg = cu.multi_info_read(m, &left); msg && msg->msg == CURLMSG_DONE) { c = msg->data.result; break; }
         if (!running) break;
+        uint64_t now = now_ms();
         pthread_mutex_lock(&r->mu);
         bool cancel = r->cancel;
+        bool timed_out = check_timeouts(x, now);
         bool resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
-        if (resume) { r->paused = false; r->last_data_ms = now_ms(); }
+        if (resume) { r->paused = false; r->last_data_ms = now; }
         pthread_mutex_unlock(&r->mu);
         if (cancel) { c = CURLE_ABORTED_BY_CALLBACK; break; }   /* removing it unfinished closes its own connection only */
+        if (timed_out) { c = CURLE_OPERATION_TIMEDOUT; break; }
         if (resume) { cu.easy_pause(h, CURLPAUSE_CONT); continue; }
-        if (cu.multi_poll(m, nullptr, 0, 1000, nullptr) != CURLM_OK) break;
+        int poll_ms = 1000;
+        auto cap_ms = [&](long lim) { if (lim > 0) poll_ms = std::min(poll_ms, std::max(50, (int)std::min(lim / 4, 1000L))); };
+        if (!__atomic_load_n(&x->resolved, __ATOMIC_ACQUIRE) && r->resolve_ms > 0) {
+            int64_t rem = (int64_t)r->resolve_ms - (int64_t)(now - x->start_ms);
+            poll_ms = rem <= 0 ? 1 : (int)std::min<int64_t>(poll_ms, rem);
+        }
+        cap_ms(r->send_ms); cap_ms(r->data_send_ms); cap_ms(r->recv_ms); cap_ms(r->data_recv_ms);
+        if (cu.multi_poll(m, nullptr, 0, poll_ms, nullptr) != CURLM_OK) break;
     }
     pthread_mutex_lock(&r->mu);
     r->multi = nullptr;
@@ -1480,8 +1609,9 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
     curl_socket_t s = CURL_SOCKET_BAD;   /* stays bad when the connection was closed: nothing to keep */
     bool kept = b && c == CURLE_OK && cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD;
     cu.multi_remove_handle(m, h);
-    if (kept) box_put_multi(b, std::move(origin), m);
+    if (kept) box_put_multi(b, origin, m);
     else cu.multi_cleanup(m);
+    if (slotted) host_slots().release(origin);
     return c;
 }
 /* WINHTTP_AUTH_SCHEME_* -> CURLAUTH_*: only the scheme the app chose, never a downgrade to Basic; 0: any (WinINet) */
@@ -1634,6 +1764,7 @@ void transfer_one(tt_http_req *r)
     cu.easy_setopt(h, CURLOPT_WRITEFUNCTION, on_body); cu.easy_setopt(h, CURLOPT_WRITEDATA, &x);
     cu.easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
     cu.easy_setopt(h, CURLOPT_XFERINFOFUNCTION, on_progress); cu.easy_setopt(h, CURLOPT_XFERINFODATA, &x);
+    cu.easy_setopt(h, CURLOPT_OPENSOCKETFUNCTION, on_opensocket); cu.easy_setopt(h, CURLOPT_OPENSOCKETDATA, &x);
     if (cu_version >= 0x075000) { cu.easy_setopt(h, CURLOPT_PREREQFUNCTION, on_prereq); cu.easy_setopt(h, CURLOPT_PREREQDATA, &x); }
     if (!has_ua && !r->agent.empty()) cu.easy_setopt(h, CURLOPT_USERAGENT, r->agent.c_str());
     cu.easy_setopt(h, CURLOPT_FOLLOWLOCATION, r->follow ? 1L : 0L);
@@ -1711,7 +1842,7 @@ void transfer_one(tt_http_req *r)
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
-    CURLcode c = perform(r, h, strict_shared ? box : nullptr);
+    CURLcode c = perform(r, h, strict_shared ? box : nullptr, &x);
     if (x.hop_hl) cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.slist_free_all(x.hop_hl);
     char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
@@ -2225,6 +2356,7 @@ void tt_http_cancel(tt_http_req *r)
     if (r->started && !r->done) cancel_locked(r);
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
+    host_slots().wake();
 }
 void tt_http_stop(tt_http_req *r)
 {
@@ -2232,6 +2364,9 @@ void tt_http_stop(tt_http_req *r)
     if (!r->started || r->joined) { pthread_mutex_unlock(&r->mu); return; }
     if (!r->done) cancel_locked(r);
     pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    host_slots().wake();
+    pthread_mutex_lock(&r->mu);
     while (!r->joined) pthread_cond_wait(&r->cv, &r->mu);
     pthread_mutex_unlock(&r->mu);
 }

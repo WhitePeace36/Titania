@@ -1724,12 +1724,21 @@ static void socket_notifications(void)
     CHECK(w.ret == 0 && w.got == 1 && w.e[0].lpCompletionKey == 0x1234 && w.e[0].dwNumberOfBytesTransferred == 7);
     CloseHandle(t);
     SOCKET c, s; tcp_pair(&c, &s);
-    /* persistent edge-triggered input: one notification per arrival, none while nothing new comes */
+#ifndef _WIN64
+    /* Win11 26100 WoW64 (RUN24-ANSWERS.md GT.5, sweep373/382): every ENABLE gets WSAEINVAL (10022); REMOVE still queues 0x80 */
+    CHECK(psn_reg(port, s, (void *)0x51, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == WSAEINVAL);
+    CHECK(psn_reg(port, s, (void *)0x61, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
+    CHECK(psn_next(port, (void *)0x61, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
+    closesocket(s);
+#else
+    /* persistent edge-triggered input: one notification per arrival into an empty buffer (Win11 26100 RUN24 GT.2/GT.8) */
     CHECK(psn_reg(port, s, (void *)0x51, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == 0);
     CHECK(psn_next(port, (void *)0x51, 100) == 0);
     CHECK(send(c, "a", 1, 0) == 1);
     CHECK(psn_next(port, (void *)0x51, 2000) & SOCK_NOTIFY_EVENT_IN);
     CHECK(psn_next(port, (void *)0x51, 200) == 0);   /* (edge: no spinning on the unread byte) */
+    char rb[4];
+    CHECK(recv(s, rb, 1, 0) == 1 && rb[0] == 'a');
     CHECK(send(c, "b", 1, 0) == 1);
     CHECK(psn_next(port, (void *)0x51, 2000) & SOCK_NOTIFY_EVENT_IN);
     /* disabled: nothing; enabled again with data waiting: reported */
@@ -1749,17 +1758,10 @@ static void socket_notifications(void)
     CHECK(psn_reg(port, c, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
     CHECK(psn_next(port, (void *)0x61, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
     CHECK(psn_next(port, (void *)0x61, 200) == 0);
-    /* closing a registered socket wakes a waiter with its SOCK_NOTIFY_EVENT_REMOVE */
+    /* Win11 26100 (RUN24-ANSWERS.md GT.3/GT.8, sweep382): closesocket queues nothing and wakes nobody */
     CHECK(psn_reg(port, s, (void *)0x71, SOCK_NOTIFY_REGISTER_EVENT_HANGUP, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == 0);
-    psn_wait w2 = { port, 0xdeadbeef, 99 };
-    t = CreateThread(NULL, 0, psn_thread, &w2, 0, NULL);
-    Sleep(100);
-    t0 = GetTickCount();
     CHECK(closesocket(s) == 0);
-    CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0);
-    CHECK(GetTickCount() - t0 < 2000);
-    CHECK(w2.ret == 0 && w2.got == 1 && w2.e[0].lpCompletionKey == 0x71 && (UINT32)w2.e[0].dwNumberOfBytesTransferred == SOCK_NOTIFY_EVENT_REMOVE);
-    CloseHandle(t);
+    CHECK(psn_next(port, (void *)0x71, 150) == 0);
     /* a one-shot on an unconnected socket (its host fd is always OUT|HUP, nothing Windows reports) stays
      * quiet without spinning the reactor (bug: re-arming it each pass burnt a core), and fires once connected */
     SOCKET f = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1797,13 +1799,18 @@ static void socket_notifications(void)
     CHECK(psn_reg(port, g, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
     CHECK(psn_next(port, (void *)0x91, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
     closesocket(g);
-    /* misuse */
+#endif
+    /* misuse (runs on both x64 and WoW64 x86 per sweep373) */
     OVERLAPPED_ENTRY e[2]; UINT32 got = 99;
     CHECK(pPSN(NULL, 0, NULL, 0, 1, e, &got) == ERROR_INVALID_HANDLE);
     CHECK(pPSN(port, 0, NULL, 0, 1, NULL, &got) == ERROR_INVALID_PARAMETER);
     CHECK(pPSN(port, 0, NULL, 0, 2, e, &got) == WAIT_TIMEOUT && got == 0);
-    CHECK(psn_reg(port, INVALID_SOCKET, NULL, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == WSAENOTSOCK);
-    CHECK(psn_reg(port, c, NULL, SOCK_NOTIFY_REGISTER_EVENT_IN, 3, 0) == ERROR_INVALID_PARAMETER);
+    {   /* Win11 26100 (RUN24 GT.4, sweep373 reg.no_socket): bad socket fails the whole call with WSAENOTSOCK, registrationResult untouched */
+        SOCK_NOTIFY_REGISTRATION r = { INVALID_SOCKET, NULL, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE, 0xdeadbeef };
+        CHECK(pPSN(port, 1, &r, 0, 0, NULL, NULL) == WSAENOTSOCK && r.registrationResult == 0xdeadbeef);
+    }
+    /* Win11 26100 (RUN24 GT.4, sweep373 reg.op_3): unknown operation sets registrationResult = WSAEINVAL (10022) */
+    CHECK(psn_reg(port, c, NULL, SOCK_NOTIFY_REGISTER_EVENT_IN, 3, 0) == WSAEINVAL);
     closesocket(c);
     CloseHandle(port);
 }

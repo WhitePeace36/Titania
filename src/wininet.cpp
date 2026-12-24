@@ -654,6 +654,8 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     tt_http_apply_sec_flags(r, sec_f | (h->flags & 0x00003000u));
     r->decompress = h->decoding;
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms;
+    r->send_ms = h->send_ms; r->data_send_ms = h->data_send_ms; r->data_recv_ms = h->data_recv_ms;
+    { pthread_mutex_lock(&g_opt_mu); r->max_conns = g_max_conns[0]; pthread_mutex_unlock(&g_opt_mu); }
     r->share = tt_http_share_global();
     r->want_tls = true;   /* the secure-server cache records every https response, also after an http -> https redirect */
     r->upload_total = total;
@@ -1616,7 +1618,9 @@ static DWORD write_piece(inet *h, const void *buf, DWORD n, DWORD *written)
     pthread_mutex_unlock(&h->mu);
     if (closing) return ERR(17);
     tt_http_err why;
-    const bool ok = tt_http_write(h->req, buf, n, h->send_ms > 0 ? h->send_ms : 0, &why);
+    long sm = (h->send_ms > 0 && h->data_send_ms > 0) ? std::min(h->send_ms, h->data_send_ms)
+            : (h->data_send_ms > 0 ? h->data_send_ms : (h->send_ms > 0 ? h->send_ms : 0));
+    const bool ok = tt_http_write(h->req, buf, n, sm, &why);
     if (ok) tt_poke(written, n);
     pthread_mutex_lock(&h->mu);
     h->io_leave();

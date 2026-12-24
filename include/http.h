@@ -65,6 +65,8 @@ struct tt_http_req {
     bool refused_is_answer = false;                           /* !https_to_http: the refused redirect is the answer, else TT_HTTP_HTTPS_TO_HTTP */
     unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
+    long resolve_ms = 0, send_ms = 0, data_send_ms = 0, data_recv_ms = 0;
+    DWORD max_conns = 0;                                      /* 0: unlimited; per-origin active transfer limit */
     long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
     uint64_t upload_total = 0;                                /* request body size (tt_http_write) */
     bool chunked_upload = false;                              /* streaming upload without known Content-Length (Transfer-Encoding: chunked) */

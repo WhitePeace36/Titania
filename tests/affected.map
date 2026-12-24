@@ -11689,3 +11689,13 @@ src/file.cpp                   ^wave_1029_audit32_33\b
 src/file_path.cpp              ^test_file_ops_1440\b
 src/share.cpp                  ^test_file_ops_1440\b
 src/util/sa_copy.h             ^test_file_ops_1440\b
+
+# test_net_sockets_1440: NETST-1, WSK-4, NETST-14, NETST-17, W11-10, NAMESRV-1, SNU-16
+src/ws2_32.cpp                ^test_net_sockets_1440 (fionread|send|w11)\b
+src/ws2_32_sock.cpp           ^test_net_sockets_1440 (fionread|psn|w11)\b
+src/ws2_32_ext.cpp            ^test_net_sockets_1440 (psn|send|w11)\b
+include/http.h                ^test_net_sockets_1440 (http|resolve)\b
+src/http.cpp                  ^test_net_sockets_1440 (http|resolve)\b
+src/winhttp.cpp               ^test_net_sockets_1440 (http|resolve)\b
+src/wininet.cpp               ^test_net_sockets_1440 http\b
+tests/test_net_sockets_1440.c ^test_net_sockets_1440\b

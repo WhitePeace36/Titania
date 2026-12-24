@@ -1145,8 +1145,10 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->cookies = !(h->disabled & 1);
     tt_http_apply_sec_flags(r, h->sec_flags);
     r->decompress = h->decompress != 0;
-    r->connect_ms = (h->connect_ms == 0 || h->connect_ms == 0xFFFFFFFFu) ? 0 : (long)h->connect_ms;
-    r->recv_ms = (h->recv_ms == 0 || h->recv_ms == 0xFFFFFFFFu) ? 0 : (long)h->recv_ms;
+    r->resolve_ms = (h->resolve_ms == 0 || h->resolve_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->resolve_ms, (DWORD)INT_MAX);
+    r->connect_ms = (h->connect_ms == 0 || h->connect_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->connect_ms, (DWORD)INT_MAX);
+    r->send_ms = (h->send_ms == 0 || h->send_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->send_ms, (DWORD)INT_MAX);
+    r->recv_ms = (h->recv_ms == 0 || h->recv_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->recv_ms, (DWORD)INT_MAX);
     r->max_resp_hdr = h->max_resp_hdr ? (h->max_resp_hdr > (16u << 20) ? (16u << 20) : (size_t)h->max_resp_hdr) : (1u << 20);
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
