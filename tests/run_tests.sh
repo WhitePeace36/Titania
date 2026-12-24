@@ -4958,6 +4958,10 @@ run "test_jobs_1440 killed (a member killed with kill -9 while its creator holds
 run "test_jobs_1440 late (KILL_ON_JOB_CLOSE set just before the end of the one that set it, members that hear of it late)" "JOBS late OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=40 ../titania test_jobs_1440.exe late
 run "test_jobs_1440 others (... nor what a system process starts on Windows: the service, COM server, WMI program and MSI custom action a member asked for are in no job of it and live on; the programs of runas and CreateProcessWithLogonW of an elevated member are in it)" "JOBS others OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_COM_LAUNCH_MS=300 ../titania test_jobs_1440.exe others
 run "test_jobs_1440 runas (... the programs of runas and CreateProcessWithLogonW of a member that is not elevated live on)" "JOBS runas OK" env TITANIA_UAC=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe runas
+run "cpu_topo (src/util/cpu_topo.h on made-up /sys trees: P, E and low power E cores, two CCDs, SMT off, holes, NUMA nodes, virtual machines, ARM)" "CPU_TOPO OK" ./cpu_topo
+run "test_cpu_topology_1440 real (records, CPU sets, NUMA calls, WMI and the number of the current processor agree on two of the processors)" "CPU TOPOLOGY OK" sh ../../tests/cpu_topology.sh ../titania real
+run "test_cpu_topology_1440 one (the same where the test may use one processor only)" "CPU TOPOLOGY OK" taskset -c 0 sh ../../tests/cpu_topology.sh ../titania real
+run "test_cpu_topology_1440 tree (the same on a made-up hybrid processor with three NUMA nodes, two batteries and a USB supply)" "CPU TOPOLOGY OK" sh ../../tests/cpu_topology.sh ../titania tree
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

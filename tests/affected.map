@@ -10703,3 +10703,13 @@ src/share.cpp                         ^test_lists_1440\b
 src/msi_rollback.cpp                  ^test_lists_1440\b
 src/util/dir_rm.h                     ^test_lists_1440\b
 src/messages.inc                      ^test_lists_1440\b
+src/util/cpu_topo.h            ^(cpu_topo|test_cpu_topology_1440)\b
+tests/cpu_topo_unix.cpp        ^(cpu_topo|test_cpu_topology_1440)\b
+src/kernel32_sysinfo.cpp       ^(cpu_topo|test_cpu_topology_1440)\b
+src/kernel32_ext.cpp           ^(cpu_topo|test_cpu_topology_1440)\b
+src/ntdll_sysinfo.cpp          ^(cpu_topo|test_cpu_topology_1440)\b
+src/ntdll_thread.cpp           ^(cpu_topo|test_cpu_topology_1440)\b
+src/process_thread.cpp         ^(cpu_topo|test_cpu_topology_1440)\b
+src/wmi.cpp                    ^(cpu_topo|test_cpu_topology_1440)\b
+tests/test_cpu_topology_1440.c ^(cpu_topo|test_cpu_topology_1440)\b
+tests/cpu_topology.sh          ^(cpu_topo|test_cpu_topology_1440)\b

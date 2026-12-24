@@ -599,6 +599,8 @@ extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_yield_ms(void)
 }
 bool tt_yield(void) { return tt_yield_ms(); }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_SwitchToThread(void) { return tt_yield_ms(); }
+/* Linux CPU -> the program's number (bug: Linux' own number, past the processors a program on part of them is told) */
+extern "C" { extern BYTE tt_cpu_index[4096]; }   /* kernel32_sysinfo.cpp */
 #ifdef __x86_64__
 static int rdtscp_cpu_state;   /* 0 = unchecked, 1 = RDTSCP supported, -1 = fallback to sched_getcpu */
 static WINAPI __attribute__((noinline, cold)) DWORD get_cpu_fallback_ms(void)
@@ -619,10 +621,10 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_cpu_fallback_ms(void)
     if (st > 0) {
         uint32_t a_, d_, c_;
         __asm__ volatile("rdtscp" : "=a"(a_), "=d"(d_), "=c"(c_));
-        return c_ & 0xFFFu;
+        return tt_cpu_index[c_ & 0xFFFu];
     }
     int c = sched_getcpu();
-    return c < 0 ? 0 : (DWORD)c;
+    return c < 0 ? 0 : tt_cpu_index[c & 0xFFF];
 }
 #endif
 extern "C" WINAPI __attribute__((no_stack_protector)) DWORD tt_current_cpu_rdtscp_ms(void)
@@ -631,12 +633,12 @@ extern "C" WINAPI __attribute__((no_stack_protector)) DWORD tt_current_cpu_rdtsc
     if (__builtin_expect(__atomic_load_n(&rdtscp_cpu_state, __ATOMIC_RELAXED) > 0, 1)) {
         uint32_t a_, d_, c_;
         __asm__ volatile("rdtscp" : "=a"(a_), "=d"(d_), "=c"(c_));
-        return c_ & 0xFFFu;
+        return tt_cpu_index[c_ & 0xFFFu];
     }
     return get_cpu_fallback_ms();
 #else
     int c = sched_getcpu();
-    return c < 0 ? 0 : (DWORD)c;
+    return c < 0 ? 0 : tt_cpu_index[c & 0xFFF];
 #endif
 }
 static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetCurrentProcessorNumber(void)
