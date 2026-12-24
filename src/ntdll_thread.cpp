@@ -1150,15 +1150,14 @@ static WINAPI TT_NOSP void *tt_RtlGetCurrentPeb(void)
     return __builtin_expect(tt_thread_has_teb_ms(), 1) ? *(void *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
 }
 static WINAPI ULONG tt_NtGetCurrentProcessorNumber(void) { API(g, "kernel32", GetCurrentProcessorNumber, DWORD (WINAPI *GetCurrentProcessorNumber_t)(void)); return g(); }
+extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp */
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number; BYTE Reserved; };
 static_assert(sizeof(PROCESSOR_NUMBER_) == 4, "PROCESSOR_NUMBER size");
 static WINAPI NTSTATUS tt_NtGetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *proc)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(proc, sizeof *proc, &pst)) return pst;
-    int c = sched_getcpu();
-    if (c < 0) c = 0;
-    PROCESSOR_NUMBER_ pn = { (WORD)(c / 64), (BYTE)(c % 64), 0 };
+    PROCESSOR_NUMBER_ pn = { 0, (BYTE)tt_current_cpu_rdtscp_ms(), 0 };
     memcpy(proc, &pn, sizeof pn);
     return ST_SUCCESS;
 }
