@@ -1,7 +1,7 @@
 /* NT asynchronous I/O requests, see nt_io.h. Completions come on native threads too: nothing here touches a TEB. */
 #include "nt_io.h"
+#include "iocp_post.h"
 
-extern void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
 extern void tt_iocp_post_deferred(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb);
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_pipe_transfer_pends(tt_object *o);
@@ -153,6 +153,7 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     tt_object *port = o && !r->apc && r->ctx && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
     char *io = (char *)r->iosb;
+    tt_iocp_announce(port);
     if (tt_poke((ULONG_PTR *)(io + sizeof(void *)), bytes)) tt_poke<true>((DWORD *)io, status);
     tt_ov_wake_if_needed(r->iosb);
     r->ov.InternalHigh = bytes;
@@ -165,7 +166,7 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     if (r->apc) tt_nt_queue_apc(r->thread, r->apc, r->ctx, r->iosb);
     else if (port) {
         if (__builtin_expect(tt_debug >= 1, 0)) trace_nt_io_done(r->iosb, r->ctx, status, bytes, r->ev, port);
-        tt_iocp_post(port, key, r->ctx, status, bytes);
+        tt_iocp_post_announced(port, key, r->ctx, status, bytes);
     }
     req_unref(r, 1);
 }

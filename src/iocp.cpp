@@ -28,6 +28,7 @@
 #include "frame_trace.h"
 #include "nt_due.h"
 #include "nt_io.h"
+#include "iocp_post.h"
 #include "util/count_lock.h"
 #include "console_session.h"
 #include "nt_hook_call.h"
@@ -208,6 +209,7 @@ struct alignas(64) port {
     alignas(64) uint64_t id = __atomic_add_fetch(&g_port_id_seq, 1, __ATOMIC_RELAXED);
     packet *ring = nullptr; uint32_t cap = 0, head = 0, count = 0;
     uint32_t pub_sig = 0;                /* last value published to obj->u.iocp.queued (avoids redundant cross-core writes) */
+    uint32_t announced = 0;              /* packets on their way whose result the program may have seen (iocp_post.h) */
     waiter *waiters = nullptr;           /* most recent first */
     bool closed = false;                 /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
     tt_object *obj = nullptr;            /* the port object (u.iocp.queued mirrors signaled state) */
@@ -331,6 +333,20 @@ int spin_iters = -1;
 __thread unsigned spin_misses, spin_skips;
 
 enum { PR_OK, PR_TIMEOUT, PR_ABANDONED, PR_ALERTED };
+/* A look at the port that found nothing while a packet was announced: the completer is a few instructions away, or lost
+ * its processor there. self: the looking thread's own entry on the stack, if any (another thread's gets the packet).
+ * true: look again; false: enough (1 s) */
+WINAPI __attribute__((noinline, cold)) bool ms_announced_wait(port *p, const waiter *self)
+{
+    for (unsigned round = 0; round < 64 + 20000; round++) {
+        if (!__atomic_load_n(&p->announced, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->count, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->waiters, __ATOMIC_ACQUIRE) != self || __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) return true;
+        if (round < 32) for (int i = 0; i < 32; i++) __builtin_ia32_pause();
+        else if (round < 64) sched_yield();
+        else usleep(50);
+    }
+    return false;
+}
 /* Slow path of port_remove: entered with port_lock held and the ring empty; queues w, then drops the lock to sleep. */
 WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
 {
@@ -400,6 +416,12 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
         }
         if (cancelled || alerted || expired) {
             port_lock(p);
+            bool coming = !cancelled && !alerted && p->waiters == &w && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(coming, 0)) {
+                port_unlock(p);
+                if (ms_announced_wait(p, &w)) continue;
+                port_lock(p);
+            }
             bool mine = __atomic_load_n(&w.state, __ATOMIC_RELAXED) == W_WAITING && unlink_waiter(p, &w);
             if (mine) w.state = W_GONE;
             port_unlock(p);
@@ -434,6 +456,7 @@ WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, DW
 {
     *got = 0;
     tt_thread *me = tt_current();
+again:
     port_lock(p);
     if (__builtin_expect(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_TIMEOUT; }
     if (__builtin_expect(alertable && tls_iocp_id != p->id && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_ALERTED; }
@@ -450,12 +473,18 @@ WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, DW
     if (__builtin_expect(p->closed, 0)) { port_unlock(p); return PR_ABANDONED; }
     if (__builtin_expect(alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_ALERTED; }
     tls_iocp_id = p->id;
-    if (ms == 0) { port_unlock(p); return PR_TIMEOUT; }
+    if (ms == 0) {
+        bool coming = !p->waiters && __atomic_load_n(&p->announced, __ATOMIC_ACQUIRE);   /* (a waiting thread gets it, not this one) */
+        port_unlock(p);
+        if (__builtin_expect(coming, 0) && ms_announced_wait(p, nullptr)) goto again;
+        return PR_TIMEOUT;
+    }
     return port_remove_wait(p, me, out, max, got, ms, alertable, cancel_flag);
 }
 /* an APC ended an alertable wait: run the queued APCs without touching user_alerted */
 WINAPI __attribute__((noinline, cold)) void run_apcs_now(void) { tt_run_apcs(); }
 /* 1: queued in the ring, 0: handed to a waiting thread (or the sink, or no port), -1: no memory to queue it */
+template <bool announced = false>
 WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag, void *deferred_iosb = nullptr)
 {
     port *p = port_of(o);
@@ -463,6 +492,7 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
     if (__builtin_expect(p->sink != NULL, 0)) { ms_call_sink(p, key, ov, status, bytes); return 0; }
     packet pk = { key, ov, status, bytes, wcp_tag, deferred_iosb };
     port_lock(p);
+    if constexpr (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
     waiter *w = p->waiters;
     if (!w) {
         if (__builtin_expect(!ring_push(p, pk), 0)) { port_unlock(p); return -1; }
@@ -492,6 +522,25 @@ bool tt_iocp_post_wcp(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG
 void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
 {
     iocp_post_wcp_ms(o, key, ov, status, bytes, 0);
+}
+extern void tt_test_io_pause(int when);
+static const bool test_pauses = getenv("TITANIA_TEST_IO_PAUSE") != nullptr;   /* asked first where every completion passes */
+/* (a thread pool's port has no queue anybody could look into) */
+void tt_iocp_announce(tt_object *o)
+{
+    port *p = port_of(o);
+    if (!p || p->sink) return;
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&p->announced, 1u, __ATOMIC_SEQ_CST);
+}
+void tt_iocp_post_announced(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
+{
+    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(11);
+    port *p = port_of(o);
+    if (!p) return;
+    if (p->sink) { iocp_post_wcp_ms(o, key, ov, status, bytes, 0); return; }
+    iocp_post_wcp_ms<true>(o, key, ov, status, bytes, 0);
+    tt_nosuspend_leave();
 }
 void tt_iocp_post_deferred(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb)
 {
@@ -675,10 +724,11 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
     bool want_port = o && !no_port && !(sync_success && (o->port_flags & 1));
     tt_object *port = want_port ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
+    tt_iocp_announce(port);
     tt_ov_store(ov, status, bytes);
     ov_wake_if_needed(ov);
     if (e) tt_event_set(e.get());
-    if (port) tt_iocp_post(port, key, ov, status, bytes);
+    if (port) tt_iocp_post_announced(port, key, ov, status, bytes);
     else if (want_port && o->type == TT_OBJ_FILE && o->u.file.pipe) {
         extern void tt_pipe_rioc_complete(tt_object *o, void *ov, DWORD status, ULONG_PTR bytes);
         tt_pipe_rioc_complete(o, ov, status, bytes);
@@ -946,15 +996,15 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens,
  * 7: a thread that has completed a connection's requests, before it counts itself out, 8: after that, before it looks for sleepers,
  * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue;
- * 10: tt_test_until_closed */
+ * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet */
 static int test_io_pause_ms(int when)
 {
-    struct pause { int ms[11]; };
+    struct pause { int ms[12]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
-                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
+                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11]);
         return r;
     }();
     return p.ms[when];

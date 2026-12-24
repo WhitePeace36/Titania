@@ -16,6 +16,7 @@
 #include "util/poll_eintr.h"
 #include "util/vm_known.h"
 #include "nt_io.h"
+#include "iocp_post.h"
 #include "util/known_wait.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
@@ -2236,11 +2237,12 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
         tt_object *o = op->owner;
         tt_object *port = o && !no_port && !(sync && (o->port_flags & 1)) ? o->port : nullptr;
         ULONG_PTR key = port ? o->port_key : 0;
+        tt_iocp_announce(port);
         tt_ov_store(op->ov, status, bytes);
         op_clear_busy(op);
         tt_ov_wake_if_needed(op->ov);
         if (e) tt_event_set(e.get());
-        if (port) tt_iocp_post(port, key, op->ov, status, bytes);
+        if (port) tt_iocp_post_announced(port, key, op->ov, status, bytes);
     } else tt_overlapped_complete(op->owner, op->ov, status, bytes, sync);
     discard(op);
 }
