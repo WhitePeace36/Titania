@@ -22,6 +22,7 @@
 #include "util/close_error.h"
 #include "util/file_save.h"
 #include "util/endian.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdio>
@@ -334,14 +335,6 @@ bool read_file(const std::u16string &path, std::vector<char> &out, DWORD *err)
     ch(h);
     return ok;
 }
-std::u16string widen(const char *s)
-{
-    std::u16string r;
-    if (!s) return r;
-    int n = tt_utf8_to_utf16(s, -1, nullptr, 0);
-    if (n > 0) { r.resize((size_t)n); tt_utf8_to_utf16(s, -1, (WCHAR *)r.data(), n); r.resize((size_t)n - 1); }
-    return r;
-}
 std::u16string dir_of(const std::u16string &p)
 {
     size_t s = p.find_last_of(u"\\/");
@@ -359,7 +352,8 @@ struct std_include final : ID3DInclude_ {
     {
         (void)type;
         if (!name || !data || !bytes) return E_INVALIDARG_;
-        std::u16string n = widen(name), dir = base;
+        /* #include "..." codepage inside HLSL source is unrecorded on Windows; keep main's UTF-8 decode. */
+        std::u16string n = tt_utf8_to_u16(name), dir = base;
         for (auto *f : files) if (parent && f->data.data() == parent) dir = f->dir;
         opened *o = new (std::nothrow) opened();
         if (!o) return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
@@ -672,9 +666,10 @@ HRESULT no_compiler(ID3DBlob_ **errors)
     if (errors) new_blob_impl(msg, sizeof msg, errors);
     return MOD_NOT_FOUND;
 }
-template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                                       const char *entry, const char *target, UINT flags, UINT eff, UINT sflags, const void *sdata,
-                                       SIZE_T ssize, ID3DBlob_ **shader, ID3DBlob_ **errors)
+template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const char *file, const WCHAR *wide_file,
+                                            const SHADER_MACRO *defs, ID3DInclude_ *inc, const char *entry, const char *target,
+                                            UINT flags, UINT eff, UINT sflags, const void *sdata, SIZE_T ssize,
+                                            ID3DBlob_ **shader, ID3DBlob_ **errors)
 {
     if (shader) {
         if (!tt_mem_writable(shader, sizeof(*shader))) return E_INVALIDARG_;
@@ -690,7 +685,10 @@ template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char
     if (size > 0 && !tt_mem_readable(data, size)) return E_INVALIDARG_;
     if (!load()) return no_compiler(errors);
     std_include si;
-    if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
+    if (inc == STANDARD_INCLUDE) {
+        si.base = dir_of(wide_file ? std::u16string((const char16_t *)wide_file) : tt_acp_to_u16(file));
+        inc = &si;
+    }
     ID3DBlob_ *discard = nullptr;
     ID3DBlob_ **out_shader = shader ? shader : &discard;
     HRESULT hr = vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, out_shader, errors, V);
@@ -698,6 +696,12 @@ template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char
     if (hr == E_NOTIMPL) hr = D3DERR_INVALIDCALL_;
     if (hr >= 0 && shader && *shader) fix_dxbc_sig_masks(*shader);
     return hr;
+}
+template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
+                                       const char *entry, const char *target, UINT flags, UINT eff, UINT sflags, const void *sdata,
+                                       SIZE_T ssize, ID3DBlob_ **shader, ID3DBlob_ **errors)
+{
+    return compile2_impl<V>(data, size, file, nullptr, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, shader, errors);
 }
 template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
                                               ID3DBlob_ **out, ID3DBlob_ **err)
@@ -707,7 +711,7 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     if (!d || !out) return E_INVALIDARG_;
     if (!load() || (!vk.preprocess && !vk.preprocess47)) return no_compiler(err);
     std_include si;
-    if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
+    if (inc == STANDARD_INCLUDE) { si.base = dir_of(tt_acp_to_u16(file)); inc = &si; }
     /* vkd3d before 2.1 preprocesses like 47 only; the preprocessor is the same for 46 */
     return vk.preprocess ? vk.preprocess(d, n, file, defs, inc, out, err, V) : vk.preprocess47(d, n, file, defs, inc, out, err);
 }
@@ -763,7 +767,7 @@ ID3DInclude_ *StdIncludeHolder::resolve(ID3DInclude_ *inc, const char *base_file
     if (inc != STANDARD_INCLUDE) return inc;
     auto *si = new (std::nothrow) std_include();
     if (!si) return nullptr;
-    si->base = dir_of(widen(base_file));
+    si->base = dir_of(tt_acp_to_u16(base_file));
     impl = si;
     return si;
 }
@@ -1015,7 +1019,7 @@ static WINAPI HRESULT tt_D3DCompileFromFile(const WCHAR *file, const SHADER_MACR
     DWORD e = 0;
     if (!read_file((const char16_t *)file, src, &e)) return hr_from_win32(e);
     tt::U8 name(file);
-    return compile2<47>(src.data(), src.size(), name.c_str(), defs, inc, entry, target, flags, eff, 0, nullptr, 0, shader, err);
+    return compile2_impl<47>(src.data(), src.size(), name.c_str(), file, defs, inc, entry, target, flags, eff, 0, nullptr, 0, shader, err);
 }
 
 /* ---- version-independent ---- */

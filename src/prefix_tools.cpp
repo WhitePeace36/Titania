@@ -12,11 +12,15 @@
 #include "util/proc_id.h"
 #include "util/runtime_exe.h"
 #include "util/home_dir.h"
+#include "util/run_dir.h"
+#include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/fs.h>
+#include <linux/input.h>
 #include <linux/landlock.h>
 #include <linux/openat2.h>
 #include <poll.h>
@@ -900,6 +904,70 @@ void landlock_add_path(int ruleset_fd, const char *path, uint64_t handled, bool 
     close(fd);
 }
 
+void landlock_add_dir_list_only(int ruleset_fd, const char *path, uint64_t handled)
+{
+    if (!path || !*path) return;
+    int fd = open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    uint64_t allowed = LANDLOCK_ACCESS_FS_READ_DIR & handled;
+    if (allowed) {
+        struct landlock_path_beneath_attr pb = {};
+        pb.allowed_access = allowed;
+        pb.parent_fd = fd;
+        (void)syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
+    }
+    close(fd);
+}
+
+bool evdev_is_controller(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t keyb[KEY_CNT / 8 + 1] = {}, absb[ABS_CNT / 8 + 1] = {};
+    bool ok = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keyb), keyb) >= 0 &&
+              ioctl(fd, EVIOCGBIT(EV_ABS, sizeof absb), absb) >= 0 &&
+              ((keyb[BTN_SOUTH / 8] & (1u << (BTN_SOUTH % 8))) ||
+               (keyb[BTN_JOYSTICK / 8] & (1u << (BTN_JOYSTICK % 8)))) &&
+              (absb[ABS_X / 8] & (1u << (ABS_X % 8)));
+    close(fd);
+    return ok;
+}
+
+bool hidraw_is_controller(const char *dev_name)
+{
+    char p[PATH_MAX];
+    if ((size_t)snprintf(p, sizeof p, "/sys/class/hidraw/%s/device/report_descriptor", dev_name) >= sizeof p) return false;
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t buf[4096];
+    ssize_t n = tt_read_some_fd(fd, buf, sizeof buf);
+    close(fd);
+    if (n <= 0) return false;
+    uint32_t page = 0;
+    int depth = 0;
+    for (ssize_t i = 0; i < n;) {
+        uint8_t b = buf[i++];
+        if (b == 0xFE) {   /* long item */
+            if (i + 1 >= n) break;
+            i += 2 + (ssize_t)buf[i];
+            continue;
+        }
+        int sz = b & 3;
+        if (sz == 3) sz = 4;
+        if (i + sz > n) break;
+        uint32_t val = 0;
+        for (int k = 0; k < sz; k++) val |= (uint32_t)buf[i + k] << (k * 8);
+        i += sz;
+        uint8_t tag = b & 0xFC;
+        if (tag == 0x04) page = val;                        /* Usage Page */
+        else if (tag == 0x08 && depth == 0) {               /* top-level Usage */
+            if (page == 1 && (val == 4 || val == 5 || val == 8)) return true;   /* Joystick, Gamepad, Multi-axis */
+        } else if (tag == 0xA0) depth++;                    /* Collection */
+        else if (tag == 0xC0 && depth > 0) depth--;         /* End Collection */
+    }
+    return false;
+}
+
 void landlock_add_colon_dirs(int ruleset_fd, const char *env_val, uint64_t handled, bool rw, bool exec)
 {
     if (!env_val || !*env_val) return;
@@ -952,6 +1020,36 @@ std::string canonicalize_existing_ancestor(const char *unix_abs)
         }
         if (cur == "/") return "";
     }
+}
+
+/* Resolve an absolute Unix path canonically (normalizing lexical . / .. / // and resolving existing
+ * ancestors/symlinks) and reject empty paths or "/" so sandbox allowlists can never widen to host root. */
+std::string canonical_nonroot(const char *p)
+{
+    if (!p || p[0] != '/') return "";
+    std::vector<std::string> parts;
+    const char *s = p;
+    while (*s) {
+        while (*s == '/') s++;
+        const char *e = s;
+        while (*e && *e != '/') e++;
+        if (e == s) break;
+        size_t len = (size_t)(e - s);
+        if (len == 1 && s[0] == '.') {
+            /* skip */
+        } else if (len == 2 && s[0] == '.' && s[1] == '.') {
+            if (!parts.empty()) parts.pop_back();
+        } else {
+            parts.emplace_back(s, len);
+        }
+        s = e;
+    }
+    if (parts.empty()) return "";
+    std::string norm;
+    for (const std::string &c : parts) { norm.push_back('/'); norm += c; }
+    std::string canon = canonicalize_existing_ancestor(norm.c_str());
+    if (canon.empty() || canon == "/") return "";
+    return canon;
 }
 
 std::atomic<int> landlock_ruleset_fd{ -1 };   /* kept open (O_CLOEXEC) on non-TSYNC kernels for hbroker remote threads */
@@ -1155,16 +1253,54 @@ bool tt_landlock_apply(const char *exe_unix)
 
     landlock_add_path(rfd, "/dev/shm", handled, true, false);
     landlock_add_path(rfd, "/dev/dri", handled, true, false);
-    for (const char *dev : { "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty", "/dev/pts" })
+    for (const char *dev : { "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty", "/dev/pts", "/dev/ptmx" })
         landlock_add_path(rfd, dev, handled, true, false);
+
+    /* NVIDIA device nodes (/dev/nvidia*) and game-controller hidraw nodes (never keyboards/mice/security keys). */
+    if (DIR *dd = opendir("/dev")) {
+        while (struct dirent *de = readdir(dd)) {
+            if (!strncmp(de->d_name, "nvidia", 6)) {
+                landlock_add_path(rfd, (std::string("/dev/") + de->d_name).c_str(), handled, true, false);
+            } else if (!strncmp(de->d_name, "hidraw", 6) && hidraw_is_controller(de->d_name)) {
+                landlock_add_path(rfd, (std::string("/dev/") + de->d_name).c_str(), handled, true, false);
+            }
+        }
+        closedir(dd);
+    }
+
+    /* Controllers under /dev/input (and TITANIA_INPUT_DIR): allow directory listing for discovery/inotify,
+     * plus RW only on joystick and verified gamepad event nodes (never host keyboards or mice). */
+    std::string in_dir = canonical_nonroot(getenv("TITANIA_INPUT_DIR"));
+    if (in_dir.empty()) in_dir = "/dev/input";
+    landlock_add_dir_list_only(rfd, in_dir.c_str(), handled);
+    if (DIR *id = opendir(in_dir.c_str())) {
+        while (struct dirent *de = readdir(id)) {
+            if (!strncmp(de->d_name, "js", 2)) {
+                landlock_add_path(rfd, (in_dir + "/" + de->d_name).c_str(), handled, true, false);
+            } else if (!strncmp(de->d_name, "event", 5)) {
+                std::string ep = in_dir + "/" + de->d_name;
+                if (evdev_is_controller(ep.c_str())) landlock_add_path(rfd, ep.c_str(), handled, true, false);
+            }
+        }
+        closedir(id);
+    }
 
     const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
     if (const char *wl = getenv("WAYLAND_DISPLAY"); wl && *wl) {
         std::string wp = wl[0] == '/' ? std::string(wl) : (xdg_rt && *xdg_rt ? std::string(xdg_rt) + "/" + wl : "");
         if (!wp.empty()) landlock_add_path(rfd, wp.c_str(), handled, true, false);
     }
+    const char *shobj_pfx = tt_prefix ? tt_prefix : "";
+    char shobj_name[64];
+    snprintf(shobj_name, sizeof shobj_name, "titania-%08llx-%llx",
+             (unsigned long long)(tt_fnv1a_64(shobj_pfx, strlen(shobj_pfx)) & 0xFFFFFFFFu),
+             (unsigned long long)tt_pidns_id());
+    for (const char *sdir_name : { "titania-share", "titania-pipes", "titania-jobs", (const char *)shobj_name }) {
+        char sbuf[PATH_MAX];
+        if (tt_shared_run_dir(sdir_name, sbuf, sizeof sbuf))
+            landlock_add_path(rfd, sbuf, handled, true, false);
+    }
     if (xdg_rt && *xdg_rt) {
-        landlock_add_path(rfd, (std::string(xdg_rt) + "/titania-share").c_str(), handled, true, false);
         landlock_add_path(rfd, (std::string(xdg_rt) + "/titania-cred-" + std::to_string((unsigned)getuid())).c_str(), handled, true, false);
         landlock_add_path(rfd, (std::string(xdg_rt) + "/pipewire-0").c_str(), handled, true, false);
         if (const char *pw = getenv("PIPEWIRE_REMOTE"); pw && *pw) {
@@ -1172,13 +1308,34 @@ bool tt_landlock_apply(const char *exe_unix)
             landlock_add_path(rfd, pp.c_str(), handled, true, false);
         }
     } else {
-        landlock_add_path(rfd, ("/tmp/titania-share-" + std::to_string((unsigned)getuid())).c_str(), handled, true, false);
         landlock_add_path(rfd, ("/tmp/titania-cred-" + std::to_string((unsigned)getuid())).c_str(), handled, true, false);
     }
-    for (const char *sc_var : { "MESA_SHADER_CACHE_DIR", "__GL_SHADER_DISK_CACHE_PATH", "VKD3D_SHADER_CACHE_PATH" }) {
-        if (const char *v = getenv(sc_var); v && v[0] == '/')
-            landlock_add_path(rfd, v, handled, true, false);
+    for (const char *sc_var : { "MESA_SHADER_CACHE_DIR", "__GL_SHADER_DISK_CACHE_PATH", "VKD3D_SHADER_CACHE_PATH", "DXVK_STATE_CACHE_PATH" }) {
+        std::string v = canonical_nonroot(getenv(sc_var));
+        if (!v.empty()) {
+            (void)mkdir(v.c_str(), 0700);
+            landlock_add_path(rfd, v.c_str(), handled, true, false);
+        }
     }
+    /* Specific GPU driver shader caches and Titania's own cache under XDG_CACHE_HOME / ~/.cache
+     * (never allow ~/.cache or $HOME as a whole; pre-create driver dirs so Landlock can attach rules). */
+    std::string home_canon = canonical_nonroot(getenv("HOME"));
+    std::string cache_root = canonical_nonroot(getenv("XDG_CACHE_HOME"));
+    if (cache_root.empty() && !home_canon.empty()) cache_root = home_canon + "/.cache";
+    if (!cache_root.empty() && cache_root != "/") {
+        (void)mkdir(cache_root.c_str(), 0700);
+        for (const char *sub : { "mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders", "titania" }) {
+            std::string p = cache_root + "/" + sub;
+            (void)mkdir(p.c_str(), 0700);
+            landlock_add_path(rfd, p.c_str(), handled, true, false);
+        }
+        if (access("/dev/nvidiactl", F_OK) == 0)
+            (void)mkdir((cache_root + "/nvidia").c_str(), 0700);
+        for (const char *opt_sub : { "nvidia", "AMD", "intel_shader_cache", "fontconfig" })
+            landlock_add_path(rfd, (cache_root + "/" + opt_sub).c_str(), handled, true, false);
+    }
+    if (!home_canon.empty())
+        landlock_add_path(rfd, (home_canon + "/.nv").c_str(), handled, true, false);
 
     /* RO+EXEC rules: Titania binary dir, sibling deps/arch dirs, launched .exe dir, system libs. */
     char self[PATH_MAX];
