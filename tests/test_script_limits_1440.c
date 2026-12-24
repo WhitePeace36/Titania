@@ -1,7 +1,7 @@
 /* JScript and VBScript: no loop, array, text or expression ends silently at a number (SSPD-1 to SSPD-8, RSSP-1, RSSP-2).
  *   test_script_limits_1440 turns | arrays | json | expr | vbs | cells | stop | place
- * and what the review of that found (RSLM-1 to RSLM-3):
- *   test_script_limits_1440 levels | memory
+ * and what the review of that found (RSLM-1 to RSLM-4):
+ *   test_script_limits_1440 levels | memory | recursion
  *   test_script_limits_1440 levels SHAPE N     (one of the shapes, N levels; the measurement for the table in levels)
  *   test_script_limits_1440 cost put|get N     (for tests/count_instructions.py) */
 #define COBJMACROS
@@ -300,13 +300,14 @@ static void place(void)   /* SSPD-4: an error in a block is at its own line and 
 }
 
 /* RSLM-1: at least as many levels as before the end of the stack was looked at, in a thread of 1 MB (the main thread of a program
- * that MSVC has linked). */
+ * that MSVC has linked). VBScript's Functions did not call themselves at all. */
 static const struct { const char *name; BOOL vbs; int n32, n64; const char *code, *run; } shape[] = {
     { "cond", FALSE, 126, 126, "function d(k) { return k ? d(k - 1) + 1 : 0; }", "r = d(%d);" },
     { "block", FALSE, 63, 63, "function d(k) { if (k) { var x = d(k - 1); return x + 1; } return 0; }", "r = d(%d);" },
     { "method", FALSE, 126, 126, "var o = { f: function (k) { return k ? this.f(k - 1) + 1 : 0; } };", "r = o.f(%d);" },
     { "try", FALSE, 49, 49, "function d(k) { for (;;) { try { if (!k) return 0; return 1 + d(k - 1); } finally { n = k; } } }", "r = d(%d);" },
-    { "sub", TRUE, 126, 126, "Sub d(k)\n If k > 0 Then\n  r = r + 1\n  d k - 1\n End If\nEnd Sub", "r = 0\nd %d" } };
+    { "sub", TRUE, 126, 126, "Sub d(k)\n If k > 0 Then\n  r = r + 1\n  d k - 1\n End If\nEnd Sub", "r = 0\nd %d" },
+    { "function", TRUE, 80, 80, "Function d(k)\n If k > 0 Then\n  d = d(k - 1) + 1\n Else\n  d = 0\n End If\nEnd Function", "r = d(%d)" } };
 static const char *only; static int only_n;
 static DWORD WINAPI levels(void *unused)
 {
@@ -329,6 +330,30 @@ static DWORD WINAPI levels(void *unused)
         stop();
     }
     CoUninitialize(); return 0;
+}
+
+static void recursion(void)   /* RSLM-4: in a Function its name with parentheses is a call, alone the variable for the result */
+{
+    start(TRUE);
+    IS("Dim r, o\nFunction fact(n)\n If n < 2 Then fact = 1 Else fact = n * fact(n - 1)\nEnd Function\nr = fact(5) & \" \" & fact(1) & \" \" & Fact(10)", "r", "120 1 3628800");
+    IS("Function gcd(a, b)\n If b = 0 Then\n  gcd = a\n Else\n  gcd = GCD(b, a Mod b)\n End If\nEnd Function\nFunction fib(n)\n fib = n\n If n > 1 Then fib = fib(n - 1) + fib(n - 2)\nEnd Function\nr = gcd(48, 36) & \" \" & fib(11)", "r", "12 89");
+    IS("Function even(n)\n If n = 0 Then even = True Else even = odd(n - 1)\nEnd Function\nFunction odd(n)\n If n = 0 Then odd = False Else odd = even(n - 1)\nEnd Function\nr = even(10) & odd(10) & even(7)", "r", "TrueFalseFalse");
+    /* the bare name: its own value */
+    IS("Function three\n three = 1\n three = three + 1\n If three = 2 Then three = three * 2 - 1\nEnd Function\nr = three() & three()", "r", "33");
+    IS("Dim c\nFunction down()\n c = c - 1\n If c > 0 Then down = \"-\" & down() Else down = \".\"\nEnd Function\nc = 4\nr = down", "r", "---.");
+    IS("Function lst(n)\n lst = Array(n, n + 1)\n If n > 0 Then lst = lst(n - 1)\nEnd Function\nr = lst(3)(1) & UBound(lst(0))", "r", "11");   /* an array as the result, too */
+    IS("Function arr\n arr = Array(7, 8)\n arr = arr(1)\nEnd Function\nr = arr", "r", "8");   /* (a call with an argument cannot be meant) */
+    IS("Function dic\n Set dic = CreateObject(\"Scripting.Dictionary\")\n dic.Add \"a\", 5\n c = dic(\"a\") + dic.Count\nEnd Function\nSet o = dic()\nr = c & o.Count", "r", "61");
+    /* as a statement, with Call, by reference, in Eval */
+    IS("Dim t\nFunction walk(n)\n t = t & n\n If n > 1 Then walk n - 1\n If n = 3 Then Call walk(n - 1)\n walk = n\nEnd Function\nr = walk(3) & t", "r", "332121");
+    IS("Function inc(ByRef n, k)\n Dim x\n n = n + 1\n If k > 0 Then x = inc(n, k - 1)\n inc = n\nEnd Function\nt = 0\nr = inc(t, 3) & t", "r", "44");
+    IS("Function viaeval(n)\n If n > 0 Then viaeval = Eval(\"viaeval(n - 1)\") + 1 Else viaeval = 0\nEnd Function\nr = viaeval(4)", "r", "4");
+    /* in a class: Function, Property Get, the members of the object stay reachable */
+    IS("Class Calc\n Public step\n Public Function Sum(n)\n  If n > 0 Then Sum = Sum(n - 1) + step Else Sum = 0\n End Function\n Public Property Get Fac(n)\n  If n < 2 Then Fac = 1 Else Fac = n * Fac(n - 1)\n End Property\n"
+       " Public Property Get Own\n  Own = 4\n  Own = Own + step\n End Property\n Public Function Walk(n)\n  step = step + 1\n  If n > 0 Then Walk n - 1\n  Walk = step\n End Function\nEnd Class\n"
+       "Set o = New Calc\no.step = 2\nr = o.Sum(5) & \" \" & o.Fac(5) & \" \" & o.Own & \" \" & o.Walk(3)", "r", "10 120 6 6");
+    IS("Class Node\n Public v\nEnd Class\nFunction chain(n)\n Set chain = New Node\n chain.v = n\n If n > 0 Then Set chain = chain(n - 1)\nEnd Function\nr = chain(3).v", "r", "0");
+    stop();
 }
 
 static void memory(void)   /* RSLM-3: no room for a text is error 7. The runner limits the address space (prlimit --as) and this takes it */
@@ -370,6 +395,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "cells")) cells();
     else if (!strcmp(mode, "stop")) stopping();
     else if (!strcmp(mode, "place")) place();
+    else if (!strcmp(mode, "recursion")) recursion();
     else if (!strcmp(mode, "memory")) memory();
     else if (!strcmp(mode, "levels")) {
         if (argc > 3) { only = argv[2]; only_n = atoi(argv[3]); }
@@ -377,7 +403,7 @@ int main(int argc, char **argv)
         WaitForSingleObject(t, INFINITE); CloseHandle(t);
     }
     else if (!strcmp(mode, "cost") && argc > 3) cost(argv[2], atoi(argv[3]));
-    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | cost put|get N");
+    else CHECK(0, "usage: turns | arrays | json | expr | vbs | cells | stop | place | levels | memory | recursion | cost put|get N");
     CoUninitialize();
     if (!fails) printf("SCRIPT LIMITS %s OK\n", mode);
     return fails != 0;

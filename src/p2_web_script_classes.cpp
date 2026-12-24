@@ -8572,6 +8572,7 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     double date_ms_ = NAN;
     uint32_t js_tracked_ = 0;
     ScriptDispatchObj *next_waiting_ = nullptr; /* of Release */
+    ScriptDispatchObj *running_ = nullptr; /* of a CallFrame: the VBScript Function or Property Get it runs (proc_name_ is its name) */
 
     ~ScriptDispatchObj()
     {
@@ -9085,6 +9086,17 @@ public:
         bool ok = find_prop_locked(nm, is_vbs()) >= 0;
         pthread_mutex_unlock(&mu_);
         return ok;
+    }
+    /* Of a CallFrame: nm with n arguments is a call of the function that runs here (only its bare name is the variable for the
+     * result; bug: the variable was read, fact(n - 1) in fact was empty), and *fn becomes that function. A result that is an array
+     * or an object and gets another number of arguments than the function has is asked for its element. */
+    bool calls_itself(const std::u16string &nm, size_t n, VARIANT *fn = nullptr)
+    {
+        if (!running_ || !script_ieq(proc_name_, nm)) return false;
+        if (n != running_->proc_params_copy().size())
+            if (VarBox vb = find_value(nm, false); vb && ((vb->v.vt & VT_ARRAY) || vb->v.vt == VT_DISPATCH)) return false;
+        if (fn) { running_->AddRef(); fn->vt = VT_DISPATCH; fn->pdispVal = static_cast<IDispatch *>(running_); }
+        return true;
     }
     bool has_own_enumerable(const std::u16string &nm)
     {
@@ -9795,6 +9807,8 @@ public:
                 if (is_vbs() && !is_sub && !pname.empty()) {
                     VARIANT ev; tt_VariantInit(&ev);
                     frame->set_member(pname, ev, true);
+                    frame->proc_name_ = pname;
+                    frame->running_ = this;
                 }
                 std::vector<ComBox<IDispatch>> saved_with_stack;
                 if (!is_vbs() && state_) {
@@ -9873,6 +9887,7 @@ public:
                         } else tt_VariantClear(&out_p);
                     }
                 }
+                frame->running_ = nullptr;
                 if (is_vbs() || frame->refcount() == 1) frame->clear_props();
                 frame->Release();
             }
@@ -10627,6 +10642,7 @@ struct VbsHostRefs {
                 if (!inner.empty() && inner.find('(') == std::u16string::npos) {
                     std::vector<std::u16string> parts;
                     script_split_top(inner, ',', parts, true);
+                    if (scope->calls_itself(base, parts.size())) return;
                     for (const auto &p : parts) {
                         VARIANT iv; tt_VariantInit(&iv);
                         if (SUCCEEDED(script_eval_expr(scope, st, script_trim(p), &iv, 1))) {
@@ -20300,8 +20316,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             if (!handled_local && scope && callee_is_ident) {
                 VARIANT fn; tt_VariantInit(&fn);
-                const VarBox arr = vbs ? scope->array_box(callee) : VarBox();   /* (bug: a copy of the array for each element read) */
-                bool got = arr || scope->get_member(callee, &fn);
+                const bool again = vbs && scope->calls_itself(callee, args.size(), &fn);
+                const VarBox arr = vbs && !again ? scope->array_box(callee) : VarBox();   /* (bug: a copy of the array for each element read) */
+                bool got = again || arr || scope->get_member(callee, &fn);
                 if (!got && !vbs && st) {
                     if (!ctx_item.empty()) {
                         std::vector<VARIANT> ha = hrefs.pass(args);
@@ -20334,7 +20351,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
                             VARIANT self_v; tt_VariantInit(&self_v);
                             const VARIANT *tv = nullptr;
-                            ComBox<ScriptDispatchObj> pr = (!scope->has_own_member(callee)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
+                            ComBox<ScriptDispatchObj> pr = (again || !scope->has_own_member(callee)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
                             if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(callee)) {
                                 self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
                                 tv = &self_v;
@@ -22486,7 +22503,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     if (host_found) { if (FAILED(hr)) return hr; handled_call = true; }
                     else {
                         VARIANT fn; tt_VariantInit(&fn);
-                        if (scope->get_member(ce.substr(0, sp), &fn) ||
+                        if (scope->calls_itself(ce.substr(0, sp), 0, &fn) || scope->get_member(ce.substr(0, sp), &fn) ||
                             (st && [&]() { ComBox<ScriptDispatchObj> gs; pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu); return gs && gs->ptr->get_member(ce.substr(0, sp), &fn); }())) {
                             if (fn.vt == VT_DISPATCH && fn.pdispVal) {
                                 void *raw = nullptr;
@@ -23103,12 +23120,13 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 std::u16string ctx_item = scope->context_item();
                 VARIANT fn; tt_VariantInit(&fn);
                 bool called = false;
-                if (scope->get_member(nm, &fn) && fn.vt == VT_DISPATCH && fn.pdispVal) {
+                const bool again = scope->calls_itself(nm, args.size(), &fn);
+                if ((again || scope->get_member(nm, &fn)) && fn.vt == VT_DISPATCH && fn.pdispVal) {
                     void *raw = nullptr;
                     if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
                         VARIANT self_v; tt_VariantInit(&self_v);
                         const VARIANT *tv = nullptr;
-                        ComBox<ScriptDispatchObj> pr = (!scope->has_own_member(nm)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
+                        ComBox<ScriptDispatchObj> pr = (again || !scope->has_own_member(nm)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
                         if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(nm)) {
                             self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
                             tv = &self_v;
