@@ -170,7 +170,7 @@ static int c_extend(HANDLE h) { LARGE_INTEGER n; n.QuadPart = 1; return by_statu
 static int c_section(HANDLE h) { HANDLE s = CreateFileMappingA(h, NULL, PAGE_READWRITE, 0, 0, NULL); int r = by_error(s != NULL); if (s) CloseHandle(s); return r; }
 /* past the check of the rights it is the privilege that is missing */
 static int c_valid(HANDLE h) { BOOL ok = SetFileValidData(h, 4096); return !ok && GetLastError() == ERROR_PRIVILEGE_NOT_HELD ? 0 : by_error(ok); }
-static int c_token(HANDLE h) { ULONG v, n; return by_status(qtoken(h, 12 /* TokenSessionId */, &v, 4, &n)); }
+static int c_token(HANDLE h) { ULONG v, n; return by_status(qtoken(h, 15 /* TokenSandBoxInert: answered after the one check */, &v, 4, &n)); }
 static int c_job(HANDLE h) { JOBOBJECT_BASIC_LIMIT_INFORMATION l; memset(&l, 0, sizeof l); return by_error(SetInformationJobObject(h, JobObjectBasicLimitInformation, &l, sizeof l)); }
 static int c_event(HANDLE h) { LONG v[2]; return by_status(qevent(h, 0, v, 8, NULL)); }
 static int c_timer(HANDLE h) { return by_status(ctimer(h, NULL)); }
@@ -192,7 +192,7 @@ static void race(const char *what, HANDLE h, DWORD access, int (*fn)(HANDLE), in
     OK(fn(d) == 1 - bad, "%s: the call itself: %d", what, fn(d));
     cur = d; call = fn; never = bad; stop = hits = asked = 0;
     for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, asker, NULL, 0, NULL);
-    while (GetTickCount() - start < 130 && !hits) for (int i = 0; i < 50; i++) {
+    while ((GetTickCount() - start < 130 || (!asked && GetTickCount() - start < 2000)) && !hits) for (int i = 0; i < 50; i++) {
         HANDLE n = NULL;
         DuplicateHandle(me, h, me, &n, access, FALSE, 0);
         cur = n; CloseHandle(d); d = n;
