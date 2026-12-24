@@ -166,6 +166,19 @@ NTSTATUS_ expand_dir_root(tt_oa &oa)
     return ST_SUCCESS;
 }
 
+/* The "\\?\" name of a host file or folder that leads back to it, empty without memory: every part keeps its last dot, and a second
+ * '\' behind the drive keeps System32 from being taken for SysWOW64 in a 32-bit program (bug, DATA LOSS: a file made through a
+ * handle of C:\windows\sysnative emptied the one in SysWOW64) */
+std::u16string exact_win_name(const char *host)
+{
+    char *w = tt_unix_to_win(host);
+    if (!w) return {};
+    std::u16string r = u"\\\\?\\" + wide(w);
+    free(w);
+    const char sys[] = "\\\\?\\C:\\windows\\system32"; const size_t l = sizeof sys - 1;
+    if (!TT_64 && istarts(r, sys) && (r.size() == l || r[l] == u'\\')) r.insert(6, 1, u'\\');
+    return r;
+}
 /* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
 NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
 {
@@ -190,10 +203,9 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         if (r->u.file.disk) return ST_INVALID_PARAMETER;
         tt::Malloc<char> fp(tt_file_path_dup(r.get()));
         if (!fp) return ST_INVALID_HANDLE;
-        char *w = tt_unix_to_win(fp);
-        if (!w) return ST_NO_MEMORY;
-        out = u"\\\\?\\" + wide(w); free(w);
-        if (!out.empty() && out.back() != u'\\' && !n.empty()) out += u'\\';
+        out = exact_win_name(fp);
+        if (out.empty()) return ST_NO_MEMORY;
+        if (out.back() != u'\\' && !n.empty()) out += u'\\';
         out += n;
         return ST_SUCCESS;
     }
