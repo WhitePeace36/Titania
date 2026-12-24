@@ -1554,6 +1554,7 @@ static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void
     while (left) {
         if (f.cnt() < 0) { f.flag() |= f.fl_err(); break; }
         if (f.cnt()) {
+            if (f.u && (f.flag() & UIOREAD)) break;   /* they would never reach the file (Win11 26100, sweep357 f.*); msvcrt.dll says yes */
             size_t k = (size_t)f.cnt() > left ? left : (size_t)f.cnt();
             memcpy(f.ptr(), s, k);
             f.cnt() -= (int)k; f.ptr() += k;
@@ -2135,7 +2136,8 @@ static CDECL int tt__fflush_nolock(void *fp)
 {
     if (!fp) return flush_null();
     FView f(fp);
-    int r = flush_buffer(f);
+    /* ucrtbase.dll: a stream that reads keeps what it has read ahead (Win11 26100, sweep357 d.*, h.*; bug: up to 4096 bytes were lost) */
+    int r = f.u && (f.flag() & (UIOREAD | UIOWRT)) == UIOREAD ? 0 : flush_buffer(f);
     if (!r && (f.flag() & f.fl_commit())) r = tt__commit(f.file()) ? EOF_ : 0;
     return r;
 }
