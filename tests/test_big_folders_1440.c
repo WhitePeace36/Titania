@@ -199,8 +199,10 @@ static void others(void)
     PROCESS_INFORMATION pi = start_partner(L"partner");
     for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, always, (void *)(INT_PTR)i, 0, NULL);
     while (sh->rounds <= 20 && WaitForSingleObject(pi.hProcess, 1) == WAIT_TIMEOUT) {}   /* the other process is at it */
+    const LONG before = sh->rounds;
     for (int i = 0; i < STEPS && partner_did(); i++) look(i);
     CHECK(sh->rounds > 20, "%ld", (long)sh->rounds);
+    CHECK(sh->rounds > before, "%ld: nothing else changed the folder during the steps", (long)sh->rounds);
     end_partner(pi);
     WaitForMultipleObjects(2, t, TRUE, 20000);
 }

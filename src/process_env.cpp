@@ -3352,7 +3352,7 @@ static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr, std
         if (copied) {   /* the source goes when everything is there. A start that is killed before that does it again, or leaves both (no replace) */
             static std::vector<std::string> streams;   /* (pfr_reg_mu is held) */
             streams.clear();
-            if (tt_has_streams(usrc)) tt_any_stream(usrc, [](const char *path) { streams.push_back(path); return false; });
+            tt_any_stream(usrc, [](const char *path) { streams.push_back(path); return false; });   /* (whatever its mark says: older streams have none) */
             bool keep = false;   /* the disk is full or broken */
             for (std::string &s : streams)
                 if (!pfr_copy_replace(s.c_str(), (udst + s.substr(strlen(usrc))).c_str(), true)) {

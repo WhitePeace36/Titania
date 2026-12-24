@@ -34,7 +34,13 @@ restart)
     grep -A 3 '^move .*/one\.new$' "$D/log" | sed 's/ .*\// /' | tr '\n' ' ' | grep -q '^move one\.new sync bf sync [^ ]*\(log\|reg\)[^ ]* move two\.new' || { bad "order of the renames"; tail -n 30 "$D/log"; }
     # 40 deletions in a row: their folder, and the count behind them, go to the disk once
     folder=$(grep -c '^sync .*/bfdel$' "$D/log") counts=$(sed -n '\|^unlink .*/bfdel/f_01$|,$p' "$D/log" | grep -c '^sync .*/system\.reg\.log$')
-    [ $folder = 1 ] && [ $counts -le 3 ] || bad "40 deletions: the folder was synced $folder times, the registry $counts times";;
+    [ $folder = 1 ] && [ $counts -le 3 ] || bad "40 deletions: the folder was synced $folder times, the registry $counts times"
+    # streams of a file without the mark for them (made before there was one, or copied without it) go along as well
+    rm -rf "$D/pfx/drive_c/bf" "$D/pfx/drive_c/bfdel" "$O"/*
+    mkdir "$O/tt_badsync" "$O/tt_full"
+    "$T" "$X" stage "$(win "$O")" || fail=1
+    python3 -I -c 'import os, sys; f = sys.argv[1]; m = os.stat(f).st_mode; os.chmod(f, m | 0o200); os.removexattr(f, "user.titania.streams"); os.chmod(f, m)' "$D/pfx/drive_c/bf/src.txt" || bad "the mark"
+    TT_SYNC_LOG=$D/log LD_PRELOAD=$B/folder_during.so "$T" "$X" verify "$(win "$O")" || { bad "streams without the mark"; ls -l "$D/pfx/drive_c/bf"; };;
 *) bad "no part $part";;
 esac; done
 [ $fail = 0 ] && echo "TEST_BIG_FOLDERS_1440 OK"
