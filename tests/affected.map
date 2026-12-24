@@ -11601,3 +11601,7 @@ src/dshow_source.cpp          ^test_ffmpeg_asm_1440\b
 src/mfav.cpp                  ^test_ffmpeg_asm_1440\b
 packaging/ffmpeg.sh           ^test_ffmpeg_asm_1440\b
 tests/test_ffmpeg_asm_1440.c  ^test_ffmpeg_asm_1440\b
+
+src/kernel32_heap.cpp         ^test_tlsc_heap_msi_1440\b
+src/msi_product.cpp           ^test_tlsc_heap_msi_1440\b
+tests/test_tlsc_heap_msi_1440.c ^test_tlsc_heap_msi_1440\b
