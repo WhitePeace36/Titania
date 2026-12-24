@@ -11887,6 +11887,7 @@ src/mfplat.cpp                    ^test_launcher_web_mf_1440 mfplat\b
 src/ieframe_webbrowser.cpp        ^test_launcher_web_mf_1440 web\b
 src/mshtml_dom.cpp                ^test_launcher_web_mf_1440 mshtml\b
 src/mshtml_events.cpp             ^test_launcher_web_mf_1440 mshtml\b
+src/p2_web_script_classes.cpp     ^test_launcher_web_mf_1440 mshtml\b
 src/p4_com_classes.cpp            ^test_launcher_web_mf_1440 stats\b
 src/shlwapi_url.cpp               ^test_launcher_web_mf_1440 cp932\b
 tests/test_launcher_web_mf_1440.c ^test_launcher_web_mf_1440\b

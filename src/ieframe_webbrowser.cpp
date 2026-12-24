@@ -369,15 +369,6 @@ struct IPersistStreamInit_ie : tt::IUnknown {
     virtual HRESULT WINAPI InitNew() = 0;
 };
 
-struct IPersistMemory_ie : tt::IUnknown {
-    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
-    virtual HRESULT WINAPI IsDirty() = 0;
-    virtual HRESULT WINAPI Load(void *pMem, ULONG cbSize) = 0;
-    virtual HRESULT WINAPI Save(void *pMem, BOOL fClearDirty, ULONG cbSize) = 0;
-    virtual HRESULT WINAPI GetSizeMax(ULONG *pCbSize) = 0;
-    virtual HRESULT WINAPI InitNew() = 0;
-};
-
 struct IDataObject_ie : tt::IUnknown {
     virtual HRESULT WINAPI GetData(void *, void *) = 0;
     virtual HRESULT WINAPI GetDataHere(void *, void *) = 0;
@@ -883,7 +874,6 @@ TT_GUID(IID_IEnumOLEVERB_ie,            0x00000104,0x0000,0x0000,0xc0,0x00,0x00,
 TT_GUID(IID_IPersist_ie,                0x0000010c,0x0000,0x0000,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
 TT_GUID(IID_IPersistStorage_ie,         0x0000010a,0x0000,0x0000,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
 TT_GUID(IID_IPersistStreamInit_ie,      0x7fd52380,0x4e07,0x101b,0xae,0x2d,0x08,0x00,0x2b,0x2e,0xc7,0x13);
-TT_GUID(IID_IPersistMemory_ie,          0xbd1ae5e0,0xa6ae,0x11ce,0xbd,0x37,0x50,0x42,0x00,0xc1,0x00,0x00);
 TT_GUID(IID_IDataObject_ie,             0x0000010e,0x0000,0x0000,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
 TT_GUID(IID_IOleCommandTarget_ie,       0xb722bccb,0x4e68,0x101b,0xa2,0xbc,0x00,0xaa,0x00,0x40,0x47,0x70);
 TT_GUID(IID_IServiceProvider_ie,        0x6d5140c1,0x7436,0x11ce,0x80,0x34,0x00,0xaa,0x00,0x60,0x09,0xfa);
@@ -3328,26 +3318,6 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
     } persist_stm_, persist_doc_;
 
-    struct PersistMemoryTearoff final : IPersistMemory_ie {
-        WebBrowserImpl *o;
-        explicit PersistMemoryTearoff(WebBrowserImpl *w) : o(w) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
-        ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI GetClassID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER; *g = o->clsid_; return S_OK; }
-        HRESULT WINAPI IsDirty() override { return S_FALSE; }
-        HRESULT WINAPI Load(void *mem, ULONG size) override
-        {
-            if (!mem || !size) return S_OK;
-            size = (ULONG)std::min((size_t)size, tt_mshtml::kMaxHtml);
-            if (!tt_mem_readable(mem, size)) return E_INVALIDARG;
-            return o->load_page(std::string((const char *)mem, size), false);
-        }
-        HRESULT WINAPI Save(void *, BOOL, ULONG) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetSizeMax(ULONG *cb) override { if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return E_NOTIMPL; }
-        HRESULT WINAPI InitNew() override { return S_OK; }
-    } persist_mem_;
-
     struct DataObjTearoff final : IDataObject_ie {
         WebBrowserImpl *o;
         explicit DataObjTearoff(WebBrowserImpl *w) : o(w) {}
@@ -3618,12 +3588,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!pClientSite) {
             bool stop_initial = false;
             SharedGuest<IOleCommandTarget_ie> ct;
+            std::shared_ptr<NavFetchJob> old_fetch;
             HWND old_hwnd = nullptr;
             {
                 tt::ScopedLock lk(mu_);
                 stop_initial = has_doc_ && !doc_loaded_;
                 nav_pending_ = false;
                 nav_seq_++;
+                old_fetch = std::move(active_fetch_);
                 ct = container_olecmd_;
                 old_hwnd = hwnd_;
                 hwnd_ = nullptr;
@@ -3631,6 +3603,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 ui_active_ = false;
                 doc_ui_active_ = false;
             }
+            cancel_fetch_job(old_fetch);
             if (stop_initial) {
                 if (ct) {
                     exec_container_i4(ct, OLECMDID_SETDOWNLOADSTATE_ie, 0, 0);
@@ -4343,6 +4316,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (cancel) return;
         }
 
+        /* Cancel any prior in-flight fetch unconditionally (even for non-fetch targets like about:blank). */
+        {
+            std::shared_ptr<NavFetchJob> prev;
+            {
+                tt::ScopedLock lk(mu_);
+                if (seq != nav_seq_) return;
+                prev = std::move(active_fetch_);
+            }
+            cancel_fetch_job(prev);
+        }
+
         /* Win11 26100 (run3 q1440.browser.navigate.javascript_void): stays at about:blank with ReadyState=1 */
         if (is_javascript_void(url)) {
             tt::ScopedLock lk(mu_);
@@ -4435,7 +4419,7 @@ public:
           cp_events2_(this, DIID_DWebBrowserEvents2_ie),
           cp_events_(this, DIID_DWebBrowserEvents_ie),
           cp_prop_(this, IID_IPropertyNotifySink_ie),
-          cpc_(this), persist_stg_(this), persist_stm_(this, false), persist_doc_(this, true), persist_mem_(this),
+          cpc_(this), persist_stg_(this), persist_stm_(this, false), persist_doc_(this, true),
           data_obj_(this), ole_cmd_(this), sp_(this)
     {
         if (is_ie_) {

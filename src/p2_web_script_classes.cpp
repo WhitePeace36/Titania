@@ -38387,6 +38387,13 @@ static HRESULT dll_get_class_object_checked(const GUID *const *list, size_t n,
 
 using namespace tt_p2_web_script;
 
+bool tt_is_script_dispatch(const void *p)
+{
+    if (!p) return false;
+    tt::ScopedLock lk(g_live_sd_mu);
+    return g_live_script_dispatches.count(p) != 0;
+}
+
 /* scrrun (10) */
 TT_COM_CLASS(scrrun_Dictionary,        CLSID_Dictionary_,        create_scrrun<DictionaryObj>);
 TT_COM_CLASS(scrrun_FileSystemObject,  CLSID_FileSystemObject_,  create_scrrun<FileSystemObjectObj>);

@@ -26,9 +26,10 @@
 
 extern HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src, USHORT flags, VARTYPE vt);
 
+bool tt_is_script_dispatch(const void *p);
+
 namespace tt_mshtml {
 
-bool tt_mshtml_is_script_object(tt::IUnknown *u);
 void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &st);
 
 static constexpr size_t kMaxDomDepth   = 512;
@@ -12110,7 +12111,7 @@ void tt_mshtml_dom_close_activex(const std::shared_ptr<DomTree> &tree)
     std::vector<ExpandoCand> to_drop;
     for (auto &c : cands) {
         tt::IUnknown *u = (c.box->v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(c.box->v.pdispVal) : c.box->v.punkVal;
-        if (is_same_tree_dom_node(u, tree) || tt_mshtml_is_script_object(u)) {
+        if (is_same_tree_dom_node(u, tree) || ::tt_is_script_dispatch(u)) {
             to_drop.push_back(c);
         } else {
             c.node->Release();

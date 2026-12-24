@@ -316,6 +316,7 @@ typedef struct {
     SOCKET ls;
     HANDLE ev_accepted;
     HANDLE ev_release;
+    HANDLE ev_closed;
     volatile LONG stop;
     int req_count;
 } SlowHttpSrv;
@@ -337,15 +338,33 @@ static DWORD WINAPI slow_http_srv(void *arg)
         SetEvent(s->ev_accepted);
         /* Post UI ping while HTTP response is held: UI thread must receive it BEFORE response is sent */
         if (g_wb_host) PostMessageW(g_wb_host, WM_APP + 42, 0, 0);
-        /* Hold the HTTP response until UI thread proves it is NOT frozen (safety timeout 1200 ms) */
-        WaitForSingleObject(s->ev_release, 1200);
-        static const char resp[] =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/html; charset=utf-8\r\n"
-            "Content-Length: 47\r\n"
-            "Connection: close\r\n\r\n"
-            "<html><title>AsyncOK</title><body>Hi</body></html>";
-        send(c, resp, (int)sizeof(resp) - 1, 0);
+        /* Hold the HTTP response until UI thread signals ev_release or cancels/closes the client socket */
+        DWORD end = GetTickCount() + 1200;
+        BOOL client_gone = FALSE;
+        while ((LONG)(end - GetTickCount()) > 0) {
+            if (WaitForSingleObject(s->ev_release, 15) == WAIT_OBJECT_0) break;
+            fd_set cf;
+            FD_ZERO(&cf);
+            FD_SET(c, &cf);
+            struct timeval ctv = { 0, 0 };
+            if (select(0, &cf, NULL, NULL, &ctv) > 0) {
+                char probe[16];
+                if (recv(c, probe, sizeof probe, 0) <= 0) {
+                    client_gone = TRUE;
+                    SetEvent(s->ev_closed);
+                    break;
+                }
+            }
+        }
+        if (!client_gone) {
+            static const char resp[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                "Content-Length: 47\r\n"
+                "Connection: close\r\n\r\n"
+                "<html><title>AsyncOK</title><body>Hi</body></html>";
+            send(c, resp, (int)sizeof(resp) - 1, 0);
+        }
         closesocket(c);
     }
     return 0;
@@ -563,7 +582,7 @@ static void test_webbrowser_async_and_codes(void)
         if (ls != INVALID_SOCKET && bind(ls, (struct sockaddr *)&sa, sizeof sa) == 0 &&
             listen(ls, 4) == 0 && getsockname(ls, (struct sockaddr *)&sa, &slen) == 0) {
             unsigned short port = ntohs(sa.sin_port);
-            SlowHttpSrv srv = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), 0, 0 };
+            SlowHttpSrv srv = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), 0, 0 };
             HANDLE sth = CreateThread(NULL, 0, slow_http_srv, &srv, 0, NULL);
 
             WCHAR url[128];
@@ -609,11 +628,30 @@ static void test_webbrowser_async_and_codes(void)
             }
             CHECK(g_doc_complete == base_done, "W1: cancelled fetch must not fire stale DocumentComplete");
 
+            /* Review #480 #2: non-fetch navigation (about:blank) must also cancel an in-flight HTTP fetch promptly */
+            ResetEvent(srv.ev_accepted);
+            ResetEvent(srv.ev_release);
+            ResetEvent(srv.ev_closed);
+            swprintf(url, 128, L"http://127.0.0.1:%u/cancel_blank.html", port);
+            bUrl = SysAllocString(url);
+            CHECK(IWebBrowser2_Navigate(wb, bUrl, NULL, NULL, NULL, NULL) == S_OK, "Navigate cancel_blank HTTP");
+            SysFreeString(bUrl);
+            pump_until(pred_ev_set, srv.ev_accepted, 1500);
+            CHECK(WaitForSingleObject(srv.ev_accepted, 0) == WAIT_OBJECT_0, "cancel_blank accepted");
+            bBlank = SysAllocString(L"about:blank");
+            CHECK(IWebBrowser2_Navigate(wb, bBlank, NULL, NULL, NULL, NULL) == S_OK, "Navigate about:blank to cancel fetch");
+            SysFreeString(bBlank);
+            pump_until(pred_ev_set, srv.ev_closed, 500);
+            CHECK(WaitForSingleObject(srv.ev_closed, 0) == WAIT_OBJECT_0,
+                  "W1 review #2: about:blank navigation did not cancel in-flight HTTP fetch");
+            SetEvent(srv.ev_release);
+
             InterlockedExchange(&srv.stop, 1);
             closesocket(ls);
             if (sth) { WaitForSingleObject(sth, 2000); CloseHandle(sth); }
             CloseHandle(srv.ev_accepted);
             CloseHandle(srv.ev_release);
+            CloseHandle(srv.ev_closed);
         } else if (ls != INVALID_SOCKET) {
             closesocket(ls);
         }
@@ -653,6 +691,7 @@ typedef struct {
     IDispatch iface;
     LONG refs;
     LONG calls;
+    LONG addrefs;
 } ProgHandler;
 
 static HRESULT WINAPI ph_QI(IDispatch *i, REFIID r, void **p)
@@ -665,7 +704,12 @@ static HRESULT WINAPI ph_QI(IDispatch *i, REFIID r, void **p)
     *p = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI ph_AddRef(IDispatch *i) { return (ULONG)InterlockedIncrement(&((ProgHandler *)i)->refs); }
+static ULONG WINAPI ph_AddRef(IDispatch *i)
+{
+    ProgHandler *ph = (ProgHandler *)i;
+    InterlockedIncrement(&ph->addrefs);
+    return (ULONG)InterlockedIncrement(&ph->refs);
+}
 static ULONG WINAPI ph_Release(IDispatch *i) { return (ULONG)InterlockedDecrement(&((ProgHandler *)i)->refs); }
 static HRESULT WINAPI ph_GTIC(IDispatch *i, UINT *n) { (void)i; *n = 0; return S_OK; }
 static HRESULT WINAPI ph_GTI(IDispatch *i, UINT a, LCID b, ITypeInfo **c) { (void)i; (void)a; (void)b; *c = NULL; return E_NOTIMPL; }
@@ -788,10 +832,10 @@ static void test_mshtml_script_events_and_program_handlers(void)
         if (doc) {
             IHTMLElement *a = get_el(doc, L"a");
             IHTMLElement *b = get_el(doc, L"b");
-            ProgHandler ph_on  = { { &g_ph_vtbl }, 1, 0 };
-            ProgHandler ph_att = { { &g_ph_vtbl }, 1, 0 };
-            ProgHandler ph_lis = { { &g_ph_vtbl }, 1, 0 };
-            ProgHandler ph_exp = { { &g_ph_vtbl }, 1, 0 };
+            ProgHandler ph_on  = { { &g_ph_vtbl }, 1, 0, 0 };
+            ProgHandler ph_att = { { &g_ph_vtbl }, 1, 0, 0 };
+            ProgHandler ph_lis = { { &g_ph_vtbl }, 1, 0, 0 };
+            ProgHandler ph_exp = { { &g_ph_vtbl }, 1, 0, 0 };
 
             /* Attach program handlers on a (attachEvent + addEventListener + IDispatchEx expando) and b (put_onclick + attachEvent) */
             IHTMLElement2 *a2 = NULL, *b2 = NULL;
@@ -841,7 +885,12 @@ static void test_mshtml_script_events_and_program_handlers(void)
             BSTR bClean = SysAllocString(L"clean");
             IHTMLElement_put_className(a, bClean);
             SysFreeString(bClean);
+            LONG ar_att_before = ph_att.addrefs, ar_lis_before = ph_lis.addrefs;
             IHTMLDocument3_Release(doc);
+            /* Review #480 #1: teardown must copy ComBox without calling guest AddRef() under EventTargetStore::mu_ */
+            CHECK(ph_att.addrefs == ar_att_before && ph_lis.addrefs == ar_lis_before,
+                  "SCY-2 review #1: teardown called guest AddRef() (%ld->%ld, %ld->%ld)",
+                  ar_att_before, ph_att.addrefs, ar_lis_before, ph_lis.addrefs);
 
             /* After document release:
              * - script onclick on a MUST be dropped (class stays "clean")

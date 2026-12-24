@@ -9,7 +9,6 @@
 #include "util/ascii.h"
 #include "util/com_box.h"
 
-#include <dlfcn.h>
 #include <pthread.h>
 #include <time.h>
 #include <atomic>
@@ -18,6 +17,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+bool tt_is_script_dispatch(const void *p);
+
 namespace tt_mshtml {
 
 #define EV_GUID(name, d1, d2, d3, b0, b1, b2, b3, b4, b5, b6, b7) \
@@ -25,7 +26,6 @@ namespace tt_mshtml {
 
 EV_GUID(IID_IDispatch_ev,         0x00020400, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
 EV_GUID(IID_IDispatchEx_ev,       0xA6EF9860, 0xC720, 0x11D0, 0x93,0x37, 0x00,0xA0,0xC9,0x0D,0xCA,0xA9);
-EV_GUID(IID_ITypeComp_ev,         0x00020403, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
 EV_GUID(IID_IConnectionPoint_ev,  0xB196B286, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA,0x00,0x34,0x1D,0x07);
 EV_GUID(IID_IConnectionPointCont_ev, 0xB196B284, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA,0x00,0x34,0x1D,0x07);
 EV_GUID(IID_IHTMLEventObj_ev,     0x3050F32D, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
@@ -1272,58 +1272,6 @@ std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store()
     return std::shared_ptr<EventTargetStore>(new (std::nothrow) EventTargetStore());
 }
 
-static void *mshtml_own_fbase()
-{
-    static void *base = []() -> void * {
-        Dl_info dl{};
-        return dladdr((void *)&mshtml_own_fbase, &dl) ? dl.dli_fbase : nullptr;
-    }();
-    return base;
-}
-
-static bool ptr_is_own_titania_obj(void *obj)
-{
-    void *base = mshtml_own_fbase();
-    if (!base || !obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    void *vtbl = *(void **)obj;
-    if (!vtbl) return false;
-    Dl_info dl{};
-    return dladdr(vtbl, &dl) != 0 && dl.dli_fbase == base;
-}
-
-/* True only for Titania's JScript/VBScript engine objects (never guest/program COM objects or DOM nodes). */
-bool tt_mshtml_is_script_object(tt::IUnknown *u)
-{
-    if (!ptr_is_own_titania_obj(u) || !tt_probe_com_iface(u, 3)) return false;
-    void *dex_raw = nullptr;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = u->QueryInterface(IID_IDispatchEx_ev, &dex_raw); }
-    if (hr < 0 || !dex_raw) return false;
-    auto *dex = static_cast<IDispatchEx_ev *>(dex_raw);
-    bool is_script = false;
-    if (ptr_is_own_titania_obj(dex)) {
-        ITypeInfo *ti = nullptr;
-        HRESULT thr = E_FAIL;
-        { tt::AppCall app; thr = dex->GetTypeInfo(0, 0, &ti); }
-        if (thr == (HRESULT)0x8002802Cu /* TYPE_E_AMBIGUOUSNAME */) {
-            is_script = true;
-        } else if (thr >= 0 && ti) {
-            if (ptr_is_own_titania_obj(ti) && tt_probe_com_iface(ti, 3)) {
-                void *tc = nullptr;
-                HRESULT qhr = E_NOINTERFACE;
-                { tt::AppCall app; qhr = ti->QueryInterface(IID_ITypeComp_ev, &tc); }
-                if (qhr >= 0 && tc) {
-                    is_script = true;
-                    { tt::AppCall app; static_cast<tt::IUnknown *>(tc)->Release(); }
-                }
-            }
-            { tt::AppCall app; ti->Release(); }
-        }
-    }
-    { tt::AppCall app; dex->Release(); }
-    return is_script;
-}
-
 /* Drop only script-engine handlers from an EventTargetStore, keeping all program-owned handlers intact. */
 void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &st)
 {
@@ -1338,19 +1286,19 @@ void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &
                 snap_on.push_back(kv.second);
         snap_disp.reserve(st->attached_.size() + st->listeners_.size());
         for (const auto &a : st->attached_)
-            if (a.disp) snap_disp.push_back(tt::ComBox<IDispatch>::retain(a.disp.get()));
+            if (a.disp) snap_disp.push_back(a.disp);
         for (const auto &l : st->listeners_)
-            if (l.disp) snap_disp.push_back(tt::ComBox<IDispatch>::retain(l.disp.get()));
+            if (l.disp) snap_disp.push_back(l.disp);
         pthread_mutex_unlock(&st->mu_);
     }
     std::unordered_set<void *> script_ptrs;
     for (const auto &b : snap_on) {
         IDispatch *d = b->v.pdispVal;
-        if (d && !script_ptrs.count(d) && tt_mshtml_is_script_object(d)) script_ptrs.insert(d);
+        if (d && !script_ptrs.count(d) && ::tt_is_script_dispatch(d)) script_ptrs.insert(d);
     }
     for (const auto &c : snap_disp) {
         IDispatch *d = c.get();
-        if (d && !script_ptrs.count(d) && tt_mshtml_is_script_object(d)) script_ptrs.insert(d);
+        if (d && !script_ptrs.count(d) && ::tt_is_script_dispatch(d)) script_ptrs.insert(d);
     }
     snap_on.clear();
     snap_disp.clear();
