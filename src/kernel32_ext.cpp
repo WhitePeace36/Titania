@@ -19,6 +19,7 @@
 #include "util/acp_cut.h"
 #include "util/dos_device.h"
 #include "util/ldr_walk.h"
+#include "util/locked_copy.h"
 #include "util/proc_numbers.h"
 #include "util/res_lang.h"
 #include "util/win_path.h"
@@ -735,18 +736,23 @@ static WINAPI BOOL tt_SetDefaultDllDirectories(DWORD flags)
     return TRUE;
 }
 extern void tt_dll_dir_set(const char *unix_dir);   /* loader.cpp: searched in the standard search too */
-static WCHAR set_dll_dir[1024];
+static struct dll_dir_text { WCHAR s[1024]; } set_dll_dir;
+static pthread_mutex_t set_dll_dir_lock = PTHREAD_MUTEX_INITIALIZER;   /* taken inside tt_loader_lock */
 /* one directory: a list (';') or one too long is ERROR_INVALID_PARAMETER, and the previous one stays (Windows) */
 static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
 {
     size_t n = dir ? tt_wcslen(dir) : 0;
     if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    for (size_t i = 0; i < n; i++) if (dir[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    char *u = n ? w2unix(dir) : nullptr;
-    tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
+    dll_dir_text text = {};
+    if (n) memcpy(text.s, dir, n * 2);
+    for (size_t i = 0; i < n; i++) if (text.s[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    char *u = n ? w2unix(text.s) : nullptr;
+    {   /* one step (bug: GetDllDirectory in another thread gave a mixture of two folders, two setters left the loader with another one) */
+        tt::ScopedLock both(tt_loader_lock), l(set_dll_dir_lock);
+        tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
+        set_dll_dir = text;
+    }
     free(u);
-    if (n) memcpy(set_dll_dir, dir, (n + 1) * 2);
-    else set_dll_dir[0] = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_acp2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
@@ -754,16 +760,18 @@ static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_ac
  * buffer of size 0 is left untouched: Wine's module tests mark clearing it as broken, XP/2003 only) */
 static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 {
-    size_t n = tt_wcslen(set_dll_dir);
+    const dll_dir_text text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
+    size_t n = tt_wcslen(text.s);
     tt_set_last_error(0);
     if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)n + 1; }
-    memcpy(buf, set_dll_dir, (n + 1) * 2);
+    memcpy(buf, text.s, (n + 1) * 2);
     return (DWORD)n;
 }
 /* the same in the ANSI code page: lengths in bytes */
 static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
 {
-    char *a = tt_w2acp(set_dll_dir, -1);
+    const dll_dir_text text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
+    char *a = tt_w2acp(text.s, -1);
     size_t n = a ? strlen(a) : 0;
     DWORD r;
     if (len < n + 1) { if (buf && len) buf[0] = 0; r = (DWORD)n + 1; }
