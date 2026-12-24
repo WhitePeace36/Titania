@@ -4524,16 +4524,8 @@ static WINAPI LONG tt_WerUnregisterCustomMetadata(const WCHAR *key)
     if (wer_meta) for (size_t i = 0; i < wer_meta->size(); i++) if ((*wer_meta)[i].first == k) { wer_meta->erase(wer_meta->begin() + (long)i); return 0; }
     return (LONG)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
 }
-/* QuirkIsEnabled: queries Windows app-compat quirk ID (accepts either a quirk ID integer or a pointer to a DWORD quirk ID) */
-static WINAPI BOOL tt_QuirkIsEnabled(ULONG_PTR quirk)
-{
-    if (!quirk) return FALSE;
-    DWORD id = (DWORD)quirk;
-    if (quirk >= 0x10000u && tt_mem_readable((const void *)quirk, sizeof(DWORD)))
-        memcpy(&id, (const void *)quirk, sizeof id);
-    /* Titania targets Windows 10 22H2 (19045) with no legacy app-compat quirks active */
-    return (id == 0) ? FALSE : FALSE;
-}
+/* QuirkIsEnabled: no app-compat quirk is on */
+static WINAPI BOOL tt_QuirkIsEnabled(ULONG_PTR quirk) { (void)quirk; return FALSE; }
 
 /* ------------------------------------------------------------------ memory resource notifications */
 

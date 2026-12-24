@@ -546,7 +546,7 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
         if (!b) ptr = nullptr;
         else body = wide ? from_wide<C>((const WCHAR *)b, len / 2, loc) : from_narrow<C>((const char *)b, len, loc);
     }
-    if (!ptr) body = widen_ascii<C>(wide && sizeof(C) == 2 ? "(null)" : "(null)");
+    if (!ptr) body = widen_ascii<C>("(null)");
     else if (s.conv != 'Z') {
         if constexpr (sizeof(C) == 2) {
             if (narrow_to_wide_prec) {
