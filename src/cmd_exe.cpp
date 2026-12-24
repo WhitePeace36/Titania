@@ -18,6 +18,7 @@
  * separate files (find, findstr, xcopy, more, choice, timeout, where, ...) are not found (9009).
  */
 #include "cli_internal.h"
+#include "util/close_error.h"
 #include "util/find_end.h"
 #include <deque>
 #include <memory>
@@ -1385,6 +1386,14 @@ bool write_all(HANDLE h, const std::string &data)
     return true;
 }
 
+/* what was written is kept (asked before the close, which tells nobody). False: the last error */
+bool kept(HANDLE h)
+{
+    const DWORD e = tt_handle_close_error(h);
+    if (e) tt_set_last_error(e);
+    return !e;
+}
+
 /* the whole file into data; 0, or why it is not whole (bug: a read error was taken for the end of the file) */
 DWORD read_all(const ws &path, std::string &data)
 {
@@ -1519,7 +1528,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         /* a+b to a: a is not emptied first, a full disk would leave nothing of it */
         const bool onto_first = ieq(files[0].path, dfull);
         HANDLE h = CreateFileW_()(W(dfull), 0x40000000, 1, nullptr, onto_first ? 4 /* OPEN_ALWAYS */ : 2, 0x80, nullptr);
-        const DWORD e = h != BAD && write_all(h, data) && (!onto_first || SetEndOfFile_()(h)) ? 0 : why();   /* (a device has no end to set) */
+        const DWORD e = h != BAD && write_all(h, data) && (!onto_first || SetEndOfFile_()(h)) && kept(h) ? 0 : why();   /* (a device has no end to set) */
         if (h != BAD) CloseHandle_()(h);
         if (e) { fail(io, sys_text(e)); say(io, u"        0 file(s) copied.\n"); return 1; }
         say(io, u"        1 file(s) copied.\n");
@@ -1559,7 +1568,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
                 if (fs.mode == 1) { size_t z = data.find('\x1a'); if (z != std::string::npos) data.resize(z); }
                 if (dest_mode == 1) data.push_back('\x1a');
                 HANDLE hd = CreateFileW_()(W(target), 0x40000000, 1, nullptr, 2, 0x80, nullptr);
-                ok = hd != BAD && write_all(hd, data);
+                ok = hd != BAD && write_all(hd, data) && kept(hd);
                 if (!ok) e = why();
                 if (hd != BAD) CloseHandle_()(hd);
             }
@@ -2936,7 +2945,10 @@ int exec(Node *n, const ws &src, IO io)
             else if (el_policy == 1 && (rc || is_cmd_file())) errorlevel = rc;
         }
     }
-    for (HANDLE h : opened) CloseHandle_()(h);
+    for (HANDLE h : opened) {
+        if (!kept(h)) { fail(io, sys_text(why())); if (!rc) errorlevel = rc = 1; }
+        CloseHandle_()(h);
+    }
     return rc;
 }
 
