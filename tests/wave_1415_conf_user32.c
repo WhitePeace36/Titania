@@ -191,6 +191,7 @@ static void test_shell_window(void)
 {
     typedef BOOL (WINAPI *ssw_t)(HWND);
     ssw_t pSetShellWindow = (ssw_t)GetProcAddress(GetModuleHandleA("user32.dll"), "SetShellWindow");
+    CHECK(pSetShellWindow != NULL);
     if (!pSetShellWindow) return;
     WNDCLASSW wc = { 0 };
     wc.lpfnWndProc = DefWindowProcW;

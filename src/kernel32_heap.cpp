@@ -4828,10 +4828,15 @@ extern "C" WINAPI TT_NOSP void *tt_LocalAlloc(UINT f, SIZE_T n)
 }
 /* the entry of a handle, when no LocalReAlloc is at work on it (mem_handle_lock held). (Bug: who wanted it slept and looked again.) */
 static pthread_cond_t mem_idle = PTHREAD_COND_INITIALIZER;
+static uint32_t mem_idle_waiters = 0;
 static mem_entry *mem_from_handle_idle(void *h)
 {
     mem_entry *m;
-    while ((m = mem_from_handle(h)) && (m->flags & MEM_BUSY)) pthread_cond_wait(&mem_idle, &mem_handle_lock);
+    while ((m = mem_from_handle(h)) && (m->flags & MEM_BUSY)) {
+        mem_idle_waiters++;
+        pthread_cond_wait(&mem_idle, &mem_handle_lock);
+        mem_idle_waiters--;
+    }
     return m;
 }
 static WINAPI __attribute__((noinline)) void *local_free_handle(void *h)
@@ -5107,7 +5112,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             m = mem_from_handle(h);
             if (m) {
                 m->flags &= ~MEM_BUSY;
-                pthread_cond_broadcast(&mem_idle);
+                if (mem_idle_waiters > 0) pthread_cond_broadcast(&mem_idle);
                 if (moved) {
                     if (old) { moved_from = old; moved_to = np; free_after = old; }
                     mem_set_ptr(m, np);

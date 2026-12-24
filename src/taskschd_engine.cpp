@@ -390,7 +390,7 @@ bool start_action(Inst *in)
 }
 void finish(Inst *in)
 {
-    { StateLock lk; TaskState s = load_state(in->path); s.result = in->result; save_state(in->path, s); }
+    { StateLock lk; if (lk.fd >= 0) { TaskState s = load_state(in->path); s.result = in->result; save_state(in->path, s); } }
     unlink((state_dir("run") + "/" + in->guid).c_str());
     if (in->pidfd >= 0) { close(in->pidfd); in->pidfd = -1; }
     close_handle(in->proc);
@@ -436,6 +436,7 @@ HRESULT start_task(const std::string &path, const std::vector<std::string> &args
     in->limit = lim;   /* PT0S: no limit */
     {
         StateLock lk;
+        if (lk.fd < 0) { node_unref(t); delete in; return TS_HR_WIN32(5); }
         TaskState s = load_state(path);
         in->admin = s.elevated;
         s.last_run = in->start; s.result = SCHED_S_TASK_RUNNING;
@@ -1211,9 +1212,12 @@ WINAPI void rpc_SchRpcSetSecurity(RPC_MESSAGE_ *msg)
                 hr = may_change(tp);
                 if (hr == S_OK) {
                     StateLock lk;
-                    TaskState st = load_state(tp);
-                    st.sd = sddl;
-                    if (!save_state(tp, st)) hr = TS_HR_WIN32(5);
+                    if (lk.fd < 0) hr = TS_HR_WIN32(5);
+                    else {
+                        TaskState st = load_state(tp);
+                        st.sd = sddl;
+                        if (!save_state(tp, st)) hr = TS_HR_WIN32(5);
+                    }
                 }
             }
         }
@@ -1552,9 +1556,12 @@ WINAPI void rpc_SchRpcRename(RPC_MESSAGE_ *msg)
                             } else if (!sdir) {
                                 {
                                     StateLock lk;
-                                    TaskState st = load_state(old_tp);
-                                    if (save_state(new_tp, st)) drop_state(old_tp);
-                                    else {   /* without its hash and rights it is no task: back to the old name, whose state is still there */
+                                    bool moved_state = false;
+                                    if (lk.fd >= 0) {
+                                        TaskState st = load_state(old_tp);
+                                        if (save_state(new_tp, st)) { drop_state(old_tp); moved_state = true; }
+                                    }
+                                    if (!moved_state) {   /* without its hash and rights it is no task: back to the old name, whose state is still there */
                                         hr = TS_HR_WIN32(5);
                                         if (renameat2(ddfd, dst_p.back().c_str(), sdfd, src_p.back().c_str(), RENAME_NOREPLACE) != 0)
                                             tt_log("task %s: its state could not be saved, nor its old name %s given back (errno %d)\n", new_tp.c_str(), old_tp.c_str(), errno);

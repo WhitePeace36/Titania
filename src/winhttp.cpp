@@ -19,6 +19,7 @@
 #include "nt_io.h"
 #include "util/base64.h"
 #include "util/guest_probe.h"
+#include "util/http_url.h"
 #include "util/http_verb.h"
 #include "util/io_threads.h"
 #include "util/proxy_list.h"
@@ -1326,57 +1327,6 @@ static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD 
     }
     return TRUE;
 }
-/* Normalize scheme/host case, default port, and dot-segments so libcurl URL canonicalization
- * (e.g. uppercase host or /a/../b) is not mistaken for an HTTP redirect.
- * shortcut: canonical URL comparison instead of tt_http_req::redirected (src/http.cpp is Wave BP's). */
-static std::string canonical_http_url(const std::string &u)
-{
-    size_t sp = u.find("://");
-    if (sp == std::string::npos) return u;
-    std::string scheme;
-    scheme.reserve(sp);
-    for (size_t i = 0; i < sp; i++) scheme += (char)tt_ascii_tolower((unsigned char)u[i]);
-    size_t auth_s = sp + 3;
-    size_t hash = u.find('#', auth_s);
-    size_t end = (hash == std::string::npos) ? u.size() : hash;
-    size_t path_s = u.find_first_of("/?", auth_s);
-    if (path_s == std::string::npos || path_s > end) path_s = end;
-    std::string auth;
-    for (size_t i = auth_s; i < path_s; i++) auth += (char)tt_ascii_tolower((unsigned char)u[i]);
-    if (scheme == "http" && auth.size() > 3 && auth.compare(auth.size() - 3, 3, ":80") == 0)
-        auth.resize(auth.size() - 3);
-    else if (scheme == "https" && auth.size() > 4 && auth.compare(auth.size() - 4, 4, ":443") == 0)
-        auth.resize(auth.size() - 4);
-    size_t q_s = u.find('?', path_s);
-    if (q_s == std::string::npos || q_s > end) q_s = end;
-    std::string raw_path = (path_s < q_s) ? u.substr(path_s, q_s - path_s) : "/";
-    if (raw_path.empty() || raw_path[0] != '/') raw_path.insert(raw_path.begin(), '/');
-    std::vector<std::string> segs;
-    bool trail_slash = raw_path.size() > 1 && raw_path.back() == '/';
-    size_t p = 1;
-    while (p <= raw_path.size()) {
-        size_t sl = raw_path.find('/', p);
-        if (sl == std::string::npos) sl = raw_path.size();
-        std::string seg = raw_path.substr(p, sl - p);
-        if (seg == "..") {
-            if (!segs.empty()) segs.pop_back();
-            if (sl == raw_path.size()) trail_slash = true;
-        } else if (seg == ".") {
-            if (sl == raw_path.size()) trail_slash = true;
-        } else if (!seg.empty()) {
-            segs.push_back(std::move(seg));
-        }
-        p = sl + 1;
-    }
-    std::string norm_path = "/";
-    for (size_t i = 0; i < segs.size(); i++) {
-        if (i) norm_path += '/';
-        norm_path += segs[i];
-    }
-    if (trail_slash && norm_path.size() > 1) norm_path += '/';
-    return scheme + "://" + auth + norm_path + u.substr(q_s, end - q_s);
-}
-
 static bool wh_notify_redirect_hop(whandle *hp, DWORD raw_n, const std::string &eff)
 {
     auto is_closed = [hp] { return __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE); };
@@ -1414,7 +1364,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
         __atomic_store_n(&h->received, true, __ATOMIC_RELEASE);
         DWORD n = (DWORD)tt_http_raw_size(h->req);
         std::string eff = tt_http_effective_url(h->req);
-        if (h->req->follow && !eff.empty() && canonical_http_url(eff) != canonical_http_url(h->url)) {
+        if (h->req->follow && !eff.empty() && tt_canonical_http_url(eff) != tt_canonical_http_url(h->url)) {
             if (!wh_notify_redirect_hop(h.get(), n, eff)) { tt_set_last_error(ERROR_WINHTTP(17)); return FALSE; }
         }
         notify(h.get(), 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);   /* closed in this callback: TRUE (recorded on Windows 11), unlike the others */
@@ -1431,7 +1381,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
         __atomic_store_n(&hp->received, true, __ATOMIC_RELEASE);
         DWORD n = (DWORD)tt_http_raw_size(hp->req);
         std::string eff = tt_http_effective_url(hp->req);
-        if (hp->req->follow && !eff.empty() && canonical_http_url(eff) != canonical_http_url(hp->url)) {
+        if (hp->req->follow && !eff.empty() && tt_canonical_http_url(eff) != tt_canonical_http_url(hp->url)) {
             if (!wh_notify_redirect_hop(hp, n, eff)) return;
         }
         notify(hp, 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);

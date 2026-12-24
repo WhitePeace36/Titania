@@ -337,7 +337,7 @@ DWORD lock_load(file &f, bool create, int *out)
             if (fd < 0 && errno == EEXIST) continue;
         }
         if (fd < 0) return ERROR_CANNOT_OPEN_PHONEBOOK;
-        int r = tt_flock_lock_ns(fd, LOCK_EX);
+        int r = tt_flock_lock_ns_for(fd, LOCK_EX, 1000);
         if (r) { close(fd); return ERROR_CANNOT_OPEN_PHONEBOOK; }
         struct stat a, b;
         if (fstat(fd, &a)) { tt_flock_close_ns(fd); return ERROR_CANNOT_OPEN_PHONEBOOK; }

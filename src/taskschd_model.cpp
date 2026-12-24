@@ -848,6 +848,7 @@ bool save_task(const std::string &host, Node *task)
      * a reader between the two writes sees the old file still accepted, never a file without its hash (review 168 L4) */
     std::string tp = task_path_of(host);
     StateLock lk;
+    if (lk.fd < 0) return false;
     TaskState st = load_state(tp);
     st.hash_prev = st.hash; st.hash = hash_bytes(b);
     if (!save_state(tp, st)) return false;
@@ -930,7 +931,7 @@ bool save_state(const std::string &path, const TaskState &s)
 }
 StateLock::StateLock() : fd(open((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
 {
-    if (fd >= 0 && tt_flock_lock_ns(fd, LOCK_EX) != 0) { close(fd); fd = -1; }
+    if (fd >= 0 && tt_flock_lock_ns_for(fd, LOCK_EX, 1000) != 0) { close(fd); fd = -1; }
 }
 StateLock::~StateLock() { if (fd >= 0) tt_flock_close_ns(fd); }
 void drop_state(const std::string &path) { unlink((state_dir("state") + "/" + key(path)).c_str()); }

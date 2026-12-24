@@ -15,6 +15,7 @@
 #include "com.h"
 #include "oleauto.h"
 #include "util/ascii.h"
+#include "util/base64.h"
 #include "util/com_alloc.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
@@ -4599,47 +4600,10 @@ static const KnownOidInfo_ *smime_match_oid(const BYTE *buf, DWORD len)
 
 static std::string mime_b64_decode_str(const std::string &in)
 {
-    static const int8_t kDec[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-    };
-    std::string out;
-    uint32_t acc = 0;
-    int bits = 0;
-    for (unsigned char c : in) {
-        int8_t v = kDec[c];
-        if (v < 0) { if (v == -2) break; continue; }
-        acc = (acc << 6) | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) { bits -= 8; out.push_back((char)((acc >> bits) & 0xFFu)); }
-    }
-    return out;
-}
-
-static std::string mime_b64_encode_str(const std::string &in)
-{
-    static const char kEnc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    size_t i = 0, n = in.size();
-    while (i < n) {
-        uint32_t a = (unsigned char)in[i++];
-        uint32_t b = (i < n) ? (unsigned char)in[i++] : 0;
-        uint32_t c = (i < n) ? (unsigned char)in[i++] : 0;
-        uint32_t v = (a << 16) | (b << 8) | c;
-        out.push_back(kEnc[(v >> 18) & 63]);
-        out.push_back(kEnc[(v >> 12) & 63]);
-        out.push_back(kEnc[(v >> 6) & 63]);
-        out.push_back(kEnc[v & 63]);
-    }
-    if (n % 3 == 1) { out[out.size() - 2] = '='; out[out.size() - 1] = '='; }
-    else if (n % 3 == 2) { out[out.size() - 1] = '='; }
-    return out;
+    size_t eq = in.find('=');
+    std::vector<uint8_t> dec;
+    tt_base64_decode(in.data(), eq == std::string::npos ? in.size() : eq, dec, TT_B64_IGNORE_BAD);
+    return std::string(dec.begin(), dec.end());
 }
 
 static int mime_hex_nibble(char c)
@@ -5117,7 +5081,7 @@ static WINAPI HRESULT tt_MimeOleEncodeHeader(HANDLE hCharset, const MIME_PV_W4_ 
     }
     bool need_enc = false;
     for (unsigned char c : utf8) { if (c >= 0x80u) { need_enc = true; break; } }
-    std::string out = need_enc ? ("=?utf-8?B?" + mime_b64_encode_str(utf8) + "?=") : utf8;
+    std::string out = need_enc ? ("=?utf-8?B?" + tt_base64_encode(utf8.data(), utf8.size()) + "?=") : utf8;
     *ppszEncoded = w4_co_strdup_a(out);
     if (!*ppszEncoded) return E_OUTOFMEMORY;
     if (pRfc1522Info) {
