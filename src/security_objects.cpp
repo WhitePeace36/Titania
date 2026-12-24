@@ -809,17 +809,6 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
     (void)thread_only;   /* SIB-SD-1: never skip o->sd on cross-process DuplicateHandle when not impersonating */
     return tt_object_access_check_tok(o, desired, -6, granted_out);
 }
-/* an entry of the DACL denies DELETE, to whomever */
-static bool denies_delete(const std::vector<BYTE> &sd)
-{
-    sd_view v;
-    if (!view_sd((const SD_ *)sd.data(), sd.size(), v) || !v.part[3]) return false;
-    const BYTE *p = v.part[3] + sizeof(ACL_);
-    for (WORD i = 0, n = ((const ACL_ *)v.part[3])->AceCount; i < n; i++, p += tt_rd16_le(p + 2))
-        if ((p[0] == 1 || p[0] == 6 || p[0] == 0xA || p[0] == 0xC) && !(p[1] & 0x08 /* INHERIT_ONLY_ACE */) &&
-            (map_generic(tt_rd32_le(p + 4), &file_mapping) & 0x00010000)) return true;
-    return false;
-}
 /* SIB-SD-11: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance) on existing file/dir opens. */
 DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
 {
@@ -832,19 +821,6 @@ DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, 
     DWORD g = 0;
     const DWORD wr_only = is_dir ? 0 : 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
     DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g, wr_only);
-    if (e == ERROR_ACCESS_DENIED && (map_generic(desired, &file_mapping) & 0x00010000 /* DELETE */) && !denies_delete(sd)) {
-        /* NTFS: DELETE comes from the folder too, by its FILE_DELETE_CHILD; the file must still grant the rest and the
-         * SYNCHRONIZE that CreateFile adds (sweep168, q1440.refused.token.*). The folder of the file itself, not of a link to
-         * it; a drive has none. Open question: a file with a DENY entry for DELETE, which stays refused */
-        char *real = realpath(upath, nullptr);
-        const std::string up = real && !drive_root(real) ? parent_dir(real) : "";
-        free(real);
-        std::vector<BYTE> dir = up.empty() ? std::vector<BYTE>() : file_sd(-1, up.c_str(), 0x17, &err, 1);
-        DWORD child = 0;
-        if (!err && dir.size() >= 20 && !object_access((const SD_ *)dir.data(), 0x40 /* FILE_DELETE_CHILD */, &file_mapping, &child))
-            e = object_access((const SD_ *)sd.data(), (map_generic(desired, &file_mapping) & ~0x00010000u) | 0x00100000, &file_mapping, &g, wr_only);
-        g |= 0x00010000;
-    }
     if (!e && granted_out) *granted_out = g;
     return e;
 }

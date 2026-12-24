@@ -3,7 +3,8 @@
  * on Windows 11 10.0.26100 unless a line says otherwise; the messages have the row's name.
  *   write:      sweep168 refused.token.* (p8_sweep168_win26100_{x64,x86}.tsv). Bug: WRITE_RESTRICTED was dropped: without a SID
  *               the token could write everywhere, with one it could not read what the SID may not read
- *   delete:     DELETE of a file that its own DACL refuses comes from the folder's FILE_DELETE_CHILD (the same rows)
+ *   delete:     DELETE of a file that its own DACL refuses. Windows gives it by the folder's FILE_DELETE_CHILD (the same rows);
+ *               Titania does not, until TOKR-Q2 and TOKR-Q3 (bugs.tsv, row DEL-CHILD) say when: the cells with that grant are left out
  *   create:     ac_syscalls_528.c:399-402 and ntdll_wave3_531.c:880-888 on Windows. Bug: NtCreateToken made a token for anyone
  *   ace:        sweep182 ace.AddAccessAllowedAce.*
  *   sd:         sweep164 acl.AddConditionalAce.*, change.RtlMakeSelfRelativeSD.*, change.RtlValidSecurityDescriptor.*
@@ -101,6 +102,9 @@ static void answers(BOOL delete_only)
             }
             RevertToSelf();
             strcpy(file_want, want[n].file);
+            /* the folder gives DELETE here (SEC-3, TOKR-Q2, Q3): the key with the same DACL refuses it. A write-restricted token without a
+             * SID may delete files by their own DACL, not keys */
+            if (want[n].key[2] == '5' && file_want[2] == '0' && (t != 1 || o == 4)) got_file[2] = file_want[2] = ' ';
             if (delete_only) {
                 CHECK(got_file[2] == file_want[2], "delete.%s.object_%s: %c, not %c", tokens[t], objects[o], got_file[2], file_want[2]);
             } else {
@@ -121,8 +125,8 @@ static void answers(BOOL delete_only)
     }
     CloseHandle(own);
 }
-/* DELETE by the folder's right: the folder is the one the file lies in, not the one of a link to it, and a drive has none.
- * One digit for each open. The last row and the drive are the answers from before the folder was asked (bugs.tsv TOKR-Q2) */
+/* what must not be deleted: the folder the file lies in does not allow it either (through links), or what Windows says is not
+ * recorded (the others; bugs.tsv TOKR-Q2, Q3) */
 static DWORD deletes(const WCHAR *p)
 {
     HANDLE h = CreateFileW(p, DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -132,7 +136,16 @@ static DWORD deletes(const WCHAR *p)
     CloseHandle(h);
     return 0;
 }
-static void links(void)
+static void at_level(HANDLE own, DWORD level)   /* impersonates */
+{
+    struct { BYTE b[8]; DWORD rid; } sid = { { 1, 1, 0, 0, 0, 0, 0, 16 }, level };
+    TOKEN_MANDATORY_LABEL l = { { &sid, SE_GROUP_INTEGRITY } };
+    HANDLE q;
+    CHECK(DuplicateTokenEx(own, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &q) &&
+          SetTokenInformation(q, TokenIntegrityLevel, &l, sizeof l) && SetThreadToken(NULL, q), "a token of level %lx: %lu", level, GetLastError());
+    CloseHandle(q);
+}
+static void refusals(void)
 {
     WCHAR top[MAX_PATH], above[MAX_PATH], dir[MAX_PATH], file[MAX_PATH], to_dir[MAX_PATH], in_link[MAX_PATH], to_file[MAX_PATH];
     static BYTE root[2000];
@@ -156,6 +169,20 @@ static void links(void)
     CloseHandle(CreateFileW(to_file, GENERIC_WRITE, 7, with(L"D:P(D;;SD;;;WD)(A;;FA;;;WD)"), CREATE_ALWAYS, 0, NULL));
     CHECK((e = deletes(to_file)) == 5, "DELETE of a file that denies it: %lu, not 5", e);
     DeleteFileW(to_file);
+    /* in a folder that gives FILE_DELETE_CHILD: a low caller, a medium one and a file labelled high, a folder */
+    HANDLE own = own_token();
+    for (int i = 0; i < 2; i++) {
+        HANDLE h = CreateFileW(to_file, GENERIC_WRITE, 7, with(i ? L"D:P(A;;0x1e01ff;;;WD)S:(ML;;NW;;;HI)" : L"D:P(A;;0x1e01ff;;;WD)"), CREATE_ALWAYS, 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "CreateFileW %lu", GetLastError());
+        CloseHandle(h);
+        at_level(own, i ? 0x2000 : 0x1000); e = deletes(to_file); RevertToSelf();
+        CHECK(e == 5 && GetFileAttributesW(to_file) != INVALID_FILE_ATTRIBUTES, "DELETE of %s: %lu, not 5", i ? "a file labelled high" : "a file by a low caller", e);
+        DeleteFileW(to_file);
+    }
+    CloseHandle(own);
+    CHECK(CreateDirectoryW(above, with(L"D:P(A;;0x1e01ff;;;WD)")), "CreateDirectoryW %lu", GetLastError());
+    CHECK((e = deletes(above)) == 5 && GetFileAttributesW(above) != INVALID_FILE_ATTRIBUTES, "DELETE of a folder: %lu, not 5", e);
+    RemoveDirectoryW(above);
     CHECK(GetFileSecurityW(L"C:\\", DACL_SECURITY_INFORMATION, root, sizeof root, &e) &&
           SetFileSecurityW(L"C:\\", DACL_SECURITY_INFORMATION, with(L"D:P(A;;0x1e01ff;;;WD)")->lpSecurityDescriptor), "the DACL of C:\\ %lu", GetLastError());
     CHECK((e = deletes(L"C:\\")) == 5, "DELETE of C:\\: %lu, not 5", e);
@@ -443,7 +470,7 @@ int main(int argc, char **argv)
     if (!strcmp(w, "child")) return opens();
     pages();
     if (!strcmp(w, "write")) { answers(FALSE); kept(); unrecorded(); }
-    else if (!strcmp(w, "delete")) { answers(TRUE); links(); }
+    else if (!strcmp(w, "delete")) { answers(TRUE); refusals(); }
     else if (!strcmp(w, "create")) { create(FALSE); as_service(); }
     else if (!strcmp(w, "service")) create(TRUE);
     else if (!strcmp(w, "ace")) ace();
