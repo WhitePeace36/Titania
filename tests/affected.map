@@ -11341,6 +11341,18 @@ src/kernel32_vm.cpp            ^test_huge_files_1440 own\b
 src/dirwatch.cpp               ^test_huge_files_1440 watch\b
 tests/test_huge_files_1440.c   ^test_huge_files_1440\b
 tests/huge_files_1440.sh       ^test_huge_files_1440\b
+# view-cut: a file that another process has mapped is not made shorter (W11-23)
+src/share.cpp                  ^test_view_cut_1440\b
+src/util/share_map.h           ^test_view_cut_1440\b
+src/util/share_hold.h          ^test_view_cut_1440 during\b
+src/file_map.cpp               ^test_view_cut_1440\b
+src/kernel32_vm.cpp            ^test_view_cut_1440\b
+src/file.cpp                   ^test_view_cut_1440\b
+src/ntdll.cpp                  ^test_view_cut_1440\b
+src/spawn.cpp                  ^test_view_cut_1440 during\b
+tests/test_view_cut_1440.c     ^test_view_cut_1440\b
+tests/view_cut_hooks.c         ^test_view_cut_1440 (during|between)\b
+
 # test_vk_submit_1440: keyed mutex releases, device groups
 src/vulkan.cpp                ^test_vk_submit_1440\b
 src/d3dkmt.cpp                ^test_vk_submit_1440\b

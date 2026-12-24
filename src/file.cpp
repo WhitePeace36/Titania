@@ -19,6 +19,7 @@
 #include "util/overlapped.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
+#include "util/share_map.h"
 #include "util/sd_tail.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
@@ -623,7 +624,7 @@ DWORD tt_file_anew(HANDLE h, DWORD *attrs)
     const DWORD a = attrs_of_new_contents(o->u.file.fd, true, FILE_ATTRIBUTE_NORMAL, &created);
     if (a == NEW_CONTENTS_REFUSED) return ERROR_ACCESS_DENIED;
     *attrs = a;
-    return st.st_size && tt_vm_file_is_mapped(st.st_dev, st.st_ino) ? 1224 /* ERROR_USER_MAPPED_FILE */ : 0;
+    return !st.st_size ? 0 : tt_vm_file_is_mapped(st.st_dev, st.st_ino) ? 1224 /* ERROR_USER_MAPPED_FILE */ : tt_share_cut(o->u.file.fd, st, -1);
 }
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
  * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
@@ -1244,8 +1245,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
     /* last, when nothing else can fail: an open that is refused leaves the contents */
-    if (truncate && ftruncate(fd, 0)) {
-        DWORD e = tt_errno_to_win(errno);
+    if (DWORD e = truncate ? tt_share_cut(fd, fst, 0) : 0) {   /* (1224: another process has it mapped) */
         o->u.file.delete_on_close = false;
         tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
@@ -3210,15 +3210,15 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
     if (pos >= 0x0010000000000000LL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* NTFS max / avoids cluster-round overflow */
     struct stat st;
     bool have_st = !fstat(fd, &st) && S_ISREG(st.st_mode);
-    if (have_st && pos < st.st_size) {
+    const bool shorter = have_st && pos < st.st_size;
+    if (shorter) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
         if (tt_vm_file_is_mapped(st.st_dev, st.st_ino)) {
             tt_set_last_error(1224 /* ERROR_USER_MAPPED_FILE */);
             return FALSE;
         }
     }
-    int r = ftruncate(fd, pos);
-    if (r != 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (DWORD e = shorter ? tt_share_cut(fd, st, pos) : ftruncate(fd, pos) ? tt_errno_to_win(errno) : 0) { tt_set_last_error(e); return FALSE; }
     if (have_st) {
         extern void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size);
         tt_vdl_note_eof(st.st_dev, st.st_ino, (LONGLONG)st.st_size, (LONGLONG)pos);
