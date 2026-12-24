@@ -125,6 +125,8 @@ static void turns(void)   /* SSPD-1: a loop of JScript ended after 100,000 turns
     IS("var n = 0; while (++n < 100002);", "n", "100002");
     IS("n = 0; do ; while (++n < 100002);", "n", "100002");
     IS("for (n = 0; n < 100002; n++);", "n", "100002");
+    /* the body can be empty (the statement behind it was taken for the body: "for (;;) ; next()" called next in the loop) */
+    IS("n = 0; var m = 0; while (++n < 3) ; m++; for (; n < 9; n++); m++; if (n == 1) ; else m += 10; do ; while (++n < 12); m++; for (var i in { a: 1, b: 2 }) ; m++; if (n) if (!n) ; else m += 100;", "n + ' ' + m", "12 114");
     stop();
 }
 

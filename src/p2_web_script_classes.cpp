@@ -20661,12 +20661,13 @@ static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<
     return script_eval_expr_impl(scope, st, raw, out, true, depth);
 }
 
-static void js_skip_ws_comments(const std::u16string &code, size_t &i)
+/* empty_stmts false: where one statement is wanted, a ';' is that statement */
+static void js_skip_ws_comments(const std::u16string &code, size_t &i, bool empty_stmts = true)
 {
     size_t n = code.size();
     while (i < n) {
         while (i < n && (code[i] == ' ' || code[i] == '\t' || code[i] == '\r' || code[i] == '\n' ||
-                         code[i] == ';' || code[i] == 0xFEFF || code[i] == 0x00A0)) i++;
+                         (empty_stmts && code[i] == ';') || code[i] == 0xFEFF || code[i] == 0x00A0)) i++;
         if (i + 1 < n && code[i] == '/' && code[i + 1] == '/') {
             while (i < n && code[i] != '\n') i++;
             continue;
@@ -20711,7 +20712,7 @@ static thread_local bool g_js_too_deep = false;   /* js_read_stmt did not read t
 static std::u16string js_read_stmt(const std::u16string &code, size_t &i, size_t cond_close = std::u16string::npos)
 {
     if (tt_stack_ends(SCRIPT_STACK_KEEP / 2)) { g_js_too_deep = true; i = code.size(); return u""; }
-    js_skip_ws_comments(code, i);
+    js_skip_ws_comments(code, i, false);
     size_t n = code.size();
     if (i >= n) return u"";
     if (code[i] == '{') {
@@ -23383,7 +23384,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
     bool too_deep = false;
     /* the statement that follows, as js_read_stmt reads it, and its place */
     auto read_body = [&](Place *p, size_t cond_close = std::u16string::npos) -> std::u16string {
-        js_skip_ws_comments(code, i);
+        js_skip_ws_comments(code, i, false);
         *p = place(i);
         std::u16string text = js_read_stmt(code, i, cond_close);
         if (__builtin_expect(g_js_too_deep, 0)) { g_js_too_deep = false; too_deep = true; }
