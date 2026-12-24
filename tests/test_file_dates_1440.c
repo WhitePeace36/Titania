@@ -166,6 +166,20 @@ static void dated(const char *leaf, LONGLONG a, LONGLONG w)
     struct __stat64 s; int fd = _open_osfhandle((intptr_t)f, 0);
     CHECK(!_stat64(at(leaf), &s), "errno %d", errno); SAME("_stat64 access", s.st_atime, a); SAME("_stat64 write", s.st_mtime, w);
     CHECK(!_fstat64(fd, &s), "errno %d", errno); SAME("_fstat64 access", s.st_atime, a); SAME("_fstat64 write", s.st_mtime, w);
+#ifndef _WIN64   /* what 32-bit programs call _stat and _findfirst: times after January 2038 end there (bug: -1 with EOVERFLOW, and a wrapped date. FDR-2) */
+#define END32(t) ((t) > 0x7FFFFFFF ? 0x7FFFFFFF : (t))
+    struct _stat32 o;
+    CHECK(!_fstat32(fd, &o), "errno %d", errno); SAME("_fstat32 access", o.st_atime, END32(a)); SAME("_fstat32 write", o.st_mtime, END32(w));
+    for (int i = 0; i < 2; i++) {
+        HMODULE crt = LoadLibraryA(i ? "ucrtbase.dll" : "msvcrt.dll"); struct _finddata32_t e32;
+        int (__cdecl *stat32)(const char *, struct _stat32 *) = (void *)GetProcAddress(crt, "_stat32");
+        intptr_t (__cdecl *first32)(const char *, struct _finddata32_t *) = (void *)GetProcAddress(crt, "_findfirst32");
+        int (__cdecl *end)(intptr_t) = (void *)GetProcAddress(crt, "_findclose");
+        CHECK(!stat32(at(leaf), &o), "%d", i); SAME("_stat32 access", o.st_atime, END32(a)); SAME("_stat32 write", o.st_mtime, END32(w));
+        intptr_t k = first32(at(leaf), &e32);
+        CHECK(k != -1 && !end(k), "%d", i); SAME("_findfirst32 access", e32.time_access, END32(a)); SAME("_findfirst32 write", e32.time_write, END32(w));
+    }
+#endif
     _close(fd);
 }
 static void dates(void)
@@ -189,6 +203,8 @@ static void dates(void)
     CHECK(!_utime64(at(leaf), &u), "errno %d", errno);
     dated(leaf, 2147483648LL, 5000000000LL);
     dated("host", 7258118400LL, 7258118400LL);   /* made by another program, 2200-01-01 */
+    CHECK(CopyFileA(at("host"), at("copy"), TRUE), "%lu", GLE);   /* (bug: 32-bit, the copy had the date 2038-01-19. FDR-3) */
+    dated("copy", 7258118400LL, 7258118400LL);
 }
 
 int main(int argc, char **argv)

@@ -71,6 +71,7 @@ static_assert(sizeof(ms_stat64) == 56 && sizeof(ms_stat32) == 36 && sizeof(ms_st
 template <class T> static void hdr(T *d, const ms_stat64 &s) { d->dev = s.dev; d->ino = s.ino; d->mode = s.mode; d->nlink = s.nlink; d->uid = s.uid; d->gid = s.gid; d->rdev = s.rdev; }
 extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt);   /* msvcrt_file.cpp */
 extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m);
+extern time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates to 1901..2038 */
 /* one stat in every layout and for every name. msvcrt.dll refuses "dir\" (a trailing slash on anything
  * but a root), the UCRT accepts it. */
 template <class T, bool big_size, bool big_time> static int stat_to(const char *p, const WCHAR *w, int fd, T *out, bool ucrt, bool by_fd = false)
@@ -84,6 +85,7 @@ template <class T, bool big_size, bool big_time> static int stat_to(const char *
     else if (w) r = tt_crt_stat_path(w, &s, ucrt);
     else { WCHAR *t = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(p, -1) : tt_acp2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
     if (r) return -1;
+    if (!big_time) { s.atime_ = tt_time_sat(s.atime_); s.mtime_ = tt_time_sat(s.mtime_); s.ctime_ = tt_time_sat(s.ctime_); }   /* (i386) */
     if ((!big_size && s.size > 0x7FFFFFFF) || (!big_time && (s.mtime_ > 0x7FFFFFFF || s.atime_ > 0x7FFFFFFF || s.ctime_ > 0x7FFFFFFF)))
         return fail(132 /* EOVERFLOW */), -1;
     hdr(out, s);

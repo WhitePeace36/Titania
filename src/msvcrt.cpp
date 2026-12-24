@@ -1743,11 +1743,13 @@ static void find_store(void *out, find_layout L, bool wide, const find_fields &f
         }
     }
 }
+extern time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates to 1901..2038 */
 static void find_fill(void *out, find_layout L, bool wide, const crt_wfd &w)
 {
     find_fields f;
     f.attrib = w.dwFileAttributes & 0x37;    /* _A_RDONLY|HIDDEN|SYSTEM|SUBDIR|ARCH */
     f.tc = ft_to_time(w.ftC); f.ta = ft_to_time(w.ftA); f.tw = ft_to_time(w.ftW);
+    if (L == F32 || L == F32I64) { f.tc = tt_time_sat(f.tc); f.ta = tt_time_sat(f.ta); f.tw = tt_time_sat(f.tw); }   /* (i386) */
     f.size = ((uint64_t)w.nFileSizeHigh << 32) | w.nFileSizeLow;
     f.name = w.cFileName;
     find_store(out, L, wide, f);

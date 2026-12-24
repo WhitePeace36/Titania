@@ -1048,8 +1048,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
     tt::Ref s = tt::handle(h1);
-    struct stat ss;
-    if (!s || s->type != TT_OBJ_FILE || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { if (s) tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    struct stat ss; tt_btime sb;
+    if (!s || s->type != TT_OBJ_FILE || s->u.file.fd < 0 || tt_stat_birth(s->u.file.fd, "", AT_EMPTY_PATH, &ss, &sb) || S_ISDIR(ss.st_mode)) { if (s) tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     char *ub = nullptr;
     if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(eb); return FALSE; }
     struct stat ds;
@@ -1107,8 +1107,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     bool keep = !err || err == (1235 | 0x80000000u);
     err &= 0x7FFFFFFF;
     if (keep) {   /* the source's last-write time and attributes */
-        struct timespec ts[2] = { ss.st_atim, ss.st_mtim };
-        futimens(out, ts);
+        const tt_ftime ts[2] = { tt_atime(ss, sb), tt_mtime(ss, sb) };
+        tt_set_ftimes(out, nullptr, ts);
         char v[32]; ssize_t xl = fgetxattr(in, "user.DOSATTRIB", v, sizeof v);
         if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
         if (!(ss.st_mode & S_IWUSR)) fchmod(out, ss.st_mode & 0555 & 07777);
