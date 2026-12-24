@@ -9017,6 +9017,18 @@ src/kernel_forwarders.inc      ^test_fix_kernel_exports_1440\b
 src/eat_shared_names.inc       ^test_fix_kernel_exports_1440\b
 tests/kernel_exports_26100.inc ^test_fix_kernel_exports_1440\b
 tests/test_fix_kernel_exports_1440.c ^test_fix_kernel_exports_1440\b
+src/loader.cpp                 ^test_fix_exports_1440\b
+src/eat_forwarders.inc         ^test_fix_exports_1440\b
+src/apiset_schema.inc          ^test_fix_exports_1440\b
+src/dcomp_clock.cpp            ^test_fix_exports_1440\b
+src/ole32_ext.cpp              ^test_fix_exports_1440\b
+src/ordinals_win26100.cpp      ^test_fix_exports_1440\b
+src/version.cpp                ^test_fix_exports_1440\b
+src/ntdll.cpp                  ^test_fix_exports_1440\b
+tests/eat_forwarders_26100.inc ^test_fix_exports_1440\b
+tests/test_fix_exports_1440.c  ^test_fix_exports_1440\b
+tests/k32_names.h             ^(test_fix_kernel_exports_1440|kernel32_console_vdm_552|kernel32_nls_cal_551|kernel32_win10_txf_543|p3_kernel_453|kernelbase_nls_549|kernelbase_w1_542)\b
+src/dcomp_clock.cpp           ^dcomp\b
 
 # Wave 1440: guest memory and callbacks under the media locks
 src/dshow_render.cpp           ^wave_1440_media_lock_faults\b
