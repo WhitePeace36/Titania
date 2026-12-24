@@ -5,7 +5,7 @@
  * periodic timers keep their phase (each tick is due one period after the previous one was due).
  * Callbacks (or SetEvent/PulseEvent) run on that thread without any lock held, so a callback may
  * set or kill timers, its own included. TIME_KILL_SYNCHRONOUS: timeKillEvent returns only once no
- * callback of the timer runs any more (unless called from the timer thread itself). A program that ends
+ * callback of the timer runs any more and no signal of it is under way (unless called from the timer thread itself). A program that ends
  * the thread in a callback has no timers any more: timeSetEvent still gives an ID, nothing fires, and a
  * synchronous kill of that timer hangs, of any other returns (recorded on Windows 11 26100, RUN16 part AY). Timer IDs are
  * not reused right away (Wine's timer tests: a killed or expired ID fails with TIMERR_NOCANDO);
@@ -107,7 +107,7 @@ DWORD WINAPI timer_thread(void *)
     pthread_once(&wake_once, init_wake);
     struct CbCache { UINT id = 0; void *func = nullptr; uint64_t gen = 0; bool ok = false; };
     CbCache cb_cache[MAX_TIMERS];
-    /* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TIMER_CALL_MS ms between the check of a callback and its call */
+    /* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TIMER_CALL_MS ms between the check of a callback and its call, and before an event is signalled */
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *hold = getenv("TITANIA_TEST_TIMER_CALL_MS");
     const int hold_ms = hooks && hooks[0] == '1' && hold ? atoi(hold) : 0;
     pthread_mutex_lock(&lock);
@@ -134,10 +134,11 @@ DWORD WINAPI timer_thread(void *)
          * still set waits for this callback. (bug: a lock held around the callback: once the program had ended
          * the thread in one, the kill of every synchronous timer hung) */
         bool fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
-        bool sync = fn && (t.flags & TIME_KILL_SYNCHRONOUS);
+        bool sync = t.flags & TIME_KILL_SYNCHRONOUS;   /* (an event's signal, too: bug, it came after the kill, also to the next event with that handle value) */
         if (sync) sync_id = t.id;
         pthread_mutex_unlock(&lock);
         bool bad_cb = false;
+        if (__builtin_expect(hold_ms, 0) && !fn) usleep(hold_ms * 1000);
         if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
         else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
         else {

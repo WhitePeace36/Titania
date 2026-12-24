@@ -204,6 +204,21 @@ static void test_winmm_timer_cache(void)
     }
 }
 
+/* (LIFE-1), run with TITANIA_TEST_TIMER_CALL_MS=100: timeKillEvent of a TIME_KILL_SYNCHRONOUS timer that signals an event returns
+ * after the signal. Bug: it came later, also to another event that had got the handle's value by then */
+static void test_kill_event_timer(void)
+{
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    UINT id = timeSetEvent(1, 1, (LPTIMECALLBACK)ev, 0, TIME_PERIODIC | TIME_CALLBACK_EVENT_SET | TIME_KILL_SYNCHRONOUS);
+    CHECK(id != 0, "timeSetEvent, periodic event");
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0, "the first signal");
+    Sleep(10);   /* the second one is due: on its way, held before the signal */
+    CHECK(timeKillEvent(id) == TIMERR_NOERROR, "timeKillEvent, periodic event");
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0, "the kill waits for the signal on its way");
+    CHECK(WaitForSingleObject(ev, 150) == WAIT_TIMEOUT, "no signal after the kill");
+    CloseHandle(ev);
+}
+
 /* "gone" (WM5-6), run with TITANIA_TEST_TIMER_CALL_MS=100: the callback's page loses its execute right after the timer thread
  * has checked it and before the call. Bug: the process ended with C0000005. Any other fault is still the program's. */
 static BYTE *g_page, *g_other;
@@ -756,7 +771,7 @@ static void test_ldr_and_gmhex(void)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "gone")) return test_callback_gone();
+    if (argc > 1 && !strcmp(argv[1], "gone")) { test_kill_event_timer(); return test_callback_gone(); }
     test_file_hotpaths();
     test_winmm_timer_cache();
     test_heap_and_cpuex();
