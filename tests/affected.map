@@ -11387,3 +11387,13 @@ tests/test_stack_bytes_1440.c   ^test_stack_bytes_1440\b
 tests/stack_bytes_table.h       ^test_stack_bytes_1440\b
 tests/conformance/windows-26100-i386-pops.tsv ^test_stack_bytes_1440\b
 gen/gen_stack_bytes.py          ^test_stack_bytes_1440\b
+
+# stack overflows inside callbacks
+src/kernel32_vm.cpp           ^test_stack_room_1440\b
+src/seh.cpp                   ^test_stack_room_1440\b
+src/seh32.cpp                 ^test_stack_room_1440\b
+src/seh_host_unwind.cpp       ^test_stack_room_1440\b
+src/stack_room.h              ^test_stack_room_1440\b
+src/fiber.cpp                 ^test_stack_room_1440 fiber\b
+src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
+tests/test_stack_room_1440.c  ^test_stack_room_1440\b

@@ -581,7 +581,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the end that is kept for an overflow, on top of what the program asked for */
     /* laid out and grown as a thread's, with guard pages (recorded: sweep441 q1440.fiber.*; bug, GPG-28A: all of it was committed, without any) */
     void *lo;
-    if (tt_vm_stack_alloc(&lo, size, first, 0, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (tt_vm_stack_alloc(&lo, size, first, 0, TT_STACK_ROOM_LAST) && tt_vm_stack_alloc(&lo, size, first, 0, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     uint8_t *mem = (uint8_t *)lo;
     tt_fiber *f = fiber_alloc();
     if (!f || !(f->actctx = tt_actctx_fiber_new())) { fiber_free(f); tt_vm_stack_free(mem); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -691,6 +691,7 @@ static WINAPI void tt_SwitchToFiber(void *target)
     t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
     from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
     t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
+    tt_stack_room_of = 0;
     from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
     TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;

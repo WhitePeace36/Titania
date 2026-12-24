@@ -351,6 +351,7 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 #endif
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "stack_room.h"
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread tt_pin_list tt_pins;
 static void run_at_end(tt_undo_list &l) { while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj); }   /* the thread ended in a callback */
@@ -401,7 +402,7 @@ static bool undo_left(uintptr_t sp, uintptr_t self)
 {
     const uint8_t *teb = (const uint8_t *)tt_teb();
     if (!teb) return false;
-    uintptr_t lo = tt_stack_low(teb), hi = *(const uintptr_t *)(teb + TEB_StackBase);
+    uintptr_t lo = tt_low_in_room(tt_stack_low(teb)), hi = *(const uintptr_t *)(teb + TEB_StackBase);
     if (sp < lo || sp >= hi) return false;
     uintptr_t live = sp;
     bool ran = false;

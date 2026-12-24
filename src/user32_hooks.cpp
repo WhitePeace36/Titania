@@ -11,6 +11,7 @@
  * Caps Lock and Num Lock belong to the compositor: one whose key a low-level hook drops still toggles.
  *
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
+#include "stack_room.h"
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/futex_two.h"
@@ -127,7 +128,7 @@ static hook_frame *ensure_frames(void)
     if (f) { frames = f; pthread_setspecific(hook_frames_key, f); }
     return f;
 }
-static bool on_stack(uintptr_t sp) { return sp >= TEB_FIELD(uintptr_t, TEB_StackLimit) && sp < TEB_FIELD(uintptr_t, TEB_StackBase); }
+static bool on_stack(uintptr_t sp) { return sp >= tt_low_in_room(TEB_FIELD(uintptr_t, TEB_StackLimit)) && sp < TEB_FIELD(uintptr_t, TEB_StackBase); }
 static void frame_drop(int i)   /* and the hook's hold */
 {
     tt_hook *h = frames[i].hook;
