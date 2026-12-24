@@ -377,6 +377,25 @@ static void test_read_pairs(void)
         CHECK(ld.m == num[i].ld && ld.e == num[i].exp && (!d || (ls.m == ld.m && ls.e == ld.e)), "%s, x87 %d, MXCSR %d: _atoldbl(%s) is %04x%016llx, __STRINGTOLD %04x%016llx", dll_name[d], x87, sse, t, ld.e, (unsigned long long)ld.m, ls.e, (unsigned long long)ls.m);
     }
 }
+/* around half the smallest denormal, to nearest: more is the denormal, the half itself (even) is 0 */
+static void test_read_half(void)
+{
+    static const struct { const char *text; int is_float, value, hex; } num[] = { { "2.4703282292062327209e-324", 0, 1, 0 }, { "0x1.0000000000000000001p-1075", 0, 1, 1 }, { "2.4703282292062327208e-324", 0, 0, 0 }, { "0x1p-1075", 0, 0, 1 },
+        { "7.0064923216240853547e-46", 1, 1, 0 }, { "7.0064923216240853546e-46", 1, 0, 0 }, { "0x1p-150", 1, 0, 1 } };
+    double (__cdecl *to)(const char *, char **) = SYM(0, "strtod"); float (__cdecl *tof)(const char *, char **) = SYM(0, "strtof"); int (__cdecl *todbl)(double *, const char *) = SYM(0, "_atodbl");
+    for (int i = 0; i < 7; i++) for (int d = 0; d < 2; d++) {
+        const char *t = num[i].text; volatile double v[3]; volatile float f[2]; int r;
+        if (num[i].is_float) {
+            if (d && num[i].hex) continue;
+            f[0] = d ? 0 : tof(t, NULL); scan_a(d, t, "%f", (void *)&f[1], NULL);
+            CHECK((d || bitsf(f[0]) == (unsigned)num[i].value) && bitsf(f[1]) == (unsigned)num[i].value, "%s: %s: strtof %08x, %%f %08x", dll_name[d], t, bitsf(f[0]), bitsf(f[1]));
+        } else if (!d) {                                     /* (msvcrt.dll reads 19 digits only, _atodbl no hexadecimal numbers) */
+            v[0] = to(t, NULL); r = todbl((double *)&v[1], t); scan_a(0, t, "%lf", (void *)&v[2], NULL);
+            for (int k = 0; k < 3; k++) if (k != 1 || !num[i].hex) CHECK(bits(v[k]) == (unsigned)num[i].value, "%s: reader %d: %016llx", t, k, (unsigned long long)bits(v[k]));
+            CHECK(num[i].hex || r == (num[i].value ? 0 : 4), "_atodbl(%s) returns %d", t, r);
+        }
+    }
+}
 static void test_print_pairs(void)
 {
     static const struct { const char *format; double v; const char *std[4], *old, *msvcrt; } row[] = {      /* std: _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING */
@@ -453,9 +472,9 @@ static void test_no_text(void)
     }
 }
 
-/* ================================================================== forbidden arguments, as documented */
+/* ================================================================== forbidden arguments, as documented; msvcrt.dll never calls ucrtbase.dll's handler (run 21, sweep324 p3.*) */
 #define REFUSED(call, value, error, name) do { invalid_calls = 0; *e = 0; int same = (call) == (value); \
-    CHECK(same && *e == (error) && (d || invalid_calls == 1), "%s: " name ": %s, errno %d, the handler called %d times", dll_name[d], same ? "refused" : "another result", *e, invalid_calls); } while (0)
+    CHECK(same && *e == (error) && invalid_calls == !d, "%s: " name ": %s, errno %d, the handler called %d times", dll_name[d], same ? "refused" : "another result", *e, invalid_calls); } while (0)
 static void test_checks(void)
 {
     void *(__cdecl *set_invalid)(void *) = SYM(0, "_set_invalid_parameter_handler"), *was = set_invalid((void *)on_invalid);
@@ -464,7 +483,7 @@ static void test_checks(void)
         void *(__cdecl *al)(size_t, size_t) = SYM(d, "_aligned_malloc"), *(__cdecl *off)(size_t, size_t, size_t) = SYM(d, "_aligned_offset_malloc"), *(__cdecl *re)(void *, size_t, size_t) = SYM(d, "_aligned_realloc");
         size_t (__cdecl *size)(void *, size_t, size_t) = SYM(d, "_aligned_msize");
         REFUSED(al(16, 3), NULL, 22, "_aligned_malloc, alignment 3"); REFUSED(off(16, 16, 16), NULL, 22, "_aligned_offset_malloc, offset 16 of 16"); REFUSED(re(NULL, 16, 3), NULL, 22, "_aligned_realloc, alignment 3");
-        if (size && !d) REFUSED(size(NULL, 16, 0), (size_t)-1, 22, "_aligned_msize(NULL)");
+        if (size) REFUSED(size(NULL, 16, 0), (size_t)-1, 22, "_aligned_msize(NULL)");
         invalid_calls = 0; *e = 0;
         void *big = al((size_t)-8, 16);
         CHECK(!big && *e == ENOMEM && !invalid_calls, "%s: _aligned_malloc of all memory: errno %d, the handler called %d times", dll_name[d], *e, invalid_calls);
@@ -512,22 +531,26 @@ static int forbidden(int d, int n)
     case 0: case 1: return one(NULL) == 0;
     case 2: case 3: case 4: case 5: return two(NULL, NULL) == 0;
     case 6: return g(tight, 7, 0.01, 5) == ERANGE;          /* the text has no room, */
-    default: return g(tight, 3, 1.5, 5) == ERANGE;          /* the digits have none */
+    case 7: return g(tight, 3, 1.5, 5) == ERANGE;           /* the digits have none */
+    default: {                                               /* not recorded: these go on */
+        static const char *const name[] = { "strtold", "wcstold", "_strtod_l", "_strtold_l", "_wcstod_l", "_wcstold_l" };
+        for (int i = 0; i < 6; i++) { double (__cdecl *three)(const void *, void *, void *) = SYM(0, name[i]); if (three(NULL, NULL, NULL) != 0) return 0; }
+        return 1; }
     }
 }
 static void test_end(const char *self)
 {
     void *(__cdecl *set_invalid)(void *) = SYM(0, "_set_invalid_parameter_handler");
-    for (int n = 0; n < 8; n++) {
+    for (int n = 0; n < 9; n++) {
         char line[MAX_PATH + 20]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0;
-        CHECK(forbidden(1, n), "msvcrt: forbidden call %d", n);
         void *was = set_invalid((void *)on_invalid); invalid_calls = 0;
-        CHECK(forbidden(0, n) && invalid_calls == 1, "ucrtbase: forbidden call %d with a handler: called %d times", n, invalid_calls);
+        CHECK(forbidden(n < 8, n), "msvcrt: forbidden call %d", n); invalid_calls = 0;
+        CHECK(forbidden(0, n) && invalid_calls == (n < 8 ? 1 : 6), "ucrtbase: forbidden call %d with a handler: called %d times", n, invalid_calls);
         set_invalid(was);
         sprintf(line, "\"%s\" end %d", self, n);
         CHECK(CreateProcessA(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code), "the child for call %d", n);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        CHECK(code == 0xC0000409, "ucrtbase: forbidden call %d without a handler: the program ends with %08lx, on Windows C0000409", n, code);
+        CHECK(code == (n < 8 ? 0xC0000409 : 1), "ucrtbase: forbidden call %d without a handler: the program ends with %08lx, on Windows %s", n, code, n < 8 ? "C0000409" : "not recorded");
     }
 }
 
@@ -546,6 +569,7 @@ int main(int argc, char **argv)
     test_scan();
     test_text_of_numbers();
     test_read_pairs();
+    test_read_half();
     test_print_pairs();
     test_close();
     test_no_text();
