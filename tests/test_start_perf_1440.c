@@ -287,6 +287,32 @@ static void test_rg4(const char *self)
     CHECK(r == ERROR_ACCESS_DENIED, "second RegReplaceKey: %ld (want 5)", r);
     CHECK(RegUnLoadKeyA(HKEY_USERS, "TitaniaRg4Hold") == 0, "final RegUnLoadKey TitaniaRg4Hold");
 
+    /* (d) RegLoadAppKey on regf hive with subkeys + cross-process refresh + subkey delete + close (pins Builder::add_child parent refcount) */
+    a1 = NULL;
+    r = RegLoadAppKeyA(f_load, &a1, KEY_ALL_ACCESS, 0, 0);
+    CHECK(r == 0 && a1 != NULL, "RegLoadAppKey regf with subkeys: %ld", r);
+    if (a1) {
+        snprintf(cmd, sizeof cmd, "\"%s\" rg4-app-mod \"%s\"", self, f_load);
+        CHECK(run_cmd(cmd) == 0, "rg4-app-mod child failed");
+        /* Query triggers refresh_private_hives (loads regf into stack Key fresh + sync set_parent) */
+        HKEY s2 = NULL;
+        CHECK(RegOpenKeyExA(a1, "Sub2", 0, KEY_READ, &s2) == 0, "parent sees Sub2 after regf refresh");
+        if (s2) RegCloseKey(s2);
+        CHECK(RegOpenKeyExA(a1, "Sub", 0, KEY_READ, &s2) == ERROR_FILE_NOT_FOUND, "parent sees Sub deleted after regf refresh");
+        for (int i = 0; i < 6; i++) {
+            char cn[16]; snprintf(cn, sizeof cn, "C%d", i);
+            HKEY ck = NULL;
+            if (!RegCreateKeyExA(a1, cn, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &ck, NULL)) RegCloseKey(ck);
+            RegDeleteKeyA(a1, cn);
+        }
+        RegCloseKey(a1);
+        a1 = NULL;
+        /* Touch registry to drain deferred_free and verify zero heap/stack corruption */
+        HKEY chk = NULL;
+        CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_READ, &chk) == 0, "post-regf-unload drain ok");
+        if (chk) RegCloseKey(chk);
+    }
+
     DeleteFileA(f_app); DeleteFileA(f_load); DeleteFileA(f_new1); DeleteFileA(f_old1); DeleteFileA(f_new2); DeleteFileA(f_old2);
 }
 
@@ -455,6 +481,19 @@ int main(int argc, char **argv)
         if (a) RegCloseKey(a);
         return (int)r;
     }
+    if (!strcmp(argv[1], "rg4-app-mod") && argc >= 3) {
+        HKEY a = NULL, sub = NULL;
+        LONG r = RegLoadAppKeyA(argv[2], &a, KEY_ALL_ACCESS, 0, 0);
+        if (r) return (int)r;
+        if (!RegCreateKeyExA(a, "Sub2", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL)) {
+            DWORD v = 7;
+            RegSetValueExA(sub, "W", 0, REG_DWORD, (const BYTE *)&v, 4);
+            RegCloseKey(sub);
+        }
+        RegDeleteKeyA(a, "Sub");
+        RegCloseKey(a);
+        return 0;
+    }
     if (!strcmp(argv[1], "rg4-load") && argc >= 3) {
         BOOLEAN was;
         BOOLEAN (WINAPI *priv)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "RtlAdjustPrivilege");
@@ -550,6 +589,25 @@ int main(int argc, char **argv)
             cb = sizeof b;
             CHECK(RegQueryValueExA(k, "mv", NULL, &t, (BYTE *)b, &cb) == ERROR_FILE_NOT_FOUND,
                   "HKLM TitaniaLazyCrDel.mv survived unmaterialized RegDeleteTree(h, NULL)!");
+            RegCloseKey(k);
+        }
+        return fails != 0;
+    }
+    if (!strcmp(argv[1], "lazy-wine-check")) {
+        /* Pins review #145 #2: WINE REGISTRY duplicate/case-variant [Key] sections decode wine escapes mid-loop */
+        HKEY k = NULL;
+        WCHAR b[64] = L""; DWORD t = 0, cb = sizeof b;
+        CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaWineDup", 0, KEY_READ, &k) == 0, "open TitaniaWineDup");
+        if (k) {
+            cb = sizeof b;
+            CHECK(RegQueryValueExW(k, L"a\u00e9\t1", NULL, &t, (BYTE *)b, &cb) == 0 && t == REG_SZ && !wcscmp(b, L"w1"),
+                  "TitaniaWineDup wine-escaped name missing/corrupt");
+            cb = sizeof b;
+            CHECK(RegQueryValueExW(k, L"b", NULL, &t, (BYTE *)b, &cb) == 0 && t == REG_SZ && !wcscmp(b, L"w2"),
+                  "TitaniaWineDup.b missing/corrupt");
+            cb = sizeof b;
+            CHECK(RegQueryValueExW(k, L"mid", NULL, &t, (BYTE *)b, &cb) == ERROR_FILE_NOT_FOUND,
+                  "TitaniaWineDup.mid leaked from intervening section!");
             RegCloseKey(k);
         }
         return fails != 0;

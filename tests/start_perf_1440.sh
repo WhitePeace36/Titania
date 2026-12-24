@@ -106,6 +106,13 @@ case_lazy_dup() {
     command rm -f "$P/user.reg.log" "$P/system.reg.log"
     TITANIA_PREFIX="$P" "$R" "$EXE" lazy-dup-check
     ck "ST2-1/STF-6: duplicate/case-variant sections, NUL header, and unmaterialized HKCR delete_key" '[ $? -eq 0 ]'
+
+    # Also test WINE REGISTRY format with duplicate/case-variant sections and Wine-escaped value names
+    PW="$T/lazywine"
+    mkdir -p "$PW/drive_c"
+    printf 'WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\n[Software\\\\TitaniaWineDup] 1700000000\n"a\\x00e9\\t1"="w1"\n\n[Software\\\\TitaniaWineMid] 1700000000\n"mid"="no_leak"\n\n[software\\\\titaniawinedup] 1700000000\n"b"="w2"\n' >"$PW/user.reg"
+    TITANIA_PREFIX="$PW" "$R" "$EXE" lazy-wine-check
+    ck "ST2-1/STF-6: WINE REGISTRY duplicate section mid-loop materialize preserves wine escapes" '[ $? -eq 0 ]'
 }
 
 case "$CASE" in

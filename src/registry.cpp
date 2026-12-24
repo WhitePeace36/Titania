@@ -1510,27 +1510,25 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
             if (live) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
             if (saw_link) *saw_link = true;
         } else if (llen >= 18 && !memcmp(trim - llen, "TITANIA REGISTRY 1", 18)) {
-            ours = true;
+            rt->ours = ours = true;
             if (llen > 19 && (trim - llen)[18] == ' ') {
                 tmp.assign((trim - llen) + 19, llen - 19);
                 epoch = strtoull(tmp.c_str(), nullptr, 10);
             }
         } else if (llen >= 15 && !memcmp(trim - llen, "#titania-epoch=", 15)) {
-            ours = true;
-            wine = false;
+            rt->ours = ours = true;
+            rt->wine = wine = false;
             if (!epoch) {
                 tmp.assign((trim - llen) + 15, llen - 15);
                 epoch = strtoull(tmp.c_str(), nullptr, 10);
             }
         } else if (llen >= 13 && !memcmp(trim - llen, "WINE REGISTRY", 13)) {
-            wine = true;
+            rt->wine = wine = true;
         } else if (wine && llen >= 6 && !memcmp(trim - llen, "#time=", 6) && cur) {
             tmp.assign((trim - llen) + 6, llen - 6);
             cur->write_time = strtoull(tmp.c_str(), nullptr, 16);
         }
     }
-    rt->wine = wine;
-    rt->ours = ours;
     raw_text_unref(rt);
     return epoch;
 }
@@ -6376,7 +6374,7 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
                 if (it != parent->children.end()) return it->second;
                 Key *c = new Key;
                 c->name = name;
-                c->parent = parent;
+                set_parent(c, parent);
                 c->hive = parent->hive;
                 c->depth = parent->depth + 1;
                 parent->children.set(l, c);
