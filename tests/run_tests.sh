@@ -5748,6 +5748,7 @@ run "test_xinput_batch_1440 (B20 XInput: Steam Input runtime hide/unhide, displa
 run "test_pc1_doc_1440 ends (PC-1, SHR-R5, DELR-3: DELETE_ON_CLOSE files and folders go when their process ends, inherited and duplicated handles count as one file object)" "PC1 DOC ends OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_pc1_doc_1440.exe ends
 run "test_pc1_doc_1440 names (KU two-names rules: MPV-1/2/4/8, MPW-1..4, MPY-4: delete state belongs to the opened name, never another hard link)" "PC1 DOC names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_pc1_doc_1440.exe names
 run "test_pc1_doc_1440 linux (PC-1 unseen SIGKILL and MPY-1..5 native Linux mv/ln/rm/write/SIGSTOP zero-data-loss guards)" "PC1 DOC linux OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/pc1_doc_linux.sh ../titania test_pc1_doc_1440.exe
+run "test_ffmpeg_asm_1440 (FF-1: DirectShow FFmpeg splitter guarded sws_scale on narrow/odd/wider-stride planar frames before PAGE_NOACCESS + H.264 MF/DirectShow decode correctness)" "TEST_FFMPEG_ASM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_ffmpeg_asm_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

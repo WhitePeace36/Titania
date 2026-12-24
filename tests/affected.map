@@ -11596,3 +11596,8 @@ src/kernel32_p3_ext.cpp       ^test_pc1_doc_1440 names\b
 src/ntdll.cpp                 ^test_pc1_doc_1440 names\b
 tests/test_pc1_doc_1440.c     ^test_pc1_doc_1440\b
 tests/pc1_doc_linux.sh        ^test_pc1_doc_1440 linux\b
+
+src/dshow_source.cpp          ^test_ffmpeg_asm_1440\b
+src/mfav.cpp                  ^test_ffmpeg_asm_1440\b
+packaging/ffmpeg.sh           ^test_ffmpeg_asm_1440\b
+tests/test_ffmpeg_asm_1440.c  ^test_ffmpeg_asm_1440\b
