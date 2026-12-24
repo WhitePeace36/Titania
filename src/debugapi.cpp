@@ -40,6 +40,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "util/nosuspend.h"
 #include "util/sa_copy.h"
 #include "util/exit_code.h"
 #include "console_session.h"
@@ -256,12 +257,22 @@ uint64_t port_stall_until;   /* test hook (TitaniaDebugTest 3): the port thread 
 /* the event lock: 0 free, 1 held, 2 held with waiters (a futex mutex that the port thread releases for the event's
  * thread) */
 uint32_t ev_lock_word, ev_serial, ev_exc_waiting;
+/* the threads that wait for it inside a no-suspend region (the loader lock's): whoever has it need not wait for their stop
+ * (tt_dbg_waits_for_event). One without room here is waited for. Only in a region: there nobody ends a thread before it is out */
+tt_thread *ev_waiting[64];
 void ev_lock(void)
 {
     uint32_t c = 0;
     if (__atomic_compare_exchange_n(&ev_lock_word, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    tt_thread **mark = nullptr, *self = tt_nosuspend && tt_thread_has_teb() ? tt_current() : nullptr;
+    for (tt_thread *&w : ev_waiting) {
+        tt_thread *none = nullptr;
+        if (self && __atomic_compare_exchange_n(&w, &none, self, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) { mark = &w; break; }
+    }
+    if (mark && __atomic_load_n(&self->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&self->susp_ack, INT32_MAX);   /* (a freeze may wait for us already) */
     if (c != 2) c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE);
     while (c != 0) { tt_futex_wait(&ev_lock_word, 2, NULL); c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE); }
+    if (mark) __atomic_store_n(mark, (tt_thread *)nullptr, __ATOMIC_RELEASE);
 }
 void ev_unlock(void)
 {
@@ -298,6 +309,18 @@ void resume_attach_susp(DWORD tid)
     resume_attach_susp_list(to_res);
 }
 
+/* Every detach is one more; how many sends are under way. An event goes out only on the port that was there when it began, and the
+ * port is closed only when nobody sends on it. (Bug: the next debugger's port got the same descriptor, and the event went there, while
+ * its attach waited for the event lock: the program and the debugger hung) */
+uint32_t port_serial, port_sending;
+bool port_send(uint32_t serial, int fd, const dbg_msg &m, int img_fd)
+{
+    tt::NoSuspend whole;   /* (stopped in here, the detach would wait for us) */
+    __atomic_add_fetch(&port_sending, 1, __ATOMIC_SEQ_CST);
+    const bool sent = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST) == serial && send_rec(fd, m, img_fd);
+    __atomic_sub_fetch(&port_sending, 1, __ATOMIC_SEQ_CST);
+    return sent;
+}
 void set_being_debugged(bool on)
 {
     uint8_t v = on ? 1 : 0;
@@ -327,6 +350,7 @@ void detach(void)
     std::vector<DWORD> to_res;
     pthread_mutex_lock(&state_lock);
     int fd = port_fd;
+    __atomic_add_fetch(&port_serial, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&port_created, false, __ATOMIC_RELEASE);
     __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE);
@@ -336,9 +360,12 @@ void detach(void)
     pthread_mutex_unlock(&state_lock);
     resume_attach_susp_list(to_res);
     tt_futex_wake(&ev_exc_waiting, INT32_MAX);
-    if (ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE)) complete(w, w->exc ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_);
+    if (ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_SEQ_CST)) complete(w, w->exc ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_);
     /* Close port_fd LAST so the debugger's POLLHUP wait in DebugActiveProcessStop sees BeingDebugged=0 and all resumes done. */
-    if (fd >= 0) close(fd);
+    if (fd < 0) return;
+    shutdown(fd, SHUT_RDWR);   /* (a send that waits for room comes back) */
+    while (__atomic_load_n(&port_sending, __ATOMIC_SEQ_CST)) usleep(50);
+    close(fd);
 }
 void hangup(void)
 {
@@ -739,8 +766,10 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
             if (__atomic_sub_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL) == 0)
                 tt_futex_wake(&ev_exc_waiting, INT32_MAX);
         }
+        const uint32_t port = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST);
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
-        if (fd < 0 || (dll && !dll_is_news(dll, m->code == 6))) { ev_unlock(); return none; }
+        /* (start_sent again: the port can be the next debugger's by now, whose attach is still to come) */
+        if (fd < 0 || (dll ? !dll_is_news(dll, m->code == 6) : m->code != 3 && !__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE))) { ev_unlock(); return none; }
         ev_wait w = {}; w.exc = m->code == 1;
         if (self && ctx) {
             pthread_mutex_lock(&state_lock);
@@ -749,10 +778,10 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
             pthread_mutex_unlock(&state_lock);
         }
         tt_freeze_for_event(); w.frozen = w.locked = true;   /* (not ended or stopped before the event is out) */
-        __atomic_store_n(&ev_current, &w, __ATOMIC_RELEASE);
+        __atomic_store_n(&ev_current, &w, __ATOMIC_SEQ_CST);
         __atomic_add_fetch(&ev_serial, 1, __ATOMIC_ACQ_REL);
         unsigned alarm_left = alarm(0);   /* (ExitProcess's watchdog: the debugger's time is not the shutdown's) */
-        bool sent = send_rec(fd, *m, img_fd);
+        bool sent = port_send(port, fd, *m, img_fd);
         if (!sent && !complete(&w, none)) sent = true;   /* (a detach meanwhile ended it: its status) */
         tt_nosuspend_leave();
         if (sent) while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
@@ -896,6 +925,12 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
 }
 }   /* namespace */
 
+/* t waits for the event lock in a no-suspend region: it runs nothing of the program before that is free (freeze_others) */
+bool tt_dbg_waits_for_event(const tt_thread *t)
+{
+    for (tt_thread *&w : ev_waiting) if (__atomic_load_n(&w, __ATOMIC_SEQ_CST) == t) return true;
+    return false;
+}
 bool tt_dbg_attaching(void) { return __atomic_load_n(&attach_pending, __ATOMIC_ACQUIRE) != 0; }
 /* The answer to HD_ATTACH went out. Until then the end of the port is a debugger that gave up (we were stopped from Linux)
  * and was told that it failed: we go on. Bug: we were killed. */
@@ -1041,8 +1076,9 @@ void tt_dbg_process_exit(DWORD code)
      * EXIT_PROCESS, the process hung for 5 s). An event in flight and an attach still end as always */
     const bool lock = !tt_process_is_terminating() || __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE) || __atomic_load_n(&attach_pending, __ATOMIC_ACQUIRE);
     if (lock) ev_lock();
+    const uint32_t port = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST);
     int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
-    if (fd >= 0) send_rec(fd, m, -1);
+    if (fd >= 0) port_send(port, fd, m, -1);
     if (lock) ev_unlock();
 }
 void tt_dbg_dll(const tt_module *mod, bool load)

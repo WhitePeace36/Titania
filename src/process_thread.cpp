@@ -1310,7 +1310,7 @@ static void freeze_others(bool event)
         }
     }
     for (size_t i = 0; i < k; i++) {
-        suspend_wait(stops[i].t, stops[i].gen, signalled, 0);
+        suspend_wait(stops[i].t, stops[i].gen, signalled, 0, true);
         tt_thread_unref(stops[i].t);
     }
     if (stops != stack_stops) free(stops);

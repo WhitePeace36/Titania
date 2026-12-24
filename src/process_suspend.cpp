@@ -2170,8 +2170,10 @@ bool tt_process::suspend_signal(tt_thread *t)
  * 30 us (holding a dynamic-linker lock 200 us; after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread
  * inside one of Titania's no-suspend regions stops when it leaves it; if it stays for 250 ms after it saw the
  * request (blocking I/O under a lock) the suspender goes on: it runs none of the program's code until it stops
- * itself. start: when it was signalled; seen: 0, or since when to count those 250 ms (process shutdown). */
-void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen)
+ * itself. start: when it was signalled; seen: 0, or since when to count those 250 ms (process shutdown). event: the caller has the lock of
+ * the debug events: nobody who waits for that in a region is waited for (bug: 250 ms for each event while another thread loaded DLLs) */
+extern bool tt_dbg_waits_for_event(const tt_thread *t);   /* debugapi.cpp */
+void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen, bool event)
 {
     bool forced = false;
     for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
@@ -2190,6 +2192,7 @@ void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64
             else if (!forced) syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND);
             continue;
         }
+        if (st == 2 && event && tt_dbg_waits_for_event(t)) break;
         if (st == 2) { if (!seen) seen = now; else if (now - seen > 2500000) break; }
         struct timespec ts = { 0, st == 2 ? 5000000 : 100000 };
         futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
