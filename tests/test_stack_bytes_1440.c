@@ -1,4 +1,4 @@
-/* how many bytes an x86 export takes off the stack (SBY-1, 2): as many as on Windows 11 (10.0.26100), as read from the code
+/* how many bytes an x86 export takes off the stack (SBY-1..3): as many as on Windows 11 (10.0.26100), as read from the code
  * of Windows' DLLs (tests/conformance/windows-26100-i386-pops.tsv). A wrong number moves the caller's stack pointer.
  * x64 has no such number: there every one of these functions is called and must answer as before. */
 #include <windows.h>
@@ -28,6 +28,7 @@ static const struct row implemented[] = {
     { "win32u", "NtUserSetSysColors", 16 }, { "win32u", "NtUserSwitchDesktop", 12 }, { "win32u", "NtUserVkKeyScanEx", 12 },
     { "ntdll", "NtCreateCpuPartition", 20 }, { "ntdll", "ZwCreateCpuPartition", 20 },
     { "ntdll", "NtCreatePartition", 16 }, { "ntdll", "ZwCreatePartition", 16 },
+    { "dwmapi", "#104", 12 }, { "dwmapi", "#106", 8 }, { "dwmapi", "#113", 20 }, { "dwmapi", "#124", 20 }, { "shell32", "#211", 16 },
 };
 
 #ifdef _WIN64
@@ -78,7 +79,7 @@ int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     run(not_implemented, sizeof not_implemented / sizeof *not_implemented, TRUE);
-    CHECK(calls > 1000, "only %d functions called", calls);
+    CHECK(calls > 1700, "only %d functions called", calls);
     run(implemented, sizeof implemented / sizeof *implemented, FALSE);
 #ifndef _WIN64
     /* what is left of the arguments still does its work */

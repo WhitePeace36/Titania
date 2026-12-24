@@ -13,6 +13,7 @@
 #include "http.h"
 #include "crypt_int.h"
 #include "nls.h"
+#include "util/stdcall_takes.h"
 #include "util/ascii.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
@@ -9797,14 +9798,14 @@ TT_EXPORTS("wininet", wininet,
     TT_X(UrlCacheGetGlobalLimit), TT_X(UrlCacheReadEntryStream), TT_X(UrlCacheReloadSettings), TT_X(UrlCacheRetrieveEntryFile),
     TT_X(UrlCacheRetrieveEntryStream), TT_X(UrlCacheServer), TT_X(UrlCacheSetGlobalLimit), TT_X(UrlCacheUpdateEntryExtraData),
     TT_X(_GetFileExtensionFromUrl),
-    { "#101", (void *)tt_DoConnectoidsExist }, { "#103", (void *)tt_wininet_ord_stub },
+    { "#101", (void *)tt_DoConnectoidsExist }, { "#103", (void *)TT_TAKES(tt_wininet_ord_stub, 10) },
     { "#104", (void *)tt_HttpCheckDavCompliance }, { "#105", (void *)tt_HttpCheckDavComplianceW }, { "#108", (void *)tt_ImportCookieFileA },
     { "#109", (void *)tt_ExportCookieFileA }, { "#110", (void *)tt_ImportCookieFileW }, { "#111", (void *)tt_ExportCookieFileW },
     { "#112", (void *)tt_wininet_ord_stub }, { "#116", (void *)tt_IsDomainlegalCookieDomainA }, { "#117", (void *)tt_IsDomainLegalCookieDomainW },   /* ordinal-only on Win11 */
-    { "#118", (void *)tt_wininet_ord_stub }, { "#120", (void *)tt_wininet_ord_stub }, { "#121", (void *)tt_wininet_ord_stub },
-    { "#122", (void *)tt_wininet_ord_stub }, { "#123", (void *)tt_wininet_ord_stub },
-    { "#346", (void *)tt_wininet_ord_stub },
-    { "#401", (void *)tt_wininet_ord_stub }, { "#402", (void *)tt_wininet_ord_stub }, { "#403", (void *)tt_wininet_ord_stub },
-    { "#410", (void *)tt_wininet_ord_stub }, { "#411", (void *)tt_wininet_ord_stub }, { "#413", (void *)tt_wininet_ord_stub },
-    { "#420", (void *)tt_wininet_ord_stub }, { "#421", (void *)tt_wininet_ord_stub }, { "#422", (void *)tt_wininet_ord_stub },
-    { "#423", (void *)tt_wininet_ord_stub })
+    { "#118", (void *)TT_TAKES(tt_wininet_ord_stub, 1) }, { "#120", (void *)TT_TAKES(tt_wininet_ord_stub, 4) }, { "#121", (void *)TT_TAKES(tt_wininet_ord_stub, 4) },
+    { "#122", (void *)TT_TAKES(tt_wininet_ord_stub, 1) }, { "#123", (void *)TT_TAKES(tt_wininet_ord_stub, 1) },
+    { "#346", (void *)TT_TAKES(tt_wininet_ord_stub, 3) },
+    { "#401", (void *)TT_TAKES(tt_wininet_ord_stub, 6) }, { "#402", (void *)TT_TAKES(tt_wininet_ord_stub, 2) }, { "#403", (void *)TT_TAKES(tt_wininet_ord_stub, 3) },
+    { "#410", (void *)TT_TAKES(tt_wininet_ord_stub, 1) }, { "#411", (void *)TT_TAKES(tt_wininet_ord_stub, 2) }, { "#413", (void *)tt_wininet_ord_stub },
+    { "#420", (void *)TT_TAKES(tt_wininet_ord_stub, 1) }, { "#421", (void *)TT_TAKES(tt_wininet_ord_stub, 1) }, { "#422", (void *)TT_TAKES(tt_wininet_ord_stub, 3) },
+    { "#423", (void *)TT_TAKES(tt_wininet_ord_stub, 1) })

@@ -25,6 +25,7 @@ extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "nls.h"
+#include "util/stdcall_takes.h"
 #include "util/ascii.h"
 #include "util/exit_code.h"
 #include "util/completing.h"
@@ -4829,13 +4830,13 @@ TT_EXPORTS("sechost", sechost_p3_ext,
 
 static WINAPI HRESULT tt_userenv_ord_stub(void) { return (HRESULT)0x80004001u; /* E_NOTIMPL */ }
 TT_EXPORTS("userenv", userenv_win26100_ord,
-    { "#104", (void *)tt_userenv_ord_stub }, { "#122", (void *)tt_userenv_ord_stub }, { "#135", (void *)tt_userenv_ord_stub },
-    { "#137", (void *)tt_userenv_ord_stub }, { "#139", (void *)tt_userenv_ord_stub }, { "#175", (void *)tt_userenv_ord_stub },
-    { "#202", (void *)tt_userenv_ord_stub }, { "#203", (void *)tt_userenv_ord_stub }, { "#206", (void *)tt_userenv_ord_stub },
-    { "#207", (void *)tt_userenv_ord_stub }, { "#208", (void *)tt_userenv_ord_stub }, { "#209", (void *)tt_userenv_ord_stub },
-    { "#210", (void *)tt_userenv_ord_stub }, { "#211", (void *)tt_userenv_ord_stub }, { "#212", (void *)tt_userenv_ord_stub },
-    { "#213", (void *)tt_userenv_ord_stub }, { "#214", (void *)tt_userenv_ord_stub }, { "#217", (void *)tt_userenv_ord_stub },
-    { "#218", (void *)tt_userenv_ord_stub }, { "#219", (void *)tt_userenv_ord_stub })
+    { "#104", (void *)TT_TAKES(tt_userenv_ord_stub, 2) }, { "#122", (void *)TT_TAKES(tt_userenv_ord_stub, 4) }, { "#135", (void *)TT_TAKES(tt_userenv_ord_stub, 2) },
+    { "#137", (void *)TT_TAKES(tt_userenv_ord_stub, 4) }, { "#139", (void *)TT_TAKES(tt_userenv_ord_stub, 12) }, { "#175", (void *)TT_TAKES(tt_userenv_ord_stub, 1) },
+    { "#202", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#203", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#206", (void *)tt_userenv_ord_stub },
+    { "#207", (void *)TT_TAKES(tt_userenv_ord_stub, 1) }, { "#208", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#209", (void *)TT_TAKES(tt_userenv_ord_stub, 7) },
+    { "#210", (void *)TT_TAKES(tt_userenv_ord_stub, 7) }, { "#211", (void *)TT_TAKES(tt_userenv_ord_stub, 2) }, { "#212", (void *)TT_TAKES(tt_userenv_ord_stub, 7) },
+    { "#213", (void *)TT_TAKES(tt_userenv_ord_stub, 2) }, { "#214", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#217", (void *)TT_TAKES(tt_userenv_ord_stub, 3) },
+    { "#218", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#219", (void *)TT_TAKES(tt_userenv_ord_stub, 4) })
 
 static WINAPI HRESULT tt_profapi_ord_stub(void) { return (HRESULT)0x80004001u; /* E_NOTIMPL */ }
 TT_EXPORTS("profapi", profapi_win26100_ord,
