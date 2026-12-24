@@ -11362,6 +11362,8 @@ src/proclist.cpp           ^test_remote_wait_1440\b
 src/spawn.cpp              ^test_remote_wait_1440\b
 src/sync.cpp               ^test_remote_wait_1440\b
 src/loader_api.cpp         ^test_remote_wait_1440\b
+src/loader.cpp             ^test_remote_wait_1440\b
+src/util/exit_code.h       ^test_remote_wait_1440\b
 tests/no_thread_pidfd.py   ^test_remote_wait_1440\b
 tests/test_remote_wait_1440.c ^test_remote_wait_1440\b
 
