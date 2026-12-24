@@ -833,6 +833,26 @@ int tt_host_move(const char *src, const char *dst, bool replace, std::string *na
     if (lstat(src, &ss)) return -1;
     return host_move(src, ss, dst, lstat(dst, &ds) ? nullptr : &ds, replace, name);
 }
+/* why the host did not give a file a new name, when the file itself was there (bug: a full disk was "path not found") */
+static NTSTATUS new_name_status(int e)
+{
+    if (e == ENOENT || e == EINVAL) return (NTSTATUS)0xC000003A;   /* OBJECT_PATH_NOT_FOUND: the folder of the new name; a folder into itself */
+    switch (tt_errno_to_win(e)) {
+    case ERROR_PATH_NOT_FOUND: return (NTSTATUS)0xC000003A;
+    case 4: return (NTSTATUS)0xC000011F;      /* TOO_MANY_OPENED_FILES */
+    case ERROR_ACCESS_DENIED: case ERROR_DIR_NOT_EMPTY: return ST_ACCESS_DENIED;
+    case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC0000017;   /* NO_MEMORY */
+    case 17: return (NTSTATUS)0xC00000D4;     /* NOT_SAME_DEVICE */
+    case ERROR_SHARING_VIOLATION_: return ST_SHARING_VIOLATION;
+    case 112: return (NTSTATUS)0xC000007F;    /* DISK_FULL */
+    case ERROR_ALREADY_EXISTS: return ST_NAME_COLLISION;
+    case 206: return (NTSTATUS)0xC0000106;    /* NAME_TOO_LONG */
+    case 1117: return (NTSTATUS)0xC0000185;   /* IO_DEVICE_ERROR */
+    case 1142: return (NTSTATUS)0xC0000265;   /* TOO_MANY_LINKS */
+    case 1921: return (NTSTATUS)0xC0000280;   /* REPARSE_POINT_NOT_RESOLVED */
+    default: return (NTSTATUS)0xC0000001;     /* UNSUCCESSFUL */
+    }
+}
 /* rename src (a path; o: the handle it is renamed through, or NULL) to dst. flags: REPLACE_IF_EXISTS 1,
  * POSIX_SEMANTICS 2, IGNORE_READONLY_ATTRIBUTE 0x40 (FileRenameInformationEx). The replaced target
  * must not be open (STATUS_ACCESS_DENIED) unless POSIX semantics and every open shares delete; a
@@ -844,7 +864,7 @@ void tt_dirwatch_replaced(const std::string &p);
 NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name)
 {
     struct stat ss, ds;
-    if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : (NTSTATUS)0xC000003A /* OBJECT_PATH_NOT_FOUND */;
+    if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : new_name_status(errno);
     if (o && o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
     if (S_ISDIR(ss.st_mode) && tt_any_open_file_under(src)) return ST_ACCESS_DENIED;
     bool target = !lstat(dst, &ds);
@@ -871,11 +891,9 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     }
     if (!st) {
         if (host_move(src, ss, dst, target ? &ds : nullptr, flags & 1, name)) {
-            st = errno == EEXIST && (same || !(flags & 1)) ? ST_NAME_COLLISION
-               : errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */
-               : errno == ENOTEMPTY || errno == EEXIST || errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED
-               : errno == EINVAL && target && S_ISDIR(ss.st_mode) && !S_ISDIR(ds.st_mode) ? (NTSTATUS)0xC000000D /* INVALID_PARAMETER: over a file inside it */
-               : (NTSTATUS)0xC000003A;
+            st = errno == EEXIST && !same && (flags & 1) ? ST_ACCESS_DENIED
+               : errno == EINVAL && target && S_ISDIR(ss.st_mode) && !S_ISDIR(ds.st_mode) ? ST_INVALID_PARAMETER   /* over a file inside it */
+               : new_name_status(errno);
         } else {
             /* sweep237 after.old_to_new.* (bug: they stayed as files "old:s", and dst had those of the replaced file) */
             if (old_streams) tt_streams_unlink(dst);
@@ -916,11 +934,6 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
     entry *ed = target ? attach(ds.st_dev, ds.st_ino) : NULL;
     NTSTATUS st = 0;
     if (ed && (held(ed, B_IMAGE) || ((held(ed, B_OPEN) || pending(ed)) && (!(flags & 2) || held(ed, B_DENY(2)))))) st = ST_ACCESS_DENIED;
-    auto map_err = [](int e) -> NTSTATUS {
-        return e == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : e == EEXIST ? ST_NAME_COLLISION
-             : e == EACCES || e == EPERM || e == EROFS ? ST_ACCESS_DENIED : e == EMLINK ? (NTSTATUS)0xC0000265 /* TOO_MANY_LINKS */
-             : e == ENOSPC || e == EDQUOT ? (NTSTATUS)0xC000007F /* DISK_FULL */ : (NTSTATUS)0xC000003A /* OBJECT_PATH_NOT_FOUND */;
-    };
     if (!st) {
         std::string tmp;   /* replacing: link beside it, then rename over it (the old name never goes missing) */
         if (target) {
@@ -932,8 +945,8 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
             tmp += leaf;
         }
         const char *to = target ? tmp.c_str() : dst;
-        if (linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW)) st = map_err(errno);
-        else if (target && rename(to, dst)) { st = map_err(errno); unlink(to); }
+        if (linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW)) st = new_name_status(errno);
+        else if (target && rename(to, dst)) { st = new_name_status(errno); unlink(to); }
         else {
             if (target) name_as_written(dst, name);
             tt_ci_cache_invalidate_dir(dst);
