@@ -3800,6 +3800,17 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
         if (p || round == 8 || !vm_away_wait(seen, addr && errno == EEXIST)) return p;   /* (bug: a view refused at an address in use emptied what the heaps keep) */
     }
 }
+/* Views of shared pagefile memory starting at a multiple of 2 MB: place on a 2 MB boundary so the kernel maps its 2 MB
+ * shmem huge pages directly (LONG-15: 64 MB unmaps in 0.02-0.09 ms instead of 2-6 ms). NULL: fall back to tt_vm_map. */
+void *tt_vm_map_huge(size_t size)
+{
+    if (!vm_npool || size < HUGE_SIZE) return NULL;
+    vm_change changed_;   /* (when it returns) */
+    mem_lock_enter();
+    void *p = vm_map_locked(NULL, (size + 0xFFF) & ~(size_t)0xFFF, PROT_NONE, false, 0, 0, HUGE_SIZE);
+    mem_lock_leave();
+    return p;
+}
 void tt_vm_unmap(void *addr, size_t size)
 {
     vm_change changed_;   /* (when it returns) */
