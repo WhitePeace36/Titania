@@ -3,6 +3,7 @@
 #include "prefix_tools.h"
 #include "nls.h"
 #include "nt_io.h"   /* tt_poke */
+#include "util/arg_quote.h"
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/drive_links.h"

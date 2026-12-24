@@ -302,11 +302,9 @@ const char *const image_dlls[] = {
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemsvc", "fastprox", "wbemdisp", "wmiutils" };
-#if !TT_64
 /* 64-bit-only DLLs that exist in system32/ (not SysWOW64/): written as PE32+ stubs by i386-only prefixes
  * and recognized by tt_builtin_stub_file so SfcIsFileProtected / loader checks match x64. */
 const char *const x64_only_image_dlls[] = { "qmgr", "wiaservc" };
-#endif
 static int tt_winver_main(void) { return 0; }
 static WINAPI LONG_PTR msinfo32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1412,6 +1410,16 @@ bool tt_belauncher_install(const char *prefix)
 
 bool tt_builtin_image_at(const char *unix_path);
 /* a stub DLL file or an image file of a builtin (never mapped as code: the loader serves the builtin) */
+/* rel ("ddraw.dll", "wbem/wbemprox.dll") is a file the 32-bit runtime puts into SysWOW64, whether it has run in this prefix or not */
+bool tt_builtin_in_syswow64(const char *rel)
+{
+    auto is = [&](const char *d) {
+        const size_t n = strlen(d);
+        return !strncasecmp(rel, d, n) && (has_file_ext(d) ? !rel[n] : !strcasecmp(rel + n, ".dll"));
+    };
+    if (!strncasecmp(rel, "wbem/", 5)) { rel += 5; return std::any_of(std::begin(wbem_image_dlls), std::end(wbem_image_dlls), is); }
+    return std::any_of(std::begin(image_dlls), std::end(image_dlls), is) && std::none_of(std::begin(x64_only_image_dlls), std::end(x64_only_image_dlls), is);
+}
 bool tt_builtin_stub_file(const char *unix_path)
 {
     /* review 75 F6: only a file named as one of the stub/image DLLs is read (no open per native DLL load) */

@@ -6281,12 +6281,15 @@ static tt_module *map_pe_unlocked(const char *path, DWORD *err)
     pthread_mutex_lock(&tt_loader_lock);
     return m;
 }
-/* x64: a 32-bit file named by its path in SysWOW64 is not the builtin of that name (Windows 26100, RUN17 X: 193, GetModuleHandle NULL) */
+/* x64: a 32-bit file named by its path in SysWOW64 is not the builtin of that name (Windows 26100, RUN17 X: 193, GetModuleHandle NULL),
+ * also while a new prefix does not have the file yet: the first 32-bit program writes it */
+extern bool tt_builtin_in_syswow64(const char *rel);   /* builtin_programs.cpp */
 bool tt_loader::wow64_system_dll(const char *name)
 {
     if (!TT_64 || !strcasestr(name, "syswow64")) return false;
     char *up = dll_unix_path(name, true);
-    const bool r = up && in_system_dir(up) && !strncasecmp(up + strlen(tt_prefix) + strlen("/drive_c/windows"), "/syswow64/", 10) && other_arch_image(up);
+    const char *rel = up && in_system_dir(up) ? up + strlen(tt_prefix) + strlen("/drive_c/windows") : "";
+    const bool r = !strncasecmp(rel, "/syswow64/", 10) && (access(up, F_OK) ? tt_builtin_in_syswow64(rel + 10) : other_arch_image(up));
     free(up);
     return r;
 }

@@ -5237,8 +5237,12 @@ run "test_loader_lock_1440 fixed (LLR-1: a DLL without relocations that one thre
 run "test_loader_lock_1440 links (LLR-2: one file with several names is one module with one attach, whatever name each thread loads it by)" "LOADER LOCK links OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
     d=$(mktemp -d) || exit 1; trap "rm -rf $d" EXIT
     LLK_DIR=$d LD_PRELOAD=$0/load_pause.so ../titania test_loader_lock_1440.exe links "$d"' "$PWD/$T"
-[ ! -e "$_other/tests/test_loader_lock_dll.dll" ] || run "test_loader_lock_1440 tools (LLR-3: the 64-bit regsvr32 and rundll32 leave a 32-bit DLL to those of SysWOW64, with their arguments and exit code)" "LOADER LOCK tools OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_lock_1440.exe tools "Z:$PWD/$_other/tests/test_loader_lock_dll.dll"
-run "test_loader_lock_1440 stay (W11-2, LDR3-4, W17-15: user32, gdi32 and win32u stay after FreeLibrary; no DETACH for a DLL that frees itself in its attach; a 64-bit program cannot load the DLLs of SysWOW64; as recorded)" "LOADER LOCK stay OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_lock_1440.exe stay
+if [ -e "$_other/tests/test_loader_lock_dll.dll" ]; then
+    run "test_loader_lock_1440 tools (LLR-3: the 64-bit regsvr32 and rundll32 leave a 32-bit DLL to those of SysWOW64, with their arguments and exit code)" "LOADER LOCK tools OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_lock_1440.exe tools "Z:$PWD/$_other/tests/test_loader_lock_dll.dll"
+else skip "test_loader_lock_1440 tools" "build the other architecture's test-bins"; fi
+run "test_loader_lock_1440 stay (W11-2, LDR3-4, W17-15: user32, gdi32 and win32u stay after FreeLibrary; no DETACH for a DLL that frees itself in its attach; a 64-bit program cannot load the DLLs of SysWOW64; as recorded)" "LOADER LOCK stay OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d) || exit 1; trap "rm -rf $d" EXIT
+    TITANIA_PREFIX=$d/pfx ../titania test_loader_lock_1440.exe stay'
 run "test_loader_lock_1440 first (PRACE-1: four threads read the export directory and the table of a system DLL for the first time at once, 60 DLLs: no exception)" "LOADER LOCK first OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_lock_1440.exe first
 par_flush
 par_flush_serial

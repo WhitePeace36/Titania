@@ -11051,7 +11051,7 @@ src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
 tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
 src/loader*.cpp                ^test_loader_lock_1440\b
 src/loader_internal.h          ^test_loader_lock_1440\b
-src/share.cpp                  ^test_loader_lock_1440 load\b
+src/share.cpp                  ^test_loader_lock_1440 (load|links)\b
 tests/test_loader_lock_*       ^test_loader_lock_1440\b
 tests/load_pause.c             ^test_loader_lock_1440\b
 src/file_path.cpp              ^test_loader_search_1440 start\b
