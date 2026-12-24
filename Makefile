@@ -736,6 +736,10 @@ $(BUILD)/tests/pe_checksum: tests/pe_checksum_unix.cpp src/util/pe_view.h | $(BU
 	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $<
 $(BUILD)/tests/test_live_lists_1440.exe: | $(BUILD)/tests/task_children $(BUILD)/tests/dump_union $(BUILD)/tests/proc_table $(BUILD)/tests/nl_dump
 $(BUILD)/tests/test_start_files_1440.exe: | $(BUILD)/tests/pe_checksum
+# the loops of src/util/utf16.h against those they replaced, in a host program
+$(BUILD)/tests/utf16: tests/utf16_unix.cpp src/util/utf16.h src/util/page_scan.h | $(BUILD)/tests
+	$(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -std=gnu++20 -Wall -Wextra -Isrc -o $@ $<
+$(BUILD)/tests/test_name_calls_1440.exe: | $(BUILD)/tests/utf16
 # DllMain, a TLS callback, the entry point and main clear the main thread's stack (64 MB, its header says)
 $(BUILD)/tests/main_stack_dll.dll: tests/test_main_stack_1440.c tests/stack_wipe.h | $(BUILD)/tests
 	$(MINGW) -O2 -Wall -Wextra -shared -static -DMAIN_STACK_DLL -o $@ $<

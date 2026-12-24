@@ -20,6 +20,7 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/base64.h"
+#include "util/utf16.h"
 #include <atomic>
 #include <ctype.h>
 #include <strings.h>
@@ -189,32 +190,15 @@ static WINAPI bool has_invalid(const cp_table *t, const uint16_t *mb, const unsi
     return false;
 }
 
-/* ASCII runs 8 characters at a time with SSE2 (the common case of every A function's conversion;
+/* ASCII runs go 8 characters at a time (tt_ascii8_widen, tt_ascii8_narrow: the common case of every A function's conversion;
  * 8 at a time like the UTF-8 code: a destination just before the source still works) */
-static inline bool widen8(const unsigned char *s, WCHAR *d)
-{
-    __m128i v = _mm_loadl_epi64((const __m128i *)s);
-    if (_mm_movemask_epi8(v) & 0xFF) return false;
-    _mm_storeu_si128((__m128i *)d, _mm_unpacklo_epi8(v, _mm_setzero_si128()));
-    return true;
-}
-static inline bool narrow8(const WCHAR *s, char *d)
-{
-    __m128i v = _mm_loadu_si128((const __m128i *)s);
-    __m128i hi = _mm_and_si128(v, _mm_set1_epi16((short)0xFF80));
-    if (_mm_movemask_epi8(_mm_cmpeq_epi16(hi, _mm_setzero_si128())) != 0xFFFF) return false;
-    _mm_storel_epi64((__m128i *)d, _mm_packus_epi16(v, v));
-    return true;
-}
-static inline bool ascii8(const unsigned char *s) { return !(_mm_movemask_epi8(_mm_loadl_epi64((const __m128i *)s)) & 0xFF); }
-
 static WINAPI int mbstowcs_sbcs(const cp_table *t, const uint16_t *mb, const unsigned char *s, int n, WCHAR *d, int dl)
 {
     if (!dl) return n;
     int k = n <= dl ? n : dl, i = 0;
     if (t->ascii && mb == t->mb)
         for (; k - i >= 8; i += 8)
-            if (!widen8(s + i, d + i)) for (int j = 0; j < 8; j++) d[i + j] = mb[s[i + j]];
+            if (!tt_ascii8_widen(s + i, d + i)) for (int j = 0; j < 8; j++) d[i + j] = mb[s[i + j]];
     for (; i < k; i++) d[i] = mb[s[i]];
     return n <= dl ? n : -1;
 }
@@ -226,14 +210,14 @@ static WINAPI int mbstowcs_dbcs(const cp_table *t, const uint16_t *mb, const uns
     if (!dl) {
         if (err && has_invalid(t, mb, s, n)) return -2;
         while (i < n) {
-            if (fast && n - i >= 8 && ascii8(s + i)) { i += 8; k += 8; continue; }
+            if (fast && n - i >= 8 && tt_ascii8((const void *)(s + i))) { i += 8; k += 8; continue; }
             if (tt_cp_lead(t, s[i]) && i + 1 < n && s[i + 1]) i += 2; else i++;
             k++;
         }
         return k;
     }
     while (i < n) {
-        if (fast && n - i >= 8 && dl - k >= 8 && widen8(s + i, d + k)) { i += 8; k += 8; continue; }
+        if (fast && n - i >= 8 && dl - k >= 8 && tt_ascii8_widen(s + i, d + k)) { i += 8; k += 8; continue; }
         if (k >= dl) return (err && has_invalid(t, mb, s + i, n - i)) ? -2 : -1;
         unsigned char b = s[i];
         if (tt_cp_lead(t, b)) {
@@ -299,7 +283,7 @@ static WINAPI int wcstombs_sbcs_fast(const cp_table *t, const uint8_t *wt, const
     int k = n <= dl ? n : dl, i = 0;
     if (t->ascii)
         for (; k - i >= 8; i += 8)
-            if (!narrow8(s + i, d + i)) for (int j = 0; j < 8; j++) d[i + j] = (char)wt[s[i + j]];
+            if (!tt_ascii8_narrow(s + i, d + i)) for (int j = 0; j < 8; j++) d[i + j] = (char)wt[s[i + j]];
     for (; i < k; i++) d[i] = (char)wt[s[i]];
     return n <= dl ? n : -1;
 }
@@ -312,7 +296,7 @@ static WINAPI int wcstombs_dbcs_fast(const cp_table *t, const uint16_t *wt, cons
         return k;
     }
     while (i < n) {
-        if (t->ascii && n - i >= 8 && dl - k >= 8 && narrow8(s + i, d + k)) { i += 8; k += 8; continue; }
+        if (t->ascii && n - i >= 8 && dl - k >= 8 && tt_ascii8_narrow(s + i, d + k)) { i += 8; k += 8; continue; }
         uint16_t c = wt[s[i]];
         if (c >> 8) {
             if (dl - k < 2) return -1;   /* never half a character */
