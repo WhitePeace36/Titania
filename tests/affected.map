@@ -11581,3 +11581,14 @@ src/xaudio2.cpp               ^test_audio_fx_1440\b
 src/xaudio2_fx.cpp            ^test_audio_fx_1440\b
 src/audio.cpp                 ^test_audio_fx_1440\b
 tests/test_audio_fx_1440.c    ^test_audio_fx_1440\b
+
+# test_media_sync_1440: WAS-3, PLY-2, PLY-1, DL-7, TE-1, ME-4
+src/mfsinks.cpp                ^test_media_sync_1440\b
+src/mfsource.cpp               ^test_media_sync_1440\b
+src/mfreader.cpp               ^test_media_sync_1440\b
+src/mftransform.cpp            ^test_media_sync_1440\b
+src/quartz.cpp                 ^test_media_sync_1440\b
+src/dshow_base.cpp             ^test_media_sync_1440\b
+src/d2d1.cpp                   ^test_media_sync_1440\b
+src/wmvcore.cpp                ^test_media_sync_1440\b
+tests/test_media_sync_1440.c   ^test_media_sync_1440\b

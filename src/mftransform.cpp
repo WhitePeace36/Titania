@@ -2908,30 +2908,38 @@ public:
             else if ((!is_h264dec() && output_ready()) || draining_) hr = MF_E_NOTACCEPTING;
             else {
                 UINT32 disc = 0;
-                if (sample->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) discontinuity_ = true;
+                { tt::AppCall app; if (sample->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) discontinuity_ = true; }
                 if (!compressed() || is_mp3dec()) {
                     refs.give(raw_ = sample);
                     mp3_pos_ = 0;
                 } else if (is_wmadec()) {
                     if (!dec_) hr = E_NOTIMPL;
-                    else if (sample->ConvertToContiguousBuffer(&b) < 0) hr = E_INVALIDARG;
                     else {
-                        refs.hold(b);
-                        DWORD len = 0;
-                        b->GetCurrentLength(&len);
-                        UINT32 wma_ba = 0;
-                        bool skip_wma = in_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &wma_ba) >= 0 &&
-                                        wma_ba > 0 && (len == 0 || (len % wma_ba) != 0);
-                        if (!skip_wma) refs.give(raw_ = sample);
+                        HRESULT chr;
+                        { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
+                        if (chr < 0) hr = E_INVALIDARG;
+                        else {
+                            refs.hold(b);
+                            DWORD len = 0;
+                            { tt::AppCall app; b->GetCurrentLength(&len); }
+                            UINT32 wma_ba = 0;
+                            bool skip_wma = in_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &wma_ba) >= 0 &&
+                                            wma_ba > 0 && (len == 0 || (len % wma_ba) != 0);
+                            if (!skip_wma) refs.give(raw_ = sample);
+                        }
                     }
                 } else if (!dec_) {
                     hr = E_NOTIMPL;
                 } else {
-                    if (sample->ConvertToContiguousBuffer(&b) < 0) hr = E_INVALIDARG;
+                    HRESULT chr;
+                    { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
+                    if (chr < 0) hr = E_INVALIDARG;
                     else {
                         refs.hold(b);
                         BYTE *p = nullptr; DWORD len = 0;
-                        if (b->Lock(&p, nullptr, &len) < 0) {
+                        HRESULT lhr;
+                        { tt::AppCall app; lhr = b->Lock(&p, nullptr, &len); }
+                        if (lhr < 0) {
                             hr = E_FAIL;
                         } else {
                             refs.locked(b);
@@ -2944,6 +2952,7 @@ public:
                                         av.av_frame_unref(f);
                                         if (av.av_frame_ref(f, wmv_last_frame_) >= 0) {
                                             LONGLONG ts = 0, dur = 0;
+                                            tt::AppCall app;
                                             f->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
                                             f->best_effort_timestamp = f->pts;
                                             f->duration = sample->GetSampleDuration(&dur) >= 0 ? dur : 0;
@@ -2955,6 +2964,7 @@ public:
                                 AVPacket *pkt = ensure_pkt();
                                 if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
                                 else {
+                                    tt::AppCall app;
                                     memcpy(pkt->data, p, len);
                                     LONGLONG ts, dur;
                                     pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
@@ -3027,12 +3037,12 @@ public:
                     bool override_flip = use_2d_dst || want_d3d_out, flip_val = false;
                     if (!override_flip && is_wmvdec() && out_) {
                         GUID osub = {};
-                        out_->GetGUID(MF_MT_SUBTYPE, &osub);
+                        { tt::AppCall app; out_->GetGUID(MF_MT_SUBTYPE, &osub); }
                         override_flip = true;
                         flip_val = is_rgb_subtype(osub) && wmv_flip_;
                         if (is_rgb_subtype(osub)) wmv_flip_decided_ = true;
                     }
-                    hr = next(&s, refs, override_flip, flip_val);
+                    { tt::AppCall app; hr = next(&s, refs, override_flip, flip_val); }
                     if (hr >= 0) {
                         had_discont = discontinuity_;
                         discontinuity_ = false;
@@ -3231,7 +3241,8 @@ public:
                     if (!rate) rate = 1;
                     min_bytes = is_mp3dec() ? (size_t)(mp3_first_ ? 624u : 1152u) * align : 1u;
                     while (fifo_size() < min_bytes) {
-                        HRESULT hr = next_audio_to_fifo(refs);
+                        HRESULT hr;
+                        { tt::AppCall app; hr = next_audio_to_fifo(refs); }
                         if (hr < 0) {
                             if (fifo_size()) break;
                             if (is_aacdec() && hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
