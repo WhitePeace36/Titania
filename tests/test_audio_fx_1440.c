@@ -4,7 +4,7 @@
  * - SPC-5:  AudioReverb NaN in DecayTime / WetDryMix / gains / RoomFilterHF must not poison reverb
  * - SPC-3:  AudioReverb RoomSize change must preserve live delay-line tail (no clear/click)
  * - SPC-4:  AudioReverb documented params (DisableLateField, delays, gains, positions, diffusion, EQ, RoomFilterFreq, Density)
- * - SND2-4: Single NaN sample must not poison XAudio2 SVF filter, AudioReverb, FXEQ, FXEcho, FXReverb, master clamp, or WASAPI
+ * - SND2-4: Single NaN/Inf sample must not poison XAudio2 SVF filter, AudioReverb, FXEQ, FXEcho, FXReverb, or WASAPI F32 apply_volume
  * - HPM-3:  WASAPI exclusive-mode IAudioClient::Initialize period/buffer rounding from frame count
  */
 #define COBJMACROS
@@ -17,6 +17,7 @@
 #include <xapofx.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <float.h>
 #include <math.h>
@@ -71,6 +72,14 @@ DEFINE_GUID(CLSID_FXEQ_, 0xF5E01117, 0xD6C4, 0x485A, 0xA3, 0xF5, 0x69, 0x51, 0x9
 DEFINE_GUID(CLSID_FXEcho_, 0x5039D740, 0xF736, 0x449A, 0x84, 0xD3, 0xA5, 0x62, 0x02, 0x55, 0x7B, 0x87);
 DEFINE_GUID(CLSID_FXReverb_, 0x7D9ACA56, 0xCB68, 0x4807, 0xB6, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96);
 DEFINE_GUID(IID_IAudioMeterInformation_, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64);
+typedef struct IAudioMeterInformation_ IAudioMeterInformation_;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IAudioMeterInformation_ *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IAudioMeterInformation_ *);
+    ULONG (STDMETHODCALLTYPE *Release)(IAudioMeterInformation_ *);
+    HRESULT (STDMETHODCALLTYPE *GetPeakValue)(IAudioMeterInformation_ *, float *);
+} IAudioMeterInformationVtbl_;
+struct IAudioMeterInformation_ { const IAudioMeterInformationVtbl_ *lpVtbl; };
 
 static void rev29_default(REV_PARAMS_29 *p)
 {
@@ -888,6 +897,112 @@ static void test_exclusive_period_rounding(void)
     IMMDeviceEnumerator_Release(en);
 }
 
+/* ------------------------------------------------------------------ SND2-4 (WASAPI): F32 +INF/NAN sanitized in apply_volume */
+static void test_wasapi_nan_inf(void)
+{
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IAudioClient *ac = NULL;
+    IAudioRenderClient *rc = NULL;
+    ISimpleAudioVolume *sv = NULL;
+    IAudioMeterInformation_ *mi = NULL;
+    CHECK(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK && en,
+          "SND2-4 WASAPI: enumerator");
+    if (!en) return;
+    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev) == S_OK && dev,
+          "SND2-4 WASAPI: default render endpoint");
+    if (!dev) { IMMDeviceEnumerator_Release(en); return; }
+
+    CHECK(IMMDevice_Activate(dev, &IID_IAudioMeterInformation_, CLSCTX_ALL, NULL, (void **)&mi) == S_OK && mi,
+          "SND2-4 WASAPI: activate meter");
+    CHECK(IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac) == S_OK && ac,
+          "SND2-4 WASAPI: activate client");
+    if (!mi || !ac) goto done;
+
+    WAVEFORMATEX *mix = NULL;
+    CHECK(IAudioClient_GetMixFormat(ac, &mix) == S_OK && mix, "SND2-4 WASAPI: GetMixFormat");
+    if (!mix) goto done;
+
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    /* Unique session GUID so prior streams do not contaminate this client's volume/peaks */
+    static const GUID sess_guid = { 0x7a211440, 0x5c31, 0x4d09, { 0x91, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
+    HRESULT hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                         400000, 0, mix, &sess_guid);
+    CHECK(hr == S_OK, "SND2-4 WASAPI: Initialize hr=0x%08lx", (unsigned long)hr);
+    if (hr == S_OK) {
+        CHECK(IAudioClient_SetEventHandle(ac, ev) == S_OK, "SND2-4 WASAPI: SetEventHandle");
+        CHECK(IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc) == S_OK && rc, "SND2-4 WASAPI: render client");
+        CHECK(IAudioClient_GetService(ac, &IID_ISimpleAudioVolume, (void **)&sv) == S_OK && sv, "SND2-4 WASAPI: simple volume");
+        UINT32 bufsize = 0;
+        CHECK(IAudioClient_GetBufferSize(ac, &bufsize) == S_OK && bufsize >= 960, "SND2-4 WASAPI: bufsize=%u", bufsize);
+
+        if (rc && sv && bufsize >= 960) {
+            float pk = 0.0f;
+            /* Wake peak meter before starting so null endpoint runs apply_volume + measure_peaks */
+            mi->lpVtbl->GetPeakValue(mi, &pk);
+
+            /* Case 1: unity gain (1.0f) with +INF, NAN, and valid 0.4f */
+            CHECK(ISimpleAudioVolume_SetMasterVolume(sv, 1.0f, NULL) == S_OK, "SND2-4 WASAPI: set vol 1.0");
+            BYTE *dst = NULL;
+            UINT32 n = bufsize < 1440 ? bufsize : 1440;
+            CHECK(IAudioRenderClient_GetBuffer(rc, n, &dst) == S_OK && dst, "SND2-4 WASAPI: GetBuffer unity");
+            if (dst) {
+                float *f = (float *)dst;
+                UINT32 ch = mix->nChannels;
+                for (UINT32 i = 0; i < n; i++) {
+                    float v = (i % 3 == 0) ? INFINITY : (i % 3 == 1) ? NAN : 0.4f;
+                    for (UINT32 c = 0; c < ch; c++) f[(size_t)i * ch + c] = v;
+                }
+                CHECK(IAudioRenderClient_ReleaseBuffer(rc, n, 0) == S_OK, "SND2-4 WASAPI: ReleaseBuffer unity");
+            }
+            CHECK(IAudioClient_Start(ac) == S_OK, "SND2-4 WASAPI: Start");
+            pk = -1.0f;
+            for (int tries = 0; tries < 20; tries++) {
+                WaitForSingleObject(ev, 50);
+                mi->lpVtbl->GetPeakValue(mi, &pk);
+                if (!isfinite(pk) || pk > 0.1f) break;
+            }
+            CHECK(isfinite(pk) && pk >= 0.35f && pk <= 0.45f,
+                  "SND2-4 WASAPI unity (+INF/NAN + 0.4f): peak=%.4f expected ~0.40 finite", pk);
+
+            /* Drain unity buffer, then Case 2: non-unity gain (0.5f) with +INF, NAN, and valid 0.5f -> peak ~0.25 */
+            CHECK(IAudioClient_Stop(ac) == S_OK, "SND2-4 WASAPI: Stop");
+            CHECK(IAudioClient_Reset(ac) == S_OK, "SND2-4 WASAPI: Reset");
+            CHECK(ISimpleAudioVolume_SetMasterVolume(sv, 0.5f, NULL) == S_OK, "SND2-4 WASAPI: set vol 0.5");
+            dst = NULL;
+            CHECK(IAudioRenderClient_GetBuffer(rc, n, &dst) == S_OK && dst, "SND2-4 WASAPI: GetBuffer 0.5");
+            if (dst) {
+                float *f = (float *)dst;
+                UINT32 ch = mix->nChannels;
+                for (UINT32 i = 0; i < n; i++) {
+                    float v = (i % 3 == 0) ? INFINITY : (i % 3 == 1) ? NAN : 0.5f;
+                    for (UINT32 c = 0; c < ch; c++) f[(size_t)i * ch + c] = v;
+                }
+                CHECK(IAudioRenderClient_ReleaseBuffer(rc, n, 0) == S_OK, "SND2-4 WASAPI: ReleaseBuffer 0.5");
+            }
+            CHECK(IAudioClient_Start(ac) == S_OK, "SND2-4 WASAPI: Restart");
+            pk = -1.0f;
+            for (int tries = 0; tries < 20; tries++) {
+                WaitForSingleObject(ev, 50);
+                mi->lpVtbl->GetPeakValue(mi, &pk);
+                if (!isfinite(pk) || (pk > 0.10f && pk < 0.35f)) break;
+            }
+            CHECK(isfinite(pk) && pk >= 0.20f && pk <= 0.30f,
+                  "SND2-4 WASAPI 0.5 gain (+INF/NAN + 0.5f): peak=%.4f expected ~0.25 finite", pk);
+            IAudioClient_Stop(ac);
+        }
+    }
+    CloseHandle(ev);
+    CoTaskMemFree(mix);
+done:
+    if (sv) ISimpleAudioVolume_Release(sv);
+    if (rc) IAudioRenderClient_Release(rc);
+    if (ac) IAudioClient_Release(ac);
+    if (mi) mi->lpVtbl->Release(mi);
+    if (dev) IMMDevice_Release(dev);
+    if (en) IMMDeviceEnumerator_Release(en);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -903,6 +1018,7 @@ int main(void)
         test_nan_recovery(xa9);
     }
     test_exclusive_period_rounding();
+    test_wasapi_nan_inf();
     CoUninitialize();
     if (fails) {
         printf("AUDIO FX 1440 FAILED (%d failures)\n", fails);
