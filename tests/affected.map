@@ -9058,6 +9058,7 @@ src/crypto.cpp                 ^test_opt_startup_exports_1440\b
 src/ntdll_csr.cpp              ^test_opt_startup_exports_1440\b
 tests/test_opt_startup_exports_1440.c ^test_opt_startup_exports_1440\b
 src/loader.cpp                 ^test_fix_kernel_exports_1440\b
+src/vcruntime.cpp              ^test_fix_kernel_exports_1440\b
 src/kernelbase_only.inc        ^test_fix_kernel_exports_1440\b
 src/kernel_forwarders.inc      ^test_fix_kernel_exports_1440\b
 src/eat_shared_names.inc       ^test_fix_kernel_exports_1440\b

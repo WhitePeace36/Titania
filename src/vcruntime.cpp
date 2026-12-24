@@ -224,12 +224,9 @@ static ULONG_PTR col_base(const void *cp, const col_t *c)
 {
     if (c->signature) return (ULONG_PTR)cp - c->self;
     typedef void *(WINAPI *rtlpctfh_t)(void *, void **);
-    static rtlpctfh_t fn;
-    rtlpctfh_t f = __atomic_load_n(&fn, __ATOMIC_ACQUIRE);
-    if (!f) {
-        f = (rtlpctfh_t)tt_builtin_lookup("ntdll", "RtlPcToFileHeader");
-        __atomic_store_n(&fn, f, __ATOMIC_RELEASE);
-    }
+    static void *slot;
+    rtlpctfh_t f = (rtlpctfh_t)tt_ntdll_export_in_image(&slot, "RtlPcToFileHeader");
+    if (!f) f = (rtlpctfh_t)tt_builtin_lookup("ntdll", "RtlPcToFileHeader");
     void *base = nullptr;
     if (f && f((void *)cp, &base) && base) return (ULONG_PTR)base;
     return (ULONG_PTR)cp - c->self;
