@@ -2135,10 +2135,18 @@ static void send_scm_control(const std::string &name, DWORD pid, uint64_t start,
     std::string r;
     (void)ctl_request(name, pid, start, CTL_TAG, code, 500, &r);
 }
-/* failure commands (failure_watch) that may still run; they end with the session, as the services do. Programs that a
+/* failure commands and the services' own processes (failure_watch) that may still run, whatever their state files say by now (a
+ * service that reported SERVICE_STOPPED, was started again or deleted since); they end with the session. Programs that a
  * service, a command or a task started run on (an updater's setup, a game started elevated by a task) */
-static pthread_mutex_t g_fail_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<status> g_fail_commands;
+static pthread_mutex_t g_started_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<status> g_started;
+static void started(DWORD pid, uint64_t start)
+{
+    status c; c.pid = pid; c.start = start; c.has_start = true;
+    tt::ScopedLock lk(g_started_lock);
+    std::erase_if(g_started, [](const status &x) { return !alive(x); });
+    g_started.push_back(c);
+}
 /* Session-end teardown of user-installed services: after all user-session processes have exited, deliver
  * SERVICE_CONTROL_SHUTDOWN (or STOP / PRESHUTDOWN if accepted) to every running installed service verified to belong
  * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, and
@@ -2174,8 +2182,9 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
     }
     closedir(dp);
     {
-        tt::ScopedLock lk(g_fail_lock);
-        for (const status &c : g_fail_commands) {
+        tt::ScopedLock lk(g_started_lock);
+        for (const status &c : g_started) {
+            if (std::any_of(live.begin(), live.end(), [&](const target &t) { return t.pid == c.pid; })) continue;
             int pfd = pidfd_of(c);
             if (pfd >= 0) live.push_back({ "a failure command", c.pid, c.start, 0, pfd });
         }
@@ -2293,12 +2302,7 @@ struct failure_watch {
                                                   (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
             tt_spawn_elevate = false;
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
-            else {
-                status c; c.pid = pi.pid; c.start = tt_proc_start((pid_t)pi.pid); c.has_start = true;
-                tt::ScopedLock lk(g_fail_lock);
-                std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
-                g_fail_commands.push_back(c);
-            }
+            else started(pi.pid, tt_proc_start((pid_t)pi.pid));
             for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
         } else {   /* a restart; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
@@ -2359,6 +2363,7 @@ struct failure_watch {
                 const bool old = before(f.st_mtim, since) || before(now, f.st_mtim);
                 if (s.pidfd >= 0) close(s.pidfd);
                 s.name = name; s.pid = st.pid; s.start = st.start; s.over = old && (ended || st.state == SVC_STOPPED); s.pidfd = -1;
+                if (alive(st)) started(st.pid, st.start);
             }
             if (s.over) continue;
             if (st.state != SVC_STOPPED && !ended) {

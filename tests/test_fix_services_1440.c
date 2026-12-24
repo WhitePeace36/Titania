@@ -15,6 +15,7 @@
  *   list    a list of services (of a group) read in pieces, and by net, sc, tasklist and WMI, while services come and go
  *   parent  PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the child has the token of the process it names, not its session, nor our jobs
  *   expand  a command line with %variables% runs, expanded with the system's environment, not the caller's
+ *   linger  a service process that stays after SERVICE_STOPPED ends with the session
  *   tasks   a task's program: its session, by its principal, and its job; stays: the session lasts as long as such a program runs
  * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
  * is 1073; full volume: writes and RegSetValueEx fail with 112. run9 sweep130 q1440.service.*: display names, exit codes
@@ -213,6 +214,7 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
         sprintf(t, "%d %lu", ok, ok ? 0 : GetLastError());
         log_line(L"svc-done", t);
     }
+    if (!wcscmp(what, L"linger")) { sprintf(t, "%lu", GetCurrentProcessId()); log_line(L"linger", t); }
     if (!wcscmp(what, L"helperstop")) { report(SERVICE_STOPPED, 0); return; }
     if (wcscmp(what, L"look") || run < 2) WaitForSingleObject(stop_ev, INFINITE);
     if (!wcscmp(what, L"look")) { if (run >= 2) starts(L"looking", 1); Sleep(run < 2 ? 100 : 200); }   /* the second time it stops on its own */
@@ -1386,6 +1388,20 @@ static void part_expand(void)
     expands(L"TfsExp5", L"%TfsMine%\\tfsexp.exe", ERROR_FILE_NOT_FOUND);
 }
 
+/* ---- a process that stays after SERVICE_STOPPED ---- */
+static void part_linger(void)
+{
+    limit(20000);
+    SC_HANDLE a = make(L"TfsLinger", L"linger"), b = make(L"TfsLinger2", L"linger");
+    CHECK(StartServiceW(a, 0, NULL) && starts(L"linger", 1), "start");
+    stop(a);
+    CHECK(StartServiceW(a, 0, NULL) && starts(L"linger", 2), "a second process");   /* (its state file names this one now) */
+    stop(a);
+    CHECK(StartServiceW(b, 0, NULL) && starts(L"linger", 3), "start");
+    stop(b);
+    CHECK(DeleteService(b) && CloseServiceHandle(b), "delete");   /* (it has no state file any more) */
+}
+
 int main(void)
 {
     int argc;
@@ -1398,6 +1414,7 @@ int main(void)
         what = argv[2];
         wcscpy(dir, argv[3]);
         BOOL ran = StartServiceCtrlDispatcherW(table);
+        if (!wcscmp(what, L"linger")) Sleep(120000);   /* a thread that hangs: the process does not end */
         return ran ? 0 : 1;
     }
     wcscpy(dir, argv[2]);
@@ -1453,6 +1470,7 @@ int main(void)
     else if (!wcscmp(argv[1], L"tasks")) part_tasks();
     else if (!wcscmp(argv[1], L"stays")) part_stays();
     else if (!wcscmp(argv[1], L"expand")) part_expand();
+    else if (!wcscmp(argv[1], L"linger")) part_linger();
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"sched")) { SC_HANDLE h = OpenServiceW(scm, L"Schedule", SERVICE_START); CHECK(h && StartServiceW(h, 0, NULL), "start"); }
