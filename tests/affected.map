@@ -10949,9 +10949,9 @@ src/devenum.cpp                ^test_pads_raw_1440\b
 tests/fake_dinput.py           ^test_pads_raw_1440\b
 tests/test_pads_raw_1440.c     ^test_pads_raw_1440\b
 # test_env_rundir_1440: limits and folders of the host that are not the usual ones, what ended programs leave behind
-src/shobj.cpp                  ^test_env_rundir_1440 (left|room|noexec|nodir)\b
+src/shobj.cpp                  ^test_env_rundir_1440 (left|room|noexec|nodir|race|racemem|far)\b
 src/pipe.cpp                   ^test_env_rundir_1440 (left|nodir)\b
-src/dirwatch.cpp               ^test_env_rundir_1440 (lost|refused|notify|many)\b
+src/dirwatch.cpp               ^test_env_rundir_1440 (lost|refused|notify|many|unread|proc)\b
 src/orpc.cpp                   ^test_env_rundir_1440 (left|nodir)\b
 src/util/run_dir.h             ^test_env_rundir_1440 (left|nodir)\b
 src/spawn.cpp                  ^test_env_rundir_1440 nopidfd\b

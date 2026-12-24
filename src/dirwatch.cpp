@@ -34,7 +34,9 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <linux/futex.h>
+#include <linux/magic.h>
 #include <unistd.h>
 #include <algorithm>
 #include <deque>
@@ -113,7 +115,7 @@ struct tt_dirwatch {
     uint64_t id = 0;               /* 0: not in live yet */
     dw_ino *ino = nullptr;
     bool blind = false;            /* below root are directories without a watch: the scanner looks at them */
-    bool known = false;            /* blind: state is what they were like */
+    bool known = false;            /* blind: state is what they were like. Not at the first look, which says "enumerate again": what changed since the call is not known */
     uint64_t state = 0;
     /* one thread at a time reads and handles the events (lock order: drain -> dw_lock); outlives the watch for the others */
     std::shared_ptr<dw_drain> drain = std::make_shared<dw_drain>();
@@ -1240,6 +1242,8 @@ static bool unwatched_state(const std::string &root, DWORD filter, const std::un
         const bool look = !watched.count(rel);
         const int fd = open((rel.empty() ? root : root + "/" + rel).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         DIR *d = fd < 0 ? nullptr : fdopendir(fd);
+        struct statfs f;
+        if (d && !fstatfs(fd, &f) && ((uint32_t)f.f_type == PROC_SUPER_MAGIC || (uint32_t)f.f_type == SYSFS_MAGIC)) { closedir(d); continue; }   /* the kernel's: another one at each look */
         if (!d) {
             const int e = errno;
             if (fd >= 0) close(fd);
@@ -1347,7 +1351,6 @@ static tt_dirwatch *watch_build(const char *root, bool subtree, DWORD filter)
     if (!stat(root, &st)) { w->root_dev = st.st_dev; w->root_ino = st.st_ino; }
     add_watches(w, "", 0);
     if (w->wds.empty()) { watch_discard(w); return nullptr; }
-    if (w->blind) w->known = unwatched_state(w->root, filter, watched_paths(w), &w->state);   /* before the call returns: what changes later shows */
     return w;
 }
 /* attach a built watch to epoll and live map (dw_lock held) */

@@ -705,8 +705,8 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
  * the section's size and protection, the file's device and inode, and its holders (pid + that process's descriptor
  * of the file). An opener in another process reopens the file through a holder's /proc/<pid>/fd/<n>, checked against
  * the recorded inode (a reused pid): MAP_SHARED views of one inode share its page cache, so views in all processes
- * see each other's writes, as on Windows. A pagefile-backed section over SEC_IN_DIR has such a record as well, for a
- * memfd: the runtime directory has a size limit of its own (section_in_dir). Every process with a handle keeps an entry while it holds the name; the
+ * see each other's writes, as on Windows. A pagefile-backed section the runtime directory cannot take has such a
+ * record as well, for a memfd (section_in_dir). Every process with a handle keeps an entry while it holds the name; the
  * name goes with the last handle (views keep the data, not the name: Windows). */
 namespace {
 constexpr uint32_t FSEC_MAGIC = 0x31534654;   /* "TFS1" */
@@ -781,16 +781,15 @@ int fsec_reach(const fsec_page &h, DWORD *err)
     *err = denied ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND;   /* (no holder left that we can reach) */
     return -1;
 }
-/* The section's data in its namespace file: only a small one, with all its pages taken now, as for unnamed ones (bug: a file larger
- * than the room in the runtime directory was made and mapped, writing to it was an access violation), and none to execute where the
- * directory is mounted noexec. False: they go into a memfd. */
-constexpr uint64_t SEC_IN_DIR = 1u << 20;
+/* The section's data in its namespace file, which every container that has the directory can open. False: it goes into a memfd, for it is
+ * larger than the room in the runtime directory (bug: writing to it was an access violation), or to execute and that is mounted noexec.
+ * shortcut: a directory that others fill up later still has that access violation; taking all pages now would cost each creation */
 bool section_in_dir(int fd, uint64_t size, DWORD prot)
 {
     struct statvfs v;
-    if (size > SEC_IN_DIR || (prot & 0x4000000u /* SEC_RESERVE */)) return false;
-    if ((prot & 0xFFu) >= 0x10u && (fstatvfs(fd, &v) || (v.f_flag & ST_NOEXEC))) return false;
-    return tt_fd_fill(fd, (size_t)size);
+    if (!fstatvfs(fd, &v) && ((v.f_blocks && size / v.f_frsize >= v.f_bavail) ||   /* (no blocks at all: a tmpfs without a limit) */
+                              ((prot & 0xFFu) >= 0x10u && (v.f_flag & ST_NOEXEC)))) return false;
+    return size <= (uint64_t)INT64_MAX && !ftruncate(fd, (off_t)size);
 }
 }
 bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err, const void *sa);
@@ -807,6 +806,8 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     const std::string dir = ns_dir();   /* checked once for the call */
     std::string path = ns_path("s.", name, dir);
     bool fresh;
+    int lost = 0;
+again:
     int fd = ns_open(path, create, &fresh, err, section_ready);
     if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("o.", name, dir))) *err = ERROR_INVALID_HANDLE;   /* another type's name */
     if (fd < 0) return false;
@@ -864,7 +865,13 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     do { r = pread(fd, &h, sizeof h, 0); } while (r < 0 && errno == EINTR);
     if (r != (ssize_t)sizeof h || h.magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
     else data = fsec_reach(h, err);
-    if (data < 0) { ns_release(fd, path.c_str()); close(fd); return false; }
+    if (data < 0) {
+        ns_release(fd, path.c_str()); close(fd);
+        /* its last holder closes it just now and the data went before the name: ours is a new one (bug: "file not found" for a creator).
+         * An end, for holders that are not in the list */
+        if (create && *err == ERROR_FILE_NOT_FOUND && lost++ < 100) { usleep(500); goto again; }
+        return false;
+    }
     out->slot = fsec_add(fd, data);
     out->fd = data; out->hold = fd; out->size = h.size; out->prot = h.prot;
     return true;

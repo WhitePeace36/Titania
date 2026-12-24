@@ -18,6 +18,22 @@ case $PART in
 left) XDG_RUNTIME_DIR=$D/run "$RT" $X left "Z:$D/run" ;;
 room) mounted size=16m room ;;
 noexec) mounted size=16m,noexec noexec ;;
+race) XDG_RUNTIME_DIR=$D/run "$RT" $X race "Z:$D/tree" ;;
+racemem) mounted size=1m racemem ;;
+far) bwrap --dev-bind / / --unshare-user true 2>/dev/null || { echo "SKIP: no bwrap or no namespaces here"; exit 0; }
+    export XDG_RUNTIME_DIR="$D/run"
+    "$RT" $X far "Z:$D/run" & i=0
+    while [ ! -e "$D/run/begin" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    bwrap --dev-bind / / --unshare-user "$RT" $X fill EnvFar 2097152; r=$?
+    : >"$D/run/end"; [ $r = 0 ] || echo "FAIL: a program in another user namespace cannot use the section: $r"
+    wait $! && [ $r = 0 ] || exit 1 ;;
+unread) tree 3 10; find "$D/tree" -type d -exec touch -a -d 2001-01-01 {} +
+    TITANIA_TEST_HOOKS=1 TT_TEST_DIRSCAN_MS=60000 TT_TEST_INOTIFY_WATCHES=5 "$RT" $X unread "Z:$D/tree" || exit 1
+    n=$(find "$D/tree" -type d -newerat 2002-01-01 -printf x | wc -c)   # (none at all: no access times here)
+    [ "$n" -ge 1 ] && [ "$n" -le 5 ] || { echo "FAIL: the call read $n folders, 5 are watched"; exit 1; } ;;
+proc) bwrap --dev-bind / / true 2>/dev/null || { echo "SKIP: no bwrap or no namespaces here"; exit 0; }
+    tree 3 10; mkdir "$D/tree/p"
+    TITANIA_TEST_HOOKS=1 TT_TEST_DIRSCAN_MS=100 TT_TEST_INOTIFY_WATCHES=5 bwrap --dev-bind / / --dev-bind /proc "$D/tree/p" "$RT" $X proc "Z:$D/tree" ;;
 lost) tree 100 84; TITANIA_TEST_HOOKS=1 TT_TEST_DIRSCAN_MS=200 "$RT" $X lost "Z:$D/tree" 100 84 ;;
 refused) tree 3 10; TITANIA_TEST_HOOKS=1 TT_TEST_DIRSCAN_MS=100 TT_TEST_INOTIFY_WATCHES=20 "$RT" $X refused "Z:$D/tree" 3 10 2>"$D/err" ; r=$?
     grep -q 'fs.inotify.max_user_watches' "$D/err" || { cat "$D/err"; echo "FAIL: the limit is not named"; exit 1; }

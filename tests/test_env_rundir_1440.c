@@ -204,10 +204,27 @@ static void noexec(void)   /* FOLDER lets nothing be executed */
     CHECK(c == 0, "%lu", (unsigned long)c);
     CHECK((c = run("call EnvCode")) == 0, "%lu", (unsigned long)c);
 }
-
-/* ---- folder watches */
-static BYTE *buf; static const DWORD bufsize = 8 * MB;
-static int tops, subs, *seen, nseen, told;
+/* makes and closes one name again and again, as another program does: a creator never hears that the name is not there */
+static DWORD spin(const char *name, const char *file)
+{
+    HANDLE f = INVALID_HANDLE_VALUE;
+    DWORD bad = 0, first = 0, calls = 0;
+    if (file[0] != '-') f = CreateFileA(file, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_ALWAYS, 0, NULL);
+    for (ULONGLONG end = GetTickCount64() + 1000; GetTickCount64() < end; calls++) {
+        HANDLE h = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 2 * MB, name);
+        if (!h && !bad++) first = GetLastError();
+        CloseHandle(h);
+    }
+    if (bad) printf("%lu of %lu calls failed: %lu\n", (unsigned long)bad, (unsigned long)calls, (unsigned long)first);
+    fflush(stdout);
+    return bad != 0;
+}
+static void race(const char *file)
+{
+    HANDLE other = start(fmt("spin EnvRace %s", file));
+    CHECK(spin("EnvRace", file) == 0, "%s", file);
+    CHECK(ended(other) == 0, "%s", file);
+}
 static void touch(const char *p, DWORD how, const char *text)
 {
     DWORD n; HANDLE f = CreateFileA(p, GENERIC_WRITE, 7, NULL, how, 0, NULL);
@@ -215,6 +232,18 @@ static void touch(const char *p, DWORD how, const char *text)
     if (text) WriteFile(f, text, (DWORD)strlen(text), &n, NULL);
     CloseHandle(f);
 }
+static void far_away(void)   /* another container opens it, until FOLDER\end is there */
+{
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 2 * MB, "EnvFar");
+    CHECK(h, "%lu", GLE);
+    touch(fmt("%s\\begin", D), CREATE_NEW, NULL);
+    for (int i = 0; i < 2000 && GetFileAttributesA(fmt("%s\\end", D)) == INVALID_FILE_ATTRIBUTES; i++) Sleep(10);
+    filled(h, 2 * MB);
+}
+
+/* ---- folder watches */
+static BYTE *buf; static const DWORD bufsize = 8 * MB;
+static int tops, subs, *seen, nseen, told;
 static void ask(HANDLE h, OVERLAPPED *o, BOOL subtree, DWORD filter, void *b, DWORD size)
 {
     ResetEvent(o->hEvent);
@@ -292,6 +321,23 @@ static const char *got(HANDLE h, OVERLAPPED *o, BYTE *b, DWORD ms)   /* " action
         l += (size_t)snprintf(r + l, sizeof r - l, " %lu:%.*ls", (unsigned long)i->Action, (int)i->FileNameLength / 2, i->FileName);
         if (!i->NextEntryOffset) return r;
     }
+}
+static void unread(void)   /* the call does not read the folders that are not watched: a large tree takes seconds (env_rundir_1440.sh looks) */
+{
+    OVERLAPPED o; HANDLE h = folder(D, &o);
+    ask(h, &o, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME, buf, bufsize);
+    CancelIo(h); CloseHandle(h);
+}
+static void proc(void)   /* FOLDER\p is the kernel's /proc, which is another one at each look */
+{
+    static BYTE b[4096]; OVERLAPPED o; HANDLE h = folder(D, &o);
+    ask(h, &o, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME, b, sizeof b);
+    const char *g = got(h, &o, b, 3000);   /* the first look: what came since the call is not known */
+    CHECK(!strcmp(g, "0 bytes"), "%s", g);
+    ask(h, &o, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME, b, sizeof b);
+    g = got(h, &o, b, 1000);
+    CHECK(!strcmp(g, "nothing"), "%s without a change", g);
+    CancelIo(h); CloseHandle(h);
 }
 #define NOTES 300
 #define READS 40
@@ -379,6 +425,7 @@ int main(int argc, char **argv)
     if (!strcmp(part, "keep")) { HANDLE h = OpenFileMappingA(FILE_MAP_WRITE, FALSE, arg); if (!h) return 1; SetEvent(ready); Sleep(60000); }
     if (!strcmp(part, "call")) { HANDLE h = OpenFileMappingA(FILE_MAP_WRITE | FILE_MAP_EXECUTE, FALSE, arg); return h ? (int)call_it(h, FALSE) : (int)GLE; }
     if (!strcmp(part, "wait")) { SetEvent(ready); Sleep(60000); }
+    if (!strcmp(part, "spin")) { SetEvent(ready); return (int)spin(arg, argv[3]); }
     if (!strcmp(part, "listed")) return listed((DWORD)atoi(arg)) ? 0 : 3;
 
     D = arg;
@@ -387,6 +434,11 @@ int main(int argc, char **argv)
     else if (!strcmp(part, "room")) room();
     else if (!strcmp(part, "noexec")) noexec();
     else if (!strcmp(part, "many")) many();
+    else if (!strcmp(part, "race")) { race("-"); race(fmt("%s\\race.bin", D)); }
+    else if (!strcmp(part, "racemem")) race("-");
+    else if (!strcmp(part, "far")) far_away();
+    else if (!strcmp(part, "unread")) unread();
+    else if (!strcmp(part, "proc")) proc();
     else if (!strcmp(part, "lost") || !strcmp(part, "refused") || !strcmp(part, "notify")) { tops = atoi(argv[3]); subs = atoi(argv[4]); if (part[0] != 'n') lost(); else notify(); }
     else if (!strcmp(part, "nodir")) {
         HANDLE other = start("wait -");
