@@ -877,6 +877,8 @@ void tt_wl_destroy(struct tt_wl_window *ww)
 {
     if (!ww) return;
     tt_wl_lock();
+    /* the leave events will name no window: user32 learns here that the releases go elsewhere (bug: held keys and buttons stayed down) */
+    tt_window *pwin = wl.pointer_focus == ww ? ww->win : NULL, *kwin = wl.keyboard_focus == ww ? ww->win : NULL;
     if (wl.pointer_focus == ww) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; }
     if (wl.keyboard_focus == ww) { wl.keyboard_focus = NULL; stop_repeat(); clear_grab_focus_loss_locked(); }
     if (ww->attn) { ww->attn->ww = NULL; ww->attn = NULL; }   /* its token comes for nobody */
@@ -972,6 +974,8 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     ww->fs_req = 0; ww->max_req = 0;
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);
+    if (pwin && !grab_win) tt_user_on_pointer_buttons_lost();
+    if (kwin) tt_user_on_keys_lost(kwin, false);
     flush();
     /* listeners may still reference ww for in-flight events; leak the small struct (its buffers, lists and the
      * dmabuf feedback's format vectors are freed above). shortcut: one struct per destroyed window, freeing it

@@ -3,6 +3,7 @@
  * test hooks (TITANIA_TEST_HOOKS=1) for the pointer warp and the hints a toplevel carries.
  */
 #include "user.h"
+#include "user_focus.h"
 #include <algorithm>
 #include <math.h>
 
@@ -247,6 +248,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 10: return tt_wl_test_activate(w->wl, 5);
     case 11: return tt_wl_test_keyboard(w->wl, false);
     case 12: return tt_wl_test_keyboard(w->wl, true);
+    case 13: return tt_wl_test_keyboard_dead(w->wl);
     case 0x44: return tt_wl_test_layer(w->wl, 0);
     case 0x46: return tt_wl_test_layer(w->wl, 2);
     case 0x47: return tt_wl_test_layer(w->wl, 3);

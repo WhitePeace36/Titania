@@ -1,5 +1,6 @@
 /* wayland_input.cpp: the pointer, SetCursorPos (pointer warp), the keyboard, the input method (text-input-v3) (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include "user_focus.h"
 
 /* ------------------------------------------------------------------ pointer */
 
@@ -817,7 +818,7 @@ void tt_wl::ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t 
     struct tt_wl_window *ww = wl.pointer_focus;
     tt_window *win = ww ? ww->win : NULL;
     std::vector<tt_window *> dismiss_layers;
-    if (pressed && ww && !ww->is_layer && !ww->is_popup) dismiss_layers_locked(dismiss_layers);
+    if (pressed && ww && (!ww->is_layer || ww->layer_note) && !ww->is_popup) dismiss_layers_locked(dismiss_layers);
     tt_wl_unlock();
     if (end_grab) grab_end();   /* the compositor did not take the drag (or gave it back) */
     for (tt_window *lw : dismiss_layers) tt_user_on_popup_done(lw);
@@ -898,6 +899,11 @@ bool tt_wl::clip_pending;   /* the clipboard: our selection waits for the keyboa
 bool tt_wl::clip_awaiting; uint32_t tt_wl::clip_await_serial;   /* the focus came: the queued set waits for its selection event */
 static std::vector<struct tt_wl_window *> pending_layer_leaves;
 static bool pending_grab_focus_loss;
+/* the window the keyboard just left (the lock). Wayland tells the leave before the enter: what it means is known with the next
+ * event of the batch: another window of ours (the program stays active: no WM_ACTIVATEAPP) or none (the program lost the foreground) */
+static tt_window *held_leave;
+static bool held_dead;    /* a window or menu of ours that is gone already was entered: the program has the keyboard until that one's leave */
+static bool held_shown;   /* else we took it off the screen: the compositor moving on is no other program's doing */
 static int pending_layer_leave_count;
 void tt_wl::mark_grab_focus_loss_locked(void)
 {
@@ -909,7 +915,6 @@ void tt_wl::clear_grab_focus_loss_locked(void)
     keyboard_grabbed_away = false;
     pending_grab_focus_loss = false;
 }
-void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n);   /* user32_events.cpp */
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
     tt_wl_lock();
@@ -920,18 +925,31 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
         int depth = 0;
         while (ww->is_popup && ww->parent && depth++ < 16) ww = ww->parent;
         wl.keyboard_focus = ww;
+        held_leave = NULL;   /* the program keeps the keyboard */
         tt_wl_unlock();
         clip_set_pending(serial);
         return;
     }
     struct tt_wl_window *prev = wl.keyboard_focus;
     wl.keyboard_focus = ww;
+    tt_window *left = ww ? held_leave : NULL;
+    if (ww) held_leave = NULL;
+    else if (!held_leave && keyboard_grabbed_away && prev && prev->win && !(prev->is_layer && !prev->layer_note)) {
+        held_leave = prev->win; held_shown = prev->shown;   /* it went to our menu, which is gone before its enter came */
+        clear_grab_focus_loss_locked();
+        ksi_focus_lost(prev);
+    }
+    if (!ww && held_leave) { held_dead = true; wl.focus_away = false; }
+    /* shortcut: the protocol does not say why a window gets the keyboard: within a second of its show because it is new, later
+     * and the next time because the user chose it (Alt+Tab) */
+    bool unasked = ww && ww->win && ((ww->passive && !ww->note_keys && mono_ns() - ww->passive_ns < 1000000000) || (ww->win->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */));
+    if (ww) ww->passive = false;
     bool was_grabbed = keyboard_grabbed_away;
     bool back = was_grabbed && ww && prev == ww;
     if (was_grabbed) clear_grab_focus_loss_locked();
     struct tt_wl_window *lost_prev = (was_grabbed && prev && prev != ww) ? prev : NULL;
     tt_window *lost_win = lost_prev ? lost_prev->win : NULL;
-    tt_window *dismiss_layer = (lost_prev && lost_prev->is_layer && lost_prev->shown && (!ww || !ww->is_layer)) ? lost_win : NULL;
+    tt_window *dismiss_layer = (lost_prev && lost_prev->is_layer && !lost_prev->layer_note && lost_prev->shown && (!ww || !ww->is_layer)) ? lost_win : NULL;
     if (dismiss_layer && !pending_layer_leaves.empty())
         pending_layer_leaves.erase(std::remove(pending_layer_leaves.begin(), pending_layer_leaves.end(), lost_prev), pending_layer_leaves.end());
     if (lost_prev) ksi_focus_lost(lost_prev);
@@ -942,8 +960,9 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (lost_win) tt_user_on_focus(lost_win, false);
     if (lost_prev) update_inhibit(lost_prev);
     update_inhibit(ww);
+    if (left) tt_user_on_keys_lost(left, true);
     if (win) {
-        tt_user_on_focus(win, true);
+        if (!unasked || !tt_user_on_focus_unasked(win)) tt_user_on_focus(win, true);
         if (keys && keys->size) tt_user_on_focus_keys(win, (const uint32_t *)keys->data, keys->size / sizeof(uint32_t));   /* held already */
     }
     update_constraint();
@@ -967,6 +986,9 @@ void tt_wl::flush_layer_kb_leaves(void)
     struct tt_wl_window *lost_kf = NULL;
     tt_window *lost_win = NULL;
     tt_wl_lock();
+    tt_window *gone = held_dead ? NULL : held_leave;
+    bool by_user = held_shown;
+    if (gone) held_leave = NULL;
     if (pending_grab_focus_loss) {
         pending_grab_focus_loss = false;
         if (ngrab == 0 && keyboard_grabbed_away) {
@@ -978,14 +1000,14 @@ void tt_wl::flush_layer_kb_leaves(void)
             if (lost_kf) {
                 stop_repeat();
                 ksi_focus_lost(lost_kf);
-                if (lost_kf->is_layer && lost_kf->shown && lost_win)
+                if (lost_kf->is_layer && !lost_kf->layer_note && lost_kf->shown && lost_win)
                     to_dismiss.push_back(lost_win);
             }
         }
     }
     if (!pending_layer_leaves.empty()) {
         struct tt_wl_window *kf = wl.keyboard_focus;
-        bool on_layer = kf && kf->is_layer && kf->shown;
+        bool on_layer = kf && kf->is_layer && !kf->layer_note && kf->shown;
         if (!on_layer && !ngrab) {
             for (struct tt_wl_window *ww : pending_layer_leaves) {
                 if (ww && ww->is_layer && ww->shown && ww->win && ww != kf &&
@@ -997,6 +1019,7 @@ void tt_wl::flush_layer_kb_leaves(void)
     }
     __atomic_store_n(&pending_layer_leave_count, 0, __ATOMIC_RELEASE);
     tt_wl_unlock();
+    if (gone) { if (by_user) tt_user_on_focus_gone(gone); else tt_user_on_focus(gone, false); }
     if (lost_win) tt_user_on_focus(lost_win, false);
     if (lost_kf) update_inhibit(lost_kf);
     if (lost_kf || lost_win) update_constraint();
@@ -1008,13 +1031,14 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     stop_repeat();
     struct tt_wl_window *ww = surface_window(s);
     if (!ww || ww->is_popup) {
+        if (held_leave && held_dead) { held_dead = false; wl.focus_away = held_shown; __atomic_store_n(&pending_layer_leave_count, 1, __ATOMIC_RELEASE); }
         if (ngrab == 0 && keyboard_grabbed_away) mark_grab_focus_loss_locked();
         tt_wl_unlock();
         return;
     }
     if (ngrab) { keyboard_grabbed_away = true; tt_wl_unlock(); return; }   /* to our own menu: the window stays active */
     tt_window *win = ww ? ww->win : NULL;
-    if (ww && ww->is_layer && ww->shown && win) {
+    if (ww && ww->is_layer && !ww->layer_note && ww->shown && win) {
         if (std::find(pending_layer_leaves.begin(), pending_layer_leaves.end(), ww) == pending_layer_leaves.end())
             pending_layer_leaves.push_back(ww);
         __atomic_store_n(&pending_layer_leave_count, 1, __ATOMIC_RELEASE);
@@ -1025,8 +1049,8 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
      * hidden, the main window shown: its SetForegroundWindow succeeds). Bug (review 241 M1): any leave counted. */
     if (ww && ww->shown) wl.focus_away = true;
     ksi_focus_lost(ww);
+    if (win) { held_leave = win; held_shown = ww->shown; held_dead = false; __atomic_store_n(&pending_layer_leave_count, 1, __ATOMIC_RELEASE); }
     tt_wl_unlock();
-    if (win) tt_user_on_focus(win, false);
     update_inhibit(ww);
     update_constraint();
 }
@@ -1050,6 +1074,15 @@ int tt_wl_test_keyboard(struct tt_wl_window *ww, bool enter)
     int r = wl.focus_away;
     tt_wl_unlock();
     return r;
+}
+/* test hook: in one batch, the keyboard goes from ww to a surface of ours that is destroyed already */
+int tt_wl_test_keyboard_dead(struct tt_wl_window *ww)
+{
+    struct wl_array keys; wl_array_init(&keys);
+    kb_leave(NULL, NULL, wl.last_serial, ww->surface);
+    kb_enter(NULL, NULL, wl.last_serial, NULL, &keys);
+    flush_layer_kb_leaves();
+    return 0;
 }
 void tt_wl::key_event(uint32_t key, bool down, bool repeat)
 {

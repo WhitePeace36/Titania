@@ -434,6 +434,7 @@ static void test_deferred(void)
     CHECK(!get(&m, WM_INPUT, WM_INPUT, PM_REMOVE));   /* not in the foreground */
     CHECK(host(win, IN_FOCUS, 1, 0) && host(win, IN_KEY, 31, 1));
     CHECK(get(&m, WM_INPUT, WM_INPUT, PM_REMOVE) && m.hwnd == win && m.wParam == RIM_INPUT && !get(&m, WM_SETFOCUS, WM_SETFOCUS, PM_REMOVE));
+    CHECK(GetActiveWindow() != win);   /* (WM_SETFOCUS is sent, not posted: this shows that the focus event waits) */
     let_go();
     CHECK(GetActiveWindow() == win && host(win, IN_KEY, 30, 0) && host(win, IN_KEY, 31, 0));
     settled(); drain();

@@ -1985,6 +1985,8 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want clipsea
             env WAYLAND_DISPLAY=titania-clip-$$ ../../tests/clipnative.sh ../titania
         run "oledrag on a Wayland seat (injected offers, a drag the compositor refuses ends, the icon committed after start_drag: tests/dragicon.awk)" "OLEDRAG OK, icon" \
             sh -c "WAYLAND_DISPLAY=titania-clip-$$ WAYLAND_DEBUG=1 OLEDRAG_SEAT=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe 2>&1 | awk -f ../../tests/dragicon.awk"
+        run "test_activation_1440 seat (WND-1: one set of messages for the first show, no WM_ACTIVATEAPP between two windows of a program; WND-5: Enter and a button held while their window ends)" "ACTIVATION seat OK" \
+            env WAYLAND_DISPLAY=titania-clip-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe seat
         kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
     else cannot_run "clipboard with a native Wayland client" "weston --fake-seat failed to start"; fi
 fi
@@ -2127,6 +2129,8 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
         done
         run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
+        run "test_activation_1440 layer on KWin (WND-10: windows shown without activation leave the full-screen program the keyboard; a click activates one)" "ACTIVATION layer OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe layer
         if have_dbus; then
             run "tray_activation_517 on KWin (ProvideXdgActivationToken + zwlr_layer_shell_v1 positioned tray popup + SetWindowPos + Activate restore)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- \
                 sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517wl-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe wayland; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"
@@ -4996,6 +5000,7 @@ run "test_uring_1440 order (two reads of a pipe that a child process has, too, o
 run "test_uring_1440 errors (ASY-6: a read that fails after its first part fails and leaves the file pointer)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe errors
 run "test_uring_1440 half (ASY-6: the same for reads at an offset, overlapped ones and ReadFileScatter; TITANIA_TEST_SHORT_READ=fail test hook)" "TEST_URING_1440 OK" sh -c 'D=$(mktemp -d /dev/shm/titania-half.XXXXXX) || exit 1; trap "rm -rf \"\$D\"" EXIT; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SHORT_READ=fail ../titania test_uring_1440.exe half "Z:$D"'
 run "test_uring_1440 watch (ASY-8: a folder watch for names or attributes is not woken by writes; several watches of a folder, a new subfolder)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe watch
+run "test_activation_1440 messages (WND-1, WND-2, SIB5-4, 5, 6: activation messages are sent, in Windows' order, once, and none for a change inside the program; the capture ends)" "ACTIVATION messages OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
