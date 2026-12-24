@@ -36,7 +36,7 @@ int renameat2(int d, const char *from, int e, const char *to, unsigned flags)
     if (strstr(from, "/.tt_ktm_")) dprintf(2, "STAGE renamed %s\n", from);
     const char *d2 = strstr(from, "/taken/.tt_ktm_");
     char p[4096];
-    if (d2) {   /* another program is quicker, or its file goes */
+    if (d2) {   /* another program is quicker */
         int n = (int)(d2 - from) + 7;
         snprintf(p, sizeof p, "%.*sarm", n, from);
         if (!unlink(p)) {
@@ -44,8 +44,6 @@ int renameat2(int d, const char *from, int e, const char *to, unsigned flags)
             if (fd >= 0 && write(fd, "other", 5) == 5) dprintf(2, "STAGE taken %s\n", to);
             close(fd);
         }
-        snprintf(p, sizeof p, "%.*sfree", n, from);
-        if (!unlink(p)) unlink(to);
     }
     return (int)syscall(SYS_renameat2, d, from, e, to, flags);
 }

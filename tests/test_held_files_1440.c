@@ -689,20 +689,35 @@ static void test_stages(void)
     h = FindFirstFileW(in_dir(x, L".tt_ktm*"), &fd);
     CHECK(h != INVALID_HANDLE_VALUE && FindClose(h) && holds(in_dir(x, fd.cFileName), "old", 3) && DeleteFileW(x), "the old content is kept");
     CloseHandle(t); DeleteFileW(f[0]);
+    /* the same for what a file moved there leaves in a folder that can be synced: the only copy that is surely on the disk */
+    swprintf(f[1], MAX_PATH, L"%ls\\src", top);
+    swprintf(f[2], MAX_PATH, L"%ls\\a.dat", f[1]);
+    t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(CreateDirectoryW(f[1], NULL) && put(f[2], "the only copy", 13) && move(f[2], f[0], NULL, NULL, 0, t), "a moved file");
+    CHECK(commit(t) && holds(f[0], "the only copy", 13) && !there(f[2]), "the commit of the move");
+    swprintf(x, MAX_PATH, L"%ls\\.tt_ktm*", f[1]);
+    h = FindFirstFileW(x, &fd);
+    CHECK(h != INVALID_HANDLE_VALUE && FindClose(h), "the source is kept");
+    swprintf(x, MAX_PATH, L"%ls\\%ls", f[1], fd.cFileName);
+    CHECK(holds(x, "the only copy", 13) && DeleteFileW(x), "the content of the source is kept");
+    CloseHandle(t); DeleteFileW(f[0]);
+    CHECK(RemoveDirectoryW(f[1]), "the folder of the source is empty");
     CHECK(RemoveDirectoryW(g_dir), "the folder is empty");
-    /* a program that does not ask Titania takes the new name while the commit runs (held_sync.so, once for a file "arm"; for "free" it gives it back), as in test_ktm */
+    /* a program that does not ask Titania takes the new name while the commit runs (held_sync.so, once for a file "arm"), as in test_ktm */
     swprintf(g_dir, MAX_PATH, L"%ls\\taken", top);
     CHECK(CreateDirectoryW(g_dir, NULL), "folder");
     in_dir(f[0], L"tx.dat"); in_dir(f[1], L"gone.dat"); in_dir(f[2], L"arm");
-    for (int i = 0; i < 3; i++) {   /* a moved file; a new one; a moved one, and the transaction is given up */
+    for (int i = 0; i < 4; i++) {   /* a moved file; a new one; a moved one, and the transaction is given up (3: with the other file there) */
         t = create(NULL, NULL, 0, 0, 0, 0, NULL);
         if (i == 1) CHECK((h = open(f[0], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "the only copy", 13, &w, NULL) && CloseHandle(h), "a new file");
         else CHECK(put(f[1], "the only copy", 13) && move(f[1], f[0], NULL, NULL, 0, t), "a moved file");
         CHECK(put(f[2], "", 0), "the name will be taken");
         CHECK(!commit(t) && !there(f[2]) && holds(f[0], "other", 5), "%d: the commit whose name was taken: %d", i, there(f[2]));
         CHECK(i == 1 || holds(f[1], "the only copy", 13), "%d: the file after the failed commit", i);
-        if (i == 2) CHECK(rollback(t) && holds(f[1], "the only copy", 13) && holds(f[0], "other", 5) && DeleteFileW(f[0]), "RollbackTransaction");
-        else CHECK(put(in_dir(x, L"free"), "", 0) && commit(t) && holds(f[0], "the only copy", 13) && !there(f[1]), "%d: the second commit", i);
+        if (i < 3) CHECK(DeleteFileW(f[0]), "%d: the other file goes: %lu", i, (unsigned long)GetLastError());
+        if (i == 2) CHECK(rollback(t) && holds(f[1], "the only copy", 13) && !there(f[0]), "RollbackTransaction");
+        else if (i == 3) CHECK(rollback(t) && holds(f[1], "the only copy", 13) && holds(f[0], "other", 5), "RollbackTransaction, the other file is there");
+        else CHECK(commit(t) && holds(f[0], "the only copy", 13) && !there(f[1]), "%d: the second commit", i);
         CloseHandle(t);
         DeleteFileW(f[0]); DeleteFileW(f[1]);
     }
@@ -855,6 +870,15 @@ static int child_others(const WCHAR *f, const WCHAR *g)
         REFUSED(DeleteFileW(g), "deleting the source");
         REFUSED((h = CreateFileW(g, GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "writing to the source");
         CHECK(holds(g, "the only copy", 13), "the source reads as before");
+    }
+    const WCHAR *leaf = wcsrchr(f, L'\\');
+    if (leaf) {   /* the same with relative names */
+        WCHAR d[MAX_PATH];
+        swprintf(d, MAX_PATH, L"%.*ls", (int)(leaf - f), f);
+        CHECK(SetCurrentDirectoryW(d), "SetCurrentDirectory");
+        printf("relative names:\n");
+        child_others(leaf + 1, *g == L'-' ? g : wcsrchr(g, L'\\') + 1);
+        SetCurrentDirectoryW(L"C:\\");
     }
     return g_fail;
 }

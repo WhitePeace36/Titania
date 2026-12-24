@@ -670,6 +670,10 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             }
             break;
         }
+        if (e == EEXIST && sf.held) {   /* somebody else has the name: the program can delete that file and commit again */
+            release_name(it);
+            sf.held = false;
+        }
         if (e) err = e;
         else done.push_back({ it, how, ino, old });
     }
@@ -689,16 +693,17 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
         t->state = 0;
         return err;
     }
-    const auto folder = [](const Done &d) { return d.it->second.target_unix.substr(0, d.it->second.target_unix.rfind('/') + 1); };
-    std::unordered_map<std::string, int> folders;
+    std::unordered_map<std::string, bool> folders;
     for (const Done &d : done) {
         TxStagedFile &sf = d.it->second;
         if (d.how != REMOVED && !sf.name_unix.empty()) (void)tt_host_move(sf.target_unix.c_str(), sf.target_unix.c_str(), false, &sf.name_unix);
-        folders[folder(d)] = 0;
+        folders[sf.target_unix.substr(0, sf.target_unix.rfind('/') + 1)] = true;
     }
-    /* the new names are on the disk before the old content goes and the program hears of it; where they cannot be, it stays beside them */
-    for (auto &f : folders) f.second = tt_sync_folder(f.first.c_str());
-    for (const Done &d : done) if (d.how != PLACED && !folders[folder(d)]) (void)unlink(d.how == SWAPPED ? d.old.c_str() : d.it->second.stage_unix.c_str());
+    /* the new names are on the disk before the old content goes and the program hears of it; when one cannot be, all of it stays:
+     * what goes here may have its new name there */
+    int bad = 0;
+    for (const auto &f : folders) bad |= tt_sync_folder(f.first.c_str());
+    for (const Done &d : done) if (d.how != PLACED && !bad) (void)unlink(d.how == SWAPPED ? d.old.c_str() : d.it->second.stage_unix.c_str());
     for (Staged it = staged.begin(); it != staged.end(); ++it) release_name(it);
     staged.clear();
     return 0;

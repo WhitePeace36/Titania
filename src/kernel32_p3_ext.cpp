@@ -182,6 +182,20 @@ static std::string tx_normalize_abs_unix(const std::string &raw)
     return out;
 }
 
+/* the absolute host path and the key of a transaction's names (TxStagedFile, tt_name_hold) of a host path */
+static bool tx_name_key(const char *unix_path, std::string &unix_out, std::string &key_out)
+{
+    std::string p(unix_path);
+    if (p[0] != '/') {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return false;
+        p = std::string(cwd) + "/" + p;
+    }
+    unix_out = tx_normalize_abs_unix(p);
+    key_out = tt_name_fold(unix_out.data(), unix_out.size());   /* (bug, DATA LOSS where the host ignores case: ASCII only, the commit deleted what it had placed) */
+    return true;
+}
+
 static bool tx_is_device_or_pipe_path(const std::string &u8)
 {
     std::string norm;
@@ -205,15 +219,9 @@ static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_
     if (!new_name) u = tt_win_to_unix(u8.c_str());
     else tt_new_name_resolve_unix(u8.c_str(), &u, new_name);
     if (!u || !u[0]) { free(u); return false; }
-    std::string p(u);
+    const bool ok = tx_name_key(u, unix_out, key_out);
     free(u);
-    if (p[0] != '/') {
-        char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof(cwd))) return false;
-        p = std::string(cwd) + "/" + p;
-    }
-    unix_out = tx_normalize_abs_unix(p);
-    key_out = tt_name_fold(unix_out.data(), unix_out.size());   /* (bug, DATA LOSS where the host ignores case: ASCII only, the commit deleted what it had placed) */
+    if (!ok) return false;
     if (new_name) *new_name = unix_out.substr(0, unix_out.rfind('/') + 1) + new_name->substr(new_name->rfind('/') + 1);
     return true;
 }
@@ -705,8 +713,8 @@ static WINAPI BOOL tt_FindVolumeMountPointClose(HANDLE h)
  * has ended: nobody outside of it, in any process, makes, writes, moves or deletes a file there (sweep193 q1440.ktm.*) */
 [[gnu::noinline, gnu::cold]] static bool tx_name_taken(const char *unix_path)
 {
-    const std::string p = tx_normalize_abs_unix(unix_path);
-    return tt_name_held(tt_name_fold(p.data(), p.size()));
+    std::string p, key;
+    return tx_name_key(unix_path, p, key) && tt_name_held(key);
 }
 bool tt_tx_name_taken(const char *unix_path) { return __builtin_expect(tt_any_name_held(), 0) && tx_name_taken(unix_path); }
 static bool stage_leaf(const char *p) { const char *s = p ? strrchr(p, '/') : nullptr; return s && !strncmp(s, "/.tt_ktm_", 9); }
