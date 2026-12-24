@@ -1,10 +1,10 @@
 # WAYLAND_DEBUG=1 wire checker for test_kwin_surface_1440.exe:
 #   -v check=state  KWS-2 + KWS-3: no second (un)set_fullscreen or (un)set_maximized while the last one is unanswered
-#   -v check=bars   DGR-3: fullscreen glass popup with aspect-fit bars keeps opaque black surface (set_opaque_region(wl_region...))
+#   -v check=bars   DGR-3: pure-GDI glass stays transparent; fullscreen glass with content subsurface keeps opaque black bars
 function bad(s) { fails++; print "FAIL " s ": " $0 }
 { sub(/\r$/, "") }
 check == "state" && / -> xdg_surface[@#][0-9]+\.get_toplevel\(/ {
-    fs_open = 0; max_open = 0; fs_last = 0; max_last = 0; next
+    fs_open = 0; max_open = 0; fs_last = -1; max_last = -1; next
 }
 check == "state" && / -> xdg_toplevel[@#][0-9]+\.set_fullscreen\(/ {
     fs_n++
@@ -31,7 +31,13 @@ check == "state" && / -> xdg_surface[@#][0-9]+\.ack_configure\(/ {
 }
 check == "state" && /^STATE WANT FS / {
     wants++
-    if (fs_last != $4 + 0) bad("last fullscreen state is " fs_last ", wanted " $4)
+    want = $4 + 0
+    if (fs_last == -1 && want == 0) {
+        # ok only for a freshly reshown unfullscreen toplevel; refused-wake tests must actually send unset_fullscreen
+        if (refuse_phase) bad("unset_fullscreen was never sent after refusal wake")
+    } else if (fs_last != want) {
+        bad("last fullscreen state is " fs_last ", wanted " $4)
+    }
     next
 }
 check == "state" && /^STATE WANT MAX / {
@@ -39,11 +45,20 @@ check == "state" && /^STATE WANT MAX / {
     if (max_last != $4 + 0) bad("last maximize state is " max_last ", wanted " $4)
     next
 }
-check == "bars" && / -> wl_surface[@#][0-9]+\.set_opaque_region\(wl_region/ {
+check == "state" && /^STATE REFUSE/ { refuse_phase = 1; next }
+check == "bars" && / -> xdg_wm_base[@#][0-9]+\.get_xdg_surface\(/ {
+    s = $0; sub(/.*wl_surface[@#]/, "", s); sub(/\).*/, "", s); top_surf = s; opaque_state = -1; next
+}
+check == "bars" && top_surf != "" && $0 ~ (" -> wl_surface[@#]" top_surf "\\.set_opaque_region\\(wl_region") {
     opaque_state = 1; opaque_seen++; next
 }
-check == "bars" && / -> wl_surface[@#][0-9]+\.set_opaque_region\(nil\)/ {
-    opaque_state = 0; next
+check == "bars" && top_surf != "" && $0 ~ (" -> wl_surface[@#]" top_surf "\\.set_opaque_region\\(nil\\)") {
+    opaque_state = 0; transparent_seen++; next
+}
+check == "bars" && /^BARS GDI ONLY/ {
+    gdi_phase++
+    if (opaque_state != 0) bad("pure-GDI glass was blanked opaque (opaque_state=" opaque_state ")")
+    next
 }
 check == "bars" && /^BARS PHASE / {
     phases++
@@ -56,11 +71,11 @@ check == "bars" && /^BARS PHASE / {
 { print }
 END {
     if (check == "state") {
-        if (ok && !fails && wants >= 7 && fs_n >= 2 && max_n >= 2) print "KWINSURFACE state OK"
+        if (ok && !fails && wants >= 9 && fs_n >= 4 && max_n >= 2) print "KWINSURFACE state OK"
         else printf "state: %d failures, %d fs, %d max, %d wants, program: %s\n", fails, fs_n, max_n, wants, ok ? ok : "did not end well"
     } else if (check == "bars") {
-        if (ok && !fails && phases == 2 && opaque_seen >= 1) print "KWINSURFACE glassbars OK"
-        else printf "bars: %d failures, %d phases, %d opaque, program: %s\n", fails, phases, opaque_seen, ok ? ok : "did not end well"
+        if (ok && !fails && gdi_phase == 1 && phases == 2 && opaque_seen >= 1 && transparent_seen >= 1) print "KWINSURFACE glassbars OK"
+        else printf "bars: %d failures, %d gdi, %d phases, %d opaque, %d trans, program: %s\n", fails, gdi_phase, phases, opaque_seen, transparent_seen, ok ? ok : "did not end well"
     } else {
         printf "unknown check mode: %s\n", check
     }

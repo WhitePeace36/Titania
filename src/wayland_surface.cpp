@@ -166,6 +166,10 @@ static bool fullscreen_bars(const struct tt_wl_window *ww)
 {
     return ww->cfg_fullscreen && (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
 }
+static bool fullscreen_content_bars(const struct tt_wl_window *ww)
+{
+    return fullscreen_bars(ww) && (ww->local_presenters > 0 || ww->remote_content || ww->gl_children);
+}
 /* The colour (premultiplied ARGB) of a surface nothing was drawn on. Windows shows nothing of a layered window before
  * its first UpdateLayeredWindow or SetLayeredWindowAttributes (bug: a splash screen was black until then) */
 static uint32_t background_fill(const struct tt_wl_window *ww)
@@ -180,7 +184,7 @@ static void attach_background_buf(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].retired &&
-        !(fullscreen_bars(ww) && ww->gdi[ww->gdi_last].alpha) &&
+        !(fullscreen_content_bars(ww) && ww->gdi[ww->gdi_last].alpha) &&
         (ww->viewport || (ww->gdi[ww->gdi_last].w == ww->surf_w && ww->gdi[ww->gdi_last].h == ww->surf_h))) {   /* what GDI drew last, scaled to the surface */
         tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
         if (g->writing) {
@@ -490,12 +494,6 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     if (!ww->viewport && ww->xdg && !ww->is_popup && (ww->cfg_fullscreen || ww->cfg_maximized) &&
         (g->w > ww->surf_w || g->h > ww->surf_h))
         return;
-    /* DGR-3: fullscreen aspect-fit bars stay opaque black rather than attaching an alpha GDI glass buffer */
-    if (fullscreen_bars(ww) && g->alpha) {
-        attach_background(ww);
-        wl_surface_commit(ww->surface);
-        return;
-    }
     /* The last frame of a swapchain stays until GDI paints: a program that makes the next one at once shows no gap.
      * (bug: it stayed for good and hid every paint after it) */
     if (__builtin_expect(ww->vk_stale, 0) && !ww->local_presenters && !ww->remote_content) {
@@ -504,6 +502,12 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
             wl_surface_commit(ww->vk_surface);
         }
         ww->vk_stale = false;
+    }
+    /* DGR-3: fullscreen aspect-fit bars beside a content subsurface stay opaque black rather than attaching an alpha GDI glass buffer */
+    if (fullscreen_content_bars(ww) && g->alpha) {
+        attach_background(ww);
+        wl_surface_commit(ww->surface);
+        return;
     }
     bool prev_gdi = false;
     if (ww->attached_buf && ww->attached_compose_gen == g->compose_gen &&

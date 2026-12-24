@@ -6,6 +6,7 @@
  *   glassbars DGR-3: fullscreen glass popup with aspect-fit bars and GDI alpha=0 keeps opaque black background (kwin_surface_wire.awk) */
 #include <windows.h>
 #include <dwmapi.h>
+#include <GL/gl.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -107,11 +108,11 @@ static void test_state_coalesce(void)
     /* KWS-2: fullscreen on, off, on unanswered */
     HWND f = make_win(WS_POPUP | WS_VISIBLE, 40, 40, 300, 200);
     CHECK(f != NULL);
-    pump_for(180);
+    pump_for(140);
     CHECK(SetWindowPos(f, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
     CHECK(SetWindowPos(f, NULL, 0, 0, 400, 300, SWP_NOZORDER | SWP_NOACTIVATE));
     CHECK(SetWindowPos(f, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
-    pump_for(220);
+    pump_for(150);
     say("STATE WANT FS 1");
     CHECK(GetClientRect(f, &r) && r.right == sw && r.bottom == sh);
 
@@ -119,14 +120,14 @@ static void test_state_coalesce(void)
     CHECK(SetWindowPos(f, NULL, 0, 0, 320, 240, SWP_NOZORDER | SWP_NOACTIVATE));
     CHECK(SetWindowPos(f, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
     CHECK(SetWindowPos(f, NULL, 0, 0, 320, 240, SWP_NOZORDER | SWP_NOACTIVATE));
-    pump_for(220);
+    pump_for(150);
     say("STATE WANT FS 0");
     CHECK(GetClientRect(f, &r) && r.right == 320 && r.bottom == 240);
 
     /* 2-step toggle (on then off): deferred wish must be delivered once the first answers */
     CHECK(SetWindowPos(f, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
     CHECK(SetWindowPos(f, NULL, 0, 0, 350, 250, SWP_NOZORDER | SWP_NOACTIVATE));
-    pump_for(260);
+    pump_for(180);
     say("STATE WANT FS 0");
     CHECK(GetClientRect(f, &r) && r.right == 350 && r.bottom == 250);
 
@@ -135,21 +136,21 @@ static void test_state_coalesce(void)
     CHECK(SetWindowPos(f, NULL, 0, 0, 300, 200, SWP_NOZORDER | SWP_NOACTIVATE));
     ShowWindow(f, SW_HIDE);
     ShowWindow(f, SW_SHOW);
-    pump_for(220);
+    pump_for(150);
     say("STATE WANT FS 0");
     CHECK(SetWindowPos(f, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
     CHECK(SetWindowPos(f, NULL, 0, 0, 300, 200, SWP_NOZORDER | SWP_NOACTIVATE));
     DestroyWindow(f);
-    pump_for(40);
+    pump_for(30);
 
     /* KWS-3: maximized on, off, on unanswered */
     HWND m = make_win(WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 300, 200);
     CHECK(m != NULL);
-    pump_for(180);
+    pump_for(140);
     ShowWindow(m, SW_MAXIMIZE);
     ShowWindow(m, SW_RESTORE);
     ShowWindow(m, SW_MAXIMIZE);
-    pump_for(220);
+    pump_for(150);
     say("STATE WANT MAX 1");
     CHECK(IsZoomed(m));
 
@@ -157,14 +158,14 @@ static void test_state_coalesce(void)
     ShowWindow(m, SW_RESTORE);
     ShowWindow(m, SW_MAXIMIZE);
     ShowWindow(m, SW_RESTORE);
-    pump_for(220);
+    pump_for(150);
     say("STATE WANT MAX 0");
     CHECK(!IsZoomed(m));
 
     /* 2-step toggle (maximize then restore): deferred restore must still take effect */
     ShowWindow(m, SW_MAXIMIZE);
     ShowWindow(m, SW_RESTORE);
-    pump_for(260);
+    pump_for(180);
     say("STATE WANT MAX 0");
     CHECK(!IsZoomed(m));
 
@@ -172,6 +173,42 @@ static void test_state_coalesce(void)
     ShowWindow(m, SW_MAXIMIZE);
     ShowWindow(m, SW_RESTORE);
     DestroyWindow(m);
+
+    /* Review #3 + #1: 1->0->1 coalesced refusal settles on sync_done, and app-thread state_arm_due wakes idle event thread */
+    if (inject_ptr) {
+        say("STATE REFUSE");
+        HWND rf = make_win(WS_POPUP | WS_VISIBLE, 40, 40, 300, 200);
+        CHECK(rf != NULL);
+        pump_for(140);
+        CHECK(inject_ptr(rf, 1, 0, 5, FALSE, 0));   /* compositor ignores fullscreen requests */
+        /* #3: 1 -> 0 -> 1 coalesced while refused must settle well before 500 ms */
+        CHECK(SetWindowPos(rf, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
+        CHECK(SetWindowPos(rf, NULL, 0, 0, 320, 240, SWP_NOZORDER | SWP_NOACTIVATE));
+        CHECK(SetWindowPos(rf, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
+        pump_for(100);
+        CHECK(inject_ptr(rf, 400, 300, 6, FALSE, 4));   /* fs_settled must be non-zero now */
+        pump_for(60);
+        CHECK(GetClientRect(rf, &r) && r.right == 400 && r.bottom == 300);
+        /* #1a: app thread toggles off after sync_done (< 500 ms) while event thread is idle: must wake and send unset_fullscreen */
+        CHECK(inject_ptr(rf, 0, 0, 5, FALSE, 0));
+        CHECK(SetWindowPos(rf, NULL, 0, 0, 360, 260, SWP_NOZORDER | SWP_NOACTIVATE));
+        pump_for(550);
+        say("STATE WANT FS 0");
+        DestroyWindow(rf);
+
+        /* #1b: >= 500 ms already elapsed since sync_done: next toggle sends immediately without a second 500 ms stall */
+        HWND rf2 = make_win(WS_POPUP | WS_VISIBLE, 40, 40, 300, 200);
+        CHECK(rf2 != NULL);
+        pump_for(140);
+        CHECK(inject_ptr(rf2, 1, 0, 5, FALSE, 0));
+        CHECK(SetWindowPos(rf2, NULL, 0, 0, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE));
+        pump_for(550);
+        CHECK(inject_ptr(rf2, 0, 0, 5, FALSE, 0));
+        CHECK(SetWindowPos(rf2, NULL, 0, 0, 310, 210, SWP_NOZORDER | SWP_NOACTIVATE));
+        pump_for(100);
+        say("STATE WANT FS 0");
+        DestroyWindow(rf2);
+    }
 }
 
 /* P2W-2: window minimized right after creation or map stays minimized across pre-minimize focus */
@@ -269,12 +306,31 @@ static void test_glass_bars(void)
     CHECK(DwmExtendFrameIntoClientArea(h, &m) == S_OK);
     ShowWindow(h, SW_SHOW);
     paint_black(h);
-    pump_for(220);
+    pump_for(180);
+    /* Pure-GDI fullscreen glass (no content subsurface) must NOT be blanked to opaque black */
+    say("BARS GDI ONLY");
+
+    /* Attach an OpenGL content subsurface: toplevel aspect-fit bars beside it must switch to opaque black */
+    HDC dc = GetDC(h);
+    PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    int pf = ChoosePixelFormat(dc, &pfd);
+    CHECK(pf > 0 && SetPixelFormat(dc, pf, &pfd));
+    HGLRC rc = wglCreateContext(dc);
+    CHECK(rc != NULL && wglMakeCurrent(dc, rc));
+    glClearColor(0.2f, 0.4f, 0.8f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    SwapBuffers(dc);
+    pump_for(140);
     say("BARS PHASE 1");
+
+    /* Subsequent GDI paint while content subsurface is live must keep opaque black bars */
     paint_black(h);
-    pump_for(150);
+    pump_for(120);
     say("BARS PHASE 2");
 
+    wglMakeCurrent(NULL, NULL);
+    wglDeleteContext(rc);
+    ReleaseDC(h, dc);
     DestroyWindow(h);
     ChangeDisplaySettingsW(NULL, 0);
 }
