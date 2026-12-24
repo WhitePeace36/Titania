@@ -666,6 +666,7 @@ struct tt_pipe {
     xpw_op *xpw = nullptr;                           /* active cross-process pending write / drainer op (guarded by fd_lock) */
     std::deque<xpw_deferred *> xpw_q;                /* FIFO deferred writes behind active xpw / migrated pipe_pw (guarded by fd_lock) */
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
+    bool many = false;                               /* atomic: quota_send raised the limit of this end's socket */
     size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
     int remote_iocp_fd = -1;                         /* cross-process SOCK_SEQPACKET relay to owning process's IOCP */
     ~tt_pipe() { left_drop(); delete[] over; if (rest_fd >= 0) close(rest_fd); pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
@@ -830,6 +831,34 @@ NTSTATUS end_fd_pin(tt_object *o, tt_pipe *p, PipeFdPin &pin)
 /* end of data from the other end: closed (broken), or this client was disconnected */
 NTSTATUS eof_status(tt_pipe *p) { return client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN; }
 
+/* n more bytes fit in the buffer the pipe was made with (a quota of 0: never, the socket's own limit counts) */
+bool quota_fits(tt_pipe *p, size_t n)
+{
+    ns_slot *sl = slot_of(p);
+    if (!sl || (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen)) return false;
+    const uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE), rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
+    const uint32_t q = p->server ? sl->out_size : sl->in_size;
+    return q && (wr > rd ? wr - rd : 0) + n <= q;
+}
+/* `put` sends n bytes and does not wait. Linux charges 768 bytes and more for the smallest piece, Windows counts what is in it (26100, run 25
+ * HO 2: 256 writes of 16 bytes go into 4096; bug: 43, and a program that writes first and reads later hung). A piece that the socket
+ * refuses and the quota has room for raises the socket's limit; from then on the quota is the limit, until a piece does not fit in it: the
+ * old limit is back before anybody waits for room (POLLOUT) or a large write finds megabytes free.
+ * shortcut: 64 MB, 65536 pieces and more, or twice net.core.wmem_max where that is less: beyond that a write waits early, as before */
+template <class F> [[gnu::always_inline]] inline ssize_t quota_send(tt_pipe *p, int fd, size_t n, F put)
+{
+    ssize_t r;
+    if (__builtin_expect(__atomic_load_n(&p->many, __ATOMIC_ACQUIRE), 0) && !quota_fits(p, n) && __atomic_exchange_n(&p->many, false, __ATOMIC_ACQ_REL))
+        pipe_apply_bufsize(fd, p->message, p->server ? slot_of(p)->out_size : slot_of(p)->in_size);
+    do r = put(); while (r < 0 && errno == EINTR);
+    if (r >= 0 || errno != EAGAIN || !quota_fits(p, n)) return r;
+    const int most = 32 << 20;   /* (the kernel doubles it) */
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &most, sizeof most);
+    __atomic_store_n(&p->many, true, __ATOMIC_RELEASE);
+    do r = put(); while (r < 0 && errno == EINTR);
+    return r;
+}
+
 /* A message is one packet of a SOCK_SEQPACKET socket: 4 bytes with its length, then its bytes. A long one is its length alone and
  * the bytes are in a memory file that goes along: whole or not at all, whoever writes at the same time in whatever process, and
  * whichever side is killed (bugs: several packets, with a short message of another writer in between; the rest of a write that was
@@ -915,7 +944,7 @@ int msg_put(tt_pipe *p, int fd, const void *buf, uint32_t n, long_msg &m)
     mh.msg_iovlen = n ? 2 : 1;
     ssize_t r;
     if (n > PIPE_MSG_CHUNK) r = m.send(p, fd, buf, n);
-    else do r = sendmsg(fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    else r = quota_send(p, fd, n, [&] { return sendmsg(fd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT); });
     if (r < 0) return errno ? errno : EIO;
     count_sent(p, n);
     return 0;
@@ -1642,8 +1671,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     }
     for (;;) {
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
-        ssize_t r;
-        do r = send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        ssize_t r = quota_send(p, fd, n - *done, [&] { return send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); });
         if (r < 0 && errno == EAGAIN && block) {
             struct pollfd pf = { fd, POLLOUT, 0 };
             hold_on();
@@ -2257,8 +2285,7 @@ static int conn_sock_push(tt_pipe *wp, int wfd, const char *buf, size_t n, bool 
     }
     size_t sent = 0;
     while (sent < n) {
-        ssize_t r;
-        do r = send(wfd, buf + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        ssize_t r = quota_send(wp, wfd, n - sent, [&] { return send(wfd, buf + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT); });
         if (r < 0) { *sent_out = sent; return errno ? errno : EIO; }
         if (r == 0) { *sent_out = sent; return EPIPE; }
         sent += (size_t)r;

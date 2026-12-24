@@ -11062,6 +11062,10 @@ src/console_input.cpp          ^test_pipe_bytes_1440 keys
 src/util/fd_pass.h             ^test_pipe_bytes_1440\b
 tests/test_pipe_bytes_1440.c   ^test_pipe_bytes_1440\b
 tests/test_pipe_whole_1440.c   ^test_pipe_bytes_1440\b
+# test_pipe_answers_1440: small writes fill the quota by their bytes, what a client is asked for, the types and limits of NtCreateNamedPipeFile
+src/pipe.cpp                   ^test_pipe_answers_1440\b
+tests/test_pipe_answers_1440.c ^test_pipe_answers_1440\b
+tests/test_pipe_whole_1440.c   ^test_pipe_answers_1440\b
 src/dsound.cpp                 ^test_dsound_pos_1440\b
 src/dsound_ds.cpp              ^test_dsound_pos_1440\b
 src/dsound_fx.cpp              ^test_dsound_pos_1440\b
