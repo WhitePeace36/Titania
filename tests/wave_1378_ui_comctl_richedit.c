@@ -1046,14 +1046,14 @@ static void test_live_teb_peb(void)
     CHECK(r5.left == -3 && r6.left == -8);
     CHECK(r5.right == 103 && r6.right == 108);
 
-    /* 6b. ShowWindow(SW_SHOWDEFAULT) reads & clears STARTF_USESHOWWINDOW in live TEB->Peb->ProcessParameters */
+    /* 6b. ShowWindow(SW_SHOWDEFAULT) neither uses nor clears STARTF_USESHOWWINDOW of a copied PEB (Win11 26100, sweep284 show.changed_in_a_copied_PEB*) */
     *(ULONG *)(fake_pp + pp_winflags_off) = STARTF_USESHOWWINDOW;
     *(ULONG *)(fake_pp + pp_showwin_off) = SW_SHOWMAXIMIZED;
     HWND hw = CreateWindowExW(0, L"STATIC", L"pebwin", WS_OVERLAPPEDWINDOW, 10, 10, 120, 80, NULL, NULL, NULL, NULL);
     CHECK(hw != NULL);
     ShowWindow(hw, SW_SHOWDEFAULT);
-    CHECK((*(ULONG *)(fake_pp + pp_winflags_off) & STARTF_USESHOWWINDOW) == 0);
-    CHECK(IsZoomed(hw));
+    CHECK(*(ULONG *)(fake_pp + pp_winflags_off) == STARTF_USESHOWWINDOW);
+    CHECK(!IsZoomed(hw) && !IsIconic(hw) && IsWindowVisible(hw));
 
     /* Restore original TEB->Peb before cleanup */
     *(uint8_t **)(teb + teb_peb_off) = orig_peb;
