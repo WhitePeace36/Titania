@@ -3102,11 +3102,7 @@ void tt_file::unix_to_ft(const struct timespec *ts, FILETIME *ft)
  * File systems without a birth time (some FUSE, NFS, older exFAT drivers) fall back to min(mtime, ctime). birth may be NULL. */
 /* a statx (or FILETIME) time in time_t: i386 has a 32-bit one, so 1901..2038 (saturated, not wrapped: no time is ever on the
  * wrong side of another) */
-time_t tt_time_sat(int64_t s)
-{
-    if (sizeof(time_t) < 8) return s > 0x7FFFFFFFLL ? (time_t)0x7FFFFFFFLL : s < -0x80000000LL ? (time_t)-0x80000000LL : (time_t)s;
-    return (time_t)s;
-}
+time_t tt_time_sat(int64_t s) { return tt_time_fit(s); }
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth)
 {
     struct statx x;
