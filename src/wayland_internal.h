@@ -122,6 +122,7 @@ struct tt_wl_window {
     /* the title bar (deco_send): `decorated` is the mode wanted, deco_sent the one asked for last */
     bool deco_sent, deco_wait;   /* deco_wait: that one is not answered yet */
     bool deco_answer;            /* the decoration's configure came, the xdg_surface's is next */
+    bool pending_resizing, cfg_resizing;   /* the user resizes the window (state of the coming configure, of the last one) */
     uint32_t deco_sync;          /* the wl_display.sync sent because a wish waits, 0 none */
     int64_t deco_due_ns;         /* the compositor said nothing to it: the wish goes out then (CLOCK_MONOTONIC), 0 none */
     int fixed_w, fixed_h;   /* xdg_toplevel min = max size last sent (0: cleared) */

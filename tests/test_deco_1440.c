@@ -20,9 +20,17 @@ static void pump_for(DWORD ms)
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     }
 }
-static HWND make(void)
+static HWND make_style(DWORD style)
 {
-    return CreateWindowExW(0, L"deco1440", L"deco", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    return CreateWindowExW(0, L"deco1440", L"deco", style | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, GetModuleHandleW(NULL), NULL);
+}
+static HWND make(void) { return make_style(WS_OVERLAPPEDWINDOW); }
+static BOOL size_is(HWND h, int cx, int cy)
+{
+    RECT r;
+    if (GetWindowRect(h, &r) && r.right - r.left == cx && r.bottom - r.top == cy) return TRUE;
+    printf("  window %ldx%ld, wanted %dx%d\n", r.right - r.left, r.bottom - r.top, cx, cy);
+    return FALSE;
 }
 static void caption(HWND h, BOOL on, int cx, int cy)
 {
@@ -41,6 +49,8 @@ static void test_caption(void)
     caption(h, TRUE, 400, 300); caption(h, FALSE, 300, 200); caption(h, TRUE, 350, 250);
     pump_for(200);
     say("DECO WANT 2");
+    /* KWin answers a mode with a size of its own, made of the frame before: the program's counts (KWD-1) */
+    CHECK(size_is(h, 350, 250));
     /* off and on at once without another size: the window is as large as before */
     RECT r;
     caption(h, TRUE, 400, 300);
@@ -77,6 +87,15 @@ static void test_caption(void)
     pump_for(200);
     say("DECO WANT 1");
     DestroyWindow(h);
+    /* the same with a frame the user can resize: the size stays (KWV-1) */
+    for (int on = 0; on < 2; on++) {
+        h = make_style(on ? WS_POPUP | WS_THICKFRAME : WS_OVERLAPPEDWINDOW);
+        SetWindowLongW(h, GWL_STYLE, (on ? WS_OVERLAPPEDWINDOW : WS_POPUP | WS_THICKFRAME) | WS_VISIBLE);
+        pump_for(200);
+        say(on ? "DECO WANT 2" : "DECO WANT 1");
+        CHECK(size_is(h, 400, 300));
+        DestroyWindow(h);
+    }
 }
 static void test_minimize(void)
 {
