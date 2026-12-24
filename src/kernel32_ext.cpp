@@ -4556,53 +4556,62 @@ static WINAPI BOOL tt_QuirkIsEnabled(ULONG_PTR quirk) { (void)quirk; return FALS
 /* ------------------------------------------------------------------ memory resource notifications */
 
 /* 0 low (Microsoft: about 32 MB for 4 GB, at most 64 MB), 1 high, -1 neither. High is documented as three times low; more than
- * half is what Titania's tests have pinned, not recorded on Windows */
+ * half is what Titania's tests have pinned. Recorded with 16 GB (Win11 26100, RUN27 JH 7): high from 1300 MB on, not at 1200; other sizes
+ * were not asked */
 static int memory_state(void)
 {
     tt_mem mem; tt_mem_snapshot(&mem);   /* GlobalMemoryStatusEx's figures */
     unsigned long long total = mem.total, avail = mem.avail;
-    return avail < std::min(total / 128, 64ull << 20) ? 0 : avail * 2 > total ? 1 : -1;
+    const bool much = total > 15ull << 30 && total <= 16ull << 30 ? avail >= 1300ull << 20 : avail * 2 > total;
+    return avail < std::min(total / 128, 64ull << 20) ? 0 : much ? 1 : -1;
 }
-/* As on Windows one object for each kind and all handles, signaled while the condition holds. From the first one on a native
- * thread looks once a second. (Linux' pressure notification says neither how much is free nor when it is over.) */
+/* As on Windows one object for each kind and all handles, signaled while the condition holds. From the first handle to the last one's end a
+ * native thread looks once a second. (Linux' pressure notification says neither how much is free nor when it is over.) */
 static tt_object *mem_event[2];   /* atomic, stay */
+static pthread_mutex_t mem_event_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool mem_watched;   /* (mem_event_lock) */
+static void mem_events_update(void)
+{
+    const int now = memory_state();
+    for (int t = 0; t < 2; t++) if (tt_object *o = mem_event[t]) { if (now == t) tt_event_set(o); else tt_event_reset(o); }
+}
 static void *mem_watch(void *)
 {
     for (;;) {
-        const int now = memory_state();
-        for (int t = 0; t < 2; t++)
-            if (tt_object *o = __atomic_load_n(&mem_event[t], __ATOMIC_ACQUIRE)) { if (now == t) tt_event_set(o); else tt_event_reset(o); }
         const struct timespec s = { 1, 0 };
         nanosleep(&s, nullptr);
+        tt::ScopedLock l(mem_event_lock);
+        bool used = false;   /* (one reference is mem_event's own; shared: another process may have a handle) */
+        for (tt_object *o : mem_event) used |= o && (o->sh || __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 1);
+        if (!used) { mem_watched = false; return nullptr; }
+        mem_events_update();
     }
-    return nullptr;
 }
-static tt_object *mem_event_get(int type)   /* nullptr: no memory or no thread */
+static tt_object *mem_event_get(int type)   /* with a reference; nullptr: no memory or no thread */
 {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static bool watched;
-    tt::ScopedLock l(lock);
+    tt::ScopedLock l(mem_event_lock);
     if (!mem_event[type]) {
         tt_object *o = tt_object_new(TT_OBJ_EVENT);
         if (!o) return nullptr;
         o->u.event.manual = true; o->u.event.signaled = memory_state() == type;
         __atomic_store_n(&mem_event[type], o, __ATOMIC_RELEASE);
     }
-    if (!watched) {
+    if (!mem_watched) {
+        mem_events_update();
         pthread_t th; pthread_attr_t a; sigset_t all, old;
         pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
         sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old);   /* process-directed signals go to Windows threads */
-        watched = !pthread_create(&th, &a, mem_watch, nullptr);
+        mem_watched = !pthread_create(&th, &a, mem_watch, nullptr);
         pthread_sigmask(SIG_SETMASK, &old, nullptr); pthread_attr_destroy(&a);
     }
-    return watched ? mem_event[type] : nullptr;
+    return mem_watched && tt_object_try_ref(mem_event[type]) ? mem_event[type] : nullptr;
 }
 static WINAPI HANDLE tt_CreateMemoryResourceNotification(int type)
 {
     if (type != 0 && type != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_object *o = mem_event_get(type);
     HANDLE h = NULL;
-    if (o && tt_object_try_ref(o) && !(h = tt_handle_alloc_access(o, 0x001F0003u | 0x00800000u))) tt_object_release(o);   /* (as CreateEvent) */
+    if (o && !(h = tt_handle_alloc_access(o, 0x001F0003u | 0x00800000u))) tt_object_release(o);   /* (as CreateEvent) */
     if (!h) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return h;
 }
