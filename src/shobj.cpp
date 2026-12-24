@@ -24,6 +24,7 @@
 #include "security_internal.h"
 #include "util/sa_copy.h"
 #include "util/flock_ns.h"
+#include "util/named_object.h"
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sd_tail.h"
@@ -702,7 +703,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     if (hooks && !create && !strncmp(name, "TitaniaDieLocked", 16)) o->sh->die_ms = atoi(name + 16) + 1;
     if (fresh && built_sd && !init_sd.empty()) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     o->name = strdup(name);
-    tt_named_register(o);
+    if (!(o = tt_named_publish(o))) *err = ERROR_INVALID_HANDLE;   /* the name belongs to another kind of object */
     return o;
 }
 

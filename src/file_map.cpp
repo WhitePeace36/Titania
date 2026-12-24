@@ -1,6 +1,7 @@
 /* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
 #include "file_internal.h"
 #include "module_lookup.h"
+#include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
@@ -447,7 +448,7 @@ static HANDLE alloc_handle_sa_access(tt_object *o, const void *sa, DWORD access)
     return h;
 }
 static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known = nullptr, tt_share **early = nullptr);   /* known: the stat of fd; early: its mark, taken over */
-/* the caller's handle is counted (util/named_object.h) */
+/* the caller's handle is counted (util/named_object.h); NULL: the last error is set */
 static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, const void *sa = nullptr, bool track_file = false)
 {
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
@@ -456,12 +457,14 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
         if (s.hold >= 0) { tt_named_section_unhold(s.hold, s.slot, name); close(s.hold); }
         else if (name) tt_named_section_release(s.fd, name);
         close(s.fd); free(name);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
     o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = prot;
     if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
     if (track_file || s.hold >= 0 || (prot & 0x1000000u)) file_map_track(o, s.fd, prot);
-    o->name = name; tt_named_register(o);
+    o->name = name;
+    if (!(o = tt_named_publish(o))) tt_set_last_error(ERROR_INVALID_HANDLE);   /* the name belongs to another kind of object */
     return o;
 }
 /* Active file-backed section objects: enforces Win11 CreateFile share/truncate/delete rules while a
@@ -614,7 +617,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     tt_named_sec s; DWORD err = 0;
     if (!tt_named_section_open(nm, file_fd, size, prot, !refused, &s, &err, sa)) { free(pn); tt_set_last_error(refused && err == ERROR_FILE_NOT_FOUND ? refused : err); return NULL; }
     tt_object *o = section_object(s, s.existed ? s.prot : prot, pn ? pn : strdup(nm), sa, file_fd >= 0);
-    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!o) return NULL;
     DWORD eff = (from_cfm && s.existed) ? prot_to_section_access(o->u.mapping.prot) : (access | (raw_access & 0x01000000u));
     if (s.existed) {
         if (tt_nt_create_no_openif) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
@@ -668,9 +671,8 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         /* an image section needs a PE file: its size is the image's, whatever the caller asked; without a file
          * there is no image (ERROR_BAD_EXE_FORMAT, bug: ERROR_INVALID_PARAMETER) */
         if (file == INVALID_HANDLE_VALUE) { tt_set_last_error(!hi && !lo ? ERROR_INVALID_PARAMETER /* no size, checked first */ : 193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
-        tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+        DWORD facc; tt::Ref f = tt_ref_rights(file, TT_OBJ_FILE, &facc);
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        DWORD facc = tt_handle_access(file);
         if (!facc) facc = f->u.file.access;
         DWORD ipage = prot & 0xFFu;
         DWORD need = 0x01u; /* FILE_READ_DATA */
@@ -735,7 +737,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
                 : ftruncate(fd, (off_t)size) == 0);
         if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (fd >= 0) close(fd); free(pn); return NULL; }
     } else {
-        tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+        DWORD a; tt::Ref f = tt_ref_rights(file, TT_OBJ_FILE, &a);
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); free(pn); return NULL; }
         /* no host file behind the handle (a disk or volume device, diskdev.cpp: opened without data access): as a
          * section on a handle without FILE_READ_DATA (bug, review 136 L2: dup(-1), a mapping whose views failed) */
@@ -743,7 +745,6 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         /* the protection needs the handle's rights: read for all, write for the read-write ones, execute for the
          * executable ones (bug: a read-only handle made a PAGE_READWRITE section whose views then failed) */
         {
-            DWORD a = tt_handle_access(file);
             if (!a) a = f->u.file.access;
             DWORD page = prot & 0xFF, need = 0x1 /* FILE_READ_DATA */;
             if (page == 0x04 || page == 0x40) need |= 0x2 /* FILE_WRITE_DATA */;
@@ -815,7 +816,7 @@ static HANDLE open_section_u8(DWORD raw_access, bool inherit, LPCSTR name)
         tt_named_sec s;
         if (!tt_named_section_open(nm, -1, 0, 0, false, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
         o = section_object(s, s.prot, pn ? pn : strdup(name), nullptr, s.hold >= 0);
-        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        if (!o) return NULL;
     }
     if (!raw_access) { tt_object_handle_unpin(o); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
@@ -1010,10 +1011,9 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
 extern uintptr_t tt_vm_place_top(void);   /* kernel32_vm.cpp: no view above it, not even at an address */
 static void *map_view_of_file_ex(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr, const void *ra)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
+    DWORD granted; tt::Ref o = tt_ref_rights(h, TT_OBJ_MAPPING, &granted);   /* a handle opened/duplicated with tracked rights maps only what it may */
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     uint64_t off = ((uint64_t)hi << 32) | lo;
-    DWORD granted = tt_handle_access(h);   /* a handle opened/duplicated with tracked rights maps only what it may */
     if (granted) {
         /* Derive required section rights from the effective view protection (Win11: FILE_MAP_EXECUTE alone or
          * with SECTION_MAP_EXECUTE|FILE_MAP_COPY maps as PAGE_NOACCESS and does NOT require SECTION_MAP_EXECUTE). */

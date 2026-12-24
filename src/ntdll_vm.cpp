@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/handle_rights.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "util/sa_copy.h"
@@ -676,7 +677,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
     if (is_pseudo_handle(sec, true)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref o = tt::handle(sec, 0);
+    DWORD granted; tt::Ref o = tt_ref_rights(sec, 0, &granted);
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
     pid_t pid = 0;
@@ -710,10 +711,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     /* an image view gets each section's own protection whatever the caller asks (the loader maps PAGE_EXECUTE
      * image sections with PAGE_READWRITE views): no check of the view's protection against the section's */
     if (NTSTATUS st = view_prot_need(prot, &need)) return st;
-    {
-        DWORD granted = tt_handle_access(sec);
-        if (granted && (granted & need) != need) return ST_ACCESS_DENIED;
-    }
+    if (granted && (granted & need) != need) return ST_ACCESS_DENIED;
     if (!(o->u.mapping.prot & SEC_IMAGE)) {
         if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
     } else {
@@ -905,10 +903,9 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (attrs & SEC_IMAGE) {   /* an image section of a PE file: kernel32's CreateFileMapping(SEC_IMAGE) (file_map.cpp) */
         if (!file) return finish(ST_INVALID_FILE_FOR_SECTION);
         if (is_pseudo_handle(file, true)) return finish(ST_OBJECT_TYPE_MISMATCH);
-        tt::Ref f = tt::handle(file, 0);
+        DWORD facc; tt::Ref f = tt_ref_rights(file, 0, &facc);
         if (!f) return finish(ST_INVALID_HANDLE);
         if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return finish(ST_OBJECT_TYPE_MISMATCH);
-        DWORD facc = tt_handle_access(file);
         if (!facc) facc = f->u.file.access;
         bool no_exec = (attrs & 0x10000000u /* SEC_IMAGE_NO_EXECUTE */) != 0;
         DWORD want_facc = 0x01u /* FILE_READ_DATA */;
@@ -1035,10 +1032,9 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
     if (!tt_probe_read_i64(new_size ? &new_size->QuadPart : NULL, &req_sz, &pst)) return pst;
     if (!tt_probe_write_range(new_size, sizeof(LARGE_INTEGER), &pst)) return pst;
     if (is_pseudo_handle(sec, true)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref o = tt::handle(sec, 0);
+    DWORD acc; tt::Ref o = tt_ref_rights(sec, 0, &acc);
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD acc = tt_handle_access(sec);
     if (acc && !(acc & 0x0010u /* SECTION_EXTEND_SIZE */)) return ST_ACCESS_DENIED;
     if ((o->u.mapping.prot & SEC_IMAGE) || !(o->u.mapping.prot & SEC_FILE)) return ST_SECTION_NOT_EXTENDED;
     DWORD sp = o->u.mapping.prot & 0xFFu;
@@ -2118,11 +2114,10 @@ tt_object *get_system_partition()
 NTSTATUS part_ref(HANDLE h, DWORD want_right, tt::Ref &out_ref, mem_partition_obj **mp_out)
 {
     if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
+    DWORD acc; tt::Ref r = tt_ref_rights(h, 0, &acc);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != PART_OBJ_KIND || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
-    DWORD acc = tt_handle_access(h);
     if (acc && want_right && !(acc & want_right)) return ST_ACCESS_DENIED;
     *mp_out = (mem_partition_obj *)r->u.custom.data;
     out_ref = std::move(r);
@@ -2845,10 +2840,9 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
         is_self = true;
     } else {
         if (is_pseudo_handle(process, true)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref pr = tt::handle(process, 0);
+        DWORD acc; tt::Ref pr = tt_ref_rights(process, 0, &acc);
         if (!pr) return ST_INVALID_HANDLE;
         if (pr->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-        DWORD acc = tt_handle_access(process);
         if (acc && ((acc & 0x0410u) != 0x0410u)) return ST_ACCESS_DENIED;
         is_self = pr->u.process.pid == 0 || tt_process_is_self(pr.get());
     }

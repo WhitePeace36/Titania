@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "console_session.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "util/host_move.h"
 #include "util/wow64_mirror.h"
 #include "util/sig_entry.h"
@@ -557,9 +558,10 @@ static WINAPI ULONG tt_DbgPrompt(const char *prompt, char *response, ULONG max)
 namespace {
 constexpr DWORD ERROR_ACCESS_DENIED_ = 5, ERROR_NOT_ENOUGH_MEMORY_ = 8;
 /* a data file's handle (not a pipe, socket or device) */
-tt::Ref data_file(HANDLE h)
+tt::Ref data_file(HANDLE h, DWORD *rights = nullptr)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    DWORD granted; tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &granted);
+    if (rights) *rights = granted;
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm) return tt::Ref();
     return o;
 }
@@ -752,9 +754,8 @@ void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size
 }
 static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
 {
-    tt::Ref o = data_file(h);
+    DWORD a; tt::Ref o = data_file(h, &a);
     if (!o || o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
-    DWORD a = tt_handle_access(h);
     if (!a) a = o->u.file.access;
     if (a && !(a & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE; }
     if (!tt_privilege_enabled(28 /* SeManageVolumePrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }

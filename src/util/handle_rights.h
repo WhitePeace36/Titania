@@ -16,6 +16,12 @@ static inline NTSTATUS tt_nt_ref_rights(HANDLE h, int want_type, tt::Ref &out, D
     if (want_type && out->type != want_type) { out = tt::Ref(); return (NTSTATUS)0xC0000024; }
     return 0;
 }
+/* as tt::handle; *rights as above */
+static inline tt::Ref tt_ref_rights(HANDLE h, int type, DWORD *rights)
+{
+    *rights = 0;
+    return tt::Ref(tt_handle_get_ms(h, type, rights));
+}
 /* rights 0: unrestricted */
 static inline bool tt_rights_all(DWORD rights, DWORD want) { return !rights || (rights & want) == want; }
 static inline bool tt_rights_any(DWORD rights, DWORD any_of) { return !rights || (rights & any_of); }

@@ -2,6 +2,7 @@
 #include "kernel32_internal.h"
 #include "frame_trace.h"
 #include "seh_diag.h"
+#include "util/handle_rights.h"
 #include "util/pe_view.h"
 #include "util/endian.h"
 #include "util/random.h"
@@ -4404,10 +4405,9 @@ static NTSTATUS vm_target_nt_impl(HANDLE p, DWORD need, bool any_right, pid_t *p
     if (p == (HANDLE)(LONG_PTR)-1) return 0;
     LONG_PTR v = (LONG_PTR)p;
     if (v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref o = tt::handle(p, 0);
+    DWORD granted; tt::Ref o = tt_ref_rights(p, 0, &granted);
     if (!o) return (NTSTATUS)0xC0000008;                                       /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;               /* STATUS_OBJECT_TYPE_MISMATCH */
-    DWORD granted = tt_handle_access(p);
     if (granted && (any_right ? !(granted & need) : ((granted & need) != need))) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
     if (tt_process_is_self(o.get())) return 0;
     if (o->u.process.host) return (NTSTATUS)0xC0000022;                      /* STATUS_ACCESS_DENIED */

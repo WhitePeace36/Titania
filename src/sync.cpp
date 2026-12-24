@@ -20,6 +20,7 @@
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_undo.h"
+#include "util/handle_rights.h"
 #include "util/named_object.h"
 #include <stddef.h>
 #include <sys/stat.h>
@@ -1337,7 +1338,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
             return true;
         }
-        o = tt_handle_get(src, 0);
+        o = tt_handle_get_ms(src, 0, &granted);
         if (!o) {
             if ((uintptr_t)src - 0x4E00u < 64u) {
                 bool has_teb = tt_thread_has_teb();
@@ -1358,7 +1359,6 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             src_hold = tt::Ref(o);
         }
-        granted = tt_handle_access(src);
         src_flags = is_pseudo ? 0 : (uint8_t)(tt_handle_flags(src) & 3);
     } else if (!tpid) {   /* only close it, over there */
         if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) {
@@ -1706,19 +1706,6 @@ static WINAPI BOOL tt_TitaniaTestNamedGap(volatile LONG *gap)   /* NULL turns it
     return TRUE;
 }
 
-void tt_named_register(tt_object *o)
-{
-    if (!o) return;
-    o->handles = 1;   /* the caller's, before anybody can find the name (util/named_object.h) */
-    if (!o->name) return;
-    NamedGap gap;   /* (after the unlock) */
-    tt::ScopedWrLock l(named_lock);
-    auto [it, added] = named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
-    if (added && is_steam_overlay_event(o)) {
-        __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
-        overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
-    }
-}
 static void named_unregister(tt_object *o)
 {
     tt::ScopedWrLock l(named_lock);
@@ -1801,6 +1788,16 @@ tt_object *tt_named_insert(tt_object *o)
         overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
     }
     return NULL;
+}
+tt_object *tt_named_publish(tt_object *o)
+{
+    if (!o->name) { o->handles = 1; return o; }   /* (no memory for the name: nobody finds it) */
+    tt_object *ex = tt_named_insert(o);
+    if (!ex) return o;
+    const bool same = ex->type == o->type;
+    tt_object_release(o);
+    if (!same) { tt_object_handle_unpin(ex); return NULL; }
+    return ex;
 }
 
 /* Small helpers are always inlined: an outlined part of a SysV helper (GCC's partial inlining)

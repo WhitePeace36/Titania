@@ -9,6 +9,7 @@
  * min/max/pending/waiting/total worker counts, pause/shutdown state, and access rights.
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "util/io_threads.h"
 #include "util/win_id.h"
@@ -163,11 +164,10 @@ void wf_destroy(void *p)
 NTSTATUS wf_ref(HANDLE h, DWORD want_right, tt::Ref &out_ref, worker_factory_obj **wf_out)
 {
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
+    DWORD acc; tt::Ref r = tt_ref_rights(h, 0, &acc);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != WF_OBJ_KIND || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
-    DWORD acc = tt_handle_access(h);
     if (acc && want_right && !(acc & want_right)) return ST_ACCESS_DENIED;
     *wf_out = (worker_factory_obj *)r->u.custom.data;
     out_ref = std::move(r);
@@ -190,10 +190,9 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
 
     /* Validate CompletionPortHandle (must be TT_OBJ_IOCP with IO_COMPLETION_MODIFY_STATE). */
     if (is_pseudo_handle(iocp_handle)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref iocp_ref = tt::handle(iocp_handle, 0);
+    DWORD iocp_acc; tt::Ref iocp_ref = tt_ref_rights(iocp_handle, 0, &iocp_acc);
     if (!iocp_ref) return ST_INVALID_HANDLE;
     if (iocp_ref->type != TT_OBJ_IOCP) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD iocp_acc = tt_handle_access(iocp_handle);
     if (iocp_acc && !(iocp_acc & 0x2u /* IO_COMPLETION_MODIFY_STATE */)) return ST_ACCESS_DENIED;
 
     /* Validate WorkerProcessHandle (-1 or TT_OBJ_PROCESS with PROCESS_CREATE_THREAD). */

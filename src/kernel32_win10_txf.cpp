@@ -21,6 +21,7 @@
  *   SetProcessUserModeExceptionPolicy, SetTimerQueueTimer, _DebugOut, _DebugPrintf, dprintf
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/guest_probe.h"
 #include "util/win_id.h"
 #include "codepage.h"
@@ -120,13 +121,12 @@ static bool resolve_thread_tid(HANDLE h, DWORD req_access, DWORD *tid_out, DWORD
         *err_out = ERR_INVALID_HANDLE;
         return false;
     }
-    tt::Ref o = tt::handle(h, 0);
+    DWORD granted; tt::Ref o = tt_ref_rights(h, 0, &granted);
     if (!o || o->type != TT_OBJ_THREAD) {
         *err_out = ERR_INVALID_HANDLE;
         return false;
     }
     if (req_access) {
-        DWORD granted = tt_handle_access(h);
         if (granted && !(granted & req_access)) {
             *err_out = ERR_ACCESS_DENIED;
             return false;
@@ -668,13 +668,14 @@ static pthread_mutex_t g_file_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<FileInodeKey, BandwidthReservation, FileInodeHash> g_bw_res;
 static std::unordered_map<FileInodeKey, std::u16string, FileInodeHash> g_short_names;
 
-static bool file_handle_inode(HANDLE h, FileInodeKey *key_out, DWORD *err_out)
+static bool file_handle_inode(HANDLE h, FileInodeKey *key_out, DWORD *err_out, DWORD *rights = nullptr)
 {
     if (!h || h == INVALID_HANDLE_VALUE || is_pseudo_handle(h)) {
         *err_out = ERR_INVALID_HANDLE;
         return false;
     }
-    tt::Ref f = tt::handle(h, 0);
+    DWORD granted; tt::Ref f = tt_ref_rights(h, 0, &granted);
+    if (rights) *rights = granted;
     if (!f || f->type != TT_OBJ_FILE || f->u.file.fd < 0) {
         *err_out = ERR_INVALID_HANDLE;
         return false;
@@ -801,12 +802,11 @@ static bool is_valid_8dot3_short_name(const std::u16string &s)
 static BOOL set_file_short_name_impl(HANDLE file, const std::u16string &sn)
 {
     FileInodeKey key{};
-    DWORD err = 0;
-    if (!file_handle_inode(file, &key, &err)) {
+    DWORD err = 0, granted;
+    if (!file_handle_inode(file, &key, &err, &granted)) {
         tt_set_last_error(err);
         return FALSE;
     }
-    DWORD granted = tt_handle_access(file);
     if (granted && !(granted & (0x00010000u /* DELETE */ | 0x10000000u /* GENERIC_ALL */))) {
         tt_set_last_error(ERR_ACCESS_DENIED);
         return FALSE;
@@ -1027,14 +1027,13 @@ static WINAPI HANDLE tt_OpenDataFile(HANDLE file, DWORD unused)
         tt_set_last_error(ERR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
     }
-    tt::Ref f = tt::handle(file, 0);
+    DWORD granted; tt::Ref f = tt_ref_rights(file, 0, &granted);
     if (!f || f->type != TT_OBJ_FILE) {
         tt_set_last_error(ERR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
     }
     /* Allocate a new handle table entry directly on the file object (no host stack pointer
      * passed to DuplicateHandle's tt_probe_write_range). */
-    DWORD granted = tt_handle_access(file);
     __atomic_add_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE dup = tt_handle_alloc_access(f.get(), granted);
     if (!dup) {
@@ -1452,10 +1451,10 @@ struct JobIoRateInfo {
 };
 static_assert(sizeof(JobIoRateInfo) == 40, "JOBOBJECT_IO_RATE_CONTROL_INFORMATION ABI size");
 
-static tt::Ref lookup_job_handle_w705(HANDLE hJob)
+static tt::Ref lookup_job_handle_w705(HANDLE hJob, DWORD *rights)
 {
     if (!hJob || tt_is_pseudo_handle(hJob)) return tt::Ref{};
-    tt::Ref r = tt::handle(hJob, TT_OBJ_CUSTOM);
+    tt::Ref r = tt_ref_rights(hJob, TT_OBJ_CUSTOM, rights);
     if (!r || r->u.custom.kind != 'J' || !r->u.custom.data) return tt::Ref{};
     return r;
 }
@@ -1466,12 +1465,13 @@ static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const v
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    tt::Ref job = lookup_job_handle_w705(hJob);
+    DWORD rights;
+    tt::Ref job = lookup_job_handle_w705(hJob, &rights);
     if (!job) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    if (DWORD a = tt_handle_access(hJob); a && !(a & 0x0002u /* JOB_OBJECT_SET_ATTRIBUTES */)) {
+    if (!tt_rights_any(rights, 0x0002u /* JOB_OBJECT_SET_ATTRIBUTES */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return 0;
     }
@@ -1494,8 +1494,9 @@ static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const
     if (!infoBlockCount || !tt_mem_writable(infoBlockCount, sizeof(*infoBlockCount))) return none(ERROR_INVALID_PARAMETER);
     if (std::u16string tmp; volumeName && !pvc_read_wstr(volumeName, tmp)) return none(ERROR_INVALID_PARAMETER);
     if (!hJob) return none(0);
-    if (!lookup_job_handle_w705(hJob)) return none(ERROR_INVALID_HANDLE);
-    if (DWORD a = tt_handle_access(hJob); a && !(a & 0x0004u /* JOB_OBJECT_QUERY */)) return none(ERROR_ACCESS_DENIED);
+    DWORD rights;
+    if (!lookup_job_handle_w705(hJob, &rights)) return none(ERROR_INVALID_HANDLE);
+    if (!tt_rights_any(rights, 0x0004u /* JOB_OBJECT_QUERY */)) return none(ERROR_ACCESS_DENIED);
     tt_set_last_error(ERROR_BAD_LENGTH);
     return 0;
 }

@@ -20,6 +20,7 @@
  *       NtPrivilegedServiceAuditAlarm
  */
 #include "security_internal.h"
+#include "util/handle_rights.h"
 #include <memory>
 #include <unordered_map>
 
@@ -148,11 +149,10 @@ bool is_any_pseudo_handle(HANDLE h)
 NTSTATUS_S signing_file_check(HANDLE h)
 {
     if (is_any_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
+    DWORD a; tt::Ref f = tt_ref_rights(h, 0, &a);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0 || f->u.file.pipe || f->u.file.sock)
         return ST_OBJECT_TYPE_MISMATCH;
-    DWORD a = tt_handle_access(h);
     if (a && !(a & (0x1u /* FILE_READ_DATA */ | 0x20u /* FILE_EXECUTE */)))
         return ST_ACCESS_DENIED;
     return ST_OK;
@@ -373,10 +373,9 @@ static WINAPI NTSTATUS_S tt_NtImpersonateThread(HANDLE server_thread_h, HANDLE c
             return *t_out ? ST_OK : ST_INVALID_HANDLE;
         }
         if (v == -1 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref r = tt::handle(h, 0);
+        DWORD acc; tt::Ref r = tt_ref_rights(h, 0, &acc);
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
-        DWORD acc = tt_handle_access(h);
         if (acc && !(acc & want_right)) return ST_ACCESS_DENIED;
         *t_out = r->u.thread.t;
         ref_out = std::move(r);
