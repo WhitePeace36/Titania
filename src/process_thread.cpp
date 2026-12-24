@@ -1130,7 +1130,7 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     shutdown_code = code;
     shutdown_in_detach = detach;
     struct sigaction sa; memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = tt_sig_entry<shutdown_watchdog>;
+    sa.sa_sigaction = tt_sig_entry<shutdown_watchdog, true>;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGALRM, &sa, NULL);

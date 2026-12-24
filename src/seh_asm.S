@@ -1013,6 +1013,61 @@ tt_jump_kued:
     .globl tt_jump_kued_end
 tt_jump_kued_end:
 
+/* SIGTRAP from the kernel (seh.cpp tt_trap_handler, util/sig_entry.h tt_sig_top): notes its ucontext first, for the signals that come into
+ * the handler. Up to tt_trap_noted %rdx is that ucontext (tt_sig_wait). */
+    .globl tt_trap_entry, tt_trap_noted
+    .type tt_trap_entry, @function
+tt_trap_entry:
+    .cfi_startproc
+    movq 16(%rdx), %rax                /* uc_stack.ss_sp */
+    movq 32(%rdx), %r8                 /* ss_size: tt_sig_top_of */
+    cmpq $0xffc0, %r8
+    jne tt_trap_noted
+    movabsq $0x6B63615453676953, %r9
+    cmpq %r9, 8(%rax,%r8)
+    jne tt_trap_noted
+    movq 56(%rax,%r8), %rcx            /* the one this one interrupted, for the end */
+    movq %rdx, 56(%rax,%r8)
+tt_trap_noted:
+    jmp tt_trap_handler
+    .cfi_endproc
+/* void tt_trap_go(ucontext_t *uc, tt_sig_top *top): out of SIGTRAP's handler to tt_trap_target with uc's registers, as rt_sigreturn does it.
+ * Returns when a signal waits (uc_link). A signal in here goes to rt_sigreturn instead (tt_sig_wait), with uc in %rdi, from tt_trap_go_sp on in
+ * %rsp: until the last instruction nothing at uc or above may be below the stack pointer. */
+    .globl tt_trap_go, tt_trap_go_sp, tt_trap_go_end
+    .type tt_trap_go, @function
+tt_trap_go:
+    cmpq $0, 8(%rdi)
+    jne 1f
+    movq $0, 56(%rsi)
+    movq 224(%rdi), %rcx               /* fpregs, all the parts the kernel saved: _fpx_sw_bytes.xfeatures */
+    movl 472(%rcx), %eax
+    movl 476(%rcx), %edx
+    xrstor64 (%rcx)
+    pushq 176(%rdi)
+    popfq
+    movq 40(%rdi), %r8
+    movq 48(%rdi), %r9
+    movq 56(%rdi), %r10
+    movq 64(%rdi), %r11
+    movq 72(%rdi), %r12
+    movq 80(%rdi), %r13
+    movq 88(%rdi), %r14
+    movq 96(%rdi), %r15
+    movq 112(%rdi), %rsi
+    movq 120(%rdi), %rbp
+    movq 128(%rdi), %rbx
+    movq 136(%rdi), %rdx
+    movq 144(%rdi), %rax
+    movq 152(%rdi), %rcx
+    movq %rdi, %rsp
+tt_trap_go_sp:
+    movq 104(%rsp), %rdi
+    movq 160(%rsp), %rsp
+tt_trap_go_end:
+    jmpq *%fs:tt_trap_target@tpoff
+1:  ret
+
 /* Off-signal trampoline for __fastfail (int 0x29) when a debugger is attached: %rsp = &ff.ctx. */
     .globl tt_fastfail_trampoline
     .type tt_fastfail_trampoline, @function

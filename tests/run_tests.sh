@@ -4314,11 +4314,33 @@ run "test_p7f_san_fixes_1440 (Phase 7.2 Sanitizer Sweep: SWAR strlen/strnlen ASa
 run "test_apiset_local_ucrt_1440 (FragPunk API-set/KnownDLL system32 resolution vs app-local ucrtbase/psapi & dual-loaded GetModuleHandle)" "TEST_APISET_LOCAL_UCRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_apiset_local_ucrt_1440.exe
 run "test_arc_ulw_paint_1440 (Arc Raiders splash ULW/unredirected WS_EX_LAYERED paint suppression & Win11 explicit-invalidation parity)" "TEST_ARC_ULW_PAINT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_arc_ulw_paint_1440.exe
 run "test_veh_fastpath_1440 (Wave 1440: Aion 2 SEH/VEH lock-free RCU snapshot, FSGSBASE, modtab cache, NtContinue & debug-log fastpath)" "TEST_VEH_FASTPATH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_veh_fastpath_1440.exe
+run "test_int3_way_1440 regs (AI1-1: all registers, flags, vector and floating-point state in the CONTEXT, in the handler and behind an int3; the protection keys)" "INT3 WAY regs OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe regs
 run "test_int3_way_1440 stops (AI1-1, INT3-1: SuspendThread, GetThreadContext, SetThreadContext and TerminateThread against a thread that raises int3 all the time; never shown at its start address)" "INT3 WAY stops OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe stops
 run "test_int3_way_1440 dispatch (INT3-1: the same with 60 more handlers: the dispatcher or the way back is shown with the registers of the CONTEXT, and SetThreadContext sends the thread elsewhere)" "INT3 WAY dispatch OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe dispatch
 run "test_int3_way_1440 flags (SDU-1: a trap flag set at the entry of the dispatcher leaves the flags it runs with alone)" "INT3 WAY flags OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe flags
 run "test_int3_way_1440 raise (SDT-3: a thread that raises exceptions all the time is never shown at its start address, and SetThreadContext sends it elsewhere)" "INT3 WAY raise OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe raise
 run "test_int3_way_1440 calls (SDT-1: the same for a thread that calls GetProcessHeap all the time)" "INT3 WAY calls OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe calls
+if [ "$B" = build ]; then
+run "test_int3_way_1440 apcs (AI1-1: 1500 special APCs into such a thread)" "INT3 WAY apcs OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe apcs
+run "test_int3_way_1440 hang (IWR-2: the runtime faults in its handler of an int3 and the report of that hangs: the watchdogs signal to that thread ends the process)" "INT3 WAY HANG ENDED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 sh -c '
+    ulimit -c 0
+    out=$(timeout -s KILL 3 ../titania test_int3_way_1440.exe hang 2>&1); rc=$?
+    echo "$out" | tail -3; echo "exit code $rc"
+    case $out in *"host crash backtrace timed out, aborting"*) [ $rc -eq 139 ] && echo "INT3 WAY HANG ENDED";; esac'
+run "test_int3_way_1440 count (AI1-1: 1000 int3 make no system call for the signal mask or the way back, on x64)" "INT3 WAY COUNTED" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null || { echo "SKIP: no strace"; exit 0; }
+    t=$(mktemp) || exit 1; trap "rm -f $t" EXIT
+    ../titania test_int3_way_1440.exe count 0 >/dev/null 2>&1   # makes the prefix and starts the services, which strace would wait for
+    count() { strace -f --seccomp-bpf -qq -e trace=rt_sigreturn,rt_sigprocmask -e signal=none -o "$t" ../titania test_int3_way_1440.exe count $1 2>&1 | grep -q "INT3 WAY count OK" && grep -c "rt_sig.*(" "$t"; }
+    none=$(count 0) && many=$(count 1000) || exit 1
+    echo "rt_sigreturn and rt_sigprocmask: $none calls without an int3, $many with 1000"
+    [ "$many" -gt 0 ] && [ $((many - none)) -lt 10 ] && echo "INT3 WAY COUNTED"'
+run "test_int3_way_1440 signals (AI1-1: a signal at each instruction of the way into the handler and out of it; the registers stay)" "INT3 WAY SIGNALS OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    command -v nm >/dev/null && command -v objdump >/dev/null || { echo "SKIP: no binutils"; exit 0; }
+    exec timeout -k 1 5 python3 -I ../../tests/int3_way_signals.py ../titania test_int3_way_1440.exe regs'
+fi
+run "test_int3_way_1440 nested (AI1-1: an int3 in the handler, three deep; a data breakpoint on the memory of the CONTEXT)" "INT3 WAY nested OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe nested
+run "test_int3_way_1440 overflow (AI1-1: int3 down to the end of a stack: the overflow is one)" "INT3 WAY overflow OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_int3_way_1440.exe overflow
 run "test_wwm_layered_clickthrough_1440 (WWM DuiShadowWnd WS_EX_LAYERED|WS_EX_TRANSPARENT & LWA_ALPHA==0 click-through parity)" "TEST_WWM_LAYERED_CLICKTHROUGH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_wwm_layered_clickthrough_1440.exe
 run "test_ww_dup_access_1440 (Wuthering Waves / Chromium WebView2 ObDuplicateObject ValidAccessMask masking, cross-process restricted-token dup & reserved-bit/widening parity)" "TEST_WW_DUP_ACCESS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_dup_access_1440.exe
 run "test_perf_storm_seh_vm_1440 (Wave 1440: Performance Storm Benchmark Suite 1 — SEH/VEH & Virtual Memory 1T/8T)" "TEST_PERF_STORM_SEH_VM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_seh_vm_1440.exe

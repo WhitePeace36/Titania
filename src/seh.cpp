@@ -4752,6 +4752,69 @@ static inline unsigned long read_gs_base(void)
     return gs;
 }
 
+/* SIGTRAP's handler lets every signal in (tt_seh_init); tt_sig_entry's ask here first and wait as if they were blocked. Nothing reads the
+ * thread data: they may be the program's still. */
+extern "C" {
+extern char tt_trap_noted[], tt_trap_go_sp[], tt_trap_go_end[];   /* seh_asm.S */
+void tt_trap_entry(int sig, siginfo_t *si, void *ucv);
+void tt_trap_go(ucontext_t *uc, tt_sig_top *top);
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_trap_target;
+}
+static_assert(offsetof(tt_sig_top, trap) == 56 && TT_SIG_STACK_SIZE == 0xffc0 && TT_SIG_TOP_MARK == 0x6B63615453676953ull && offsetof(ucontext_t, uc_link) == 8 &&
+              offsetof(ucontext_t, uc_stack) == 16 && offsetof(ucontext_t, uc_mcontext) == 40 && offsetof(ucontext_t, uc_mcontext.fpregs) == 224, "in tt_trap_entry, tt_trap_go");
+static uint64_t fault_mask;   /* the signals that wait while a fault is handled */
+/* From here on signals are blocked in SIGTRAP's handler as in the others, and it ends with rt_sigreturn (uc_link, 0 from the kernel, says so) */
+[[gnu::no_stack_protector]] static void trap_block(void *ucv)
+{
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &fault_mask, NULL, sizeof fault_mask);
+    ((ucontext_t *)ucv)->uc_link = (ucontext_t *)ucv;
+    if (tt_sig_top *top = tt_sig_top_of(ucv)) top->trap = 0;
+}
+[[gnu::no_stack_protector]] bool tt_sig_wait(int sig, siginfo_t *si, void *ucv)
+{
+    ucontext_t *const uc = (ucontext_t *)ucv;
+    greg_t *const g = uc->uc_mcontext.gregs;
+    const uintptr_t pc = (uintptr_t)g[REG_RIP], sp = (uintptr_t)g[REG_RSP];
+    tt_sig_top *const top = tt_sig_top_of(ucv);
+    ucontext_t *trap = nullptr;
+    if (pc >= (uintptr_t)tt_trap_entry && pc < (uintptr_t)tt_trap_noted) trap = (ucontext_t *)g[REG_RDX];
+    else if (pc >= (uintptr_t)tt_trap_go && pc < (uintptr_t)tt_trap_go_end) {   /* half out: by rt_sigreturn after all */
+        trap = (ucontext_t *)(pc < (uintptr_t)tt_trap_go_sp ? (uintptr_t)g[REG_RDI] : sp);
+        g[REG_RSP] = (greg_t)trap;
+        g[REG_RIP] = ((const greg_t *)trap)[-1];   /* (the handler's return address: libc's __restore_rt) */
+        top->trap = 0;
+    } else if (pc == (uintptr_t)tt_trap_go_end) { g[REG_RIP] = (greg_t)tt_trap_target; return false; }   /* out but for the jump */
+    else if (top && sp < top->trap && sp >= (uintptr_t)uc->uc_stack.ss_sp) trap = (ucontext_t *)top->trap;
+    if (!trap || sig == SIGSYS) return false;
+    trap->uc_link = trap;
+    uint64_t m;
+    memcpy(&m, &uc->uc_sigmask, sizeof m);   /* (the kernel's 64 bits; its siginfo follows them) */
+    m |= fault_mask;
+    memcpy(&uc->uc_sigmask, &m, sizeof m);
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &fault_mask, NULL, sizeof fault_mask);
+    while (syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), sig, si) < 0 && errno == EAGAIN) {}   /* (another process of the user took the place this one just left) */
+    return true;
+}
+/* The usual end of SIGTRAP's handler: a jump to where uc leads instead of rt_sigreturn. Returns when that one has to do it */
+static __attribute__((noinline)) void trap_leave(ucontext_t *uc)
+{
+    extern __thread int tt_in_fault_handler;
+    const greg_t *g = uc->uc_mcontext.gregs;
+    tt_sig_top *const top = tt_sig_top_of(uc);
+    uint32_t magic = 0;
+    uint16_t ss;
+    if (uc->uc_mcontext.fpregs) memcpy(&magic, (const char *)uc->uc_mcontext.fpregs + 464, sizeof magic);
+    __asm__("movw %%ss, %0" : "=r"(ss));
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return;   /* (make asan/tsan: the frames on the signal stack end one by one) */
+#endif
+    if (!top || magic != 0x46505853 /* FP_XSTATE_MAGIC1 */ || (uint16_t)((uint64_t)g[REG_CSGSFS] >> 48) != ss || (g[REG_EFL] & 0x10000) /* RF */) return;
+    tt_trap_target = (uintptr_t)g[REG_RIP];
+    tt_in_fault_handler--;
+    tt_trap_go(uc, top);
+    tt_in_fault_handler++;
+}
+static int crash_stop_test;    /* TitaniaSehGuardTest 0x7E570003, 0x7E570005: 1, stop before the end, for a look at /proc/<pid>/smaps; 0x7E57000C: 2 */
 static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -4945,6 +5008,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
         extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
+        if (sig == SIGTRAP) trap_block(ucv);
         tt_in_fault_handler--;   /* (it may leave by longjmp) */
         bool taken = !leaves && tt_signal_host_chain(sig, si, ucv);
         tt_in_fault_handler++;
@@ -5080,6 +5144,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         tt_peek_fault_vm = 0;
         bool sp_ok = (rsp != 0) && (tt_peek_u8((const void *)(uintptr_t)rsp, &sp_b) || tt_peek_fault_vm == 1);
         DWORD code = (vm == 2 || (sp_ok && !tt_stack_room_spent())) ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        if (__builtin_expect(crash_stop_test == 2, 0)) __asm__ volatile("movb $0, 16");
         {   /* the end of the process: never silent */
             int fd = tt_process::tt_log_fd_cached();
             tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
@@ -5260,6 +5325,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
      * if the guest faulted in 32-bit compatibility mode (CS = 0x23, Heaven's Gate), rt_sigreturn
      * MUST restore 64-bit __USER_CS or returning to kued/cb immediately #GP-faults. */
     ucontext_set_cs(uc, host_cs64);
+    if (sig == SIGTRAP) trap_leave(uc);
 }
 /* syscall.cpp: "int N" that Windows refuses with a #GP (error code: the gate, N << 3 | 2) but Linux runs (int 0x80, a
  * Linux system call) in the program's code: the access violation the program would get */
@@ -5469,7 +5535,6 @@ static void crash_timeout_handler(int, siginfo_t *, void *)
         }
     syscall(SYS_close, fd);
 }
-static bool crash_stop_test;   /* TitaniaSehGuardTest 0x7E570003, 0x7E570005: stop before the end, for a look at /proc/<pid>/smaps */
 static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread, bool phase2)
 {
     in_fatal_crash = 1;
@@ -5508,7 +5573,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
         crash_write_line(fd, buf, p, /*dup_stderr=*/true);
     }
     core_skip_reservations();
-    if (crash_stop_test) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGSTOP);
+    if (crash_stop_test == 1) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGSTOP);
     size_t w0 = 0, w1 = 0;
     if (pc >= 0x10000 && tt_seh_safe_read((uintptr_t)pc, &w0, sizeof w0)) {
         if ((uintptr_t)pc + 8 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 8, &w1, sizeof w1);
@@ -5539,13 +5604,18 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     fatal_crash_sig = sig;
     /* Phase 2 (best-effort symbol/backtrace): serialized process-wide and guarded with a 2s SIGALRM failsafe. */
     struct sigaction alrm_sa = {}, prev_alrm = {};
-    alrm_sa.sa_sigaction = tt_sig_entry<crash_timeout_handler>;
+    alrm_sa.sa_sigaction = tt_sig_entry<crash_timeout_handler, true>;
     alrm_sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&alrm_sa.sa_mask);
     sigaction(SIGALRM, &alrm_sa, &prev_alrm);
     sigset_t alrm_set; sigemptyset(&alrm_set); sigaddset(&alrm_set, SIGALRM);
     sigprocmask(SIG_UNBLOCK, &alrm_set, NULL);
     alarm(2);
+    if (__builtin_expect(crash_stop_test == 2, 0)) {   /* a report that hangs, and this thread is the one that gets the signal (the first one may block it) */
+        alarm(0);
+        syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGALRM);
+        for (;;) pause();
+    }
     Dl_info di = {};
     if (pc >= 0x10000 && dladdr((void *)pc, &di) && di.dli_fname) {
         const char *fn = strrchr(di.dli_fname, '/'); fn = fn ? fn + 1 : di.dli_fname;
@@ -5768,7 +5838,7 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
         tt_sig_last_words(sig, pc, (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached());
         core_skip_reservations();   /* (the signal is at its default action now: a fault from here on only ends the process, as the return does) */
         if (fs_store.pc) { tt_sig_segments(ucv); write_fs_store(tt_process::tt_log_fd_cached(), false); }
-        if (crash_stop_test) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGSTOP);
+        if (crash_stop_test == 1) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGSTOP);
         return;
     }
     const uintptr_t was = __builtin_expect(tt_debug, 0) ? tt_fs_base() : 0;
@@ -5778,6 +5848,7 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
     if (__builtin_expect(sig == SIGTRAP && si->si_code == 6 /* TRAP_PERF */ && top, 0)) {
         uintptr_t which;   /* si_perf_data: right after si_addr */
         memcpy(&which, (const char *)&si->si_addr + sizeof(void *), sizeof which);
+        if (which == TT_FS_SITE || which == TT_FS_WATCH) trap_block(ucv);   /* (a signal at the end would put the host's FS base back) */
         if (which == TT_FS_SITE) {
             if (const uintptr_t own = (uintptr_t)tt_dr_exec(pc)) memcpy((char *)&si->si_addr + sizeof(void *), &own, sizeof own);   /* the program's own there comes first */
             else if (insn_has_prefix(pc, 0x64)) {
@@ -5811,6 +5882,15 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
         return;
     }
     fault_handler(sig, si, ucv);
+}
+/* From tt_trap_entry. outer: the SIGTRAP whose handler this one interrupted (a data breakpoint it touched) */
+extern "C" [[gnu::no_stack_protector, gnu::used]] void tt_trap_handler(int sig, siginfo_t *si, void *ucv, uintptr_t outer)
+{
+    fault_handler_entry(sig, si, ucv);
+    tt_sig_top *const top = tt_sig_top_of(ucv);   /* (FS may have the base 0 by now) */
+    if (!top) return;
+    if (!((ucontext_t *)ucv)->uc_link) trap_block(ucv);
+    top->trap = outer;
 }
 
 void tt_seh_init(void)
@@ -5848,7 +5928,11 @@ void tt_seh_init(void)
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
     for (int s : sigs) sigdelset(&sa.sa_mask, s);
     sigdelset(&sa.sa_mask, SIGSYS);
+    memcpy(&fault_mask, &sa.sa_mask, sizeof fault_mask);
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
+    sa.sa_sigaction = tt_trap_entry;   /* int3 is frequent in some programs: nothing blocked, signals wait by tt_sig_wait */
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTRAP, &sa, NULL);
 }
 
 static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
@@ -6059,6 +6143,12 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
         tt_fs_watch_ms = (unsigned)(uintptr_t)arg;
+        return 0;
+    }
+    if (only == 0x7E57000C) {   /* the next int3 without a stack faults in SIGTRAP's handler, and the report of that hangs (tests/test_int3_way_1440.c) */
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        crash_stop_test = 2;
         return 0;
     }
     if (only == 0x7E57000B || only == 0x7E570009) {   /* fs_site_signal, tt_fs_open_test; arg 0: 1 when it was done */

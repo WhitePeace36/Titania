@@ -7,6 +7,7 @@
  * tracing (TITANIA_DEBUG) and fatal unhandled exception reporting.
  */
 #pragma once
+#include "util/sig_entry.h"
 #include "titania.h"
 #include "util/pe_view.h"
 #include "util/unwind_lock.h"
@@ -790,6 +791,7 @@ static inline int tt_host_fault_log_slot(uintptr_t site, uintptr_t region, int s
     extern __thread sigjmp_buf *tt_unwind_guard;
     sigjmp_buf *guard = tt_unwind_guard;
     tt_unwind_guard = NULL;
+    if (tt_sig_top *top = tt_sig_top_of(uc); top && (uintptr_t)guard - (uintptr_t)uc->uc_stack.ss_sp >= top->trap - (uintptr_t)uc->uc_stack.ss_sp) top->trap = 0;   /* (SIGTRAP's handler is left too) */
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &uc->uc_sigmask, NULL, _NSIG / 8);
     tt_real_siglongjmp(*guard, 1);
 }

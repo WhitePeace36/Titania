@@ -11523,12 +11523,16 @@ src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
 
-# test_int3_way_1440: a thread stopped in the exception dispatcher or on the way back (INT3-1)
+# test_int3_way_1440: the way of an int3 to the program's handler and back, and stops in dispatch (AI1-1, INT3-1)
 src/process_suspend.cpp        ^test_int3_way_1440\b
+src/process_thread.cpp         ^test_int3_way_1440 hang\b
 src/seh.cpp                    ^test_int3_way_1440\b
 src/seh32.cpp                  ^test_int3_way_1440\b
 src/seh_asm.S                  ^test_int3_way_1440\b
+src/seh_diag.h                 ^test_int3_way_1440\b
 src/syscall.cpp                ^test_int3_way_1440 dispatch\b
+src/util/sig_entry.h           ^test_int3_way_1440\b
+tests/int3_way_signals.py      ^test_int3_way_1440 signals\b
 tests/test_int3_way_1440.c     ^test_int3_way_1440\b
 
 src/mftransform.cpp           ^test_mvproc_1440\b
