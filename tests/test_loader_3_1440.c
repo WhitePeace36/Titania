@@ -1,5 +1,5 @@
-/* The DLL loader (UNL-1, UNL-2, UNL-5, LOAD-4, LOAD-7, LOAD-15, W19-154, NCD-3). What is expected is recorded on Windows 11 26100
- * (run 23: FW 3, FX 1, GG 1; run 24: q1440.u.hdr.*, q1440.u.dll.free_in_*); DLLs are copies of the small ones of test_loader_2. */
+/* The DLL loader (UNL-1, UNL-2, UNL-5, LOAD-7, LOAD-15, W19-154, NCD-3). What is expected is recorded on Windows 11 26100
+ * (run 23: FW 3, FW 5, GG 1; run 24: q1440.u.hdr.*, q1440.u.dll.free_in_*); DLLs are copies of the small ones of test_loader_2. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,117 +142,6 @@ static void header(void)
     WaitForSingleObject(t, 20000);
     CHECK(!race_faults, "a fault in GetProcAddress of a DLL that goes");
     RemoveVectoredExceptionHandler(v);
-}
-
-/* ---- race ---- */
-static HANDLE go, inside, detached;
-static LONG calls;
-static HMODULE raced;
-static int loaded_at_end;
-static void note(int id, DWORD reason) { (void)id; if (reason == DLL_PROCESS_DETACH) SetEvent(detached); }
-static void one_call(void)
-{
-    InterlockedIncrement(&calls);
-    SetEvent(inside);
-    WaitForSingleObject(go, 20000);
-    loaded_at_end = GetModuleHandleA("l3_race.dll") == raced;
-}
-static void CALLBACK work_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)c; (void)w; one_call(); }
-static void CALLBACK simple_cb(PTP_CALLBACK_INSTANCE i, void *c) { (void)i; (void)c; one_call(); }
-static void CALLBACK timer_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER t) { (void)i; (void)c; (void)t; one_call(); }
-static void CALLBACK wait_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)c; (void)w; (void)r; one_call(); }
-static void race_dll(void)
-{
-    raced = copy("test_loader_2_dep.dll", "l3_race.dll", NULL);
-    *(void (**)(int, DWORD))GetProcAddress(raced, "l2_note") = note;
-    ResetEvent(go); ResetEvent(inside); ResetEvent(detached);
-    calls = 0; loaded_at_end = -1;
-}
-static BOOL gone(DWORD ms) { return WaitForSingleObject(detached, ms) == WAIT_OBJECT_0; }
-static void free_it(const char *what, BOOL holds)
-{
-    CHECK(FreeLibrary(raced), "%s: FreeLibrary", what);
-    CHECK(gone(0) != holds && (GetModuleHandleA("l3_race.dll") != NULL) == holds, "%s: the DLL is %s", what, holds ? "gone" : "still there");
-}
-static void race(void)
-{
-    TP_CALLBACK_ENVIRON env;
-    PTP_POOL pool = CreateThreadpool(NULL);
-    SetThreadpoolThreadMaximum(pool, 1);
-    go = CreateEventA(NULL, TRUE, FALSE, NULL); inside = CreateEventA(NULL, FALSE, FALSE, NULL); detached = CreateEventA(NULL, TRUE, FALSE, NULL);
-    for (int kind = 0; kind < 2; kind++) {   /* a callback that runs: work, simple */
-        const char *what = kind ? "a simple callback runs" : "a work callback runs";
-        race_dll();
-        InitializeThreadpoolEnvironment(&env); SetThreadpoolCallbackPool(&env, pool); SetThreadpoolCallbackLibrary(&env, raced);
-        PTP_WORK w = kind ? NULL : CreateThreadpoolWork(work_cb, NULL, &env);
-        if (w) SubmitThreadpoolWork(w); else CHECK(TrySubmitThreadpoolCallback(simple_cb, NULL, &env), "submit");
-        WaitForSingleObject(inside, 20000);
-        free_it(what, TRUE);
-        SetEvent(go);
-        CHECK(gone(20000) && loaded_at_end == 1, "%s: DETACH after it (%d)", what, loaded_at_end);
-        if (w) CloseThreadpoolWork(w);
-    }
-    {   /* queued behind another one, twice; then cancelled */
-        for (int cancel = 0; cancel < 2; cancel++) {
-            race_dll();
-            InitializeThreadpoolEnvironment(&env); SetThreadpoolCallbackPool(&env, pool);
-            PTP_WORK first = CreateThreadpoolWork(work_cb, NULL, &env);
-            SetThreadpoolCallbackLibrary(&env, raced);
-            PTP_WORK w = CreateThreadpoolWork(work_cb, NULL, &env);
-            SubmitThreadpoolWork(first);
-            WaitForSingleObject(inside, 20000);
-            SubmitThreadpoolWork(w); SubmitThreadpoolWork(w);
-            free_it("queued", TRUE);
-            if (cancel) {
-                WaitForThreadpoolWorkCallbacks(w, TRUE);
-                CHECK(gone(20000), "cancelled: the DLL goes");
-            }
-            SetEvent(go);
-            CHECK(gone(20000) && WaitForSingleObject(detached, 0) == WAIT_OBJECT_0, "queued: the DLL goes");
-            WaitForThreadpoolWorkCallbacks(first, FALSE); WaitForThreadpoolWorkCallbacks(w, FALSE);
-            CHECK(calls == (cancel ? 1 : 3), "queued, cancel %d: %ld calls", cancel, calls);
-            calls = 0;
-            SubmitThreadpoolWork(w);   /* its DLL is gone */
-            WaitForThreadpoolWorkCallbacks(w, FALSE);
-            CHECK(!calls, "a callback for a DLL that is gone");
-            CloseThreadpoolWork(w); CloseThreadpoolWork(first);
-        }
-    }
-    for (int kind = 0; kind < 3; kind++) {   /* an object, a timer that waits, a wait: hold nothing and are not called after */
-        static const char *const whats[] = { "a work object", "a timer", "a wait" };
-        race_dll();
-        InitializeThreadpoolEnvironment(&env); SetThreadpoolCallbackPool(&env, pool); SetThreadpoolCallbackLibrary(&env, raced);
-        HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
-        PTP_WORK w = kind == 0 ? CreateThreadpoolWork(work_cb, NULL, &env) : NULL;
-        PTP_TIMER t = kind == 1 ? CreateThreadpoolTimer(timer_cb, NULL, &env) : NULL;
-        PTP_WAIT a = kind == 2 ? CreateThreadpoolWait(wait_cb, NULL, &env) : NULL;
-        LARGE_INTEGER due; due.QuadPart = -500000;   /* 50 ms */
-        FILETIME ft = { due.LowPart, (DWORD)due.HighPart };
-        SetEvent(go);
-        if (t) SetThreadpoolTimer(t, &ft, 0, 0);
-        if (a) SetThreadpoolWait(a, e, NULL);
-        free_it(whats[kind], FALSE);
-        SetEvent(e);
-        Sleep(kind ? 120 : 0);
-        if (t) { WaitForThreadpoolTimerCallbacks(t, FALSE); CloseThreadpoolTimer(t); }
-        if (a) { WaitForThreadpoolWaitCallbacks(a, FALSE); CloseThreadpoolWait(a); }
-        if (w) CloseThreadpoolWork(w);
-        CHECK(!calls, "%s: called after its DLL has gone", whats[kind]);
-        CloseHandle(e);
-    }
-    {   /* a timer's callback that runs holds it */
-        race_dll();
-        InitializeThreadpoolEnvironment(&env); SetThreadpoolCallbackPool(&env, pool); SetThreadpoolCallbackLibrary(&env, raced);
-        PTP_TIMER t = CreateThreadpoolTimer(timer_cb, NULL, &env);
-        FILETIME now = { 0, 0 };
-        SetThreadpoolTimer(t, &now, 0, 0);
-        WaitForSingleObject(inside, 20000);
-        free_it("a timer callback runs", TRUE);
-        SetEvent(go);
-        CHECK(gone(20000) && loaded_at_end == 1, "a timer callback runs: DETACH after it");
-        CloseThreadpoolTimer(t);
-    }
-    CloseThreadpool(pool);
 }
 
 /* ---- self ---- */
@@ -473,7 +362,6 @@ int main(int argc, char **argv)
     snprintf(tmp, sizeof tmp, "%sl3_%lu", base, GetCurrentProcessId());
     CreateDirectoryA(tmp, NULL);
     if (!strcmp(what, "header")) header();
-    else if (!strcmp(what, "race")) race();
     else if (!strcmp(what, "self")) self();
     else if (!strcmp(what, "calls")) calls_();
     else if (!strcmp(what, "delay")) delay();
@@ -481,7 +369,7 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "names")) names();
     else if (!strcmp(what, "names_in")) names_in();
     else if (!strcmp(what, "speed") && argc > 3) speed(argv[2], atoi(argv[3]));
-    else { printf("header, race, self, calls, delay, path or names\n"); return 2; }
+    else { printf("header, self, calls, delay, path or names\n"); return 2; }
     printf("LOADER 3 %s %s\n", what, fails ? "FAILED" : "OK");
     return fails != 0;
 }

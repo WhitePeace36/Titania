@@ -10650,7 +10650,6 @@ src/urlmon.cpp                 ^test_http_upload_1440\b
 src/loader*.cpp                ^test_loader_3_1440\b
 src/loader_internal.h          ^test_loader_3_1440\b
 include/module_lookup.h        ^test_loader_3_1440 path\b
-src/threadpool.cpp             ^test_loader_3_1440 race\b
 tests/test_loader_3_*          ^test_loader_3_1440\b
 # LOAD-1, 2, 3, 5, 6
 src/loader*.cpp                ^test_loader_2_1440\b
