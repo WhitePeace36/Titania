@@ -195,7 +195,7 @@ static void test_versions(void)
     if (ARCH == 2) ((BOOL (WINAPI *)(void *))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Wow64RevertWow64FsRedirection"))(old);
 }
 
-/* ThreadHideFromDebugger: the length first, then ReturnLength, the handle, the buffer (recorded) */
+/* ThreadHideFromDebugger: ReturnLength first, then the length, the handle, the buffer (recorded: q1440.hide.query.*) */
 static void test_hide_query(void)
 {
     LONG (WINAPI *q)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
@@ -204,8 +204,9 @@ static void test_hide_query(void)
     BYTE b[8] = { 9, 9, 9 };
     ULONG n = 0;
     const struct { HANDLE h; void *buf; ULONG len; ULONG *ret; LONG want; } c[] = {
-        { me, b, 0, bad, 0xC0000004 }, { none, bad, 4, bad, 0xC0000004 }, { none, bad, 1, bad, 0xC0000005 }, { none, bad, 1, NULL, 0xC0000008 },
+        { me, b, 0, bad, 0xC0000005 }, { none, bad, 4, bad, 0xC0000005 }, { none, bad, 1, bad, 0xC0000005 }, { none, bad, 1, NULL, 0xC0000008 },
         { none, NULL, 1, NULL, 0xC0000008 }, { ev, bad, 1, NULL, 0xC0000024 }, { me, bad, 1, NULL, 0xC0000005 }, { me, NULL, 1, NULL, 0xC0000005 },
+        { me, b, 0, NULL, 0xC0000004 }, { NULL, bad, 4, NULL, 0xC0000004 },   /* the length before the handle and the buffer */
         { me, b + 1, 1, &n, 0 },
     };
     for (size_t i = 0; i < sizeof c / sizeof *c; i++) {

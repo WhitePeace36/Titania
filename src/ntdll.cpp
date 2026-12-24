@@ -5181,7 +5181,6 @@ void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32_hint)
 #endif
 static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
-    if (cls == 17 && len != 1) return ST_INFO_LENGTH_MISMATCH;   /* ThreadHideFromDebugger: length, ReturnLength, handle, buffer (recorded on Windows 26100) */
     if (probe_guest && ret) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
@@ -5332,7 +5331,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         return ST_SUCCESS;
     }
     /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle.
-     * ThreadTebInformation (26) only reads buf (input descriptor) and writes to ti.TebInformation. */
+     * ThreadTebInformation (26) only reads buf (input descriptor) and writes to ti.TebInformation.
+     * ThreadHideFromDebugger (17): ReturnLength, length, handle, buffer (recorded on Windows 26100). */
     if (len && cls != 38 && cls != 29 && cls != 17 && buf && probe_guest) {
         NTSTATUS pst = 0;
         if (cls == 26) {
