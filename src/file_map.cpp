@@ -3,6 +3,7 @@
 #include "module_lookup.h"
 #include "util/sa_copy.h"
 #include "util/pe_view.h"
+#include "util/pe_image.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "nt_internal.h"
@@ -294,16 +295,15 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, rptr;
             memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&rptr, sh + 20, 4);
-            uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
-            if (!rptr || !n || va >= img_size) continue;
-            if (n > img_size - va) n = (uint32_t)(img_size - va);
-            if (tt_pread_some(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+            size_t foff, n = rptr ? tt_pe_section_bytes(l.align, vsize, va, rsize, rptr, img_size, SIZE_MAX, &foff) : 0;
+            if (!n) continue;
+            if (tt_pread_some(fd, dst + va, n, (off_t)foff) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         }
         if (tt_builtin_image_view_fill(dst, img_size) < 0) { *err = 193 /* ERROR_BAD_EXE_FORMAT */; return false; }
         /* Win11 26100: DYNAMIC_BASE SEC_IMAGE sections relocated away from preferred ImageBase get in-kernel
          * .reloc fixups + updated OptionalHeader.ImageBase (so NtMapViewOfSection returns STATUS_SUCCESS);
          * non-DYNAMIC_BASE or already-loaded images stay unrelocated and return STATUS_IMAGE_NOT_AT_BASE, but for a
-         * view of a loaded built-in DLL (SEC_IMAGE_NO_EXECUTE too): fixed up for where the module lies. */
+         * view of a loaded module (SEC_IMAGE_NO_EXECUTE too): fixed up for where the module lies. */
         if ((dyn_reloc || loaded_base) && reloc_target != l.image_base && (l.pe64 || reloc_target <= 0xFFFFFFFFull)) {
             int64_t delta = (int64_t)(reloc_target - l.image_base);
             if (apply_image_relocations(dst, img_size, pe, ohsize, nsec, l.headers, l.reloc_rva, l.reloc_size, delta)) {

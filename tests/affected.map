@@ -10407,3 +10407,9 @@ src/crt_locale.cpp             ^test_crt_answers_1440\b
 src/crt_x87.h                  ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
+# test_image_bytes_1440: a program or DLL in memory against its file, image views of a loaded module, image information
+src/loader_image.cpp           ^test_image_bytes_1440\b
+src/loader_api.cpp             ^test_image_bytes_1440 bytes\b
+src/file_map.cpp               ^test_image_bytes_1440\b
+src/util/pe_image.h            ^test_image_bytes_1440\b
+tests/test_image_bytes_1440.c  ^test_image_bytes_1440\b
