@@ -45,6 +45,8 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint
  * NULL). One that is starting is waited for, no longer than until (tt_monotonic_100ns), until it has those it inherited.
  * false: it has ended, or has none yet */
 bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until = 0);
+/* the same for the lists of all processes: one that never gets a table is waited for once */
+bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until);
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles);
 
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr);   /* a Titania process of the prefix; exit: its exit code, to keep */

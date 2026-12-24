@@ -15,6 +15,7 @@
 #include "handle_table.h"
 #include "util/clock_sync.h"
 #include "util/exit_code.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/proc_id.h"
 #include "util/runtime_exe.h"
@@ -73,13 +74,17 @@ struct tt_proc_page {
     tt_open_handles open[TT_HANDLE_STRIPES];
     /* the last threads that ended, id | exit code << 32: who has a handle to one finds its code here when we have ended too */
     uint64_t ended[63];
-    uint32_t nended;
-    uint32_t watch;   /* who has a handle to a thread sleeps on it (bit 0: somebody does): it changes when a thread has ended */
+    uint32_t nended, by_job;   /* by_job: tt_exit_by_job */
+    /* who has a handle to a thread sleeps on it (bit 0: somebody does): it changes when a thread has ended */
+    uint32_t watch;
+    uint32_t sds;     /* free: the branch w1440-fix-tokens-2 takes it; 0, as in an older page: none */
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
-static_assert(sizeof(tt_proc_page) == 21120 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512 && offsetof(tt_proc_page, ended) == 20608,
-              "one layout for 32- and 64-bit processes; a page without `ended` (an older runtime's) reads as zeros up to the end of its last 4 KiB");
+static_assert(sizeof(tt_proc_page) == 21128 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512 && offsetof(tt_proc_page, ended) == 20608,
+              "one layout for 32- and 64-bit processes; a page without `ended` or without `watch` (an older runtime's) reads as zeros up to the end of its last 4 KiB");
+static_assert(offsetof(tt_proc_page, nended) == 21112 && offsetof(tt_proc_page, by_job) == 21116 && offsetof(tt_proc_page, watch) == 21120 && offsetof(tt_proc_page, sds) == 21124,
+              "one word for each: by_job is read with pread, also from pages of 21120 bytes");
 static const uint32_t PAGE_MAGIC = 0x32545054;   /* "TPT2" */
 static tt_proc_page first_page;                  /* until the process has registered */
 static tt_proc_page *own_page = &first_page;     /* (atomic) */
@@ -161,10 +166,7 @@ static void publish_page(const std::string &f)
     std::string path = f + ".t";
     unlink(path.c_str());
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    int full = EINTR;   /* allocated now: a hole in a full file system would be a SIGBUS at the first thread, here and in every reader */
-    while (fd >= 0 && full == EINTR) full = posix_fallocate(fd, 0, sizeof(tt_proc_page));
-    if (fd >= 0 && full) errno = full;
-    void *m = fd >= 0 && !full ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    void *m = fd >= 0 && tt_fd_fill(fd, sizeof(tt_proc_page)) ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (m == MAP_FAILED) TT_TRACE("process list: %s: %s\n", path.c_str(), strerror(errno));
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) { if (fd >= 0) unlink(path.c_str()); return; }
@@ -189,6 +191,26 @@ void tt_own_exit_by_job(void)
 {
     tt_exit_code *own = &__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)->exit, runs = { 1, 0 }, by_job = { 0, 0 };
     __atomic_compare_exchange(own, &runs, &by_job, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   /* (as one: not over a code that is being written) */
+}
+
+void tt_exit_by_job(const tt_exit_ref &exit)
+{
+    tt_proc_page *p = exit ? (tt_proc_page *)((char *)exit.get() - offsetof(tt_proc_page, exit)) : __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&p->by_job, 1u, __ATOMIC_RELEASE);
+}
+int tt_own_page_fd(void)
+{
+    const std::string f = entry_file((DWORD)getpid());
+    return f.empty() ? -1 : open((f + ".t").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);   /* (as map_page) */
+}
+bool tt_page_by_job(int fd, uint32_t *code)
+{
+    tt_exit_code e;
+    uint32_t by_job;
+    if (!tt_pread_all(fd, &e, sizeof e, offsetof(tt_proc_page, exit)) || !tt_pread_all(fd, &by_job, sizeof by_job, offsetof(tt_proc_page, by_job))) return false;
+    if (!by_job && (e.state || e.code)) return false;   /* (no code and no word: by the last handle, tt_own_exit_by_job) */
+    *code = e.state == 1 ? e.code : 0;
+    return true;
 }
 
 /* before the process's id is told (process.cpp): who opens it finds the page */
@@ -268,8 +290,8 @@ static bool write_entry(const std::string &f, const char *suffix, const tt_proci
                        "\ntid=" + std::to_string(p.main_tid) + "\nwow64=" + std::to_string(p.wow64) + "\ncreated=" + std::to_string(p.create_time) + "\nimage=" + p.image + "\ncmd=" + p.cmd;
     std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
     unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    bool ok = fd >= 0;
+    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && tt_fd_fill(fd, data.size());   /* (a write alone may take a huge page) */
     if (ok) {
         size_t off = 0;
         while (off < data.size()) {
@@ -412,13 +434,14 @@ namespace {
 typedef std::shared_ptr<tt_proc_page> page_ref;   /* mapped */
 struct member { uint64_t start; tt_procinfo info; page_ref page; };
 std::unordered_map<DWORD, member> members;   /* members_lock */
+std::unordered_map<DWORD, uint64_t> waited;   /* members_lock; id -> create_time: once for a handle table that did not come */
 pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
 
 page_ref map_page(DWORD pid, uint64_t start)
 {
     int fd = open((proc_dir() + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
-    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended)
+    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended) && tt_fd_fill(fd, (size_t)st.st_size)
               ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) return nullptr;
@@ -741,7 +764,7 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint
     };
     if (p.pid == (DWORD)getpid()) { take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)); *handles = (DWORD)tt_handle_enum(NULL, 0, false); }
     else if (!p.host) with_page(p.pid, take);
-    if (uint64_t start; !ready && until) tt_process_handle_table(p.pid, &start, nullptr, handles, until);
+    if (uint64_t start; !ready && until) tt_listed_handle_table(p, &start, nullptr, handles, until);
     if (r.empty()) r.push_back(p.main_tid ? p.main_tid : p.pid);
     return r;
 }
@@ -755,6 +778,23 @@ bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWO
         usleep(1000);
     }
     return true;
+}
+bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until)
+{
+    /* one that has none after 10 s, or after a wait of ours, gets none (PCR-8: a list each second took 2 s) */
+    if (tt_process_handle_table(p.pid, start, t, open)) return true;
+    if (tt_monotonic_100ns() >= until || (p.create_time && (int64_t)(tt_now_ft100() - p.create_time) > 100000000)) return false;
+    {
+        tt::ScopedLock l(members_lock);
+        if (auto w = waited.find(p.pid); w != waited.end() && w->second == p.create_time) return false;
+    }
+    if (tt_process_handle_table(p.pid, start, t, open, until)) return true;
+    if (tt_monotonic_100ns() >= until) {
+        tt::ScopedLock l(members_lock);
+        if (waited.size() >= 64) waited.clear();
+        waited[p.pid] = p.create_time;
+    }
+    return false;
 }
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
 {

@@ -3,7 +3,7 @@
 # writer's death, hives several processes have loaded (tests/test_registry_save_1440.c). Cases: none is all.
 # The first four need a small tmpfs of their own: unprivileged user namespaces. Failing file operations: regfault.so beside the test
 # (tests/regfault_unix.c).
-CASES="full ro-with ro-without full-hive records access faults hives locks flock compaction held-u held-m"
+CASES="full ro-with ro-without full-hive records access faults hives equal locks flock compaction held-u held-m"
 . "$(dirname "$0")/in_sandbox.sh"
 R=$(realpath "$1") EXE=$(realpath "$2"); SELF=$(realpath "$0")
 fail=0
@@ -246,6 +246,20 @@ what="queries without the log"; fresh; serve 9; ask 9 "sm First" 0; : >"$T/on"; 
 was=$(rchar $pid8); ask 8 "qm Old" 0; now=$(rchar $pid8); size=$(stat -c %s "$TITANIA_PREFIX/system.reg")
 [ $((now - was)) -lt $((50 * size)) ] || { fail=1; echo "$what: 500 queries read $((now - was)) bytes, the snapshot has $size"; }
 rm "$T/on"; ask 8 "gm Old" 1; ask 8 "gm First" 1; quit 8; quit 9
+fi
+if sel equal; then
+# a value set to what this process still has in memory, while the files hold another one, or cannot be read: it is saved, or the call fails (RGT-1)
+what="equal, another tool wrote"; fresh; U="$TITANIA_PREFIX/user.reg"; step set P; serve 8; ask 8 "gu P" 1
+sed 's/^"P"=dword:00000001/"P"=dword:00000002/' "$U" >"$U.n" && ! cmp -s "$U" "$U.n" && mv "$U.n" "$U" || { fail=1; echo "$what: no P in the file"; }
+ask 8 "su P" 0; serve 9; ask 9 "gu P" 1; quit 8; quit 9
+if [ "$(id -u)" != 0 ]; then   # (as root they can always be read)
+    what="equal, unreadable"; fresh; U="$TITANIA_PREFIX/user.reg"; serve 8; serve 9; ask 8 "su Q" 0; ask 9 "tu Q" 0; ask 9 Gu 0   # (new files, which the other one has to read)
+    chmod 000 "$U" "$L"; ask 8 "su Q" 5; chmod 644 "$U" "$L"; ask 9 "gu Q" 2; quit 8; quit 9; serve 9; ask 9 "gu Q" 2; quit 9
+fi
+what="equal, the lock is held"; fresh; serve 8 TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=300; serve 9; ask 8 "su Q" 0; ask 9 "tu Q" 0
+exec 7>>"${L%.log}.lock"; flock 7; ask 8 "su Q" 3f8; exec 7>&-; ask 9 "gu Q" 2; quit 8; quit 9
+what="equal, the file is gone"; fresh; serve 8; ask 8 "App Z:$T/f/apps.dat" 0; ask 8 "sa One" 0; rm "$T/f/apps.dat"; ask 8 "sa One" 0
+[ -s "$T/f/apps.dat" ] || { fail=1; echo "$what: no file"; }; quit 8
 fi
 if sel locks; then
 # a tree change that fails because another process holds the lock is taken back from files that may be half written: they are

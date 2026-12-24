@@ -1886,6 +1886,9 @@ bool tt_syscall_dispatch_active(void) { return sud_on; }
  * stub, [esp + 4] the stub's caller and the arguments from [esp + 8]. The builtins are stdcall: the arguments
  * are pushed again, the builtin pops them, and the transition returns into the stub (which pops the originals). */
 extern "C" char tt_wow64_transition[], tt_wow64_transition_end[];
+/* work after a call, one test for both: 1 tt_syscall_record, 2 tt_instr_callback */
+extern "C" { __attribute__((visibility("hidden"))) uint8_t tt_wow64_after; }
+void tt_wow64_after_callback(bool on) { __atomic_store_n(&tt_wow64_after, (uint8_t)(tt_syscall_record | (on ? 2 : 0)), __ATOMIC_RELEASE); }
 extern "C" __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec")));
 __asm__(".pushsection .text\n"
         ".globl tt_wow64_transition\n.hidden tt_wow64_transition\n.type tt_wow64_transition,@function\n"
@@ -1933,9 +1936,18 @@ __asm__(".pushsection .text\n"
         "    movl tt_wow64_last_ebp@GOTNTPOFF(%ebx), %edx\n"
         "    movl -16(%ebp), %ecx\n"
         "    movl %ecx, %gs:(%edx)\n"
-        "7:  cmpb $0, tt_syscall_record@GOTOFF(%ebx)\n"
-        "    jz 12f\n"
-        "    movl %eax, -12(%ebp)\n"
+        "7:  cmpb $0, tt_wow64_after@GOTOFF(%ebx)\n"
+        "    jnz 11f\n"
+        "12: movl -4(%ebp), %ebx\n"
+        "    movl %ebp, %esp\n"
+        "    .cfi_remember_state\n"
+        "    popl %ebp\n"
+        "    .cfi_def_cfa %esp, 4\n"
+        "    ret\n"
+        "    .cfi_restore_state\n"
+        "11: movl %eax, -12(%ebp)\n"
+        "    cmpb $0, tt_syscall_record@GOTOFF(%ebx)\n"
+        "    jz 13f\n"
         "    leal -12(%ebp), %esp\n"
         "    andl $-16, %esp\n"
         "    subl $4, %esp\n"
@@ -1943,13 +1955,19 @@ __asm__(".pushsection .text\n"
         "    pushl %ebp\n"
         "    pushl -8(%ebp)\n"
         "    call tt_syscall_trace_log32\n"
-        "    movl -12(%ebp), %eax\n"
-        "12: movl -4(%ebp), %ebx\n"
+        "13: movl -12(%ebp), %eax\n"
+        "    movl tt_instr_callback@GOTOFF(%ebx), %edx\n"
+        "    testl %edx, %edx\n"
+        "    jz 12b\n"
+        "    movl 4(%ebp), %ecx\n"             /* the instrumentation callback gets the way back into the stub in ecx, eax = the status, edx = 0 */
+        "    movl %edx, 4(%ebp)\n"
+        "    movl -4(%ebp), %ebx\n"
         "    movl %ebp, %esp\n"
         "    .cfi_remember_state\n"
         "    popl %ebp\n"
         "    .cfi_def_cfa %esp, 4\n"
-        "    ret\n"
+        "    xorl %edx, %edx\n"
+        "    ret\n"                             /* into the callback, the stack as in the stub */
         "    .cfi_restore_state\n"
         "8:  cmpl tt_w32_syscall_end@GOTOFF(%ebx), %eax\n"
         "    jae 3f\n"
@@ -2069,5 +2087,6 @@ void tt_syscall_init(const char *exe)
     stubs_init();
 #else
     (void)exe;
+    tt_wow64_after_callback(false);
 #endif
 }

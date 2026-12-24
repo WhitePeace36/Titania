@@ -266,3 +266,4 @@ bool tls_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *td
 bool tls_register(tt_module *m);
 } // namespace tt_loader
 using namespace tt_loader;
+extern DWORD tt_file_own_dacl_denies(const char *upath, DWORD desired);   /* security_objects.cpp */

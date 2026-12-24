@@ -22517,27 +22517,16 @@ static WINAPI HRESULT tt_appx_CreateCanonicalPriFile(const WCHAR *packageRoot, c
     if (!tt_read_guest_wstr(packageRoot, root, 4096, false) || root.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(outputPriPath, out_path, 4096, false) || out_path.empty()) return E_INVALIDARG;
     auto attrs   = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    auto createf = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto writef  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
-    auto closeh  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (!attrs || !createf || !writef || !closeh) return tt_winrt_ext::E_UNEXPECTED_;
+    if (!attrs) return tt_winrt_ext::E_UNEXPECTED_;
     DWORD ra = attrs((const WCHAR *)root.c_str());
     if (ra == 0xFFFFFFFFu || !(ra & 0x10u)) return tt_winrt_ext::HRESULT_PATH_NOT_FOUND_;
-    HANDLE hf = createf((const WCHAR *)out_path.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
-                        2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (hf == (HANDLE)(intptr_t)-1) return tt_winrt_ext::hr_from_win32_ext(tt_get_last_error());
     /* Minimal canonical MRM PRI2 header (32 bytes). */
     static const uint8_t kPriHdr[32] = {
         'm','r','m','_','p','r','i','2', 0,0, 1,0, 32,0,0,0,
         0,0,0,0, 0,0,0,0, 'm','r','m','_','p','r','i','2'
     };
-    DWORD written = 0;
-    BOOL ok = writef(hf, kPriHdr, (DWORD)sizeof(kPriHdr), &written, nullptr);
-    DWORD err = ok ? tt_handle_close_error(hf) : tt_get_last_error();
-    closeh(hf);
-    if (!ok || err) return tt_winrt_ext::hr_from_win32_ext(err ? err : 29u /* ERROR_WRITE_FAULT */);
-    if (written != (DWORD)sizeof(kPriHdr)) return tt_winrt_ext::hr_from_win32_ext(29u);
-    return S_OK;
+    const DWORD err = tt_save_file((const WCHAR *)out_path.c_str(), kPriHdr, sizeof(kPriHdr), 0, true);
+    return err ? tt_winrt_ext::hr_from_win32_ext(err) : S_OK;
 }
 
 static WINAPI HRESULT tt_appx_GeneratePreInstalledPriFiles(const WCHAR *packageFullName)

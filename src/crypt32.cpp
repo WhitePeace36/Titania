@@ -1007,8 +1007,9 @@ void load_element(store *s, ctype t, const BYTE *blob, size_t size, const std::s
 }
 void reg_load(store *s)   /* a store that nobody else sees yet */
 {
-    /* only what is not there may count as missing: a distrust list that cannot be read is not an empty one */
-    DWORD bad = 0;
+    /* only what is not there may count as missing: a distrust list that cannot be read is not an empty one, nor is one in a hive
+     * whose file could not be read */
+    DWORD bad = (DWORD)tt_reg_load_error(s->hkey);
     auto failed = [&](DWORD e) { if (e && e != ERROR_FILE_NOT_FOUND && e != 1018 /* ERROR_KEY_DELETED */ && !bad) bad = e; return e != 0; };
     std::vector<std::string> from_files;   /* uppercase SHA-1s: a leftover registry copy of one is not loaded twice */
     if (!s->cert_dir.empty()) {
@@ -1465,11 +1466,13 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     HANDLE k = nullptr;
     std::vector<WCHAR> w = u2w(path);
     LONG r;
+    /* (bug: a hive whose file could not be read has no Disallowed key, so nothing was distrusted) */
+    const LONG unread = tt_reg_load_error(loc_root(loc));
     if (flags & (OPEN_READONLY | OPEN_EXISTING)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, flags & OPEN_READONLY ? 0x20019 : 0xF003F, &k);
     else r = api<reg_create_t>("advapi32", "RegCreateKeyExW")(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
     /* the machine's store, unelevated: opened for reading (Windows; adding to it then fails with ERROR_ACCESS_DENIED) */
     if (r == 5 /* ERROR_ACCESS_DENIED */ && !(flags & OPEN_READONLY)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, 0x20019, &k);
-    if (r) { *err = (DWORD)r; return nullptr; }
+    if (r) { *err = (DWORD)(unread && r == ERROR_FILE_NOT_FOUND ? unread : r); return nullptr; }
     store *s = reg_store(k, flags, err, loc == LOC_CU && cn == "MY" ? my_cert_dir(!(flags & OPEN_READONLY)) : std::string());
     api<reg_close_t>("advapi32", "RegCloseKey")(k);
     if (s) {

@@ -604,6 +604,27 @@ static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags, uint64_t *c
     const DWORD now = old | FILE_ATTRIBUTE_ARCHIVE | (create ? flags & 0x106 /* HIDDEN | SYSTEM | TEMPORARY */ : 0);
     return now != old ? now : 0;
 }
+/* what CREATE_ALWAYS with FILE_ATTRIBUTE_NORMAL does to a file besides emptying it, for savers that empty nothing first (tt_save_file). h is the open
+ * file; *attrs 0: may it get new contents (0 or the Win32 error), and the attributes to store afterwards; else: they are stored */
+DWORD tt_file_anew(HANDLE h, DWORD *attrs)
+{
+    extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    struct stat st;
+    if (!o || fstat(o->u.file.fd, &st) || !S_ISREG(st.st_mode)) return 0;
+    if (*attrs) {
+        tt_dos_attrib d;
+        tt_dos_attrib_get(o->u.file.fd, &d);   /* the creation date a program has set stays */
+        d.attrs = *attrs;
+        tt_dos_attrib_set(o->u.file.fd, d);
+        return 0;
+    }
+    uint64_t created;
+    const DWORD a = attrs_of_new_contents(o->u.file.fd, true, FILE_ATTRIBUTE_NORMAL, &created);
+    if (a == NEW_CONTENTS_REFUSED) return ERROR_ACCESS_DENIED;
+    *attrs = a;
+    return st.st_size && tt_vm_file_is_mapped(st.st_dev, st.st_ino) ? 1224 /* ERROR_USER_MAPPED_FILE */ : 0;
+}
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
  * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
  * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants
@@ -1788,6 +1809,7 @@ static uint8_t sync_waits(tt_object *o, int fd)
     return w;
 }
 extern int64_t tt_pipe_anon_io(tt_object *o, void *buf, DWORD n, bool write);   /* pipe.cpp */
+extern int tt_pipe_anon_mode(tt_object *o);   /* pipe.cpp */
 /* the last CloseHandle came between the look-up of the handle and the tt_sio_on it waits for: the call ends as with a broken
  * pipe, since nobody could end it any more (bug: a read of a pipe whose writer lives hung for ever) */
 static bool closed_before(tt_object *o) { return o->u.file.fd > 2 && __atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0; }
@@ -1935,7 +1957,10 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) r = tt_console_read_bytes(o.get(), buf, n, true);
     else if (const uint8_t w = sync_waits(o.get(), fd); w == 1) {
         tt_sio_on on(o.get()); tt::SyncIo sio;
-        r = closed_before(o.get()) ? 0 : sio.read(fd, buf, n, &o->u.file.waits);
+        /* 0 bytes of an anonymous pipe wait for data, and take none (26100, run 25 HM 2, HW 2) */
+        struct pollfd pf = { fd, POLLIN, 0 };
+        if (!n && tt_pipe_anon_mode(o.get()) >= 0) do r = closed_before(o.get()) ? 0 : std::min(sio.poll(&pf, 1, -1), 0); while (r < 0 && errno == EINTR);
+        else r = closed_before(o.get()) ? 0 : sio.read(fd, buf, n, &o->u.file.waits);
     }
     else if (__builtin_expect(w == 3, 0)) {
         r = tt_pipe_anon_io(o.get(), buf, n, false);

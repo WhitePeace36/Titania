@@ -2020,6 +2020,7 @@ struct tt_wait_q {
 /* WaitOnAddress stack waiters also chain onto tt_thread::wait_q with low bit 1 so TerminateThread
  * and SEH/longjmp unwind unlink them cleanly without touching include/titania.h. */
 static void addr_waiter_cancel(void *w, void **outer_out);
+extern void tt_iocp_wait_cancel(void *block, void **outer);   /* iocp.cpp: a wait for a completion port has low bits 2 */
 static bool addr_waiter_linked(void *w);
 /* A signaller claims a wait block with Q_CLAIMING, consumes the object(s), unlinks the entries
  * whose objects it holds locked and only then publishes the result (release): the waiter needs
@@ -3405,6 +3406,7 @@ static WINAPI int tt_TitaniaTestWaitQueued(HANDLE thread)
     if (!o || !o->u.thread.t) return -1;
     void *p = __atomic_load_n(&o->u.thread.t->wait_q, __ATOMIC_ACQUIRE);
     if (!p) return 0;
+    if ((uintptr_t)p & 2) return 1;   /* in a completion port */
     if ((uintptr_t)p & 1) return addr_waiter_linked((void *)((uintptr_t)p & ~(uintptr_t)1)) ? 1 : 0;
     return (int)((tt_wait_q *)p)->nlinked;
 }
@@ -3755,6 +3757,7 @@ static void cancel_wait(tt_thread *t)
             p = outer;
             continue;
         }
+        if ((uintptr_t)p & 2) { tt_iocp_wait_cancel((void *)((uintptr_t)p & ~(uintptr_t)3), &p); continue; }
         tt_wait_q *q = (tt_wait_q *)p;
         /* nobody satisfies it from now on. A signaller that claimed it first finishes under its object lock
          * (never a stopped thread: object locks are no-suspend regions): what it consumed went to the thread
@@ -3795,13 +3798,13 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
 #endif
     void *p = __atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);
     while (p) {
-        uintptr_t qa = (uintptr_t)p & ~(uintptr_t)1;
+        uintptr_t qa = (uintptr_t)p & ~(uintptr_t)3;
 #ifdef __x86_64__
         bool drop = on_sys
             ? (qa >= slo && qa <= shi && qa < sp)
             : on_ntb
             ? (qa >= nlo && qa <= nhi && qa < sp)
-            : ((has_sys && qa >= slo && qa <= shi) || (has_ntb && qa >= nlo && qa < tt_ntb_stack_cur) ||
+            : ((has_sys && qa >= slo && qa < tt_sys_stack_cur) || (has_ntb && qa >= nlo && qa < tt_ntb_stack_cur) ||
                ((!lo || !hi || (qa >= lo && qa < hi)) && qa < sp));
         if (!drop) break;
 #else
@@ -3811,6 +3814,8 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
         void *outer;
         if ((uintptr_t)p & 1) {
             addr_waiter_cancel((void *)qa, &outer);
+        } else if ((uintptr_t)p & 2) {
+            tt_iocp_wait_cancel((void *)qa, &outer);
         } else {
             tt_wait_q *q = (tt_wait_q *)p;
             outer = q->outer;
@@ -3850,6 +3855,9 @@ void tt_thread_end_self(tt_thread *t)
 /* t: the calling thread */
 void tt_thread_finished(tt_thread *t)
 {
+    /* before its code is published: ExitProcess that stops waiting for it from here on keeps that code (tt_thread_terminated_at_exit;
+     * bug: it published the code of the process behind it) */
+    if (!tt_thread_end_of(t)->exit_ft) tt_thread_end_self(t);
     tt_proclist_thread_remove((DWORD)t->tid);
     cancel_wait(t);
     abandon_mutexes(t);
@@ -3857,7 +3865,6 @@ void tt_thread_finished(tt_thread *t)
     extern void tt_heap_thread_end(void);   /* kernel32_heap.cpp */
     tt_heap_thread_end();
     tt_apc_drain_free(t);
-    if (!tt_thread_end_of(t)->exit_ft) tt_thread_end_self(t);
     tt_object *o = t->handle_obj;
     if (!o) {
         __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);
@@ -5481,6 +5488,7 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         w->target = nullptr;
         w->iocp = iocp_obj;
         w->queued_tag = 0;
+        tt_nosuspend_enter();   /* (ended while the packet fires, it stayed so: every later cancel and association waited for good) */
         __atomic_store_n(&w->state, (uint32_t)WCP_FIRING, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&w->lock);
         if (stale_iocp) tt_object_release(stale_iocp);
@@ -5500,6 +5508,7 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         }
         pthread_mutex_unlock(&w->lock);
         if (__builtin_expect(waited, 0)) tt_futex_wake(&w->state, INT32_MAX);
+        tt_nosuspend_leave();
         if (drop_iocp) tt_object_release(drop_iocp);
         *already_signaled = true;
         return 0;
@@ -6161,7 +6170,7 @@ struct alignas(64) addr_bucket {
 static addr_bucket addr_buckets[1024];
 static addr_bucket cv_buckets[1024];
 /* what the calling thread sleeps for on `word`, for the frame trace (the wait block is linked until the wait is over); "": time, or a
- * wake that has no block (Sleep, a completion port, a keyed event); NULL: no wait of this kind */
+ * wake that has no block (Sleep, a keyed event); NULL: no wait of this kind */
 __attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
@@ -6171,6 +6180,7 @@ __attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
         const addr_bucket *b = ((const addr_waiter *)(block - 1))->bucket;
         return b >= cv_buckets && b < cv_buckets + 1024 ? "a condition variable" : "an address";
     }
+    if (block & 2) return "a completion port";
     const tt_wait_q *q = (const tt_wait_q *)block;
     if (__atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED)) return "a message";
     if (!q || !q->count) return "";

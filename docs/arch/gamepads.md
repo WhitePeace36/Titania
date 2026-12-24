@@ -25,6 +25,10 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   after a quiet spell is written at once. The writes run on a thread of their own (`tt-motors`, started with the first
   vibration), so a slow device holds up no input. The kernel keeps `FF_GAIN` after a program's end: a process sets it to
   full before its first effect, unless it chose a gain itself.
+- **DirectInput and the foreground:** a `DISCL_FOREGROUND` controller, keyboard or mouse is unacquired when its window stops
+  being the active one (`tt_dinput_foreground_lost`, before the activation messages), not at the program's next call:
+  `DIERR_INPUTLOST` once, then `DIERR_NOTACQUIRED`. If another thread took the foreground, that waits until the window's
+  thread looks at its messages; controller events are applied meanwhile.
 - **User indices** are assigned on connect and kept until that pad disconnects; then the first pad without one gets it.
 - **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
   `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`
@@ -85,8 +89,12 @@ tools) talks to `/dev/hidraw*`.
   are stable; unplugged devices stay as phantoms.
 - **Reads**: each handle with read access has a ring of `HidD_SetNumInputBuffers` reports filled
   by a native reader thread; overlapped reads complete from it or wait.
-- **Hotplug**: inotify on `/dev` (the hidraw nodes) drives `CM_Register_Notification` callbacks and
-  `WM_DEVICECHANGE` for `RegisterDeviceNotification` windows.
+- **Hotplug** (the watcher of `src/devenum.cpp`): inotify on `/dev` (hidraw) and `/dev/input` (event nodes), or the kernel's uevents
+  while no inotify instance is free, drives `CM_Register_Notification` callbacks and `WM_DEVICECHANGE`: arrival and removal for
+  `RegisterDeviceNotification` windows, one `DBT_DEVNODES_CHANGED` per burst (until 50 ms are quiet, 500 ms at most) for every top-level
+  window, sent without waiting. A device that went and came back within the burst (another inode, another joystick id) gives removal, then arrival.
+- **A pad without a hidraw node** (xpad, a virtual pad) is a HID device too, below its XUSB device, with the path raw input and DirectInput
+  give it and raw input's report descriptor (`tt_hid_pads`). Its handles answer queries; opening it to read or write is `ERROR_ACCESS_DENIED`.
 - `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
 - **winusb.dll** (`src/winusb.cpp`): USB devices of the host are listed with a WinUSB interface (`src/devenum.cpp`) and used through
   usbfs, opened only when a program opens one. An interface that a Linux driver holds is taken only with `TITANIA_WINUSB_DETACH=1`.

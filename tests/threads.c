@@ -1276,7 +1276,7 @@ static int process_info_tests(void)
     {   /* ProcessUserPointerAuthPolicy (17) is ARM64-only; SEHOP (18) on by default (Windows 10.0.26100) */
         DWORD pf = 0x55;
         SetLastError(0); PCHECK(!GetProcessMitigationPolicy(self, (PROCESS_MITIGATION_POLICY)17, &pf, 4) && GetLastError() == ERROR_NOT_SUPPORTED);
-        SetLastError(0); PCHECK(!SetProcessMitigationPolicy((PROCESS_MITIGATION_POLICY)17, &pf, 4) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0); PCHECK(!SetProcessMitigationPolicy((PROCESS_MITIGATION_POLICY)17, &pf, 4) && GetLastError() == ERROR_INVALID_PARAMETER);   /* own-tests, sweep240 UserPointerAuth.* */
         PCHECK(GetProcessMitigationPolicy(self, (PROCESS_MITIGATION_POLICY)18, &pf, 4) && (pf & 1));
     }
     SetLastError(0); PCHECK(!SetProcessMitigationPolicy(ProcessDEPPolicy, &dep, sizeof dep));
@@ -1294,7 +1294,7 @@ static int process_info_tests(void)
     PCHECK(!GetProcessMitigationPolicy(self, ProcessExtensionPointDisablePolicy, &ep, 2));
     PCHECK(!GetProcessMitigationPolicy(ev, ProcessExtensionPointDisablePolicy, &ep, 4));
     ULONG64 om[2] = { 5, 5 };
-    PCHECK(GetProcessMitigationPolicy(self, ProcessMitigationOptionsMask, om, sizeof om) && !om[0] && !om[1]);
+    PCHECK(GetProcessMitigationPolicy(self, ProcessMitigationOptionsMask, om, sizeof om) && om[0] == 0x3333333333333303ull && om[1] == 0x0333333333333330ull);   /* own-tests, sweep240 get.OptionsMask */
     PCHECK(GetProcessMitigationPolicy(self, ProcessMitigationOptionsMask, om, 8));
     /* one state: kernel32's view is ProcessMitigationPolicy (52), {Policy, Flags} */
     ULONG mi[2] = { ProcessExtensionPointDisablePolicy, 0 };
@@ -1305,11 +1305,13 @@ static int process_info_tests(void)
     PROCESS_MITIGATION_FONT_DISABLE_POLICY fd = { 0 };
     PCHECK(GetProcessMitigationPolicy(self, ProcessFontDisablePolicy, &fd, sizeof fd) && fd.DisableNonSystemFonts == 1);
     mi[1] = 3; PCHECK(sip(full, 52, mi, 8) == 0);                              /* adds AuditNonSystemFontLoading */
-    PCHECK(GetProcessMitigationPolicy(self, ProcessFontDisablePolicy, &fd, sizeof fd) && fd.Flags == 3);
+    PCHECK(GetProcessMitigationPolicy(self, ProcessFontDisablePolicy, &fd, sizeof fd) && fd.Flags == 1);   /* on: no audit bit (own-tests, sweep240 set.FontDisable.flags_3) */
     mi[1] = 2; PCHECK(sip(self, 52, mi, 8) == (LONG)0xC0000022);              /* would clear bit 0 */
     mi[1] = 0; PCHECK(sip(self, 52, mi, 8) == (LONG)0xC0000022);
-    mi[1] = 0; PCHECK(qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 3);
+    mi[1] = 0; PCHECK(qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 1);
     fd.Flags = 1; SetLastError(0);
+    PCHECK(SetProcessMitigationPolicy(ProcessFontDisablePolicy, &fd, sizeof fd));   /* what it is (own-tests) */
+    fd.Flags = 0; SetLastError(0);
     PCHECK(!SetProcessMitigationPolicy(ProcessFontDisablePolicy, &fd, sizeof fd) && GetLastError() == ERROR_ACCESS_DENIED);
     fd.Flags = 3; PCHECK(SetProcessMitigationPolicy(ProcessFontDisablePolicy, &fd, sizeof fd));   /* the same again */
     static const int bad_pol[] = { ProcessDEPPolicy, ProcessMitigationOptionsMask, 19, 1000, -1, (int)0x80000000 };
@@ -1319,12 +1321,12 @@ static int process_info_tests(void)
         PCHECK(qip(self, 52, mi, 8, NULL) == (LONG)(bad_pol[i] == ProcessDEPPolicy ? 0xC00000BB : 0xC000000D));
     }
     mi[0] = 18; mi[1] = 0;                                                      /* the last policy (ProcessSEHOPPolicy) */
-    PCHECK(sip(self, 52, mi, 8) == 0 && qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 0);
+    PCHECK(sip(self, 52, mi, 8) == (LONG)0xC00000BB && qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 0);   /* (the set: own-tests) */
     mi[0] = ProcessFontDisablePolicy;
     PCHECK(sip(self, 52, mi, 4) == (LONG)0xC0000004 && sip(self, 52, mi, 12) == (LONG)0xC0000004);
     PCHECK(sip(self, 52, NULL, 8) == (LONG)0xC0000004);
     PCHECK(qip(self, 52, mi, 4, &ret) == (LONG)0xC0000004 && ret == 8);
-    PCHECK(qip(qonly, 52, mi, 8, NULL) == 0 && mi[1] == 3);
+    PCHECK(qip(qonly, 52, mi, 8, NULL) == 0 && mi[1] == 1);   /* own-tests */
     PCHECK(sip(qonly, 52, mi, 8) == (LONG)0xC0000022);
     /* ThreadDynamicCodePolicy: the ACG opt-out works once ProcessDynamicCodePolicy allows it, and reads back */
     DWORD odc = 1; HANDLE cur = GetCurrentThread();

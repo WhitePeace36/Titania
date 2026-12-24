@@ -626,7 +626,7 @@ DWORD tt_sa_check(const void *sa)
     sd_snap v;
     return !sd ? 0 : sd_copy(v, sd) ? creator_error(v) : v.err;
 }
-DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl)
+DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl, bool null_sacl)
 {
     if (!sa) return 0;
     own = { sizeof own, nullptr, ((const SA_ *)sa)->inherit };
@@ -635,7 +635,7 @@ DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl)
         if (!sd_copy(v, p)) return v.err;
         const bool empty = v.part[2] && !((const ACL_ *)v.part[2])->AceCount;
         sacl = (v.ctrl & 0x10) && !empty && sacl_needs_privilege((const ACL_ *)v.part[2]);
-        if (empty_sacl && empty && !priv_enabled(8)) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
+        if ((empty ? empty_sacl : null_sacl && !v.part[2]) && !priv_enabled(8)) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
         if (DWORD e = creator_error(v)) return e;
         sd = build_sd(v, 0xF);
         own.sd = sd.data();
@@ -837,6 +837,20 @@ DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, 
     DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g, wr_only);
     if (!e && granted_out) *granted_out = g;
     return e;
+}
+/* May the image file be started or loaded (desired)? ERROR_ACCESS_DENIED only if an access list that a program set on this very file
+ * says no: a file without a descriptor, on a file system that keeps none or with what it inherited is not refused here (PCR-1) */
+DWORD tt_file_own_dacl_denies(const char *upath, DWORD desired)
+{
+    const DWORD e = tt_file_xattr_access_check(upath, false, desired, nullptr);
+    if (!e) return 0;
+    stored_t st = stored_sd(-1, upath);
+    sd_view v;
+    if (st.sd.empty() || !view_sd((const SD_ *)st.sd.data(), st.sd.size(), v) || !(v.ctrl & 4) || !v.part[3]) return 0;
+    const ACL_ *a = (const ACL_ *)v.part[3]; const BYTE *p = (const BYTE *)(a + 1);
+    if (!a->AceCount && !st.dyn) return e;   /* set, and nobody is in it */
+    for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (!(p[1] & 0x10 /* INHERITED_ACE */)) return e;
+    return 0;
 }
 /* a Windows path's file: the Unix path, or the error */
 static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)

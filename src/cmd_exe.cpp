@@ -964,11 +964,14 @@ std::vector<ws> words(const ws &s)
 bool sw(const ws &w, const char16_t *name) { return w.size() > 1 && (w[0] == '/' || w[0] == '-') && ieq(w.substr(1), name); }
 
 int syntax_error(const IO &io) { fail(io, u"The syntax of the command is incorrect.\n"); return 1; }
+/* del's and rd's question; an answer that no console showed is printed (q1440.plain.del *.*|n) */
 bool confirm(const IO &io, const ws &q)
 {
     say(io, q);
     ws line;
     if (!read_line(io.in, line)) { say(io, u"\n"); return false; }
+    DWORD m;
+    if (!GetConsoleMode_()(io.in, &m)) say(io, line + u"\n");
     line = trim(line);
     return !line.empty() && (line[0] == 'y' || line[0] == 'Y');
 }
@@ -1259,6 +1262,9 @@ DWORD remove_tree(const ws &d, const ws &shown, const IO &io)
             if ((f.attr & 0x01) && !(f.attr & 0x400) && is_regular_unix_file(p)) {
                 SetFileAttributesW_()(W(p), f.attr & ~0x01u);
                 if (!DeleteFileW_()(W(p))) { SetFileAttributesW_()(W(p), f.attr); ok = false; }
+            } else if (GetLastError_()() == 32) {   /* q1440.used.opened_exclusively.rd /s /q dir */
+                fail(io, shown + p.substr(d.size()) + u" - " + sys_text(32));
+                told_one = true;
             } else ok = false;
         }
     }
@@ -1307,7 +1313,7 @@ int b_rd(const ws &rest, const IO &io)
             continue;
         }
         if (s) {
-            if (!q && !confirm(io, a + u", Are you sure (Y/N)? ")) continue;
+            if (!q && !confirm(io, a + u", Are you sure (Y/N)? ")) { rc = 1; continue; }
             bool link = attrs(d) & 0x400;   /* rd /s on a directory symlink: the link only, as Windows */
             const ws shown = a.size() > 1 && (a.back() == '\\' || a.back() == '/') ? a.substr(0, a.size() - 1) : a;
             const DWORD e = !link ? remove_tree(d, shown, io) : RemoveDirectoryW_()(W(d)) ? 0 : 5;
@@ -1322,14 +1328,15 @@ int b_rd(const ws &rest, const IO &io)
 }
 
 /* del: files matching each name (a directory: its files), /s in subdirectories too */
-int del_in(const ws &dir, const ws &pat, bool sub, bool force, const IO &io, int &deleted)
+int del_in(const ws &dir, const ws &pat, bool sub, bool force, bool ask, const IO &io, int &deleted)
 {
     if ((sub || pat.find_first_not_of(u"*?.") == ws::npos) && tt_host_protected(W(dir))) { fail(io, u"Access is denied - " + dir + u"\n"); return 0; }
     DWORD broke;
     for (const FindData &f : find(dir + pat, &broke)) {
         if (f.attr & 0x10) continue;
         ws p = dir + ws((const char16_t *)f.name);
-        if ((f.attr & 0x01) && !force) { fail(io, u"Access is denied - " + p + u"\n"); continue; }
+        if (ask && !confirm(io, p + u", Delete (Y/N)? ")) continue;
+        if ((f.attr & 0x01) && !force) { fail(io, p + u"\n" + sys_text(5)); continue; }   /* q1440.ro.del * */
         BOOL gone = DeleteFileW_()(W(p));
         const DWORD e = gone ? 0 : GetLastError_()();
         if (!gone && (f.attr & 0x01) && !(f.attr & 0x400) && is_regular_unix_file(p)) {
@@ -1344,32 +1351,31 @@ int del_in(const ws &dir, const ws &pat, bool sub, bool force, const IO &io, int
     if (broke && broke != 5) fail(io, dir + pat + u"\n" + sys_text(broke));   /* 5: nothing is said (q1440.prog.del_s_q.subfolder_denied_with_a_file) */
     if (sub)
         for (const FindData &f : find(dir + u"*"))
-            if ((f.attr & 0x10) && !(f.attr & 0x400)) del_in(dir + ws((const char16_t *)f.name) + u"\\", pat, true, force, io, deleted);   /* links: not entered */
+            if ((f.attr & 0x10) && !(f.attr & 0x400)) del_in(dir + ws((const char16_t *)f.name) + u"\\", pat, true, force, ask, io, deleted);   /* links: not entered */
     return 0;
 }
 int b_del(const ws &rest, const IO &io)
 {
-    bool s = false, q = false, f = false;
+    bool s = false, q = false, f = false, ask = false;
     std::vector<ws> names;
     for (const ws &w : words(rest)) {
         if (sw(w, u"s")) s = true;
         else if (sw(w, u"q")) q = true;
         else if (sw(w, u"f")) f = true;
-        else if (sw(w, u"p")) {}
+        else if (sw(w, u"p")) ask = true;
         else if (w.size() > 1 && w[0] == '/' && lc(w[1]) == 'a') {}
         else names.push_back(unquote(w));
     }
     if (names.empty()) return syntax_error(io);
-    int rc = 0;
+    int rc = 0, deleted = 0;
     for (ws n : names) {
         if (n != u"." && n != u".." && n.find_first_not_of(u" .") == ws::npos) { fail(io, u"Could Not Find " + n + u"\n"); continue; }   /* not the current directory */
         ws full = full_path(n), dir, pat;
         if (is_dir(full)) { dir = full.back() == '\\' ? full : full + u"\\"; pat = u"*"; }
         else { dir = dir_of(full); pat = full.substr(dir.size()); }
-        if (!dir.empty() && !is_dir(dir)) { fail(io, u"The system cannot find the path specified.\n"); rc = 1; continue; }
-        if ((pat == u"*" || pat == u"*.*") && !q && !confirm(io, dir + u"*, Are you sure (Y/N)? ")) continue;
-        int deleted = 0;
-        del_in(dir, pat, s, f, io, deleted);
+        if (!dir.empty() && !is_dir(dir)) { fail(io, pat.empty() ? u"The system cannot find the file specified.\n" : u"The system cannot find the path specified.\n"); rc = 1; continue; }
+        if ((pat == u"*" || pat == u"*.*") && !q && !confirm(io, dir + pat + u", Are you sure (Y/N)? ")) { rc = 1; continue; }
+        del_in(dir, pat, s, f, ask, io, deleted);
         if (!deleted && find(dir + pat).empty()) fail(io, u"Could Not Find " + dir + pat + u"\n");
     }
     return rc;
@@ -2339,7 +2345,7 @@ int run_simple(ws text, IO io, int &el_policy)
     HANDLE p = spawn(W(path), text, io, &err_code);
     if (!p) {
         if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode | CMD_CON_OUT_MODE);
-        if (err_code == 193) { fail(io, u"This version of " + prog + u" is not compatible with the version of Windows you're running.\n"); return 216; }
+        if (err_code == 193 || err_code == 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */) { fail(io, u"This version of " + prog + u" is not compatible with the version of Windows you're running.\n"); return 216; }
         fail(io, u"The system cannot execute the specified program.\n");
         return 1;
     }

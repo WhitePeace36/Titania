@@ -8,7 +8,9 @@
  * another process changed it skipped certificates or gave them twice; TLS went on with the roots of an unreadable Root store.
  *   (no argument)                       makes the certificate and the server, starts the processes that verify
  *   check PORT EXPECTED [KEY EXPECTED]  one of those; EXPECTED: the user's engine, the machine's, TLS, each T trusted,
- *                                       D distrusted, U unreadable, - not looked at; KEY gets its access back in between */
+ *                                       D distrusted, U unreadable, - not looked at; KEY gets its access back in between
+ *   hive make | EXPECTED                as check, with its own server, for a prefix whose hive files cannot be read (CT-9): "make"
+ *                                       trusts the certificate as the machine, distrusts it as the user and keeps it in tt1440.pfx */
 #define SECURITY_WIN32
 #include <winsock2.h>
 #include <windows.h>
@@ -801,6 +803,41 @@ static PCCERT_CONTEXT make_cert(const char *cn)
     return c;
 }
 
+static void serve(PCCERT_CONTEXT c)
+{
+    struct sockaddr_in a = { AF_INET }; int al = sizeof a;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(c && !bind(listener, (struct sockaddr *)&a, sizeof a) && !listen(listener, 8) && !getsockname(listener, (struct sockaddr *)&a, &al));
+    port = ntohs(a.sin_port);
+    CloseHandle(CreateThread(NULL, 0, server, (void *)c, 0, NULL));
+}
+/* Bug (CT-9): a hive file that could not be read at the start gave a registry without any Disallowed key, "not found" */
+static void test_hive(const char *want)
+{
+    static BYTE pfx[16384]; CRYPT_DATA_BLOB b = { sizeof pfx, pfx }; DWORD n = 0;
+    if (!strcmp(want, "make")) {
+        HCRYPTPROV p; HCRYPTKEY k;
+        CHECK(CryptAcquireContextW(&p, L"tt1440", MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET) && CryptGenKey(p, AT_KEYEXCHANGE, (2048u << 16) | CRYPT_EXPORTABLE, &k));
+        CryptDestroyKey(k); CryptReleaseContext(p, 0);
+        PCCERT_CONTEXT c = make_cert("CN=tt1440");
+        HCERTSTORE m = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+        CHECK(CertAddCertificateContextToStore(m, c, CERT_STORE_ADD_ALWAYS, NULL) && PFXExportCertStoreEx(m, &b, L"x", NULL, EXPORT_PRIVATE_KEYS));
+        HANDLE f = CreateFileA("tt1440.pfx", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(WriteFile(f, pfx, b.cbData, &n, NULL) && CloseHandle(f));
+        CHECK(put(LM, "Root", c) && put(CU, "Disallowed", c));
+        return;
+    }
+    HANDLE f = CreateFileA("tt1440.pfx", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(ReadFile(f, pfx, sizeof pfx, &n, NULL) && CloseHandle(f));
+    b.cbData = n;
+    subject = CertEnumCertificatesInStore(PFXImportCertStore(&b, L"x", PKCS12_NO_PERSIST_KEY), NULL);
+    CHECK(subject);
+    if (fails) return;
+    serve(subject);
+    check(want);
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wsa;
@@ -811,6 +848,11 @@ int main(int argc, char **argv)
         CHECK(find_subject());
         check(argv[3]);
         if (argc > 5) { CHECK(set_access(argv[4], ALLOWED)); check(argv[5]); }
+        return fails;
+    }
+    if (argc > 2 && !strcmp(argv[1], "hive")) {
+        test_hive(argv[2]);
+        if (!fails) printf("HIVE OK\n");
         return fails;
     }
     if (argc > 1 && !strcmp(argv[1], "distrust")) return !find_subject() || !put(CU, "Disallowed", subject);

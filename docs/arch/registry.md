@@ -16,7 +16,9 @@ apply the log's new records on their next registry call. A counter per hive in t
 load; a writer applies the others' records before appending its own, so all processes see one
 order and no update is lost. RegNotifyChangeKeyValue sees other processes' changes through a
 native thread waiting on a futex word in the same page. A log over 1 MiB, and the changes left at
-process exit, are folded into a new snapshot (temp file + rename) with the next epoch; a log whose
+process exit, are folded into a new snapshot (temp file + rename) with the next epoch (not when all that the process
+wrote is not for the snapshot: volatile keys, values that were there already, `folds_in`; the log holds up to 64 KB of that, as every
+start replays it; but a snapshot that another tool rewrote is written in Titania's format again); a log whose
 epoch is older than its snapshot (a crash between the two renames) is ignored, and the one that belongs to the snapshot,
 still named `<log>.new`, is read instead; the next writer renames it (`finish_compaction`). Volatile keys
 (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
@@ -140,8 +142,8 @@ their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegRep
 `NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive's file is written anew
 (temp file, fsync, rename) by each change, before the call returns, and by nothing else. The files of the hives below `HKLM` are listed in a
 private volatile key (`mount_files`; one below `HKEY_USERS` as `USER\<name>`), so every process can change and unload them; an application hive another process
-has changed is read again first (`refresh_private_hives`). A file loaded below `HKEY_USERS` is in use (Windows 11 26100,
-`q1440.hives.*`): the same name and file again is 0, another file 5, another name or `RegLoadAppKey` 32; a missing or empty file is a new hive there.
+has changed is read again first (`refresh_private_hives`). A loaded file is in use (Windows 11 26100,
+`q1440.hives.*`, `q1440.hive.*`): the same name and file again is 0, another name or process 32, `RegLoadAppKey` too (not recorded and allowed: of a file another process loaded below `HKLM`); another file under the name 5 below `HKEY_USERS`, 183 below `HKLM` (not recorded); a missing or empty file is a new hive below `HKEY_USERS`.
 After `RegReplaceKey` the loaded hive goes on in the old file, the new one is what is loaded next. A key's class name is a `#class="..."` line (a `K` record in the log; older builds
 skip both). Names of `Nt*Key` may hold NULs: such a key or value is one of its own, `\x00` in the files.
 
@@ -160,7 +162,9 @@ while the registry lock (and, in a write, the hive's flock) is held: names and d
 Change notifications (`add_watch`): the first one of a handle fixes filter and subtree for the later ones; the event is
 reset; a change, the last close of the handle, or the end of the calling thread (not with
 `REG_NOTIFY_THREAD_AGNOSTIC`) completes one, with `NtNotifyChangeKey`'s IO_STATUS_BLOCK and APC (at the thread's end 10Bh
-and no APC). A thread agnostic one with an event never touches the IO_STATUS_BLOCK, one with an APC alone is refused.
+and no APC; else the block and the event of a call with an APC stay untouched until it is delivered). A thread agnostic one never touches the
+IO_STATUS_BLOCK; with an APC or without an event it is refused. Setting a value to the type and data it has does not
+complete one that watches the key itself with an event (a watch of a tree above it, one without an event, or a call that waits: not recorded, completed).
 
 ## Security
 

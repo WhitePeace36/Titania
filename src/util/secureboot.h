@@ -164,8 +164,8 @@ inline uint32_t tt_efi_secureboot_shared(void)
     if (v < 0) {
         v = (int)tt_efi_secureboot_read(&known);
         snprintf(line, sizeof line, "%s %d\n", boot, v);
-        /* emptied first: a reader sees nothing or the whole line */
-        if (known && (ftruncate(fd, 0) || pwrite(fd, line, 39, 0) != 39) && ftruncate(fd, 0)) { /* read again next time */ }
+        /* emptied first: a reader sees nothing, zeros or the whole line (tt_fd_fill: a write alone may take a huge page) */
+        if (known && (ftruncate(fd, 0) || !tt_fd_fill(fd, 39) || pwrite(fd, line, 39, 0) != 39) && ftruncate(fd, 0)) { /* read again next time */ }
     }
     tt_flock_close_ns(fd);
     return (uint32_t)v;

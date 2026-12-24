@@ -19,6 +19,7 @@
 #include "util/filetime.h"
 #include "util/fd_io.h"
 #include "util/traced.h"
+#include "iocp_post.h"
 #include "util/fd_sync.h"
 #include "util/fnv1a.h"
 #include "util/dir_sort.h"
@@ -66,6 +67,7 @@
 #include <sys/uio.h>
 #include <sys/random.h>
 #include <time.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <memory>
 #include <wctype.h>
@@ -94,6 +96,8 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cp
 extern "C" uint32_t tt_process_cookie(void);   /* kernel32.cpp */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret);   /* ntdll_sysinfo.cpp */
 int tt_kernel_info_caller(void);   /* security.cpp */
+bool tt_admin_enabled(void);       /* security.cpp */
+std::string tt_process_user_sid(void);   /* security.cpp */
 extern bool tt_nt_resolve_symlinks(std::u16string &nt_path, bool ci, bool *is_dir_out, bool *trailing_dir_out);
 extern bool tt_mailslot_any(void);
 extern bool tt_mailslot_object_name(tt_object *o, std::u16string &out);
@@ -2704,7 +2708,6 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFileEx(HANDLE h, HANDLE ev, void *apc
     BOOLEAN single  = (flags & 0x02u /* SL_RETURN_SINGLE_ENTRY */) ? 1 : 0;
     return tt_NtQueryDirectoryFile(h, ev, apc, ctx, io, buf, len, cls, single, mask, restart);
 }
-extern void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
 extern void tt_ov_wake_if_needed(void *ovp);
 /* Synchronous completion for NtDeviceIoControlFile / NtFsControlFile: non-error statuses
  * (success, informational, warnings such as STATUS_BUFFER_OVERFLOW) write IOSB, signal Event,
@@ -2716,13 +2719,14 @@ static NTSTATUS_ nt_ioctl_complete_sync(tt_object *o, tt_object *ev, void *apc, 
     tt_object *port = o && !apc && ctx && !(st == 0 && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1))
                         ? __atomic_load_n(&o->port, __ATOMIC_ACQUIRE) : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
+    if (port) tt_iocp_announce(port);
     if (io) {
         if (tt_poke(&io->Information, info)) tt_poke<true>((ULONG_PTR *)&io->Pointer, (ULONG_PTR)(ULONG)st);
         tt_ov_wake_if_needed(io);
     }
     if (ev) tt_event_set(ev);
     if (apc) tt_nt_queue_apc(tt_current(), apc, ctx, io);
-    else if (port) tt_iocp_post(port, key, ctx, (DWORD)st, info);
+    else if (port) tt_iocp_post_announced(port, key, ctx, (DWORD)st, info);
     return st;
 }
 /* what the call says of a file system request that completed at once: an overlapped handle's STATUS_BUFFER_OVERFLOW is in
@@ -2874,7 +2878,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         tt_set_last_error(saved);
         return (NTSTATUS_)rc;
     }
-    if (o->type == TT_OBJ_FILE && o->u.file.pipe && (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */) {
+    if (o->type == TT_OBJ_FILE && (o->u.file.pipe ? (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */ : code == 0x11400C /* FSCTL_PIPE_PEEK */ && tt_pipe_anon_mode(o.get()) >= 0)) {
         o = tt::Ref();
         DWORD saved = tt_get_last_error();
         ULONG_PTR info = 0;
@@ -2991,7 +2995,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         /*  96 */ 12,  0, 10, 10,  3, 31,  1,  1,  0,  1, 31,  2, 10, 31,  0,  0,
         /* 112 */ 10, 31,  1,  6, 10,  3,  3,  6,  6,  2,  3,  3, 31,  0,  3,  0,
         /* 128 */ 20,  0,  0,  0,  0, 18,  3,  6,  3,  3, 11, 31,  1,  3,  0, 23,
-        /* 144 */  5,  1,  0,  3,  3,  1, 31,  8,  0,  6,  1,  0,  3,  6,  8,  1,
+        /* 144 */  5,  1,  0,  3,  1,  1, 31,  8,  0,  6,  1,  0,  3,  6,  8,  1,
         /* 160 */ 14,  0, 15,  1,  1,  1,  6, 15,  0, 31,  0, 23,  3, 30, 31, 14,
         /* 176 */  0,  0, 14, 31,  2, 14,  3, 21,  3, 29, 31,  0, 21,  3, 31,  0,
         /* 192 */  6, 10, 21,  6, 27,  6, 16, 31, 10,  8,  1,  0,  0,  0,  1,  9,
@@ -3026,6 +3030,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         const int who = tt_kernel_info_caller();
         if (who && cls != 148) return ST_ACCESS_DENIED;
         if (who == 1 || who == 2) { set_rl(0u); return who == 1 ? (NTSTATUS_)0xC00000A5 /* STATUS_BAD_IMPERSONATION_LEVEL */ : ST_ACCESS_DENIED; }
+        if (cls == 148 && !tt_admin_enabled()) { set_rl(0u); return ST_ACCESS_DENIED; }   /* at any integrity level (sweep251) */
     }
     if (cls == 0 && len != (TT_64 ? 64u : 44u)) {
         set_rl(TT_64 ? 64u : 44u);
@@ -3306,8 +3311,21 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         if (ret) memcpy(ret, &written, sizeof written);
         return ST_SUCCESS;
     }
+#if TT_64
+    case 148:   /* SystemFullProcessInformation: 57 with the user's SID and the full NT path */
+#endif
     case 5: case 57: {   /* SystemProcessInformation / SystemExtendedProcessInformation: all live prefix processes and their threads */
-        bool ext = (cls == 57);
+        const bool ext = cls != 5, full = cls == 148;
+        /* SYSTEM_PROCESS_INFORMATION_EXTENSION, behind the threads in 57 and 148 (recorded, sweep251); 148: the SID behind it, then the name */
+        struct SYS_PROC_EXT_ {
+            uint64_t DiskCounters[5], ContextSwitches;
+            ULONG Flags, UserSidOffset, PackageFullNameOffset, Pad;
+            uint8_t Energy[TT_64 ? 0x118 : 0x84];
+            ULONG_PTR SharedCommitCharge;
+            ULONG JobObjectId;
+            alignas(8) uint64_t ProcessSequenceNumber;
+        };
+        static_assert(sizeof(SYS_PROC_EXT_) == (TT_64 ? 0x170 : 0xD8) && offsetof(SYS_PROC_EXT_, SharedCommitCharge) == (TT_64 ? 0x158 : 0xC4), "SYSTEM_PROCESS_INFORMATION_EXTENSION");
         struct SYS_THREAD_INFO_ {
             alignas(8) LONGLONG KernelTime, UserTime, CreateTime;
             ULONG WaitTime;
@@ -3350,6 +3368,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             size_t s = path.find_last_of(u"\\/");
             return s == std::u16string::npos ? path : path.substr(s + 1);
         };
+        auto shown = [&](const std::u16string &path) { return full ? tt_fp::nt_path(path) : base_u16(path); };
         /* Windows sets ETHREAD.StartAddress (exposed in SystemProcessInformation) to ntdll!RtlUserThreadStart
          * for every user thread, while ETHREAD.Win32StartAddress (NtQueryInformationThread cls=9) holds the
          * EXE entry point or thread proc. Anti-cheats (NCGuard) cross-check both against each other. */
@@ -3366,9 +3385,9 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         {
             self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"", {} };
             if (tt_main_module && tt_main_module->win_path)
-                self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
+                self_p.name = shown((const char16_t *)tt_main_module->win_path);
             else if (tt_argv && tt_argv[0])
-                self_p.name = base_u16(wide(tt_argv[0]));
+                self_p.name = shown(wide(tt_argv[0]));
             uint64_t min_ct = 0;
             {
                 tt::ScopedRdLock rlk(tt_threads_lock);
@@ -3402,7 +3421,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         for (const tt_procinfo &pi : visible) {   /* in their order: Idle, System, this process, the others */
             if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
             uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
-            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, base_u16(wide(pi.image.c_str())), {}, pi.kernel };
+            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, shown(wide(pi.image.c_str())), {}, pi.kernel };
             if (pr.name.empty() && !pi.kernel) {
                 char cpath[64], cbuf[64] = {};
                 snprintf(cpath, sizeof cpath, "/proc/%u/comm", (unsigned)pi.pid);
@@ -3423,9 +3442,12 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         ULONG th_sz = ext ? (ULONG)sizeof(SYS_EXT_THREAD_INFO_) : (ULONG)sizeof(SYS_THREAD_INFO_);
         ULONG total = 0;
         std::vector<ULONG> entry_sizes(procs.size());
+        const std::string user = full ? tt_process_user_sid() : std::string(), local_system("\1\1\0\0\0\0\0\5\22\0\0\0", 12);
+        auto sid_of = [&](const proc_rec &p) -> const std::string & { return full && p.kernel ? local_system : user; };
+        auto name_at = [&](const proc_rec &p) { return (ULONG)sizeof(SYS_PROC_INFO_) + th_sz * (ULONG)p.threads.size() + (ext ? (ULONG)sizeof(SYS_PROC_EXT_) + (((ULONG)sid_of(p).size() + 7u) & ~7u) : 0u); };
+        auto name_max = [&](const proc_rec &p) { const ULONG n = (ULONG)p.name.size() * 2u + 2u; return p.name.empty() ? 0u : ext ? (n + 7u) & ~7u : n; };
         for (size_t i = 0; i < procs.size(); i++) {
-            ULONG sz = (ULONG)sizeof(SYS_PROC_INFO_) + th_sz * (ULONG)procs[i].threads.size() +
-                       (ULONG)(procs[i].name.size() + 1) * 2u;
+            ULONG sz = name_at(procs[i]) + (ext ? name_max(procs[i]) : (ULONG)(procs[i].name.size() + 1) * 2u);
             if (i + 1 < procs.size()) sz = (sz + 7u) & ~7u;
             entry_sizes[i] = sz;
             total += sz;
@@ -3532,9 +3554,18 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         for (size_t i = 0; i < procs.size(); i++) {
             const proc_rec &pr = procs[i];
             uint8_t *ep = b + pos;
-            ULONG name_off = (ULONG)sizeof(SYS_PROC_INFO_) + th_sz * (ULONG)pr.threads.size();
-            WCHAR *nm = (WCHAR *)(ep + name_off);
-            memcpy(nm, pr.name.c_str(), (pr.name.size() + 1) * 2);
+            WCHAR *nm = (WCHAR *)(ep + name_at(pr));
+            if (!pr.name.empty()) memcpy(nm, pr.name.c_str(), (pr.name.size() + 1) * 2);
+            if (ext) {
+                SYS_PROC_EXT_ e = {};
+                e.ContextSwitches = pr.threads.size();   /* (as the threads say) */
+                e.Flags = pr.pid && pr.kernel ? 2 : 0;
+                e.UserSidOffset = full ? (ULONG)sizeof e : 0;
+                e.ProcessSequenceNumber = pr.kernel ? !!pr.pid : pr.pid;   /* as ProcessTelemetryIdInformation's */
+                uint8_t *at = ep + sizeof(SYS_PROC_INFO_) + th_sz * pr.threads.size();
+                memcpy(at, &e, sizeof e);
+                if (full) memcpy(at + sizeof e, sid_of(pr).data(), sid_of(pr).size());
+            }
 
             SYS_PROC_INFO_ spi = {};
             spi.NextEntryOffset = (i + 1 < procs.size()) ? entry_sizes[i] : 0;
@@ -3542,7 +3573,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.NumberOfThreadsHighWatermark = (ULONG)pr.threads.size();
             spi.CreateTime = (LONGLONG)pr.create_time;
             spi.ImageName.Length = (USHORT)(pr.name.size() * 2);
-            spi.ImageName.MaximumLength = pr.name.empty() ? 0 : (USHORT)(pr.name.size() * 2 + 2);
+            spi.ImageName.MaximumLength = (USHORT)name_max(pr);
             spi.ImageName.Buffer = pr.name.empty() ? nullptr : nm;   /* Idle's: {0, 0, NULL} */
             spi.BasePriority = pr.kernel && !pr.pid ? 0 : 8;
             spi.UniqueProcessId = (HANDLE)(ULONG_PTR)tt_win_id(pr.pid);
@@ -3779,6 +3810,7 @@ LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
         if (!set) return ST_INVALID_INFO_CLASS;
         uint64_t cb; memcpy(&cb, d, 8);
         if (!TT_64 && cb > 0xFFFFFFFFull) return ST_INVALID_PARAMETER;
+        if (!TT_64 && cb) return ST_NOT_SUPPORTED;   /* (not recorded for a WoW64 process) */
         return tt_instr_set((void *)(uintptr_t)cb);
     }
     }
@@ -3816,7 +3848,7 @@ static LONG proc_debug_flags = -1;                                 /* ProcessDeb
  * the flags of each PROCESS_MITIGATION_POLICY 1-18. They are restrictions Titania does not enforce: validated, recorded
  * and read back; a policy once on cannot be turned off (STATUS_ACCESS_DENIED). Accepting them is deliberate:
  * Chromium-based launchers end a child process whose sandbox mitigations fail to apply. */
-static ULONG proc_mitigation[19];
+static ULONG proc_mitigation[19] = { 0, TT_64 ? 5u : 1u /* ASLR: bottom-up, high entropy */, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x100 /* UserShadowStack */ };
 static pthread_mutex_t proc_mitigation_lock = PTHREAD_MUTEX_INITIALIZER;
 ULONG tt_mitigation_flags(int policy)
 {
@@ -3825,6 +3857,28 @@ ULONG tt_mitigation_flags(int policy)
     ULONG f = proc_mitigation[policy];
     pthread_mutex_unlock(&proc_mitigation_lock);
     return f;
+}
+/* What a value becomes when it is set (recorded, sweep240: 0, 1, 2, 4, 8, 10h, 3 and 80000000h each in a new process). Every
+ * other value is not recorded and is taken as it is. */
+static NTSTATUS_ mitigation_value(int pol, ULONG &f)
+{
+    if (f != 3 && ((f & (f - 1)) || (f > 0x10 && f != 0x80000000))) return ST_SUCCESS;
+    /* always refused: bits, and for 12 (PayloadRestriction) every value */
+    static const ULONG bad[19] = { 0, 0x80000010, 0x80000010, 0x8000001C, 0x80000010, 0, 0x8000001E, 0x80000000, 0x80000000, 0x8000001C, 0x80000000, 0, 0, 0x8000001C, 0x80000000, 0x80000000, 0x8000001C, 0, 0 };
+    if ((f & bad[pol]) || pol == 12) return ST_INVALID_PARAMETER;
+    switch (pol) {
+    case 1: if (f & 1) f |= TT_64 ? 4 : 0; break;                          /* bottom-up alone does not take high entropy away */
+    case 2: if (f == 2 || f == 4) return ST_INVALID_PARAMETER; break;      /* exceptions of nothing */
+    case 3: if (f == 1 || f == 2) return ST_INVALID_PARAMETER; break;      /* both or none */
+    case 7: return f & 0x18 ? ST_NOT_SUPPORTED : ST_ACCESS_DENIED;         /* ControlFlowGuard, UserShadowStack: only at the start */
+    case 8:
+        if (f == 3) return ST_INVALID_PARAMETER;
+        if (f & 2) return ST_ACCESS_DENIED;                                /* StoreSignedOnly */
+        if (f & 0x19) f |= 4;                                              /* MitigationOptIn */
+        break;
+    case 15: return ST_ACCESS_DENIED;
+    }
+    return ST_SUCCESS;
 }
 /* DEP (0) and the options mask (5) are not policies with flags of their own (ProcessExecuteFlags; kernel32) */
 static bool mitigation_policy_ok(int p) { return p >= 1 && p <= 18 && p != 5; }
@@ -4454,8 +4508,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (h != (HANDLE)(LONG_PTR)-1) {
             DWORD ppid, st; if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
             if (cls == 20 && pid != (DWORD)tt_self_pid()) {
-                uint64_t n = 0;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
-                if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) {
+                uint64_t n = 1;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
+                if (tt_process_scope(pid) == TT_SCOPE_HOST) {}   /* Steam's client: what class 5 says, nobody answers there (bug: waited 5 s) */
+                else if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) {
                     uint64_t start; DWORD open;   /* (bug: of a stopped process none; its page has the count) */
                     if (!tt_proc_stopped((pid_t)pid) || !tt_process_handle_table(pid, &start, NULL, &open)) return e;
                     n = open;
@@ -5029,22 +5084,16 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
                   * {Version, Reserved, Callback} (Version and Reserved not checked); NULL takes it away.
                   * Called on every return to user mode (instrcb.cpp). Another process needs SeDebugPrivilege, as on
                   * Windows; the callback is set in it through its handle broker (an address there). WoW64 takes the
-                  * first DWORD as the callback and ignores the rest (Windows 11 26100, q1440.cb32.*); a 32-bit
-                  * callback is not called here, so setting one is STATUS_NOT_SUPPORTED (docs/IMPORT_GAPS.md). */
-        if (!TT_64) {
-            void *cb = nullptr;
-            memcpy(&cb, buf, sizeof cb);
-            if (cb) return ST_NOT_SUPPORTED;
-            if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-            return ST_SUCCESS;
-        }
+                  * first DWORD as the callback and ignores the rest (Windows 11 26100, q1440.cb32.*); one for another
+                  * process is not recorded there and stays STATUS_NOT_SUPPORTED (docs/IMPORT_GAPS.md). */
+        void *cb; memcpy(&cb, (uint8_t *)buf + (TT_64 && len == 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
+        if (!TT_64 && cb && !self_process(h)) return ST_NOT_SUPPORTED;
         if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-        void *cb; memcpy(&cb, (uint8_t *)buf + (len == 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
         extern LONG tt_instr_set(void *cb);
         if (self_process(h)) return tt_instr_set(cb);
         uint8_t d[24] = {}; uint64_t v = (uint64_t)(uintptr_t)cb; memcpy(d, &v, 8);
         bool reached; NTSTATUS_ st = tt_process_info_remote(h, true, cls, d, &reached);
-        return reached ? st : ST_NOT_SUPPORTED;   /* not a Titania process (or one that does not answer) */
+        return reached ? st : TT_64 ? ST_NOT_SUPPORTED : ST_SUCCESS;   /* not a Titania process (or one that does not answer) */
     }
     case 41: {   /* ProcessThreadStackAllocation: reserve a stack region and write StackBase back */
         struct PSAI { SIZE_T ReserveSize; SIZE_T ZeroBits; void *StackBase; };
@@ -5076,11 +5125,14 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 52: {   /* ProcessMitigationPolicy: PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}; flags only add up */
         if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
         int pol; ULONG f; memcpy(&pol, buf, 4); memcpy(&f, (uint8_t *)buf + 4, 4);
-        if (pol == 17) return ST_NOT_SUPPORTED;   /* ProcessUserPointerAuthPolicy: ARM64-only */
+        if (pol == 17 || pol == 18) return ST_NOT_SUPPORTED;   /* ProcessUserPointerAuthPolicy: ARM64-only; SEHOP: recorded, own-tests threads.c:1232 */
         if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
         if (!self_process(h)) return ST_ACCESS_DENIED;
+        if (NTSTATUS_ s = mitigation_value(pol, f)) return s;
         pthread_mutex_lock(&proc_mitigation_lock);
+        if ((f == 1 || f == 3) && (pol == 9 || pol == 13 || pol == 16)) { f = 1; proc_mitigation[pol] &= ~2u; }   /* on: the audit bit goes (sweep434 order.*) */
         bool clears = (proc_mitigation[pol] & ~f) != 0;
+        if (f == 3 && pol == 4) f = 1;   /* the same; an audit bit that is set already stays (not recorded) */
         if (!clears) proc_mitigation[pol] |= f;
         pthread_mutex_unlock(&proc_mitigation_lock);
         return clears ? ST_ACCESS_DENIED : ST_SUCCESS;
@@ -6425,9 +6477,9 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     std::vector<source> others;
     size_t count = (size_t)tt_handle_enum(NULL, 0, false);
     const uint64_t until = tt_monotonic_100ns() + 20000000;   /* 2 s for those that are starting, together */
-    for (DWORD pid : tt_visible_pids()) {
-        source s = { pid, 0, {} }; DWORD open;
-        if (pid == (DWORD)tt_self_pid() || !tt_process_handle_table(pid, &s.start, &s.t, &open, until)) continue;
+    for (const tt_procinfo &p : tt_visible_processes()) {
+        source s = { p.pid, 0, {} }; DWORD open;
+        if (p.pid == (DWORD)tt_self_pid() || !tt_listed_handle_table(p, &s.start, &s.t, &open, until)) continue;
         others.push_back(s); count += open;
     }
     ULONG total;
@@ -7679,8 +7731,10 @@ static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBU
 {
     return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true, false);
 }
-static __attribute__((noinline, cold)) void trace_open_key(HANDLE root, const std::u16string &sub, DWORD access, NTSTATUS_ st, const void *ra)
+static __attribute__((noinline, cold)) void trace_open_key(NTSTATUS_ st, const void *ra, HANDLE *, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG, bool, bool)
 {
+    HANDLE root; std::u16string sub;
+    if (!(tt_debug >= 2 || (tt_debug && st < 0)) || reg_path(oa, &root, sub)) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
     DWORD saved_err = tt_get_last_error();
@@ -7697,7 +7751,7 @@ static __attribute__((noinline, cold)) void trace_open_key(HANDLE root, const st
     tt_log("NtOpenKey(root=%p, path=%s, access=0x%x) -> 0x%x from %s\n", root, s.c_str(), (unsigned)access, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
-static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa, const void *caller_ra = nullptr)
+static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
 {
     TT_REG_CALL;
     NTSTATUS pst = 0;
@@ -7722,25 +7776,22 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
             extern bool tt_privilege_enabled(DWORD luid);
             if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */)) {
                 if (hobj) tt_handle_close_if(h, hobj.get());
-                if (__builtin_expect(tt_debug && caller_ra, 0)) trace_open_key(root, sub, access, ST_ACCESS_DENIED, caller_ra);
                 return ST_ACCESS_DENIED;
             }
         }
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
     }
-    NTSTATUS_ res = reg_status(e);
-    if (__builtin_expect((tt_debug >= 2 || (tt_debug && res < 0)) && caller_ra, 0)) trace_open_key(root, sub, access, res, caller_ra);
-    return res;
+    return reg_status(e);
 }
 static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
 {
-    return nt_open_key_ex_impl(out, access, oa, opts, true, true, __builtin_return_address(0));
+    return TT_TRACED(nt_open_key_ex_impl, trace_open_key, out, access, oa, opts, true, true);
 }
 static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa)
 {
     TT_REG_CALL;
-    return nt_open_key_ex_impl(out, access, oa, 0, true, true, __builtin_return_address(0));
+    return TT_TRACED(nt_open_key_ex_impl, trace_open_key, out, access, oa, 0, true, true);
 }
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)
 {
@@ -8138,7 +8189,8 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
     if (event) {
         tt::Ref ev_ref;
         if (NTSTATUS_ est = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return est;
-    } else if (apc && !count && (filter & 0x10000000u)) return ST_INVALID_PARAMETER;   /* (q1440.notify.agnostic.apc; with an event: not recorded) */
+    }
+    if ((filter & 0x10000000u) && (apc || !event)) return ST_INVALID_PARAMETER;   /* (Win11 26100, q1440.notify.*.thread_agnostic.<nothing|APC|event_and_APC>.*) */
     HANDLE sub = NULL;   /* a second key that completes the same call */
     if (count) if (NTSTATUS_ st = nt_open_key_ex_impl(&sub, 0x10 /* KEY_NOTIFY */, subs, 0, false, true)) return st;
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);   /* registry.cpp */
@@ -8211,8 +8263,8 @@ static WINAPI NTSTATUS_ tt_NtLoadKey2(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES
     HANDLE root; std::u16string sub, path;
     NTSTATUS_ st = hive_target(key, &root, sub);
     if (st || (st = nt_to_win32(file, path))) return st;
-    FN(rlk, "advapi32", RegLoadKeyW, LONG (WINAPI *RegLoadKeyW_t)(HANDLE, const WCHAR *, const WCHAR *));
-    return reg_status(rlk(root, (const WCHAR *)sub.c_str(), (const WCHAR *)path.c_str()));
+    extern LONG tt_reg_nt_load(HANDLE root, const char16_t *sub, const char16_t *file);   /* registry.cpp */
+    return reg_status(tt_reg_nt_load(root, sub.c_str(), path.c_str()));
 }
 static WINAPI NTSTATUS_ tt_NtLoadKey(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file) { return tt_NtLoadKey2(key, file, 0); }
 static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTES_ *file, ULONG flags, HANDLE trust, HANDLE event, DWORD access, HANDLE *out, IOSB *io)
@@ -8285,23 +8337,6 @@ static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, O
     FN(rrk, "advapi32", RegReplaceKeyW, LONG (WINAPI *RegReplaceKeyW_t)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *));
     return reg_status(rrk(k, NULL, (const WCHAR *)np.c_str(), (const WCHAR *)op.c_str()));
 }
-/* NtRestoreKey works on an open file: through a temporary hive file */
-static std::u16string temp_hive(void)
-{
-    FN(gtp, "kernel32", GetTempPathW, DWORD (WINAPI *GetTempPathW_t)(DWORD, WCHAR *));
-    FN(gtf, "kernel32", GetTempFileNameW, UINT (WINAPI *GetTempFileNameW_t)(const WCHAR *, const WCHAR *, UINT, WCHAR *));
-    WCHAR dir[260], name[260];
-    if (!gtp(260, dir) || !gtf(dir, (const WCHAR *)u"reg", 0, name)) return std::u16string();
-    return std::u16string((const char16_t *)name);
-}
-static NTSTATUS_ copy_file_data(HANDLE from, HANDLE to)
-{
-    FN(rf, "kernel32", ReadFile, BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *));
-    FN(wf, "kernel32", WriteFile, BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *));
-    std::vector<char> b(65536); DWORD got, put;
-    while (rf(from, b.data(), b.size(), &got, NULL) && got) if (!wf(to, b.data(), got, &put, NULL) || put != got) return win32_to_status(tt_get_last_error());
-    return ST_SUCCESS;
-}
 static NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
 {
     if (NTSTATUS_ st = key_ref(k)) return st;
@@ -8331,20 +8366,24 @@ static WINAPI NTSTATUS_ tt_NtRestoreKey(HANDLE k, HANDLE file, ULONG flags)
     if (NTSTATUS_ st = key_ref(k)) return st;
     tt::Ref fref;
     if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
-    FN(rrk, "advapi32", RegRestoreKeyW, LONG (WINAPI *RegRestoreKeyW_t)(HANDLE, const WCHAR *, DWORD));
-    FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-    FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
+    FN(rf, "kernel32", ReadFile, BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *));
     FN(sfp, "kernel32", SetFilePointer, DWORD (WINAPI *SetFilePointer_t)(HANDLE, LONG, LONG *, DWORD));
-    std::u16string tmp = temp_hive();
-    if (tmp.empty()) return ST_UNSUCCESSFUL;
-    HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x40000000 /* GENERIC_WRITE */, 0, NULL, 2 /* CREATE_ALWAYS */, 0, NULL);
-    if (h == (HANDLE)(LONG_PTR)-1) return ST_UNSUCCESSFUL;
+    /* (bug: through a file in the prefix's temp folder, so not on a full or read-only prefix) */
+    extern LONG tt_reg_restore_fd(HANDLE h, int fd, DWORD flags);   /* registry.cpp */
+    int fd = memfd_create("hive", MFD_CLOEXEC);
+    if (fd < 0) return ST_NO_MEMORY;
     sfp(file, 0, NULL, 0 /* FILE_BEGIN */);
-    NTSTATUS_ st = copy_file_data(file, h);
-    tt_handle_close(h);
-    if (!st) st = reg_status(rrk(k, (const WCHAR *)tmp.c_str(), flags));
-    df((const WCHAR *)tmp.c_str());
-    return st;
+    std::vector<char> b(65536);
+    DWORD got;
+    LONG e = 0;
+    for (bool some = false; !e; some = true) {
+        if (!rf(file, b.data(), (DWORD)b.size(), &got, NULL)) { if (some) e = (LONG)tt_get_last_error(); break; }   /* (bug: half a file replaced the key) */
+        if (!got) break;
+        if (!tt_write_all_fd(fd, b.data(), got)) e = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    }
+    if (!e) e = tt_reg_restore_fd(k, fd, flags);
+    close(fd);
+    return reg_status(e);
 }
 
 static WINAPI NTSTATUS_ tt_RtlFormatCurrentUserKeyPath(UNICODE_STRING *out)

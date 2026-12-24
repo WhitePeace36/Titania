@@ -566,8 +566,10 @@ HRESULT WINAPI DataList::AddDataBlock(void *block)
     if (!block || !tt_mem_readable(block, 8)) return E_INVALIDARG;
     memcpy(&n, block, 4);
     if (n < 8 || n > 0xFFFF || !tt_mem_readable(block, n)) return E_INVALIDARG;
+    std::vector<uint8_t> b((const uint8_t *)block, (const uint8_t *)block + n);   /* read before the lock: a page that goes away meanwhile is the program's fault */
+    memcpy(b.data(), &n, 4);
     tt::ScopedLock g(o->lock);
-    if (!tt_lnk_set_block(o->l, (const uint8_t *)block, n)) return E_FAIL;
+    if (!tt_lnk_set_block(o->l, b.data(), n)) return E_FAIL;
     o->dirty = true;
     return S_OK;
 }
@@ -575,11 +577,16 @@ HRESULT WINAPI DataList::CopyDataBlock(DWORD sig, void **block)
 {
     if (!block || !tt_mem_writable(block, sizeof *block)) return E_INVALIDARG;
     *block = nullptr;
-    tt::ScopedLock g(o->lock);
-    std::vector<uint8_t> b = tt_lnk_block(o->l, sig);
+    std::vector<uint8_t> b;
+    {
+        tt::ScopedLock g(o->lock);
+        b = tt_lnk_block(o->l, sig);
+    }
     if (b.empty()) return E_FAIL;
-    if (!(*block = tt_LocalAlloc(0, b.size()))) return E_OUTOFMEMORY;
-    memcpy(*block, b.data(), b.size());
+    void *p = tt_LocalAlloc(0, b.size());
+    if (!p) return E_OUTOFMEMORY;
+    memcpy(p, b.data(), b.size());
+    *block = p;
     return S_OK;
 }
 HRESULT WINAPI DataList::RemoveDataBlock(DWORD sig)
@@ -592,8 +599,12 @@ HRESULT WINAPI DataList::RemoveDataBlock(DWORD sig)
 HRESULT WINAPI DataList::GetFlags(DWORD *flags)
 {
     if (!flags || !tt_mem_writable(flags, sizeof *flags)) return E_INVALIDARG;
-    tt::ScopedLock g(o->lock);
-    *flags = tt_lnk_flags(o->l);
+    DWORD f;
+    {
+        tt::ScopedLock g(o->lock);
+        f = tt_lnk_flags(o->l);
+    }
+    *flags = f;
     return S_OK;
 }
 HRESULT WINAPI DataList::SetFlags(DWORD flags)

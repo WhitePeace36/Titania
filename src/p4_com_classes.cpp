@@ -8093,7 +8093,7 @@ public:
         pthread_mutex_unlock(&mu_);
 
         if (options == 2)
-            return tt_save_file(reinterpret_cast<const WCHAR *>(path.c_str()), snap.data(), snap.size(), 0) ? AD_ERR_WRITEFILE_ : S_OK;
+            return tt_save_file(reinterpret_cast<const WCHAR *>(path.c_str()), snap.data(), snap.size(), 0, true) ? AD_ERR_WRITEFILE_ : S_OK;
         typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *fn_write)(HANDLE, const void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *fn_close)(HANDLE);

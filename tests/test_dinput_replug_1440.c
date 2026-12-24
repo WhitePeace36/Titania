@@ -319,6 +319,15 @@ static void test_force(void)
         DestroyWindow(w[1]);
         STOPPED("destroyed");
     }
+    /* the program makes another of its windows the active one (DINV-8) */
+    w[1] = CreateWindowA("static", "dialog", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    for (int i = 0; i < 3; i++) {
+        start_for(w[0]);
+        if (i == 0) SetActiveWindow(w[1]); else if (i == 1) SetForegroundWindow(w[1]); else SetFocus(w[1]);
+        CHECK(GetActiveWindow() == w[1], "the other window is not active: %d", i);
+        STOPPED("another window active");
+    }
+    DestroyWindow(w[1]);
     start_for(w[0]);
     CHECK_HR(IDirectInputEffect_Stop(f), DI_OK);
 

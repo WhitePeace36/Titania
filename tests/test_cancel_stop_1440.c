@@ -811,6 +811,13 @@ static void run_starts(void)
     starts("CM_Register_Notification", CM_Register_Notification(&nf, NULL, dev_cb, &note) == CR_SUCCESS);
     CHECK(!region(24, 0), "the device watcher is not started again");
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HMODULE com = LoadLibraryA("combase.dll");   /* Windows.Gaming.Input starts its thread inside a pthread_once */
+    HRESULT (WINAPI *make)(const WCHAR *, UINT32, HANDLE *) = (void *)GetProcAddress(com, "WindowsCreateString");
+    HRESULT (WINAPI *get)(HANDLE, const GUID *, void **) = (void *)GetProcAddress(com, "RoGetActivationFactory");
+    HANDLE name = NULL;
+    IUnknown *pads = NULL;
+    CHECK(make && make(L"Windows.Gaming.Input.Gamepad", 28, &name) == S_OK, "WindowsCreateString");
+    starts("Windows.Gaming.Input", get && get(name, &IID_IUnknown, (void **)&pads) == S_OK && pads);
     CHECK(CreateStreamOnHGlobal(NULL, TRUE, &a) == S_OK && CreateStreamOnHGlobal(NULL, TRUE, &b) == S_OK, "CreateStreamOnHGlobal");
     starts("CoMarshalInterface", CoMarshalInterface(a, &IID_IStream, (IUnknown *)b, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL) == S_OK);
     IReferenceClock *clock = NULL;

@@ -26,6 +26,7 @@
 #include <evntprov.h>
 #include <evntcons.h>
 #include <rtworkq.h>
+#include <shlobj.h>
 #include <setjmp.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -295,6 +296,18 @@ static LONG c_vif(void *b)
     return get(b);
 }
 
+static IShellLinkDataList *lnk;
+static DWORD lnk_block[4] = { sizeof lnk_block, 0xA0001440, 1, 2 };
+static void f_link(void *b) { memcpy(b, lnk_block, sizeof lnk_block); }
+static void link_list(void)
+{
+    if (lnk) return;
+    CoInitialize(NULL);
+    CHECK(!CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkDataList, (void **)&lnk) && !IShellLinkDataList_AddDataBlock(lnk, lnk_block), "IShellLinkDataList");
+}
+static LONG c_link_add(void *b) { return IShellLinkDataList_AddDataBlock(lnk, b); }
+static LONG c_link_copy(void *b) { return IShellLinkDataList_CopyDataBlock(lnk, 0xA0001440, b); }
+static LONG c_link_flags(void *b) { return IShellLinkDataList_GetFlags(lnk, b); }
 static void none(void) {}
 static const struct { const char *name; void (*before)(void); void (*fill)(void *); LONG (*call)(void *); } locked[] = {
     { "LsaSetTrustedDomainInformation, posix offset", lsa, NULL, c_td3 }, { "LsaSetTrustedDomainInformation, encryption types", lsa, NULL, c_td13 },
@@ -316,12 +329,14 @@ static const struct { const char *name; void (*before)(void); void (*fill)(void 
     { "PfSetLogBuffer", none, NULL, c_pf_log }, { "ConvertCompartmentGuidToId", compartment, f_guid, c_comp_id },
     { "RegisterInterfaceTimestampConfigChange", none, NULL, c_stamp }, { "NotifyCompartmentChange", none, NULL, c_comp_note },
     { "GetFlVirtualInterface", none, f_vif, c_vif }, { "SetDnsSettings", none, f_dns, c_dns },
+    { "IShellLinkDataList::AddDataBlock", link_list, f_link, c_link_add }, { "IShellLinkDataList::CopyDataBlock", link_list, NULL, c_link_copy },
+    { "IShellLinkDataList::GetFlags", link_list, NULL, c_link_flags },
 };
-static volatile LONG racing;
+static volatile LONG racing, flips;
 static DWORD WINAPI racer(void *page)
 {
     DWORD old;
-    while (racing) { VirtualProtect(page, 0x1000, PAGE_NOACCESS, &old); VirtualProtect(page, 0x1000, PAGE_READWRITE, &old); }
+    while (racing) { VirtualProtect(page, 0x1000, PAGE_NOACCESS, &old); VirtualProtect(page, 0x1000, PAGE_READWRITE, &old); flips++; }
     return 0;
 }
 static void part_locked(const char *one)
@@ -345,8 +360,9 @@ static void part_locked(const char *one)
             VirtualProtect(page, 0x1000, PAGE_READWRITE, &old);
         }
         if (!hits || locked[i].call == c_start || locked[i].call == c_query || locked[i].call == c_comp_id) {
-            racing = 1;
+            racing = 1; flips = 0;
             HANDLE t = CreateThread(NULL, 0, racer, page, 0, NULL);
+            while (!flips) Sleep(0);   /* 20000 short calls were over before the thread ran */
             for (volatile int k = 0; k < 20000; k++)
                 if (!setjmp(back)) { armed = 1; if (locked[i].call(page)) lost++; }
             armed = racing = 0;

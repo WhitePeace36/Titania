@@ -12,6 +12,7 @@
 #include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/handle_rights.h"
 #include "util/host_move.h"
 #include "util/com_alloc.h"
 #include "util/service_profile.h"
@@ -29,6 +30,7 @@
 #include "proc_page.h"
 #include "fingerprint.h"
 #include "util/volume.h"
+#include "power_events.h"
 #include <fcntl.h>
 #include <poll.h>
 #include "nls.h"
@@ -273,17 +275,16 @@ static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l)
 }
 
 /* power requests: a count per type (PowerRequestDisplayRequired, -SystemRequired, -AwayModeRequired, -ExecutionRequired);
- * while a display or system request is set the screen stays awake (tt_power_hold, shared with SetThreadExecutionState).
- * Closing the last handle ends the request's holds. */
+ * while one is set the screen (display) or the PC (system, and execution, which implies it on PCs that sleep: documented) stays
+ * awake (tt_power_hold, shared with SetThreadExecutionState). Closing the last handle ends the request's holds. */
 constexpr int POWER_REQ_KIND = 0x50575251;   /* "PWRQ" */
 struct power_req { LONG count[4]; };
 extern void tt_power_hold(int display_delta, int system_delta);
+static void power_type_hold(int type, int delta) { if (type != 2) tt_power_hold(type == 0 ? delta : 0, type == 0 ? 0 : delta); }
 static void power_destroy(void *p)
 {
     power_req *r = (power_req *)p;
-    int dd = r->count[0] > 0 ? -1 : 0;
-    int sd = r->count[1] > 0 ? -1 : 0;
-    if (dd || sd) tt_power_hold(dd, sd);
+    for (int t = 0; t < 4; t++) if (r->count[t] > 0) power_type_hold(t, -1);
     delete r;
 }
 static WINAPI HANDLE tt_PowerCreateRequest(void *ctx)
@@ -319,8 +320,7 @@ static WINAPI BOOL tt_PowerSetRequest(HANDLE h, int type)
     tt::Ref r;
     LONG *c = power_count(h, type, r);
     if (!c) return FALSE;
-    if (__atomic_add_fetch(c, 1, __ATOMIC_ACQ_REL) == 1 && type < 2)
-        tt_power_hold(type == 0 ? 1 : 0, type == 1 ? 1 : 0);
+    if (__atomic_add_fetch(c, 1, __ATOMIC_ACQ_REL) == 1) power_type_hold(type, 1);
     return TRUE;
 }
 static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
@@ -331,8 +331,7 @@ static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
     LONG n = __atomic_load_n(c, __ATOMIC_ACQUIRE);
     do if (n <= 0) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* not set */
     while (!__atomic_compare_exchange_n(c, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-    if (n == 1 && type < 2)
-        tt_power_hold(type == 0 ? -1 : 0, type == 1 ? -1 : 0);
+    if (n == 1) power_type_hold(type, -1);
     return TRUE;
 }
 
@@ -3509,16 +3508,18 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
     pid_t pid = 0; int pidfd = -1;
     NTSTATUS st = tt_vm_target_nt(p, unprotect ? (0x20 | 0x8) /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */ : 0x20, &pid);
     if (st) {
-        /* Win 10.0.26100 kernelbase!WriteProcessMemory calls NtProtectVirtualMemory first (requiring PROCESS_VM_OPERATION):
-         * STATUS_ACCESS_DENIED there maps to STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), whereas PROCESS_VM_OPERATION without
-         * PROCESS_VM_WRITE reaches NtWriteVirtualMemory and fails with STATUS_ACCESS_DENIED (ERROR_ACCESS_DENIED). */
-        if (unprotect && st == (NTSTATUS)0xC0000022 && p != (HANDLE)(LONG_PTR)-1) {
-            DWORD granted = tt_handle_access(p);
-            tt::Ref po = tt::handle(p, TT_OBJ_PROCESS);
-            vm_region rg;
-            bool self_writable = po && tt_process_is_self(po.get()) &&
-                                 (!n || (query_region(0, (uintptr_t)addr, rg) && writable_prot(rg.state, rg.protect)));
-            if (!self_writable && (!granted || !(granted & 0x8 /* PROCESS_VM_OPERATION */))) st = (NTSTATUS)0xC0000005;
+        /* Recorded on Windows 11 26100 (sweep427, q1440.write): kernelbase asks for the page first. Without a right to query it is
+         * ERROR_ACCESS_DENIED. With one, but no VM right, a page that would not be written with all rights either is ERROR_NOACCESS,
+         * a writable or executable one ERROR_ACCESS_DENIED, with the count 0 for the writable. A right to query and one VM right
+         * other than PROCESS_VM_OPERATION are not recorded: ERROR_NOACCESS as before (tests/process.c). */
+        const DWORD granted = tt_handle_access(p);
+        if (unprotect && st == (NTSTATUS)0xC0000022 && (granted & 0x1400) && !(granted & 0x8 /* PROCESS_VM_OPERATION */)) {
+            const bool no_vm = !(granted & 0x30 /* PROCESS_VM_READ | PROCESS_VM_WRITE */);
+            vm_region rg = {};
+            if (!tt_vm_target_nt(p, 0, &pid)) query_region(pid, (uintptr_t)addr, rg);
+            const bool writable = writable_prot(rg.state, rg.protect) || (!pid && !n);
+            if (!(writable ? !pid || no_vm : no_vm && (rg.protect & 0x30 /* PAGE_EXECUTE, PAGE_EXECUTE_READ */))) st = (NTSTATUS)0xC0000005;
+            else if (writable && pid && done) *done = 0;
         }
         if (nt_out) *nt_out = st;
         return tt_ntstatus_to_dos_error(st);
@@ -4264,6 +4265,7 @@ static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *na
     extern int tt_process_is_32bit(HANDLE h);
     int r = tt_process_is_32bit(p);
     if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!tt_rights_any(tt_handle_access(p), 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     *proc_machine = r ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0 /* not a WOW64 process */;
     if (native_machine) *native_machine = 0x8664;
@@ -4853,7 +4855,7 @@ static WINAPI BOOL tt_SetProcessInformation(HANDLE p, int cls, void *info, DWORD
 /* Mitigation policies: thin wrappers over NtQuery/NtSetInformationProcess(ProcessMitigationPolicy, 52), which keeps
  * the one state (ntdll.cpp: recorded, not enforced, never cleared). DEP is always on and permanent
  * (SetProcessDEPPolicy): reported as such, and a 64-bit process cannot set it (ERROR_NOT_SUPPORTED), a 32-bit one
- * is refused (ERROR_ACCESS_DENIED); the options mask reports none. */
+ * is refused (ERROR_ACCESS_DENIED for no flag, else ERROR_INVALID_PARAMETER). */
 static __attribute__((noinline)) BOOL mitigation_via_nt(void *fn, bool set, HANDLE p, int policy, DWORD *flags)
 {
     struct mit_t { DWORD policy, flags; };
@@ -4884,7 +4886,8 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
     if (!buf || policy < 0 || policy > 18 || (policy == 5 ? len != 8 && len != 16 : len != (policy == 0 ? 8u : 4u))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (policy == 5) {
         if (!tt_mem_writable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
-        memset(buf, 0, len);
+        static const uint64_t known[2] = { 0x3333333333333303ull, 0x0333333333333330ull };   /* (recorded, sweep240) */
+        memcpy(buf, known, len);
         return TRUE;
     }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
     if (p != (HANDLE)(LONG_PTR)-1) {
@@ -4898,18 +4901,19 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
     if (policy == 0) { ((DWORD *)buf)[0] = 1 | 2; ((BOOLEAN *)buf)[4] = TRUE; return TRUE; }
     DWORD f;
     if (!mitigation_nt(false, p, policy, &f)) return FALSE;
-    if (policy == 18) f |= 1;   /* ProcessSEHOPPolicy: EnableSehop, the system default Windows reports */
+    if (policy == 18) f |= 1;   /* ProcessSEHOPPolicy: EnableSehop, the system default Windows reports (another process's too) */
     *(DWORD *)buf = f;
     return TRUE;
 }
 static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T len)
 {
-    if (!buf || policy < 0 || policy > 18 || policy == 5 || len != (policy == 0 ? 8u : 4u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (policy == 0) return set_error_ret(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_ACCESS_DENIED, FALSE);
-    if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
+    if (!buf || policy < 0 || policy == 5 || policy >= 17) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (policy == 0 && TT_64) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* before the length (recorded, sweep240) */
+    if (len != (policy == 0 ? 8u : 4u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_readable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
     DWORD f = 0;
     memcpy(&f, buf, sizeof f);
+    if (policy == 0) return set_error_ret(f ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED, FALSE);
     return mitigation_nt(true, (HANDLE)(LONG_PTR)-1, policy, &f);
 }
 static __attribute__((noinline)) BOOL get_handle_count_via_nt(void *fn, HANDLE p, DWORD *count)
@@ -5885,10 +5889,11 @@ static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { ret
  * system supplies count: a "Device" scope supply is a peripheral's battery (headset, mouse, controller) whose HID
  * capacity read can block for seconds. Several batteries count by what they hold when full (bug: the last one read), a
  * USB supply that delivers is a line like Mains, and what charges or stays full has one (bug: "unknown" while charging by USB) */
-static uint32_t power_status_read()
+static uint32_t power_status_read(tt_battery_state *more)
 {
     BYTE st[4] = {};
     int ac = -1, batteries = 0, levels = 0; bool charging = false, full = false, weighed = true;
+    if (more) *more = {};
     unsigned long long sum = 0, weighted = 0, weight = 0;
     const std::string dir = tt_fp::host_path("/sys/class/power_supply");
     DIR *d = opendir(dir.c_str());
@@ -5907,6 +5912,16 @@ static uint32_t power_status_read()
             batteries++;
             std::string c = rd("capacity"), s = rd("status"), f = rd("energy_full");
             charging |= s == "Charging"; full |= s == "Full";
+            if (more) {   /* uWh and uW, or uAh and uA at the design voltage, else the present one, else 1 V: the levels are right to each other (and no 0) */
+                auto num = [&](const char *name) { return llabs(strtoll(rd(name).c_str(), nullptr, 10)); };   /* (a rate has a sign with some drivers) */
+                const bool energy = !rd("energy_full").empty();
+                const long long design = energy ? 1000000 : num("voltage_min_design"), uv = design ? design : num("voltage_now");
+                const double volt = uv ? (double)uv / 1e6 : 1;
+                more->full_uwh += (uint64_t)((double)num(energy ? "energy_full" : "charge_full") * volt);
+                more->now_uwh += (uint64_t)((double)num(energy ? "energy_now" : "charge_now") * volt);
+                more->rate_uw += (uint64_t)((double)num(energy ? "power_now" : "current_now") * volt);
+                more->discharging |= s == "Discharging";
+            }
             if (c.empty()) continue;
             if (f.empty()) f = rd("charge_full");
             const unsigned long long pc = strtoull(c.c_str(), nullptr, 10), w = strtoull(f.c_str(), nullptr, 10);
@@ -5920,6 +5935,7 @@ static uint32_t power_status_read()
     if (!batteries) st[1] = 128;                                            /* BatteryFlag: no battery */
     else st[1] = (BYTE)((percent >= 66 ? 1 : percent < 33 ? (percent < 5 ? 4 : 2) : 0) | (charging ? 8 : 0));
     st[2] = (BYTE)(percent >= 0 ? percent : 255);                           /* BatteryLifePercent */
+    if (more) { more->ac = st[0] != 0; more->present = batteries > 0; more->charging = charging; }
     uint32_t v; memcpy(&v, st, 4);
     return v;
 }
@@ -5927,6 +5943,13 @@ static uint32_t power_status_read()
  * 0-3; one thread refreshes, the others return the last snapshot instead of waiting (only the very first call waits) */
 static std::atomic<uint64_t> power_snap{0};
 static pthread_mutex_t power_refresh = PTHREAD_MUTEX_INITIALIZER;
+uint32_t tt_power_status_refresh(tt_battery_state *more)
+{
+    tt::ScopedLock l(power_refresh);
+    const uint32_t v = power_status_read(more);
+    power_snap.store((uint64_t)((uint32_t)tt_tick_ms() | 1) << 32 | v, std::memory_order_release);
+    return v;
+}
 static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
 {
     if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -5936,7 +5959,7 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
         if (!(s >> 32) ? !pthread_mutex_lock(&power_refresh) : !pthread_mutex_trylock(&power_refresh)) {
             s = power_snap.load(std::memory_order_acquire);
             if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000) {
-                s = (uint64_t)now << 32 | power_status_read();
+                s = (uint64_t)now << 32 | power_status_read(nullptr);
                 power_snap.store(s, std::memory_order_release);
             }
             pthread_mutex_unlock(&power_refresh);
@@ -5950,26 +5973,30 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
 
 /* ------------------------------------------------------------------ user32 power notifications */
 
-/* Registrations are real handles (HPOWERNOTIFY), unregistered once. Titania sees no suspend, resume or power-setting
- * changes, so the only message is the one Windows posts at registration for a window: PBT_POWERSETTINGCHANGE with
- * the setting's current value (AC line, display and monitor on, user present, no away mode, battery level, the
- * Balanced scheme). Its POWERBROADCAST_SETTING lives in the registration's slot, which stays allocated */
+/* Registrations are real handles (HPOWERNOTIFY), unregistered once. Windows posts a window PBT_POWERSETTINGCHANGE with the setting's
+ * current value (AC line, display and monitor on, user present, no away mode, no energy saver, battery level, the Balanced scheme) at
+ * the registration; what changes later (sleep, mains, battery level) comes from power_events.cpp. The POWERBROADCAST_SETTING lives
+ * in the registration's slot, which stays allocated */
 namespace {
 struct pguid { DWORD a; WORD b, c; BYTE d[8]; };
-struct power_reg { bool used, suspend; BYTE setting[sizeof(pguid) + 4 + sizeof(pguid)]; };   /* { GUID, DataLength, Data } */
+struct power_reg { bool used, ending, suspend; uint32_t listener; tt_power_setting setting; };
 power_reg power_regs[256];
 pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr uintptr_t power_base = 0x5D000;
 const pguid balanced_scheme = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+}
 /* the setting's current value; false: none Windows reports at registration */
-bool power_setting_now(const pguid &g, BYTE *data, DWORD *len)
+bool tt_power_setting_now(const void *guid, BYTE *data, DWORD *len)
 {
+    pguid g;
+    memcpy(&g, guid, sizeof g);
     static const struct { pguid g; DWORD v; } dw[] = {
         { { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } }, 1 },   /* CONSOLE_DISPLAY_STATE: on */
         { { 0x02731015, 0x4510, 0x4526, { 0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0x1a, 0xea } }, 1 },   /* MONITOR_POWER_ON */
         { { 0x2b84c20e, 0xad23, 0x4ddf, { 0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5 } }, 1 },   /* SESSION_DISPLAY_STATUS: on */
         { { 0x3c0f4548, 0xc03f, 0x4c4d, { 0xb9, 0xf2, 0x23, 0x7e, 0xde, 0x68, 0x63, 0x76 } }, 0 },   /* SESSION_USER_PRESENCE: present */
         { { 0x98a7f580, 0x01f7, 0x48aa, { 0x9c, 0x0f, 0x44, 0x35, 0x2c, 0x29, 0xe5, 0xc0 } }, 0 },   /* SYSTEM_AWAYMODE: off */
+        { { 0xe00958c0, 0xc213, 0x4ace, { 0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5 } }, 0 },   /* POWER_SAVING_STATUS: off (recorded) */
     };
     static const pguid acdc = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } },
                        battery = { 0xa7ad8041, 0xb45a, 0x4cae, { 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1 } },
@@ -5988,40 +6015,61 @@ bool power_setting_now(const pguid &g, BYTE *data, DWORD *len)
     memcpy(data, &v, 4); *len = 4;
     return true;
 }
-HANDLE power_register(bool suspend, BYTE **setting)
+namespace {
+/* `sub`: a callback instead of the window */
+HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_subscribe *sub, tt_power_setting **slot)
 {
-    tt::ScopedLock l(power_lock);
-    for (int i = 0; i < 256; i++) {
-        if (power_regs[i].used) continue;
-        power_regs[i].used = true; power_regs[i].suspend = suspend; *setting = power_regs[i].setting;
-        return (HANDLE)(power_base + (uintptr_t)i * 4);
+    int i = 0;
+    uint32_t id;
+    {
+        tt::ScopedLock l(power_lock);
+        while (i < 256 && power_regs[i].used) i++;
+        if (i == 256) return nullptr;
+        power_regs[i].used = true; power_regs[i].suspend = !setting;
+        id = power_regs[i].listener = recipient ? tt_power_new_id() : 0;
     }
-    return nullptr;
+    *slot = &power_regs[i].setting;
+    if (id) tt_power_listen(id, setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub);
+    return (HANDLE)(power_base + (uintptr_t)i * 4);
 }
 BOOL power_unregister(HANDLE h, bool suspend)
 {
     uintptr_t v = (uintptr_t)h - power_base;
+    uint32_t listener;
+    {
+        tt::ScopedLock l(power_lock);
+        if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= 256 || !power_regs[v / 4].used || power_regs[v / 4].ending || power_regs[v / 4].suspend != suspend)
+            return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        listener = power_regs[v / 4].listener;
+        power_regs[v / 4].ending = true;
+    }
+    tt_power_unlisten(listener);   /* (nothing writes into the slot any more: free for the next) */
     tt::ScopedLock l(power_lock);
-    if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= 256 || !power_regs[v / 4].used || power_regs[v / 4].suspend != suspend)
-        return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    power_regs[v / 4].used = false;
+    power_regs[v / 4].used = power_regs[v / 4].ending = false;
     return TRUE;
+}
+/* DEVICE_NOTIFY_CALLBACK's recipient */
+bool power_subscribe_of(HANDLE recipient, tt_power_subscribe *sub)
+{
+    if (!tt_mem_readable(recipient, sizeof *sub)) return false;
+    memcpy(sub, recipient, sizeof *sub);
+    return sub->cb != nullptr;
 }
 }
 /* flags: DEVICE_NOTIFY_WINDOW_HANDLE 0 (a window gets WM_POWERBROADCAST), DEVICE_NOTIFY_SERVICE_HANDLE 1 (a service's
- * HandlerEx gets SERVICE_CONTROL_POWEREVENT: nothing to send at registration here) */
+ * HandlerEx gets SERVICE_CONTROL_POWEREVENT: not sent), DEVICE_NOTIFY_CALLBACK 2 */
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE recipient, const pguid *g, DWORD flags)
 {
-    if (!g || flags > 1) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    BYTE *slot;
-    HANDLE h = power_register(false, &slot);
+    tt_power_subscribe sub;
+    if (!g || flags > 2 || (flags == 2 && !power_subscribe_of(recipient, &sub))) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    tt_power_setting *slot;
+    HANDLE h = power_register(g, flags == 1 ? nullptr : recipient, flags == 2 ? &sub : nullptr, &slot);
     if (!h) return (HANDLE)(uintptr_t)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
-    DWORD len;
-    if (flags == 0 && power_setting_now(*g, slot + sizeof *g + 4, &len)) {
-        memcpy(slot, g, sizeof *g); memcpy(slot + sizeof *g, &len, 4);
+    if (flags == 0 && tt_power_setting_now(g, slot->data, &slot->len)) {
+        memcpy(slot->guid, g, sizeof *g);
         typedef BOOL (WINAPI *post_fn)(HANDLE, UINT, WPARAM, LPARAM);
         static void *post_slot_; post_fn const post = (post_fn)tt_cached_builtin(&post_slot_, "user32", "PostMessageW");
-        post(recipient, 0x0218 /* WM_POWERBROADCAST */, 0x8013 /* PBT_POWERSETTINGCHANGE */, (LPARAM)slot);
+        post(recipient, 0x0218 /* WM_POWERBROADCAST */, TT_PBT_SETTING_CHANGE, (LPARAM)slot);
     }
     return h;
 }
@@ -6030,8 +6078,10 @@ static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { return powe
 static WINAPI HANDLE tt_RegisterSuspendResumeNotification(HANDLE recipient, DWORD flags)
 {
     if ((flags != 0 && flags != 2) || (flags == 2 && !recipient)) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    BYTE *slot;
-    HANDLE h = power_register(true, &slot);
+    tt_power_subscribe sub;
+    const bool ok = flags == 0 || power_subscribe_of(recipient, &sub);   /* (not recorded for bad memory: nobody is told) */
+    tt_power_setting *slot;
+    HANDLE h = power_register(nullptr, ok ? recipient : nullptr, flags == 2 ? &sub : nullptr, &slot);
     return h ? h : (HANDLE)(uintptr_t)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
 }
 static WINAPI BOOL tt_UnregisterSuspendResumeNotification(HANDLE h) { return power_unregister(h, true); }
@@ -6351,24 +6401,18 @@ static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
     int64_t size = 0;
     gs(h, &size);
     /* what the image section would report */
-    enum { IMG_OK32, IMG_OK64, IMG_DLL, IMG_WIN16, IMG_NE_OS2, IMG_DOS, IMG_NOT_MZ, IMG_EMPTY, IMG_OTHER } kind = IMG_NOT_MZ;
+    enum { IMG_OK32, IMG_OK64, IMG_WIN16, IMG_DOS, IMG_NOT_MZ, IMG_BAD } kind = IMG_NOT_MZ;   /* (recorded, sweep419 q1440.kinds) */
     BYTE mz[64];
-    if (!size) kind = IMG_EMPTY;
-    else if (size >= 64 && gbt_read(h, 0, mz, 64) && mz[0] == 'M' && mz[1] == 'Z') {
+    if (!size) kind = IMG_BAD;
+    else if (size >= 2 && gbt_read(h, 0, mz, size < 64 ? (DWORD)size : 64) && mz[0] == 'M' && mz[1] == 'Z') kind = IMG_DOS;
+    if (kind == IMG_DOS && size >= 64) {
         uint32_t lfanew = mz[0x3c] | mz[0x3d] << 8 | mz[0x3e] << 16 | (uint32_t)mz[0x3f] << 24;
         BYTE nh[0x60];
-        kind = IMG_DOS;
         if (lfanew >= 0x40 && (uint64_t)lfanew + sizeof nh <= (uint64_t)size && gbt_read(h, lfanew, nh, sizeof nh)) {
             if (!memcmp(nh, "PE\0\0", 4)) {
-                uint16_t machine = nh[4] | nh[5] << 8, chars = nh[22] | nh[23] << 8, magic = nh[24] | nh[25] << 8;
-                if (chars & 0x2000 /* IMAGE_FILE_DLL */) kind = IMG_DLL;
-                else if (machine == 0x14c || machine == 0x1c4) kind = IMG_OK32;            /* i386, ARMNT */
-                else if (machine == 0x8664 || machine == 0xaa64) kind = IMG_OK64;          /* AMD64, ARM64 */
-                else if (magic == 0x10b) kind = IMG_OK32;                                   /* STATUS_INVALID_IMAGE_WIN_32 */
-                else if (magic == 0x20b) kind = IMG_OK64;                                   /* STATUS_INVALID_IMAGE_WIN_64 */
-                else kind = IMG_OTHER;
-            } else if (nh[0] == 'N' && nh[1] == 'E') kind = nh[0x36] == 1 ? IMG_NE_OS2 : IMG_WIN16;   /* ne_exetyp 1: OS/2 */
-            else if (nh[0] == 'L' && (nh[1] == 'E' || nh[1] == 'X')) kind = IMG_OTHER;
+                const uint16_t machine = nh[4] | nh[5] << 8, chars = nh[22] | nh[23] << 8;
+                if (machine) kind = (chars & 0x2002) != 2 /* a DLL, or not IMAGE_FILE_EXECUTABLE_IMAGE */ ? IMG_BAD : machine == 0x14c ? IMG_OK32 : machine == 0x8664 ? IMG_OK64 : IMG_BAD;
+            } else if (nh[0] == 'N' && nh[1] == 'E' && nh[0x36] > 1) kind = IMG_WIN16;   /* ne_exetyp 0 (none) and 1 (OS/2): as for DOS */
         }
     }
     cl(h);
@@ -6376,18 +6420,16 @@ static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
     case IMG_OK32: *type = SCS_32BIT_BINARY; return TRUE;
     case IMG_OK64: *type = SCS_64BIT_BINARY; return TRUE;
     case IMG_WIN16: *type = SCS_WOW_BINARY; return TRUE;
-    case IMG_NE_OS2: *type = SCS_OS216_BINARY; return TRUE;
     case IMG_DOS: *type = SCS_DOS_BINARY; return TRUE;
     case IMG_NOT_MZ: {
         const WCHAR *dot = nullptr;
         for (const WCHAR *p = name; *p; p++) if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr;
         auto is = [&](const char *ext) { if (!dot) return false; for (int i = 0; i < 4; i++) if (tt_downcase16_hot(dot[i]) != (WCHAR)(unsigned char)ext[i]) return false; return !dot[4]; };
-        if (is(".com")) { *type = SCS_DOS_BINARY; return TRUE; }
+        if (is(".com") || is(".exe")) { *type = SCS_DOS_BINARY; return TRUE; }
         if (is(".pif")) { *type = SCS_PIF_BINARY; return TRUE; }
         tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);
         return FALSE;
     }
-    case IMG_EMPTY: tt_set_last_error(1006 /* ERROR_FILE_INVALID: STATUS_MAPPED_FILE_SIZE_ZERO */); return FALSE;
     default: tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE;
     }
 }

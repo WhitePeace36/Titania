@@ -1441,7 +1441,7 @@ static WINAPI DWORD tt_PssWalkMarkerTell(HANDLE marker, DWORD_PTR *pos)
     return fn ? fn(marker, pos) : ERROR_INVALID_HANDLE;
 }
 
-/* ---- Job Object IO Rate Control ---- */
+/* ---- Job Object IO Rate Control: taken, not enforced, and nobody can read it back (tt_QueryIoRateControlInformationJobObject) ---- */
 struct JobIoRateInfo {
     LONGLONG MaxIops;
     LONGLONG MaxBandwidth;
@@ -1451,21 +1451,6 @@ struct JobIoRateInfo {
     ULONG ControlFlags;
 };
 static_assert(sizeof(JobIoRateInfo) == 40, "JOBOBJECT_IO_RATE_CONTROL_INFORMATION ABI size");
-struct JobIoRateEntry {
-    JobIoRateInfo info{};
-    uint64_t seq = 0;
-};
-static pthread_mutex_t g_job_iorate_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<const void *, JobIoRateEntry> g_job_iorate_map;
-static uint64_t g_job_iorate_seq = 0;
-
-extern "C" void tt_job_iorate_destroy(const void *job_data)
-{
-    if (!job_data) return;
-    pthread_mutex_lock(&g_job_iorate_lock);
-    g_job_iorate_map.erase(job_data);
-    pthread_mutex_unlock(&g_job_iorate_lock);
-}
 
 static tt::Ref lookup_job_handle_w705(HANDLE hJob)
 {
@@ -1490,76 +1475,29 @@ static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const v
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return 0;
     }
-    JobIoRateInfo info{};
-    memcpy(&info, ioRateControlInfo, sizeof(info));
-    info.VolumeName = nullptr;
-    const void *key = job->u.custom.data;
-    pthread_mutex_lock(&g_job_iorate_lock);
-    if (g_job_iorate_map.size() >= 1024 && g_job_iorate_map.find(key) == g_job_iorate_map.end()) {
-        auto oldest = g_job_iorate_map.begin();
-        for (auto it = g_job_iorate_map.begin(); it != g_job_iorate_map.end(); ++it)
-            if (it->second.seq < oldest->second.seq) oldest = it;
-        if (oldest != g_job_iorate_map.end()) g_job_iorate_map.erase(oldest);
-    }
-    g_job_iorate_map[key] = { info, ++g_job_iorate_seq };
-    pthread_mutex_unlock(&g_job_iorate_lock);
     return 1;
 }
 
+/* Windows 11 26100: 0 for a job with and without such limits, both outputs untouched (own-tests wave_1302:95, wave_1344:528, 555) */
 static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const WCHAR *volumeName, void **infoBlocks, ULONG *infoBlockCount)
 {
     if (!infoBlocks || !tt_mem_writable(infoBlocks, sizeof(*infoBlocks))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    *infoBlocks = nullptr;
-    if (!infoBlockCount || !tt_mem_writable(infoBlockCount, sizeof(*infoBlockCount))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    *infoBlockCount = 0;
-    if (volumeName) {
-        std::u16string tmp;
-        if (!pvc_read_wstr(volumeName, tmp)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-    }
-    tt::Ref job;
-    if (hJob) {
-        job = lookup_job_handle_w705(hJob);
-        if (!job) {
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        if (DWORD a = tt_handle_access(hJob); a && !(a & 0x0004u /* JOB_OBJECT_QUERY */)) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return 0;
-        }
-    }
-    JobIoRateInfo found{};
-    bool has = false;
-    if (job) {
-        const void *key = job->u.custom.data;
-        pthread_mutex_lock(&g_job_iorate_lock);
-        auto it = g_job_iorate_map.find(key);
-        if (it != g_job_iorate_map.end()) {
-            found = it->second.info;
-            has = true;
-        }
-        pthread_mutex_unlock(&g_job_iorate_lock);
-    }
-    if (!has) return 1;
-    static void *gph_slot_, *ha_slot_;
-    auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_slot_, "kernel32", "GetProcessHeap");
-    auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&ha_slot_, "kernel32", "HeapAlloc");
-    if (!gph || !ha) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    void *mem = ha(gph(), 8 /* HEAP_ZERO_MEMORY */, sizeof(JobIoRateInfo));
-    if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    memcpy(mem, &found, sizeof(found));
-    *infoBlocks = mem;
-    *infoBlockCount = 1;
-    return 1;
+    const auto none = [&](DWORD err) -> DWORD {
+        *infoBlocks = nullptr;
+        if (infoBlockCount && tt_mem_writable(infoBlockCount, sizeof(*infoBlockCount))) *infoBlockCount = 0;
+        if (err) tt_set_last_error(err);
+        return !err;
+    };
+    if (!infoBlockCount || !tt_mem_writable(infoBlockCount, sizeof(*infoBlockCount))) return none(ERROR_INVALID_PARAMETER);
+    if (std::u16string tmp; volumeName && !pvc_read_wstr(volumeName, tmp)) return none(ERROR_INVALID_PARAMETER);
+    if (!hJob) return none(0);
+    if (!lookup_job_handle_w705(hJob)) return none(ERROR_INVALID_HANDLE);
+    if (DWORD a = tt_handle_access(hJob); a && !(a & 0x0004u /* JOB_OBJECT_QUERY */)) return none(ERROR_ACCESS_DENIED);
+    tt_set_last_error(ERROR_BAD_LENGTH);
+    return 0;
 }
 
 static WINAPI void tt_FreeMemoryJobObject(void *buffer)

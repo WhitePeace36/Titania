@@ -41,6 +41,7 @@
 #include "xwindow.h"
 #include "dcomp_math.h"
 #include "dcomp_anim.h"
+#include "util/unwind_undo.h"
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
@@ -1163,7 +1164,8 @@ HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, co
 /* our entry in the factory class's vtable of the loaded dxgi.dll (once per process; the vtable is the class's,
  * so factories made before and after get it). Only when the entry lies in that dxgi.dll (DXVK): a factory of
  * something else (a wrapper, an overlay) is left alone. */
-pthread_once_t hook_once = PTHREAD_ONCE_INIT;
+pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;   /* the entry: replaced once */
+bool hook_looked;   /* a look is over: no other one */
 void install_factory_hook(void)
 {
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)u"dxgi.dll");
@@ -1179,14 +1181,28 @@ void install_factory_hook(void)
     if (own_factory) {
         DWORD old = 0;
         auto prot = k32<BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *)>("VirtualProtect");
-        if (prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
-            dxvk_create_for_composition = (create_for_composition_t)vt[FAC_CreateSwapChainForComposition];
+        tt::ScopedLock l(hook_lock);
+        if (!dxvk_create_for_composition && prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
+            dxvk_create_for_composition = (create_for_composition_t)fn;
             __atomic_store_n(&vt[FAC_CreateSwapChainForComposition], (void *)hk_create_for_composition, __ATOMIC_RELEASE);
             prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), old, &old);
             TT_TRACE("dcomp: composition swapchains made here (dxgi factory vtable %p)\n", (void *)vt);
         }
     } else TT_TRACE("dcomp: the DXGI factory is not dxgi.dll's own: composition swapchains are its own\n");
     rel(f);
+}
+/* No pthread_once: LoadLibrary takes the loader lock, and dxgi.dll (a wrapper, an overlay) may call anything, also us. Bugs: a
+ * thread that held the loader lock waited here for the one that waited for that lock; a device made by dxgi.dll waited for
+ * itself. Two threads that come at once both look. */
+void factory_hook(void)
+{
+    static __thread bool looking;
+    if (__builtin_expect(__atomic_load_n(&hook_looked, __ATOMIC_ACQUIRE), 1) || looking) return;
+    tt::UnwindUndo left(nullptr, [](void *) { looking = false; });   /* an exception of dxgi.dll */
+    looking = true;
+    install_factory_hook();
+    looking = false;
+    __atomic_store_n(&hook_looked, true, __ATOMIC_RELEASE);
 }
 
 /* ------------------------------------------------------------------ the device */
@@ -2993,7 +3009,7 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 =
           req == IID_IDCompositionDevice3 || req == IID_IDCompositionDevice))
         return E_NOINTERFACE;
     if (is_v2_or_3 && !dev && (req == IID_IDCompositionDevice2 || req == IID_IDCompositionDevice3)) return E_NOINTERFACE;
-    pthread_once(&hook_once, install_factory_hook);   /* composition swapchains (made before the program needs one) */
+    factory_hook();   /* composition swapchains (made before the program needs one) */
     void *d3d = NULL;
     if (dev) {
         if (!dcomp_vtable_ok(dev) || qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* only D3D11 rendering devices (no D2D device here) */
@@ -3014,7 +3030,7 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 =
 void tt_dcomp_attach(void)
 {
     const char *env = getenv("TITANIA_DCOMP");
-    if (!env || strcmp(env, "0")) pthread_once(&hook_once, install_factory_hook);
+    if (!env || strcmp(env, "0")) factory_hook();
 }
 void tt_dcomp_window_changed(void) { wake_animator(); }
 

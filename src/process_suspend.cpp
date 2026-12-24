@@ -1195,6 +1195,7 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
     return ok;
 }
 extern void *tt_ntdll_svc_thread_start(void);   /* loader.cpp */
+extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 #ifdef __x86_64__
 extern char tt_sud_nt_entry[], tt_sud_step_jmp1[];   /* syscall.cpp */
 #endif
@@ -1815,6 +1816,14 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             __atomic_store_n(&t->wake_sleeping, 0, __ATOMIC_SEQ_CST);   /* (before susp_in: it runs, SuspendThread must not take it for asleep) */
             __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST);
             tt_kuser_woke();
+            /* (and it is no longer in the lists of what it waited for: the system call it was in is over wherever the new stack
+             * is, the waits further out by the new stack pointer. Bug: the next wait lay in the same place, its "outer" itself) */
+            if (t->wait_q) {
+#ifdef __x86_64__
+                if (tt_syscall_on_stack(old_sp)) tt_wait_unwound(t, tt_sys_stack_cur);
+#endif
+                tt_wait_unwound(t, UC_SP(ucv));
+            }
         }
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }

@@ -19,7 +19,7 @@ extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessD
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
-void tt_dinput_ff_focus_lost(void);   /* dinput.cpp */
+void tt_dinput_foreground_lost(void);   /* dinput.cpp */
 extern "C" void tt_shell_window_destroyed(HWND h);
 extern "C" { void tt_clip_window_destroyed(HWND h); }
 extern "C" void tt_user32_focus_window_destroyed(HWND h);
@@ -352,7 +352,9 @@ void tt_user32::set_active(tt_window *w)
         __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
         xproc_fg_clear();
     }
-    if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) != h && w) {
+    if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) == h) return;
+    tt_dinput_foreground_lost();
+    if (w) {
         if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
         tt_wl_note_activated(w->wl, false);
         window_event(EVENT_SYSTEM_FOREGROUND_, w);
@@ -364,6 +366,7 @@ bool tt_user32::set_active_cas(tt_window *w, HWND expected)
     HWND cur = expected;
     if (!__atomic_compare_exchange_n(&active_hwnd, &cur, h, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
+    tt_dinput_foreground_lost();
     if (w) {
         __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
         xproc_fg_clear();
@@ -839,7 +842,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup) {
         struct tt_wl_window *wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
         __atomic_store_n(&w->wl, wl, __ATOMIC_RELEASE);
-        if (wl) tt_devnotify_ensure_watcher();
+        if (wl) {
+            tt_layered_compose(w);   /* what WM_CREATE set: layered attributes, a region, a sheet of glass */
+            tt_devnotify_ensure_watcher();
+        }
     }
     window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before the size messages and before it is shown (Windows' order) */
     if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);
@@ -1710,7 +1716,6 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                     tt_wnf_foreground(false);
                     update_pointer_mode();
                 }
-                tt_dinput_ff_focus_lost();   /* (also when another window of the program is active now) */
             }
             if (messages && focus_within(h)) {
                 tt_SetFocus(NULL);
@@ -1839,7 +1844,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         lock_from_warp = false;
         pthread_mutex_unlock(&input_state_lock);
         tt_wnf_foreground(false);
-        tt_dinput_ff_focus_lost();
+        tt_dinput_foreground_lost();
         update_pointer_mode();
     }
     if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */

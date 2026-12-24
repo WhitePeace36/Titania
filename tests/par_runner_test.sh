@@ -422,6 +422,7 @@ sandboxed() {   # sandboxed NAME COMMAND...: COMMAND is what runs sandbox.sh
         awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; [ "$(readlink /proc/self/ns/net)" != "$1" ] || echo "the network of the host"
         # (the kernel puts its own tunnel devices into every new network)
         find /run /var/run/ -type s 2>/dev/null | head -3; [ -r /etc/resolv.conf ] || echo "no resolv.conf"; [ ! -d "/run/user/$(id -u)" ] || touch "/run/user/$(id -u)/x" || echo "no runtime directory"
+        [ "$(stat -f -c %T /sys/firmware/efi/efivars 2>/dev/null)" != efivarfs ] || echo "the EFI variables of the host"
         sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -vxE "tunl0|sit0|ip6tnl0|gre0|gretap0|erspan0|ip_vti0|ip6_vti0|ip6gre0"
         sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} ${WAYLAND_SOCKET-none} $DBUS_SESSION_BUS_ADDRESS $DBUS_SYSTEM_BUS_ADDRESS core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7' sh "$net"); rc=$?
     ck "sandbox.sh$n: exit code 7" '[ $rc = 7 ]'

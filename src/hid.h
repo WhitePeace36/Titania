@@ -30,6 +30,7 @@ struct tt_hid_dev {
     uint32_t usb_hash;           /* of the USB device (shared by its interfaces), container ID */
     bool numbered;               /* the device uses report IDs */
     bool present;
+    bool evdev;                  /* a controller without a hidraw node (tt_hid_pads): no node, no syspath */
     bool eacces_logged;          /* already logged EACCES/EPERM at tt_debug >= 1 for current node */
     int ncoll;
     tt_hid_coll *coll;
@@ -46,8 +47,15 @@ bool tt_hid_path_lookup(const char *path, int *dev, int *coll);
 /* devenum.cpp: a controller's HID device (index) and its game collection; false: it has none */
 struct tt_joy_info;
 bool tt_joy_hid_coll(const tt_joy_info *j, int *dev, int *coll);
-/* the collection of a report descriptor made for a controller without one (out->pp: malloc) */
-bool tt_hid_describe(const uint8_t *desc, size_t len, tt_hid_coll *out);
+/* a controller without a hidraw node: its usage (generic desktop: gamepad or joystick), and the collection of the report descriptor made
+ * for it (out->pp: malloc) */
+struct tt_joy_layout;
+uint16_t tt_hid_pad_usage(const tt_joy_info *j);
+bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, tt_hid_coll *out);
+/* the controllers without a hidraw node there are now, as HID devices beside those of tt_hid_refresh: dev[i] is the index of pads[i],
+ * -1 if programs are not to see its HID side; every other such device is no longer present. hash, container: as in tt_hid_dev */
+struct tt_hid_pad { const tt_joy_info *joy; uint32_t hash, container; };
+void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev);
 /* the input reports of a device beside the handles (raw input): opens its node for reading (-1: errno); then, whenever it can be
  * read, one report of the collection as ReadFile gives it, c.len[0] bytes into buf (TT_HID_REPORT_MAX bytes). 0: another
  * collection's report, -1: unplugged */
@@ -56,6 +64,8 @@ int tt_hid_open_node(int dev);
 int tt_hid_read_node(int fd, int dev, const tt_hid_coll &c, uint8_t *buf);
 /* directory watched for hotplug (the /dev of the HID root) */
 const char *tt_hid_dev_dir(void);
+/* xinput.cpp: the directory with the event nodes (/dev/input, or TITANIA_INPUT_DIR) */
+const char *tt_joy_dev_dir(void);
 
 /* file handles (file.cpp / iocp.cpp / misc.cpp hooks) */
 HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags);           /* NULL: not a HID path */

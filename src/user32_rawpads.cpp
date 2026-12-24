@@ -42,26 +42,7 @@ static void announce(const raw_pad &p, WPARAM wp)
 }
 
 /* ---- pads without a HID device to read */
-/* the report: a 0 for the missing report ID, 16 bits per axis (0..65535), the buttons, 4 bits per hat (1..8 clockwise from the
- * top, 0 in the middle). shortcut: a Sony or Nintendo pad whose hidraw node may not be read has this instead of its own reports,
- * until its descriptor is filled from evdev; programs that know those tell them by their length */
-static void describe(raw_pad &p)
-{
-    const tt_joy_layout &l = p.layout;
-    std::vector<uint8_t> d = { 0x05, 1, 0x09, (uint8_t)p.usage, 0xA1, 1, 0x15, 0, 0x27, 0xFF, 0xFF, 0, 0 };
-    auto put = [&](std::initializer_list<int> v) { for (int b : v) d.push_back((uint8_t)b); };
-    for (int i = 0; i < l.naxes; i++)        /* the usages of which the kernel makes these axes (hid-input.c) */
-        if (l.axes[i] <= ABS_WHEEL) put({ 0x05, 1, 0x09, 0x30 + l.axes[i] });
-        else put({ 0x05, 2, 0x09, 0xC4 + l.axes[i] - ABS_GAS });
-    if (l.naxes) put({ 0x75, 16, 0x95, l.naxes, 0x81, 2 });
-    if (l.nbuttons) put({ 0x05, 9, 0x19, 1, 0x29, l.nbuttons, 0x25, 1, 0x75, 1, 0x95, l.nbuttons, 0x81, 2 });
-    if (l.nbuttons % 8) put({ 0x75, 8 - l.nbuttons % 8, 0x95, 1, 0x81, 1 });
-    for (int i = 0; i < l.nhats; i++) put({ 0x05, 1, 0x09, 0x39, 0x15, 1, 0x25, 8, 0x35, 0, 0x46, 0x3B, 1, 0x65, 0x14, 0x75, 4, 0x95, 1, 0x81, 0x42 });
-    if (l.nhats % 2) put({ 0x75, 4, 0x95, 1, 0x81, 1 });
-    d.push_back(0xC0);
-    if (tt_hid_describe(d.data(), d.size(), &p.made)) p.coll = &p.made;
-}
-static void send_state(raw_pad &p)           /* pads_lock held */
+static void send_state(raw_pad &p)           /* pads_lock held; the report tt_hid_describe_pad describes */
 {
     const tt_joy_layout &l = p.layout;
     uint8_t r[1 + 2 * 16 + 128 / 8 + 4 / 2] = {};
@@ -151,7 +132,7 @@ static const tt_hid_dev *identify(raw_pad &p, const tt_joy_info &j, int *dev, in
         p.vid = d->vid; p.pid = d->pid; p.ver = d->ver;
         return d;
     }
-    p.usage = tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4;
+    p.usage = tt_hid_pad_usage(&j);
     p.vid = j.vendor; p.pid = j.product; p.ver = j.version;
     return nullptr;
 }
@@ -168,7 +149,7 @@ static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the 
     }
     p->info = j;
     tt_joy_layout_of(&j, &p->layout);
-    describe(*p);
+    if (tt_hid_describe_pad(p->usage, p->layout, &p->made)) p->coll = &p->made;
     return p;
 }
 static bool look_locked(void)                /* look_lock held; true: a pad is left out until it is known how it is read */

@@ -447,7 +447,11 @@ static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, cons
     const WCHAR *cwd = (e->lpDirectory && *e->lpDirectory && !a.dir.empty()) ? (const WCHAR *)a.dir.c_str() : nullptr;
     BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi);
     tt_spawn_no_job = tt_spawn_elevate = false;
-    if (!ok) return 2;
+    if (!ok) {   /* as documented for ShellExecute(Ex); the other errors of CreateProcess are not */
+        const DWORD err = tt_get_last_error();
+        return err == ERROR_ACCESS_DENIED ? 5 /* SE_ERR_ACCESSDENIED */ : err == 32 ? 26 /* SE_ERR_SHARE */ :
+               err == 193 || err == 216 ? 11 /* ERROR_BAD_FORMAT; tt_ShellExecuteExW keeps the last error */ : 2;
+    }
     k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
     if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
     return 42;
@@ -934,8 +938,8 @@ static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
     int r = shell_execute(e);
     e->hInstApp = (HINSTANCE)(intptr_t)r;
     if (r <= 32) {
-        /* SE_ERR_* below 26 are the Win32 codes themselves (FNF, PNF, ACCESSDENIED, OOM, BAD_FORMAT); 0 is out of resources */
-        tt_set_last_error(r == 0 ? 8 : r < 26 ? (DWORD)r : r == 26 ? 32 /* ERROR_SHARING_VIOLATION */ :
+        /* SE_ERR_* below 26 are the Win32 codes themselves (FNF, PNF, ACCESSDENIED, OOM); 0 is out of resources */
+        if (r != 11 /* a bad program: CreateProcess's 193 or 216 (run_command) */) tt_set_last_error(r == 0 ? 8 : r < 26 ? (DWORD)r : r == 26 ? 32 /* ERROR_SHARING_VIOLATION */ :
                           r >= 28 && r <= 30 ? 1156 /* ERROR_DDE_FAIL */ : r == 32 ? 1157 /* ERROR_DLL_NOT_FOUND */ :
                           1155 /* ERROR_NO_ASSOCIATION: SE_ERR_ASSOCINCOMPLETE, SE_ERR_NOASSOC */);
         return FALSE;

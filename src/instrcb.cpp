@@ -27,8 +27,9 @@
  * of a stub outside ntdll (its jump through the table cannot tell where it came from: r10 is ntdll's own stub),
  * NtRaiseException/RtlRaiseException (Windows re-enters user mode through KiUserExceptionDispatcher and so the
  * callback; here the dispatch stays in user mode), the main thread's start (no LdrInitializeThunk for it).
- * 32-bit processes: WOW64 has no defined 32-bit callback (Windows takes a 64-bit one there), so class 40 stays
- * STATUS_NOT_SUPPORTED (ntdll.cpp).
+ * 32-bit processes (recorded, q1440.cb32.*): every return into a system call stub goes to the callback with ecx = the
+ * address in the stub, eax = the NTSTATUS, edx = 0 and the stub's stack (syscall.cpp tt_wow64_transition; no cost
+ * without a callback). Exceptions, APCs and thread starts are not recorded there and do not go through it.
  */
 #include "titania.h"
 #include <pthread.h>
@@ -531,7 +532,15 @@ void tt_instr_thread_start(ULONG_PTR regs[4], void (*on_enter)(void *), void *ar
 TT_EXPORTS("ntdll", instrcb, { "KiUserApcDispatcher", (void *)tt_KiUserApcDispatcher },
            { "LdrInitializeThunk", (void *)tt_LdrInitializeThunk })
 #else
-LONG tt_instr_set(void *) { return (LONG)0xC00000BB; }
+extern void tt_wow64_after_callback(bool on);   /* syscall.cpp */
+LONG tt_instr_set(void *cb)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* (callback and flag belong together) */
+    tt::ScopedLock l(lock);
+    __atomic_store_n(&tt_instr_callback, cb, __ATOMIC_RELEASE);
+    tt_wow64_after_callback(cb);
+    return 0;
+}
 extern void *tt_ntdll_export(const char *name);   /* debugapi.cpp */
 extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
 /* User APCs of a 32-bit program, as Windows delivers them (exception.c:2286-2404): KiUserApcDispatcher is entered with this at esp,

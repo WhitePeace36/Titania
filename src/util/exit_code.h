@@ -28,6 +28,11 @@ static inline bool tt_exit_read(const tt_exit_code *e, uint32_t *code)
 bool tt_own_exit_claim(uint32_t code);
 /* from now on the kernel may end this process with the last handle of a job (spawn.cpp job::life): Windows 11 26100 gives it 0 */
 void tt_own_exit_by_job(void);
+/* the job of a process ends it (TerminateJobObject, KILL_ON_JOB_CLOSE), said in its page before the end itself; NULL: this process */
+void tt_exit_by_job(const tt_exit_ref &exit);
+/* our page for a program we create (CLOEXEC, -1: none); there, once we have ended: did our job end us, and with which code */
+int tt_own_page_fd(void);
+bool tt_page_by_job(int fd, uint32_t *code);
 /* the exit code of the process pid that started at `start` (tt_proc_start's), also when it has ended and is not reaped yet */
 tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start);
 /* the exit code of a thread of that process, one of the last that ended; false: it is not among them */

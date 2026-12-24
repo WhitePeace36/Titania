@@ -20,6 +20,7 @@
  */
 #include "d3dcompiler_int.h"
 #include "util/close_error.h"
+#include "util/file_save.h"
 #include "util/endian.h"
 #include "com.h"
 #include <algorithm>
@@ -1108,11 +1109,12 @@ static WINAPI HRESULT tt_D3DReadFileToBlob(const WCHAR *file, ID3DBlob_ **out)
 static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, BOOL overwrite)
 {
     if (!blob || !file) return E_INVALIDARG_;
+    if (overwrite) return hr_from_win32(tt_save_file(file, blob->GetBufferPointer(), blob->GetBufferSize(), 0, true));
     auto cf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
     auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
     auto ch = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
     auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
-    HANDLE h = cf(file, 0x40000000 /* GENERIC_WRITE */, 0, nullptr, overwrite ? 2 /* CREATE_ALWAYS */ : 1 /* CREATE_NEW */, 0x80, nullptr);
+    HANDLE h = cf(file, 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 1 /* CREATE_NEW */, 0x80, nullptr);
     if (h == INVALID_HANDLE_VALUE) return hr_from_win32(gle());
     DWORD done = 0, n = (DWORD)blob->GetBufferSize();
     BOOL ok = !n || wf(h, blob->GetBufferPointer(), n, &done, nullptr);

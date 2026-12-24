@@ -230,8 +230,8 @@ static void test_notify(void)
         { "agnostic.event.thread_alive", 9, 0x103, 0x11111111, FALSE, 0, 0x11111111, TRUE },
         { "apc.thread_alive", 10, 0x103, 0x103, FALSE, 1, 0x10C, FALSE },
         { "agnostic.apc.thread_alive", 11, (LONG)0xC000000D, 0x11111111, FALSE, 0, 0x11111111, FALSE },
-        /* not recorded, as Titania answers: with an APC and an event the watch stays, without the ended thread's stack */
-        { "agnostic.apc_and_event.block_on_the_stack", 23, 0x103, 0, FALSE, 0, 0, TRUE },
+        /* Win11 26100, q1440.notify.NtNotifyChangeKey.thread_agnostic.event_and_APC.the_thread_ends */
+        { "agnostic.apc_and_event.block_on_the_stack", 23, (LONG)0xC000000D, 0, FALSE, 0, 0, FALSE },
     };
     nt_notify = (notify_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtNotifyChangeKey");
     CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaThreadEnd1440", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL), "key");

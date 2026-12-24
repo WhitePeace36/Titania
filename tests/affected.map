@@ -8902,6 +8902,13 @@ src/dirwatch.cpp               ^test_ports_1440_order\b
 src/file_lock.cpp              ^test_ports_1440_order\b
 src/xusb.cpp                   ^test_ports_1440_order\b
 tests/test_ports_1440.c        ^test_ports_1440
+src/iocp.cpp                   ^test_port_end_1440
+src/sync.cpp                   ^test_port_end_1440_(wait|raw|packet)
+src/process_suspend.cpp        ^test_port_end_1440_(wait|raw)\b
+src/ntdll_alpc_ext.cpp         ^test_port_end_1440_alpc\b
+src/ntdll_syscalls_ext.cpp     ^test_port_end_1440_alpc\b
+src/ntdll_alpc_internal.h      ^test_port_end_1440_alpc\b
+tests/test_port_end_1440.c     ^test_port_end_1440
 tests/pipes_wakes.sh           ^pipes_wakes\b
 tests/test_net_state_1440.c    ^(test_net_state_1440|net_state_wakes)\b
 src/pipe.cpp                                  ^test_perf_storm_pipe_async_1440\b
@@ -9150,6 +9157,8 @@ tests/test_ldap_rows_1440.c      ^test_ldap_rows_1440\b
 tests/test_ws_rows_1440.c        ^test_ws_rows_1440\b
 tests/test_ws_tls_duplex_1440.c  ^test_ws_tls_duplex_1440\b
 src/schannel.cpp                 ^(test_tls_1440|test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
+src/schannel.cpp                 ^test_schannel_renegotiate_1440\b
+tests/test_schannel_renegotiate_1440.c ^test_schannel_renegotiate_1440\b
 tests/test_tls_1440.c            ^test_tls_1440\b
 src/crypt_chain.cpp              ^test_tls_1440\b
 src/cryptnet.cpp                 ^test_tls_1440\b
@@ -10644,6 +10653,10 @@ tests/fake_dinput.py           ^test_dinput_replug_1440\b
 tests/test_dinput_replug_1440.c ^test_dinput_replug_1440\b
 src/dinput.cpp                 ^test_pads_feel_1440\b
 src/xinput.cpp                 ^test_pads_feel_1440\b
+src/user32_events.cpp          ^test_pads_feel_1440\b
+src/user32_geom.cpp            ^test_pads_feel_1440\b
+src/user32_input.cpp           ^test_pads_feel_1440\b
+src/user32_window.cpp          ^test_pads_feel_1440\b
 src/winmm_midi.cpp             ^test_pads_feel_1440\b
 src/joystick.h                 ^test_pads_feel_1440\b
 tests/fake_dinput.py           ^test_pads_feel_1440\b
@@ -11009,6 +11022,16 @@ src/kernel32_p3_ext.cpp        ^test_pipe_ends_1440 raw
 tests/test_pipe_whole_1440.c   ^test_pipe_whole_1440\b
 tests/pipe_old_peer.py         ^test_pipe_whole_1440 old
 src/util/fd_pass.h             ^test_pipe_whole_1440\b
+# test_pipe_bytes_1440: long writes to byte pipes, a full descriptor table, two readers, the recorded answers
+src/pipe.cpp                   ^test_pipe_bytes_1440\b
+src/file.cpp                   ^test_pipe_bytes_1440 state
+src/ntdll.cpp                  ^test_pipe_bytes_1440 state
+src/hbroker.cpp                ^test_pipe_bytes_1440 given
+src/crt_c99.cpp                ^test_pipe_bytes_1440 keys
+src/console_input.cpp          ^test_pipe_bytes_1440 keys
+src/util/fd_pass.h             ^test_pipe_bytes_1440\b
+tests/test_pipe_bytes_1440.c   ^test_pipe_bytes_1440\b
+tests/test_pipe_whole_1440.c   ^test_pipe_bytes_1440\b
 src/dsound.cpp                 ^test_dsound_pos_1440\b
 src/dsound_ds.cpp              ^test_dsound_pos_1440\b
 src/dsound_fx.cpp              ^test_dsound_pos_1440\b
@@ -11155,6 +11178,128 @@ src/util/guid_hash.h           ^test_actctx_1440\b
 tests/test_actctx_1440.c       ^test_actctx_1440\b
 tests/slow_open.c              ^test_actctx_1440\b
 src/spawn.cpp                  ^test_actctx_1440 start
+src/user32.cpp                 ^test_once_locks_1440 class\b
+src/user32_xlate.cpp           ^test_once_locks_1440 class\b
+src/dcomp.cpp                  ^test_once_locks_1440 (dcomp|again|left)\b
+src/shell32_ui.cpp             ^test_once_locks_1440 folder\b
+src/dde.cpp                    ^test_once_locks_1440 folder\b
+src/wgi.cpp                    ^test_cancel_stop_1440 hooks\b
+src/cxa_guard.cpp              ^test_once_locks_1440\b
+tests/test_once_locks_1440.c   ^test_once_locks_1440\b
+tests/test_once_locks_dll.c    ^test_once_locks_1440 (dcomp|again|left)\b
+src/spawn.cpp           ^test_processes_2_1440\b
+src/proclist.cpp        ^test_processes_2_1440 poll\b
+src/security_objects.cpp ^test_processes_2_1440 rights\b
+src/security_access.cpp ^test_processes_2_1440 lists\b
+src/share.cpp           ^test_processes_2_1440 busy\b
+src/loader*.cpp         ^test_processes_2_1440\b
+src/kernel32_ext.cpp    ^test_processes_2_1440 (ask|kinds)\b
+src/process_thread.cpp  ^test_processes_2_1440 ask\b
+src/ntdll.cpp           ^test_processes_2_1440 poll\b
+src/kernel32_vm.cpp     ^test_processes_2_1440 (ask|quiet)\b
+src/cmd_exe.cpp         ^test_processes_2_1440 kinds\b
+src/shell_ext.cpp       ^test_processes_2_1440 (rights|busy|kinds)\b
+src/sync.cpp            ^test_p7p_packaging_prefix_1440\b
+tests/processes_2.sh    ^test_processes_2_1440 (search|quiet)\b
+tests/test_processes_2_1440.c ^test_processes_2_1440\b
+# test_registry_answers_1440: recorded answers of the registry (notifications, hive files in use, NULL SACL), when the hive file is written
+src/registry.cpp                 ^test_registry_answers_1440\b
+src/util/sa_copy.h               ^test_registry_answers_1440\b
+tests/test_registry_answers_1440.c ^test_registry_answers_1440\b
+# test_tools_data_1440: Windows' tools and shell functions that lost data or told a wrong success
+src/regedit.cpp                        ^test_tools_data_1440 saves\b
+src/regedit.cpp                        ^test_tools_data_1440 hive\b
+src/registry.cpp                       ^test_tools_data_1440 hive\b
+src/reg_exe.cpp                        ^test_tools_data_1440 saves\b
+src/wininet.cpp                        ^test_tools_data_1440 (saves|ftp)\b
+src/util/save_beside.h                 ^test_tools_data_1440 ftp\b
+src/util/file_save.h                   ^test_tools_data_1440 saves\b
+src/d3dcompiler.cpp                    ^test_tools_data_1440 saves\b
+src/mf_video_classes.cpp               ^test_tools_data_1440 saves\b
+src/p4_tail_w4.cpp                     ^test_tools_data_1440 saves\b
+src/winrt_classes_ext.cpp              ^test_tools_data_1440 saves\b
+src/p3_nobuiltin_a.cpp                 ^test_tools_data_1440 saves\b
+src/shell_fileop.cpp                   ^test_tools_data_1440 bin\b
+src/shell32_fs.cpp                     ^test_tools_data_1440 bin\b
+src/util/trash.h                       ^test_tools_data_1440 bin\b
+src/cmd_exe.cpp                        ^test_tools_data_1440 cmd\b
+src/p2_web_ext.cpp                     ^test_tools_data_1440 hive\b
+tests/tools_data.sh                    ^test_tools_data_1440 bin\b
+tests/test_tools_data_1440.c           ^test_tools_data_1440
+src/shelllink.cpp                      ^test_locked_reads_2_1440 locked\b
+src/regedit.cpp                        ^test_tools_data_1440 roots\b
+src/registry.cpp                       ^test_tools_data_1440 roots\b
+src/p4_com_classes.cpp                 ^test_tools_data_1440 saves\b
+src/file.cpp                           ^test_tools_data_1440 saves\b
+src/devenum.cpp               ^test_hotplug_1440\b
+src/hid.cpp                   ^test_hotplug_1440\b
+src/xinput.cpp                ^test_hotplug_1440\b
+src/user32_rawpads.cpp        ^test_hotplug_1440\b
+tests/fake_dinput.py          ^test_hotplug_1440\b
+tests/test_hotplug_1440.c     ^test_hotplug_1440\b
+src/debugapi.cpp               ^test_nt_answers_1440\b
+src/instrcb.cpp                ^test_nt_answers_1440\b
+src/iocp.cpp                   ^test_nt_answers_1440\b
+src/kernel32_ext.cpp           ^test_nt_answers_1440\b
+src/ntdll.cpp                  ^test_nt_answers_1440\b
+src/ntdll_ktm_syscalls.cpp     ^test_nt_answers_1440\b
+src/ntdll_obj.cpp              ^test_nt_answers_1440\b
+src/ntdll_proc_rtl.cpp         ^test_nt_answers_1440\b
+src/ntdll_syscalls_ext.cpp     ^test_nt_answers_1440\b
+src/ntdll_vm.cpp               ^test_nt_answers_1440\b
+src/security.cpp               ^test_nt_answers_1440\b
+src/security_access.cpp        ^test_nt_answers_1440\b
+src/spawn.cpp                  ^test_nt_answers_1440\b
+src/syscall.cpp                ^test_nt_answers_1440\b
+src/util/wow64_out.h           ^test_nt_answers_1440\b
+src/security.cpp               ^msi:
+src/security_access.cpp        ^msi:
+# test_window_geom_1440: flashing, WM_ACTIVATEAPP, focus and place of a child in another process's window
+src/user32_geom.cpp             ^test_window_geom_1440\b
+src/user32_events.cpp           ^test_window_geom_1440\b
+src/user32_msg.cpp              ^test_window_geom_1440\b
+src/xembed.cpp                  ^test_window_geom_1440\b
+src/xwindow.cpp                 ^test_window_geom_1440\b
+src/hbroker.cpp                 ^test_window_geom_1440\b
+tests/test_window_geom_1440.c   ^test_window_geom_1440\b
+src/user32_geom.cpp             ^test_dinput_replug_1440 force\b
+src/hbroker.cpp                ^test_jobs_1440 (creating|joining|finished|member|used)
+src/proclist.cpp               ^test_jobs_1440 (creating|joining|finished)
+src/util/exit_code.h           ^test_jobs_1440 (creating|joining|finished)
+src/util/proc_numbers.h        ^test_jobs_1440 used\b
+src/power_events.cpp         ^test_power_1440\b
+src/power_events.h           ^test_power_1440\b
+src/kernel32_ext.cpp         ^(test_power_1440|user32 resources)\b
+src/powrprof.cpp             ^test_power_1440 (sleep|slow|supply|itself|suspended)\b
+src/session.cpp              ^(test_power_1440 (sleep|slow|supply|itself|nobus)|wtsapi)\b
+src/portal.cpp               ^test_power_1440 (idle|request|late|demand)\b
+src/ntdll_syscalls_ext.cpp   ^test_power_1440 idle\b
+src/util/uevent.h            ^(test_power_1440 supply|setupapi)\b
+tests/test_power_1440.c      ^test_power_1440\b
+tests/power.sh               ^test_power_1440\b
+tests/fake_power.py          ^test_power_1440\b
+src/misc.cpp                   ^test_dwm_glass_1440\b
+src/user32_ext.cpp             ^test_dwm_glass_1440\b
+src/user32_window.cpp          ^test_dwm_glass_1440\b
+src/gdi_region.cpp             ^test_dwm_glass_1440\b
+src/wayland_surface.cpp        ^test_dwm_glass_1440\b
+src/wayland_popup.cpp          ^test_dwm_glass_1440\b
+tests/test_dwm_glass_1440.c    ^test_dwm_glass_1440\b
+tests/glass_wire.awk           ^test_dwm_glass_1440\b
+# test_huge_files_1440: what names and processes cost where tmpfs gives huge pages, a full runtime folder, the end of a folder watch
+src/file_lock.cpp              ^test_huge_files_1440 (names|full)\b
+src/shobj.cpp                  ^test_huge_files_1440 (names|full)\b
+src/pipe.cpp                   ^test_huge_files_1440 (names|full)\b
+src/spawn.cpp                  ^test_huge_files_1440 (names|full)\b
+src/proclist.cpp               ^test_huge_files_1440 names\b
+src/share.cpp                  ^test_huge_files_1440 names\b
+src/atom.cpp                   ^test_huge_files_1440 names\b
+src/clipboard.cpp              ^test_huge_files_1440 names\b
+src/util/secureboot.h          ^test_huge_files_1440 names\b
+src/kernel32_vm.cpp            ^test_huge_files_1440 own\b
+src/dirwatch.cpp               ^test_huge_files_1440 watch\b
+tests/test_huge_files_1440.c   ^test_huge_files_1440\b
+tests/huge_files_1440.sh       ^test_huge_files_1440\b
 src/hbroker.cpp            ^test_remote_wait_1440\b
 src/debugapi.cpp           ^test_remote_wait_1440\b
 src/process.cpp            ^test_remote_wait_1440\b

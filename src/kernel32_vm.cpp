@@ -128,7 +128,7 @@ static uint64_t *vm_gen_page;   /* atomic */
 static int vm_gen_memfd = -1;
 static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
-/* a thread, a heap and a write watch take some each; what is not used costs no memory (hidden_small_pages). (Bug: 8192, and VirtualQuery showed the
+/* a thread, a heap and a write watch take some each; what is not used costs no memory (own_small_pages). (Bug: 8192, and VirtualQuery showed the
  * runtime's memory behind that as the program's.) shortcut: what comes after these is not hidden; a table that grows if a program has so many threads */
 static constexpr int HIDDEN_MAX = TT_64 ? 131072 : 65536;
 /* Sorted, merged non-overlapping hidden spans published under hidden_seq (matching elf_spans) for
@@ -137,13 +137,16 @@ static constexpr int HIDDEN_MAX = TT_64 ? 131072 : 65536;
 struct hidden_span { uintptr_t lo, hi; };
 alignas(4096) static hidden_span hidden_mem[3][HIDDEN_MAX];
 static constexpr auto &hidden_raw = hidden_mem[0], &hidden_spans = hidden_mem[1], &hidden_tmp = hidden_mem[2];
-/* before the first entry; what a huge page around a variable beside it took of it goes back. (Bug: with huge pages always on the
- * first entry took all 6 MB, in every process) */
-static void hidden_small_pages(void)
+/* The runtime's own variables are 40 MB of tables of which a program uses 1.5 MB, a few KB here and there: small pages. (Bug: with huge
+ * pages always on each start filled 16 MB and more of them.) Before the first constructor, which would already get a huge one */
+extern "C" char __bss_start[], _end[];
+static void own_small_pages(void)
 {
-    madvise(hidden_mem, sizeof hidden_mem, MADV_NOHUGEPAGE);
-    madvise(hidden_mem, sizeof hidden_mem, MADV_DONTNEED);
+    const uintptr_t at = (uintptr_t)__bss_start & ~(uintptr_t)4095;
+    madvise((void *)at, (uintptr_t)_end - at, MADV_NOHUGEPAGE);
+    madvise(hidden_mem, sizeof hidden_mem, MADV_DONTDUMP);   /* a mapping of its own: /proc/self/smaps says what the list takes (test_vm_places) */
 }
+__attribute__((section(".preinit_array"), used)) static void (*const own_small_pages_first)(void) = own_small_pages;
 static int hidden_nraw;
 static int hidden_nspans;
 static unsigned hidden_seq;   /* seqlock over hidden_spans/hidden_nspans (odd while publishing) */
@@ -213,7 +216,6 @@ void tt_vm_hide_range(const void *base, size_t size)
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi <= lo) return;
     pthread_mutex_lock(&hidden_lock);
-    if (!hidden_nraw) hidden_small_pages();
     if (hidden_nraw < HIDDEN_MAX) {
         int l = 0, r = hidden_nraw;
         while (l < r) {
@@ -7112,7 +7114,7 @@ void tt_address_space_init(const char *exe, char **argv)
         if (lo >= (uintptr_t)0x800000000000ull) break;   /* [vsyscall] */
         if (lo < VM_CORE_TOP + VM_HEADROOM && hi > VM_CORE_TOP - VM_CORE_SPAN && starts < 3) {   /* the system DLLs' place: draw again */
             char n[2] = { (char)('1' + starts), 0 };
-            tt_log("vm: %lx-%lx lies where the system DLLs belong, starting again (%s)\n", (unsigned long)lo, (unsigned long)hi, n);
+            if (__builtin_expect(tt_debug, 0)) tt_log("vm: %lx-%lx lies where the system DLLs belong, starting again (%s)\n", (unsigned long)lo, (unsigned long)hi, n);
             setenv("TITANIA_VA_LAYOUT", n, 1);
             start_again(argv);
             unsetenv("TITANIA_VA_LAYOUT");

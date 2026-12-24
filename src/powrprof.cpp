@@ -17,6 +17,7 @@
  *  - CallNtPowerInformation (and ntdll!NtPowerInformation / ZwPowerInformation).
  */
 #include "titania.h"
+#include "power_events.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -202,10 +203,6 @@ struct PROC_POWER_INFO_ {
     ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState;
 };
 
-struct DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ {
-    ULONG (WINAPI *Callback)(void *Context, ULONG Type, void *Setting);
-    void *Context;
-};
 
 typedef BOOLEAN (WINAPI *PWRSCHEMESENUMPROC_)(UINT, DWORD, LPWSTR, DWORD, LPWSTR, POWER_POLICY_ *, LPARAM);
 typedef void (WINAPI *EFFECTIVE_POWER_MODE_CALLBACK_)(int Mode, void *Context);
@@ -271,7 +268,7 @@ struct LegacyScheme {
 struct PwrNotifyEntry {
     DWORD magic;
     int kind; /* 1=suspend, 2=setting, 3=effective_mode */
-    GUID setting_guid;
+    uint32_t listener;   /* power_events.h */
 };
 constexpr DWORD PWR_NOTIFY_MAGIC = 0x5057524Eu;
 
@@ -626,9 +623,21 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
     }
     case 5: { /* SystemBatteryState */
         if (outl < 32) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
-        memset(out, 0, 32);
-        BYTE hdr[2] = { 1, (BYTE)on_battery_machine() };
-        memcpy(out, hdr, sizeof hdr);
+        struct { BYTE AcOnLine, BatteryPresent, Charging, Discharging, Spare1[3], Tag; DWORD MaxCapacity, RemainingCapacity, Rate, EstimatedTime, DefaultAlert1, DefaultAlert2; } s = {};
+        static_assert(sizeof s == 32);
+        tt_battery_state b;
+        tt_power_status_refresh(&b);
+        s.AcOnLine = b.ac;
+        s.BatteryPresent = b.present;
+        if (b.present) {   /* mWh, mW (negative: discharging) and seconds (BATTERY_UNKNOWN_TIME unless it discharges), as documented */
+            s.Charging = b.charging;
+            s.Discharging = b.discharging;
+            s.MaxCapacity = (DWORD)(b.full_uwh / 1000);
+            s.RemainingCapacity = (DWORD)(b.now_uwh / 1000);
+            s.Rate = b.discharging ? 0u - (DWORD)(b.rate_uw / 1000) : (DWORD)(b.rate_uw / 1000);
+            s.EstimatedTime = b.discharging && b.rate_uw ? (DWORD)(b.now_uwh * 3600 / b.rate_uw) : 0xFFFFFFFF;
+        }
+        memcpy(out, &s, sizeof s);
         return 0;
     }
     }
@@ -1071,17 +1080,21 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
 {
     if ((flags != 0 && flags != 2) || !recipient || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return ERROR_INVALID_PARAMETER;
+    tt_power_subscribe sub = {};
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
-        auto *p = (const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ *)recipient;
-        if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
+        if (!tt_mem_readable(recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
+        memcpy(&sub, recipient, sizeof sub);
+        if (!sub.cb) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, {} };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id() };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lk(g_pwr_lock);
         g_live_pwr_notify.insert(e);
     }
-    *reg_handle = (HANDLE)e;
+    const uint32_t id = e->listener;
+    *reg_handle = (HANDLE)e;   /* (before the callback can come, which may end the registration: `e` is not used from here on) */
+    tt_power_listen(id, nullptr, flags == 0 ? (HWND)recipient : nullptr, nullptr, flags == 2 ? &sub : nullptr);
     return ERROR_SUCCESS;
 }
 
@@ -1096,6 +1109,7 @@ static WINAPI DWORD tt_PowerUnregisterSuspendResumeNotification(HANDLE h)
         if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 1) return ERROR_INVALID_HANDLE;
         g_live_pwr_notify.erase(it);
     }
+    tt_power_unlisten(e->listener);
     tt::kill_magic(e->magic);
     delete e;
     return ERROR_SUCCESS;
@@ -1108,17 +1122,21 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         return ERROR_INVALID_PARAMETER;
     if (flags == 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */)
         return 1083u /* ERROR_SERVICE_NOT_IN_EXE */;
+    tt_power_subscribe sub = {};
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
-        auto *p = (const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ *)recipient;
-        if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
+        if (!tt_mem_readable(recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
+        memcpy(&sub, recipient, sizeof sub);
+        if (!sub.cb) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, *setting };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id() };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lk(g_pwr_lock);
         g_live_pwr_notify.insert(e);
     }
-    *reg_handle = (HANDLE)e;
+    const uint32_t id = e->listener;
+    *reg_handle = (HANDLE)e;   /* (`e` is not used from here on, as above) */
+    if (flags == 2) tt_power_listen(id, setting, nullptr, nullptr, &sub);
     return ERROR_SUCCESS;
 }
 
@@ -1133,6 +1151,7 @@ static WINAPI DWORD tt_PowerSettingUnregisterNotification(HANDLE h)
         if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 2) return ERROR_INVALID_HANDLE;
         g_live_pwr_notify.erase(it);
     }
+    tt_power_unlisten(e->listener);
     tt::kill_magic(e->magic);
     delete e;
     return ERROR_SUCCESS;
@@ -1142,7 +1161,7 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
 {
     if (version < 1 || version > 2 || !cb || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return E_INVALIDARG;
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, {} };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, 0 };
     if (!e) { *reg_handle = nullptr; return E_OUTOFMEMORY; }
     /* Windows synchronously invokes the callback once on registration with the current mode */
     int mode = 2; /* EffectivePowerModeBalanced */

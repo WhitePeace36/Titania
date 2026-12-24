@@ -1072,13 +1072,17 @@ static WINAPI BOOL tt_TitaniaWlTestCompose(HWND h, int x, int y, DWORD *argb, DW
     return TRUE;
 }
 /* test hook. 0: how often the calling thread counts as waiting for messages; 1: it gets no queue, as without memory; 2: how many
- * pictures of the top-level window h went to the compositor (also without one) */
+ * pictures of the top-level window h went to the compositor (also without one); 3: the next picture of a glass window loses its
+ * negative margins on the way; 4: is that still to come */
 static WINAPI int tt_TitaniaTestMsg(int what, HWND h)
 {
     if (!test_hooks_on()) return -1;
     tt_thread *me = tt_ensure_thread();
     extern int tt_gdi_test_presents(HWND top);
     if (what == 2) return tt_gdi_test_presents(h);
+    extern int tt_glass_test_off;
+    if (what == 3) tt_glass_test_off = 1;
+    if (what == 3 || what == 4) return tt_glass_test_off;
     if (what == 1) return __sync_bool_compare_and_swap(&me->msgq, NULL, &dead_queue);
     return (int)__atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED);
 }
@@ -1192,7 +1196,8 @@ static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? 
  * top NULL, x -1: the cursor shape last given to the compositor; top NULL, x -2: a crafted embed
  * channel of this process (tt_xembed_test_raw: y the scenario, out[0] the child, out[1] the parent); x -5: our
  * broker answers "did you ask" (HB_WINASK) with "no" y ms late; x -8: our embedded children read XE_ORIGIN y ms late;
- * x -9: the next time one of our windows' embedded children is placed takes y ms before its lock (y 0: -1 once it does) */
+ * x -9: the next time one of our windows' embedded children is placed takes y ms before its lock (y 0: -1 once it does);
+ * x -11: tt_xembed_test_focus = y (y < 0: only asked) */
 static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out)
 {
     if (!test_hooks_on()) return -3;
@@ -1201,6 +1206,7 @@ static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out
     if (!top && x == -5) { extern int tt_hb_test_winask_delay; __atomic_store_n(&tt_hb_test_winask_delay, y, __ATOMIC_RELAXED); return 0; }   /* our HB_WINASK answers y ms late */
     if (!top && x == -8) { extern int tt_xembed_test_delay; __atomic_store_n(&tt_xembed_test_delay, y, __ATOMIC_RELAXED); return 0; }
     if (!top && x == -9) { extern int tt_xembed_test_place; if (y > 0) __atomic_store_n(&tt_xembed_test_place, y, __ATOMIC_RELAXED); return __atomic_load_n(&tt_xembed_test_place, __ATOMIC_RELAXED); }
+    if (!top && x == -11) { extern int tt_xembed_test_focus; if (y >= 0) __atomic_store_n(&tt_xembed_test_focus, y, __ATOMIC_RELEASE); return __atomic_load_n(&tt_xembed_test_focus, __ATOMIC_ACQUIRE); }
     uint64_t o[4]; int64_t r = tt_xembed_test(top, x, y, o);
     if (out) memcpy(out, o, sizeof o);
     return r;
@@ -1811,7 +1817,7 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
     WPARAM wp = m->wParam;
     LPARAM lp = m->lParam;
     if (__builtin_expect(msg > MSG_LAST, 0)) return refuse_message(msg);
-    if (__builtin_expect((msg == WM_TIMER || (msg == 0x0118 /* WM_SYSTIMER */ && lp == (LPARAM)(uintptr_t)tme_hover_timer_proc)) && lp, 0))
+    if (__builtin_expect((msg == WM_TIMER || (msg == 0x0118 /* WM_SYSTIMER */ && (lp == (LPARAM)(uintptr_t)tme_hover_timer_proc || lp == (LPARAM)(uintptr_t)flash_timer_proc))) && lp, 0))
         return dispatch_timer_slow(m);
     HWND hwnd = m->hwnd;
     tt_window *w = tt_window_get(hwnd);

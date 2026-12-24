@@ -510,13 +510,12 @@ ns *ns_open(const std::string &base, bool create)
             if (!create || (stat_ok && !trusted)) return NULL;
             continue;
         }
-        if ((size_t)a.st_size < sizeof(ns_page)) {
-            if (!create || !tt_fd_fill(fd, sizeof(ns_page))) {
-                lk(fd, F_OFD_SETLK, F_UNLCK, 0);
-                tt_nosuspend_leave();
-                close(fd);
-                return NULL;
-            }
+        if ((!create && (size_t)a.st_size < sizeof(ns_page)) || !tt_fd_fill(fd, sizeof(ns_page))) {   /* (the size alone: its maker was killed) */
+            if ((size_t)a.st_size < sizeof(ns_page)) (void)!ftruncate(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
+            lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_nosuspend_leave();
+            close(fd);
+            return NULL;
         }
         void *m = mmap(NULL, sizeof(ns_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         lk(fd, F_OFD_SETLK, F_UNLCK, 0);
@@ -642,6 +641,7 @@ struct tt_pipe {
         left_told(false);
     }
     void left_told(bool taken) { if (ltold >= 0) { if (taken) tt_write_all_fd(ltold, "", 1); close(ltold); ltold = -1; } }
+    char *over = nullptr;                             /* rl; PIPE_MSG_CHUNK bytes: what is longer than the buffer of a read of a shared end */
     int rest_fd = -1; bool rest_told = false;         /* rl; eventfd, readable (told): there is a rest and reads sleep. Made by the first that sleeps */
     uint32_t sleepers = 0;                            /* atomic, counted up under rl: the reads that sleep in pipe_recv */
     uint32_t pend_reads = 0;                          /* atomic: pending overlapped reads on this pipe end */
@@ -668,7 +668,7 @@ struct tt_pipe {
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
     size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
     int remote_iocp_fd = -1;                         /* cross-process SOCK_SEQPACKET relay to owning process's IOCP */
-    ~tt_pipe() { left_drop(); if (rest_fd >= 0) close(rest_fd); pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
+    ~tt_pipe() { left_drop(); delete[] over; if (rest_fd >= 0) close(rest_fd); pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
 };
 
 namespace {
@@ -920,21 +920,29 @@ int msg_put(tt_pipe *p, int fd, const void *buf, uint32_t n, long_msg &m)
     count_sent(p, n);
     return 0;
 }
+char *over_buf(tt_pipe *p) { return p->over ? p->over : (p->over = new (std::nothrow) char[PIPE_MSG_CHUNK]); }
 /* the long message at the head of the socket, taken out (or, peek, looked at): its length, or -1 and errno. EMFILE: no descriptor is free,
- * it is still there (looked at first; bug: it was gone). EBADMSG: the first part of a long message of an older Titania */
-int64_t long_recv(int fd, bool peek, int *mem, int *told)
+ * it is still there (looked at first; bug: it was gone). EBADMSG: the first part of a long message of an older Titania.
+ * 0: another process that has this end took it, and the short one that came instead is p's rest now */
+int64_t long_recv(tt_pipe *p, int fd, bool peek, int *mem, int *told)
 {
     uint32_t hdr = 0, taken = 0;
-    struct iovec iov = { &hdr, sizeof hdr }, tiov = { &taken, sizeof taken };
+    struct iovec iov = { &hdr, sizeof hdr };
     int fds[2] = { -1, -1 }, tfds[2] = { -1, -1 }, n;
     const ssize_t r = tt_recv_fds(fd, &iov, 1, fds, 2, &n, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC);
     if (r < 0) return -1;
     if (!n) { errno = r >= (ssize_t)sizeof hdr && hdr > (size_t)r - sizeof hdr ? EBADMSG : EAGAIN; return -1; }
-    if (!peek) {   /* another process that has this end may have taken that one: what comes now counts */
-        const ssize_t t = tt_recv_fds(fd, &tiov, 1, tfds, 2, &n, MSG_DONTWAIT);
+    if (!peek && !__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) recv(fd, &taken, sizeof taken, MSG_DONTWAIT);   /* the same one: its descriptors are here */
+    else if (!peek) {   /* another process that has this end may have taken that one: what comes now counts */
+        struct iovec tiov[2] = { { &taken, sizeof taken }, { over_buf(p), PIPE_MSG_CHUNK } };
+        const ssize_t t = tiov[1].iov_base ? tt_recv_fds(fd, tiov, 2, tfds, 2, &n, MSG_DONTWAIT) : (errno = ENOMEM, -1);
         if (t >= 0 || errno != EMFILE) {
             close(fds[0]); if (fds[1] >= 0) close(fds[1]);
-            if (t < 0 || !n) { errno = EAGAIN; return -1; }
+            if (t <= 0) { errno = EAGAIN; return -1; }   /* (0: the end, an empty message has 4 bytes) */
+            if (!n) {
+                p->left.assign(p->over, p->over + (t > (ssize_t)sizeof taken ? (size_t)t - sizeof taken : 0u)); p->loff = 0;
+                return 0;
+            }
             fds[0] = tfds[0]; fds[1] = tfds[1]; hdr = taken;
         }
     }
@@ -1005,7 +1013,7 @@ int unread_bytes(tt_pipe *p, int fd)
         if (!q || !p->message || p->left_size()) return q;
         const ssize_t sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
         if (sz < (ssize_t)sizeof hdr || hdr <= (size_t)sz - sizeof hdr) return q;
-        if (long_recv(fd, true, &mem, &told) < 0) {
+        if (long_recv(p, fd, true, &mem, &told) < 0) {
             if (errno != EBADMSG) return q;
             end_old_peer(fd);
             return 0;
@@ -1014,7 +1022,7 @@ int unread_bytes(tt_pipe *p, int fd)
         close(mem);
         if (told >= 0) close(told);
         int64_t len;
-        if (!v || (len = long_recv(fd, false, &p->lmem, &p->ltold)) < 0) return q;
+        if (!v || (len = long_recv(p, fd, false, &p->lmem, &p->ltold)) < 0) return q;
         p->mlen = (uint64_t)len;
     }
 }
@@ -1098,18 +1106,37 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         }
         DWORD pkt_pay = (size_t)sz > sizeof hdr ? (DWORD)((size_t)sz - sizeof hdr) : 0u;
         if (hdr > pkt_pay) {   /* a long one: its rest, all of it, comes from its file (the top of the loop) */
-            if (hdr > n - *got) hold_rest(p);
-            const int64_t len = long_recv(fd, false, &p->lmem, &p->ltold);
+            if (hdr > n - *got || __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) hold_rest(p);
+            const int64_t len = long_recv(p, fd, false, &p->lmem, &p->ltold);
             if (len > 0) p->mlen = (uint64_t)len;
+            else if (!len) { if (!p->left_size()) return 0; }   /* (an empty message) */
             else if (errno == EMFILE) return *got ? 0 : (NTSTATUS)0xC000009A;   /* (none of the hard limit's descriptors is free) */
             else if (errno == EBADMSG) end_old_peer(fd);
+            continue;
+        }
+        if (n == 0 && pkt_pay) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+        if (__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) {   /* another process may have taken the one looked at: what comes now is taken whole (bug: the end of a longer one was lost) */
+            struct iovec iov[3] = { { &hdr, sizeof hdr }, { buf + *got, n - *got }, { over_buf(p), PIPE_MSG_CHUNK } };
+            int fds[2] = { -1, -1 }, m;
+            if (!iov[2].iov_base) return *got ? 0 : (NTSTATUS)0xC000009A;
+            hold_rest(p);   /* (recv_locked takes it back) */
+            if (n > *got) tt_vm_cow_materialize(buf + *got, n - *got);
+            const ssize_t r = tt_recv_fds(fd, iov, 3, fds, 2, &m, MSG_DONTWAIT);
+            if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
+            if (r < 0) return *got ? 0 : errno == EAGAIN ? ST_PENDING : errno == EFAULT ? (NTSTATUS)0xC0000005 : errno == EMFILE ? (NTSTATUS)0xC000009A : errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR;
+            if (r == 0) return *got ? 0 : eof_status(p);
+            if (m) { p->lmem = fds[0]; p->ltold = fds[1]; p->mlen = hdr; continue; }
+            const size_t pay = (size_t)r > sizeof hdr ? (size_t)r - sizeof hdr : 0, k = std::min<size_t>(pay, n - *got);
+            if (hdr > pay) { end_old_peer(fd); continue; }
+            *got += (DWORD)k;
+            if (pay > k) { p->left.assign(p->over, p->over + (pay - k)); p->loff = 0; return msg_mode ? ST_BUFFER_OVERFLOW : 0; }
+            if (msg_mode || *got == n || !pay) return 0;
             continue;
         }
         if (pkt_pay == 0) {
             recv(fd, &hdr, sizeof hdr, MSG_DONTWAIT);
             return 0;
         }
-        if (n == 0) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         if (pkt_pay <= n - *got) {
             if (pkt_pay) tt_vm_cow_materialize(buf + *got, pkt_pay);
             uint32_t dhdr = 0;
@@ -2697,9 +2724,11 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
     std::string sp = pw_sidecar_path(p->n, p->slot, g);
     int fd = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        xpw_clear(p, sl);
+        const bool gone = errno == ENOENT;
+        if (gone) xpw_clear(p, sl);
         unguard(p->n);
-        return false;
+        *got = 0; *st_out = (NTSTATUS)0xC000009A;   /* no descriptor is free: it stays (bug: thrown away, and the writer was told it is read) */
+        return !gone;
     }
     struct flock fk = {};
     fk.l_type = F_WRLCK; fk.l_whence = SEEK_SET; fk.l_start = 0; fk.l_len = 1;
@@ -2727,6 +2756,7 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
         if (!ok) { unguard(p->n); *st_out = (NTSTATUS)0xC0000005; *got = 0; return true; }
         off += want;
         __atomic_store_n(&sl->pw_off, off, __ATOMIC_RELEASE);
+        if (p->server) __atomic_store_n(&p->read_gen, g, __ATOMIC_RELEASE);   /* (as recv_locked) */
         *got = want;
     } else {
         close(fd);
@@ -2743,7 +2773,7 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
     unguard(p->n);
     return true;
 }
-static void xpw_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, DWORD &msg, bool &bad)
+static void xpw_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, DWORD &msg, bool &bad, bool &full)
 {
     ns_slot *sl = slot_of(p);
     if (!sl || !p->n || !(__atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE) & 2u)) return;
@@ -2754,7 +2784,7 @@ static void xpw_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, D
     if (!p->server && g != p->gen) { unguard(p->n); return; }
     std::string sp = pw_sidecar_path(p->n, p->slot, g);
     int fd = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { xpw_clear(p, sl); unguard(p->n); return; }
+    if (fd < 0) { if (errno == ENOENT) xpw_clear(p, sl); else full = true; unguard(p->n); return; }
     struct flock fk = {};
     fk.l_type = F_WRLCK; fk.l_whence = SEEK_SET; fk.l_start = 0; fk.l_len = 1;
     bool alive = !fcntl(fd, F_OFD_GETLK, &fk) && fk.l_type != F_UNLCK;
@@ -2870,7 +2900,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     int fd = open(sp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0 && errno == EEXIST) {
         int probe = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
-        bool stale = true;
+        bool stale = probe >= 0 || errno == ENOENT;   /* (not when no descriptor is free) */
         if (probe >= 0) {
             struct flock fk = {};
             fk.l_type = F_WRLCK; fk.l_whence = SEEK_SET; fk.l_start = 0; fk.l_len = 1;
@@ -2888,6 +2918,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     const char *src = (const char *)buf;
     char chunk[8192];
     size_t wtot = 0;
+    tt_fd_fill(fd, n);   /* (writes alone may take a huge page; no room: they say so) */
     while (wtot < n) {
         size_t take = n - wtot > sizeof chunk ? sizeof chunk : (size_t)(n - wtot);
         if (!tt_poke_copy(chunk, src + wtot, take)) {
@@ -3711,6 +3742,34 @@ bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, D
     if (st == ST_PENDING) return false;
     *status = (DWORD)st;
     return true;
+}
+
+/* read() on the bare socket of a pipe end, which is all a program has of the input of its pseudo console, or _getch of descriptor 0: of a
+ * message pipe the bytes of the messages (bug: with the 4 bytes of their length, and of a long one those alone). *rest: more is here
+ * already, which no poll of the socket tells. Who passes it has polled: EAGAIN instead of a wait, as GetNumberOfConsoleInputEvents needs. */
+ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
+{
+    int type = 0; socklen_t len = sizeof type;
+    if (rest) *rest = false;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET) {
+        ssize_t r;
+        do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
+        return r;
+    }
+    static tt_pipe &end = *[] { tt_pipe *p = new tt_pipe(); p->message = p->shared = true; return p; }();   /* (there is one such end in a process) */
+    for (;;) {
+        DWORD got = 0;
+        NTSTATUS st;
+        {
+            tt::ScopedLock l(end.rl);
+            st = recv_locked(&end, fd, (char *)buf, (DWORD)n, &got);
+            if (rest) *rest = got && end.left_size();
+        }
+        if (got) return (ssize_t)got;
+        if (rest && (!st || st == ST_PENDING)) { errno = EAGAIN; return -1; }   /* (an empty message, or it is gone or void by now) */
+        if (st == ST_PENDING) { struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 }; if (poll(&pf, 1, -1) < 0) return -1; }
+        else if (st) return 0;   /* (an empty message is no end) */
+    }
 }
 
 /* a server end gives up its instance: the slot (unless an inheriting process still holds it) and
@@ -4890,6 +4949,8 @@ static void anon_set_nowait(tt_object *o, bool on)
     else __atomic_and_fetch(&o->u.file.waits, (uint8_t)~2u, __ATOMIC_RELAXED);   /* (a pipe is 0, 1 or 3) */
 }
 int tt_pipe_anon_mode(tt_object *o) { return anon_pipe(o) ? anon_nowait(o) : -1; }   /* -1: no anonymous pipe */
+/* a client that was opened without FILE_WRITE_ATTRIBUTES sets no mode (26100, run 25 HM 4) */
+static bool may_set_mode(tt_object *o, tt_pipe *p) { return !p || p->server || !o->u.file.access || (o->u.file.access & 0x100u); }
 static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_coll, DWORD *timeout)
 {
     DWORD mv = 0;
@@ -4910,6 +4971,7 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
     tt_pipe *p = ref->u.file.pipe;
     if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* client ends of remote pipes only */
+    if (!may_set_mode(ref.get(), p)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (mode) {
         /* anonymous pipes accept the call; a file or another device fails it as a query for pipe information (bug:
          * TRUE for a disk file, so libuv took a file for a pipe: pipe_connect_to_file) */
@@ -5132,7 +5194,7 @@ static BOOL peek_out(bool buf_fault, DWORD *read, DWORD got, DWORD *avail, DWORD
     }
     return TRUE;
 }
-static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
+static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left, ULONG *messages = nullptr)
 {
     if (p->server && slot_state(p) != S_CONNECTED && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) < 0) { tt_set_last_nt_error((NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */); return FALSE; }
     if (p->server && slot_state(p) == S_DISCONNECTED) { tt_set_last_nt_error((NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */); return FALSE; }
@@ -5141,6 +5203,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
     if (st) { tt_set_last_nt_error(p->server ? (NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */ : st); return FALSE; }
     int fd = pin.fd;
     DWORD total = 0, msg = 0, got = 0;
+    ULONG count = 0;   /* messages */
     bool bad = false, eof = false, full = false;
     {
         tt::ScopedLock l(p->rl);
@@ -5160,10 +5223,13 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
                 if (sz < 0 && errno == ECONNRESET) sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
                 if (sz >= (ssize_t)sizeof hdr) {
                     msg = (DWORD)((size_t)sz - sizeof hdr);
-                    if (hdr > msg) { msg = hdr; if (buf && n) full = long_recv(fd, true, &mem, &told) < 0 && errno == EMFILE; }
+                    if (hdr > msg) { msg = hdr; if (buf && n) full = long_recv(p, fd, true, &mem, &told) < 0 && errno == EMFILE; }
                 }
             }
             total = msg_avail_bytes(p, q, msg);
+            /* each has 4 bytes more in the socket. shortcut: beside a long one (4 bytes and nothing else) those that can be told, 1 at least */
+            const int64_t heads = (int64_t)q - (int64_t)(total - lft);
+            count = (lft != 0) + (heads >= 4 ? (ULONG)(heads / 4) : q ? 1u : 0u);
             DWORD want = buf ? (n < msg ? n : msg) : 0;
             if (want && lft) {
                 if (p->left_get(buf, want)) got = want; else bad = true;
@@ -5200,6 +5266,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
                 eof = false;   /* (what a closed end still had to write) */
                 uint64_t pw_sum = c->dir[rd_dir].write_bytes;
                 if (p->message) {
+                    count += (ULONG)wqs.size();
                     if (total == 0 && msg == 0) {
                         const pipe_pw *w0 = wqs.front();
                         size_t rem0 = w0->len - w0->off;
@@ -5228,10 +5295,13 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
         }
         conn_unref(c);
     } else if (!eof) {
-        xpw_peek(p, buf, n, got, total, msg, bad);
+        const DWORD before = total;
+        xpw_peek(p, buf, n, got, total, msg, bad, full);
+        count += p->message && total > before;
     }
     if (eof) { tt_set_last_nt_error(eof_status(p)); return FALSE; }
     if (full) { tt_set_last_nt_error((NTSTATUS)0xC000009A); return FALSE; }
+    if (messages) *messages = count;
     return peek_out(bad, read, got, avail, total, left, msg - got);
 }
 /* an anonymous pipe or another fd: bytes available, peeked without consuming (tee) */
@@ -5264,7 +5334,7 @@ static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail,
             close(t[0]); close(t[1]);
         }
     }
-    return peek_out(bad, read, got, avail, (DWORD)a, left, 0);
+    return peek_out(bad, read, got, avail, (DWORD)a, left, 0u - got);
 }
 static WINAPI BOOL tt_PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
 {
@@ -5323,26 +5393,26 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     }
     if (!p->message || !p->read_mode) return refuse((NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */);
     int fd = pin.fd;
+    /* the other end has closed: 230, also with data left; a bad buffer comes before data that waits (26100, run 26 IO, run 27 JB) */
+    struct pollfd hup = { fd, POLLRDHUP, 0 };
+    if (poll(&hup, 1, 0) == 1 && (hup.revents & (POLLRDHUP | POLLHUP))) return refuse((NTSTATUS)0xC00000AD);
+    if (out_len && !tt_mem_writable(out, out_len)) return refuse((NTSTATUS)0xC0000005);
     bool busy = false;
     {
         tt::ScopedLock l(p->rl);
         int q = unread_bytes(p, fd);
-        if (p->left_size() || q > 0) {
-            struct pollfd pf = { fd, POLLRDHUP, 0 };
-            bool hup = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP));
-            busy = !hup || p->left_size() || q;
-        }
+        busy = p->left_size() || q > 0;
     }
     if (!busy && conn_pending_write_bytes(ref.get(), p) > 0) busy = true;
     if (busy) return refuse((NTSTATUS)0xC00000AE /* STATUS_PIPE_BUSY */);   /* completes outside the read lock */
     DWORD w = 0;
     int tcr = conn_try_io(ref.get(), p, fd, in, in_len, &w, nullptr, true, true);
-    if (tcr == 0) return refuse(ST_PIPE_CLOSING);
+    if (tcr == 0) return refuse(tt_get_last_error() == ERROR_NO_DATA_ ? (NTSTATUS)0xC00000AD : ST_PIPE_CLOSING);
     if (tcr < 0) {
         PipePeerSync psync = tt_pipe_peer_sync_begin(ref.get());
         st = pipe_send(p, fd, in, in_len, true, &w, !ref->u.file.overlapped, ref.get());
         tt_pipe_peer_sync_end(psync, !st);
-        if (st) return refuse(st);
+        if (st) return refuse(st == ST_PIPE_CLOSING ? (NTSTATUS)0xC00000AD : st);
     }
     /* the read is part of the transaction, pending from the write on (Windows' FSCTL_PIPE_TRANSCEIVE): the answer is
      * ours even when the server has already disconnected again (bug: the read checked the end anew and failed with
@@ -5443,7 +5513,7 @@ void tt_pipe_shared(tt_object *o)
 {
     tt_pipe *p = o ? o->u.file.pipe : nullptr;
     if (!p) return;
-    __atomic_store_n(&p->shared, true, __ATOMIC_RELEASE);
+    { tt::ScopedLock l(p->rl); __atomic_store_n(&p->shared, true, __ATOMIC_RELEASE); }   /* (a read looks at a message and takes it under rl; nobody sleeps with it) */
     if (ns_slot *sl = slot_of(p)) {   /* (under the guard: a client that opens now sees it, or its connection is found below) */
         guard(p->n);
         if (p->server || sl->gen == p->gen) __atomic_or_fetch(&sl->c_sqos, end_bit(SHARED_END, p->server), __ATOMIC_SEQ_CST);
@@ -5856,11 +5926,12 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
         tt_nosuspend_enter();
         if (lk(fd, F_OFD_SETLKW, F_RDLCK, 0)) {   /* do NOT hold ns_lock: avoids lock inversion with guard(n) */
             struct stat st;
-            if (!fstat(fd, &st) && (size_t)st.st_size >= sizeof(ns_page)) {
+            uint32_t magic = 0;   /* read, not mapped: a file of a killed maker may have no pages */
+            if (!fstat(fd, &st) && (size_t)st.st_size >= sizeof(ns_page) && tt_pread_all(fd, &magic, sizeof magic, 0) && magic == NS_MAGIC) {
                 void *m = mmap(NULL, sizeof(ns_page), PROT_READ, MAP_SHARED, fd, 0);
                 if (m != MAP_FAILED) {
                     const ns_page *pg = (const ns_page *)m;
-                    if (pg->magic == NS_MAGIC && pg->name[0] != '\0' && strncmp(pg->name, "<unnamed>\\", 10) != 0) {
+                    if (pg->name[0] != '\0' && strncmp(pg->name, "<unnamed>\\", 10) != 0) {
                         memcpy(nm, pg->name, sizeof nm);
                         nm[sizeof nm - 1] = '\0';
                         max_inst = pg->max_inst;
@@ -6025,7 +6096,8 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     *info = 0;
-    if (!p) return (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
+    const bool anon = !p && code == 0x11400C && ref && anon_pipe(ref.get());   /* a peek: as a byte pipe */
+    if (!p && !anon) return (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
     auto fail = [](void) -> NTSTATUS {
         switch (tt_get_last_error()) {
         case ERROR_PIPE_CONNECTED_: return (NTSTATUS)0xC00000B2;
@@ -6060,19 +6132,22 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         if (p->dir) return (NTSTATUS)0xC00000AF;   /* STATUS_ILLEGAL_FUNCTION */
         return (NTSTATUS)0xC0000010;
     case 0x11400C: {   /* FSCTL_PIPE_PEEK: FILE_PIPE_PEEK_BUFFER { state, available, messages, message length, data } */
-        if (p->dir) return ST_INVALID_PARAMETER;
+        if (p && p->dir) return ST_INVALID_PARAMETER;
         DWORD hacc = tt_handle_access(h);
         if ((ref->u.file.access && !(ref->u.file.access & 0x0001u /* FILE_READ_DATA */)) ||
             (hacc && !(hacc & 0x0001u /* FILE_READ_DATA */)))
             return (NTSTATUS)0xC0000022;
         if (outl < 16) return (NTSTATUS)0xC0000023;
         DWORD got = 0, avail = 0, left = 0;
-        if (!peek_pipe(ref.get(), p, (char *)out + 16, outl - 16, &got, &avail, &left)) return fail();
+        ULONG messages = 0;
+        if (!(anon ? peek_fd(ref.get(), (char *)out + 16, outl - 16, &got, &avail, &left)
+                   : peek_pipe(ref.get(), p, (char *)out + 16, outl - 16, &got, &avail, &left, &messages))) return fail();
+        const bool msgs = p && p->message;
         ULONG *b = (ULONG *)out;
-        b[0] = pipe_nt_state(ref.get(), p);
-        b[1] = avail; b[2] = p->message && avail ? 1 : 0; b[3] = p->message ? got + left : 0;
+        b[0] = anon ? 3 : pipe_nt_state(ref.get(), p);
+        b[1] = avail; b[2] = messages; b[3] = msgs ? got + left : 0;
         *info = 16 + got;
-        return p->message && left ? ST_BUFFER_OVERFLOW : 0;
+        return (msgs ? left != 0 : outl == 16 && avail) ? ST_BUFFER_OVERFLOW : 0;
     }
     case 0x11C017: {   /* FSCTL_PIPE_TRANSCEIVE */
         if (p->dir) return ST_PIPE_DISCONNECTED;
@@ -6179,6 +6254,7 @@ NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len)
     if (p && !p->server && client_dropped(p)) return ST_PIPE_DISCONNECTED;
     if (cls != 23) return (NTSTATUS)0xC0000003;
     if (len < 8) return (NTSTATUS)0xC0000004;
+    if (!may_set_mode(o, p)) return (NTSTATUS)0xC0000022;
     ULONG *b = (ULONG *)buf;
     if (b[0] > 1 || b[1] > 1) return ST_INVALID_PARAMETER;
     if (b[0] && !(p && p->message)) return ST_INVALID_PARAMETER;

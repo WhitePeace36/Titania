@@ -304,6 +304,11 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         free(rp);
         if (loaded) { module_ref(loaded); ldr_sync_refs(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
+    if (DWORD e = flags & 0x20 ? 0 : tt_file_own_dacl_denies(path, 9 /* FILE_READ_DATA | FILE_READ_EA */)) {   /* (recorded, sweep428 q1440.rights) */
+        free(path);
+        tt_set_last_error(e);
+        return NULL;
+    }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
 #ifndef __x86_64__

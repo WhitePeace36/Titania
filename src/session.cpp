@@ -838,15 +838,24 @@ static WINAPI LONG tt_LsaUnregisterPolicyChangeNotification(int cls, HANDLE evt)
  * happens to the session, and registering still succeeds, as on Windows when nothing changes. A window that
  * is gone is dropped from the list. The thread reads LockedHint and Active when it starts, so a program that
  * registers while the session is locked hears the unlock; if the bus goes away, a later registration starts it
- * again (at most every 5 s). */
+ * again (at most every 5 s).
+ * The same thread hears when the PC sleeps and wakes up (the Manager's PrepareForSleep) and when the mains or the battery change (the
+ * kernel's events); power_events.cpp tells the program. logind waits for it with the sleep while the thread holds a "delay" lock:
+ * until everybody has handled PBT_APMSUSPEND, 2 s at most, as Windows does. */
 #include "user.h"
 #include "dbus_dl.h"
+#include "power_events.h"
+#include "util/poll_eintr.h"
+#include "util/uevent.h"
+#include <sys/eventfd.h>
 namespace {
 enum { WTS_CONSOLE_CONNECT_ = 1, WTS_CONSOLE_DISCONNECT_ = 2, WTS_SESSION_LOCK_ = 7, WTS_SESSION_UNLOCK_ = 8, WM_WTSSESSION_CHANGE_ = 0x02B1 };
 struct wts_reg { HWND h; int count; };
 std::vector<wts_reg> wts_regs;
 pthread_mutex_t wts_lock = PTHREAD_MUTEX_INITIALIZER;
-bool wts_started;
+bool wts_started, wts_bus;    /* the thread runs; it has a bus, or was told to connect */
+int wts_kick = -1;            /* eventfd: the thread, which runs without a bus, connects again */
+uint64_t wts_last_start;      /* a bus that is not there is asked again at most every 5 s */
 int wts_locked = -1, wts_active = -1;   /* -1: not known yet */
 void wts_post(unsigned code)
 {
@@ -905,14 +914,14 @@ std::string wts_session_path(DBusConnection *c)
     }
     return "";
 }
-/* a boolean property of the session (Properties.Get); -1: no answer */
-int wts_get(DBusConnection *c, const std::string &path, const char *name)
+/* a boolean property of the session or the manager (Properties.Get); -1: no answer */
+int wts_get(DBusConnection *c, const std::string &path, const char *name, const char *iface = "org.freedesktop.login1.Session")
 {
     DBusMessage *q = wdbus.new_method_call("org.freedesktop.login1", path.c_str(), "org.freedesktop.DBus.Properties", "Get");
     if (!q) return -1;
     wdbus.set_auto_start(q, 0);
     DBusMessageIter_ it; wdbus.iter_init_append(q, &it);
-    tt_dbus_append_str(&it, "org.freedesktop.login1.Session"); tt_dbus_append_str(&it, name);
+    tt_dbus_append_str(&it, iface); tt_dbus_append_str(&it, name);
     DBusError_ err; wdbus.error_init(&err);
     DBusMessage *r = wdbus.send_with_reply_and_block(c, q, 2000, &err);
     wdbus.message_unref(q);
@@ -927,60 +936,141 @@ int wts_get(DBusConnection *c, const std::string &path, const char *name)
     wdbus.message_unref(r);
     return out;
 }
-void wts_stopped()   /* the thread ended (no bus, the bus went): a later registration may start it again */
+/* a delay lock for sleep: the PC sleeps when it is closed (or after logind's own limit); -1: none */
+int sleep_lock(DBusConnection *c)
 {
-    tt::ScopedLock l(wts_lock);
-    wts_started = false;
+    DBusMessage *q = wdbus.new_method_call("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit");
+    if (!q) return -1;
+    wdbus.set_auto_start(q, 0);
+    DBusMessageIter_ it; wdbus.iter_init_append(q, &it);
+    for (const char *arg : { "sleep", "Titania", "Windows programs are told first", "delay" }) tt_dbus_append_str(&it, arg);
+    DBusError_ err; wdbus.error_init(&err);
+    DBusMessage *r = wdbus.send_with_reply_and_block(c, q, 2000, &err);
+    wdbus.message_unref(q);
+    if (wdbus.error_is_set(&err)) wdbus.error_free(&err);
+    if (!r) return -1;
+    int fd = -1;
+    DBusMessageIter_ ri;
+    if (wdbus.iter_init(r, &ri) && wdbus.iter_get_arg_type(&ri) == 'h') wdbus.iter_get_basic(&ri, &fd);   /* (a duplicate, close on exec) */
+    wdbus.message_unref(r);
+    return fd;
 }
-void *wts_thread(void *)
+void prepare_for_sleep(DBusConnection *c, DBusMessage *m, int *lock)
 {
-    pthread_setname_np(pthread_self(), "tt-wts");
-    if (!tt_dbus_load()) { wts_stopped(); return nullptr; }
+    DBusMessageIter_ it;
+    unsigned sleeps = 0;
+    if (!wdbus.iter_init(m, &it) || wdbus.iter_get_arg_type(&it) != 'b') return;
+    wdbus.iter_get_basic(&it, &sleeps);
+    if (sleeps) {
+        tt_power_wait_told(tt_power_tell(TT_PBT_SUSPEND), 2000);
+        if (*lock >= 0) { close(*lock); *lock = -1; }
+        return;
+    }
+    tt_power_tell(TT_PBT_RESUME_AUTOMATIC);
+    tt_power_tell(TT_PBT_RESUME_SUSPEND);   /* somebody is there: logind does not tell a wake-up by a timer from others */
+    if (*lock < 0) *lock = sleep_lock(c);
+}
+/* the system bus with a logind on it, else nullptr */
+DBusConnection *wts_connect()
+{
+    if (!tt_dbus_load()) return nullptr;
     DBusError_ err; wdbus.error_init(&err);
     DBusConnection *c = wdbus.bus_get_private(TT_DBUS_SYSTEM, &err);
     if (wdbus.error_is_set(&err)) wdbus.error_free(&err);
-    if (!c) { TT_TRACE("WTSRegisterSessionNotification: no system bus: no session notifications\n"); wts_stopped(); return nullptr; }
+    if (!c) { TT_TRACE("WTSRegisterSessionNotification: no system bus: no session notifications\n"); return nullptr; }
     wdbus.set_exit_on_disconnect(c, 0);
     std::string path = wts_session_path(c);
-    if (path.empty()) { TT_TRACE("WTSRegisterSessionNotification: no logind session: no session notifications\n"); wdbus.connection_close(c); wdbus.connection_unref(c); wts_stopped(); return nullptr; }
-    std::string rule = "type='signal',sender='org.freedesktop.login1',path='" + path + "'";
-    wdbus.bus_add_match(c, rule.c_str(), &err);
-    if (wdbus.error_is_set(&err)) wdbus.error_free(&err);
+    if (path.empty() && wts_get(c, "/org/freedesktop/login1", "PreparingForSleep", "org.freedesktop.login1.Manager") < 0) {
+        TT_TRACE("WTSRegisterSessionNotification: no logind session: no session notifications\n");
+        wdbus.connection_close(c); wdbus.connection_unref(c);
+        return nullptr;
+    }
+    std::string rules[] = { "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                            "type='signal',sender='org.freedesktop.login1',path='" + path + "'" };
+    for (int i = 0; i < (path.empty() ? 1 : 2); i++) {
+        wdbus.bus_add_match(c, rules[i].c_str(), &err);
+        if (wdbus.error_is_set(&err)) wdbus.error_free(&err);
+    }
+    if (path.empty()) return c;
     /* where the session is now (after subscribing: no change is missed): a session that is locked when the
      * program registers tells it the unlock */
     int v;
     if ((v = wts_get(c, path, "LockedHint")) >= 0 && wts_locked < 0) wts_locked = v;
     if ((v = wts_get(c, path, "Active")) >= 0 && wts_active < 0) wts_active = v;
-    while (wdbus.read_write(c, -1)) {
-        while (DBusMessage *m = wdbus.pop_message(c)) {
-            if (wdbus.is_signal(m, "org.freedesktop.DBus.Properties", "PropertiesChanged")) wts_props(m);
-            else if (wdbus.is_signal(m, "org.freedesktop.login1.Session", "Lock")) wts_state(&wts_locked, true, WTS_SESSION_LOCK_, WTS_SESSION_UNLOCK_);
-            else if (wdbus.is_signal(m, "org.freedesktop.login1.Session", "Unlock")) wts_state(&wts_locked, false, WTS_SESSION_LOCK_, WTS_SESSION_UNLOCK_);
-            wdbus.message_unref(m);
+    return c;
+}
+void wts_no_bus(bool lost)
+{
+    tt::ScopedLock l(wts_lock);
+    wts_bus = false;
+    if (lost) wts_last_start = 0;   /* the next registration asks at once */
+    if (wts_kick < 0) wts_kick = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
+void *wts_thread(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-wts");
+    int events = tt_uevent_open(), lock = -1, bus = -1;
+    tt_power_supply_check();   /* (after subscribing: what changed since a registration) */
+    DBusConnection *c = nullptr;
+    auto connect = [&] { c = wts_connect(); if (c) { lock = sleep_lock(c); wdbus.get_unix_fd(c, &bus); } else wts_no_bus(false); };
+    connect();
+    for (;;) {
+        if (c) {
+            const bool up = wdbus.read_write(c, 0);
+            while (DBusMessage *m = wdbus.pop_message(c)) {
+                if (wdbus.is_signal(m, "org.freedesktop.DBus.Properties", "PropertiesChanged")) wts_props(m);
+                else if (wdbus.is_signal(m, "org.freedesktop.login1.Session", "Lock")) wts_state(&wts_locked, true, WTS_SESSION_LOCK_, WTS_SESSION_UNLOCK_);
+                else if (wdbus.is_signal(m, "org.freedesktop.login1.Session", "Unlock")) wts_state(&wts_locked, false, WTS_SESSION_LOCK_, WTS_SESSION_UNLOCK_);
+                else if (wdbus.is_signal(m, "org.freedesktop.login1.Manager", "PrepareForSleep")) prepare_for_sleep(c, m, &lock);
+                wdbus.message_unref(m);
+            }
+            if (!up) {   /* nobody could answer the next PrepareForSleep: the lock goes too */
+                wdbus.connection_close(c); wdbus.connection_unref(c); c = nullptr; bus = -1;
+                if (lock >= 0) { close(lock); lock = -1; }
+                wts_no_bus(true);
+            }
         }
+        if (!c) {   /* only the mains and the batteries are left. A later registration connects, or starts the thread, again */
+            tt::ScopedLock l(wts_lock);
+            if (!wts_bus && (events < 0 || !tt_power_supply_wanted())) { wts_started = false; break; }
+        }
+        struct pollfd p[3] = { { bus, POLLIN, 0 }, { events, POLLIN, 0 }, { c ? -1 : wts_kick, POLLIN, 0 } };
+        if (tt_poll_eintr(p, 3, -1) < 0) continue;
+        if (p[2].revents) { eventfd_t v; eventfd_read(wts_kick, &v); connect(); }
+        if (p[1].revents && tt_uevent_read(&events, { "SUBSYSTEM=power_supply" })) tt_power_supply_check();
     }
-    wdbus.connection_close(c); wdbus.connection_unref(c);
-    wts_stopped();
+    if (events >= 0) close(events);
+    if (lock >= 0) close(lock);
     return nullptr;
 }
+}
+void tt_session_watch(bool supply)
+{
+    tt::ScopedLock l(wts_lock);
+    if (wts_started && wts_bus) return;
+    if ((wts_started || !supply) && wts_last_start && tt_tick_ms() - wts_last_start < 5000) return;
+    wts_last_start = tt_tick_ms();
+    if (wts_started) {
+        wts_bus = eventfd_write(wts_kick, 1) == 0;
+        return;
+    }
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+    wts_started = wts_bus = pthread_create(&t, &at, wts_thread, nullptr) == 0;
+    pthread_attr_destroy(&at);
 }
 /* NOTIFY_FOR_THIS_SESSION (0) or NOTIFY_FOR_ALL_SESSIONS (1): one session either way. Registering twice
  * needs two unregistrations, as on Windows. */
 static WINAPI BOOL tt_WTSRegisterSessionNotification(HWND h, DWORD flags)
 {
     if (flags > 1 || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(wts_lock);
-    bool found = false;
-    for (wts_reg &r : wts_regs) if (r.h == h) { r.count++; found = true; }
-    if (!found) wts_regs.push_back({ h, 1 });
-    static uint64_t last_start;   /* (under wts_lock) a bus that is not there is asked again at most every 5 s */
-    if (!wts_started && (!last_start || tt_tick_ms() - last_start >= 5000)) {
-        last_start = tt_tick_ms();
-        pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
-        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
-        wts_started = pthread_create(&t, &at, wts_thread, nullptr) == 0;
-        pthread_attr_destroy(&at);
+    {
+        tt::ScopedLock l(wts_lock);
+        bool found = false;
+        for (wts_reg &r : wts_regs) if (r.h == h) { r.count++; found = true; }
+        if (!found) wts_regs.push_back({ h, 1 });
     }
+    tt_session_watch(false);
     return TRUE;
 }
 static WINAPI BOOL tt_WTSUnRegisterSessionNotification(HWND h)

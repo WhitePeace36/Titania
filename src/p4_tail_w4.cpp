@@ -16,6 +16,7 @@
 #include "oleauto.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -2813,25 +2814,13 @@ static int atm_make_pfm_impl(const std::string &afm, const std::string &pfm, con
     if (afm.empty() || pfm.empty()) return ATM_BADPARM_;
     (void)pfb;
     std::u16string wpfm = tt_utf8_to_u16(pfm.c_str(), pfm.size());
-    typedef HANDLE (WINAPI *cfw_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cfw = w4_api<cfw_t>("kernel32", "CreateFileW");
-    auto wf = w4_api<wf_t>("kernel32", "WriteFile");
-    auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
-    if (!cfw || !wf || !ch) return ATM_BADPARM_;
-    HANDLE h = cfw((LPCWSTR)wpfm.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
-                   2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (!h || h == INVALID_HANDLE_VALUE) return ATM_INVALIDFONT_;
     BYTE hdr[117];
     memset(hdr, 0, sizeof(hdr));
     hdr[0] = 0x00; hdr[1] = 0x01; /* dfVersion 0x0100 */
     uint32_t sz = sizeof(hdr);
     memcpy(hdr + 2, &sz, 4);
-    DWORD wr = 0;
-    BOOL ok = wf(h, hdr, (DWORD)sizeof(hdr), &wr, nullptr);
-    ch(h);
-    return (ok && wr == sizeof(hdr)) ? ATM_NOERR_ : ATM_BADPARM_;
+    const DWORD e = tt_save_file((LPCWSTR)wpfm.c_str(), hdr, sizeof hdr, 0, true);
+    return !e ? ATM_NOERR_ : e == 112 /* ERROR_DISK_FULL */ ? ATM_BADPARM_ : ATM_INVALIDFONT_;
 }
 
 } // namespace tt_p4_tail_w4

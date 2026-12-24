@@ -9,6 +9,7 @@
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <limits>
+#include <linux/magic.h>
 #include <signal.h>
 #include <unordered_map>
 
@@ -327,18 +328,38 @@ static bool hint_byte(int fd, short type, uint32_t b, uint32_t n = 1)
     do r = fcntl(fd, F_OFD_SETLK, &fl); while (r < 0 && errno == EINTR);
     return !r;
 }
+/* The pages of a file in memory (tmpfs) that the kernel would put into a huge page (mount option huge=always: st_blksize is the huge
+ * page's size), as small ones: a mapping that is smaller than a huge page gets no other. fallocate and write do not know the file will
+ * stay small. (Bug: every named event, pipe and process took 2 MB of XDG_RUNTIME_DIR and 0.2 ms.) False: nothing done, or no room;
+ * the size may have grown. No step shrinks the file for callers that use one size; one that others grow besides needs their lock. */
+static bool fill_small(int fd, const struct stat &st, size_t size)
+{
+    struct statfs sf;
+    if (st.st_blksize <= 4096 || size >= (size_t)st.st_blksize || fstatfs(fd, &sf) || sf.f_type != TMPFS_MAGIC) return false;
+    if (st.st_size < (off_t)size && ftruncate(fd, (off_t)size)) return false;
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) return false;
+    madvise(p, size, MADV_NOHUGEPAGE);   /* (kernels before about 6.11 look at this only, not at the size of the mapping) */
+    const bool ok = !madvise(p, size, 23 /* MADV_POPULATE_WRITE, Linux 5.14: an error where a touch would be a SIGBUS */);
+    munmap(p, size);
+    return ok;
+}
 /* A small file shared by mapping gets its pages here: one left out (a hole, as ftruncate leaves it) is a SIGBUS at the
- * first touch when tmpfs has no room for it. Any error: false, the caller goes on without the file. */
+ * first touch when tmpfs has no room for it. Any error: false, the caller goes on without the file, whose size may be there all the
+ * same: who opens one that others make calls this, too, and does not go by the size. (Not cut again here: another process may have
+ * filled and mapped it meanwhile. A caller whose lock keeps the others out does that.) */
 bool tt_fd_fill(int fd, size_t size)
 {
     /* already backed (its first hole at or after size: st_blocks would also count pages past it): no fallocate, which
      * would touch the file's mtime at every start. (SEEK_HOLE moves the offset: put back for a caller that reads.) */
     struct stat st;
-    if (!fstat(fd, &st) && st.st_size >= (off_t)size) {
+    const bool known = !fstat(fd, &st);
+    if (known && st.st_size >= (off_t)size) {
         off_t cur = lseek(fd, 0, SEEK_CUR), hole = lseek(fd, 0, SEEK_HOLE);
         if (cur >= 0) lseek(fd, cur, SEEK_SET);
         if (hole >= (off_t)size) return true;
     }
+    if (known && fill_small(fd, st, size)) return true;
     int e;
     do e = posix_fallocate(fd, 0, (off_t)size); while (e == EINTR);
     if (e) { errno = e; return false; }

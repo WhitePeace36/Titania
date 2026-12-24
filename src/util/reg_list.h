@@ -25,11 +25,15 @@ LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, DWORD sam, bool *so
 /* RegDeleteTree for Titania's own callers, in the view of sam (KEY_WOW64_*KEY). RegDeleteTree on HKEY_CLASSES_ROOT empties the
  * user's and the machine's key, as on Windows; this takes the user's when there is one, else the machine's, and leaves the
  * other whole: who removes one registration calls this, and once. It never empties the key of the handle: a name
- * without a component, or with a NUL (a counted name, cut), is ERROR_INVALID_PARAMETER */
-LONG tt_reg_delete_tree(HANDLE key, std::u16string_view sub, DWORD sam = 0);
+ * without a component, or with a NUL (a counted name, cut), is ERROR_INVALID_PARAMETER. The root of a hive refuses whole; below_hive:
+ * of one that was loaded from a file the subkeys go, it stays with its values, as RegDeleteTree does it (q1440.root.reg_import_minus_key.*) */
+LONG tt_reg_delete_tree(HANDLE key, std::u16string_view sub, DWORD sam = 0, bool below_hive = false);
 /* of an open key: 1 volatile, 2 a link; *user_flags, which may be null: its Wow64 flags */
 uint32_t tt_reg_key_flags(HANDLE key, uint32_t *user_flags);
 /* a hive's files could not be read: what is not found may be there */
 bool tt_reg_unread(void);
+/* the same for the hive of one key (a root key too): the Windows error, 0: it was read, or it has no files. Asked before a key is
+ * looked for: the hive may be read in between */
+LONG tt_reg_load_error(HANDLE key);
 /* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */
 inline bool tt_reg_gone(LONG err) { return (err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 1018 /* ERROR_KEY_DELETED */) && !tt_reg_unread(); }

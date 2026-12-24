@@ -79,7 +79,7 @@ HWND tt_user_menu_capture(HWND h, bool enter)
 /* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
 static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
 void tt_dinput_focus_lost(void);                                        /* dinput.cpp */
-void tt_dinput_ff_focus_lost(void);
+void tt_dinput_foreground_lost(void);
 void tt_dinput_mouse_buttons_lost(void);
 void tt_dinput_sync_key(unsigned dik, bool down);
 static const uint8_t mouse_vks[5] = { 1, 2, 4, 5, 6 };
@@ -987,20 +987,25 @@ struct activation {
     uint8_t app;               /* APP_* */
     bool activate;             /* WM_NCACTIVATE and WM_ACTIVATE */
 };
+void tt_user32::activate_app(tt_thread *t, bool on, DWORD other_tid)
+{
+    std::vector<std::pair<int64_t, HWND>> to;
+    {
+        tt::ScopedLock l(win_lock);
+        FOR_WINDOWS(w)
+            if (!w->destroyed && !w->message_only && w->thread == t && !tt_is_child(w)) to.push_back({ w->zorder, w->hwnd });
+    }
+    std::sort(to.begin(), to.end());
+    for (auto &e : to) if (alive(tt_window_get(e.second))) send_notify(e.second, WM_ACTIVATEAPP, on, (LPARAM)tt_win_id(other_tid));
+}
 static void activation_run(void *p)
 {
     activation a = *(activation *)p;
     delete (activation *)p;
     auto tell = [](HWND h, UINT m, WPARAM wp, LPARAM lp) { if (alive(tt_window_get(h))) send_notify(h, m, wp, lp); };
     auto app = [&] {
-        std::vector<std::pair<int64_t, HWND>> to;
-        if (a.app == APP_THREAD) {
-            tt::ScopedLock l(win_lock);
-            FOR_WINDOWS(w)
-                if (!w->destroyed && !w->message_only && w->thread == tt_current() && !tt_is_child(w)) to.push_back({ w->zorder, w->hwnd });
-            std::sort(to.begin(), to.end());
-        } else if (a.app) to.push_back({ 0, a.hwnd });
-        for (auto &t : to) tell(t.second, WM_ACTIVATEAPP, a.on, (LPARAM)tt_win_id(a.other_tid));
+        if (a.app == APP_THREAD) activate_app(tt_current(), a.on, a.other_tid);
+        else if (a.app) tell(a.hwnd, WM_ACTIVATEAPP, a.on, (LPARAM)tt_win_id(a.other_tid));
     };
     if (a.on) app();
     if (a.activate) {
@@ -1111,7 +1116,6 @@ static void focus_event(tt_window *w, bool focused)
          * on deactivation: the compositor ends the constraint itself then, and an unlock from here would warp the pointer */
         if (!tt_post_thread_call(w->thread, [](void *p) { if (tt_window *a = tt_window_get((HWND)p)) tt_imm_window_active(a); update_pointer_mode(); }, w->hwnd))
             TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
-        tt_dinput_ff_focus_lost();   /* a device of the program's window that was active before */
     }
     else {
         keys_lost(alive(w), true);
@@ -1128,6 +1132,7 @@ static void focus_event(tt_window *w, bool focused)
             pthread_mutex_unlock(&input_state_lock);
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
+            tt_dinput_foreground_lost();
         }
         HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
         tt_window *fw = cur_f ? tt_window_get(cur_f) : nullptr;
@@ -1152,7 +1157,6 @@ static void focus_event(tt_window *w, bool focused)
             HWND exp_g = gone;
             __atomic_compare_exchange_n(&focus_hwnd, &exp_g, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
-        tt_dinput_ff_focus_lost();   /* also when the program gave active_hwnd up itself before (SW_MINIMIZE, SW_HIDE) */
     }
 }
 /* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */

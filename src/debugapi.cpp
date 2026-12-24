@@ -57,6 +57,7 @@
 #include "module_lookup.h"
 #include "util/known_wait.h"
 #include "util/win_id.h"
+#include "util/wow64_out.h"
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <dirent.h>
@@ -2088,14 +2089,14 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     NTSTATUS pst = 0;
     if (probe_guest) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-        HANDLE zero = NULL;
-        memcpy(out, &zero, sizeof zero);
+        if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* (WoW64: tt_wow64_out) */
     }
     if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
     DBG_OA_ oa_copy = {};
     std::u16string name_u16;
     bool has_name = false;
     if (oa) {
+        if (tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
         if (probe_guest && !dbg_probe_read_range(oa, sizeof oa_copy, &pst)) return pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return DBG_ST_BAD_PARAM;
@@ -2105,11 +2106,14 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
             memcpy(&us, oa_copy.ObjectName, sizeof us);
             if (us.Length && ((uintptr_t)us.Buffer & 1)) return (NTSTATUS)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
             if (us.Length && probe_guest && !dbg_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
-            if ((us.Length & 1) || us.Length >= 0xFFFE || us.Length > us.MaximumLength) return (NTSTATUS)0xC0000033u; /* STATUS_OBJECT_NAME_INVALID */
+            if ((us.Length & 1) || us.Length >= 0xFFFE) return (NTSTATUS)0xC0000033u; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
                 name_u16.resize(us.Length / 2);
                 memcpy(name_u16.data(), us.Buffer, us.Length);
                 has_name = true;
+                extern NTSTATUS tt_nt_own_list_name(const void *oa);   /* ntdll_obj.cpp */
+                DBG_OA_ c = oa_copy; us.Buffer = (WCHAR *)name_u16.data(); c.ObjectName = &us;
+                if (NTSTATUS st = tt_nt_own_list_name(&c)) return st;
             }
         }
         if (oa_copy.RootDirectory) {
@@ -2225,7 +2229,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
 
 static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags)
 {
-    return nt_create_debug_object_impl(out, access, oa, flags, true);
+    return tt_wow64_out(nt_create_debug_object_impl(out, access, oa, flags, true), out, oa);
 }
 
 static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle)
