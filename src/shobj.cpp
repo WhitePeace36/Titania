@@ -806,7 +806,7 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     const std::string dir = ns_dir();   /* checked once for the call */
     std::string path = ns_path("s.", name, dir);
     bool fresh;
-    int lost = 0;
+    int lost = 0, gone = 0;
 again:
     int fd = ns_open(path, create, &fresh, err, section_ready);
     if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("o.", name, dir))) *err = ERROR_INVALID_HANDLE;   /* another type's name */
@@ -866,10 +866,13 @@ again:
     if (r != (ssize_t)sizeof h || h.magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
     else data = fsec_reach(h, err);
     if (data < 0) {
-        ns_release(fd, path.c_str()); close(fd);
+        ns_release(fd, path.c_str());
+        const bool went = !ns_linked(fd);
+        close(fd);
         /* its last holder closes it just now and the data went before the name: ours is a new one (bug: "file not found" for a creator).
-         * An end, for holders that are not in the list */
-        if (create && *err == ERROR_FILE_NOT_FOUND && lost++ < 100) { usleep(500); goto again; }
+         * An end, for holders that are not in the list. A name that went is none of those: a program that makes and closes it in a loop is
+         * faster than we wake up, many times in a row (as in ns_open; bug: error 2 after 100 of them) */
+        if (create && *err == ERROR_FILE_NOT_FOUND && (went ? gone++ < 10000 : lost++ < 100)) { if (!went) usleep(500); goto again; }
         return false;
     }
     out->slot = fsec_add(fd, data);
