@@ -229,9 +229,10 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc_p, const
 static void __attribute__((noinline, cold, noreturn)) restore_context_avx512(CONTEXT *sc_p, const CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp, const CONTEXT *xs, const CONTEXT *live, bool live_gp)
 {
     alignas(64) uint8_t xs512_buf[1664];
+    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512_buf);
     NTSTATUS xst = 0;
-    uint64_t rfbm = tt_xstate_read_avx512(xs ? xs : c, xs512_buf, &xst);
-    restore_context_local(sc_p, c, orig_fp, xs, nullptr, live, live_gp, rfbm ? xs512_buf : nullptr, rfbm);
+    uint64_t rfbm = tt_xstate_read_avx512(xs ? xs : c, xs512_buf, live_rfbm, &xst);
+    restore_context_local(sc_p, c, orig_fp, xs, nullptr, live, live_gp, xs512_buf, rfbm);
 }
 /* ymmh_pre: pre-read XSTATE YMM upper halves (NtContinue), or nullptr to read from xs ? xs : c; live: the program's
  * registers at the call's entry (seh_asm.S) for what the context does not carry, its general ones only with live_gp */
@@ -2110,11 +2111,11 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT
 }
 static __attribute__((noinline, cold)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, bool live_gp)
 {
-    NTSTATUS pst = 0;
     alignas(64) uint8_t xs512[1664];
-    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, &pst);
+    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
+    NTSTATUS pst = 0;
+    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
     if (pst) return pst;
-    if (!rfbm) rfbm = tt_xstate_save_live_avx512(xs512);
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (test_alert || deliver_apc) {
@@ -2126,7 +2127,7 @@ static __attribute__((noinline, cold)) NTSTATUS nt_continue_avx512(CONTEXT *ctx,
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue32(&local_ctx);
     if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { tt_dr_restore(&local_ctx); return 1; }
-    restore_context_local(&local_ctx, &local_ctx, nullptr, nullptr, nullptr, caller, live_gp, rfbm ? xs512 : nullptr, rfbm);
+    restore_context_local(&local_ctx, &local_ctx, nullptr, nullptr, nullptr, caller, live_gp, xs512, rfbm);
 }
 static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, bool live_gp = true)
 {
@@ -2190,13 +2191,10 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
         memcpy(&local_rec, rec, sizeof local_rec);
         if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
         memcpy(&local_ctx, ctx, sizeof local_ctx);
-        alignas(64) uint8_t ctx_xs[1664];
-        uint64_t rfbm = tt_xstate_read_avx512(ctx, ctx_xs, &pst);
+        uint64_t use_rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
         if (pst) return pst;
-        const uint8_t *use_xs = rfbm ? ctx_xs : xs512;
-        uint64_t use_rfbm = rfbm ? rfbm : live_rfbm;
         local_ctx.ContextFlags &= ~0x40u;
-        if (first_chance) raise_via_kued32_avx512(&local_rec, &local_ctx, use_xs, use_rfbm);
+        if (first_chance) raise_via_kued32_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
         if (tt_dbg_on) {
             alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 1280] = {};
             fault_frame *dbg_ff = (fault_frame *)dbg_mem;
@@ -2206,7 +2204,7 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
             dbg_ff->ex[1] = (LONG)(sizeof(CONTEXT) + 24);
             dbg_ff->ex[2] = -(LONG)sizeof(CONTEXT);
             dbg_ff->ex[3] = (LONG)sizeof(CONTEXT);
-            tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, use_xs, use_rfbm);
+            tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, xs512, use_rfbm);
             const FLOATING_SAVE_AREA orig_fp = dbg_ff->ctx.FloatSave;
             if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, false, false))
                 restore_context(&dbg_ff->ctx, &orig_fp);

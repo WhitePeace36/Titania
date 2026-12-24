@@ -26,7 +26,7 @@ extern "C" {
 uint32_t tt_xstate_fault_size(void);
 void tt_xstate_fault_fx(CONTEXT *c, uint8_t *xs, const uint8_t *fx);
 void tt_xstate_fault_from_live(CONTEXT *c, uint8_t *xs, const uint8_t *xsave_buf, uint64_t rfbm);
-uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, NTSTATUS *st);
+uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t live_rfbm, NTSTATUS *st);
 uint64_t tt_xstate_save_live_avx512(uint8_t *xsave_buf);
 void tt_xstate_load_avx512(const uint8_t *xsave_buf, uint64_t rfbm);
 }

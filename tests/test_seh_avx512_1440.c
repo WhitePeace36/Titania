@@ -226,6 +226,8 @@ static void test_exc2_4_xstate(void)
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     void *(WINAPI *pLocate2)(MY_CONTEXT_EX *, ULONG, MY_XSTATE_CONFIG *, ULONG *) =
         (void *)GetProcAddress(ntdll, "RtlLocateExtendedFeature2");
+    LONG (WINAPI *pCopyEx)(MY_CONTEXT_EX *, DWORD, MY_CONTEXT_EX *) =
+        (void *)GetProcAddress(ntdll, "RtlCopyExtendedContext");
     ULONG64 (WINAPI *pGetEnabled)(void) =
         (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetEnabledXStateFeatures");
     CHECK(pLocate2 != NULL, "RtlLocateExtendedFeature2 missing");
@@ -296,8 +298,57 @@ static void test_exc2_4_xstate(void)
     p7 = (BYTE *)pLocate2(ex, 7, &cfg, &flen);
     CHECK(p7 == xs + 1152 && flen == 1024, "standard Hi16_ZMM: off %ld len=%lu", p7 ? (long)(p7 - xs) : -1L, flen);
 
-    /* Live AVX (and AVX-512 if CPU supports it) preservation across fault + CONTINUE_EXECUTION */
+    /* 32-bit wraparound protection in xstate_feature_offset (review Finding 4b) */
+    {
+        ex->XState.Length = 1920;
+        hdr->Mask = 0xE4ULL;
+        hdr->CompactionMask = (1ULL << 63) | 0xE4ULL;
+        MY_XSTATE_CONFIG wcfg = cfg;
+        wcfg.AllFeatures[2] = 0xFFFFFFF0u;
+        wcfg.AllFeatures[5] = 64u;
+        ULONG wlen = 0;
+        void *wp = pLocate2(ex, 6, &wcfg, &wlen);
+        CHECK(wp == NULL, "wraparound AllFeatures must return NULL, got %p", wp);
+    }
+
+    /* Non-compacted RtlCopyExtendedContext (CompactionMask == 0 on both src & dst, review Finding 4a) */
     ULONG64 enabled = pGetEnabled ? pGetEnabled() : 0;
+    if (pCopyEx && (enabled & 4ULL)) {
+#ifdef __x86_64__
+        const DWORD ctx_xstate = 0x00100040u;
+#else
+        const DWORD ctx_xstate = 0x00010040u;
+#endif
+        static BYTE nc_src_buf[4096] __attribute__((aligned(64)));
+        static BYTE nc_dst_buf[4096] __attribute__((aligned(64)));
+        memset(nc_src_buf, 0, sizeof nc_src_buf);
+        memset(nc_dst_buf, 0, sizeof nc_dst_buf);
+        CONTEXT *sc = (CONTEXT *)nc_src_buf;
+        CONTEXT *dc = (CONTEXT *)nc_dst_buf;
+        MY_CONTEXT_EX *sce = (MY_CONTEXT_EX *)(sc + 1);
+        MY_CONTEXT_EX *dce = (MY_CONTEXT_EX *)(dc + 1);
+        LONG xs_off = (LONG)((((uintptr_t)(sce + 1) + 63u) & ~(uintptr_t)63u) - (uintptr_t)sce);
+        sc->ContextFlags = CONTEXT_FULL | ctx_xstate;
+        dc->ContextFlags = CONTEXT_FULL | ctx_xstate;
+        sce->Legacy.Offset = -(LONG)sizeof(CONTEXT); sce->Legacy.Length = sizeof(CONTEXT);
+        sce->XState.Offset = xs_off; sce->XState.Length = 320;
+        sce->All.Offset = -(LONG)sizeof(CONTEXT); sce->All.Length = (ULONG)sizeof(CONTEXT) + (ULONG)xs_off + 320u;
+        dce->Legacy = sce->Legacy; dce->XState = sce->XState; dce->All = sce->All;
+        MY_XSAVE_HEADER *sh = (MY_XSAVE_HEADER *)((BYTE *)sce + xs_off);
+        MY_XSAVE_HEADER *dh = (MY_XSAVE_HEADER *)((BYTE *)dce + xs_off);
+        sh->Mask = 4ULL; sh->CompactionMask = 0ULL;
+        dh->Mask = 0ULL; dh->CompactionMask = 0ULL;
+        BYTE *s_avx = (BYTE *)sh + 64;
+        for (int j = 0; j < 256; j++) s_avx[j] = (BYTE)(0xA5u ^ j);
+        LONG cst = pCopyEx(dce, CONTEXT_FULL | ctx_xstate, sce);
+        CHECK(cst == 0, "non-compacted RtlCopyExtendedContext failed: %#lx", (unsigned long)cst);
+        CHECK(dh->CompactionMask == 0ULL && (dh->Mask & 4ULL) == 4ULL,
+              "non-compacted copy header: Mask=%#llx Comp=%#llx",
+              (unsigned long long)dh->Mask, (unsigned long long)dh->CompactionMask);
+        CHECK(memcmp((BYTE *)dh + 64, s_avx, 256) == 0, "non-compacted copy AVX payload mismatch");
+    }
+
+    /* Live AVX (and AVX-512 if CPU supports it) preservation across fault + CONTINUE_EXECUTION */
     if (enabled & 4ULL) {
         void *vh = AddVectoredExceptionHandler(1, xst_veh);
         g_xst_veh_hits = 0;
@@ -331,7 +382,7 @@ static void test_exc2_4_xstate(void)
 
         /* Live AVX-512 execution check if CPU reports AVX-512 in XState */
         if ((enabled & 0x60ULL) == 0x60ULL) {
-            uint64_t k_in = 0x5A5A5A5A5A5A1440ULL, k_out = 0;
+            uint16_t k16_in = 0x1440u, k16_out = 0;
             uint32_t z3_in[16] __attribute__((aligned(64)));
             uint32_t z3_out[16] __attribute__((aligned(64)));
             for (int i = 0; i < 16; i++) z3_in[i] = 0x14400000u + (uint32_t)i;
@@ -340,20 +391,24 @@ static void test_exc2_4_xstate(void)
             g_xst_fault_mask = 0;
             g_xst_fault_comp = 0;
             g_xst_veh_active = 1;
-            /* Machine-code EVEX instructions so we don't need -mavx512f compiler flag:
-             * kmovq (%rsi), %k1:  C4 E1 F8 90 0E  (Wait: on 32-bit use kmovd: C5 F8 90 0E)
-             * vmovdqu32 (%rdi), %zmm3: 62 F1 7E 48 6F 1F
+            /* Machine-code baseline AVX-512F instructions (no -mavx512f or AVX-512BW needed):
+             * kmovw (%rsi/%esi), %k1:   C5 F8 90 0E
+             * vmovdqu32 (%rdi/%edi), %zmm3:  62 F1 7E 48 6F 1F
+             * vmovdqu32 (%r8), %zmm16:  62 C1 7E 48 6F 00  (x64 only, r8 pinned)
              * ud2: 0F 0B
-             * vmovdqu32 %zmm3, (%rdx): 62 F1 7E 48 7F 1A
-             * kmovd %k1, (%rcx):  C5 F8 91 09 */
+             * vmovdqu32 %zmm3, (%rdx/%edx):  62 F1 7E 48 7F 1A
+             * vmovdqu32 %zmm16, (%r9):  62 C1 7E 48 7F 01  (x64 only, r9 pinned)
+             * kmovw %k1, (%rcx/%ecx):   C5 F8 91 09 */
 #ifdef __x86_64__
             uint32_t z16_in[16] __attribute__((aligned(64)));
             uint32_t z16_out[16] __attribute__((aligned(64)));
             for (int i = 0; i < 16; i++) z16_in[i] = 0x51200000u + (uint32_t)i;
             memset(z16_out, 0, sizeof z16_out);
+            register const void *r8_in __asm__("r8") = z16_in;
+            register void *r9_out __asm__("r9") = z16_out;
             __asm__ volatile(
-                /* kmovq (%rsi), %k1 */
-                ".byte 0xC4, 0xE1, 0xF8, 0x90, 0x0E\n\t"
+                /* kmovw (%rsi), %k1 */
+                ".byte 0xC5, 0xF8, 0x90, 0x0E\n\t"
                 /* vmovdqu32 (%rdi), %zmm3 */
                 ".byte 0x62, 0xF1, 0x7E, 0x48, 0x6F, 0x1F\n\t"
                 /* vmovdqu32 (%r8), %zmm16 */
@@ -363,36 +418,34 @@ static void test_exc2_4_xstate(void)
                 ".byte 0x62, 0xF1, 0x7E, 0x48, 0x7F, 0x1A\n\t"
                 /* vmovdqu32 %zmm16, (%r9) */
                 ".byte 0x62, 0xC1, 0x7E, 0x48, 0x7F, 0x01\n\t"
-                /* kmovq %k1, (%rcx) */
-                ".byte 0xC4, 0xE1, 0xF8, 0x91, 0x09\n\t"
+                /* kmovw %k1, (%rcx) */
+                ".byte 0xC5, 0xF8, 0x91, 0x09\n\t"
                 "vzeroupper\n\t"
-                : : "D"(z3_in), "S"(&k_in), "d"(z3_out), "c"(&k_out), "r"(z16_in), "r"(z16_out)
+                : : "D"(z3_in), "S"(&k16_in), "d"(z3_out), "c"(&k16_out), "r"(r8_in), "r"(r9_out)
                 : "memory", "xmm3"
             );
             CHECK(memcmp(z16_in, z16_out, sizeof z16_in) == 0, "ZMM16 corrupted across fault");
             CHECK((g_xst_fault_mask & 0xE0ULL) == 0xE0ULL, "AVX-512 x64 fault mask=%#llx", (unsigned long long)g_xst_fault_mask);
 #else
-            uint32_t k32_in = 0x5A5A1440u, k32_out = 0;
             __asm__ volatile(
-                /* kmovd (%esi), %k1 */
+                /* kmovw (%esi), %k1 */
                 ".byte 0xC5, 0xF8, 0x90, 0x0E\n\t"
                 /* vmovdqu32 (%edi), %zmm3 */
                 ".byte 0x62, 0xF1, 0x7E, 0x48, 0x6F, 0x1F\n\t"
                 "ud2\n\t"
                 /* vmovdqu32 %zmm3, (%edx) */
                 ".byte 0x62, 0xF1, 0x7E, 0x48, 0x7F, 0x1A\n\t"
-                /* kmovd %k1, (%ecx) */
+                /* kmovw %k1, (%ecx) */
                 ".byte 0xC5, 0xF8, 0x91, 0x09\n\t"
                 "vzeroupper\n\t"
-                : : "D"(z3_in), "S"(&k32_in), "d"(z3_out), "c"(&k32_out)
+                : : "D"(z3_in), "S"(&k16_in), "d"(z3_out), "c"(&k16_out)
                 : "memory"
             );
-            k_in = k32_in; k_out = k32_out;
             CHECK((g_xst_fault_mask & 0x60ULL) == 0x60ULL, "AVX-512 x86 fault mask=%#llx", (unsigned long long)g_xst_fault_mask);
 #endif
             g_xst_veh_active = 0;
             CHECK(g_xst_veh_hits == 1, "AVX-512 ud2 hits=%d", g_xst_veh_hits);
-            CHECK(k_out == k_in, "k1 corrupted across fault: got=%#llx want=%#llx", (unsigned long long)k_out, (unsigned long long)k_in);
+            CHECK(k16_out == k16_in, "k1 corrupted across fault: got=%#x want=%#x", (unsigned)k16_out, (unsigned)k16_in);
             CHECK(memcmp(z3_in, z3_out, sizeof z3_in) == 0, "ZMM3 corrupted across fault");
         }
         RemoveVectoredExceptionHandler(vh);
@@ -977,8 +1030,92 @@ static void test_unf10_veh_parity(void)
     CHECK(RemoveVectoredExceptionHandler(he) == 1, "UNF-10 remove after ExitThread failed");
 }
 
-int main(void)
+/* ================================================================== 8. FINALS-DENUVO-LOG-1: PAGE_NOACCESS callback */
+static BYTE *g_denuvo_stub;
+static volatile int g_denuvo_hits;
+static LONG CALLBACK denuvo_cb_veh(EXCEPTION_POINTERS *ep)
 {
+    if (!g_denuvo_stub) return EXCEPTION_CONTINUE_SEARCH;
+    const EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 &&
+        r->ExceptionInformation[0] == 8 && r->ExceptionInformation[1] == (ULONG_PTR)g_denuvo_stub) {
+        DWORD oldp = 0;
+        g_denuvo_hits++;
+        VirtualProtect(g_denuvo_stub, 0x1000, PAGE_EXECUTE_READ, &oldp);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static int run_denuvo_cb_child(void)
+{
+    void (__cdecl *p_qsort)(void *, size_t, size_t, int (__cdecl *)(const void *, const void *)) =
+        (void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "qsort");
+    if (!p_qsort) return 2;
+    BYTE *stub = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!stub) return 3;
+    /* xor eax, eax; ret (valid on both x64 and i386 cdecl comparator) */
+    stub[0] = 0x31; stub[1] = 0xC0; stub[2] = 0xC3;
+    DWORD oldp = 0;
+    if (!VirtualProtect(stub, 0x1000, PAGE_NOACCESS, &oldp)) return 4;
+    g_denuvo_stub = stub;
+    g_denuvo_hits = 0;
+    void *vh = AddVectoredExceptionHandler(1, denuvo_cb_veh);
+    int arr[2] = { 2, 1 };
+    p_qsort(arr, 2, sizeof(int), (int (__cdecl *)(const void *, const void *))stub);
+    RemoveVectoredExceptionHandler(vh);
+    g_denuvo_stub = NULL;
+    VirtualFree(stub, 0, MEM_RELEASE);
+    return g_denuvo_hits == 1 ? 0 : 5;
+}
+
+static void test_finals_denuvo_noaccess_cb(void)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    CHECK(CreatePipe(&rd, &wr, &sa, 0), "FINALS-DENUVO-LOG-1 CreatePipe failed");
+    if (!rd || !wr) return;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    char exe[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" --denuvo-cb", exe);
+
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    CHECK(ok, "FINALS-DENUVO-LOG-1 CreateProcess failed err=%lu", GetLastError());
+    if (ok) {
+        char errbuf[2048];
+        DWORD total = 0, got = 0;
+        while (total + 1 < sizeof errbuf && ReadFile(rd, errbuf + total, sizeof errbuf - 1 - total, &got, NULL) && got > 0)
+            total += got;
+        errbuf[total] = '\0';
+        CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "FINALS-DENUVO-LOG-1 child timed out");
+        DWORD ec = 99;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        CHECK(ec == 0, "FINALS-DENUVO-LOG-1 child exit=%lu", ec);
+        CHECK(strstr(errbuf, "host fault:") == NULL,
+              "FINALS-DENUVO-LOG-1 unexpected stderr spam: %s", errbuf);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(rd);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--denuvo-cb") == 0)
+        return run_denuvo_cb_child();
+
     test_exc2_4_xstate();
     test_th2_builtin_guard();
 #ifndef __x86_64__
@@ -990,6 +1127,7 @@ int main(void)
     test_left7_deep_nested();
 #endif
     test_unf10_veh_parity();
+    test_finals_denuvo_noaccess_cb();
 
     if (g_fails) {
         printf("TEST_SEH_AVX512_1440 FAIL (%d failures)\n", g_fails);

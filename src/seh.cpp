@@ -1661,10 +1661,10 @@ extern "C" WINAPI __attribute__((noinline, cold)) void tt_pe_look(void)
 static __attribute__((noinline, cold, noreturn)) void rtl_restore_avx512(CONTEXT *ctx, EXCEPTION_RECORD *rec, const CONTEXT *live)
 {
     alignas(64) uint8_t xs512[2688];
+    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
     NTSTATUS st = 0;
-    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, &st);
-    if (!rfbm && !st) rfbm = tt_xstate_save_live_avx512(xs512);
-    restore_context(ctx, rec, false, nullptr, live, false, rfbm ? xs512 : nullptr, rfbm);
+    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &st);
+    restore_context(ctx, rec, false, nullptr, live, false, xs512, rfbm);
 }
 /* a CONTEXT_XSTATE context's YMM/ZMM/opmask state (the XSTATE behind its CONTEXT_EX) goes back with it;
  * when XSTATE does not cover AVX/AVX-512 (or is invalid), restore the caller's live vector state captured before any glibc vzeroupper. */
@@ -1925,6 +1925,7 @@ void tt_seh_thread_exit(void)
 }
 static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out = nullptr)
 {
+    if (!__atomic_load_n(&veh_snap_cur[veh_list_idx(head)], __ATOMIC_ACQUIRE)) return 0;
     uintptr_t kued_ret_slot = 0;
     uintptr_t kued = (uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
     if (kued && ctx && (uintptr_t)ctx > (uintptr_t)&kued_ret_slot && (uintptr_t)ctx - (uintptr_t)&kued_ret_slot < 0x100000u) {
@@ -4597,7 +4598,9 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
      * (seh_diag.h; bug: it was dispatched with the runtime's locks held, or on the signal stack) */
     if (host_fault) {
         const char *fatal = host_guard ? nullptr : tt_host_fault_fatal(si, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP], [&] { return program_return_slot(tt_current(), (DWORD64)uc->uc_mcontext.gregs[REG_RSP]); });
-        if (!leaves || fatal) log_host_fault(sig, si, pc, (DWORD64)host_ret, fatal, host_guard);
+        /* FINALS-DENUVO-LOG-1: execute fault on a PAGE_NOACCESS callback (Denuvo on-demand decryption) — keep fatal checks, skip stderr/site-budget spam. */
+        const bool expected_noaccess_cb = !fatal && host_ret && tt_vm_program_prot((const void *)pc) == 0x01 /* PAGE_NOACCESS */;
+        if ((!leaves && !expected_noaccess_cb) || fatal) log_host_fault(sig, si, pc, (DWORD64)host_ret, fatal, host_guard);
         if (fatal) {
             log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
             sigaction(sig, &prev_actions[sig], NULL);
@@ -5513,11 +5516,11 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *
 }
 static __attribute__((noinline, cold)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
-    NTSTATUS pst = 0;
     alignas(64) uint8_t xs512[2688];
-    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, &pst);
+    uint64_t live_rfbm = tt_xstate_save_live_avx512(xs512);
+    NTSTATUS pst = 0;
+    uint64_t rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
     if (pst) return pst;
-    if (!rfbm) rfbm = tt_xstate_save_live_avx512(xs512);
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
@@ -5531,7 +5534,7 @@ static __attribute__((noinline, cold)) NTSTATUS nt_continue_avx512(CONTEXT *ctx,
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue(&local_ctx);
     if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { tt_dr_restore(&local_ctx); return 0; }
-    restore_context_local(&local_ctx, &local_ctx, NULL, false, nullptr, caller, caller != nullptr, rfbm ? xs512 : nullptr, rfbm);
+    restore_context_local(&local_ctx, &local_ctx, NULL, false, nullptr, caller, caller != nullptr, xs512, rfbm);
 }
 static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
@@ -5587,13 +5590,10 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
         memcpy(&local_rec, rec, sizeof local_rec);
         if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
         memcpy(&local_ctx, ctx, sizeof local_ctx);
-        alignas(64) uint8_t ctx_xs[2688];
-        uint64_t rfbm = tt_xstate_read_avx512(ctx, ctx_xs, &pst);
+        uint64_t use_rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
         if (pst) return pst;
-        const uint8_t *use_xs = rfbm ? ctx_xs : xs512;
-        uint64_t use_rfbm = rfbm ? rfbm : live_rfbm;
         local_ctx.ContextFlags &= ~0x40u;
-        if (first_chance) raise_via_kued_avx512(&local_rec, &local_ctx, use_xs, use_rfbm);
+        if (first_chance) raise_via_kued_avx512(&local_rec, &local_ctx, xs512, use_rfbm);
         if (tt_dbg_on) {
             alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 2176] = {};
             fault_frame *dbg_ff = (fault_frame *)dbg_mem;
@@ -5602,7 +5602,7 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
             dbg_ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
             dbg_ff->legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
             dbg_ff->xstate = { 0, 25 };
-            tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, use_xs, use_rfbm);
+            tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, xs512, use_rfbm);
             if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, false, false))
                 rtl_restore_avx512(&dbg_ff->ctx, NULL, nullptr);
         }

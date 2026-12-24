@@ -384,16 +384,17 @@ static inline ULONG xstate_feature_offset(const XSTATE_CONFIGURATION_ *cfg, ULON
     if (feature_id < 2 || feature_id >= 64) return 0xFFFFFFFFu;
     if (comp_mask & (1ull << 63)) {
         if (!(comp_mask & (1ull << feature_id))) return 0xFFFFFFFFu;
-        ULONG off = (ULONG)sizeof(XSAVE_AREA_HEADER_);
+        uint64_t off = sizeof(XSAVE_AREA_HEADER_);
         for (ULONG j = 2; j < feature_id; j++) {
             if (comp_mask & (1ull << j)) {
-                if (cfg->AlignedFeatures & (1ull << j)) off = (off + 63u) & ~63u;
+                if (cfg->AlignedFeatures & (1ull << j)) off = (off + 63ull) & ~63ull;
                 ULONG fsz = cfg->AllFeatures[j] ? cfg->AllFeatures[j] : cfg->Features[j].Size;
                 off += fsz;
+                if (off > 0x7FFFFFFFull) return 0xFFFFFFFFu;
             }
         }
-        if (cfg->AlignedFeatures & (1ull << feature_id)) off = (off + 63u) & ~63u;
-        return off;
+        if (cfg->AlignedFeatures & (1ull << feature_id)) off = (off + 63ull) & ~63ull;
+        return off > 0x7FFFFFFFull ? 0xFFFFFFFFu : (ULONG)off;
     }
     if (cfg->Features[feature_id].Offset < 512u) return 0xFFFFFFFFu;
     return cfg->Features[feature_id].Offset - 512u;
@@ -1492,8 +1493,9 @@ uint8_t tt_xstate_flags(void)
             if ((xcr0 & 0xE6ull) == 0xE6ull) {
                 bool ok512 = true;
                 const unsigned last_bit = TT_64 ? 7u : 6u;
+                constexpr uint32_t kMaxBuf = TT_64 ? 2688u : 1664u;
                 for (unsigned i = 5u; i <= last_bit; i++) {
-                    if (!__get_cpuid_count(0xd, i, &a, &b, &c, &d) || !a || b < 576u || b + a > 2688u) { ok512 = false; break; }
+                    if (!__get_cpuid_count(0xd, i, &a, &b, &c, &d) || !a || b < 576u || a > kMaxBuf || b > kMaxBuf - a) { ok512 = false; break; }
                     hi.off[i] = b; hi.sz[i] = a;
                     if (c & 2u) hi.aligned |= (1ull << i);
                 }
@@ -1519,7 +1521,12 @@ uint8_t tt_xstate_flags(void)
 }
 /* KUSER_SHARED_DATA.XState (kuser.cpp): what Windows' kernel publishes there, read by programs directly */
 void tt_xstate_config_to(uint8_t *dst) { memcpy(dst, default_xstate_config(), sizeof(XSTATE_CONFIGURATION_)); }
-static ULONG xs_max_len(void) { return xstate_total_size(default_xstate_config(), ~0ull); }
+static ULONG xs_max_len(void)
+{
+    (void)tt_xstate_flags();
+    uint32_t m = g_xs_host.std_xs > g_xs_host.cmp_xs ? g_xs_host.std_xs : g_xs_host.cmp_xs;
+    return m > kXsFull ? m : kXsFull;
+}
 
 /* the XSTATE of a CONTEXT_XSTATE context (behind its CONTEXT_EX), checked as the kernel checks it: NULL with *st set
  * when its XState is out of range, NULL with success when no CONTEXT_EX follows the CONTEXT (its XSTATE part is left
@@ -1732,25 +1739,27 @@ extern "C" void tt_xstate_fault_from_live(CONTEXT *c, uint8_t *xs, const uint8_t
     ex->All = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) + (ULONG)ex->XState.Offset + xs_len };
     c->ContextFlags |= kXState;
 }
-extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, NTSTATUS *st)
+extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t live_rfbm, NTSTATUS *st)
 {
     *st = ST_SUCCESS;
     if (!(tt_xstate_flags() & TT_XS_AVX512)) return 0;
     DWORD f = 0;
-    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState) return 0;
+    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState) return live_rfbm;
     ULONG len = 0;
     const XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, st);
-    if (!xs) return 0;
+    if (!xs) return *st ? 0 : live_rfbm;
     XSAVE_AREA_HEADER_ h;
     memcpy(&h, xs, sizeof h);
     uint64_t covered = (h.CompactionMask & kCompacted) ? (h.CompactionMask & g_xs_host.mask) : g_xs_host.mask;
-    if (!covered) return 0;
+    if (!covered) return live_rfbm;
     const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
-    memset(xsave_buf + 512, 0, 64);
-    uint64_t bv = h.Mask & covered;
+    uint64_t live_bv = 0;
+    if (live_rfbm) memcpy(&live_bv, xsave_buf + 512, 8);
+    else memset(xsave_buf + 512, 0, 64);
+    uint64_t overlay = h.Mask & covered;
     for (unsigned i : { 2u, 5u, 6u, 7u }) {
         uint64_t bit = 1ull << i;
-        if (!(bv & bit)) continue;
+        if (!(overlay & bit)) continue;
         ULONG off = xstate_feature_offset(cfg, h.CompactionMask, i);
         if (off == 0xFFFFFFFFu || off > len || g_xs_host.sz[i] > len - off) {
             *st = ST_BUFFER_OVERFLOW;
@@ -1758,8 +1767,9 @@ extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, 
         }
         memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
     }
+    uint64_t bv = (live_bv & ~covered) | overlay;
     memcpy(xsave_buf + 512, &bv, 8);
-    return covered;
+    return live_rfbm | covered;
 }
 extern "C" __attribute__((noinline)) uint64_t tt_xstate_save_live_avx512(uint8_t *xsave_buf)
 {
@@ -1963,9 +1973,10 @@ static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, 
     XSAVE_AREA_HEADER_ dh_cur = {};
     if (!tt_probe_read_val((const XSAVE_AREA_HEADER_ *)dxs, &dh_cur, &st)) return st;
     XSAVE_AREA_HEADER_ d = {};
-    d.CompactionMask = (tt_xstate_flags() & TT_XS_COMPACT)
-        ? ((dh_cur.CompactionMask & kCompacted) ? (kCompacted | (dh_cur.CompactionMask & en)) : (kCompacted | (h.CompactionMask & en)))
-        : 0ull;
+    if (tt_xstate_flags() & TT_XS_COMPACT) {
+        if (dh_cur.CompactionMask & kCompacted) d.CompactionMask = kCompacted | (dh_cur.CompactionMask & en);
+        else if (h.CompactionMask & kCompacted) d.CompactionMask = kCompacted | (h.CompactionMask & en);
+    }
     ULONG64 copy_mask = h.Mask & en & ~3ull;
     for (ULONG i = 2; i < 64; i++) {
         ULONG64 bit = 1ull << i;

@@ -2111,10 +2111,11 @@ static void sigsys_handler32(int sig, siginfo_t *si, void *ucv)
         __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
         return;
     }
-    uint16_t insn = 0;
-    if (pc >= 2 && tt_peek_u16((const void *)(pc - 2), &insn) && insn == 0x80CDu) {
+    if (pc >= 2u) {
+        uint16_t insn = 0;
+        bool is_int80 = tt_peek_u16((const void *)(pc - 2), &insn) && insn == 0x80CDu;
         g[REG_EIP] = (greg_t)(pc - 2);
-        if (tt_fault_gp32(ucv, (uint16_t)((0x80u << 3) | 2u))) return;
+        if (tt_fault_gp32(ucv, is_int80 ? (uint16_t)((0x80u << 3) | 2u) : 0u)) return;
         g[REG_EIP] = (greg_t)pc;
     }
     /* Host inline `int 0x80` outside vDSO (e.g. ld.so statx): replay via tt_sud32_host_entry. */
@@ -2156,7 +2157,7 @@ static void sigsys_handler32(int sig, siginfo_t *si, void *ucv)
                 : "eax", "ecx", "edx", "cc", "memory");
         }
         ucontext_t *uc = (ucontext_t *)ucv;
-        if (si && si->si_code == SYS_USER_DISPATCH && uc->uc_mcontext.gregs[REG_EIP] >= 2)
+        if (si && si->si_code == SYS_USER_DISPATCH && (uintptr_t)uc->uc_mcontext.gregs[REG_EIP] >= 2u)
             uc->uc_mcontext.gregs[REG_EIP] -= 2;
         return;
     }
