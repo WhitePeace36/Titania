@@ -105,8 +105,9 @@ static std::string compat_layers(const WCHAR *win_path)
  * require_high: true for manifest/RunAsAdmin elevation (must come from High IL, NTR-1/NTS-3); false for msiexec. */
 static bool lua_only(const token *t, bool require_high)
 {
-    return t->lua && !t->nrestrict && !t->write_restricted && !t->deny_only && !t->appcontainer &&
-           (!require_high || token_il(t) >= 12288u);
+    return t->lua && t->acct == TOK_ACCT_USER && !(t->kind & IMP_ANONYMOUS) &&
+           t->nprivs >= STANDARD_PRIVS && !t->nrestrict && !t->write_restricted &&
+           !t->deny_only && !t->appcontainer && (!require_high || token_il(t) >= 12288u);
 }
 /* whether the program starting in this process is elevated (process.cpp, once the main image is mapped,
  * before any of its code or DLL entry point runs): see the comment at tt_elevated */
@@ -612,7 +613,9 @@ void token_apply_lua(token *n, bool pure_lua)
             n->nprivs--;
         }
     }
-    n->lua = pure_lua && !n->nrestrict && !n->write_restricted && !n->deny_only && !n->appcontainer;
+    n->lua = pure_lua && n->acct == TOK_ACCT_USER && !(n->kind & IMP_ANONYMOUS) &&
+             n->nprivs >= STANDARD_PRIVS && !n->nrestrict && !n->write_restricted &&
+             !n->deny_only && !n->appcontainer;
 }
 /* WRITE_RESTRICTED in flags and the restricting SIDs of CreateRestrictedToken and NtFilterToken. A token that has some keeps those
  * that both lists have; false (ERROR_INVALID_PARAMETER): none is left, or it is write-restricted already and there are none (sweep306) */
@@ -1383,8 +1386,8 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
      * first unless the buffer holds the largest any of them needs; the others write one block that
      * fits or nothing (TokenLinkedToken opens its handle only when it fits) */
     const DWORD P = sizeof(void *), SA = 2 * P + 4 + 68;   /* a SID_AND_ATTRIBUTES and the largest SID, aligned */
-    DWORD bound = cls == 1 || cls == 25 ? SA : cls == 4 || cls == 5 ? P + 4 + 68 : cls == 28 ? P + SA : cls == 2 ? P + 10 * (2 * P + 28) /* base_groups: 10 SIDs of at most 28 bytes */ :
-                  cls == 11 || cls == 6 || cls == 13 || cls == 22 ? 0xFFFFFFFF : 0;
+    DWORD bound = cls == 1 || cls == 25 ? SA : cls == 4 || cls == 5 || cls == 31 ? P + 4 + 68 : cls == 28 ? P + SA : cls == 2 ? P + 10 * (2 * P + 28) /* base_groups: 10 SIDs of at most 28 bytes */ :
+                  cls == 11 || cls == 6 || cls == 13 || cls == 22 || cls == 30 ? 0xFFFFFFFF : 0;
     out_buf o = { (uint8_t *)info, info ? len : 0, 0 };
     if (bound && len < bound) {
         out_buf m = { nullptr, 0, 0 };
@@ -1537,7 +1540,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
 }
 /* CheckTokenMembership: NULL = the thread's impersonation token, else the process's; a token
  * handle must be an impersonation token, as on Windows. Deny-only groups are no membership. */
-static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
+static BOOL check_token_membership(HANDLE t, const void *sid, DWORD flags, BOOL *is)
 {
     if (is) {
         if (!tt_mem_writable(is, sizeof *is)) {
@@ -1561,6 +1564,14 @@ static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
     {
         tt::ScopedLock l(k->lock);
         member = token_has_sid(k, local_sid.b, false);
+        if (!member && k->appcontainer && (flags & 1u /* CTMF_INCLUDE_APPCONTAINER */)) {
+            if (sid_eq(local_sid.b, k->pkg_sid.b) || sid_eq(local_sid.b, make_sid(15, { 2, 1 }).b)) {
+                member = true;
+            } else {
+                for (const group_def &c : k->caps)
+                    if (sid_eq(local_sid.b, c.sid.b)) { member = true; break; }
+            }
+        }
         if (member && k->nrestrict > 0) {
             bool rmatch = false;
             for (const sid_buf &rs : k->restrict_sids)
@@ -1571,13 +1582,13 @@ static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
     *is = member ? TRUE : FALSE;
     return TRUE;
 }
+static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
+{
+    return check_token_membership(t, sid, 0, is);
+}
 
 /* CheckTokenMembershipEx (kernelbase, Windows 8): CheckTokenMembership with flags. CTMF_INCLUDE_APPCONTAINER (1)
- * and CTMF_INCLUDE_LPAC (2) only widen the check for AppContainer tokens, which Titania does not create; other bits
- * are ERROR_INVALID_PARAMETER.
- * Bug: it was missing; GameInputRedist.dll (32-bit) called the import stub, which cannot know the stdcall argument
- * bytes of a function Wine's specs do not list, so it returned without popping its 16 bytes and the caller ran on
- * with a shifted stack (a NULL read at gameinputredist.dll+0x586e4). */
+ * widens the check to include the AppContainer package SID, ALL APPLICATION PACKAGES, and token capabilities. */
 static WINAPI BOOL tt_CheckTokenMembershipEx(HANDLE t, const void *sid, DWORD flags, BOOL *is)
 {
     if (flags & ~3u) {
@@ -1593,7 +1604,7 @@ static WINAPI BOOL tt_CheckTokenMembershipEx(HANDLE t, const void *sid, DWORD fl
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return tt_CheckTokenMembership(t, sid, is);
+    return check_token_membership(t, sid, flags, is);
 }
 
 /* ------------------------------------------------------------------ privileges */
@@ -2258,6 +2269,7 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;
     Unref u_new = { n };
+    const bool was_plain = !n->filtered || n->lua;
     if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty()) n->filtered = true;   /* (sweep168: restricted.no_SID) */
     if (!token_restrict(n, flags, res_sids)) return (NTSTATUS_S)0xC000000D;
     auto drop_priv = [&](DWORD luid) {
@@ -2269,7 +2281,7 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     };
     const bool other_res = (flags & (1u | 8u)) || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty();
     if (other_res) n->lua = false;
-    if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res);
+    if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res && was_plain);
     for (const sid_buf &b : dis_sids) token_deny_sid(n, b.b);
     if (flags & 1u /* DISABLE_MAX_PRIVILEGE */) {
         for (int k = n->nprivs; k-- > 0; )

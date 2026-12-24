@@ -15,8 +15,11 @@ typedef LONG NTSTATUS;
 typedef NTSTATUS (WINAPI *NtFilterToken_t)(HANDLE, ULONG, const void *, const void *, const void *, HANDLE *);
 typedef NTSTATUS (WINAPI *NtCreateLowBoxToken_t)(HANDLE *, HANDLE, ACCESS_MASK, const void *, const void *, ULONG, const void *, ULONG, const HANDLE *);
 typedef NTSTATUS (WINAPI *NtCompareTokens_t)(HANDLE, HANDLE, BOOLEAN *);
+typedef NTSTATUS (WINAPI *NtQueryInformationToken_t)(HANDLE, DWORD, void *, ULONG, ULONG *);
 typedef BOOL (WINAPI *CreateAppContainerToken_t)(HANDLE, void *, HANDLE *);
 typedef BOOL (WINAPI *GetAppContainerNamedObjectPath_t)(HANDLE, PSID, ULONG, LPWSTR, PULONG);
+typedef BOOL (WINAPI *CheckTokenCapability_t)(HANDLE, PSID, PBOOL);
+typedef BOOL (WINAPI *CheckTokenMembershipEx_t)(HANDLE, PSID, DWORD, PBOOL);
 typedef BOOL (WINAPI *IsUserAnAdmin_t)(void);
 typedef BOOL (WINAPI *IsNTAdmin_t)(DWORD, DWORD *);
 typedef BOOL (WINAPI *SHTestTokenMembership_t)(HANDLE, ULONG);
@@ -143,12 +146,14 @@ static int child_state(void)
 
 static int child_lua_probe(int kind)
 {
-    /* kind 0: pure LUA_TOKEN (High); 1: LUA_TOKEN lowered to Medium; 2: LUA_TOKEN+Admins disabled; 3: LUA_TOKEN|DISABLE_MAX_PRIVILEGE */
+    /* kind 0: pure LUA_TOKEN (High); 1: LUA_TOKEN lowered to Medium; 2: LUA_TOKEN+Admins disabled;
+     * 3: LUA_TOKEN|DISABLE_MAX_PRIVILEGE; 4: LUA_TOKEN re-applied on DISABLE_MAX_PRIVILEGE;
+     * 5: pure LUA_TOKEN with 1 privilege removed via AdjustTokenPrivileges */
     HANDLE t = NULL;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t), "child OpenProcessToken");
     if (t) {
         DWORD exp_il = (kind == 1) ? SECURITY_MANDATORY_MEDIUM_RID : SECURITY_MANDATORY_HIGH_RID;
-        DWORD exp_privs = (kind == 3) ? 1u : 5u;
+        DWORD exp_privs = (kind == 3 || kind == 4) ? 1u : (kind == 5) ? 4u : 5u;
         CHECK(tok_dw(t, TokenElevation) == 0, "kind %d child TokenElevation=%lu", kind, tok_dw(t, TokenElevation));
         CHECK(tok_dw(t, TokenElevationType) == TokenElevationTypeLimited, "kind %d child ElevationType=%lu", kind, tok_dw(t, TokenElevationType));
         CHECK(tok_il(t) == exp_il, "kind %d child IL=%#lx want %#lx", kind, tok_il(t), exp_il);
@@ -159,7 +164,8 @@ static int child_lua_probe(int kind)
     int am = admin_mask();
     CHECK(am == 0, "kind %d child admin_mask=%#x", kind, am);
     DWORD sub = run_child_as(NULL, "state");
-    CHECK((sub & 0x7F) == 0 && (sub >> 8) == (kind == 3 ? 1u : 5u), "kind %d grandchild state=%#lx", kind, sub);
+    DWORD exp_p = (kind == 3 || kind == 4) ? 1u : (kind == 5) ? 4u : 5u;
+    CHECK((sub & 0x7F) == 0 && (sub >> 8) == exp_p, "kind %d grandchild state=%#lx", kind, sub);
     DWORD runas = run_shell_verb("runas", "state");
     CHECK((runas & 0x7F) == 0x7F, "kind %d runas state=%#lx", kind, runas);
 
@@ -170,7 +176,7 @@ static int child_lua_probe(int kind)
         CHECK((ra & 0x7F) == 0x7F, "kind 0 RunAsAdmin state=%#lx", ra);
     } else {
         CHECK((ra & 0x7F) == 0, "kind %d RunAsAdmin leaked admin: state=%#lx", kind, ra);
-        if (kind == 3) CHECK((ra >> 8) == 1u, "kind 3 RunAsAdmin leaked privs: %lu", ra >> 8);
+        if (kind == 3 || kind == 4 || kind == 5) CHECK((ra >> 8) == exp_p, "kind %d RunAsAdmin leaked privs: %lu", kind, ra >> 8);
     }
     return fails ? 1 : 0;
 }
@@ -232,6 +238,22 @@ static void test_lua(void)
 
     CHECK(run_child_as(maxlua, "lua_child 3") == 0, "lua_child 3 failed");
 
+    /* Review #1 regression: re-applying LUA_TOKEN to a privilege-stripped token must NOT re-arm lua elevation */
+    HANDLE re_lua = NULL;
+    CHECK(CreateRestrictedToken(maxlua, 4 /* LUA_TOKEN */, 0, NULL, 0, NULL, 0, NULL, &re_lua) && re_lua, "re-LUA on maxlua");
+    CHECK(run_child_as(re_lua, "lua_child 4") == 0, "lua_child 4 failed");
+    CloseHandle(re_lua);
+
+    /* Review #1 regression: removing a privilege via AdjustTokenPrivileges from pure LUA_TOKEN disables lua elevation */
+    HANDLE stripped = NULL;
+    CHECK(DuplicateTokenEx(lua, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &stripped), "dup lua for strip");
+    if (stripped) {
+        TOKEN_PRIVILEGES tp = { 1, { { { 19 /* SeShutdownPrivilege */, 0 }, SE_PRIVILEGE_REMOVED } } };
+        CHECK(AdjustTokenPrivileges(stripped, FALSE, &tp, 0, NULL, NULL) && tok_priv_count(stripped) == 4u, "strip 1 priv");
+        CHECK(run_child_as(stripped, "lua_child 5") == 0, "lua_child 5 failed");
+        CloseHandle(stripped);
+    }
+
     /* 4. NTS-5: IsUserAnAdmin on a token with restricting SID Everyone (not Admins) == 0 */
     HANDLE rtok = NULL, rimp = NULL;
     SID_AND_ATTRIBUTES wr = { world, 0 };
@@ -284,6 +306,16 @@ static int child_ac_probe(void)
     CHECK(pPath && pPath(NULL, NULL, 256, pbuf, &rlen) &&
           !wcscmp(pbuf, L"AppContainerNamedObjects\\S-1-15-2-1440-1-2-3-4-5-6"), "ac child NamedObjectPath=%ls err=%lu", pbuf, GetLastError());
 
+    /* Review #5 regression: CheckTokenCapability(NULL, ...) inside an AppContainer process checks held vs unheld cap */
+    CheckTokenCapability_t pCheckCap = (CheckTokenCapability_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CheckTokenCapability");
+    PSID unheld = NULL;
+    CHECK(ConvertStringSidToSidW(L"S-1-15-3-2", &unheld), "child unheld cap");
+    BOOL has = FALSE;
+    CHECK(pCheckCap && pCheckCap(NULL, cap, &has) && has == TRUE, "ac child CheckTokenCapability(NULL, held)=%d err=%lu", has, GetLastError());
+    has = TRUE;
+    CHECK(pCheckCap && pCheckCap(NULL, unheld, &has) && has == FALSE, "ac child CheckTokenCapability(NULL, unheld)=%d err=%lu", has, GetLastError());
+    LocalFree(unheld);
+
     LocalFree(pkg); LocalFree(cap);
     return fails ? 1 : 0;
 }
@@ -306,15 +338,19 @@ static void test_lowbox(void)
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     NtCreateLowBoxToken_t pLowBox = (NtCreateLowBoxToken_t)(void *)GetProcAddress(nt, "NtCreateLowBoxToken");
     NtCompareTokens_t pCmp = (NtCompareTokens_t)(void *)GetProcAddress(nt, "NtCompareTokens");
+    NtQueryInformationToken_t pNtQIT = (NtQueryInformationToken_t)(void *)GetProcAddress(nt, "NtQueryInformationToken");
     CreateAppContainerToken_t pCreateAC = (CreateAppContainerToken_t)(void *)GetProcAddress(kb, "CreateAppContainerToken");
     GetAppContainerNamedObjectPath_t pPath = (GetAppContainerNamedObjectPath_t)(void *)GetProcAddress(kb, "GetAppContainerNamedObjectPath");
-    CHECK(pLowBox && pCmp && pCreateAC && pPath, "missing exports");
-    if (!pLowBox || !pCmp || !pCreateAC || !pPath) return;
+    CheckTokenCapability_t pCheckCap = (CheckTokenCapability_t)(void *)GetProcAddress(kb, "CheckTokenCapability");
+    CheckTokenMembershipEx_t pCheckMemEx = (CheckTokenMembershipEx_t)(void *)GetProcAddress(kb, "CheckTokenMembershipEx");
+    CHECK(pLowBox && pCmp && pNtQIT && pCreateAC && pPath && pCheckCap && pCheckMemEx, "missing exports");
+    if (!pLowBox || !pCmp || !pNtQIT || !pCreateAC || !pPath || !pCheckCap || !pCheckMemEx) return;
 
-    PSID pkg = NULL, pkg2 = NULL, cap = NULL;
+    PSID pkg = NULL, pkg2 = NULL, cap = NULL, cap2 = NULL;
     CHECK(ConvertStringSidToSidW(L"S-1-15-2-1440-1-2-3-4-5-6", &pkg), "pkg");
     CHECK(ConvertStringSidToSidW(L"S-1-15-2-9999-1-2-3-4-5-6", &pkg2), "pkg2");
     CHECK(ConvertStringSidToSidW(L"S-1-15-3-1", &cap), "cap");
+    CHECK(ConvertStringSidToSidW(L"S-1-15-3-2", &cap2), "cap2");
 
     HANDLE tok = NULL, lb = NULL, lb2 = NULL, ac = NULL, imp = NULL;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok), "OpenProcessToken");
@@ -357,11 +393,78 @@ static void test_lowbox(void)
           EqualSid(((TOKEN_GROUPS *)buf)->Groups[0].Sid, cap), "ac TokenCapabilities");
     CHECK(pCmp(lb, ac, &eq) == 0 && eq, "NtCompareTokens(lb, ac) should be TRUE");
 
+    /* Review #2 regression: NtQueryInformationToken(TokenCapabilities = 30) returns actual capabilities */
+    {
+        BYTE ntbuf[512]; ULONG ntrl = 0;
+        NTSTATUS qst = pNtQIT(ac, 30 /* TokenCapabilities */, ntbuf, sizeof ntbuf, &ntrl);
+        CHECK(qst == 0 && ((TOKEN_GROUPS *)ntbuf)->GroupCount == 1 &&
+              EqualSid(((TOKEN_GROUPS *)ntbuf)->Groups[0].Sid, cap), "NtQueryInformationToken(30) st=%#lx cnt=%lu",
+              (unsigned long)qst, qst == 0 ? ((TOKEN_GROUPS *)ntbuf)->GroupCount : 0u);
+    }
+
+    /* Review #3 regression: too-small non-NULL buffer for classes 30 & 31 must NOT be clobbered */
+    {
+        BYTE guard31[sizeof(void *)];
+        BYTE guard30[sizeof(void *) + 8];
+        memset(guard31, 0xA5, sizeof guard31);
+        memset(guard30, 0xA5, sizeof guard30);
+        DWORD rl = 0;
+        SetLastError(0);
+        CHECK(!GetTokenInformation(ac, TokenAppContainerSid, guard31, sizeof guard31, &rl) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && rl > sizeof guard31, "small buf class 31");
+        int clobber31 = 0;
+        for (size_t i = 0; i < sizeof guard31; i++) if (guard31[i] != 0xA5) clobber31 = 1;
+        CHECK(!clobber31, "class 31 clobbered too-small buffer");
+
+        rl = 0; SetLastError(0);
+        CHECK(!GetTokenInformation(ac, TokenCapabilities, guard30, sizeof guard30, &rl) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && rl > sizeof guard30, "small buf class 30");
+        int clobber30 = 0;
+        for (size_t i = 0; i < sizeof guard30; i++) if (guard30[i] != 0xA5) clobber30 = 1;
+        CHECK(!clobber30, "class 30 clobbered too-small buffer");
+    }
+
     /* Child started with CreateAppContainerToken inherits full AppContainer identity & restrictions */
     CHECK(run_child_as(ac, "ac_child") == 0, "ac_child failed");
 
     /* 3. DELR3-3 + RUN30 KZ #3-6: AccessCheck & real objects with AppContainer token (no Low label!) */
     CHECK(DuplicateTokenEx(ac, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp), "dup ac imp");
+
+    /* Review #5 regression: CheckTokenCapability & CheckTokenMembershipEx(CTMF_INCLUDE_APPCONTAINER) */
+    {
+        BOOL has = FALSE;
+        CHECK(pCheckCap(imp, cap, &has) && has == TRUE, "CheckTokenCapability(imp, held)=%d err=%lu", has, GetLastError());
+        has = TRUE;
+        CHECK(pCheckCap(imp, cap2, &has) && has == FALSE, "CheckTokenCapability(imp, unheld)=%d err=%lu", has, GetLastError());
+        has = FALSE;
+        CHECK(pCheckMemEx(imp, cap, 1 /* CTMF_INCLUDE_APPCONTAINER */, &has) && has == TRUE, "CheckTokenMembershipEx(CTMF_INCLUDE_APPCONTAINER, held)=%d", has);
+        has = TRUE;
+        CHECK(pCheckMemEx(imp, cap, 0, &has) && has == FALSE, "CheckTokenMembershipEx(0, held)=%d", has);
+        has = FALSE;
+        CHECK(pCheckMemEx(imp, pkg, 1 /* CTMF_INCLUDE_APPCONTAINER */, &has) && has == TRUE, "CheckTokenMembershipEx(CTMF_INCLUDE_APPCONTAINER, pkg)=%d", has);
+    }
+
+    /* Review #4 regression: unlabeled Job object (GenericAll=0x1F003F) denies write bits to AppContainer (RUN30 KZ #6) */
+    {
+        static const GENERIC_MAPPING job_map = { 0x00020004, 0x0002000B, 0x00120000, 0x001F003F };
+        PSECURITY_DESCRIPTOR jsd = NULL;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                  L"O:WDG:WDD:P(A;;0x1f003f;;;WD)(A;;0x1f003f;;;S-1-15-2-1440-1-2-3-4-5-6)", SDDL_REVISION_1, &jsd, NULL), "job sd");
+        PRIVILEGE_SET ps; DWORD pslen = sizeof ps, granted = 0; BOOL ok = TRUE;
+        CHECK(AccessCheck(jsd, imp, 0x0002u /* JOB_OBJECT_SET_ATTRIBUTES */, (PGENERIC_MAPPING)&job_map, &ps, &pslen, &granted, &ok) && !ok,
+              "unlabeled Job SET_ATTRIBUTES must be denied");
+        ok = TRUE; pslen = sizeof ps;
+        CHECK(AccessCheck(jsd, imp, 0x0001u /* JOB_OBJECT_ASSIGN_PROCESS */, (PGENERIC_MAPPING)&job_map, &ps, &pslen, &granted, &ok) && !ok,
+              "unlabeled Job ASSIGN_PROCESS must be denied");
+        ok = FALSE; pslen = sizeof ps;
+        CHECK(AccessCheck(jsd, imp, 0x0004u /* JOB_OBJECT_QUERY */, (PGENERIC_MAPPING)&job_map, &ps, &pslen, &granted, &ok) && ok,
+              "unlabeled Job QUERY must be allowed");
+        ok = FALSE; pslen = sizeof ps; granted = 0;
+        CHECK(AccessCheck(jsd, imp, MAXIMUM_ALLOWED, (PGENERIC_MAPPING)&job_map, &ps, &pslen, &granted, &ok) &&
+              ok && (granted & 0x000Bu) == 0 && (granted & 0x00120004u) == 0x00120004u,
+              "unlabeled Job MAXIMUM_ALLOWED granted=%#lx", granted);
+        LocalFree(jsd);
+    }
     static const GENERIC_MAPPING ev_map = { 0x00020001, 0x00020002, 0x00120000, 0x001F0003 };
     CHECK(!check_sd_access(imp, L"O:WDG:WDD:P(A;;0x1f0003;;;WD)", EVENT_ALL_ACCESS, &ev_map), "Everyone-only must be denied");
     CHECK(check_sd_access(imp, L"O:WDG:WDD:P(A;;0x1f0003;;;WD)(A;;0x1f0003;;;S-1-15-2-1440-1-2-3-4-5-6)", EVENT_ALL_ACCESS, &ev_map), "Everyone+pkg must be allowed without Low label");
@@ -429,7 +532,7 @@ static void test_lowbox(void)
     if (e2) CloseHandle(e2);
     LocalFree(sd_ok); LocalFree(sd_no); LocalFree(sd_k_ok); LocalFree(sd_k_no);
     CloseHandle(imp); CloseHandle(ac); CloseHandle(lb); CloseHandle(tok);
-    LocalFree(pkg); LocalFree(pkg2); LocalFree(cap);
+    LocalFree(pkg); LocalFree(pkg2); LocalFree(cap); LocalFree(cap2);
 }
 
 int main(int argc, char **argv)

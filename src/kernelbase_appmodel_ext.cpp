@@ -24,7 +24,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <deque>
 #include <limits.h>
 #include <mutex>
 #include <stdint.h>

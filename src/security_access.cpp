@@ -296,6 +296,7 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
      * do not block writing (and absent label allows writes on non-process/thread/job/token objects); High still blocks. */
     if (snap.appcontainer && level < 8192u && label <= 8192u) {
         const bool no_ac_med = !has_label && (map->GenericAll == 0x001FFFFFu ||
+                                              map->GenericAll == 0x001F003Fu ||
                                               map->GenericAll == 0x001F001Fu ||
                                               map->GenericAll == 0x000F01FFu);
         if (!no_ac_med) level = 8192u;
@@ -696,12 +697,13 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
+    const bool was_plain = !n->filtered || n->lua;
     if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
     for (const sid_buf &b : res_sids) if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!token_restrict(n, flags, res_sids)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const bool other_res = (flags & (1u | 8u)) || ndis || ndel || nres;
     if (other_res) n->lua = false;
-    if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res);
+    if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res && was_plain);
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
     for (const sid_buf &b : dis_sids) {
         if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

@@ -12040,5 +12040,7 @@ src/security.cpp                     ^test_tokens_lua_1440\b
 src/security_access.cpp              ^test_tokens_lua_1440\b
 src/security_internal.h              ^test_tokens_lua_1440\b
 src/kernelbase_appmodel_ext.cpp      ^test_tokens_lua_1440\b
+src/kernelbase_win10_sec.cpp         ^test_tokens_lua_1440\b
+src/proton_ntdll.cpp                 ^test_tokens_lua_1440\b
 src/misc.cpp                         ^test_tokens_lua_1440\b
 tests/test_tokens_lua_1440.c         ^test_tokens_lua_1440\b

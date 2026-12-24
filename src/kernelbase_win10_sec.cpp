@@ -924,12 +924,13 @@ static WINAPI BOOL tt_CheckTokenCapability(HANDLE TokenHandle, void *CapabilityS
         return FALSE;
     }
 
+    typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
+    static void *s_gti = nullptr;
+    auto pGTI = (gti_t)tt_cached_builtin(&s_gti, "advapi32", "GetTokenInformation");
+    if (!pGTI) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    DWORD rlen = 0;
     if (TokenHandle) {
-        typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
-        static void *s_gti = nullptr;
-        auto pGTI = (gti_t)tt_cached_builtin(&s_gti, "advapi32", "GetTokenInformation");
-        if (!pGTI) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-        DWORD ttype = 0, rlen = 0;
+        DWORD ttype = 0;
         if (!pGTI(TokenHandle, 8u /* TokenType */, &ttype, sizeof ttype, &rlen)) {
             /* Preserves ERROR_INVALID_HANDLE / ERROR_ACCESS_DENIED */
             return FALSE;
@@ -938,19 +939,20 @@ static WINAPI BOOL tt_CheckTokenCapability(HANDLE TokenHandle, void *CapabilityS
             tt_set_last_error(ERROR_NO_IMPERSONATION_TOKEN_KB1);
             return FALSE;
         }
-        DWORD is_ac = 0;
-        bool ac_ok = false;
-        {
-            SaveLastError guard;
-            ac_ok = pGTI(TokenHandle, 29u /* TokenIsAppContainer */, &is_ac, sizeof is_ac, &rlen) != 0;
-        }
-        if (ac_ok && is_ac) {
-            typedef BOOL (WINAPI *ctme_t)(HANDLE, const void *, DWORD, BOOL *);
-            static void *s_ctme = nullptr;
-            auto pCTME = (ctme_t)tt_cached_builtin(&s_ctme, "kernelbase", "CheckTokenMembershipEx");
-            if (!pCTME) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-            return pCTME(TokenHandle, sid_bytes.data(), 1u /* CTMF_INCLUDE_APPCONTAINER */, HasCapability);
-        }
+    }
+    DWORD is_ac = 0;
+    bool ac_ok = false;
+    {
+        SaveLastError guard;
+        HANDLE eff_tok = TokenHandle ? TokenHandle : (HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */;
+        ac_ok = pGTI(eff_tok, 29u /* TokenIsAppContainer */, &is_ac, sizeof is_ac, &rlen) != 0;
+    }
+    if (ac_ok && is_ac) {
+        typedef BOOL (WINAPI *ctme_t)(HANDLE, const void *, DWORD, BOOL *);
+        static void *s_ctme = nullptr;
+        auto pCTME = (ctme_t)tt_cached_builtin(&s_ctme, "kernelbase", "CheckTokenMembershipEx");
+        if (!pCTME) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        return pCTME(TokenHandle, sid_bytes.data(), 1u /* CTMF_INCLUDE_APPCONTAINER */, HasCapability);
     }
     /* Non-AppContainer desktop tokens hold all capabilities on Windows. */
     *HasCapability = TRUE;
