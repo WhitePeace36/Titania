@@ -162,7 +162,7 @@ bool english_ok(DWORD lang)
 {
     WORD primary = (WORD)lang & 0x3FF;
     return primary == 0 /* LANG_NEUTRAL / USER_DEFAULT / SYSTEM_DEFAULT */ || primary == 9 /* LANG_ENGLISH */ ||
-           primary == (tt_nls_lcid(tt_nls_ui()) & 0x3FF);
+           (WORD)lang == (WORD)tt_nls_lcid(tt_nls_ui());   /* (not its sister languages: recorded, 0809 on en-US is 15100) */
 }
 
 template <typename F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }

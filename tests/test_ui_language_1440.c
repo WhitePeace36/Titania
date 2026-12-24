@@ -234,6 +234,11 @@ static void check_pc(const char *pc)
     }
     SetLastError(0);
     CHECK(!FormatMessageA(flags, NULL, ERROR_ACCESS_DENIED, 0x0435, s, sizeof s, NULL) && GetLastError() == ERROR_MUI_FILE_NOT_FOUND, "PC %s: Zulu: error %lu", pc, GetLastError());
+    if (ui == 0x0407) {   /* not in a sister language of the display language (NLR-1) */
+        SetLastError(0);
+        DWORD n = FormatMessageA(flags, NULL, ERROR_ACCESS_DENIED, 0x0807, s, sizeof s, NULL);
+        CHECK(!n && GetLastError() == ERROR_MUI_FILE_NOT_FOUND, "PC %s: Swiss German: %lu, error %lu", pc, n, GetLastError());
+    }
 }
 static void check_nt(void)   /* ntdll names the same UI languages as kernel32 */
 {
