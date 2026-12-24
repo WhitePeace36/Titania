@@ -104,8 +104,8 @@ struct Pad {
     uint16_t vendor = 0, product = 0, version = 0;
     struct { int min = 0, max = 0; bool present = false; } abs[ABS_CNT];
     std::bitset<KEY_CNT> keys;
-    bool ff = false, spec_layout = false, analog_lt = false, analog_rt = false;
-    bool right_z = false, gas_brake = false;     /* find_axes */
+    bool ff = false, spec_layout = false, seq_buttons = false, analog_lt = false, analog_rt = false;
+    bool right_z = false, gas_brake = false, trig_rx_ry = false;   /* find_axes */
     int ff_id = -1;
     int ff_pins = 0;                 /* tt_joy_ff_* calls using fd outside xi.lock; closed: freed by the last one */
     bool closed = false, ff_gain_low = false;   /* ff_gain_low: FF_GAIN set below 0xFFFF */
@@ -226,6 +226,31 @@ BYTE trigger(const Pad &p, int code, int v)
 
 WORD key_bit(const Pad &p, int code)
 {
+    if (p.seq_buttons) {
+        /* generic HID pads with contiguous buttons (no BTN_THUMBR, with BTN_C and BTN_Z):
+         * 1..4 face, 5..6 shoulders, 7..8 L2/R2 (or Back/Start if <10 buttons), 9..10 Back/Start, 11..13 L3/R3/Guide */
+        bool has_trig_btns = p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2);
+        switch (code) {
+        case BTN_SOUTH: return BTN_A_;
+        case BTN_EAST: return BTN_B_;
+        case BTN_C: return BTN_X_;
+        case BTN_NORTH: return BTN_Y_;
+        case BTN_WEST: return LEFT_SHOULDER;
+        case BTN_Z: return RIGHT_SHOULDER;
+        case BTN_TL: return has_trig_btns ? 0 : BACK;
+        case BTN_TR: return has_trig_btns ? 0 : START;
+        case BTN_TL2: return BACK;
+        case BTN_TR2: return START;
+        case BTN_SELECT: return LEFT_THUMB;
+        case BTN_START: return RIGHT_THUMB;
+        case BTN_MODE: return GUIDE;
+        case BTN_DPAD_UP: return DPAD_UP;
+        case BTN_DPAD_DOWN: return DPAD_DOWN;
+        case BTN_DPAD_LEFT: return DPAD_LEFT;
+        case BTN_DPAD_RIGHT: return DPAD_RIGHT;
+        }
+        return 0;
+    }
     switch (code) {
     case BTN_SOUTH: return BTN_A_;
     case BTN_EAST: return BTN_B_;
@@ -246,17 +271,115 @@ WORD key_bit(const Pad &p, int code)
     return 0;
 }
 
+/* DS4 / DualSense generic HID report descriptors declare Generic Desktop Z/Rz (right stick) before Rx/Ry (triggers). */
+bool hid_desc_z_rz_before_rx_ry(const uint8_t *d, size_t n)
+{
+    uint32_t page = 0, rcount = 0;
+    struct { uint32_t page, rcount; } stk[8] = {};
+    int sp = 0, ord = 0;
+    int pos_z = -1, pos_rx = -1, pos_ry = -1, pos_rz = -1;
+    std::vector<uint32_t> usages;
+    uint32_t umin = 0, umax = 0;
+    bool has_min = false, has_max = false;
+    auto record = [&](uint32_t full) {
+        if ((full >> 16) == 0x01) {
+            uint32_t u = full & 0xFFFF;
+            if (u == 0x32 && pos_z < 0) pos_z = ord;
+            else if (u == 0x33 && pos_rx < 0) pos_rx = ord;
+            else if (u == 0x34 && pos_ry < 0) pos_ry = ord;
+            else if (u == 0x35 && pos_rz < 0) pos_rz = ord;
+        }
+        ord++;
+    };
+    for (size_t i = 0; i < n;) {
+        uint8_t b = d[i++];
+        if (b == 0xFE) {
+            if (i >= n) break;
+            size_t len = d[i];
+            if (i + 2 + len > n) break;
+            i += 2 + len;
+            continue;
+        }
+        unsigned sz = b & 3;
+        if (sz == 3) sz = 4;
+        if (i + sz > n) break;
+        uint32_t val = 0;
+        for (unsigned k = 0; k < sz; k++) val |= (uint32_t)d[i + k] << (8 * k);
+        i += sz;
+        unsigned type = (b >> 2) & 3, tag = (b >> 4) & 15;
+        if (type == 1) {
+            if (tag == 0) page = val;
+            else if (tag == 9) rcount = val;
+            else if (tag == 10) { if (sp < 8) stk[sp++] = { page, rcount }; }
+            else if (tag == 11) { if (sp > 0) { --sp; page = stk[sp].page; rcount = stk[sp].rcount; } }
+        } else if (type == 2) {
+            uint32_t full = sz == 4 ? val : ((page << 16) | (val & 0xFFFF));
+            if (tag == 0) { if (usages.size() < 256) usages.push_back(full); }
+            else if (tag == 1) { umin = full; has_min = true; }
+            else if (tag == 2) { umax = full; has_max = true; }
+        } else if (type == 0) {
+            if (tag == 8 && (val & 2) && !(val & 1)) {   /* Input (Data, Variable) */
+                uint32_t cnt = std::min<uint32_t>(rcount, 256);
+                if (has_min && has_max && umax >= umin) {
+                    for (uint32_t k = 0; k < cnt; k++) record(umin + k <= umax ? umin + k : umax);
+                } else if (!usages.empty()) {
+                    for (uint32_t k = 0; k < cnt; k++) record(k < usages.size() ? usages[k] : usages.back());
+                }
+            }
+            usages.clear(); has_min = has_max = false;
+        }
+    }
+    return pos_z >= 0 && pos_rz >= 0 && pos_rx >= 0 && pos_ry >= 0 &&
+           pos_z < pos_rx && pos_z < pos_ry && pos_rz < pos_rx && pos_rz < pos_ry;
+}
+
+bool hid_generic_ds_axes(const Pad &p)
+{
+    if (p.syspath.empty()) return false;
+    std::string dir = p.syspath;
+    int fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        char real[PATH_MAX];
+        if (!realpath((p.syspath + "/device").c_str(), real)) return false;
+        dir = real;
+        fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+    }
+    char drv[PATH_MAX];
+    ssize_t dl = readlink((dir + "/driver").c_str(), drv, sizeof drv - 1);
+    if (dl > 0) {
+        drv[dl] = 0;
+        const char *base = strrchr(drv, '/');
+        if (strcmp(base ? base + 1 : drv, "hid-generic")) { close(fd); return false; }
+    }
+    uint8_t buf[4096];
+    size_t n = 0;
+    while (n < sizeof buf) {
+        ssize_t r;
+        do { r = read(fd, buf + n, sizeof buf - n); } while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    close(fd);
+    return hid_desc_z_rz_before_rx_ry(buf, n);
+}
+
 /* Which axes are the right stick and the triggers. The kernel's gamepad specification has the stick on RX/RY and the
  * triggers on HAT2 (most drivers: Z/RZ). A HID pad without a driver of its own has the stick on Z/RZ and its triggers are
- * accelerator and brake (Android's layout, most Bluetooth pads) or only buttons (bug: both triggers were half pressed at
- * rest). Without a Y axis it is no pad with sticks: a wheel's Z/RZ and GAS/BRAKE are pedals. */
+ * accelerator and brake (Android's layout, most Bluetooth pads), Rx/Ry (DS4/DualSense on hid-generic), or only buttons.
+ * Without a Y axis it is no pad with sticks: a wheel's Z/RZ and GAS/BRAKE are pedals. */
 void find_axes(Pad &p)
 {
+    p.seq_buttons = p.keys.test(BTN_C) && p.keys.test(BTN_Z) && !p.keys.test(BTN_THUMBR);
     auto both = [&](int a, int b) { return p.abs[a].present && p.abs[b].present; };
     bool y = p.abs[ABS_Y].present, pedals = y && both(ABS_GAS, ABS_BRAKE);
-    p.right_z = y && both(ABS_Z, ABS_RZ) && !both(ABS_RX, ABS_RY) && (pedals || (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2)));
-    p.analog_lt = (p.abs[ABS_Z].present && !p.right_z) || p.abs[ABS_HAT2Y].present;
-    p.analog_rt = (p.abs[ABS_RZ].present && !p.right_z) || p.abs[ABS_HAT2X].present;
+    bool all6 = y && both(ABS_Z, ABS_RZ) && both(ABS_RX, ABS_RY);
+    p.trig_rx_ry = all6 && hid_generic_ds_axes(p);
+    p.right_z = p.trig_rx_ry ||
+                (y && both(ABS_Z, ABS_RZ) && !both(ABS_RX, ABS_RY) &&
+                 (pedals || p.seq_buttons || (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2))));
+    p.analog_lt = p.trig_rx_ry || (p.abs[ABS_Z].present && !p.right_z) || p.abs[ABS_HAT2Y].present;
+    p.analog_rt = p.trig_rx_ry || (p.abs[ABS_RZ].present && !p.right_z) || p.abs[ABS_HAT2X].present;
     p.gas_brake = pedals && !p.analog_lt && !p.analog_rt;
     if (p.gas_brake) p.analog_lt = p.analog_rt = true;
 }
@@ -268,8 +391,15 @@ void apply(Pad &p, int type, int code, int v)
     else return;
     if (p.id) notify(p, type, code, v);
     if (type == EV_KEY) {
-        if (code == BTN_TL2 && !p.analog_lt) { p.pend.bLeftTrigger = v ? 255 : 0; return; }
-        if (code == BTN_TR2 && !p.analog_rt) { p.pend.bRightTrigger = v ? 255 : 0; return; }
+        if (p.seq_buttons) {
+            if (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2)) {
+                if (code == BTN_TL) { if (!p.analog_lt) p.pend.bLeftTrigger = v ? 255 : 0; return; }
+                if (code == BTN_TR) { if (!p.analog_rt) p.pend.bRightTrigger = v ? 255 : 0; return; }
+            }
+        } else {
+            if (code == BTN_TL2 && !p.analog_lt) { p.pend.bLeftTrigger = v ? 255 : 0; return; }
+            if (code == BTN_TR2 && !p.analog_rt) { p.pend.bRightTrigger = v ? 255 : 0; return; }
+        }
         WORD b = key_bit(p, code);
         if (b == GUIDE) p.guide_pend = v;
         else if (b) p.pend_btn = v ? (p.pend_btn | b) : (p.pend_btn & ~b);
@@ -277,12 +407,18 @@ void apply(Pad &p, int type, int code, int v)
         switch (code) {
         case ABS_X: p.pend.sThumbLX = stick(p, code, v, false); break;
         case ABS_Y: p.pend.sThumbLY = stick(p, code, v, true); break;
-        case ABS_RX: p.pend.sThumbRX = stick(p, code, v, false); break;
-        case ABS_RY: p.pend.sThumbRY = stick(p, code, v, true); break;
+        case ABS_RX:
+            if (p.trig_rx_ry) p.pend.bLeftTrigger = trigger(p, code, v);
+            else p.pend.sThumbRX = stick(p, code, v, false);
+            break;
+        case ABS_RY:
+            if (p.trig_rx_ry) p.pend.bRightTrigger = trigger(p, code, v);
+            else p.pend.sThumbRY = stick(p, code, v, true);
+            break;
         case ABS_Z: if (p.right_z) { p.pend.sThumbRX = stick(p, code, v, false); break; } [[fallthrough]];
-        case ABS_HAT2Y: if (p.analog_lt) p.pend.bLeftTrigger = trigger(p, code, v); break;
+        case ABS_HAT2Y: if (p.analog_lt && !p.trig_rx_ry) p.pend.bLeftTrigger = trigger(p, code, v); break;
         case ABS_RZ: if (p.right_z) { p.pend.sThumbRY = stick(p, code, v, true); break; } [[fallthrough]];
-        case ABS_HAT2X: if (p.analog_rt) p.pend.bRightTrigger = trigger(p, code, v); break;
+        case ABS_HAT2X: if (p.analog_rt && !p.trig_rx_ry) p.pend.bRightTrigger = trigger(p, code, v); break;
         case ABS_BRAKE: if (p.gas_brake) p.pend.bLeftTrigger = trigger(p, code, v); break;
         case ABS_GAS: if (p.gas_brake) p.pend.bRightTrigger = trigger(p, code, v); break;
         case ABS_HAT0X: p.hat_x = v < 0 ? -1 : v > 0; break;
@@ -549,7 +685,9 @@ bool probe_evdev(Pad &p)
     uint8_t keyb[KEY_CNT / 8 + 1] = {}, absb[ABS_CNT / 8 + 1] = {}, ffb[FF_CNT / 8 + 1] = {};
     if (evdev_ioctl(p.fd, EVIOCGBIT(EV_KEY, sizeof keyb), keyb) < 0) return false;
     evdev_ioctl(p.fd, EVIOCGBIT(EV_ABS, sizeof absb), absb);
-    if (!(TEST_BIT(keyb, BTN_SOUTH) || TEST_BIT(keyb, BTN_JOYSTICK)) || !TEST_BIT(absb, ABS_X)) return false;
+    bool south = TEST_BIT(keyb, BTN_SOUTH);
+    bool has_ctrl = TEST_BIT(absb, ABS_X) || (south && (TEST_BIT(absb, ABS_RX) || TEST_BIT(absb, ABS_HAT0X) || TEST_BIT(keyb, BTN_DPAD_UP)));
+    if (!(south || TEST_BIT(keyb, BTN_JOYSTICK)) || !has_ctrl) return false;
     for (int k = 0; k < KEY_CNT; k++) if (TEST_BIT(keyb, k)) p.keys.set(k);
     for (int a = 0; a < ABS_CNT; a++) {
         struct input_absinfo ai;
@@ -636,19 +774,33 @@ bool probe_synthetic(Pad &p)
 }
 
 std::string sysfs(const std::string &p);
-/* a capability bit (key, abs) of an input device as sysfs lists it: hexadecimal words of this process' long, the highest first;
- * true if there is nothing to read */
-bool may_have(const std::string &dev, const char *what, unsigned bit, unsigned or_bit)
+/* capability bits (key, abs) of an input device as sysfs lists them: hexadecimal words of this process' long, highest first */
+bool read_caps(const std::string &dev, const char *what, unsigned long *w, unsigned maxw, unsigned *n)
 {
+    *n = 0;
     FILE *f = fopen(sysfs("/sys/" + dev + "/device/capabilities/" + what).c_str(), "re");
-    if (!f) return true;
-    unsigned long w[KEY_CNT / LONG_BIT] = {};
-    unsigned n = 0;
-    while (n < KEY_CNT / LONG_BIT && fscanf(f, "%lx", &w[n]) == 1) n++;
+    if (!f) return false;
+    while (*n < maxw && fscanf(f, "%lx", &w[*n]) == 1) (*n)++;
     fclose(f);
-    auto has = [&](unsigned b) { return b / LONG_BIT < n && (w[n - 1 - b / LONG_BIT] >> (b % LONG_BIT) & 1); };
-    return !n || has(bit) || has(or_bit);
+    return *n > 0;
 }
+bool cap_bit(const unsigned long *w, unsigned n, unsigned b)
+{
+    return b / LONG_BIT < n && ((w[n - 1 - b / LONG_BIT] >> (b % LONG_BIT)) & 1);
+}
+bool may_be_controller(const std::string &dev)
+{
+    unsigned long kw[KEY_CNT / LONG_BIT] = {}, aw[ABS_CNT / LONG_BIT + 1] = {};
+    unsigned kn = 0, an = 0;
+    bool has_k = read_caps(dev, "key", kw, KEY_CNT / LONG_BIT, &kn);
+    bool south = !has_k || cap_bit(kw, kn, BTN_SOUTH);
+    bool joy = !has_k || cap_bit(kw, kn, BTN_JOYSTICK);
+    if (!south && !joy) return false;
+    bool has_a = read_caps(dev, "abs", aw, ABS_CNT / LONG_BIT + 1, &an);
+    if (!has_a || cap_bit(aw, an, ABS_X)) return true;
+    return south && (cap_bit(aw, an, ABS_RX) || cap_bit(aw, an, ABS_HAT0X) || !has_k || cap_bit(kw, kn, BTN_DPAD_UP));
+}
+
 void open_device(const std::string &path)
 {
     for (Pad *q : xi.pads) if (q->path == path) return;
@@ -664,7 +816,7 @@ void open_device(const std::string &path)
         /* by device number: a link or a container may give the node the name of another device */
         std::string dev = p->synthetic ? "class/input/" + path.substr(path.rfind('/') + 1)
                         : "dev/char/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
-        if (access(path.c_str(), R_OK) || !may_have(dev, "key", BTN_SOUTH, BTN_JOYSTICK) || !may_have(dev, "abs", ABS_X, ABS_X)) { delete p; return; }
+        if (access(path.c_str(), R_OK) || !may_be_controller(dev)) { delete p; return; }
     }
     if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
         p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -1548,7 +1700,10 @@ int tt_joy_ff_set(uint32_t id, int code, int value)
 
 bool tt_joy_is_gamepad(const tt_joy_info *j)
 {
-    return tt_joy_bit(j->keys, BTN_SOUTH) && j->abs[ABS_X].present && j->abs[ABS_Y].present;
+    return tt_joy_bit(j->keys, BTN_SOUTH) &&
+           ((j->abs[ABS_X].present && j->abs[ABS_Y].present) ||
+            (j->abs[ABS_RX].present && j->abs[ABS_RY].present) ||
+            j->abs[ABS_HAT0X].present || tt_joy_bit(j->keys, BTN_DPAD_UP));
 }
 bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
 {
