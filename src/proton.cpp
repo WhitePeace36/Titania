@@ -57,6 +57,7 @@
 #include "titania.h"
 #include "amd_gpu.h"
 #include "util/flock_ns.h"
+#include "util/stale_temp.h"
 #include <algorithm>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -480,6 +481,13 @@ static bool write_manifest(const std::string &path, const std::vector<StageRec> 
     if (fclose(f) || !ok || rename(tmp, path.c_str())) { unlink(tmp); return false; }
     return true;
 }
+/* the end of a round that changed something, under the StageLock */
+static void stage_done(int dirfd, const std::string &mp, const std::vector<StageRec> &recs)
+{
+    tt_stale_temps_remove(dirfd, ".titania-stage.");
+    write_manifest(mp, recs);
+}
+
 /* the file we wrote, by what a copy of the prefix keeps: size and time, whole seconds in some archives. Not the inode (bug: in a
  * copied, moved or restored prefix all staged DLLs counted as the user's and stayed at their version for ever) */
 static bool rec_matches_dst(const StageRec &r, const struct stat &st)
@@ -605,7 +613,7 @@ bool tt_stage_file_at(int dirfd, const char *dst_name, const char *src, const ch
     std::vector<StageRec> recs = read_manifest(mp);
     bool dirty = false;
     bool ok = stage_reconcile_one(dirfd, NULL, mp, recs, dirty, dst_name, src, false, is_legacy_link, NULL, NULL, NULL);
-    if (dirty) write_manifest(mp, recs);
+    if (dirty) stage_done(dirfd, mp, recs);
     return ok;
 }
 
@@ -718,7 +726,7 @@ static bool proton_stage_one(const char *fname, const char *src, char *out, size
     bool dirty = false;
     std::string actual;
     bool ok = stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, fname, src, src != NULL, NULL, NULL, &actual, user_owned);
-    if (dirty) write_manifest(mp, recs);
+    if (dirty) stage_done(dirfd, mp, recs);
     close(dirfd);
     if (out && n && (ok || (user_owned && *user_owned)))
         snprintf(out, n, "%s/%s", sys.c_str(), actual.c_str());
@@ -784,7 +792,7 @@ static void proton_stage_sync(void)
         stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, nm.c_str(), r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
     }
 
-    if (dirty) write_manifest(mp, recs);
+    if (dirty) stage_done(dirfd, mp, recs);
     close(dirfd);
 }
 
@@ -913,7 +921,7 @@ static void nvngx_stage(const std::string &sys, const std::string &drv)
         stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, name, want.empty() ? NULL : want.c_str(),
                             false, is_nvngx_legacy_link, &had, NULL, NULL);
     }
-    if (dirty) write_manifest(mp, recs);
+    if (dirty) stage_done(dirfd, mp, recs);
     close(dirfd);
     if (!had.empty()) unlink(legacy_rec.c_str());
 }

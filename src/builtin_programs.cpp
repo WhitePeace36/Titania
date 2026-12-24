@@ -29,6 +29,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/pe_view.h"
+#include "util/stale_temp.h"
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -977,6 +978,19 @@ bool write_stub(const char *path, bool pe64, const char *name, bool dll)
     return write_file(path, stub_pe(pe64, f.c_str(), dll), f.c_str(), dll);
 }
 
+/* what a killed start left in the folders these files are in (under PrefixInstallLock, before the first is written) */
+void remove_stale_temps(const char *prefix)
+{
+    for (const char *rel : { "drive_c/windows", "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/system32/wbem", "drive_c/windows/SysWOW64/wbem",
+                             "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
+        char dir[4096];
+        int fd = *tt_prefix_path(dir, sizeof dir, prefix, rel) ? open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+        if (fd < 0) continue;
+        tt_stale_temps_remove(fd, ".tt-");
+        close(fd);
+    }
+}
+
 bool stamp_matches(const char *stamp, const char *key)
 {
     if (!key[0]) return false;
@@ -1032,6 +1046,7 @@ void tt_builtin_programs_install(const char *prefix)
     if (stamp_matches(stamp, key)) return;
     PrefixInstallLock lk(prefix);
     if (stamp_matches(stamp, key)) return;
+    remove_stale_temps(prefix);
     bool all = true;
     char win[4096], sys64[4096], sys32[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
     tt_prefix_path(win, sizeof win, prefix, "drive_c/windows");
@@ -1191,6 +1206,7 @@ void tt_builtin_images_install(const char *prefix)
     if (stamp_matches(stamp, key)) return;
     PrefixInstallLock lk(prefix);
     if (stamp_matches(stamp, key)) return;
+    remove_stale_temps(prefix);
     bool all = true;
     std::vector<uint8_t> img;
     char sys[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
