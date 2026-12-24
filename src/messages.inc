@@ -296,7 +296,7 @@ static const tt_message system_messages[] = {
     { 0x0000045A, "A dynamic link library (DLL) initialization routine failed.\r\n" },
     { 0x0000045B, "Shutdown in progress.\r\n" },
     { 0x0000045C, "No shutdown in progress.\r\n" },
-    { 0x0000045D, "I/O device error.\r\n" },
+    { 0x0000045D, "The request could not be performed because of an I/O device error.\r\n" },
     { 0x0000045E, "No serial devices found.\r\n" },
     { 0x0000045F, "Shared IRQ busy.\r\n" },
     { 0x00000460, "Serial I/O completed.\r\n" },

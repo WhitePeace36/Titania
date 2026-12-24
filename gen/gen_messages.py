@@ -115,6 +115,7 @@ WINDOWS = {
     1060: "The specified service does not exist as an installed service.",
     1062: "The service has not been started.",
     1114: "A dynamic link library (DLL) initialization routine failed.",
+    1117: "The request could not be performed because of an I/O device error.",
     1155: "No application is associated with the specified file for this operation.",
     1168: "Element not found.",
     1223: "The operation was canceled by the user.",
