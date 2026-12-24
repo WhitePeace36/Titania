@@ -17,10 +17,13 @@
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
+#include "util/proxy_list.h"
 #include "util/rwlock.h"
 #include "util/url_pct.h"
+#include "util/wipe.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -263,16 +266,6 @@ LastRespState get_last_resp()
 struct inet;
 void unref(inet *h);
 int ftp_close_data_unlocked(inet *file_h, bool forced_abort);
-inline void scrub_string(std::string &s)
-{
-    if (!s.empty()) explicit_bzero(s.data(), s.size());
-    s.clear();
-}
-struct StrScrubber {
-    std::string &s;
-    explicit StrScrubber(std::string &str) : s(str) {}
-    ~StrScrubber() { scrub_string(s); }
-};
 constexpr size_t MAX_TABLE_ENTRIES = 16384;
 inline bool has_crlf(const std::string &s)
 {
@@ -293,12 +286,14 @@ struct inet {
     long connect_ms = 60000, recv_ms = 0, send_ms = 0, data_send_ms = 0, data_recv_ms = 0;   /* INTERNET_OPTION_*_TIMEOUT */
     std::atomic<DWORD> sec_flags{0};
     DWORD error_mask = 0; bool decoding = false;
-    std::string agent, proxy, bypass; DWORD access = 0;            /* session */
+    std::string agent, proxy, bypass; DWORD access = 0;            /* session; the proxy may be changed later (mu) */
+    std::string open_proxy, open_bypass; DWORD open_access = 0;    /* session: as InternetOpen got them */
     DWORD per_conn_flags = 1 /* PROXY_TYPE_DIRECT */;
     DWORD autodiscovery_flags = 0, autoconfig_reload_mins = 0;
     std::string autoconfig_url, autoconfig_secondary_url, autoconfig_last_detect_url;
     struct { DWORD lo = 0, hi = 0; } autoconfig_last_detect_time;
-    std::string host, user, pass; WORD port = 0; DWORD service = 3; /* connect */
+    std::string host; WORD port = 0; DWORD service = 3;            /* connect */
+    std::string user, pass, proxy_user, proxy_pass;                /* connect, request (its own win); mu */
     std::string verb, url; bool secure = false;                     /* request */
     std::atomic<bool> send_ex_failed{false};
     std::atomic<bool> received{false};   /* request: HttpSendRequest / HttpEndRequest got the headers; cleared by the next send */
@@ -308,10 +303,10 @@ struct inet {
     std::atomic<int> busy{0};
     /* FTP / Gopher state */
     pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
-    int io_inflight = 0;
+    tt_io_threads io;   /* the threads inside a transfer: a close waits for them */
     bool io_closing = false;
     bool data_closing = false;
-    bool ftp_busy = false;
+    pid_t ftp_busy = 0;   /* the thread (also in io) that uses the control connection */
     int ftp_list_fd = -1;
     int ftp_ctrl = -1;
     int wake_fd = -1;
@@ -328,8 +323,18 @@ struct inet {
     std::vector<GopherFindItem> gopher_items;
     size_t find_pos = 0;
     std::atomic<int> req_locks{0};
+    /* mu held */
+    void io_leave()
+    {
+        io.leave(tt_current()->tid);
+        if (io.idle() && (io_closing || data_closing)) pthread_cond_broadcast(&io_cv);
+    }
     ~inet() {
-        scrub_string(pass);
+        if (req) {
+            tt_http_stop(req);
+            tt_wipe(req->pass); tt_wipe(req->proxy_pass);
+        }
+        tt_wipe(pass); tt_wipe(proxy_pass);
         if (data_fd >= 0) { close(data_fd); data_fd = -1; }
         if (ftp_ctrl >= 0) { close(ftp_ctrl); ftp_ctrl = -1; }
         if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
@@ -452,6 +457,24 @@ bool safe_u8(const WCHAR *w, std::string &out, size_t max_len = 8192)
     out = u8(w, (int)n);
     return true;
 }
+/* a user name or password for a tt_wipe'd string: as safe_a8 and safe_u8, and no copy stays behind */
+template <class C> bool safe_secret(const C *p, std::string &out)
+{
+    size_t n = 0;
+    if (p && !tt_safe_strnlen(p, sizeof(C), 1u << 20, &n)) return false;
+    char *u;
+    if constexpr (sizeof(C) == 1) {
+        if (!p || tt_au_same(p, tt_acp)) { out.assign(p ? p : "", n); return true; }
+        WCHAR *w = tt_a2w(p, (int)n, tt_acp);
+        u = w ? tt_w2u(w, -1) : nullptr;
+        if (w) explicit_bzero(w, tt_wcslen(w) * sizeof(WCHAR));
+        free(w);
+    } else u = p ? tt_w2u(p, (int)n) : nullptr;
+    out = u ? u : "";
+    if (u) explicit_bzero(u, strlen(u));
+    free(u);
+    return true;
+}
 /* UTF-8 as an A string */
 std::string ua8(const std::string &s) { tt::UA a(s.c_str()); return a.c_str(); }
 /* header blocks go on the wire as the caller's bytes (Windows sends A headers unconverted) */
@@ -516,6 +539,66 @@ void created(inet *h)
 }
 inet *session_of(inet *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
 
+struct PerConnFileTime_ { DWORD dwLowDateTime, dwHighDateTime; };
+struct PerConn_ {
+    DWORD flags = 1 /* PROXY_TYPE_DIRECT */;
+    DWORD autodiscovery_flags = 0, reload_mins = 0;
+    std::string proxy, bypass, autoconfig_url, secondary_url, last_detect_url;
+    PerConnFileTime_ last_detect_time = { 0, 0 };
+};
+/* the per-connection options of the process (a NULL handle) */
+struct GlobalPerConn_ : PerConn_ {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool set = false;   /* the program chose flags: they come before the host's proxy settings */
+    std::map<std::string, PerConn_> *named = nullptr;   /* those of a dial-up or VPN connection, by its name: only given back */
+};
+static GlobalPerConn_ g_per_conn;
+constexpr DWORD ACCESS_AS_OPENED = ~0u;   /* inet::access: what InternetOpen got */
+
+/* the proxy of a session for a transfer: r->proxy "": the host's settings, "-": none
+ * shortcut: the script of PROXY_TYPE_AUTO_PROXY_URL is only given back (WNET-1), such a session stays as it was opened */
+void pick_proxy(inet *s, tt_http_req *r, bool secure)
+{
+    std::string list, bypass;
+    pthread_mutex_lock(&s->mu);
+    DWORD acc = s->access;
+    if (acc == 3 /* PROXY */) { list = s->proxy; bypass = s->bypass; }
+    pthread_mutex_unlock(&s->mu);
+    if (acc == 3 && tt_proxy_pick(list, secure).empty()) acc = ACCESS_AS_OPENED;   /* nothing for this scheme */
+    if (acc == ACCESS_AS_OPENED) { acc = s->open_access; list = s->open_proxy; bypass = s->open_bypass; }
+    if (acc != 1 && acc != 3 && __atomic_load_n(&g_per_conn.set, __ATOMIC_ACQUIRE)) {   /* PRECONFIG */
+        tt::ScopedLock l(g_per_conn.mu);
+        if ((g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) && !tt_proxy_pick(g_per_conn.proxy, secure).empty()) { acc = 3; list = g_per_conn.proxy; bypass = g_per_conn.bypass; }
+        else if (g_per_conn.flags == 1 /* PROXY_TYPE_DIRECT */) acc = 1;
+    }
+    r->noproxy.clear();
+    if (acc != 3) { r->proxy = acc == 1 /* DIRECT */ ? "-" : ""; return; }
+    r->proxy = tt_proxy_pick(list, secure);
+    if (r->proxy.empty()) r->proxy = list;   /* only another scheme: fails in libcurl. Going out directly would pass the proxy by */
+    /* libcurl knows neither <local> nor "*" inside a name: this host is decided here. It asks the list again for a redirect */
+    for (char &c : bypass) if (c == ';' || c == ' ') c = ',';
+    size_t a = r->url.find("://"), e;
+    a = a == std::string::npos ? 0 : a + 3;
+    if (a < r->url.size() && r->url[a] == '[') e = r->url.find(']', ++a);
+    else e = r->url.find_first_of(":/?#", a);
+    std::string host = r->url.substr(a, e == std::string::npos ? e : e - a);
+    r->noproxy = bypass;
+    if (bypass == "*") return;   /* (libcurl takes it only as the whole list) */
+    if (!strcasestr(bypass.c_str(), "<-loopback>")) r->noproxy += ",localhost,loopback,127.0.0.1,::1";
+    if (tt_proxy_bypassed(host, bypass, true)) r->noproxy += "," + host;
+}
+/* name and password for server and proxy: the request's own, else the connection's */
+void pick_credentials(inet *h, tt_http_req *r)
+{
+    static constexpr struct { std::string inet::*from; std::string tt_http_req::*to; } f[] = {
+        { &inet::user, &tt_http_req::user }, { &inet::pass, &tt_http_req::pass }, { &inet::proxy_user, &tt_http_req::proxy_user }, { &inet::proxy_pass, &tt_http_req::proxy_pass } };
+    for (auto &x : f) { tt_wipe(r->*x.to); (r->*x.to).clear(); }
+    for (inet *i = h; i && i->kind != K_SESSION; i = i->parent) {
+        tt::ScopedLock l(i->mu);
+        for (auto &x : f) if ((r->*x.to).empty()) r->*x.to = i->*x.from;
+    }
+}
+
 /* the request's transfer from its settings; false with the error set */
 bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total)
 {
@@ -550,16 +633,14 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     if (s) {
         pthread_mutex_lock(&s->mu);
         r->agent = s->agent;
-        DWORD acc = s->access;
-        r->proxy = acc == 1 /* DIRECT */ ? "-" : acc == 3 /* PROXY */ ? s->proxy : "";
-        r->noproxy = acc == 3 ? s->bypass : "";
         pthread_mutex_unlock(&s->mu);
+        pick_proxy(s, r, h->secure);
     } else {
         r->agent.clear();
         r->proxy.clear();
         r->noproxy.clear();
     }
-    if (h->parent && h->parent->kind == K_CONNECT) { r->user = h->parent->user; r->pass = h->parent->pass; }
+    pick_credentials(h, r);
     r->follow = !(h->flags & 0x00200000 /* NO_AUTO_REDIRECT */);
     r->cookies = !(h->flags & 0x00080000 /* NO_COOKIES */);
     DWORD sec_f = h->sec_flags.load(std::memory_order_acquire);
@@ -961,7 +1042,7 @@ int ftp_send_cmd(inet *ch, const std::string &cmd, std::string &reply)
     wire.reserve(cmd.size() + 2);
     wire.append(cmd);
     wire.append("\r\n", 2);
-    StrScrubber scrub_wire(wire);
+    tt_wipe_on_exit scrub_wire{ wire };
     if (!tcp_send_all(ch->ftp_ctrl, wire.data(), wire.size())) {
         tt_set_last_error(ERROR_FTP_DROPPED);
         return -1;
@@ -1027,9 +1108,11 @@ struct FtpCtrlLease {
     bool acquired = false;
     bool acquire(inet *c, bool allow_during_transfer = false) {
         pthread_mutex_lock(&c->mu);
-        if (allow_during_transfer) {
-            while (c->ftp_busy && !c->io_closing)
-                pthread_cond_wait(&c->io_cv, &c->mu);
+        while (c->ftp_busy) {
+            /* a thread ended in the middle of a command: nobody knows which answer comes next */
+            c->io.drop_ended([c](pid_t t) { if (t == c->ftp_busy) { c->ftp_busy = 0; (void)shutdown(c->ftp_ctrl, SHUT_RDWR); } });
+            if (!c->ftp_busy || !allow_during_transfer || c->io_closing) break;
+            tt_cond_wait_look(&c->io_cv, &c->mu);
         }
         if (c->io_closing || c->ftp_ctrl < 0) {
             pthread_mutex_unlock(&c->mu);
@@ -1041,8 +1124,8 @@ struct FtpCtrlLease {
             tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
             return false;
         }
-        c->ftp_busy = true;
-        c->io_inflight++;
+        c->ftp_busy = tt_current()->tid;
+        c->io.enter();
         ch = c;
         acquired = true;
         pthread_mutex_unlock(&c->mu);
@@ -1053,8 +1136,8 @@ struct FtpCtrlLease {
         pthread_mutex_lock(&ch->mu);
         if (set_transfer) ch->ftp_transfer_active = true;
         if (clear_transfer) ch->ftp_transfer_active = false;
-        ch->ftp_busy = false;
-        ch->io_inflight--;
+        ch->ftp_busy = 0;
+        ch->io.leave(tt_current()->tid);
         pthread_cond_broadcast(&ch->io_cv);
         pthread_mutex_unlock(&ch->mu);
         acquired = false;
@@ -1069,8 +1152,7 @@ int ftp_close_data_unlocked(inet *file_h, bool forced_abort)
     file_h->data_closing = true;
     if (forced_abort && file_h->data_fd >= 0)
         (void)shutdown(file_h->data_fd, SHUT_RDWR);
-    while (file_h->io_inflight > 0)
-        pthread_cond_wait(&file_h->io_cv, &file_h->mu);
+    file_h->io.wait_out(&file_h->io_cv, &file_h->mu);
     int dfd = file_h->data_fd;
     file_h->data_fd = -1;
     bool was_write = file_h->data_write;
@@ -1178,6 +1260,7 @@ static void *open_session(const std::string &agent, DWORD access, const std::str
     }
     href h = create(K_SESSION, nullptr, 0);
     h->agent = agent; h->access = access; h->proxy = proxy; h->bypass = bypass; h->flags = flags;
+    h->open_access = access; h->open_proxy = proxy; h->open_bypass = bypass;
     h->per_conn_flags = (access == 3 /* INTERNET_OPEN_TYPE_PROXY */ && !proxy.empty()) ? 2u /* PROXY_TYPE_PROXY */ : 1u /* PROXY_TYPE_DIRECT */;
     h->async = flags & 0x10000000;   /* INTERNET_FLAG_ASYNC */
     for (char &c : h->bypass) if (c == ';' || c == ' ') c = ',';
@@ -1232,11 +1315,11 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
         }
         std::string u = user.empty() ? "anonymous" : user;
         std::string pw = pass.empty() ? "anonymous@" : pass;
-        StrScrubber scrub_pw(pw);
+        tt_wipe_on_exit scrub_pw{ pw };
         code = ftp_send_cmd(h.get(), "USER " + u, rep);
         if (code == 331 || code == 332) {
             std::string pass_cmd = "PASS " + pw;
-            StrScrubber scrub_pass_cmd(pass_cmd);
+            tt_wipe_on_exit scrub_pass_cmd{ pass_cmd };
             code = ftp_send_cmd(h.get(), pass_cmd, rep);
         }
         if (code < 200 || code >= 300) {
@@ -1269,16 +1352,21 @@ static WINAPI HANDLE tt_InternetConnectW(HANDLE s, const WCHAR *h, WORD p, const
     std::string hs = u8(h);
     if (hs.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     if (hs.find('\\') != std::string::npos) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return nullptr; }
-    return inet_connect(s, hs, p, u8(u), u8(pw), sv, f, c);
+    std::string pws; tt_wipe_on_exit wipe{ pws };
+    if (!safe_secret(pw, pws)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return inet_connect(s, hs, p, u8(u), pws, sv, f, c);
 }
 static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const char *u, const char *pw, DWORD sv, DWORD f, DWORD_PTR c)
 {
     if (!h || !tt_mem_readable(h, 1) || !*h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    return inet_connect(s, a8(h), p, a8(u), a8(pw), sv, f, c);
+    std::string pws; tt_wipe_on_exit wipe{ pws };
+    if (!safe_secret(pw, pws)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return inet_connect(s, a8(h), p, a8(u), pws, sv, f, c);
 }
 
 static href open_request_from(inet *ch, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
 {
+    if (has_crlf(verb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return {}; }   /* it would add headers of its own */
     href h = create(K_REQUEST, ch, ctx);
     h->verb = verb.empty() ? "GET" : verb;
     h->flags = flags;
@@ -1528,12 +1616,11 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
             return FALSE;
         }
         int dfd = h->data_fd;
-        h->io_inflight++;
+        h->io.enter();
         pthread_mutex_unlock(&h->mu);
         bool ok = !n || tcp_send_all(dfd, buf, n);
         pthread_mutex_lock(&h->mu);
-        if (--h->io_inflight == 0 && (h->io_closing || h->data_closing))
-            pthread_cond_broadcast(&h->io_cv);
+        h->io_leave();
         pthread_mutex_unlock(&h->mu);
         if (!ok) { tt_set_last_error(ERROR_FTP_DROPPED); return FALSE; }
         *written = n;
@@ -1603,7 +1690,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             return TRUE;
         }
         int dfd = h->data_fd;
-        h->io_inflight++;
+        h->io.enter();
         pthread_mutex_unlock(&h->mu);
         ssize_t k;
         do { k = recv(dfd, buf, n, 0); } while (k < 0 && errno == EINTR);
@@ -1611,8 +1698,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         pthread_mutex_lock(&h->mu);
         closing = h->io_closing || h->data_closing;
         if (k == 0 && !closing) h->data_eof = true;
-        if (--h->io_inflight == 0 && closing)
-            pthread_cond_broadcast(&h->io_cv);
+        h->io_leave();
         pthread_mutex_unlock(&h->mu);
         if (k < 0 || (k == 0 && closing)) {
             tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
@@ -1652,7 +1738,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             pthread_mutex_unlock(&hp->mu);
             return (DWORD)ERR(17);
         }
-        hp->io_inflight++;
+        hp->io.enter();
         pthread_mutex_unlock(&hp->mu);
 
         long k = tt_http_read(hp->req, buf, n, true);
@@ -1662,8 +1748,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         if (!cancelled && k >= 0 && tt_mem_writable(got, sizeof *got)) *got = dk;
 
         pthread_mutex_lock(&hp->mu);
-        if (--hp->io_inflight == 0 && hp->io_closing)
-            pthread_cond_broadcast(&hp->io_cv);
+        hp->io_leave();
         pthread_mutex_unlock(&hp->mu);
 
         if (cancelled) return (DWORD)ERR(17);
@@ -1729,7 +1814,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
                 pthread_mutex_unlock(&hp->mu);
                 return (DWORD)ERR(17);
             }
-            hp->io_inflight++;
+            hp->io.enter();
             pthread_mutex_unlock(&hp->mu);
 
             size_t k = tt_http_avail(hp->req, true);
@@ -1737,8 +1822,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
             bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || e == TT_HTTP_CANCELLED;
 
             pthread_mutex_lock(&hp->mu);
-            if (--hp->io_inflight == 0 && hp->io_closing)
-                pthread_cond_broadcast(&hp->io_cv);
+            hp->io_leave();
             pthread_mutex_unlock(&hp->mu);
 
             if (cancelled) return (DWORD)ERR(17);
@@ -1756,7 +1840,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
             pthread_mutex_unlock(&hp->mu);
             return (DWORD)ERR(17);
         }
-        hp->io_inflight++;
+        hp->io.enter();
         pthread_mutex_unlock(&hp->mu);
 
         long k = tt_http_read(hp->req, buf, n, fill);
@@ -1766,8 +1850,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
         if (!cancelled && k >= 0 && tt_mem_writable(b, sizeof *b)) b->dwBufferLength = dk;
 
         pthread_mutex_lock(&hp->mu);
-        if (--hp->io_inflight == 0 && hp->io_closing)
-            pthread_cond_broadcast(&hp->io_cv);
+        hp->io_leave();
         pthread_mutex_unlock(&hp->mu);
 
         if (cancelled) return (DWORD)ERR(17);
@@ -1807,7 +1890,7 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
             return TRUE;
         }
         int dfd = h->data_fd;
-        h->io_inflight++;
+        h->io.enter();
         pthread_mutex_unlock(&h->mu);
         char peek[1024];
         ssize_t k;
@@ -1816,8 +1899,7 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
         pthread_mutex_lock(&h->mu);
         closing = h->io_closing || h->data_closing;
         if (k == 0 && !closing) h->data_eof = true;
-        if (--h->io_inflight == 0 && closing)
-            pthread_cond_broadcast(&h->io_cv);
+        h->io_leave();
         pthread_mutex_unlock(&h->mu);
         if (k <= 0) {
             if (k == 0 && !closing) ftp_close_data_unlocked(h.get(), false);
@@ -2011,7 +2093,6 @@ static WINAPI BOOL tt_HttpQueryInfoW(HANDLE r, DWORD level, void *buf, DWORD *le
 static WINAPI BOOL tt_HttpQueryInfoA(HANDLE r, DWORD level, void *buf, DWORD *len, DWORD *index) { return query_info<char>(r, level, buf, len, index); }
 
 /* ---- options ---- */
-struct PerConnFileTime_ { DWORD dwLowDateTime, dwHighDateTime; };
 struct PerConnOption_ {
     DWORD dwOption;
     union {
@@ -2035,15 +2116,6 @@ static_assert(sizeof(PerConnOption_) == 12 && offsetof(PerConnOption_, Value) ==
 static_assert(sizeof(PerConnOptionList_) == 20 && offsetof(PerConnOptionList_, pOptions) == 16);
 #endif
 
-struct GlobalPerConn_ {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    DWORD flags = 1 /* PROXY_TYPE_DIRECT */;
-    DWORD autodiscovery_flags = 0, reload_mins = 0;
-    std::string proxy, bypass, autoconfig_url, secondary_url, last_detect_url;
-    PerConnFileTime_ last_detect_time = { 0, 0 };
-};
-static GlobalPerConn_ g_per_conn;
-
 template <class C> static void *alloc_per_conn_str(const std::string &s)
 {
     if (s.empty()) return nullptr;
@@ -2066,7 +2138,16 @@ template <class C> static void *alloc_per_conn_str(const std::string &s)
 
 static bool valid_per_conn_option(DWORD opt)
 {
-    return (opt >= 1 && opt <= 5) || (opt >= 7 && opt <= 11);
+    return opt >= 1 && opt <= 10;
+}
+
+/* the connection that a list is for; "": the network without a name */
+template <class C> static std::string per_conn_name(const PerConnOptionList_ &list)
+{
+    std::string n;
+    if constexpr (sizeof(C) == 1) (void)safe_a8((const char *)list.pszConnection, n);
+    else (void)safe_u8((const WCHAR *)list.pszConnection, n);
+    return n;
 }
 
 template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *len)
@@ -2112,7 +2193,14 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
     DWORD flags = 1, autodisc = 0, reload = 0;
     std::string proxy, bypass, auto_url, sec_url, detect_url;
     PerConnFileTime_ detect_ft = { 0, 0 };
-    if (s) {
+    std::string name = per_conn_name<C>(list);
+    PerConn_ g;
+    pthread_mutex_lock(&g_per_conn.mu);
+    bool named = !name.empty() && g_per_conn.named && g_per_conn.named->count(name);
+    if (named) g = (*g_per_conn.named)[name];
+    else if (!s) g = g_per_conn;
+    pthread_mutex_unlock(&g_per_conn.mu);
+    if (s && !named) {
         pthread_mutex_lock(&s->mu);
         flags = s->per_conn_flags; autodisc = s->autodiscovery_flags; reload = s->autoconfig_reload_mins;
         proxy = s->proxy; bypass = s->bypass; auto_url = s->autoconfig_url;
@@ -2120,12 +2208,10 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         detect_ft = { s->autoconfig_last_detect_time.lo, s->autoconfig_last_detect_time.hi };
         pthread_mutex_unlock(&s->mu);
     } else {
-        pthread_mutex_lock(&g_per_conn.mu);
-        flags = g_per_conn.flags; autodisc = g_per_conn.autodiscovery_flags; reload = g_per_conn.reload_mins;
-        proxy = g_per_conn.proxy; bypass = g_per_conn.bypass; auto_url = g_per_conn.autoconfig_url;
-        sec_url = g_per_conn.secondary_url; detect_url = g_per_conn.last_detect_url;
-        detect_ft = g_per_conn.last_detect_time;
-        pthread_mutex_unlock(&g_per_conn.mu);
+        flags = g.flags; autodisc = g.autodiscovery_flags; reload = g.reload_mins;
+        proxy = g.proxy; bypass = g.bypass; auto_url = g.autoconfig_url;
+        sec_url = g.secondary_url; detect_url = g.last_detect_url;
+        detect_ft = g.last_detect_time;
     }
     std::vector<void *> allocs;
     auto put_str = [&](PerConnOption_ &o, const std::string &src) -> bool {
@@ -2140,7 +2226,7 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         bool ok = true;
         switch (o.dwOption) {
         case 1: /* INTERNET_PER_CONN_FLAGS */
-        case 11: /* INTERNET_PER_CONN_FLAGS_UI */
+        case 10: /* INTERNET_PER_CONN_FLAGS_UI */
             o.Value.dwValue = flags; break;
         case 2: /* INTERNET_PER_CONN_PROXY_SERVER */
             ok = put_str(o, proxy); break;
@@ -2150,13 +2236,13 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
             ok = put_str(o, auto_url); break;
         case 5: /* INTERNET_PER_CONN_AUTODISCOVERY_FLAGS */
             o.Value.dwValue = autodisc; break;
-        case 7: /* INTERNET_PER_CONN_AUTOCONFIG_SECONDARY_URL */
+        case 6: /* INTERNET_PER_CONN_AUTOCONFIG_SECONDARY_URL */
             ok = put_str(o, sec_url); break;
-        case 8: /* INTERNET_PER_CONN_AUTOCONFIG_RELOAD_DELAY_MINS */
+        case 7: /* INTERNET_PER_CONN_AUTOCONFIG_RELOAD_DELAY_MINS */
             o.Value.dwValue = reload; break;
-        case 9: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_TIME */
+        case 8: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_TIME */
             o.Value.ftValue = detect_ft; break;
-        case 10: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_URL */
+        case 9: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_URL */
             ok = put_str(o, detect_url); break;
         default:
             ok = false; break;
@@ -2207,7 +2293,7 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (opt == 2 || opt == 3 || opt == 4 || opt == 7 || opt == 10) {
+        if (opt == 2 || opt == 3 || opt == 4 || opt == 6 || opt == 9) {
             const void *p = parsed[i].o.Value.pszValue;
             bool ok = (sizeof(C) == 1)
                 ? safe_a8((const char *)p, parsed[i].str)
@@ -2220,45 +2306,56 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             }
         }
     }
+    std::string name = per_conn_name<C>(list);
+    if (name.empty() && s && s->kind != K_SESSION) {   /* documented for a handle of InternetOpen */
+        TT_TRACE("InternetSetOption(%p, PER_CONNECTION_OPTION): not a session, no effect\n", s->self);
+        list.dwOptionError = 0;
+        memcpy(buf, &list, sizeof list);
+        return TRUE;
+    }
+    if (!name.empty()) s = nullptr;
     pthread_mutex_t *mu = s ? &s->mu : &g_per_conn.mu;
     pthread_mutex_lock(mu);
+    if (!name.empty() && !g_per_conn.named) g_per_conn.named = new std::map<std::string, PerConn_>;
+    PerConn_ &g = name.empty() ? g_per_conn : (*g_per_conn.named)[name];
     bool has_flags = false;
     DWORD req_flags = 0;
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
         const PerConnOption_ &o = parsed[i].o;
         switch (o.dwOption) {
-        case 1: case 11:
+        case 1: case 10:
             if (s) {
                 has_flags = true;
                 req_flags = o.Value.dwValue;
             } else {
-                g_per_conn.flags = o.Value.dwValue;
+                g.flags = o.Value.dwValue;
+                if (name.empty()) __atomic_store_n(&g_per_conn.set, true, __ATOMIC_RELEASE);
             }
             break;
         case 2:
-            if (s) s->proxy = std::move(parsed[i].str); else g_per_conn.proxy = std::move(parsed[i].str);
+            if (s) s->proxy = std::move(parsed[i].str); else g.proxy = std::move(parsed[i].str);
             break;
         case 3:
-            if (s) s->bypass = std::move(parsed[i].str); else g_per_conn.bypass = std::move(parsed[i].str);
+            if (s) s->bypass = std::move(parsed[i].str); else g.bypass = std::move(parsed[i].str);
             break;
         case 4:
-            if (s) s->autoconfig_url = std::move(parsed[i].str); else g_per_conn.autoconfig_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_url = std::move(parsed[i].str); else g.autoconfig_url = std::move(parsed[i].str);
             break;
         case 5:
-            if (s) s->autodiscovery_flags = o.Value.dwValue; else g_per_conn.autodiscovery_flags = o.Value.dwValue;
+            if (s) s->autodiscovery_flags = o.Value.dwValue; else g.autodiscovery_flags = o.Value.dwValue;
+            break;
+        case 6:
+            if (s) s->autoconfig_secondary_url = std::move(parsed[i].str); else g.secondary_url = std::move(parsed[i].str);
             break;
         case 7:
-            if (s) s->autoconfig_secondary_url = std::move(parsed[i].str); else g_per_conn.secondary_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_reload_mins = o.Value.dwValue; else g.reload_mins = o.Value.dwValue;
             break;
         case 8:
-            if (s) s->autoconfig_reload_mins = o.Value.dwValue; else g_per_conn.reload_mins = o.Value.dwValue;
+            if (s) s->autoconfig_last_detect_time = { o.Value.ftValue.dwLowDateTime, o.Value.ftValue.dwHighDateTime };
+            else g.last_detect_time = o.Value.ftValue;
             break;
         case 9:
-            if (s) s->autoconfig_last_detect_time = { o.Value.ftValue.dwLowDateTime, o.Value.ftValue.dwHighDateTime };
-            else g_per_conn.last_detect_time = o.Value.ftValue;
-            break;
-        case 10:
-            if (s) s->autoconfig_last_detect_url = std::move(parsed[i].str); else g_per_conn.last_detect_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_last_detect_url = std::move(parsed[i].str); else g.last_detect_url = std::move(parsed[i].str);
             break;
         default:
             break;
@@ -2274,16 +2371,41 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             s->per_conn_flags = req_flags;
         }
     }
+    if (s && (s->per_conn_flags & 2u) && !s->proxy.empty()) s->access = 3 /* PROXY */;
+    else if (has_flags) s->access = s->per_conn_flags == 1u ? 1 /* DIRECT */ : ACCESS_AS_OPENED;
     pthread_mutex_unlock(mu);
     list.dwOptionError = 0;
     memcpy(buf, &list, sizeof list);
     return TRUE;
 }
 
+template <class C> struct INTERNET_PROXY_INFO_ { DWORD access; const C *proxy, *bypass; };
+/* INTERNET_OPTION_PROXY for a session or (NULL) the process; false: not usable, nothing changed */
+template <class C> static bool set_proxy_info(inet *s, const void *buf, DWORD len)
+{
+    INTERNET_PROXY_INFO_<C> pi;
+    std::string px, bp;
+    if (!buf || len < sizeof pi || !tt_mem_readable(buf, sizeof pi)) return false;
+    memcpy(&pi, buf, sizeof pi);
+    if (pi.access == 3 /* PROXY */) {
+        if (sizeof(C) == 1 ? !safe_a8((const char *)pi.proxy, px) || !safe_a8((const char *)pi.bypass, bp)
+                           : !safe_u8((const WCHAR *)pi.proxy, px) || !safe_u8((const WCHAR *)pi.bypass, bp)) return false;
+        if (px.empty()) return false;
+    } else if (pi.access != 0 && pi.access != 1 && pi.access != 4) return false;
+    DWORD flags = pi.access == 3 ? 2u /* PROXY_TYPE_PROXY */ : 1u /* PROXY_TYPE_DIRECT */;
+    tt::ScopedLock l(s ? s->mu : g_per_conn.mu);
+    if (s) { s->access = pi.access; s->proxy.swap(px); s->bypass.swap(bp); s->per_conn_flags = flags; }
+    else {
+        g_per_conn.proxy.swap(px); g_per_conn.bypass.swap(bp); g_per_conn.flags = flags;
+        __atomic_store_n(&g_per_conn.set, pi.access == 1 || pi.access == 3, __ATOMIC_RELEASE);   /* PRECONFIG: the host's settings again */
+    }
+    return true;
+}
+
 /* INTERNET_OPTION_PROXY: INTERNET_PROXY_INFO with its strings right after it in the caller's buffer */
 template <class C> static BOOL query_proxy_info(inet *s, void *buf, DWORD *len)
 {
-    struct ProxyInfo { DWORD access; const C *proxy, *bypass; };
+    using ProxyInfo = INTERNET_PROXY_INFO_<C>;
     std::string px, bp;
     if (s) { pthread_mutex_lock(&s->mu); px = s->proxy; bp = s->bypass; pthread_mutex_unlock(&s->mu); }
     else {
@@ -2541,7 +2663,14 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
             if (r) tt_set_last_error(0);
             return r;
         }
-        { BOOL r = put_string<C>("", buf, len); if (r) tt_set_last_error(0); return r; }
+        {
+            /* (28, 43: the names set on this request; a password is not handed out, not recorded) */
+            std::string v;
+            if (opt == 28 || opt == 43) { tt::ScopedLock l(h->mu); v = opt == 28 ? h->user : h->proxy_user; }
+            BOOL r = put_string<C>(sizeof(C) == 1 ? ua8(v) : v, buf, len);
+            if (r) tt_set_last_error(0);
+            return r;
+        }
     default:
         break;
     }
@@ -2629,7 +2758,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     if (hh && !h) return FALSE;
     if (opt >= 256) { tt_set_last_error(ERROR_INTERNET_INVALID_OPTION); return FALSE; }
     if (opt == 75 /* INTERNET_OPTION_PER_CONNECTION_OPTION */)
-        return set_per_conn_option<C>(h ? session_of(h.get()) : nullptr, buf, len);
+        return set_per_conn_option<C>(h.get(), buf, len);
     if (opt == 48 /* POLICY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto dword_arg = [&](DWORD &v) -> bool {
         if (!buf || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return false; }
@@ -2665,6 +2794,11 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         tt_set_last_error(0);
         return TRUE;
     }
+    if (opt == 38 /* PROXY */) {
+        if ((h && h->kind != K_SESSION) || !set_proxy_info<C>(h.get(), buf, len)) TT_TRACE("InternetSetOption(%p, PROXY): not a session or not usable, no effect\n", hh);
+        tt_set_last_error(0);
+        return TRUE;
+    }
     if (!h) {   /* other process-wide settings (proxy refresh, settings changed, ...): accepted; unknown numbers are not */
         if (opt == 39 /* SETTINGS_CHANGED */ || opt == 42 /* END_BROWSER_SESSION */) clear_resolved_hosts();
         if (opt == 42 /* END_BROWSER_SESSION */) tt_http_end_session_cookies(tt_http_share_global());
@@ -2696,6 +2830,13 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         pthread_mutex_unlock(&h->mu);
     } break;
     case 65: h->decoding = v != 0; break;
+    case 28: case 29: case 43: case 44: {   /* USERNAME, PASSWORD, PROXY_USERNAME, PROXY_PASSWORD: for the next send. NUL-terminated as 41 */
+        std::string t; tt_wipe_on_exit wipe{ t };   /* (then the old one) */
+        if (!safe_secret((const C *)buf, t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt::ScopedLock l(h->mu);
+        (opt == 28 ? h->user : opt == 29 ? h->pass : opt == 43 ? h->proxy_user : h->proxy_pass).swap(t);
+    } break;
+    default: TT_TRACE("InternetSetOption(%p, %u, %u bytes): no effect\n", hh, opt, len); break;   /* (84, the client certificate: CLR-20) */
     case 41: {
         if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!len) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
@@ -2783,8 +2924,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     }
     pthread_cond_broadcast(&h->io_cv);
     if (!has_data) {
-        while (h->io_inflight > 0)
-            pthread_cond_wait(&h->io_cv, &h->mu);
+        h->io.wait_out(&h->io_cv, &h->mu);
         if (h->ftp_ctrl >= 0) {
             close(h->ftp_ctrl);
             h->ftp_ctrl = -1;
@@ -2797,8 +2937,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     if (has_data) {
         ftp_close_data_unlocked(h, true);
         pthread_mutex_lock(&h->mu);
-        while (h->io_inflight > 0)
-            pthread_cond_wait(&h->io_cv, &h->mu);
+        h->io.wait_out(&h->io_cv, &h->mu);
         if (h->ftp_ctrl >= 0) {
             close(h->ftp_ctrl);
             h->ftp_ctrl = -1;
@@ -3544,18 +3683,18 @@ static WINAPI BOOL tt_CreateMD5SSOHash(WCHAR *challenge, WCHAR *realm, WCHAR *ta
         return FALSE;
     }
     std::string input = u8(challenge, (int)clen);
-    StrScrubber scrub_input(input);
+    tt_wipe_on_exit scrub_input{ input };
     if (target) {
         size_t tlen = 0;
         if (!tt_safe_wcsnlen(target, 4096, &tlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::string ts = u8(target, (int)tlen);
-        StrScrubber scrub_ts(ts);
+        tt_wipe_on_exit scrub_ts{ ts };
         input += ts;
     } else if (realm) {
         size_t rlen = 0;
         if (!tt_safe_wcsnlen(realm, 4096, &rlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::string rs = u8(realm, (int)rlen);
-        StrScrubber scrub_rs(rs);
+        tt_wipe_on_exit scrub_rs{ rs };
         input += rs;
     }
     unsigned char digest[16] = {};
@@ -5685,6 +5824,14 @@ CacheIndexSnap snap_entry_locked(const CacheEntry &e)
     (*g_cache_saved)[e.url] = cache_entry_hash(e);
     return { true };
 }
+/* the entry of url has been erased. One record: with snap_index_locked a delete among 4000 entries took 1.9 ms, now as long as among 40 */
+CacheIndexSnap snap_gone_locked(const std::string &url)
+{
+    if (g_cache_dir_unix.empty() || !g_cache_saved || !g_cache_saved->erase(url)) return {};
+    append_index_magic(g_cache_pending, "TTIX");
+    append_str(g_cache_pending, url);
+    return { true };
+}
 /* everything this process changed since the last snapshot */
 CacheIndexSnap snap_index_locked()
 {
@@ -6131,7 +6278,6 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
 
     (*g_cache_entries)[url] = std::move(e);
     std::vector<std::string> evict_unlinks;
-    bool evicted_any = false;
     while (g_cache_entries->size() > MAX_CACHE_ENTRIES) {
         auto victim = g_cache_entries->end();
         ULONGLONG oldest = UINT64_MAX;
@@ -6143,10 +6289,11 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
         if (victim == g_cache_entries->end()) break;
         if (victim->second.owned_file && !victim->second.local_file_unix.empty())
             evict_unlinks.push_back(victim->second.local_file_unix);
+        std::string gone = victim->first;
         g_cache_entries->erase(victim);
-        evicted_any = true;
+        (void)snap_gone_locked(gone);
     }
-    CacheIndexSnap idx_snap = evicted_any ? snap_index_locked() : snap_entry_locked((*g_cache_entries)[url]);
+    CacheIndexSnap idx_snap = snap_entry_locked((*g_cache_entries)[url]);
     pthread_mutex_unlock(&g_cache_mu);
     if (!old_unlink.empty()) safe_unlink_cache_file(old_unlink);
     for (const auto &u : evict_unlinks) safe_unlink_cache_file(u);
@@ -6334,7 +6481,7 @@ BOOL cache_unlock_file(const std::string &url, DWORD reserved)
                 del_unix = it->second.local_file_unix;
             }
             g_cache_entries->erase(it);
-            idx_snap = snap_index_locked();
+            idx_snap = snap_gone_locked(url);
             pthread_mutex_unlock(&g_cache_mu);
             flush_index_unlocked(idx_snap);
             if (!del_unix.empty()) delete_cache_file_unlocked(del_win, del_unix);
@@ -6395,7 +6542,7 @@ BOOL cache_unlock_stream(HANDLE h, DWORD reserved)
                 del_unix = eit->second.local_file_unix;
             }
             g_cache_entries->erase(eit);
-            idx_snap = snap_index_locked();
+            idx_snap = snap_gone_locked(st->url);
         }
         found = true;
     }
@@ -6436,7 +6583,7 @@ static void cache_unpin_entry_unlock(const std::string &url, uint64_t entry_id)
                 del_unix = eit->second.local_file_unix;
             }
             g_cache_entries->erase(eit);
-            idx_snap = snap_index_locked();
+            idx_snap = snap_gone_locked(url);
         }
         found = true;
     }
@@ -6600,7 +6747,7 @@ BOOL cache_delete_entry(const std::string &url)
     }
     if (it->second.lock_count > 0) {
         it->second.entry_type |= 0x00400000u /* PENDING_DELETE_CACHE_ENTRY */;
-        CacheIndexSnap idx_snap = snap_index_locked();
+        CacheIndexSnap idx_snap = snap_entry_locked(it->second);
         pthread_mutex_unlock(&g_cache_mu);
         flush_index_unlocked(idx_snap);
         tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
@@ -6608,7 +6755,7 @@ BOOL cache_delete_entry(const std::string &url)
     }
     CacheEntry e = std::move(it->second);
     g_cache_entries->erase(it);
-    CacheIndexSnap idx_snap = snap_index_locked();
+    CacheIndexSnap idx_snap = snap_gone_locked(url);
     pthread_mutex_unlock(&g_cache_mu);
     flush_index_unlocked(idx_snap);
     if (e.owned_file) delete_cache_file_unlocked(e.local_file_win, e.local_file_unix);

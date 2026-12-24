@@ -10374,3 +10374,7 @@ src/p2_launcher_ui_classes.cpp               ^test_script_objects_1440 (shell|fo
 src/shell32_menu.cpp                         ^test_script_objects_1440 shell\b
 src/http.cpp                                 ^test_script_objects_1440 http\b
 tests/test_script_objects_1440.c             ^test_script_objects_1440\b
+src/wininet.cpp            ^test_wininet_1440\b
+src/winhttp.cpp            ^test_wininet_1440\b
+src/http.cpp               ^test_wininet_1440\b
+tests/test_wininet_1440.c  ^test_wininet_1440\b
