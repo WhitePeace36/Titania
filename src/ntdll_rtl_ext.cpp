@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
+#include "util/stack_sizes.h"
 #include "nt_internal.h"
 #include "stack_room.h"
 #include "nls.h"
@@ -2150,27 +2151,18 @@ struct INITIAL_TEB_ {
 };
 
 extern uint8_t *tt_current_peb(void);
+/* (RtlCreateUserStack is ntdll's own code on Windows: it reads the header of the PEB's image now) */
 static void main_image_stack_defaults(SIZE_T *def_reserve, SIZE_T *def_commit)
 {
-    *def_reserve = 0x100000;
-    *def_commit  = 0x1000;
+    uint64_t r = tt_program_stack_reserve, c = tt_program_stack_commit;
     uint8_t *peb = tt_current_peb();
-    void *img_raw = nullptr;
-    if (!peb || !tt_peek_ptr(peb + PEB_ImageBaseAddress, &img_raw) || !img_raw) return;
-    const uint8_t *img = (const uint8_t *)img_raw;
-    const uint8_t *nt = tt_pe_probe_nt(img);
-    if (!nt || !tt_mem_readable(nt, 24u + 88u)) return;
-    const uint8_t *opt = nt + 24;
-    uint16_t magic = tt_pe_rd16(opt);
-    if (magic == 0x20Bu) {
-        uint64_t r = tt_pe_rd64(opt + 72), c = tt_pe_rd64(opt + 80);
-        if (r && r <= (uint64_t)SIZE_MAX) *def_reserve = (SIZE_T)r;
-        if (c && c <= (uint64_t)SIZE_MAX) *def_commit  = (SIZE_T)c;
-    } else if (magic == 0x10Bu) {
-        uint32_t r = tt_pe_rd32(opt + 72), c = tt_pe_rd32(opt + 76);
-        if (r) *def_reserve = r;
-        if (c) *def_commit  = c;
+    void *img = nullptr;
+    if (peb && tt_peek_ptr(peb + PEB_ImageBaseAddress, &img) && img) {
+        const uint8_t *nt = tt_pe_probe_nt((const uint8_t *)img);
+        if (nt && tt_mem_readable(nt, 24u + 88u)) tt_pe_stack_sizes(nt + 24, &r, &c);
     }
+    *def_reserve = r && r <= (uint64_t)SIZE_MAX ? (SIZE_T)r : 0x100000;
+    *def_commit  = c && c <= (uint64_t)SIZE_MAX ? (SIZE_T)c : 0x1000;
 }
 
 static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULONG zero_bits,

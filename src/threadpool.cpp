@@ -13,9 +13,9 @@
 #include "nt_due.h"
 #include "nt_io.h"
 #include "util/io_threads.h"
-#include "util/pe_view.h"
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/stack_sizes.h"
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
@@ -2088,22 +2088,7 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
     if (reserved) { raise_invalid_parameter(); tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* TpAllocPool raises */
     tp_pool *p = new (std::nothrow) tp_pool();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {   /* a new pool's workers get the program's stack sizes, as threads do */
-        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
-        uint32_t pe = tt_pe_rd32(mb + 0x3C);
-        size_t oh_off = 0;
-        if (pe && !__builtin_add_overflow((size_t)pe, (size_t)24u, &oh_off) && oh_off < tt_main_module->size) {
-            const uint8_t *oh = mb + oh_off;
-            size_t rem = tt_main_module->size - oh_off;
-            if (rem >= 88u && tt_pe_rd16(oh) == 0x20Bu) {
-                p->stack_reserve = (SIZE_T)tt_pe_rd64(oh + 72);
-                p->stack_commit = (SIZE_T)tt_pe_rd64(oh + 80);
-            } else if (rem >= 80u && tt_pe_rd16(oh) == 0x10Bu) {
-                p->stack_reserve = tt_pe_rd32(oh + 72);
-                p->stack_commit = tt_pe_rd32(oh + 76);
-            }
-        }
-    }
+    p->stack_reserve = tt_program_stack_reserve; p->stack_commit = tt_program_stack_commit;   /* a new pool's workers get the program's stack sizes, as threads do */
     pthread_mutex_lock(&pools_lock);
     if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
     if (!live_pools) { pthread_mutex_unlock(&pools_lock); delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }

@@ -24,6 +24,7 @@
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/pe_view.h"
+#include "util/stack_sizes.h"
 #include "util/reg_list.h"
 #include "proclist.h"
 #include "thread_times.h"
@@ -2093,29 +2094,15 @@ static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR z
     NTSTATUS st = tt_vm_stack_alloc(base, rsv, com, zero_bits, room);
     return st && room > TT_STACK_ROOM_LEAST ? tt_vm_stack_alloc(base, rsv, com, zero_bits, TT_STACK_ROOM_LEAST) : st;
 }
-/* The sizes of a program thread's stack: those given (0: none), else those of the program's header, in the steps Windows
- * makes. A commit size that fills the reserve makes a stack that is committed as a whole, without a guard page. least: what is
- * committed when the thread's first function runs (all recorded: q1440.place.*). False: beyond all numbers */
+/* The sizes of a program thread's stack. A commit size that fills the reserve makes a stack that is committed as a whole, without
+ * a guard page. least: what is committed when the thread's first function runs (all recorded: q1440.place.*) */
+size_t tt_program_stack_reserve, tt_program_stack_commit;
 static bool win_stack_sizes(SIZE_T *rsv, SIZE_T *com, SIZE_T least)
 {
-    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {
-        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
-        const size_t size = tt_main_module->size, oh = (size_t)tt_pe_rd32(mb + 0x3C) + 24u;
-        if (oh > 24u && oh < size && size - oh >= 88u) {
-            const bool pe64 = tt_pe_rd16(mb + oh) == 0x20Bu;
-            if (pe64 || tt_pe_rd16(mb + oh) == 0x10Bu) {
-                if (!*rsv) *rsv = pe64 ? (SIZE_T)tt_pe_rd64(mb + oh + 72) : tt_pe_rd32(mb + oh + 72);
-                if (!*com) *com = pe64 ? (SIZE_T)tt_pe_rd64(mb + oh + 80) : tt_pe_rd32(mb + oh + 76);
-            }
-        }
-    }
-    if (*rsv < 0x100000u) *rsv = 0x100000u;
-    if (*com < least) *com = least;
-    if (*com > SIZE_MAX - 0xFFFFFu || *rsv > SIZE_MAX - 0xFFFFu) return false;
-    *com = (*com + 0xFFFu) & ~(SIZE_T)0xFFFu;
-    *rsv = (*rsv + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
-    if (*com > *rsv) *rsv = (*com + 0xFFFFFu) & ~(SIZE_T)0xFFFFFu;
-    return true;
+    size_t r = *rsv, c = *com;
+    const bool ok = tt_stack_sizes(&r, &c, 0x100000u, least);
+    *rsv = r; *com = c;
+    return ok;
 }
 /* Where a thread's initialisation runs (TLS callbacks, DllMain): below the lower of its first stack pointer and the one that
  * another thread or the parent has given it before it ran (ctx, or NULL), as Windows' LdrInitializeThunk runs below the
@@ -2941,6 +2928,10 @@ void tt_main_stack_start(void)
     tt_thread *t = main_thread;
     void *lo;
     SIZE_T rsv = 0, com = 0;
+    const uint8_t *mb = (const uint8_t *)tt_main_module->base;
+    const size_t size = tt_main_module->size, oh = size >= 0x40 ? (size_t)tt_pe_rd32(mb + 0x3C) + 24u : 0;
+    uint64_t r, c;
+    if (oh > 24u && oh < size && size - oh >= 88u && tt_pe_stack_sizes(mb + oh, &r, &c)) { tt_program_stack_reserve = (size_t)r; tt_program_stack_commit = (size_t)c; }
     if (!win_stack_sizes(&rsv, &com, 0x3000u) || win_stack_alloc(&lo, rsv, com, 0, true)) {   /* no room for that much: the usual size */
         rsv = 0x100000u; com = 0x3000u;
         if (win_stack_alloc(&lo, rsv, com, 0, true)) { tt_log("no memory for the main thread of %s\n", exe_path); _exit(2); }

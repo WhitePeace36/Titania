@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "nt_hook_call.h"
+#include "util/stack_sizes.h"
 #include <sys/mman.h>
 #include <unordered_set>
 #include <vector>
@@ -570,9 +571,10 @@ static WINAPI BOOL tt_IsThreadAFiber(void)
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
-    size_t size = reserve > commit ? reserve : commit;
-    if (size < (256u << 10)) size = 1u << 20;              /* the usual 1 MiB image default */
-    if (size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    /* bug, EHR-1: the commit size was taken for the reserve, and the program's own reserve was never looked at.
+     * shortcut: a reserve below 256 KB becomes 1 MB, until EHR-2 is answered */
+    size_t size = reserve, first = commit;
+    if (!tt_stack_sizes(&size, &first, reserve >= (256u << 10) ? 0 : 1u << 20, 0) || size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the guard on top of what the program asked for */
     uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
