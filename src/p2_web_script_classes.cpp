@@ -20336,6 +20336,15 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
             }
             std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
+            if (vbs && callee.size() > 2 && callee.front() == '(' && callee.back() == ')') {   /* (add)(1, 2) is add(1, 2) */
+                const size_t from = callee.find_first_not_of(u"( \t"), to = callee.find_last_not_of(u") \t");
+                if (from != std::u16string::npos && to != std::u16string::npos && from <= to &&
+                    callee.find_first_of(u"()", from) > to) {
+                    const std::u16string name = callee.substr(from, to - from + 1);
+                    if (name[0] == '[' ? name.find(']') == name.size() - 1
+                                       : script_is_ident_start(name[0]) && std::all_of(name.begin(), name.end(), script_is_ident_char)) callee = name;
+                }
+            }
             bool callee_is_ident = !callee.empty() && script_is_ident_start(callee[0]);
             for (size_t ci = 1; callee_is_ident && ci < callee.size(); ci++)
                 if (!script_is_ident_char(callee[ci])) callee_is_ident = false;

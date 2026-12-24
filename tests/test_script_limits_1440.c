@@ -357,6 +357,11 @@ static void names(void)   /* RSLM-10, RSLM-11, RSLM-13: VBScript calls a Functio
     IS("Sub apply(f)\n r = r & f()\nEnd Sub\nr = \"\"\nSet g = GetRef(\"nm\")\napply g\napply GetRef(\"two\")\nr = r & IsObject(g) & g()", "r", "N2TrueN");
     IS("On Error Resume Next\nr = \"-\"\nr = \"a\" & add\nr = r & Err.Number\nOn Error GoTo 0", "r", "-450");
     IS("Dim [a-b]\n[a-b] = Array(6, 7)\nFunction fact(n)\n If n < 2 Then fact = 1 Else fact = n * [fact](n - 1)\nEnd Function\nr = [nm] & [add](1, 2) & [a-b](1) & [fact](4) & add([two], 1)", "r", "N37243");
+    /* SCY-1: the name in parentheses with arguments behind it is the Function itself (lang.vbs) */
+    IS("r = (add)(1, 2)", "r", "3");
+    IS("r = \"\"\ncall (show) (\"z\")", "r", "z");
+    IS("Function seta0(a)\n a(0) = 2\n seta0 = 4\nEnd Function\nDim x(3)\nx(0) = 1\ncall (((seta0))) (x)\nr = x(0)", "r", "2");
+    IS("x(0) = 1\nk = (seta0)(x)\nr = k & x(0)", "r", "42");
     /* in a class: Function, Property Get and Sub with its object */
     IS("Class Cl\n Private n\n Public Function Inc\n  n = n + 1\n  Inc = n\n End Function\n Public Property Get Size\n  Size = n * 10\n End Property\n Private Sub Five\n  n = n + 5\n End Sub\n Public Function Own(x)\n  Own = \"o\" & x\n End Function\n"
        " Public Function Both\n  Both = \"<\" & Inc & Size & nm & Own(Inc) & Own(Size) & \">\"\n End Function\n Public Function Subs\n  Call Five\n  Five\n  Call Five()\n  Subs = n\n End Function\n Public Function Brk(k)\n  If k > 0 Then Brk = [Brk](k - 1) + 1 Else Brk = [Inc]\n End Function\nEnd Class\n"
