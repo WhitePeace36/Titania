@@ -22,6 +22,7 @@ extern bool tt_fd_path(int fd, std::string *out);
  * to the file. */
 namespace tt_loader { bool in_system_dir(const char *unix_path); }   /* loader.cpp */
 uintptr_t tt_max_app_address(void);
+uintptr_t tt_vm_place_top(void);   /* the highest address for what is placed without one */
 void tt_memory_set_alloc_prot(void *alloc_base, DWORD prot);   /* kernel32_vm.cpp */
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
 void tt_vm_unmap(void *addr, size_t size);
@@ -203,7 +204,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     /* address space from the runtime's allocator (kernel32.cpp): the preferred base when it is free (and off==0),
      * else the next free place on the allocation granularity, honoring hi_limit (zero_bits) if set */
     uint8_t *base = NULL;
-    uintptr_t cap = (hi_limit && hi_limit < tt_max_app_address()) ? hi_limit : tt_max_app_address();
+    uintptr_t cap = (hi_limit && hi_limit < tt_vm_place_top()) ? hi_limit : tt_vm_place_top();
     const uint64_t loaded_base = loaded_builtin_base(fd, l, hdr, img_size);
     bool already_loaded = loaded_base != 0;
     if (want) {

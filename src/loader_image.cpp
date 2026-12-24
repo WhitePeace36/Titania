@@ -544,18 +544,19 @@ static NTSTATUS not_pe_status(const uint8_t *f, size_t n)
     return (NTSTATUS)0xC0000130;   /* STATUS_INVALID_IMAGE_PROTECT: a truncated MZ header or no "PE" there */
 }
 __thread NTSTATUS tt_loader::image_status;
+uintptr_t tt_vm_place_top(void);         /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
-tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 /* no file at the path: ERROR_MOD_NOT_FOUND; no right to read it, no memory, no descriptor left: that */
 static DWORD map_errno(int e) { return e == ENOENT || e == ENOTDIR ? (DWORD)ERROR_MOD_NOT_FOUND : tt_errno_to_win(e); }
+tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
     image_status = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { *err = map_errno(errno); return NULL; }
     if (!::tt_share_image_can_map(path)) { close(fd); *err = 32 /* ERROR_SHARING_VIOLATION */; return NULL; }
     struct stat st; fstat(fd, &st);
-    /* only the headers and the sections' raw data are mapped, not data appended after them (an installer's
     if (S_ISDIR(st.st_mode)) { close(fd); *err = ERROR_ACCESS_DENIED; return NULL; }
+    /* only the headers and the sections' raw data are mapped, not data appended after them (an installer's
      * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
      * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */
     st.st_size = pe_mapped_length(fd, st.st_size);
@@ -595,17 +596,19 @@ static DWORD map_errno(int e) { return e == ENOENT || e == ENOTDIR ? (DWORD)ERRO
     size_t size = pe_image_size(path, file, (size_t)st.st_size);
     if (!size) return bad();
     /* address space from the runtime's allocator (kernel32.cpp tt_vm_map: the preferred base may lie in its pools) */
-    uint8_t *base = (oh->ImageBase & 0xFFFF) || !oh->ImageBase ? NULL : (uint8_t *)tt_vm_map((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, 0);
+    const bool fixed = nt->FileHeader.Characteristics & 1 /* RELOCS_STRIPPED */;
+    const bool too_high = !fixed && oh->ImageBase > tt_vm_place_top();   /* a program that is not large-address-aware, a DLL linked for more */
+    uint8_t *base = (oh->ImageBase & 0xFFFF) || !oh->ImageBase || too_high ? NULL : (uint8_t *)tt_vm_map((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, 0);
     if (!base) {
         /* Windows refuses only images marked RELOCS_STRIPPED; one without that flag and without fixups
          * (forwarder-only DLLs such as python3.dll) has nothing to patch and maps anywhere */
-        if (nt->FileHeader.Characteristics & 1 /* RELOCS_STRIPPED */) {
+        if (fixed) {
             IMAGE_LOG("%s: preferred base %#llx unavailable and image has no relocations\n", path, (unsigned long long)oh->ImageBase);
             return bad();
         }
         /* on the 64 KiB allocation granularity, from the top of the address space: where Windows relocates images */
         base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN | TT_VM_HEADROOM);
-        if (!base) return bad();
+        if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     }
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
     std::vector<img_sec> secs;
