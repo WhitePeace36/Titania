@@ -3320,8 +3320,8 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
     }
     class_key k(cls, unicode);
     bool started = !after;
-    /* NULL parent: search top-level windows first, then message-only windows (including when after != NULL) */
-    for (int pass = 0; pass < (!parent ? 2 : 1); pass++) {
+    /* NULL parent: search top-level windows first, then message-only windows, but not after a top-level one (Win11 26100, wave_1076) */
+    for (int pass = 0; pass < (!parent && !(after && started) ? 2 : 1); pass++) {
         bool msg = pass || parent == HWND_MESSAGE;
         std::vector<HWND> list;
         HWND matched = NULL;

@@ -1627,7 +1627,11 @@ public:
         fs->Release();
         if (hr < 0) {
             f->Release();
-            return hr;
+            /* a missing file, folder or drive and a bad name (sweep131 addsource.*); not when the extension alone names a type
+             * (a missing .mp3 is 80070002, quartz filtergraph.c:5471), and not for a URL (not recorded: RED3-16) */
+            bool missing = hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u || hr == (HRESULT)0x8007007Bu;
+            return missing && fh == INVALID_HANDLE_VALUE && std::u16string_view((const char16_t *)file).find(u"://") == std::u16string_view::npos &&
+                   !detect_source_for_file(file, fh, 0, &mt, &src_clsid) ? VFW_E_NOT_FOUND : hr;
         }
         if ((hr = AddFilter(f, name ? name : file)) < 0) { f->Release(); return hr; }
         *filter = f;

@@ -200,7 +200,7 @@ static void test_reentrant_unload_and_subpage(HMODULE ntdll)
     if (hs) {
         MEMORY_BASIC_INFORMATION mbi, mbi_next;
         CHECK(VirtualQuery(hs, &mbi, sizeof mbi));
-        CHECK(mbi.Protect == PAGE_EXECUTE_READWRITE && mbi.RegionSize == 0x1000);
+        CHECK(mbi.Protect == PAGE_EXECUTE_WRITECOPY && mbi.RegionSize == 0x1000);   /* (Win11 26100) */
         CHECK(*(DWORD *)((BYTE *)hs + 0x400) == 0x11223344u);
         /* Verify VM metadata did not overrun past SizeOfImage (0x1000) */
         CHECK(VirtualQuery((BYTE *)hs + 0x1000, &mbi_next, sizeof mbi_next));

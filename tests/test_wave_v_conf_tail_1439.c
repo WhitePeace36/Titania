@@ -350,7 +350,7 @@ static void test_tail_parity_pins(void)
             CHECK(hr == E_INVALIDARG && prov == NULL, "PTOpenProvider(v=0) hr=%#lx", (unsigned long)hr);
             prov = (void *)0x1;
             hr = pOpen(L"dummy", 2, &prov);
-            CHECK(hr == (HRESULT)0x80040001u && prov == NULL, "PTOpenProvider(v=2) hr=%#lx", (unsigned long)hr);
+            CHECK(hr == HRESULT_FROM_WIN32(ERROR_INVALID_PRINTER_NAME) && prov == NULL, "PTOpenProvider(v=2) hr=%#lx", (unsigned long)hr);
         }
         FreeLibrary(hpt);
     }

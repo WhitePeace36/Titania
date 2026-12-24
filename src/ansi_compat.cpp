@@ -251,7 +251,7 @@ static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, in
         const char *s = (const char *)data;
         size_t len = 0;
         if (n > 0) { if (!tt_mem_readable(s, (size_t)n)) return unreadable(); len = (size_t)n; }
-        else if (!tt_safe_strnlen(s, 1, 0x100000u, &len)) return unreadable();
+        else if (!tt_safe_strnlen(s, 1, 0x100000u, &len)) return n ? unreadable() : FALSE;   /* length 0 is lstrlenA's: 0 for a bad pointer (own-tests run5, wave_890) */
         else if (len >= 0x100000u) return FALSE;
         tt::A16 u(s, (int)len); w = (const char16_t *)u.c_str();
     }

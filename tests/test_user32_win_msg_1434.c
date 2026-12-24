@@ -410,11 +410,13 @@ static void test_geom_rgn_flash_find(HINSTANCE inst)
     DestroyWindow(pop);
     DestroyWindow(hp);
 
-    /* FindWindowEx(NULL, after, ...) finds message-only windows */
+    /* FindWindowEx(NULL, after a top-level window, ...) does not go on with the message-only windows, without after it finds them
+     * (Win11 26100, both arches: sweep129, own-tests) */
     HWND m1 = CreateWindowExW(0, L"W1434Probe", L"msg_only_1434", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, inst, NULL);
     CHECK(m1 != NULL, "HWND_MESSAGE create failed");
     HWND found = FindWindowExW(NULL, w, L"W1434Probe", L"msg_only_1434");
-    CHECK(found == m1, "FindWindowEx(NULL, after, ...) missed message-only window");
+    CHECK(found == NULL, "FindWindowEx(NULL, after, ...) went on with the message-only windows: %p", (void *)found);
+    CHECK(FindWindowExW(NULL, NULL, L"W1434Probe", L"msg_only_1434") == m1, "FindWindowEx(NULL, NULL, ...) missed message-only window");
     DestroyWindow(m1);
 
     /* EnumThreadWindows on live thread with 0 windows returns TRUE */

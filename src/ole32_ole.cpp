@@ -937,10 +937,10 @@ namespace { struct OLEINPLACEFRAMEINFO_ { UINT cb; BOOL fMDIApp; HWND hwndFrame;
 static WINAPI HRESULT tt_OleTranslateAccelerator(IOleInPlaceFrame_ *frame, const OLEINPLACEFRAMEINFO_ *info, MSG *msg)
 {
     if (!frame || !info || !msg || !tt_mem_readable(info, sizeof(*info)) || !tt_mem_readable(msg, sizeof(*msg))) return E_INVALIDARG_;
-    if (!tt_probe_com_iface(frame, 15, true)) return E_INVALIDARG_;
     WORD cmd = 0;
     int entries = info->cAccelEntries > 0x7fffffffu ? 0x7fffffff : (int)info->cAccelEntries;
-    if (!tt_IsAccelerator(info->haccel, entries, msg, &cmd)) return S_FALSE;
+    if (!tt_IsAccelerator(info->haccel, entries, msg, &cmd)) return S_FALSE;   /* the frame is not looked at */
+    if (!tt_probe_com_iface(frame, 15, true)) return E_INVALIDARG_;
     tt::AppCall app;
     return frame->TranslateAccelerator(msg, cmd);
 }

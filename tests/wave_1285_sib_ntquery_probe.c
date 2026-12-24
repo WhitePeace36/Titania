@@ -82,7 +82,7 @@ int main(void)
             CHECK(pQIP(NULL, 34, NULL, 4, NULL) == ST_INVALID_HANDLE, "QIP(34) NULL,NULL");
             CHECK(pQIP(h_qinfo, 34, NULL, 4, NULL) == ST_ACCESS_VIOLATION, "QIP(34) valid,NULL");
             CHECK(pQIP(h_qlim, 34, NULL, 4, NULL) == ST_ACCESS_DENIED, "QIP(34) qlim,NULL");
-            CHECK(pQIP(NULL, 34, badp, 4, NULL) == ST_ACCESS_VIOLATION, "QIP(34) NULL,badp");
+            CHECK(pQIP(NULL, 34, badp, 4, NULL) == ST_INVALID_HANDLE, "QIP(34) NULL,badp");   /* the handle first (Win11 26100) */
         }
         if (h_qinfo) CloseHandle(h_qinfo);
         if (h_qlim)  CloseHandle(h_qlim);
