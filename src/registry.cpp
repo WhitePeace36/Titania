@@ -6693,6 +6693,13 @@ bool tt_reg_unread(void)
     for (int i = 0; i < 2; i++) if (behind(i) || __atomic_load_n(&reg.hv[i].load_err, __ATOMIC_RELAXED)) return true;
     return false;
 }
+LONG tt_reg_load_error(HANDLE h)
+{
+    TT_REG_CALL;
+    RegRdLock l;
+    Key *k = key_of_ro(l, h);
+    return k ? unread(k) : ERROR_SUCCESS;
+}
 LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
 {
     names.clear();

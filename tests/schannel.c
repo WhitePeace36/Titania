@@ -270,7 +270,7 @@ int main(int argc, char **argv)
         SecBuffer b[4] = { { 3, SECBUFFER_DATA, rbuf }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL } };
         SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
         memcpy(rbuf, "\x17\x03\x03", 3);
-        CHECK(DecryptMessage(&ctx, &d, 0, NULL) == SEC_E_INCOMPLETE_MESSAGE && b[1].BufferType == SECBUFFER_MISSING && b[1].cbBuffer == 2, "incomplete header");
+        CHECK(DecryptMessage(&ctx, &d, 0, NULL) == SEC_E_INCOMPLETE_MESSAGE && b[1].BufferType == SECBUFFER_MISSING && b[1].cbBuffer == 10 /* of 13 (Win11 26100, own-tests schannel.c:272) */, "incomplete header");
 
         /* M3 regression: cBuffers > 0 with pBuffers == NULL, and NULL pvBuffer in EncryptMessage / ISC (raises and codes: this test on Windows 11 26100, q1440 own-tests) */
         SecBufferDesc null_bufs = { SECBUFFER_VERSION, 2, NULL };
