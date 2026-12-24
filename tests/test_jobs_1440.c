@@ -202,10 +202,11 @@ static void job_case(const char *name, const char *exe, const char *what, const 
 /* ---- others ---- */
 static const char o_map[] = "Global\\tt-jobs-1440-o", o_svc[] = "ttjobs1440";
 static const char *const o_name[] = { "the service", "the COM server", "the program of Win32_Process.Create", "the program of runas",
-                                      "the program of CreateProcessWithLogonW", "the program of an MSI custom action", "the program of a deferred one" };
+                                      "the program of CreateProcessWithLogonW", "the program of an MSI custom action", "the program of a deferred one",
+                                      "the program of a DLL action", "the program of a script action" };
 enum { O_ALL = sizeof o_name / sizeof *o_name };
 /* Win11 26100, q1440.start.*: the programs of runas and CreateProcessWithLogonW are in the job of an elevated caller, those of MSI custom
- * actions in nobody's. A caller that is not elevated is not recorded: in doubt nobody is ended */
+ * actions in nobody's. A caller that is not elevated, DLL and script actions are not recorded: in doubt nobody is ended */
 static BOOL o_in_job(int i) { return (i == 3 || i == 4) && IsUserAnAdmin(); }
 static SERVICE_STATUS_HANDLE o_status;
 static DWORD WINAPI o_ctl(DWORD c, DWORD t, void *d, void *x) { (void)c; (void)t; (void)d; (void)x; return 0; }
@@ -246,7 +247,8 @@ static UINT o_sql(MSIHANDLE db, const char *q)
     if (!r) { r = MsiViewExecute(v, 0); MsiCloseHandle(v); }
     return r;
 }
-/* a package that only runs two programs and waits for neither: immediate (226) and deferred without impersonation (3298) */
+/* a package that only runs four programs and waits for none: immediate (226), deferred without impersonation (3298), by a DLL (1: CaShell
+ * of tests/msi_ca.c, ShellExecute) and by a VBScript (38) */
 static UINT o_msi(void)
 {
     static const char *const q[] = {
@@ -264,11 +266,13 @@ static UINT o_msi(void)
         "CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` SHORT NOT NULL PRIMARY KEY `File`)",
         "CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` SHORT NOT NULL, `DiskPrompt` CHAR(64), `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)",
         "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` LONGCHAR PRIMARY KEY `Action`)",
+        "CREATE TABLE `Binary` (`Name` CHAR(72) NOT NULL, `Data` OBJECT NOT NULL PRIMARY KEY `Name`)",
         "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)" };
-    static const struct { const char *name; int at, type; } a[] = { { "CostInitialize", 800, 0 }, { "FileCost", 900, 0 }, { "CostFinalize", 1000, 0 }, { "InstallValidate", 1400, 0 },
-        { "InstallInitialize", 1500, 0 }, { "Run5", 2000, 226 }, { "Run6", 2001, 3298 }, { "InstallFinalize", 6600, 0 } };
-    char dir[MAX_PATH], f[MAX_PATH], x[MAX_PATH + 300];
-    MSIHANDLE db, si;
+    static const struct { const char *name; int at, type; const char *source, *target; } a[] = { { "CostInitialize", 800, 0 }, { "FileCost", 900, 0 }, { "CostFinalize", 1000, 0 }, { "InstallValidate", 1400, 0 },
+        { "InstallInitialize", 1500, 0 }, { "Run5", 2000, 226, "TARGETDIR", "\"%s\" outsider 5" }, { "Run6", 2001, 3298, "TARGETDIR", "\"%s\" outsider 6" },
+        { "Run7", 2002, 1, "CA", "CaShell" }, { "Run8", 2003, 38, "", "CreateObject(\"WScript.Shell\").Run \"\"\"%s\"\" outsider 8\", 0, False" }, { "InstallFinalize", 6600, 0 } };
+    char dir[MAX_PATH], f[MAX_PATH], t[MAX_PATH + 100], x[MAX_PATH + 300];
+    MSIHANDLE db, si, v, rec;
     GetTempPathA(sizeof dir, dir);
     snprintf(f, sizeof f, "%.200s\\tt-jobs-1440.msi", dir);
     UINT r = MsiOpenDatabaseA(f, MSIDBOPEN_CREATE, &db);
@@ -277,9 +281,16 @@ static UINT o_msi(void)
     for (int i = 0; !r && i < (int)(sizeof a / sizeof *a); i++) {
         snprintf(x, sizeof x, "INSERT INTO `InstallExecuteSequence` (`Action`,`Sequence`) VALUES ('%s',%d)", a[i].name, a[i].at);
         r = o_sql(db, x);
-        snprintf(x, sizeof x, "INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES ('%s',%d,'TARGETDIR','\"%s\" outsider %c')", a[i].name, a[i].type, self, a[i].name[3]);
-        if (!r && a[i].type) r = o_sql(db, x);
+        if (r || !a[i].type) continue;
+        snprintf(t, sizeof t, a[i].target, self);
+        snprintf(x, sizeof x, "INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES ('%s',%d,'%s','%s')", a[i].name, a[i].type, a[i].source, t);
+        r = o_sql(db, x);
     }
+    if (r) return r;
+    rec = MsiCreateRecord(1);
+    snprintf(x, sizeof x, "%.*smsi_ca%d.dll", (int)(strrchr(self, '\\') + 1 - self), self, (int)sizeof(void *) * 8);
+    if ((r = MsiRecordSetStreamA(rec, 1, x)) || (r = MsiDatabaseOpenViewA(db, "INSERT INTO `Binary` (`Name`,`Data`) VALUES ('CA',?)", &v))) return r;
+    r = MsiViewExecute(v, rec); MsiCloseHandle(v); MsiCloseHandle(rec);
     if (!r) r = MsiGetSummaryInformationA(db, NULL, 9, &si);
     if (r) return r;
     MsiSummaryInfoSetPropertyA(si, 2, VT_LPSTR, 0, NULL, "Installation Database");
@@ -290,7 +301,8 @@ static UINT o_msi(void)
     MsiSummaryInfoPersist(si); MsiCloseHandle(si);
     r = MsiDatabaseCommit(db); MsiCloseHandle(db);
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
-    if (!r) r = MsiInstallProductA(f, "REBOOT=ReallySuppress");
+    snprintf(x, sizeof x, "REBOOT=ReallySuppress JOBSEXE=\"%s\"", self);
+    if (!r) r = MsiInstallProductA(f, x);
     DeleteFileA(f);
     return r;
 }

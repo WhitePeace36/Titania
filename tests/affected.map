@@ -10354,3 +10354,4 @@ src/wmi.cpp                    ^test_jobs_1440 others\b
 src/shell_ext.cpp              ^test_jobs_1440 (others|runas)\b
 src/advapi32_ext.cpp           ^test_jobs_1440 (others|runas)\b
 src/msi_package.cpp            ^test_jobs_1440 others\b
+tests/msi_ca.c                 ^test_jobs_1440 others\b

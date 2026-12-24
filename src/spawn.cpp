@@ -364,6 +364,7 @@ static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd
 static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life);
 /* set around a CreateProcess that a system process does on Windows (a service, a COM server, WMI, BITS): in none of our jobs */
 __thread bool tt_spawn_no_job;
+namespace msi { extern constinit thread_local int ca_depth; }   /* msi_package.cpp */
 static constexpr uint32_t JOB_EXPORT_FD = 0x80000000u, JOB_EXPORT_LIFE = 0x40000000u;   /* with 'J': the descriptor is the state; the state and the life pipe */
 extern bool tt_object_sd_export(tt_object *o, std::string *out);
 extern bool tt_object_sd_export(tt_object *o, std::string *out, size_t room);
@@ -4036,7 +4037,6 @@ static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life)
     o->u.custom.kind = 'J';
     return o;
 }
-/* the monitor thread (native, no TEB) reports a child's end to the jobs that contain it */
 /* is it a member of jobs with KILL_ON_JOB_CLOSE, all of them ours and still open here: then none of them has ended it */
 static bool jobs_all_open(const tt_object *o)
 {
@@ -4049,6 +4049,7 @@ static bool jobs_all_open(const tt_object *o)
     for (const job *j : all_jobs) for (const job::line &x : j->lines) line = line || x.o == o;
     return line;
 }
+/* the monitor thread (native, no TEB) reports a child's end to the jobs that contain it */
 static void jobs_process_exited(tt_object *o, DWORD code)
 {
     tt::ScopedLock l(job_lock);
@@ -5188,19 +5189,22 @@ static bool job_live_member_locked(const job *j, pid_t pid)
     for (tt_object *m : j->procs) if (m->u.process.pid == pid && !__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE)) return true;
     return false;
 }
+/* what a system process starts on Windows. ca_depth: this thread runs a DLL or script action of an MSI, which has a process of its own there
+ * (its job is not recorded, JBU-1: in doubt nobody ends it). shortcut: not on a thread the action makes itself */
+static bool spawn_no_job(void) { return tt_spawn_no_job || msi::ca_depth > 0; }
 /* parent: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process, or 0: its jobs, not ours (Win11 26100, question 133: explorer.exe as the
  * parent, no job; bug: in our jobs). shortcut: of its jobs those we are in, too; another one it is in is not looked up.
  * Asked before a job's rules (bug: our job's process limit and its denial to break away refused such a child) */
 static size_t own_jobs_locked(DWORD parent)   /* how many of self_jobs, from the outermost, a child gets */
 {
-    size_t n = tt_spawn_no_job ? 0 : self_jobs.size();
+    size_t n = spawn_no_job() ? 0 : self_jobs.size();
     while (parent && n && !job_live_member_locked(self_jobs[n - 1], (pid_t)parent)) n--;
     return n;
 }
 static bool held_job_applies(const tt_spawn_shared *sh, uint32_t i, DWORD parent)
 {
     uint32_t out = JOB_OUT;
-    if (tt_spawn_no_job) return false;
+    if (spawn_no_job()) return false;
     return !parent || (!tt_hbroker_job((pid_t)sh->job_owner[i], sh->job_id[i], (pid_t)parent, JOB_SERVE_IS_MEMBER, &out) && out == JOB_IN);
 }
 static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent)
