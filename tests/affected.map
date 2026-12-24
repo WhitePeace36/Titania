@@ -10949,6 +10949,14 @@ src/rtl_path.cpp               ^test_curdir_1440 race
 src/msvcrt_file.cpp            ^test_curdir_1440 race
 tests/test_curdir_1440.c       ^test_curdir_1440\b
 tests/cwd_race.c               ^test_curdir_1440 race
+# test_links_1440: symbolic links to servers and missing volumes, volume labels, DOS devices, rights of a process handle, SetDllDirectory
+src/kernel32_ext.cpp           ^test_links_1440\b
+src/kernel32_more.cpp          ^test_links_1440 files
+src/kernel32_p3_ext.cpp        ^test_links_1440 files
+src/file_path.cpp              ^test_links_1440 files
+src/shobj.cpp                  ^test_links_1440 files
+src/loader.cpp                 ^test_links_1440 process
+tests/test_links_1440.c        ^test_links_1440\b
 # test_exit_twice_1440: a process that ends on two threads at once (NCD-1)
 src/process_thread.cpp         ^test_exit_twice_1440\b
 src/process_suspend.cpp        ^test_exit_twice_1440\b

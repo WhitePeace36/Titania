@@ -602,7 +602,7 @@ static inline bool tt_upnp_fetch_device_desc(const std::string &location, tt_upn
         tt_upnp_service_desc s;
         tt_upnp_xml_find_tag(svc_blk, "serviceType", 0, s.service_type);
         tt_upnp_xml_find_tag(svc_blk, "serviceId", 0, s.service_id);
-        std::string raw_ctrl, raw_ev, raw_scpd;
+        std::string raw_ctrl;
         if (tt_upnp_xml_find_tag(svc_blk, "controlURL", 0, raw_ctrl)) {
             tt_upnp_url resolved;
             if (tt_upnp_resolve_rel_url(base_url, raw_ctrl, resolved)) {

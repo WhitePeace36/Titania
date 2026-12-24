@@ -19,6 +19,7 @@
 #include "util/acp_cut.h"
 #include "util/dos_device.h"
 #include "util/ldr_walk.h"
+#include "util/locked_copy.h"
 #include "util/proc_numbers.h"
 #include "util/res_lang.h"
 #include "util/win_path.h"
@@ -460,7 +461,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
             }
         }
     }
-    if (!t) {
+    if (!t && tu) {   /* (without tu: a volume that is not there; bug: read through NULL) */
         bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
         if (absolute) {
             if (!save_rt && tu[0] && tu[1] == ':') {
@@ -727,18 +728,23 @@ static WINAPI BOOL tt_SetDefaultDllDirectories(DWORD flags)
     return TRUE;
 }
 extern void tt_dll_dir_set(const char *unix_dir);   /* loader.cpp: searched in the standard search too */
-static WCHAR set_dll_dir[1024];
+static struct dll_dir_text { WCHAR s[1024]; } set_dll_dir;
+static pthread_mutex_t set_dll_dir_lock = PTHREAD_MUTEX_INITIALIZER;   /* taken inside tt_loader_lock */
 /* one directory: a list (';') or one too long is ERROR_INVALID_PARAMETER, and the previous one stays (Windows) */
 static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
 {
     size_t n = dir ? tt_wcslen(dir) : 0;
     if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    for (size_t i = 0; i < n; i++) if (dir[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    char *u = n ? w2unix(dir) : nullptr;
-    tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
+    dll_dir_text text = {};
+    if (n) memcpy(text.s, dir, n * 2);
+    for (size_t i = 0; i < n; i++) if (text.s[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    char *u = n ? w2unix(text.s) : nullptr;
+    {   /* one step (bug: GetDllDirectory in another thread gave a mixture of two folders, two setters left the loader with another one) */
+        tt::ScopedLock both(tt_loader_lock), l(set_dll_dir_lock);
+        tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
+        set_dll_dir = text;
+    }
     free(u);
-    if (n) memcpy(set_dll_dir, dir, (n + 1) * 2);
-    else set_dll_dir[0] = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_acp2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
@@ -746,16 +752,18 @@ static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_ac
  * buffer of size 0 is left untouched: Wine's module tests mark clearing it as broken, XP/2003 only) */
 static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 {
-    size_t n = tt_wcslen(set_dll_dir);
+    const dll_dir_text text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
+    size_t n = tt_wcslen(text.s);
     tt_set_last_error(0);
     if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)n + 1; }
-    memcpy(buf, set_dll_dir, (n + 1) * 2);
+    memcpy(buf, text.s, (n + 1) * 2);
     return (DWORD)n;
 }
 /* the same in the ANSI code page: lengths in bytes */
 static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
 {
-    char *a = tt_w2acp(set_dll_dir, -1);
+    const dll_dir_text text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
+    char *a = tt_w2acp(text.s, -1);
     size_t n = a ? strlen(a) : 0;
     DWORD r;
     if (len < n + 1) { if (buf && len) buf[0] = 0; r = (DWORD)n + 1; }
@@ -2091,13 +2099,14 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 
 /* ------------------------------------------------------------------ psapi (K32*) */
 
-static bool psapi_check_proc(HANDLE p, DWORD need = 0x0410u, bool any_of = false)
+/* The rights Windows 11 26100 asks for (run17 sweep212 q1440.limited.*): one of `query`, and `read`. bug: PROCESS_QUERY_LIMITED_INFORMATION was never enough */
+static bool psapi_check_proc(HANDLE p, DWORD query = 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */, DWORD read = 0x10 /* PROCESS_VM_READ */)
 {
     if (p == (HANDLE)(LONG_PTR)-1) return true;
     tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return false; }
     DWORD granted = tt_handle_access(p);
-    if (granted && (any_of ? !(granted & need) : (granted & need) != need)) {
+    if (granted && (!(granted & query) || (granted & read) != read)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
@@ -2341,7 +2350,7 @@ DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v)
 }
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
-    if (!psapi_check_proc(p)) return 0;
+    if (!psapi_check_proc(p, h ? 0x400 /* (recorded only without a module) */ : 0x1400)) return 0;
     std::u16string name;
     DWORD rpid = 0;
     bool found = false;
@@ -2470,7 +2479,7 @@ static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
-    if (!psapi_check_proc(p)) return 0;
+    if (!psapi_check_proc(p, h ? 0x400 : 0x1400, h ? 0x10 : 0)) return 0;
     DWORD saved = tt_get_last_error();
     WCHAR w[2048];
     DWORD n = psapi_module_filename_w(p, h, w, 2048);
@@ -2486,7 +2495,7 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
 static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
-    if (!psapi_check_proc(p)) return 0;
+    if (!psapi_check_proc(p, h ? 0x400 : 0x1400, h ? 0x10 : 0)) return 0;
     DWORD saved = tt_get_last_error();
     WCHAR w[2048];
     DWORD n = psapi_module_filename_w(p, h, w, 2048);
@@ -2540,7 +2549,7 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD l
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
         return get_proc_image_filename_via_nt(fn, p, buf, len);
-    if (!psapi_check_proc(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true)) return 0;
+    if (!psapi_check_proc(p, 0x1400, 0)) return 0;
     DWORD saved = tt_get_last_error();
     WCHAR w[1024];
     DWORD n = psapi_module_filename_w(p, NULL, w, 1024);
@@ -2628,7 +2637,7 @@ struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
 static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *mi, DWORD cb)
 {
     if (cb < sizeof *mi) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    if (!psapi_check_proc(p)) return FALSE;
+    if (!psapi_check_proc(p, 0x400 /* (whether the limited right is enough is not recorded) */)) return FALSE;
     MODULEINFO_ info = {};
     DWORD rpid = 0;
     bool found = false;
@@ -4507,16 +4516,8 @@ static WINAPI LONG tt_WerUnregisterCustomMetadata(const WCHAR *key)
     if (wer_meta) for (size_t i = 0; i < wer_meta->size(); i++) if ((*wer_meta)[i].first == k) { wer_meta->erase(wer_meta->begin() + (long)i); return 0; }
     return (LONG)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
 }
-/* QuirkIsEnabled: queries Windows app-compat quirk ID (accepts either a quirk ID integer or a pointer to a DWORD quirk ID) */
-static WINAPI BOOL tt_QuirkIsEnabled(ULONG_PTR quirk)
-{
-    if (!quirk) return FALSE;
-    DWORD id = (DWORD)quirk;
-    if (quirk >= 0x10000u && tt_mem_readable((const void *)quirk, sizeof(DWORD)))
-        memcpy(&id, (const void *)quirk, sizeof id);
-    /* Titania targets Windows 10 22H2 (19045) with no legacy app-compat quirks active */
-    return (id == 0) ? FALSE : FALSE;
-}
+/* QuirkIsEnabled: no app-compat quirk is on */
+static WINAPI BOOL tt_QuirkIsEnabled(ULONG_PTR quirk) { (void)quirk; return FALSE; }
 
 /* ------------------------------------------------------------------ memory resource notifications */
 
@@ -4892,7 +4893,7 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
     }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
     if (p != (HANDLE)(LONG_PTR)-1) {
         if (!tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-        if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+        if (!tt_process_access_ok(p, policy == 0 ? 0x400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION; DEP: sweep212 q1440.limited.* */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     }
     if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* ProcessUserPointerAuthPolicy: ARM64 only */
     if (!tt_mem_writable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
@@ -5013,7 +5014,8 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
             }
             if (f) fclose(f);
         }
-        if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5)) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
+        extern bool tt_shobj_host_path(const char *path);   /* shobj.cpp */
+        if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5) || tt_shobj_host_path(unix_path.c_str())) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
     }
     std::u16string nt;
     if (!win_path.empty()) {
