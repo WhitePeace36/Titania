@@ -3403,18 +3403,22 @@ static void narrow_amd64_to_wow64(WOW64_CONTEXT_ *dst, const CONTEXT &src)
 } // namespace
 #endif
 
+/* with CONTEXT_XSTATE c is a tt_ctx_ymm's (remote_thread.h) */
 BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
 {
+    [[maybe_unused]] tt_ymm *const ymm = tt_ctx_ymm_of(c);   /* (i386: tt_ctx_len is enough) */
     if (t->u.thread.byid) {
 #ifdef __x86_64__
         if (t->u.thread.machine == 0x14Cu) {
             /* 64-bit caller inspecting/updating a 32-bit WOW64 remote thread */
-            WOW64_CONTEXT_ w32 = {};
+            tt_ctx_ymm<WOW64_CONTEXT_> a = {};
+            WOW64_CONTEXT_ &w32 = a.c;
             if (!set) {
-                w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
-                DWORD out = 0, err = byid_call(t, TT_MT_GETCTX, 1, &w32, sizeof w32, 0x14Cu, &out);
+                w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags) | (ymm ? TT_CTX_XSTATE : 0);
+                DWORD out = 0, err = byid_call(t, TT_MT_GETCTX, 1, &w32, tt_ctx_len(&w32), 0x14Cu, &out);
                 if (err) { tt_set_last_error(err); return FALSE; }
                 widen_wow64_to_amd64(c, w32);
+                if (ymm) *ymm = a.y;
                 return TRUE;
             }
             DWORD parts = (c->ContextFlags & 0x00100000u) ? (c->ContextFlags & 0x3Fu) : 0;
@@ -3424,7 +3428,8 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
                 if (gerr) { tt_set_last_error(gerr); return FALSE; }
             }
             narrow_amd64_to_wow64(&w32, *c);
-            DWORD out = 0, err = byid_call(t, TT_MT_SETCTX, 0, &w32, sizeof w32, 0x14Cu, &out);
+            if (ymm) { w32.ContextFlags |= TT_CTX_XSTATE; a.y = *ymm; }
+            DWORD out = 0, err = byid_call(t, TT_MT_SETCTX, 0, &w32, tt_ctx_len(&w32), 0x14Cu, &out);
             if (err) { tt_set_last_error(err); return FALSE; }
             return TRUE;
         }
@@ -3432,7 +3437,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         /* a thread of the other runtime: its CONTEXT is not ours (Wow64GetThreadContext reads a 32-bit one); a 32-bit
          * process asking for a 64-bit thread's is ERROR_INVALID_PARAMETER (Windows WOW64) */
         if (t->u.thread.machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER); return FALSE; }
-        DWORD out, err = byid_call(t, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, sizeof *c, TT_64 ? 0x8664u : 0x14Cu, &out);
+        DWORD out, err = byid_call(t, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, tt_ctx_len(c), TT_64 ? 0x8664u : 0x14Cu, &out);
         if (err) { tt_set_last_error(err); return FALSE; }
         if (!set && (c->ContextFlags & 0x40000000u /* CONTEXT_EXCEPTION_REQUEST */))
             c->ContextFlags = (c->ContextFlags & ~(DWORD)0x18000000u) | 0x88000000u /* CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE */;
@@ -3444,6 +3449,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     uint32_t st = rthread_state_wait(t);
     extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
     if (st == TT_MAIN_READY) {   /* not started: its initial context, which SetThreadContext changes for the start */
+        /* shortcut: tt_spawn_shared has no room for YMM upper halves: those set before the start are lost, the rest is set; upgrade when a program does it (CONF-A2) */
 #ifdef __x86_64__
         if (sh->ctx_machine == 0x14Cu) {
             WOW64_CONTEXT_ w32 = {};
@@ -3486,12 +3492,14 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     if (st != TT_MAIN_RUNNING) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
 #ifdef __x86_64__
     if (sh->ctx_machine == 0x14Cu) {
-        WOW64_CONTEXT_ w32 = {};
+        tt_ctx_ymm<WOW64_CONTEXT_> a = {};
+        WOW64_CONTEXT_ &w32 = a.c;
         if (!set) {
-            w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
-            DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 1, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
+            w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags) | (ymm ? TT_CTX_XSTATE : 0);
+            DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 1, &w32, tt_ctx_len(&w32), 0x14Cu, &out, NULL, NULL, NULL);
             if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
             widen_wow64_to_amd64(c, w32);
+            if (ymm) *ymm = a.y;
             return TRUE;
         }
         DWORD parts = (c->ContextFlags & 0x00100000u) ? (c->ContextFlags & 0x3Fu) : 0;
@@ -3501,7 +3509,8 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
             if (gerr) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : gerr); return FALSE; }
         }
         narrow_amd64_to_wow64(&w32, *c);
-        DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_SETCTX, 0, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
+        if (ymm) { w32.ContextFlags |= TT_CTX_XSTATE; a.y = *ymm; }
+        DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_SETCTX, 0, &w32, tt_ctx_len(&w32), 0x14Cu, &out, NULL, NULL, NULL);
         if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
         return TRUE;
     }

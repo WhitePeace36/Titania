@@ -530,8 +530,9 @@ extern "C" bool tt_any_open_file_under(const char *dir_unix)
 }
 extern ULONG tt_mitigation_flags(int policy);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-static WINAPI __attribute__((noinline, cold)) void handle_close_maybe_raise(NTSTATUS st)
+static WINAPI __attribute__((noinline, cold)) void handle_close_maybe_raise(HANDLE h, NTSTATUS st)
 {
+    if (!h) return;   /* never for NULL (recorded, sweep335; exception.c:13157) */
     if ((st == (NTSTATUS)0xC0000008 || st == (NTSTATUS)0xC0000235) &&
         (__atomic_load_n(&tt_dbg_on, __ATOMIC_RELAXED) || (tt_mitigation_flags(3) & 1u)))
         tt_RaiseException((DWORD)st, 0, 0, nullptr);
@@ -540,7 +541,7 @@ NTSTATUS tt_handle_close_nt(HANDLE h) { return handle_close_impl(h, nullptr); }
 extern "C" WINAPI __attribute__((noinline)) NTSTATUS tt_handle_close_nt_ms(HANDLE h)
 {
     NTSTATUS st = handle_close_impl(h, nullptr);
-    if (__builtin_expect(st != 0, 0)) handle_close_maybe_raise(st);
+    if (__builtin_expect(st != 0, 0)) handle_close_maybe_raise(h, st);
     return st;
 }
 
@@ -692,22 +693,21 @@ static WINAPI __attribute__((noinline, cold)) BOOL close_std_handle(int i)
     tt_std_handle_adopt(i, NULL);
     return tt_CloseHandle(h);
 }
-static WINAPI __attribute__((noinline, cold)) BOOL close_handle_fail_ms(NTSTATUS st)
+static WINAPI __attribute__((noinline, cold)) BOOL close_handle_fail_ms(HANDLE h, NTSTATUS st)
 {
-    handle_close_maybe_raise(st);
+    handle_close_maybe_raise(h, st);
     tt_set_last_nt_error(st);
     return FALSE;
 }
 static WINAPI __attribute__((noinline, no_stack_protector)) BOOL close_handle_local_ms(HANDLE h)
 {
     NTSTATUS st = handle_close_impl(h, nullptr);
-    if (__builtin_expect(st != 0, 0)) return close_handle_fail_ms(st);
+    if (__builtin_expect(st != 0, 0)) return close_handle_fail_ms(h, st);
     return TRUE;
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_CloseHandle(HANDLE h)
 {
-    LONG_PTR hv = (LONG_PTR)h;
-    if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return TRUE;
+    if ((ULONG_PTR)h >= (ULONG_PTR)-6) return TRUE;   /* (-3 too: recorded, sweep335) */
     int si = std_index(h);
     if (__builtin_expect(si >= 0, 0)) return close_std_handle(si);
     static void *s_ntclose;
@@ -2223,13 +2223,14 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
         }
         apc_unlock(t);
         free(a);
-#ifdef __x86_64__
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
          * (instrcb.cpp) */
+#ifdef __x86_64__
         extern void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
         tt_instr_apc(fn, arg);
 #else
-        fn(arg);
+        extern bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
+        if (!tt_instr_apc(fn, arg)) return;   /* NtContinue without its alertable flag: the next one waits */
 #endif
     }
 }

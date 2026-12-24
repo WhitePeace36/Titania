@@ -16,6 +16,7 @@
 #include "util/sa_copy.h"
 #include "proclist.h"
 #include "nt_internal.h"
+#include "remote_thread.h"
 #include <algorithm>
 #include <sched.h>
 #include <string>
@@ -489,9 +490,9 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
         TT_TRACE("NtSuspendThread(self h=%p, prev=%p, win32_start=%p, main_entry=%p, ldr_ep=%p) from %p\n",
                  h, prev, w32, m_entry, ldr_ep, tt_sud_unwrap_caller(__builtin_return_address(0)));
     }
-    API(st_, "kernel32", SuspendThread, DWORD (WINAPI *SuspendThread_t)(HANDLE));
+    extern WINAPI DWORD tt_SuspendThread(HANDLE h);   /* (not looked up by name: strcmp changed the program's xmm0-3, exception.c:10866) */
     KeepLastError keep;
-    DWORD n = st_(h);
+    DWORD n = tt_SuspendThread(h);
     if (n == 0xFFFFFFFF) {
         NTSTATUS err = last_status();
         if (__builtin_expect(tt_debug, 0))
@@ -827,7 +828,9 @@ static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe
         if (parts & 0x08u) {
             memcpy(w32.ExtendedRegisters, &local.FltSave, sizeof w32.ExtendedRegisters);
         }
-        if (!tt_rthread_context_machine(r.get(), &w32, sizeof w32, 0x14Cu, true)) return last_status();
+        tt_ctx_ymm<WOW64_CONTEXT_> a;
+        if (y.state) { a.c = w32; a.c.ContextFlags |= TT_CTX_XSTATE; a.y = y; }
+        if (!tt_rthread_context_machine(r.get(), y.state ? &a.c : &w32, y.state ? sizeof a : sizeof w32, 0x14Cu, true)) return last_status();
         extern void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32);
         tt_ntdll_sync_remote_wow64_cpu_area(r.get(), nullptr);
         return ST_SUCCESS;

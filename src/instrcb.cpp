@@ -532,14 +532,106 @@ TT_EXPORTS("ntdll", instrcb, { "KiUserApcDispatcher", (void *)tt_KiUserApcDispat
            { "LdrInitializeThunk", (void *)tt_LdrInitializeThunk })
 #else
 LONG tt_instr_set(void *) { return (LONG)0xC00000BB; }
-static WINAPI void tt_KiUserApcDispatcher_i386(void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR), ULONG_PTR ctx, ULONG_PTR a1, ULONG_PTR a2, void *trap_ctx)
+extern void *tt_ntdll_export(const char *name);   /* debugapi.cpp */
+extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
+/* User APCs of a 32-bit program, as Windows delivers them (exception.c:2286-2404): KiUserApcDispatcher is entered with this at esp,
+ * calls the routine and goes on with NtContinue(&ctx, alertable), which comes back to tt_instr_apc_call. */
+struct apc_frame { void *fn; ULONG_PTR a[3]; ULONG alertable; CONTEXT ctx; LONG ex[8]; /* CONTEXT_EX */ };
+struct apc_cb_data { ULONG_PTR Parameter; CONTEXT *ContextRecord; ULONG_PTR Reserved0, Reserved1; };   /* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT */
+static_assert(sizeof(apc_frame) == 0x300 && offsetof(apc_frame, alertable) == 0x10 && offsetof(apc_frame, ctx) == 0x14, "the assembly below");
+extern "C" {
+extern __attribute__((visibility("hidden"))) char tt_KiUserApcDispatcher[], tt_instr_apc_resume[];
+/* true: the next queued one may follow (the alertable flag that NtContinue got, seh32.cpp) */
+__attribute__((visibility("hidden"))) bool tt_instr_apc_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, apc_cb_data *d);
+/* r: tt_instr_apc_call's frame, edi, esi, ebx, ebp, return address and arguments */
+__attribute__((visibility("hidden"), used)) void tt_instr_apc_setup(apc_frame *f, const DWORD *r)
 {
-    if (fn) fn(ctx, a1, a2);
-    if (trap_ctx) {
-        typedef LONG (WINAPI *nt_cont_t)(void *, uint8_t);
-        static void *slot_;
-        if (auto cont = (nt_cont_t)tt_cached_builtin(&slot_, "ntdll", "NtContinue")) cont(trap_ctx, 1 /* TestAlert = TRUE */);
-    }
+    CONTEXT &c = f->ctx;
+    tt_capture_fp_context32(&c);
+    c.ContextFlags = CONTEXT_FULL | 0x2Cu;   /* segments, x87 and XMM */
+    c.Dr0 = c.Dr1 = c.Dr2 = c.Dr3 = c.Dr6 = c.Dr7 = 0;
+    __asm__("movl %%gs, %0\n movl %%fs, %1\n movl %%es, %2\n movl %%ds, %3\n movl %%cs, %4\n movl %%ss, %5"
+            : "=r"(c.SegGs), "=r"(c.SegFs), "=r"(c.SegEs), "=r"(c.SegDs), "=r"(c.SegCs), "=r"(c.SegSs));
+    c.Edi = r[0]; c.Esi = r[1]; c.Ebx = r[2];
+    c.Edx = c.Ecx = c.Eax = 0;               /* Eax: tt_instr_apc_call's result */
+    c.Ebp = (DWORD)(uintptr_t)(r + 3); c.Eip = (DWORD)(uintptr_t)tt_instr_apc_resume; c.Esp = (DWORD)(uintptr_t)(f + 1);
+    c.EFlags = __builtin_ia32_readeflags_u32();
+    const LONG size = sizeof c;
+    const LONG ex[8] = { -size, size + 0x20, -size, size, 0x21, 0, 0, 0 };   /* All, Legacy, no XState (RtlInitializeExtendedContext) */
+    memcpy(f->ex, ex, sizeof ex);
+    f->fn = (void *)(uintptr_t)r[6]; memcpy(f->a, r + 7, sizeof f->a);
+    f->alertable = 1;
+    if (r[10]) ((apc_cb_data *)(uintptr_t)r[10])->ContextRecord = &c;
+}
+/* through ntdll's export: a hook on NtContinue sees it, as Windows' dispatcher calls ZwContinue */
+__attribute__((visibility("hidden"), used)) void tt_instr_apc_continue(CONTEXT *ctx, ULONG alertable)
+{
+    static void *const cont = tt_ntdll_export("NtContinue");
+    ((LONG (WINAPI *)(CONTEXT *, ULONG))cont)(ctx, alertable);
+}
+}
+__asm__(".pushsection .text\n"
+        ".globl tt_instr_apc_call\n.hidden tt_instr_apc_call\n.type tt_instr_apc_call,@function\n"
+        "tt_instr_apc_call:\n"
+        "    .cfi_startproc\n"
+        "    pushl %ebp\n"
+        "    .cfi_def_cfa_offset 8\n"
+        "    .cfi_offset %ebp, -8\n"
+        "    movl %esp, %ebp\n"
+        "    .cfi_def_cfa_register %ebp\n"
+        "    pushl %ebx\n"
+        "    .cfi_offset %ebx, -12\n"
+        "    pushl %esi\n"
+        "    .cfi_offset %esi, -16\n"
+        "    pushl %edi\n"
+        "    .cfi_offset %edi, -20\n"
+        "    movl %esp, %eax\n"
+        "    subl $0x300, %esp\n"
+        "    andl $-16, %esp\n"
+        "    movl %esp, %edx\n"
+        "    subl $8, %esp\n"
+        "    pushl %eax\n"
+        "    pushl %edx\n"
+        "    call tt_instr_apc_setup\n"
+        "    addl $16, %esp\n"
+        "    jmp *8(%ebp)\n"
+        ".globl tt_instr_apc_resume\n.hidden tt_instr_apc_resume\n"
+        "tt_instr_apc_resume:\n"
+        "    leal -12(%ebp), %esp\n"
+        "    popl %edi\n"
+        "    popl %esi\n"
+        "    popl %ebx\n"
+        "    popl %ebp\n"
+        "    .cfi_def_cfa %esp, 4\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size tt_instr_apc_call, .-tt_instr_apc_call\n"
+        /* ntdll!KiUserApcDispatcher: a routine of one argument (QueueUserAPC's) leaves two of the three: edi finds the rest */
+        ".globl tt_KiUserApcDispatcher\n.hidden tt_KiUserApcDispatcher\n.type tt_KiUserApcDispatcher,@function\n"
+        "tt_KiUserApcDispatcher:\n"
+        "    popl %eax\n"
+        "    movl %esp, %edi\n"
+        "    cld\n"
+        "    call *%eax\n"
+        "    leal 0x10(%edi), %eax\n"       /* &ctx */
+        "    pushl 0x0c(%edi)\n"            /* alertable */
+        "    pushl %eax\n"
+        "    call tt_instr_apc_continue\n"
+        "    ud2\n"
+        ".size tt_KiUserApcDispatcher, .-tt_KiUserApcDispatcher\n"
+        ".popsection\n");
+bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+{
+    extern bool tt_apc3_unwrap(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg,
+                               void **real_fn, ULONG_PTR *a1, ULONG_PTR *a2, ULONG_PTR *a3, ULONG *flags_out);
+    static void *const kuad = tt_ntdll_export("KiUserApcDispatcher");   /* (a hook writes its jump there) */
+    void *real = (void *)fn;
+    ULONG_PTR a1 = arg, a2 = 0, a3 = 0;
+    ULONG flags = 0;
+    tt_apc3_unwrap(fn, arg, &real, &a1, &a2, &a3, &flags);
+    apc_cb_data d = { a2, nullptr, 0, 0 };
+    const bool data = flags & 0x00010000u;
+    return tt_instr_apc_call(kuad, real, a1, data ? (ULONG_PTR)&d : a2, a3, data ? &d : nullptr);
 }
 static WINAPI void tt_LdrInitializeThunk_i386(void *ctx, void *base, ULONG_PTR a3, ULONG_PTR a4)
 {
@@ -549,6 +641,6 @@ static WINAPI void tt_LdrInitializeThunk_i386(void *ctx, void *base, ULONG_PTR a
     if (auto fn = (nt_cont_t)tt_cached_builtin(&slot_, "ntdll", "NtContinue")) fn(ctx, 0);
 }
 TT_EXPORTS("ntdll", instrcb,
-    { "KiUserApcDispatcher", (void *)tt_KiUserApcDispatcher_i386 },
+    { "KiUserApcDispatcher", (void *)tt_KiUserApcDispatcher },
     { "LdrInitializeThunk", (void *)tt_LdrInitializeThunk_i386 })
 #endif

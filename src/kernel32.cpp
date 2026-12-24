@@ -1247,7 +1247,12 @@ static bool ods_raised(ods_raise r) { DWORD code; return tt_seh_guard(ods_raise_
 /* the ANSI string (w: the string OutputDebugStringW had, for the log) */
 static void ods_ansi(LPCSTR s, size_t n, LPCWSTR w)
 {
-    if (ods_raised({ 0x40010006 /* DBG_PRINTEXCEPTION_C */, 2, { (ULONG_PTR)n + 1, (ULONG_PTR)s } }) || !tt_debug) return;
+    if (ods_raised({ 0x40010006 /* DBG_PRINTEXCEPTION_C */, 2, { (ULONG_PTR)n + 1, (ULONG_PTR)s } })) return;
+    if (tt_dbg_on) {   /* the debugger refused it: DbgPrint raises it again, to the debugger too (recorded: q1440.later.*.answered_NOT_HANDLED, exception.c:13128) */
+        static void *slot;
+        if (auto print = (ULONG (CDECL *)(const char *, ...))tt_cached_builtin(&slot, "ntdll", "DbgPrint")) print("%s", s);
+    }
+    if (!tt_debug) return;
     char *u = w ? tt_w2u(w, -1) : nullptr;   /* bug: OutputDebugStringW's text was converted from the ANSI code page again */
     debug_string(w ? u : (const char *)tt::AU(s));   /* the ANSI code page, logged as UTF-8 */
     free(u);

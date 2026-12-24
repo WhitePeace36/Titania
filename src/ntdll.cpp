@@ -1210,8 +1210,7 @@ static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUT
 extern "C" WINAPI NTSTATUS tt_handle_close_nt_ms(HANDLE h);   /* sync.cpp: 0-spill ms_abi close */
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtClose(HANDLE h)
 {
-    LONG_PTR hv = (LONG_PTR)h;
-    if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return ST_SUCCESS;
+    if ((ULONG_PTR)h >= (ULONG_PTR)-6) return ST_SUCCESS;   /* (-3 too: recorded, sweep335) */
     return (NTSTATUS_)tt_handle_close_nt_ms(h);
 }
 void tt_nt_dir_object_destroyed(tt_object *o)

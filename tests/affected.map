@@ -10561,3 +10561,16 @@ src/util/told_version.h           ^test_told_version_1440\b
 src/version.cpp                   ^(test_told_version_1440|user32 resources|presentation leak|redist dotnet48 (programs|missing))\b
 tests/test_told_version_1440.c    ^test_told_version_1440\b
 tests/windows10_manifest.rc       ^(test_told_version_1440|kernelext|wave_906)\b
+src/debugapi.cpp               ^test_debug_answers_1440\b
+src/hbroker.cpp                ^test_debug_answers_1440\b
+src/instrcb.cpp                ^test_debug_answers_1440\b
+src/kernel32.cpp               ^test_debug_answers_1440\b
+src/ntdll_rtl_ext.cpp          ^test_debug_answers_1440\b
+src/ntdll_thread.cpp           ^test_debug_answers_1440\b
+src/process_suspend.cpp        ^test_debug_answers_1440\b
+src/process_thread.cpp         ^test_debug_answers_1440\b
+src/seh32.cpp                  ^test_debug_answers_1440\b
+src/spawn.cpp                  ^test_debug_answers_1440\b
+src/sync.cpp                   ^test_debug_answers_1440\b
+src/remote_thread.h            ^test_debug_answers_1440\b
+tests/test_debug_answers_1440.c ^test_debug_answers_1440\b

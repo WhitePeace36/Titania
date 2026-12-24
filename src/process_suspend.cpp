@@ -1,5 +1,6 @@
 /* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
+#include "remote_thread.h"
 #include "process_internal.h"
 #include "util/call_site.h"
 #include "util/count_lock.h"
@@ -1997,7 +1998,7 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
     if (tt_thread_obj_remote(o.get())) return tt_rthread_suspend(o.get(), true);
     return resume_thread(o->u.thread.t);
 }
-static WINAPI DWORD tt_SuspendThread(HANDLE h)
+WINAPI DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) {
@@ -2016,6 +2017,12 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
 bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 {
     if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
+#if !TT_64
+    /* the first suspension of a thread: memset left its own value in the program's xmm0 (exception.c:10866; nothing else on this way writes one) */
+    alignas(16) uint8_t fx[512];
+    const bool first = !__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
+    if (first) __asm__ volatile("fxsave %0" : "=m"(fx));
+#endif
     if (!__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) {
         if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
             memset(c, 0, sizeof(CONTEXT));
@@ -2033,6 +2040,9 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
         if (n) memset(n, 0, PE_RECS * sizeof(pe_rec));
         if (n && !__atomic_compare_exchange_n(&pe_recs, &none, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);
     }
+#if !TT_64
+    if (first) __asm__ volatile("fxrstor %0" : : "m"(fx));
+#endif
     t->susp_slow = false;
     *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST)) futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
@@ -2728,9 +2738,15 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
         if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
-        /* shortcut: no YMM upper halves across processes (a Get reports them in their initial state, a Set's are not
-         * loaded); upgrade when a debugger of another process needs them (the broker would carry them) */
-        return tt_rthread_context(href.get(), c, set);
+        const DWORD xs = c->ContextFlags & TT_CTX_XSTATE;
+        tt_ctx_ymm<CONTEXT> a;   /* (c is the program's: only the CONTEXT itself) */
+        memcpy(&a.c, c, sizeof a.c);
+        if (!ymm) a.c.ContextFlags &= ~TT_CTX_XSTATE;
+        else if (set) a.y = *ymm;
+        else a.y.state = 0;
+        if (!tt_rthread_context(href.get(), &a.c, set)) return FALSE;
+        if (!set) { a.c.ContextFlags |= xs; memcpy(c, &a.c, sizeof a.c); if (ymm) *ymm = a.y; }
+        return TRUE;
     }
     if (!t || !c) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }

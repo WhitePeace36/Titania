@@ -2538,8 +2538,12 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     if (!ymmh) ymmh = tt_xstate_raise_ymmh(ymmh_buf);
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
-    if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
-    else if (deliver_apc) tt_run_apcs();
+    if (test_alert || deliver_apc) {
+        extern __attribute__((visibility("hidden"))) char tt_instr_apc_resume[];
+        if (local_ctx.Eip == (DWORD)(uintptr_t)tt_instr_apc_resume) local_ctx.Eax = 1;   /* the end of an APC: the next one comes from sync.cpp's loop, not nested in here */
+        else if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+        else tt_run_apcs();
+    }
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont32_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue32(&local_ctx);
     /* The debug registers alone, with either architecture's bit or none: they are applied and the call returns (recorded, q1440.handler.NtContinue) */
