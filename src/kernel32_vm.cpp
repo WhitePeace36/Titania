@@ -4096,6 +4096,7 @@ static inline void maybe_shrink_stack_limit(uintptr_t a, size_t len, DWORD prot)
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
+    struct keep_errno { int e = errno; ~keep_errno() { errno = e; } } keep_;   /* no Win32 call touches the C runtime's errno (Win11 26100, sweep450 keeps.*) */
     vm_change changed_;   /* (when it returns) */
     *err = 0;
     if (!size || size > tt_max_app_address() + 1) { *err = (ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */

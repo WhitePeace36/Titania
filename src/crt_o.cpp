@@ -228,6 +228,56 @@ template <size_t K> static CDECL uintptr_t call_back(uintptr_t a, uintptr_t b, u
 }
 template <size_t... K> static void *call_back_at(size_t k, std::index_sequence<K...>) { void *const f[] = { (void *)call_back<K>... }; return f[k]; }
 
+/* The names that touch errno only when something is wrong and are called all the time: what is right goes straight on, the rest through the
+ * stub as every other name. A failed attempt has changed nothing: HeapAlloc keeps errno. tolower and toupper: a byte only reads a table */
+extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);   /* kernel32_heap.cpp */
+static const char *const quick[] = { "malloc", "_malloc_base", "calloc", "_calloc_base", "tolower", "toupper" };
+extern "C" { __attribute__((visibility("hidden"), used)) void *tt_crt_o_quick_stub[std::size(quick)], *tt_crt_o_quick_body[std::size(quick)]; }
+template <size_t K> static CDECL __attribute__((no_stack_protector)) void *o_malloc(size_t n)
+{
+    void *p = tt_heap_alloc_ms(n ? n : 1, false);
+    return __builtin_expect(p != nullptr, 1) ? p : ((void *(CDECL *)(size_t))tt_crt_o_quick_stub[K])(n);
+}
+template <size_t K> static CDECL __attribute__((no_stack_protector)) void *o_calloc(size_t a, size_t b)
+{
+    size_t n;
+    if (__builtin_expect(__builtin_mul_overflow(a, b, &n), 0)) n = (size_t)-1;   /* as much as nobody has: the same answer */
+    void *p = tt_heap_alloc_ms(n ? n : 1, true);
+    return __builtin_expect(p != nullptr, 1) ? p : ((void *(CDECL *)(size_t, size_t))tt_crt_o_quick_stub[K])(n, 1);
+}
+extern "C" { __attribute__((visibility("hidden"))) extern const char tt_crt_o_tolower[], tt_crt_o_toupper[]; }
+#ifdef __x86_64__   /* (GCC gives a function that only jumps on a stack frame) */
+#define O_CASE(name, at) __asm__(".text\n .balign 16\n .type " #name ", @function\n" #name ": cmpl $0xff, %ecx\n ja 1f\n" \
+    " jmp *tt_crt_o_quick_body+8*" #at "(%rip)\n1: jmp *tt_crt_o_quick_stub+8*" #at "(%rip)\n .size " #name ", .-" #name)
+#else
+#define O_CASE(name, at) __asm__(".text\n .balign 16\n .type " #name ", @function\n" #name ": call 5f\n5: popl %ecx\n cmpl $0xff, 4(%esp)\n ja 1f\n" \
+    " jmp *tt_crt_o_quick_body+4*" #at "-5b(%ecx)\n1: jmp *tt_crt_o_quick_stub+4*" #at "-5b(%ecx)\n .size " #name ", .-" #name)
+#endif
+O_CASE(tt_crt_o_tolower, 4); O_CASE(tt_crt_o_toupper, 5);
+static const void *const quick_fn[] = { (void *)o_malloc<0>, (void *)o_malloc<1>, (void *)o_calloc<2>, (void *)o_calloc<3>, tt_crt_o_tolower, tt_crt_o_toupper };
+static_assert(std::size(quick_fn) == std::size(quick));
+
+/* no stub, so as fast as the plain name: bodies that touch neither errno nor a handler (test_crt_o_1440 plain calls each one with bad arguments, and
+ * no recorded row of Windows shows one of them doing it), and what runs the program's code or does not come back */
+static const char *const plain[] = {
+    "___lc_codepage_func", "___lc_collate_cp_func", "___lc_locale_name_func", "___mb_cur_max_func", "__acrt_iob_func", "__daylight", "__dstbias",
+    "__p___argc", "__p___argv", "__p___wargv", "__p__acmdln", "__p__commode", "__p__environ", "__p__fmode", "__p__mbcasemap", "__p__mbctype",
+    "__p__pgmptr", "__p__wcmdln", "__p__wenviron", "__p__wpgmptr", "__pctype_func", "__pwctype_func", "__timezone", "__tzname", "_aligned_free",
+    "_callnewh", "_cexit", "_endthread", "_endthreadex", "_execute_onexit_table", "_exit", "_fpclass", "_fpclassf", "_free_base", "_get_terminate",
+    "_getmbcp", "_isctype", "_isctype_l", "_isleadbyte_l", "_ismbbalnum", "_ismbbalnum_l", "_ismbbalpha", "_ismbbalpha_l", "_ismbbblank",
+    "_ismbbblank_l", "_ismbbgraph", "_ismbbgraph_l", "_ismbbkalnum", "_ismbbkalnum_l", "_ismbbkana", "_ismbbkana_l", "_ismbbkprint",
+    "_ismbbkprint_l", "_ismbbkpunct", "_ismbbkpunct_l", "_ismbblead", "_ismbblead_l", "_ismbbprint", "_ismbbprint_l", "_ismbbpunct", "_ismbbpunct_l",
+    "_ismbbtrail", "_ismbbtrail_l", "_ismbcalnum", "_ismbcalnum_l", "_ismbcalpha", "_ismbcalpha_l", "_ismbcblank", "_ismbcblank_l", "_ismbcdigit",
+    "_ismbcdigit_l", "_ismbcgraph", "_ismbcgraph_l", "_ismbchira", "_ismbchira_l", "_ismbckata", "_ismbckata_l", "_ismbcl0", "_ismbcl0_l",
+    "_ismbcl1", "_ismbcl1_l", "_ismbcl2", "_ismbcl2_l", "_ismbclegal", "_ismbclegal_l", "_ismbclower", "_ismbclower_l", "_ismbcprint",
+    "_ismbcprint_l", "_ismbcpunct", "_ismbcpunct_l", "_ismbcspace", "_ismbcspace_l", "_ismbcsymbol", "_ismbcsymbol_l", "_ismbcupper",
+    "_ismbcupper_l", "_iswctype_l", "_lock_file", "_makepath", "_mbbtombc", "_mbbtombc_l", "_mbctohira", "_mbctohira_l", "_mbctokata",
+    "_mbctokata_l", "_mbctombb", "_mbctombb_l", "_purecall", "_seh_filter_dll", "_seh_filter_exe", "_tolower", "_toupper", "_towlower_l",
+    "_towupper_l", "_unlock_file", "_wcsnset", "_wcsset", "_wmakepath", "abort", "ceil", "ceilf", "exit", "fabs", "floor", "floorf", "free",
+    "is_wctype", "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "isleadbyte", "islower", "isprint", "ispunct", "isspace",
+    "isupper", "iswalnum", "iswalpha", "iswascii", "iswblank", "iswcntrl", "iswctype", "iswdigit", "iswgraph", "iswlower", "iswprint", "iswpunct",
+    "iswspace", "iswupper", "iswxdigit", "isxdigit", "memset", "nearbyint", "nearbyintf", "nearbyintl", "raise", "rand", "rint", "rintf", "round",
+    "roundf", "set_terminate", "srand", "terminate", "towlower", "towupper", "wcscpy" };
 static bool less(const char *a, const char *b) { return strcmp(a, b) < 0; }
 extern "C" void *tt_crt_o_fn(const char *name, void *fn)
 {
@@ -236,9 +286,6 @@ extern "C" void *tt_crt_o_fn(const char *name, void *fn)
         { "_set_invalid_parameter_handler", (void *)o__set_invalid_parameter_handler }, { "_get_invalid_parameter_handler", (void *)o__get_invalid_parameter_handler },
         { "_set_thread_local_invalid_parameter_handler", (void *)o__set_thread_local_invalid_parameter_handler },
         { "_get_thread_local_invalid_parameter_handler", (void *)o__get_thread_local_invalid_parameter_handler } };
-    /* no stub: what cannot fail and is called all the time, and what runs the program's code or does not come back (as before) */
-    static const char *const plain[] = { "_callnewh", "_cexit", "_endthread", "_endthreadex", "_execute_onexit_table", "_exit", "_free_base", "_purecall",
-        "_seh_filter_dll", "_seh_filter_exe", "abort", "exit", "free", "memset", "raise", "terminate" };
     const auto at = std::lower_bound(std::begin(names), std::end(names), name, less);
     if (at == std::end(names) || strcmp(*at, name)) return nullptr;
     for (const auto &o : own) if (!strcmp(o.name, name)) return o.fn;
@@ -252,5 +299,10 @@ extern "C" void *tt_crt_o_fn(const char *name, void *fn)
         none = nullptr;
     }
     __atomic_compare_exchange_n(&tt_crt_o_bodies[i], &none, fn, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    for (size_t k = 0; k < std::size(quick); k++) if (!strcmp(quick[k], name)) {
+        __atomic_store_n(&tt_crt_o_quick_body[k], __atomic_load_n(&tt_crt_o_bodies[i], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_crt_o_quick_stub[k], (void *)tt_crt_o_stubs[i], __ATOMIC_RELEASE);
+        return (void *)quick_fn[k];
+    }
     return (void *)tt_crt_o_stubs[i];
 }
