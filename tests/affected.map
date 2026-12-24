@@ -11740,3 +11740,10 @@ src/user32_xproc.cpp          ^test_input_xproc_1440\b
 src/user32_events.cpp         ^test_input_xproc_1440\b
 src/user32_hooks.cpp          ^test_input_xproc_1440\b
 tests/test_input_xproc_1440.c ^test_input_xproc_1440\b
+# test_portal_ui_1440: WAIT-1, WAIT-2, CM-5, OOM-4, CONST-7, LV1269-1
+src/portal.cpp                 ^test_portal_ui_1440 (portal|screencast)\b
+src/winrt_classes_ext.cpp      ^test_portal_ui_1440 screencast\b
+src/clipboard.cpp              ^test_portal_ui_1440 ui\b
+src/listview.cpp               ^test_portal_ui_1440 ui\b
+tests/fake_portal.py           ^test_portal_ui_1440 (portal|screencast)\b
+tests/test_portal_ui_1440.c    ^test_portal_ui_1440\b

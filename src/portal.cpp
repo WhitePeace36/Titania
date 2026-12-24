@@ -79,15 +79,51 @@ std::string uri_to_path(const char *uri)
     return out;
 }
 
-/* the window messages of this thread while the portal dialog is up */
-void pump_messages()
+/* the window messages of this thread while the portal dialog is up; false if WM_QUIT arrived (re-posted for caller) */
+bool pump_messages()
 {
     auto peek = TT_BUILTIN_FN("user32", PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT);
     auto tr = TT_BUILTIN_FN("user32", TranslateMessage, BOOL, const void *);
     auto disp = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
-    if (!peek || !tr || !disp) return;
-    uint8_t msg[64];
-    for (int i = 0; i < 64 && peek(msg, nullptr, 0, 0, 1 /* PM_REMOVE */); i++) { tr(msg); disp(msg); }
+    auto post_quit = TT_BUILTIN_FN("user32", PostQuitMessage, void, int);
+    if (!peek || !tr || !disp) return true;
+    struct PortalMsg { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; LONG x, y; } msg{};
+    for (int i = 0; i < 64 && peek(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */); i++) {
+        if (msg.message == 0x0012 /* WM_QUIT */) {
+            if (post_quit) post_quit((int)msg.wParam);
+            return false;
+        }
+        tr(&msg);
+        disp(&msg);
+    }
+    return true;
+}
+
+void portal_close_request(DBusConnection *c, const std::string &req_path)
+{
+    if (req_path.empty()) return;
+    if (DBusMessage *cm = dbus.new_method_call("org.freedesktop.portal.Desktop", req_path.c_str(), "org.freedesktop.portal.Request", "Close")) {
+        dbus.set_auto_start(cm, 0);
+        dbus.send(c, cm, nullptr);
+        dbus.message_unref(cm);
+        dbus.flush(c);
+    }
+}
+
+/* true when org.freedesktop.portal.Desktop lost its owner (crash/exit/restart), ignoring initial bus auto-start */
+bool portal_owner_lost(DBusMessage *m, const std::string &expected_owner)
+{
+    if (!dbus.is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged")) return false;
+    const char *v[3] = {};
+    DBusMessageIter_ it;
+    if (!dbus.iter_init(m, &it)) return false;
+    for (int i = 0; i < 3; i++, dbus.iter_next(&it)) {
+        if (dbus.iter_get_arg_type(&it) != T_STRING) return false;
+        dbus.iter_get_basic(&it, &v[i]);
+    }
+    if (!v[0] || strcmp(v[0], "org.freedesktop.portal.Desktop") != 0) return false;
+    if (!v[1] || !*v[1]) return false;
+    return expected_owner.empty() || expected_owner == v[1];
 }
 
 unsigned token_counter;
@@ -119,6 +155,8 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     std::string path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token;
     std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
     dbus.bus_add_match(c, match.c_str(), &err);
+    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+    dbus.bus_add_match(c, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'", &err);
     if (dbus.error_is_set(&err)) dbus.error_free(&err);
 
     const char *method = req.kind == tt_portal_request::SAVE ? "SaveFile" : "OpenFile";
@@ -173,8 +211,12 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     bool owner_was_enabled = req.owner && enable && !enable(req.owner, FALSE);
 
     int result = TT_PORTAL_UNAVAILABLE;
+    std::string portal_owner;
     for (bool done = false; !done; ) {
-        if (!dbus.read_write(c, 20) || !dbus.connection_get_is_connected(c)) break;
+        if (!dbus.read_write(c, 20) || !dbus.connection_get_is_connected(c)) {
+            if (replied) result = TT_PORTAL_CANCELLED;
+            break;
+        }
         while (DBusMessage *s = dbus.pop_message(c)) {
             if (!replied && dbus.get_reply_serial(s) == serial) {
                 replied = true;
@@ -185,12 +227,19 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
                 if (dbus.get_type(s) != 2 /* DBUS_MESSAGE_TYPE_METHOD_RETURN */) {
                     TT_TRACE("portal: %s failed: %s\n", method, arg ? arg : "?");
                     done = true;
-                } else if (at == 'o' && arg && path != arg) {   /* older portals pick their own object path: listen there too */
-                    path = arg;
-                    match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
-                    dbus.bus_add_match(c, match.c_str(), &err);
-                    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+                } else {
+                    if (const char *who = dbus.get_sender(s); who && *who) portal_owner = who;
+                    if (at == 'o' && arg && path != arg) {   /* older portals pick their own object path: listen there too */
+                        path = arg;
+                        match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
+                        dbus.bus_add_match(c, match.c_str(), &err);
+                        if (dbus.error_is_set(&err)) dbus.error_free(&err);
+                    }
                 }
+            } else if (!done && replied && portal_owner_lost(s, portal_owner)) {
+                TT_TRACE("portal: %s: portal owner lost\n", method);
+                result = TT_PORTAL_CANCELLED;
+                done = true;
             } else if (!done && dbus.is_signal(s, "org.freedesktop.portal.Request", "Response") && dbus.get_path(s) && path == dbus.get_path(s)) {
                 done = true;
                 DBusMessageIter_ si;
@@ -238,7 +287,11 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
             clock_gettime(CLOCK_MONOTONIC, &ts);
             if ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 > reply_deadline) { TT_TRACE("portal: %s: no reply\n", method); break; }
         }
-        if (!done) pump_messages();
+        if (!done && !pump_messages()) {
+            if (replied) portal_close_request(c, path);
+            result = TT_PORTAL_CANCELLED;
+            done = true;
+        }
     }
     if (owner_was_enabled) enable(req.owner, TRUE);
     dbus.connection_close(c);
@@ -852,20 +905,50 @@ static inline uint64_t portal_mono_ns()
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static bool screencast_portal_enabled()
+{
+    const char *th = getenv("TITANIA_TEST_HOOKS");
+    const char *tp = getenv("TITANIA_TEST_PORTAL_SCREENCAST");
+    if (th && !strcmp(th, "1") && tp && !strcmp(tp, "1")) {
+        const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
+        return bus && *bus && tt_dbus_load();
+    }
+    const char *pw_rem = getenv("PIPEWIRE_REMOTE");
+    return !(pw_rem && !strcmp(pw_rem, "titania-no-such-server")) && dbus_desktop_ready() && tt_dbus_load();
+}
+
+static bool cancel_fd_ready(int cancel_fd)
+{
+    if (cancel_fd < 0) return false;
+    struct pollfd p = { cancel_fd, POLLIN, 0 };
+    return poll(&p, 1, 0) > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
 static bool portal_wait_response(DBusConnection *c, const std::string &req_path, uint32_t call_serial,
-                                 int timeout_ms, uint32_t *out_code, DBusMessage **out_sig)
+                                 int timeout_ms, int cancel_fd, std::string &portal_owner,
+                                 uint32_t *out_code, DBusMessage **out_sig)
 {
     *out_code = 2;
     *out_sig = nullptr;
     std::string path = req_path;
     bool replied = false;
-    uint64_t deadline = portal_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
-    while (portal_mono_ns() < deadline) {
-        if (!dbus.read_write(c, 25) || !dbus.connection_get_is_connected(c)) break;
+    uint64_t now0 = portal_mono_ns();
+    uint64_t reply_deadline = now0 + (timeout_ms >= 0 ? (uint64_t)timeout_ms : 30000ull) * 1000000ull;
+    uint64_t total_deadline = timeout_ms >= 0 ? (now0 + (uint64_t)timeout_ms * 1000000ull) : UINT64_MAX;
+    int dbus_fd = -1;
+    bool has_fd = dbus.get_unix_fd && dbus.get_unix_fd(c, &dbus_fd) && dbus_fd >= 0;
+    for (;;) {
+        if (cancel_fd_ready(cancel_fd)) {
+            if (replied) portal_close_request(c, path);
+            *out_code = 1;
+            return false;
+        }
+        if (!dbus.read_write(c, 0)) break;
         while (DBusMessage *m = dbus.pop_message(c)) {
             if (!replied && dbus.get_reply_serial(m) == call_serial) {
                 replied = true;
                 if (dbus.get_type(m) != 2 /* METHOD_RETURN */) { dbus.message_unref(m); return false; }
+                if (const char *who = dbus.get_sender(m); who && *who) portal_owner = who;
                 DBusMessageIter_ ri;
                 const char *arg = nullptr;
                 if (dbus.iter_init(m, &ri) && (dbus.iter_get_arg_type(&ri) == 'o' || dbus.iter_get_arg_type(&ri) == T_STRING))
@@ -885,15 +968,46 @@ static bool portal_wait_response(DBusConnection *c, const std::string &req_path,
                     dbus.iter_get_basic(&si, out_code);
                 *out_sig = m;
                 return true;
+            } else if (portal_owner_lost(m, portal_owner)) {
+                dbus.message_unref(m);
+                *out_code = 1;
+                return false;
             } else {
                 dbus.message_unref(m);
             }
+        }
+        if (!dbus.connection_get_is_connected(c)) break;
+        uint64_t now = portal_mono_ns();
+        uint64_t lim = replied ? total_deadline : reply_deadline;
+        if (now >= lim) {
+            if (replied) portal_close_request(c, path);
+            break;
+        }
+        int wait_ms = (lim == UINT64_MAX) ? -1 : (int)std::min<uint64_t>((lim - now + 999999ull) / 1000000ull, 60000ull);
+        if (has_fd) {
+            struct pollfd pfds[2] = { { dbus_fd, POLLIN, 0 }, { cancel_fd, POLLIN, 0 } };
+            int nfds = cancel_fd >= 0 ? 2 : 1;
+            int pr = tt_poll_eintr(pfds, (nfds_t)nfds, wait_ms);
+            if (pr < 0) break;
+            if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                if (replied) portal_close_request(c, path);
+                *out_code = 1;
+                return false;
+            }
+        } else {
+            int step = wait_ms < 0 ? 25 : (wait_ms < 25 ? wait_ms : 25);
+            if (!dbus.read_write(c, step)) break;
         }
     }
     return false;
 }
 
-int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path)
+bool tt_portal_screencast_available()
+{
+    return screencast_portal_enabled();
+}
+
+int tt_portal_screencast_start_cancelable(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path, int cancel_fd)
 {
     if (pw_fd) *pw_fd = -1;
     if (node_id) *node_id = 0;
@@ -901,8 +1015,7 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
     if (height) *height = 0;
     if (session_path) session_path->clear();
 
-    const char *pw_rem = getenv("PIPEWIRE_REMOTE");
-    if ((pw_rem && !strcmp(pw_rem, "titania-no-such-server")) || !dbus_desktop_ready() || !tt_dbus_load())
+    if (!screencast_portal_enabled() || cancel_fd_ready(cancel_fd))
         return TT_PORTAL_UNAVAILABLE;
 
     DBusError_ err;
@@ -914,6 +1027,9 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
         dbus.connection_close(c); dbus.connection_unref(c);
         return TT_PORTAL_UNAVAILABLE;
     }
+    dbus.bus_add_match(c, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'", &err);
+    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+    std::string portal_owner;
     const char *unique = dbus.bus_get_unique_name(c);
     if (!unique || !unique[0]) {
         dbus.connection_close(c); dbus.connection_unref(c);
@@ -955,7 +1071,7 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
     if (sent) dbus.flush(c);
     uint32_t code = 2;
     DBusMessage *sig = nullptr;
-    if (!sent || !portal_wait_response(c, rpath, serial, 2000, &code, &sig) || code != 0 || !sig) {
+    if (!sent || !portal_wait_response(c, rpath, serial, 2000, cancel_fd, portal_owner, &code, &sig) || code != 0 || !sig) {
         if (sig) dbus.message_unref(sig);
         dbus.connection_close(c); dbus.connection_unref(c);
         return code == 1 ? TT_PORTAL_CANCELLED : TT_PORTAL_UNAVAILABLE;
@@ -1004,7 +1120,7 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
         if (sent) dbus.flush(c);
     } else sent = false;
     sig = nullptr; code = 2;
-    if (!sent || !portal_wait_response(c, rpath, serial, 2000, &code, &sig) || code != 0) {
+    if (!sent || !portal_wait_response(c, rpath, serial, 2000, cancel_fd, portal_owner, &code, &sig) || code != 0) {
         if (sig) dbus.message_unref(sig);
         gs_close_session(c, spath);
         dbus.connection_close(c); dbus.connection_unref(c);
@@ -1031,7 +1147,8 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
         if (sent) dbus.flush(c);
     } else sent = false;
     sig = nullptr; code = 2;
-    if (!sent || !portal_wait_response(c, rpath, serial, 15000, &code, &sig) || code != 0 || !sig) {
+    /* Interactive picker: no timeout while the portal stays alive; aborts on cancel_fd or NameOwnerChanged */
+    if (!sent || !portal_wait_response(c, rpath, serial, -1, cancel_fd, portal_owner, &code, &sig) || code != 0 || !sig) {
         if (sig) dbus.message_unref(sig);
         gs_close_session(c, spath);
         dbus.connection_close(c); dbus.connection_unref(c);
@@ -1079,10 +1196,10 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
         }
         dbus.message_unref(sig);
     }
-    if (got_node == 0) {
+    if (got_node == 0 || cancel_fd_ready(cancel_fd)) {
         gs_close_session(c, spath);
         dbus.connection_close(c); dbus.connection_unref(c);
-        return TT_PORTAL_UNAVAILABLE;
+        return got_node == 0 ? TT_PORTAL_UNAVAILABLE : TT_PORTAL_CANCELLED;
     }
 
     /* 4. OpenPipeWireRemote -> unix fd */
@@ -1123,9 +1240,14 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
     return TT_PORTAL_OK;
 }
 
+int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path)
+{
+    return tt_portal_screencast_start_cancelable(pw_fd, node_id, width, height, session_path, -1);
+}
+
 void tt_portal_screencast_close(const std::string &session_path)
 {
-    if (session_path.empty() || !valid_dbus_object_path(session_path.c_str()) || !dbus_desktop_ready() || !tt_dbus_load())
+    if (session_path.empty() || !valid_dbus_object_path(session_path.c_str()) || !screencast_portal_enabled())
         return;
     DBusError_ err;
     dbus.error_init(&err);

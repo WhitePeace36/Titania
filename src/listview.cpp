@@ -1349,7 +1349,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     lv_notify(v, &nm.hdr, LVN_INSERTITEM);
     if (v->dead) return at;
     hd_winevent(v->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
-    if (!grouped(v) && view(v) != LV_REPORT) v->scroll_dirty = true;
+    if (!grouped(v) && (view(v) == LV_LIST || (v->any_placed && (view(v) == LV_ICON || view(v) == LV_SMALLICON)))) v->scroll_dirty = true;
     else update_scroll(v);
     redraw(v);
     return at;
@@ -1939,8 +1939,9 @@ void activate(listview *v, int i, int sub, POINT pt, UINT code)
     NMITEMACTIVATE_ nm = {};
     nm.iItem = i; nm.iSubItem = sub; nm.ptAction = pt;
     nm.lParam = valid(v, i) && !owner_data(v) ? v->items[(size_t)i].lparam : 0;
-    if (key_down(0x11)) nm.uKeyFlags |= 1 /* LVKF_CONTROL */;
-    if (key_down(0x10)) nm.uKeyFlags |= 2 /* LVKF_SHIFT */;
+    if (key_down(0x12)) nm.uKeyFlags |= 1 /* LVKF_ALT */;
+    if (key_down(0x11)) nm.uKeyFlags |= 2 /* LVKF_CONTROL */;
+    if (key_down(0x10)) nm.uKeyFlags |= 4 /* LVKF_SHIFT */;
     lv_notify(v, &nm.hdr, (int)code);
 }
 void toggle_check(listview *v, int i)
@@ -2662,7 +2663,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         lv_item &it = v->items[(size_t)(int)wp];
         it.pos = { p.x + v->xoff, p.y + v->yoff }; it.placed = true;
         v->any_placed = true;
-        v->scroll_dirty = true; redraw(v);
+        update_scroll(v); redraw(v);
         return TRUE;
     }
     case 0x1010: {                                                                             /* LVM_GETITEMPOSITION */

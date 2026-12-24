@@ -14,8 +14,9 @@ check the request from the Windows side:
 
 Usage: dbus-run-session -- sh -c 'python3 -I tests/fake_portal.py & ...'
 """
+import os
 import sys
-import dbus, dbus.service, dbus.mainloop.glib
+import dbus, dbus.service, dbus.mainloop.glib, dbus.types
 from gi.repository import GLib
 
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
@@ -23,11 +24,36 @@ bus = dbus.SessionBus()
 loop = GLib.MainLoop()
 
 class Request(dbus.service.Object):
+    def __init__(self, conn, path):
+        super().__init__(conn, path)
+        self._path = path
+        self._timer = None
+
+    def set_timer(self, tid):
+        self._timer = tid
+
     @dbus.service.signal("org.freedesktop.portal.Request", signature="ua{sv}")
     def Response(self, code, results):
         pass
 
+    @dbus.service.method("org.freedesktop.portal.Request", in_signature="", out_signature="")
+    def Close(self):
+        if self._timer is not None:
+            GLib.source_remove(self._timer)
+            self._timer = None
+        print("REQUEST CLOSED " + self._path, flush=True)
+
+class Session(dbus.service.Object):
+    def __init__(self, conn, path):
+        super().__init__(conn, path)
+        self._path = path
+
+    @dbus.service.method("org.freedesktop.portal.Session", in_signature="", out_signature="")
+    def Close(self):
+        print("SCREENCAST SESSION CLOSED " + self._path, flush=True)
+
 requests = []
+sessions = []
 asked_again = False
 
 def answer(sender, options, title, uris_for):
@@ -43,6 +69,12 @@ def answer(sender, options, title, uris_for):
         bool(options.get("directory", False)), options.get("current_name", "-"), options.get("accept_label", "-")), flush=True)
     global asked_again
     asked_again = title == "then cancel" and not asked_again
+    if title == "crash_portal":
+        req.set_timer(GLib.timeout_add(80, lambda: (os._exit(0), False)[1]))
+        return dbus.ObjectPath(path)
+    if title == "slow_cancel":
+        req.set_timer(GLib.timeout_add(2000, lambda: (req.Response(dbus.UInt32(1), dbus.Dictionary({}, signature="sv")), False)[1]))
+        return dbus.ObjectPath(path)
     if title == "cancel" or title == "then cancel" and not asked_again: code, results = 1, {}
     elif title == "fail": code, results = 2, {}
     else:
@@ -51,7 +83,7 @@ def answer(sender, options, title, uris_for):
         chosen = filters[-1] if title == "lastfilter" and filters else current
         if chosen is not None: results["current_filter"] = dbus.Struct((chosen[0], chosen[1]), signature="sa(us)")
         code = 0
-    GLib.timeout_add(30, lambda: (req.Response(dbus.UInt32(code), dbus.Dictionary(results, signature="sv")), False)[1])
+    req.set_timer(GLib.timeout_add(30, lambda: (req.Response(dbus.UInt32(code), dbus.Dictionary(results, signature="sv")), False)[1]))
     return dbus.ObjectPath(path)
 
 class FileChooser(dbus.service.Object):
@@ -66,6 +98,59 @@ class FileChooser(dbus.service.Object):
     @dbus.service.method("org.freedesktop.portal.FileChooser", in_signature="ssa{sv}", out_signature="o", sender_keyword="sender")
     def SaveFile(self, parent, title, options, sender=None):
         return answer(sender, options, str(title), lambda folder, f, c: [folder + "/" + str(options.get("current_name", "unnamed"))])
+
+    @dbus.service.method("org.freedesktop.portal.ScreenCast", in_signature="a{sv}", out_signature="o", sender_keyword="sender")
+    def CreateSession(self, options, sender=None):
+        token = str(options.get("handle_token", "t"))
+        stoken = str(options.get("session_handle_token", "s"))
+        s = sender[1:].replace(".", "_")
+        rpath = "/org/freedesktop/portal/desktop/request/%s/%s" % (s, token)
+        spath = "/org/freedesktop/portal/desktop/session/%s/%s" % (s, stoken)
+        req = Request(bus, rpath)
+        sess = Session(bus, spath)
+        requests.append(req)
+        sessions.append(sess)
+        res = dbus.Dictionary({"session_handle": dbus.String(spath)}, signature="sv")
+        req.set_timer(GLib.timeout_add(10, lambda: (req.Response(dbus.UInt32(0), res), False)[1]))
+        return dbus.ObjectPath(rpath)
+
+    @dbus.service.method("org.freedesktop.portal.ScreenCast", in_signature="oa{sv}", out_signature="o", sender_keyword="sender")
+    def SelectSources(self, session_handle, options, sender=None):
+        token = str(options.get("handle_token", "t"))
+        rpath = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender[1:].replace(".", "_"), token)
+        req = Request(bus, rpath)
+        requests.append(req)
+        req.set_timer(GLib.timeout_add(10, lambda: (req.Response(dbus.UInt32(0), dbus.Dictionary({}, signature="sv")), False)[1]))
+        return dbus.ObjectPath(rpath)
+
+    @dbus.service.method("org.freedesktop.portal.ScreenCast", in_signature="osa{sv}", out_signature="o", sender_keyword="sender")
+    def Start(self, session_handle, parent_window, options, sender=None):
+        token = str(options.get("handle_token", "t"))
+        rpath = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender[1:].replace(".", "_"), token)
+        req = Request(bus, rpath)
+        requests.append(req)
+        mode = os.environ.get("FAKE_PORTAL_SC_MODE", "delay:400")
+        print("SCREENCAST START mode=%s" % mode, flush=True)
+        if mode == "hang":
+            return dbus.ObjectPath(rpath)
+        if mode == "crash":
+            req.set_timer(GLib.timeout_add(80, lambda: (os._exit(0), False)[1]))
+            return dbus.ObjectPath(rpath)
+        delay_ms = int(mode.split(":", 1)[1]) if mode.startswith("delay:") else 400
+        props = dbus.Dictionary({"size": dbus.Struct((dbus.Int32(320), dbus.Int32(240)), signature="ii")}, signature="sv")
+        streams = dbus.Array([dbus.Struct((dbus.UInt32(42), props), signature="ua{sv}")], signature="(ua{sv})")
+        res = dbus.Dictionary({"streams": streams}, signature="sv")
+        req.set_timer(GLib.timeout_add(delay_ms, lambda: (req.Response(dbus.UInt32(0), res), False)[1]))
+        return dbus.ObjectPath(rpath)
+
+    @dbus.service.method("org.freedesktop.portal.ScreenCast", in_signature="oa{sv}", out_signature="h")
+    def OpenPipeWireRemote(self, session_handle, options):
+        r, w = os.pipe()
+        ufd = dbus.types.UnixFd(r)
+        os.close(r)
+        os.close(w)
+        print("SCREENCAST OPENED PW", flush=True)
+        return ufd
 
 name = dbus.service.BusName("org.freedesktop.portal.Desktop", bus)
 FileChooser(bus, "/org/freedesktop/portal/desktop")

@@ -89,6 +89,7 @@ bool clip_changed;
 bool clip_synth_ready = true;
 std::vector<DWORD> clip_render_tids;   /* owner threads currently inside WM_RENDERFORMAT */
 thread_local bool in_render_format;
+thread_local bool clip_get_oom;
 DWORD clip_render_all_tid;   /* the owner's thread in its WM_RENDERALLFORMATS: data it sets again is not a change */
 DWORD cur_tid() { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
 uint32_t hwnd32(HWND h) { return (uint32_t)(uintptr_t)h; }
@@ -140,6 +141,50 @@ bool safe_read_guest(void *dst, const void *src, size_t n)
         return true;
     }
     return false;
+}
+/* fallible refcounted byte buffer for export snapshots (avoids std::bad_alloc abort on large clips) */
+struct SharedBytes {
+    struct Rep { LONG refs; size_t size; char data[]; };
+    Rep *r = nullptr;
+    SharedBytes() = default;
+    SharedBytes(const SharedBytes &o) : r(o.r) { if (r) __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED); }
+    SharedBytes(SharedBytes &&o) noexcept : r(o.r) { o.r = nullptr; }
+    SharedBytes &operator=(const SharedBytes &o) { if (this != &o) { reset(); r = o.r; if (r) __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED); } return *this; }
+    SharedBytes &operator=(SharedBytes &&o) noexcept { if (this != &o) { reset(); r = o.r; o.r = nullptr; } return *this; }
+    ~SharedBytes() { reset(); }
+    void reset() { if (r && __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) free(r); r = nullptr; }
+    static SharedBytes alloc(size_t n) {
+        SharedBytes b;
+        size_t tot = 0;
+        if (__builtin_add_overflow(sizeof(Rep), n + 1, &tot)) return b;
+        Rep *p = (Rep *)malloc(tot);
+        if (!p) return b;
+        p->refs = 1; p->size = n; p->data[n] = 0;
+        b.r = p;
+        return b;
+    }
+    static SharedBytes copy_of(const char *s, size_t n) {
+        SharedBytes b = alloc(n);
+        if (b.r && n) memcpy(b.r->data, s, n);
+        return b;
+    }
+    const char *data() const { return r ? r->data : ""; }
+    char *wdata() { return r ? r->data : nullptr; }
+    size_t size() const { return r ? r->size : 0; }
+    bool empty() const { return !r || !r->size; }
+};
+SharedBytes global_bytes_try(HANDLE h)
+{
+    void *p = h ? global_lock(h) : nullptr;
+    if (!p) return SharedBytes();
+    size_t n = global_size(h);
+    SharedBytes b;
+    if (n && n <= 64u * 1024u * 1024u) {
+        b = SharedBytes::alloc(n);
+        if (b.r && !safe_read_guest(b.wdata(), p, n)) b.reset();
+    }
+    global_unlock(h);
+    return b;
 }
 std::string global_bytes(HANDLE h)
 {
@@ -279,12 +324,6 @@ UINT format_of_mime(const std::string &m)
 }
 
 /* ---- conversions ---- */
-std::string text_out(const std::u16string &s)   /* UTF-8 with LF line ends, up to the terminator */
-{
-    std::u16string t;
-    for (size_t i = 0; i < s.size() && s[i]; i++) { if (s[i] == u'\r' && i + 1 < s.size() && s[i + 1] == u'\n') continue; t += s[i]; }
-    return utf8(t);
-}
 std::u16string text_in(const std::string &b)    /* CRLF line ends */
 {
     std::string s(b.c_str());   /* up to a NUL */
@@ -1424,6 +1463,81 @@ void apply_foreign()
     advance_local_shm_seq(shm_seq);
 }
 
+/* convert UTF-8 host text (LF -> CRLF) directly into a moveable HGLOBAL without throwing STL copies */
+HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom)
+{
+    if (oom) *oom = false;
+    const char *nul = data ? (const char *)memchr(data, 0, len) : nullptr;
+    if (nul) len = (size_t)(nul - data);
+    if (len > (size_t)INT_MAX) { if (oom) *oom = true; return nullptr; }
+    size_t bare_lf = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] == '\n' && (i == 0 || data[i - 1] != '\r')) bare_lf++;
+    }
+    int base_u16 = len ? tt_utf8_to_utf16(data, (int)len, nullptr, 0) : 0;
+    if (base_u16 < 0) return nullptr;
+    size_t u16_len = 0;
+    if (__builtin_add_overflow((size_t)base_u16, bare_lf, &u16_len) || u16_len > (size_t)INT_MAX - 1) {
+        if (oom) *oom = true;
+        return nullptr;
+    }
+    auto fill_u16 = [&](WCHAR *dst) {
+        size_t out = 0, p = 0;
+        while (p < len) {
+            const char *nl = (const char *)memchr(data + p, '\n', len - p);
+            size_t seg = nl ? (size_t)(nl - (data + p)) : (len - p);
+            if (seg) {
+                int w = tt_utf8_to_utf16(data + p, (int)seg, dst + out, (int)(u16_len - out));
+                if (w > 0) out += (size_t)w;
+            }
+            if (nl) {
+                if (nl == data || nl[-1] != '\r') dst[out++] = u'\r';
+                dst[out++] = u'\n';
+                p = (size_t)(nl - data) + 1;
+            } else break;
+        }
+        dst[out] = 0;
+        return out;
+    };
+    if (fmt == CF_UNICODETEXT) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(u16_len + 1, sizeof(WCHAR), &bytes)) { if (oom) *oom = true; return nullptr; }
+        HANDLE g = global_alloc(bytes);
+        void *d = g ? global_lock(g) : nullptr;
+        if (!d || global_size(g) < bytes) {
+            if (d) global_unlock(g);
+            global_free(g);
+            if (oom) *oom = true;
+            return nullptr;
+        }
+        fill_u16((WCHAR *)d);
+        global_unlock(g);
+        return g;
+    }
+    size_t wbytes = 0;
+    if (__builtin_mul_overflow(u16_len + 1, sizeof(WCHAR), &wbytes)) { if (oom) *oom = true; return nullptr; }
+    WCHAR *wtmp = (WCHAR *)malloc(wbytes);
+    if (!wtmp) { if (oom) *oom = true; return nullptr; }
+    size_t wout = fill_u16(wtmp);
+    auto w2m = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    int abody = wout ? w2m(text_cp(fmt), 0, wtmp, (int)wout, nullptr, 0, nullptr, nullptr) : 0;
+    if (wout && abody <= 0) { free(wtmp); return nullptr; }
+    HANDLE g = global_alloc((size_t)abody + 1);
+    void *d = g ? global_lock(g) : nullptr;
+    if (!d || global_size(g) < (size_t)abody + 1) {
+        if (d) global_unlock(g);
+        global_free(g);
+        free(wtmp);
+        if (oom) *oom = true;
+        return nullptr;
+    }
+    if (abody) w2m(text_cp(fmt), 0, wtmp, (int)wout, (char *)d, abody, nullptr, nullptr);
+    ((char *)d)[abody] = 0;
+    global_unlock(g);
+    free(wtmp);
+    return g;
+}
+
 /* data for a foreign entry: read and converted outside clip_lock so tt-wayland never stalls */
 HANDLE render_foreign(UINT fmt, const std::string &mime)
 {
@@ -1433,11 +1547,18 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
     bool ok = tt_wl_clip_read(mime.c_str(), b, 5000);   /* Windows programs wait on a slow source too */
     std::string d;
     HANDLE h = nullptr;
+    bool oom = false;
     if (ok) {
-        d = import_bytes(fmt, mime, b);
-        h = d.empty() && (is_text(fmt) || is_image(fmt) || fmt == CF_HDROP) ? nullptr : global_from(d.data(), d.size());
+        if (is_text(fmt)) {
+            h = import_text_to_hglobal(fmt, b.data(), b.size(), &oom);
+            if (h && fmt == CF_UNICODETEXT && b.size() <= (4u << 20)) d = global_bytes(h);
+        } else {
+            d = import_bytes(fmt, mime, b);
+            h = d.empty() && (is_image(fmt) || fmt == CF_HDROP) ? nullptr : global_from(d.data(), d.size());
+        }
     }
     pthread_mutex_lock(&clip_lock);
+    if (oom) clip_get_oom = true;
     if (!ok || !h) return nullptr;
     /* Keep the open transaction's entries intact even if a newer foreign offer arrived concurrently;
      * only discard if the clipboard closed or the entry was removed/replaced locally. */
@@ -1452,7 +1573,7 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
         return e->data;
     }
     e->data = h;
-    if (fmt == CF_UNICODETEXT && clip_seq == seq && foreign_clip_seq == clip_seq && bridged_clip_seq != clip_seq) {   /* the bridge's own read failed or is still running */
+    if (fmt == CF_UNICODETEXT && !d.empty() && clip_seq == seq && foreign_clip_seq == clip_seq && bridged_clip_seq != clip_seq) {   /* the bridge's own read failed or is still running */
         bridge_text = std::move(d); bridge_text_seq = clip_seq;
         bridge_kick_locked();
     }
@@ -1520,36 +1641,64 @@ HANDLE synthesize(UINT want)
         for (UINT from : order) {
             if (from == want || !real(from)) continue;
             HANDLE src = get(from);
-            std::string b = global_bytes(src);
+            void *sp = src ? global_lock(src) : nullptr;
+            if (!sp) continue;
+            size_t sn = global_size(src);
+            if (!sn || sn > (size_t)INT_MAX || !tt_mem_readable(sp, sn)) { global_unlock(src); continue; }
             if (from == CF_UNICODETEXT) {
-                if (b.size() < 2) continue;
-                int wlen = (int)(b.size() / 2);
-                std::vector<WCHAR> wbuf((size_t)wlen);
-                memcpy(wbuf.data(), b.data(), (size_t)wlen * 2);
-                wbuf[(size_t)wlen - 1] = 0;
-                int alen = w2m(text_cp(want), 0, wbuf.data(), wlen, nullptr, 0, nullptr, nullptr);
-                if (alen <= 0) continue;
-                std::vector<char> abuf((size_t)alen, 0);
-                w2m(text_cp(want), 0, wbuf.data(), wlen, abuf.data(), alen, nullptr, nullptr);
-                abuf[(size_t)alen - 1] = 0;
-                out = global_from_fixed(abuf.data(), abuf.size());
+                if (sn < 2) { global_unlock(src); continue; }
+                size_t wbody = sn / 2 - 1;
+                int abody = wbody ? w2m(text_cp(want), 0, (const WCHAR *)sp, (int)wbody, nullptr, 0, nullptr, nullptr) : 0;
+                if (wbody && abody <= 0) { global_unlock(src); continue; }
+                size_t bytes = (size_t)abody + 1;
+                HANDLE g = tt_GlobalAlloc(0 /* GMEM_FIXED */, bytes);
+                if (!g || global_size(g) < bytes) { global_free(g); global_unlock(src); clip_get_oom = true; return nullptr; }
+                char *dst = (char *)g;
+                if (abody) w2m(text_cp(want), 0, (const WCHAR *)sp, (int)wbody, dst, abody, nullptr, nullptr);
+                dst[abody] = 0;
+                global_unlock(src);
+                out = g;
             } else {
-                if (b.empty()) continue;
-                b[b.size() - 1] = 0;
-                int wlen = m2w(text_cp(from), 0, b.data(), (int)b.size(), nullptr, 0);
-                if (wlen <= 0) continue;
-                std::vector<WCHAR> wbuf((size_t)wlen, 0);
-                m2w(text_cp(from), 0, b.data(), (int)b.size(), wbuf.data(), wlen);
-                wbuf[(size_t)wlen - 1] = 0;
+                size_t blen = sn - 1;
                 if (want == CF_UNICODETEXT) {
-                    out = global_from_fixed(wbuf.data(), wbuf.size() * 2);
+                    int wbody = blen ? m2w(text_cp(from), 0, (const char *)sp, (int)blen, nullptr, 0) : 0;
+                    if (blen && wbody <= 0) { global_unlock(src); continue; }
+                    size_t bytes = 0;
+                    if (__builtin_mul_overflow((size_t)wbody + 1, sizeof(WCHAR), &bytes)) { global_unlock(src); clip_get_oom = true; return nullptr; }
+                    HANDLE g = tt_GlobalAlloc(0 /* GMEM_FIXED */, bytes);
+                    if (!g || global_size(g) < bytes) { global_free(g); global_unlock(src); clip_get_oom = true; return nullptr; }
+                    WCHAR *dst = (WCHAR *)g;
+                    if (wbody) m2w(text_cp(from), 0, (const char *)sp, (int)blen, dst, wbody);
+                    dst[wbody] = 0;
+                    global_unlock(src);
+                    out = g;
+                } else if (text_cp(from) == text_cp(want)) {
+                    size_t bytes = blen + 1;
+                    HANDLE g = tt_GlobalAlloc(0 /* GMEM_FIXED */, bytes);
+                    if (!g || global_size(g) < bytes) { global_free(g); global_unlock(src); clip_get_oom = true; return nullptr; }
+                    if (blen) memcpy(g, sp, blen);
+                    ((char *)g)[blen] = 0;
+                    global_unlock(src);
+                    out = g;
                 } else {
-                    int alen = w2m(text_cp(want), 0, wbuf.data(), wlen, nullptr, 0, nullptr, nullptr);
-                    if (alen <= 0) continue;
-                    std::vector<char> abuf((size_t)alen, 0);
-                    w2m(text_cp(want), 0, wbuf.data(), wlen, abuf.data(), alen, nullptr, nullptr);
-                    abuf[(size_t)alen - 1] = 0;
-                    out = global_from_fixed(abuf.data(), abuf.size());
+                    int wbody = blen ? m2w(text_cp(from), 0, (const char *)sp, (int)blen, nullptr, 0) : 0;
+                    if (blen && wbody <= 0) { global_unlock(src); continue; }
+                    size_t wbytes = 0;
+                    if (wbody && __builtin_mul_overflow((size_t)wbody, sizeof(WCHAR), &wbytes)) { global_unlock(src); clip_get_oom = true; return nullptr; }
+                    WCHAR *wtmp = wbody ? (WCHAR *)malloc(wbytes) : nullptr;
+                    if (wbody && !wtmp) { global_unlock(src); clip_get_oom = true; return nullptr; }
+                    if (wbody) m2w(text_cp(from), 0, (const char *)sp, (int)blen, wtmp, wbody);
+                    int abody = wbody ? w2m(text_cp(want), 0, wtmp, wbody, nullptr, 0, nullptr, nullptr) : 0;
+                    if (wbody && abody <= 0) { free(wtmp); global_unlock(src); continue; }
+                    size_t bytes = (size_t)abody + 1;
+                    HANDLE g = tt_GlobalAlloc(0 /* GMEM_FIXED */, bytes);
+                    if (!g || global_size(g) < bytes) { global_free(g); free(wtmp); global_unlock(src); clip_get_oom = true; return nullptr; }
+                    char *dst = (char *)g;
+                    if (abody) w2m(text_cp(want), 0, wtmp, wbody, dst, abody, nullptr, nullptr);
+                    dst[abody] = 0;
+                    free(wtmp);
+                    global_unlock(src);
+                    out = g;
                 }
             }
             break;
@@ -1692,47 +1841,104 @@ std::vector<UINT> format_list()
 
 /* ---- exporting our data ---- */
 /* the bytes for a MIME type, from a snapshot of the format's data */
-struct export_item { std::string mime; UINT fmt; std::string raw; bool delayed; std::string pde; /* gnome-copied-files: cut or copy */ };
+struct export_item { std::string mime; UINT fmt; SharedBytes raw; bool delayed; std::string pde; /* gnome-copied-files: cut or copy */ };
 std::vector<export_item> exports;   /* the selection we offer, prepared at CloseClipboard */
 uint64_t export_gen;
-std::string convert_out(const export_item &x)
+SharedBytes text_out_try(UINT fmt, const char *raw, size_t n)
 {
-    if (is_text_mime(x.mime)) {
-        if (x.fmt == CF_UNICODETEXT) return text_out(std::u16string((const char16_t *)x.raw.data(), x.raw.size() / 2));
-        return text_out(from_cp(std::string(x.raw.c_str()), x.fmt));
+    if (!raw || !n) return SharedBytes();
+    const WCHAR *wsrc = nullptr;
+    size_t wlen = 0;
+    WCHAR *wowned = nullptr;
+    if (fmt == CF_UNICODETEXT) {
+        wsrc = (const WCHAR *)raw;
+        size_t maxw = n / 2;
+        while (wlen < maxw && wsrc[wlen]) wlen++;
+    } else {
+        const char *nul = (const char *)memchr(raw, 0, n);
+        size_t alen = nul ? (size_t)(nul - raw) : n;
+        if (!alen || alen > (size_t)INT_MAX) return SharedBytes();
+        int need = tt_mb_to_utf16(text_cp(fmt), raw, (int)alen, nullptr, 0);
+        if (need <= 0) return SharedBytes();
+        size_t wb = 0;
+        if (__builtin_mul_overflow((size_t)need, sizeof(WCHAR), &wb)) return SharedBytes();
+        wowned = (WCHAR *)malloc(wb);
+        if (!wowned) return SharedBytes();
+        tt_mb_to_utf16(text_cp(fmt), raw, (int)alen, wowned, need);
+        wsrc = wowned;
+        wlen = (size_t)need;
     }
-    if (x.mime == "image/bmp") return bmp_from_dib(x.raw);
-    if (x.mime == "image/png") return png_from_dib(x.raw);
-    if (x.mime == "text/uri-list") return urilist_from_hdrop(x.raw);
-    if (x.mime == MIME_GNOME_FILES) return gnome_files(x.raw, pde_cut(x.pde));
-    if (x.mime == MIME_KDE_CUT) return pde_cut(x.raw) ? "1" : "0";
-    if (is_html_mime(x.mime)) return html_export(x.raw);
-    if (is_rtf_mime(x.mime)) return std::string(x.raw.c_str());
+    /* Pass 1: count UTF-8 bytes stripping \r before \n */
+    size_t u8_len = 0;
+    size_t p = 0;
+    while (p < wlen) {
+        size_t start = p;
+        while (p < wlen && !(wsrc[p] == u'\r' && p + 1 < wlen && wsrc[p + 1] == u'\n')) p++;
+        if (p > start) {
+            int seg = tt_utf16_to_utf8(wsrc + start, (int)(p - start), nullptr, 0);
+            if (seg > 0) u8_len += (size_t)seg;
+        }
+        if (p < wlen) p++;   /* skip '\r' before '\n' */
+    }
+    SharedBytes out = SharedBytes::alloc(u8_len);
+    if (!out.r) { free(wowned); return out; }
+    size_t pos = 0;
+    p = 0;
+    while (p < wlen) {
+        size_t start = p;
+        while (p < wlen && !(wsrc[p] == u'\r' && p + 1 < wlen && wsrc[p + 1] == u'\n')) p++;
+        if (p > start) {
+            int seg = tt_utf16_to_utf8(wsrc + start, (int)(p - start), out.wdata() + pos, (int)(u8_len - pos));
+            if (seg > 0) pos += (size_t)seg;
+        }
+        if (p < wlen) p++;
+    }
+    free(wowned);
+    return out;
+}
+SharedBytes convert_out_try(const export_item &x)
+{
+    if (is_text_mime(x.mime)) return text_out_try(x.fmt, x.raw.data(), x.raw.size());
+    std::string raw_str(x.raw.data(), x.raw.size());
+    if (x.mime == "image/bmp") { std::string r = bmp_from_dib(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
+    if (x.mime == "image/png") { std::string r = png_from_dib(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
+    if (x.mime == "text/uri-list") { std::string r = urilist_from_hdrop(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
+    if (x.mime == MIME_GNOME_FILES) { std::string r = gnome_files(raw_str, pde_cut(x.pde)); return SharedBytes::copy_of(r.data(), r.size()); }
+    if (x.mime == MIME_KDE_CUT) { const char *r = pde_cut(raw_str) ? "1" : "0"; return SharedBytes::copy_of(r, 1); }
+    if (is_html_mime(x.mime)) { std::string r = html_export(raw_str); return SharedBytes::copy_of(r.data(), r.size()); }
+    if (is_rtf_mime(x.mime)) { const char *nul = (const char *)memchr(x.raw.data(), 0, x.raw.size()); size_t n = nul ? (size_t)(nul - x.raw.data()) : x.raw.size(); return SharedBytes::copy_of(x.raw.data(), n); }
     return x.raw;
 }
-/* the raw bytes of a format for export (CF_BITMAP and CF_DIBV5 become a DIB) */
-std::string raw_of(UINT fmt, UINT *as)
+std::string convert_out(const export_item &x)
+{
+    SharedBytes b = convert_out_try(x);
+    return std::string(b.data(), b.size());
+}
+/* the raw bytes of a format for export (CF_BITMAP and CF_DIBV5 become a DIB), fallible on OOM */
+SharedBytes raw_of(UINT fmt, UINT *as)
 {
     *as = fmt;
     if (is_image(fmt)) {
-        std::string d;
-        if (find(CF_DIB) && find(CF_DIB)->data) d = global_bytes(find(CF_DIB)->data);
-        else if (find(CF_DIBV5) && find(CF_DIBV5)->data) d = global_bytes(find(CF_DIBV5)->data);
-        else if (find(CF_BITMAP) && find(CF_BITMAP)->data) d = dib_of_bitmap(find(CF_BITMAP)->data);
         *as = CF_DIB;
-        return d;
+        if (find(CF_DIB) && find(CF_DIB)->data) return global_bytes_try(find(CF_DIB)->data);
+        if (find(CF_DIBV5) && find(CF_DIBV5)->data) return global_bytes_try(find(CF_DIBV5)->data);
+        if (find(CF_BITMAP) && find(CF_BITMAP)->data) { std::string d = dib_of_bitmap(find(CF_BITMAP)->data); return SharedBytes::copy_of(d.data(), d.size()); }
+        return SharedBytes();
     }
     if (is_text(fmt)) {
-        for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (find(t) && find(t)->data) { *as = t; return global_bytes(find(t)->data); }
-        return std::string();
+        for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (find(t) && find(t)->data) { *as = t; return global_bytes_try(find(t)->data); }
+        return SharedBytes();
     }
     clip_entry *e = find(fmt);
-    return e && e->data ? global_bytes(e->data) : std::string();
+    return e && e->data ? global_bytes_try(e->data) : SharedBytes();
 }
 void prepare_exports()
 {
     exports.clear();
     export_gen++;
+    bool have_text = false, have_img = false;
+    UINT text_as = 0, img_as = 0;
+    SharedBytes text_snap, img_snap;
     for (const std::string &m : mimes_for(clip)) {
         UINT fmt = format_of_mime(m), as = fmt;
         clip_entry *e = nullptr;
@@ -1740,10 +1946,20 @@ void prepare_exports()
         else if (is_image(fmt)) { for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e) e = real(t); }
         else e = find(fmt);
         if (!e) continue;
-        export_item x{ m, e->fmt, std::string(), !e->data, std::string() };
-        if (e->data) x.raw = raw_of(e->fmt, &as), x.fmt = as;
+        export_item x{ m, e->fmt, SharedBytes(), !e->data, std::string() };
+        if (e->data) {
+            if (is_text(e->fmt)) {
+                if (!have_text) { text_snap = raw_of(e->fmt, &text_as); have_text = true; }
+                x.raw = text_snap; x.fmt = text_as;
+            } else if (is_image(e->fmt)) {
+                if (!have_img) { img_snap = raw_of(e->fmt, &img_as); have_img = true; }
+                x.raw = img_snap; x.fmt = img_as;
+            } else {
+                x.raw = raw_of(e->fmt, &as); x.fmt = as;
+            }
+        }
         if (m == MIME_GNOME_FILES) { clip_entry *p = find(cf_pde()); if (p && p->data) x.pde = global_bytes(p->data); }
-        exports.push_back(x);
+        exports.push_back(std::move(x));
     }
 }
 struct writer_job { int fd; std::string bytes; export_item item; bool convert; };
@@ -1776,8 +1992,12 @@ static void write_pipe_timeout(int fd, const void *buf, size_t n, int timeout_ms
 void *writer(void *p)
 {
     writer_job *j = (writer_job *)p;
-    std::string b = j->convert ? convert_out(j->item) : j->bytes;
-    write_pipe_timeout(j->fd, b.data(), b.size(), 5000);
+    if (j->convert) {
+        SharedBytes b = convert_out_try(j->item);
+        write_pipe_timeout(j->fd, b.data(), b.size(), 5000);
+    } else {
+        write_pipe_timeout(j->fd, j->bytes.data(), j->bytes.size(), 5000);
+    }
     close(j->fd);
     delete j;
     return nullptr;
@@ -1797,7 +2017,7 @@ void render_delayed(void *p)
     delayed_job *j;
     { tt::ScopedLock l(clip_lock); j = static_cast<delayed_job *>(delayed_jobs.take(p)); }
     if (!j) return;
-    export_item x{ j->mime, 0, std::string(), false, std::string() };
+    export_item x{ j->mime, 0, SharedBytes(), false, std::string() };
     {
         tt::ScopedLock l(clip_lock);
         if (j->gen == export_gen) {
@@ -1871,7 +2091,7 @@ std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts)
 }
 UINT tt_clip_format_of_mime(const std::string &mime) { tt::ScopedLock l(clip_lock); return format_of_mime(mime); }
 /* a format's raw HGLOBAL contents -> the bytes for a MIME type */
-std::string tt_clip_export(const std::string &mime, UINT fmt, const std::string &raw) { return convert_out(export_item{ mime, fmt, raw, false }); }
+std::string tt_clip_export(const std::string &mime, UINT fmt, const std::string &raw) { return convert_out(export_item{ mime, fmt, SharedBytes::copy_of(raw.data(), raw.size()), false, std::string() }); }
 void tt_clip_write_async(int fd, const std::string &bytes)
 {
     writer_job *j = new writer_job{ fd, bytes, export_item(), false };   /* bytes already converted */
@@ -2440,8 +2660,9 @@ static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
     DWORD me = cur_tid();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }
     sync_shm_clip(true, false);
+    clip_get_oom = false;
     HANDLE h = get(fmt);
-    if (!h) tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    if (!h) tt_set_last_error(clip_get_oom ? ERROR_NOT_ENOUGH_MEMORY : 1168 /* ERROR_NOT_FOUND */);
     return h;
 }
 static WINAPI BOOL tt_IsClipboardFormatAvailable(UINT fmt) { tt::ScopedLock l(clip_lock); apply_foreign(); return available(fmt); }

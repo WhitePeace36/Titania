@@ -26,6 +26,10 @@
 #include "util/url_pct.h"
 #include "util/win_path.h"
 #include "portal.h"
+#include <sys/eventfd.h>
+
+extern bool tt_portal_screencast_available();
+extern int tt_portal_screencast_start_cancelable(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path, int cancel_fd);
 #include "util/screencast_pw.h"
 #include "com_server.h"
 #include "util/k32_alloc.h"
@@ -9327,6 +9331,10 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     bool closed_ = false;
     std::string portal_session_;
     tt_screencast::PwStream pw_;
+    int portal_cancel_fd_ = -1;
+    pthread_t portal_thread_{};
+    bool portal_thread_active_ = false;
+    WgcSizeInt32_ start_sz_{ 640, 480 };
     struct S2 final : IGraphicsCaptureSession2_ {
         GraphicsCaptureSessionImpl *o;
         explicit S2(GraphicsCaptureSessionImpl *p) : o(p) {}
@@ -9391,6 +9399,7 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
     ~GraphicsCaptureSessionImpl();
     HRESULT close_session();
     static void on_pw_frame(void *ctx, uint32_t w, uint32_t h, uint64_t ts_100ns);
+    static void *portal_worker(void *arg);
 public:
     GraphicsCaptureSessionImpl(Direct3D11CaptureFramePoolImpl *pool, IGraphicsCaptureItem_ *item);
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -9751,17 +9760,96 @@ GraphicsCaptureSessionImpl::~GraphicsCaptureSessionImpl()
 
 HRESULT GraphicsCaptureSessionImpl::close_session()
 {
-    std::string sp;
+    bool join_portal = false;
+    pthread_t pth{};
     {
         tt::ScopedLock l(mu_);
-        if (closed_) return S_OK;
+        if (closed_ && !portal_thread_active_) return S_OK;
         closed_ = true;
         started_ = false;
-        sp.swap(portal_session_);
+        if (portal_cancel_fd_ >= 0) {
+            uint64_t one = 1;
+            while (write(portal_cancel_fd_, &one, sizeof one) < 0 && errno == EINTR) {}
+        }
+        if (portal_thread_active_) {
+            join_portal = true;
+            pth = portal_thread_;
+            portal_thread_active_ = false;
+        }
     }
+    if (join_portal) pthread_join(pth, nullptr);
+    std::string sp;
+    int cfd = -1;
+    {
+        tt::ScopedLock l(mu_);
+        sp.swap(portal_session_);
+        cfd = portal_cancel_fd_;
+        portal_cancel_fd_ = -1;
+    }
+    if (cfd >= 0) close(cfd);
     pw_.stop();
     if (!sp.empty()) tt_portal_screencast_close(sp);
     return S_OK;
+}
+
+void *GraphicsCaptureSessionImpl::portal_worker(void *arg)
+{
+    pthread_setname_np(pthread_self(), "tt-wgc-portal");
+    auto *self = static_cast<GraphicsCaptureSessionImpl *>(arg);
+    int pw_fd = -1;
+    uint32_t node_id = 0;
+    int pw_w = 0, pw_h = 0;
+    std::string sp;
+    if (tt_portal_screencast_start_cancelable(&pw_fd, &node_id, &pw_w, &pw_h, &sp, self->portal_cancel_fd_) == TT_PORTAL_OK && pw_fd >= 0) {
+        bool was_closed = false;
+        { tt::ScopedLock l(self->mu_); was_closed = self->closed_; }
+        if (was_closed) {
+            close(pw_fd);
+            tt_portal_screencast_close(sp);
+            return nullptr;
+        }
+        const char *th = getenv("TITANIA_TEST_HOOKS");
+        const char *tw = getenv("TITANIA_TEST_WGC");
+        const char *tp = getenv("TITANIA_TEST_PORTAL_SCREENCAST");
+        if (th && !strcmp(th, "1") && tw && !strcmp(tw, "1") && tp && !strcmp(tp, "1")) {
+            close(pw_fd);
+            Direct3D11CaptureFramePoolImpl *p = nullptr;
+            {
+                tt::ScopedLock l(self->mu_);
+                if (!self->closed_) {
+                    self->portal_session_ = std::move(sp);
+                    p = self->pool_;
+                    if (p) p->grab();
+                }
+            }
+            if (p) {
+                int fw = pw_w > 0 ? pw_w : self->start_sz_.Width;
+                int fh = pw_h > 0 ? pw_h : self->start_sz_.Height;
+                std::vector<uint8_t> synth((size_t)fw * (size_t)fh * 4u, 0x7fu);
+                p->enqueue_frame_only(fw, fh, (int64_t)tt_qpc_100ns(), std::move(synth), true);
+                p->Release();
+            } else {
+                tt_portal_screencast_close(sp);
+            }
+            return nullptr;
+        }
+        /* pw_.start() unconditionally takes ownership of pw_fd (no close(pw_fd) on failure). */
+        if (!self->pw_.start(pw_fd, node_id, on_pw_frame, self)) {
+            tt_portal_screencast_close(sp);
+        } else {
+            bool closed_during_start = false;
+            {
+                tt::ScopedLock l(self->mu_);
+                if (self->closed_) closed_during_start = true;
+                else self->portal_session_ = std::move(sp);
+            }
+            if (closed_during_start) {
+                self->pw_.stop();
+                tt_portal_screencast_close(sp);
+            }
+        }
+    }
+    return nullptr;
 }
 
 void GraphicsCaptureSessionImpl::on_pw_frame(void *ctx, uint32_t w, uint32_t h, uint64_t ts_100ns)
@@ -9801,38 +9889,29 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
         { tt::AppCall app; ihr = item_->get_Size(&isz); }
         if (ihr >= 0 && isz.Width > 0 && isz.Height > 0 && isz.Width <= 7680 && isz.Height <= 4320) sz = isz;
     }
-    /* Optional live portal ScreenCast + PipeWire stream (0ms instant no-op when headless/bwrap) */
-    int pw_fd = -1;
-    uint32_t node_id = 0;
-    int pw_w = 0, pw_h = 0;
-    std::string sp;
-    if (tt_portal_screencast_start(&pw_fd, &node_id, &pw_w, &pw_h, &sp) == TT_PORTAL_OK && pw_fd >= 0) {
-        bool was_closed = false;
-        { tt::ScopedLock l(mu_); was_closed = closed_; }
-        if (was_closed) {
-            close(pw_fd);
-            tt_portal_screencast_close(sp);
-            if (p) p->Release();
-            return RO_E_CLOSED_;
-        }
+    /* Run live portal ScreenCast picker asynchronously so the UI thread is never blocked (WAIT-2) */
+    if (tt_portal_screencast_available()) {
         if (p) p->ensure_win_dispatcher();
-        /* pw_.start() unconditionally takes ownership of pw_fd (no close(pw_fd) on failure). */
-        if (!pw_.start(pw_fd, node_id, on_pw_frame, this)) {
-            tt_portal_screencast_close(sp);
-        } else {
-            bool closed_during_start = false;
-            {
-                tt::ScopedLock l(mu_);
-                if (closed_) closed_during_start = true;
-                else portal_session_ = std::move(sp);
-            }
-            if (closed_during_start) {
-                pw_.stop();
-                tt_portal_screencast_close(sp);
-                if (p) p->Release();
-                return RO_E_CLOSED_;
+        int cfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        bool was_closed = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) {
+                was_closed = true;
+            } else {
+                start_sz_ = sz;
+                portal_cancel_fd_ = cfd;
+                if (pthread_create(&portal_thread_, nullptr, portal_worker, this) == 0) {
+                    portal_thread_active_ = true;
+                    cfd = -1;
+                } else {
+                    portal_cancel_fd_ = -1;
+                }
             }
         }
+        if (cfd >= 0) close(cfd);
+        if (p) p->Release();
+        return was_closed ? RO_E_CLOSED_ : S_OK;
     } else {
         const char *th = getenv("TITANIA_TEST_HOOKS");
         const char *tw = getenv("TITANIA_TEST_WGC");
