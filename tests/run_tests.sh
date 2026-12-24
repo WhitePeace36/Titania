@@ -4861,6 +4861,7 @@ run "test_told_version_1440 forms (35 forms of a manifest that names Windows 10,
 run "test_conf_b_1440 stack (a stack with one page left below its committed part has a guard page there)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe stack
 run "cpu_topo (src/util/cpu_topo.h on made-up /sys trees: P, E and low power E cores, two CCDs, SMT off, holes, NUMA nodes, virtual machines, ARM)" "CPU_TOPO OK" ./cpu_topo
 run "test_cpu_topology_1440 real (records, CPU sets, NUMA calls, WMI and the number of the current processor agree on two of the processors)" "CPU TOPOLOGY OK" sh ../../tests/cpu_topology.sh ../titania real
+run "test_cpu_topology_1440 one (the same where the test may use one processor only)" "CPU TOPOLOGY OK" taskset -c 0 sh ../../tests/cpu_topology.sh ../titania real
 run "test_cpu_topology_1440 tree (the same on a made-up hybrid processor with three NUMA nodes, two batteries and a USB supply)" "CPU TOPOLOGY OK" sh ../../tests/cpu_topology.sh ../titania tree
 par_flush
 par_flush_serial

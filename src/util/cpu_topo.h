@@ -15,7 +15,8 @@ struct tt_topo_cache { int level, type; uint32_t size, line, ways; uint64_t mask
 struct tt_cpu_topo {
     int n = 0;
     std::vector<int> ids;
-    std::vector<uint64_t> cores, modules, packages, nodes;
+    std::vector<uint64_t> cores, modules, packages;
+    std::vector<uint64_t> nodes;   /* the caller's, from tt_topo_nodes */
     std::vector<bool> smt;
     std::vector<uint8_t> eff;
     std::vector<tt_topo_cache> caches;
@@ -54,14 +55,16 @@ static inline uint64_t tt_topo_mask(const std::vector<int> &ids, const char *lis
     for (int c : tt_parse_cpulist(list)) for (size_t i = 0; i < ids.size(); i++) if (ids[i] == c) { m |= (uint64_t)1 << i; break; }
     return m;
 }
-/* the NUMA nodes alone: a few files where the rest takes a thousand (allocators ask for the nodes as they start) */
+/* the NUMA nodes, one with every CPU where /sys names none. Apart from the rest: a few files where the rest takes a thousand (allocators ask for the nodes as they start) */
 static inline std::vector<uint64_t> tt_topo_nodes(const std::string &root, const std::vector<int> &ids)
 {
     std::vector<uint64_t> nodes;
     char buf[1024];
-    for (size_t nn = 0; nn < 64; nn++) {
-        if (!tt_topo_str(root + "/sys/devices/system/node/node" + std::to_string(nn) + "/cpulist", buf, sizeof buf)) continue;
-        nodes.resize(nn);
+    std::vector<int> online;
+    if (tt_topo_str(root + "/sys/devices/system/node/online", buf, sizeof buf)) online = tt_parse_cpulist(buf);
+    for (int nn : online) {
+        if (nn < 0 || nn >= 64 || !tt_topo_str(root + "/sys/devices/system/node/node" + std::to_string(nn) + "/cpulist", buf, sizeof buf)) continue;
+        nodes.resize((size_t)nn);
         nodes.push_back(tt_topo_mask(ids, buf));
     }
     if (nodes.empty()) nodes.push_back(ids.size() >= 64 ? ~0ull : ((uint64_t)1 << ids.size()) - 1);
@@ -117,7 +120,7 @@ static inline tt_cpu_topo *tt_cpu_topo_read(const std::string &root, const std::
      * Intel hybrid: the CPUs of the PMU cpu_core are the P cores; all others (cpu_atom; cpu_lowpower from Arrow Lake H on)
      * are class 0, low power E cores too (inferred: Windows tells those apart by their missing L3). Asked first: x86 has
      * cpu_capacity as well by now, 1024 for all with Hyper-Threading, more for favoured P cores without (bug: one class,
-     * or three). ARM and RISC-V: cpu_capacity. Equal capacities say nothing; then cpufreq/cpuinfo_max_freq when a >=20%
+     * or three). ARM and RISC-V: cpu_capacity. Without either: cpufreq/cpuinfo_max_freq when a >=20%
      * spread exists (avoiding false splits on homogeneous favored-core boost bins). */
     bool has_cap = false;
     if (tt_topo_str(root + "/sys/devices/cpu_core/cpus", buf, sizeof buf)) {
@@ -125,9 +128,8 @@ static inline tt_cpu_topo *tt_cpu_topo_read(const std::string &root, const std::
         for (int i = 0; i < nt->n; i++) cap[i] = p_cores & bit(i) ? 2 : 1;
         has_cap = true;
     }
-    for (long c : cap) has_cap |= c != cap[0];
+    for (long c : cap) has_cap |= c >= 0;
     if (!has_cap) {
-        cap.assign(cap.size(), -1);
         std::vector<long> freq(nt->n, -1);
         long fmin = LONG_MAX, fmax = 0;
         for (int i = 0; i < nt->n; i++) {
@@ -156,6 +158,5 @@ static inline tt_cpu_topo *tt_cpu_topo_read(const std::string &root, const std::
     }
     for (auto &k : pkg_keys) nt->packages.push_back(k.second);
     if (nt->modules.empty()) nt->modules = nt->cores;
-    nt->nodes = tt_topo_nodes(root, ids);
     return nt;
 }

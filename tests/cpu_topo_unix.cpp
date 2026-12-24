@@ -53,7 +53,7 @@ static void put_cpu(int id, const cpu &c)
 }
 static std::string list(int a, int b) { return a == b ? std::to_string(a) : std::to_string(a) + "-" + std::to_string(b); }
 static void tree(const char *name) { which = name; root = top + "/" + name; t.reset(); }
-static void parse(const char *online) { put("/sys/devices/system/cpu/online", online); t.reset(tt_cpu_topo_read(root, tt_parse_cpulist(online))); }
+static void parse(const char *online) { put("/sys/devices/system/cpu/online", online); t.reset(tt_cpu_topo_read(root, tt_parse_cpulist(online))); t->nodes = tt_topo_nodes(root, t->ids); }
 /* the classes of all cores, in order, as a string of digits */
 static std::string classes() { std::string s; for (uint8_t e : t->eff) s += (char)('0' + e); return s; }
 static int smt_cores() { int n = 0; for (bool b : t->smt) n += b; return n; }
@@ -141,11 +141,24 @@ int main()
     CHECK(caches(3) == (masks{ 0x00FF00FF, 0xFF00FF00 }) && t->packages.size() == 1);
     CHECK(t->caches[3].level == 3 && t->caches[3].size == 98304u * 1024);
 
-    /* cores of two speeds (Zen 5 and Zen 5c) whose equal capacities say nothing: the clocks tell them apart, as before */
-    tree("equal-capacities-two-clocks");
-    for (int i = 0; i < 8; i++) put_cpu(i, { .core = i, .threads = std::to_string(i), .l2 = std::to_string(i), .l3 = i < 4 ? "0-3" : "4-7", .cap = 1024, .freq = i < 4 ? 5100000 : 3300000 });
-    parse("0-7");
-    CHECK(classes() == "11110000");
+    /* cores of two clocks: the capacities decide where there are any, the clocks only without them (CPUT-Q1: what Windows
+     * says is not recorded) */
+    for (int cap : { 1024, -1 }) {
+        tree(cap < 0 ? "no-capacities-two-clocks" : "equal-capacities-two-clocks");
+        for (int i = 0; i < 8; i++) put_cpu(i, { .core = i, .threads = std::to_string(i), .l2 = std::to_string(i), .l3 = i < 4 ? "0-3" : "4-7", .cap = cap, .freq = i < 4 ? 5100000 : 3300000 });
+        parse("0-7");
+        CHECK(classes() == (cap < 0 ? "11110000" : "00000000"));
+    }
+    /* 4 Zen 5 and 8 Zen 5c cores with SMT, each kind with an L3 of its own */
+    tree("zen5-zen5c");
+    for (int i = 0; i < 24; i++) {
+        const int c = i % 12;
+        const std::string th = std::to_string(c) + "," + std::to_string(c + 12);
+        put_cpu(i, { .core = c, .threads = th, .l2 = th, .l3 = c < 4 ? "0-3,12-15" : "4-11,16-23", .cap = 1024, .freq = c < 4 ? 5100000 : 3300000, .l3_kb = c < 4 ? 16384 : 8192 });
+    }
+    parse("0-23");
+    CHECK(t->cores.size() == 12 && smt_cores() == 12 && classes() == "000000000000");
+    CHECK(caches(3) == (masks{ 0x00F00F, 0xFF0FF0 }));
 
     /* CPU2-15: core_id counts anew in each die */
     tree("core-id-per-die");
@@ -169,6 +182,8 @@ int main()
     tree("numa");
     for (int i = 0; i < 8; i++) put_cpu(i, { .pkg = i / 4, .core = i % 4, .threads = std::to_string(i), .l3 = i < 4 ? "0-3" : "4-7", .cap = 1024 });
     put("/sys/devices/system/node/node0/cpulist", "0-3"); put("/sys/devices/system/node/node1/cpulist", "4-7"); put("/sys/devices/system/node/node2/cpulist", "");
+    put("/sys/devices/system/node/online", "0-2");
+    put("/sys/devices/system/node/node5/cpulist", "0");   /* not in the list: not looked for */
     parse("0-7");
     CHECK(t->cores.size() == 8 && t->packages == (masks{ 0x0F, 0xF0 }) && t->nodes == (masks{ 0x0F, 0xF0, 0 }));
 

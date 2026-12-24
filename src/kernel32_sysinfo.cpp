@@ -464,6 +464,14 @@ static const topo &get_topo(void)
     return *nt;
 }
 static int topo_count(void) { return get_topo().n; }
+static const std::vector<uint64_t> &get_nodes(void)
+{
+    topo &t = const_cast<topo &>(get_topo());
+    if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
+    std::vector<uint64_t> *nv = new std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids)), *expected = NULL;
+    if (!__atomic_compare_exchange_n(&t.nodes, &expected, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nv; return *expected; }
+    return *nv;
+}
 /* The cores, caches, packages and NUMA nodes of the topology's CPUs, from sysfs (some 1000 files on a 16-thread CPU): built
  * on the first call that reports them (GetLogicalProcessorInformation(Ex)), not at process start. Bug: every process
  * read them twice in main(), about 3000 system calls on its original thread before the program ran (each one a stop
@@ -473,16 +481,9 @@ static const tt_cpu_topo &get_topo_full(void)
     topo &t = const_cast<topo &>(get_topo());
     if (tt_cpu_topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
     tt_cpu_topo *nf = tt_cpu_topo_read(tt_fp::host_path(""), t.ids), *expected = NULL;
+    nf->nodes = get_nodes();
     if (!__atomic_compare_exchange_n(&t.full, &expected, nf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nf; return *expected; }
     return *nf;
-}
-static const std::vector<uint64_t> &get_nodes(void)
-{
-    topo &t = const_cast<topo &>(get_topo());
-    if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
-    std::vector<uint64_t> *nv = new std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids)), *expected = NULL;
-    if (!__atomic_compare_exchange_n(&t.nodes, &expected, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nv; return *expected; }
-    return *nv;
 }
 /* a NUMA node the *Numa allocation and mapping calls take: one GetLogicalProcessorInformation(Ex) reports (sysfs), or
  * NUMA_NO_PREFERRED_NODE */

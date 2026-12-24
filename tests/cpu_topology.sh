@@ -1,11 +1,13 @@
 #!/bin/sh
-# test_cpu_topology_1440.exe on this computer's last two processors (real) or on a made-up /sys (tree); from the tests folder
+# test_cpu_topology_1440.exe on the last two processors it may use, or the only one (real), or on a made-up /sys (tree); from the tests folder
 # of a build: sh ../../tests/cpu_topology.sh ../titania real|tree
 R=$1
 export TITANIA_STRICT=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server
 if [ "$2" = real ]; then
-    last=$(taskset -cp $$ | sed 's/.*[ ,-]//')
-    taskset -c $((last - 1)),"$last" "$R" test_cpu_topology_1440.exe real
+    two=$(awk '/^Cpus_allowed_list/ { n = split($2, r, ","); for (i = 1; i <= n; i++) { m = split(r[i], e, "-"); for (c = e[1] + 0; c <= e[m] + 0; c++) { a = b; b = c; k++ } }
+               print (k > 1 ? a "," b : b) }' /proc/self/status)
+    case $two in *,*) n=2 ;; *) n=1 ;; esac
+    taskset -c "$two" "$R" test_cpu_topology_1440.exe real $n
     exit
 fi
 T=$(mktemp -d "${TMPDIR:-/tmp}/titania-cputree-XXXXXX") || exit 1
@@ -27,6 +29,7 @@ done
 put sys/devices/cpu_core/cpus 0-1
 put sys/devices/cpu_atom/cpus 2-3
 N=sys/devices/system/node
+put $N/online 0-2
 put $N/node0/cpulist 0-1
 put $N/node1/cpulist 2-3
 put $N/node2/cpulist ''

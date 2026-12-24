@@ -1,6 +1,6 @@
 /* What programs are told about the processors comes from one topology: counts, records, CPU sets, NUMA calls, WMI and the
  * number of the current processor (CPU2-1, CPU2-6, CPU2-11, CPU2-14, RDR-9). Started by tests/cpu_topology.sh:
- *   real    on this computer's last two processors: every source agrees
+ *   real N  on this computer's last two processors, or on its only one (N of them): every source agrees
  *   tree    on a made-up one: P cores 0 and 1 (node 0), E cores 2 and 3 with one L2 and no L3 (node 1), node 2 with memory
  *           only, two batteries and a USB supply; every source agrees and says that */
 #define COBJMACROS
@@ -10,6 +10,7 @@
 #include <winternl.h>
 #include <wbemcli.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %d: %s  ", __LINE__, #c); printf("" __VA_ARGS__); printf("\n"); } } while (0)
@@ -125,7 +126,7 @@ int main(int argc, char **argv)
     const int tree = argc > 1 && !strcmp(argv[1], "tree");
     SYSTEM_INFO si; GetSystemInfo(&si);
     ncpu = si.dwNumberOfProcessors;
-    CHECK(ncpu == (tree ? 4 : 2), "%lu", ncpu);
+    CHECK(ncpu == (argc > 2 ? (DWORD)atoi(argv[2]) : 4), "%lu", ncpu);
     if (ncpu > 64) return 1;
     records();
     cpu_sets();
