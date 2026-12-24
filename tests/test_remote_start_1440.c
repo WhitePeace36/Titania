@@ -330,8 +330,9 @@ static DWORD WINAPI debugs_hung(void *arg)
 {
     CHECK(DebugActiveProcess((DWORD)sh->pid));
     attached = 1;
-    events(0, 100, NULL);   /* (no break: the break-in needs the loader lock) */
+    events(0, 100, NULL);
     CHECK(ev.process == 1 && ev.dlls >= 3 && !ev.exits && !ev.other);
+    CHECK(ev.breaks == 1);   /* the break-in needs no loader lock (RUN28 JW, q1440.attach.notification_callback_waits) */
     const LONG was = sh->count;
     Sleep(50);
     CHECK(sh->count != was);   /* the program goes on */
@@ -382,10 +383,11 @@ static void test_lock(void)
     CHECK(DebugActiveProcess((DWORD)sh->pid));
     CHECK(GetTickCount64() - t0 < 1500);
     CHECK(sh->locked);
-    events(0, 200, go_on);   /* (all that are there; the break-in needs the lock) */
+    events(0, 200, NULL);   /* all that are there, the break-in too (RUN28 JW, q1440.attach.LdrLockLoaderLock_held) */
     CHECK(sh->locked);
-    CHECK(ev.process == 1 && ev.dlls >= 3 && !ev.exits);
+    CHECK(ev.process == 1 && ev.dlls >= 3 && ev.breaks == 1 && !ev.exits);
     sh->unlock = 1;
+    go_on();
     events(4000, 4000, go_on);
     debugged(h);
 }

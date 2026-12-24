@@ -6640,6 +6640,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
              * callbacks either. No static TLS slot left: the load fails, its TLS would alias the program's block */
             if (!failed && !skip_imports && !tls_register(m)) { ierr = 8 /* ERROR_NOT_ENOUGH_MEMORY */; failed = true; }
             if (failed) {
+                if (tt_dbg_on) tt_dbg_dll(m, false);   /* (a debugger that attached meanwhile was told of it) */
                 module_unlink(m);
                 modlist_synchronize();
                 drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */
