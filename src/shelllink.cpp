@@ -16,6 +16,7 @@
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/locked_copy.h"
+#include "util/file_save.h"
 
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* shell32_pidl.cpp: an item ID list for any path */
@@ -695,16 +696,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
     if (name && target.empty()) target = given;
     if (target.empty()) return name ? E_INVALIDARG : S_OK;   /* a link without a file has nowhere to go: S_OK (Windows 7+) */
     std::vector<uint8_t> img = o->image();
-    auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
-    auto write = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
-    auto close = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
-    HANDLE h = create(target.c_str(), 0x40000000 /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* NORMAL */, nullptr);
-    if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
-    DWORD put = 0;
-    BOOL ok = write(h, img.data(), (DWORD)img.size(), &put, nullptr) && put == img.size();
-    DWORD err = ok ? 0 : last_error();
-    close(h);
-    if (!ok) return HR_WIN32(err ? err : 112 /* ERROR_DISK_FULL */);
+    if (DWORD err = tt_save_file(target.c_str(), img.data(), img.size(), 1 /* FILE_SHARE_READ */)) return HR_WIN32(err);
     {
         tt::ScopedLock g(o->lock);
         if (remember || !name) { if (name) { o->cur_file = given; o->cur_full = target; } o->dirty = false; }

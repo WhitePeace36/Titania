@@ -14,13 +14,11 @@
 #include <time.h>
 #include <utility>
 
-/* from at on, all of data[0, len); 0 or the Win32 error */
-static inline DWORD tt_save_tail(HANDLE h, const char *data, uint64_t len, uint64_t at)
+/* data[at, len) where the handle stands; 0 or the Win32 error */
+static inline DWORD tt_save_write(HANDLE h, const char *data, uint64_t len, uint64_t at)
 {
-    static void *s_seek, *s_write;
-    auto seek = (BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD))tt_cached_builtin(&s_seek, "kernel32", "SetFilePointerEx");
+    static void *s_write;
     auto write = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_write, "kernel32", "WriteFile");
-    if (!seek(h, (LONGLONG)at, nullptr, 0 /* FILE_BEGIN */)) return tt_get_last_error();
     while (at < len) {
         DWORD n = (DWORD)std::min<uint64_t>(len - at, 1u << 30), put = 0;
         if (!write(h, data + at, n, &put, nullptr)) return tt_get_last_error();
@@ -28,6 +26,13 @@ static inline DWORD tt_save_tail(HANDLE h, const char *data, uint64_t len, uint6
         at += put;
     }
     return 0;
+}
+/* from at on, all of data[0, len); 0 or the Win32 error */
+static inline DWORD tt_save_tail(HANDLE h, const char *data, uint64_t len, uint64_t at)
+{
+    static void *s_seek;
+    auto seek = (BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD))tt_cached_builtin(&s_seek, "kernel32", "SetFilePointerEx");
+    return seek(h, (LONGLONG)at, nullptr, 0 /* FILE_BEGIN */) ? tt_save_write(h, data, len, at) : tt_get_last_error();
 }
 /* h holds old_len bytes, the first min(old_len, len) of them in old (null: h cannot be read): afterwards it holds data.
  * 0, or the Win32 error with the old content put back. Only what differs is written, what is new past the old end first,
@@ -144,7 +149,9 @@ static inline DWORD tt_save_replace(const char *unix_path, const void *data, siz
 /* the file of h (open for writing; readable: for reading too, not FILE_FLAG_OVERLAPPED) holds data; 0 or the Win32 error */
 static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, size_t len)
 {
-    static void *s_size, *s_read;
+    static void *s_type, *s_size, *s_read;
+    auto type = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&s_type, "kernel32", "GetFileType");
+    if (type(h) != 1 /* FILE_TYPE_DISK */) return tt_save_write(h, (const char *)data, len, 0);   /* NUL, CON, a pipe: no old content, no size */
     auto size = (BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx");
     auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile");
     LONGLONG old_len = 0;
@@ -162,18 +169,18 @@ static inline DWORD tt_save_handle(HANDLE h, bool readable, const void *data, si
     }
     return e ? e : tt_save_over(h, readable ? old.data() : nullptr, (uint64_t)old_len, (const char *)data, len);
 }
-/* the file path (created if missing) holds data; 0 or the Win32 error */
-static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len)
+/* the file path (created if missing) holds data; 0 or the Win32 error. share: what others may do meanwhile; 7 denies them nothing */
+static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len, DWORD share = 7)
 {
     static void *s_open, *s_close;
     auto open = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
     auto close = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
     auto open_with = [&](DWORD access) {
-        return open(path, access, 7 /* denies others nothing */, nullptr, 4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        return open(path, access, share, nullptr, 4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     };
     bool readable = true;
     HANDLE h = open_with(0xC0000000u /* GENERIC_READ | GENERIC_WRITE */);
-    if (h == INVALID_HANDLE_VALUE && tt_get_last_error() == ERROR_ACCESS_DENIED) {   /* a file that may only be written */
+    if (h == INVALID_HANDLE_VALUE) {   /* one that may only be written: by its rights, for another handle's share mode, CON */
         readable = false;
         h = open_with(0x40000000u /* GENERIC_WRITE */);
     }

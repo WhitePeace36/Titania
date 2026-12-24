@@ -510,7 +510,7 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
     bool mini = old ? omini : nmini;
     uint64_t unit = mini ? 64 : ss;
     uint64_t on = old / unit + (old % unit != 0), nn = n / unit + (n % unit != 0);
-    std::vector<uint32_t> c = *cp;
+    std::vector<uint32_t> &c = chains[idx];   /* (alloc_mini resizes entry 0 meanwhile, which moves no other chain) */
     if (nn < on) {
         for (uint64_t k = nn; k < on; k++) {
             if (mini) { set_minifat(c[k], FREESECT); if (c[k] < mini_free_hint) mini_free_hint = c[k]; }
@@ -529,7 +529,6 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
                 for (uint64_t j = on; j < c.size(); j++) { if (mini) set_minifat(c[j], FREESECT); else set_fat(c[j], FREESECT); }
                 c.resize((size_t)on);
                 if (on) { if (mini) set_minifat(c.back(), ENDOFCHAIN); else set_fat(c.back(), ENDOFCHAIN); }
-                chains[idx] = c;
                 return hr;
             }
             if (c.empty()) dir[idx].start = s;
@@ -538,7 +537,6 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
             c.push_back(s);
         }
     }
-    chains[idx] = std::move(c);
     dir[idx].size = n;
     mark_dir(idx);
     if (zero_to > zero_from && zero_from < n) {
@@ -831,12 +829,61 @@ HRESULT File::set_size(uint32_t n, uint64_t size)
 
 /* ------------------------------------------------------------------ File: flush */
 
+bool File::sectors_dirty() const
+{
+    auto any = [](const std::vector<bool> &v) { return std::find(v.begin(), v.end(), true) != v.end(); };
+    return hdr_dirty || !tree_dirty.empty() || any(fat_dirty) || any(minifat_dirty) || any(dir_dirty);
+}
+
 HRESULT File::flush()
 {
     if (!writable) return S_OK;
     flush_trees();
-    if (!modified && !hdr_dirty) { shadow = false; disk_used.clear(); return S_OK; }   /* nothing changed: the file stays as it is */
+    /* nothing changed: the file stays as it is (in a WriteAt of a commit the header is still to be written: until then the version on the disk is protected) */
+    if (!modified && !hdr_dirty && !(in_flush && shadow)) { shadow = false; disk_used.clear(); return S_OK; }
+    /* A program's ILockBytes may change the document while it is written (a stream made in WriteAt): again until nothing is
+     * left. One that never stops: what it changes in the last round stays dirty for the next flush. (4096 sectors after the first
+     * round: a stream made in each WriteAt makes more sectors dirty than were written, each round is longer than the one before) */
+    HRESULT hr = S_OK;
+    const bool outer = std::exchange(in_flush, true);
+    /* called in a WriteAt of flush_once: what that one has still to write, and the sector of that WriteAt, which may fail */
+    for (size_t k = done ? done - 1 : 0; k < todo.size(); k++) dirty_again(todo[k]);
+    size_t wrote = 0, first = 0;
+    bool last = false;
+    for (int round = 0; hr >= 0 && !last && (round == 0 || sectors_dirty()); round++) {
+        last = round == 255 || wrote - first > 4096;
+        hr = flush_once(last, wrote);
+        if (!round) first = wrote;
+    }
+    in_flush = outer;
+    todo.clear();
+    if (hr < 0) mark_all_dirty();
+    else flushes++;
+    return hr;
+}
+
+void File::mark_all_dirty()
+{
+    std::fill(fat_dirty.begin(), fat_dirty.end(), true);
+    std::fill(minifat_dirty.begin(), minifat_dirty.end(), true);
+    std::fill(dir_dirty.begin(), dir_dirty.end(), true);
+    hdr_dirty = modified = true;
+}
+
+void File::dirty_again(const Part &p)
+{
+    if (!p.flags) hdr_dirty = true;
+    else if (p.k < p.flags->size()) (*p.flags)[p.k] = true;
+    modified = true;
+}
+
+/* One time all that is dirty. The sectors and the header are made before the first WriteAt, so what is written is one version,
+ * whatever the program changes meanwhile (that is dirty again). The header comes after all it names, and only when nothing
+ * changed, or in the last round */
+HRESULT File::flush_once(bool last, size_t &wrote)
+{
     HRESULT hr;
+    flush_trees();
     if (shadow) {
         /* every metadata sector about to be written moves to a sector the file on disk does not use;
          * moving one changes FAT entries, so repeat until nothing more moves (each moves once) */
@@ -855,26 +902,30 @@ HRESULT File::flush()
         txsig++;
         hdr_dirty = true;
     }
-    std::vector<uint8_t> sec(ss);
+    std::vector<uint8_t> out;
+    std::vector<Part> at;
+    auto add = [&](uint32_t s, std::vector<bool> *flags, size_t k) { at.push_back({ s, flags, k }); out.resize(out.size() + ss); return &out[out.size() - ss]; };
     /* DIFAT sectors: FAT sector numbers after the header's 109, chained */
     if (hdr_dirty)
         for (size_t k = 0; k < difat_secs.size(); k++) {
+            uint8_t *sec = add(difat_secs[k], nullptr, 0);
             for (uint32_t i = 0; i + 1 < per; i++) {
                 size_t fi = 109 + k * (per - 1) + i;
                 wr32(&sec[i * 4], fi < fat_secs.size() ? fat_secs[fi] : FREESECT);
             }
             wr32(&sec[(per - 1) * 4], k + 1 < difat_secs.size() ? difat_secs[k + 1] : ENDOFCHAIN);
-            if ((hr = write_sector_data(difat_secs[k], sec.data(), ss)) < 0) return hr;
         }
     for (size_t k = 0; k < minifat_secs.size(); k++) {
         if (!minifat_dirty[k]) continue;
+        minifat_dirty[k] = false;
+        uint8_t *sec = add(minifat_secs[k], &minifat_dirty, k);
         for (uint32_t i = 0; i < per; i++) wr32(&sec[i * 4], minifat[k * per + i]);
-        if ((hr = write_sector_data(minifat_secs[k], sec.data(), ss)) < 0) return hr;
     }
     uint32_t epp = ss / 128;
     for (size_t k = 0; k < dir_secs.size(); k++) {
         if (!dir_dirty[k]) continue;
-        memset(sec.data(), 0, ss);
+        dir_dirty[k] = false;
+        uint8_t *sec = add(dir_secs[k], &dir_dirty, k);
         for (uint32_t e = 0; e < epp; e++) {
             const Entry &en = dir[k * epp + e];
             uint8_t *d = &sec[e * 128];
@@ -890,21 +941,13 @@ HRESULT File::flush()
             wr32(d + 116, en.size ? en.start : (en.type == T_STORAGE ? 0u : (uint32_t)ENDOFCHAIN));
             if (shift == 9) wr32(d + 120, (uint32_t)en.size); else wr64(d + 120, en.size);
         }
-        if ((hr = write_sector_data(dir_secs[k], sec.data(), ss)) < 0) return hr;
     }
     for (size_t k = 0; k < fat_secs.size(); k++) {
         if (!fat_dirty[k]) continue;
+        fat_dirty[k] = false;
+        uint8_t *sec = add(fat_secs[k], &fat_dirty, k);
         for (uint32_t i = 0; i < per; i++) wr32(&sec[i * 4], fat[k * per + i]);
-        if ((hr = write_sector_data(fat_secs[k], sec.data(), ss)) < 0) return hr;
     }
-    /* whole sectors up to the last used one (a stream's last sector may be partly written) */
-    uint64_t last = 0;
-    for (size_t s = fat.size(); s-- > 0;) if (fat[s] != FREESECT) { last = s + 1; break; }
-    uint64_t want = (last + 1) << shift, have = 0;
-    if ((hr = bk->size(&have)) < 0) return hr;
-    if (have < want && (hr = bk->set_size(want)) < 0) return hr;
-    /* everything the header points to is on the medium before the header changes */
-    if ((hr = bk->flush()) < 0) return hr;
     std::vector<uint8_t> h(ss, 0);
     memcpy(h.data(), SIG, 8);
     memcpy(&h[8], hdr_clsid, 16);
@@ -919,18 +962,37 @@ HRESULT File::flush()
     wr32(&h[0x44], difat_secs.empty() ? ENDOFCHAIN : difat_secs[0]);
     wr32(&h[0x48], (uint32_t)difat_secs.size());
     for (int i = 0; i < 109; i++) wr32(&h[0x4C + i * 4], (size_t)i < fat_secs.size() ? fat_secs[i] : FREESECT);
+    hdr_dirty = modified = false;
+    wrote += at.size();
+    todo = at;
+    /* after a whole flush in a WriteAt (a Commit there) all is written, the header too; only what that WriteAt then put is older */
+    const unsigned seen = flushes;
+    for (size_t k = 0; k < at.size(); k++) {
+        done = k + 1;
+        if ((hr = write_sector_data(at[k].sec, &out[k * ss], ss)) < 0) return hr;
+        if (flushes != seen) { dirty_again(at[k]); return S_OK; }
+    }
+    /* whole sectors up to the last used one (a stream's last sector may be partly written) */
+    auto used = [&] { for (size_t s = fat.size(); s-- > 0;) if (fat[s] != FREESECT) return (uint64_t)s + 1; return (uint64_t)0; };
+    uint64_t have = 0;
+    if ((hr = bk->size(&have)) < 0) return hr;
+    uint64_t want = (used() + 1) << shift;
+    if (have < want && (hr = bk->set_size(want)) < 0) return hr;
+    /* everything the header points to is on the medium before the header changes */
+    if ((hr = bk->flush()) < 0) return hr;
+    if (flushes != seen || (sectors_dirty() && !last)) return S_OK;   /* (flush comes again when something is dirty) */
     if ((hr = bk->write(0, h.data(), ss)) < 0) return hr;
+    if (flushes != seen) { hdr_dirty = modified = true; return S_OK; }
     if ((hr = bk->flush()) < 0) return hr;
     /* written: the sectors the old version used are free now */
-    std::fill(fat_dirty.begin(), fat_dirty.end(), false);
-    std::fill(minifat_dirty.begin(), minifat_dirty.end(), false);
-    std::fill(dir_dirty.begin(), dir_dirty.end(), false);
-    hdr_dirty = modified = shadow = false;
+    shadow = false;
     disk_used.clear();
     free_hint = 0;
     /* the file ends after its last used sector (what the old version used beyond it is free now) */
+    if (sectors_dirty()) return S_OK;
+    file_secs = used();
+    want = (file_secs + 1) << shift;
     if (have > want && !no_trim) bk->set_size(want);
-    file_secs = last;
     return S_OK;
 }
 

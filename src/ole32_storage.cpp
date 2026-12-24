@@ -95,18 +95,19 @@ struct FileBacking final : cfb::Backing {
         static constexpr DWORD L_SLOTS       = 20u;
         K32(LockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, DWORD, OVERLAPPED_ *));
         K32(UnlockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, OVERLAPPED_ *));
-        auto try_lock = [&](DWORD off, DWORD len) -> bool {
+        auto try_lock = [&](DWORD off, DWORD len, DWORD flags = 3 /* EXCLUSIVE | FAIL_IMMEDIATELY */) -> bool {
             OVERLAPPED_ ov = {};
             ov.Offset = off;
-            return LockFileEx_(h, 3 /* EXCLUSIVE | FAIL_IMMEDIATELY */, 0, len, 0, &ov) != 0;
+            return LockFileEx_(h, flags, 0, len, 0, &ov) != 0;
         };
         auto unlock_one = [&](DWORD off, DWORD len) {
             OVERLAPPED_ ov = {};
             ov.Offset = off;
             UnlockFileEx_(h, 0, len, 0, &ov);
         };
+        /* (a shared lock: it finds the exclusive ones just the same, but others go on reading and looking meanwhile) */
         auto region_free = [&](DWORD off, DWORD len) -> bool {
-            if (!try_lock(off, len)) return false;
+            if (!try_lock(off, len, 1 /* FAIL_IMMEDIATELY */)) return false;
             unlock_one(off, len);
             return true;
         };
@@ -293,13 +294,25 @@ struct KeepOld final : cfb::Backing {
     cfb::File &f;
     cfb::Backing *b;
     std::vector<Was> was;
-    uint64_t old_size = 0;
-    explicit KeepOld(cfb::File &x) : f(x), b(x.bk) { f.bk = this; }
-    static void end(void *p)
+    uint64_t old_size = 0;   /* 0: nothing is kept (a commit to new sectors) */
+    cfb::Overlay *ov;
+    bool *broken;            /* Doc::broken */
+    std::vector<uint32_t> gens = f.gens(), nodes = ov->saved();
+    KeepOld(cfb::File &x, cfb::Overlay *o, bool *br) : f(x), b(x.bk), ov(o), broken(br) { f.bk = this; }
+    /* the commit has failed: nothing half applied stays, the file holds the old version. Broken, everything is reverted, when
+     * it cannot be read, or when the program's ILockBytes leaves this with an exception too */
+    void undo()
+    {
+        *broken = true;
+        f.bk = b;
+        put_back();
+        if (f.reload(gens) >= 0) { ov->undo(nodes); *broken = false; }
+    }
+    static void left(void *p)   /* the program's ILockBytes leaves the commit with an exception */
     {
         auto *k = static_cast<KeepOld *>(p);
         if (!k || tt_unwind_ending) return;   /* (the thread ends in the program's ILockBytes: the document is broken) */
-        k->f.bk = k->b;
+        k->undo();
         delete k;
     }
     HRESULT keep(uint64_t off, uint64_t n)
@@ -334,6 +347,8 @@ struct Scope {
     std::unique_ptr<cfb::Overlay> ov;   /* a transacted storage's view */
     cfb::Tree *at_tree = nullptr;       /* the storage's element in its parent's view */
     uint32_t at_node = 0;
+    /* the scopes above that only this one keeps go one after the other: each in the destructor of the one below overflowed the stack */
+    ~Scope() { while (up && up.use_count() == 1) up = std::shared_ptr<Scope>(std::move(up->up)); }
     bool ok() const { for (const Scope *s = this; s; s = s->up.get()) if (!s->alive) return false; return true; }
 };
 
@@ -386,6 +401,7 @@ void doc_drop(void *p)
     Doc *d = (Doc *)p;
     if (!d) return;
     if (tt_unwind_ending && tt::entry_marked()) d->broken = true;
+    d->file.interrupted();
     tt::unlock_held(&d->lock);
 }
 struct Lock {
@@ -1268,28 +1284,22 @@ public:
             std::vector<uint32_t> g(1, f.gens()[0]);
             if ((hr = f.reload(g)) < 0) { doc->broken = true; return hr; }
         }
-        std::vector<uint32_t> gens = f.gens(), b = ov->saved();
-        /* STGC_OVERWRITE needs no room, for it writes over the old version; that is kept until the commit is done */
-        if (flags & STGC_OVERWRITE) {
-            auto *old = new KeepOld(f);
-            tt::CallEntry u(KeepOld::end);   /* (the program's ILockBytes may leave with an exception) */
+        auto *old = new KeepOld(f, ov, &doc->broken);
+        {
+            tt::CallEntry u(KeepOld::left);   /* (the program's ILockBytes may leave with an exception) */
             u.held(old);
             /* as the Lock around it: a thread that is ended here finishes the commit first. (TerminateThread and ExitProcess wait 250 ms
              * for it. After ExitProcess nothing goes on: a longer commit can leave old and new mixed in the file) */
             u.mark();
-            if ((hr = f.bk->size(&old->old_size)) >= 0 && (hr = ov->apply()) >= 0) hr = f.flush();
-            if (hr < 0) old->put_back();
-            KeepOld::end(old);
-        } else {
-            f.begin_shadow();
-            if ((hr = ov->apply()) >= 0) hr = f.flush();
+            /* STGC_OVERWRITE needs no room, for it writes over the old version; that is kept until the commit is done */
+            if (flags & STGC_OVERWRITE) hr = f.bk->size(&old->old_size);
+            else { f.begin_shadow(); hr = S_OK; }
+            if (hr >= 0 && (hr = ov->apply()) >= 0) hr = f.flush();
+            f.bk = old->b;
+            if (hr < 0) old->undo();
         }
-        if (hr < 0) {
-            /* nothing half-applied stays: the file still holds the old version */
-            if (f.reload(gens) < 0) { doc->broken = true; return hr; }   /* unreadable: everything is reverted */
-            ov->undo(b);
-            return hr;
-        }
+        delete old;
+        if (hr < 0) return hr;
         ov->finish();
         return S_OK;
     }
@@ -1722,6 +1732,8 @@ HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
 
 struct STGOPTIONS_ { USHORT usVersion, reserved; ULONG ulSectorSize; const WCHAR *pwcsTemplateFile; };
 enum { STGFMT_STORAGE = 0, STGFMT_NATIVE = 1, STGFMT_FILE = 3, STGFMT_ANY = 4, STGFMT_DOCFILE = 5 };
+/* FILE_FLAG_NO_BUFFERING, for a docfile (documented). (0x04000000 was let through in its place; what Windows says to it is not recorded) */
+bool attrs_ok(DWORD attrs, DWORD fmt) { return !(attrs & ~(0x04000000u | (fmt == STGFMT_DOCFILE ? 0x20000000u : 0u))); }
 
 /* the requested interface from a new root (StgCreateStorageEx / StgOpenStorageEx) */
 HRESULT root_as(IStorage *s, HRESULT ok, const GUID *iid, void **out)
@@ -1770,7 +1782,7 @@ static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD
         if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
     }
     if (sd) return cfb::STG_E_INVALIDPARAMETER;
-    if (attrs & ~0x04000000u /* FILE_FLAG_NO_BUFFERING */) return cfb::STG_E_INVALIDPARAMETER;
+    if (!attrs_ok(attrs, fmt)) return cfb::STG_E_INVALIDPARAMETER;
     if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return fmt == STGFMT_FILE ? cfb::STG_E_INVALIDPARAMETER : cfb::STG_E_INVALIDPARAMETER;
     int version = 3;
     if (opt) {
@@ -1796,7 +1808,7 @@ static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD f
         if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
     }
     if (sd) return cfb::STG_E_INVALIDPARAMETER;
-    if (attrs & ~0x04000000u) return cfb::STG_E_INVALIDPARAMETER;
+    if (!attrs_ok(attrs, fmt)) return cfb::STG_E_INVALIDPARAMETER;
     if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return cfb::STG_E_INVALIDPARAMETER;
     if (opt && (opt->usVersion < 1 || opt->usVersion > 2 || opt->reserved)) return cfb::STG_E_INVALIDPARAMETER;
     if (*iid != IID_IStorage && *iid != IID_IPropertySetStorage && *iid != IID_IUnknown) return E_NOINTERFACE;

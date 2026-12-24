@@ -44,6 +44,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/file_save.h"
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -6901,10 +6902,22 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             UINT use_cp = (cp == 65001) ? 65001u : (UINT)(cp > 0 ? cp : 0);
             payload = cp_encode(use_cp, txt);
         }
-        HANDLE hf = CreateFileW_(fname, 0x40000000u /* GENERIC_WRITE */, 1u /* FILE_SHARE_READ */, nullptr, disp, 0x80u, nullptr);
+        if (disp == 2u) {
+            if (DWORD err = tt_save_file(fname, payload.data(), payload.size(), 1 /* FILE_SHARE_READ */)) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
+            ed->modified = false;
+            return S_OK;
+        }
+        HANDLE hf = CreateFileW_(fname, 0x40000000u /* GENERIC_WRITE */, 1u /* FILE_SHARE_READ */, nullptr, disp == 5u ? 3u /* OPEN_EXISTING, cut last */ : disp, 0x80u, nullptr);
         if (hf == (HANDLE)(INT_PTR)-1 || !hf) {
             DWORD err = GetLastError_ ? GetLastError_() : 5u;
             return (HRESULT)(0x80070000u | (err & 0xFFFFu));
+        }
+        if (disp == 5u) {
+            DWORD err = tt_save_handle(hf, false, payload.data(), payload.size());
+            CloseHandle_(hf);
+            if (err) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
+            ed->modified = false;
+            return S_OK;
         }
         size_t off = 0;
         while (off < payload.size()) {

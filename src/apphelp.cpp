@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <vector>
 #include "util/lru_map.h"
+#include "util/file_save.h"
 
 namespace {
 
@@ -952,28 +953,7 @@ bool pdb_intern_string_locked(PdbEntry &e, const std::u16string &s, TAGID *out_r
 
 bool pdb_write_file_to_disk(const std::u16string &path, const std::vector<BYTE> &data)
 {
-    typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *write_file_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_write = (write_file_t)tt_builtin_lookup("kernel32", "WriteFile");
-    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!fn_create || !fn_write || !fn_close) return false;
-    HANDLE hf = fn_create((const WCHAR *)path.c_str(), 0xC0000000u, 1u, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
-    if (!hf || hf == INVALID_HANDLE_VALUE) return false;
-    size_t pos = 0;
-    bool ok = true;
-    while (pos < data.size()) {
-        DWORD chunk = (DWORD)std::min<size_t>(data.size() - pos, 65536u);
-        DWORD written = 0;
-        if (!fn_write(hf, data.data() + pos, chunk, &written, nullptr) || written != chunk) {
-            ok = false;
-            break;
-        }
-        pos += written;
-    }
-    fn_close(hf);
-    return ok;
+    return !tt_save_file((const WCHAR *)path.c_str(), data.data(), data.size(), 1 /* FILE_SHARE_READ */);
 }
 
 bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)

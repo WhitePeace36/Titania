@@ -155,6 +155,7 @@ public:
      * StgCreateDocfileOnILockBytes leaves the ILockBytes its old size, Win11 26100) */
     HRESULT create(Backing *b, int version, bool keep_tail = false);
     HRESULT flush();                     /* the metadata to the backing (nothing when nothing changed) */
+    void interrupted() { if (in_flush) mark_all_dirty(); }   /* a call was left by an exception out of the backing */
     bool dirty() const { return modified || hdr_dirty || !tree_dirty.empty(); }
     /* shadow mode for an atomic commit: begin, change, flush() (ends it); on any error reload() */
     void begin_shadow();
@@ -216,6 +217,15 @@ private:
     void rebuild_from(uint32_t storage, const std::vector<uint32_t> &sorted_kids);
     void rebuild(uint32_t storage);
     void flush_trees();
+    bool sectors_dirty() const;           /* metadata is waiting to be written */
+    HRESULT flush_once(bool last, size_t &wrote);
+    struct Part { uint32_t sec; std::vector<bool> *flags; size_t k; };   /* a metadata sector and its dirty flag (null: DIFAT, hdr_dirty) */
+    void dirty_again(const Part &p);
+    std::vector<Part> todo;               /* what flush_once writes, from done on not begun yet */
+    size_t done = 0;
+    void mark_all_dirty();                /* a flush was not finished: nothing counts as written */
+    bool in_flush = false;
+    unsigned flushes = 0;                 /* whole ones so far */
     void free_entry(uint32_t idx);
     void mark_dir(uint32_t idx) { if (idx / (ss / 128) < dir_dirty.size()) dir_dirty[idx / (ss / 128)] = true; modified = true; }
     HRESULT write_sector_data(uint32_t s, const void *p, size_t n);

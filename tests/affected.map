@@ -10486,3 +10486,9 @@ src/spawn.cpp                  ^test_image_bytes_1440 moved\b
 src/share.cpp                  ^test_image_bytes_1440 moved\b
 src/kernel32_vm.cpp            ^test_image_bytes_1440 moved\b
 tests/test_image_bytes_1440.c  ^test_image_bytes_1440\b
+src/cfb.cpp                    ^test_storage_loss_1440\b
+src/cfb.h                      ^test_storage_loss_1440\b
+src/ole32_storage.cpp          ^test_storage_loss_1440\b
+src/util/file_save.h           ^test_storage_loss_1440\b
+src/p4_com_classes.cpp         ^test_storage_loss_1440\b
+src/shelllink.cpp              ^test_storage_loss_1440\b
