@@ -561,7 +561,8 @@ static void pres_rearm_due(int64_t *now_out)
 }
 static int pres_poll_timeout_ms(int64_t cached_now)
 {
-    int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
+    int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE), deco = deco_next_due();
+    if (deco && (!due || deco < due)) due = deco;
     if (!due) return -1;
     int64_t now = cached_now ? cached_now : mono_ns();
     int64_t rem = due - now;
@@ -1060,7 +1061,11 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wl_seat_interface.name) && !wl.seat) { wl.seat = BIND(wl_seat_interface, 9); wl_seat_add_listener(wl.seat, &seat_listener, NULL); ensure_idle_note(); }
     else if (!strcmp(iface, ext_idle_notifier_v1_interface.name)) { wl.idle_notifier = BIND(ext_idle_notifier_v1_interface, 2); ensure_idle_note(); }
     else if (!strcmp(iface, xdg_wm_base_interface.name)) { wl.wm_base = BIND(xdg_wm_base_interface, 5); xdg_wm_base_add_listener(wl.wm_base, &wm_base_listener, NULL); }
-    else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name)) wl.deco_mgr = BIND(zxdg_decoration_manager_v1_interface, 1);
+    else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_DECO_ANSWER");   /* tests: a compositor that never answers */
+        wl.test_no_deco_answer = h && h[0] == '1' && n && n[0] == '1';
+        wl.deco_mgr = BIND(zxdg_decoration_manager_v1_interface, 1);
+    }
     else if (!strcmp(iface, wp_viewporter_interface.name)) wl.viewporter = BIND(wp_viewporter_interface, 1);
     else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name)) wl.fscale_mgr = BIND(wp_fractional_scale_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_relative_pointer_manager_v1_interface.name)) wl.relptr_mgr = BIND(zwp_relative_pointer_manager_v1_interface, 1);
@@ -1240,6 +1245,7 @@ static void *event_thread(void *p)
     for (;;) {
         int64_t poll_now = 0;
         pres_rearm_due(&poll_now);
+        deco_run_due();
         __atomic_add_fetch(&wl.batch, 1, __ATOMIC_RELAXED);   /* a new read: events dispatched below came together */
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */

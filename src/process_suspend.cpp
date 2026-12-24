@@ -98,9 +98,18 @@ static void nostop_publish(bool collect_libc)
 extern "C" void tt_nostop_refresh(void) { nostop_publish(false); }
 /* a function of libc itself (the executable defines some of these names too: its munmap is a debugging wrapper) */
 static void *libc_handle;
+static uintptr_t libc_base;
+static const ElfW(Sym) *libc_syms;   /* its .dynsym */
+static uint32_t nlibc_syms;
 static bool sym_range(const char *name, pc_range *r)
 {
     void *a = dlsym(libc_handle ? libc_handle : RTLD_DEFAULT, name);
+    /* (dladdr1 below goes through all symbols too, by hash chains: 140,000 instructions for each name at every program start) */
+    if (a) for (const ElfW(Sym) *s = libc_syms, *e = s + nlibc_syms; s < e; s++)
+        if (libc_base + s->st_value == (uintptr_t)a && s->st_size && s->st_shndx != SHN_UNDEF && ELF64_ST_TYPE(s->st_info) == STT_FUNC) {
+            r->lo = (uintptr_t)a; r->hi = r->lo + s->st_size;
+            return true;
+        }
     Dl_info di; ElfW(Sym) *sym = NULL;
     if (!a || !dladdr1(a, &di, (void **)&sym, RTLD_DL_SYMENT) || !sym || !sym->st_size) return false;
     r->lo = (uintptr_t)a; r->hi = r->lo + sym->st_size;
@@ -260,6 +269,28 @@ static bool unwinder_lock_free(void)
     return gcc_verdef_max >= 13;
 }
 static _Unwind_Reason_Code unwind_first(struct _Unwind_Context *, void *) { return _URC_END_OF_STACK; }
+/* libc_syms: the .dynsym of libc_handle, counted through the GNU hash table */
+static void libc_syms_init(void)
+{
+    struct link_map *lm = NULL;
+    if (!libc_handle || dlinfo(libc_handle, RTLD_DI_LINKMAP, &lm) || !lm || !lm->l_ld) return;
+    const ElfW(Sym) *symtab = NULL; const uint32_t *gnu = NULL;
+    for (const ElfW(Dyn) *d = lm->l_ld; d->d_tag != DT_NULL; d++) {
+        uintptr_t v = d->d_un.d_ptr; if (v < lm->l_addr) v += lm->l_addr;
+        if (d->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)v;
+        if (d->d_tag == DT_GNU_HASH) gnu = (const uint32_t *)v;
+    }
+    if (!symtab || !gnu) return;
+    uint32_t nbuckets = gnu[0], symoffset = gnu[1], bloom_size = gnu[2], nsyms = 0;
+    const uint32_t *buckets = (const uint32_t *)((const ElfW(Addr) *)(gnu + 4) + bloom_size), *chain = buckets + nbuckets;
+    for (uint32_t i = 0; i < nbuckets; i++) {
+        uint32_t k = buckets[i];
+        if (k < symoffset) continue;
+        while (!(chain[k - symoffset] & 1)) k++;
+        if (k + 1 > nsyms) nsyms = k + 1;
+    }
+    libc_base = lm->l_addr; libc_syms = symtab; nlibc_syms = nsyms;
+}
 static void nostop_init(void)
 {
     ldso_locks_init();
@@ -275,6 +306,7 @@ static void nostop_init(void)
             }
     }
     libc_handle = (dlopen)("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    libc_syms_init();
 #ifndef __x86_64__
     vsyscall_stub = (uintptr_t)getauxval(AT_SYSINFO);
 #endif
@@ -297,30 +329,13 @@ static void nostop_init(void)
         if (nlibc_text && !found) tt_log("libc's six-argument system call helper is not the one known: a thread may be suspended inside malloc's mmap\n");
     }
 #endif
-    /* every function libc exports, sorted: its .dynsym, counted through the GNU hash table */
-    struct link_map *lm = NULL;
-    if (!libc_handle || dlinfo(libc_handle, RTLD_DI_LINKMAP, &lm) || !lm || !lm->l_ld) return;
-    const ElfW(Sym) *symtab = NULL; const uint32_t *gnu = NULL;
-    for (const ElfW(Dyn) *d = lm->l_ld; d->d_tag != DT_NULL; d++) {
-        uintptr_t v = d->d_un.d_ptr; if (v < lm->l_addr) v += lm->l_addr;
-        if (d->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)v;
-        if (d->d_tag == DT_GNU_HASH) gnu = (const uint32_t *)v;
-    }
-    if (!symtab || !gnu) return;
-    uint32_t nbuckets = gnu[0], symoffset = gnu[1], bloom_size = gnu[2], nsyms = 0;
-    const uint32_t *buckets = (const uint32_t *)((const ElfW(Addr) *)(gnu + 4) + bloom_size), *chain = buckets + nbuckets;
-    for (uint32_t i = 0; i < nbuckets; i++) {
-        uint32_t k = buckets[i];
-        if (k < symoffset) continue;
-        while (!(chain[k - symoffset] & 1)) k++;
-        if (k + 1 > nsyms) nsyms = k + 1;
-    }
-    uintptr_t *tab = nsyms ? (uintptr_t *)malloc(nsyms * sizeof *tab) : NULL;
+    /* every function libc exports, sorted */
+    uintptr_t *tab = nlibc_syms ? (uintptr_t *)malloc(nlibc_syms * sizeof *tab) : NULL;
     if (!tab) return;
     size_t n = 0;
-    for (uint32_t i = 0; i < nsyms; i++) {
-        int type = ELF64_ST_TYPE(symtab[i].st_info);   /* (the same macro for both classes) */
-        if ((type == STT_FUNC || type == STT_GNU_IFUNC) && symtab[i].st_shndx != SHN_UNDEF && symtab[i].st_value) tab[n++] = lm->l_addr + symtab[i].st_value;
+    for (const ElfW(Sym) *s = libc_syms, *e = s + nlibc_syms; s < e; s++) {
+        int type = ELF64_ST_TYPE(s->st_info);   /* (the same macro for both classes) */
+        if ((type == STT_FUNC || type == STT_GNU_IFUNC) && s->st_shndx != SHN_UNDEF && s->st_value) tab[n++] = libc_base + s->st_value;
     }
     qsort(tab, n, sizeof *tab, [](const void *x, const void *y) { uintptr_t p = *(const uintptr_t *)x, q = *(const uintptr_t *)y; return p < q ? -1 : p > q; });
     libc_exports = tab; nlibc_exports = n;
@@ -2663,7 +2678,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
      * blocked gets a TEB (as a GL/Vulkan debug callback's thread does), then makes system calls outside libc (an
      * inline one, ld.so's in a dlopen): 1 if it lived. 41: arg ms of host system calls outside libc (each one
      * repeated by tt_sud_host_entry). 42: the low 32 bits of tt_sud_host_entry's address. 43: the calling thread's
-     * tt_sud_resume slots in use. 44: see below. */
+     * tt_sud_resume slots in use, with arg 1 the low 32 bits of the place of its last caught system call. 44: see below. */
     if (op == 40) {
         pthread_t th; sigset_t all, old; sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &old);
@@ -2691,6 +2706,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         extern char tt_sud_host_entry[];
         return (LONG)((uintptr_t)tt_sud_host_entry & 0xFFFFFFFFu);
     }
+    if (op == 43 && arg) { extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_resume[]; return (LONGLONG)(uint32_t)tt_sud_resume[0]; }
     if (op == 43) { extern long tt_syscall_resume_depth(void); return (LONG)tt_syscall_resume_depth(); }   /* resume slots in use */
     if (op == 44) { extern uintptr_t tt_syscall_host_syscall_pc(void); return (LONG)(uint32_t)(tt_syscall_host_syscall_pc() >> (arg ? 32 : 0)); }   /* the host entry's syscall (arg 0 low, 1 high half) */
     if (op == 45) {   /* stops in the host entry answer "busy" and fault under tt_unwind_guard (arg 1) or not (0): the faults so far */

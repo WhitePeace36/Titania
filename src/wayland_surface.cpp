@@ -1824,7 +1824,7 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     if (!ww || !t || ww->top != t) { tt_wl_unlock(); return; }
     ww->pending_w = w; ww->pending_h = h;
     ww->pending_fs = pending_fs; ww->pending_max = pending_max; ww->pending_act = pending_act;
-    ww->pending_tiled = pending_tiled;
+    ww->pending_tiled = pending_tiled; ww->pending_resizing = resizing;
     tt_wl_unlock();
     grab_resize_state(ww, resizing);
 }
@@ -1884,6 +1884,11 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     xdg_surface_ack_configure(x, serial);
     uint32_t settled = fs_settled(ww);
     bool m_settled = max_settled(ww);
+    /* KWin's answer to a title bar mode has a size of its own, made of the frame as it was when it was asked: the program's counts
+     * (KWV-1, KWD-1). Not when the user resizes the window, tiles it or takes it out of a state (also just before): that size counts */
+    bool deco_size = ww->deco_wait && ww->deco_answer && !ww->pending_resizing && !ww->cfg_resizing && !ww->pending_tiled &&
+                     !ww->cfg_tiled && !ww->cfg_maximized && !ww->cfg_fullscreen;
+    ww->cfg_resizing = ww->pending_resizing;
     ww->cfg_fullscreen = ww->pending_fs;
     /* Do not clobber requested ww->fullscreen with an earlier pre-request configure while fs_req is unsettled. */
     if (!ww->fs_req || settled) ww->fullscreen = ww->pending_fs;
@@ -1930,7 +1935,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     bool sized = compositor_sized || (ww->cfg_fullscreen && (report_w != prev_app_w || report_h != prev_app_h));
     if (!compositor_sized && !ww->cfg_fullscreen && has_pending_size) {
         /* compositor suggested a size for a floating window (e.g. interactive resize); xdg-shell 0 means keep own axis */
-        if (ww->resizable) {
+        if (ww->resizable && !deco_size) {
             report_w = ww->pending_w > 0 ? (s > 1.0 ? std::max(1, (int)lround(pw * s)) : pw) : ww->app_w;
             report_h = ww->pending_h > 0 ? (s > 1.0 ? std::max(1, (int)lround(ph * s)) : ph) : ww->app_h;
             sized = true;
@@ -1946,6 +1951,8 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
     ww->configured = true;
+    if (ww->deco_answer) ww->deco_wait = ww->deco_answer = false;
+    deco_send(ww);   /* a title bar mode wanted since the last one was asked for */
     bool activated_now = false;
     if (mapped_now) { owner_mapped(ww); activated_now = activate_mapped(ww); }
     tt_window *w = ww->win;
@@ -1965,7 +1972,14 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 }
 const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure };
 
-static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode) {}
+static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    (void)mode;
+    tt_wl_lock();
+    if (ww->deco == dc && !wl.test_no_deco_answer) ww->deco_answer = true;
+    tt_wl_unlock();
+}
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
 
 /* cb_dispatch holds tt_wl_lock around fscale_preferred: queue DPI notifications and flush them
@@ -2066,6 +2080,8 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
     if (wl.deco_mgr) {
         ww->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(wl.deco_mgr, ww->top);
         zxdg_toplevel_decoration_v1_add_listener(ww->deco, &deco_listener, ww);
+        ww->deco_sent = ww->decorated;
+        ww->cfg_resizing = ww->deco_wait = ww->deco_answer = false; ww->deco_sync = 0; ww->deco_due_ns = 0;
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
     if (ww->cached_title) xdg_toplevel_set_title(ww->top, ww->cached_title);

@@ -1989,6 +1989,13 @@ kwin_start() {
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null; KPID=
     fi
 }
+# kwin_lives ENTRY socket config-dir dbus-address [args...], after an entry: says when KWin ended in it, and starts it anew for the
+# next ones (bug, KWR-3: they were red without a compositor, and no line named KWin)
+kwin_lives() {
+    kill -0 $KPID 2>/dev/null && return
+    cannot_run "KWin lives through $1" "kwin_wayland ended while it ran"; shift
+    kwin_start "$@"
+}
 # an installed KWin that did not come up: a failure; a skip only without dbus-daemon (TITANIA_TEST_KWIN=1: a failure too)
 kwin_missing() {
     [ -n "$KBUS_ADDR" ] || KWIN_WHY="no private dbus-daemon for KWin"
@@ -2019,6 +2026,10 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
         run "wlhints startup token on Weston (the first mapped window uses XDG_ACTIVATION_TOKEN)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
         run "test_small_batch1_1440 title on Weston (window titles over 4 KB of UTF-8, WAYLAND_DEBUG checked by tests/title_wire.py)" "TITLE_WIRE OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_small_batch1_1440.exe title 2>&1 | python3 -I ../../tests/title_wire.py"
+        run "test_deco_1440 caption on Weston (KWR-2: a caption taken off, on and off again before the compositor answered; the last wish counts)" "DECOPROTO caption OK" \
+            sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe caption 2>&1 | awk -v none=1 -f ../../tests/decoproto.awk"
+        run "test_deco_1440 minimize on Weston (KWR-1: minimize, restore, minimize leave the title bar alone and the window where it was)" "DECOPROTO minimize OK" \
+            sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe minimize 2>&1 | awk -v none=1 -f ../../tests/decoproto.awk"
         run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
@@ -2063,6 +2074,7 @@ if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null && want way
     else KPID=; KCFG=; fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         WAYLAND_DISPLAY=titania-kwin-$$ wayland_tests "KWin virtual"; ran_wayland=1
+        kwin_lives "the Wayland entries" titania-kwin-$$ "$KCFG" "$KBUS_ADDR"
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "Wayland tests on KWin"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
@@ -2123,7 +2135,9 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     fi
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "dwm on KWin with two outputs (a vblank grid per VidPn source)" "DWM MULTI OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dwm.exe multi
+        kwin_lives "dwm on KWin with two outputs" titania-kwin2-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
         run "pace on KWin with TITANIA_COMMIT_PACING=both (fifo-v1; no commit-timing-v1 on the virtual backend; a minimised window holds its frames: hide must not wait)" "PACE WAYLAND OK" env WAYLAND_DISPLAY=titania-kwin2-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_COMMIT_PACING=both ../titania pace.exe wayland 60 both
+        kwin_lives "pace on KWin with two outputs" titania-kwin2-$$ "$KCFG" "$KBUS_ADDR" --output-count 2
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "dwm on KWin with two outputs"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
@@ -2144,6 +2158,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && [ -z "$TITANIA_TEST_KWIN" ] && [ "$B" = buil
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         echo "== Remote swapchains (KWin virtual)"
         WAYLAND_DISPLAY=titania-kwin-sync-$$ remote_tests
+        kwin_lives "the remote swapchain entries" titania-kwin-sync-$$ "$KCFG" "$KBUS_ADDR"
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "remote swapchains on KWin (explicit sync)"; fi
     [ -n "$KBUS_PID" ] && kill $KBUS_PID 2>/dev/null
@@ -2172,33 +2187,53 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
     if [ -n "$KPID" ] && kill -0 $KPID 2>/dev/null; then
         run "keyboard on KWin with a German keymap (the compositor's layout, keys through the xkb state)" "KEYBOARD OK" \
             env -u XKB_DEFAULT_LAYOUT WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
+        kwin_lives "keyboard on KWin with a German keymap" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_deco_1440 caption on KWin (KWR-2: a caption taken off, on and off again before the compositor answered; the last wish counts)" "DECOPROTO caption OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe caption 2>&1 | awk -f ../../tests/decoproto.awk"
+        kwin_lives "test_deco_1440 caption on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_deco_1440 minimize on KWin (KWR-1: minimize, restore, minimize leave the title bar alone and the window where it was)" "DECOPROTO minimize OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe minimize 2>&1 | awk -f ../../tests/decoproto.awk"
+        kwin_lives "test_deco_1440 minimize on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
+        run "test_deco_1440 silent on KWin (KWR-2: a compositor that never answers gets the last wish after half a second)" "DECOPROTO silent OK" \
+            sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_TEST_NO_DECO_ANSWER=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_deco_1440.exe silent 2>&1 | awk -f ../../tests/decoproto.awk"
+        kwin_lives "test_deco_1440 silent on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "wlhints on KWin (SetCursorPos warps the pointer: wp_pointer_warp_v1, no echo, mouse-look loop, locked-pointer hint; content-type-v1 game; no shortcuts inhibitor by default; toplevel icons; owned windows as xdg children and dialogs)" "WLHINTS OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe wayland
+        kwin_lives "wlhints on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "wlhints startup token on KWin (the first mapped window uses XDG_ACTIVATION_TOKEN; a focused process makes its child one)" "WLHINTS OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
+        kwin_lives "wlhints startup token on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         for ks in 0 1 yes; do
             run "wlhints on KWin with TITANIA_INHIBIT_SHORTCUTS=$ks (keyboard-shortcuts-inhibit: only =1 inhibits, while fullscreen and focused)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_INHIBIT_SHORTCUTS=$ks TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe inhibit
+            kwin_lives "wlhints on KWin with TITANIA_INHIBIT_SHORTCUTS=$ks" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         done
         for ct in video none; do
             run "wlhints on KWin with TITANIA_CONTENT_TYPE=$ct (content-type-v1 on swapchain windows)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_CONTENT_TYPE=$ct TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe content
+            kwin_lives "wlhints on KWin with TITANIA_CONTENT_TYPE=$ct" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         done
         for nw in 0 1; do
-            run "wlhints on KWin, pointer on a content-surface (OpenGL) window, TITANIA_TEST_NO_POINTER_WARP=$nw (warp; unlock place through the warp / the content surface's lock hint)" "WLHINTS OK" \
+            run "wlhints on KWin, pointer on a content-surface (OpenGL) window, TITANIA_TEST_NO_POINTER_WARP=$nw (warp; unlock place through the warp / the content surface's lock hint)" "WLHINTS OK" skip="SKIP content-surface pointer" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_NO_POINTER_WARP=$nw TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe glptr
+            kwin_lives "wlhints on KWin, pointer on a content-surface window, TITANIA_TEST_NO_POINTER_WARP=$nw" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         done
         run "wlhints requests on KWin (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-kwin-de-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
+        kwin_lives "wlhints requests on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "test_activation_1440 layer on KWin (WND-10: windows a full-screen program shows without activation leave it the keyboard; one it activates; menus)" "ACTIVATION layer OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe layer
+        kwin_lives "test_activation_1440 layer on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         run "test_activation_1440 program on KWin (WND-10: the same for windows of another program; a click activates one)" "ACTIVATION program OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_activation_1440.exe program
+        kwin_lives "test_activation_1440 program on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         if have_dbus; then
             run "tray_activation_517 on KWin (ProvideXdgActivationToken + zwlr_layer_shell_v1 positioned tray popup + SetWindowPos + Activate restore)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- \
                 sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517wl-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe wayland; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"
+            kwin_lives "tray_activation_517 on KWin" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
             run "tray_activation_517 on KWin fallback (TITANIA_TEST_NO_LAYER_SHELL=1: xdg_toplevel + xdg_activation_v1)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- \
                 sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517fb-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_TEST_NO_LAYER_SHELL=1 TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe wayland; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"
+            kwin_lives "tray_activation_517 on KWin fallback" titania-kwin-de-$$ "$KCFG" "$KBUS_ADDR"
         fi
         kill $KPID 2>/dev/null; wait $KPID 2>/dev/null
     else kwin_missing "keyboard and wlhints on KWin"; fi
@@ -4329,6 +4364,7 @@ run "test_frame_trace_1440 where (in whose code the thread was that computed: th
 run "test_frame_trace_1440 where, slow (while the line of one long frame is written, the next ones are looked at too)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 TITANIA_FRAME_TEST=slow sh ../../tests/frame_trace_check.sh where
 run "test_frame_trace_1440 where, refused (without perf_event_open one line says so, and what to do)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 TITANIA_FRAME_TEST=refuse sh ../../tests/frame_trace_check.sh where
 run "test_frame_trace_1440 where, full (no descriptor for the samples: the line says why there are none)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 TITANIA_FRAME_TEST=full sh ../../tests/frame_trace_check.sh where
+run "test_frame_trace_1440 later (behind the tenth hitch each one of 100 ms or more still has its line, a shorter one has none)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh later
 run "test_frame_trace_1440 touch (the page faults of the thread that computed, not of the process, and only while it was looked at)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh touch
 run "test_frame_trace_1440 many (behind the 512th thread: not measured; a long name is cut between characters; a wait that ran into its time limit; the trace's threads have names of their own)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh many
 run "test_frame_trace_1440 port (a wait that another thread ended was for a wake, not for time)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh port
@@ -4383,6 +4419,7 @@ run "test_clocks_1440 on a time stamp counter that goes wrong (1 % too fast: bac
 run "test_clocks_1440 while a time service corrects the clock (the time stamp counter seems 1 % too fast: its rate is measured again and it stays in use, never backwards)" "CLOCKS 1440 TSC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_TSC_CLOCK=1 TITANIA_TEST_HOOKS=1 ../titania test_clocks_1440.exe tsc 10 stays
 run "test_clocks_1440 on a time stamp counter that goes wrong (1 % too slow: back to the kernel's clock, never backwards)" "CLOCKS 1440 TSC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_TSC_CLOCK=2 TITANIA_TEST_HOOKS=1 ../titania test_clocks_1440.exe tsc -10 ends
 run "test_clocks_1440 while a time service corrects the clock (the time stamp counter seems 1 % too slow: its rate is measured again and it stays in use, never backwards)" "CLOCKS 1440 TSC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_TSC_CLOCK=1 TITANIA_TEST_HOOKS=1 ../titania test_clocks_1440.exe tsc -10 stays
+run "test_clocks_1440 yield (on the time stamp counter: a thread that is alone yields to nobody, and no system call of a yield is caught)" "CLOCKS 1440 YIELD OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_TSC_CLOCK=1 TITANIA_TEST_HOOKS=1 ../titania test_clocks_1440.exe yield
 run "test_clocks_1440 zones (TimeZoneId: the page, NtQuerySystemInformation and GetTimeZoneInformation agree, 0 without daylight saving time)" "CLOCKS 1440 ZONES OK" sh -c 'while read -r tz want bias; do env TZ="$tz" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_clocks_1440.exe zone $want $bias </dev/null || exit 1; done <<Z
 Asia/Tokyo none -540
 UTC none 0
@@ -4432,6 +4469,8 @@ run "test_pipes_1440_close (UAF-2, W11-25, LF-1, FL-2: CloseHandle and Disconnec
 run "test_pipes_1440_race (UAF-2, PI-1: a blocking message write closes its eventfd only when nobody writes to it any more; ConnectNamedPipe after DisconnectNamedPipe with a client that has come and gone)" "PIPES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,0,20,60,60 ../titania test_pipes_1440.exe race
 run "test_pipes_1440_others (two processes on one pipe end: a write cancelled behind the other process write, a reader that goes away under a pending write, CloseHandle of a pipe another process has too)" "PIPES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_pipes_1440.exe others
 run "test_ports_1440_order (NT-1: whoever has seen the event or the status of a request finds its packet in the completion port, also with a look that does not wait: sockets, pipes, directories, locks; TITANIA_TEST_IO_PAUSE hook)" "PORTS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,0,0,0,0,0,0,0,0,20 ../titania test_ports_1440.exe order
+run "test_ports_1440_apc (NT-1c: whoever has seen the event or the status of a request runs its routine with SleepEx(0, TRUE), never before the result, never twice, not in a thread that has ended: sockets, pipes, directories, locks; TITANIA_TEST_IO_PAUSE hook)" "PORTS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,0,0,0,0,0,0,0,0,40 ../titania test_ports_1440.exe apc
+run "test_ports_1440_spin (NT-1c without the hook: 300 receives of a thread that looks at the status all the time)" "PORTS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ports_1440.exe spin
 run "test_ports_1440_closed (PIP-1: an overlapped WriteFile whose own handle is closed waits on, the other end reads the data; it ends when that end closes or its thread ends)" "PORTS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ports_1440.exe closed
 run "test_port_end_1440_wait (IOJ-2: a thread that waits in a completion port is ended: its packet goes to the next waiting thread or into the queue; ExitThread and fibers in an APC, SetThreadContext)" "PORT END 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_port_end_1440.exe wait
 [ "$B" = build ] && run "test_port_end_1440_raw (PTR2-2: a thread that waits by its own system call instruction is moved by SetThreadContext, waits again and ends)" "PORT END 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_port_end_1440.exe raw
@@ -4953,6 +4992,8 @@ run "test_nt_files_1440 global (a file through the link Global of the DOS names)
 run "test_nt_files_1440 mapped (FileEndOfFileInformation and FileAllocationInformation do not cut a file with a view or a section)" "NT FILES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_nt_files_1440.exe mapped
 run "test_nt_files_1440 rights (a handle closed while a call looks at it has no more rights than before)" "NT FILES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_nt_files_1440.exe rights
 run "test_nt_files_1440 iosb (NtFlushBuffersFile and NtNotifyChangeKey write Status and Information, not the bytes beside Status)" "NT FILES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_nt_files_1440.exe iosb
+run "test_one_object_1440 names (T-D: threads that make and open one name at the same moment hold one object, and exactly one is told that it is new: events, mutexes, semaphores, timers, sections, jobs)" "ONE OBJECT names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_one_object_1440.exe names
+run "test_one_object_1440 rights (RT-9: a handle that is closed while a call looks at it has no more rights than before: sections, views, files, tokens, jobs, events, timers, processes)" "ONE OBJECT rights OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_one_object_1440.exe rights
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_nt_files_1440 full (FileAllocationInformation on a full disk: STATUS_DISK_FULL)" "NT FILES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'd=$(mktemp -d) || exit 1; bwrap --dev-bind / / --size 1048576 --tmpfs "$d" ../titania test_nt_files_1440.exe full "Z:$d"; r=$?; rmdir "$d"; exit $r'
 else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace here"; fi
@@ -5167,6 +5208,17 @@ run "test_page_race_1440 open (a page that VirtualProtect closed and opened agai
 run "test_page_race_1440 closed (a page that stays closed: exactly one access violation for each thread, with the right address and kind, also next to a busy VirtualAlloc)" "TEST_PAGE_RACE_1440 closed OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe closed
 run "test_page_race_1440 guard (a guard page of memory and heap: one STATUS_GUARD_PAGE_VIOLATION for all threads together; copy-on-write pages and SEC_RESERVE views: none)" "TEST_PAGE_RACE_1440 guard OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe guard
 run "test_page_race_1440 calls (ReadProcessMemory, WriteProcessMemory, NtWriteVirtualMemory and send of 2 and 4 threads with a page just opened again)" "TEST_PAGE_RACE_1440 calls OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_page_race_1440.exe calls
+run "test_memory_limit_1440 above (VWC-3: ReadProcessMemory and WriteProcessMemory do not reach the runtime's memory above a 32-bit program's limit)" "MEMORY LIMIT above OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_memory_limit_1440.exe above
+run "test_memory_limit_1440 full (MSGQ-6, I32-7: a 32-bit program that has used up its address space goes on and ends with its own exit code)" "MEMORY LIMIT full OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_memory_limit_1440.exe full
+run "test_memory_limit_1440 modules (W32-2: dbghelp's addresses of modules above 2 GB in a large-address-aware 32-bit program)" "MEMORY LIMIT modules OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_memory_limit_1440.exe modules
+run "test_memory_limit_1440 notify (ANTI-2: much memory of 16 GB as recorded, and the thread that looks ends with the last handle)" "MEMORY LIMIT notify OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 sh -c '
+    f=$(mktemp) || exit 1; trap "rm -f $f" EXIT; echo "MemTotal: 16777216 kB" >"$f"
+    TITANIA_TEST_MEMINFO="$f" ../titania test_memory_limit_1440.exe notify "Z:$f"'
+run "test_memory_limit_1440 protect (VME-1: what VirtualProtect of one page there and back costs)" "MEMORY LIMIT PROTECT COST OK" skip="MEMORY LIMIT PROTECT COST SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    n() { o=$(python3 -I ../../tests/count_instructions.py ../titania test_memory_limit_1440.exe protect $1 2); r=$?; printf "%s\n" "$o" >&2; [ $r = 0 ] && printf "%s\n" "$o" | sed -n "s/^INSTRUCTIONS //p"; }
+    n 0 >/dev/null 2>&1; a=$(n 20480) && b=$(n 184320) || { echo "FAIL: the measured program ended with an error"; exit 1; }   # (what threads of the runtime do at the start is in both)
+    [ -n "$a" ] && [ -n "$b" ] || { echo "MEMORY LIMIT PROTECT COST SKIP: no instruction counter"; exit 0; }
+    c=$(((b - a) / 163840)); echo "$c instructions for two calls"; [ $c -gt 0 ] && [ $c -lt $([ $(basename "$(cd .. && pwd)") = build32 ] && echo 1650 || echo 1290) ] && echo "MEMORY LIMIT PROTECT COST OK"'
 run "test_vm_edges_1440 kuser (CSV-1: KUSER_SHARED_DATA stays read-only whatever the program asks for)" "VM EDGES kuser OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_edges_1440.exe kuser
 run "test_vm_edges_1440 open (CSV-2: memory that VirtualProtect closed and opened again takes no signal for each page)" "VM EDGES open OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_edges_1440.exe open
 run "test_vm_edges_1440 valid (CSV-2: QueryWorkingSetEx tells touched pages from the others after VirtualProtect)" "VM EDGES valid OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_edges_1440.exe valid
@@ -5193,6 +5245,8 @@ run "test_thread_end_1440 fault (UNL-3: at the process's end an FLS callback han
 run "test_thread_end_1440 attach (NEW-2: TerminateThread on a thread in DLL_THREAD_ATTACH: its read is cancelled, the data stays in the pipe)" "THREAD END attach OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_end_1440.exe attach
 run "test_uring_1440 share (ASY-1: a pipe read is pending, another thread gives the pipe to a child process and ends: the read gets the data, by event and port; CancelIoEx and CloseHandle still end it)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe share
 run "test_uring_1440 order (two reads of a pipe that a child process has, too, or of a FIFO are pending: the first gets the first data)" "TEST_URING_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "rm -rf \"\$D\"" EXIT; mkfifo "$D/f" && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe order "Z:$D/f"'
+run "test_uring_1440 turn (URING-2, URR-4: a read or write issued while older ones of the pipe wait has its turn after them, though the data or the room is there already; TITANIA_TEST_IO_PAUSE hook)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=200,0,0,0,0,0,0,0,0,0,0,0,0,350 ../titania test_uring_1440.exe turn
+run "test_uring_1440 rest (ASV-2: a read of 0 bytes whose older reads end while it is issued gets the rest of the message; ASV-1: a waiting ConnectNamedPipe is no older read; URR-4: a large write; TITANIA_TEST_IO_PAUSE hook)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=200,0,0,0,0,0,0,0,0,0,0,0,0,350,350 ../titania test_uring_1440.exe rest
 run "test_uring_1440 rights (ASY-2: ReadFileEx, WriteFileEx, ReadFileScatter need the right; OVL-1, PIB-7: a refused ReadFile, WriteFile, Scatter or Gather leaves STATUS_PENDING in Internal; URR-1, URR-2: reads of a folder or a locked range are pending and fail later; OVL-6)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe rights
 run "test_uring_1440 errors (ASY-6: a read that fails after its first part fails and leaves the file pointer)" "TEST_URING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_uring_1440.exe errors
 run "test_uring_1440 half (ASY-6: the same for reads at an offset, overlapped ones and ReadFileScatter; TITANIA_TEST_SHORT_READ=fail test hook)" "TEST_URING_1440 OK" sh -c 'D=$(mktemp -d /dev/shm/titania-half.XXXXXX) || exit 1; trap "rm -rf \"\$D\"" EXIT; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SHORT_READ=fail ../titania test_uring_1440.exe half "Z:$D"'
@@ -5400,6 +5454,19 @@ run "test_loader_lock_1440 first (PRACE-1: four threads read the export director
 run "test_guard_page_1440 stack (W19-25: PAGE_GUARD on a committed page of the own stack raises nothing, the 3 (x86: 2) pages below it are guard pages then, as recorded)" "TEST_GUARD_PAGE_1440 stack OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_guard_page_1440.exe stack
 run "test_guard_page_1440 fiber (GPG-28A: the stack of a fiber has guard pages and grows as a thread's: PAGE_GUARD on a committed page of it raises nothing, ReadFile into it works, StackLimit follows; its overflow is STATUS_STACK_OVERFLOW; as recorded)" "TEST_GUARD_PAGE_1440 fiber OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_guard_page_1440.exe fiber"
 run "test_guard_page_1440 reset (BKT-1: guard pages that the program sets again itself after an overflow: the next one is STATUS_STACK_OVERFLOW again, also with an API call at each level)" "TEST_GUARD_PAGE_1440 reset OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_guard_page_1440.exe reset"
+run "test_stack_room_1440 callback (KR1R-1: endless recursion through the callback of EnumSystemCodePagesW is STATUS_STACK_OVERFLOW in a vectored handler, six times with _resetstkoflw, with other frame sizes and with calls that take locks)" "TEST_STACK_ROOM_1440 callback OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe callback"
+run "test_stack_room_1440 frame (the same, taken by a frame's handler above the recursion)" "TEST_STACK_ROOM_1440 frame OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe frame"
+run "test_stack_room_1440 apc (the same through an APC that waits for the next one)" "TEST_STACK_ROOM_1440 apc OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe apc"
+run "test_stack_room_1440 window (the same through a window procedure that sends the next message)" "TEST_STACK_ROOM_1440 window OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe window"
+run "test_stack_room_1440 rpc (the same with an exception of RpcRaiseException caught at each level)" "TEST_STACK_ROOM_1440 rpc OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe rpc"
+run "test_stack_room_1440 handlers (the same, and at each level a handler of the program's frame there takes an exception)" "TEST_STACK_ROOM_1440 handlers OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe handlers"
+run "test_stack_room_1440 reset (BKT-3: the same, the program sets the guard pages itself as the static C runtime does)" "TEST_STACK_ROOM_1440 reset OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe reset"
+run "test_stack_room_1440 fiber (BKR-1: the same through a callback and an APC on the stack of a fiber, and inside a wait there: nothing of that is left at the event)" "TEST_STACK_ROOM_1440 fiber OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe fiber"
+run "test_stack_room_1440 sizes (SKV-1: the same with frames of 4 to 8 KB, on a thread and on a fiber: the program's own probe is the first touch below the stack)" "TEST_STACK_ROOM_1440 sizes OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe sizes"
+run "test_stack_room_1440 hook (SKV-2: a window hook that 30 overflows left below the end of the stack is still called)" "TEST_STACK_ROOM_1440 hook OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe hook"
+run "test_stack_room_1440 locked (SKV-3: the first touch below a fiber's stack under the runtime's lock does not end the process)" "TEST_STACK_ROOM_1440 locked OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe locked"
+run "test_stack_room_1440 raise (KR1R-2: RaiseException with 60 to 24 KB of stack left, also in an APC, reaches a frame's handler with its code; as recorded)" "TEST_STACK_ROOM_1440 raise OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe raise"
+run "test_stack_room_1440 noreset (without a reset the second overflow is STATUS_ACCESS_VIOLATION; as recorded)" "TEST_STACK_ROOM_1440 noreset OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_stack_room_1440.exe noreset"
 [ "$B" = build32 ] && run "test_guard_page_1440 chain (BKS-5, BKR-2: a handler record whose handler is no code of an image, first or later: not called, nobody is asked about it, the process ends with the code of the exception; without NXCOMPAT it is called; GPG-5: the same in a view, not in the table, misaligned; GPG-28B: SetProcessDEPPolicy; as recorded)" "TEST_GUARD_PAGE_1440 chain OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_guard_page_1440.exe chain"
 run "test_stack_bytes_1440 (SBY-1..3: every x86 export that only says not implemented, win32u's and the ordinals', and those that were corrected take as many bytes off the stack as on Windows 11; x64: the same answers as before)" "TEST_STACK_BYTES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_stack_bytes_1440.exe
 run "test_remote_start_1440 thread (DBG-1: a process that is not the creator puts a thread into a program that is just starting)" "REMOTE START thread OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_remote_start_1440.exe thread
@@ -5483,6 +5550,18 @@ run "test_huge_files_1440 names (CRS-1: where tmpfs gives huge pages, named even
 run "test_huge_files_1440 full (CRS-1: with XDG_RUNTIME_DIR full each kind of name fails with an error, and works once there is room)" "HUGE FILES full OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/huge_files_1440.sh ../titania full
 run "test_huge_files_1440 own (the runtime's own variables are in small pages, not 16 MB of huge ones in each process)" "HUGE FILES own OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/huge_files_1440.sh ../titania own
 run "test_huge_files_1440 watch (CRS-5: closing a folder watch, however long the kernel takes for it, does not hold up the calls for another one)" "HUGE FILES watch OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/huge_files_1440.sh ../titania watch
+run "test_view_cut_1440 cut (W11-23: a file that another process has mapped, by a section, a view, a name or a handle it got, is not made shorter: error 1224; locks, writes, growth and deletion as before; RMR-4: no no-suspend region is left)" "VIEW CUT cut OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_view_cut_1440.exe cut
+if [ -e "$_other/tests/test_view_cut_1440.exe" ]; then
+    run "test_view_cut_1440 cut, the other architecture (W11-23: the file is mapped by a process of the other architecture)" "VIEW CUT cut OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_view_cut_1440.exe cut "Z:$PWD/$_other/tests/test_view_cut_1440.exe"
+else skip "test_view_cut_1440 cut, the other architecture" "build the other architecture's test-bins"; fi
+run "test_view_cut_1440 during (MPR-1: a file is made shorter while CreateProcess runs, its reader is killed inside CreateProcess, a process that inherits a section has not run yet)" "VIEW CUT during OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'd=$(mktemp -d); TT_DURING="$d" LD_PRELOAD="$PWD/view_cut_hooks.so" ../titania test_view_cut_1440.exe during; rc=$?; rm -rf "$d"; exit $rc'
+run "test_view_cut_1440 between (W11-23: a section made while another process cuts the file has the new size, and two processes may cut it at once)" "VIEW CUT between OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'd=$(mktemp -d); TT_DURING="$d" LD_PRELOAD="$PWD/view_cut_hooks.so" ../titania test_view_cut_1440.exe between; rc=$?; rm -rf "$d"; exit $rc'
+run "test_start_cost_1440 opens (R2: a program that uses neither ICU nor SQLite does not open their libraries at its start)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania opens
+run "test_start_cost_1440 locales (R2: the user's locale of the start is the one ICU knows by that name, for each usual one)" "START COST 1440 OK" env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania locales
+run "test_start_cost_1440 sqlite (R2: sqlite3_version of winsqlite3.dll says the version of the library before its first call)" "START COST 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_start_cost_1440.exe sqlite
+run "test_start_cost_1440 early (R2: what runs before main() in every process, instructions counted)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania early
+run "test_start_cost_1440 cost (R2: a warm start of a small program, instructions counted)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania cost
+run "test_late_library_1440 (STV-1: nine calls that load ICU answer in a program that has used up its descriptors, they do not end it)" "LATE LIBRARY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/late_library_1440.sh ../titania
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

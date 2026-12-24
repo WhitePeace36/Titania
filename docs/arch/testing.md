@@ -112,7 +112,7 @@ to Titania (`...`: there were more): `perhaps`, because what calls that are over
 that is waited for is most often the first `perhaps`, but believe it only when several hitches name it. A
 `libVkLayer_...` or overlay library before the driver means a layer.
 
-Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
+Ten lines per swapchain and 10 s, a frame of 100 ms or longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:
 frames more than 1.5 times longer or shorter than the one before them, by at least 1 ms. Many of those with few hitches
 (4 ms and 9 ms in turn) make a monitor with a variable refresh rate flicker. `changes: 0` alone does not mean even

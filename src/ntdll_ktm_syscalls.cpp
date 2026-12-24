@@ -26,6 +26,7 @@
  *   (+ paired Zw* exports).
  */
 #include "ktm_internal.h"
+#include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "nt_internal.h"
 #include "util/host_move.h"
@@ -354,18 +355,16 @@ DWORD map_en_access(DWORD a) { return map_access(a, tt_ktm::EN_ALL_ACCESS, tt_kt
 /* ---- handle dereference + type & access checks ---- */
 
 template <class T>
-NTSTATUS ref_custom(HANDLE h, int kind, void (*destroy_fn)(void *), DWORD req_right, tt_ktm::KtmRef<T> &out)
+NTSTATUS ref_custom(HANDLE h, int kind, void (*destroy_fn)(void *), DWORD req_right, tt_ktm::KtmRef<T> &out, DWORD *rights = nullptr)
 {
     if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
+    DWORD granted; tt::Ref r = tt_ref_rights(h, 0, &granted);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != kind ||
         r->u.custom.destroy != destroy_fn || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
-    if (req_right) {
-        DWORD granted = tt_handle_access(h);
-        if (granted && (granted & req_right) != req_right) return ST_ACCESS_DENIED;
-    }
+    if (!tt_rights_all(granted, req_right)) return ST_ACCESS_DENIED;
+    if (rights) *rights = granted;
     out.ptr = (T *)r->u.custom.data;
     out.obj = std::move(r);
     return ST_OK;
@@ -383,9 +382,9 @@ NTSTATUS ref_tx(HANDLE h, DWORD right, tt_ktm::KtmRef<tt_ktm::tx_state> &out)
 {
     return ref_custom(h, tt_ktm::KIND_TX, tt_ktm::tx_destroy, right, out);
 }
-NTSTATUS ref_en(HANDLE h, DWORD right, tt_ktm::KtmRef<tt_ktm::enlist_state> &out)
+NTSTATUS ref_en(HANDLE h, DWORD right, tt_ktm::KtmRef<tt_ktm::enlist_state> &out, DWORD *rights = nullptr)
 {
-    return ref_custom(h, tt_ktm::KIND_EN, tt_ktm::enlist_destroy, right, out);
+    return ref_custom(h, tt_ktm::KIND_EN, tt_ktm::enlist_destroy, right, out, rights);
 }
 NTSTATUS ref_regtx(HANDLE h, DWORD right, tt_ktm::KtmRef<tt_ktm::regtx_state> &out)
 {
@@ -2261,9 +2260,9 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
                     : (op == 3 ? 0u /* checked below: sub or sup */ : tt_ktm::EN_SUBORDINATE_RIGHTS);
 
     tt_ktm::KtmRef<tt_ktm::enlist_state> e;
-    if (NTSTATUS hst = ref_en(en_handle, req_right, e)) return hst;
+    DWORD granted;
+    if (NTSTATUS hst = ref_en(en_handle, req_right, e, &granted)) return hst;
     if (op == 3) {
-        DWORD granted = tt_handle_access(en_handle);
         if (granted && !(granted & (tt_ktm::EN_SUBORDINATE_RIGHTS | tt_ktm::EN_SUPERIOR_RIGHTS)))
             return ST_ACCESS_DENIED;
     }

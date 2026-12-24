@@ -29,6 +29,7 @@
 #include "nt_due.h"
 #include "nt_io.h"
 #include "iocp_post.h"
+#include "async_behind.h"
 #include "util/count_lock.h"
 #include "console_session.h"
 #include "nt_hook_call.h"
@@ -37,6 +38,7 @@
 #include "util/known_wait.h"
 #include "util/apc_due.h"
 #include "util/sleep_flag.h"
+#include "util/apc_hold.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -987,6 +989,7 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  tt_thread *issuer_th = nullptr;
                  bool inflight_tracked = false;
                  bool busy = false;
+                 bool untried = false; /* worker(): an attempt before the first poll (tt_uring_poll) */
                  size_t pend_idx = SIZE_MAX; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
@@ -1035,16 +1038,18 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens,
  * 7: a thread that has completed a connection's requests, before it counts itself out, 8: after that, before it looks for sleepers,
  * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue;
- * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet;
- * 12: a thread that has handed a packet to one that sleeps in the port, or closed the port, before it wakes it */
+ * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet or APC;
+ * 12: a thread that has handed a packet to one that sleeps in the port, or closed the port, before it wakes it;
+ * 13: a read or write that found an older one waiting, before it is listed behind it;
+ * 14: pipe.cpp: a read for which the rest of a message is there, once it has found an older one waiting */
 static int test_io_pause_ms(int when)
 {
-    struct pause { int ms[13]; };
+    struct pause { int ms[15]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
-                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11], &r.ms[12]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
+                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11], &r.ms[12], &r.ms[13], &r.ms[14]);
         return r;
     }();
     return p.ms[when];
@@ -1190,18 +1195,12 @@ struct ex_apc { completion_t fn; DWORD err, bytes; void *ov; };
 WINAPI void ex_apc_thunk(ULONG_PTR a) { ex_apc *x = (ex_apc *)a; ex_apc c = *x; free(x); c.fn(c.err, c.bytes, c.ov); }
 void complete_io_apc_impl(tt_thread *th, completion_t apc, void *ov, DWORD nt_status, DWORD bytes)
 {
+    /* a warning is no error for the routine (10.0.26100: own-tests wave_1348:740, a message longer than the buffer) */
+    const DWORD err = nt_status && nt_status >> 30 != 2 ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
+    struct tt_apc *a = apc ? tt_apc_hold(th, ex_apc_thunk, ex_apc{ apc, err, bytes, ov }) : nullptr;
     tt_ov_store(ov, nt_status, bytes);
     ov_wake_if_needed((OVERLAPPED_ *)ov);
-    /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
-    if (!apc || !th || __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE)) return;
-    ex_apc *a = (ex_apc *)malloc(sizeof *a);
-    if (!a) return;
-    a->fn = apc;
-    /* a warning is no error for the routine (10.0.26100: own-tests wave_1348:740, a message longer than the buffer) */
-    a->err = nt_status && nt_status >> 30 != 2 ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
-    a->bytes = bytes;
-    a->ov = ov;
-    tt_queue_apc(th, ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
+    tt_apc_let_go(th, a);
 }
 /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC to the issuing thread; otherwise the usual completion */
 void complete_pending(pending *p, DWORD status, DWORD bytes)
@@ -1267,6 +1266,7 @@ void *worker(void *arg)
     DWORD status = ST_CANCELLED, bytes = 0;
     if (p->listen_fd >= 0) status = accept_client(p);
     else for (;;) {
+        if (p->untried) { p->untried = false; if (nb_transfer(fd, p, &status, &bytes)) break; }
         bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
         if (pipe_end && p->write && tt_pipe_xpw_write_busy(p->o)) {
             /* Do not busy-poll POLLOUT while an active xpw sidecar/queue holds FIFO order. */
@@ -1323,7 +1323,7 @@ void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *),
  * Returns 1 (completed now), 0 (failed now: error set), -1 (pending: ERROR_IO_PENDING set). */
 extern bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                           bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx,
-                          uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr);
+                          uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr, bool untried = false);
 extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD status = ST_CANCELLED);
 /* apc: ReadFileEx/WriteFileEx's completion routine (queued to this thread instead of the event/port) */
 extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc, bool already_pending, uint64_t issuer_override, DWORD *err_out, tt_thread *issuer_th_override)
@@ -1353,9 +1353,14 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it whenever the operation completes */
     probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = already_pending ? issuer_override : tt_issuer();
     probe.issuer_th = already_pending ? issuer_th_override : (tt_thread_has_teb() ? tt_current() : nullptr);
-    bool direct_nb = fd >= 0 && (write || n > 0) && (o->u.file.pipe || fd_is_socket(o, fd));
+    bool direct_nb = fd >= 0 && (is_pipe || ((write || n > 0) && fd_is_socket(o, fd)));   /* (a pipe's rest of a message is not in the socket) */
     bool try_now = direct_nb;
-    if (!try_now) {
+    const bool behind = tt_async_behind(o, write);
+    if (__builtin_expect(behind, 0)) {
+        try_now = false;
+        probe.untried = true;
+        tt_test_io_pause(13);
+    } else if (!try_now) {
         struct pollfd pf = { fd, (short)(write ? POLLOUT : POLLIN), 0 };
         try_now = poll(&pf, 1, 0) == 1;
     }
@@ -1405,7 +1410,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         probe.pipe_rd_pend = true;
         /* Dekker re-check against cross-process xpw_try_start_write: if the peer published a sidecar
          * before our SEQ_CST rd_pend increment, drain it immediately rather than parking on AF_UNIX POLLIN. */
-        if (tt_pipe_has_xpw(o)) {
+        if (!behind && tt_pipe_has_xpw(o)) {
             DWORD status = 0, bytes = 0;
             if (nb_transfer(fd, &probe, &status, &bytes)) {
                 tt_pipe_read_pend_end(o, n, probe.pipe_rd_gen);
@@ -1432,7 +1437,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             }
         }
     }
-    if (is_pipe && write && !apc && tt_pipe_xpw_write_busy(o)) {
+    if (is_pipe && write && !apc && !behind && tt_pipe_xpw_write_busy(o)) {
         int xr = tt_pipe_xpw_defer_write(o, ov, buf, n, err_out);
         if (xr > 0) { if (done) *done = 0; set_err(997 /* ERROR_IO_PENDING */); return -1; }
         if (xr < 0) return 0;
@@ -1443,7 +1448,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (o->u.file.pipe) tt_pipe_transfer_pends(o);
     bool evless = !is_pipe && !tt_is_nt_req(ov) && !ov_has_event(ov) &&
                   !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
-    if (!(is_pipe && write && tt_pipe_xpw_write_busy(o))) {
+    if (behind || !(is_pipe && write && tt_pipe_xpw_write_busy(o))) {
         pending *u = new (std::nothrow) pending(probe);
         if (u) {
             u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -1453,7 +1458,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                     __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
                     u->busy = true;
                 }
-                if (tt_uring_poll(h, o, ov, u->fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u, probe.issuer, probe.issuer_th)) {
+                if (tt_uring_poll(h, o, ov, u->fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u, probe.issuer, probe.issuer_th, behind)) {
                     if (done) *done = 0;
                     set_err(997 /* ERROR_IO_PENDING */);
                     return -1;
@@ -1555,7 +1560,8 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         if (u) {
             u->issuer = tt_issuer();
             u->skip_pipe_done = skip_pipe_done;
-            if (tt_uring_poll(h, o, ov, listen_fd, POLLIN, nullptr, uring_ready, uring_done, u)) return true;
+            /* (its own events: a connect that waits is no older read for tt_uring_queued) */
+            if (tt_uring_poll(h, o, ov, listen_fd, (short)(POLLIN | POLLRDNORM), nullptr, uring_ready, uring_done, u)) return true;
             delete u;
         }
     }

@@ -168,6 +168,8 @@ process and its children always see each other.
   (`map_low`: the lowest gap that fits, out of a tree of what is believed to be free there; what turns out to be taken is
   cut out when it is met, `PROCMAP_QUERY` tells how far it goes; the EXE's image range kept free) and above only when
   that is full: code that keeps pointers in 31 bits (mio's named-pipe completion keys) breaks on 0xF2xxxxxx addresses.
+- **A 32-bit program that has used up its address space** gets errors and goes on: `src/host_reserve.cpp` keeps 16 MB of address
+  space from which a failed host `operator new` is served; new reservations of the program fail with 8 until it is whole again.
 - **Address space of 64-bit programs** (`kernel32_vm.cpp`, `tt_address_space_init`): Windows places memory
   bottom-up, so data of a 64-bit program lies low (below 4 GiB, or from a random start at 1-2 TB when the
   executable is linked `/HIGHENTROPYVA`); only `MEM_TOP_DOWN` memory and relocated images lie at the top.
@@ -227,8 +229,9 @@ process and its children always see each other.
   2 MiB minus the stack on i386 (1.25 MiB minus the stack from a program's 33rd thread on, so that many threads take
   little more of the 4 GiB than on Windows; 256 KiB at least), without access. Only a fault in host code opens it
   (`tt_vm_stack_host`), in growing steps, so a call costs nothing; the program's own code faults there as below any
-  stack. When such a call returns, the guard pages go back in place if the program's own frames leave room for them; if not,
-  the program gets its `STATUS_STACK_OVERFLOW` there, once (`tt_stack_end_quiet`). The room's memory goes back with the thread.
+  stack, but while its overflow is pending (a callback that runs in the room) such a fault, or the use of the room's last 128 KiB, which open
+  page by page, is the `STATUS_STACK_OVERFLOW`. A fiber's room is that last part only.
+  When such a call returns, the guard pages go back in place if the program's own frames leave room for them; if not, the program gets its `STATUS_STACK_OVERFLOW` there, once (`tt_stack_end_quiet`). The room's memory goes back with the thread.
 - **A guard page under the runtime's own frames**: `VirtualProtect` runs on the program's stack, Windows' on the kernel's. A page
   that it takes from itself while it holds `mem_lock` is opened at once, and `mem_lock_leave` notes the guard as used up
   (`mem_stack_own`), as on Windows when the call returns to that page.

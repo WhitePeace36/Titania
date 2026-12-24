@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # count_instructions.py CMD...: runs CMD, then prints "INSTRUCTIONS <n>": what it and its children that ended meanwhile executed in
-# user mode. The same on a loaded computer, unlike a time. "SKIP: <why>" when the kernel or the processor cannot count here.
+# user mode (COUNT_NO_CHILDREN=1: only CMD and its threads, for a start that may find services to start). The same on a loaded computer, unlike a time. "SKIP: <why>" when the kernel or the processor cannot count here.
 import ctypes, os, struct, sys
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -12,7 +12,8 @@ if pid == 0:
     os.execvp(sys.argv[1], sys.argv[1:])
 os.close(r)
 DISABLED, INHERIT, EXCLUDE_KERNEL, EXCLUDE_HV, ENABLE_ON_EXEC = 1, 2, 1 << 5, 1 << 6, 1 << 12
-attr = struct.pack("IIQQQQQ", 0, 112, 1, 0, 0, 0, DISABLED | INHERIT | EXCLUDE_KERNEL | EXCLUDE_HV | ENABLE_ON_EXEC).ljust(112, b"\0")
+THREADS_ONLY = 1 << 35 if os.environ.pop("COUNT_NO_CHILDREN", "") == "1" else 0   # (inherit_thread, Linux 5.13)
+attr = struct.pack("IIQQQQQ", 0, 112, 1, 0, 0, 0, DISABLED | INHERIT | EXCLUDE_KERNEL | EXCLUDE_HV | ENABLE_ON_EXEC | THREADS_ONLY).ljust(112, b"\0")
 fd = libc.syscall(SYS_perf_event_open, attr, pid, -1, -1, ctypes.c_ulong(8))   # type 0: hardware, config 1: instructions
 why = os.strerror(ctypes.get_errno())
 os.close(w)

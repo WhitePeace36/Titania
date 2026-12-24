@@ -1073,11 +1073,12 @@ static bool hidden_ext(const char *n)
 }
 static bool hidden_func(const char *n)
 {
-    return strstr(n, "Wayland") || strstr(n, "Xlib") || strstr(n, "Xcb") || strstr(n, "MemoryFd") || strstr(n, "SemaphoreFd") ||
-           strstr(n, "FenceFd") || strstr(n, "Drm") || strstr(n, "Display") || strstr(n, "Headless") ||
-           strstr(n, "GOOGLE") || strstr(n, "FullScreenExclusive") || strstr(n, "SurfacePresentModes2EXT") || strstr(n, "LocalDimming") ||
-           strstr(n, "SharedSwapchains") || strstr(n, "SurfaceCapabilities2EXT") || strstr(n, "SwapchainCounterEXT") ||
-           strstr(n, "RegisterDeviceEventEXT");
+    static const char *const hide[] = { "Wayland", "Xlib", "Xcb", "MemoryFd", "SemaphoreFd", "FenceFd", "Drm", "Display", "Headless", "GOOGLE",
+        "FullScreenExclusive", "SurfacePresentModes2EXT", "LocalDimming", "SharedSwapchains", "SurfaceCapabilities2EXT", "SwapchainCounterEXT",
+        "RegisterDeviceEventEXT" };
+    for (; *n; n++)   /* one walk through the name: every program start asks for all of them (was 17 strstr each) */
+        if (*n >= 'A' && *n <= 'Z') for (const char *h : hide) if (n[0] == h[0] && n[1] == h[1] && !strncmp(n, h, strlen(h))) return true;
+    return false;
 }
 
 /* ------------------------------------------------------------------ win32 surface */

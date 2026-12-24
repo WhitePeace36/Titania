@@ -2,10 +2,12 @@
 #include "kernel32_internal.h"
 #include "frame_trace.h"
 #include "seh_diag.h"
+#include "util/handle_rights.h"
 #include "util/pe_view.h"
 #include "util/endian.h"
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/share_map.h"
 #include "util/fd_io.h"
 #include "util/x64_thunk.h"
 #include "util/vm_known.h"
@@ -1249,6 +1251,32 @@ static uintptr_t stack_room(tt_thread *t, uintptr_t lo, uintptr_t hi, uintptr_t 
 /* the runtime's code came below a stack that was used up before the call: the program has had its overflow and its handler
  * makes calls. It is not told again when the call returns (tt_stack_end_quiet) */
 static __thread bool stack_end_told;
+static __thread bool stack_end_lost;   /* used up by the runtime's code, but the return to the program was not found (code without CFI): it is not told */
+__thread uintptr_t tt_stack_room_of;             /* the stack whose room this thread is using (a fiber switch sets both) */
+__thread uintptr_t tt_stack_room_floor;          /* and where that ends */
+/* (mem_lock) pages from the end of a stack or its room, closed until a call needs them again */
+static void stack_close_locked(uintptr_t from, uintptr_t to)
+{
+    if (from < to && region_find((void *)from) && mprotect((void *)from, to - from, PROT_NONE) == 0) region_set((uint8_t *)from, to - from, 0, MEM_RESERVE);
+}
+/* (mem_lock) the room of the stack at lo: where it starts, or lo */
+static uintptr_t stack_floor_locked(uintptr_t lo)
+{
+    region_node *n = region_find((void *)(lo - 1));
+    return n && (n->r.flags & REG_F_STACK_ROOM) ? (uintptr_t)n->r.alloc_base : lo;
+}
+/* (mem_lock) The last part of the room as far as to: an overflow before this one opened it, from here on it is asked for page by page again */
+static void stack_last_close(uintptr_t lo, uintptr_t to)
+{
+    const uintptr_t floor = stack_floor_locked(lo), last = floor + 0x1000 + TT_STACK_ROOM_LAST;
+    if (floor != lo && !stack_end_told) stack_close_locked(floor + 0x1000, to < last ? to & ~(uintptr_t)0xFFF : last);
+}
+/* The end of the told part, closed until a call needs more: its lowest page, or with all of it committed the page below */
+static uintptr_t stack_wall(tt_thread *t, uintptr_t lo)
+{
+    const tt_win_stack *ws = tt_win_stack_of(t);
+    return *(uintptr_t *)(t->teb + TEB_StackLimit) <= lo || (lo == (uintptr_t)ws->base && ws->commit >= ws->size) ? lo - 0x1000 : lo;
+}
 static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
 {
     if (!t || !t->teb) return 0;
@@ -1273,6 +1301,7 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
         if (page < lo + 0x1000 + stack_room(t, lo, hi, sp)) return 1;
     }
     uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
+    const uintptr_t wall = stack_wall(t, lo);
     for (uintptr_t p = page + 0x1000; !live && p < page + STACK_GUARD && p < limit && p < hi; p += 0x1000) {   /* those the touch passed over */
         region_node *r = region_find((void *)p);
         if (!r || r->r.state != MEM_COMMIT || !(r->r.prot & 0x100)) break;   /* (the next one is the program's own) */
@@ -1288,7 +1317,9 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
         }
         *(uintptr_t *)(t->teb + TEB_StackLimit) = lo + 0x1000;
         __atomic_store_n(&t->stack_limit, (void *)(lo + 0x1000), __ATOMIC_RELEASE);
-        stack_end_told = false;   /* a guard page here was set anew, by the program itself perhaps (the static C runtime's _resetstkoflw; bug, BKT-1: C0000005) */
+        stack_end_told = stack_end_lost = false;   /* a guard page here was set anew, by the program itself perhaps (the static C runtime's _resetstkoflw; bug, BKT-1: C0000005) */
+        /* (that one does not close the room again; not under code that runs in there) */
+        if (region_in_fault && page > wall && sp > wall + 0x1100 && stack_floor_locked(lo) != lo) stack_close_locked(wall, wall + 0x1000);
         return 2;
     }
     for (uintptr_t p = next; p >= lo + 0x1000 && p >= page - STACK_GUARD; p -= 0x1000) {
@@ -1374,12 +1405,11 @@ void tt_vm_stack_trim(uint8_t *lo, uint8_t *lim)
     stack_guard_locked(lo, lim);
     mem_lock_leave();
 }
-/* The end of the told part is closed again: its lowest page, or with all of it committed the page below */
-static void stack_wall_close(uintptr_t lo, bool whole)
+static void stack_wall_close(tt_thread *t, uintptr_t lo)
 {
-    uint8_t *page = (uint8_t *)(whole ? lo - 0x1000 : lo);
+    const uintptr_t wall = stack_wall(t, lo);
     mem_lock_enter();
-    if (region_node *n = region_find(page); n && n->r.state == MEM_COMMIT && mprotect(page, 0x1000, PROT_NONE) == 0) region_set(page, 0x1000, 0, MEM_RESERVE);
+    stack_close_locked(wall, wall + 0x1000);
     mem_lock_leave();
 }
 /* (mem_lock, or in vm_read) Where the committed part of a stack starts, from a reserved or guard page of it on. StackLimit may lie
@@ -1430,6 +1460,8 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(voi
             if (need < page) page = need;
         }
         if (page < lo + 0x1000) {   /* (tt_vm_stack_host opened the room below, too) */
+            const uintptr_t low = (cur_sp < sp ? cur_sp : sp) - 0x100;
+            stack_last_close(lo, page < low ? page : low);
             region_set((uint8_t *)page, lo + 0x1000 - page, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
             page = lo + 0x1000;
         }
@@ -1449,7 +1481,8 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(voi
  * the program saw nothing wrong in its small stack). The stack is committed down to the touched page and the guard
  * set again below that. Asked by the fault handlers for host code only: the program's own code that skips its guard
  * gets the access violation, as on Windows. Below a thread's stack such code goes on in the room that tt_vm_stack_alloc
- * keeps for it, each time twice as far. 0: not that; 1: go on; 2: go on, and the stack is at its end. */
+ * keeps for it, each time twice as far. 0: not that; 1: go on; 2: go on, and the stack is at its end; 3: as 2, in the last part of
+ * the room, and the program does not have its overflow yet. */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
 {
     if (!t || !t->teb || !__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) return 0;
@@ -1457,6 +1490,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (!lo || lo >= hi || limit > hi) return 0;
     const bool mine = __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self(), below = page < lo + 0x1000;
+    uintptr_t floor = lo, last = lo, touched = page;
     if (page >= limit) {
         /* VirtualProtect took the page that this code runs on (a guard page the program sets where its own stack pointer is;
          * bug: a fatal host fault). Windows' kernel has a stack of its own. Open until mem_lock_leave */
@@ -1473,10 +1507,13 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
     }
     if (below) {
         /* (with the lock the table may be half changed: every room has at least TT_STACK_ROOM_LEAST) */
-        uintptr_t floor = !mine ? tt_vm_stack_floor(lo) : lo == (uintptr_t)tt_win_stack_of(t)->base ? lo - TT_STACK_ROOM_LEAST : lo;
+        floor = !mine ? tt_vm_stack_floor(lo) : tt_stack_room_of == lo ? tt_stack_room_floor : lo == (uintptr_t)tt_win_stack_of(t)->base ? lo - TT_STACK_ROOM_LEAST : lo;
         if (floor == lo || page < floor + 0x1000 || sp < floor || sp > hi) return 0;
+        if (!mine) { tt_stack_room_of = lo; tt_stack_room_floor = floor; }
         const uintptr_t more = lo - page + 0xF000;
-        page = page - floor > more + 0x1000 ? page - more : floor + 0x1000;
+        last = floor + 0x1000 + TT_STACK_ROOM_LAST;
+        touched = page;
+        if (page >= last) page = page - last > more ? page - more : last;
     }
     if (mine) {
         /* Host stack growth while this thread holds mem_lock: open pages with async-signal-safe mprotect
@@ -1509,12 +1546,13 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
             *(uintptr_t *)(t->teb + TEB_StackLimit) = lo + 0x1000;
             __atomic_store_n(&t->stack_limit, (void *)(lo + 0x1000), __ATOMIC_RELEASE);
         }
-        if (!t->so_slot) stack_end_told = limit == lo + 0x1000;
+        if (!t->so_slot) stack_end_told = limit == lo + 0x1000 && !stack_end_lost;
+        stack_last_close(lo, touched < sp - 0x100 ? touched : sp - 0x100);
         const bool ok = mprotect((void *)page, lo + 0x1000 - page, PROT_READ | PROT_WRITE) == 0;
         if (ok) region_set((uint8_t *)page, lo + 0x1000 - page, 0x04, MEM_COMMIT);
         region_in_fault = false;
         mem_lock_leave();
-        return ok ? 2 : 0;
+        return !ok ? 0 : touched < last && (t->so_slot || stack_end_lost) && !stack_end_told ? 3 : 2;
     }
     bool maybe = true;   /* mem_lock only when there is something to commit */
     auto committed = [&] { limit = stack_committed_from(page, hi); return limit > page; };
@@ -1580,6 +1618,7 @@ static void so_pend(tt_thread *t, void *addr, void **slot)
     if (t->so_slot && ((uint8_t *)t->so_slot < (uint8_t *)addr || (slot && slot > t->so_slot) || !so_pending(t))) t->so_slot = NULL;
     uintptr_t magic = tt_stack_overflow_magic();
     if (slot && !t->so_slot && magic) { t->so_ret = *slot; t->so_addr = addr; t->so_slot = slot; *slot = (void *)magic; }
+    if (!stack_end_told) stack_end_lost = !t->so_slot;
 }
 /* the same at the end of a stack the program reserved, or of a fiber's: nothing is left to open there */
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot)
@@ -1587,6 +1626,47 @@ extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot)
     if (!t) return;
     uint8_t *lo = *(uint8_t **)(t->teb + TEB_DeallocationStack);
     so_pend(t, (uint8_t *)addr < lo ? lo : addr, slot);   /* (the program is told of nothing below) */
+}
+/* The program is in the room and its overflow cannot wait (stack_room.h). Is the touch of `at` with the stack pointer there its own? */
+extern "C" bool tt_stack_room_told_at(tt_thread *t, uintptr_t at, uintptr_t sp)
+{
+    /* (the slot of a call that was left lies below. The probe of a frame larger than a page touches the room with sp still above it: bug, SKV-1) */
+    if (!t || !((uintptr_t)t->so_slot > sp || stack_end_lost) || stack_end_told || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    const uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), floor = at < lo + 0x1000 ? tt_vm_stack_floor(lo) : lo;
+    return floor != lo && at >= floor && sp >= floor && sp < *(uintptr_t *)(t->teb + TEB_StackBase);
+}
+/* it gets it now: the rest of the room is for the handlers */
+extern "C" void tt_stack_room_open(tt_thread *t)
+{
+    const uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), from = tt_vm_stack_floor(lo) + 0x1000;
+    if (from > lo) return;
+    stack_end_lost = false;
+    stack_end_told = true;
+    mem_lock_enter();
+    region_in_fault = true;
+    if (mprotect((void *)from, lo + 0x1000 - from, PROT_READ | PROT_WRITE) == 0) {
+        region_set((uint8_t *)from, lo + 0x1000 - from, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
+        /* the program finds the lowest page of its stack reserved, as on Windows (the static C runtime's _resetstkoflw looks for the first
+         * committed one and would set the guard page there) */
+        if (stack_wall(t, lo) == lo) region_set((uint8_t *)lo, 0x1000, 0, MEM_RESERVE);
+    }
+    region_in_fault = false;
+    mem_lock_leave();
+}
+/* not yet, there may be locks: at the return through slot, further in than the one it waits for (NULL: not found, that one stays) */
+extern "C" void tt_stack_room_pend(tt_thread *t, void **slot)
+{
+    if (!slot || slot == t->so_slot) return;
+    if (so_pending(t)) *t->so_slot = t->so_ret;
+    t->so_ret = *slot; t->so_addr = *(void **)(t->teb + TEB_DeallocationStack); t->so_slot = slot;
+    *slot = (void *)tt_stack_overflow_magic();
+}
+/* the program had its overflow and did not set the guard page again: the end of the room is no second one */
+extern "C" bool tt_stack_room_spent(void) { return stack_end_told; }
+extern "C" uintptr_t tt_stack_room_low(uintptr_t lo, uintptr_t here)
+{
+    const uintptr_t floor = tt_vm_stack_floor(lo);
+    return here >= floor ? floor : lo;
 }
 void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
 {
@@ -1672,8 +1752,7 @@ static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi, u
     uintptr_t room = stack_room(t, lo, hi, lo), guard = lo + room;
     uintptr_t *limit = (uintptr_t *)(t->teb + TEB_StackLimit);
     if (*limit <= lo + 0x1000 && lo != tt_vm_stack_floor(lo)) {
-        const tt_win_stack *ws = tt_win_stack_of(t);
-        stack_wall_close(lo, *limit <= lo || (lo == (uintptr_t)ws->base && ws->commit >= ws->size));
+        stack_wall_close(t, lo);
         /* wholly committed: no guard page until the program asks for one (recorded: q1440.thread.commit_100000; bug: none then
          * either, and the overflow ended the process with an access violation) */
         if (*limit <= lo && !asked) { so_clear(t, sp); return 1; }
@@ -2174,7 +2253,7 @@ static void register_flags_locked(void *base, size_t size, DWORD prot, DWORD typ
  * when no unresolved file-backed views exist; strict lock order: mem_lock -> mapped_files_lock).
  * Backed by vm_table_grow() mmap arrays and open-addressing mmap hash tables so adding/removing views
  * under mem_lock is O(1) and never calls malloc/new. */
-struct vm_mapped_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool resolved; bool approx_dev; };
+struct vm_mapped_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool resolved; bool approx_dev; tt_share *mark; };   /* mark: util/share_map.h */
 struct vm_view_ht_slot { uint8_t *key; size_t idx; };   /* key==0: empty, key==(uint8_t*)1: tombstone */
 struct vm_ref_ht_slot { dev_t dev; ino_t ino; uint32_t refs; uint8_t state; };   /* 0=empty, 1=live, 2=tomb */
 struct vm_ref_ht {
@@ -2344,7 +2423,7 @@ static bool vm_mapped_has_ref_locked(dev_t dev, ino_t ino)
     if (vm_ref_ht_has_locked(vm_exact_refs, dev, ino)) return true;
     return major(dev) == 0 && vm_ref_ht_has_locked(vm_approx_refs, 0, ino);
 }
-static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev, ino_t ino)
+static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev, ino_t ino, tt_map_hold &mark)
 {
     if (!alloc_base || !ino) return;
     uint8_t *base = (uint8_t *)alloc_base;
@@ -2362,11 +2441,12 @@ static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev
         vm_mapped_views_cap = ncap;
     }
     size_t nidx = vm_mapped_views_n++;
-    vm_mapped_views[nidx] = { base, size, dev, ino, ++vm_mapped_next_gen, true, false };
+    vm_mapped_views[nidx] = { base, size, dev, ino, ++vm_mapped_next_gen, true, false, mark.s };
+    mark.s = nullptr;
     vm_view_ht_put_locked(base, nidx);
     vm_mapped_ref_inc_locked(dev, ino, false);
 }
-static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
+static void vm_mapped_view_add_lazy(void *alloc_base, size_t size, tt_map_hold *mark = nullptr)
 {
     if (!alloc_base || !size) return;
     uint8_t *base = (uint8_t *)alloc_base;
@@ -2384,17 +2464,19 @@ static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
         vm_mapped_views_cap = ncap;
     }
     size_t nidx = vm_mapped_views_n++;
-    vm_mapped_views[nidx] = { base, size, 0, 0, ++vm_mapped_next_gen, false, false };
+    vm_mapped_views[nidx] = { base, size, 0, 0, ++vm_mapped_next_gen, false, false, mark ? mark->s : nullptr };
+    if (mark) mark->s = nullptr;
     vm_view_ht_put_locked(base, nidx);
     vm_mapped_unresolved++;
 }
-static void vm_mapped_view_remove(void *alloc_base)
+static void vm_mapped_view_remove(void *alloc_base, tt_map_hold &mark)   /* mark: given back when mem_lock is free */
 {
     if (!alloc_base) return;
     uint8_t *base = (uint8_t *)alloc_base;
     tt::ScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx == SIZE_MAX) return;
+    mark.s = vm_mapped_views[idx].mark;
     if (vm_mapped_views[idx].resolved) vm_mapped_ref_dec_locked(vm_mapped_views[idx].dev, vm_mapped_views[idx].ino, vm_mapped_views[idx].approx_dev);
     else if (vm_mapped_unresolved) vm_mapped_unresolved--;
     vm_view_ht_erase_locked(base);
@@ -2412,6 +2494,16 @@ void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, v
     register_flags_locked(base, size, prot, type, alloc_base, flags);
     if ((type == 0x40000 /* MEM_MAPPED */ && (flags & 32)) || (type == MEM_IMAGE && !(flags & (4 | 8))))
         vm_mapped_view_add_lazy(alloc_base, size);
+    mem_lock_leave();
+}
+/* a view of a file's data section; mark: tt_share_map's for this view, or NULL */
+void tt_memory_register_file_view(void *base, size_t size, DWORD prot, tt_share *mark)
+{
+    vm_change changed_;   /* (when it returns) */
+    tt_map_hold hold(mark);
+    mem_lock_enter();
+    register_flags_locked(base, size, prot, 0x40000 /* MEM_MAPPED */, base, 32);
+    vm_mapped_view_add_lazy(base, size, &hold);
     mem_lock_leave();
 }
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
@@ -2696,9 +2788,10 @@ void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec,
     vm_change changed_;   /* (when it returns) */
     struct stat st;
     bool have_file = sec && ((rsec *)sec)->fd >= 0 && !fstat(((rsec *)sec)->fd, &st) && S_ISREG(st.st_mode);
+    tt_map_hold mark(have_file ? tt_share_map(st.st_dev, st.st_ino) : nullptr);
     mem_lock_enter();
     register_reserved_locked(base, size, prot, sec, off, 0);
-    if (have_file) vm_mapped_view_add_resolved(base, size, st.st_dev, st.st_ino);
+    if (have_file) vm_mapped_view_add_resolved(base, size, st.st_dev, st.st_ino, mark);
     mem_lock_leave();
 }
 /* a SEC_RESERVE section handed to another process (spawn.cpp): all of it committed from now on */
@@ -2774,9 +2867,10 @@ static bool rview_materialize(uintptr_t lo, uintptr_t hi)
 void tt_memory_unregister(void *base)
 {
     vm_change changed_;   /* (when it returns) */
+    tt_map_hold mark;
     mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -3649,10 +3743,11 @@ void tt_memory_unregister_unmap(void *base, size_t size)
 {
     vm_change changed_;   /* (when it returns) */
     vm_away away;
+    tt_map_hold mark;
     mem_lock_enter();
     uint8_t *ab = (uint8_t *)base;
     away.take(ab, (size + 0xFFF) & ~(size_t)0xFFF);
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -3673,6 +3768,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
 {
     if (!p) return false;
     vm_away away;
+    tt_map_hold mark;
     mem_lock_enter();
     region_node *hit = region_find(p);
     if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE) || (hit->r.flags & (4 | 8)) ||
@@ -3702,7 +3798,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
         return false;
     }
     if (!is_image) away.take(ab, total);
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
         region_node *nxt = region_next(n);
@@ -3743,6 +3839,7 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
     size = (size + 0xFFF) & ~(size_t)0xFFF;
     struct stat st;
     bool have_file = file_backed && fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode);
+    tt_map_hold mark(have_file ? tt_share_map(st.st_dev, st.st_ino) : nullptr);
     mem_lock_enter();
     region_node *n = region_find(a);
     if (!n || n->r.type != MEM_PRIVATE || !(n->r.flags & 4) || n->r.base != a || n->r.size != size) {
@@ -3760,7 +3857,7 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
     region_erase(n);
     if (rsec) register_reserved_locked(a, size, wp, rsec, off, 128);
     else register_flags_locked(a, size, wp, 0x40000 /* MEM_MAPPED */, a, (uint8_t)((file_backed ? 32 : 0) | 128));
-    if (have_file) vm_mapped_view_add_resolved(a, size, st.st_dev, st.st_ino);
+    if (have_file) vm_mapped_view_add_resolved(a, size, st.st_dev, st.st_ino, mark);
     mem_lock_leave();
     return 0;
 }
@@ -3771,6 +3868,7 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
 {
     vm_change changed_;   /* (when it returns) */
     vm_away away;
+    tt_map_hold mark;
     mem_lock_enter();
     region_node *hit = p ? region_find(p) : NULL;
     if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE)) { mem_lock_leave(); return (NTSTATUS)0xC0000019; }
@@ -3784,7 +3882,7 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
         mem_lock_leave();
         return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY: the view stays */
     }
-    vm_mapped_view_remove(ab);
+    vm_mapped_view_remove(ab, mark);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) { region_node *nxt = region_next(n); region_erase(n); n = nxt; }
     region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
@@ -4384,10 +4482,9 @@ static NTSTATUS vm_target_nt_impl(HANDLE p, DWORD need, bool any_right, pid_t *p
     if (p == (HANDLE)(LONG_PTR)-1) return 0;
     LONG_PTR v = (LONG_PTR)p;
     if (v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref o = tt::handle(p, 0);
+    DWORD granted; tt::Ref o = tt_ref_rights(p, 0, &granted);
     if (!o) return (NTSTATUS)0xC0000008;                                       /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;               /* STATUS_OBJECT_TYPE_MISMATCH */
-    DWORD granted = tt_handle_access(p);
     if (granted && (any_right ? !(granted & need) : ((granted & need) != need))) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
     if (tt_process_is_self(o.get())) return 0;
     if (o->u.process.host) return (NTSTATUS)0xC0000022;                      /* STATUS_ACCESS_DENIED */
@@ -5721,13 +5818,14 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
      * host memory and on the program's own; Windows: ERROR_INVALID_PARAMETER, STATUS_INVALID_PAGE_PROTECTION).
      * Valid single base access with 0x800..0xF000 graphics/enclave bits -> STATUS_NOT_SUPPORTED (ERROR_NOT_SUPPORTED). */
     DWORD base_acc = prot & 0xFF;
+    const bool plain = prot - 1 < 0x80 && !(prot & (prot - 1));   /* one access value and nothing else, as nearly always */
     bool valid_base = base_acc == 1 || base_acc == 2 || base_acc == 4 || base_acc == 8 ||
                       base_acc == 0x10 || base_acc == 0x20 || base_acc == 0x40 || base_acc == 0x80;
-    if (valid_base && (prot & 0xF800u))
+    if (!plain && valid_base && (prot & 0xF800u))
         return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
-    if (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01))
+    if (!plain && (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01)))
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION */
-    if (!size || beyond_limit(addr, size) || (uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)
+    if (!size || beyond_limit(addr, size) || (!TT_64 && ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)))
         return TT_64 || !size ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : protect_past_limit((uintptr_t)addr, size, prot, old, probe_user);
     tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */
     /* lpflOldProtect is probed before anything changes and written after mem_lock is dropped (bug: written under
@@ -5738,16 +5836,16 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     /* Windows reports PAGE_NOACCESS with these refusals (Win11 26100, WoW64 too: q1440.protect.*; bug: the value was kept) */
-    auto put_old_noaccess = [&] {
+    auto put_old_noaccess = [=] {
         DWORD na = 0x01;
         if (probe_user) tt_protect_put_out(old, &na, sizeof na, a, 0, 0);
         else *old = na;
     };
-    auto refuse = [&](uint32_t st) { mem_lock_leave(); put_old_noaccess(); return (NTSTATUS)st; };
+    auto refuse = [=](uint32_t st) { mem_lock_leave(); put_old_noaccess(); return (NTSTATUS)st; };
     auto conflict = [=] { return protect_conflict(old, probe_user, a); };
     mem_lock_enter();
     region_node *n = region_find(a);
-    if (!n) {
+    if (__builtin_expect(!n, 0)) return [=]() __attribute__((noinline, cold)) -> NTSTATUS {   /* (out of the ordinary way, which has no use for its look-ups) */
         /* Host memory (guest stack/heap, not in regions[]): reject free pools, hidden runtime ranges,
          * host ELFs/vDSO, uncommitted host PROT_NONE/MADV_GUARD_INSTALL guards, and ranges crossing
          * into regions[]. */
@@ -5839,7 +5937,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
                 TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         }
         return 0;
-    }
+    }();
     n = rview_sync_at(a, n);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
     if (n && (n->r.flags & 16)) { mem_lock_leave(); return conflict(); }   /* freed (poisoned tombstone): STATUS_CONFLICTING_ADDRESSES */
     if (!old) { mem_lock_leave(); return (NTSTATUS)0xC0000005; }   /* STATUS_ACCESS_VIOLATION */
@@ -5891,7 +5989,6 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
     if (single_reg) {
         bool cow_ro = false;
         DWORD sp = slice_prot(n, &cow_ro);
-        int new_kprot = win_to_prot_cow(sp, cow_ro);
         int old_kprot = win_to_prot_pure(old_prot, cow_ro);
         bool want_ws_evict = (old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) &&
                              len <= 0x10000u && !(len == 4096u && tt_veh_fault_in_range((uintptr_t)a, (uintptr_t)(a + len)));
@@ -5900,6 +5997,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
             ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
             /* Already PROT_NONE in kernel; stay PROT_NONE until first touch/materialize (0 mprotect syscalls). */
         } else {
+            const int new_kprot = win_to_prot_cow(sp, cow_ro);
             bool was_evicted = ws_evict_overlaps_locked((uintptr_t)a, (uintptr_t)(a + len));
             if (was_evicted || old_kprot != new_kprot) {
                 if (mprotect(a, len, new_kprot) != 0) {
@@ -7424,6 +7522,7 @@ void tt_address_space_init(const char *exe, char **argv)
         if (mmap((void *)s.base, s.span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)s.base)
             s.reserved = true;
     }
+    { extern void tt_host_reserve_init(void); tt_host_reserve_init(); }   /* host_reserve.cpp */
     if (laa) { user_limit = 0xFFFEFFFFu; return; }
     /* mappings now start right below 0x7FFF0000: keep the 64 KiB of KUSER_SHARED_DATA (0x7FFE0000: one page of
      * data, the rest reserved, as on Windows) for tt_kuser_init. Bug while writing this: the first malloc arena

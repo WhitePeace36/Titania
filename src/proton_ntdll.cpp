@@ -16,6 +16,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "proclist.h"
+#include "util/handle_rights.h"
 #include "util/guest_copy.h"
 #include "util/traced.h"
 #include "util/win_id.h"
@@ -505,7 +506,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     LONG_PTR v = (LONG_PTR)token;
     if (v == -1 || v == -2) return ST_OBJECT_TYPE_MISMATCH;
     if (v != -4 && v != -5 && v != -6) {
-        tt::Ref any = tt::handle(token, 0);
+        DWORD rights; tt::Ref any = tt_ref_rights(token, 0, &rights);
         if (!any) {
             if (!TT_64) {
                 /* WoW64 whNtQueryInformationToken writes its adjusted length on error for thunked classes. */
@@ -520,7 +521,6 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
         }
         if (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K')
             return ST_OBJECT_TYPE_MISMATCH;
-        DWORD rights = tt_handle_access(token);
         DWORD need = (cls == 7 /* TokenSource */) ? 0x10u /* TOKEN_QUERY_SOURCE */ : 0x8u /* TOKEN_QUERY */;
         if (rights && !(rights & need)) return ST_ACCESS_DENIED;
     } else if (v == -5 && (!tt_thread_has_teb() || !tt_current()->imp_token)) {

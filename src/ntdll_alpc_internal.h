@@ -271,7 +271,7 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts);
 int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline);
 CLIENT_ID_ current_cid();
 void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch);
-NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_ptr<PortChannel> &out);
+NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_ptr<PortChannel> &out, DWORD *rights = nullptr);   /* rights: of the same handle */
 HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_attrs);
 NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out);
 NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_sz_inout);

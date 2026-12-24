@@ -8,10 +8,12 @@
  * CONDITION_VARIABLE, WaitOnAddress, InitOnce) are plain futex code on the caller's memory, as
  * on Windows.
  */
+#include "stack_room.h"
 #include "titania.h"
 #include "frame_trace.h"
 #include "nt_io.h"
 #include "console_session.h"
+#include "util/apc_hold.h"
 #include "util/filetime.h"
 #include "util/count_lock.h"
 #include "util/leaf.h"
@@ -20,6 +22,7 @@
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_undo.h"
+#include "util/handle_rights.h"
 #include "util/named_object.h"
 #include <stddef.h>
 #include <sys/stat.h>
@@ -1337,7 +1340,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
             return true;
         }
-        o = tt_handle_get(src, 0);
+        o = tt_handle_get_ms(src, 0, &granted);
         if (!o) {
             if ((uintptr_t)src - 0x4E00u < 64u) {
                 bool has_teb = tt_thread_has_teb();
@@ -1358,7 +1361,6 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             src_hold = tt::Ref(o);
         }
-        granted = tt_handle_access(src);
         src_flags = is_pseudo ? 0 : (uint8_t)(tt_handle_flags(src) & 3);
     } else if (!tpid) {   /* only close it, over there */
         if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) {
@@ -1706,19 +1708,6 @@ static WINAPI BOOL tt_TitaniaTestNamedGap(volatile LONG *gap)   /* NULL turns it
     return TRUE;
 }
 
-void tt_named_register(tt_object *o)
-{
-    if (!o) return;
-    o->handles = 1;   /* the caller's, before anybody can find the name (util/named_object.h) */
-    if (!o->name) return;
-    NamedGap gap;   /* (after the unlock) */
-    tt::ScopedWrLock l(named_lock);
-    auto [it, added] = named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
-    if (added && is_steam_overlay_event(o)) {
-        __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
-        overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
-    }
-}
 static void named_unregister(tt_object *o)
 {
     tt::ScopedWrLock l(named_lock);
@@ -1801,6 +1790,16 @@ tt_object *tt_named_insert(tt_object *o)
         overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
     }
     return NULL;
+}
+tt_object *tt_named_publish(tt_object *o)
+{
+    if (!o->name) { o->handles = 1; return o; }   /* (no memory for the name: nobody finds it) */
+    tt_object *ex = tt_named_insert(o);
+    if (!ex) return o;
+    const bool same = ex->type == o->type;
+    tt_object_release(o);
+    if (!same) { tt_object_handle_unpin(ex); return NULL; }
+    return ex;
 }
 
 /* Small helpers are always inlined: an outlined part of a SysV helper (GCC's partial inlining)
@@ -2455,7 +2454,9 @@ static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, 
 
 /* ---- APCs ---- */
 /* the queue's head keeps its tail: appending is O(1) without a field in tt_thread */
-struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; void (*drop)(ULONG_PTR); struct tt_apc *next, *tail; };
+struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; void (*drop)(ULONG_PTR); struct tt_apc *next, *tail;
+                uint32_t held; };   /* atomic, futex: util/apc_hold.h */
+enum { APC_HELD = 1, APC_AWAITED, APC_DROPPED };   /* the thread sleeps on it; it has ended, the completer frees it */
 /* The one APC of a waitable timer, as the one KAPC in Windows' timer object (sweep114 timer.*): while it is queued another
  * expiry queues nothing, so the routine runs once, with the time of the first; a cancel or a new set takes it out again;
  * after CloseHandle it still runs. u.timer.apc is it, or NULL without a routine. */
@@ -2471,6 +2472,12 @@ static WINAPI void timer_apc_run(ULONG_PTR p)
     c->fn(c->arg, (DWORD)c->ft, (DWORD)(c->ft >> 32));   /* PTIMERAPCROUTINE(arg, low, high): when it fired */
 }
 
+static __attribute__((noinline, cold)) void apc_await(struct tt_apc *a)
+{
+    uint32_t v = APC_HELD;
+    if (__atomic_compare_exchange_n(&a->held, &v, (uint32_t)APC_AWAITED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) v = APC_AWAITED;
+    while (v) { tt_futex_wait(&a->held, v, NULL); v = __atomic_load_n(&a->held, __ATOMIC_ACQUIRE); }
+}
 static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct tt_apc **slot)
 {
     for (;;) {
@@ -2489,6 +2496,7 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
             if (!k->orphan) { a = NULL; __atomic_store_n(&k->on, (tt_thread *)NULL, __ATOMIC_RELEASE); }   /* (last: the timer may free it now) */
         }
         apc_unlock(t);
+        if (a && __builtin_expect(__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) != 0, 0)) apc_await(a);
         free(a);
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
          * (instrcb.cpp) */
@@ -2542,22 +2550,24 @@ static int apc_append(tt_thread *t, struct tt_apc **slot, struct tt_apc *a)   /*
     apc_unlock(t);
     return head ? 1 : 2;
 }
-static int queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
+/* first: whether it is the only one in the list */
+static struct tt_apc *queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr, uint32_t held = 0,
+                                     bool *first = nullptr)
 {
     if (tt_apc_closed(t)) {
         if (drop) drop(arg);
-        return false;
+        return NULL;
     }
     struct tt_apc *a = ((tt_apc*)calloc(1, sizeof *a));
     if (!a) {
         if (drop) drop(arg);
-        return false;
+        return NULL;
     }
-    a->fn = fn; a->arg = arg; a->drop = drop;
-    if (int r = apc_append(t, slot, a)) return r;
+    a->fn = fn; a->arg = arg; a->drop = drop; a->held = held;
+    if (int r = apc_append(t, slot, a)) { if (first) *first = r == 2; return a; }
     free(a);
     if (drop) drop(arg);
-    return false;
+    return NULL;
 }
 static void apc_wake_thread(tt_thread *t)
 {
@@ -2568,11 +2578,13 @@ static void apc_wake_thread(tt_thread *t)
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
 }
+/* as apc_append */
 static int queue_apc_to(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
 {
-    const int r = queue_apc_link(t, slot, fn, arg, drop);
-    if (r) apc_wake_thread(t);
-    return r;
+    bool first = false;
+    if (!queue_apc_link(t, slot, fn, arg, drop, 0, &first)) return 0;
+    apc_wake_thread(t);
+    return first ? 2 : 1;
 }
 /* also from native threads (socket completion routines, timers): touches no TEB */
 bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR))
@@ -2590,10 +2602,31 @@ bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR 
     else if (r == 2) tt_special_apc_lead(t);   /* (one signal for the whole list. Bug: one each; a thread that got them faster ran nothing but the handler) */
     return true;
 }
+void tt_test_io_pause(int when);   /* iocp.cpp */
+struct tt_apc *tt_apc_hold_raw(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+{
+    tt_nosuspend_enter();
+    struct tt_apc *a = queue_apc_link(t, &t->apcs, fn, arg, tt_apc_drop_free, APC_HELD);
+    if (!a) tt_nosuspend_leave();
+    return a;
+}
+void tt_apc_let_go(tt_thread *t, struct tt_apc *a)
+{
+    if (!a) return;
+    tt_test_io_pause(11);
+    const uint32_t was = __atomic_exchange_n(&a->held, 0u, __ATOMIC_ACQ_REL);   /* (from here on it is the thread's, which frees it) */
+    if (was == APC_DROPPED) { a->drop(a->arg); free(a); }
+    else {
+        if (was == APC_AWAITED) tt_futex_wake(&a->held, 1);
+        apc_wake_thread(t);
+    }
+    tt_nosuspend_leave();
+}
 static void drop_apc_chain(struct tt_apc *a)
 {
     while (a) {
         struct tt_apc *next = a->next;
+        if (__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&a->held, (uint32_t)APC_DROPPED, __ATOMIC_ACQ_REL)) { a = next; continue; }
         if (a->drop) a->drop(a->arg);
         free(a);
         a = next;
@@ -3809,7 +3842,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     uint8_t *teb = (uint8_t *)t->teb;
     if (!teb) return;
 #ifdef __x86_64__
-    uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
+    uintptr_t lo = tt_low_in_room(*(uintptr_t *)(teb + TEB_DeallocationStack)), hi = *(uintptr_t *)(teb + TEB_StackBase);
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
@@ -3818,7 +3851,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     bool on_guest = (!lo || !hi || (sp >= lo && sp <= hi));
     if (!on_sys && !on_ntb && !on_guest) return;   /* cross-stack target (another fiber/stack) */
 #else
-    uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
+    uintptr_t lo = tt_low_in_room(*(uintptr_t *)(teb + TEB_DeallocationStack)), hi = *(uintptr_t *)(teb + TEB_StackBase);
     if (lo && hi && !(sp >= lo && sp <= hi)) return;   /* cross-stack target (another fiber/stack) */
 #endif
     void *p = __atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);

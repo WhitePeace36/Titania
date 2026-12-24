@@ -22,6 +22,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 extern "C" {
@@ -57,7 +58,14 @@ void *library(long li, const char *sym)
     pthread_mutex_lock(&lock);
     if (!(h = handles[li])) {
         const char *so = tt_hostlib_sonames[li];
-        if (!(h = tt_bundled_dlopen(so, RTLD_LAZY | RTLD_LOCAL))) fail(so, dlerror(), sym);   /* lazy, as a linked library binds */
+        /* the program may have used up its descriptors: the 16 that process.cpp main keeps back, for as long as this takes. Only here, under
+         * the lock, is the limit changed after the start */
+        struct rlimit was, all;
+        const bool more = !getrlimit(RLIMIT_NOFILE, &was) && was.rlim_cur < was.rlim_max;
+        if (more) { all = was; all.rlim_cur = was.rlim_max; setrlimit(RLIMIT_NOFILE, &all); }
+        h = tt_bundled_dlopen(so, RTLD_LAZY | RTLD_LOCAL);   /* lazy, as a linked library binds */
+        if (more) setrlimit(RLIMIT_NOFILE, &was);
+        if (!h) fail(so, dlerror(), sym);
         /* its variables (xmlFree): their values now, before any of its functions runs */
         for (int j = 0; j < tt_hostlib_nsyms; j++) {
             const tt_hostlib_sym &t = tt_hostlib_syms[j];

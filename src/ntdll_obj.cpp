@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
@@ -1625,9 +1626,8 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK acc
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (shadow_dir) {
         tt::Ref sr;
-        if (NTSTATUS hst = typed(shadow_dir, TT_OBJ_CUSTOM, sr)) return hst;
+        DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(shadow_dir, TT_OBJ_CUSTOM, sr, &granted)) return hst;
         if (sr->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
-        DWORD granted = tt_handle_access(shadow_dir);
         if (granted && !(granted & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
     }
     return tt_NtCreateDirectoryObject(out, access, oa);
@@ -1776,9 +1776,8 @@ static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
 static WINAPI NTSTATUS tt_NtMakeTemporaryObject(HANDLE h)
 {
     if (obj_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
+    DWORD rights; tt::Ref r = tt_ref_rights(h, 0, &rights);
     if (!r) return ST_INVALID_HANDLE;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED;
     if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == DIR_KIND) {
         int id = dir_of(r.get());
@@ -1846,9 +1845,9 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
     if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
     if (length && !tt_probe_write_range(buffer, length, &pst)) return pst;
     tt::Ref r;
-    NTSTATUS hst = typed(dir_handle, TT_OBJ_CUSTOM, r);
+    DWORD rights; NTSTATUS hst = tt_nt_ref_rights(dir_handle, TT_OBJ_CUSTOM, r, &rights);
     if (!hst && r->u.custom.kind != DIR_KIND) hst = ST_OBJECT_TYPE_MISMATCH;
-    if (!hst && !(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) hst = ST_ACCESS_DENIED;
+    if (!hst && !(rights & DIRECTORY_QUERY)) hst = ST_ACCESS_DENIED;
     if (hst) {
 #if !TT_64
         /* WoW64 whNtQueryDirectoryObject initializes local ReturnLength=0 and writes it back on exit. */
@@ -2024,9 +2023,9 @@ static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_
     if (us.MaximumLength && !tt_probe_write_range(us.Buffer, us.MaximumLength, &pst)) return pst;
     if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
     tt::Ref r;
-    if (NTSTATUS hst = typed(link_handle, TT_OBJ_CUSTOM, r)) return hst;
+    DWORD rights; if (NTSTATUS hst = tt_nt_ref_rights(link_handle, TT_OBJ_CUSTOM, r, &rights)) return hst;
     if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
-    if (!(tt_handle_access(link_handle) & SYMBOLIC_LINK_QUERY)) return ST_ACCESS_DENIED;
+    if (!(rights & SYMBOLIC_LINK_QUERY)) return ST_ACCESS_DENIED;
 
     const std::u16string &target = ((const symlink_obj *)r->u.custom.data)->target;
     ULONG target_bytes = (ULONG)(target.size() * 2);
@@ -2051,9 +2050,8 @@ static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG
     NTSTATUS pst = 0;
     if (len && !obj_probe_read_range(info, len, &pst)) return pst;
     tt::Ref r;
-    if (NTSTATUS hst = typed(link_handle, TT_OBJ_CUSTOM, r)) return hst;
+    DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(link_handle, TT_OBJ_CUSTOM, r, &granted)) return hst;
     if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD granted = tt_handle_access(link_handle);
     if (granted && !(granted & 0x0002u /* SYMBOLIC_LINK_SET */)) return ST_ACCESS_DENIED;
 
     auto *so = (symlink_obj *)r->u.custom.data;
@@ -2160,9 +2158,8 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
     NTSTATUS pst = 0;
     if (buf && !tt_probe_write_aligned(buf, 8, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
+    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_EVENT, r, &rights);
     if (st) return st;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* EVENT_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
     if (__builtin_expect(__atomic_load_n(&r->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) tt_sock_ev_flush(r.get());
@@ -2235,9 +2232,8 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (buf && !tt_probe_write_aligned(buf, need, 4, &pst)) return pst;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
+    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_MUTEX, r, &rights);
     if (st) return st;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* MUTANT_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
     if (cls == 1) {
@@ -2317,9 +2313,8 @@ static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG l
     if (cls != 0) return ST_INVALID_INFO_CLASS;
 #endif
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
+    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_SEMAPHORE, r, &rights);
     if (st) return st;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* SEMAPHORE_QUERY_STATE */)) return ST_ACCESS_DENIED;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     LONG out[2] = { tt_sms(r)->count, tt_sms(r)->max };
@@ -2375,10 +2370,9 @@ static NTSTATUS nt_set_timer_impl(HANDLE h, int64_t due_val, void *apc, void *ct
     if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     if (period < 0) return ST_INVALID_PARAMETER;
     KeepLastError keep;
-    tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
+    DWORD rights; tt::Ref r; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (r->u.timer.is_ir_timer) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(r.get()); }   /* sync.cpp */
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     bool was = prev ? timer_signaled(r.get()) : false;
     API(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
@@ -2398,10 +2392,9 @@ static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     NTSTATUS pst = 0;
     if (state && !tt_probe_write_range(state, sizeof(BOOLEAN), &pst)) return pst;
     KeepLastError keep;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
+    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (r->u.timer.is_ir_timer) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(r.get()); }   /* sync.cpp */
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     extern bool tt_timer_cancel(tt_object *o);   /* sync.cpp */
     BOOLEAN b = tt_timer_cancel(r.get()) ? 1 : 0;
@@ -2416,10 +2409,9 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     NTSTATUS pst = 0;
     if (buf && !tt_probe_write_aligned(buf, 16, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
+    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
     extern void tt_timer_look(tt_object *o);   /* sync.cpp */
@@ -2506,10 +2498,9 @@ static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGL
     }
     if (period_val < 0) return ST_INVALID_PARAMETER;
     tt::Ref r;
-    st = typed(h, TT_OBJ_TIMER, r);
+    DWORD rights; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     tt_timer2_set(r.get(), due_val, period_val);
     return ST_SUCCESS;
@@ -2524,10 +2515,9 @@ static WINAPI NTSTATUS tt_NtCancelTimer2(HANDLE h, const T2_CANCEL_PARAMETERS_ *
         if (p.Version != 0 || p.Reserved != 0) return ST_INVALID_PARAMETER;
     }
     tt::Ref r;
-    st = typed(h, TT_OBJ_TIMER, r);
+    DWORD rights; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     tt_timer2_cancel(r.get());
     return ST_SUCCESS;
@@ -2540,10 +2530,9 @@ static WINAPI NTSTATUS tt_NtSetIRTimer(HANDLE h, const LONGLONG *due)
     NTSTATUS st = 0;
     if (due && !tt_probe_read_i64(due, &due_val, &st)) return st;
     tt::Ref r;
-    st = typed(h, TT_OBJ_TIMER, r);
+    DWORD rights; st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     if (due) tt_timer2_set(r.get(), due_val, 0);
     else tt_timer2_cancel(r.get());
@@ -2589,21 +2578,19 @@ static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait
         ms = timeout_val_ms(v);
     }
     if (tt_is_pseudo_handle(sig)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref s = tt::handle(sig, 0);
+    DWORD srights; tt::Ref s = tt_ref_rights(sig, 0, &srights);
     if (!s) return ST_INVALID_HANDLE;
     if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX)
         return ST_OBJECT_TYPE_MISMATCH;
     if (s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) {
-        DWORD srights = tt_handle_access(sig);
         if (srights && !(srights & 0x2 /* EVENT_MODIFY_STATE / SEMAPHORE_MODIFY_STATE */))
             return ST_ACCESS_DENIED;
     }
     LONG_PTR wv = (LONG_PTR)wait;
     if (wv == -4 || wv == -5 || wv == -6) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref o = tt::handle(wait, 0);
+    DWORD wrights; tt::Ref o = tt_ref_rights(wait, 0, &wrights);
     if (!o && wv != -1) return ST_INVALID_HANDLE;
     if (o) {
-        DWORD wrights = tt_handle_access(wait);
         if (wrights && !(wrights & 0x100000u /* SYNCHRONIZE */)) return ST_ACCESS_DENIED;
     }
     KeepLastError keep;
@@ -2687,10 +2674,9 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
     tt::Ref ref;
     keyed_event *k = &global_keyed;
     if (h) {
-        NTSTATUS st = typed(h, TT_OBJ_CUSTOM, ref);
+        DWORD rights; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_CUSTOM, ref, &rights);
         if (st == ST_SUCCESS && ref->u.custom.kind != KEYED_KIND) st = ST_OBJECT_TYPE_MISMATCH;
         if (st) return st;
-        DWORD rights = tt_handle_access(h);
         if (rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT))) return ST_ACCESS_DENIED;
         k = (keyed_event *)ref->u.custom.data;
     }
@@ -3166,9 +3152,8 @@ static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_s
     if (!obj_probe_read_range(timestamp, sizeof(int64_t), &pst)) return pst;
     if (payload_size && !obj_probe_read_range(payload, payload_size, &pst)) return pst;
     tt::Ref r;
-    if (NTSTATUS hst = typed(session_h, TT_OBJ_CUSTOM, r)) return hst;
+    DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(session_h, TT_OBJ_CUSTOM, r, &granted)) return hst;
     if (r->u.custom.kind != SESSION_KIND || !r->u.custom.data) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD granted = tt_handle_access(session_h);
     if (granted && !(granted & SESSION_MODIFY_ACCESS_)) return ST_ACCESS_DENIED;
     if (event == 0 || event > 8 || new_state > 8 || prev_state > 8) return ST_INVALID_PARAMETER;
     if (!tt_privilege_enabled(7 /* SeTcbPrivilege */)) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -3192,9 +3177,8 @@ static WINAPI NTSTATUS tt_NtCreateJobSet(ULONG num_job, const void *user_job_set
         memcpy(&e, base + (size_t)i * sizeof(JOB_SET_ARRAY_), sizeof e);
         if (e.Flags != 0 || e.MemberLevel == 0) return ST_INVALID_PARAMETER;
         tt::Ref jr;
-        if (NTSTATUS hst = typed(e.JobHandle, TT_OBJ_CUSTOM, jr)) return hst;
+        DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(e.JobHandle, TT_OBJ_CUSTOM, jr, &granted)) return hst;
         if (jr->u.custom.kind != 'J') return ST_OBJECT_TYPE_MISMATCH;
-        DWORD granted = tt_handle_access(e.JobHandle);
         if (granted && !(granted & 0x0001u /* JOB_OBJECT_ASSIGN_PROCESS */)) return ST_ACCESS_DENIED;
     }
     return ST_SUCCESS;
@@ -3207,8 +3191,7 @@ static WINAPI NTSTATUS tt_NtAcquireProcessActivityReference(HANDLE *out, HANDLE 
     tt_object *target_proc = nullptr;
     if ((LONG_PTR)proc_h != -1) {
         tt::Ref pr;
-        if (NTSTATUS hst = typed(proc_h, TT_OBJ_PROCESS, pr)) return hst;
-        DWORD granted = tt_handle_access(proc_h);
+        DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(proc_h, TT_OBJ_PROCESS, pr, &granted)) return hst;
         if (granted && !(granted & 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */))
             return ST_ACCESS_DENIED;
         target_proc = pr.get();
@@ -3255,8 +3238,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessEx(HANDLE *out, ACCESS_MASK access, con
     if (flags & ~0x0003FFFFu) return ST_INVALID_PARAMETER;
     if ((LONG_PTR)parent_proc != -1) {
         tt::Ref pr;
-        if (NTSTATUS hst = typed(parent_proc, TT_OBJ_PROCESS, pr)) return hst;
-        DWORD granted = tt_handle_access(parent_proc);
+        DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(parent_proc, TT_OBJ_PROCESS, pr, &granted)) return hst;
         if (granted && !(granted & 0x0080u /* PROCESS_CREATE_PROCESS */)) return ST_ACCESS_DENIED;
     }
     if (job_member_level) return ST_INVALID_PARAMETER;   /* a level needs a parent in a job set: none exists here */
@@ -3268,15 +3250,13 @@ static WINAPI NTSTATUS tt_NtCreateProcessEx(HANDLE *out, ACCESS_MASK access, con
     }
     if (section_h) {
         tt::Ref sr;
-        if (NTSTATUS hst = typed(section_h, TT_OBJ_MAPPING, sr)) return hst;
-        DWORD granted = tt_handle_access(section_h);
+        DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(section_h, TT_OBJ_MAPPING, sr, &granted)) return hst;
         if (granted && !(granted & 0x0008u /* SECTION_MAP_EXECUTE */)) return ST_ACCESS_DENIED;
     }
     if (debug_port) {
         tt::Ref dr;
-        if (NTSTATUS hst = typed(debug_port, TT_OBJ_CUSTOM, dr)) return hst;
+        DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(debug_port, TT_OBJ_CUSTOM, dr, &granted)) return hst;
         if (dr->u.custom.kind != 0x4E544442 && dr->u.custom.kind != 'D') return ST_OBJECT_TYPE_MISMATCH;
-        DWORD granted = tt_handle_access(debug_port);
         if (granted && !(granted & 0x0002u /* DEBUG_PROCESS_ASSIGN */)) return ST_ACCESS_DENIED;
     }
     if (exception_port) {   /* referenced with no particular access */
@@ -3359,8 +3339,7 @@ static WINAPI NTSTATUS tt_NtAcquireCrossVmMutant(HANDLE mutant_h, const int64_t 
 {
     /* Validate handle BEFORE probing optional timeout */
     tt::Ref mr;
-    if (NTSTATUS hst = typed(mutant_h, TT_OBJ_MUTEX, mr)) return hst;
-    DWORD granted = tt_handle_access(mutant_h);
+    DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(mutant_h, TT_OBJ_MUTEX, mr, &granted)) return hst;
     if (granted && !(granted & 0x00100000u /* SYNCHRONIZE */)) return ST_ACCESS_DENIED;
     if (timeout) {
         NTSTATUS pst = 0;

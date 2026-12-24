@@ -791,6 +791,7 @@ void tt_user32::handle_internal(MSG *m)
         }
         return;
     }
+    if (w->minimized) return;   /* its surface keeps the size it had before (sync_backend) */
     RECT sr = surface_of(w);   /* the configured size is the surface's: client area, menu bar and scroll bars */
     if (w->fullscreen && fs) { RECT mr = monitor_rect(w->fs_monitor); cw = mr.right - mr.left; ch = mr.bottom - mr.top; }
     if (cw > 0 && ch > 0 && (cw != sr.right - sr.left || ch != sr.bottom - sr.top)) {

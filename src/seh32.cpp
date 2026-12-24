@@ -25,6 +25,7 @@
 #include "util/kernel_callback.h"
 #include "util/exit_code.h"
 #include "util/unwind_undo.h"
+#include "stack_room.h"
 #include "util/code_ptr.h"
 #include "util/after_call.h"
 #include "util/endian.h"
@@ -469,7 +470,7 @@ static __thread int top_filter_depth;         /* same-filter re-entrancy depth *
 static __thread bool top_filter_unhandled;    /* entered via unhandled() dispatcher */
 /* the lowest address code of this thread may run at: below StackLimit lies the room for the handlers of a stack
  * overflow (64 KiB at most; bug: RtlUnwind in such a handler refused its frames, STATUS_INVALID_DISPOSITION) */
-static uintptr_t stack_low(void) { return tt_stack_low(tt_teb()); }
+static uintptr_t stack_low(void) { return tt_low_in_room(tt_stack_low(tt_teb())); }
 /* every jump that leaves frames (RtlRestoreContext/RtlUnwind targets, longjmp) reports its new stack pointer:
  * a filter call below it was left without returning (bug: the stale guard skipped the filter for every later
  * call deeper on the stack, which includes most real crashes) */
@@ -482,7 +483,7 @@ static bool on_this_stack(uintptr_t a)
  * recursion with a __try in each level exceeds) */
 static size_t walk_limit(void)
 {
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t lo = tt_low_in_room(*(uintptr_t *)(tt_teb() + TEB_DeallocationStack)), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return (hi > lo ? (hi - lo) / 8 : 0) + 4096;   /* (lower: a program's own stack, entered without a DeallocationStack) */
 }
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
@@ -1670,16 +1671,18 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
 /* the runtime's code touched the zone at the end of the stack: where its return address into the program's code
  * lies (see seh.cpp) */
 static bool program_code(uintptr_t ip) { return ip && !in_host_code(ip) && (tt::with_module_by_addr_signal((void *)ip, [](tt_module *m) { return m != nullptr; }) || tt_vm_program_prot((const void *)ip) >= 0); }
-struct ret_walk { void **slot; int frames; };
+struct ret_walk { void **slot; int frames; uintptr_t after; };   /* after: the runtime's own frames count too, behind the one at this address (1: passed) */
 static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
     ret_walk *w = (ret_walk *)arg;
     uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
     if (!ip || ++w->frames > 8192) return _URC_END_OF_STACK;   /* (128 were too few for a compiler in a graphics driver) */
-    if (program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    const bool own = w->after == 1 && tt_code_is_titania((void *)ip);
+    if (w->after == ip) w->after = 1;
+    if (own || program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
-static void **program_return_slot(tt_thread *t, uintptr_t sp)
+static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 0)
 {
     extern __thread sigjmp_buf *tt_unwind_guard;
     sigjmp_buf jb, *outer = tt_unwind_guard;
@@ -1689,10 +1692,10 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp)
      * jumps back here). */
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
-        ret_walk w = { NULL, 0 };
+        ret_walk w = { NULL, 0, after };
         _Unwind_Backtrace(ret_frame, &w);
         if (w.slot && (uintptr_t)w.slot >= sp && (uint8_t *)w.slot < *(uint8_t **)(t->teb + TEB_StackBase) && !((uintptr_t)w.slot & 3)
-            && (program_code((uintptr_t)*w.slot) || *w.slot == (void *)tt_pe_ret_tramp)) found = w.slot;
+            && (program_code((uintptr_t)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp)) found = w.slot;
     }
     tt_unwind_guard = outer;
     return found;
@@ -2116,6 +2119,9 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (stack_end) vm = 1;
     bool overflow_return = false;
     bool chkstk_fault = false;
+    /* the program's own touch in the room below its stack (seh.cpp) */
+    const bool in_room = !vm && pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR && !(g[REG_ERR] & 0x10) && tt_stack_room_told_at(tt_current(), (uintptr_t)si->si_addr, (uintptr_t)g[REG_ESP]);
+    bool leaves = false;
     if (!vm && sig == SIGSEGV && pe_thread && (g[REG_ERR] & 0x10) && pc == (uintptr_t)si->si_addr && handler_no_code(pc, g)) return;
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
         && pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) {
@@ -2124,6 +2130,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         uintptr_t chk_sp = pc >= (uintptr_t)tt__chkstk_u2 ? (uintptr_t)g[REG_ECX] : (uintptr_t)g[REG_ESP];
         if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_stack_guard_on_stack(t, fault_addr, chk_sp))
             vm = 2;
+        if (in_room) { vm = 2; tt_stack_room_open(t); }
         if (vm == 2) tt_stack_zone_open(t);
         if (unwind_chkstk32(uc, pc)) {
             pc = (uintptr_t)g[REG_EIP];
@@ -2136,7 +2143,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (void *ret = tt_stack_zone_return(tt_current(), &fault_addr)) {
             pc = (uintptr_t)ret; g[REG_EIP] = (greg_t)pc;
             if (ret == (void *)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) pc = (uintptr_t)g[REG_EIP];   /* a pending SetThreadContext first */
-            if (tt_stack_end_quiet(tt_current(), (uintptr_t)g[REG_ESP])) return;
+            leaves = ret != (void *)tt_pe_ret_tramp && tt_code_is_titania((void *)pc);
+            if (leaves && !tt_stack_room_leave(pc)) { tt_stack_room_pend(tt_current(), program_return_slot(tt_current(), (uintptr_t)g[REG_ESP], pc)); return; }
+            if (!leaves && tt_stack_end_quiet(tt_current(), (uintptr_t)g[REG_ESP])) return;
+            if (leaves) tt_stack_room_open(tt_current());
             vm = 2; overflow_return = true;
         }
     }
@@ -2155,19 +2165,27 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
                       tt::with_module_by_addr_signal((void *)(pc - (sig == SIGTRAP && !single_step)), [](tt_module *m) { return m != nullptr; });
     if (single_step && pe_thread && !image_trap) image_trap = tt_dr_hit_told(si->si_code);
     if (!pe_thread || walking || (!chkstk_fault && !dbg_bp_trap && !image_trap && in_host_code(pc))) {
-        if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
+        if (!leaves && pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             int host = !vm ? tt_vm_stack_host(t, si->si_addr, (uintptr_t)g[REG_ESP]) : 0;
-            if (stack_end || host == 2) {
+            if (host == 3) {   /* the last part of the room (seh.cpp) */
+                void **slot = program_return_slot(t, (uintptr_t)g[REG_ESP]);
+                if (slot && (uintptr_t)slot >= *(uintptr_t *)(t->teb + TEB_DeallocationStack) + 0x1000) { tt_stack_end_host(t, si->si_addr, slot); return; }
+                if (walking) return;
+                if (!tt_stack_room_leave(pc)) { tt_stack_room_pend(t, program_return_slot(t, (uintptr_t)g[REG_ESP], pc)); return; }
+                fault_addr = *(void **)(t->teb + TEB_DeallocationStack);
+                tt_stack_room_open(t);
+                vm = 2; leaves = true;
+            } else if (stack_end || host == 2) {
                 tt_stack_end_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]));
                 return;
             }
-            if (vm == 2 && tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
-            if (host) return;
+            if (vm == 2 && !leaves && tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
+            if (host && !leaves) return;
         }
         if (vm == 1 && pc != (uintptr_t)tt_slist_pop_fault) return;   /* the runtime's own code touched the page: the access goes through now (but InterlockedPopEntrySList raises: sweep157 slist.*) */
-        if (walking) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
+        if (walking && !leaves) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
         /* the trap flag carried into the runtime's own code, or a data breakpoint it touched (seh.cpp) */
         if (single_step && pe_thread) {
             if (!tt_step_host(pc, g)) g[REG_EFL] &= ~(greg_t)0x100;
@@ -2180,7 +2198,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         exit_fault_park();
         const bool theirs = pe_thread && tt_program_fault(sig, si);
         const char *fatal = theirs ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP]) : NULL;
-        if (theirs) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
+        if (theirs && (!leaves || fatal)) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
         if (!theirs || fatal) {
             log_host_crash32(sig, si, uc, pe_thread, /*phase2=*/true);
             sigaction(sig, &prev_actions[sig], NULL);
@@ -2244,6 +2262,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         g[REG_ESP] += (greg_t)popped;
         return;
     }
+    if (in_room && !leaves && !vm && !in_host_code(pc)) { vm = 2; fault_addr = *(void **)(tt_current()->teb + TEB_DeallocationStack); tt_stack_room_open(tt_current()); }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     /* debugging: a call through a NULL (or small) pointer goes to the program here even when the runtime made it
      * (in_host_code(0) is false); the caller is at [esp] and names who did */
@@ -2272,7 +2291,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         uint8_t sp_b;
         tt_peek_fault_vm = 0;
         bool sp_ok = (esp != 0) && (tt_peek_u8((const void *)esp, &sp_b) || tt_peek_fault_vm == 1);
-        DWORD code = (vm == 2 || sp_ok) ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        DWORD code = (vm == 2 || (sp_ok && !tt_stack_room_spent())) ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
         {   /* the end of the process: never silent */
             int fd = tt_process::tt_log_fd_cached();
             tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);

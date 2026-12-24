@@ -16,7 +16,9 @@
   holds that subsurface (a second D3D swapchain or device) gets a sibling subsurface of its own
   (Mesa keeps per-surface protocol objects); the one that presents last is raised on top (bug 282).
 - **Decorations.** `WS_CAPTION` windows request server-side decorations (xdg-decoration);
-  borderless and popup windows request none. Non-client metrics stay consistent with
+  borderless and popup windows request none. A new mode is asked for only when the last one is answered
+  (`deco_send`; the last wish wins), and never because a window is minimized: KWin 6.8.4 ends when a mode is
+  taken back and asked for again before it answered. Non-client metrics stay consistent with
   `AdjustWindowRect`, so apps that size windows from their client area get exactly that
   client size.
 - **Fullscreen** follows Windows' own heuristic. A borderless window that covers a monitor

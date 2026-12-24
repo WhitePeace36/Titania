@@ -1235,17 +1235,64 @@ void tt_wl_set_minimized(struct tt_wl_window *ww)
     tt_wl_unlock();
     if (sent) flush();
 }
+/* A new title bar mode is asked for only when the last one is answered: KWin 6.8.4 ends when a mode is taken back and asked for
+ * again before that. A wish meanwhile waits for the answer (xdg_configure), the last one counts. For a compositor that never
+ * answers it goes out 500 ms after a wl_display.sync came back: a compositor that only stands still does not answer that either. */
+static uint32_t deco_seq;
+static int64_t deco_due;   /* the earliest deco_due_ns, 0 none; written under the lock */
+int64_t tt_wl::deco_next_due(void) { return __atomic_load_n(&deco_due, __ATOMIC_RELAXED); }
+static void deco_sync_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    wl_callback_destroy(cb);
+    tt_wl_lock();
+    for (struct tt_wl_window *ww : wl.toplevels)
+        if (ww->deco_sync == (uint32_t)((uintptr_t)d & 0xFFFFFFFFu)) {
+            ww->deco_due_ns = mono_ns() + 500000000;
+            if (!deco_due) __atomic_store_n(&deco_due, ww->deco_due_ns, __ATOMIC_RELAXED);   /* (an earlier one stays) */
+        }
+    tt_wl_unlock();
+}
+static const struct wl_callback_listener deco_sync_listener = { deco_sync_done };
+/* under the lock; true: something was sent */
+bool tt_wl::deco_send(struct tt_wl_window *ww)
+{
+    if (!ww->deco || ww->decorated == ww->deco_sent || (ww->shown && !ww->configured)) return false;   /* (the first configure answers create_roles) */
+    if (ww->deco_wait) {
+        if (ww->deco_sync) return false;
+        if (!++deco_seq) deco_seq = 1;
+        ww->deco_sync = deco_seq;
+        wl_callback_add_listener(wl_display_sync(wl_cb_display()), &deco_sync_listener, (void *)(uintptr_t)deco_seq);
+        return true;
+    }
+    zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    ww->deco_sent = ww->decorated;
+    ww->deco_wait = ww->shown;   /* hidden: nothing answers, create_roles' commit comes with the show */
+    ww->deco_answer = false; ww->deco_sync = 0; ww->deco_due_ns = 0;
+    if (ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    return true;
+}
+/* event thread: the wishes a silent compositor left waiting */
+void tt_wl::deco_run_due(void)
+{
+    int64_t due = deco_next_due(), now, next = 0;
+    if (!due || (now = mono_ns()) < due) return;
+    tt_wl_lock();
+    for (struct tt_wl_window *ww : wl.toplevels) {
+        if (!ww->deco_due_ns) continue;
+        if (now >= ww->deco_due_ns) { ww->deco_due_ns = 0; ww->deco_sync = 0; ww->deco_wait = false; deco_send(ww); }
+        else if (!next || ww->deco_due_ns < next) next = ww->deco_due_ns;
+    }
+    __atomic_store_n(&deco_due, next, __ATOMIC_RELAXED);
+    tt_wl_unlock();
+    wl_mark_flush();
+}
 void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
 {
     if (!ww) return;
     tt_wl_lock();
-    if (ww->decorated == deco) { tt_wl_unlock(); return; }
     ww->decorated = deco;
-    bool sent = ww->deco != NULL;
-    if (sent) {
-        zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-        if (ww->shown && ww->surface) wl_surface_commit(ww->surface);
-    }
+    bool sent = deco_send(ww);
     tt_wl_unlock();
     if (sent) flush();
 }

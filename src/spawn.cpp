@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "prefix_tools.h"
+#include "util/handle_rights.h"
 #include "util/wow64_mirror.h"
 #include "util/runtime_exe.h"
 #include "util/ascii.h"
@@ -528,11 +529,11 @@ static bool fd2_unbundle(int sock, int *fd0, int *fd1)
 }
 constexpr uint8_t TT_PORT_ELSEWHERE = 0x80u;   /* tt_object::port_flags (iocp.cpp): another process has a handle to the file object too */
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
-static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
+static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
     *e = tt_inherit_entry();
     e->handle = (uint32_t)(uintptr_t)h; e->type = (uint32_t)o->type;
-    e->pad = tt_handle_access(h);   /* granted access (sections): a read-only handle stays read-only */
+    e->pad = rights;   /* granted access (sections): a read-only handle stays read-only */
     int src = -1;
     switch (o->type) {
     case TT_OBJ_FILE: {
@@ -788,9 +789,9 @@ bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd_out, std::strin
 {
     *fd_out = -1; path->clear();
     if (out_obj) *out_obj = nullptr;
-    tt::Ref o = tt::handle(h, 0);
+    DWORD rights; tt::Ref o = tt_ref_rights(h, 0, &rights);
     if (!o) return false;
-    if (!object_export_obj(h, o.get(), e, fd_out, path)) return false;
+    if (!object_export_obj(h, rights, o.get(), e, fd_out, path)) return false;
     if (out_obj) *out_obj = o.release();
     return true;
 }
@@ -2402,6 +2403,11 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             return true;
         return o->type == TT_OBJ_FILE && !o->u.file.path && !o->u.file.pipe && o->u.file.fd >= 0 && o->u.file.fd <= 2;
     };
+    std::vector<struct stat> sections;   /* the files of the inherited sections, held for the child below */
+    auto keep_section = [&](tt_object *o) {
+        struct stat s;
+        if (o && o->type == TT_OBJ_MAPPING && (o->u.mapping.prot & 0x1800000u) == 0x800000u /* SEC_FILE, not SEC_IMAGE */ && !fstat(o->u.mapping.fd, &s)) sections.push_back(s);
+    };
     auto in_inh = [&](uint32_t hv) -> bool {
         for (const tt_inherit_entry &e : inh) if (e.handle == hv) return true;
         return false;
@@ -2415,8 +2421,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             tt::Ref o(tt_hbroker_get((pid_t)opt.attr_ppid, hv, false, &acc, &gerr, &hflags));
             if (!o || !(hflags & 1u)) return 0;   /* (closed and reused as non-inheritable) */
             tt_inherit_entry e; int fd = -1; std::string path;
-            if (!object_export_obj((HANDLE)(uintptr_t)hv, o.get(), &e, &fd, &path)) return fd == -2 ? -1 : 1;   /* (1: a kind that cannot cross) */
+            if (!object_export_obj((HANDLE)(uintptr_t)hv, acc, o.get(), &e, &fd, &path)) return fd == -2 ? -1 : 1;   /* (1: a kind that cannot cross) */
             if (o->type == TT_OBJ_FILE && o->u.file.sock) tt_sock_mark_shared(o.get());
+            keep_section(o.get());
             e.handle = hv;
             e.pad = acc;
             e.type |= TT_INH_HFLAGS_PRESENT | ((hflags & 3u) << 24);
@@ -2459,6 +2466,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 }
                 tt::Ref exp_ref(exp_raw);
                 if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock) tt_sock_mark_shared(exp_ref.get());
+                keep_section(exp_ref.get());
                 e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(h) & 3u) << 24);
                 if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
                 if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
@@ -2517,6 +2525,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 }
                 tt::Ref exp_ref(exp_raw);
                 if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock) tt_sock_mark_shared(exp_ref.get());
+                keep_section(exp_ref.get());
                 e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(usv) & 3u) << 24);
                 if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
                 if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
@@ -2567,6 +2576,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     /* its open files and its program file are held for it until it has registered them (share.cpp): entries without a type, the last ones */
     std::vector<tt_share_hold> holds;
     struct stat hst;
+    for (const struct stat &s : sections) tt_share_hand_over(holds, s, 0, 0, false, true);
     for (const tt_inherit_entry &e : inh)
         if ((e.type & 0xFFFFu) == TT_OBJ_FILE && (e.flags & 0x8010u) == 0x8000u && !fstat(inh_fds[e.fd_slot], &hst))
             tt_share_hand_over(holds, hst, (e.flags >> 8) & 7, (e.flags >> 11) & 7, false);
@@ -3848,14 +3858,9 @@ bool tt_spawn_terminate(HANDLE h, UINT code)
     end_process(o.get(), code);
     return true;
 }
-/* ntdll (NtQueryInformationProcess): what a handle says about its process. 0: a process (pid, parent, exit status or
- * STILL_ACTIVE); 1: not a handle; 2: a handle of another type */
-int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
+/* ntdll (NtQueryInformationProcess): pid, parent, exit status or STILL_ACTIVE of the process whose handle was checked */
+void tt_spawn_query(tt_object *o, DWORD *pid, DWORD *ppid, DWORD *status)
 {
-    tt::Ref any = tt::handle(h);
-    if (!any) return 1;
-    if (any->type != TT_OBJ_PROCESS) return 2;
-    tt_object *o = any.get();
     if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && process_pidfd_ready(o))
         process_finish(o, false);
     DWORD self_ppid = tt_process_is_self(o) ? (DWORD)tt_parent_pid() : 0;   /* (takes the process list's locks: not under o's) */
@@ -3864,7 +3869,6 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     *ppid = tt_process_is_self(o) ? self_ppid : (DWORD)o->u.process.ppid;
     *status = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
     tt_obj_unlock(o);
-    return 0;
 }
 /* the process of handle h has ended (its pidfd readable) */
 bool tt_spawn_ended(HANDLE h)
@@ -4356,7 +4360,7 @@ static void jobs_process_exited(tt_object *o, DWORD code, const job_usage &u, bo
     }
 }
 /* The job calls work on NTSTATUS (ntdll's Nt*JobObject); kernel32's are thin wrappers. Named jobs
- * live in this process's namespace index (tt_named_register): CreateJobObject/OpenJobObject of a
+ * live in this process's namespace index (tt_named_insert): CreateJobObject/OpenJobObject of a
  * name find them in this process, not in other processes. */
 extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
 namespace {
@@ -4396,11 +4400,6 @@ DWORD map_job_access(DWORD a)
     if (a & 0x20000000u) r |= 0x00120000u; /* GENERIC_EXECUTE: STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */
     if (a & (0x10000000u | 0x02000000u)) r |= JOB_ACCESS_ALL; /* GENERIC_ALL / MAXIMUM_ALLOWED */
     return r | JOB_ACCESS_TRACKED;
-}
-bool job_access_ok(HANDLE h, DWORD need)
-{
-    DWORD a = tt_handle_access(h);
-    return !a || (a & need) == need;   /* legacy 0 = unrestricted compatibility */
 }
 template <class T>
 bool job_probe_read_val(const T *p, T *out, NTSTATUS *st)
@@ -4509,10 +4508,10 @@ NTSTATUS probe_job_oa(const JOA *oa, probed_job_oa *out, bool capture_sd)
     return J_SUCCESS;
 }
 /* the job of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH otherwise */
-NTSTATUS job_ref(HANDLE h, tt::Ref &ref, job **j)
+NTSTATUS job_ref(HANDLE h, tt::Ref &ref, job **j, DWORD *rights)
 {
     if (is_pseudo_handle(h)) return J_OBJECT_TYPE_MISMATCH;
-    ref = tt::handle(h, 0);
+    ref = tt_ref_rights(h, 0, rights);
     if (!ref) return J_INVALID_HANDLE;
     if (!is_job(ref.get())) return J_OBJECT_TYPE_MISMATCH;
     *j = (job *)ref->u.custom.data;
@@ -4741,9 +4740,14 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
     } else if (!init_sd.empty()) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     if (name) {
         o->name = cn ? cn : strdup(name);
+        const bool made = shm && !cross_existed;
         if (tt_object *ex = tt_named_insert(o)) {   /* atomic: two creators get one job */
             tt_object_release(o);
-            return open_existing(ex);
+            if (!made || !is_job(ex)) return open_existing(ex);
+            /* we made the job, a thread that opened it was here first (bug: both were told that it exists) */
+            tt::ScopedLock l(job_lock);
+            ((job *)ex->u.custom.data)->opened = false;
+            o = ex;
         }
     }
     HANDLE h = job_handle(o, inherit, access, tracked, name != NULL);
@@ -4917,9 +4921,9 @@ job_usage job_used_locked(job *j)
 }
 NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
 {
-    tt::Ref jr; job *j;
-    if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
-    if (!job_access_ok(jh, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
+    tt::Ref jr; job *j; DWORD jrights;
+    if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
+    if (!tt_rights_all(jrights, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
     tt::Ref proc_ref;
     if (ph != (HANDLE)(LONG_PTR)-1) {
         if (is_pseudo_handle(ph)) return J_OBJECT_TYPE_MISMATCH;
@@ -4994,10 +4998,10 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
 /* jh NULL: any job */
 NTSTATUS job_contains(HANDLE ph, HANDLE jh)
 {
-    tt::Ref jr; job *j = NULL;
+    tt::Ref jr; job *j = NULL; DWORD jrights;
     if (jh) {
-        if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
-        if (!job_access_ok(jh, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
+        if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
+        if (!tt_rights_all(jrights, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
     }
     tt::Ref p;
     if (ph != (HANDLE)(LONG_PTR)-1) {
@@ -5059,10 +5063,10 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
     } else if (exact_len ? (len != need_len) : (len < need_len)) {
         return J_INFO_LENGTH_MISMATCH;
     }
-    tt::Ref jr; job *j;
-    if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
+    tt::Ref jr; job *j; DWORD jrights;
+    if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
     DWORD need = cls == 5 /* JobObjectSecurityLimitInformation */ ? JOB_ACCESS_SET_SECURITY_ATTRIBUTES : JOB_ACCESS_SET_ATTRIBUTES;
-    if (!job_access_ok(jh, need)) return J_ACCESS_DENIED;
+    if (!tt_rights_all(jrights, need)) return J_ACCESS_DENIED;
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (cls == 1 || cls == 3 || cls == 8 || cls == 13 || cls == 20 || cls == 30) return (NTSTATUS)0xC0000003u;
     if (cls == 35) return J_INVALID_PARAMETER;
@@ -5088,10 +5092,9 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
             return J_SUCCESS;
         }
         if (is_pseudo_handle(ph)) return J_OBJECT_TYPE_MISMATCH;
-        tt::Ref pr = tt::handle(ph, 0);
+        DWORD rights; tt::Ref pr = tt_ref_rights(ph, 0, &rights);
         if (!pr) return J_INVALID_HANDLE;
         if (pr->type != TT_OBJ_IOCP) return J_OBJECT_TYPE_MISMATCH;
-        DWORD rights = tt_handle_access(ph);
         if (rights && !(rights & 0x2 /* IO_COMPLETION_MODIFY_STATE */)) return J_ACCESS_DENIED;
         tt::ScopedLock l(job_lock);
         if (j->port) return J_INVALID_PARAMETER;   /* Windows: completion port can only be associated once */
@@ -5293,16 +5296,16 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     case 25: case 27: case 35: if (len != 0) return len_mismatch(); break;
     default: return len_mismatch();   /* remaining classes expect fixed sizes != 0/4/64 */
     }
-    tt::Ref jr; job *j = NULL;
+    tt::Ref jr; job *j = NULL; DWORD jrights;
     if (jh) {
-        if (NTSTATUS st = job_ref(jh, jr, &j)) {
+        if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) {
 #if !TT_64
             if (cls == 20 && ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
             else if (cls == 37 && ret) { ULONG sz = 16; memcpy(ret, &sz, sizeof sz); }
 #endif
             return st;
         }
-        if (!job_access_ok(jh, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
+        if (!tt_rights_all(jrights, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
     }
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     BYTE *b = (BYTE *)info;
@@ -5398,9 +5401,9 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
 }
 NTSTATUS job_terminate(HANDLE jh, UINT code)
 {
-    tt::Ref jr; job *j;
-    if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
-    if (!job_access_ok(jh, JOB_ACCESS_TERMINATE)) return J_ACCESS_DENIED;
+    tt::Ref jr; job *j; DWORD jrights;
+    if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
+    if (!tt_rights_all(jrights, JOB_ACCESS_TERMINATE)) return J_ACCESS_DENIED;
     std::vector<tt_object *> procs;
     bool self;
     {
@@ -5573,9 +5576,9 @@ static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool br
             return J_ACCESS_DENIED;
     }
     for (HANDLE jh : job_list) {
-        tt::Ref jr; job *j;
-        if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
-        if (!job_access_ok(jh, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
+        tt::Ref jr; job *j; DWORD jrights;
+        if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
+        if (!tt_rights_all(jrights, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
     }
     return J_SUCCESS;
 }
@@ -5611,8 +5614,8 @@ static bool spawn_has_jobs(const std::vector<HANDLE> &job_list, bool breakaway, 
 {
     const auto ends_with_us = [](const job *j) { return (j->limit_flags & 0x2000u /* KILL_ON_JOB_CLOSE */) && !j->owner && !job_shared_locked(j); };
     for (HANDLE jh : job_list) {
-        tt::Ref jr; job *j;
-        if (job_ref(jh, jr, &j)) continue;
+        tt::Ref jr; job *j; DWORD jrights;
+        if (job_ref(jh, jr, &j, &jrights)) continue;
         tt::ScopedLock l(job_lock);
         *ours |= ends_with_us(j);
     }
@@ -6582,9 +6585,9 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         }
     }
     for (HANDLE jh : job_list) {
-        tt::Ref jr; job *j;
-        if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
-        if (!job_access_ok(jh, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
+        tt::Ref jr; job *j; DWORD jrights;
+        if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
+        if (!tt_rights_all(jrights, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
     }
 
     auto write_fail_info = [&](ULONG state, USHORT dll_chars = 0) {

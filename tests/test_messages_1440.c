@@ -97,7 +97,8 @@ static BOOL quit_expect(Case *c)   /* FALSE: GetMessage waits */
 static DWORD WINAPI quit_case(void *p)
 {
     Case *c = p;
-    HWND own = CreateWindowExW(0, L"q1440quit", L"", WS_POPUP | (c->state & PAINT ? WS_VISIBLE : 0), 0, 0, 50, 50, NULL, NULL, GetModuleHandleW(NULL), NULL), w;
+    /* (not activated: 48 cases run at once, and a visible window that another one makes sends this one its deactivation, which MsgWait counts as new) */
+    HWND own = CreateWindowExW(WS_EX_NOACTIVATE, L"q1440quit", L"", WS_POPUP | (c->state & PAINT ? WS_VISIBLE : 0), 0, 0, 50, 50, NULL, NULL, GetModuleHandleW(NULL), NULL), w;
     MSG m;
     int r, i;
     drain();

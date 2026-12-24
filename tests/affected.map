@@ -8893,14 +8893,16 @@ src/spawn.cpp                  ^test_pipes_1440_others\b
 src/util/sleep_flag.h          ^(test_pipes_1440|test_cancel_stop_1440|pipe\b)
 tests/test_pipes_1440.c        ^(test_pipes_1440|pipes_wakes)
 # test_ports_1440: completion packets and the results they belong to; writes that outlive their handle
-src/pipe.cpp                   ^test_ports_1440_closed\b
+src/pipe.cpp                   ^test_ports_1440_(closed|apc)\b
+src/util/apc_hold.h           ^test_ports_1440_(apc|spin)\b
 src/iocp.cpp                   ^test_ports_1440
+src/sync.cpp                   ^test_ports_1440_(apc|spin)\b
 src/iocp_post.h                ^test_ports_1440_order\b
-src/nt_io.cpp                  ^test_ports_1440_order\b
-src/ws2_32.cpp                 ^test_ports_1440_order\b
-src/dirwatch.cpp               ^test_ports_1440_order\b
-src/file_lock.cpp              ^test_ports_1440_order\b
-src/xusb.cpp                   ^test_ports_1440_order\b
+src/nt_io.cpp                  ^test_ports_1440_(order|apc|spin)\b
+src/ws2_32.cpp                 ^test_ports_1440_(order|apc|spin)\b
+src/dirwatch.cpp               ^test_ports_1440_(order|apc|spin)\b
+src/file_lock.cpp              ^test_ports_1440_(order|apc|spin)\b
+src/xusb.cpp                   ^test_ports_1440_(order|apc|spin)\b
 tests/test_ports_1440.c        ^test_ports_1440
 src/iocp.cpp                   ^test_port_end_1440
 src/sync.cpp                   ^test_port_end_1440_(wait|raw|packet)
@@ -10011,6 +10013,7 @@ src/iocp.cpp                   ^test_clocks_1440\b
 src/ntdll_obj.cpp              ^test_clocks_1440\b
 src/file.cpp                   ^test_clocks_1440\b
 src/file_path.cpp              ^test_clocks_1440\b
+src/process_thread.cpp         ^test_clocks_1440 yield\b
 src/webservices_channel.cpp      ^test_ws_security_1440\b
 src/webservices_internal.h       ^test_ws_security_1440\b
 tests/tls_duplex.py              ^test_ws_security_1440\b
@@ -10891,6 +10894,7 @@ src/misc.cpp                   ^unixcall\b
 tests/test_thread_end_1440.c   ^test_thread_end_1440\b
 # test_uring_1440: pending pipe reads shared by a thread that ends, order of pending reads, rights and errors of file reads, wake-ups of folder watches
 src/uring.cpp                  ^test_uring_1440\b
+src/async_behind.h             ^test_uring_1440\b
 src/iocp.cpp                   ^test_uring_1440\b
 src/pipe.cpp                   ^test_uring_1440\b
 src/file.cpp                   ^test_uring_1440\b
@@ -11122,6 +11126,7 @@ src/crt_o.h                   ^test_crt_forbidden_1440\b
 src/msvcrt.cpp                ^test_crt_unasked_1440\b
 src/msvcrt_str.cpp            ^test_crt_unasked_1440\b
 src/msvcrt_extra.cpp          ^test_crt_unasked_1440\b
+src/pipe.cpp                   ^test_crt_unasked_1440 ucrtbase\b
 src/msvcrt_mbcs.cpp           ^test_crt_unasked_1440\b
 src/msvcrt_time.cpp           ^test_crt_unasked_1440\b
 src/msvcrt_ext.cpp            ^test_crt_unasked_1440\b
@@ -11359,11 +11364,30 @@ src/kernel32_vm.cpp            ^test_huge_files_1440 own\b
 src/dirwatch.cpp               ^test_huge_files_1440 watch\b
 tests/test_huge_files_1440.c   ^test_huge_files_1440\b
 tests/huge_files_1440.sh       ^test_huge_files_1440\b
+# view-cut: a file that another process has mapped is not made shorter (W11-23)
+src/share.cpp                  ^test_view_cut_1440\b
+src/util/share_map.h           ^test_view_cut_1440\b
+src/util/share_hold.h          ^test_view_cut_1440 during\b
+src/file_map.cpp               ^test_view_cut_1440\b
+src/kernel32_vm.cpp            ^test_view_cut_1440\b
+src/file.cpp                   ^test_view_cut_1440\b
+src/ntdll.cpp                  ^test_view_cut_1440\b
+src/spawn.cpp                  ^test_view_cut_1440 during\b
+tests/test_view_cut_1440.c     ^test_view_cut_1440\b
+tests/view_cut_hooks.c         ^test_view_cut_1440 (during|between)\b
+
 # test_vk_submit_1440: keyed mutex releases, device groups
 src/vulkan.cpp                ^test_vk_submit_1440\b
 src/d3dkmt.cpp                ^test_vk_submit_1440\b
 tests/test_vk_submit_1440.c   ^test_vk_submit_1440\b
 tests/env_gpu_icd.c           ^test_vk_submit_1440\b
+src/kernel32_ext.cpp            ^test_memory_limit_1440 (above|notify)\b
+src/kernel32_vm.cpp             ^test_memory_limit_1440 (above|full|protect)\b
+src/host_reserve.cpp            ^test_memory_limit_1440 full\b
+src/frame_trace.cpp             ^test_memory_limit_1440 full\b
+src/dbghelp.cpp                 ^test_memory_limit_1440 modules\b
+src/ntdll.cpp                   ^test_memory_limit_1440 above\b
+tests/test_memory_limit_1440.c  ^test_memory_limit_1440\b
 src/kernel32_vm.cpp             ^test_vm_edges_1440 (kuser|open|valid|codes)\b
 src/kernel32_ext.cpp            ^test_vm_edges_1440 (valid|codes)\b
 src/ntdll.cpp                   ^test_vm_edges_1440 (kuser|codes)\b
@@ -11405,3 +11429,57 @@ tests/test_stack_bytes_1440.c   ^test_stack_bytes_1440\b
 tests/stack_bytes_table.h       ^test_stack_bytes_1440\b
 tests/conformance/windows-26100-i386-pops.tsv ^test_stack_bytes_1440\b
 gen/gen_stack_bytes.py          ^test_stack_bytes_1440\b
+src/user32.cpp                 ^test_deco_1440\b
+src/user32_events.cpp          ^test_deco_1440 minimize\b
+src/wayland.cpp                ^test_deco_1440 silent\b
+src/wayland_popup.cpp          ^test_deco_1440\b
+src/wayland_surface.cpp        ^test_deco_1440\b
+tests/test_deco_1440.c         ^test_deco_1440\b
+tests/decoproto.awk            ^test_deco_1440\b
+# test_one_object_1440: threads that make one name at once; the rights of a handle that closes meanwhile
+src/sync.cpp                   ^test_one_object_1440\b
+src/spawn.cpp                  ^test_one_object_1440\b
+src/file_map.cpp               ^test_one_object_1440\b
+src/shobj.cpp                  ^test_one_object_1440 names\b
+src/util/named_object.h        ^test_one_object_1440 names\b
+src/util/handle_rights.h       ^test_one_object_1440 rights\b
+src/ntdll.cpp                  ^test_one_object_1440 rights\b
+src/ntdll_vm.cpp               ^test_one_object_1440 rights\b
+src/ntdll_obj.cpp              ^test_one_object_1440 rights\b
+src/proton_ntdll.cpp           ^test_one_object_1440 rights\b
+src/kernel32_sysinfo.cpp       ^test_one_object_1440 rights\b
+src/kernel32_vm.cpp            ^test_one_object_1440 rights\b
+src/kernel32_more.cpp          ^test_one_object_1440 rights\b
+tests/test_one_object_1440.c   ^test_one_object_1440\b
+
+# test_start_cost_1440: what the start of a small program does not do any more (host libraries it has no use for, the names of the C library)
+src/nls.cpp                     ^test_start_cost_1440 (opens|locales)\b
+src/winsqlite3.cpp              ^test_start_cost_1440 (opens|sqlite)\b
+src/loader.cpp                  ^test_start_cost_1440 sqlite\b
+src/hostlibs.cpp                ^test_start_cost_1440 (opens|locales)\b
+tests/test_start_cost_1440.c    ^test_start_cost_1440\b
+tests/start_cost_1440.sh        ^test_start_cost_1440\b
+src/vulkan.cpp                  ^test_start_cost_1440 early\b
+tests/count_instructions.py     ^test_start_cost_1440 (early|cost)\b
+src/crypto.cpp                  ^test_start_cost_1440 cost\b
+src/fingerprint.cpp             ^test_start_cost_1440 cost\b
+src/registry.cpp                ^test_start_cost_1440 cost\b
+src/process_suspend.cpp         ^test_start_cost_1440 cost\b
+
+# test_late_library_1440: ICU loaded for the first time by a program without a free descriptor
+src/hostlibs.cpp                ^test_late_library_1440\b
+src/process.cpp                 ^test_late_library_1440\b
+src/nls.cpp                     ^test_late_library_1440\b
+tests/test_late_library_1440.c  ^test_late_library_1440\b
+tests/late_library_1440.sh      ^test_late_library_1440\b
+
+# stack overflows inside callbacks
+src/kernel32_vm.cpp           ^test_stack_room_1440\b
+src/seh.cpp                   ^test_stack_room_1440\b
+src/seh32.cpp                 ^test_stack_room_1440\b
+src/seh_host_unwind.cpp       ^test_stack_room_1440\b
+src/stack_room.h              ^test_stack_room_1440\b
+src/fiber.cpp                 ^test_stack_room_1440 (fiber|sizes|locked)\b
+src/user32_hooks.cpp           ^test_stack_room_1440 hook\b
+src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
+tests/test_stack_room_1440.c  ^test_stack_room_1440\b
