@@ -7,8 +7,13 @@
  *           sizes, the calls while a thread has the heap by HeapLock
  *   room    HEAP3-11 (i386): the address space is full and a private heap has only freed small blocks: they are merged and given back
  *           before HeapAlloc or VirtualAlloc fails; not while a thread has that heap by HeapLock
+ *   threads SPEED-THREAD: what the heap costs a thread that has a few small blocks in its life, or none of its own (golden 185df4258: a cache
+ *           for 64 sizes made for its first block and taken apart at its end, a magazine for the first it freed); NCE-1: blocks
+ *           that such threads allocate and another one frees are used again, not memory that nobody had
  */
 #include <windows.h>
+#include <psapi.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -17,7 +22,8 @@ static int fails;
 enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000,
     GROWS_48 = X64 ? 151 : 174, GROWS_2000 = X64 ? 263 : 305, MALLOC_100 = X64 ? 146 : 189, FREE_NULL = X64 ? 36 : 61,
     NOSER_FREE = X64 ? 150 : 168,   /* i386: main had 165; the pair counts (299, main 305), the free alone is 3 dearer since the fast path has no frame (HPS-4) */
-    NOSER_PAIR = X64 ? 278 : 305 };
+    NOSER_PAIR = X64 ? 278 : 305,
+    FEW_BLOCKS = X64 ? 1500 : 1750, CACHE_COMES = 3000, CACHE_GOES_FEW = X64 ? 4000 : 4600 };
 
 static __attribute__((noinline)) void step(void) { __asm__ volatile("int3; jmp 1f; .ascii \"STEP\"; 1:" ::: "memory"); }
 static __attribute__((noinline)) int done(void)
@@ -115,6 +121,7 @@ static void test_cache_goes(void)
     printf("a cache goes back: %d instructions\n", most);
     CHECK(most > 1000, "%d: no cache went back, nothing is tested", most);
     CHECK(most <= CACHE_GOES_MAX, "%d", most);
+    CHECK(most <= CACHE_GOES_FEW, "%d", most);   /* (golden 185df4258: 4790, i386 5660; the new one was filled in size by size, the old one looked through twice) */
     for (int i = 0; i < 5; i++) CHECK(HeapValidate(h[i], 0, NULL) && HeapDestroy(h[i]), "heap %d", i);
 }
 
@@ -265,6 +272,72 @@ static void test_taken(void)
     VirtualFree(at, 0, MEM_RELEASE);
 }
 
+/* ---- threads */
+static struct { int first, next, freed, most; } g_cost;
+static DWORD WINAPI few_blocks(void *a)
+{
+    HANDLE h = GetProcessHeap();
+    void *p[2];
+    (void)a;
+    for (int i = 0; i < 2; i++) {
+        step();
+        p[i] = HeapAlloc(h, 0, 700);
+        int n = done();
+        *(i ? &g_cost.next : &g_cost.first) = n;
+    }
+    step();
+    HeapFree(h, 0, p[0]);
+    g_cost.freed = done();
+    HeapFree(h, 0, p[1]);
+    for (int i = 0; i < 40; i++) {   /* it goes on: the call that makes its cache is among these */
+        step();
+        HeapFree(h, 0, HeapAlloc(h, 0, 700));
+        int n = done();
+        if (n > g_cost.most) g_cost.most = n;
+    }
+    return 0;
+}
+static void *volatile g_one;
+static DWORD WINAPI one_block(void *a) { g_one = HeapAlloc(GetProcessHeap(), 0, (SIZE_T)a); return 0; }
+static void run_thread(LPTHREAD_START_ROUTINE fn, void *arg)
+{
+    HANDLE t = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0, "a thread");
+    CloseHandle(t);
+}
+static SIZE_T private_bytes(void)
+{
+    PROCESS_MEMORY_COUNTERS_EX m = { sizeof m };
+    CHECK(GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m), "%lu", GetLastError());
+    return m.PrivateUsage;
+}
+static void test_threads(void)
+{
+    HeapFree(GetProcessHeap(), 0, HeapAlloc(GetProcessHeap(), 0, 700));   /* (there is a slab of the size) */
+    run_thread(few_blocks, NULL);
+    printf("a new thread: its first block %d instructions, the next %d, HeapFree %d, the dearest pair of 40 %d\n", g_cost.first, g_cost.next, g_cost.freed, g_cost.most);
+    CHECK(g_cost.first + g_cost.next + g_cost.freed <= FEW_BLOCKS, "%d, %d, %d", g_cost.first, g_cost.next, g_cost.freed);
+    CHECK(g_cost.most <= CACHE_COMES, "%d", g_cost.most);
+
+    /* twice, the smaller counts: what a process maps once in its life (a huge page, an arena of the C library) is not growth */
+    SIZE_T at = 0;
+    long grew = LONG_MAX;
+    for (int i = 0; i < 1500; i++) {
+        if (i == 500) at = private_bytes();
+        run_thread(one_block, (void *)1000);
+        CHECK(g_one && HeapFree(GetProcessHeap(), 0, g_one), "thread %d", i);
+        if (i == 999 || i == 1499) {
+            SIZE_T now = private_bytes();
+            long more = (long)((SSIZE_T)(now - at) / 1024);
+            if (more < grew) grew = more;
+            at = now;
+        }
+    }
+    printf("500 threads with a block of 1000 bytes each that another one freed: %ld KB more\n", grew);
+    CHECK(grew < 128, "%ld KB", grew);
+    CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "the heap");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -284,7 +357,9 @@ int main(int argc, char **argv)
     } else if (!strcmp(part, "room")) {
         test_room(0);
         test_room(1);
-    } else { printf("steps or room\n"); return 2; }
+    } else if (!strcmp(part, "threads")) {
+        test_threads();
+    } else { printf("steps, room or threads\n"); return 2; }
     printf(fails ? "TEST_HEAP_COST_1440 %s: %d FAILED\n" : "TEST_HEAP_COST_1440 %s OK\n", part, fails);
     return fails != 0;
 }
