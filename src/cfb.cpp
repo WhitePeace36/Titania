@@ -510,7 +510,7 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
     bool mini = old ? omini : nmini;
     uint64_t unit = mini ? 64 : ss;
     uint64_t on = old / unit + (old % unit != 0), nn = n / unit + (n % unit != 0);
-    std::vector<uint32_t> c = *cp;
+    std::vector<uint32_t> &c = chains[idx];   /* (alloc_mini resizes entry 0 meanwhile, which moves no other chain) */
     if (nn < on) {
         for (uint64_t k = nn; k < on; k++) {
             if (mini) { set_minifat(c[k], FREESECT); if (c[k] < mini_free_hint) mini_free_hint = c[k]; }
@@ -529,7 +529,6 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
                 for (uint64_t j = on; j < c.size(); j++) { if (mini) set_minifat(c[j], FREESECT); else set_fat(c[j], FREESECT); }
                 c.resize((size_t)on);
                 if (on) { if (mini) set_minifat(c.back(), ENDOFCHAIN); else set_fat(c.back(), ENDOFCHAIN); }
-                chains[idx] = c;
                 return hr;
             }
             if (c.empty()) dir[idx].start = s;
@@ -538,7 +537,6 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
             c.push_back(s);
         }
     }
-    chains[idx] = std::move(c);
     dir[idx].size = n;
     mark_dir(idx);
     if (zero_to > zero_from && zero_from < n) {
