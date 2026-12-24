@@ -3107,13 +3107,24 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     }
     if (st) { tt_set_last_nt_error(st); return FALSE; }
     if (pid && p != (HANDLE)(LONG_PTR)-1) { tt::Ref o = tt::handle(p, TT_OBJ_PROCESS); if (o) pidfd = o->u.process.pidfd; }
+    extern uintptr_t tt_max_app_address(void);
+    const uintptr_t max = tt_max_app_address();
+    auto past = [&](const void *at) { return (uintptr_t)at > max || n > max - (uintptr_t)at + 1; };
+    /* Recorded on Windows 11 26100 (sweep111, q1440.vm.*.ReadProcessMemory.*): a 64-bit process gets ERROR_NOACCESS for a range beyond user
+     * space, also for no bytes; everything else that cannot be read or written is ERROR_PARTIAL_COPY */
+    if (TT_64 && !pid && (past(addr) || past(buf))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!n) { if (done) *done = 0; return TRUE; }
-    if (!buf || n > ~(uintptr_t)0 - (uintptr_t)buf) {
+    if (!buf || (TT_64 && n > ~(uintptr_t)0 - (uintptr_t)buf)) {
         if (done) *done = 0;
         tt_set_last_nt_error((NTSTATUS)0xC0000005);
         return FALSE;
     }
-    if (n > ~(uintptr_t)0 - (uintptr_t)addr) {
+    /* from KUSER_SHARED_DATA over the end of its page: what is there (the same rows) */
+    if (!pid && (uintptr_t)addr >= 0x7FFE0000u && (uintptr_t)addr < 0x7FFE1000u && n > 0x7FFE1000u - (uintptr_t)addr) {
+        if (tt_ReadProcessMemory(p, addr, buf, 0x7FFE1000u - (uintptr_t)addr, done)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+        return FALSE;
+    }
+    if (n > ~(uintptr_t)0 - (uintptr_t)addr || n > ~(uintptr_t)0 - (uintptr_t)buf) {
         if (done) *done = 0;
         tt_set_last_nt_error((NTSTATUS)0x8000000D);
         return FALSE;
@@ -3185,7 +3196,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     }
 #endif
     if (got < 0 && errno == EPERM) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
-    if (got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (!self && got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     /* still there after the read: the pid was that process's all along (a pid is not reused before its process has
      * ended); ended meanwhile: what was read may be another process's (review 145 (d)) */
     if (!self && !still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
@@ -3535,7 +3546,12 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
     }
     uintptr_t a = (uintptr_t)addr;
     if (n && (n > ~(uintptr_t)0 - a || n > ~(uintptr_t)0 - (uintptr_t)buf)) {
-        if (done) *done = 0;
+        /* WriteProcessMemory asks for the page first: nothing at all there is ERROR_INVALID_PARAMETER, and what is not written because of it
+         * leaves the count alone (sweep111, q1440.vm.*.WriteProcessMemory.*.{wrap,max}) */
+        vm_region g = {};
+        const bool ask = unprotect && !pid && n > ~(uintptr_t)0 - a, found = ask && query_region(0, a, g);
+        if (ask && !found) return ERROR_INVALID_PARAMETER;
+        if (done && !(ask && !writable_prot(g.state, g.protect) && !(g.protect & 0x30))) *done = 0;
         if (nt_out) *nt_out = (NTSTATUS)0xC0000005;
         return ERROR_NOACCESS;
     }

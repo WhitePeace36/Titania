@@ -11336,3 +11336,11 @@ src/vulkan.cpp                ^test_vk_submit_1440\b
 src/d3dkmt.cpp                ^test_vk_submit_1440\b
 tests/test_vk_submit_1440.c   ^test_vk_submit_1440\b
 tests/env_gpu_icd.c           ^test_vk_submit_1440\b
+src/kernel32_vm.cpp             ^test_vm_edges_1440 (kuser|open|valid|codes)\b
+src/kernel32_ext.cpp            ^test_vm_edges_1440 (valid|codes)\b
+src/ntdll.cpp                   ^test_vm_edges_1440 (kuser|codes)\b
+src/ntdll_vm.cpp                ^test_vm_edges_1440 codes\b
+src/file_map.cpp                ^test_vm_edges_1440 codes\b
+src/loader_builtin.cpp          ^test_vm_edges_1440 codes\b
+tests/test_vm_edges_1440.c      ^test_vm_edges_1440 (kuser|open|valid|codes)\b
+tests/vm_edges_1440.inc         ^test_vm_edges_1440 codes\b

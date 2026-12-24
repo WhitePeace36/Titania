@@ -866,8 +866,14 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
     if (fd < 0) return fail(ERROR_INVALID_HANDLE);
     if (sec_size > UINT64_MAX - 0xFFF) return fail(ERROR_NOT_ENOUGH_MEMORY);
     uint64_t limit = (sec_size + 0xFFF) & ~(uint64_t)0xFFF;
+    extern uintptr_t tt_max_app_address(void);
+    const uintptr_t max = tt_max_app_address();
     if (!(sec_prot & 0x1000000 /* SEC_IMAGE */)) {
         if (off & 0xFFFF) return fail(1132 /* ERROR_MAPPED_ALIGNMENT */);
+        /* Win11 26100 (sweep111 q1440.vm.*.MapViewOfFileEx.*): x64 looks at the end of user space first; then the alignment of the
+         * address, the section's size, and last what lies there */
+        if (TT_64 ? (uintptr_t)addr > max || n > max - (uintptr_t)addr + 1 : !addr && n > max + 0x10000) return fail(ERROR_INVALID_PARAMETER);
+        if ((uintptr_t)addr & 0xFFFF) return fail(1132);
         if (off >= sec_size || (n && ((uint64_t)n > limit - off))) return fail(ERROR_ACCESS_DENIED);
     }
     const bool whole = !n;
@@ -879,10 +885,8 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
     }
     if (n > SIZE_MAX - 0xFFF) return fail(ERROR_NOT_ENOUGH_MEMORY);
     {   /* Win11 26100: a view that starts inside and ends beyond: of the whole section (no size given) a conflict on x64 too */
-        extern uintptr_t tt_max_app_address(void);
         extern DWORD tt_beyond_limit_error(void);
-        uintptr_t max = tt_max_app_address();
-        if (addr && (uintptr_t)addr > max) return fail(ERROR_INVALID_PARAMETER);
+        if (addr && ((uintptr_t)addr > max || (hi_limit && (uintptr_t)addr > hi_limit && !(sec_prot & 0x1000000 /* SEC_IMAGE */)))) return fail(ERROR_INVALID_PARAMETER);
         if (addr && n > max - (uintptr_t)addr + 1) return fail(whole ? 487 /* ERROR_INVALID_ADDRESS */ : tt_beyond_limit_error());
     }
     auto file_access_to_wp = [](DWORD a) -> DWORD {
@@ -940,7 +944,6 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
     }
     extern void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
     extern void tt_vm_unmap(void *addr, size_t size);
-    if ((uintptr_t)addr & 0xFFFF) return fail(1132 /* ERROR_MAPPED_ALIGNMENT */);
     void *space = NULL;
     if (!addr && hi_limit && hi_limit < tt_max_app_address()) {
         extern uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
@@ -980,6 +983,7 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
 {
     return tt_map_view_raw_from(fd, sec_size, sec_prot, rsec, sec_obj, access, off, n, addr, hi_limit, err_out, nullptr);
 }
+extern uintptr_t tt_vm_place_top(void);   /* kernel32_vm.cpp: no view above it, not even at an address */
 static void *map_view_of_file_ex(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr, const void *ra)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
@@ -1006,7 +1010,7 @@ static void *map_view_of_file_ex(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZ
     }
     uint64_t sec_size = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     DWORD err = 0;
-    void *p = tt_map_view_raw_from(o->u.mapping.fd, sec_size, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, off, n, addr, 0, &err, ra);
+    void *p = tt_map_view_raw_from(o->u.mapping.fd, sec_size, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, off, n, addr, TT_64 && addr ? tt_vm_place_top() : 0, &err, ra);
     if (!p) tt_set_last_error(err);
     return p;
 }
