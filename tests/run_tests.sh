@@ -4689,6 +4689,10 @@ if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_nt_files_1440 full (FileAllocationInformation on a full disk: STATUS_DISK_FULL)" "NT FILES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'd=$(mktemp -d) || exit 1; bwrap --dev-bind / / --size 1048576 --tmpfs "$d" ../titania test_nt_files_1440.exe full "Z:$d"; r=$?; rmdir "$d"; exit $r'
 else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace here"; fi
 run "test_crt_answers_1440 (both C runtimes as recorded on Windows 11: fflush(NULL) on a full disk, Ctrl+C as SIGINT, strcoll in the code page of the locale, _fcvt, _gcvt, printf with fesetround, _atodbl, the digits strtod and scanf read, scanf %ls)" "TEST_CRT_ANSWERS_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_answers_1440.exe
+run "test_sound_back_1440 late (a stream opened before there is a sink goes on, heard, on the sink that comes; the stand-in endpoint goes)" "SOUND BACK late OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 TITANIA_TEST_AUDIO_MOCK_LATE=1 TITANIA_STRICT=1 ../titania test_sound_back_1440.exe late
+if command -v pipewire >/dev/null && command -v pw-cli >/dev/null; then
+    run "test_sound_back_1440 server (a PipeWire server that starts after the program, ends and starts again: devices, events and streams come without a call of the program)" "SOUND BACK server OK" sh ../../tests/test_sound_back_1440.sh ../titania
+else skip "test_sound_back_1440 server" "pipewire or pw-cli missing"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

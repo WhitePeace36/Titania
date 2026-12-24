@@ -72,7 +72,9 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   callback runs on PipeWire's real-time thread (`PW_STREAM_FLAG_RT_PROCESS`) and never locks,
   allocates or touches a TEB. Render keeps one period ahead of the granted quantum queued.
 - No server (headless, CI) or no libpipewire: one stderr line, then the null endpoint (below).
-  `TITANIA_AUDIO=null` skips connecting. Endpoint ids derive from `node.name`, so they stay stable.
+  `TITANIA_AUDIO=null` skips connecting. While there is no server, at the start or after it ended, a timer on
+  the PipeWire loop tries again once a second (`on_retry`); it is armed only then, and only in programs that opened sound.
+  A server that ends invalidates every stream (`AUDCLNT_E_DEVICE_INVALIDATED`), the devices come back as `ACTIVE` with it. Endpoint ids derive from `node.name`, so they stay stable.
 - Endpoints are the server's sinks (render) and sources (capture; monitor sources are reached
   through loopback instead), with stable `{0.0.0.00000000}.{guid}` / `{0.0.1.00000000}.{guid}`
   ids. The default endpoint connects with no device name, so it follows the user's default
@@ -116,8 +118,9 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   answers with the state it last reported, so back-to-back changes would otherwise undo each other.
 - Notifications (`IMMNotificationClient`, `IAudioEndpointVolumeCallback`, `IAudioSessionEvents`)
   run on one Windows notification thread, never on the caller's or the server's thread.
-- Without a server (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
-  time, so games that insist on an audio device still run.
+- Without a server or a sink (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
+  time, so games that insist on an audio device still run. The first sink that comes takes its place: streams on the default
+  endpoint go on there (`AudioClient::open_late`, the position continues), one opened by the null endpoint's ID is lost.
 - winmm's waveOut/waveIn devices are the active endpoints; PlaySound plays through waveOut.
 
 ## MIDI and MCI

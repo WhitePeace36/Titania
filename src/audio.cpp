@@ -410,6 +410,7 @@ struct Backend {
     std::string default_name[2];
     std::vector<Device *> devs[2];                       /* never freed: interfaces keep pointers */
     Device *def[2];
+    Device *told[2];                                     /* the default the program knows of (OnDefaultDeviceChanged) */
     /* Raw AudioComBox* entries so process exit never runs COM Release() from a global destructor. */
     std::vector<std::pair<Device *, AudioComBox<IAudioEndpointVolumeCallback> *>> vol_cbs;
     std::vector<IMMNotificationClient *> dev_cbs;
@@ -512,6 +513,15 @@ void pick_defaults_locked()
         be.def[f] = def;
     }
 }
+/* be.lock held, after pick_defaults_locked: is the default to be told now? */
+bool tell_default_locked(int f)
+{
+    Device *d = be.def[f];
+    if (!be.ready) return false;
+    if (d == be.told[f]) return false;
+    be.told[f] = d;
+    return true;
+}
 
 const char *app_name()
 {
@@ -528,10 +538,9 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
 {
     unsigned ch = channels > 8 ? 8 : channels ? channels : 2;
     Device *d = nullptr;
-    bool added = false, revived = false, def_changed = false;
+    bool added = false, revived = false, tell = false;
     std::string def_id;
     pthread_mutex_lock(&be.lock);
-    Device *old_def = be.def[flow];
     for (Device *x : be.devs[flow]) if (x->name == name) d = x;
     if (!d) {
         d = new Device();
@@ -561,10 +570,14 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     __atomic_store_n(&d->mask, new_mask, __ATOMIC_RELEASE);
     /* the engine format changed (the sink now runs at another rate): apps that cache the mix format re-query */
     bool fmt_changed = !added && be.ready && (d->rate != old_rate || d->channels != old_ch || d->mask != old_mask);
-    Device *new_def = nullptr;
+    Device *new_def = nullptr, *stand_in = nullptr;
     if (added || revived) {
+        /* the first sink of the server ends the stand-in endpoint: its name would only play silence from now on */
+        if (flow == eRender && *name && be.impl && be.impl->online())
+            for (Device *x : be.devs[flow]) if (x->name.empty() && __atomic_load_n(&x->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) stand_in = x;
+        if (stand_in) __atomic_store_n(&stand_in->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
         pick_defaults_locked();
-        def_changed = be.ready && be.def[flow] != old_def;
+        tell = tell_default_locked(flow);
         if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
     }
     std::string id = d->id;
@@ -601,10 +614,12 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     }
     if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
     if (revived) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
-    if (def_changed) {
-        if (new_def) rebind_default_clients(flow, new_def);
-        post_device_event(2, def_id, 0, flow);
+    if (stand_in) {
+        wake_pinned_clients(stand_in);
+        post_device_event(1, stand_in->id, DEVICE_STATE_NOTPRESENT, flow);
     }
+    if (new_def) rebind_default_clients(flow, new_def);
+    if (tell) post_device_event(2, def_id, 0, flow);
     if (fmt_changed) post_device_event(3, id, 0, flow);
     if (changed && be.ready && !added) post_volume_event(d, GUID_NULL_);
 }
@@ -612,10 +627,9 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
 void be_device_removed(int flow, uint32_t index)
 {
     std::string id, def_id;
-    bool def_changed = false;
+    bool tell = false;
     Device *removed_dev = nullptr, *new_def = nullptr;
     pthread_mutex_lock(&be.lock);
-    Device *old_def = be.def[flow];
     for (Device *d : be.devs[flow])
         if (d->index == index && __atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) {
             __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
@@ -625,38 +639,35 @@ void be_device_removed(int flow, uint32_t index)
         }
     if (!id.empty()) {
         pick_defaults_locked();
-        def_changed = be.ready && be.def[flow] != old_def;
+        tell = tell_default_locked(flow);
         if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
     }
     pthread_mutex_unlock(&be.lock);
-    if (removed_dev) wake_pinned_clients(removed_dev);
-    if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
-    if (def_changed) {
+    if (removed_dev) {
+        wake_pinned_clients(removed_dev);
         if (new_def) rebind_default_clients(flow, new_def);
-        post_device_event(2, def_id, 0, flow);
     }
+    if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
+    if (tell) post_device_event(2, def_id, 0, flow);
 }
 
 void be_defaults(const char *sink, const char *source)
 {
     pthread_mutex_lock(&be.lock);
-    Device *old[2] = { be.def[0], be.def[1] };
     if (sink) be.default_name[eRender] = sink;
     if (source) be.default_name[eCapture] = source;
     pick_defaults_locked();
     std::string ids[2];
     Device *new_defs[2] = {};
-    bool changed[2];
+    bool tell[2];
     for (int f = 0; f < 2; f++) {
-        changed[f] = be.ready && be.def[f] != old[f];
+        tell[f] = tell_default_locked(f);
         if (be.def[f]) { ids[f] = be.def[f]->id; new_defs[f] = be.def[f]; }
     }
     pthread_mutex_unlock(&be.lock);
     for (int f = 0; f < 2; f++) {
-        if (changed[f]) {
-            if (new_defs[f]) rebind_default_clients(f, new_defs[f]);
-            post_device_event(2, ids[f], 0, f);
-        }
+        if (new_defs[f]) rebind_default_clients(f, new_defs[f]);
+        if (tell[f]) post_device_event(2, ids[f], 0, f);
     }
 }
 
@@ -682,6 +693,7 @@ struct MockAudioStats {
     uint64_t total_written = 0;
     uint32_t last_writable = 0;
     uint32_t last_low_latency = 0;
+    bool no_mic = false;      /* the microphone is gone: nothing more is recorded */
 } mock_audio;
 
 class MockAudioStream final : public tt_audio_be::Stream {
@@ -837,6 +849,7 @@ public:
     void process_quantum(uint64_t idx)
     {
         uint32_t n = quantum_;
+        if (capture_ && __atomic_load_n(&mock_audio.no_mic, __ATOMIC_ACQUIRE)) return;
         if (!capture_) {
             uint32_t fs = __atomic_load_n(&flush_seq_, __ATOMIC_ACQUIRE);
             if (fs != flush_done_) {
@@ -983,8 +996,10 @@ public:
     {
         tt_audio_be::Volume v = {};
         v.channels = 2; v.v[0] = v.v[1] = tt_audio_be::VOL_NORM;
-        be_device_update(0, "mock_sink", "Titania Mock Quantum Sink", 1, 48000, 2, 0x3, &v, 0);
-        be_defaults("mock_sink", nullptr);
+        if (!getenv("TITANIA_TEST_AUDIO_MOCK_LATE")) {   /* else the first sink comes with hook 5 */
+            be_device_update(0, "mock_sink", "Titania Mock Quantum Sink", 1, 48000, 2, 0x3, &v, 0);
+            be_defaults("mock_sink", nullptr);
+        }
         if (getenv("TITANIA_TEST_AUDIO_MOCK_MIC")) {
             be_device_update(1, "mock_source", "Titania Mock Microphone", 2, 48000, 2, 0x3, &v, 0);
             be_defaults(nullptr, "mock_source");
@@ -992,7 +1007,7 @@ public:
         return true;
     }
     tt_audio_be::Stream *open(const std::string &, int flow, bool, bool loopback, const tt_audio_be::StreamFormat &f,
-                              uint32_t period_frames, const char *, bool low_latency) override
+                              uint32_t period_frames, const char *, bool low_latency, bool) override
     {
         __atomic_store_n(&mock_audio.last_low_latency, low_latency ? 1u : 0u, __ATOMIC_RELEASE);
         uint32_t q = __atomic_load_n(&mock_audio.quantum, __ATOMIC_ACQUIRE);
@@ -1002,8 +1017,9 @@ public:
     void set_mute(const std::string &, int, bool) override {}
 };
 
-/* PipeWire, else the null endpoint: without a reachable server (or with TITANIA_AUDIO=null) the
- * program still runs, on one silent real-time render endpoint and no capture endpoints. */
+/* PipeWire, else the null endpoint: without a reachable server or a sink (or with TITANIA_AUDIO=null) the
+ * program still runs, on one silent real-time render endpoint and no capture endpoints. The backend goes on
+ * looking for the server; the first sink that comes takes the null endpoint's place (be_device_update). */
 void backend_init()
 {
     pthread_mutex_lock(&be.init_lock);
@@ -1015,22 +1031,21 @@ void backend_init()
     bool want_pw = !mode || strcmp(mode, "null");
     if (mode && *mode && want_pw) tt_log("audio: unknown TITANIA_AUDIO=%s (only \"null\"); using PipeWire\n", mode);
     tt_audio_be::Backend *b = nullptr;
+    bool ok = true;
     if (mock_env && *mock_env) {
         b = new MockAudioBackend((uint32_t)atoi(mock_env));
         b->init();
-    } else if (want_pw && !(b = tt_audio_be::make_pipewire_backend())->init()) {
+    } else if (!want_pw) {
+        ok = false;
+    } else if (!(ok = (b = tt_audio_be::make_pipewire_backend())->init())) {
         tt_log("audio: %s; using the null endpoint\n", b->fail ? b->fail : "no PipeWire server reachable");
-        delete b; b = nullptr;
-        /* devices a server reported before it stopped answering are not reachable (nothing has
-         * handed them out yet: this runs before the first enumerator exists) */
-        pthread_mutex_lock(&be.lock);
-        for (int f = 0; f < 2; f++) { be.devs[f].clear(); be.default_name[f].clear(); }
-        pthread_mutex_unlock(&be.lock);
+        if (!b->keeps_trying()) { delete b; b = nullptr; }
     }
-    be.impl = b;
-    be.ok = b != nullptr;
     pthread_mutex_lock(&be.lock);
-    if (be.devs[eRender].empty()) {
+    be.impl = b;
+    be.ok = ok;
+    pick_defaults_locked();
+    if (!be.def[eRender]) {
         Device *d = new Device();
         d->desc = "Speakers (High Definition Audio Device)";   /* a Windows-style name (bug: "Titania Null Output") */
         d->guid = endpoint_guid("render:");
@@ -1040,8 +1055,9 @@ void backend_init()
         be.devs[eRender].push_back(d);
     }
     pick_defaults_locked();
+    for (int f = 0; f < 2; f++) be.told[f] = be.def[f];
     be.ready = true;
-    TT_TRACE("audio: %s backend, %zu render, %zu capture endpoint(s); default '%s'\n", b ? b->name : "null", be.devs[eRender].size(),
+    TT_TRACE("audio: %s backend, %zu render, %zu capture endpoint(s); default '%s'\n", ok ? b->name : "null", be.devs[eRender].size(),
            be.devs[eCapture].size(), be.def[eRender] ? be.def[eRender]->desc.c_str() : "-");
     pthread_mutex_unlock(&be.lock);
     pthread_mutex_unlock(&be.init_lock);
@@ -1052,6 +1068,8 @@ void backend_init()
  * 1 removes the default render endpoint as if the server reported it gone (an unplug),
  * 2 brings that endpoint back,
  * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
+ * 5 a headset comes and is the default, 6 another sink is the default again, 7 the headset goes, 8 its rate changes,
+ * 9 two sinks more, 22 the server names the second of them the default, 20 that one goes, 19 the mock's microphone goes,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
  * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
  *   thread finishes what it has to do, then the clock goes on to the next thing due, by us at most (0: stands), and that is done too;
@@ -1116,6 +1134,19 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         be_device_update(eRender, "titania_hotplug_sink", "Titania Hotplug Headset (USB Audio)", 9001, 96000, 2, 0x3, nullptr, -1);
         return 0;
     }
+    if (what == 9) {
+        backend_init();
+        be_device_update(eRender, "titania_second_sink", "Titania Second Sink", 9002, 48000, 2, 0x3, nullptr, -1);
+        be_device_update(eRender, "titania_third_sink", "Titania Third Sink", 9003, 48000, 2, 0x3, nullptr, -1);
+        return 0;
+    }
+    if (what == 22) { be_defaults("titania_third_sink", nullptr); return 0; }
+    if (what == 19) {
+        __atomic_store_n(&mock_audio.no_mic, true, __ATOMIC_RELEASE);
+        be_device_removed(eCapture, 2);
+        return 0;
+    }
+    if (what == 20) { be_device_removed(eRender, 9003); return 0; }
     if (what != 1 && what != 2) return -1;
     backend_init();
     static Device *unplugged;   /* the endpoint hook 1 removed (be.lock); Device objects are never freed */
@@ -1305,6 +1336,7 @@ public:
             pthread_join(thread_, nullptr);
         }
         if (session_) { set_session_running(false, true); session_release(session_); session_ = nullptr; }
+        delete late_;
         tt_audio_be::Stream *st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
         delete st;
         free(ring_);
@@ -1723,7 +1755,7 @@ public:
             if (stream_ && started_) {
                 UINT64 pl = played_frames();
                 p = pl > pos_base_ ? pl - pos_base_ : 0;
-                if (ratio_ != 1.0 || seg_out_) {   /* SetSampleRate: output frames -> the application's frames */
+                if (ratio_ != 1.0 || seg_out_ || seg_in_) {   /* a server stream that came late, or SetSampleRate: output frames -> the application's frames */
                     if (p >= seg_out_) p = seg_in_ + (UINT64)((double)(p - seg_out_) * ratio_);
                     else p = (UINT64)((double)p * seg_in_ / seg_out_);
                 }
@@ -1865,7 +1897,7 @@ private:
         if (old != now) session_notify(s, [now](IAudioSessionEvents *c) { c->OnStateChanged(now); });
     }
 
-    void open_stream()
+    tt_audio_be::Stream *open_server(bool wait)
     {
         Format f = fmt_;
         if (amb_) {   /* the server gets the decoded speaker feeds */
@@ -1874,9 +1906,37 @@ private:
             amb_ch_ = f.channels; amb_mask_ = f.mask;
         }
         Device *d = device();
-        tt_audio_be::Stream *s = be.impl->open(d->name, d->flow, follow_default_, loopback_, f, period_frames_, app_name(), low_latency_);
+        return be.impl->open(d->name, d->flow, follow_default_, loopback_, f, period_frames_, app_name(), low_latency_, wait);
+    }
+    void open_stream()
+    {
+        tt_audio_be::Stream *s = open_server(true);
         __atomic_store_n(&stream_, s, __ATOMIC_RELEASE);
-        if (!s) tt_log("audio: could not open a server stream; this stream runs on the null endpoint\n");
+        if (!s) tt_log("audio: could not open a server stream; this stream runs on the null endpoint until it can\n");
+    }
+    /* A stream on the null endpoint while there is a device: the sink came after the stream, or the server took longer than
+     * Initialize waits. The server stream is opened beside the null endpoint's clock and takes over when the server has it
+     * (stream thread, lock_ held; stream_ is set nowhere else once the thread runs). */
+    void open_late()
+    {
+        if (!late_) {
+            UINT64 now;
+            Device *d = device();
+            if (!be.impl || d->name.empty() || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE ||
+                (now = now_100ns()) < late_next_) return;
+            late_next_ = now + 10000000;   /* at most one try a second */
+            if (!(late_ = open_server(false))) return;
+        }
+        if (late_->is_invalidated()) { delete late_; late_ = nullptr; return; }
+        if (!late_->ready()) return;
+        __atomic_store_n(&stream_, late_, __ATOMIC_RELEASE);
+        late_ = nullptr;
+        /* its clock starts at 0: position() goes on from here */
+        seg_in_ = consumed_;
+        seg_out_ = written_ = pos_base_ = 0;
+        if (!started_) return;
+        if (!capture_ && held_ > 0) tick(false);   /* as Start */
+        cork(false);
     }
     void cork(bool c) { if (stream_) stream_->set_active(!c); }
     int silence() const { return fmt_.fmt == tt_audio_be::FMT_U8 ? 0x80 : 0; }
@@ -2365,6 +2425,7 @@ private:
                 if (event_mode_ && event_) signal_event();
                 break;
             }
+            if (!stream_) open_late();
             if (!started_) {
                 ev_pending = false;
                 /* an event-driven stream that ran once keeps signalling its event every period while
@@ -2581,6 +2642,8 @@ private:
     UINT64 consumed_ = 0, last_pos_ = 0, written_ = 0, pos_base_ = 0, last_played_ = 0, read_pos_ = 0, captured_ = 0;
     tt_object *event_ = nullptr;
     tt_audio_be::Stream *stream_ = nullptr;
+    tt_audio_be::Stream *late_ = nullptr;   /* stream thread: opened, the server has not answered yet (open_late) */
+    UINT64 late_next_ = 0;
     std::vector<BYTE> staging2_;   /* period-thread scratch: never the buffer handed to the application */
     Session *session_ = nullptr;
 
@@ -3299,7 +3362,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
              * reported, so mute on + mute off sent back to back would leave the device muted. A report that
              * shows the change ends the wait, matching or not (a volume it rounds never matched: every call of
              * a slider drag waited the whole 250 ms); its early answer with the old state does not */
-            if (be.ok && d_->want_until && !d_->answered) {
+            if (!d_->name.empty() && d_->want_until && !d_->answered) {
                 struct timespec dl;
                 clock_gettime(CLOCK_MONOTONIC, &dl);
                 dl.tv_nsec += 250 * 1000000L;
@@ -3483,7 +3546,7 @@ public:
     HRESULT WINAPI QueryHardwareSupport(DWORD *mask) override
     {
         if (!mask) return E_POINTER;
-        *mask = be.ok && !d_->name.empty() ? 0x3 /* ENDPOINT_HARDWARE_SUPPORT_VOLUME | _MUTE: the server's device volume */ : 0;
+        *mask = !d_->name.empty() ? 0x3 /* ENDPOINT_HARDWARE_SUPPORT_VOLUME | _MUTE: the server's device volume */ : 0;
         return S_OK;
     }
     HRESULT WINAPI GetVolumeRange(float *min, float *max, float *inc) override

@@ -1,0 +1,294 @@
+/*
+ * Sound and microphone survive what happens around a running program (PLUG-6, 7, 8, 20, 21). The Windows machines that record have no
+ * sound device, so the expected values are Microsoft's documentation: "Recovering from an Invalid-Device Error", "Stream Routing",
+ * IMMNotificationClient::OnDefaultDeviceChanged, IAudioClient::Initialize.
+ *   late     a stream opened before there is a sink plays on the sink that comes; one on the stand-in endpoint by name is lost
+ *   mic      the only microphone goes: AUDCLNT_E_DEVICE_INVALIDATED and the event, at once
+ *   sink     the only sink goes: a stream on the default endpoint waits 3 s for another one, then the same
+ *   default  the default sink goes: one OnDefaultDeviceChanged, with the endpoint the server names
+ *   thread   no thread for the stream or the callbacks: E_OUTOFMEMORY
+ *   server   (test_sound_back_1440.sh) a server that starts after the program, ends and starts again
+ */
+#define COBJMACROS
+#define INITGUID
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
+
+static LONGLONG (WINAPI *hook)(int);
+static IMMDeviceEnumerator *en;
+static volatile LONG n_active, n_gone, n_default;
+static WCHAR last_active[128], last_default[128];
+
+static HRESULT WINAPI n_qi(IMMNotificationClient *self, REFIID iid, void **out) { (void)iid; *out = self; return S_OK; }
+static ULONG WINAPI n_ref(IMMNotificationClient *self) { (void)self; return 2; }
+static HRESULT WINAPI n_state(IMMNotificationClient *self, LPCWSTR id, DWORD st)
+{
+    (void)self;
+    if (st == DEVICE_STATE_ACTIVE) { lstrcpynW(last_active, id, 128); InterlockedIncrement(&n_active); }
+    else InterlockedIncrement(&n_gone);
+    return S_OK;
+}
+static HRESULT WINAPI n_added(IMMNotificationClient *self, LPCWSTR id) { return n_state(self, id, DEVICE_STATE_ACTIVE); }
+static HRESULT WINAPI n_removed(IMMNotificationClient *self, LPCWSTR id) { (void)self; (void)id; return S_OK; }
+static HRESULT WINAPI n_def(IMMNotificationClient *self, EDataFlow flow, ERole role, LPCWSTR id)
+{
+    (void)self;
+    if (flow == eRender && role == eConsole) { lstrcpynW(last_default, id ? id : L"", 128); InterlockedIncrement(&n_default); }
+    return S_OK;
+}
+static HRESULT WINAPI n_prop(IMMNotificationClient *self, LPCWSTR id, const PROPERTYKEY key) { (void)self; (void)id; (void)key; return S_OK; }
+static IMMNotificationClientVtbl n_vtbl = { n_qi, n_ref, n_ref, n_state, n_added, n_removed, n_def, n_prop };
+static IMMNotificationClient notif = { &n_vtbl };
+
+static BOOL wait_ge(volatile LONG *v, LONG want, DWORD ms)
+{
+    for (DWORD t0 = GetTickCount(); *v < want;) { if (GetTickCount() - t0 > ms) return FALSE; Sleep(5); }
+    return TRUE;
+}
+
+typedef struct { IAudioClient *ac; IAudioRenderClient *rc; IAudioCaptureClient *cc; IAudioClock *clk; HANDLE ev; UINT32 size; } Stream;
+
+/* id NULL: the default endpoint */
+static HRESULT init_stream(Stream *s, EDataFlow flow, const WCHAR *id)
+{
+    IMMDevice *d = NULL;
+    WAVEFORMATEX *mix = NULL;
+    memset(s, 0, sizeof *s);
+    HRESULT hr = id ? IMMDeviceEnumerator_GetDevice(en, id, &d) : IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, flow, eConsole, &d);
+    if (hr) return hr;
+    hr = IMMDevice_Activate(d, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&s->ac);
+    IMMDevice_Release(d);
+    if (hr) return hr;
+    IAudioClient_GetMixFormat(s->ac, &mix);
+    hr = IAudioClient_Initialize(s->ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, NULL);
+    CoTaskMemFree(mix);
+    return hr;
+}
+static BOOL open_stream(Stream *s, EDataFlow flow, const WCHAR *id)
+{
+    HRESULT hr = init_stream(s, flow, id);
+    CHECK(hr == S_OK, "stream: %#lx", hr);
+    if (hr) return FALSE;
+    s->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    IAudioClient_SetEventHandle(s->ac, s->ev);
+    IAudioClient_GetBufferSize(s->ac, &s->size);
+    if (flow == eRender) IAudioClient_GetService(s->ac, &IID_IAudioRenderClient, (void **)&s->rc);
+    else IAudioClient_GetService(s->ac, &IID_IAudioCaptureClient, (void **)&s->cc);
+    IAudioClient_GetService(s->ac, &IID_IAudioClock, (void **)&s->clk);
+    hr = IAudioClient_Start(s->ac);
+    CHECK(hr == S_OK, "Start: %#lx", hr);
+    return TRUE;
+}
+static void close_stream(Stream *s)
+{
+    if (s->rc) IAudioRenderClient_Release(s->rc);
+    if (s->cc) IAudioCaptureClient_Release(s->cc);
+    if (s->clk) IAudioClock_Release(s->clk);
+    if (s->ac) IAudioClient_Release(s->ac);
+    if (s->ev) CloseHandle(s->ev);
+}
+static UINT64 position(Stream *s) { UINT64 p = 0; IAudioClock_GetPosition(s->clk, &p, NULL); return p; }
+
+/* what a game's sound thread does, for ms or until *stop reaches want; the position never goes back; the first error */
+static HRESULT play(Stream *s, DWORD ms, volatile LONG *stop, LONG want)
+{
+    UINT64 last = position(s);
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < ms && (!stop || *stop < want);) {
+        DWORD w = WaitForSingleObject(s->ev, 1000);
+        CHECK(w == WAIT_OBJECT_0, "the stream's event does not come");
+        UINT32 pad = 0;
+        BYTE *p = NULL;
+        HRESULT hr = IAudioClient_GetCurrentPadding(s->ac, &pad);
+        if (!hr && pad < s->size) {
+            hr = IAudioRenderClient_GetBuffer(s->rc, s->size - pad, &p);
+            if (!hr) hr = IAudioRenderClient_ReleaseBuffer(s->rc, s->size - pad, AUDCLNT_BUFFERFLAGS_SILENT);
+        }
+        if (hr || w) return hr ? hr : E_FAIL;
+        UINT64 now = position(s);
+        CHECK(now >= last, "the position goes back");
+        last = now;
+    }
+    return S_OK;
+}
+static UINT active_sinks(void)
+{
+    IMMDeviceCollection *c = NULL;
+    UINT n = 0;
+    IMMDeviceEnumerator_EnumAudioEndpoints(en, eRender, DEVICE_STATE_ACTIVE, &c);
+    if (c) { IMMDeviceCollection_GetCount(c, &n); IMMDeviceCollection_Release(c); }
+    return n;
+}
+static void listen_all(void) { CHECK(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &notif) == S_OK, "Register"); }
+
+static void test_late(void)
+{
+    Stream s, named;
+    IMMDevice *d = NULL;
+    LPWSTR id = NULL;
+    UINT32 pad;
+    listen_all();
+    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d) == S_OK, "no stand-in endpoint");
+    if (!d) return;
+    IMMDevice_GetId(d, &id);
+    IMMDevice_Release(d);
+    if (!open_stream(&s, eRender, NULL) || !open_stream(&named, eRender, id)) return;
+    CHECK(play(&s, 60, NULL, 0) == S_OK, "without a sink");
+    CHECK(hook(14) == 0, "there is no server stream yet");
+    UINT64 before = position(&s);
+    CHECK(before > 0, "the position stands without a sink");
+    CHECK(hook(5) == 0, "the sink comes");
+    CHECK(play(&s, 150, NULL, 0) == S_OK, "with the sink");
+    CHECK(hook(14) > 0, "nothing reaches the sink that came later");
+    CHECK(position(&s) > before, "the position stands with the sink");
+    CHECK(wait_ge(&n_default, 1, 1000) && !wcscmp(last_default, last_active), "default event: %ls", last_default);
+    CHECK(active_sinks() == 1, "%u active sinks", active_sinks());
+    CHECK(wait_ge(&n_gone, 1, 1000), "no event for the stand-in endpoint");
+    CHECK(IAudioClient_GetCurrentPadding(named.ac, &pad) == AUDCLNT_E_DEVICE_INVALIDATED, "stream on the stand-in endpoint by name");
+    close_stream(&named);
+    close_stream(&s);
+    CoTaskMemFree(id);
+}
+
+static void test_mic(void)
+{
+    Stream s;
+    UINT32 n = 0, fr;
+    BYTE *p;
+    DWORD fl;
+    HRESULT hr;
+    if (!open_stream(&s, eCapture, NULL)) return;
+    CHECK(WaitForSingleObject(s.ev, 1000) == WAIT_OBJECT_0, "nothing is recorded");
+    CHECK(hook(19) == 0, "the microphone goes");
+    /* a voice thread: waits for the event, then reads all there is */
+    DWORD t0 = GetTickCount();
+    do {
+        CHECK(WaitForSingleObject(s.ev, 250) == WAIT_OBJECT_0, "the voice thread hangs");
+        while (!(hr = IAudioCaptureClient_GetNextPacketSize(s.cc, &n)) && n) {
+            if (IAudioCaptureClient_GetBuffer(s.cc, &p, &fr, &fl, NULL, NULL)) break;
+            IAudioCaptureClient_ReleaseBuffer(s.cc, fr);
+        }
+    } while (!hr && GetTickCount() - t0 < 500);
+    CHECK(hr == AUDCLNT_E_DEVICE_INVALIDATED, "GetNextPacketSize: %#lx", hr);
+    CHECK(IAudioClient_Stop(s.ac) == AUDCLNT_E_DEVICE_INVALIDATED, "Stop");
+    close_stream(&s);
+    CHECK(init_stream(&s, eCapture, NULL) == E_NOTFOUND, "a default microphone that is not there");
+}
+
+static void test_sink(void)
+{
+    Stream s;
+    HRESULT hr;
+    listen_all();
+    if (!open_stream(&s, eRender, NULL)) return;
+    CHECK(play(&s, 50, NULL, 0) == S_OK, "with the sink");
+    CHECK(hook(1) == 0, "the sink goes");
+    CHECK(play(&s, 300, NULL, 0) == S_OK, "a headset that changes its profile");
+    CHECK(wait_ge(&n_default, 1, 100) && !last_default[0], "default event: %ls", last_default);
+    CHECK(hook(2) == 0, "the sink is back");
+    CHECK(play(&s, 100, NULL, 0) == S_OK, "with the sink again");
+    CHECK(hook(1) == 0, "the sink goes for good");
+    DWORD t0 = GetTickCount();
+    hr = play(&s, 3600, NULL, 0);
+    t0 = GetTickCount() - t0;
+    CHECK(hr == AUDCLNT_E_DEVICE_INVALIDATED, "without a sink: %#lx", hr);
+    CHECK(t0 >= 2900 && t0 < 3500, "after %lu ms", t0);
+    close_stream(&s);
+}
+
+static void test_default(void)
+{
+    CHECK(hook(5) == 0 && hook(9) == 0, "three sinks more, the first is the default");
+    listen_all();
+    CHECK(hook(7) == 0, "the default sink goes");
+    Sleep(50);   /* the server's session manager takes its time */
+    CHECK(hook(22) == 0, "the server names the third");
+    CHECK(wait_ge(&n_default, 1, 1000), "no default event");
+    Sleep(250);
+    IMMDevice *d = NULL;
+    LPWSTR id = NULL;
+    IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d);
+    if (d) { IMMDevice_GetId(d, &id); IMMDevice_Release(d); }
+    CHECK(n_default == 1, "%ld defaults are told, one is right", n_default);
+    CHECK(id && !wcscmp(last_default, id), "default event: %ls", last_default);
+    CoTaskMemFree(id);
+    /* a server that names none: the first of those left, a little later */
+    CHECK(hook(20) == 0, "the third goes");
+    CHECK(wait_ge(&n_default, 2, 1000), "no default event without the server's answer");
+    IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d);
+    id = NULL;
+    if (d) { IMMDevice_GetId(d, &id); IMMDevice_Release(d); }
+    CHECK(n_default == 2 && id && !wcscmp(last_default, id), "default event %ld: %ls", n_default, last_default);
+    CoTaskMemFree(id);
+}
+
+static void test_thread(void)
+{
+    Stream s;
+    CHECK(hook(21) == 0, "no thread");
+    HRESULT hr = IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &notif);
+    CHECK(hr == E_OUTOFMEMORY, "Register: %#lx", hr);
+    listen_all();
+    CHECK(hook(21) == 0, "no thread");
+    hr = init_stream(&s, eRender, NULL);
+    CHECK(hr == E_OUTOFMEMORY, "Initialize: %#lx", hr);
+    UINT32 n = 0;
+    if (s.ac) CHECK(IAudioClient_GetBufferSize(s.ac, &n) == AUDCLNT_E_NOT_INITIALIZED, "GetBufferSize of a stream that failed");
+    close_stream(&s);
+    if (!open_stream(&s, eRender, NULL)) return;
+    CHECK(play(&s, 50, NULL, 0) == S_OK, "the next stream");
+    close_stream(&s);
+}
+
+static void touch(const char *name) { FILE *f = fopen(name, "w"); if (f) fclose(f); }
+static BOOL there(const char *name, DWORD ms)
+{
+    for (DWORD t0 = GetTickCount(); GetFileAttributesA(name) == INVALID_FILE_ATTRIBUTES; Sleep(10)) if (GetTickCount() - t0 > ms) return FALSE;
+    return TRUE;
+}
+static void test_server(void)
+{
+    Stream s;
+    HRESULT hr;
+    listen_all();
+    if (!open_stream(&s, eRender, NULL)) return;
+    CHECK(play(&s, 50, NULL, 0) == S_OK, "without a server");
+    touch("sound-back-ready");   /* the server starts; from here on nothing below asks the sound system for a device */
+    hr = play(&s, 6000, &n_default, 1);
+    CHECK(hr == S_OK && n_default >= 1 && n_active >= 1, "the server is not found: %#lx, %ld defaults", hr, n_default);
+    CHECK(play(&s, 100, NULL, 0) == S_OK, "on the server");
+    touch("sound-back-found");   /* the script looks for the stream in the server, then ends the server */
+    LONG act = n_active;
+    hr = play(&s, 6000, NULL, 0);
+    CHECK(hr == AUDCLNT_E_DEVICE_INVALIDATED, "the server ended: %#lx", hr);
+    CHECK(there("sound-back-again", 5000), "the script");
+    CHECK(wait_ge(&n_active, act + 1, 3000), "the server is back, nobody says so");
+    /* the first was its start, the second NULL: none is left */
+    CHECK(wait_ge(&n_default, 3, 1000) && last_default[0] && !wcscmp(last_default, last_active), "default event: %ls", last_default);
+    close_stream(&s);
+    if (!open_stream(&s, eRender, NULL)) return;
+    CHECK(play(&s, 100, NULL, 0) == S_OK, "on the server again");
+    close_stream(&s);
+}
+
+int main(int argc, char **argv)
+{
+    static const struct { const char *name; void (*f)(void); } t[] = { { "late", test_late }, { "mic", test_mic }, { "sink", test_sink },
+        { "default", test_default }, { "thread", test_thread }, { "server", test_server } };
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) { printf("FAIL: no enumerator\n"); return 1; }
+    hook = (void *)GetProcAddress(LoadLibraryA("mmdevapi.dll"), "TitaniaAudioTest");
+    if (!hook || hook(13) == -3) { printf("FAIL: needs TITANIA_TEST_HOOKS=1\n"); return 1; }
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (argc > 1 && !strcmp(argv[1], t[i].name)) {
+        t[i].f();
+        if (!fails) printf("SOUND BACK %s OK\n", argv[1]);
+        return fails != 0;
+    }
+    printf("FAIL: which case?\n");
+    return 1;
+}

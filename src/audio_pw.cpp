@@ -66,15 +66,16 @@ pw_context *context;
 pw_core *core;
 pw_registry *registry;
 spa_hook registry_listener, core_listener;
-int sync_seq;
-bool sync_done;
+int sync_seq, syncs_left;
 
 enum CoreState { CORE_CONNECTED = 0, CORE_CONNECTING = 1, CORE_DEAD = 2 };
 int core_state = CORE_DEAD;
 uint32_t core_gen = 0;
-uint64_t last_reconnect_ns = 0;
+bool had_server;                   /* a connection worked once */
+uint64_t last_reconnect_ns = 0;    /* the last try by a program's call that failed */
 constexpr uint64_t RECONNECT_BACKOFF_NS = 1500000000ULL;   /* 1.5 s bounded backoff between failed reconnects */
-pthread_mutex_t reconnect_lock = PTHREAD_MUTEX_INITIALIZER;
+uint64_t connect_started_ns;       /* guarded by LoopLock */
+spa_source *retry_timer;           /* guarded by LoopLock; armed only while there is no server */
 
 class PwStream;
 std::vector<PwStream *> active_streams;   /* guarded by LoopLock */
@@ -406,35 +407,57 @@ void registry_global_remove(void *, uint32_t id)
 }
 const pw_registry_events registry_events = { PW_VERSION_REGISTRY_EVENTS, registry_global, registry_global_remove };
 
+/* devices, defaults and settings of the server are gone (outside their own callbacks). The devices first: while the metadata
+ * is there a default picked among those that go next is not told to the program (be_device_removed) */
+void drop_globals_locked()
+{
+    std::vector<Node *> dead_nodes;
+    dead_nodes.swap(nodes);
+    for (Node *n : dead_nodes) {
+        if (n->proxy) spa_hook_remove(&n->listener);
+        be_device_removed(n->flow, n->id);
+        delete n;
+    }
+    if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; metadata_id = SPA_ID_INVALID; }
+    if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; settings_id = SPA_ID_INVALID; }
+    reset_clock_settings();
+}
+void on_retry(void *, uint64_t);
+/* once a second while there is no server, nothing otherwise */
+void set_retry_locked(bool on)
+{
+    pw_loop *l = pw.p_pw_thread_loop_get_loop(loop);
+    if (!retry_timer && (!on || !(retry_timer = pw_loop_add_timer(l, on_retry, nullptr)))) return;
+    timespec t = { on ? 1 : 0, 0 };
+    pw_loop_update_timer(l, retry_timer, &t, &t, false);
+}
 void core_done(void *, uint32_t id, int seq)
 {
-    if (id == PW_ID_CORE && seq == sync_seq) { sync_done = true; pw.p_pw_thread_loop_signal(loop, false); }
+    if (id != PW_ID_CORE || seq != sync_seq || __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_CONNECTING) return;
+    /* the first answer comes after the globals, the second after the bound nodes' Props and the metadata */
+    if (--syncs_left) { sync_seq = pw_core_sync(core, PW_ID_CORE, 0); return; }
+    __atomic_store_n(&core_state, CORE_CONNECTED, __ATOMIC_RELEASE);
+    __atomic_store_n(&last_reconnect_ns, 0, __ATOMIC_RELEASE);
+    if (had_server || retry_timer) tt_log("audio: %sconnected to PipeWire\n", had_server ? "re" : "");
+    __atomic_store_n(&had_server, true, __ATOMIC_RELEASE);
+    pw.p_pw_thread_loop_signal(loop, false);
 }
 void core_error(void *, uint32_t id, int, int res, const char *msg)
 {
     if (id != PW_ID_CORE) return;
-    tt_log("audio: PipeWire error %d: %s\n", res, msg ? msg : "");
-    sync_done = true;
-    if (is_fatal_core_error(res) && __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_DEAD) {
+    int st = __atomic_load_n(&core_state, __ATOMIC_ACQUIRE);
+    if (!retry_timer || st == CORE_CONNECTED) tt_log("audio: PipeWire error %d: %s\n", res, msg ? msg : "");   /* (not at every new try) */
+    if (is_fatal_core_error(res) && st != CORE_DEAD) {
         __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
         __atomic_add_fetch(&core_gen, 1, __ATOMIC_RELEASE);
         /* Mark every active stream invalidated and wake its WASAPI pump thread.
          * Never destroy pw_stream or mutate its listener_list here: with PW_STREAM_FLAG_RT_PROCESS
          * PipeWire's RT thread may still be draining; ~PwStream() runs pw_stream_destroy() under LoopLock. */
         for (PwStream *s : active_streams) invalidate_stream(s);
-        /* Detach metadata/settings/node listeners and report all nodes gone so IMMNotificationClient
-         * sees DEVICE_STATE_NOTPRESENT promptly. Actual pw_core_disconnect(core) runs outside
-         * core_error dispatch under LoopLock on the next cleanup/reconnect. */
-        if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; metadata_id = SPA_ID_INVALID; }
-        if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; settings_id = SPA_ID_INVALID; }
-        std::vector<Node *> dead_nodes;
-        dead_nodes.swap(nodes);
-        for (Node *n : dead_nodes) {
-            if (n->proxy) spa_hook_remove(&n->listener);
-            be_device_removed(n->flow, n->id);
-            delete n;
-        }
-        reset_clock_settings();
+        /* Report all nodes gone so IMMNotificationClient sees DEVICE_STATE_NOTPRESENT promptly. Actual pw_core_disconnect(core)
+         * runs outside core_error dispatch under LoopLock on the next cleanup/reconnect: the program's next call, or on_retry. */
+        drop_globals_locked();
+        set_retry_locked(true);
     }
     pw.p_pw_thread_loop_signal(loop, false);
 }
@@ -449,29 +472,11 @@ timespec deadline(int sec)
     pw.p_pw_thread_loop_get_time(loop, &t, (int64_t)sec * SPA_NSEC_PER_SEC);
     return t;
 }
-/* a round trip to the server (loop locked); false: no answer before the deadline or core died */
-bool roundtrip(const timespec &until)
-{
-    if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_DEAD) return false;
-    sync_done = false;
-    sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
-    while (!sync_done) if (pw_loop_timed_wait(&until) != 0) return false;
-    return __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_DEAD;
-}
 /* Tear down the current pw_core / registry / metadata / settings / nodes while keeping loop and
  * context alive (LoopLock held, called outside core_error dispatch). */
 void cleanup_dead_core_locked()
 {
-    if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; metadata_id = SPA_ID_INVALID; }
-    if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; settings_id = SPA_ID_INVALID; }
-    std::vector<Node *> dead_nodes;
-    dead_nodes.swap(nodes);
-    for (Node *n : dead_nodes) {
-        if (n->proxy) spa_hook_remove(&n->listener);
-        be_device_removed(n->flow, n->id);
-        delete n;
-    }
-    reset_clock_settings();
+    drop_globals_locked();
     if (core) {
         std::vector<PwStream *> dead_streams;
         dead_streams.swap(active_streams);
@@ -483,52 +488,61 @@ void cleanup_dead_core_locked()
         registry = nullptr;
     }
 }
-/* Connect a fresh pw_core on the existing context and enumerate globals/Props (LoopLock held). */
-bool connect_core_locked(const char **out_fail)
+/* Start a connection on the existing context (LoopLock held, core_state DEAD); core_done() ends it. False: no server, at once. */
+bool start_connect_locked()
 {
+    cleanup_dead_core_locked();
     __atomic_store_n(&core_state, CORE_CONNECTING, __ATOMIC_RELEASE);
+    connect_started_ns = mono_ns();
     core_listener = {};
     registry_listener = {};
     core = pw.p_pw_context_connect(context, nullptr, 0);   /* nullptr: no server (fails at once) */
-    if (!core) {
-        __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
-        if (out_fail) *out_fail = nullptr;
-        return false;
+    if (core) {
+        pw_core_add_listener(core, &core_listener, &core_events, nullptr);
+        registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+        if (registry) {
+            pw_registry_add_listener(registry, &registry_listener, &registry_events, nullptr);
+            syncs_left = 2;
+            sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
+            return true;
+        }
     }
-    pw_core_add_listener(core, &core_listener, &core_events, nullptr);
-    registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
-    if (registry) pw_registry_add_listener(registry, &registry_listener, &registry_events, nullptr);
-    /* 2 s for both: a server that accepts but never answers must not stall the app's first
-     * MMDevAPI call (bug: 4 s, then success with no devices and no log line) */
-    timespec until = deadline(2);
-    bool ok = registry && roundtrip(until)   /* the globals */
-              && roundtrip(until);           /* the bound nodes' Props and the metadata */
-    if (!ok) {
-        if (out_fail) *out_fail = "the PipeWire server does not answer";
-        __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
-        cleanup_dead_core_locked();
-        return false;
-    }
-    __atomic_store_n(&core_state, CORE_CONNECTED, __ATOMIC_RELEASE);
-    return true;
+    __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
+    cleanup_dead_core_locked();
+    return false;
 }
-/* after a failed init (loop unlocked): the thread, the connection, the context and the library go
- * (the loop thread is stopped first, so nothing runs the callbacks while this frees) */
+/* the retry timer (loop thread): a program that waits for IMMNotificationClient asks for nothing meanwhile. A server that
+ * accepts and does not answer yet keeps its connection, however long it takes. */
+void on_retry(void *, uint64_t)
+{
+    if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_DEAD) start_connect_locked();
+    if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_DEAD) set_retry_locked(false);
+}
+/* for a program's call (LoopLock held): 2 s in all from the start of the connection, also when it is not ours: a server that
+ * accepts but never answers must not stall every MMDevAPI call (bug: 4 s, then success with no devices and no log line) */
+bool connect_locked()
+{
+    if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_DEAD) {
+        uint64_t last = __atomic_load_n(&last_reconnect_ns, __ATOMIC_ACQUIRE);
+        if (last && mono_ns() - last < RECONNECT_BACKOFF_NS) return false;
+        start_connect_locked();
+    }
+    int64_t left = (int64_t)(connect_started_ns + 2 * SPA_NSEC_PER_SEC - mono_ns());
+    timespec until = {};
+    pw.p_pw_thread_loop_get_time(loop, &until, left > 0 ? left : 0);
+    while (left > 0 && __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTING)
+        if (pw_loop_timed_wait(&until) != 0) break;
+    int st = __atomic_load_n(&core_state, __ATOMIC_ACQUIRE);
+    if (st == CORE_DEAD) {
+        __atomic_store_n(&last_reconnect_ns, mono_ns(), __ATOMIC_RELEASE);
+        set_retry_locked(true);
+    }
+    return st == CORE_CONNECTED;
+}
+/* init failed before there was a connection (loop unlocked): the thread, the context and the library go */
 void teardown()
 {
     if (loop) pw.p_pw_thread_loop_stop(loop);
-    for (Node *n : nodes) { if (n->proxy) spa_hook_remove(&n->listener); delete n; }
-    nodes.clear();
-    if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; metadata_id = SPA_ID_INVALID; }
-    if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; settings_id = SPA_ID_INVALID; }
-    if (core) {
-        if (registry) spa_hook_remove(&registry_listener);
-        spa_hook_remove(&core_listener);
-        pw.p_pw_core_disconnect(core);   /* destroys the registry and the bound proxies */
-    }
-    core = nullptr; registry = nullptr;
-    reset_clock_settings();
-    __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
     if (context) pw.p_pw_context_destroy(context);
     context = nullptr;
     if (loop) pw.p_pw_thread_loop_destroy(loop);
@@ -642,6 +656,11 @@ public:
             notify_waiter(false);
     }
     bool is_invalidated() const override { return __atomic_load_n(&invalidated_, __ATOMIC_ACQUIRE); }
+    bool ready() const override
+    {
+        pw_stream_state st = __atomic_load_n(&state_, __ATOMIC_ACQUIRE);
+        return st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING;
+    }
     uint32_t wake_seq() const override { return __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE); }
     void wake() override { notify_waiter(false); }
     uint64_t rt_frames() const override { return __atomic_load_n(&rt_frames_, __ATOMIC_ACQUIRE); }
@@ -954,7 +973,7 @@ void on_process(void *data) { ((PwStream *)data)->process(); }
 void on_state(void *data, pw_stream_state, pw_stream_state state, const char *err)
 {
     PwStream *s = (PwStream *)data;
-    s->state_ = state;
+    __atomic_store_n(&s->state_, state, __ATOMIC_RELEASE);
     if (state == PW_STREAM_STATE_PAUSED || state == PW_STREAM_STATE_STREAMING) {
         s->connected_ = true;
     } else if (state == PW_STREAM_STATE_ERROR) {
@@ -986,12 +1005,12 @@ public:
         loop = pw.p_pw_thread_loop_new("titania-pw", nullptr);
         context = loop ? pw.p_pw_context_new(pw.p_pw_thread_loop_get_loop(loop), nullptr, 0) : nullptr;
         if (!context || pw.p_pw_thread_loop_start(loop) < 0) { fail = "cannot start a PipeWire client loop"; teardown(); return false; }
-        pw_loop_lock();
-        bool ok = connect_core_locked(&fail);
-        pw_loop_unlock();
-        if (!ok) teardown();
-        return ok;
+        LoopLock l;
+        if (connect_locked()) return true;
+        if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTING) fail = "the PipeWire server does not answer";
+        return false;
     }
+    bool keeps_trying() const override { return loop; }
     bool ensure_connected() override
     {
         int st = __atomic_load_n(&core_state, __ATOMIC_ACQUIRE);
@@ -1000,27 +1019,11 @@ public:
             uint64_t last = __atomic_load_n(&last_reconnect_ns, __ATOMIC_ACQUIRE);
             if (last && mono_ns() - last < RECONNECT_BACKOFF_NS) return false;
         }
-        pthread_mutex_lock(&reconnect_lock);
-        st = __atomic_load_n(&core_state, __ATOMIC_ACQUIRE);
-        if (st == CORE_CONNECTED) { pthread_mutex_unlock(&reconnect_lock); return true; }
-        uint64_t last = __atomic_load_n(&last_reconnect_ns, __ATOMIC_ACQUIRE);
-        if (last && mono_ns() - last < RECONNECT_BACKOFF_NS) { pthread_mutex_unlock(&reconnect_lock); return false; }
-        bool ok = false;
-        if (loop && context) {
-            LoopLock l;
-            cleanup_dead_core_locked();
-            ok = connect_core_locked(nullptr);
-        }
-        if (ok) {
-            __atomic_store_n(&last_reconnect_ns, 0, __ATOMIC_RELEASE);
-            tt_log("audio: reconnected to PipeWire\n");
-        } else {
-            __atomic_store_n(&last_reconnect_ns, mono_ns(), __ATOMIC_RELEASE);
-        }
-        pthread_mutex_unlock(&reconnect_lock);
-        return ok;
+        LoopLock l;
+        return connect_locked();
     }
-    bool is_disconnected() const override { return __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_CONNECTED; }
+    bool is_disconnected() const override { return !online() && __atomic_load_n(&had_server, __ATOMIC_ACQUIRE); }
+    bool online() const override { return __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_DEAD; }
     uint32_t generation() const override { return __atomic_load_n(&core_gen, __ATOMIC_ACQUIRE); }
     bool simulate_disconnect() override
     {
@@ -1031,9 +1034,9 @@ public:
         return true;
     }
     Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f, uint32_t period,
-                 const char *app, bool low_latency) override
+                 const char *app, bool low_latency, bool wait) override
     {
-        if (!ensure_connected()) return nullptr;
+        if (wait && !ensure_connected()) return nullptr;
         bool capture = loopback || flow == 1;
         BYTE buf[1024];
         spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
@@ -1087,10 +1090,9 @@ public:
                                        (pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS |
                                                          PW_STREAM_FLAG_INACTIVE), params, 1);
         timespec until = deadline(2);   /* in all: other streams' state changes wake this wait too */
-        while (r >= 0 && !s->is_invalidated() && s->state_ != PW_STREAM_STATE_PAUSED &&
-               s->state_ != PW_STREAM_STATE_STREAMING && s->state_ != PW_STREAM_STATE_ERROR)
+        while (wait && r >= 0 && !s->is_invalidated() && !s->ready())
             if (pw_loop_timed_wait(&until) != 0) break;
-        if (r < 0 || s->is_invalidated() || (s->state_ != PW_STREAM_STATE_PAUSED && s->state_ != PW_STREAM_STATE_STREAMING)) {
+        if (r < 0 || s->is_invalidated() || (wait && !s->ready())) {
             pw_loop_unlock();
             delete s;
             pw_loop_lock();

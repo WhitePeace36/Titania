@@ -10407,3 +10407,8 @@ src/crt_locale.cpp             ^test_crt_answers_1440\b
 src/crt_x87.h                  ^test_crt_answers_1440\b
 src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
+src/audio.cpp                  ^test_sound_back_1440\b
+src/audio_be.h                 ^test_sound_back_1440\b
+src/audio_pw.cpp               ^test_sound_back_1440 server\b
+tests/test_sound_back_1440.c   ^test_sound_back_1440\b
+tests/test_sound_back_1440.sh  ^test_sound_back_1440 server\b

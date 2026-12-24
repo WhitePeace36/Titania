@@ -45,6 +45,7 @@ struct Stream {
     virtual uint32_t queued_frames() const { return 0; }        /* render: frames currently queued in server ring */
     virtual uint32_t underrun_seq() const { return 0; }         /* bumped by RT callback when render underruns */
     virtual bool is_invalidated() const { return false; }       /* true after server disconnect or fatal stream error */
+    virtual bool ready() const { return true; }                 /* false: opened without waiting, the server has not answered yet */
     virtual uint32_t wake_seq() const { return 0; }             /* sequence snapshot taken before releasing AudioClient lock */
     /* Wait until a server RT callback fires (returns 1), abs_mono expires (returns 0),
      * or wake()/invalidation interrupts the wait (returns -1). */
@@ -60,12 +61,15 @@ struct Backend {
     const char *fail = nullptr;   /* why init failed (for the one log line), nullptr: no server reachable */
     virtual ~Backend() {}
     virtual bool init() = 0;   /* connect and report the devices through the hooks; false: no server */
+    virtual bool keeps_trying() const { return false; }         /* after a failed init: it looks for the server by itself */
     virtual bool ensure_connected() { return true; }            /* lazy bounded reconnect after server restart */
-    virtual bool is_disconnected() const { return false; }      /* true while the server connection is dead */
+    virtual bool is_disconnected() const { return false; }      /* true while a connection that worked is dead */
+    virtual bool online() const { return true; }                /* the devices reported now are the server's */
     virtual uint32_t generation() const { return 0; }           /* bumped on each fatal disconnect */
     virtual bool simulate_disconnect() { return false; }        /* TITANIA_TEST_HOOKS=1 only: inject fatal core_error */
+    /* wait: until the server has the stream (2 s at most), connecting first; else at once, see Stream::ready() */
     virtual Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f,
-                         uint32_t period_frames, const char *app, bool low_latency) = 0;
+                         uint32_t period_frames, const char *app, bool low_latency, bool wait) = 0;
     virtual void set_volume(const std::string &device, int flow, const Volume &v) = 0;
     virtual void set_mute(const std::string &device, int flow, bool mute) = 0;
 };
