@@ -19,6 +19,8 @@
 #include <string>
 #include <type_traits>
 
+extern "C" int tt_crt_with_stream(void *fp, int (*fn)(void *), void *arg);   /* msvcrt_io.cpp */
+
 namespace {
 
 constexpr int EOF_ = -1, EILSEQ_ = 42;
@@ -34,7 +36,7 @@ struct args_cursor {
     unsigned size() { ULONG_PTR v; memcpy(&v, p, sizeof v); p += sizeof(void *); return (unsigned)v; }
 };
 
-/* input sources: a counted string, or a CRT stream (fgetc/ungetc) */
+/* input sources: a counted string, or a CRT stream (fgetc/ungetc; scan_stream has its lock) */
 template <class C> struct str_src {
     const C *s; size_t n, pos = 0;
     /* the end stays the end (bug: after the terminator had been read once, the next read went past it) */
@@ -43,13 +45,13 @@ template <class C> struct str_src {
 };
 struct file_src {
     void *f; size_t pos = 0;
-    int get() { static int (CDECL *g)(void *) = crt<int (CDECL *)(void *)>("fgetc"); int c = g(f); pos++; return c; }
-    void unget(int c) { static int (CDECL *u)(int, void *) = crt<int (CDECL *)(int, void *)>("ungetc"); pos--; if (c != EOF_) u(c, f); }
+    int get() { static int (CDECL *g)(void *) = crt<int (CDECL *)(void *)>("_fgetc_nolock"); int c = g(f); pos++; return c; }
+    void unget(int c) { static int (CDECL *u)(int, void *) = crt<int (CDECL *)(int, void *)>("_ungetc_nolock"); pos--; if (c != EOF_) u(c, f); }
 };
 struct wfile_src {
     void *f; size_t pos = 0;
-    int get() { static unsigned short (CDECL *g)(void *) = crt<unsigned short (CDECL *)(void *)>("fgetwc"); unsigned short c = g(f); pos++; return c == 0xFFFF ? EOF_ : c; }
-    void unget(int c) { static unsigned short (CDECL *u)(unsigned short, void *) = crt<unsigned short (CDECL *)(unsigned short, void *)>("ungetwc"); pos--; if (c != EOF_) u((unsigned short)c, f); }
+    int get() { static unsigned short (CDECL *g)(void *) = crt<unsigned short (CDECL *)(void *)>("_fgetwc_nolock"); unsigned short c = g(f); pos++; return c == 0xFFFF ? EOF_ : c; }
+    void unget(int c) { static unsigned short (CDECL *u)(unsigned short, void *) = crt<unsigned short (CDECL *)(unsigned short, void *)>("_ungetwc_nolock"); pos--; if (c != EOF_) u((unsigned short)c, f); }
 };
 struct con_src {
     size_t pos = 0;
@@ -344,6 +346,13 @@ template <class C> int scan_string(const C *s, size_t n, const C *fmt, const voi
     args_cursor ap{ (const uint8_t *)va };
     return scan(in, fmt, ap, wide_fn, opt, loc);
 }
+/* one lock for the whole scan, as the UCRT (bug: one for each character, so two threads got each other's digits) */
+template <class Src, class C> int scan_stream(void *f, const C *fmt, const void *va, bool wide_fn, uint64_t opt, void *loc)
+{
+    if (!f || !fmt) { errno = EINVAL; return EOF_; }
+    auto run = [&]() { Src in{ f }; args_cursor ap{ (const uint8_t *)va }; return scan(in, fmt, ap, wide_fn, opt, loc); };
+    return tt_crt_with_stream(f, [](void *r) { return (*(decltype(run) *)r)(); }, &run);
+}
 
 } // namespace
 
@@ -353,9 +362,9 @@ static CDECL int tt___stdio_common_vsscanf(uint64_t opt, const char *s, size_t n
 static CDECL int tt___stdio_common_vswscanf(uint64_t opt, const WCHAR *s, size_t n, const WCHAR *fmt, void *loc, const void *va)
 { return scan_string(s, n, fmt, va, true, opt, loc); }
 static CDECL int tt___stdio_common_vfscanf(uint64_t opt, void *f, const char *fmt, void *loc, const void *va)
-{ if (!f || !fmt) { errno = EINVAL; return EOF_; } file_src in{ f }; args_cursor ap{ (const uint8_t *)va }; return scan(in, fmt, ap, false, opt, loc); }
+{ return scan_stream<file_src>(f, fmt, va, false, opt, loc); }
 static CDECL int tt___stdio_common_vfwscanf(uint64_t opt, void *f, const WCHAR *fmt, void *loc, const void *va)
-{ if (!f || !fmt) { errno = EINVAL; return EOF_; } wfile_src in{ f }; args_cursor ap{ (const uint8_t *)va }; return scan(in, fmt, ap, true, opt | SCANF_LEGACY_WIDE, loc); }
+{ return scan_stream<wfile_src>(f, fmt, va, true, opt | SCANF_LEGACY_WIDE, loc); }
 
 /* ---- msvcrt entry points (legacy wide specifiers) ---- */
 #define VARIADIC(name, C, wide, opt, srcparams, call) \

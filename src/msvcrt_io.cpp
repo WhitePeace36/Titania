@@ -1893,6 +1893,9 @@ static CDECL int tt__putw(int v, void *fp)
     return EOF_;
 }
 
+/* fn(arg) with the stream's lock (msvcrt_scanf.cpp) */
+extern "C" int tt_crt_with_stream(void *fp, int (*fn)(void *), void *arg) { FLock l(fp); return fn(arg); }
+
 /* printf's output (msvcrt_printf.cpp): narrow bytes, or wide characters converted as fputwc does */
 extern "C" int tt_crt_write_file(void *fp, const char *s, size_t n)
 {
