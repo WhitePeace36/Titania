@@ -10770,3 +10770,8 @@ src/pipe.cpp                   ^test_uring_1440\b
 src/file.cpp                   ^test_uring_1440\b
 src/dirwatch.cpp               ^test_uring_1440\b
 tests/test_uring_1440.c        ^test_uring_1440\b
+# test_sound_clock_1440: position, events and packet times of WASAPI streams
+src/audio.cpp                  ^test_sound_clock_1440\b
+src/audio_be.h                 ^test_sound_clock_1440\b
+src/audio_pw.cpp               ^test_sound_clock_1440\b
+tests/test_sound_clock_1440.c  ^test_sound_clock_1440\b
