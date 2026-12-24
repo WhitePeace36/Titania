@@ -5032,6 +5032,14 @@ run "test_view_others_1440 count (ANTI-12: QueryWorkingSetEx of 4096 neighbourin
     strace -f --seccomp-bpf -qq -e trace=mincore,ioctl -e signal=none -o "$t" ../titania test_view_others_1440.exe count 2>&1 | grep -q "VIEW OTHERS count OK" || exit 1
     n=$(grep -c "mincore(" "$t"); echo "mincore: $n calls"
     [ "$n" -gt 0 ] && [ "$n" -lt 20 ] && echo "VIEW OTHERS COUNTED"'
+run "test_ini_long_1440 long (RTD-1: values, keys, sections and lists of more than 65536 characters go into an .ini file whole, W and A; what is refused leaves the file as it was)" "INI LONG long OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ini_long_1440.exe long
+run "test_ini_long_1440 others (the same for resutils, propsys, RtlFormatMessage, SnmpUtilStrlenW, MIDL_wchar_strlen)" "INI LONG others OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ini_long_1440.exe others
+run "test_ini_long_1440 utf8 (RTD-15: GetPrivateProfileStringA fills a UTF-8 character that does not fit with FF, as recorded)" "INI LONG utf8 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_ACP=utf8 ../titania test_ini_long_1440.exe utf8
+run "test_ini_long_1440 mapping (an IniFileMapping key that comes and goes, here and in another process, is seen by the next read)" "INI LONG mapping OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ini_long_1440.exe mapping
+run "test_ini_long_1440 names (INR-1: of file names of a million characters nothing is kept)" "INI LONG names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ini_long_1440.exe names
+run "test_ini_long_1440 arrives (INR-3: a file held without sharing is not read while its handle moves from another process to this one)" "INI LONG arrives OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SHARE_LOOK=1 ../titania test_ini_long_1440.exe arrives
+run "test_ini_long_1440 cost (RTD-2: a read of an .ini file does not open the registry, instructions counted)" "INI LONG cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_ini_long_1440.exe cost
+run "test_ini_long_1440 readers (RTD-3: eight threads that read one .ini file do not wait for each other, sleeps counted; a file held without sharing is not read)" "INI LONG readers OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ini_long_1440.exe readers
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -1229,7 +1229,7 @@ static WINAPI void tt_GlobalMutexClearExternal(void) { pthread_mutex_unlock(&rpc
 static WINAPI SIZE_T tt_MIDL_wchar_strlen(const WCHAR *s)
 {
     size_t len = 0;
-    if (!s || !tt_safe_wcsnlen(s, 1024 * 1024, &len)) return 0;
+    if (!s || !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &len)) return 0;
     return len;
 }
 static WINAPI void tt_MIDL_wchar_strcpy(WCHAR *dst, const WCHAR *src)

@@ -10812,3 +10812,12 @@ src/ntdll_sysinfo.cpp          ^test_view_others_1440 memory\b
 tests/test_view_others_1440.c  ^test_view_others_1440\b
 src/orpc.cpp                   ^test_com_sent_1440\b
 tests/test_com_sent_1440.c     ^test_com_sent_1440\b
+src/profile.cpp                ^test_ini_long_1440\b
+src/share.cpp                  ^test_ini_long_1440 (readers|arrives)\b
+src/registry.cpp               ^test_ini_long_1440 mapping\b
+src/propsys.cpp                ^test_ini_long_1440 others\b
+src/resutils.cpp               ^test_ini_long_1440 others\b
+src/formatmsg.cpp              ^test_ini_long_1440 others\b
+src/snmp_net_ext.cpp           ^test_ini_long_1440 others\b
+src/rpcrt4_ext.cpp             ^test_ini_long_1440 others\b
+tests/test_ini_long_1440.c     ^test_ini_long_1440\b

@@ -24,6 +24,7 @@
 #include "file_internal.h"
 #include "nls.h"
 #include "codepage.h"
+#include "timezones.h"
 #include "util/file_save.h"
 #include "util/rwlock.h"
 #include "util/str_conv.h"
@@ -36,6 +37,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
 
 typedef std::u16string ws;
 
@@ -108,13 +111,15 @@ static bool ieq(const ws &a, const ws &b)
     for (size_t i = 0; i < a.size(); i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
     return true;
 }
+/* a longer text, or one without an end, is refused (ERROR_NOACCESS): never written cut */
+static constexpr size_t INI_TEXT_MAX = 1u << 24;
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 static bool safe_from_w(const WCHAR *s, ws &out)
 {
     out.clear();
     if (!s) return true;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 65536, &len)) return false;
+    if (!tt_safe_cwcsnlen(s, INI_TEXT_MAX, &len)) return false;
     out.assign((const char16_t *)s, len);
     return true;
 }
@@ -123,7 +128,7 @@ static bool safe_from_a(const char *s, ws &out)
     out.clear();
     if (!s) return true;
     size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 65536, &len)) return false;
+    if (!tt_safe_cstrnlen(s, INI_TEXT_MAX, &len)) return false;
     std::string tmp(s, len);
     WCHAR *w = tt_acp2w(tmp.c_str(), -1);
     if (!w) return false;
@@ -136,25 +141,24 @@ static bool safe_list_w(const WCHAR *list, std::vector<WCHAR> &out)
     out.clear();
     if (!list) return true;
     const WCHAR *p = list;
-    while (out.size() < (1u << 20)) {
+    while (out.size() < INI_TEXT_MAX) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(p, 65536, &n)) return false;
+        if (!tt_safe_cwcsnlen(p, INI_TEXT_MAX, &n)) return false;
         out.insert(out.end(), p, p + n);
         out.push_back(0);
         if (n == 0) return true;
         p += n + 1;
     }
-    out.push_back(0);
-    return true;
+    return false;
 }
 static bool safe_list_a(const char *list, ws &out)
 {
     out.clear();
     if (!list) return true;
     const char *p = list;
-    while (out.size() < (1u << 20)) {
+    while (out.size() < INI_TEXT_MAX) {
         size_t n = 0;
-        if (!tt_safe_strnlen(p, 1, 65536, &n)) return false;
+        if (!tt_safe_cstrnlen(p, INI_TEXT_MAX, &n)) return false;
         if (n == 0) { out += u'\0'; return true; }
         std::string seg(p, n);
         WCHAR *w = tt_acp2w(seg.c_str(), -1);
@@ -164,8 +168,7 @@ static bool safe_list_a(const char *list, ws &out)
         out += u'\0';
         p += n + 1;
     }
-    out += u'\0';
-    return true;
+    return false;
 }
 
 /* The file as Windows opens it: writes with GENERIC_READ | GENERIC_WRITE sharing read and write
@@ -662,7 +665,7 @@ bool reg_get_sz(HKEY k, const ws *name, ws &val)
     if (!fn) return false;
     DWORD type = 0, cb = 0;
     LPCWSTR wn = name ? (LPCWSTR)name->c_str() : nullptr;
-    if (fn(k, wn, nullptr, &type, nullptr, &cb) != 0 || type != REG_SZ_ || cb > (16u << 20)) return false;
+    if (fn(k, wn, nullptr, &type, nullptr, &cb) != 0 || type != REG_SZ_ || cb > INI_TEXT_MAX * 2) return false;
     std::vector<WCHAR> buf(cb / 2 + 2, 0);
     DWORD cb2 = (DWORD)(buf.size() * 2);
     if (fn(k, wn, nullptr, &type, (BYTE *)buf.data(), &cb2) != 0 || type != REG_SZ_) return false;
@@ -727,12 +730,28 @@ ws ini_basename(const ws &file)
     size_t p = file.find_last_of(u"\\/");
     return p == ws::npos ? file : file.substr(p + 1);
 }
+/* the names without a mapping while the registry was at this change (below ini_rwlock): it is not opened for every read of a file */
+std::unordered_set<ws> ini_unmapped;
+uint64_t ini_unmapped_gen = 0;
 bool open_ini_map(const ws &file, RegKey &out)
 {
     ws base = ini_basename(file);
     if (base.empty()) return false;
+    const uint64_t gen = tt_reg_generation();   /* before the look */
+    {
+        tt::ScopedRdLock rd(ini_rwlock);
+        if (ini_unmapped_gen == gen && ini_unmapped.count(base)) return false;
+    }
     ws path = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\" + base;
-    return reg_open(HKLM_, path, K_READ | K_WOW64_64, out) == 0;
+    LONG e = reg_open(HKLM_, path, K_READ | K_WOW64_64, out);
+    /* (a key has no longer name; without the shared page changes of other processes do not move gen) */
+    if (e == ERROR_FILE_NOT_FOUND && base.size() <= 256 && tt_reg_zone_page()) {
+        tt::ScopedWrLock wr(ini_rwlock);
+        if (ini_unmapped_gen != gen || ini_unmapped.size() >= INI_CACHE_MAX) ini_unmapped.clear();
+        ini_unmapped_gen = gen;
+        ini_unmapped.insert(std::move(base));
+    }
+    return e == 0;
 }
 /* Resolve mapping for (file, sec, key). Returns true if mapped to registry. */
 bool resolve_map(HKEY mk, const ws &sec, const ws *key, IniMapTarget &out, bool *is_subkey_sec = nullptr)
@@ -1195,7 +1214,12 @@ static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list, 
     if (write_len && !tt_mem_writable(buf, write_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (update_err && !list) tt_set_last_error(size <= s.size() ? 234 /* ERROR_MORE_DATA */ : 0);
     if (s.size() <= size) { if (write_len) memcpy(buf, s.data(), write_len); }
-    else { memcpy(buf, s.data(), size); buf[size - 1] = 0; if (list && size >= 2) buf[size - 2] = 0; return list ? (size >= 2 ? size - 2 : 0) : size - 1; }
+    else {
+        memcpy(buf, s.data(), size); buf[size - 1] = 0; if (list && size >= 2) buf[size - 2] = 0;
+        /* the bytes of a UTF-8 character that does not fit whole are FF (win26100 sweep148 q1440.acp.utf8.GetPrivateProfileStringA) */
+        if (!list && tt_acp == 65001) for (DWORD i = size - 1; i && (s[i] & 0xC0) == 0x80; ) buf[--i] = '\xFF';
+        return list ? (size >= 2 ? size - 2 : 0) : size - 1;
+    }
     size_t n = s.size();
     while (n && s[n - 1] == 0) n--;   /* chars before the terminator(s) */
     if (list) {
