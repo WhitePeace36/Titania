@@ -555,6 +555,27 @@ static void test_loader_and_datafiles(const WCHAR *dir)
     /* --- H1E-11: LOAD_LIBRARY_AS_DATAFILE / _EXCLUSIVE / AS_IMAGE_RESOURCE (BEFORE normal load!) --- */
     pK32GetMappedFileNameW_t pGetMapName = (pK32GetMappedFileNameW_t)(void *)GetProcAddress(k32_w, "K32GetMappedFileNameW");
     CHECK(pGetMapName != NULL, "K32GetMappedFileNameW export");
+    if (pGetMapName) {
+        /* a 32-bit system DLL is mapped from SysWOW64 (Win11 26100, RUN17 part X), one in a folder that WOW64 does not redirect from System32 */
+        WCHAR spool[MAX_PATH], mname[512];
+        UINT sl = GetSystemDirectoryW(spool, MAX_PATH);
+        wcscpy(spool + sl, L"\\spool");
+        CreateDirectoryW(spool, NULL);
+        wcscat(spool, L"\\w1355_spool.dll");
+        CHECK(build_test_dll(spool), "build_test_dll in System32\\spool");
+        HMODULE hs = LoadLibraryW(spool);
+        CHECK(hs != NULL, "LoadLibraryW(System32\\spool) err=%lu", (unsigned long)GetLastError());
+        const struct { HMODULE h; const WCHAR *tail; } sys[2] = {
+            { k32_w, sizeof(void *) == 4 ? L"\\Windows\\SysWOW64\\kernel32.dll" : L"\\Windows\\System32\\kernel32.dll" },
+            { hs, L"\\Windows\\System32\\spool\\w1355_spool.dll" } };
+        for (int i = 0; i < 2; i++) {
+            DWORD mn = pGetMapName(GetCurrentProcess(), (void *)sys[i].h, mname, 512);
+            size_t tl = wcslen(sys[i].tail);
+            CHECK(mn > tl && !_wcsicmp(mname + mn - tl, sys[i].tail), "mapped name of a system DLL: %ls", mn ? mname : L"-");
+        }
+        if (hs) FreeLibrary(hs);
+        DeleteFileW(spool);
+    }
 
     const DWORD modes[3] = {
         LOAD_LIBRARY_AS_DATAFILE,

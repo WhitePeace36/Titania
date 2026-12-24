@@ -4873,8 +4873,10 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
         if (m->win_path && m->win_path[0]) {
             win_path.assign((const char16_t *)m->win_path);
 #if !TT_64
-            /* a 32-bit program's module is called System32\x.dll, its file is SysWOW64's (Win11 26100, RUN17 part X, load.*) */
-            if (tt_win_path_prefix_ci(win_path.data(), win_path.size(), 0, "C:\\windows\\system32\\")) win_path.replace(11, 8, u"SysWOW64");
+            /* a 32-bit program's module is called System32\x.dll, its file is SysWOW64's (Win11 26100, RUN17 part X, load.*), but for
+             * a file of the real System32: spool and the other folders that are not redirected, or redirection off */
+            if (!(m->unix_path && strcasestr(m->unix_path, "/windows/system32/")) &&
+                tt_win_path_prefix_ci(win_path.data(), win_path.size(), 0, "C:\\windows\\system32\\")) win_path.replace(11, 8, u"SysWOW64");
 #endif
         } else if (m->unix_path) unix_path = m->unix_path;
     });
