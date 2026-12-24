@@ -194,9 +194,7 @@ static int callback_child(int len)
     memset(nbuf, 0, sizeof(nbuf));
     *(void **)(nbuf + 0) = (void *)(uintptr_t)0x12345678u;   /* the callback (WoW64 reads the first DWORD, whatever the length) */
     *(void **)(nbuf + 8) = (void *)(uintptr_t)0x12345678u;
-    if (len == 4) return pSIP(GetCurrentProcess(), 40, nbuf, 4) ? 1 : 2;
-    CHECK(pSIP(GetCurrentProcess(), 40, nbuf, 12) == (LONG)0xC00000BB, "i386 cls=40 len=12 non-NULL");   /* not recorded: main's answer */
-    return g_fail;
+    return pSIP(GetCurrentProcess(), 40, nbuf, len) ? 1 : 2;
 }
 #endif
 static void test_part1_debug_peb64_and_instrcb(void)
@@ -264,7 +262,7 @@ static void test_part1_debug_peb64_and_instrcb(void)
         /* an address that is no code is taken and called: the process ends (Windows 11 26100: own-tests of this program, run5 and
          * run6 x86; sweep215 cb32.callback.instrcb_1290.pointer.length_4). A process of its own, callback_child */
         CHECK(own_exit("--callback4") == 0xC0000005, "i386 cls=40 len=4 non-NULL");
-        CHECK(own_exit("--callback12") == 0, "i386 cls=40 len=12 non-NULL (the check is in the child)");
+        CHECK(own_exit("--callback12") == 0xC0000005, "i386 cls=40 len=12 non-NULL");   /* q1440.exact.as_started.{12345678 0 12345678 12} (run 28 x86) */
 #endif
     }
 }

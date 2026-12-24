@@ -280,15 +280,26 @@ static int policy_value(int f)   /* one value in a process of its own: what is o
     }
     return fails;
 }
-/* the audit bit, then on: nothing is cleared, so it is taken (NTR-2; not recorded, as before) */
-static int policy_audit(void)
+/* values one after the other in one process, and what is read back after each; '-': refused with 5 and as before
+ * (Windows 11 26100: sweep434 order.FontDisable.*, order.ChildProcess.*, order.RedirectionTrust.*) */
+static const struct { const char *set, *says; } pol_order[] = { { "2310", "211-" }, { "3210", "1-1-" }, { "210", "21-" }, { "123", "1-1" }, { "20", "2-" }, { "232", "21-" } };
+#define POL_ORDERS (int)(sizeof pol_order / sizeof *pol_order)
+static int policy_order(int o)
 {
-    static const int p[] = { 4, 9, 13, 16 };
+    static const int p[] = { 9, 13, 16 };
     policy_resolve();
-    for (int i = 0; i < 4; i++) {
-        ULONG v = 2; CHECK(set_pol(p[i], &v, 4), "policy %d, 2: %lu", p[i], GetLastError());
-        v = 3; CHECK(set_pol(p[i], &v, 4), "policy %d, 2, then 3: %lu", p[i], GetLastError());
-        v = 2; CHECK(!set_pol(p[i], &v, 4) && GetLastError() == 5, "policy %d, 2, 3, then 2: %lu", p[i], GetLastError());
+    if (o == POL_ORDERS) {   /* SystemCallDisable without user32 is not recorded: as before (NTR-2) */
+        ULONG v = 2; CHECK(set_pol(4, &v, 4), "policy 4, 2: %lu", GetLastError());
+        v = 3; CHECK(set_pol(4, &v, 4), "policy 4, 2, then 3: %lu", GetLastError());
+        v = 2; CHECK(!set_pol(4, &v, 4) && GetLastError() == 5, "policy 4, 2, 3, then 2: %lu", GetLastError());
+        return fails;
+    }
+    for (int i = 0; i < 3; i++) for (ULONG k = 0, is = 0, v, got; pol_order[o].set[k]; k++) {
+        const char want = pol_order[o].says[k]; BOOL ok; DWORD e;
+        v = pol_order[o].set[k] - '0'; SetLastError(0); ok = set_pol(p[i], &v, 4); e = GetLastError();
+        if (want != '-') is = want - '0';
+        CHECK(want == '-' ? !ok && e == 5 : ok, "policy %d, %s, value %lu: %d, error %lu", p[i], pol_order[o].set, k + 1, ok, e);
+        CHECK(get_pol(GetCurrentProcess(), p[i], &got, 4) && got == is, "policy %d, %s, value %lu: read back %lx instead of %lx", p[i], pol_order[o].set, k + 1, got, is);
     }
     return fails;
 }
@@ -309,7 +320,7 @@ static void policy(void)
     for (i = 0; i < 8; i++) { sprintf(a, "value %d", i); h[i] = child(a, &pi[i]); }
     CHECK(WaitForMultipleObjects(8, h, TRUE, 15000) == 0, "the children do not end");
     for (i = 0; i < 8; i++) { GetExitCodeProcess(h[i], &code); CHECK(!code, "value %lx: %lu wrong", pol_flags[i], code); CloseHandle(h[i]); CloseHandle(pi[i].hThread); }
-    CHECK(!(code = own_exit("audit")), "2, then 3: %lu wrong", code);
+    for (i = 0; i <= POL_ORDERS; i++) { sprintf(a, "order %d", i); CHECK(!(code = own_exit(a)), "order %d: %lu wrong", i, code); }
 }
 
 /* ---- names. Each word: the status and what the handle variable (DEADBEEF before) holds: k kept, z zero, h a handle */
@@ -632,7 +643,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     nt = GetModuleHandleA("ntdll"); GetModuleFileNameA(NULL, self, sizeof self);
     if (argc > 1 && !strcmp(argv[1], "nothing")) return 0;
-    if (argc > 1 && !strcmp(argv[1], "audit")) return policy_audit();
+    if (argc > 2 && !strcmp(argv[1], "order")) return policy_order(atoi(argv[2]));
 #ifndef _WIN64
     if (argc > 1 && !strcmp(argv[1], "callback")) { void *in[3] = { (void *)1, 0, callback }; NT("NtSetInformationProcess", HANDLE, ULONG, void *, ULONG)(GetCurrentProcess(), 40, in, 12); return 1; }
 #endif

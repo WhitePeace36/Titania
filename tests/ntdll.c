@@ -5986,7 +5986,7 @@ static void test_topic357_parity(void)
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == 0);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 12) == 0);
             CHECK(own_exit("callback4") == 0xC0000005);   /* cb32.callback.instrcb_1290.pointer.length_4: taken and called; own-tests test_p2_com run5, run6 x86 */
-            CHECK(own_exit("callback12") == 0);           /* the check of length 12 is in the child */
+            CHECK(own_exit("callback12") == 0xC0000005);   /* q1440.exact.as_started.{12345678 0 12345678 12} (run 28 x86) */
         }
 
         ULONG resp = 0xDEADBEEFu;
@@ -6692,9 +6692,7 @@ static int callback_child(ULONG len)
     memset(non_null_cb, 0, sizeof non_null_cb);
     *(void **)(non_null_cb + 0) = (void *)(uintptr_t)0x12345678u;
     if (sizeof(void *) == 4) *(void **)(non_null_cb + 8) = (void *)(uintptr_t)0x12345678u;
-    if (len == 4) return pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 4) ? 1 : 2;
-    CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 12) == (NTSTATUS)0xC00000BB);   /* not recorded: main's answer */
-    return fails;
+    return pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, len) ? 1 : 2;
 }
 int main(int argc, char **argv)
 {

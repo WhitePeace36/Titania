@@ -5106,8 +5106,9 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if (!self_process(h)) return ST_ACCESS_DENIED;
         if (NTSTATUS_ s = mitigation_value(pol, f)) return s;
         pthread_mutex_lock(&proc_mitigation_lock);
+        if ((f == 1 || f == 3) && (pol == 9 || pol == 13 || pol == 16)) { f = 1; proc_mitigation[pol] &= ~2u; }   /* on: the audit bit goes (sweep434 order.*) */
         bool clears = (proc_mitigation[pol] & ~f) != 0;
-        if (f == 3 && (pol == 4 || pol == 9 || pol == 13 || pol == 16)) f = 1;   /* on: the audit bit goes; one that is set already stays (not recorded) */
+        if (f == 3 && pol == 4) f = 1;   /* the same; an audit bit that is set already stays (not recorded) */
         if (!clears) proc_mitigation[pol] |= f;
         pthread_mutex_unlock(&proc_mitigation_lock);
         return clears ? ST_ACCESS_DENIED : ST_SUCCESS;
